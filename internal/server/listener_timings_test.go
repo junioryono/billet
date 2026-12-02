@@ -22,6 +22,29 @@ type recordedTimings struct {
 	gaps     []time.Duration
 	messages []time.Duration
 	teardown []time.Duration
+	// kept, outOfTurn and cancelled count the kept-assignment events.
+	kept, outOfTurn, cancelled int
+}
+
+func (r *recordedTimings) AssignmentsKept(_ string, n int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.kept += n
+}
+
+func (r *recordedTimings) KeptBoughtOutOfTurn(string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.outOfTurn++
+}
+
+func (r *recordedTimings) KeptCancelled(string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.cancelled++
 }
 
 func (r *recordedTimings) PollTook(tier string, took time.Duration) {

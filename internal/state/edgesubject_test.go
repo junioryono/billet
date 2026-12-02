@@ -19,7 +19,10 @@ func TestTheSubjectIndexesDropOnlyOverlongSubjects(t *testing.T) {
 	t.Parallel()
 
 	// THE FIXTURE IS WRITTEN JUST BEFORE THAT MIGRATION, never after: rewindNewest takes
-	// back the newest (107, workspace_forks), and this test takes back the rest (106,
+	// back the newest (112, workspace_compute_homes), and this test takes back the rest (111,
+	// node_upgrade_claims, 110,
+	// efs_home_probes, 109,
+	// workspace_conversation, 108, kept_assignments, 107, workspace_forks, 106,
 	// workspace_clone, 105,
 	// browser_live_views, 104,
 	// efs_homes, 103,
@@ -28,9 +31,9 @@ func TestTheSubjectIndexesDropOnlyOverlongSubjects(t *testing.T) {
 	// workspace_secret_sources, 98, applications, 97, workspace_token_refusal, 96,
 	// workspace_destroy_proofs, 95, workspace_secrets, 94, workspace_suspends, and 93
 	// itself), and must be taught any migration after those.
-	if newestMigration != edgeGitHubLinksVersion+14 {
+	if newestMigration != edgeGitHubLinksVersion+19 {
 		t.Fatalf("the newest migration is %d, not %d which this test rewinds across; teach it the migrations "+
-			"after", newestMigration, edgeGitHubLinksVersion+14)
+			"after", newestMigration, edgeGitHubLinksVersion+19)
 	}
 
 	dir := t.TempDir()
@@ -41,7 +44,7 @@ func TestTheSubjectIndexesDropOnlyOverlongSubjects(t *testing.T) {
 	rewindNewest(t, db)
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range slices.Concat(undoWorkspaceClone, undoBrowserLiveViews, undoEFSHomes, undoWorkspaceRemovalGuard, undoBrowserContexts, undoBrowserSessions, undoWorkspaceSecretsRefusal, undoWorkspaceSecretSources, undoApplications, undoWorkspaceTokenRefusal, undoWorkspaceDestroyProofs, undoWorkspaceSecrets, undoWorkspaceSuspends, undoEdgeGitHubLinks) {
+		for _, stmt := range slices.Concat(undoNodeUpgradeClaims, undoEFSHomeProbes, undoWorkspaceConversation, undoKeptAssignments, undoWorkspaceForks, undoWorkspaceClone, undoBrowserLiveViews, undoEFSHomes, undoWorkspaceRemovalGuard, undoBrowserContexts, undoBrowserSessions, undoWorkspaceSecretsRefusal, undoWorkspaceSecretSources, undoApplications, undoWorkspaceTokenRefusal, undoWorkspaceDestroyProofs, undoWorkspaceSecrets, undoWorkspaceSuspends, undoEdgeGitHubLinks) {
 			if _, err := tx.ExecContext(t.Context(), stmt); err != nil {
 				return fmt.Errorf("%s: %w", stmt, err)
 			}

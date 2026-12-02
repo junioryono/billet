@@ -30,6 +30,14 @@ const (
 type HomeRequest struct {
 	Backend string
 	Owner   Owner
+	// EFS is an EFS home's access point and credential, at a start or a renewal. A
+	// release names the owner alone, so Validate never asks for it, and the EFS attacher
+	// refuses a start without it.
+	EFS *EFSHome
+	// Ceph is a cephfs home's subvolume and the key the control plane authorized for the
+	// compute (#1157), at a start. A release names the owner alone, and the cephfs
+	// attacher refuses a start without it.
+	Ceph *Home
 }
 
 // Validate refuses a request that names no backend or no owner.
@@ -48,6 +56,8 @@ type GuestHome struct {
 	Kind string
 	// Ceph is a cephfs home's subvolume and key.
 	Ceph *Home
+	// NFS is an nfs home's server and what it reaches, with no credential.
+	NFS *NFSHome
 }
 
 // Validate refuses a home whose kind is unknown or whose document is not that kind's.
@@ -58,7 +68,17 @@ func (g GuestHome) Validate() error {
 			return errors.New("agentauth: a cephfs home carries no subvolume")
 		}
 
+		if g.NFS != nil {
+			return errors.New("agentauth: a cephfs home carries an nfs home's document")
+		}
+
 		return g.Ceph.Validate()
+	case HomeKindNFS:
+		if g.NFS == nil || g.Ceph != nil {
+			return errors.New("agentauth: an nfs home carries no nfs document, or another kind's")
+		}
+
+		return g.NFS.Validate()
 	default:
 		return errors.New("agentauth: a home of a kind billet does not mount")
 	}
@@ -67,8 +87,9 @@ func (g GuestHome) Validate() error {
 // guestHomeDocument is a guest's home as its receiver reads it, the one shape with the
 // key in it.
 type guestHomeDocument struct {
-	Kind string        `json:"kind"`
-	Ceph *homeDocument `json:"cephfs,omitempty"`
+	Kind string           `json:"kind"`
+	Ceph *homeDocument    `json:"cephfs,omitempty"`
+	NFS  *nfsHomeDocument `json:"nfs,omitempty"`
 }
 
 // Document is the home as the guest's receiver reads it, key included: the only
@@ -87,6 +108,17 @@ func (g GuestHome) Document() ([]byte, error) {
 		for _, m := range h.Monitors {
 			doc.Ceph.Monitors = append(doc.Ceph.Monitors, m.String())
 		}
+	}
+
+	// AN NFS HOME IS RENDERED ONLY WITH THE SERVER ITS GUEST MOUNTS, which the provider
+	// fills with the guest's gateway when it pushes the home.
+	if g.NFS != nil {
+		nfs, err := g.NFS.document()
+		if err != nil {
+			return nil, err
+		}
+
+		doc.NFS = nfs
 	}
 
 	out, err := json.Marshal(doc)
@@ -123,8 +155,17 @@ func ParseGuestHome(raw []byte) (GuestHome, error) {
 		g.Ceph = &h
 	}
 
+	if doc.NFS != nil {
+		h, err := doc.NFS.home()
+		if err != nil {
+			return GuestHome{}, err
+		}
+
+		g.NFS = &h
+	}
+
 	// A DOCUMENT OF ONE KIND CARRIES THAT KIND'S FIELDS ALONE.
-	if g.Kind != HomeKindCephFS && g.Ceph != nil {
+	if (g.Kind != HomeKindCephFS && g.Ceph != nil) || (g.Kind != HomeKindNFS && g.NFS != nil) {
 		return GuestHome{}, errors.New("agentauth: a home carries another kind's document")
 	}
 
@@ -139,6 +180,8 @@ func (g GuestHome) redacted() string {
 	switch {
 	case g.Ceph != nil:
 		return "agentauth.GuestHome{" + g.Kind + " " + g.Ceph.redacted() + "}"
+	case g.NFS != nil:
+		return "agentauth.GuestHome{" + g.Kind + " " + g.NFS.FileSystem + " " + g.NFS.AccessPoint + "}"
 	case g.Kind != "":
 		return "agentauth.GuestHome{" + g.Kind + "}"
 	default:

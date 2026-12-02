@@ -110,6 +110,31 @@ func (p *Provider) EgressReady() error {
 	return p.egress.Ready()
 }
 
+// ownedElsewhere says why this node may not change what is namespace-wide: its egress
+// host does not hold the network namespace's exclusion, whether another node does,
+// another node's running guest keeps it from it, or that could not be told. Nil when it
+// holds it, a host not ready for any other reason (a flushed guard) among them. A provider
+// built without an egress host holds no exclusion, so it may change nothing namespace-wide.
+//
+// READ WITHOUT A LOCK THAT ORDERS IT AGAINST Host.Close, which is safe because the node
+// closes its egress host only after its runtime, and every caller here, has returned
+// (internal/app's stopEgress, deferred after the runtime's Run).
+func (p *Provider) ownedElsewhere() error {
+	if p.egress == nil {
+		return fmt.Errorf("%w: this provider was built without one", egress.ErrNotReady)
+	}
+
+	if p.egress.Owns() {
+		return nil
+	}
+
+	if err := p.egress.Ready(); err != nil {
+		return err
+	}
+
+	return errors.New("its egress host does not hold this network namespace's exclusion")
+}
+
 // attachEgress puts a guest's policy on its tap's name. A spec with no policy still
 // asks, because the name may be carrying a dead guest's rules.
 func (p *Provider) attachEgress(ctx context.Context, spec provider.Spec, tap string) error {
@@ -124,9 +149,19 @@ func (p *Provider) attachEgress(ctx context.Context, spec provider.Spec, tap str
 
 	bridge := p.bridgeFor(spec.Trust)
 
-	return p.egress.Attach(ctx, egress.Attachment{
+	err := p.egress.Attach(ctx, egress.Attachment{
 		Key: spec.Name, Interface: tap, Network: bridge, Kind: egress.BridgePort,
 	}, spec.Egress)
+
+	// A NAME ANOTHER PROCESS'S RULES HOLD, perhaps with its running guest's device on it:
+	// the unwind leaves the device and keeps the name out of the pool, as for a collision,
+	// whatever uid the device carries, since another deployment's jails may share this
+	// node's range (#1197).
+	if errors.Is(err, egress.ErrForeignRules) {
+		return fmt.Errorf("%w: %w", errTapTaken, err)
+	}
+
+	return err
 }
 
 // detachEgress removes a guest's rules once it is proved gone, on a context its

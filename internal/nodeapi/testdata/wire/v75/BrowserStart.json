@@ -1,0 +1,12 @@
+{
+  "session": "BrowserStart.session",
+  "identity": "BrowserStart.identity",
+  "learn": true,
+  "open": true,
+  "profile": {
+    "size": 549167551,
+    "digest": "BrowserStart.profile.digest"
+  },
+  "launch": "BrowserStart.launch",
+  "save_within_ms": 773558172
+}

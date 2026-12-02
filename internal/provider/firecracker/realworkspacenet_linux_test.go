@@ -478,6 +478,19 @@ func newRealWorkspaceNet(t *testing.T) *realWorkspaceNet {
 		t.Skip("not root")
 	}
 
+	// NEVER THE MACHINE'S OWN NAMESPACE: what follows deletes the role's guard and makes
+	// links and namespaces a production node would refuse to start beside.
+	own, err := os.Stat("/proc/thread-self/ns/net")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := os.Stat("/proc/1/ns/net")
+	if err != nil || os.SameFile(own, first) {
+		t.Fatalf("BILLET_TEST_WORKSPACENET_NETNS is set, and this runs in the machine's own network namespace or "+
+			"could not tell (%v): run it under unshare -n", err)
+	}
+
 	for _, bin := range []string{"ip", "nsenter", "sysctl", "nft"} {
 		if _, err := exec.LookPath(bin); err != nil {
 			t.Skipf("%s is not installed: %v", bin, err)
@@ -616,7 +629,7 @@ func (n *realWorkspaceNet) workspace(t *testing.T, tag, name string) *realWorksp
 		t.Fatalf("claim the jail of %s: %v", name, err)
 	}
 
-	res, err := p.claimResources(j)
+	res, err := p.claimResources(t.Context(), j)
 	if err != nil {
 		t.Fatalf("claim the resources of %s: %v", name, err)
 	}

@@ -55,6 +55,14 @@ func requireRealHost(t *testing.T) {
 		t.Skip("not root: this creates devices, namespaces and firewall tables")
 	}
 
+	// NEVER THE MACHINE'S OWN NAMESPACE: these drop the egress tables a node's guests
+	// depend on, before any exclusion is taken.
+	same, err := sameNamespaceFile("/proc/thread-self/ns/net", "/proc/1/ns/net")
+	if err != nil || same {
+		t.Fatalf("%s is set, and this runs in the machine's own network namespace or could not tell (%v): run it "+
+			"in one that is thrown away", realEgressEnv, err)
+	}
+
 	for _, bin := range []string{"nft", "ip"} {
 		if _, err := exec.LookPath(bin); err != nil {
 			t.Skipf("%s is not installed: %v", bin, err)
@@ -545,10 +553,27 @@ func (n *realNetwork) mustBeRefused(addr netip.Addr, port uint16) {
 	}
 }
 
+// sameNamespaceFile says whether two namespace files name one namespace.
+func sameNamespaceFile(a, b string) (bool, error) {
+	ia, err := os.Stat(a)
+	if err != nil {
+		return false, err
+	}
+
+	ib, err := os.Stat(b)
+	if err != nil {
+		return false, err
+	}
+
+	return os.SameFile(ia, ib), nil
+}
+
 func realHost(t *testing.T, dir string) *Host {
 	t.Helper()
 
-	h := NewHost(dir, slog.Default())
+	// ITS OWN EXCLUSION, never a file in the host's /run that outlives the namespace: one
+	// per state directory, so a host built again over it is that node's next process.
+	h := NewHost(dir, slog.Default(), WithExclusionFile(filepath.Clean(dir)+".lock"))
 	t.Cleanup(h.Close)
 
 	h.Prepare(t.Context())
@@ -562,6 +587,10 @@ func realHost(t *testing.T, dir string) *Host {
 
 func dropTables(t *testing.T) {
 	t.Helper()
+
+	// NOTHING IS DROPPED BEFORE THIS RUN HAS PROVED IT MAY: opted in, as root, and in a
+	// network namespace that is not the machine's, whose tables a node's guests depend on.
+	requireRealHost(t)
 
 	cleanup := func() {
 		for _, table := range []string{"bridge billet_egress", "inet billet_egress_routed", "ip billet_egress_nat"} {

@@ -89,15 +89,36 @@ func TestInitHomesRefusesWhatItCannotFill(t *testing.T) {
 	}
 }
 
-// A CEPHFS BLOCK NAMES ITS BACKEND ALONE: each node's node.ceph.homes is where it lives.
+// A CEPHFS BLOCK NAMES THE VOLUME AND GROUP THE CONTROL PLANE PROVISIONS EVERY HOME IN
+// (#1157), with the identity Load would default to written out, and loads as printed; one
+// naming no volume or group, or an efs block given them, is refused.
 func TestInitHomesPrintsACephFSBlock(t *testing.T) {
 	out := capture(t, func() {
-		if err := Init(t.Context(), processEnv(), []string{"homes", "--backend", config.HomesCephFS}); err != nil {
+		if err := Init(t.Context(), processEnv(), []string{"homes", "--backend", config.HomesCephFS, "--fs", "homes",
+			"--group", "billet"}); err != nil {
 			t.Fatalf("init homes: %v", err)
 		}
 	})
 
-	if !strings.Contains(out, "backend: cephfs") || strings.Contains(out, "efs:") {
-		t.Errorf("the cephfs block is:\n%s", out)
+	for _, want := range []string{"backend: cephfs", "cephfs:", "fs: homes", "group: billet",
+		"user: billet-homes-homes-billet", "size: 1GiB"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the cephfs block does not say %q:\n%s", want, out)
+		}
+	}
+
+	if strings.Contains(out, "efs:") || strings.Contains(out, "public_network") {
+		t.Errorf("the cephfs block names another backend's fields or a node's:\n%s", out)
+	}
+
+	for name, args := range map[string][]string{
+		"no volume":                {"--backend", config.HomesCephFS, "--group", "billet"},
+		"no group":                 {"--backend", config.HomesCephFS, "--fs", "homes"},
+		"an efs block given a fs":  {"--backend", config.HomesEFS, "--terraform-output", writeHomesOutputs(t, homesOutputs), "--fs", "homes"},
+		"a group billet addresses": {"--backend", config.HomesCephFS, "--fs", "homes", "--group", "billet-prod"},
+	} {
+		if err := Init(t.Context(), processEnv(), append([]string{"homes"}, args...)); err == nil {
+			t.Errorf("%s: init homes printed a block", name)
+		}
 	}
 }

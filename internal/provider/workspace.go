@@ -135,6 +135,33 @@ type WorkspaceDeliveries struct {
 	// Home is the owner's home, pushed to the same receiver, which mounts it before the
 	// guest is told its checkout; nil starts the workspace with none.
 	Home *agentauth.GuestHome
+	// HomeTunnel carries an nfs home (agentauth.HomeKindNFS) to its store: the backend
+	// listens on the guest's gateway inside its namespace and hands it the listener before
+	// the home is pushed. Required for an nfs home and refused for any other.
+	HomeTunnel HomeTunnel
+}
+
+// HomeTunnel carries one workspace's NFS home from a listener on its guest's gateway to
+// the home's store, under a credential the backend never sees (#1178). Carry takes the
+// listener at once, closing any it carried before, and carries what it accepts in the
+// background until the tunnel is closed or another listener takes its place; it answers
+// an error, the listener closed, only when the tunnel is closed. Closing the tunnel is
+// its home's revocation on this node, and is its attacher's.
+type HomeTunnel interface {
+	Carry(ctx context.Context, ln net.Listener) error
+	// Carrying says ln is the listener the tunnel carries now: one closed under it, or
+	// replaced, is not, and the backend makes another.
+	Carrying(ln net.Listener) bool
+}
+
+// WorkspaceHomeServer is a WorkspaceHost that serves a running workspace's nfs home on a
+// listener of its own, on the guest's gateway inside the workspace's namespace: again
+// after this node's process restarted, when the guest's mount outlived the tunnel that
+// carried it. It refuses an instance that is not workspace's, proved unique and
+// released, or whose guest was recorded mounting another home than home, and serves each
+// tunnel in a namespace once; a tunnel already served there is answered nil.
+type WorkspaceHomeServer interface {
+	ServeWorkspaceHome(ctx context.Context, instance, workspace string, home agentauth.GuestHome, t HomeTunnel) error
 }
 
 // The delivery stage's kinds, as the guest's agent reads them.
@@ -194,6 +221,8 @@ func (d WorkspaceDeliveries) Withheld() WorkspaceDeliveries {
 	if d.Home != nil {
 		d.Home = &agentauth.GuestHome{Kind: d.Home.Kind}
 	}
+
+	d.HomeTunnel = nil
 
 	return d
 }

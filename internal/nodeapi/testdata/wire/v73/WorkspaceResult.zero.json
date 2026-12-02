@@ -45,5 +45,11 @@
   },
   "clone": {
     "state": ""
-  }
+  },
+  "probes": [
+    {
+      "target": "",
+      "outcome": ""
+    }
+  ]
 }

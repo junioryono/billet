@@ -345,6 +345,7 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 		r.previews = slices.Clone(spec.Workspace.PreviewPorts)
 		r.previewURLs = slices.Clone(spec.Workspace.PreviewURLs)
 		r.repository = spec.Workspace.Repository
+		r.conversation, r.resume = spec.Workspace.AgentConversation, spec.Workspace.AgentResume
 
 		if tok := deliveredToken(spec); tok != nil {
 			p.host.installLocked(r, tok, tokenByStart)
@@ -930,6 +931,21 @@ func (p *Provider) RestoredReleased(ctx context.Context, instance string) (bool,
 	i, ok := p.host.instances[instance]
 
 	return ok && i.owner == p.owner, nil
+}
+
+// AgentStart is the conversation the running VMM of workspace started its agent on, and
+// whether it resumed it rather than began it (#1037); found is whether one runs.
+func (h *Host) AgentStart(workspace string) (string, bool, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	for _, r := range h.instances {
+		if r.workload == provider.WorkloadWorkspace && r.workspace == workspace {
+			return r.conversation, r.resume, true
+		}
+	}
+
+	return "", false, false
 }
 
 // PreviewURLs is what the guest of the running VMM of workspace was told its preview

@@ -71,7 +71,11 @@ func TestAnEFSHomesBlockBilletCannotUseIsRefused(t *testing.T) {
 		{"an sts endpoint with a path", good + "    sts_endpoint: https://sts.example/v1\n", "no path"},
 		{"a range including root", good + "    uid_range: {first: 0, last: 2000000000}\n", "never 0"},
 		{"a range past 2^31", good + "    uid_range: {first: 1000000000, last: 2147483648}\n", "below 2^31"},
-		{"a range of one", good + "    uid_range: {first: 1000000000, last: 1000000000}\n", "holds no owner"},
+		{"a range backwards", good + "    uid_range: {first: 1000000001, last: 1000000000}\n", "holds no uid"},
+		{"a range holding the check's uid", good + "    uid_range: {first: 1500000000, last: 2100000000}\n",
+			"the uid billet's own check access point forces"},
+		{"a range of the check's uid alone", good + "    uid_range: {first: 2000000000, last: 2000000000}\n",
+			"the uid billet's own check access point forces"},
 		{"a range over the guest's users", good + "    uid_range: {first: 1000, last: 50000}\n",
 			"overlaps 0 to 65535"},
 		{"a range over the guest's subordinate ids", good + "    uid_range: {first: 70000, last: 200000}\n",
@@ -99,7 +103,8 @@ func TestAnEFSHomesBlockBilletCannotUseIsRefused(t *testing.T) {
 func TestARangeClearOfTheGuestImagesIDsLoads(t *testing.T) {
 	t.Parallel()
 
-	for _, r := range []string{"{first: 600165536, last: 600165537}", "{first: 65536, last: 99999}"} {
+	for _, r := range []string{"{first: 600165536, last: 600165537}", "{first: 65536, last: 99999}",
+		"{first: 1000000000, last: 1000000000}", "{first: 2000000001, last: 2100000000}"} {
 		if _, err := Load(writeConfig(t, withEFSHomes(t, goodEFSHomes+"    uid_range: "+r+"\n"))); err != nil {
 			t.Errorf("%s was refused: %v", r, err)
 		}
@@ -109,12 +114,12 @@ func TestARangeClearOfTheGuestImagesIDsLoads(t *testing.T) {
 func TestACephFSHomesBlockLoads(t *testing.T) {
 	t.Parallel()
 
-	cfg, err := Load(writeConfig(t, withEFSHomes(t, "homes:\n  backend: cephfs\n")))
+	cfg, err := Load(writeConfig(t, withEFSHomes(t, goodCephFSHomes)))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
 
-	if h := cfg.Server.Workspaces.Homes; h == nil || h.Backend != HomesCephFS || h.EFS != nil {
+	if h := cfg.Server.Workspaces.Homes; h == nil || h.Backend != HomesCephFS || h.EFS != nil || h.CephFS == nil {
 		t.Fatalf("the homes block was not read: %+v", h)
 	}
 }

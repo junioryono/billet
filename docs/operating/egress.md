@@ -80,7 +80,7 @@ complete   yes
 2. **Converge the host role** from the same release. It adds one rule to the guest firewall, so redirected DNS is not dropped, and that is a change to guest networking, which drains the node once.
 3. **Run `billet check`**, as root. The `egress` line says whether this host can apply a list, or why not, and it fails the check if a tier here has one and it cannot.
 
-A node that cannot apply a list still starts, since it may never be sent one. It refuses a listed launch and says why in its log, and runs open guests unwatched. Placement knows a node's wire and not this, so on a fleet with such a node a listed job's launch can fail there and be reassigned: `billet check` on each node is what finds it first.
+A node that cannot apply a list still starts, since it may never be sent one. It refuses a listed launch and says why in its log, and runs open guests unwatched, except a browser session, which needs its resolver and is refused. Placement knows a node's wire and not this, so on a fleet with such a node a listed job's launch can fail there and be reassigned: `billet check` on each node is what finds it first.
 
 ## When something is refused that should not be
 
@@ -91,6 +91,12 @@ Read what the job was refused in `billet jobs show <lease>`: a name in `refused`
 **A stock guest asks for things of its own.** Before a job's first step, the Ubuntu runner image asks for `ntp.ubuntu.com` (160 times in the minute measured), `entropy.ubuntu.com`, `api.snapcraft.io` and `registry.npmjs.org`. Those appear in `refused` on a job that succeeded; list them only if a job needs them.
 
 **A shared address is shared.** If a listed name resolves to a CDN's address, that address is open to the job for any site it serves, and the list cannot tell them apart. See [what a list does not do](../reference/decisions/adr-028-host-enforced-egress.md#what-this-does-not-do).
+
+## One node per network namespace
+
+The tables a list is enforced in belong to a host's network namespace, not to a deployment, so one node process at a time owns them ([ADR-049](../reference/decisions/adr-049-one-egress-owner.md)). It holds an exclusion under `/run/billet/locks` from before it reads the tables until it ends. A second node on the same host, of another deployment, touches nothing: it applies no list and starts no workspace while the first runs, and logs who owns the tables (their pid and state directory). Once the first has stopped, the second takes the tables only when no device holds the interface of one of the first's guests; until then it waits, and the first's next process takes them back, since the exclusion's record names it as the last owner. A device left behind by a guest that has ended keeps the second waiting: delete it, and the second takes the tables at its next sweep. If the second took the tables while the first was down with no guest's device present, the first is refused until the second stops. Both nodes have to run a release that takes the exclusion: an older one takes none.
+
+`billet check`'s `egress` line says who owns them now: this node, another, nobody, or that it could not tell. It names any guest whose rules hold an interface this node keeps no record of, and whether a device holds it. It fails, where a tier here has a list, when this node would not own the tables: another owns them, a device holds the interface of another's guest there, or of one the last owner records, while nobody does, or any of that could not be told. A node that owns the tables takes the rules an earlier process left off an interface no device holds. On one a device holds it refuses the attach, says so in its log and counts it in `billet_node_egress_foreign_rules_refusals_total`, since the rules may be another deployment's running guest's.
 
 ## If something removes the rules
 

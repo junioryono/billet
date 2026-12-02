@@ -426,41 +426,46 @@ type TierRelease struct {
 }
 
 type Workspace struct {
-	ID             string
-	Owner          string
-	Organisation   string
-	Repository     string
-	Name           string
-	GoldenID       string
-	Volume         string
-	VolumeHolder   string
-	State          string
-	Epoch          int64
-	CurrentCompute string
-	Request        string
-	RequestedBy    string
-	RequestedAt    string
-	ForkedFrom     string
-	ForkView       string
-	Branch         string
-	Recovery       string
-	LastActivityAt string
-	IdleWarnedAt   string
-	CreatedBy      string
-	CreatedAt      string
-	UpdatedAt      string
-	DestroyedAt    string
-	OwnerID        int64
-	OrganisationID int64
-	RepositoryID   int64
-	Network        string
-	TokenRefusal   string
-	SecretsRefusal string
-	RequestGuarded int64
-	RemovalRefusal string
-	Ref            string
-	CloneState     string
-	CloneRefusal   string
+	ID                  string
+	Owner               string
+	Organisation        string
+	Repository          string
+	Name                string
+	GoldenID            string
+	Volume              string
+	VolumeHolder        string
+	State               string
+	Epoch               int64
+	CurrentCompute      string
+	Request             string
+	RequestedBy         string
+	RequestedAt         string
+	ForkedFrom          string
+	ForkView            string
+	Branch              string
+	Recovery            string
+	LastActivityAt      string
+	IdleWarnedAt        string
+	CreatedBy           string
+	CreatedAt           string
+	UpdatedAt           string
+	DestroyedAt         string
+	OwnerID             int64
+	OrganisationID      int64
+	RepositoryID        int64
+	Network             string
+	TokenRefusal        string
+	SecretsRefusal      string
+	RequestGuarded      int64
+	RemovalRefusal      string
+	Ref                 string
+	CloneState          string
+	CloneRefusal        string
+	Conversation        string
+	ConversationResumed int64
+	CheckoutBranch      string
+	ConversationHome    string
+	ResumeHome          string
 }
 
 type WorkspaceCompute struct {
@@ -485,6 +490,19 @@ type WorkspaceCompute struct {
 	GoneProof         string
 	Operator          string
 	Detail            string
+}
+
+type WorkspaceComputeHome struct {
+	ComputeID   string
+	Place       string
+	WorkspaceID string
+	Backend     string
+	OwnerOrg    int64
+	OwnerUser   int64
+	Entity      string
+	State       string
+	RecordedAt  string
+	RevokedAt   string
 }
 
 type WorkspaceGeneration struct {

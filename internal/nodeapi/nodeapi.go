@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/lease"
@@ -187,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 73
+	Version = 76
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -967,6 +968,43 @@ const (
 	// VersionWorkspaceSuspends as their floor. MinVersion does not move.
 	VersionWorkspaceForks = 72
 
+	// VersionHomesProbe is the version from which the plane asks a node that attaches EFS
+	// homes to prove its tunnel reaches every mount target (CommandHomesProbe, #1184):
+	// the command carries billet's own check access point's mount-only credential
+	// (WorkspaceCommand.HomeProbe), and the answer each target's outcome from a closed set
+	// (WorkspaceResult.Probes).
+	//
+	// REFUSED, NEVER SENT BELOW IT: an older node does not know the kind, and the plane
+	// asks only a node at this version, so an older one's tunnel is could-not-tell. Only
+	// this command answers Probes, which an older plane, never sending it, never decodes.
+	// MinVersion does not move.
+	VersionHomesProbe = 73
+
+	// VersionUpgradeClaim is the version from which a node reports its host's
+	// upgrade claim (POST /v1/nodes/{node}/upgrade-claim, UpgradeClaimRequest) once it
+	// has registered and every UpgradeClaimEvery after, so a rollout shows a host a
+	// cordoned transaction left claimed, with the command that clears it, and refuses
+	// a retry the host would refuse (#1256).
+	//
+	// REPORTED, NOT REFUSED, IN BOTH DIRECTIONS: a node sends it only at this version,
+	// since an older plane has no such route, and a plane that has heard nothing from a
+	// node reads its claim as unknown, which refuses nothing. MinVersion does not move.
+	VersionUpgradeClaim = 74
+
+	// VersionPlaneHomes is the version from which a cephfs home is provisioned by the
+	// control plane (#1157, #1214): a start's home delivery carries the subvolume and the
+	// key the plane authorized for that one compute (HomeDelivery.Ceph), and a node that
+	// lists cephfs holds no provisioning identity and hands the key to its guest. The
+	// plane, which alone holds the identity, revokes each compute's key once the compute
+	// is proved gone, whatever its node did or could not do.
+	//
+	// REFUSED, NEVER REPORTED. A node below it provisions homes itself and would ignore a
+	// delivered key, so the plane reads a registration's cephfs only at this version
+	// (negotiatedWorkspaces) and sends a cephfs home only to a process at it; a cephfs
+	// home that carries no key is refused by a node at it, so an older plane's start waits.
+	// A destroy still names its home without a key. MinVersion does not move.
+	VersionPlaneHomes = 75
+
 	// VersionForkRefusals is the version from which a workspace's command names its
 	// owner's GitHub id (WorkspaceCommand.OwnerID), which a host records with the VMM it
 	// starts and stamps on every view it takes of its checkout, so a fork is given only a
@@ -978,8 +1016,13 @@ const (
 	// none recorded, whose views the host then refuses (source_predates); an older plane's
 	// strict decoder would refuse the refusal, so the node answers it as an error below
 	// this version, which the plane asks again. MinVersion does not move.
-	VersionForkRefusals = 73
+	VersionForkRefusals = 76
 )
+
+// UpgradeClaimEvery is how often a node reports its host's upgrade claim: often
+// enough that a claim an operator's resume released stops refusing a retry within
+// a minute, and a report the plane writes to its ledger only when it changes.
+const UpgradeClaimEvery = 30 * time.Second
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.
 type Range struct {
@@ -1795,6 +1838,21 @@ type CommandResult struct {
 
 	// Workspace is a workspace or golden command's answer (VersionWorkspaces).
 	Workspace *WorkspaceResult `json:"workspace,omitempty"`
+}
+
+// UpgradeClaimRequest is a node's report of its host's upgrade claim
+// (VersionUpgradeClaim): internal/upgradeclaim's words in the wire's own shape, so
+// the wire keeps its encoding whatever that package grows.
+type UpgradeClaimRequest struct {
+	State       string `json:"state"`
+	Kind        string `json:"kind,omitempty"`
+	Dir         string `json:"dir,omitempty"`
+	Step        string `json:"step,omitempty"`
+	Failure     string `json:"failure,omitempty"`
+	RolloutID   string `json:"rollout_id,omitempty"`
+	FromVersion string `json:"from_version,omitempty"`
+	ToVersion   string `json:"to_version,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 // MemoryGuard is a node's memory guard as its registration states it (#754).

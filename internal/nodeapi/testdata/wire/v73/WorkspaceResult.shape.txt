@@ -91,5 +91,7 @@ WorkspaceResult.clone.golden_predates tag omitempty
 WorkspaceResult.clone.golden_predates bool
 WorkspaceResult.clone.not_asked tag omitempty
 WorkspaceResult.clone.not_asked bool
-WorkspaceResult.fork_refused tag omitempty
-WorkspaceResult.fork_refused string
+WorkspaceResult.probes tag omitempty
+WorkspaceResult.probes slice
+WorkspaceResult.probes[].target string
+WorkspaceResult.probes[].outcome string

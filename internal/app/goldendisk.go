@@ -38,9 +38,12 @@ func (d cephRootDisk) ReclaimGolden(ctx context.Context, builder, deployment str
 }
 
 // reclaimRefusal is the store's refusal of a golden still in use, or of a name a
-// reclaim retired, by a reclaim or a publication, in the provider's words.
+// reclaim retired, by a reclaim or a publication, or a publication's generation found
+// already taken (#1267), in the provider's words.
 func reclaimRefusal(err error) error {
 	switch {
+	case errors.Is(err, ceph.ErrGenerationTaken):
+		return fmt.Errorf("%w: %w", firecracker.ErrGenerationTaken, err)
 	case errors.Is(err, ceph.ErrGoldenRetired):
 		return fmt.Errorf("%w: %w", provider.ErrGoldenRetired, err)
 	case errors.Is(err, ceph.ErrGoldenOpen):
@@ -52,10 +55,10 @@ func reclaimRefusal(err error) error {
 
 // PublishRoot publishes a builder's root disk as its golden, a name a reclaim retired
 // answered as the provider's ErrGoldenRetired.
-func (d cephRootDisk) PublishRoot(ctx context.Context, name, golden string, meta map[string]string) (string,
-	error,
-) {
-	ref, err := d.Client.PublishRoot(ctx, name, golden, meta)
+func (d cephRootDisk) PublishRoot(ctx context.Context, name, golden, generation string,
+	meta map[string]string,
+) (string, error) {
+	ref, err := d.Client.PublishRoot(ctx, name, golden, generation, meta)
 
 	return ref, reclaimRefusal(err)
 }

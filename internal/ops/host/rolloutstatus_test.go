@@ -234,6 +234,7 @@ func TestRolloutStatusJSONPinsTheReport(t *testing.T) {
 		epochs["epyc-2"] = registerStatusNode(t, db, "epyc-2", "v0.9.3", statusDigestA, "inc-2a")
 		epochs["outside-1"] = registerStatusNode(t, db, "outside-1", "v0.9.3", statusDigestA, "inc-o")
 		markStatusNodeGone(t, db, "outside-1", epochs["outside-1"])
+		keepStatusClaim(t, db, "epyc-2", epochs["epyc-2"], cordonedClaim)
 
 		store := rollout.New(db)
 
@@ -311,11 +312,14 @@ func TestRolloutStatusJSONPinsTheReport(t *testing.T) {
 		},
 		Registrations: []rolloutStatusRegistration{
 			{Name: "epyc-1", Live: true, Epoch: epochs["epyc-1"], Incarnation: "inc-1c",
-				Release: "v0.9.4", Digest: statusDigestB, HighestRelease: "v0.9.4"},
+				Release: "v0.9.4", Digest: statusDigestB, HighestRelease: "v0.9.4",
+				UpgradeClaim: rolloutStatusClaim{State: "unknown"}},
 			{Name: "epyc-2", Live: true, Epoch: epochs["epyc-2"], Incarnation: "inc-2a",
-				Release: "v0.9.3", Digest: statusDigestA, HighestRelease: "v0.9.4"},
+				Release: "v0.9.3", Digest: statusDigestA, HighestRelease: "v0.9.4",
+				UpgradeClaim: statusClaim("epyc-2", cordonedClaim)},
 			{Name: "outside-1", Live: false, Epoch: epochs["outside-1"], Incarnation: "inc-o",
-				Release: "v0.9.3", Digest: statusDigestA, HighestRelease: "v0.9.3"},
+				Release: "v0.9.3", Digest: statusDigestA, HighestRelease: "v0.9.3",
+				UpgradeClaim: rolloutStatusClaim{State: "unknown"}},
 		},
 	}
 
@@ -346,7 +350,10 @@ func TestRolloutStatusJSONPinsTheReport(t *testing.T) {
 		"rollout.policy": {"allow_downgrade", "cohort", "failure_budget"},
 		"nodes[0]": {"attempts", "blocker", "converged_digest", "dispatch_epoch", "exempt_reason", "last_refusal",
 			"next_attempt_at", "node", "phase", "prior_release", "rollback_result", "updated_at"},
-		"registrations[0]": {"digest", "epoch", "highest_release", "incarnation", "live", "name", "release"},
+		"registrations[0]": {"digest", "epoch", "highest_release", "incarnation", "live", "name", "release",
+			"upgrade_claim"},
+		"registrations[0].upgrade_claim": {"dir", "failure", "from_version", "kind", "reason", "remedy",
+			"rollout_id", "state", "step", "to_version"},
 	}
 
 	got := map[string][]string{
@@ -356,6 +363,8 @@ func TestRolloutStatusJSONPinsTheReport(t *testing.T) {
 		"rollout.policy":   keysOf(t, objectAt(t, raw["rollout"], "policy")),
 		"nodes[0]":         keysOf(t, firstOf(t, raw["nodes"])),
 		"registrations[0]": keysOf(t, firstOf(t, raw["registrations"])),
+		"registrations[0].upgrade_claim": keysOf(t, objectAt(t, firstOf(t, raw["registrations"]),
+			"upgrade_claim")),
 	}
 
 	for object, keys := range wantKeys {

@@ -2,62 +2,108 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/netip"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/node"
 	"github.com/junioryono/billet/internal/nodeapi"
-	"github.com/junioryono/billet/internal/store/ceph"
 )
 
-// cephHomes attaches a workspace owner's home on the node's CephFS homes volume
-// (node.ceph.homes, #513): a key for each compute, proved confined to the owner's
-// subvolume before it is handed out, and revoked once that compute's VMM is gone.
+// cephHomesWhere is where a node's cephfs homes are, in its records' terms: the control
+// plane's, which provisions each and revokes each key (#1157). A record a node wrote when
+// it provisioned homes itself names a cluster, and is could-not-tell here, held for an
+// operator, since its key was minted by an identity no row of the ledger names.
+const cephHomesWhere = node.HomeGivenByControlPlane
+
+// cephHomes carries a workspace owner's cephfs home to its guest (node.ceph.homes,
+// #513): the subvolume and the key the control plane authorized for the compute alone,
+// which the node hands the guest's root receiver, and the cluster's public network, which
+// the guest's egress is given by the storage mark the host's guard admits.
+//
+// IT HOLDS NO IDENTITY (#1157): nothing here can make, read or revoke a key, so a node
+// at any site holds nothing that reaches another owner's home; the control plane revokes
+// each compute's key once its compute is proved gone (#1214).
 type cephHomes struct {
-	homes *ceph.Homes
+	network []netip.Prefix
 }
 
-// Where is the cluster, by its fsid, and the volume and group this node's homes are in.
-func (c cephHomes) Where(ctx context.Context) (string, error) { return c.homes.Where(ctx) }
+// Where is the control plane's, which provisions every cephfs home.
+func (cephHomes) Where(context.Context) (string, error) { return cephHomesWhere, nil }
 
-// Attach provisions the owner's home and the key compute mounts it with.
-func (c cephHomes) Attach(ctx context.Context, compute string, req agentauth.HomeRequest) (node.HomeAttachment,
+// Attach hands the guest the home the control plane provisioned for compute, refusing one
+// carrying no key, one whose key is not this compute's, and one whose monitors the guest
+// could not reach.
+func (c cephHomes) Attach(_ context.Context, compute string, req agentauth.HomeRequest) (node.HomeAttachment,
 	error,
 ) {
-	home, err := c.homes.Ensure(ctx, req.Owner, compute)
-	if err != nil {
+	if req.Ceph == nil {
+		return node.HomeAttachment{}, errors.New("the control plane provisions every cephfs home and this start " +
+			"carries no key; upgrade the control plane")
+	}
+
+	home := *req.Ceph
+	if err := home.Validate(); err != nil {
 		return node.HomeAttachment{}, err
+	}
+
+	// THIS COMPUTE'S KEY AND NO OTHER: a key is authorized per compute and named for it
+	// (ceph.Homes.Entity), so one naming another compute is another guest's.
+	if !strings.HasSuffix(home.Entity, "-"+compute) {
+		return node.HomeAttachment{}, fmt.Errorf("the cephfs home's key %s is not compute %s's", home.Entity, compute)
+	}
+
+	// A GUEST REACHES ONLY node.ceph.homes.public_network, so a monitor outside it is one
+	// the mount would try and never reach: refused here, naming the setting.
+	for _, m := range home.Monitors {
+		if !slices.ContainsFunc(c.network, func(p netip.Prefix) bool { return p.Contains(m.Addr()) }) {
+			return node.HomeAttachment{}, fmt.Errorf("the cephfs home's monitor %s is outside "+
+				"node.ceph.homes.public_network %v, so its guest could not reach it", m, c.network)
+		}
 	}
 
 	return node.HomeAttachment{
 		Guest:   agentauth.GuestHome{Kind: agentauth.HomeKindCephFS, Ceph: &home},
-		Storage: c.homes.Network(),
-		Where:   c.homes.WhereOf(home.FSID),
+		Storage: slices.Clone(c.network),
+		Where:   cephHomesWhere,
 	}, nil
 }
 
-// Detach revokes the key compute mounted the owner's home with.
-func (c cephHomes) Detach(ctx context.Context, compute string, req agentauth.HomeRequest) error {
-	return c.homes.Revoke(ctx, req.Owner, compute)
-}
+// Detach holds nothing to let go of: the key is the control plane's to revoke, once the
+// compute is proved gone, and its guest held the only copy.
+func (cephHomes) Detach(context.Context, string, agentauth.HomeRequest) error { return nil }
 
-// NodeHomes is the home backends a node provisions, by kind: cephfs where its
-// node.ceph.homes names a volume. A block that cannot be built fails the node's start,
-// as a misconfigured ceph block does, rather than leaving a node that says it runs
-// workspaces and can give none its home.
-func NodeHomes(cfg *config.Config, deployment string) (map[string]node.HomeAttacher, error) {
-	if cfg.Node == nil || cfg.Node.Ceph == nil || cfg.Node.Ceph.Homes == nil {
-		return map[string]node.HomeAttacher{}, nil
+// NodeHomes is the home backends a node carries, by kind: cephfs where its
+// node.ceph.homes names the cluster's public network, and efs where its node.efs_homes
+// names a file system. A block that cannot be built fails the node's start, as a
+// misconfigured ceph block does, rather than leaving a node that says it runs workspaces
+// and can give none its home.
+func NodeHomes(cfg *config.Config) (map[string]node.HomeAttacher, error) {
+	out := map[string]node.HomeAttacher{}
+
+	if cfg.Node == nil {
+		return out, nil
 	}
 
-	homes, err := ceph.NewHomes(*cfg.Node.Ceph, deployment)
-	if err != nil {
-		return nil, fmt.Errorf("node.ceph.homes: %w", err)
+	if cfg.Node.Ceph != nil && cfg.Node.Ceph.Homes != nil {
+		network, err := config.CephPublicNetwork(cfg.Node.Ceph.Homes.PublicNetwork)
+		if err != nil {
+			return nil, fmt.Errorf("node.ceph.homes: %w", err)
+		}
+
+		out[config.HomesCephFS] = cephHomes{network: network}
 	}
 
-	return map[string]node.HomeAttacher{config.HomesCephFS: cephHomes{homes: homes}}, nil
+	if cfg.Node.EFSHomes != nil {
+		out[config.HomesEFS] = newEFSHomes(*cfg.Node.EFSHomes)
+	}
+
+	return out, nil
 }
 
 // NodeHomeRecords is the directory a node records each compute's home in, under its
@@ -95,7 +141,7 @@ func homeBackends(homes map[string]node.HomeAttacher) []nodeapi.HomeBackend {
 
 	var out []nodeapi.HomeBackend
 
-	for _, kind := range []string{config.HomesCephFS} {
+	for _, kind := range []string{config.HomesCephFS, config.HomesEFS} {
 		if _, ok := homes[kind]; ok {
 			out = append(out, nodeapi.HomeBackend{Kind: kind})
 		}

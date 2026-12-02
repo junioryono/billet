@@ -71,6 +71,9 @@ type scriptedWire struct {
 	// clone is what every ask of what became of a clone answers, nil for an answer that
 	// carries none (could-not-tell).
 	clone *nodeapi.CloneOutcome
+	// probes is what every EFS homes probe answers, nil for every target the probe names
+	// reached.
+	probes []nodeapi.HomeProbeTarget
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -78,6 +81,9 @@ type scriptedWire struct {
 	others  []string
 	wires   map[string]int
 	offline map[string]bool
+	// wireReads, when set, are what successive reads of ctlNode's target answer, one each,
+	// before wires is asked: a process that changes between two reads of one pass.
+	wireReads []int
 
 	mu    sync.Mutex
 	asked []nodeapi.Command
@@ -104,6 +110,10 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 	wire, said := w.wires[name]
 	if !said {
 		wire = nodeapi.Version
+	}
+
+	if name == ctlNode && len(w.wireReads) > 0 {
+		wire, w.wireReads = w.wireReads[0], w.wireReads[1:]
 	}
 
 	return nodeplane.WorkspaceTarget{Node: name, Incarnation: w.incarnation, LedgerEpoch: w.epoch,
@@ -235,6 +245,15 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 		}
 	case nodeapi.CommandWorkspaceClone:
 		res.Workspace.Clone = w.clone
+	case nodeapi.CommandHomesProbe:
+		res.Workspace.Probes = w.probes
+
+		if w.probes == nil && body.HomeProbe != nil && body.HomeProbe.EFS != nil {
+			for _, mt := range body.HomeProbe.EFS.MountTargets {
+				res.Workspace.Probes = append(res.Workspace.Probes,
+					nodeapi.HomeProbeTarget{Target: mt, Outcome: nodeapi.ProbeReached})
+			}
+		}
 	}
 
 	return res, incarnation, nil

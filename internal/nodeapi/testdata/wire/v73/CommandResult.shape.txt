@@ -119,5 +119,7 @@ CommandResult.workspace.clone.golden_predates tag omitempty
 CommandResult.workspace.clone.golden_predates bool
 CommandResult.workspace.clone.not_asked tag omitempty
 CommandResult.workspace.clone.not_asked bool
-CommandResult.workspace.fork_refused tag omitempty
-CommandResult.workspace.fork_refused string
+CommandResult.workspace.probes tag omitempty
+CommandResult.workspace.probes slice
+CommandResult.workspace.probes[].target string
+CommandResult.workspace.probes[].outcome string

@@ -167,6 +167,10 @@ type record struct {
 	repository string
 	// secrets is the identity of the set of secrets its guest holds (#1008), nil for none.
 	secrets *guestsecrets.Set
+	// conversation is what its agent was started on (#1037), empty for one of its own, and
+	// resume whether it was resumed rather than begun.
+	conversation string
+	resume       bool
 }
 
 // How a simulated guest was handed its token.

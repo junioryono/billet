@@ -347,11 +347,24 @@ server:
   #     # EACH OWNER'S CREDENTIAL HOME (#513): the agent's configuration directory,
   #     # shared by every workspace of its owner and outside every golden and fork.
   #     # Set, a workspace starts only with its owner's home, and is placed only on a
-  #     # node that attaches this backend. cephfs is each workspace node's
-  #     # node.ceph.homes; efs is one EFS file system the control plane provisions an
-  #     # access point per owner on, minting each workspace a credential for that one
-  #     # access point (#1176, #1177). `billet check` proves the file system's
-  #     # deny-only policy, its encryption and mount targets, and the client role.
+  #     # node that attaches this backend. cephfs is one CephFS volume the control
+  #     # plane provisions a subvolume per owner in, with the identity below, giving
+  #     # each workspace a key of its own for that one home and revoking it once the
+  #     # workspace's VMM is proved gone (#1157, #1214); a node holds no identity, only
+  #     # node.ceph.homes.public_network. efs is one EFS file system the control plane
+  #     # provisions an access point per owner on, minting each workspace a credential
+  #     # for that one access point (#1176, #1177). `billet check` proves the file
+  #     # system's deny-only policy, its encryption and mount targets, and the client
+  #     # role; for cephfs, the volume, its pools' quotas and the identity's narrow caps.
+  #     #
+  #     # homes:
+  #     #   backend: cephfs
+  #     #   cephfs:
+  #     #     fs: homes
+  #     #     group: billet                    # required: one per deployment; no '-' or '_'
+  #     #     user: billet-homes-homes-billet  # the default, billet-homes-<fs>-<group>; never admin or the rbd user
+  #     #     keyring_path: /etc/ceph/ceph.client.billet-homes-homes-billet.keyring
+  #     #     size: 1GiB                       # each home's quota
   #     homes:
   #       backend: efs
   #       efs:
@@ -1070,20 +1083,29 @@ node:
     image_pool: billet-images
     cache_pool: billet-cache
 
-    # WORKSPACE OWNERS' CREDENTIAL HOMES (#513): a CephFS subvolume per owner,
-    # provisioned by an identity of its own whose caps reach only the volumes
-    # module's subvolume commands in one group. A guest mounts its owner's home
-    # with a key confined to it, and reaches public_network on Ceph's ports and
-    # nothing else internal. The volume's data pool needs a quota: a home's own is
-    # enforced by its client, which is the guest. See
+    # WORKSPACE OWNERS' CREDENTIAL HOMES ON CEPHFS (#513): the cluster's public
+    # network, which a guest carrying a home reaches on Ceph's ports and nothing
+    # else internal. The control plane provisions each home and hands this node only
+    # the key its workspace's guest mounts with (server.workspaces.homes.cephfs,
+    # #1157); this node holds no identity that provisions homes. See
     # docs/operating/credential-homes.md.
     #
     # homes:
-    #   fs: homes
-    #   group: billet                    # required: one per deployment; no '-' or '_'
-    #   user: billet-homes-homes-billet  # the default, billet-homes-<fs>-<group>; never admin or the rbd user
-    #   size: 1GiB                       # each home's quota
     #   public_network: [10.20.0.0/24]   # the cluster's public network
+
+  # THE EFS FILE SYSTEM THIS NODE CARRIES ITS WORKSPACES' OWNERS' HOMES TO
+  # (#1178), when server.workspaces.homes is `efs`: the same region and
+  # file_system_id, which a node beside the server is refused if it differs. The
+  # node makes a tunnel per workspace from a listener on the guest's gateway to the
+  # file system's mount targets on TCP 2049, under a credential the control plane
+  # minted for the owner's one access point; the guest mounts its home with its
+  # kernel's NFS client and holds no credential. A home on any other file system is
+  # refused. Absent, the node attaches no EFS home and says none at registration.
+  # See docs/deploying/efs-homes.md.
+  #
+  # efs_homes:
+  #   region: us-west-2
+  #   file_system_id: fs-0123456789abcdef0
 
   # THE PER-JOB CACHE API, bound to one literal address on the Firecracker guest
   # bridge. It is optional; without it guests still boot from Ceph but workflows

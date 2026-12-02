@@ -1207,6 +1207,7 @@ func TestTheUnmarkedDropExemptsOnlyTheNodesOwnGuestNetworks(t *testing.T) {
 			// THROUGH THE OPTION THE NODE IS BUILT WITH, so one that told the host nothing
 			// fails here.
 			h := NewHost(filepath.Join(t.TempDir(), "egress"), slog.Default(), WithRunner(c.f.run),
+				WithExclusionFile(filepath.Join(t.TempDir(), "egress.lock")),
 				WithGateway(func(name string) (netip.Prefix, error) {
 					addr, ok := c.bridges[name]
 

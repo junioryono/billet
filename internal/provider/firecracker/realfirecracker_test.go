@@ -16,6 +16,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/deploymentid"
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/realsandbox"
 )
 
 // selftestDeployment is the identity the real-host tests own their jails under.
@@ -97,7 +98,10 @@ func TestRealFirecrackerLaunchAndDestroy(t *testing.T) {
 	t.Cleanup(func() {
 		// WithoutCancel: the test context is done by the time cleanup runs, and a
 		// cleanup that cannot run leaves a microVM, a jail, a tap and a mapped disk.
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), name); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := p.Destroy(ctx, name); err != nil {
 			t.Errorf("cleanup: %v", err)
 		}
 	})
@@ -187,7 +191,10 @@ func TestRealFirecrackerDestroyLeavesNothing(t *testing.T) {
 	// A BACKSTOP FOR AN ASSERTION THAT STOPS THE TEST before its own Destroy: this
 	// node runs jobs beside it. Destroy of a microVM already gone is success.
 	t.Cleanup(func() {
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), name); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := p.Destroy(ctx, name); err != nil {
 			t.Errorf("cleanup: %v", err)
 		}
 	})
@@ -241,7 +248,7 @@ func TestRealFirecrackerDestroyLeavesNothing(t *testing.T) {
 	// the claim directory is what says whether it came back.
 	if left, err := p.claimedBy(name); err != nil {
 		t.Errorf("read what %s still holds: %v", name, err)
-	} else if left != (resources{}) {
+	} else if !left.zero() {
 		t.Errorf("%s still holds %+v after its destroy", name, left)
 	}
 
@@ -260,13 +267,22 @@ type realHost struct {
 }
 
 // requireRealHost skips unless this machine can launch a microVM for real, saying
-// which part is missing when it cannot.
+// which part is missing when it cannot; and where it can, runs the test in a sandbox of
+// its own (internal/realsandbox), never beside a production node in the host's network
+// namespace (#1254, #1257).
+//
+// THE SANDBOX IS THE BRIDGE, THE CHROOT BASE AND THE JAIL UIDS: its own bridge and
+// dnsmasq, a chroot base, so a snapshot store, claims and lifecycle locks, of its own,
+// and a jail-uid range apart from a production node's. Called in the machine's own
+// namespace, it builds one and runs this test again inside it, ending this run; a
+// workspace's veth, the workspace and egress tables a restore makes are then the
+// sandbox's, and go with it.
 func requireRealHost(t *testing.T) realHost {
 	t.Helper()
 
 	// NOT PARALLEL, and deliberately: these share the host's jailer, its cgroup
-	// tree, its bridge and its ceph pools, which is precisely the process-global
-	// state the package's testing rules say must run alone.
+	// tree and its ceph pools, which is precisely the process-global state the
+	// package's testing rules say must run alone.
 	if os.Geteuid() != 0 {
 		t.Skip("not root: the jailer chroots, mknods a device node and attaches a tap")
 	}
@@ -281,15 +297,7 @@ func requireRealHost(t *testing.T) realHost {
 			"written image@snapshot, to run this")
 	}
 
-	bridge := os.Getenv("BILLET_TEST_BRIDGE")
-	if bridge == "" {
-		t.Skip("set BILLET_TEST_BRIDGE to a bridge on this host to run this")
-	}
-
-	cfg := config.FirecrackerConfig{
-		KernelImage: os.Getenv("BILLET_TEST_KERNEL"),
-		Bridge:      bridge,
-	}
+	cfg := config.FirecrackerConfig{KernelImage: os.Getenv("BILLET_TEST_KERNEL")}
 	cfg.Normalize()
 
 	if cfg.KernelImage == "" {
@@ -302,13 +310,26 @@ func requireRealHost(t *testing.T) realHost {
 		}
 	}
 
+	disk := realDisk(t)
+
+	// EVERYTHING ABOVE SKIPS BEFORE ANY SANDBOX IS MADE.
+	sandbox := realsandbox.Enter(t)
+
+	cfg.Bridge, cfg.ChrootBase = sandbox.Bridge, sandbox.ChrootBase
+	cfg.JailUIDMin, cfg.JailUIDCount = sandbox.JailUIDMin, sandbox.JailUIDCount
+	disk.bin = sandbox.RBD
+
+	if disk.bin == "" {
+		t.Fatal("the sandbox has no rbd, and this host's ceph pools were named")
+	}
+
 	if errs := config.CheckFirecracker(cfg); len(errs) > 0 {
-		t.Skipf("the environment does not describe a usable host: %v", errs)
+		t.Fatalf("the sandbox does not describe a usable host: %v", errs)
 	}
 
 	return realHost{
 		cfg:   cfg,
-		disk:  realDisk(t),
+		disk:  disk,
 		image: image,
 		lease: freshLease(t),
 	}
@@ -333,12 +354,16 @@ func realDisk(t *testing.T) rbdDisk {
 		t.Skip("set BILLET_TEST_IMAGE_POOL to the ceph pool golden images live in")
 	}
 
-	return rbdDisk{images: images, cache: pool, id: os.Getenv("BILLET_TEST_CEPH_USER")}
+	return rbdDisk{bin: "rbd", images: images, cache: pool, id: os.Getenv("BILLET_TEST_CEPH_USER")}
 }
 
 // rbdDisk is the smallest thing that satisfies RootDisk against a live cluster.
 type rbdDisk struct {
+	// bin is the rbd to run: a sandbox's, in the host's network namespace.
+	bin               string
 	images, cache, id string
+	// loseSnapshotAnswer has a publication's snapshot taken and its answer lost (#1267).
+	loseSnapshotAnswer bool
 }
 
 // growthCapacity chooses a test capacity one GiB beyond the source device. Since
@@ -347,7 +372,7 @@ type rbdDisk struct {
 func (d rbdDisk) growthCapacity(t *testing.T, image string) config.ByteSize {
 	t.Helper()
 
-	out, err := exec.CommandContext(t.Context(), "rbd", d.args("--format", "json", "info",
+	out, err := exec.CommandContext(t.Context(), d.bin, d.args("--format", "json", "info",
 		d.images+"/"+image)...).Output()
 	if err != nil {
 		t.Fatalf("inspect the source image before the growth test: %v", err)
@@ -382,13 +407,13 @@ func (d rbdDisk) ResolveGeneration(_ context.Context, image, _ string) (string, 
 func (d rbdDisk) CloneRoot(
 	ctx context.Context, image, name string, capacity config.ByteSize,
 ) (string, error) {
-	if err := exec.CommandContext(ctx, "rbd", d.args("clone",
+	if err := exec.CommandContext(ctx, d.bin, d.args("clone",
 		d.images+"/"+image, d.cache+"/"+name)...).Run(); err != nil {
 		return "", err
 	}
 
 	if capacity > 0 {
-		out, err := exec.CommandContext(ctx, "rbd", d.args("--format", "json", "info",
+		out, err := exec.CommandContext(ctx, d.bin, d.args("--format", "json", "info",
 			d.cache+"/"+name)...).Output()
 		if err != nil {
 			return "", err
@@ -402,14 +427,14 @@ func (d rbdDisk) CloneRoot(
 
 		sizeMiB := (int64(capacity)-1)/int64(config.MiB) + 1
 		if info.Size < int64(capacity) {
-			if err := exec.CommandContext(ctx, "rbd", d.args("resize", "--size",
+			if err := exec.CommandContext(ctx, d.bin, d.args("resize", "--size",
 				fmt.Sprintf("%dM", sizeMiB), d.cache+"/"+name)...).Run(); err != nil {
 				return "", err
 			}
 		}
 	}
 
-	out, err := exec.CommandContext(ctx, "rbd", d.args("device", "map",
+	out, err := exec.CommandContext(ctx, d.bin, d.args("device", "map",
 		d.cache+"/"+name)...).Output()
 	if err != nil {
 		return "", err
@@ -479,7 +504,7 @@ func (d rbdDisk) DiscardRoot(ctx context.Context, name string) error {
 	var unmapErr error
 
 	for attempt := range attempts {
-		out, err := exec.CommandContext(ctx, "rbd", d.args("device", "unmap", spec)...).CombinedOutput()
+		out, err := exec.CommandContext(ctx, d.bin, d.args("device", "unmap", spec)...).CombinedOutput()
 		if err == nil {
 			unmapErr = nil
 
@@ -515,7 +540,7 @@ func (d rbdDisk) DiscardRoot(ctx context.Context, name string) error {
 		return unmapErr
 	}
 
-	if out, err := exec.CommandContext(ctx, "rbd", d.args("rm", spec)...).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, d.bin, d.args("rm", spec)...).CombinedOutput(); err != nil {
 		// An image that is already gone is success, for the same reason.
 		if !strings.Contains(string(out), "No such file or directory") {
 			return fmt.Errorf("remove %s: %w: %s", spec, err, strings.TrimSpace(string(out)))
@@ -530,7 +555,7 @@ func (d rbdDisk) DiscardRoot(ctx context.Context, name string) error {
 func (d rbdDisk) assertGone(t *testing.T, name string) {
 	t.Helper()
 
-	out, err := exec.CommandContext(t.Context(), "rbd", d.args("--format", "json", "device",
+	out, err := exec.CommandContext(t.Context(), d.bin, d.args("--format", "json", "device",
 		"list")...).Output()
 	if err != nil {
 		t.Fatalf("list RBD mappings after Destroy: %v", err)
@@ -548,7 +573,7 @@ func (d rbdDisk) assertGone(t *testing.T, name string) {
 		}
 	}
 
-	out, err = exec.CommandContext(t.Context(), "rbd", d.args("--format", "json", "ls",
+	out, err = exec.CommandContext(t.Context(), d.bin, d.args("--format", "json", "ls",
 		d.cache)...).Output()
 	if err != nil {
 		t.Fatalf("list cache-pool images after Destroy: %v", err)
@@ -590,15 +615,28 @@ func (d rbdDisk) GoldenNameFree(context.Context, string) error { return nil }
 // real test's generation while it runs.
 func (d rbdDisk) GoldenSourceLive(context.Context, string) error { return nil }
 
-func (d rbdDisk) PublishRoot(ctx context.Context, name, golden string, meta map[string]string) (string, error) {
-	generation := "g" + time.Now().UTC().Format("20060102150405")
+// FreeGeneration is the store's grammar for a generation (ceph.FreeGeneration), the clone
+// holding no snapshot of the name: a fresh builder's clone holds none.
+func (d rbdDisk) FreeGeneration(_ context.Context, _ string, at time.Time) (string, error) {
+	return "g" + at.UTC().Format("20060102150405"), nil
+}
 
-	if out, err := exec.CommandContext(ctx, "rbd", d.args("snap", "create",
+func (d rbdDisk) PublishRoot(ctx context.Context, name, golden, generation string, meta map[string]string) (string,
+	error,
+) {
+	if out, err := exec.CommandContext(ctx, d.bin, d.args("snap", "create",
 		d.cache+"/"+name+"@"+generation)...).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("snapshot %s: %w: %s", name, err, strings.TrimSpace(string(out)))
 	}
 
-	if out, err := exec.CommandContext(ctx, "rbd", d.args("rename",
+	// A SNAPSHOT THE CLUSTER APPLIED WHOSE ANSWER WAS LOST (#1267), when a test asks: the
+	// clone carries it, and the publication answers an error, as the store's does when
+	// its `snap create` is cut short after the cluster applied it.
+	if d.loseSnapshotAnswer {
+		return "", errors.New("snapshot " + name + ": rbd did not answer: the test lost its answer")
+	}
+
+	if out, err := exec.CommandContext(ctx, d.bin, d.args("rename",
 		d.cache+"/"+name, d.cache+"/"+golden)...).CombinedOutput(); err != nil {
 		// UNDONE AS THE STORE UNDOES IT, so the builder's discard can still remove
 		// its clone: a clone that keeps a snapshot is one rbd rm refuses.
@@ -613,7 +651,7 @@ func (d rbdDisk) PublishRoot(ctx context.Context, name, golden string, meta map[
 			continue
 		}
 
-		if out, err := exec.CommandContext(ctx, "rbd", d.args("image-meta", "set", d.cache+"/"+golden,
+		if out, err := exec.CommandContext(ctx, d.bin, d.args("image-meta", "set", d.cache+"/"+golden,
 			"billet.golden."+key, meta[key])...).CombinedOutput(); err != nil {
 			labelErr := fmt.Errorf("label %s: %w: %s", golden, err, strings.TrimSpace(string(out)))
 
@@ -628,13 +666,26 @@ func (d rbdDisk) PublishRoot(ctx context.Context, name, golden string, meta map[
 func (d rbdDisk) WithdrawRoot(ctx context.Context, ref, name string) error {
 	golden, generation, _ := strings.Cut(ref, "@")
 
-	if out, err := exec.CommandContext(ctx, "rbd", d.args("rename",
+	if out, err := exec.CommandContext(ctx, d.bin, d.args("rename",
 		d.cache+"/"+golden, d.cache+"/"+name)...).CombinedOutput(); err != nil &&
 		!strings.Contains(string(out), "No such file or directory") {
 		return fmt.Errorf("rename %s back to %s: %w: %s", golden, name, err, strings.TrimSpace(string(out)))
 	}
 
-	if out, err := exec.CommandContext(ctx, "rbd", d.args("snap", "rm",
+	if out, err := exec.CommandContext(ctx, d.bin, d.args("snap", "rm",
+		d.cache+"/"+name+"@"+generation)...).CombinedOutput(); err != nil &&
+		!strings.Contains(string(out), "No such file or directory") {
+		return fmt.Errorf("remove %s@%s: %w: %s", name, generation, err, strings.TrimSpace(string(out)))
+	}
+
+	return nil
+}
+
+// RemoveRootGeneration removes a capture's generation from a builder's clone by its
+// exact name, as the store's (ceph.RemoveRootGeneration) does, without breaking the
+// kernel client's lock; an absent clone or snapshot is nothing to remove.
+func (d rbdDisk) RemoveRootGeneration(ctx context.Context, name, generation string) error {
+	if out, err := exec.CommandContext(ctx, d.bin, d.args("--rbd_blocklist_on_break_lock", "false", "snap", "rm",
 		d.cache+"/"+name+"@"+generation)...).CombinedOutput(); err != nil &&
 		!strings.Contains(string(out), "No such file or directory") {
 		return fmt.Errorf("remove %s@%s: %w: %s", name, generation, err, strings.TrimSpace(string(out)))
@@ -644,12 +695,12 @@ func (d rbdDisk) WithdrawRoot(ctx context.Context, ref, name string) error {
 }
 
 func (d rbdDisk) CloneGolden(ctx context.Context, ref, name string) (string, error) {
-	if out, err := exec.CommandContext(ctx, "rbd", d.args("clone",
+	if out, err := exec.CommandContext(ctx, d.bin, d.args("clone",
 		d.cache+"/"+ref, d.cache+"/"+name)...).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("clone %s: %w: %s", ref, err, strings.TrimSpace(string(out)))
 	}
 
-	out, err := exec.CommandContext(ctx, "rbd", d.args("device", "map", d.cache+"/"+name)...).Output()
+	out, err := exec.CommandContext(ctx, d.bin, d.args("device", "map", d.cache+"/"+name)...).Output()
 	if err != nil {
 		return "", err
 	}
@@ -661,13 +712,36 @@ func (d rbdDisk) CloneGolden(ctx context.Context, ref, name string) (string, err
 // of it is gone.
 func (d rbdDisk) removeGolden(ctx context.Context, golden string) error {
 	for _, args := range [][]string{{"snap", "purge", d.cache + "/" + golden}, {"rm", d.cache + "/" + golden}} {
-		if out, err := exec.CommandContext(ctx, "rbd", d.args(args...)...).CombinedOutput(); err != nil &&
+		if out, err := exec.CommandContext(ctx, d.bin, d.args(args...)...).CombinedOutput(); err != nil &&
 			!strings.Contains(string(out), "No such file or directory") {
 			return fmt.Errorf("%s %s: %w: %s", args[0], golden, err, strings.TrimSpace(string(out)))
 		}
 	}
 
 	return nil
+}
+
+// teardownContext bounds one step of a real test's teardown, outliving the test's own
+// context: a step that stalls is said, and the steps after it still run. Every
+// Destroy a real test's cleanup makes is bounded by it, since the claims lock it takes
+// is waited for only within its context (#1266).
+func teardownContext(t *testing.T) (context.Context, context.CancelFunc) {
+	t.Helper()
+
+	return context.WithTimeout(context.WithoutCancel(t.Context()), 3*time.Minute)
+}
+
+// destroyWithin destroys name within teardownContext's bound, saying what failed as
+// what the cleanup was for.
+func destroyWithin(t *testing.T, p *Provider, name, what string) {
+	t.Helper()
+
+	ctx, cancel := teardownContext(t)
+	defer cancel()
+
+	if _, err := p.Destroy(ctx, name); err != nil {
+		t.Errorf("%s %s: %v", what, name, err)
+	}
 }
 
 // freshLease is a lease id of the shape alloc mints, unique per run so a previous

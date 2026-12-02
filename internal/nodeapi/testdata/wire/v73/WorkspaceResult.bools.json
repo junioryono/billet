@@ -57,7 +57,12 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.absent": {
     "absent": true,
@@ -117,7 +122,12 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.checkout_unread": {
     "evidence": {
@@ -177,7 +187,12 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.checkout_unsaved": {
     "evidence": {
@@ -237,7 +252,12 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.clone.golden_predates": {
     "evidence": {
@@ -297,7 +317,12 @@
       "commit": "WorkspaceResult.clone.commit",
       "golden_predates": true
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.clone.not_asked": {
     "evidence": {
@@ -357,7 +382,12 @@
       "commit": "WorkspaceResult.clone.commit",
       "not_asked": true
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.disks[0].shared": {
     "evidence": {
@@ -417,7 +447,12 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.found": {
     "found": true,
@@ -477,7 +512,12 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.not_attempted": {
     "not_attempted": true,
@@ -537,7 +577,12 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.nothing_started": {
     "nothing_started": true,
@@ -597,7 +642,12 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.profile_absent": {
     "evidence": {
@@ -657,7 +707,12 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.running": {
     "running": true,
@@ -717,7 +772,12 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.saved.nothing_kept": {
     "evidence": {
@@ -777,7 +837,12 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.secrets_not_received": {
     "evidence": {
@@ -837,7 +902,12 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   },
   "WorkspaceResult.stopped": {
     "stopped": true,
@@ -897,6 +967,11 @@
       "reason": "WorkspaceResult.clone.reason",
       "commit": "WorkspaceResult.clone.commit"
     },
-    "fork_refused": "WorkspaceResult.fork_refused"
+    "probes": [
+      {
+        "target": "WorkspaceResult.probes[0].target",
+        "outcome": "WorkspaceResult.probes[0].outcome"
+      }
+    ]
   }
 }

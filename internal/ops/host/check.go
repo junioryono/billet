@@ -25,7 +25,6 @@ import (
 	"github.com/junioryono/billet/internal/hostauthority"
 	"github.com/junioryono/billet/internal/sealing"
 	"github.com/junioryono/billet/internal/state"
-	"github.com/junioryono/billet/internal/version"
 	"github.com/junioryono/billet/internal/wirecert"
 )
 
@@ -122,8 +121,10 @@ func Check(ctx context.Context, env cli.Env, args []string) error {
 			"ec2:TerminateInstances stays advisory")
 	maintenanceProbe := fs.Bool("maintenance-probe", false,
 		"this run is the host-upgrade transaction's quiescent probe: open the ledger "+
-			"through the maintenance fence and skip the App verification and every AWS call "+
-			"(local and cluster checks still run)")
+			"through the maintenance fence, skip the App verification and the network probes "+
+			"(what the check opens to run, an App key held in SSM included, is still reached), "+
+			"and do not compare the installed manifest's record, which billet host-upgrade writes "+
+			"only once it commits (local and cluster checks still run)")
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
@@ -158,7 +159,10 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		reportNeedrestart(ctx, env.Stdout, "/")
 	}
 
-	reportInstalledProvenance(env.Stdout, version.Version())
+	// THE FLAG ALONE, not BILLET_MAINTENANCE: an operator who exported that would
+	// lose a real mismatch, and every billet that reads this lists the flag, which
+	// the Ansible role passes to any that does.
+	reportInstalledProvenance(env.Stdout, checkRelease(), opts.maintenanceProbe)
 
 	if runtime.GOOS == "linux" && cfg.Node != nil {
 		reportLockDir(env.Stdout, cfg.Node.LockDir, checkUnitProperties(ctx))
@@ -379,10 +383,27 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 
 		reportSealingKeys(ctx, env, cfg, a, skipNetworkProbes)
 
+		// THE KEYS OWED THEIR REVOCATION BEFORE EITHER STORE IS ASKED: a store this host cannot
+		// reach is when the count matters most.
+		reportOwedHomeKeys(ctx, env, a)
+
 		// A HOME CONFINED TO ITS OWNER, OR NO WORKSPACE (#1176): the file system's policy,
 		// encryption, access points, mount targets and the client role's mint, each proved.
 		if err := checkEFSHomes(ctx, env, cfg, a, skipNetworkProbes); err != nil {
 			return report, err
+		}
+
+		// AND ON CEPHFS (#1157): the identity that provisions every home lives here, so its
+		// client, its keyring and the cluster's answers are proved on this host. Not on the
+		// upgrade's quiescent probe, which asks no remote service.
+		switch {
+		case cfg.HomesBackend() != config.HomesCephFS:
+		case skipNetworkProbes:
+			fmt.Fprintln(env.Stdout, "homes    the cephfs homes' cluster is not asked during maintenance")
+		default:
+			if err := checkCephHomes(ctx, env, *cfg.Server.Workspaces.Homes.CephFS); err != nil {
+				return report, err
+			}
 		}
 
 		// NOT ON THE UPGRADE'S QUIESCENT PROBE, whose stopped-service window pays for

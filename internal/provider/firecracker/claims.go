@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/config"
@@ -57,33 +59,41 @@ func (p *Provider) claimsDir(kind string) string {
 // deleted, under this lock. It is held only for those file operations and one
 // `ip link del`, and is taken beneath the lifecycle and lease locks, never around
 // them.
-func (p *Provider) lockClaims() (func(), error) {
-	p.claimsMu.Lock()
+//
+// WAITED FOR WITHIN ctx, NEVER PAST IT (#1266). Another holder can stall: a launch
+// behind a slow `ip`, or a process wedged on a hung filesystem. A blocking flock
+// would hold a destroy past its command's bound, and the node's command loop behind
+// it, with no answer for the control plane. So the in-process gate and the flock are
+// both waited for within ctx, and its end is the error: a teardown that could not
+// take the lock reports could-not-tell, and its compute stays charged until a later
+// attempt gets it.
+func (p *Provider) lockClaims(ctx context.Context) (func(), error) {
+	gate := p.claimsGateOf()
 
-	if err := os.MkdirAll(p.cfg.ChrootBase, 0o700); err != nil {
-		p.claimsMu.Unlock()
-
-		return nil, fmt.Errorf("firecracker: create the claims lock directory: %w", err)
+	if err := gate.Acquire(ctx, 1); err != nil {
+		return nil, fmt.Errorf("firecracker: wait for the claims lock: %w", err)
 	}
 
-	path := filepath.Join(p.cfg.ChrootBase, ".billet-claims.lock")
-	lock, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	lock, err := flockUnder(ctx, p.cfg.ChrootBase, filepath.Join(p.cfg.ChrootBase, ".billet-claims.lock"),
+		unix.LOCK_EX)
 	if err != nil {
-		p.claimsMu.Unlock()
+		gate.Release(1)
 
-		return nil, fmt.Errorf("firecracker: open the claims lock %s: %w", path, err)
-	}
-
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
-		p.claimsMu.Unlock()
-
-		return nil, errors.Join(fmt.Errorf("firecracker: lock the claims: %w", err), lock.Close())
+		return nil, fmt.Errorf("firecracker: take the claims lock: %w", err)
 	}
 
 	return func() {
 		_ = lock.Close()
-		p.claimsMu.Unlock()
+		gate.Release(1)
 	}, nil
+}
+
+// claimsGateOf is the in-process claims gate, made on first use so a Provider built
+// without New still has one.
+func (p *Provider) claimsGateOf() *semaphore.Weighted {
+	p.claimsOnce.Do(func() { p.claimsGate = semaphore.NewWeighted(1) })
+
+	return p.claimsGate
 }
 
 // claimUID takes a uid for one microVM out of the configured range.
@@ -323,7 +333,7 @@ func (p *Provider) removeTap(ctx context.Context, res resources, jailID string) 
 		return resources{}, nil
 	}
 
-	unlock, err := p.lockClaims()
+	unlock, err := p.lockClaims(ctx)
 	if err != nil {
 		return res, err
 	}
@@ -524,6 +534,14 @@ type resources struct {
 	// ForkViewImage is the clone's image id, recorded once it is made: its release holds it
 	// to that id, since the view's snapshot it was cloned from may since have moved.
 	ForkViewImage string `json:"fork_view_image,omitempty"`
+	// Captures are the generations every capture of this golden build named, each one the
+	// clone was proved not to hold and recorded before it was asked for, dropped only when
+	// the store says the name was taken after all (#1267): a `snap create` whose
+	// answer was lost leaves a snapshot only this names, perhaps one that lands after an
+	// attempt's removal found it absent, and the teardown removes each by its exact name
+	// before the disk goes. Once the disk is published under its golden's name, no
+	// snapshot of these names is left on the clone's.
+	Captures []string `json:"captures,omitempty"`
 	// Released is a restore's guest released from the hold its golden was captured
 	// at, recorded once the release was answered: a VMM that runs proves only that its
 	// load was resumed, and a node that died between the two leaves its guest held.
@@ -531,6 +549,12 @@ type resources struct {
 	// Unique is what a restored fork proved before it was released (#938), nil for a
 	// guest that booted, and for a fork that never proved it, which is never released.
 	Unique *uniqueRecord `json:"unique,omitempty"`
+}
+
+// zero reports whether r records nothing: what a struct comparison said before r held a
+// list.
+func (r resources) zero() bool {
+	return reflect.ValueOf(r).IsZero()
 }
 
 // uniqueRecord is a fork's proof that it is not its golden: the digests of its machine
@@ -578,8 +602,8 @@ func (u *uniqueRecord) proved() bool {
 // THE RECORD IS WRITTEN BEFORE THE LAST CLAIM IS RETURNED, so there is no moment
 // where billet holds an allocation nothing on disk names. A crash between two claims
 // leaves the first one recorded and reapable; a crash before any leaves nothing.
-func (p *Provider) claimResources(j jail) (resources, error) {
-	unlock, err := p.lockClaims()
+func (p *Provider) claimResources(ctx context.Context, j jail) (resources, error) {
+	unlock, err := p.lockClaims(ctx)
 	if err != nil {
 		return resources{}, err
 	}
@@ -618,8 +642,8 @@ func (p *Provider) claimResources(j jail) (resources, error) {
 //
 // EVERY ONE, WHATEVER ANOTHER DOES. Stopping at the first failure would leak the
 // rest, and these are the things a host runs out of.
-func (p *Provider) releaseResources(res resources, jailID string) error {
-	unlock, err := p.lockClaims()
+func (p *Provider) releaseResources(ctx context.Context, res resources, jailID string) error {
+	unlock, err := p.lockClaims(ctx)
 	if err != nil {
 		return err
 	}
@@ -710,11 +734,11 @@ func (p *Provider) claimedBy(jailID string) (resources, error) {
 
 // releaseOrphaned takes back what a microVM held after its jail is gone.
 func (p *Provider) releaseOrphaned(ctx context.Context, res resources, jailID string) error {
-	if res == (resources{}) {
+	if res.zero() {
 		return nil
 	}
 
-	unlock, err := p.lockClaims()
+	unlock, err := p.lockClaims(ctx)
 	if err != nil {
 		return err
 	}

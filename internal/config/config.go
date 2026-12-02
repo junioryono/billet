@@ -336,6 +336,17 @@ var keyHints = []struct{ needle, advice string }{
 			"docs/reference/decisions/adr-003-ceph-rbd.md is how to build the cluster; " +
 			"billet.example.yaml has the block to copy",
 	},
+	{
+		// ANY KEY BUT public_network, so the advice is said once however many of the old
+		// fields the block still carries.
+		needle: "not found in type config.CephHomesConfig",
+		advice: "node.ceph.homes holds only public_network now. The identity that provisions credential homes " +
+			"(fs, group, user, keyring_path and size) has moved to the control plane, as " +
+			"server.workspaces.homes.cephfs (#1157): a node holding it could create, read or revoke every " +
+			"owner's home, so the control plane provisions each home and hands a node only the one key its " +
+			"workspace's guest mounts with. Move those keys there, install the keyring on the controller's " +
+			"host, and remove it from the node",
+	},
 }
 
 func (c *Config) applyDefaults() {

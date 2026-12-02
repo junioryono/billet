@@ -204,13 +204,24 @@ func (p *Plane) WorkspaceCommand(
 		if d.Kind == nodeapi.DeliveryHome && d.Home != nil {
 			pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
 			pend.home = d.Home.Backend
+
+			// A CEPHFS HOME'S KEY ONLY TO A PROCESS THAT TAKES ONE (VersionPlaneHomes, #1157):
+			// an older one provisions its own and would never mount the one it is handed.
+			if d.Home.Backend == config.HomesCephFS {
+				pend.minWire = max(pend.minWire, nodeapi.VersionPlaneHomes)
+			}
 		}
 	}
 
 	// A WORKSPACE'S NAME OR ITS AGENT'S CONVERSATION, only to a process that reads them
 	// (VersionHomes): the controller sends neither below it. A DESTROY'S HOME IS A HINT and
-	// raises nothing: a node lets go of what its own record says it attached, and a node
-	// below the homes' wire never attached one, so holding its destroys would strand them.
+	// raises nothing, and no destroy, removal or suspend is held for its node's homes
+	// (#1215): NO NODE IS RELIED ON TO REVOKE. A cephfs key is the control plane's to
+	// revoke once its compute is proved gone, whatever the node that answered (a process
+	// listing no homes, one below the homes' wire, a build from before them); an EFS
+	// credential lives only in the memory of the process that attached it and lapses
+	// within its hour. Holding a destroy for a node that never lists the backend again
+	// would strand its capacity and protect nothing.
 	if namesItsStart(body) {
 		pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
 	}
@@ -512,6 +523,16 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 	// attach none, and is never sent one.
 	if negotiated < nodeapi.VersionHomes {
 		out.Homes = nil
+	}
+
+	// A CEPHFS HOME ONLY FROM THE WIRE AT WHICH THE CONTROL PLANE PROVISIONS IT
+	// (VersionPlaneHomes, #1157): below it, a node provisions its homes itself and would
+	// ignore the key it is handed, so it is taken to attach none and is placed no cephfs
+	// workspace. Its other backends are kept.
+	if negotiated < nodeapi.VersionPlaneHomes {
+		out.Homes = slices.DeleteFunc(slices.Clone(out.Homes), func(h nodeapi.HomeBackend) bool {
+			return h.Kind == config.HomesCephFS
+		})
 	}
 
 	return out

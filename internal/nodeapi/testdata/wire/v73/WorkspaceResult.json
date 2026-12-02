@@ -70,5 +70,10 @@
     "golden_predates": true,
     "not_asked": true
   },
-  "fork_refused": "WorkspaceResult.fork_refused"
+  "probes": [
+    {
+      "target": "WorkspaceResult.probes[0].target",
+      "outcome": "WorkspaceResult.probes[0].outcome"
+    }
+  ]
 }

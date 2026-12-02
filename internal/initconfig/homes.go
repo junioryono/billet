@@ -66,15 +66,18 @@ func ParseHomesOutput(raw []byte) (config.EFSHomesConfig, error) {
 }
 
 // HomesBlock renders the homes: block, which goes under server.workspaces, for backend,
-// with e's EFS fields for efs, checked as Load checks it: a block billet would refuse is
-// never printed.
-func HomesBlock(backend string, e *config.EFSHomesConfig) (string, error) {
+// with e's EFS fields for efs and c's CephFS fields for cephfs, checked as Load checks
+// it: a block billet would refuse is never printed.
+func HomesBlock(backend string, e *config.EFSHomesConfig, c *config.CephFSHomesConfig) (string, error) {
 	h := config.HomesConfig{Backend: backend}
 
 	switch backend {
 	case config.HomesEFS:
-		if e == nil {
+		switch {
+		case e == nil:
 			return "", errors.New("an efs homes block needs its file system, region and client role")
+		case c != nil:
+			return "", errors.New("an efs homes block names no CephFS volume")
 		}
 
 		if errs := config.CheckEFSHomes(*e); len(errs) > 0 {
@@ -83,9 +86,19 @@ func HomesBlock(backend string, e *config.EFSHomesConfig) (string, error) {
 
 		h.EFS = e
 	case config.HomesCephFS:
-		if e != nil {
+		switch {
+		case e != nil:
 			return "", errors.New("a cephfs homes block names no EFS file system")
+		case c == nil:
+			return "", errors.New("a cephfs homes block needs its volume and group, which the control plane " +
+				"provisions every home in")
 		}
+
+		if errs := config.CheckCephFSHomes(*c, ""); len(errs) > 0 {
+			return "", errors.Join(errs...)
+		}
+
+		h.CephFS = c
 	default:
 		return "", fmt.Errorf("%q is not a homes backend: %s or %s", backend, config.HomesCephFS, config.HomesEFS)
 	}

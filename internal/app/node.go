@@ -23,7 +23,9 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/containerimage"
 	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/hostupgrade"
 	"github.com/junioryono/billet/internal/macoslimit"
+	"github.com/junioryono/billet/internal/metrics"
 	"github.com/junioryono/billet/internal/node"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeclient"
@@ -75,6 +77,10 @@ type Node struct {
 	// gitObserved is what the Git proxy reports to, set by GitMetrics' source
 	// when the node serves metrics and nil, which reports nowhere, when not.
 	gitObserved node.GitObserver
+	// egressObserved is what the egress host's refusals report to (#1197), set by
+	// EgressMetrics' source when the node serves metrics and nil, which reports nowhere,
+	// when not.
+	egressObserved *metrics.EgressObserver
 	// cacheService is what the store breaker's gauge reads, once there is one.
 	cacheService atomic.Pointer[node.CacheService]
 	// powered is what the idle power policy reports to, set by PowerMetrics'
@@ -423,12 +429,13 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 	}
 	runnerOpts = append(runnerOpts, monitorOpts...)
 
-	egressOpts, stopEgress := nodeEgressOptions(ctx, cfg, p)
+	egressOpts, stopEgress := nodeEgressOptions(ctx, cfg, p, n.egressObserved)
 	defer stopEgress()
 	runnerOpts = append(runnerOpts, egressOpts...)
 
-	// EACH WORKSPACE OWNER'S HOME, where node.ceph.homes names a volume (#513).
-	homes, err := NodeHomes(cfg, n.deployment)
+	// EACH WORKSPACE OWNER'S HOME (#513), where node.ceph.homes or node.efs_homes says this node
+	// reaches it: the control plane provisions every one (#1157).
+	homes, err := NodeHomes(cfg)
 	if err != nil {
 		return err
 	}
@@ -495,6 +502,12 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 			return nodeMemoryReading(runner, hostMeminfoPath, psi.MemoryPath, memorySampleBound)
 		},
 		MemoryEvery: alloc.MemoryReportEvery,
+		// WHAT CLAIMS ITS HOST'S UPGRADE ROOT (#1256), so a rollout sees a claim a
+		// cordoned transaction kept and refuses a retry the host would refuse.
+		ReadUpgradeClaim: func() nodeapi.UpgradeClaimRequest {
+			return UpgradeClaimReport(hostupgrade.ReadClaim(nodeUpgradeRoot))
+		},
+		UpgradeClaimEvery: nodeapi.UpgradeClaimEvery,
 		// WHAT IT CAN DO WITH WORKSPACES, read from the provider it built: a backend
 		// that runs none says nothing, and is placed none (ADR-017).
 		Workspaces: WorkspaceCapabilityWithHomes(NodeWorkspaceCapability(ctx, n.provider, slog.Default()), homes),

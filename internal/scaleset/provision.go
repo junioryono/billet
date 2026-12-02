@@ -321,6 +321,28 @@ func (c *Client) EnsureScaleSet(ctx context.Context, name, group string, labels 
 func (c *Client) DeleteScaleSet(
 	ctx context.Context, name, group string, labels []string, force bool,
 ) (bool, error) {
+	return c.deleteScaleSet(ctx, name, group, labels, force, 0)
+}
+
+// DeleteDescribedScaleSet is DeleteScaleSet for the scale set an operator was shown, by
+// the id Describe gave: one of that name found with another id is refused and nothing
+// deleted, since what was confirmed was another set, and so is whatever billet keeps
+// by that id (#950).
+func (c *Client) DeleteDescribedScaleSet(
+	ctx context.Context, name, group string, labels []string, force bool, id int,
+) (bool, error) {
+	if id <= 0 {
+		return false, fmt.Errorf("scaleset: a described scale set needs its id, got %d", id)
+	}
+
+	return c.deleteScaleSet(ctx, name, group, labels, force, id)
+}
+
+// deleteScaleSet is DeleteScaleSet, refusing a set whose id is not described when
+// described is not zero.
+func (c *Client) deleteScaleSet(
+	ctx context.Context, name, group string, labels []string, force bool, described int,
+) (bool, error) {
 	group, err := c.groupFor(group)
 	if err != nil {
 		return false, err
@@ -346,6 +368,12 @@ func (c *Client) DeleteScaleSet(
 		// as distinct from a deletion, because "nothing here" only means nothing
 		// in THIS runner group.
 		return false, nil
+	}
+
+	if described != 0 && existing.ID != described {
+		return false, fmt.Errorf("scaleset: scale set %q in runner group %q is now id %d, not the id %d "+
+			"that was shown and confirmed; nothing was deleted, and the teardown can be run again",
+			name, group, existing.ID, described)
 	}
 
 	if err := checkLabels(name, existing, labels); err != nil {

@@ -8,12 +8,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"log/slog"
+	"fmt"
 	"net"
-	"os"
 	"os/exec"
-	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -42,68 +39,9 @@ import (
 // that runs workspaces: a session's restore makes the host's workspace rules again, for
 // its own address range alone, which would cut a running workspace's outbound traffic.
 func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
-	env := requireRealHost(t)
+	env, pool := requireRealBrowserHost(t)
 
-	pool := os.Getenv("BILLET_TEST_WORKSPACE_NETWORK")
-	if pool == "" {
-		t.Skip("set BILLET_TEST_WORKSPACE_NETWORK to a range for the sessions' veths to run this")
-	}
-
-	if os.Getenv("BILLET_TEST_BROWSER_IMAGE") != "1" {
-		t.Skip("set BILLET_TEST_BROWSER_IMAGE=1 when BILLET_TEST_GOLDEN_IMAGE carries the browser engine and Chrome")
-	}
-
-	// BEFORE THE HOST IS TOUCHED: a restore would make a running workspace's host rules again.
-	requireNoWorkspaces(t)
-
-	cfg := env.cfg
-	cfg.WorkspaceNetwork = pool
-
-	host := egress.NewHost(t.TempDir(), slog.Default(), egress.WithFirstMark(0xff00))
-	t.Cleanup(host.Close)
-	host.Prepare(t.Context())
-
-	if err := host.Ready(); err != nil {
-		t.Fatalf("this host cannot watch a session's egress: %v", err)
-	}
-
-	p, err := New(selftestDeployment, cfg, env.disk, WithBootWait(20*time.Second), WithEgress(host))
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
-	builder := provider.InstanceName(env.lease)
-	snapshot := "selftest-context-" + env.lease[:12]
-	published := filepath.Join(p.snapshotsDir(), snapshot)
-
-	t.Cleanup(func() {
-		if err := env.disk.removeGolden(context.WithoutCancel(t.Context()), goldenDiskPrefix+env.lease); err != nil {
-			t.Errorf("remove the golden's system disk: %v", err)
-		}
-	})
-	keepWorkspaceTables(t)
-	t.Cleanup(func() {
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), builder); err != nil {
-			t.Errorf("cleanup the builder: %v", err)
-		}
-	})
-	t.Cleanup(func() {
-		if err := os.RemoveAll(published); err != nil {
-			t.Errorf("remove the published snapshot: %v", err)
-		}
-	})
-
-	if _, err := p.Launch(t.Context(), provider.Spec{
-		Name: builder, Image: env.image, VCPU: 2, Memory: 4 * config.GiB,
-		Trust: provider.TrustTrusted, Workload: provider.WorkloadGoldenBuild,
-	}); err != nil {
-		t.Fatalf("Launch the builder: %v", err)
-	}
-
-	evidence, err := p.Capture(t.Context(), builder, snapshot, "browser:selftest")
-	if err != nil {
-		t.Fatalf("Capture the golden: %v", err)
-	}
+	p, snapshot, evidence := newRealBrowserGolden(t.Context(), t, env, pool, "selftest-context-")
 
 	token := make([]byte, 16)
 	if _, err := rand.Read(token); err != nil {
@@ -113,7 +51,7 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 	signIn := hex.EncodeToString(token)
 
 	// THE FIRST SESSION SIGNS IN, AND IS SAVED.
-	first := restoreRealSession(t, p, env, snapshot, evidence)
+	first := restoreRealSession(t.Context(), t, p, env, snapshot, evidence)
 
 	chosen := guestbrowser.Identity{
 		Locale: "fr-FR", Languages: []string{"fr-FR", "fr"}, Timezone: "Europe/Paris",
@@ -123,7 +61,7 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 
 	var learned guestbrowser.Started
 
-	realEngineCall(t, p, first.name, first.session, func(conn net.Conn) error {
+	realEngineCall(t.Context(), t, p, first.name, first.session, func(conn net.Conn) error {
 		var err error
 		learned, err = guestbrowser.StartLearning(t.Context(), conn, chosen, nil, 0)
 
@@ -142,7 +80,7 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 
 	saving := time.Now()
 
-	realEngineCall(t, p, first.name, first.session, func(conn net.Conn) error {
+	realEngineCall(t.Context(), t, p, first.name, first.session, func(conn net.Conn) error {
 		var err error
 		saved, err = guestbrowser.Stop(t.Context(), conn, learned.Launch, true, &pack)
 
@@ -161,13 +99,13 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 	first.destroy(t, p)
 
 	// THE SECOND, ANOTHER FORK, STARTS FROM THE PACK WITH THE PINNED IDENTITY WHOLE.
-	second := restoreRealSession(t, p, env, snapshot, evidence)
+	second := restoreRealSession(t.Context(), t, p, env, snapshot, evidence)
 
 	var restored guestbrowser.Started
 
 	restoring := time.Now()
 
-	realEngineCall(t, p, second.name, second.session, func(conn net.Conn) error {
+	realEngineCall(t.Context(), t, p, second.name, second.session, func(conn net.Conn) error {
 		var err error
 		restored, err = guestbrowser.Start(t.Context(), conn, learned.Identity, bytes.NewReader(pack.Bytes()),
 			int64(pack.Len()))
@@ -220,7 +158,9 @@ type realSession struct {
 	destroyed     bool
 }
 
-func restoreRealSession(t *testing.T, p *Provider, env realHost, snapshot string,
+// restoreRealSession restores a browser session from the golden within ctx, settling it
+// at the test's end unless the test settled it first.
+func restoreRealSession(ctx context.Context, t *testing.T, p *Provider, env realHost, snapshot string,
 	evidence provider.SnapshotEvidence,
 ) *realSession {
 	t.Helper()
@@ -232,14 +172,17 @@ func restoreRealSession(t *testing.T, p *Provider, env realHost, snapshot string
 			return
 		}
 
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), s.name); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if err := settleRealSession(ctx, p, s.name); err != nil {
 			t.Errorf("cleanup the session %s: %v", s.name, err)
 		}
 	})
 
 	began := time.Now()
 
-	if _, err := p.LaunchBrowser(t.Context(), provider.Spec{
+	if _, err := p.LaunchBrowser(ctx, provider.Spec{
 		Name: s.name, Image: env.image, VCPU: 2, Memory: 4 * config.GiB, Trust: provider.TrustTrusted,
 		Egress: egress.Observe(), Workload: provider.WorkloadBrowser,
 		Workspace: &provider.WorkspaceSpec{WorkspaceID: s.session},
@@ -253,18 +196,60 @@ func restoreRealSession(t *testing.T, p *Provider, env realHost, snapshot string
 	return s
 }
 
+// destroy settles the session, and stops the test when it cannot prove it settled: the
+// session's cleanup then tries again, and nothing after runs beside what it left.
 func (s *realSession) destroy(t *testing.T, p *Provider) {
 	t.Helper()
 
-	teardown, err := p.Destroy(t.Context(), s.name)
-	if err != nil || teardown != provider.TeardownStopped {
-		t.Fatalf("Destroy %s = %v, %v, want it stopped", s.name, teardown, err)
+	ctx, cancel := teardownContext(t)
+	defer cancel()
+
+	if err := settleRealSession(ctx, p, s.name); err != nil {
+		t.Fatal(err)
 	}
 
 	s.destroyed = true
+}
 
-	if _, found, err := p.Find(t.Context(), s.name); err != nil || found {
-		t.Errorf("the destroyed session %s is found %t (%v)", s.name, found, err)
+// settleRealSession destroys instance and proves it settled: stopped, found gone, and
+// none of the host's rules naming it. A session's egress chains and map entries are keyed
+// by its name, and a detach that failed keeps them for later, which a test that ends would
+// leave to whatever takes the name next, so its detach is asked again while they stand.
+func settleRealSession(ctx context.Context, p *Provider, instance string) error {
+	teardown, err := p.Destroy(ctx, instance)
+	if err != nil || teardown != provider.TeardownStopped {
+		return fmt.Errorf("destroy %s = %v, %w, want it stopped", instance, teardown, err)
+	}
+
+	if _, found, err := p.Find(ctx, instance); err != nil || found {
+		return fmt.Errorf("the destroyed session %s is found %t (%w)", instance, found, err)
+	}
+
+	// NO WORKSPACE LINK STAYS: the host was empty of them before the test, so one now is
+	// the session's, which its destroy kept for an owner it could not prove.
+	link, left, err := leftWorkspaceLink()
+
+	switch {
+	case err != nil:
+		return err
+	case left:
+		return fmt.Errorf("the destroyed session %s left a workspace link %q on the host", instance, link)
+	}
+
+	for detaches := 0; ; detaches++ {
+		named, err := rulesName(ctx, instance)
+
+		switch {
+		case err != nil:
+			return err
+		case !named:
+			return nil
+		case detaches == 3 || p.egress == nil:
+			return fmt.Errorf("the host's rules still name %s once it was destroyed, after %d detaches", instance,
+				detaches)
+		}
+
+		p.egress.Detach(ctx, instance)
 	}
 }
 
@@ -283,6 +268,8 @@ func (s *realSession) page(t *testing.T, p *Provider) *realPage {
 	if err != nil {
 		t.Fatalf("DialBrowser CDP: %v", err)
 	}
+
+	t.Cleanup(func() { _ = stream.Close() })
 
 	conn, ok := stream.(net.Conn)
 	if !ok {
@@ -338,102 +325,28 @@ func (pg *realPage) eval(t *testing.T, expression string) string {
 
 func (pg *realPage) close() { _ = pg.conn.Close() }
 
-// requireNoWorkspaces skips on a host with a workspace's veth: a browser session's restore
-// makes the host's workspace rules again for the test's range alone.
-func requireNoWorkspaces(t *testing.T) {
-	t.Helper()
-
-	if link, ok := workspaceLink(t); ok {
-		t.Skipf("this host runs workspaces (%s): the test would make their host rules again", link)
+// rulesName says whether any of the host's rules names instance.
+func rulesName(ctx context.Context, instance string) (bool, error) {
+	ruleset, err := exec.CommandContext(ctx, "nft", "-s", "list", "ruleset").Output()
+	if err != nil {
+		return false, fmt.Errorf("list the host's rules: %w", err)
 	}
+
+	return strings.Contains(string(ruleset), instance), nil
 }
 
-// A TEST PUTS BACK THE HOST'S WORKSPACE TABLES AS THEY STOOD, and removes only one it made:
-// a table another session left is listed before the test and is the same listing after,
-// whatever the test made of it, and one that was not there is gone again.
-//
-// It changes nftables, so it runs only as root, only when BILLET_TEST_NFT_NETNS=1 says it
-// was started in a network namespace of its own (unshare -n), and never in the namespace
-// the machine's first process runs in.
-func TestAHostsWorkspaceTablesAreKeptAsTheyStood(t *testing.T) {
-	if os.Geteuid() != 0 || os.Getenv("BILLET_TEST_NFT_NETNS") != "1" {
-		t.Skip("set BILLET_TEST_NFT_NETNS=1 and run as root under unshare -n to run this")
-	}
-
-	own, err := os.Readlink("/proc/self/ns/net")
+// leftWorkspaceLink is a workspace veth, or one pending, in this network namespace.
+func leftWorkspaceLink() (string, bool, error) {
+	links, err := net.Interfaces()
 	if err != nil {
-		t.Fatal(err)
+		return "", false, fmt.Errorf("list this namespace's links: %w", err)
 	}
 
-	if first, err := os.Readlink("/proc/1/ns/net"); err != nil || first == own {
-		t.Fatalf("this is the machine's own network namespace (%s, %v): run it under unshare -n", own, err)
-	}
-
-	tables := workspacenet.HostTables()
-	stood, made := tables[0], tables[1]
-
-	another := "table " + stood + " {\n\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n" +
-		"\t\tip daddr 10.224.0.0/18 counter packets 5 bytes 300 drop\n\t}\n}\n"
-
-	load := exec.Command("nft", "-f", "-") //nolint:noctx // a short command this test composes
-	load.Stdin = strings.NewReader(another)
-
-	if out, err := load.CombinedOutput(); err != nil {
-		t.Fatalf("load another session's table: %v: %s", err, out)
-	}
-
-	family, name, _ := strings.Cut(stood, " ")
-
-	before, err := exec.Command("nft", "-s", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	madeFamily, madeName, _ := strings.Cut(made, " ")
-
-	remade := false
-
-	t.Run("a test that remakes them", func(t *testing.T) {
-		keepWorkspaceTables(t)
-
-		remake := exec.Command("nft", "-f", "-") //nolint:noctx // a short command this test composes
-		remake.Stdin = strings.NewReader("flush table " + stood + "\ntable " + made + " {\n\tchain postrouting {\n" +
-			"\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tip saddr 10.222.64.0/18 masquerade\n\t}\n}\n")
-
-		if out, err := remake.CombinedOutput(); err != nil {
-			t.Fatalf("remake the tables: %v: %s", err, out)
+	for _, l := range links {
+		if strings.HasPrefix(l.Name, workspacenet.LinkPrefix) || strings.HasPrefix(l.Name, workspacenet.PendingPrefix) {
+			return l.Name, true, nil
 		}
-
-		// THE CHANGE IS MADE, so what the parent reads after is the cleanup's work.
-		if out, err := exec.Command("nft", "list", "table", madeFamily, madeName).Output(); err != nil { //nolint:noctx // a short command this test composes
-			t.Fatalf("the remade table is not there: %v: %s", err, out)
-		}
-
-		remade = true
-	})
-
-	if !remade {
-		t.Fatal("the test that remakes the tables did not run to its end, so its cleanup was not exercised")
 	}
 
-	after, err := exec.Command("nft", "-s", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
-	if err != nil || !bytes.Equal(after, before) {
-		t.Errorf("another session's table is not as it stood (%v):\n%s\nwant:\n%s", err, after, before)
-	}
-
-	// ITS COUNTERS AS THEY STOOD, which a listing without them would not show lost.
-	counted, err := exec.Command("nft", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
-	if err != nil || !strings.Contains(string(counted), "counter packets 5 bytes 300") {
-		t.Errorf("another session's counter was not kept (%v):\n%s", err, counted)
-	}
-
-	// THE TABLE THE TEST MADE IS GONE, read from the inventory.
-	inventory, err := exec.Command("nft", "list", "tables").Output() //nolint:noctx // a short command this test composes
-	if err != nil {
-		t.Fatalf("list the tables: %v", err)
-	}
-
-	if slices.Contains(strings.Split(string(inventory), "\n"), "table "+madeFamily+" "+madeName) {
-		t.Errorf("the table the test made is still there:\n%s", inventory)
-	}
+	return "", false, nil
 }

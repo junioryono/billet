@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/provider"
@@ -72,6 +73,11 @@ type workspaceRecord struct {
 	// every view of its checkout is stamped with it, and a fork is given only a view whose
 	// stamp is its own owner's. Zero on a record from before it, of which no view is taken.
 	OwnerID int64 `json:"owner_id,omitempty"`
+	// Home says the guest mounts an nfs home on its gateway, which its namespace admits
+	// once the fork is released (workspacenet.Binding.Home), and the node's tunnel serves
+	// there (#1178). Recorded by the launch that carries one, since a recovery reads the
+	// record alone.
+	Home bool `json:"home,omitempty"`
 }
 
 // workspaceNetwork is a workspace record parsed: what is rendered into commands and
@@ -83,6 +89,8 @@ type workspaceNetwork struct {
 	previews    provider.WorkspaceSpec
 	bindingFor  func(tap string) workspacenet.Binding
 	description string
+	// home is the record's Home.
+	home bool
 }
 
 // parse proves a workspace record names a network billet can make, refusing a field it
@@ -127,10 +135,12 @@ func (r workspaceRecord) parse() (workspaceNetwork, error) {
 		gatewayMAC:  gatewayMAC,
 		previews:    previews,
 		description: fmt.Sprintf("%s (%s) behind %s", address, mac, r.Link),
+		home:        r.Home,
 	}
 	n.bindingFor = func(tap string) workspacenet.Binding {
 		return workspacenet.Binding{
 			Guest: tap, Gateway: gateway, Resolver: hostAddr.Addr(), PreviewPorts: previews.PreviewPorts,
+			Home: r.Home,
 		}
 	}
 
@@ -241,6 +251,8 @@ func (p *Provider) workspaceRecordFor(res resources, network goldenNetwork, spec
 		PreviewPorts: slices.Clone(spec.Workspace.PreviewPorts),
 		WorkspaceID:  spec.Workspace.WorkspaceID, Repository: spec.Workspace.Repository,
 		OwnerID: spec.Workspace.OwnerID,
+		Home: spec.Workspace.Deliveries.Home != nil &&
+			spec.Workspace.Deliveries.Home.Kind == agentauth.HomeKindNFS,
 	}
 
 	// PARSED BEFORE IT IS RECORDED, so nothing is written that a teardown or a restart
@@ -283,6 +295,13 @@ func (p *Provider) guestNetworks() ([]netip.Prefix, error) {
 }
 
 func (p *Provider) ensureHostRules(ctx context.Context) error {
+	// THE NAMESPACE'S, so only while this node holds its exclusion (#1197): every caller,
+	// a launch's and a recovery's, is refused rather than rewrite another node's.
+	if err := p.ownedElsewhere(); err != nil {
+		return fmt.Errorf("firecracker: the host's rules around workspaces are this network namespace's, and this "+
+			"node does not hold it: %w", err)
+	}
+
 	guests, err := p.guestNetworks()
 	if err != nil {
 		return err
@@ -382,6 +401,8 @@ type netNamespace interface {
 	Inode() (uint64, error)
 	Dial(ctx context.Context, to netip.AddrPort) (net.Conn, error)
 	ListenDHCP(ctx context.Context, device string) (net.PacketConn, error)
+	// ListenHome is the listener an nfs home's tunnel serves, on gateway, bound to device.
+	ListenHome(ctx context.Context, device string, gateway netip.Addr) (net.Listener, error)
 	Close() error
 }
 
@@ -392,6 +413,12 @@ type workspaceNet struct {
 	stop func()
 	// done is closed when its DHCP stops serving, for whatever reason.
 	done chan struct{}
+	// homeMu guards homeTunnel, the tunnel this process handed homeListener on the guest's
+	// gateway: each is served once while it carries that listener, and closing it is its
+	// attacher's.
+	homeMu       sync.Mutex
+	homeTunnel   provider.HomeTunnel
+	homeListener net.Listener
 	// ready says the workspace's guest runs in the namespace, every rule in force: only
 	// then may a dial go through it. A namespace is held from the moment it exists, so a
 	// failed launch's unwind can let it go in order, and holding it is no permission to
@@ -999,6 +1026,10 @@ func (p *Provider) openWorkspaceNetwork(ctx context.Context, name string) error 
 
 // sameNamespace refuses two handles that are not one namespace, or that could not be
 // told to be.
+// errOtherNamespace is two namespaces proved apart, as against one whose identity could not
+// be read.
+var errOtherNamespace = errors.New("its VMM is in a network namespace other than the one held for it")
+
 func sameNamespace(a, b netNamespace) error {
 	got, err := a.Inode()
 	if err != nil {
@@ -1011,7 +1042,7 @@ func sameNamespace(a, b netNamespace) error {
 	}
 
 	if got != held {
-		return errors.New("its VMM is in a network namespace other than the one held for it")
+		return errOtherNamespace
 	}
 
 	return nil
@@ -1159,6 +1190,19 @@ func (p *Provider) KeepWorkspaces(ctx context.Context, running []*provider.Insta
 		}
 	}
 
+	// NOT WITHOUT THIS NAMESPACE'S EXCLUSION (#1197): the host's rules around workspaces are
+	// the namespace's too, and are rewritten whole, so a node that does not hold it, or
+	// could not tell, leaves them to the one that does. A host not ready for any other
+	// reason, a flushed guard among them, still has its own workspaces' rules put back.
+	if anyWorkspace {
+		if err := p.ownedElsewhere(); err != nil {
+			p.log.Warn("the host's rules around running workspaces are not put back while this node does not hold "+
+				"its network namespace's egress tables", "error", err)
+
+			anyWorkspace = false
+		}
+	}
+
 	if anyWorkspace {
 		if err := p.ensureHostRules(ctx); err != nil {
 			p.log.Error("the host's rules around running workspaces are not in force, so their masquerade and "+
@@ -1237,6 +1281,38 @@ func (p *Provider) keepWorkspace(ctx context.Context, name string) bool {
 	}
 
 	w := &workspaceNet{ns: ns}
+
+	// THE HOME'S TUNNEL IT CARRIES ALREADY, when the namespace is the one this process held:
+	// its listener is still bound there, and a renewal must not ask for a second. One that
+	// cannot be told the same or another keeps what is held, for the next recovery: a new
+	// handle without the tunnel would leave its listener bound and serve nothing.
+	if old := p.workspaces.get(name); old != nil {
+		old.homeMu.Lock()
+		tunnel, listener := old.homeTunnel, old.homeListener
+		old.homeMu.Unlock()
+
+		switch err := sameNamespace(ns, old.ns); {
+		case errors.Is(err, errOtherNamespace):
+			// PROVED ANOTHER NAMESPACE THAN THE VMM'S: the one held is let go, its home's
+			// listener with it, whatever becomes of this recovery, so nothing is served,
+			// dialled or ruled through it, a launch asked again opens the VMM's own, and the
+			// home's tunnel is served again there.
+			p.dropStaleWorkspace(name)
+		case tunnel == nil:
+		case err != nil:
+			// NOT PROVED THE VMM'S EITHER: no longer taken as ready, so a dial and a home's
+			// serve each prove the VMM's namespace for themselves first, until a recovery
+			// that can read both serves it again.
+			old.ready.Store(false)
+			w.close()
+			p.log.Warn("could not tell a running workspace's namespace from the one held, which carries its home; "+
+				"this is tried again at the next recovery", "runner", name, "error", err)
+
+			return true
+		default:
+			w.homeTunnel, w.homeListener = tunnel, listener
+		}
+	}
 
 	// THE NAMESPACE'S RULES AS ITS RECORD SAYS, FIRST, whatever becomes of its DHCP: a
 	// node that died between a fork's release and opening its namespace left it held,

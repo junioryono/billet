@@ -51,6 +51,7 @@ func verifyFixtureNamed(t *testing.T, name string) (dir, bin string) {
 		"f/f.go":                            "package f\n\nimport \"example.com/fixture/g\"\n\nfunc F() int { return g.G() }\n",
 		"scripts/s_test.go":                 "package scripts\n\nimport \"testing\"\n\nfunc TestS(t *testing.T) {}\n",
 		"docs/index.rst":                    "Fixture\n=======\n",
+		"scripts/verify-readers.tsv":        "# What reads a file by a path.\n",
 		"tools/lint/go.mod":                 "module example.com/fixture/tools/lint\n\ngo 1.22\n",
 		"tools/lint/cmd/billetlint/main.go": fakeBilletlint,
 	} {

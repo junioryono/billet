@@ -45,7 +45,10 @@ import (
 // have nothing running to wait for — so it is captured by those two rather than
 // widening every command's signature or, worse, becoming package state.
 func main() {
-	env := cli.Env{Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin, Getenv: os.Getenv}
+	env := cli.Env{
+		Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin, Getenv: os.Getenv,
+		RefusalMark: cli.TakeRefusalMark(),
+	}
 
 	os.Exit(cli.Main(os.Args[1:], env, commands, os.Exit))
 }
@@ -295,7 +298,7 @@ func cmdNode(ctx context.Context, env cli.Env, lc *cli.Lifecycle, args []string)
 	// AFTER THE PROBE, which runs beside the service that holds the port.
 	served, err := app.ServeMetrics(ctx, "node", cfg.Node.Metrics,
 		n.UsageMetrics(), n.KernelMappingMetrics(), n.GitMetrics(), n.PowerMetrics(), n.CacheBreakerMetrics(),
-		n.RootPoolMetrics())
+		n.RootPoolMetrics(), n.EgressMetrics())
 	if err != nil {
 		return err
 	}

@@ -389,19 +389,22 @@ func (q *Queries) ListLiveNodeNames(ctx context.Context) ([]string, error) {
 }
 
 const listNodeRegistrations = `-- name: ListNodeRegistrations :many
-SELECT name, live, epoch, incarnation, node_release, node_digest, highest_release
+SELECT name, live, epoch, incarnation, node_release, node_digest, highest_release,
+       upgrade_claim, upgrade_claim_epoch
   FROM nodes
  ORDER BY name
 `
 
 type ListNodeRegistrationsRow struct {
-	Name           string
-	Live           int64
-	Epoch          int64
-	Incarnation    string
-	NodeRelease    string
-	NodeDigest     string
-	HighestRelease string
+	Name              string
+	Live              int64
+	Epoch             int64
+	Incarnation       string
+	NodeRelease       string
+	NodeDigest        string
+	HighestRelease    string
+	UpgradeClaim      string
+	UpgradeClaimEpoch int64
 }
 
 // Every host's CURRENT registration: the process that made it and the fence it
@@ -414,6 +417,9 @@ type ListNodeRegistrationsRow struct {
 // reader that proves a node's receipt names the process the controller knows.
 // Offline hosts included: a row outlives the connection, and a reader compares
 // the incarnation, not the liveness.
+//
+// WITH THE UPGRADE CLAIM ITS NODE LAST REPORTED (#1256), and the epoch it was
+// reported under, which a reader compares with the row's own.
 func (q *Queries) ListNodeRegistrations(ctx context.Context) ([]ListNodeRegistrationsRow, error) {
 	rows, err := q.db.QueryContext(ctx, listNodeRegistrations)
 	if err != nil {
@@ -431,6 +437,8 @@ func (q *Queries) ListNodeRegistrations(ctx context.Context) ([]ListNodeRegistra
 			&i.NodeRelease,
 			&i.NodeDigest,
 			&i.HighestRelease,
+			&i.UpgradeClaim,
+			&i.UpgradeClaimEpoch,
 		); err != nil {
 			return nil, err
 		}
@@ -1013,6 +1021,51 @@ func (q *Queries) ReadNodeSize(ctx context.Context, name string) (ReadNodeSizeRo
 	var i ReadNodeSizeRow
 	err := row.Scan(&i.TotalVcpu, &i.TotalMemory)
 	return i, err
+}
+
+const readNodeUpgradeClaim = `-- name: ReadNodeUpgradeClaim :one
+SELECT epoch, upgrade_claim, upgrade_claim_epoch FROM nodes WHERE name = $1
+`
+
+type ReadNodeUpgradeClaimRow struct {
+	Epoch             int64
+	UpgradeClaim      string
+	UpgradeClaimEpoch int64
+}
+
+// One host's registration epoch and the upgrade claim its node last reported,
+// with the epoch it was reported under, for the retry that is refused while the
+// current registration reports the claim held (#1256). sql.ErrNoRows is a host
+// that was never registered.
+func (q *Queries) ReadNodeUpgradeClaim(ctx context.Context, name string) (ReadNodeUpgradeClaimRow, error) {
+	row := q.db.QueryRowContext(ctx, readNodeUpgradeClaim, name)
+	var i ReadNodeUpgradeClaimRow
+	err := row.Scan(&i.Epoch, &i.UpgradeClaim, &i.UpgradeClaimEpoch)
+	return i, err
+}
+
+const recordNodeUpgradeClaim = `-- name: RecordNodeUpgradeClaim :execrows
+UPDATE nodes SET upgrade_claim = $1, upgrade_claim_epoch = epoch
+ WHERE name = $2 AND epoch = $3
+`
+
+type RecordNodeUpgradeClaimParams struct {
+	UpgradeClaim string
+	Name         string
+	Epoch        int64
+}
+
+// Keep the upgrade claim a host's node reported (#1256).
+//
+// FENCED ON THE EPOCH: a report is the registration's that made it, so one that
+// arrives after the host registered again matches nothing, and zero rows is the
+// caller's answer that the fence moved.
+func (q *Queries) RecordNodeUpgradeClaim(ctx context.Context, arg RecordNodeUpgradeClaimParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, recordNodeUpgradeClaim, arg.UpgradeClaim, arg.Name, arg.Epoch)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const undoPoolRetirement = `-- name: UndoPoolRetirement :execrows

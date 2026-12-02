@@ -582,9 +582,11 @@
 
     # WHICH MANIFEST PRODUCED IT, BEFORE ANYTHING STARTS ON IT (#91): the node
     # reads the record once, when it starts, and the readiness probes below are
-    # its first start. Go's transaction orders it the same way (installed, then
-    # recorded, then migrated), and the rescue restores the previous record
-    # with the other inputs.
+    # its first start. Go's transaction records it later, once it commits and
+    # before it starts the services, so its probes and its check run before the
+    # record names the candidate, and a check under --maintenance-probe does not
+    # compare it (#1255). The rescue restores the previous record with the other
+    # inputs.
     - name: Record which release manifest produced the candidate billet binary
       ansible.builtin.include_tasks: record-provenance.yml
       vars:

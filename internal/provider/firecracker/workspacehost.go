@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -124,6 +125,15 @@ func checkWorkspaceLaunch(spec provider.Spec) error {
 		return fmt.Errorf("firecracker: workspace %s names volume %s, and a workspace's checkout is %s%s",
 			spec.Workspace.WorkspaceID, bounded(spec.Workspace.Volume), workspaceVolumePrefix,
 			spec.Workspace.WorkspaceID)
+	case spec.Workspace.Deliveries.Home != nil && spec.Workspace.Deliveries.Home.Kind == agentauth.HomeKindNFS:
+		// AN NFS HOME IS REACHED ON THE GUEST'S OWN GATEWAY, carried by its tunnel, and by
+		// nothing on the storage network (#1178).
+		if spec.Workspace.Deliveries.HomeTunnel == nil || len(spec.Egress.Storage()) > 0 {
+			return fmt.Errorf("firecracker: workspace %s carries an nfs home with no tunnel, or with a storage "+
+				"network its guest never reaches", spec.Workspace.WorkspaceID)
+		}
+	case spec.Workspace.Deliveries.HomeTunnel != nil:
+		return fmt.Errorf("firecracker: workspace %s carries a home tunnel and no nfs home", spec.Workspace.WorkspaceID)
 	case spec.Workspace.Deliveries.Home != nil && len(spec.Egress.Storage()) == 0:
 		// A HOME ITS GUEST COULD NOT REACH would be a receiver's mount that never answers:
 		// the node gives a workspace with a home its storage network (#513).
@@ -551,6 +561,26 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 		}
 	}
 
+	// AN NFS HOME'S TUNNEL IS SERVED ON EVERY PATH, its mount pushed or not, ONCE THE JAIL
+	// RECORDS THAT ITS GUEST MOUNTS THIS HOME and never before: a launch asked again after
+	// this node's process restarted finds the guest's mount with nothing carrying it, and a
+	// tunnel to another home would be carried to the mount the guest holds. The home the
+	// guest is pushed names the gateway it listens on.
+	serveNFS := func() error {
+		if deliveries.Home.Kind != agentauth.HomeKindNFS {
+			return nil
+		}
+
+		home, err := p.serveHomeLocked(ctx, j, res, workspaceID, *deliveries.Home, deliveries.HomeTunnel)
+		if err != nil {
+			return err
+		}
+
+		deliveries.Home = &home
+
+		return nil
+	}
+
 	switch {
 	case deliveries.Home != nil && !res.CheckoutMarked:
 		// RECORDED BEFORE IT IS PUSHED, as the home its guest may hold: a mount whose answer
@@ -571,6 +601,10 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 				"not given this one", name)
 		}
 
+		if err := serveNFS(); err != nil {
+			return err
+		}
+
 		if err := p.pushHomeLocked(ctx, j, res, workspaceID, *deliveries.Home); err != nil {
 			return err
 		}
@@ -583,6 +617,12 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 		// AND NOT WITHOUT ONE: its guest holds a home mounted that the launch does not name.
 		return fmt.Errorf("firecracker: %s's guest mounted a home that this launch does not carry, so it is not "+
 			"started without it", name)
+	case deliveries.Home != nil:
+		// A MARKED CHECKOUT WHOSE GUEST WAS RECORDED MOUNTING THIS HOME: no key is pushed
+		// past the mark, and an nfs home's tunnel is served again.
+		if err := serveNFS(); err != nil {
+			return err
+		}
 	}
 
 	device := res.CheckoutDevice

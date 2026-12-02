@@ -76,7 +76,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.draining": {
@@ -156,7 +161,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.log.cut": {
@@ -236,7 +246,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.log.held": {
@@ -315,7 +330,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.ok": {
@@ -394,7 +414,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.aborted": {
@@ -474,7 +499,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.absent": {
@@ -554,7 +584,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.checkout_unread": {
@@ -634,7 +669,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.checkout_unsaved": {
@@ -714,7 +754,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.clone.golden_predates": {
@@ -794,7 +839,12 @@
         "commit": "CommandResult.workspace.clone.commit",
         "golden_predates": true
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.clone.not_asked": {
@@ -874,7 +924,12 @@
         "commit": "CommandResult.workspace.clone.commit",
         "not_asked": true
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.disks[0].shared": {
@@ -954,7 +1009,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.found": {
@@ -1034,7 +1094,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.not_attempted": {
@@ -1114,7 +1179,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.nothing_started": {
@@ -1194,7 +1264,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.profile_absent": {
@@ -1274,7 +1349,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.running": {
@@ -1354,7 +1434,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.saved.nothing_kept": {
@@ -1434,7 +1519,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.secrets_not_received": {
@@ -1514,7 +1604,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   },
   "CommandResult.workspace.stopped": {
@@ -1594,7 +1689,12 @@
         "reason": "CommandResult.workspace.clone.reason",
         "commit": "CommandResult.workspace.clone.commit"
       },
-      "fork_refused": "CommandResult.workspace.fork_refused"
+      "probes": [
+        {
+          "target": "CommandResult.workspace.probes[0].target",
+          "outcome": "CommandResult.workspace.probes[0].outcome"
+        }
+      ]
     }
   }
 }

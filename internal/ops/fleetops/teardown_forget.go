@@ -35,3 +35,21 @@ func forgetScaleSet(ctx context.Context, cfg *config.Config, target, group, labe
 
 	return db.ForgetScaleSet(ctx, target, group, label)
 }
+
+// forgetKeptAssignments ends the kept assignments of a scale set GitHub acknowledged
+// deleting, by its target's path and its id (#950): GitHub never sends their
+// cancellations, so nothing else would. Opened as forgetScaleSet opens the ledger, for
+// its reasons, and it returns how many it ended.
+func forgetKeptAssignments(ctx context.Context, cfg *config.Config, path string, id int) (int64, error) {
+	if cfg == nil || cfg.Server == nil || cfg.Server.IdentityDir == "" {
+		return 0, nil
+	}
+
+	db, err := app.OpenLedger(ctx, cfg, app.LedgerOperator)
+	if err != nil {
+		return 0, fmt.Errorf("open the ledger at %s: %w", cfg.Server.IdentityDir, err)
+	}
+	defer func() { _ = db.Close() }()
+
+	return db.ForgetKeptAssignments(ctx, path, int64(id))
+}

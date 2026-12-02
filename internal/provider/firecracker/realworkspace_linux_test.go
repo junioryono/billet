@@ -10,13 +10,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,25 +41,21 @@ import (
 // left. Times are logged beside docs/reference/records/workspace-snapshots.md.
 //
 // It skips wherever requireRealHost does, and without BILLET_TEST_WORKSPACE_NETWORK, a
-// range for the forks' veths that overlaps nothing on the host. It shares the host's
-// kernel with whatever node runs there: its egress host takes marks from the top of the
-// range (WithFirstMark), its peer is a namespace and veth of its own, and it puts the host's
-// workspace tables back as they stood (keepWorkspaceTables).
+// range for the forks' veths that overlaps nothing on the host, and runs in the sandbox
+// requireRealHost gives it: the forks' veths, its egress host and the workspace tables
+// a restore makes are the sandbox's, never a production node's beside it (#1254).
 func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
-	env := requireRealHost(t)
-
 	pool := os.Getenv("BILLET_TEST_WORKSPACE_NETWORK")
 	if pool == "" {
 		t.Skip("set BILLET_TEST_WORKSPACE_NETWORK to a range for the forks' veths to run this")
 	}
 
-	// BEFORE THE HOST IS TOUCHED: a restore would make a running workspace's host rules again.
-	requireNoWorkspaces(t)
+	env := requireRealHost(t)
 
 	cfg := env.cfg
 	cfg.WorkspaceNetwork = pool
 
-	host := egress.NewHost(t.TempDir(), slog.Default(), egress.WithFirstMark(0xff00))
+	host := egress.NewHost(t.TempDir(), slog.Default())
 	t.Cleanup(host.Close)
 	host.Prepare(t.Context())
 
@@ -79,16 +73,17 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 	published := filepath.Join(p.snapshotsDir(), snapshot)
 
 	// THE GOLDEN'S DISK GOES LAST, after the builder and every fork (cleanups run in
-	// reverse), because each holds a mapping or a clone of it; the workspace tables go
-	// after the forks too, once no veth is left.
+	// reverse), because each holds a mapping or a clone of it.
 	t.Cleanup(func() {
 		if err := env.disk.removeGolden(context.WithoutCancel(t.Context()), goldenDiskPrefix+env.lease); err != nil {
 			t.Errorf("remove the golden's system disk: %v", err)
 		}
 	})
-	keepWorkspaceTables(t)
 	t.Cleanup(func() {
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), builder); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := p.Destroy(ctx, builder); err != nil {
 			t.Errorf("cleanup the builder: %v", err)
 		}
 	})
@@ -132,9 +127,7 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 
 	t.Cleanup(func() {
 		for _, name := range names {
-			if _, err := p.Destroy(context.WithoutCancel(t.Context()), name); err != nil {
-				t.Errorf("cleanup the fork %s: %v", name, err)
-			}
+			destroyWithin(t, p, name, "cleanup the fork")
 		}
 	})
 
@@ -616,144 +609,4 @@ func newWorkspacePeer(t *testing.T, tag string, pool netip.Prefix) string {
 	sh(t, "ip", "-n", ns, "route", "add", pool.String(), "via", "198.18.231.1")
 
 	return ns
-}
-
-// keepWorkspaceTables holds the host's workspace tables as they are now, for the test
-// that calls it: each that stands is listed with its counters, and at the test's end put
-// back exactly as it was; one that did not is removed, the test's own, and its absence read
-// from the table inventory. A TEST NEVER REMOVES WHAT IT DID NOT MAKE: another's
-// workspace, or another session's tables, are the host's. It skips on a host where a
-// workspace runs, whose rules a restore would make again for the test's range alone, and
-// while a workspace veth is still on the host at the end its tables are left as they are. A
-// table that cannot be read fails the test before it changes anything.
-func keepWorkspaceTables(t *testing.T) {
-	t.Helper()
-
-	requireNoWorkspaces(t)
-
-	type held struct {
-		family, name string
-		// listing is the table as it stood, its counters included, and stateless the same
-		// without them; both empty when there was none.
-		listing, stateless string
-	}
-
-	var tables []held
-
-	for _, table := range workspacenet.HostTables() {
-		family, name, _ := strings.Cut(table, " ")
-
-		// STDOUT ALONE IS THE TABLE, which is fed back to nft; anything nft says on stderr is a
-		// warning that the listing may not restore, which fails the test before it changes
-		// anything.
-		list := exec.Command("nft", "list", "table", family, name) //nolint:noctx // a short command this test composes
-
-		var stderr strings.Builder
-		list.Stderr = &stderr
-
-		out, err := list.Output()
-
-		switch {
-		case err == nil && stderr.Len() > 0:
-			t.Fatalf("the host's table %s lists with a warning, so it may not restore: %s", table, stderr.String())
-		case err == nil:
-			stateless, err := exec.Command("nft", "-s", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
-			if err != nil {
-				t.Fatalf("read the host's table %s: %v", table, err)
-			}
-
-			tables = append(tables, held{family: family, name: name, listing: string(out),
-				stateless: string(stateless)})
-		case strings.Contains(stderr.String(), "No such file or directory"):
-			tables = append(tables, held{family: family, name: name})
-		default:
-			t.Fatalf("read the host's table %s: %v", table, err)
-		}
-	}
-
-	// EACH RESTORE IS CHECKED BEFORE THE TEST CHANGES ANYTHING, by nft itself.
-	for _, h := range tables {
-		if h.listing == "" {
-			continue
-		}
-
-		table := h.family + " " + h.name
-
-		check := exec.Command("nft", "-c", "-f", "-") //nolint:noctx // a short command this test composes
-		check.Stdin = strings.NewReader("table " + table + "\ndelete table " + table + "\n" + h.listing)
-
-		if out, err := check.CombinedOutput(); err != nil {
-			t.Fatalf("the host's table %s would not restore as it stands: %v: %s", table, err, out)
-		}
-	}
-
-	t.Cleanup(func() {
-		if link, ok := workspaceLink(t); ok {
-			t.Logf("a workspace veth %s is still on the host, so its tables are left as they are", link)
-
-			return
-		}
-
-		for _, h := range tables {
-			table := h.family + " " + h.name
-
-			if h.listing == "" {
-				if err := run("nft", "delete", "table", h.family, h.name); err != nil {
-					t.Logf("remove the table %s: %v", table, err)
-				}
-
-				continue
-			}
-
-			// THE TABLE AS IT STOOD, its counters included, whatever the test made of it:
-			// declared, so its deletion cannot fail, deleted, and listed again.
-			restore := exec.Command("nft", "-f", "-") //nolint:noctx // a short command this test composes
-			restore.Stdin = strings.NewReader("table " + table + "\ndelete table " + table + "\n" + h.listing)
-
-			if out, err := restore.CombinedOutput(); err != nil {
-				t.Errorf("put the table %s back as it stood: %v: %s", table, err, out)
-
-				continue
-			}
-
-			now, err := exec.Command("nft", "-s", "list", "table", h.family, h.name).Output() //nolint:noctx // a short command this test composes
-			if err != nil || string(now) != h.stateless {
-				t.Errorf("the table %s is not as it stood once put back (%v):\n%s\nwant:\n%s", table, err, now,
-					h.stateless)
-			}
-		}
-
-		// WHAT THE TEST MADE IS GONE, read from the inventory, never from a lookup that failed.
-		inventory, err := exec.Command("nft", "list", "tables").Output() //nolint:noctx // a short command this test composes
-		if err != nil {
-			t.Errorf("list the host's tables: %v", err)
-
-			return
-		}
-
-		for _, h := range tables {
-			if h.listing == "" && slices.Contains(strings.Split(string(inventory), "\n"), "table "+h.family+" "+h.name) {
-				t.Errorf("the table %s %s the test made is still on the host", h.family, h.name)
-			}
-		}
-	})
-}
-
-// workspaceLink is a workspace veth in this network namespace, read from the kernel by
-// netlink, never from a sysfs another namespace mounted.
-func workspaceLink(t *testing.T) (string, bool) {
-	t.Helper()
-
-	links, err := net.Interfaces()
-	if err != nil {
-		t.Fatalf("list this namespace's links: %v", err)
-	}
-
-	for _, l := range links {
-		if strings.HasPrefix(l.Name, workspacenet.LinkPrefix) || strings.HasPrefix(l.Name, workspacenet.PendingPrefix) {
-			return l.Name, true
-		}
-	}
-
-	return "", false
 }

@@ -246,7 +246,7 @@ func cmdInitHybrid(ctx context.Context, env cli.Env, args []string) error {
 				return err
 			}
 
-			if _, err := initconfig.HomesBlock(config.HomesEFS, &e); err != nil {
+			if _, err := initconfig.HomesBlock(config.HomesEFS, &e, nil); err != nil {
 				return fmt.Errorf("--terraform-output: the homes' outputs are not ones billet accepts: %w", err)
 			}
 

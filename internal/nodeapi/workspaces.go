@@ -1,11 +1,13 @@
 package nodeapi
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/netip"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -82,6 +84,10 @@ const (
 	// its repository into its checkout (VersionWorkspaceClone, #1150), as its guest says,
 	// and does nothing to it.
 	CommandWorkspaceClone CommandKind = "workspace_clone"
+	// CommandHomesProbe asks a node that attaches EFS homes to prove its tunnel reaches
+	// every mount target under billet's check access point's mount-only credential
+	// (VersionHomesProbe, #1184), and touches no workspace.
+	CommandHomesProbe CommandKind = "homes_probe"
 )
 
 // IsWorkspaceCommand reports whether a kind is one of the workspace or golden
@@ -93,7 +99,7 @@ func IsWorkspaceCommand(k CommandKind) bool {
 		CommandGoldenBuild, CommandGoldenCapture, CommandGoldenShare, CommandGoldenFetch,
 		CommandGoldenRemove, CommandGoldenDisks, CommandGoldenReclaim, CommandNodeFingerprint,
 		CommandWorkspaceFind, CommandWorkspaceDeliver, CommandBrowserLaunch, CommandBrowserSave,
-		CommandWorkspaceDestroySaved, CommandWorkspaceClone:
+		CommandWorkspaceDestroySaved, CommandWorkspaceClone, CommandHomesProbe:
 		return true
 	default:
 		return false
@@ -250,6 +256,80 @@ type WorkspaceCommand struct {
 	// (CommandBrowserLaunch, VersionBrowserSessions): its engine's identity, and whether
 	// the engine learns the guest's own fields.
 	Browser *BrowserStart `json:"browser,omitempty"`
+	// HomeProbe is what a CommandHomesProbe proves the node's tunnel with
+	// (VersionHomesProbe): billet's check access point and its mount-only credential.
+	// Only that command carries it.
+	HomeProbe *HomeProbe `json:"home_probe,omitempty"`
+}
+
+// HomeProbe is a node's tunnel's proof as the plane asks it: the deployment's EFS file
+// system, its mount targets, billet's own check access point and a credential that may
+// mount it and write nothing (#1184).
+type HomeProbe struct {
+	EFS *EFSHomeDelivery `json:"efs"`
+}
+
+// LogValue renders a probe without its credential: a JSON handler given the probe itself
+// would otherwise write the wire's encoding, which carries it.
+func (p HomeProbe) LogValue() slog.Value {
+	if p.EFS == nil {
+		return slog.GroupValue()
+	}
+
+	return slog.GroupValue(slog.Any("efs", *p.EFS))
+}
+
+// Check refuses a probe a node could not make as written. Its words name a field, never a
+// credential.
+func (p HomeProbe) Check() error {
+	if p.EFS == nil {
+		return errors.New("a home probe names no EFS file system")
+	}
+
+	return p.EFS.check()
+}
+
+// The outcomes a mount target's probe is answered with (HomeProbeTarget.Reason): a closed
+// set, so nothing a target or the network wrote reaches the plane.
+const (
+	// ProbeReached is a target that answered an NFS NULL call over the tunnel's TLS.
+	ProbeReached = "reached"
+	// ProbeUnreachable is a target no TCP connection reached.
+	ProbeUnreachable = "unreachable"
+	// ProbeTLS is a target whose TLS handshake failed.
+	ProbeTLS = "tls"
+	// ProbeRefused is a target that answered the NULL call with anything but success.
+	ProbeRefused = "refused"
+	// ProbeTimeout is a target that did not finish within the probe's bound.
+	ProbeTimeout = "timeout"
+)
+
+// HomeProbeTarget is one mount target's outcome.
+type HomeProbeTarget struct {
+	// Target is the mount target's IPv4 address, one the probe named.
+	Target string `json:"target"`
+	// Outcome is one of the Probe* outcomes.
+	Outcome string `json:"outcome"`
+}
+
+// CheckProbes refuses a node's answer that is not one outcome from the closed set for each
+// target the probe named, in its order.
+func CheckProbes(asked []string, got []HomeProbeTarget) error {
+	if len(got) != len(asked) {
+		return fmt.Errorf("the probe named %d mount targets, and the node answered %d", len(asked), len(got))
+	}
+
+	for i, g := range got {
+		switch {
+		case g.Target != asked[i]:
+			return fmt.Errorf("the node answered mount target %d for another address than the probe named", i)
+		case g.Outcome != ProbeReached && g.Outcome != ProbeUnreachable && g.Outcome != ProbeTLS &&
+			g.Outcome != ProbeRefused && g.Outcome != ProbeTimeout:
+			return fmt.Errorf("the node answered mount target %s with an outcome billet does not define", g.Target)
+		}
+	}
+
+	return nil
 }
 
 // WorkspaceClone is a create's clone on the wire: the ref its owner asked for, empty for
@@ -386,7 +466,8 @@ func (ds WorkspaceDeliveries) Has(kind string) bool {
 // writes a delivery's credential as the wire does.
 func (c WorkspaceCommand) LogValue() slog.Value {
 	return slog.GroupValue(slog.String("compute", c.Compute), slog.String("workspace", c.Workspace),
-		slog.Any("deliveries", c.Deliveries.Kinds()), slog.Bool("home", c.Home != nil))
+		slog.Any("deliveries", c.Deliveries.Kinds()), slog.Bool("home", c.Home != nil),
+		slog.Bool("home_probe", c.HomeProbe != nil))
 }
 
 // DeliveryRepositoryToken is a workspace's repository token (#1001, ADR-017): an
@@ -413,6 +494,28 @@ type HomeDelivery struct {
 	Owner HomeOwner `json:"owner"`
 	// EFS is an EFS home's, required for config.HomesEFS and refused otherwise.
 	EFS *EFSHomeDelivery `json:"efs,omitempty"`
+	// Ceph is a cephfs home's subvolume and the key its compute mounts it with, which the
+	// control plane provisioned (VersionPlaneHomes, #1157): required for config.HomesCephFS
+	// at a start and refused on anything a destroy or a removal names.
+	Ceph *CephHomeDelivery `json:"ceph,omitempty"`
+}
+
+// CephHomeDelivery is what a guest needs to mount its owner's CephFS home (#513, #1157):
+// the cluster by its fsid and msgr2 monitors, the volume, the subvolume's path, and the
+// cephx entity and key the control plane authorized for this one compute and proved
+// confined to that subvolume. The node hands it to the guest's root receiver and keeps
+// no copy; nothing the node holds can make or revoke another.
+type CephHomeDelivery struct {
+	FSID string `json:"fsid"`
+	// Monitors are the cluster's msgr2 monitor addresses, IPv4 address and port, which the
+	// node holds to its own node.ceph.homes.public_network.
+	Monitors []string `json:"monitors"`
+	FS       string   `json:"fs"`
+	Path     string   `json:"path"`
+	Entity   string   `json:"entity"`
+	// Key is the entity's cephx secret, a Credential held by pointer, so it renders
+	// redacted everywhere but on the wire.
+	Key *Credential `json:"key"`
 }
 
 // HomeOwner is a home's owner by GitHub's numeric ids.
@@ -472,14 +575,23 @@ func (h HomeDelivery) Check() error {
 
 	switch h.Backend {
 	case config.HomesCephFS:
-		if h.EFS != nil {
+		switch {
+		case h.EFS != nil:
 			return errors.New("a cephfs home carries an EFS home's fields")
+		case h.Ceph == nil:
+			// A HOME WITH NO KEY IS ONE ONLY A NODE THAT PROVISIONS COULD ATTACH, which none
+			// does from VersionPlaneHomes (#1157).
+			return fmt.Errorf("a cephfs home carries no subvolume or key, which the control plane provisions from "+
+				"protocol %d; upgrade the control plane", VersionPlaneHomes)
 		}
 
-		return nil
+		return h.Ceph.check()
 	case config.HomesEFS:
-		if h.EFS == nil {
+		switch {
+		case h.EFS == nil:
 			return errors.New("an EFS home carries no access point or credential")
+		case h.Ceph != nil:
+			return errors.New("an EFS home carries a cephfs home's fields")
 		}
 
 		return h.EFS.check()
@@ -523,6 +635,59 @@ func (e EFSHomeDelivery) check() error {
 	return nil
 }
 
+var (
+	// homeFSIDRe is a cluster's fsid as `ceph fsid` prints it.
+	homeFSIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	// homeCephTokenRe is a volume or an entity that is one token of the kernel client's
+	// mount source, as the guest's document holds it (agentauth.Home.Validate).
+	homeCephTokenRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+)
+
+// The bounds a cephfs home is held to, as the guest's document holds them: a cluster's
+// odd handful of monitors, and a cephx secret, which decodes to 28 bytes.
+const (
+	maxHomeMonitors = 16
+	cephxKeyBytes   = 28
+)
+
+func (c CephHomeDelivery) check() error {
+	switch {
+	case !homeFSIDRe.MatchString(c.FSID):
+		return errors.New("a cephfs home's fsid is not a cluster's")
+	case len(c.Monitors) == 0 || len(c.Monitors) > maxHomeMonitors:
+		return fmt.Errorf("a cephfs home names %d monitors, and it needs 1 to %d", len(c.Monitors), maxHomeMonitors)
+	case !homeCephTokenRe.MatchString(c.FS):
+		return errors.New("a cephfs home's volume is not one token of a mount source")
+	case !homeCephTokenRe.MatchString(c.Entity):
+		return errors.New("a cephfs home's entity is not one token of a mount source")
+	case !strings.HasPrefix(c.Path, "/volumes/") || path.Clean(c.Path) != c.Path ||
+		strings.ContainsAny(c.Path, "\x00,\n") || len(c.Path) > 4096:
+		return errors.New("a cephfs home's path is not a subvolume's")
+	case c.Key == nil:
+		return errors.New("a cephfs home carries no key")
+	}
+
+	for _, m := range c.Monitors {
+		addr, err := netip.ParseAddrPort(m)
+		if err != nil || !addr.Addr().Is4() || addr.Port() == 0 {
+			return errors.New("a cephfs home's monitor is not an IPv4 address and port")
+		}
+	}
+
+	raw, err := base64.StdEncoding.Strict().DecodeString(c.Key.Reveal())
+	if err != nil || len(raw) != cephxKeyBytes {
+		return errors.New("a cephfs home's key is not a cephx secret")
+	}
+
+	return nil
+}
+
+// LogValue renders a cephfs home by its cluster, volume, path and entity, never its key.
+func (c CephHomeDelivery) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("fsid", c.FSID), slog.String("fs", c.FS), slog.String("path", c.Path),
+		slog.String("entity", c.Entity))
+}
+
 // accessPointARNNames reports whether arn is the access point id's, in region.
 func accessPointARNNames(arn, id, region string) bool {
 	m := homeAccessPointARNRe.FindStringSubmatch(arn)
@@ -535,6 +700,12 @@ func accessPointARNNames(arn, id, region string) bool {
 func (h HomeDelivery) CheckNamed() error {
 	if h.Owner.Org <= 0 || h.Owner.User <= 0 {
 		return errors.New("a home's owner is not a GitHub organisation and user by positive ids")
+	}
+
+	// A DESTROY'S HOME NAMES NO KEY, whatever its backend: a cephfs home's key is the
+	// control plane's to revoke, and never travels where nothing would mount it.
+	if h.Ceph != nil {
+		return errors.New("a home a destroy names carries a cephfs home's subvolume or key")
 	}
 
 	switch h.Backend {
@@ -572,6 +743,10 @@ func (h HomeDelivery) LogValue() slog.Value {
 	if h.EFS != nil {
 		attrs = append(attrs, slog.String("access_point", h.EFS.AccessPoint),
 			slog.Time("expires_at", h.EFS.ExpiresAt))
+	}
+
+	if h.Ceph != nil {
+		attrs = append(attrs, slog.String("entity", h.Ceph.Entity))
 	}
 
 	return slog.GroupValue(attrs...)
@@ -977,6 +1152,9 @@ type WorkspaceResult struct {
 	// Clone, from VersionWorkspaceClone, is what became of a workspace's clone, which
 	// only CommandWorkspaceClone answers.
 	Clone *CloneOutcome `json:"clone,omitempty"`
+	// Probes, from VersionHomesProbe, is each mount target's outcome, in the order the
+	// probe named them, which only CommandHomesProbe answers.
+	Probes []HomeProbeTarget `json:"probes,omitempty"`
 	// ForkRefused, from VersionForkRefusals, is a view or a fork the host refused for a
 	// reason that will not pass if asked again, one of ForkRefusals (#1150): the control
 	// plane ends the fork. Only CommandWorkspaceView and CommandWorkspaceFork answer it.

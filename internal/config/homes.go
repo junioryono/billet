@@ -10,9 +10,13 @@ import (
 // HomesConfig is where a deployment's workspace owners' credential homes live
 // (#513): one backend for the whole deployment.
 type HomesConfig struct {
-	// Backend is HomesCephFS, each workspace node's CephFS (node.ceph.homes), or
-	// HomesEFS, one EFS file system the control plane provisions (#1176). Required.
+	// Backend is HomesCephFS, one CephFS volume the control plane provisions (#513,
+	// #1157), or HomesEFS, one EFS file system the control plane provisions (#1176).
+	// Required.
 	Backend string `yaml:"backend"`
+	// CephFS is the CephFS volume and the identity the control plane provisions homes
+	// with, required for HomesCephFS and refused otherwise.
+	CephFS *CephFSHomesConfig `yaml:"cephfs,omitempty"`
 	// EFS is the EFS file system and the role a workspace's credential is minted from,
 	// required for HomesEFS and refused otherwise.
 	EFS *EFSHomesConfig `yaml:"efs,omitempty"`
@@ -95,6 +99,14 @@ func GuestImageID(id int64) bool {
 // MaxEFSHomeUID is the highest uid an owner's home may force: below 2^31.
 const MaxEFSHomeUID = maxEFSHomeUID
 
+// EFSCheckUID is the uid billet's own check access point forces (#1184), and no owner's
+// home ever may: no uid_range may hold it, the allocator never gives it, and the access
+// point judge accepts it on the check's own access point alone. One constant, so a ledger
+// restored from any time and the file system never disagree about it. Just above the
+// default range, below 2^31, and outside every id the guest image's accounts and
+// subordinate ranges may take.
+const EFSCheckUID int64 = 2_000_000_000
+
 // fsIDRe is an EFS file system id as AWS writes it.
 var fsIDRe = regexp.MustCompile(`^fs-[0-9a-f]{8,40}$`)
 
@@ -138,6 +150,7 @@ func (h *HomesConfig) normalize() {
 	}
 
 	h.Backend = strings.TrimSpace(h.Backend)
+	h.CephFS.normalize()
 
 	if h.EFS == nil {
 		return
@@ -161,18 +174,33 @@ func (c *Config) validateHomes() []error {
 
 	switch h.Backend {
 	case HomesEFS:
-		if h.EFS == nil {
+		switch {
+		case h.EFS == nil:
 			return []error{errors.New("server.workspaces.homes.backend is efs, and its efs block is missing")}
+		case h.CephFS != nil:
+			return []error{errors.New("server.workspaces.homes.backend is efs, and a cephfs block is written " +
+				"beside it: remove it, or set backend: cephfs")}
 		}
 
 		return CheckEFSHomes(*h.EFS)
 	case HomesCephFS:
-		if h.EFS != nil {
+		switch {
+		case h.EFS != nil:
 			return []error{errors.New("server.workspaces.homes.backend is cephfs, and an efs block is written " +
 				"beside it: remove it, or set backend: efs")}
+		case h.CephFS == nil:
+			return []error{errors.New("server.workspaces.homes.backend is cephfs, and its cephfs block is " +
+				"missing: the control plane provisions every home, with the identity it names")}
 		}
 
-		return nil
+		// A NODE'S RBD IDENTITY IN THE SAME FILE, the single-host shape, stays apart from
+		// this one: neither key may do the other's work.
+		rbdUser := ""
+		if c.Node != nil && c.Node.Ceph != nil {
+			rbdUser = c.Node.Ceph.User
+		}
+
+		return CheckCephFSHomes(*h.CephFS, rbdUser)
 	default:
 		return []error{fmt.Errorf("server.workspaces.homes.backend %q is not a homes backend: %s or %s",
 			h.Backend, HomesCephFS, HomesEFS)}
@@ -222,9 +250,11 @@ func checkUIDRange(r UIDRange) []error {
 	case r.First <= 0 || r.Last > maxEFSHomeUID:
 		return []error{fmt.Errorf("server.workspaces.homes.efs.uid_range %d to %d is not inside 1 to %d: an owner's uid "+
 			"is never 0, which is root, and stays below 2^31", r.First, r.Last, maxEFSHomeUID)}
-	case r.Last <= r.First:
-		return []error{fmt.Errorf("server.workspaces.homes.efs.uid_range %d to %d holds no owner: one uid is billet's "+
-			"own check access point's, so it needs at least two", r.First, r.Last)}
+	case r.Last < r.First:
+		return []error{fmt.Errorf("server.workspaces.homes.efs.uid_range %d to %d holds no uid", r.First, r.Last)}
+	case r.Contains(EFSCheckUID):
+		return []error{fmt.Errorf("server.workspaces.homes.efs.uid_range %d to %d holds %d, the uid billet's own "+
+			"check access point forces, which no owner may have", r.First, r.Last, EFSCheckUID)}
 	}
 
 	for _, g := range guestImageIDs {

@@ -329,9 +329,41 @@ type fakeNS struct {
 	// idErr fails a read of its identity, and listenErr a DHCP listener in it.
 	idErr     error
 	listenErr error
+	// homes are the listeners ListenHome made, each on loopback, by the device and gateway
+	// it was asked for.
+	homes []fakeHomeListen
+}
+
+// fakeHomeListen is one listener a fake namespace made for an nfs home.
+type fakeHomeListen struct {
+	device  string
+	gateway netip.Addr
+	ln      net.Listener
 }
 
 func (n *fakeNS) Path() string { return n.path }
+
+// ListenHome listens on loopback for the home, recording the device and gateway it was
+// asked for: the namespace it would be made in is the fake's.
+func (n *fakeNS) ListenHome(ctx context.Context, device string, gateway netip.Addr) (net.Listener, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if n.listenErr != nil {
+		return nil, n.listenErr
+	}
+
+	var lc net.ListenConfig
+
+	ln, err := lc.Listen(ctx, "tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+
+	n.homes = append(n.homes, fakeHomeListen{device: device, gateway: gateway, ln: ln})
+
+	return ln, nil
+}
 
 // Inode is the namespace's identity: id, or one of its own derived from its path.
 func (n *fakeNS) Inode() (uint64, error) {
@@ -2034,6 +2066,79 @@ func TestASweepPutsTheHostRulesBack(t *testing.T) {
 
 	if w.at("host rules") < 0 {
 		t.Errorf("a sweep with a workspace running did not put the host's rules back: %q", w.events)
+	}
+}
+
+// NOR WHILE ANOTHER NODE OWNS THE NAMESPACE'S TABLES (#1197): the host's rules around
+// workspaces are rewritten whole, so a node that does not own the tables leaves them be.
+func TestASweepLeavesTheHostRulesToTheNodeThatOwnsTheTables(t *testing.T) {
+	t.Parallel()
+
+	h, w, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	lock := filepath.Join(t.TempDir(), "egress.lock")
+
+	owner := egress.NewHost(t.TempDir(), slog.Default(), egress.WithRunner(w.kernel.run),
+		egress.WithExclusionFile(lock))
+	t.Cleanup(owner.Close)
+	owner.Prepare(t.Context())
+
+	elsewhere := egress.NewHost(t.TempDir(), slog.Default(), egress.WithRunner(w.kernel.run),
+		egress.WithExclusionFile(lock))
+	t.Cleanup(elsewhere.Close)
+	elsewhere.Prepare(t.Context())
+
+	if err := elsewhere.Ready(); !errors.Is(err, egress.ErrExclusionHeld) {
+		t.Fatalf("the second egress host's readiness = %v, want another owning the tables", err)
+	}
+
+	h.p.egress = elsewhere
+
+	w.mu.Lock()
+	w.host, w.events = nil, nil
+	w.mu.Unlock()
+
+	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
+
+	if w.at("host rules") >= 0 {
+		t.Errorf("a sweep on a node that does not own the tables rewrote the host's rules: %q", w.events)
+	}
+
+	// NOR WHEN WHETHER IT MAY OWN THEM COULD NOT BE TOLD: tables another node owned last,
+	// whose guest's device could not be read.
+	owner.Close()
+
+	unknown := egress.NewHost(t.TempDir(), slog.Default(), egress.WithRunner(w.kernel.run),
+		egress.WithExclusionFile(lock),
+		egress.WithLinkProbe(func(string) (bool, error) { return false, errors.New("netlink: no answer") }))
+	t.Cleanup(unknown.Close)
+
+	w.kernel.mu.Lock()
+	w.kernel.guests = `{"nftables":[{"map":{"elem":[["bt-9",{"jump":{"target":"job_billet-fedcba9876543210"}}]]}}]}`
+	w.kernel.mu.Unlock()
+
+	unknown.Prepare(t.Context())
+
+	if unknown.Owns() || unknown.Ready() == nil {
+		t.Fatalf("an egress host that could not tell whether it may own the tables owns them: %v", unknown.Ready())
+	}
+
+	h.p.egress = unknown
+
+	w.mu.Lock()
+	w.host, w.events = nil, nil
+	w.mu.Unlock()
+
+	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
+
+	if w.at("host rules") >= 0 {
+		t.Errorf("a sweep on a node that could not tell whether it owns the tables rewrote the host's rules: %q",
+			w.events)
 	}
 }
 

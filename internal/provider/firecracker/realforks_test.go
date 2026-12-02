@@ -56,7 +56,10 @@ func TestRealFirecrackerRestoresAGoldenAsManyForks(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), builder); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := p.Destroy(ctx, builder); err != nil {
 			t.Errorf("cleanup the builder: %v", err)
 		}
 	})
@@ -106,9 +109,7 @@ func TestRealFirecrackerRestoresAGoldenAsManyForks(t *testing.T) {
 			// the batch fails, and a Destroy of one that never started is a no-op.
 			t.Cleanup(func() {
 				for _, name := range names {
-					if _, err := p.Destroy(context.WithoutCancel(t.Context()), name); err != nil {
-						t.Errorf("cleanup the fork %s: %v", name, err)
-					}
+					destroyWithin(t, p, name, "cleanup the fork")
 				}
 			})
 
@@ -231,7 +232,7 @@ func TestRealFirecrackerRestoresAGoldenAsManyForks(t *testing.T) {
 
 // rbdParent is the image@snapshot a root disk in the cache pool was cloned from.
 func rbdParent(ctx context.Context, d rbdDisk, name string) (string, error) {
-	out, err := exec.CommandContext(ctx, "rbd", d.args("info", "--format", "json", d.cache+"/"+name)...).Output()
+	out, err := exec.CommandContext(ctx, d.bin, d.args("info", "--format", "json", d.cache+"/"+name)...).Output()
 	if err != nil {
 		return "", err
 	}

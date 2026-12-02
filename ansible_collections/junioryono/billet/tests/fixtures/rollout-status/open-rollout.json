@@ -41,7 +41,19 @@
       "incarnation": "0000000000000000000000000000bbbb",
       "live": true,
       "name": "node-a",
-      "release": "v0.9.3"
+      "release": "v0.9.3",
+      "upgrade_claim": {
+        "dir": "",
+        "failure": "",
+        "from_version": "",
+        "kind": "",
+        "reason": "",
+        "remedy": "",
+        "rollout_id": "",
+        "state": "unknown",
+        "step": "",
+        "to_version": ""
+      }
     },
     {
       "digest": "abababababababababababababababababababababababababababababababab",
@@ -50,7 +62,19 @@
       "incarnation": "0000000000000000000000000000aaaa",
       "live": true,
       "name": "node-b",
-      "release": "v0.9.3"
+      "release": "v0.9.3",
+      "upgrade_claim": {
+        "dir": "",
+        "failure": "",
+        "from_version": "",
+        "kind": "",
+        "reason": "",
+        "remedy": "",
+        "rollout_id": "",
+        "state": "unknown",
+        "step": "",
+        "to_version": ""
+      }
     }
   ],
   "retirement": null,
