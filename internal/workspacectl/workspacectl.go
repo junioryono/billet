@@ -215,7 +215,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		Requests: &Requests{alloc: a, cfg: cfg}, wire: wire, deployment: deployment, log: log, now: time.Now,
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
-		tokens: map[string]*computeTokens{},
+		tokens:     map[string]*computeTokens{},
 		homesState: map[string]*computeHome{},
 	}
 
