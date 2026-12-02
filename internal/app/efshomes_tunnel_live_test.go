@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -27,13 +28,15 @@ import (
 // (#1178) against a real file system with a mount target: it writes billet's deny-only
 // policy, makes two owners' homes with EFSHomes, and mints owner A's home as a workspace's
 // start does, which proves the file system, its policy, its access points and its mount
-// target first. It prints what the tunnel's test reads as shell export lines marked
-// BILLET-EXPORT, A's credential among them, on standard output alone, for its caller to
-// hand to that test's environment and nothing else. It removes nothing: its caller made
-// the file system and removes it, its access points included, by id.
+// target first. It writes what the tunnel's test reads as shell export lines, A's
+// credential among them, to the file BILLET_LIVE_EFS_EXPORT names, made 0600 and new, for
+// its caller to source into that test's environment and remove: never to its output, which
+// a test log keeps. It removes nothing: its caller made the file system and removes it,
+// its access points included, by id.
 //
 //	BILLET_LIVE_EFS_TUNNEL_MINT=1 BILLET_LIVE_EFS_REGION=us-west-2 \
 //	BILLET_LIVE_EFS_FS=fs-... BILLET_LIVE_EFS_ROLE=arn:aws:iam::...:role/... \
+//	BILLET_LIVE_EFS_EXPORT=/path/to/a/new/file \
 //	go test -count=1 -run '^TestLiveEFSHomeForTunnel$' ./internal/app
 func TestLiveEFSHomeForTunnel(t *testing.T) {
 	if os.Getenv("BILLET_LIVE_EFS_TUNNEL_MINT") != "1" {
@@ -53,6 +56,7 @@ func TestLiveEFSHomeForTunnel(t *testing.T) {
 
 	region, fsID, role := required("BILLET_LIVE_EFS_REGION"), required("BILLET_LIVE_EFS_FS"),
 		required("BILLET_LIVE_EFS_ROLE")
+	exportPath := required("BILLET_LIVE_EFS_EXPORT")
 	creds := awscreds.Default()
 	efs := awsefs.New(region, "", creds, nil)
 
@@ -101,13 +105,27 @@ func TestLiveEFSHomeForTunnel(t *testing.T) {
 	t.Logf("owner A: access point %s, uid %d; owner B: access point %s; mount targets %v", e.AccessPoint, e.UID,
 		apB.ID, e.MountTargets)
 
+	var exports strings.Builder
+
 	for _, kv := range [][2]string{
 		{"BILLET_EFS_FS", e.FileSystem}, {"BILLET_EFS_REGION", e.Region}, {"BILLET_EFS_TARGET", e.MountTargets[0]},
 		{"BILLET_EFS_AP_A", e.AccessPoint}, {"BILLET_EFS_AP_B", apB.ID}, {"BILLET_EFS_UID_A", strconv.FormatInt(e.UID, 10)},
 		{"BILLET_EFS_A_KEY_ID", e.AccessKeyID}, {"BILLET_EFS_A_SECRET", e.SecretAccessKey.Reveal()},
 		{"BILLET_EFS_A_TOKEN", e.SessionToken.Reveal()},
 	} {
-		fmt.Printf("BILLET-EXPORT export %s=%q\n", kv[0], kv[1])
+		fmt.Fprintf(&exports, "export %s=%q\n", kv[0], kv[1])
+	}
+
+	// A NEW FILE, ITS CALLER'S ALONE: one already there may be anyone's.
+	f, err := os.OpenFile(exportPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatalf("make the export file: %v", err)
+	}
+
+	_, werr := f.WriteString(exports.String())
+
+	if err := errors.Join(werr, f.Close()); err != nil {
+		t.Fatalf("write the export file: %v", err)
 	}
 }
 

@@ -80,7 +80,16 @@ func (id Identity) Check() error {
 }
 
 // ServerName is the name a mount target's certificate is verified against.
-func (id Identity) ServerName() string { return id.FileSystem + ".efs." + id.Region + ".amazonaws.com" }
+func (id Identity) ServerName() string {
+	// CHINA'S REGIONS ANSWER UNDER THEIR PARTITION'S OWN SUFFIX, as efs-utils' configuration
+	// names it for each.
+	suffix := ".amazonaws.com"
+	if strings.HasPrefix(id.Region, "cn-") {
+		suffix = ".amazonaws.com.cn"
+	}
+
+	return id.FileSystem + ".efs." + id.Region + suffix
+}
 
 // clientAuth is the efs_client_auth SEQUENCE. Its signature is the hex signature's ASCII
 // text, as efs-utils' OCTETSTRING config entry encodes it.

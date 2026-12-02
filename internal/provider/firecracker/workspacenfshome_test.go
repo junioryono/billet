@@ -14,9 +14,8 @@ import (
 	"github.com/junioryono/billet/internal/workspacenet"
 )
 
-// servedTunnel records each listener it is handed, and closes it: a tunnel's Serve owns
-// what it is given. The backend serves it on a goroutine of its own, so a test waits for
-// the serve it expects (waitServed) before counting.
+// servedTunnel records each listener it is handed, and closes it: a tunnel's Carry owns
+// what it is given.
 type servedTunnel struct {
 	mu     sync.Mutex
 	served []net.Addr
@@ -25,7 +24,7 @@ type servedTunnel struct {
 
 func newServedTunnel() *servedTunnel { return &servedTunnel{each: make(chan struct{}, 16)} }
 
-func (s *servedTunnel) Serve(_ context.Context, ln net.Listener) error {
+func (s *servedTunnel) Carry(_ context.Context, ln net.Listener) error {
 	s.mu.Lock()
 	s.served = append(s.served, ln.Addr())
 	s.mu.Unlock()
@@ -46,9 +45,7 @@ func (s *servedTunnel) waitServed(t *testing.T) {
 	}
 }
 
-// count is how many listeners it was served so far. A serve not made yet is not counted,
-// so a test that a second listener was never made counts the namespace's listens, which
-// the backend makes before it returns.
+// count is how many listeners it was handed.
 func (s *servedTunnel) count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -162,9 +159,13 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 
 	first.waitServed(t)
 
+	// ITS VMM IS IN THE NAMESPACE HELD, as the kernel would say of its pid.
+	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: ns.path}, nil }
+	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
+
 	renewed := newServedTunnel()
 
-	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, renewed); err != nil {
+	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, anNFSHome(), renewed); err != nil {
 		t.Fatalf("ServeWorkspaceHome: %v", err)
 	}
 
@@ -174,16 +175,36 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 		t.Errorf("the new tunnel was served %d listeners", renewed.count())
 	}
 
-	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, renewed); err != nil ||
+	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, anNFSHome(), renewed); err != nil ||
 		renewed.count() != 1 {
 		t.Errorf("serving the same tunnel again answered %v and served it %d listeners", err, renewed.count())
 	}
 
 	other := newServedTunnel()
 
-	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, strings.Repeat("e", 32), other); err == nil ||
+	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, strings.Repeat("e", 32), anNFSHome(), other); err == nil ||
 		!strings.Contains(err.Error(), "not recorded as workspace") || other.count() != 0 {
 		t.Errorf("serving another workspace's home answered %v and served %d", err, other.count())
+	}
+
+	// A VMM IN ANOTHER NAMESPACE THAN THE ONE HELD IS SERVED NOTHING: its guest is not the
+	// one this process gave the home.
+	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: "/proc/99/ns/net"}, nil }
+
+	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, anNFSHome(), other); err == nil ||
+		other.count() != 0 {
+		t.Errorf("serving a VMM in another namespace answered %v and served %d", err, other.count())
+	}
+
+	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: ns.path}, nil }
+
+	// ANOTHER HOME THAN ITS GUEST WAS RECORDED TO MOUNT IS NEVER CARRIED TO THAT MOUNT.
+	elsewhere := anNFSHome()
+	elsewhere.NFS.AccessPoint = "fsap-00000000000000000"
+
+	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, elsewhere, other); err == nil ||
+		!strings.Contains(err.Error(), "never recorded to mount this nfs home") || other.count() != 0 {
+		t.Errorf("serving another access point's home answered %v and served %d", err, other.count())
 	}
 
 	ns.mu.Lock()
@@ -192,6 +213,38 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 
 	if listens != 2 {
 		t.Errorf("the namespace listened %d times, want once per tunnel", listens)
+	}
+}
+
+// A LAUNCH ASKED AGAIN WITH ANOTHER HOME THAN ITS GUEST WAS RECORDED TO MOUNT SERVES
+// NOTHING: no listener is made for the other home's tunnel, and the start is refused.
+func TestALaunchAskedAgainWithAnotherNFSHomeServesNothing(t *testing.T) {
+	t.Parallel()
+
+	h, _, _, ns := checkoutHarnessOn(t)
+	_, launch := receiverOn(t, h)
+
+	first := newServedTunnel()
+
+	if _, err := launch(anNFSHomeSpec(t, first)); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	other := newServedTunnel()
+	spec := anNFSHomeSpec(t, other)
+	spec.Workspace.Deliveries.Home.NFS.AccessPoint = "fsap-00000000000000000"
+
+	if _, err := launch(spec); err == nil {
+		t.Fatal("a launch asked again with another home was started")
+	}
+
+	ns.mu.Lock()
+	listens := len(ns.homes)
+	ns.mu.Unlock()
+
+	if listens != 1 || other.count() != 0 {
+		t.Errorf("the namespace listened %d times and the other home's tunnel was handed %d, want nothing for it",
+			listens, other.count())
 	}
 }
 
@@ -207,9 +260,50 @@ func TestACephFSHomesForkIsServedNoNFSHome(t *testing.T) {
 
 	tunnel := newServedTunnel()
 
-	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, tunnel); err == nil ||
-		!strings.Contains(err.Error(), "never recorded to mount an nfs home") || tunnel.count() != 0 {
+	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, anNFSHome(), tunnel); err == nil ||
+		!strings.Contains(err.Error(), "never recorded to mount this nfs home") || tunnel.count() != 0 {
 		t.Errorf("a cephfs home's fork answered %v and served %d", err, tunnel.count())
+	}
+}
+
+// A NAMESPACE HANDLE THIS PROCESS REPLACES KEEPS THE TUNNEL IT CARRIES: a workspace whose
+// DHCP stopped is served again on a new handle of the same namespace, where the tunnel's
+// listener is still bound, and a renewal serving that tunnel asks for no second listener.
+func TestAReplacedNamespaceHandleKeepsItsHomesTunnel(t *testing.T) {
+	t.Parallel()
+
+	h, _, _, ns := checkoutHarnessOn(t)
+	_, launch := receiverOn(t, h)
+	tunnel := newServedTunnel()
+
+	if _, err := launch(anNFSHomeSpec(t, tunnel)); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	// ITS DHCP STOPS, so the next keep serves it again on a handle of its own.
+	held := h.p.workspaces.get(theInstance)
+	held.stop()
+
+	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: ns.path}, nil }
+	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
+
+	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
+
+	if now := h.p.workspaces.get(theInstance); now == held || now == nil {
+		t.Fatal("the workspace's namespace handle was not replaced, so this proves nothing")
+	}
+
+	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, anNFSHome(), tunnel); err != nil {
+		t.Fatalf("serving the tunnel it carries answered %v", err)
+	}
+
+	ns.mu.Lock()
+	listens := len(ns.homes)
+	ns.mu.Unlock()
+
+	if listens != 1 || tunnel.count() != 1 {
+		t.Errorf("the namespace listened %d times and the tunnel was handed %d, want the one listener kept", listens,
+			tunnel.count())
 	}
 }
 

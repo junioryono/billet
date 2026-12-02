@@ -411,4 +411,4 @@ Before any mount target is reached, the node's tunnel (#1178) was held to efs-ut
 - **WARP:** the host's socket left from its WARP address, and the security group admitting the VPC's range alone let it in, so the connector's traffic arrives with a source inside the VPC.
 - **A mount-target listing** carries `FileSystemId`.
 
-Not measured yet: whether EFS keeps a deleted access point's client token bound to it, and a home seen from inside a workspace's guest, through its namespace's listener, which follows the node's attacher.
+Not measured yet: whether EFS keeps a deleted access point's client token bound to it, and a home seen from inside a workspace's guest, through its namespace's listener ([#1262](https://github.com/billet-dev/billet/issues/1262)).

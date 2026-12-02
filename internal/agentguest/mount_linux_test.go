@@ -124,6 +124,33 @@ func TestTheMountTableIsReadByIDAndType(t *testing.T) {
 	}
 }
 
+// A MOUNT'S TYPE AND SOURCE ARE READ FROM ITS OWN LINE, BY ITS ID: what a home already at
+// its target is judged by, and a table that does not list it, or a line that does not
+// read, is no answer.
+func TestAMountsTypeAndSourceAreReadByItsID(t *testing.T) {
+	t.Parallel()
+
+	table := []byte("22 1 0:21 / /proc rw,nosuid shared:5 - proc proc rw\n" +
+		"700 29 0:80 / /var/lib/billet/home rw,nosuid,nodev - nfs4 172.16.0.1:/ rw,vers=4.1,addr=172.16.0.1\n" +
+		"701 29 0:81 / /mnt/other rw shared:9 master:2 - nfs4 10.9.9.9:/export rw\n")
+
+	for id, want := range map[uint64][2]string{700: {"nfs4", "172.16.0.1:/"}, 701: {"nfs4", "10.9.9.9:/export"},
+		22: {"proc", "proc"}} {
+		fstype, source, err := mountEntry(table, id)
+		if err != nil || fstype != want[0] || source != want[1] {
+			t.Errorf("mount %d read as %q %q, %v; want %q %q", id, fstype, source, err, want[0], want[1])
+		}
+	}
+
+	if _, _, err := mountEntry(table, 999); err == nil {
+		t.Error("a mount the table does not list was read")
+	}
+
+	if _, _, err := mountEntry([]byte("700 29 0:80 / /h rw - nfs4\n"), 700); err == nil {
+		t.Error("a line with no source was read")
+	}
+}
+
 // EVERY MOUNT NAMESPACE IS READ, ONCE, FROM A THREAD THAT SEES ALL OF IT: a home's
 // mount copied into a sandbox's namespace is found, a thread that ended while it was
 // read is passed over, and one that cannot be read, a namespace only a chrooted thread
@@ -223,7 +250,7 @@ func TestEveryMountNamespaceIsReadOnce(t *testing.T) {
 		}
 
 		// UNMOUNT'S LAST WORD READS EVERY NAMESPACE, so the sandbox's copy refuses it.
-		if err := noHomeLeft(proc, "/home/agent"); err == nil || !strings.Contains(err.Error(), "1 ceph mounts remain") {
+		if err := noHomeLeft(proc, "/home/agent", homeTypes); err == nil || !strings.Contains(err.Error(), "1 ceph mounts remain") {
 			t.Fatalf("noHomeLeft with a copy in a sandbox's namespace answered %v", err)
 		}
 	})
@@ -232,8 +259,28 @@ func TestEveryMountNamespaceIsReadOnce(t *testing.T) {
 		t.Parallel()
 
 		proc := build(t, []thread{{"1", "1", "a", "/", host}, {"7", "8", "b", "/", host}}, nil)
-		if err := noHomeLeft(proc, "/home/agent"); err != nil {
+		if err := noHomeLeft(proc, "/home/agent", homeTypes); err != nil {
 			t.Fatalf("noHomeLeft with no home mounted anywhere answered %v", err)
+		}
+	})
+
+	// A HOME OF ONE KIND UNMOUNTED IS NOT HELD BACK BY THE WORKSPACE'S OWN MOUNT OF ANOTHER:
+	// an nfs home's unmount passes over a ceph mount, and a ceph home's over an nfs one.
+	t.Run("another kind", func(t *testing.T) {
+		t.Parallel()
+
+		nfs := host + "601 29 0:71 / /mnt/data rw - nfs4 10.0.0.5:/ rw\n"
+		proc := build(t, []thread{{"1", "1", "a", "/", host}, {"7", "8", "b", "/", sandbox}, {"9", "9", "c", "/", nfs}},
+			nil)
+
+		if err := noHomeLeft(proc, "/home/agent", []string{nfsType}); err == nil ||
+			!strings.Contains(err.Error(), "1 nfs4 mounts remain") {
+			t.Errorf("an nfs home's check with an nfs4 mount left answered %v", err)
+		}
+
+		cephOnly := build(t, []thread{{"1", "1", "a", "/", host}, {"9", "9", "c", "/", nfs}}, nil)
+		if err := noHomeLeft(cephOnly, "/home/agent", []string{cephType}); err != nil {
+			t.Errorf("a ceph home's check was held back by the workspace's own nfs4 mount: %v", err)
 		}
 	})
 

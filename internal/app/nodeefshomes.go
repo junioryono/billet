@@ -116,6 +116,12 @@ func (e *efsHomes) attach(compute string, req agentauth.HomeRequest) (node.HomeA
 		return node.HomeAttachment{}, fmt.Errorf("compute %s's tunnel reaches %s as uid %d, and the home names %s as "+
 			"uid %d: a tunnel is never pointed elsewhere", compute, t.accessPoint, t.uid, h.AccessPoint, h.UID)
 	case t != nil:
+		// THE MOUNT TARGETS AS THE CONTROL PLANE NAMES THEM NOW, with the credential: one
+		// replaced since the tunnel was made has another address.
+		if err := t.tunnel.Retarget(h.MountTargets); err != nil {
+			return node.HomeAttachment{}, err
+		}
+
 		if err := t.tunnel.Renew(id); err != nil {
 			return node.HomeAttachment{}, err
 		}

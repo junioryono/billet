@@ -2,18 +2,25 @@ package efstunnel
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -341,30 +348,279 @@ func TestAMountTargetNamedOtherwiseIsRefused(t *testing.T) {
 	}
 }
 
-// ONLY A CHAIN ENDING AT ONE OF AMAZON'S ROOTS IS A MOUNT TARGET'S, among the node's own
-// roots.
+// ONLY A CHAIN ENDING AT ONE OF THE ANCHORS' KEYS IS A MOUNT TARGET'S, among the node's
+// own roots: two roots with Amazon's name and organisation are told apart by their keys,
+// and the pinned keys are Amazon Root CA 1 to 4's.
 func TestOnlyAChainToAnAmazonRootStands(t *testing.T) {
 	t.Parallel()
 
-	chain := func(cn, org string) tls.ConnectionState {
+	root := func() *x509.Certificate {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		spki, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return &x509.Certificate{Subject: pkix.Name{CommonName: "Amazon Root CA 1", Organization: []string{"Amazon"}},
+			RawSubjectPublicKeyInfo: spki}
+	}
+
+	amazon, impostor := root(), root()
+
+	sum := sha256.Sum256(amazon.RawSubjectPublicKeyInfo)
+	anchors := map[string]string{hex.EncodeToString(sum[:]): "Amazon Root CA 1"}
+
+	chain := func(r *x509.Certificate) tls.ConnectionState {
 		return tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{
-			{Subject: pkix.Name{CommonName: "fs-1.efs.us-west-2.amazonaws.com"}},
-			{Subject: pkix.Name{CommonName: cn, Organization: []string{org}}},
+			{Subject: pkix.Name{CommonName: "fs-1.efs.us-west-2.amazonaws.com"}}, r,
 		}}}
 	}
 
-	if err := endsAtAmazon(chain("Amazon Root CA 1", "Amazon"), false); err != nil {
-		t.Errorf("a chain to Amazon Root CA 1 was refused: %v", err)
+	if err := endsAt(chain(amazon), anchors); err != nil {
+		t.Errorf("a chain to the anchor's key was refused: %v", err)
 	}
 
 	for name, cs := range map[string]tls.ConnectionState{
-		"another authority":          chain("Some Root CA", "Someone"),
-		"Amazon's name, another org": chain("Amazon Root CA 1", "Someone"),
-		"no chain":                   {},
+		"Amazon's names on another key": chain(impostor),
+		"no chain":                      {},
 	} {
-		if err := endsAtAmazon(cs, false); err == nil {
+		if err := endsAt(cs, anchors); err == nil {
 			t.Errorf("%s stood", name)
 		}
+	}
+
+	if err := endsAt(chain(impostor), amazonRootKeys); err == nil {
+		t.Error("a generated key stood against Amazon's pinned roots")
+	}
+
+	if len(amazonRootKeys) != 4 {
+		t.Errorf("%d Amazon roots are pinned, want Amazon Root CA 1 to 4", len(amazonRootKeys))
+	}
+}
+
+// A TUNNEL RENDERS NEITHER ITS CREDENTIAL NOR ITS KEY, by any verb, by pointer or inside
+// another value, nor through slog or encoding/json.
+func TestATunnelNeverRendersItsCredential(t *testing.T) {
+	t.Parallel()
+
+	tun, err := New(identity(), []netip.Addr{netip.MustParseAddr("10.2.1.10")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id := identity()
+	secrets := []string{id.Credentials.SecretAccessKey, id.Credentials.SessionToken, tun.key.D.String()}
+
+	var renderings []string
+
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%d"} {
+		renderings = append(renderings, fmt.Sprintf(verb, tun), fmt.Sprintf(verb, struct{ T *Tunnel }{tun}),
+			fmt.Sprintf(verb, []any{tun}))
+	}
+
+	var text, js bytes.Buffer
+	slog.New(slog.NewTextHandler(&text, nil)).Info("x", "t", tun)
+	slog.New(slog.NewJSONHandler(&js, nil)).Info("x", "t", tun)
+
+	b, err := json.Marshal(struct{ T *Tunnel }{tun})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	renderings = append(renderings, text.String(), js.String(), string(b), tun.String(), tun.GoString())
+
+	for _, got := range renderings {
+		for _, s := range secrets {
+			if strings.Contains(got, s) {
+				t.Errorf("a rendering of the tunnel leaked a secret: %s", got)
+			}
+		}
+	}
+}
+
+// A RENEWAL'S MOUNT TARGETS ARE THE ONES THE NEXT CONNECTION IS MADE TO: a target replaced
+// since the tunnel was made is dialled at its new address, and the old one is not.
+func TestARetargetedTunnelDialsTheNewTargets(t *testing.T) {
+	t.Parallel()
+
+	m := newMountTarget(t, identity().ServerName())
+
+	var (
+		mu     sync.Mutex
+		dialed []string
+	)
+
+	var d net.Dialer
+
+	tun, err := New(identity(), []netip.Addr{netip.MustParseAddr("10.2.1.10")}, WithRoots(m.roots),
+		WithDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			mu.Lock()
+			dialed = append(dialed, addr)
+			mu.Unlock()
+
+			return d.DialContext(ctx, network, m.ln.Addr().String())
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = tun.Close() })
+
+	if err := tun.Retarget([]netip.Addr{netip.MustParseAddr("10.2.9.9")}); err != nil {
+		t.Fatalf("Retarget: %v", err)
+	}
+
+	conn, err := tun.Dial(t.Context())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+
+	_ = conn.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if len(dialed) != 1 || dialed[0] != "10.2.9.9:2049" {
+		t.Errorf("dialled %v, want the new target alone", dialed)
+	}
+
+	for name, targets := range map[string][]netip.Addr{
+		"none":        nil,
+		"an ipv6 one": {netip.MustParseAddr("fd00::1")},
+	} {
+		if err := tun.Retarget(targets); err == nil {
+			t.Errorf("a retarget to %s was taken", name)
+		}
+	}
+}
+
+// A CHINA REGION'S MOUNT TARGET IS NAMED UNDER ITS PARTITION'S SUFFIX.
+func TestAChinaRegionsMountTargetIsNamedUnderItsSuffix(t *testing.T) {
+	t.Parallel()
+
+	id := identity()
+	id.Region = "cn-north-1"
+
+	if got := id.ServerName(); got != "fs-0123456789abcdef0.efs.cn-north-1.amazonaws.com.cn" {
+		t.Errorf("ServerName in cn-north-1 = %q", got)
+	}
+}
+
+// CLOSING THE TUNNEL ENDS A DIAL STILL IN FLIGHT: a detach during an outage does not wait
+// for every mount target's bound.
+func TestClosingTheTunnelEndsADialInFlight(t *testing.T) {
+	t.Parallel()
+
+	dialing := make(chan struct{})
+
+	tun, err := New(identity(), []netip.Addr{netip.MustParseAddr("10.2.1.10")},
+		WithDialer(func(ctx context.Context, _, _ string) (net.Conn, error) {
+			close(dialing)
+			<-ctx.Done()
+
+			return nil, ctx.Err()
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tun.reserved = func(net.Addr) bool { return true }
+
+	ln := listenTest(t)
+
+	if err := tun.Carry(t.Context(), ln); err != nil {
+		t.Fatalf("Carry: %v", err)
+	}
+
+	c, err := dialTest(t, ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+
+	select {
+	case <-dialing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the guest's connection was never dialled onward")
+	}
+
+	closed := make(chan error, 1)
+
+	go func() { closed <- tun.Close() }()
+
+	select {
+	case <-closed:
+	case <-time.After(dialBound / 2):
+		t.Fatal("Close waited on a dial in flight")
+	}
+}
+
+// A GUEST GETS NO MORE THAN maxCarried CONNECTIONS CARRIED AT ONCE: the next is closed
+// undialled and counted.
+func TestAGuestsConnectionsAreBounded(t *testing.T) {
+	t.Parallel()
+
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+
+	var (
+		mu     sync.Mutex
+		dialed int
+	)
+
+	tun, err := New(identity(), []netip.Addr{netip.MustParseAddr("10.2.1.10")},
+		WithDialer(func(ctx context.Context, _, _ string) (net.Conn, error) {
+			mu.Lock()
+			dialed++
+			mu.Unlock()
+
+			select {
+			case <-hold:
+			case <-ctx.Done():
+			}
+
+			return nil, errors.New("held")
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = tun.Close() })
+
+	tun.reserved = func(net.Addr) bool { return true }
+
+	ln := listenTest(t)
+
+	if err := tun.Carry(t.Context(), ln); err != nil {
+		t.Fatalf("Carry: %v", err)
+	}
+
+	for range maxCarried + 1 {
+		c, err := dialTest(t, ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		t.Cleanup(func() { _ = c.Close() })
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for tun.Refused() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	mu.Lock()
+	got := dialed
+	mu.Unlock()
+
+	if tun.Refused() != 1 || got > maxCarried {
+		t.Errorf("refused %d and dialled %d of %d connections, want one refused and at most %d dialled",
+			tun.Refused(), got, maxCarried+1, maxCarried)
 	}
 }
 

@@ -198,6 +198,12 @@ func (r *Runner) renewHome(ctx context.Context, compute, name, workspaceID strin
 	case !found:
 		return errors.New("renew the owner's home: this node never recorded giving it to the compute, so it " +
 			"gives none now")
+	case rec.Node != r.node:
+		return errors.New("renew the owner's home: another node recorded giving it, so this one gives none")
+	case rec.Given != "":
+		r.rememberHeld(rec)
+
+		return heldForOperator(rec)
 	case rec.Backend != req.Backend || rec.Org != req.Owner.Org || rec.User != req.Owner.User:
 		return errors.New("renew the owner's home: the compute was given another backend's or another owner's home")
 	}
@@ -235,5 +241,5 @@ func (r *Runner) renewHome(ctx context.Context, compute, name, workspaceID strin
 		return err
 	}
 
-	return server.ServeWorkspaceHome(ctx, name, workspaceID, att.Tunnel)
+	return server.ServeWorkspaceHome(ctx, name, workspaceID, att.Guest, att.Tunnel)
 }

@@ -1270,6 +1270,14 @@ func (p *Provider) keepWorkspace(ctx context.Context, name string) bool {
 		return true
 	}
 
+	// THE HOME'S TUNNEL IT CARRIES ALREADY, when the namespace is the one this process held:
+	// its listener is still bound there, and a renewal must not ask for a second.
+	if old := p.workspaces.get(name); old != nil && sameNamespace(ns, old.ns) == nil {
+		old.homeMu.Lock()
+		w.homeTunnel = old.homeTunnel
+		old.homeMu.Unlock()
+	}
+
 	// ITS VMM IS RUNNING IN IT, proved by the pid twice, every rule made before that VMM.
 	w.ready.Store(true)
 	p.workspaces.put(name, w)

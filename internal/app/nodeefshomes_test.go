@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +130,24 @@ func TestAComputesTunnelIsRenewedAndNeverRepointed(t *testing.T) {
 		}
 	}
 
+	// A RENEWAL NAMING ANOTHER MOUNT TARGET RETARGETS THE TUNNEL, which the tunnel's own
+	// test holds to dialling it.
+	moved := efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE03")
+	moved.EFS.MountTargets = []netip.Addr{netip.MustParseAddr("10.2.9.9")}
+
+	if _, err := e.Renew(t.Context(), "compute-1", moved); err != nil {
+		t.Fatalf("a renewal naming another mount target: %v", err)
+	}
+
+	if got := e.tunnels["compute-1"].tunnel.Targets(); !slices.Equal(got, moved.EFS.MountTargets) {
+		t.Errorf("the tunnel dials %v after a renewal naming %v", got, moved.EFS.MountTargets)
+	}
+
+	// THE LAST CREDENTIAL IS THE ONE THE NEXT CONNECTION IS MADE UNDER.
+	if got := e.tunnels["compute-1"].tunnel.AccessKeyID(); got != "ASIAEXAMPLEEXAMPLE03" {
+		t.Errorf("the tunnel holds the credential %s, not the renewal's", got)
+	}
+
 	for name, req := range map[string]agentauth.HomeRequest{
 		"another access point": efsRequest(apB, 1_000_000_001, "ASIAEXAMPLEEXAMPLE04"),
 		"another uid":          efsRequest(apA, 1_000_000_002, "ASIAEXAMPLEEXAMPLE04"),
@@ -140,6 +159,10 @@ func TestAComputesTunnelIsRenewedAndNeverRepointed(t *testing.T) {
 
 		if e.tunnels["compute-1"].tunnel != first.Tunnel {
 			t.Errorf("a renewal naming %s replaced the compute's tunnel", name)
+		}
+
+		if got := e.tunnels["compute-1"].tunnel.AccessKeyID(); got != "ASIAEXAMPLEEXAMPLE03" {
+			t.Errorf("a renewal naming %s gave the tunnel its credential %s", name, got)
 		}
 	}
 
@@ -191,21 +214,26 @@ func TestADetachClosesTheComputesTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	served := make(chan error, 1)
-
-	go func() { served <- att.Tunnel.Serve(t.Context(), ln) }()
+	// CARRYING, AS THE PROVIDER HANDS IT ITS LISTENER, before the detach.
+	if err := att.Tunnel.Carry(t.Context(), ln); err != nil {
+		t.Fatalf("Carry: %v", err)
+	}
 
 	if err := e.Detach(t.Context(), "compute-1", agentauth.HomeRequest{Backend: req.Backend, Owner: req.Owner}); err != nil {
 		t.Fatalf("Detach: %v", err)
 	}
 
-	select {
-	case err := <-served:
-		if !errors.Is(err, efstunnel.ErrClosed) {
-			t.Errorf("the tunnel stopped serving with %v, want efstunnel.ErrClosed", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the tunnel still serves after its home was detached")
+	d := net.Dialer{Timeout: 5 * time.Second}
+
+	if c, err := d.DialContext(t.Context(), "tcp4", ln.Addr().String()); err == nil {
+		_ = c.Close()
+
+		t.Error("the tunnel's listener still accepts after its home was detached")
+	}
+
+	// AND IT CARRIES NOTHING MORE: a stale serve of it is refused.
+	if err := att.Tunnel.Carry(t.Context(), ln); !errors.Is(err, efstunnel.ErrClosed) {
+		t.Errorf("a detached tunnel's Carry answered %v, want efstunnel.ErrClosed", err)
 	}
 
 	if _, held := e.tunnels["compute-1"]; held {

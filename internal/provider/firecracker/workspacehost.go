@@ -559,16 +559,24 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 		}
 	}
 
-	// AN NFS HOME'S TUNNEL IS SERVED ON EVERY PATH, its mount pushed or not: a launch asked
-	// again after this node's process restarted finds the guest's mount with nothing
-	// carrying it. The home the guest is pushed names the gateway it listens on.
-	if deliveries.Home != nil && deliveries.Home.Kind == agentauth.HomeKindNFS {
+	// AN NFS HOME'S TUNNEL IS SERVED ON EVERY PATH, its mount pushed or not, ONCE THE JAIL
+	// RECORDS THAT ITS GUEST MOUNTS THIS HOME and never before: a launch asked again after
+	// this node's process restarted finds the guest's mount with nothing carrying it, and a
+	// tunnel to another home would be carried to the mount the guest holds. The home the
+	// guest is pushed names the gateway it listens on.
+	serveNFS := func() error {
+		if deliveries.Home.Kind != agentauth.HomeKindNFS {
+			return nil
+		}
+
 		home, err := p.serveHomeLocked(ctx, j, res, workspaceID, *deliveries.Home, deliveries.HomeTunnel)
 		if err != nil {
 			return err
 		}
 
 		deliveries.Home = &home
+
+		return nil
 	}
 
 	switch {
@@ -591,6 +599,10 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 				"not given this one", name)
 		}
 
+		if err := serveNFS(); err != nil {
+			return err
+		}
+
 		if err := p.pushHomeLocked(ctx, j, res, workspaceID, *deliveries.Home); err != nil {
 			return err
 		}
@@ -603,6 +615,12 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 		// AND NOT WITHOUT ONE: its guest holds a home mounted that the launch does not name.
 		return fmt.Errorf("firecracker: %s's guest mounted a home that this launch does not carry, so it is not "+
 			"started without it", name)
+	case deliveries.Home != nil:
+		// A MARKED CHECKOUT WHOSE GUEST WAS RECORDED MOUNTING THIS HOME: no key is pushed
+		// past the mark, and an nfs home's tunnel is served again.
+		if err := serveNFS(); err != nil {
+			return err
+		}
 	}
 
 	device := res.CheckoutDevice

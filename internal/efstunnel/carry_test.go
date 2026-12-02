@@ -1,0 +1,172 @@
+package efstunnel
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// listenTest is a loopback listener closed with the test.
+func listenTest(t *testing.T) net.Listener {
+	t.Helper()
+
+	var lc net.ListenConfig
+
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = ln.Close() })
+
+	return ln
+}
+
+// A LISTENER CARRIED TAKES THE PLACE OF THE ONE BEFORE IT: a guest restored afresh in a
+// namespace of its own hands its tunnel that namespace's listener, the old one is closed,
+// and the new one carries the home.
+func TestACarriedListenerReplacesTheOneBefore(t *testing.T) {
+	t.Parallel()
+
+	m := newMountTarget(t, identity().ServerName())
+	tun := testTunnel(t, m, false)
+
+	first, second := listenTest(t), listenTest(t)
+
+	if err := tun.Carry(t.Context(), first); err != nil {
+		t.Fatalf("Carry the first: %v", err)
+	}
+
+	if got := roundTrip(t, first.Addr().String()); got == "" {
+		t.Fatal("the first listener carried nothing")
+	}
+
+	if err := tun.Carry(t.Context(), second); err != nil {
+		t.Fatalf("Carry the second: %v", err)
+	}
+
+	if _, err := dialTest(t, first.Addr().String()); err == nil {
+		t.Error("the replaced listener still accepts")
+	}
+
+	if got := roundTrip(t, second.Addr().String()); got == "" {
+		t.Error("the listener that replaced it carries nothing")
+	}
+
+	// THE TUNNEL HOLDS THE LISTENER THAT REPLACED THE OTHER, so its close ends it.
+	if err := tun.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := dialTest(t, second.Addr().String()); err == nil {
+		t.Error("the tunnel's close left the listener it carried open")
+	}
+}
+
+// A CLOSED TUNNEL CARRIES NOTHING: Carry answers ErrClosed and closes what it was handed,
+// so a home let go of is never served again by a stale tunnel.
+func TestAClosedTunnelCarriesNothing(t *testing.T) {
+	t.Parallel()
+
+	m := newMountTarget(t, identity().ServerName())
+	tun := testTunnel(t, m, false)
+
+	if err := tun.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ln := listenTest(t)
+
+	if err := tun.Carry(t.Context(), ln); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Carry on a closed tunnel = %v, want ErrClosed", err)
+	}
+
+	if _, err := dialTest(t, ln.Addr().String()); err == nil {
+		t.Error("a closed tunnel left the listener it refused open")
+	}
+}
+
+// flakyListener fails its first accepts with a refusal of the moment, as a process out of
+// descriptors is, before it accepts from the listener under it.
+type flakyListener struct {
+	net.Listener
+
+	mu    sync.Mutex
+	fails int
+}
+
+func (f *flakyListener) Accept() (net.Conn, error) {
+	f.mu.Lock()
+	if f.fails > 0 {
+		f.fails--
+		f.mu.Unlock()
+
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: syscall.EMFILE}
+	}
+	f.mu.Unlock()
+
+	return f.Listener.Accept()
+}
+
+// A REFUSAL OF THE MOMENT IS ASKED AGAIN, NOT THE TUNNEL'S END: the guest's mount waits on
+// the tunnel, and a tunnel that stopped accepting would hang it until its node restarted.
+func TestAnAcceptRefusedForAMomentIsAskedAgain(t *testing.T) {
+	t.Parallel()
+
+	m := newMountTarget(t, identity().ServerName())
+	tun := testTunnel(t, m, false)
+
+	ln := &flakyListener{Listener: listenTest(t), fails: 3}
+
+	if err := tun.Carry(t.Context(), ln); err != nil {
+		t.Fatalf("Carry: %v", err)
+	}
+
+	if got := roundTrip(t, ln.Addr().String()); got == "" {
+		t.Error("a tunnel whose accepts failed for a moment carries nothing after")
+	}
+}
+
+// A LISTENER CLOSED UNDER THE TUNNEL BY ANOTHER LEAVES IT HOLDING NONE: the next Carry is
+// taken, and Serve answers why its listener ended.
+func TestAListenerClosedByAnotherLeavesTheTunnelFree(t *testing.T) {
+	t.Parallel()
+
+	m := newMountTarget(t, identity().ServerName())
+	tun := testTunnel(t, m, false)
+
+	first := listenTest(t)
+	served := make(chan error, 1)
+
+	go func() { served <- tun.Serve(context.WithoutCancel(t.Context()), first) }()
+
+	// SERVING BEFORE IT IS CLOSED, which a carried connection proves.
+	if got := roundTrip(t, first.Addr().String()); got == "" {
+		t.Fatal("the listener carried nothing")
+	}
+
+	_ = first.Close()
+
+	select {
+	case err := <-served:
+		if err == nil || errors.Is(err, ErrClosed) || errors.Is(err, errReplaced) {
+			t.Errorf("Serve of a listener closed by another = %v, want its accept's error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return once its listener was closed")
+	}
+
+	second := listenTest(t)
+
+	if err := tun.Carry(t.Context(), second); err != nil {
+		t.Fatalf("Carry after the listener was closed: %v", err)
+	}
+
+	if got := roundTrip(t, second.Addr().String()); got == "" {
+		t.Error("the next listener carries nothing")
+	}
+}

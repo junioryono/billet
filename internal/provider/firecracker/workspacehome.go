@@ -114,23 +114,48 @@ func mountedHomeOf(home agentauth.GuestHome) string {
 // ServeWorkspaceHome serves a running workspace's nfs home under the lease's lock, as its
 // launch's delivery stage does (serveHomeLocked): again after this node's process
 // restarted under a guest whose mount outlived its tunnel.
-func (p *Provider) ServeWorkspaceHome(ctx context.Context, id, workspace string, t provider.HomeTunnel) error {
+func (p *Provider) ServeWorkspaceHome(ctx context.Context, id, workspace string, home agentauth.GuestHome,
+	t provider.HomeTunnel,
+) error {
 	return p.withOwnJail(ctx, id, func(j jail) error {
 		res, err := resourcesOf(j)
 		if err != nil {
 			return err
 		}
 
-		// THE HOME ITS GUEST WAS RECORDED TO MOUNT, which a renewal names nothing of.
-		if !strings.HasPrefix(res.MountedHome, agentauth.HomeKindNFS+" ") {
-			return fmt.Errorf("firecracker: %s's guest was never recorded to mount an nfs home, so none is served",
+		// THE HOME ITS GUEST WAS RECORDED TO MOUNT, and none other: a tunnel to another
+		// access point or uid would be carried to the mount the guest already holds.
+		if home.Kind != agentauth.HomeKindNFS || res.MountedHome != mountedHomeOf(home) {
+			return fmt.Errorf("firecracker: %s's guest was never recorded to mount this nfs home, so it is not served",
 				j.id)
 		}
 
-		_, err = p.serveHomeLocked(ctx, j, res, workspace, agentauth.GuestHome{Kind: agentauth.HomeKindNFS}, t)
+		// ITS VMM RUNS, IN THE NAMESPACE THIS PROCESS HOLDS FOR IT, proved by its pid before
+		// and after the open: a renewal for a guest that is gone is no renewal.
+		if err := p.vmmInHeldNamespace(j); err != nil {
+			return fmt.Errorf("firecracker: %w: %s: %w", errHomeUnanswered, j.id, err)
+		}
+
+		_, err = p.serveHomeLocked(ctx, j, res, workspace, home, t)
 
 		return err
 	})
+}
+
+// vmmInHeldNamespace says j's VMM is running in the namespace this process holds for it.
+func (p *Provider) vmmInHeldNamespace(j jail) error {
+	w := p.workspaces.get(j.id)
+	if w == nil {
+		return errors.New("this process holds no namespace for it")
+	}
+
+	ns, err := p.namespaceOfVMM(j)
+	if err != nil {
+		return err
+	}
+	defer ns.Close()
+
+	return sameNamespace(ns, w.ns)
 }
 
 // serveHomeLocked hands t a listener on the guest's gateway, port 2049, made inside its
@@ -185,13 +210,12 @@ func (p *Provider) serveHomeLocked(ctx context.Context, j jail, res resources, w
 			return agentauth.GuestHome{}, fmt.Errorf("firecracker: %w: %s: %w", errHomeUnanswered, j.id, err)
 		}
 
-		serve := context.WithoutCancel(ctx)
-
-		go func() {
-			if err := t.Serve(serve, ln); err != nil {
-				p.log.Info("stopped carrying a workspace's home", "instance", j.id, "error", err)
-			}
-		}()
+		// TAKEN BEFORE IT IS RECORDED SERVED: a tunnel closed meanwhile (its home let go)
+		// carries nothing, and is not taken for one that does.
+		if err := t.Carry(context.WithoutCancel(ctx), ln); err != nil {
+			return agentauth.GuestHome{}, fmt.Errorf("firecracker: %w: %s: its tunnel would not carry the home: %w",
+				errHomeUnanswered, j.id, err)
+		}
 
 		w.homeTunnel = t
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -24,7 +25,7 @@ const efsWhere = "efs us-west-2 fs-0123456789abcdef0"
 // efsTestTunnel is a tunnel that carries nothing: what is served is the test's to see.
 type efsTestTunnel struct{ name string }
 
-func (*efsTestTunnel) Serve(context.Context, net.Listener) error { return nil }
+func (*efsTestTunnel) Carry(context.Context, net.Listener) error { return nil }
 
 // efsTestHomes is an EFS attacher that answers an nfs home carried by a tunnel of the
 // compute's own, and records what it was asked.
@@ -100,14 +101,18 @@ type homeServingHost struct {
 
 	served []string
 	tunnel []provider.HomeTunnel
+	home   []agentauth.GuestHome
 }
 
-func (h *homeServingHost) ServeWorkspaceHome(_ context.Context, instance, workspace string, t provider.HomeTunnel) error {
+func (h *homeServingHost) ServeWorkspaceHome(_ context.Context, instance, workspace string, home agentauth.GuestHome,
+	t provider.HomeTunnel,
+) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	h.served = append(h.served, instance+" "+workspace)
 	h.tunnel = append(h.tunnel, t)
+	h.home = append(h.home, home)
 
 	return nil
 }
@@ -189,7 +194,7 @@ func TestAWorkspaceIsStartedWithItsOwnersEFSHome(t *testing.T) {
 	switch {
 	case d.Home == nil || d.Home.Kind != agentauth.HomeKindNFS || d.Home.NFS == nil:
 		t.Errorf("the spec carries the home %v, not an nfs one", d.Home)
-	case d.HomeTunnel != homes.tunnels[cmd.Compute]:
+	case d.HomeTunnel != provider.HomeTunnel(homes.tunnels[cmd.Compute]):
 		t.Errorf("the spec carries the tunnel %v, not the compute's", d.HomeTunnel)
 	case len(specs[0].Egress.Storage()) > 0:
 		t.Errorf("an nfs home gave the guest's egress the storage network %v", specs[0].Egress.Storage())
@@ -243,7 +248,8 @@ func TestADeliverRenewsAnEFSHomeAndServesItsTunnel(t *testing.T) {
 	}
 
 	want := provider.InstanceName(cmd.Compute) + " " + cmd.Workspace
-	if !slices.Equal(host.served, []string{want}) || host.tunnel[0] != homes.tunnels[cmd.Compute] {
+	if !slices.Equal(host.served, []string{want}) || host.tunnel[0] != provider.HomeTunnel(homes.tunnels[cmd.Compute]) ||
+		host.home[0].NFS == nil || host.home[0].NFS.AccessPoint != "fsap-0123456789abcdef0" {
 		t.Errorf("the backend served %v with %v, want the compute's tunnel for %s", host.served, host.tunnel, want)
 	}
 }
@@ -294,6 +300,35 @@ func TestADeliverGivesNoHomeThisNodeNeverGave(t *testing.T) {
 
 		if len(homes.renewed) > 0 || len(host.served) > 0 {
 			t.Errorf("renewed %v and served %v for another owner's home", homes.renewed, host.served)
+		}
+	})
+
+	t.Run("another node's record", func(t *testing.T) {
+		t.Parallel()
+
+		homes := &efsTestHomes{}
+		r, host := efsRunner(t, homes)
+
+		if err := r.holdHomeRecords(); err != nil {
+			t.Fatal(err)
+		}
+
+		cmd := aLaunch()
+		foreign := `{"compute":"` + cmd.Compute + `","node":"other-host","backend":"efs","org":42,"user":7,` +
+			`"where":"` + efsWhere + `"}`
+
+		if err := os.WriteFile(filepath.Join(r.homeRecords, cmd.Compute+".json"), []byte(foreign), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, aDeliverOf(cmd,
+			anEFSHomeDelivery("ASIAEXAMPLEEXAMPLE02")), false)
+		if res.OK || !strings.Contains(res.Error, "another node recorded giving it") {
+			t.Errorf("a renewal over another node's record answered %+v (%s)", res.Workspace, res.Error)
+		}
+
+		if len(homes.renewed) > 0 || len(host.served) > 0 {
+			t.Errorf("renewed %v and served %v over another node's record", homes.renewed, host.served)
 		}
 	})
 

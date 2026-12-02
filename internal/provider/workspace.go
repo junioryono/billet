@@ -113,20 +113,23 @@ type WorkspaceDeliveries struct {
 }
 
 // HomeTunnel carries one workspace's NFS home from a listener on its guest's gateway to
-// the home's store, under a credential the backend never sees (#1178). Serve owns the
-// listener, carries what it accepts until the tunnel is closed, and refuses a second;
-// closing the tunnel is its home's revocation on this node, and is its attacher's.
+// the home's store, under a credential the backend never sees (#1178). Carry takes the
+// listener at once, closing any it carried before, and carries what it accepts in the
+// background until the tunnel is closed or another listener takes its place; it answers
+// an error, the listener closed, only when the tunnel is closed. Closing the tunnel is
+// its home's revocation on this node, and is its attacher's.
 type HomeTunnel interface {
-	Serve(ctx context.Context, ln net.Listener) error
+	Carry(ctx context.Context, ln net.Listener) error
 }
 
 // WorkspaceHomeServer is a WorkspaceHost that serves a running workspace's nfs home on a
 // listener of its own, on the guest's gateway inside the workspace's namespace: again
 // after this node's process restarted, when the guest's mount outlived the tunnel that
 // carried it. It refuses an instance that is not workspace's, proved unique and
-// released, and serves each tunnel once; a tunnel already served is answered nil.
+// released, or whose guest was recorded mounting another home than home, and serves each
+// tunnel in a namespace once; a tunnel already served there is answered nil.
 type WorkspaceHomeServer interface {
-	ServeWorkspaceHome(ctx context.Context, instance, workspace string, t HomeTunnel) error
+	ServeWorkspaceHome(ctx context.Context, instance, workspace string, home agentauth.GuestHome, t HomeTunnel) error
 }
 
 // The delivery stage's kinds, as the guest's agent reads them.

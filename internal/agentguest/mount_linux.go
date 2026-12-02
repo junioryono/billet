@@ -81,9 +81,10 @@ func Mount(home agentauth.Home, target string, uid, gid int) error {
 	dir := os.NewFile(uintptr(fd), target)
 	defer func() { _ = dir.Close() }()
 
-	if mounted, err := isCeph(fd); err != nil {
+	// A HOME OF ANY KIND THERE IS ONE ALREADY MOUNTED, never mounted over.
+	if kind, err := homeKindOf(fd); err != nil {
 		return err
-	} else if mounted {
+	} else if kind != "" {
 		return fmt.Errorf("%w: %s", ErrMounted, target)
 	}
 
@@ -194,9 +195,23 @@ func MountNFS(home agentauth.NFSHome, target string) error {
 	dir := os.NewFile(uintptr(fd), target)
 	defer func() { _ = dir.Close() }()
 
+	server := home.Server.String()
+
+	// A HOME ALREADY THERE IS THIS ONE ONLY WHEN IT IS NFS FROM THIS SERVER, as the kernel's
+	// table says of the mount the target is on: anything else is refused, never taken for
+	// the owner's home.
 	if kind, err := homeKindOf(fd); err != nil {
 		return err
 	} else if kind != "" {
+		fstype, source, err := mountOf(fd)
+		if err != nil {
+			return err
+		}
+
+		if fstype != nfsType || source != server+":/" {
+			return fmt.Errorf("agentguest: %s holds a %s mount that is not this home's", target, fstype)
+		}
+
 		return fmt.Errorf("%w: %s", ErrMounted, target)
 	}
 
@@ -204,7 +219,6 @@ func MountNFS(home agentauth.NFSHome, target string) error {
 		return fmt.Errorf("agentguest: %s is not an empty directory, and a home is never mounted over files", target)
 	}
 
-	server := home.Server.String()
 	data := strings.Join(nfsMountOptions(server, home.Port), ",")
 
 	if err := unix.Mount(server+":/", "/proc/self/fd/"+strconv.Itoa(fd), nfsType, unix.MS_NOSUID|unix.MS_NODEV,
@@ -231,6 +245,44 @@ func homeKindOf(fd int) (string, error) {
 	default:
 		return "", nil
 	}
+}
+
+// mountOf is the filesystem type and source of the mount fd is on, as the kernel's table
+// lists it by the mount's id.
+func mountOf(fd int) (string, string, error) {
+	id, err := mountID(fd)
+	if err != nil {
+		return "", "", err
+	}
+
+	raw, err := os.ReadFile(mountInfo)
+	if err != nil {
+		return "", "", fmt.Errorf("agentguest: read the mount table: %w", err)
+	}
+
+	return mountEntry(raw, id)
+}
+
+// mountEntry is the filesystem type and source mountinfo lists for mount id: the two
+// fields after the lone "-" that ends a line's optional fields.
+func mountEntry(raw []byte, id uint64) (string, string, error) {
+	want := strconv.FormatUint(id, 10)
+
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != want {
+			continue
+		}
+
+		sep := slices.Index(fields, "-")
+		if sep < 3 || sep+2 >= len(fields) {
+			return "", "", errors.New("agentguest: the mount table has a line it does not read")
+		}
+
+		return fields[sep+1], fields[sep+2], nil
+	}
+
+	return "", "", fmt.Errorf("agentguest: the mount table does not list mount %d", id)
 }
 
 // newIDs is the mounts of fstype the kernel lists now and did not in before.
@@ -378,7 +430,9 @@ func Unmount(target string) error {
 	if kind == "" {
 		_ = unix.Close(fd)
 
-		return noHomeLeft(procRoot, target)
+		// WHICH KIND OF HOME THERE WAS CANNOT BE TOLD, so a mount of either kind anywhere
+		// may be its client living on.
+		return noHomeLeft(procRoot, target, homeTypes)
 	}
 
 	id, err := mountID(fd)
@@ -402,15 +456,16 @@ func Unmount(target string) error {
 		return err
 	}
 
-	// A GUEST HOLDS ONE HOME: a home's mount left anywhere is its client living on,
-	// whether a bind or a mount of its own.
-	return noHomeLeft(procRoot, target)
+	// A GUEST HOLDS ONE HOME: a mount of its kind left anywhere is its client living on,
+	// whether a bind or a mount of its own. Another kind is the workspace's own, never the
+	// home's.
+	return noHomeLeft(procRoot, target, []string{kind})
 }
 
-// noHomeLeft answers whether the kernel lists no mount of a home's filesystem type in any
-// mount namespace.
-func noHomeLeft(proc, target string) error {
-	for _, fstype := range homeTypes {
+// noHomeLeft answers whether the kernel lists no mount of any of fstypes in any mount
+// namespace.
+func noHomeLeft(proc, target string, fstypes []string) error {
+	for _, fstype := range fstypes {
 		remaining, err := mountsEverywhere(proc, fstype)
 		if err != nil {
 			return fmt.Errorf("agentguest: whether a home is still mounted could not be told: %w", err)
