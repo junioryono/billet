@@ -529,8 +529,9 @@ func overwrite(root *os.Root, path string) error {
 		return err
 	}
 
-	// NO MORE THAN A VALUE MAY BE: a file its owner grew past that, sparse or not, is
-	// overwritten to the bound and then truncated, which frees every page past it.
+	// NO MORE THAN A VALUE MAY BE: every byte billet wrote is within the bound, so a
+	// file its owner grew past it, sparse or not, is overwritten to the bound and cut
+	// there, which frees every page past it without writing them.
 	info, err := f.Stat()
 	if err == nil {
 		zeros := make([]byte, wipeChunk)
@@ -539,7 +540,9 @@ func overwrite(root *os.Root, path string) error {
 			_, err = f.Write(zeros[:min(int64(len(zeros)), left)])
 		}
 
-		err = errors.Join(err, f.Truncate(0))
+		if info.Size() > int64(maxWiped) {
+			err = errors.Join(err, f.Truncate(int64(maxWiped)))
+		}
 	}
 
 	return errors.Join(err, f.Close())

@@ -622,7 +622,7 @@ func TestALinkRemovedLeavesNothingBesideIt(t *testing.T) {
 }
 
 // A WIPE'S WORK IS BOUNDED: a value its owner grew far past any bound, sparse, is
-// overwritten to the bound and truncated, never zeroed whole.
+// overwritten to the bound and cut there, never zeroed whole.
 func TestAWipesWorkIsBounded(t *testing.T) {
 	t.Parallel()
 
@@ -649,7 +649,7 @@ func TestAWipesWorkIsBounded(t *testing.T) {
 	}
 
 	info, err := os.Stat(big)
-	if err != nil || info.Size() != 0 {
-		t.Errorf("a grown value was left %d bytes long, %v; want it truncated", info.Size(), err)
+	if err != nil || info.Size() != int64(maxWiped) {
+		t.Errorf("a grown value was left %d bytes long, %v; want it cut at %d", info.Size(), err, maxWiped)
 	}
 }
