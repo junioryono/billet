@@ -203,7 +203,11 @@ func TestANameAlreadyRecordedNeedsNoWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = os.Chmod(stateDir, 0o700) })
+	t.Cleanup(func() {
+		if err := os.Chmod(stateDir, 0o700); err != nil {
+			t.Errorf("give the state directory back for its removal: %v", err)
+		}
+	})
 
 	if err := recordJailName(stateDir, "epyc-1"); err != nil {
 		t.Fatalf("recording the name the record already holds: %v", err)
