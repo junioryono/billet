@@ -102,6 +102,8 @@ func TestACommitOnlyALocalRemoteHoldsIsUnpushed(t *testing.T) {
 		"ssh://2130706433/x": false, "git@[2001:db8::1]:x.git": true, "[::1": false,
 		"ssh://%6cocalhost/x": false, "ssh://[fe80::1%25eth0]/x": false, "git@[fe80::1%eth0]:x": false,
 		"ssh://a@b@localhost/x": false, "a@b@localhost:x": false,
+		"https://localhost?@example.com/r": false, "https://127.0.0.1#@example.com/r": false,
+		"https://_localdnsstub/x": false, "https://example.com/r?a=b": true,
 		// A SCHEME IS ANCHORED, and only a network transport's.
 		"/srv/a://b.git": false, "foo://host/x": false, "https:///x": false,
 	} {
@@ -620,6 +622,10 @@ func TestARepositoryConfiguredBeyondJudgingIsUnread(t *testing.T) {
 		"a work tree configured elsewhere": func(r *repo) { r.git("config", "core.worktree", t.TempDir()) },
 		"an ssh command of its own":        func(r *repo) { r.git("config", "core.sshCommand", "/tmp/ssh") },
 		"a proxy of its own":               func(r *repo) { r.git("config", "core.gitProxy", "/tmp/proxy") },
+		"a proxy its HTTP goes through":    func(r *repo) { r.git("config", "http.proxy", "http://127.0.0.1:3128") },
+		"a proxy one remote goes through": func(r *repo) {
+			r.git("config", "remote.origin.proxy", "http://127.0.0.1:3128")
+		},
 		"an address its HTTP resolves to": func(r *repo) {
 			r.git("config", "http.curloptResolve", "example.invalid:443:127.0.0.1")
 		},
@@ -936,5 +942,48 @@ func TestAnOwnerWhoseAccountCannotBeFoundIsUnread(t *testing.T) {
 
 	if rep := r.report(); rep.State != Unread || rep.Why != WhyLayout {
 		t.Fatalf("an owner whose account cannot be found answered %+v, want unread", rep)
+	}
+}
+
+// A SUBMODULE'S REPOSITORY KEPT AFTER IT LEFT THE INDEX holds commits nothing here reads.
+func TestASubmodulesKeptRepositoryIsUnread(t *testing.T) {
+	t.Parallel()
+
+	r := newRepo(t)
+	r.write("a.txt", "a\n")
+	r.commit("first")
+	r.pushed()
+
+	if err := os.MkdirAll(filepath.Join(r.dir, ".git", "modules", "lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if rep := r.report(); rep.State != Unread || rep.Why != WhySubmodules {
+		t.Fatalf("a repository keeping a submodule's answered %+v, want unread", rep)
+	}
+}
+
+// A NAME THE GUEST'S HOSTS FILE MAPS TO ITSELF is the guest, spelled with or without its
+// trailing dot on either side. Not parallel: it replaces the hosts file every parallel test
+// reads only once it is done.
+func TestANameTheHostsFileMapsToTheGuestIsNoRemote(t *testing.T) {
+	hosts := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(hosts, []byte("127.0.0.1 localhost\n127.0.1.1 mirror.example. backup # a comment\n"+
+		"203.0.113.9 elsewhere.example\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	was := hostsFile
+	hostsFile = hosts
+
+	t.Cleanup(func() { hostsFile = was })
+
+	for url, network := range map[string]bool{
+		"https://mirror.example/x.git": false, "https://mirror.example./x.git": false, "git@backup:x.git": false,
+		"https://elsewhere.example/x.git": true,
+	} {
+		if got := networkURL(url); got != network {
+			t.Errorf("networkURL(%q) = %v, want %v", url, got, network)
+		}
 	}
 }

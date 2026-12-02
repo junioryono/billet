@@ -451,7 +451,15 @@ func (m *Mount) Thaw(ctx context.Context) error {
 	// opened so was never frozen by this service; its record, waited out, is forgotten
 	// rather than kept, so it keeps no start down.
 	f, err := m.openFrozen()
-	if err != nil {
+
+	switch {
+	case errors.Is(err, errNotMounted), errors.Is(err, errNotTheDevice), errors.Is(err, errNotExt4):
+		// NOT A CHECKOUT A FREEZE IS MADE ON, so none of this service's: it serves, and
+		// refuses every freeze.
+		m.logForget()
+
+		return nil
+	case err != nil:
 		m.logForget()
 
 		return err

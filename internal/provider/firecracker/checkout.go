@@ -86,6 +86,13 @@ func (p *Provider) DestroySaved(ctx context.Context, instance string) (provider.
 		// A FREEZE NOT ENDED WITH ITS VMM IS LET GO BY A BYTE, which its guest takes as its
 		// asker letting go however the close that follows reaches it.
 		if !stopped {
+			// ITS OWN DEADLINE: the ask's own may have passed.
+			if d, ok := held.(interface{ SetWriteDeadline(t time.Time) error }); ok {
+				if err := d.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+					p.log.Debug("could not bound a checkout's release", "instance", instance, "error", err)
+				}
+			}
+
 			if w, ok := held.(io.Writer); ok {
 				if _, err := w.Write([]byte{'\n'}); err != nil {
 					p.log.Debug("could not let go of a checkout's freeze", "instance", instance, "error", err)
@@ -290,11 +297,8 @@ func (p *Provider) pauseHeld(ctx context.Context, j jail, stream io.Reader, sent
 	// NOT THE CALLER'S TO CANCEL: a pause whose answer is lost may land after it, so only a
 	// VMM that does not answer within the API's own bound leaves it unknown.
 	if err := api.patch(context.WithoutCancel(ctx), "/vm", map[string]string{"state": statePaused}); err != nil {
-		if !errors.Is(err, errVMMRefused) {
-			return unsettled(err)
-		}
-
-		return undo(fmt.Errorf("firecracker: %s: %w: pause it: %w", j.id, provider.ErrCheckoutUnread, err))
+		// EVERY FAILED PAUSE KEEPS ITS INTENT: not even a refusal says that none of it was done.
+		return unsettled(err)
 	}
 
 	info, err := api.info(ctx)

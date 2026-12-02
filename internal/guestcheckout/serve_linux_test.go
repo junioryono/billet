@@ -409,3 +409,15 @@ func TestNoFreezeIsMadeOnceAThawCouldNotBe(t *testing.T) {
 		t.Fatalf("a freeze after a failed thaw answered %v", err)
 	}
 }
+
+// A CHECKOUT NO FREEZE IS MADE ON KEEPS NO SERVICE DOWN: its start lets go of nothing, and
+// answers so it may serve, as a checkout not yet mounted does. Needs no root.
+func TestAStartOnACheckoutNoFreezeIsMadeOnServes(t *testing.T) {
+	t.Parallel()
+
+	m := &Mount{Git: Git{Dir: t.TempDir()}, Record: filepath.Join(t.TempDir(), "checkout-freeze")}
+
+	if err := m.Thaw(t.Context()); err != nil {
+		t.Fatalf("a start on a directory that is not a mount answered %v, want it to serve", err)
+	}
+}

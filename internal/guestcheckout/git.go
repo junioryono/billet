@@ -386,6 +386,12 @@ func (r *gitRun) report(ctx context.Context, exemptLostFound bool) (Report, erro
 		}
 	}
 
+	// A SUBMODULE'S REPOSITORY IS KEPT under .git/modules after it leaves the index, with
+	// whatever commits only it holds, which nothing here reads.
+	if kept, err := holdsAny(filepath.Join(r.dir, ".git", "modules")); kept || err != nil {
+		return Report{}, errSubmodules
+	}
+
 	// ITS CONFIGURATION IS A FILE OF ITS OWN, on the frozen checkout: one linked elsewhere
 	// can change between the runs that read it.
 	for _, own := range []string{"config", "config.worktree"} {
@@ -550,7 +556,9 @@ func (r *gitRun) networkRemotes(ctx context.Context) ([]string, error) {
 
 			return
 		case lower == "core.sshcommand" || lower == "ssh.variant" || lower == "core.gitproxy" ||
-			(strings.HasPrefix(lower, "http.") && strings.HasSuffix(lower, ".curloptresolve")):
+			(strings.HasPrefix(lower, "http.") && strings.HasSuffix(lower, ".curloptresolve")) ||
+			(strings.HasSuffix(lower, ".proxy") && value != "" &&
+				(strings.HasPrefix(lower, "http.") || strings.HasPrefix(lower, "remote."))):
 			layout = errors.New("the repository's configuration chooses how ssh is run")
 
 			return
@@ -679,7 +687,15 @@ func networkURL(url string) bool {
 	}
 
 	if scheme, rest, found := strings.Cut(url, "://"); found {
-		host, _, _ := strings.Cut(rest, "/")
+		// THE AUTHORITY ENDS WHERE ANY READER OF THE URL ENDS IT: curl at ? and # too.
+		host := rest
+		if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+			host = rest[:end]
+		}
+
+		if strings.ContainsAny(host, "\\ \t") {
+			return false
+		}
 
 		return networkSchemes[strings.ToLower(scheme)] && host != "" && !loopback(host)
 	}
@@ -744,7 +760,7 @@ func loopback(authority string) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") || host == "ip6-localhost" ||
-		host == "ip6-loopback" {
+		host == "ip6-loopback" || host == "_outbound" || host == "_localdnsstub" || host == "_localdnsproxy" {
 		return true
 	}
 
@@ -770,8 +786,8 @@ func loopback(authority string) bool {
 	return hostsFileSelf(host)
 }
 
-// hostsFile is the guest's hosts file.
-const hostsFile = "/etc/hosts"
+// hostsFile is the guest's hosts file. A test replaces it.
+var hostsFile = "/etc/hosts"
 
 // hostsFileSelf reports whether the guest's hosts file maps name to a loopback,
 // unspecified or own address, or could not be read.
@@ -793,15 +809,20 @@ func hostsFileSelf(name string) bool {
 			continue
 		}
 
-		ip := net.ParseIP(fields[0])
-		if ip == nil || !(ip.IsLoopback() || ip.IsUnspecified() || ownAddress(ip)) {
+		// THE NAME FIRST, the address only for a line that names it: spelled as the URL's
+		// host is, without case or a trailing dot.
+		named := false
+
+		for _, alias := range fields[1:] {
+			named = named || strings.EqualFold(strings.TrimSuffix(alias, "."), name)
+		}
+
+		if !named {
 			continue
 		}
 
-		for _, alias := range fields[1:] {
-			if strings.EqualFold(alias, name) {
-				return true
-			}
+		if ip := net.ParseIP(fields[0]); ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ownAddress(ip) {
+			return true
 		}
 	}
 
