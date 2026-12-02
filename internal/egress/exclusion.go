@@ -286,6 +286,10 @@ func parseHolder(raw []byte) (Holder, error) {
 		return Holder{}, errors.New("the record's state directory is not quoted")
 	}
 
+	if dir == "" {
+		return Holder{}, errors.New("the record names no state directory")
+	}
+
 	return Holder{PID: pid, StateDir: dir}, nil
 }
 
@@ -321,7 +325,18 @@ func LookAtExclusion() (ExclusionState, error) {
 func lookAt(path string) (ExclusionState, error) {
 	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if errors.Is(err, fs.ErrNotExist) {
-		return ExclusionState{}, nil
+		// NOBODY HOLDS WHAT IS NOT THERE, but a record beside it still names who last did,
+		// which a taker reads (take).
+		last, err := readHolderFile(HolderPath(path))
+
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return ExclusionState{}, nil
+		case err != nil:
+			return ExclusionState{}, fmt.Errorf("egress: read who held %s last: %w", path, err)
+		}
+
+		return ExclusionState{Last: last}, nil
 	}
 
 	if err != nil {

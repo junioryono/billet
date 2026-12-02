@@ -72,6 +72,12 @@ func Enter(t *testing.T) Sandbox {
 			"sandbox's; run it in the machine's, and it runs itself in a sandbox of its own")
 	}
 
+	// TIME FOR THE RUN AND THE TEARDOWN BEFORE ANYTHING IS MADE.
+	if deadline, ok := t.Deadline(); ok && time.Until(deadline) < teardownMargin+minInner {
+		t.Fatalf("realsandbox: %s is left before the test's deadline, less than a sandbox's run and teardown",
+			time.Until(deadline))
+	}
+
 	s := Build(t)
 
 	runInside(t, s)
@@ -457,11 +463,23 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 			t.Errorf("realsandbox: end the sandbox's dnsmasq: %v", err)
 		}
 
-		m.dnsmasq.WaitDelay = 5 * time.Second
+		// REAPED WITHIN A BOUND, so the rest of the teardown runs whatever it does.
+		reaped := make(chan error, 1)
 
-		if err := m.dnsmasq.Wait(); err != nil && !isKilled(err) {
-			t.Logf("realsandbox: the sandbox's dnsmasq ended: %v", err)
+		go func() { reaped <- m.dnsmasq.Wait() }()
+
+		wait := time.NewTimer(10 * time.Second)
+
+		select {
+		case err := <-reaped:
+			if err != nil && !isKilled(err) {
+				t.Logf("realsandbox: the sandbox's dnsmasq ended: %v", err)
+			}
+		case <-wait.C:
+			t.Errorf("realsandbox: the sandbox's dnsmasq was not reaped within 10s")
 		}
+
+		wait.Stop()
 	}
 
 	// EACH STEP ITS OWN BOUND, so one that hangs (a process in D state) leaves the rest to
@@ -486,9 +504,11 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 		var now syscall.Stat_t
 		if err := syscall.Stat(filepath.Join(netnsRun, s.Name), &now); err != nil || now.Dev != m.ns.Dev ||
 			now.Ino != m.ns.Ino {
-			t.Errorf("realsandbox: %s no longer names the namespace this sandbox made (%v), so it is left", s.Name, err)
+			t.Errorf("realsandbox: %s no longer names the namespace this sandbox made (%v), so nothing under its "+
+				"tag is removed", s.Name, err)
 
-			m.netns = false
+			// ANOTHER RUN'S, PERHAPS, UNDER THE SAME TAG: nothing named by it is this one's.
+			m.netns, m.uplink, m.table, m.etc, m.leases, m.chroot = false, false, false, false, false, false
 		}
 	}
 

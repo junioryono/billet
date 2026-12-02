@@ -82,8 +82,13 @@ func TestTheCheckSaysWhoOwnsTheEgressTables(t *testing.T) {
 			owned: egressOwnership{foreign: []egress.ForeignRule{{Key: "billet-0123456789abcdef", Interface: "bt-7"}}},
 			tiers: listed, wantSaid: []string{"no device holds it", "takes them off"},
 		},
-		"a device that could not be told": {
+		"a device that could not be told, by the owner": {
 			owned: egressOwnership{state: mine, foreign: []egress.ForeignRule{{Key: "billet-0123456789abcdef",
+				Interface: "bt-7", PresentErr: errors.New("netlink: permission denied")}}},
+			tiers: listed, wantSaid: []string{"netlink: permission denied"},
+		},
+		"a device that could not be told, by a node that would take them": {
+			owned: egressOwnership{foreign: []egress.ForeignRule{{Key: "billet-0123456789abcdef",
 				Interface: "bt-7", PresentErr: errors.New("netlink: permission denied")}}},
 			tiers: listed, wantErr: true, wantSaid: []string{"netlink: permission denied"},
 		},

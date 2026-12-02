@@ -1233,8 +1233,10 @@ func (h *Host) Attach(ctx context.Context, a Attachment, p *Policy) error {
 		}
 	}
 
+	// A ROUTED GUEST'S DNS IS ITS RESOLVER, and its file its claim on its veth (#1197): one
+	// that could not be watched is refused, never launched with neither.
 	err := h.attach(ctx, a, p, 0)
-	if err != nil && !p.Listed() && !errors.Is(err, errRulesUncertain) {
+	if err != nil && !p.Listed() && !errors.Is(err, errRulesUncertain) && a.Kind != Routed {
 		h.log.Warn("could not watch a guest's DNS; its names will not be recorded", "guest", a.Key, "error", err)
 
 		return nil
@@ -1966,7 +1968,13 @@ func (h *Host) reconcileOne(ctx context.Context, a *attached, running bool) {
 			if err := h.removeRules(ctx, a); err != nil {
 				h.log.Warn("could not remove the network rules an earlier process left", "guest", a.Key,
 					"error", err)
-				h.keepForLater(a)
+
+				// FOUND AGAIN, never a removal, which would take its file with it while it runs:
+				// the next recovery comes back here.
+				h.mu.Lock()
+				h.foundOnStart[a.Key] = a
+				h.byIface[a.Interface] = a.Key
+				h.mu.Unlock()
 			}
 		}
 	case h.hasDenyChain(ctx, a):

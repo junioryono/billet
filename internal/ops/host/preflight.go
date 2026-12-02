@@ -731,8 +731,13 @@ func judgeEgressOwner(env cli.Env, cfg *config.Config, owned egressOwnership) er
 	for _, r := range owned.foreign {
 		switch {
 		case r.PresentErr != nil:
-			refused = append(refused, fmt.Errorf("whether a device holds %s, which carries the rules of %s, could "+
-				"not be told: %w", r.Interface, r.Key, r.PresentErr))
+			// A TAKEOVER'S FAILURE, never an owner's: an owner keeps the name refused and applies
+			// lists on every other.
+			if !mine {
+				refused = append(refused, fmt.Errorf("whether a device holds %s, which carries the rules of %s, "+
+					"could not be told: %w", r.Interface, r.Key, r.PresentErr))
+			}
+
 			fmt.Fprintf(env.Stdout, "         %s carries the rules of %s, which %s holds no record of, and whether "+
 				"a device holds it could not be told: %v\n", r.Interface, r.Key, own, r.PresentErr)
 		case r.Present:
