@@ -635,8 +635,8 @@ func (p *Provider) TakeView(ctx context.Context, instance, workspace, view strin
 	defer p.host.mu.Unlock()
 
 	r, ok := p.host.instances[instance]
-	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace {
-		return "", fmt.Errorf("simulated: there is no workspace VMM %s to take a view of", instance)
+	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace || r.workspace != workspace {
+		return "", fmt.Errorf("simulated: there is no VMM %s of workspace %s to take a view of", instance, workspace)
 	}
 
 	if p.host.viewRefusal != "" {

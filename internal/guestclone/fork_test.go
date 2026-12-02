@@ -443,16 +443,14 @@ func TestAForkAsRootGivesEveryEntryTheCheckoutsOwner(t *testing.T) {
 		t.Skip("giving the copy to another account needs root")
 	}
 
-	// TRAVERSABLE BY THE OWNER, whose git runs in the checkout.
-	base, err := os.MkdirTemp("/tmp", "billet-fork-")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// TRAVERSABLE BY THE OWNER, whose git runs in the checkout: the test's directory and the
+	// one the test package made it in.
+	base := t.TempDir()
 
-	t.Cleanup(func() { _ = os.RemoveAll(base) })
-
-	if err := os.Chmod(base, 0o755); err != nil {
-		t.Fatal(err)
+	for _, dir := range []string{filepath.Dir(base), base} {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	view, head := sourceView(t)
@@ -482,7 +480,7 @@ func TestAForkAsRootGivesEveryEntryTheCheckoutsOwner(t *testing.T) {
 		t.Fatalf("a fork as root answered %+v, want copied at %s", out, head)
 	}
 
-	err = filepath.WalkDir(dir, func(path string, _ os.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, func(path string, _ os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
