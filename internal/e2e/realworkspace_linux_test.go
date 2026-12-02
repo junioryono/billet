@@ -40,6 +40,9 @@ type realWorkspaceHost struct {
 	// network namespace's egress tables until it ends (ADR-049), so the next is built
 	// only once that one is closed, as a restarted node's predecessor has ended.
 	built *atomic.Pointer[egress.Host]
+	// egressDir is the one node's egress state directory, which every stack built
+	// for it reuses, as a restarted node finds its predecessor's records.
+	egressDir string
 }
 
 // requireRealWorkspaceHost skips everywhere but a prepared Firecracker host with a
@@ -80,6 +83,11 @@ func requireRealWorkspaceHost(t *testing.T) realWorkspaceHost {
 
 	// EVERYTHING ABOVE SKIPS BEFORE ANY SANDBOX IS MADE.
 	env.sandbox = realsandbox.Enter(t)
+	env.egressDir = t.TempDir()
+
+	if env.sandbox.RBD == "" {
+		t.Fatal("the sandbox has no rbd, and this host's ceph pools were named")
+	}
 
 	return env
 }
@@ -102,7 +110,7 @@ func (env realWorkspaceHost) build(t *testing.T, deployment string) provider.Pro
 		last.Close()
 	}
 
-	host := egress.NewHost(t.TempDir(), slog.Default())
+	host := egress.NewHost(env.egressDir, slog.Default())
 	t.Cleanup(host.Close)
 	env.built.Store(host)
 	host.Prepare(t.Context())

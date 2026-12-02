@@ -1178,6 +1178,19 @@ func (p *Provider) KeepWorkspaces(ctx context.Context, running []*provider.Insta
 		}
 	}
 
+	// NOT WHILE ANOTHER NODE OWNS THIS NAMESPACE'S TABLES (#1197): the host's rules around
+	// workspaces are the namespace's too, and are rewritten whole, so a node that does not
+	// own them leaves them to the one that does. A host not ready for any other reason, a
+	// flushed guard among them, still has its own workspaces' rules put back.
+	if anyWorkspace {
+		if err := p.ownedElsewhere(); err != nil {
+			p.log.Warn("the host's rules around running workspaces are not put back while another node owns this "+
+				"network namespace's tables", "error", err)
+
+			anyWorkspace = false
+		}
+	}
+
 	if anyWorkspace {
 		if err := p.ensureHostRules(ctx); err != nil {
 			p.log.Error("the host's rules around running workspaces are not in force, so their masquerade and "+

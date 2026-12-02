@@ -319,6 +319,10 @@ func requireRealHost(t *testing.T) realHost {
 	cfg.JailUIDMin, cfg.JailUIDCount = sandbox.JailUIDMin, sandbox.JailUIDCount
 	disk.bin = sandbox.RBD
 
+	if disk.bin == "" {
+		t.Fatal("the sandbox has no rbd, and this host's ceph pools were named")
+	}
+
 	if errs := config.CheckFirecracker(cfg); len(errs) > 0 {
 		t.Fatalf("the sandbox does not describe a usable host: %v", errs)
 	}

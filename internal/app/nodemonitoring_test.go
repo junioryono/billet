@@ -7,16 +7,19 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/deploymentid"
+	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/provider/firecracker"
 	"github.com/junioryono/billet/internal/provider/simulated"
 	jobusage "github.com/junioryono/billet/internal/usage"
@@ -544,13 +547,31 @@ func TestAFirecrackerNodeAssemblesItsNetworkPolicy(t *testing.T) {
 
 	cfg := &config.Config{Node: &config.NodeConfig{StateDir: t.TempDir()}}
 
-	p, err := firecracker.New(deploymentid.Preflight, stagedFirecracker(t), unusedDisk{}, FirecrackerOptions(cfg)...)
+	built, err := firecracker.New(deploymentid.Preflight, stagedFirecracker(t), unusedDisk{}, FirecrackerOptions(cfg)...)
 	if err != nil {
 		t.Fatalf("firecracker.New: %v", err)
 	}
 
-	if p.EgressHost() == nil {
+	if built.EgressHost() == nil {
 		t.Fatal("a firecracker node's provider has no egress host, so every listed tier is refused")
+	}
+
+	// PREPARED ON A KERNEL OF THE TEST'S OWN, never this host's tables or its network
+	// namespace's exclusion: the node's own options, with its egress host replaced.
+	var asked atomic.Int32
+
+	host := egress.NewHost(EgressStateDir(cfg), slog.Default(),
+		egress.WithExclusionFile(filepath.Join(t.TempDir(), "egress.lock")),
+		egress.WithRunner(func(context.Context, string, ...string) ([]byte, error) {
+			asked.Add(1)
+
+			return nil, errors.New("the test's kernel answers nothing")
+		}))
+
+	p, err := firecracker.New(deploymentid.Preflight, stagedFirecracker(t), unusedDisk{},
+		append(FirecrackerOptions(cfg), firecracker.WithEgress(host))...)
+	if err != nil {
+		t.Fatalf("firecracker.New: %v", err)
 	}
 
 	opts, stop := nodeEgressOptions(t.Context(), cfg, p, nil)
@@ -558,6 +579,10 @@ func TestAFirecrackerNodeAssemblesItsNetworkPolicy(t *testing.T) {
 
 	if len(opts) != 1 {
 		t.Fatalf("the runner got %d egress options, want 1", len(opts))
+	}
+
+	if asked.Load() == 0 {
+		t.Error("the egress host the runner was given was never prepared")
 	}
 
 	sim, err := simulated.New(deploymentid.Preflight)

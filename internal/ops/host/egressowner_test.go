@@ -13,54 +13,68 @@ import (
 )
 
 // THE CHECK SAYS WHO OWNS THIS NETWORK NAMESPACE'S EGRESS TABLES, AND WHICH RULES THIS NODE
-// HOLDS NO RECORD OF (#1197), changing nothing: another node's ownership fails it only where
-// a tier has a list, and a look that could not tell says so rather than reading as free.
+// HOLDS NO RECORD OF (#1197), changing nothing. It fails, where a tier has a list, when this
+// node would not own the tables: another node owns them, another node's running guest still
+// holds rules there while nobody does, or either could not be told, which never reads as
+// free.
 func TestTheCheckSaysWhoOwnsTheEgressTables(t *testing.T) {
 	t.Parallel()
 
 	cfg := &config.Config{Node: &config.NodeConfig{StateDir: "/var/lib/billet/node"}}
 	own := app.EgressStateDir(cfg)
-	listed := config.Tier{Label: "locked", Network: &config.TierNetwork{Egress: &config.TierEgress{}}}
+	listed := []config.Tier{{Label: "locked", Network: &config.TierNetwork{Egress: &config.TierEgress{}}}}
+	mine := egress.ExclusionState{Held: true, Holder: egress.Holder{PID: 7, StateDir: own}}
+	theirs := egress.ExclusionState{Held: true, Holder: egress.Holder{PID: 9, StateDir: "/srv/other/egress"}}
+	running := egress.ForeignRule{Key: "billet-0123456789abcdef", Interface: "bt-7", Present: true}
 
 	for name, tc := range map[string]struct {
 		owned    egressOwnership
 		tiers    []config.Tier
+		wantIs   error
 		wantErr  bool
 		wantSaid []string
 	}{
 		"this node": {
-			owned:    egressOwnership{state: egress.ExclusionState{Held: true, Holder: egress.Holder{PID: 7, StateDir: own}}},
-			tiers:    []config.Tier{listed},
+			owned: egressOwnership{state: mine}, tiers: listed,
 			wantSaid: []string{"this node owns this network namespace's egress tables", "pid 7"},
 		},
 		"nobody": {
-			tiers:    []config.Tier{listed},
+			tiers:    listed,
 			wantSaid: []string{"no node owns this network namespace's egress tables now"},
 		},
 		"another node, with a list": {
-			owned: egressOwnership{state: egress.ExclusionState{Held: true,
-				Holder: egress.Holder{PID: 9, StateDir: "/srv/other/egress"}}},
-			tiers: []config.Tier{listed}, wantErr: true,
+			owned: egressOwnership{state: theirs}, tiers: listed, wantErr: true, wantIs: egress.ErrExclusionHeld,
 			wantSaid: []string{"another node owns", "pid 9", "/srv/other/egress"},
 		},
 		"another node, no list": {
-			owned: egressOwnership{state: egress.ExclusionState{Held: true,
-				Holder: egress.Holder{PID: 9, StateDir: "/srv/other/egress"}}},
+			owned:    egressOwnership{state: theirs},
 			wantSaid: []string{"another node owns"},
 		},
-		"could not tell": {
-			owned:    egressOwnership{stateErr: errors.New("permission denied")},
-			tiers:    []config.Tier{listed},
+		"could not tell, with a list": {
+			owned: egressOwnership{stateErr: errors.New("permission denied")}, tiers: listed, wantErr: true,
 			wantSaid: []string{"could not be told", "permission denied"},
 		},
-		"rules held by no record": {
+		"another's guest running while nobody owns them": {
+			owned: egressOwnership{foreign: []egress.ForeignRule{running}}, tiers: listed, wantErr: true,
+			wantIs:   egress.ErrTablesInUse,
+			wantSaid: []string{"bt-7 carries the rules of billet-0123456789abcdef", own, "a device holds it"},
+		},
+		"another's guest running while this node owns them": {
+			owned: egressOwnership{state: mine, foreign: []egress.ForeignRule{running}}, tiers: listed,
+			wantSaid: []string{"a launch given that name is refused while it runs"},
+		},
+		"rules on a name no device holds": {
 			owned: egressOwnership{foreign: []egress.ForeignRule{{Key: "billet-0123456789abcdef", Interface: "bt-7"}}},
-			wantSaid: []string{"bt-7 carries the rules of billet-0123456789abcdef", own,
-				"refused while a device holds it"},
+			tiers: listed, wantSaid: []string{"no device holds it", "takes them off"},
+		},
+		"a device that could not be told": {
+			owned: egressOwnership{state: mine, foreign: []egress.ForeignRule{{Key: "billet-0123456789abcdef",
+				Interface: "bt-7", PresentErr: errors.New("netlink: permission denied")}}},
+			tiers: listed, wantErr: true, wantSaid: []string{"netlink: permission denied"},
 		},
 		"rules that could not be read": {
-			owned:    egressOwnership{foreignErr: errors.New("nft: permission denied")},
-			wantSaid: []string{"holds no record of could not be told", "nft: permission denied"},
+			owned: egressOwnership{state: mine, foreignErr: errors.New("nft: permission denied")}, tiers: listed,
+			wantErr: true, wantSaid: []string{"holds no record of could not be told", "nft: permission denied"},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -78,8 +92,8 @@ func TestTheCheckSaysWhoOwnsTheEgressTables(t *testing.T) {
 				t.Fatalf("judgeEgressOwner = %v, want an error: %v", err, tc.wantErr)
 			}
 
-			if tc.wantErr && !errors.Is(err, egress.ErrExclusionHeld) {
-				t.Errorf("the failure does not say the tables are another node's: %v", err)
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Errorf("the failure %v is not %v", err, tc.wantIs)
 			}
 
 			for _, want := range tc.wantSaid {

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"github.com/junioryono/billet/internal/regularfile"
 )
 
 // ExclusionDir is where a node takes the exclusion on its network namespace's egress
@@ -74,15 +76,31 @@ func (e *exclusion) lockPath() (string, error) {
 	return ExclusionPath()
 }
 
+// ErrTablesInUse says the exclusion is free but its tables still carry a running guest of
+// another node's, which this process holds no record of: a node of another deployment's
+// that is restarting, or that ended with its guests still running.
+var ErrTablesInUse = errors.New("this network namespace's egress tables still carry another node's running guest")
+
 // take holds the exclusion for this process, writing stateDir as its holder's. It
 // answers ErrExclusionHeld naming the holder when another holds it, and any failure to
 // place or read the lock as itself: could-not-tell is never taken for free.
-func (e *exclusion) take(stateDir string) error {
+//
+// A FREE EXCLUSION LAST HELD BY ANOTHER NODE is taken only once mayTakeOver, asked while
+// the lock is held and before the record is written, says nothing of that node's still
+// runs; otherwise it is let go again with its record as it stood, so that node's next
+// process takes it back (ADR-049).
+func (e *exclusion) take(stateDir string, mayTakeOver func() error) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	if e.held != nil {
 		return nil
+	}
+
+	// NO RECORD THE READER WOULD REFUSE: one it cannot read names nobody.
+	record := fmt.Sprintf("pid=%d state_dir=%s\n", os.Getpid(), strconv.Quote(stateDir))
+	if len(record) > maxHolderRecord {
+		return fmt.Errorf("egress: the state directory %s is too long to name in the exclusion's record", stateDir)
 	}
 
 	path, err := e.lockPath()
@@ -115,9 +133,14 @@ func (e *exclusion) take(stateDir string) error {
 		return fmt.Errorf("%w: %s, through %s", ErrExclusionHeld, holder, path)
 	}
 
+	if prev, err := readHolder(f); err != nil || prev.StateDir != stateDir {
+		if err := mayTakeOver(); err != nil {
+			return errors.Join(err, f.Close())
+		}
+	}
+
 	// THE HOLDER'S OWN RECORD, written only once the lock is held, so what a refused
 	// process reads is the holder's.
-	record := fmt.Sprintf("pid=%d state_dir=%s\n", os.Getpid(), strconv.Quote(stateDir))
 
 	if err := f.Truncate(0); err != nil {
 		return errors.Join(fmt.Errorf("egress: write the holder of %s: %w", path, err), f.Close())
@@ -232,9 +255,14 @@ func LookAtExclusion() (ExclusionState, error) {
 	return lookAt(path)
 }
 
-// lookAt is LookAtExclusion for the lock at path.
+// lookAt is LookAtExclusion for the lock at path, opened only as a regular file, so
+// nothing at its name can hold the look.
+//
+// THE RECORD IS THE HOLDER'S ONLY WHEN IT NAMES THE PID THE KERNEL SAYS HOLDS THE LOCK: a
+// holder that has just taken it has not yet written its own, and its predecessor's would
+// otherwise be read as the owner's.
 func lookAt(path string) (ExclusionState, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if errors.Is(err, fs.ErrNotExist) {
 		return ExclusionState{}, nil
 	}
@@ -244,7 +272,7 @@ func lookAt(path string) (ExclusionState, error) {
 	}
 	defer f.Close()
 
-	held, err := lockedByAnyone(f)
+	pid, held, err := lockedByAnyone(f)
 	if err != nil || !held {
 		return ExclusionState{}, err
 	}
@@ -253,6 +281,11 @@ func lookAt(path string) (ExclusionState, error) {
 	if err != nil {
 		return ExclusionState{Held: true}, fmt.Errorf("egress: %s is held, and its holder could not be read: %w", path,
 			err)
+	}
+
+	if holder.PID != pid {
+		return ExclusionState{Held: true}, fmt.Errorf("egress: %s is held by pid %d, and its record names pid %d: "+
+			"its holder may not have written its own yet", path, pid, holder.PID)
 	}
 
 	return ExclusionState{Held: true, Holder: holder}, nil

@@ -32,19 +32,8 @@ func TestRealEgressExclusionRefusesASecondHost(t *testing.T) {
 		t.Skipf("no nft: %v", err)
 	}
 
+	// THE SANDBOX'S OWN EXCLUSION, named for its namespace, is removed with it.
 	realsandbox.Enter(t)
-
-	path, err := egress.ExclusionPath()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// THE SANDBOX'S OWN LOCK, named for its namespace and gone with it.
-	t.Cleanup(func() {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("remove the sandbox's exclusion %s: %v", path, err)
-		}
-	})
 
 	firstDir, secondDir := t.TempDir(), t.TempDir()
 
@@ -52,8 +41,8 @@ func TestRealEgressExclusionRefusesASecondHost(t *testing.T) {
 	t.Cleanup(first.Close)
 	first.Prepare(t.Context())
 
-	if err := first.Ready(); errors.Is(err, egress.ErrExclusionHeld) {
-		t.Fatalf("the first host in a fresh sandbox found its tables owned: %v", err)
+	if err := first.Ready(); err != nil {
+		t.Fatalf("the first host in a fresh sandbox is not ready: %v", err)
 	}
 
 	state, err := egress.LookAtExclusion()
@@ -82,8 +71,8 @@ func TestRealEgressExclusionRefusesASecondHost(t *testing.T) {
 	first.Close()
 	second.Reconcile(t.Context(), nil)
 
-	if err := second.Ready(); errors.Is(err, egress.ErrExclusionHeld) {
-		t.Fatalf("the second host still finds the tables owned once the first has closed: %v", err)
+	if err := second.Ready(); err != nil {
+		t.Fatalf("the second host is not ready once the first has closed: %v", err)
 	}
 
 	state, err = egress.LookAtExclusion()

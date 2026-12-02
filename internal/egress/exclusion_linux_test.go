@@ -24,7 +24,7 @@ func TestALookAtTheExclusionTellsHeldFromFreeWithoutTakingIt(t *testing.T) {
 	}
 
 	e := exclusion{path: path}
-	if err := e.take("/var/lib/billet/node/egress"); err != nil {
+	if err := e.take("/var/lib/billet/node/egress", func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 
@@ -36,7 +36,7 @@ func TestALookAtTheExclusionTellsHeldFromFreeWithoutTakingIt(t *testing.T) {
 
 	// THE LOOK TOOK NOTHING: the holder still holds it, so another taker is refused.
 	other := exclusion{path: path}
-	if err := other.take("/elsewhere"); err == nil {
+	if err := other.take("/elsewhere", func() error { return nil }); err == nil {
 		other.release()
 		t.Fatal("a second taker was given the exclusion while it was held")
 	}
@@ -49,7 +49,8 @@ func TestALookAtTheExclusionTellsHeldFromFreeWithoutTakingIt(t *testing.T) {
 }
 
 // THE KERNEL'S TABLE IS READ AS THE KERNEL WRITES IT: a held flock by its device in hex and
-// its inode, never a waiter's line or another kind of lock on the same file.
+// its inode, and the pid holding it, never a waiter's line or another kind of lock on
+// another file; a line on the file that is not an exclusive holder's is could-not-tell.
 func TestTheKernelsTableOfLocksIsReadAsItIsWritten(t *testing.T) {
 	t.Parallel()
 
@@ -57,19 +58,23 @@ func TestTheKernelsTableOfLocksIsReadAsItIsWritten(t *testing.T) {
 
 	for _, c := range []struct {
 		name, table string
-		held        bool
+		pid         int
+		held, fails bool
 	}{
-		{"a held flock", "1: FLOCK  ADVISORY  WRITE 4242 fd:01:131236 0 EOF\n", true},
-		{"a waiter only", "1: -> FLOCK  ADVISORY  WRITE 4243 fd:01:131236 0 EOF\n", false},
-		{"a posix lock", "1: POSIX  ADVISORY  WRITE 4242 fd:01:131236 0 EOF\n", false},
-		{"another inode", "1: FLOCK  ADVISORY  WRITE 4242 fd:01:131237 0 EOF\n", false},
-		{"another device", "1: FLOCK  ADVISORY  WRITE 4242 fd:02:131236 0 EOF\n", false},
+		{"a held flock", "1: FLOCK  ADVISORY  WRITE 4242 fd:01:131236 0 EOF\n", 4242, true, false},
+		{"a waiter only", "1: -> FLOCK  ADVISORY  WRITE 4243 fd:01:131236 0 EOF\n", 0, false, false},
+		{"a posix lock", "1: POSIX  ADVISORY  WRITE 4242 fd:01:131236 0 EOF\n", 0, false, false},
+		{"another inode", "1: FLOCK  ADVISORY  WRITE 4242 fd:01:131237 0 EOF\n", 0, false, false},
+		{"another device", "1: FLOCK  ADVISORY  WRITE 4242 fd:02:131236 0 EOF\n", 0, false, false},
 		{"among others", "1: POSIX  ADVISORY  READ 1 00:1a:12 0 EOF\n2: FLOCK  ADVISORY  WRITE 4242 fd:01:131236 0 " +
-			"EOF\n", true},
+			"EOF\n", 4242, true, false},
+		{"a shared flock", "1: FLOCK  ADVISORY  READ 4242 fd:01:131236 0 EOF\n", 0, false, true},
+		{"no pid", "1: FLOCK  ADVISORY  WRITE ? fd:01:131236 0 EOF\n", 0, false, true},
 	} {
-		got, err := flockHeld(strings.NewReader(c.table), dev, 131236)
-		if err != nil || got != c.held {
-			t.Errorf("%s: flockHeld = %t, %v, want %t", c.name, got, err, c.held)
+		pid, held, err := flockHeld(strings.NewReader(c.table), dev, 131236)
+		if c.fails != (err != nil) || held != c.held || pid != c.pid {
+			t.Errorf("%s: flockHeld = %d, %t, %v, want %d, %t and an error: %t", c.name, pid, held, err, c.pid, c.held,
+				c.fails)
 		}
 	}
 }

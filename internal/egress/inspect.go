@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -18,13 +16,28 @@ import (
 type ForeignRule struct {
 	Key       string
 	Interface string
+	// Present says a device holds Interface, as the kernel's list of links said;
+	// PresentErr that it could not be told. Set by ForeignRules alone.
+	Present    bool
+	PresentErr error
 }
 
 // ForeignRules lists, changing nothing, the guests whose rules the network namespace's
-// tables hold while stateDir has no file for them: what makes a node refuse an attach on
-// their interface. An error is could-not-tell: a listing or a file that could not be read.
+// tables hold while stateDir has no file for them, and whether a device holds each one's
+// interface: a node that does not own the tables takes them only once none does, and one
+// that does refuses an attach on such an interface while a device holds it. An error is
+// could-not-tell: a listing or a file that could not be read.
 func ForeignRules(ctx context.Context, stateDir string) ([]ForeignRule, error) {
-	return foreignRules(ctx, runNft, stateDir)
+	foreign, err := foreignRules(ctx, runNft, stateDir)
+	if err != nil {
+		return nil, err
+	}
+
+	for i := range foreign {
+		foreign[i].Present, foreign[i].PresentErr = kernelLinkPresent(foreign[i].Interface)
+	}
+
+	return foreign, nil
 }
 
 func foreignRules(ctx context.Context, run runFunc, stateDir string) ([]ForeignRule, error) {
@@ -58,7 +71,7 @@ func foreignRules(ctx context.Context, run runFunc, stateDir string) ([]ForeignR
 				return nil, fmt.Errorf("egress: %q in nft's map does not name a guest", e.target)
 			}
 
-			_, err := os.Lstat(filepath.Join(stateDir, key+recordSuffix))
+			_, err := readRecord(stateDir, key)
 
 			switch {
 			case err == nil:

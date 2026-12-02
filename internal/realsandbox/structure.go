@@ -24,7 +24,7 @@ func Unsandboxed(dir, prefix string) ([]string, error) {
 	fset := token.NewFileSet()
 
 	for _, path := range paths {
-		src, err := os.ReadFile(path) //nolint:gosec // G304: a test file of the package under test
+		src, err := os.ReadFile(path)
 		if err != nil {
 			return nil, err
 		}

@@ -225,18 +225,34 @@ func (f *fakeNft) allScripts() []string {
 	return slices.Clone(f.scripts)
 }
 
+// allCalls is every command f was asked, a listing as much as a change.
+func (f *fakeNft) allCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return slices.Clone(f.calls)
+}
+
 // aHost is a Host on f, with its gateway on loopback so its resolver really binds, the
-// exclusion it owns its tables through a file of its own, and no device holding any
-// interface.
+// exclusion it owns its tables through a file of its own whose record says this node
+// owned them last, as an earlier process of its own did, and a device holding every
+// interface, as a running guest's does.
 func aHost(t *testing.T, f *fakeNft, opts ...Option) *Host {
 	t.Helper()
 
+	stateDir := filepath.Join(t.TempDir(), "egress")
+	lock := filepath.Join(t.TempDir(), "egress.lock")
+
+	if err := os.WriteFile(lock, []byte("pid=1 state_dir="+strconv.Quote(stateDir)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	opts = append([]Option{
-		WithExclusionFile(filepath.Join(t.TempDir(), "egress.lock")),
-		WithLinkProbe(func(string) (bool, error) { return false, nil }),
+		WithExclusionFile(lock),
+		WithLinkProbe(func(string) (bool, error) { return true, nil }),
 	}, opts...)
 
-	h := NewHost(filepath.Join(t.TempDir(), "egress"), slog.Default(), append(opts, WithRunner(f.run),
+	h := NewHost(stateDir, slog.Default(), append(opts, WithRunner(f.run),
 		WithGateway(func(string) (netip.Prefix, error) { return netip.MustParsePrefix("127.0.0.1/8"), nil }),
 		WithLocalAddresses(func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("10.9.0.5")}, nil }),
 		WithConnectionForget(func(mark uint32) error {

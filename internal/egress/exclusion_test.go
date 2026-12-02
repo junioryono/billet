@@ -2,11 +2,13 @@ package egress
 
 import (
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 )
 
@@ -52,7 +54,12 @@ func TestASecondNodeOnTheTablesIsRefusedNamingTheFirst(t *testing.T) {
 	// WHAT THE KERNEL NOW HOLDS OF THE FIRST'S GUEST, as a second process would list it.
 	aFoundGuest(f, first.live[guestKey].mark)
 
-	second := aHost(t, f, WithExclusionFile(lock))
+	var ended atomic.Bool
+
+	second := aHost(t, f, WithExclusionFile(lock),
+		WithLinkProbe(func(string) (bool, error) { return !ended.Load(), nil }))
+	calls := len(f.allCalls())
+
 	second.Prepare(t.Context())
 
 	err := second.Ready()
@@ -65,8 +72,6 @@ func TestASecondNodeOnTheTablesIsRefusedNamingTheFirst(t *testing.T) {
 		t.Errorf("the refusal %q does not name the first's pid %d and state directory %s", err, os.Getpid(),
 			first.stateDir)
 	}
-
-	before := len(f.allScripts())
 
 	// BOTH RECOVERIES, AND AN ATTACH ON THE FIRST'S INTERFACE, OPEN AND LISTED.
 	second.Reconcile(t.Context(), map[string]bool{})
@@ -82,17 +87,19 @@ func TestASecondNodeOnTheTablesIsRefusedNamingTheFirst(t *testing.T) {
 		t.Errorf("a listed guest's attach on a node that owns nothing = %v, want it refused", err)
 	}
 
-	if ran := f.allScripts()[before:]; len(ran) != 0 {
-		t.Fatalf("a node that does not own the tables changed them: %q", ran)
+	// NOT EVEN A LISTING, from before its first look.
+	if ran := f.allCalls()[calls:]; len(ran) != 0 {
+		t.Fatalf("a node that does not own the tables asked the kernel: %q", ran)
 	}
 
 	if len(second.foundOnStart) != 0 {
 		t.Errorf("a node that does not own the tables booked %d of the first's guests", len(second.foundOnStart))
 	}
 
-	// ONCE THE FIRST HAS GONE, THE SECOND OWNS THEM, AND THE FIRST'S GUEST IS AN EARLIER
-	// PROCESS'S: running or not, rules it holds no file of stay.
+	// ONCE THE FIRST HAS GONE AND ITS GUEST HAS ENDED, THE SECOND OWNS THEM, and takes the
+	// rules off an interface no device holds, of which it holds no record.
 	first.Close()
+	ended.Store(true)
 
 	second.Reconcile(t.Context(), map[string]bool{})
 
@@ -100,13 +107,158 @@ func TestASecondNodeOnTheTablesIsRefusedNamingTheFirst(t *testing.T) {
 		t.Fatalf("the second node is not ready once the first has gone: %v", err)
 	}
 
-	if _, booked := second.foundOnStart[guestKey]; !booked {
-		t.Error("the second node, owning the tables, did not find what the first left")
+	if _, booked := second.foundOnStart[guestKey]; booked {
+		t.Error("the second node kept rules on an interface no device holds")
 	}
 
-	if deletes := deletesIn(f); len(deletes) != 0 {
-		t.Errorf("the first's guest's rules were removed: %q", deletes)
+	if deletes := deletesIn(f); len(deletes) == 0 || !strings.Contains(strings.Join(deletes, "\n"), guestKey) {
+		t.Errorf("the ended guest's rules were not taken off: %q", deletes)
 	}
+}
+
+// TABLES ANOTHER NODE OWNED LAST ARE TAKEN ONLY ONCE ITS GUESTS HAVE ENDED (#1197,
+// ADR-049): a node of another deployment's whose process is restarting still has guests
+// running under its rules, and one that took the tables meanwhile would leave its next
+// process owning nothing while they run. The free exclusion is let go with its record as
+// it stood, the restarting node's own next process takes it back whatever runs, and the
+// other takes it once no device holds the guest's interface.
+func TestTablesAnotherNodeLeftAreTakenOnlyOnceItsGuestsHaveEnded(t *testing.T) {
+	t.Parallel()
+
+	lock := filepath.Join(t.TempDir(), "egress.lock")
+	f := newFakeNft()
+
+	first := aHost(t, f, WithExclusionFile(lock))
+	first.Prepare(t.Context())
+
+	if err := first.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	aFoundGuest(f, first.live[guestKey].mark)
+	first.Close()
+
+	var running atomic.Bool
+
+	running.Store(true)
+
+	probe := WithLinkProbe(func(iface string) (bool, error) { return iface == guestTap && running.Load(), nil })
+
+	other := aHost(t, f, WithExclusionFile(lock), probe)
+	before := len(f.allScripts())
+
+	other.Prepare(t.Context())
+
+	err := other.Ready()
+	if !errors.Is(err, ErrTablesInUse) || !strings.Contains(err.Error(), guestKey) ||
+		!strings.Contains(err.Error(), guestTap) {
+		t.Fatalf("another node's readiness while the first's guest runs = %v, want the tables in use, naming "+
+			"%s on %s", err, guestKey, guestTap)
+	}
+
+	if ran := f.allScripts()[before:]; len(ran) != 0 {
+		t.Fatalf("a node refused the tables changed them: %q", ran)
+	}
+
+	if len(other.foundOnStart) != 0 {
+		t.Errorf("a node refused the tables booked %d guests", len(other.foundOnStart))
+	}
+
+	// LET GO: another open of the lock takes it.
+	probeLock, err := os.OpenFile(lock, os.O_RDWR, 0) //nolint:gosec // G304: the test's own lock
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syscall.Flock(int(probeLock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("the refused node kept the exclusion: %v", err)
+	}
+
+	if err := probeLock.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if holder, err := readHolderAt(lock); err != nil || holder.StateDir != first.stateDir {
+		t.Fatalf("the record after a refused takeover = %+v, %v, want the first's %s as it stood", holder, err,
+			first.stateDir)
+	}
+
+	// THE FIRST'S OWN NEXT PROCESS TAKES THEM BACK BY THE RECORD, its guest still running,
+	// even one whose file it no longer has.
+	if err := os.Remove(filepath.Join(first.stateDir, guestKey+recordSuffix)); err != nil {
+		t.Fatal(err)
+	}
+
+	successor := NewHost(first.stateDir, slog.Default(), WithRunner(f.run), WithExclusionFile(lock), probe)
+	successor.Prepare(t.Context())
+
+	if err := successor.Ready(); err != nil {
+		t.Fatalf("the first node's own next process is not ready: %v", err)
+	}
+
+	successor.Close()
+
+	// AND THE OTHER ONCE THE GUEST HAS ENDED.
+	other.Reconcile(t.Context(), map[string]bool{})
+
+	if err := other.Ready(); !errors.Is(err, ErrTablesInUse) {
+		t.Fatalf("another node's readiness while the guest still runs = %v, want the tables in use", err)
+	}
+
+	running.Store(false)
+	other.Reconcile(t.Context(), map[string]bool{})
+
+	if err := other.Ready(); err != nil {
+		t.Fatalf("another node is not ready once the guest has ended: %v", err)
+	}
+
+	if holder, err := readHolderAt(lock); err != nil || holder.StateDir != other.stateDir {
+		t.Errorf("the record once taken over = %+v, %v, want %s", holder, err, other.stateDir)
+	}
+}
+
+// A NODE'S FIRST START WITH THE EXCLUSION OWNS ITS OWN TABLES (#1197): an upgrade from a
+// release that took none finds no record, so it asks whether the tables carry a guest of
+// another node's; its own running guests each have their file for as long as their rules
+// are there, and are not.
+func TestANodesFirstStartWithTheExclusionOwnsItsOwnRunningGuests(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	earlier := aHost(t, f)
+	earlier.Prepare(t.Context())
+
+	if err := earlier.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	aFoundGuest(f, earlier.live[guestKey].mark)
+	earlier.Close()
+
+	upgraded := NewHost(earlier.stateDir, slog.Default(), WithRunner(f.run),
+		WithExclusionFile(filepath.Join(t.TempDir(), "egress.lock")),
+		WithLinkProbe(func(string) (bool, error) { return true, nil }))
+	t.Cleanup(upgraded.Close)
+	upgraded.Prepare(t.Context())
+
+	if err := upgraded.Ready(); err != nil {
+		t.Fatalf("a node's first start with the exclusion, its own guest running, is not ready: %v", err)
+	}
+
+	if _, booked := upgraded.foundOnStart[guestKey]; !booked {
+		t.Error("the upgraded node did not find its own running guest")
+	}
+}
+
+// readHolderAt reads the record of the exclusion at path.
+func readHolderAt(path string) (Holder, error) {
+	f, err := os.Open(path) //nolint:gosec // G304: the test's own lock
+	if err != nil {
+		return Holder{}, err
+	}
+	defer f.Close()
+
+	return readHolder(f)
 }
 
 // A CLOSED HOST CHANGES NOTHING (#1197): its exclusion may by then be another process's, so
@@ -225,7 +377,7 @@ func TestRulesAnEarlierProcessLeftComeOffANameOnlyOnProof(t *testing.T) {
 			switch {
 			case c.removed && (err != nil || !deleted):
 				t.Fatalf("Attach = %v, rules removed %t: want them taken off and the guest attached", err, deleted)
-			case !c.removed && !errors.Is(err, errForeignRules):
+			case !c.removed && !errors.Is(err, ErrForeignRules):
 				t.Fatalf("Attach = %v, want it refused for rules this node holds no record of", err)
 			case !c.removed && deleted:
 				t.Fatalf("rules this node cannot vouch for were removed: %q", deletesIn(f))

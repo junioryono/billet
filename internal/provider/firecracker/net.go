@@ -110,6 +110,22 @@ func (p *Provider) EgressReady() error {
 	return p.egress.Ready()
 }
 
+// ownedElsewhere is the reason this node's egress host does not own its network
+// namespace's tables, when that is the reason it is not ready: another node owns them, or
+// another node's running guest still holds them. Anything namespace-wide is then not this
+// node's to rewrite. Nil otherwise, including when it is not ready for any other reason.
+func (p *Provider) ownedElsewhere() error {
+	if p.egress == nil {
+		return nil
+	}
+
+	if err := p.egress.Ready(); errors.Is(err, egress.ErrExclusionHeld) || errors.Is(err, egress.ErrTablesInUse) {
+		return err
+	}
+
+	return nil
+}
+
 // attachEgress puts a guest's policy on its tap's name. A spec with no policy still
 // asks, because the name may be carrying a dead guest's rules.
 func (p *Provider) attachEgress(ctx context.Context, spec provider.Spec, tap string) error {
@@ -124,9 +140,19 @@ func (p *Provider) attachEgress(ctx context.Context, spec provider.Spec, tap str
 
 	bridge := p.bridgeFor(spec.Trust)
 
-	return p.egress.Attach(ctx, egress.Attachment{
+	err := p.egress.Attach(ctx, egress.Attachment{
 		Key: spec.Name, Interface: tap, Network: bridge, Kind: egress.BridgePort,
 	}, spec.Egress)
+
+	// A NAME ANOTHER PROCESS'S RULES HOLD, perhaps with its running guest's device on it:
+	// the unwind leaves the device and keeps the name out of the pool, as for a collision,
+	// whatever uid the device carries, since another deployment's jails may share this
+	// node's range (#1197).
+	if errors.Is(err, egress.ErrForeignRules) {
+		return fmt.Errorf("%w: %w", errTapTaken, err)
+	}
+
+	return err
 }
 
 // detachEgress removes a guest's rules once it is proved gone, on a context its

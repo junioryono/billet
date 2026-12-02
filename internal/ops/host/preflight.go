@@ -654,16 +654,16 @@ func checkFirecrackerHost(ctx context.Context, env cli.Env, cfg *config.Config, 
 // names its guests resolve. A host that cannot only fails the check when a tier here
 // asks for a list: names are best effort, and a node with neither runs as it did.
 func checkEgress(ctx context.Context, env cli.Env, cfg *config.Config) error {
-	if err := judgeEgress(env, cfg, egress.Check(ctx)); err != nil {
-		return err
-	}
+	capable := judgeEgress(env, cfg, egress.Check(ctx))
 
+	// WHO OWNS THE TABLES IS SAID EITHER WAY: a host that cannot apply a list now may be
+	// one whose owner is the reason.
 	var owned egressOwnership
 
 	owned.state, owned.stateErr = egress.LookAtExclusion()
 	owned.foreign, owned.foreignErr = egress.ForeignRules(ctx, app.EgressStateDir(cfg))
 
-	return judgeEgressOwner(env, cfg, owned)
+	return errors.Join(capable, judgeEgressOwner(env, cfg, owned))
 }
 
 // egressOwnership is what a look at this network namespace's egress tables found,
@@ -677,15 +677,19 @@ type egressOwnership struct {
 }
 
 // judgeEgressOwner says who owns this network namespace's egress tables and which rules
-// this node would refuse to take off, failing the check, as a host that cannot apply a list
-// does, only where a tier has a list and another node owns the tables.
+// this node holds no record of, failing the check, as a host that cannot apply a list
+// does, where a tier has a list and this node would not own the tables: another node owns
+// them, a running guest of another node's still holds rules there while nobody does, or
+// either could not be told.
 func judgeEgressOwner(env cli.Env, cfg *config.Config, owned egressOwnership) error {
 	own := app.EgressStateDir(cfg)
 
-	var another error
+	var refused []error
 
 	switch {
 	case owned.stateErr != nil:
+		refused = append(refused, fmt.Errorf("who owns this network namespace's egress tables could not be told: %w",
+			owned.stateErr))
 		fmt.Fprintf(env.Stdout, "         who owns this network namespace's egress tables could not be told: %v\n",
 			owned.stateErr)
 	case !owned.state.Held:
@@ -694,30 +698,52 @@ func judgeEgressOwner(env cli.Env, cfg *config.Config, owned egressOwnership) er
 		fmt.Fprintf(env.Stdout, "         this node owns this network namespace's egress tables (%s)\n",
 			owned.state.Holder)
 	default:
-		another = fmt.Errorf("%w: %s, not this node's %s", egress.ErrExclusionHeld, owned.state.Holder, own)
+		another := fmt.Errorf("%w: %s, not this node's %s", egress.ErrExclusionHeld, owned.state.Holder, own)
+		refused = append(refused, another)
 		fmt.Fprintf(env.Stdout, "         another node owns this network namespace's egress tables, so this one "+
 			"applies no list and records no names while it does: %v\n", another)
 	}
 
-	switch {
-	case owned.foreignErr != nil:
+	// A NODE THAT DOES NOT OWN THE TABLES TAKES THEM ONLY ONCE NO GUEST OF ANOTHER'S HOLDS
+	// AN INTERFACE THERE, and one that does refuses an attach on such an interface.
+	mine := owned.stateErr == nil && owned.state.Held && owned.state.Holder.StateDir == own
+
+	if owned.foreignErr != nil {
+		refused = append(refused, fmt.Errorf("which guests' rules this node holds no record of could not be told: %w",
+			owned.foreignErr))
 		fmt.Fprintf(env.Stdout, "         which guests' rules this node holds no record of could not be told: %v\n",
 			owned.foreignErr)
-	default:
-		for _, r := range owned.foreign {
-			fmt.Fprintf(env.Stdout, "         %s carries the rules of %s, which %s holds no record of: a launch "+
-				"given that name is refused while a device holds it\n", r.Interface, r.Key, own)
+	}
+
+	for _, r := range owned.foreign {
+		switch {
+		case r.PresentErr != nil:
+			refused = append(refused, fmt.Errorf("whether a device holds %s, which carries the rules of %s, could "+
+				"not be told: %w", r.Interface, r.Key, r.PresentErr))
+			fmt.Fprintf(env.Stdout, "         %s carries the rules of %s, which %s holds no record of, and whether "+
+				"a device holds it could not be told: %v\n", r.Interface, r.Key, own, r.PresentErr)
+		case r.Present:
+			if !mine {
+				refused = append(refused, fmt.Errorf("%w: %s on %s", egress.ErrTablesInUse, r.Key, r.Interface))
+			}
+
+			fmt.Fprintf(env.Stdout, "         %s carries the rules of %s, which %s holds no record of, and a device "+
+				"holds it: perhaps another node's running guest; a node that does not own the tables waits for it "+
+				"to end, and a launch given that name is refused while it runs\n", r.Interface, r.Key, own)
+		default:
+			fmt.Fprintf(env.Stdout, "         %s carries the rules of %s, which %s holds no record of, and no "+
+				"device holds it: the node that owns the tables takes them off\n", r.Interface, r.Key, own)
 		}
 	}
 
-	if another == nil {
+	if len(refused) == 0 {
 		return nil
 	}
 
 	for i := range cfg.Tiers {
 		if cfg.Tiers[i].NeedsEgressAwareNode() {
-			return fmt.Errorf("tier %q has an allowlist and this host's egress tables are another node's: %w",
-				cfg.Tiers[i].Label, another)
+			return fmt.Errorf("tier %q has an allowlist and this node would not own this host's egress tables: %w",
+				cfg.Tiers[i].Label, errors.Join(refused...))
 		}
 	}
 

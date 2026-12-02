@@ -13,4 +13,4 @@ var errNoNamespace = errors.New("egress: a network namespace's tables are owned 
 
 func netnsKey() (uint64, uint64, error) { return 0, 0, errNoNamespace }
 
-func lockedByAnyone(*os.File) (bool, error) { return false, errNoNamespace }
+func lockedByAnyone(*os.File) (int, bool, error) { return 0, false, errNoNamespace }
