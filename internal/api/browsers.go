@@ -114,7 +114,8 @@ type BrowserSessionResponse struct {
 	State       string `json:"state"`
 	Interactive bool   `json:"interactive"`
 	// CDPURL is the session's CDP endpoint, a WebSocket reached with one of the
-	// application's keys as a bearer token, while it runs.
+	// application's keys as a bearer token, while it runs; for a session of a context, a key
+	// that carries browser:contexts.
 	CDPURL string `json:"cdp_url,omitempty"`
 	// CreatedAt, StartedAt, EndedAt and ExpiresAt are RFC 3339; ExpiresAt is when the
 	// session's release is asked whatever its activity.
@@ -362,10 +363,21 @@ func (a *API) getBrowserSession(w http.ResponseWriter, r *http.Request, g *webau
 func (a *API) releaseBrowserSession(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
 	id := r.PathValue("id")
 
-	if _, refused := a.ownBrowserSession(r.Context(), g, id); refused != nil {
+	current, refused := a.ownBrowserSession(r.Context(), g, id)
+	if refused != nil {
 		a.writeRefusal(w, refused)
 
 		return
+	}
+
+	// A PERSISTING SESSION'S RELEASE SAVES ITS PROFILE INTO ITS CONTEXT, when its key says:
+	// a write of the context's sign-in, which a key without browser:contexts makes none of.
+	if current.Session.Persist {
+		if refused := RequireApplication(g, webauth.ScopeBrowserContexts); refused != nil {
+			a.writeRefusal(w, refused)
+
+			return
+		}
 	}
 
 	if err := a.browsers.Release(r.Context(), id, "application "+g.Principal.ApplicationID+" key "+

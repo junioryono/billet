@@ -265,7 +265,7 @@
         "description": "BrowserSessionResponse is one session.",
         "properties": {
           "cdp_url": {
-            "description": "CDPURL is the session's CDP endpoint, a WebSocket reached with one of the application's keys as a bearer token, while it runs.",
+            "description": "CDPURL is the session's CDP endpoint, a WebSocket reached with one of the application's keys as a bearer token, while it runs; for a session of a context, a key that carries browser:contexts.",
             "type": "string"
           },
           "context_id": {

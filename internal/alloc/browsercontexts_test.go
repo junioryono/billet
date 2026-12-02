@@ -1074,8 +1074,12 @@ func TestAReadyPointerThatIsNotItsOwnRetiresNothing(t *testing.T) {
 		t.Errorf("a context whose ready pointer is another's reads %v, want could-not-tell", err)
 	}
 
-	if err := a.MarkContextVersionReady(t.Context(), v.ID, 8192, mineKey.ID); err == nil {
-		t.Error("a save over another context's READY version was made ready")
+	if err := a.MarkContextVersionReady(t.Context(), v.ID, 8192, mineKey.ID); !errors.Is(err, ErrContextVersionRefused) {
+		t.Errorf("a save over another context's READY version = %v, want ErrContextVersionRefused", err)
+	}
+
+	if got, err := a.BrowserContextVersion(t.Context(), v.ID); err != nil || got.State != browser.VersionFailed {
+		t.Errorf("the refused save reads %+v, %v; want it failed at once", got, err)
 	}
 
 	if got, err := a.BrowserContextVersion(t.Context(), ready.ID); err != nil || got.State != browser.VersionReady {
@@ -1136,5 +1140,32 @@ func TestAWritersAnswerIsItsApplicationsAlone(t *testing.T) {
 	if err := a.ContextWriterAdmits(t.Context(), other.ID, c.ID, time.Minute); !errors.Is(err,
 		ErrBrowserContextNotFound) {
 		t.Errorf("another application's persisting start = %v, want ErrBrowserContextNotFound", err)
+	}
+}
+
+// A READY POINTER TO NO VERSION AT ALL is as wrong as one to another context's: a read is
+// could-not-tell, and the context is still deleted, its key shredded.
+func TestADanglingReadyPointerStillDeletes(t *testing.T) {
+	a, _ := newContextAllocator(t, time.Now)
+	app := newApp(t, a)
+	c := newContext(t, a, app, "user-1")
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), "UPDATE browser_contexts SET ready_version = '"+
+			strings.Repeat("d", 32)+"' WHERE id = '"+c.ID+"'")
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.BrowserContext(t.Context(), c.ID); err == nil || errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("a context whose ready pointer names no version reads %v, want could-not-tell", err)
+	}
+
+	view, err := a.DeleteBrowserContextOf(t.Context(), app.ID, c.ID, "application")
+	if err != nil || view.Ready != nil || view.Context.DeletedAt.IsZero() {
+		t.Errorf("the deletion of a context whose ready pointer names no version = %+v, %v; want it deleted", view,
+			err)
 	}
 }

@@ -97,6 +97,7 @@ func TestALiveViewMintsRefusalIsTheAPIsWord(t *testing.T) {
 		fmt.Errorf("x: %w", alloc.ErrBrowserSessionEnding):                             api.ErrBrowserSessionEnding,
 		fmt.Errorf("x: %w", alloc.ErrTooManyBrowserLiveViews):                          api.ErrTooManyLiveViews,
 		fmt.Errorf("x: %w", alloc.ErrBrowserLiveViewsHeld):                             api.ErrLiveViewsHeld,
+		fmt.Errorf("x: %w", alloc.ErrBrowserLiveViewOfContext):                         api.ErrLiveViewOfContext,
 		alloc.ErrApplicationNotFound:                                                   api.ErrNoApplication,
 		fmt.Errorf("%w: application a1", alloc.ErrApplicationRemoved):                  api.ErrNoApplication,
 		fmt.Errorf("%w: a live view opens for 30s to 1h0m0s", alloc.ErrBrowserRefused): api.ErrBrowserRefused,
@@ -631,4 +632,24 @@ func TestCDPToAContextsSessionNeedsTheContextsScope(t *testing.T) {
 
 		st.End()
 	})
+}
+
+// A MINT CARRIES ITS KEY'S browser:contexts TO THE LEDGER, which refuses a view of a
+// context's session without it: the edge neither drops it nor grants it.
+func TestALiveViewsMintCarriesItsKeysContextsScope(t *testing.T) {
+	t.Parallel()
+
+	for _, contexts := range []bool{false, true} {
+		ledger := &viewLedgerFake{}
+		e := &edgeBrowsers{views: ledger}
+
+		if _, err := e.MintLiveView(t.Context(), api.LiveViewMint{ApplicationID: "a1", KeyID: "k1", SessionID: "s1",
+			Mode: browser.ViewInput, TTL: browser.DefaultViewTTL, Contexts: contexts}); err != nil {
+			t.Fatalf("MintLiveView: %v", err)
+		}
+
+		if ledger.asked.Contexts != contexts {
+			t.Errorf("a mint by a key whose browser:contexts is %t asked the ledger %t", contexts, ledger.asked.Contexts)
+		}
+	}
 }

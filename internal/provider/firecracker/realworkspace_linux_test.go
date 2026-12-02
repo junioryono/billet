@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -614,18 +616,23 @@ func newWorkspacePeer(t *testing.T, tag string, pool netip.Prefix) string {
 }
 
 // keepWorkspaceTables holds the host's workspace tables as they are now, for the test
-// that calls it: each that stands is listed, and at the test's end put back exactly as it
-// was; one that did not is removed, the test's own. A TEST NEVER REMOVES WHAT IT DID NOT
-// MAKE: another's workspace, or another session's tables, are the host's. While a
-// workspace veth is still on the host, its tables are left as they are. A table that cannot
-// be read fails the test before it changes anything.
+// that calls it: each that stands is listed with its counters, and at the test's end put
+// back exactly as it was; one that did not is removed, the test's own, and its absence read
+// from the table inventory. A TEST NEVER REMOVES WHAT IT DID NOT MAKE: another's
+// workspace, or another session's tables, are the host's. It skips on a host where a
+// workspace runs, whose rules a restore would make again for the test's range alone, and
+// while a workspace veth is still on the host at the end its tables are left as they are. A
+// table that cannot be read fails the test before it changes anything.
 func keepWorkspaceTables(t *testing.T) {
 	t.Helper()
 
+	requireNoWorkspaces(t)
+
 	type held struct {
 		family, name string
-		// listing is the table as it stood, empty when there was none.
-		listing string
+		// listing is the table as it stood, its counters included, and stateless the same
+		// without them; both empty when there was none.
+		listing, stateless string
 	}
 
 	var tables []held
@@ -633,12 +640,20 @@ func keepWorkspaceTables(t *testing.T) {
 	for _, table := range workspacenet.HostTables() {
 		family, name, _ := strings.Cut(table, " ")
 
-		out, err := exec.Command("nft", "-s", "list", "table", family, name).CombinedOutput() //nolint:noctx // a short command this test composes
+		// STDOUT ALONE IS THE TABLE, which is fed back to nft; its refusal is read from stderr.
+		out, err := exec.Command("nft", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
+		exit, exited := errors.AsType[*exec.ExitError](err)
 
 		switch {
 		case err == nil:
-			tables = append(tables, held{family: family, name: name, listing: string(out)})
-		case strings.Contains(string(out), "No such file or directory"):
+			stateless, err := exec.Command("nft", "-s", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
+			if err != nil {
+				t.Fatalf("read the host's table %s: %v", table, err)
+			}
+
+			tables = append(tables, held{family: family, name: name, listing: string(out),
+				stateless: string(stateless)})
+		case exited && strings.Contains(string(exit.Stderr), "No such file or directory"):
 			tables = append(tables, held{family: family, name: name})
 		default:
 			t.Fatalf("read the host's table %s: %v", table, err)
@@ -646,20 +661,10 @@ func keepWorkspaceTables(t *testing.T) {
 	}
 
 	t.Cleanup(func() {
-		entries, err := os.ReadDir(sysClassNet)
-		if err != nil {
-			t.Errorf("list the host's devices: %v", err)
+		if link, ok := workspaceLink(t); ok {
+			t.Logf("a workspace veth %s is still on the host, so its tables are left as they are", link)
 
 			return
-		}
-
-		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), workspacenet.LinkPrefix) ||
-				strings.HasPrefix(e.Name(), workspacenet.PendingPrefix) {
-				t.Logf("a workspace veth %s is still on the host, so its tables are left as they are", e.Name())
-
-				return
-			}
 		}
 
 		for _, h := range tables {
@@ -673,8 +678,8 @@ func keepWorkspaceTables(t *testing.T) {
 				continue
 			}
 
-			// THE TABLE AS IT STOOD, whatever the test made of it: declared, so its deletion
-			// cannot fail, deleted, and listed again.
+			// THE TABLE AS IT STOOD, its counters included, whatever the test made of it:
+			// declared, so its deletion cannot fail, deleted, and listed again.
 			restore := exec.Command("nft", "-f", "-") //nolint:noctx // a short command this test composes
 			restore.Stdin = strings.NewReader("table " + table + "\ndelete table " + table + "\n" + h.listing)
 
@@ -685,10 +690,43 @@ func keepWorkspaceTables(t *testing.T) {
 			}
 
 			now, err := exec.Command("nft", "-s", "list", "table", h.family, h.name).Output() //nolint:noctx // a short command this test composes
-			if err != nil || string(now) != h.listing {
+			if err != nil || string(now) != h.stateless {
 				t.Errorf("the table %s is not as it stood once put back (%v):\n%s\nwant:\n%s", table, err, now,
-					h.listing)
+					h.stateless)
+			}
+		}
+
+		// WHAT THE TEST MADE IS GONE, read from the inventory, never from a lookup that failed.
+		inventory, err := exec.Command("nft", "list", "tables").Output() //nolint:noctx // a short command this test composes
+		if err != nil {
+			t.Errorf("list the host's tables: %v", err)
+
+			return
+		}
+
+		for _, h := range tables {
+			if h.listing == "" && slices.Contains(strings.Split(string(inventory), "\n"), "table "+h.family+" "+h.name) {
+				t.Errorf("the table %s %s the test made is still on the host", h.family, h.name)
 			}
 		}
 	})
+}
+
+// workspaceLink is a workspace veth in this network namespace, read from the kernel by
+// netlink, never from a sysfs another namespace mounted.
+func workspaceLink(t *testing.T) (string, bool) {
+	t.Helper()
+
+	links, err := net.Interfaces()
+	if err != nil {
+		t.Fatalf("list this namespace's links: %v", err)
+	}
+
+	for _, l := range links {
+		if strings.HasPrefix(l.Name, workspacenet.LinkPrefix) || strings.HasPrefix(l.Name, workspacenet.PendingPrefix) {
+			return l.Name, true
+		}
+	}
+
+	return "", false
 }

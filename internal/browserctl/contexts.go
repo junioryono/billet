@@ -195,8 +195,11 @@ func (r *Requests) contextStartOnce(ctx context.Context, req StartRequest, c bro
 			return s, nil
 		}
 
+		// AN ANSWER THAT IS NOT CAPACITY'S IS ITS OWN, never joined to an earlier golden's: a
+		// retirement before it would make it look worth asking again, after a write whose
+		// commit could not be told.
 		if !errors.Is(err, alloc.ErrNoCapacity) {
-			return browser.Session{}, errors.Join(append(tried, err)...)
+			return browser.Session{}, err
 		}
 
 		tried = append(tried, err)

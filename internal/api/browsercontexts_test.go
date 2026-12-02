@@ -432,3 +432,31 @@ func TestALiveViewsMintCarriesTheContextsScope(t *testing.T) {
 		t.Errorf("a view of a context's session without the scope answered %d %s", code, body)
 	}
 }
+
+// A PERSISTING SESSION'S RELEASE IS A WRITE OF ITS CONTEXT: its profile is saved into the
+// context when it is asked, so a key without browser:contexts is refused 403 and nothing
+// is released; a key with it releases the session.
+func TestAPersistingSessionsReleaseNeedsTheContextsScope(t *testing.T) {
+	t.Parallel()
+
+	b := twoApplications()
+	b.sessions[wsID(23)] = browser.Session{ID: wsID(23), ApplicationID: wsID(7), State: browser.StateRunning,
+		CreatedAt: now, StartedAt: now, Deadline: now.Add(time.Hour), ContextID: wsID(30), Persist: true}
+	a := browsersAPI(t, b)
+
+	code, body := send(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserSessions), http.MethodPost,
+		"/api/v1/browser/sessions/{id}/release", "/api/v1/browser/sessions/"+wsID(23)+"/release", "")
+	if code != http.StatusForbidden || !strings.Contains(string(body), webauth.ScopeBrowserContexts) {
+		t.Errorf("a sessions-only key's release of a persisting session answered %d %s", code, body)
+	}
+
+	if len(b.released) != 0 {
+		t.Fatalf("a refused release was asked of the controller: %v", b.released)
+	}
+
+	code, body = send(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserSessions, webauth.ScopeBrowserContexts),
+		http.MethodPost, "/api/v1/browser/sessions/{id}/release", "/api/v1/browser/sessions/"+wsID(23)+"/release", "")
+	if code != http.StatusAccepted || len(b.released) != 1 {
+		t.Errorf("a key with browser:contexts answered %d %s, released %v", code, body, b.released)
+	}
+}

@@ -40,11 +40,11 @@ Made key 0e9a… (bak_Xq3v9LmP) of application "backend", carrying browser:live-
 WARNING: this key is shown once and never again; billet keeps only its hash. Store it now where the application reads it.
 ```
 
-The key is printed once, alone on stdout, so it can go straight to where the application reads it (the `umask` makes the file the shell creates for it readable by you alone, and `noclobber` refuses to write over a file already there, so an earlier key is never lost and a file someone else could read is never reused); billet keeps only its SHA-256 and cannot show it again. If stdout cannot be written, the command fails and names the key it made, for you to revoke. `--expires-in`, when given, is a positive duration; leave it out for a key that lasts until revoked. A key carries one or more of these scopes, fixed when it is made:
+A key that also starts or views sessions of [browser contexts](#browser-contexts) carries `browser:contexts` too. The key is printed once, alone on stdout, so it can go straight to where the application reads it (the `umask` makes the file the shell creates for it readable by you alone, and `noclobber` refuses to write over a file already there, so an earlier key is never lost and a file someone else could read is never reused); billet keeps only its SHA-256 and cannot show it again. If stdout cannot be written, the command fails and names the key it made, for you to revoke. `--expires-in`, when given, is a positive duration; leave it out for a key that lasts until revoked. A key carries one or more of these scopes, fixed when it is made:
 
 | Scope | Lets the application |
 |---|---|
-| `browser:contexts` | create, read and delete its saved browser state, and, beside `browser:sessions`, start a session from one or save one (#1023) |
+| `browser:contexts` | create, read and delete its saved browser state, and, beside each scope a session's route needs, reach a session of a context: start or release one that saves, drive one over CDP, or mint its live view (#1023) |
 | `browser:sessions` | start, read and release its browser sessions (#1022) |
 | `browser:live-view` | mint the short-lived live view a session's end user is shown (#1026) |
 | `events:read` | read its events (#1028) |
@@ -107,7 +107,7 @@ An application hands its end user one session's live view with a short-lived tok
 
 | Route | What |
 |---|---|
-| `POST /api/v1/browser/sessions/<id>/live-view` | mint a token: `mode` is `view` (the session's frames alone) or `input` (its frames, and the pointer, keys and text of the viewer holding input), and `ttl_s` how long it may open views for, 30 to 3600 seconds (absent, ten minutes). Answers `201` with `token`, shown once (billet keeps only its hash), `url`, the view's WebSocket, and `subprotocol`. A session whose release was asked, or that ended, answers `409`, and so does one holding 16 tokens that may still open a view (a token of a key since revoked does not count), or 256 tokens in all |
+| `POST /api/v1/browser/sessions/<id>/live-view` | mint a token: `mode` is `view` (the session's frames alone) or `input` (its frames, and the pointer, keys and text of the viewer holding input), and `ttl_s` how long it may open views for, 30 to 3600 seconds (absent, ten minutes). Answers `201` with `token`, shown once (billet keeps only its hash), `url`, the view's WebSocket, and `subprotocol`. A session whose release was asked, or that ended, answers `409`, and so does one holding 16 tokens that may still open a view (a token of a key since revoked does not count), or 256 tokens in all; a session of a context answers `403` to a key without `browser:contexts` |
 | `DELETE /api/v1/browser/live-views/<id>` | revoke a token; the views it opened end |
 
 The token never goes in the URL, where a log could keep it: the viewer offers two WebSocket subprotocols, `billet.live-view.v1` and `billet.token.` followed by the token, as a browser's `new WebSocket(url, ["billet.live-view.v1", "billet.token." + token])` does. A token opens views until it expires; a view already open ends when the token is revoked, when the key that minted it is revoked or its application removed, or when the session ends, never at the expiry alone, since a person signing in takes minutes. A token that only expired stays revocable until its session ends, for a view it may have opened; a revoked one is forgotten an hour after its revocation, and every one of a session's when it ends.
@@ -116,7 +116,7 @@ An interactive session (`interactive` at its start) idles for `server.browsers.i
 
 ## Browser contexts
 
-Where `server.browsers.contexts` names a store ([configuration](../reference/configuration.md)), an application keeps its end users' browser state, a sign-in for instance, in contexts: each keyed by an external id the application chooses, saved by a persisting session and restored by the next session that names it ([ADR-046](../reference/decisions/adr-046-browser-contexts.md)). A key carrying `browser:contexts` creates, reads and deletes them; a session that starts from one, or saves to one, restores and writes its saved state, so its start needs both `browser:sessions` and `browser:contexts`, and a key with only the first is refused `403`. The same holds once it runs: CDP to a session of a context, and a live view of one, need `browser:contexts` beside their own scope, since the browser holds the context's sign-in.
+Where `server.browsers.contexts` names a store ([configuration](../reference/configuration.md)), an application keeps its end users' browser state, a sign-in for instance, in contexts: each keyed by an external id the application chooses, saved by a persisting session and restored by the next session that names it ([ADR-046](../reference/decisions/adr-046-browser-contexts.md)). A key carrying `browser:contexts` creates, reads and deletes them; a session that starts from one, or saves to one, restores and writes its saved state, so its start needs both `browser:sessions` and `browser:contexts`, and a key with only the first is refused `403`. The same holds once it runs: CDP to a session of a context, a live view of one, and the release of one that saves (which writes the context) need `browser:contexts` beside their own scope, since the browser holds the context's sign-in.
 
 | Route | What |
 |---|---|

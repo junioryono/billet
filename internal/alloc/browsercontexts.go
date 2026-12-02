@@ -296,7 +296,13 @@ func contextViewTx(ctx context.Context, q state.ReadOps, c browser.Context) (Bro
 
 	if c.ReadyVersion != "" {
 		ready, err := q.ReadBrowserContextVersion(ctx, c.ReadyVersion)
-		if err != nil {
+
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			// A POINTER TO NO VERSION AT ALL is as wrong as one to another's.
+			return out, fmt.Errorf("%w: browser context %s's ready version %s is not kept", errReadyNotItsOwn,
+				c.ID, c.ReadyVersion)
+		case err != nil:
 			return out, fmt.Errorf("alloc: read browser context %s's ready version: %w", c.ID, err)
 		}
 
@@ -900,10 +906,13 @@ func (a *Allocator) MarkContextVersionReady(ctx context.Context, versionID strin
 			}
 
 			// THE READY VERSION IT REPLACES IS ITS CONTEXT'S OWN, or the ledger is not what billet
-			// wrote: never another context's retired by this save.
+			// wrote: never another context's retired by this save, which fails at once, as a
+			// refusal does, rather than being asked again until its bound.
 			if n != 1 {
-				return fmt.Errorf("alloc: browser context %s's ready version %s is not its own READY version", c.ID,
-					c.ReadyVersion)
+				why := "its context's ready version is not its own READY version"
+				refused = fmt.Errorf("%w: %s", ErrContextVersionRefused, why)
+
+				return a.failVersionTx(ctx, q, versionID, why)
 			}
 		}
 
@@ -1072,11 +1081,11 @@ func (a *Allocator) ReleasedWithoutSave(ctx context.Context, sessionID, reason s
 	})
 }
 
-// failSaveOfSessionTx settles a persisting session's save failed when its compute was
-// proved gone before the save was kept, in the transaction that recorded the proof.
-func (a *Allocator) failSaveOfSessionTx(ctx context.Context, q state.WriteOps, sessionID string) error {
+// failSaveOfSessionTx settles a persisting session's save in flight failed, for why, in the
+// transaction that recorded its compute's proof.
+func (a *Allocator) failSaveOfSessionTx(ctx context.Context, q state.WriteOps, sessionID, why string) error {
 	if _, err := q.FailSavingVersionOfSession(ctx, ledgerdb.FailSavingVersionOfSessionParams{
-		Reason: saveLostWithCompute, SettledAt: ts(a.now()), SessionID: sessionID,
+		Reason: why, SettledAt: ts(a.now()), SessionID: sessionID,
 	}); err != nil {
 		return fmt.Errorf("alloc: fail session %s's save: %w", sessionID, err)
 	}
@@ -1087,22 +1096,9 @@ func (a *Allocator) failSaveOfSessionTx(ctx context.Context, q state.WriteOps, s
 // endPersistingTx settles a persisting session whose compute was proved gone: a save it
 // kept in its own context stands, and anything else is lost, whether its save had begun or
 // not, or its context was deleted under it. A LOSS ENDS ITS PERSISTING and, on a session
-// that ran, says so, and why; one that never started had no profile to lose.
+// that ran, says so, and why; one that never started had no profile to lose. The save in
+// flight fails with the same reason the session gives.
 func (a *Allocator) endPersistingTx(ctx context.Context, q state.WriteOps, s *browser.Session) error {
-	if err := a.failSaveOfSessionTx(ctx, q, s.ID); err != nil {
-		return err
-	}
-
-	v, err := q.ReadBrowserContextVersionOfSession(ctx, s.ID)
-
-	switch {
-	case err == nil && v.ContextID == s.ContextID && (browser.VersionState(v.State) == browser.VersionReady ||
-		browser.VersionState(v.State) == browser.VersionSuperseded):
-		return nil
-	case err != nil && !errors.Is(err, sql.ErrNoRows):
-		return fmt.Errorf("alloc: read session %s's version: %w", s.ID, err)
-	}
-
 	// A CONTEXT DELETED UNDER IT keeps nothing it saved, as the controller says when it
 	// finds the context gone: the same loss, and the same reason.
 	why := saveLostWithCompute
@@ -1116,6 +1112,20 @@ func (a *Allocator) endPersistingTx(ctx context.Context, q state.WriteOps, s *br
 		return fmt.Errorf("alloc: read session %s's context: %w", s.ID, err)
 	case c.DeletedAt != "":
 		why = saveLostWithContext
+	}
+
+	if err := a.failSaveOfSessionTx(ctx, q, s.ID, why); err != nil {
+		return err
+	}
+
+	v, err := q.ReadBrowserContextVersionOfSession(ctx, s.ID)
+
+	switch {
+	case err == nil && v.ContextID == s.ContextID && (browser.VersionState(v.State) == browser.VersionReady ||
+		browser.VersionState(v.State) == browser.VersionSuperseded):
+		return nil
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("alloc: read session %s's version: %w", s.ID, err)
 	}
 
 	if _, err := q.EndBrowserSessionPersist(ctx, s.ID); err != nil {

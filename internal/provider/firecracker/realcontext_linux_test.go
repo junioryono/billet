@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -51,8 +52,6 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 	if os.Getenv("BILLET_TEST_BROWSER_IMAGE") != "1" {
 		t.Skip("set BILLET_TEST_BROWSER_IMAGE=1 when BILLET_TEST_GOLDEN_IMAGE carries the browser engine and Chrome")
 	}
-
-	requireNoWorkspaces(t)
 
 	cfg := env.cfg
 	cfg.WorkspaceNetwork = pool
@@ -341,15 +340,8 @@ func (pg *realPage) close() { _ = pg.conn.Close() }
 func requireNoWorkspaces(t *testing.T) {
 	t.Helper()
 
-	entries, err := os.ReadDir(sysClassNet)
-	if err != nil {
-		t.Fatalf("list the host's devices: %v", err)
-	}
-
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), workspacenet.LinkPrefix) || strings.HasPrefix(e.Name(), workspacenet.PendingPrefix) {
-			t.Skipf("this host runs workspaces (%s): the test would make their host rules again", e.Name())
-		}
+	if link, ok := workspaceLink(t); ok {
+		t.Skipf("this host runs workspaces (%s): the test would make their host rules again", link)
 	}
 }
 
@@ -378,7 +370,7 @@ func TestAHostsWorkspaceTablesAreKeptAsTheyStood(t *testing.T) {
 	stood, made := tables[0], tables[1]
 
 	another := "table " + stood + " {\n\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n" +
-		"\t\tip daddr 10.224.0.0/18 counter drop\n\t}\n}\n"
+		"\t\tip daddr 10.224.0.0/18 counter packets 5 bytes 300 drop\n\t}\n}\n"
 
 	load := exec.Command("nft", "-f", "-") //nolint:noctx // a short command this test composes
 	load.Stdin = strings.NewReader(another)
@@ -413,7 +405,19 @@ func TestAHostsWorkspaceTablesAreKeptAsTheyStood(t *testing.T) {
 		t.Errorf("another session's table is not as it stood (%v):\n%s\nwant:\n%s", err, after, before)
 	}
 
-	if out, err := exec.Command("nft", "list", "table", madeFamily, madeName).CombinedOutput(); err == nil { //nolint:noctx // a short command this test composes
-		t.Errorf("the table the test made is still there:\n%s", out)
+	// ITS COUNTERS AS THEY STOOD, which a listing without them would not show lost.
+	counted, err := exec.Command("nft", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
+	if err != nil || !strings.Contains(string(counted), "counter packets 5 bytes 300") {
+		t.Errorf("another session's counter was not kept (%v):\n%s", err, counted)
+	}
+
+	// THE TABLE THE TEST MADE IS GONE, read from the inventory.
+	inventory, err := exec.Command("nft", "list", "tables").Output() //nolint:noctx // a short command this test composes
+	if err != nil {
+		t.Fatalf("list the tables: %v", err)
+	}
+
+	if slices.Contains(strings.Split(string(inventory), "\n"), "table "+madeFamily+" "+madeName) {
+		t.Errorf("the table the test made is still there:\n%s", inventory)
 	}
 }
