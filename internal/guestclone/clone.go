@@ -666,7 +666,8 @@ func (r runner) cloned(ctx context.Context, checkout string) Outcome {
 
 	// NO REF AT ALL, read by descriptor as well as by git: git leaves a dangling symbolic
 	// ref out of its list without a word.
-	if none, err := holdsNoRef(checkout); err != nil || !none {
+	if none, err := retryInspection(ctx, func() (bool, error) { return holdsNoRef(ctx, checkout) }); err != nil ||
+		!none {
 		return Outcome{State: Refused, Reason: Failed}
 	}
 
@@ -866,6 +867,48 @@ func exitCode(err error) int {
 	return -1
 }
 
+// holdsAlternates reports whether git's objects/info holds an alternates entry, opening
+// each directory beneath git by its parent's descriptor, following no link: a link or a
+// file where a directory belongs answers true, as a repository that is not plain.
+func holdsAlternates(git int) (bool, error) {
+	objects, err := openDir(git, "objects")
+	if err != nil {
+		return notPlain(err)
+	}
+	defer unix.Close(objects)
+
+	info, err := openDir(objects, "info")
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+
+	if err != nil {
+		return notPlain(err)
+	}
+	defer unix.Close(info)
+
+	var st unix.Stat_t
+
+	switch err := unix.Fstatat(info, "alternates", &st, unix.AT_SYMLINK_NOFOLLOW); {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, unix.ENOENT):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// notPlain reads an open of a directory: a link, or something else where the directory
+// belongs, is an answer (not plain); any other error is could-not-tell.
+func notPlain(err error) (bool, error) {
+	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ENOENT) {
+		return true, nil
+	}
+
+	return false, err
+}
+
 // plainGitDir reports whether root's .git is a repository of the volume's own: no
 // commondir and no alternates naming another's, a configuration that is a plain file, and
 // objects and refs that are directories of its own, not links. An error is could-not-tell.
@@ -876,15 +919,22 @@ func plainGitDir(root int) (bool, error) {
 	}
 	defer unix.Close(git)
 
-	for _, name := range []string{"commondir", "objects/info/alternates"} {
-		var st unix.Stat_t
+	var st unix.Stat_t
 
-		switch err := unix.Fstatat(git, name, &st, unix.AT_SYMLINK_NOFOLLOW); {
-		case err == nil:
-			return false, nil
-		case !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR):
-			return false, err
-		}
+	switch err := unix.Fstatat(git, "commondir", &st, unix.AT_SYMLINK_NOFOLLOW); {
+	case err == nil:
+		return false, nil
+	case !errors.Is(err, unix.ENOENT):
+		return false, err
+	}
+
+	// AN ALTERNATES FILE, looked up beneath objects and info each opened as the directory it
+	// is, following no link: one that is not a directory is no plain repository.
+	switch alternates, err := holdsAlternates(git); {
+	case err != nil:
+		return false, err
+	case alternates:
+		return false, nil
 	}
 
 	for name, kind := range map[string]uint32{"config": unix.S_IFREG, "objects": unix.S_IFDIR, "refs": unix.S_IFDIR} {
@@ -905,9 +955,14 @@ func plainGitDir(root int) (bool, error) {
 	return true, nil
 }
 
+// maxRefEntries bounds how many entries beneath .git/refs an empty clone's check reads: an
+// empty clone holds a handful of directories, and anything past this many is no empty clone.
+const maxRefEntries = 4096
+
 // holdsNoRef reports whether the repository in checkout holds no ref of the files backend:
-// no entry but a directory beneath .git/refs, and no ref line in .git/packed-refs.
-func holdsNoRef(checkout string) (bool, error) {
+// no entry but a directory beneath .git/refs, and no ref line in .git/packed-refs, which is
+// read only as a regular file. It reads at most maxRefEntries entries and stops with ctx.
+func holdsNoRef(ctx context.Context, checkout string) (bool, error) {
 	root, err := openDir(unix.AT_FDCWD, checkout)
 	if err != nil {
 		return false, err
@@ -920,26 +975,36 @@ func holdsNoRef(checkout string) (bool, error) {
 	}
 	defer unix.Close(git)
 
-	var walk func(dir int, depth int) (bool, error)
+	seen := 0
 
-	walk = func(dir int, depth int) (bool, error) {
-		if depth > 32 {
-			return false, nil
-		}
+	var walk func(dir int) (bool, error)
 
+	walk = func(dir int) (bool, error) {
 		names, err := dirNames(dir)
 		if err != nil {
 			return false, err
 		}
 
 		for _, name := range names {
-			sub, err := openDir(dir, name)
-			if err != nil {
-				// AN ENTRY THAT IS NO DIRECTORY is a ref, or what git would read as one.
-				return false, nil //nolint:nilerr // a file beneath refs is a ref, an answer
+			if seen++; seen > maxRefEntries {
+				return false, nil
 			}
 
-			none, err := walk(sub, depth+1)
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+
+			sub, err := openDir(dir, name)
+			if errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+				// AN ENTRY THAT IS NO DIRECTORY is a ref, or what git would read as one.
+				return false, nil
+			}
+
+			if err != nil {
+				return false, err
+			}
+
+			none, err := walk(sub)
 			unix.Close(sub)
 
 			if err != nil || !none {
@@ -956,13 +1021,19 @@ func holdsNoRef(checkout string) (bool, error) {
 	}
 	defer unix.Close(refs)
 
-	if none, err := walk(refs, 0); err != nil || !none {
+	if none, err := walk(refs); err != nil || !none {
 		return none, err
 	}
 
-	packed, err := unix.Openat(git, "packed-refs", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	// NEVER WAITED ON: opened without blocking, and read only once it is proved a regular
+	// file, so a FIFO or a device of the name holds nothing up.
+	packed, err := unix.Openat(git, "packed-refs", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ENOENT) {
 		return true, nil
+	}
+
+	if errors.Is(err, unix.ELOOP) {
+		return false, nil
 	}
 
 	if err != nil {
@@ -971,6 +1042,15 @@ func holdsNoRef(checkout string) (bool, error) {
 
 	f := os.NewFile(uintptr(packed), "packed-refs")
 	defer f.Close()
+
+	var st unix.Stat_t
+	if err := unix.Fstat(packed, &st); err != nil {
+		return false, err
+	}
+
+	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG {
+		return false, nil
+	}
 
 	body, err := io.ReadAll(io.LimitReader(f, 1<<20))
 	if err != nil {

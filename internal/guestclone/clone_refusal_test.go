@@ -7,10 +7,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -878,6 +880,20 @@ func TestACheckoutsRepositoryIsTheCloneOnlyByItsOwnOrigin(t *testing.T) {
 			gitIn(t, dir, "config", "remote.origin.url", "https://elsewhere.example/other.git")
 			gitIn(t, dir, "config", "--add", "remote.origin.url", url)
 		},
+		// AN objects/info THAT IS A LINK, to a directory holding no alternates: the lookup of
+		// alternates follows no link to get there.
+		"a .git whose objects/info is a link": func(t *testing.T, dir, _ string) {
+			t.Helper()
+
+			info := filepath.Join(dir, ".git", "objects", "info")
+			if err := os.RemoveAll(info); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Symlink(t.TempDir(), info); err != nil {
+				t.Fatal(err)
+			}
+		},
 		// OBJECTS THAT ARE A LINK to another clone's, of the same repository.
 		"a .git whose objects are another's": func(t *testing.T, dir, _ string) {
 			t.Helper()
@@ -1056,5 +1072,77 @@ func TestAnInspectionIsAskedAgainAndEnds(t *testing.T) {
 		return false, errors.New("git did not start")
 	}); err == nil || calls != 4 {
 		t.Errorf("an inspection never answered = %v after %d asks, want an error after four", err, calls)
+	}
+}
+
+// AN EMPTY CLONE'S CHECK OF ITS REFS ENDS, WHATEVER THEY HOLD (#1150): a packed-refs that is
+// a FIFO, with no writer or an idle one, is never waited on, and a refs tree wider than an
+// empty clone's is never walked whole.
+func TestAnEmptyClonesRefCheckEnds(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+
+	for name, spoil := range map[string]func(t *testing.T, gitDir string){
+		"a packed-refs FIFO with no writer": func(t *testing.T, gitDir string) {
+			t.Helper()
+
+			if err := unix.Mkfifo(filepath.Join(gitDir, "packed-refs"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a packed-refs FIFO with an idle writer": func(t *testing.T, gitDir string) {
+			t.Helper()
+
+			fifo := filepath.Join(gitDir, "packed-refs")
+			if err := unix.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			writer, err := os.OpenFile(fifo, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			t.Cleanup(func() { writer.Close() })
+		},
+		"a refs tree wider than an empty clone's": func(t *testing.T, gitDir string) {
+			t.Helper()
+
+			for i := range maxRefEntries + 1 {
+				if err := os.Mkdir(filepath.Join(gitDir, "refs", "heads", "d"+strconv.Itoa(i)), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+		},
+	} {
+		dir := checkout(t)
+		opts := s.options(t, tokenHelper)
+
+		if got := Clone(t.Context(), Request{Repository: "acme/empty"}, dir, opts); got != (Outcome{State: Cloned}) {
+			t.Fatalf("%s: the empty repository's clone = %+v", name, got)
+		}
+
+		if err := os.MkdirAll(filepath.Join(dir, ".git", "refs", "heads"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		spoil(t, filepath.Join(dir, ".git"))
+
+		// GIT ITSELF WAITS ON A FIFO WITH NO WRITER, and is killed whole at the bound; billet's
+		// own read never waits on one.
+		opts.Bound = 5 * time.Second
+		done := make(chan Outcome, 1)
+
+		go func() { done <- Clone(t.Context(), Request{Repository: "acme/empty"}, dir, opts) }()
+
+		select {
+		case got := <-done:
+			if got != (Outcome{State: Refused, Reason: Failed}) && got != (Outcome{State: Refused, Reason: TimedOut}) {
+				t.Errorf("%s: = %+v, want refused failed or timed out", name, got)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%s: the check did not end within 30 s", name)
+		}
 	}
 }
