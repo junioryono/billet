@@ -688,6 +688,7 @@ func links(fi os.FileInfo) uint64 {
 		return 0
 	}
 
+	//nolint:unconvert,nolintlint // Nlink is uint64 on linux/amd64 and uint16 on darwin
 	return uint64(st.Nlink)
 }
 
