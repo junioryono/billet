@@ -7,12 +7,15 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 )
@@ -41,9 +44,48 @@ type Command struct {
 type Tree func(lc *Lifecycle) []Command
 
 // ErrorPrefix begins the line Main writes a failed command's error on, the last
-// thing a failing billet says. A parent that runs another billet and keeps its
-// whole output leads with the text from that line (#1255).
+// thing a failing billet says.
 const ErrorPrefix = "billet: "
+
+// RefusalMarkEnv names the mark a parent that runs another billet, and keeps all
+// it says, hands it: Main writes the mark on a line of its own just before a
+// failed command's error, so the parent can tell the error from everything said
+// before it, a line beginning ErrorPrefix included (#1255). A value that is not
+// a mark NewRefusalMark could have made is ignored.
+const RefusalMarkEnv = "BILLET_REFUSAL_MARK"
+
+const refusalMarkPrefix = "billet-refusal-"
+
+// NewRefusalMark is a fresh mark for RefusalMarkEnv, unguessable so nothing a
+// command prints can pass for it.
+func NewRefusalMark() string {
+	var token [16]byte
+
+	// crypto/rand.Read never fails: the runtime ends the process first.
+	_, _ = rand.Read(token[:])
+
+	return refusalMarkPrefix + hex.EncodeToString(token[:])
+}
+
+// refusalMark is the mark env was handed, or empty.
+func refusalMark(env Env) string {
+	if env.Getenv == nil {
+		return ""
+	}
+
+	mark := env.Getenv(RefusalMarkEnv)
+
+	token, ok := strings.CutPrefix(mark, refusalMarkPrefix)
+	if !ok || len(token) != 32 {
+		return ""
+	}
+
+	if _, err := hex.DecodeString(token); err != nil {
+		return ""
+	}
+
+	return mark
+}
 
 // Main runs the command args name and returns the status the process exits
 // with: 0 for success and for an explicit request for help, the status a
@@ -61,6 +103,10 @@ func Main(args []string, env Env, tree Tree, exit func(int)) int {
 	// and its status is ExitStatus's.
 	if coded, ok := errors.AsType[*ExitError](err); ok && coded.Msg == "" && !retiring(err) {
 		return coded.Code
+	}
+
+	if mark := refusalMark(env); mark != "" {
+		fmt.Fprintln(env.Stderr, mark)
 	}
 
 	fmt.Fprintf(env.Stderr, "%s%v\n", ErrorPrefix, err)

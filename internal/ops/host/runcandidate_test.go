@@ -572,17 +572,30 @@ func TestTheCandidateIsNeverRunUnderExecsOwnDeadline(t *testing.T) {
 	}
 }
 
-// A FAILED CHECK'S OWN REFUSAL LEADS ITS FAILURE (#1255). The candidate's check
-// prints its whole report and then, last, the error cli.Main writes; quoting the
-// output in order put the report's first lines, a provenance line among them,
-// ahead of the reason, and a bounded copy of the failure could lose the reason.
-// Every line the candidate said is still there, after it.
+// mainsRefusal is the shell for what cli.Main writes for a failed command: the
+// mark it was handed, on a line of its own, then the error.
+func mainsRefusal(lines ...string) string {
+	body := "[ -n \"$BILLET_REFUSAL_MARK\" ] && echo \"$BILLET_REFUSAL_MARK\" >&2\n"
+	for _, line := range lines {
+		body += "echo '" + line + "' >&2\n"
+	}
+
+	return body
+}
+
+// A FAILED CHECK'S OWN REFUSAL LEADS ITS FAILURE (#1255), and all of it: the
+// check prints its report first and cli.Main writes the error last, after the
+// mark it was handed, so the refusal is what follows the mark, a joined error
+// whose later member also begins "billet: " included, and a report line that
+// begins so is not taken for it. Everything the candidate said follows, without
+// the mark.
 func TestRunCandidateLeadsWithTheCandidatesOwnRefusal(t *testing.T) {
 	fixedCandidate(t, "echo 'config   /etc/billet/billet.yaml'\n"+
-		"echo 'manifest a line an operator must not read as the cause'\n"+
+		"echo 'billet: a report line that only looks like a refusal'\n"+
 		"echo 'listen   127.0.0.1:8443'\n"+
-		"echo 'billet: server state: the ledger refused the probe' >&2\n"+
-		"echo '(if this run IS the quiescent probe, pass --maintenance-probe)' >&2\n"+
+		mainsRefusal("billet: server state: the ledger refused the probe",
+			"(if this run IS the quiescent probe, pass --maintenance-probe)",
+			"billet: the identity artefacts could not be handed back")+
 		"exit 1")
 
 	err := (&ledgerHost{}).runCandidate(t.Context(), "check", "--maintenance-probe")
@@ -590,16 +603,38 @@ func TestRunCandidateLeadsWithTheCandidatesOwnRefusal(t *testing.T) {
 		t.Fatal("a check that exited 1 passed")
 	}
 
-	const lead = "check: exit status 1: billet: server state: the ledger refused the probe\n" +
-		"(if this run IS the quiescent probe, pass --maintenance-probe)\n--- its whole output ---\n" +
-		"config   /etc/billet/billet.yaml\nmanifest a line an operator must not read as the cause\n"
-	if !strings.HasPrefix(err.Error(), lead) {
-		t.Fatalf("the failure does not lead with the candidate's own refusal:\n%s", err)
+	const refusal = "billet: server state: the ledger refused the probe\n" +
+		"(if this run IS the quiescent probe, pass --maintenance-probe)\n" +
+		"billet: the identity artefacts could not be handed back"
+
+	want := "check: exit status 1: " + refusal + "\n--- its whole output ---\n" +
+		"config   /etc/billet/billet.yaml\nbillet: a report line that only looks like a refusal\n" +
+		"listen   127.0.0.1:8443\n" + refusal + "\n"
+	if err.Error() != want {
+		t.Fatalf("the failure is not the candidate's own refusal and then everything it said:\ngot  %q\nwant %q",
+			err.Error(), want)
 	}
 }
 
-// AND A CANDIDATE THAT WROTE NO REFUSAL OF ITS OWN is quoted as it always was,
-// and one whose refusal is its first line is found there too.
+// A CANDIDATE THAT WRITES NO MARK, a release before it, is read by its last line
+// beginning "billet: ", which is where cli.Main has always written its error,
+// whether or not the output ends in a newline.
+func TestRunCandidateReadsAnOlderCandidatesRefusalFromItsLastLine(t *testing.T) {
+	fixedCandidate(t, "echo 'config   /etc/billet/billet.yaml'\n"+
+		"echo 'billet: a report line that only looks like a refusal'\n"+
+		"printf 'billet: server state: the ledger refused the probe' >&2\nexit 1")
+
+	err := (&ledgerHost{}).runCandidate(t.Context(), "check")
+
+	want := "check: exit status 1: billet: server state: the ledger refused the probe\n--- its whole output ---\n" +
+		"config   /etc/billet/billet.yaml\nbillet: a report line that only looks like a refusal\n" +
+		"billet: server state: the ledger refused the probe"
+	if err == nil || err.Error() != want {
+		t.Fatalf("got %v\nwant %q", err, want)
+	}
+}
+
+// AND A CANDIDATE THAT WROTE NO REFUSAL OF ITS OWN is quoted as it said it.
 func TestRunCandidateQuotesAFailureWithoutARefusalAsItSaidIt(t *testing.T) {
 	fixedCandidate(t, "echo 'config   /etc/billet/billet.yaml'\necho 'killed by something else' >&2\nexit 2")
 
@@ -610,13 +645,5 @@ func TestRunCandidateQuotesAFailureWithoutARefusalAsItSaidIt(t *testing.T) {
 
 	if want := "check: exit status 2: config   /etc/billet/billet.yaml\nkilled by something else\n"; err.Error() != want {
 		t.Fatalf("got %q, want %q", err.Error(), want)
-	}
-
-	fixedCandidate(t, "echo 'billet: config: no such file' >&2\nexit 1")
-
-	err = (&ledgerHost{}).runCandidate(t.Context(), "check")
-	if want := "check: exit status 1: billet: config: no such file\n--- its whole output ---\n" +
-		"billet: config: no such file\n"; err == nil || err.Error() != want {
-		t.Fatalf("got %v, want %q", err, want)
 	}
 }

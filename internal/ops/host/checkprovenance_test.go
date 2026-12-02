@@ -63,7 +63,7 @@ func TestCheckReportsProvenanceBeforeTheLedger(t *testing.T) {
 	}
 
 	body := string(src)
-	report := strings.Index(body, "reportInstalledProvenance(env.Stdout, version.Version(), skipNetworkProbes)")
+	report := strings.Index(body, "reportInstalledProvenance(env.Stdout, checkRelease(), opts.maintenanceProbe)")
 	guard := strings.Index(body, "checkGuard(env)")
 	ledger := strings.Index(body, "integrity verified")
 
@@ -105,22 +105,53 @@ func TestAnUpgradesProbeDoesNotAskWhichManifestProducedIt(t *testing.T) {
 	}
 }
 
-// AND THE CHECK KNOWS IT IS THE PROBE by the same words that skip its network:
-// the transaction's --maintenance-probe, and the Ansible role's
-// BILLET_MAINTENANCE, whose transaction also runs check before it records.
-func TestTheCheckTellsTheProvenanceReportItIsAnUpgradesProbe(t *testing.T) {
-	src, err := os.ReadFile("check.go")
-	if err != nil {
-		t.Fatal(err)
-	}
+// THE CHECK ITSELF, run as a release: an upgrade's probe (--maintenance-probe)
+// does not ask, and an ordinary run does, BILLET_MAINTENANCE or not, so an
+// operator who exported that variable still hears that something replaced
+// billet without recording it.
+func TestTheCheckAsksWhichManifestProducedItExceptOnAnUpgradesProbe(t *testing.T) {
+	oldRelease, oldDigest := checkRelease, installedProvenanceDigest
+	t.Cleanup(func() { checkRelease, installedProvenanceDigest = oldRelease, oldDigest })
 
-	body := string(src)
-	skip := strings.Index(body,
-		`skipNetworkProbes := opts.maintenanceProbe || env.Getenv("BILLET_MAINTENANCE") == "1"`)
-	report := strings.Index(body, "reportInstalledProvenance(env.Stdout, version.Version(), skipNetworkProbes)")
+	checkRelease = func() string { return "v0.54.0" }
 
-	if skip < 0 || report < 0 || skip >= report {
-		t.Errorf("billet check does not decide it is an upgrade's probe before it reports provenance "+
-			"(decided at %d, reported at %d)", skip, report)
+	for _, tc := range []struct {
+		name  string
+		env   string
+		probe bool
+		asked bool
+		says  string
+	}{
+		{"an operator's check", "", false, true, "manifest THE RECORD NAMES OTHER BYTES THAN THIS BINARY"},
+		{"an operator's check under BILLET_MAINTENANCE", "1", false, true,
+			"manifest THE RECORD NAMES OTHER BYTES THAN THIS BINARY"},
+		{"an upgrade's probe", "1", true, false, "manifest not asked: this run is an upgrade's probe"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BILLET_MAINTENANCE", tc.env)
+
+			asked := 0
+			installedProvenanceDigest = func() (string, error) {
+				asked++
+
+				return "", provenance.ErrNotThisBinary
+			}
+
+			cfgPath := writeNodeMemoryConfig(t, "")
+
+			// THE CHECK'S OWN VERDICT IS NOT THE SUBJECT: a host without the
+			// node's prerequisites may refuse further on, after this line.
+			out := capture(t, func() {
+				_, _ = runCheck(t.Context(), processEnv(), checkOptions{configPath: cfgPath, maintenanceProbe: tc.probe})
+			})
+
+			if got := asked > 0; got != tc.asked {
+				t.Errorf("the record was asked %d times, want asked=%v", asked, tc.asked)
+			}
+
+			if !strings.Contains(out, tc.says) {
+				t.Errorf("the check does not say %q:\n%s", tc.says, out)
+			}
+		})
 	}
 }

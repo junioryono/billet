@@ -13,6 +13,10 @@ import (
 // host with a record, without one, or with one naming other bytes.
 var installedProvenanceDigest = provenance.Installed
 
+// checkRelease is version.Version behind a seam, so a test can be a release: a
+// test binary is a build of a commit, about which the check says nothing.
+var checkRelease = version.Version
+
 // reportInstalledProvenance says whether anything on this host records which
 // release manifest produced the running binary, which is how a rollout reads
 // the host: a digest proves the bytes, and without one a rollout has only the
@@ -21,11 +25,9 @@ var installedProvenanceDigest = provenance.Installed
 // record that cannot be read is said to be. It decides nothing, and a build of
 // a commit, which no release manifest names, says nothing.
 //
-// NOT ASKED ON AN UPGRADE'S PROBE (upgradeProbe). The transaction installs the
-// candidate and runs its check before it records which manifest produced it,
-// so the record still names the binary being replaced and every upgrade read
-// as "something replaced billet without recording it". When that probe failed
-// for another reason, the false alarm was the first thing its failure said
+// NOT ASKED ON AN UPGRADE'S PROBE (upgradeProbe): the transaction runs the
+// candidate's check before it records which manifest produced it, so the record
+// still names the binary being replaced, and the answer would be a false alarm
 // (#1255).
 func reportInstalledProvenance(w io.Writer, release string, upgradeProbe bool) {
 	if !version.IsRelease(release) {

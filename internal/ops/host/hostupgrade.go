@@ -2604,6 +2604,8 @@ var probeReadyLine = regexp.MustCompile(`^(?:` + regexp.QuoteMeta(ServerProbeRea
 
 // probeOutput collects a candidate's output and notices the readiness line in it.
 type probeOutput struct {
+	// mark is the cli.RefusalMarkEnv the candidate was handed.
+	mark    string
 	mu      sync.Mutex
 	buf     bytes.Buffer
 	scanned int
@@ -2644,22 +2646,33 @@ func (p *probeOutput) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
+// String is everything the candidate said, without the mark.
 func (p *probeOutput) String() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	return p.buf.String()
+	if p.mark == "" {
+		return p.buf.String()
+	}
+
+	return strings.ReplaceAll(p.buf.String(), p.mark+"\n", "")
 }
 
-// refusal is what the candidate said as its own error: from the last line that
-// begins as cli.Main writes one to the end of the output, or empty when it wrote
-// none. A failed check prints its whole report first and its refusal last, so a
-// failure that quoted the output in order led with the report (#1255).
+// refusal is what the candidate said as its own error, or empty when it wrote
+// none: everything after the mark cli.Main writes before the error, or, from a
+// candidate that writes no mark, from the last line beginning cli.ErrorPrefix to
+// the end (#1255).
 func (p *probeOutput) refusal() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	data := p.buf.String()
+
+	if p.mark != "" {
+		if at := strings.LastIndex(data, p.mark+"\n"); at >= 0 && (at == 0 || data[at-1] == '\n') {
+			return strings.TrimRight(data[at+len(p.mark)+1:], "\n")
+		}
+	}
 
 	at := strings.LastIndex(data, "\n"+cli.ErrorPrefix)
 	switch {
@@ -2856,7 +2869,7 @@ func (h *ledgerHost) runCandidate(ctx context.Context, args ...string) error {
 
 	defer func() { _ = reader.Close() }()
 
-	out := &probeOutput{ready: make(chan struct{})}
+	out := &probeOutput{mark: cli.NewRefusalMark(), ready: make(chan struct{})}
 	eof := make(chan struct{})
 
 	// NOT exec.CommandContext, for the reason candidateHoldsOnFlag gives: the
@@ -2867,7 +2880,7 @@ func (h *ledgerHost) runCandidate(ctx context.Context, args ...string) error {
 	cmd.Stderr = writer
 	// THE CANDIDATE DECIDES BY ITS FLAG, NOT BY WHAT IT INHERITS, and a socket
 	// that reached it anyway would carry its readiness to a unit that never asked.
-	cmd.Env = withoutNotifySocket(os.Environ())
+	cmd.Env = append(withoutNotifySocket(os.Environ()), cli.RefusalMarkEnv+"="+out.mark)
 
 	if err := cmd.Start(); err != nil {
 		_ = writer.Close()
