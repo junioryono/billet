@@ -50,6 +50,10 @@ type fakeViews struct {
 	lostErr, writeErr error
 	// holdAbort, when set, holds the stream's reset until it is closed.
 	holdAbort chan struct{}
+	// readEntered, when set, is told as each read of the stream's end begins how many
+	// bytes the reads before it took; consumed counts them.
+	readEntered func(consumed int)
+	consumed    int
 }
 
 func (f *fakeViews) Now() time.Time {
@@ -170,7 +174,19 @@ func (c *viewCloseCounted) Write(p []byte) (int, error) {
 }
 
 func (c *viewCloseCounted) Read(p []byte) (int, error) {
+	c.f.mu.Lock()
+	entered, consumed := c.f.readEntered, c.f.consumed
+	c.f.mu.Unlock()
+
+	if entered != nil {
+		entered(consumed)
+	}
+
 	n, err := c.Conn.Read(p)
+
+	c.f.mu.Lock()
+	c.f.consumed += n
+	c.f.mu.Unlock()
 
 	c.f.mu.Lock()
 	lost := c.f.lostErr
@@ -879,8 +895,21 @@ func TestAFrameBegunBeforeItsGrantEndedIsNotCarriedPastIt(t *testing.T) {
 	vr := newViewRig(t, false)
 	hold := make(chan struct{})
 
+	var release sync.Once
+	defer release.Do(func() { close(hold) })
+
+	// THE READ AFTER THE FRAME'S HEAD AND ITS FIRST THREE BYTES, which the rest arrives in.
+	waiting := make(chan struct{})
+
+	var entered sync.Once
+
 	vr.views.mu.Lock()
 	vr.views.holdAbort = hold
+	vr.views.readEntered = func(consumed int) {
+		if consumed == 8 {
+			entered.Do(func() { close(waiting) })
+		}
+	}
 	vr.views.mu.Unlock()
 
 	s, err := vr.open(t, viewToken)
@@ -889,6 +918,7 @@ func TestAFrameBegunBeforeItsGrantEndedIsNotCarriedPastIt(t *testing.T) {
 	}
 
 	engine := vr.engineEnd(t)
+	_ = engine.SetWriteDeadline(time.Now().Add(10 * time.Second)) //nolint:errcheck // a pipe takes its deadline
 
 	got := make(chan []byte, 1)
 	ended := make(chan error, 1)
@@ -899,23 +929,28 @@ func TestAFrameBegunBeforeItsGrantEndedIsNotCarriedPastIt(t *testing.T) {
 		ended <- err
 	}()
 
-	head := []byte{'f', 0, 0, 0, 7}
-	if _, err := engine.Write(append(head, "abc"...)); err != nil {
+	if _, err := engine.Write(append([]byte{'f', 0, 0, 0, 7}, "abc"...)); err != nil {
 		t.Fatalf("the frame's start: %v", err)
+	}
+
+	select {
+	case <-waiting:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relay never read on into the frame's rest")
 	}
 
 	vr.srv.views.held.end("v1")
 
-	// THE REST IS READ, the reset held back, after the grant ended.
+	// THE REST IS READ after the grant ended, the reset held back.
 	if _, err := engine.Write([]byte("WXYZ")); err != nil {
 		t.Fatalf("the frame's rest: %v", err)
 	}
 
-	close(hold)
+	release.Do(func() { close(hold) })
 
 	select {
 	case err := <-ended:
-		if b := <-got; bytes.Contains(b, []byte("WXYZ")) {
+		if b := <-got; bytes.ContainsAny(b, "WXYZ") {
 			t.Errorf("the viewer read %q, past its grant's end", b)
 		}
 

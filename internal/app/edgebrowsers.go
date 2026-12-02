@@ -529,7 +529,9 @@ func (e *edgeBrowserCDP) openStream(ctx context.Context, applicationID, id strin
 		wait = cdpOpenWait
 	}
 
-	open, cancel := context.WithTimeout(ctx, wait)
+	openBy := time.Now().Add(wait)
+
+	open, cancel := context.WithDeadline(ctx, openBy)
 	defer cancel()
 
 	stream, err := e.plane.OpenNodeStream(open, cmp.Node, nodeapi.StreamOpen{Kind: kind, Compute: cmp.ID,
@@ -551,8 +553,9 @@ func (e *edgeBrowserCDP) openStream(ctx context.Context, applicationID, id strin
 
 	switch {
 	case refused != nil:
-	// A LAST READ THAT ANSWERED PAST THE OPEN'S BOUND ADMITS NOTHING, however it answered.
-	case open.Err() != nil:
+	// A LAST READ THAT ANSWERED PAST THE OPEN'S BOUND ADMITS NOTHING, however it answered:
+	// asked of the time itself, since the context's own timer may not have run yet.
+	case open.Err() != nil || !time.Now().Before(openBy):
 		refused = refuseCDPUnread
 	case again.ApplicationID != applicationID:
 		refused = refuseCDPNotFound

@@ -169,7 +169,9 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	admit, cancel := context.WithTimeout(r.Context(), s.views.admitWait)
+	admitBy := time.Now().Add(s.views.admitWait)
+
+	admit, cancel := context.WithDeadline(r.Context(), admitBy)
 	defer cancel()
 
 	ref, refused := s.opts.Views.ResolveView(admit, r.PathValue("id"), webauth.HashOf(token))
@@ -232,11 +234,21 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch {
-	case !g.Holds() || !s.opts.Views.Now().Before(ref.OpensUntil) || admit.Err() != nil:
+	case !g.Holds() || !s.opts.Views.Now().Before(ref.OpensUntil):
 		st.Abort()
 		st.End()
 
 		api.WriteError(w, refuseLiveView.Status, refuseLiveView.Code, refuseLiveView.Message)
+
+		return
+	// AN ADMISSION PAST ITS BOUND UPGRADES NOTHING, asked of the time itself, since the
+	// context's own timer may not have run yet; the token stands, and may try again.
+	case admit.Err() != nil || !time.Now().Before(admitBy):
+		st.Abort()
+		st.End()
+
+		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
+			"the live view could not be opened in time; try again")
 
 		return
 	case st.Life.Err() != nil:
@@ -520,6 +532,7 @@ func (g *gatedReader) Read(p []byte) (int, error) {
 // did not finish within d; the caller's end then resets w, which ends the write left
 // waiting, and wg is waited for before the view lets anything go.
 func writeWithin(wg *sync.WaitGroup, w io.Writer, p []byte, d time.Duration, ended func() bool) error {
+	by := time.Now().Add(d)
 	done := make(chan error, 1)
 
 	wg.Go(func() {
@@ -534,11 +547,16 @@ func writeWithin(wg *sync.WaitGroup, w io.Writer, p []byte, d time.Duration, end
 		done <- err
 	})
 
-	wait := time.NewTimer(d)
+	wait := time.NewTimer(time.Until(by))
 	defer wait.Stop()
 
 	select {
 	case err := <-done:
+		// A WRITE THAT FINISHED PAST ITS BOUND IS LATE, whichever the select took.
+		if err == nil && !time.Now().Before(by) {
+			return errWriteLate
+		}
+
 		return err
 	case <-wait.C:
 		return errWriteLate
