@@ -308,6 +308,33 @@ func TestARenewalCommittedPastItsExpiryChangesNothing(t *testing.T) {
 	}
 }
 
+// A RENEWAL'S NEW TUNNEL IS REFUSED AT ITS COMMIT ONCE ITS CREDENTIAL HAS EXPIRED: a node
+// restarted under a running guest lets it go rather than carry the home under it.
+func TestARenewalsNewTunnelIsRefusedPastItsExpiry(t *testing.T) {
+	t.Parallel()
+
+	e := nodeEFSHomesAt4()
+
+	made, err := e.Renew(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE01"))
+	if err != nil {
+		t.Fatalf("Renew: %v", err)
+	}
+
+	if !made.Made || made.Commit == nil {
+		t.Fatal("a renewal that made the tunnel staged nothing to check at its commit")
+	}
+
+	if err := made.Commit(); err != nil {
+		t.Errorf("a commit within the credential's hour answered %v", err)
+	}
+
+	e.now = func() time.Time { return time.Date(2026, 12, 2, 5, 0, 0, 0, time.UTC) }
+
+	if err := made.Commit(); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Errorf("a commit at the credential's expiry answered %v", err)
+	}
+}
+
 // A CREDENTIAL STS NO LONGER ACCEPTS IS REFUSED BEFORE ANY TUNNEL IS MADE OR CHANGED: a
 // delivery that arrived late replaces nothing that works.
 func TestAnExpiredCredentialIsRefused(t *testing.T) {

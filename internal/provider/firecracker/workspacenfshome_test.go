@@ -233,7 +233,10 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 	}
 
 	// A VMM IN ANOTHER NAMESPACE THAN THE ONE HELD IS SERVED NOTHING: its guest is not the
-	// one this process gave the home.
+	// one this process gave the home. The stale handle is let go, its DHCP with it, so the
+	// next recovery serves the VMM's own.
+	stale := h.p.workspaces.get(theInstance)
+
 	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: "/proc/99/ns/net"}, nil }
 
 	if err := h.p.ServeWorkspaceHome(t.Context(), theInstance, theWorkspaceID, anNFSHome(), other); err == nil ||
@@ -241,7 +244,18 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 		t.Errorf("serving a VMM in another namespace answered %v and served %d", err, other.count())
 	}
 
+	if h.p.workspaces.get(theInstance) != nil || stale.serving() {
+		t.Fatal("a handle proved another namespace than the VMM's is still held, or still serving its DHCP")
+	}
+
+	// THE RECOVERY THAT FOLLOWS SERVES THE VMM'S NAMESPACE, as the kernel names its pid's.
 	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: ns.path}, nil }
+
+	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
+
+	if h.p.workspaces.get(theInstance) == nil {
+		t.Fatal("the recovery after a stale handle was let go served nothing")
+	}
 
 	// ANOTHER HOME THAN ITS GUEST WAS RECORDED TO MOUNT IS NEVER CARRIED TO THAT MOUNT.
 	elsewhere := anNFSHome()

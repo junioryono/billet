@@ -175,6 +175,19 @@ func (e *efsHomes) attach(compute string, req agentauth.HomeRequest, staged bool
 
 		t = &efsTunnel{tunnel: tunnel, accessPoint: h.AccessPoint, uid: h.UID}
 		e.tunnels[compute] = t
+
+		// A RENEWAL'S NEW TUNNEL IS STILL ACCEPTED WHEN THE BACKEND HAS SERVED IT: the node
+		// lets go of one this commit refuses.
+		if staged {
+			expires := h.ExpiresAt
+			commit = func() error {
+				if !e.now().Before(expires) {
+					return errors.New("the home's credential expired before it was given")
+				}
+
+				return nil
+			}
+		}
 	}
 
 	return node.HomeAttachment{

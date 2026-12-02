@@ -131,8 +131,19 @@ func (p *Provider) ServeWorkspaceHome(ctx context.Context, id, workspace string,
 		}
 
 		// ITS VMM RUNS, IN THE NAMESPACE THIS PROCESS HOLDS FOR IT, proved by its pid before
-		// and after the open: a renewal for a guest that is gone is no renewal.
+		// and after the open: a renewal for a guest that is gone is no renewal. A HANDLE
+		// PROVED ANOTHER NAMESPACE THAN THE VMM'S IS LET GO here, under the lease's lock, so
+		// the next recovery serves the VMM's own rather than find the stale one still
+		// answering its DHCP; the home's tunnel is served again there.
 		if err := p.vmmInHeldNamespace(j); err != nil {
+			if errors.Is(err, errOtherNamespace) {
+				if w := p.workspaces.get(j.id); w != nil {
+					w.ready.Store(false)
+				}
+
+				p.workspaces.drop(j.id)
+			}
+
 			return fmt.Errorf("firecracker: %w: %s: %w", errHomeUnanswered, j.id, err)
 		}
 

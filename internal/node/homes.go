@@ -260,7 +260,15 @@ func (r *Runner) renewHome(ctx context.Context, compute, name, workspaceID strin
 
 	if att.Commit != nil {
 		if err := att.Commit(); err != nil {
-			return fmt.Errorf("renew the owner's home: %w", err)
+			err = fmt.Errorf("renew the owner's home: %w", err)
+
+			// A TUNNEL THIS RENEWAL MADE, WHOSE CREDENTIAL WAS REFUSED AT ITS COMMIT, IS LET
+			// GO: the next renewal makes one under a credential that works.
+			if att.Made {
+				err = errors.Join(err, a.Detach(ctx, compute, req))
+			}
+
+			return err
 		}
 	}
 
