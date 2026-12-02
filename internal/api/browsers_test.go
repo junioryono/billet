@@ -20,6 +20,8 @@ import (
 // fakeBrowsers holds sessions by id and records what it was asked; err, when set, is
 // every start's answer.
 type fakeBrowsers struct {
+	liveViews
+
 	mu       sync.Mutex
 	sessions map[string]browser.Session
 	started  []api.BrowserStart

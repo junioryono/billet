@@ -1089,3 +1089,40 @@ func TestAGoldenPastTheShapesLimitsStartsNoSession(t *testing.T) {
 		t.Errorf("a start under a lowered max_vcpu = %v, want ErrNoGolden", err)
 	}
 }
+
+// AN INTERACTIVE SESSION'S IDLE TIMEOUT IS ITS OWN: it defaults to the interactive one,
+// and may name up to its own ceiling, which another session may not.
+func TestAnInteractiveSessionsIdleTimeoutIsItsOwn(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, Interactive: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if s.IdleTimeout != config.DefaultBrowserInteractiveIdleTimeout {
+		t.Errorf("an interactive session idles for %s, want %s", s.IdleTimeout,
+			config.DefaultBrowserInteractiveIdleTimeout)
+	}
+
+	long := config.DefaultBrowserMaxIdleTimeout + time.Minute
+
+	if _, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, Interactive: true,
+		IdleTimeout: long}); err != nil {
+		t.Errorf("an interactive session of %s idle was refused: %v", long, err)
+	}
+
+	if _, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, IdleTimeout: long}); !errors.Is(err,
+		alloc.ErrBrowserRefused) {
+		t.Errorf("a session of %s idle that is not interactive = %v, want refused", long, err)
+	}
+
+	past := config.DefaultBrowserMaxInteractiveIdleTimeout + time.Minute
+
+	if _, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, Interactive: true,
+		IdleTimeout: past}); !errors.Is(err, alloc.ErrBrowserRefused) {
+		t.Errorf("an interactive session of %s idle = %v, want refused", past, err)
+	}
+}
