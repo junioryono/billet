@@ -205,6 +205,12 @@ type Provider struct {
 	// secretsDialer reaches a guest's secrets' receiver for a test; nil is the guest's
 	// own vsock (dialReceiver).
 	secretsDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
+	// checkoutDialer reaches a guest's checkout service for a test; nil is the guest's own
+	// vsock (dialCheckout).
+	checkoutDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
+	// checkoutStopWithin bounds a removal's signal after its freeze was asked
+	// (guestcheckout.StopWithin); a test shortens it.
+	checkoutStopWithin time.Duration
 	// holdBound, proveBound and releaseBound bound waiting for a guest at its hold
 	// (holdTimeout, proveTimeout, releaseTimeout); a test shortens them.
 	holdBound, proveBound, releaseBound time.Duration
@@ -2103,6 +2109,22 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 // deployment's and before anything is stopped: a guard's answer stays true through the
 // teardown it permits, and its error refuses it.
 func (p *Provider) destroyGuarded(ctx context.Context, id string, guard func(jail) error) error {
+	var by func(jail) (time.Time, error)
+	if guard != nil {
+		by = func(j jail) (time.Time, error) { return time.Time{}, guard(j) }
+	}
+
+	return p.destroyGuardedBy(ctx, id, by)
+}
+
+// errSignalTooLate is a VMM not signalled because the deadline its teardown was given
+// passed first: it runs on, untouched, and the teardown is could-not-tell.
+var errSignalTooLate = errors.New("its deadline to be signalled passed, so it was not signalled")
+
+// destroyGuardedBy is destroyGuarded whose guard may answer a deadline for the VMM's
+// signal, the zero time for none: a VMM the teardown has not signalled by then is not
+// signalled at all, and the teardown answers errSignalTooLate.
+func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(jail) (time.Time, error)) error {
 	if id == "" {
 		return errors.New("firecracker: destroy needs a microVM id")
 	}
@@ -2162,10 +2184,15 @@ func (p *Provider) destroyGuarded(ctx context.Context, id string, guard func(jai
 			j.dir(), bounded(owner))
 	}
 
+	var signalBy time.Time
+
 	if guard != nil {
-		if err := guard(j); err != nil {
+		by, err := guard(j)
+		if err != nil {
 			return err
 		}
+
+		signalBy = by
 	}
 
 	// STOPPING COMES FIRST AND NOTHING PROCEEDS WITHOUT IT.
@@ -2177,7 +2204,7 @@ func (p *Provider) destroyGuarded(ctx context.Context, id string, guard func(jai
 	// that nothing can find, nothing can kill, and that List no longer reports, so
 	// its capacity is handed back and sold to another job. That is the exact failure
 	// this backend's inventory exists to prevent, reached through its teardown.
-	if err := p.stopVMM(ctx, j, true); err != nil {
+	if err := p.stopVMM(ctx, j, true, signalBy); err != nil {
 		return err
 	}
 
@@ -2316,7 +2343,7 @@ func (p *Provider) discardWith(ctx context.Context, id string, failures []error)
 //
 // observe is a destroy's: a VMM proved gone without billet's signal is counted as a
 // guest that ended first (noteEndedFirst).
-func (p *Provider) stopVMM(ctx context.Context, j jail, observe bool) error {
+func (p *Provider) stopVMM(ctx context.Context, j jail, observe bool, signalBy time.Time) error {
 	pid, err := p.vmmPID(j)
 	if err != nil {
 		return err
@@ -2374,6 +2401,12 @@ func (p *Provider) stopVMM(ctx context.Context, j jail, observe bool) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("firecracker: stop the microVM %s was canceled before signalling it: %w",
 			j.id, err)
+	}
+
+	// NOT SIGNALLED PAST ITS DEADLINE: a removal's checkout is frozen only so long, and a
+	// kill that lands after its guest let go of the freeze could lose a write (#1039).
+	if !signalBy.IsZero() && !time.Now().Before(signalBy) {
+		return fmt.Errorf("firecracker: stop the microVM %s: %w", j.id, errSignalTooLate)
 	}
 
 	// BEFORE THE SIGNAL, so a destroy retried after this kill finds billet's mark and
@@ -2604,7 +2637,7 @@ func (p *Provider) unwind(
 	// count it (noteEndedFirst).
 	p.markStopping(j)
 
-	if err := p.stopVMM(ctx, j, false); err != nil {
+	if err := p.stopVMM(ctx, j, false, time.Time{}); err != nil {
 		// THE SAME GATE Destroy HAS, and for the same reason: everything below
 		// destroys the evidence needed to ever stop this VMM. A launch that failed
 		// after starting one is exactly the case where that matters.

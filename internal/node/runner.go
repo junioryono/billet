@@ -132,6 +132,9 @@ type Runner struct {
 	// browsers are the browser sessions' starts this process answered (#1022), each by its
 	// compute, so a launch asked again finds the start it answered and answers it again.
 	browsers browserStarts
+	// savedStops are the computes whose VMM this process stopped on a saved checkout
+	// (#1039), so a removal asked again after its answer was lost is answered by that stop.
+	savedStops savedStops
 	// purging is set while a background purge of discarded storage runs, so a
 	// sweep starts at most one.
 	purging atomic.Bool

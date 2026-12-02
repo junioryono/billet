@@ -149,11 +149,13 @@ func TestABegunWorkspaceStartRunsUnderTheLaunchContext(t *testing.T) {
 		nodeapi.CommandWorkspaceSuspend: "launch",
 		nodeapi.CommandWorkspaceDestroy: "poll",
 		nodeapi.CommandWorkspaceFind:    "poll",
+		// A REMOVAL ON A SAVED CHECKOUT is a destroy, and runs where a destroy runs.
+		nodeapi.CommandWorkspaceDestroySaved: "poll",
 	} {
 		compute := &workspaceCompute{}
 		cmd := nodeapi.Command{ID: "c1", Kind: kind, Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
 
-		executePolled(poll, launch, nil, compute, cmd, false, time.Second, nodeapi.VersionWorkspaces)
+		executePolled(poll, launch, nil, compute, cmd, false, time.Second, nodeapi.Version)
 
 		if len(compute.ctxs) != 1 {
 			t.Fatalf("%s reached the runtime %d times, want once", kind, len(compute.ctxs))
@@ -162,6 +164,31 @@ func TestABegunWorkspaceStartRunsUnderTheLaunchContext(t *testing.T) {
 		if got := compute.ctxs[0].Value(contextName{}); got != want {
 			t.Fatalf("%s ran under the %v context, want the %s context", kind, got, want)
 		}
+	}
+}
+
+// A REMOVAL ON A SAVED CHECKOUT IS CARRIED OUT ONLY ON THE WIRE THAT CARRIES IT (#1039):
+// from a pairing below VersionWorkspaceCheckout it is refused by name and never reaches the
+// runtime, and at it, it does.
+func TestARemovalOnASavedCheckoutGoesOnlyOnTheWireThatCarriesIt(t *testing.T) {
+	t.Parallel()
+
+	remove := nodeapi.Command{ID: "r1", Kind: nodeapi.CommandWorkspaceDestroySaved,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
+
+	older := &workspaceCompute{}
+	if res := execute(t.Context(), older, remove, false, nodeapi.VersionWorkspaceCheckout-1); res.OK ||
+		!strings.Contains(res.Error, fmt.Sprintf("needs protocol %d", nodeapi.VersionWorkspaceCheckout)) ||
+		len(older.asked) != 0 {
+		t.Errorf("on wire %d a removal answered %+v after asking the runtime %v",
+			nodeapi.VersionWorkspaceCheckout-1, res, older.asked)
+	}
+
+	current := &workspaceCompute{}
+	if res := execute(t.Context(), current, remove, false, nodeapi.VersionWorkspaceCheckout); !res.OK ||
+		len(current.asked) != 1 {
+		t.Errorf("on wire %d a removal answered %+v after asking the runtime %v",
+			nodeapi.VersionWorkspaceCheckout, res, current.asked)
 	}
 }
 

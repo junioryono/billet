@@ -1,0 +1,165 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// What a workspace's checkout holds (#1039): the report a relay stream reads for the
+// API, and the removal its owner asked without discard, carried out only on the guest's
+// word, with every write to its checkout held, that the checkout is saved.
+
+// savedStops are the computes whose VMM this process stopped on a saved checkout, so a
+// removal asked again after its answer was lost, which finds no VMM, is answered by what
+// it did rather than read as a checkout nobody can ask. Kept in memory only: a node
+// process that never stopped one answers its absence as unread, which refuses the
+// removal and loses nothing.
+type savedStops struct {
+	mu  sync.Mutex
+	ids map[string]struct{}
+}
+
+// maxSavedStops bounds the computes remembered: forgetting one costs a refused removal.
+const maxSavedStops = 1024
+
+func (s *savedStops) add(compute string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.ids == nil || len(s.ids) >= maxSavedStops {
+		s.ids = map[string]struct{}{}
+	}
+
+	s.ids[compute] = struct{}{}
+}
+
+func (s *savedStops) has(compute string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, ok := s.ids[compute]
+
+	return ok
+}
+
+// workspaceDestroySaved stops a running workspace's VMM only once its guest, every write
+// to its checkout held, reports the checkout saved. A checkout that holds work, or cannot
+// be read that way, is answered so and its VMM left running, untouched; anything else
+// this node cannot tell is an error, and the plane asks again.
+func (r *Runner) workspaceDestroySaved(ctx context.Context, cmd nodeapi.WorkspaceCommand,
+	out *nodeapi.WorkspaceResult,
+) error {
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		return err
+	}
+
+	keeper, ok := r.provider.(provider.CheckoutKeeper)
+	if !ok {
+		// NO BACKEND THAT READS A CHECKOUT, NO REMOVAL ON ITS WORD: the removal is refused,
+		// and discard is the way past it.
+		out.CheckoutUnread = true
+
+		return nil
+	}
+
+	_, found, err := r.provider.Find(ctx, name)
+	if err != nil {
+		return fmt.Errorf("find %s: %w", name, err)
+	}
+
+	if !found {
+		// A VMM THIS PROCESS STOPPED ON A SAVED CHECKOUT is that stop, asked again; any other
+		// absence is a checkout nobody can ask now, never one that is saved.
+		if r.savedStops.has(cmd.Compute) {
+			out.Stopped = true
+
+			return nil
+		}
+
+		out.CheckoutUnread = true
+
+		return nil
+	}
+
+	teardown, err := keeper.DestroySaved(ctx, name)
+
+	switch {
+	case errors.Is(err, provider.ErrCheckoutUnsaved):
+		r.log.Info("a removal was refused: its guest reported its checkout holds work that is nowhere else",
+			"compute", cmd.Compute, "workspace", cmd.Workspace)
+
+		out.CheckoutUnsaved = true
+
+		return nil
+	case errors.Is(err, provider.ErrCheckoutUnread):
+		r.log.Info("a removal was refused: what its checkout holds could not be read with its writes held",
+			"compute", cmd.Compute, "workspace", cmd.Workspace, "error", err)
+
+		out.CheckoutUnread = true
+
+		return nil
+	case err != nil:
+		return fmt.Errorf("stop %s on its saved checkout: %w", name, err)
+	}
+
+	out.Stopped = teardown == provider.TeardownStopped
+
+	if out.Stopped {
+		r.savedStops.add(cmd.Compute)
+	}
+
+	return nil
+}
+
+// openWorkspaceCheckout asks a workspace's guest what its checkout holds, only for a
+// compute the ledger charges to this node as a workspace, and answers the stream the
+// guest's answer comes on, which this process never reads.
+func (r *Runner) openWorkspaceCheckout(ctx context.Context, open nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
+	instance, err := instanceOf(open.Compute)
+	if err != nil {
+		return nil, refuse(nodeapi.StreamNotFound, "the open names no compute")
+	}
+
+	computes, err := r.workspaceComputesOrUnknown(ctx)
+	if err != nil {
+		r.log.Warn("could not tell whether a relay stream names a workspace here", "compute", open.Compute,
+			"error", err)
+
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not tell which workspaces it runs")
+	}
+
+	if computes[open.Compute] != workspace.KindWorkspace {
+		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such workspace")
+	}
+
+	keeper, ok := r.provider.(provider.CheckoutKeeper)
+	if !ok {
+		return nil, refuse(nodeapi.StreamUnavailable, "this node's backend cannot read a workspace's checkout")
+	}
+
+	stream, err := keeper.OpenCheckoutReport(ctx, instance)
+	if err == nil {
+		return stream, nil
+	}
+
+	r.log.Info("could not ask a workspace's guest what its checkout holds", "compute", open.Compute, "error", err)
+
+	switch {
+	case errors.Is(err, provider.ErrNoGuestListener):
+		return nil, refuse(nodeapi.StreamNoListener, "nothing in the workspace is serving its checkout")
+	case errors.Is(err, provider.ErrWorkspaceNotRunning):
+		return nil, refuse(nodeapi.StreamNotRunning, "the workspace could not be proved running yet")
+	case errors.Is(err, provider.ErrNotWorkspace):
+		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such workspace")
+	default:
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
+	}
+}
