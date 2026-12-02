@@ -1060,8 +1060,12 @@ func checkCephCluster(ctx context.Context, env cli.Env, cfg *config.CephConfig) 
 
 	reportCachePoolFill(ctx, env, cfg, client)
 
+	// A NODE'S HOMES ARE ITS REACH ALONE (#1157): what provisions them is proved on the
+	// control plane's host, and the guard's admission of the storage mark by the egress
+	// check.
 	if cfg.Homes != nil {
-		return checkCephHomes(ctx, env, cfg)
+		fmt.Fprintf(env.Stdout, "homes    a guest carrying its owner's home reaches %v; the control plane "+
+			"provisions every home\n", cfg.Homes.PublicNetwork)
 	}
 
 	return nil

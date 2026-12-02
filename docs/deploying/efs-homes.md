@@ -1,8 +1,8 @@
 # EFS homes
 
-A workspace's agent keeps its configuration and its conversations in its owner's **credential home**, which outlives every workspace the owner opens ([ADR-017](../reference/decisions/adr-017-workspaces.md)). A deployment keeps every owner's home on one backend, `server.workspaces.homes`: each workspace node's CephFS (`cephfs`), or one EFS file system the control plane provisions (`efs`). This page sets up `efs`.
+A workspace's agent keeps its configuration and its conversations in its owner's **credential home**, which outlives every workspace the owner opens ([ADR-017](../reference/decisions/adr-017-workspaces.md)). A deployment keeps every owner's home on one backend, `server.workspaces.homes`: one CephFS volume the control plane provisions (`cephfs`, [Credential homes](../operating/credential-homes.md)), or one EFS file system the control plane provisions (`efs`). This page sets up `efs`.
 
-**Do not turn on EFS homes in any deployment yet.** Three pieces must land first: the two every homes backend waits on ([#1214](https://github.com/billet-dev/billet/issues/1214), [#1215](https://github.com/billet-dev/billet/issues/1215)), and a real guest proved to mount its home through its node's tunnel ([#1262](https://github.com/billet-dev/billet/issues/1262)), which so far is proved from the host alone.
+**Do not turn on EFS homes in any deployment yet.** One piece must land first: a real guest proved to mount its home through its node's tunnel ([#1262](https://github.com/billet-dev/billet/issues/1262)), which so far is proved from the host alone.
 
 ## What keeps one owner's home from another's
 

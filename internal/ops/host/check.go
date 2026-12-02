@@ -383,10 +383,27 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 
 		reportSealingKeys(ctx, env, cfg, a, skipNetworkProbes)
 
+		// THE KEYS OWED THEIR REVOCATION BEFORE EITHER STORE IS ASKED: a store this host cannot
+		// reach is when the count matters most.
+		reportOwedHomeKeys(ctx, env, a)
+
 		// A HOME CONFINED TO ITS OWNER, OR NO WORKSPACE (#1176): the file system's policy,
 		// encryption, access points, mount targets and the client role's mint, each proved.
 		if err := checkEFSHomes(ctx, env, cfg, a, skipNetworkProbes); err != nil {
 			return report, err
+		}
+
+		// AND ON CEPHFS (#1157): the identity that provisions every home lives here, so its
+		// client, its keyring and the cluster's answers are proved on this host. Not on the
+		// upgrade's quiescent probe, which asks no remote service.
+		switch {
+		case cfg.HomesBackend() != config.HomesCephFS:
+		case skipNetworkProbes:
+			fmt.Fprintln(env.Stdout, "homes    the cephfs homes' cluster is not asked during maintenance")
+		default:
+			if err := checkCephHomes(ctx, env, *cfg.Server.Workspaces.Homes.CephFS); err != nil {
+				return report, err
+			}
 		}
 
 		// NOT ON THE UPGRADE'S QUIESCENT PROBE, whose stopped-service window pays for

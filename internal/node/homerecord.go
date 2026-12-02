@@ -54,6 +54,11 @@ func (h homeRecord) request() agentauth.HomeRequest {
 	return agentauth.HomeRequest{Backend: h.Backend, Owner: agentauth.Owner{Org: h.Org, User: h.User}}
 }
 
+// HomeGivenByControlPlane is where a home whose key the control plane provisioned and
+// revokes is, in a HomeAttacher's Where terms (a cephfs home, #1157): its record holds
+// nothing this node lets go of.
+const HomeGivenByControlPlane = "cephfs, provisioned by the control plane"
+
 // releaseSweepBudget bounds one sweep's release of the homes no compute holds.
 const releaseSweepBudget = time.Minute
 
@@ -618,6 +623,13 @@ func (r *Runner) releaseHome(ctx context.Context, compute string, hint *agentaut
 		r.rememberHeld(rec)
 
 		return fmt.Errorf("detach %s's home: %w", compute, heldForOperator(rec))
+	}
+
+	// A HOME WHOSE KEY THE CONTROL PLANE REVOKES HOLDS NOTHING ON THIS NODE (#1157, #1214):
+	// its guest held the only copy, so its record is let go of with or without the backend
+	// configured now, and a node whose node.ceph.homes was removed never strands it.
+	if rec.Where == HomeGivenByControlPlane {
+		return r.forgetHome(compute)
 	}
 
 	a, err := r.homeAttacher(rec.request())

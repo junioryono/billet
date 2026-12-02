@@ -2149,6 +2149,19 @@ func execute(
 			// record names, and the field is only a hint.
 			res.Error = fmt.Sprintf("command %q carries a home or an agent's start, which needs protocol %d, and "+
 				"this registration negotiated %d", cmd.Kind, nodeapi.VersionHomes, negotiated)
+		case cephHomeOf(cmd.Workspace) && negotiated < nodeapi.VersionPlaneHomes:
+			// A CEPHFS HOME ONLY ON THE WIRE AT WHICH THE CONTROL PLANE PROVISIONS IT (#1157): a
+			// plane below it sends the owner alone, for a node that provisions its own, which
+			// this one does not, so it is refused by its protocol and the operator told why.
+			res.Error = fmt.Sprintf("command %q carries a cephfs home, which the control plane provisions from "+
+				"protocol %d, and this registration negotiated %d; upgrade the control plane", cmd.Kind,
+				nodeapi.VersionPlaneHomes, negotiated)
+
+			// NOTHING WAS ASKED OF THE RUNTIME, and said so: a resume refused here keeps its
+			// generation, and a start goes back to placed rather than read as one that ran.
+			if nodeapi.LaunchesWorkspace(cmd.Kind) {
+				res.Workspace = &nodeapi.WorkspaceResult{NotAttempted: true}
+			}
 		case (cmd.Kind == nodeapi.CommandWorkspaceClone || cmd.Workspace.Clone != nil) &&
 			negotiated < nodeapi.VersionWorkspaceClone:
 			// A CLONE, AND WHAT BECAME OF ONE, ONLY ON THE WIRE THAT CARRIES THEM (#1150): a
@@ -2501,4 +2514,20 @@ func reportMemory(ctx context.Context, c memoryReporter, log *slog.Logger, opts 
 		case <-tick.C:
 		}
 	}
+}
+
+// cephHomeOf reports whether cmd delivers a cephfs home or names one with its key: what
+// only a plane at VersionPlaneHomes sends.
+func cephHomeOf(cmd *nodeapi.WorkspaceCommand) bool {
+	if cmd.Home != nil && cmd.Home.Ceph != nil {
+		return true
+	}
+
+	for _, d := range cmd.Deliveries {
+		if d.Kind == nodeapi.DeliveryHome && d.Home != nil && (d.Home.Backend == config.HomesCephFS || d.Home.Ceph != nil) {
+			return true
+		}
+	}
+
+	return false
 }

@@ -34,6 +34,10 @@ type HomeRequest struct {
 	// release names the owner alone, so Validate never asks for it, and the EFS attacher
 	// refuses a start without it.
 	EFS *EFSHome
+	// Ceph is a cephfs home's subvolume and the key the control plane authorized for the
+	// compute (#1157), at a start. A release names the owner alone, and the cephfs
+	// attacher refuses a start without it.
+	Ceph *Home
 }
 
 // Validate refuses a request that names no backend or no owner.

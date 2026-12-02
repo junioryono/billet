@@ -1,11 +1,13 @@
 package nodeapi
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/netip"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -487,6 +489,28 @@ type HomeDelivery struct {
 	Owner HomeOwner `json:"owner"`
 	// EFS is an EFS home's, required for config.HomesEFS and refused otherwise.
 	EFS *EFSHomeDelivery `json:"efs,omitempty"`
+	// Ceph is a cephfs home's subvolume and the key its compute mounts it with, which the
+	// control plane provisioned (VersionPlaneHomes, #1157): required for config.HomesCephFS
+	// at a start and refused on anything a destroy or a removal names.
+	Ceph *CephHomeDelivery `json:"ceph,omitempty"`
+}
+
+// CephHomeDelivery is what a guest needs to mount its owner's CephFS home (#513, #1157):
+// the cluster by its fsid and msgr2 monitors, the volume, the subvolume's path, and the
+// cephx entity and key the control plane authorized for this one compute and proved
+// confined to that subvolume. The node hands it to the guest's root receiver and keeps
+// no copy; nothing the node holds can make or revoke another.
+type CephHomeDelivery struct {
+	FSID string `json:"fsid"`
+	// Monitors are the cluster's msgr2 monitor addresses, IPv4 address and port, which the
+	// node holds to its own node.ceph.homes.public_network.
+	Monitors []string `json:"monitors"`
+	FS       string   `json:"fs"`
+	Path     string   `json:"path"`
+	Entity   string   `json:"entity"`
+	// Key is the entity's cephx secret, a Credential held by pointer, so it renders
+	// redacted everywhere but on the wire.
+	Key *Credential `json:"key"`
 }
 
 // HomeOwner is a home's owner by GitHub's numeric ids.
@@ -546,14 +570,23 @@ func (h HomeDelivery) Check() error {
 
 	switch h.Backend {
 	case config.HomesCephFS:
-		if h.EFS != nil {
+		switch {
+		case h.EFS != nil:
 			return errors.New("a cephfs home carries an EFS home's fields")
+		case h.Ceph == nil:
+			// A HOME WITH NO KEY IS ONE ONLY A NODE THAT PROVISIONS COULD ATTACH, which none
+			// does from VersionPlaneHomes (#1157).
+			return fmt.Errorf("a cephfs home carries no subvolume or key, which the control plane provisions from "+
+				"protocol %d; upgrade the control plane", VersionPlaneHomes)
 		}
 
-		return nil
+		return h.Ceph.check()
 	case config.HomesEFS:
-		if h.EFS == nil {
+		switch {
+		case h.EFS == nil:
 			return errors.New("an EFS home carries no access point or credential")
+		case h.Ceph != nil:
+			return errors.New("an EFS home carries a cephfs home's fields")
 		}
 
 		return h.EFS.check()
@@ -597,6 +630,59 @@ func (e EFSHomeDelivery) check() error {
 	return nil
 }
 
+var (
+	// homeFSIDRe is a cluster's fsid as `ceph fsid` prints it.
+	homeFSIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	// homeCephTokenRe is a volume or an entity that is one token of the kernel client's
+	// mount source, as the guest's document holds it (agentauth.Home.Validate).
+	homeCephTokenRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+)
+
+// The bounds a cephfs home is held to, as the guest's document holds them: a cluster's
+// odd handful of monitors, and a cephx secret, which decodes to 28 bytes.
+const (
+	maxHomeMonitors = 16
+	cephxKeyBytes   = 28
+)
+
+func (c CephHomeDelivery) check() error {
+	switch {
+	case !homeFSIDRe.MatchString(c.FSID):
+		return errors.New("a cephfs home's fsid is not a cluster's")
+	case len(c.Monitors) == 0 || len(c.Monitors) > maxHomeMonitors:
+		return fmt.Errorf("a cephfs home names %d monitors, and it needs 1 to %d", len(c.Monitors), maxHomeMonitors)
+	case !homeCephTokenRe.MatchString(c.FS):
+		return errors.New("a cephfs home's volume is not one token of a mount source")
+	case !homeCephTokenRe.MatchString(c.Entity):
+		return errors.New("a cephfs home's entity is not one token of a mount source")
+	case !strings.HasPrefix(c.Path, "/volumes/") || path.Clean(c.Path) != c.Path ||
+		strings.ContainsAny(c.Path, "\x00,\n") || len(c.Path) > 4096:
+		return errors.New("a cephfs home's path is not a subvolume's")
+	case c.Key == nil:
+		return errors.New("a cephfs home carries no key")
+	}
+
+	for _, m := range c.Monitors {
+		addr, err := netip.ParseAddrPort(m)
+		if err != nil || !addr.Addr().Is4() || addr.Port() == 0 {
+			return errors.New("a cephfs home's monitor is not an IPv4 address and port")
+		}
+	}
+
+	raw, err := base64.StdEncoding.Strict().DecodeString(c.Key.Reveal())
+	if err != nil || len(raw) != cephxKeyBytes {
+		return errors.New("a cephfs home's key is not a cephx secret")
+	}
+
+	return nil
+}
+
+// LogValue renders a cephfs home by its cluster, volume, path and entity, never its key.
+func (c CephHomeDelivery) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("fsid", c.FSID), slog.String("fs", c.FS), slog.String("path", c.Path),
+		slog.String("entity", c.Entity))
+}
+
 // accessPointARNNames reports whether arn is the access point id's, in region.
 func accessPointARNNames(arn, id, region string) bool {
 	m := homeAccessPointARNRe.FindStringSubmatch(arn)
@@ -609,6 +695,12 @@ func accessPointARNNames(arn, id, region string) bool {
 func (h HomeDelivery) CheckNamed() error {
 	if h.Owner.Org <= 0 || h.Owner.User <= 0 {
 		return errors.New("a home's owner is not a GitHub organisation and user by positive ids")
+	}
+
+	// A DESTROY'S HOME NAMES NO KEY, whatever its backend: a cephfs home's key is the
+	// control plane's to revoke, and never travels where nothing would mount it.
+	if h.Ceph != nil {
+		return errors.New("a home a destroy names carries a cephfs home's subvolume or key")
 	}
 
 	switch h.Backend {
@@ -646,6 +738,10 @@ func (h HomeDelivery) LogValue() slog.Value {
 	if h.EFS != nil {
 		attrs = append(attrs, slog.String("access_point", h.EFS.AccessPoint),
 			slog.Time("expires_at", h.EFS.ExpiresAt))
+	}
+
+	if h.Ceph != nil {
+		attrs = append(attrs, slog.String("entity", h.Ceph.Entity))
 	}
 
 	return slog.GroupValue(attrs...)

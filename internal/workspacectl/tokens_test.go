@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
@@ -447,6 +448,34 @@ func TestEveryValueIsScrubbedWhole(t *testing.T) {
 		if got := redactAll(text, []string{"aaaaBBBB", "BBBBcccc"}); got != want {
 			t.Errorf("%q scrubbed to %q, want %q", text, got, want)
 		}
+	}
+}
+
+// A NODE'S WORDS ARE SCRUBBED OF A CEPHFS HOME'S KEY (#1157): a node that echoed the key it
+// was handed would otherwise put one that still works into the log and the ledger.
+func TestANodesWordsAreScrubbedOfACephFSKey(t *testing.T) {
+	t.Parallel()
+
+	const key = "AQBzZWNyZXR0aRAAMDEyMzQ1Njc4OWFiY2RlZg=="
+
+	deliveries := nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryHome, Home: &nodeapi.HomeDelivery{
+		Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7},
+		Ceph: &nodeapi.CephHomeDelivery{Key: nodeapi.NewCredential(key)}}}}
+
+	if got := scrubbed("the mount refused "+key+" twice: "+key, deliveries); strings.Contains(got, key) ||
+		got != "the mount refused [redacted] twice: [redacted]" {
+		t.Errorf("a node's words scrubbed to %q", got)
+	}
+
+	// A VALUE ANOTHER DELIVERY CARRIES INSIDE THE KEY, before it: redacted one delivery at a
+	// time, the secret would break the key up and leave its tail in the text.
+	secret := key[4:20]
+	overlapping := append(nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryWorkspaceSecrets,
+		Secrets: &nodeapi.SecretSet{Epoch: 1, Sequence: 1, Entries: []nodeapi.SecretEntry{
+			{Target: "env", Name: "PART", Value: nodeapi.NewSecretBytes([]byte(secret))}}}}}, deliveries...)
+
+	if got := scrubbed("the mount refused "+key, overlapping); got != "the mount refused [redacted]" {
+		t.Errorf("a node's words naming a key that holds a secret scrubbed to %q", got)
 	}
 }
 
