@@ -615,6 +615,11 @@ func TestAWithdrawalEndedPartwayIsAskedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if res, err := resourcesOf(h.p.jailFor(theInstance)); err != nil || !res.CloneRequested || res.CloneAsked {
+		t.Fatalf("after a withdrawal ended partway the jail records requested %t, asked %t (%v), want requested and "+
+			"not asked", res.CloneRequested, res.CloneAsked, err)
+	}
+
 	h.p.cloneDialer = func(context.Context, string) (io.ReadWriteCloser, error) {
 		t.Error("a request withdrawn partway was asked of its guest")
 

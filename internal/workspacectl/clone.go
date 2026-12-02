@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/junioryono/billet/internal/guestclone"
@@ -104,25 +105,40 @@ func (c *Controller) clones(ctx context.Context) error {
 
 	start := c.cloneNext % len(pending)
 
+	// THE COMPUTE THE LAST PASS'S BUDGET CUT SHORT GOES FIRST, found by its id, since the
+	// pending set may have changed around it; one cut short again while first is moved past,
+	// so no host slow to answer holds every pass's remainder.
+	retried := c.cloneFirst
+	c.cloneFirst = ""
+
+	if at := slices.IndexFunc(pending, func(ws workspace.Workspace) bool {
+		return retried != "" && ws.CurrentCompute == retried
+	}); at >= 0 {
+		start = at
+	}
+
 	var errs []error
 
 	for i := range pending {
+		ws := pending[(start+i)%len(pending)]
+
 		if budget.Err() != nil {
-			c.cloneNext = start + i
+			c.cloneNext, c.cloneFirst = start+i, ws.CurrentCompute
 
 			return errors.Join(errs...)
 		}
 
 		// AN ERROR THE BUDGET'S END CAUSED is the step's own lateness, never a failure.
-		ws := pending[(start+i)%len(pending)]
 		if err := c.clone(budget, ws); err != nil && ctx.Err() == nil && budget.Err() == nil {
 			errs = append(errs, fmt.Errorf("workspace %s's clone: %w", ws.ID, err))
 		}
 
-		// AN ASK THE BUDGET CUT SHORT GOES FIRST NEXT PASS, so the same compute is never the
-		// one left the budget's remainder pass after pass.
 		if budget.Err() != nil {
-			c.cloneNext = start + i
+			if i == 0 && ws.CurrentCompute == retried {
+				c.cloneNext = start + 1
+			} else {
+				c.cloneNext, c.cloneFirst = start+i, ws.CurrentCompute
+			}
 
 			return errors.Join(errs...)
 		}

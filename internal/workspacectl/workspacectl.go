@@ -163,6 +163,9 @@ type Controller struct {
 	// cloneUnanswered is how many asks in a row of each compute's host went unanswered,
 	// which spaces its next ask out (cloneInterval).
 	cloneUnanswered map[string]int
+	// cloneFirst is the compute whose ask the last pass's budget cut short, asked first the
+	// next pass unless it was first then too.
+	cloneFirst string
 }
 
 // Option configures a Controller.
