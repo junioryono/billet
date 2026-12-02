@@ -32,6 +32,12 @@ func nodeProvider(ctx context.Context, cfg *config.Config, deployment string) (p
 		if err := holdJailRoot(cfg.Node.StateDir, cfg.Node.Firecracker.ChrootBase, deployment); err != nil {
 			return nil, err
 		}
+
+		// AND THE NAME THEY RUN AS, which the ledger charges them to (#1081).
+		if err := holdJailName(cfg.Node.StateDir, cfg.Node.Firecracker.ChrootBase, deployment,
+			cfg.Node.Name); err != nil {
+			return nil, err
+		}
 	}
 
 	if cfg.Node.Provider != config.ProviderFirecracker || cfg.Node.Firecracker == nil ||
