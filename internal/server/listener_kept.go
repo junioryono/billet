@@ -59,9 +59,13 @@ func (l *Listener) keptSet() alloc.KeptSet {
 	return alloc.KeptSet{Target: l.githubTarget, ScaleSetID: l.scaleSetID}
 }
 
-// refreshKept reads again what covers the tier's kept assignments, publishes the debt
-// and arms the wake for it, after a retirement changed the runners that cover it.
-func (l *Listener) refreshKept(ctx context.Context, desired int) {
+// refreshKept reads again what covers the tier's kept assignments and publishes the
+// debt, after the runners that cover it changed. After a retirement (retired) it also
+// arms the wake, and wakes the loop at once for an assignment the retirement left
+// uncovered that is already urgent, which no timer would (Codex review, 2026-12-02);
+// after a purchase that failed it does neither, or a failure that persists would wake
+// the loop into it again at once.
+func (l *Listener) refreshKept(ctx context.Context, desired int, retired bool) {
 	cover := keptCover{desired: desired}
 
 	if read, err := l.alloc.KeptCover(ctx, l.tier); err == nil {
@@ -69,7 +73,16 @@ func (l *Listener) refreshKept(ctx context.Context, desired int) {
 	}
 
 	l.publishKept(cover)
+
+	if !retired {
+		return
+	}
+
 	l.armKeptWake(cover, l.clock())
+
+	if _, urgent := l.urgentKept(cover); urgent {
+		l.wakeLoop()
+	}
 }
 
 // loadKept reads the tier's kept assignments once, which is how a restart or a promoted
@@ -213,20 +226,25 @@ func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 
 	for i := range msg.Completed {
 		job := &msg.Completed[i]
-		// A CANCELLATION OF A JOB A START IN THE SAME MESSAGE NAMES had a runner take it,
-		// and is no missed pickup (Codex review, 2026-12-02).
 		if job.RunnerName != "" || job.RunnerID != 0 || job.RunID < 0 ||
-			!strings.EqualFold(job.Result, resultCanceled) ||
-			slices.ContainsFunc(msg.Started, func(s dispatch.Job) bool { return s.JobID == job.JobID }) {
+			!strings.EqualFold(job.Result, resultCanceled) {
 			continue
 		}
 
-		// THE ROW THIS CANCELLATION NAMES, not one a start in the same message ended, and
-		// each once.
+		// THE ROW THIS CANCELLATION NAMES, each once.
 		at := slices.IndexFunc(l.kept.rows, func(r alloc.KeptAssignment) bool {
 			return !counted[r.JobID] && endsKept(alloc.KeptEnd{JobID: job.JobID, RunID: job.RunID}, r)
 		})
 		if at < 0 {
+			continue
+		}
+
+		// AND NOT ONE A START IN THE SAME MESSAGE NAMES: a runner took it, and its pickup
+		// was not missed; a start of another run names another row (Codex review,
+		// 2026-12-02).
+		if slices.ContainsFunc(msg.Started, func(s dispatch.Job) bool {
+			return s.RunID >= 0 && endsKept(alloc.KeptEnd{JobID: s.JobID, RunID: s.RunID}, l.kept.rows[at])
+		}) {
 			continue
 		}
 

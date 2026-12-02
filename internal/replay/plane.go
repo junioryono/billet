@@ -642,7 +642,7 @@ func (p *plane) mint(w http.ResponseWriter, r *http.Request, s *scaleSet) {
 	// waits idle for the next. Without a deadline, the launch's own, as before.
 	switch {
 	case p.deadline > 0:
-		rn.job = p.takeOldestLocked(s, p.lead)
+		rn.job = p.takeOldestLocked(s, rn.minted.Add(p.lead))
 		if rn.job == 0 {
 			s.idle = append(s.idle, rn)
 		}
@@ -659,9 +659,9 @@ func (p *plane) mint(w http.ResponseWriter, r *http.Request, s *scaleSet) {
 	// after the mint, the same time its deadline is judged by and an idle runner's job
 	// starts at (Codex review, 2026-12-02).
 	if rn.job != 0 {
-		started := p.clock.Now().Add(p.boot)
+		started := rn.minted.Add(p.boot)
 		if p.deadline > 0 {
-			started = p.clock.Now().Add(p.lead)
+			started = rn.minted.Add(p.lead)
 		}
 
 		p.startLocked(rn, started)
@@ -678,12 +678,12 @@ func (p *plane) mint(w http.ResponseWriter, r *http.Request, s *scaleSet) {
 	fakeactions.WriteJSON(p.t, w, resp)
 }
 
-// takeOldestLocked takes the oldest assignment waiting on the set that a runner can
-// still be given before its deadline if GitHub pairs it lead from now: the acknowledged
-// ones, then the one being served, then those of messages not yet served. A job's third
-// assignment has no deadline (U4). It returns none when nothing can be.
-func (p *plane) takeOldestLocked(s *scaleSet, lead time.Duration) int64 {
-	pickup := p.clock.Now().Add(lead)
+// takeOldestLocked takes the oldest assignment waiting on the set that a runner picking
+// it up at pickup can still be given before its deadline: the acknowledged ones, then
+// the one being served, then those of messages not yet served. A job's third
+// assignment has no deadline (U4). It returns none when nothing can be. The caller
+// starts the job at that same pickup.
+func (p *plane) takeOldestLocked(s *scaleSet, pickup time.Time) int64 {
 	// BEFORE ITS DEADLINE, NOT AT IT: GitHub cancels what no runner took by then.
 	eligible := func(id int64) bool {
 		return !p.taken[id] &&
@@ -741,7 +741,7 @@ func (p *plane) giveIdleLocked(s *scaleSet) {
 
 		started := ready.Add(p.pairing)
 
-		id := p.takeOldestLocked(s, started.Sub(p.clock.Now()))
+		id := p.takeOldestLocked(s, started)
 		if id == 0 {
 			return
 		}

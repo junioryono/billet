@@ -618,6 +618,38 @@ func TestTheLoopWakesWhenAKeptAssignmentTurnsUrgent(t *testing.T) {
 	})
 }
 
+// A RETIREMENT THAT LEAVES AN ALREADY URGENT ASSIGNMENT UNCOVERED WAKES THE LOOP AT
+// ONCE, which no timer would, since its two minutes are past (Codex review, 2026-12-02);
+// a failed purchase's refresh does not, or a failure that persists would wake the loop
+// into it again at once.
+func TestARetirementThatUncoversAnUrgentAssignmentWakesTheLoop(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		st := stageKept(t, 4, true)
+		defer st.small.stopKeptWake()
+
+		time.Sleep(KeptAssignmentUrgency + time.Minute)
+		synctest.Wait()
+
+		for len(st.small.loopWake) > 0 {
+			<-st.small.loopWake
+		}
+
+		st.small.refreshKept(t.Context(), 2, false)
+
+		if len(st.small.loopWake) != 0 {
+			t.Fatal("a failed purchase's refresh woke the loop")
+		}
+
+		st.small.refreshKept(t.Context(), 2, true)
+
+		if len(st.small.loopWake) != 1 {
+			t.Fatal("a retirement that left an urgent assignment uncovered did not wake the loop")
+		}
+	})
+}
+
 // A KEPT ASSIGNMENT IS IN THE LEDGER BEFORE ITS MESSAGE IS ACKNOWLEDGED, and a message
 // whose assignments cannot be kept is not acknowledged at all: acknowledged first, a
 // crash between the two would leave a debt GitHub never repeats and billet never knew

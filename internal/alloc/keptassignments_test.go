@@ -200,7 +200,7 @@ func TestATargetsSpellingsKeyOneScaleSet(t *testing.T) {
 		t.Fatalf("KeepAssignments: %v", err)
 	}
 
-	if got, err := a.KeptAssignments(t.Context(), KeptSet{Target: "acme/widgets", ScaleSetID: 7}); err != nil ||
+	if got, err := a.KeptAssignments(t.Context(), KeptSet{Target: "ACME/widgets", ScaleSetID: 7}); err != nil ||
 		len(got) != 2 {
 		t.Fatalf("read under another spelling: %+v, %v; want both rows", got, err)
 	}

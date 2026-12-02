@@ -115,7 +115,13 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 			if err != nil {
 				l.endBatchBuying()
 
-				return errors.Join(err, l.launchPool(ctx, batch))
+				err = errors.Join(err, l.launchPool(ctx, batch))
+
+				// WHAT THIS PASS BOUGHT BEFORE IT FAILED covers what it covers (Codex
+				// review, 2026-12-02).
+				l.refreshKept(ctx, desired, false)
+
+				return err
 			}
 			if lease == nil {
 				break
@@ -138,6 +144,8 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 			break
 		}
 		if err := l.launchPool(ctx, batch); err != nil {
+			l.refreshKept(ctx, desired, false)
+
 			return err
 		}
 
@@ -238,11 +246,13 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 		// AND WHAT COVERS ITS KEPT ASSIGNMENTS: a retired runner covered one, which may
 		// now be uncovered, owed and due to turn urgent (Codex review, 2026-12-02).
 		if invalidated {
-			l.refreshKept(ctx, desired)
+			l.refreshKept(ctx, desired, true)
 		}
 
 		return nil
 	}
+	retiredSurplus := false
+
 	for i := range runners {
 		if surplus == 0 {
 			break
@@ -259,6 +269,13 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 		runners[i].Status = alloc.PoolRunnerRetiring
 		l.retirePoolMember(ctx, runners[i])
 		surplus--
+		retiredSurplus = true
+	}
+
+	// A SURPLUS RUNNER RETIRED covered a kept assignment as idle, and may have been all
+	// that did (Codex review, 2026-12-02).
+	if retiredSurplus {
+		l.refreshKept(ctx, desired, true)
 	}
 
 	return nil
