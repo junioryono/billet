@@ -1324,6 +1324,9 @@ func (s *Server) Watch(ctx context.Context) {
 	// AN APPLICATION'S KEYS' OWN, beside the tokens' and gated on applications
 	// alone, so an edge that mints no tokens still ends what a revoked key runs.
 	keys := newHeldPhase(reconciled)
+	// THE LIVE VIEWS' TOKENS' OWN, beside the keys', so a revoked token ends the view it
+	// opened whether or not its key stands.
+	views := newHeldPhase(reconciled)
 
 	for {
 		select {
@@ -1360,6 +1363,11 @@ func (s *Server) Watch(ctx context.Context) {
 		if s.applicationsOn() {
 			tick, endTick := context.WithTimeout(ctx, watchPhaseBudget)
 			s.tick(tick, s.keySource(), &keys, now)
+			endTick()
+		}
+		if s.opts.Views != nil {
+			tick, endTick := context.WithTimeout(ctx, watchPhaseBudget)
+			s.tick(tick, s.viewSource(), &views, now)
 			endTick()
 		}
 

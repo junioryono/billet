@@ -21,6 +21,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/workspace"
@@ -164,6 +165,19 @@ type Controller struct {
 	homeRenewSpent time.Duration
 	startHomes     map[string]startHomeMade
 	startHomeRetry map[string]startRetry
+	// cloneAsked is when each running compute's host was last asked what became of its
+	// workspace's clone (clone.go), so a host is asked at most once each findEvery. Only
+	// the pass reads or writes it.
+	cloneAsked map[string]time.Time
+	// cloneNext is where the next pass begins asking, so a pass that ran out of time
+	// leaves none to wait behind the same ones again.
+	cloneNext int
+	// cloneUnanswered is how many asks in a row of each compute's host went unanswered,
+	// which spaces its next ask out (cloneInterval).
+	cloneUnanswered map[string]int
+	// cloneFirst is the compute whose ask the last pass's budget cut short, asked first the
+	// next pass unless it was first then too.
+	cloneFirst string
 }
 
 // Option configures a Controller.
@@ -225,6 +239,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		homesState:     map[string]*computeHome{},
 		startHomes:     map[string]startHomeMade{},
 		startHomeRetry: map[string]startRetry{},
+		cloneAsked:     map[string]time.Time{}, cloneUnanswered: map[string]int{},
 	}
 
 	for _, opt := range opts {
@@ -254,6 +269,10 @@ type CreateRequest struct {
 	// Network is the egress list and preview ports the workspace asks for, which the
 	// configured server.workspaces.network must cover; nil is the configured one.
 	Network *workspace.Network
+
+	// Ref is the ref the workspace's checkout is cloned at (#1150): a branch, a tag or a
+	// whole commit, empty for the repository's default branch.
+	Ref string
 }
 
 // configuredNetwork is server.workspaces.network as a workspace's: the most any
@@ -343,6 +362,11 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
 	}
 
+	// THE GUEST'S GRAMMAR, the one rule a ref is held to here, on the wire and in the guest.
+	if err := guestclone.CheckRef(req.Ref); err != nil {
+		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
 	network, err := c.resolveNetwork(req.Network)
 	if err != nil {
 		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
@@ -377,7 +401,7 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 	ws, _, err := c.alloc.CreateWorkspace(ctx, alloc.CreateRequest{
 		Owner: req.Owner, Organisation: req.Organisation, OwnerID: proved.User, OrganisationID: proved.Organisation,
 		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
-		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner, Network: network,
+		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner, Network: network, Ref: req.Ref,
 	})
 
 	return ws, err
@@ -645,7 +669,7 @@ func (c *Controller) Pass(ctx context.Context) error {
 	// compute proved gone or stopped by it.
 	errs := []error{
 		c.renewTokens(ctx), c.renewHomes(ctx), c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx),
-		c.computes(ctx), c.renewTokens(ctx), c.renewHomes(ctx), c.views(ctx), c.idle(ctx),
+		c.computes(ctx), c.renewTokens(ctx), c.renewHomes(ctx), c.clones(ctx), c.views(ctx), c.idle(ctx),
 	}
 
 	// THE SWEEP RUNS ON ITS OWN INTERVAL WHETHER OR NOT EVERY STORE ANSWERED, so a

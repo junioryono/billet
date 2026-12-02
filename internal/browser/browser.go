@@ -9,7 +9,10 @@
 // imports nothing of billet's.
 package browser
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // State is where a session is in its life. It runs one way: a session is never
 // suspended or resumed. The vocabulary is closed in Go, for the reason migration 35
@@ -139,6 +142,13 @@ type Session struct {
 	EndedAt       time.Time
 	Detail        string
 }
+
+// SaveLostDetail begins the detail of a persisting session released without its save, which
+// ends its persisting (#1023).
+const SaveLostDetail = "released without its save: "
+
+// SaveLost reports whether the session was released without the save it was to make.
+func (s *Session) SaveLost() bool { return strings.HasPrefix(s.Detail, SaveLostDetail) }
 
 // Open reports whether the session still counts: not yet ended, which it is only once
 // its compute is proved gone.

@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
@@ -458,5 +460,156 @@ func TestAStopIsAnsweredOnlyOnceItsCleanupIsFinished(t *testing.T) {
 
 	if len(cp.finished) != 2 {
 		t.Fatalf("the cleanup was asked %d times, want twice: once failing, once finishing", len(cp.finished))
+	}
+}
+
+// A REMOVAL ON A SAVED CHECKOUT LETS GO OF THE COMPUTE'S HOME BEFORE IT SAYS STOPPED, as a
+// destroy does, since the plane releases the compute on that answer and sends nothing after
+// it (#513); one whose home cannot be let go of is not stopped, and the removal asked again
+// finishes the stop it made and lets go of the home then.
+func TestARemovalOnASavedCheckoutLetsGoOfItsHome(t *testing.T) {
+	t.Parallel()
+
+	fake, compute := aWorkspaceVMM()
+	cp := &checkoutProvider{fakeProvider: fake}
+	a, host := newAllocatorWithHost(t)
+	ledger := workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}
+
+	homes := &recordingHomes{failDetach: map[string]bool{compute: true}}
+	records := filepath.Join(t.TempDir(), "homes")
+	homes.records = records
+
+	r := New(ledger, host, &fakeJIT{setID: 7}, cp, nil,
+		WithHomes(map[string]HomeAttacher{config.HomesCephFS: homes}, records))
+
+	req := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	if err := r.recordHome(compute, req, "cephfs homes/billet"); err != nil {
+		t.Fatal(err)
+	}
+
+	if res := removeSaved(t, r, compute); res.OK || res.Workspace.Stopped {
+		t.Fatalf("a removal whose home could not be let go of answered %+v (%s)", res.Workspace, res.Error)
+	}
+
+	// THE HOME WAS ASKED, AND ITS RECORD KEPT, by the first removal itself.
+	homes.mu.Lock()
+	attempts := homes.attempts
+	homes.failDetach = nil
+	homes.mu.Unlock()
+
+	if attempts != 1 {
+		t.Errorf("the first removal asked the home %d times, want once", attempts)
+	}
+
+	if _, found, err := r.readHomeRecord(compute); err != nil || !found {
+		t.Fatalf("a home not let go of lost its record (%v)", err)
+	}
+
+	if res := removeSaved(t, r, compute); !res.OK || !res.Workspace.Stopped {
+		t.Fatalf("the removal asked again answered %+v (%s)", res.Workspace, res.Error)
+	}
+
+	if _, detached := homes.seen(); !slices.Equal(detached, []string{compute + "/cephfs"}) {
+		t.Errorf("the removal let go of %v, want the compute's home", detached)
+	}
+
+	if _, found, err := r.readHomeRecord(compute); err != nil || found {
+		t.Errorf("the home's record outlived the removal (%v)", err)
+	}
+}
+
+// A REMOVAL ASKED OF A PROCESS THAT DID NOT STOP ITS VMM, which is gone, lets go of its
+// home on that absence before it answers the checkout unread: the process that stopped it
+// and failed its revoke may have ended.
+func TestARemovalFindingItsVMMGoneLetsGoOfItsHome(t *testing.T) {
+	t.Parallel()
+
+	fake, compute := aWorkspaceVMM()
+	cp := &checkoutProvider{fakeProvider: fake}
+	a, host := newAllocatorWithHost(t)
+	ledger := workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}
+
+	homes := &recordingHomes{failDetach: map[string]bool{compute: true}}
+	records := filepath.Join(t.TempDir(), "homes")
+	homes.records = records
+
+	attach := WithHomes(map[string]HomeAttacher{config.HomesCephFS: homes}, records)
+	r := New(ledger, host, &fakeJIT{setID: 7}, cp, nil, attach)
+
+	req := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+	if err := r.recordHome(compute, req, "cephfs homes/billet"); err != nil {
+		t.Fatal(err)
+	}
+
+	if res := removeSaved(t, r, compute); res.OK || res.Workspace.Stopped {
+		t.Fatalf("a removal whose home could not be let go of answered %+v (%s)", res.Workspace, res.Error)
+	}
+
+	homes.mu.Lock()
+	homes.failDetach = nil
+	homes.mu.Unlock()
+
+	next := New(ledger, host, &fakeJIT{setID: 7}, cp, nil, attach)
+
+	res := removeSaved(t, next, compute)
+	if !res.OK || res.Workspace.Stopped || !res.Workspace.CheckoutUnread {
+		t.Fatalf("a removal of a VMM gone, asked of another process, answered %+v (%s)", res.Workspace, res.Error)
+	}
+
+	if _, detached := homes.seen(); !slices.Equal(detached, []string{compute + "/cephfs"}) {
+		t.Errorf("the removal let go of %v, want the compute's home", detached)
+	}
+
+	if _, found, err := next.readHomeRecord(compute); err != nil || found {
+		t.Errorf("the home's record outlived the removal (%v)", err)
+	}
+}
+
+// A REMOVAL WHOSE RECORD OF ITS HOME WAS LOST LETS GO OF THE HOME IT NAMES, as a destroy
+// does, whether it stops its VMM or finds it gone: the plane releases the compute on
+// either answer and asks nothing after it (#513).
+func TestARemovalLetsGoOfTheHomeItNamesWhenItsRecordIsLost(t *testing.T) {
+	t.Parallel()
+
+	for name, gone := range map[string]bool{"stopped": false, "found gone": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			fake, compute := aWorkspaceVMM()
+			if gone {
+				delete(fake.live, provider.InstanceName(compute))
+			}
+
+			cp := &checkoutProvider{fakeProvider: fake}
+			a, host := newAllocatorWithHost(t)
+			ledger := workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}
+
+			homes := &recordingHomes{}
+			records := filepath.Join(t.TempDir(), "homes")
+			homes.records = records
+
+			r := New(ledger, host, &fakeJIT{setID: 7}, cp, nil,
+				WithHomes(map[string]HomeAttacher{config.HomesCephFS: homes}, records))
+
+			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroySaved,
+				nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderDocker, Home: &nodeapi.HomeDelivery{
+					Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7},
+				}}, false)
+			if !res.OK || res.Workspace.Stopped == gone || res.Workspace.CheckoutUnread != gone {
+				t.Fatalf("the removal answered %+v (%s)", res.Workspace, res.Error)
+			}
+
+			if _, detached := homes.seen(); !slices.Equal(detached, []string{compute + "/cephfs"}) {
+				t.Errorf("the removal let go of %v, want the home it names", detached)
+			}
+
+			homes.mu.Lock()
+			owners := slices.Clone(homes.owners)
+			homes.mu.Unlock()
+
+			if !slices.Equal(owners, []agentauth.Owner{{Org: 42, User: 7}}) {
+				t.Errorf("the home let go of was %v's, want the named owner's", owners)
+			}
+		})
 	}
 }

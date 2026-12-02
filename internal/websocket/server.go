@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -175,6 +176,40 @@ func (c *Conn) ReadMessage(ctx context.Context) ([]byte, error) {
 // WriteMessage writes p as one binary message.
 func (c *Conn) WriteMessage(ctx context.Context, p []byte) error {
 	return c.conn.Write(ctx, ws.MessageBinary, p)
+}
+
+// WriteMessageFrom writes one binary message of head and then n bytes read from r,
+// copied through a bounded buffer rather than held whole: a message as large as its
+// sender may make costs a copy's buffer, not its size. ctx bounds the whole message,
+// what is read for it included, and may, asked last, says whether it may still be
+// finished: an answer other than nil leaves it unfinished, and is returned.
+func (c *Conn) WriteMessageFrom(ctx context.Context, head []byte, n int64, r io.Reader, may func() error) error {
+	w, err := c.conn.Writer(ctx, ws.MessageBinary)
+	if err != nil {
+		return err
+	}
+
+	if _, err := w.Write(head); err != nil {
+		return err
+	}
+
+	// A SHORT READ LEAVES THE MESSAGE UNFINISHED, never finished short: the caller closes
+	// the connection, and the peer never reads a message whose own length promised more.
+	if _, err := io.CopyN(w, r, n); err != nil {
+		return err
+	}
+
+	// A MESSAGE PAST ITS BOUND, OR ONE ITS CALLER MAY NO LONGER SEND, IS NEVER FINISHED
+	// either, though every byte of it came.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := may(); err != nil {
+		return err
+	}
+
+	return w.Close()
 }
 
 // Close ends the stream with code and reason, which are billet's words, never a

@@ -125,10 +125,10 @@ UPDATE browser_context_versions
  WHERE session_id = @session_id AND state = 'saving';
 
 -- name: SupersedeBrowserContextVersion :execrows
--- A READY version a newer one replaced.
+-- A READY version of a context a newer one replaced: its own context's, or nothing.
 UPDATE browser_context_versions
    SET state = 'superseded', settled_at = @settled_at
- WHERE id = @id AND state = 'ready';
+ WHERE id = @id AND context_id = @context_id AND state = 'ready';
 
 -- name: ListBrowserContextBlobsToRemove :many
 -- The versions kept in a store whose objects nothing needs: a superseded version no open session started

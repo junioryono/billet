@@ -19,6 +19,9 @@ type ErrorBody struct {
 	// Quota names the quota that refused a request answered 429 quota_exceeded:
 	// contexts, concurrent_sessions or sessions_per_minute. Absent otherwise.
 	Quota string `json:"quota,omitempty"`
+	// ContextID names the context that has the external id a request answered 409
+	// context_exists asked for. Absent otherwise.
+	ContextID string `json:"context_id,omitempty"`
 }
 
 // The codes a refusal carries.

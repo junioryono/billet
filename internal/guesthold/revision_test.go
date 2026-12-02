@@ -14,9 +14,17 @@ import (
 func TestAProofAnswersItsBarriersRevision(t *testing.T) {
 	t.Parallel()
 
-	if BarrierRevision < SecretsRevision {
-		t.Fatalf("this billet's barrier is revision %d, below the receiver's %d, which it starts", BarrierRevision,
-			SecretsRevision)
+	if BarrierRevision < SecretsRevision || BarrierRevision < CloneRevision {
+		t.Fatalf("this billet's barrier is revision %d, below the receiver's %d or the clone's %d, which its "+
+			"guest runs", BarrierRevision, SecretsRevision, CloneRevision)
+	}
+
+	// THE CLONE'S REVISION IS ITS OWN: a revision-2 guest receives secrets and clones
+	// nothing, so its workspaces say their golden predates the clone.
+	if ClonesCheckout(SecretsRevision) || !ClonesCheckout(CloneRevision) || ClonesCheckout(MinBarrierRevision) {
+		t.Fatalf("ClonesCheckout(%d, %d, %d) = %t, %t, %t; want false, true, false", SecretsRevision, CloneRevision,
+			MinBarrierRevision, ClonesCheckout(SecretsRevision), ClonesCheckout(CloneRevision),
+			ClonesCheckout(MinBarrierRevision))
 	}
 
 	for revision, receives := range map[int]bool{MinBarrierRevision: false, SecretsRevision: true,
@@ -45,6 +53,41 @@ func TestAProofAnswersItsBarriersRevision(t *testing.T) {
 
 		if ReceivesSecrets(got) != receives {
 			t.Errorf("a guest of revision %d receives secrets: %t, want %t", revision, ReceivesSecrets(got), receives)
+		}
+	}
+}
+
+// A HOME IS MOUNTED ONLY BY A GUEST WHOSE BARRIER SAYS ITS RECEIVER DOES (#513): a golden
+// captured by a billet before then has a receiver that refuses a home it does not know,
+// and its node refuses the start rather than wait on it.
+func TestOnlyAGuestOfTheHomesRevisionMountsAHome(t *testing.T) {
+	t.Parallel()
+
+	if BarrierRevision < HomesRevision {
+		t.Fatalf("this billet's barrier is revision %d, below the homes' %d, which its receiver mounts",
+			BarrierRevision, HomesRevision)
+	}
+
+	// THE NUMBERS THEMSELVES, which goldens already captured carry in their proofs: a guest
+	// of revision 4 mounts a home and one of 3 does not, whatever the constants become.
+	if ReceivesHome(3) || !ReceivesHome(4) {
+		t.Errorf("revision 3 mounts a home: %t, revision 4: %t; want false and true", ReceivesHome(3), ReceivesHome(4))
+	}
+
+	if !ClonesCheckout(3) || !ClonesCheckout(4) {
+		t.Errorf("revision 3 clones: %t, revision 4: %t; want both", ClonesCheckout(3), ClonesCheckout(4))
+	}
+
+	// A GUEST THAT CLONES AND MOUNTS NO HOME (#1150's revision) is handed no key.
+	if HomesRevision <= CloneRevision {
+		t.Fatalf("the homes' revision %d is not past the clone's %d, whose guests mount no home", HomesRevision,
+			CloneRevision)
+	}
+
+	for revision, mounts := range map[int]bool{MinBarrierRevision: false, SecretsRevision: false,
+		CloneRevision: false, HomesRevision: true, HomesRevision + 1: true} {
+		if ReceivesHome(revision) != mounts {
+			t.Errorf("a guest of revision %d mounts a home: %t, want %t", revision, ReceivesHome(revision), mounts)
 		}
 	}
 }

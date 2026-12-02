@@ -110,6 +110,8 @@ images:
 | `firefox` | Launchpad, for the mozillateam PPA and the key `add-apt-repository` fetches (`ppa.launchpadcontent.net`, `api.launchpad.net`); `api.github.com` and `github.com` for geckodriver |
 | `google-chrome` | `dl.google.com`, `googlechromelabs.github.io` (the Chrome for Testing list), the ChromeDriver download that list names, and `www.googleapis.com` (Chromium) |
 | `microsoft-edge` | `packages.microsoft.com`, `msedgedriver.microsoft.com` |
+| `claude-code` | `downloads.claude.ai`, which billet's own installer downloads the pinned binary from |
+| `codex` | `github.com` and the `githubusercontent.com` host its release download redirects to |
 
 ## Notices in the image
 

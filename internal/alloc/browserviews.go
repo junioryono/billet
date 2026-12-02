@@ -28,6 +28,11 @@ var ErrTooManyBrowserLiveViews = errors.New("alloc: the browser session holds as
 // revoked ones among them until an hour after their revocation.
 var ErrBrowserLiveViewsHeld = errors.New("alloc: the browser session holds as many live view tokens as it may keep")
 
+// ErrBrowserLiveViewOfContext is a live view of a session of a context minted by a key
+// that does not carry browser:contexts: the view shows, and takes input into, the
+// context's sign-in.
+var ErrBrowserLiveViewOfContext = errors.New("alloc: a live view of a context's session needs browser:contexts")
+
 // liveViewsKept is how long a revoked token is kept, so the edge's watch reads its
 // revocation, before a mint for its session forgets it.
 const liveViewsKept = time.Hour
@@ -40,6 +45,9 @@ type NewBrowserLiveView struct {
 	Mode                            browser.ViewMode
 	Hash                            string
 	TTL                             time.Duration
+	// Contexts says the key carries browser:contexts, which a view of a session of a
+	// context needs.
+	Contexts bool
 }
 
 // MintBrowserLiveView records a live view's token for a session of the application,
@@ -86,6 +94,8 @@ func (a *Allocator) MintBrowserLiveView(ctx context.Context, n NewBrowserLiveVie
 			return err
 		case s.ApplicationID != n.ApplicationID:
 			return ErrBrowserSessionNotFound
+		case s.ContextID != "" && !n.Contexts:
+			return ErrBrowserLiveViewOfContext
 		case s.State.Terminal() || s.State == browser.StateReleasing || s.Request != browser.RequestNone:
 			return ErrBrowserSessionEnding
 		case s.State != browser.StateStarting && s.State != browser.StateRunning:
@@ -304,6 +314,95 @@ func (a *Allocator) BrowserLiveViewsRevokedSince(ctx context.Context, since time
 		out = make([]EndedBrowserLiveView, 0, len(rows))
 		for _, r := range rows {
 			out = append(out, EndedBrowserLiveView{ID: r.ViewID, RevokedAt: endedStamp(r.RevokedAt)})
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// BrowserLiveViewsByID reads the tokens of ids in one statement, as the edge's
+// reconciliation of the views open does; an id that names none is absent from the
+// answer, and one that is not a token's id names none.
+func (a *Allocator) BrowserLiveViewsByID(ctx context.Context, ids []string) ([]browser.LiveView, error) {
+	// ONE ID IS THE ONE-ROW READ, the primary key's own lookup: a row read alone never
+	// depends on the batched statement, which the watch's fallback reads one at a time.
+	if len(ids) == 1 {
+		v, err := a.BrowserLiveView(ctx, ids[0])
+
+		switch {
+		case errors.Is(err, ErrBrowserLiveViewNotFound):
+			return nil, nil
+		case err != nil:
+			return nil, err
+		}
+
+		return []browser.LiveView{v}, nil
+	}
+
+	packed, err := packEdgeIDs(ids)
+	if err != nil || packed == "" {
+		return nil, err
+	}
+
+	var out []browser.LiveView
+
+	err = a.db.View(ctx, func(q querier) error {
+		rows, err := state.ReadQueries(q).ReadBrowserLiveViewsByID(ctx, packed)
+		if err != nil {
+			return fmt.Errorf("alloc: read %d live views: %w", len(ids), err)
+		}
+
+		out = make([]browser.LiveView, 0, len(rows))
+		for i := range rows {
+			r := &rows[i]
+			out = append(out, liveViewFrom(r.ViewID, r.SessionID, r.ApplicationID, r.KeyID, r.Mode, r.CreatedAt,
+				r.ExpiresAt, r.RevokedAt, r.RevokedBy))
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// BrowserViewAdmission is a live view's token, the session it is for and the key that
+// minted it, as one read of the ledger sees them together.
+type BrowserViewAdmission struct {
+	View    browser.LiveView
+	Session browser.Session
+	Key     ApplicationKey
+}
+
+// BrowserViewAdmission reads token id, its session and its key in one statement:
+// ErrBrowserLiveViewNotFound when any of the three is gone.
+func (a *Allocator) BrowserViewAdmission(ctx context.Context, id string) (BrowserViewAdmission, error) {
+	if !edgeSessionID.MatchString(id) {
+		return BrowserViewAdmission{}, ErrBrowserLiveViewNotFound
+	}
+
+	var out BrowserViewAdmission
+
+	err := a.db.View(ctx, func(q querier) error {
+		r, err := state.ReadQueries(q).ReadBrowserViewAdmission(ctx, id)
+
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrBrowserLiveViewNotFound
+		case err != nil:
+			return fmt.Errorf("alloc: read live view %s's admission: %w", id, err)
+		}
+
+		out = BrowserViewAdmission{
+			View: liveViewFrom(r.ViewID, r.SessionID, r.ApplicationID, r.KeyID, r.Mode, r.CreatedAt, r.ExpiresAt,
+				r.RevokedAt, r.RevokedBy),
+			Session: browser.Session{ID: r.SessionID, ApplicationID: r.SessionApplicationID,
+				State: browser.State(r.SessionState), ComputeID: r.SessionComputeID,
+				Request: browser.Request(r.SessionRequest)},
+			Key: ApplicationKey{ID: r.KeyID, ApplicationID: r.KeyApplicationID, CreatedAt: parseStamp(r.KeyCreatedAt),
+				ExpiresAt: expiryStamp(r.KeyExpiresAt), RevokedAt: endedStamp(r.KeyRevokedAt),
+				ApplicationRemovedAt: endedStamp(r.ApplicationRemovedAt)},
 		}
 
 		return nil

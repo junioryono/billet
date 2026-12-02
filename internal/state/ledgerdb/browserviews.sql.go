@@ -230,6 +230,129 @@ func (q *Queries) ReadBrowserLiveViewByHash(ctx context.Context, tokenHash strin
 	return i, err
 }
 
+const readBrowserLiveViewsByID = `-- name: ReadBrowserLiveViewsByID :many
+WITH RECURSIVE ids (id, rest) AS (
+    SELECT SUBSTR(CAST($1 AS TEXT), 1, 32), SUBSTR(CAST($1 AS TEXT), 33)
+    UNION ALL
+    SELECT SUBSTR(rest, 1, 32), SUBSTR(rest, 33) FROM ids WHERE rest != ''
+)
+SELECT view_id, session_id, application_id, key_id, mode, created_at, expires_at, revoked_at, revoked_by
+  FROM browser_live_views
+ WHERE view_id IN (SELECT id FROM ids)
+`
+
+type ReadBrowserLiveViewsByIDRow struct {
+	ViewID        string
+	SessionID     string
+	ApplicationID string
+	KeyID         string
+	Mode          string
+	CreatedAt     string
+	ExpiresAt     string
+	RevokedAt     string
+	RevokedBy     string
+}
+
+// The tokens of a batch of public ids, as ReadBrowserLiveView reads one, in one
+// statement: the edge's reconciliation of the views open. The ids are packed end to end
+// as ReadApplicationKeysByID's are; an id that names no token answers no row.
+func (q *Queries) ReadBrowserLiveViewsByID(ctx context.Context, packed string) ([]ReadBrowserLiveViewsByIDRow, error) {
+	rows, err := q.db.QueryContext(ctx, readBrowserLiveViewsByID, packed)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ReadBrowserLiveViewsByIDRow
+	for rows.Next() {
+		var i ReadBrowserLiveViewsByIDRow
+		if err := rows.Scan(
+			&i.ViewID,
+			&i.SessionID,
+			&i.ApplicationID,
+			&i.KeyID,
+			&i.Mode,
+			&i.CreatedAt,
+			&i.ExpiresAt,
+			&i.RevokedAt,
+			&i.RevokedBy,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const readBrowserViewAdmission = `-- name: ReadBrowserViewAdmission :one
+SELECT v.view_id, v.session_id, v.application_id, v.key_id, v.mode, v.created_at, v.expires_at, v.revoked_at,
+       v.revoked_by, s.application_id AS session_application_id, s.state AS session_state,
+       s.compute_id AS session_compute_id, s.request AS session_request,
+       k.application_id AS key_application_id, k.created_at AS key_created_at, k.expires_at AS key_expires_at,
+       k.revoked_at AS key_revoked_at, a.removed_at AS application_removed_at
+  FROM browser_live_views v
+  JOIN browser_sessions s ON s.id = v.session_id
+  JOIN application_keys k ON k.key_id = v.key_id
+  JOIN applications a ON a.application_id = k.application_id
+ WHERE v.view_id = $1
+`
+
+type ReadBrowserViewAdmissionRow struct {
+	ViewID               string
+	SessionID            string
+	ApplicationID        string
+	KeyID                string
+	Mode                 string
+	CreatedAt            string
+	ExpiresAt            string
+	RevokedAt            string
+	RevokedBy            string
+	SessionApplicationID string
+	SessionState         string
+	SessionComputeID     string
+	SessionRequest       string
+	KeyApplicationID     string
+	KeyCreatedAt         string
+	KeyExpiresAt         string
+	KeyRevokedAt         string
+	ApplicationRemovedAt string
+}
+
+// A live view's token, its session and the key that minted it, read in one statement
+// as the view's last check before its handover: a release, a revocation or a removal
+// committed at any point is seen whole or not at all. sql.ErrNoRows is a token, a session
+// or a key no longer there.
+func (q *Queries) ReadBrowserViewAdmission(ctx context.Context, viewID string) (ReadBrowserViewAdmissionRow, error) {
+	row := q.db.QueryRowContext(ctx, readBrowserViewAdmission, viewID)
+	var i ReadBrowserViewAdmissionRow
+	err := row.Scan(
+		&i.ViewID,
+		&i.SessionID,
+		&i.ApplicationID,
+		&i.KeyID,
+		&i.Mode,
+		&i.CreatedAt,
+		&i.ExpiresAt,
+		&i.RevokedAt,
+		&i.RevokedBy,
+		&i.SessionApplicationID,
+		&i.SessionState,
+		&i.SessionComputeID,
+		&i.SessionRequest,
+		&i.KeyApplicationID,
+		&i.KeyCreatedAt,
+		&i.KeyExpiresAt,
+		&i.KeyRevokedAt,
+		&i.ApplicationRemovedAt,
+	)
+	return i, err
+}
+
 const revokeBrowserLiveView = `-- name: RevokeBrowserLiveView :execrows
 UPDATE browser_live_views
    SET revoked_at = CAST($1 AS TEXT), revoked_by = CAST($2 AS TEXT)

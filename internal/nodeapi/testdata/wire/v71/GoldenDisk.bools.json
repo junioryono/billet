@@ -1,0 +1,9 @@
+{
+  "GoldenDisk.shared": {
+    "builder": "GoldenDisk.builder",
+    "deployment": "GoldenDisk.deployment",
+    "snapshot": "GoldenDisk.snapshot",
+    "scope": "GoldenDisk.scope",
+    "shared": true
+  }
+}

@@ -113,6 +113,7 @@ type (
 		Repository string `json:"repository" jsonschema:"the repository, owner/name"`
 		Name       string `json:"name" jsonschema:"a lowercase DNS label naming the workspace"`
 		Golden     string `json:"golden,omitempty" jsonschema:"the golden to start from; empty is the newest of the repository"`
+		Ref        string `json:"ref,omitempty" jsonschema:"the branch, tag or whole commit the checkout is cloned at; empty is the repository's default branch"`
 	}
 	forkArgs struct {
 		ID     string `json:"id" jsonschema:"the id of the running workspace to fork"`
@@ -140,13 +141,14 @@ func tools(ops *api.WorkspaceOps) []tool {
 				return ops.Get(ctx, g, in.ID)
 			}),
 		add(sdk.Tool{Name: "create_workspace", Description: "Create a workspace of a repository you may write " +
-			"to, from its newest golden or the one named. The control plane starts it; get_workspace says when " +
-			"it runs.",
+			"to, from its newest golden or the one named, its checkout a clone of the repository at the ref named " +
+			"or its default branch. The control plane starts it; get_workspace says when it runs and what became " +
+			"of its clone.",
 			Annotations: &sdk.ToolAnnotations{Title: "Create a workspace", DestructiveHint: boolPtr(false),
 				OpenWorldHint: boolPtr(false)}},
 			func(ctx context.Context, g *webauth.Grant, in createArgs) (api.WorkspaceResponse, *api.Refusal) {
 				return ops.Create(ctx, g, api.CreateWorkspaceRequest{Repository: in.Repository, Name: in.Name,
-					Golden: in.Golden})
+					Golden: in.Golden, Ref: in.Ref})
 			}),
 		add(sdk.Tool{Name: "fork_workspace", Description: "Fork one of your running workspaces: a new workspace " +
 			"with a copy of its checkout, on a branch of its own.",

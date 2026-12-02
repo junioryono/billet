@@ -50,8 +50,36 @@ type Stream struct {
 // upgrade answers its response, whose body the caller reads and closes.
 func Dial(ctx context.Context, url, subprotocol string, header http.Header, client *http.Client,
 ) (*Stream, *http.Response, error) {
+	return dial(ctx, url, []string{subprotocol}, subprotocol, header, client, false)
+}
+
+// DialOffering is Dial offering every subprotocol in offered and requiring the server
+// to take subprotocol, one of them: a browser session's live view offers its token so
+// (#1022), and is answered with its own subprotocol alone. A redirect is never followed,
+// since the offer would go with it, and a refused handshake's error names nothing it
+// offered.
+func DialOffering(ctx context.Context, url string, offered []string, subprotocol string, header http.Header,
+	client *http.Client,
+) (*Stream, *http.Response, error) {
+	held := &http.Client{}
+	if client != nil {
+		copied := *client
+		held = &copied
+	}
+
+	held.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	return dial(ctx, url, offered, subprotocol, header, held, true)
+}
+
+func dial(ctx context.Context, url string, offered []string, subprotocol string, header http.Header,
+	client *http.Client, quiet bool,
+) (*Stream, *http.Response, error) {
 	conn, resp, err := ws.Dial(ctx, url, &ws.DialOptions{HTTPClient: client, HTTPHeader: header,
-		Subprotocols: []string{subprotocol}})
+		Subprotocols: offered})
+	if err != nil && quiet {
+		return nil, resp, errors.New("websocket: the handshake was refused")
+	}
 	if err != nil {
 		return nil, resp, err
 	}

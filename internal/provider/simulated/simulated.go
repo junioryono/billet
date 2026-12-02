@@ -35,6 +35,7 @@ import (
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -110,6 +111,9 @@ type Host struct {
 	// installed is every repository token a guest was handed, oldest first, so what a
 	// start carried can be read after a renewal replaced it (#1001).
 	installed []InstalledToken
+	// clones is what a clone of a repository at a ref becomes (ScriptClone), keyed
+	// "owner/name@ref" lower-cased in its repository.
+	clones map[string]guestclone.Outcome
 }
 
 // InstalledToken is one repository token a workspace's guest was handed, and whether its
@@ -125,7 +129,7 @@ func NewHost() *Host {
 	return &Host{
 		instances: make(map[string]*record), goldens: make(map[string]*goldenRecord),
 		volumes: make(map[string]*volumeRecord), generations: make(map[string]*generationRecord),
-		views: make(map[string]map[string]string),
+		views: make(map[string]map[string]string), clones: make(map[string]guestclone.Outcome),
 	}
 }
 

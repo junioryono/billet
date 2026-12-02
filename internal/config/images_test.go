@@ -8,7 +8,7 @@ import (
 
 func TestImagesAcceptTakesTheKnownComponents(t *testing.T) {
 	cfg, err := Parse("billet.yaml", []byte(validConfig+
-		"images:\n  accept: [microsoft-edge, android-sdk, google-chrome, codeql, firefox]\n"))
+		"images:\n  accept: [microsoft-edge, android-sdk, codex, google-chrome, codeql, claude-code, firefox]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestImagesAcceptRefusesAnUnknownOrRepeatedComponent(t *testing.T) {
 		accept, want string
 	}{
 		"a misspelling": {`[google-crome]`, `"google-crome" is not a component billet installs; ` +
-			`the components are android-sdk, codeql, firefox, google-chrome, microsoft-edge`},
+			`the components are android-sdk, claude-code, codeql, codex, firefox, google-chrome, microsoft-edge`},
 		"another case": {`[Google-Chrome]`, `"Google-Chrome" is not a component billet installs`},
 		"a repeat":     {`[codeql, firefox, codeql]`, `"codeql" is named twice`},
 	} {

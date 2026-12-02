@@ -15,6 +15,7 @@ import (
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guestsecrets"
 )
 
@@ -47,18 +48,64 @@ type WorkspaceSpec struct {
 	// Deliveries are what the guest's delivery stage receives (#976): handed to it only
 	// once its fork is proved unique and released, never in what a restore installs.
 	Deliveries WorkspaceDeliveries
+	// Name is the workspace's name, which its agent's Remote Control session is titled
+	// (#1151); empty names none, and the guest starts no agent.
+	Name string
+	// AgentConversation is the conversation its agent starts on, a UUID billet chose, or
+	// empty to let the agent choose; AgentResume resumes it rather than begins it (#1037).
+	AgentConversation string
+	AgentResume       bool
+	// Clone asks the guest to clone the workspace's repository into its checkout once it
+	// is mounted (#1150): a create's alone, nil for a fork, a resume or a launch asked of a
+	// workspace started before its clone was asked for. No credential: the guest's git
+	// asks its credential helper for the repository's token.
+	Clone *CheckoutClone
+}
+
+// CheckoutClone is a create's clone: the ref its owner asked for, empty for the
+// repository's default branch (guestclone.CheckRef's grammar). The repository is the
+// workspace's own, as the host recorded it.
+type CheckoutClone struct {
+	Ref string
+}
+
+// CloneOutcome is what became of a workspace's clone, as its guest says: the guest's
+// word, which decides nothing.
+type CloneOutcome struct {
+	guestclone.Outcome
+	// GoldenPredates is a guest whose golden was built before guests cloned: it never
+	// clones, so its workspace says so rather than wait on it.
+	GoldenPredates bool
+	// NotAsked is a VMM this host never asked to clone: a workspace started before its
+	// clone was asked for, or a fork.
+	NotAsked bool
+}
+
+// CloneReporter is a WorkspaceHost that says what became of a running workspace's clone
+// (#1150), and touches nothing. It refuses an instance that is not the named
+// workspace's, proved unique and released. Any error is could-not-tell, which the
+// control plane reads as a clone still pending.
+//
+// AN OPTIONAL CAPABILITY THAT CARRIES NO SAFETY INVARIANT: a backend without it answers
+// nothing, and its workspaces' clones stay pending.
+type CloneReporter interface {
+	CloneOutcome(ctx context.Context, instance, workspace string) (CloneOutcome, error)
 }
 
 // WorkspaceDeliveries is what a workspace's guest is handed at its delivery stage: a
-// repository token (#1001) and its secrets (#1008). Each is a credential, so the guest
-// is given it only after its fork is recorded proved unique and released (#938); what
-// the guest may read before then names the token's kind alone (KindsDocument).
+// repository token (#1001), its secrets (#1008) and its owner's home (#513). Each is a
+// credential, so the guest is given it only after its fork is recorded proved unique and
+// released (#938); what the guest may read before then names the token's kind alone
+// (KindsDocument), and says a home comes (HomeMetadataKey).
 type WorkspaceDeliveries struct {
 	RepositoryToken *agentauth.RepositoryToken
 	// Secrets is the workspace's whole set of secrets, pushed to the guest's receiver
 	// over vsock (guestsecrets), never written to its metadata: nil delivers none, and
 	// an empty set removes what the guest held.
 	Secrets *guestsecrets.Set
+	// Home is the owner's home, pushed to the same receiver, which mounts it before the
+	// guest is told its checkout; nil starts the workspace with none.
+	Home *agentauth.GuestHome
 }
 
 // The delivery stage's kinds, as the guest's agent reads them.
@@ -113,6 +160,12 @@ func (d WorkspaceDeliveries) Withheld() WorkspaceDeliveries {
 
 	d.Secrets = nil
 
+	// A HOME'S KIND IS KEPT, ITS KEY NOT: the restore's metadata says one comes, and the
+	// key reaches the guest only by its receiver.
+	if d.Home != nil {
+		d.Home = &agentauth.GuestHome{Kind: d.Home.Kind}
+	}
+
 	return d
 }
 
@@ -120,6 +173,10 @@ func (d WorkspaceDeliveries) redacted() string {
 	secrets := ""
 	if d.Secrets != nil {
 		secrets = ",secrets:" + strconv.Itoa(len(d.Secrets.Entries))
+	}
+
+	if d.Home != nil {
+		secrets += ",home:" + d.Home.Kind
 	}
 
 	return "provider.WorkspaceDeliveries{kinds:" + strings.Join(d.Kinds(), ",") + secrets + "}"

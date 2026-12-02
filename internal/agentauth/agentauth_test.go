@@ -55,6 +55,7 @@ func TestEveryRenderingHidesTheSecret(t *testing.T) {
 	values := map[string]any{
 		"Secret":            Secret(apiKey),
 		"Home":              aHome(),
+		"GuestHome":         func() GuestHome { h := aHome(); return GuestHome{Kind: HomeKindCephFS, Ceph: &h} }(),
 		"api-key":           ModelCredential{Kind: KindAPIKey, APIKey: Secret(apiKey)},
 		"bedrock":           aBedrock(),
 		"BedrockCredential": aBedrock().Bedrock,
@@ -122,41 +123,25 @@ func TestADocumentCarriesTheSecretAndReadsBack(t *testing.T) {
 
 	home := aHome()
 
-	doc, err := home.Document()
+	raw, err := GuestHome{Kind: HomeKindCephFS, Ceph: &home}.Document()
 	if err != nil {
 		t.Fatalf("Document: %v", err)
 	}
 
-	if !strings.Contains(doc, cephKey) {
-		t.Fatalf("the document does not carry the key, so a guest could not mount: %s", doc)
+	if !strings.Contains(string(raw), cephKey) || !strings.Contains(string(raw), `"kind":"cephfs"`) {
+		t.Fatalf("the document does not carry its kind and the key, so a guest could not mount: %s", raw)
 	}
 
-	back, err := ParseHome(doc)
+	back, err := ParseGuestHome(raw)
 	if err != nil {
-		t.Fatalf("ParseHome: %v", err)
+		t.Fatalf("ParseGuestHome: %v", err)
 	}
 
-	if back.Key.Reveal() != cephKey || back.Path != home.Path || back.FSID != home.FSID ||
-		len(back.Monitors) != 2 || back.Monitors[1] != home.Monitors[1] || back.Entity != home.Entity {
+	got := back.Ceph
+	if back.Kind != HomeKindCephFS || got == nil || got.Key.Reveal() != cephKey || got.Path != home.Path ||
+		got.FSID != home.FSID || len(got.Monitors) != 2 || got.Monitors[1] != home.Monitors[1] ||
+		got.Entity != home.Entity || got.FS != home.FS {
 		t.Errorf("the home did not survive: %#v", back)
-	}
-
-	for _, cred := range []ModelCredential{{Kind: KindAPIKey, APIKey: Secret(apiKey)}, aBedrock()} {
-		doc, err := cred.Document()
-		if err != nil {
-			t.Fatalf("Document: %v", err)
-		}
-
-		back, err := ParseModelCredential(doc)
-		if err != nil {
-			t.Fatalf("ParseModelCredential: %v", err)
-		}
-
-		if back.Kind != cred.Kind || back.APIKey.Reveal() != cred.APIKey.Reveal() ||
-			back.Bedrock.Credentials != cred.Bedrock.Credentials || !back.Bedrock.Expiration.Equal(cred.Bedrock.Expiration) ||
-			back.Bedrock.Region != cred.Bedrock.Region {
-			t.Errorf("%s did not survive: %s", cred.Kind, doc)
-		}
 	}
 }
 
@@ -164,27 +149,34 @@ func TestADocumentCarriesTheSecretAndReadsBack(t *testing.T) {
 func TestAHomeDocumentBilletDidNotWriteIsRefused(t *testing.T) {
 	t.Parallel()
 
-	good, err := aHome().Document()
+	home := aHome()
+
+	raw, err := GuestHome{Kind: HomeKindCephFS, Ceph: &home}.Document()
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	good := string(raw)
+
 	for name, doc := range map[string]string{
 		"an unknown field":  strings.Replace(good, `"fs":`, `"extra":1,"fs":`, 1),
+		"an unknown kind":   strings.Replace(good, `"kind":"cephfs"`, `"kind":"nfs"`, 1),
+		"no kind":           strings.Replace(good, `"kind":"cephfs",`, ``, 1),
+		"no subvolume":      `{"kind":"cephfs"}`,
 		"a second document": good + good,
 		"a stray close":     good + "}",
 		"a stray bracket":   good + "] trailing",
 		"trailing text":     good + " x",
-		"the root":          strings.Replace(good, aHome().Path, "/", 1),
-		"a climb":           strings.Replace(good, aHome().Path, "/volumes/billet/../../etc", 1),
-		"outside volumes":   strings.Replace(good, aHome().Path, "/etc/ceph", 1),
+		"the root":          strings.Replace(good, home.Path, "/", 1),
+		"a climb":           strings.Replace(good, home.Path, "/volumes/billet/../../etc", 1),
+		"outside volumes":   strings.Replace(good, home.Path, "/etc/ceph", 1),
 		"a short key":       strings.Replace(good, cephKey, "AQC44AxriskDMBAAnzoEW5Htmi1EyFHM", 1),
 		"no monitors":       strings.Replace(good, `"monitors":["10.20.0.5:3300","10.20.0.6:3300"]`, `"monitors":[]`, 1),
 		"an ipv6 monitor":   strings.Replace(good, "10.20.0.5:3300", "[fd00::1]:3300", 1),
 		"a port of zero":    strings.Replace(good, "10.20.0.5:3300", "10.20.0.5:0", 1),
-		"an entity with @":  strings.Replace(good, aHome().Entity, "evil@x", 1),
+		"an entity with @":  strings.Replace(good, home.Entity, "evil@x", 1),
 		"an fs with =":      strings.Replace(good, `"fs":"homes"`, `"fs":"homes=x"`, 1),
-		"a bad fsid":        strings.Replace(good, aHome().FSID, "not-a-uuid", 1),
+		"a bad fsid":        strings.Replace(good, home.FSID, "not-a-uuid", 1),
 		// A VALID DOCUMENT PADDED PAST THE BOUND, so only the bound refuses it.
 		"too large": good + strings.Repeat(" ", maxDocument),
 	} {
@@ -192,7 +184,7 @@ func TestAHomeDocumentBilletDidNotWriteIsRefused(t *testing.T) {
 			t.Fatalf("%s: the case changed nothing", name)
 		}
 
-		_, err := ParseHome(doc)
+		_, err := ParseGuestHome([]byte(doc))
 		if err == nil {
 			t.Errorf("%s: accepted", name)
 
@@ -205,54 +197,37 @@ func TestAHomeDocumentBilletDidNotWriteIsRefused(t *testing.T) {
 	}
 }
 
-func TestAModelCredentialBilletDidNotWriteIsRefused(t *testing.T) {
-	t.Parallel()
-
-	bedrock, err := aBedrock().Document()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for name, doc := range map[string]string{
-		"no kind":                   `{"api_key":"x"}`,
-		"an unknown kind":           `{"kind":"oauth","api_key":"x"}`,
-		"an empty key":              `{"kind":"api-key","api_key":""}`,
-		"a key with a space":        `{"kind":"api-key","api_key":"a b"}`,
-		"a key carrying aws fields": `{"kind":"api-key","api_key":"x","access_key_id":"ASIAEXAMPLEEXAMPLE12"}`,
-		"bedrock with an api key":   strings.Replace(bedrock, `"kind":"bedrock"`, `"kind":"bedrock","api_key":"x"`, 1),
-		"bedrock without a token":   strings.Replace(bedrock, `"session_token":"`+awsToken+`",`, "", 1),
-		"bedrock without an expiry": strings.Replace(bedrock, `,"expiration":"2026-11-30T04:00:00Z"`, "", 1),
-		"bedrock with a bad region": strings.Replace(bedrock, "us-west-2", "uswest2", 1),
-		"bedrock with a bad key id": strings.Replace(bedrock, "ASIAEXAMPLEEXAMPLE12", "asia", 1),
-		"an unknown field":          strings.Replace(bedrock, `"kind":`, `"x":1,"kind":`, 1),
-	} {
-		_, err := ParseModelCredential(doc)
-		if err == nil {
-			t.Errorf("%s: accepted", name)
-
-			continue
-		}
-
-		if strings.Contains(err.Error(), awsSecret) || strings.Contains(err.Error(), awsToken) {
-			t.Errorf("%s: the refusal quotes the document: %v", name, err)
-		}
-	}
-}
-
-// A HOME OR A CREDENTIAL THAT IS NOT VALID NEVER BECOMES A DOCUMENT, so nothing
-// malformed reaches a guest.
+// A HOME THAT IS NOT VALID NEVER BECOMES A DOCUMENT, so nothing malformed reaches a
+// guest; and a request names a backend and an owner.
 func TestDocumentRefusesWhatIsNotValid(t *testing.T) {
 	t.Parallel()
 
 	h := aHome()
 	h.Path = "/"
 
-	if _, err := h.Document(); err == nil {
-		t.Error("a home at the volume's root became a document")
+	for name, g := range map[string]GuestHome{
+		"a home at the volume's root": {Kind: HomeKindCephFS, Ceph: &h},
+		"a cephfs home with none":     {Kind: HomeKindCephFS},
+		"an unknown kind":             {Kind: "nfs", Ceph: &h},
+		"no kind":                     {},
+	} {
+		if _, err := g.Document(); err == nil {
+			t.Errorf("%s became a document", name)
+		}
 	}
 
-	if _, err := (ModelCredential{Kind: KindBedrock}).Document(); err == nil {
-		t.Error("an empty Bedrock credential became a document")
+	for name, r := range map[string]HomeRequest{
+		"no backend": {Owner: Owner{Org: 1, User: 2}},
+		"no owner":   {Backend: HomeKindCephFS},
+		"no user":    {Backend: HomeKindCephFS, Owner: Owner{Org: 1}},
+	} {
+		if err := r.Validate(); err == nil {
+			t.Errorf("a request with %s was accepted", name)
+		}
+	}
+
+	if err := (HomeRequest{Backend: HomeKindCephFS, Owner: Owner{Org: 1, User: 2}}).Validate(); err != nil {
+		t.Errorf("a whole request was refused: %v", err)
 	}
 }
 

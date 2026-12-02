@@ -926,6 +926,8 @@ COMPLETER_FILES=(
 	scripts/build/install-android-sdk.sh scripts/build/install-codeql-bundle.sh
 	scripts/build/install-firefox.sh scripts/build/install-google-chrome.sh
 	scripts/build/install-microsoft-edge.sh
+	scripts/build/install-claude-code.sh scripts/build/install-codex.sh
+	installers/claude-code.pin installers/codex.pin
 	scripts/helpers/install.sh scripts/helpers/etc-environment.sh scripts/helpers/os.sh
 	scripts/helpers/invoke-tests.sh scripts/helpers/Common.Helpers.psm1
 	scripts/tests/Helpers.psm1 scripts/tests/Android.Tests.ps1
@@ -936,6 +938,7 @@ COMPLETER_EXECUTED=(
 	scripts/build/install-android-sdk.sh scripts/build/install-codeql-bundle.sh
 	scripts/build/install-firefox.sh scripts/build/install-google-chrome.sh
 	scripts/build/install-microsoft-edge.sh scripts/helpers/invoke-tests.sh
+	scripts/build/install-claude-code.sh scripts/build/install-codex.sh
 )
 
 # check_completer passes or fails the gate on the image mounted at $1 carrying the
@@ -1565,6 +1568,20 @@ if [ -f "$GUEST_ATTACH_WORKSPACE_UNIT" ] &&
 else
 	fail "no billet-guest-attach-workspace.service running billet guest attach-serve in the checkout
         with the workspace's secrets; a workspace could not be attached to"
+fi
+
+# THE CLONE'S STATUS SERVICE (#1150): a unit of its own, root's, which only a workspace's
+# agent starts, so it is wanted by no target; a guest without it proves a barrier revision
+# that says it clones, and its host would wait for an answer that never comes.
+GUEST_CLONE_UNIT="$MNT/etc/systemd/system/billet-guest-clone.service"
+if [ -f "$GUEST_CLONE_UNIT" ] && [ ! -L "$GUEST_CLONE_UNIT" ] &&
+	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest clone serve' "$GUEST_CLONE_UNIT" &&
+	! grep -q '^\[Install\]' "$GUEST_CLONE_UNIT" && ! grep -q '^User=' "$GUEST_CLONE_UNIT" &&
+	[ -z "$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" -name 'billet-guest-clone.service' -path '*.wants/*' 2>/dev/null)" ]; then
+	pass "a workspace's clone has a status service of its own, root's, which only its agent starts"
+else
+	fail "no billet-guest-clone.service of its own running billet guest clone serve, enabled nowhere;
+        a workspace's host could never be told what became of its clone"
 fi
 
 # THE SECRETS' RECEIVER (#1008, ADR-043): a unit of its own, root's, which only a fork's

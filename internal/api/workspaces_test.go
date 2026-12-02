@@ -76,15 +76,20 @@ func (f *fakeWorkspaces) Get(_ context.Context, id string) (workspace.Workspace,
 	return ws, nil
 }
 
-func (f *fakeWorkspaces) Create(_ context.Context, o api.WorkspaceOwner, repo, name, golden string,
+func (f *fakeWorkspaces) Create(_ context.Context, o api.WorkspaceOwner, repo, name, golden, ref string,
 ) (workspace.Workspace, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.actErr != nil {
 		return workspace.Workspace{}, f.actErr
 	}
-	f.created = append(f.created, o.Login+" "+repo+" "+name+" "+golden)
-	ws := workspace.Workspace{ID: wsID(9), OwnerID: o.ID, Owner: o.Login, Repository: repo, Name: name,
+	created := o.Login + " " + repo + " " + name + " " + golden
+	if ref != "" {
+		created += " ref=" + ref
+	}
+	f.created = append(f.created, created)
+	ws := workspace.Workspace{ID: wsID(9), OwnerID: o.ID, Owner: o.Login, Repository: repo, Name: name, Ref: ref,
+		Clone: workspace.ClonePending,
 		State: workspace.StateCreating, Volume: "workspace-secret-volume", CurrentCompute: "c0ffee"}
 	f.rows[ws.ID] = ws
 

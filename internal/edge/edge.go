@@ -240,6 +240,9 @@ type Options struct {
 	// Browsers opens a running browser session's CDP for an application's key (#1022);
 	// nil serves no CDP route.
 	Browsers CDPSource
+	// Views opens a running browser session's live view by a token its application
+	// minted (#1022); nil serves no view route.
+	Views ViewSource
 	// Tokens, when set, is the edge's authorisation server and MCP endpoint
 	// (#517); nil serves neither.
 	Tokens *TokenOptions
@@ -298,6 +301,7 @@ type Server struct {
 	previews previews
 	attaches attaches
 	cdps     cdps
+	views    views
 	// codes and devices are the authorisation server's approvals waiting to be
 	// exchanged, and inflight the token grants of requests being served.
 	codes    codeBook
@@ -364,7 +368,9 @@ func New(base context.Context, o Options) (*Server, error) {
 			tickets: map[string]*brokerTicket{}, ticketsInflight: map[string]int{}},
 		attaches: attaches{byOwner: map[string]int{}, slots: make(chan struct{}, attachAll),
 			recheckWait: attachRecheckWait},
-		cdps: cdps{byApp: map[string]int{}, slots: make(chan struct{}, cdpAll), wait: cdpHandshakeWait}}, nil
+		cdps: cdps{byApp: map[string]int{}, slots: make(chan struct{}, cdpAll), wait: cdpHandshakeWait},
+		views: views{byApp: map[string]int{}, slots: make(chan struct{}, viewAll), frameWait: viewWriteWait,
+			admitWait: viewAdmitWait}}, nil
 }
 
 // Handler is the edge's routes, each behind the edge's headers and limits.
@@ -393,6 +399,12 @@ func (s *Server) Handler() http.Handler {
 	if s.opts.Browsers != nil {
 		mux.Handle("/api/v1/browser/sessions/{id}/cdp",
 			s.cdpGate(s.authenticated(http.HandlerFunc(s.cdp), resourceAPI)))
+	}
+
+	// A BROWSER SESSION'S LIVE VIEW, AHEAD OF THE API and outside its authentication: its
+	// one credential is the token it offers, which the view reads itself (#1022).
+	if s.opts.Views != nil {
+		mux.Handle("/api/v1/browser/sessions/{id}/view", s.viewGate(http.HandlerFunc(s.view)))
 	}
 
 	mux.Handle("GET /auth/github/start", approval(s.githubStart))

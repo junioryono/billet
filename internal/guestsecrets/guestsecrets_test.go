@@ -36,7 +36,7 @@ func pushThrough(t *testing.T, set Set, apply func(Set) Answer) (Answer, error) 
 	go func() {
 		defer guest.Close()
 
-		done <- Receive(guest, apply)
+		done <- Receive(guest, Handlers{Set: apply})
 	}()
 
 	answer, err := Push(t.Context(), node, set)
@@ -241,7 +241,7 @@ func receiveRaw(t *testing.T, frame string, apply func(Set) Answer) string {
 	go func() {
 		defer guest.Close()
 
-		received <- Receive(guest, apply)
+		received <- Receive(guest, Handlers{Set: apply})
 	}()
 
 	go func() {
