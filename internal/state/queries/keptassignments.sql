@@ -1,0 +1,61 @@
+-- Kept assignments (migration 102, #950).
+--
+-- A job GitHub.com assigned to a tier's scale set, acknowledged by billet and not yet
+-- started by any runner. A row is written before the message carrying the assignment
+-- is acknowledged, and ended only on GitHub's word: a JobStarted or JobCompleted that
+-- names its job id, or the scale set's deletion GitHub acknowledged.
+--
+-- ONE STATEMENT FOR A MESSAGE'S ROWS, for RecordJobDestinations' reason: a write
+-- transaction holds the writer slot (SQLite) or the deployment's write lock
+-- (PostgreSQL) for every round trip it makes, and one message has carried 40
+-- assignments (assignment-protocol.md, C3). The caller packs fixed-width records end
+-- to end (internal/alloc packKept: the job id space-padded to 64 characters, the run
+-- id as 19 zero-padded digits, the request id's magnitude the same way, and the
+-- receipt time as alloc's 30-character fixed-width UTC timestamp, 132 characters a
+-- record), and the recursive list below cuts one off the front at each step, carrying
+-- the rest.
+
+-- name: KeepAssignments :exec
+-- Record each assignment in the packed list, keeping the first receipt of any already
+-- recorded: a redelivered message must not restart an assignment's five minutes.
+WITH RECURSIVE slot (n, rec, rest) AS (
+    SELECT 0, substr(CAST(@packed AS TEXT), 1, 132),
+           substr(CAST(@packed AS TEXT), 133)
+     WHERE 0 < CAST(@row_count AS BIGINT)
+    UNION ALL
+    SELECT n + 1, substr(rest, 1, 132), substr(rest, 133)
+      FROM slot WHERE n + 1 < CAST(@row_count AS BIGINT)
+)
+INSERT INTO kept_assignments (tier, job_id, run_id, request_id, received_at)
+SELECT CAST(@tier AS TEXT),
+       rtrim(substr(rec, 1, 64)),
+       CAST(substr(rec, 65, 19) AS BIGINT),
+       0 - CAST(substr(rec, 84, 19) AS BIGINT),
+       substr(rec, 103, 30)
+  FROM slot WHERE true
+ON CONFLICT (tier, job_id) DO NOTHING;
+
+-- name: EndKeptAssignments :execrows
+-- End the tier's kept assignments whose job ids the packed list names, each space-padded
+-- to 64 characters: GitHub said a runner started each, or that each is over.
+WITH RECURSIVE slot (n, id, rest) AS (
+    SELECT 0, rtrim(substr(CAST(@packed AS TEXT), 1, 64)),
+           substr(CAST(@packed AS TEXT), 65)
+     WHERE 0 < CAST(@row_count AS BIGINT)
+    UNION ALL
+    SELECT n + 1, rtrim(substr(rest, 1, 64)), substr(rest, 65)
+      FROM slot WHERE n + 1 < CAST(@row_count AS BIGINT)
+)
+DELETE FROM kept_assignments
+ WHERE tier = CAST(@tier AS TEXT) AND job_id IN (SELECT id FROM slot);
+
+-- name: ListKeptAssignments :many
+-- One tier's kept assignments, the first received first.
+SELECT job_id, run_id, request_id, received_at
+  FROM kept_assignments
+ WHERE tier = @tier
+ ORDER BY received_at, job_id;
+
+-- name: ForgetKeptAssignments :execrows
+-- Every kept assignment of a tier whose scale set GitHub acknowledged deleting.
+DELETE FROM kept_assignments WHERE tier = @tier;
