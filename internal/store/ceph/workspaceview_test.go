@@ -179,6 +179,13 @@ func (f *viewFake) run(_ context.Context, _ string, args []string) ([]byte, erro
 			return nil, enoent
 		}
 
+		if pool, rest, found := strings.Cut(img.parent, "/"); found {
+			image, snap, _ := strings.Cut(rest, "@")
+
+			return fmt.Appendf(nil, `{"id":%q,"size":34359738368,"parent":{"pool":%q,"pool_namespace":"",`+
+				`"image":%q,"snapshot":%q}}`, img.id, pool, image, snap), nil
+		}
+
 		return fmt.Appendf(nil, `{"id":%q,"size":34359738368}`, img.id), nil
 	case verb == "device map":
 		if !ok {
@@ -390,6 +397,16 @@ func TestAForksViewIsClonedMappedAndReleased(t *testing.T) {
 
 	if _, ok := f.images[testForkView]; ok || len(f.mapped(testForkView)) != 0 {
 		t.Fatalf("a released fork's view is still in the pool (%t) or mapped %v", ok, f.mapped(testForkView))
+	}
+
+	// A CLONE OF THE NAME THAT IS ANOTHER'S CLONE is never taken for this view's.
+	other := newViewFake(t, "deploy-a")
+	other.images[testForkView] = &viewImage{id: "o", meta: map[string]string{workspaceDeploymentKey: "deploy-a"},
+		parent: "billet-cache/" + testWorkspaceVolume + "@view-" + strings.Repeat("9", 32)}
+
+	if err := viewClient(t, other).CloneWorkspaceView(t.Context(), testWorkspaceVolume, "deploy-a", testView,
+		testForkView); err == nil {
+		t.Error("a clone of another view was taken for this one")
 	}
 
 	for name, call := range map[string]func() error{

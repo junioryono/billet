@@ -244,11 +244,52 @@ func (c *Client) CloneWorkspaceView(ctx context.Context, volume, deployment, vie
 		}
 	case err != nil:
 		return err
-	case owner == deployment:
+	case owner != "" && owner != deployment:
+		return fmt.Errorf("ceph: %s is labelled for deployment %s, not %s", handle, bounded(owner),
+			bounded(deployment))
+	}
+
+	// A CLONE OF THE NAME ALREADY THERE, OR ONE A RACE MADE, IS THIS VIEW'S ONLY BY ITS PARENT:
+	// the fork's owner was checked against this view, so a clone of anything else is never
+	// given it.
+	if err := c.requireForkViewParent(ctx, handle, volume, viewSnapPrefix+view); err != nil {
+		return err
+	}
+
+	if owner == deployment {
 		return nil
 	}
 
 	return c.labelWorkspaceVolume(ctx, handle, deployment)
+}
+
+// requireForkViewParent answers nil only for a clone whose parent is volume's snapshot snap
+// in the cache pool, as `rbd info` names it.
+func (c *Client) requireForkViewParent(ctx context.Context, handle, volume, snap string) error {
+	out, err := c.rbdCmd(ctx, true, "info", handle)
+	if err != nil {
+		return fmt.Errorf("ceph: inspect %s: %w", handle, err)
+	}
+
+	var info struct {
+		Parent *struct {
+			Pool      string `json:"pool"`
+			Namespace string `json:"pool_namespace"`
+			Image     string `json:"image"`
+			Snapshot  string `json:"snapshot"`
+		} `json:"parent"`
+	}
+
+	if err := json.Unmarshal(out, &info); err != nil {
+		return fmt.Errorf("ceph: %s did not describe %s as json", c.bin, handle)
+	}
+
+	if p := info.Parent; p == nil || p.Pool != c.cfg.CachePool || p.Namespace != "" || p.Image != volume ||
+		p.Snapshot != snap {
+		return fmt.Errorf("ceph: %s is no clone of %s@%s, so it is not this view's", handle, volume, snap)
+	}
+
+	return nil
 }
 
 // MapForkView answers the host device deployment's clone is mapped at here, mapping it
@@ -295,7 +336,17 @@ func (c *Client) ReleaseForkView(ctx context.Context, clone, deployment string) 
 
 	switch {
 	case errors.Is(err, ErrNoSuchGolden):
+		// ONLY ONE PROVED GONE FROM THE POOL: one listed that will not open may be anyone's,
+		// and is not unmapped or removed.
+		if gone, goneErr := c.goldenGone(ctx, handle); !gone {
+			return goneErr
+		}
+
 		mapped, err = c.kernelMappings(clone)
+
+		if err == nil {
+			return c.unmapByName(ctx, handle, clone, len(mapped))
+		}
 	case err != nil:
 		return err
 	case owner != "" && owner != deployment:

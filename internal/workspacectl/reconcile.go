@@ -996,6 +996,7 @@ func (c *Controller) forkView(ctx context.Context, ws workspace.Workspace) (work
 
 	res, _, err := c.Ask(ctx, source.Node, nodeapi.CommandWorkspaceView, nodeapi.WorkspaceCommand{
 		Compute: source.ID, Provider: source.Provider, Workspace: view.WorkspaceID, View: view.ID,
+		Store: view.StoreID,
 	}, nodeplane.WorkspaceDispatch{Provider: source.Provider})
 	if err != nil {
 		return view, false, err
@@ -1053,7 +1054,7 @@ func (c *Controller) views(ctx context.Context) error {
 		// only on the host's answer.
 
 		res, _, err := c.Ask(ctx, v.Node, nodeapi.CommandWorkspaceReleaseView, nodeapi.WorkspaceCommand{
-			Workspace: v.WorkspaceID, View: v.ID, ViewWorkspace: v.WorkspaceID, ViewSnap: v.Snap,
+			Workspace: v.WorkspaceID, View: v.ID, ViewWorkspace: v.WorkspaceID, ViewSnap: v.Snap, Store: v.StoreID,
 		}, nodeplane.WorkspaceDispatch{})
 		if err != nil || !res.OK {
 			errs = append(errs, fmt.Errorf("release view %s on %s: %w", v.ID, v.Node, resultErr(res, err)))

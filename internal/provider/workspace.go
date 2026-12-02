@@ -442,9 +442,10 @@ type WorkspaceHost interface {
 type WorkspaceForker interface {
 	WorkspaceHost
 
-	// TakeView captures an immutable view of a running workspace's checkout, every
-	// writer quiesced while it is taken, and answers its snapshot.
-	TakeView(ctx context.Context, instance, view string) (string, error)
+	// TakeView captures an immutable view of workspace's checkout in its running instance,
+	// every writer quiesced while it is taken, and answers its snapshot; an instance that is
+	// not workspace's is refused.
+	TakeView(ctx context.Context, instance, workspace, view string) (string, error)
 
 	// ReleaseView drops a view's snapshot, found by its id when from names no
 	// snapshot (a view whose answer was lost). Idempotent.

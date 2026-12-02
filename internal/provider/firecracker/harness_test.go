@@ -386,8 +386,9 @@ type fakeDisk struct {
 	forkViews  map[string]bool
 	viewCalls  []string
 	onSnapshot func()
-	// onViewCall runs as each view call is recorded.
-	onViewCall func(call string)
+	// onViewCall runs as each view call is recorded, and cloneViewErr fails a view's clone.
+	onViewCall   func(call string)
+	cloneViewErr error
 
 	device string
 	// resolved is what ResolveGeneration answers, and resolveErr is what it refuses

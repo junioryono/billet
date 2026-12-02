@@ -60,9 +60,10 @@ const forkViewPrefix = "forkview-"
 const viewSnapPrefix = "@view-"
 
 // ForkWait bounds how long one ask of a fork's copy waits on its guest before it answers
-// the copy not yet made, and the control plane asks again: well inside a command's own
-// bound, so a large copy is followed across asks rather than cut off.
-const ForkWait = 2 * time.Minute
+// the copy not yet made, and the control plane asks again: short, since a node answers its
+// workspace commands one at a time, so a large copy is followed across asks rather than
+// holding every other command of the node behind it.
+const ForkWait = 20 * time.Second
 
 // forkPoll is how often a fork's guest is asked what became of its copy.
 const forkPoll = 2 * time.Second
@@ -106,7 +107,7 @@ func refused(reason string) error { return &provider.ForkRefused{Reason: reason}
 //
 // A SOURCE WHOSE GUEST HOLDS NOTHING FOR A VIEW (a golden before guesthold.ForkRevision),
 // or that was started with no owner's id recorded, is refused for good (source_predates).
-func (p *Provider) TakeView(ctx context.Context, instance, view string) (string, error) {
+func (p *Provider) TakeView(ctx context.Context, instance, workspace, view string) (string, error) {
 	if !isWorkspaceID(view) {
 		return "", fmt.Errorf("firecracker: %s does not name a view", bounded(view))
 	}
@@ -135,6 +136,11 @@ func (p *Provider) TakeView(ctx context.Context, instance, view string) (string,
 	switch {
 	case res.Workspace == nil || res.Browser != "":
 		return "", fmt.Errorf("firecracker: %w: %s", provider.ErrNotWorkspace, instance)
+	case res.Workspace.WorkspaceID != workspace || res.Checkout != workspaceVolumePrefix+workspace:
+		// THE VMM THE COMMAND NAMES IS THE WORKSPACE'S, by the host's record, and its checkout
+		// is the workspace's own: a view is never taken of another's.
+		return "", fmt.Errorf("firecracker: %s is not recorded as workspace %s's with its checkout: %w", instance,
+			bounded(workspace), errNotThisWorkspace)
 	case !res.Unique.proved() || !res.Released || res.Checkout == "" || res.CheckoutDevice == "" ||
 		!res.CheckoutMarked:
 		return "", fmt.Errorf("firecracker: %w: %s is not yet a running workspace with its checkout",
@@ -162,18 +168,18 @@ func (p *Provider) TakeView(ctx context.Context, instance, view string) (string,
 		}
 	}()
 
-	if err := p.writeBackCheckout(res.CheckoutDevice); err != nil {
+	within := p.checkoutStopWithin
+	if within <= 0 {
+		within = guestcheckout.StopWithin
+	}
+
+	if err := p.writeBackCheckout(ctx, res.CheckoutDevice, sent.Add(within)); err != nil {
 		return "", fmt.Errorf("firecracker: write back %s's checkout before its view: %w", instance, err)
 	}
 
 	if err := views.SnapshotWorkspaceView(ctx, volume, p.owner, view, res.Workspace.OwnerID); err != nil {
 		return "", errors.Join(fmt.Errorf("firecracker: take the view %s of %s: %w", view, instance, err),
 			views.RemoveWorkspaceView(context.WithoutCancel(ctx), volume, p.owner, view))
-	}
-
-	within := p.checkoutStopWithin
-	if within <= 0 {
-		within = guestcheckout.StopWithin
 	}
 
 	if !time.Now().Before(sent.Add(within)) || !guestcheckout.StillHeld(stream, heldProbe) {
@@ -186,15 +192,33 @@ func (p *Provider) TakeView(ctx context.Context, instance, view string) (string,
 }
 
 // writeBackCheckout writes back what the host holds of a checkout's device before a view
-// of it is taken: opened and synced here, and any failure refuses the view, since no PATCH
-// follows to write it back as a detach's does (flushBefore).
-func (p *Provider) writeBackCheckout(device string) error {
-	disk, err := p.openDisk(device)
-	if err != nil {
-		return err
-	}
+// of it is taken: opened and synced, and any failure refuses the view, since no PATCH
+// follows to write it back as a detach's does (flushBefore). It waits no later than by,
+// the end of the hold's window: a store that has stopped answering holds no lease's lock
+// past it, its write-back left to end on its own.
+func (p *Provider) writeBackCheckout(ctx context.Context, device string, by time.Time) error {
+	done := make(chan error, 1)
 
-	return errors.Join(disk.Sync(), disk.Close())
+	go func() {
+		disk, err := p.openDisk(device)
+		if err != nil {
+			done <- err
+
+			return
+		}
+
+		done <- errors.Join(disk.Sync(), disk.Close())
+	}()
+
+	wait, cancel := context.WithDeadline(ctx, by)
+	defer cancel()
+
+	select {
+	case err := <-done:
+		return err
+	case <-wait.Done():
+		return fmt.Errorf("its write-back did not end inside the hold's window: %w", wait.Err())
+	}
 }
 
 // forkSourcePredates and the host's other reasons, spelled as the wire's closed set
@@ -275,9 +299,10 @@ func (p *Provider) attachForkViewLocked(ctx context.Context, j jail, res *resour
 	switch {
 	case !res.Unique.forksCheckout():
 		return fmt.Errorf("firecracker: %s's guest copies no view: %w", j.id, refused(forkGoldenPredates))
-	case ownerID <= 0:
-		return fmt.Errorf("firecracker: %s is a fork with no owner's id to match its view's: %w", j.id,
-			refused(forkNotSameOwner))
+	case ownerID <= 0 || res.Workspace.OwnerID != ownerID:
+		// THE OWNER THE HOST RECORDED as it started this VMM, and the command's, are one.
+		return fmt.Errorf("firecracker: %s is a fork with no owner's id recorded as the command's to match its "+
+			"view's: %w", j.id, refused(forkNotSameOwner))
 	case !isWorkspaceID(fork.View.ID) || !isWorkspaceID(fork.View.Workspace) || fork.View.Workspace == workspaceID:
 		return fmt.Errorf("firecracker: %s is given no view of another workspace", j.id)
 	}
@@ -301,7 +326,7 @@ func (p *Provider) attachForkViewLocked(ctx context.Context, j jail, res *resour
 	// the owner of the checkout it was taken of.
 	switch owner, held, err := views.WorkspaceView(ctx, source, p.owner, fork.View.ID); {
 	case err != nil:
-		return fmt.Errorf("firecracker: read %s's view: %w", j.id, err)
+		return fmt.Errorf("firecracker: read %s's view: %w: %w", j.id, errViewUnattached, err)
 	case !held:
 		return fmt.Errorf("firecracker: %s's view is gone: %w", j.id, refused(forkViewGone))
 	case owner != ownerID:
@@ -315,26 +340,35 @@ func (p *Provider) attachForkViewLocked(ctx context.Context, j jail, res *resour
 
 	clone := forkViewPrefix + lease
 
-	switch res.ForkView {
-	case "":
-		res.ForkView = clone
+	switch {
+	case res.ForkView == "" && res.ForkFrom == "":
+		res.ForkView, res.ForkFrom = clone, fork.View.ID
 
 		if err := p.writeResources(j, *res); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errViewUnattached, err)
 		}
-	case clone:
-	default:
-		return fmt.Errorf("firecracker: %s holds the view %s, not %s", j.id, bounded(res.ForkView), clone)
+	case res.ForkView != clone || res.ForkFrom != fork.View.ID:
+		return fmt.Errorf("firecracker: %s holds the view %s of %s, not %s of %s", j.id, bounded(res.ForkView),
+			bounded(res.ForkFrom), clone, fork.View.ID)
 	}
 
 	if res.ForkViewDevice == "" || !p.slotHolds(j.volumePath(viewSlot), res.ForkViewDevice) {
 		if err := p.mapForkView(ctx, views, j, res, source, fork.View.ID, clone); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errViewUnattached, err)
 		}
 	}
 
-	return p.mergeMetadataLocked(ctx, j, checkoutForkKey, request, "fork's view")
+	if err := p.mergeMetadataLocked(ctx, j, checkoutForkKey, request, "fork's view"); err != nil {
+		return fmt.Errorf("%w: %w", errViewUnattached, err)
+	}
+
+	return nil
 }
+
+// errViewUnattached is a fork's view not yet given it for a reason that may pass (a store
+// that did not answer, a write the VMM did not answer): the fork is kept, held at its
+// checkout, and the launch asked again, as one whose clone was not asked is.
+var errViewUnattached = errors.New("the fork's view could not be given it yet")
 
 // mapForkView clones, maps and swaps a fork's view into its slot, recording the attachment
 // once the VMM answered.
@@ -403,7 +437,7 @@ func (p *Provider) ForkCheckout(ctx context.Context, instance string, from provi
 		case err != nil && errors.Is(err, provider.ErrForkRefused):
 			return err
 		case err == nil && out.State == guestclone.Cloned:
-			return p.releaseForkViewOf(ctx, instance)
+			return p.releaseForkViewOf(ctx, instance, from.ID)
 		case err == nil && out.State == guestclone.Refused:
 			reason := string(out.Reason)
 			if !forkReason(out.Reason) {
@@ -411,7 +445,7 @@ func (p *Provider) ForkCheckout(ctx context.Context, instance string, from provi
 			}
 
 			return errors.Join(fmt.Errorf("firecracker: %s's guest refused its copy: %w", instance, refused(reason)),
-				p.releaseForkViewOf(ctx, instance))
+				p.releaseForkViewOf(ctx, instance, from.ID))
 		}
 
 		wait := time.NewTimer(forkPoll)
@@ -503,8 +537,10 @@ func (p *Provider) forkConn(ctx context.Context, instance string, from provider.
 	case !res.Unique.forksCheckout():
 		return nil, resources{}, fmt.Errorf("firecracker: %s's guest copies no view: %w", instance,
 			refused(forkGoldenPredates))
-	case !isWorkspaceID(from.ID) || !isWorkspaceID(from.Workspace):
-		return nil, resources{}, fmt.Errorf("firecracker: %s's view is not named by its ids", instance)
+	case !isWorkspaceID(from.ID) || !isWorkspaceID(from.Workspace) || res.ForkFrom != from.ID:
+		// ONLY A FORK GIVEN THIS VIEW is asked what became of its copy: a VMM given none, or
+		// another, says nothing of it.
+		return nil, resources{}, fmt.Errorf("firecracker: %s was given no view %s", instance, bounded(from.ID))
 	}
 
 	if p.cloneDialer != nil {
@@ -526,7 +562,7 @@ func (p *Provider) forkConn(ctx context.Context, instance string, from provider.
 // releaseForkViewOf lets go of instance's view once its copy ended: the slot given back
 // its placeholder, the VMM's answer recorded, and the clone unmapped and removed, each
 // recorded so a teardown or an ask again finishes what this did not.
-func (p *Provider) releaseForkViewOf(ctx context.Context, instance string) error {
+func (p *Provider) releaseForkViewOf(ctx context.Context, instance, view string) error {
 	unlock, err := p.lockLease(ctx, instance)
 	if err != nil {
 		return err
@@ -541,6 +577,12 @@ func (p *Provider) releaseForkViewOf(ctx context.Context, instance string) error
 	res, err := resourcesOf(j)
 	if err != nil {
 		return fmt.Errorf("firecracker: read what %s was allocated: %w", instance, err)
+	}
+
+	// THE VMM GIVEN THIS VIEW, read again under the lock: another started since under the
+	// name is not let go of for an answer about this one.
+	if res.ForkFrom != view {
+		return fmt.Errorf("firecracker: %s was given no view %s", instance, bounded(view))
 	}
 
 	if res.ForkViewDevice != "" {

@@ -286,7 +286,7 @@ func (p *Provider) launchWorkspaceOnce(
 		// hiccup. NOR ONE WHOSE CLONE COULD NOT BE ASKED FOR (#1150): its checkout is not yet
 		// marked, and it is asked again, as one whose secrets were not answered is.
 		if errors.Is(err, errNotThisWorkspace) || errors.Is(err, errSecretsUnanswered) ||
-			errors.Is(err, errHomeUnanswered) || errors.Is(err, errCloneUnasked) {
+			errors.Is(err, errHomeUnanswered) || errors.Is(err, errCloneUnasked) || errors.Is(err, errViewUnattached) {
 			return nil, err
 		}
 

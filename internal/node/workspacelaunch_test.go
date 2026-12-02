@@ -98,7 +98,11 @@ type forkingHost struct {
 	calls *[]string
 	// refuse, when set, is what TakeView and ForkCheckout answer in place of errUnused.
 	refuse error
+	// store is the store this host says it is on.
+	store string
 }
+
+func (h forkingHost) StoreID(context.Context) (string, error) { return h.store, nil }
 
 func (h forkingHost) answer() error {
 	if h.refuse != nil {
@@ -115,7 +119,7 @@ func (h forkingHost) record(method string) {
 	*h.calls = append(*h.calls, method)
 }
 
-func (h forkingHost) TakeView(context.Context, string, string) (string, error) {
+func (h forkingHost) TakeView(context.Context, string, string, string) (string, error) {
 	h.record("TakeView")
 
 	return "", h.answer()
@@ -146,7 +150,7 @@ type suspendingHost struct {
 	resumed  int
 }
 
-func (h *suspendingHost) TakeView(context.Context, string, string) (string, error) {
+func (h *suspendingHost) TakeView(context.Context, string, string, string) (string, error) {
 	return "", errUnused
 }
 
@@ -1024,5 +1028,56 @@ func TestAForkTheBackendRefusesForGoodSaysWhy(t *testing.T) {
 					c.want)
 			}
 		}
+	}
+}
+
+// A VIEW IS TAKEN AND RELEASED ONLY IN THE STORE IT NAMES (#1150): a node on another store
+// asks its backend nothing and answers an error, so a release is never recorded on the word
+// of a store that does not hold the view.
+func TestAViewIsTakenAndReleasedOnlyInItsStore(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView} {
+		host := forkingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker}},
+			calls: &[]string{}, store: "site-a"}
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+		cmd := aFork()
+		cmd.Store = "site-b"
+
+		if res := r.WorkspaceCommand(t.Context(), kind, cmd, false); res.OK || !strings.Contains(res.Error, "site-b") {
+			t.Errorf("a %s for another store answered %+v (%s), want it refused", kind, res.Workspace, res.Error)
+		}
+
+		cmd.Store = "site-a"
+		r.WorkspaceCommand(t.Context(), kind, cmd, false)
+
+		host.mu.Lock()
+		calls := slices.Clone(*host.calls)
+		host.mu.Unlock()
+
+		if len(calls) != 1 {
+			t.Errorf("a %s asked the backend %v, want once, for its own store alone", kind, calls)
+		}
+	}
+}
+
+// ONLY A FORK'S START ANSWERS A REFUSAL: a create whose backend answers one says nothing of
+// a fork.
+func TestOnlyAForksStartAnswersAForkRefusal(t *testing.T) {
+	t.Parallel()
+
+	r, host := forkingRunner(t, nil)
+	host.launchErr = &provider.ForkRefused{Reason: "view_gone"}
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, aLaunch(), false)
+	if res.OK || res.Workspace == nil || res.Workspace.ForkRefused != "" {
+		t.Errorf("a create whose backend refused a fork answered %+v, want no fork's refusal", res.Workspace)
+	}
+
+	res = r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceFork, aFork(), false)
+	if res.OK || res.Workspace == nil || res.Workspace.ForkRefused != "view_gone" {
+		t.Errorf("a fork whose backend refused its view answered %+v, want view_gone", res.Workspace)
 	}
 }

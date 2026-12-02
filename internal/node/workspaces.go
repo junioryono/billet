@@ -667,7 +667,10 @@ func (r *Runner) workspaceLaunch(
 	launched, err := host.LaunchWorkspace(ctx, spec, cmd.Snapshot, providerSnapshotEvidence(*cmd.Golden))
 	if err != nil {
 		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
-		forkRefused(err, out)
+
+		if kind == nodeapi.CommandWorkspaceFork {
+			forkRefused(err, out)
+		}
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
 		return fmt.Errorf("start workspace %s from golden snapshot %s: %w", cmd.Workspace, cmd.Snapshot, err)
@@ -834,7 +837,14 @@ func (r *Runner) workspaceView(ctx context.Context, cmd nodeapi.WorkspaceCommand
 		return err
 	}
 
-	snap, err := host.TakeView(ctx, name, cmd.View)
+	// ITS CHECKOUT ONLY IN THE STORE THE VIEW NAMES (#1085).
+	if cmd.Store != "" {
+		if err := r.onStore(ctx, cmd.Store, "viewed"); err != nil {
+			return err
+		}
+	}
+
+	snap, err := host.TakeView(ctx, name, cmd.Workspace, cmd.View)
 	if err != nil {
 		forkRefused(err, out)
 
@@ -850,6 +860,14 @@ func (r *Runner) workspaceReleaseView(ctx context.Context, cmd nodeapi.Workspace
 	host, err := capability[provider.WorkspaceForker](r.provider, "release a view")
 	if err != nil {
 		return err
+	}
+
+	// A VIEW IS RELEASED ONLY IN THE STORE IT WAS TAKEN IN: one this node's store does not
+	// hold is not gone for that.
+	if cmd.Store != "" {
+		if err := r.onStore(ctx, cmd.Store, "released"); err != nil {
+			return err
+		}
 	}
 
 	return host.ReleaseView(ctx, provider.CheckoutView{ID: cmd.View, Workspace: cmd.ViewWorkspace, Snap: cmd.ViewSnap})

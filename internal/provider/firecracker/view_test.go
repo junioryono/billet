@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -98,6 +99,10 @@ func (d *fakeDisk) CloneWorkspaceView(_ context.Context, volume, deployment, vie
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
+	if d.cloneViewErr != nil {
+		return d.cloneViewErr
+	}
 
 	if d.forkViews == nil {
 		d.forkViews = map[string]bool{}
@@ -227,7 +232,7 @@ func TestAViewIsTakenWhileItsSourcesGuestHoldsItsCheckout(t *testing.T) {
 	}
 	h.disk.mu.Unlock()
 
-	snap, err := h.p.TakeView(t.Context(), theInstance, theView)
+	snap, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView)
 	if err != nil || snap != theCheckout+viewSnapPrefix+theView {
 		t.Fatalf("TakeView = %q, %v; want %s", snap, err, theCheckout+viewSnapPrefix+theView)
 	}
@@ -262,9 +267,14 @@ func TestAViewNotProvedTakenWhileHeldIsRemoved(t *testing.T) {
 	t.Parallel()
 
 	h, _ := viewSourceHarness(t, aSourceSpec(t))
-	h.p.checkoutStopWithin = time.Nanosecond
+	h.p.checkoutStopWithin = 200 * time.Millisecond
 
-	snap, err := h.p.TakeView(t.Context(), theInstance, theView)
+	// THE SNAPSHOT CONFIRMED PAST THE WINDOW, the write-back inside it.
+	h.disk.mu.Lock()
+	h.disk.onSnapshot = func() { time.Sleep(400 * time.Millisecond) }
+	h.disk.mu.Unlock()
+
+	snap, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView)
 	if err == nil || snap != "" || errors.Is(err, provider.ErrForkRefused) {
 		t.Fatalf("a view taken past the bound = %q, %v; want could-not-tell", snap, err)
 	}
@@ -334,7 +344,7 @@ func TestAViewOfASourceThatHoldsNothingIsRefusedForGood(t *testing.T) {
 			return node, nil
 		}
 
-		_, err := h.p.TakeView(t.Context(), theInstance, theView)
+		_, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView)
 
 		refusal, ok := errors.AsType[*provider.ForkRefused](err)
 		if !ok || refusal.Reason != forkSourcePredates {
@@ -545,6 +555,34 @@ func (s statusService) dial(context.Context, string) (io.ReadWriteCloser, error)
 
 // forkWithItsView is a fork launched with its view, its guest's status service answering
 // line.
+// forkVMMs is each forkWithItsView harness's fork's VMM.
+var forkVMMs sync.Map
+
+// vmmPatchedSlot reports whether h's fork's VMM was asked to open what slot holds again,
+// after the attach that gave it the view: two PATCHes of its drive.
+func (h *harness) vmmPatchedSlot(slot int) bool {
+	v, ok := forkVMMs.Load(h)
+	if !ok {
+		return false
+	}
+
+	vmm, ok := v.(*fakeVMM)
+	if !ok {
+		return false
+	}
+
+	id := provider.VolumeSlotID(slot)
+	n := 0
+
+	for _, p := range patched(vmm) {
+		if p.path == "/drives/"+id && p.body["path_on_host"] == "/"+id {
+			n++
+		}
+	}
+
+	return n >= 2
+}
+
 func forkWithItsView(t *testing.T, line string) *harness {
 	t.Helper()
 
@@ -552,9 +590,12 @@ func forkWithItsView(t *testing.T, line string) *harness {
 	want := publishWorkspaceGolden(t, h)
 	stampTheView(h, theOwnerID)
 
-	if _, err := launchWorkspace(t, h, aForkSpec(t), want); err != nil {
+	vmm, err := launchWorkspace(t, h, aForkSpec(t), want)
+	if err != nil {
 		t.Fatalf("LaunchWorkspace: %v", err)
 	}
+
+	forkVMMs.Store(h, vmm)
 
 	h.p.cloneDialer = statusService{line: func() string { return line }}.dial
 	h.p.forkWait = 50 * time.Millisecond
@@ -580,7 +621,18 @@ func TestAForksCopyIsAnsweredAsItsGuestSaysAndLetsGoOfTheView(t *testing.T) {
 			released: true},
 		"not yet made": {line: `{"state":"pending"}`},
 	} {
+		slotPatched := map[string]bool{}
+
 		h := forkWithItsView(t, c.line)
+
+		// WHETHER THE VMM WAS ASKED TO OPEN THE PLACEHOLDER before the store let go of the clone.
+		h.disk.mu.Lock()
+		h.disk.onViewCall = func(call string) {
+			if strings.HasPrefix(call, "release ") {
+				slotPatched[name] = h.vmmPatchedSlot(viewSlot)
+			}
+		}
+		h.disk.mu.Unlock()
 
 		err := h.p.ForkCheckout(t.Context(), theInstance, provider.CheckoutView{ID: theView, Workspace: theSource,
 			Snap: theViewSnap}, theForkBranch)
@@ -605,6 +657,13 @@ func TestAForksCopyIsAnsweredAsItsGuestSaysAndLetsGoOfTheView(t *testing.T) {
 		if released != c.released || (c.released && (res.ForkView != "" || res.ForkViewDevice != "")) {
 			t.Errorf("%s: the view was released %t, the record left %q at %q", name, released, res.ForkView,
 				res.ForkViewDevice)
+		}
+
+		// THE SLOT GIVEN BACK ITS PLACEHOLDER, which the VMM was asked to open, before the
+		// clone it held is removed.
+		raw, err := os.ReadFile(h.p.jailFor(theInstance).volumePath(viewSlot))
+		if c.released && (err != nil || string(raw) == "device node" || !slotPatched[name]) {
+			t.Errorf("%s: after the release slot 1 holds %q (%v), patched back %t", name, raw, err, slotPatched[name])
 		}
 	}
 }
@@ -648,5 +707,151 @@ func TestTheForksWordsAreSpelledAsTheWireAndTheGuestSpellThem(t *testing.T) {
 		if got != want {
 			t.Errorf("the host's reason is spelled %q, want %q", got, want)
 		}
+	}
+}
+
+// A WRITE-BACK THAT DOES NOT END INSIDE THE HOLD'S WINDOW TAKES NO VIEW, and holds the lease's
+// lock no longer than the window: a store that has stopped answering is could-not-tell.
+func TestAViewWhoseWriteBackDoesNotEndIsNotTaken(t *testing.T) {
+	t.Parallel()
+
+	h, _ := viewSourceHarness(t, aSourceSpec(t))
+	h.p.checkoutStopWithin = 200 * time.Millisecond
+
+	stuck := make(chan struct{})
+	t.Cleanup(func() { close(stuck) })
+
+	open := h.p.openDisk
+	h.p.openDisk = func(device string) (diskHandle, error) {
+		if device == theCheckoutDevice {
+			<-stuck
+		}
+
+		return open(device)
+	}
+
+	start := time.Now()
+
+	snap, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView)
+	if err == nil || snap != "" || errors.Is(err, provider.ErrForkRefused) {
+		t.Fatalf("a view whose write-back never ended = %q, %v; want could-not-tell", snap, err)
+	}
+
+	if waited := time.Since(start); waited > 5*time.Second {
+		t.Errorf("TakeView waited %s on a write-back that never ended", waited)
+	}
+
+	for _, call := range h.disk.calledViews() {
+		if strings.HasPrefix(call, "snapshot") {
+			t.Errorf("a view was snapshotted before its write-back ended: %q", call)
+		}
+	}
+}
+
+// A VIEW IS TAKEN ONLY OF THE WORKSPACE THE COMMAND NAMES: a VMM the host recorded as
+// another's is refused, its guest never asked to hold.
+func TestAViewOfAnotherWorkspacesVMMIsRefused(t *testing.T) {
+	t.Parallel()
+
+	h, g := viewSourceHarness(t, aSourceSpec(t))
+
+	if _, err := h.p.TakeView(t.Context(), theInstance, theSource, theView); !errors.Is(err, errNotThisWorkspace) {
+		t.Fatalf("a view of another workspace's VMM = %v, want it refused as not that workspace's", err)
+	}
+
+	if requests, _ := g.asked(); len(requests) != 0 || len(h.disk.calledViews()) != 0 {
+		t.Errorf("the guest was asked %v and the store %v", requests, h.disk.calledViews())
+	}
+}
+
+// A VIEW NOT YET GIVEN FOR A REASON THAT MAY PASS KEEPS THE FORK, held at its checkout, and
+// the launch asked again gives it; one asked again with another owner than the host
+// recorded is refused for good.
+func TestAForkWhoseViewCannotBeGivenYetIsKeptAndAskedAgain(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+	stampTheView(h, theOwnerID)
+
+	h.disk.mu.Lock()
+	h.disk.cloneViewErr = errors.New("rbd: (110) Connection timed out")
+	h.disk.mu.Unlock()
+
+	if _, err := launchWorkspace(t, h, aForkSpec(t), want); !errors.Is(err, errViewUnattached) {
+		t.Fatalf("a fork whose view's clone timed out = %v, want it kept for the launch asked again", err)
+	}
+
+	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+		t.Fatalf("the fork was not kept running: %v, %v, %v", inst, found, err)
+	}
+
+	// ANOTHER OWNER THAN THE HOST RECORDED is refused for good, though the view's stamp is its.
+	other := aForkSpec(t)
+	other.Workspace.OwnerID = anotherOwnersID
+	stampTheView(h, anotherOwnersID)
+
+	h.disk.mu.Lock()
+	h.disk.cloneViewErr = nil
+	h.disk.mu.Unlock()
+
+	_, err := h.p.LaunchWorkspace(t.Context(), other, "gold-1", want)
+	if refusal, ok := errors.AsType[*provider.ForkRefused](err); !ok || refusal.Reason != forkNotSameOwner {
+		t.Fatalf("a fork asked again with another owner = %v, want refused for good", err)
+	}
+}
+
+// A FORK WHOSE VIEW CANNOT BE GIVEN YET IS FINISHED BY THE LAUNCH ASKED AGAIN.
+func TestAForkWhoseViewFailedOnceIsFinishedByTheReask(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+	stampTheView(h, theOwnerID)
+
+	h.disk.mu.Lock()
+	h.disk.cloneViewErr = errors.New("rbd: (110) Connection timed out")
+	h.disk.mu.Unlock()
+
+	if _, err := launchWorkspace(t, h, aForkSpec(t), want); !errors.Is(err, errViewUnattached) {
+		t.Fatalf("a fork whose view's clone timed out = %v", err)
+	}
+
+	h.disk.mu.Lock()
+	h.disk.cloneViewErr = nil
+	h.disk.mu.Unlock()
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aForkSpec(t), "gold-1", want); err != nil {
+		t.Fatalf("the launch asked again = %v, want the fork finished", err)
+	}
+
+	res, err := resourcesOf(h.p.jailFor(theInstance))
+	if err != nil || res.ForkViewDevice != theViewDevice || !res.CheckoutMarked {
+		t.Fatalf("the fork asked again holds its view at %q, marked %t (%v)", res.ForkViewDevice, res.CheckoutMarked, err)
+	}
+}
+
+// AN ASK ABOUT ANOTHER VIEW THAN THE FORK WAS GIVEN says nothing, and lets go of nothing.
+func TestAForksCopyIsAnsweredOnlyForTheViewItWasGiven(t *testing.T) {
+	t.Parallel()
+
+	h := forkWithItsView(t, `{"state":"cloned","commit":"`+strings.Repeat("ab", 20)+`"}`)
+
+	asked := 0
+	dial := h.p.cloneDialer
+	h.p.cloneDialer = func(ctx context.Context, instance string) (io.ReadWriteCloser, error) {
+		asked++
+
+		return dial(ctx, instance)
+	}
+
+	err := h.p.ForkCheckout(t.Context(), theInstance, provider.CheckoutView{ID: strings.Repeat("9", 32),
+		Workspace: theSource, Snap: theViewSnap}, theForkBranch)
+	if err == nil || errors.Is(err, provider.ErrForkRefused) {
+		t.Fatalf("an ask about another view = %v, want could-not-tell", err)
+	}
+
+	if slices.Contains(h.disk.calledViews(), "release "+theForkView()+" "+h.p.owner) || asked != 0 {
+		t.Errorf("an ask about another view let go of the fork's own, or asked its guest %d times", asked)
 	}
 }

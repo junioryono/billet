@@ -626,7 +626,7 @@ func (p *Provider) ResumeWorkspace(
 }
 
 // TakeView copies a running workspace's checkout into a view.
-func (p *Provider) TakeView(ctx context.Context, instance, view string) (string, error) {
+func (p *Provider) TakeView(ctx context.Context, instance, workspace, view string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

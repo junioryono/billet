@@ -1,9 +1,11 @@
 package e2e
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/provider/simulated"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
@@ -30,6 +32,15 @@ func TestAForkWhoseCopyIsRefusedForGoodIsDestroyedSayingWhy(t *testing.T) {
 	}
 
 	source = awaitWorkspace(t, s, source.ID, workspace.StateRunning)
+
+	// A BRANCH ITS GUEST WOULD REFUSE IS REFUSED WHERE THE FORK IS ASKED FOR, before anything
+	// is recorded or charged.
+	for _, branch := range []string{"--upload-pack=x", strings.Repeat("a", 40), "HEAD", "refs/heads/x"} {
+		if ws, err := s.scheduler.Workspaces().Fork(t.Context(), source.ID, "bad-branch", branch, "octocat"); !errors.Is(err,
+			alloc.ErrWorkspaceRefused) {
+			t.Errorf("a fork on the branch %q = %+v, %v; want it refused", branch, ws, err)
+		}
+	}
 
 	host.ScriptForkRefusal("view_unsafe")
 
