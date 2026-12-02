@@ -219,11 +219,37 @@ func MountNFS(home agentauth.NFSHome, target string) error {
 		return fmt.Errorf("agentguest: %s is not an empty directory, and a home is never mounted over files", target)
 	}
 
+	// NOR OVER ANOTHER MOUNT, an empty one among them: the target is a directory on its
+	// parent's own mount.
+	if err := onParentsMount(parent, fd, target); err != nil {
+		return err
+	}
+
 	data := strings.Join(nfsMountOptions(server, home.Port), ",")
 
 	if err := unix.Mount(server+":/", "/proc/self/fd/"+strconv.Itoa(fd), nfsType, unix.MS_NOSUID|unix.MS_NODEV,
 		data); err != nil {
 		return fmt.Errorf("agentguest: mount the home at %s: %w", target, err)
+	}
+
+	return nil
+}
+
+// onParentsMount refuses a target fd that is a mount of its own rather than a directory on
+// its parent's mount.
+func onParentsMount(parent, fd int, target string) error {
+	got, err := mountID(fd)
+	if err != nil {
+		return err
+	}
+
+	want, err := mountID(parent)
+	if err != nil {
+		return err
+	}
+
+	if got != want {
+		return fmt.Errorf("agentguest: %s holds a mount of its own, and a home is never mounted over one", target)
 	}
 
 	return nil
@@ -252,6 +278,8 @@ type mountLine struct {
 	// root is the directory of the filesystem mounted, point where it is mounted.
 	root, point    string
 	fstype, source string
+	// flags are the mount's own, nosuid and nodev among them.
+	flags []string
 	// options are the filesystem's own, its superblock's: an NFS mount's server address,
 	// version and any port not NFS's own among them.
 	options []string
@@ -277,6 +305,11 @@ func nfsHomeMatches(m mountLine, home agentauth.NFSHome, target string) error {
 		return fmt.Errorf("agentguest: %s holds a %s mount that is not this home's", target, m.fstype)
 	case !slices.Contains(m.options, "addr="+server) || !slices.Contains(m.options, "vers=4.1") || !ported:
 		return fmt.Errorf("agentguest: %s holds an NFS mount of another server, version or port", target)
+	case !slices.Contains(m.options, "hard") || !slices.Contains(m.flags, "nosuid") ||
+		!slices.Contains(m.flags, "nodev"):
+		// MOUNTED AS BILLET MOUNTS A HOME: hard, so a tunnel's pause is waited out, and
+		// neither setuid nor devices.
+		return fmt.Errorf("agentguest: %s holds an NFS mount that is not hard, nosuid and nodev", target)
 	}
 
 	return nil
@@ -310,11 +343,12 @@ func mountEntry(raw []byte, id uint64) (mountLine, error) {
 		}
 
 		sep := slices.Index(fields, "-")
-		if sep < 5 || sep+2 >= len(fields) {
+		if sep < 6 || sep+2 >= len(fields) {
 			return mountLine{}, errors.New("agentguest: the mount table has a line it does not read")
 		}
 
-		m := mountLine{root: fields[3], point: fields[4], fstype: fields[sep+1], source: fields[sep+2]}
+		m := mountLine{root: fields[3], point: fields[4], flags: strings.Split(fields[5], ","),
+			fstype: fields[sep+1], source: fields[sep+2]}
 		if sep+3 < len(fields) {
 			m.options = strings.Split(fields[sep+3], ",")
 		}
@@ -473,6 +507,18 @@ func Unmount(target string) error {
 		// WHICH KIND OF HOME THERE WAS CANNOT BE TOLD, so a mount of either kind anywhere
 		// may be its client living on.
 		return noHomeLeft(procRoot, target)
+	}
+
+	// ONLY A HOME'S OWN TYPE IS UNMOUNTED: NFS's magic is version 3's too, and a mount of
+	// any other kind at the target is not the home's to take away.
+	if m, err := mountOf(fd); err != nil || m.fstype != kind {
+		_ = unix.Close(fd)
+
+		if err == nil {
+			err = fmt.Errorf("agentguest: %s holds a %s mount, not a home's", target, m.fstype)
+		}
+
+		return err
 	}
 
 	id, err := mountID(fd)

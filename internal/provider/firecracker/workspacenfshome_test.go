@@ -352,6 +352,39 @@ func TestAReplacedNamespaceHandleKeepsItsHomesTunnel(t *testing.T) {
 	}
 }
 
+// A RECOVERY THAT PROVES THE VMM IN ANOTHER NAMESPACE TAKES THE ONE HELD FOR NOTHING:
+// nothing is served or dialled through it again, whatever becomes of the recovery.
+func TestAHeldHandleProvedAnotherNamespaceIsNotReady(t *testing.T) {
+	t.Parallel()
+
+	h, _, _, _ := checkoutHarnessOn(t)
+	_, launch := receiverOn(t, h)
+
+	if _, err := launch(anNFSHomeSpec(t, newServedTunnel(t))); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	held := h.p.workspaces.get(theInstance)
+	held.stop()
+
+	// THE VMM'S NAMESPACE IS ANOTHER, AND ITS RECOVERY FAILS once that is proved: its DHCP
+	// cannot be served.
+	h.p.openNS = func(int) (netNamespace, error) {
+		return &fakeNS{path: "/proc/88/ns/net", listenErr: errors.New("address already in use")}, nil
+	}
+	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
+
+	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
+
+	if held.ready.Load() {
+		t.Error("a handle proved not to be the VMM's namespace is still marked ready")
+	}
+
+	if now := h.p.workspaces.get(theInstance); now != nil {
+		t.Error("a handle proved not to be the VMM's namespace is still held after its recovery failed")
+	}
+}
+
 // A NAMESPACE HANDLE THAT CANNOT BE TOLD THE SAME OR ANOTHER LEAVES THE ONE HELD, which
 // carries the home: a new handle without the tunnel would leave its listener bound and
 // every renewal refused.

@@ -1267,7 +1267,14 @@ func (p *Provider) keepWorkspace(ctx context.Context, name string) bool {
 		old.homeMu.Unlock()
 
 		switch err := sameNamespace(ns, old.ns); {
-		case tunnel == nil, errors.Is(err, errOtherNamespace):
+		case errors.Is(err, errOtherNamespace):
+			// PROVED ANOTHER NAMESPACE THAN THE VMM'S: the one held is let go, whatever
+			// becomes of this recovery, so nothing is served, dialled or ruled through it, a
+			// launch asked again opens the VMM's own, and the home's tunnel is served again
+			// there.
+			old.ready.Store(false)
+			p.workspaces.drop(name)
+		case tunnel == nil:
 		case err != nil:
 			// NOT PROVED THE VMM'S EITHER, so nothing is served or dialled through it until a
 			// recovery proves one: a launch asked again and a renewal open the VMM's own.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"syscall"
 	"testing"
@@ -159,6 +160,61 @@ func TestAnAcceptRefusedForAMomentIsAskedAgain(t *testing.T) {
 
 	if got := roundTrip(t, ln.Addr().String()); got == "" {
 		t.Error("a tunnel whose accepts failed for a moment carries nothing after")
+	}
+}
+
+// A LISTENER LOST UNDER THE TUNNEL ENDS THE DIALS ITS CONNECTIONS ARE MAKING, before
+// their bound, while the tunnel itself stays open for the next.
+func TestALostListenerEndsTheDialsItAdmitted(t *testing.T) {
+	t.Parallel()
+
+	dialing := make(chan struct{}, 1)
+	cancelled := make(chan struct{}, 1)
+
+	tun, err := New(identity(), []netip.Addr{netip.MustParseAddr("10.2.1.10")},
+		WithDialer(func(ctx context.Context, _, _ string) (net.Conn, error) {
+			dialing <- struct{}{}
+			<-ctx.Done()
+			cancelled <- struct{}{}
+
+			return nil, ctx.Err()
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = tun.Close() })
+
+	tun.reserved = func(net.Addr) bool { return true }
+
+	ln := listenTest(t)
+
+	if err := tun.Carry(t.Context(), ln); err != nil {
+		t.Fatalf("Carry: %v", err)
+	}
+
+	c, err := dialTest(t, ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+
+	select {
+	case <-dialing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the guest's connection was never dialled onward")
+	}
+
+	_ = ln.Close()
+
+	select {
+	case <-cancelled:
+	case <-time.After(dialBound / 2):
+		t.Fatal("the dial a lost listener's connection was making went on")
+	}
+
+	if err := tun.Carry(t.Context(), listenTest(t)); err != nil {
+		t.Errorf("the tunnel was closed with its listener: %v", err)
 	}
 }
 

@@ -137,10 +137,12 @@ func TestAMountsTypeAndSourceAreReadByItsID(t *testing.T) {
 		"701 29 0:81 / /mnt/other rw shared:9 master:2 - nfs4 10.9.9.9:/export rw\n")
 
 	for id, want := range map[uint64]mountLine{
-		700: {root: "/", point: "/var/lib/billet/home", fstype: "nfs4", source: "172.16.0.1:/",
-			options: []string{"rw", "vers=4.1", "addr=172.16.0.1"}},
-		701: {root: "/", point: "/mnt/other", fstype: "nfs4", source: "10.9.9.9:/export", options: []string{"rw"}},
-		22:  {root: "/", point: "/proc", fstype: "proc", source: "proc", options: []string{"rw"}},
+		700: {root: "/", point: "/var/lib/billet/home", flags: []string{"rw", "nosuid", "nodev"}, fstype: "nfs4",
+			source: "172.16.0.1:/", options: []string{"rw", "vers=4.1", "addr=172.16.0.1"}},
+		701: {root: "/", point: "/mnt/other", flags: []string{"rw"}, fstype: "nfs4", source: "10.9.9.9:/export",
+			options: []string{"rw"}},
+		22: {root: "/", point: "/proc", flags: []string{"rw", "nosuid"}, fstype: "proc", source: "proc",
+			options: []string{"rw"}},
 	} {
 		got, err := mountEntry(table, id)
 		if err != nil || !reflect.DeepEqual(got, want) {
@@ -151,8 +153,8 @@ func TestAMountsTypeAndSourceAreReadByItsID(t *testing.T) {
 	// AN NFS MOUNT IS THE HOME ONLY AS ITS SERVER, VERSION, PORT AND PLACE ALL SAY.
 	home := agentauth.NFSHome{Server: netip.MustParseAddr("172.16.0.1"), Port: agentauth.NFSPort,
 		FileSystem: "fs-0123456789abcdef0", AccessPoint: "fsap-0123456789abcdef0", UID: 1_000_000_001}
-	good := mountLine{root: "/", point: "/var/lib/billet/home", fstype: "nfs4", source: "172.16.0.1:/",
-		options: []string{"rw", "vers=4.1", "hard", "addr=172.16.0.1"}}
+	good := mountLine{root: "/", point: "/var/lib/billet/home", flags: []string{"rw", "nosuid", "nodev", "relatime"},
+		fstype: "nfs4", source: "172.16.0.1:/", options: []string{"rw", "vers=4.1", "hard", "addr=172.16.0.1"}}
 
 	if err := nfsHomeMatches(good, home, "/var/lib/billet/home"); err != nil {
 		t.Errorf("the home's own mount is refused: %v", err)
@@ -167,9 +169,13 @@ func TestAMountsTypeAndSourceAreReadByItsID(t *testing.T) {
 		"another version":    func(m *mountLine) { m.options = []string{"rw", "vers=4.0", "addr=172.16.0.1"} },
 		"another port":       func(m *mountLine) { m.options = append(m.options, "port=2050") },
 		"no options at all":  func(m *mountLine) { m.options = nil },
+		"a soft mount":       func(m *mountLine) { m.options = []string{"rw", "vers=4.1", "soft", "addr=172.16.0.1"} },
+		"setuid allowed":     func(m *mountLine) { m.flags = []string{"rw", "nodev"} },
+		"devices allowed":    func(m *mountLine) { m.flags = []string{"rw", "nosuid"} },
 	} {
 		m := good
 		m.options = slices.Clone(good.options)
+		m.flags = slices.Clone(good.flags)
 		change(&m)
 
 		if err := nfsHomeMatches(m, home, "/var/lib/billet/home"); err == nil {

@@ -124,6 +124,15 @@ func (e *efsHomes) attach(compute string, req agentauth.HomeRequest, staged bool
 	}
 
 	t := e.tunnels[compute]
+
+	// A TUNNEL THAT REACHES NO GUEST IS NO HOME TO KEEP: one made for a home its backend then
+	// refused, never served, is let go rather than refuse the home that is the guest's.
+	if t != nil && (t.accessPoint != h.AccessPoint || t.uid != h.UID) && t.tunnel.Idle() {
+		_ = t.tunnel.Close()
+		delete(e.tunnels, compute)
+		t = nil
+	}
+
 	made := t == nil
 
 	var commit func() error
@@ -137,8 +146,13 @@ func (e *efsHomes) attach(compute string, req agentauth.HomeRequest, staged bool
 		// anything of it is taken; then the mount targets as the control plane names them
 		// now, which EFSHome.Validate held to IPv4 already. A renewal's, staged for the node
 		// to commit once its backend served the home.
-		tunnel, targets := t.tunnel, slices.Clone(h.MountTargets)
+		tunnel, targets, expires := t.tunnel, slices.Clone(h.MountTargets), h.ExpiresAt
 		commit = func() error {
+			// STILL ACCEPTED WHEN IT IS GIVEN, after however long the backend took.
+			if !e.now().Before(expires) {
+				return errors.New("the home's credential expired before it was given")
+			}
+
 			if err := tunnel.Renew(id); err != nil {
 				return err
 			}

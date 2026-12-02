@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -124,6 +125,10 @@ func TestAComputesTunnelIsRenewedAndNeverRepointed(t *testing.T) {
 		t.Error("the attach that made the compute's tunnel does not say so")
 	}
 
+	// SERVED, AS ITS BACKEND SERVES IT: a tunnel carrying a guest's home is the one never
+	// pointed elsewhere.
+	carryOn(t, first.Tunnel)
+
 	// A START ASKED AGAIN GIVES THE TUNNEL ITS CREDENTIAL AT ONCE.
 	again, err := e.Attach(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE02"))
 	if err != nil {
@@ -206,6 +211,100 @@ func TestAComputesTunnelIsRenewedAndNeverRepointed(t *testing.T) {
 
 	if other.Tunnel == first.Tunnel {
 		t.Error("two computes share one tunnel")
+	}
+}
+
+// carryOn hands tun a loopback listener, as a backend serves a home, closed with the test.
+func carryOn(t *testing.T, tun interface {
+	Carry(ctx context.Context, ln net.Listener) error
+},
+) {
+	t.Helper()
+
+	var lc net.ListenConfig
+
+	ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = ln.Close() })
+
+	if err := tun.Carry(t.Context(), ln); err != nil {
+		t.Fatalf("Carry: %v", err)
+	}
+}
+
+// A TUNNEL THAT REACHES NO GUEST GIVES WAY TO THE HOME THAT IS THE GUEST'S: one made for a
+// home its backend refused, never served, is let go and another made, where one carrying
+// a listener is never pointed elsewhere.
+func TestAnIdleTunnelGivesWayToTheRightHome(t *testing.T) {
+	t.Parallel()
+
+	e := nodeEFSHomesAt4()
+
+	wrong, err := e.Attach(t.Context(), "compute-1", efsRequest(apB, 1_000_000_001, "ASIAEXAMPLEEXAMPLE01"))
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+
+	right, err := e.Renew(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE02"))
+	if err != nil {
+		t.Fatalf("a renewal of the right home after an idle tunnel to another: %v", err)
+	}
+
+	if !right.Made || right.Tunnel == wrong.Tunnel || e.tunnels["compute-1"].accessPoint != apA {
+		t.Fatal("the idle tunnel to another home was not let go and another made")
+	}
+
+	var lc net.ListenConfig
+
+	stale, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = stale.Close() })
+
+	if err := wrong.Tunnel.Carry(t.Context(), stale); !errors.Is(err, efstunnel.ErrClosed) {
+		t.Errorf("the tunnel let go of carried a listener: %v", err)
+	}
+
+	carryOn(t, right.Tunnel)
+
+	if _, err := e.Renew(t.Context(), "compute-1", efsRequest(apB, 1_000_000_001, "ASIAEXAMPLEEXAMPLE03")); err == nil {
+		t.Error("a tunnel carrying a listener was pointed at another home")
+	}
+}
+
+// A RENEWAL COMMITTED ONCE ITS CREDENTIAL HAS EXPIRED CHANGES NOTHING.
+func TestARenewalCommittedPastItsExpiryChangesNothing(t *testing.T) {
+	t.Parallel()
+
+	e := nodeEFSHomesAt4()
+
+	if _, err := e.Attach(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE01")); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+
+	moved := efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE02")
+	moved.EFS.MountTargets = []netip.Addr{netip.MustParseAddr("10.2.9.9")}
+
+	staged, err := e.Renew(t.Context(), "compute-1", moved)
+	if err != nil {
+		t.Fatalf("Renew: %v", err)
+	}
+
+	e.now = func() time.Time { return time.Date(2026, 12, 2, 5, 0, 0, 0, time.UTC) }
+
+	if err := staged.Commit(); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Errorf("a commit at the credential's expiry answered %v", err)
+	}
+
+	tun := e.tunnels["compute-1"].tunnel
+	if tun.AccessKeyID() != "ASIAEXAMPLEEXAMPLE01" || !slices.Equal(tun.Targets(),
+		[]netip.Addr{netip.MustParseAddr("10.2.0.10")}) {
+		t.Errorf("an expired commit left the tunnel %s at %v", tun.AccessKeyID(), tun.Targets())
 	}
 }
 

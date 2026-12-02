@@ -345,6 +345,15 @@ func retire(rs []retiredConn) {
 	}
 }
 
+// Idle says the tunnel carries no listener and no connection: one made and never served,
+// or whose listener was lost with everything it admitted, reaches no guest.
+func (t *Tunnel) Idle() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	return t.ln == nil && len(t.conns) == 0
+}
+
 // Carrying says ln is the listener the tunnel carries now, and the tunnel is open: one
 // another closed under it, or replaced, is not.
 func (t *Tunnel) Carrying(ln net.Listener) bool {
