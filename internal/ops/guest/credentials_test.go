@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -692,9 +693,18 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 
 			watches := 0
 
-			err := startAndWatch(agentStartConfig{conversation: c.conversation, resume: c.resume},
+			want := agentStartConfig{checkout: "/work/acme/web", name: "feature-x", conversation: c.conversation,
+				resume: c.resume}
+
+			err := startAndWatch(want,
 				func(cfg agentStartConfig) error {
 					asked = append(asked, cfg.resume)
+
+					// THE SAME START, ITS MODE ALONE CHANGED: never another conversation.
+					if got := cfg; got.checkout != want.checkout || got.name != want.name ||
+						got.conversation != want.conversation {
+						t.Errorf("the agent was asked %+v, want %+v but for its mode", got, want)
+					}
 
 					return nil
 				}, func(agentStartConfig) (bool, error) {
@@ -710,6 +720,41 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 
 			if !slices.Equal(asked, c.asked) {
 				t.Errorf("the agent was asked to resume %v, want %v", asked, c.asked)
+			}
+		})
+	}
+}
+
+// A START OR A WATCH THAT FAILS IS THE START'S ANSWER, never followed by another start.
+func TestAnAgentStartsFailureIsItsAnswer(t *testing.T) {
+	t.Parallel()
+
+	const id = "0f6c2b8e-3a4d-4c1e-9b7a-2d5e8f1a6c3b"
+
+	failed := errors.New("tmux could not be asked")
+
+	for name, c := range map[string]struct {
+		startErr, watchErr error
+		starts             int
+	}{
+		"a start that fails": {startErr: failed, starts: 1},
+		"a watch that fails": {watchErr: failed, starts: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			starts := 0
+
+			err := startAndWatch(agentStartConfig{conversation: id}, func(agentStartConfig) error {
+				starts++
+
+				return c.startErr
+			}, func(agentStartConfig) (bool, error) {
+				return false, c.watchErr
+			}, io.Discard)
+
+			if !errors.Is(err, failed) || starts != c.starts {
+				t.Errorf("the start answered %v after %d starts, want %v after %d", err, starts, failed, c.starts)
 			}
 		})
 	}

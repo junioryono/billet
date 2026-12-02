@@ -50,6 +50,8 @@ type recordingHomes struct {
 	attempts         int
 	// givenWhere, when set, is where an attach says it gave its home.
 	givenWhere string
+	// onAttach, when set, runs as an attach gives its home, under h.mu.
+	onAttach func(compute string)
 }
 
 func (h *recordingHomes) Where(context.Context) (string, error) {
@@ -95,6 +97,10 @@ func (h *recordingHomes) Attach(_ context.Context, compute string, req agentauth
 
 	h.attachedOnce = true
 	h.attached = append(h.attached, compute+"/"+req.Backend)
+
+	if h.onAttach != nil {
+		h.onAttach(compute)
+	}
 
 	return HomeAttachment{
 		Guest: agentauth.GuestHome{Kind: agentauth.HomeKindCephFS, Ceph: &agentauth.Home{
@@ -1216,17 +1222,17 @@ func TestAStartRefusesARecordsDirectoryOthersCouldWrite(t *testing.T) {
 	}
 }
 
-// A DESTROY'S HOME IS ASKED OF THE STORE ONLY WHEN THE RECORDS ARE LOST WHOLE: in a
-// directory of this node's, no record proves no key was given, since a record is written
-// before its key, so a destroy asked again after its revoke asks nothing of the store.
-func TestADestroysHintIsAskedOnlyOfLostRecords(t *testing.T) {
+// A DESTROY'S HOME IS ASKED OF THE STORE WHENEVER THERE IS NO RECORD, in a directory there
+// or none: a directory there now may have been made again since the key was given, so no
+// record in it proves nothing.
+func TestADestroysHintIsAskedWithNoRecord(t *testing.T) {
 	t.Parallel()
 
 	for name, c := range map[string]struct {
 		made bool
 		want int
 	}{
-		"a directory with no record": {made: true, want: 0},
+		"a directory with no record": {made: true, want: 1},
 		"no directory at all":        {made: false, want: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1254,5 +1260,67 @@ func TestADestroysHintIsAskedOnlyOfLostRecords(t *testing.T) {
 				t.Errorf("the destroy let go of %v, want %d", detached, c.want)
 			}
 		})
+	}
+}
+
+// A HOME GIVEN ELSEWHERE WHOSE RECORD COULD NOT BE WRITTEN SO IS HELD ALL THE SAME: a start
+// asked again, finding the store back where the record says, gives nothing and delivers
+// nothing, its record is written so then, and no destroy lets it go.
+func TestAHomeGivenElsewhereIsHeldThoughItsRecordCouldNotSaySo(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
+
+	homes := &recordingHomes{givenWhere: "cephfs other-cluster homes/billet"}
+	r, host := homesRunner(t, nil, homes)
+
+	// THE RECORD'S PLACE TAKEN BY A DIRECTORY as the home is given, so no record can be
+	// read or written there.
+	blocked := filepath.Join(r.homeRecords, cmd.Compute+".json")
+	homes.onAttach = func(string) {
+		if err := os.Remove(blocked); err != nil {
+			t.Error(err)
+		}
+
+		if err := os.Mkdir(blocked, 0o700); err != nil {
+			t.Error(err)
+		}
+	}
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false); res.OK ||
+		!strings.Contains(res.Error, "was given at cephfs other-cluster") {
+		t.Fatalf("a start whose home was given elsewhere answered %+v (%s)", res.Workspace, res.Error)
+	}
+
+	homes.mu.Lock()
+	homes.givenWhere, homes.onAttach = "", nil
+	homes.mu.Unlock()
+
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+	if res.OK || !strings.Contains(res.Error, "held for an operator") {
+		t.Errorf("the start asked again answered %+v (%s)", res.Workspace, res.Error)
+	}
+
+	if attached, _ := homes.seen(); len(attached) != 1 || len(host.specs()) != 0 {
+		t.Errorf("a home held for an operator was given again (%v) or delivered (%d)", attached, len(host.specs()))
+	}
+
+	if rec, found, err := r.readHomeRecord(cmd.Compute); err != nil || !found || rec.Given != "cephfs other-cluster homes/billet" {
+		t.Errorf("the held home's record is %+v, %v (%v)", rec, found, err)
+	}
+
+	res = r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
+		nodeapi.WorkspaceCommand{Compute: cmd.Compute, Provider: config.ProviderFirecracker}, false)
+	if res.Workspace.Stopped || !strings.Contains(res.Error, "an operator revokes it") {
+		t.Errorf("a destroy of the held home answered %+v (%s)", res.Workspace, res.Error)
+	}
+
+	if _, detached := homes.seen(); len(detached) != 0 {
+		t.Errorf("a destroy let go of the held home: %v", detached)
 	}
 }

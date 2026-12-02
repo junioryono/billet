@@ -106,8 +106,13 @@ func (r *Runner) attachHome(ctx context.Context, compute string, req agentauth.H
 	// it elsewhere, and its guest is given nothing; the record stays.
 	if att.Where != where {
 		// WRITTEN DOWN WHERE IT WAS GIVEN, durably, so no release by the record proves its
-		// key absent at the place the record names and forgets the one it was given at.
-		given := r.markHomeGiven(compute, att.Where)
+		// key absent at the place the record names and forgets the one it was given at; and
+		// held in this process first, so a write that fails forgets nothing either.
+		marked := homeRecord{Compute: compute, Node: r.node, Backend: req.Backend, Org: req.Owner.Org,
+			User: req.Owner.User, Where: where, Given: att.Where}
+		r.givenElsewhere.Store(compute, marked)
+
+		given := r.markHomeGiven(marked)
 
 		return HomeAttachment{}, errors.Join(fmt.Errorf("attach the owner's home: it was given at %s, and the record "+
 			"says %s, so it is not delivered: %w", att.Where, where, errStoreMoved), given)

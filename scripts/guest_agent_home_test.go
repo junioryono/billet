@@ -117,8 +117,10 @@ func TestTheWorkspaceAgentStartsTheCodingAgentOnlyWhereItCan(t *testing.T) {
 		name                      string
 		home, name_, conv, resume string
 		noAgent, noBillet, fails  bool
-		calls                     []string
-		request                   string
+		// stuck leaves a request no rm removes, a directory holding a file.
+		stuck   bool
+		calls   []string
+		request string
 	}{
 		{name: "a new conversation with its home", home: "1", name_: "feature-x", calls: fetches,
 			request: `{"checkout":"/work/acme/web","name":"feature-x","home":true}`},
@@ -137,6 +139,7 @@ func TestTheWorkspaceAgentStartsTheCodingAgentOnlyWhereItCan(t *testing.T) {
 		{name: "no billet in the guest", home: "1", name_: "feature-x", noBillet: true},
 		{name: "a unit that does not start", home: "1", name_: "feature-x", fails: true, calls: fetches,
 			request: `{"checkout":"/work/acme/web","name":"feature-x","home":true}`},
+		{name: "an earlier request that cannot be removed", home: "1", name_: "feature-x", stuck: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -144,6 +147,12 @@ func TestTheWorkspaceAgentStartsTheCodingAgentOnlyWhereItCan(t *testing.T) {
 			dir := t.TempDir()
 			calls := filepath.Join(dir, "calls")
 			request := filepath.Join(dir, "agent-start.json")
+
+			if tc.stuck {
+				if err := os.MkdirAll(filepath.Join(request, "held"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
 
 			billet := filepath.Join(dir, "billet")
 			if !tc.noBillet {

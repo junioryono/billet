@@ -101,6 +101,13 @@ func (r *Runner) recordHome(compute string, req agentauth.HomeRequest, where str
 		return fmt.Errorf("record %s's home: %w", compute, err)
 	}
 
+	// A HOME THIS PROCESS SAW GIVEN ELSEWHERE is never given again, and its record is
+	// written so again, should the first write have failed.
+	if marked, held := r.heldElsewhere(compute); held {
+		return errors.Join(fmt.Errorf("record %s's home: it was given at %s, where its record does not say, and is "+
+			"held for an operator", compute, marked.Given), r.markHomeGiven(marked))
+	}
+
 	have, found, err := r.readHomeRecord(compute)
 
 	switch {
@@ -239,21 +246,39 @@ func (r *Runner) readHomeRecord(compute string) (homeRecord, bool, error) {
 	return rec, true, nil
 }
 
-// markHomeGiven writes into compute's record that its home was given at given, not where
-// the record says.
-func (r *Runner) markHomeGiven(compute, given string) error {
+// heldElsewhere answers the record this process holds compute's home by as given
+// elsewhere, and whether it holds it at all: anything it holds is held.
+func (r *Runner) heldElsewhere(compute string) (homeRecord, bool) {
+	v, ok := r.givenElsewhere.Load(compute)
+	if !ok {
+		return homeRecord{}, false
+	}
+
+	marked, isRecord := v.(homeRecord)
+	if !isRecord {
+		marked = homeRecord{Compute: compute, Given: "an unknown place"}
+	}
+
+	return marked, true
+}
+
+// markHomeGiven writes marked, a record whose Given says where its home was given other
+// than its Where, over compute's record, or in place of one that is gone.
+func (r *Runner) markHomeGiven(marked homeRecord) error {
+	compute := marked.Compute
+
 	rec, found, err := r.readHomeRecord(compute)
 
 	switch {
 	case err != nil:
 		return fmt.Errorf("mark where %s's home was given: %w", compute, err)
-	case !found:
-		return fmt.Errorf("mark where %s's home was given: its record is gone", compute)
-	case rec.Given != "":
+	case found && rec.Given != "":
 		return nil
+	case found:
+		rec.Given = marked.Given
+	default:
+		rec = marked
 	}
-
-	rec.Given = given
 
 	raw, err := json.Marshal(rec)
 	if err != nil {
@@ -407,11 +432,19 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 }
 
 // releaseHome lets go of what compute was given to a home: what this node's record
-// names, or, only when the records' directory is gone whole, hint's on a backend this
-// node has (idempotent). nil only on proof it is let go of or never given:
+// names, or, with no record, hint's on a backend this node has (idempotent, for a
+// record lost with its directory or the directory made again). nil only on proof it is let go of or never given:
 // a record whose backend this node no longer has, or whose backend is now elsewhere,
 // is could-not-tell.
 func (r *Runner) releaseHome(ctx context.Context, compute string, hint *agentauth.HomeRequest) error {
+	// A HOME THIS PROCESS SAW GIVEN ELSEWHERE is let go of by nothing, whatever its record
+	// says or whether it is there, and its record is written so again.
+	if marked, held := r.heldElsewhere(compute); held {
+		return errors.Join(fmt.Errorf("detach %s's home: it was given at %s and recorded at %s, so whether its key "+
+			"is revoked cannot be told here; an operator revokes it at both and removes %s's record", compute,
+			marked.Given, marked.Where, compute), r.markHomeGiven(marked))
+	}
+
 	rec, found, err := r.readHomeRecord(compute)
 	if err != nil {
 		return fmt.Errorf("detach %s's home: %w", compute, err)
@@ -422,15 +455,10 @@ func (r *Runner) releaseHome(ctx context.Context, compute string, hint *agentaut
 			return nil
 		}
 
-		// NO RECORD IN A DIRECTORY THERE PROVES NOTHING WAS GIVEN, since a record is written
-		// before its key: the hint is asked only of a directory lost whole, so a destroy asked
-		// again after its revoke never waits on the store for a key already gone.
-		if absent, err := r.homeRecordsAbsent(); err != nil {
-			return fmt.Errorf("detach %s's home: %w", compute, err)
-		} else if !absent {
-			return nil
-		}
-
+		// NO RECORD IS NOT PROOF NOTHING WAS GIVEN: a directory there now may have been made
+		// again since the key was, so the hint is asked whenever there is no record. Its revoke
+		// is idempotent, and one asked again after the record was let go of costs only a wait
+		// on the store.
 		a, ok := r.homes[hint.Backend]
 		if !ok || a == nil {
 			// NO RECORD AND NO SUCH BACKEND: this node never gave the compute a home there.

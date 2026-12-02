@@ -47,7 +47,8 @@ func (ownersWriteAccess) ProveNewOwner(_ context.Context, owner, _, _ string) (a
 // ceph's own real homes test reads.
 type realHomes struct {
 	cfg config.CephConfig
-	// admin is a keyring that may read any entity, for the test's own checks.
+	// admin is a keyring that may read any entity, for the test's own checks and its
+	// cleanup's removal of the owners' homes.
 	adminKeyring string
 }
 
@@ -65,6 +66,11 @@ func requireRealHomes(t *testing.T) realHomes {
 	user := os.Getenv("BILLET_TEST_CEPHFS_USER")
 	if user == "" {
 		user = config.DefaultHomesUser(fs, group)
+	}
+
+	// THE KEYS' OBSERVER IS REQUIRED: without it no revocation, and no key left, is seen.
+	if os.Getenv("BILLET_TEST_CEPHFS_ADMIN_KEYRING") == "" {
+		t.Fatal("BILLET_TEST_CEPHFS_ADMIN_KEYRING must name a keyring that reads every entity, to observe the keys")
 	}
 
 	return realHomes{
@@ -244,18 +250,20 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 
 		for _, c := range computes {
 			if current != nil {
-				teardown, err := current.Destroy(ctx, provider.InstanceName(c))
-				if err != nil {
+				if _, err := current.Destroy(ctx, provider.InstanceName(c)); err != nil {
 					t.Logf("cleanup: destroy %s: %v", c, err)
 				}
 
-				// ITS KEY REVOKED ONLY ONCE ITS VMM IS PROVED GONE, as its node would; one its node
-				// already revoked answers absent.
-				if owner, ok := given[c]; ok && provisioner != nil && err == nil &&
-					teardown == provider.TeardownStopped {
+				// ITS KEY REVOKED ONLY ONCE ITS VMM IS PROVED GONE, by the provider's own answer
+				// that it is not there, as its node would; one its node already revoked answers
+				// absent.
+				_, found, err := current.Find(ctx, provider.InstanceName(c))
+				if owner, ok := given[c]; ok && provisioner != nil && err == nil && !found {
 					if err := provisioner.Revoke(ctx, owner, c); err != nil {
 						t.Logf("cleanup: revoke %s's key: %v", c, err)
 					}
+				} else if ok {
+					t.Logf("cleanup: %s's key is left, its VMM not proved gone (found %v, %v)", c, found, err)
 				}
 			}
 
@@ -265,6 +273,24 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		for _, v := range volumes {
 			env.tidy(t, ctx, "rm", env.ceph.CachePool+"/"+v)
 			env.purgeTrashed(t, ctx, v)
+		}
+
+		// THE OWNERS' HOMES, made for this test, removed with the admin's keyring once every
+		// VMM of theirs is gone: the conversations and any login a hold made in them go too.
+		if provisioner != nil {
+			names := map[string]bool{}
+			for _, owner := range given {
+				names[provisioner.Name(owner)] = true
+			}
+
+			for name := range names {
+				out, err := exec.CommandContext(ctx, "ceph", "--conf", homes.cfg.ConfPath, "--keyring",
+					homes.adminKeyring, "fs", "subvolume", "rm", homes.cfg.Homes.FS, name, "--group_name",
+					homes.cfg.Homes.Group, "--force").CombinedOutput()
+				if err != nil {
+					t.Errorf("cleanup: remove the home %s: %v: %s", name, err, bytes.TrimSpace(out))
+				}
+			}
 		}
 
 		if golden.ID != "" {
@@ -557,18 +583,13 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 	// absence after, so an absence is the revoke's and not that client's.
 	entities := map[string]string{}
 
+	// Each entity is named, never ensured: Ensure would make the key it is asked about.
 	for _, ws := range []workspace.Workspace{a, b, a2} {
 		compute := workspaceIn(t, s, ws.ID).CurrentCompute
+		entities[ws.ID] = provisioner.Entity(provisioner.Name(given[compute]), compute)
 
-		home, err := provisioner.Ensure(t.Context(), given[compute], compute)
-		if err != nil {
-			t.Fatalf("read %s's key back: %v", ws.Name, err)
-		}
-
-		entities[ws.ID] = home.Entity
-
-		if homes.adminKeyring != "" && !keyThere(t, homes, home.Entity) {
-			t.Fatalf("%s's key, client.%s, is not there before its destroy", ws.Name, home.Entity)
+		if !keyThere(t, homes, entities[ws.ID]) {
+			t.Fatalf("%s's key, client.%s, is not there before its destroy", ws.Name, entities[ws.ID])
 		}
 	}
 
@@ -581,12 +602,12 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		return workspaceIn(t, s, a.ID).State == workspace.StateDestroyed
 	})
 
-	if homes.adminKeyring != "" && keyThere(t, homes, entities[a.ID]) {
+	if keyThere(t, homes, entities[a.ID]) {
 		t.Errorf("A's compute's key, client.%s, outlived its destroy", entities[a.ID])
 	}
 
 	for _, ws := range []workspace.Workspace{b, a2} {
-		if homes.adminKeyring != "" && !keyThere(t, homes, entities[ws.ID]) {
+		if !keyThere(t, homes, entities[ws.ID]) {
 			t.Errorf("destroying A revoked %s's key, client.%s", ws.Name, entities[ws.ID])
 		}
 	}
@@ -600,7 +621,9 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 
 	// THE OTHER TWO DESTROYED AS A IS, through the controller while it runs, so each compute's
 	// key is revoked by its node rather than left to the cluster's teardown.
-	for _, ws := range []struct {
+	remaining := []workspace.Workspace{b, a2}
+
+	for i, ws := range []struct {
 		id, owner string
 	}{{b.ID, "hubot"}, {a2.ID, "octocat"}} {
 		if err := ctl.Request(t.Context(), ws.id, workspace.RequestDestroy, ws.owner); err != nil {
@@ -611,8 +634,15 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 			return workspaceIn(t, s, ws.id).State == workspace.StateDestroyed
 		})
 
-		if homes.adminKeyring != "" && keyThere(t, homes, entities[ws.id]) {
+		if keyThere(t, homes, entities[ws.id]) {
 			t.Errorf("workspace %s's key, client.%s, outlived its destroy", ws.id, entities[ws.id])
+		}
+
+		// AND ONLY ITS OWN: every workspace not yet destroyed keeps its key.
+		for _, other := range remaining[i+1:] {
+			if !keyThere(t, homes, entities[other.ID]) {
+				t.Errorf("destroying %s revoked %s's key, client.%s", ws.id, other.Name, entities[other.ID])
+			}
 		}
 	}
 }

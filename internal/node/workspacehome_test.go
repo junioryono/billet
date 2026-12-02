@@ -44,7 +44,7 @@ func TestAHomeANodeCannotAttachIsRefusedUnasked(t *testing.T) {
 	}
 
 	// NOT ATTEMPTED, which the plane reads to place the start elsewhere.
-	if !res.Workspace.NotAttempted {
-		t.Errorf("a home this node cannot attach answered %+v, want not attempted", res.Workspace)
+	if !res.Workspace.NotAttempted || res.Workspace.Stopped || res.Workspace.NothingStarted {
+		t.Errorf("a home this node cannot attach answered %+v, want not attempted and nothing else", res.Workspace)
 	}
 }

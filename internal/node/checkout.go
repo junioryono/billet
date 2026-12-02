@@ -157,7 +157,13 @@ func (r *Runner) workspaceDestroySaved(ctx context.Context, cmd nodeapi.Workspac
 	}
 
 	if !found {
-		// ANY OTHER ABSENCE is a checkout nobody can ask now, never one that is saved.
+		// ANY OTHER ABSENCE is a checkout nobody can ask now, never one that is saved. It is
+		// still the provider's proof its VMM is gone, so the compute's home is let go of
+		// before the answer, as a destroy would: a process that stopped it and failed its
+		// revoke may not be this one.
+		if err := r.releaseHome(ctx, cmd.Compute, nil); err != nil {
+			return err
+		}
 
 		out.CheckoutUnread = true
 
