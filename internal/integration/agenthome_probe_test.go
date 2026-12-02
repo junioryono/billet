@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -584,9 +585,19 @@ func (s *standInTokens) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, "the stand-in could not encode its answer", http.StatusInternalServerError)
+
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+
+	// THE ANSWER HAS BEGUN, so a body that cannot be written is a caller gone, which the
+	// caller's own read reports.
+	_, _ = w.Write(append(body, '\n')) //nolint:errcheck // the status is sent; a failed body is the caller's to see
 }
 
 // standInCredentials is the stand-in login file: the token the next refresh posts, and the
@@ -609,7 +620,9 @@ const (
 	outcomeAhead       = "other_guest_ahead"
 )
 
-func runRefreshProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
+func runRefreshProbe(t *testing.T, dir, _ string, emit func(probeLine)) {
+	t.Helper()
+
 	endpoint := probeEnv(t, "BILLET_AGENTHOME_TOKEN_URL")
 	trials := probeInt(t, "BILLET_AGENTHOME_TRIALS", 100)
 	start := time.UnixMilli(int64(probeInt(t, "BILLET_AGENTHOME_START_MS", 0)))
@@ -640,7 +653,7 @@ func runRefreshProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 		// AND, WITH A BARRIER, NOT BEFORE THE OTHER GUEST IS READY FOR THE SAME TRIAL: a
 		// schedule alone lets a guest whose trials ran long drift a trial behind, and two
 		// guests a trial apart never contend.
-		if guests > 1 && !standInBarrier(endpoint, k, guests) {
+		if guests > 1 && !standInBarrier(t.Context(), endpoint, k, guests) {
 			emit(probeLine{Trial: k, Outcome: outcomeCouldNotTel, Detail: "the other guest never reached the trial"})
 
 			indeterminate++
@@ -649,7 +662,7 @@ func runRefreshProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 		}
 
 		began := time.Now()
-		r := refreshTrial(client, endpoint, creds, k, opts, stall, write)
+		r := refreshTrial(t.Context(), client, endpoint, creds, k, opts, stall, write)
 
 		if r.outcome == outcomeCouldNotTel || r.outcome == outcomeAhead {
 			indeterminate++
@@ -680,10 +693,16 @@ func runRefreshProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 //
 // ITS OWN CLIENT, longer than the endpoint's own wait: the other guest's trial before may run
 // for tens of seconds at a long round trip.
-func standInBarrier(endpoint string, trial, guests int) bool {
+func standInBarrier(ctx context.Context, endpoint string, trial, guests int) bool {
 	client := &http.Client{Timeout: 5 * time.Minute}
 
-	resp, err := client.Post(fmt.Sprintf("%s/barrier?trial=%d&guests=%d", endpoint, trial, guests), "", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		fmt.Sprintf("%s/barrier?trial=%d&guests=%d", endpoint, trial, guests), http.NoBody)
+	if err != nil {
+		return false
+	}
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}
@@ -697,7 +716,7 @@ func standInBarrier(endpoint string, trial, guests int) bool {
 // adopt a refresh another holder made for this trial, otherwise post the file's token and
 // write what comes back, then let go. stall holds it between the read and the post with its
 // renewals stopped, as a suspended process does.
-func refreshTrial(client *http.Client, endpoint, creds string, trial int, opts dirLockOptions,
+func refreshTrial(ctx context.Context, client *http.Client, endpoint, creds string, trial int, opts dirLockOptions,
 	stall time.Duration, write string,
 ) trialResult {
 	lock, err := acquireDirLock(creds+".lock", opts)
@@ -709,7 +728,7 @@ func refreshTrial(client *http.Client, endpoint, creds string, trial int, opts d
 		return trialResult{outcome: outcomeCouldNotTel, detail: err.Error()}
 	}
 
-	outcome, detail := refreshHeld(client, endpoint, creds, trial, lock, stall, write)
+	outcome, detail := refreshHeld(ctx, client, endpoint, creds, trial, lock, stall, write)
 
 	// THE VERDICT IS READ AFTER THE RELEASE, which is where a lock lost within one renewal
 	// period is found.
@@ -740,7 +759,7 @@ type trialResult struct {
 }
 
 // refreshHeld is a trial's work while it holds the lock.
-func refreshHeld(client *http.Client, endpoint, creds string, trial int, lock *dirLock, stall time.Duration,
+func refreshHeld(ctx context.Context, client *http.Client, endpoint, creds string, trial int, lock *dirLock, stall time.Duration,
 	write string,
 ) (string, string) {
 	raw, err := os.ReadFile(creds)
@@ -768,7 +787,15 @@ func refreshHeld(client *http.Client, endpoint, creds string, trial int, lock *d
 		lock.pause(false)
 	}
 
-	resp, err := client.PostForm(endpoint+"/token", url.Values{"refresh_token": {c.RefreshToken}})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/token",
+		strings.NewReader(url.Values{"refresh_token": {c.RefreshToken}}.Encode()))
+	if err != nil {
+		return outcomeCouldNotTel, "build the refresh: " + err.Error()
+	}
+
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return outcomeCouldNotTel, "post the refresh: " + err.Error()
 	}
@@ -856,9 +883,11 @@ func writeDocument(path string, data []byte, how string) error {
 // ---- append ----
 
 func runAppendProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
+	t.Helper()
+
 	count := probeInt(t, "BILLET_AGENTHOME_APPENDS", 500)
 	size := probeInt(t, "BILLET_AGENTHOME_APPEND_BYTES", 2048)
-	sync := os.Getenv("BILLET_AGENTHOME_FSYNC") == "1"
+	fsync := os.Getenv("BILLET_AGENTHOME_FSYNC") == "1"
 
 	path := filepath.Join(dir, "projects", "-work-agenthome", guest+"-"+strconv.FormatInt(time.Now().UnixNano(), 36)+".jsonl")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -870,7 +899,7 @@ func runAppendProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
 	for i := range count {
 		began := time.Now()
 
-		if err := appendOnce(path, appendLine(i, size), sync); err != nil {
+		if err := appendOnce(path, appendLine(i, size), fsync); err != nil {
 			emit(probeLine{Outcome: outcomeCouldNotTel, Detail: err.Error()})
 			t.Fatalf("append: %v", err)
 		}
@@ -918,7 +947,7 @@ func appendLines(count, size int) []byte {
 
 // appendOnce opens, appends one line and closes, as the agent appends a transcript line,
 // syncing first when asked.
-func appendOnce(path string, line []byte, sync bool) error {
+func appendOnce(path string, line []byte, fsync bool) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 	if err != nil {
 		return err
@@ -930,7 +959,7 @@ func appendOnce(path string, line []byte, sync bool) error {
 		return err
 	}
 
-	if sync {
+	if fsync {
 		if err := f.Sync(); err != nil {
 			_ = f.Close()
 
@@ -966,6 +995,8 @@ func percentiles(samples []time.Duration) map[string]float64 {
 // ---- rewrite ----
 
 func runRewriteProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
+	t.Helper()
+
 	rounds := probeInt(t, "BILLET_AGENTHOME_ROUNDS", 200)
 	locked := os.Getenv("BILLET_AGENTHOME_LOCKED") == "1"
 	write := os.Getenv("BILLET_AGENTHOME_WRITE")
@@ -1063,6 +1094,8 @@ func readDocument(path string) (map[string]int, error) {
 // ---- link cut ----
 
 func runLinkCutProbe(t *testing.T, dir, guest string, emit func(probeLine)) {
+	t.Helper()
+
 	duration := probeMillis(t, "BILLET_AGENTHOME_DURATION_MS", 10*time.Minute)
 	every := probeMillis(t, "BILLET_AGENTHOME_EVERY_MS", 500*time.Millisecond)
 	path := filepath.Join(dir, "projects", "-work-agenthome", "linkcut-"+guest+".jsonl")

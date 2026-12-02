@@ -142,9 +142,41 @@ func TestAgentHomeLockASkewedClockTakesALiveLock(t *testing.T) {
 			t.Error("the holder's renewal did not see its lock taken")
 		}
 
-		_ = thief.release()
-		_ = holder.release()
+		if err := thief.release(); err != nil {
+			t.Errorf("the thief's release: %v", err)
+		}
+
+		if err := holder.release(); err != nil {
+			t.Errorf("the holder's release: %v", err)
+		}
 	})
+}
+
+func TestAgentHomeFindsTheOneTapALaunchAdded(t *testing.T) {
+	t.Parallel()
+
+	if got, err := onlyNew([]string{"bt-1", "bt-2"}, []string{"bt-2", "bt-1", "bt-7"}); err != nil || got != "bt-7" {
+		t.Errorf("one new member: %q, %v", got, err)
+	}
+
+	for _, after := range [][]string{{"bt-1"}, {"bt-1", "bt-3", "bt-4"}} {
+		if _, err := onlyNew([]string{"bt-1"}, after); err == nil {
+			t.Errorf("members %v after [bt-1] named one tap", after)
+		}
+	}
+}
+
+func TestAgentHomeTakesOnlyNumberedRequests(t *testing.T) {
+	t.Parallel()
+
+	for name, want := range map[string]bool{
+		"001.json": true, "12000.json": true, "001.result.json": false, "ready": false,
+		"notes.json": false, "001.json.tmp": false, "../001.json": false,
+	} {
+		if got := requestName.MatchString(name); got != want {
+			t.Errorf("%q: %v, want %v", name, got, want)
+		}
+	}
 }
 
 func TestAgentHomeTokensRotateAndCountAReuseAsALogout(t *testing.T) {
@@ -238,16 +270,16 @@ func TestAgentHomeASecondRefresherAdoptsTheFirstsRefresh(t *testing.T) {
 	client := &http.Client{Transport: handlerTransport{tokens}}
 	opts := lockOptions(time.Hour, time.Now)
 
-	if r := refreshTrial(client, "http://tokens", creds, 1, opts, 0, "rename"); r.outcome != outcomeRefreshed ||
+	if r := refreshTrial(t.Context(), client, "http://tokens", creds, 1, opts, 0, "rename"); r.outcome != outcomeRefreshed ||
 		r.compromised != "" || r.attempts != 1 {
 		t.Fatalf("the first refresher: %+v", r)
 	}
 
-	if r := refreshTrial(client, "http://tokens", creds, 1, opts, 0, "rename"); r.outcome != outcomeAdopted {
+	if r := refreshTrial(t.Context(), client, "http://tokens", creds, 1, opts, 0, "rename"); r.outcome != outcomeAdopted {
 		t.Fatalf("the second refresher of the same trial: %+v", r)
 	}
 
-	if r := refreshTrial(client, "http://tokens", creds, 2, opts, 0, "inplace"); r.outcome != outcomeRefreshed {
+	if r := refreshTrial(t.Context(), client, "http://tokens", creds, 2, opts, 0, "inplace"); r.outcome != outcomeRefreshed {
 		t.Fatalf("the next trial: %+v", r)
 	}
 
@@ -285,12 +317,12 @@ func TestAgentHomeAStalledHolderIsLoggedOut(t *testing.T) {
 		stalled := make(chan trialResult, 1)
 
 		go func() {
-			stalled <- refreshTrial(client, "http://tokens", creds, 1, waiting, 3*stale, "rename")
+			stalled <- refreshTrial(t.Context(), client, "http://tokens", creds, 1, waiting, 3*stale, "rename")
 		}()
 
 		time.Sleep(time.Second)
 
-		second := refreshTrial(client, "http://tokens", creds, 1, waiting, 0, "rename")
+		second := refreshTrial(t.Context(), client, "http://tokens", creds, 1, waiting, 0, "rename")
 		if second.outcome != outcomeRefreshed || second.steals != 1 || second.compromised != "" {
 			t.Fatalf("the second refresher: %+v; want refreshed after taking the stale lock, still its own", second)
 		}
@@ -625,7 +657,7 @@ func TestAgentHomeStandInsAnswerOnlyTheGuests(t *testing.T) {
 		{"[::ffff:10.252.0.54]:40000", http.StatusTeapot},
 		{"not an address", http.StatusForbidden},
 	} {
-		r := httptest.NewRequest(http.MethodGet, "/latest/meta-data/billet/home", nil)
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/latest/meta-data/billet/home", http.NoBody)
 		r.RemoteAddr = tc.from
 
 		w := httptest.NewRecorder()

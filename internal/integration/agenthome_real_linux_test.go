@@ -409,8 +409,9 @@ func serveAgentHomeHost(t *testing.T, addr string, guests netip.Prefix, doc stri
 	}
 
 	meta := http.NewServeMux()
+	// A BODY THAT CANNOT BE WRITTEN is a guest gone mid-answer, which its own read reports.
 	meta.HandleFunc("PUT /latest/api/token", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, "agenthome-session")
+		_, _ = io.WriteString(w, "agenthome-session") //nolint:errcheck // the guest's read reports a failed answer
 	})
 	meta.HandleFunc("GET /latest/meta-data/billet/"+agentauth.MetadataHome, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Metadata-Token") != "agenthome-session" {
@@ -419,19 +420,32 @@ func serveAgentHomeHost(t *testing.T, addr string, guests netip.Prefix, doc stri
 			return
 		}
 
-		_, _ = io.WriteString(w, doc)
+		_, _ = io.WriteString(w, doc) //nolint:errcheck // the guest's read reports a failed answer
 	})
 
 	// FIXED PORTS, so the session network's input rules can admit these two and nothing
 	// else of the host's.
 	listen := func(h http.Handler, port string) (string, func()) {
-		ln, err := net.Listen("tcp", net.JoinHostPort(addr, port))
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", net.JoinHostPort(addr, port))
 		if err != nil {
 			t.Fatalf("listen on the session bridge: %v", err)
 		}
 
 		srv := &http.Server{Handler: onlyGuests(host, guests, h), ReadHeaderTimeout: 10 * time.Second}
-		go func() { _ = srv.Serve(ln) }()
+		served := make(chan error, 1)
+
+		go func() { served <- srv.Serve(ln) }()
+
+		// A SERVER THAT STOPPED FOR ANY REASON BUT ITS CLOSE says so, once the run is over.
+		t.Cleanup(func() {
+			select {
+			case err := <-served:
+				if !errors.Is(err, http.ErrServerClosed) {
+					t.Errorf("the stand-in on %s stopped: %v", port, err)
+				}
+			default:
+			}
+		})
 
 		t.Cleanup(func() { _ = srv.Close() })
 
@@ -719,7 +733,8 @@ func unshape(ctx context.Context, g *agentHomeGuest) error {
 		{"tc", "qdisc", "del", "dev", g.tap, "ingress"},
 		{"ip", "link", "del", g.ifb},
 	} {
-		_ = exec.CommandContext(ctx, c[0], c[1:]...).Run()
+		// EACH MAY FIND NOTHING TO REMOVE; what is left is judged below, not here.
+		_ = exec.CommandContext(ctx, c[0], c[1:]...).Run() //nolint:errcheck // the verification below decides
 	}
 
 	out, err := exec.CommandContext(ctx, "tc", "qdisc", "show", "dev", g.tap).CombinedOutput()
@@ -962,6 +977,8 @@ type loginBridge struct {
 }
 
 func lendTerminal(t *testing.T, p *firecracker.Provider, instance string) (*loginBridge, error) {
+	t.Helper()
+
 	path := os.Getenv("BILLET_AGENTHOME_LOGIN_SOCKET")
 	uid, err := strconv.Atoi(os.Getenv("BILLET_AGENTHOME_LOGIN_UID"))
 
@@ -980,7 +997,7 @@ func lendTerminal(t *testing.T, p *firecracker.Provider, instance string) (*logi
 
 	// 0600 FROM ITS CREATION, by the umask, so no one connects before it is the owner's.
 	old := syscall.Umask(0o177)
-	ln, err := net.Listen("unix", path)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
 	syscall.Umask(old)
 
 	if err != nil {
@@ -1037,9 +1054,15 @@ func lendTerminal(t *testing.T, p *firecracker.Provider, instance string) (*logi
 			b.mu.Unlock()
 
 			// THE AGENTS' HOMES, so what the owner signs in to is the shared home.
-			_ = relay.WriteFrame(stream, relay.KindData, []byte(
+			if err := relay.WriteFrame(stream, relay.KindData, []byte(
 				"exec env CLAUDE_CONFIG_DIR=/home/runner/agenthome/claude CODEX_HOME=/home/runner/agenthome/codex "+
-					"PATH=/usr/local/bin:/usr/bin:/bin bash -l\n"))
+					"PATH=/usr/local/bin:/usr/bin:/bin bash -l\n")); err != nil {
+				// A TERMINAL NOT IN THE SHARED HOME is no place to sign in.
+				_ = stream.Close()
+				_ = conn.Close()
+
+				continue
+			}
 
 			b.wg.Go(func() { relay.Bridge(ctx, conn, stream) })
 		}

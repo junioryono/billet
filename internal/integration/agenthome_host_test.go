@@ -19,7 +19,7 @@ import (
 
 // requestName is a control request's file name, NNN.json: the only files the harness takes
 // as requests, or removes from its control directory.
-var requestName = regexp.MustCompile(`^[0-9]+\.json$`)
+var requestName = regexp.MustCompile(`^\d+\.json$`)
 
 // onlyGuests answers only a caller whose address is in the guests' prefix and is not the
 // host's own, which is the address any process on the host would connect from.
@@ -90,7 +90,7 @@ func scriptCommand(script, tag string, limitSeconds int) string {
 
 	b.WriteString(": > " + file + ".b64\n")
 
-	for len(enc) > 0 {
+	for enc != "" {
 		n := min(len(enc), 1000)
 		b.WriteString("printf %s '" + enc[:n] + "' >> " + file + ".b64\n")
 		enc = enc[n:]

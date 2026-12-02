@@ -23,7 +23,7 @@ func TestAgentHomeLoginClient(t *testing.T) {
 		t.Skip("BILLET_AGENTHOME_LOGIN_CLIENT is unset; this is the owner's terminal for TestRealAgentHomeFromTwoGuests")
 	}
 
-	conn, err := net.Dial("unix", socket)
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "unix", socket)
 	if err != nil {
 		t.Fatalf("reach guest A's terminal: %v", err)
 	}
