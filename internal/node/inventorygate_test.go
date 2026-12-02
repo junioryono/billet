@@ -121,8 +121,9 @@ func TestAnEmptyRecoveryStillAsksItsPlane(t *testing.T) {
 
 	ledger.down.Store(false)
 
-	if err := r.Recover(t.Context()); err != nil || !r.recovered.Load() {
-		t.Fatalf("an empty recovery its plane accepted returned %v (recovered %v)", err, r.recovered.Load())
+	if err := r.Recover(t.Context()); err != nil || !r.recovered.Load() || ledger.asked.Load() != 2 {
+		t.Fatalf("an empty recovery its plane accepted returned %v (recovered %v, asked %d times, want 2)",
+			err, r.recovered.Load(), ledger.asked.Load())
 	}
 }
 
