@@ -415,6 +415,8 @@ type Workspace struct {
 	Network        string
 	TokenRefusal   string
 	SecretsRefusal string
+	RequestGuarded int64
+	RemovalRefusal string
 }
 
 type WorkspaceCompute struct {

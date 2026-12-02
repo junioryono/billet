@@ -1,0 +1,12 @@
+{
+  "BrowserStart.learn": {
+    "session": "BrowserStart.session",
+    "identity": "BrowserStart.identity",
+    "learn": true
+  },
+  "BrowserStart.open": {
+    "session": "BrowserStart.session",
+    "identity": "BrowserStart.identity",
+    "open": true
+  }
+}

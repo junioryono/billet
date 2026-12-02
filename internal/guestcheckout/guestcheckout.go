@@ -1,0 +1,457 @@
+// Package guestcheckout is how a workspace's node and control plane learn what its
+// guest's checkout holds that is nowhere else (#1039): changes not committed and commits
+// not on the remote, as the guest's git reports them. `billet guest checkout serve` in
+// the guest answers; the node's provider and, through a relay stream, the control plane
+// ask.
+//
+// THE PROTOCOL IS ONE REQUEST AND ONE ANSWER ON VSOCK Port. The asker writes one line,
+// "report" or "freeze"; the guest answers one line, a Report as JSON. A report is read
+// and changes nothing. A freeze first holds every write to the checkout (FIFREEZE),
+// then reports, and keeps the checkout frozen until the connection closes or
+// FreezeBound passes, whichever is first: the node stops the workspace's VMM while it
+// holds the connection, so a clean answer and the destroy it allows see the same
+// checkout (#1062's review of #517).
+//
+// WHAT THE GUEST SAYS IS ITS GUEST'S CLAIM, labelled so wherever it is shown, bounded,
+// and decides nothing but that guest's own removal: an answer the asker cannot read, or
+// any answer but "saved", refuses the removal it was asked for.
+//
+// A leaf: the standard library, and x/sys/unix for the guest's listener and its freeze.
+package guestcheckout
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+// Port is the guest's checkout service's vsock port: below 1024, so a process in the
+// guest without CAP_NET_BIND_SERVICE cannot bind it (measured for 1008 and 1023 on the
+// guest kernel, guestsecrets.Port), beside the secrets' receiver's 1008.
+const Port = 1009
+
+// The requests, each one line.
+const (
+	// RequestReport asks what the checkout holds, and changes nothing.
+	RequestReport = "report"
+	// RequestFreeze holds every write to the checkout, then asks what it holds, and
+	// keeps it held until the connection closes or FreezeBound passes.
+	RequestFreeze = "freeze"
+)
+
+// State is what a report says of the checkout.
+type State string
+
+const (
+	// Saved is a checkout that holds nothing that is nowhere else.
+	Saved State = "saved"
+	// Unsaved is one that holds changes not committed or commits not on the remote.
+	Unsaved State = "unsaved"
+	// Unread is one whose contents the guest could not tell, for a closed reason.
+	Unread State = "unread"
+)
+
+// Why a checkout is unread: a closed set, so an asker names one without quoting the
+// guest.
+const (
+	// WhyNoCheckout is a guest with no checkout mounted where it is served.
+	WhyNoCheckout = "no_checkout"
+	// WhyOwner is a checkout whose owner git cannot be run as.
+	WhyOwner = "owner"
+	// WhyGit is git failing, or not answering within GitBound.
+	WhyGit = "git"
+	// WhySubmodules is a repository holding submodules, which git would read under
+	// each submodule's own configuration.
+	WhySubmodules = "submodules"
+	// WhyFreeze is a checkout whose writes could not be held.
+	WhyFreeze = "freeze"
+	// WhyBusy is a freeze asked while another holds the checkout.
+	WhyBusy = "busy"
+	// WhyRequest is a request the guest does not know.
+	WhyRequest = "request"
+)
+
+var whys = map[string]bool{
+	WhyNoCheckout: true, WhyOwner: true, WhyGit: true, WhySubmodules: true, WhyFreeze: true, WhyBusy: true,
+	WhyRequest: true,
+}
+
+// The bounds, sized from what was measured on 2026-12-01 on the shared Linux host
+// (git 2.43.0, a loop-mounted ext4 as the checkout, its owner not root): a frozen
+// checkout's status and log together took 30 ms, and nothing written while it was
+// frozen landed until it was thawed.
+const (
+	// GitBound is how long one report's git may take, all of it.
+	GitBound = 10 * time.Second
+	// AnswerBound is how long an asker waits for the answer to its request.
+	AnswerBound = GitBound + 3*time.Second
+	// FreezeBound is the most a checkout stays frozen, from the moment it was frozen,
+	// whatever the asker does: a node that stops answering never leaves its guest
+	// unable to write.
+	FreezeBound = 20 * time.Second
+	// StopWithin is the most a node may take, from writing "freeze", to signal the
+	// workspace's VMM: the guest freezes after it reads the request, so its own bound
+	// ends later than this one by the margin at least.
+	StopWithin = FreezeBound - 5*time.Second
+)
+
+// The bounds a report is held to.
+const (
+	// MaxNamed is the most names a report gives of each kind, the rest counted.
+	MaxNamed = 50
+	// MaxName is the most bytes a name is given.
+	MaxName = 200
+	// maxAnswer bounds an answer's line: every name at its longest with JSON's escapes
+	// around it, well past what MaxNamed and MaxName allow.
+	maxAnswer = 64 << 10
+	// maxRequest bounds a request's line.
+	maxRequest = 16
+)
+
+// Report is what the guest's checkout holds that is nowhere else, as the guest says.
+type Report struct {
+	State State `json:"state"`
+	// Uncommitted are paths with changes not committed, and UncommittedMore how many
+	// more there are.
+	Uncommitted     []string `json:"uncommitted,omitempty"`
+	UncommittedMore int      `json:"uncommitted_more,omitempty"`
+	// Unpushed are commits on no remote-tracking ref, each its short id and subject, and
+	// UnpushedMore how many more.
+	Unpushed     []string `json:"unpushed,omitempty"`
+	UnpushedMore int      `json:"unpushed_more,omitempty"`
+	// Why is an unread report's reason, one of the closed set.
+	Why string `json:"why,omitempty"`
+}
+
+// ErrMalformed is an answer that is not a report this package writes.
+var ErrMalformed = errors.New("guestcheckout: the guest's answer is not a report")
+
+// Check refuses a report this package would not write: a state outside the set, names
+// for a saved or an unread checkout, an unsaved one naming nothing, too many names, a
+// name too long or not printable UTF-8, a count below zero, or a reason outside the set.
+// Its words quote nothing of the report.
+func (r Report) Check() error {
+	named := len(r.Uncommitted) + len(r.Unpushed) + r.UncommittedMore + r.UnpushedMore
+
+	switch {
+	case r.UncommittedMore < 0 || r.UnpushedMore < 0:
+		return fmt.Errorf("%w: a count below zero", ErrMalformed)
+	case len(r.Uncommitted) > MaxNamed || len(r.Unpushed) > MaxNamed:
+		return fmt.Errorf("%w: more than %d names of a kind", ErrMalformed, MaxNamed)
+	}
+
+	for _, names := range [][]string{r.Uncommitted, r.Unpushed} {
+		for _, n := range names {
+			if n == "" || len(n) > MaxName || !printable(n) {
+				return fmt.Errorf("%w: a name that is empty, longer than %d bytes or not printable", ErrMalformed,
+					MaxName)
+			}
+		}
+	}
+
+	switch r.State {
+	case Saved:
+		if named != 0 || r.Why != "" {
+			return fmt.Errorf("%w: a saved checkout that names something", ErrMalformed)
+		}
+	case Unsaved:
+		if named == 0 || r.Why != "" {
+			return fmt.Errorf("%w: an unsaved checkout that names nothing", ErrMalformed)
+		}
+	case Unread:
+		if named != 0 || !whys[r.Why] {
+			return fmt.Errorf("%w: an unread checkout without one reason of the set", ErrMalformed)
+		}
+	default:
+		return fmt.Errorf("%w: a state outside the set", ErrMalformed)
+	}
+
+	return nil
+}
+
+// printable says s is UTF-8 with no control character.
+func printable(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// Name is s as a report may give it: printable, its control characters and invalid
+// bytes each a '?', and at most MaxName bytes, cut at a rune's start.
+func Name(s string) string {
+	var b strings.Builder
+
+	for _, r := range strings.ToValidUTF8(s, "?") {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			r = '?'
+		}
+
+		if b.Len()+utf8.RuneLen(r) > MaxName {
+			break
+		}
+
+		b.WriteRune(r)
+	}
+
+	return b.String()
+}
+
+// unread is a report of why the checkout could not be read.
+func unread(why string) Report { return Report{State: Unread, Why: why} }
+
+// Encode is r as one line of the protocol, its newline included. HTML's characters are
+// not escaped, so a name's encoding is bounded by twice its length.
+func Encode(r Report) ([]byte, error) {
+	if err := r.Check(); err != nil {
+		return nil, err
+	}
+
+	var b bytes.Buffer
+
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+
+	if err := enc.Encode(r); err != nil {
+		return nil, fmt.Errorf("guestcheckout: encode a report: %w", err)
+	}
+
+	if b.Len() > maxAnswer {
+		return nil, fmt.Errorf("guestcheckout: a report of %d bytes, more than %d", b.Len(), maxAnswer)
+	}
+
+	return b.Bytes(), nil
+}
+
+// ReadReport reads one answer from r: one line of at most maxAnswer bytes, one JSON
+// object naming only a report's members, that Check accepts. Anything else is
+// ErrMalformed, and its words quote nothing the guest wrote. The caller bounds the
+// time.
+func ReadReport(r io.Reader) (Report, error) {
+	line, err := readLine(bufio.NewReader(r), maxAnswer)
+	if err != nil {
+		return Report{}, err
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+
+	var rep Report
+	if err := dec.Decode(&rep); err != nil {
+		return Report{}, fmt.Errorf("%w: it is not one JSON report", ErrMalformed)
+	}
+
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return Report{}, fmt.Errorf("%w: it holds more than one JSON value", ErrMalformed)
+	}
+
+	if err := rep.Check(); err != nil {
+		return Report{}, err
+	}
+
+	return rep, nil
+}
+
+// readLine reads one line of at most limit bytes, without its newline.
+func readLine(r *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+
+	for len(line) <= limit {
+		b, err := r.ReadByte()
+		if err != nil {
+			return nil, fmt.Errorf("guestcheckout: read a line: %w", err)
+		}
+
+		if b == '\n' {
+			return line, nil
+		}
+
+		line = append(line, b)
+	}
+
+	return nil, fmt.Errorf("%w: a line longer than %d bytes", ErrMalformed, limit)
+}
+
+// Ask writes request and reads the guest's answer. The caller bounds the time, and
+// holds stream open for as long as a freeze is to last.
+func Ask(stream io.ReadWriter, request string) (Report, error) {
+	if request != RequestReport && request != RequestFreeze {
+		return Report{}, fmt.Errorf("guestcheckout: %q is not a request", request)
+	}
+
+	if _, err := io.WriteString(stream, request+"\n"); err != nil {
+		return Report{}, fmt.Errorf("guestcheckout: write %q: %w", request, err)
+	}
+
+	return ReadReport(stream)
+}
+
+// Checkout is what the service reports and freezes: the guest's checkout, or a test's.
+type Checkout interface {
+	// Report is what the checkout holds, within ctx: an unread report for anything it
+	// cannot tell, never an error.
+	Report(ctx context.Context) Report
+	// Freeze holds every write to the checkout, and answers what lets them go again,
+	// which is safe to call more than once and from any goroutine.
+	Freeze() (thaw func(), err error)
+}
+
+// Server answers the requests one checkout is asked: a report at any time, and one
+// freeze at a time.
+type Server struct {
+	Checkout Checkout
+	// FreezeBound and GitBound default to the package's.
+	FreezeBound time.Duration
+	GitBound    time.Duration
+	// Thawed, when set, is told each freeze has been let go, for a test.
+	Thawed func()
+
+	freezing sync.Mutex
+}
+
+// requestBound is how long a connection may take to say what it asks.
+const requestBound = 5 * time.Second
+
+// deadliner is a stream that can be given deadlines: a vsock connection, a pipe.
+type deadliner interface {
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+}
+
+// Answer answers one connection: it reads the request, and answers it. A freeze is let
+// go on every path out of here: an answer that is not "saved", a failed write, the
+// connection closing or sending anything, FreezeBound passing, or ctx ending.
+func (s *Server) Answer(ctx context.Context, stream io.ReadWriter) error {
+	freezeBound, gitBound := s.FreezeBound, s.GitBound
+	if freezeBound <= 0 {
+		freezeBound = FreezeBound
+	}
+
+	if gitBound <= 0 {
+		gitBound = GitBound
+	}
+
+	d, bounded := stream.(deadliner)
+	if bounded {
+		if err := d.SetReadDeadline(time.Now().Add(requestBound)); err != nil {
+			return fmt.Errorf("guestcheckout: bound the request: %w", err)
+		}
+	}
+
+	r := bufio.NewReader(stream)
+
+	line, err := readLine(r, maxRequest)
+	if err != nil {
+		return err
+	}
+
+	switch string(line) {
+	case RequestReport:
+		report, cancel := context.WithTimeout(ctx, gitBound)
+		defer cancel()
+
+		return s.write(stream, d, s.Checkout.Report(report))
+	case RequestFreeze:
+		return s.freeze(ctx, stream, r, d, freezeBound, gitBound)
+	default:
+		return s.write(stream, d, unread(WhyRequest))
+	}
+}
+
+// freeze answers a freeze, and holds it until the connection ends or its bound passes.
+func (s *Server) freeze(ctx context.Context, stream io.ReadWriter, r *bufio.Reader, d deadliner,
+	freezeBound, gitBound time.Duration,
+) error {
+	if !s.freezing.TryLock() {
+		return s.write(stream, d, unread(WhyBusy))
+	}
+	defer s.freezing.Unlock()
+
+	thawCheckout, err := s.Checkout.Freeze()
+	if err != nil {
+		return errors.Join(fmt.Errorf("guestcheckout: freeze the checkout: %w", err),
+			s.write(stream, d, unread(WhyFreeze)))
+	}
+
+	frozenAt := time.Now()
+
+	var once sync.Once
+
+	thaw := func() {
+		once.Do(func() {
+			thawCheckout()
+
+			if s.Thawed != nil {
+				s.Thawed()
+			}
+		})
+	}
+	defer thaw()
+
+	// LET GO AT ITS BOUND, WHATEVER THIS GOROUTINE IS DOING: a git that wrote to the
+	// frozen checkout waits uninterruptibly until it is thawed (measured 2026-12-01, a
+	// write's process ignored SIGTERM until the thaw), so neither its kill nor its wait
+	// may be what lets the freeze go.
+	timer := time.AfterFunc(freezeBound, thaw)
+	defer timer.Stop()
+
+	stop := context.AfterFunc(ctx, thaw)
+	defer stop()
+
+	report, cancel := context.WithTimeout(ctx, gitBound)
+	rep := s.Checkout.Report(report)
+
+	cancel()
+
+	if err := s.write(stream, d, rep); err != nil || rep.State != Saved {
+		return err
+	}
+
+	// HELD UNTIL THE ASKER LETS GO: it closes the connection (or its VMM is gone, which
+	// closes it), or writes anything, or the bound passes.
+	if d != nil {
+		if err := d.SetReadDeadline(frozenAt.Add(freezeBound)); err != nil {
+			return fmt.Errorf("guestcheckout: bound the freeze: %w", err)
+		}
+	}
+
+	_, _ = r.ReadByte()
+
+	return nil
+}
+
+// write writes one answer, bounded when the stream can be.
+func (s *Server) write(stream io.Writer, d deadliner, rep Report) error {
+	line, err := Encode(rep)
+	if err != nil {
+		// A REPORT THIS PACKAGE WOULD NOT WRITE is answered as git's failure.
+		line, _ = Encode(unread(WhyGit))
+	}
+
+	if d != nil {
+		if err := d.SetWriteDeadline(time.Now().Add(requestBound)); err != nil {
+			return fmt.Errorf("guestcheckout: bound the answer: %w", err)
+		}
+	}
+
+	if _, err := stream.Write(line); err != nil {
+		return fmt.Errorf("guestcheckout: write the answer: %w", err)
+	}
+
+	return nil
+}

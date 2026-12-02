@@ -187,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 67
+	Version = 68
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -896,6 +896,21 @@ const (
 	// registered at this version (alloc.WorkspaceWireVersion), so it can always be given
 	// its secrets. MinVersion does not move.
 	VersionWorkspaceSecrets = 67
+
+	// VersionWorkspaceCheckout is the version from which a node asks a workspace's guest
+	// what its checkout holds that is nowhere else (#1039): the plane opens a
+	// StreamWorkspaceCheckout to read it for a removal its owner asked without discard, and
+	// sends CommandWorkspaceDestroySaved to carry that removal out, which stops the VMM only
+	// once the guest, every write to its checkout held, reports it saved, and answers
+	// WorkspaceResult.CheckoutUnsaved or CheckoutUnread otherwise.
+	//
+	// REFUSED, NEVER REPORTED: an older node refuses the stream's kind (StreamUnknownKind),
+	// which the API answers as could-not-tell, and is never sent the command, which it would
+	// refuse by name; a removal whose node is below it is refused rather than carried out
+	// unread (alloc's guarded destroy, workspacectl). The command is a kind of its own, not
+	// a field of CommandWorkspaceDestroy, so no older node could read it as a plain destroy.
+	// MinVersion does not move.
+	VersionWorkspaceCheckout = 68
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

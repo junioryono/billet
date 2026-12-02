@@ -1,0 +1,101 @@
+WorkspaceCommand.compute tag omitempty
+WorkspaceCommand.compute string
+WorkspaceCommand.provider tag omitempty
+WorkspaceCommand.provider string
+WorkspaceCommand.workspace tag omitempty
+WorkspaceCommand.workspace string
+WorkspaceCommand.volume tag omitempty
+WorkspaceCommand.volume string
+WorkspaceCommand.owner tag omitempty
+WorkspaceCommand.owner string
+WorkspaceCommand.organisation tag omitempty
+WorkspaceCommand.organisation string
+WorkspaceCommand.repository tag omitempty
+WorkspaceCommand.repository string
+WorkspaceCommand.image tag omitempty
+WorkspaceCommand.image string
+WorkspaceCommand.vcpu tag omitempty
+WorkspaceCommand.vcpu int
+WorkspaceCommand.memory tag omitempty
+WorkspaceCommand.memory int64
+WorkspaceCommand.snapshot tag omitempty
+WorkspaceCommand.snapshot string
+WorkspaceCommand.golden tag omitempty
+WorkspaceCommand.golden pointer
+WorkspaceCommand.golden.deployment string
+WorkspaceCommand.golden.builder string
+WorkspaceCommand.golden.scope string
+WorkspaceCommand.golden.disk string
+WorkspaceCommand.golden.fingerprint string
+WorkspaceCommand.golden.record string
+WorkspaceCommand.golden.state string
+WorkspaceCommand.golden.memory string
+WorkspaceCommand.scope tag omitempty
+WorkspaceCommand.scope string
+WorkspaceCommand.generation tag omitempty
+WorkspaceCommand.generation string
+WorkspaceCommand.generation_evidence tag omitempty
+WorkspaceCommand.generation_evidence pointer
+WorkspaceCommand.generation_evidence.workspace string
+WorkspaceCommand.generation_evidence.generation string
+WorkspaceCommand.generation_evidence.source string
+WorkspaceCommand.generation_evidence.fingerprint string
+WorkspaceCommand.generation_evidence.record string
+WorkspaceCommand.generation_evidence.state string
+WorkspaceCommand.generation_evidence.memory string
+WorkspaceCommand.generation_evidence.system_snap string
+WorkspaceCommand.generation_evidence.volume_snap string
+WorkspaceCommand.view tag omitempty
+WorkspaceCommand.view string
+WorkspaceCommand.view_workspace tag omitempty
+WorkspaceCommand.view_workspace string
+WorkspaceCommand.view_snap tag omitempty
+WorkspaceCommand.view_snap string
+WorkspaceCommand.branch tag omitempty
+WorkspaceCommand.branch string
+WorkspaceCommand.generations tag omitempty
+WorkspaceCommand.generations slice
+WorkspaceCommand.generations[] string
+WorkspaceCommand.store tag omitempty
+WorkspaceCommand.store string
+WorkspaceCommand.builders tag omitempty
+WorkspaceCommand.builders slice
+WorkspaceCommand.builders[] string
+WorkspaceCommand.network tag omitempty
+WorkspaceCommand.network pointer
+WorkspaceCommand.network.allow slice
+WorkspaceCommand.network.allow[] string
+WorkspaceCommand.network.preview_ports slice
+WorkspaceCommand.network.preview_ports[] uint16
+WorkspaceCommand.network.previews tag omitempty
+WorkspaceCommand.network.previews slice
+WorkspaceCommand.network.previews[].port uint16
+WorkspaceCommand.network.previews[].url string
+WorkspaceCommand.deliveries tag omitempty
+WorkspaceCommand.deliveries slice
+WorkspaceCommand.deliveries[].kind string
+WorkspaceCommand.deliveries[].repository tag omitempty
+WorkspaceCommand.deliveries[].repository string
+WorkspaceCommand.deliveries[].token tag omitempty
+WorkspaceCommand.deliveries[].token pointer
+WorkspaceCommand.deliveries[].token string
+WorkspaceCommand.deliveries[].expires_at tag omitzero
+WorkspaceCommand.deliveries[].expires_at time
+WorkspaceCommand.deliveries[].secrets tag omitempty
+WorkspaceCommand.deliveries[].secrets pointer
+WorkspaceCommand.deliveries[].secrets.epoch int64
+WorkspaceCommand.deliveries[].secrets.sequence int64
+WorkspaceCommand.deliveries[].secrets.entries slice
+WorkspaceCommand.deliveries[].secrets.entries[].target string
+WorkspaceCommand.deliveries[].secrets.entries[].name string
+WorkspaceCommand.deliveries[].secrets.entries[].value pointer
+WorkspaceCommand.deliveries[].secrets.entries[].value.b pointer
+WorkspaceCommand.deliveries[].secrets.entries[].value.b bytes
+WorkspaceCommand.browser tag omitempty
+WorkspaceCommand.browser pointer
+WorkspaceCommand.browser.session string
+WorkspaceCommand.browser.identity string
+WorkspaceCommand.browser.learn tag omitempty
+WorkspaceCommand.browser.learn bool
+WorkspaceCommand.browser.open tag omitempty
+WorkspaceCommand.browser.open bool

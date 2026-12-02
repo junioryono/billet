@@ -444,8 +444,29 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 // owner or an operator. It is the only thing that may lead to a suspend, a resume or
 // a deletion (ADR-017): idle time never does.
 func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspace.Request, by string) error {
+	return a.requestWorkspace(ctx, id, req, by, false)
+}
+
+// RequestRemoval records a destroy, guarded when it is its owner's removal without
+// discard (#1039): carried out only once its guest, every write to its checkout held,
+// reports the checkout saved (Workspace.GuardedRemoval). A guarded removal is taken only
+// by a running workspace with no other request outstanding, so one refused when it is
+// carried out takes no suspend or resume down with it. An unguarded removal (discard, an
+// operator's, billet's own) outranks every other request, a guarded removal outstanding
+// among them; a guarded one asked while any removal is outstanding is that one.
+func (a *Allocator) RequestRemoval(ctx context.Context, id, by string, guarded bool) error {
+	return a.requestWorkspace(ctx, id, workspace.RequestDestroy, by, guarded)
+}
+
+func (a *Allocator) requestWorkspace(ctx context.Context, id string, req workspace.Request, by string,
+	guarded bool,
+) error {
 	if req == workspace.RequestNone || !req.Valid() {
 		return fmt.Errorf("%w: %q is not a request", ErrWorkspaceRefused, req)
+	}
+
+	if guarded && req != workspace.RequestDestroy {
+		return fmt.Errorf("%w: only a removal is guarded", ErrWorkspaceRefused)
 	}
 
 	if strings.TrimSpace(by) == "" {
@@ -464,9 +485,24 @@ func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspa
 		// out, and so is a destroy of a workspace already being destroyed: nothing
 		// more is recorded, so who asked first, and when, stands, and the epoch does
 		// not move. A request left on a workspace that can no longer carry it out (one
-		// that needs recovery) is no act, and asking again is refused below.
-		if carries(ws, req) {
+		// that needs recovery) is no act, and asking again is refused below. AN
+		// UNGUARDED REMOVAL OVER A GUARDED ONE NOT YET UNDER WAY is not the same act: it
+		// lifts the guard.
+		upgrade := req == workspace.RequestDestroy && !guarded && ws.GuardedRemoval() &&
+			ws.State != workspace.StateDestroying
+		if carries(ws, req) && !upgrade {
 			return nil
+		}
+
+		if guarded {
+			switch {
+			case ws.State != workspace.StateRunning:
+				return fmt.Errorf("%w: workspace %s is %s, so what its checkout holds cannot be read; remove it "+
+					"with discard", ErrWorkspaceRefused, ws.ID, ws.ShownState())
+			case ws.Request != workspace.RequestNone:
+				return fmt.Errorf("%w: workspace %s has a %s request outstanding; wait for it, or remove it with "+
+					"discard", ErrWorkspaceRefused, ws.ID, ws.Request)
+			}
 		}
 
 		allowed := false
@@ -509,6 +545,7 @@ func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspa
 
 		rows, err := q.RequestWorkspace(ctx, ledgerdb.RequestWorkspaceParams{
 			ID: ws.ID, Request: string(req), RequestedBy: by, RequestedAt: ts(a.now()),
+			RequestGuarded: boolInt(guarded),
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: record the %s request for %s: %w", req, ws.ID, err)
@@ -781,29 +818,37 @@ func (a *Allocator) MarkComputeGone(ctx context.Context, id string, epoch int64,
 			return fmt.Errorf("%w: compute %s is at epoch %d, not %d", ErrFenced, id, c.Epoch, epoch)
 		}
 
-		if !computeMayMove(c.Phase, workspace.PhaseGone) {
-			return fmt.Errorf("%w: compute %s: %s -> %s", ErrBadTransition, id, c.Phase, workspace.PhaseGone)
-		}
+		return a.markComputeGoneTx(ctx, q, c, proof, operator)
+	})
+}
 
-		// AN OPERATOR'S ASSERTION COUNTS ONLY FOR A HOST AN OPERATOR DECOMMISSIONED, the
-		// one case a proof can never arrive for. Not for one that is merely not live: a
-		// control-plane start marks every host not live until it registers again, which
-		// is could-not-tell. A decommission does not wait on workspace computes, so it is
-		// the way out for a machine that never comes back.
-		if proof == workspace.ProofOperatorForced {
-			if err := operatorMayAssertTx(ctx, q, c.Node); err != nil {
-				return err
-			}
-		}
+// markComputeGoneTx records c gone on proof, read at its epoch in this transaction, and
+// carries what its end decides.
+func (a *Allocator) markComputeGoneTx(ctx context.Context, q state.WriteOps, c workspace.Compute,
+	proof workspace.GoneProof, operator string,
+) error {
+	if !computeMayMove(c.Phase, workspace.PhaseGone) {
+		return fmt.Errorf("%w: compute %s: %s -> %s", ErrBadTransition, c.ID, c.Phase, workspace.PhaseGone)
+	}
 
-		c.Phase, c.GoneAt, c.GoneProof, c.Operator = workspace.PhaseGone, ts(a.now()), proof, operator
-
-		if _, err := setComputeTx(ctx, q, c); err != nil {
+	// AN OPERATOR'S ASSERTION COUNTS ONLY FOR A HOST AN OPERATOR DECOMMISSIONED, the one
+	// case a proof can never arrive for. Not for one that is merely not live: a
+	// control-plane start marks every host not live until it registers again, which is
+	// could-not-tell. A decommission does not wait on workspace computes, so it is the
+	// way out for a machine that never comes back.
+	if proof == workspace.ProofOperatorForced {
+		if err := operatorMayAssertTx(ctx, q, c.Node); err != nil {
 			return err
 		}
+	}
 
-		return a.afterComputeEndedTx(ctx, q, c)
-	})
+	c.Phase, c.GoneAt, c.GoneProof, c.Operator = workspace.PhaseGone, ts(a.now()), proof, operator
+
+	if _, err := setComputeTx(ctx, q, c); err != nil {
+		return err
+	}
+
+	return a.afterComputeEndedTx(ctx, q, c)
 }
 
 // operatorMayAssertTx refuses an operator's assertion that a compute is gone unless
@@ -1336,23 +1381,124 @@ func (a *Allocator) BeginDestroy(ctx context.Context, id string, epoch int64) er
 			return err
 		}
 
-		if ws.Request != workspace.RequestDestroy {
-			return fmt.Errorf("%w: workspace %s has no destroy request", ErrWorkspaceRefused, ws.ID)
+		// A GUARDED REMOVAL IS BEGUN ONLY BY ITS PROOF (DestroySavedStopped): begun here, its
+		// VMM would be stopped whatever its checkout holds.
+		if ws.GuardedRemoval() {
+			return fmt.Errorf("%w: workspace %s's removal is carried out only on a saved checkout",
+				ErrWorkspaceRefused, ws.ID)
 		}
 
-		if err := a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch,
-			To: workspace.StateDestroying}); err != nil {
+		return a.beginDestroyTx(ctx, q, ws, epoch)
+	})
+}
+
+// beginDestroyTx moves ws, which carries a destroy request, to destroying, and makes its
+// generations ones nothing loads again.
+func (a *Allocator) beginDestroyTx(ctx context.Context, q state.WriteOps, ws workspace.Workspace,
+	epoch int64,
+) error {
+	if ws.Request != workspace.RequestDestroy {
+		return fmt.Errorf("%w: workspace %s has no destroy request", ErrWorkspaceRefused, ws.ID)
+	}
+
+	if err := a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch,
+		To: workspace.StateDestroying}); err != nil {
+		return err
+	}
+
+	// ITS GENERATIONS ARE NEVER LOADED AGAIN: a destroyed workspace resumes nothing.
+	if _, err := q.InvalidateWorkspaceGenerations(ctx, ledgerdb.InvalidateWorkspaceGenerationsParams{
+		WorkspaceID: ws.ID, Detail: "its workspace is being destroyed",
+	}); err != nil {
+		return fmt.Errorf("alloc: invalidate the generations of %s: %w", ws.ID, err)
+	}
+
+	return nil
+}
+
+// RefuseRemoval refuses a guarded removal when it is carried out (#1039), for why: its
+// request is cleared and the workspace goes on as it was, its VMM untouched, the refusal
+// recorded for its owner to read. Fenced on the epoch the removal was read at, so a
+// removal asked again since, or with discard, is not refused by an answer about an
+// earlier one.
+func (a *Allocator) RefuseRemoval(ctx context.Context, id string, epoch int64, why workspace.RemovalRefusal) error {
+	if !why.Valid() {
+		return fmt.Errorf("%w: %q is not a reason a removal is refused", ErrWorkspaceRefused, why)
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		ws, err := readWorkspaceTx(ctx, q, id)
+		if err != nil {
 			return err
 		}
 
-		// ITS GENERATIONS ARE NEVER LOADED AGAIN: a destroyed workspace resumes nothing.
-		if _, err := q.InvalidateWorkspaceGenerations(ctx, ledgerdb.InvalidateWorkspaceGenerationsParams{
-			WorkspaceID: ws.ID, Detail: "its workspace is being destroyed",
+		if ws.Epoch != epoch {
+			return fmt.Errorf("%w: workspace %s is at epoch %d, not %d", ErrFenced, ws.ID, ws.Epoch, epoch)
+		}
+
+		if !ws.GuardedRemoval() || ws.State == workspace.StateDestroying || ws.State.Terminal() {
+			return fmt.Errorf("%w: workspace %s carries no guarded removal to refuse", ErrWorkspaceRefused, ws.ID)
+		}
+
+		rows, err := q.SetWorkspaceState(ctx, setStateParams(ws, ws.State, a.now()))
+		if err != nil {
+			return fmt.Errorf("alloc: clear the removal of %s: %w", ws.ID, err)
+		}
+
+		if rows == 0 {
+			return fmt.Errorf("%w: workspace %s moved while its removal was refused", ErrFenced, ws.ID)
+		}
+
+		if _, err := q.SetWorkspaceRemovalRefusal(ctx, ledgerdb.SetWorkspaceRemovalRefusalParams{
+			ID: ws.ID, RemovalRefusal: string(why),
 		}); err != nil {
-			return fmt.Errorf("alloc: invalidate the generations of %s: %w", ws.ID, err)
+			return fmt.Errorf("alloc: record why the removal of %s was refused: %w", ws.ID, err)
 		}
 
 		return nil
+	})
+}
+
+// DestroySavedStopped records a guarded removal carried out (#1039): its node stopped the
+// workspace's running VMM, computeID, once its guest, every write to its checkout held,
+// reported the checkout saved. In one transaction the workspace begins its destroy, as
+// BeginDestroy begins one, and the compute is gone on the node's proof, so its checkout is
+// then discarded as any destroyed workspace's is. Fenced on both epochs.
+func (a *Allocator) DestroySavedStopped(ctx context.Context, id string, epoch int64, computeID string,
+	computeEpoch int64,
+) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		ws, err := readWorkspaceTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		switch {
+		case ws.Epoch != epoch:
+			return fmt.Errorf("%w: workspace %s is at epoch %d, not %d", ErrFenced, ws.ID, ws.Epoch, epoch)
+		case !ws.GuardedRemoval() || ws.State != workspace.StateRunning || ws.CurrentCompute != computeID:
+			return fmt.Errorf("%w: workspace %s carries no guarded removal of a VMM it runs on %s",
+				ErrWorkspaceRefused, ws.ID, computeID)
+		}
+
+		c, err := readComputeTx(ctx, q, computeID)
+		if err != nil {
+			return err
+		}
+
+		if c.Epoch != computeEpoch {
+			return fmt.Errorf("%w: compute %s is at epoch %d, not %d", ErrFenced, c.ID, c.Epoch, computeEpoch)
+		}
+
+		if err := a.beginDestroyTx(ctx, q, ws, epoch); err != nil {
+			return err
+		}
+
+		return a.markComputeGoneTx(ctx, q, c, workspace.ProofTeardownStopped, "")
 	})
 }
 
@@ -2151,6 +2297,8 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 		UpdatedAt: r.UpdatedAt, DestroyedAt: r.DestroyedAt,
 		TokenRefusal:   workspace.TokenRefusal(r.TokenRefusal),
 		SecretsRefusal: workspace.SecretsRefusal(r.SecretsRefusal),
+		RequestGuarded: r.RequestGuarded == 1,
+		RemovalRefusal: workspace.RemovalRefusal(r.RemovalRefusal),
 	}
 }
 

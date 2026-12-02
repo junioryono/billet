@@ -1,0 +1,215 @@
+//go:build linux
+
+package guestcheckout
+
+import (
+	"bufio"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// realMount is a checkout on a real ext4 of its own, loop-mounted, owned by nobody: a
+// guest's checkout as its agent mounts it. It needs root, mkfs.ext4 and loop devices,
+// and mounts, so it runs only when BILLET_TEST_LOOP_EXT4=1 asks, inside a mount
+// namespace of its own (`sudo unshare -m`, as the shared test host's rules require).
+func realMount(t *testing.T) (*Mount, string) {
+	t.Helper()
+
+	if os.Getenv("BILLET_TEST_LOOP_EXT4") != "1" {
+		t.Skip("BILLET_TEST_LOOP_EXT4=1 runs this as root, in a mount namespace of its own")
+	}
+
+	if os.Geteuid() != 0 {
+		t.Fatal("BILLET_TEST_LOOP_EXT4=1 asks for a real freeze, which needs root")
+	}
+
+	git := gitBinary(t)
+	work := t.TempDir()
+
+	// TRAVERSABLE BY THE OWNER, as /work is in a guest: a test's directories are 0700.
+	for d := work; d != filepath.Dir(d) && d != os.TempDir(); d = filepath.Dir(d) {
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	image := filepath.Join(work, "checkout.img")
+	dir := filepath.Join(work, "work", "owner", "name")
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(image, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Truncate(image, 64<<20); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{{"mkfs.ext4", "-q", "-F", image}, {"mount", "-o", "loop,noatime", image, dir}} {
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+	}
+
+	t.Cleanup(func() {
+		if err := unix.Unmount(dir, unix.MNT_DETACH); err != nil {
+			t.Errorf("unmount the test's checkout: %v", err)
+		}
+	})
+
+	// THE CHECKOUT AS ITS AGENT LEAVES IT: a repository whose work is pushed, owned by the
+	// runner account (nobody here), with ext4's lost+found root's beside it.
+	r := &repo{t: t, bin: git, dir: dir, remote: filepath.Join(work, "remote.git")}
+	r.git("init", "-q", "-b", "main")
+	r.run(r.remote, "init", "-q", "--bare", "-b", "main")
+	r.git("remote", "add", "origin", r.remote)
+	r.write("a.txt", "a\n")
+	r.commit("first")
+	r.git("push", "-q", "origin", "main")
+
+	if out, err := exec.Command("chown", "-R", "65534:65534", dir+"/.git", dir+"/a.txt", dir).CombinedOutput(); err != nil {
+		t.Fatalf("chown: %v\n%s", err, out)
+	}
+
+	return &Mount{Git: Git{Dir: dir, Binary: git}}, dir
+}
+
+// writeIn writes name in dir from a goroutine of its own, and answers when it landed.
+func writeIn(t *testing.T, dir, name string) <-chan error {
+	t.Helper()
+
+	done := make(chan error, 1)
+
+	go func() { done <- os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644) }()
+
+	return done
+}
+
+// landed reports whether a write landed within wait.
+func landed(done <-chan error, wait time.Duration) bool {
+	select {
+	case err := <-done:
+		return err == nil
+	case <-time.After(wait):
+		return false
+	}
+}
+
+// A REAL FREEZE HOLDS A WRITE UNTIL IT IS LET GO, and the report under it is read as
+// the checkout's owner, without writing anything.
+func TestAFrozenCheckoutHoldsEveryWriteAndStillReports(t *testing.T) {
+	m, dir := realMount(t)
+
+	thaw, err := m.Freeze()
+	if err != nil {
+		t.Fatalf("freeze: %v", err)
+	}
+
+	held := writeIn(t, dir, "while-frozen.txt")
+
+	if landed(held, 500*time.Millisecond) {
+		thaw()
+		t.Fatal("a write landed in a frozen checkout")
+	}
+
+	rep := m.Report(t.Context())
+
+	thaw()
+
+	if rep.State != Saved {
+		t.Fatalf("a pushed checkout, frozen, answered %+v", rep)
+	}
+
+	if !landed(held, 10*time.Second) {
+		t.Fatal("the write never landed once the checkout was let go")
+	}
+
+	// LET GO AGAIN IS NOTHING: a thaw is safe to call twice, and a checkout already thawed
+	// is thawed again at a service's start without an error.
+	thaw()
+
+	if err := m.Thaw(); err != nil {
+		t.Fatalf("a thaw at start of a checkout not frozen: %v", err)
+	}
+
+	if rep := m.Report(t.Context()); rep.State != Unsaved || len(rep.Uncommitted) != 1 {
+		t.Fatalf("the file written once let go was not reported: %+v", rep)
+	}
+}
+
+// ONLY A FILESYSTEM'S ROOT IS FROZEN: a directory on the guest's own root would freeze
+// the root.
+func TestOnlyACheckoutThatIsAFilesystemsRootIsFrozen(t *testing.T) {
+	m, dir := realMount(t)
+
+	inside := filepath.Join(dir, "sub")
+	if err := os.Mkdir(inside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, d := range []string{inside, t.TempDir()} {
+		thaw, err := (&Mount{Git: Git{Dir: d, Binary: m.Binary}}).Freeze()
+		if !errors.Is(err, errNotMounted) {
+			if thaw != nil {
+				thaw()
+			}
+
+			t.Fatalf("froze %s, which is not a filesystem's root: %v", d, err)
+		}
+	}
+}
+
+// THROUGH THE SERVICE: a freeze answered saved holds the checkout until its asker closes
+// the connection, as a node does once its VMM is signalled.
+func TestTheServiceHoldsARealFreezeUntilItsAskerLetsGo(t *testing.T) {
+	m, dir := realMount(t)
+
+	near, far := net.Pipe()
+	done := make(chan error, 1)
+
+	go func() {
+		defer far.Close()
+
+		done <- (&Server{Checkout: m}).Answer(t.Context(), far)
+	}()
+
+	if _, err := io.WriteString(near, RequestFreeze+"\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := ReadReport(bufio.NewReader(near))
+	if err != nil || rep.State != Saved {
+		t.Fatalf("a freeze answered %+v, %v", rep, err)
+	}
+
+	held := writeIn(t, dir, "while-held.txt")
+	if landed(held, 500*time.Millisecond) {
+		t.Fatal("a write landed while the freeze was held")
+	}
+
+	_ = near.Close()
+
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	if !landed(held, 10*time.Second) {
+		t.Fatal("the write never landed once the asker let go")
+	}
+
+	var st syscall.Stat_t
+	if err := syscall.Stat(filepath.Join(dir, "while-held.txt"), &st); err != nil {
+		t.Fatal(err)
+	}
+}
