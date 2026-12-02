@@ -225,11 +225,34 @@ func (f *fakeNft) allScripts() []string {
 	return slices.Clone(f.scripts)
 }
 
-// aHost is a Host on f, with its gateway on loopback so its resolver really binds.
-func aHost(t *testing.T, f *fakeNft) *Host {
+// allCalls is every command f was asked, a listing as much as a change.
+func (f *fakeNft) allCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return slices.Clone(f.calls)
+}
+
+// aHost is a Host on f, with its gateway on loopback so its resolver really binds, the
+// exclusion it owns its tables through a file of its own whose record says this node
+// owned them last, as an earlier process of its own did, and a device holding every
+// interface, as a running guest's does.
+func aHost(t *testing.T, f *fakeNft, opts ...Option) *Host {
 	t.Helper()
 
-	h := NewHost(filepath.Join(t.TempDir(), "egress"), slog.Default(), WithRunner(f.run),
+	stateDir := filepath.Join(t.TempDir(), "egress")
+	lock := filepath.Join(t.TempDir(), "egress.lock")
+
+	if err := os.WriteFile(HolderPath(lock), []byte("pid=1 state_dir="+strconv.Quote(stateDir)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts = append([]Option{
+		WithExclusionFile(lock),
+		WithLinkProbe(func(string) (bool, error) { return true, nil }),
+	}, opts...)
+
+	h := NewHost(stateDir, slog.Default(), append(opts, WithRunner(f.run),
 		WithGateway(func(string) (netip.Prefix, error) { return netip.MustParsePrefix("127.0.0.1/8"), nil }),
 		WithLocalAddresses(func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("10.9.0.5")}, nil }),
 		WithConnectionForget(func(mark uint32) error {
@@ -239,7 +262,7 @@ func aHost(t *testing.T, f *fakeNft) *Host {
 			f.forgotten = append(f.forgotten, mark)
 
 			return nil
-		}))
+		}))...)
 	t.Cleanup(h.Close)
 
 	return h
@@ -1271,8 +1294,16 @@ func TestReconcileHandsARunningOpenGuestBackToTheResolver(t *testing.T) {
 		t.Fatalf("an open guest's removal names a list's objects, which fails whole:\n%s", script)
 	}
 
+	// ITS FILE STAYS WHILE IT RUNS, its claim on its interface (#1197), and goes once it
+	// has ended.
+	if _, err := h.readFile(guestKey); err != nil {
+		t.Fatalf("the file of an open guest still running was not kept: %v", err)
+	}
+
+	h.Reconcile(t.Context(), map[string]bool{})
+
 	if _, err := h.readFile(guestKey); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("its file was left: %v", err)
+		t.Fatalf("the file of an open guest that has ended was left: %v", err)
 	}
 }
 
@@ -1403,21 +1434,28 @@ func TestAFileWithNoRulesIsJudgedByWhatIsRunning(t *testing.T) {
 		}
 	})
 
-	t.Run("an open guest still running is left alone", func(t *testing.T) {
+	t.Run("an open guest still running is left alone, its file its claim until it ends", func(t *testing.T) {
 		t.Parallel()
 
 		f, h := start(t, Observe())
 
 		h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-		if _, err := h.readFile(guestKey); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("its file was kept: %v", err)
+		// KEPT WHILE IT RUNS (#1197): another node takes the tables only once its device has gone.
+		if _, err := h.readFile(guestKey); err != nil {
+			t.Fatalf("the file of an open guest still running was not kept: %v", err)
 		}
 
 		for _, s := range f.allScripts() {
 			if strings.Contains(s, "job_"+guestKey) {
 				t.Fatalf("rules were installed for it: %s", s)
 			}
+		}
+
+		h.Reconcile(t.Context(), map[string]bool{})
+
+		if _, err := h.readFile(guestKey); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the file of an open guest that has ended was kept: %v", err)
 		}
 	})
 
@@ -2761,6 +2799,12 @@ func TestHandOverGivesBackOnlyOpenGuests(t *testing.T) {
 
 	if _, err := h.readFile(closedGuest.Key); err != nil {
 		t.Fatalf("a listed guest left running lost its file: %v", err)
+	}
+
+	// AND THE OPEN GUEST HANDED BACK KEEPS ITS FILE, its claim on its interface while it
+	// runs, so another node does not take the tables meanwhile (#1197).
+	if _, err := h.readFile(guestKey); err != nil {
+		t.Fatalf("an open guest handed back lost its file: %v", err)
 	}
 }
 

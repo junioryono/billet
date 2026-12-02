@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -25,6 +26,8 @@ type egressKernel struct {
 	// guardTable is a listing of the guard's whole table; empty, it is one with no
 	// storage network, and "-" is a table that is not there.
 	guardTable string
+	// guests is the bridge table's guests map as nft lists it; empty, it holds none.
+	guests string
 }
 
 func (k *egressKernel) run(_ context.Context, script string, args ...string) ([]byte, error) {
@@ -61,6 +64,8 @@ func (k *egressKernel) run(_ context.Context, script string, args ...string) ([]
 		return []byte(`{"nftables":[{"table":{"family":"inet","name":"billet_guard"}}]}`), nil
 	case strings.Contains(call, "billet_guard"):
 		return []byte(`{"nftables":[{"rule":{"comment":"` + egress.GuardRuleComment + `"}}]}`), nil
+	case strings.Contains(call, "list map bridge billet_egress guests") && k.guests != "":
+		return []byte(k.guests), nil
 	case strings.Contains(call, "list map"):
 		return []byte(`{"nftables":[{"map":{"elem":[]}}]}`), nil
 	case strings.Contains(call, "list counter"):
@@ -88,7 +93,11 @@ func (k *egressKernel) holds(needle string) bool {
 func egressHarness(t *testing.T, k *egressKernel) (*harness, *egress.Host) {
 	t.Helper()
 
+	// THE EXCLUSION A FILE OF ITS OWN, never the host's namespace's under /run/billet/locks,
+	// and no device holding any interface.
 	host := egress.NewHost(t.TempDir(), slog.Default(), egress.WithRunner(k.run),
+		egress.WithExclusionFile(filepath.Join(t.TempDir(), "egress.lock")),
+		egress.WithLinkProbe(func(string) (bool, error) { return false, nil }),
 		egress.WithConnectionForget(func(uint32) error { return nil }),
 		egress.WithGateway(func(network string) (netip.Prefix, error) {
 			k.mu.Lock()

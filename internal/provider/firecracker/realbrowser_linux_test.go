@@ -40,10 +40,11 @@ import (
 // docs/reference/records/browser-sessions.md. It then destroys the session and finds it
 // gone.
 //
-// It skips wherever requireRealHost does, on a host where a workspace runs, without
+// It skips wherever requireRealHost does, without
 // BILLET_TEST_WORKSPACE_NETWORK, and without BILLET_TEST_BROWSER_IMAGE=1, which says
 // BILLET_TEST_GOLDEN_IMAGE carries the engine and Chrome. BILLET_TEST_BROWSER_RUNS restores that many sessions one after
-// another from the one golden (default 3), each timed.
+// another from the one golden (default 3), each timed. It runs in the sandbox requireRealHost
+// gives it, never beside a production node in the host's network namespace (#1257).
 func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 	env, pool := requireRealBrowserHost(t)
 
@@ -71,8 +72,6 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 func requireRealBrowserHost(t *testing.T) (realHost, string) {
 	t.Helper()
 
-	env := requireRealHost(t)
-
 	pool := os.Getenv("BILLET_TEST_WORKSPACE_NETWORK")
 	if pool == "" {
 		t.Skip("set BILLET_TEST_WORKSPACE_NETWORK to a range for the sessions' veths to run this")
@@ -82,39 +81,25 @@ func requireRealBrowserHost(t *testing.T) (realHost, string) {
 		t.Skip("set BILLET_TEST_BROWSER_IMAGE=1 when BILLET_TEST_GOLDEN_IMAGE carries the browser engine and Chrome")
 	}
 
-	// A HOST A PRODUCTION NODE SHARES IS HELD FOR THE RUN BY ITS OPERATOR, never by this
-	// test: a session's restore rewrites the host's workspace rules for the test's range,
-	// and while its veth is on the host a production node that restarts (an upgrade's
-	// rollback included) refuses to start. No lock a test takes reaches either.
-	if os.Getenv("BILLET_TEST_HOST_HELD") != "1" {
-		t.Skip("set BILLET_TEST_HOST_HELD=1 once no workspace may start on this host and no node on it may " +
-			"restart or upgrade until the test ends")
-	}
-
-	// A HOST RUNNING A WORKSPACE IS SKIPPED BEFORE ANYTHING ELSE IS ASKED OF IT, and asked
-	// again just before the host is touched.
-	requireNoWorkspaces(t)
+	// LAST, since it builds the sandbox once nothing above has skipped.
+	env := requireRealHost(t)
 
 	return env, pool
 }
 
 // newRealBrowserGolden is a provider whose sessions draw their veths from pool, their
 // egress watched by a host of the test's own, and a browser golden it built and captured
-// from env's image as a snapshot named with prefix. The host's workspace tables are held
-// as they stood, and the golden's builder, snapshot and system disk removed, at the test's
-// end.
+// from env's image as a snapshot named with prefix. The golden's builder, snapshot and
+// system disk are removed at the test's end.
 func newRealBrowserGolden(ctx context.Context, t *testing.T, env realHost, pool, prefix string) (*Provider, string,
 	provider.SnapshotEvidence,
 ) {
 	t.Helper()
 
-	// BEFORE THE HOST IS TOUCHED: a restore would make a running workspace's host rules again.
-	requireNoWorkspaces(t)
-
 	cfg := env.cfg
 	cfg.WorkspaceNetwork = pool
 
-	host := egress.NewHost(t.TempDir(), slog.Default(), egress.WithFirstMark(0xff00))
+	host := egress.NewHost(t.TempDir(), slog.Default())
 	t.Cleanup(host.Close)
 	host.Prepare(ctx)
 
@@ -139,7 +124,6 @@ func newRealBrowserGolden(ctx context.Context, t *testing.T, env realHost, pool,
 			t.Errorf("remove the golden's system disk: %v", err)
 		}
 	})
-	keepWorkspaceTables(t)
 	t.Cleanup(func() {
 		ctx, cancel := teardownContext(t)
 		defer cancel()

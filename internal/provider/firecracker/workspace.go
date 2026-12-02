@@ -290,6 +290,13 @@ func (p *Provider) guestNetworks() ([]netip.Prefix, error) {
 }
 
 func (p *Provider) ensureHostRules(ctx context.Context) error {
+	// THE NAMESPACE'S, so only while this node holds its exclusion (#1197): every caller,
+	// a launch's and a recovery's, is refused rather than rewrite another node's.
+	if err := p.ownedElsewhere(); err != nil {
+		return fmt.Errorf("firecracker: the host's rules around workspaces are this network namespace's, and this "+
+			"node does not hold it: %w", err)
+	}
+
 	guests, err := p.guestNetworks()
 	if err != nil {
 		return err
@@ -1175,6 +1182,19 @@ func (p *Provider) KeepWorkspaces(ctx context.Context, running []*provider.Insta
 
 		if p.keepWorkspace(ctx, inst.Name) {
 			anyWorkspace = true
+		}
+	}
+
+	// NOT WITHOUT THIS NAMESPACE'S EXCLUSION (#1197): the host's rules around workspaces are
+	// the namespace's too, and are rewritten whole, so a node that does not hold it, or
+	// could not tell, leaves them to the one that does. A host not ready for any other
+	// reason, a flushed guard among them, still has its own workspaces' rules put back.
+	if anyWorkspace {
+		if err := p.ownedElsewhere(); err != nil {
+			p.log.Warn("the host's rules around running workspaces are not put back while this node does not hold "+
+				"its network namespace's egress tables", "error", err)
+
+			anyWorkspace = false
 		}
 	}
 

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,20 +25,32 @@ import (
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/provider/firecracker"
+	"github.com/junioryono/billet/internal/realsandbox"
 	"github.com/junioryono/billet/internal/store/ceph"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
 )
 
 // realWorkspaceHost is what a real Firecracker node needs to run workspaces, read from
-// the environment the provider's own real tests read.
+// the environment the provider's own real tests read, inside the sandbox it runs in.
 type realWorkspaceHost struct {
-	image, bridge, kernel, pool string
-	ceph                        config.CephConfig
+	image, kernel, pool string
+	ceph                config.CephConfig
+	sandbox             realsandbox.Sandbox
+	// built is the egress host of the stack built last: a node's process owns its
+	// network namespace's egress tables until it ends (ADR-049), so the next is built
+	// only once that one is closed, as a restarted node's predecessor has ended.
+	built *atomic.Pointer[egress.Host]
+	// egressDir is the one node's egress state directory, which every stack built
+	// for it reuses, as a restarted node finds its predecessor's records.
+	egressDir string
 }
 
 // requireRealWorkspaceHost skips everywhere but a prepared Firecracker host with a
-// holding golden generation, a Ceph cluster and a range for workspaces' veths.
+// holding golden generation, a Ceph cluster and a range for workspaces' veths; and there
+// runs the test in a sandbox of its own (internal/realsandbox): its bridge and dnsmasq,
+// chroot base, jail uids, workspace veths and namespaces, never beside a production node
+// in the host's network namespace (#1254, #1257).
 func requireRealWorkspaceHost(t *testing.T) realWorkspaceHost {
 	t.Helper()
 
@@ -46,16 +59,17 @@ func requireRealWorkspaceHost(t *testing.T) realWorkspaceHost {
 	}
 
 	env := realWorkspaceHost{
-		image: os.Getenv("BILLET_TEST_GOLDEN_IMAGE"), bridge: os.Getenv("BILLET_TEST_BRIDGE"),
-		kernel: os.Getenv("BILLET_TEST_KERNEL"), pool: os.Getenv("BILLET_TEST_WORKSPACE_NETWORK"),
+		image: os.Getenv("BILLET_TEST_GOLDEN_IMAGE"), kernel: os.Getenv("BILLET_TEST_KERNEL"),
+		pool: os.Getenv("BILLET_TEST_WORKSPACE_NETWORK"),
 		ceph: config.CephConfig{
 			User: os.Getenv("BILLET_TEST_CEPH_USER"), KeyringPath: os.Getenv("BILLET_TEST_CEPH_KEYRING"),
 			ImagePool: os.Getenv("BILLET_TEST_IMAGE_POOL"), CachePool: os.Getenv("BILLET_TEST_CACHE_POOL"),
 		},
+		built: &atomic.Pointer[egress.Host]{},
 	}
 
 	for name, value := range map[string]string{
-		"BILLET_TEST_GOLDEN_IMAGE": env.image, "BILLET_TEST_BRIDGE": env.bridge, "BILLET_TEST_KERNEL": env.kernel,
+		"BILLET_TEST_GOLDEN_IMAGE": env.image, "BILLET_TEST_KERNEL": env.kernel,
 		"BILLET_TEST_WORKSPACE_NETWORK": env.pool, "BILLET_TEST_IMAGE_POOL": env.ceph.ImagePool,
 		"BILLET_TEST_CACHE_POOL": env.ceph.CachePool,
 	} {
@@ -68,6 +82,14 @@ func requireRealWorkspaceHost(t *testing.T) realWorkspaceHost {
 		t.Skipf("no /dev/kvm: %v", err)
 	}
 
+	// EVERYTHING ABOVE SKIPS BEFORE ANY SANDBOX IS MADE.
+	env.sandbox = realsandbox.Enter(t)
+	env.egressDir = t.TempDir()
+
+	if env.sandbox.RBD == "" {
+		t.Fatal("the sandbox has no rbd, and this host's ceph pools were named")
+	}
+
 	return env
 }
 
@@ -78,13 +100,20 @@ func requireRealWorkspaceHost(t *testing.T) realWorkspaceHost {
 func (env realWorkspaceHost) build(t *testing.T, deployment string) provider.Provider {
 	t.Helper()
 
-	client, err := ceph.New(env.ceph, ceph.WithMapOwner("e2e-"+deployment[:8]))
+	client, err := ceph.New(env.ceph, ceph.WithMapOwner("e2e-"+deployment[:8]), ceph.WithBinary(env.sandbox.RBD))
 	if err != nil {
 		t.Fatalf("ceph.New: %v", err)
 	}
 
-	host := egress.NewHost(t.TempDir(), slog.Default(), egress.WithFirstMark(0xfe00))
+	// THE LAST STACK'S NODE HAS ENDED, as a restarted node's predecessor has: its egress
+	// host lets the sandbox's tables go before this one takes them.
+	if last := env.built.Load(); last != nil {
+		last.Close()
+	}
+
+	host := egress.NewHost(env.egressDir, slog.Default())
 	t.Cleanup(host.Close)
+	env.built.Store(host)
 	host.Prepare(t.Context())
 
 	if err := host.Ready(); err != nil {
@@ -92,7 +121,8 @@ func (env realWorkspaceHost) build(t *testing.T, deployment string) provider.Pro
 	}
 
 	p, err := firecracker.New(deployment, config.FirecrackerConfig{
-		KernelImage: env.kernel, Bridge: env.bridge, WorkspaceNetwork: env.pool, WorkspaceVolume: config.GiB,
+		KernelImage: env.kernel, Bridge: env.sandbox.Bridge, WorkspaceNetwork: env.pool, WorkspaceVolume: config.GiB,
+		ChrootBase: env.sandbox.ChrootBase, JailUIDMin: env.sandbox.JailUIDMin, JailUIDCount: env.sandbox.JailUIDCount,
 	}, app.FirecrackerRootDisk(client), firecracker.WithBootWait(30*time.Second), firecracker.WithEgress(host),
 		firecracker.WithLogger(slog.Default()))
 	if err != nil {
@@ -111,7 +141,7 @@ func (env realWorkspaceHost) rbdJSON(t *testing.T, into any, args ...string) {
 		full = append([]string{"--keyring", env.ceph.KeyringPath}, full...)
 	}
 
-	out, err := exec.CommandContext(t.Context(), "rbd", full...).Output()
+	out, err := exec.CommandContext(t.Context(), env.sandbox.RBD, full...).Output()
 	if err != nil {
 		t.Fatalf("rbd %v: %v", args, err)
 	}
@@ -162,7 +192,7 @@ func (env realWorkspaceHost) tidy(t *testing.T, ctx context.Context, args ...str
 		full = append([]string{"--keyring", env.ceph.KeyringPath}, full...)
 	}
 
-	if out, err := exec.CommandContext(ctx, "rbd", full...).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, env.sandbox.RBD, full...).CombinedOutput(); err != nil {
 		t.Logf("cleanup: rbd %v: %v (%s)", args, err, bytes.TrimSpace(out[max(0, len(out)-200):]))
 	}
 }
@@ -177,7 +207,7 @@ func (env realWorkspaceHost) purgeTrashed(t *testing.T, ctx context.Context, nam
 		full = append([]string{"--keyring", env.ceph.KeyringPath}, full...)
 	}
 
-	out, err := exec.CommandContext(ctx, "rbd", full...).Output()
+	out, err := exec.CommandContext(ctx, env.sandbox.RBD, full...).Output()
 	if err != nil {
 		return
 	}
@@ -196,7 +226,7 @@ func (env realWorkspaceHost) purgeTrashed(t *testing.T, ctx context.Context, nam
 
 // removeGolden removes what a golden built here left: its disk (golden-<builder>) with
 // its generations, the state and memory it shared beside it, and the snapshot it was
-// published as under the jailer's chroot base.
+// published as under the sandbox's chroot base.
 func (env realWorkspaceHost) removeGolden(t *testing.T, g workspace.Golden) {
 	t.Helper()
 
@@ -211,8 +241,10 @@ func (env realWorkspaceHost) removeGolden(t *testing.T, g workspace.Golden) {
 		env.tidy(t, ctx, "rm", image)
 	}
 
+	// UNDER THE SANDBOX'S CHROOT BASE, where its provider published it, never a
+	// production node's.
 	if g.Snapshot != "" && !strings.ContainsAny(g.Snapshot, "/.") {
-		if err := os.RemoveAll("/srv/jailer/billet-snapshots/" + g.Snapshot); err != nil {
+		if err := os.RemoveAll(filepath.Join(env.sandbox.ChrootBase, "billet-snapshots", g.Snapshot)); err != nil {
 			t.Errorf("remove the golden's published snapshot: %v", err)
 		}
 	}

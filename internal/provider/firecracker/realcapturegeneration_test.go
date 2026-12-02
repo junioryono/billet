@@ -60,7 +60,7 @@ func TestRealFirecrackerTeardownRemovesTheGenerationACaptureLostTheAnswerOf(t *t
 	}
 
 	// THE CLONE IS GONE FROM THE POOL WITH NOTHING LEFT ON IT, read from the cluster.
-	out, err := exec.CommandContext(t.Context(), "rbd", env.disk.args("info", env.disk.cache+"/"+builder)...).
+	out, err := exec.CommandContext(t.Context(), env.disk.bin, env.disk.args("info", env.disk.cache+"/"+builder)...).
 		CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "No such file or directory") {
 		t.Errorf("the builder's clone is still in the pool after its teardown (%v): %s", err, out)
@@ -71,7 +71,7 @@ func TestRealFirecrackerTeardownRemovesTheGenerationACaptureLostTheAnswerOf(t *t
 func realSnapshots(t *testing.T, disk rbdDisk, name string) []string {
 	t.Helper()
 
-	out, err := exec.CommandContext(t.Context(), "rbd", disk.args("--format", "json", "snap", "ls",
+	out, err := exec.CommandContext(t.Context(), disk.bin, disk.args("--format", "json", "snap", "ls",
 		disk.cache+"/"+name)...).Output()
 	if err != nil {
 		t.Fatalf("list the snapshots of %s: %v", name, err)

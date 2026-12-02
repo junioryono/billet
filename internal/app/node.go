@@ -25,6 +25,7 @@ import (
 	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/hostupgrade"
 	"github.com/junioryono/billet/internal/macoslimit"
+	"github.com/junioryono/billet/internal/metrics"
 	"github.com/junioryono/billet/internal/node"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeclient"
@@ -76,6 +77,10 @@ type Node struct {
 	// gitObserved is what the Git proxy reports to, set by GitMetrics' source
 	// when the node serves metrics and nil, which reports nowhere, when not.
 	gitObserved node.GitObserver
+	// egressObserved is what the egress host's refusals report to (#1197), set by
+	// EgressMetrics' source when the node serves metrics and nil, which reports nowhere,
+	// when not.
+	egressObserved *metrics.EgressObserver
 	// cacheService is what the store breaker's gauge reads, once there is one.
 	cacheService atomic.Pointer[node.CacheService]
 	// powered is what the idle power policy reports to, set by PowerMetrics'
@@ -424,7 +429,7 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 	}
 	runnerOpts = append(runnerOpts, monitorOpts...)
 
-	egressOpts, stopEgress := nodeEgressOptions(ctx, cfg, p)
+	egressOpts, stopEgress := nodeEgressOptions(ctx, cfg, p, n.egressObserved)
 	defer stopEgress()
 	runnerOpts = append(runnerOpts, egressOpts...)
 
