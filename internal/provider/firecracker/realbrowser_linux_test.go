@@ -317,8 +317,11 @@ func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot str
 
 	_ = conn.Close()
 
-	// DESTROYED, AND GONE, ITS RULES WITH IT.
-	if err := settleRealSession(t.Context(), p, name); err != nil {
+	// DESTROYED, AND GONE, ITS RULES WITH IT, within its own bound.
+	settle, cancelSettle := teardownContext(t)
+	defer cancelSettle()
+
+	if err := settleRealSession(settle, p, name); err != nil {
 		t.Fatal(err)
 	}
 

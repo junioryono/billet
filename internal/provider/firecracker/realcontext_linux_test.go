@@ -203,7 +203,10 @@ func restoreRealSession(ctx context.Context, t *testing.T, p *Provider, env real
 func (s *realSession) destroy(t *testing.T, p *Provider) {
 	t.Helper()
 
-	if err := settleRealSession(t.Context(), p, s.name); err != nil {
+	ctx, cancel := teardownContext(t)
+	defer cancel()
+
+	if err := settleRealSession(ctx, p, s.name); err != nil {
 		t.Fatal(err)
 	}
 

@@ -252,8 +252,11 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 		waited   error
 	)
 
+	// ITS GROUP IS ENDED WHILE ITS LEADER IS STILL UNREAPED, so the group's number is still
+	// the driver's, then the leader reaped and the readers joined.
 	reap := func() {
 		waitOnce.Do(func() {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) //nolint:errcheck // a group already gone answers ESRCH, and the reap below decides
 			waited = cmd.Wait()
 			readers.Wait()
 		})
@@ -370,6 +373,16 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 			hold, err, watch.ended())
 	}
 
+	// THE DRIVER ENDS BY ITSELF, its output closing, before its group is ended and it is
+	// reaped, so its own exit status is the one read.
+	select {
+	case _, more := <-steps:
+		if more {
+			t.Error("the driver went on past its last step")
+		}
+	case <-driving.Done():
+	}
+
 	reap()
 
 	if err := waited; err != nil {
@@ -471,12 +484,26 @@ func playwrightDriver(t *testing.T, modules string) playwrightRun {
 		os.Chmod(dir, 0o755),
 		os.Symlink(filepath.Join(abs, "node_modules"), filepath.Join(dir, "node_modules")),
 		os.WriteFile(filepath.Join(dir, "drive.mjs"), script, 0o644),
+		os.Chmod(filepath.Join(dir, "drive.mjs"), 0o644),
 		os.Mkdir(home, 0o700),
 		os.Chown(home, nobody, nobody),
 	} {
 		if step != nil {
 			t.Fatal(step)
 		}
+	}
+
+	// AS THE DRIVER'S ACCOUNT, BEFORE THE HOST IS TOUCHED: Node reads the script's directory
+	// and imports playwright-core through it, as the drive will.
+	check := exec.CommandContext(t.Context(), "node", "--input-type=module", "-e",
+		`await import("playwright-core")`)
+	check.Dir = dir
+	check.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home}
+	check.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: nobody, Gid: nobody}}
+
+	if out, err := check.CombinedOutput(); err != nil {
+		t.Fatalf("the driver's account cannot import playwright-core from %s: %v: %s", dir, err,
+			childSaid(string(out)))
 	}
 
 	return playwrightRun{script: filepath.Join(dir, "drive.mjs"), home: home, uid: nobody, gid: nobody}
