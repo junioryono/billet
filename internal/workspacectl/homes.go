@@ -382,11 +382,9 @@ func (c *Controller) renewHome(ctx context.Context, cmp workspace.Compute) error
 		return err
 	}
 
-	// ONLY A RUNNING WORKSPACE'S CURRENT VMM, and one no suspend or destroy is asked of: a
-	// starting one is given its home by its start, and one about to stop is given nothing
-	// new.
-	if ws.CurrentCompute != cmp.ID || ws.State != workspace.StateRunning ||
-		ws.Request == workspace.RequestSuspend || ws.Request == workspace.RequestDestroy {
+	// ONLY A RUNNING WORKSPACE'S CURRENT VMM, and one not about to stop: a starting one is
+	// given its home by its start, and one about to stop is given nothing new.
+	if ws.CurrentCompute != cmp.ID || ws.State != workspace.StateRunning || aboutToStop(ws) {
 		return nil
 	}
 
@@ -409,8 +407,7 @@ func (c *Controller) renewHome(ctx context.Context, cmp workspace.Compute) error
 		return err
 	}
 
-	if ws.CurrentCompute != cmp.ID || ws.State != workspace.StateRunning ||
-		ws.Request == workspace.RequestSuspend || ws.Request == workspace.RequestDestroy {
+	if ws.CurrentCompute != cmp.ID || ws.State != workspace.StateRunning || aboutToStop(ws) {
 		return nil
 	}
 
@@ -457,4 +454,13 @@ func (c *Controller) homeFailed(compute, incarnation string) {
 	st.failures++
 	st.failedIncarnation = incarnation
 	st.retryAt = c.now().Add(min(wait, homeRetryMax))
+}
+
+// aboutToStop says ws's VMM is asked to stop, as its repository tokens are judged: a
+// suspend, or a destroy. NOT A REMOVAL ITS OWNER ASKED WITHOUT DISCARD (#1039), which its
+// checkout may refuse when it is carried out, the workspace running on: until it is
+// begun, its home is renewed as any running workspace's, so its credential never lapses
+// under a workspace that keeps running.
+func aboutToStop(ws workspace.Workspace) bool {
+	return ws.Request == workspace.RequestSuspend || (ws.Request == workspace.RequestDestroy && !ws.RequestGuarded)
 }
