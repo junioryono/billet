@@ -21,6 +21,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // ErrNoNode means no registered node can run a lease.
@@ -872,6 +873,12 @@ type Registrar interface {
 	// Lease supplies durable placement before a reported inventory grants ownership.
 	Lease(ctx context.Context, leaseID string) (*alloc.Lease, error)
 
+	// WorkspaceCompute supplies the host a reported instance that is a workspace's
+	// VMM is charged to (#1081), alloc.ErrComputeNotFound when it is none. ON THE
+	// INTERFACE, NOT ASSERTED: a store found without it would answer every compute
+	// unknown, and the inventory naming another host's would be accepted.
+	WorkspaceCompute(ctx context.Context, id string) (workspace.Compute, error)
+
 	// RegisterNode records the host and returns the row's new fencing epoch, which
 	// NodeGone must present to prove which incarnation it is talking about.
 	RegisterNode(ctx context.Context, reg alloc.NodeRegistration) (int64, error)
@@ -1492,7 +1499,7 @@ func (p *Plane) register(
 	negotiated int, nodeWire nodeapi.Range,
 ) (nodeapi.RegisterResponse, error) {
 	if req.InventoryKnown && p.registrar != nil {
-		if err := checkInventoryPlacement(ctx, req.Node, req.Instances, p.registrar.Lease); err != nil {
+		if err := checkInventoryPlacement(ctx, req.Node, req.Instances, p.registrar); err != nil {
 			return nodeapi.RegisterResponse{}, err
 		}
 	}
@@ -1888,7 +1895,7 @@ func (p *Plane) reconcileInventory(
 	}
 
 	// Placement reads may wait on the ledger; unrelated nodes must keep polling.
-	if err := checkInventoryPlacement(ctx, node, running, p.registrar.Lease); err != nil {
+	if err := checkInventoryPlacement(ctx, node, running, p.registrar); err != nil {
 		return 0, err
 	}
 
@@ -1973,19 +1980,33 @@ func (p *Plane) forgetEndedAdoptions(ctx context.Context, node, incarnation stri
 	p.pruneWithdrawnLocked()
 }
 
+// inventoryLedger is what an inventory is judged against: the ledger's leases and its
+// workspace computes, each charged to one host.
+type inventoryLedger interface {
+	Lease(ctx context.Context, leaseID string) (*alloc.Lease, error)
+	WorkspaceCompute(ctx context.Context, id string) (workspace.Compute, error)
+}
+
 // checkInventoryPlacement keeps a node's observation from becoming authority over
-// another host. Missing leases remain reportable so orphaned compute stays visible.
-func checkInventoryPlacement(ctx context.Context, node string, ids []string,
-	lookup func(context.Context, string) (*alloc.Lease, error),
-) error {
+// another host: an instance it reports that the ledger charges to another node, a
+// job's lease or a workspace's VMM, refuses the whole inventory. Its node destroys as
+// an orphan only what an inventory this accepted listed, so a host registering under a
+// name other than the one its compute is charged to destroys none of it (#1081).
+// Missing leases and computes remain reportable so orphaned compute stays visible, and
+// a read that fails is could-not-tell, never "not charged".
+func checkInventoryPlacement(ctx context.Context, node string, ids []string, ledger inventoryLedger) error {
 	seen := make(map[string]struct{})
 	for _, id := range ids {
 		if _, duplicate := seen[id]; duplicate {
 			continue
 		}
 		seen[id] = struct{}{}
-		lease, err := lookup(ctx, id)
+		lease, err := ledger.Lease(ctx, id)
 		if errors.Is(err, alloc.ErrLeaseNotFound) {
+			if err := checkComputePlacement(ctx, node, id, ledger); err != nil {
+				return err
+			}
+
 			continue
 		}
 		if err != nil {
@@ -2002,6 +2023,34 @@ func checkInventoryPlacement(ctx context.Context, node string, ids []string,
 			return fmt.Errorf("%w: reported lease %s belongs to node %q, not %q",
 				ErrRefused, id, placed, node)
 		}
+	}
+
+	return nil
+}
+
+// checkComputePlacement holds a reported instance that is no lease to the workspace
+// compute it may be. A VMM the ledger charges to another node is that node's, whatever
+// this host can see: the same host registered under another name lists it, and only its
+// owner's request ends a workspace's VMM. The way out named is the only safe one, since
+// the VMM runs on this very host.
+func checkComputePlacement(ctx context.Context, node, id string, ledger inventoryLedger) error {
+	c, err := ledger.WorkspaceCompute(ctx, id)
+
+	switch {
+	case errors.Is(err, alloc.ErrComputeNotFound):
+		return nil
+	case err != nil:
+		return fmt.Errorf("nodeplane: could not verify reported instance %s against the workspace "+
+			"computes: %w", id, err)
+	case !c.Phase.Charged():
+		return nil
+	case c.Node == "":
+		return fmt.Errorf("nodeplane: reported instance %s is a workspace compute the ledger charges to "+
+			"no node, so whose it is cannot be told", id)
+	case c.Node != node:
+		return fmt.Errorf("%w: this host lists %s, the VMM of a %s the ledger charges to node %q, so it "+
+			"ran as %q and is registering as %q; set node.name back to %q, since as %q it would end that "+
+			"VMM as an orphan", ErrRefused, id, c.Kind, c.Node, c.Node, node, c.Node, node)
 	}
 
 	return nil

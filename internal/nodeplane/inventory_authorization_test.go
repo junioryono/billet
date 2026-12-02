@@ -12,18 +12,30 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeclient"
 	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 func TestInventoryCannotGrantOwnershipAgainstLedgerPlacement(t *testing.T) {
 	t.Parallel()
 
 	for _, route := range []string{"register", "register-without-registrar", "reconcile"} {
-		for _, placement := range []string{"bound", "escrow", "unreadable", "own"} {
+		for _, placement := range []string{
+			"bound", "escrow", "unreadable", "own",
+			"compute-other", "compute-unreadable", "compute-nonode", "compute-own", "compute-gone",
+		} {
 			t.Run(route+"/"+placement, func(t *testing.T) {
 				t.Parallel()
 
 				lease := &alloc.Lease{ID: "l1", Epoch: 1}
-				var readErr error
+				var readErr, computeErr error
+				var compute *workspace.Compute
+				// A WORKSPACE'S VMM IS NO LEASE (#1081): the id is the compute's, and the
+				// lease read answers it absent.
+				if strings.HasPrefix(placement, "compute-") {
+					lease, readErr = nil, alloc.ErrLeaseNotFound
+					compute = &workspace.Compute{ID: "l1", Kind: workspace.KindWorkspace,
+						Phase: workspace.PhaseRunning, Node: "other"}
+				}
 				switch placement {
 				case "bound":
 					lease.Node = "other"
@@ -33,9 +45,17 @@ func TestInventoryCannotGrantOwnershipAgainstLedgerPlacement(t *testing.T) {
 					readErr = errors.New("ledger unavailable")
 				case "own":
 					lease.Node = "n1"
+				case "compute-unreadable":
+					compute, computeErr = nil, errors.New("ledger unavailable")
+				case "compute-nonode":
+					compute.Node = ""
+				case "compute-own":
+					compute.Node = "n1"
+				case "compute-gone":
+					compute.Phase = workspace.PhaseGone
 				}
-				registrar := &fakeRegistrar{lease: lease, leaseErr: readErr}
-				store := &fakeStore{lease: lease, leaseErr: readErr}
+				registrar := &fakeRegistrar{lease: lease, leaseErr: readErr, compute: compute, computeErr: computeErr}
+				store := &fakeStore{lease: lease, leaseErr: readErr, compute: compute, computeErr: computeErr}
 				var options []nodeplane.Option
 				if route != "register-without-registrar" {
 					options = append(options, nodeplane.WithRegistrar(registrar))
@@ -53,7 +73,8 @@ func TestInventoryCannotGrantOwnershipAgainstLedgerPlacement(t *testing.T) {
 					_, err = client.Reconcile(t.Context(), "n1", []string{"l1"})
 				}
 				owner, owned := plane.OwnerOfLease("l1")
-				if placement == "own" {
+				// AN INSTANCE THE LEDGER CHARGES THIS NODE, OR NO ONE, IS ITS NODE'S TO REPORT.
+				if placement == "own" || placement == "compute-own" || placement == "compute-gone" {
 					if err != nil || !owned || owner.Node != "n1" {
 						t.Fatalf("legitimate inventory: err=%v owner=%+v present=%v", err, owner, owned)
 					}
@@ -62,12 +83,27 @@ func TestInventoryCannotGrantOwnershipAgainstLedgerPlacement(t *testing.T) {
 				if err == nil || owned {
 					t.Fatalf("inventory granted unproved ownership: err=%v owner=%+v present=%v", err, owner, owned)
 				}
-				if placement == "unreadable" {
-					if !strings.Contains(err.Error(), "ledger unavailable") {
-						t.Fatalf("inventory did not report the failed ledger read: %v", err)
+				switch placement {
+				case "unreadable", "compute-unreadable":
+					// COULD-NOT-TELL IS AN OUTAGE THE NODE RETRIES, never a verdict.
+					if !strings.Contains(err.Error(), "ledger unavailable") || errors.Is(err, nodeclient.ErrRefused) {
+						t.Fatalf("inventory did not report the failed ledger read as an outage: %v", err)
 					}
-				} else if !errors.Is(err, nodeclient.ErrRefused) {
-					t.Fatalf("foreign inventory did not receive a placement refusal: %v", err)
+				case "compute-nonode":
+					if errors.Is(err, nodeclient.ErrRefused) || !strings.Contains(err.Error(), "charges to no node") {
+						t.Fatalf("a compute charged to no node was not could-not-tell: %v", err)
+					}
+				case "compute-other":
+					// THE WAY OUT NAMED IS THE OLD NAME, the only safe one.
+					if !errors.Is(err, nodeclient.ErrRefused) ||
+						!strings.Contains(err.Error(), `set node.name back to "other"`) {
+						t.Fatalf("an inventory naming another node's workspace compute was not refused with "+
+							"its way out: %v", err)
+					}
+				default:
+					if !errors.Is(err, nodeclient.ErrRefused) {
+						t.Fatalf("foreign inventory did not receive a placement refusal: %v", err)
+					}
 				}
 				if called, _ := registrar.reconciliation(); called {
 					t.Fatal("unverified inventory reached capacity reconciliation")
