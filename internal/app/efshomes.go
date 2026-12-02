@@ -158,13 +158,23 @@ func (h *EFSHomes) Home(ctx context.Context, ws workspace.Workspace, _ workspace
 		return nodeapi.HomeDelivery{}, err
 	}
 
+	// THE PROOF IT WAS MINTED UNDER MUST STILL BE THE LIVE ONE once the mint answers: one
+	// dropped or lapsed meanwhile sends nothing, and the home is made again.
 	h.mu.Lock()
-	if h.mintedUnder == nil {
-		h.mintedUnder = map[string]int64{}
-	}
+	live := h.proved.seq == fs.seq && !h.proved.at.IsZero() && h.now().Before(h.proved.at.Add(fileSystemProofLife))
+	if live {
+		if h.mintedUnder == nil {
+			h.mintedUnder = map[string]int64{}
+		}
 
-	h.mintedUnder[cred.Credentials.AccessKeyID] = fs.seq
+		h.mintedUnder[cred.Credentials.AccessKeyID] = fs.seq
+	}
 	h.mu.Unlock()
+
+	if !live {
+		return nodeapi.HomeDelivery{}, fmt.Errorf("app: %s's proof did not outlive the mint of owner %s's home, "+
+			"which is made again", h.cfg.FileSystemID, owner)
+	}
 
 	return nodeapi.HomeDelivery{
 		Backend: config.HomesEFS, Owner: nodeapi.HomeOwner{Org: owner.Org, User: owner.User},
@@ -342,8 +352,25 @@ func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment, fileSystem stri
 		// owner's, is judged as the owner nobody is: rooted at the check's root, and with the
 		// deployment named, made under the check's own token.
 		if ap.RootPath == efshome.CheckRoot && ap.Tags[efshome.TagHome] == "" {
-			owner, ok = agentauth.Owner{}, ap.PosixUser != nil && checkUID > 0 && ap.PosixUser.UID == checkUID &&
-				(!named || ap.ClientToken == efshome.CheckClientToken(deployment, fileSystem))
+			switch {
+			case checkUID <= 0:
+				errs = append(errs, fmt.Errorf("access point %s is at billet's check root, and the ledger records "+
+					"no uid for billet's check access point", ap.ID))
+
+				continue
+			case ap.PosixUser != nil && ap.PosixUser.UID != checkUID:
+				errs = append(errs, fmt.Errorf("access point %s is at billet's check root and forces uid %d, not "+
+					"%d, the one the ledger records for it", ap.ID, ap.PosixUser.UID, checkUID))
+
+				continue
+			case named && ap.ClientToken != efshome.CheckClientToken(deployment, fileSystem):
+				errs = append(errs, fmt.Errorf("access point %s is at billet's check root and was not made under "+
+					"this deployment's check client token", ap.ID))
+
+				continue
+			}
+
+			owner, ok = agentauth.Owner{}, true
 		}
 
 		switch {
@@ -505,7 +532,8 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 		owned := efshome.TokenOwnedBy(ap.ClientToken, h.deployment, h.cfg.FileSystemID, owner)
 
 		// ONE UNDER THE OWNER'S TOKEN THAT FORCES NO UID IS NO HOME, and is refused before
-		// any uid is given, which would outlive it.
+		// any uid is given, which would outlive it. listJudged holds such a listing first,
+		// as could-not-tell; this is the refusal should a listing ever reach here without.
 		if ap.PosixUser == nil {
 			if owned {
 				return 0, fmt.Errorf("%w: access point %s, made under owner %s's token, forces no uid",

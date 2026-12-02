@@ -1101,3 +1101,61 @@ func TestACreatingDescriptionTheJudgeRefusesDropsTheProof(t *testing.T) {
 		t.Error("the cached proof outlived a description of a creating access point the judge refuses")
 	}
 }
+
+// A HOME WHOSE PROOF HAS LAPSED IS NOT CURRENT, though nothing dropped or replaced it.
+func TestAHomeWhoseProofLapsedIsNotCurrent(t *testing.T) {
+	t.Parallel()
+
+	h, _, _, _ := testEFSHomes(t)
+
+	home, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{})
+	if err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	start := h.now()
+	h.now = func() time.Time { return start.Add(fileSystemProofLife) }
+
+	if err := h.Current(t.Context(), home); err == nil {
+		t.Error("a home whose proof has lapsed is current")
+	}
+}
+
+// BILLET'S OWN CHECK ACCESS POINT, AT THE UID THE LEDGER RECORDS FOR IT, LEAVES THE FILE
+// SYSTEM PROVED; at another uid it does not.
+func TestTheCheckAccessPointAtItsRecordedUIDLeavesTheFileSystemProved(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, a := testEFSHomes(t)
+
+	checkUID, err := a.EFSCheckUID(t.Context(), alloc.EFSUIDRequest{Range: h.cfg.EffectiveUIDs()})
+	if err != nil {
+		t.Fatalf("EFSCheckUID: %v", err)
+	}
+
+	check := efshome.AccessPoint{ID: "fsap-00000000000000060", FileSystemID: efsTestFS, LifeCycleState: "available",
+		ClientToken: efshome.CheckClientToken("d1", efsTestFS), RootPath: efshome.CheckRoot,
+		PosixUser: &efshome.PosixUser{UID: checkUID, GID: checkUID},
+		Tags:      map[string]string{efshome.TagDeployment: "d1"}}
+
+	efs.mu.Lock()
+	efs.points[check.ID] = check
+	efs.mu.Unlock()
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{}); err != nil {
+		t.Fatalf("a file system holding billet's check access point at its recorded uid: %v", err)
+	}
+
+	check.PosixUser = &efshome.PosixUser{UID: checkUID + 1, GID: checkUID + 1}
+
+	efs.mu.Lock()
+	efs.points[check.ID] = check
+	efs.mu.Unlock()
+
+	h.dropProof()
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{}); err == nil ||
+		!strings.Contains(err.Error(), "the one the ledger records for it") {
+		t.Errorf("a check access point at another uid = %v, want held, naming the uid", err)
+	}
+}
