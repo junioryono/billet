@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha1" //nolint:gosec // RFC 6455's accept is SHA-1's; it protects nothing
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -106,7 +107,7 @@ func (s *Server) cdpGate(next http.Handler) http.Handler {
 // sixteen bytes in base64: what the engine is sent of it.
 func webSocketHandshake(r *http.Request) bool {
 	versions := r.Header.Values("Sec-WebSocket-Version")
-	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || !headerListsToken(r.Header, "Connection", "upgrade") ||
+	if !asciiEqualFold(r.Header.Get("Upgrade"), "websocket") || !headerListsToken(r.Header, "Connection", "upgrade") ||
 		len(versions) != 1 || versions[0] != "13" || r.ContentLength > 0 || len(r.TransferEncoding) > 0 {
 		return false
 	}
@@ -125,13 +126,65 @@ func webSocketHandshake(r *http.Request) bool {
 func headerListsToken(h http.Header, name, token string) bool {
 	for _, v := range h.Values(name) {
 		for t := range strings.SplitSeq(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(t), token) {
+			if asciiEqualFold(strings.Trim(t, " \t"), token) {
 				return true
 			}
 		}
 	}
 
 	return false
+}
+
+// asciiEqualFold is whether a and b are equal under ASCII case folding alone, as HTTP's
+// tokens are: Unicode's folds a Kelvin sign to a k.
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	for i := range len(a) {
+		if lower(a[i]) != lower(b[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func lower(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+
+	return c
+}
+
+// fieldNamesAreTokens is whether every field name in h is an HTTP token: a name with a
+// space in it, which Go's reader keeps as written, escapes every check by its name.
+func fieldNamesAreTokens(h http.Header) bool {
+	for name := range h {
+		if name == "" {
+			return false
+		}
+
+		for i := range len(name) {
+			if !tokenByte(name[i]) {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+// tokenByte is whether c may be in an HTTP token (RFC 9110's tchar).
+func tokenByte(c byte) bool {
+	switch {
+	case '0' <= c && c <= '9', 'a' <= lower(c) && lower(c) <= 'z':
+		return true
+	default:
+		return strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
+	}
 }
 
 // cdp serves GET /api/v1/browser/sessions/{id}/cdp, which cdpGate and authenticated have
@@ -273,7 +326,7 @@ func (s *Server) carryCDP(req context.Context, g *webauth.Grant, st *CDPStream, 
 
 	// THE CLIENT'S CONNECTION ENDS WITH ITS AUTHORITY, whatever is writing to it: a 101 or
 	// a frame a client is not reading is interrupted, never waited out.
-	stopConn := context.AfterFunc(authority, func() { _ = conn.Close() })
+	stopConn := context.AfterFunc(authority, func() { _ = transportOf(conn).Close() })
 	defer stopConn()
 
 	engine, ok := s.cdpHandshake(authority, st, conn, buffered.Reader, key)
@@ -326,11 +379,7 @@ func (s *Server) carryCDP(req context.Context, g *webauth.Grant, st *CDPStream, 
 	default:
 	}
 
-	// THE RELAY RESET AS LOST for an authority's end, the grant's, the session's or the
-	// edge's, which closed the client's connection and so ended neither copy cleanly, and
-	// for a failure, so input queued at the node never reaches the browser; closed only
-	// when an end of the stream itself ended it.
-	if clean {
+	if closesAsUsual(s.base, req, clean, g, st) {
 		_ = st.Stream.Close()
 	} else {
 		st.Abort()
@@ -339,6 +388,24 @@ func (s *Server) carryCDP(req context.Context, g *webauth.Grant, st *CDPStream, 
 	_ = conn.Close()
 
 	wg.Wait()
+}
+
+// closesAsUsual is whether a CDP stream's relay is closed as usual, letting the node
+// deliver what was queued: only when a copy ended cleanly, an end of the stream itself,
+// and every authority still stands. An authority's end, the request's, the grant's, the
+// session's or the edge's, resets it as lost, even when an end arrived beside it.
+func closesAsUsual(edge, req context.Context, clean bool, g *webauth.Grant, st *CDPStream) bool {
+	return clean && req.Err() == nil && g.Holds() && st.Life.Err() == nil && edge.Err() == nil
+}
+
+// transportOf is what a connection is carried on: a TLS connection's own, which closes
+// without waiting for a write the TLS layer holds.
+func transportOf(conn net.Conn) net.Conn {
+	if t, ok := conn.(*tls.Conn); ok {
+		return t.NetConn()
+	}
+
+	return conn
 }
 
 // cdpHandshake sends the engine a handshake made from key alone, and reads its answer
@@ -378,7 +445,8 @@ func (s *Server) cdpHandshake(authority context.Context, st *CDPStream, conn net
 		return nil, false
 	}
 
-	if !a.ok || clientSpoke(conn, client) {
+	// AN ANSWER READY BESIDE THE BOUND, which select may choose, is past it.
+	if handshake.Err() != nil || !a.ok || clientSpoke(conn, client) {
 		return nil, false
 	}
 
@@ -410,14 +478,19 @@ func engineAnswer(stream io.ReadWriter, key string) (io.Reader, bool) {
 	// GO'S REVERSE PROXY, the guest's, answers a 101 with Connection, the accept and
 	// Upgrade, and no length (Go 1.26, measured 2026-12-01).
 	ok := resp.ProtoMajor == 1 && resp.ProtoMinor == 1 && resp.StatusCode == http.StatusSwitchingProtocols &&
-		len(upgrades) == 1 && strings.EqualFold(upgrades[0], "websocket") &&
+		fieldNamesAreTokens(resp.Header) && len(upgrades) == 1 && asciiEqualFold(upgrades[0], "websocket") &&
 		headerListsToken(resp.Header, "Connection", "upgrade") &&
 		len(accepts) == 1 && accepts[0] == acceptFor(key) &&
 		len(resp.Header.Values("Content-Length")) == 0 && len(resp.Header.Values("Transfer-Encoding")) == 0 &&
 		len(resp.TransferEncoding) == 0 &&
 		len(resp.Header.Values("Sec-WebSocket-Extensions")) == 0 && len(resp.Header.Values("Sec-WebSocket-Protocol")) == 0
 
-	// A 101 HAS NO BODY; a refusal's is drained within the bytes the handshake may take.
+	// A 101 HAS NO BODY, so its close reads nothing; a refusal's body is never read, and
+	// the relay it came on is aborted.
+	if !ok {
+		return nil, false
+	}
+
 	_ = resp.Body.Close()
 
 	// WHAT THE ENGINE SENT AFTER ITS ANSWER, then the rest of its stream, unbounded.
@@ -433,14 +506,15 @@ func clientSpoke(conn net.Conn, client *bufio.Reader) bool {
 
 	// A READ THAT WAITS A MOMENT: one whose deadline has already passed is refused before
 	// it reads what the connection holds.
-	if err := conn.SetReadDeadline(time.Now().Add(cdpQuietWait)); err != nil {
+	// BOTH DIRECTIONS: a TLS read may write, a key update's answer or an alert.
+	if err := conn.SetDeadline(time.Now().Add(cdpQuietWait)); err != nil {
 		return true
 	}
 
 	// THE CONNECTION ITSELF: what net/http buffered is empty, and its reader is net/http's.
 	n, err := conn.Read(make([]byte, 1))
 
-	if reset := conn.SetReadDeadline(time.Time{}); reset != nil {
+	if reset := conn.SetDeadline(time.Time{}); reset != nil {
 		return true
 	}
 

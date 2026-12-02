@@ -311,18 +311,29 @@ func (e *edgeBrowserCDP) OpenCDP(ctx context.Context, g *webauth.Grant, id strin
 // recheck, so a ledger that does not answer is a pass unread, never a pass that waits.
 const cdpLedgerWait = 4 * time.Second
 
-// cdpUnreadPasses is how many of the watch's reads in a row may fail before the stream
-// ends: a session nobody can read is one nobody can say still runs.
+// cdpUnreadPasses is how many of the watch's rechecks may pass without a read that found
+// the session running before the stream ends: a session nobody can read is one nobody
+// can say still runs.
 const cdpUnreadPasses = 3
 
 // watch reads an open stream's session every e.every, recording its use, and ends the
-// stream's life once the session no longer runs or cannot be found, or once
-// cdpUnreadPasses reads in a row have failed.
+// stream's life once the session no longer runs or cannot be found, or once no read has
+// found it running for cdpUnreadPasses rechecks and a read's bound.
 func (e *edgeBrowserCDP) watch(life context.Context, end func(), id string) {
+	// ENDED UNLESS RENEWED: only a read that found the session running renews it, so a
+	// ledger that never answers, whatever it waits on, ends the stream all the same.
+	expiry := time.Duration(cdpUnreadPasses)*e.every + cdpLedgerWait
+
+	expire := time.AfterFunc(expiry, func() {
+		end()
+
+		e.log.Warn("a browser session with a CDP stream open could not be read in time; the stream ended",
+			"session", id)
+	})
+	defer expire.Stop()
+
 	tick := time.NewTicker(e.every)
 	defer tick.Stop()
-
-	unread := 0
 
 	for {
 		select {
@@ -345,17 +356,11 @@ func (e *edgeBrowserCDP) watch(life context.Context, end func(), id string) {
 			end()
 
 			return
-		case err != nil:
-			unread++
-			if unread >= cdpUnreadPasses {
-				e.log.Warn("a browser session with a CDP stream open could not be read; the stream ends",
-					"session", id, "error", err)
-				end()
-
+		case err == nil:
+			// A RENEWAL AFTER THE EXPIRY RENEWS NOTHING: the stream has ended.
+			if !expire.Reset(expiry) {
 				return
 			}
-		default:
-			unread = 0
 
 			e.used(life, id)
 		}

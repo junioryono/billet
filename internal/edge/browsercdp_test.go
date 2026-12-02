@@ -394,6 +394,13 @@ func TestAnEngineThatDoesNotUpgradeIsRefused(t *testing.T) {
 			"Connection: Upgrade\r\n" + accept + "Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n",
 		"HTTP/1.0": "HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + accept +
 			"\r\n",
+		// A REFUSAL'S BODY THAT STALLS, which the edge never waits for.
+		"a refusal whose body stalls": "HTTP/1.1 404 Not Found\r\nContent-Length: 100\r\n\r\npartial",
+		// THE KELVIN SIGN, which Unicode folds to a k and HTTP does not.
+		"a token only Unicode folds": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websoc\u212aet\r\n" +
+			"Connection: Upgrade\r\n" + accept + "\r\n",
+		"a field name with a space": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" + accept + "Content Length: 5\r\n\r\n",
 		"silence": "",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -646,5 +653,61 @@ func waitFor(t *testing.T, cond func() bool) {
 		}
 
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A RELAY IS CLOSED AS USUAL ONLY FOR A CLEAN END WITH EVERY AUTHORITY STANDING: an
+// authority that ended beside a clean end still resets it, so nothing queued at the node
+// reaches the browser after its key, its session, its request or the edge ended.
+func TestARelayIsClosedAsUsualOnlyWhileEveryAuthorityStands(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		clean                         bool
+		request, grant, session, edge bool
+		want                          bool
+	}{
+		"a clean end":                  {clean: true, want: true},
+		"a failure":                    {},
+		"a clean end, the key revoked": {clean: true, grant: true},
+		"a clean end, the request":     {clean: true, request: true},
+		"a clean end, the session":     {clean: true, session: true},
+		"a clean end, the edge":        {clean: true, edge: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			req, endRequest := context.WithCancel(t.Context())
+			defer endRequest()
+
+			life, endLife := context.WithCancel(t.Context())
+			defer endLife()
+
+			g := webauth.NewGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication, ApplicationID: appID},
+				webauth.Scope{}, time.Now().Add(time.Hour))
+
+			if tc.request {
+				endRequest()
+			}
+
+			if tc.grant {
+				g.End()
+			}
+
+			if tc.session {
+				endLife()
+			}
+
+			edge, stopEdge := context.WithCancel(t.Context())
+			defer stopEdge()
+
+			if tc.edge {
+				stopEdge()
+			}
+
+			if got := closesAsUsual(edge, req, tc.clean, g, &CDPStream{Life: life}); got != tc.want {
+				t.Errorf("closesAsUsual = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

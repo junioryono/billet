@@ -94,6 +94,8 @@ type cdpLedgerFake struct {
 	unread  bool
 	stall   bool
 	uses    int
+	// hang, when set, holds a read until it is closed, whatever its context says.
+	hang chan struct{}
 	// onUse runs, under the fake's lock, as each use is recorded.
 	onUse func(*cdpLedgerFake)
 }
@@ -105,8 +107,15 @@ func newCDPLedger() *cdpLedgerFake {
 
 func (l *cdpLedgerFake) BrowserSession(ctx context.Context, id string) (browser.Session, error) {
 	l.mu.Lock()
-	stall := l.stall
+	stall, hang := l.stall, l.hang
 	l.mu.Unlock()
+
+	// A READ THAT WAITS ON SOMETHING NO CONTEXT REACHES.
+	if hang != nil {
+		<-hang
+
+		return browser.Session{}, errors.New("the ledger answered late")
+	}
 
 	// A LEDGER THAT DOES NOT ANSWER, until its caller stops waiting.
 	if stall {
@@ -313,6 +322,7 @@ func TestACDPStreamWhoseSessionCannotBeReadEnds(t *testing.T) {
 	for name, unread := range map[string]func(*cdpLedgerFake){
 		"failed":     func(l *cdpLedgerFake) { l.unread = true },
 		"unanswered": func(l *cdpLedgerFake) { l.stall = true },
+		"held":       func(l *cdpLedgerFake) { l.hang = make(chan struct{}) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -327,6 +337,14 @@ func TestACDPStreamWhoseSessionCannotBeReadEnds(t *testing.T) {
 					t.Fatalf("OpenCDP: %v", refused)
 				}
 				defer st.End()
+
+				// A HELD READ IS LET GO AS THE TEST ENDS, so the bubble's goroutines can.
+				defer l.edit(func(l *cdpLedgerFake) {
+					if l.hang != nil {
+						close(l.hang)
+						l.hang = nil
+					}
+				})
 
 				time.Sleep(2*cdpRecheck + time.Second)
 				synctest.Wait()
@@ -356,6 +374,45 @@ func TestACDPStreamWhoseSessionCannotBeReadEnds(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A STREAM WHOSE SESSION IS NEVER READ AGAIN ENDS at its first expiry, counted from its
+// opening: cdpUnreadPasses rechecks and a read's bound.
+func TestACDPStreamNeverReadAgainEndsAtItsFirstExpiry(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		l := newCDPLedger()
+		e := &edgeBrowserCDP{a: l, plane: &cdpStreamsFake{}, base: t.Context(), every: cdpRecheck,
+			log: slog.New(slog.DiscardHandler)}
+
+		st, refused := e.OpenCDP(t.Context(), applicationGrant("app1"), "s1")
+		if refused != nil {
+			t.Fatalf("OpenCDP: %v", refused)
+		}
+		defer st.End()
+
+		hang := make(chan struct{})
+		defer close(hang)
+
+		l.edit(func(l *cdpLedgerFake) { l.hang = hang })
+
+		expiry := cdpUnreadPasses*cdpRecheck + cdpLedgerWait
+
+		time.Sleep(expiry - time.Second)
+		synctest.Wait()
+
+		if st.Life.Err() != nil {
+			t.Fatal("a stream ended before its first expiry")
+		}
+
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+
+		if st.Life.Err() == nil {
+			t.Error("a stream never read again is still open past its first expiry")
+		}
+	})
 }
 
 // A STREAM IN USE KEEPS ITS SESSION FROM EVER BEING IDLE: its use is recorded at least
