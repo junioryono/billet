@@ -42,12 +42,16 @@ func (p *checkoutPlane) OpenNodeStream(_ context.Context, node string, open node
 		defer far.Close()
 
 		if p.silent {
-			_, _ = io.Copy(io.Discard, far)
+			if _, err := io.Copy(io.Discard, far); err != nil {
+				return
+			}
 
 			return
 		}
 
-		_, _ = io.WriteString(far, p.answer)
+		if _, err := io.WriteString(far, p.answer); err != nil {
+			return
+		}
 	}()
 
 	return near, nil
@@ -103,7 +107,7 @@ func TestACheckoutIsReadFromItsGuestThroughItsNode(t *testing.T) {
 			unread: "upgrades the node"},
 		"no reader": {ws: running, plane: &checkoutPlane{err: fmt.Errorf("x: %w", nodeplane.ErrStreamNoListener)},
 			unread: "golden predates"},
-		"suspended": {ws: workspace.Workspace{ID: running.ID, State: workspace.StateSuspended},
+		"suspended": {ws: workspace.Workspace{ID: running.ID, State: workspace.StateSuspended, CurrentCompute: "c1"},
 			plane: &checkoutPlane{}, unread: "suspended"},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -279,6 +279,12 @@ func request(ctx context.Context, env cli.Env, fs *flag.FlagSet, args []string, 
 		return fmt.Errorf("the control plane's answer to %s names %q; whether it was recorded is not known", verb, ws.ID)
 	}
 
+	// A REMOVAL REFUSED BEFORE ITS ANSWER WAS WRITTEN: the controller carried it out, and
+	// its checkout refused it, before the control plane read the workspace back.
+	if verb == "rm" && ws.Request == "" && ws.RemovalRefusal != "" && ws.State != string(workspace.StateDestroyed) {
+		return fmt.Errorf("workspace %s was not removed: %s", id, ws.RemovalRefusal)
+	}
+
 	words := map[string]string{"suspend": "Recorded a suspend of %s (%s); the control plane carries it out.",
 		"resume": "Recorded a resume of %s (%s); the control plane carries it out.",
 		"rm":     "Recorded the removal of %s (%s); the control plane destroys it."}[verb]

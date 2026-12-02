@@ -27,6 +27,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -77,8 +79,10 @@ const (
 	WhyBusy = "busy"
 	// WhyRequest is a request the guest does not know.
 	WhyRequest = "request"
-	// WhyLayout is a checkout whose repository is not a directory of its own: a linked
-	// worktree's, whose index and refs live where no freeze of the checkout holds them.
+	// WhyLayout is a checkout whose repository the report cannot judge: a linked
+	// worktree's, whose index and refs live where no freeze of the checkout holds them;
+	// one configured from another file, or with a URL rewritten; or one whose remotes'
+	// tracking refs could be one another's.
 	WhyLayout = "layout"
 	// WhyHidden is a repository whose index marks entries git is told not to look at
 	// (assume-unchanged, skip-worktree), whose edits status would not show.
@@ -259,7 +263,12 @@ var reportMembers = map[string]bool{
 // Anything else is ErrMalformed, and its words quote nothing the guest wrote. The caller
 // bounds the time.
 func ReadReport(r io.Reader) (Report, error) {
-	line, err := readLine(bufio.NewReader(r), maxAnswer)
+	return readReport(bufio.NewReader(r))
+}
+
+// readReport is ReadReport from a reader of bytes.
+func readReport(r io.ByteReader) (Report, error) {
+	line, err := readLine(r, maxAnswer)
 	if err != nil {
 		return Report{}, err
 	}
@@ -288,7 +297,7 @@ func ReadReport(r io.Reader) (Report, error) {
 }
 
 // exactMembers reports whether line is a JSON object whose members are each one of a
-// report's, spelled exactly, once.
+// report's, spelled exactly, once, and none of them null.
 func exactMembers(line []byte) bool {
 	dec := json.NewDecoder(bytes.NewReader(line))
 
@@ -308,8 +317,9 @@ func exactMembers(line []byte) bool {
 
 		seen[key] = true
 
+		// NO null: it decodes as the member's zero, which would read as a known zero.
 		var value json.RawMessage
-		if err := dec.Decode(&value); err != nil {
+		if err := dec.Decode(&value); err != nil || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			return false
 		}
 	}
@@ -318,7 +328,7 @@ func exactMembers(line []byte) bool {
 }
 
 // readLine reads one line of at most limit bytes, without its newline.
-func readLine(r *bufio.Reader, limit int) ([]byte, error) {
+func readLine(r io.ByteReader, limit int) ([]byte, error) {
 	var line []byte
 
 	for len(line) <= limit {
@@ -339,6 +349,9 @@ func readLine(r *bufio.Reader, limit int) ([]byte, error) {
 
 // Ask writes request and reads the guest's answer. The caller bounds the time, and
 // holds stream open for as long as a freeze is to last.
+//
+// READ A BYTE AT A TIME, never ahead: whatever the guest writes after its answer stays on
+// the connection, where StillHeld finds it, rather than in a buffer nothing reads.
 func Ask(stream io.ReadWriter, request string) (Report, error) {
 	if request != RequestReport && request != RequestFreeze {
 		return Report{}, fmt.Errorf("guestcheckout: %q is not a request", request)
@@ -348,7 +361,46 @@ func Ask(stream io.ReadWriter, request string) (Report, error) {
 		return Report{}, fmt.Errorf("guestcheckout: write %q: %w", request, err)
 	}
 
-	return ReadReport(stream)
+	return readReport(unbuffered{stream})
+}
+
+// unbuffered reads one byte at a time from r, and nothing more.
+type unbuffered struct{ r io.Reader }
+
+func (u unbuffered) ReadByte() (byte, error) {
+	var b [1]byte
+
+	for {
+		n, err := u.r.Read(b[:])
+		if n == 1 {
+			return b[0], nil
+		}
+
+		if err != nil {
+			return 0, err
+		}
+	}
+}
+
+// StillHeld reports whether conn, the connection a freeze was answered on, is still open
+// with nothing more written on it: a read that waits out probe. Its close, anything the
+// guest wrote, or a connection that cannot be given a deadline is not a freeze held.
+//
+// A SECOND LINE, NEVER THE PROOF: the guest closes the connection before every thaw it
+// makes before its bound, but its close reaches the host on the transport's own time, so
+// what proves a freeze held is that it was answered within StopWithin, before any bound
+// the guest keeps.
+func StillHeld(conn io.Reader, probe time.Duration) bool {
+	d, ok := conn.(interface{ SetReadDeadline(t time.Time) error })
+	if !ok || d.SetReadDeadline(time.Now().Add(probe)) != nil {
+		return false
+	}
+
+	var b [1]byte
+
+	n, err := conn.Read(b[:])
+
+	return n == 0 && errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 // Checkout is what the service reports and freezes: the guest's checkout, or a test's.
@@ -370,6 +422,8 @@ type Server struct {
 	GitBound    time.Duration
 	// Thawed, when set, is told each freeze has been let go, for a test.
 	Thawed func()
+	// Log, when set, is told what the service cannot say to its asker.
+	Log *slog.Logger
 
 	freezing sync.Mutex
 }
@@ -452,12 +506,14 @@ func (s *Server) freeze(ctx context.Context, stream io.ReadWriter, r *bufio.Read
 	// the service stopping, the asker): a node holding it reads its close as the freeze let
 	// go, and signals no VMM after it, so a write that lands after a thaw is never one a
 	// removal it allowed could lose.
-	closer, _ := stream.(io.Closer)
+	closer, closes := stream.(io.Closer)
 
 	thaw := func() {
 		once.Do(func() {
-			if closer != nil {
-				_ = closer.Close()
+			if closes {
+				if err := closer.Close(); err != nil && s.Log != nil {
+					s.Log.Warn("could not close a freeze's connection before letting it go", "error", err)
+				}
 			}
 
 			thawCheckout()
@@ -486,14 +542,19 @@ func (s *Server) freeze(ctx context.Context, stream io.ReadWriter, r *bufio.Read
 	}
 
 	// HELD UNTIL THE ASKER LETS GO: it closes the connection (or its VMM is gone, which
-	// closes it), or writes anything, or the bound passes.
+	// closes it), or writes anything, or the bound passes. ONLY THOSE: a deadline that
+	// could not be set is no reason to let go early, since the asker has its answer and
+	// may be pausing the VM on it; the bound's timer closes the connection, which ends the
+	// read.
 	if d != nil {
-		if err := d.SetReadDeadline(frozenAt.Add(freezeBound)); err != nil {
-			return fmt.Errorf("guestcheckout: bound the freeze: %w", err)
+		if err := d.SetReadDeadline(frozenAt.Add(freezeBound)); err != nil && s.Log != nil {
+			s.Log.Warn("could not bound a freeze's wait; its own timer lets it go", "error", err)
 		}
 	}
 
-	_, _ = r.ReadByte()
+	if _, err := r.ReadByte(); err == nil && s.Log != nil {
+		s.Log.Info("the asker wrote while holding a freeze; letting it go")
+	}
 
 	return nil
 }

@@ -23,6 +23,10 @@ const defaultCheckoutLink = "/run/billet/checkout"
 // a checkout mounted from any other is never frozen.
 const defaultCheckoutDevice = "/dev/vdb"
 
+// freezeRecord is where the service keeps a held freeze's deadline, on the guest's tmpfs,
+// which a reboot, which ends every freeze, clears too.
+const freezeRecord = "/run/billet/checkout-freeze"
+
 // checkout is `billet guest checkout`.
 func checkout(ctx context.Context, env cli.Env, args []string) error {
 	if len(args) > 0 && args[0] == "serve" {
@@ -59,7 +63,7 @@ func checkoutServe(ctx context.Context, env cli.Env, args []string) error {
 
 	log := slog.New(slog.NewTextHandler(env.Stderr, nil))
 	m := &guestcheckout.Mount{Git: guestcheckout.Git{Dir: *dir, Binary: *git}, Device: *device, Log: log,
-		Failed: fail}
+		Failed: fail, Record: freezeRecord}
 
 	// THE PORT FIRST: a second service that cannot take it never lets go of the first's
 	// freeze.
@@ -69,14 +73,16 @@ func checkoutServe(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	// A FREEZE AN EARLIER SERVICE LEFT, killed while it held one, is let go before anything
-	// is answered: nothing else ever would. A checkout not mounted yet has none.
-	if err := m.Thaw(); err != nil && !errors.Is(err, os.ErrNotExist) {
+	// is answered, and no sooner than its bound: nothing else ever would let it go, and its
+	// node may be stopping the VM on its answer until then. A checkout not mounted yet has
+	// none.
+	if err := m.Thaw(ctx); err != nil && !errors.Is(err, os.ErrNotExist) {
 		_ = listener.Close()
 
 		return fmt.Errorf("billet guest checkout serve: let go of an earlier freeze: %w", err)
 	}
 
-	if err := guestcheckout.Serve(ctx, listener, &guestcheckout.Server{Checkout: m}, log); err != nil {
+	if err := guestcheckout.Serve(ctx, listener, &guestcheckout.Server{Checkout: m, Log: log}, log); err != nil {
 		return fmt.Errorf("billet guest checkout serve: %w", err)
 	}
 

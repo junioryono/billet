@@ -106,6 +106,11 @@ func unreadWords(why string) string {
 		return "its checkout is being read for a removal just now"
 	case guestcheckout.WhyOwner:
 		return "its checkout is not owned by the account its guest reads it as"
+	case guestcheckout.WhyLayout:
+		return "its repository is laid out in a way billet does not judge: a linked worktree, configuration " +
+			"included from elsewhere, a rewritten URL, or remotes whose tracking refs could be one another's"
+	case guestcheckout.WhyHidden:
+		return "its repository marks files git is told not to look at (assume-unchanged or skip-worktree)"
 	default:
 		return "its guest could not tell"
 	}

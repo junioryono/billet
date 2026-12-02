@@ -254,13 +254,13 @@ func TestRealFirecrackerRemovalIsBoundToItsCheckout(t *testing.T) {
 
 	// WORK THAT IS NOWHERE ELSE, made by its owner in their checkout: a commit pushed to a
 	// remote, then a commit not pushed and a file not committed. The remote is a network
-	// URL, as a clone's is, pushed to through a bare repository in the guest: a remote that
-	// is only a path in the guest is no remote.
+	// URL, as a clone's is, which this guest cannot reach, so a push is recorded as a fetch
+	// after it records it, in the remote's tracking ref: a push to anywhere in the guest
+	// is no push, and the report says so.
 	sh := openGuestShell(t, s, compute)
 	sh.run("cd /run/billet/checkout && git init -q -b main && git config user.email octocat@example.com && " +
 		"git config user.name octocat && echo one > a.txt && git add a.txt && git commit -qm first && " +
-		"git init -q --bare /tmp/remote.git && git remote add origin https://example.com/acme/test.git && " +
-		"git config remote.origin.pushurl /tmp/remote.git && git push -q origin main")
+		"git remote add origin https://example.com/acme/test.git && git update-ref refs/remotes/origin/main main")
 	sh.run("echo two > b.txt && git add b.txt && git commit -qm 'work not pushed' && echo draft > notes.txt")
 
 	waitUntilWithin(t, 2*time.Minute, "the guest's checkout service to answer", func() bool {
@@ -307,8 +307,9 @@ func TestRealFirecrackerRemovalIsBoundToItsCheckout(t *testing.T) {
 		t.Fatalf("a removal of a checkout holding work left %s, refusal %q", got.State, got.RemovalRefusal)
 	}
 
-	// BOUNDED: a checkout left frozen blocks the write in the kernel, and the shell with it.
-	sh.run("timeout 5 sh -c 'echo still-writable >> notes.txt'")
+	// THE FREEZE WAS LET GO: one left held blocks this write in the kernel, which no signal
+	// ends, and the shell's own deadline fails the test.
+	sh.run("echo still-writable >> notes.txt")
 
 	// REFUSED WHEN THE GUEST DOES NOT ANSWER.
 	sh.run("sudo systemctl stop billet-guest-checkout.service")
@@ -319,7 +320,7 @@ func TestRealFirecrackerRemovalIsBoundToItsCheckout(t *testing.T) {
 	}
 
 	sh.run("sudo systemctl start billet-guest-checkout.service")
-	sh.run("git add notes.txt && git commit -qm notes && git push -q origin main")
+	sh.run("git add notes.txt && git commit -qm notes && git update-ref refs/remotes/origin/main main")
 
 	waitUntilWithin(t, time.Minute, "the guest to report its checkout saved", func() bool {
 		rep, err := guestReport(t, s, compute)

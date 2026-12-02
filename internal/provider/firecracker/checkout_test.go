@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -35,6 +34,29 @@ type fakeCheckoutGuest struct {
 	// letGo answers saved and closes the connection at once, as a guest whose service
 	// stopped would: the freeze let go before the VMM is signalled.
 	letGo bool
+	// ends are the guest's ends of every connection it was dialled on.
+	ends []net.Conn
+}
+
+// letGoNow closes the guest's end of every connection, as a guest letting go of its
+// freeze does.
+func (g *fakeCheckoutGuest) letGoNow() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	for _, c := range g.ends {
+		if err := c.Close(); err != nil {
+			panic(err)
+		}
+	}
+}
+
+// asked is what the guest was asked, and how many times it froze.
+func (g *fakeCheckoutGuest) asked() ([]string, int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return slices.Clone(g.requests), g.frozen
 }
 
 func (g *fakeCheckoutGuest) Report(context.Context) guestcheckout.Report {
@@ -70,6 +92,10 @@ func (g *fakeCheckoutGuest) dial(context.Context, string) (io.ReadWriteCloser, e
 
 	node, guest := net.Pipe()
 
+	g.mu.Lock()
+	g.ends = append(g.ends, guest)
+	g.mu.Unlock()
+
 	if g.letGo {
 		go func() {
 			defer guest.Close()
@@ -78,8 +104,14 @@ func (g *fakeCheckoutGuest) dial(context.Context, string) (io.ReadWriteCloser, e
 				return
 			}
 
-			line, _ := guestcheckout.Encode(guestcheckout.Report{State: guestcheckout.Saved})
-			_, _ = guest.Write(line)
+			line, err := guestcheckout.Encode(guestcheckout.Report{State: guestcheckout.Saved})
+			if err != nil {
+				panic(err)
+			}
+
+			if _, err := guest.Write(line); err != nil {
+				return
+			}
 		}()
 
 		return node, nil
@@ -90,7 +122,11 @@ func (g *fakeCheckoutGuest) dial(context.Context, string) (io.ReadWriteCloser, e
 	go func() {
 		defer guest.Close()
 
-		_ = (&guestcheckout.Server{Checkout: g}).Answer(context.Background(), recorder)
+		// ITS ERROR IS THE ASKER'S CLOSE, which ends every exchange: what is asserted is
+		// what the guest recorded.
+		if err := (&guestcheckout.Server{Checkout: g}).Answer(context.Background(), recorder); err != nil {
+			return
+		}
 	}()
 
 	return node, nil
@@ -168,7 +204,7 @@ func runStates(v *fakeVMM) []string {
 }
 
 // stillRunning fails the test unless theInstance's jail and VMM are still there, running,
-// and its jail carries no removal's mark.
+// and its jail carries neither a removal's intent nor its mark.
 func stillRunning(t *testing.T, h *harness) {
 	t.Helper()
 
@@ -177,8 +213,10 @@ func stillRunning(t *testing.T, h *harness) {
 		t.Fatalf("the workspace's VMM did not run on: found %v, %+v, %v", found, inst, err)
 	}
 
-	if h.p.savedStopMarked(theInstance) {
-		t.Fatal("a removal that was not carried out left its mark on the jail")
+	j := h.p.jailFor(theInstance)
+	if hasFile(j, savedStopFile) || hasFile(j, savedPauseFile) {
+		t.Fatalf("a removal not carried out left its records: mark %v, intent %v", hasFile(j, savedStopFile),
+			hasFile(j, savedPauseFile))
 	}
 }
 
@@ -203,8 +241,8 @@ func TestASavedCheckoutsVMMIsStoppedWhileItsWritesAreHeld(t *testing.T) {
 		t.Fatal("the guest's checkout was never let go")
 	}
 
-	if g.requests[0] != guestcheckout.RequestFreeze || g.frozen != 1 {
-		t.Fatalf("the guest was asked %q and froze %d times", g.requests, g.frozen)
+	if requests, frozen := g.asked(); requests[0] != guestcheckout.RequestFreeze || frozen != 1 {
+		t.Fatalf("the guest was asked %q and froze %d times", requests, frozen)
 	}
 
 	if states := vmm.since(); !slices.Equal(states, []string{"Paused"}) {
@@ -262,46 +300,56 @@ func TestAnythingButASavedCheckoutLeavesItsVMMRunning(t *testing.T) {
 	}
 }
 
-// A FREEZE NOT PROVED HELD TO THE PAUSE RESUMES THE VMM, unread: a guest that let go of its
-// freeze, an answer too late for the guest's own bound, and a pause the VMM refused.
+// A FREEZE NOT PROVED HELD TO THE PAUSE RESUMES THE VMM, unread, each judged once the
+// pause is confirmed: a guest that lets go of its freeze while the VMM is being paused, a
+// pause that comes too late for the guest's own bound, a pause whose answer was lost
+// though it landed, and a VMM that says it is not paused.
 func TestAFreezeNotProvedHeldToThePauseResumesTheVMM(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		letGo bool
-		late  bool
-		pause bool
-		why   error
+		during func(*harness, *fakeCheckoutGuest, *fakeVMM)
+		lost   bool
+		stays  bool
+		why    string
 	}{
-		"let go":          {letGo: true, why: errFreezeLetGo},
-		"too late":        {late: true, why: errSignalTooLate},
-		"a pause refused": {pause: true},
+		"let go during the pause": {
+			during: func(_ *harness, g *fakeCheckoutGuest, _ *fakeVMM) { g.letGoNow() },
+			why:    errFreezeLetGo.Error(),
+		},
+		"too late by the pause": {
+			during: func(*harness, *fakeCheckoutGuest, *fakeVMM) { time.Sleep(150 * time.Millisecond) },
+			why:    errSignalTooLate.Error(),
+		},
+		"a pause whose answer was lost": {lost: true, why: "pause it"},
+		"a pause the VMM did not take":  {stays: true, why: "asked to pause"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			h, g, vmm := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
-			g.letGo = tc.letGo
+			h.p.checkoutStopWithin = 100 * time.Millisecond
 
-			if tc.late {
-				h.p.checkoutStopWithin = 50 * time.Millisecond
-				g.slow = 200 * time.Millisecond
-			}
+			vmm.v.mu.Lock()
+			vmm.v.losePauseAnswer, vmm.v.ignorePause = tc.lost, tc.stays
 
-			if tc.pause {
-				vmm.v.mu.Lock()
-				vmm.v.refuse = map[string]string{"/vm": "the VMM is busy"}
-				vmm.v.mu.Unlock()
+			if tc.during != nil {
+				vmm.v.onPatch = func() { tc.during(h, g, vmm.v) }
 			}
+			vmm.v.mu.Unlock()
 
 			teardown, err := h.p.DestroySaved(t.Context(), theInstance)
-			if !errors.Is(err, provider.ErrCheckoutUnread) || (tc.why != nil && !errors.Is(err, tc.why)) ||
+			if !errors.Is(err, provider.ErrCheckoutUnread) || !strings.Contains(err.Error(), tc.why) ||
 				teardown == provider.TeardownStopped {
-				t.Fatalf("DestroySaved answered %v, %v; want unread", teardown, err)
+				t.Fatalf("DestroySaved answered %v, %v; want unread saying %q", teardown, err, tc.why)
 			}
 
-			if states := vmm.since(); !tc.pause && !slices.Equal(states, []string{"Paused", "Resumed"}) {
+			if states := vmm.since(); !slices.Equal(states, []string{"Paused", "Resumed"}) {
 				t.Fatalf("the VMM was asked %v, want paused and resumed", states)
+			}
+
+			if state := vmm.v.currentState(); state != stateRunning {
+				t.Fatalf("the VMM is %s after a removal not carried out", state)
 			}
 
 			stillRunning(t, h)
@@ -309,29 +357,137 @@ func TestAFreezeNotProvedHeldToThePauseResumesTheVMM(t *testing.T) {
 	}
 }
 
-// A JAIL MARKED FOR A REMOVAL PROVED SAVED IS FINISHED WITHOUT ITS GUEST: its kill landed,
-// and its teardown is asked again.
-func TestAMarkedRemovalIsFinishedWithoutItsGuest(t *testing.T) {
+// A RESUME THAT DOES NOT TAKE IS COULD-NOT-TELL, NEVER UNREAD, and the next ask resumes
+// the VMM it left paused before it asks the guest again: no VMM a removal paused is ever
+// left so.
+func TestAVMMAResumeLeftPausedIsResumedByTheNextAsk(t *testing.T) {
+	t.Parallel()
+
+	h, g, vmm := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
+	h.p.checkoutStopWithin = 100 * time.Millisecond
+
+	vmm.v.mu.Lock()
+	vmm.v.stayPausedOnResume = true
+	vmm.v.onPatch = func() { time.Sleep(150 * time.Millisecond) }
+	vmm.v.mu.Unlock()
+
+	teardown, err := h.p.DestroySaved(t.Context(), theInstance)
+	if err == nil || errors.Is(err, provider.ErrCheckoutUnread) || errors.Is(err, provider.ErrCheckoutUnsaved) ||
+		teardown == provider.TeardownStopped {
+		t.Fatalf("a resume that did not take answered %v, %v; want could-not-tell", teardown, err)
+	}
+
+	j := h.p.jailFor(theInstance)
+	if !hasFile(j, savedPauseFile) || hasFile(j, savedStopFile) || vmm.v.currentState() != "Paused" {
+		t.Fatalf("a VMM left paused: intent %v, mark %v, state %s", hasFile(j, savedPauseFile),
+			hasFile(j, savedStopFile), vmm.v.currentState())
+	}
+
+	// ASKED AGAIN, the resume takes: the VMM runs before its guest is asked, and the
+	// guest's unsaved answer leaves it running.
+	vmm.v.mu.Lock()
+	vmm.v.stayPausedOnResume, vmm.v.onPatch = false, nil
+	vmm.v.mu.Unlock()
+
+	g.mu.Lock()
+	g.report = guestcheckout.Report{State: guestcheckout.Unsaved, Uncommitted: []string{"a.txt"}}
+	g.mu.Unlock()
+
+	if _, err := h.p.DestroySaved(t.Context(), theInstance); !errors.Is(err, provider.ErrCheckoutUnsaved) {
+		t.Fatalf("the next ask answered %v, want unsaved", err)
+	}
+
+	if states := vmm.since(); !slices.Equal(states, []string{"Paused", "Resumed", "Resumed"}) {
+		t.Fatalf("the VMM was asked %v", states)
+	}
+
+	stillRunning(t, h)
+}
+
+// A REMOVAL WHOSE KILL LANDED AND WHOSE CLEANUP FAILED IS FINISHED WITHOUT ITS GUEST: the
+// mark the first ask left, on a VMM never resumed, is the proof the next ask stops it on.
+func TestARemovalProvedOnceIsFinishedWithoutItsGuest(t *testing.T) {
+	t.Parallel()
+
+	h, g, vmm := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
+	h.disk.discardErr = errors.New("rbd: timed out")
+
+	teardown, err := h.p.DestroySaved(t.Context(), theInstance)
+	if err == nil || teardown != provider.TeardownStopped || errors.Is(err, provider.ErrCheckoutUnread) {
+		t.Fatalf("a removal whose cleanup failed answered %v, %v; want stopped with its failure", teardown, err)
+	}
+
+	j := h.p.jailFor(theInstance)
+	if !hasFile(j, savedStopFile) || vmm.v.currentState() != "Paused" {
+		t.Fatalf("a removal proved and not finished left mark %v, state %s", hasFile(j, savedStopFile),
+			vmm.v.currentState())
+	}
+
+	h.disk.discardErr = nil
+
+	teardown, err = h.p.DestroySaved(t.Context(), theInstance)
+	if err != nil || teardown != provider.TeardownStopped {
+		t.Fatalf("the removal asked again answered %v, %v; want stopped", teardown, err)
+	}
+
+	if requests, frozen := g.asked(); len(requests) != 1 || frozen != 1 {
+		t.Fatalf("the guest was asked %q and froze %d times; want once, the first time", requests, frozen)
+	}
+
+	if states := vmm.since(); !slices.Equal(states, []string{"Paused"}) {
+		t.Fatalf("the VMM was asked %v, want paused once and never resumed", states)
+	}
+
+	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
+		t.Fatalf("the finished removal left the VMM: found %v, %v", found, err)
+	}
+}
+
+// A MARK ON A VMM THAT RUNS IS NO PROOF: a removal never resumes a VMM it marked, so one
+// running was resumed by something else, and its guest is asked afresh.
+func TestAMarkOnARunningVMMIsNoProof(t *testing.T) {
 	t.Parallel()
 
 	h, g, _ := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Unsaved,
 		Uncommitted: []string{"written-after.txt"}})
 
-	if err := os.WriteFile(filepath.Join(h.p.jailFor(theInstance).dir(), savedStopFile), nil, 0o600); err != nil {
+	if err := installEmpty(h.p.jailFor(theInstance).dir(), savedStopFile); err != nil {
 		t.Fatal(err)
 	}
 
 	teardown, err := h.p.DestroySaved(t.Context(), theInstance)
-	if err != nil || teardown != provider.TeardownStopped {
-		t.Fatalf("a marked removal answered %v, %v; want stopped", teardown, err)
+	if !errors.Is(err, provider.ErrCheckoutUnsaved) || teardown == provider.TeardownStopped {
+		t.Fatalf("a mark on a running VMM answered %v, %v; want its guest's unsaved", teardown, err)
 	}
 
-	if len(g.requests) != 0 {
-		t.Fatalf("a marked removal asked the guest %q", g.requests)
+	if requests, _ := g.asked(); len(requests) != 1 || requests[0] != guestcheckout.RequestFreeze {
+		t.Fatalf("the guest was asked %q, want one freeze", requests)
 	}
 
-	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
-		t.Fatalf("a marked removal left the VMM: found %v, %v", found, err)
+	stillRunning(t, h)
+}
+
+// A PAUSE THIS REMOVAL DID NOT RECORD IS NOT ITS TO UNDO: a VMM paused by something else
+// (a suspend's capture) is never resumed by a removal.
+func TestAPauseARemovalDidNotRecordIsNotResumed(t *testing.T) {
+	t.Parallel()
+
+	h, g, vmm := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
+
+	vmm.v.mu.Lock()
+	vmm.v.state = "Paused"
+	vmm.v.mu.Unlock()
+
+	g.mu.Lock()
+	g.dialErr = provider.ErrNoGuestListener
+	g.mu.Unlock()
+
+	if _, err := h.p.DestroySaved(t.Context(), theInstance); !errors.Is(err, provider.ErrCheckoutUnread) {
+		t.Fatalf("a removal of a VMM it did not pause answered %v, want unread", err)
+	}
+
+	if states := vmm.since(); len(states) != 0 || vmm.v.currentState() != "Paused" {
+		t.Fatalf("a pause the removal did not record was asked %v, and is %s", states, vmm.v.currentState())
 	}
 }
 
@@ -366,8 +522,8 @@ func TestAReportStreamAsksForAReportAlone(t *testing.T) {
 		t.Fatalf("the report read %+v, %v", rep, err)
 	}
 
-	if len(g.requests) != 1 || g.requests[0] != guestcheckout.RequestReport || g.frozen != 0 {
-		t.Fatalf("the guest was asked %q and froze %d times", g.requests, g.frozen)
+	if requests, frozen := g.asked(); len(requests) != 1 || requests[0] != guestcheckout.RequestReport || frozen != 0 {
+		t.Fatalf("the guest was asked %q and froze %d times", requests, frozen)
 	}
 
 	if _, err := h.p.DialGuest(t.Context(), theInstance, guestcheckout.Port); err == nil ||

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,8 +60,10 @@ var (
 	errSubmodules = errors.New("the repository holds submodules")
 	// errHidden is a repository whose index marks an entry git is told not to look at.
 	errHidden = errors.New("the repository marks entries git does not look at")
-	// errLayout is a checkout whose repository is not a directory of its own.
-	errLayout = errors.New("the checkout's repository is not a directory of its own")
+	// errLayout is a checkout whose repository is laid out in a way the report cannot
+	// judge: not a directory of its own, or configured from outside it, or with remotes
+	// whose tracking refs could be one another's.
+	errLayout = errors.New("the checkout's repository is laid out in a way that cannot be judged")
 	// errDiagnostics is a git run that wrote a diagnostic: what it answered is not whole.
 	errDiagnostics = errors.New("git said something on its standard error")
 	// errTruncated is a record longer than can be read whole where it must be.
@@ -147,11 +150,26 @@ func emptyRootDir(path string) bool {
 		return false
 	}
 
-	f, err := os.Open(path)
+	// OPENED AS A DIRECTORY, through no link and waiting on nothing: what is there may
+	// have changed since its look, and a FIFO in its place would block the report beyond
+	// any bound. Its owner is judged again on what was opened.
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|
+		syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return false
 	}
+
+	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
+
+	opened, err := f.Stat()
+	if err != nil {
+		return false
+	}
+
+	if st, ok := opened.Sys().(*syscall.Stat_t); !ok || st.Uid != 0 || !opened.IsDir() {
+		return false
+	}
 
 	_, err = f.Readdirnames(1)
 
@@ -384,43 +402,124 @@ func (r *gitRun) report(ctx context.Context, exemptLostFound bool) (Report, erro
 // maxRemotes bounds the remotes one repository may name before it is unread.
 const maxRemotes = 64
 
-// networkRemotes are the names of this repository's remotes whose URL reaches a network:
-// a URL with a scheme other than file, or scp's host:path. A path, a file URL, a remote
-// with no URL and a name a ref pattern would read as a glob are not.
-func (r *gitRun) networkRemotes(ctx context.Context) ([]string, error) {
-	var names []string
+// remote is what a repository's configuration says of one remote.
+type remote struct {
+	urls, pushURLs, fetch []string
+}
 
-	tooMany := false
+// networkRemotes are the names of this repository's remotes that are reached only over a
+// network: one URL at least, and every URL it is fetched from or pushed to reaching a
+// network (a scheme other than file, or scp's host:path). A remote fetched from a
+// network and pushed to a path in the guest is not one: what it holds is on the disk the
+// removal destroys.
+//
+// WHAT IT CANNOT JUDGE IS errLayout, never a remote: configuration it does not hold (an
+// include, read from outside the frozen checkout), a URL rewritten (insteadOf, which the
+// raw URL does not show), a remote whose name another's tracking refs could share (one
+// with a slash or a glob in it), and a fetch that writes outside the remote's own
+// tracking refs, where another remote's commits could be counted as its.
+func (r *gitRun) networkRemotes(ctx context.Context) ([]string, error) {
+	remotes := map[string]*remote{}
+
+	var layout error
 
 	err := r.records(ctx, true, func(rec []byte) {
-		key, url, ok := strings.Cut(string(rec), "\n")
-		name, found := strings.CutSuffix(strings.TrimPrefix(key, "remote."), ".url")
+		key, value, _ := strings.Cut(string(rec), "\n")
+		lower := strings.ToLower(key)
 
 		switch {
-		case !ok || !found || name == "" || strings.ContainsAny(name, "*?[\\"):
+		case layout != nil:
 			return
-		case !networkURL(url):
+		case strings.HasPrefix(lower, "include.") || strings.HasPrefix(lower, "includeif."):
+			layout = errors.New("the repository's configuration includes another file")
+
 			return
-		case len(names) == maxRemotes:
-			tooMany = true
-		default:
-			names = append(names, name)
+		case strings.HasPrefix(lower, "url.") &&
+			(strings.HasSuffix(lower, ".insteadof") || strings.HasSuffix(lower, ".pushinsteadof")):
+			layout = errors.New("the repository's configuration rewrites a URL")
+
+			return
+		case !strings.HasPrefix(lower, "remote."):
+			return
 		}
-	}, "config", "-z", "--get-regexp", `^remote\..+\.url$`)
 
-	exit, isExit := errors.AsType[*exec.ExitError](err)
+		rest := key[len("remote."):]
 
-	switch {
-	case isExit && exit.ExitCode() == 1 && len(names) == 0:
-		// NONE NAMED: every commit is on no network remote.
-		return nil, nil
-	case err != nil:
+		dot := strings.LastIndexByte(rest, '.')
+		if dot <= 0 {
+			return
+		}
+
+		name, variable := rest[:dot], strings.ToLower(rest[dot+1:])
+
+		if variable != "url" && variable != "pushurl" && variable != "fetch" {
+			return
+		}
+
+		if strings.ContainsAny(name, "/*?[\\") {
+			layout = errors.New("a remote's name could share another's tracking refs")
+
+			return
+		}
+
+		rm := remotes[name]
+		if rm == nil {
+			if len(remotes) == maxRemotes {
+				layout = fmt.Errorf("the repository names more than %d remotes", maxRemotes)
+
+				return
+			}
+
+			rm = &remote{}
+			remotes[name] = rm
+		}
+
+		switch variable {
+		case "url":
+			rm.urls = append(rm.urls, value)
+		case "pushurl":
+			rm.pushURLs = append(rm.pushURLs, value)
+		default:
+			rm.fetch = append(rm.fetch, value)
+		}
+	}, "config", "-z", "--no-includes", "--list")
+	if err != nil {
 		return nil, err
-	case tooMany:
-		return nil, fmt.Errorf("the repository names more than %d remotes", maxRemotes)
 	}
 
+	if layout != nil {
+		return nil, fmt.Errorf("%w: %w", errLayout, layout)
+	}
+
+	var names []string
+
+	for name, rm := range remotes {
+		for _, spec := range rm.fetch {
+			_, dst, _ := strings.Cut(strings.TrimPrefix(spec, "+"), ":")
+			if dst != "" && !strings.HasPrefix(dst, "refs/remotes/"+name+"/") {
+				return nil, fmt.Errorf("%w: a remote's fetch writes outside its own tracking refs", errLayout)
+			}
+		}
+
+		if len(rm.urls) > 0 && all(rm.urls, networkURL) && all(rm.pushURLs, networkURL) {
+			names = append(names, name)
+		}
+	}
+
+	slices.Sort(names)
+
 	return names, nil
+}
+
+// all reports whether every one of xs is what ok says.
+func all(xs []string, ok func(string) bool) bool {
+	for _, x := range xs {
+		if !ok(x) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // networkURL reports whether url reaches a network: a scheme other than file, or scp's
@@ -515,21 +614,22 @@ func (r *gitRun) records(ctx context.Context, strict bool, each func([]byte), ar
 
 	// WHAT WAS NOT READ IS READ AWAY, so a git still writing is never left blocked on a
 	// pipe until the bound kills it.
-	_, _ = io.Copy(io.Discard, out)
-
-	if err := cmd.Wait(); err != nil {
-		return err
+	if _, err := io.Copy(io.Discard, out); err != nil && readErr == nil {
+		readErr = err
 	}
 
-	if readErr != nil {
+	waitErr := cmd.Wait()
+
+	// WHAT WAS NOT WHOLE FIRST: an exit status, even the 1 that answers "none", says
+	// nothing about output that could not be read or a run that said something.
+	switch {
+	case readErr != nil:
 		return readErr
-	}
-
-	if diagnostics.any() {
+	case diagnostics.any():
 		return errDiagnostics
 	}
 
-	return nil
+	return waitErr
 }
 
 // said records whether anything was written to it, and keeps none of it: git's
@@ -555,9 +655,10 @@ func (s *said) any() bool {
 	return s.wrote
 }
 
-// readRecords hands each NUL-terminated record of r to each, a last one without its NUL
-// too, until r ends. A record longer than r's buffer is errTruncated when strict, and is
-// otherwise one record given as far as the buffer holds; a read that fails is its error.
+// readRecords hands each NUL-terminated record of r to each until r ends. When strict, a
+// record longer than r's buffer, or a last one without its NUL, is errTruncated; when
+// not, the first is given as far as the buffer holds and the second as it is, for names
+// that are only shown. A read that fails is its error.
 func readRecords(r *bufio.Reader, strict bool, each func([]byte)) error {
 	var truncated error
 
@@ -586,6 +687,12 @@ func readRecords(r *bufio.Reader, strict bool, each func([]byte)) error {
 				return err
 			}
 		case errors.Is(err, io.EOF):
+			// A LAST RECORD WITH NO NUL is git's output cut short where every record must
+			// end in one.
+			if len(rec) > 0 && strict {
+				return errTruncated
+			}
+
 			if len(rec) > 0 {
 				each(rec)
 			}
@@ -602,7 +709,10 @@ func readRecords(r *bufio.Reader, strict bool, each func([]byte)) error {
 func (r *gitRun) flags() []string {
 	return []string{"--no-pager", "--no-optional-locks",
 		"-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false",
-		"-c", "log.showSignature=false", "-c", "core.quotePath=false", "-c", "protocol.allow=never"}
+		"-c", "log.showSignature=false", "-c", "core.quotePath=false", "-c", "protocol.allow=never",
+		// THE FILESYSTEM'S OWN SEMANTICS, whatever the repository says: on ext4 a mode is
+		// kept and case is told apart, so a change of either is a change.
+		"-c", "core.fileMode=true", "-c", "core.ignoreCase=false"}
 }
 
 // env is git's environment, built from nothing, and the filter drivers' empty commands,

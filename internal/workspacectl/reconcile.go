@@ -677,7 +677,9 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// proved here would invalidate a generation written but not yet acknowledged.
 	// AND A GUARDED REMOVAL'S VMM IS ITS REMOVAL'S TO PROVE GONE (#1039): its node answers
 	// whether it stopped it on a saved checkout, which an absence proved here would record
-	// as a VMM ended for no reason, the workspace then needing recovery.
+	// as a VMM ended for no reason, the workspace then needing recovery. (Presence asks only
+	// a node registered here, as the removal does; a host that never comes back is ended by
+	// an operator's assertion, as any workspace's is.)
 	if cmp.Phase == workspace.PhaseRunning && ws.State != workspace.StateSuspending && !ws.GuardedRemoval() {
 		if gone, err := c.Presence(ctx, cmp); err != nil || gone {
 			return err

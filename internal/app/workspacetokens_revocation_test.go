@@ -657,16 +657,32 @@ func TestAGuardedRemovalPendingIsStillRenewed(t *testing.T) {
 
 	_, before, _ := access.counts()
 
+	wire.mu.Lock()
+	from := len(wire.asked)
+	wire.mu.Unlock()
+
 	if err := ctl.Pass(ctx); err == nil {
 		t.Log("the cut-short pass reported nothing")
 	}
 
-	if _, minted, _ := access.counts(); minted == before {
-		t.Error("a workspace with a guarded removal pending was minted nothing")
+	if _, minted, _ := access.counts(); minted != before+1 {
+		t.Errorf("a workspace with a guarded removal pending was minted %d tokens, want 1", minted-before)
 	}
 
-	if n := wire.count(nodeapi.CommandWorkspaceDeliver); n != 1 {
-		t.Errorf("a workspace with a guarded removal pending was delivered %d renewals, want 1", n)
+	// ONE RENEWAL, TO THE WORKSPACE'S OWN VMM, carrying a token.
+	wire.mu.Lock()
+	var to []string
+
+	for _, cmd := range wire.asked[from:] {
+		if cmd.Kind == nodeapi.CommandWorkspaceDeliver && cmd.Workspace.Deliveries.Has(nodeapi.DeliveryRepositoryToken) {
+			to = append(to, cmd.Workspace.Compute)
+		}
+	}
+	wire.mu.Unlock()
+
+	if !slices.Equal(to, []string{ws.CurrentCompute}) {
+		t.Errorf("a workspace with a guarded removal pending was delivered renewals to %q, want its compute %s once",
+			to, ws.CurrentCompute)
 	}
 }
 

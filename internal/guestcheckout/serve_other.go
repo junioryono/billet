@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"time"
 )
 
 // errNotLinux is the service asked to run anywhere but a Linux guest.
@@ -20,6 +21,8 @@ type Mount struct {
 	Device string
 	Log    *slog.Logger
 	Failed func(error)
+	Record string
+	Bound  time.Duration
 }
 
 var _ Checkout = (*Mount)(nil)
@@ -28,7 +31,7 @@ var _ Checkout = (*Mount)(nil)
 func (m *Mount) Freeze() (func(), error) { return nil, errNotLinux }
 
 // Thaw refuses outside a Linux guest.
-func (m *Mount) Thaw() error { return errNotLinux }
+func (m *Mount) Thaw(context.Context) error { return errNotLinux }
 
 // Listen refuses outside a Linux guest.
 func Listen() (*os.File, error) { return nil, errNotLinux }

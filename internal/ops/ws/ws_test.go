@@ -103,6 +103,8 @@ type fakeEdge struct {
 	// removalGuarded is whether a removal's answer says it is carried out only on a saved
 	// checkout.
 	removalGuarded bool
+	// removalRefusedAlready, when set, is the refusal a removal's answer already carries.
+	removalRefusedAlready string
 	// clientStatus, when set, is the status clientRefused answers with.
 	clientStatus int
 	deviceStatus int
@@ -260,8 +262,14 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			return
 		}
 		e.mu.Lock()
-		guarded := e.removalGuarded
+		guarded, refusedAlready := e.removalGuarded, e.removalRefusedAlready
 		e.mu.Unlock()
+		if refusedAlready != "" {
+			writeJSON(w, http.StatusAccepted, apiwire.WorkspaceResponse{ID: r.PathValue("id"), Name: "feature-one",
+				State: "running", RemovalRefusal: refusedAlready})
+
+			return
+		}
 		writeJSON(w, http.StatusAccepted, apiwire.WorkspaceResponse{ID: r.PathValue("id"), Name: "feature-one",
 			State: "destroying", Request: "destroy", RemovalGuarded: guarded})
 	})
@@ -2677,5 +2685,25 @@ func TestARemovalSaysWhatWasRecorded(t *testing.T) {
 				t.Fatalf("a removal recorded guarded %v said %q", guarded, out.String())
 			}
 		})
+	}
+}
+
+// A REMOVAL REFUSED BEFORE ITS ANSWER WAS WRITTEN IS SAID SO, never announced as recorded:
+// the workspace the answer names runs on with the refusal on it.
+func TestARemovalRefusedBeforeItsAnswerIsSaidSo(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.removalRefusedAlready = "removal refused: when it was carried out, its checkout held work that is nowhere else"
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := Run(t.Context(), env, []string{"rm", strings.Repeat("1", 32)})
+	if err == nil || !strings.Contains(err.Error(), "was not removed") || strings.Contains(out.String(), "Recorded") {
+		t.Fatalf("a removal refused before its answer: %v, %q", err, out.String())
 	}
 }

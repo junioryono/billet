@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -75,19 +76,25 @@ func realMount(t *testing.T) (*Mount, string) {
 
 	// THE CHECKOUT AS ITS AGENT LEAVES IT: a repository whose work is pushed, owned by the
 	// runner account (nobody here), with ext4's lost+found root's beside it.
-	r := &repo{t: t, bin: git, dir: dir, remote: filepath.Join(work, "remote.git")}
+	r := &repo{t: t, bin: git, dir: dir}
 	r.git("init", "-q", "-b", "main")
-	r.run(r.remote, "init", "-q", "--bare", "-b", "main")
-	// A NETWORK REMOTE, as a clone's is, pushed to through a path here.
+	// A NETWORK REMOTE, as a clone's is, its push recorded as a fetch records it.
 	r.git("remote", "add", "origin", "https://example.com/acme/test.git")
-	r.git("config", "remote.origin.pushurl", r.remote)
 	r.write("a.txt", "a\n")
 	r.commit("first")
-	r.git("push", "-q", "origin", "main")
+	r.pushed("main")
 
-	if out, err := exec.CommandContext(t.Context(), "chown", "-R", "65534:65534", dir+"/.git", dir+"/a.txt",
-		dir).CombinedOutput(); err != nil {
-		t.Fatalf("chown: %v\n%s", err, out)
+	// THE REPOSITORY AND THE ROOT ARE THE OWNER'S, AND lost+found STAYS ROOT'S, as mkfs
+	// made it and the agent leaves it: the report reads it as nothing of the owner's.
+	for _, args := range [][]string{{"-R", "65534:65534", dir + "/.git", dir + "/a.txt"}, {"65534:65534", dir}} {
+		if out, err := exec.CommandContext(t.Context(), "chown", args...).CombinedOutput(); err != nil {
+			t.Fatalf("chown: %v\n%s", err, out)
+		}
+	}
+
+	var lf unix.Stat_t
+	if err := unix.Stat(filepath.Join(dir, lostFound), &lf); err != nil || lf.Uid != 0 || lf.Mode&0o777 != 0o700 {
+		t.Fatalf("the fixture's lost+found is not root's own: %+v, %v", lf, err)
 	}
 
 	m := &Mount{Git: Git{Dir: dir, Binary: git}}
@@ -95,7 +102,7 @@ func realMount(t *testing.T) (*Mount, string) {
 	// THE WATCHDOG, run before the unmount: a test that fails while the checkout is frozen
 	// must not leave the shared host's writes to it blocked in the kernel.
 	t.Cleanup(func() {
-		if err := m.Thaw(); err != nil {
+		if err := m.Thaw(t.Context()); err != nil {
 			t.Errorf("thaw the test's checkout: %v", err)
 		}
 	})
@@ -157,7 +164,7 @@ func TestAFrozenCheckoutHoldsEveryWriteAndStillReports(t *testing.T) {
 	// is thawed again at a service's start without an error.
 	thaw()
 
-	if err := m.Thaw(); err != nil {
+	if err := m.Thaw(t.Context()); err != nil {
 		t.Fatalf("a thaw at start of a checkout not frozen: %v", err)
 	}
 
@@ -176,7 +183,25 @@ func TestOnlyACheckoutThatIsAFilesystemsRootIsFrozen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, d := range []string{inside, t.TempDir()} {
+	// A DIRECTORY OF THE CHECKOUT'S OWN FILESYSTEM, BIND-MOUNTED ELSEWHERE: a root of a mount,
+	// on the right device, and still not the filesystem's root, whose freeze would hold
+	// what its report never reads.
+	bound := filepath.Join(t.TempDir(), "bound")
+	if err := os.Mkdir(bound, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := unix.Mount(inside, bound, "", unix.MS_BIND, ""); err != nil {
+		t.Fatalf("bind-mount a directory of the checkout: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := unix.Unmount(bound, unix.MNT_DETACH); err != nil {
+			t.Errorf("unmount the bind: %v", err)
+		}
+	})
+
+	for _, d := range []string{inside, t.TempDir(), bound} {
 		thaw, err := (&Mount{Git: Git{Dir: d, Binary: m.Binary}}).Freeze()
 		if !errors.Is(err, errNotMounted) {
 			if thaw != nil {
@@ -185,6 +210,26 @@ func TestOnlyACheckoutThatIsAFilesystemsRootIsFrozen(t *testing.T) {
 
 			t.Fatalf("froze %s, which is not a filesystem's root: %v", d, err)
 		}
+	}
+
+	// A FILESYSTEM MOUNTED INSIDE THE CHECKOUT hides what is under it from a report.
+	if err := unix.Mount("tmpfs", inside, "tmpfs", 0, "size=1m"); err != nil {
+		t.Fatalf("mount inside the checkout: %v", err)
+	}
+
+	defer func() {
+		if err := unix.Unmount(inside, unix.MNT_DETACH); err != nil {
+			t.Errorf("unmount inside the checkout: %v", err)
+		}
+	}()
+
+	thaw, err := m.Freeze()
+	if !errors.Is(err, errMountedBeneath) {
+		if thaw != nil {
+			thaw()
+		}
+
+		t.Fatalf("froze a checkout with a filesystem mounted inside it: %v", err)
 	}
 }
 
@@ -248,11 +293,62 @@ func TestAStartLetsGoOfAFreezeItsLastRunLeft(t *testing.T) {
 		t.Fatal("a write landed in a frozen checkout")
 	}
 
-	if err := m.Thaw(); err != nil {
+	if err := m.Thaw(t.Context()); err != nil {
 		t.Fatalf("the start's thaw of a checkout left frozen: %v", err)
 	}
 
 	if !landed(held, 10*time.Second) {
 		t.Fatal("the write never landed once the start let the freeze go")
+	}
+}
+
+// A START WAITS OUT THE BOUND OF A FREEZE ITS LAST RUN LEFT, by the record that run kept,
+// and no longer: none kept is nothing to wait for, a deadline passed is none, and a record
+// it cannot read is the whole bound. Needs no root.
+func TestAStartWaitsOutTheBoundOfAFreezeItsLastRunKept(t *testing.T) {
+	t.Parallel()
+
+	record := filepath.Join(t.TempDir(), "checkout-freeze")
+	m := &Mount{Record: record, Bound: 20 * time.Second}
+
+	if wait := m.heldUntil(); wait != 0 {
+		t.Fatalf("no record waits %s", wait)
+	}
+
+	now, err := boottime()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, tc := range map[string]struct {
+		body     string
+		min, max time.Duration
+	}{
+		"held for 10s more": {body: strconv.FormatInt(int64(now+10*time.Second), 10), min: 9 * time.Second,
+			max: 10 * time.Second},
+		"past its deadline": {body: strconv.FormatInt(int64(now-time.Second), 10)},
+		"unreadable":        {body: "not a time", min: 20 * time.Second, max: 20 * time.Second},
+		"past any bound":    {body: strconv.FormatInt(int64(now+time.Hour), 10), min: 20 * time.Second, max: 20 * time.Second},
+	} {
+		if err := os.WriteFile(record, []byte(tc.body+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if wait := m.heldUntil(); wait < tc.min || wait > tc.max {
+			t.Errorf("%s: waits %s, want between %s and %s", name, wait, tc.min, tc.max)
+		}
+	}
+
+	// A FREEZE'S OWN RECORD is its bound from now.
+	if err := m.record(); err != nil {
+		t.Fatal(err)
+	}
+
+	if wait := m.heldUntil(); wait < 19*time.Second || wait > 20*time.Second {
+		t.Fatalf("a freeze's own record waits %s, want its bound", wait)
+	}
+
+	if err := m.forget(); err != nil || m.heldUntil() != 0 {
+		t.Fatalf("a record forgotten still waits: %v", err)
 	}
 }

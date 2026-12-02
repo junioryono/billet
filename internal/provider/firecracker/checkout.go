@@ -53,29 +53,27 @@ func (p *Provider) OpenCheckoutReport(ctx context.Context, instance string) (io.
 // reports the checkout saved, and the VMM is paused while the guest still holds them.
 //
 // THE FREEZE AND THE KILL ARE ONE ACT, under the lease's lock that every teardown of this
-// jail takes. The guard, run once the jail is proved this deployment's and before the VMM
-// is signalled, asks the guest to freeze and report and keeps the connection, which is the
-// freeze; on "saved" it pauses the VMM, after which nothing in the guest runs, so nothing
-// can thaw or write. Only then is the freeze proved to have held to the pause: the pause
-// answered before guestcheckout.StopWithin had passed since the freeze was asked (the
-// guest's own bound ends later), and the guest had not closed the connection, which it
-// does before every thaw. A pause that fails, or a freeze not proved held, resumes the VMM
-// and lets the guest go, and is unread, never a stop.
+// jail takes, from the first look at what an earlier removal left to the signal. The
+// guard asks the guest to freeze and report and keeps the connection, which is the
+// freeze; on "saved" it pauses the VMM, confirmed by the VMM's own account, after which
+// nothing in the guest runs to thaw or write. The freeze is proved held to the pause by
+// time: the pause was confirmed before guestcheckout.StopWithin had passed since the
+// freeze was asked, and the guest lets go no sooner than FreezeBound after it froze, but
+// for its asker's close (guestcheckout.StillHeld looks for that too, a second line).
 //
-// A STOP THAT WAS PROVED IS NOT ASKED OF THE GUEST AGAIN: the jail is marked once the pause
-// is proved, before the VMM is signalled, so a teardown whose kill landed and whose
-// cleanup failed is finished, asked again, by a plain teardown of a VMM that ran nothing
-// after its checkout was proved saved. A teardown that does not reach the guard (no jail,
-// or one this deployment may not end) is unread, never a stop: no checkout was read.
+// TWO RECORDS IN THE JAIL, EACH DURABLE BEFORE THE STEP IT COVERS. The intent
+// (savedPauseFile) is written before the pause, so a VMM this left paused, by a crash or a
+// resume that failed, is known for this removal's and resumed by the next ask, while one a
+// suspend paused is never touched. The mark (savedStopFile) is written once the freeze is
+// proved held, and is one-way: a VMM marked is never resumed, so a mark means the VMM has
+// not run since its checkout was proved saved, and the next ask of a marked jail finishes
+// the teardown, with no guest, of a VMM proved not executing. Before the mark, a failure
+// resumes the VMM, confirmed, and is unread; a resume that fails is could-not-tell, asked
+// again. After it, a failure leaves the VMM paused and marked, and is could-not-tell.
+//
+// A teardown that does not reach the guard (no jail, or one this deployment may not end)
+// is unread, never a stop: no checkout was read.
 func (p *Provider) DestroySaved(ctx context.Context, instance string) (provider.Teardown, error) {
-	if p.savedStopMarked(instance) {
-		if err := p.destroy(ctx, instance); err != nil {
-			return provider.TeardownRequested, err
-		}
-
-		return provider.TeardownStopped, nil
-	}
-
 	var held io.Closer
 
 	defer func() {
@@ -87,13 +85,23 @@ func (p *Provider) DestroySaved(ctx context.Context, instance string) (provider.
 	}()
 
 	var (
-		guarded, stopped bool
-		resume           func()
-		sent, paused     time.Time
+		guarded, stopped, marked bool
+		sent, paused             time.Time
 	)
 
 	err := p.destroyGuardedBy(ctx, instance, func(j jail) (func(), error) {
 		guarded = true
+
+		proved, err := p.settleEarlierRemoval(ctx, j)
+		if err != nil {
+			return nil, err
+		}
+
+		if proved {
+			marked = true
+
+			return func() { stopped = true }, nil
+		}
 
 		stream, asked, err := p.askFrozen(ctx, j)
 		if err != nil {
@@ -102,12 +110,7 @@ func (p *Provider) DestroySaved(ctx context.Context, instance string) (provider.
 
 		sent, held = asked, stream
 
-		undo, err := p.pauseHeld(ctx, j, stream, sent)
-		if undo != nil {
-			resume = undo
-		}
-
-		if err != nil {
+		if err := p.pauseHeld(ctx, j, stream, sent); err != nil {
 			return nil, err
 		}
 
@@ -117,6 +120,10 @@ func (p *Provider) DestroySaved(ctx context.Context, instance string) (provider.
 	})
 
 	switch {
+	case err == nil && marked:
+		p.log.Info("finished stopping a workspace's VMM its checkout was proved saved for", "instance", instance)
+
+		return provider.TeardownStopped, nil
 	case err == nil && guarded:
 		// HOW LONG THE CHECKOUT WAS FROZEN BEFORE ITS VMM WAS PAUSED, and before it was gone,
 		// the measurements the freeze's bounds are sized from.
@@ -128,41 +135,112 @@ func (p *Provider) DestroySaved(ctx context.Context, instance string) (provider.
 	case err == nil:
 		return provider.TeardownRequested, fmt.Errorf("firecracker: %s: %w: no microVM of this deployment's was "+
 			"there to ask", instance, provider.ErrCheckoutUnread)
-	case !stopped && resume != nil:
-		// A VMM PAUSED AND NOT STOPPED RUNS ON, its guest let go as the connection closes.
-		resume()
+	case stopped:
+		// STOPPED, AND WHAT FOLLOWED FAILED: the stop is answered with what failed after it.
+		return provider.TeardownStopped, err
 	}
 
 	return provider.TeardownRequested, err
 }
 
-// pauseHeld pauses j's VMM, whose guest answered saved under the freeze stream holds, and
-// proves the freeze held to the pause, marking the jail once it has. It answers what
-// resumes the VMM and clears the mark, once the VMM may be paused; any error is unread.
-func (p *Provider) pauseHeld(ctx context.Context, j jail, stream io.Reader, sent time.Time) (func(), error) {
+// settleEarlierRemoval reads what an earlier removal of j left, under the lease's lock: a
+// mark on a VMM proved not executing is a removal proved, to be finished (true); a mark on
+// a VMM that runs is not this removal's, and is cleared; and an intent on a VMM this
+// removal left paused is resumed, so its guest can be asked again.
+func (p *Provider) settleEarlierRemoval(ctx context.Context, j jail) (bool, error) {
 	res, err := resourcesOf(j)
 	if err != nil {
-		return nil, fmt.Errorf("firecracker: %s: %w: read what it was allocated: %w", j.id,
+		return false, fmt.Errorf("firecracker: %s: %w: read what it was allocated: %w", j.id,
 			provider.ErrCheckoutUnread, err)
+	}
+
+	if hasFile(j, savedStopFile) {
+		switch err := p.notExecuting(ctx, j, res); {
+		case err == nil:
+			return true, nil
+		case !errors.Is(err, errExecutingNow):
+			return false, fmt.Errorf("firecracker: %s carries a removal's mark and %w", j.id, err)
+		}
+
+		// A MARKED VMM THAT RUNS was resumed by something other than a removal, which never
+		// resumes one it marked: the mark is no proof of it, and its guest is asked afresh.
+		p.log.Warn("a workspace's VMM marked for its removal runs; asking its guest again", "runner", j.id)
+
+		if err := removeDurably(j.dir(), savedStopFile); err != nil {
+			return false, err
+		}
+	}
+
+	if !hasFile(j, savedPauseFile) {
+		return false, nil
 	}
 
 	api := p.apiAs(j.socket(), res.UID)
 
-	// A PAUSE THAT MAY HAVE LANDED IS UNDONE: an error from the VMM says nothing of whether
-	// it paused.
-	resume := func() {
-		if err := os.Remove(filepath.Join(j.dir(), savedStopFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			p.log.Error("could not clear a removal's mark; its next teardown is a plain one", "runner", j.id,
-				"error", err)
+	info, err := api.info(ctx)
+
+	switch {
+	case err != nil && p.vmmExited(j):
+		// NOTHING TO RESUME: its guest cannot be asked, which the ask finds.
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("firecracker: %s was paused for a removal and did not say whether it still is: %w",
+			j.id, err)
+	case info.ID != j.id:
+		return false, fmt.Errorf("firecracker: the vmm answering for %s calls itself %s", j.id, bounded(info.ID))
+	case info.State == statePaused:
+		p.log.Warn("resuming a workspace's VMM an earlier removal left paused", "runner", j.id)
+
+		if err := p.resumePaused(ctx, j, api); err != nil {
+			return false, err
 		}
 
-		if err := api.patch(context.WithoutCancel(ctx), "/vm", map[string]string{"state": stateResumed}); err != nil {
-			p.log.Error("could not resume a workspace's VMM paused for its removal", "runner", j.id, "error", err)
-		}
+		return false, nil
 	}
 
+	return false, removeDurably(j.dir(), savedPauseFile)
+}
+
+// pauseHeld pauses j's VMM, whose guest answered saved under the freeze stream holds,
+// proves the freeze held to the pause, and marks the jail once it has. Before the mark,
+// any failure resumes the VMM and is unread, or, when the resume fails, could-not-tell;
+// once the mark may be there, the VMM stays paused.
+func (p *Provider) pauseHeld(ctx context.Context, j jail, stream io.Reader, sent time.Time) error {
+	res, err := resourcesOf(j)
+	if err != nil {
+		return fmt.Errorf("firecracker: %s: %w: read what it was allocated: %w", j.id, provider.ErrCheckoutUnread, err)
+	}
+
+	api := p.apiAs(j.socket(), res.UID)
+
+	// THE INTENT BEFORE THE PAUSE: a VMM this leaves paused is known for this removal's.
+	if err := installEmpty(j.dir(), savedPauseFile); err != nil {
+		return fmt.Errorf("firecracker: %s: %w: record its pause: %w", j.id, provider.ErrCheckoutUnread, err)
+	}
+
+	undo := func(why error) error {
+		if err := p.resumePaused(ctx, j, api); err != nil {
+			return err
+		}
+
+		return why
+	}
+
+	// CONFIRMED BY THE VMM'S OWN ACCOUNT: an answer to the PATCH says it was taken, not
+	// that the guest has stopped running. A PATCH that failed may still have landed, so it
+	// is undone all the same.
 	if err := api.patch(ctx, "/vm", map[string]string{"state": statePaused}); err != nil {
-		return resume, fmt.Errorf("firecracker: %s: %w: pause it: %w", j.id, provider.ErrCheckoutUnread, err)
+		return undo(fmt.Errorf("firecracker: %s: %w: pause it: %w", j.id, provider.ErrCheckoutUnread, err))
+	}
+
+	info, err := api.info(ctx)
+
+	switch {
+	case err != nil:
+		return undo(fmt.Errorf("firecracker: %s: %w: confirm its pause: %w", j.id, provider.ErrCheckoutUnread, err))
+	case info.ID != j.id || info.State != statePaused:
+		return undo(fmt.Errorf("firecracker: %s: %w: asked to pause, it reports %s in state %s", j.id,
+			provider.ErrCheckoutUnread, bounded(info.ID), bounded(info.State)))
 	}
 
 	within := p.checkoutStopWithin
@@ -172,36 +250,84 @@ func (p *Provider) pauseHeld(ctx context.Context, j jail, stream io.Reader, sent
 
 	switch {
 	case !time.Now().Before(sent.Add(within)):
-		return resume, fmt.Errorf("firecracker: %s: %w: %w", j.id, provider.ErrCheckoutUnread, errSignalTooLate)
-	case !stillHeld(stream):
-		return resume, fmt.Errorf("firecracker: %s: %w: %w", j.id, provider.ErrCheckoutUnread, errFreezeLetGo)
+		return undo(fmt.Errorf("firecracker: %s: %w: %w", j.id, provider.ErrCheckoutUnread, errSignalTooLate))
+	case !guestcheckout.StillHeld(stream, heldProbe):
+		return undo(fmt.Errorf("firecracker: %s: %w: %w", j.id, provider.ErrCheckoutUnread, errFreezeLetGo))
 	}
 
-	// MARKED BEFORE IT IS SIGNALLED: a mark that cannot be written is no proof a later
-	// teardown can read, so the removal is not carried out.
-	if _, err := (durablefile.Installer{}).Install(j.dir(), savedStopFile, 0o600,
-		func(io.Writer) error { return nil }); err != nil {
-		return resume, fmt.Errorf("firecracker: %s: %w: mark it: %w", j.id, provider.ErrCheckoutUnread, err)
+	// MARKED BEFORE IT IS SIGNALLED, AND ONE-WAY. A mark that could not be installed is
+	// taken away before the VMM is resumed; one that cannot be taken away leaves the VMM
+	// paused, which a VMM proved saved may stay.
+	if err := installEmpty(j.dir(), savedStopFile); err != nil {
+		if rmErr := removeDurably(j.dir(), savedStopFile); rmErr != nil {
+			return fmt.Errorf("firecracker: %s was proved saved, could not be marked so, and stays paused: %w",
+				j.id, errors.Join(err, rmErr))
+		}
+
+		return undo(fmt.Errorf("firecracker: %s: %w: mark it: %w", j.id, provider.ErrCheckoutUnread, err))
 	}
 
-	return resume, nil
+	return nil
 }
 
-// savedStopFile marks a jail whose VMM was paused for a removal on a saved checkout, which
-// its guest can no longer change: its teardown, asked again, needs no guest.
-const savedStopFile = "billet-saved-stop"
+// resumePaused resumes j's VMM, paused for a removal not carried out, confirmed by its own
+// account, and only then forgets the intent. A resume not confirmed is could-not-tell,
+// never unread: the removal is asked again, and its next ask resumes it.
+func (p *Provider) resumePaused(ctx context.Context, j jail, api *vmmAPI) error {
+	ctx = context.WithoutCancel(ctx)
 
-// savedStopMarked reports whether instance's jail carries the mark of a removal proved on
-// a saved checkout.
-func (p *Provider) savedStopMarked(instance string) bool {
-	j, err := p.jailOf(instance)
-	if err != nil {
-		return false
+	if err := api.patch(ctx, "/vm", map[string]string{"state": stateResumed}); err != nil {
+		return fmt.Errorf("firecracker: %s was paused for a removal not carried out, and could not be resumed: %w",
+			j.id, err)
 	}
 
-	info, err := os.Lstat(filepath.Join(j.dir(), savedStopFile))
+	info, err := api.info(ctx)
+	if err != nil || info.ID != j.id || info.State != stateRunning {
+		return fmt.Errorf("firecracker: %s was paused for a removal not carried out, and was not confirmed "+
+			"running again (%s): %w", j.id, bounded(info.State), err)
+	}
+
+	if err := removeDurably(j.dir(), savedPauseFile); err != nil {
+		// A RUNNING VMM WITH AN INTENT is told apart by its next ask, which forgets it.
+		p.log.Warn("resumed a workspace's VMM but could not forget its pause", "runner", j.id, "error", err)
+	}
+
+	return nil
+}
+
+// savedPauseFile records a jail whose VMM a removal pauses, before it is paused.
+const savedPauseFile = "billet-saved-pause"
+
+// savedStopFile marks a jail whose VMM was paused for a removal on a saved checkout,
+// proved held to the pause: it is never resumed, and its teardown, asked again, needs no
+// guest.
+const savedStopFile = "billet-saved-stop"
+
+// hasFile reports whether j's directory holds name as a regular file.
+func hasFile(j jail, name string) bool {
+	info, err := os.Lstat(filepath.Join(j.dir(), name))
 
 	return err == nil && info.Mode().IsRegular()
+}
+
+// installEmpty installs an empty name in dir durably.
+func installEmpty(dir, name string) error {
+	_, err := durablefile.Installer{}.Install(dir, name, 0o600, func(io.Writer) error { return nil })
+
+	return err
+}
+
+// removeDurably removes name from dir, and flushes dir.
+func removeDurably(dir, name string) error {
+	if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("firecracker: remove %s: %w", name, err)
+	}
+
+	if err := (durablefile.Installer{}).SyncDirectory(dir); err != nil {
+		return fmt.Errorf("firecracker: remove %s: %w", name, err)
+	}
+
+	return nil
 }
 
 // errSignalTooLate is a VMM not stopped because its checkout's freeze could have been let
@@ -214,22 +340,6 @@ var errFreezeLetGo = errors.New("its guest let go of its checkout's freeze befor
 
 // heldProbe bounds the look at whether a guest still holds a freeze's connection.
 const heldProbe = 20 * time.Millisecond
-
-// stillHeld reports whether stream, a freeze's connection, is still open with nothing more
-// written on it: a read that waits out heldProbe. Its close, anything the guest wrote, or a
-// connection that cannot be given a deadline is not a freeze held.
-func stillHeld(stream io.Reader) bool {
-	d, ok := stream.(interface{ SetReadDeadline(t time.Time) error })
-	if !ok || d.SetReadDeadline(time.Now().Add(heldProbe)) != nil {
-		return false
-	}
-
-	var b [1]byte
-
-	n, err := stream.Read(b[:])
-
-	return n == 0 && errors.Is(err, os.ErrDeadlineExceeded)
-}
 
 // askFrozen asks j's guest to freeze its checkout and report it, and answers the
 // connection that holds the freeze when the report is saved, with when the freeze was

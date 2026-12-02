@@ -132,8 +132,11 @@ func TestAnUnansweredRemovalIsAskedAgain(t *testing.T) {
 			configure(wire)
 			wire.mu.Unlock()
 
+			// EACH PASS FAILS ON THE ANSWER IT DID NOT GET: what it asked is what is counted.
 			for range 2 {
-				_ = ctl.Pass(ctx)
+				if err := ctl.Pass(ctx); err != nil {
+					t.Logf("the pass: %v", err)
+				}
 			}
 
 			if n := wire.count(nodeapi.CommandWorkspaceDestroySaved); n != 2 {

@@ -64,6 +64,10 @@ type fakeVMM struct {
 	ignoreResumeFlag bool
 	// stayPausedOnResume makes a resume answer success and leave the guest paused.
 	stayPausedOnResume bool
+	// losePauseAnswer pauses the guest and answers the pause with a failure, as a VMM
+	// whose answer was lost; ignorePause answers a pause with success and leaves the guest
+	// running.
+	losePauseAnswer, ignorePause bool
 	// onLoad runs as a snapshot is loaded, holding mu: the guest it loads is at its hold.
 	onLoad func()
 	// createTakes is how long writing a snapshot holds its call open.
@@ -249,7 +253,15 @@ func (v *fakeVMM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPatch && r.URL.Path == "/vm":
 		switch body["state"] {
 		case "Paused":
-			v.state = "Paused"
+			if !v.ignorePause {
+				v.state = "Paused"
+			}
+
+			if v.losePauseAnswer {
+				http.Error(w, `{"fault_message":"the answer was lost"}`, http.StatusBadRequest)
+
+				return
+			}
 		case "Resumed":
 			if !v.stayPausedOnResume {
 				v.state = "Running"

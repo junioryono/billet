@@ -104,6 +104,12 @@ func (r *Runner) workspaceDestroySaved(ctx context.Context, cmd nodeapi.Workspac
 
 	teardown, err := keeper.DestroySaved(ctx, name)
 
+	// A STOP IS REMEMBERED THOUGH WHAT FOLLOWED IT FAILED: the removal is asked again, and
+	// may find no instance left to ask.
+	if teardown == provider.TeardownStopped {
+		r.savedStops.add(cmd.Compute)
+	}
+
 	switch {
 	case errors.Is(err, provider.ErrCheckoutUnsaved):
 		r.log.Info("a removal was refused: its guest reported its checkout holds work that is nowhere else",
@@ -124,10 +130,6 @@ func (r *Runner) workspaceDestroySaved(ctx context.Context, cmd nodeapi.Workspac
 	}
 
 	out.Stopped = teardown == provider.TeardownStopped
-
-	if out.Stopped {
-		r.savedStops.add(cmd.Compute)
-	}
 
 	return nil
 }

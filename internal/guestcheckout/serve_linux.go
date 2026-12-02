@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -153,9 +155,22 @@ type Mount struct {
 	Device string
 	Log    *slog.Logger
 	// Failed is told a freeze could not be let go: the service ends, and its next start
-	// lets go of it.
+	// lets go of it, while this one goes on asking.
 	Failed func(error)
+	// Record, when set, is where a freeze's deadline is kept while it is held, on the
+	// guest's tmpfs, so a start after a service that ended holding one lets it go no
+	// sooner than its bound (Thaw).
+	Record string
+	// Bound is how long a freeze is held at most; FreezeBound when zero.
+	Bound time.Duration
 }
+
+// ext4RootInode is the inode of every ext4 filesystem's root directory.
+const ext4RootInode = 2
+
+// thawRetry is how often a thaw that failed is asked again, for as long as the process
+// runs.
+const thawRetry = time.Second
 
 // thawTries is how many times a thaw is asked before the freeze is given up on, and
 // thawPause how long apart.
@@ -173,6 +188,34 @@ var errNotMounted = errors.New("the checkout is not the root of a filesystem of 
 // errNotExt4 is a checkout on a filesystem other than the ext4 its guest made.
 var errNotExt4 = errors.New("the checkout is not on ext4")
 
+// errMountedBeneath is a checkout with a filesystem mounted inside it, which hides what is
+// under it from a report, or whose mounts could not be read.
+var errMountedBeneath = errors.New("the checkout has a filesystem mounted inside it, or its mounts could not be read")
+
+// mountedBeneath reports whether anything is mounted strictly inside dir, by this
+// process's mount table.
+func mountedBeneath(dir string) (bool, error) {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return false, fmt.Errorf("guestcheckout: read the mounts: %w", err)
+	}
+
+	for line := range strings.Lines(string(data)) {
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			return false, errors.New("guestcheckout: a mount table line it cannot read")
+		}
+
+		// mountinfo escapes a space and a few others as octal; an escaped mount point
+		// under dir still begins with dir and a slash.
+		if strings.HasPrefix(fields[4], strings.TrimSuffix(dir, "/")+"/") {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
 // errNotTheDevice is a checkout not mounted from its device, or on the guest root's.
 var errNotTheDevice = errors.New("the checkout is not mounted from its own device")
 
@@ -184,30 +227,130 @@ func (m *Mount) Freeze() (func(), error) {
 		return nil, err
 	}
 
+	// ITS DEADLINE IS KEPT BEFORE IT IS FROZEN: a service killed while it holds the freeze
+	// leaves it, and its next start must not let go sooner than the bound the node counts
+	// on.
+	if err := m.record(); err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+
 	if err := unix.IoctlSetInt(int(f.Fd()), ioctlFreeze, 0); err != nil {
-		return nil, errors.Join(fmt.Errorf("guestcheckout: freeze the checkout: %w", err), f.Close())
+		return nil, errors.Join(fmt.Errorf("guestcheckout: freeze the checkout: %w", err), m.forget(), f.Close())
 	}
 
 	var once sync.Once
 
 	return func() {
 		once.Do(func() {
-			defer f.Close()
-
 			err := thawFD(int(f.Fd()))
 			if err == nil {
+				m.logForget()
+				_ = f.Close()
+
 				return
 			}
 
 			if m.Log != nil {
-				m.Log.Error("could not thaw the checkout; the service ends so its next start can", "error", err)
+				m.Log.Error("could not thaw the checkout; asking again, and the service ends so its next start "+
+					"can", "error", err)
 			}
 
 			if m.Failed != nil {
 				m.Failed(err)
 			}
+
+			// ASKED AGAIN APART FROM EVERYTHING ELSE: what waits on the frozen checkout, a
+			// report among them, ends only once it is thawed, and the service cannot end
+			// before that.
+			go func() {
+				defer f.Close()
+
+				for thawFD(int(f.Fd())) != nil {
+					time.Sleep(thawRetry)
+				}
+
+				m.logForget()
+			}()
 		})
 	}, nil
+}
+
+// bound is how long a freeze is held at most.
+func (m *Mount) bound() time.Duration {
+	if m.Bound > 0 {
+		return m.Bound
+	}
+
+	return FreezeBound
+}
+
+// boottime is the guest's clock that counts on across a service's restart.
+func boottime() (time.Duration, error) {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err != nil {
+		return 0, fmt.Errorf("guestcheckout: read the clock: %w", err)
+	}
+
+	return time.Duration(ts.Nano()), nil
+}
+
+// record keeps the deadline of a freeze about to be made.
+func (m *Mount) record() error {
+	if m.Record == "" {
+		return nil
+	}
+
+	now, err := boottime()
+	if err != nil {
+		return err
+	}
+
+	if err := os.WriteFile(m.Record, []byte(strconv.FormatInt(int64(now+m.bound()), 10)+"\n"), 0o600); err != nil {
+		return fmt.Errorf("guestcheckout: keep the freeze's deadline: %w", err)
+	}
+
+	return nil
+}
+
+// forget removes the record of a freeze no longer held.
+func (m *Mount) forget() error {
+	if m.Record == "" {
+		return nil
+	}
+
+	if err := os.Remove(m.Record); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("guestcheckout: forget the freeze's deadline: %w", err)
+	}
+
+	return nil
+}
+
+func (m *Mount) logForget() {
+	if err := m.forget(); err != nil && m.Log != nil {
+		m.Log.Warn("could not forget a freeze let go; the next start waits out its bound", "error", err)
+	}
+}
+
+// heldUntil is how long a freeze a service left is still to be held, by its record:
+// zero for none, and the whole bound for a record that cannot be read.
+func (m *Mount) heldUntil() time.Duration {
+	if m.Record == "" {
+		return 0
+	}
+
+	data, err := os.ReadFile(m.Record)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
+
+	now, nowErr := boottime()
+
+	deadline, parseErr := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil || nowErr != nil || parseErr != nil {
+		return m.bound()
+	}
+
+	return min(max(time.Duration(deadline)-now, 0), m.bound())
 }
 
 // thawFD lets go of the freeze on fd's filesystem, asking again a few times: EINVAL is a
@@ -227,16 +370,33 @@ func thawFD(fd int) error {
 	return fmt.Errorf("guestcheckout: thaw the checkout: %w", err)
 }
 
-// Thaw lets go of a freeze the service left when it ended, at its start: a checkout that
+// Thaw lets go of a freeze the service left when it ended, at its start, and no sooner
+// than its bound: a node may be stopping the VM on its answer until then. A checkout that
 // is not frozen answers EINVAL, which is nothing to let go of.
-func (m *Mount) Thaw() error {
+func (m *Mount) Thaw(ctx context.Context) error {
+	if wait := m.heldUntil(); wait > 0 {
+		if m.Log != nil {
+			m.Log.Info("an earlier service left a freeze; letting it go at its bound", "in", wait.Round(time.Second))
+		}
+
+		pause(ctx, wait)
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
 	f, err := m.open()
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
-	return thawFD(int(f.Fd()))
+	if err := thawFD(int(f.Fd())); err != nil {
+		return err
+	}
+
+	return m.forget()
 }
 
 // open opens the checkout's root, refusing one that is not a filesystem's root, or one
@@ -270,6 +430,15 @@ func (m *Mount) open() (*os.File, error) {
 		return nil, errors.Join(errNotTheDevice, f.Close())
 	case fs.Type != unix.EXT4_SUPER_MAGIC:
 		return nil, errors.Join(errNotExt4, f.Close())
+	case st.Ino != ext4RootInode:
+		// A DIRECTORY OF THE RIGHT FILESYSTEM, BIND-MOUNTED: its freeze holds the whole
+		// volume while its report reads only this part of it.
+		return nil, errors.Join(errNotMounted, f.Close())
+	}
+
+	if hidden, err := mountedBeneath(dir); err != nil || hidden {
+		// A MOUNT INSIDE THE CHECKOUT HIDES WHAT IS UNDER IT from a report.
+		return nil, errors.Join(errMountedBeneath, err, f.Close())
 	}
 
 	if m.Device != "" {

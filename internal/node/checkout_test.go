@@ -22,11 +22,13 @@ type checkoutProvider struct {
 	*fakeProvider
 
 	saved error
-	// requested answers a stop asked and not proved.
-	requested bool
-	openErr   error
-	destroys  []string
-	opened    []string
+	// requested answers a stop asked and not proved, and stoppedThen a stop proved
+	// followed by a failure of what came after it.
+	requested   bool
+	stoppedThen error
+	openErr     error
+	destroys    []string
+	opened      []string
 }
 
 func (p *checkoutProvider) OpenCheckoutReport(_ context.Context, instance string) (io.ReadWriteCloser, error) {
@@ -51,6 +53,12 @@ func (p *checkoutProvider) DestroySaved(_ context.Context, instance string) (pro
 
 	if p.requested {
 		return provider.TeardownRequested, nil
+	}
+
+	if p.stoppedThen != nil {
+		delete(p.live, instance)
+
+		return provider.TeardownStopped, p.stoppedThen
 	}
 
 	delete(p.live, instance)
@@ -236,17 +244,42 @@ func TestTheOldestStopRememberedIsForgottenFirst(t *testing.T) {
 
 	var s savedStops
 
-	for i := range maxSavedStops + 1 {
+	// ONE ADDED TWICE IS ONE: it takes one place, not two.
+	s.add("compute-0")
+
+	for i := range maxSavedStops + 2 {
 		s.add(fmt.Sprintf("compute-%d", i))
 	}
 
-	if s.has("compute-0") {
-		t.Fatal("the oldest stop is still remembered past the bound")
+	for _, gone := range []string{"compute-0", "compute-1"} {
+		if s.has(gone) {
+			t.Fatalf("%s is still remembered past the bound", gone)
+		}
 	}
 
-	for _, kept := range []string{"compute-1", fmt.Sprintf("compute-%d", maxSavedStops)} {
+	for _, kept := range []string{"compute-2", fmt.Sprintf("compute-%d", maxSavedStops+1)} {
 		if !s.has(kept) {
 			t.Fatalf("%s was forgotten", kept)
 		}
+	}
+}
+
+// A STOP FOLLOWED BY A FAILURE IS STILL A STOP: the removal is asked again, finds no
+// instance, and is answered by the stop this process made, never as a checkout unread.
+func TestAStopWhoseCleanupFailedIsRemembered(t *testing.T) {
+	t.Parallel()
+
+	fake, compute := aWorkspaceVMM()
+	cp := &checkoutProvider{fakeProvider: fake, stoppedThen: errors.New("the root disk could not be discarded")}
+	a, host := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}},
+		host, &fakeJIT{setID: 7}, cp, nil)
+
+	if res := removeSaved(t, r, compute); res.OK {
+		t.Fatalf("a stop whose cleanup failed answered %+v, want its failure", res.Workspace)
+	}
+
+	if res := removeSaved(t, r, compute); !res.OK || !res.Workspace.Stopped || res.Workspace.CheckoutUnread {
+		t.Fatalf("the removal asked again answered %+v (%s), want the stop it made", res.Workspace, res.Error)
 	}
 }

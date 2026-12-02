@@ -40,7 +40,7 @@ func TestARepositoryOneLevelDownIsRead(t *testing.T) {
 	r := newRepo(t)
 	r.write("a.txt", "a\n")
 	r.commit("first")
-	r.git("push", "-q", "origin", "main")
+	r.pushed("main")
 
 	root := t.TempDir()
 	if err := os.Rename(r.dir, filepath.Join(root, "test")); err != nil {
@@ -74,7 +74,7 @@ func TestACommitOnlyALocalRemoteHoldsIsUnpushed(t *testing.T) {
 	r := newRepo(t)
 	r.write("a.txt", "a\n")
 	r.commit("first")
-	r.git("push", "-q", "origin", "main")
+	r.pushed("main")
 
 	backup := filepath.Join(t.TempDir(), "backup.git")
 	r.run(backup, "init", "-q", "--bare", "-b", "main")
@@ -108,7 +108,7 @@ func TestWhatGitCannotVouchForIsUnread(t *testing.T) {
 	hidden := newRepo(t)
 	hidden.write("a.txt", "a\n")
 	hidden.commit("first")
-	hidden.git("push", "-q", "origin", "main")
+	hidden.pushed("main")
 	hidden.git("update-index", "--assume-unchanged", "a.txt")
 	hidden.write("a.txt", "edited but hidden\n")
 
@@ -119,7 +119,7 @@ func TestWhatGitCannotVouchForIsUnread(t *testing.T) {
 	skipped := newRepo(t)
 	skipped.write("a.txt", "a\n")
 	skipped.commit("first")
-	skipped.git("push", "-q", "origin", "main")
+	skipped.pushed("main")
 	skipped.git("update-index", "--skip-worktree", "a.txt")
 
 	if rep := skipped.report(); rep.State != Unread || rep.Why != WhyHidden {
@@ -140,7 +140,7 @@ func TestWhatGitCannotVouchForIsUnread(t *testing.T) {
 	unreadable := newRepo(t)
 	unreadable.write("a.txt", "a\n")
 	unreadable.commit("first")
-	unreadable.git("push", "-q", "origin", "main")
+	unreadable.pushed("main")
 	unreadable.write("locked/notes.txt", "n\n")
 
 	if err := os.Chmod(filepath.Join(unreadable.dir, "locked"), 0); err != nil {
@@ -163,22 +163,25 @@ type repo struct {
 	t      *testing.T
 	bin    string
 	dir    string
-	remote string
 }
 
 func newRepo(t *testing.T) *repo {
 	t.Helper()
 
-	r := &repo{t: t, bin: gitBinary(t), dir: t.TempDir(), remote: filepath.Join(t.TempDir(), "remote.git")}
+	r := &repo{t: t, bin: gitBinary(t), dir: t.TempDir()}
 	r.git("init", "-q", "-b", "main")
-	r.run(r.remote, "init", "-q", "--bare", "-b", "main")
-	// A REMOTE REACHED OVER A NETWORK, as GitHub is, its pushes made to a bare repository
-	// here: a remote that is a path is on the disk a removal destroys, and counts for
-	// nothing.
+	// A REMOTE REACHED OVER A NETWORK, as GitHub is. A test cannot push to one, so a push
+	// is recorded as a fetch from it records it (pushed): a remote that is a path, or a
+	// push URL that is, is on the disk a removal destroys, and counts for nothing.
 	r.git("remote", "add", "origin", "https://example.invalid/acme/test.git")
-	r.git("config", "remote.origin.pushurl", r.remote)
 
 	return r
+}
+
+// pushed records branch as on origin, as a fetch from it after a push would.
+func (r *repo) pushed(branch string) {
+	r.t.Helper()
+	r.git("update-ref", "refs/remotes/origin/"+branch, branch)
 }
 
 func (r *repo) git(args ...string) string { return r.run(r.dir, args...) }
@@ -280,7 +283,7 @@ func TestARepositoryWhoseWorkIsOnItsRemoteIsSaved(t *testing.T) {
 	r.write(".gitignore", "build/\n")
 	r.write("a.txt", "a\n")
 	r.commit("first")
-	r.git("push", "-q", "origin", "main")
+	r.pushed("main")
 	// IGNORED IS NOT UNSAVED: what .gitignore names is the build's, made again.
 	r.write("build/out.bin", "x")
 
@@ -296,7 +299,7 @@ func TestWorkNotCommittedAndCommitsOnNoRemoteAreNamed(t *testing.T) {
 	r.write("a.txt", "a\n")
 	r.write("old.txt", "old\n")
 	r.commit("first")
-	r.git("push", "-q", "origin", "main")
+	r.pushed("main")
 
 	r.write("b.txt", "b\n")
 	r.commit("second, not pushed")
@@ -327,7 +330,7 @@ func TestAStashAndATagOnlyCommitAreUnpushed(t *testing.T) {
 	r := newRepo(t)
 	r.write("a.txt", "a\n")
 	r.commit("first")
-	r.git("push", "-q", "origin", "main")
+	r.pushed("main")
 
 	r.write("a.txt", "stashed\n")
 	r.git("stash", "-q")
@@ -414,7 +417,7 @@ func TestNothingTheRepositoryConfiguresRuns(t *testing.T) {
 	r.write(".gitattributes", "*.txt filter=mark\n")
 	r.write("a.txt", "same\n")
 	r.commit("first")
-	r.git("push", "-q", "origin", "main")
+	r.pushed("main")
 	r.git("config", "filter.mark.clean", script+" filter")
 	r.git("config", "core.fsmonitor", script+" fsmonitor")
 
@@ -536,8 +539,14 @@ func TestGitRunsAsTheCheckoutsOwnerAndNeverAsRoot(t *testing.T) {
 		t.Fatalf("a checkout this process owns answered %+v, %v; want no switch", cred, ok)
 	}
 
-	// THROUGH Report: a checkout root owns is never read, by root or anybody else.
-	if rep := (&Git{Dir: "/", Binary: gitBinary(t)}).Report(t.Context()); rep.State != Unread || rep.Why != WhyOwner {
+	// THROUGH Report: a checkout root owns is never read, by root or anybody else. Not
+	// gitBinary, which skips as root, the one account whose switch this test proves.
+	bin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git on this machine")
+	}
+
+	if rep := (&Git{Dir: "/", Binary: bin}).Report(t.Context()); rep.State != Unread || rep.Why != WhyOwner {
 		t.Fatalf("a checkout root owns answered %+v, want unread for its owner", rep)
 	}
 
@@ -549,5 +558,110 @@ func TestGitRunsAsTheCheckoutsOwnerAndNeverAsRoot(t *testing.T) {
 		t.Fatalf("root reading another's checkout answered %+v, %v; want that owner, no other group", cred, ok)
 	case euid != 0 && ok:
 		t.Fatal("a process that may not switch accounts read another's checkout")
+	}
+}
+
+// A PUSH THAT LANDS IN THE GUEST IS NO PUSH: a remote fetched from a network and pushed to
+// a path counts for nothing, its commits unpushed though its tracking refs say they were.
+func TestARemotePushedToAPathIsNoRemote(t *testing.T) {
+	t.Parallel()
+
+	r := newRepo(t)
+	backup := filepath.Join(t.TempDir(), "backup.git")
+	r.run(backup, "init", "-q", "--bare", "-b", "main")
+	r.git("config", "remote.origin.pushurl", backup)
+	r.write("a.txt", "a\n")
+	r.commit("pushed into the guest")
+	r.git("push", "-q", "origin", "main")
+
+	if rep := r.report(); rep.State != Unsaved || len(rep.Unpushed) != 1 ||
+		!strings.HasSuffix(rep.Unpushed[0], " pushed into the guest") {
+		t.Fatalf("a commit pushed to a path answered %+v, want it unpushed", rep)
+	}
+}
+
+// WHAT THE REPORT CANNOT JUDGE IS UNREAD, NEVER SAVED: configuration included from another
+// file, a URL rewritten, a remote whose name could share another's tracking refs, and a
+// fetch that writes into another remote's.
+func TestARepositoryConfiguredBeyondJudgingIsUnread(t *testing.T) {
+	t.Parallel()
+
+	for name, configure := range map[string]func(*repo){
+		"an include": func(r *repo) {
+			included := filepath.Join(t.TempDir(), "included")
+			if err := os.WriteFile(included, []byte("[core]\n\tautocrlf = false\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			r.git("config", "include.path", included)
+		},
+		"a conditional include": func(r *repo) { r.git("config", "includeIf.onbranch:main.path", "/nonexistent") },
+		"a rewritten URL":       func(r *repo) { r.git("config", "url./tmp/elsewhere/.insteadOf", "https://example.invalid/") },
+		"a rewritten push URL": func(r *repo) {
+			r.git("config", "url./tmp/elsewhere/.pushInsteadOf", "https://example.invalid/")
+		},
+		// `git remote add` refuses the name, and the repository's own configuration need
+		// not.
+		"a remote named under another's": func(r *repo) {
+			r.git("config", "remote.origin/backup.url", "/tmp/backup.git")
+		},
+		"a fetch into another remote's refs": func(r *repo) {
+			r.git("remote", "add", "backup", "/tmp/backup.git")
+			r.git("config", "--replace-all", "remote.backup.fetch", "+refs/heads/*:refs/remotes/origin/*")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newRepo(t)
+			r.write("a.txt", "a\n")
+			r.commit("first")
+			r.pushed("main")
+
+			if rep := r.report(); rep.State != Saved {
+				t.Fatalf("the repository before it was configured answered %+v, want saved", rep)
+			}
+
+			configure(r)
+
+			if rep := r.report(); rep.State != Unread || rep.Why != WhyLayout {
+				t.Fatalf("a repository with %s answered %+v, want unread for its layout", name, rep)
+			}
+		})
+	}
+}
+
+// A CHANGE ON EXT4 IS A CHANGE WHATEVER THE REPOSITORY SAYS: a mode changed with fileMode
+// off, and a file whose name differs only in case with ignoreCase on, are each unsaved.
+func TestAChangeTheRepositoryWouldHideIsUnsaved(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(*repo){
+		"a mode with fileMode off": func(r *repo) {
+			r.git("config", "core.fileMode", "false")
+
+			if err := os.Chmod(filepath.Join(r.dir, "a.txt"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a name differing in case with ignoreCase on": func(r *repo) {
+			r.git("config", "core.ignoreCase", "true")
+			r.write("A.TXT", "another file\n")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newRepo(t)
+			r.write("a.txt", "a\n")
+			r.commit("first")
+			r.pushed("main")
+
+			change(r)
+
+			if rep := r.report(); rep.State != Unsaved || rep.UncommittedMore+len(rep.Uncommitted) != 1 {
+				t.Fatalf("%s answered %+v, want one change unsaved", name, rep)
+			}
+		})
 	}
 }

@@ -75,11 +75,12 @@ func TestAnAnswerThisPackageWouldNotWriteIsRefused(t *testing.T) {
 		"not JSON":                secret,
 		"too many names":          `{"state":"unsaved","unpushed":[` + strings.Repeat(`"a",`, MaxNamed) + `"a"]}`,
 		// VALID BUT FOR ITS LENGTH, so the bound is what refuses it.
-		"a line past the bound":    `{"state":"saved"` + strings.Repeat(" ", maxAnswer) + `}`,
-		"a member twice":           `{"state":"unsaved","uncommitted":["a"],"state":"saved"}`,
+		"a line past the bound": `{"state":"saved"` + strings.Repeat(" ", maxAnswer) + `}`,
+		// THE LAST OF EACH WOULD PASS ON ITS OWN, so only the repeat refuses these.
+		"a member twice":           `{"state":"saved","uncommitted":["a"],"uncommitted":[]}`,
+		"a null member":            `{"state":"saved","uncommitted_more":null}`,
 		"a member in another case": `{"State":"saved"}`,
 		"a count past the bound":   `{"state":"unsaved","uncommitted_more":1073741825}`,
-		"counts that would wrap":   `{"state":"saved","uncommitted_more":4611686018427387904,"unpushed_more":4611686018427387904}`,
 	} {
 		_, err := ReadReport(strings.NewReader(line + "\n"))
 		if !errors.Is(err, ErrMalformed) {
@@ -133,6 +134,8 @@ type fakeCheckout struct {
 	thaw  chan struct{}
 	// deadline is the bound the last report was given.
 	deadline time.Time
+	// onThaw, when set, is told as the checkout itself is let go.
+	onThaw func()
 }
 
 func (f *fakeCheckout) Report(ctx context.Context) Report {
@@ -171,6 +174,10 @@ func (f *fakeCheckout) Freeze() (func(), error) {
 		defer f.mu.Unlock()
 
 		f.thawed++
+
+		if f.onThaw != nil {
+			f.onThaw()
+		}
 
 		if f.thaw != nil {
 			close(f.thaw)
@@ -464,7 +471,8 @@ func TestTheConnectionIsClosedBeforeTheCheckoutIsLetGo(t *testing.T) {
 			defer near.Close()
 
 			events := &streamEvents{Conn: far}
-			srv := &Server{Checkout: &fakeCheckout{report: Report{State: Saved}}, Thawed: func() { events.add("thawed") }}
+			// THE CHECKOUT'S OWN THAW, not the server's word after it.
+			srv := &Server{Checkout: &fakeCheckout{report: Report{State: Saved}, onThaw: func() { events.add("thawed") }}}
 			done := make(chan error, 1)
 
 			go func() { done <- srv.Answer(t.Context(), events) }()
@@ -569,5 +577,57 @@ func TestAskWritesTheRequestAndReadsTheAnswer(t *testing.T) {
 	}{strings.NewReader(""), &wrote}, "anything"); err == nil || !strings.Contains(err.Error(), "is not a request") ||
 		wrote.Len() != 0 {
 		t.Fatalf("Ask of a request outside the set answered %v after writing %q", err, wrote.String())
+	}
+}
+
+// WHAT THE GUEST WRITES AFTER ITS ANSWER STAYS ON THE CONNECTION, where StillHeld finds it:
+// an ask reads its answer and nothing more, and a connection holding more is not a freeze
+// held. A connection quiet after its answer is.
+func TestAnAskLeavesWhatFollowsItsAnswerWhereStillHeldSeesIt(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		after string
+		held  bool
+	}{
+		"quiet after its answer":   {held: true},
+		"writing after its answer": {after: "more\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			node, guest := net.Pipe()
+			defer node.Close()
+
+			line, err := Encode(Report{State: Saved})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			go func() {
+				defer guest.Close()
+
+				if _, err := bufio.NewReader(guest).ReadString('\n'); err != nil {
+					return
+				}
+
+				if _, err := guest.Write(append(line, tc.after...)); err != nil {
+					return
+				}
+
+				// HELD until the node lets go.
+				if _, err := io.Copy(io.Discard, guest); err != nil {
+					return
+				}
+			}()
+
+			if rep, err := Ask(node, RequestFreeze); err != nil || rep.State != Saved {
+				t.Fatalf("Ask answered %+v, %v", rep, err)
+			}
+
+			if got := StillHeld(node, 200*time.Millisecond); got != tc.held {
+				t.Fatalf("StillHeld answered %v, want %v", got, tc.held)
+			}
+		})
 	}
 }

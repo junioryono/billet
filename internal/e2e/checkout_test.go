@@ -74,9 +74,10 @@ func (o *ownerStack) serveCheckout(t *testing.T, id string, g *guestCheckout) {
 		defer conn.Close()
 
 		// ITS ERROR IS THE ASKER'S CLOSE, which every exchange ends on: what the test
-		// asserts is what g counted.
-		if err := (&guestcheckout.Server{Checkout: g}).Answer(t.Context(), conn); err != nil {
-			t.Logf("the guest's checkout answered: %v", err)
+		// asserts is what g counted. Not logged: nothing joins this goroutine, which may
+		// outlive the test.
+		if err := (&guestcheckout.Server{Checkout: g}).Answer(context.Background(), conn); err != nil {
+			return
 		}
 	})
 }
