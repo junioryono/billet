@@ -257,12 +257,13 @@ func (r runner) promised(ctx context.Context, dir string) (bool, error) {
 	}
 
 	promisors, err := r.quietOutput(ctx, dir, "config", "--type=bool", "--get-regexp", `^remote\..*\.promisor$`)
+	if err != nil {
+		// git config's own answer for a key it does not hold is no promisor.
+		if exitCode(err) == 1 {
+			return false, nil //nolint:nilerr // exit 1 is git config's answer that no key matched
+		}
 
-	switch {
-	case err != nil && exitCode(err) != 1:
 		return false, err
-	case err != nil:
-		return false, nil
 	}
 
 	return promises(promisors), nil

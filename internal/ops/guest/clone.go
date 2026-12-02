@@ -104,10 +104,14 @@ func releaseView(ctx context.Context, dir string) error {
 			return nil
 		}
 
+		pause := time.NewTimer(viewReleasePause)
+
 		select {
 		case <-ctx.Done():
+			pause.Stop()
+
 			return errors.Join(err, ctx.Err())
-		case <-time.After(viewReleasePause):
+		case <-pause.C:
 		}
 	}
 

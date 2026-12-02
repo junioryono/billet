@@ -44,14 +44,31 @@ func openUnder(dir int, name string) (int, error) {
 func typeOf(st *unix.Stat_t) uint32 { return st.Mode & unix.S_IFMT }
 
 // ReleaseView unmounts the view mounted at dir, if one is: a directory that is no mount
-// point is nothing to let go of.
+// point (on its parent's filesystem), or none, is nothing to let go of, and is never asked
+// of the kernel, which answers an unprivileged caller EPERM whether or not it is one.
 func ReleaseView(dir string) error {
-	err := unix.Unmount(dir, 0)
-	if err == nil || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {
+	var self, parent unix.Stat_t
+
+	switch err := unix.Lstat(dir, &self); {
+	case errors.Is(err, unix.ENOENT):
+		return nil
+	case err != nil:
+		return err
+	}
+
+	if err := unix.Lstat(dir+"/..", &parent); err != nil {
+		return err
+	}
+
+	if self.Dev == parent.Dev && self.Ino != parent.Ino {
 		return nil
 	}
 
-	return err
+	if err := unix.Unmount(dir, 0); err != nil && !errors.Is(err, unix.EINVAL) {
+		return err
+	}
+
+	return nil
 }
 
 // permOf is st's permission and special bits.
