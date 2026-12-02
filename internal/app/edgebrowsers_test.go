@@ -194,6 +194,9 @@ type cdpLedgerFake struct {
 	// them, by id.
 	views map[string]browser.LiveView
 	keys  map[string]alloc.ApplicationKey
+	// keyReads counts the keys read, and onKey runs, under the lock, as each is read.
+	keyReads int
+	onKey    func(read int)
 }
 
 func (l *cdpLedgerFake) BrowserLiveViewByHash(_ context.Context, hash string) (browser.LiveView, error) {
@@ -244,6 +247,11 @@ func (l *cdpLedgerFake) BrowserLiveViewsRevokedSince(context.Context, time.Time,
 func (l *cdpLedgerFake) ApplicationKey(_ context.Context, id string) (alloc.ApplicationKey, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	l.keyReads++
+	if l.onKey != nil {
+		l.onKey(l.keyReads)
+	}
 
 	k, ok := l.keys[id]
 	if !ok {
@@ -808,5 +816,68 @@ func TestAnOpenViewStandsUntilItsTokenIsRevoked(t *testing.T) {
 	got, err := e.ViewsStanding(t.Context(), []string{"v1", "v2", "v3"}, time.Now())
 	if err != nil || len(got) != 2 || !got["v1"] || got["v2"] {
 		t.Errorf("ViewsStanding = %v (%v), want the expired one standing and the revoked one not", got, err)
+	}
+}
+
+// A TOKEN THAT EXPIRES WHILE ITS KEY IS READ LAST ADMITS NO VIEW: the clock is read once,
+// after the last read of the ledger.
+func TestATokenExpiringAsItsKeyIsReadAdmitsNone(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu  sync.Mutex
+		now = time.Now()
+	)
+
+	l := viewLedger()
+	expires := l.views["h-input"].ExpiresAt
+
+	// THE SECOND KEY READ, the open's last, spans the token's expiry.
+	l.onKey = func(read int) {
+		if read == 2 {
+			mu.Lock()
+			now = expires.Add(time.Second)
+			mu.Unlock()
+		}
+	}
+
+	streams := &cdpStreamsFake{}
+	e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
+		log: slog.New(slog.DiscardHandler), now: func() time.Time { mu.Lock(); defer mu.Unlock(); return now }}
+
+	ref, refused := e.ResolveView(t.Context(), "s1", "h-input")
+	if refused != nil {
+		t.Fatalf("ResolveView: %v", refused)
+	}
+
+	if st, refused := e.OpenView(t.Context(), ref); st != nil || refused != refuseViewNotFound {
+		t.Fatalf("a token that expired as its key was read = %v, %v", st, refused)
+	}
+
+	streams.mu.Lock()
+	defer streams.mu.Unlock()
+
+	if got := streams.streams[0]; len(got.resets) != 1 || got.resets[0] != mux.ResetLost {
+		t.Errorf("the stream was reset %v, want reset as lost", got.resets)
+	}
+}
+
+// A TOKEN'S VIEW CARRIES ITS OWN TIME AND ITS KEY'S, which the edge holds it to.
+func TestAResolvedViewCarriesItsTimes(t *testing.T) {
+	t.Parallel()
+
+	l := viewLedger()
+	keyExpires := time.Now().Add(30 * time.Minute)
+	l.edit(func(l *cdpLedgerFake) { k := l.keys["k1"]; k.ExpiresAt = keyExpires; l.keys["k1"] = k })
+
+	e := &edgeBrowserCDP{a: l, base: t.Context(), every: time.Minute, log: slog.New(slog.DiscardHandler)}
+
+	ref, refused := e.ResolveView(t.Context(), "s1", "h-view")
+	if refused != nil {
+		t.Fatalf("ResolveView: %v", refused)
+	}
+
+	if !ref.OpensUntil.Equal(l.views["h-view"].ExpiresAt) || !ref.KeyExpiresAt.Equal(keyExpires) {
+		t.Errorf("the view resolved as %+v", ref)
 	}
 }

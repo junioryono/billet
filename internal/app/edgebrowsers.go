@@ -327,13 +327,13 @@ var refuseViewNotFound = &api.Refusal{Status: http.StatusNotFound, Code: api.Cod
 // open a view now, for that session, in a mode billet knows, minted by a key that stands.
 // It opens nothing.
 func (e *edgeBrowserCDP) ResolveView(ctx context.Context, id, hash string) (edge.ViewRef, *api.Refusal) {
-	v, refused := e.liveView(ctx, hash, id)
+	v, key, refused := e.liveView(ctx, hash, id)
 	if refused != nil {
 		return edge.ViewRef{}, refused
 	}
 
 	return edge.ViewRef{SessionID: v.SessionID, ApplicationID: v.ApplicationID, KeyID: v.KeyID, ViewID: v.ID,
-		Input: v.Mode == browser.ViewInput}, nil
+		Input: v.Mode == browser.ViewInput, OpensUntil: v.ExpiresAt, KeyExpiresAt: key.ExpiresAt}, nil
 }
 
 // OpenView opens the view ref names: its stream (the engine's view port, or its input
@@ -356,7 +356,9 @@ func (e *edgeBrowserCDP) OpenView(ctx context.Context, ref edge.ViewRef) (*edge.
 			return refuseCDPUnread
 		}
 
-		return e.mayOpen(open, &again, ref.SessionID)
+		_, refused := e.mayOpen(open, &again, ref.SessionID)
+
+		return refused
 	})
 	if refused != nil {
 		return nil, refused
@@ -365,51 +367,55 @@ func (e *edgeBrowserCDP) OpenView(ctx context.Context, ref edge.ViewRef) (*edge.
 	return &edge.ViewStream{Stream: o.stream, Life: o.life, Abort: o.abort, End: o.end}, nil
 }
 
-// liveView is the token whose SHA-256 is hash, when it may open session id's view now.
-func (e *edgeBrowserCDP) liveView(ctx context.Context, hash, id string) (browser.LiveView, *api.Refusal) {
+// liveView is the token whose SHA-256 is hash, and the key that minted it, when it may
+// open session id's view now.
+func (e *edgeBrowserCDP) liveView(ctx context.Context, hash, id string) (browser.LiveView, alloc.ApplicationKey,
+	*api.Refusal,
+) {
 	v, err := e.a.BrowserLiveViewByHash(ctx, hash)
 
 	switch {
 	case errors.Is(err, alloc.ErrBrowserLiveViewNotFound):
-		return browser.LiveView{}, refuseViewNotFound
+		return browser.LiveView{}, alloc.ApplicationKey{}, refuseViewNotFound
 	case err != nil:
-		return browser.LiveView{}, refuseCDPUnread
+		return browser.LiveView{}, alloc.ApplicationKey{}, refuseCDPUnread
 	}
 
-	if refused := e.mayOpen(ctx, &v, id); refused != nil {
-		return browser.LiveView{}, refused
+	key, refused := e.mayOpen(ctx, &v, id)
+	if refused != nil {
+		return browser.LiveView{}, alloc.ApplicationKey{}, refused
 	}
 
-	return v, nil
+	return v, key, nil
 }
 
 // mayOpen refuses, as one that does not exist, a token that may not open session id's
-// view now: another session's, of a mode billet does not know, revoked, expired by the
-// allocator's clock, or minted by a key that is not its application's or no longer
-// stands.
-func (e *edgeBrowserCDP) mayOpen(ctx context.Context, v *browser.LiveView, id string) *api.Refusal {
-	if v.SessionID != id || !v.Mode.Valid() || !v.OpensAt(e.clock()) {
-		return refuseViewNotFound
+// view now: another session's, of a mode billet does not know, revoked, expired, or
+// minted by a key that is not its application's or no longer stands. THE CLOCK IS READ
+// ONCE, AFTER THE LAST READ OF THE LEDGER: a token or a key that expired while the key
+// was read is judged expired.
+func (e *edgeBrowserCDP) mayOpen(ctx context.Context, v *browser.LiveView, id string) (alloc.ApplicationKey,
+	*api.Refusal,
+) {
+	if v.SessionID != id || !v.Mode.Valid() || !v.RevokedAt.IsZero() {
+		return alloc.ApplicationKey{}, refuseViewNotFound
 	}
 
-	return e.keyStands(ctx, v)
-}
-
-// keyStands refuses a token whose minting key is not its application's or no longer
-// stands, as its token.
-func (e *edgeBrowserCDP) keyStands(ctx context.Context, v *browser.LiveView) *api.Refusal {
 	k, err := e.a.ApplicationKey(ctx, v.KeyID)
 
 	switch {
 	case errors.Is(err, alloc.ErrApplicationKeyNotFound):
-		return refuseViewNotFound
+		return alloc.ApplicationKey{}, refuseViewNotFound
 	case err != nil:
-		return refuseCDPUnread
-	case k.ApplicationID != v.ApplicationID || !k.StandsAt(e.clock()):
-		return refuseViewNotFound
+		return alloc.ApplicationKey{}, refuseCDPUnread
 	}
 
-	return nil
+	now := e.clock()
+	if !v.OpensAt(now) || k.ApplicationID != v.ApplicationID || !k.StandsAt(now) {
+		return alloc.ApplicationKey{}, refuseViewNotFound
+	}
+
+	return k, nil
 }
 
 // ViewsRevokedSince is the live views' tokens revoked after the cursor, as the edge's

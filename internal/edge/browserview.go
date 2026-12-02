@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/junioryono/billet/internal/api"
@@ -52,6 +53,9 @@ type ViewSource interface {
 type ViewRef struct {
 	SessionID, ApplicationID, KeyID, ViewID string
 	Input                                   bool
+	// OpensUntil is when the token stops opening views, which the handover asks again;
+	// KeyExpiresAt the minting key's own expiry, zero for none, which ends an open view.
+	OpensUntil, KeyExpiresAt time.Time
 }
 
 // ViewStream is an open live view: the relay stream to the engine's view or input
@@ -84,6 +88,8 @@ type views struct {
 	// held is the grants of the views open, by their token's id, which the watch ends
 	// when the token is revoked.
 	held inflight
+	// frameWait is viewWriteWait, which a test shortens.
+	frameWait time.Duration
 }
 
 var refuseLiveView = &api.Refusal{Status: http.StatusNotFound, Code: api.CodeNotFound, Message: "no such live view"}
@@ -181,11 +187,11 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 	defer release()
 
 	// THE VIEW'S OWN GRANT, held to the key that minted its token and to the token, so a
-	// revocation of either ends it; it is in no request's context, and reaches nothing
-	// but this view.
+	// revocation of either ends it, and ending at the key's own expiry; it is in no
+	// request's context, and reaches nothing but this view.
 	g := webauth.NewApplicationGrant(s.base, webauth.Principal{Kind: webauth.KindApplication, //nolint:contextcheck // a view's grant lives as long as the edge, not the request
 		Issuer: webauth.IssuerApplication, Subject: "live view", ApplicationID: ref.ApplicationID, KeyID: ref.KeyID},
-		nil, time.Time{})
+		nil, ref.KeyExpiresAt)
 	defer g.End()
 
 	unholdKey := s.holdForKey(ref.KeyID, g)
@@ -194,15 +200,29 @@ func (s *Server) view(w http.ResponseWriter, r *http.Request) {
 	unholdView := s.holdForView(ref.ViewID, g)
 	defer unholdView()
 
-	st, refused := s.opts.Views.OpenView(admit, ref)
+	// THE OPEN ENDS WITH THE GRANT: one the watch ended opens no stream.
+	bound, unbind := g.Bind(admit)
+	defer unbind()
+
+	if !g.Holds() {
+		api.WriteError(w, refuseLiveView.Status, refuseLiveView.Code, refuseLiveView.Message)
+
+		return
+	}
+
+	st, refused := s.opts.Views.OpenView(bound, ref)
 	if refused != nil {
+		if !g.Holds() {
+			refused = refuseLiveView
+		}
+
 		api.WriteError(w, refused.Status, refused.Code, refused.Message)
 
 		return
 	}
 
 	switch {
-	case !g.Holds():
+	case !g.Holds() || !s.opts.Now().Before(ref.OpensUntil):
 		st.Abort()
 		st.End()
 
@@ -297,25 +317,41 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 
 	var wg sync.WaitGroup
 
+	// broke says the engine's stream failed mid-frame, or a frame took past its bound.
+	var broke atomic.Bool
+
 	// THE ENGINE'S FRAMES, one a message, each within the engine's bound and copied
-	// through to the viewer as it is read, the whole of it within viewWriteWait: a viewer
-	// that stops reading, or an engine that stops mid-frame, holds nothing past it, and no
-	// frame is held whole.
+	// through to the viewer as it is read, the whole of it within frameWait of its first
+	// byte: the timer ends the view, whose reset wakes a read the engine stalled, so an
+	// engine that stops mid-frame or a viewer that stops reading holds nothing past it,
+	// and no frame is held whole.
 	wg.Go(func() {
 		defer endAuthority()
 
 		for {
-			head, n, err := readEngineHead(st.Stream)
-			if err != nil || authority.Err() != nil {
+			first := make([]byte, 1)
+			if _, err := io.ReadFull(st.Stream, first); err != nil || authority.Err() != nil {
 				return
 			}
 
-			write, cancel := context.WithTimeout(wire, viewWriteWait)
-			err = conn.WriteMessageFrom(write, head, n, st.Stream)
+			stall := time.AfterFunc(s.views.frameWait, func() {
+				broke.Store(true)
+				endAuthority()
+			})
 
-			cancel()
+			head, n, err := readEngineHead(first, st.Stream)
+			if err == nil {
+				write, cancel := context.WithTimeout(wire, s.views.frameWait)
+				err = conn.WriteMessageFrom(write, head, n, st.Stream)
+
+				cancel()
+			}
+
+			stall.Stop()
 
 			if err != nil {
+				broke.Store(true)
+
 				return
 			}
 		}
@@ -336,9 +372,10 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 				continue
 			}
 
-			// A WRITE TO THE ENGINE WITHIN viewWriteWait: one the relay holds past it ends the
-			// view, whose reset frees it, so a viewer gone is never kept by its last frame.
-			if !writeWithin(st.Stream, msg, viewWriteWait) {
+			// A WRITE TO THE ENGINE WITHIN frameWait: one the relay holds past it ends the view,
+			// whose reset frees it, so a viewer gone is never kept by its last frame; the write
+			// is joined with the relay's own work.
+			if !writeWithin(&wg, st.Stream, msg, s.views.frameWait) {
 				return
 			}
 		}
@@ -361,6 +398,8 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 		code, reason = websocket.CloseAuthorisationEnded, "the live view's token or the key that minted it ended"
 	case st.Life.Err() != nil:
 		code, reason = websocket.CloseMoved, "the browser session stopped running"
+	case broke.Load():
+		code, reason = websocket.CloseRelayLost, "the browser session's engine did not finish a frame"
 	}
 
 	conn.Close(code, reason)
@@ -371,11 +410,14 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 // errEngineFrame is an engine frame past the bound.
 var errEngineFrame = errors.New("edge: an engine frame past the bound")
 
-// readEngineHead reads one live-view frame's head from the engine: its kind and its
-// four-byte big-endian length, at most maxEngineFrame, which the payload's copy reads.
-func readEngineHead(r io.Reader) ([]byte, int64, error) {
+// readEngineHead reads the rest of a live-view frame's head from the engine, after its
+// first byte: its kind and its four-byte big-endian length, at most maxEngineFrame, which
+// the payload's copy reads.
+func readEngineHead(first []byte, r io.Reader) ([]byte, int64, error) {
 	head := make([]byte, 5)
-	if _, err := io.ReadFull(r, head); err != nil {
+	copy(head, first)
+
+	if _, err := io.ReadFull(r, head[1:]); err != nil {
 		return nil, 0, err
 	}
 
@@ -387,15 +429,16 @@ func readEngineHead(r io.Reader) ([]byte, int64, error) {
 	return head, int64(n), nil
 }
 
-// writeWithin writes p to w, and answers false when the write failed or did not finish
-// within d; the caller's end then resets w, which ends the write left waiting.
-func writeWithin(w io.Writer, p []byte, d time.Duration) bool {
+// writeWithin writes p to w in work joined by wg, and answers false when the write failed
+// or did not finish within d; the caller's end then resets w, which ends the write left
+// waiting, and wg is waited for before the view lets anything go.
+func writeWithin(wg *sync.WaitGroup, w io.Writer, p []byte, d time.Duration) bool {
 	done := make(chan error, 1)
 
-	go func() {
+	wg.Go(func() {
 		_, err := w.Write(p)
 		done <- err
-	}()
+	})
 
 	wait := time.NewTimer(d)
 	defer wait.Stop()

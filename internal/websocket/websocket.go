@@ -69,7 +69,7 @@ func DialOffering(ctx context.Context, url string, offered []string, subprotocol
 
 	held.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
-	return dial(ctx, url, offered, subprotocol, header, held, len(offered) > 1)
+	return dial(ctx, url, offered, subprotocol, header, held, true)
 }
 
 func dial(ctx context.Context, url string, offered []string, subprotocol string, header http.Header,

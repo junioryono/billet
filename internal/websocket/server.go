@@ -189,14 +189,12 @@ func (c *Conn) WriteMessageFrom(ctx context.Context, head []byte, n int64, r io.
 	}
 
 	if _, err := w.Write(head); err != nil {
-		_ = w.Close()
-
 		return err
 	}
 
+	// A SHORT READ LEAVES THE MESSAGE UNFINISHED, never finished short: the caller closes
+	// the connection, and the peer never reads a message whose own length promised more.
 	if _, err := io.CopyN(w, r, n); err != nil {
-		_ = w.Close()
-
 		return err
 	}
 

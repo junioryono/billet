@@ -216,8 +216,13 @@ func TestAnInteractiveSessionLivesWhileItsViewerWatches(t *testing.T) {
 	code, body = call(http.MethodPost, "/api/v1/browser/sessions/"+sess.ID+"/live-view", `{"mode": "input"}`)
 
 	var minted api.MintedLiveViewResponse
-	if code != http.StatusCreated || json.Unmarshal(body, &minted) != nil {
-		t.Fatalf("the live view's mint answered %d %s", code, body)
+	if code != http.StatusCreated {
+		t.Fatalf("the live view's mint answered %d", code)
+	}
+
+	// THE BODY HOLDS THE TOKEN, and is never printed.
+	if err := json.Unmarshal(body, &minted); err != nil || minted.Token == "" {
+		t.Fatal("the live view's mint answered no token")
 	}
 
 	viewer, resp, err := websocket.DialOffering(t.Context(), "wss://"+addr+"/api/v1/browser/sessions/"+sess.ID+"/view",
