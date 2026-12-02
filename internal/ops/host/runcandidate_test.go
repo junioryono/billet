@@ -571,3 +571,52 @@ func TestTheCandidateIsNeverRunUnderExecsOwnDeadline(t *testing.T) {
 		}
 	}
 }
+
+// A FAILED CHECK'S OWN REFUSAL LEADS ITS FAILURE (#1255). The candidate's check
+// prints its whole report and then, last, the error cli.Main writes; quoting the
+// output in order put the report's first lines, a provenance line among them,
+// ahead of the reason, and a bounded copy of the failure could lose the reason.
+// Every line the candidate said is still there, after it.
+func TestRunCandidateLeadsWithTheCandidatesOwnRefusal(t *testing.T) {
+	fixedCandidate(t, "echo 'config   /etc/billet/billet.yaml'\n"+
+		"echo 'manifest a line an operator must not read as the cause'\n"+
+		"echo 'listen   127.0.0.1:8443'\n"+
+		"echo 'billet: server state: the ledger refused the probe' >&2\n"+
+		"echo '(if this run IS the quiescent probe, pass --maintenance-probe)' >&2\n"+
+		"exit 1")
+
+	err := (&ledgerHost{}).runCandidate(t.Context(), "check", "--maintenance-probe")
+	if err == nil {
+		t.Fatal("a check that exited 1 passed")
+	}
+
+	const lead = "check: exit status 1: billet: server state: the ledger refused the probe\n" +
+		"(if this run IS the quiescent probe, pass --maintenance-probe)\n--- its whole output ---\n" +
+		"config   /etc/billet/billet.yaml\nmanifest a line an operator must not read as the cause\n"
+	if !strings.HasPrefix(err.Error(), lead) {
+		t.Fatalf("the failure does not lead with the candidate's own refusal:\n%s", err)
+	}
+}
+
+// AND A CANDIDATE THAT WROTE NO REFUSAL OF ITS OWN is quoted as it always was,
+// and one whose refusal is its first line is found there too.
+func TestRunCandidateQuotesAFailureWithoutARefusalAsItSaidIt(t *testing.T) {
+	fixedCandidate(t, "echo 'config   /etc/billet/billet.yaml'\necho 'killed by something else' >&2\nexit 2")
+
+	err := (&ledgerHost{}).runCandidate(t.Context(), "check")
+	if err == nil {
+		t.Fatal("a check that exited 2 passed")
+	}
+
+	if want := "check: exit status 2: config   /etc/billet/billet.yaml\nkilled by something else\n"; err.Error() != want {
+		t.Fatalf("got %q, want %q", err.Error(), want)
+	}
+
+	fixedCandidate(t, "echo 'billet: config: no such file' >&2\nexit 1")
+
+	err = (&ledgerHost{}).runCandidate(t.Context(), "check")
+	if want := "check: exit status 1: billet: config: no such file\n--- its whole output ---\n" +
+		"billet: config: no such file\n"; err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %q", err, want)
+	}
+}

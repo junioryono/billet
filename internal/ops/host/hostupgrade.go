@@ -2651,6 +2651,29 @@ func (p *probeOutput) String() string {
 	return p.buf.String()
 }
 
+// refusal is what the candidate said as its own error: from the last line that
+// begins as cli.Main writes one to the end of the output, or empty when it wrote
+// none. A failed check prints its whole report first and its refusal last, so a
+// failure that quoted the output in order led with the report (#1255).
+func (p *probeOutput) refusal() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	data := p.buf.String()
+
+	at := strings.LastIndex(data, "\n"+cli.ErrorPrefix)
+	switch {
+	case at >= 0:
+		at++
+	case strings.HasPrefix(data, cli.ErrorPrefix):
+		at = 0
+	default:
+		return ""
+	}
+
+	return strings.TrimRight(data[at:], "\n")
+}
+
 // sawReadyLine reports whether the readiness line was ever printed. Read after
 // the output has closed, it is the whole answer, whichever channel a select
 // happened to pick while the candidate was running.
@@ -3001,6 +3024,12 @@ func judgeExit(ctx context.Context, what string, err error, out *probeOutput, re
 		return fmt.Errorf("%s: interrupted: %w", what, ctx.Err())
 	case err == nil:
 		return nil
+	}
+
+	// ITS OWN REFUSAL FIRST, then everything it said, so the reason is what a
+	// reader of the journal, the log or a bounded rollout refusal meets first.
+	if refusal := out.refusal(); refusal != "" {
+		return fmt.Errorf("%s: %w: %s\n--- its whole output ---\n%s", what, err, refusal, out)
 	}
 
 	return fmt.Errorf("%s: %w: %s", what, err, out)

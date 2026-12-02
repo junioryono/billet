@@ -40,6 +40,11 @@ type Command struct {
 // two long-running roles can close over it.
 type Tree func(lc *Lifecycle) []Command
 
+// ErrorPrefix begins the line Main writes a failed command's error on, the last
+// thing a failing billet says. A parent that runs another billet and keeps its
+// whole output leads with the text from that line (#1255).
+const ErrorPrefix = "billet: "
+
 // Main runs the command args name and returns the status the process exits
 // with: 0 for success and for an explicit request for help, the status a
 // command answered with (ExitError), and 1 for any other failure, printed to
@@ -58,7 +63,7 @@ func Main(args []string, env Env, tree Tree, exit func(int)) int {
 		return coded.Code
 	}
 
-	fmt.Fprintf(env.Stderr, "billet: %v\n", err)
+	fmt.Fprintf(env.Stderr, "%s%v\n", ErrorPrefix, err)
 
 	return ExitStatus(err)
 }

@@ -158,12 +158,6 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		reportNeedrestart(ctx, env.Stdout, "/")
 	}
 
-	reportInstalledProvenance(env.Stdout, version.Version())
-
-	if runtime.GOOS == "linux" && cfg.Node != nil {
-		reportLockDir(env.Stdout, cfg.Node.LockDir, checkUnitProperties(ctx))
-	}
-
 	// The probe flag skips the network; so does the BILLET_MAINTENANCE
 	// environment variable — for the SKIPS ONLY, never the fence. The env form
 	// exists for binary-vintage compatibility: the Ansible upgrade transaction
@@ -172,6 +166,14 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 	// can only make the check quieter — skipping probes cannot authorize a
 	// write, which is why it is safe where the fence bypass was not.
 	skipNetworkProbes := opts.maintenanceProbe || env.Getenv("BILLET_MAINTENANCE") == "1"
+
+	// AN UPGRADE'S PROBE IS THE CANDIDATE, run before its upgrade records which
+	// manifest produced it, so the record names the binary it replaces (#1255).
+	reportInstalledProvenance(env.Stdout, version.Version(), skipNetworkProbes)
+
+	if runtime.GOOS == "linux" && cfg.Node != nil {
+		reportLockDir(env.Stdout, cfg.Node.LockDir, checkUnitProperties(ctx))
+	}
 
 	// A fatal GitHub verdict is returned at the END, after every local section
 	// has reported: check is the command an operator reaches for when something

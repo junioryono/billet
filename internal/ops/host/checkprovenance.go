@@ -20,8 +20,22 @@ var installedProvenanceDigest = provenance.Installed
 // record that proves these bytes, none, and one that names other bytes; a
 // record that cannot be read is said to be. It decides nothing, and a build of
 // a commit, which no release manifest names, says nothing.
-func reportInstalledProvenance(w io.Writer, release string) {
+//
+// NOT ASKED ON AN UPGRADE'S PROBE (upgradeProbe). The transaction installs the
+// candidate and runs its check before it records which manifest produced it,
+// so the record still names the binary being replaced and every upgrade read
+// as "something replaced billet without recording it". When that probe failed
+// for another reason, the false alarm was the first thing its failure said
+// (#1255).
+func reportInstalledProvenance(w io.Writer, release string, upgradeProbe bool) {
 	if !version.IsRelease(release) {
+		return
+	}
+
+	if upgradeProbe {
+		_, _ = fmt.Fprintf(w, "manifest not asked: this run is an upgrade's probe, which records the "+
+			"manifest that produced this %s binary only once the upgrade commits\n", release)
+
 		return
 	}
 
