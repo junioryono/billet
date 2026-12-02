@@ -24,9 +24,11 @@ type fakeHomes struct {
 	err   error
 	renew time.Duration
 	clock *tokenClock
-	// probe is what Probe answers, nil for none, and probes how many times it was asked.
-	probe  *nodeapi.HomeProbe
-	probes int
+	// probe is what Probe answers, nil for none, probeErr its failure, and probes how many
+	// times it was asked.
+	probe    *nodeapi.HomeProbe
+	probeErr error
+	probes   int
 }
 
 func (f *fakeHomes) Probe(context.Context) (*nodeapi.HomeProbe, error) {
@@ -34,6 +36,10 @@ func (f *fakeHomes) Probe(context.Context) (*nodeapi.HomeProbe, error) {
 	defer f.mu.Unlock()
 
 	f.probes++
+
+	if f.probeErr != nil {
+		return nil, f.probeErr
+	}
 
 	if f.probe == nil {
 		return nil, nil

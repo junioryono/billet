@@ -1735,8 +1735,13 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 		// touches no compute, and the plane's answer is bounded by its own wait.
 		if cmd.Kind == nodeapi.CommandReadLog || cmd.Kind == nodeapi.CommandHomesProbe {
 			if !reads.tryStart(run) {
+				busy := "this node is reading as many logs as it may; ask again"
+				if cmd.Kind == nodeapi.CommandHomesProbe {
+					busy = "this node is reading as many logs and probes as it may; ask again"
+				}
+
 				err := reportOutcome(ctx, launchCtx, c, compute, log, &custody, cmd, nodeapi.CommandResult{
-					ID: cmd.ID, Error: "this node is reading as many logs as it may; ask again",
+					ID: cmd.ID, Error: busy,
 				})
 				if err != nil {
 					return err

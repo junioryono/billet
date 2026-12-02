@@ -99,7 +99,7 @@ func (t *Tunnel) probeOne(ctx context.Context, target netip.Addr, conf *tls.Conf
 
 	raw, err := t.dial(dialCtx, "tcp", net.JoinHostPort(target.String(), fmt.Sprint(Port)))
 	if err != nil {
-		return timedOut(ctx, ProbeUnreachable)
+		return timedOut(dialCtx, ProbeUnreachable)
 	}
 	defer raw.Close()
 
@@ -108,8 +108,10 @@ func (t *Tunnel) probeOne(ctx context.Context, target netip.Addr, conf *tls.Conf
 	defer stop()
 
 	conn := tls.Client(raw, conf)
+	// A HANDSHAKE THAT NEVER ENDED IS A TIMEOUT, never a TLS failure: a target that took
+	// the connection and said nothing proves nothing about its certificate.
 	if err := conn.HandshakeContext(dialCtx); err != nil {
-		return timedOut(ctx, ProbeTLS)
+		return timedOut(dialCtx, ProbeTLS)
 	}
 
 	if err := nullCall(conn); err != nil {

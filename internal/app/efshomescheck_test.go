@@ -1,6 +1,7 @@
 package app
 
 import (
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -116,6 +117,70 @@ func TestARestoredLedgerAdoptsTheCheckAccessPointsUID(t *testing.T) {
 	if err != nil || again.EFS.AccessPoint != probe.EFS.AccessPoint || efs.created != 2 {
 		t.Errorf("the probe on a restored ledger is %+v (%v) after %d access points made, want the same check "+
 			"access point and the owner's", again, err, efs.created)
+	}
+}
+
+// A SURVIVOR AT THE CHECK ROOT THAT IS NOT PROVED BILLET'S CHECK ACCESS POINT GIVES ITS UID
+// TO NOTHING: another deployment's, or one not available, leaves the ledger recording no
+// uid for the check, and the file system refused as could-not-tell.
+func TestAnUnprovedSurvivorAtTheCheckRootIsNotAdopted(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(*efshome.AccessPoint){
+		"another deployment's": func(ap *efshome.AccessPoint) { ap.Tags[efshome.TagDeployment] = "d2" },
+		"one being deleted":    func(ap *efshome.AccessPoint) { ap.LifeCycleState = "deleting" },
+	} {
+		h, efs, _, _ := testEFSHomes(t)
+
+		probe, err := h.Probe(t.Context())
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+
+		efs.mu.Lock()
+		ap := efs.points[probe.EFS.AccessPoint]
+		ap.Tags = maps.Clone(ap.Tags)
+		change(&ap)
+		efs.points[probe.EFS.AccessPoint] = ap
+		efs.mu.Unlock()
+
+		restored := newHomesAllocator(t)
+		h.ledger = restored
+		h.dropProof()
+
+		if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{}); err == nil {
+			t.Errorf("%s: a home was made beside an unproved access point at the check root", name)
+		}
+
+		if uid, known, err := restored.ReadEFSHomeUID(t.Context(), 0, 0); err != nil || known {
+			t.Errorf("%s: the ledger gave the check uid %d (%v) from an unproved survivor", name, uid, err)
+		}
+	}
+}
+
+// NOTHING IS MINTED FOR A CHECK ACCESS POINT A LISTING DOES NOT SHOW YET: the listing that
+// would see another access point at its uid has not seen it, so the probe is asked again.
+func TestACheckAccessPointNotListedYetIsAskedAgain(t *testing.T) {
+	t.Parallel()
+
+	h, efs, sts, _ := testEFSHomes(t)
+
+	efs.mu.Lock()
+	efs.unlisted = func(ap efshome.AccessPoint) bool { return ap.RootPath == efshome.CheckRoot }
+	efs.mu.Unlock()
+
+	if _, err := h.Probe(t.Context()); err == nil || !strings.Contains(err.Error(), "not listed yet") ||
+		len(sts.sessions) != 0 {
+		t.Fatalf("a check access point not listed yet = %v after %d mints, want asked again before any", err,
+			len(sts.sessions))
+	}
+
+	efs.mu.Lock()
+	efs.unlisted = nil
+	efs.mu.Unlock()
+
+	if _, err := h.Probe(t.Context()); err != nil {
+		t.Errorf("once listed the probe = %v", err)
 	}
 }
 

@@ -83,6 +83,8 @@ func (h *EFSHomes) adoptCheckUID(ctx context.Context, aps []efshome.AccessPoint)
 	req := alloc.EFSUIDRequest{Range: h.cfg.EffectiveUIDs()}
 	survivors := 0
 
+	var survivor efshome.AccessPoint
+
 	for _, ap := range aps {
 		if ap.PosixUser == nil {
 			continue
@@ -91,7 +93,7 @@ func (h *EFSHomes) adoptCheckUID(ctx context.Context, aps []efshome.AccessPoint)
 		req.InUse = append(req.InUse, ap.PosixUser.UID)
 
 		if ap.RootPath == efshome.CheckRoot && efshome.IsCheckToken(ap.ClientToken, h.deployment, h.cfg.FileSystemID) {
-			req.Prefer = ap.PosixUser.UID
+			survivor = ap
 			survivors++
 		}
 	}
@@ -102,7 +104,25 @@ func (h *EFSHomes) adoptCheckUID(ctx context.Context, aps []efshome.AccessPoint)
 		return 0, nil
 	}
 
+	// PROVED BILLET'S CHECK ACCESS POINT BEFORE ITS UID IS RECORDED, which outlives it.
+	// Anything less adopts nothing, and the judge refuses it as could-not-tell until an
+	// operator removes it.
+	uid = survivor.PosixUser.UID
+	if !h.provedCheckSurvivor(aps, survivor, uid) {
+		return 0, nil
+	}
+
+	req.Prefer = uid
+
 	return h.ledger.EFSCheckUID(ctx, req)
+}
+
+// provedCheckSurvivor reports whether survivor is billet's check access point at uid: the
+// check's spec exactly (available included), and the whole listing judged at that uid
+// (this deployment's tag included).
+func (h *EFSHomes) provedCheckSurvivor(aps []efshome.AccessPoint, survivor efshome.AccessPoint, uid int64) bool {
+	return uid > 0 && efshome.CheckSpec(h.cfg.FileSystemID, uid).Prove(survivor) == nil &&
+		len(JudgeEFSAccessPoints(aps, h.deployment, h.cfg.FileSystemID, uid)) == 0
 }
 
 // checkUID is the check access point's uid, given the first time against what EFS
@@ -154,10 +174,17 @@ func (h *EFSHomes) ensureCheck(ctx context.Context) (alloc.EFSHomeAccessPoint, i
 
 		// REMOVED OUTSIDE BILLET: made again below, under the same token, and recorded over.
 		found = err == nil
+		if found {
+			h.found(ap.ID)
+		}
 	}
 
 	if !found {
 		if ap, err = h.createCheck(ctx, spec, uid); err != nil {
+			return alloc.EFSHomeAccessPoint{}, 0, err
+		}
+
+		if err := h.listedAlone(ctx, ap.ID, uid); err != nil {
 			return alloc.EFSHomeAccessPoint{}, 0, err
 		}
 	}
@@ -265,6 +292,40 @@ func (h *EFSHomes) createCheck(ctx context.Context, spec efshome.Spec, uid int64
 		"point removed outside billet", efshome.MaxTokenGenerations+1)
 }
 
+// listedAlone holds a check access point just made or adopted to a listing made now: it is
+// there, and nothing else forces its uid. A listing that does not show it yet is asked
+// again, so nothing is minted on one that never saw it beside another at its uid.
+func (h *EFSHomes) listedAlone(ctx context.Context, id string, uid int64) error {
+	aps, err := h.listJudged(ctx)
+	if err != nil {
+		return fmt.Errorf("app: list %s's access points after making billet's check access point: %w",
+			h.cfg.FileSystemID, err)
+	}
+
+	seen := false
+
+	for _, ap := range aps {
+		switch {
+		case ap.PosixUser == nil || ap.PosixUser.UID != uid:
+		case ap.ID == id:
+			seen = true
+		default:
+			h.dropProof()
+
+			return fmt.Errorf("app: access point %s forces uid %d too, the one billet's check access point %s "+
+				"forces", ap.ID, uid, id)
+		}
+	}
+
+	if !seen {
+		h.dropProof()
+
+		return fmt.Errorf("app: billet's check access point %s is not listed yet, and is asked again", id)
+	}
+
+	return nil
+}
+
 // settledCheck is the check access point id described once it is no longer being made,
 // within the wait an owner's home is given.
 func (h *EFSHomes) settledCheck(ctx context.Context, id string) (efshome.AccessPoint, error) {
@@ -276,6 +337,8 @@ func (h *EFSHomes) settledCheck(ctx context.Context, id string) (efshome.AccessP
 		if err != nil {
 			return efshome.AccessPoint{}, err
 		}
+
+		h.found(ap.ID)
 
 		if ap.LifeCycleState != "creating" {
 			return ap, nil

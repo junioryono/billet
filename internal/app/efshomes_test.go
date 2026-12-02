@@ -49,6 +49,9 @@ type fakeEFS struct {
 	burned   map[string]string
 	// listFails fails every listing of the access points, as a page cut short does.
 	listFails bool
+	// unlisted leaves out of every listing the access points it names, as a listing that
+	// does not show one just made yet does.
+	unlisted func(efshome.AccessPoint) bool
 	// describesLeft, when not nil, is how many more describes answer; every one after it
 	// fails.
 	describesLeft *int
@@ -196,6 +199,10 @@ func (f *fakeEFS) AccessPoints(context.Context, string) ([]efshome.AccessPoint, 
 
 	var out []efshome.AccessPoint
 	for _, ap := range f.points {
+		if f.unlisted != nil && f.unlisted(ap) {
+			continue
+		}
+
 		out = append(out, f.answerListed(ap))
 	}
 

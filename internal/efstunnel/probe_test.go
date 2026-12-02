@@ -152,6 +152,38 @@ func TestAProbeTellsAnUnreachableTargetFromATLSFailure(t *testing.T) {
 	if len(got) != 1 || got[0].Reason != ProbeTimeout || time.Since(began) > probeBound {
 		t.Errorf("a silent target answered %+v after %s, want a timeout within the bound", got, time.Since(began))
 	}
+
+	// ONE THAT TAKES THE CONNECTION AND NEVER SHAKES HANDS times out too, never a TLS
+	// failure: its silence says nothing about its certificate.
+	mute := listenTest(t)
+
+	go func() {
+		for {
+			c, err := mute.Accept()
+			if err != nil {
+				return
+			}
+
+			t.Cleanup(func() { _ = c.Close() })
+		}
+	}()
+
+	quiet, err := New(identity(), []netip.Addr{unreachable}, WithRoots(m.roots),
+		WithDialer(func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return d.DialContext(ctx, network, mute.Addr().String())
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = quiet.Close() })
+
+	ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	if got, err := quiet.Probe(ctx); err != nil || len(got) != 1 || got[0].Reason != ProbeTimeout {
+		t.Errorf("a target that never shook hands answered %+v (%v), want a timeout", got, err)
+	}
 }
 
 // A CLOSED TUNNEL PROBES NOTHING.

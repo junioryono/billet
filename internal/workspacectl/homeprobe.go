@@ -28,10 +28,18 @@ const homeProbeEvery = 10 * time.Minute
 // same process, doubled after each such answer up to homeProbeEvery.
 const homeProbeRetry = time.Minute
 
-// homeProbeBudget bounds one pass's probes, every node asked at once: the node's own bound
-// on a probe, 15 s, and room for its command loop to reach it. A node busy past it is
-// asked again later, and the pass is never held longer.
+// homeProbeBudget bounds one pass's asks, every node asked at once and from when they are
+// sent: the node's own bound on a probe, 15 s, and room for its command loop to reach it.
+// A node busy past it is asked again later, and the pass is never held longer.
 const homeProbeBudget = 20 * time.Second
+
+// homeProbeMintBudget bounds making the pass's probe (the file system proved again, the
+// check access point read and the credential minted) apart from the asks, so a slow mint
+// never takes a node's time to answer, which is longest when it fails.
+const homeProbeMintBudget = 30 * time.Second
+
+// homeProbeRecordBudget bounds recording an answer, which a pass's ended asks never cut.
+const homeProbeRecordBudget = 5 * time.Second
 
 // homeProbed is what this process asked of a node's process, when it asks again, and how
 // long it waits after a probe that got no usable answer.
@@ -86,10 +94,10 @@ func (c *Controller) probeHomes(ctx context.Context) error {
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, homeProbeBudget)
-	defer cancel()
+	mintCtx, cancelMint := context.WithTimeout(ctx, homeProbeMintBudget)
+	probe, err := c.homes.Probe(mintCtx)
 
-	probe, err := c.homes.Probe(ctx)
+	cancelMint()
 
 	switch {
 	case err != nil:
@@ -105,10 +113,13 @@ func (c *Controller) probeHomes(ctx context.Context) error {
 	// EVERY DUE NODE AT ONCE, so one whose command loop is busy holds nobody else's answer.
 	answers := make([]error, len(due))
 
+	askCtx, cancelAsks := context.WithTimeout(ctx, homeProbeBudget)
+	defer cancelAsks()
+
 	var wg sync.WaitGroup
 
 	for i, t := range due {
-		wg.Go(func() { answers[i] = c.probeNode(ctx, t, *probe) })
+		wg.Go(func() { answers[i] = c.probeNode(askCtx, t, *probe) })
 	}
 
 	wg.Wait()
@@ -171,5 +182,9 @@ func (c *Controller) probeNode(ctx context.Context, t nodeplane.WorkspaceTarget,
 		rec.Targets = append(rec.Targets, alloc.EFSHomeProbeTarget{Target: addr, Outcome: p.Outcome})
 	}
 
-	return c.alloc.RecordEFSHomeProbe(ctx, rec)
+	// AN ANSWER THAT CAME IS RECORDED, though the pass's asks end meanwhile.
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), homeProbeRecordBudget)
+	defer cancel()
+
+	return c.alloc.RecordEFSHomeProbe(recordCtx, rec)
 }

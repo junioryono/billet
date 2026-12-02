@@ -3,6 +3,7 @@ package host
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/netip"
 	"strings"
 	"testing"
@@ -16,7 +17,10 @@ import (
 
 // probeLedger is the ledger the check reads: a node that runs workspaces, at the probe's
 // wire, which has not answered a probe.
-type probeLedger struct{}
+type probeLedger struct {
+	// probesErr fails the read of the probes, as a row that does not read back does.
+	probesErr error
+}
 
 func (probeLedger) ReadEFSHomeUID(context.Context, int64, int64) (int64, bool, error) {
 	return 0, false, nil
@@ -26,7 +30,9 @@ func (probeLedger) WorkspaceNodes(context.Context) ([]alloc.WorkspaceNode, error
 	return []alloc.WorkspaceNode{{Name: "node-a", Runs: true, Wire: nodeapi.VersionHomesProbe}}, nil
 }
 
-func (probeLedger) EFSHomeProbes(context.Context) ([]alloc.EFSHomeProbe, error) { return nil, nil }
+func (l probeLedger) EFSHomeProbes(context.Context) ([]alloc.EFSHomeProbe, error) {
+	return nil, l.probesErr
+}
 
 // DURING MAINTENANCE A NODE'S UNPROVED TUNNEL IS REPORTED AND NEVER REFUSED: an upgrade's
 // own check runs before the controller that asks the nodes is the new one, so refusing
@@ -46,6 +52,20 @@ func TestTheNodesTunnelsAreAdvisoryDuringMaintenance(t *testing.T) {
 
 	if !strings.Contains(out.String(), "reported, not refused") || !strings.Contains(out.String(), "node-a") {
 		t.Errorf("during maintenance the check said %q, without the node's tunnel", out.String())
+	}
+
+	// AN UNREADABLE PROBE THE SAME during maintenance, and refused outside it.
+	unreadable := probeLedger{probesErr: errors.New("alloc: node node-a's EFS home probe: a malformed outcome")}
+
+	out.Reset()
+
+	if err := checkEFSHomes(t.Context(), cli.Env{Stdout: &out}, cfg, unreadable, true); err != nil ||
+		!strings.Contains(out.String(), "reported, not refused") {
+		t.Errorf("during maintenance an unreadable probe = %v, said %q", err, out.String())
+	}
+
+	if err := checkEFSHomeProbes(t.Context(), cli.Env{Stdout: &out}, e.FileSystemID, nil, unreadable); err == nil {
+		t.Error("outside maintenance an unreadable probe passed")
 	}
 }
 
@@ -103,13 +123,6 @@ func TestTheCheckJudgesEachNodesTunnelByItsLastAnswer(t *testing.T) {
 		t.Errorf("with no node the check answered %v and said %q", err, out)
 	}
 
-	// A NODE OLDER THAN THE PROBE'S WIRE IS SAID, NEVER REFUSED: it is upgraded after its
-	// control plane, and a check that refused it would refuse that order.
-	if out, err := run([]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe-1)}, nil); err != nil ||
-		!strings.Contains(out, "older than the probe's") || !strings.Contains(out, "could not be told") {
-		t.Errorf("a node older than the probe answered %v and said %q", err, out)
-	}
-
 	for name, c := range map[string]struct {
 		nodes  []alloc.WorkspaceNode
 		probes []alloc.EFSHomeProbe
@@ -117,6 +130,8 @@ func TestTheCheckJudgesEachNodesTunnelByItsLastAnswer(t *testing.T) {
 	}{
 		"no answer": {[]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe)}, nil,
 			"has not answered a probe"},
+		"an older wire": {[]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe-1)}, nil,
+			"older than the probe's"},
 		"an old answer": {[]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe)},
 			[]alloc.EFSHomeProbe{probe("node-a", fs, 31*time.Minute, nodeapi.ProbeReached)}, "more than 30m0s ago"},
 		"another file system": {[]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe)},
