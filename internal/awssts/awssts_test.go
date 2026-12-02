@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -158,5 +159,64 @@ func TestAssumeRoleWithoutACredentialSendsNothing(t *testing.T) {
 
 	if sent {
 		t.Error("a request was sent with no credential to sign it")
+	}
+}
+
+// A SESSION POLICY IS SENT AS IT WAS GIVEN, with no external id; and AssumeRole sends
+// none, so a Bedrock mint is never narrowed by a policy it was not given.
+func TestAssumeRoleWithPolicySendsThePolicyAndNoExternalID(t *testing.T) {
+	t.Parallel()
+
+	const policy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"elasticfilesystem:ClientMount","Resource":"*"}]}`
+
+	srv, form := stsServer(t, http.StatusOK, assumeOK)
+
+	if _, _, err := client(srv).AssumeRoleWithPolicy(t.Context(), "arn:aws:iam::123456789012:role/r",
+		"billet-1-2-abc", policy, time.Hour); err != nil {
+		t.Fatalf("AssumeRoleWithPolicy: %v", err)
+	}
+
+	if got := form.Get("Policy"); got != policy {
+		t.Errorf("Policy = %q, want %q", got, policy)
+	}
+
+	if form.Has("ExternalId") {
+		t.Errorf("an ExternalId was sent with a session policy: %q", form.Get("ExternalId"))
+	}
+
+	srv, form = stsServer(t, http.StatusOK, assumeOK)
+
+	if _, _, err := client(srv).AssumeRole(t.Context(), "arn:aws:iam::123456789012:role/r", "s", "e",
+		time.Hour); err != nil {
+		t.Fatalf("AssumeRole: %v", err)
+	}
+
+	if form.Has("Policy") {
+		t.Errorf("AssumeRole sent a Policy: %q", form.Get("Policy"))
+	}
+}
+
+// AN EMPTY POLICY IS REFUSED BEFORE ANYTHING IS SENT: it would return the role's whole
+// grant.
+func TestAssumeRoleWithPolicyRefusesNoPolicy(t *testing.T) {
+	t.Parallel()
+
+	var asked atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Store(true)
+		_, _ = io.WriteString(w, assumeOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, policy := range []string{"", "  \n"} {
+		if _, _, err := client(srv).AssumeRoleWithPolicy(t.Context(), "arn:aws:iam::123456789012:role/r", "s",
+			policy, time.Hour); err == nil || !strings.Contains(err.Error(), "session policy is required") {
+			t.Errorf("policy %q: %v", policy, err)
+		}
+	}
+
+	if asked.Load() {
+		t.Error("STS was asked for a credential with no session policy")
 	}
 }

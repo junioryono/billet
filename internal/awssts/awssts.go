@@ -10,7 +10,9 @@
 //
 // ASSUMEROLE EXISTS FOR A WORKSPACE'S AGENT (#513). The control plane assumes a role
 // a workspace's owner named, with an external id internal/agentauth derives, and the
-// credential that comes back is the one the agent's key helper prints for Bedrock.
+// credential that comes back is the one the agent's key helper prints for Bedrock; and
+// it assumes the deployment's EFS homes client role under a session policy naming one
+// owner's access point, for that owner's workspace's node (#1177).
 //
 // A LEAF BESIDE internal/awssig, for the reason internal/awsquota is one: the
 // provider packages are siblings that may not import each other, and this is not
@@ -199,6 +201,29 @@ func (c *Client) Whoami(ctx context.Context) (Identity, error) {
 func (c *Client) AssumeRole(ctx context.Context, roleARN, sessionName, externalID string,
 	duration time.Duration,
 ) (awssig.Credentials, time.Time, error) {
+	return c.assume(ctx, roleARN, sessionName, externalID, "", duration)
+}
+
+// AssumeRoleWithPolicy is AssumeRole narrowed by a session policy: the credential may
+// do only what both the role's own policies and policy allow, which is how one role
+// mints a credential for one workspace owner's EFS access point and no other (#1177).
+//
+// THE POLICY IS REQUIRED. An empty one would return the role's whole grant, which is
+// every owner's home, so it is refused here rather than sent.
+func (c *Client) AssumeRoleWithPolicy(ctx context.Context, roleARN, sessionName, policy string,
+	duration time.Duration,
+) (awssig.Credentials, time.Time, error) {
+	if strings.TrimSpace(policy) == "" {
+		return awssig.Credentials{}, time.Time{}, errors.New("awssts: a session policy is required, and an " +
+			"empty one would hand out the role's whole grant")
+	}
+
+	return c.assume(ctx, roleARN, sessionName, "", policy, duration)
+}
+
+func (c *Client) assume(ctx context.Context, roleARN, sessionName, externalID, policy string,
+	duration time.Duration,
+) (awssig.Credentials, time.Time, error) {
 	creds, err := c.creds.Credentials(ctx)
 	if err != nil {
 		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: aws credentials: %w", err)
@@ -213,6 +238,10 @@ func (c *Client) AssumeRole(ctx context.Context, roleARN, sessionName, externalI
 	}
 	if externalID != "" {
 		form.Set("ExternalId", externalID)
+	}
+
+	if policy != "" {
+		form.Set("Policy", policy)
 	}
 
 	body := []byte(form.Encode())
