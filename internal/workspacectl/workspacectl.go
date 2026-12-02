@@ -169,8 +169,8 @@ type Controller struct {
 	// revocation, and homeRevokeRetry when each that failed is asked again (homes.go).
 	homeRevokeSpent time.Duration
 	homeRevokeRetry map[string]startRetry
-	// homeRevokeNext is where the next pass's revocations begin.
-	homeRevokeNext int
+	// homeRevokeNext is the owed key the next pass's revocations begin at (homes.go).
+	homeRevokeNext revokeCursor
 	// cloneAsked is when each running compute's host was last asked what became of its
 	// workspace's clone (clone.go), so a host is asked at most once each findEvery. Only
 	// the pass reads or writes it.

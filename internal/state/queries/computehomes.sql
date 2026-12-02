@@ -6,14 +6,14 @@
 -- Records that a compute's key to its owner's home may be given at a place. A row
 -- already there is kept as it is: an obligation is never written back to owed once it
 -- was revoked, nor its owner changed.
-INSERT INTO workspace_compute_homes (compute_id, place, workspace_id, backend, owner_org, owner_user, state,
-                                     recorded_at)
-VALUES (@compute_id, @place, @workspace_id, @backend, @owner_org, @owner_user, 'owed', @recorded_at)
+INSERT INTO workspace_compute_homes (compute_id, place, workspace_id, backend, owner_org, owner_user, entity,
+                                     state, recorded_at)
+VALUES (@compute_id, @place, @workspace_id, @backend, @owner_org, @owner_user, @entity, 'owed', @recorded_at)
 ON CONFLICT (compute_id, place) DO NOTHING;
 
 -- name: ListComputeHomes :many
 -- Every place a compute's key was recorded as may be given, owed or revoked.
-SELECT compute_id, place, workspace_id, backend, owner_org, owner_user, state, recorded_at, revoked_at
+SELECT compute_id, place, workspace_id, backend, owner_org, owner_user, entity, state, recorded_at, revoked_at
   FROM workspace_compute_homes
  WHERE compute_id = @compute_id
  ORDER BY place;
@@ -22,8 +22,8 @@ SELECT compute_id, place, workspace_id, backend, owner_org, owner_user, state, r
 -- Every key still owed its revocation whose compute is proved gone: gone or refused,
 -- which a compute reaches only on a proof. A key whose compute the ledger does not hold
 -- is not listed: nothing proves that compute gone.
-SELECT h.compute_id, h.place, h.workspace_id, h.backend, h.owner_org, h.owner_user, h.state, h.recorded_at,
-       h.revoked_at
+SELECT h.compute_id, h.place, h.workspace_id, h.backend, h.owner_org, h.owner_user, h.entity, h.state,
+       h.recorded_at, h.revoked_at
   FROM workspace_compute_homes h
   JOIN workspace_computes c ON c.id = h.compute_id
  WHERE h.state = 'owed' AND c.phase IN ('gone', 'refused')

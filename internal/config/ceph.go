@@ -160,6 +160,10 @@ const DefaultCephUser = "billet"
 // therefore where billet is talking to when node.ceph.conf_path says nothing.
 const DefaultCephConf = "/etc/ceph/ceph.conf"
 
+// MaxCephConf bounds the ceph.conf the control plane reads for its homes, at its start
+// and in `billet check`, which read it by the same rule.
+const MaxCephConf = 1 << 20
+
 // ConfPathOrDefault names the file this configuration reaches the cluster
 // through, so an operator reading `billet check` can see WHICH cluster answered.
 //

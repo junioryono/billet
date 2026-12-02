@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -36,6 +37,14 @@ type fakeCephClient struct {
 	ensured, revokedFor []agentauth.Owner
 }
 
+func (*fakeCephClient) Name(owner agentauth.Owner) string {
+	return "h" + strconv.FormatInt(owner.Org, 10) + "x" + strconv.FormatInt(owner.User, 10)
+}
+
+func (*fakeCephClient) Entity(name, compute string) string {
+	return "billet-home-homes-billet-" + name + "-" + compute
+}
+
 func (f *fakeCephClient) Ensure(_ context.Context, owner agentauth.Owner, compute string) (agentauth.Home, error) {
 	f.mu.Lock()
 	f.ensured = append(f.ensured, owner)
@@ -47,7 +56,7 @@ func (f *fakeCephClient) Ensure(_ context.Context, owner agentauth.Owner, comput
 	}
 
 	return agentauth.Home{FSID: cephTestFSID, Monitors: []netip.AddrPort{netip.MustParseAddrPort("10.20.0.5:3300")},
-		FS: "homes", Path: "/volumes/billet/h1/x", Entity: "billet-home-homes-billet-h1-" + compute,
+		FS: "homes", Path: "/volumes/billet/h1/x", Entity: f.Entity(f.Name(owner), compute),
 		Key: agentauth.Secret(cephTestKey)}, owner.Validate()
 }
 
@@ -132,44 +141,100 @@ func TestACephFSHomeCarriesTheKeyItsComputeMountsWith(t *testing.T) {
 	}
 }
 
-// THE HOMES CLUSTER'S ceph.conf IS PINNED AT START: what a running control plane's commands
-// name is a copy of the conf as it was then, its own and no one else's, so a conf repointed
-// on disk cannot move the cluster under keys this process gave or revokes.
+// THE HOMES CLUSTER'S ceph.conf IS PINNED AT START: the store every command runs through
+// is built naming a copy of the conf as it was then, under the conf's own file name (the
+// ceph client takes its cluster's name from it), its own and no one else's, so a conf
+// repointed on disk cannot move the cluster under keys this process gave or revokes; and a
+// copy something removed or changed is put back before the next command.
 func TestTheHomesClustersConfIsPinnedAtStart(t *testing.T) {
 	t.Parallel()
 
-	conf := filepath.Join(t.TempDir(), "ceph.conf")
+	conf := filepath.Join(t.TempDir(), "homes.conf")
 	if err := os.WriteFile(conf, []byte("[global]\nmon_host = 10.20.0.5\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	pinned, err := pinCephConf(config.CephFSHomesConfig{ConfPath: conf, FS: "homes", Group: "billet"})
+	client := &fakeCephClient{wheres: []string{"cephfs " + cephTestFSID + " homes/billet"}}
+
+	var built config.CephFSHomesConfig
+
+	h, err := newCephFSHomes(config.CephFSHomesConfig{ConfPath: conf, FS: "homes", Group: "billet"}, "dep",
+		func(cfg config.CephFSHomesConfig, _ string) (cephHomesClient, error) {
+			built = cfg
+
+			return client, nil
+		})
 	if err != nil {
-		t.Fatalf("pinCephConf: %v", err)
+		t.Fatalf("newCephFSHomes: %v", err)
 	}
 
-	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(pinned.ConfPath)) })
+	pinned := built.ConfPath
+	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(pinned)) })
 
-	if pinned.ConfPath == conf || pinned.FS != "homes" {
-		t.Fatalf("the pinned block is %+v, want the same block naming a copy", pinned)
+	if pinned == conf || filepath.Base(pinned) != "homes.conf" || built.FS != "homes" || h.conf.path != pinned {
+		t.Fatalf("the store was built with %+v, the conf kept at %s, want the same block naming a copy called "+
+			"homes.conf", built, h.conf.path)
 	}
 
 	if err := os.WriteFile(conf, []byte("[global]\nmon_host = 10.99.0.5\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := os.ReadFile(pinned.ConfPath)
-	if err != nil || !strings.Contains(string(got), "10.20.0.5") {
-		t.Fatalf("the pinned conf reads %q, %v, want the conf as it was at start", got, err)
-	}
+	readPinned := func(what string) {
+		t.Helper()
 
-	for path, want := range map[string]os.FileMode{pinned.ConfPath: 0o600, filepath.Dir(pinned.ConfPath): 0o700} {
-		if st, err := os.Stat(path); err != nil || st.Mode().Perm() != want {
-			t.Errorf("%s is %v (%v), want %v", path, st.Mode().Perm(), err, want)
+		got, err := os.ReadFile(pinned)
+		if err != nil || string(got) != "[global]\nmon_host = 10.20.0.5\n" {
+			t.Fatalf("%s, the pinned conf reads %q, %v, want the conf as it was at start", what, got, err)
+		}
+
+		for path, want := range map[string]os.FileMode{pinned: 0o600, filepath.Dir(pinned): 0o700} {
+			if st, err := os.Stat(path); err != nil || st.Mode().Perm() != want {
+				t.Errorf("%s, %s is %v (%v), want %v", what, path, st.Mode().Perm(), err, want)
+			}
 		}
 	}
 
-	if _, err := pinCephConf(config.CephFSHomesConfig{ConfPath: filepath.Join(t.TempDir(), "absent.conf")}); err == nil {
+	readPinned("after the conf was repointed")
+
+	// EVERY COMMAND PUTS THE COPY BACK FIRST: one removed with its directory, as a cleaner
+	// of temporary files does, and one changed.
+	owner := nodeapi.HomeOwner{Org: 42, User: 7}
+
+	for name, command := range map[string]func() error{
+		"Where": func() error { _, err := h.Where(t.Context()); return err },
+		"Home": func() error {
+			_, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{ID: cephCompute})
+
+			return err
+		},
+		"Revoke": func() error {
+			return h.Revoke(t.Context(), owner, cephCompute, "cephfs "+cephTestFSID+" homes/billet",
+				h.Entity(owner, cephCompute))
+		},
+	} {
+		if err := os.RemoveAll(filepath.Dir(pinned)); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := command(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+
+		readPinned(name + " after the copy was removed")
+
+		if err := os.WriteFile(pinned, []byte("[global]\nmon_host = 10.66.0.5\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := command(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+
+		readPinned(name + " after the copy was changed")
+	}
+
+	if _, err := pinCephConf(filepath.Join(t.TempDir(), "absent.conf")); err == nil {
 		t.Error("a conf that is not there was pinned")
 	}
 }
@@ -202,7 +267,7 @@ func TestACephFSKeyIsRevokedOnlyWhereItWasGiven(t *testing.T) {
 			client := &fakeCephClient{wheres: tc.wheres}
 			h := &CephFSHomes{homes: client}
 
-			err := h.Revoke(t.Context(), owner, cephCompute, place)
+			err := h.Revoke(t.Context(), owner, cephCompute, place, h.Entity(owner, cephCompute))
 
 			switch {
 			case tc.want == "" && err != nil:
@@ -226,7 +291,21 @@ func TestACephFSKeyIsRevokedOnlyWhereItWasGiven(t *testing.T) {
 	unanswered := errors.New("the volumes module did not answer")
 
 	client := &fakeCephClient{wheres: []string{place}, revokeErr: unanswered}
-	if err := (&CephFSHomes{homes: client}).Revoke(t.Context(), owner, cephCompute, place); !errors.Is(err, unanswered) {
+	h := &CephFSHomes{homes: client}
+
+	if err := h.Revoke(t.Context(), owner, cephCompute, place, h.Entity(owner, cephCompute)); !errors.Is(err,
+		unanswered) {
 		t.Error("a revocation the cluster did not prove was answered revoked")
+	}
+
+	// A KEY RECORDED UNDER A NAME THIS CONTROL PLANE WOULD NOT GIVE IT NOW is never asked of
+	// the cluster: the absence it would prove is another name's.
+	client = &fakeCephClient{wheres: []string{place}}
+	h = &CephFSHomes{homes: client}
+
+	if err := h.Revoke(t.Context(), owner, cephCompute, place, "billet-home-other-"+cephCompute); err == nil ||
+		!strings.Contains(err.Error(), "cannot be told here") || len(client.revokedFor) != 0 || client.asked != 0 {
+		t.Errorf("a revocation of another name = %v, with %d revocations asked and %d places, want refused unasked",
+			err, len(client.revokedFor), client.asked)
 	}
 }

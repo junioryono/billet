@@ -53,10 +53,13 @@ type HomeRevoker interface {
 	Where(ctx context.Context) (string, error)
 	// Given is where the home Home made was given, in Where's terms.
 	Given(home nodeapi.HomeDelivery) (string, error)
-	// Revoke ends compute's key to owner's home at place: nil only on proof the key is
-	// gone there. A place this control plane does not reach now is an error, and the key
-	// stays owed.
-	Revoke(ctx context.Context, owner nodeapi.HomeOwner, compute, place string) error
+	// Entity is the name the key compute mounts owner's home with is authorized under,
+	// recorded with its obligation so a revocation proves that name absent and no other.
+	Entity(owner nodeapi.HomeOwner, compute string) string
+	// Revoke ends compute's key to owner's home, named entity, at place: nil only on proof
+	// the key is gone there. A place this control plane does not reach now, or a name it
+	// would not give that key now, is an error, and the key stays owed.
+	Revoke(ctx context.Context, owner nodeapi.HomeOwner, compute, place, entity string) error
 }
 
 // ErrHomeRefused is a workspace that can never be given its home as things stand.
@@ -286,8 +289,11 @@ func (c *Controller) makeStartHome(ctx context.Context, ws workspace.Workspace, 
 		return nodeapi.HomeDelivery{}, fmt.Errorf("where the home's key would be given could not be told: %w", err)
 	}
 
+	owner := nodeapi.HomeOwner{Org: ws.OrganisationID, User: ws.OwnerID}
+	entity := r.Entity(owner, cmp.ID)
+
 	// THE OBLIGATION BEFORE THE KEY: a record that fails makes no key.
-	if err := c.alloc.RecordComputeHome(ctx, cmp.ID, place, ws.OrganisationID, ws.OwnerID); err != nil {
+	if err := c.alloc.RecordComputeHome(ctx, cmp.ID, place, entity, ws.OrganisationID, ws.OwnerID); err != nil {
 		return nodeapi.HomeDelivery{}, fmt.Errorf("record the home's key owed its revocation: %w", err)
 	}
 
@@ -305,7 +311,7 @@ func (c *Controller) makeStartHome(ctx context.Context, ws workspace.Workspace, 
 		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
 		defer cancel()
 
-		if err := c.alloc.RecordComputeHome(recordCtx, cmp.ID, given, ws.OrganisationID, ws.OwnerID); err != nil {
+		if err := c.alloc.RecordComputeHome(recordCtx, cmp.ID, given, entity, ws.OrganisationID, ws.OwnerID); err != nil {
 			return nodeapi.HomeDelivery{}, errors.Join(fmt.Errorf("%w: at %s, and it was recorded at %s",
 				errHomeElsewhere, given, place), err)
 		}
@@ -317,6 +323,11 @@ func (c *Controller) makeStartHome(ctx context.Context, ws workspace.Workspace, 
 	after, afterErr := r.Where(ctx)
 
 	switch {
+	case home.Ceph == nil || home.Ceph.Entity != entity:
+		// UNDER THE NAME RECORDED OR DELIVERED NOWHERE: a key made under another name is one
+		// no row would revoke by its name.
+		return nodeapi.HomeDelivery{}, fmt.Errorf("%w: the key was made under a name its record does not give",
+			errHomeElsewhere)
 	case givenErr != nil:
 		return nodeapi.HomeDelivery{}, fmt.Errorf("where the home's key was given could not be told: %w", givenErr)
 	case afterErr != nil || after != place:
@@ -347,14 +358,20 @@ const (
 // revokes nothing leaves a key no one else would. A revocation that fails is asked again
 // after a backoff; a place this control plane does not reach now holds the key owed.
 func (c *Controller) revokeHomes(ctx context.Context) error {
+	// THE ALLOWANCE COUNTS THE LEDGER'S READ TOO.
+	listed := time.Now()
+
 	owed, err := c.alloc.OwedClosedComputeHomes(ctx)
+
+	c.homeRevokeSpent += time.Since(listed)
+
 	if err != nil {
 		return err
 	}
 
 	keys := make(map[string]bool, len(owed))
-	for _, h := range owed {
-		keys[h.Compute+"\x00"+h.Place] = true
+	for i := range owed {
+		keys[owed[i].Compute+"\x00"+owed[i].Place] = true
 	}
 
 	for key := range c.homeRevokeRetry {
@@ -398,9 +415,23 @@ func (c *Controller) revokeHomes(ctx context.Context) error {
 		held     int
 	)
 
-	// FROM WHERE THE LAST PASS STOPPED, so keys that keep failing first in the list never
-	// hold the ones after them past every pass's allowance.
-	first := c.homeRevokeNext % len(owed)
+	// FROM WHERE THE LAST PASS STOPPED, by the row it stopped at rather than its index, so
+	// keys that keep failing first in the list never hold the ones after them past every
+	// pass's allowance, and rows revoked meanwhile shift no row past its turn. The list is in
+	// the ledger's order: when it was recorded, its compute and its place.
+	first := 0
+
+	if next := c.homeRevokeNext; next != (revokeCursor{}) {
+		for i := range owed {
+			if h := &owed[i]; next.atOrBefore(revokeCursor{h.RecordedAt, h.Compute, h.Place}) {
+				first = i
+
+				break
+			}
+		}
+	}
+
+	c.homeRevokeNext = revokeCursor{}
 
 	for i := range owed {
 		at := (first + i) % len(owed)
@@ -420,7 +451,7 @@ func (c *Controller) revokeHomes(ctx context.Context) error {
 
 		left := homeRevokeBudget - c.homeRevokeSpent
 		if left <= 0 || failures >= homeRevokeFailures {
-			c.homeRevokeNext = at
+			c.homeRevokeNext = revokeCursor{h.RecordedAt, h.Compute, h.Place}
 
 			break
 		}
@@ -429,7 +460,7 @@ func (c *Controller) revokeHomes(ctx context.Context) error {
 		// pass past it behind fast revocations.
 		began := time.Now()
 		revokeCtx, cancel := context.WithTimeout(ctx, min(left, homeRevokeBound))
-		err := r.Revoke(revokeCtx, nodeapi.HomeOwner{Org: h.Org, User: h.User}, h.Compute, h.Place)
+		err := r.Revoke(revokeCtx, nodeapi.HomeOwner{Org: h.Org, User: h.User}, h.Compute, h.Place, h.Entity)
 
 		cancel()
 
@@ -468,6 +499,21 @@ func (c *Controller) revokeHomes(ctx context.Context) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// revokeCursor is the owed key a pass's revocations stopped at, in the ledger's order.
+type revokeCursor struct{ recordedAt, compute, place string }
+
+// atOrBefore reports whether k sorts at or before o.
+func (k revokeCursor) atOrBefore(o revokeCursor) bool {
+	switch {
+	case k.recordedAt != o.recordedAt:
+		return k.recordedAt < o.recordedAt
+	case k.compute != o.compute:
+		return k.compute < o.compute
+	default:
+		return k.place <= o.place
+	}
 }
 
 // startRetry is when a start whose home failed is asked again, and how many failed in a

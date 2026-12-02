@@ -26,6 +26,8 @@ type ComputeHome struct {
 	Backend   string
 	Org       int64
 	User      int64
+	// Entity is the cephx name the key was authorized under.
+	Entity string
 	// Revoked says the key's absence at Place was proved.
 	Revoked    bool
 	RecordedAt string
@@ -39,10 +41,12 @@ var ErrComputeHomeRefused = errors.New("alloc: a home's key is given only to a c
 // RecordComputeHome records, before a key is authorized, that compute's key to its
 // owner's CephFS home may be given at place. Asking again is the same record; a record
 // already revoked is never made owed again.
-func (a *Allocator) RecordComputeHome(ctx context.Context, compute, place string, org, user int64) error {
+func (a *Allocator) RecordComputeHome(ctx context.Context, compute, place, entity string, org, user int64) error {
 	switch {
 	case strings.TrimSpace(place) == "":
 		return fmt.Errorf("%w: it names no place", ErrComputeHomeRefused)
+	case strings.TrimSpace(entity) == "":
+		return fmt.Errorf("%w: it names no entity", ErrComputeHomeRefused)
 	case org <= 0 || user <= 0:
 		return fmt.Errorf("%w: its owner is not GitHub's organisation and user by positive ids", ErrComputeHomeRefused)
 	}
@@ -63,22 +67,22 @@ func (a *Allocator) RecordComputeHome(ctx context.Context, compute, place string
 
 		if err := q.InsertComputeHome(ctx, ledgerdb.InsertComputeHomeParams{
 			ComputeID: compute, Place: place, WorkspaceID: c.WorkspaceID, Backend: config.HomesCephFS,
-			OwnerOrg: org, OwnerUser: user, RecordedAt: ts(a.now()),
+			OwnerOrg: org, OwnerUser: user, Entity: entity, RecordedAt: ts(a.now()),
 		}); err != nil {
 			return fmt.Errorf("alloc: record compute %s's home at %s: %w", compute, place, err)
 		}
 
-		// THE OWNER IS THE ONE RECORDED FIRST: a second record for the same place naming
-		// another owner would be a key no row could revoke by its name.
+		// THE OWNER AND THE ENTITY ARE THE ONES RECORDED FIRST: a second record for the same
+		// place naming another would be a key no row could revoke by its name.
 		rows, err := q.ListComputeHomes(ctx, compute)
 		if err != nil {
 			return fmt.Errorf("alloc: read compute %s's homes: %w", compute, err)
 		}
 
 		for i := range rows {
-			if r := &rows[i]; r.Place == place && (r.OwnerOrg != org || r.OwnerUser != user) {
-				return fmt.Errorf("%w: compute %s's home at %s is recorded for %d/%d, not %d/%d", ErrComputeHomeRefused,
-					compute, place, r.OwnerOrg, r.OwnerUser, org, user)
+			if r := &rows[i]; r.Place == place && (r.OwnerOrg != org || r.OwnerUser != user || r.Entity != entity) {
+				return fmt.Errorf("%w: compute %s's home at %s is recorded for %d/%d as %s, not %d/%d as %s",
+					ErrComputeHomeRefused, compute, place, r.OwnerOrg, r.OwnerUser, r.Entity, org, user, entity)
 			}
 		}
 
@@ -172,7 +176,7 @@ func computeHomesFrom(rows []ledgerdb.WorkspaceComputeHome) []ComputeHome {
 	for i := range rows {
 		r := &rows[i]
 		out = append(out, ComputeHome{Compute: r.ComputeID, Place: r.Place, Workspace: r.WorkspaceID,
-			Backend: r.Backend, Org: r.OwnerOrg, User: r.OwnerUser, Revoked: r.State == "revoked",
+			Backend: r.Backend, Org: r.OwnerOrg, User: r.OwnerUser, Entity: r.Entity, Revoked: r.State == "revoked",
 			RecordedAt: r.RecordedAt, RevokedAt: r.RevokedAt})
 	}
 

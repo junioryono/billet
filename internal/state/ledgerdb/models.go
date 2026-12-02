@@ -494,6 +494,7 @@ type WorkspaceComputeHome struct {
 	Backend     string
 	OwnerOrg    int64
 	OwnerUser   int64
+	Entity      string
 	State       string
 	RecordedAt  string
 	RevokedAt   string

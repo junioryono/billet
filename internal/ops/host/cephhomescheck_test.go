@@ -27,6 +27,19 @@ func homesFSConfig() config.CephFSHomesConfig {
 	return config.CephFSHomesConfig{FS: "homes", Group: "billet", User: "billet-homes", Size: config.GiB}
 }
 
+// withHomesConf is cfg naming a ceph.conf of the test's own, as the control plane's check
+// reads it.
+func withHomesConf(t *testing.T, cfg config.CephFSHomesConfig) config.CephFSHomesConfig {
+	t.Helper()
+
+	cfg.ConfPath = filepath.Join(t.TempDir(), "ceph.conf")
+	if err := os.WriteFile(cfg.ConfPath, []byte("[global]\nmon_host = 10.20.0.5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return cfg
+}
+
 // homesCephConfig is a node's ceph block that carries its guests to their homes.
 func homesCephConfig() *config.CephConfig {
 	return &config.CephConfig{User: "billet", ImagePool: "billet-images", CachePool: "billet-cache",
@@ -85,12 +98,22 @@ func TestTheHomesCheckRefusesABlockItCannotUse(t *testing.T) {
 		t.Errorf("an administrator's identity passed: %v", err)
 	}
 
-	cfg = homesFSConfig()
+	cfg = withHomesConf(t, homesFSConfig())
 	cfg.KeyringPath = filepath.Join(t.TempDir(), "absent.keyring")
 
 	err = checkCephHomes(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, cfg)
 	if err == nil || !strings.Contains(err.Error(), "keyring cannot be read by this account") {
 		t.Errorf("a keyring that is not there passed: %v", err)
+	}
+
+	// THE CONF THE CONTROL PLANE WOULD PIN, read as it reads it: one this account cannot read
+	// would stop the controller's start, so the check fails on it before asking the cluster.
+	cfg = homesFSConfig()
+	cfg.ConfPath = filepath.Join(t.TempDir(), "absent.conf")
+
+	err = checkCephHomes(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, cfg)
+	if err == nil || !strings.Contains(err.Error(), "ceph.conf cannot be read by this account") {
+		t.Errorf("a conf that is not there passed: %v", err)
 	}
 }
 
@@ -101,7 +124,7 @@ func TestTheControlPlanesHomesCheckAsksTheCluster(t *testing.T) {
 
 	var out bytes.Buffer
 
-	err := checkCephHomes(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, homesFSConfig())
+	err := checkCephHomes(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, withHomesConf(t, homesFSConfig()))
 	if err == nil || !strings.Contains(err.Error(), "cannot prove a credential home") {
 		t.Fatalf("the homes check passed a cluster with no homes volume: %v\n%s", err, out.String())
 	}

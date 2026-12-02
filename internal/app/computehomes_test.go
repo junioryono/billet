@@ -45,6 +45,8 @@ type fakeCephHomes struct {
 	revokeFails    map[string]bool
 	wheres         int
 	movedAfterMade string
+	// madeAs, when set, is the entity Home's key is made under instead of Entity's.
+	madeAs string
 }
 
 var (
@@ -78,8 +80,8 @@ func (f *fakeCephHomes) Home(ctx context.Context, ws workspace.Workspace, cmp wo
 
 	owed := false
 
-	for _, h := range homes {
-		owed = owed || (h.Place == f.place && !h.Revoked)
+	for i := range homes {
+		owed = owed || (homes[i].Place == f.place && !homes[i].Revoked)
 	}
 
 	if err != nil || !owed {
@@ -88,10 +90,15 @@ func (f *fakeCephHomes) Home(ctx context.Context, ws workspace.Workspace, cmp wo
 
 	fsid := strings.Fields(place)[1]
 
+	entity := fakeEntity(cmp.ID)
+	if f.madeAs != "" {
+		entity = f.madeAs
+	}
+
 	return nodeapi.HomeDelivery{Backend: config.HomesCephFS,
 		Owner: nodeapi.HomeOwner{Org: ws.OrganisationID, User: ws.OwnerID},
 		Ceph: &nodeapi.CephHomeDelivery{FSID: fsid, Monitors: []string{"10.20.0.5:3300"}, FS: "homes",
-			Path: "/volumes/billet/h1/x", Entity: "billet-home-homes-billet-h1-" + cmp.ID,
+			Path: "/volumes/billet/h1/x", Entity: entity,
 			Key: nodeapi.NewCredential("AQBzZWNyZXR0aRAAMDEyMzQ1Njc4OWFiY2RlZg==")}}, nil
 }
 
@@ -116,9 +123,18 @@ func (*fakeCephHomes) Given(home nodeapi.HomeDelivery) (string, error) {
 	return "cephfs " + home.Ceph.FSID + " homes/billet", nil
 }
 
-func (f *fakeCephHomes) Revoke(_ context.Context, owner nodeapi.HomeOwner, compute, place string) error {
+// fakeEntity is the name fakeCephHomes gives compute's key.
+func fakeEntity(compute string) string { return "billet-home-homes-billet-h1-" + compute }
+
+func (*fakeCephHomes) Entity(_ nodeapi.HomeOwner, compute string) string { return fakeEntity(compute) }
+
+func (f *fakeCephHomes) Revoke(_ context.Context, owner nodeapi.HomeOwner, compute, place, entity string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if entity != fakeEntity(compute) {
+		return errors.New("a revocation named another key than its compute's")
+	}
 
 	if f.revokeErr != nil {
 		return f.revokeErr
@@ -186,8 +202,8 @@ func keysOwed(t *testing.T, a *alloc.Allocator, compute string) []string {
 
 	var out []string
 
-	for _, h := range homes {
-		if !h.Revoked {
+	for i := range homes {
+		if h := &homes[i]; !h.Revoked {
 			out = append(out, h.Place)
 		}
 	}
@@ -306,6 +322,33 @@ func TestAKeyMadeWhileItsStoreMovedIsNotDelivered(t *testing.T) {
 
 	if owed := keysOwed(t, a, got.CurrentCompute); len(owed) != 1 || owed[0] != cephPlace {
 		t.Fatalf("the key is owed at %v, want %s", owed, cephPlace)
+	}
+}
+
+// A KEY MADE UNDER ANOTHER NAME THAN ITS OBLIGATION RECORDS IS NEVER DELIVERED: its
+// revocation would prove the recorded name absent and leave this one live.
+func TestAKeyMadeUnderAnotherNameIsNotDelivered(t *testing.T) {
+	t.Parallel()
+
+	ctl, wire, homes, _, a := cephHomesController(t)
+	homes.set(func(f *fakeCephHomes) { f.madeAs = "billet-home-homes-billet-h2-0123456789abcdef0123456789abcdef" })
+
+	ws := createdWorkspace(t, ctl, a, "made-as")
+	passes(t, ctl, 3)
+
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != 0 {
+		t.Fatalf("%d launches were sent with a key made under a name its record does not give", n)
+	}
+
+	got, err := a.Workspace(t.Context(), ws.ID)
+	if err != nil {
+		t.Fatalf("Workspace: %v", err)
+	}
+
+	homesOf, err := a.ComputeHomes(t.Context(), got.CurrentCompute)
+	if err != nil || len(homesOf) != 1 || homesOf[0].Entity != fakeEntity(got.CurrentCompute) || homesOf[0].Revoked {
+		t.Fatalf("the compute's obligations are %+v, %v, want one owed under %s", homesOf, err,
+			fakeEntity(got.CurrentCompute))
 	}
 }
 

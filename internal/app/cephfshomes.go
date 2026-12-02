@@ -1,11 +1,13 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
@@ -25,11 +27,16 @@ import (
 // revoke one.
 type CephFSHomes struct {
 	homes cephHomesClient
+	// conf is the ceph.conf every command names, as it was read at start; nil in a test
+	// whose client names none.
+	conf *pinnedConf
 }
 
 // cephHomesClient is what CephFSHomes asks of the cluster: internal/store/ceph's Homes, or a
 // test's.
 type cephHomesClient interface {
+	Name(owner agentauth.Owner) string
+	Entity(name, compute string) string
 	Ensure(ctx context.Context, owner agentauth.Owner, compute string) (agentauth.Home, error)
 	Revoke(ctx context.Context, owner agentauth.Owner, compute string) error
 	Where(ctx context.Context) (string, error)
@@ -52,48 +59,109 @@ var (
 // cluster moved is this control plane's next start's, which holds every key given before
 // could-not-tell at its place.
 func NewCephFSHomes(cfg config.CephFSHomesConfig, deployment string) (*CephFSHomes, error) {
-	pinned, err := pinCephConf(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("server.workspaces.homes.cephfs: %w", err)
-	}
-
-	homes, err := ceph.NewHomes(pinned, deployment)
-	if err != nil {
-		return nil, fmt.Errorf("server.workspaces.homes.cephfs: %w", err)
-	}
-
-	return &CephFSHomes{homes: homes}, nil
+	return newCephFSHomes(cfg, deployment, func(cfg config.CephFSHomesConfig, deployment string) (cephHomesClient,
+		error,
+	) {
+		return ceph.NewHomes(cfg, deployment)
+	})
 }
 
-// maxCephConf bounds the ceph.conf a control plane reads for its homes.
-const maxCephConf = 1 << 20
+// newCephFSHomes is NewCephFSHomes over the store newHomes builds, which a test replaces.
+func newCephFSHomes(cfg config.CephFSHomesConfig, deployment string,
+	newHomes func(config.CephFSHomesConfig, string) (cephHomesClient, error),
+) (*CephFSHomes, error) {
+	conf, err := pinCephConf(cfg.ConfPath)
+	if err != nil {
+		return nil, fmt.Errorf("server.workspaces.homes.cephfs: %w", err)
+	}
 
-// pinCephConf is cfg with its ceph.conf copied, as it is now, into a directory of this
-// process's own (0700, the file 0600), and ConfPath naming the copy.
-func pinCephConf(cfg config.CephFSHomesConfig) (config.CephFSHomesConfig, error) {
-	path := cfg.ConfPath
+	cfg.ConfPath = conf.path
+
+	homes, err := newHomes(cfg, deployment)
+	if err != nil {
+		return nil, fmt.Errorf("server.workspaces.homes.cephfs: %w", err)
+	}
+
+	return &CephFSHomes{homes: homes, conf: conf}, nil
+}
+
+// pinnedConf is the homes cluster's ceph.conf as this process read it at start, and the
+// copy of it every command names.
+type pinnedConf struct {
+	mu   sync.Mutex
+	raw  []byte
+	path string
+}
+
+// pinCephConf reads the ceph.conf at path (config.DefaultCephConf when empty) and writes
+// it into a directory of this process's own (0700, the file 0600), under the same name:
+// the ceph client takes its cluster's name, and so the keyring it looks for, from the
+// conf's file name.
+func pinCephConf(path string) (*pinnedConf, error) {
 	if path == "" {
 		path = config.DefaultCephConf
 	}
 
-	raw, err := regularfile.ReadFile(path, maxCephConf, regularfile.Options{})
+	raw, err := regularfile.ReadFile(path, config.MaxCephConf, regularfile.Options{})
 	if err != nil {
-		return cfg, fmt.Errorf("read the homes cluster's ceph.conf: %w", err)
+		return nil, fmt.Errorf("read the homes cluster's ceph.conf: %w", err)
 	}
 
 	dir, err := os.MkdirTemp("", "billet-homes-conf-")
 	if err != nil {
-		return cfg, fmt.Errorf("keep the homes cluster's ceph.conf: %w", err)
+		return nil, fmt.Errorf("keep the homes cluster's ceph.conf: %w", err)
 	}
 
-	pinned := filepath.Join(dir, "ceph.conf")
-	if err := os.WriteFile(pinned, raw, 0o600); err != nil {
-		return cfg, fmt.Errorf("keep the homes cluster's ceph.conf: %w", err)
+	c := &pinnedConf{raw: raw, path: filepath.Join(dir, filepath.Base(path))}
+	if err := c.ensure(); err != nil {
+		return nil, err
 	}
 
-	cfg.ConfPath = pinned
+	return c, nil
+}
 
-	return cfg, nil
+// ensure puts the copy back as it was read at start when anything removed or changed it:
+// a temporary directory is cleaned by age (systemd-tmpfiles, macOS), and a long-running
+// control plane may run no command for longer than that. Called before each command.
+func (c *pinnedConf) ensure() error {
+	if c == nil {
+		return nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if got, err := regularfile.ReadFile(c.path, config.MaxCephConf, regularfile.Options{}); err == nil &&
+		bytes.Equal(got, c.raw) {
+		return nil
+	}
+
+	dir := filepath.Dir(c.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("keep the homes cluster's ceph.conf: %w", err)
+	}
+
+	tmp, err := os.CreateTemp(dir, ".conf-")
+	if err != nil {
+		return fmt.Errorf("keep the homes cluster's ceph.conf: %w", err)
+	}
+
+	_, werr := tmp.Write(c.raw)
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+
+	if werr == nil {
+		werr = os.Rename(tmp.Name(), c.path)
+	}
+
+	if werr != nil {
+		_ = os.Remove(tmp.Name())
+
+		return fmt.Errorf("keep the homes cluster's ceph.conf: %w", werr)
+	}
+
+	return nil
 }
 
 // Backend is config.HomesCephFS.
@@ -129,6 +197,10 @@ func (h *CephFSHomes) Home(ctx context.Context, ws workspace.Workspace, cmp work
 
 	owner := agentauth.Owner{Org: ws.OrganisationID, User: ws.OwnerID}
 
+	if err := h.conf.ensure(); err != nil {
+		return nodeapi.HomeDelivery{}, err
+	}
+
 	home, err := h.homes.Ensure(ctx, owner, cmp.ID)
 
 	switch {
@@ -152,7 +224,13 @@ func (h *CephFSHomes) Home(ctx context.Context, ws workspace.Workspace, cmp work
 
 // Where is the cluster, by its fsid, and the volume and group a key made now would be
 // given at.
-func (h *CephFSHomes) Where(ctx context.Context) (string, error) { return h.homes.Where(ctx) }
+func (h *CephFSHomes) Where(ctx context.Context) (string, error) {
+	if err := h.conf.ensure(); err != nil {
+		return "", err
+	}
+
+	return h.homes.Where(ctx)
+}
 
 // Given is where the key in home was given, in Where's terms.
 func (h *CephFSHomes) Given(home nodeapi.HomeDelivery) (string, error) {
@@ -163,9 +241,26 @@ func (h *CephFSHomes) Given(home nodeapi.HomeDelivery) (string, error) {
 	return h.homes.WhereOf(home.Ceph.FSID), nil
 }
 
-// Revoke ends compute's key to owner's home at place: nil only on proof the key is gone,
-// at place, which the store must say it is before the revocation and after it.
-func (h *CephFSHomes) Revoke(ctx context.Context, owner nodeapi.HomeOwner, compute, place string) error {
+// Entity is the cephx name the key compute mounts owner's home with is authorized under.
+func (h *CephFSHomes) Entity(owner nodeapi.HomeOwner, compute string) string {
+	return h.homes.Entity(h.homes.Name(agentauth.Owner{Org: owner.Org, User: owner.User}), compute)
+}
+
+// Revoke ends compute's key to owner's home, named entity, at place: nil only on proof the
+// key is gone, at place, which the store must say it is before the revocation and after
+// it, and under the name recorded, which this control plane must still derive for it.
+func (h *CephFSHomes) Revoke(ctx context.Context, owner nodeapi.HomeOwner, compute, place, entity string) error {
+	// THE NAME RECORDED, OR NO ANSWER: the store revokes by the name it derives, and an
+	// absence proved of another name says nothing of the key's.
+	if derived := h.Entity(owner, compute); derived != entity {
+		return fmt.Errorf("the key was authorized as %s, and this control plane names it %s now, so whether it is "+
+			"revoked cannot be told here", entity, derived)
+	}
+
+	if err := h.conf.ensure(); err != nil {
+		return err
+	}
+
 	where, err := h.homes.Where(ctx)
 
 	switch {

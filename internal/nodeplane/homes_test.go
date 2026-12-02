@@ -74,7 +74,8 @@ func TestACephFSKeyIsHandedOnlyToAProcessAtItsWire(t *testing.T) {
 		}
 	}
 
-	deliver := nodeapi.WorkspaceCommand{Compute: "c1", Workspace: "w1", Repository: "acme/web",
+	deliver := nodeapi.WorkspaceCommand{Compute: "c1", Workspace: "w1", Repository: "acme/web", Snapshot: "gold-1",
+		Network: &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}},
 		Deliveries: nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryHome, Home: &nodeapi.HomeDelivery{
 			Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7},
 			Ceph: &nodeapi.CephHomeDelivery{FSID: "3ca15a40-d93c-4e23-8289-ff75d0d39b85",
@@ -86,7 +87,7 @@ func TestACephFSKeyIsHandedOnlyToAProcessAtItsWire(t *testing.T) {
 		answered := make(chan nodeapi.CommandResult, 1)
 
 		go func() {
-			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceDeliver, deliver,
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceLaunch, deliver,
 				WorkspaceDispatch{})
 			if err != nil {
 				res.Error = err.Error()

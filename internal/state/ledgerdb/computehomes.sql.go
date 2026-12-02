@@ -26,9 +26,9 @@ func (q *Queries) CountOwedComputeHomes(ctx context.Context) (int64, error) {
 
 const insertComputeHome = `-- name: InsertComputeHome :exec
 
-INSERT INTO workspace_compute_homes (compute_id, place, workspace_id, backend, owner_org, owner_user, state,
-                                     recorded_at)
-VALUES ($1, $2, $3, $4, $5, $6, 'owed', $7)
+INSERT INTO workspace_compute_homes (compute_id, place, workspace_id, backend, owner_org, owner_user, entity,
+                                     state, recorded_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, 'owed', $8)
 ON CONFLICT (compute_id, place) DO NOTHING
 `
 
@@ -39,6 +39,7 @@ type InsertComputeHomeParams struct {
 	Backend     string
 	OwnerOrg    int64
 	OwnerUser   int64
+	Entity      string
 	RecordedAt  string
 }
 
@@ -56,13 +57,14 @@ func (q *Queries) InsertComputeHome(ctx context.Context, arg InsertComputeHomePa
 		arg.Backend,
 		arg.OwnerOrg,
 		arg.OwnerUser,
+		arg.Entity,
 		arg.RecordedAt,
 	)
 	return err
 }
 
 const listComputeHomes = `-- name: ListComputeHomes :many
-SELECT compute_id, place, workspace_id, backend, owner_org, owner_user, state, recorded_at, revoked_at
+SELECT compute_id, place, workspace_id, backend, owner_org, owner_user, entity, state, recorded_at, revoked_at
   FROM workspace_compute_homes
  WHERE compute_id = $1
  ORDER BY place
@@ -85,6 +87,7 @@ func (q *Queries) ListComputeHomes(ctx context.Context, computeID string) ([]Wor
 			&i.Backend,
 			&i.OwnerOrg,
 			&i.OwnerUser,
+			&i.Entity,
 			&i.State,
 			&i.RecordedAt,
 			&i.RevokedAt,
@@ -103,8 +106,8 @@ func (q *Queries) ListComputeHomes(ctx context.Context, computeID string) ([]Wor
 }
 
 const listOwedClosedComputeHomes = `-- name: ListOwedClosedComputeHomes :many
-SELECT h.compute_id, h.place, h.workspace_id, h.backend, h.owner_org, h.owner_user, h.state, h.recorded_at,
-       h.revoked_at
+SELECT h.compute_id, h.place, h.workspace_id, h.backend, h.owner_org, h.owner_user, h.entity, h.state,
+       h.recorded_at, h.revoked_at
   FROM workspace_compute_homes h
   JOIN workspace_computes c ON c.id = h.compute_id
  WHERE h.state = 'owed' AND c.phase IN ('gone', 'refused')
@@ -130,6 +133,7 @@ func (q *Queries) ListOwedClosedComputeHomes(ctx context.Context) ([]WorkspaceCo
 			&i.Backend,
 			&i.OwnerOrg,
 			&i.OwnerUser,
+			&i.Entity,
 			&i.State,
 			&i.RecordedAt,
 			&i.RevokedAt,

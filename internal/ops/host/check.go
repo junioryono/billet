@@ -379,6 +379,10 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 
 		reportSealingKeys(ctx, env, cfg, a, skipNetworkProbes)
 
+		// THE KEYS OWED THEIR REVOCATION BEFORE EITHER STORE IS ASKED: a store this host cannot
+		// reach is when the count matters most.
+		reportOwedHomeKeys(ctx, env, a)
+
 		// A HOME CONFINED TO ITS OWNER, OR NO WORKSPACE (#1176): the file system's policy,
 		// encryption, access points, mount targets and the client role's mint, each proved.
 		if err := checkEFSHomes(ctx, env, cfg, a, skipNetworkProbes); err != nil {
@@ -397,8 +401,6 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 				return report, err
 			}
 		}
-
-		reportOwedHomeKeys(ctx, env, a)
 
 		// NOT ON THE UPGRADE'S QUIESCENT PROBE, whose stopped-service window pays for
 		// every read, and which decides nothing from this.

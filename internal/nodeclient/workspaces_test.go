@@ -235,6 +235,10 @@ func TestACephFSHomeIsTakenOnlyFromTheWireAtWhichThePlaneProvisionsIt(t *testing
 	older := &workspaceCompute{}
 	res := execute(t.Context(), older, launch, false, nodeapi.VersionPlaneHomes-1)
 
+	if res.Workspace == nil || !res.Workspace.NotAttempted {
+		t.Errorf("a cephfs start refused by its protocol answered %+v, want it said not attempted", res.Workspace)
+	}
+
 	if len(older.asked) != 0 || res.OK || !strings.Contains(res.Error,
 		fmt.Sprintf("provisions from protocol %d", nodeapi.VersionPlaneHomes)) ||
 		!strings.Contains(res.Error, "upgrade the control plane") {

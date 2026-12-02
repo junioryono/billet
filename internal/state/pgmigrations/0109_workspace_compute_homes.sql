@@ -13,6 +13,7 @@ CREATE TABLE workspace_compute_homes (
     backend text NOT NULL CHECK (backend = 'cephfs'),
     owner_org bigint NOT NULL CHECK (owner_org > 0),
     owner_user bigint NOT NULL CHECK (owner_user > 0),
+    entity text NOT NULL CHECK (length(entity) > 0),
     state text NOT NULL CHECK (state IN ('owed', 'revoked')),
     recorded_at text NOT NULL,
     revoked_at text NOT NULL DEFAULT '',

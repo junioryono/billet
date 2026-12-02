@@ -2131,6 +2131,12 @@ func execute(
 			res.Error = fmt.Sprintf("command %q carries a cephfs home, which the control plane provisions from "+
 				"protocol %d, and this registration negotiated %d; upgrade the control plane", cmd.Kind,
 				nodeapi.VersionPlaneHomes, negotiated)
+
+			// NOTHING WAS ASKED OF THE RUNTIME, and said so: a resume refused here keeps its
+			// generation, and a start goes back to placed rather than read as one that ran.
+			if nodeapi.LaunchesWorkspace(cmd.Kind) {
+				res.Workspace = &nodeapi.WorkspaceResult{NotAttempted: true}
+			}
 		case (cmd.Kind == nodeapi.CommandWorkspaceClone || cmd.Workspace.Clone != nil) &&
 			negotiated < nodeapi.VersionWorkspaceClone:
 			// A CLONE, AND WHAT BECAME OF ONE, ONLY ON THE WIRE THAT CARRIES THEM (#1150): a

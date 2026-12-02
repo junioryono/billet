@@ -2686,7 +2686,7 @@
       ],
       "sources": [
         "parity:Ceph bootstrap, device selection, daemon accounts, cluster operations and kernel module loading are shared node-host effects (R7.7)",
-        "E:server.workspaces.homes.cephfs.user (default billet-homes-<fs>-<group>, CheckCephHomes)",
+        "E:server.workspaces.homes.cephfs.user (default billet-homes-<fs>-<group>, CheckCephFSHomes)",
         "E:server.workspaces.homes.cephfs.fs",
         "E:server.workspaces.homes.cephfs.group"
       ]
@@ -2709,8 +2709,8 @@
         "[{\"branch\":\"block\",\"file\":\"tasks/main.yml\",\"task\":{\"name\":\"Converge the ordinary host only after retirement admits it\",\"when\":\"not billet_retirement_bypass | bool\"}},{\"file\":\"tasks/main.yml\",\"task\":{\"ansible.builtin.import_tasks\":\"ceph.yml\",\"name\":\"Configure Ceph\",\"when\":\"billet_ceph_enabled\"}},{\"file\":\"tasks/ceph.yml\",\"task\":{\"ansible.builtin.import_tasks\":\"ceph-homes.yml\",\"name\":\"Provision what workspace owners' credential homes need\",\"when\":\"(billet_enable_server | bool) and ((((billet_effective_config.server | default({}, true)).workspaces | default({}, true)).homes | default({}, true)).cephfs | default(none)) is not none\"}}]"
       ],
       "sources": [
-        "E:server.workspaces.homes.cephfs.keyring_path (default /etc/ceph/ceph.client.<user>.keyring, an absolute path, CheckCephHomes)",
-        "E:server.workspaces.homes.cephfs.user (default billet-homes-<fs>-<group>, CheckCephHomes)",
+        "E:server.workspaces.homes.cephfs.keyring_path (default /etc/ceph/ceph.client.<user>.keyring, an absolute path, CheckCephFSHomes)",
+        "E:server.workspaces.homes.cephfs.user (default billet-homes-<fs>-<group>, CheckCephFSHomes)",
         "parity:keyring content is billet_homes_identity.stdout from the registered ceph auth get client.<billet_homes_user> observation, trimmed and followed by a newline"
       ]
     },
@@ -2763,7 +2763,7 @@
       ],
       "sources": [
         "parity:read-only Ceph/RBD observation; exact command and inventory operands are fingerprinted",
-        "E:server.workspaces.homes.cephfs.user (default billet-homes-<fs>-<group>, CheckCephHomes)"
+        "E:server.workspaces.homes.cephfs.user (default billet-homes-<fs>-<group>, CheckCephFSHomes)"
       ]
     },
     "tasks/ceph-homes.yml / Read whether a converge was creating the homes volume": {
@@ -2806,8 +2806,8 @@
       ],
       "sources": [
         "parity:read-only Ceph/RBD observation; exact command and inventory operands are fingerprinted",
-        "E:server.workspaces.homes.cephfs.user (default billet-homes-<fs>-<group>, CheckCephHomes)",
-        "E:server.workspaces.homes.cephfs.keyring_path (default /etc/ceph/ceph.client.<user>.keyring, an absolute path, CheckCephHomes)",
+        "E:server.workspaces.homes.cephfs.user (default billet-homes-<fs>-<group>, CheckCephFSHomes)",
+        "E:server.workspaces.homes.cephfs.keyring_path (default /etc/ceph/ceph.client.<user>.keyring, an absolute path, CheckCephFSHomes)",
         "E:server.workspaces.homes.cephfs.fs",
         "E:server.workspaces.homes.cephfs.group"
       ]

@@ -466,6 +466,17 @@ func TestANodesWordsAreScrubbedOfACephFSKey(t *testing.T) {
 		got != "the mount refused [redacted] twice: [redacted]" {
 		t.Errorf("a node's words scrubbed to %q", got)
 	}
+
+	// A VALUE ANOTHER DELIVERY CARRIES INSIDE THE KEY, before it: redacted one delivery at a
+	// time, the secret would break the key up and leave its tail in the text.
+	secret := key[4:20]
+	overlapping := append(nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryWorkspaceSecrets,
+		Secrets: &nodeapi.SecretSet{Epoch: 1, Sequence: 1, Entries: []nodeapi.SecretEntry{
+			{Target: "env", Name: "PART", Value: nodeapi.NewSecretBytes([]byte(secret))}}}}}, deliveries...)
+
+	if got := scrubbed("the mount refused "+key, overlapping); got != "the mount refused [redacted]" {
+		t.Errorf("a node's words naming a key that holds a secret scrubbed to %q", got)
+	}
 }
 
 // A HOME IS RENEWED UNDER A REMOVAL ITS OWNER ASKED WITHOUT DISCARD, which may leave the

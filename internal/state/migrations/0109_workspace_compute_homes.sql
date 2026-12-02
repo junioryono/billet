@@ -17,8 +17,9 @@
 -- is could-not-tell, and the row stays owed. An EFS home has no row: its credential
 -- cannot be revoked one session at a time and lapses within its hour.
 --
--- owner_org and owner_user are the owner by GitHub's ids, from which the subvolume and
--- the key's entity are named again (ceph.Homes.Name and Entity). A compute from before
+-- owner_org and owner_user are the owner by GitHub's ids, and entity the cephx name the key
+-- was authorized under (ceph.Homes.Entity), recorded so a revocation proves the absence of
+-- that name and refuses to answer for any other derived since. A compute from before
 -- this migration has no row and is taken as given no key: credential homes were turned
 -- on nowhere before it.
 --
@@ -35,6 +36,7 @@ CREATE TABLE workspace_compute_homes (
     backend TEXT NOT NULL CHECK (backend = 'cephfs'),
     owner_org INTEGER NOT NULL CHECK (owner_org > 0),
     owner_user INTEGER NOT NULL CHECK (owner_user > 0),
+    entity TEXT NOT NULL CHECK (length(entity) > 0),
     state TEXT NOT NULL CHECK (state IN ('owed', 'revoked')),
     recorded_at TEXT NOT NULL,
     revoked_at TEXT NOT NULL DEFAULT '',

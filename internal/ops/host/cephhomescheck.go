@@ -25,9 +25,21 @@ type homesChecker interface {
 // A PREFLIGHT'S CLIENT: it names no deployment (deploymentid.Preflight), because
 // Check provisions nothing and names no home.
 func checkCephHomes(ctx context.Context, env cli.Env, cfg config.CephFSHomesConfig) error {
+	// THE ceph.conf THE CONTROL PLANE READS AT ITS START, by its rule (app.NewCephFSHomes):
+	// conf_path, or /etc/ceph/ceph.conf, never the client's own search path, so what this
+	// check asks is the cluster the controller will.
+	if cfg.ConfPath == "" {
+		cfg.ConfPath = config.DefaultCephConf
+	}
+
 	h, err := ceph.NewHomes(cfg, deploymentid.Preflight)
 	if err != nil {
 		return fmt.Errorf("server.workspaces.homes.cephfs: %w", err)
+	}
+
+	if _, err := regularfile.ReadFile(cfg.ConfPath, config.MaxCephConf, regularfile.Options{}); err != nil {
+		return fmt.Errorf("server.workspaces.homes.cephfs.conf_path: the homes cluster's ceph.conf cannot be read "+
+			"by this account as the control plane reads it at its start: %w", err)
 	}
 
 	// THE KEYRING READABLE BY THIS ACCOUNT, said apart from the cluster's refusal: a

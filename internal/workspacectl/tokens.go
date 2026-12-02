@@ -287,49 +287,52 @@ func tokenDelivery(tok github.RepositoryToken) nodeapi.WorkspaceDelivery {
 // scrubbed is a node's answer to a command that carried deliveries, every token they
 // carried replaced: the node is not to quote one, and a backend's diagnostic that did
 // would otherwise reach a log, an error or the ledger through the controller.
+//
+// EVERY VALUE IS REDACTED IN ONE PASS over the text as it came: a value replaced first
+// would break up another it overlaps, and leave the rest of that one in the text.
 func scrubbed(text string, deliveries nodeapi.WorkspaceDeliveries) string {
+	var values []string
+
 	for _, d := range deliveries {
 		if d.Token != nil {
 			if bearer := d.Token.Reveal(); bearer != "" {
-				text = strings.ReplaceAll(text, bearer, "[redacted]")
+				values = append(values, bearer)
 			}
 		}
 
 		// A SECRET'S VALUE TOO, defence in depth: a node composes its own words, and a value
 		// too short to tell from them is left, since replacing it would garble the text.
 		if d.Secrets != nil {
-			var values []string
-
 			for _, e := range d.Secrets.Entries {
 				if e.Value != nil && e.Value.Len() >= minScrubbed {
 					values = append(values, string(e.Value.Reveal()))
 				}
 			}
-
-			text = redactAll(text, values)
 		}
 
-		// AN EFS HOME'S CREDENTIAL, the same way.
-		if d.Home != nil && d.Home.EFS != nil {
-			var values []string
+		// A HOME'S CREDENTIAL, the same way: an EFS home's session (#1176), and a cephfs
+		// home's key (#1157), which a node that echoed it would put, still working, into the
+		// log and the ledger's refusal.
+		if d.Home != nil {
+			var creds []*nodeapi.Credential
 
-			for _, c := range []*nodeapi.Credential{d.Home.EFS.SecretAccessKey, d.Home.EFS.SessionToken} {
+			if d.Home.EFS != nil {
+				creds = append(creds, d.Home.EFS.SecretAccessKey, d.Home.EFS.SessionToken)
+			}
+
+			if d.Home.Ceph != nil {
+				creds = append(creds, d.Home.Ceph.Key)
+			}
+
+			for _, c := range creds {
 				if c != nil && len(c.Reveal()) >= minScrubbed {
 					values = append(values, c.Reveal())
 				}
 			}
-
-			text = redactAll(text, values)
-		}
-
-		// A CEPHFS HOME'S KEY, the same way (#1157): a node that echoed it would put a key that
-		// still works into the log and the ledger's refusal.
-		if d.Home != nil && d.Home.Ceph != nil && d.Home.Ceph.Key != nil && len(d.Home.Ceph.Key.Reveal()) >= minScrubbed {
-			text = redactAll(text, []string{d.Home.Ceph.Key.Reveal()})
 		}
 	}
 
-	return text
+	return redactAll(text, values)
 }
 
 // redactAll replaces every byte of text any of values covers where it occurs, every
