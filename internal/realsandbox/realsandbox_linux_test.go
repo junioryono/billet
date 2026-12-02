@@ -3,10 +3,13 @@
 package realsandbox
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // A VMM IS THE SANDBOX'S BY A JAIL UNDER ITS CHROOT BASE, never by its uid alone: the
@@ -51,6 +54,23 @@ func TestAProcessIsTheSandboxsOnlyByAJailUnderItsBase(t *testing.T) {
 					t.Error("the stand-in ended on its own, so it may have been another process when judged")
 				}
 			})
+
+			// ONCE IT HAS EXEC'D: until then its command line is this test binary's.
+			cmdline := fmt.Sprintf("/proc/%d/cmdline", cmd.Process.Pid)
+			deadline := time.Now().Add(5 * time.Second)
+
+			for {
+				raw, err := os.ReadFile(cmdline)
+				if err == nil && strings.Contains(string(raw), "sleep 30; :") {
+					break
+				}
+
+				if time.Now().After(deadline) {
+					t.Fatalf("the stand-in did not exec within 5s: %q, %v", raw, err)
+				}
+
+				time.Sleep(10 * time.Millisecond)
+			}
 
 			if got := jailedUnder(cmd.Process.Pid, base); got != c.ours {
 				t.Errorf("jailedUnder = %t, want %t", got, c.ours)
