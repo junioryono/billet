@@ -94,6 +94,13 @@ type clientAuth struct {
 // Certificate is a self-signed client certificate for one connection made at now, under
 // key, authorising it as id; it is never written anywhere.
 func Certificate(key *rsa.PrivateKey, id Identity, now time.Time) ([]byte, error) {
+	return certificate(key, id, now, true)
+}
+
+// certificate is Certificate, naming id's access point only when withAccessPoint: a
+// certificate naming none is never one a tunnel makes, and exists for the live test that
+// shows the file system's policy refuses it.
+func certificate(key *rsa.PrivateKey, id Identity, now time.Time, withAccessPoint bool) ([]byte, error) {
 	if key == nil {
 		return nil, errors.New("efstunnel: no key")
 	}
@@ -154,6 +161,10 @@ func Certificate(key *rsa.PrivateKey, id Identity, now time.Time) ([]byte, error
 			{Id: oidClientAuth, Value: auth},
 			{Id: oidFileSystem, Value: fs},
 		},
+	}
+
+	if !withAccessPoint {
+		template.ExtraExtensions = template.ExtraExtensions[1:]
 	}
 
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, crypto.Signer(key))

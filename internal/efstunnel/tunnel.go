@@ -46,6 +46,9 @@ type Tunnel struct {
 	// reserved says a guest's connection came from a reserved port; a test, unable to bind
 	// one unprivileged, replaces it.
 	reserved func(net.Addr) bool
+	// noAccessPoint makes every certificate name no access point: the live test's, to show
+	// the file system refuses one. A tunnel never sets it.
+	noAccessPoint bool
 
 	mu     sync.Mutex
 	id     Identity
@@ -289,7 +292,7 @@ func (t *Tunnel) Dial(ctx context.Context) (*tls.Conn, error) {
 	id := t.id
 	t.mu.Unlock()
 
-	der, err := Certificate(t.key, id, t.now())
+	der, err := certificate(t.key, id, t.now(), !t.noAccessPoint)
 	if err != nil {
 		return nil, err
 	}
