@@ -58,7 +58,8 @@ func conversationController(t *testing.T, access *renamedAccess) (*workspacectl.
 	clock := &tokenClock{t: time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)}
 
 	ctl, a, wire, _, _ := controllerOnLedger(t, &config.WorkspacesConfig{GoldenImages: []string{"img"},
-		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}},
+		Homes:   &config.HomesConfig{Backend: config.HomesEFS}},
 		workspacectl.WithClock(clock.now), workspacectl.WithHomes(&fakeHomes{clock: clock}),
 		workspacectl.WithWriteAccess(access))
 
@@ -135,7 +136,7 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 			got.AgentConversation, got.AgentResume, got.Name, first.Conversation)
 	}
 
-	if row := workspaceRow(t, a, first.ID); !row.ConversationHome {
+	if row := workspaceRow(t, a, first.ID); row.ConversationHome != config.HomesEFS {
 		t.Fatal("a start that carried its owner's home did not record its conversation kept there")
 	}
 
@@ -179,7 +180,7 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 		"never recorded, named whole": {edit: func(r *workspacectl.CreateRequest) {
 			r.Resume, r.Repository, r.Ref = "0f8a3a3e-5c1d-4b7e-9a51-2e6b0c4d9f10", "acme/web", "main"
 		}, is: workspacectl.ErrConversationUnknown},
-		"not a conversation": {edit: func(r *workspacectl.CreateRequest) { r.Resume = strings.ToUpper(conversation) },
+		"not a conversation": {edit: func(r *workspacectl.CreateRequest) { r.Resume = "0F8A3A3E-5C1D-4B7E-9A51-2E6B0C4D9F10" },
 			says: "UUID in lower case"},
 	} {
 		_, err := resume("refused", tc.edit)
@@ -260,7 +261,7 @@ func TestAConversationNeverKeptInAHomeIsNotResumed(t *testing.T) {
 
 	passes(t, ctl, 2)
 
-	if row := workspaceRow(t, a, first.ID); row.ConversationHome {
+	if row := workspaceRow(t, a, first.ID); row.ConversationHome != "" {
 		t.Fatal("a start that carried no home recorded its conversation kept in one")
 	}
 
@@ -270,6 +271,32 @@ func TestAConversationNeverKeptInAHomeIsNotResumed(t *testing.T) {
 		GoldenID: golden, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"}); !errors.Is(err,
 		workspacectl.ErrConversationNotKept) {
 		t.Fatalf("a resume of a conversation never kept in a home answered %v", err)
+	}
+}
+
+// ANOTHER BACKEND'S HOME IS ANOTHER HOME (#1037): a conversation kept in a CephFS home is
+// refused a resume once the deployment's homes are EFS, saying where it was kept.
+func TestAConversationKeptInAnotherBackendsHomeIsNotResumed(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, _ := conversationController(t, &renamedAccess{})
+	ctx := t.Context()
+
+	first := createdWorkspace(t, ctl, a, "cephfs-kept")
+	if err := a.SetConversationHome(ctx, first.ID, config.HomesCephFS); err != nil {
+		t.Fatal(err)
+	}
+
+	removeWorkspace(t, ctl, a, first.ID)
+
+	if got := workspaceRow(t, a, first.ID); got.ConversationHome != config.HomesCephFS {
+		t.Fatalf("the workspace's conversation home moved to %q; a proof is never moved", got.ConversationHome)
+	}
+
+	_, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "resumed", By: "octocat",
+		GoldenID: first.GoldenID, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"})
+	if !errors.Is(err, workspacectl.ErrConversationNotKept) || !strings.Contains(err.Error(), "kept in a cephfs home") {
+		t.Fatalf("a resume of a conversation kept in another backend's home answered %v", err)
 	}
 }
 

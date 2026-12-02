@@ -440,7 +440,7 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 			verb = "resume"
 		}
 
-		kept := "on this workspace's own disk, which its removal destroys"
+		kept := "not proved in your home, so it may be on this workspace's own disk, which its removal destroys"
 		if ws.ConversationInHome {
 			kept = "in your home; billet ws new --resume takes this id once this workspace is removed"
 		}

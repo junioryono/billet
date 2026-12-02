@@ -2388,7 +2388,7 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 		Ref:            r.Ref, Clone: workspace.CloneState(r.CloneState),
 		CloneRefusal: workspace.CloneRefusal(r.CloneRefusal),
 		Conversation: r.Conversation, ConversationResumed: r.ConversationResumed == 1,
-		CheckoutBranch: r.CheckoutBranch, ConversationHome: r.ConversationHome == 1,
+		CheckoutBranch: r.CheckoutBranch, ConversationHome: r.ConversationHome,
 	}
 }
 
@@ -2410,40 +2410,56 @@ func conversationFreeTx(ctx context.Context, q state.ReadOps, owner int64, conve
 	return nil
 }
 
-// WorkspacesOfConversation is owner's workspaces that were started on conversation,
-// newest first (#1037); another person's are never among them.
-func (a *Allocator) WorkspacesOfConversation(ctx context.Context, owner int64, conversation string) (
-	[]workspace.Workspace, error,
+// ConversationHolders is the newest of owner's workspaces that were started on
+// conversation, and the newest that proved it kept the conversation in their home, each
+// nil when there is none (#1037); another person's are never among them.
+func (a *Allocator) ConversationHolders(ctx context.Context, owner int64, conversation string) (
+	*workspace.Workspace, *workspace.Workspace, error,
 ) {
 	if owner <= 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	var out []workspace.Workspace
+	var newest, kept *workspace.Workspace
 
 	err := a.db.View(ctx, func(tx querier) error {
-		rows, err := state.ReadQueries(tx).ListWorkspacesOfConversation(ctx, ledgerdb.ListWorkspacesOfConversationParams{
-			OwnerID: owner, Conversation: conversation,
-		})
-		if err != nil {
-			return fmt.Errorf("alloc: read the workspaces of conversation %s: %w", conversation, err)
-		}
+		q := state.ReadQueries(tx)
 
-		for i := range rows {
-			out = append(out, workspaceFrom(rows[i]))
+		for _, read := range []struct {
+			keptOnly int64
+			into     **workspace.Workspace
+		}{{0, &newest}, {1, &kept}} {
+			rows, err := q.ListWorkspacesOfConversation(ctx, ledgerdb.ListWorkspacesOfConversationParams{
+				OwnerID: owner, Conversation: conversation, KeptOnly: read.keptOnly,
+			})
+			if err != nil {
+				return fmt.Errorf("alloc: read the workspaces of conversation %s: %w", conversation, err)
+			}
+
+			if len(rows) > 0 {
+				ws := workspaceFrom(rows[0])
+				*read.into = &ws
+			}
 		}
 
 		return nil
 	})
 
-	return out, err
+	return newest, kept, err
 }
 
-// SetConversationHome records that a start of a workspace its node accepted carried its
-// owner's home (#1037): its agent kept its conversation there. Set once; it moves no epoch.
-func (a *Allocator) SetConversationHome(ctx context.Context, id string) error {
+// SetConversationHome records that a launch or fork of a workspace its node accepted
+// carried its owner's home of backend beside its conversation (#1037): its agent kept the
+// conversation there. Set once, never moved; it moves no epoch.
+func (a *Allocator) SetConversationHome(ctx context.Context, id, backend string) error {
+	if backend == "" {
+		return fmt.Errorf("alloc: workspace %s's conversation home names no backend", id)
+	}
+
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := state.WriteQueries(tx).SetWorkspaceConversationHome(ctx, id); err != nil {
+		if _, err := state.WriteQueries(tx).SetWorkspaceConversationHome(ctx, ledgerdb.SetWorkspaceConversationHomeParams{
+			ID: id, ConversationHome: backend,
+		}); err != nil {
 			return fmt.Errorf("alloc: record workspace %s's conversation in its owner's home: %w", id, err)
 		}
 

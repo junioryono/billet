@@ -44,7 +44,13 @@ type fakeWorkspaces struct {
 	hang   bool
 }
 
-func (f *fakeWorkspaces) SetCheckoutBranch(_ context.Context, id, branch string) error {
+func (f *fakeWorkspaces) SetCheckoutBranch(ctx context.Context, id, branch string) error {
+	// A STORE THAT HEEDS ITS CONTEXT, as the ledger does: a record asked on an ended one is
+	// no record.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.branches = append(f.branches, id+" "+branch)

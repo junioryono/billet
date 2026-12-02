@@ -119,9 +119,10 @@ UPDATE workspaces SET checkout_branch = @checkout_branch
  WHERE id = @id AND checkout_branch <> @checkout_branch;
 
 -- name: SetWorkspaceConversationHome :execrows
--- A start of the workspace its node accepted carried its owner's home (#1037), so its
--- agent kept its conversation there. Set once, never cleared, and it moves no epoch.
-UPDATE workspaces SET conversation_home = 1 WHERE id = @id AND conversation_home = 0;
+-- A launch or fork of the workspace its node accepted carried its owner's home of a
+-- backend beside its conversation (#1037), so its agent kept the conversation there. Set
+-- once, never cleared or moved, and it moves no epoch.
+UPDATE workspaces SET conversation_home = @conversation_home WHERE id = @id AND conversation_home = '';
 
 -- name: ListOpenWorkspacesOfConversation :many
 -- One person's open workspaces on a conversation, by the partial index migration 107
@@ -131,10 +132,10 @@ SELECT id, name, state FROM workspaces
    AND state NOT IN ('destroyed', 'failed');
 
 -- name: ListWorkspacesOfConversation :many
--- One person's workspaces that were started on a conversation, by GitHub's id for them,
--- newest first (#1037): which of their workspaces holds it, and what the newest said of
--- its repository and branch. Nobody's id is 0, so a row from before the ids were
--- recorded is nobody's.
+-- The newest of one person's workspaces that were started on a conversation, by GitHub's
+-- id for them (#1037), or, with kept_only, the newest that proved it kept the
+-- conversation in their home: whatever number of workspaces came before or after it.
+-- Nobody's id is 0, so a row from before the ids were recorded is nobody's.
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
@@ -143,8 +144,9 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        conversation, conversation_resumed, checkout_branch, conversation_home
   FROM workspaces
  WHERE owner_id = @owner_id AND owner_id > 0 AND conversation = @conversation AND conversation <> ''
+   AND (CAST(@kept_only AS BIGINT) = 0 OR conversation_home <> '')
  ORDER BY created_at DESC, id
- LIMIT 64;
+ LIMIT 1;
 
 -- name: RequestWorkspace :execrows
 -- Record an explicit request that names a workspace. Only an open workspace with no

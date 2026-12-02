@@ -457,16 +457,15 @@ func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Re
 // recorded as no branch claimed, but for a discard lifting a guarded removal, whose own
 // read of the checkout, moments before, recorded what the guest said then.
 func (o *WorkspaceOps) claimBranch(ctx context.Context, ws *workspace.Workspace) {
-	// ONE BOUND FOR THE READ AND ITS RECORD.
-	ctx, cancel := context.WithTimeout(ctx, branchReadBound)
-	defer cancel()
-
 	var c Checkout
 
 	err := errCheckoutNotRunning
 
 	if ws.State == workspace.StateRunning {
-		c, err = o.ws.Checkout(ctx, *ws)
+		readCtx, cancel := context.WithTimeout(ctx, branchReadBound)
+		c, err = o.ws.Checkout(readCtx, *ws)
+
+		cancel()
 	}
 
 	if err != nil {
@@ -477,8 +476,13 @@ func (o *WorkspaceOps) claimBranch(ctx context.Context, ws *workspace.Workspace)
 		c.Branch = ""
 	}
 
+	// ITS RECORD HAS A BOUND OF ITS OWN, so a read that spent the whole of its bound still
+	// replaces an earlier claim with none.
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), branchReadBound)
+	defer cancel()
+
 	//nolint:errcheck // the branch is an observation for a later create, and a record that fails decides nothing about this removal.
-	o.ws.SetCheckoutBranch(ctx, ws.ID, c.Branch)
+	o.ws.SetCheckoutBranch(recordCtx, ws.ID, c.Branch)
 }
 
 // errCheckoutNotRunning is a discard's branch read of a workspace that is not running:
@@ -550,7 +554,7 @@ func workspaceResponse(ws *workspace.Workspace) WorkspaceResponse {
 		Ref: ws.Ref, Clone: string(ws.Clone),
 		CloneRefusal: ws.CloneRefusal.Describe(ws.Repository, ws.Ref, ws.GoldenID),
 		Conversation: ws.Conversation, ConversationResumed: ws.ConversationResumed,
-		ConversationInHome: ws.ConversationHome, CheckoutBranch: ws.CheckoutBranch,
+		ConversationInHome: ws.ConversationHome != "", CheckoutBranch: ws.CheckoutBranch,
 		CreatedAt: stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}
 }
 

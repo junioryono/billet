@@ -71,8 +71,9 @@ func TestAConversationIsHeldByOneOpenWorkspaceOfItsOwner(t *testing.T) {
 	}
 
 	// ANOTHER PERSON'S HOLD IS NOTHING TO THEM, and nothing of theirs is told.
-	if held, err := a.WorkspacesOfConversation(ctx, 1002, holder.Conversation); err != nil || len(held) != 0 {
-		t.Fatalf("another person's lookup of the conversation found %d workspaces, %v", len(held), err)
+	if latest, kept, err := a.ConversationHolders(ctx, 1002, holder.Conversation); err != nil || latest != nil ||
+		kept != nil {
+		t.Fatalf("another person's lookup of the conversation found %v and %v, %v", latest, kept, err)
 	}
 
 	if _, err := resume("theirs", 1002); err != nil {
@@ -102,10 +103,19 @@ func TestAConversationIsHeldByOneOpenWorkspaceOfItsOwner(t *testing.T) {
 		t.Fatalf("a resume of a conversation whose workspace failed: %v", err)
 	}
 
-	// THE NEWEST FIRST, the owner's alone.
-	held, err := a.WorkspacesOfConversation(ctx, 583231, holder.Conversation)
-	if err != nil || len(held) != 3 || held[0].Name != "after-failed" {
-		t.Fatalf("octocat's workspaces of the conversation: %d, %v (newest %v)", len(held), err, names(held))
+	// THE NEWEST, the owner's alone, and the newest that kept it in a home: none did here.
+	latest, kept, err := a.ConversationHolders(ctx, 583231, holder.Conversation)
+	if err != nil || latest == nil || latest.Name != "after-failed" || kept != nil {
+		t.Fatalf("octocat's holders of the conversation: %v, kept %v, %v", latest, kept, err)
+	}
+
+	if err := a.SetConversationHome(ctx, holder.ID, "efs"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, kept, err := a.ConversationHolders(ctx, 583231, holder.Conversation); err != nil || kept == nil ||
+		kept.ID != holder.ID || kept.ConversationHome != "efs" {
+		t.Fatalf("the holder that kept it in a home is %v, %v; want %s on efs", kept, err, holder.ID)
 	}
 }
 
@@ -120,13 +130,19 @@ func TestTheLedgerRefusesTwoOpenWorkspacesOnOneConversation(t *testing.T) {
 	first, _ := createWorkspace(t, a, g, "first")
 	second, _ := createWorkspace(t, a, g, "second")
 
-	if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE workspaces SET conversation = $1 WHERE id = $2`, first.Conversation,
-			second.ID)
+	// EVERY OPEN STATE IS IN THE INDEX, written behind the allocator's own check.
+	for _, s := range []workspace.State{workspace.StateCreating, workspace.StateRunning, workspace.StateSuspending,
+		workspace.StateSuspended, workspace.StateResuming, workspace.StateDestroying, workspace.StateNeedsRecovery} {
+		setState(t, a, first.ID, s)
 
-		return err
-	}); err == nil {
-		t.Fatal("the ledger took a second open workspace of one owner on one conversation")
+		if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE workspaces SET conversation = $1 WHERE id = $2`, first.Conversation,
+				second.ID)
+
+			return err
+		}); err == nil {
+			t.Fatalf("the ledger took a second open workspace of one owner on one conversation, the first %s", s)
+		}
 	}
 
 	setState(t, a, first.ID, workspace.StateDestroyed)
@@ -175,13 +191,4 @@ func setState(t *testing.T, a *Allocator, id string, s workspace.State) {
 	}); err != nil {
 		t.Fatalf("set %s %s: %v", id, s, err)
 	}
-}
-
-func names(wss []workspace.Workspace) []string {
-	out := make([]string, 0, len(wss))
-	for i := range wss {
-		out = append(out, wss[i].Name)
-	}
-
-	return out
 }

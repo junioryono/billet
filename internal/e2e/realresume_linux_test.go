@@ -5,6 +5,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"os"
 	"os/exec"
 	"strings"
@@ -56,16 +57,22 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 	octocat := agentauth.Owner{Org: 9919, User: homeOwnerIDs["octocat"]}
 
+	// signOut revokes the agent's sign-in, bounded and reading nothing.
+	const signOut = "sudo -u runner env CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude " +
+		"timeout 60 /usr/local/bin/claude auth logout </dev/null"
+
+	// marker is what the owner asks A's agent to remember, which only B's resumed
+	// conversation can recall.
+	marker := "billet-" + rand.Text()[:10]
+
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)
 		defer cancel()
 
-		// THE LOGIN MADE FOR THE RUN IS REVOKED BEFORE ANYTHING IS TORN DOWN, from the newest
-		// guest still running, whatever failed above.
-		if !signedOut && lastShell != nil {
-			out, status := lastShell.run(t, "sudo -u runner env CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude "+
-				"timeout 60 /usr/local/bin/claude auth logout </dev/null")
-			t.Logf("cleanup: the agent's sign-out answered %s: %s", status, out)
+		// A LOGIN NOT REVOKED IS SAID, whatever else failed: the sign-out ran in a cleanup of
+		// its own, while the newest guest's terminal was still open.
+		if !signedOut {
+			t.Errorf("cleanup: the run's sign-in may still be live; revoke its session at claude.ai")
 		}
 
 		settled := map[string]bool{}
@@ -206,6 +213,19 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		sh := openHomeShell(t, s.provider, provider.InstanceName(workspaceIn(t, s, ws.ID).CurrentCompute))
 		lastShell = sh
 
+		// THE LOGIN MADE FOR THE RUN IS REVOKED BEFORE THIS TERMINAL CLOSES, from the newest
+		// guest, whatever failed: registered after the terminal's own close, so it runs first,
+		// and alone, so a failure here stops no teardown.
+		t.Cleanup(func() {
+			if signedOut || lastShell != sh {
+				return
+			}
+
+			out, status := sh.run(t, signOut)
+			signedOut = status == "0"
+			t.Logf("cleanup: the agent's sign-out answered %s: %s", status, out)
+		})
+
 		// THE AGENT'S UNIT REPORTS ACTIVE ONCE ITS SESSION HAS STAYED UP, about 10 s.
 		waitUntilWithin(t, 2*time.Minute, "workspace "+ws.Name+"'s agent to run", func() bool {
 			out, _ := sh.run(t, "systemctl is-active billet-guest-coding-agent.service")
@@ -241,8 +261,8 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	}
 
 	t.Logf("A's agent: %s", agentArgv(shA))
-	t.Logf("SIGN IN with /login, take one turn, and say something to recall; then detach (ctrl-b d). "+
-		"Conversation %s, at most %s", conversation, hold)
+	t.Logf("SIGN IN with /login, then tell the agent: \"Remember the word %s.\" and wait for its answer; then "+
+		"detach (ctrl-b d). Conversation %s, at most %s", marker, conversation, hold)
 	holdForLogin(t, s.provider, provider.InstanceName(workspaceIn(t, s, a.ID).CurrentCompute))
 
 	// THE TRANSCRIPT, WHERE THE AGENT KEEPS IT: under the home's claude/projects/, in a
@@ -282,11 +302,28 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 	t.Logf("B's agent: %s", argv)
 
-	if again, _ := shB.run(t, "find /var/lib/billet/home/claude/projects -name '"+conversation+".jsonl' "+
-		"-printf '%h %s\\n'"); again == "" {
-		t.Fatalf("B's guest finds no transcript of %s in the shared home", conversation)
+	again, status := shB.run(t, "find /var/lib/billet/home/claude/projects -name '"+conversation+".jsonl' "+
+		"-printf '%h %s\\n'")
+	if status != "0" || again == "" {
+		t.Fatalf("B's guest finds no transcript of %s in the shared home (%s): %q", conversation, status, again)
+	}
+
+	t.Logf("MEASURED: B's guest finds the transcript at %s", again)
+
+	// claudeIn runs the agent once in B's checkout, as the runner, bounded, keeping its own
+	// exit status through the truncation of what it printed.
+	claudeIn := func(args, prompt string) (string, string) {
+		return shB.run(t, "set -o pipefail; cd "+mustCheckoutDir(t, "acme/test")+" && sudo -u runner env "+
+			"CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude timeout 120 /usr/local/bin/claude -p "+args+" '"+prompt+
+			"' </dev/null 2>&1 | tail -c 400")
+	}
+
+	// THE CONVERSATION CONTINUES IN B: it recalls what only A was told.
+	if out, status := claudeIn("--resume "+conversation, "Reply with only the word I asked you to remember."); status != "0" ||
+		!strings.Contains(out, marker) {
+		t.Errorf("the resumed conversation in B did not recall %s (%s): %s", marker, status, out)
 	} else {
-		t.Logf("MEASURED: B's guest finds the transcript at %s", again)
+		t.Logf("MEASURED: B recalled A's word: %s", out)
 	}
 
 	// WHAT THE AGENT DOES WITH AN ID IT HOLDS, AN ID IT DOES NOT, AND A SECOND AGENT ON ONE
@@ -296,9 +333,7 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		{"--resume of an id the home does not hold", "--resume 00000000-0000-4000-8000-000000000000"},
 		{"a second agent resuming the conversation B's agent is on", "--resume " + conversation},
 	} {
-		out, status := shB.run(t, "cd "+mustCheckoutDir(t, "acme/test")+" && sudo -u runner env "+
-			"CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude timeout 120 /usr/local/bin/claude -p "+probe.args+
-			" 'Reply with the single word ok.' </dev/null 2>&1 | tail -c 400")
+		out, status := claudeIn(probe.args, "Reply with the single word ok.")
 		t.Logf("MEASURED: %s: status %s: %s", probe.name, status, out)
 	}
 
@@ -306,8 +341,7 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	holdForLogin(t, s.provider, provider.InstanceName(workspaceIn(t, s, b.ID).CurrentCompute))
 
 	// SIGNED OUT, so the login the run made is revoked with its token.
-	out, status := shB.run(t, "sudo -u runner env CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude "+
-		"timeout 60 /usr/local/bin/claude auth logout </dev/null")
+	out, status := shB.run(t, signOut)
 	t.Logf("the agent's sign-out answered %s: %s", status, out)
 
 	signedOut = status == "0"

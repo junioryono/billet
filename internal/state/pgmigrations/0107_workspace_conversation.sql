@@ -15,7 +15,7 @@ ALTER TABLE workspaces ADD COLUMN checkout_branch text NOT NULL DEFAULT '';
 -- +billet:end
 
 -- +billet:statement
-ALTER TABLE workspaces ADD COLUMN conversation_home bigint NOT NULL DEFAULT 0 CHECK (conversation_home IN (0,1));
+ALTER TABLE workspaces ADD COLUMN conversation_home text NOT NULL DEFAULT '';
 -- +billet:end
 
 -- +billet:statement

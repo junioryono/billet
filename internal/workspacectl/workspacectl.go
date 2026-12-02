@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"slices"
 	"strings"
 	"time"
 
@@ -296,10 +295,20 @@ type CreateRequest struct {
 // from before it recorded them, which nothing could tell.
 var ErrConversationUnknown = errors.New("workspacectl: none of your workspaces held that conversation")
 
-// ErrConversationNotKept is a create that resumes a conversation its workspace never
-// proved it kept in its owner's home: on the workspace's own disk, it ended with it.
-var ErrConversationNotKept = errors.New("workspacectl: this conversation was on its workspace's own disk and " +
-	"ended with it")
+// ErrConversationNotKept is a create that resumes a conversation no workspace of its
+// owner's proved it kept in their home, or kept in a home of a backend the deployment
+// gives no more: one kept on a workspace's own disk ended with it.
+var ErrConversationNotKept = errors.New("workspacectl: this conversation was never proved kept in your home, " +
+	"so it may have been on its workspace's own disk, which ended with it")
+
+// homesGiven says what homes a deployment gives its workspaces, in words.
+func homesGiven(h *config.HomesConfig) string {
+	if h == nil {
+		return "none"
+	}
+
+	return h.Backend + " homes"
+}
 
 // resumeWire is the oldest node wire a create resuming a conversation may be placed on,
 // where its agent is told to resume it; nothing beyond the usual for any other create.
@@ -330,31 +339,35 @@ func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
 			"names nobody by GitHub's id", alloc.ErrWorkspaceRefused)
 	}
 
-	held, err := c.alloc.WorkspacesOfConversation(ctx, req.OwnerID, req.Resume)
+	latest, kept, err := c.alloc.ConversationHolders(ctx, req.OwnerID, req.Resume)
 	if err != nil {
 		return err
 	}
 
-	if len(held) == 0 {
+	if latest == nil {
 		return fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrConversationUnknown)
 	}
 
 	// THE NEWEST HOLDER MAY STILL RUN AN AGENT ON IT: refused before GitHub is asked.
-	if held[0].HoldsConversation() {
+	if latest.HoldsConversation() {
 		return fmt.Errorf("%w: %w: workspace %s (%s) is %s; remove it first", alloc.ErrWorkspaceRefused,
-			alloc.ErrConversationHeld, held[0].Name, held[0].ID, held[0].State)
+			alloc.ErrConversationHeld, latest.Name, latest.ID, latest.State)
 	}
 
 	// THE NEWEST THAT PROVED IT KEPT THE CONVERSATION IN THE HOME decides: one that never
 	// did (a resume ended before its start, or a workspace with no home, whose turns were
 	// on its own disk and ended with it) leaves the home's conversation as the one before
-	// it kept it, which is what an agent resumes.
-	kept := slices.IndexFunc(held, func(ws workspace.Workspace) bool { return ws.ConversationHome })
-	if kept < 0 {
-		return fmt.Errorf("%w: %w (workspace %s)", alloc.ErrWorkspaceRefused, ErrConversationNotKept, held[0].Name)
+	// it kept it, which is what an agent resumes. And only while the deployment's homes
+	// are that backend still: another backend's home is another home.
+	switch {
+	case kept == nil:
+		return fmt.Errorf("%w: %w (workspace %s)", alloc.ErrWorkspaceRefused, ErrConversationNotKept, latest.Name)
+	case c.cfg.Homes == nil || c.cfg.Homes.Backend != kept.ConversationHome:
+		return fmt.Errorf("%w: %w: it was kept in a %s home, and this deployment gives workspaces %s",
+			alloc.ErrWorkspaceRefused, ErrConversationNotKept, kept.ConversationHome, homesGiven(c.cfg.Homes))
 	}
 
-	newest := held[kept]
+	newest := kept
 
 	req.resumedRepository, req.resumedOrganisation = newest.RepositoryID, newest.OrganisationID
 

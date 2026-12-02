@@ -302,10 +302,11 @@ type Workspace struct {
 	// removal: THE GUEST'S CLAIM, held to the ref grammar, empty for none claimed. It is
 	// only ever the default ref of a create that resumes Conversation.
 	CheckoutBranch string
-	// ConversationHome says a start of it that its node accepted carried its owner's home,
-	// so its agent kept its conversation there, not on its own disk (#1037): the proof a
-	// later create may resume Conversation once it is removed.
-	ConversationHome bool
+	// ConversationHome is the backend of its owner's home (config.HomesCephFS or
+	// config.HomesEFS) that a launch or fork of it, accepted by its node, carried beside
+	// Conversation, so its agent kept the conversation there, not on its own disk (#1037):
+	// the proof a later create may resume it once it is removed. Empty is never proved.
+	ConversationHome string
 }
 
 // HoldsConversation reports whether the workspace may still have an agent on its

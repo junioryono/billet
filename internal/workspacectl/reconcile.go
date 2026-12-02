@@ -887,13 +887,15 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	c.startedWithToken(ctx, ws, cmp, deliveries, res)
 	c.startedWithHome(cmp, deliveries, homeMade, target.Incarnation)
 
-	// ITS CONVERSATION IS IN ITS OWNER'S HOME (#1037): the start the node accepted carried
-	// the home, which the node attaches before it starts anything or refuses the start.
-	// Recorded though the pass ends; one not recorded leaves the conversation unresumable,
-	// the safe side.
-	if deliveries.Has(nodeapi.DeliveryHome) && !ws.ConversationHome {
+	// ITS CONVERSATION IS IN ITS OWNER'S HOME (#1037): a launch or fork the node accepted
+	// carried the home beside the conversation, and the node attaches the home before it
+	// starts anything or refuses the start. A suspended workspace's resume proves nothing
+	// of where its agent began. Recorded though the pass ends; one not recorded leaves the
+	// conversation unresumable, the safe side, and said as never proved.
+	if backend := homeBackend(deliveries); backend != "" && ws.ConversationHome == "" &&
+		body.AgentConversation != "" && kind != nodeapi.CommandWorkspaceResume {
 		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
-		err := c.alloc.SetConversationHome(recordCtx, ws.ID)
+		err := c.alloc.SetConversationHome(recordCtx, ws.ID, backend)
 
 		cancel()
 
@@ -922,6 +924,17 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	return c.alloc.FinishStart(ctx, ws.ID, current.Epoch, cmp.ID)
+}
+
+// homeBackend is the backend of the home deliveries carry, empty for none.
+func homeBackend(deliveries nodeapi.WorkspaceDeliveries) string {
+	for _, d := range deliveries {
+		if d.Kind == nodeapi.DeliveryHome && d.Home != nil {
+			return d.Home.Backend
+		}
+	}
+
+	return ""
 }
 
 // resumeOnlyWhereTold holds back a create that resumes a conversation from a process that

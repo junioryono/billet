@@ -1134,7 +1134,7 @@
             "type": "string"
           },
           "conversation_in_home": {
-            "description": "ConversationInHome says a start of it carried its owner's home, so its agent kept the conversation there and a create may resume it once it is removed; false, the conversation is on its own disk and ends with it.",
+            "description": "ConversationInHome says a launch or fork of it carried its owner's home beside its conversation, so its agent kept the conversation there and a create may resume it once it is removed; false, that was never proved, and a conversation on its own disk ends with it.",
             "type": "boolean"
           },
           "conversation_resumed": {

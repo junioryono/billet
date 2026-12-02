@@ -1068,21 +1068,23 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        conversation, conversation_resumed, checkout_branch, conversation_home
   FROM workspaces
  WHERE owner_id = $1 AND owner_id > 0 AND conversation = $2 AND conversation <> ''
+   AND (CAST($3 AS BIGINT) = 0 OR conversation_home <> '')
  ORDER BY created_at DESC, id
- LIMIT 64
+ LIMIT 1
 `
 
 type ListWorkspacesOfConversationParams struct {
 	OwnerID      int64
 	Conversation string
+	KeptOnly     int64
 }
 
-// One person's workspaces that were started on a conversation, by GitHub's id for them,
-// newest first (#1037): which of their workspaces holds it, and what the newest said of
-// its repository and branch. Nobody's id is 0, so a row from before the ids were
-// recorded is nobody's.
+// The newest of one person's workspaces that were started on a conversation, by GitHub's
+// id for them (#1037), or, with kept_only, the newest that proved it kept the
+// conversation in their home: whatever number of workspaces came before or after it.
+// Nobody's id is 0, so a row from before the ids were recorded is nobody's.
 func (q *Queries) ListWorkspacesOfConversation(ctx context.Context, arg ListWorkspacesOfConversationParams) ([]Workspace, error) {
-	rows, err := q.db.QueryContext(ctx, listWorkspacesOfConversation, arg.OwnerID, arg.Conversation)
+	rows, err := q.db.QueryContext(ctx, listWorkspacesOfConversation, arg.OwnerID, arg.Conversation, arg.KeptOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -1664,13 +1666,19 @@ func (q *Queries) SetWorkspaceComputePhase(ctx context.Context, arg SetWorkspace
 }
 
 const setWorkspaceConversationHome = `-- name: SetWorkspaceConversationHome :execrows
-UPDATE workspaces SET conversation_home = 1 WHERE id = $1 AND conversation_home = 0
+UPDATE workspaces SET conversation_home = $1 WHERE id = $2 AND conversation_home = ''
 `
 
-// A start of the workspace its node accepted carried its owner's home (#1037), so its
-// agent kept its conversation there. Set once, never cleared, and it moves no epoch.
-func (q *Queries) SetWorkspaceConversationHome(ctx context.Context, id string) (int64, error) {
-	result, err := q.db.ExecContext(ctx, setWorkspaceConversationHome, id)
+type SetWorkspaceConversationHomeParams struct {
+	ConversationHome string
+	ID               string
+}
+
+// A launch or fork of the workspace its node accepted carried its owner's home of a
+// backend beside its conversation (#1037), so its agent kept the conversation there. Set
+// once, never cleared or moved, and it moves no epoch.
+func (q *Queries) SetWorkspaceConversationHome(ctx context.Context, arg SetWorkspaceConversationHomeParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setWorkspaceConversationHome, arg.ConversationHome, arg.ID)
 	if err != nil {
 		return 0, err
 	}

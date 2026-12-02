@@ -80,9 +80,10 @@ type WorkspaceResponse struct {
 	// in its owner's home, which billet never reads. Empty for a workspace from before.
 	Conversation        string `json:"conversation"`
 	ConversationResumed bool   `json:"conversation_resumed"`
-	// ConversationInHome says a start of it carried its owner's home, so its agent kept the
-	// conversation there and a create may resume it once it is removed; false, the
-	// conversation is on its own disk and ends with it.
+	// ConversationInHome says a launch or fork of it carried its owner's home beside its
+	// conversation, so its agent kept the conversation there and a create may resume it
+	// once it is removed; false, that was never proved, and a conversation on its own
+	// disk ends with it.
 	ConversationInHome bool `json:"conversation_in_home"`
 	// CheckoutBranch is the branch its guest said its checkout was on when its removal
 	// read it: THE GUEST'S CLAIM, and what `resume` of its conversation is cloned at unless
