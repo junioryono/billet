@@ -509,6 +509,12 @@ type resources struct {
 	// once delivered and before the guest is told its checkout: a clone asked but never
 	// tokened was never read, so a launch carrying no token withdraws it (#1150).
 	CloneTokened bool `json:"clone_tokened,omitempty"`
+	// ForkView is a fork's clone of its source's view (#1150), recorded before it is made,
+	// so a teardown lets go of it; ForkViewDevice is the device the VMM answered a PATCH to
+	// open in the view's slot, recorded only once it did, and cleared once the slot is given
+	// back its placeholder.
+	ForkView       string `json:"fork_view,omitempty"`
+	ForkViewDevice string `json:"fork_view_device,omitempty"`
 	// Released is a restore's guest released from the hold its golden was captured
 	// at, recorded once the release was answered: a VMM that runs proves only that its
 	// load was resumed, and a node that died between the two leaves its guest held.

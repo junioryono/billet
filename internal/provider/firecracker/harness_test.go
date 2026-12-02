@@ -379,6 +379,16 @@ func (v *fakeVMM) bodyPut(path string) (map[string]any, bool) {
 type fakeDisk struct {
 	mu sync.Mutex
 
+	// stamps are the views the store holds, each "volume@view" to the owner it is stamped
+	// with; forkViews are the forks' clones it holds; viewCalls is every view call, in
+	// order; onSnapshot runs as a view's snapshot is taken.
+	stamps     map[string]int64
+	forkViews  map[string]bool
+	viewCalls  []string
+	onSnapshot func()
+	// onViewCall runs as each view call is recorded.
+	onViewCall func(call string)
+
 	device string
 	// resolved is what ResolveGeneration answers, and resolveErr is what it refuses
 	// with — the two halves of a tier naming `@verified`.

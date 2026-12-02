@@ -214,6 +214,8 @@ type Provider struct {
 	// cloneDialer reaches a guest's clone status service for a test, past its
 	// handshake; nil is the guest's own vsock (cloneConn).
 	cloneDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
+	// forkWait bounds one ask of a fork's copy for a test; zero is ForkWait.
+	forkWait time.Duration
 	// holdBound, proveBound and releaseBound bound waiting for a guest at its hold
 	// (holdTimeout, proveTimeout, releaseTimeout); a test shortens them.
 	holdBound, proveBound, releaseBound time.Duration
@@ -2285,6 +2287,14 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 	// proved gone, and the volume is the workspace's until DiscardWorkspace. A mapping
 	// that would not go keeps the jail, which names it, for a later Destroy to retry.
 	if err := p.releaseCheckout(ctx, res); err != nil {
+		failures = append(failures, err)
+
+		return errors.Join(failures...)
+	}
+
+	// A FORK'S VIEW TOO (#1150), which only the VMM proved gone read: its clone is removed,
+	// and one that would not go keeps the jail, which names it, for a later Destroy.
+	if err := p.releaseForkView(ctx, j, &res); err != nil {
 		failures = append(failures, err)
 
 		return errors.Join(failures...)
