@@ -368,3 +368,54 @@ func TestAnOpenListingDoesNotHoldTheHeldRules(t *testing.T) {
 		t.Errorf("a listing with no forward chain held the held script: %v", err)
 	}
 }
+
+// A RELEASED GUEST WITH A HOME REACHES ITS GATEWAY'S NFS PORT, where its tunnel listens,
+// and nothing else of the namespace's; a held one, or one with no home, does not.
+func TestOnlyAReleasedGuestWithAHomeReachesItsTunnel(t *testing.T) {
+	t.Parallel()
+
+	b := aBinding()
+	home := "add rule " + namespaceTable + " input iifname " + strconv.Quote(b.Guest) + " ip daddr " +
+		b.Gateway.Addr().String() + " tcp dport 2049 ct state new accept"
+
+	for name, tc := range map[string]struct {
+		home, held, want bool
+	}{
+		"released with a home": {true, false, true},
+		"held with a home":     {true, true, false},
+		"released, no home":    {false, false, false},
+	} {
+		b := aBinding()
+		b.Home, b.Held = tc.home, tc.held
+
+		script, err := NamespaceScript(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got := strings.Count(script, home); got != map[bool]int{true: 1, false: 0}[tc.want] {
+			t.Errorf("%s: the script admits its tunnel %d times:\n%s", name, got, script)
+		}
+
+		if strings.Count(script, "dport 2049") != strings.Count(script, home) {
+			t.Errorf("%s: the script names NFS other than to its gateway:\n%s", name, script)
+		}
+	}
+
+	// THE PROOF COUNTS IT: a listing without the rule does not hold a home's script.
+	b.Home = true
+
+	withHome, err := NamespaceScript(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	without, err := NamespaceScript(aBinding())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := listedOf(without).Holds(withHome); err == nil || !strings.Contains(err.Error(), "input") {
+		t.Errorf("a listing without the home's rule held its script: %v", err)
+	}
+}

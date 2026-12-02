@@ -3,6 +3,7 @@ package awssig
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -110,6 +111,54 @@ func TestAHashedPayloadIsSignedAsTheBodyItself(t *testing.T) {
 		if err := SignHashed(r, digest, creds, "us-west-2", "s3", at); err == nil ||
 			r.Header.Get("Authorization") != "" {
 			t.Errorf("a digest of %q was signed", digest)
+		}
+	}
+}
+
+// SignCanonical IS PRESIGN'S HMAC CHAIN OVER A CANONICAL REQUEST GIVEN WHOLE: the
+// signature a presigned URL carries is SignCanonical's over the canonical request Presign
+// built, so the two share one chain and differ only in what they sign.
+func TestSignCanonicalIsTheSignersOwnChain(t *testing.T) {
+	t.Parallel()
+
+	creds := Credentials{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"}
+	now := time.Date(2026, 12, 2, 9, 30, 0, 0, time.UTC)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.amazonaws.com/object",
+		http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	signed, err := Presign(req, creds, "us-west-2", "s3", time.Hour, now)
+	if err != nil {
+		t.Fatalf("Presign: %v", err)
+	}
+
+	query, err := CanonicalQuery(req.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	canonical := strings.Join([]string{http.MethodGet, "/object", query, "host:example.amazonaws.com\n", "host",
+		"UNSIGNED-PAYLOAD"}, "\n")
+
+	got, err := SignCanonical(creds, "us-west-2", "s3", now, canonical)
+	if err != nil {
+		t.Fatalf("SignCanonical: %v", err)
+	}
+
+	if want := signed[strings.LastIndex(signed, "=")+1:]; got != want {
+		t.Errorf("SignCanonical = %s, Presign signed %s", got, want)
+	}
+
+	if want := "20261202/us-west-2/s3/aws4_request"; Scope("us-west-2", "s3", now) != want {
+		t.Errorf("Scope = %s, want %s", Scope("us-west-2", "s3", now), want)
+	}
+
+	for name, c := range map[string]Credentials{"no key id": {SecretAccessKey: "s"}, "no secret": {AccessKeyID: "a"}} {
+		if _, err := SignCanonical(c, "us-west-2", "s3", now, canonical); !errors.Is(err, ErrNoCredentials) {
+			t.Errorf("%s: SignCanonical = %v, want ErrNoCredentials", name, err)
 		}
 	}
 }

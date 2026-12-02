@@ -63,51 +63,7 @@ func TestEveryRenderingHidesTheSecret(t *testing.T) {
 	}
 
 	for name, v := range values {
-		renderings := map[string]string{}
-
-		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%d"} {
-			renderings[verb] = fmt.Sprintf(verb, v)
-			ptr := reflect.New(reflect.TypeOf(v))
-			ptr.Elem().Set(reflect.ValueOf(v))
-			renderings[verb+" pointer"] = fmt.Sprintf(verb, ptr.Interface())
-			renderings[verb+" in a struct"] = fmt.Sprintf(verb, struct{ V any }{v})
-			renderings[verb+" in a slice"] = fmt.Sprintf(verb, []any{v})
-			renderings[verb+" in a map"] = fmt.Sprintf(verb, map[string]any{"v": v})
-		}
-
-		if s, ok := v.(fmt.Stringer); ok {
-			renderings["String()"] = s.String()
-		}
-
-		if s, ok := v.(fmt.GoStringer); ok {
-			renderings["GoString()"] = s.GoString()
-		}
-
-		if s, ok := v.(slog.LogValuer); ok {
-			renderings["LogValue()"] = s.LogValue().String()
-		}
-
-		var text, js bytes.Buffer
-		slog.New(slog.NewTextHandler(&text, nil)).Info("x", "v", v)
-		slog.New(slog.NewJSONHandler(&js, nil)).Info("x", "v", v)
-		renderings["slog text"] = text.String()
-		renderings["slog json"] = js.String()
-
-		b, err := json.Marshal(v)
-		if err != nil {
-			t.Fatalf("%s: json.Marshal: %v", name, err)
-		}
-
-		renderings["json.Marshal"] = string(b)
-
-		b, err = json.Marshal(struct{ V any }{v})
-		if err != nil {
-			t.Fatalf("%s: json.Marshal in a struct: %v", name, err)
-		}
-
-		renderings["json.Marshal in a struct"] = string(b)
-
-		for how, got := range renderings {
+		for how, got := range renderingsOf(t, v) {
 			for _, secret := range []string{cephKey, apiKey, awsSecret, awsToken, repoToken} {
 				if strings.Contains(got, secret) {
 					t.Errorf("%s %s leaked a secret: %s", name, how, got)
@@ -115,6 +71,59 @@ func TestEveryRenderingHidesTheSecret(t *testing.T) {
 			}
 		}
 	}
+}
+
+// renderingsOf is every way v is rendered, by how: each fmt verb, alone, by pointer and
+// inside a struct, a slice and a map, its own String, GoString and LogValue, both slog
+// handlers, and encoding/json.
+func renderingsOf(t *testing.T, v any) map[string]string {
+	t.Helper()
+
+	renderings := map[string]string{}
+
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%d"} {
+		renderings[verb] = fmt.Sprintf(verb, v)
+		ptr := reflect.New(reflect.TypeOf(v))
+		ptr.Elem().Set(reflect.ValueOf(v))
+		renderings[verb+" pointer"] = fmt.Sprintf(verb, ptr.Interface())
+		renderings[verb+" in a struct"] = fmt.Sprintf(verb, struct{ V any }{v})
+		renderings[verb+" in a slice"] = fmt.Sprintf(verb, []any{v})
+		renderings[verb+" in a map"] = fmt.Sprintf(verb, map[string]any{"v": v})
+	}
+
+	if s, ok := v.(fmt.Stringer); ok {
+		renderings["String()"] = s.String()
+	}
+
+	if s, ok := v.(fmt.GoStringer); ok {
+		renderings["GoString()"] = s.GoString()
+	}
+
+	if s, ok := v.(slog.LogValuer); ok {
+		renderings["LogValue()"] = s.LogValue().String()
+	}
+
+	var text, js bytes.Buffer
+	slog.New(slog.NewTextHandler(&text, nil)).Info("x", "v", v)
+	slog.New(slog.NewJSONHandler(&js, nil)).Info("x", "v", v)
+	renderings["slog text"] = text.String()
+	renderings["slog json"] = js.String()
+
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("%T: json.Marshal: %v", v, err)
+	}
+
+	renderings["json.Marshal"] = string(b)
+
+	b, err = json.Marshal(struct{ V any }{v})
+	if err != nil {
+		t.Fatalf("%T: json.Marshal in a struct: %v", v, err)
+	}
+
+	renderings["json.Marshal in a struct"] = string(b)
+
+	return renderings
 }
 
 // DOCUMENT IS THE ONE RENDERING WITH THE SECRET, AND PARSE GIVES BACK WHAT IT WAS.

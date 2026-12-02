@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -87,7 +89,7 @@ func TestUnmountingWhereNoHomeIsMountedIsAnAnswer(t *testing.T) {
 	t.Parallel()
 
 	// ONLY ROOT READS EVERY NAMESPACE; off root the answer is could-not-tell, which
-	// TestEveryMountNamespaceIsReadOnce holds through noCephLeft on a /proc of its own.
+	// TestEveryMountNamespaceIsReadOnce holds through noHomeLeft on a /proc of its own.
 	if os.Geteuid() == 0 {
 		if err := Unmount(t.TempDir()); err != nil {
 			t.Errorf("Unmount of a plain directory: %v", err)
@@ -121,6 +123,72 @@ func TestTheMountTableIsReadByIDAndType(t *testing.T) {
 		if _, err := parseMountIDs([]byte(line), cephType); err == nil {
 			t.Errorf("%s: read as a table", name)
 		}
+	}
+}
+
+// A MOUNT'S TYPE AND SOURCE ARE READ FROM ITS OWN LINE, BY ITS ID: what a home already at
+// its target is judged by, and a table that does not list it, or a line that does not
+// read, is no answer.
+func TestAMountsTypeAndSourceAreReadByItsID(t *testing.T) {
+	t.Parallel()
+
+	table := []byte("22 1 0:21 / /proc rw,nosuid shared:5 - proc proc rw\n" +
+		"700 29 0:80 / /var/lib/billet/home rw,nosuid,nodev - nfs4 172.16.0.1:/ rw,vers=4.1,addr=172.16.0.1\n" +
+		"701 29 0:81 / /mnt/other rw shared:9 master:2 - nfs4 10.9.9.9:/export rw\n")
+
+	for id, want := range map[uint64]mountLine{
+		700: {root: "/", point: "/var/lib/billet/home", flags: []string{"rw", "nosuid", "nodev"}, fstype: "nfs4",
+			source: "172.16.0.1:/", options: []string{"rw", "vers=4.1", "addr=172.16.0.1"}},
+		701: {root: "/", point: "/mnt/other", flags: []string{"rw"}, fstype: "nfs4", source: "10.9.9.9:/export",
+			options: []string{"rw"}},
+		22: {root: "/", point: "/proc", flags: []string{"rw", "nosuid"}, fstype: "proc", source: "proc",
+			options: []string{"rw"}},
+	} {
+		got, err := mountEntry(table, id)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("mount %d read as %+v, %v; want %+v", id, got, err, want)
+		}
+	}
+
+	// AN NFS MOUNT IS THE HOME ONLY AS ITS SERVER, VERSION, PORT AND PLACE ALL SAY.
+	home := agentauth.NFSHome{Server: netip.MustParseAddr("172.16.0.1"), Port: agentauth.NFSPort,
+		FileSystem: "fs-0123456789abcdef0", AccessPoint: "fsap-0123456789abcdef0", UID: 1_000_000_001}
+	good := mountLine{root: "/", point: "/var/lib/billet/home", flags: []string{"rw", "nosuid", "nodev", "relatime"},
+		fstype: "nfs4", source: "172.16.0.1:/", options: []string{"rw", "vers=4.1", "hard", "addr=172.16.0.1"}}
+
+	if err := nfsHomeMatches(good, home, "/var/lib/billet/home"); err != nil {
+		t.Errorf("the home's own mount is refused: %v", err)
+	}
+
+	for name, change := range map[string]func(*mountLine){
+		"another type":       func(m *mountLine) { m.fstype = "ceph" },
+		"another source":     func(m *mountLine) { m.source = "172.16.0.2:/" },
+		"a subdirectory":     func(m *mountLine) { m.root = "/homes" },
+		"another mountpoint": func(m *mountLine) { m.point = "/var/lib/billet" },
+		"another peer":       func(m *mountLine) { m.options = []string{"rw", "vers=4.1", "hard", "addr=10.9.9.9"} },
+		"another version":    func(m *mountLine) { m.options = []string{"rw", "vers=4.0", "hard", "addr=172.16.0.1"} },
+		"another port":       func(m *mountLine) { m.options = append(m.options, "port=2050") },
+		"no options at all":  func(m *mountLine) { m.options = nil },
+		"a soft mount":       func(m *mountLine) { m.options = []string{"rw", "vers=4.1", "soft", "addr=172.16.0.1"} },
+		"setuid allowed":     func(m *mountLine) { m.flags = []string{"rw", "nodev"} },
+		"devices allowed":    func(m *mountLine) { m.flags = []string{"rw", "nosuid"} },
+	} {
+		m := good
+		m.options = slices.Clone(good.options)
+		m.flags = slices.Clone(good.flags)
+		change(&m)
+
+		if err := nfsHomeMatches(m, home, "/var/lib/billet/home"); err == nil {
+			t.Errorf("a mount with %s was taken for the home", name)
+		}
+	}
+
+	if _, err := mountEntry(table, 999); err == nil {
+		t.Error("a mount the table does not list was read")
+	}
+
+	if _, err := mountEntry([]byte("700 29 0:80 / /h rw - nfs4\n"), 700); err == nil {
+		t.Error("a line with no source was read")
 	}
 }
 
@@ -223,8 +291,8 @@ func TestEveryMountNamespaceIsReadOnce(t *testing.T) {
 		}
 
 		// UNMOUNT'S LAST WORD READS EVERY NAMESPACE, so the sandbox's copy refuses it.
-		if err := noCephLeft(proc, "/home/agent"); err == nil || !strings.Contains(err.Error(), "1 CephFS mounts remain") {
-			t.Fatalf("noCephLeft with a copy in a sandbox's namespace answered %v", err)
+		if err := noHomeLeft(proc, "/home/agent"); err == nil || !strings.Contains(err.Error(), "1 ceph mounts remain") {
+			t.Fatalf("noHomeLeft with a copy in a sandbox's namespace answered %v", err)
 		}
 	})
 
@@ -232,8 +300,21 @@ func TestEveryMountNamespaceIsReadOnce(t *testing.T) {
 		t.Parallel()
 
 		proc := build(t, []thread{{"1", "1", "a", "/", host}, {"7", "8", "b", "/", host}}, nil)
-		if err := noCephLeft(proc, "/home/agent"); err != nil {
-			t.Fatalf("noCephLeft with no CephFS mount anywhere answered %v", err)
+		if err := noHomeLeft(proc, "/home/agent"); err != nil {
+			t.Fatalf("noHomeLeft with no home mounted anywhere answered %v", err)
+		}
+	})
+
+	// A MOUNT OF EITHER HOME KIND LEFT ANYWHERE HOLDS THE UNMOUNT BACK: the target says only
+	// what was mounted there last, never which was the home.
+	t.Run("an nfs4 mount", func(t *testing.T) {
+		t.Parallel()
+
+		nfs := host + "601 29 0:71 / /mnt/data rw - nfs4 10.0.0.5:/ rw\n"
+		proc := build(t, []thread{{"1", "1", "a", "/", host}, {"9", "9", "c", "/", nfs}}, nil)
+
+		if err := noHomeLeft(proc, "/home/agent"); err == nil || !strings.Contains(err.Error(), "1 nfs4 mounts remain") {
+			t.Errorf("the check with an nfs4 mount left answered %v", err)
 		}
 	})
 

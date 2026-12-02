@@ -44,20 +44,30 @@ func (c cephHomes) Detach(ctx context.Context, compute string, req agentauth.Hom
 }
 
 // NodeHomes is the home backends a node provisions, by kind: cephfs where its
-// node.ceph.homes names a volume. A block that cannot be built fails the node's start,
-// as a misconfigured ceph block does, rather than leaving a node that says it runs
-// workspaces and can give none its home.
+// node.ceph.homes names a volume, and efs where its node.efs_homes names a file system. A
+// block that cannot be built fails the node's start, as a misconfigured ceph block does,
+// rather than leaving a node that says it runs workspaces and can give none its home.
 func NodeHomes(cfg *config.Config, deployment string) (map[string]node.HomeAttacher, error) {
-	if cfg.Node == nil || cfg.Node.Ceph == nil || cfg.Node.Ceph.Homes == nil {
-		return map[string]node.HomeAttacher{}, nil
+	out := map[string]node.HomeAttacher{}
+
+	if cfg.Node == nil {
+		return out, nil
 	}
 
-	homes, err := ceph.NewHomes(*cfg.Node.Ceph, deployment)
-	if err != nil {
-		return nil, fmt.Errorf("node.ceph.homes: %w", err)
+	if cfg.Node.Ceph != nil && cfg.Node.Ceph.Homes != nil {
+		homes, err := ceph.NewHomes(*cfg.Node.Ceph, deployment)
+		if err != nil {
+			return nil, fmt.Errorf("node.ceph.homes: %w", err)
+		}
+
+		out[config.HomesCephFS] = cephHomes{homes: homes}
 	}
 
-	return map[string]node.HomeAttacher{config.HomesCephFS: cephHomes{homes: homes}}, nil
+	if cfg.Node.EFSHomes != nil {
+		out[config.HomesEFS] = newEFSHomes(*cfg.Node.EFSHomes)
+	}
+
+	return out, nil
 }
 
 // NodeHomeRecords is the directory a node records each compute's home in, under its
@@ -95,7 +105,7 @@ func homeBackends(homes map[string]node.HomeAttacher) []nodeapi.HomeBackend {
 
 	var out []nodeapi.HomeBackend
 
-	for _, kind := range []string{config.HomesCephFS} {
+	for _, kind := range []string{config.HomesCephFS, config.HomesEFS} {
 		if _, ok := homes[kind]; ok {
 			out = append(out, nodeapi.HomeBackend{Kind: kind})
 		}

@@ -2,12 +2,14 @@
 
 A workspace's agent keeps its configuration and its conversations in its owner's **credential home**, which outlives every workspace the owner opens ([ADR-017](../reference/decisions/adr-017-workspaces.md)). A deployment keeps every owner's home on one backend, `server.workspaces.homes`: each workspace node's CephFS (`cephfs`), or one EFS file system the control plane provisions (`efs`). This page sets up `efs`.
 
+**Do not turn on EFS homes in any deployment yet.** Three pieces must land first: the two every homes backend waits on ([#1214](https://github.com/billet-dev/billet/issues/1214), [#1215](https://github.com/billet-dev/billet/issues/1215)), and a real guest proved to mount its home through its node's tunnel ([#1262](https://github.com/billet-dev/billet/issues/1262)), which so far is proved from the host alone.
+
 ## What keeps one owner's home from another's
 
 - **One access point per owner**, made by the control plane at the owner's first workspace: it forces a uid and gid the ledger allocates (never shared, never freed) and roots the owner at `/homes/<org id>/<user id>`, created 0700. The control plane reads it back and uses it only once it is exactly that, and proves it again at every start.
 - **A deny-only file-system policy**: no access without TLS, without an access point, as root, other than through a mount target, or through EFS's own endpoints. A file system with no policy admits any client that reaches a mount target, so the control plane and `billet check` refuse one.
 - **A credential per workspace, for one access point and an hour**: the control plane assumes the homes client role under a session policy naming that owner's access point alone, and renews it every half hour. The node holds it in memory; the guest never sees it.
-- **The node's tunnel**: the guest mounts its home with its kernel's NFS 4.1 client at its own gateway, where the node carries it over TLS to a mount target under that credential. The tunnel's measurement against a real mount target, an owner's home mounting 0700 under their uid and their credential on another owner's access point, a mount naming no access point and a mount without TLS each refused, is recorded with the node's half ([#1178](https://github.com/billet-dev/billet/issues/1178)).
+- **The node's tunnel**: the guest mounts its home with its kernel's NFS 4.1 client at its own gateway, where the node carries it over TLS to a mount target under that credential, from a reserved port only, and only to the file system its own `node.efs_homes` names. The guest holds no credential, and the tunnel is closed once the workspace's VMM is gone. Measured from a host against a real mount target on 2026-12-02 ([credential homes record](../reference/records/credential-homes.md)): an owner's home mounts 0700 under their uid, and their credential on another owner's access point, a mount naming no access point and a mount without TLS are each refused. A real guest's mount through it is [#1262](https://github.com/billet-dev/billet/issues/1262).
 
 ## Setting it up
 
@@ -49,7 +51,16 @@ Each step reads what the one before wrote. Run them in order.
 
    Owners' uids come from `1000000000` to `1999999999` unless `uid_range` says otherwise; billet refuses a range overlapping the guest image's own accounts and subordinate ids.
 
-5. **Let workspace nodes reach the mount targets.** A node in the VPC does already. A node outside AWS reaches them through the collection's `warp_connector` or `cloudflared_connector` role ([Reaching hosts](reaching-hosts.md)); the `homes_mount_target_ips` output lists the addresses it must reach on TCP 2049.
+5. **Let workspace nodes reach the mount targets, and name the file system in each one's configuration.** A node in the VPC reaches them already. A node outside AWS reaches them through the collection's `warp_connector` or `cloudflared_connector` role ([Reaching hosts](reaching-hosts.md)); the `homes_mount_target_ips` output lists the addresses it must reach on TCP 2049. Each workspace node's `billet.yaml` names the same file system, which is the only one its tunnels carry a home to ([`node.efs_homes`](../reference/configuration.md)):
+
+   ```yaml
+   node:
+     efs_homes:
+       region: us-west-2
+       file_system_id: fs-0123456789abcdef0
+   ```
+
+   Upgrade the control plane first: a node naming it says `efs` at registration, which a control plane older than wire 70 refuses. Then converge each workspace node, draining it as for any change the node reads.
 
 6. **Converge the control plane** with the new configuration, as you converge any change to it, so the controller reads `server.workspaces.homes`.
 
@@ -65,7 +76,7 @@ Each step reads what the one before wrote. Run them in order.
 
    Anything else is a refusal naming what is wrong, and every workspace start waits until it is right rather than starting without a home.
 
-A workspace is then placed only on a node that says, at registration, that it attaches EFS homes, and a start is never sent without its owner's home. The node's half, its tunnel and the guest's mount, is [#1178](https://github.com/billet-dev/billet/issues/1178); until a node running it registers, no node attaches EFS homes, and workspace starts wait.
+A workspace is then placed only on a node that says, at registration, that it attaches EFS homes, and a start is never sent without its owner's home. The control plane renews each running workspace's credential every half hour, and again at once when its node registers as a new process, which is how a node restarted under a running workspace makes its tunnel again: the guest's mount is hard, so it waits for the tunnel rather than failing the agent's writes. A guest whose golden was built from a guest image that predates EFS homes refuses its home, and its start names the golden to build again.
 
 ## Removing it
 

@@ -94,7 +94,7 @@ is_replay_input() {
 	internal/agentauth/* | internal/alerts/* | internal/alloc/* | internal/api/* | internal/app/* | internal/application/* | internal/awscreds/* | internal/awsjson/* | internal/awskms/* | \
 		internal/cloudenergy/* | internal/edge/* | internal/humanize/* | internal/jobrecord/* | internal/oidc/* | \
 		internal/webauth/* | internal/websocket/* | internal/mcp/* | \
-		internal/awsquota/* | internal/awss3/* | internal/awssig/* | internal/awsssm/* | internal/awssts/* | internal/awsefs/* | internal/efshome/* | internal/config/* | \
+		internal/awsquota/* | internal/awss3/* | internal/awssig/* | internal/awsssm/* | internal/awssts/* | internal/awsefs/* | internal/efshome/* | internal/efstunnel/* | internal/config/* | \
 		internal/deploymentid/* | internal/dispatch/* | internal/durablefile/* | \
 		internal/endpoint/* | internal/fakeactions/* | internal/flightrecorder/* | internal/github/* | internal/guestassets/* | \
 		internal/browser/* | internal/browserctl/* | internal/guestattach/* | internal/guestbrowser/* | internal/guesthold/* | internal/guestreport/* | internal/joblog/* | internal/peercred/* | internal/relay/* | \

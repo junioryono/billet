@@ -19,5 +19,14 @@ func Mount(agentauth.Home, string, int, int) error { return errNotLinux }
 // Unmount refuses for the same reason.
 func Unmount(string) error { return errNotLinux }
 
+// MountNFS refuses for the same reason.
+func MountNFS(agentauth.NFSHome, string) error { return errNotLinux }
+
 // makeAgentDirs refuses for the same reason.
-func makeAgentDirs(string, HomeOwner, bool) error { return errNotLinux }
+func makeAgentDirs(string, string, *agentauth.NFSHome, HomeOwner, bool) error { return errNotLinux }
+
+// The filesystem types a home is mounted as, as the mount table names them.
+const (
+	cephType = "ceph"
+	nfsType  = "nfs4"
+)
