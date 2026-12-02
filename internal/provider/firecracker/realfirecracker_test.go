@@ -247,7 +247,7 @@ func TestRealFirecrackerDestroyLeavesNothing(t *testing.T) {
 	// the claim directory is what says whether it came back.
 	if left, err := p.claimedBy(name); err != nil {
 		t.Errorf("read what %s still holds: %v", name, err)
-	} else if left != (resources{}) {
+	} else if !left.zero() {
 		t.Errorf("%s still holds %+v after its destroy", name, left)
 	}
 

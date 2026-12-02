@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -518,12 +519,13 @@ type resources struct {
 	// once delivered and before the guest is told its checkout: a clone asked but never
 	// tokened was never read, so a launch carrying no token withdraws it (#1150).
 	CloneTokened bool `json:"clone_tokened,omitempty"`
-	// Capture is the generation a capture of this golden build named and is about to
-	// create, or created, on its root disk (#1267), recorded before it is asked for: a
-	// `snap create` whose answer was lost leaves a snapshot only this names, and the
-	// teardown removes it by this exact name before the disk goes. Once the disk is
-	// published under its golden's name, no snapshot of this name is left on the clone's.
-	Capture string `json:"capture,omitempty"`
+	// Captures are the generations every capture of this golden build named, each
+	// recorded before it was asked for and never dropped (#1267): a `snap create` whose
+	// answer was lost leaves a snapshot only this names, perhaps one that lands after an
+	// attempt's removal found it absent, and the teardown removes each by its exact name
+	// before the disk goes. Once the disk is published under its golden's name, no
+	// snapshot of these names is left on the clone's.
+	Captures []string `json:"captures,omitempty"`
 	// Released is a restore's guest released from the hold its golden was captured
 	// at, recorded once the release was answered: a VMM that runs proves only that its
 	// load was resumed, and a node that died between the two leaves its guest held.
@@ -531,6 +533,12 @@ type resources struct {
 	// Unique is what a restored fork proved before it was released (#938), nil for a
 	// guest that booted, and for a fork that never proved it, which is never released.
 	Unique *uniqueRecord `json:"unique,omitempty"`
+}
+
+// zero reports whether r records nothing: what a struct comparison said before r held a
+// list.
+func (r resources) zero() bool {
+	return reflect.ValueOf(r).IsZero()
 }
 
 // uniqueRecord is a fork's proof that it is not its golden: the digests of its machine
@@ -710,7 +718,7 @@ func (p *Provider) claimedBy(jailID string) (resources, error) {
 
 // releaseOrphaned takes back what a microVM held after its jail is gone.
 func (p *Provider) releaseOrphaned(ctx context.Context, res resources, jailID string) error {
-	if res == (resources{}) {
+	if res.zero() {
 		return nil
 	}
 

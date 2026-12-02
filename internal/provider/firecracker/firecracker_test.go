@@ -633,7 +633,7 @@ func TestAFilesystemGrowthAndDiscardFailureRemainRetryable(t *testing.T) {
 	}
 	if held, claimErr := h.p.claimedBy(theInstance); claimErr != nil {
 		t.Fatalf("read retained claims: %v", claimErr)
-	} else if held == (resources{}) {
+	} else if held.zero() {
 		t.Fatal("the failed cleanup released every claim while its clone remained")
 	}
 
@@ -785,7 +785,7 @@ func TestDestroyRetainsCustodyUntilTheRootDiskCanBeDiscarded(t *testing.T) {
 	}
 	if held, err := h.p.claimedBy(theInstance); err != nil {
 		t.Fatalf("read retained resource claims: %v", err)
-	} else if held == (resources{}) {
+	} else if held.zero() {
 		t.Fatal("Destroy released every claim while the root clone remained")
 	}
 
@@ -806,7 +806,7 @@ func TestDestroyRetainsCustodyUntilTheRootDiskCanBeDiscarded(t *testing.T) {
 	}
 	if held, err := h.p.claimedBy(theInstance); err != nil {
 		t.Fatalf("read resource claims after retry: %v", err)
-	} else if held != (resources{}) {
+	} else if !held.zero() {
 		t.Errorf("the retry left resource claims behind: %+v", held)
 	}
 }
@@ -1343,7 +1343,7 @@ func TestAMissingGoldenImageStartsNothing(t *testing.T) {
 	// device name shrinks the host by one of each, permanently.
 	if left, err := h.p.claimedBy(theInstance); err != nil {
 		t.Errorf("claimedBy: %v", err)
-	} else if left != (resources{}) {
+	} else if !left.zero() {
 		t.Errorf("a failed launch kept %+v", left)
 	}
 }

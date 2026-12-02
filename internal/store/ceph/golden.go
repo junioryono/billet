@@ -79,7 +79,7 @@ const maxGoldenMeta = 256
 func (c *Client) PublishRoot( //nolint:nonamedreturns // the deferred release of the generation lock reports through the return value
 	ctx context.Context, name, golden, generation string, meta map[string]string,
 ) (ref string, err error) {
-	if err := checkCloneName(name); err != nil {
+	if err := checkBuilderClone(name); err != nil {
 		return "", err
 	}
 
@@ -93,6 +93,14 @@ func (c *Client) PublishRoot( //nolint:nonamedreturns // the deferred release of
 
 	if err := checkGoldenMeta(meta); err != nil {
 		return "", err
+	}
+
+	// ONE BUILDER THROUGHOUT: its clone, the golden named for it and the builder its
+	// metadata records, so a publication cannot snapshot one disk under another's name.
+	lease := strings.TrimPrefix(name, "billet-")
+	if golden != GoldenPrefix+lease || meta["builder"] != lease {
+		return "", fmt.Errorf("ceph: %s, %s and the builder %s are not one builder's", name, bounded(golden),
+			bounded(meta["builder"]))
 	}
 
 	if err := c.GoldenNameFree(ctx, golden); err != nil {
@@ -146,6 +154,13 @@ func (c *Client) PublishRoot( //nolint:nonamedreturns // the deferred release of
 		clone+"@"+generation)...); err != nil {
 		err = fmt.Errorf("ceph: snapshot the root disk %s as %s as client.%s: %w",
 			clone, generation, c.cfg.User, err)
+
+		// A SNAPSHOT THAT WAS THERE BEFORE IS NOT THIS CREATE'S TO UNDO: it is another
+		// attempt's, which its own record names and its teardown removes.
+		if isFileExists(err) {
+			return "", err
+		}
+
 		if rmErr := c.undo(ctx, func(ctx context.Context) error {
 			return c.removeSnapshot(ctx, clone+"@"+generation)
 		}); rmErr != nil {
@@ -186,6 +201,13 @@ func (c *Client) PublishRoot( //nolint:nonamedreturns // the deferred release of
 	return golden + "@" + generation, nil
 }
 
+// isFileExists reports whether rbd refused because the name was already taken, matched
+// on the errno it prints, as isNoSuchFile is: `rbd snap create` of a snapshot the image
+// already has answers `failed to create snapshot: (17) File exists`.
+func isFileExists(err error) bool {
+	return strings.Contains(err.Error(), "(17) File exists")
+}
+
 // NameGeneration is the name of the generation a capture at would publish its
 // builder's root disk under: the store's grammar (ParseGeneration), which a caller
 // records before PublishRoot is asked to create it.
@@ -201,27 +223,88 @@ func (c *Client) NameGeneration(at time.Time) string {
 // ONLY A BUILDER'S ROOT DISK CLONE, NEVER A GOLDEN'S DISK OR ANY OTHER IMAGE: the name
 // is a `billet-<lease>` clone, so the generation a published golden carries, which
 // every restore of it clones, is never reached through it.
+//
+// ABSENCE ONLY ON A LISTING'S PROOF. rbd answers ENOENT for more than an absent clone or
+// snapshot (a keyring it cannot find, an image it lists and cannot open), and the
+// teardown discards the clone and lets its jail go on this answer, so a removal that
+// says "not there" is believed only once the clone's own snapshot listing, or the pool's
+// listing of images, says so.
 func (c *Client) RemoveRootGeneration(ctx context.Context, name, generation string) error {
-	if err := checkCloneName(name); err != nil {
+	if err := checkBuilderClone(name); err != nil {
 		return err
-	}
-
-	if lease, ok := strings.CutPrefix(name, "billet-"); !ok || !isLeaseID(lease) {
-		return fmt.Errorf("ceph: %s is not a builder's root disk, so no capture's generation is removed from it",
-			bounded(name))
 	}
 
 	if err := checkCaptureGeneration(generation); err != nil {
 		return err
 	}
 
-	return c.removeSnapshot(ctx, c.cfg.CachePool+"/"+name+"@"+generation)
+	clone := c.cfg.CachePool + "/" + name
+
+	_, err := c.rbdCmd(ctx, false, noBlocklist("snap", "rm", clone+"@"+generation)...)
+	if err == nil {
+		return nil
+	}
+
+	if !isNoSuchFile(err) {
+		return fmt.Errorf("ceph: remove the generation %s@%s as client.%s: %w", clone, generation, c.cfg.User, err)
+	}
+
+	return c.generationProvedAbsent(ctx, name, generation, err)
 }
 
-// checkCaptureGeneration refuses a name that is not a generation in the store's
-// grammar, which is all a capture creates and all its teardown may remove.
+// generationProvedAbsent answers nil only when a listing proves the generation is not on
+// the clone name: its snapshot listing leaves it out, or, the clone failing to open, the
+// pool's image listing leaves out the clone. Anything else is the removal's could-not-
+// tell, said with why.
+func (c *Client) generationProvedAbsent(ctx context.Context, name, generation string, removal error) error {
+	clone := c.cfg.CachePool + "/" + name
+
+	out, err := c.rbdCmd(ctx, true, "snap", "ls", clone)
+	if err == nil {
+		var snaps []snapshot
+		if err := json.Unmarshal(trimSpace(out), &snaps); err != nil || snaps == nil {
+			return fmt.Errorf("ceph: %s did not answer with a json snapshot list for %s, so whether its generation "+
+				"%s is gone could not be told (its removal answered: %w)", c.bin, clone, generation, removal)
+		}
+
+		if slices.ContainsFunc(snaps, func(s snapshot) bool { return s.Name == generation }) {
+			return fmt.Errorf("ceph: %s@%s is still there though its removal answered: %w", clone, generation,
+				removal)
+		}
+
+		return nil
+	}
+
+	images, listErr := c.cacheImages(ctx)
+	if listErr != nil {
+		return fmt.Errorf("ceph: whether %s@%s is gone could not be told: its removal answered %w, its listing "+
+			"%w, and the pool's %w", clone, generation, removal, err, listErr)
+	}
+
+	if slices.Contains(images, name) {
+		return fmt.Errorf("ceph: %s is in the pool and its snapshots could not be listed, so whether %s is gone "+
+			"could not be told: %w", clone, generation, err)
+	}
+
+	return nil
+}
+
+// checkBuilderClone refuses a name that is not a builder's root disk clone,
+// `billet-<lease id>`: all a capture snapshots and publishes, and all its teardown may
+// remove a generation from.
+func checkBuilderClone(name string) error {
+	if lease, ok := strings.CutPrefix(name, "billet-"); !ok || !isLeaseID(lease) {
+		return fmt.Errorf("ceph: %s is not a builder's root disk", bounded(name))
+	}
+
+	return nil
+}
+
+// checkCaptureGeneration refuses a name that is not a generation as NameGeneration
+// writes one: the store's grammar, to the second (ParseGeneration also reads a
+// fraction of a second, which no capture names).
 func checkCaptureGeneration(generation string) error {
-	if g, ok := ParseGeneration(generation); !ok || g.Name != generation {
+	if g, ok := ParseGeneration(generation); !ok || GenerationPrefix+g.Built.Format(GenerationLayout) != generation {
 		return fmt.Errorf("ceph: %s is not a generation's name", bounded(generation))
 	}
 

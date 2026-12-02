@@ -29,11 +29,11 @@ var testPublishedAt = time.Date(2026, 10, 21, 3, 4, 5, 0, time.UTC)
 // testCaptureGeneration is the generation a capture at testPublishedAt names.
 const testCaptureGeneration = "g20261021030405"
 
-// publishTestGolden publishes the clone billet-abc as testGolden, labelled with
+// publishTestGolden publishes the clone billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0 as testGolden, labelled with
 // testGoldenMeta, under the generation a capture at testPublishedAt names, as the
 // provider names it.
 func publishTestGolden(ctx context.Context, c *Client) (string, error) {
-	return c.PublishRoot(ctx, "billet-abc", testGolden, c.NameGeneration(testPublishedAt), testGoldenMeta())
+	return c.PublishRoot(ctx, "billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0", testGolden, c.NameGeneration(testPublishedAt), testGoldenMeta())
 }
 
 // A ROOT DISK IS PUBLISHED IN PLACE: snapshotted as a generation, renamed to the
@@ -62,12 +62,12 @@ func TestARootDiskIsPublishedAsAGoldenInPlace(t *testing.T) {
 		t.Fatalf("want the snapshot and then the rename; billet ran %v", f.calls)
 	}
 
-	if got := f.calls[snapshot]; got[len(got)-1] != "billet-cache/billet-abc@g20261021030405" {
+	if got := f.calls[snapshot]; got[len(got)-1] != "billet-cache/billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0@g20261021030405" {
 		t.Errorf("the generation was taken as %q", got[len(got)-1])
 	}
 
 	if got := f.calls[rename]; !slices.Equal(got[len(got)-2:],
-		[]string{"billet-cache/billet-abc", "billet-cache/" + testGolden}) {
+		[]string{"billet-cache/billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0", "billet-cache/" + testGolden}) {
 		t.Errorf("the rename was %v", got[len(got)-2:])
 	}
 
@@ -140,7 +140,7 @@ func TestAPublicationWhoseRenameFailsIsUndoneWhicheverWayItWent(t *testing.T) {
 			f.onFail = cancel
 
 			_, err := publishTestGolden(ctx, cloneClient(t, f))
-			if err == nil || !strings.Contains(err.Error(), "rename billet-cache/billet-abc") {
+			if err == nil || !strings.Contains(err.Error(), "rename billet-cache/billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0") {
 				t.Fatalf("PublishRoot = %v, want the rename's failure", err)
 			}
 
@@ -160,12 +160,12 @@ func TestAPublicationWhoseRenameFailsIsUndoneWhicheverWayItWent(t *testing.T) {
 				}
 			}
 
-			if len(renames) != 2 || !slices.Equal(renames[1], []string{"billet-cache/" + testGolden, "billet-cache/billet-abc"}) {
+			if len(renames) != 2 || !slices.Equal(renames[1], []string{"billet-cache/" + testGolden, "billet-cache/billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0"}) {
 				t.Errorf("the renames were %v, want the publication's and then one back", renames)
 			}
 
 			removal := f.ran(t, "snap", "rm")
-			if got := removal[len(removal)-1]; got != "billet-cache/billet-abc@g20261021030405" {
+			if got := removal[len(removal)-1]; got != "billet-cache/billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0@g20261021030405" {
 				t.Errorf("the failed publication removed %q, not the generation it took", got)
 			}
 		})
@@ -193,7 +193,7 @@ func TestAPublicationWhoseSnapshotFailsRemovesWhatItMayHaveMade(t *testing.T) {
 		t.Fatal("the caller's context was not cancelled by the failure")
 	}
 
-	f.ran(t, "snap", "rm", "billet-cache/billet-abc@g20261021030405")
+	f.ran(t, "snap", "rm", "billet-cache/billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0@g20261021030405")
 
 	if callIndex(f, "rename") >= 0 {
 		t.Errorf("a publication whose snapshot failed went on to rename: %v", f.calls)
@@ -221,11 +221,11 @@ func TestAPublicationWhoseLabelFailsIsWithdrawn(t *testing.T) {
 		}
 	}
 
-	if len(renames) != 2 || !slices.Equal(renames[1], []string{"billet-cache/" + testGolden, "billet-cache/billet-abc"}) {
+	if len(renames) != 2 || !slices.Equal(renames[1], []string{"billet-cache/" + testGolden, "billet-cache/billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0"}) {
 		t.Errorf("the renames were %v, want the publication's and then one back", renames)
 	}
 
-	f.ran(t, "snap", "rm", "billet-cache/billet-abc@g20261021030405")
+	f.ran(t, "snap", "rm", "billet-cache/billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0@g20261021030405")
 }
 
 // AN UNDO THAT FAILS IS TRIED AGAIN, and only one that fails every time is reported,
@@ -298,7 +298,7 @@ func TestAGoldenNameThatASweepWouldTakeIsRefused(t *testing.T) {
 	} {
 		f := newCloneFake()
 
-		if _, err := cloneClient(t, f).PublishRoot(t.Context(), "billet-abc", golden, testCaptureGeneration, testGoldenMeta()); err == nil {
+		if _, err := cloneClient(t, f).PublishRoot(t.Context(), "billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0", golden, testCaptureGeneration, testGoldenMeta()); err == nil {
 			t.Errorf("PublishRoot accepted the golden name %q", golden)
 		}
 
@@ -329,7 +329,7 @@ func TestAGoldenLabelItCouldNotWriteIsRefused(t *testing.T) {
 
 		f := newCloneFake()
 
-		if _, err := cloneClient(t, f).PublishRoot(t.Context(), "billet-abc", testGolden, testCaptureGeneration, meta); err == nil {
+		if _, err := cloneClient(t, f).PublishRoot(t.Context(), "billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0", testGolden, testCaptureGeneration, meta); err == nil {
 			t.Errorf("PublishRoot accepted %s", name)
 		}
 
@@ -352,7 +352,7 @@ func TestAWithdrawnGoldenIsTheBuildersCloneAgain(t *testing.T) {
 
 		f := newCloneFake()
 
-		if err := cloneClient(t, f).WithdrawRoot(t.Context(), ref, "billet-abc"); err != nil {
+		if err := cloneClient(t, f).WithdrawRoot(t.Context(), ref, "billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0"); err != nil {
 			t.Fatalf("WithdrawRoot: %v", err)
 		}
 
@@ -362,11 +362,11 @@ func TestAWithdrawnGoldenIsTheBuildersCloneAgain(t *testing.T) {
 		}
 
 		if got := f.calls[rename]; !slices.Equal(got[len(got)-2:],
-			[]string{"billet-cache/" + testGolden, "billet-cache/billet-abc"}) {
+			[]string{"billet-cache/" + testGolden, "billet-cache/billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0"}) {
 			t.Errorf("the rename back was %v", got[len(got)-2:])
 		}
 
-		if got := f.calls[removal]; got[len(got)-1] != "billet-cache/billet-abc@g20261021030405" {
+		if got := f.calls[removal]; got[len(got)-1] != "billet-cache/billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0@g20261021030405" {
 			t.Errorf("the withdrawal removed %q", got[len(got)-1])
 		}
 	})
@@ -378,11 +378,11 @@ func TestAWithdrawnGoldenIsTheBuildersCloneAgain(t *testing.T) {
 		f.failOn = "rename"
 		f.failErr = errors.New("rbd: error opening image " + testGolden + ": (2) No such file or directory")
 
-		if err := cloneClient(t, f).WithdrawRoot(t.Context(), ref, "billet-abc"); err != nil {
+		if err := cloneClient(t, f).WithdrawRoot(t.Context(), ref, "billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0"); err != nil {
 			t.Fatalf("WithdrawRoot after the rename was undone: %v", err)
 		}
 
-		f.ran(t, "snap", "rm", "billet-cache/billet-abc@g20261021030405")
+		f.ran(t, "snap", "rm", "billet-cache/billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0@g20261021030405")
 	})
 
 	t.Run("the rename back is refused", func(t *testing.T) {
@@ -392,8 +392,8 @@ func TestAWithdrawnGoldenIsTheBuildersCloneAgain(t *testing.T) {
 		f.failOn = "rename"
 		f.failErr = errors.New("rbd: (16) Device or resource busy")
 
-		err := cloneClient(t, f, noUndoBackoff).WithdrawRoot(t.Context(), ref, "billet-abc")
-		if err == nil || !strings.Contains(err.Error(), "back to billet-cache/billet-abc") {
+		err := cloneClient(t, f, noUndoBackoff).WithdrawRoot(t.Context(), ref, "billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0")
+		if err == nil || !strings.Contains(err.Error(), "back to billet-cache/billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0") {
 			t.Fatalf("WithdrawRoot = %v, want the refused rename reported", err)
 		}
 
@@ -410,7 +410,7 @@ func TestAWithdrawnGoldenIsTheBuildersCloneAgain(t *testing.T) {
 		f.failOn = "snap"
 		f.failErr = errors.New("rbd: (16) Device or resource busy")
 
-		err := cloneClient(t, f, noUndoBackoff).WithdrawRoot(t.Context(), ref, "billet-abc")
+		err := cloneClient(t, f, noUndoBackoff).WithdrawRoot(t.Context(), ref, "billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0")
 		if err == nil || !strings.Contains(err.Error(), "remove the snapshot") {
 			t.Fatalf("WithdrawRoot = %v, want the generation's removal reported", err)
 		}
@@ -441,7 +441,7 @@ func TestARestoresDiskIsAGoldensGeneration(t *testing.T) {
 	}
 
 	for _, ref := range []string{"ubuntu-2404-x64@g20261021030405", testGolden, testGolden + "@cap",
-		testGolden + "@g1", "billet-abc@g20261021030405", "golden-app@g20261021030405"} {
+		testGolden + "@g1", "billet-4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0@g20261021030405", "golden-app@g20261021030405"} {
 		refused := newCloneFake()
 
 		if _, err := cloneClient(t, refused).CloneGolden(t.Context(), ref, "billet-fork"); err == nil {

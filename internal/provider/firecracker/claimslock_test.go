@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -34,12 +35,53 @@ func holdClaimsFlock(t *testing.T, p *Provider) func() {
 	return release
 }
 
+// holdClaimsGate takes this process's claims gate alone, leaving the flock free.
+func holdClaimsGate(t *testing.T, p *Provider) func() {
+	t.Helper()
+
+	gate := p.claimsGateOf()
+	if err := gate.Acquire(t.Context(), 1); err != nil {
+		t.Fatalf("hold the claims gate: %v", err)
+	}
+
+	var once sync.Once
+
+	release := func() { once.Do(func() { gate.Release(1) }) }
+	t.Cleanup(release)
+
+	return release
+}
+
+// withinWatchdog runs wait, and if it has not returned within bound lets go of what it is
+// waiting behind and fails, joining it either way: a wait that ignores its deadline is
+// said, never left hanging until the binary's timeout.
+func withinWatchdog[T any](t *testing.T, bound time.Duration, release func(), wait func() T) T {
+	t.Helper()
+
+	done := make(chan T, 1)
+
+	go func() { done <- wait() }()
+
+	select {
+	case got := <-done:
+		return got
+	case <-time.After(bound):
+		release()
+
+		got := <-done
+
+		t.Fatalf("the wait went on %s past its deadline, until its holder let go", bound)
+
+		return got
+	}
+}
+
 // THE CLAIMS LOCK IS WAITED FOR WITHIN ITS CALLER'S DEADLINE, NEVER PAST IT (#1266).
 //
 // Another holder that stalls, a launch behind a slow `ip` or a process wedged on a hung
 // filesystem, would otherwise hold a destroy past its command's bound with no answer for
-// the control plane. Each holder is tried: the flock another process holds, and this
-// process's own gate in front of it.
+// the control plane. Each holder is tried alone: the flock another process holds, and
+// this process's own gate in front of it.
 func TestTheClaimsLockIsWaitedForOnlyWithinItsCallersDeadline(t *testing.T) {
 	t.Parallel()
 
@@ -48,21 +90,7 @@ func TestTheClaimsLockIsWaitedForOnlyWithinItsCallersDeadline(t *testing.T) {
 		hold func(t *testing.T, p *Provider) func()
 	}{
 		{"by another process's flock", holdClaimsFlock},
-		{"by this process", func(t *testing.T, p *Provider) func() {
-			t.Helper()
-
-			unlock, err := p.lockClaims(t.Context())
-			if err != nil {
-				t.Fatalf("lockClaims: %v", err)
-			}
-
-			var once sync.Once
-
-			release := func() { once.Do(unlock) }
-			t.Cleanup(release)
-
-			return release
-		}},
+		{"by this process's gate", holdClaimsGate},
 	} {
 		t.Run(held.name, func(t *testing.T) {
 			t.Parallel()
@@ -73,27 +101,27 @@ func TestTheClaimsLockIsWaitedForOnlyWithinItsCallersDeadline(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 			defer cancel()
 
-			began := time.Now()
+			err := withinWatchdog(t, 10*time.Second, release, func() error {
+				unlock, err := h.p.lockClaims(ctx)
+				if err == nil {
+					unlock()
+				}
 
-			unlock, err := h.p.lockClaims(ctx)
+				return err
+			})
+
 			if err == nil {
-				unlock()
 				t.Fatal("the claims lock was taken while another held it")
 			}
 
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("lockClaims = %v, want the caller's deadline", err)
-			}
-
-			// A FAILURE GUARD, NOT THE CONDITION: the deadline above is what ended the wait.
-			if waited := time.Since(began); waited > 10*time.Second {
-				t.Fatalf("lockClaims waited %s past a 100ms deadline", waited)
+			if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "claims lock") {
+				t.Fatalf("lockClaims = %v, want the caller's deadline on the claims lock", err)
 			}
 
 			// AND ONCE THE HOLDER LETS GO, IT IS TAKEN: the refusal left nothing held.
 			release()
 
-			unlock, err = h.p.lockClaims(t.Context())
+			unlock, err := h.p.lockClaims(t.Context())
 			if err != nil {
 				t.Fatalf("lockClaims once the holder let go: %v", err)
 			}
@@ -103,10 +131,9 @@ func TestTheClaimsLockIsWaitedForOnlyWithinItsCallersDeadline(t *testing.T) {
 	}
 }
 
-// A DESTROY THAT COULD NOT TAKE THE CLAIMS LOCK IS NOT A PROOF (#1266): it answers its
-// caller's deadline as an error, so the compute stays charged, and the device name it
-// could not judge stays claimed for the Destroy that can.
-func TestADestroyThatCannotTakeTheClaimsLockAnswersCouldNotTell(t *testing.T) {
+// A TAP NAME THAT COULD NOT BE JUDGED STAYS CLAIMED (#1266): removeTap that cannot take the
+// claims lock within its deadline answers the name as one to keep, and deletes nothing.
+func TestATapRemovalThatCannotTakeTheClaimsLockKeepsItsName(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
@@ -120,22 +147,59 @@ func TestADestroyThatCannotTakeTheClaimsLockAnswersCouldNotTell(t *testing.T) {
 
 	release := holdClaimsFlock(t, h.p)
 
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	type answer struct {
+		keep resources
+		err  error
+	}
+
+	got := withinWatchdog(t, 10*time.Second, release, func() answer {
+		keep, err := h.p.removeTap(ctx, res, h.p.jailFor(inst.Name).id)
+
+		return answer{keep, err}
+	})
+
+	if !errors.Is(got.err, context.DeadlineExceeded) {
+		t.Fatalf("removeTap under a held claims lock = %v, want the caller's deadline", got.err)
+	}
+
+	if got.keep.Tap != res.Tap {
+		t.Errorf("removeTap that could not judge %s answered %q to keep, want the name kept", res.Tap, got.keep.Tap)
+	}
+
+	h.mu.Lock()
+	_, present := h.devices[res.Tap]
+	h.mu.Unlock()
+
+	if !present {
+		t.Errorf("removeTap deleted %s without the claims lock", res.Tap)
+	}
+}
+
+// A DESTROY THAT COULD NOT TAKE THE CLAIMS LOCK IS NOT A PROOF (#1266): it answers its
+// caller's deadline on that lock as an error, so the compute stays charged.
+func TestADestroyThatCannotTakeTheClaimsLockAnswersCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	inst, _ := h.launch(t)
+
+	release := holdClaimsFlock(t, h.p)
+
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 
-	began := time.Now()
+	err := withinWatchdog(t, 10*time.Second, release, func() error {
+		_, err := h.p.Destroy(ctx, inst.Name)
 
-	if _, err := h.p.Destroy(ctx, inst.Name); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Destroy under a held claims lock = %v, want the caller's deadline", err)
-	}
+		return err
+	})
 
-	if waited := time.Since(began); waited > 10*time.Second {
-		t.Fatalf("Destroy waited %s past a 200ms deadline", waited)
-	}
-
-	claim := filepath.Join(h.p.claimsDir("taps"), res.Tap)
-	if _, err := os.Stat(claim); err != nil {
-		t.Fatalf("the device name %s was given back by a destroy that could not judge it: %v", res.Tap, err)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "claims lock") {
+		t.Fatalf("Destroy under a held claims lock = %v, want the caller's deadline on the claims lock", err)
 	}
 
 	// A LATER DESTROY THAT GETS THE LOCK FINISHES IT.
@@ -143,9 +207,5 @@ func TestADestroyThatCannotTakeTheClaimsLockAnswersCouldNotTell(t *testing.T) {
 
 	if _, err := h.p.Destroy(t.Context(), inst.Name); err != nil {
 		t.Fatalf("Destroy once the lock was free: %v", err)
-	}
-
-	if _, err := os.Stat(claim); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the device name %s is still claimed after the destroy that finished (%v)", res.Tap, err)
 	}
 }

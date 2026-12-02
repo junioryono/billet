@@ -302,11 +302,21 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 	return published.evidence(digest), nil
 }
 
+// maxCaptureAttempts bounds the generations one golden build's captures may name, each of
+// which its record keeps for its teardown: far more than the attempts a build is retried
+// for, and a bound on a record that only grows.
+const maxCaptureAttempts = 16
+
 // recordCaptureGeneration names the generation a capture of j publishes its root disk
 // under and records it in j's resources, durably, before anything creates it, settling
-// first one an earlier attempt recorded: removed from the builder's clone by its exact
-// name, an absent one being nothing to remove. Either failing refuses the capture,
-// whose guest has not been paused. The caller holds the lease's lock.
+// first every one an earlier attempt recorded: removed from the builder's clone by its
+// exact name, absent only on the store's proof. The record keeps them all, since a
+// create cut short can land after a removal found it absent. Anything failing refuses
+// the capture, whose guest has not been paused. The caller holds the lease's lock.
+//
+// A REAL RETRY RARELY GETS HERE: a capture that failed after its pause leaves its guest
+// paused, and a paused guest does not answer its hold, which a capture asks first. The
+// settling is for one that does, and the teardown (removeCaptureGenerations) for the rest.
 func (p *Provider) recordCaptureGeneration(ctx context.Context, goldens GoldenRootDisk, j jail,
 	claimed resources,
 ) (string, error) {
@@ -315,40 +325,57 @@ func (p *Provider) recordCaptureGeneration(ctx context.Context, goldens GoldenRo
 		return "", err
 	}
 
-	if res.Capture != "" {
-		if err := goldens.RemoveRootGeneration(ctx, j.id, res.Capture); err != nil {
-			return "", fmt.Errorf("firecracker: capture %s: remove the generation %s an earlier capture may have "+
-				"left on its root disk: %w", j.id, res.Capture, err)
-		}
+	if len(res.Captures) >= maxCaptureAttempts {
+		return "", fmt.Errorf("firecracker: capture %s: its record already names %d generations, the most one "+
+			"golden build's captures may; launch the golden build again", j.id, len(res.Captures))
 	}
 
-	res.Capture = goldens.NameGeneration(time.Now())
+	if err := removeGenerations(ctx, goldens, j.id, res.Captures); err != nil {
+		return "", fmt.Errorf("firecracker: capture %s: %w", j.id, err)
+	}
+
+	generation := goldens.NameGeneration(time.Now())
+	res.Captures = append(res.Captures, generation)
 
 	if err := p.writeResources(j, res); err != nil {
 		return "", fmt.Errorf("firecracker: capture %s: record the generation it creates: %w", j.id, err)
 	}
 
-	return res.Capture, nil
+	return generation, nil
 }
 
-// removeCaptureGeneration removes from j's root disk the generation its record says a
-// capture was about to create, by that exact name, before the disk itself goes: a
-// clone that still carries it is one the store's trash cannot delete (#1267). Nothing
-// for a jail whose record names none.
-func (p *Provider) removeCaptureGeneration(ctx context.Context, j jail, res resources) error {
-	if res.Capture == "" {
+// captureGenerations is a root disk that can remove a capture's generation from a
+// builder's clone: every disk that can capture (GoldenRootDisk), and one a node moved
+// to a root pool after a capture on the store (thinroot), whose clone it still discards.
+type captureGenerations interface {
+	RemoveRootGeneration(ctx context.Context, name, generation string) error
+}
+
+// removeCaptureGenerations removes from j's root disk every generation its record says a
+// capture named, each by its exact name, before the disk itself goes: a clone that still
+// carries one is one the store's trash cannot delete (#1267). Nothing for a jail whose
+// record names none; a disk that cannot remove one keeps the jail that names it.
+func (p *Provider) removeCaptureGenerations(ctx context.Context, j jail, res resources) error {
+	if len(res.Captures) == 0 {
 		return nil
 	}
 
-	goldens, err := p.goldens()
-	if err != nil {
-		return fmt.Errorf("firecracker: %s's record names the generation %s a capture created, and %w", j.id,
-			res.Capture, err)
+	disk, ok := p.disk.(captureGenerations)
+	if !ok {
+		return fmt.Errorf("firecracker: %s's record names the generations %v its captures named, and this node's "+
+			"root disk cannot remove one", j.id, res.Captures)
 	}
 
-	if err := goldens.RemoveRootGeneration(ctx, j.id, res.Capture); err != nil {
-		return fmt.Errorf("firecracker: remove the generation %s a capture of %s may have left on its root disk: %w",
-			res.Capture, j.id, err)
+	return removeGenerations(ctx, disk, j.id, res.Captures)
+}
+
+// removeGenerations removes each of generations from the root disk clone name.
+func removeGenerations(ctx context.Context, disk captureGenerations, name string, generations []string) error {
+	for _, generation := range generations {
+		if err := disk.RemoveRootGeneration(ctx, name, generation); err != nil {
+			return fmt.Errorf("remove the generation %s a capture of %s may have left on its root disk: %w",
+				generation, name, err)
+		}
 	}
 
 	return nil

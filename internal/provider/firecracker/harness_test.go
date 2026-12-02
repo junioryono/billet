@@ -441,6 +441,9 @@ type fakeDisk struct {
 	removedGenerations  []string
 	removeGenerationErr error
 	discardedHolding    []string
+	// carried are the snapshots a successful publication carried into its golden from
+	// the clone beside the one it created.
+	carried []string
 	// nextGeneration is what NameGeneration answers, fakeGeneration when empty.
 	nextGeneration string
 	// publishedMeta is what each publication labelled its golden with.
@@ -698,6 +701,15 @@ func (d *fakeDisk) PublishRoot(_ context.Context, name, golden, generation strin
 		return "", d.publishErr
 	}
 
+	// A RENAME CARRIES EVERY SNAPSHOT THE CLONE HAS INTO THE GOLDEN: one an earlier
+	// attempt left, unsettled, rides into the published golden.
+	for s := range d.snapshots {
+		if strings.HasPrefix(s, name+"@") {
+			d.carried = append(d.carried, s)
+			delete(d.snapshots, s)
+		}
+	}
+
 	d.publishedMeta = append(d.publishedMeta, meta)
 
 	// A NAME ALREADY TAKEN IS REFUSED, as Ceph refuses a rename onto an image that
@@ -734,16 +746,26 @@ func (d *fakeDisk) RemoveRootGeneration(_ context.Context, name, generation stri
 }
 
 // captureState is what the disk holds and was asked of a capture's generations.
-func (d *fakeDisk) captureState() (snapshots, generations, removed, discardedHolding []string) {
+type captureState struct {
+	snapshots, generations, removed, discardedHolding, carried []string
+}
+
+func (d *fakeDisk) captureState() captureState {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	for s := range d.snapshots {
-		snapshots = append(snapshots, s)
+	state := captureState{
+		generations: slices.Clone(d.generations), removed: slices.Clone(d.removedGenerations),
+		discardedHolding: slices.Clone(d.discardedHolding), carried: slices.Clone(d.carried),
 	}
 
-	return snapshots, slices.Clone(d.generations), slices.Clone(d.removedGenerations),
-		slices.Clone(d.discardedHolding)
+	for s := range d.snapshots {
+		state.snapshots = append(state.snapshots, s)
+	}
+
+	slices.Sort(state.snapshots)
+
+	return state
 }
 
 func (d *fakeDisk) WithdrawRoot(_ context.Context, ref, name string) error {

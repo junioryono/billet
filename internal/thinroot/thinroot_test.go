@@ -137,6 +137,8 @@ func (s *fakeStore) DiscardRoot(_ context.Context, name string) error {
 
 func (s *fakeStore) PurgeTrash(context.Context) (int, error) { return 0, nil }
 
+func (s *fakeStore) RemoveRootGeneration(context.Context, string, string) error { return nil }
+
 // fakeHost is the device-mapper commands a pool's volumes need.
 type fakeHost struct {
 	mu sync.Mutex

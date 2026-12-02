@@ -47,12 +47,12 @@ func TestRealFirecrackerTeardownRemovesTheGenerationACaptureLostTheAnswerOf(t *t
 	}
 
 	res, err := resourcesOf(p.jailFor(builder))
-	if err != nil || res.Capture == "" {
-		t.Fatalf("the builder's jail records the capture's generation as %q (%v)", res.Capture, err)
+	if err != nil || len(res.Captures) != 1 {
+		t.Fatalf("the builder's jail records the capture's generations as %v (%v)", res.Captures, err)
 	}
 
-	if snaps := realSnapshots(t, env.disk, builder); len(snaps) != 1 || snaps[0] != res.Capture {
-		t.Fatalf("the builder's clone carries %v, want the lost snapshot %s", snaps, res.Capture)
+	if snaps := realSnapshots(t, env.disk, builder); len(snaps) != 1 || snaps[0] != res.Captures[0] {
+		t.Fatalf("the builder's clone carries %v, want the lost snapshot %s", snaps, res.Captures[0])
 	}
 
 	if _, err := p.Destroy(t.Context(), builder); err != nil {

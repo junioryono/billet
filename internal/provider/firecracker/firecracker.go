@@ -2295,7 +2295,7 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 	// A CAPTURE'S GENERATION BEFORE THE DISK, by the name the record holds, so the clone
 	// the discard moves to the trash carries no snapshot the trash would refuse it for
 	// (#1267); one that would not go keeps the jail, as a discard that fails does.
-	if err := p.removeCaptureGeneration(ctx, j, res); err != nil {
+	if err := p.removeCaptureGenerations(ctx, j, res); err != nil {
 		failures = append(failures, err)
 
 		return errors.Join(failures...)
@@ -2726,7 +2726,7 @@ func (p *Provider) unwind(
 	// is what turns that from an unattributable RBD orphan into retryable custody.
 	// A launch captures nothing, so its record names no capture's generation; one that
 	// did is removed first all the same, as Destroy removes it.
-	if err := p.removeCaptureGeneration(ctx, j, res); err != nil {
+	if err := p.removeCaptureGenerations(ctx, j, res); err != nil {
 		failures = append(failures, err)
 
 		return errors.Join(failures...)

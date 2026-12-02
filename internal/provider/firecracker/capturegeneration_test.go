@@ -37,29 +37,29 @@ func TestABuildersTeardownRemovesTheGenerationACaptureLostTheAnswerOf(t *testing
 
 	want := theInstance + "@" + fakeGeneration
 
-	if res.Capture != fakeGeneration {
-		t.Fatalf("the jail records the capture's generation as %q, want %q", res.Capture, fakeGeneration)
+	if !slices.Equal(res.Captures, []string{fakeGeneration}) {
+		t.Fatalf("the jail records the capture's generations as %v, want [%s]", res.Captures, fakeGeneration)
 	}
 
-	if snapshots, generations, _, _ := h.disk.captureState(); !slices.Equal(snapshots, []string{want}) ||
-		!slices.Equal(generations, []string{want}) {
-		t.Fatalf("the disk holds %v after being asked for %v, want the lost snapshot %s", snapshots, generations,
-			want)
+	if s := h.disk.captureState(); !slices.Equal(s.snapshots, []string{want}) ||
+		!slices.Equal(s.generations, []string{want}) {
+		t.Fatalf("the disk holds %v after being asked for %v, want the lost snapshot %s", s.snapshots,
+			s.generations, want)
 	}
 
 	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
 		t.Fatalf("Destroy: %v", err)
 	}
 
-	snapshots, _, removed, holding := h.disk.captureState()
+	s := h.disk.captureState()
 
-	if !slices.Equal(removed, []string{want}) {
-		t.Errorf("the teardown removed %v, want exactly %s", removed, want)
+	if !slices.Equal(s.removed, []string{want}) {
+		t.Errorf("the teardown removed %v, want exactly %s", s.removed, want)
 	}
 
-	if len(snapshots) != 0 || len(holding) != 0 {
-		t.Errorf("the clone was discarded still carrying %v (left %v), which the trash refuses to delete", holding,
-			snapshots)
+	if len(s.snapshots) != 0 || len(s.discardedHolding) != 0 {
+		t.Errorf("the clone was discarded still carrying %v (left %v), which the trash refuses to delete",
+			s.discardedHolding, s.snapshots)
 	}
 
 	if _, err := os.Stat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
@@ -84,8 +84,9 @@ func TestABuilderWhoseCaptureGenerationWouldNotGoIsKept(t *testing.T) {
 		t.Fatal("Capture succeeded though its snapshot's answer was lost")
 	}
 
-	if _, err := h.p.Destroy(t.Context(), theInstance); err == nil {
-		t.Fatal("Destroy reported success though the capture's generation would not go")
+	if _, err := h.p.Destroy(t.Context(), theInstance); err == nil ||
+		!strings.Contains(err.Error(), "Connection timed out") {
+		t.Fatalf("Destroy = %v, want the generation's removal refused", err)
 	}
 
 	h.disk.mu.Lock()
@@ -109,14 +110,18 @@ func TestABuilderWhoseCaptureGenerationWouldNotGoIsKept(t *testing.T) {
 		t.Fatalf("Destroy once the generation could go: %v", err)
 	}
 
-	if snapshots, _, _, holding := h.disk.captureState(); len(snapshots) != 0 || len(holding) != 0 {
-		t.Errorf("the generation was left (%v), or the clone discarded holding it (%v)", snapshots, holding)
+	if s := h.disk.captureState(); len(s.snapshots) != 0 || len(s.discardedHolding) != 0 {
+		t.Errorf("the generation was left (%v), or the clone discarded holding it (%v)", s.snapshots,
+			s.discardedHolding)
 	}
 }
 
-// A CAPTURE TRIED AGAIN SETTLES THE GENERATION THE FIRST RECORDED BEFORE NAMING ITS OWN
-// (#1267), so a half-made snapshot is never carried into the golden its retry publishes.
-func TestACaptureTriedAgainSettlesTheGenerationTheFirstLeft(t *testing.T) {
+// A CAPTURE TRIED AGAIN SETTLES EVERY GENERATION AN EARLIER ONE NAMED BEFORE NAMING ITS
+// OWN, AND KEEPS THEM ALL IN ITS RECORD (#1267): a half-made snapshot is never carried into
+// the golden its retry publishes, and one that lands after the retry found it absent is
+// still named for the teardown. (The fake's hold answers while its guest is paused, as a
+// real one does not; this is the retry that reaches the capture's record.)
+func TestACaptureTriedAgainSettlesTheGenerationsBeforeIt(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
@@ -140,23 +145,34 @@ func TestACaptureTriedAgainSettlesTheGenerationTheFirstLeft(t *testing.T) {
 		t.Fatalf("Capture tried again: %v", err)
 	}
 
-	snapshots, generations, removed, _ := h.disk.captureState()
+	s := h.disk.captureState()
 
-	if !slices.Equal(removed, []string{theInstance + "@" + first}) {
-		t.Errorf("the retry removed %v, want the first attempt's %s", removed, first)
+	if len(s.carried) != 0 {
+		t.Errorf("the retry's golden carried %v from its clone", s.carried)
 	}
 
-	if !slices.Equal(generations, []string{theInstance + "@" + first, theInstance + "@" + second}) {
-		t.Errorf("the disk was asked for %v, want the first and then the second", generations)
+	if !slices.Equal(s.removed, []string{theInstance + "@" + first}) {
+		t.Errorf("the retry removed %v, want the first attempt's %s", s.removed, first)
 	}
 
-	if len(snapshots) != 0 {
-		t.Errorf("the clone still carries %v into its golden", snapshots)
+	if !slices.Equal(s.generations, []string{theInstance + "@" + first, theInstance + "@" + second}) {
+		t.Errorf("the disk was asked for %v, want the first and then the second", s.generations)
 	}
 
 	res, err := resourcesOf(h.p.jailFor(theInstance))
-	if err != nil || res.Capture != second {
-		t.Errorf("the jail records %q (%v), want the retry's generation %s", res.Capture, err, second)
+	if err != nil || !slices.Equal(res.Captures, []string{first, second}) {
+		t.Errorf("the jail records %v (%v), want both attempts' generations", res.Captures, err)
+	}
+
+	// AND THE TEARDOWN ASKS FOR EVERY ONE AGAIN, absent on the store's proof.
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+
+	s = h.disk.captureState()
+	if !slices.Equal(s.removed, []string{theInstance + "@" + first, theInstance + "@" + first,
+		theInstance + "@" + second}) {
+		t.Errorf("the removals were %v, want the retry's, then the teardown's of both", s.removed)
 	}
 }
 
@@ -189,11 +205,48 @@ func TestACaptureWhoseGenerationCannotBeRecordedPausesNothing(t *testing.T) {
 		t.Fatalf("Capture = %v, want the generation's record refused", err)
 	}
 
-	if _, generations, _, _ := h.disk.captureState(); len(generations) != 0 {
-		t.Errorf("the disk was asked to create %v, which nothing records", generations)
+	if s := h.disk.captureState(); len(s.generations) != 0 {
+		t.Errorf("the disk was asked to create %v, which nothing records", s.generations)
 	}
 
 	if state := vmm.currentState(); state == statePaused {
 		t.Error("a capture that could not record its generation paused the guest")
+	}
+}
+
+// A RECORD THAT ONLY GROWS IS BOUNDED: past the most generations one build's captures may
+// name, a capture is refused before it names another, and its guest is not paused.
+func TestACaptureRefusesPastItsRecordsBound(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	_, vmm := h.launchGolden(t)
+
+	j := h.p.jailFor(theInstance)
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range maxCaptureAttempts {
+		res.Captures = append(res.Captures, fakeGeneration)
+	}
+
+	if err := h.p.writeResources(j, res); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err == nil ||
+		!strings.Contains(err.Error(), "the most one golden build's captures may") {
+		t.Fatalf("Capture = %v, want it refused past the record's bound", err)
+	}
+
+	if s := h.disk.captureState(); len(s.generations) != 0 {
+		t.Errorf("the disk was asked to create %v past the bound", s.generations)
+	}
+
+	if state := vmm.currentState(); state == statePaused {
+		t.Error("a capture refused past its bound paused the guest")
 	}
 }
