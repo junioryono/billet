@@ -34,6 +34,7 @@ func (c cephHomes) Attach(ctx context.Context, compute string, req agentauth.Hom
 	return node.HomeAttachment{
 		Guest:   agentauth.GuestHome{Kind: agentauth.HomeKindCephFS, Ceph: &home},
 		Storage: c.homes.Network(),
+		Where:   c.homes.WhereOf(home.FSID),
 	}, nil
 }
 

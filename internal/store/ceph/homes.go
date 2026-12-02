@@ -350,7 +350,13 @@ func (h *Homes) Where(ctx context.Context) (string, error) {
 		return "", errors.New("ceph: the monitor map names no fsid")
 	}
 
-	return "cephfs " + dump.FSID + " " + h.cfg.FS + "/" + h.cfg.Group, nil
+	return h.WhereOf(dump.FSID), nil
+}
+
+// WhereOf is Where's answer for the cluster fsid names: what a home given there says of
+// where it was given.
+func (h *Homes) WhereOf(fsid string) string {
+	return "cephfs " + fsid + " " + h.cfg.FS + "/" + h.cfg.Group
 }
 
 // fsidRe is a cluster's fsid, a UUID.

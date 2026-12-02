@@ -110,17 +110,25 @@ func TestTheWorkspaceAgentStartsTheCodingAgentOnlyWhereItCan(t *testing.T) {
 	start := "systemctl restart --no-block billet-guest-coding-agent.service"
 	fetches := []string{"check home", "fetch workspace-name", "fetch agent-conversation", start}
 
+	withConversation := []string{"check home", "fetch workspace-name", "fetch agent-conversation", "fetch agent-resume",
+		start}
+
 	for _, tc := range []struct {
-		name                     string
-		home, name_, conv        string
-		noAgent, noBillet, fails bool
-		calls                    []string
-		request                  string
+		name                      string
+		home, name_, conv, resume string
+		noAgent, noBillet, fails  bool
+		calls                     []string
+		request                   string
 	}{
 		{name: "a new conversation with its home", home: "1", name_: "feature-x", calls: fetches,
 			request: `{"checkout":"/work/acme/web","name":"feature-x","home":true}`},
-		{name: "a resumed conversation", home: "1", name_: "feature-x", conv: conversation, calls: fetches,
+		{name: "a new conversation under billet's id", home: "1", name_: "feature-x", conv: conversation,
+			calls:   withConversation,
 			request: `{"checkout":"/work/acme/web","name":"feature-x","conversation":"` + conversation + `","home":true}`},
+		{name: "a resumed conversation", home: "1", name_: "feature-x", conv: conversation, resume: "1",
+			calls: withConversation,
+			request: `{"checkout":"/work/acme/web","name":"feature-x","conversation":"` + conversation +
+				`","resume":true,"home":true}`},
 		{name: "no home configured", name_: "feature-x", calls: fetches,
 			request: `{"checkout":"/work/acme/web","name":"feature-x"}`},
 		{name: "a home said and not mounted", home: "missing", name_: "feature-x", calls: []string{"check home"}},
@@ -164,6 +172,7 @@ fetch() {
 	case "$1" in
 	workspace-name) [ -n "$NAME" ] || return 3; printf '%s' "$NAME" ;;
 	agent-conversation) [ -n "$CONV" ] || return 3; printf '%s' "$CONV" ;;
+	agent-resume) [ -n "$RESUME" ] || return 3; printf '%s' "$RESUME" ;;
 	*) return 3 ;;
 	esac
 }
@@ -179,7 +188,7 @@ echo after >>"$CALLS"
 `
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
-			cmd.Env = append(os.Environ(), "CALLS="+calls, "NAME="+tc.name_, "CONV="+tc.conv, "HOME_STATE="+tc.home,
+			cmd.Env = append(os.Environ(), "CALLS="+calls, "NAME="+tc.name_, "CONV="+tc.conv, "RESUME="+tc.resume, "HOME_STATE="+tc.home,
 				"GUEST_BILLET="+billet, "BILLET_AGENT_CLAUDE="+claude, "BILLET_AGENT_REQUEST="+request,
 				"FAILS="+map[bool]string{false: "0", true: "1"}[tc.fails])
 

@@ -243,6 +243,7 @@
     ],
     "name": "Command.workspace.name",
     "agent_conversation": "Command.workspace.agent_conversation",
+    "agent_resume": true,
     "home": {
       "backend": "Command.workspace.home.backend",
       "owner": {

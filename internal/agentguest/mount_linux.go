@@ -31,8 +31,6 @@ const procRoot = "/proc"
 // cephType is CephFS's filesystem type as the mount table names it.
 const cephType = "ceph"
 
-// mountTimeoutSeconds bounds the kernel client's mount: its mount_timeout, in seconds.
-const mountTimeoutSeconds = 15
 
 // ErrMounted is a target that already holds a CephFS mount.
 var ErrMounted = errors.New("agentguest: a home is already mounted there")
@@ -96,11 +94,8 @@ func Mount(home agentauth.Home, target string, uid, gid int) error {
 	}
 
 	source := home.Entity + "@" + home.FSID + "." + home.FS + "=" + home.Path
-	// MOUNT_TIMEOUT INSIDE THE NODE'S PUSH (20 s), so a cluster that does not answer ends
-	// the mount, and the receiver's next exchange is not queued behind the kernel's own
-	// default of 60 s.
-	data := "mon_addr=" + strings.Join(monitors, "/") + ",secret=" + home.Key.Reveal() +
-		",ms_mode=secure,noshare,mount_timeout=" + strconv.Itoa(mountTimeoutSeconds)
+	data := "mon_addr=" + strings.Join(monitors, "/") + ",secret=" + home.Key.Reveal() + "," +
+		strings.Join(mountOptions(), ",")
 
 	if err := unix.Mount(source, "/proc/self/fd/"+strconv.Itoa(fd), cephType, unix.MS_NOSUID|unix.MS_NODEV,
 		data); err != nil {

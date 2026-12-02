@@ -207,10 +207,12 @@ type WorkspaceCommand struct {
 	// (VersionHomes) are the kinds defined.
 	Deliveries WorkspaceDeliveries `json:"deliveries,omitempty"`
 	// Name is the workspace's name, and AgentConversation the conversation its agent
-	// resumes (a UUID; empty starts a new one): a start's, from VersionHomes (#1151), the
-	// agent's Remote Control session titled by the name.
+	// starts on (a UUID billet chose), resumed where AgentResume says so and begun under
+	// that id otherwise; empty lets the agent choose: a start's, from VersionHomes (#1151,
+	// #1037), the agent's Remote Control session titled by the name.
 	Name              string `json:"name,omitempty"`
 	AgentConversation string `json:"agent_conversation,omitempty"`
+	AgentResume       bool   `json:"agent_resume,omitempty"`
 	// Home is, on a workspace's destroy, the home whose key the node provisioned for this
 	// compute, revoked once its VMM is proved gone (#513, VersionHomes).
 	Home *HomeDelivery `json:"home,omitempty"`

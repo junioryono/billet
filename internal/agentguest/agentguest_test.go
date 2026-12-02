@@ -128,3 +128,15 @@ func TestNoAnswerIsAskedAgainUntilTheBudgetEnds(t *testing.T) {
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// THE HOME IS MOUNTED SECURE, ITS OWN, BOUNDED AND RECOVERING: the kernel client is given
+// exactly these options beside its monitors and key, recover_session=clean among them, so
+// a client the MDS blocklisted after a long drop reconnects by itself (2026-12-02).
+func TestTheHomeIsMountedWithTheseOptions(t *testing.T) {
+	t.Parallel()
+
+	want := []string{"ms_mode=secure", "noshare", "mount_timeout=15", "recover_session=clean"}
+	if got := mountOptions(); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("the home's mount options are %q, want %q", got, want)
+	}
+}

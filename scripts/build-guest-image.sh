@@ -1993,7 +1993,10 @@ check_home() {
 # done.
 start_agent() {
 	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} name name_read conversation conversation_read
-	local request=${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json} home=false
+	local request=${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json} home=false resume=false resume_read resume_value
+	# NO REQUEST BUT THIS START'S: one a golden or an earlier start left would otherwise be
+	# read by a restart of the unit whatever this start decides.
+	rm -f "$request" "$request.tmp"
 	if [ ! -x "$billet" ] || [ -z "$workspace_checkout" ]; then
 		return 0
 	fi
@@ -2035,10 +2038,26 @@ start_agent() {
 	if [ "$conversation_read" -ne 0 ]; then
 		conversation=
 	fi
+	# A NAMED CONVERSATION IS BEGUN UNDER BILLET'S ID, OR RESUMED where the host says so
+	# (agent-resume=1, #1037); absent is a new one.
+	if [ -n "$conversation" ]; then
+		while :; do
+			resume_read=0
+			resume_value=$(fetch agent-resume 2>/dev/null) || resume_read=$?
+			if [ "$resume_read" -eq 0 ] || [ "$resume_read" -eq 3 ]; then
+				break
+			fi
+			remint
+			sleep 5
+		done
+		if [ "$resume_read" -eq 0 ] && [ "$resume_value" = 1 ]; then
+			resume=true
+		fi
+	fi
 	if ! jq -n --arg checkout "$workspace_checkout" --arg name "$name" --arg conversation "$conversation" \
-		--argjson home "$home" \
+		--argjson home "$home" --argjson resume "$resume" \
 		'{checkout: $checkout, name: $name} + (if $conversation == "" then {} else {conversation: $conversation} end) +
-			(if $home then {home: true} else {} end)' >"$request.tmp" ||
+			(if $resume then {resume: true} else {} end) + (if $home then {home: true} else {} end)' >"$request.tmp" ||
 		! chmod 0644 "$request.tmp" || ! mv -f "$request.tmp" "$request"; then
 		rm -f "$request.tmp"
 		log "the coding agent's start could not be written, so it does not start"

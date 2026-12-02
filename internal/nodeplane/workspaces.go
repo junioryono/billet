@@ -169,7 +169,7 @@ func (p *Plane) WorkspaceCommand(
 	// an older one would decode the command leniently and start the workspace without its
 	// home. A destroy's home is no reason to hold the destroy: a node lets go of what its
 	// own record names, and one below this wire never attached a home to ignore.
-	if body.Deliveries.Has(nodeapi.DeliveryHome) || body.Name != "" || body.AgentConversation != "" {
+	if body.Deliveries.Has(nodeapi.DeliveryHome) || body.Name != "" || body.AgentConversation != "" || body.AgentResume {
 		pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
 	}
 

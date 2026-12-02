@@ -3,11 +3,12 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
+	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -170,11 +171,13 @@ func (r *Runner) holdHomeRecords() error {
 		return err
 	}
 
-	if !st.IsDir() || !ownedHere(st) {
-		return fmt.Errorf("%s is not a directory of this node's", r.homeRecords)
+	// REFUSED, NEVER MENDED: a directory another account could write may have lost a record,
+	// and a mode changed now cannot prove it never did.
+	if !st.IsDir() || !ownedHere(st) || st.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("%s is not a directory of this node's alone", r.homeRecords)
 	}
 
-	return os.Chmod(r.homeRecords, 0o700)
+	return nil
 }
 
 // readHomeRecord reads compute's record: found false only on proof there is none.
@@ -309,8 +312,11 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 
 	// FROM A PLACE OF ITS OWN EACH PASS, so a record that is never let go of is not first
 	// at every sweep, ahead of the ones after it.
-	start, failures := rand.IntN(len(recorded)), 0
-	recorded = append(recorded[start:], recorded[:start]...)
+	if start, err := rand.Int(rand.Reader, big.NewInt(int64(len(recorded)))); err == nil {
+		recorded = append(recorded[start.Int64():], recorded[:start.Int64()]...)
+	}
+
+	failures := 0
 
 	for _, compute := range recorded {
 		if ctx.Err() != nil {
@@ -337,9 +343,9 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 		case !found:
 			continue
 		case rec.Node != r.node:
-			// ANOTHER NODE'S RECORD is let go of only by a destroy naming its compute here.
-			r.log.Warn("a home record here names another node; it is let go of only by a destroy of its compute "+
-				"on this node", "compute", compute, "node", rec.Node)
+			// ANOTHER NODE'S RECORD is that node's to reconcile, or an operator's.
+			r.log.Warn("a home record here was written by another node; it is let go of only by that node, "+
+				"which gave its key, or by an operator", "compute", compute, "node", rec.Node)
 
 			continue
 		}
@@ -348,7 +354,9 @@ func (r *Runner) releaseUnchargedHomes(ctx context.Context, instances []*provide
 			r.log.Warn("could not let go of the home of a compute the ledger no longer charges; asked again at the "+
 				"next sweep", "compute", compute, "error", err)
 
-			if failures++; errors.Is(err, errStoreUnknown) || ctx.Err() != nil || failures >= releaseSweepFailures {
+			failures++
+
+			if errors.Is(err, errStoreUnknown) || ctx.Err() != nil || failures >= releaseSweepFailures {
 				return
 			}
 
@@ -416,9 +424,15 @@ func (r *Runner) releaseHome(ctx context.Context, compute string, hint *agentaut
 
 	// STILL THE SAME STORE AFTERWARDS: one whose configuration moved to another cluster
 	// while the revoke ran proved its absence somewhere the key may never have been.
-	if after, err := a.Where(ctx); err != nil || after != rec.Where {
-		return fmt.Errorf("detach %s's home: where this node's homes are changed or could not be told while it "+
-			"was revoked, so the record is kept: %w", compute, errors.Join(err, errors.New("asked again")))
+	after, err := a.Where(ctx)
+	if err != nil {
+		return fmt.Errorf("detach %s's home: after its revoke, %w, so the record is kept: %w", compute, errStoreUnknown,
+			err)
+	}
+
+	if after != rec.Where {
+		return fmt.Errorf("detach %s's home: this node's homes moved to %s while it was revoked, so the record is kept",
+			compute, after)
 	}
 
 	return r.forgetHome(compute)

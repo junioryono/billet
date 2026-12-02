@@ -270,6 +270,8 @@ Command.workspace.name tag omitempty
 Command.workspace.name string
 Command.workspace.agent_conversation tag omitempty
 Command.workspace.agent_conversation string
+Command.workspace.agent_resume tag omitempty
+Command.workspace.agent_resume bool
 Command.workspace.home tag omitempty
 Command.workspace.home pointer
 Command.workspace.home.backend string

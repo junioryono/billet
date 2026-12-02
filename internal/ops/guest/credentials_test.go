@@ -2,7 +2,9 @@ package guest
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -232,7 +234,14 @@ func TestTheAgentStartsOnAnExplicitConversation(t *testing.T) {
 		t.Errorf("a new conversation's argv = %q", got)
 	}
 
+	// A NEW CONVERSATION UNDER THE ID BILLET CHOSE (#1037), which it can resume elsewhere.
 	c.conversation = "550e8400-e29b-41d4-a716-446655440000"
+	if got := c.argv(); !slices.Equal(got, []string{"/usr/local/bin/claude", "--remote-control", "feature-x",
+		"--session-id", c.conversation}) {
+		t.Errorf("a new conversation under billet's id has argv %q", got)
+	}
+
+	c.resume = true
 	if got := c.argv(); !slices.Equal(got, []string{"/usr/local/bin/claude", "--remote-control", "feature-x",
 		"--resume", c.conversation}) {
 		t.Errorf("a resumed conversation's argv = %q", got)
@@ -242,6 +251,17 @@ func TestTheAgentStartsOnAnExplicitConversation(t *testing.T) {
 		if arg == "--continue" || arg == "-c" {
 			t.Errorf("the agent was started with %s", arg)
 		}
+	}
+
+	// A RESUME NAMING NO CONVERSATION IS NO START.
+	if err := (agentStartConfig{checkout: "/work/a/b", name: "x", resume: true}).check(); err == nil ||
+		!strings.Contains(err.Error(), "none is named") {
+		t.Errorf("a resume naming no conversation was checked as %v", err)
+	}
+
+	if req, err := parseAgentRequest([]byte(`{"checkout":"/work/a/b","name":"x","conversation":"` + c.conversation +
+		`","resume":true}`)); err != nil || !req.Resume {
+		t.Errorf("a resume's request parsed as %+v, %v", req, err)
 	}
 }
 
@@ -417,21 +437,27 @@ func mustMkdir(t *testing.T, dir string) {
 	}
 }
 
-// TWO STARTS FROM ONE IMAGE SET DIFFERENT PIDS, each drawn within the bounds, so forks of
-// one golden do not start their agents at one pid; a pid_max too small, or none, is said.
-func TestTwoAgentStartsScatterTheirPIDs(t *testing.T) {
-	t.Parallel()
+// A SCATTERED PID IS DRAWN WITHIN ITS BOUNDS WHERE THE KERNEL HAS ns_last_pid, and written
+// to the kernel's own file; a pid_max too small, or none, is said.
+func TestTheAgentsStartScattersItsPIDWithinBounds(t *testing.T) {
+	const pidMax = 4194304
 
-	var drawn []int
+	draw := func(t *testing.T, source io.Reader) int {
+		t.Helper()
 
-	for range 2 {
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "pid_max"), []byte("4194304\n"), 0o644); err != nil {
-			t.Fatal(err)
+		for name, value := range map[string]string{"pid_max": "4194304\n", "ns_last_pid": "1\n"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
 
-		if err := scatterPID(dir); err != nil {
-			t.Fatalf("scatter: %v", err)
+		scatterSource = source
+		how, err := scatterPID(t.Context(), dir)
+		scatterSource = rand.Reader
+
+		if err != nil || how != "ns_last_pid" {
+			t.Fatalf("scatter answered %q, %v", how, err)
 		}
 
 		raw, err := os.ReadFile(filepath.Join(dir, "ns_last_pid"))
@@ -440,28 +466,98 @@ func TestTwoAgentStartsScatterTheirPIDs(t *testing.T) {
 		}
 
 		pid, err := strconv.Atoi(string(raw))
-		if err != nil || pid < scatterLow || pid >= 4194304-scatterHeadroom {
-			t.Fatalf("ns_last_pid is %q, outside the bounds", raw)
+		if err != nil {
+			t.Fatalf("ns_last_pid is %q", raw)
 		}
 
-		drawn = append(drawn, pid)
+		return pid
 	}
 
-	if drawn[0] == drawn[1] {
-		t.Errorf("two starts from one image set the same pid %d", drawn[0])
+	if got := draw(t, bytes.NewReader(make([]byte, 64))); got != scatterLow {
+		t.Errorf("the lowest draw set %d, want %d", got, scatterLow)
 	}
 
-	for _, pidMax := range []string{"", "1000"} {
+	if got := draw(t, bytes.NewReader(bytes.Repeat([]byte{0xff, 0x00}, 64))); got < scatterLow ||
+		got >= pidMax-scatterHeadroom {
+		t.Errorf("a high draw set %d, outside [%d, %d)", got, scatterLow, pidMax-scatterHeadroom)
+	}
+
+	if a, b := draw(t, bytes.NewReader([]byte{0, 0, 1, 0})), draw(t, bytes.NewReader([]byte{0, 0, 2, 0})); a == b {
+		t.Errorf("two different draws set the same pid %d", a)
+	}
+
+	for _, pidMaxText := range []string{"", "1000"} {
 		dir := t.TempDir()
-		if pidMax != "" {
-			if err := os.WriteFile(filepath.Join(dir, "pid_max"), []byte(pidMax), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "ns_last_pid"), []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if pidMaxText != "" {
+			if err := os.WriteFile(filepath.Join(dir, "pid_max"), []byte(pidMaxText), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
 
-		if err := scatterPID(dir); err == nil {
-			t.Errorf("a pid_max of %q was scattered in", pidMax)
+		if _, err := scatterPID(t.Context(), dir); err == nil {
+			t.Errorf("a pid_max of %q was scattered in", pidMaxText)
 		}
+	}
+}
+
+// WHERE THE KERNEL HAS NO ns_last_pid (every guest kernel billet ships, 2026-12-02), THE
+// START FORKS A DRAWN COUNT OF THROWAWAY PROCESSES: the next pid moves by at least that
+// many, two starts drawing different counts end at different pids, none is made in place
+// of the kernel's file, and the most it forks takes bounded time.
+func TestAKernelWithoutNsLastPIDIsScatteredByForks(t *testing.T) {
+	next := func(t *testing.T) int {
+		t.Helper()
+
+		cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", "exit 0")
+		if err := cmd.Run(); err != nil {
+			t.Fatal(err)
+		}
+
+		return cmd.Process.Pid
+	}
+
+	scatter := func(t *testing.T, count uint16) (int, int, time.Duration) {
+		t.Helper()
+
+		dir := t.TempDir()
+		before := next(t)
+
+		scatterSource = bytes.NewReader([]byte{byte(count >> 8), byte(count)})
+		began := time.Now()
+		how, err := scatterPID(t.Context(), dir)
+		took := time.Since(began)
+		scatterSource = rand.Reader
+
+		if err != nil || !strings.Contains(how, "throwaway processes") {
+			t.Fatalf("a kernel without ns_last_pid was scattered by %q, %v", how, err)
+		}
+
+		if _, err := os.Stat(filepath.Join(dir, "ns_last_pid")); err == nil {
+			t.Error("a scatter made an ns_last_pid the kernel does not have")
+		}
+
+		return before, next(t), took
+	}
+
+	before, after, _ := scatter(t, 600)
+	if moved := after - before; moved < 600 && moved > 0 {
+		t.Errorf("the next pid moved %d after 600 throwaway processes, want at least 600", moved)
+	}
+
+	_, first, _ := scatter(t, 100)
+	_, second, _ := scatter(t, 1000)
+
+	if first == second {
+		t.Errorf("two starts drawing different counts ended at the same pid %d", first)
+	}
+
+	// THE MOST IT FORKS, BOUNDED: a failure guard on time, never a condition.
+	if _, _, took := scatter(t, scatterForks-1); took > 30*time.Second {
+		t.Errorf("forking %d throwaway processes took %v", scatterForks-1, took)
 	}
 }
 
@@ -482,7 +578,7 @@ func TestTheAgentsStartScattersItsPIDFirst(t *testing.T) {
 
 	body, _, _ = strings.Cut(body, "\n}\n")
 
-	scatter, start := strings.Index(body, "scatterPID(procSysKernel)"), strings.Index(body, `exec.CommandContext(ctx, "/bin/sh"`)
+	scatter, start := strings.Index(body, "scatterPID(ctx, procSysKernel)"), strings.Index(body, `exec.CommandContext(ctx, "/bin/sh"`)
 	if scatter < 0 || start < 0 || scatter > start {
 		t.Errorf("agentStart does not scatter its pid before it starts the agent (at %d, start at %d)", scatter, start)
 	}

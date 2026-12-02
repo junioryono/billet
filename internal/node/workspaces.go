@@ -495,7 +495,7 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 		Organisation: cmd.Organisation, Repository: cmd.Repository,
 		PreviewPorts: slices.Clone(cmd.Network.PreviewPorts),
 		Deliveries:   deliveries,
-		Name:         cmd.Name, AgentConversation: cmd.AgentConversation,
+		Name:         cmd.Name, AgentConversation: cmd.AgentConversation, AgentResume: cmd.AgentResume,
 	}
 
 	for _, p := range cmd.Network.Previews {
@@ -890,7 +890,7 @@ func (r *Runner) releaseFailedHome(ctx context.Context, compute string, failed e
 	}
 
 	// A COMPUTE THAT IS NOT ONE WAS NEVER RECORDED, and nothing is asked of it.
-	if workspace.CheckID(compute) != nil {
+	if valid := workspace.CheckID(compute) == nil; !valid {
 		return nil
 	}
 
@@ -1077,7 +1077,7 @@ func (r *Runner) checkStart(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceComma
 	starts := nodeapi.LaunchesWorkspace(kind)
 
 	switch {
-	case !starts && (cmd.Name != "" || cmd.AgentConversation != ""):
+	case !starts && (cmd.Name != "" || cmd.AgentConversation != "" || cmd.AgentResume):
 		return fmt.Errorf("the %s names an agent's start, which only a workspace's start does", kind)
 	case cmd.Name != "":
 		if err := workspace.CheckName(cmd.Name); err != nil {
@@ -1087,6 +1087,10 @@ func (r *Runner) checkStart(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceComma
 
 	if cmd.AgentConversation != "" && (cmd.Name == "" || !conversationRule.MatchString(cmd.AgentConversation)) {
 		return errors.New("the command's conversation is not a lower-case UUID beside the workspace's name")
+	}
+
+	if cmd.AgentResume && cmd.AgentConversation == "" {
+		return errors.New("the command resumes a conversation it does not name")
 	}
 
 	if home != nil {

@@ -39,6 +39,9 @@ type HomeAttachment struct {
 	Guest agentauth.GuestHome
 	// Storage is the network the guest reaches its home on, which its egress is given.
 	Storage []netip.Prefix
+	// Where is where the attacher gave it, in Where's terms: a home given anywhere but
+	// where the record says is not delivered.
+	Where string
 }
 
 // WithHomes gives this node the home backends it provisions, by kind, and the
@@ -93,8 +96,14 @@ func (r *Runner) attachHome(ctx context.Context, compute string, req agentauth.H
 		return HomeAttachment{}, fmt.Errorf("attach the owner's home: %w", err)
 	}
 
-	// STILL THE STORE THE RECORD NAMES: one whose configuration moved while the home was
-	// given may have given it elsewhere, and its guest is given nothing; the record stays.
+	// STILL THE STORE THE RECORD NAMES, by what the home itself says and by the store's
+	// answer after: one whose configuration moved while the home was given may have given
+	// it elsewhere, and its guest is given nothing; the record stays.
+	if att.Where != where {
+		return HomeAttachment{}, fmt.Errorf("attach the owner's home: it was given at %s, and the record says %s, so "+
+			"it is not delivered", att.Where, where)
+	}
+
 	if after, err := a.Where(ctx); err != nil || after != where {
 		return HomeAttachment{}, fmt.Errorf("attach the owner's home: where its store is changed or could not be told "+
 			"while it was given, so it is not delivered: %w", errors.Join(err, errors.New("asked again")))

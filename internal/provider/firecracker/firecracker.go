@@ -1644,6 +1644,10 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 
 		if spec.Workspace.AgentConversation != "" {
 			billet["agent-conversation"] = spec.Workspace.AgentConversation
+
+			if spec.Workspace.AgentResume {
+				billet["agent-resume"] = "1"
+			}
 		}
 
 		// A HOME COMES, BY ITS KIND ALONE (#513): its key reaches the guest only by its

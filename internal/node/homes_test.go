@@ -48,6 +48,8 @@ type recordingHomes struct {
 	whereAfterAttach string
 	attachedOnce     bool
 	attempts         int
+	// givenWhere, when set, is where an attach says it gave its home.
+	givenWhere string
 }
 
 func (h *recordingHomes) Where(context.Context) (string, error) {
@@ -60,19 +62,21 @@ func (h *recordingHomes) Where(context.Context) (string, error) {
 		return "", h.whereErr
 	}
 
-	if h.detachedOnce && h.whereAfterDetach != "" {
-		return h.whereAfterDetach, nil
+	return h.whereNow(), nil
+}
+
+// whereNow is where the homes are now, under h.mu.
+func (h *recordingHomes) whereNow() string {
+	switch {
+	case h.detachedOnce && h.whereAfterDetach != "":
+		return h.whereAfterDetach
+	case h.attachedOnce && h.whereAfterAttach != "":
+		return h.whereAfterAttach
+	case h.where == "":
+		return "cephfs homes/billet"
 	}
 
-	if h.attachedOnce && h.whereAfterAttach != "" {
-		return h.whereAfterAttach, nil
-	}
-
-	if h.where == "" {
-		return "cephfs homes/billet", nil
-	}
-
-	return h.where, nil
+	return h.where
 }
 
 func (h *recordingHomes) Attach(_ context.Context, compute string, req agentauth.HomeRequest) (HomeAttachment,
@@ -100,7 +104,22 @@ func (h *recordingHomes) Attach(_ context.Context, compute string, req agentauth
 			Key: homeKeyForTest,
 		}},
 		Storage: []netip.Prefix{netip.MustParsePrefix("10.20.0.0/24")},
+		Where:   h.givenAt(),
 	}, nil
+}
+
+// givenAt is where an attach gives its home, under h.mu: where the homes were before it,
+// or givenWhere when a test says the attach gave it elsewhere.
+func (h *recordingHomes) givenAt() string {
+	if h.givenWhere != "" {
+		return h.givenWhere
+	}
+
+	if h.where == "" {
+		return "cephfs homes/billet"
+	}
+
+	return h.where
 }
 
 func (h *recordingHomes) Detach(_ context.Context, compute string, req agentauth.HomeRequest) error {
@@ -526,6 +545,12 @@ func TestAHomeAndAnAgentsStartAreCheckedWhole(t *testing.T) {
 		"a conversation with no name": {nodeapi.CommandWorkspaceLaunch, func(c *nodeapi.WorkspaceCommand) {
 			c.AgentConversation = "550e8400-e29b-41d4-a716-446655440000"
 		}, "lower-case UUID"},
+		"a resume naming no conversation": {nodeapi.CommandWorkspaceLaunch, func(c *nodeapi.WorkspaceCommand) {
+			c.Name, c.AgentResume = "feature-x", true
+		}, "does not name"},
+		"a resume on a destroy": {nodeapi.CommandWorkspaceDestroy, func(c *nodeapi.WorkspaceCommand) {
+			c.AgentResume = true
+		}, "only a workspace's start"},
 	} {
 		homes := &recordingHomes{}
 		r, host := homesRunner(t, nil, homes)
@@ -1099,5 +1124,59 @@ func TestASweepStopsAfterAFewFailedReleases(t *testing.T) {
 
 	if attempts != releaseSweepFailures {
 		t.Errorf("a sweep asked %d failing releases, want %d before it stopped", attempts, releaseSweepFailures)
+	}
+}
+
+// A HOME THE ATTACH SAYS IT GAVE ELSEWHERE THAN THE RECORD IS NOT DELIVERED, even where the
+// store's answer after says the record's place: a configuration that moved and moved back
+// would otherwise hide a key given on another cluster.
+func TestAHomeGivenElsewhereThanItsRecordIsNotDelivered(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
+
+	homes := &recordingHomes{givenWhere: "cephfs other-cluster homes/billet"}
+	r, host := homesRunner(t, nil, homes)
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+	if res.OK || !strings.Contains(res.Error, "was given at cephfs other-cluster") {
+		t.Errorf("a start whose home was given elsewhere answered %+v", res)
+	}
+
+	if len(host.specs()) != 0 {
+		t.Error("a home given elsewhere than its record was delivered")
+	}
+}
+
+// A RECORDS DIRECTORY OTHERS COULD WRITE IS REFUSED BY A START, NEVER MENDED: a mode
+// changed now cannot prove no record was lost while it could be written.
+func TestAStartRefusesARecordsDirectoryOthersCouldWrite(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
+
+	homes := &recordingHomes{}
+	r, _ := homesRunner(t, nil, homes)
+
+	if err := r.holdHomeRecords(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(r.homeRecords, 0o777); err != nil {
+		t.Fatal(err)
+	}
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false); res.OK {
+		t.Errorf("a start over a records directory others could write answered %+v", res)
+	}
+
+	if attached, _ := homes.seen(); len(attached) != 0 {
+		t.Errorf("a home was given over a records directory others could write: %v", attached)
+	}
+
+	if st, err := os.Stat(r.homeRecords); err != nil || st.Mode().Perm() != 0o777 {
+		t.Errorf("the directory's mode was mended to %v (%v)", st.Mode().Perm(), err)
 	}
 }

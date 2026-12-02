@@ -50,9 +50,10 @@ type WorkspaceSpec struct {
 	// Name is the workspace's name, which its agent's Remote Control session is titled
 	// (#1151); empty names none, and the guest starts no agent.
 	Name string
-	// AgentConversation is the conversation its agent resumes, a UUID, or empty for a
-	// new one (#1037).
+	// AgentConversation is the conversation its agent starts on, a UUID billet chose, or
+	// empty to let the agent choose; AgentResume resumes it rather than begins it (#1037).
 	AgentConversation string
+	AgentResume       bool
 }
 
 // WorkspaceDeliveries is what a workspace's guest is handed at its delivery stage: a

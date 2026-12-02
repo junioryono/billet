@@ -186,6 +186,8 @@ func TestAHomeAndAnAgentsStartAreTakenOnlyOnTheirWire(t *testing.T) {
 		"a conversation": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch,
 			Workspace: &nodeapi.WorkspaceCommand{Compute: compute,
 				AgentConversation: "550e8400-e29b-41d4-a716-446655440000"}}},
+		"a resume": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceLaunch,
+			Workspace: &nodeapi.WorkspaceCommand{Compute: compute, AgentResume: true}}},
 		"a destroy's home": {cmd: nodeapi.Command{Kind: nodeapi.CommandWorkspaceDestroy,
 			Workspace: &nodeapi.WorkspaceCommand{Compute: compute, Home: home}}, olderTook: true},
 	} {

@@ -84,7 +84,10 @@ func TestAHomeIsPushedAfterReleaseAndBeforeTheCheckout(t *testing.T) {
 
 	_, r, launch := homeHarness(t)
 
-	if _, err := launch(aHomeSpec(t)); err != nil {
+	spec := aHomeSpec(t)
+	spec.Workspace.AgentConversation, spec.Workspace.AgentResume = "550e8400-e29b-41d4-a716-446655440000", true
+
+	if _, err := launch(spec); err != nil {
 		t.Fatalf("LaunchWorkspace: %v", err)
 	}
 
@@ -122,6 +125,15 @@ func TestAHomeIsPushedAfterReleaseAndBeforeTheCheckout(t *testing.T) {
 
 	if got := metadataValue(body, "workspace-name"); got != "feature-x" {
 		t.Errorf("the restore's metadata names the workspace %v", got)
+	}
+
+	// THE CONVERSATION BILLET CHOSE, AND THAT IT IS RESUMED (#1037).
+	if got := metadataValue(body, "agent-conversation"); got != "550e8400-e29b-41d4-a716-446655440000" {
+		t.Errorf("the restore's metadata names the conversation %v", got)
+	}
+
+	if got := metadataValue(body, "agent-resume"); got != "1" {
+		t.Errorf("the restore's metadata says resume %v, want 1", got)
 	}
 
 	if got := metadataValue(body, "deliveries"); got != "[]" {

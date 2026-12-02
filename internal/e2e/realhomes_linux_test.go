@@ -456,10 +456,18 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 
 		// CLAUDE ITSELF, under Remote Control by the workspace's name: not merely something
 		// long-lived in the pane with the same environment.
-		if out, status := shells["home-a"].run(t, "pid=$("+session+" list-panes -t =billet-agent -F '#{pane_pid}'); "+
-			"sudo readlink /proc/$pid/exe; sudo cat /proc/$pid/cmdline | tr '\\0' ' '"); status != "0" ||
-			!strings.HasPrefix(out, "/usr/local/bin/claude\n") || !strings.Contains(out, "--remote-control home-a") {
-			t.Errorf("home-a's pane does not run the coding agent under its workspace's name (%s): %s", status, out)
+		// EXACT ARGUMENTS, one a line: home-a2, the owner's other workspace, is not home-a.
+		out, status := shells["home-a"].run(t, "pid=$("+session+" list-panes -t =billet-agent -F '#{pane_pid}'); "+
+			"sudo readlink /proc/$pid/exe; sudo cat /proc/$pid/cmdline | tr '\\0' '\\n'")
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+
+		named := false
+		for i := 1; i+1 < len(lines); i++ {
+			named = named || (strings.TrimSpace(lines[i]) == "--remote-control" && strings.TrimSpace(lines[i+1]) == "home-a")
+		}
+
+		if status != "0" || len(lines) == 0 || strings.TrimSpace(lines[0]) != "/usr/local/bin/claude" || !named {
+			t.Errorf("home-a's pane does not run the coding agent under its workspace's name (%s): %q", status, lines)
 		}
 
 		if out, status := shells["home-a"].run(t, "readlink /home/runner/.codex/auth.json /home/runner/.codex/config.toml"); status != "0" ||

@@ -2084,7 +2084,7 @@ func execute(
 			res.Error = fmt.Sprintf("command %q delivers secrets to a workspace, which needs protocol %d, and "+
 				"this registration negotiated %d", cmd.Kind, nodeapi.VersionWorkspaceSecrets, negotiated)
 		case (cmd.Workspace.Deliveries.Has(nodeapi.DeliveryHome) || cmd.Workspace.Name != "" ||
-			cmd.Workspace.AgentConversation != "") && negotiated < nodeapi.VersionHomes:
+			cmd.Workspace.AgentConversation != "" || cmd.Workspace.AgentResume) && negotiated < nodeapi.VersionHomes:
 			// A HOME AND AN AGENT'S START ONLY ON THE WIRE THAT CARRIES THEM (#513), for the
 			// same reason. A destroy's home is not refused: this node lets go of what its own
 			// record names, and the field is only a hint.

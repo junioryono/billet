@@ -98,7 +98,7 @@ func agent(ctx context.Context, env cli.Env, args []string) error {
 // agentStartConfig is what one start of the agent is.
 type agentStartConfig struct {
 	checkout, name, conversation, user, claude, tmux, secrets, state string
-	home                                                             bool
+	home, resume                                                     bool
 }
 
 // check refuses a start that is not one: a checkout that is no absolute directory, a
@@ -112,6 +112,8 @@ func (c agentStartConfig) check() error {
 		return errors.New("--name is the workspace's name as the control plane spells one")
 	case c.conversation != "" && !conversationRe.MatchString(c.conversation):
 		return errors.New("--conversation is a conversation's id, a lower-case UUID")
+	case c.resume && c.conversation == "":
+		return errors.New("--resume resumes the conversation --conversation names, and none is named")
 	}
 
 	if st, err := os.Stat(c.checkout); err != nil || !st.IsDir() {
@@ -187,13 +189,58 @@ const (
 	scatterHeadroom = 4096
 )
 
-// scatterPID sets the guest's last allocated pid to one drawn from a strong random source
-// between scatterLow and pid_max less scatterHeadroom, so the next processes, the agent's
-// among them, take pids no other workspace from the same golden can predict or share
-// (2026-12-02: Claude Code names sessions/<pid>.json and <pid>.<hash>.key in its
-// configuration directory, which every workspace of an owner shares).
-func scatterPID(dir string) error {
-	raw, err := os.ReadFile(filepath.Join(dir, "pid_max")) //nolint:gosec // G304: the kernel's own setting.
+// scatterForks bounds the throwaway processes a kernel with no ns_last_pid is scattered by.
+const scatterForks = 4096
+
+// scatterPID moves the guest's next pids to a place drawn from a strong random source, so
+// the agent's is not the one every fork of its golden would start it at (2026-12-02: Claude
+// Code names sessions/<pid>.json and <pid>.<hash>.key in its configuration directory,
+// which every workspace of an owner shares). Where the kernel has ns_last_pid
+// (CONFIG_CHECKPOINT_RESTORE), it is set to a pid between scatterLow and pid_max less
+// scatterHeadroom; where it has none, which every guest kernel billet ships today, a count
+// in [0, scatterForks) of throwaway processes is forked, about 0.4 s, which makes two
+// agents of one golden sharing a pid about a 1-in-4096 event. It answers which it did.
+func scatterPID(ctx context.Context, dir string) (string, error) {
+	switch _, err := os.Stat(filepath.Join(dir, "ns_last_pid")); {
+	case err == nil:
+		return "ns_last_pid", setLastPID(dir)
+	case !errors.Is(err, os.ErrNotExist):
+		return "", fmt.Errorf("read ns_last_pid: %w", err)
+	}
+
+	n, err := rand.Int(scatterSource, big.NewInt(scatterForks))
+	if err != nil {
+		return "", fmt.Errorf("draw a count: %w", err)
+	}
+
+	if err := forkThrowaways(ctx, int(n.Int64())); err != nil {
+		return "", err
+	}
+
+	return n.String() + " throwaway processes (this kernel has no ns_last_pid)", nil
+}
+
+// forkThrowaways forks n processes that exit at once, each taking the next pid.
+func forkThrowaways(ctx context.Context, n int) error {
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `i=0
+while [ "$i" -lt "$1" ]; do
+	: &
+	i=$((i + 1))
+done
+wait`, "billet-scatter", strconv.Itoa(n))
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("fork %d throwaway processes: %w", n, err)
+	}
+
+	return nil
+}
+
+// setLastPID sets the kernel's ns_last_pid in dir to a pid drawn between scatterLow and
+// pid_max less scatterHeadroom.
+func setLastPID(dir string) error {
+	raw, err := os.ReadFile(filepath.Join(dir, "pid_max"))
 	if err != nil {
 		return fmt.Errorf("read pid_max: %w", err)
 	}
@@ -203,31 +250,51 @@ func scatterPID(dir string) error {
 		return fmt.Errorf("pid_max is %q, too small to scatter in", bounded(strings.TrimSpace(string(raw)), 32))
 	}
 
-	n, err := rand.Int(rand.Reader, big.NewInt(int64(limit-scatterHeadroom-scatterLow)))
+	n, err := rand.Int(scatterSource, big.NewInt(int64(limit-scatterHeadroom-scatterLow)))
 	if err != nil {
 		return fmt.Errorf("draw a pid: %w", err)
 	}
 
 	last := strconv.FormatInt(n.Int64()+scatterLow, 10)
 
-	if err := os.WriteFile(filepath.Join(dir, "ns_last_pid"), []byte(last), 0o644); err != nil { //nolint:gosec // G306: the kernel's own setting.
+	// THE KERNEL'S OWN FILE, NEVER ONE MADE HERE: a kernel without checkpoint and restore
+	// (CONFIG_CHECKPOINT_RESTORE) has no ns_last_pid, and a file written in its place would
+	// scatter nothing and say it had.
+	f, err := os.OpenFile(filepath.Join(dir, "ns_last_pid"), os.O_WRONLY, 0)
+	if err != nil {
+		return fmt.Errorf("set ns_last_pid, which this kernel may not have (CONFIG_CHECKPOINT_RESTORE): %w", err)
+	}
+
+	_, werr := f.WriteString(last)
+	if err := errors.Join(werr, f.Close()); err != nil {
 		return fmt.Errorf("set ns_last_pid: %w", err)
 	}
 
 	return nil
 }
 
+// scatterSource is where a scattered pid is drawn from; a variable so a test draws known
+// values.
+var scatterSource io.Reader = rand.Reader
+
 // socket is the agent's own tmux server's socket, which its owner attaches with
 // `tmux -S /run/billet/agent/tmux.sock attach -t billet-agent`.
 func (c agentStartConfig) socket() string { return filepath.Join(c.state, "tmux.sock") }
 
-// argv is the agent's own command line: in Remote Control under the workspace's name, on
-// the conversation named, or a new one. NEVER --continue: a workspace starts on the
-// conversation it was asked for, never whichever ran last in its directory.
+// argv is the agent's own command line: in Remote Control under the workspace's name,
+// resuming the conversation named, beginning one under the id named, or a new one the
+// agent names. NEVER --continue: a workspace starts on the conversation it was asked for,
+// never whichever ran last in its directory.
 func (c agentStartConfig) argv() []string {
 	argv := []string{c.claude, "--remote-control", c.name}
-	if c.conversation != "" {
+
+	switch {
+	case c.conversation != "" && c.resume:
 		argv = append(argv, "--resume", c.conversation)
+	case c.conversation != "":
+		// A NEW CONVERSATION UNDER THE ID BILLET CHOSE, which it records against the
+		// workspace and resumes elsewhere by (#1037).
+		argv = append(argv, "--session-id", c.conversation)
 	}
 
 	return argv
@@ -240,6 +307,7 @@ type agentRequest struct {
 	Checkout     string `json:"checkout"`
 	Name         string `json:"name"`
 	Conversation string `json:"conversation,omitempty"`
+	Resume       bool   `json:"resume,omitempty"`
 	Home         bool   `json:"home,omitempty"`
 }
 
@@ -271,7 +339,7 @@ func readAgentRequest(path string, c *agentStartConfig) error {
 		return err
 	}
 
-	c.checkout, c.name, c.conversation, c.home = req.Checkout, req.Name, req.Conversation, req.Home
+	c.checkout, c.name, c.conversation, c.resume, c.home = req.Checkout, req.Name, req.Conversation, req.Resume, req.Home
 
 	return nil
 }
@@ -310,7 +378,8 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	request := fs.String("request", "", "read the checkout, name, conversation and home from this file of root's")
 	fs.StringVar(&c.checkout, "checkout", "", "the workspace's checkout, where the agent starts (required)")
 	fs.StringVar(&c.name, "name", "", "the workspace's name, the agent's Remote Control session's (required)")
-	fs.StringVar(&c.conversation, "conversation", "", "the conversation to resume; empty starts a new one")
+	fs.StringVar(&c.conversation, "conversation", "", "the conversation the agent starts on; empty lets it choose")
+	fs.BoolVar(&c.resume, "resume", false, "resume the conversation rather than begin it")
 	fs.BoolVar(&c.home, "home", false, "the owner's home is mounted, and the agent's configuration is in it")
 	fs.StringVar(&c.user, "user", defaultSecretsUser, "the workspace's account, which the agent runs as")
 	fs.StringVar(&c.claude, "claude", defaultClaude, "the agent's executable")
@@ -380,9 +449,11 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// A PID OF ITS OWN: Claude Code names a live session's files in the shared home by its
 	// pid, and forks of one golden would otherwise start their agents at the same one and
 	// share those files. A failure is said and the agent still starts.
-	if err := scatterPID(procSysKernel); err != nil {
+	if how, err := scatterPID(ctx, procSysKernel); err != nil {
 		_, _ = fmt.Fprintf(env.Stderr, "the agent's pid is not scattered, so it may share a session file with "+
 			"another workspace's: %v\n", err)
+	} else {
+		_, _ = fmt.Fprintf(env.Stdout, "scattered the agent's pid by %s\n", how)
 	}
 
 	cmd := exec.CommandContext(ctx, "/bin/sh", shellArgs...)
