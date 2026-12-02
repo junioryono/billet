@@ -83,7 +83,7 @@ func (g GuestHome) Validate() error {
 // guestHomeDocument is a guest's home as its receiver reads it, the one shape with the
 // key in it.
 type guestHomeDocument struct {
-	Kind string        `json:"kind"`
+	Kind string           `json:"kind"`
 	Ceph *homeDocument    `json:"cephfs,omitempty"`
 	NFS  *nfsHomeDocument `json:"nfs,omitempty"`
 }

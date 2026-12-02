@@ -166,7 +166,16 @@ func checkoutHarness(t *testing.T) (*harness, *workspaceHost) {
 func checkoutHarnessHolding(t *testing.T) (*harness, *workspaceHost, *heldDisks) {
 	t.Helper()
 
-	h, w, _ := workspaceHarness(t)
+	h, w, held, _ := checkoutHarnessOn(t)
+
+	return h, w, held
+}
+
+// checkoutHarnessOn is checkoutHarnessHolding with the namespace its workspace is made in.
+func checkoutHarnessOn(t *testing.T) (*harness, *workspaceHost, *heldDisks, *fakeNS) {
+	t.Helper()
+
+	h, w, ns := workspaceHarness(t)
 
 	held := &heldDisks{open: map[string]int{}}
 	h.p.openDisk = func(device string) (diskHandle, error) {
@@ -191,7 +200,7 @@ func checkoutHarnessHolding(t *testing.T) (*harness, *workspaceHost, *heldDisks)
 		return theCheckoutBytes, nil
 	}
 
-	return h, w, held
+	return h, w, held, ns
 }
 
 // aCheckoutSpec is a workspace launch with its own checkout that should succeed.

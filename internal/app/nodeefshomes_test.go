@@ -1,0 +1,243 @@
+package app
+
+import (
+	"errors"
+	"net"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/efstunnel"
+	"github.com/junioryono/billet/internal/node"
+	"github.com/junioryono/billet/internal/nodeapi"
+)
+
+// nodeEFS is a node's node.efs_homes, the file system efsRequest names.
+var nodeEFS = config.NodeEFSHomesConfig{Region: "us-west-2", FileSystemID: "fs-0123456789abcdef0"}
+
+// efsRequest is an owner's EFS home at access point ap with uid, under a credential
+// whose access key is key.
+func efsRequest(ap string, uid int64, key string) agentauth.HomeRequest {
+	return agentauth.HomeRequest{Backend: config.HomesEFS, Owner: agentauth.Owner{Org: 42, User: 7},
+		EFS: &agentauth.EFSHome{FileSystem: nodeEFS.FileSystemID, Region: nodeEFS.Region, AccessPoint: ap,
+			AccessPointARN: "arn:aws:elasticfilesystem:us-west-2:123456789012:access-point/" + ap,
+			MountTargets:   []netip.Addr{netip.MustParseAddr("10.2.0.10")}, UID: uid, AccessKeyID: key,
+			SecretAccessKey: "secretEXAMPLEEXAMPLE", SessionToken: "tokenEXAMPLE",
+			ExpiresAt: time.Date(2026, 12, 2, 5, 0, 0, 0, time.UTC)}}
+}
+
+const (
+	apA = "fsap-0123456789abcdef0"
+	apB = "fsap-00000000000000000"
+)
+
+// AN EFS HOME IS ATTACHED AS AN NFS HOME ITS GUEST MOUNTS WITH NO CREDENTIAL, carried by
+// a tunnel of the compute's own, at the place the node's config names, which Where says
+// before and after.
+func TestAnEFSHomeIsAttachedAsATunnelledNFSHome(t *testing.T) {
+	t.Parallel()
+
+	e := newEFSHomes(nodeEFS)
+
+	where, err := e.Where(t.Context())
+	if err != nil || where != nodeEFS.EFSHomesWhere() {
+		t.Fatalf("Where = %q, %v; want %q", where, err, nodeEFS.EFSHomesWhere())
+	}
+
+	att, err := e.Attach(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE01"))
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+
+	want := agentauth.NFSHome{Port: agentauth.NFSPort, FileSystem: nodeEFS.FileSystemID, AccessPoint: apA,
+		UID: 1_000_000_001}
+
+	switch {
+	case att.Guest.Kind != agentauth.HomeKindNFS || att.Guest.NFS == nil || *att.Guest.NFS != want:
+		t.Errorf("the guest's home is %v, want the nfs home %v", att.Guest, want)
+	case att.Guest.Ceph != nil || len(att.Storage) > 0:
+		t.Errorf("the nfs home carries a cephfs document or a storage network: %v %v", att.Guest, att.Storage)
+	case att.Tunnel == nil:
+		t.Error("the nfs home is carried by no tunnel")
+	case att.Where != where:
+		t.Errorf("the home was given at %q, and Where says %q", att.Where, where)
+	}
+
+	// WHAT THE GUEST IS HANDED CARRIES NOTHING OF THE CREDENTIAL, nor could it.
+	if err := att.Guest.Validate(); err != nil {
+		t.Errorf("the guest's home is not one it mounts: %v", err)
+	}
+}
+
+// A HOME THE NODE'S CONFIG DOES NOT NAME IS REFUSED BEFORE ANY TUNNEL IS MADE: another
+// file system, another region, another backend, or one with no access point.
+func TestAnEFSHomeOnAnotherFileSystemIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(*agentauth.HomeRequest){
+		"another file system": func(r *agentauth.HomeRequest) { r.EFS.FileSystem = "fs-00000000000000000" },
+		"another region":      func(r *agentauth.HomeRequest) { r.EFS.Region = "us-east-1" },
+		"another backend":     func(r *agentauth.HomeRequest) { r.Backend = config.HomesCephFS },
+		"no access point":     func(r *agentauth.HomeRequest) { r.EFS = nil },
+		"no credential":       func(r *agentauth.HomeRequest) { r.EFS.SessionToken = "" },
+	} {
+		e := newEFSHomes(nodeEFS)
+		req := efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE01")
+		change(&req)
+
+		if _, err := e.Attach(t.Context(), "compute-1", req); err == nil {
+			t.Errorf("%s: attached", name)
+		}
+
+		if len(e.tunnels) != 0 {
+			t.Errorf("%s: a tunnel was made for a home that was refused", name)
+		}
+	}
+}
+
+// A COMPUTE'S TUNNEL IS RENEWED, NEVER REPOINTED: a start asked again or a renewal naming
+// its access point and uid keeps the one tunnel and gives it the new credential; one
+// naming another access point or another uid is refused and changes nothing.
+func TestAComputesTunnelIsRenewedAndNeverRepointed(t *testing.T) {
+	t.Parallel()
+
+	e := newEFSHomes(nodeEFS)
+
+	first, err := e.Attach(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE01"))
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+
+	for name, asked := range map[string]func() (node.HomeAttachment, error){
+		"a start asked again": func() (node.HomeAttachment, error) {
+			return e.Attach(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE02"))
+		},
+		"a renewal": func() (node.HomeAttachment, error) {
+			return e.Renew(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE03"))
+		},
+	} {
+		again, err := asked()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+
+		if again.Tunnel != first.Tunnel {
+			t.Errorf("%s made a second tunnel for one compute", name)
+		}
+	}
+
+	for name, req := range map[string]agentauth.HomeRequest{
+		"another access point": efsRequest(apB, 1_000_000_001, "ASIAEXAMPLEEXAMPLE04"),
+		"another uid":          efsRequest(apA, 1_000_000_002, "ASIAEXAMPLEEXAMPLE04"),
+	} {
+		if _, err := e.Renew(t.Context(), "compute-1", req); err == nil || !strings.Contains(err.Error(),
+			"never pointed elsewhere") {
+			t.Errorf("a renewal naming %s answered %v, want it refused", name, err)
+		}
+
+		if e.tunnels["compute-1"].tunnel != first.Tunnel {
+			t.Errorf("a renewal naming %s replaced the compute's tunnel", name)
+		}
+	}
+
+	// ANOTHER COMPUTE OF THE SAME OWNER HAS A TUNNEL OF ITS OWN.
+	other, err := e.Attach(t.Context(), "compute-2", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE05"))
+	if err != nil {
+		t.Fatalf("Attach compute-2: %v", err)
+	}
+
+	if other.Tunnel == first.Tunnel {
+		t.Error("two computes share one tunnel")
+	}
+}
+
+// A RENEWAL THIS PROCESS HOLDS NO TUNNEL FOR MAKES ONE: a node restarted under a running
+// guest has the plane's redelivery as its only way back to the guest's home.
+func TestARenewalAfterARestartMakesTheTunnel(t *testing.T) {
+	t.Parallel()
+
+	e := newEFSHomes(nodeEFS)
+
+	att, err := e.Renew(t.Context(), "compute-1", efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE01"))
+	if err != nil {
+		t.Fatalf("Renew: %v", err)
+	}
+
+	if att.Tunnel == nil || e.tunnels["compute-1"] == nil {
+		t.Fatal("the renewal made no tunnel")
+	}
+}
+
+// A DETACH CLOSES THE COMPUTE'S TUNNEL, which stops what it serves, and forgets it; a
+// detach of a compute this process holds none for is nil, since nothing here carries it.
+func TestADetachClosesTheComputesTunnel(t *testing.T) {
+	t.Parallel()
+
+	e := newEFSHomes(nodeEFS)
+	req := efsRequest(apA, 1_000_000_001, "ASIAEXAMPLEEXAMPLE01")
+
+	att, err := e.Attach(t.Context(), "compute-1", req)
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	served := make(chan error, 1)
+
+	go func() { served <- att.Tunnel.Serve(t.Context(), ln) }()
+
+	if err := e.Detach(t.Context(), "compute-1", agentauth.HomeRequest{Backend: req.Backend, Owner: req.Owner}); err != nil {
+		t.Fatalf("Detach: %v", err)
+	}
+
+	select {
+	case err := <-served:
+		if !errors.Is(err, efstunnel.ErrClosed) {
+			t.Errorf("the tunnel stopped serving with %v, want efstunnel.ErrClosed", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the tunnel still serves after its home was detached")
+	}
+
+	if _, held := e.tunnels["compute-1"]; held {
+		t.Error("a detached compute's tunnel is still held")
+	}
+
+	if err := e.Detach(t.Context(), "compute-9", req); err != nil {
+		t.Errorf("a detach of a compute this process holds no tunnel for answered %v", err)
+	}
+}
+
+// A NODE WHOSE CONFIG NAMES AN EFS FILE SYSTEM ATTACHES EFS HOMES AND SAYS SO AT
+// REGISTRATION; one that names none says nothing of efs.
+func TestANodeNamingAnEFSFileSystemSaysItAttachesEFSHomes(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{Node: &config.NodeConfig{EFSHomes: &nodeEFS}}
+
+	homes, err := NodeHomes(cfg, "deployment")
+	if err != nil {
+		t.Fatalf("NodeHomes: %v", err)
+	}
+
+	if _, ok := homes[config.HomesEFS].(*efsHomes); !ok {
+		t.Fatalf("the node's homes are %v, with no EFS attacher", homes)
+	}
+
+	capability := WorkspaceCapabilityWithHomes(&nodeapi.WorkspaceCapability{Runs: true}, homes)
+	if len(capability.Homes) != 1 || capability.Homes[0].Kind != config.HomesEFS {
+		t.Errorf("the registration says %v of homes, want efs alone", capability.Homes)
+	}
+
+	none, err := NodeHomes(&config.Config{Node: &config.NodeConfig{}}, "deployment")
+	if err != nil || len(none) != 0 {
+		t.Errorf("a node naming no homes attaches %v, %v", none, err)
+	}
+}
