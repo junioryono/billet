@@ -865,13 +865,33 @@ func (a *Allocator) FailContextVersion(ctx context.Context, versionID, reason st
 	}
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
-		if _, err := state.WriteQueries(tx).SettleBrowserContextVersion(ctx, ledgerdb.SettleBrowserContextVersionParams{
+		q := state.WriteQueries(tx)
+
+		n, err := q.SettleBrowserContextVersion(ctx, ledgerdb.SettleBrowserContextVersionParams{
 			State: string(browser.VersionFailed), Reason: boundDetail(reason), SettledAt: ts(a.now()), ID: versionID,
-		}); err != nil {
+		})
+		if err != nil {
 			return fmt.Errorf("alloc: fail version %s: %w", versionID, err)
 		}
 
-		return nil
+		if n == 0 {
+			return nil
+		}
+
+		v, err := q.ReadBrowserContextVersion(ctx, versionID)
+		if err != nil {
+			return fmt.Errorf("alloc: read version %s: %w", versionID, err)
+		}
+
+		// ITS SESSION SAYS IT WAS RELEASED WITHOUT ITS SAVE, beside the version's reason.
+		s, err := readSessionTx(ctx, q, v.SessionID)
+		if err != nil || s.Detail != "" {
+			return err
+		}
+
+		s.Detail = "released without its save: " + reason
+
+		return setSessionTx(ctx, q, s)
 	})
 }
 

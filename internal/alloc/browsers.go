@@ -138,9 +138,15 @@ func (a *Allocator) CreateBrowserSession(ctx context.Context, req BrowserSession
 			present[cp.Node] = workspace.CopyState(cp.State) == workspace.CopyPresent
 		}
 
+		// A CONTEXT'S SESSION ONLY WHERE ITS PROFILE CAN BE CARRIED (ContextWireVersion).
+		minWire := BrowserWireVersion
+		if req.ContextID != "" {
+			minWire = ContextWireVersion
+		}
+
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return c.browsers && n.wire >= BrowserWireVersion &&
+				return c.browsers && n.wire >= minWire &&
 					n.provider == golden.Provider && c.store == golden.StoreID && matching[n.name] &&
 					(golden.Shared || present[n.name])
 			})

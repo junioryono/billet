@@ -10,6 +10,7 @@ import (
 
 	"github.com/junioryono/billet/internal/application"
 	"github.com/junioryono/billet/internal/browser"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/sealing"
 	"github.com/junioryono/billet/internal/workspace"
 )
@@ -20,6 +21,54 @@ const (
 	chrome158      = "Chrome/158.0.7600.12"
 	aDigest        = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 )
+
+// newContextAllocator is newBrowserAllocator's host registered at the contexts' wire.
+func newContextAllocator(t *testing.T, now func() time.Time) (*Allocator, int64) {
+	t.Helper()
+
+	a, _ := newBrowserAllocator(t, now)
+
+	reg := testRegistration(wsHost, config.ProviderFirecracker)
+	reg.VCPU, reg.Memory = 8, 16*config.GiB
+	reg.WireMax, reg.WireVersion = ContextWireVersion, ContextWireVersion
+	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+	reg.SuspendsWorkspaces, reg.RunsBrowsers = true, true
+
+	epoch, err := a.RegisterNode(t.Context(), reg)
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	return a, epoch
+}
+
+// A CONTEXT'S SESSION IS PLACED ONLY WHERE ITS PROFILE CAN BE CARRIED: a host at the
+// browser sessions' wire runs a session of no context, and one at the contexts' runs it.
+func TestAContextsSessionIsPlacedOnlyAtTheContextsWire(t *testing.T) {
+	a, epoch := newBrowserAllocator(t, nil)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	c := newContext(t, a, app, "user-1")
+
+	if _, _, err := a.CreateBrowserSession(t.Context(), contextSessionRequest(t, a, app, g, c.ID, false)); !errors.Is(
+		err, ErrNoCapacity) {
+		t.Fatalf("a context's session on a host below the contexts' wire = %v, want ErrNoCapacity", err)
+	}
+
+	if _, _, err := a.CreateBrowserSession(t.Context(), aSessionRequest(app, g)); err != nil {
+		t.Fatalf("a session of no context there = %v, want it placed", err)
+	}
+
+	a2, epoch2 := newContextAllocator(t, nil)
+	g2 := publishedBrowserGolden(t, a2, epoch2)
+	app2 := newApp(t, a2)
+	c2 := newContext(t, a2, app2, "user-1")
+
+	if _, _, err := a2.CreateBrowserSession(t.Context(), contextSessionRequest(t, a2, app2, g2, c2.ID,
+		false)); err != nil {
+		t.Errorf("a context's session at the contexts' wire = %v, want it placed", err)
+	}
+}
 
 // newContext is a context of app with one external id, and its data key recorded as the
 // control plane records it: wrapped outside the ledger, recorded only while it stands.
@@ -153,7 +202,7 @@ func endedSession(t *testing.T, a *Allocator, s browser.Session) {
 // of the same id names the first, the quota names itself, and a deleted context's id is
 // free again.
 func TestAContextIsAdmittedByItsQuotaAndItsExternalIDOnce(t *testing.T) {
-	a, _ := newBrowserAllocator(t, nil)
+	a, _ := newContextAllocator(t, nil)
 	app := newApp(t, a)
 
 	two := 2
@@ -217,7 +266,7 @@ func TestAContextIsAdmittedByItsQuotaAndItsExternalIDOnce(t *testing.T) {
 // session recorded in one transaction, so exactly one of sixteen is its writer, and every
 // other is told it is locked.
 func TestConcurrentWritersNeverBothHoldAContext(t *testing.T) {
-	a, epoch := newBrowserAllocator(t, nil)
+	a, epoch := newContextAllocator(t, nil)
 	g := publishedBrowserGolden(t, a, epoch)
 	app := newApp(t, a)
 	c := newContext(t, a, app, "user-1")
@@ -273,7 +322,7 @@ func TestAPersistingStartMidSaveWaitsAndOneThatDoesNotStartsFromTheReadyVersion(
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	a, epoch := newBrowserAllocator(t, clock)
+	a, epoch := newContextAllocator(t, clock)
 	g := publishedBrowserGolden(t, a, epoch)
 	app := newApp(t, a)
 	ring, _, keyID := keyed(t, a)
@@ -349,7 +398,7 @@ func TestAPersistingStartMidSaveWaitsAndOneThatDoesNotStartsFromTheReadyVersion(
 // version moves to it, the one before is superseded, and the context is pinned to the
 // golden, Chrome build and identity it was written with.
 func TestAReadyVersionSupersedesTheLastAndPinsItsContext(t *testing.T) {
-	a, epoch := newBrowserAllocator(t, nil)
+	a, epoch := newContextAllocator(t, nil)
 	g := publishedBrowserGolden(t, a, epoch)
 	app := newApp(t, a)
 	ring, _, keyID := keyed(t, a)
@@ -467,7 +516,7 @@ func TestAReadyVersionSupersedesTheLastAndPinsItsContext(t *testing.T) {
 // holds is not deleted, its application's removal deletes it anyway and shreds its data
 // key, the save in flight settles failed, and no data key is recorded for it again.
 func TestADeleteRacingASaveLeavesNoReadyVersionAndNoDataKey(t *testing.T) {
-	a, epoch := newBrowserAllocator(t, nil)
+	a, epoch := newContextAllocator(t, nil)
 	g := publishedBrowserGolden(t, a, epoch)
 	app := newApp(t, a)
 	ring, _, keyID := keyed(t, a)
@@ -519,7 +568,7 @@ func TestADeleteRacingASaveLeavesNoReadyVersionAndNoDataKey(t *testing.T) {
 // A SAVE STILL IN FLIGHT WHEN ITS COMPUTE IS PROVED GONE FAILS, in the transaction that
 // recorded the proof: its profile went with the compute.
 func TestASaveWhoseComputeIsGoneFails(t *testing.T) {
-	a, epoch := newBrowserAllocator(t, nil)
+	a, epoch := newContextAllocator(t, nil)
 	g := publishedBrowserGolden(t, a, epoch)
 	app := newApp(t, a)
 	ring, _, keyID := keyed(t, a)
@@ -554,7 +603,7 @@ func TestASaveWhoseComputeIsGoneFails(t *testing.T) {
 // THE PIN NEVER MOVES TO AN OLDER CHROME: a version written by an older build than its
 // context is pinned to is refused and failed, and the READY version is kept.
 func TestThePinNeverMovesToAnOlderChrome(t *testing.T) {
-	a, epoch := newBrowserAllocator(t, nil)
+	a, epoch := newContextAllocator(t, nil)
 	g := publishedBrowserGolden(t, a, epoch)
 	app := newApp(t, a)
 	ring, _, keyID := keyed(t, a)
@@ -610,7 +659,7 @@ func TestThePinNeverMovesToAnOlderChrome(t *testing.T) {
 // THE PIN HOLDS WHILE ITS GOLDEN IS PUBLISHED: a session of a pinned context on another
 // golden is refused while the pinned one is published.
 func TestAPinnedContextRunsOnItsGoldenWhileItIsPublished(t *testing.T) {
-	a, epoch := newBrowserAllocator(t, nil)
+	a, epoch := newContextAllocator(t, nil)
 	g := publishedBrowserGolden(t, a, epoch)
 	app := newApp(t, a)
 	ring, _, keyID := keyed(t, a)
@@ -637,7 +686,7 @@ func TestAPinnedContextRunsOnItsGoldenWhileItIsPublished(t *testing.T) {
 // A DELETED CONTEXT'S OBJECTS ARE REMOVED, AND THEN ITS ROWS: every settled version is
 // listed, and the context is forgotten once none is left.
 func TestADeletedContextsObjectsAndRowsAreRemoved(t *testing.T) {
-	a, epoch := newBrowserAllocator(t, nil)
+	a, epoch := newContextAllocator(t, nil)
 	g := publishedBrowserGolden(t, a, epoch)
 	app := newApp(t, a)
 	ring, _, keyID := keyed(t, a)

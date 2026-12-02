@@ -1,0 +1,20 @@
+{
+  "BrowserStart.learn": {
+    "session": "BrowserStart.session",
+    "identity": "BrowserStart.identity",
+    "learn": true,
+    "profile": {
+      "size": 549167551,
+      "digest": "BrowserStart.profile.digest"
+    }
+  },
+  "BrowserStart.open": {
+    "session": "BrowserStart.session",
+    "identity": "BrowserStart.identity",
+    "open": true,
+    "profile": {
+      "size": 549167551,
+      "digest": "BrowserStart.profile.digest"
+    }
+  }
+}

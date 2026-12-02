@@ -13,7 +13,7 @@ import (
 // node wire this controller serves. It is built whether or not server.browsers is
 // configured: a deployment that stopped configuring it still has sessions charged until
 // each one's compute is proved gone, and only this settles them.
-func newBrowserController(cfg *config.Config, a *alloc.Allocator, plane *nodeplane.Plane,
+func newBrowserController(cfg *config.Config, a *alloc.Allocator, plane *nodeplane.Plane, deployment string,
 	steering []browserctl.Option,
 ) (*browserctl.Controller, error) {
 	var block *config.BrowsersConfig
@@ -21,5 +21,17 @@ func newBrowserController(cfg *config.Config, a *alloc.Allocator, plane *nodepla
 		block = cfg.Server.Browsers
 	}
 
-	return browserctl.New(a, plane, block, slog.Default(), steering...)
+	// A CONTEXT'S PROFILES ARE CARRIED WHERE server.browsers.contexts NAMES A STORE
+	// (#1023), before the harness's own steering, which may replace them.
+	profiles, err := newBrowserProfiles(cfg, a, plane, deployment, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	opts := steering
+	if profiles != nil {
+		opts = append([]browserctl.Option{browserctl.WithProfiles(profiles)}, steering...)
+	}
+
+	return browserctl.New(a, plane, block, slog.Default(), opts...)
 }
