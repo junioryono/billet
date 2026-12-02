@@ -476,9 +476,23 @@ func TestAViewAForkCannotBeMadeFromIsRefusedAndLeavesNothing(t *testing.T) {
 		"a staging directory that holds something": {spoil: func(t *testing.T, view string) {
 			t.Helper()
 
-			if err := os.MkdirAll(filepath.Join(view, stagingName, "work"), 0o755); err != nil {
-				t.Fatal(err)
+			// TWO ENTRIES, past the one a look for any reads.
+			for _, name := range []string{"work", "more"} {
+				if err := os.MkdirAll(filepath.Join(view, stagingName, name), 0o755); err != nil {
+					t.Fatal(err)
+				}
 			}
+		}, want: ViewUnsafe},
+		"a hook configured by name": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			gitIn(t, view, "config", "hook.probe.command", "touch /tmp/billet-fork-hook")
+			gitIn(t, view, "config", "hook.probe.event", "reference-transaction")
+		}, want: ViewUnsafe},
+		"a skip list fsck would read by its path": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			gitIn(t, view, "config", "fsck.skipList", "/work/acme/web/.git/skip")
 		}, want: ViewUnsafe},
 		"a lost+found that holds something": {spoil: func(t *testing.T, view string) {
 			t.Helper()

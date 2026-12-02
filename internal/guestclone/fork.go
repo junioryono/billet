@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"regexp"
 	"strings"
@@ -200,14 +201,25 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 	staging := checkout + "/" + stagingName
 	rs := r.at(staging)
 
-	// AN INCLUDE OF ANY KIND REFUSES THE VIEW BEFORE GIT READS THE REPOSITORY WITH ITS
-	// INCLUDES: what an include names is no part of the copy, and is never opened.
-	switch included, err := rs.quietOutput(ctx, staging, "config", "--no-includes", "--name-only", "--get-regexp",
-		`^(include|includeif)\.`); {
-	case err == nil && included != "":
-		return refuse(ViewUnsafe)
-	case err != nil && exitCode(err) != 1:
-		return refuse(Failed)
+	// WHAT THE REPOSITORY'S CONFIGURATION WOULD HAVE GIT OPEN OR RUN REFUSES THE VIEW BEFORE
+	// GIT READS THE REPOSITORY: an include of any kind, a hook configured by name, and a
+	// skip list fsck reads by its path. Each file is read as a file, from outside any
+	// repository, its includes never followed.
+	for _, file := range []string{".git/config", ".git/config.worktree"} {
+		path := staging + "/" + file
+		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return refuse(Failed)
+		}
+
+		switch risky, err := r.quietOutput(ctx, "/", "--no-pager", "config", "--file", path, "--no-includes",
+			"--name-only", "--get-regexp", unsafeConfig); {
+		case err == nil && risky != "":
+			return refuse(ViewUnsafe)
+		case err != nil && exitCode(err) != 1:
+			return refuse(Failed)
+		}
 	}
 
 	// A PARTIAL CLONE'S MISSING OBJECTS ARE PROMISED, WHICH fsck ACCEPTS: no object is fetched
@@ -260,6 +272,10 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 
 	return outcome
 }
+
+// unsafeConfig is the configuration a fork's repository is refused for holding, as git
+// names its keys: what would have git open a file the copy does not hold, or run anything.
+const unsafeConfig = `^(include\..*|includeif\..*|hook\..*|fsck\.skiplist)$`
 
 // promised reports whether the repository in dir promises objects it does not hold: a
 // partial clone's extension or a remote's filter, whatever their values, or a remote's

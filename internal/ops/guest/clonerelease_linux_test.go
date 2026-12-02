@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,32 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/guestclone"
 )
+
+// mayMount says whether this process holds CAP_SYS_ADMIN, which unmounting needs, as its
+// status gives its effective capabilities.
+func mayMount(t *testing.T) bool {
+	t.Helper()
+
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for line := range strings.SplitSeq(string(status), "\n") {
+		if hex, ok := strings.CutPrefix(line, "CapEff:"); ok {
+			caps, err := strconv.ParseUint(strings.TrimSpace(hex), 16, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			return caps&(1<<21) != 0
+		}
+	}
+
+	t.Fatal("this process's status gives no effective capabilities")
+
+	return true
+}
 
 // A FORK'S COPY SAYS NOTHING WHILE ITS VIEW IS STILL MOUNTED (#1150): `billet guest clone
 // fork`, handed a view that is a mount point it cannot let go of, leaves its outcome
@@ -23,8 +50,8 @@ import (
 func TestAForksOutcomeIsNotSaidWhileItsViewIsMounted(t *testing.T) {
 	t.Parallel()
 
-	if os.Geteuid() == 0 {
-		t.Skip("as root the command would unmount /proc")
+	if os.Geteuid() == 0 || mayMount(t) {
+		t.Skip("a process that may unmount would unmount /proc")
 	}
 
 	for name, request := range map[string]string{

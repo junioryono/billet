@@ -198,7 +198,7 @@ func TestRealFirecrackerForkHoldsItsSourcesCheckout(t *testing.T) {
 	dup.run(`test "$(git status --porcelain=v1 -- notes.txt)" = "?? notes.txt"`)
 	dup.run(`! git config --get remote.origin.push && ! git config --get branch.main.remote && ` +
 		`! git config --get branch.main.merge && ! git config --get branch.s0/forked.remote && ` +
-		`git fsck --connectivity-only -q`)
+		`git fsck --connectivity-only --no-progress`)
 	dup.run(`test -s busy.log && awk 'NR-1 != $0 { exit 1 }' busy.log`)
 	dup.run(`test -s count-at-fork && test "$(wc -l < busy.log)" -ge "$(cat count-at-fork)" && ` +
 		`test "$(wc -l < busy.log)" -lt 2400`)
