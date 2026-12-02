@@ -229,6 +229,20 @@ func TestVerifyTestsWhatReadsAChangedFile(t *testing.T) {
 			"could not tell what the paths select")
 	})
 
+	// A DEPENDENCY'S ERROR IS NEVER A PLATFORM'S EXCLUSION, though its words are:
+	// on linux, a test of dep imports dxe, whose files are darwin's alone.
+	t.Run("a dependency's error in a listing is could-not-tell", func(t *testing.T) {
+		t.Parallel()
+
+		dir, bin := readersFixture(t)
+		hookWrite(t, dir, "dep/dep.go", "package dep\n")
+		hookWrite(t, dir, "dep/dep_test.go", "package dep\n\nimport _ \"example.com/fixture/dxe\"\n")
+
+		code, out := runSelectFor(t, dir, bin, "s/x.sh")
+		wantVerify(t, out, code, 2, "go list names an error in example.com/fixture/dep", "dependency",
+			"could not tell what the paths select")
+	})
+
 	t.Run("a path outside the checkout is refused", func(t *testing.T) {
 		t.Parallel()
 

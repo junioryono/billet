@@ -132,9 +132,13 @@ list=$work/changed
 sorted=$work/changed.sorted
 
 if [ "$select_only" -eq 1 ]; then
-	: >"$list"
+	if ! : >"$list"; then
+		cannot_tell "could not record the paths asked about"
+	fi
 	for path in "${select_paths[@]}"; do
-		printf '%s\0' "$path" >>"$list"
+		if ! printf '%s\0' "$path" >>"$list"; then
+			cannot_tell "could not record the path $path"
+		fi
 	done
 # --no-renames lists both sides of a rename, so a file moved out of a package
 # still selects the package it left.
@@ -453,8 +457,8 @@ fi
 # Each package once a platform: its import path, every import its tests included,
 # its embeds and its tests', its embed patterns and its tests', each separated by
 # US (\037, which no path billet keeps holds), and its error, quoted so it stays
-# on its line.
-listing='{{.ImportPath}}{{"\t"}}{{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}{{"\t"}}{{range .EmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .TestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .XTestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{"\t"}}{{range .EmbedPatterns}}{{.}}{{"\037"}}{{end}}{{range .TestEmbedPatterns}}{{.}}{{"\037"}}{{end}}{{range .XTestEmbedPatterns}}{{.}}{{"\037"}}{{end}}{{"\t"}}{{with .Error}}{{printf "%q" .Err}}{{else}}{{range .DepsErrors}}{{printf "%q" .Err}}{{end}}{{end}}'
+# on its line; a dependency's error is marked so, since no exemption below is one.
+listing='{{.ImportPath}}{{"\t"}}{{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}{{"\t"}}{{range .EmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .TestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{range .XTestEmbedFiles}}{{.}}{{"\037"}}{{end}}{{"\t"}}{{range .EmbedPatterns}}{{.}}{{"\037"}}{{end}}{{range .TestEmbedPatterns}}{{.}}{{"\037"}}{{end}}{{range .XTestEmbedPatterns}}{{.}}{{"\037"}}{{end}}{{"\t"}}{{with .Error}}{{printf "%q" .Err}}{{else}}{{range .DepsErrors}}dependency {{printf "%q" .Err}}{{end}}{{end}}'
 for m in ${embed_modules[@]+"${embed_modules[@]}"}; do
 	label=$m
 	[ "$m" = . ] && label="the root module"

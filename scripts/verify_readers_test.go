@@ -405,9 +405,12 @@ func selectedFor(t *testing.T, root string, paths ...string) map[string][]string
 
 	scanner := bufio.NewScanner(&stdout)
 	for scanner.Scan() {
+		// A READER LEFT TO CI IS SELECTED: it is checked, on the platform it builds on.
 		rest, ok := strings.CutPrefix(scanner.Text(), "verify: select: ")
 		if !ok {
-			continue
+			if rest, ok = strings.CutPrefix(scanner.Text(), "verify: ci: "); !ok {
+				continue
+			}
 		}
 
 		p, pkg, ok := strings.Cut(rest, " -> ")
