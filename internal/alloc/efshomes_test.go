@@ -206,6 +206,26 @@ func TestAnUnownedOrAnEmptyRangeIsRefused(t *testing.T) {
 	}
 }
 
+// WHETHER THE LEDGER GIVES A UID TO ANY OWNER is read from the ledger, for the uid asked.
+func TestWhetherAUIDIsGivenIsRead(t *testing.T) {
+	t.Parallel()
+
+	a := homesAllocator(t)
+
+	uid, err := a.EFSHomeUID(t.Context(), 4, 2, in(config.UIDRange{First: 1000000000, Last: 1000000010}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if given, err := a.EFSHomeUIDGiven(t.Context(), uid); err != nil || !given {
+		t.Errorf("uid %d, given to an owner, reads as given %v (%v)", uid, given, err)
+	}
+
+	if given, err := a.EFSHomeUIDGiven(t.Context(), uid+1); err != nil || given {
+		t.Errorf("uid %d, given to nobody, reads as given %v (%v)", uid+1, given, err)
+	}
+}
+
 func TestAnAccessPointIsRecordedPerFileSystem(t *testing.T) {
 	t.Parallel()
 

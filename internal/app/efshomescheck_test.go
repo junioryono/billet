@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/junioryono/billet/internal/efshome"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/workspace"
+	"github.com/junioryono/billet/internal/workspacectl"
 )
 
 // THE PROBE IS BILLET'S OWN CHECK ACCESS POINT, MADE ONCE AND KEPT, AND A CREDENTIAL THAT
@@ -210,8 +212,8 @@ func TestACheckAccessPointThatIsNotTheChecksIsRefused(t *testing.T) {
 	efs.points[again.EFS.AccessPoint] = ap
 	efs.mu.Unlock()
 
-	if _, err := h.Probe(t.Context()); err == nil {
-		t.Error("a check access point forcing another uid than the check's was probed with")
+	if _, err := h.Probe(t.Context()); err == nil || !strings.Contains(err.Error(), "forces uid") {
+		t.Errorf("a check access point forcing another uid than the check's = %v, want refused naming it", err)
 	}
 }
 
@@ -314,5 +316,61 @@ func TestTheListingBeforeTheMintShowsTheCheckAlone(t *testing.T) {
 		len(sts.sessions) != minted {
 		t.Errorf("a probe whose last listing shows two check access points = %v after %d more mints", err,
 			len(sts.sessions)-minted)
+	}
+}
+
+// ownerAtCheckUID is a ledger that gave owner 42/7 the check's uid, under a range main
+// once accepted.
+type ownerAtCheckUID struct{ efsHomesLedger }
+
+func (o ownerAtCheckUID) ReadEFSHomeUID(ctx context.Context, org, user int64) (int64, bool, error) {
+	if org == 42 && user == 7 {
+		return config.EFSCheckUID, true, nil
+	}
+
+	return o.efsHomesLedger.ReadEFSHomeUID(ctx, org, user)
+}
+
+// AN OWNER GIVEN THE CHECK'S UID IS REFUSED ALONE, before anything is made: an access
+// point at it would be refused by the judge, and every home on the file system with it.
+func TestAnOwnerGivenTheChecksUIDIsRefusedAlone(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, _ := testEFSHomes(t)
+	h.ledger = ownerAtCheckUID{h.ledger}
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{}); !errors.Is(err,
+		workspacectl.ErrHomeRefused) || efs.created != 0 {
+		t.Fatalf("the owner at the check's uid = %v after %d made, want refused before any", err, efs.created)
+	}
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{}); err != nil {
+		t.Errorf("another owner's home beside them: %v", err)
+	}
+}
+
+// A CHECK ACCESS POINT JUST MADE THAT THE LISTING BEFORE THE MINT DOES NOT SHOW YET IS
+// ASKED AGAIN, never minted for on a listing that saw nothing.
+func TestACheckAccessPointNotListedBeforeTheMintIsAskedAgain(t *testing.T) {
+	t.Parallel()
+
+	h, efs, sts, _ := testEFSHomes(t)
+
+	efs.mu.Lock()
+	efs.unlisted = func(ap efshome.AccessPoint) bool { return ap.RootPath == efshome.CheckRoot }
+	efs.mu.Unlock()
+
+	if _, err := h.Probe(t.Context()); err == nil || !strings.Contains(err.Error(), "yet") ||
+		len(sts.sessions) != 0 {
+		t.Fatalf("a probe whose last listing shows no check access point = %v after %d mints", err,
+			len(sts.sessions))
+	}
+
+	efs.mu.Lock()
+	efs.unlisted = nil
+	efs.mu.Unlock()
+
+	if _, err := h.Probe(t.Context()); err != nil || efs.created != 1 {
+		t.Errorf("once listed the probe = %v after %d made", err, efs.created)
 	}
 }

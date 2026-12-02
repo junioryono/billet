@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -102,7 +103,7 @@ func TestAnUnreadableProbeRowIsItsNodesAlone(t *testing.T) {
 
 	a := homesAllocator(t)
 
-	for _, n := range []string{"node-a", "node-b"} {
+	for _, n := range []string{"node-a", "node-b", "node-c"} {
 		mustRegister(t, a, NodeRegistration{Name: n, Provider: config.ProviderFirecracker, VCPU: 4,
 			Memory: 8 * config.GiB, Incarnation: n + "-1"})
 	}
@@ -114,9 +115,12 @@ func TestAnUnreadableProbeRowIsItsNodesAlone(t *testing.T) {
 		t.Fatalf("RecordEFSHomeProbe: %v", err)
 	}
 
+	// node-b'S OUTCOME IS ONE THIS BILLET DOES NOT KNOW, at a time it reads; node-c's TIME
+	// DOES NOT READ, beside outcomes it does: each alone is the row's reason.
 	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(t.Context(), `INSERT INTO efs_home_probes (node, incarnation, file_system_id, `+
-			`outcomes, probed_at) VALUES ('node-b', 'node-b-1', 'fs-0123456789abcdef0', '10.2.0.10 refused-credential', `+
+			`outcomes, probed_at) VALUES ('node-b', 'node-b-1', 'fs-0123456789abcdef0', '10.2.0.10 refused-credential', '`+
+			ts(time.Now())+`'), ('node-c', 'node-c-1', 'fs-0123456789abcdef0', '10.2.0.10 reached', `+
 			`'2026-12-02T09:00:00Z')`)
 
 		return err
@@ -125,8 +129,12 @@ func TestAnUnreadableProbeRowIsItsNodesAlone(t *testing.T) {
 	}
 
 	got, err := a.EFSHomeProbes(t.Context())
-	if err != nil || len(got) != 2 {
-		t.Fatalf("the probes are %+v, %v; want both nodes'", got, err)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("the probes are %+v, %v; want every node's", got, err)
+	}
+
+	if !strings.Contains(got[1].Unreadable, "targets") || !strings.Contains(got[2].Unreadable, "time") {
+		t.Errorf("the unreadable rows read as %+v and %+v, each for its own reason", got[1], got[2])
 	}
 
 	if got[0].Node != "node-a" || got[0].Unreadable != "" || len(got[0].Targets) != 1 {

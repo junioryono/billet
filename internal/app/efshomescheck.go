@@ -57,8 +57,15 @@ func (h *EFSHomes) Probe(ctx context.Context) (*nodeapi.HomeProbe, error) {
 	}
 
 	// THE LISTING JUST BEFORE THE MINT SHOWS THIS CHECK ACCESS POINT ALONE: one a lagging
-	// listing hid is the operator's to tell apart, as two in the first listing are.
-	if len(fs.checks) > 1 || (len(fs.checks) == 1 && fs.checks[0] != ap.ID) {
+	// listing hid is the operator's to tell apart, as two in the first listing are, and a
+	// listing that does not show it yet is asked again by the next pass.
+	switch {
+	case len(fs.checks) == 0:
+		h.dropProof()
+
+		return nil, fmt.Errorf("app: %s does not list billet's check access point %s yet, and is asked again",
+			h.cfg.FileSystemID, ap.ID)
+	case len(fs.checks) > 1 || fs.checks[0] != ap.ID:
 		return nil, fmt.Errorf("app: %s lists access points %v at billet's check root under its client tokens, "+
 			"and which is billet's is the operator's to say", h.cfg.FileSystemID, fs.checks)
 	}

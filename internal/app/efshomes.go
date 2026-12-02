@@ -521,8 +521,19 @@ func (h *EFSHomes) Ensure(ctx context.Context, owner agentauth.Owner) (alloc.EFS
 // system forces, and is the one an access point made under the owner's own client token
 // already forces, if there is one.
 func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error) {
-	if uid, known, err := h.ledger.ReadEFSHomeUID(ctx, owner.Org, owner.User); err != nil || known {
-		return uid, err
+	uid, known, err := h.ledger.ReadEFSHomeUID(ctx, owner.Org, owner.User)
+
+	switch {
+	case err != nil:
+		return 0, err
+	case known && uid == config.EFSCheckUID:
+		// GIVEN UNDER A RANGE main ONCE ACCEPTED, and billet's check access point's now: an
+		// access point made at it would be refused by the judge, and with it every home on
+		// the file system, so this owner alone is refused until their files move.
+		return 0, fmt.Errorf("%w: owner %s was given uid %d, billet's check access point's, so their home is "+
+			"refused until their files are moved to a uid of their own", workspacectl.ErrHomeRefused, owner, uid)
+	case known:
+		return uid, nil
 	}
 
 	aps, err := h.listJudged(ctx)
@@ -580,7 +591,7 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 			workspacectl.ErrHomeRefused, h.cfg.FileSystemID, preferred, owner)
 	}
 
-	uid, err := h.ledger.EFSHomeUID(ctx, owner.Org, owner.User, req)
+	uid, err = h.ledger.EFSHomeUID(ctx, owner.Org, owner.User, req)
 
 	switch {
 	case errors.Is(err, alloc.ErrEFSHomeUIDsExhausted), errors.Is(err, alloc.ErrEFSHomeUIDConflict):
@@ -611,7 +622,19 @@ func (h *EFSHomes) listJudged(ctx context.Context) ([]efshome.AccessPoint, error
 			errors.Join(errs[:min(len(errs), 5)]...))
 	}
 
+	h.sawChecks(aps)
+
 	return aps, nil
+}
+
+// sawChecks restarts the absence settle of every check access point a listing shows,
+// whichever listing it is: a sighting in an owner's is one too.
+func (h *EFSHomes) sawChecks(aps []efshome.AccessPoint) {
+	for _, ap := range aps {
+		if ap.RootPath == efshome.CheckRoot && efshome.IsCheckToken(ap.ClientToken, h.deployment, h.cfg.FileSystemID) {
+			h.found(ap.ID)
+		}
+	}
 }
 
 // dropProof forgets the file system's proof, so the next mint proves it again.
