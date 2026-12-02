@@ -1,4 +1,4 @@
--- EFS homes (migration 102, #1176): an owner's uid, allocated once and never freed, and
+-- EFS homes (migration 103, #1176): an owner's uid, allocated once and never freed, and
 -- the access point on one file system the control plane proved is that owner's home.
 
 -- name: ReadEFSHomeOwner :one

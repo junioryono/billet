@@ -1,6 +1,6 @@
--- migration 102: EFS homes
+-- migration 103: EFS homes
 --
--- The twin of internal/state/migrations/0102_efs_homes.sql; the reasoning is there.
+-- The twin of internal/state/migrations/0103_efs_homes.sql; the reasoning is there.
 
 -- +billet:statement
 CREATE TABLE efs_home_owners (

@@ -261,50 +261,6 @@ Command.workspace.deliveries[].secrets.entries[].name string
 Command.workspace.deliveries[].secrets.entries[].value pointer
 Command.workspace.deliveries[].secrets.entries[].value.b pointer
 Command.workspace.deliveries[].secrets.entries[].value.b bytes
-Command.workspace.deliveries[].home tag omitempty
-Command.workspace.deliveries[].home pointer
-Command.workspace.deliveries[].home.backend string
-Command.workspace.deliveries[].home.owner.org int64
-Command.workspace.deliveries[].home.owner.user int64
-Command.workspace.deliveries[].home.efs tag omitempty
-Command.workspace.deliveries[].home.efs pointer
-Command.workspace.deliveries[].home.efs.file_system string
-Command.workspace.deliveries[].home.efs.region string
-Command.workspace.deliveries[].home.efs.access_point string
-Command.workspace.deliveries[].home.efs.access_point_arn string
-Command.workspace.deliveries[].home.efs.mount_targets slice
-Command.workspace.deliveries[].home.efs.mount_targets[] string
-Command.workspace.deliveries[].home.efs.uid int64
-Command.workspace.deliveries[].home.efs.access_key_id string
-Command.workspace.deliveries[].home.efs.secret_access_key pointer
-Command.workspace.deliveries[].home.efs.secret_access_key string
-Command.workspace.deliveries[].home.efs.session_token pointer
-Command.workspace.deliveries[].home.efs.session_token string
-Command.workspace.deliveries[].home.efs.expires_at time
-Command.workspace.name tag omitempty
-Command.workspace.name string
-Command.workspace.agent_conversation tag omitempty
-Command.workspace.agent_conversation string
-Command.workspace.home tag omitempty
-Command.workspace.home pointer
-Command.workspace.home.backend string
-Command.workspace.home.owner.org int64
-Command.workspace.home.owner.user int64
-Command.workspace.home.efs tag omitempty
-Command.workspace.home.efs pointer
-Command.workspace.home.efs.file_system string
-Command.workspace.home.efs.region string
-Command.workspace.home.efs.access_point string
-Command.workspace.home.efs.access_point_arn string
-Command.workspace.home.efs.mount_targets slice
-Command.workspace.home.efs.mount_targets[] string
-Command.workspace.home.efs.uid int64
-Command.workspace.home.efs.access_key_id string
-Command.workspace.home.efs.secret_access_key pointer
-Command.workspace.home.efs.secret_access_key string
-Command.workspace.home.efs.session_token pointer
-Command.workspace.home.efs.session_token string
-Command.workspace.home.efs.expires_at time
 Command.workspace.browser tag omitempty
 Command.workspace.browser pointer
 Command.workspace.browser.session string
@@ -313,3 +269,11 @@ Command.workspace.browser.learn tag omitempty
 Command.workspace.browser.learn bool
 Command.workspace.browser.open tag omitempty
 Command.workspace.browser.open bool
+Command.workspace.browser.profile tag omitempty
+Command.workspace.browser.profile pointer
+Command.workspace.browser.profile.size int64
+Command.workspace.browser.profile.digest string
+Command.workspace.browser.launch tag omitempty
+Command.workspace.browser.launch string
+Command.workspace.browser.save_within_ms tag omitempty
+Command.workspace.browser.save_within_ms int64

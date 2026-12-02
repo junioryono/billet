@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/junioryono/billet/internal/config"
 )
 
 // ec2NodeConfig writes a loadable ec2 node config with cache, spot and an
@@ -756,6 +758,54 @@ func TestInitIAMBuilderWithoutAPayloadBucketGrantsNoS3(t *testing.T) {
 
 	if strings.Contains(out, "s3:") {
 		t.Errorf("a builder with no payload bucket granted S3:\n%s", out)
+	}
+}
+
+// A BROWSER CONTEXT BUCKET IS GRANTED WHERE THE CONFIG NAMES ONE (#1023): its own
+// prefix's objects, delete included, and a short key id refused as the identity
+// store's is.
+func TestInitIAMGrantsTheBrowserContextBucket(t *testing.T) {
+	path := plainEC2NodeConfig(t)
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	cfg.Server = &config.ServerConfig{Browsers: &config.BrowsersConfig{Contexts: &config.BrowserContextsConfig{
+		Store: config.BrowserContextStore{S3: &config.ObjectStoreS3{Bucket: "billet-contexts", Region: "us-west-2"}},
+	}}}
+
+	in, err := iamInputsFromConfig(cfg, false, "", "", "")
+	if err != nil {
+		t.Fatalf("inputs: %v", err)
+	}
+
+	if in.BrowserContexts == nil || in.BrowserContexts.Bucket != "billet-contexts" ||
+		in.BrowserContexts.Prefix != config.DefaultBrowserContextsPrefix || in.BrowserContexts.Region != "us-west-2" {
+		t.Errorf("the browser context store's grant is %+v", in.BrowserContexts)
+	}
+
+	cfg.Server.Browsers.Contexts.Store.S3.KMSKeyID = "1234abcd-12ab-34cd-56ef-1234567890ab"
+	if _, err := iamInputsFromConfig(cfg, false, "", "", ""); err == nil ||
+		!strings.Contains(err.Error(), "not a key ARN") {
+		t.Errorf("a short key id: %v, want a refusal", err)
+	}
+
+	// A BUCKET BEHIND AN ENDPOINT OF ITS OWN IS NO AWS BUCKET, and IAM grants it nothing.
+	cfg.Server.Browsers.Contexts.Store.S3.KMSKeyID = ""
+	cfg.Server.Browsers.Contexts.Store.S3.Endpoint = "https://objects.example.internal"
+
+	in, err = iamInputsFromConfig(cfg, false, "", "", "")
+	if err != nil || in.BrowserContexts != nil {
+		t.Errorf("a store behind its own endpoint granted %+v, %v", in.BrowserContexts, err)
+	}
+
+	cfg.Server.Browsers.Contexts.Store = config.BrowserContextStore{Directory: "/var/lib/billet/contexts"}
+
+	in, err = iamInputsFromConfig(cfg, false, "", "", "")
+	if err != nil || in.BrowserContexts != nil {
+		t.Errorf("a directory store granted %+v, %v", in.BrowserContexts, err)
 	}
 }
 

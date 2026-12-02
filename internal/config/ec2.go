@@ -390,6 +390,11 @@ func kmsPartitionOf(region string) (string, bool) {
 	}
 }
 
+// PartitionOf is the partition whose endpoint billet derives for region, and whether billet
+// derives one at all (kmsPartitionOf): what a policy naming a resource in region must be
+// for.
+func PartitionOf(region string) (string, bool) { return kmsPartitionOf(region) }
+
 // AWSRegionLooksRight reports whether region has an AWS region's shape, the rule
 // CheckEC2Region states: anything interpolated into an endpoint passes it first.
 func AWSRegionLooksRight(region string) bool { return awsRegionRe.MatchString(region) }

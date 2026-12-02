@@ -19,6 +19,7 @@ import (
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgertest"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 const deployment = "0123456789abcdef0123456789abcdef"
@@ -1849,6 +1850,10 @@ func TestReconcileMarksTheReportingIncarnationInventoryKnown(t *testing.T) {
 // countingRegistrar is a Registrar that records nothing and answers everything,
 // so a test can reach the plane's own decisions.
 type countingRegistrar struct{}
+
+func (countingRegistrar) WorkspaceCompute(context.Context, string) (workspace.Compute, error) {
+	return workspace.Compute{}, alloc.ErrComputeNotFound
+}
 
 func (countingRegistrar) Lease(context.Context, string) (*alloc.Lease, error) {
 	return nil, alloc.ErrLeaseNotFound

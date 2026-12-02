@@ -394,7 +394,8 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 	// the runner needs no idea it is remote: the interfaces it already took are
 	// the seam the network went through.
 	runnerOpts := []node.Option{node.WithMaxCustody(maxCustody),
-		node.WithUsageCheckpoints(filepath.Join(cfg.Node.StateDir, usageCheckpointDir))}
+		node.WithUsageCheckpoints(filepath.Join(cfg.Node.StateDir, usageCheckpointDir)),
+		node.WithBrowserProfiles(filepath.Join(cfg.Node.StateDir, browserProfilesDir))}
 	if cacheService != nil {
 		runnerOpts = append(runnerOpts, node.WithCacheService(cacheService))
 	}
@@ -505,7 +506,10 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 		HandOverOnStop:            handOver,
 		// THE GUEST CACHE ANSWERS ONCE THIS PROCESS IS REGISTERED AND RECOVERED;
 		// until then its connections wait in the listener's queue.
-		Ready:          serveCache,
+		Ready: serveCache,
+		// THE NAME ITS MICROVMS RUN AS, recorded once the plane has accepted what this host
+		// lists under it (#1081).
+		Recovered:      jailNameRecorder(cfg),
 		DrainRequested: drainRequested,
 		// The second signal, reaching the wait that honours it.
 		Hurry: host.Hurry,

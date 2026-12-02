@@ -78,6 +78,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Every capacity sum and every count of what holds a host reads workspace computes beside leases, and a structural test refuses one that does not.**
 - **A workspace compute has no TTL and leaves its charge only on a proof: the backend's confirmation, the host's positive absence twice across a grace, or an operator's assertion for a decommissioned host.**
 - **A node never sweeps, recovers as an orphan or adopts as a job an instance whose id is a workspace compute, and stops with nothing destroyed when it cannot tell which those are.**
+- **A node destroys an orphan only once its plane accepted the list it is in, and the plane refuses a list naming a lease or a workspace compute the ledger charges to another node (#1081).**
 - **Only an explicit request suspends, resumes or destroys a workspace; idle time warns once and stops nothing.**
 - **A workspace is created or forked only after its owner is proved able to write, by GitHub's ids, which the row records (#512).**
 - **A generation is eligible only once its source is proved gone, and runs at most once: a claim is never undone.**
@@ -86,6 +87,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A workspace's network is recorded on it, within the configured one, and no VMM of it starts without it (#976).**
 - **A failed workspace start is answered nothing started only on the checkout's proof that no guest was ever given it (#976).**
 - **An application's browser session is a workspace compute of kind `browser_session`, admitted against its application's quotas in the transaction that records it, and ended only by its compute's proof; time only asks (#1022).**
+- **A browser context's one writer is its open persisting session, decided where a session is recorded; its save settles before its VMM is stopped, within its bound, and only a verified read-back makes a version READY (#1023).**
 - **A workspace's VMM is started with its repository token, given the next before the last expires, and loses it on GitHub's refusal or as soon as it is not its running workspace's current VMM (#1001).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).

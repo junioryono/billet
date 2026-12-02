@@ -154,6 +154,7 @@ func TestReadyWaitsForRecoveryAndADrainStillAnswers(t *testing.T) {
 			_, c := harness(t)
 			compute := &fakeCompute{holding: true, recoverErr: errors.New("heartbeat failed")}
 			var ready atomic.Int32
+			var recovered atomic.Int32
 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -171,6 +172,7 @@ func TestReadyWaitsForRecoveryAndADrainStillAnswers(t *testing.T) {
 					SweepEvery:   10 * time.Millisecond,
 					DrainTimeout: time.Hour,
 					Ready:        func() { ready.Add(1) },
+					Recovered:    func() error { recovered.Add(1); return nil },
 				})
 			}()
 
@@ -207,7 +209,85 @@ func TestReadyWaitsForRecoveryAndADrainStillAnswers(t *testing.T) {
 			if got := ready.Load(); got != 1 {
 				t.Errorf("Ready ran %d times, want once", got)
 			}
+			// RECOVERED ONLY ON A RECOVERY THAT SUCCEEDED, which a drain over a recovery that
+			// kept failing never saw, though it answered Ready (#1081).
+			wantRecovered := int32(0)
+			if tc.recover {
+				wantRecovered = 1
+			}
+			if got := recovered.Load(); got != wantRecovered {
+				t.Errorf("Recovered ran %d times, want %d", got, wantRecovered)
+			}
 		})
+	}
+}
+
+// WHAT A RECOVERY ESTABLISHED IS KEPT BEFORE ANY WORK IS TAKEN (#1081): a Recovered
+// that fails is a recovery not finished, so the node is not Ready and registers and
+// recovers again until it is kept.
+func TestARecoveryWhoseRecordCannotBeKeptTakesNoWork(t *testing.T) {
+	t.Parallel()
+
+	_, c := harness(t)
+	compute := &fakeCompute{}
+
+	var ready, kept atomic.Int32
+
+	failing := atomic.Bool{}
+	failing.Store(true)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan error, 1)
+
+	go func() {
+		done <- nodeclient.Run(ctx, c, compute, nodeclient.LoopOptions{
+			VCPU:         testNodeVCPU,
+			Memory:       testNodeMemory,
+			Provider:     config.ProviderDocker,
+			Deployment:   deployment,
+			Log:          slog.New(slog.DiscardHandler),
+			Backoff:      20 * time.Millisecond,
+			SweepEvery:   10 * time.Millisecond,
+			DrainTimeout: time.Hour,
+			Ready:        func() { ready.Add(1) },
+			Recovered: func() error {
+				if failing.Load() {
+					return errors.New("the state directory refused the record")
+				}
+
+				kept.Add(1)
+
+				return nil
+			},
+		})
+	}()
+
+	waitFor(t, func() bool {
+		compute.mu.Lock()
+		defer compute.mu.Unlock()
+
+		return compute.recovered >= 3
+	})
+
+	if got := ready.Load(); got != 0 {
+		t.Fatalf("Ready ran %d times while what recovery established could not be kept", got)
+	}
+
+	failing.Store(false)
+	waitFor(t, func() bool { return ready.Load() == 1 })
+
+	if got := kept.Load(); got != 1 {
+		t.Fatalf("Recovered kept %d times before Ready, want once", got)
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the node did not stop")
 	}
 }
 

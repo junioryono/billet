@@ -393,8 +393,6 @@ func (m *memStore) Standing(_ context.Context, now time.Time, afterID string, li
 	return out[:min(len(out), limit)], nil
 }
 
-func (m *memStore) Forget(context.Context, time.Time) (int64, error) { return 0, nil }
-
 func (m *memStore) only() *Session {
 	m.mu.Lock()
 	defer m.mu.Unlock()

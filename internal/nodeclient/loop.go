@@ -232,6 +232,13 @@ type LoopOptions struct {
 	// plane does not know yet (#374). Nil does nothing.
 	Ready func()
 
+	// Recovered is told after each registration of this loop's whose recovery
+	// succeeded: the moment the control plane has accepted what this host lists under
+	// its name (#1081). Unlike Ready, never on a path where no recovery succeeded, a
+	// superseded process's or a stop's. An error is a recovery that did not finish:
+	// the node takes no work, and registers and recovers again. Nil tells nobody.
+	Recovered func() error
+
 	// RegistrationRecordPath is where the node publishes its registration
 	// record after every successful registration (see record.go), or empty to
 	// publish nothing, which is what a Mac's launch agent passes: no manager
@@ -374,6 +381,10 @@ func Run(ctx context.Context, c *Client, compute Compute, opts LoopOptions) erro
 		opts.Ready = func() {}
 	}
 	opts.Ready = sync.OnceFunc(opts.Ready)
+
+	if opts.Recovered == nil {
+		opts.Recovered = func() error { return nil }
+	}
 
 	// STARTED ONCE, AFTER THE FIRST SUCCESSFUL REGISTRATION, and stopped with Run.
 	//
@@ -589,6 +600,18 @@ func register(
 		// left by an earlier process has no in-memory owner and would be discarded
 		// as unrelated.
 		startWatcher()
+
+		if err := opts.Recovered(); err != nil {
+			log.Error("could not keep what this recovery established; not taking work until it is kept",
+				"error", err, "retry_in", backoff)
+
+			if !sleep(ctx, backoff) {
+				return ctx.Err()
+			}
+
+			continue
+		}
+
 		opts.Ready()
 
 		err := serve(ctx, c, compute, log, opts, false)
@@ -1809,11 +1832,18 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 
 		// EVERYTHING ELSE WAITS FOR THE LAUNCHES AND DESTROYS IN FLIGHT, so it acts
 		// on the node as it would have when commands ran one at a time.
+		taken := time.Now()
+
 		if opts.inLine != nil {
 			opts.inLine(cmd.Kind)
 		}
 		launches.wait()
 		destroys.wait()
+
+		// A SAVE'S BOUND RUNS FROM WHEN THIS PROCESS TOOK IT, not from when it runs: what it
+		// waited behind the launches and destroys in flight is taken off it, so the stop its
+		// plane sends once the bound has passed is not held behind a save still running.
+		cmd = saveLeft(cmd, time.Since(taken))
 		if err := launches.failed(); err != nil {
 			return err
 		}
@@ -1825,6 +1855,27 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 			return err
 		}
 	}
+}
+
+// saveLeft is cmd with waited taken off its save's bound; a save whose bound passed while
+// it waited is marked spent (-1), which its runtime answers at once, touching nothing. Any
+// other command is cmd.
+func saveLeft(cmd nodeapi.Command, waited time.Duration) nodeapi.Command {
+	if cmd.Kind != nodeapi.CommandBrowserSave || cmd.Workspace == nil || cmd.Workspace.Browser == nil ||
+		cmd.Workspace.Browser.SaveWithin <= 0 {
+		return cmd
+	}
+
+	browser := *cmd.Workspace.Browser
+	if browser.SaveWithin -= waited.Milliseconds(); browser.SaveWithin <= 0 {
+		browser.SaveWithin = -1
+	}
+
+	ws := *cmd.Workspace
+	ws.Browser = &browser
+	cmd.Workspace = &ws
+
+	return cmd
 }
 
 // launchContext is what a launch runs under once it has begun: ctx's values
@@ -2017,7 +2068,8 @@ func executePolled(
 func finishedOnceBegun(kind nodeapi.CommandKind) bool {
 	switch kind {
 	case nodeapi.CommandGoldenBuild, nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceResume,
-		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceSuspend, nodeapi.CommandBrowserLaunch:
+		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceSuspend, nodeapi.CommandBrowserLaunch,
+		nodeapi.CommandBrowserSave:
 		return true
 	default:
 		return false
@@ -2065,6 +2117,12 @@ func execute(
 			// never sends one, and its answer would carry what that plane cannot read.
 			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
 				cmd.Kind, nodeapi.VersionBrowserSessions, negotiated)
+		case (cmd.Kind == nodeapi.CommandBrowserSave || (cmd.Workspace.Browser != nil &&
+			cmd.Workspace.Browser.Profile != nil)) && negotiated < nodeapi.VersionBrowserContexts:
+			// A CONTEXT ONLY ON THE WIRE THAT CARRIES IT (#1023): a plane below it never sends
+			// a save or a profile, and the answer would carry what that plane cannot read.
+			res.Error = fmt.Sprintf("command %q carries a browser context, which needs protocol %d, and this "+
+				"registration negotiated %d", cmd.Kind, nodeapi.VersionBrowserContexts, negotiated)
 		default:
 			out := runner.WorkspaceCommand(ctx, cmd.Kind, *cmd.Workspace, draining)
 			out.ID = cmd.ID

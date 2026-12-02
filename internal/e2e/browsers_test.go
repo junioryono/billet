@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -119,16 +120,47 @@ type sessionEngine struct {
 	report  guestbrowser.Report
 	started int
 	learned bool
+	// pack is what a save of this session packs: its own profile, named for it. restored
+	// is the pack its start restored, nil for a fresh one, and identity what it started
+	// with.
+	pack     []byte
+	restored []byte
+	identity guestbrowser.Identity
+	// saveHold, when set, holds a save's stop until it is closed, and saveEntered is sent to
+	// as a save reaches it (holdSave).
+	saveHold, saveEntered chan struct{}
 }
 
-func (e *sessionEngine) Start(_ context.Context, id guestbrowser.Identity, learn bool, _ io.Reader) (
+// holdSave holds this engine's next save until release runs; entered is sent to as it
+// arrives.
+func (e *sessionEngine) holdSave() (entered <-chan struct{}, release func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	hold, in := make(chan struct{}), make(chan struct{}, 1)
+	e.saveHold, e.saveEntered = hold, in
+
+	return in, sync.OnceFunc(func() { close(hold) })
+}
+
+func (e *sessionEngine) Start(_ context.Context, id guestbrowser.Identity, learn bool, pack io.Reader) (
 	guestbrowser.Started, error,
 ) {
+	var restored []byte
+
+	if pack != nil {
+		var err error
+		if restored, err = io.ReadAll(pack); err != nil {
+			return guestbrowser.Started{}, err
+		}
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	e.started++
 	e.learned = learn
+	e.restored = restored
 
 	if learn {
 		id.Chrome = "158.0.8127.88"
@@ -142,15 +174,33 @@ func (e *sessionEngine) Start(_ context.Context, id guestbrowser.Identity, learn
 
 	launch := strings.Repeat("7", 32)
 	e.report = guestbrowser.Report{State: guestbrowser.StateRunning, Launch: launch}
+	e.identity = id
 
 	return guestbrowser.Started{Product: "Chrome/" + id.Chrome, Launch: launch, Identity: id}, nil
 }
 
-func (e *sessionEngine) Stop(context.Context, string, bool) (*guestbrowser.Saved, error) {
+func (e *sessionEngine) Stop(_ context.Context, _ string, save bool) (*guestbrowser.Saved, error) {
+	e.mu.Lock()
+	hold, entered := e.saveHold, e.saveEntered
+	e.mu.Unlock()
+
+	if save && hold != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+
+		<-hold
+	}
+
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	e.report = guestbrowser.Report{State: guestbrowser.StateIdle}
+
+	if save {
+		return &guestbrowser.Saved{Size: int64(len(e.pack)), Body: io.NopCloser(bytes.NewReader(e.pack))}, nil
+	}
 
 	return nil, nil
 }
@@ -207,7 +257,8 @@ func (e *sessionEngines) serve(session string, port int) simulated.Serve {
 
 	l, ok := e.ls[session]
 	if !ok {
-		engine := &sessionEngine{report: guestbrowser.Report{State: guestbrowser.StateIdle}}
+		engine := &sessionEngine{report: guestbrowser.Report{State: guestbrowser.StateIdle},
+			pack: []byte("signed in, in session " + session + strings.Repeat(";cookie", 4096))}
 		l = newChanListener()
 		e.engines[session], e.ls[session] = engine, l
 

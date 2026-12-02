@@ -107,7 +107,8 @@ is_replay_input() {
 		internal/thinpool/* | internal/thinroot/* | \
 		internal/tokenbroker/* | internal/usage/* | internal/version/* | internal/wallmeter/* | internal/wirecert/* | internal/wireshare/* | \
 		internal/workspace/* | internal/workspacectl/* | internal/thinpool/* | internal/thinroot/* | internal/workspacenet/* | \
-		internal/sealing/* | internal/workspacesecret/* | internal/onepassword/* | internal/guestsecrets/* | internal/deployarchive/*) return 0 ;;
+		internal/sealing/* | internal/workspacesecret/* | internal/onepassword/* | internal/guestsecrets/* | internal/deployarchive/* | \
+		internal/contextstore/*) return 0 ;;
 	# internal/lifeops embeds the units and plists, so the harness builds deploy.
 	deploy/*) return 0 ;;
 	# And the EC2 provider builds the top of scripts/, for the AMI's build it

@@ -231,58 +231,20 @@
               }
             }
           ]
-        },
-        "home": {
-          "backend": "Command.workspace.deliveries[0].home.backend",
-          "owner": {
-            "org": 981548621,
-            "user": 1693238214
-          },
-          "efs": {
-            "file_system": "Command.workspace.deliveries[0].home.efs.file_system",
-            "region": "Command.workspace.deliveries[0].home.efs.region",
-            "access_point": "Command.workspace.deliveries[0].home.efs.access_point",
-            "access_point_arn": "Command.workspace.deliveries[0].home.efs.access_point_arn",
-            "mount_targets": [
-              "Command.workspace.deliveries[0].home.efs.mount_targets[0]"
-            ],
-            "uid": 183414325,
-            "access_key_id": "Command.workspace.deliveries[0].home.efs.access_key_id",
-            "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
-            "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
-            "expires_at": "2060-02-24T22:56:30Z"
-          }
         }
       }
     ],
-    "name": "Command.workspace.name",
-    "agent_conversation": "Command.workspace.agent_conversation",
-    "home": {
-      "backend": "Command.workspace.home.backend",
-      "owner": {
-        "org": 1930622849,
-        "user": 174005505
-      },
-      "efs": {
-        "file_system": "Command.workspace.home.efs.file_system",
-        "region": "Command.workspace.home.efs.region",
-        "access_point": "Command.workspace.home.efs.access_point",
-        "access_point_arn": "Command.workspace.home.efs.access_point_arn",
-        "mount_targets": [
-          "Command.workspace.home.efs.mount_targets[0]"
-        ],
-        "uid": 1383118473,
-        "access_key_id": "Command.workspace.home.efs.access_key_id",
-        "secret_access_key": "Command.workspace.home.efs.secret_access_key",
-        "session_token": "Command.workspace.home.efs.session_token",
-        "expires_at": "2049-12-07T07:16:26Z"
-      }
-    },
     "browser": {
       "session": "Command.workspace.browser.session",
       "identity": "Command.workspace.browser.identity",
       "learn": true,
-      "open": true
+      "open": true,
+      "profile": {
+        "size": 1825597008,
+        "digest": "Command.workspace.browser.profile.digest"
+      },
+      "launch": "Command.workspace.browser.launch",
+      "save_within_ms": 1406290299
     }
   }
 }

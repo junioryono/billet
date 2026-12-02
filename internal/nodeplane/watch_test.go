@@ -10,6 +10,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // ledger is a Registrar that records what the plane told it.
@@ -50,6 +51,10 @@ type ledger struct {
 
 func newLedger() *ledger {
 	return &ledger{gone: map[string]int64{}, withdrawn: map[string]withdrawal{}}
+}
+
+func (*ledger) WorkspaceCompute(context.Context, string) (workspace.Compute, error) {
+	return workspace.Compute{}, alloc.ErrComputeNotFound
 }
 
 func (l *ledger) Lease(_ context.Context, id string) (*alloc.Lease, error) {

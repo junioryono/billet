@@ -21,7 +21,7 @@ var ErrEFSHomeUIDsExhausted = errors.New("alloc: every uid of server.workspaces.
 var ErrEFSHomeUIDConflict = errors.New("alloc: EFS forces this owner's uid on an access point, and the ledger " +
 	"gives that uid to another owner")
 
-// EFSUIDRequest is how an owner's uid is first given (migration 102, #1176).
+// EFSUIDRequest is how an owner's uid is first given (migration 103, #1176).
 type EFSUIDRequest struct {
 	// Range is server.workspaces.homes.efs's.
 	Range config.UIDRange

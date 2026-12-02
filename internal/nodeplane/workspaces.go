@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
@@ -68,6 +69,11 @@ type WorkspaceDispatch struct {
 	// VersionWorkspaces: what the command asks of the process, where its body cannot
 	// say (a workspace's teardown, whose checkout an older process would not let go of).
 	MinWire int
+	// SaveBy is a save's bound (CommandBrowserSave, #1023): the plane answers it undelivered
+	// once the bound has passed, and sets its SaveWithin from the time left when a process
+	// takes it, never from when it was queued, so a save that waited behind the node's
+	// other commands is not given its bound twice. Zero is no bound.
+	SaveBy time.Time
 }
 
 // WorkspaceCommand asks one host a workspace or golden command and waits for its
@@ -139,6 +145,7 @@ func (p *Plane) WorkspaceCommand(
 		minWire:             nodeapi.VersionWorkspaces,
 		expectedIncarnation: fence.Incarnation,
 		expectedProvider:    fence.Provider,
+		saveBy:              fence.SaveBy,
 	}
 
 	// AND ONLY TO A PROCESS THAT READS IT: an older one would start the workspace
@@ -206,6 +213,13 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserSessions)
 	}
 
+	// A CONTEXT'S SAVE, AND A START THAT RESTORES ONE, ONLY TO A PROCESS THAT CARRIES
+	// CONTEXTS (VersionBrowserContexts, #1023): an older one would ignore the profile and
+	// start a fresh browser the session takes for its context, and refuses the save by kind.
+	if kind == nodeapi.CommandBrowserSave || (body.Browser != nil && body.Browser.Profile != nil) {
+		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserContexts)
+	}
+
 	if fence.MinWire > pend.minWire {
 		pend.minWire = fence.MinWire
 	}
@@ -247,6 +261,21 @@ func (p *Plane) WorkspaceCommand(
 // names no session or no identity, or whose egress is not said open with no network, and
 // a browser start on any other command (#1022).
 func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) error {
+	// A SAVE NAMES ITS SESSION AND NOTHING A START SAYS: it stops the browser that runs,
+	// whatever it was started with.
+	if kind == nodeapi.CommandBrowserSave {
+		switch b := body.Browser; {
+		case b == nil || workspace.CheckID(b.Session) != nil || workspace.CheckID(body.Compute) != nil:
+			return fmt.Errorf("nodeplane: a %s names its session and its compute by their ids", kind)
+		case b.SaveWithin < 0:
+			return fmt.Errorf("nodeplane: a %s's bound is no time left", kind)
+		case b.Identity != "" || b.Learn || b.Open || b.Profile != nil:
+			return fmt.Errorf("nodeplane: a %s names its session and its launch alone", kind)
+		}
+
+		return nil
+	}
+
 	if kind != nodeapi.CommandBrowserLaunch {
 		if body.Browser != nil {
 			return fmt.Errorf("nodeplane: a %s carries a browser session's start, which only a %s does", kind,
@@ -272,6 +301,10 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 	case body.Volume != "" || body.Workspace != "":
 		return fmt.Errorf("nodeplane: a %s names a workspace or its checkout, which a browser session has none of",
 			kind)
+	case b.Launch != "" || b.SaveWithin != 0:
+		return fmt.Errorf("nodeplane: a %s names no launch and no save's bound, which only a save carries", kind)
+	case b.Profile != nil && !nodeapi.ValidProfile(*b.Profile):
+		return fmt.Errorf("nodeplane: a %s names a profile by a size and a SHA-256, and this one does not", kind)
 	}
 
 	return nil

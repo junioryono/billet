@@ -502,6 +502,7 @@ func (c *Config) Validate() error {
 	errs = append(errs, c.validateEdge()...)
 	errs = append(errs, c.validateWorkspaces()...)
 	errs = append(errs, c.validateBrowsers()...)
+	errs = append(errs, c.validateBrowserContexts()...)
 	errs = append(errs, c.validateAgentAuth()...)
 	errs = append(errs, c.validateHomes()...)
 	errs = append(errs, c.validateNoTestOnlyBackend()...)
