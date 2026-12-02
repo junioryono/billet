@@ -1,0 +1,167 @@
+package scripts_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// A FORK'S COPY IS MADE ONCE ITS CHECKOUT IS MOUNTED, AND BEFORE ANYTHING OF ITS OWNER'S
+// STARTS (#1150): after mount_checkout and the clone, and before its secrets' files, its
+// engine and its terminal, and once.
+func TestTheWorkspaceAgentCopiesAForkBeforeAnythingOfTheOwnersStarts(t *testing.T) {
+	t.Parallel()
+
+	raw, err := os.ReadFile("build-guest-image.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	script := string(raw)
+	branch := strings.Index(script, `[ "$workload" = workspace ]; then`)
+	mounted := strings.Index(script[branch:], "if ! mount_checkout; then")
+	forked := strings.Index(script[branch:], "\tfork_checkout\n")
+	placed := strings.Index(script[branch:], "\tplace_secrets\n")
+	terminal := strings.Index(script[branch:], "guest_attach=$(fetch guest-attach")
+
+	if branch < 0 || mounted < 0 || forked < mounted || placed < forked || terminal < forked {
+		t.Errorf("the fork's copy is at %d of the workspace's branch, want after its checkout (%d) and before its "+
+			"secrets (%d) and its terminal (%d)", forked, mounted, placed, terminal)
+	}
+
+	if n := strings.Count(script, "\tfork_checkout\n"); n != 1 {
+		t.Errorf("the agent copies a fork %d times, want once", n)
+	}
+}
+
+// THE AGENT COPIES ONLY WHAT ITS HOST ASKED, FROM A VIEW MOUNTED READ-ONLY, ITS JOURNAL NOT
+// REPLAYED AND NOTHING OF IT HONOURED, THE REQUEST ON STDIN, ITS STATUS SERVICE STARTED
+// FIRST, AND THE VIEW LET GO OF ONCE THE COPY ENDS; a view that will not mount leaves the
+// copy no directory, so it says it could not read one. The block is executed against a
+// metadata service, a systemctl, a mount and a billet that record what they were asked.
+func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
+	t.Parallel()
+
+	block := agentBlock(t, "BILLET_GUEST_WORKSPACE_FORK")
+	request := `{"branch":"billet/fork"}`
+
+	for _, tc := range []struct {
+		name       string
+		checkout   string
+		answers    []string
+		mountFails bool
+		wantCopy   bool
+		says       string
+	}{
+		{name: "asked", checkout: "/work/acme/web", answers: []string{"0 " + request}, wantCopy: true},
+		{name: "asked after a read that got no answer", checkout: "/work/acme/web",
+			answers: []string{"1", "0 " + request}, wantCopy: true, says: "asking again"},
+		{name: "a view that will not mount", checkout: "/work/acme/web", answers: []string{"0 " + request},
+			mountFails: true, wantCopy: true, says: "did not mount"},
+		{name: "not asked", checkout: "/work/acme/web", answers: []string{"3"}},
+		{name: "a request its host withdrew", checkout: "/work/acme/web", answers: []string{"0 "}},
+		{name: "no checkout mounted", answers: []string{"0 " + request}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			calls := filepath.Join(dir, "calls")
+			billet := filepath.Join(dir, "billet")
+			viewRoot := filepath.Join(dir, "fork-view")
+
+			if err := forkSafeWriteFile(billet, []byte("#!/bin/sh\necho \"billet $*\" >>\""+calls+
+				"\"\necho \"stdin $(cat)\" >>\""+calls+"\"\n[ -d \""+viewRoot+"/view\" ] && echo \"view there\" >>\""+
+				calls+"\"\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			answers := filepath.Join(dir, "answers")
+			if err := os.WriteFile(answers, []byte(strings.Join(tc.answers, "\n")+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			mountStatus := "0"
+			if tc.mountFails {
+				mountStatus = "1"
+			}
+
+			script := "set -euo pipefail\n" +
+				"log() { echo \"log $*\" >>\"$CALLS\"; }\n" +
+				"remint() { echo remint >>\"$CALLS\"; }\n" +
+				"sleep() { :; }\n" +
+				"systemctl() { echo \"systemctl $*\" >>\"$CALLS\"; }\n" +
+				"mount() { echo \"mount $*\" >>\"$CALLS\"; return " + mountStatus + "; }\n" +
+				"mountpoint() { [ " + mountStatus + " = 0 ]; }\n" +
+				"umount() { echo \"umount $*\" >>\"$CALLS\"; }\n" +
+				"fetch() { echo \"fetch $1\" >>\"$CALLS\"; local line; line=$(head -n1 \"$ANSWERS\"); " +
+				"sed -i.bak 1d \"$ANSWERS\"; local code=${line%% *}; " +
+				"if [ \"$code\" = 0 ]; then printf '%s' \"${line#* }\"; fi; return \"$code\"; }\n" +
+				"workspace_checkout=" + tc.checkout + "\nGUEST_BILLET=" + billet + "\nGUEST_FORK_VIEW=" + viewRoot +
+				"\nGUEST_FORK_DEVICE=/dev/null\n" + block + "\nfork_checkout\necho after >>\"$CALLS\"\n"
+
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			cmd.Env = append(os.Environ(), "CALLS="+calls, "ANSWERS="+answers)
+
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("the block failed: %v\n%s", err, out)
+			}
+
+			raw, err := os.ReadFile(calls)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+
+			text := string(raw)
+			if !strings.HasSuffix(text, "after\n") {
+				t.Errorf("the agent did not go on: %s", text)
+			}
+
+			started := strings.Index(text, "systemctl start --no-block billet-guest-clone.service")
+			mounted := strings.Index(text, "mount -t ext4 -o ro,noload,nosuid,nodev,noexec /dev/null "+viewRoot+"/view\n")
+			ran := strings.Index(text, "billet guest clone fork --view "+viewRoot+"/view --checkout /work/acme/web\n")
+			unmounted := strings.Index(text, "umount "+viewRoot+"/view\n")
+
+			if !tc.wantCopy {
+				if started >= 0 || mounted >= 0 || ran >= 0 {
+					t.Errorf("%s started the service, mounted or copied: %s", tc.name, text)
+				}
+
+				return
+			}
+
+			if started < 0 || mounted < started || ran < mounted {
+				t.Errorf("the service started at %d, the view mounted at %d and the copy run at %d, want them in "+
+					"that order: %s", started, mounted, ran, text)
+			}
+
+			if again := strings.LastIndex(text, "systemctl start --no-block billet-guest-clone.service"); again < ran {
+				t.Errorf("the service was not started again once the copy ended: %s", text)
+			}
+
+			if !strings.Contains(text, "stdin "+request+"\n") || strings.Count(text, "billet/fork") != 1 {
+				t.Errorf("billet was not handed the request on stdin alone: %s", text)
+			}
+
+			// A VIEW THAT MOUNTED IS LET GO OF ONCE THE COPY ENDS; ONE THAT DID NOT LEAVES NO
+			// DIRECTORY for the copy to read as a view holding nothing.
+			if tc.mountFails {
+				if unmounted >= 0 || strings.Contains(text, "view there") {
+					t.Errorf("a view that did not mount was unmounted, or left a directory to copy: %s", text)
+				}
+			} else if unmounted < ran || !strings.Contains(text, "view there") {
+				t.Errorf("the view was unmounted at %d, the copy run at %d: %s", unmounted, ran, text)
+			}
+
+			if st, err := os.Stat(viewRoot); err != nil || st.Mode().Perm() != 0o700 {
+				t.Errorf("the view's root is %v, %v, want root's alone", st, err)
+			}
+
+			if tc.says != "" && !strings.Contains(text, tc.says) {
+				t.Errorf("the agent said %q, want %q", text, tc.says)
+			}
+		})
+	}
+}

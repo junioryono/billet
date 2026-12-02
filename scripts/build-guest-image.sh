@@ -2127,6 +2127,75 @@ clone_checkout() {
 }
 # BILLET_GUEST_WORKSPACE_CLONE_END
 
+# BILLET_GUEST_WORKSPACE_FORK_BEGIN
+# THE FORK (#1150): a fork's checkout is its source's, copied from a view of it once the
+# fork's own checkout is mounted and before anything of the owner's runs, so they all find
+# it. The host asks with checkout-fork, written after it put the view in the second cache
+# slot (/dev/vdc) and before it said the checkout's size, so a key absent now is final: a
+# create, or a resume. The view is the source's checkout as it was held, a filesystem the
+# source's kernel shaped, so it is mounted read-only, its journal not replayed (noload),
+# with no device, setuid or program of it honoured, under a directory root alone reaches;
+# billet copies it by descriptor, following no link, and it is let go of at once. A view
+# that does not mount is said so through the copy, which then finds none. Whatever became
+# of the copy, the workspace goes on, its checkout empty when it was refused; its host
+# reads what became of it from the clone's status service, which starts first.
+fork_checkout() {
+	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} fork fork_read unread=0
+	local view_root=${GUEST_FORK_VIEW:-/run/billet/fork-view} view_device=${GUEST_FORK_DEVICE:-/dev/vdc} waited=0
+	if [ ! -x "$billet" ] || [ -z "$workspace_checkout" ]; then
+		return 0
+	fi
+	while :; do
+		fork_read=0
+		if [ "$unread" -eq 0 ]; then
+			fork=$(fetch checkout-fork) || fork_read=$?
+		else
+			fork=$(fetch checkout-fork 2>/dev/null) || fork_read=$?
+		fi
+		if [ "$fork_read" -eq 0 ] || [ "$fork_read" -eq 3 ]; then
+			break
+		fi
+		if [ "$unread" -eq 0 ]; then
+			log "could not read whether this workspace is a fork; asking again"
+		fi
+		unread=1
+		remint
+		sleep 5
+	done
+	if [ "$fork_read" -eq 3 ] || [ -z "$fork" ]; then
+		return 0
+	fi
+	if ! systemctl start --no-block billet-guest-clone.service 2>/dev/null; then
+		log "the clone's status service did not start, so its host cannot be told what became of the fork's copy"
+	fi
+	# THE VIEW'S DEVICE, which the host put in place before it asked, given a moment to appear.
+	while [ ! -b "$view_device" ] && [ "$waited" -lt 30 ]; do
+		sleep 1
+		waited=$((waited + 1))
+	done
+	if ! mkdir -p -m 0700 "$view_root" || ! chmod 0700 "$view_root"; then
+		log "the fork's view has nowhere to be mounted"
+	fi
+	if ! mkdir -p "$view_root/view" ||
+		! mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$view_device" "$view_root/view" 2>/dev/null; then
+		log "the fork's view did not mount, so nothing is copied from it"
+		# NO DIRECTORY, SO THE COPY FINDS NO VIEW and says it could not be read, never that
+		# the source held no repository.
+		rmdir "$view_root/view" 2>/dev/null || :
+	fi
+	log "copying the source's checkout into the fork's; the terminal starts once it ends"
+	if ! printf '%s' "$fork" | "$billet" guest clone fork --view "$view_root/view" --checkout "$workspace_checkout"; then
+		log "what became of the fork's copy could not be recorded"
+	fi
+	if mountpoint -q "$view_root/view" 2>/dev/null && ! umount "$view_root/view"; then
+		log "the fork's view could not be unmounted"
+	fi
+	if ! systemctl start --no-block billet-guest-clone.service 2>/dev/null; then
+		log "the clone's status service did not start, so its host cannot be told what became of the fork's copy"
+	fi
+}
+# BILLET_GUEST_WORKSPACE_FORK_END
+
 # BILLET_GUEST_SECRETS_PLACE_BEGIN
 # place_secrets places the links to the workspace's secret files once its checkout is
 # mounted (#1008, ADR-043), before the browser engine and the terminal, the first things
@@ -2262,6 +2331,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		log "an earlier coding agent's request could not be removed"
 	fi
 	clone_checkout
+	fork_checkout
 	place_secrets
 	# BILLET_GUEST_WORKSPACE_CHECKOUT_START_BEGIN
 	# WHAT THE CHECKOUT HOLDS (#1039): the service that answers the host what the checkout

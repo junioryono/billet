@@ -13,19 +13,70 @@ import (
 	"github.com/junioryono/billet/internal/guestclone"
 )
 
-// clone is `billet guest clone run|serve`: a new workspace's clone of its repository
-// into its checkout (#1150), and the service that tells its node what became of it.
+// clone is `billet guest clone run|fork|serve`: a new workspace's clone of its repository
+// into its checkout, a fork's copy of its source's view into its own (#1150), and the
+// service that tells its node what became of either.
 func clone(ctx context.Context, env cli.Env, args []string) error {
 	if len(args) > 0 {
 		switch args[0] {
 		case "run":
 			return cloneRun(ctx, env, args[1:])
+		case "fork":
+			return cloneFork(ctx, env, args[1:])
 		case "serve":
 			return cloneServe(ctx, env, args[1:])
 		}
 	}
 
-	return errors.New("usage: billet guest clone <run|serve> [flags] (run inside a workspace's VM)")
+	return errors.New("usage: billet guest clone <run|fork|serve> [flags] (run inside a workspace's VM)")
+}
+
+// cloneFork is `billet guest clone fork`, which a fork's agent runs once its checkout is
+// mounted and its view mounted read-only: the request on stdin, as the node wrote it into
+// the metadata. It records the outcome as a clone's is, says it on stderr, and exits 0
+// whatever became of the copy; it fails only when it could not record one.
+func cloneFork(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest clone fork", env.Stdout)
+	view := fs.String("view", "", "where the source's view is mounted, read-only")
+	checkout := fs.String("checkout", "", "where the fork's checkout is mounted")
+	dir := fs.String("dir", guestclone.DefaultDir, "where the copy's outcome is recorded")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	if *view == "" || *checkout == "" {
+		return errors.New("billet guest clone fork: --view and --checkout name where each is mounted")
+	}
+
+	if env.Stdin == nil {
+		return errors.New("billet guest clone fork: the request arrives on stdin, and there is none")
+	}
+
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	log := slog.New(slog.NewTextHandler(env.Stderr, nil))
+
+	raw, err := io.ReadAll(io.LimitReader(env.Stdin, 4096))
+	if err != nil {
+		return fmt.Errorf("billet guest clone fork: read the request: %w", err)
+	}
+
+	req, err := guestclone.ParseForkRequest(raw)
+	if err != nil {
+		log.Warn("the host's request to fork is not one this guest reads, so nothing is copied", "error", err)
+
+		return record(*dir, guestclone.Outcome{State: guestclone.Refused, Reason: guestclone.Failed}, log)
+	}
+
+	if err := guestclone.WriteOutcome(*dir, guestclone.Outcome{State: guestclone.Pending}); err != nil {
+		return fmt.Errorf("billet guest clone fork: %w", err)
+	}
+
+	log.Info("copying the source's checkout into the fork's, on its branch "+req.Branch, "checkout", *checkout)
+
+	return record(*dir, guestclone.Fork(ctx, req, *view, *checkout, guestclone.Options{}), log)
 }
 
 // cloneRun is `billet guest clone run`, which the workspace's agent runs once the
@@ -91,7 +142,7 @@ func record(dir string, o guestclone.Outcome, log *slog.Logger) error {
 	case guestclone.Cloned:
 		log.Info("the checkout holds the repository", "commit", o.Commit)
 	case guestclone.Refused:
-		log.Warn("the repository was not cloned into the checkout", "reason", string(o.Reason))
+		log.Warn("the checkout was given no repository", "reason", string(o.Reason))
 	case guestclone.Pending:
 	}
 

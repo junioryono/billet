@@ -251,8 +251,8 @@ func TestTheCodingAgentStartsLastInTheWorkspacesBranch(t *testing.T) {
 		t.Fatal("the guest agent no longer branches on a workspace's workload")
 	}
 
-	order := []string{"mount_checkout", "check_home", "clone_checkout", "place_secrets", "start_browser_engine",
-		"BILLET_GUEST_WORKSPACE_PREVIEWS", "start_agent", "exit 0"}
+	order := []string{"mount_checkout", "check_home", "clone_checkout", "fork_checkout", "place_secrets",
+		"start_browser_engine", "BILLET_GUEST_WORKSPACE_PREVIEWS", "start_agent", "exit 0"}
 
 	var calls []string
 
@@ -265,8 +265,8 @@ func TestTheCodingAgentStartsLastInTheWorkspacesBranch(t *testing.T) {
 		}
 	}
 
-	want := []string{"mount_checkout", "clone_checkout", "place_secrets", "start_browser_engine", "start_agent",
-		"exit 0"}
+	want := []string{"mount_checkout", "clone_checkout", "fork_checkout", "place_secrets", "start_browser_engine",
+		"start_agent", "exit 0"}
 	if !slices.Equal(calls, want) {
 		t.Errorf("the workspace's branch calls %v, want %v", calls, want)
 	}

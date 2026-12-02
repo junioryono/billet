@@ -98,8 +98,9 @@ const ClockTolerance = time.Second
 // comes to do more a node must know of before it is released: 2, its receiver of a
 // workspace's secrets (ReceivesSecrets); 3, its agent's clone of a new workspace's
 // repository and the service that says what became of it (ClonesCheckout); 4, that
-// receiver mounting its owner's home (ReceivesHome).
-const BarrierRevision = 4
+// receiver mounting its owner's home (ReceivesHome); 5, its checkout service's hold, and
+// its agent's copy of a fork's view (ForksCheckout).
+const BarrierRevision = 5
 
 // SecretsRevision is the first revision whose guest starts the receiver of a workspace's
 // secrets at the end of its barrier, before it answers its proof (#1008).
@@ -125,6 +126,17 @@ const CloneRevision = 3
 // workspace's repository when asked: one that does not never answers, and its node says
 // its golden predates the clone rather than wait on it for good.
 func ClonesCheckout(revision int) bool { return revision >= CloneRevision }
+
+// ForkRevision is the first revision whose guest's checkout service holds its checkout
+// for a view (guestcheckout's hold), and whose agent copies a fork's view into its
+// checkout when its node asks (`checkout-fork`), saying what became of it through the
+// clone's service (#1150).
+const ForkRevision = 5
+
+// ForksCheckout reports whether a guest whose barrier ran revision holds its checkout for
+// a view and copies a fork's view when asked: a source that does not is given no view, and
+// a fork that does not is refused, never waited on.
+func ForksCheckout(revision int) bool { return revision >= ForkRevision }
 
 // MinBarrierRevision is the least a node accepts: a fork whose barrier proves less is
 // refused for good (RefusedUnsupported), and its golden must be captured again.
