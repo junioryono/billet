@@ -82,6 +82,10 @@ const (
 	// its repository into its checkout (VersionWorkspaceClone, #1150), as its guest says,
 	// and does nothing to it.
 	CommandWorkspaceClone CommandKind = "workspace_clone"
+	// CommandHomesProbe asks a node that attaches EFS homes to prove its tunnel reaches
+	// every mount target under billet's check access point's mount-only credential
+	// (VersionHomesProbe, #1184), and touches no workspace.
+	CommandHomesProbe CommandKind = "homes_probe"
 )
 
 // IsWorkspaceCommand reports whether a kind is one of the workspace or golden
@@ -93,7 +97,7 @@ func IsWorkspaceCommand(k CommandKind) bool {
 		CommandGoldenBuild, CommandGoldenCapture, CommandGoldenShare, CommandGoldenFetch,
 		CommandGoldenRemove, CommandGoldenDisks, CommandGoldenReclaim, CommandNodeFingerprint,
 		CommandWorkspaceFind, CommandWorkspaceDeliver, CommandBrowserLaunch, CommandBrowserSave,
-		CommandWorkspaceDestroySaved, CommandWorkspaceClone:
+		CommandWorkspaceDestroySaved, CommandWorkspaceClone, CommandHomesProbe:
 		return true
 	default:
 		return false
@@ -245,6 +249,70 @@ type WorkspaceCommand struct {
 	// (CommandBrowserLaunch, VersionBrowserSessions): its engine's identity, and whether
 	// the engine learns the guest's own fields.
 	Browser *BrowserStart `json:"browser,omitempty"`
+	// HomeProbe is what a CommandHomesProbe proves the node's tunnel with
+	// (VersionHomesProbe): billet's check access point and its mount-only credential.
+	// Only that command carries it.
+	HomeProbe *HomeProbe `json:"home_probe,omitempty"`
+}
+
+// HomeProbe is a node's tunnel's proof as the plane asks it: the deployment's EFS file
+// system, its mount targets, billet's own check access point and a credential that may
+// mount it and write nothing (#1184).
+type HomeProbe struct {
+	EFS *EFSHomeDelivery `json:"efs"`
+}
+
+// Check refuses a probe a node could not make as written. Its words name a field, never a
+// credential.
+func (p HomeProbe) Check() error {
+	if p.EFS == nil {
+		return errors.New("a home probe names no EFS file system")
+	}
+
+	return p.EFS.check()
+}
+
+// The outcomes a mount target's probe is answered with (HomeProbeTarget.Reason): a closed
+// set, so nothing a target or the network wrote reaches the plane.
+const (
+	// ProbeReached is a target that answered an NFS NULL call over the tunnel's TLS.
+	ProbeReached = "reached"
+	// ProbeUnreachable is a target no TCP connection reached.
+	ProbeUnreachable = "unreachable"
+	// ProbeTLS is a target whose TLS handshake failed.
+	ProbeTLS = "tls"
+	// ProbeRefused is a target that answered the NULL call with anything but success.
+	ProbeRefused = "refused"
+	// ProbeTimeout is a target that did not finish within the probe's bound.
+	ProbeTimeout = "timeout"
+)
+
+// HomeProbeTarget is one mount target's outcome.
+type HomeProbeTarget struct {
+	// Target is the mount target's IPv4 address, one the probe named.
+	Target string `json:"target"`
+	// Outcome is one of the Probe* outcomes.
+	Outcome string `json:"outcome"`
+}
+
+// CheckProbes refuses a node's answer that is not one outcome from the closed set for each
+// target the probe named, in its order.
+func CheckProbes(asked []string, got []HomeProbeTarget) error {
+	if len(got) != len(asked) {
+		return fmt.Errorf("the probe named %d mount targets, and the node answered %d", len(asked), len(got))
+	}
+
+	for i, g := range got {
+		switch {
+		case g.Target != asked[i]:
+			return fmt.Errorf("the node answered mount target %d for another address than the probe named", i)
+		case g.Outcome != ProbeReached && g.Outcome != ProbeUnreachable && g.Outcome != ProbeTLS &&
+			g.Outcome != ProbeRefused && g.Outcome != ProbeTimeout:
+			return fmt.Errorf("the node answered mount target %s with an outcome billet does not define", g.Target)
+		}
+	}
+
+	return nil
 }
 
 // WorkspaceClone is a create's clone on the wire: the ref its owner asked for, empty for
@@ -381,7 +449,8 @@ func (ds WorkspaceDeliveries) Has(kind string) bool {
 // writes a delivery's credential as the wire does.
 func (c WorkspaceCommand) LogValue() slog.Value {
 	return slog.GroupValue(slog.String("compute", c.Compute), slog.String("workspace", c.Workspace),
-		slog.Any("deliveries", c.Deliveries.Kinds()), slog.Bool("home", c.Home != nil))
+		slog.Any("deliveries", c.Deliveries.Kinds()), slog.Bool("home", c.Home != nil),
+		slog.Bool("home_probe", c.HomeProbe != nil))
 }
 
 // DeliveryRepositoryToken is a workspace's repository token (#1001, ADR-017): an
@@ -972,6 +1041,9 @@ type WorkspaceResult struct {
 	// Clone, from VersionWorkspaceClone, is what became of a workspace's clone, which
 	// only CommandWorkspaceClone answers.
 	Clone *CloneOutcome `json:"clone,omitempty"`
+	// Probes, from VersionHomesProbe, is each mount target's outcome, in the order the
+	// probe named them, which only CommandHomesProbe answers.
+	Probes []HomeProbeTarget `json:"probes,omitempty"`
 }
 
 // SecretSetIdentity is a set of secrets' identity alone.

@@ -14,6 +14,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/efstunnel"
 	"github.com/junioryono/billet/internal/node"
+	"github.com/junioryono/billet/internal/nodeapi"
 )
 
 // efsHomes attaches a workspace owner's EFS home on a node (#1178): a tunnel per compute
@@ -31,6 +32,9 @@ import (
 type efsHomes struct {
 	cfg config.NodeEFSHomesConfig
 	now func() time.Time
+	// probeOpts are a probe's tunnel's options, for tests: a probe dials the mount targets
+	// it names, verified under Amazon's roots.
+	probeOpts []efstunnel.Option
 
 	mu      sync.Mutex
 	tunnels map[string]*efsTunnel
@@ -51,7 +55,64 @@ func newEFSHomes(cfg config.NodeEFSHomesConfig) *efsHomes {
 var (
 	_ node.HomeAttacher = (*efsHomes)(nil)
 	_ node.HomeRenewer  = (*efsHomes)(nil)
+	_ node.HomeProber   = (*efsHomes)(nil)
 )
+
+// Probe proves this node reaches home's mount targets through a tunnel of its own, made for
+// the probe and closed after it, under home's credential: billet's check access point's,
+// which mounts and writes nothing. Only the file system node.efs_homes names is probed.
+func (e *efsHomes) Probe(ctx context.Context, home agentauth.EFSHome) ([]nodeapi.HomeProbeTarget, error) {
+	switch {
+	case home.FileSystem != e.cfg.FileSystemID || home.Region != e.cfg.Region:
+		return nil, fmt.Errorf("the probe is of %s in %s, and this node carries homes to %s in %s alone "+
+			"(node.efs_homes)", home.FileSystem, home.Region, e.cfg.FileSystemID, e.cfg.Region)
+	case !e.now().Before(home.ExpiresAt):
+		return nil, errors.New("the probe's credential has expired")
+	}
+
+	if err := home.Validate(); err != nil {
+		return nil, err
+	}
+
+	id := efstunnel.Identity{FileSystem: home.FileSystem, AccessPoint: home.AccessPoint, Region: home.Region,
+		Credentials: awssig.Credentials{AccessKeyID: home.AccessKeyID, SecretAccessKey: home.SecretAccessKey.Reveal(),
+			SessionToken: home.SessionToken.Reveal()}}
+
+	tunnel, err := efstunnel.New(id, home.MountTargets, e.probeOpts...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tunnel.Close() }()
+
+	got, err := tunnel.Probe(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]nodeapi.HomeProbeTarget, 0, len(got))
+
+	for _, g := range got {
+		out = append(out, nodeapi.HomeProbeTarget{Target: g.Target.String(), Outcome: probeOutcome(g.Reason)})
+	}
+
+	return out, nil
+}
+
+// probeOutcome is a tunnel's probe reason in the wire's words.
+func probeOutcome(reason string) string {
+	switch reason {
+	case "":
+		return nodeapi.ProbeReached
+	case efstunnel.ProbeUnreachable:
+		return nodeapi.ProbeUnreachable
+	case efstunnel.ProbeTLS:
+		return nodeapi.ProbeTLS
+	case efstunnel.ProbeTimeout:
+		return nodeapi.ProbeTimeout
+	default:
+		return nodeapi.ProbeRefused
+	}
+}
 
 // Where is the region and file system this node's config names: fixed, and the same in
 // every process, so a record written by one is let go of by the next.

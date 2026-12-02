@@ -164,6 +164,13 @@ type EdgeGithubLink struct {
 	LinkedSession string
 }
 
+type EfsHomeProbe struct {
+	Node         string
+	FileSystemID string
+	Outcomes     string
+	ProbedAt     string
+}
+
 type ForceDestroy struct {
 	Generation          int64
 	AdmissionGeneration int64

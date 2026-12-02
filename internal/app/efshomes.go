@@ -38,6 +38,7 @@ type efsAPI interface {
 type efsHomesLedger interface {
 	ReadEFSHomeUID(ctx context.Context, org, user int64) (int64, bool, error)
 	EFSHomeUID(ctx context.Context, org, user int64, req alloc.EFSUIDRequest) (int64, error)
+	EFSCheckUID(ctx context.Context, req alloc.EFSUIDRequest) (int64, error)
 	ReadEFSHomeAccessPoint(ctx context.Context, fileSystem string, org, user int64) (alloc.EFSHomeAccessPoint, bool,
 		error)
 	RecordEFSHomeAccessPoint(ctx context.Context, fileSystem string, org, user int64, ap alloc.EFSHomeAccessPoint) error
