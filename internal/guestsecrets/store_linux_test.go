@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -522,25 +523,87 @@ func TestAWipeNeverFollowsALinkAtItsRoot(t *testing.T) {
 	}
 }
 
-// A SET AN EARLIER WIPE COULD NOT FINISH NEVER BLOCKS THE NEXT: it is moved aside, the
-// next set held, and what was aside overwritten once it can be.
-func TestASetAWipeCouldNotFinishNeverBlocksTheNext(t *testing.T) {
+// WHAT AN EARLIER WIPE LEFT IS OVERWRITTEN BEFORE ANY ANSWER, the same set asked again
+// included, and while any of it remains every set is refused: a guest is never answered
+// as holding one set while an earlier one's values stand beside it.
+func TestWhatAWipeLeftIsGoneBeforeAnyAnswer(t *testing.T) {
 	t.Parallel()
 
 	s, _ := testStore(t)
 	_ = s.Apply(set(1, 1, env("A", "1")))
+
+	for _, name := range []string{nextName, oldName, asideName + "1"} {
+		left := filepath.Join(s.Root, name)
+		if err := os.MkdirAll(filepath.Join(left, filesName), 0o711); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(filepath.Join(left, filesName, "v"), []byte("an earlier value"), 0o400); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if a := s.Apply(set(1, 1, env("A", "1"))); a.Outcome != Applied {
+		t.Fatalf("the same set asked again over what a wipe left answered %+v", a)
+	}
+
+	for _, name := range []string{nextName, oldName, asideName + "1"} {
+		if _, err := os.Lstat(filepath.Join(s.Root, name)); !os.IsNotExist(err) {
+			t.Errorf("%s was left beside the set held: %v", name, err)
+		}
+	}
 
 	// WHAT A WIPE CANNOT TAKE: a link where a set is written beside the one held.
 	if err := os.Symlink(t.TempDir(), filepath.Join(s.Root, nextName)); err != nil {
 		t.Fatal(err)
 	}
 
-	if a := s.Apply(set(1, 2, env("A", "2"))); a.Outcome != Applied {
-		t.Fatalf("a set after a wipe that could not finish answered %+v", a)
+	for _, again := range []Set{set(1, 1, env("A", "1")), set(1, 2, env("A", "2")), set(1, 3)} {
+		if a := s.Apply(again); a.Outcome != Refused || a.Reason != ReasonStore {
+			t.Errorf("a set while a wipe cannot finish answered %+v, want refused store", a)
+		}
 	}
 
-	if got, err := ReadEnvironment(s.Root); err != nil || strings.Join(got, "|") != "A=2" {
-		t.Errorf("the environment is %q, %v, want the new set's", got, err)
+	if err := os.Remove(filepath.Join(s.Root, nextName)); err != nil {
+		t.Fatal(err)
+	}
+
+	if a := s.Apply(set(1, 2, env("A", "2"))); a.Outcome != Applied {
+		t.Errorf("a set once nothing is left answered %+v", a)
+	}
+}
+
+// A SET A WIPE CANNOT FINISH IS ROOT'S ALONE FIRST, so nothing in it is opened by its
+// path again. Run as a user other than root, which a directory it may not read stops.
+func TestASetAWipeCannotFinishIsClosedFirst(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory of any mode, so nothing here stops its wipe")
+	}
+
+	dir := filepath.Join(t.TempDir(), "set")
+	if err := os.MkdirAll(filepath.Join(dir, "stuck"), 0o711); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(filepath.Join(dir, "stuck"), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(filepath.Join(dir, "stuck"), 0o700); err != nil {
+			t.Errorf("open the directory again for its removal: %v", err)
+		}
+	})
+
+	if err := wipe(dir); err == nil {
+		t.Fatal("a wipe through a directory it may not read finished")
+	}
+
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("a set whose wipe could not finish is %v, %v; want root's alone", info.Mode(), err)
 	}
 }
 
@@ -589,8 +652,8 @@ func TestTheSameIdentityWithOtherContentsIsAConflict(t *testing.T) {
 	s, _ := testStore(t)
 	_ = s.Apply(set(4, 7, env("A", "1")))
 
-	if a := s.Apply(set(4, 7)); a.Outcome != Refused || a.Reason != ReasonConflict {
-		t.Errorf("the empty set under the identity of a set with values answered %+v, want a conflict", a)
+	if a := s.Apply(set(4, 7, env("A", "2"))); a.Outcome != Refused || a.Reason != ReasonConflict {
+		t.Errorf("other values under the identity held answered %+v, want a conflict", a)
 	}
 
 	if got, err := ReadEnvironment(s.Root); err != nil || strings.Join(got, "|") != "A=1" {
@@ -651,5 +714,101 @@ func TestAWipesWorkIsBounded(t *testing.T) {
 	info, err := os.Stat(big)
 	if err != nil || info.Size() != int64(maxWiped) {
 		t.Errorf("a grown value was left %d bytes long, %v; want it cut at %d", info.Size(), err, maxWiped)
+	}
+}
+
+// THE EMPTY SET IS TAKEN WHATEVER ITS NUMBER: a controller numbering from a ledger
+// restored behind the guest can always withdraw what it holds, and its sets after that
+// are taken in order.
+func TestTheEmptySetIsTakenWhateverItsNumber(t *testing.T) {
+	t.Parallel()
+
+	s, _ := testStore(t)
+	_ = s.Apply(set(9, 9, env("A", "1"), file("~/.billet/secrets/k", "v")))
+
+	for _, empty := range []Set{set(9, 9), set(2, 1)} {
+		if a := s.Apply(empty); a.Outcome != Applied {
+			t.Errorf("the empty set %d.%d answered %+v, want applied", empty.Epoch, empty.Sequence, a)
+		}
+
+		if got, err := ReadEnvironment(s.Root); err != nil || len(got) != 0 {
+			t.Errorf("the environment after the empty set is %q, %v", got, err)
+		}
+	}
+
+	if a := s.Apply(set(2, 2, env("B", "2"))); a.Outcome != Applied {
+		t.Errorf("the next set after a withdrawal from a restored ledger answered %+v", a)
+	}
+
+	if a := s.Apply(set(2, 1, env("C", "3"))); a.Outcome != Superseded {
+		t.Errorf("an older set with values answered %+v, want superseded", a)
+	}
+}
+
+// A WITHDRAWN CHECKOUT PATH STAYS EXCLUDED WHILE SOMETHING NOT BILLET'S STANDS THERE: the
+// value an editor saved over its link outlives the secret, and `git add -A` must not take
+// it; once the owner removes it, the line goes.
+func TestAWithdrawnPathAnEditorReplacedStaysExcluded(t *testing.T) {
+	t.Parallel()
+
+	s, checkout := testStore(t)
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Place(checkout); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = s.Apply(set(1, 1, file("api/.env", "A=1"), file("web/.env", "B=1")))
+
+	saved := filepath.Join(checkout, "api", ".env")
+	if err := os.Remove(saved); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(saved, []byte("A=1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if a := s.Apply(set(1, 2)); a.Outcome != Applied {
+		t.Fatalf("the withdrawal answered %+v", a)
+	}
+
+	exclude := filepath.Join(checkout, ".git", "info", "exclude")
+
+	raw, err := os.ReadFile(exclude)
+	if err != nil || !strings.Contains(string(raw), "/api/.env\n") || strings.Contains(string(raw), "/web/.env") {
+		t.Errorf("after the withdrawal the exclude file is %q, %v; want the saved file alone kept", raw, err)
+	}
+
+	if err := os.Remove(saved); err != nil {
+		t.Fatal(err)
+	}
+
+	if a := s.Apply(set(1, 3)); a.Outcome != Applied {
+		t.Fatalf("the next set answered %+v", a)
+	}
+
+	if raw, err := os.ReadFile(exclude); err != nil || strings.Contains(string(raw), "api/.env") {
+		t.Errorf("once the saved file is gone the exclude file is %q, %v; want its line gone", raw, err)
+	}
+}
+
+// A BLOCK'S LINES ARE READ BACK AS THE PATHS THEY WERE WRITTEN FROM, escapes and all, and
+// a line no checkout path could have written is dropped.
+func TestABlocksLinesReadBackAsTheirPaths(t *testing.T) {
+	t.Parallel()
+
+	rels := []string{"api/.env", "a b/[x]*?.txt", "n#!/k"}
+	text := withBlock("node_modules/\n", rels)
+
+	if got := blockRels(text); !slices.Equal(got, rels) {
+		t.Errorf("the block read back as %q, want %q", got, rels)
+	}
+
+	forged := strings.Replace(text, "/api/.env\n", "/../escape\n/.git/config\n", 1)
+	if got := blockRels(forged); slices.Contains(got, "../escape") || slices.Contains(got, ".git/config") {
+		t.Errorf("a forged block read back as %q", got)
 	}
 }

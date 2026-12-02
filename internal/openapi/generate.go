@@ -46,9 +46,9 @@ type Route struct {
 	// Refusals are the error statuses the route answers with besides the edge's
 	// own, which every route can (edgeRefusals).
 	Refusals []int
-	// BearerOnly says the route is reached only with a bearer token, and the
-	// operation offers only that scheme.
-	BearerOnly bool
+	// ApplicationKey says the route is an application's, reached only with its key,
+	// and the operation offers only the applicationKey scheme (#1124).
+	ApplicationKey bool
 }
 
 // edgeRefusals are what the edge answers any route with before the route sees
@@ -136,8 +136,8 @@ func Generate(d Document) ([]byte, error) {
 		if params != nil {
 			op["parameters"] = params
 		}
-		if r.BearerOnly {
-			op["security"] = []any{map[string]any{"bearer": []any{}}}
+		if r.ApplicationKey {
+			op["security"] = []any{map[string]any{"applicationKey": []any{}}}
 		}
 		if r.Request != nil {
 			op["requestBody"] = map[string]any{"required": true,
@@ -170,10 +170,13 @@ func Generate(d Document) ([]byte, error) {
 				"session": map[string]any{"type": "apiKey", "in": "cookie", "name": d.SessionCookie,
 					"description": "a browser's session, from signing in at /auth/github/start or /auth/oidc/{name}/start"},
 				"bearer": map[string]any{"type": "http", "scheme": "bearer",
-					"description": "a token from an OpenID Connect issuer the control plane is configured to " +
-						"trust, one its own authorisation server minted for /api/v1 (bat_...), which acts on its " +
-						"person's own workspaces only, or an application's key (bak_...), which acts for that " +
-						"application within the scopes it carries"},
+					"description": "a person's token: one from an OpenID Connect issuer the control plane is " +
+						"configured to trust, or one its own authorisation server minted for /api/v1 (bat_...), " +
+						"which acts on its person's own workspaces only"},
+				"applicationKey": map[string]any{"type": "http", "scheme": "bearer",
+					"description": "an application's key (bak_...), sent as a bearer token, which acts for that " +
+						"application within the scopes it carries, on an application's routes only; a person's " +
+						"routes refuse it"},
 			},
 		},
 		"security": []any{map[string]any{"session": []any{}}, map[string]any{"bearer": []any{}}},
@@ -493,13 +496,15 @@ func (g *generator) members(t reflect.Type, withheld [][]string, props map[strin
 }
 
 // nonNull is t's schema for a member a request must give and never as null: a
-// pointer's element, or a slice as an array.
+// pointer's element, a slice as an array, or a map as an object.
 func (g *generator) nonNull(t reflect.Type) map[string]any {
 	switch t.Kind() {
 	case reflect.Pointer:
 		return g.ref(t.Elem())
 	case reflect.Slice:
 		return map[string]any{"type": "array", "items": g.ref(t.Elem())}
+	case reflect.Map:
+		return map[string]any{"type": "object", "additionalProperties": g.ref(t.Elem())}
 	}
 
 	return g.ref(t)

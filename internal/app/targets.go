@@ -139,45 +139,24 @@ var ScaleSetGitHubURL = ""
 // slightly-different construction is how one of them ends up talking to a
 // different owner than the other.
 func NewScaleSetClientFor(ctx context.Context, cfg *config.Config, target config.GitHubTarget) (*scaleset.Client, error) {
-	if cfg.Server.TokenBroker != nil {
-		broker, err := NewBrokerClient(cfg)
-		if err != nil {
-			return nil, fmt.Errorf("target %s: %w", target.Name, err)
-		}
-
-		client, err := scaleset.New(scaleset.Config{
-			Target:         GitHubTargetOf(target),
-			GitHubURL:      ScaleSetGitHubURL,
-			APIURL:         GitHubAPIBase,
-			InstallationID: target.InstallationID,
-			Tokens:         TargetTokens(broker, target),
-			AppID:          target.AppID,
-		}, slog.Default())
-		if err != nil {
-			return nil, fmt.Errorf("target %s: %w", target.Name, err)
-		}
-
-		return client, nil
-	}
-
-	key, err := ResolveAppKey(ctx, cfg, target)
+	cred, err := TargetCredentialOf(ctx, cfg, target)
 	if err != nil {
 		return nil, err
 	}
+	key := cred.Key
 
-	// A REPOSITORY TARGET'S TOKENS ARE BILLET'S OWN, NARROWED TO ITS REPOSITORY.
-	// The vendored client mints for the whole installation, and one App may be
-	// installed on several of its owner's repositories, other targets' among them;
-	// so it is handed a source, as a broker's deployment is, and never the key.
-	if target.IsRepository() {
+	// A BROKER'S OR A REPOSITORY TARGET'S TOKENS ARE HANDED TO THE CLIENT AS A
+	// SOURCE: the vendored client mints for the whole installation, and one App may
+	// be installed on several of its owner's repositories, other targets' among
+	// them, so it is given the key only for an organisation target.
+	if key == nil {
 		client, err := scaleset.New(scaleset.Config{
 			Target:         GitHubTargetOf(target),
 			GitHubURL:      ScaleSetGitHubURL,
 			APIURL:         GitHubAPIBase,
 			InstallationID: target.InstallationID,
-			Tokens: github.NewAppKeyTokens(GitHubAPIBase, target.AppID, target.InstallationID, key,
-				KeyTokenScope(cfg, target)),
-			AppID: target.AppID,
+			Tokens:         cred.Tokens,
+			AppID:          target.AppID,
 		}, slog.Default())
 		if err != nil {
 			return nil, fmt.Errorf("target %s: %w", target.Name, err)

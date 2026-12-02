@@ -232,6 +232,13 @@ type LoopOptions struct {
 	// plane does not know yet (#374). Nil does nothing.
 	Ready func()
 
+	// Recovered is told after each registration of this loop's whose recovery
+	// succeeded: the moment the control plane has accepted what this host lists under
+	// its name (#1081). Unlike Ready, never on a path where no recovery succeeded, a
+	// superseded process's or a stop's. An error is a recovery that did not finish:
+	// the node takes no work, and registers and recovers again. Nil tells nobody.
+	Recovered func() error
+
 	// RegistrationRecordPath is where the node publishes its registration
 	// record after every successful registration (see record.go), or empty to
 	// publish nothing, which is what a Mac's launch agent passes: no manager
@@ -374,6 +381,10 @@ func Run(ctx context.Context, c *Client, compute Compute, opts LoopOptions) erro
 		opts.Ready = func() {}
 	}
 	opts.Ready = sync.OnceFunc(opts.Ready)
+
+	if opts.Recovered == nil {
+		opts.Recovered = func() error { return nil }
+	}
 
 	// STARTED ONCE, AFTER THE FIRST SUCCESSFUL REGISTRATION, and stopped with Run.
 	//
@@ -589,6 +600,18 @@ func register(
 		// left by an earlier process has no in-memory owner and would be discarded
 		// as unrelated.
 		startWatcher()
+
+		if err := opts.Recovered(); err != nil {
+			log.Error("could not keep what this recovery established; not taking work until it is kept",
+				"error", err, "retry_in", backoff)
+
+			if !sleep(ctx, backoff) {
+				return ctx.Err()
+			}
+
+			continue
+		}
+
 		opts.Ready()
 
 		err := serve(ctx, c, compute, log, opts, false)

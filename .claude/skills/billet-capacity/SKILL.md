@@ -79,6 +79,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Every capacity sum and every count of what holds a host reads workspace computes beside leases, and a structural test refuses one that does not.**
 - **A workspace compute has no TTL and leaves its charge only on a proof: the backend's confirmation, the host's positive absence twice across a grace, or an operator's assertion for a decommissioned host.**
 - **A node never sweeps, recovers as an orphan or adopts as a job an instance whose id is a workspace compute, and stops with nothing destroyed when it cannot tell which those are.**
+- **A node destroys an orphan only once its plane accepted the list it is in, and the plane refuses a list naming a lease or a workspace compute the ledger charges to another node (#1081).**
 - **Only an explicit request suspends, resumes or destroys a workspace; idle time warns once and stops nothing.**
 - **A workspace is created or forked only after its owner is proved able to write, by GitHub's ids, which the row records (#512).**
 - **A generation is eligible only once its source is proved gone, and runs at most once: a claim is never undone.**

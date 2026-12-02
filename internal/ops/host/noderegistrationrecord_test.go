@@ -25,6 +25,7 @@ import (
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/regularfile"
 	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // N4 of PR 6b commit 3: CONFIGURATION REPLACEMENT REACHES NOTHING THE PROCESS
@@ -93,6 +94,10 @@ func (stubStore) RecordCacheStoreState(context.Context, string, string, alloc.Ca
 	return nil
 }
 func (stubStore) Lease(context.Context, string) (*alloc.Lease, error) { return nil, nil }
+
+func (stubStore) WorkspaceCompute(context.Context, string) (workspace.Compute, error) {
+	return workspace.Compute{}, alloc.ErrComputeNotFound
+}
 func (stubStore) QuarantinedLeaseIDs(context.Context, string) (map[string]bool, error) {
 	return map[string]bool{}, nil
 }
