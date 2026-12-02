@@ -1633,17 +1633,19 @@ func (p *tokenPass) batchOr(full int) int {
 	return full
 }
 
-// after takes what this tick left unread and whether a batch of it failed, and
-// says the pass ended; a pass that saw a batch fail reads the rest in batches half
-// the size, down to one id.
-func (p *tokenPass) after(left []string, failed bool) bool {
+// after takes what this tick left unread and how many ids the batch that failed
+// held, zero for none, and says the pass ended; a pass that saw a batch fail
+// reads the rest in batches half that batch's size, down to one id, so a pair
+// that failed is read one at a time next, never retried whole at ever smaller
+// limits it never reached.
+func (p *tokenPass) after(left []string, failed int) bool {
 	if left == nil {
 		*p = tokenPass{}
 
 		return true
 	}
-	if failed {
-		p.batch = max(1, p.batchOr(heldBatch)/2)
+	if failed > 0 {
+		p.batch = max(1, failed/2)
 	}
 	p.left = left
 	p.cuts++

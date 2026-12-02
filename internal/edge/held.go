@@ -135,16 +135,17 @@ func (s *Server) lookHeld(ctx context.Context, src heldSource, since time.Time, 
 // later than the watch's overlap, or stamped by a clock further behind, is still
 // seen. A read that fails ends nothing. It answers the ids its budget left unread
 // or a failed read left, which the next pass reads first, or nil when it read them
-// all; and whether a batch failed, so the pass reads the rest in smaller ones.
+// all; and how many ids the batch that failed held, zero for none, so the pass
+// reads the rest in batches half that size.
 func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Time, ids []string, size int,
-) ([]string, bool) {
+) ([]string, int) {
 	// ONE READ A BATCH, never one a row (#1114): a pass costs a read for every size
 	// ids in use, so its time, and the bound on ending a stream the look missed, do
 	// not grow a row at a time with how many are held.
 	size = max(size, 1)
 	for start := 0; start < len(ids); start += size {
 		if ctx.Err() != nil {
-			return ids[start:], false
+			return ids[start:], 0
 		}
 		batch := ids[start:min(start+size, len(ids))]
 
@@ -152,7 +153,7 @@ func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Tim
 		standing, err := src.standing(read, batch, now)
 		cancel()
 		if err != nil && ctx.Err() != nil {
-			return ids[start:], false
+			return ids[start:], 0
 		}
 
 		if err != nil {
@@ -165,7 +166,7 @@ func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Tim
 			// the ids it shares a batch with from being read.
 			s.opts.Log.Warn("the "+src.what+"s in use could not be read", "count", len(batch), "error", err)
 
-			return append(append([]string(nil), ids[start+len(batch):]...), batch...), true
+			return append(append([]string(nil), ids[start+len(batch):]...), batch...), len(batch)
 		}
 		for _, id := range batch {
 			if !standing[id] {
@@ -174,7 +175,7 @@ func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Tim
 		}
 	}
 
-	return nil, false
+	return nil, 0
 }
 
 // heldPhase is one held source's watch: its ended-since cursor, and its

@@ -48,7 +48,7 @@ func TestTheEdgesBatchedReadsAreOneStatementABatch(t *testing.T) {
 		// THE BATCHED READ NAMED ONCE, as readInBatches' argument, and the allocator for
 		// nothing else: a direct call of it, a batch at a time or an id at a time,
 		// names it a second time.
-		var named, asArgument int
+		var named, asArgument, inLoop int
 		var others []string
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
@@ -75,10 +75,34 @@ func TestTheEdgesBatchedReadsAreOneStatementABatch(t *testing.T) {
 
 				return true
 			})
+			// NEVER IN A LOOP: readInBatches called once an id is one statement an id.
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				var body *ast.BlockStmt
+				switch loop := n.(type) {
+				case *ast.ForStmt:
+					body = loop.Body
+				case *ast.RangeStmt:
+					body = loop.Body
+				default:
+					return true
+				}
+				ast.Inspect(body, func(m ast.Node) bool {
+					if call, ok := m.(*ast.CallExpr); ok {
+						if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "readInBatches" {
+							inLoop++
+						}
+					}
+
+					return true
+				})
+
+				return true
+			})
 		}
-		if named != 1 || asArgument != 1 || len(others) > 0 {
-			t.Errorf("%s's ByIDs names %s %d times, %d as readInBatches' argument, and the allocator's %v besides; "+
-				"want once, as its argument, and nothing else", file, batched, named, asArgument, others)
+		if named != 1 || asArgument != 1 || inLoop > 0 || len(others) > 0 {
+			t.Errorf("%s's ByIDs names %s %d times, %d as readInBatches' argument, calls it in a loop %d times, "+
+				"and names the allocator's %v besides; want once, as its argument, outside any loop, and nothing "+
+				"else", file, batched, named, asArgument, inLoop, others)
 		}
 	}
 }
@@ -122,6 +146,17 @@ func TestTheKeyAdapterReadsAcrossTheLedgersBatches(t *testing.T) {
 	got, err := edgeApplications{a: a, now: time.Now}.ByIDs(ctx, ids)
 	if err != nil || len(got) != made {
 		t.Fatalf("257 keys and an unknown id read as %d keys, %v", len(got), err)
+	}
+	// EVERY KEY ONCE, the unknown id not at all.
+	answered := make([]string, 0, len(got))
+	for _, k := range got {
+		answered = append(answered, k.ID)
+	}
+	slices.Sort(answered)
+	asked := slices.Clone(ids[:made])
+	slices.Sort(asked)
+	if !slices.Equal(answered, asked) {
+		t.Errorf("the keys answered are not the 257 asked for, each once")
 	}
 	var standing []string
 	for _, k := range got {

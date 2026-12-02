@@ -726,11 +726,14 @@ func TestAPassIsReconciledAsOfWhenItBegan(t *testing.T) {
 		defer r.srv.holdForKey(keyID, g)()
 		defer r.srv.holdForKey(other, g)()
 
-		failures := 2
+		// THE SECOND AND THIRD READS FAIL, whichever id the set hands over first: the
+		// first batch is read, the second fails twice and is read on the third tick.
+		reads, failures := 0, 0
 		r.keys.mu.Lock()
-		r.keys.fail = func(ids []string) error {
-			if len(ids) == 1 && ids[0] == other && failures > 0 {
-				failures--
+		r.keys.fail = func([]string) error {
+			reads++
+			if reads == 2 || reads == 3 {
+				failures++
 
 				return errors.New("ledger busy")
 			}
@@ -746,9 +749,63 @@ func TestAPassIsReconciledAsOfWhenItBegan(t *testing.T) {
 			time.Sleep(10 * time.Second)
 		}
 
-		if p.pass.underway() || !p.reconciled.Equal(began) {
-			t.Errorf("a pass begun at %v and finished %v later is reconciled as of %v (underway %t); want when it "+
-				"began", began, time.Since(began), p.reconciled, p.pass.underway())
+		r.keys.mu.Lock()
+		failed := failures
+		r.keys.mu.Unlock()
+		if failed != 2 || p.pass.underway() || !p.reconciled.Equal(began) {
+			t.Errorf("a pass begun at %v, %d reads failing, finished %v later is reconciled as of %v (underway "+
+				"%t); want two failed and when it began", began, failed, time.Since(began), p.reconciled,
+				p.pass.underway())
 		}
 	})
+}
+
+// A PAIR THAT FAILED IS READ ONE AT A TIME NEXT: the pass halves the failed batch's
+// own size, so two keys whose read together failed are read singly on the next
+// tick, and the revoked one's grant ended then, never retried whole at limits it
+// never reached.
+func TestAFailedPairIsReadOneAtATimeNext(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	r.keys.mu.Lock()
+	r.keys.fail = func(ids []string) error {
+		if len(ids) > 1 {
+			return errors.New("canceling statement due to statement timeout")
+		}
+
+		return nil
+	}
+	r.keys.mu.Unlock()
+
+	revoked := strings.Repeat("a", 32)
+	grant := func(id string) *webauth.Grant {
+		g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
+			Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: id},
+			[]string{webauth.ScopeBrowserSessions}, time.Time{})
+		t.Cleanup(g.End)
+
+		return g
+	}
+	standing, gone := grant(keyID), grant(revoked)
+	defer r.srv.holdForKey(keyID, standing)()
+	defer r.srv.holdForKey(revoked, gone)()
+
+	var pass tokenPass
+	for range 2 {
+		left, failed := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(),
+			pass.next(r.srv.keys.ids(), r.clock.Now()), pass.batchOr(heldBatch))
+		if pass.after(left, failed) {
+			break
+		}
+	}
+
+	r.keys.mu.Lock()
+	widths := slices.Clone(r.keys.batches)
+	r.keys.mu.Unlock()
+	if !slices.Equal(widths, []int{2, 1, 1}) || !standing.Holds() || gone.Holds() {
+		t.Errorf("read in batches of %v, the standing grant holding %t and the revoked one %t; want a pair, "+
+			"then each alone on the next tick, and only the revoked one ended", widths, standing.Holds(),
+			gone.Holds())
+	}
 }

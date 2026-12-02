@@ -2482,7 +2482,7 @@ func TestATokenPassCutShortTooOftenBeginsAgain(t *testing.T) {
 	inflight := []string{"h", "a", "b"}
 	left := []string{"a", "b", "gone"}
 	for cut := 1; cut <= maxCuts; cut++ {
-		if p.after(left, false) {
+		if p.after(left, 0) {
 			t.Fatal("a pass cut short ended")
 		}
 		got := p.next(inflight, time.Time{})
@@ -2498,7 +2498,7 @@ func TestATokenPassCutShortTooOftenBeginsAgain(t *testing.T) {
 		}
 	}
 
-	if !p.after(nil, false) || p.underway() || p.read != nil {
+	if !p.after(nil, 0) || p.underway() || p.read != nil {
 		t.Errorf("a pass that ended kept %+v", p)
 	}
 }
