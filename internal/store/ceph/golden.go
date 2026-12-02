@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -152,12 +153,15 @@ func (c *Client) PublishRoot( //nolint:nonamedreturns // the deferred release of
 	// tried undoAttempts times before it is reported.
 	if _, err := c.rbdCmd(ctx, false, noBlocklist("snap", "create",
 		clone+"@"+generation)...); err != nil {
+		// A SNAPSHOT THAT WAS THERE BEFORE IS NOT THIS CREATE'S TO UNDO: it is another
+		// attempt's, which its own record names and its teardown removes. Judged on rbd's
+		// own exit status, before anything of billet's is said beside it.
+		taken := isFileExists(err)
+
 		err = fmt.Errorf("ceph: snapshot the root disk %s as %s as client.%s: %w",
 			clone, generation, c.cfg.User, err)
 
-		// A SNAPSHOT THAT WAS THERE BEFORE IS NOT THIS CREATE'S TO UNDO: it is another
-		// attempt's, which its own record names and its teardown removes.
-		if isFileExists(err) {
+		if taken {
 			return "", err
 		}
 
@@ -201,11 +205,12 @@ func (c *Client) PublishRoot( //nolint:nonamedreturns // the deferred release of
 	return golden + "@" + generation, nil
 }
 
-// isFileExists reports whether rbd refused because the name was already taken, matched
-// on the errno it prints, as isNoSuchFile is: `rbd snap create` of a snapshot the image
-// already has answers `failed to create snapshot: (17) File exists`.
+// isFileExists reports whether rbd refused because the name was already taken: `rbd snap
+// create` of a snapshot the image already has exits 17, EEXIST, saying `failed to create
+// snapshot: (17) File exists` (measured 2026-12-02, Ceph 20.2.0). Its exit status alone,
+// since the message is matched by text that a pool or a client's name could also hold.
 func isFileExists(err error) bool {
-	return strings.Contains(err.Error(), "(17) File exists")
+	return exitedWith(err, int(syscall.EEXIST))
 }
 
 // NameGeneration is the name of the generation a capture at would publish its
@@ -261,13 +266,16 @@ func (c *Client) generationProvedAbsent(ctx context.Context, name, generation st
 
 	out, err := c.rbdCmd(ctx, true, "snap", "ls", clone)
 	if err == nil {
-		var snaps []snapshot
-		if err := json.Unmarshal(trimSpace(out), &snaps); err != nil || snaps == nil {
+		var snaps []*snapshot
+
+		// EVERY ENTRY NAMED: one this cannot read could be the generation.
+		if err := json.Unmarshal(trimSpace(out), &snaps); err != nil || snaps == nil ||
+			slices.ContainsFunc(snaps, func(s *snapshot) bool { return s == nil || s.Name == "" }) {
 			return fmt.Errorf("ceph: %s did not answer with a json snapshot list for %s, so whether its generation "+
 				"%s is gone could not be told (its removal answered: %w)", c.bin, clone, generation, removal)
 		}
 
-		if slices.ContainsFunc(snaps, func(s snapshot) bool { return s.Name == generation }) {
+		if slices.ContainsFunc(snaps, func(s *snapshot) bool { return s.Name == generation }) {
 			return fmt.Errorf("ceph: %s@%s is still there though its removal answered: %w", clone, generation,
 				removal)
 		}
@@ -284,6 +292,20 @@ func (c *Client) generationProvedAbsent(ctx context.Context, name, generation st
 	if slices.Contains(images, name) {
 		return fmt.Errorf("ceph: %s is in the pool and its snapshots could not be listed, so whether %s is gone "+
 			"could not be told: %w", clone, generation, err)
+	}
+
+	// NOR IN THE TRASH, which the pool's listing leaves out: a clone moved there carrying
+	// the generation is one the purge removes it from (purgeTrashedGenerations), and its
+	// teardown is not over until it has.
+	trashed, trashErr := c.trashEntries(ctx)
+	if trashErr != nil {
+		return fmt.Errorf("ceph: whether %s@%s is gone could not be told: its listing answered %w, and the "+
+			"trash's %w", clone, generation, err, trashErr)
+	}
+
+	if slices.ContainsFunc(trashed, func(e cacheTrashImage) bool { return e.Name == name }) {
+		return fmt.Errorf("ceph: %s is in the trash, so whether %s is still on it could not be told here: %w", clone,
+			generation, err)
 	}
 
 	return nil

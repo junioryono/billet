@@ -118,9 +118,10 @@ func TestABuilderWhoseCaptureGenerationWouldNotGoIsKept(t *testing.T) {
 
 // A CAPTURE TRIED AGAIN SETTLES EVERY GENERATION AN EARLIER ONE NAMED BEFORE NAMING ITS
 // OWN, AND KEEPS THEM ALL IN ITS RECORD (#1267): a half-made snapshot is never carried into
-// the golden its retry publishes, and one that lands after the retry found it absent is
-// still named for the teardown. (The fake's hold answers while its guest is paused, as a
-// real one does not; this is the retry that reaches the capture's record.)
+// the golden its retry publishes, and the record still names the earlier one, so a create
+// that lands after the retry's look (which the fake does not stage) is the teardown's to
+// remove. (The fake's hold answers while its guest is paused, as a real one does not; this
+// is the retry that reaches the capture's record.)
 func TestACaptureTriedAgainSettlesTheGenerationsBeforeIt(t *testing.T) {
 	t.Parallel()
 

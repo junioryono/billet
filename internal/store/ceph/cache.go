@@ -1604,6 +1604,26 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 					err = c.rbdCmdWithin(ctx, PurgeTimeout, noBlocklist("trash", "rm", d.handle)...)
 				}
 
+				// A BUILDER'S CLONE STILL CARRYING A CAPTURE'S GENERATION is one no child
+				// reads but its own snapshot (#1267): one a create cut short left after its
+				// teardown's last look, or an older billet's lost answer. Its generations go,
+				// each by name, and it is deleted again; anything else on it holds it.
+				if isImageNotEmpty(err) && checkBuilderClone(d.name) == nil {
+					id := strings.TrimPrefix(d.handle, c.cfg.CachePool+"/")
+
+					removed, genErr := c.removeTrashedGenerations(ctx, d.name, id)
+
+					switch {
+					case genErr != nil:
+						mu.Lock()
+						failures = append(failures, fmt.Errorf("ceph: delete %s (%s) from the trash: %w", d.name,
+							d.handle, genErr))
+						mu.Unlock()
+					case removed:
+						err = c.rbdCmdWithin(ctx, PurgeTimeout, noBlocklist("trash", "rm", d.handle)...)
+					}
+				}
+
 				mu.Lock()
 				switch {
 				case err == nil || isNoSuchFile(err):
@@ -2961,20 +2981,84 @@ func (c *Client) cacheIndexMetadata(ctx context.Context) (map[string]string, err
 	return metadata, nil
 }
 
+// trashEntries lists the cache pool's trash, every entry named and identified: one this
+// cannot read could be the image a caller looks for.
+func (c *Client) trashEntries(ctx context.Context) ([]cacheTrashImage, error) {
+	out, err := c.rbdCmd(ctx, true, "trash", "list", c.cfg.CachePool)
+	if err != nil {
+		return nil, fmt.Errorf("ceph: list the cache pool's trash: %w", err)
+	}
+
+	var entries []*cacheTrashImage
+	if err := json.Unmarshal(out, &entries); err != nil || entries == nil ||
+		slices.ContainsFunc(entries, func(e *cacheTrashImage) bool { return e == nil || e.Name == "" || e.ID == "" }) {
+		return nil, fmt.Errorf("ceph: %s did not answer with a json trash list", c.bin)
+	}
+
+	listed := make([]cacheTrashImage, 0, len(entries))
+	for _, e := range entries {
+		listed = append(listed, *e)
+	}
+
+	return listed, nil
+}
+
+// removeTrashedGenerations removes the capture's generations a builder's clone in the
+// trash still carries, answering whether it removed any: only when every snapshot it
+// carries is a generation (checkCaptureGeneration), each by its name, since a builder's
+// clone carries nothing else of billet's and anything else is not this purge's to remove.
+// A snapshot a child reads is refused by rbd, and holds the entry as before.
+func (c *Client) removeTrashedGenerations(ctx context.Context, name, id string) (bool, error) {
+	if err := checkBuilderClone(name); err != nil {
+		return false, err
+	}
+
+	out, err := c.rbdCmd(ctx, true, "-p", c.cfg.CachePool, "snap", "ls", "--image-id", id)
+	if err != nil {
+		return false, fmt.Errorf("list the snapshots of the trashed %s: %w", name, err)
+	}
+
+	var snaps []*snapshot
+	if err := json.Unmarshal(trimSpace(out), &snaps); err != nil || snaps == nil ||
+		slices.ContainsFunc(snaps, func(s *snapshot) bool { return s == nil || s.Name == "" }) {
+		return false, fmt.Errorf("%s did not answer with a json snapshot list for the trashed %s", c.bin, name)
+	}
+
+	if len(snaps) == 0 ||
+		slices.ContainsFunc(snaps, func(s *snapshot) bool { return checkCaptureGeneration(s.Name) != nil }) {
+		return false, nil
+	}
+
+	for _, s := range snaps {
+		if _, err := c.rbdCmd(ctx, false, noBlocklist("-p", c.cfg.CachePool, "snap", "rm", "--image-id", id,
+			"--snap", s.Name)...); err != nil && !isNoSuchFile(err) {
+			return false, fmt.Errorf("remove the generation %s from the trashed %s: %w", s.Name, name, err)
+		}
+	}
+
+	return true, nil
+}
+
 func (c *Client) cacheImages(ctx context.Context) ([]string, error) {
 	out, err := c.rbdCmd(ctx, true, "-p", c.cfg.CachePool, "ls")
 	if err != nil {
 		return nil, fmt.Errorf("ceph: list cache images: %w", err)
 	}
 
-	var names []string
-	if err := json.Unmarshal(out, &names); err != nil || names == nil {
+	var names []*string
+	if err := json.Unmarshal(out, &names); err != nil || names == nil ||
+		slices.ContainsFunc(names, func(n *string) bool { return n == nil || *n == "" }) {
 		return nil, fmt.Errorf("ceph: %s did not answer with a json cache image list", c.bin)
 	}
 
-	slices.Sort(names)
+	listed := make([]string, 0, len(names))
+	for _, n := range names {
+		listed = append(listed, *n)
+	}
 
-	return names, nil
+	slices.Sort(listed)
+
+	return listed, nil
 }
 
 func cacheTimeFromName(name string) (time.Time, bool) {

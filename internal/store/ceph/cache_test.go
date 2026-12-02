@@ -555,6 +555,33 @@ func (f *cacheFake) status(image string) ([]byte, error) {
 }
 
 func (f *cacheFake) snap(args []string) ([]byte, error) {
+	// A TRASHED IMAGE IS ADDRESSED BY ITS ID (`--image-id`), its snapshots kept under its
+	// name as the trash records it.
+	if id := valueAfter(args, "--image-id"); id != "" {
+		name, ok := f.trash[id]
+		if !ok {
+			return nil, errors.New("rbd: (2) No such file or directory")
+		}
+
+		image := "billet-cache/" + name
+
+		switch args[0] {
+		case "ls":
+			names := []map[string]string{}
+			for snapshot := range f.snapshots {
+				if snap, ok := strings.CutPrefix(snapshot, image+"@"); ok {
+					names = append(names, map[string]string{"name": snap})
+				}
+			}
+
+			return json.Marshal(names)
+		case "rm":
+			delete(f.snapshots, image+"@"+valueAfter(args, "--snap"))
+
+			return nil, nil
+		}
+	}
+
 	switch args[0] {
 	case "ls":
 		image := args[len(args)-1]

@@ -67,13 +67,20 @@ func withinWatchdog[T any](t *testing.T, bound time.Duration, release func(), wa
 		return got
 	case <-time.After(bound):
 		release()
-
-		got := <-done
-
-		t.Fatalf("the wait went on %s past its deadline, until its holder let go", bound)
-
-		return got
 	}
+
+	// JOINED IF THE RELEASE ENDS IT, and said either way: a wait stuck on something the
+	// release does not reach is left behind with the failure, never waited for.
+	select {
+	case <-done:
+		t.Fatalf("the wait went on %s past its deadline, until its holder let go", bound)
+	case <-time.After(bound):
+		t.Fatalf("the wait went on %s past its deadline, and %s more once its holder let go", bound, bound)
+	}
+
+	var zero T
+
+	return zero
 }
 
 // THE CLAIMS LOCK IS WAITED FOR WITHIN ITS CALLER'S DEADLINE, NEVER PAST IT (#1266).
@@ -121,7 +128,12 @@ func TestTheClaimsLockIsWaitedForOnlyWithinItsCallersDeadline(t *testing.T) {
 			// AND ONCE THE HOLDER LETS GO, IT IS TAKEN: the refusal left nothing held.
 			release()
 
-			unlock, err := h.p.lockClaims(t.Context())
+			// WITHIN A DEADLINE OF ITS OWN, so a refusal that left the gate held fails here
+			// rather than hanging the package.
+			again, cancelAgain := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancelAgain()
+
+			unlock, err := h.p.lockClaims(again)
 			if err != nil {
 				t.Fatalf("lockClaims once the holder let go: %v", err)
 			}
@@ -205,7 +217,10 @@ func TestADestroyThatCannotTakeTheClaimsLockAnswersCouldNotTell(t *testing.T) {
 	// A LATER DESTROY THAT GETS THE LOCK FINISHES IT.
 	release()
 
-	if _, err := h.p.Destroy(t.Context(), inst.Name); err != nil {
+	again, cancelAgain := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancelAgain()
+
+	if _, err := h.p.Destroy(again, inst.Name); err != nil {
 		t.Fatalf("Destroy once the lock was free: %v", err)
 	}
 }

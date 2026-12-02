@@ -77,15 +77,29 @@ func TestAPublicationTakesTheGenerationItsCallerNamed(t *testing.T) {
 func TestAPublicationLeavesAGenerationThatWasAlreadyThere(t *testing.T) {
 	t.Parallel()
 
-	f := newCloneFake()
-	f.failOn, f.failErr = "snap", errors.New("rbd: failed to create snapshot: (17) File exists")
+	for _, c := range []struct {
+		name   string
+		err    error
+		undone bool
+	}{
+		{"rbd's own EEXIST", cacheExitError{code: 17, message: "rbd: failed to create snapshot: (17) File exists"},
+			false},
+		// THE TEXT ALONE IS NOT RBD'S ANSWER: a timeout whose words carry it is undone.
+		{"the words without the status", errors.New("rbd did not answer: context deadline exceeded (17) File exists"),
+			true},
+	} {
+		f := newCloneFake()
+		f.failOn, f.failSeq = "snap", []error{c.err}
 
-	if _, err := publishTestGolden(t.Context(), cloneClient(t, f)); err == nil {
-		t.Fatal("PublishRoot succeeded over a generation that was already there")
-	}
+		if _, err := publishTestGolden(t.Context(), cloneClient(t, f)); err == nil {
+			t.Fatalf("%s: PublishRoot succeeded though its snapshot failed", c.name)
+		}
 
-	if n := countCalls(f, "snap", "rm"); n != 0 {
-		t.Errorf("the publication removed a generation it did not create (%d removals)", n)
+		f.ran(t, "snap", "create", "billet-cache/"+testBuilderClone+"@"+testCaptureGeneration)
+
+		if undone := countCalls(f, "snap", "rm") > 0; undone != c.undone {
+			t.Errorf("%s: the publication's undo ran %t, want %t", c.name, undone, c.undone)
+		}
 	}
 }
 
@@ -134,25 +148,44 @@ func TestAGenerationIsGoneOnlyOnAListingsProof(t *testing.T) {
 	notOpen := errors.New("rbd: error opening image " + testBuilderClone + ": (2) No such file or directory")
 	listed := fmt.Sprintf(`[{"id":3,"name":%q}]`, testCaptureGeneration)
 
+	inTrash := `[{"id":"abc123","name":"` + testBuilderClone + `"}]`
+
 	for _, c := range []struct {
 		name    string
 		stage   func(f *cloneFake)
 		removed bool
+		// pool says the pool's listing was asked, which only a clone that does not open asks.
+		pool bool
 	}{
 		{"the clone's listing leaves it out", func(f *cloneFake) {
 			f.snapList = `[{"id":1,"name":"g20261020000000"}]`
-		}, true},
-		{"the clone's listing still holds it", func(f *cloneFake) { f.snapList = listed }, false},
-		{"the clone does not open and the pool leaves it out", func(f *cloneFake) {
+		}, true, false},
+		{"the clone's listing still holds it", func(f *cloneFake) { f.snapList = listed }, false, false},
+		{"the clone does not open, and neither the pool nor the trash holds it", func(f *cloneFake) {
 			f.snapListErr, f.poolList = notOpen, `["golden-x"]`
-		}, true},
+		}, true, true},
 		{"the clone does not open and the pool lists it", func(f *cloneFake) {
 			f.snapListErr, f.poolList = notOpen, `["`+testBuilderClone+`"]`
-		}, false},
+		}, false, true},
+		{"the clone does not open and the trash holds it", func(f *cloneFake) {
+			f.snapListErr, f.poolList, f.trash = notOpen, `["golden-x"]`, inTrash
+		}, false, true},
 		{"nothing can be listed", func(f *cloneFake) {
 			f.snapListErr, f.poolListErr = keyring, keyring
-		}, false},
-		{"the clone's listing is not one", func(f *cloneFake) { f.snapList = "null" }, false},
+		}, false, true},
+		{"the clone's listing is not one", func(f *cloneFake) { f.snapList = "null" }, false, false},
+		{"the clone's listing has an entry with no name", func(f *cloneFake) {
+			f.snapList = `[{"id":3}]`
+		}, false, false},
+		{"the clone's listing has an entry that is not one", func(f *cloneFake) {
+			f.snapList = `[null]`
+		}, false, false},
+		{"the pool's listing has a name that is not one", func(f *cloneFake) {
+			f.snapListErr, f.poolList = notOpen, `[null]`
+		}, false, true},
+		{"the trash's listing has an entry with no name", func(f *cloneFake) {
+			f.snapListErr, f.poolList, f.trash = notOpen, `["golden-x"]`, `[{"id":"abc123"}]`
+		}, false, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -164,6 +197,13 @@ func TestAGenerationIsGoneOnlyOnAListingsProof(t *testing.T) {
 			err := cloneClient(t, f).RemoveRootGeneration(t.Context(), testBuilderClone, testCaptureGeneration)
 			if c.removed != (err == nil) {
 				t.Fatalf("RemoveRootGeneration = %v, want gone %t", err, c.removed)
+			}
+
+			// THE CLONE'S OWN LISTING, AND THE CACHE POOL'S, never another image's.
+			f.ran(t, "snap", "ls", "billet-cache/"+testBuilderClone)
+
+			if c.pool {
+				f.ran(t, "-p", "billet-cache", "ls")
 			}
 		})
 	}

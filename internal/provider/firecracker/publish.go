@@ -344,10 +344,10 @@ func (p *Provider) recordCaptureGeneration(ctx context.Context, goldens GoldenRo
 	return generation, nil
 }
 
-// captureGenerations is a root disk that can remove a capture's generation from a
+// CaptureGenerations is a root disk that can remove a capture's generation from a
 // builder's clone: every disk that can capture (GoldenRootDisk), and one a node moved
 // to a root pool after a capture on the store (thinroot), whose clone it still discards.
-type captureGenerations interface {
+type CaptureGenerations interface {
 	RemoveRootGeneration(ctx context.Context, name, generation string) error
 }
 
@@ -360,7 +360,7 @@ func (p *Provider) removeCaptureGenerations(ctx context.Context, j jail, res res
 		return nil
 	}
 
-	disk, ok := p.disk.(captureGenerations)
+	disk, ok := p.disk.(CaptureGenerations)
 	if !ok {
 		return fmt.Errorf("firecracker: %s's record names the generations %v its captures named, and this node's "+
 			"root disk cannot remove one", j.id, res.Captures)
@@ -370,7 +370,7 @@ func (p *Provider) removeCaptureGenerations(ctx context.Context, j jail, res res
 }
 
 // removeGenerations removes each of generations from the root disk clone name.
-func removeGenerations(ctx context.Context, disk captureGenerations, name string, generations []string) error {
+func removeGenerations(ctx context.Context, disk CaptureGenerations, name string, generations []string) error {
 	for _, generation := range generations {
 		if err := disk.RemoveRootGeneration(ctx, name, generation); err != nil {
 			return fmt.Errorf("remove the generation %s a capture of %s may have left on its root disk: %w",
