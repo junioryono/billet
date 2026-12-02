@@ -3,10 +3,12 @@
 package realsandbox
 
 import (
+	"debug/elf"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -116,6 +118,19 @@ func TestAProcessRootedInAJailIsTheSandboxs(t *testing.T) {
 
 	if os.Geteuid() != 0 {
 		t.Skip("not root: a process is rooted in a jail by chroot")
+	}
+
+	// A COPY OF THIS BINARY RUNS IN AN EMPTY JAIL ONLY IF IT NEEDS NO INTERPRETER.
+	if exe, err := elf.Open(os.Args[0]); err != nil {
+		t.Fatal(err)
+	} else {
+		dynamic := slices.ContainsFunc(exe.Progs, func(p *elf.Prog) bool { return p.Type == elf.PT_INTERP })
+
+		_ = exe.Close()
+
+		if dynamic {
+			t.Skip("this test binary is dynamically linked, so it cannot run in an empty jail")
+		}
 	}
 
 	base := t.TempDir()

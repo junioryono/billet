@@ -872,3 +872,47 @@ func TestARoutedGuestWithNoPolicyIsRefused(t *testing.T) {
 		t.Errorf("a refused routed guest asked the kernel: %q", ran)
 	}
 }
+
+// A STATE DIRECTORY IS ONE DIRECTORY BY ANY OF ITS NAMES, made yet or not (#1197): a node
+// makes its egress directory at its first attach, so before then one parent by two names is
+// still one node's; another parent is not.
+func TestAStateDirectoryIsOneByAnyOfItsNames(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	node := filepath.Join(dir, "node")
+
+	if err := os.Mkdir(node, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Mkdir(filepath.Join(dir, "other"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(node, filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, c := range map[string]struct {
+		a, b string
+		same bool
+	}{
+		"one name":                           {filepath.Join(node, "egress"), filepath.Join(node, "egress"), true},
+		"an alias, not made yet":             {filepath.Join(node, "egress"), filepath.Join(dir, "alias", "egress"), true},
+		"another node's, not made yet":       {filepath.Join(node, "egress"), filepath.Join(dir, "other", "egress"), false},
+		"another name under the same parent": {filepath.Join(node, "egress"), filepath.Join(node, "egress2"), false},
+	} {
+		if got := SameStateDir(c.a, c.b); got != c.same {
+			t.Errorf("%s: SameStateDir(%s, %s) = %t, want %t", name, c.a, c.b, got, c.same)
+		}
+	}
+
+	if err := os.Mkdir(filepath.Join(node, "egress"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if !SameStateDir(filepath.Join(node, "egress"), filepath.Join(dir, "alias", "egress")) {
+		t.Error("an alias of a directory made is not the same directory")
+	}
+}

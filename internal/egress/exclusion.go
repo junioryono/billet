@@ -213,14 +213,20 @@ func SameStateDir(a, b string) bool { return a == b || sameDir(a, b) }
 // sameDir says whether two paths name one directory, as a state directory moved to a link
 // or a bind mount of itself does; could-not-tell is no.
 func sameDir(a, b string) bool {
-	ia, err := os.Stat(a)
-	if err != nil {
+	ia, errA := os.Stat(a)
+	ib, errB := os.Stat(b)
+
+	switch {
+	case errA == nil && errB == nil:
+		return os.SameFile(ia, ib)
+	case errors.Is(errA, fs.ErrNotExist) && errors.Is(errB, fs.ErrNotExist) &&
+		filepath.Base(a) == filepath.Base(b) && filepath.Dir(a) != a && filepath.Dir(b) != b:
+		// NOT MADE YET UNDER EITHER NAME (a node makes its egress directory at its first
+		// attach): one name under the same parent is one directory.
+		return sameDir(filepath.Dir(a), filepath.Dir(b))
+	default:
 		return false
 	}
-
-	ib, err := os.Stat(b)
-
-	return err == nil && os.SameFile(ia, ib)
 }
 
 // sameFile says whether path still names f's file.

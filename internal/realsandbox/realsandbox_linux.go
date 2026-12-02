@@ -85,7 +85,7 @@ func Enter(t *testing.T) Sandbox {
 	signalled, stop := signal.NotifyContext(context.WithoutCancel(t.Context()), syscall.SIGTERM, syscall.SIGINT)
 	t.Cleanup(stop)
 
-	s := Build(t)
+	s := build(signalled, t)
 
 	runInside(signalled, t, s)
 
@@ -245,6 +245,13 @@ type made struct {
 func Build(t *testing.T) Sandbox {
 	t.Helper()
 
+	return build(t.Context(), t)
+}
+
+// build is Build whose setup commands end with setup, as a signal to the outer run ends it.
+func build(setup context.Context, t *testing.T) Sandbox {
+	t.Helper()
+
 	raw := make([]byte, 3)
 	if _, err := rand.Read(raw); err != nil {
 		t.Fatal(err)
@@ -289,9 +296,10 @@ func Build(t *testing.T) Sandbox {
 
 	var m made
 
-	t.Cleanup(func() { teardown(t, s, n, &m) })
+	// THE TEARDOWN IS NOT THE SETUP'S: it runs whatever ended the setup, on bounds of its own.
+	t.Cleanup(func() { teardown(t, s, n, &m) }) //nolint:contextcheck // its own bounded contexts, after the setup's
 
-	if out, err := command(t.Context(), "ip", "-4", "-o", "addr", "show", "to", n.hostEnd+"/30").Output(); err != nil ||
+	if out, err := command(setup, "ip", "-4", "-o", "addr", "show", "to", n.hostEnd+"/30").Output(); err != nil ||
 		strings.TrimSpace(string(out)) != "" {
 		t.Fatalf("realsandbox: the uplink's range %s/30 is in use on this host or could not be read (%v): %s",
 			n.hostEnd, err, out)
@@ -301,7 +309,7 @@ func Build(t *testing.T) Sandbox {
 
 	// EACH REFUSED WHERE ITS NAME IS TAKEN: `ip netns add`, a link's add and `nft create`
 	// fail on a name that exists, and a directory is made only where none is.
-	run(t, "ip", "netns", "add", s.Name)
+	run(setup, t, "ip", "netns", "add", s.Name)
 	m.netns = true
 
 	nsFile, err := os.Open(filepath.Join(netnsRun, s.Name)) //nolint:gosec // G703: a name of the prefix and six hex digits
@@ -323,7 +331,7 @@ func Build(t *testing.T) Sandbox {
 
 	m.chroot = true
 
-	run(t, "ip", "link", "add", n.uplink, "type", "veth", "peer", "name", "eth0", "netns", s.Name)
+	run(setup, t, "ip", "link", "add", n.uplink, "type", "veth", "peer", "name", "eth0", "netns", s.Name)
 	m.uplink = true
 
 	for _, step := range [][]string{
@@ -338,18 +346,18 @@ func Build(t *testing.T) Sandbox {
 		{"ip", "-n", s.Name, "addr", "add", n.subnet + ".1/24", "dev", s.Bridge},
 		{"ip", "-n", s.Name, "link", "set", s.Bridge, "up"},
 	} {
-		run(t, step...)
+		run(setup, t, step...)
 	}
 
-	nft(t, nil, fmt.Sprintf("create table ip %s\n", n.table))
+	nft(setup, t, nil, fmt.Sprintf("create table ip %s\n", n.table))
 	m.table = true
 
-	nft(t, nil, fmt.Sprintf("table ip %s {\n\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; "+
+	nft(setup, t, nil, fmt.Sprintf("table ip %s {\n\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; "+
 		"policy accept;\n\t\tip saddr %s/30 oifname != %q masquerade\n\t}\n}\n", n.table, n.inside, n.uplink))
 
 	// INSIDE: the bridge's guests masqueraded out of the uplink, and the host role's guard:
 	// rendered (EnvGuard), or as far as a node's egress host asks it (egress.GuardRuleComment).
-	nft(t, inNS(), fmt.Sprintf("table ip sandbox_nat {\n\tchain postrouting {\n\t\ttype nat hook postrouting "+
+	nft(setup, t, inNS(), fmt.Sprintf("table ip sandbox_nat {\n\tchain postrouting {\n\t\ttype nat hook postrouting "+
 		"priority srcnat; policy accept;\n\t\tip saddr %s.0/24 oifname \"eth0\" masquerade\n\t}\n}\n", n.subnet))
 
 	if guard != "" {
@@ -358,9 +366,9 @@ func Build(t *testing.T) Sandbox {
 			t.Fatalf("realsandbox: read the rendered guard %s: %v", guard, err)
 		}
 
-		nft(t, inNS(), string(rendered))
+		nft(setup, t, inNS(), string(rendered))
 	} else {
-		nft(t, inNS(), fmt.Sprintf("table inet billet_guard {\n\tchain input {\n\t\ttype filter hook input "+
+		nft(setup, t, inNS(), fmt.Sprintf("table inet billet_guard {\n\tchain input {\n\t\ttype filter hook input "+
 			"priority filter; policy accept;\n\t\tiifname %q ct status dnat ct original proto-dst 53 accept "+
 			"comment %q\n\t}\n}\n", s.Bridge, egress.GuardRuleComment))
 	}
@@ -394,7 +402,7 @@ func Build(t *testing.T) Sandbox {
 
 	m.leases = true
 
-	dnsmasq := command(context.WithoutCancel(t.Context()), "ip", inNS("dnsmasq", "--keep-in-foreground",
+	dnsmasq := command(context.WithoutCancel(setup), "ip", inNS("dnsmasq", "--keep-in-foreground",
 		"--conf-file=/dev/null", "--bind-interfaces", "--interface="+s.Bridge, "--except-interface=lo",
 		fmt.Sprintf("--dhcp-range=%s.10,%s.250,12h", n.subnet, n.subnet), "--server=1.1.1.1", "--server=8.8.8.8",
 		"--no-resolv", "--dhcp-leasefile="+filepath.Join(leases, "dnsmasq.leases"), "--log-facility=-",
@@ -409,7 +417,7 @@ func Build(t *testing.T) Sandbox {
 
 	s.RBD = rbdThroughTheHost(t)
 
-	waitForResolver(t, s, n)
+	waitForResolver(setup, t, s, n)
 
 	return s
 }
@@ -448,10 +456,10 @@ func rbdThroughTheHost(t *testing.T) string {
 
 // waitForResolver waits, within a bound, for the sandbox's dnsmasq to answer a name from
 // the internet through the uplink, which a guest's resolver will ask.
-func waitForResolver(t *testing.T, s Sandbox, n sandboxNet) {
+func waitForResolver(setup context.Context, t *testing.T, s Sandbox, n sandboxNet) {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(setup, 30*time.Second)
 	defer cancel()
 
 	for {
@@ -849,6 +857,28 @@ func removeExclusionOf(t *testing.T, st syscall.Stat_t) {
 
 	lock := filepath.Join(egress.ExclusionDir, fmt.Sprintf("egress-%d-%d.lock", uint64(st.Dev), st.Ino)) //nolint:unconvert // Dev's width differs by architecture
 
+	// TAKEN BEFORE IT GOES, so a holder that entered the namespace keeps it: a lock this
+	// teardown cannot take is left, with its record.
+	f, err := os.OpenFile(lock, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		_ = os.Remove(egress.HolderPath(lock))
+
+		return
+	}
+
+	if err != nil {
+		t.Errorf("realsandbox: open the sandbox's egress exclusion %s: %v", lock, err)
+
+		return
+	}
+	defer f.Close()
+
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Errorf("realsandbox: the sandbox's egress exclusion %s is held (%v), so it is left", lock, err)
+
+		return
+	}
+
 	for _, file := range []string{egress.HolderPath(lock), lock} {
 		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("realsandbox: remove the sandbox's egress exclusion %s: %v", file, err)
@@ -875,16 +905,16 @@ func absent(out string) bool {
 }
 
 // run runs one command of a sandbox's build, failing t if it fails.
-func run(t *testing.T, args ...string) {
+func run(setup context.Context, t *testing.T, args ...string) {
 	t.Helper()
 
-	if out, err := command(t.Context(), args[0], args[1:]...).CombinedOutput(); err != nil {
+	if out, err := command(setup, args[0], args[1:]...).CombinedOutput(); err != nil {
 		t.Fatalf("realsandbox: %v: %v: %s", args, err, out)
 	}
 }
 
 // nft loads script, in the namespace prefix runs in (none for the host's).
-func nft(t *testing.T, prefix []string, script string) {
+func nft(setup context.Context, t *testing.T, prefix []string, script string) {
 	t.Helper()
 
 	args := []string{"nft", "-f", "-"}
@@ -892,7 +922,7 @@ func nft(t *testing.T, prefix []string, script string) {
 		args = append(append([]string{"ip"}, prefix...), args...)
 	}
 
-	cmd := command(t.Context(), args[0], args[1:]...)
+	cmd := command(setup, args[0], args[1:]...)
 	cmd.Stdin = strings.NewReader(script)
 
 	if out, err := cmd.CombinedOutput(); err != nil {
