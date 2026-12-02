@@ -344,6 +344,11 @@ server:
   #     egress:
   #       allow: [registry.npmjs.org, "*.pypi.org"]
   #     preview_ports: [3000]
+  #   # Every owner's credential home, where their coding agents keep their sign-in,
+  #   # settings and conversations (#513): cephfs, which each workspace node provisions
+  #   # from its node.ceph.homes block. Set, no workspace starts without its home.
+  #   homes:
+  #     backend: cephfs
 
   # APPLICATION BROWSER SESSIONS (#1022): an application's run of a browser, a fork
   # of a browser golden in a network namespace of its own, started from a fresh
