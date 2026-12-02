@@ -1598,8 +1598,11 @@ type tokenPass struct {
 	left []string
 	read map[string]bool
 	cuts int
-	// began is when the pass began, which it is reconciled as of.
-	began time.Time
+	// began is when the pass began, which it is reconciled as of; byRows says a
+	// batch of it failed, so the rest of it is read a row at a time, as every pass
+	// was before batches, until a new pass begins.
+	began  time.Time
+	byRows bool
 }
 
 // underway says a pass was cut short and goes on.
