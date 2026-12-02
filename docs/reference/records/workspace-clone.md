@@ -30,4 +30,28 @@ A fork's view and its copy ([#1150](https://github.com/billet-dev/billet/issues/
 - **The view mounts as the fork's agent mounts it.** From a read-only loop device (`blockdev --getro` 1), `mount -t ext4 -o ro,noload,nosuid,nodev,noexec` succeeded, the kernel reporting `ro,nosuid,nodev,noexec,relatime,norecovery`.
 - **The copy.** `billet guest clone fork`, given `{"branch":"billet/fork"}` on stdin, copied the view into a fresh ext4 whose root was a non-root account's and recorded `{"state":"cloned","commit":<the source's HEAD>}`. The fork's HEAD was `refs/heads/billet/fork` at the source's commit, `git status` showed the change not committed and the files not tracked, the link was `/etc` as its text, the FIFO was left out, every file was the account's, `git config --local` held no push or branch entry, and `git fsck --connectivity-only` was clean. The view's HEAD was still `refs/heads/main`.
 
-**What it does not show.** Ceph and the microVMs: the RBD snapshot of a mapped volume under a guest's hold, the fork's clone in its second cache slot, the guest's own mount of it, and releasing it across hosts. Those are measured on ubuntu-01 before #1150 ships.
+**What it does not show.** Ceph and the microVMs: the RBD snapshot of a mapped volume under a guest's hold, the fork's clone in its second cache slot, the guest's own mount of it, and releasing it. The next section measures them on ubuntu-01.
+
+## 2026-12-02, a fork's view and copy on Firecracker, the reference node (ubuntu-01)
+
+A fork made through the control plane on a real Firecracker node, from 21:52 to 21:54 UTC, with each test in a network-namespace sandbox of its own (#1310): its bridge, its dnsmasq and an uplink masqueraded out, with rbd run in the host's namespace.
+
+**The host.** Firecracker v1.16.1, guest kernel `vmlinux-6.1.155-81f353455260`, and the site's Ceph pools. The production node shared the host throughout, running jobs.
+
+**The golden.** A clone of the production guest generation `ubuntu-2404-x64@g20261117014811`, carrying this branch's guest billet (barrier and fork revision 5), its agent, and every `billet-guest-*` unit the image build writes, with snapd masked. Its git is 2.56.1, from the git-core PPA. It was built through the control plane and captured as any workspace's golden is.
+
+**The run.** `TestRealFirecrackerForkHoldsItsSourcesCheckout` (`internal/e2e`) passed in 68 s.
+1. **A source made in its guest.** Its owner made a repository in the checkout over the relay's terminal: a commit, a push and an upstream aimed at its remote, then a changed tracked file, an untracked file, a nested directory and a link. A writer then appended one numbered line every 50 ms to a log in the checkout, and nothing was synced.
+2. **A fork asked.** The fork on `s0/forked` was running with its checkout copied 11 s after it was asked. That covered the view taken under the source guest's hold, confirmed by the guest after the snapshot, the clone in the fork's second slot, the guest's read-only mount and its copy, and the release.
+3. **What the fork held.** The source's commit, with the tracked change still unstaged and the untracked file and nested directory as they were. The link was copied as its text, and every entry belonged to the checkout's owner. HEAD was `s0/forked`, with no `remote.origin.push` and no upstream of `main` left, and `git fsck --connectivity-only` was clean. The writer's log was whole lines numbered from 0 with none missing. It held at least the count the source recorded just before the fork was asked, unsynced, and fewer than the writer's last, so the writer was still writing when the view was taken.
+4. **Apart afterwards.** A commit in the fork did not reach the source, and a file written in the source did not reach the fork.
+5. **The view let go.** No `view-` snapshot was left on the source's volume, and no `forkview-` clone in the pool. Both workspaces were destroyed on request.
+
+`TestRealFirecrackerWorkspaceClonesItsRepository` passed in the same window, in its own sandbox. Its two clones settled 16 s after the creates, at `b3cbd5bbd7e81436d2eee04537ea2b4c0cad4cdf` and refused `ref_not_found`, as in the clone's own runs above.
+
+**The host, before and after.**
+- **Production's node:** `billet-node` stayed active, with the same main pid and `NRestarts` 0.
+- **The host's namespace:** held no `bw-*` link either time.
+- **The host's workspace tables** (`inet billet_workspace`, `ip billet_workspace_nat`) were unchanged.
+- **The ruleset:** the same tables before and after. It differed only in the production node's own egress chains, as its job VMs came and went.
+- **What was left:** no image, volume, mapping or sandbox named for the run.
