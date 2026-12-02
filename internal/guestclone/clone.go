@@ -993,10 +993,14 @@ func retryInspection(ctx context.Context, inspect func() (bool, error)) (bool, e
 
 	for attempt := range 4 {
 		if attempt > 0 {
+			wait := time.NewTimer(time.Second)
+
 			select {
 			case <-ctx.Done():
+				wait.Stop()
+
 				return false, errors.Join(err, ctx.Err())
-			case <-time.After(time.Second):
+			case <-wait.C:
 			}
 		}
 
