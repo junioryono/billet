@@ -19,9 +19,14 @@ import (
 // owner, and decides nothing.
 
 // cloneBudget bounds the wall-clock time one pass spends asking what became of clones,
-// so hosts slow to answer never hold up the pass's other steps; the next pass begins
-// where this one stopped (cloneNext).
+// each ask held to what is left of it, so hosts slow to answer never hold up the pass's
+// other steps; the next pass begins where this one stopped (cloneNext).
 const cloneBudget = 20 * time.Second
+
+// cloneBackoffMax bounds how far apart the asks of a host that does not answer grow: each
+// unanswered ask doubles the interval from findEvery, so a guest that never answers costs
+// its node's command loop less and less.
+const cloneBackoffMax = 10 * time.Minute
 
 // cloneFor is what a create's start asks of its clone: the clone to send, or the reason
 // none is (its host's process predates the clone, or the start carries no repository
@@ -40,20 +45,6 @@ func cloneFor(ws workspace.Workspace, target nodeplane.WorkspaceTarget, tokened 
 	}
 
 	return &nodeapi.WorkspaceClone{Ref: ws.Ref}, ""
-}
-
-// startingWithoutClone records why a create's start asks no clone, before the start is
-// sent, and only for a compute no host was ever asked to start: one asked before may have
-// carried a clone its guest is running, and is left pending for its host to say. Recorded
-// first, so no crash between the start and its record leaves the clone pending for good.
-func (c *Controller) startingWithoutClone(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
-	why workspace.CloneRefusal,
-) error {
-	if why == "" || cmp.Phase != workspace.PhasePlaced {
-		return nil
-	}
-
-	return c.alloc.SetWorkspaceClone(ctx, ws.ID, workspace.CloneRefused, why)
 }
 
 // clones asks the host of each running workspace whose clone is pending what became of
@@ -81,6 +72,7 @@ func (c *Controller) clones(ctx context.Context) error {
 	for id := range c.cloneAsked {
 		if !asked[id] {
 			delete(c.cloneAsked, id)
+			delete(c.cloneUnanswered, id)
 		}
 	}
 
@@ -88,20 +80,24 @@ func (c *Controller) clones(ctx context.Context) error {
 		return nil
 	}
 
+	// THE WHOLE STEP IS HELD TO ITS BUDGET, each ask to what is left of it: a command that
+	// waits in a node's queue, or for a node that stopped polling, ends with the budget.
+	budget, cancel := context.WithTimeout(ctx, cloneBudget)
+	defer cancel()
+
 	start := c.cloneNext % len(pending)
-	began := time.Now()
 
 	var errs []error
 
 	for i := range pending {
-		if time.Since(began) >= cloneBudget {
+		if budget.Err() != nil {
 			c.cloneNext = start + i
 
 			return errors.Join(errs...)
 		}
 
 		ws := pending[(start+i)%len(pending)]
-		if err := c.clone(ctx, ws); err != nil {
+		if err := c.clone(budget, ws); err != nil && ctx.Err() == nil {
 			errs = append(errs, fmt.Errorf("workspace %s's clone: %w", ws.ID, err))
 		}
 	}
@@ -111,10 +107,26 @@ func (c *Controller) clones(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// cloneInterval is how long after its last ask a compute's host is asked again: findEvery,
+// doubled for each ask in a row its guest left unanswered, at most cloneBackoffMax.
+func (c *Controller) cloneInterval(compute string) time.Duration {
+	interval := c.findEvery
+
+	for range c.cloneUnanswered[compute] {
+		if interval >= cloneBackoffMax/2 {
+			return cloneBackoffMax
+		}
+
+		interval *= 2
+	}
+
+	return interval
+}
+
 // clone asks one running workspace's host what became of its clone.
 func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 	now := c.now()
-	if last, ok := c.cloneAsked[ws.CurrentCompute]; ok && now.Sub(last) < c.findEvery {
+	if last, ok := c.cloneAsked[ws.CurrentCompute]; ok && now.Sub(last) < c.cloneInterval(ws.CurrentCompute) {
 		return nil
 	}
 
@@ -143,13 +155,18 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 		return err
 	}
 
-	// COULD-NOT-TELL IS A CLONE STILL PENDING, never a failed one: asked again later.
+	// COULD-NOT-TELL IS A CLONE STILL PENDING, never a failed one: asked again later, and
+	// less often each time in a row.
 	if !res.OK || res.Workspace == nil || res.Workspace.Clone == nil {
+		c.cloneUnanswered[ws.CurrentCompute]++
+
 		c.log.Debug("what became of a workspace's clone could not be told; it is asked again", "workspace", ws.ID,
 			"compute", cmp.ID, "node", cmp.Node, "reason", res.Error)
 
 		return nil
 	}
+
+	delete(c.cloneUnanswered, ws.CurrentCompute)
 
 	state, why, settled := cloneOutcome(*res.Workspace.Clone)
 	if !settled {

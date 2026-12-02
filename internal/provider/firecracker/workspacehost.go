@@ -265,8 +265,15 @@ func (p *Provider) launchWorkspaceOnce(
 
 	var secrets provider.SecretsOutcome
 
+	// A CLONE ONLY BESIDE A TOKEN (#1150): without one nothing proves the repository the
+	// guest would fetch is the one the workspace was created for.
+	clone := spec.Workspace.Clone
+	if spec.Workspace.Deliveries.RepositoryToken == nil {
+		clone = nil
+	}
+
 	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume, spec.Workspace.WorkspaceID,
-		spec.Workspace.Deliveries, spec.Workspace.Clone, &secrets); err != nil {
+		spec.Workspace.Deliveries, clone, &secrets); err != nil {
 		// ANOTHER WORKSPACE'S VMM IS NOT THIS LAUNCH'S TO END: it is refused and left as it is.
 		// NOR IS A FORK WHOSE SECRETS WERE NOT ANSWERED (#1008): released, proved and held at
 		// its checkout, it is asked again, never ended and answered as one that started
@@ -546,10 +553,8 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 	// A CREATE'S CLONE IS ASKED FOR BEFORE THE CHECKOUT IS MARKED (#1150), so it is in the
 	// metadata before the guest is told its checkout, after which the agent reads it; a
 	// launch whose checkout an earlier one already marked without asking leaves it unasked.
-	if clone != nil {
-		if err := p.askCloneLocked(ctx, j, &res, *clone); err != nil {
-			return err
-		}
+	if err := p.askCloneLocked(ctx, j, &res, clone); err != nil {
+		return err
 	}
 
 	// MARKED ON THE VOLUME BEFORE THE GUEST IS TOLD, which is the first moment it may

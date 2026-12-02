@@ -99,6 +99,10 @@ func ParseRequest(raw []byte) (Request, error) {
 		return Request{}, fmt.Errorf("guestclone: a request of %d bytes, past the %d one is read to", len(raw), maxRequest)
 	}
 
+	if err := oneOfEachKey(raw); err != nil {
+		return Request{}, err
+	}
+
 	var fields struct {
 		Repository *string `json:"repository"`
 		Ref        *string `json:"ref"`
@@ -286,8 +290,45 @@ func (o Outcome) encode() ([]byte, error) {
 	return append(out, '\n'), nil
 }
 
+// oneOfEachKey refuses a JSON object that names one key twice, which encoding/json reads
+// as its last value: an answer saying two things is neither of them.
+func oneOfEachKey(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return errors.New("guestclone: not one JSON object")
+	}
+
+	seen := map[string]bool{}
+
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return errors.New("guestclone: not one JSON object")
+		}
+
+		key, ok := tok.(string)
+		if !ok || seen[key] {
+			return errors.New("guestclone: a JSON object naming a key twice")
+		}
+
+		seen[key] = true
+
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return errors.New("guestclone: not one JSON object")
+		}
+	}
+
+	return nil
+}
+
 // decodeOutcome reads one outcome, strictly.
 func decodeOutcome(raw []byte) (Outcome, error) {
+	if err := oneOfEachKey(raw); err != nil {
+		return Outcome{}, err
+	}
+
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 

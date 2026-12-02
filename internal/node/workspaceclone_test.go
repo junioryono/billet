@@ -125,7 +125,10 @@ func TestAClonesOutcomeIsTheBackendsWhole(t *testing.T) {
 		err     error
 	}{
 		"could not tell":    {err: errors.New("no listener")},
-		"no guest's answer": {outcome: provider.CloneOutcome{Outcome: guestclone.Outcome{State: guestclone.Cloned}}},
+		"no guest's answer": {outcome: provider.CloneOutcome{Outcome: guestclone.Outcome{State: guestclone.Cloned, Commit: "HEAD"}}},
+		"the host's word beside the guest's": {outcome: provider.CloneOutcome{NotAsked: true,
+			Outcome: guestclone.Outcome{State: guestclone.Pending}}},
+		"both of the host's words": {outcome: provider.CloneOutcome{NotAsked: true, GoldenPredates: true}},
 	} {
 		host.outcome, host.err = h.outcome, h.err
 

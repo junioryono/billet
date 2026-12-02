@@ -65,6 +65,9 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 // repository is what newGitServer's acme/api holds.
 type repository struct {
 	first, main, feature, tagged string
+	// annotated is the object id of an annotated tag of first: a tag object, never a
+	// commit.
+	annotated string
 }
 
 func newGitServer(t *testing.T) (*gitServer, repository) {
@@ -111,6 +114,8 @@ func newGitServer(t *testing.T) (*gitServer, repository) {
 	gitIn(t, work, "commit", "-q", "-m", "second")
 	repo.main = gitIn(t, work, "rev-parse", "HEAD")
 	gitIn(t, work, "tag", "v1", repo.first)
+	gitIn(t, work, "tag", "-a", "-m", "annotated", "v2", repo.first)
+	repo.annotated = gitIn(t, work, "rev-parse", "v2")
 	gitIn(t, work, "checkout", "-q", "-b", "feature")
 
 	if err := os.WriteFile(filepath.Join(work, "FEATURE"), []byte("feature\n"), 0o600); err != nil {
@@ -195,8 +200,8 @@ func newGitServer(t *testing.T) (*gitServer, repository) {
 // tokenHelper is a helper that hands git the token, as the guest's does for its own
 // repository, reading it from a file of the test's so it is in no command line: a
 // placeholder the options replace with that file.
-const tokenHelper = `!f() { test "$1" = get || exit 0; printf 'username=x-access-token\n'; ` +
-	`printf 'password=%s\n' "$(cat TOKENFILE)"; }; f`
+const tokenHelper = `!f() { test "$1" = get || exit 0; grep -q '^path=acme/[a-z]*\.git$' || exit 0; ` +
+	`printf 'username=x-access-token\n'; printf 'password=%s\n' "$(cat TOKENFILE)"; }; f`
 
 // quitHelper is a helper that tells git to stop, as the guest's does when its node gave
 // it no token.
@@ -550,7 +555,7 @@ func TestACheckoutThatIsALinkIsNotClonedInto(t *testing.T) {
 		t.Errorf("a checkout that is a link = %+v, want refused failed", got)
 	}
 
-	if names, _ := os.ReadDir(target); len(names) != 0 {
+	if names, err := os.ReadDir(target); err != nil || len(names) != 0 {
 		t.Errorf("the link's target holds %d entries after the refusal", len(names))
 	}
 }

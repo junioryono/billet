@@ -160,6 +160,9 @@ type Controller struct {
 	// cloneNext is where the next pass begins asking, so a pass that ran out of time
 	// leaves none to wait behind the same ones again.
 	cloneNext int
+	// cloneUnanswered is how many asks in a row of each compute's host went unanswered,
+	// which spaces its next ask out (cloneInterval).
+	cloneUnanswered map[string]int
 }
 
 // Option configures a Controller.
@@ -217,7 +220,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		Requests: &Requests{alloc: a, cfg: cfg}, wire: wire, deployment: deployment, log: log, now: time.Now,
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
-		tokens: map[string]*computeTokens{}, cloneAsked: map[string]time.Time{},
+		tokens: map[string]*computeTokens{}, cloneAsked: map[string]time.Time{}, cloneUnanswered: map[string]int{},
 	}
 
 	for _, opt := range opts {

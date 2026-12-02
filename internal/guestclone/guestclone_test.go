@@ -70,6 +70,7 @@ func TestARequestIsReadStrictly(t *testing.T) {
 		`{"ref":"main"}`,
 		`{"repository":"acme/api","ref":"main","url":"https://x"}`,
 		`{"repository":"acme/api","ref":"main"} {}`,
+		`{"repository":"acme/other","ref":"main","repository":"acme/api"}`,
 		`{"repository":"acme/api","ref":"-x"}`,
 		`{"repository":"acme","ref":"main"}`,
 		`[]`,
@@ -133,7 +134,7 @@ func TestTheOutcomeIsRecordedWholeAndAbsentIsPending(t *testing.T) {
 		t.Fatal("an outcome of no reason in the set was recorded")
 	}
 
-	if got, _ := ReadOutcome(dir); got != want {
+	if got, err := ReadOutcome(dir); err != nil || got != want {
 		t.Fatalf("a refused write changed the record to %+v", got)
 	}
 
@@ -171,8 +172,8 @@ func exchangeOver(t *testing.T, request string, read func() (Outcome, error)) (O
 		t.Fatal(err)
 	}
 
-	rest, _ := io.ReadAll(node)
-	if len(rest) != 0 {
+	rest, err := io.ReadAll(node)
+	if err != nil || len(rest) != 0 {
 		t.Fatalf("the service answered %q to a request it does not take", rest)
 	}
 
@@ -199,12 +200,12 @@ func TestTheStatusExchangeCarriesTheOutcomeAndNothingElse(t *testing.T) {
 		t.Fatalf("an unreadable outcome answered %v (served %v); want ErrUnanswered", err, served)
 	}
 
-	if _, _, served := exchangeOver(t, "freeze", func() (Outcome, error) {
+	if _, err, served := exchangeOver(t, "freeze", func() (Outcome, error) {
 		t.Error("a request that is not status read the outcome")
 
 		return Outcome{State: Pending}, nil
-	}); served == nil {
-		t.Fatal("a request that is not status was answered")
+	}); err != nil || served == nil {
+		t.Fatalf("a request that is not status was answered (%v)", err)
 	}
 }
 
@@ -216,6 +217,7 @@ func TestAnAnswerNoGuestOfThisPackageWritesIsUnanswered(t *testing.T) {
 		`{"state":"cloned","commit":"HEAD"}`,
 		`{"state":"done"}`,
 		`{"state":"pending","extra":1}`,
+		`{"state":"pending","state":"refused","reason":"failed"}`,
 		`refused unreachable`,
 		strings.Repeat("x", maxLine+10),
 	} {
@@ -225,8 +227,13 @@ func TestAnAnswerNoGuestOfThisPackageWritesIsUnanswered(t *testing.T) {
 			defer guest.Close()
 
 			buf := make([]byte, 64)
-			_, _ = guest.Read(buf)
-			_, _ = io.WriteString(guest, line+"\n")
+			if _, err := guest.Read(buf); err != nil {
+				return
+			}
+
+			if _, err := io.WriteString(guest, line+"\n"); err != nil {
+				return
+			}
 		}()
 
 		if got, err := Status(t.Context(), node); !errors.Is(err, ErrUnanswered) {

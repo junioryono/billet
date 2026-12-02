@@ -14,11 +14,12 @@ import (
 	"github.com/junioryono/billet/internal/provider"
 )
 
-// aCloneSpec is a create's launch asking its guest to clone the workspace's repository.
+// aCloneSpec is a create's launch asking its guest to clone the workspace's repository, beside
+// its token, as a clone is only ever asked.
 func aCloneSpec(t *testing.T, ref string) provider.Spec {
 	t.Helper()
 
-	spec := aCheckoutSpec(t)
+	spec := aTokenSpec(t)
 	spec.Workspace.Clone = &provider.CheckoutClone{Ref: ref}
 
 	return spec
@@ -141,7 +142,7 @@ func TestTheCloneNamesTheRepositoryTheHostRecorded(t *testing.T) {
 
 	before := len(patched(vmm))
 
-	if err := h.p.askCloneLocked(t.Context(), j, &res, provider.CheckoutClone{Ref: "main"}); err != nil {
+	if err := h.p.askCloneLocked(t.Context(), j, &res, &provider.CheckoutClone{Ref: "main"}); err != nil {
 		t.Fatalf("askCloneLocked: %v", err)
 	}
 
@@ -152,8 +153,8 @@ func TestTheCloneNamesTheRepositoryTheHostRecorded(t *testing.T) {
 		t.Fatal("a guest never asked to clone was not asked")
 	}
 
-	if got, _ := guestclone.ParseRequest([]byte(metadataValue(asked[i].body, checkoutCloneKey))); got.Repository !=
-		"acme/recorded" {
+	if got, err := guestclone.ParseRequest([]byte(metadataValue(asked[i].body, checkoutCloneKey))); err != nil ||
+		got.Repository != "acme/recorded" {
 		t.Errorf("the clone names %q, want the jail's recorded acme/recorded", got.Repository)
 	}
 
@@ -286,7 +287,9 @@ func (f *fakeCloneService) dial(context.Context, string) (io.ReadWriteCloser, er
 			return
 		}
 
-		_, _ = io.WriteString(guest, f.line+"\n")
+		if _, err := io.WriteString(guest, f.line+"\n"); err != nil {
+			return
+		}
 	}()
 
 	return node, nil
@@ -364,6 +367,75 @@ func TestTheClonesOutcomeIsAskedOnlyOfItsOwnProvedFork(t *testing.T) {
 		if guest.asked.Load() != 0 {
 			t.Errorf("%s: the guest was asked", name)
 		}
+	}
+}
+
+// A CLONE IS ASKED ONLY BESIDE A TOKEN (#1150): a launch carrying a clone and no token, as a
+// plane never sends but a node must not trust, writes no request, and its VMM is answered
+// as never asked.
+func TestACloneWithoutATokenIsNeverAsked(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	spec := aCheckoutSpec(t)
+	spec.Workspace.Clone = &provider.CheckoutClone{Ref: "main"}
+
+	vmm, err := launchWorkspace(t, h, spec, want)
+	if err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	if i := patchIndex(patched(vmm), checkoutCloneKey); i >= 0 {
+		t.Fatalf("a clone with no token was asked at PATCH %d", i)
+	}
+
+	if got, err := h.p.CloneOutcome(t.Context(), theInstance, theWorkspaceID); err != nil || !got.NotAsked {
+		t.Errorf("CloneOutcome = %+v, %v; want NotAsked", got, err)
+	}
+}
+
+// A REQUEST AN EARLIER LAUNCH MAY HAVE WRITTEN IS WITHDRAWN BY ONE THAT ASKS NONE (#1150):
+// its key is set empty, which the guest reads as no clone, before the guest is told its
+// checkout, and until then what became of the clone cannot be told.
+func TestARequestThatMayHaveBeenWrittenIsWithdrawnByALaunchAskingNone(t *testing.T) {
+	t.Parallel()
+
+	h, vmm := launchedFork(t)
+	j := h.p.jailFor(theInstance)
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res.CheckoutMarked, res.CloneRequested, res.CloneAsked = false, true, false
+
+	if err := h.p.writeResources(j, res); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.p.CloneOutcome(t.Context(), theInstance, theWorkspaceID); err == nil {
+		t.Fatal("a clone that may or may not have been asked for was answered")
+	}
+
+	before := len(patched(vmm))
+
+	if err := h.p.askCloneLocked(t.Context(), j, &res, nil); err != nil {
+		t.Fatalf("askCloneLocked: %v", err)
+	}
+
+	withdrawn := patched(vmm)[before:]
+
+	i := patchIndex(withdrawn, checkoutCloneKey)
+	if i < 0 || metadataValue(withdrawn[i].body, checkoutCloneKey) != "" {
+		t.Fatalf("the request was not withdrawn: %v", withdrawn)
+	}
+
+	if got, err := resourcesOf(j); err != nil || got.CloneRequested || got.CloneAsked {
+		t.Errorf("after the withdrawal the jail records requested %t, asked %t (%v)", got.CloneRequested,
+			got.CloneAsked, err)
 	}
 }
 

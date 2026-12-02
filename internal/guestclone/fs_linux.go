@@ -13,3 +13,6 @@ func renameNoReplace(fromDir int, from string, toDir int, to string) error {
 // syncFilesystem writes back everything of the filesystem dir is on: the checkout's
 // files and both directories its renames changed.
 func syncFilesystem(dir int) error { return unix.Syncfs(dir) }
+
+// devOf is the filesystem st is on.
+func devOf(st *unix.Stat_t) uint64 { return st.Dev }

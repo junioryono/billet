@@ -280,11 +280,68 @@ func TestAStartAskedAgainOfAnOlderHostLeavesItsClonePending(t *testing.T) {
 	wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceClone - 1}
 	wire.mu.Unlock()
 
+	launched, asked := len(wire.clonesSent()), wire.count(nodeapi.CommandWorkspaceClone)
+
 	clock.advance(time.Minute)
 	passes(t, ctl, 3)
 
+	// THE RETRY HAPPENED, without a clone, and the workspace runs.
+	sent := wire.clonesSent()
+	if len(sent) <= launched || sent[len(sent)-1] != nil {
+		t.Fatalf("the start was not asked again of the older host without a clone: %v", sent)
+	}
+
+	if got, err := a.Workspace(t.Context(), ws.ID); err != nil || got.State != workspace.StateRunning {
+		t.Fatalf("the workspace is %s (%v) after its start was asked again, want running", got.State, err)
+	}
+
 	if state, why := cloneOf(t, a, ws.ID); state != workspace.ClonePending {
 		t.Errorf("a clone an earlier attempt asked for was recorded %q/%q, want it left pending", state, why)
+	}
+
+	if got := wire.count(nodeapi.CommandWorkspaceClone); got != asked {
+		t.Errorf("the older host was asked %d times what became of a clone", got-asked)
+	}
+}
+
+// A GUEST THAT NEVER ANSWERS IS ASKED LESS OFTEN EACH TIME (#1150), so it costs its node's
+// command loop less and less, and once it answers it is asked at the find interval again.
+func TestAGuestThatNeverAnswersIsAskedLessOften(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, clock := cloneController(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	asks := func(advance time.Duration) int {
+		t.Helper()
+
+		before := wire.count(nodeapi.CommandWorkspaceClone)
+
+		clock.advance(advance)
+		passes(t, ctl, 1)
+
+		return wire.count(nodeapi.CommandWorkspaceClone) - before
+	}
+
+	// ONE UNANSWERED ASK SO FAR: the next is a find interval and more away, then twice it.
+	if got := asks(31 * time.Second); got != 0 {
+		t.Fatalf("a guest that left one ask unanswered was asked again %d times within twice the interval", got)
+	}
+
+	if got := asks(31 * time.Second); got != 1 {
+		t.Fatalf("a guest left unanswered past twice the interval was asked %d times, want once", got)
+	}
+
+	if got := asks(61 * time.Second); got != 0 {
+		t.Fatalf("a guest that left two asks unanswered was asked again %d times within four times the interval", got)
+	}
+
+	if got := asks(61 * time.Second); got != 1 {
+		t.Fatalf("a guest left unanswered past four times the interval was asked %d times, want once", got)
+	}
+
+	if state, _ := cloneOf(t, a, ws.ID); state != workspace.ClonePending {
+		t.Errorf("an unanswered clone is %q, want pending", state)
 	}
 }
 

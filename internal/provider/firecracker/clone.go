@@ -40,24 +40,63 @@ func (u *uniqueRecord) clonesCheckout() bool {
 	return u != nil && guesthold.ClonesCheckout(u.Barrier)
 }
 
-// askCloneLocked writes the clone's request into the guest's metadata and records it
-// asked, under the lease's lock, for a fork recorded proved unique and released, of the
-// workspace's own repository by the host's record, never the command's word. It asks
-// only before the checkout is marked attached, the moment before the guest is told its
-// checkout: once it may have been told, it may have passed the stage that reads the key,
-// and a key written then would be read by nothing, so it is not asked at all (NotAsked).
-// A guest whose golden predates the clone is asked nothing (GoldenPredates).
-func (p *Provider) askCloneLocked(ctx context.Context, j jail, res *resources, clone provider.CheckoutClone) error {
-	// ASKED ALREADY, by a launch whose answer was lost: the key the guest may be reading
-	// is never written again. NOR ONCE MARKED, nor of a guest that clones nothing.
-	if res.CloneAsked || res.CheckoutMarked || !res.Unique.clonesCheckout() || res.Workspace == nil ||
-		res.Workspace.Repository == "" {
+// askCloneLocked settles, under the lease's lock and before the checkout is marked
+// attached (the moment before the guest is told its checkout), whether the guest is asked
+// to clone: for a fork recorded proved unique and released, of the workspace's own
+// repository by the host's record, never the command's word.
+//
+//   - ASKED ALREADY, by a launch whose answer was lost: the key the guest may be reading is
+//     never written again.
+//   - MARKED WITHOUT A REQUEST: the guest may have been told its checkout and passed the
+//     stage that reads the key, so it is not asked at all (NotAsked).
+//   - A CLONE THIS LAUNCH ASKS (clone set, which a launch carrying no token never is) is
+//     recorded requested before the key is written, then recorded asked: a launch asked
+//     again after a write whose record failed knows a request may be in the metadata.
+//   - NONE ASKED NOW over an earlier request that may have been written is withdrawn, the
+//     key set empty, which the agent reads as no clone, before the guest is told anything:
+//     a tokenless retry never lets a request it did not make be read.
+//
+// A guest whose golden predates the clone is asked nothing (GoldenPredates), and a
+// request its grammar refuses is never written. A failure to write or record is
+// errCloneUnasked: the fork is kept and the launch asked again.
+func (p *Provider) askCloneLocked(ctx context.Context, j jail, res *resources, clone *provider.CheckoutClone) error {
+	if res.CloneAsked || (res.CheckoutMarked && !res.CloneRequested) {
 		return nil
 	}
 
-	doc, err := guestclone.Request{Repository: res.Workspace.Repository, Ref: clone.Ref}.Encode()
-	if err != nil {
-		return fmt.Errorf("firecracker: the clone of %s: %w: %w", j.id, errCloneUnasked, err)
+	var doc string
+
+	if clone != nil && res.Unique.clonesCheckout() && res.Workspace != nil && res.Workspace.Repository != "" {
+		if encoded, err := (guestclone.Request{Repository: res.Workspace.Repository, Ref: clone.Ref}).Encode(); err ==
+			nil {
+			doc = encoded
+		}
+	}
+
+	if doc == "" {
+		if !res.CloneRequested {
+			return nil
+		}
+
+		if err := p.mergeMetadataLocked(ctx, j, checkoutCloneKey, "", "checkout's clone"); err != nil {
+			return fmt.Errorf("%w: withdraw the request: %w", errCloneUnasked, err)
+		}
+
+		res.CloneRequested = false
+
+		if err := p.writeResources(j, *res); err != nil {
+			return fmt.Errorf("%w: %w", errCloneUnasked, err)
+		}
+
+		return nil
+	}
+
+	if !res.CloneRequested {
+		res.CloneRequested = true
+
+		if err := p.writeResources(j, *res); err != nil {
+			return fmt.Errorf("%w: %w", errCloneUnasked, err)
+		}
 	}
 
 	if err := p.mergeMetadataLocked(ctx, j, checkoutCloneKey, doc, "checkout's clone"); err != nil {
@@ -78,19 +117,21 @@ func (p *Provider) askCloneLocked(ctx context.Context, j jail, res *resources, c
 // under the lease's lock, to the VMM the record describes, and the exchange with the
 // lock let go, so a guest slow to answer holds up no teardown.
 func (p *Provider) CloneOutcome(ctx context.Context, instance, workspace string) (provider.CloneOutcome, error) {
+	// ONE BOUND FROM THE START, the lease's lock and the connection included.
+	ctx, cancel := context.WithTimeout(ctx, cloneStatusBound)
+	defer cancel()
+
 	conn, res, out, done, err := p.cloneConn(ctx, instance, workspace)
 	if err != nil || done {
 		return out, err
 	}
 	defer conn.Close()
 
-	ctx, cancel := context.WithTimeout(ctx, cloneStatusBound)
-	defer cancel()
+	// THE VMM'S SOCKET IS ASKED FOR THE PORT; a test's dialer reaches the service itself.
+	stream := conn
 
-	var stream io.ReadWriteCloser = conn
-
-	if p.cloneDialer == nil {
-		if stream, err = handshakeVsock(ctx, conn.(net.Conn), res.UID, guestclone.Port); err != nil {
+	if raw, ok := conn.(net.Conn); ok && p.cloneDialer == nil {
+		if stream, err = handshakeVsock(ctx, raw, res.UID, guestclone.Port); err != nil {
 			return provider.CloneOutcome{}, fmt.Errorf("firecracker: reach %s's clone status: %w", instance, err)
 		}
 	}
@@ -133,6 +174,11 @@ func (p *Provider) cloneConn(ctx context.Context, instance, workspace string) (
 			"recorded proved unique and released", provider.ErrWorkspaceNotRunning, instance)
 	case !res.Unique.clonesCheckout():
 		return nil, res, provider.CloneOutcome{GoldenPredates: true}, true, nil
+	case res.CloneRequested && !res.CloneAsked:
+		// A REQUEST THAT MAY HAVE BEEN WRITTEN, never recorded asked: could-not-tell until
+		// the launch asked again settles it.
+		return nil, resources{}, provider.CloneOutcome{}, false, fmt.Errorf("firecracker: %w: %s's clone may or "+
+			"may not have been asked for", provider.ErrWorkspaceNotRunning, instance)
 	case !res.CloneAsked:
 		return nil, res, provider.CloneOutcome{NotAsked: true}, true, nil
 	}
@@ -143,12 +189,9 @@ func (p *Provider) cloneConn(ctx context.Context, instance, workspace string) (
 		return stream, res, provider.CloneOutcome{}, false, err
 	}
 
-	dial, cancel := context.WithTimeout(ctx, cloneStatusBound)
-	defer cancel()
-
 	var d net.Dialer
 
-	conn, err := d.DialContext(dial, "unix", j.vsockPath())
+	conn, err := d.DialContext(ctx, "unix", j.vsockPath())
 	if err != nil {
 		return nil, resources{}, provider.CloneOutcome{}, false, fmt.Errorf("firecracker: reach %s's vsock: %w",
 			instance, err)

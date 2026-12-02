@@ -140,8 +140,10 @@ func TestPublishingReplacesNothingTheCheckoutHolds(t *testing.T) {
 		}
 	}
 
-	for name, body := range map[string]string{filepath.Join(staging, "README"): "clone",
-		filepath.Join(root, "README"): "the owner's"} {
+	// THE CLASH SORTS LAST, so a move that skipped the check would have moved every other
+	// name before its rename of zz refused.
+	for name, body := range map[string]string{filepath.Join(staging, "a"): "clone", filepath.Join(staging, "b"): "clone",
+		filepath.Join(staging, "zz"): "clone", filepath.Join(root, "zz"): "the owner's"} {
 		if err := os.WriteFile(name, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -153,15 +155,15 @@ func TestPublishingReplacesNothingTheCheckoutHolds(t *testing.T) {
 	}
 	defer unix.Close(fd)
 
-	if err := moveIntoPlace(fd); err == nil {
-		t.Fatal("a move onto a name the checkout holds was made")
+	if moved, err := moveIntoPlace(fd); err == nil || moved != 0 {
+		t.Fatalf("a move onto a name the checkout holds moved %d entries (%v), want none", moved, err)
 	}
 
-	if body, _ := os.ReadFile(filepath.Join(root, "README")); string(body) != "the owner's" {
-		t.Errorf("the checkout's own README now reads %q", body)
+	if body, err := os.ReadFile(filepath.Join(root, "zz")); err != nil || string(body) != "the owner's" {
+		t.Errorf("the checkout's own zz now reads %q", body)
 	}
 
-	for _, name := range []string{".git", "src"} {
+	for _, name := range []string{".git", "src", "a", "b"} {
 		if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
 			t.Errorf("%s was moved though the move was refused: %v", name, err)
 		}
@@ -180,7 +182,47 @@ func TestPublishingReplacesNothingTheCheckoutHolds(t *testing.T) {
 		t.Fatal("a rename onto a name taken was made")
 	}
 
-	if body, _ := os.ReadFile(filepath.Join(root, "taken")); string(body) != "the owner's" {
+	if body, err := os.ReadFile(filepath.Join(root, "taken")); err != nil || string(body) != "the owner's" {
 		t.Errorf("a rename replaced the owner's file, which now reads %q", body)
+	}
+}
+
+// A CLONE WHOSE REMOTE CARRIES A CREDENTIAL IS NEVER PUBLISHED: it would leave the
+// credential in the checkout's configuration, so it is refused and its staging removed.
+func TestACloneWhoseRemoteCarriesACredentialIsNeverPublished(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+	dir := checkout(t)
+	opts := s.options(t, tokenHelper)
+	opts.URL = func(repository string) string {
+		return strings.Replace(s.URL, "http://", "http://x-access-token:"+cloneToken+"@", 1) + "/" + repository + ".git"
+	}
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, opts); got !=
+		(Outcome{State: Refused, Reason: Failed}) {
+		t.Fatalf("a clone whose remote names a credential = %+v, want refused failed", got)
+	}
+
+	if names := entries(t, dir); len(names) != 0 {
+		t.Errorf("the refused clone left %v in the checkout", names)
+	}
+}
+
+// A COMMIT ASKED FOR WHOLE IS THAT COMMIT: the id of an annotated tag, which git would
+// peel to the commit it names, is no commit, and is refused as a ref not found.
+func TestAnAnnotatedTagsIDIsNoCommit(t *testing.T) {
+	t.Parallel()
+
+	s, repo := newGitServer(t)
+	dir := checkout(t)
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api", Ref: repo.annotated}, dir,
+		s.options(t, tokenHelper)); got != (Outcome{State: Refused, Reason: RefNotFound}) {
+		t.Fatalf("a clone at an annotated tag's id = %+v, want refused ref_not_found", got)
+	}
+
+	if names := entries(t, dir); len(names) != 0 {
+		t.Errorf("the refused clone left %v in the checkout", names)
 	}
 }

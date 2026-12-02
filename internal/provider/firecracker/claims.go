@@ -495,6 +495,10 @@ type resources struct {
 	// (#1150), recorded once the request is in its metadata and before the checkout is
 	// marked: a guest never asked by then is never asked, and says nothing of a clone.
 	CloneAsked bool `json:"clone_asked,omitempty"`
+	// CloneRequested is a clone about to be asked for, recorded before its request is written:
+	// a launch asked again after a write whose record failed knows a request may be in the
+	// guest's metadata, and withdraws it unless it asks for it again (#1150).
+	CloneRequested bool `json:"clone_requested,omitempty"`
 	// Released is a restore's guest released from the hold its golden was captured
 	// at, recorded once the release was answered: a VMM that runs proves only that its
 	// load was resumed, and a node that died between the two leaves its guest held.

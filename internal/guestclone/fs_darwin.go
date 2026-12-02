@@ -13,3 +13,6 @@ func renameNoReplace(fromDir int, from string, toDir int, to string) error {
 // syncFilesystem writes back what macOS can for dir, which has no syncfs: the directory
 // itself. A clone runs in a Linux guest; this is a test's.
 func syncFilesystem(dir int) error { return unix.Fsync(dir) }
+
+// devOf is the filesystem st is on.
+func devOf(st *unix.Stat_t) uint64 { return uint64(st.Dev) }

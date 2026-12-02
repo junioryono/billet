@@ -811,14 +811,15 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	// A CREATE'S CLONE (#1150), asked only of a process that carries one and only beside a
 	// token, which proves the repository is the one the workspace was created for; the
-	// fork's copy is its view's. Why none is asked is recorded before the start is sent.
-	if ws.State == workspace.StateCreating {
-		clone, why := cloneFor(ws, target, proved)
-		body.Clone = clone
+	// fork's copy is its view's. Why none is asked is recorded once the start is proved,
+	// and only for a compute no host was asked to start before this, since an earlier
+	// attempt may have carried a clone its guest is running.
+	var noClone workspace.CloneRefusal
 
-		if err := c.startingWithoutClone(ctx, ws, cmp, why); err != nil {
-			return err
-		}
+	firstSend := cmp.Phase == workspace.PhasePlaced
+
+	if ws.State == workspace.StateCreating {
+		body.Clone, noClone = cloneFor(ws, target, proved)
 	}
 
 	res, started, err := c.Start(ctx, cmp, kind, body)
@@ -827,6 +828,13 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	c.startedWithToken(ctx, ws, cmp, deliveries, res)
+
+	if noClone != "" && firstSend {
+		if err := c.alloc.SetWorkspaceClone(ctx, ws.ID, workspace.CloneRefused, noClone); err != nil {
+			c.log.Warn("could not record why a workspace's start asked no clone; its host is asked once it can say",
+				"workspace", ws.ID, "reason", string(noClone), "error", err)
+		}
+	}
 
 	current, err := c.alloc.Workspace(ctx, ws.ID)
 	if err != nil {

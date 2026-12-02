@@ -63,6 +63,7 @@ func TestTheAgentClonesWhatItsHostAskedThroughItsBillet(t *testing.T) {
 		{name: "a clone whose outcome is not recorded", checkout: "/work/acme/web", answers: []string{"0 " + request},
 			fails: true, wantClone: true, says: "could not be recorded"},
 		{name: "not asked", checkout: "/work/acme/web", answers: []string{"3"}},
+		{name: "a request its host withdrew", checkout: "/work/acme/web", answers: []string{"0 "}},
 		{name: "no checkout mounted", answers: []string{"0 " + request}},
 		{name: "a guest without billet", checkout: "/work/acme/web", answers: []string{"0 " + request},
 			noBillet: true},
@@ -174,8 +175,10 @@ func TestTheClonesStatusUnitIsRootsAndStartedOnlyByTheAgent(t *testing.T) {
 		t.Fatal("the image installs no billet-guest-clone.service")
 	}
 
-	unit := script[start:]
-	unit = unit[:strings.Index(unit, "\nUNIT\n")]
+	unit, _, found := strings.Cut(script[start:], "\nUNIT\n")
+	if !found {
+		t.Fatal("the clone's unit has no end")
+	}
 
 	for _, want := range []string{"ExecStart=/usr/libexec/billet/billet guest clone serve", "Restart=always"} {
 		if !strings.Contains(unit, want) {

@@ -1943,7 +1943,7 @@ receive_deliveries() {
 # (its secrets' files, the browser, the terminal, the agent), so they all find it. The
 # host asks with checkout-clone, written before it said the checkout's size, so a key
 # absent now is final: a fork, whose checkout is its source's copy, or a host that asks
-# none. The request reaches billet on stdin, never a command line, and git asks the
+# none. The request reaches billet on stdin, never in its argv, and git asks the
 # credential helper configure_git named for the token, which nothing here reads. The
 # status service starts first, so the host can ask while the clone runs; whatever became
 # of the clone, the workspace goes on, its checkout empty when it was refused. A read
@@ -1970,7 +1970,8 @@ clone_checkout() {
 		remint
 		sleep 5
 	done
-	if [ "$clone_read" -eq 3 ]; then
+	# AN EMPTY REQUEST IS ONE ITS HOST WITHDREW, which asks no clone.
+	if [ "$clone_read" -eq 3 ] || [ -z "$clone" ]; then
 		return 0
 	fi
 	if ! systemctl start --no-block billet-guest-clone.service 2>/dev/null; then
