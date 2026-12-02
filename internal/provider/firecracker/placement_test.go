@@ -212,12 +212,12 @@ func TestPlacedGuestsNeverShareACPUAndAGoneJailsCPUsAreReaped(t *testing.T) {
 	h := placedHarness(t, config.CPUPlacementCompact)
 
 	first := claimedJail(t, h, strings.Repeat("a", 32))
-	one, err := h.p.claimCPUs(first, resources{}, 4)
+	one, err := h.p.claimCPUs(t.Context(), first, resources{}, 4)
 	if err != nil || one.CPUs != "0-1,4-5" {
 		t.Fatalf("the first guest's cpus = %q, %v; want 0-1,4-5", one.CPUs, err)
 	}
 	second := claimedJail(t, h, strings.Repeat("b", 32))
-	two, err := h.p.claimCPUs(second, resources{}, 4)
+	two, err := h.p.claimCPUs(t.Context(), second, resources{}, 4)
 	if err != nil || two.CPUs != "2-3,6-7" {
 		t.Fatalf("the second guest's cpus = %q, %v; want 2-3,6-7", two.CPUs, err)
 	}
@@ -226,7 +226,7 @@ func TestPlacedGuestsNeverShareACPUAndAGoneJailsCPUsAreReaped(t *testing.T) {
 		t.Fatalf("remove the first jail: %v", err)
 	}
 	third := claimedJail(t, h, strings.Repeat("c", 32))
-	three, err := h.p.claimCPUs(third, resources{}, 4)
+	three, err := h.p.claimCPUs(t.Context(), third, resources{}, 4)
 	if err != nil || three.CPUs != "0-1,4-5" {
 		t.Fatalf("a guest after the first's jail went has cpus %q, %v; want the first's 0-1,4-5",
 			three.CPUs, err)
@@ -243,7 +243,7 @@ func TestAnOrphanedMicroVMsCPUsAreReleased(t *testing.T) {
 
 	h := placedHarness(t, config.CPUPlacementCompact)
 	j := claimedJail(t, h, strings.Repeat("e", 32))
-	if _, err := h.p.claimCPUs(j, resources{}, 4); err != nil {
+	if _, err := h.p.claimCPUs(t.Context(), j, resources{}, 4); err != nil {
 		t.Fatalf("claimCPUs: %v", err)
 	}
 	if err := j.remove(); err != nil {
@@ -268,7 +268,7 @@ func TestAGuestThatDoesNotFitRunsOnEveryCPU(t *testing.T) {
 
 	h := placedHarness(t, config.CPUPlacementSpread)
 	j := claimedJail(t, h, strings.Repeat("d", 32))
-	res, err := h.p.claimCPUs(j, resources{UID: 900001}, 5)
+	res, err := h.p.claimCPUs(t.Context(), j, resources{UID: 900001}, 5)
 	if err != nil {
 		t.Fatalf("claimCPUs: %v", err)
 	}

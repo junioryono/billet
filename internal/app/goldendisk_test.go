@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/provider"
@@ -140,7 +141,14 @@ esac
 		"builder": "0123456789abcdef0123456789abcdef",
 	}
 
-	if _, err := root.PublishRoot(t.Context(), "billet-0123456789abcdef0123456789abcdef", golden,
+	// THE GENERATION A CAPTURE NAMES IS ONE THE STORE'S GRAMMAR READS (#1267): the provider
+	// records it as the disk named it, and the store refuses any other.
+	generation := root.NameGeneration(time.Date(2026, 12, 2, 9, 22, 12, 0, time.UTC))
+	if g, ok := ceph.ParseGeneration(generation); !ok || g.Name != generation {
+		t.Fatalf("NameGeneration answered %q, which the store does not read as a generation", generation)
+	}
+
+	if _, err := root.PublishRoot(t.Context(), "billet-0123456789abcdef0123456789abcdef", golden, generation,
 		meta); !errors.Is(err, provider.ErrGoldenRetired) {
 		t.Errorf("PublishRoot of a retired name = %v, want ErrGoldenRetired", err)
 	}

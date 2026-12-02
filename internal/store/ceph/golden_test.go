@@ -26,6 +26,16 @@ func testGoldenMeta() map[string]string {
 
 var testPublishedAt = time.Date(2026, 10, 21, 3, 4, 5, 0, time.UTC)
 
+// testCaptureGeneration is the generation a capture at testPublishedAt names.
+const testCaptureGeneration = "g20261021030405"
+
+// publishTestGolden publishes the clone billet-abc as testGolden, labelled with
+// testGoldenMeta, under the generation a capture at testPublishedAt names, as the
+// provider names it.
+func publishTestGolden(ctx context.Context, c *Client) (string, error) {
+	return c.PublishRoot(ctx, "billet-abc", testGolden, c.NameGeneration(testPublishedAt), testGoldenMeta())
+}
+
 // A ROOT DISK IS PUBLISHED IN PLACE: snapshotted as a generation, renamed to the
 // golden's name, then labelled with who published it, all in the cache pool and all
 // keeping the kernel client the paused guest's device still belongs to. Asserted on
@@ -38,8 +48,7 @@ func TestARootDiskIsPublishedAsAGoldenInPlace(t *testing.T) {
 
 	f := newCloneFake()
 
-	ref, err := cloneClient(t, f).publishRootAt(t.Context(), "billet-abc", testGolden, testGoldenMeta(),
-		testPublishedAt)
+	ref, err := publishTestGolden(t.Context(), cloneClient(t, f))
 	if err != nil {
 		t.Fatalf("PublishRoot: %v", err)
 	}
@@ -130,8 +139,7 @@ func TestAPublicationWhoseRenameFailsIsUndoneWhicheverWayItWent(t *testing.T) {
 			f.failSeq = []error{errors.New("rbd: context deadline exceeded"), tc.back}
 			f.onFail = cancel
 
-			_, err := cloneClient(t, f).publishRootAt(ctx, "billet-abc", testGolden, testGoldenMeta(),
-				testPublishedAt)
+			_, err := publishTestGolden(ctx, cloneClient(t, f))
 			if err == nil || !strings.Contains(err.Error(), "rename billet-cache/billet-abc") {
 				t.Fatalf("PublishRoot = %v, want the rename's failure", err)
 			}
@@ -177,8 +185,7 @@ func TestAPublicationWhoseSnapshotFailsRemovesWhatItMayHaveMade(t *testing.T) {
 	f.failSeq = []error{errors.New("rbd: context deadline exceeded")}
 	f.onFail = cancel
 
-	if _, err := cloneClient(t, f).publishRootAt(ctx, "billet-abc", testGolden, testGoldenMeta(),
-		testPublishedAt); err == nil {
+	if _, err := publishTestGolden(ctx, cloneClient(t, f)); err == nil {
 		t.Fatal("PublishRoot reported success after its snapshot failed")
 	}
 
@@ -202,8 +209,7 @@ func TestAPublicationWhoseLabelFailsIsWithdrawn(t *testing.T) {
 	f.failOn = "image-meta"
 	f.failSeq = []error{errors.New("rbd: (110) Connection timed out")}
 
-	_, err := cloneClient(t, f).publishRootAt(t.Context(), "billet-abc", testGolden, testGoldenMeta(),
-		testPublishedAt)
+	_, err := publishTestGolden(t.Context(), cloneClient(t, f))
 	if err == nil || !strings.Contains(err.Error(), "record who published") {
 		t.Fatalf("PublishRoot = %v, want the label's failure", err)
 	}
@@ -236,8 +242,7 @@ func TestAFailedUndoIsTriedAgainBeforeItIsReported(t *testing.T) {
 		f.failOn = "snap"
 		f.failSeq = []error{errors.New("rbd: context deadline exceeded"), failed, failed, nil}
 
-		_, err := cloneClient(t, f, noUndoBackoff).publishRootAt(t.Context(), "billet-abc", testGolden,
-			testGoldenMeta(), testPublishedAt)
+		_, err := publishTestGolden(t.Context(), cloneClient(t, f, noUndoBackoff))
 		if err == nil || strings.Contains(err.Error(), "could not be removed") {
 			t.Fatalf("PublishRoot = %v, want the snapshot's failure and an undo that succeeded", err)
 		}
@@ -254,8 +259,7 @@ func TestAFailedUndoIsTriedAgainBeforeItIsReported(t *testing.T) {
 		f.failOn = "snap"
 		f.failSeq = []error{errors.New("rbd: context deadline exceeded"), failed, failed, failed}
 
-		_, err := cloneClient(t, f, noUndoBackoff).publishRootAt(t.Context(), "billet-abc", testGolden,
-			testGoldenMeta(), testPublishedAt)
+		_, err := publishTestGolden(t.Context(), cloneClient(t, f, noUndoBackoff))
 		if err == nil || !strings.Contains(err.Error(), "could not be removed") ||
 			!strings.Contains(err.Error(), "after 3 attempts") {
 			t.Fatalf("PublishRoot = %v, want the undo reported after three attempts", err)
@@ -269,8 +273,7 @@ func TestAFailedUndoIsTriedAgainBeforeItIsReported(t *testing.T) {
 		f.failOn = "rename"
 		f.failSeq = []error{errors.New("rbd: context deadline exceeded"), failed, failed, failed}
 
-		_, err := cloneClient(t, f, noUndoBackoff).publishRootAt(t.Context(), "billet-abc", testGolden,
-			testGoldenMeta(), testPublishedAt)
+		_, err := publishTestGolden(t.Context(), cloneClient(t, f, noUndoBackoff))
 		if err == nil || !strings.Contains(err.Error(), "could not be undone") ||
 			!strings.Contains(err.Error(), "may hold the builder's disk") {
 			t.Fatalf("PublishRoot = %v, want the withdrawal reported as not undone", err)
@@ -295,7 +298,7 @@ func TestAGoldenNameThatASweepWouldTakeIsRefused(t *testing.T) {
 	} {
 		f := newCloneFake()
 
-		if _, err := cloneClient(t, f).PublishRoot(t.Context(), "billet-abc", golden, testGoldenMeta()); err == nil {
+		if _, err := cloneClient(t, f).PublishRoot(t.Context(), "billet-abc", golden, testCaptureGeneration, testGoldenMeta()); err == nil {
 			t.Errorf("PublishRoot accepted the golden name %q", golden)
 		}
 
@@ -326,7 +329,7 @@ func TestAGoldenLabelItCouldNotWriteIsRefused(t *testing.T) {
 
 		f := newCloneFake()
 
-		if _, err := cloneClient(t, f).PublishRoot(t.Context(), "billet-abc", testGolden, meta); err == nil {
+		if _, err := cloneClient(t, f).PublishRoot(t.Context(), "billet-abc", testGolden, testCaptureGeneration, meta); err == nil {
 			t.Errorf("PublishRoot accepted %s", name)
 		}
 
@@ -558,8 +561,7 @@ func TestARetiredGoldenNameIsNeverPublishedAgain(t *testing.T) {
 		f := newCloneFake()
 		f.reclaimed, f.failOn = tc.reclaimed, tc.failOn
 
-		_, err := cloneClient(t, f).publishRootAt(t.Context(), "billet-abc", testGolden, testGoldenMeta(),
-			testPublishedAt)
+		_, err := publishTestGolden(t.Context(), cloneClient(t, f))
 
 		if tc.works {
 			if err != nil {
@@ -733,8 +735,7 @@ func TestAClonOfAReapedGenerationIsNotPublished(t *testing.T) {
 	f := newCloneFake()
 	f.reaped = true
 
-	_, err := cloneClient(t, f).publishRootAt(t.Context(), "billet-abc", testGolden, testGoldenMeta(),
-		testPublishedAt)
+	_, err := publishTestGolden(t.Context(), cloneClient(t, f))
 	if err == nil || !strings.Contains(err.Error(), "was reaped") {
 		t.Fatalf("PublishRoot of a clone whose generation was reaped = %v, want it refused", err)
 	}
@@ -748,8 +749,7 @@ func TestAClonOfAReapedGenerationIsNotPublished(t *testing.T) {
 	}
 
 	live := newCloneFake()
-	if _, err := cloneClient(t, live).publishRootAt(t.Context(), "billet-abc", testGolden, testGoldenMeta(),
-		testPublishedAt); err != nil {
+	if _, err := publishTestGolden(t.Context(), cloneClient(t, live)); err != nil {
 		t.Fatalf("PublishRoot: %v", err)
 	}
 
@@ -797,8 +797,7 @@ func TestAFailedReleaseAfterAPublicationIsNoFailure(t *testing.T) {
 	f := newCloneFake()
 	f.lockLsFails = true
 
-	ref, err := cloneClient(t, f, noUndoBackoff).publishRootAt(t.Context(), "billet-abc", testGolden,
-		testGoldenMeta(), testPublishedAt)
+	ref, err := publishTestGolden(t.Context(), cloneClient(t, f, noUndoBackoff))
 	if err != nil || ref == "" {
 		t.Fatalf("PublishRoot whose lock release failed = %q, %v, want it published", ref, err)
 	}
@@ -808,8 +807,7 @@ func TestAFailedReleaseAfterAPublicationIsNoFailure(t *testing.T) {
 	once := newCloneFake()
 	once.lockLsFailures = 1
 
-	if _, err := cloneClient(t, once, noUndoBackoff).publishRootAt(t.Context(), "billet-abc", testGolden,
-		testGoldenMeta(), testPublishedAt); err != nil {
+	if _, err := publishTestGolden(t.Context(), cloneClient(t, once, noUndoBackoff)); err != nil {
 		t.Fatalf("PublishRoot whose release failed once = %v", err)
 	}
 

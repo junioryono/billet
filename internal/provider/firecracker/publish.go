@@ -230,6 +230,17 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: capture %s: %w", id, err)
 	}
 
+	// THE GENERATION IS NAMED AND RECORDED BEFORE IT IS CREATED, BEFORE THE PAUSE (#1267).
+	// A `snap create` whose answer is lost leaves a snapshot on the builder's clone that
+	// nothing else names, and the trash refuses to delete a clone that carries one; with
+	// its name in the jail's record, the builder's teardown removes it by that name
+	// before the clone goes. One an earlier attempt recorded is settled first, so a
+	// retry never carries it into the golden.
+	generation, err := p.recordCaptureGeneration(ctx, goldens, j, res)
+	if err != nil {
+		return provider.SnapshotEvidence{}, err
+	}
+
 	// THE STORE IS TAKEN BEFORE THE GUEST IS PAUSED, and the wait for it can be
 	// abandoned: a capture queued behind another's multi-GiB copy holds this lease's
 	// lock while it waits, and a guest paused for that long has stopped for nothing.
@@ -252,7 +263,7 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 		return provider.SnapshotEvidence{}, err
 	}
 
-	disk, err := goldens.PublishRoot(ctx, id, goldenName, map[string]string{
+	disk, err := goldens.PublishRoot(ctx, id, goldenName, generation, map[string]string{
 		"deployment": p.owner, "node": p.nodeName, "snapshot": snapshot, "scope": scope, "builder": lease,
 	})
 	if err != nil {
@@ -289,6 +300,58 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 	}
 
 	return published.evidence(digest), nil
+}
+
+// recordCaptureGeneration names the generation a capture of j publishes its root disk
+// under and records it in j's resources, durably, before anything creates it, settling
+// first one an earlier attempt recorded: removed from the builder's clone by its exact
+// name, an absent one being nothing to remove. Either failing refuses the capture,
+// whose guest has not been paused. The caller holds the lease's lock.
+func (p *Provider) recordCaptureGeneration(ctx context.Context, goldens GoldenRootDisk, j jail,
+	claimed resources,
+) (string, error) {
+	res, err := claimedResources(j, claimed)
+	if err != nil {
+		return "", err
+	}
+
+	if res.Capture != "" {
+		if err := goldens.RemoveRootGeneration(ctx, j.id, res.Capture); err != nil {
+			return "", fmt.Errorf("firecracker: capture %s: remove the generation %s an earlier capture may have "+
+				"left on its root disk: %w", j.id, res.Capture, err)
+		}
+	}
+
+	res.Capture = goldens.NameGeneration(time.Now())
+
+	if err := p.writeResources(j, res); err != nil {
+		return "", fmt.Errorf("firecracker: capture %s: record the generation it creates: %w", j.id, err)
+	}
+
+	return res.Capture, nil
+}
+
+// removeCaptureGeneration removes from j's root disk the generation its record says a
+// capture was about to create, by that exact name, before the disk itself goes: a
+// clone that still carries it is one the store's trash cannot delete (#1267). Nothing
+// for a jail whose record names none.
+func (p *Provider) removeCaptureGeneration(ctx context.Context, j jail, res resources) error {
+	if res.Capture == "" {
+		return nil
+	}
+
+	goldens, err := p.goldens()
+	if err != nil {
+		return fmt.Errorf("firecracker: %s's record names the generation %s a capture created, and %w", j.id,
+			res.Capture, err)
+	}
+
+	if err := goldens.RemoveRootGeneration(ctx, j.id, res.Capture); err != nil {
+		return fmt.Errorf("firecracker: remove the generation %s a capture of %s may have left on its root disk: %w",
+			res.Capture, j.id, err)
+	}
+
+	return nil
 }
 
 // goldenBuildAtHold refuses id unless it is a golden build of this deployment whose

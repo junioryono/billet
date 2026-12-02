@@ -52,10 +52,10 @@ func reclaimRefusal(err error) error {
 
 // PublishRoot publishes a builder's root disk as its golden, a name a reclaim retired
 // answered as the provider's ErrGoldenRetired.
-func (d cephRootDisk) PublishRoot(ctx context.Context, name, golden string, meta map[string]string) (string,
-	error,
-) {
-	ref, err := d.Client.PublishRoot(ctx, name, golden, meta)
+func (d cephRootDisk) PublishRoot(ctx context.Context, name, golden, generation string,
+	meta map[string]string,
+) (string, error) {
+	ref, err := d.Client.PublishRoot(ctx, name, golden, generation, meta)
 
 	return ref, reclaimRefusal(err)
 }

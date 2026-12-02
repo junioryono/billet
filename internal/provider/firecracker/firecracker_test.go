@@ -1120,7 +1120,7 @@ func TestEveryMicroVMGetsADeviceNameOfItsOwn(t *testing.T) {
 			t.Fatalf("claim %d: %v", i, err)
 		}
 
-		res, err := h.p.claimResources(j)
+		res, err := h.p.claimResources(t.Context(), j)
 		if err != nil {
 			t.Fatalf("claimResources %d: %v", i, err)
 		}
@@ -1156,7 +1156,7 @@ func TestEveryMicroVMGetsAUIDOfItsOwn(t *testing.T) {
 			t.Fatalf("claim %d: %v", i, err)
 		}
 
-		res, err := h.p.claimResources(j)
+		res, err := h.p.claimResources(t.Context(), j)
 		if err != nil {
 			t.Fatalf("claimResources %d: %v", i, err)
 		}
@@ -1189,7 +1189,7 @@ func TestAHostOutOfUIDsRefusesRatherThanReusingOne(t *testing.T) {
 			t.Fatalf("claim %d: %v", i, err)
 		}
 
-		_, err := h.p.claimResources(j)
+		_, err := h.p.claimResources(t.Context(), j)
 
 		if i < 2 && err != nil {
 			t.Fatalf("claimResources %d: %v", i, err)
@@ -1220,12 +1220,12 @@ func TestAUIDIsReusedOnceItsMicroVMIsGone(t *testing.T) {
 		t.Fatalf("claim: %v", err)
 	}
 
-	res, err := h.p.claimResources(first)
+	res, err := h.p.claimResources(t.Context(), first)
 	if err != nil {
 		t.Fatalf("claimResources: %v", err)
 	}
 
-	if err := errors.Join(first.remove(), h.p.releaseResources(res, first.id)); err != nil {
+	if err := errors.Join(first.remove(), h.p.releaseResources(t.Context(), res, first.id)); err != nil {
 		t.Fatalf("release: %v", err)
 	}
 
@@ -1234,7 +1234,7 @@ func TestAUIDIsReusedOnceItsMicroVMIsGone(t *testing.T) {
 		t.Fatalf("claim the second: %v", err)
 	}
 
-	again, err := h.p.claimResources(second)
+	again, err := h.p.claimResources(t.Context(), second)
 	if err != nil {
 		t.Fatalf("the only uid was not reused after its microVM went: %v", err)
 	}
@@ -1258,7 +1258,7 @@ func TestAClaimOrphanedByACrashIsReaped(t *testing.T) {
 		t.Fatalf("claim: %v", err)
 	}
 
-	if _, err := h.p.claimResources(j); err != nil {
+	if _, err := h.p.claimResources(t.Context(), j); err != nil {
 		t.Fatalf("claimResources: %v", err)
 	}
 
@@ -1272,7 +1272,7 @@ func TestAClaimOrphanedByACrashIsReaped(t *testing.T) {
 		t.Fatalf("claim the next: %v", err)
 	}
 
-	if _, err := h.p.claimResources(next); err != nil {
+	if _, err := h.p.claimResources(t.Context(), next); err != nil {
 		t.Errorf("a uid held by a claim whose jail is gone was never reaped: %v", err)
 	}
 }

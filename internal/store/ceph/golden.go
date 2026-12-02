@@ -70,14 +70,20 @@ const maxGoldenMeta = 256
 // THE CALLER FLUSHES FIRST. A guest's writes reach the device through the host's
 // page cache, and Firecracker's default cache type never asks the host to flush
 // them, so the caller fsyncs the mapped device before this snapshots it.
-func (c *Client) PublishRoot(ctx context.Context, name, golden string, meta map[string]string) (string, error) {
-	return c.publishRootAt(ctx, name, golden, meta, time.Now())
-}
-
-func (c *Client) publishRootAt( //nolint:nonamedreturns // the deferred release of the generation lock reports through the return value
-	ctx context.Context, name, golden string, meta map[string]string, now time.Time,
+//
+// THE CALLER NAMES THE GENERATION (NameGeneration), AND RECORDS IT BEFORE ASKING
+// (#1267): a `snap create` whose answer was lost, cut short by a context, a killed
+// process or a client that timed out after the cluster applied it, leaves a snapshot
+// on the builder's clone that only that record can name, so the builder's teardown
+// removes it by that exact name (RemoveRootGeneration) before the clone goes.
+func (c *Client) PublishRoot( //nolint:nonamedreturns // the deferred release of the generation lock reports through the return value
+	ctx context.Context, name, golden, generation string, meta map[string]string,
 ) (ref string, err error) {
 	if err := checkCloneName(name); err != nil {
+		return "", err
+	}
+
+	if err := checkCaptureGeneration(generation); err != nil {
 		return "", err
 	}
 
@@ -124,7 +130,6 @@ func (c *Client) publishRootAt( //nolint:nonamedreturns // the deferred release 
 		return "", err
 	}
 
-	generation := GenerationPrefix + now.UTC().Format(GenerationLayout)
 	clone := c.cfg.CachePool + "/" + name
 	disk := c.cfg.CachePool + "/" + golden
 
@@ -179,6 +184,48 @@ func (c *Client) publishRootAt( //nolint:nonamedreturns // the deferred release 
 	}
 
 	return golden + "@" + generation, nil
+}
+
+// NameGeneration is the name of the generation a capture at would publish its
+// builder's root disk under: the store's grammar (ParseGeneration), which a caller
+// records before PublishRoot is asked to create it.
+func (c *Client) NameGeneration(at time.Time) string {
+	return GenerationPrefix + at.UTC().Format(GenerationLayout)
+}
+
+// RemoveRootGeneration removes the snapshot generation from the root disk clone
+// name, by that exact name: what a capture whose `snap create` lost its answer may
+// have left on its builder's clone (#1267). An absent clone, one a publication renamed
+// to its golden's name, and an absent snapshot are each nothing left to remove.
+//
+// ONLY A BUILDER'S ROOT DISK CLONE, NEVER A GOLDEN'S DISK OR ANY OTHER IMAGE: the name
+// is a `billet-<lease>` clone, so the generation a published golden carries, which
+// every restore of it clones, is never reached through it.
+func (c *Client) RemoveRootGeneration(ctx context.Context, name, generation string) error {
+	if err := checkCloneName(name); err != nil {
+		return err
+	}
+
+	if lease, ok := strings.CutPrefix(name, "billet-"); !ok || !isLeaseID(lease) {
+		return fmt.Errorf("ceph: %s is not a builder's root disk, so no capture's generation is removed from it",
+			bounded(name))
+	}
+
+	if err := checkCaptureGeneration(generation); err != nil {
+		return err
+	}
+
+	return c.removeSnapshot(ctx, c.cfg.CachePool+"/"+name+"@"+generation)
+}
+
+// checkCaptureGeneration refuses a name that is not a generation in the store's
+// grammar, which is all a capture creates and all its teardown may remove.
+func checkCaptureGeneration(generation string) error {
+	if g, ok := ParseGeneration(generation); !ok || g.Name != generation {
+		return fmt.Errorf("ceph: %s is not a generation's name", bounded(generation))
+	}
+
+	return nil
 }
 
 // checkGoldenMeta refuses metadata a publication could not write as it is: a key it

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -21,10 +22,18 @@ const goldenDiskPrefix = "golden-"
 // system disk, withdraw a publication that did not complete, and clone a golden's
 // generation for a restore. A disk without it cannot capture or restore.
 type GoldenRootDisk interface {
-	// PublishRoot makes the clone name the system disk of golden, labels it with meta
-	// (deployment, node, snapshot, scope and builder), and answers the generation,
-	// written golden@generation, without copying it.
-	PublishRoot(ctx context.Context, name, golden string, meta map[string]string) (string, error)
+	// NameGeneration is the name, in the store's grammar, of the generation a capture
+	// at at publishes its builder's root disk under. A capture records it before it
+	// asks PublishRoot to create it (#1267).
+	NameGeneration(at time.Time) string
+	// PublishRoot snapshots the clone name as generation, makes it the system disk of
+	// golden, labels it with meta (deployment, node, snapshot, scope and builder), and
+	// answers the generation, written golden@generation, without copying it.
+	PublishRoot(ctx context.Context, name, golden, generation string, meta map[string]string) (string, error)
+	// RemoveRootGeneration removes the snapshot generation from the builder's root disk
+	// clone name by that exact name, an absent clone or snapshot being nothing to
+	// remove: what a capture whose snapshot lost its answer may have left on it.
+	RemoveRootGeneration(ctx context.Context, name, generation string) error
 	// WithdrawRoot makes a golden's disk the clone name again, so the builder's
 	// teardown discards it.
 	WithdrawRoot(ctx context.Context, ref, name string) error
