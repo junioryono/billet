@@ -71,10 +71,10 @@ func (r *checkoutReader) read(ctx context.Context, ws workspace.Workspace) (api.
 
 	switch rep.State {
 	case guestcheckout.Saved:
-		return api.Checkout{}, nil
+		return api.Checkout{Branch: rep.Branch}, nil
 	case guestcheckout.Unsaved:
 		return api.Checkout{Uncommitted: rep.Uncommitted, UncommittedMore: rep.UncommittedMore,
-			Unpushed: rep.Unpushed, UnpushedMore: rep.UnpushedMore}, nil
+			Unpushed: rep.Unpushed, UnpushedMore: rep.UnpushedMore, Branch: rep.Branch}, nil
 	default:
 		return api.Checkout{}, &api.CheckoutUnread{Why: unreadWords(rep.Why)}
 	}
