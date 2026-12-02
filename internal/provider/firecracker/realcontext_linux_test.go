@@ -200,11 +200,15 @@ func (s *realSession) destroy(t *testing.T, p *Provider) {
 		t.Fatalf("Destroy %s = %v, %v, want it stopped", s.name, teardown, err)
 	}
 
-	s.destroyed = true
-
+	// DESTROYED ONLY ONCE FOUND GONE: a session still found, or one that could not be
+	// looked for, is destroyed again at the test's end.
 	if _, found, err := p.Find(t.Context(), s.name); err != nil || found {
 		t.Errorf("the destroyed session %s is found %t (%v)", s.name, found, err)
+
+		return
 	}
+
+	s.destroyed = true
 }
 
 // realPage is a page of https://example.com/ in a session's browser, over its CDP.

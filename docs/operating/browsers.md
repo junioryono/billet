@@ -6,7 +6,7 @@ An application's browser session ([#1022](https://github.com/billet-dev/billet/i
 
 Sessions run where the control plane has `server.browsers` ([configuration](../reference/configuration.md)) and its edge serves applications' keys ([The edge](edge.md), [Applications](applications.md#turning-keys-on)). Absent `server.browsers`, no session starts, and any an earlier configuration left are still settled. The block names:
 
-- `golden_images`, the only images a browser golden may boot: an image carrying the browser engine and the licensed `google-chrome` component ([guest images](guest-images.md), [ADR-042](../reference/decisions/adr-042-browser-engine.md)), which each node accepts in `images.accept`;
+- `golden_images`, the only images a browser golden may boot: an image carrying the browser engine and the licensed `google-chrome` component ([guest images](guest-images.md), [ADR-042](../reference/decisions/adr-042-browser-engine.md)), which the node that pulled it accepted (in its own `images.accept` or the control plane's) when it completed the image;
 - `max_vcpu` and `max_memory`, which bound a golden's shape, and so every session restored from it;
 - the timeouts, each at least `30s`: `idle_timeout` (`5m`) and `lifetime` (`1h`) when a request names neither, `max_idle_timeout` (`30m`) and `max_lifetime` (`24h`) as the most one may name, `interactive_idle_timeout` (`15m`, up to `max_interactive_idle_timeout`, `2h`) for a session a person signs in through, and `start_timeout` (`3m`) for a start not proved by then.
 
@@ -14,16 +14,18 @@ A timeout only asks for the session's release: it ends when its VMM is proved go
 
 ## The nodes that run them
 
-A session runs only on a Firecracker node at wire 66 or newer that says it can now. It says so at each registration while all of these hold, and a session is placed on no other:
+A session runs only on a Firecracker node at wire 66 or newer (wire 68 for a session of a [browser context](applications.md#browser-contexts)) that said it runs them. A node works that out once, when it starts, and says the same at every registration until it restarts; it checks again before each launch, and refuses one it cannot start. It runs them when all of these hold:
 
 - `node.firecracker.workspace_network` is set, the range a session's veth takes its address from, as a workspace's does ([Workspaces](workspaces.md#firecracker));
 - its egress host is ready, since a session's egress is watched ([Egress](egress.md));
-- the range's routes are in place, and the host's rules around a session's namespace are in force;
-- its goldens can be read.
+- no route on the host conflicts with the range, and the host's rules around a session's namespace are in force;
+- its provider has a root disk that restores goldens.
 
-A session's network is a namespace of its own that refuses every internal range. Its egress is open, since it reaches whatever site its application sends it to, and watched as any guest's is; a list of destinations is not offered yet.
+A session is placed only on such a node whose golden store is its golden's and whose fingerprint for the golden's image is the golden's exactly.
 
-A node starts sessions on its command loop one at a time, beside nothing but a job's launch and a destroy, so on the reference node it starts about one every seven to ten seconds whatever its room ([the browser sessions record](../reference/records/browser-sessions.md)); [#1132](https://github.com/billet-dev/billet/issues/1132) tracks starting them beside the loop.
+A session's network is a namespace of its own. Its egress is open, since it reaches whatever site its application sends it to, and a node refuses a command that names a list of destinations: none is offered yet. The namespace refuses the IPv4 ranges no workspace opens a connection into (`10.0.0.0/8`, `100.64.0.0/10`, `169.254.0.0/16`, `172.16.0.0/12` and `192.168.0.0/16`), and IPv6 never leaves it; a range of your own network outside those is reachable from a session, so keep what a session must not reach behind your own boundary. Its connections are watched as any guest's are, and the names it resolves are recorded where the node can record them, which is best effort: a node that cannot says so in its log and still starts the session.
+
+A node runs a session's start on its command loop, after the launches and destroys already running beside the loop have finished, so starts are serialized there: on the reference node a start held the loop for seven to ten seconds in the runs sampled ([the browser sessions record](../reference/records/browser-sessions.md)), whatever the node's room. [#1132](https://github.com/billet-dev/billet/issues/1132) tracks starting them beside the loop.
 
 ## Browser goldens
 
@@ -35,13 +37,13 @@ billet workspaces goldens
 billet workspaces goldens retire <golden>
 ```
 
-A session is restored from the newest published browser golden a node can place it from (one just published may not yet be on a host that runs sessions, so an older one starts meanwhile), at that golden's shape. Build a new one when the image moves (a new Chrome, a new engine), and retire the old once nothing needs it: a golden is removed only once nothing restored from it is still charged.
+A session that is not a context's is restored from the newest published browser golden it can be placed from (one just published may not yet be on a host that runs sessions, so an older one starts meanwhile), at that golden's shape. A session of a context runs on the golden its context is pinned to while that golden is published, and answers that golden's placement, even while a newer one has room; a pinned golden the configuration no longer offers starts none of its context's sessions until it is retired or offered again ([ADR-046](../reference/decisions/adr-046-browser-contexts.md)). Build a new golden when the image moves (a new Chrome, a new engine), and retire the old once nothing needs it: a golden is removed only once nothing restored from it is still charged.
 
 ## What a session costs, and how it ends
 
 A session is charged to its node as a workspace compute of kind `browser_session`, at its golden's vCPUs and memory, from its placement until its VMM is proved gone, and to its application's quotas (`concurrent_sessions` and `sessions_per_minute`, [Applications](applications.md#quotas)) in the same transaction that records it. Every capacity sum, every drain and every compute barrier counts it, and a node never sweeps it or recovers it as an orphan.
 
-It moves through `starting`, `running`, `releasing` and then `released`, or `failed` when its start was proved to have started nothing. It is asked to release:
+It moves through `starting`, `running`, `releasing` and then `released`; one released before its start was proved ends `failed`, whether its node proved it started nothing or its release was asked first. It is asked to release:
 
 - on its application's request;
 - after its idle timeout, the time since its last activity (a CDP connection open or in use, or a live view open);
@@ -49,10 +51,10 @@ It moves through `starting`, `running`, `releasing` and then `released`, or `fai
 - when its start is not proved within `start_timeout`;
 - when its application is removed.
 
-The release asks its node to destroy the VMM, and the session's charge ends on the node's proof the VMM is gone, or the host's positive absence twice across a grace. A revoked key ends the key's CDP connections and live views, never the session.
+A release asks its node to destroy the VMM (a session that persists to a context saves its profile first, within `save_timeout`, while it is `releasing`), and the session's charge ends on the node's proof the VMM is gone, or the host's positive absence twice across a grace; a session whose start was never handed to a node needs neither. A revoked key ends the key's CDP connections and live views, never the session.
 
 ## When a session does not start
 
-- **`503` at its start:** no node can take it now. Check that a node runs Firecracker at wire 66 or newer and says it runs sessions (each item under [The nodes that run them](#the-nodes-that-run-them)), that a browser golden is published, and that a node has room for its shape.
-- **`failed` soon after `starting`:** the node proved the start started nothing. Its node's log names why: most often the image does not carry the engine or Chrome, or the node does not accept `google-chrome`.
-- **`releasing` that does not end:** the node has not proved the VMM gone. The session stays charged until it does, as a workspace would; a node that is gone for good is decommissioned, as for any compute it held ([Nodes](nodes.md)).
+- **`503` at its start:** read its message first. One that says the session could not be read or recorded just now is the ledger's, and is asked again. One that says nothing can take it now is placement: check that a node runs Firecracker at wire 66 or newer (68 for a context's session) and says it runs sessions (each item under [The nodes that run them](#the-nodes-that-run-them)), that a browser golden is published, and that a node has room for its shape.
+- **`failed` soon after `starting`:** the node proved the start started nothing. Its node's log names why: most often the golden's image does not carry the engine or a Chrome that runs, because the node that completed the image did not accept `google-chrome` then, or the image predates the engine.
+- **`releasing` that does not end:** the node has not proved the VMM gone, or a persisting session is still saving. The session stays charged until the proof, as a workspace would. For a host that is gone for good, decommission it, and then record that its compute is gone with `billet workspaces force-gone <compute> --by NAME` ([CLI](../reference/cli.md)): the decommission alone does not settle it.

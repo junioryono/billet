@@ -79,6 +79,15 @@ func requireRealBrowserHost(t *testing.T) (realHost, string) {
 		t.Skip("set BILLET_TEST_BROWSER_IMAGE=1 when BILLET_TEST_GOLDEN_IMAGE carries the browser engine and Chrome")
 	}
 
+	// A HOST A PRODUCTION NODE SHARES IS HELD FOR THE RUN BY ITS OPERATOR, never by this
+	// test: a session's restore rewrites the host's workspace rules for the test's range,
+	// and while its veth is on the host a production node that restarts (an upgrade's
+	// rollback included) refuses to start. No lock a test takes reaches either.
+	if os.Getenv("BILLET_TEST_HOST_HELD") != "1" {
+		t.Skip("set BILLET_TEST_HOST_HELD=1 once no workspace may start on this host and no node on it may " +
+			"restart or upgrade until the test ends")
+	}
+
 	return env, pool
 }
 

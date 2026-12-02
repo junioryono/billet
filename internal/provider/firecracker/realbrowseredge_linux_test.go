@@ -46,7 +46,8 @@ import (
 // It skips as TestRealFirecrackerRunsABrowserSession does, and without
 // BILLET_TEST_PLAYWRIGHT, a directory whose node_modules holds playwright-core, beside
 // which testdata/drive.mjs is run. BILLET_TEST_VIEW_HOLD is how long the view is held
-// (default 3m).
+// (default 3m), and the test refuses to begin unless its deadline leaves the hold and
+// fifteen minutes beside it, so no timeout's panic skips its cleanup.
 func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	env, pool := requireRealBrowserHost(t)
 
@@ -63,6 +64,13 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 		}
 
 		hold = d
+	}
+
+	// THE WHOLE RUN WITHIN THE TEST'S DEADLINE, its cleanup included, before the host is
+	// touched: a test binary's timeout panics past every cleanup.
+	if deadline, ok := t.Deadline(); ok && time.Until(deadline) < hold+15*time.Minute {
+		t.Fatalf("the test's deadline leaves %s, and a hold of %s needs %s: raise -test.timeout",
+			time.Until(deadline).Round(time.Second), hold, hold+15*time.Minute)
 	}
 
 	driver := playwrightDriver(t, modules)
@@ -92,19 +100,27 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	t.Logf("the session's browser %s answered %s after its launch began", started.Product,
 		ready.Sub(began).Round(time.Millisecond))
 
-	// THE EDGE, BILLET'S OWN, in front of the guest's vsock.
-	key := webauth.ApplicationKeyPrefix + strings.Repeat("K", 43)
-	token := webauth.LiveViewTokenPrefix + strings.Repeat("V", 43)
+	// THE EDGE, BILLET'S OWN, in front of the guest's vsock, with a key and a token drawn
+	// for this run alone.
+	key, err := webauth.NewToken(webauth.ApplicationKeyPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	token, err := webauth.NewToken(webauth.LiveViewTokenPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	life, end := context.WithCancel(t.Context())
 	t.Cleanup(end)
 
-	src := &realStreams{t: t, p: p, name: sess.name, session: sess.session, life: life, tokenHash: webauth.HashOf(token)}
+	src := &realStreams{t: t, p: p, name: sess.name, session: sess.session, life: life, tokenHash: token.Hash()}
 
 	srv, err := edge.New(t.Context(), edge.Options{Origin: "http://127.0.0.1", Lifetime: time.Hour,
 		Recheck: 5 * time.Minute, Served: webauth.NewScope([]string{"acme"}, nil), Store: noSessions{},
 		GitHub: noGitHub{}, API: http.NotFoundHandler(), Schema: []byte(`{}`), Now: time.Now,
-		Log: slog.Default(), Applications: &edge.ApplicationOptions{Store: oneKey{hash: webauth.HashOf(key)}},
+		Log: slog.Default(), Applications: &edge.ApplicationOptions{Store: oneKey{hash: key.Hash()}},
 		Browsers: src, Views: src})
 	if err != nil {
 		t.Fatalf("edge.New: %v", err)
@@ -118,27 +134,29 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	// PLAYWRIGHT, as an application drives a session: its steps read as they print.
 	typed := "a person signing in, " + sess.session[:8]
 
-	cmd := exec.CommandContext(t.Context(), "node", driver, route+"/cdp", typed,
-		strconv.Itoa(int(hold.Seconds())))
+	// ONE DEADLINE FOR THE WHOLE DRIVE, early enough for the teardown after it.
+	driving, stopDriving := context.WithTimeout(t.Context(), hold+5*time.Minute)
+	t.Cleanup(stopDriving)
+
+	cmd := exec.CommandContext(driving, "node", driver, route+"/cdp", typed, strconv.Itoa(int(hold.Seconds())))
 	cmd.Dir = filepath.Dir(driver)
-	// THE KEY IN THE ENVIRONMENT, never in argv.
-	cmd.Env = append(os.Environ(), "BILLET_APPLICATION_KEY="+key)
-	cmd.Stderr = os.Stderr
+	// THE KEY IN AN ENVIRONMENT BUILT FROM NOTHING, never argv, beside no setting of the
+	// test's own that could have Node report its environment.
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + cmd.Dir, "BILLET_APPLICATION_KEY=" + key.Reveal()}
+
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
 
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	driving := time.Now()
-
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start Playwright: %v", err)
-	}
-
 	steps := make(chan driveStep, 8)
 
-	go func() {
+	var readers sync.WaitGroup
+
+	readers.Go(func() {
 		defer close(steps)
 
 		sc := bufio.NewScanner(out)
@@ -148,7 +166,32 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 				steps <- s
 			}
 		}
-	}()
+	})
+
+	since := time.Now()
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start Playwright: %v", err)
+	}
+
+	// REAPED EXACTLY ONCE, on every way out: a failure ends the drive, and its stdout's
+	// reader is joined before the session is destroyed.
+	var (
+		waitOnce sync.Once
+		waited   error
+	)
+
+	reap := func() {
+		waitOnce.Do(func() {
+			readers.Wait()
+			waited = cmd.Wait()
+		})
+	}
+
+	t.Cleanup(func() {
+		stopDriving()
+		reap()
+	})
 
 	step := func(want string) driveStep {
 		t.Helper()
@@ -156,13 +199,17 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 		select {
 		case s, ok := <-steps:
 			if !ok || s.Step != want {
-				t.Fatalf("Playwright's next step is %+v (%t), want %s", s, ok, want)
+				stopDriving()
+				reap()
+
+				t.Fatalf("Playwright's next step is %+v (%t), want %s; it said: %s", s, ok, want,
+					childSaid(stderr.String(), key.Reveal(), token.Reveal()))
 			}
 
-			t.Logf("Playwright %s at %s: %s", s.Step, time.Since(driving).Round(time.Millisecond), s.detail())
+			t.Logf("Playwright %s at %s: %s", s.Step, time.Since(since).Round(time.Millisecond), s.detail())
 
 			return s
-		case <-time.After(hold + 3*time.Minute):
+		case <-driving.Done():
 			t.Fatalf("Playwright never reached %s", want)
 		}
 
@@ -170,6 +217,7 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	}
 
 	connected := step("connected")
+	connectedAt := time.Now()
 
 	if loaded := step("loaded"); !strings.Contains(loaded.Title, "Example") {
 		t.Errorf("the page from the network titled itself %q", loaded.Title)
@@ -179,7 +227,7 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 
 	// THE VIEWER, as an end user's page opens it: the token in its subprotocols alone.
 	viewer, resp, err := websocket.DialOffering(t.Context(), route+"/view",
-		[]string{api.LiveViewSubprotocol, api.LiveViewTokenProtocol + token}, api.LiveViewSubprotocol, nil, nil)
+		[]string{api.LiveViewSubprotocol, api.LiveViewTokenProtocol + token.Reveal()}, api.LiveViewSubprotocol, nil, nil)
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
@@ -199,16 +247,31 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	written := time.Now()
+
 	if _, err := viewer.Write(liveFrame('x', text)); err != nil {
 		t.Fatalf("type through the view: %v", err)
 	}
 
 	step("typed")
 
+	t.Logf("the text written through the view was in the page's field %s later",
+		time.Since(written).Round(time.Millisecond))
+
 	heldFrom := time.Now()
 	framesBefore, bytesBefore := watch.counts()
 
 	step("held")
+
+	// AT THE HOLD'S END THE PAGE CHANGES, and a frame of it must come through the same
+	// viewer: one that died early, or streamed only before, sees none.
+	changedFrames, _ := watch.counts()
+
+	step("changed")
+
+	if !watch.awaitMore(changedFrames, time.Minute) {
+		t.Errorf("no frame of the changed page came through the view held %s (it ended: %v)", hold, watch.ended())
+	}
 
 	frames, bytesSeen := watch.counts()
 	held := time.Since(heldFrom)
@@ -216,20 +279,30 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 	t.Logf("the view streamed %d frames, %d KiB, over %s held (%.1f frames a second)", frames-framesBefore,
 		(bytesSeen-bytesBefore)>>10, held.Round(time.Second), float64(frames-framesBefore)/held.Seconds())
 
-	if frames-framesBefore == 0 {
-		t.Error("the held view streamed no frame")
+	reap()
+
+	if err := waited; err != nil {
+		t.Errorf("Playwright ended: %v; it said: %s", err, childSaid(stderr.String(), key.Reveal(), token.Reveal()))
 	}
 
-	if err := cmd.Wait(); err != nil {
-		t.Errorf("Playwright ended: %v", err)
-	}
-
-	t.Logf("from the launch to Playwright connected over the edge: %s (its connection %s)",
-		ready.Sub(began).Round(time.Millisecond)+time.Duration(connected.MS)*time.Millisecond,
-		time.Duration(connected.MS)*time.Millisecond)
+	t.Logf("from the launch to Playwright connected over the edge: %s (its own connection %s)",
+		connectedAt.Sub(began).Round(time.Millisecond), time.Duration(connected.MS)*time.Millisecond)
 
 	// DESTROYED, AND GONE.
 	sess.destroy(t, p)
+}
+
+// childSaid is at most 2 KiB of what a child process wrote, with every secret in it cut.
+func childSaid(said string, secrets ...string) string {
+	for _, secret := range secrets {
+		said = strings.ReplaceAll(said, secret, "[redacted]")
+	}
+
+	if len(said) > 2048 {
+		said = said[:2048] + "…"
+	}
+
+	return said
 }
 
 // playwrightDriver is testdata/drive.mjs written beside a link to modules' node_modules,
@@ -390,6 +463,10 @@ type realViewer struct {
 	bytes  int
 	meta   *frameMeta
 	got    chan struct{}
+	// more is closed and replaced at each frame counted; err is why the reading ended.
+	more chan struct{}
+	done bool
+	err  error
 }
 
 // frameMeta is what a screencast frame says of the document it shows.
@@ -399,48 +476,97 @@ type frameMeta struct {
 }
 
 func newRealViewer(r io.Reader) *realViewer {
-	v := &realViewer{got: make(chan struct{})}
+	v := &realViewer{got: make(chan struct{}), more: make(chan struct{})}
 
 	go func() {
-		for {
-			var head [5]byte
-			if _, err := io.ReadFull(r, head[:]); err != nil {
-				return
-			}
+		err := v.read(r)
 
-			body := make([]byte, binary.BigEndian.Uint32(head[1:]))
-			if _, err := io.ReadFull(r, body); err != nil {
-				return
-			}
-
-			if head[0] != 'f' || len(body) < 4 {
-				continue
-			}
-
-			n := binary.BigEndian.Uint32(body[:4])
-			if int(n) > len(body)-4 {
-				continue
-			}
-
-			var m frameMeta
-			if json.Unmarshal(body[4:4+n], &m) != nil {
-				continue
-			}
-
-			v.mu.Lock()
-			first := v.meta == nil
-			v.frames++
-			v.bytes += len(body)
-			v.meta = &m
-			v.mu.Unlock()
-
-			if first {
-				close(v.got)
-			}
-		}
+		v.mu.Lock()
+		v.done, v.err = true, err
+		v.mu.Unlock()
 	}()
 
 	return v
+}
+
+// read counts the screencast's frames until the view ends: each one holding its metadata
+// and a JPEG, which begins with its SOI marker.
+func (v *realViewer) read(r io.Reader) error {
+	for {
+		var head [5]byte
+		if _, err := io.ReadFull(r, head[:]); err != nil {
+			return err
+		}
+
+		body := make([]byte, binary.BigEndian.Uint32(head[1:]))
+		if _, err := io.ReadFull(r, body); err != nil {
+			return err
+		}
+
+		if head[0] != 'f' || len(body) < 4 {
+			continue
+		}
+
+		n := binary.BigEndian.Uint32(body[:4])
+		if int64(n) > int64(len(body)-4) {
+			continue
+		}
+
+		var m frameMeta
+		if json.Unmarshal(body[4:4+n], &m) != nil {
+			continue
+		}
+
+		if jpeg := body[4+n:]; len(jpeg) < 3 || jpeg[0] != 0xff || jpeg[1] != 0xd8 {
+			continue
+		}
+
+		v.mu.Lock()
+		first := v.meta == nil
+		v.frames++
+		v.bytes += len(body)
+		v.meta = &m
+		close(v.more)
+		v.more = make(chan struct{})
+		v.mu.Unlock()
+
+		if first {
+			close(v.got)
+		}
+	}
+}
+
+// awaitMore says a frame beyond the first `after` came within d.
+func (v *realViewer) awaitMore(after int, d time.Duration) bool {
+	deadline := time.After(d)
+
+	for {
+		v.mu.Lock()
+		frames, more := v.frames, v.more
+		v.mu.Unlock()
+
+		if frames > after {
+			return true
+		}
+
+		select {
+		case <-more:
+		case <-deadline:
+			return false
+		}
+	}
+}
+
+// ended is why the view's reading ended, or nil while it reads.
+func (v *realViewer) ended() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if !v.done {
+		return nil
+	}
+
+	return v.err
 }
 
 func (v *realViewer) awaitFrame(t *testing.T) frameMeta {
