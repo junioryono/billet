@@ -1058,6 +1058,18 @@ func (c *Client) Poll(ctx context.Context) (nodeapi.Command, bool, error) {
 // destroysRunningKey carries a poll's HeaderDestroysRunning to doStatus.
 type destroysRunningKey struct{}
 
+// answerBoundKey carries a request's own bound on its answer to doStatus, past the
+// bound every other answer is read to.
+type answerBoundKey struct{}
+
+// The bounds an answer is decoded to: a command a poll answers may carry a workspace's
+// whole set of secrets (#1008), every value of up to workspacesecret.MaxUnion in base64
+// with every name beside it; every other answer is small.
+const (
+	answerBound     = 1 << 20
+	pollAnswerBound = 16 << 20
+)
+
 // PollHolding is Poll naming the destroy commands this node holds beside its loop,
 // so the plane gives none of them back as lost (VersionDestroysBeside).
 func (c *Client) PollHolding(ctx context.Context, holding []string) (nodeapi.Command, bool, error) {
@@ -1072,6 +1084,8 @@ func (c *Client) PollHolding(ctx context.Context, holding []string) (nodeapi.Com
 	// from what the server said rather than from a constant here.
 	ctx, cancel := context.WithTimeout(ctx, c.PollWindow()+pollSlack)
 	defer cancel()
+
+	ctx = context.WithValue(ctx, answerBoundKey{}, int64(pollAnswerBound))
 
 	status, err := c.doStatus(ctx, nil, http.MethodPost, c.nodePath("/poll"), nil, &cmd)
 	if err != nil {
@@ -1890,7 +1904,12 @@ func (c *Client) doStatus(ctx context.Context, at *target, method, path string, 
 	}
 
 	if into != nil {
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(into); err != nil {
+		bound := int64(answerBound)
+		if b, ok := ctx.Value(answerBoundKey{}).(int64); ok && b > bound {
+			bound = b
+		}
+
+		if err := json.NewDecoder(io.LimitReader(resp.Body, bound)).Decode(into); err != nil {
 			return resp.StatusCode, fmt.Errorf("nodeclient: decode %s: %w", path, err)
 		}
 	}

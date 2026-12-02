@@ -153,6 +153,13 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionRepositoryToken)
 	}
 
+	// A SET OF SECRETS ONLY TO A PROCESS THAT TAKES ONE (VersionWorkspaceSecrets, #1008):
+	// an older one refuses the kind. A command without one goes where the token goes, so a
+	// running workspace on a node a version behind keeps its token through an upgrade.
+	if body.Deliveries.Has(nodeapi.DeliveryWorkspaceSecrets) {
+		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSecrets)
+	}
+
 	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
 	// (VersionWorkspaceSuspends, #1070): one placed there and taken by an older
 	// replacement would be asked of a backend that never said it can.
@@ -241,7 +248,8 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 
 // refusedDeliveries says why a command's deliveries are refused, or "" when they are
 // not: only a workspace's start and a deliver carry any, a deliver carries at least one,
-// and each must be of a kind defined, whole (nodeapi.WorkspaceDelivery.Check).
+// at most one of each kind, and each must be of a kind defined, whole
+// (nodeapi.WorkspaceDelivery.Check).
 func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
 	deliveries := body.Deliveries
 	carries := nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver
@@ -254,18 +262,22 @@ func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 			len(deliveries))
 	}
 
+	kinds := make(map[string]bool, len(deliveries))
+
 	for i, d := range deliveries {
 		if err := d.Check(); err != nil {
 			return fmt.Sprintf("carries a delivery (%d) that is refused: %v", i, err)
 		}
 
 		// AS THE NODE JUDGES IT, so nothing is queued that the node would refuse unanswered:
-		// one token, for the workspace's own repository.
-		if i > 0 {
-			return "carries more than one repository token"
+		// one of each kind, and a token for the workspace's own repository.
+		if kinds[d.Kind] {
+			return fmt.Sprintf("carries more than one delivery of kind %s", d.Kind)
 		}
 
-		if !strings.EqualFold(d.Repository, body.Repository) {
+		kinds[d.Kind] = true
+
+		if d.Kind == nodeapi.DeliveryRepositoryToken && !strings.EqualFold(d.Repository, body.Repository) {
 			return fmt.Sprintf("carries a token for %s to a workspace of %s", d.Repository, body.Repository)
 		}
 	}

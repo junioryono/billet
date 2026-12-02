@@ -263,10 +263,15 @@ func (p *Provider) launchWorkspaceOnce(
 		}
 	}
 
+	var secrets provider.SecretsOutcome
+
 	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume, spec.Workspace.WorkspaceID,
-		spec.Workspace.Deliveries); err != nil {
+		spec.Workspace.Deliveries, &secrets); err != nil {
 		// ANOTHER WORKSPACE'S VMM IS NOT THIS LAUNCH'S TO END: it is refused and left as it is.
-		if errors.Is(err, errNotThisWorkspace) {
+		// NOR IS A FORK WHOSE SECRETS WERE NOT ANSWERED (#1008): released, proved and held at
+		// its checkout, it is asked again, never ended and answered as one that started
+		// nothing, which would end the workspace's create over a receiver's hiccup.
+		if errors.Is(err, errNotThisWorkspace) || errors.Is(err, errSecretsUnanswered) {
 			return nil, err
 		}
 
@@ -286,6 +291,8 @@ func (p *Provider) launchWorkspaceOnce(
 		return nil, fmt.Errorf("firecracker: %s was ended, because its checkout could not be attached: %w",
 			spec.Name, err)
 	}
+
+	inst.Secrets = secrets
 
 	return inst, nil
 }
@@ -443,7 +450,7 @@ func (p *Provider) vmmNeverStartedOrExited(j jail) bool {
 // AN ATTACHED CHECKOUT IS FINISHED WITHOUT THE STORE: a re-asked launch of a fork whose
 // recorded attachment the slot still holds only delivers and tells the guest again.
 func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID string,
-	deliveries provider.WorkspaceDeliveries,
+	deliveries provider.WorkspaceDeliveries, secrets *provider.SecretsOutcome,
 ) error {
 	volumes, err := p.workspaceVolumes()
 	if err != nil {
@@ -492,6 +499,21 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 	// it running held, and the launch asked again finds it so (#1070).
 	if err := p.openWorkspaceNetwork(ctx, name); err != nil {
 		return err
+	}
+
+	// THE SECRETS, BEFORE THE GUEST IS TOLD ITS CHECKOUT, ON EVERY PATH (#1008): the fork
+	// was checked proved unique and released above, under this hold of the lease's lock,
+	// and its agent places its files' links and starts the terminal only once the checkout
+	// is mounted, so every value is in place before anything of the owner's could read it.
+	// A push not answered leaves the fork running, held at its checkout, and the launch is
+	// asked again and pushes again (errSecretsUnanswered).
+	if deliveries.Secrets != nil {
+		out, err := p.pushSecretsLocked(ctx, j, res, workspaceID, *deliveries.Secrets)
+		if err != nil {
+			return err
+		}
+
+		*secrets = out
 	}
 
 	device := res.CheckoutDevice

@@ -1,0 +1,78 @@
+package provider
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/guestsecrets"
+	"github.com/junioryono/billet/internal/workspacesecret"
+)
+
+func deliveries() WorkspaceDeliveries {
+	return WorkspaceDeliveries{
+		RepositoryToken: &agentauth.RepositoryToken{Repository: "acme/web", Token: "ghs_TOKEN-DO-NOT-LEAK",
+			Expiration: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
+		Secrets: &guestsecrets.Set{Epoch: 1, Sequence: 1, Entries: []workspacesecret.Delivered{{
+			Target: workspacesecret.TargetEnv, Name: "API_KEY",
+			Value: workspacesecret.NewValue([]byte("VALUE-DO-NOT-LEAK")),
+		}}},
+	}
+}
+
+// SECRETS ARE NEVER NAMED IN THE GUEST'S METADATA (#1008): an agent compares the kinds
+// byte for byte and stops on one it does not know, and a set reaches the receiver over
+// vsock, so the document an older agent reads is the one it always read.
+func TestSecretsAreNeverNamedInTheGuestsMetadata(t *testing.T) {
+	t.Parallel()
+
+	d := deliveries()
+	if got := d.KindsDocument(); got != `[{"kind":"repository-token"}]` {
+		t.Errorf("the kinds document is %s, want the token's alone", got)
+	}
+
+	d.RepositoryToken = nil
+	if got := d.KindsDocument(); got != "[]" {
+		t.Errorf("a set alone names %s, want nothing", got)
+	}
+}
+
+// A RESTORE IS HANDED NO SECRET: it runs before the fork is proved unique, so the set
+// is withheld whole, as the token is.
+func TestARestoreIsHandedNoSecret(t *testing.T) {
+	t.Parallel()
+
+	withheld := deliveries().Withheld()
+	if withheld.Secrets != nil {
+		t.Error("a restore's deliveries carry the set")
+	}
+
+	if withheld.RepositoryToken == nil || withheld.RepositoryToken.Token != "" {
+		t.Error("a restore's deliveries do not withhold the token as before")
+	}
+}
+
+// THE DELIVERIES RENDER BY THEIR KINDS AND COUNT, never a value.
+func TestDeliveriesRenderNoValue(t *testing.T) {
+	t.Parallel()
+
+	d := deliveries()
+
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, out := range []string{fmt.Sprintf("%v %+v %#v %s", d, d, d, d), string(raw)} {
+		if strings.Contains(out, "VALUE-DO-NOT-LEAK") || strings.Contains(out, "ghs_TOKEN") {
+			t.Errorf("the deliveries rendered a value: %s", out)
+		}
+
+		if !strings.Contains(out, "secrets:1") {
+			t.Errorf("the deliveries do not say they carry a set: %s", out)
+		}
+	}
+}

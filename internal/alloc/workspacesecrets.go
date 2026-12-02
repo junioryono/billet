@@ -92,6 +92,9 @@ const (
 	// end, read whole or stale.
 	SecretEventSource SecretEventKind = "source"
 	SecretEventSync   SecretEventKind = "sync"
+	// SecretEventDeliver is a set a workspace's guest was handed and its node answered
+	// for (#1008): its workspace, its compute and the names it held, never a value.
+	SecretEventDeliver SecretEventKind = "deliver"
 )
 
 // SecretRepository is one repository an access list names, by GitHub's id, with the
@@ -483,7 +486,7 @@ func (a *Allocator) PutSecretValue(ctx context.Context, v SealedValue, by string
 // their sizes, counted after precedence; maxUnionCandidates the rows weighed for them,
 // at most an owner's, a repository's and an organisation's for each name.
 const (
-	maxUnionDeclarations = 1024
+	maxUnionDeclarations = workspacesecret.MaxEntries
 	maxUnionCandidates   = 3 * maxUnionDeclarations
 )
 
@@ -667,6 +670,43 @@ func (a *Allocator) setSecretRepositories(ctx context.Context, id string, policy
 	}
 
 	return after, reached, nil
+}
+
+// maxDeliveredDetail bounds the names a delivery's audit event lists.
+const maxDeliveredDetail = 4096
+
+// RecordSecretsDelivered records a set a workspace's guest was handed, once its node
+// answered for it: the set's identity and the names it held, never a value, the names
+// cut at a bound and counted past it. An empty set is the guest's secrets removed.
+func (a *Allocator) RecordSecretsDelivered(ctx context.Context, workspaceID, computeID string, epoch, sequence int64,
+	names []string,
+) error {
+	detail := fmt.Sprintf("set %d.%d, %d secrets", epoch, sequence, len(names))
+
+	if len(names) > 0 {
+		listed := ""
+
+		for i, name := range names {
+			if len(listed)+len(name)+2 > maxDeliveredDetail {
+				listed += fmt.Sprintf(" and %d more", len(names)-i)
+
+				break
+			}
+
+			if listed != "" {
+				listed += ", "
+			}
+
+			listed += name
+		}
+
+		detail += ": " + listed
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		return a.recordSecretEventTx(ctx, state.WriteQueries(tx), secretEvent{Kind: SecretEventDeliver,
+			Workspace: workspaceID, Compute: computeID, Actor: "controller", Detail: detail})
+	})
 }
 
 // RecordSecretRefusal records a declaration, a value or an access change refused
@@ -954,6 +994,11 @@ type WorkspaceSecrets struct {
 // between choosing the values and reading their ciphertexts: nothing was answered,
 // and asking again resolves what holds now.
 var ErrSecretsMoved = errors.New("alloc: the workspace's secrets changed while they were resolved; ask again")
+
+// ControllerEpoch is the controller generation this process claimed, 0 before it
+// claimed one: what a workspace's set of secrets is numbered under, so a set this
+// controller sends comes after every set an earlier one sent (#1008).
+func (a *Allocator) ControllerEpoch() int64 { return a.db.ClaimedEpoch() }
 
 // ResolveWorkspaceSecrets is the union a workspace receives: its owner's secrets on
 // its repository, its repository's, and its organisation's, a narrower scope winning

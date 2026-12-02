@@ -71,8 +71,11 @@ func (p *Provider) awaitHold(ctx context.Context, instance string) error {
 //
 // THE NODE'S TIME IS READ AS IT IS WRITTEN, so the fork sets its clock to within the
 // moment the line takes on vsock, rather than to a time its metadata was stamped with.
-func (p *Provider) proveUnique(ctx context.Context, instance string) (guesthold.Identity, error) {
-	var id guesthold.Identity
+func (p *Provider) proveUnique(ctx context.Context, instance string) (guesthold.Identity, int, error) {
+	var (
+		id       guesthold.Identity
+		revision int
+	)
 
 	err := p.askHold(ctx, instance, p.proveBound, proveExchange, func(stream io.Reader) error {
 		rw, ok := stream.(io.ReadWriter)
@@ -80,20 +83,20 @@ func (p *Provider) proveUnique(ctx context.Context, instance string) (guesthold.
 			return errors.New("the guest's stream cannot be written")
 		}
 
-		proved, err := guesthold.ProveUnique(rw, time.Now)
+		proved, n, err := guesthold.ProveUniqueRevision(rw, time.Now)
 		if err != nil {
 			return err
 		}
 
-		id = proved
+		id, revision = proved, n
 
 		return nil
 	})
 	if err != nil {
-		return guesthold.Identity{}, fmt.Errorf("firecracker: %w: %s: %w", errNeverUnique, instance, err)
+		return guesthold.Identity{}, 0, fmt.Errorf("firecracker: %w: %s: %w", errNeverUnique, instance, err)
 	}
 
-	return id, nil
+	return id, revision, nil
 }
 
 // releaseHold releases a restored fork from the hold its golden was captured at, once

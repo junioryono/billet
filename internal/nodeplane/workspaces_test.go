@@ -292,6 +292,12 @@ func aToken() nodeapi.WorkspaceDelivery {
 		Token: nodeapi.NewCredential("ghs_delivered"), ExpiresAt: time.Now().Add(time.Hour)}
 }
 
+func aSet() nodeapi.WorkspaceDelivery {
+	return nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryWorkspaceSecrets, Secrets: &nodeapi.SecretSet{Epoch: 1,
+		Sequence: 1, Entries: []nodeapi.SecretEntry{{Target: "env", Name: "API_KEY",
+			Value: nodeapi.NewSecretBytes([]byte("value-delivered"))}}}}
+}
+
 // A DELIVERY THE PLANE DOES NOT DEFINE, OR ONE A COMMAND DOES NOT CARRY, is refused
 // before anything is queued, answered not attempted: a kind nothing defines, a
 // repository token missing what it reads, a delivery on a command that is not a
@@ -327,6 +333,8 @@ func TestADeliveryIsRefusedBeforeAnythingIsQueued(t *testing.T) {
 		"a delivery to a destroy":         {nodeapi.CommandWorkspaceDestroy, []nodeapi.WorkspaceDelivery{aToken()}, "only a workspace's start", ""},
 		"a deliver that delivers nothing": {nodeapi.CommandWorkspaceDeliver, nil, "delivers nothing", ""},
 		"two tokens":                      {nodeapi.CommandWorkspaceDeliver, []nodeapi.WorkspaceDelivery{aToken(), aToken()}, "more than one", ""},
+		"two sets":                        {nodeapi.CommandWorkspaceDeliver, []nodeapi.WorkspaceDelivery{aSet(), aSet()}, "more than one", ""},
+		"a set to a golden build":         {nodeapi.CommandGoldenBuild, []nodeapi.WorkspaceDelivery{aSet()}, "only a workspace's start", ""},
 		"another repository's token":      {nodeapi.CommandWorkspaceLaunch, []nodeapi.WorkspaceDelivery{aToken()}, "to a workspace of acme/other", "acme/other"},
 	} {
 		if c.repository == "" {
@@ -342,9 +350,98 @@ func TestADeliveryIsRefusedBeforeAnythingIsQueued(t *testing.T) {
 				err, c.says)
 		}
 
-		if strings.Contains(res.Error, "ghs_delivered") {
-			t.Errorf("%s quoted the token: %s", name, res.Error)
+		if strings.Contains(res.Error, "ghs_delivered") || strings.Contains(res.Error, "value-delivered") {
+			t.Errorf("%s quoted a credential: %s", name, res.Error)
 		}
+	}
+}
+
+// A WORKSPACE'S SECRETS GO ONLY TO A PROCESS THAT TAKES THEM (VersionWorkspaceSecrets,
+// #1008), and a token alone still goes to one a version behind, so a running workspace
+// there keeps its token through a server-first upgrade.
+func TestASetGoesOnlyToAProcessThatTakesIt(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	register := func(version int, incarnation string) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = version, nodeapi.MinVersion, incarnation
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register at %d: %v", version, err)
+		}
+	}
+
+	send := func(deliveries ...nodeapi.WorkspaceDelivery) chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceDeliver,
+				nodeapi.WorkspaceCommand{Compute: "c1", Repository: "acme/web", Deliveries: deliveries},
+				WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	register(nodeapi.VersionWorkspaceSecrets-1, "older")
+
+	// A TOKEN ALONE, to the process a version behind.
+	answered := send(aToken())
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "older")
+	if err != nil || !took || cmd.Kind != nodeapi.CommandWorkspaceDeliver {
+		t.Fatalf("a token alone was not handed to a process a version behind: %+v, %t, %v", cmd, took, err)
+	}
+
+	if err := p.Result("n1", "older", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the token's deliver answered %+v", res)
+	}
+
+	// A SET, never to it.
+	answered = send(aToken(), aSet())
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
+		t.Fatalf("a process below the secrets' wire was handed %s, %t, %v", cmd.Kind, took, err)
+	}
+
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") {
+		t.Fatalf("the set an older process was not handed answered %+v, want not delivered", res)
+	}
+
+	register(nodeapi.VersionWorkspaceSecrets, "current")
+	answered = send(aSet())
+
+	cmd, took, err = p.Poll(t.Context(), "n1", "current")
+	if err != nil || !took || cmd.Workspace == nil || len(cmd.Workspace.Deliveries) != 1 ||
+		cmd.Workspace.Deliveries[0].Secrets == nil ||
+		string(*cmd.Workspace.Deliveries[0].Secrets.Entries[0].Value) != "value-delivered" {
+		t.Fatalf("a process at the secrets' wire polled %+v, %t, %v, want the set whole", cmd, took, err)
+	}
+
+	if err := p.Result("n1", "current", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the delivered set answered %+v", res)
 	}
 }
 

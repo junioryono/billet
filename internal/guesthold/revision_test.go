@@ -1,0 +1,50 @@
+package guesthold
+
+import (
+	"io"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// A PROOF ANSWERS THE REVISION OF THE BARRIER IT RAN (#1008), which says what else the
+// guest's billet does: an older guest's revision 1 is accepted and runs no receiver of
+// secrets, and this billet's runs one.
+func TestAProofAnswersItsBarriersRevision(t *testing.T) {
+	t.Parallel()
+
+	if BarrierRevision < SecretsRevision {
+		t.Fatalf("this billet's barrier is revision %d, below the receiver's %d, which it starts", BarrierRevision,
+			SecretsRevision)
+	}
+
+	for revision, receives := range map[int]bool{MinBarrierRevision: false, SecretsRevision: true,
+		SecretsRevision + 1: true} {
+		asked := time.Now()
+		said := "held\nunique " + anIdentity.String() + " barrier " + strconv.Itoa(revision) + "\nclock " +
+			strconv.FormatInt(asked.Add(100*time.Millisecond).UnixNano(), 10) + "\n"
+
+		times := []time.Time{asked, asked, asked.Add(200 * time.Millisecond)}
+		now := func() time.Time {
+			at := times[0]
+			times = times[1:]
+
+			return at
+		}
+
+		id, got, err := ProveUniqueRevision(struct {
+			io.Reader
+			io.Writer
+		}{strings.NewReader(said), io.Discard}, now)
+		if err != nil || id != anIdentity || got != revision {
+			t.Errorf("a proof of revision %d = %v, %d, %v", revision, id, got, err)
+
+			continue
+		}
+
+		if ReceivesSecrets(got) != receives {
+			t.Errorf("a guest of revision %d receives secrets: %t, want %t", revision, ReceivesSecrets(got), receives)
+		}
+	}
+}

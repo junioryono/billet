@@ -887,7 +887,7 @@ func TestAForksProofIsRecordedBeforeItsRelease(t *testing.T) {
 
 	want := provedIdentity(theInstance)
 	if atRelease == nil || *atRelease != (uniqueRecord{MachineID: want.MachineID, HostKeys: want.HostKeys,
-		Hostname: want.Hostname, Docker: want.Docker}) {
+		Hostname: want.Hostname, Docker: want.Docker, Barrier: guesthold.BarrierRevision}) {
 		t.Errorf("at its release the fork's record held %+v, want the identity it proved %+v", atRelease, want)
 	}
 

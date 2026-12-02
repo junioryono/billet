@@ -336,7 +336,7 @@ func (p *Provider) restoreInto(
 	// identity and random state, and one never proved unique is never released, so it
 	// runs nothing, and the unwind ends it. Recorded before the release, so a fork found
 	// released and running is one this node proved.
-	id, err := p.proveUnique(ctx, spec.Name)
+	id, revision, err := p.proveUnique(ctx, spec.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +355,7 @@ func (p *Provider) restoreInto(
 	}
 
 	recorded.Unique = &uniqueRecord{MachineID: id.MachineID, HostKeys: id.HostKeys, Hostname: id.Hostname,
-		Docker: id.Docker}
+		Docker: id.Docker, Barrier: revision}
 
 	if err := p.writeResources(j, recorded); err != nil {
 		return nil, err

@@ -97,6 +97,9 @@ var wireTypes = map[string]any{
 	"GoldenDisk":                    GoldenDisk{},
 	"WorkspaceNetwork":              WorkspaceNetwork{},
 	"WorkspaceDelivery":             WorkspaceDelivery{},
+	"SecretSet":                     SecretSet{},
+	"SecretEntry":                   SecretEntry{},
+	"SecretSetIdentity":             SecretSetIdentity{},
 	"PreviewURL":                    PreviewURL{},
 	"OpenWorkspaceCompute":          OpenWorkspaceCompute{},
 	"OpenWorkspaceComputesResponse": OpenWorkspaceComputesResponse{},
@@ -1191,6 +1194,7 @@ var notWire = map[string]string{
 	"StreamKind":          "a string the StreamOpen struct carries",
 	"ChannelClass":        "a path segment of the channel route, never a body",
 	"Credential":          "a string WorkspaceDelivery carries by pointer, pinned in its bytes",
+	"SecretBytes":         "the bytes SecretEntry carries by pointer, pinned in its bytes",
 	"WorkspaceDeliveries": "the list WorkspaceCommand carries, pinned in its bytes",
 }
 
@@ -1283,7 +1287,8 @@ func TestEveryTopLevelBodyHasADirection(t *testing.T) {
 	nested := []string{"Range", "TierSpec", "UpgradeSpec", "CacheAuthority", "Job", "LogLine", "LogLineRange",
 		"LogReadResult", "LogReadSpec", "AttachSpec", "WorkspaceCommand", "WorkspaceResult", "WorkspaceCapability",
 		"SnapshotEvidence", "GenerationEvidence", "GoldenDisk", "OpenWorkspaceCompute", "SSHAttachSpec", "MemoryGuard",
-		"WorkspaceNetwork", "WorkspaceDelivery", "PreviewURL", "BrowserStart", "BrowserStarted"}
+		"WorkspaceNetwork", "WorkspaceDelivery", "PreviewURL", "BrowserStart", "BrowserStarted", "SecretSet",
+		"SecretEntry", "SecretSetIdentity"}
 
 	for _, name := range nested {
 		if directionOf(name) != insideOther {

@@ -986,8 +986,9 @@ linters:
 
         # THE NODE WIRE'S VOCABULARY IMPORTS NO LEDGER AND NO ROLE. Both roles
         # import internal/nodeapi, so whatever it imports, a node imports: it names
-        # a lease through internal/lease and a tier through internal/config, and
-        # nothing else of billet's. Measured at zero violations when it went in
+        # a lease through internal/lease, a tier through internal/config and a
+        # secret's rules through internal/workspacesecret, and nothing else of
+        # billet's. Measured at zero violations when it went in
         # (#356 Phase 2); its tests may still compare its constants with alloc's.
         nodeapi:
           list-mode: strict
@@ -998,6 +999,9 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/config$
             - github.com/junioryono/billet/internal/lease$
+            # A workspace's secrets are judged on the wire by the rules a declaration
+            # and the guest judge them by (#1008): a leaf of the standard library.
+            - github.com/junioryono/billet/internal/workspacesecret$
 
         # GENERATED QUERIES ARE REACHED BY THE THREE PACKAGES THAT OPEN A
         # TRANSACTION, AND BY NOBODY ELSE. sqlc emits a *Queries carrying every
@@ -1297,6 +1301,20 @@ linters:
           allow:
             - $gostd
             - golang.org/x/sys/unix$
+
+        # A WORKSPACE'S SECRETS ARE SPOKEN BY THE GUEST'S RECEIVER AND BY THE NODE'S
+        # PROVIDER (#1008), so the exchange carries nothing of either: the standard
+        # library, x/sys/unix for the guest's vsock and its store, and the rules a set is
+        # held to.
+        guestsecrets:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/guestsecrets/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix$
+            - github.com/junioryono/billet/internal/workspacesecret$
 
         # THE BARRIER A FORK PASSES BEFORE IT IS RELEASED RUNS INSIDE THE GUEST (#938), beside
         # its hold, and answers in the hold's words: the standard library, x/sys/unix for the

@@ -2055,6 +2055,11 @@ func execute(
 			// with nothing to deliver goes on as an older plane sends it.
 			res.Error = fmt.Sprintf("command %q delivers to a workspace, which needs protocol %d, and this "+
 				"registration negotiated %d", cmd.Kind, nodeapi.VersionRepositoryToken, negotiated)
+		case cmd.Workspace.Deliveries.Has(nodeapi.DeliveryWorkspaceSecrets) &&
+			negotiated < nodeapi.VersionWorkspaceSecrets:
+			// SECRETS ONLY ON THE WIRE THAT CARRIES THEM (#1008), for the same reason.
+			res.Error = fmt.Sprintf("command %q delivers secrets to a workspace, which needs protocol %d, and "+
+				"this registration negotiated %d", cmd.Kind, nodeapi.VersionWorkspaceSecrets, negotiated)
 		case cmd.Kind == nodeapi.CommandBrowserLaunch && negotiated < nodeapi.VersionBrowserSessions:
 			// A BROWSER SESSION ONLY ON THE WIRE THAT CARRIES IT (#1022): a plane below it
 			// never sends one, and its answer would carry what that plane cannot read.

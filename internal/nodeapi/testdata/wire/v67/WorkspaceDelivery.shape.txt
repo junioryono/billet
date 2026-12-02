@@ -1,0 +1,17 @@
+WorkspaceDelivery.kind string
+WorkspaceDelivery.repository tag omitempty
+WorkspaceDelivery.repository string
+WorkspaceDelivery.token tag omitempty
+WorkspaceDelivery.token pointer
+WorkspaceDelivery.token string
+WorkspaceDelivery.expires_at tag omitzero
+WorkspaceDelivery.expires_at time
+WorkspaceDelivery.secrets tag omitempty
+WorkspaceDelivery.secrets pointer
+WorkspaceDelivery.secrets.epoch int64
+WorkspaceDelivery.secrets.sequence int64
+WorkspaceDelivery.secrets.entries slice
+WorkspaceDelivery.secrets.entries[].target string
+WorkspaceDelivery.secrets.entries[].name string
+WorkspaceDelivery.secrets.entries[].value pointer
+WorkspaceDelivery.secrets.entries[].value bytes

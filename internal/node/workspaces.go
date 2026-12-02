@@ -10,6 +10,7 @@ import (
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/egress"
+	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/workspace"
@@ -147,7 +148,7 @@ func (r *Runner) WorkspaceCommand(
 	case nodeapi.CommandBrowserLaunch:
 		err = r.browserLaunch(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceDeliver:
-		err = r.workspaceDeliver(ctx, cmd, deliveries)
+		err = r.workspaceDeliver(ctx, cmd, deliveries, res.Workspace)
 	default:
 		err = fmt.Errorf("unknown workspace command %q", kind)
 	}
@@ -581,12 +582,16 @@ func (r *Runner) workspaceLaunch(
 		return err
 	}
 
-	if _, err := host.LaunchWorkspace(ctx, spec, cmd.Snapshot,
-		providerSnapshotEvidence(*cmd.Golden)); err != nil {
+	launched, err := host.LaunchWorkspace(ctx, spec, cmd.Snapshot, providerSnapshotEvidence(*cmd.Golden))
+	if err != nil {
 		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
 		return fmt.Errorf("start workspace %s: %w", cmd.Workspace, err)
+	}
+
+	if launched != nil {
+		secretsResult(launched.Secrets, out)
 	}
 
 	if kind != nodeapi.CommandWorkspaceFork {
@@ -634,19 +639,15 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 	}
 
 	// A RESUME ASKED AGAIN AND FOUND RUNNING IS ANSWERED ONLY ONCE ITS GUEST HOLDS WHAT IT
-	// CARRIES (#1001): the token is handed over as a renewal is, or the resume says it could
-	// not tell, rather than acknowledge a token the guest never got.
+	// CARRIES (#1001, #1008): the token and the secrets are handed over as a deliver hands
+	// them, or the resume says it could not tell, rather than acknowledge what the guest
+	// never got.
 	if started {
-		if deliveries.RepositoryToken == nil {
+		if deliveries.RepositoryToken == nil && deliveries.Secrets == nil {
 			return nil
 		}
 
-		holder, err := capability[provider.RepositoryTokenHolder](r.provider, "renew a workspace's repository token")
-		if err != nil {
-			return err
-		}
-
-		return holder.UpdateRepositoryToken(ctx, name, cmd.Workspace, *deliveries.RepositoryToken)
+		return r.handOver(ctx, name, cmd.Workspace, deliveries, out)
 	}
 
 	if err := host.WorkspaceReady(ctx); err != nil {
@@ -861,6 +862,21 @@ func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provi
 			return provider.WorkspaceDeliveries{}, fmt.Errorf("a delivery to the workspace is refused: %w", err)
 		}
 
+		if d.Kind == nodeapi.DeliveryWorkspaceSecrets {
+			if out.Secrets != nil {
+				return provider.WorkspaceDeliveries{}, errors.New("the command delivers two sets of secrets")
+			}
+
+			set, err := d.Secrets.Delivered()
+			if err != nil {
+				return provider.WorkspaceDeliveries{}, fmt.Errorf("a delivery to the workspace is refused: %w", err)
+			}
+
+			out.Secrets = &guestsecrets.Set{Epoch: d.Secrets.Epoch, Sequence: d.Secrets.Sequence, Entries: set}
+
+			continue
+		}
+
 		// Check admits only the kinds defined, so this is the repository token.
 		if out.RepositoryToken != nil {
 			return provider.WorkspaceDeliveries{}, errors.New("the command delivers two repository tokens")
@@ -885,11 +901,11 @@ func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provi
 	return out, nil
 }
 
-// workspaceDeliver hands a running workspace's guest its renewed repository token, and
-// nothing else of it (#1001). The backend refuses an instance that is not a workspace
-// proved unique and released.
+// workspaceDeliver hands a running workspace's guest its renewed repository token
+// (#1001) and its secrets (#1008), either or both, the token first. The backend refuses
+// an instance that is not a workspace proved unique and released.
 func (r *Runner) workspaceDeliver(ctx context.Context, cmd nodeapi.WorkspaceCommand,
-	deliveries provider.WorkspaceDeliveries,
+	deliveries provider.WorkspaceDeliveries, out *nodeapi.WorkspaceResult,
 ) error {
 	name, err := instanceOf(cmd.Compute)
 	if err != nil {
@@ -902,16 +918,52 @@ func (r *Runner) workspaceDeliver(ctx context.Context, cmd nodeapi.WorkspaceComm
 		return fmt.Errorf("the deliver's workspace: %w", err)
 	}
 
-	holder, err := capability[provider.RepositoryTokenHolder](r.provider, "renew a workspace's repository token")
-	if err != nil {
-		return err
+	if deliveries.RepositoryToken == nil && deliveries.Secrets == nil {
+		return errors.New("the deliver names neither a repository token nor secrets")
 	}
 
-	if deliveries.RepositoryToken == nil {
-		return errors.New("the deliver names no repository token, the one kind a running workspace is delivered")
+	return r.handOver(ctx, name, cmd.Workspace, deliveries, out)
+}
+
+// handOver hands a running workspace's guest what deliveries carry, the token first.
+func (r *Runner) handOver(ctx context.Context, name, workspaceID string, deliveries provider.WorkspaceDeliveries,
+	out *nodeapi.WorkspaceResult,
+) error {
+	if deliveries.RepositoryToken != nil {
+		holder, err := capability[provider.RepositoryTokenHolder](r.provider, "renew a workspace's repository token")
+		if err != nil {
+			return err
+		}
+
+		if err := holder.UpdateRepositoryToken(ctx, name, workspaceID, *deliveries.RepositoryToken); err != nil {
+			return err
+		}
 	}
 
-	return holder.UpdateRepositoryToken(ctx, name, cmd.Workspace, *deliveries.RepositoryToken)
+	if deliveries.Secrets != nil {
+		holder, err := capability[provider.WorkspaceSecretsHolder](r.provider, "deliver a workspace's secrets")
+		if err != nil {
+			return err
+		}
+
+		secrets, err := holder.DeliverWorkspaceSecrets(ctx, name, workspaceID, *deliveries.Secrets)
+		if err != nil {
+			return err
+		}
+
+		secretsResult(secrets, out)
+	}
+
+	return nil
+}
+
+// secretsResult answers what became of a set of secrets beyond its being answered.
+func secretsResult(secrets provider.SecretsOutcome, out *nodeapi.WorkspaceResult) {
+	out.SecretsNotReceived = secrets.NotReceived
+
+	if secrets.Held != nil {
+		out.SecretsHeld = &nodeapi.SecretSetIdentity{Epoch: secrets.Held.Epoch, Sequence: secrets.Held.Sequence}
+	}
 }
 
 // onStore refuses unless this node's provider says it is on store: a checkout in one
