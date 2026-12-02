@@ -224,7 +224,6 @@ func (s *Server) routePreview(w http.ResponseWriter, r *http.Request) bool {
 	}
 
 	noStore(w)
-	s.countBreaches(r.Header)
 
 	// EVERY REFUSAL HERE SPENDS THE CODES A REDEMPTION CARRIED, as any attempt does: a
 	// document is about to commit at its URL.
@@ -244,6 +243,10 @@ func (s *Server) routePreview(w http.ResponseWriter, r *http.Request) bool {
 	if r.TLS != nil && sni != host {
 		return refuse("this connection was not made for this host", http.StatusMisdirectedRequest)
 	}
+
+	// A REQUEST ADDRESSED TO A PREVIEW HOST is counted as it arrives, whatever then
+	// answers it; one for the control plane on a connection made for a preview is not.
+	s.countBreaches(r.Header)
 
 	port, workspace, ok := s.opts.Previews.Parse(host)
 	if !ok {
@@ -1174,9 +1177,9 @@ func (s *Server) warnBreaches(h http.Header, b *previewBinding) {
 	if len(reasons) == 0 || !b.breachWarned.CompareAndSwap(false, true) {
 		return
 	}
-	s.opts.Log.Warn("a preview request carried what a front end adds; it was taken out before the guest "+
-		"was sent the request, and the preview contract is not kept: no identity front end may cover the "+
-		"preview domain (ADR-045)", "workspace", b.target.Workspace,
+	s.opts.Log.Warn("a request to a preview carried what a front end adds; none of it reaches the guest, "+
+		"but the preview contract is not kept: no identity front end may cover the preview domain (ADR-045)",
+		"workspace", b.target.Workspace,
 		"fields", strings.Join(slices.Sorted(maps.Keys(names)), ", "))
 }
 

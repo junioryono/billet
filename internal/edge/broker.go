@@ -141,6 +141,10 @@ func (s *Server) brokerStart(w http.ResponseWriter, r *http.Request, ps *preview
 		return
 	}
 
+	// WHAT ARRIVED IS SAID OF THE BINDING, as a proxied request's is: a front end that
+	// adds its assertion on this path alone is still a breach.
+	s.warnBreaches(r.Header, b)
+
 	ticket, err := webauth.NewSecret()
 	if err != nil {
 		http.Error(w, "a sign-in could not be started just now", http.StatusServiceUnavailable)

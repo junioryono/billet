@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -132,6 +133,7 @@ func TestTheBreachCountIsReadFromTheEndpoint(t *testing.T) {
 		`billet_edge_preview_stripped_total{reason="assertion"} 2` + "\n" +
 		`billet_edge_preview_stripped_total{reason="cloudflare_access"} 0` + "\n" +
 		`billet_edge_preview_stripped_total{reason="issuer_token"} 5` + "\n" +
+		`billet_edge_preview_stripped_total{reason="other"} 0` + "\n" +
 		`billet_edge_preview_stripped_totally{reason="x"} 100` + "\n" +
 		`billet_scrape_up{source="ledger"} 1` + "\n"
 
@@ -142,12 +144,28 @@ func TestTheBreachCountIsReadFromTheEndpoint(t *testing.T) {
 	}{
 		"every reason summed": {handler: func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, exposition) //nolint:errcheck // the test reads what came back
-		}, want: map[string]float64{"assertion": 2, "cloudflare_access": 0, "issuer_token": 5}},
+		}, want: map[string]float64{"assertion": 2, "cloudflare_access": 0, "issuer_token": 5, "other": 0}},
+		// A SAMPLE THIS CHECK DOES NOT READ EXACTLY IS NO ANSWER: a label that only ends
+		// in reason, or a value followed by something that is not a timestamp.
+		"a label that only ends in reason": {handler: func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, strings.Replace(exposition, `{reason="issuer_token"}`, //nolint:errcheck // as above
+				`{previous_reason="issuer_token"}`, 1))
+		}, err: "sample this check does not read"},
+		"a value with something after it": {handler: func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, strings.Replace(exposition, `{reason="issuer_token"} 5`, //nolint:errcheck // as above
+				`{reason="issuer_token"} 0 junk 5`, 1))
+		}, err: "sample this check does not read"},
+		"other missing": {handler: func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, strings.Replace(exposition, `billet_edge_preview_stripped_total{reason="other"} 0`+"\n", //nolint:errcheck // as above
+				"", 1))
+		}, err: `reports no billet_edge_preview_stripped_total{reason="other"}`},
 		"a sample that is not a number": {handler: func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, exposition+`billet_edge_preview_stripped_total{reason="x"} NaN`+"\n") //nolint:errcheck // as above
+			_, _ = io.WriteString(w, strings.Replace(exposition, `{reason="issuer_token"} 5`, //nolint:errcheck // as above
+				`{reason="issuer_token"} NaN`, 1))
 		}, err: "not a count"},
 		"a negative sample": {handler: func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, exposition+`billet_edge_preview_stripped_total{reason="x"} -9`+"\n") //nolint:errcheck // as above
+			_, _ = io.WriteString(w, strings.Replace(exposition, `{reason="issuer_token"} 5`, //nolint:errcheck // as above
+				`{reason="issuer_token"} -9`, 1))
 		}, err: "not a count"},
 		// AN ANSWER PAST THE BOUND is could-not-tell, never what fitted: a positive sample
 		// beyond it would otherwise read as none.
@@ -178,7 +196,7 @@ func TestTheBreachCountIsReadFromTheEndpoint(t *testing.T) {
 		}, err: `reason="assertion"} twice`},
 		"a sample of no reason": {handler: func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, exposition+"billet_edge_preview_stripped_total 3\n") //nolint:errcheck // as above
-		}, err: "of no reason the edge counts by"},
+		}, err: "sample this check does not read"},
 		"a refusal": {handler: func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}, err: "answered 503"},
@@ -193,7 +211,8 @@ func TestTheBreachCountIsReadFromTheEndpoint(t *testing.T) {
 			switch {
 			case tc.err == "" && (err != nil || !maps.Equal(got, tc.want)):
 				t.Errorf("read %v, %v; want %v", got, err, tc.want)
-			case tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)):
+			case tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err) ||
+				strings.Contains(err.Error(), "planted-secret-value")):
 				t.Errorf("read %v, %v; want an error saying %q", got, err, tc.err)
 			}
 		})
@@ -201,7 +220,7 @@ func TestTheBreachCountIsReadFromTheEndpoint(t *testing.T) {
 }
 
 // BILLET CHECK STATES THE CONTRACT, reading the real endpoint: runCheck itself calls
-// reportPreviewContract with scrapeStripped.
+// reportPreviewContract with scrapeStripped, skipping it only when the probes are.
 func TestCheckStatesThePreviewContract(t *testing.T) {
 	t.Parallel()
 
@@ -222,8 +241,9 @@ func TestCheckStatesThePreviewContract(t *testing.T) {
 				return true
 			}
 			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "reportPreviewContract" && len(call.Args) == 5 {
+				skip, sok := call.Args[3].(*ast.Ident)
 				scrape, ok := call.Args[4].(*ast.Ident)
-				called = called || (ok && scrape.Name == "scrapeStripped")
+				called = called || (ok && sok && scrape.Name == "scrapeStripped" && skip.Name == "skipNetworkProbes")
 			}
 
 			return true
@@ -255,6 +275,11 @@ func TestTheEndpointIsReadAtAnAddressAndNeverQuoted(t *testing.T) {
 		!strings.Contains(err.Error(), "names a host rather than an address") {
 		t.Errorf("a name was read as %v; want could-not-tell", err)
 	}
+	// AN ADDRESS OF ANOTHER HOST is could-not-tell before anything is dialled.
+	if _, err := scrapeStripped(t.Context(), "192.0.2.1:9464"); err == nil ||
+		!strings.Contains(err.Error(), "is not an address of this host") {
+		t.Errorf("another host's address was read as %v; want could-not-tell", err)
+	}
 
 	var lc net.ListenConfig
 	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -276,5 +301,30 @@ func TestTheEndpointIsReadAtAnAddressAndNeverQuoted(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "planted-secret-value") ||
 		!strings.Contains(err.Error(), "did not answer as a metrics endpoint does") {
 		t.Errorf("a malformed answer was read as %v; want the check's own words and nothing the answer wrote", err)
+	}
+
+	// A BODY THAT FAILS AS IT IS READ, by a trailer line that does not parse, which Go's
+	// reader quotes, is said in the check's own words too.
+	trailer, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = trailer.Close() })
+	go func() {
+		conn, err := trailer.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.ReadAll(io.LimitReader(conn, 1)) //nolint:errcheck // the request is not read
+		body := "billet_scrape_up 1\n"
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n"+
+			"planted-secret-value\r\n\r\n", len(body), body)
+	}()
+
+	_, err = scrapeStripped(t.Context(), trailer.Addr().String())
+	if err == nil || strings.Contains(err.Error(), "planted-secret-value") ||
+		!strings.Contains(err.Error(), "could not be read whole") {
+		t.Errorf("a body that failed as it was read was read as %v; want the check's own words", err)
 	}
 }

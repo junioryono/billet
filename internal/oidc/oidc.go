@@ -201,14 +201,18 @@ func IssuerOf(raw string) (string, bool) {
 		return "", false
 	}
 
-	var claims struct {
-		Issuer string `json:"iss"`
+	// THE iss MEMBER BY ITS EXACT NAME, as the verifier reads it: a struct would take a
+	// later ISS for it, which names nothing the verifier would.
+	var claims map[string]json.RawMessage
+	if json.Unmarshal(payload, &claims) != nil {
+		return "", false
 	}
-	if json.Unmarshal(payload, &claims) != nil || claims.Issuer == "" {
+	var issuer string
+	if member, ok := claims["iss"]; !ok || json.Unmarshal(member, &issuer) != nil || issuer == "" {
 		return "", false
 	}
 
-	return claims.Issuer, true
+	return issuer, true
 }
 
 // Verify checks a token this issuer signed, at now: its signature under one of

@@ -885,3 +885,26 @@ func TestAnIssuersAudienceIsTheOneVerifyHolds(t *testing.T) {
 		}
 	}
 }
+
+// A TOKEN'S ISSUER IS ITS iss MEMBER BY THAT EXACT NAME, as the verifier reads it, in
+// either order beside an ISS: a struct would take the later of the two.
+func TestATokensIssuerIsItsExactIssMember(t *testing.T) {
+	t.Parallel()
+
+	unsigned := func(payload string) string {
+		enc := base64.RawURLEncoding
+
+		return enc.EncodeToString([]byte(`{"alg":"RS256"}`)) + "." + enc.EncodeToString([]byte(payload)) + ".sig"
+	}
+	for payload, want := range map[string]string{
+		`{"iss":"https://a.example","ISS":"https://b.example"}`: "https://a.example",
+		`{"ISS":"https://b.example","iss":"https://a.example"}`: "https://a.example",
+		`{"ISS":"https://b.example"}`:                           "",
+		`{"iss":7}`:                                             "",
+	} {
+		got, ok := IssuerOf(unsigned(payload))
+		if got != want || ok != (want != "") {
+			t.Errorf("IssuerOf(%s) = %q, %t; want %q", payload, got, ok, want)
+		}
+	}
+}

@@ -90,8 +90,15 @@ func (c *Controller) ServeEdge(ctx context.Context, wire *ServingWire) (*Serving
 		plane = wire.Plane()
 	}
 
+	// NO COUNTER WITHOUT AN ENDPOINT: the edge reads nothing to count with no one to
+	// count to. The warning is the edge's either way.
+	var observer edge.PreviewObserver
+	if cp.cfg.Server.Metrics != nil {
+		observer = cp.previewObserver
+	}
+
 	served, err := serveEdge(ctx, cp.cfg, cp.allocator, plane, cp.steering, os.Getenv, slog.Default(),
-		c.loops.Background, cp.previewObserver)
+		c.loops.Background, observer)
 	if err != nil {
 		slog.Error("the edge is not served: sign-in and the API are unavailable until it is fixed and the "+
 			"control plane restarted", "error", err)

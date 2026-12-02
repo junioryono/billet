@@ -125,6 +125,10 @@ func scrapeStripped(ctx context.Context, listen string) (map[string]float64, err
 		host = "127.0.0.1"
 	case ip.IsUnspecified():
 		host = "::1"
+	case !ip.IsLoopback() && !localAddress(ip):
+		// AN ADDRESS OF THIS HOST, or no answer: a configuration copied from another
+		// controller, or an address that moved, would read another endpoint's count.
+		return nil, fmt.Errorf("server.metrics.listen %q is not an address of this host", listen)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, scrapeBudget)
@@ -137,7 +141,9 @@ func scrapeStripped(ctx context.Context, listen string) (map[string]float64, err
 	}
 
 	client := &http.Client{
-		Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		// NO PROXY AND NO COMPRESSION: the endpoint is read directly, and the bound on its
+		// answer is on the bytes it sends.
+		Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true, DisableCompression: true},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errors.New("the metrics endpoint redirected")
 		},
@@ -156,13 +162,28 @@ func scrapeStripped(ctx context.Context, listen string) (map[string]float64, err
 	// ONE BYTE PAST THE BOUND tells an answer cut short from one that ended there.
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxScrapeBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("the metrics endpoint's answer could not be read: %w", err)
+		return nil, errors.New("the metrics endpoint's answer could not be read whole")
 	}
 	if len(body) > maxScrapeBytes {
 		return nil, fmt.Errorf("the metrics endpoint's answer is larger than %d bytes", maxScrapeBytes)
 	}
 
 	return strippedCounts(bytes.NewReader(body))
+}
+
+// localAddress says ip is an address of one of this host's interfaces.
+func localAddress(ip net.IP) bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.Equal(ip) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // scrapeFailure says why a read of the endpoint failed in words of its own, quoting
@@ -179,8 +200,9 @@ func scrapeFailure(err error) string {
 	}
 }
 
-// reasonLabel is how a sample of the breach counter names its reason.
-var reasonLabel = regexp.MustCompile(`reason="([a-z_]+)"`)
+// strippedSample is one sample of the breach counter as the endpoint writes it: the
+// family, its one reason label, its value, and at most a timestamp.
+var strippedSample = regexp.MustCompile(`^` + strippedFamily + `\{reason="([a-z_]+)"\} (\S+)( -?[0-9]+)?$`)
 
 // strippedCounts is each sample of the breach counter in an exposition, by its reason,
 // or why it could not be read: an endpoint that reports no such family is a control
@@ -196,23 +218,13 @@ func strippedCounts(r io.Reader) (map[string]float64, error) {
 		if !strings.HasPrefix(line, strippedFamily+"{") && !strings.HasPrefix(line, strippedFamily+" ") {
 			continue
 		}
-		// THE VALUE FOLLOWS THE LABELS, or the name of a sample with none.
-		rest := strings.TrimPrefix(line, strippedFamily)
-		if end := strings.LastIndex(rest, "}"); end >= 0 {
-			rest = rest[end+1:]
+		m := strippedSample.FindStringSubmatch(line)
+		if len(m) != 4 || (!slices.Contains(strippedReasons, m[1]) && m[1] != otherReason) {
+			return nil, fmt.Errorf("the metrics endpoint wrote a %s sample this check does not read", strippedFamily)
 		}
-		fields := strings.Fields(rest)
-		if len(fields) == 0 {
-			return nil, fmt.Errorf("the metrics endpoint wrote a %s sample with no value", strippedFamily)
-		}
-		v, err := strconv.ParseFloat(fields[0], 64)
+		v, err := strconv.ParseFloat(m[2], 64)
 		if err != nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
 			return nil, fmt.Errorf("the metrics endpoint wrote a %s sample that is not a count", strippedFamily)
-		}
-		m := reasonLabel.FindStringSubmatch(line)
-		if len(m) != 2 || (!slices.Contains(strippedReasons, m[1]) && m[1] != otherReason) {
-			return nil, fmt.Errorf("the metrics endpoint wrote a %s sample of no reason the edge counts by",
-				strippedFamily)
 		}
 		if _, twice := counts[m[1]]; twice {
 			return nil, fmt.Errorf("the metrics endpoint wrote %s{reason=%q} twice", strippedFamily, m[1])
@@ -228,7 +240,7 @@ func strippedCounts(r io.Reader) (map[string]float64, error) {
 	}
 	// EVERY REASON, OR NO ANSWER: the counter reports each from the start, so one
 	// missing is an answer cut short, and a positive count could be the one missing.
-	for _, reason := range strippedReasons {
+	for _, reason := range append(slices.Clone(strippedReasons), otherReason) {
 		if _, ok := counts[reason]; !ok {
 			return nil, fmt.Errorf("the metrics endpoint reports no %s{reason=%q}", strippedFamily, reason)
 		}

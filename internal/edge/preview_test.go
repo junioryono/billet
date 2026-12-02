@@ -2782,12 +2782,13 @@ func TestABreachOfThePreviewContractIsCountedAndSaid(t *testing.T) {
 func warnedFields(t *testing.T, logs string) []string {
 	t.Helper()
 
-	m := regexp.MustCompile(`fields="([^"]*)"`).FindStringSubmatch(logs)
+	// QUOTED WHEN THE LIST HAS A SPACE, as slog's text handler writes a value.
+	m := regexp.MustCompile(`fields=(?:"([^"]*)"|(\S+))`).FindStringSubmatch(logs)
 	if m == nil {
 		t.Fatalf("no warning names its fields: %q", logs)
 	}
 
-	return strings.Split(m[1], ", ")
+	return strings.Split(m[1]+m[2], ", ")
 }
 
 // lastGuestRequest is the request the guest was sent last.
@@ -2874,5 +2875,26 @@ func TestAReservedCookieBehindAnySpaceNeverReachesAGuest(t *testing.T) {
 	}
 	if counts.snapshot()[BreachCloudflareAccess] != 1 {
 		t.Errorf("counted %v; want the front end's cookie counted", counts.snapshot())
+	}
+}
+
+// A REQUEST FOR THE CONTROL PLANE ON A CONNECTION MADE FOR A PREVIEW is refused and not
+// counted: it was never addressed to a preview host.
+func TestAMisdirectedRequestIsNotCounted(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	counts := &breachCounts{counts: map[string]int{}}
+	pr.srv.opts.Previews.Observer = counts
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/api/v1/session", http.NoBody)
+	req.TLS = &tls.ConnectionState{ServerName: previewHostOf(3000, aWorkspace)}
+	req.Header.Set("Cf-Access-Jwt-Assertion", "front-door")
+	rec := httptest.NewRecorder()
+	pr.h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMisdirectedRequest || len(counts.snapshot()) != 0 {
+		t.Errorf("a control plane request on a preview's connection answered %d and counted %v; want 421 and "+
+			"none", rec.Code, counts.snapshot())
 	}
 }

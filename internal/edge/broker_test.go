@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/url"
@@ -530,5 +531,29 @@ func TestAProvidersRefusalIsBrokeredAndARepeatIsNot(t *testing.T) {
 	twice := BrokerCallbackPath + "?state=" + url.QueryEscape(ticket) + "&code=one&code=two"
 	if again := pr.do(http.MethodGet, twice, b.send); again.Code != http.StatusBadRequest {
 		t.Errorf("an answer naming two codes answered %d to %q; want 400", again.Code, again.Header().Get("Location"))
+	}
+}
+
+// A SIGN-IN'S START WARNS OF WHAT ARRIVED, once its binding: a front end that adds its
+// assertion on the broker's path alone is still a breach said.
+func TestASignInsStartWarnsOfABreach(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	logs := &lockedLog{}
+	pr.srv.opts.Log = slog.New(slog.NewTextHandler(logs, nil))
+	b := pr.signIn()
+	preview := pr.openPreview(b)
+
+	start := pr.startSignIn(preview, providerURL(nil), "/cb", func(req *http.Request) {
+		req.Header.Set("Cf-Access-Jwt-Assertion", "front-door")
+	})
+	if start.Code != http.StatusSeeOther {
+		t.Fatalf("the sign-in's start answered %d: %s", start.Code, start.Body)
+	}
+	if n := strings.Count(logs.String(), "ADR-045"); n != 1 || !slices.Contains(warnedFields(t, logs.String()),
+		"Cf-Access-Jwt-Assertion") {
+		t.Errorf("a sign-in's start carrying a front end's field warned %d times: %q; want once, naming it", n,
+			logs.String())
 	}
 }

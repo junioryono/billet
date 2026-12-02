@@ -21,11 +21,12 @@ func (r *Registry) EdgeObserver(reasons []string) (*EdgeObserver, error) {
 	o := &EdgeObserver{
 		stripped: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "billet_edge_preview_stripped_total",
-			Help: "Requests to a workspace's preview that carried what an identity front end covering the " +
-				"preview domain adds, by reason (cloudflare_access: Cloudflare Access's fields or cookies; " +
-				"assertion: a configured issuer's assertion header or cookie; issuer_token: a trusted issuer's " +
-				"token for the edge's own audience in an authorization field). The edge took it out and served " +
-				"the request; any count is a breach of the preview contract (ADR-045).",
+			Help: "Requests addressed to a workspace's preview host that carried what an identity front end " +
+				"covering the preview domain adds, by reason (cloudflare_access: Cloudflare Access's fields or " +
+				"cookies; assertion: a configured issuer's assertion header or cookie; issuer_token: a trusted " +
+				"issuer's token for the edge's own audience in an authorization field), counted as each arrives, " +
+				"whether it is then proxied without them, handed off or refused. A count is strong evidence the " +
+				"preview contract is not kept (ADR-045), unless a client sent such a field itself.",
 		}, []string{"reason"}),
 		known: map[string]bool{otherCause: true},
 	}
