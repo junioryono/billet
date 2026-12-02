@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
@@ -13,6 +14,10 @@ import (
 	"github.com/junioryono/billet/internal/workspacectl"
 	"github.com/junioryono/billet/internal/workspacesecret"
 )
+
+// openSecretsBound bounds opening one workspace's set: every value under its scope's
+// data key, a key service asked at most once per scope by the ring's own cache.
+const openSecretsBound = 20 * time.Second
 
 // workspaceSecretSets opens each workspace's secrets for the controller's deliveries
 // (#1008, ADR-043): the union the ledger resolves, every value opened under its scope's
@@ -43,6 +48,11 @@ func newWorkspaceSecretSets(cfg *config.Config, deployment string, a *alloc.Allo
 func (s *workspaceSecretSets) OpenWorkspaceSecrets(ctx context.Context, workspaceID string) (
 	[]workspacesecret.Delivered, error,
 ) {
+	// BOUNDED WHOLE: a key service slow to answer makes this one set could-not-tell, never
+	// the pass that renews every other workspace's token wait on it.
+	ctx, cancel := context.WithTimeout(ctx, openSecretsBound)
+	defer cancel()
+
 	union, err := s.a.ResolveWorkspaceSecrets(ctx, workspaceID)
 	if err != nil {
 		return nil, err

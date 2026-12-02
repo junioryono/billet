@@ -5,6 +5,7 @@ package guestsecrets
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -540,5 +541,115 @@ func TestASetAWipeCouldNotFinishNeverBlocksTheNext(t *testing.T) {
 
 	if got, err := ReadEnvironment(s.Root); err != nil || strings.Join(got, "|") != "A=2" {
 		t.Errorf("the environment is %q, %v, want the new set's", got, err)
+	}
+}
+
+// A CHECKOUT PATH WHOSE LINK AN EDITOR REPLACED STAYS EXCLUDED: what stands there is most
+// often the value saved over the link in plaintext, which `git add -A` must not take.
+func TestAReplacedCheckoutLinkStaysExcluded(t *testing.T) {
+	t.Parallel()
+
+	s, checkout := testStore(t)
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Place(checkout); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = s.Apply(set(1, 1, file("api/.env", "A=1")))
+
+	// THE EDITOR SAVES OVER THE LINK.
+	path := filepath.Join(checkout, "api", ".env")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(path, []byte("A=1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if a := s.Apply(set(1, 2, file("api/.env", "A=2"))); a.Outcome != Applied || a.Unplaced != 1 {
+		t.Fatalf("answered %+v, want the replaced path unplaced", a)
+	}
+
+	exclude, err := os.ReadFile(filepath.Join(checkout, ".git", "info", "exclude"))
+	if err != nil || !strings.Contains(string(exclude), "/api/.env\n") {
+		t.Errorf("the replaced path is not excluded: %q, %v", exclude, err)
+	}
+}
+
+// THE SAME IDENTITY WITH OTHER CONTENTS IS REFUSED AS A CONFLICT, never answered as held:
+// a controller numbering from a ledger restored behind the guest asks again with the
+// next number.
+func TestTheSameIdentityWithOtherContentsIsAConflict(t *testing.T) {
+	t.Parallel()
+
+	s, _ := testStore(t)
+	_ = s.Apply(set(4, 7, env("A", "1")))
+
+	if a := s.Apply(set(4, 7)); a.Outcome != Refused || a.Reason != ReasonConflict {
+		t.Errorf("the empty set under the identity of a set with values answered %+v, want a conflict", a)
+	}
+
+	if got, err := ReadEnvironment(s.Root); err != nil || strings.Join(got, "|") != "A=1" {
+		t.Errorf("a conflict changed what is held: %q, %v", got, err)
+	}
+
+	if a := s.Apply(set(4, 7, env("A", "1"))); a.Outcome != Applied {
+		t.Errorf("the same set asked again answered %+v, want applied", a)
+	}
+}
+
+// A LINK REMOVED LEAVES NOTHING BESIDE IT: it is moved aside to be judged, and the name
+// it was moved to is gone once it is.
+func TestALinkRemovedLeavesNothingBesideIt(t *testing.T) {
+	t.Parallel()
+
+	s, _ := testStore(t)
+	_ = s.Apply(set(1, 1, file("~/.billet/secrets/a", "1")))
+	_ = s.Apply(set(1, 2))
+
+	entries, err := os.ReadDir(filepath.Join(s.Home, ".billet", "secrets"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(entries) != 0 {
+		t.Errorf("removing a link left %v", entries)
+	}
+}
+
+// A WIPE'S WORK IS BOUNDED: a value its owner grew far past any bound, sparse, is
+// overwritten to the bound and truncated, never zeroed whole.
+func TestAWipesWorkIsBounded(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	big := filepath.Join(dir, "big")
+
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := errors.Join(f.Truncate(1<<40), f.Close()); err != nil {
+		t.Skipf("no sparse file of a terabyte here: %v", err)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	if err := overwrite(root, "big"); err != nil {
+		t.Fatalf("overwrite: %v", err)
+	}
+
+	info, err := os.Stat(big)
+	if err != nil || info.Size() != 0 {
+		t.Errorf("a grown value was left %d bytes long, %v; want it truncated", info.Size(), err)
 	}
 }

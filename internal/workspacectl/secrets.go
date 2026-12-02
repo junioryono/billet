@@ -195,7 +195,7 @@ func (c *Controller) secretsDelivered(ctx context.Context, ws workspace.Workspac
 func (c *Controller) withdrawSecrets(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
 	target nodeplane.WorkspaceTarget, st *computeTokens,
 ) error {
-	st.withdrawOwed = true
+	st.withdrawOwed, st.owedFromLedger = true, false
 
 	if st.secretsCleared {
 		st.withdrawOwed = false

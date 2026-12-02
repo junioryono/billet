@@ -116,8 +116,12 @@ type computeTokens struct {
 	// once the guest is proved cleared or GitHub proves the owner again, never by an
 	// answer GitHub did not give (#1008).
 	withdrawOwed bool
-	// seeded says withdrawOwed was read from the ledger's record of a refusal once.
-	seeded bool
+	// seeded says withdrawOwed was read from the ledger's record of a refusal once, and
+	// owedFromLedger that it is owed on that record alone, which a refusal the ledger
+	// kept past a proof (its clear written only once a token is delivered) can be: such
+	// a removal is sent only once GitHub has been asked again and has not proved the owner.
+	seeded         bool
+	owedFromLedger bool
 }
 
 // pendingRevocation is a token GitHub has not confirmed revoked, asked again at
@@ -297,8 +301,8 @@ func scrubbed(text string, deliveries nodeapi.WorkspaceDeliveries) string {
 			var values []string
 
 			for _, e := range d.Secrets.Entries {
-				if e.Value != nil && len(*e.Value) >= minScrubbed {
-					values = append(values, string(*e.Value))
+				if e.Value.Len() >= minScrubbed {
+					values = append(values, string(e.Value.Reveal()))
 				}
 			}
 
@@ -407,7 +411,7 @@ func (c *Controller) mint(ctx context.Context, ws workspace.Workspace, cmp works
 		// GITHUB'S LATEST WORD IS NOW A PROOF: no refused owner's removal is owed or sent from
 		// here, whether or not this token reaches the guest (#1008). What the owner is shown
 		// changes once it does.
-		st.refused, st.withdrawOwed = false, false
+		st.refused, st.withdrawOwed, st.owedFromLedger = false, false, false
 
 		return tok, mintMinted
 	case why != "":
@@ -917,14 +921,15 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		st.seeded = true
 
 		if ws.TokenRefusal != "" && !st.known {
-			st.withdrawOwed = true
+			st.withdrawOwed, st.owedFromLedger = true, true
 		}
 	}
 
 	// AN OWNER GITHUB'S LATEST WORD REFUSED KEEPS NO SECRETS (#1008): removed until its
 	// guest is proved cleared, at a pace of its own, whatever GitHub answers meanwhile short
-	// of proving the owner again.
-	if st.refused || st.withdrawOwed {
+	// of proving the owner again. One owed on the ledger's record alone waits for GitHub to
+	// be asked first, below.
+	if st.refused || (st.withdrawOwed && !st.owedFromLedger) {
 		if err := c.withdrawSecrets(ctx, ws, cmp, target, st); err != nil {
 			return err
 		}
@@ -954,6 +959,14 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		case mintRefused:
 			return c.withdrawSecrets(ctx, ws, cmp, target, st)
 		default:
+			// GITHUB DID NOT ANSWER: a removal the ledger's record owes is sent now, since
+			// nothing has proved the owner since that refusal.
+			if st.withdrawOwed {
+				st.owedFromLedger = false
+
+				return c.withdrawSecrets(ctx, ws, cmp, target, st)
+			}
+
 			return nil
 		}
 

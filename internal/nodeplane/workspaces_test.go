@@ -432,7 +432,7 @@ func TestASetGoesOnlyToAProcessThatTakesIt(t *testing.T) {
 	cmd, took, err = p.Poll(t.Context(), "n1", "current")
 	if err != nil || !took || cmd.Workspace == nil || len(cmd.Workspace.Deliveries) != 1 ||
 		cmd.Workspace.Deliveries[0].Secrets == nil ||
-		string(*cmd.Workspace.Deliveries[0].Secrets.Entries[0].Value) != "value-delivered" {
+		string(cmd.Workspace.Deliveries[0].Secrets.Entries[0].Value.Reveal()) != "value-delivered" {
 		t.Fatalf("a process at the secrets' wire polled %+v, %t, %v, want the set whole", cmd, took, err)
 	}
 

@@ -2,6 +2,7 @@ package nodeapi
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -40,14 +41,13 @@ func TestASetOfSecretsIsRedactedEverywhereButTheWire(t *testing.T) {
 		slog.New(slog.NewJSONHandler(&js, nil)).Info("x", "value", value)
 
 		for handler, out := range map[string]string{"text": text.String(), "json": js.String()} {
-			if strings.Contains(out, deliveredValue) {
+			if leaks(out) {
 				t.Errorf("slog's %s handler wrote the %s's value: %s", handler, name, out)
 			}
 		}
 
-		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%p", "%w", "%t"} {
-			if got := fmt.Sprintf(verb, value); strings.Contains(got, deliveredValue) ||
-				strings.Contains(got, fmt.Sprintf("%x", deliveredValue)) {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%X", "%d", "%p", "%w", "%t"} {
+			if got := fmt.Sprintf(verb, value); leaks(got) {
 				t.Errorf("%s rendered the %s's value: %s", verb, name, got)
 			}
 		}
@@ -60,7 +60,7 @@ func TestASetOfSecretsIsRedactedEverywhereButTheWire(t *testing.T) {
 
 	var back WorkspaceDelivery
 	if err := json.Unmarshal(raw, &back); err != nil || back.Secrets == nil || len(back.Secrets.Entries) != 2 ||
-		string(*back.Secrets.Entries[0].Value) != deliveredValue {
+		string(back.Secrets.Entries[0].Value.Reveal()) != deliveredValue {
 		t.Fatalf("the wire read back %s as %+v, %v", raw, back, err)
 	}
 }
@@ -80,7 +80,7 @@ func TestASecretsBytesCrossTheWireUnchanged(t *testing.T) {
 	}
 
 	var back WorkspaceDelivery
-	if err := json.Unmarshal(raw, &back); err != nil || !bytes.Equal(*back.Secrets.Entries[0].Value, value) {
+	if err := json.Unmarshal(raw, &back); err != nil || !bytes.Equal(back.Secrets.Entries[0].Value.Reveal(), value) {
 		t.Errorf("the bytes read back as %v, %v", back.Secrets, err)
 	}
 }
@@ -184,5 +184,49 @@ func TestDeliveriesSayWhatTheyHold(t *testing.T) {
 
 	if !strings.Contains(js.String(), `"deliveries":["repository-token","workspace-secrets"]`) {
 		t.Errorf("a workspace command logs %s", js.String())
+	}
+}
+
+// leaks reports whether out holds the delivered value in any representation a rendering
+// could take: as it is, in hex, in base64, or as the decimal bytes fmt prints a slice as.
+func leaks(out string) bool {
+	decimal := strings.Trim(fmt.Sprint([]byte(deliveredValue)), "[]")
+
+	return strings.Contains(out, deliveredValue) || strings.Contains(out, fmt.Sprintf("%x", deliveredValue)) ||
+		strings.Contains(out, base64.StdEncoding.EncodeToString([]byte(deliveredValue))) ||
+		strings.Contains(out, decimal)
+}
+
+// AN EMPTY VALUE CROSSES THE WIRE AS AN EMPTY STRING, never null, which the node would
+// read as a value missing and refuse the whole command over; a value never made is
+// refused.
+func TestAnEmptyValueCrossesTheWireAsOne(t *testing.T) {
+	t.Parallel()
+
+	d := WorkspaceDelivery{Kind: DeliveryWorkspaceSecrets, Secrets: &SecretSet{Epoch: 1, Sequence: 1,
+		Entries: []SecretEntry{{Target: "file", Name: "empty", Value: NewSecretBytes(nil)}}}}
+
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var back WorkspaceDelivery
+	if err := json.Unmarshal(raw, &back); err != nil || back.Check() != nil || back.Secrets.Entries[0].Value.Len() != 0 {
+		t.Errorf("an empty value read back from %s as %+v, %v", raw, back.Secrets, err)
+	}
+
+	for _, value := range []string{`null`, `{}`, `{"b":null}`} {
+		missing := WorkspaceDelivery{Kind: DeliveryWorkspaceSecrets}
+		body := `{"kind":"workspace-secrets","secrets":{"epoch":1,"sequence":1,"entries":[{"target":"file",` +
+			`"name":"x","value":` + value + `}]}}`
+
+		if err := json.Unmarshal([]byte(body), &missing); err != nil {
+			t.Fatalf("%s: %v", value, err)
+		}
+
+		if err := missing.Check(); err == nil {
+			t.Errorf("a value of %s was accepted", value)
+		}
 	}
 }

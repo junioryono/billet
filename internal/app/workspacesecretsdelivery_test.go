@@ -135,7 +135,7 @@ func TestAStartCarriesItsSecretsAndEachRenewalCarriesThemAgain(t *testing.T) {
 
 	launched := wire.setsSent(nodeapi.CommandWorkspaceLaunch)
 	if len(launched) != 1 || names(launched[0]) != "env API_KEY, file api/.env" || launched[0].Epoch != epoch ||
-		string(*launched[0].Entries[0].Value) != "v-delivered" {
+		string(launched[0].Entries[0].Value.Reveal()) != "v-delivered" {
 		t.Fatalf("the launch carried %v, want both secrets under epoch %d", launched, epoch)
 	}
 
@@ -569,5 +569,37 @@ func TestASuccessorWithNoRefusalOwesNothing(t *testing.T) {
 
 	if sent := f.wire.setsSent(nodeapi.CommandWorkspaceDeliver); len(sent) != asked {
 		t.Errorf("a successor with no refusal recorded sent %v", sent[asked:])
+	}
+}
+
+// A SUCCESSOR ASKS GITHUB BEFORE IT SENDS A REMOVAL THE LEDGER'S RECORD OWES (#1008): a
+// refusal the ledger kept past a proof (its clear is written only once a token is
+// delivered) never strips a proved owner's guest; the owner is proved, and its set sent.
+func TestASuccessorWhoseOwnerGitHubProvesSendsNoRemoval(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	ws := runningWorkspace(t, f.ctl, f.a)
+
+	if err := f.a.SetWorkspaceTokenRefusal(t.Context(), ws.ID, workspace.TokenNoWriteAccess); err != nil {
+		t.Fatal(err)
+	}
+
+	successor, err := workspacectl.New(f.a, f.wire, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}}, ctlDeployment, nil,
+		workspacectl.WithInterval(time.Hour, time.Nanosecond), workspacectl.WithWriteAccess(f.access),
+		workspacectl.WithClock(f.clock.now), workspacectl.WithSecrets(f.sets))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	asked := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	passes(t, successor, 2)
+
+	for _, set := range f.wire.setsSent(nodeapi.CommandWorkspaceDeliver)[asked:] {
+		if set == nil || len(set.Entries) == 0 {
+			t.Errorf("a successor whose owner GitHub proves sent %v, want only the owner's set", set)
+		}
 	}
 }

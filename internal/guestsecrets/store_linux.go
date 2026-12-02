@@ -39,6 +39,7 @@ const (
 	checkoutName = "checkout"
 	placedName   = "placed"
 	identityName = "identity"
+	digestName   = "digest"
 	manifestName = "manifest"
 	envName      = "env"
 	filesName    = "f"
@@ -111,6 +112,11 @@ func (s *Store) Apply(set Set) Answer {
 	switch {
 	case has && held.Newer(set):
 		return Answer{Outcome: Superseded, Held: Set{Epoch: held.Epoch, Sequence: held.Sequence}}
+	case has && held.Same(set) && s.heldDigest() != digest(set):
+		// THE SAME IDENTITY, OTHER CONTENTS: a controller numbering from a ledger restored
+		// behind this guest. Never answered as held: refused, so the controller asks again
+		// with the next number.
+		return Answer{Outcome: Refused, Reason: ReasonConflict}
 	case has && held.Same(set):
 		// THE SAME SET ASKED AGAIN, its answer lost: held already, its links placed again.
 	default:
@@ -223,6 +229,30 @@ func isRamfs(dir string) bool {
 	return unix.Statfs(dir, &st) == nil && uint64(st.Type) == ramfsMagic
 }
 
+// digest is a set's contents as one hex string: every target, name and value, in order.
+func digest(set Set) string {
+	h := sha256.New()
+
+	for _, e := range set.Entries {
+		value := e.Value.Reveal()
+		_, _ = fmt.Fprintf(h, "%s\x00%d:%s\x00%d:", e.Target, len(e.Name), e.Name, len(value))
+		_, _ = h.Write(value)
+		clear(value)
+	}
+
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// heldDigest is the digest of the set the store holds, "" when it cannot be read.
+func (s *Store) heldDigest() string {
+	raw, err := readSmall(filepath.Join(s.Root, setName, digestName), 128)
+	if err != nil {
+		return ""
+	}
+
+	return string(raw)
+}
+
 // identity is the set the store holds, has false for none.
 func (s *Store) identity() (Set, bool, error) {
 	raw, err := readSmall(filepath.Join(s.Root, setName, identityName), 64)
@@ -316,6 +346,10 @@ func (s *Store) write(set Set) error {
 
 	identity := strconv.FormatInt(set.Epoch, 10) + " " + strconv.FormatInt(set.Sequence, 10) + "\n"
 	if err := writeRoot(filepath.Join(next, identityName), []byte(identity)); err != nil {
+		return err
+	}
+
+	if err := writeRoot(filepath.Join(next, digestName), []byte(digest(set))); err != nil {
 		return err
 	}
 
@@ -495,17 +529,25 @@ func overwrite(root *os.Root, path string) error {
 		return err
 	}
 
+	// NO MORE THAN A VALUE MAY BE: a file its owner grew past that, sparse or not, is
+	// overwritten to the bound and then truncated, which frees every page past it.
 	info, err := f.Stat()
 	if err == nil {
 		zeros := make([]byte, wipeChunk)
 
-		for left := info.Size(); left > 0 && err == nil; left -= int64(len(zeros)) {
+		for left := min(info.Size(), int64(maxWiped)); left > 0 && err == nil; left -= int64(len(zeros)) {
 			_, err = f.Write(zeros[:min(int64(len(zeros)), left)])
 		}
+
+		err = errors.Join(err, f.Truncate(0))
 	}
 
 	return errors.Join(err, f.Close())
 }
+
+// maxWiped is the most of one file a wipe overwrites: the largest a value or the
+// environment may be.
+const maxWiped = max(workspacesecret.MaxFileValue, workspacesecret.MaxEnvironment)
 
 // asideName prefixes a set an earlier wipe could not finish, moved aside.
 const asideName = "aside."
@@ -637,6 +679,13 @@ func (s *Store) place() (int, error) {
 			continue
 		}
 
+		// EVERY DECLARED CHECKOUT PATH STAYS EXCLUDED, placed or not: what stands there in
+		// place of billet's link is most often the owner's editor saving the value over it, a
+		// plaintext file `git add -A` must not take.
+		if p.Root == workspacesecret.RootCheckout {
+			excluded = append(excluded, p.Rel)
+		}
+
 		ok, err := s.placeLink(dir, p.Rel, s.target(p.ID))
 		if err != nil {
 			s.Log.Warn("could not place a link", "path", p.Rel, "error", err)
@@ -649,10 +698,6 @@ func (s *Store) place() (int, error) {
 		}
 
 		placed = append(placed, p)
-
-		if p.Root == workspacesecret.RootCheckout {
-			excluded = append(excluded, p.Rel)
-		}
 	}
 
 	placed = append(placed, kept[:min(len(kept), max(0, workspacesecret.MaxEntries-len(placed)))]...)
@@ -855,7 +900,32 @@ func removeLink(dir, rel, target string) error {
 		return nil
 	}
 
-	if err := unix.Unlinkat(fd, base, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+	// MOVED ASIDE FIRST, THEN JUDGED, so an editor saving the owner's file over the link
+	// between the look and the removal never has that file removed: what was moved is
+	// removed only when it is billet's link, and anything else is put back, or, its name
+	// taken meanwhile, left beside it under the name it was moved to.
+	aside := ".billet-removing-" + base
+	if len(aside) > 255 {
+		aside = aside[:255]
+	}
+
+	if err := unix.Renameat2(fd, base, fd, aside, unix.RENAME_NOREPLACE); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+
+		return fmt.Errorf("move a link aside: %w", err)
+	}
+
+	if ours, _ := isLinkTo(fd, aside, target); !ours {
+		if err := unix.Renameat2(fd, aside, fd, base, unix.RENAME_NOREPLACE); err != nil {
+			return fmt.Errorf("put back what stood at a link's path, left as %s: %w", aside, err)
+		}
+
+		return nil
+	}
+
+	if err := unix.Unlinkat(fd, aside, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 		return fmt.Errorf("remove a link: %w", err)
 	}
 

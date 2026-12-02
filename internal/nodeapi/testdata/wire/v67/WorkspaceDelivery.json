@@ -10,7 +10,9 @@
       {
         "target": "WorkspaceDelivery.secrets.entries[0].target",
         "name": "WorkspaceDelivery.secrets.entries[0].name",
-        "value": "V29ya3NwYWNlRGVsaXZlcnkuc2VjcmV0cy5lbnRyaWVzWzBdLnZhbHVl"
+        "value": {
+          "b": "V29ya3NwYWNlRGVsaXZlcnkuc2VjcmV0cy5lbnRyaWVzWzBdLnZhbHVlLmI="
+        }
       }
     ]
   }
