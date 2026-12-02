@@ -208,6 +208,14 @@ func newHarnessWith(t *testing.T, opts ...alloc.Option) *harness {
 
 	h.c = c
 
+	// EVERY WORKER A PASS STARTED IS WAITED FOR before the ledger closes, a test that
+	// failed part-way included.
+	t.Cleanup(func() {
+		if err := h.c.Wait(); err != nil {
+			t.Logf("what the workers met: %v", err)
+		}
+	})
+
 	g, err := c.BuildGolden(t.Context(), image, 2, 4*config.GiB, "test")
 	if err != nil {
 		t.Fatalf("BuildGolden: %v", err)
@@ -809,7 +817,8 @@ func TestASessionWhoseVMMVanishedEnds(t *testing.T) {
 
 	h := newHarness(t)
 
-	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	// AN IDLE TIMEOUT PAST THE TEST, so only the absence can end it.
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, IdleTimeout: 30 * time.Minute})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -822,12 +831,15 @@ func TestASessionWhoseVMMVanishedEnds(t *testing.T) {
 	}
 	h.wire.mu.Unlock()
 
-	// ONE ABSENCE PROVES NOTHING.
+	// ONE ABSENCE PROVES NOTHING, and a second inside the grace proves nothing either.
+	h.advance(time.Minute)
+	h.pass(t)
+
 	h.advance(time.Minute)
 	h.pass(t)
 
 	if got := h.session(t, s.ID); got.State != browser.StateRunning {
-		t.Fatalf("after one absence the session reads %s, want running", got.State)
+		t.Fatalf("after two absences inside the grace the session reads %s, want running", got.State)
 	}
 
 	// THE SECOND, ACROSS THE GRACE, IS THE PROOF.
@@ -902,5 +914,56 @@ func TestASessionStartsOnlyFromAConfiguredBrowserGolden(t *testing.T) {
 
 	if _, err := other.Start(t.Context(), StartRequest{ApplicationID: h.app.ID}); !errors.Is(err, ErrNoGolden) {
 		t.Errorf("a start with no configured image's golden = %v, want ErrNoGolden", err)
+	}
+}
+
+// THE NEWEST GOLDEN WINS WHERE EVERY ONE CAN BE PLACED.
+func TestTheNewestPlaceableGoldenIsChosen(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.advance(time.Minute)
+
+	g, err := h.c.BuildGolden(t.Context(), image, 2, 4*config.GiB, "test")
+	if err != nil {
+		t.Fatalf("BuildGolden: %v", err)
+	}
+
+	b, err := h.a.WorkspaceCompute(t.Context(), g.BuilderCompute)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	next, err := h.a.MarkComputeLaunching(t.Context(), b.ID, b.Epoch, holder)
+	if err == nil {
+		next, err = h.a.MarkComputeRunning(t.Context(), b.ID, next)
+	}
+
+	if err == nil {
+		err = h.a.RecordGoldenEvidence(t.Context(), b.ID, next, holder, deployment, workspace.GoldenEvidence{
+			Deployment: deployment, Builder: b.ID, Scope: g.Scope, Disk: "golden@g3", Fingerprint: fingerprint,
+			Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+		})
+	}
+
+	if err == nil {
+		err = h.a.MarkComputeGone(t.Context(), b.ID, next, workspace.ProofTeardownStopped, "")
+	}
+
+	if err == nil {
+		err = h.a.PublishGolden(t.Context(), g.ID)
+	}
+
+	if err == nil {
+		err = h.a.MarkGoldenCopy(t.Context(), g.ID, host, workspace.CopyPresent)
+	}
+
+	if err != nil {
+		t.Fatalf("publish the newer golden: %v", err)
+	}
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil || s.GoldenID != g.ID {
+		t.Errorf("the session starts from golden %s (%v), want the newest %s", s.GoldenID, err, g.ID)
 	}
 }

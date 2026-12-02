@@ -184,21 +184,39 @@ func (r *Requests) Start(ctx context.Context, req StartRequest) (browser.Session
 	// THE NEWEST GOLDEN THAT CAN BE PLACED: one just published may not yet have a host's
 	// fingerprint, or may be on a store no host that runs sessions shares, while an older
 	// one can start now.
-	var s browser.Session
+	var (
+		s     browser.Session
+		tried []error
+	)
 
-	for _, golden := range goldens {
+	for i, golden := range goldens {
 		// EPHEMERAL SESSIONS LEARN (#1022): nothing kept pins the guest's own fields, so the
 		// engine reads them from its page and answers them, labelled as the guest's report.
 		s, _, err = r.alloc.CreateBrowserSession(ctx, alloc.BrowserSessionRequest{
 			ApplicationID: req.ApplicationID, KeyID: req.KeyID, Interactive: req.Interactive, GoldenID: golden,
 			Asked: asked, Learn: true, IdleTimeout: idle, Lifetime: lifetime, StartWithin: t.Start,
 		})
+		if err == nil && i > 0 {
+			slog.Default().Info("a browser session starts from an older golden, since no host can restore a newer "+
+				"one yet", "session", s.ID, "golden", golden, "newest", goldens[0])
+		}
+
 		if !errors.Is(err, alloc.ErrNoCapacity) {
 			break
 		}
+
+		tried = append(tried, err)
 	}
 
+	// EVERY GOLDEN TRIED IS SAID: a refusal of an older one after a newer one found no
+	// room answers both.
 	if err != nil {
+		if !errors.Is(err, alloc.ErrNoCapacity) && len(tried) > 0 {
+			err = errors.Join(append(tried, err)...)
+		} else if len(tried) > 1 {
+			err = errors.Join(tried...)
+		}
+
 		return browser.Session{}, err
 	}
 
@@ -452,7 +470,7 @@ func (c *Controller) work(ctx context.Context, node string, work []sessionAndCom
 
 	for i := range work {
 		w := &work[i]
-		if err := c.session(ctx, w.s, w.cmp); err != nil && ctx.Err() == nil {
+		if err := c.freshStep(ctx, w.s.ID, w.cmp.ID); err != nil && ctx.Err() == nil {
 			c.log.Warn("a browser session's step did not finish; a later pass asks again", "session", w.s.ID,
 				"node", node, "error", err)
 
@@ -464,7 +482,34 @@ func (c *Controller) work(ctx context.Context, node string, work []sessionAndCom
 	defer c.mu.Unlock()
 
 	delete(c.busy, node)
+
+	// THE NEWEST ONLY: each was logged as it was met, and a host that stays down meets
+	// one every pass for as long as the controller lives.
 	c.failures = append(c.failures, errs...)
+	if over := len(c.failures) - maxFailures; over > 0 {
+		c.failures = slices.Delete(c.failures, 0, over)
+	}
+}
+
+// maxFailures bounds what workers met that Wait answers.
+const maxFailures = 64
+
+// freshStep carries one session a step from what the ledger holds now, never from the
+// pass's reading of it: a worker behind a slow host reaches a session minutes after it
+// was read, and activity recorded meanwhile must keep an active session from being
+// judged idle.
+func (c *Controller) freshStep(ctx context.Context, session, compute string) error {
+	s, err := c.alloc.BrowserSession(ctx, session)
+	if err != nil {
+		return err
+	}
+
+	cmp, err := c.alloc.WorkspaceCompute(ctx, compute)
+	if err != nil {
+		return err
+	}
+
+	return c.session(ctx, s, cmp)
 }
 
 // Wait waits for every worker a pass started, and answers what they met since the last
