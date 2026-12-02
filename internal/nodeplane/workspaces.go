@@ -90,6 +90,13 @@ func (p *Plane) WorkspaceCommand(
 	// proved unique and released (#938). ANSWERED, NOT AN ERROR: nothing acted on it,
 	// which the controller records as a start not attempted rather than leave the compute
 	// launching for ever.
+	if why := refusedHomeFields(kind, body); why != "" {
+		return nodeapi.CommandResult{
+			Error:     fmt.Sprintf("nodeplane: a %s %s", kind, why),
+			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
+		}, "", nil
+	}
+
 	if why := refusedDeliveries(kind, body); why != "" {
 		return nodeapi.CommandResult{
 			Error:     fmt.Sprintf("nodeplane: a %s %s", kind, why),
@@ -174,6 +181,12 @@ func (p *Plane) WorkspaceCommand(
 			pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
 			pend.home = d.Home.Backend
 		}
+	}
+
+	// A WORKSPACE'S NAME, ITS AGENT'S CONVERSATION OR A DESTROY'S HOME, only to a process
+	// that reads them (VersionHomes): the controller sends none below it.
+	if body.Name != "" || body.AgentConversation != "" || body.Home != nil {
+		pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
 	}
 
 	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
@@ -266,6 +279,24 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 // not: only a workspace's start and a deliver carry any, a deliver carries at least one,
 // at most one of each kind, and each must be of a kind defined, whole
 // (nodeapi.WorkspaceDelivery.Check).
+// refusedHomeFields says why a command's home, name or conversation is not one its kind
+// carries, "" for none: a destroy alone names a home, and that home names no credential;
+// a workspace's start alone names the workspace and its conversation.
+func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
+	switch {
+	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy:
+		return "names a home, and only a destroy does"
+	case body.Home != nil:
+		if err := body.Home.CheckNamed(); err != nil {
+			return fmt.Sprintf("names a home that is refused: %v", err)
+		}
+	case (body.Name != "" || body.AgentConversation != "") && !nodeapi.LaunchesWorkspace(kind):
+		return "names a workspace or its conversation, and only a workspace's start does"
+	}
+
+	return ""
+}
+
 func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
 	deliveries := body.Deliveries
 	carries := nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver

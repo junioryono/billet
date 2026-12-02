@@ -203,6 +203,15 @@ type WorkspaceCommand struct {
 	// kind they do not define (WorkspaceDelivery.Check). The repository token is the one
 	// kind defined (VersionRepositoryToken).
 	Deliveries WorkspaceDeliveries `json:"deliveries,omitempty"`
+	// Name is the workspace's name on a launch, fork or resume, from VersionHomes: what its
+	// agent's Remote Control session is titled. AgentConversation is the agent's
+	// conversation a start resumes (#1037), from VersionHomes. Neither is a credential.
+	Name              string `json:"name,omitempty"`
+	AgentConversation string `json:"agent_conversation,omitempty"`
+	// Home is the home a destroy's node lets go of once the VMM is proved gone, from
+	// VersionHomes: its backend, its owner and, for EFS, its access point, never a
+	// credential (HomeDelivery.CheckNamed). On a destroy only.
+	Home *HomeDelivery `json:"home,omitempty"`
 	// Browser is what a browser session's launch starts in its guest
 	// (CommandBrowserLaunch, VersionBrowserSessions): its engine's identity, and whether
 	// the engine learns the guest's own fields.
@@ -279,7 +288,7 @@ func (ds WorkspaceDeliveries) Has(kind string) bool {
 // writes a delivery's credential as the wire does.
 func (c WorkspaceCommand) LogValue() slog.Value {
 	return slog.GroupValue(slog.String("compute", c.Compute), slog.String("workspace", c.Workspace),
-		slog.Any("deliveries", c.Deliveries.Kinds()))
+		slog.Any("deliveries", c.Deliveries.Kinds()), slog.Bool("home", c.Home != nil))
 }
 
 // DeliveryRepositoryToken is a workspace's repository token (#1001, ADR-017): an
@@ -421,6 +430,37 @@ func accessPointARNNames(arn, id, region string) bool {
 	m := homeAccessPointARNRe.FindStringSubmatch(arn)
 
 	return m != nil && m[4] == id && m[2] == region
+}
+
+// CheckNamed refuses a home a destroy may not name: one Check would refuse but for its
+// credential, or one that carries any of a credential, which a destroy never does.
+func (h HomeDelivery) CheckNamed() error {
+	if h.Owner.Org <= 0 || h.Owner.User <= 0 {
+		return errors.New("a home's owner is not a GitHub organisation and user by positive ids")
+	}
+
+	switch h.Backend {
+	case config.HomesCephFS:
+		if h.EFS != nil {
+			return errors.New("a cephfs home carries an EFS home's fields")
+		}
+
+		return nil
+	case config.HomesEFS:
+		switch {
+		case h.EFS == nil:
+			return errors.New("an EFS home names no access point")
+		case h.EFS.AccessKeyID != "" || h.EFS.SecretAccessKey != nil || h.EFS.SessionToken != nil ||
+			!h.EFS.ExpiresAt.IsZero():
+			return errors.New("a home a destroy names carries a credential")
+		case !homeFileSystemRe.MatchString(h.EFS.FileSystem) || !homeAccessPointRe.MatchString(h.EFS.AccessPoint):
+			return errors.New("an EFS home a destroy names is not a file system's access point")
+		}
+
+		return nil
+	default:
+		return fmt.Errorf("a home of backend %q, which nothing defines", boundedKind(h.Backend))
+	}
 }
 
 // LogValue renders a home by its backend, owner and access point, never its credential.

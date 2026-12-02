@@ -128,7 +128,23 @@ func (a *Allocator) efsUID(ctx context.Context, org, user int64, req EFSUIDReque
 
 // nextEFSUID is the uid a new owner is given, inside the transaction that gives it.
 func (a *Allocator) nextEFSUID(ctx context.Context, q state.WriteOps, req EFSUIDRequest) (int64, error) {
-	if req.Prefer > 0 {
+	if req.Prefer != 0 {
+		// A UID A HOME MAY FORCE, AND ONE ACCESS POINT'S ALONE: an access point anyone with
+		// CreateAccessPoint made under the owner's predictable token could otherwise name
+		// root's uid, the guest's own account's, or another access point's.
+		forcing := 0
+
+		for _, u := range req.InUse {
+			if u == req.Prefer {
+				forcing++
+			}
+		}
+
+		if req.Prefer <= 0 || req.Prefer > config.MaxEFSHomeUID || config.GuestImageID(req.Prefer) || forcing != 1 {
+			return 0, fmt.Errorf("%w: the access point made under this owner's token forces uid %d, which no "+
+				"home may, or which another access point forces too", ErrEFSHomeUIDConflict, req.Prefer)
+		}
+
 		_, err := q.ReadEFSHomeUIDOwner(ctx, req.Prefer)
 
 		switch {

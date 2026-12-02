@@ -80,6 +80,21 @@ const maxEFSHomeUID = 1<<31 - 1
 // change).
 var guestImageIDs = []UIDRange{{First: 0, Last: 65535}, {First: 100000, Last: 600100000 + 65536 - 1}}
 
+// GuestImageID reports whether id is one the guest image's own accounts or subordinate
+// ranges may take, which no home's uid may be.
+func GuestImageID(id int64) bool {
+	for _, g := range guestImageIDs {
+		if g.Contains(id) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// MaxEFSHomeUID is the highest uid an owner's home may force: below 2^31.
+const MaxEFSHomeUID = maxEFSHomeUID
+
 // fsIDRe is an EFS file system id as AWS writes it.
 var fsIDRe = regexp.MustCompile(`^fs-[0-9a-f]{8,40}$`)
 

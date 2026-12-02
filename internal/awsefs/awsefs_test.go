@@ -278,8 +278,15 @@ func TestNothingRendersTheCallersSecret(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(403)
-		_, _ = fmt.Fprintf(w, `{"ErrorCode":"AccessDeniedException","Message":"token %s secret %s"}`,
-			r.Header.Get("X-Amz-Security-Token"), secret)
+
+		// THE TOKEN AS JSON MAY SPELL IT, every character escaped, which a byte search of
+		// the body does not find and the decoder restores.
+		escaped := ""
+		for _, ch := range r.Header.Get("X-Amz-Security-Token") {
+			escaped += fmt.Sprintf("\\u%04x", ch)
+		}
+
+		_, _ = fmt.Fprintf(w, `{"ErrorCode":"AccessDeniedException","Message":"token %s secret %s"}`, escaped, secret)
 	}))
 	t.Cleanup(srv.Close)
 

@@ -32,6 +32,11 @@ type Homes interface {
 	// RenewAfter is how long after its delivery a home is made and delivered again: an EFS
 	// credential's, zero for a home that never lapses.
 	RenewAfter() time.Duration
+	// Named is ws's home as a destroy names it, with no credential: its backend, its owner
+	// and, for EFS, its access point, so its node lets go of what it attached. ok false is a
+	// workspace never given one (an owner not recorded by GitHub's ids, or no access point
+	// made); an error is could-not-tell, on which the destroy waits.
+	Named(ctx context.Context, ws workspace.Workspace) (home nodeapi.HomeDelivery, ok bool, err error)
 }
 
 // ErrHomeRefused is a workspace that can never be given its home as things stand.
@@ -40,6 +45,26 @@ var ErrHomeRefused = errors.New("workspacectl: the workspace cannot be given its
 // WithHomes gives every workspace's start its owner's home. Without it no workspace is
 // given one.
 func WithHomes(h Homes) Option { return func(c *Controller) { c.homes = h } }
+
+// namedHome is the home a destroy of cmp names, nil for none: only a workspace's VMM on a
+// deployment with homes, to a process at the homes' wire.
+func (c *Computes) namedHome(ctx context.Context, cmp workspace.Compute, wire int) (*nodeapi.HomeDelivery, error) {
+	if c.homes == nil || cmp.Kind != workspace.KindWorkspace || wire < nodeapi.VersionHomes {
+		return nil, nil
+	}
+
+	ws, err := c.ledger.Workspace(ctx, cmp.WorkspaceID)
+	if err != nil {
+		return nil, err
+	}
+
+	home, ok, err := c.homes.Named(ctx, ws)
+	if err != nil || !ok {
+		return nil, err
+	}
+
+	return &home, nil
+}
 
 const (
 	// homeMakeBound bounds one home's making (an access point's proof and a mint), and
@@ -130,6 +155,15 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 
 	made := c.now()
 
+	// A HOME MADE FOR THIS START AND NOT YET HALF ITS RENEWAL OLD IS SENT AGAIN, as a token
+	// is, so a start that keeps going undelivered does not mint every pass.
+	if cached, ok := c.startHomes[cmp.ID]; ok && c.homes.RenewAfter() > 0 &&
+		made.Before(cached.made.Add(c.homes.RenewAfter()/2)) {
+		home := cached.home
+
+		return &nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}, cached.made, true, nil
+	}
+
 	makeCtx, cancel := context.WithTimeout(ctx, min(homeMakeBound, homeStartBudget-c.homeStartSpent))
 	defer cancel()
 
@@ -147,7 +181,30 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 		return nil, time.Time{}, false, nil
 	}
 
+	if c.homes.RenewAfter() > 0 {
+		c.startHomes[cmp.ID] = startHomeMade{home: home, made: made}
+	}
+
 	return &nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}, made, true, nil
+}
+
+// startHomeMade is a home made for a compute's start, kept until the start is answered.
+type startHomeMade struct {
+	home nodeapi.HomeDelivery
+	made time.Time
+}
+
+func (startHomeMade) String() string   { return "workspacectl.startHomeMade{[redacted]}" }
+func (startHomeMade) GoString() string { return "workspacectl.startHomeMade{[redacted]}" }
+
+func (startHomeMade) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, "workspacectl.startHomeMade{[redacted]}"); err != nil {
+		return
+	}
+}
+
+func (startHomeMade) LogValue() slog.Value {
+	return slog.StringValue("workspacectl.startHomeMade{[redacted]}")
 }
 
 // startedWithHome records that a start carrying deliveries, its home made at made, was
@@ -156,6 +213,8 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 func (c *Controller) startedWithHome(cmp workspace.Compute, deliveries nodeapi.WorkspaceDeliveries, made time.Time,
 	incarnation string,
 ) {
+	delete(c.startHomes, cmp.ID)
+
 	// A HOME THAT NEVER LAPSES IS NEVER RENEWED, so nothing is kept of it.
 	if !deliveries.Has(nodeapi.DeliveryHome) || c.homes == nil || c.homes.RenewAfter() <= 0 {
 		return
@@ -197,6 +256,12 @@ func (c *Controller) renewHomes(ctx context.Context) error {
 		}
 	}
 
+	for id := range c.startHomes {
+		if !ids[id] {
+			delete(c.startHomes, id)
+		}
+	}
+
 	if len(running) == 0 {
 		return nil
 	}
@@ -230,19 +295,7 @@ func (c *Controller) renewHomes(ctx context.Context) error {
 
 // renewHome is renewHomes for one running workspace compute.
 func (c *Controller) renewHome(ctx context.Context, cmp workspace.Compute) error {
-	ws, err := c.alloc.Workspace(ctx, cmp.WorkspaceID)
-	if err != nil {
-		return err
-	}
-
-	// ONLY A RUNNING WORKSPACE'S CURRENT VMM, and one no suspend or destroy is asked of: a
-	// starting one is given its home by its start, and one about to stop is given nothing
-	// new.
-	if ws.CurrentCompute != cmp.ID || ws.State != workspace.StateRunning ||
-		ws.Request == workspace.RequestSuspend || ws.Request == workspace.RequestDestroy {
-		return nil
-	}
-
+	// WHAT IS IN MEMORY FIRST, so a pass reads the ledger only for a home that is due.
 	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
 	if !ok || target.Wire < nodeapi.VersionHomes {
 		return nil
@@ -263,6 +316,19 @@ func (c *Controller) renewHome(ctx context.Context, cmp workspace.Compute) error
 		// A BACKOFF IS THE PROCESS'S IT WAS ASKED OF: one registered since holds nothing.
 		return nil
 	case st != nil && st.incarnation == target.Incarnation && now.Before(st.deliveredAt.Add(c.homes.RenewAfter())):
+		return nil
+	}
+
+	ws, err := c.alloc.Workspace(ctx, cmp.WorkspaceID)
+	if err != nil {
+		return err
+	}
+
+	// ONLY A RUNNING WORKSPACE'S CURRENT VMM, and one no suspend or destroy is asked of: a
+	// starting one is given its home by its start, and one about to stop is given nothing
+	// new.
+	if ws.CurrentCompute != cmp.ID || ws.State != workspace.StateRunning ||
+		ws.Request == workspace.RequestSuspend || ws.Request == workspace.RequestDestroy {
 		return nil
 	}
 

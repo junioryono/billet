@@ -101,6 +101,29 @@
         }
       }
     ],
+    "name": "WorkspaceCommand.name",
+    "agent_conversation": "WorkspaceCommand.agent_conversation",
+    "home": {
+      "backend": "WorkspaceCommand.home.backend",
+      "owner": {
+        "org": 1578109030,
+        "user": 103001207
+      },
+      "efs": {
+        "file_system": "WorkspaceCommand.home.efs.file_system",
+        "region": "WorkspaceCommand.home.efs.region",
+        "access_point": "WorkspaceCommand.home.efs.access_point",
+        "access_point_arn": "WorkspaceCommand.home.efs.access_point_arn",
+        "mount_targets": [
+          "WorkspaceCommand.home.efs.mount_targets[0]"
+        ],
+        "uid": 974411699,
+        "access_key_id": "WorkspaceCommand.home.efs.access_key_id",
+        "secret_access_key": "WorkspaceCommand.home.efs.secret_access_key",
+        "session_token": "WorkspaceCommand.home.efs.session_token",
+        "expires_at": "2057-06-11T23:37:16Z"
+      }
+    },
     "browser": {
       "session": "WorkspaceCommand.browser.session",
       "identity": "WorkspaceCommand.browser.identity",
@@ -209,6 +232,29 @@
         }
       }
     ],
+    "name": "WorkspaceCommand.name",
+    "agent_conversation": "WorkspaceCommand.agent_conversation",
+    "home": {
+      "backend": "WorkspaceCommand.home.backend",
+      "owner": {
+        "org": 1578109030,
+        "user": 103001207
+      },
+      "efs": {
+        "file_system": "WorkspaceCommand.home.efs.file_system",
+        "region": "WorkspaceCommand.home.efs.region",
+        "access_point": "WorkspaceCommand.home.efs.access_point",
+        "access_point_arn": "WorkspaceCommand.home.efs.access_point_arn",
+        "mount_targets": [
+          "WorkspaceCommand.home.efs.mount_targets[0]"
+        ],
+        "uid": 974411699,
+        "access_key_id": "WorkspaceCommand.home.efs.access_key_id",
+        "secret_access_key": "WorkspaceCommand.home.efs.secret_access_key",
+        "session_token": "WorkspaceCommand.home.efs.session_token",
+        "expires_at": "2057-06-11T23:37:16Z"
+      }
+    },
     "browser": {
       "session": "WorkspaceCommand.browser.session",
       "identity": "WorkspaceCommand.browser.identity",

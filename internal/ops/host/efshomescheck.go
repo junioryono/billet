@@ -87,7 +87,7 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, s
 		fmt.Fprintf(env.Stdout, "         policy denies %d ways in and allows nothing\n", len(efshome.RequiredDenials))
 	}
 
-	if len(errs) > 0 && strings.Contains(errs[0].Error(), "without its own ARN") {
+	if len(errs) > 0 && errors.Is(errs[0], app.ErrEFSNoOwnARN) {
 		return fmt.Errorf("server.workspaces.homes.efs: %w", errs[0])
 	}
 

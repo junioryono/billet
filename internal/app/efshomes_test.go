@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/awsefs"
 	"github.com/junioryono/billet/internal/awssig"
@@ -42,6 +43,11 @@ type fakeEFS struct {
 	creating bool
 	// foreignToken answers every access point as made under another client token.
 	foreignToken bool
+	// named409 names the access point in a 409, as EFS does (measured 2026-12-02), and
+	// keepTokens keeps a removed access point's token bound to it, so a create under it
+	// names an access point that no longer exists.
+	named409, keepTokens bool
+	burned               map[string]string
 }
 
 func newFakeEFS() *fakeEFS {
@@ -104,9 +110,19 @@ func (f *fakeEFS) CreateAccessPoint(_ context.Context, spec efshome.Spec, token 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if id, ok := f.burned[token]; ok {
+		return efshome.AccessPoint{}, &awsefs.APIError{Status: 409, Code: "AccessPointAlreadyExists",
+			AccessPointID: id}
+	}
+
 	for _, ap := range f.points {
 		if ap.ClientToken == token {
-			return efshome.AccessPoint{}, &awsefs.APIError{Status: 409, Code: "AccessPointAlreadyExists"}
+			e := &awsefs.APIError{Status: 409, Code: "AccessPointAlreadyExists"}
+			if f.named409 {
+				e.AccessPointID = ap.ID
+			}
+
+			return efshome.AccessPoint{}, e
 		}
 	}
 
@@ -121,7 +137,12 @@ func (f *fakeEFS) CreateAccessPoint(_ context.Context, spec efshome.Spec, token 
 	f.points[id] = ap
 
 	if f.loseCreate {
-		return efshome.AccessPoint{}, &awsefs.APIError{Status: 409, Code: "AccessPointAlreadyExists"}
+		e := &awsefs.APIError{Status: 409, Code: "AccessPointAlreadyExists"}
+		if f.named409 {
+			e.AccessPointID = id
+		}
+
+		return efshome.AccessPoint{}, e
 	}
 
 	return f.answer(ap), nil
@@ -305,6 +326,60 @@ func TestALostCreateIsFoundAndARemovedHomeIsMadeAgain(t *testing.T) {
 	if err != nil || again.EFS.AccessPoint == home.EFS.AccessPoint || efs.created != 2 {
 		t.Fatalf("a home removed outside billet = %+v, %v; want made again", again.EFS, err)
 	}
+}
+
+// AS EFS ANSWERS (measured 2026-12-02): a create asked again names the access point its
+// token made; and if EFS still binds a token to an access point removed since, the home
+// is made again under the owner's next token.
+func TestAHomeIsFoundByTheAccessPointA409NamesAndMadeAgainPastARemovedOne(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, _ := testEFSHomes(t)
+	efs.named409, efs.loseCreate = true, true
+
+	home, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
+	if err != nil || efs.created != 1 {
+		t.Fatalf("a create answered 409 naming its access point = %v, %d made", err, efs.created)
+	}
+
+	efs.mu.Lock()
+	efs.loseCreate = false
+	efs.burned = map[string]string{efs.points[home.EFS.AccessPoint].ClientToken: home.EFS.AccessPoint}
+	delete(efs.points, home.EFS.AccessPoint)
+	efs.mu.Unlock()
+
+	again, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
+	if err != nil || again.EFS.AccessPoint == home.EFS.AccessPoint || efs.created != 2 {
+		t.Fatalf("a home whose token names a removed access point = %+v, %v; want made again", again.EFS, err)
+	}
+
+	efs.mu.Lock()
+	token := efs.points[again.EFS.AccessPoint].ClientToken
+	efs.mu.Unlock()
+
+	if token != efshome.ClientToken(h.deployment, efsTestFS, agentauth.Owner{Org: 42, User: 7}, 1) {
+		t.Errorf("the home made again carries token %q, want the owner's next generation", token)
+	}
+}
+
+// A FILE SYSTEM AS FULL AS EFS ALLOWS REFUSES A NEW OWNER, SAYING SO.
+func TestAFileSystemAtItsAccessPointLimitRefusesANewOwner(t *testing.T) {
+	t.Parallel()
+
+	h, _, _, _ := testEFSHomes(t)
+	h.efs = &fullEFS{fakeEFS: newFakeEFS()}
+
+	_, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
+	if !errors.Is(err, workspacectl.ErrHomeRefused) || !strings.Contains(err.Error(), "as many access points") {
+		t.Fatalf("a file system at its limit = %v, want refused saying so", err)
+	}
+}
+
+type fullEFS struct{ *fakeEFS }
+
+func (*fullEFS) CreateAccessPoint(context.Context, efshome.Spec, string, map[string]string,
+) (efshome.AccessPoint, error) {
+	return efshome.AccessPoint{}, &awsefs.APIError{Status: 403, Code: "AccessPointLimitExceeded"}
 }
 
 // AN OWNER WITHOUT GITHUB'S IDS, OR A FULL RANGE, IS REFUSED A HOME FOR GOOD; EFS NOT

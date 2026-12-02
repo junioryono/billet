@@ -185,7 +185,7 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 			}
 		}
 
-		status, answer, err := c.once(ctx, method, target, payload)
+		status, answer, apiErr, err := c.once(ctx, method, target, payload)
 		if err != nil {
 			return err
 		}
@@ -202,7 +202,6 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 			return nil
 		}
 
-		apiErr := decodeError(status, answer)
 		if status < 500 && status != http.StatusTooManyRequests && apiErr.Code != "ThrottlingException" {
 			return apiErr
 		}
@@ -213,11 +212,12 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 	return lastErr
 }
 
-// once is one signed request.
-func (c *Client) once(ctx context.Context, method, target string, payload []byte) (int, []byte, error) {
+// once is one signed request: its status, and its body or, for a refusal, the refusal
+// decoded and rid of the caller's own credential.
+func (c *Client) once(ctx context.Context, method, target string, payload []byte) (int, []byte, *APIError, error) {
 	creds, err := c.creds.Credentials(ctx)
 	if err != nil {
-		return 0, nil, fmt.Errorf("awsefs: aws credentials: %w", err)
+		return 0, nil, nil, fmt.Errorf("awsefs: aws credentials: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -225,7 +225,7 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 
 	req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(payload))
 	if err != nil {
-		return 0, nil, fmt.Errorf("awsefs: build the request: %w", err)
+		return 0, nil, nil, fmt.Errorf("awsefs: build the request: %w", err)
 	}
 
 	req.ContentLength = int64(len(payload))
@@ -234,40 +234,45 @@ func (c *Client) once(ctx context.Context, method, target string, payload []byte
 	}
 
 	if err := awssig.Sign(req, payload, creds, c.region, service, c.clock()); err != nil {
-		return 0, nil, fmt.Errorf("awsefs: sign: %w", err)
+		return 0, nil, nil, fmt.Errorf("awsefs: sign: %w", err)
 	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if errors.Is(err, ErrRedirected) {
-			return 0, nil, ErrRedirected
+			return 0, nil, nil, ErrRedirected
 		}
 
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return 0, nil, fmt.Errorf("awsefs: %w", ctx.Err())
+			return 0, nil, nil, fmt.Errorf("awsefs: %w", ctx.Err())
 		}
 
-		return 0, nil, errors.New("awsefs: the request failed before EFS answered")
+		return 0, nil, nil, errors.New("awsefs: the request failed before EFS answered")
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
 	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
-		return 0, nil, errors.New("awsefs: the answer could not be read")
+		return 0, nil, nil, errors.New("awsefs: the answer could not be read")
 	}
 
 	if len(answer) > maxBody {
-		return 0, nil, fmt.Errorf("awsefs: the answer is over %d bytes", maxBody)
+		return 0, nil, nil, fmt.Errorf("awsefs: the answer is over %d bytes", maxBody)
 	}
 
-	// A REFUSAL IS QUOTED, so it is first rid of the caller's own credential, which
-	// whatever answered could have echoed back from the request.
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		answer = ScrubCredentials(answer, creds)
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp.StatusCode, answer, nil, nil
 	}
 
-	return resp.StatusCode, answer, nil
+	// A REFUSAL IS QUOTED, so it is rid of the caller's own credential, which whatever
+	// answered could have echoed back from the request: in its bytes, and again once
+	// decoded, since JSON may spell a token's '/' or '+' escaped.
+	apiErr := decodeError(resp.StatusCode, ScrubCredentials(answer, creds))
+	apiErr.Code = string(ScrubCredentials([]byte(apiErr.Code), creds))
+	apiErr.Message = string(ScrubCredentials([]byte(apiErr.Message), creds))
+
+	return resp.StatusCode, nil, apiErr, nil
 }
 
 // decodeError reads EFS's refusal: {"ErrorCode", "Message"} in its body, or the

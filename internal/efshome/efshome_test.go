@@ -39,13 +39,26 @@ func TestRootPathAndTheClientTokenAreTheOwnersIDs(t *testing.T) {
 		t.Errorf("RootPath = %q", got)
 	}
 
-	a, b := ClientToken("d1", testOwner), ClientToken("d1", agentauth.Owner{Org: 42, User: 8})
-	if a == b || a != ClientToken("d1", testOwner) || a == ClientToken("d2", testOwner) {
-		t.Errorf("the client token is not one per deployment and owner: %q %q", a, b)
+	a, b := ClientToken("d1", testFS, testOwner, 0), ClientToken("d1", testFS, agentauth.Owner{Org: 42, User: 8}, 0)
+	if a == b || a != ClientToken("d1", testFS, testOwner, 0) || a == ClientToken("d2", testFS, testOwner, 0) ||
+		a == ClientToken("d1", "fs-11111111111111111", testOwner, 0) {
+		t.Errorf("the client token is not one per deployment, file system and owner: %q %q", a, b)
 	}
 
-	if len(a) > 64 || len(CheckClientToken("d1")) > 64 {
-		t.Errorf("a client token is longer than EFS's 64: %d", len(a))
+	if len(ClientToken("d1", testFS, testOwner, MaxTokenGenerations)) > 64 || len(CheckClientToken("d1", testFS)) > 64 {
+		t.Errorf("a client token is longer than EFS's 64")
+	}
+
+	for gen, want := range map[int]bool{0: true, 1: true, MaxTokenGenerations: true} {
+		if got := TokenOwnedBy(ClientToken("d1", testFS, testOwner, gen), "d1", testFS, testOwner); got != want {
+			t.Errorf("generation %d's token owned = %v", gen, got)
+		}
+	}
+
+	for _, token := range []string{b, a + "-0", a + "-01", a + "-x", a + "x", ClientToken("d1", testFS, testOwner, 1) + "-1"} {
+		if TokenOwnedBy(token, "d1", testFS, testOwner) {
+			t.Errorf("%q read as the owner's", token)
+		}
 	}
 }
 

@@ -37,6 +37,10 @@ type Computes struct {
 	mu          sync.Mutex
 	absentSince map[string]time.Time
 	lastFind    map[string]time.Time
+
+	// homes names the home a workspace's destroy lets go of, nil for a deployment that
+	// gives none (homes.go).
+	homes Homes
 }
 
 // NewComputes carries computes over wire, recording in a, asking a running compute's
@@ -202,8 +206,16 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 		return err
 	}
 
-	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
+	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
+	if !ok {
 		return nil
+	}
+
+	// THE HOME ITS NODE LETS GO OF once the VMM is proved gone (#513): read before the
+	// destroy is asked, which waits when it cannot be told.
+	home, err := c.namedHome(ctx, cmp, target.Wire)
+	if err != nil {
+		return fmt.Errorf("name the home a destroy of %s lets go of: %w", cmp.ID, err)
 	}
 
 	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT, AND
@@ -223,7 +235,7 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroy,
-		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, dispatch)
+		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider, Home: home}, dispatch)
 	if err != nil {
 		return err
 	}

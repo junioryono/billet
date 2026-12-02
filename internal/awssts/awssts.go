@@ -114,6 +114,12 @@ func New(region, endpoint string, creds awscreds.Source, httpClient *http.Client
 		httpClient = &http.Client{Timeout: timeout}
 	}
 
+	// A REDIRECT IS REFUSED, never followed: it would replay the signed request, its
+	// session token among it, to wherever it pointed.
+	hc := *httpClient
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return errRedirected }
+	httpClient = &hc
+
 	signRegion := region
 	if endpoint == "" {
 		endpoint, signRegion = Endpoint(region)
@@ -303,6 +309,9 @@ func (c *Client) assume(ctx context.Context, roleARN, sessionName, externalID, p
 	return awssig.Credentials{AccessKeyID: got.AccessKeyID, SecretAccessKey: got.SecretAccessKey,
 		SessionToken: got.SessionToken}, expires, nil
 }
+
+// errRedirected is an answer that was a redirect, which is never followed.
+var errRedirected = errors.New("awssts: the endpoint answered with a redirect, which is refused")
 
 // ErrNoCredential is a 200 from AssumeRole that carried no whole credential, kept
 // apart from a refusal for the reason ErrNoAccount is.

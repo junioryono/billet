@@ -154,6 +154,25 @@ func (h *EFSHomes) Home(ctx context.Context, ws workspace.Workspace, _ workspace
 	}, nil
 }
 
+// Named is ws's EFS home as a destroy names it: its owner and its access point as the
+// ledger records it, with no credential. A workspace whose owner was never given an access
+// point names none.
+func (h *EFSHomes) Named(ctx context.Context, ws workspace.Workspace) (nodeapi.HomeDelivery, bool, error) {
+	if ws.OrganisationID <= 0 || ws.OwnerID <= 0 {
+		return nodeapi.HomeDelivery{}, false, nil
+	}
+
+	ap, found, err := h.ledger.ReadEFSHomeAccessPoint(ctx, h.cfg.FileSystemID, ws.OrganisationID, ws.OwnerID)
+	if err != nil || !found {
+		return nodeapi.HomeDelivery{}, false, err
+	}
+
+	return nodeapi.HomeDelivery{Backend: config.HomesEFS,
+		Owner: nodeapi.HomeOwner{Org: ws.OrganisationID, User: ws.OwnerID},
+		EFS: &nodeapi.EFSHomeDelivery{FileSystem: h.cfg.FileSystemID, Region: h.cfg.Region, AccessPoint: ap.ID,
+			AccessPointARN: ap.ARN}}, true, nil
+}
+
 // proveFileSystem is the file system as proved within fileSystemProofLife, read and judged
 // again past it. A file system that fails is could-not-tell to a start (it waits, and is
 // asked again), never a refusal: an operator mends a policy, and the start goes on.
@@ -193,6 +212,10 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 	return h.proved, nil
 }
 
+// ErrEFSNoOwnARN is a file system EFS described without its own ARN in the configured
+// region, against which nothing else of it can be judged.
+var ErrEFSNoOwnARN = errors.New("EFS described the file system without its own ARN")
+
 // JudgeEFSFileSystem holds a homes file system as EFS described it to what an owner's home
 // rests on: EFS's own ARN for it, in the configured region; encrypted and available; and a
 // policy of its own that efshome.JudgePolicy passes. policyErr is the policy's read, and
@@ -204,7 +227,7 @@ func JudgeEFSFileSystem(cfg config.EFSHomesConfig, fs awsefs.FileSystem, policy 
 	// a policy on none, and a credential's session policy names it.
 	if !strings.HasPrefix(fs.ARN, "arn:") || !strings.HasSuffix(fs.ARN, ":file-system/"+cfg.FileSystemID) ||
 		!strings.Contains(fs.ARN, ":elasticfilesystem:"+cfg.Region+":") {
-		return []error{fmt.Errorf("EFS described %s without its own ARN in %s", cfg.FileSystemID, cfg.Region)}
+		return []error{fmt.Errorf("%w: %s in %s", ErrEFSNoOwnARN, cfg.FileSystemID, cfg.Region)}
 	}
 
 	var errs []error
@@ -324,7 +347,6 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 	}
 
 	req := alloc.EFSUIDRequest{Range: h.cfg.EffectiveUIDs()}
-	token := efshome.ClientToken(h.deployment, owner)
 
 	for _, ap := range aps {
 		if ap.PosixUser == nil {
@@ -333,7 +355,7 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 
 		req.InUse = append(req.InUse, ap.PosixUser.UID)
 
-		if ap.ClientToken == token {
+		if efshome.TokenOwnedBy(ap.ClientToken, h.deployment, h.cfg.FileSystemID, owner) {
 			req.Prefer = ap.PosixUser.UID
 		}
 	}
@@ -369,39 +391,63 @@ func (h *EFSHomes) prove(spec efshome.Spec, ap efshome.AccessPoint, owner agenta
 }
 
 // create makes owner's access point, reads it back, and waits until it is available and
-// proved, made under the owner's own client token.
+// proved, made under one of the owner's own client tokens.
 func (h *EFSHomes) create(ctx context.Context, owner agentauth.Owner, spec efshome.Spec) (efshome.AccessPoint, error) {
-	token := efshome.ClientToken(h.deployment, owner)
+	for gen := range efshome.MaxTokenGenerations + 1 {
+		token := efshome.ClientToken(h.deployment, h.cfg.FileSystemID, owner, gen)
 
-	made, err := h.efs.CreateAccessPoint(ctx, spec, token, map[string]string{
-		efshome.TagName: "billet-home-" + efshome.HomeTag(owner), efshome.TagDeployment: h.deployment,
-		efshome.TagHome: efshome.HomeTag(owner),
-	})
+		made, err := h.efs.CreateAccessPoint(ctx, spec, token, map[string]string{
+			efshome.TagName: "billet-home-" + efshome.HomeTag(owner), efshome.TagDeployment: h.deployment,
+			efshome.TagHome: efshome.HomeTag(owner),
+		})
 
-	var api *awsefs.APIError
+		var api *awsefs.APIError
 
-	switch {
-	case errors.As(err, &api) && api.Code == awsefs.ErrAlreadyExists.Code:
-		// MADE BEFORE UNDER THIS TOKEN, its answer lost: EFS names it (measured 2026-12-02,
-		// 409 with AccessPointId), or it is found by its token on the file system, never by
-		// a tag anyone may write.
-		if made, err = h.byClientToken(ctx, token, api.AccessPointID); err != nil {
+		switch {
+		case errors.As(err, &api) && api.Code == awsefs.ErrAccessPointLimit.Code:
+			return efshome.AccessPoint{}, fmt.Errorf("%w: %s holds as many access points as EFS allows, one an "+
+				"owner, so owner %s is given none until the limit is raised", workspacectl.ErrHomeRefused,
+				h.cfg.FileSystemID, owner)
+		case errors.As(err, &api) && api.Code == awsefs.ErrAlreadyExists.Code:
+			// MADE BEFORE UNDER THIS TOKEN, its answer lost: EFS names it (measured 2026-12-02,
+			// 409 with AccessPointId), or it is found by its token on the file system, never
+			// by a tag anyone may write.
+			if made, err = h.byClientToken(ctx, token, api.AccessPointID); err != nil {
+				return efshome.AccessPoint{}, err
+			}
+		case err != nil:
 			return efshome.AccessPoint{}, err
 		}
-	case err != nil:
-		return efshome.AccessPoint{}, err
+
+		// READ BACK ALWAYS: what a create answered is not a description, and the description
+		// is what is proved and recorded.
+		ap, err := h.efs.DescribeAccessPoint(ctx, made.ID)
+
+		switch {
+		case errors.Is(err, awsefs.ErrAccessPointNotFound):
+			// A TOKEN EFS STILL BINDS TO AN ACCESS POINT REMOVED SINCE: the next generation
+			// makes the home again.
+			continue
+		case err != nil:
+			return efshome.AccessPoint{}, err
+		}
+
+		return h.settled(ctx, owner, spec, token, ap)
 	}
 
-	// READ BACK ALWAYS: what a create answered is not a description, and the description
-	// is what is proved and recorded.
-	ap, err := h.efs.DescribeAccessPoint(ctx, made.ID)
-	if err != nil {
-		return efshome.AccessPoint{}, err
-	}
+	return efshome.AccessPoint{}, fmt.Errorf("%w: every one of owner %s's %d client tokens names an access point "+
+		"removed outside billet", workspacectl.ErrHomeRefused, owner, efshome.MaxTokenGenerations+1)
+}
 
+// settled waits for an access point made under token to become available, and proves it.
+func (h *EFSHomes) settled(ctx context.Context, owner agentauth.Owner, spec efshome.Spec, token string,
+	ap efshome.AccessPoint,
+) (efshome.AccessPoint, error) {
 	// A TIMER, NOT THE CLOCK h.now READS: the wait is bounded by time actually passing.
 	settled := time.NewTimer(h.settle)
 	defer settled.Stop()
+
+	var err error
 
 	for ap.LifeCycleState == "creating" {
 		select {
@@ -464,6 +510,16 @@ func (CephFSHomes) Backend() string { return config.HomesCephFS }
 
 // RenewAfter is zero: a cephfs home's key does not lapse.
 func (CephFSHomes) RenewAfter() time.Duration { return 0 }
+
+// Named is ws's owner's cephfs home, by GitHub's ids, as a destroy names it.
+func (CephFSHomes) Named(_ context.Context, ws workspace.Workspace) (nodeapi.HomeDelivery, bool, error) {
+	if ws.OrganisationID <= 0 || ws.OwnerID <= 0 {
+		return nodeapi.HomeDelivery{}, false, nil
+	}
+
+	return nodeapi.HomeDelivery{Backend: config.HomesCephFS,
+		Owner: nodeapi.HomeOwner{Org: ws.OrganisationID, User: ws.OwnerID}}, true, nil
+}
 
 // Home is ws's owner's cephfs home, by GitHub's ids.
 func (CephFSHomes) Home(_ context.Context, ws workspace.Workspace, _ workspace.Compute) (nodeapi.HomeDelivery, error) {

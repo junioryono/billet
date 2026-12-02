@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/junioryono/billet/internal/agentauth"
 )
@@ -58,18 +59,52 @@ const (
 )
 
 // ClientToken is the idempotency token an owner's access point is created with: the
-// same for every create of that owner's home in this deployment, so a create retried
-// after a lost answer is answered with the one already made. At most EFS's 64.
-func ClientToken(deployment string, owner agentauth.Owner) string {
-	sum := sha256.Sum256([]byte("billet-efs-home\x00" + deployment + "\x00" + strconv.FormatInt(owner.Org, 10) +
-		"\x00" + strconv.FormatInt(owner.User, 10)))
+// same for every create of that owner's home in this deployment on this file system, so
+// a create retried after a lost answer is answered with the one already made. At most
+// EFS's 64.
+//
+// THE FILE SYSTEM IS IN IT, so a deployment that moves its homes to another file system
+// makes each owner a new access point there rather than be named the old one. AND A
+// GENERATION: a token EFS still binds to an access point removed outside billet names one
+// that no longer exists, and the next generation makes the home again (TokenOwnedBy reads
+// every generation as the owner's).
+func ClientToken(deployment, fileSystem string, owner agentauth.Owner, generation int) string {
+	sum := sha256.Sum256([]byte("billet-efs-home\x00" + deployment + "\x00" + fileSystem + "\x00" +
+		strconv.FormatInt(owner.Org, 10) + "\x00" + strconv.FormatInt(owner.User, 10)))
 
-	return "billet-" + hex.EncodeToString(sum[:20])
+	token := "billet-" + hex.EncodeToString(sum[:20])
+	if generation > 0 {
+		token += "-" + strconv.Itoa(generation)
+	}
+
+	return token
 }
 
+// TokenOwnedBy reports whether token is one of owner's client tokens on fileSystem, of any
+// generation.
+func TokenOwnedBy(token, deployment, fileSystem string, owner agentauth.Owner) bool {
+	base := ClientToken(deployment, fileSystem, owner, 0)
+	if token == base {
+		return true
+	}
+
+	gen, ok := strings.CutPrefix(token, base+"-")
+	if !ok {
+		return false
+	}
+
+	n, err := strconv.Atoi(gen)
+
+	return err == nil && n > 0 && strconv.Itoa(n) == gen
+}
+
+// MaxTokenGenerations bounds how many times an owner's home is made again after being
+// removed outside billet before a start is refused for it.
+const MaxTokenGenerations = 8
+
 // CheckClientToken is ClientToken for the check access point.
-func CheckClientToken(deployment string) string {
-	sum := sha256.Sum256([]byte("billet-efs-check\x00" + deployment))
+func CheckClientToken(deployment, fileSystem string) string {
+	sum := sha256.Sum256([]byte("billet-efs-check\x00" + deployment + "\x00" + fileSystem))
 
 	return "billet-" + hex.EncodeToString(sum[:20])
 }

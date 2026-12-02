@@ -129,7 +129,7 @@ func TestLiveEFSHomes(t *testing.T) {
 		t.Fatalf("owner %s's uid = %d, %v, %v", owner, uid, known, err)
 	}
 
-	_, err = efs.CreateAccessPoint(ctx, efshome.HomeSpec(fsID, owner, uid), efshome.ClientToken(h.deployment, owner),
+	_, err = efs.CreateAccessPoint(ctx, efshome.HomeSpec(fsID, owner, uid), efshome.ClientToken(h.deployment, fsID, owner, 0),
 		map[string]string{efshome.TagDeployment: h.deployment})
 
 	// MEASURED 2026-12-02: 409 AccessPointAlreadyExists naming the access point the token

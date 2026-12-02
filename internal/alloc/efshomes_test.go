@@ -48,7 +48,7 @@ func TestAnOwnersUIDIsGivenOnceAndKept(t *testing.T) {
 	// THE OWNER'S UID IS THEIRS WHATEVER IS ASKED LATER: a range moved, or a uid preferred,
 	// gives the owner the uid they hold, never a second one.
 	moved, err := a.EFSHomeUID(t.Context(), 42, 7, EFSUIDRequest{Range: config.UIDRange{First: 5000, Last: 6000},
-		Prefer: 5500})
+		Prefer: 700000000, InUse: []int64{700000000}})
 	if err != nil || moved != first {
 		t.Fatalf("after the range moved = %d, %v; want %d", moved, err, first)
 	}
@@ -103,19 +103,31 @@ func TestAUIDEFSHoldsIsNeverGivenToAnotherOwner(t *testing.T) {
 	a := homesAllocator(t)
 	r := config.UIDRange{First: 100, Last: 110}
 
-	uid, err := a.EFSHomeUID(t.Context(), 1, 1, EFSUIDRequest{Range: r, InUse: []int64{100, 101, 103}})
-	if err != nil || uid != 102 {
-		t.Fatalf("an owner beside uids EFS holds = %d, %v; want 102", uid, err)
+	r = config.UIDRange{First: 1000000100, Last: 1000000110}
+
+	uid, err := a.EFSHomeUID(t.Context(), 1, 1, EFSUIDRequest{Range: r,
+		InUse: []int64{1000000100, 1000000101, 1000000103}})
+	if err != nil || uid != 1000000102 {
+		t.Fatalf("an owner beside uids EFS holds = %d, %v; want 1000000102", uid, err)
 	}
 
-	back, err := a.EFSHomeUID(t.Context(), 1, 2, EFSUIDRequest{Range: r, Prefer: 101, InUse: []int64{100, 101}})
-	if err != nil || back != 101 {
-		t.Fatalf("an owner whose access point forces 101 = %d, %v; want 101 back", back, err)
+	back, err := a.EFSHomeUID(t.Context(), 1, 2, EFSUIDRequest{Range: r, Prefer: 1000000101,
+		InUse: []int64{1000000100, 1000000101}})
+	if err != nil || back != 1000000101 {
+		t.Fatalf("an owner whose access point forces 1000000101 = %d, %v; want it back", back, err)
 	}
 
-	if got, err := a.EFSHomeUID(t.Context(), 1, 3, EFSUIDRequest{Range: r, Prefer: 102}); !errors.Is(err,
-		ErrEFSHomeUIDConflict) {
-		t.Fatalf("an owner preferring another owner's uid = %d, %v; want ErrEFSHomeUIDConflict", got, err)
+	for name, req := range map[string]EFSUIDRequest{
+		"another owner's":            {Range: r, Prefer: 1000000102, InUse: []int64{1000000102}},
+		"root's":                     {Range: r, Prefer: 0 - 1, InUse: []int64{-1}},
+		"the guest runner's":         {Range: r, Prefer: 1001, InUse: []int64{1001}},
+		"a subordinate id":           {Range: r, Prefer: 200000, InUse: []int64{200000}},
+		"two access points'":         {Range: r, Prefer: 1000000105, InUse: []int64{1000000105, 1000000105}},
+		"one no access point forces": {Range: r, Prefer: 1000000106},
+	} {
+		if got, err := a.EFSHomeUID(t.Context(), 1, 3, req); !errors.Is(err, ErrEFSHomeUIDConflict) {
+			t.Errorf("an owner preferring %s uid = %d, %v; want ErrEFSHomeUIDConflict", name, got, err)
+		}
 	}
 
 	if _, known, _ := a.ReadEFSHomeUID(t.Context(), 1, 3); known {

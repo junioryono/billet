@@ -260,3 +260,27 @@ func TestARefusalQuotesNoneOfTheCallersCredential(t *testing.T) {
 		}
 	}
 }
+
+// A REDIRECT IS NEVER FOLLOWED: it would replay the signed request to wherever it pointed.
+func TestAnSTSRedirectIsNeverFollowed(t *testing.T) {
+	t.Parallel()
+
+	var followed atomic.Bool
+
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { followed.Store(true) }))
+	t.Cleanup(elsewhere.Close)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(srv.Close)
+
+	if _, _, err := client(srv).AssumeRoleWithPolicy(t.Context(), "arn:aws:iam::123456789012:role/r", "s", "{}",
+		time.Hour); err == nil {
+		t.Fatal("a redirect was answered as a credential")
+	}
+
+	if followed.Load() {
+		t.Error("the redirect was followed, replaying the signed request")
+	}
+}

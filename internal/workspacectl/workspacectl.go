@@ -158,8 +158,10 @@ type Controller struct {
 	homes      Homes
 	homesState map[string]*computeHome
 	homesNext  int
-	// homeStartSpent is the wall-clock time this pass's starts have spent making homes.
+	// homeStartSpent is the wall-clock time this pass's starts have spent making homes, and
+	// startHomes the home made for each start not yet answered.
 	homeStartSpent time.Duration
+	startHomes     map[string]startHomeMade
 }
 
 // Option configures a Controller.
@@ -219,6 +221,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
 		tokens:     map[string]*computeTokens{},
 		homesState: map[string]*computeHome{},
+		startHomes: map[string]startHomeMade{},
 	}
 
 	for _, opt := range opts {
@@ -231,6 +234,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 	}
 
 	c.Computes = computes
+	c.Computes.homes = c.homes
 
 	return c, nil
 }
@@ -630,7 +634,7 @@ func (c *Controller) Pass(ctx context.Context) error {
 	// compute proved gone or stopped by it.
 	errs := []error{
 		c.renewTokens(ctx), c.renewHomes(ctx), c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx),
-		c.computes(ctx), c.renewTokens(ctx), c.views(ctx), c.idle(ctx),
+		c.computes(ctx), c.renewTokens(ctx), c.renewHomes(ctx), c.views(ctx), c.idle(ctx),
 	}
 
 	// THE SWEEP RUNS ON ITS OWN INTERVAL WHETHER OR NOT EVERY STORE ANSWERED, so a

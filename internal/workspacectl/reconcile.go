@@ -824,6 +824,12 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	body.Deliveries = deliveries
 
+	// ITS NAME, FOR ITS AGENT'S REMOTE CONTROL TITLE, only to a process that reads it: one
+	// a version behind takes the start as it did.
+	if target.Wire >= nodeapi.VersionHomes {
+		body.Name = ws.Name
+	}
+
 	res, started, err := c.Start(ctx, cmp, kind, body)
 	if err != nil || !started {
 		return err

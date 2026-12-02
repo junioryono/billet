@@ -30,6 +30,12 @@ func (f *fakeHomes) Backend() string { return config.HomesEFS }
 
 func (f *fakeHomes) RenewAfter() time.Duration { return f.renew }
 
+func (f *fakeHomes) Named(_ context.Context, ws workspace.Workspace) (nodeapi.HomeDelivery, bool, error) {
+	return nodeapi.HomeDelivery{Backend: config.HomesEFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7},
+		EFS: &nodeapi.EFSHomeDelivery{FileSystem: "fs-0123456789abcdef0", Region: "us-west-2",
+			AccessPoint: "fsap-0123456789abcdef0"}}, ws.ID != "", nil
+}
+
 func (f *fakeHomes) Home(_ context.Context, _ workspace.Workspace, _ workspace.Compute) (nodeapi.HomeDelivery, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -209,6 +215,16 @@ func TestANewNodeProcessIsDeliveredTheHomeAgainAtOnce(t *testing.T) {
 	if got := wire.homesSent(nodeapi.CommandWorkspaceDeliver); len(got) != 1 {
 		t.Fatalf("a node's new process was delivered %d homes, want one at once", len(got))
 	}
+
+	// FENCED TO THE PROCESS IT WAS MADE FOR.
+	wire.mu.Lock()
+	for idx, c := range wire.asked {
+		if c.Kind == nodeapi.CommandWorkspaceDeliver && c.Workspace.Deliveries.Has(nodeapi.DeliveryHome) &&
+			wire.askedIncarnations[idx] != "inc-2" {
+			t.Errorf("the renewal was fenced to %q, want inc-2, the process it was made for", wire.askedIncarnations[idx])
+		}
+	}
+	wire.mu.Unlock()
 
 	passes(t, ctl, 1)
 
