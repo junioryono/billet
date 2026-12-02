@@ -674,7 +674,7 @@ func (r runner) home() (string, func(), error) {
 		}
 	}
 
-	return dir, func() { _ = remove() }, nil
+	return dir, func() { _ = remove() }, nil //nolint:errcheck // a home left behind holds nothing of the clone
 }
 
 // run runs git with args in dir, answering its standard error, bounded, and its error.
