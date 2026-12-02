@@ -590,19 +590,9 @@ func (t *Tunnel) Dial(ctx context.Context) (*tls.Conn, error) {
 	id, targets := t.id, slices.Clone(t.targets)
 	t.mu.Unlock()
 
-	der, err := certificate(t.key, id, t.now(), !t.noAccessPoint)
+	conf, err := t.clientConfig(id)
 	if err != nil {
 		return nil, err
-	}
-
-	conf := &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		ServerName:   id.ServerName(),
-		RootCAs:      t.roots,
-		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: t.key}},
-		// THE CHAIN, ONCE VERIFIED, ENDS AT ONE OF AMAZON'S ROOTS: a name another
-		// authority in the node's pool vouched for is not a mount target's.
-		VerifyConnection: func(cs tls.ConnectionState) error { return endsAt(cs, t.anchors) },
 	}
 
 	var errs []error
@@ -617,6 +607,25 @@ func (t *Tunnel) Dial(ctx context.Context) (*tls.Conn, error) {
 	}
 
 	return nil, fmt.Errorf("efstunnel: no mount target answered: %w", errors.Join(errs...))
+}
+
+// clientConfig is the TLS a connection to a mount target is made with, a guest's or a
+// probe's: a client certificate made now under the credential id names.
+func (t *Tunnel) clientConfig(id Identity) (*tls.Config, error) {
+	der, err := certificate(t.key, id, t.now(), !t.noAccessPoint)
+	if err != nil {
+		return nil, err
+	}
+
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		ServerName:   id.ServerName(),
+		RootCAs:      t.roots,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: t.key}},
+		// THE CHAIN, ONCE VERIFIED, ENDS AT ONE OF AMAZON'S ROOTS: a name another
+		// authority in the node's pool vouched for is not a mount target's.
+		VerifyConnection: func(cs tls.ConnectionState) error { return endsAt(cs, t.anchors) },
+	}, nil
 }
 
 func (t *Tunnel) dialOne(ctx context.Context, target netip.Addr, conf *tls.Config) (*tls.Conn, error) {

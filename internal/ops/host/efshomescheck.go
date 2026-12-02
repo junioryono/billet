@@ -75,7 +75,7 @@ func checkEFSHomes(ctx context.Context, env cli.Env, cfg *config.Config, uids ef
 		return fmt.Errorf("server.workspaces.homes.efs: could not read the check access point's uid: %w", err)
 	}
 
-	reportErr := reportEFSHomes(ctx, env, e, deployment, checkUID, skipNetwork,
+	targets, reportErr := reportEFSHomes(ctx, env, e, deployment, checkUID, skipNetwork,
 		awsefs.New(e.Region, e.EFSEndpoint, creds, nil), awssts.New(e.Region, e.STSEndpoint, creds, nil))
 
 	// THE NODES' TUNNELS, from the ledger alone, which maintenance does not take away.
@@ -91,7 +91,18 @@ func checkEFSHomes(ctx context.Context, env cli.Env, cfg *config.Config, uids ef
 			"probes: %w", err))
 	}
 
-	return errors.Join(reportErr, reportEFSHomeProbes(env, e.FileSystemID, nodes, probes, time.Now()))
+	probeErr := reportEFSHomeProbes(env, e.FileSystemID, targets, nodes, probes, time.Now())
+
+	// ADVISORY DURING MAINTENANCE: an upgrade's own check runs before the controller that
+	// asks the nodes is the new one, and a node's answer is old or older than the probe's
+	// wire until it is; refusing the upgrade would refuse what makes them answer.
+	if probeErr != nil && skipNetwork {
+		fmt.Fprintf(env.Stdout, "         (during maintenance this is reported, not refused: %v)\n", probeErr)
+
+		probeErr = nil
+	}
+
+	return errors.Join(reportErr, probeErr)
 }
 
 // efsUIDs reads what the ledger recorded of the EFS homes: the allocator, or a test's.
@@ -101,6 +112,10 @@ type efsUIDs interface {
 	EFSHomeProbes(ctx context.Context) ([]alloc.EFSHomeProbe, error)
 }
 
+// efsProbeSkew is how far ahead of this host's clock an answer may be dated before the two
+// clocks are taken to disagree.
+const efsProbeSkew = time.Minute
+
 // efsProbeStale is how old a node's last answer may be: three of the controller's probes,
 // asked every ten minutes, missed. An older answer is could-not-tell, never reached.
 const efsProbeStale = 30 * time.Minute
@@ -108,13 +123,15 @@ const efsProbeStale = 30 * time.Minute
 // reportEFSHomeProbes judges each node that runs workspaces by its last probe of the EFS
 // homes (#1184): every mount target reached over the tunnel's TLS, from this file system,
 // within efsProbeStale. A node with no answer, an old one, one of another file system or
-// one older than the probe's wire is could-not-tell, which fails as no does.
+// one older than the probe's wire is could-not-tell, which fails as no does. targets is
+// the mount targets EFS lists now, nil when they were not read (maintenance, or a failed
+// read already reported): each must be one the answer reached.
 //
 // "REACHED OVER TLS", NEVER MORE: an NFS NULL call answers before any operation is
 // authorised, so whether the tunnel's credential would be refused on another owner's
 // access point is not what a probe shows.
-func reportEFSHomeProbes(env cli.Env, fileSystem string, nodes []alloc.WorkspaceNode, probes []alloc.EFSHomeProbe,
-	now time.Time,
+func reportEFSHomeProbes(env cli.Env, fileSystem string, targets []string, nodes []alloc.WorkspaceNode,
+	probes []alloc.EFSHomeProbe, now time.Time,
 ) error {
 	byNode := map[string]alloc.EFSHomeProbe{}
 
@@ -138,8 +155,11 @@ func reportEFSHomeProbes(env cli.Env, fileSystem string, nodes []alloc.Workspace
 
 		switch {
 		case n.Wire < nodeapi.VersionHomesProbe:
-			errs = append(errs, fmt.Errorf("node %s speaks wire %d, older than the probe's %d, so whether it reaches "+
-				"the homes could not be told; upgrade it", n.Name, n.Wire, nodeapi.VersionHomesProbe))
+			// SAID, NOT REFUSED: a node older than the probe is upgraded after its control
+			// plane, and a check that refused it would refuse that order. Its tunnel is
+			// could-not-tell, and the line says so.
+			fmt.Fprintf(env.Stdout, "         node %s speaks wire %d, older than the probe's %d: whether it reaches "+
+				"the homes could not be told; upgrade it\n", n.Name, n.Wire, nodeapi.VersionHomesProbe)
 
 			continue
 		case !ok:
@@ -159,22 +179,47 @@ func reportEFSHomeProbes(env cli.Env, fileSystem string, nodes []alloc.Workspace
 				p.ProbedAt.UTC().Format(time.RFC3339), efsProbeStale))
 
 			continue
+		case p.ProbedAt.After(now.Add(efsProbeSkew)):
+			// LATER THAN NOW: this host's clock and the controller's disagree, and how old the
+			// answer is could not be told.
+			errs = append(errs, fmt.Errorf("node %s's last answer is dated %s, later than this host's clock, so "+
+				"how old it is could not be told", n.Name, p.ProbedAt.UTC().Format(time.RFC3339)))
+
+			continue
 		}
 
-		var reached []string
+		var (
+			reached []string
+			failed  bool
+			asked   = map[string]bool{}
+		)
 
 		for _, t := range p.Targets {
+			asked[t.Target.String()] = true
+
 			if t.Outcome == nodeapi.ProbeReached {
 				reached = append(reached, t.Target.String())
 
 				continue
 			}
 
+			failed = true
+
 			errs = append(errs, fmt.Errorf("node %s did not reach mount target %s: %s", n.Name, t.Target,
 				probeMeaning(t.Outcome)))
 		}
 
-		if len(reached) == len(p.Targets) {
+		// EVERY MOUNT TARGET EFS LISTS NOW: one added since the answer was never asked.
+		for _, t := range targets {
+			if !asked[t] {
+				failed = true
+
+				errs = append(errs, fmt.Errorf("node %s's last answer did not ask mount target %s, so whether it "+
+					"reaches it could not be told", n.Name, t))
+			}
+		}
+
+		if !failed {
 			fmt.Fprintf(env.Stdout, "         node %s reached %s over TLS, %s ago\n", n.Name,
 				strings.Join(reached, ", "), now.Sub(p.ProbedAt).Round(time.Second))
 		}
@@ -207,9 +252,11 @@ func probeMeaning(outcome string) string {
 	}
 }
 
+// reportEFSHomes judges the file system as every mint does, and answers the mount targets
+// EFS listed, nil when they were not read.
 func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, deployment string, checkUID int64,
 	skipNetwork bool, efs efsHomesAPI, sts efshome.Assumer,
-) error {
+) ([]string, error) {
 	uids := e.EffectiveUIDs()
 
 	fmt.Fprintf(env.Stdout, "homes    efs %s in %s, owners' uids from %d to %d\n", e.FileSystemID, e.Region,
@@ -218,7 +265,7 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, d
 	if skipNetwork {
 		fmt.Fprintln(env.Stdout, "         (the file system is not asked during maintenance)")
 
-		return nil
+		return nil, nil
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -226,7 +273,7 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, d
 
 	fs, err := efs.DescribeFileSystem(ctx, e.FileSystemID)
 	if err != nil {
-		return fmt.Errorf("server.workspaces.homes.efs: could not read %s: %w", e.FileSystemID, err)
+		return nil, fmt.Errorf("server.workspaces.homes.efs: could not read %s: %w", e.FileSystemID, err)
 	}
 
 	policy, policyErr := efs.FileSystemPolicy(ctx, e.FileSystemID)
@@ -239,8 +286,10 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, d
 	}
 
 	if len(errs) > 0 && errors.Is(errs[0], app.ErrEFSNoOwnARN) {
-		return fmt.Errorf("server.workspaces.homes.efs: %w", errs[0])
+		return nil, fmt.Errorf("server.workspaces.homes.efs: %w", errs[0])
 	}
+
+	var targets []string
 
 	if mts, err := efs.MountTargets(ctx, e.FileSystemID); err != nil {
 		errs = append(errs, fmt.Errorf("could not list %s's mount targets: %w", e.FileSystemID, err))
@@ -248,6 +297,7 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, d
 		errs = append(errs, fmt.Errorf("%s has no available mount target with an IPv4 address, so no node could "+
 			"mount a home", e.FileSystemID))
 	} else {
+		targets = up
 		fmt.Fprintf(env.Stdout, "         mount targets %s\n", strings.Join(up, ", "))
 	}
 
@@ -272,9 +322,9 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, d
 	}
 
 	if err := errors.Join(errs...); err != nil {
-		return fmt.Errorf("server.workspaces.homes.efs: this control plane cannot prove an owner's home would be "+
-			"confined to them: %w", err)
+		return targets, fmt.Errorf("server.workspaces.homes.efs: this control plane cannot prove an owner's home "+
+			"would be confined to them: %w", err)
 	}
 
-	return nil
+	return targets, nil
 }

@@ -1731,7 +1731,9 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 		// lease, and a search should not wait out a destroy or an upgrade. NOR THE LOOP
 		// FOR A READ: with every slot taken it is answered busy at once, since a destroy
 		// behind it matters more, and a reader can ask again.
-		if cmd.Kind == nodeapi.CommandReadLog {
+		// A PROBE OF THE EFS HOMES THE SAME (#1184): it makes a tunnel of its own and
+		// touches no compute, and the plane's answer is bounded by its own wait.
+		if cmd.Kind == nodeapi.CommandReadLog || cmd.Kind == nodeapi.CommandHomesProbe {
 			if !reads.tryStart(run) {
 				err := reportOutcome(ctx, launchCtx, c, compute, log, &custody, cmd, nodeapi.CommandResult{
 					ID: cmd.ID, Error: "this node is reading as many logs as it may; ask again",
@@ -2130,6 +2132,12 @@ func execute(
 			// plane below it never sends either, and the answer would carry what it cannot read.
 			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
 				cmd.Kind, nodeapi.VersionWorkspaceClone, negotiated)
+		case (cmd.Kind == nodeapi.CommandHomesProbe || cmd.Workspace.HomeProbe != nil) &&
+			negotiated < nodeapi.VersionHomesProbe:
+			// A PROBE OF THE EFS HOMES ONLY ON THE WIRE THAT CARRIES IT (#1184): a plane below it
+			// never sends one, and its answer would carry what that plane cannot read.
+			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
+				cmd.Kind, nodeapi.VersionHomesProbe, negotiated)
 		case cmd.Kind == nodeapi.CommandBrowserLaunch && negotiated < nodeapi.VersionBrowserSessions:
 			// A BROWSER SESSION ONLY ON THE WIRE THAT CARRIES IT (#1022): a plane below it
 			// never sends one, and its answer would carry what that plane cannot read.

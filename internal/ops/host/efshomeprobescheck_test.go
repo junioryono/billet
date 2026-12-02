@@ -2,6 +2,7 @@ package host
 
 import (
 	"bytes"
+	"context"
 	"net/netip"
 	"strings"
 	"testing"
@@ -9,8 +10,44 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
 )
+
+// probeLedger is the ledger the check reads: a node that runs workspaces, at the probe's
+// wire, which has not answered a probe.
+type probeLedger struct{}
+
+func (probeLedger) ReadEFSHomeUID(context.Context, int64, int64) (int64, bool, error) {
+	return 0, false, nil
+}
+
+func (probeLedger) WorkspaceNodes(context.Context) ([]alloc.WorkspaceNode, error) {
+	return []alloc.WorkspaceNode{{Name: "node-a", Runs: true, Wire: nodeapi.VersionHomesProbe}}, nil
+}
+
+func (probeLedger) EFSHomeProbes(context.Context) ([]alloc.EFSHomeProbe, error) { return nil, nil }
+
+// DURING MAINTENANCE A NODE'S UNPROVED TUNNEL IS REPORTED AND NEVER REFUSED: an upgrade's
+// own check runs before the controller that asks the nodes is the new one, so refusing
+// would refuse the upgrade that makes them answer. Outside maintenance it refuses.
+func TestTheNodesTunnelsAreAdvisoryDuringMaintenance(t *testing.T) {
+	t.Parallel()
+
+	e := checkEFSConfig()
+	cfg := &config.Config{Server: &config.ServerConfig{IdentityDir: t.TempDir(),
+		Workspaces: &config.WorkspacesConfig{Homes: &config.HomesConfig{Backend: config.HomesEFS, EFS: &e}}}}
+
+	var out bytes.Buffer
+
+	if err := checkEFSHomes(t.Context(), cli.Env{Stdout: &out}, cfg, probeLedger{}, true); err != nil {
+		t.Fatalf("during maintenance a node's unproved tunnel refused the check: %v", err)
+	}
+
+	if !strings.Contains(out.String(), "reported, not refused") || !strings.Contains(out.String(), "node-a") {
+		t.Errorf("during maintenance the check said %q, without the node's tunnel", out.String())
+	}
+}
 
 // A NODE'S TUNNEL IS PROVED ONLY BY ITS OWN RECENT ANSWER, OF THIS FILE SYSTEM, EVERY TARGET
 // REACHED: anything else is a refusal naming the node, and a node that runs no workspace,
@@ -36,10 +73,12 @@ func TestTheCheckJudgesEachNodesTunnelByItsLastAnswer(t *testing.T) {
 		return p
 	}
 
+	targets := []string{a.String(), b.String()}
+
 	run := func(nodes []alloc.WorkspaceNode, probes []alloc.EFSHomeProbe) (string, error) {
 		var out bytes.Buffer
 
-		err := reportEFSHomeProbes(cli.Env{Stdout: &out}, fs, nodes, probes, now)
+		err := reportEFSHomeProbes(cli.Env{Stdout: &out}, fs, targets, nodes, probes, now)
 
 		return out.String(), err
 	}
@@ -64,6 +103,13 @@ func TestTheCheckJudgesEachNodesTunnelByItsLastAnswer(t *testing.T) {
 		t.Errorf("with no node the check answered %v and said %q", err, out)
 	}
 
+	// A NODE OLDER THAN THE PROBE'S WIRE IS SAID, NEVER REFUSED: it is upgraded after its
+	// control plane, and a check that refused it would refuse that order.
+	if out, err := run([]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe-1)}, nil); err != nil ||
+		!strings.Contains(out, "older than the probe's") || !strings.Contains(out, "could not be told") {
+		t.Errorf("a node older than the probe answered %v and said %q", err, out)
+	}
+
 	for name, c := range map[string]struct {
 		nodes  []alloc.WorkspaceNode
 		probes []alloc.EFSHomeProbe
@@ -76,13 +122,18 @@ func TestTheCheckJudgesEachNodesTunnelByItsLastAnswer(t *testing.T) {
 		"another file system": {[]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe)},
 			[]alloc.EFSHomeProbe{probe("node-a", "fs-00000000000000000", time.Minute, nodeapi.ProbeReached)},
 			"last probed against fs-00000000000000000"},
-		"an older wire": {[]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe-1)},
-			[]alloc.EFSHomeProbe{probe("node-a", fs, time.Minute, nodeapi.ProbeReached)}, "older than the probe's"},
 		"a target unreachable": {[]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe)},
 			[]alloc.EFSHomeProbe{probe("node-a", fs, time.Minute, nodeapi.ProbeReached, nodeapi.ProbeUnreachable)},
 			"did not reach mount target 10.2.1.10: no TCP connection"},
 		"a target refused at TLS": {[]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe)},
-			[]alloc.EFSHomeProbe{probe("node-a", fs, time.Minute, nodeapi.ProbeTLS)}, "its TLS handshake failed"},
+			[]alloc.EFSHomeProbe{probe("node-a", fs, time.Minute, nodeapi.ProbeTLS, nodeapi.ProbeReached)},
+			"its TLS handshake failed"},
+		"a mount target added since": {[]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe)},
+			[]alloc.EFSHomeProbe{probe("node-a", fs, time.Minute, nodeapi.ProbeReached)},
+			"did not ask mount target 10.2.1.10"},
+		"an answer from the future": {[]alloc.WorkspaceNode{node("node-a", nodeapi.VersionHomesProbe)},
+			[]alloc.EFSHomeProbe{probe("node-a", fs, -10*time.Minute, nodeapi.ProbeReached, nodeapi.ProbeReached)},
+			"later than this host's clock"},
 	} {
 		if _, err := run(c.nodes, c.probes); err == nil || !strings.Contains(err.Error(), c.says) {
 			t.Errorf("%s: the check answered %v, want it refused saying %q", name, err, c.says)

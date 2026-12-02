@@ -48,6 +48,17 @@ func (h *EFSHomes) Probe(ctx context.Context) (*nodeapi.HomeProbe, error) {
 		return nil, err
 	}
 
+	// THE PROOF IT WAS MINTED UNDER MUST STILL BE THE LIVE ONE once the mint answers, as a
+	// home's must; and it is recorded nowhere, so Current never takes it for a home's.
+	h.mu.Lock()
+	live := h.proved.seq == fs.seq && !h.proved.at.IsZero() && h.now().Before(h.proved.at.Add(fileSystemProofLife))
+	h.mu.Unlock()
+
+	if !live {
+		return nil, fmt.Errorf("app: %s's proof did not outlive the mint of the probe's credential, which is "+
+			"made again", h.cfg.FileSystemID)
+	}
+
 	return &nodeapi.HomeProbe{EFS: &nodeapi.EFSHomeDelivery{
 		FileSystem: h.cfg.FileSystemID, Region: h.cfg.Region, AccessPoint: ap.ID, AccessPointARN: ap.ARN,
 		MountTargets: slices.Clone(fs.targets), UID: uid,
@@ -56,6 +67,42 @@ func (h *EFSHomes) Probe(ctx context.Context) (*nodeapi.HomeProbe, error) {
 		SessionToken:    nodeapi.NewCredential(cred.Credentials.SessionToken),
 		ExpiresAt:       cred.Expiration,
 	}}, nil
+}
+
+// adoptCheckUID is the uid the ledger records for billet's check access point, read before
+// a listing is judged: and when it records none (a ledger restored from before the check
+// access point was made), the uid the one access point at the check's root made under this
+// deployment's check token forces, given to the check as an owner's survivor's is, so the
+// judge does not refuse billet's own access point and every home with it. 0 for none.
+func (h *EFSHomes) adoptCheckUID(ctx context.Context, aps []efshome.AccessPoint) (int64, error) {
+	uid, known, err := h.ledger.ReadEFSHomeUID(ctx, 0, 0)
+	if err != nil || known {
+		return uid, err
+	}
+
+	req := alloc.EFSUIDRequest{Range: h.cfg.EffectiveUIDs()}
+	survivors := 0
+
+	for _, ap := range aps {
+		if ap.PosixUser == nil {
+			continue
+		}
+
+		req.InUse = append(req.InUse, ap.PosixUser.UID)
+
+		if ap.RootPath == efshome.CheckRoot && efshome.IsCheckToken(ap.ClientToken, h.deployment, h.cfg.FileSystemID) {
+			req.Prefer = ap.PosixUser.UID
+			survivors++
+		}
+	}
+
+	// NONE: nothing to adopt, and the judge refuses any access point at the check root.
+	// MORE THAN ONE: which is billet's is the operator's to say.
+	if survivors != 1 {
+		return 0, nil
+	}
+
+	return h.ledger.EFSCheckUID(ctx, req)
 }
 
 // checkUID is the check access point's uid, given the first time against what EFS
@@ -91,7 +138,6 @@ func (h *EFSHomes) ensureCheck(ctx context.Context) (alloc.EFSHomeAccessPoint, i
 	}
 
 	spec := efshome.CheckSpec(h.cfg.FileSystemID, uid)
-	token := efshome.CheckClientToken(h.deployment, h.cfg.FileSystemID)
 
 	recorded, found, err := h.ledger.ReadEFSHomeAccessPoint(ctx, h.cfg.FileSystemID, 0, 0)
 	if err != nil {
@@ -111,28 +157,12 @@ func (h *EFSHomes) ensureCheck(ctx context.Context) (alloc.EFSHomeAccessPoint, i
 	}
 
 	if !found {
-		made, err := h.efs.CreateAccessPoint(ctx, spec, token, map[string]string{
-			efshome.TagName: "billet-homes-check", efshome.TagDeployment: h.deployment,
-		})
-
-		api, isAPI := errors.AsType[*awsefs.APIError](err)
-
-		switch {
-		case isAPI && api.Status == http.StatusConflict && api.Code == awsefs.ErrAlreadyExists.Code:
-			if made, err = h.byClientToken(ctx, token, api.AccessPointID); err != nil {
-				return alloc.EFSHomeAccessPoint{}, 0, err
-			}
-		case err != nil:
-			return alloc.EFSHomeAccessPoint{}, 0, err
-		}
-
-		// READ BACK ALWAYS, and waited on while it is being made.
-		if ap, err = h.settledCheck(ctx, made.ID); err != nil {
+		if ap, err = h.createCheck(ctx, spec, uid); err != nil {
 			return alloc.EFSHomeAccessPoint{}, 0, err
 		}
 	}
 
-	if err := h.proveCheck(spec, token, uid, ap); err != nil {
+	if err := h.proveCheck(spec, uid, ap); err != nil {
 		return alloc.EFSHomeAccessPoint{}, 0, err
 	}
 
@@ -144,6 +174,95 @@ func (h *EFSHomes) ensureCheck(ctx context.Context) (alloc.EFSHomeAccessPoint, i
 	}
 
 	return rec, uid, nil
+}
+
+// createCheck makes billet's check access point under the first of its client tokens that
+// names none removed, read back and waited on.
+//
+// NO OTHER ACCESS POINT FORCES ITS UID, read now, before it is made: a uid the ledger gave
+// the check on another file system, or before a ledger was restored, may be forced here by
+// an owner's home, and the check's credential would act as that owner. And the file
+// system's proof is dropped once it is made, so the mint after it lists everything again.
+func (h *EFSHomes) createCheck(ctx context.Context, spec efshome.Spec, uid int64) (efshome.AccessPoint, error) {
+	aps, err := h.listJudged(ctx)
+	if err != nil {
+		return efshome.AccessPoint{}, fmt.Errorf("app: list %s's access points before making billet's check "+
+			"access point: %w", h.cfg.FileSystemID, err)
+	}
+
+	var own []string
+
+	for _, ap := range aps {
+		switch {
+		case ap.PosixUser == nil || ap.PosixUser.UID != uid:
+		case ap.RootPath == efshome.CheckRoot && efshome.IsCheckToken(ap.ClientToken, h.deployment,
+			h.cfg.FileSystemID):
+			own = append(own, ap.ID)
+		default:
+			return efshome.AccessPoint{}, fmt.Errorf("app: access point %s already forces uid %d, the one the "+
+				"ledger records for billet's check access point, so none is made", ap.ID, uid)
+		}
+	}
+
+	defer h.dropProof()
+
+	// ONE MADE BEFORE UNDER A CHECK TOKEN, at the check's root and its uid, is billet's own
+	// (a ledger restored from before it was recorded), and is proved and recorded rather
+	// than made again beside it. Two are the operator's to tell apart.
+	switch len(own) {
+	case 0:
+	case 1:
+		return h.settledCheck(ctx, own[0])
+	default:
+		return efshome.AccessPoint{}, fmt.Errorf("app: %d access points at billet's check root force uid %d, and "+
+			"which is billet's is the operator's to say", len(own), uid)
+	}
+
+	for gen := range efshome.MaxTokenGenerations + 1 {
+		token := efshome.CheckClientTokenAt(h.deployment, h.cfg.FileSystemID, gen)
+
+		made, err := h.efs.CreateAccessPoint(ctx, spec, token, map[string]string{
+			efshome.TagName: "billet-homes-check", efshome.TagDeployment: h.deployment,
+		})
+
+		api, isAPI := errors.AsType[*awsefs.APIError](err)
+		fresh := err == nil
+
+		switch {
+		case isAPI && api.Status == http.StatusConflict && api.Code == awsefs.ErrAlreadyExists.Code:
+			if made, err = h.byClientToken(ctx, token, api.AccessPointID); err != nil {
+				return efshome.AccessPoint{}, err
+			}
+		case err != nil:
+			return efshome.AccessPoint{}, err
+		}
+
+		// READ BACK ALWAYS, and waited on while it is being made.
+		ap, err := h.settledCheck(ctx, made.ID)
+
+		switch {
+		case notFound(err) && (fresh || !h.goneLongEnough(made.ID)):
+			// JUST MADE, OR NAMED AND NOT YET LONG GONE: not yet visible is not removed.
+			return efshome.AccessPoint{}, fmt.Errorf("app: billet's check access point %s is not found yet, and is "+
+				"asked again", made.ID)
+		case notFound(err):
+			// A TOKEN EFS STILL BINDS TO A CHECK ACCESS POINT REMOVED SINCE: the next
+			// generation makes it again.
+			continue
+		case err != nil:
+			return efshome.AccessPoint{}, err
+		}
+
+		if ap.ClientToken != token {
+			return efshome.AccessPoint{}, fmt.Errorf("app: access point %s, named for the check's client token, "+
+				"was not made under it", ap.ID)
+		}
+
+		return ap, nil
+	}
+
+	return efshome.AccessPoint{}, fmt.Errorf("app: every one of billet's %d check client tokens names an access "+
+		"point removed outside billet", efshome.MaxTokenGenerations+1)
 }
 
 // settledCheck is the check access point id described once it is no longer being made,
@@ -183,8 +302,8 @@ func (h *EFSHomes) settledCheck(ctx context.Context, id string) (efshome.AccessP
 // deployment's check token, judged as the file system's judge judges it at the uid the
 // ledger gave it, available, and exactly the check's spec. Anything else drops the file
 // system's proof and refuses the probe.
-func (h *EFSHomes) proveCheck(spec efshome.Spec, token string, uid int64, ap efshome.AccessPoint) error {
-	if ap.ClientToken != token {
+func (h *EFSHomes) proveCheck(spec efshome.Spec, uid int64, ap efshome.AccessPoint) error {
+	if !efshome.IsCheckToken(ap.ClientToken, h.deployment, h.cfg.FileSystemID) {
 		h.dropProof()
 
 		return fmt.Errorf("app: access point %s is not billet's check access point: it was not made under this "+

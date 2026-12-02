@@ -18,10 +18,13 @@ import (
 // (migration 109, #1184): the file system it was asked of, when the answer came, and each
 // mount target's outcome, nodeapi's closed set.
 type EFSHomeProbe struct {
-	Node       string
-	FileSystem string
-	ProbedAt   time.Time
-	Targets    []EFSHomeProbeTarget
+	Node string
+	// Incarnation is the node process that answered; only the one the node presents now
+	// may record an answer, and only its answer is listed.
+	Incarnation string
+	FileSystem  string
+	ProbedAt    time.Time
+	Targets     []EFSHomeProbeTarget
 }
 
 // EFSHomeProbeTarget is one mount target's outcome.
@@ -41,14 +44,20 @@ func (a *Allocator) RecordEFSHomeProbe(ctx context.Context, p EFSHomeProbe) erro
 	switch {
 	case err != nil:
 		return err
-	case p.Node == "" || p.FileSystem == "":
-		return errors.New("alloc: an EFS home probe names its node and its file system")
+	case p.Node == "" || p.Incarnation == "" || p.FileSystem == "":
+		return errors.New("alloc: an EFS home probe names its node, the process that answered and its file system")
 	}
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
-		if err := state.WriteQueries(tx).UpsertEFSHomeProbe(ctx, ledgerdb.UpsertEFSHomeProbeParams{Node: p.Node,
-			FileSystemID: p.FileSystem, Outcomes: packed, ProbedAt: ts(a.now())}); err != nil {
+		n, err := state.WriteQueries(tx).UpsertEFSHomeProbe(ctx, ledgerdb.UpsertEFSHomeProbeParams{Node: p.Node,
+			Incarnation: p.Incarnation, FileSystemID: p.FileSystem, Outcomes: packed, ProbedAt: ts(a.now())})
+
+		switch {
+		case err != nil:
 			return fmt.Errorf("alloc: record node %s's EFS home probe: %w", p.Node, err)
+		case n == 0:
+			return fmt.Errorf("alloc: node %s no longer presents the process that answered its EFS home probe, "+
+				"which is not recorded", p.Node)
 		}
 
 		return nil

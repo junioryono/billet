@@ -66,17 +66,10 @@ func (t *Tunnel) Probe(ctx context.Context) ([]ProbeResult, error) {
 	id, targets := t.id, slices.Clone(t.targets)
 	t.mu.Unlock()
 
-	der, err := certificate(t.key, id, t.now(), !t.noAccessPoint)
+	// THE TLS A GUEST'S CONNECTION IS MADE WITH, and within the same bound per target.
+	conf, err := t.clientConfig(id)
 	if err != nil {
 		return nil, err
-	}
-
-	conf := &tls.Config{
-		MinVersion:       tls.VersionTLS12,
-		ServerName:       id.ServerName(),
-		RootCAs:          t.roots,
-		Certificates:     []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: t.key}},
-		VerifyConnection: func(cs tls.ConnectionState) error { return endsAt(cs, t.anchors) },
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, probeBound)
@@ -99,7 +92,12 @@ func (t *Tunnel) Probe(ctx context.Context) ([]ProbeResult, error) {
 
 // probeOne is one target's outcome: "" for a NULL call answered with success.
 func (t *Tunnel) probeOne(ctx context.Context, target netip.Addr, conf *tls.Config) string {
-	raw, err := t.dial(ctx, "tcp", net.JoinHostPort(target.String(), fmt.Sprint(Port)))
+	// A GUEST'S CONNECTION IS GIVEN dialBound TO CONNECT AND SHAKE HANDS, and a target that
+	// takes longer is one its tunnel would pass over, so the probe's is no longer.
+	dialCtx, cancel := context.WithTimeout(ctx, dialBound)
+	defer cancel()
+
+	raw, err := t.dial(dialCtx, "tcp", net.JoinHostPort(target.String(), fmt.Sprint(Port)))
 	if err != nil {
 		return timedOut(ctx, ProbeUnreachable)
 	}
@@ -110,7 +108,7 @@ func (t *Tunnel) probeOne(ctx context.Context, target netip.Addr, conf *tls.Conf
 	defer stop()
 
 	conn := tls.Client(raw, conf)
-	if err := conn.HandshakeContext(ctx); err != nil {
+	if err := conn.HandshakeContext(dialCtx); err != nil {
 		return timedOut(ctx, ProbeTLS)
 	}
 
@@ -175,7 +173,11 @@ func nullCall(conn io.ReadWriter) error {
 }
 
 // readNullReply reads one record's reply to the call xid: one fragment, bounded, an
-// accepted reply whose verifier it passes over and whose status is success.
+// accepted reply whose verifier it passes over and whose status is success, and nothing
+// after it, since NULL's result is void.
+//
+// A REPLY IN SEVERAL FRAGMENTS IS REFUSED: one of 24 bytes is never split by a server,
+// and refusing it fails a probe that might have reached, never passes one that did not.
 func readNullReply(r io.Reader, xid uint32) error {
 	var mark [4]byte
 	if _, err := io.ReadFull(r, mark[:]); err != nil {
@@ -209,7 +211,7 @@ func readNullReply(r io.Reader, xid uint32) error {
 	padded := (verifierLen + 3) &^ 3
 	at := 20 + padded
 
-	if uint32(len(body)) < at+4 || binary.BigEndian.Uint32(body[at:]) != acceptSuccess {
+	if uint32(len(body)) != at+4 || binary.BigEndian.Uint32(body[at:]) != acceptSuccess {
 		return errNotAnswered
 	}
 

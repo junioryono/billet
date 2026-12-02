@@ -102,11 +102,41 @@ func TokenOwnedBy(token, deployment, fileSystem string, owner agentauth.Owner) b
 // removed outside billet before a start is refused for it.
 const MaxTokenGenerations = 8
 
-// CheckClientToken is ClientToken for the check access point.
+// CheckClientToken is ClientToken for the check access point, at generation 0.
 func CheckClientToken(deployment, fileSystem string) string {
+	return CheckClientTokenAt(deployment, fileSystem, 0)
+}
+
+// CheckClientTokenAt is the check access point's client token at a generation, for the
+// same reason an owner's has them: a token EFS still binds to a check access point removed
+// outside billet names one that no longer exists.
+func CheckClientTokenAt(deployment, fileSystem string, generation int) string {
 	sum := sha256.Sum256([]byte("billet-efs-check\x00" + deployment + "\x00" + fileSystem))
 
-	return "billet-" + hex.EncodeToString(sum[:20])
+	token := "billet-" + hex.EncodeToString(sum[:20])
+	if generation > 0 {
+		token += "-" + strconv.Itoa(generation)
+	}
+
+	return token
+}
+
+// IsCheckToken reports whether token is one of the check access point's client tokens on
+// fileSystem, of any generation.
+func IsCheckToken(token, deployment, fileSystem string) bool {
+	base := CheckClientToken(deployment, fileSystem)
+	if token == base {
+		return true
+	}
+
+	gen, ok := strings.CutPrefix(token, base+"-")
+	if !ok {
+		return false
+	}
+
+	n, err := strconv.Atoi(gen)
+
+	return err == nil && n > 0 && n <= MaxTokenGenerations && strconv.Itoa(n) == gen
 }
 
 // HomeTag is the billet:home tag's value: the owner's ids.

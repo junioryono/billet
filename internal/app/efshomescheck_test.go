@@ -3,7 +3,9 @@ package app
 import (
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/efshome"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/workspace"
@@ -73,6 +75,119 @@ func TestTheProbeIsTheCheckAccessPointMintedReadOnly(t *testing.T) {
 	home, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
 	if err != nil || home.EFS.UID == uid {
 		t.Errorf("an owner's home beside the check access point is %+v, %v", home.EFS, err)
+	}
+}
+
+// A LEDGER RESTORED FROM BEFORE THE CHECK ACCESS POINT WAS MADE ADOPTS ITS UID, as an
+// owner's survivor's is: the access point EFS still holds at the check's root under this
+// deployment's check token is billet's own, and every home goes on being made and minted
+// rather than the file system's judge refusing it.
+func TestARestoredLedgerAdoptsTheCheckAccessPointsUID(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, _ := testEFSHomes(t)
+
+	probe, err := h.Probe(t.Context())
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+
+	// THE LEDGER RESTORED FROM BEFORE: no uid for the owner nobody is, no access point.
+	restored := newHomesAllocator(t)
+	h.ledger = restored
+	h.dropProof()
+
+	home, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
+	if err != nil {
+		t.Fatalf("an owner's home on a restored ledger: %v", err)
+	}
+
+	uid, known, err := restored.ReadEFSHomeUID(t.Context(), 0, 0)
+	if err != nil || !known || uid != probe.EFS.UID {
+		t.Errorf("the restored ledger gives the check uid %d (%v, %v), want the one EFS forces, %d", uid, known, err,
+			probe.EFS.UID)
+	}
+
+	if home.EFS.UID == probe.EFS.UID {
+		t.Error("an owner was given the check access point's uid")
+	}
+
+	again, err := h.Probe(t.Context())
+	if err != nil || again.EFS.AccessPoint != probe.EFS.AccessPoint || efs.created != 2 {
+		t.Errorf("the probe on a restored ledger is %+v (%v) after %d access points made, want the same check "+
+			"access point and the owner's", again, err, efs.created)
+	}
+}
+
+// A CHECK ACCESS POINT REMOVED OUTSIDE BILLET, WHOSE TOKEN EFS STILL BINDS, IS MADE AGAIN
+// UNDER THE NEXT GENERATION once it has been gone long enough, and not before: a token that
+// names an access point not found may only not be visible yet.
+func TestARemovedCheckAccessPointIsMadeAgainUnderItsNextToken(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, _ := testEFSHomes(t)
+
+	clock := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	h.now = func() time.Time { return clock }
+
+	probe, err := h.Probe(t.Context())
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+
+	efs.mu.Lock()
+	efs.burned = map[string]string{efs.points[probe.EFS.AccessPoint].ClientToken: probe.EFS.AccessPoint}
+	delete(efs.points, probe.EFS.AccessPoint)
+	efs.mu.Unlock()
+
+	if _, err := h.Probe(t.Context()); err == nil || efs.created != 1 {
+		t.Fatalf("a check token naming an access point just not found = %v, %d made; want could-not-tell", err,
+			efs.created)
+	}
+
+	clock = clock.Add(goneSettle + time.Second)
+
+	again, err := h.Probe(t.Context())
+	if err != nil || again.EFS.AccessPoint == probe.EFS.AccessPoint || efs.created != 2 {
+		t.Fatalf("a check access point whose token names a removed one = %+v, %v; want made again", again, err)
+	}
+
+	efs.mu.Lock()
+	token := efs.points[again.EFS.AccessPoint].ClientToken
+	efs.mu.Unlock()
+
+	if token != efshome.CheckClientTokenAt("d1", efsTestFS, 1) || again.EFS.UID != probe.EFS.UID {
+		t.Errorf("the check made again carries token %q and uid %d, want the next generation at uid %d", token,
+			again.EFS.UID, probe.EFS.UID)
+	}
+}
+
+// THE CHECK ACCESS POINT IS NEVER MADE AT A UID AN OWNER'S HOME ALREADY FORCES: a uid the
+// ledger gave the check before a restore, or on another file system, would make the
+// check's credential act as that owner.
+func TestTheCheckAccessPointIsNeverMadeAtAnOwnersUID(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, _ := testEFSHomes(t)
+
+	home, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{})
+	if err != nil {
+		t.Fatalf("Home: %v", err)
+	}
+
+	// THE LEDGER GIVES THE CHECK THE OWNER'S UID, as one restored from elsewhere might.
+	restored := newHomesAllocator(t)
+	if _, err := restored.EFSCheckUID(t.Context(), alloc.EFSUIDRequest{Range: h.cfg.EffectiveUIDs(),
+		Prefer: home.EFS.UID, InUse: []int64{home.EFS.UID}}); err != nil {
+		t.Fatalf("give the check the owner's uid: %v", err)
+	}
+
+	h.ledger = restored
+	h.dropProof()
+
+	if _, err := h.Probe(t.Context()); err == nil || efs.created != 1 {
+		t.Fatalf("the check access point was made at owner %d's uid %d (%v, %d made)", 7, home.EFS.UID, err,
+			efs.created)
 	}
 }
 

@@ -31,7 +31,28 @@ func probingController(t *testing.T) (*scriptedWire, *fakeHomes, *tokenClock, *a
 	}}
 	homes.mu.Unlock()
 
+	presents(t, a, wire, "inc-1")
+
 	return wire, homes, clock, a, func() { passes(t, ctl, 1) }
+}
+
+// presents has the node present a process, to the wire and in the ledger alike, as a
+// registration does: only the process the ledger records may record a probe.
+func presents(t *testing.T, a *alloc.Allocator, wire *scriptedWire, incarnation string) {
+	t.Helper()
+
+	if _, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
+		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
+		WireMin: nodeapi.MinVersion, WireMax: alloc.WorkspaceWireVersion, WireVersion: alloc.WorkspaceWireVersion,
+		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore, SuspendsWorkspaces: true,
+		Incarnation: incarnation,
+	}); err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	wire.mu.Lock()
+	wire.incarnation = incarnation
+	wire.mu.Unlock()
 }
 
 // EVERY EFS NODE PROVES ITS TUNNEL AT ITS REGISTRATION AND EVERY TEN MINUTES AFTER: its
@@ -68,14 +89,21 @@ func TestEveryEFSNodeIsAskedToProveItsTunnel(t *testing.T) {
 		t.Errorf("the node was not probed again after ten minutes: %d probes", n)
 	}
 
-	wire.mu.Lock()
-	wire.incarnation = "inc-2"
-	wire.mu.Unlock()
+	presents(t, a, wire, "inc-2")
+
+	// ITS PREDECESSOR'S ANSWER IS NOT ITS OWN.
+	if got, err := a.EFSHomeProbes(t.Context()); err != nil || len(got) != 0 {
+		t.Errorf("a node registered again has %+v (%v) for its answer, want none until it answers", got, err)
+	}
 
 	pass()
 
 	if n := wire.count(nodeapi.CommandHomesProbe); n != 3 {
 		t.Errorf("a new process was not probed at once: %d probes", n)
+	}
+
+	if got, err := a.EFSHomeProbes(t.Context()); err != nil || len(got) != 1 {
+		t.Errorf("the new process's answer was not recorded: %+v, %v", got, err)
 	}
 }
 

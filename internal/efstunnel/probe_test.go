@@ -173,6 +173,49 @@ func TestAClosedTunnelProbesNothing(t *testing.T) {
 // THE NULL CALL IS ONC RPC'S, as RFC 5531 frames it for NFS 4: one last fragment of ten
 // words, a CALL of version 2 to program 100003 version 4 procedure 0, with no credential
 // and no verifier.
+// A NULL REPLY IS SUCCESS ONLY AS ONE WHOLE RECORD ENDING AT ITS STATUS: its verifier is
+// passed over, padded to a word, and anything after the status, a record in several
+// fragments or another xid is not an answer.
+func TestANullReplyIsReadExactly(t *testing.T) {
+	t.Parallel()
+
+	const xid = 7
+
+	record := func(last bool, words ...uint32) []byte {
+		out := make([]byte, 4+4*len(words))
+
+		mark := uint32(4 * len(words))
+		if last {
+			mark |= lastFragment
+		}
+
+		binary.BigEndian.PutUint32(out, mark)
+
+		for i, w := range words {
+			binary.BigEndian.PutUint32(out[4+4*i:], w)
+		}
+
+		return out
+	}
+
+	for name, c := range map[string]struct {
+		reply []byte
+		ok    bool
+	}{
+		"success":                 {record(true, xid, rpcReply, msgAccepted, 0, 0, acceptSuccess), true},
+		"a verifier of 5 bytes":   {record(true, xid, rpcReply, msgAccepted, 1, 5, 0xffffffff, 0xff000000, acceptSuccess), true},
+		"a word after the status": {record(true, xid, rpcReply, msgAccepted, 0, 0, acceptSuccess, 0), false},
+		"another status":          {record(true, xid, rpcReply, msgAccepted, 0, 0, 2), false},
+		"another xid":             {record(true, xid+1, rpcReply, msgAccepted, 0, 0, acceptSuccess), false},
+		"a first fragment":        {record(false, xid, rpcReply, msgAccepted, 0, 0, acceptSuccess), false},
+		"a call, not a reply":     {record(true, xid, rpcCall, msgAccepted, 0, 0, acceptSuccess), false},
+	} {
+		if err := readNullReply(bytes.NewReader(c.reply), xid); (err == nil) != c.ok {
+			t.Errorf("%s: read as %v, want success %v", name, err, c.ok)
+		}
+	}
+}
+
 func TestTheNullCallIsNFS4s(t *testing.T) {
 	t.Parallel()
 

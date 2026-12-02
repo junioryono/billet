@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/junioryono/billet/internal/config"
 )
 
 // A NODE'S PROBE IS KEPT WHOLE AND READ BACK AS IT WAS, a newer one replacing it; one
@@ -14,7 +16,12 @@ func TestANodesEFSHomeProbeIsKeptWhole(t *testing.T) {
 
 	a := homesAllocator(t)
 
-	first := EFSHomeProbe{Node: "node-a", FileSystem: "fs-0123456789abcdef0", Targets: []EFSHomeProbeTarget{
+	for _, n := range []string{"node-a", "node-b"} {
+		mustRegister(t, a, NodeRegistration{Name: n, Provider: config.ProviderFirecracker, VCPU: 4,
+			Memory: 8 * config.GiB, Incarnation: n + "-1"})
+	}
+
+	first := EFSHomeProbe{Node: "node-a", Incarnation: "node-a-1", FileSystem: "fs-0123456789abcdef0", Targets: []EFSHomeProbeTarget{
 		{Target: netip.MustParseAddr("10.2.0.10"), Outcome: "reached"},
 		{Target: netip.MustParseAddr("10.2.1.10"), Outcome: "tls"},
 	}}
@@ -23,7 +30,7 @@ func TestANodesEFSHomeProbeIsKeptWhole(t *testing.T) {
 		t.Fatalf("RecordEFSHomeProbe: %v", err)
 	}
 
-	other := EFSHomeProbe{Node: "node-b", FileSystem: "fs-0123456789abcdef0", Targets: []EFSHomeProbeTarget{
+	other := EFSHomeProbe{Node: "node-b", Incarnation: "node-b-1", FileSystem: "fs-0123456789abcdef0", Targets: []EFSHomeProbeTarget{
 		{Target: netip.MustParseAddr("10.2.0.10"), Outcome: "unreachable"},
 	}}
 
@@ -57,20 +64,33 @@ func TestANodesEFSHomeProbeIsKeptWhole(t *testing.T) {
 	}
 
 	for name, p := range map[string]EFSHomeProbe{
-		"no node":          {FileSystem: "fs-0123456789abcdef0", Targets: other.Targets},
-		"no file system":   {Node: "node-c", Targets: other.Targets},
-		"no target":        {Node: "node-c", FileSystem: "fs-0123456789abcdef0"},
-		"an ipv6 target":   {Node: "node-c", FileSystem: "fs-0123456789abcdef0", Targets: []EFSHomeProbeTarget{{Target: netip.MustParseAddr("fd00::1"), Outcome: "reached"}}},
-		"another outcome":  {Node: "node-c", FileSystem: "fs-0123456789abcdef0", Targets: []EFSHomeProbeTarget{{Target: netip.MustParseAddr("10.2.0.10"), Outcome: "proved"}}},
-		"too many targets": {Node: "node-c", FileSystem: "fs-0123456789abcdef0", Targets: make([]EFSHomeProbeTarget, maxProbeTargets+1)},
+		"no node":          {Incarnation: "node-b-1", FileSystem: "fs-0123456789abcdef0", Targets: other.Targets},
+		"no process":       {Node: "node-b", FileSystem: "fs-0123456789abcdef0", Targets: other.Targets},
+		"another process":  {Node: "node-b", Incarnation: "node-b-0", FileSystem: "fs-0123456789abcdef0", Targets: first.Targets},
+		"an unknown node":  {Node: "node-c", Incarnation: "node-c-1", FileSystem: "fs-0123456789abcdef0", Targets: other.Targets},
+		"no file system":   {Node: "node-b", Incarnation: "node-b-1", Targets: other.Targets},
+		"no target":        {Node: "node-b", Incarnation: "node-b-1", FileSystem: "fs-0123456789abcdef0"},
+		"an ipv6 target":   {Node: "node-b", Incarnation: "node-b-1", FileSystem: "fs-0123456789abcdef0", Targets: []EFSHomeProbeTarget{{Target: netip.MustParseAddr("fd00::1"), Outcome: "reached"}}},
+		"another outcome":  {Node: "node-b", Incarnation: "node-b-1", FileSystem: "fs-0123456789abcdef0", Targets: []EFSHomeProbeTarget{{Target: netip.MustParseAddr("10.2.0.10"), Outcome: "proved"}}},
+		"too many targets": {Node: "node-b", Incarnation: "node-b-1", FileSystem: "fs-0123456789abcdef0", Targets: make([]EFSHomeProbeTarget, maxProbeTargets+1)},
 	} {
 		if err := a.RecordEFSHomeProbe(t.Context(), p); err == nil {
 			t.Errorf("a probe with %s was recorded", name)
 		}
 	}
 
-	if got, err := a.EFSHomeProbes(t.Context()); err != nil || len(got) != 2 {
+	if got, err := a.EFSHomeProbes(t.Context()); err != nil || len(got) != 2 ||
+		!reflect.DeepEqual(got[1].Targets, other.Targets) {
 		t.Errorf("after the refusals the probes are %+v, %v: a refused one was written", got, err)
+	}
+
+	// A NODE THAT REGISTERS AGAIN HAS NO ANSWER until its new process gives one: its
+	// predecessor's says nothing about it now.
+	mustRegister(t, a, NodeRegistration{Name: "node-a", Provider: config.ProviderFirecracker, VCPU: 4,
+		Memory: 8 * config.GiB, Incarnation: "node-a-2"})
+
+	if got, err := a.EFSHomeProbes(t.Context()); err != nil || len(got) != 1 || got[0].Node != "node-b" {
+		t.Errorf("after node-a registered again the probes are %+v, %v, want node-b's alone", got, err)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
@@ -23,18 +24,21 @@ import (
 // homeProbeEvery is how often a node's tunnel is proved again.
 const homeProbeEvery = 10 * time.Minute
 
-// homeProbeRetry is how soon a probe that got no usable answer is asked again of the same
-// process.
+// homeProbeRetry is how soon a probe that got no usable answer is first asked again of the
+// same process, doubled after each such answer up to homeProbeEvery.
 const homeProbeRetry = time.Minute
 
-// homeProbeBudget bounds one pass's probes, all nodes together, so a node that stalls never
-// holds the controller's loop longer.
-const homeProbeBudget = time.Minute
+// homeProbeBudget bounds one pass's probes, every node asked at once: the node's own bound
+// on a probe, 15 s, and room for its command loop to reach it. A node busy past it is
+// asked again later, and the pass is never held longer.
+const homeProbeBudget = 20 * time.Second
 
-// homeProbed is what this process asked of a node's process, and when it asks again.
+// homeProbed is what this process asked of a node's process, when it asks again, and how
+// long it waits after a probe that got no usable answer.
 type homeProbed struct {
 	incarnation string
 	next        time.Time
+	backoff     time.Duration
 }
 
 // probeHomes asks every node due a probe, within the pass's budget, under one probe made
@@ -50,6 +54,18 @@ func (c *Controller) probeHomes(ctx context.Context) error {
 	}
 
 	now := c.now()
+
+	// WHAT THIS PROCESS ASKED OF A NODE NO LONGER LISTED IS FORGOTTEN.
+	listed := map[string]bool{}
+	for _, n := range nodes {
+		listed[n.Name] = true
+	}
+
+	for name := range c.homeProbes {
+		if !listed[name] {
+			delete(c.homeProbes, name)
+		}
+	}
 
 	var due []nodeplane.WorkspaceTarget
 
@@ -78,7 +94,7 @@ func (c *Controller) probeHomes(ctx context.Context) error {
 	switch {
 	case err != nil:
 		for _, t := range due {
-			c.homeProbes[t.Node] = homeProbed{incarnation: t.Incarnation, next: now.Add(homeProbeRetry)}
+			c.probeFailed(t)
 		}
 
 		return fmt.Errorf("make the EFS homes' probe: %w", err)
@@ -86,24 +102,44 @@ func (c *Controller) probeHomes(ctx context.Context) error {
 		return nil
 	}
 
+	// EVERY DUE NODE AT ONCE, so one whose command loop is busy holds nobody else's answer.
+	answers := make([]error, len(due))
+
+	var wg sync.WaitGroup
+
+	for i, t := range due {
+		wg.Go(func() { answers[i] = c.probeNode(ctx, t, *probe) })
+	}
+
+	wg.Wait()
+
 	var errs []error
 
-	for _, t := range due {
-		if ctx.Err() != nil {
-			break
-		}
-
-		if err := c.probeNode(ctx, t, *probe); err != nil {
-			c.homeProbes[t.Node] = homeProbed{incarnation: t.Incarnation, next: now.Add(homeProbeRetry)}
-			errs = append(errs, fmt.Errorf("probe node %s's EFS homes: %w", t.Node, err))
+	for i, t := range due {
+		if answers[i] != nil {
+			c.probeFailed(t)
+			errs = append(errs, fmt.Errorf("probe node %s's EFS homes: %w", t.Node, answers[i]))
 
 			continue
 		}
 
-		c.homeProbes[t.Node] = homeProbed{incarnation: t.Incarnation, next: now.Add(homeProbeEvery)}
+		// FROM WHEN THE ANSWER CAME, never from when the pass began.
+		c.homeProbes[t.Node] = homeProbed{incarnation: t.Incarnation, next: c.now().Add(homeProbeEvery)}
 	}
 
 	return errors.Join(errs...)
+}
+
+// probeFailed asks t's process again after the backoff, doubled since its last usable
+// answer, from now.
+func (c *Controller) probeFailed(t nodeplane.WorkspaceTarget) {
+	backoff := homeProbeRetry
+
+	if p, asked := c.homeProbes[t.Node]; asked && p.incarnation == t.Incarnation && p.backoff > 0 {
+		backoff = min(2*p.backoff, homeProbeEvery)
+	}
+
+	c.homeProbes[t.Node] = homeProbed{incarnation: t.Incarnation, next: c.now().Add(backoff), backoff: backoff}
 }
 
 // probeNode asks one node's process the probe and records its answer, refusing one that is
@@ -124,7 +160,7 @@ func (c *Controller) probeNode(ctx context.Context, t nodeplane.WorkspaceTarget,
 		return err
 	}
 
-	rec := alloc.EFSHomeProbe{Node: t.Node, FileSystem: probe.EFS.FileSystem}
+	rec := alloc.EFSHomeProbe{Node: t.Node, Incarnation: t.Incarnation, FileSystem: probe.EFS.FileSystem}
 
 	for _, p := range res.Workspace.Probes {
 		addr, err := netip.ParseAddr(p.Target)

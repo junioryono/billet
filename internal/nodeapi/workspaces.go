@@ -262,6 +262,16 @@ type HomeProbe struct {
 	EFS *EFSHomeDelivery `json:"efs"`
 }
 
+// LogValue renders a probe without its credential: a JSON handler given the probe itself
+// would otherwise write the wire's encoding, which carries it.
+func (p HomeProbe) LogValue() slog.Value {
+	if p.EFS == nil {
+		return slog.GroupValue()
+	}
+
+	return slog.GroupValue(slog.Any("efs", *p.EFS))
+}
+
 // Check refuses a probe a node could not make as written. Its words name a field, never a
 // credential.
 func (p HomeProbe) Check() error {

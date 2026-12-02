@@ -6,11 +6,13 @@
 -- credential, and records what the node answered here, so `billet check`, which opens no
 -- wire, can say which nodes reach the homes and which do not.
 --
--- ONE ROW A NODE, its whole answer in it: the file system it was asked of, when the answer
--- came, and each mount target's outcome, packed by alloc in one column, so a probe is one
--- statement and a node's answer is never half written. A newer answer replaces it. A
--- node never asked, or never answering, has no row or an old one, which `billet check`
--- reads as could-not-tell, never as reached.
+-- ONE ROW A NODE, its whole answer in it: the node process that answered (its
+-- incarnation), the file system it was asked of, when the answer came, and each mount
+-- target's outcome, packed by alloc in one column, so a probe is one statement and a node's
+-- answer is never half written. A newer answer replaces it, and only the process the node
+-- presents now may write one. A node never asked, never answering, or registered again
+-- since, has no row, an old one or one of another process, which `billet check` reads as
+-- could-not-tell, never as reached.
 --
 -- NO FOREIGN KEYS, for the reason migration 86 gives.
 --
@@ -20,6 +22,7 @@
 -- +billet:statement
 CREATE TABLE efs_home_probes (
     node TEXT NOT NULL PRIMARY KEY,
+    incarnation TEXT NOT NULL,
     file_system_id TEXT NOT NULL,
     outcomes TEXT NOT NULL,
     probed_at TEXT NOT NULL

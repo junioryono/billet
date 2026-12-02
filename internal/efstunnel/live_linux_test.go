@@ -201,13 +201,20 @@ func TestLiveAnOwnersHomeIsTheirsAlone(t *testing.T) {
 		idB := idA
 		idB.AccessPoint = e.apB
 
+		// WHAT WAS SEEN, LITERALLY: only a TLS refusal or a NULL call answered otherwise than
+		// with success is EFS deciding; a target not reached, or one that timed out, says
+		// nothing about the credential, and the measurement is inconclusive.
 		switch reason := probe(idB); reason {
 		case "":
 			t.Logf("MEASURED: EFS answers an NFS NULL call under A's credential naming B's access point; a probe " +
 				"proves reach and TLS, not the credential")
+		case ProbeTLS, ProbeRefused:
+			t.Logf("MEASURED: under A's credential naming B's access point the probe ended at %q, having reached A's "+
+				"own the same way just before; whether that is EFS refusing the credential is the stage it names",
+				reason)
 		default:
-			t.Logf("MEASURED: EFS refuses an NFS NULL call under A's credential naming B's access point (%s); a "+
-				"reached probe shows the credential was taken", reason)
+			t.Logf("INCONCLUSIVE: under A's credential naming B's access point the probe ended at %q, which says "+
+				"nothing about the credential; measure again", reason)
 		}
 	})
 

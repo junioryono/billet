@@ -248,7 +248,7 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 		return efsProof{}, fmt.Errorf("app: could not list %s's access points: %w", h.cfg.FileSystemID, err)
 	}
 
-	checkUID, _, err := h.ledger.ReadEFSHomeUID(ctx, 0, 0)
+	checkUID, err := h.adoptCheckUID(ctx, aps)
 	if err != nil {
 		return efsProof{}, err
 	}
@@ -364,7 +364,7 @@ func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment, fileSystem stri
 					"%d, the one the ledger records for it", ap.ID, ap.PosixUser.UID, checkUID))
 
 				continue
-			case named && ap.ClientToken != efshome.CheckClientToken(deployment, fileSystem):
+			case named && !efshome.IsCheckToken(ap.ClientToken, deployment, fileSystem):
 				errs = append(errs, fmt.Errorf("access point %s is at billet's check root and was not made under "+
 					"this deployment's check client token", ap.ID))
 
@@ -597,7 +597,7 @@ func (h *EFSHomes) listJudged(ctx context.Context) ([]efshome.AccessPoint, error
 		return nil, err
 	}
 
-	checkUID, _, err := h.ledger.ReadEFSHomeUID(ctx, 0, 0)
+	checkUID, err := h.adoptCheckUID(ctx, aps)
 	if err != nil {
 		// A LISTING NOT JUDGED IS NOT ONE THAT AGREES: the proof goes with it.
 		h.dropProof()
