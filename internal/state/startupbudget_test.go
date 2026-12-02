@@ -108,7 +108,9 @@ func TestOnlyTheTestLedgerMigratesShortOfTheSchema(t *testing.T) {
 }
 
 // AND THE WALK SEES THE NEW FIELD'S WRITES as it sees the budget's: the
-// permitted two pass, and a write anywhere else is seen.
+// option's own body passes, and a write anywhere else is seen, a handle
+// literal in openDir included, since the bound is the open's migration's
+// argument and never a handle's.
 func TestTheSchemaThroughScanSeesTheFieldSetDirectly(t *testing.T) {
 	t.Parallel()
 
@@ -118,7 +120,7 @@ func WithSchemaThrough(version int) OpenOption {
 	return func(m *openMode) { m.schemaThrough = version }
 }
 
-func openDir() { db := &DB{schemaThrough: mode.schemaThrough} }
+func openDir() { moved, err := db.migrate(startupCtx, mode.schemaThrough) }
 `)
 
 	if writes := fieldWrites(t, map[string][]byte{budgetDeclaration: permitted}, throughField); len(writes) != 0 {
@@ -155,6 +157,12 @@ func openDir() { db := &DB{schemaThrough: mode.schemaThrough} }
 			"func open(m *openMode) { *m = openMode(shadow{false, 3}) }\n",
 		"a converted anonymous struct": "package state\n\n" +
 			"func open(m *openMode) { *m = openMode(struct {\n\tadmin bool\n\tschemaThrough int\n}{false, 3}) }\n",
+		"a handle literal from the mode":    "package state\n\nfunc openDir() { _ = &DB{schemaThrough: mode.schemaThrough} }\n",
+		"a parenthesised alias of the mode": "package state\n\ntype alternate = (openMode)\n",
+		"a literal of a parenthesised alias": "package state\n\ntype openMode struct {\n\tadmin bool\n\tschemaThrough int\n}\n\n" +
+			"func open(m *openMode) { *m = alternate{false, 3} }\n",
+		"a literal of a type parameter": "package state\n\ntype openMode struct {\n\tadmin bool\n\tschemaThrough int\n}\n\n" +
+			"func open[T openMode](m *T) { *m = T{false, 3} }\n",
 		"the option's assignment, elsewhere": "package state\n\n" +
 			"func WithStartupBudget(d time.Duration) OpenOption { return func(m *openMode) { m.schemaThrough = 3 } }\n",
 	} {
@@ -169,6 +177,24 @@ func openDir() { db := &DB{schemaThrough: mode.schemaThrough} }
 	}, throughField.option)
 	if len(uses) != 1 || !strings.HasPrefix(uses[0], "internal/elsewhere/x.go:") {
 		t.Errorf("a method value elsewhere scans as %v, want that one use and not the declaration", uses)
+	}
+
+	// A //line DIRECTIVE NAMES NO FILE BUT ITS OWN: a use elsewhere that claims to
+	// be ledgertest's is placed where it is.
+	remapped := namedUses(t, map[string][]byte{
+		"internal/elsewhere/x.go": []byte("package elsewhere\n\n//line internal/state/ledgertest/ledgertest.go:1\n" +
+			"var behind = state.WithSchemaThrough\n"),
+	}, throughField.option)
+	if len(remapped) != 1 || !strings.HasPrefix(remapped[0], "internal/elsewhere/x.go:") {
+		t.Errorf("a use under a //line directive scans as %v, want it in internal/elsewhere/x.go", remapped)
+	}
+
+	remappedWrite := fieldWrites(t, map[string][]byte{
+		"internal/state/other.go": []byte("package state\n\n//line internal/state/state.go:1\n" +
+			"func promote(m *openMode) { m.schemaThrough = 3 }\n"),
+	}, throughField)
+	if len(remappedWrite) != 1 || !strings.HasPrefix(remappedWrite[0], "internal/state/other.go:") {
+		t.Errorf("a write under a //line directive scans as %v, want it in internal/state/other.go", remappedWrite)
 	}
 }
 
@@ -334,10 +360,11 @@ func openDir() { db := &DB{startupBudget: mode.budget()} }
 // budgetTypes are the types that carry a startup budget.
 var budgetTypes = []string{"openMode", "DB"}
 
-// guardedField is a field of openMode and DB that one test-only option sets:
-// the option whose body may assign it, and the openMode method openDir's handle
-// literal may take it from, or, with no method, the mode's own field of that
-// name.
+// guardedField is a field one test-only option sets: the option whose body may
+// assign it, and the openMode method openDir's handle literal may take it from,
+// or none for a field the handle does not carry (the schema bound is an
+// argument to the open's migration, never a handle's, so a promotion cannot
+// inherit it).
 type guardedField struct {
 	field, option, modeMethod string
 }
@@ -350,11 +377,7 @@ var (
 // fromMode reports whether expr is what openDir's handle literal may set g's
 // field from.
 func (g guardedField) fromMode(expr ast.Expr) bool {
-	if g.modeMethod == "" {
-		return isSelector(expr, "mode", g.field)
-	}
-
-	return isMethodCall(expr, "mode", g.modeMethod)
+	return g.modeMethod != "" && isMethodCall(expr, "mode", g.modeMethod)
 }
 
 // startupBudgetWrites is fieldWrites for the startup budget.
@@ -369,7 +392,8 @@ func startupBudgetWrites(t *testing.T, sources map[string][]byte) []string {
 // a keyed literal that names it, an unkeyed literal of a type that carries it,
 // or an alias of such a type, in a function or a package-level declaration
 // alike. Only g's option's own assignment and openDir's
-// `<field>: mode.<modeMethod>()` are permitted.
+// `<field>: mode.<modeMethod>()` are permitted. Positions are the file's own,
+// never a //line directive's.
 func fieldWrites(t *testing.T, sources map[string][]byte, g guardedField) []string {
 	t.Helper()
 
@@ -377,7 +401,7 @@ func fieldWrites(t *testing.T, sources map[string][]byte, g guardedField) []stri
 
 	var writes []string
 
-	write := func(n ast.Node) { writes = append(writes, fset.Position(n.Pos()).String()) }
+	write := func(n ast.Node) { writes = append(writes, fset.PositionFor(n.Pos(), false).String()) }
 
 	var files []*ast.File
 
@@ -395,8 +419,9 @@ func fieldWrites(t *testing.T, sources map[string][]byte, g guardedField) []stri
 	}
 
 	// HOW MANY FIELDS EACH BUDGET TYPE HAS, from its declaration: an unkeyed
-	// literal with that many elements and no type of its own is refused, since an
-	// element of a slice literal names no type at all.
+	// literal with that many elements is refused unless its type is an array,
+	// slice or map, since an element of a slice literal names no type at all and
+	// a local name can be an alias or a type parameter of the mode.
 	widths := budgetTypeWidths(files)
 	own := budgetStructs(files)
 
@@ -445,17 +470,22 @@ func fieldWrites(t *testing.T, sources map[string][]byte, g guardedField) []stri
 						return true
 					}
 
-					// A LITERAL THAT NAMES ITS TYPE IS JUDGED BY THE NAME; only one
-					// whose type is elided, an element of a slice or map literal, is
-					// judged by its width, which an unrelated []string of as many
-					// elements would otherwise match.
+					// ONLY A LITERAL PROVABLY NOT A STRUCT ESCAPES THE WIDTH RULE: an
+					// array, slice or map literal, which an unrelated []string of as
+					// many elements is. Any other unkeyed literal of a budget type's
+					// width is refused whatever its type is spelled as, because a
+					// local name can be an alias of the mode, a parenthesised one, or
+					// a type parameter constrained to it.
+					_, array := node.Type.(*ast.ArrayType)
+					_, dict := node.Type.(*ast.MapType)
+
 					if id, ok := node.Type.(*ast.Ident); ok && slices.Contains(budgetTypes, id.Name) {
 						write(node)
-					} else if node.Type == nil && slices.Contains(widths, len(node.Elts)) {
+					} else if !array && !dict && slices.Contains(widths, len(node.Elts)) {
 						write(node)
 					}
 				case *ast.TypeSpec:
-					if id, ok := node.Type.(*ast.Ident); ok && slices.Contains(budgetTypes, id.Name) {
+					if id, ok := ast.Unparen(node.Type).(*ast.Ident); ok && slices.Contains(budgetTypes, id.Name) {
 						write(node)
 					}
 				case *ast.StructType:
@@ -612,7 +642,8 @@ func startupBudgetUses(t *testing.T, sources map[string][]byte) ([]string, bool)
 // namedUses lists every place the sources name option, as file:line:column,
 // except its declared name in budgetDeclaration. Every identifier counts, so a
 // selector, a bare name under a dot import, a method value and a same-named
-// wrapper are each a use.
+// wrapper are each a use. Positions are the file's own, never a //line
+// directive's, so a use cannot claim to be in the permitted file.
 func namedUses(t *testing.T, sources map[string][]byte, option string) []string {
 	t.Helper()
 
@@ -638,7 +669,7 @@ func namedUses(t *testing.T, sources map[string][]byte, option string) []string 
 
 		ast.Inspect(file, func(n ast.Node) bool {
 			if id, ok := n.(*ast.Ident); ok && id.Name == option && id != declared {
-				uses = append(uses, fset.Position(id.Pos()).String())
+				uses = append(uses, fset.PositionFor(id.Pos(), false).String())
 			}
 
 			return true

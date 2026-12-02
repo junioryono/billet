@@ -235,7 +235,7 @@ func (db *DB) ClaimController(
 
 		// KEPT ON THE HANDLE as well as joined below, so a later attempt from this
 		// same handle that fails still reports it.
-		promoted, err := db.migrate(ctx)
+		promoted, err := db.migrate(ctx, 0)
 		if promoted != nil {
 			moved = promoted
 			db.unclaimedMove = promoted

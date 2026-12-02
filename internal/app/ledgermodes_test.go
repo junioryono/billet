@@ -60,6 +60,33 @@ func TestEachLedgerModeIsTheOpenItsNameSays(t *testing.T) {
 		t.Fatalf("the decision read or the report created a ledger: %v", err)
 	}
 
+	// THE OPERATOR OPEN IS NOT THE DECISION READ, told apart on the empty
+	// directory without a migration: behind a maintenance fence the operator
+	// open reaches the fence and is refused by it, where the decision read
+	// answers there is no ledger before it looks.
+	fence := state.MaintenanceFencePath(dir)
+	if err := os.WriteFile(fence, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if db, err := OpenLedger(t.Context(), cfg, LedgerOperator); !errors.Is(err, state.ErrMaintenance) {
+		closeUnexpected(t, db)
+		t.Fatalf("the operator open of an empty, fenced directory answered %v, want state.ErrMaintenance", err)
+	}
+
+	if db, err := OpenLedger(t.Context(), cfg, LedgerDecision); !errors.Is(err, ErrNoLedgerYet) {
+		closeUnexpected(t, db)
+		t.Fatalf("the decision read of an empty, fenced directory answered %v, want ErrNoLedgerYet", err)
+	}
+
+	if err := os.Remove(fence); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Lstat(state.LedgerPath(dir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an open refused by the fence created a ledger: %v", err)
+	}
+
 	// A LEDGER ONE MIGRATION BEHIND, not the empty directory: the operator open
 	// migrates what it finds, and migrating one version proves that without the
 	// whole set inside the production startup budget (#1130). Creating a ledger
