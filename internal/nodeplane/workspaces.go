@@ -175,6 +175,13 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserSessions)
 	}
 
+	// A CONTEXT'S SAVE, AND A START THAT RESTORES ONE, ONLY TO A PROCESS THAT CARRIES
+	// CONTEXTS (VersionBrowserContexts, #1023): an older one would ignore the profile and
+	// start a fresh browser the session takes for its context, and refuses the save by kind.
+	if kind == nodeapi.CommandBrowserSave || (body.Browser != nil && body.Browser.Profile != nil) {
+		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserContexts)
+	}
+
 	if fence.MinWire > pend.minWire {
 		pend.minWire = fence.MinWire
 	}
@@ -216,6 +223,19 @@ func (p *Plane) WorkspaceCommand(
 // names no session or no identity, or whose egress is not said open with no network, and
 // a browser start on any other command (#1022).
 func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) error {
+	// A SAVE NAMES ITS SESSION AND NOTHING A START SAYS: it stops the browser that runs,
+	// whatever it was started with.
+	if kind == nodeapi.CommandBrowserSave {
+		switch b := body.Browser; {
+		case b == nil || workspace.CheckID(b.Session) != nil || workspace.CheckID(body.Compute) != nil:
+			return fmt.Errorf("nodeplane: a %s names its session and its compute by their ids", kind)
+		case b.Identity != "" || b.Learn || b.Open || b.Profile != nil:
+			return fmt.Errorf("nodeplane: a %s names its session alone", kind)
+		}
+
+		return nil
+	}
+
 	if kind != nodeapi.CommandBrowserLaunch {
 		if body.Browser != nil {
 			return fmt.Errorf("nodeplane: a %s carries a browser session's start, which only a %s does", kind,
@@ -241,6 +261,8 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 	case body.Volume != "" || body.Workspace != "":
 		return fmt.Errorf("nodeplane: a %s names a workspace or its checkout, which a browser session has none of",
 			kind)
+	case b.Profile != nil && !nodeapi.ValidProfile(*b.Profile):
+		return fmt.Errorf("nodeplane: a %s names a profile by a size and a SHA-256, and this one does not", kind)
 	}
 
 	return nil

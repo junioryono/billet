@@ -2017,7 +2017,8 @@ func executePolled(
 func finishedOnceBegun(kind nodeapi.CommandKind) bool {
 	switch kind {
 	case nodeapi.CommandGoldenBuild, nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceResume,
-		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceSuspend, nodeapi.CommandBrowserLaunch:
+		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceSuspend, nodeapi.CommandBrowserLaunch,
+		nodeapi.CommandBrowserSave:
 		return true
 	default:
 		return false
@@ -2065,6 +2066,12 @@ func execute(
 			// never sends one, and its answer would carry what that plane cannot read.
 			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
 				cmd.Kind, nodeapi.VersionBrowserSessions, negotiated)
+		case (cmd.Kind == nodeapi.CommandBrowserSave || (cmd.Workspace.Browser != nil &&
+			cmd.Workspace.Browser.Profile != nil)) && negotiated < nodeapi.VersionBrowserContexts:
+			// A CONTEXT ONLY ON THE WIRE THAT CARRIES IT (#1023): a plane below it never sends
+			// a save or a profile, and the answer would carry what that plane cannot read.
+			res.Error = fmt.Sprintf("command %q carries a browser context, which needs protocol %d, and this "+
+				"registration negotiated %d", cmd.Kind, nodeapi.VersionBrowserContexts, negotiated)
 		default:
 			out := runner.WorkspaceCommand(ctx, cmd.Kind, *cmd.Workspace, draining)
 			out.ID = cmd.ID

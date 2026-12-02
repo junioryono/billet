@@ -104,9 +104,9 @@ func (r *Runner) WorkspaceCommand(
 		return res
 	}
 
-	// A BROWSER START ONLY ON A BROWSER SESSION'S LAUNCH, as the plane refuses it: any
-	// other command carrying one is not what it says.
-	if cmd.Browser != nil && kind != nodeapi.CommandBrowserLaunch {
+	// A BROWSER START ONLY ON A BROWSER SESSION'S LAUNCH, and a save naming its session, as
+	// the plane refuses it: any other command carrying one is not what it says.
+	if cmd.Browser != nil && kind != nodeapi.CommandBrowserLaunch && kind != nodeapi.CommandBrowserSave {
 		res.Error = fmt.Sprintf("the %s carries a browser session's start, which only a browser launch does", kind)
 
 		return res
@@ -147,6 +147,8 @@ func (r *Runner) WorkspaceCommand(
 		err = r.workspaceFind(ctx, cmd, res.Workspace)
 	case nodeapi.CommandBrowserLaunch:
 		err = r.browserLaunch(ctx, cmd, res.Workspace)
+	case nodeapi.CommandBrowserSave:
+		err = r.browserSave(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceDeliver:
 		err = r.workspaceDeliver(ctx, cmd, deliveries, res.Workspace)
 	default:
@@ -763,6 +765,7 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 	if !found {
 		out.Stopped = true
 		r.browsers.forget(cmd.Compute)
+		r.forgetProfiles(cmd.Compute)
 
 		return nil
 	}
@@ -775,9 +778,10 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 	out.Stopped = teardown == provider.TeardownStopped
 
 	// A BROWSER SESSION'S START IS FORGOTTEN WITH ITS VMM: a launch of a new one under
-	// this compute is a new start.
+	// this compute is a new start. Its profiles go with it (#1023).
 	if out.Stopped {
 		r.browsers.forget(cmd.Compute)
+		r.forgetProfiles(cmd.Compute)
 	}
 
 	return nil

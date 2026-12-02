@@ -132,6 +132,9 @@ type Runner struct {
 	// browsers are the browser sessions' starts this process answered (#1022), each by its
 	// compute, so a launch asked again finds the start it answered and answers it again.
 	browsers browserStarts
+	// profiles is where browser contexts' profiles are spooled (#1023, WithBrowserProfiles),
+	// empty for a node that keeps none.
+	profiles string
 	// purging is set while a background purge of discarded storage runs, so a
 	// sweep starts at most one.
 	purging atomic.Bool
@@ -1333,6 +1336,10 @@ func (r *Runner) Recover(ctx context.Context) error {
 		return err
 	}
 	r.recovered.Store(true)
+
+	// BROWSER PROFILES NO SESSION HERE HOLDS ANY LONGER, an earlier process's included,
+	// go too (#1023): a ledger that cannot say removes none.
+	r.sweepProfiles(ctx)
 
 	return nil
 }

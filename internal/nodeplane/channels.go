@@ -737,14 +737,18 @@ func (p *Plane) OpenNodeStream(ctx context.Context, nodeName string, open nodeap
 // (VersionRestoreBarrier), re-read for the process whose channel was chosen.
 func workspaceStream(kind nodeapi.StreamKind) bool {
 	return kind == nodeapi.StreamWorkspaceTerminal || kind == nodeapi.StreamWorkspacePort ||
-		nodeapi.BrowserStream(kind)
+		nodeapi.BrowserStream(kind) || kind == nodeapi.StreamBrowserProfile
 }
 
-// minStreamWire is the oldest wire a stream of kind is opened on: a browser session's
+// minStreamWire is the oldest wire a stream of kind is opened on: a browser context's
+// profile only on one that carries contexts (VersionBrowserContexts), a browser session's
 // only on one that knows them (VersionBrowserSessions, above the barrier's), a
 // workspace's on one that proves its forks (VersionRestoreBarrier).
 func minStreamWire(kind nodeapi.StreamKind) int {
-	if nodeapi.BrowserStream(kind) {
+	switch {
+	case kind == nodeapi.StreamBrowserProfile:
+		return nodeapi.VersionBrowserContexts
+	case nodeapi.BrowserStream(kind):
 		return nodeapi.VersionBrowserSessions
 	}
 
