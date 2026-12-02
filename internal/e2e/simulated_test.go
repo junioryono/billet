@@ -46,6 +46,9 @@ type gatedProvider struct {
 	// holdName, when set, holds only the Destroy of the instance of that name; every other
 	// goes through.
 	holdName string
+	// onEnter, when set, runs as a held Destroy reaches the gate, before it waits: what a
+	// test reads there is what held when the teardown began.
+	onEnter func()
 
 	// elsewhere, when set, hides from List an instance it says runs on another node: two
 	// nodes on one simulated machine would otherwise each list the other's VMMs and sweep
@@ -73,14 +76,17 @@ func (g *gatedProvider) listOnly(elsewhere func(ctx context.Context, name string
 
 // holdDestroysOf arms the gate for the instance named name alone: an orphan's or another
 // job's destroy meanwhile is neither held nor taken for it.
-func (g *gatedProvider) holdDestroysOf(name string) (entered <-chan struct{}, release func()) {
-	entered, release = g.holdDestroys()
-
+func (g *gatedProvider) holdDestroysOf(name string, onEnter func()) (entered <-chan struct{}, release func()) {
 	g.mu.Lock()
-	g.holdName = name
-	g.mu.Unlock()
+	defer g.mu.Unlock()
 
-	return entered, release
+	// ARMED WHOLE UNDER ONE LOCK: a destroy of another instance meanwhile is never taken for
+	// the one named.
+	g.hold = make(chan struct{})
+	g.entered = make(chan struct{}, 1)
+	g.holdName, g.onEnter = name, onEnter
+
+	return g.entered, sync.OnceFunc(func() { close(g.hold) })
 }
 
 // named says the instance id is the one named name.
@@ -107,7 +113,7 @@ func (g *gatedProvider) holdDestroys() (entered <-chan struct{}, release func())
 
 	g.hold = make(chan struct{})
 	g.entered = make(chan struct{}, 1)
-	g.holdName = ""
+	g.holdName, g.onEnter = "", nil
 
 	return g.entered, sync.OnceFunc(func() { close(g.hold) })
 }
@@ -156,11 +162,15 @@ func (g *gatedProvider) awaitInventoryRead(t *testing.T, baseline int64) {
 
 func (g *gatedProvider) Destroy(ctx context.Context, id string) (provider.Teardown, error) {
 	g.mu.Lock()
-	hold, entered, name := g.hold, g.entered, g.holdName
+	hold, entered, name, onEnter := g.hold, g.entered, g.holdName, g.onEnter
 	g.mu.Unlock()
 
 	if hold != nil && name != "" && !g.named(ctx, id, name) {
 		hold = nil
+	}
+
+	if hold != nil && onEnter != nil {
+		onEnter()
 	}
 
 	if hold != nil {

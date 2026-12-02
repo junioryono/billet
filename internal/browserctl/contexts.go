@@ -40,8 +40,6 @@ func newID() (string, error) {
 // session's capacity. What carries a profile to and from a store, sealed, is the
 // assembly's (Profiles): this package holds no key and no store.
 
-// ErrContextsNotConfigured is a session of a context asked of a control plane whose
-// server.browsers.contexts is absent.
 // ErrAnotherStore is a Profiles answer that a version is kept in a store this control plane
 // is not configured with: none of it is read or removed here, and no asking again changes
 // that until the configuration names its store again.
@@ -53,6 +51,8 @@ var ErrAnotherStore = errors.New("browserctl: the version is kept in another sto
 // alone removes what the ledger settled.
 var ErrNotThePack = errors.New("browserctl: the object at the version's key is not its pack")
 
+// ErrContextsNotConfigured is a session of a context asked of a control plane whose
+// server.browsers.contexts is absent.
 var ErrContextsNotConfigured = errors.New("browserctl: this control plane keeps no browser contexts " +
 	"(server.browsers.contexts is not configured)")
 
@@ -290,7 +290,8 @@ func (c *Controller) pushProfile(ctx context.Context, s browser.Session, cmp wor
 	switch {
 	case errors.Is(err, ErrAnotherStore):
 		// ITS VERSION IS IN ANOTHER STORE: this control plane can never restore it.
-		if rerr := c.alloc.RequestBrowserRelease(ctx, s.ID, browser.ReleaseFailedStart, controllerName); rerr != nil {
+		if rerr := c.alloc.RequestBrowserRelease(ctx, s.ID, browser.ReleaseContextUnavailable,
+			controllerName); rerr != nil {
 			return nil, errors.Join(err, rerr)
 		}
 
@@ -482,7 +483,8 @@ func (c *Controller) askSave(ctx context.Context, s browser.Session, cmp workspa
 	res, _, err := c.computes.Ask(ctx, cmp.Node, nodeapi.CommandBrowserSave,
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider,
 			Browser: &nodeapi.BrowserStart{Session: s.ID, Launch: s.Launch, SaveWithin: saveWithin(v.SaveBy, c.now())}},
-		nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: nodeapi.VersionBrowserContexts})
+		nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: nodeapi.VersionBrowserContexts,
+			SaveBy: v.SaveBy})
 	if err != nil || !res.OK {
 		return false, workspacectl.ResultErr(res, err)
 	}

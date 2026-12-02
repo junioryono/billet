@@ -92,6 +92,16 @@ func (r *Runner) browserSave(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 
 	session := cmd.Browser.Session
 
+	// HELD TO WHAT THE PLANE HAD LEFT OF ITS BOUND WHEN THIS PROCESS TOOK IT, from here on,
+	// every lookup included: past it the plane has released the session without its save, and
+	// a stop still waiting would hold this node's command loop for nothing.
+	if within := cmd.Browser.SaveWithin; within > 0 {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(within)*time.Millisecond)
+		defer cancel()
+	}
+
 	path, err := r.profilePath(cmd.Compute, session, profileSaved)
 	if err != nil {
 		return err
@@ -121,16 +131,6 @@ func (r *Runner) browserSave(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		out.Saved = &nodeapi.BrowserSaved{NothingKept: true}
 
 		return nil
-	}
-
-	// HELD TO WHAT THE PLANE HAS LEFT OF ITS BOUND: past it the plane has released the session
-	// without its save, and a stop still waiting would hold this node's command loop for
-	// nothing.
-	if within := cmd.Browser.SaveWithin; within > 0 {
-		var cancel context.CancelFunc
-
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(within)*time.Millisecond)
-		defer cancel()
 	}
 
 	launch, err := r.launchOf(ctx, host, cmd.Compute, name, session, cmd.Browser.Launch)
@@ -373,7 +373,9 @@ func (r *Runner) sweepProfiles(ctx context.Context) {
 }
 
 // earlier says e was last written before this process's runner was made; one that cannot
-// be read is not said to be.
+// be read is not said to be. IT READS THE WALL CLOCK: a clock stepped back after the start
+// can make this process's own staged write look earlier, and that write then fails and is
+// asked again; one stepped forward leaves an earlier process's file for a later sweep (#1193).
 func (r *Runner) earlier(e fs.DirEntry) bool {
 	info, err := e.Info()
 

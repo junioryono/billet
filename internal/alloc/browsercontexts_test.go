@@ -872,3 +872,30 @@ func TestALostSaveIsNeverBegunLater(t *testing.T) {
 	// ANOTHER PERSISTING SESSION IS ITS WRITER NOW.
 	runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
 }
+
+// A SAVE BEGUN WHEN ITS SESSION IS TOLD IT LOST IT FAILS WITH IT: the loss is one answer,
+// never a version still saving beside a session that says it was released without it.
+func TestALostSaveFailsTheVersionAlreadyBegun(t *testing.T) {
+	a, epoch := newContextAllocator(t, nil)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	ring, _, keyID := keyed(t, a)
+	c := newContext(t, a, app, "user-1")
+	dk := withDataKey(t, a, ring, keyID, c.ID)
+
+	s := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+	v := savedVersion(t, a, s, dk.ID)
+
+	if err := a.ReleasedWithoutSave(t.Context(), s.ID, "its bound passed"); err != nil {
+		t.Fatalf("ReleasedWithoutSave: %v", err)
+	}
+
+	got, err := a.BrowserContextVersion(t.Context(), v.ID)
+	if err != nil || got.State != browser.VersionFailed || got.Reason != "its bound passed" {
+		t.Errorf("the version begun reads %+v, %v; want failed for the same reason", got, err)
+	}
+
+	if err := a.MarkContextVersionReady(t.Context(), v.ID, 8192, dk.ID); !errors.Is(err, ErrBadTransition) {
+		t.Errorf("the lost save made ready = %v, want ErrBadTransition", err)
+	}
+}

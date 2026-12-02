@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -69,9 +70,18 @@ func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T)
 				return false
 			}
 
+			// A LEDGER THAT CANNOT SAY HIDES IT: an instance this node is never shown is never
+			// swept, and one that is no compute at all (a job's runner) is this node's.
 			cmp, err := s.alloc.WorkspaceCompute(ctx, id)
 
-			return err == nil && cmp.Node != node
+			switch {
+			case errors.Is(err, alloc.ErrComputeNotFound):
+				return false
+			case err != nil:
+				return true
+			}
+
+			return cmp.Node != node
 		}
 	}
 
@@ -127,8 +137,25 @@ func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T)
 
 	// ITS SAVE HELD AT THE HOST'S TEARDOWN, so a start mid-save is seen.
 	vmm := provider.InstanceName(first.ComputeID)
-	enteredA, releaseA := gate.holdDestroysOf(vmm)
-	enteredB, releaseB := gateB.holdDestroysOf(vmm)
+
+	// WHAT THE LEDGER SAID AS THE TEARDOWN BEGAN, read inside it before it waits.
+	var (
+		atEntry   sync.Mutex
+		readyThen string
+		readErr   error
+	)
+
+	onEnter := func() {
+		v, err := s.alloc.BrowserContext(context.WithoutCancel(t.Context()), c.ID)
+
+		atEntry.Lock()
+		defer atEntry.Unlock()
+
+		readyThen, readErr = v.Context.ReadyVersion, err
+	}
+
+	enteredA, releaseA := gate.holdDestroysOf(vmm, onEnter)
+	enteredB, releaseB := gateB.holdDestroysOf(vmm, onEnter)
 	release := func() { releaseA(); releaseB() }
 	// RELEASED BEFORE THE STACK STOPS on every path, a failure's included: a held destroy
 	// would keep the deferred stop waiting.
@@ -153,8 +180,13 @@ func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T)
 		t.Fatal("no host's teardown began after the release")
 	}
 
-	if v, err := s.alloc.BrowserContext(t.Context(), c.ID); err != nil || v.Context.ReadyVersion == "" {
-		t.Fatalf("the VMM's teardown began with its context reading %+v, %v; want its save READY first", v.Context, err)
+	atEntry.Lock()
+	ready, err := readyThen, readErr
+	atEntry.Unlock()
+
+	if err != nil || ready == "" {
+		t.Fatalf("the VMM's teardown began with its context's READY version %q (%v); want its save READY first",
+			ready, err)
 	}
 
 	release()

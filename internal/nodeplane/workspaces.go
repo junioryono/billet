@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
@@ -62,6 +63,11 @@ type WorkspaceDispatch struct {
 	// VersionWorkspaces: what the command asks of the process, where its body cannot
 	// say (a workspace's teardown, whose checkout an older process would not let go of).
 	MinWire int
+	// SaveBy is a save's bound (CommandBrowserSave, #1023): the plane answers it undelivered
+	// once the bound has passed, and sets its SaveWithin from the time left when a process
+	// takes it, never from when it was queued, so a save that waited behind the node's
+	// other commands is not given its bound twice. Zero is no bound.
+	SaveBy time.Time
 }
 
 // WorkspaceCommand asks one host a workspace or golden command and waits for its
@@ -126,6 +132,7 @@ func (p *Plane) WorkspaceCommand(
 		minWire:             nodeapi.VersionWorkspaces,
 		expectedIncarnation: fence.Incarnation,
 		expectedProvider:    fence.Provider,
+		saveBy:              fence.SaveBy,
 	}
 
 	// AND ONLY TO A PROCESS THAT READS IT: an older one would start the workspace

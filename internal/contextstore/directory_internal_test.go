@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testKey = "0123456789abcdef0123456789abcdef/browser-contexts/cccccccccccccccccccccccccccccccc/" +
@@ -195,5 +196,79 @@ func TestAReadAnswersOnlyADurableName(t *testing.T) {
 
 	if _, err := r.Read(make([]byte, 1)); !errors.Is(err, context.Canceled) {
 		t.Errorf("a read past its caller's bound: %v, want context.Canceled", err)
+	}
+}
+
+// A DISK THAT STALLS NEVER HOLDS ITS CALLER PAST ITS BOUND: a read, a put and a delete whose
+// directory sync never returns each answer their context's end.
+func TestAStalledDiskNeverHoldsItsCaller(t *testing.T) {
+	t.Parallel()
+
+	d, err := NewDirectory(filepath.Join(t.TempDir(), "contexts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := []byte("sealed")
+	f, err := os.CreateTemp(t.TempDir(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = f.Close() }()
+
+	if _, err := f.Write(body); err != nil {
+		t.Fatal(err)
+	}
+
+	sum := sha256.Sum256(body)
+	digest := hex.EncodeToString(sum[:])
+
+	if err := d.Put(t.Context(), testKey, f, int64(len(body)), digest); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	// EVERY SYNC FROM HERE HELD until the test ends, released before its cleanups.
+	stalled := make(chan struct{})
+	defer close(stalled)
+
+	d.inst.SyncDir = func(string) error {
+		<-stalled
+
+		return nil
+	}
+
+	for _, c := range []struct {
+		name string
+		op   func(context.Context) error
+	}{
+		{"a read", func(ctx context.Context) error {
+			r, _, err := d.Get(ctx, testKey)
+			if r != nil {
+				_ = r.Close()
+			}
+
+			return err
+		}},
+		{"a put", func(ctx context.Context) error { return d.Put(ctx, testKey, f, int64(len(body)), digest) }},
+		{"a delete", func(ctx context.Context) error { return d.Delete(ctx, testKey) }},
+	} {
+		name, op := c.name, c.op
+
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		answered := make(chan error, 1)
+
+		go func() { answered <- op(ctx) }()
+
+		select {
+		case err := <-answered:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s on a stalled disk: %v, want its bound", name, err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%s on a stalled disk held its caller past its bound", name)
+		}
+
+		cancel()
 	}
 }

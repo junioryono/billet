@@ -326,7 +326,11 @@ func closeWithContext(ctx context.Context, stream io.Closer) func() {
 // it is not; anything else, the store's absence included, is said as it is.
 func (p *browserProfiles) verify(ctx context.Context, v browser.Version, dk alloc.DataKey) (int64, error) {
 	r, size, err := p.store.Get(ctx, v.ObjectKey)
-	if err != nil {
+
+	switch {
+	case errors.Is(err, contextstore.ErrNotAVersion):
+		return 0, fmt.Errorf("%w: %w", browserctl.ErrNotThePack, err)
+	case err != nil:
 		return 0, err
 	}
 
@@ -341,7 +345,7 @@ func (p *browserProfiles) verify(ctx context.Context, v browser.Version, dk allo
 		// A KEY THAT COULD NOT BE UNWRAPPED SAYS NOTHING OF THE OBJECT.
 		return 0, err
 	case errors.Is(err, sealing.ErrWrongKey), errors.Is(err, sealing.ErrStreamMalformed):
-		return 0, fmt.Errorf("%w: %w", browserctl.ErrNotThePack, err)
+		return 0, wholeOrNoProof(counted, size, err)
 	case err != nil:
 		return 0, err
 	}
@@ -352,7 +356,7 @@ func (p *browserProfiles) verify(ctx context.Context, v browser.Version, dk allo
 
 	switch {
 	case errors.Is(err, sealing.ErrWrongKey):
-		return 0, fmt.Errorf("%w: %w", browserctl.ErrNotThePack, err)
+		return 0, wholeOrNoProof(counted, size, err)
 	case err != nil:
 		return 0, err
 	case n != v.PlainSize || hex.EncodeToString(h.Sum(nil)) != v.PlainDigest:
@@ -364,6 +368,22 @@ func (p *browserProfiles) verify(ctx context.Context, v browser.Version, dk allo
 	}
 
 	return size, nil
+}
+
+// wholeOrNoProof judges an object that did not open as v's: browserctl.ErrNotThePack only once
+// every byte the store said it holds was read, since an answer that ended short of them
+// cleanly, as a body may, says nothing of the bytes it never gave.
+func wholeOrNoProof(counted *countingReader, size int64, why error) error {
+	if _, err := io.Copy(io.Discard, io.LimitReader(counted, size-counted.n+1)); err != nil {
+		return fmt.Errorf("read the rest of an object that did not open: %w", err)
+	}
+
+	if counted.n != size {
+		return fmt.Errorf("an object said to be %d bytes answered %d, which proves nothing of it: %w", size,
+			counted.n, why)
+	}
+
+	return fmt.Errorf("%w: %w", browserctl.ErrNotThePack, why)
 }
 
 // countingReader counts what it reads.

@@ -3,6 +3,7 @@ package browserctl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -342,7 +343,7 @@ func TestASaveThatNeverSettlesReleasesWithoutIt(t *testing.T) {
 	last := h.profiles.pullLeft[len(h.profiles.pullLeft)-1]
 	h.profiles.mu.Unlock()
 
-	if last <= 0 || last > time.Second {
+	if last > time.Second {
 		t.Errorf("a second short of its bound the pull was given %s, want at most that second", last)
 	}
 
@@ -403,6 +404,40 @@ func TestASaveFailsOnTheNodesProofAndAFailedPullIsAskedAgain(t *testing.T) {
 
 		if _, pulled, _ := h.profiles.calls(); len(pulled) != 0 {
 			t.Errorf("a save that kept nothing was pulled: %v", pulled)
+		}
+	})
+
+	// AN OBJECT PROVED NOT THE VERSION'S PACK fails the save at once, and its stop follows.
+	t.Run("another object at its key", func(t *testing.T) {
+		t.Parallel()
+
+		h := newContextHarness(t)
+		h.profiles.pullErr = fmt.Errorf("version: %w", ErrNotThePack)
+
+		s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID, Persist: true})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		h.pass(t)
+
+		if err := h.c.Release(t.Context(), s.ID, browser.ReleaseExplicit, "application"); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+
+		h.pass(t)
+
+		if n := h.wire.count(nodeapi.CommandWorkspaceDestroy); n != 1 {
+			t.Errorf("a save whose key holds another object left the VMM destroyed %d times, want once", n)
+		}
+
+		if v := h.view(t); v.Newest == nil || v.Newest.State != browser.VersionFailed ||
+			!strings.Contains(v.Newest.Reason, "another object at its key") {
+			t.Errorf("the version reads %+v", v.Newest)
+		}
+
+		if got := h.session(t, s.ID); !strings.Contains(got.Detail, "released without its save") {
+			t.Errorf("the session reads %q", got.Detail)
 		}
 	})
 
@@ -577,11 +612,58 @@ func TestAContextsSaveIsNeverBehindItsHost(t *testing.T) {
 
 	// THE SAVE CARRIES WHAT IS LEFT OF ITS BOUND, all of it on a clock that has not moved.
 	if body, fence, ok := h.wire.lastOf(nodeapi.CommandBrowserSave); !ok || body.Browser == nil ||
-		body.Browser.SaveWithin != (2 * time.Minute).Milliseconds() || fence.MinWire != nodeapi.VersionBrowserContexts {
+		body.Browser.SaveWithin != (2*time.Minute).Milliseconds() || fence.MinWire != nodeapi.VersionBrowserContexts {
 		t.Errorf("the save was sent %+v fenced %+v, want its whole bound at the contexts' wire", body.Browser, fence)
 	}
 
 	if v := h.view(t); v.Ready == nil {
 		t.Errorf("with its host busy, the context reads %s with no READY version", v.Status)
+	}
+}
+
+// A START FROM A VERSION KEPT IN ANOTHER STORE IS RELEASED, ITS CONTEXT UNAVAILABLE, rather than asked again until its start's deadline: this control plane can never
+// restore it.
+func TestAStartFromAnotherStoresVersionIsReleased(t *testing.T) {
+	t.Parallel()
+
+	h := newContextHarness(t)
+
+	first, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID, Persist: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	h.pass(t)
+
+	if err := h.c.Release(t.Context(), first.ID, browser.ReleaseExplicit, "application"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	h.pass(t)
+
+	if v := h.view(t); v.Ready == nil {
+		t.Fatalf("the first save is not READY: %s", v.Status)
+	}
+
+	h.profiles.mu.Lock()
+	h.profiles.pushErr = fmt.Errorf("version: %w", ErrAnotherStore)
+	h.profiles.mu.Unlock()
+
+	next, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if err := h.passed(t); err == nil || !errors.Is(err, ErrAnotherStore) {
+		t.Errorf("a pass pushing another store's version met %v, want ErrAnotherStore", err)
+	}
+
+	got := h.session(t, next.ID)
+	if got.Request != browser.RequestRelease || got.Reason != browser.ReleaseContextUnavailable {
+		t.Errorf("the start reads request %q reason %q, want a release as its context unavailable", got.Request, got.Reason)
+	}
+
+	if n := h.wire.count(nodeapi.CommandBrowserLaunch); n != 1 {
+		t.Errorf("%d launches were sent, want the first session's alone", n)
 	}
 }

@@ -233,10 +233,16 @@ func (s S3) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
 	}
 
 	size, err := strconv.ParseInt(response.Header.Get("Content-Length"), 10, 64)
-	if err != nil || size <= 0 || size > MaxObject {
+
+	switch {
+	case err != nil:
 		_ = response.Body.Close()
 
-		return nil, 0, fmt.Errorf("contextstore: %s answered a length that is not one a version has", key)
+		return nil, 0, fmt.Errorf("contextstore: %s answered no length billet can read", key)
+	case size <= 0 || size > MaxObject:
+		_ = response.Body.Close()
+
+		return nil, 0, fmt.Errorf("%w: %s is %d bytes", ErrNotAVersion, key, size)
 	}
 
 	return &bounded{r: io.LimitReader(response.Body, size), c: response.Body}, size, nil
@@ -271,7 +277,10 @@ func (s S3) Delete(ctx context.Context, key string) error {
 	defer func() { _ = response.Body.Close() }()
 
 	// ONLY S3'S OWN ANSWERS ARE PROOF: 204, which it gives a key it removed and one that held
-	// nothing alike, or NoSuchKey. Anything else, an unexplained 200 included, is not.
+	// nothing alike, or NoSuchKey. Anything else, an unexplained 200 included, is not. Read from
+	// DeleteObject's API reference on 2026-12-01 ("If the action is successful, the service
+	// sends back an HTTP 204 response"), not measured against a real bucket; an S3-compatible
+	// endpoint answering 200 is refused until one is measured.
 	if response.StatusCode == http.StatusNoContent {
 		return nil
 	}

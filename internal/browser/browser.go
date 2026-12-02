@@ -77,13 +77,16 @@ const (
 	// ReleaseContextDeleted is a session whose context was deleted before its start could
 	// restore it (#1023): no asking again ever can.
 	ReleaseContextDeleted ReleaseReason = "context_deleted"
+	// ReleaseContextUnavailable is a session that starts from a version kept in a store this
+	// control plane is not configured with (#1023): none of its asking again restores it.
+	ReleaseContextUnavailable ReleaseReason = "context_unavailable"
 )
 
 // Valid reports whether r is one of the closed vocabulary.
 func (r ReleaseReason) Valid() bool {
 	switch r {
 	case ReleaseExplicit, ReleaseIdleTimeout, ReleaseAbsoluteTimeout, ReleaseApplicationRemoved,
-		ReleaseFailedStart, ReleaseOperator, ReleaseContextDeleted:
+		ReleaseFailedStart, ReleaseOperator, ReleaseContextDeleted, ReleaseContextUnavailable:
 		return true
 	default:
 		return false

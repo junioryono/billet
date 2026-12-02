@@ -51,6 +51,9 @@ var (
 	ErrNoSuchObject = errors.New("contextstore: no such object")
 	// ErrObjectExists is a key already written.
 	ErrObjectExists = errors.New("contextstore: the object is already written")
+	// ErrNotAVersion is an object the store answered whole whose size no sealed version has
+	// (empty, or past MaxObject): a proof about that object, not a read that failed.
+	ErrNotAVersion = errors.New("contextstore: the object is no version's size")
 )
 
 // MaxObject bounds an object either backend reads or writes: a sealed pack of the

@@ -337,6 +337,32 @@ func (f *flakyGets) Get(ctx context.Context, key string) (io.ReadCloser, int64, 
 	return f.Store.Get(ctx, key)
 }
 
+// shortGets answers half of each object, ending cleanly, beside the object's whole size.
+type shortGets struct{ contextstore.Store }
+
+func (s *shortGets) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	r, size, err := s.Store.Get(ctx, key)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return struct {
+		io.Reader
+		io.Closer
+	}{io.LimitReader(r, size/2), r}, size, nil
+}
+
+func mustVersionKey(t *testing.T, f *contextFixture, v browser.Version) alloc.DataKey {
+	t.Helper()
+
+	dk, err := f.profiles.versionKey(t.Context(), v)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return dk
+}
+
 // A READ THAT COULD NOT TELL IS NEVER A PROOF: a read-back that fails, a data key that
 // could not be unwrapped, and a store that refuses a read of a key it holds no object at
 // (S3's 403 to a caller that may not list the bucket) each leave every object where it is;
@@ -376,6 +402,16 @@ func TestAReadThatCouldNotTellRemovesNothing(t *testing.T) {
 	if _, err := os.Stat(at); err != nil {
 		t.Fatalf("a read that failed removed the object: %v", err)
 	}
+
+	// AN ANSWER THAT ENDS CLEANLY SHORT OF THE SIZE ITS STORE GAVE proves nothing either.
+	f.profiles.store = &shortGets{Store: store}
+
+	if _, err := f.profiles.verify(t.Context(), v, mustVersionKey(t, f, v)); err == nil ||
+		errors.Is(err, browserctl.ErrNotThePack) {
+		t.Errorf("a read-back that ended short: %v, want could-not-tell", err)
+	}
+
+	f.profiles.store = store
 
 	// A DATA KEY THAT COULD NOT BE UNWRAPPED says nothing of the object.
 	dk, err := f.profiles.versionKey(t.Context(), v)

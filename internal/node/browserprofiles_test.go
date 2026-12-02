@@ -389,10 +389,6 @@ func TestAProfileStreamReachesOnlyABrowserSessionsSpool(t *testing.T) {
 	}
 }
 
-// A NODE'S RECOVERY REMOVES THE PROFILES NO SESSION HERE HOLDS AND KEEPS A SESSION'S OWN:
-// what an earlier process left staged goes too, at any recovery; a staged file written
-// since this process began may be its own save still being written, and stays; a file
-// that is no spool of billet's stays always; and a ledger that cannot say removes nothing.
 // older makes name look written an hour before this test's runner was made.
 func older(t *testing.T, dir, name string) {
 	t.Helper()
@@ -403,6 +399,10 @@ func older(t *testing.T, dir, name string) {
 	}
 }
 
+// A NODE'S RECOVERY REMOVES THE PROFILES NO SESSION HERE HOLDS AND KEEPS A SESSION'S OWN:
+// what an earlier process left staged goes too, at any recovery; a staged file written
+// since this process began may be its own save still being written, and stays; a file
+// that is no spool of billet's stays always; and a ledger that cannot say removes nothing.
 func TestARecoveryRemovesProfilesNoSessionHolds(t *testing.T) {
 	t.Parallel()
 
@@ -534,7 +534,8 @@ func TestASaveIsHeldToItsBound(t *testing.T) {
 	hold := make(chan struct{})
 	defer close(hold)
 
-	engine := &fakeEngine{pack: []byte("a profile"), stopHold: hold}
+	entered := make(chan struct{}, 1)
+	engine := &fakeEngine{pack: []byte("a profile"), stopHold: hold, stopEntered: entered}
 	r, launch := profilingRunner(t, newBrowsingHost(t, engine))
 
 	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, launch, false); !res.OK {
@@ -545,6 +546,7 @@ func TestASaveIsHeldToItsBound(t *testing.T) {
 	save.Browser.SaveWithin = 200
 
 	answered := make(chan nodeapi.CommandResult, 1)
+	began := time.Now()
 
 	go func() { answered <- r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserSave, save, false) }()
 
@@ -552,6 +554,17 @@ func TestASaveIsHeldToItsBound(t *testing.T) {
 	case res := <-answered:
 		if res.OK || res.Workspace == nil || res.Workspace.Saved != nil {
 			t.Errorf("a save past its bound answered %+v (%s), want could-not-tell", res.Workspace, res.Error)
+		}
+
+		// NEAR ITS 200MS, far short of any bound of the engine's own (30s and more).
+		if took := time.Since(began); took > 5*time.Second {
+			t.Errorf("a save bounded at 200ms answered after %s", took)
+		}
+
+		select {
+		case <-entered:
+		default:
+			t.Error("the save answered before its engine was asked to stop, so its bound was never what ended it")
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("a save whose engine never answered held the node past its bound")

@@ -107,6 +107,30 @@ func (c *cutReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// withLastBytes answers all of b in one read and err with it, as a reader cut mid-body may.
+type withLastBytes struct {
+	b    []byte
+	err  error
+	done bool
+}
+
+func (w *withLastBytes) Read(p []byte) (int, error) {
+	if w.done {
+		return 0, io.EOF
+	}
+
+	if len(p) < len(w.b) {
+		n := copy(p, w.b)
+		w.b = w.b[n:]
+
+		return n, nil
+	}
+
+	w.done = true
+
+	return copy(p, w.b), w.err
+}
+
 // A SOURCE'S OWN FAILURE IS NEVER THE STREAM'S END: a body cut exactly where a segment
 // ends, failing with io.ErrUnexpectedEOF, is that failure, never a whole stream; and what
 // a reader hands out before any failure is whole authenticated segments, never a byte of
@@ -152,6 +176,20 @@ func TestASourcesFailureIsNeverTheStreamsEnd(t *testing.T) {
 		if _, err := sealing.OpenStream(dek, deployment, streamPlace, bytes.NewReader(sealed[:cut])); !errors.Is(err,
 			sealing.ErrStreamMalformed) {
 			t.Errorf("a stream ending at %d inside its header: %v, want ErrStreamMalformed", cut, err)
+		}
+	}
+
+	// NOR WHEN THE FAILURE COMES IN THE SAME READ AS THE LAST BYTES before it: at the end of
+	// the header, and at the end of a whole segment.
+	for _, cut := range []int{header, header + segment} {
+		r, err := sealing.OpenStream(dek, deployment, streamPlace,
+			&withLastBytes{b: sealed[:cut], err: io.ErrUnexpectedEOF})
+		if err == nil {
+			_, err = io.ReadAll(r)
+		}
+
+		if !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, sealing.ErrWrongKey) {
+			t.Errorf("a source failing with its last bytes at %d: %v, want its own failure", cut, err)
 		}
 	}
 

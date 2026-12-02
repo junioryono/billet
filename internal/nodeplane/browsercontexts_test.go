@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -174,5 +175,90 @@ func TestAProfileStreamGoesOnlyToANodeThatKnowsContexts(t *testing.T) {
 
 	if got := nodeapi.StreamClass(nodeapi.StreamBrowserProfile); got != nodeapi.ChannelBulk {
 		t.Errorf("a profile is carried on the %s channel, want bulk", got)
+	}
+}
+
+// A SAVE IS GIVEN THE TIME LEFT TO ITS BOUND WHEN IT IS TAKEN, NOT WHEN IT WAS QUEUED: one
+// that waited is handed what remains, and one taken past its bound is not handed over.
+func TestASaveIsGivenTheTimeLeftWhenItIsTaken(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		now = now.Add(d)
+	}
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second), WithClock(clock))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	node := releasedNode()
+	node.Provider = config.ProviderFirecracker
+	node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionBrowserContexts, nodeapi.MinVersion, "current"
+
+	if _, err := p.Register(t.Context(), node); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	save := nodeapi.WorkspaceCommand{Compute: aCompute, Browser: &nodeapi.BrowserStart{Session: aSession,
+		Launch: "launch-1", SaveWithin: (2 * time.Minute).Milliseconds()}}
+
+	send := func() chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+		bound := clock().Add(2 * time.Minute)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandBrowserSave, save,
+				WorkspaceDispatch{SaveBy: bound})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	// QUEUED, THEN TAKEN 90 SECONDS LATER: 30 seconds are left.
+	answered := send()
+	advance(90 * time.Second)
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "current")
+	if err != nil || !took || cmd.Workspace == nil || cmd.Workspace.Browser == nil ||
+		cmd.Workspace.Browser.SaveWithin != (30*time.Second).Milliseconds() {
+		t.Fatalf("a save taken 90s into its 2m bound was handed %+v, %t, %v; want 30s left", cmd.Workspace, took, err)
+	}
+
+	if err := p.Result("n1", "current", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	<-answered
+
+	// QUEUED, THEN TAKEN PAST ITS BOUND: never handed over.
+	answered = send()
+	advance(2*time.Minute + time.Second)
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "current"); err != nil || took {
+		t.Fatalf("a save past its bound was handed over: %+v, %t, %v", cmd.Workspace, took, err)
+	}
+
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "bound passed") || res.Workspace == nil ||
+		!res.Workspace.NotAttempted {
+		t.Errorf("a save past its bound answered %+v, want not delivered", res)
 	}
 }

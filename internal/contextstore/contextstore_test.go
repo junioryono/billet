@@ -598,3 +598,44 @@ func TestABucketDeleteIsProvedOnlyByItsOwnAnswers(t *testing.T) {
 		}
 	}
 }
+
+// AN OBJECT NO VERSION COULD BE IS SAID SO: one the bucket answers empty is ErrNotAVersion,
+// a proof about that object, while one whose length cannot be read is a read that failed.
+func TestABucketSaysAnObjectNoVersionCouldBe(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		length  string
+		version bool
+	}{
+		"an empty object":   {"0", true},
+		"no length to read": {"", false},
+	} {
+		f := &fakeS3{objects: map[string][]byte{}, answer: func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodGet {
+				return false
+			}
+
+			if c.length == "" {
+				w.Header()["Content-Length"] = nil
+				w.Header().Set("Transfer-Encoding", "chunked")
+			} else {
+				w.Header().Set("Content-Length", c.length)
+			}
+
+			w.WriteHeader(http.StatusOK)
+
+			return true
+		}}
+
+		r, _, err := newS3(t, f).Get(t.Context(), key(t))
+		if r != nil {
+			_ = r.Close()
+		}
+
+		if err == nil || errors.Is(err, contextstore.ErrNotAVersion) != c.version ||
+			errors.Is(err, contextstore.ErrNoSuchObject) {
+			t.Errorf("%s: get = %v, want ErrNotAVersion %t", name, err, c.version)
+		}
+	}
+}

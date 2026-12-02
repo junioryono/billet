@@ -359,13 +359,15 @@ func readHeader(src io.Reader) ([]byte, error) {
 		m, err := src.Read(header[n:])
 		n += m
 
+		// A SOURCE'S FAILURE COUNTS EVEN WHEN IT CAME WITH THE HEADER'S LAST BYTES: a reader may
+		// answer both in one read, and the bytes after it were never read.
 		switch {
+		case err != nil && !errors.Is(err, io.EOF):
+			return nil, err
 		case n == len(header):
 			return header, nil
-		case errors.Is(err, io.EOF):
-			return nil, ErrStreamMalformed
 		case err != nil:
-			return nil, err
+			return nil, ErrStreamMalformed
 		}
 	}
 
@@ -374,7 +376,8 @@ func readHeader(src io.Reader) ([]byte, error) {
 
 // ErrDataKeyUnopened is a data key the ring could not unwrap, which says nothing of what
 // was sealed under it: a caller judging a sealed object tells it from one that does not
-// authenticate. It is also ErrWrongKey, which it was before.
+// authenticate. It wraps the unwrap's own error, which is ErrWrongKey only when the
+// wrapping itself did not authenticate.
 var ErrDataKeyUnopened = errors.New("sealing: the data key could not be unwrapped")
 
 // OpenStream opens a stream sealed under the data key wrapped for dataKey, for the

@@ -171,8 +171,10 @@ type fakeEngine struct {
 	pack     []byte
 	stopErr  error
 	restored [][]byte
-	// stopHold, when set, holds every stop until it is closed.
-	stopHold chan struct{}
+	// stopHold, when set, holds every stop until it is closed, and stopEntered, when set, is
+	// sent to as a stop reaches it.
+	stopHold    chan struct{}
+	stopEntered chan struct{}
 }
 
 func (e *fakeEngine) Start(_ context.Context, id guestbrowser.Identity, learn bool, pack io.Reader) (
@@ -213,6 +215,13 @@ func (e *fakeEngine) Start(_ context.Context, id guestbrowser.Identity, learn bo
 
 func (e *fakeEngine) Stop(_ context.Context, launch string, save bool) (*guestbrowser.Saved, error) {
 	if e.stopHold != nil {
+		if e.stopEntered != nil {
+			select {
+			case e.stopEntered <- struct{}{}:
+			default:
+			}
+		}
+
 		<-e.stopHold
 	}
 
