@@ -366,6 +366,13 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		reportEdgePreviews(env, cfg)
 		reportBackupAge(ctx, env, cfg, skipNetworkProbes)
 		reportBedrockPrincipal(ctx, env, cfg, skipNetworkProbes, bedrockWhoami)
+
+		// A HOME CONFINED TO ITS OWNER, OR NO WORKSPACE (#1176): the file system's policy,
+		// encryption, mount targets and the client role's mint, each proved.
+		if err := checkEFSHomes(ctx, env, cfg, skipNetworkProbes); err != nil {
+			return report, err
+		}
+
 		reportTimer(ctx, env, "updates", deploy.UpgradeTimerName,
 			"a recorded rollout waits on this host until somebody runs "+
 				"billet host-upgrade --from-rollout")
