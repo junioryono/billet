@@ -616,6 +616,8 @@ func TestWhatARemovalCannotProveItLeavesAlone(t *testing.T) {
 	}{
 		"an intent on a state billet does not know": {
 			prepare: func(t *testing.T, h *harness, v *fakeVMM) {
+				t.Helper()
+
 				if err := installEmpty(h.p.jailFor(theInstance).dir(), savedPauseFile); err != nil {
 					t.Fatal(err)
 				}
@@ -626,6 +628,8 @@ func TestWhatARemovalCannotProveItLeavesAlone(t *testing.T) {
 		},
 		"another VMM answering for the jail at the resume": {
 			prepare: func(t *testing.T, h *harness, v *fakeVMM) {
+				t.Helper()
+
 				if err := installEmpty(h.p.jailFor(theInstance).dir(), savedPauseFile); err != nil {
 					t.Fatal(err)
 				}
@@ -636,6 +640,8 @@ func TestWhatARemovalCannotProveItLeavesAlone(t *testing.T) {
 		},
 		"a mark that is not a file": {
 			prepare: func(t *testing.T, h *harness, _ *fakeVMM) {
+				t.Helper()
+
 				if err := os.Mkdir(filepath.Join(h.p.jailFor(theInstance).dir(), savedStopFile), 0o700); err != nil {
 					t.Fatal(err)
 				}
@@ -652,8 +658,8 @@ func TestWhatARemovalCannotProveItLeavesAlone(t *testing.T) {
 			vmm.v.mu.Unlock()
 
 			teardown, err := h.p.DestroySaved(t.Context(), theInstance)
-			if err == nil || teardown == provider.TeardownStopped || errors.Is(err, provider.ErrCheckoutUnread) ||
-				errors.Is(err, provider.ErrCheckoutUnsaved) {
+			if couldNotTell := err != nil && teardown == provider.TeardownRequested &&
+				!errors.Is(err, provider.ErrCheckoutUnread) && !errors.Is(err, provider.ErrCheckoutUnsaved); !couldNotTell {
 				t.Fatalf("answered %v, %v; want could-not-tell", teardown, err)
 			}
 
@@ -688,7 +694,8 @@ func TestAnotherVMMAnsweringAfterThePauseIsAskedNothing(t *testing.T) {
 	vmm.v.mu.Unlock()
 
 	teardown, err := h.p.DestroySaved(t.Context(), theInstance)
-	if err == nil || teardown == provider.TeardownStopped || errors.Is(err, provider.ErrCheckoutUnread) {
+	if couldNotTell := err != nil && teardown == provider.TeardownRequested &&
+		!errors.Is(err, provider.ErrCheckoutUnread) && !errors.Is(err, provider.ErrCheckoutUnsaved); !couldNotTell {
 		t.Fatalf("answered %v, %v; want could-not-tell", teardown, err)
 	}
 
@@ -739,7 +746,8 @@ func TestAPauseWhoseAnswerNeverArrivedKeepsItsIntent(t *testing.T) {
 	vmm.v.mu.Unlock()
 
 	teardown, err := h.p.DestroySaved(t.Context(), theInstance)
-	if err == nil || teardown == provider.TeardownStopped || errors.Is(err, provider.ErrCheckoutUnread) {
+	if couldNotTell := err != nil && teardown == provider.TeardownRequested &&
+		!errors.Is(err, provider.ErrCheckoutUnread) && !errors.Is(err, provider.ErrCheckoutUnsaved); !couldNotTell {
 		t.Fatalf("answered %v, %v; want could-not-tell", teardown, err)
 	}
 
@@ -772,7 +780,8 @@ func TestAVMMInAStateUnknownIsNeverResumed(t *testing.T) {
 	vmm.v.mu.Unlock()
 
 	teardown, err := h.p.DestroySaved(t.Context(), theInstance)
-	if err == nil || teardown == provider.TeardownStopped || errors.Is(err, provider.ErrCheckoutUnread) {
+	if couldNotTell := err != nil && teardown == provider.TeardownRequested &&
+		!errors.Is(err, provider.ErrCheckoutUnread) && !errors.Is(err, provider.ErrCheckoutUnsaved); !couldNotTell {
 		t.Fatalf("answered %v, %v; want could-not-tell", teardown, err)
 	}
 

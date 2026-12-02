@@ -100,6 +100,8 @@ func TestACommitOnlyALocalRemoteHoldsIsUnpushed(t *testing.T) {
 		"https://github.com:443/acme/test.git": true,
 		"[::1]:repo.git":                       false, "git@[::1]:repo.git": false, "git@127.1:x": false, "ssh://0x7f000001/x": false,
 		"ssh://2130706433/x": false, "git@[2001:db8::1]:x.git": true, "[::1": false,
+		"ssh://%6cocalhost/x": false, "ssh://[fe80::1%25eth0]/x": false, "git@[fe80::1%eth0]:x": false,
+		"ssh://a@b@localhost/x": false, "a@b@localhost:x": false,
 		// A SCHEME IS ANCHORED, and only a network transport's.
 		"/srv/a://b.git": false, "foo://host/x": false, "https:///x": false,
 	} {
@@ -618,6 +620,12 @@ func TestARepositoryConfiguredBeyondJudgingIsUnread(t *testing.T) {
 		"a work tree configured elsewhere": func(r *repo) { r.git("config", "core.worktree", t.TempDir()) },
 		"an ssh command of its own":        func(r *repo) { r.git("config", "core.sshCommand", "/tmp/ssh") },
 		"a proxy of its own":               func(r *repo) { r.git("config", "core.gitProxy", "/tmp/proxy") },
+		"an address its HTTP resolves to": func(r *repo) {
+			r.git("config", "http.curloptResolve", "example.invalid:443:127.0.0.1")
+		},
+		"an address one URL's HTTP resolves to": func(r *repo) {
+			r.git("config", "http.https://example.invalid.curloptResolve", "example.invalid:443:127.0.0.1")
+		},
 		"its configuration linked elsewhere": func(r *repo) {
 			config := filepath.Join(r.dir, ".git", "config")
 			elsewhere := filepath.Join(t.TempDir(), "config")
@@ -679,6 +687,8 @@ func TestAChangeTheRepositoryWouldHideIsUnsaved(t *testing.T) {
 	}{
 		"a mode with fileMode off": {
 			change: func(t *testing.T, r *repo) {
+				t.Helper()
+
 				r.git("config", "core.fileMode", "false")
 
 				if err := os.Chmod(filepath.Join(r.dir, "a.txt"), 0o755); err != nil {
@@ -689,6 +699,8 @@ func TestAChangeTheRepositoryWouldHideIsUnsaved(t *testing.T) {
 		},
 		"a name differing in case with ignoreCase on": {
 			change: func(t *testing.T, r *repo) {
+				t.Helper()
+
 				r.git("config", "core.ignoreCase", "true")
 				r.write("A.TXT", "another file\n")
 
@@ -701,22 +713,32 @@ func TestAChangeTheRepositoryWouldHideIsUnsaved(t *testing.T) {
 		},
 		// A SAME-SIZE EDIT WHOSE MTIME WAS PUT BACK: only its ctime shows it changed.
 		"a same-size edit with trustctime off": {
-			before: func(t *testing.T, r *repo) { setMtime(t, r, "a.txt", old) },
+			before: func(t *testing.T, r *repo) {
+				t.Helper()
+				setMtime(t, r, old)
+			},
 			change: func(t *testing.T, r *repo) {
+				t.Helper()
+
 				r.git("config", "core.trustctime", "false")
 				nextSecond()
 				r.write("a.txt", "b\n")
-				setMtime(t, r, "a.txt", old)
+				setMtime(t, r, old)
 			},
 			want: "a.txt",
 		},
 		"a same-size edit with checkStat minimal": {
-			before: func(t *testing.T, r *repo) { setMtime(t, r, "a.txt", old) },
+			before: func(t *testing.T, r *repo) {
+				t.Helper()
+				setMtime(t, r, old)
+			},
 			change: func(t *testing.T, r *repo) {
+				t.Helper()
+
 				r.git("config", "core.checkStat", "minimal")
 				nextSecond()
 				r.write("a.txt", "b\n")
-				setMtime(t, r, "a.txt", old)
+				setMtime(t, r, old)
 			},
 			want: "a.txt",
 		},
@@ -749,11 +771,11 @@ func nextSecond() {
 	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second + 50*time.Millisecond)))
 }
 
-// setMtime sets name's modification time in r to at.
-func setMtime(t *testing.T, r *repo, name string, at time.Time) {
+// setMtime sets a.txt's modification time in r to at.
+func setMtime(t *testing.T, r *repo, at time.Time) {
 	t.Helper()
 
-	if err := os.Chtimes(filepath.Join(r.dir, name), at, at); err != nil {
+	if err := os.Chtimes(filepath.Join(r.dir, "a.txt"), at, at); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -876,5 +898,43 @@ func TestEveryURLOfARemoteMustReachANetwork(t *testing.T) {
 				t.Fatalf("answered %+v, want saved %v", rep, tc.network)
 			}
 		})
+	}
+}
+
+// A FIFO WHERE A REMOTES DIRECTORY GOES is read as what it is, never waited on: the report
+// answers, unread.
+func TestAFIFOWhereARemotesDirectoryGoesIsNeverWaitedOn(t *testing.T) {
+	t.Parallel()
+
+	r := newRepo(t)
+	r.write("a.txt", "a\n")
+	r.commit("first")
+	r.pushed()
+
+	if err := syscall.Mkfifo(filepath.Join(r.dir, ".git", "remotes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if rep := r.report(); rep.State != Unread || rep.Why != WhyLayout {
+		t.Fatalf("a FIFO at .git/remotes answered %+v, want unread for its layout", rep)
+	}
+}
+
+// AN OWNER WHOSE ACCOUNT CANNOT BE FOUND is read as no configuration judged, through the
+// report itself. Not parallel: it replaces the package's lookup, which every parallel test
+// reads only once this one is done.
+func TestAnOwnerWhoseAccountCannotBeFoundIsUnread(t *testing.T) {
+	r := newRepo(t)
+	r.write("a.txt", "a\n")
+	r.commit("first")
+	r.pushed()
+
+	was := ownerConfigFiles
+	ownerConfigFiles = func(uint32) ([]string, error) { return nil, errLayout }
+
+	t.Cleanup(func() { ownerConfigFiles = was })
+
+	if rep := r.report(); rep.State != Unread || rep.Why != WhyLayout {
+		t.Fatalf("an owner whose account cannot be found answered %+v, want unread", rep)
 	}
 }

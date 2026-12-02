@@ -76,17 +76,31 @@ func (p *Provider) OpenCheckoutReport(ctx context.Context, instance string) (io.
 func (p *Provider) DestroySaved(ctx context.Context, instance string) (provider.Teardown, error) {
 	var held io.Closer
 
+	var stopped bool
+
 	defer func() {
-		if held != nil {
-			if err := held.Close(); err != nil {
-				p.log.Debug("could not close a checkout's freeze", "instance", instance, "error", err)
+		if held == nil {
+			return
+		}
+
+		// A FREEZE NOT ENDED WITH ITS VMM IS LET GO BY A BYTE, which its guest takes as its
+		// asker letting go however the close that follows reaches it.
+		if !stopped {
+			if w, ok := held.(io.Writer); ok {
+				if _, err := w.Write([]byte{'\n'}); err != nil {
+					p.log.Debug("could not let go of a checkout's freeze", "instance", instance, "error", err)
+				}
 			}
+		}
+
+		if err := held.Close(); err != nil {
+			p.log.Debug("could not close a checkout's freeze", "instance", instance, "error", err)
 		}
 	}()
 
 	var (
-		guarded, stopped, marked bool
-		sent, paused             time.Time
+		guarded, marked bool
+		sent, paused    time.Time
 	)
 
 	err := p.destroyGuardedBy(ctx, instance, func(j jail) (func(), error) {
@@ -154,10 +168,11 @@ func (p *Provider) FinishSaved(ctx context.Context, instance string) error {
 // a VMM that runs is not this removal's, and is cleared; and an intent on a VMM this
 // removal left paused is resumed, so its guest can be asked again.
 func (p *Provider) settleEarlierRemoval(ctx context.Context, j jail) (bool, error) {
+	// COULD-NOT-TELL, NEVER UNREAD: a jail an earlier removal left paused is resumed only by
+	// an ask that reads it, so one that cannot is asked again.
 	res, err := resourcesOf(j)
 	if err != nil {
-		return false, fmt.Errorf("firecracker: %s: %w: read what it was allocated: %w", j.id,
-			provider.ErrCheckoutUnread, err)
+		return false, fmt.Errorf("firecracker: %s: read what it was allocated: %w", j.id, err)
 	}
 
 	marked, err := hasRecord(j, savedStopFile)
@@ -272,7 +287,9 @@ func (p *Provider) pauseHeld(ctx context.Context, j jail, stream io.Reader, sent
 	// CONFIRMED BY THE VMM'S OWN ACCOUNT: an answer to the PATCH says it was taken, not
 	// that the guest has stopped running. A PATCH that failed may still have landed, so it
 	// is undone all the same.
-	if err := api.patch(ctx, "/vm", map[string]string{"state": statePaused}); err != nil {
+	// NOT THE CALLER'S TO CANCEL: a pause whose answer is lost may land after it, so only a
+	// VMM that does not answer within the API's own bound leaves it unknown.
+	if err := api.patch(context.WithoutCancel(ctx), "/vm", map[string]string{"state": statePaused}); err != nil {
 		if !errors.Is(err, errVMMRefused) {
 			return unsettled(err)
 		}

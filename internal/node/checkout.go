@@ -29,6 +29,8 @@ type savedStops struct {
 	// instance, and the later, finding no jail under the provider's lock, answer unread for
 	// a VMM the earlier stopped.
 	removing map[string]chan struct{}
+	// waiting counts the asks waiting for a removal under way.
+	waiting int
 	// order is the computes in the order they were added, the oldest first.
 	order []string
 }
@@ -82,11 +84,19 @@ func (s *savedStops) hold(ctx context.Context, compute string) (func(), error) {
 			}, nil
 		}
 
+		s.waiting++
 		s.mu.Unlock()
 
 		select {
 		case <-held:
+			s.mu.Lock()
+			s.waiting--
+			s.mu.Unlock()
 		case <-ctx.Done():
+			s.mu.Lock()
+			s.waiting--
+			s.mu.Unlock()
+
 			return nil, fmt.Errorf("wait for %s's removal under way: %w", compute, ctx.Err())
 		}
 	}

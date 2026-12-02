@@ -105,7 +105,12 @@ const maxNested = 16
 // Report is what the checkout holds that is nowhere else, as its git says: unread for
 // anything it cannot tell.
 func (g *Git) Report(ctx context.Context) Report {
-	dir, err := filepath.EvalSymlinks(g.Dir)
+	abs, err := filepath.Abs(g.Dir)
+	if err != nil {
+		return unread(WhyNoCheckout)
+	}
+
+	dir, err := filepath.EvalSymlinks(abs)
 	if err != nil {
 		return unread(WhyNoCheckout)
 	}
@@ -297,14 +302,19 @@ func entriesOf(ctx context.Context, dir string, exempt bool,
 // holdsAny reports whether dir holds anything, reading at most one name: absent is
 // nothing, and anything that cannot be read is an error.
 func holdsAny(dir string) (bool, error) {
-	f, err := os.Open(dir)
-	if errors.Is(err, os.ErrNotExist) {
+	// AS A DIRECTORY, through no link and waiting on nothing: a FIFO in its place would
+	// hold the report beyond any bound.
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|
+		syscall.O_CLOEXEC, 0)
+	if errors.Is(err, syscall.ENOENT) {
 		return false, nil
 	}
 
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("open %s: %w", filepath.Base(dir), err)
 	}
+
+	f := os.NewFile(uintptr(fd), dir)
 	defer f.Close()
 
 	names, err := f.Readdirnames(1)
@@ -539,7 +549,8 @@ func (r *gitRun) networkRemotes(ctx context.Context) ([]string, error) {
 			layout = errors.New("the repository's configuration rewrites a URL")
 
 			return
-		case lower == "core.sshcommand" || lower == "ssh.variant" || lower == "core.gitproxy":
+		case lower == "core.sshcommand" || lower == "ssh.variant" || lower == "core.gitproxy" ||
+			(strings.HasPrefix(lower, "http.") && strings.HasSuffix(lower, ".curloptresolve")):
 			layout = errors.New("the repository's configuration chooses how ssh is run")
 
 			return
@@ -674,9 +685,12 @@ func networkURL(url string) bool {
 	}
 
 	// SCP'S [user@]host:path, its host bracketed when it is an IPv6 address.
+	// THE HOST FOLLOWS THE LAST @ before the path, as ssh reads it.
 	authority := url
-	if user, rest, found := strings.Cut(url, "@"); found && !strings.ContainsAny(user, "/:") {
-		authority = rest
+	if end := strings.IndexAny(url, ":/"); end > 0 {
+		if at := strings.LastIndexByte(url[:end], '@'); at >= 0 {
+			authority = url[at+1:]
+		}
 	}
 
 	var host string
@@ -711,8 +725,13 @@ var networkSchemes = map[string]bool{"http": true, "https": true, "ssh": true, "
 // loopback reports whether a URL's authority ([user@]host[:port]) names the guest itself,
 // whose disks a removal destroys.
 func loopback(authority string) bool {
-	if _, host, found := strings.Cut(authority, "@"); found {
-		authority = host
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		authority = authority[at+1:]
+	}
+
+	// AN ADDRESS WITH A ZONE is one of the guest's own links'.
+	if strings.Contains(authority, "%") {
+		return true
 	}
 
 	host := authority
@@ -739,11 +758,50 @@ func loopback(authority string) bool {
 		return ip.IsLoopback() || ip.IsUnspecified() || ownAddress(ip)
 	}
 
-	// THE GUEST'S OWN NAME, which its hosts file maps to itself.
+	// THE GUEST'S OWN NAME, and every name its hosts file maps to itself. Any other name
+	// is judged by its spelling, never resolved: the guest's resolver is the guest's.
 	if name, err := os.Hostname(); err == nil {
 		name = strings.ToLower(name)
 		if host == name || host == name+".local" || strings.HasPrefix(host, name+".") {
 			return true
+		}
+	}
+
+	return hostsFileSelf(host)
+}
+
+// hostsFile is the guest's hosts file.
+const hostsFile = "/etc/hosts"
+
+// hostsFileSelf reports whether the guest's hosts file maps name to a loopback,
+// unspecified or own address, or could not be read.
+func hostsFileSelf(name string) bool {
+	data, err := os.ReadFile(hostsFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+
+	if err != nil {
+		return true
+	}
+
+	for line := range strings.Lines(string(data)) {
+		line, _, _ = strings.Cut(line, "#")
+
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+
+		ip := net.ParseIP(fields[0])
+		if ip == nil || !(ip.IsLoopback() || ip.IsUnspecified() || ownAddress(ip)) {
+			continue
+		}
+
+		for _, alias := range fields[1:] {
+			if strings.EqualFold(alias, name) {
+				return true
+			}
 		}
 	}
 

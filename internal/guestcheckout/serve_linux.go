@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -163,6 +164,10 @@ type Mount struct {
 	Record string
 	// Bound is how long a freeze is held at most; FreezeBound when zero.
 	Bound time.Duration
+
+	// failed is set once a thaw could not be made: no freeze is made after it, whose
+	// failure would forget the record the next start lets go by.
+	failed atomic.Bool
 }
 
 // ext4RootInode is the inode of every ext4 filesystem's root directory.
@@ -187,6 +192,9 @@ var errNotMounted = errors.New("the checkout is not the root of a filesystem of 
 
 // errNotExt4 is a checkout on a filesystem other than the ext4 its guest made.
 var errNotExt4 = errors.New("the checkout is not on ext4")
+
+// errThawFailed is a freeze asked after one could not be let go.
+var errThawFailed = errors.New("an earlier freeze of the checkout could not be let go")
 
 // errMountedBeneath is a checkout with a filesystem mounted inside it, which hides what is
 // under it from a report, or whose mounts could not be read.
@@ -243,6 +251,10 @@ var errNotTheDevice = errors.New("the checkout is not mounted from its own devic
 // Freeze holds every write to the checkout's filesystem: only one whose root it is, on
 // ext4. What it answers lets them go, once, whatever calls it.
 func (m *Mount) Freeze() (func(), error) {
+	if m.failed.Load() {
+		return nil, errThawFailed
+	}
+
 	f, err := m.open()
 	if err != nil {
 		return nil, err
@@ -276,6 +288,8 @@ func (m *Mount) Freeze() (func(), error) {
 				m.Log.Error("could not thaw the checkout; asking again, and the service ends so its next start "+
 					"can", "error", err)
 			}
+
+			m.failed.Store(true)
 
 			if m.Failed != nil {
 				m.Failed(err)
@@ -417,14 +431,9 @@ func thawFD(fd int) error {
 // than its bound: a node may be stopping the VM on its answer until then. A checkout that
 // is not frozen answers EINVAL, which is nothing to let go of.
 func (m *Mount) Thaw(ctx context.Context) error {
-	// NO RECORD, NO FREEZE OF ITS OWN: one is written before every freeze, on a tmpfs a
-	// reboot clears with every freeze. A thaw is asked only for a freeze it left.
-	if m.Record != "" {
-		if _, err := os.Lstat(m.Record); errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-	}
-
+	// A RECORD DECIDES ONLY HOW LONG IT WAITS: a freeze whose record was lost (one asked
+	// while another could not be let go overwrites and forgets it) is let go too, on the
+	// filesystem a freeze is made on, where a thaw of nothing frozen is nothing.
 	if wait := m.heldUntil(); wait > 0 {
 		if m.Log != nil {
 			m.Log.Info("an earlier service left a freeze; letting it go at its bound", "in", wait.Round(time.Second))
@@ -438,9 +447,13 @@ func (m *Mount) Thaw(ctx context.Context) error {
 	}
 
 	// THE FILESYSTEM A FREEZE IS MADE ON, its root, from its device: whatever was mounted
-	// inside it since, a checkout a freeze was left on must be let go.
+	// inside it since, a checkout a freeze was left on must be let go. One that cannot be
+	// opened so was never frozen by this service; its record, waited out, is forgotten
+	// rather than kept, so it keeps no start down.
 	f, err := m.openFrozen()
 	if err != nil {
+		m.logForget()
+
 		return err
 	}
 	defer f.Close()
@@ -519,7 +532,13 @@ func (m *Mount) openRoot() (*os.File, error) {
 
 // openRootAt is openRoot, and the path it resolved.
 func (m *Mount) openRootAt() (*os.File, string, error) {
-	dir, err := filepath.EvalSymlinks(m.Dir)
+	// ABSOLUTE, as the mount table names every mount point.
+	abs, err := filepath.Abs(m.Dir)
+	if err != nil {
+		return nil, "", fmt.Errorf("guestcheckout: resolve the checkout: %w", err)
+	}
+
+	dir, err := filepath.EvalSymlinks(abs)
 	if err != nil {
 		return nil, "", fmt.Errorf("guestcheckout: resolve the checkout: %w", err)
 	}

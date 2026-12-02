@@ -91,11 +91,13 @@ func (o *ownerStack) serveCheckout(t *testing.T, id string, g *guestCheckout) {
 	})
 
 	o.host.ServeGuest(id, guestcheckout.Port, func(conn net.Conn) {
-		defer conn.Close()
-
 		mu.Lock()
 		if stopped {
 			mu.Unlock()
+
+			if err := conn.Close(); err != nil {
+				return
+			}
 
 			return
 		}
@@ -103,7 +105,9 @@ func (o *ownerStack) serveCheckout(t *testing.T, id string, g *guestCheckout) {
 		answering.Add(1)
 		mu.Unlock()
 
+		// CLOSED BEFORE IT IS SAID DONE, so the join waits for the close too.
 		defer answering.Done()
+		defer conn.Close()
 
 		// ITS ERROR IS THE ASKER'S CLOSE, which every exchange ends on: what the test
 		// asserts is what g counted.

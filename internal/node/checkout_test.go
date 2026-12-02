@@ -359,19 +359,27 @@ func TestTwoAsksOfOneRemovalAreOneAfterTheOther(t *testing.T) {
 
 	answers := make(chan nodeapi.CommandResult, 2)
 
+	var opened sync.Once
+
+	t.Cleanup(func() { opened.Do(func() { close(cp.gate) }) })
+
 	for range 2 {
 		go func() { answers <- removeSaved(t, r, compute) }()
 	}
 
-	// THE FIRST IS UNDER WAY, held at its stop; the second waits behind it.
-	awaitCondition(t, "the first removal under way", func() bool {
+	// THE FIRST IS UNDER WAY, held at its stop, AND THE SECOND WAITS BEHIND IT.
+	awaitCondition(t, "the first removal under way and the second waiting", func() bool {
 		cp.mu.Lock()
-		defer cp.mu.Unlock()
+		inside := cp.inside
+		cp.mu.Unlock()
 
-		return cp.inside == 1
+		r.savedStops.mu.Lock()
+		defer r.savedStops.mu.Unlock()
+
+		return inside == 1 && r.savedStops.waiting == 1
 	})
 
-	close(cp.gate)
+	opened.Do(func() { close(cp.gate) })
 
 	for range 2 {
 		if res := <-answers; !res.OK || !res.Workspace.Stopped {
@@ -400,9 +408,24 @@ func TestAWaitForARemovalUnderWayEndsWithItsAsk(t *testing.T) {
 	defer release()
 
 	ctx, cancel := context.WithCancel(t.Context())
+	waited := make(chan error, 1)
+
+	go func() {
+		_, err := s.hold(ctx, "c1")
+		waited <- err
+	}()
+
+	// CANCELLED WHILE IT WAITS, the removal it waits for still under way.
+	awaitCondition(t, "the second ask waiting", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+
+		return s.waiting == 1
+	})
+
 	cancel()
 
-	if _, err := s.hold(ctx, "c1"); !errors.Is(err, context.Canceled) {
+	if err := <-waited; !errors.Is(err, context.Canceled) {
 		t.Fatalf("a wait whose ask ended answered %v", err)
 	}
 

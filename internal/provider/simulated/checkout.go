@@ -49,16 +49,21 @@ func (p *Provider) OpenCheckoutReport(ctx context.Context, instance string) (io.
 	return stream, nil
 }
 
-// DestroySaved stops instance only once its guest, its checkout frozen, reports it saved,
-// holding the freeze until the instance is gone.
 // FinishSaved finishes the teardown of instance, which the caller stopped on a saved
 // checkout: here, a teardown of what is left, since nothing here executes.
 func (p *Provider) FinishSaved(ctx context.Context, instance string) error {
-	_, err := p.Destroy(ctx, instance)
+	id, ok := p.workspaceInstance(instance)
+	if !ok {
+		return nil
+	}
+
+	_, err := p.Destroy(ctx, id)
 
 	return err
 }
 
+// DestroySaved stops instance only once its guest, its checkout frozen, reports it saved,
+// holding the freeze until the instance is gone.
 func (p *Provider) DestroySaved(ctx context.Context, instance string) (provider.Teardown, error) {
 	id, ok := p.workspaceInstance(instance)
 	if !ok {

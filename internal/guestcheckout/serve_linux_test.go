@@ -344,10 +344,10 @@ func TestAStartWaitsOutTheBoundOfAFreezeItsLastRunKept(t *testing.T) {
 		t.Fatalf("no record waits %s", wait)
 	}
 
-	// NO RECORD, NO FREEZE OF ITS OWN: a start thaws nothing, not even a checkout it cannot
-	// open.
-	if err := m.Thaw(t.Context()); err != nil {
-		t.Fatalf("a start with no record answered %v, want nothing to let go", err)
+	// NO RECORD IS NO WAIT: a start goes straight to the checkout, which here is not
+	// mounted yet, as its command allows.
+	if err := m.Thaw(t.Context()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a start with no record and no checkout answered %v, want the checkout absent", err)
 	}
 
 	// A PENDING RECORD, a freeze not known to hold yet, waits the whole bound.
@@ -394,5 +394,18 @@ func TestAStartWaitsOutTheBoundOfAFreezeItsLastRunKept(t *testing.T) {
 
 	if err := m.forget(); err != nil || m.heldUntil() != 0 {
 		t.Fatalf("a record forgotten still waits: %v", err)
+	}
+}
+
+// NO FREEZE IS MADE ONCE A THAW COULD NOT BE: its failure would forget the record the
+// next start lets go by. Needs no root.
+func TestNoFreezeIsMadeOnceAThawCouldNotBe(t *testing.T) {
+	t.Parallel()
+
+	m := &Mount{Git: Git{Dir: t.TempDir()}}
+	m.failed.Store(true)
+
+	if thaw, err := m.Freeze(); !errors.Is(err, errThawFailed) || thaw != nil {
+		t.Fatalf("a freeze after a failed thaw answered %v", err)
 	}
 }
