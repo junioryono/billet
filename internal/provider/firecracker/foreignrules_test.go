@@ -26,7 +26,8 @@ func TestALaunchRefusedForAnotherProcesssRulesLeavesTheirDevice(t *testing.T) {
 	stateDir, lock := filepath.Join(dir, "egress"), filepath.Join(dir, "egress.lock")
 
 	// THIS NODE OWNED THE TABLES LAST, so it owns them now, the other's guest running.
-	if err := os.WriteFile(lock, []byte("pid=1 state_dir="+strconv.Quote(stateDir)+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(egress.HolderPath(lock), []byte("pid=1 state_dir="+strconv.Quote(stateDir)+"\n"),
+		0o600); err != nil {
 		t.Fatal(err)
 	}
 

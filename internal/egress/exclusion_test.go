@@ -299,13 +299,7 @@ func TestANodesFirstStartWithTheExclusionOwnsItsOwnRunningGuests(t *testing.T) {
 
 // readHolderAt reads the record of the exclusion at path.
 func readHolderAt(path string) (Holder, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return Holder{}, err
-	}
-	defer f.Close()
-
-	return readHolder(f)
+	return readHolderFile(HolderPath(path))
 }
 
 // A CLOSED HOST CHANGES NOTHING (#1197): its exclusion may by then be another process's, so
@@ -454,6 +448,63 @@ func TestRulesAnEarlierProcessLeftComeOffANameOnlyOnProof(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// RULES OF ANOTHER'S THAT COULD NOT COME OFF STAY FOUND, NEVER A REMOVAL (#1197): the next
+// attempt proves their device gone again, so a name a device holds by then keeps them.
+func TestForeignRulesThatCouldNotComeOffAreProvedGoneAgain(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+
+	var attaching, present atomic.Bool
+
+	h := aHost(t, f, WithLinkProbe(func(string) (bool, error) { return !attaching.Load() || present.Load(), nil }))
+	h.Prepare(t.Context())
+
+	f.mu.Lock()
+	f.refuse = func(script string, _ []string) error {
+		if strings.Contains(script, "delete") {
+			return errors.New("Error: Could not process rule: Operation not permitted")
+		}
+
+		return nil
+	}
+	f.mu.Unlock()
+
+	attaching.Store(true)
+
+	reused := Attachment{Key: "billet-fedcba9876543210", Interface: guestTap, Network: "billet0", Kind: BridgePort}
+	if err := h.Attach(t.Context(), reused, listed(t, "example.com")); err == nil {
+		t.Fatal("an attach whose stale rules could not come off succeeded")
+	}
+
+	h.mu.Lock()
+	found, booked := h.foundOnStart[guestKey]
+	h.mu.Unlock()
+
+	if !booked || found.removalOnly {
+		t.Fatalf("the rules that could not come off are booked %t: want found, judged again, never a removal",
+			booked)
+	}
+
+	// THE DEVICE IS THERE BY THE NEXT ATTEMPT: refused, and nothing taken off.
+	present.Store(true)
+
+	f.mu.Lock()
+	f.refuse = nil
+	f.mu.Unlock()
+
+	before := len(deletesIn(f))
+
+	if err := h.Attach(t.Context(), reused, listed(t, "example.com")); !errors.Is(err, ErrForeignRules) {
+		t.Fatalf("the next attach = %v, want it refused, the device there now", err)
+	}
+
+	if ran := deletesIn(f)[before:]; len(ran) != 0 {
+		t.Errorf("rules on a device that is there now were taken off on an earlier proof: %q", ran)
 	}
 }
 

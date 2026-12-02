@@ -113,14 +113,18 @@ func (p *Provider) EgressReady() error {
 // ownedElsewhere says why this node may not change what is namespace-wide: its egress
 // host does not hold the network namespace's exclusion, whether another node does,
 // another node's running guest keeps it from it, or that could not be told. Nil when it
-// holds it, a host not ready for any other reason (a flushed guard) among them; and
-// without an egress host, which shares nothing.
+// holds it, a host not ready for any other reason (a flushed guard) among them. A provider
+// built without an egress host holds no exclusion, so it may change nothing namespace-wide.
 //
 // READ WITHOUT A LOCK THAT ORDERS IT AGAINST Host.Close, which is safe because the node
 // closes its egress host only after its runtime, and every caller here, has returned
 // (internal/app's stopEgress, deferred after the runtime's Run).
 func (p *Provider) ownedElsewhere() error {
-	if p.egress == nil || p.egress.Owns() {
+	if p.egress == nil {
+		return fmt.Errorf("%w: this provider was built without one", egress.ErrNotReady)
+	}
+
+	if p.egress.Owns() {
 		return nil
 	}
 

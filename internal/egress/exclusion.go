@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/regularfile"
 )
 
@@ -122,7 +123,7 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) erro
 			return errors.Join(fmt.Errorf("egress: take %s: %w", path, err), f.Close())
 		}
 
-		holder, readErr := readHolder(f)
+		holder, readErr := readHolderFile(HolderPath(path))
 		pid, locked, lockErr := lockedByAnyone(f)
 
 		_ = f.Close()
@@ -145,20 +146,22 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) erro
 		return errors.Join(fmt.Errorf("egress: take %s: %w", path, err), f.Close())
 	}
 
-	if prev, err := readHolder(f); err != nil || prev.StateDir != stateDir {
+	if prev, err := readHolderFile(HolderPath(path)); err != nil || prev.StateDir != stateDir {
 		if err := mayTakeOver(prev.StateDir); err != nil {
 			return errors.Join(err, f.Close())
 		}
 	}
 
-	// THE HOLDER'S OWN RECORD, written only once the lock is held, so what a refused
-	// process reads is the holder's.
+	// THE HOLDER'S OWN RECORD, written only once the lock is held, so what a refused process
+	// reads is the holder's; and installed whole, by a rename beside the lock, so a process
+	// that dies while writing it leaves its predecessor's record, never an empty one that
+	// would let another node take tables whose last owner's guests still run.
+	if _, err := (durablefile.Installer{}).Install(filepath.Dir(path), filepath.Base(HolderPath(path)), 0o600,
+		func(w io.Writer) error {
+			_, err := io.WriteString(w, record)
 
-	if err := f.Truncate(0); err != nil {
-		return errors.Join(fmt.Errorf("egress: write the holder of %s: %w", path, err), f.Close())
-	}
-
-	if _, err := f.WriteAt([]byte(record), 0); err != nil {
+			return err
+		}); err != nil {
 		return errors.Join(fmt.Errorf("egress: write the holder of %s: %w", path, err), f.Close())
 	}
 
@@ -225,9 +228,14 @@ func openLock(path string) (*os.File, error) {
 	return f, nil
 }
 
-// readHolder reads the holder's record through f.
-func readHolder(f *os.File) (Holder, error) {
-	raw, err := io.ReadAll(io.NewSectionReader(f, 0, maxHolderRecord+1))
+// HolderPath is the record of who holds, or last held, the exclusion at lock: a file
+// beside the lock, replaced whole by each holder, so the lock itself is never rewritten.
+func HolderPath(lock string) string { return lock + ".holder" }
+
+// readHolderFile reads the holder's record at path; a record that is not there is
+// fs.ErrNotExist, as no holder has written one.
+func readHolderFile(path string) (Holder, error) {
+	raw, err := regularfile.ReadFile(path, maxHolderRecord, regularfile.Options{NoFollow: true})
 	if err != nil {
 		return Holder{}, err
 	}
@@ -320,7 +328,7 @@ func lookAt(path string) (ExclusionState, error) {
 	}
 
 	if !held {
-		last, err := readHolder(f)
+		last, err := readHolderFile(HolderPath(path))
 		if err != nil {
 			last = Holder{}
 		}
@@ -333,7 +341,7 @@ func lookAt(path string) (ExclusionState, error) {
 		return ExclusionState{Last: last}, nil
 	}
 
-	holder, err := readHolder(f)
+	holder, err := readHolderFile(HolderPath(path))
 	if err != nil {
 		return ExclusionState{Held: true}, fmt.Errorf("egress: %s is held, and its holder could not be read: %w", path,
 			err)

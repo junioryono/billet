@@ -243,7 +243,7 @@ func aHost(t *testing.T, f *fakeNft, opts ...Option) *Host {
 	stateDir := filepath.Join(t.TempDir(), "egress")
 	lock := filepath.Join(t.TempDir(), "egress.lock")
 
-	if err := os.WriteFile(lock, []byte("pid=1 state_dir="+strconv.Quote(stateDir)+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(HolderPath(lock), []byte("pid=1 state_dir="+strconv.Quote(stateDir)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1426,21 +1426,28 @@ func TestAFileWithNoRulesIsJudgedByWhatIsRunning(t *testing.T) {
 		}
 	})
 
-	t.Run("an open guest still running is left alone", func(t *testing.T) {
+	t.Run("an open guest still running is left alone, its file its claim until it ends", func(t *testing.T) {
 		t.Parallel()
 
 		f, h := start(t, Observe())
 
 		h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-		if _, err := h.readFile(guestKey); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("its file was kept: %v", err)
+		// KEPT WHILE IT RUNS (#1197): another node takes the tables only once its device has gone.
+		if _, err := h.readFile(guestKey); err != nil {
+			t.Fatalf("the file of an open guest still running was not kept: %v", err)
 		}
 
 		for _, s := range f.allScripts() {
 			if strings.Contains(s, "job_"+guestKey) {
 				t.Fatalf("rules were installed for it: %s", s)
 			}
+		}
+
+		h.Reconcile(t.Context(), map[string]bool{})
+
+		if _, err := h.readFile(guestKey); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the file of an open guest that has ended was kept: %v", err)
 		}
 	})
 
@@ -2784,6 +2791,12 @@ func TestHandOverGivesBackOnlyOpenGuests(t *testing.T) {
 
 	if _, err := h.readFile(closedGuest.Key); err != nil {
 		t.Fatalf("a listed guest left running lost its file: %v", err)
+	}
+
+	// AND THE OPEN GUEST HANDED BACK KEEPS ITS FILE, its claim on its interface while it
+	// runs, so another node does not take the tables meanwhile (#1197).
+	if _, err := h.readFile(guestKey); err != nil {
+		t.Fatalf("an open guest handed back lost its file: %v", err)
 	}
 }
 

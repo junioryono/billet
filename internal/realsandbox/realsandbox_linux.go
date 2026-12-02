@@ -27,7 +27,7 @@ import (
 // teardownMargin is what the outer run keeps of its deadline for the sandbox's teardown
 // after the inner run's own; minInner is the least an inner run is started with.
 const (
-	teardownMargin = 2 * time.Minute
+	teardownMargin = 4 * time.Minute
 	minInner       = time.Minute
 )
 
@@ -184,7 +184,8 @@ func runInside(t *testing.T, s Sandbox) {
 
 		var cancel context.CancelFunc
 
-		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-teardownMargin/2))
+		// THREE MINUTES OF THE MARGIN ARE THE TEARDOWN'S, whatever became of the inner run.
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-3*time.Minute))
 		defer cancel()
 	}
 
@@ -214,6 +215,9 @@ type sandboxNet struct {
 type made struct {
 	netns, uplink, table, etc, leases, chroot bool
 	dnsmasq                                   *exec.Cmd
+	// ns is the namespace `ip netns add` made, by device and inode, read once it was made:
+	// what teardown judges processes by, and what the name must still pin to be removed.
+	ns syscall.Stat_t
 }
 
 // Build makes a sandbox for t, removed by name when t ends, whatever made it end. Each
@@ -247,8 +251,15 @@ func Build(t *testing.T) Sandbox {
 			"for its bridge bst<%s> in %s", EnvCephFSNetwork, EnvTag, EnvGuard)
 	}
 
+	// ITS OWN BLOCK OF JAIL UIDS, from its tag unless an operator named one, so what
+	// teardown ends by uid is this sandbox's.
+	uidMin := DefaultJailUIDMin + (int(raw[1]&0x3f)<<8|int(raw[2]))*DefaultJailUIDCount
+	if os.Getenv(EnvJailUIDMin) != "" {
+		uidMin = jailUIDMin(t)
+	}
+
 	s := Sandbox{
-		Name: "billet-selftest-" + tag, Bridge: "bst" + tag, ChrootBase: chrootBase(tag), JailUIDMin: jailUIDMin(t),
+		Name: "billet-selftest-" + tag, Bridge: "bst" + tag, ChrootBase: chrootBase(tag), JailUIDMin: uidMin,
 		JailUIDCount: DefaultJailUIDCount,
 	}
 
@@ -273,6 +284,10 @@ func Build(t *testing.T) Sandbox {
 	// fail on a name that exists, and a directory is made only where none is.
 	run(t, "ip", "netns", "add", s.Name)
 	m.netns = true
+
+	if err := syscall.Stat(filepath.Join(netnsRun, s.Name), &m.ns); err != nil {
+		t.Fatalf("realsandbox: read the namespace %s just made: %v", s.Name, err)
+	}
 
 	// ITS OWN CHROOT BASE, unless an operator named a shared one: the jails, claims and
 	// locks of this sandbox's runs and no other's.
@@ -358,7 +373,9 @@ func Build(t *testing.T) Sandbox {
 	dnsmasq := command(context.WithoutCancel(t.Context()), "ip", inNS("dnsmasq", "--keep-in-foreground",
 		"--conf-file=/dev/null", "--bind-interfaces", "--interface="+s.Bridge, "--except-interface=lo",
 		fmt.Sprintf("--dhcp-range=%s.10,%s.250,12h", n.subnet, n.subnet), "--server=1.1.1.1", "--server=8.8.8.8",
-		"--no-resolv", "--dhcp-leasefile="+filepath.Join(leases, "dnsmasq.leases"), "--log-facility=-")...)
+		"--no-resolv", "--dhcp-leasefile="+filepath.Join(leases, "dnsmasq.leases"), "--log-facility=-",
+		// NO PID FILE: its default is the host's dnsmasq's, in the /run the sandbox shares.
+		"--pid-file=")...)
 
 	if err := dnsmasq.Start(); err != nil {
 		t.Fatalf("realsandbox: start the sandbox's dnsmasq: %v", err)
@@ -437,6 +454,8 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 			t.Errorf("realsandbox: end the sandbox's dnsmasq: %v", err)
 		}
 
+		m.dnsmasq.WaitDelay = 5 * time.Second
+
 		if err := m.dnsmasq.Wait(); err != nil && !isKilled(err) {
 			t.Logf("realsandbox: the sandbox's dnsmasq ended: %v", err)
 		}
@@ -459,10 +478,21 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 		cancel()
 	}
 
+	// THE NAME STILL PINS WHAT WAS MADE, or nothing under it is this sandbox's to remove.
+	if m.netns {
+		var now syscall.Stat_t
+		if err := syscall.Stat(filepath.Join(netnsRun, s.Name), &now); err != nil || now.Dev != m.ns.Dev ||
+			now.Ino != m.ns.Ino {
+			t.Errorf("realsandbox: %s no longer names the namespace this sandbox made (%v), so it is left", s.Name, err)
+
+			m.netns = false
+		}
+	}
+
 	// THE SANDBOX'S OWN EXCLUSION, named for its namespace, in the host's /run, once
 	// nothing that could hold it is left.
 	if m.netns && ended {
-		removeExclusionOf(t, s.Name)
+		removeExclusionOf(t, m.ns)
 	}
 
 	var steps [][]string
@@ -550,19 +580,19 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 func endEveryProcessOf(ctx context.Context, t *testing.T, s Sandbox, m *made) bool {
 	t.Helper()
 
-	var sandboxNS syscall.Stat_t
-	if m.netns {
-		if err := syscall.Stat(filepath.Join(netnsRun, s.Name), &sandboxNS); err != nil {
-			t.Errorf("realsandbox: read the namespace %s: %v", s.Name, err)
-
-			return false
-		}
-	}
-
+	// THE NAMESPACE IT MADE, by the identity read when it was made, never by its name now;
+	// and a jailed VMM, in a namespace of its own and pivoted into its jail, by its uid,
+	// which only this sandbox's jails are given.
 	ours := func(pid int) bool {
 		var ns syscall.Stat_t
 		if m.netns && syscall.Stat(fmt.Sprintf("/proc/%d/ns/net", pid), &ns) == nil &&
-			ns.Dev == sandboxNS.Dev && ns.Ino == sandboxNS.Ino {
+			ns.Dev == m.ns.Dev && ns.Ino == m.ns.Ino {
+			return true
+		}
+
+		var st syscall.Stat_t
+		if syscall.Stat(fmt.Sprintf("/proc/%d", pid), &st) == nil &&
+			int(st.Uid) >= s.JailUIDMin && int(st.Uid) < s.JailUIDMin+s.JailUIDCount {
 			return true
 		}
 
@@ -624,21 +654,17 @@ func endEveryProcessOf(ctx context.Context, t *testing.T, s Sandbox, m *made) bo
 	}
 }
 
-// removeExclusionOf removes the egress exclusion a node in the named namespace took,
+// removeExclusionOf removes the egress exclusion a node in the namespace st names took,
 // named by the namespace's device and inode.
-func removeExclusionOf(t *testing.T, name string) {
+func removeExclusionOf(t *testing.T, st syscall.Stat_t) {
 	t.Helper()
 
-	var st syscall.Stat_t
-	if err := syscall.Stat(filepath.Join(netnsRun, name), &st); err != nil {
-		t.Errorf("realsandbox: read the namespace %s: %v", name, err)
-
-		return
-	}
-
 	lock := filepath.Join(egress.ExclusionDir, fmt.Sprintf("egress-%d-%d.lock", uint64(st.Dev), st.Ino)) //nolint:unconvert // Dev's width differs by architecture
-	if err := os.Remove(lock); err != nil && !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("realsandbox: remove the sandbox's egress exclusion %s: %v", lock, err)
+
+	for _, file := range []string{egress.HolderPath(lock), lock} {
+		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("realsandbox: remove the sandbox's egress exclusion %s: %v", file, err)
+		}
 	}
 }
 

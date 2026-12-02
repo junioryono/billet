@@ -571,8 +571,9 @@ func sameNamespaceFile(a, b string) (bool, error) {
 func realHost(t *testing.T, dir string) *Host {
 	t.Helper()
 
-	// ITS OWN EXCLUSION, never a file in the host's /run that outlives the namespace.
-	h := NewHost(dir, slog.Default(), WithExclusionFile(filepath.Join(t.TempDir(), "egress.lock")))
+	// ITS OWN EXCLUSION, never a file in the host's /run that outlives the namespace: one
+	// per state directory, so a host built again over it is that node's next process.
+	h := NewHost(dir, slog.Default(), WithExclusionFile(filepath.Clean(dir)+".lock"))
 	t.Cleanup(h.Close)
 
 	h.Prepare(t.Context())

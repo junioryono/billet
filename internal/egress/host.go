@@ -779,7 +779,8 @@ func (h *Host) judgeFile(ctx context.Context, key string, running bool) {
 
 		settled = false
 	case !file.Listed:
-		h.removeFile(key)
+		// AN OPEN GUEST HANDED OVER, OR WHOSE RULES ARE GONE: its file stays as its claim on
+		// its interface until it has ended, when its recovery takes the file (#1197).
 	default:
 		settled = h.restoreRules(ctx, file)
 	}
@@ -1301,7 +1302,18 @@ func (h *Host) clearName(ctx context.Context, iface, key string) error {
 		if err := h.remove(ctx, a); err != nil {
 			errs = append(errs, err)
 
-			// KEPT, so the next attempt finds it rather than the kernel's refusal.
+			// KEPT, so the next attempt finds it rather than the kernel's refusal; and rules of
+			// no guest of this node's are kept as found, never as a removal, so the next attempt
+			// proves their device gone again rather than delete on this one's proof.
+			if a == found {
+				h.mu.Lock()
+				h.foundOnStart[a.Key] = a
+				h.byIface[a.Interface] = a.Key
+				h.mu.Unlock()
+
+				continue
+			}
+
 			h.keepForLater(a)
 		}
 	}
@@ -1670,6 +1682,17 @@ func (h *Host) listedOf(ctx context.Context, a *attached) bool {
 
 // remove deletes a guest's rules and its file, and frees its mark.
 func (h *Host) remove(ctx context.Context, a *attached) error {
+	if err := h.removeRules(ctx, a); err != nil {
+		return err
+	}
+
+	h.removeFile(a.Key)
+
+	return nil
+}
+
+// removeRules deletes a guest's rules and frees its mark, keeping its file.
+func (h *Host) removeRules(ctx context.Context, a *attached) error {
 	script := detachScript(a.Key, a.Interface, a.Kind, a.mark, h.listedOf(ctx, a))
 
 	if _, err := h.nft(ctx, script, "-f", "-"); err != nil {
@@ -1687,7 +1710,6 @@ func (h *Host) remove(ctx context.Context, a *attached) error {
 
 	h.forgetFlows(a)
 	h.freeMark(a.mark)
-	h.removeFile(a.Key)
 
 	return nil
 }
@@ -2103,12 +2125,18 @@ func (h *Host) HandOver(ctx context.Context) {
 
 	h.mu.Unlock()
 
+	// THE FILE STAYS, a running guest's claim on its interface (#1197): while its device is
+	// there it keeps another node from taking the tables this node's next process owns,
+	// whose recovery keeps it until the guest has ended.
 	for _, a := range open {
 		if a.fwd != nil {
 			a.fwd.stop()
 		}
 
-		h.removeOrKeep(ctx, a)
+		if err := h.removeRules(ctx, a); err != nil {
+			h.log.Warn("could not remove the network rules an earlier process left", "guest", a.Key, "error", err)
+			h.keepForLater(a)
+		}
 	}
 }
 
