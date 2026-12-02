@@ -61,7 +61,7 @@ type BrowserTimeouts struct {
 
 // IdleFor is the idle timeout a session takes when its request names none, and the
 // most it may name: an interactive session's, or any other's.
-func (t BrowserTimeouts) IdleFor(interactive bool) (def, maxIdle time.Duration) {
+func (t BrowserTimeouts) IdleFor(interactive bool) (time.Duration, time.Duration) {
 	if interactive {
 		return t.InteractiveIdle, t.MaxInteractiveIdle
 	}

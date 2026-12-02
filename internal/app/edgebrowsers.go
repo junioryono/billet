@@ -91,6 +91,60 @@ func refusalWords(err error) string {
 	return "the browser session request is not one this control plane offers"
 }
 
+func (e *edgeBrowsers) MintLiveView(ctx context.Context, req api.LiveViewMint) (api.LiveViewMinted, error) {
+	secret, err := webauth.NewSecret()
+	if err != nil {
+		return api.LiveViewMinted{}, err
+	}
+
+	token := webauth.Secret(webauth.LiveViewTokenPrefix + secret.Reveal())
+
+	v, err := e.a.MintBrowserLiveView(ctx, alloc.NewBrowserLiveView{SessionID: req.SessionID,
+		ApplicationID: req.ApplicationID, KeyID: req.KeyID, Mode: req.Mode, Hash: token.Hash(), TTL: req.TTL})
+
+	if err != nil {
+		return api.LiveViewMinted{}, mintRefusal(err)
+	}
+
+	return api.LiveViewMinted{View: v, Token: token}, nil
+}
+
+// mintRefusal is a live view mint's refusal in the API's words.
+func mintRefusal(err error) error {
+	switch {
+	case errors.Is(err, alloc.ErrBrowserSessionNotFound):
+		return api.ErrNoBrowserSession
+	case errors.Is(err, alloc.ErrBrowserSessionEnding):
+		return api.ErrBrowserSessionEnding
+	case errors.Is(err, alloc.ErrTooManyBrowserLiveViews):
+		return api.ErrTooManyLiveViews
+	case errors.Is(err, alloc.ErrApplicationNotFound), errors.Is(err, alloc.ErrApplicationRemoved):
+		return api.ErrNoApplication
+	case errors.Is(err, alloc.ErrBrowserRefused):
+		return &api.BrowserRefusal{Reason: refusalWords(err)}
+	}
+
+	return err
+}
+
+func (e *edgeBrowsers) RevokeLiveView(ctx context.Context, applicationID, id, by string) (browser.LiveView, error) {
+	err := e.a.RevokeBrowserLiveView(ctx, id, applicationID, by)
+	if err == nil {
+		var v browser.LiveView
+
+		v, err = e.a.BrowserLiveView(ctx, id)
+		if err == nil {
+			return v, nil
+		}
+	}
+
+	if errors.Is(err, alloc.ErrBrowserLiveViewNotFound) {
+		return browser.LiveView{}, api.ErrNoLiveView
+	}
+
+	return browser.LiveView{}, err
+}
+
 func (e *edgeBrowsers) Session(ctx context.Context, id string) (api.BrowserSessionView, error) {
 	s, err := e.a.BrowserSession(ctx, id)
 	if errors.Is(err, alloc.ErrBrowserSessionNotFound) {

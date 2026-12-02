@@ -86,6 +86,30 @@ func TestAStartsRefusalIsTheAPIsWord(t *testing.T) {
 	}
 }
 
+// A LIVE VIEW MINT'S REFUSALS ARE THE API'S WORDS: each of the ledger's, and anything
+// else as it is, could-not-tell.
+func TestALiveViewMintsRefusalIsTheAPIsWord(t *testing.T) {
+	t.Parallel()
+
+	for err, want := range map[error]error{
+		alloc.ErrBrowserSessionNotFound:                                                api.ErrNoBrowserSession,
+		fmt.Errorf("x: %w", alloc.ErrBrowserSessionEnding):                             api.ErrBrowserSessionEnding,
+		fmt.Errorf("x: %w", alloc.ErrTooManyBrowserLiveViews):                          api.ErrTooManyLiveViews,
+		alloc.ErrApplicationNotFound:                                                   api.ErrNoApplication,
+		fmt.Errorf("%w: application a1", alloc.ErrApplicationRemoved):                  api.ErrNoApplication,
+		fmt.Errorf("%w: a live view opens for 30s to 1h0m0s", alloc.ErrBrowserRefused): api.ErrBrowserRefused,
+	} {
+		if got := mintRefusal(err); !errors.Is(got, want) {
+			t.Errorf("mintRefusal(%v) = %v, want %v", err, got, want)
+		}
+	}
+
+	odd := errors.New("the ledger could not be read")
+	if got := mintRefusal(odd); !errors.Is(got, odd) || got.Error() != odd.Error() {
+		t.Errorf("mintRefusal of could-not-tell = %v, want it as it is", got)
+	}
+}
+
 // cdpLedgerFake is a ledger of one session, s1 of application app1 on compute c1, whose
 // reads a test can turn, and which counts the uses recorded.
 type cdpLedgerFake struct {

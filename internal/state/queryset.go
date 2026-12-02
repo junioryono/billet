@@ -373,7 +373,12 @@ type ReadOps interface {
 		arg ledgerdb.ListBrowserSessionsOfApplicationParams) ([]ledgerdb.BrowserSession, error)
 	CountOpenBrowserSessionsOfApplication(ctx context.Context, applicationID string) (int64, error)
 	ListBrowserSessionStartsSince(ctx context.Context, arg ledgerdb.ListBrowserSessionStartsSinceParams) ([]string,
-		error)
+		error) // Browser sessions' live views (migration 102, #1022).
+	CountStandingBrowserLiveViews(ctx context.Context, arg ledgerdb.CountStandingBrowserLiveViewsParams) (int64, error)
+	ReadBrowserLiveViewByHash(ctx context.Context, tokenHash string) (ledgerdb.ReadBrowserLiveViewByHashRow, error)
+	ReadBrowserLiveView(ctx context.Context, viewID string) (ledgerdb.ReadBrowserLiveViewRow, error)
+	ListBrowserLiveViewsRevokedSince(ctx context.Context,
+		arg ledgerdb.ListBrowserLiveViewsRevokedSinceParams) ([]ledgerdb.ListBrowserLiveViewsRevokedSinceRow, error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -655,6 +660,11 @@ type WriteOps interface {
 	SetBrowserSession(ctx context.Context, arg ledgerdb.SetBrowserSessionParams) (int64, error)
 	RecordBrowserSessionActivity(ctx context.Context, arg ledgerdb.RecordBrowserSessionActivityParams) (int64, error)
 	RecordNodeBrowserCapability(ctx context.Context, arg ledgerdb.RecordNodeBrowserCapabilityParams) error
+	InsertBrowserLiveView(ctx context.Context, arg ledgerdb.InsertBrowserLiveViewParams) error
+	DeleteEndedBrowserLiveViewsOfSession(ctx context.Context,
+		arg ledgerdb.DeleteEndedBrowserLiveViewsOfSessionParams) (int64, error)
+	DeleteBrowserLiveViewsOfSession(ctx context.Context, sessionID string) (int64, error)
+	RevokeBrowserLiveView(ctx context.Context, arg ledgerdb.RevokeBrowserLiveViewParams) (int64, error)
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed

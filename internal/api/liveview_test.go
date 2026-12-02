@@ -1,0 +1,164 @@
+package api_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/browser"
+	"github.com/junioryono/billet/internal/webauth"
+)
+
+// liveViews is a fakeBrowsers' live views: what was minted, what revoked, and every
+// mint's and revoke's answer when set.
+type liveViews struct {
+	mu      sync.Mutex
+	minted  []api.LiveViewMint
+	revoked []string
+	err     error
+}
+
+func (l *liveViews) MintLiveView(_ context.Context, req api.LiveViewMint) (api.LiveViewMinted, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.minted = append(l.minted, req)
+	if l.err != nil {
+		return api.LiveViewMinted{}, l.err
+	}
+
+	return api.LiveViewMinted{View: browser.LiveView{ID: wsID(60), SessionID: req.SessionID,
+		ApplicationID: req.ApplicationID, KeyID: req.KeyID, Mode: req.Mode, CreatedAt: now,
+		ExpiresAt: now.Add(req.TTL)}, Token: webauth.Secret(webauth.LiveViewTokenPrefix + "secret")}, nil
+}
+
+func (l *liveViews) RevokeLiveView(_ context.Context, applicationID, id, _ string) (browser.LiveView, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.revoked = append(l.revoked, id)
+	if l.err != nil {
+		return browser.LiveView{}, l.err
+	}
+
+	return browser.LiveView{ID: id, SessionID: wsID(20), ApplicationID: applicationID, Mode: browser.ViewWatch,
+		CreatedAt: now, ExpiresAt: now.Add(time.Minute), RevokedAt: now}, nil
+}
+
+func (l *liveViews) mints() []api.LiveViewMint {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return append([]api.LiveViewMint(nil), l.minted...)
+}
+
+// A KEY WITH THE LIVE VIEW'S SCOPE MINTS A TOKEN FOR ITS APPLICATION'S SESSION: the token
+// is answered once, the view's URL carries no token, and the token is offered in the
+// subprotocols.
+func TestALiveViewIsMintedWithItsScope(t *testing.T) {
+	t.Parallel()
+
+	b := twoApplications()
+	g := keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserLiveView)
+
+	code, body := send(t, browsersAPI(t, b), g, http.MethodPost, "/api/v1/browser/sessions/{id}/live-view",
+		"/api/v1/browser/sessions/"+wsID(20)+"/live-view", `{"mode": "input", "ttl_s": 120}`)
+	if code != http.StatusCreated {
+		t.Fatalf("a mint answered %d %s", code, body)
+	}
+
+	var got api.LiveViewResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.HasPrefix(got.Token, webauth.LiveViewTokenPrefix) || got.Mode != "input" ||
+		got.URL != "wss://edge.example/api/v1/browser/sessions/"+wsID(20)+"/view" || strings.Contains(got.URL, got.Token) ||
+		got.Subprotocol != api.LiveViewSubprotocol {
+		t.Errorf("the mint answered %+v", got)
+	}
+
+	if m := b.mints(); len(m) != 1 || m[0].ApplicationID != wsID(7) || m[0].KeyID != wsID(8) ||
+		m[0].SessionID != wsID(20) || m[0].TTL != 2*time.Minute {
+		t.Errorf("the mint asked %+v", m)
+	}
+}
+
+// A MINT IS REFUSED FOR WHAT IT ASKS BEFORE ANYTHING IS MINTED, and for what the
+// session's state says after.
+func TestALiveViewMintIsRefusedAsItShouldBe(t *testing.T) {
+	t.Parallel()
+
+	g := keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserLiveView)
+
+	for name, tc := range map[string]struct {
+		grant  *webauth.Grant
+		err    error
+		body   string
+		code   int
+		reply  string
+		minted bool
+	}{
+		"no live-view scope": {keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserSessions), nil, `{"mode": "view"}`,
+			http.StatusForbidden, api.CodeForbidden, false},
+		"a null body":       {g, nil, `null`, http.StatusBadRequest, api.CodeBadRequest, false},
+		"a mode":            {g, nil, `{"mode": "drive"}`, http.StatusBadRequest, api.CodeBadRequest, false},
+		"too short":         {g, nil, `{"mode": "view", "ttl_s": 5}`, http.StatusBadRequest, api.CodeBadRequest, false},
+		"too long":          {g, nil, `{"mode": "view", "ttl_s": 7200}`, http.StatusBadRequest, api.CodeBadRequest, false},
+		"negative":          {g, nil, `{"mode": "view", "ttl_s": -1}`, http.StatusBadRequest, api.CodeBadRequest, false},
+		"no such session":   {g, api.ErrNoBrowserSession, `{"mode": "view"}`, http.StatusNotFound, api.CodeNotFound, true},
+		"an ending session": {g, api.ErrBrowserSessionEnding, `{"mode": "view"}`, http.StatusConflict, api.CodeConflict, true},
+		"too many":          {g, api.ErrTooManyLiveViews, `{"mode": "view"}`, http.StatusConflict, api.CodeConflict, true},
+		"its key gone": {g, api.ErrNoApplication, `{"mode": "view"}`, http.StatusUnauthorized,
+			api.CodeUnauthenticated, true},
+		"could not tell": {g, errors.New("the ledger"), `{"mode": "view"}`, http.StatusServiceUnavailable,
+			api.CodeUnavailable, true},
+	} {
+		b := twoApplications()
+		b.liveViews.err = tc.err
+
+		code, body := send(t, browsersAPI(t, b), tc.grant, http.MethodPost, "/api/v1/browser/sessions/{id}/live-view",
+			"/api/v1/browser/sessions/"+wsID(20)+"/live-view", tc.body)
+		if code != tc.code || codeOf(t, body) != tc.reply {
+			t.Errorf("%s: answered %d %s, want %d %s", name, code, body, tc.code, tc.reply)
+		}
+
+		if minted := len(b.mints()) > 0; minted != tc.minted {
+			t.Errorf("%s: the backend was asked to mint: %t, want %t", name, minted, tc.minted)
+		}
+	}
+}
+
+// A REVOKE ANSWERS THE TOKEN'S RECORD AND NEVER THE TOKEN, and another application's is
+// one that does not exist.
+func TestALiveViewIsRevokedByItsApplication(t *testing.T) {
+	t.Parallel()
+
+	b := twoApplications()
+	g := keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserLiveView)
+
+	code, body := send(t, browsersAPI(t, b), g, http.MethodDelete, "/api/v1/browser/live-views/{id}",
+		"/api/v1/browser/live-views/"+wsID(60), "")
+	if code != http.StatusOK {
+		t.Fatalf("a revoke answered %d %s", code, body)
+	}
+
+	var got api.LiveViewResponse
+	if err := json.Unmarshal(body, &got); err != nil || got.Token != "" || got.RevokedAt == "" {
+		t.Errorf("a revoke answered %s (%v)", body, err)
+	}
+
+	b.liveViews.err = api.ErrNoLiveView
+
+	code, body = send(t, browsersAPI(t, b), g, http.MethodDelete, "/api/v1/browser/live-views/{id}",
+		"/api/v1/browser/live-views/"+wsID(61), "")
+	if code != http.StatusNotFound || codeOf(t, body) != api.CodeNotFound {
+		t.Errorf("another application's revoke answered %d %s", code, body)
+	}
+}
