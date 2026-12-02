@@ -54,6 +54,9 @@ func sourceView(t *testing.T) (dir, head string) {
 
 	write("README.md", "committed\n", 0o644)
 	write("src/main.go", "package main\n", 0o644)
+	// A WORKTREE'S OWN LOCK FILES, which only the repository's directory leaves out.
+	write("Cargo.lock", "# the owner's\n", 0o644)
+	write("web/yarn.lock", "# the owner's too\n", 0o644)
 	write("bin/run", "#!/bin/sh\n", 0o755)
 	gitIn(t, dir, "add", ".")
 	gitIn(t, dir, "commit", "--quiet", "-m", "first")
@@ -135,6 +138,7 @@ func TestAForkCopiesTheViewWholeAndLeavesItOnItsOwnBranch(t *testing.T) {
 
 	for name, want := range map[string]string{
 		"README.md": "changed, not committed\n", "notes/untracked.txt": "not tracked\n",
+		"Cargo.lock": "# the owner's\n", "web/yarn.lock": "# the owner's too\n",
 		"src/main.go": "package main // staged, then changed\n",
 	} {
 		if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != want {
@@ -297,6 +301,26 @@ func TestARepositoryAsGitLeavesOneInUseIsForked(t *testing.T) {
 	}
 
 	if err := os.MkdirAll(filepath.Join(view, ".git", "branches"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// A CONFIGURATION LONGER THAN ANY ANSWER GIT IS READ FOR: a branch tracked for each of
+	// three thousand.
+	var tracked strings.Builder
+	for i := range 3000 {
+		fmt.Fprintf(&tracked, "[branch \"old-%d\"]\n\tremote = origin\n\tmerge = refs/heads/old-%d\n", i, i)
+	}
+
+	config, err := os.OpenFile(filepath.Join(view, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := config.WriteString(tracked.String()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := config.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -539,10 +563,29 @@ func TestAViewAForkCannotBeMadeFromIsRefusedAndLeavesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, want: ViewUnsafe},
+		"a remote defined the old way, in branches": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			branches := filepath.Join(view, ".git", "branches")
+			if err := os.MkdirAll(branches, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(filepath.Join(branches, "upstream"), []byte("https://github.com/acme/api.git#main\n"),
+				0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ViewUnsafe},
+		"an include in a worktree's configuration": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			gitIn(t, view, "config", "extensions.worktreeConfig", "true")
+			gitIn(t, view, "config", "--worktree", "include.path", "/work/acme/web/.git/pushes")
+		}, want: ViewUnsafe},
 		"a hook configured by name": {spoil: func(t *testing.T, view string) {
 			t.Helper()
 
-			gitIn(t, view, "config", "hook.probe.command", "touch /tmp/billet-fork-hook")
+			gitIn(t, view, "config", "hook.probe.command", "touch "+filepath.Join(t.TempDir(), "ran"))
 			gitIn(t, view, "config", "hook.probe.event", "reference-transaction")
 		}, want: ViewUnsafe},
 		"a skip list fsck would read by its path": {spoil: func(t *testing.T, view string) {

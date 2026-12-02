@@ -219,18 +219,19 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 			return refuse(Failed)
 		}
 
-		// EVERY KEY, READ WHOLE OR NOT AT ALL: a file git could not read answers as no match
-		// would to a query, so the keys are listed and matched here (git 2.43, measured).
-		keys, err := r.quietOutput(ctx, "/", "--no-pager", "config", "--file", path, "--no-includes", "--null",
-			"--name-only", "--list")
-		if err != nil {
+		// READ WHOLE FIRST: a file git could not read answers a query as no match would (git
+		// 2.43 and 2.51, measured), and only a listing fails on it. The listing, however long,
+		// is never kept; the query then answers only the keys refused.
+		if _, err := r.run(ctx, "/", "--no-pager", "config", "--file", path, "--no-includes", "--list"); err != nil {
 			return refuse(Failed)
 		}
 
-		for key := range strings.SplitSeq(keys, "\x00") {
-			if unsafeConfig.MatchString(key) {
-				return refuse(ViewUnsafe)
-			}
+		switch keys, err := r.quietOutput(ctx, "/", "--no-pager", "config", "--file", path, "--no-includes", "--null",
+			"--name-only", "--get-regexp", unsafeConfig.String()); {
+		case err == nil && keys != "":
+			return refuse(ViewUnsafe)
+		case err != nil && exitCode(err) != 1:
+			return refuse(Failed)
 		}
 	}
 
@@ -469,8 +470,18 @@ func (c copier) tree(ctx context.Context, src, dst, depth int, top bool) error {
 			// A REMOTE DEFINED THE OLD WAY, in a file of its own, may map a push to the
 			// source's branch that no configuration key the fork removes holds.
 			if name == "remotes" || name == "branches" {
+				var st unix.Stat_t
+				if err := unix.Fstatat(src, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+					return fmt.Errorf("%w: %w", errViewRead, err)
+				}
+
+				if typeOf(&st) != unix.S_IFDIR {
+					return fmt.Errorf("%w: a %s that is no directory", errViewUnsafe, name)
+				}
+
+				// ONE THAT CANNOT BE READ IS SAID SO, never as one that holds something.
 				if err := emptyDir(ctx, src, name); err != nil {
-					return fmt.Errorf("%w: %w", errViewUnsafe, err)
+					return err
 				}
 
 				continue
