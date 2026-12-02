@@ -144,4 +144,12 @@ Its permissions are the owner's to choose (`bedrock:InvokeModel` and `bedrock:In
 - **A create asked again under its client token** answers `409 AccessPointAlreadyExists` with the existing access point's id in `AccessPointId`, and makes nothing: the file system held two access points after two owners and one repeated create.
 - **The mint:** `sts:AssumeRole` on the client role from a caller that is itself an SSO role (role chaining) with a session policy naming one access point returns a credential expiring an hour later; `billet check`'s read-only mint, under a session policy naming an access point that does not exist, is accepted too, so STS judges a session policy's shape and not what it names.
 
+## EFS homes: the tunnel's certificate against efs-utils' (2026-12-02, the shared Linux host)
+
+Before any mount target is reached, the node's tunnel (#1178) was held to efs-utils' own certificate code: `internal/efstunnel/testdata/efsutils_driver.py` ran efs-utils 78cde8d's `create_certificate`, with OpenSSL 3.0.13, its clock and key pinned, for access point `fsap-0123456789abcdef0` on `fs-0123456789abcdef0` in us-west-2 under an example session credential, and `TestTheCertificateCarriesEFSUtilsExtensions` made billet's certificate from the same key, instant and credential.
+
+- **The extensions are the same bytes:** the access point (1.3.6.1.4.1.4843.7.1) and file system (.7.3) as UTF8Strings, and the client authentication (.7.2), with its signature as an OCTET STRING holding the signature's 64 hexadecimal characters as text, not their bytes, its instant as a UTCTime, and the session token explicitly tagged [0].
+- **So are the key identifier and the validity:** the SHA-1 of the subject public key's bits, and 15 minutes before the instant to 3 hours after.
+- **The test can fail:** with the signed request's `X-Amz-Expires` changed by one second it does.
+
 Not measured here, and measured by the node's tunnel (#1178) once a mount target is reachable: whether a credential minted for one owner's access point is refused on another's and with none, and the guest's view of a home whose files are owned by the access point's uid.
