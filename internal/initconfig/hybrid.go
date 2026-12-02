@@ -1057,6 +1057,12 @@ provider "aws" {
 
 data "aws_caller_identity" "this" {}
 
+variable "homes_client_cidrs" {
+  description = "With --homes efs: where workspace nodes' tunnels reach the homes' mount targets from beside the VPC's range, keyed by a name of your choosing."
+  type        = map(string)
+  default     = {}
+}
+
 module "billet" {
   source = "github.com/billet-dev/billet//terraform/modules/billet?ref=%s"
 
@@ -1112,6 +1118,10 @@ module "billet" {
   # from, and the controller's grant to make each owner's access point. The three
   # homes_* outputs below fill server.workspaces.homes through billet init homes.
   enable_homes = true
+
+  # A CONNECTOR'S OWN RANGE, when nodes outside AWS arrive from one: set it in a .tfvars
+  # file of your own, which a later render does not rewrite.
+  homes_client_cidrs = var.homes_client_cidrs
 `)
 	}
 

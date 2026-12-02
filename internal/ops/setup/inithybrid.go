@@ -255,9 +255,13 @@ func cmdInitHybrid(ctx context.Context, env cli.Env, args []string) error {
 				return fmt.Errorf("--terraform-output: the homes are in %s and this root is in %s", e.Region, f.Region)
 			}
 
-			if fields := strings.SplitN(e.ClientRoleARN, ":", 6); len(fields) != 6 || fields[4] != f.AccountID {
-				return fmt.Errorf("--terraform-output: the homes' client role %s is not in this root's account %s",
-					e.ClientRoleARN, f.AccountID)
+			// THE ROLE THIS ROOT MAKES, BY ITS WHOLE ARN: the module names it <name>-homes-client in
+			// this account, and the controller may assume that role alone.
+			want := fmt.Sprintf("arn:%s:iam::%s:role/%s-homes-client", config.AWSPartition(f.Region), f.AccountID,
+				f.Name)
+			if e.ClientRoleARN != want {
+				return fmt.Errorf("--terraform-output: the homes' client role is %s, and this root makes %s",
+					e.ClientRoleARN, want)
 			}
 		}
 

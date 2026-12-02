@@ -124,6 +124,21 @@ resource "aws_efs_mount_target" "homes" {
   security_groups = [aws_security_group.homes.id]
 
   depends_on = [aws_efs_file_system_policy.homes]
+
+  # ONE A ZONE, AS EFS TAKES THEM: two subnets in one zone would make one target and
+  # fail the other, checked before either is made.
+  lifecycle {
+    precondition {
+      condition     = length(distinct([for s in data.aws_subnet.homes : s.availability_zone_id])) == length(var.subnets)
+      error_message = "subnets must each be in a zone of their own: EFS takes one mount target a zone."
+    }
+  }
+}
+
+data "aws_subnet" "homes" {
+  for_each = var.subnets
+
+  id = each.value
 }
 
 # THE CLIENT ROLE, TRUSTING THE CONTROL PLANE'S ROLE ALONE: every workspace's credential
@@ -141,6 +156,15 @@ resource "aws_iam_role" "client" {
     }]
   })
   tags = local.tags
+
+  # NEVER TRUSTING ANOTHER ACCOUNT'S ROLE, checked here and not only where the grant is
+  # attached: an ARN known only at apply would otherwise reach this trust first.
+  lifecycle {
+    precondition {
+      condition     = split(":", var.control_plane_role_arn)[4] == local.account
+      error_message = "control_plane_role_arn must be a role in this account."
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "client" {

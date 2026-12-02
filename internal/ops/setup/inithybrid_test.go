@@ -901,8 +901,9 @@ func TestInitHybridHomesRefusesOutputsWithoutTheHomes(t *testing.T) {
 
 	// WELL-FORMED, AND ANOTHER ROOT'S: a region or an account other than the one bound.
 	for name, wrong := range map[string]string{
-		"another region":  strings.Replace(withHomes, `"homes_region": {"value": "us-west-2"}`, `"homes_region": {"value": "us-east-1"}`, 1),
-		"another account": strings.Replace(withHomes, "arn:aws:iam::123456789012:role/", "arn:aws:iam::210987654321:role/", 1),
+		"another region":            strings.Replace(withHomes, `"homes_region": {"value": "us-west-2"}`, `"homes_region": {"value": "us-east-1"}`, 1),
+		"another account":           strings.Replace(withHomes, "arn:aws:iam::123456789012:role/", "arn:aws:iam::210987654321:role/", 1),
+		"another deployment's role": strings.Replace(withHomes, "role/acme-ci-homes-client", "role/other-ci-homes-client", 1),
 	} {
 		if err := os.WriteFile(outputs, []byte(wrong), 0o644); err != nil {
 			t.Fatal(err)

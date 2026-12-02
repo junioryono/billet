@@ -43,6 +43,20 @@ override_resource {
   }
 }
 
+override_data {
+  target = data.aws_subnet.homes["a"]
+  values = {
+    availability_zone_id = "usw2-az1"
+  }
+}
+
+override_data {
+  target = data.aws_subnet.homes["b"]
+  values = {
+    availability_zone_id = "usw2-az2"
+  }
+}
+
 override_resource {
   target          = aws_security_group.homes
   override_during = plan
@@ -153,7 +167,10 @@ run "the_client_role_trusts_the_control_plane_alone_and_mounts_through_an_access
   # THE ROLE'S OWN ARN, ITS PATH INCLUDED: one composed from its name would name a
   # principal that does not exist.
   assert {
-    condition     = jsondecode(aws_iam_role.client.assume_role_policy).Statement[0].Principal.AWS == "arn:aws:iam::123456789012:role/platform/billet-test-node" && length(jsondecode(aws_iam_role.client.assume_role_policy).Statement) == 1
+    condition = jsondecode(aws_iam_role.client.assume_role_policy) == {
+      Version   = "2012-10-17"
+      Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Principal = { AWS = "arn:aws:iam::123456789012:role/platform/billet-test-node" } }]
+    }
     error_message = "the client role must trust the control plane's role, by its ARN, and nothing else"
   }
 
@@ -287,7 +304,8 @@ run "a_customer_key_narrows_the_backup_roles_kms" {
   }
 }
 
-# A CONTROL PLANE ROLE IN ANOTHER ACCOUNT IS REFUSED: its name would grant a namesake here.
+# A CONTROL PLANE ROLE IN ANOTHER ACCOUNT IS REFUSED, BY THE TRUST AND BY THE GRANT: its
+# name would grant a namesake here, and the client role would trust it.
 run "a_control_plane_role_in_another_account_is_refused" {
   command = plan
 
@@ -299,7 +317,25 @@ run "a_control_plane_role_in_another_account_is_refused" {
     control_plane_role_arn = "arn:aws:iam::210987654321:role/billet-test-node"
   }
 
-  expect_failures = [aws_iam_role_policy.control_plane]
+  expect_failures = [aws_iam_role.client, aws_iam_role_policy.control_plane]
+}
+
+# TWO SUBNETS IN ONE ZONE ARE REFUSED BEFORE EITHER MOUNT TARGET IS MADE.
+run "two_subnets_in_one_zone_are_refused" {
+  command = plan
+
+  module {
+    source = "./modules/homes-efs"
+  }
+
+  override_data {
+    target = data.aws_subnet.homes["b"]
+    values = {
+      availability_zone_id = "usw2-az1"
+    }
+  }
+
+  expect_failures = [aws_efs_mount_target.homes]
 }
 
 # TWO KEYS FOR ONE SUBNET, OR ONE RANGE TWICE, ARE REFUSED.
