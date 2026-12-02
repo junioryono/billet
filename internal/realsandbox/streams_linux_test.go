@@ -37,15 +37,15 @@ func TestTheInnerRunReadsTheOuterRunsInput(t *testing.T) {
 
 	var output bytes.Buffer
 
-	cmd := exec.CommandContext(t.Context(), "cat")
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", "cat; echo said >&2")
 	wireStreams(cmd, streams{in: f, out: os.Stdout, err: os.Stderr}, &output)
 
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("run the inner stand-in: %v", err)
 	}
 
-	if got := output.String(); got != "the owner's keys\n" {
-		t.Fatalf("the inner run read %q, and wrote it to the test's output; want the outer run's input", got)
+	if got := output.String(); got != "the owner's keys\nsaid\n" {
+		t.Fatalf("the inner run wrote %q to the test's output; want the outer run's input, then its error", got)
 	}
 }
 
@@ -63,6 +63,12 @@ func TestATerminalsInnerRunWritesToTheOuterRunsStreams(t *testing.T) {
 
 	cmd := exec.CommandContext(t.Context(), "sh", "-c", "[ -t 0 ] && echo drawn; echo said >&2")
 	wireStreams(cmd, streams{in: tty, out: out, err: errOut}, &output)
+
+	// THE OUTER RUN'S OWN FILES, unbuffered by anything between: a redraw reaches the
+	// terminal as the inner run writes it.
+	if cmd.Stdout != out || cmd.Stderr != errOut || cmd.Stdin != tty {
+		t.Fatal("the inner run on a terminal was not given the outer run's own files")
+	}
 
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("run the inner stand-in: %v", err)
