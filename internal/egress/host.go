@@ -1183,7 +1183,9 @@ func sysLinkPresent(iface string) (bool, error) {
 		return false, fmt.Errorf("egress: %q cannot name an interface", iface)
 	}
 
-	_, err := os.Lstat(filepath.Join("/sys/class/net", iface))
+	// sysfs shows the devices of the namespace that mounted it: a node's, as `ip netns exec`
+	// remounts it for a sandbox's.
+	_, err := os.Lstat("/sys/class/net/" + iface)
 
 	switch {
 	case err == nil:
