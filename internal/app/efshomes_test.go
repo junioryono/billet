@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -558,8 +559,9 @@ func TestAUIDAnotherAccessPointForcesHereRefusesTheHome(t *testing.T) {
 
 	efs.mu.Lock()
 	efs.points["fsap-00000000000000099"] = efshome.AccessPoint{ID: "fsap-00000000000000099", FileSystemID: efsTestFS,
-		ClientToken: "someone-elses", LifeCycleState: "available",
-		PosixUser: &efshome.PosixUser{UID: 1000000005, GID: 1000000005}, RootPath: "/homes/9/9",
+		ClientToken:    efshome.ClientToken("d1", efsTestFS, agentauth.Owner{Org: 9, User: 9}, 0),
+		LifeCycleState: "available",
+		PosixUser:      &efshome.PosixUser{UID: 1000000005, GID: 1000000005}, RootPath: "/homes/9/9",
 		Tags: map[string]string{efshome.TagDeployment: "d1", efshome.TagHome: "9-9"}}
 	efs.mu.Unlock()
 
@@ -613,8 +615,8 @@ func TestAFileSystemWithAnAccessPointNotThisDeploymentsHomeIsNotProved(t *testin
 		"forcing no uid": {ID: "fsap-00000000000000098", FileSystemID: efsTestFS, LifeCycleState: "available",
 			Tags: map[string]string{efshome.TagDeployment: "d1"}},
 		"another deployment's": {ID: "fsap-00000000000000097", FileSystemID: efsTestFS, LifeCycleState: "available",
-			PosixUser: &efshome.PosixUser{UID: 1000000009, GID: 1000000009},
-			Tags:      map[string]string{efshome.TagDeployment: "d2"}},
+			PosixUser: &efshome.PosixUser{UID: 1000000009, GID: 1000000009}, RootPath: "/homes/9/9",
+			Tags: map[string]string{efshome.TagDeployment: "d2", efshome.TagHome: "9-9"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -672,8 +674,11 @@ func TestASurvivingAccessPointIsAdoptedNotMadeAgain(t *testing.T) {
 func TestTheAccessPointJudge(t *testing.T) {
 	t.Parallel()
 
-	point := func(id string, uid int64, deployment, home string) efshome.AccessPoint {
-		ap := efshome.AccessPoint{ID: id, Tags: map[string]string{}}
+	const fs = efsTestFS
+
+	point := func(id string, uid int64, deployment string, owner agentauth.Owner, gen int) efshome.AccessPoint {
+		ap := efshome.AccessPoint{ID: id, Tags: map[string]string{}, RootPath: efshome.RootPath(owner),
+			ClientToken: efshome.ClientToken(deployment, fs, owner, gen)}
 		if uid > 0 {
 			ap.PosixUser = &efshome.PosixUser{UID: uid, GID: uid}
 		}
@@ -682,12 +687,21 @@ func TestTheAccessPointJudge(t *testing.T) {
 			ap.Tags[efshome.TagDeployment] = deployment
 		}
 
-		if home != "" {
-			ap.Tags[efshome.TagHome] = home
-		}
+		ap.Tags[efshome.TagHome] = efshome.HomeTag(owner)
 
 		return ap
 	}
+
+	a, b := agentauth.Owner{Org: 1, User: 1}, agentauth.Owner{Org: 1, User: 2}
+
+	forged := point("b", 1, "d1", a, 0)
+	forged.ClientToken = "someone-elses"
+
+	moved := point("b", 2, "d1", b, 0)
+	moved.RootPath = efshome.RootPath(a)
+
+	untaggedOwner := point("a", 1, "d1", a, 0)
+	delete(untaggedOwner.Tags, efshome.TagHome)
 
 	for _, tc := range []struct {
 		name       string
@@ -695,20 +709,51 @@ func TestTheAccessPointJudge(t *testing.T) {
 		aps        []efshome.AccessPoint
 		refused    bool
 	}{
-		{"two owners' homes", "d1", []efshome.AccessPoint{point("a", 1, "d1", "1-1"), point("b", 2, "d1", "1-2")}, false},
+		{"two owners' homes", "d1", []efshome.AccessPoint{point("a", 1, "d1", a, 0), point("b", 2, "d1", b, 0)}, false},
 		{"one owner's two generations on one uid", "d1",
-			[]efshome.AccessPoint{point("a", 1, "d1", "1-1"), point("b", 1, "d1", "1-1")}, false},
-		{"two owners on one uid", "d1", []efshome.AccessPoint{point("a", 1, "d1", "1-1"), point("b", 1, "d1", "1-2")}, true},
-		{"one forcing no uid", "d1", []efshome.AccessPoint{point("a", 0, "d1", "1-1")}, true},
-		{"another deployment's", "d1", []efshome.AccessPoint{point("a", 1, "d2", "1-1")}, true},
-		{"one untagged", "d1", []efshome.AccessPoint{point("a", 1, "", "1-1")}, true},
-		{"one deployment's, named by none", "", []efshome.AccessPoint{point("a", 1, "d2", "1-1"),
-			point("b", 2, "d2", "1-2")}, false},
-		{"two deployments', named by none", "", []efshome.AccessPoint{point("a", 1, "d2", "1-1"),
-			point("b", 2, "d3", "1-2")}, true},
+			[]efshome.AccessPoint{point("a", 1, "d1", a, 0), point("b", 1, "d1", a, 1)}, false},
+		{"two owners on one uid", "d1", []efshome.AccessPoint{point("a", 1, "d1", a, 0), point("b", 1, "d1", b, 0)}, true},
+		{"a copied owner tag on one uid", "d1", []efshome.AccessPoint{point("a", 1, "d1", a, 0), forged}, true},
+		{"rooted at another's home", "d1", []efshome.AccessPoint{moved}, true},
+		{"no owner tag", "d1", []efshome.AccessPoint{untaggedOwner}, true},
+		{"one forcing no uid", "d1", []efshome.AccessPoint{point("a", 0, "d1", a, 0)}, true},
+		{"another deployment's", "d1", []efshome.AccessPoint{point("a", 1, "d2", a, 0)}, true},
+		{"one untagged", "d1", []efshome.AccessPoint{point("a", 1, "", a, 0)}, true},
+		{"one deployment's, named by none", "", []efshome.AccessPoint{point("a", 1, "d2", a, 0),
+			point("b", 2, "d2", b, 0)}, false},
+		{"two deployments', named by none", "", []efshome.AccessPoint{point("a", 1, "d2", a, 0),
+			point("b", 2, "d3", b, 0)}, true},
 	} {
-		if got := len(JudgeEFSAccessPoints(tc.aps, tc.deployment)) > 0; got != tc.refused {
+		if got := len(JudgeEFSAccessPoints(tc.aps, tc.deployment, fs)) > 0; got != tc.refused {
 			t.Errorf("%s: refused = %v, want %v", tc.name, got, tc.refused)
 		}
+	}
+}
+
+// TWO ACCESS POINTS UNDER AN OWNER'S TOKENS, FORCING DIFFERENT UIDS, ARE REFUSED BEFORE ANY
+// UID IS GIVEN: which is theirs is the operator's to say, and a uid given now would outlive
+// the answer.
+func TestAnAmbiguousSurvivorIsRefusedBeforeAnyUIDIsGiven(t *testing.T) {
+	t.Parallel()
+
+	h, efs, _, a := testEFSHomes(t)
+	owner := agentauth.Owner{Org: 42, User: 7}
+
+	efs.mu.Lock()
+	for gen, uid := range []int64{1000000003, 1000000004} {
+		id := fmt.Sprintf("fsap-0000000000000009%d", gen)
+		efs.points[id] = efshome.AccessPoint{ID: id, FileSystemID: efsTestFS, LifeCycleState: "available",
+			ClientToken: efshome.ClientToken("d1", efsTestFS, owner, gen), RootPath: efshome.RootPath(owner),
+			PosixUser: &efshome.PosixUser{UID: uid, GID: uid},
+			Tags:      map[string]string{efshome.TagDeployment: "d1", efshome.TagHome: efshome.HomeTag(owner)}}
+	}
+	efs.mu.Unlock()
+
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{}); err == nil {
+		t.Fatal("a home with two survivors under the owner's tokens was made")
+	}
+
+	if uid, known, err := a.ReadEFSHomeUID(t.Context(), 42, 7); err != nil || known {
+		t.Errorf("the owner was given uid %d (%v, %v) though which survivor is theirs is not known", uid, known, err)
 	}
 }

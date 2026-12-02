@@ -56,7 +56,14 @@ func checkEFSHomes(ctx context.Context, env cli.Env, cfg *config.Config, skipNet
 	// THE DEPLOYMENT EVERY MINT JUDGES THE FILE SYSTEM'S ACCESS POINTS BY: this host's own
 	// identity. One that cannot be read judges them as one deployment's, whichever.
 	deployment, found, err := state.PeekDeploymentID(cfg.Server.IdentityDir)
-	if err != nil || !found {
+
+	switch {
+	case err != nil:
+		// UNREADABLE IS NOT ABSENT: judging as one deployment's, whichever, would pass
+		// another's file system exactly when this one's identity cannot be told.
+		return fmt.Errorf("server.workspaces.homes.efs: could not read this host's deployment identity, which "+
+			"the file system's access points are judged by: %w", err)
+	case !found:
 		deployment = ""
 	}
 
@@ -112,7 +119,7 @@ func reportEFSHomes(ctx context.Context, env cli.Env, e config.EFSHomesConfig, d
 		errs = append(errs, fmt.Errorf("could not list %s's access points: %w", e.FileSystemID, err))
 	} else {
 		// EVERY ACCESS POINT A HOME OF ONE DEPLOYMENT, AS EVERY MINT REQUIRES.
-		errs = append(errs, app.JudgeEFSAccessPoints(aps, deployment)...)
+		errs = append(errs, app.JudgeEFSAccessPoints(aps, deployment, e.FileSystemID)...)
 
 		fmt.Fprintf(env.Stdout, "         %d access points of EFS's %d a file system\n", len(aps),
 			efsAccessPointLimit)

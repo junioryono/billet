@@ -351,7 +351,7 @@ func TestARenewalsRefusalQuotesNoCredential(t *testing.T) {
 	clock.advance(31 * time.Minute)
 
 	err := ctl.Pass(t.Context())
-	if err == nil || !strings.Contains(err.Error(), "deliver the home again") {
+	if err == nil || !strings.Contains(err.Error(), "deliver the home again: the node refused it") {
 		t.Fatalf("a renewal the node refused = %v", err)
 	}
 

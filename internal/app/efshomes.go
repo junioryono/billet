@@ -220,7 +220,7 @@ func (h *EFSHomes) proveFileSystem(ctx context.Context) (efsProof, error) {
 		return efsProof{}, fmt.Errorf("app: could not list %s's access points: %w", h.cfg.FileSystemID, err)
 	}
 
-	if errs := JudgeEFSAccessPoints(aps, h.deployment); len(errs) > 0 {
+	if errs := JudgeEFSAccessPoints(aps, h.deployment, h.cfg.FileSystemID); len(errs) > 0 {
 		// THE FIRST FEW AND A COUNT: a file system another deployment filled has thousands,
 		// and this is said for every start and renewal it holds.
 		shown := errs[:min(len(errs), 5)]
@@ -291,19 +291,24 @@ func JudgeEFSFileSystem(cfg config.EFSHomesConfig, fs awsefs.FileSystem, policy 
 // JudgeEFSAccessPoints holds every access point on a homes file system to being a home
 // billet made: each forces a uid (one that does not mounts as the client's own uid, which
 // the access point boundary rests on no client choosing), each carries the deployment's
-// tag, and no two of different owners force one uid. deployment "" (billet check, which
-// names none) requires every access point to carry one deployment's tag, whichever.
+// tag and its owner's, is rooted at that owner's home, and, with the deployment named,
+// was made under one of that owner's own client tokens; so two access points forcing one
+// uid are one owner's generations, never two owners. deployment "" (billet check, on a
+// host whose identity is absent) requires every access point to carry one deployment's
+// tag, whichever, and judges no token.
 //
 // ONE PROVISIONER A FILE SYSTEM: two deployments allocating uids from ledgers of their
 // own could each give the same uid, so a file system holding another's access points is
 // refused, not shared.
-func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment string) []error {
+func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment, fileSystem string) []error {
 	var errs []error
 
-	owners := map[int64]string{}
+	named := deployment != ""
+	owners := map[int64]agentauth.Owner{}
 
 	for _, ap := range aps {
 		tag := ap.Tags[efshome.TagDeployment]
+		owner, ok := efshome.ParseHomeTag(ap.Tags[efshome.TagHome])
 
 		switch {
 		case ap.PosixUser == nil || ap.PosixUser.UID <= 0:
@@ -316,19 +321,27 @@ func JudgeEFSAccessPoints(aps []efshome.AccessPoint, deployment string) []error 
 				"homes file system is one deployment's alone", ap.ID, efshome.TagDeployment, tag))
 
 			continue
+		case !ok || ap.RootPath != efshome.RootPath(owner):
+			errs = append(errs, fmt.Errorf("access point %s is not rooted at the home its %s tag names",
+				ap.ID, efshome.TagHome))
+
+			continue
+		case named && !efshome.TokenOwnedBy(ap.ClientToken, deployment, fileSystem, owner):
+			errs = append(errs, fmt.Errorf("access point %s was not made under its owner's client token", ap.ID))
+
+			continue
 		}
 
 		if deployment == "" {
 			deployment = tag
 		}
 
-		who := ap.Tags[efshome.TagHome]
-		if prev, seen := owners[ap.PosixUser.UID]; seen && prev != who {
+		if prev, seen := owners[ap.PosixUser.UID]; seen && prev != owner {
 			errs = append(errs, fmt.Errorf("access point %s forces uid %d, which another owner's access point "+
 				"forces too", ap.ID, ap.PosixUser.UID))
 		}
 
-		owners[ap.PosixUser.UID] = who
+		owners[ap.PosixUser.UID] = owner
 	}
 
 	return errs
@@ -412,6 +425,8 @@ func (h *EFSHomes) Ensure(ctx context.Context, owner agentauth.Owner) (alloc.EFS
 			return alloc.EFSHomeAccessPoint{}, 0, err
 		}
 
+		h.found(ap.ID)
+
 		if err := h.prove(spec, ap, owner); err != nil {
 			return alloc.EFSHomeAccessPoint{}, 0, err
 		}
@@ -446,6 +461,7 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 	}
 
 	req := alloc.EFSUIDRequest{Range: h.cfg.EffectiveUIDs()}
+	preferred := 0
 
 	for _, ap := range aps {
 		if ap.PosixUser == nil {
@@ -456,7 +472,15 @@ func (h *EFSHomes) uid(ctx context.Context, owner agentauth.Owner) (int64, error
 
 		if efshome.TokenOwnedBy(ap.ClientToken, h.deployment, h.cfg.FileSystemID, owner) {
 			req.Prefer = ap.PosixUser.UID
+			preferred++
 		}
+	}
+
+	// MORE THAN ONE UNDER THE OWNER'S TOKENS IS REFUSED BEFORE ANY UID IS GIVEN: which is
+	// theirs is the operator's to say, and a uid given now would outlive the answer.
+	if preferred > 1 {
+		return 0, fmt.Errorf("%w: %s holds %d access points made under owner %s's tokens, and a home is one",
+			workspacectl.ErrHomeRefused, h.cfg.FileSystemID, preferred, owner)
 	}
 
 	uid, err := h.ledger.EFSHomeUID(ctx, owner.Org, owner.User, req)
@@ -547,11 +571,11 @@ func (h *EFSHomes) create(ctx context.Context, owner agentauth.Owner, spec efsho
 		fresh := err == nil
 
 		switch {
-		case errors.As(err, &api) && api.Code == awsefs.ErrAccessPointLimit.Code:
+		case errors.As(err, &api) && api.Status == 403 && api.Code == awsefs.ErrAccessPointLimit.Code:
 			return efshome.AccessPoint{}, fmt.Errorf("%w: %s holds as many access points as EFS allows, one an "+
 				"owner, so owner %s is given none until the limit is raised", workspacectl.ErrHomeRefused,
 				h.cfg.FileSystemID, owner)
-		case errors.As(err, &api) && api.Code == awsefs.ErrAlreadyExists.Code:
+		case errors.As(err, &api) && api.Status == 409 && api.Code == awsefs.ErrAlreadyExists.Code:
 			// MADE BEFORE UNDER THIS TOKEN, its answer lost: EFS names it (measured 2026-12-02,
 			// 409 with AccessPointId), or it is found by its token on the file system, never
 			// by a tag anyone may write.
@@ -567,12 +591,12 @@ func (h *EFSHomes) create(ctx context.Context, owner agentauth.Owner, spec efsho
 		ap, err := h.efs.DescribeAccessPoint(ctx, made.ID)
 
 		switch {
-		case errors.Is(err, awsefs.ErrAccessPointNotFound) && (fresh || !h.goneLongEnough(made.ID)):
+		case notFound(err) && (fresh || !h.goneLongEnough(made.ID)):
 			// JUST MADE, OR NAMED AND NOT YET LONG GONE: not yet visible is not removed, and a
 			// generation made past it would be a second access point forcing the owner's uid.
 			return efshome.AccessPoint{}, fmt.Errorf("app: access point %s of owner %s is not found yet, and is "+
 				"asked again", made.ID, owner)
-		case errors.Is(err, awsefs.ErrAccessPointNotFound):
+		case notFound(err):
 			// A TOKEN EFS STILL BINDS TO AN ACCESS POINT REMOVED SINCE, gone for longer than any
 			// lag: the next generation makes the home again.
 			continue
@@ -611,6 +635,14 @@ func (h *EFSHomes) goneLongEnough(id string) bool {
 	}
 
 	return !h.now().Before(first.Add(goneSettle))
+}
+
+// notFound reports whether err is EFS saying, with a 404, that an access point does not
+// exist: what is decided from it moves a home to its next token, so nothing else counts.
+func notFound(err error) bool {
+	var api *awsefs.APIError
+
+	return errors.As(err, &api) && api.Status == 404 && api.Code == awsefs.ErrAccessPointNotFound.Code
 }
 
 // found forgets that id was ever not found: an absence counts only while it lasts.

@@ -132,7 +132,7 @@ func TestAnEFSHomesFileSystemBilletCannotProveFails(t *testing.T) {
 			"could not mint"},
 		{"another deployment's access point", func(c *checkEFS, _ *checkSTS) {
 			c.points = []efshome.AccessPoint{{ID: "fsap-00000000000000001", PosixUser: &efshome.PosixUser{UID: 1000000001},
-				Tags: map[string]string{efshome.TagDeployment: "d2"}}}
+				RootPath: "/homes/1/1", Tags: map[string]string{efshome.TagDeployment: "d2", efshome.TagHome: "1-1"}}}
 		}, "not this deployment's home"},
 		{"an access point forcing no uid", func(c *checkEFS, _ *checkSTS) {
 			c.points = []efshome.AccessPoint{{ID: "fsap-00000000000000001",

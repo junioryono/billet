@@ -265,7 +265,7 @@ func (c *Controller) startedWithHome(cmp workspace.Compute, deliveries nodeapi.W
 // budget, taking the computes in turn across passes. A home that never lapses is never
 // renewed.
 func (c *Controller) renewHomes(ctx context.Context) error {
-	if c.homes == nil || c.homes.RenewAfter() <= 0 {
+	if c.homes == nil {
 		return nil
 	}
 
@@ -306,7 +306,9 @@ func (c *Controller) renewHomes(ctx context.Context) error {
 		}
 	}
 
-	if len(running) == 0 {
+	// A HOME THAT NEVER LAPSES IS NEVER RENEWED; what is kept of the starts above is pruned
+	// whatever the backend.
+	if len(running) == 0 || c.homes.RenewAfter() <= 0 {
 		return nil
 	}
 
@@ -423,9 +425,9 @@ func (c *Controller) renewHome(ctx context.Context, cmp workspace.Compute) error
 	case !res.OK:
 		c.homeFailed(cmp.ID, target.Incarnation)
 
-		// SCRUBBED: a node or backend that quoted the credential it was given would
-		// otherwise put it in this process's log.
-		return fmt.Errorf("deliver the home again: the node answered %s", scrubbed(res.Error, deliveries))
+		// THE NODE'S WORDS ARE NOT QUOTED: they could carry the credential it holds now,
+		// which this process no longer has to scrub them of. Its own log says why.
+		return errors.New("deliver the home again: the node refused it")
 	}
 
 	c.homesState[cmp.ID] = &computeHome{deliveredAt: now, incarnation: target.Incarnation}

@@ -114,6 +114,24 @@ func HomeTag(owner agentauth.Owner) string {
 	return strconv.FormatInt(owner.Org, 10) + "-" + strconv.FormatInt(owner.User, 10)
 }
 
+// ParseHomeTag reads HomeTag's value back, and false for one it would not have written.
+func ParseHomeTag(tag string) (agentauth.Owner, bool) {
+	org, user, ok := strings.Cut(tag, "-")
+	if !ok {
+		return agentauth.Owner{}, false
+	}
+
+	o, errOrg := strconv.ParseInt(org, 10, 64)
+	u, errUser := strconv.ParseInt(user, 10, 64)
+	owner := agentauth.Owner{Org: o, User: u}
+
+	if errOrg != nil || errUser != nil || owner.Validate() != nil || HomeTag(owner) != tag {
+		return agentauth.Owner{}, false
+	}
+
+	return owner, true
+}
+
 // PosixUser is the identity an access point forces on every request through it.
 type PosixUser struct {
 	UID           int64

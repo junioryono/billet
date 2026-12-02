@@ -367,7 +367,14 @@ func transportFailure(err error) error {
 func readBounded(body io.Reader) ([]byte, error) {
 	payload, err := io.ReadAll(io.LimitReader(body, maxBody+1))
 	if err != nil {
-		return nil, err
+		// FIXED WORDS: the reader's error can quote a line the answer sent (a malformed
+		// trailer's), which could carry anything it echoed.
+		switch {
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			return nil, fmt.Errorf("awssts: reading the answer: %w", err)
+		default:
+			return nil, errors.New("awssts: the answer could not be read")
+		}
 	}
 
 	if len(payload) > maxBody {
