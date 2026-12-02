@@ -75,6 +75,7 @@ The renders are bound to one root by a **generation fingerprint**. The plan rend
 | `--local-ansible-user`, `--local-image` | the account Ansible connects to the Firecracker host as (empty leaves it to your SSH configuration), and the guest generation every tier boots there (default the x64 generation billet publishes) |
 | `--kernel-image`, `--ceph-user`, `--ceph-keyring`, `--cache-listen`, `--cache-guest-endpoint` | the Firecracker host's inputs, as for `billet init --provider firecracker` |
 | `--cache`, `--local-site`, `--cloud-site` | give the cloud half an EBS+S3 site cache: the module creates the bucket and the rule admitting runners to it, the orchestrator gains `node.ebs_s3` and a `node.cache` HTTPS listener, and both hosts declare the place their storage is in (defaults `home` and the region). You supply the listener's TLS pair |
+| `--homes` | `efs` makes the module's EFS homes (`enable_homes`) and declares the three outputs `billet init homes` fills `server.workspaces.homes` from, which the runbook prints after the apply; empty or `cephfs` provisions nothing in the root ([EFS homes](../deploying/efs-homes.md)) |
 | `--builder` | grant the controller's role what `billet ami build` performs, so the image is built there rather than from a workstation holding your AWS credentials |
 | `--terraform-output`, `--commission`, `--ami`, `--force` | the prepare render's facts, the commission render, its AMI (required with `--commission`), and replacing a file that is not billet's own |
 | `--generation` | the fingerprint the plan render minted and the root declares (four groups of four lowercase hex digits); default read from `--out`'s `terraform/main.tf`, or minted by a plan render |
@@ -91,10 +92,22 @@ Print the IAM policy this config's node role needs, derived from the config: cac
 | `--build-role` | print the CodeBuild build service role's policy instead of the node's |
 | `--controller-sweep` | print the control plane's grant for sweeping staged registrations under this node's parameter path |
 | `--pool` | print the control plane's grant over `server.pool.aws_metal`'s hosts instead, from a config with no `node:` block: describe instances, launch only into the pool's subnet, groups and images with the instance and its volumes tagged with nothing but `Name`, `sh.billet.pool-owner=<deployment>` and `sh.billet.pool-order`, and terminate and read the console of only an instance carrying that pool owner; `--role-arn` names the role inside `aws_metal.instance_profile`, and `--kms-key-arn`, repeated for each, a customer-managed key the hosts' volumes are encrypted under (each image's, or the account's EBS default), used and granted only through EC2 in the pool's region; AWS's own `aws/ebs` key needs none |
+| `--control-plane-homes` | print the control plane's grant for owners' EFS homes alone, from a config whose `server.workspaces.homes` is on `efs` and which may have no `node:` block, for a standalone controller with no node policy to carry it: what the node policy below grants a co-located one; takes no other flag |
+| `--without-homes` | leave the control plane's EFS homes grant out of the node policy, for a fleet whose Terraform attaches it as a managed policy of its own, as the homes module does; an `iam_policy_json` override for such a fleet is generated with it |
+| `--homes-client` | print the homes client role's policy instead, the role `server.workspaces.homes.efs.client_role_arn` names: mount and write the homes file system only through an access point of its account, which every workspace's credential narrows again to its owner's; takes no other flag. A control plane whose `server.workspaces.homes` is on EFS is granted its homes in the ec2 node policy this command prints (for a codebuild or metal node's, or no node, use `--control-plane-homes`): making, describing and tagging access points and reading the file system, its policy and its mount targets, on the one file system in the client role's account, and assuming the client role, tagging an access point only in the create that makes it, with nothing that deletes |
 | `--account <id>` | the 12-digit account (codebuild) |
 | `--deployment <id>` | scope to this deployment (defaults to the state directory's id) |
 | `--account-wide` | scope by tag presence instead of deployment id; only safe for a single deployment per account |
 | `--role-arn`, `--kms-key-arn` | the profile's role for `PassRole` scoping; the full key ARN when the configured key is a bare id or alias |
+
+### `billet init homes --backend cephfs|efs [--terraform-output FILE]`
+
+Print the `homes:` block for where workspace owners' credential homes live, to put under `server.workspaces` in `billet.yaml` (it writes nothing). `efs` is filled from the outputs of billet's Terraform module applied with `enable_homes = true` (`homes_file_system_id`, `homes_region`, `homes_client_role_arn`), so no id is copied by hand, and checked as `billet.yaml` is before it is printed; an apply with the homes off, or a root that composes none, is refused, saying which. See [EFS homes](../deploying/efs-homes.md).
+
+| Flag | Meaning |
+|---|---|
+| `--backend` | `cephfs` (each workspace node's `node.ceph.homes`) or `efs` (one EFS file system the control plane provisions) |
+| `--terraform-output <file>` | `efs`: the file `terraform output -json` wrote after the apply; refused for `cephfs` |
 
 ### `billet migrate workflows [--path DIR] [--repo OWNER/NAME] [--map LABEL=TIER]... [--rightsize FILE] [--public] [--write] [--open-pr]`
 

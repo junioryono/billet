@@ -109,4 +109,9 @@ check_shape builder --builder
 # more module outputs, any one of which could be renamed on one side only.
 check_shape cache --cache
 
+# THE HOMES SHAPE, for the same reason: it turns enable_homes on and re-exports the
+# three homes outputs billet init homes reads, any one of which could be renamed on
+# one side only.
+check_shape homes --homes efs
+
 echo "hybrid-root-check: every root validates"
