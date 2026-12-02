@@ -184,7 +184,9 @@ func TestADetachClosesTheComputesTunnel(t *testing.T) {
 		t.Fatalf("Attach: %v", err)
 	}
 
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	var lc net.ListenConfig
+
+	ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

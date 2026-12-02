@@ -27,8 +27,7 @@ import (
 // the home's revocation on this node, and its credential lapses within the hour whatever
 // happens to the node.
 type efsHomes struct {
-	cfg  config.NodeEFSHomesConfig
-	opts []efstunnel.Option
+	cfg config.NodeEFSHomesConfig
 
 	mu      sync.Mutex
 	tunnels map[string]*efsTunnel
@@ -41,9 +40,9 @@ type efsTunnel struct {
 	uid         int64
 }
 
-// newEFSHomes is node.efs_homes' attacher; opts are the tunnels' own, for tests.
-func newEFSHomes(cfg config.NodeEFSHomesConfig, opts ...efstunnel.Option) *efsHomes {
-	return &efsHomes{cfg: cfg, opts: opts, tunnels: map[string]*efsTunnel{}}
+// newEFSHomes is node.efs_homes' attacher.
+func newEFSHomes(cfg config.NodeEFSHomesConfig) *efsHomes {
+	return &efsHomes{cfg: cfg, tunnels: map[string]*efsTunnel{}}
 }
 
 var (
@@ -121,7 +120,7 @@ func (e *efsHomes) attach(compute string, req agentauth.HomeRequest) (node.HomeA
 			return node.HomeAttachment{}, err
 		}
 	default:
-		tunnel, err := efstunnel.New(id, append([]netip.Addr(nil), h.MountTargets...), e.opts...)
+		tunnel, err := efstunnel.New(id, append([]netip.Addr(nil), h.MountTargets...))
 		if err != nil {
 			return node.HomeAttachment{}, err
 		}
