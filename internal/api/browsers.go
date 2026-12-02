@@ -372,7 +372,8 @@ func (a *API) releaseBrowserSession(w http.ResponseWriter, r *http.Request, g *w
 
 	// A PERSISTING SESSION'S RELEASE SAVES ITS PROFILE INTO ITS CONTEXT, when its key says:
 	// a write of the context's sign-in, which a key without browser:contexts makes none of.
-	if current.Session.Persist {
+	// One that never started, or has ended, saves nothing, and any of its keys releases it.
+	if s := current.Session; s.Persist && !s.StartedAt.IsZero() && !s.State.Terminal() {
 		if refused := RequireApplication(g, webauth.ScopeBrowserContexts); refused != nil {
 			a.writeRefusal(w, refused)
 

@@ -1169,3 +1169,33 @@ func TestADanglingReadyPointerStillDeletes(t *testing.T) {
 			err)
 	}
 }
+
+// A SAVE IN FLIGHT WHEN ITS CONTEXT IS DELETED FAILS FOR THAT, and the session says the
+// same: one reason on both records, never the compute's on one and the deletion's on the
+// other.
+func TestASaveLostToItsContextsDeletionSaysSoOnBoth(t *testing.T) {
+	a, epoch := newContextAllocator(t, time.Now)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	ring, _, keyID := keyed(t, a)
+	c := newContext(t, a, app, "user-1")
+	dk := withDataKey(t, a, ring, keyID, c.ID)
+
+	s := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+	v := savedVersion(t, a, s, dk.ID)
+
+	if _, err := a.RemoveApplication(t.Context(), app.ID, "operator ops"); err != nil {
+		t.Fatalf("RemoveApplication: %v", err)
+	}
+
+	endedSession(t, a, s)
+
+	got, err := a.BrowserContextVersion(t.Context(), v.ID)
+	if err != nil || got.State != browser.VersionFailed || got.Reason != saveLostWithContext {
+		t.Errorf("the save in flight reads %+v, %v; want failed for its context's deletion", got, err)
+	}
+
+	if ended := sessionOf(t, a, s.ID); ended.Detail != browser.SaveLostDetail+saveLostWithContext {
+		t.Errorf("the session reads %q, want its save lost to its context's deletion", ended.Detail)
+	}
+}

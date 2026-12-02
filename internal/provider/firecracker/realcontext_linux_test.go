@@ -53,6 +53,9 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 		t.Skip("set BILLET_TEST_BROWSER_IMAGE=1 when BILLET_TEST_GOLDEN_IMAGE carries the browser engine and Chrome")
 	}
 
+	// BEFORE THE HOST IS TOUCHED: a restore would make a running workspace's host rules again.
+	requireNoWorkspaces(t)
+
 	cfg := env.cfg
 	cfg.WorkspaceNetwork = pool
 
@@ -401,7 +404,7 @@ func TestAHostsWorkspaceTablesAreKeptAsTheyStood(t *testing.T) {
 	})
 
 	after, err := exec.Command("nft", "-s", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
-	if err != nil || string(after) != string(before) {
+	if err != nil || !bytes.Equal(after, before) {
 		t.Errorf("another session's table is not as it stood (%v):\n%s\nwant:\n%s", err, after, before)
 	}
 

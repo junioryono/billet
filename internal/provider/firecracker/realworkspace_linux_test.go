@@ -45,8 +45,8 @@ import (
 // It skips wherever requireRealHost does, and without BILLET_TEST_WORKSPACE_NETWORK, a
 // range for the forks' veths that overlaps nothing on the host. It shares the host's
 // kernel with whatever node runs there: its egress host takes marks from the top of the
-// range (WithFirstMark), its peer is a namespace and veth of its own, and it removes the
-// workspace tables it made once no workspace veth is left.
+// range (WithFirstMark), its peer is a namespace and veth of its own, and it puts the host's
+// workspace tables back as they stood (keepWorkspaceTables).
 func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 	env := requireRealHost(t)
 
@@ -54,6 +54,9 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 	if pool == "" {
 		t.Skip("set BILLET_TEST_WORKSPACE_NETWORK to a range for the forks' veths to run this")
 	}
+
+	// BEFORE THE HOST IS TOUCHED: a restore would make a running workspace's host rules again.
+	requireNoWorkspaces(t)
 
 	cfg := env.cfg
 	cfg.WorkspaceNetwork = pool

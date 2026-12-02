@@ -459,4 +459,14 @@ func TestAPersistingSessionsReleaseNeedsTheContextsScope(t *testing.T) {
 	if code != http.StatusAccepted || len(b.released) != 1 {
 		t.Errorf("a key with browser:contexts answered %d %s, released %v", code, body, b.released)
 	}
+
+	// ONE THAT NEVER STARTED SAVES NOTHING, and any of its application's keys releases it.
+	b.sessions[wsID(24)] = browser.Session{ID: wsID(24), ApplicationID: wsID(7), State: browser.StateStarting,
+		CreatedAt: now, Deadline: now.Add(time.Hour), ContextID: wsID(30), Persist: true}
+
+	code, body = send(t, a, keyGrant(t, wsID(7), wsID(8), webauth.ScopeBrowserSessions), http.MethodPost,
+		"/api/v1/browser/sessions/{id}/release", "/api/v1/browser/sessions/"+wsID(24)+"/release", "")
+	if code != http.StatusAccepted || len(b.released) != 2 {
+		t.Errorf("a sessions-only key's release of a persisting session never started answered %d %s", code, body)
+	}
 }

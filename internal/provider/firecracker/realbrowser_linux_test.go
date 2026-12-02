@@ -40,9 +40,9 @@ import (
 // docs/reference/records/browser-sessions.md. It then destroys the session and finds it
 // gone.
 //
-// It skips wherever requireRealHost does, without BILLET_TEST_WORKSPACE_NETWORK, and
-// without BILLET_TEST_BROWSER_IMAGE=1, which says BILLET_TEST_GOLDEN_IMAGE carries the
-// engine and Chrome. BILLET_TEST_BROWSER_RUNS restores that many sessions one after
+// It skips wherever requireRealHost does, on a host where a workspace runs, without
+// BILLET_TEST_WORKSPACE_NETWORK, and without BILLET_TEST_BROWSER_IMAGE=1, which says
+// BILLET_TEST_GOLDEN_IMAGE carries the engine and Chrome. BILLET_TEST_BROWSER_RUNS restores that many sessions one after
 // another from the one golden (default 3), each timed.
 func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 	env := requireRealHost(t)
@@ -62,6 +62,9 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 			t.Fatalf("BILLET_TEST_BROWSER_RUNS=%q is not 1 to 10", raw)
 		}
 	}
+
+	// BEFORE THE HOST IS TOUCHED: a restore would make a running workspace's host rules again.
+	requireNoWorkspaces(t)
 
 	cfg := env.cfg
 	cfg.WorkspaceNetwork = pool
