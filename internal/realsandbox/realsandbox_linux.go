@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -209,7 +210,7 @@ func runInside(signalled context.Context, t *testing.T, s Sandbox) {
 	cmd := command(ctx, "ip", args...)
 	cmd.Env = append(os.Environ(), EnvName+"="+s.Name, EnvBridge+"="+s.Bridge, EnvRBD+"="+s.RBD,
 		EnvChrootBase+"="+s.ChrootBase, fmt.Sprintf("%s=%d", EnvJailUIDMin, s.JailUIDMin))
-	cmd.Stdout, cmd.Stderr = t.Output(), t.Output()
+	wireStreams(cmd, streams{in: os.Stdin, out: os.Stdout, err: os.Stderr}, t.Output())
 
 	// A PROCESS THE INNER RUN LEFT HOLDING ITS OUTPUT does not hold this run past its end.
 	cmd.WaitDelay = 10 * time.Second
@@ -221,6 +222,40 @@ func runInside(signalled context.Context, t *testing.T, s Sandbox) {
 	}
 
 	t.Logf("realsandbox: %s ended inside %s, as its own output above says", t.Name(), s.Name)
+}
+
+// streams are the outer run's own standard streams.
+type streams struct {
+	in, out, err *os.File
+}
+
+// wireStreams gives the inner run the outer run's standard input, always: a real test that
+// holds a terminal for a person (a sign-in, a confirmation) reads what they type from it,
+// and an inner run given none reads /dev/null. When that input is a terminal, the inner
+// run writes to the outer run's own terminal too, so a held terminal is raw, sized and
+// drawn as it changes rather than a line at a time; otherwise it writes to output, the
+// test's.
+func wireStreams(cmd *exec.Cmd, std streams, output io.Writer) {
+	cmd.Stdin = std.in
+
+	if isTerminal(std.in) {
+		cmd.Stdout, cmd.Stderr = std.out, std.err
+
+		return
+	}
+
+	cmd.Stdout, cmd.Stderr = output, output
+}
+
+// isTerminal says whether f is a terminal: one whose settings the kernel answers.
+func isTerminal(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+
+	_, err := unix.IoctlGetTermios(int(f.Fd()), unix.TCGETS)
+
+	return err == nil
 }
 
 // sandboxNet is the names and addresses a sandbox's network is made of.
