@@ -458,15 +458,15 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	// STILL RUNNING A MOMENT LATER, OR ASKED THE OTHER WAY ONCE: a conversation begun
-	// under an id an earlier start of this workspace already began, or resumed under one
-	// never written, ends the agent at once and its session with it. The same id is asked
-	// the other way, never another, and a session that ends again is said, not reported
-	// started.
+	// STILL RUNNING A MOMENT LATER, OR A BEGIN ASKED AS A RESUME ONCE: a conversation begun
+	// under an id an earlier start of this workspace already began ends the agent at once,
+	// and the same id is resumed instead. NEVER THE OTHER WAY: a resume that ends is said,
+	// never turned into a new, empty conversation under the id its owner asked to go on
+	// with; and a session that ends again is said, not reported started.
 	alive, err := agentStaysUp(ctx, c, account, environment)
-	if err == nil && !alive && c.conversation != "" {
-		c.resume = !c.resume
-		_, _ = fmt.Fprintf(env.Stderr, "the agent ended as it started; asking conversation %s the other way\n",
+	if err == nil && !alive && c.conversation != "" && !c.resume {
+		c.resume = true
+		_, _ = fmt.Fprintf(env.Stderr, "the agent ended as it began conversation %s; resuming it instead\n",
 			c.conversation)
 
 		if err = startAgentSession(ctx, c, account, environment); err == nil {

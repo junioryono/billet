@@ -268,6 +268,15 @@ func TestTheCodingAgentStartsLastInTheWorkspacesBranch(t *testing.T) {
 	if previews < 0 || agent < 0 || agent < previews {
 		t.Error("the coding agent is not started after the preview URLs are written")
 	}
+
+	// A REQUEST LEFT FROM BEFORE IS CLEARED before the terminal or the secrets, the first
+	// things of the owner's the branch starts.
+	clear := strings.Index(workspace, `rm -f "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}"`)
+	secrets := strings.Index(workspace, "\nplace_secrets")
+
+	if clear < 0 || secrets < 0 || clear > secrets {
+		t.Error("the workspace's branch does not clear an earlier agent request before it places the secrets")
+	}
 }
 
 // THE CODING AGENT'S TMUX OUTLIVES THE GUEST'S AGENT (#1151): its start runs in a unit of

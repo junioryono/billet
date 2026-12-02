@@ -77,14 +77,26 @@ func requireRealHomes(t *testing.T) realHomes {
 	}
 }
 
-// guestShell is a terminal in a workspace's guest, as the plane opens one: the runner
+// homeShell is a terminal in a workspace's guest, as the plane opens one: the runner
 // account's login shell, through the relay a node serves.
-type guestShell struct {
+type homeShell struct {
 	stream io.ReadWriteCloser
+	// secrets are what the test types that its diagnostics never print.
+	secrets []string
 }
 
-// openGuestShell opens a terminal in the guest of instance on p, waiting for its server.
-func openGuestShell(t *testing.T, p provider.Provider, instance string) *guestShell {
+// shown is text the test prints of what it typed or the guest printed, its secrets
+// replaced.
+func (g *homeShell) shown(text string) string {
+	for _, secret := range g.secrets {
+		text = strings.ReplaceAll(text, secret, "[redacted]")
+	}
+
+	return text
+}
+
+// openHomeShell opens a terminal in the guest of instance on p, waiting for its server.
+func openHomeShell(t *testing.T, p provider.Provider, instance string) *homeShell {
 	t.Helper()
 
 	fc, ok := p.(*firecracker.Provider)
@@ -113,7 +125,7 @@ func openGuestShell(t *testing.T, p provider.Provider, instance string) *guestSh
 				t.Fatalf("size the terminal: %v", err)
 			}
 
-			return &guestShell{stream: stream}
+			return &homeShell{stream: stream}
 		}
 
 		if time.Now().After(deadline) {
@@ -126,7 +138,7 @@ func openGuestShell(t *testing.T, p provider.Provider, instance string) *guestSh
 
 // run types a command into the shell and answers what it printed between two markers,
 // and its exit status as the shell said it.
-func (g *guestShell) run(t *testing.T, command string) (string, string) {
+func (g *homeShell) run(t *testing.T, command string) (string, string) {
 	t.Helper()
 
 	nonce := make([]byte, 6)
@@ -173,7 +185,7 @@ func (g *guestShell) run(t *testing.T, command string) (string, string) {
 	select {
 	case <-done:
 	case <-time.After(3 * time.Minute):
-		t.Fatalf("%q never finished in the guest; it printed:\n%s", command, seen.String())
+		t.Fatalf("%q never finished in the guest; it printed:\n%s", g.shown(command), g.shown(seen.String()))
 	}
 
 	out := strings.ReplaceAll(seen.String(), "\r", "")
@@ -182,7 +194,7 @@ func (g *guestShell) run(t *testing.T, command string) (string, string) {
 	to := strings.LastIndex(out, end+" ")
 
 	if from < 0 || to < from {
-		t.Fatalf("could not read %q's output from:\n%s", command, out)
+		t.Fatalf("could not read %q's output from:\n%s", g.shown(command), g.shown(out))
 	}
 
 	status, _, _ := strings.Cut(out[to+len(end)+1:], "\n")
@@ -268,7 +280,7 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 				// 2026-12-02): without it the agent exits as it starts.
 				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com",
 					"api.anthropic.com", "claude.ai", "claude.com", "platform.claude.com"}}},
-				Homes: &config.HomesConfig{Backend: config.HomesBackendCephFS},
+				Homes: &config.HomesConfig{Backend: config.HomesCephFS},
 			}
 		}))
 	stop := s.run(t)
@@ -328,9 +340,9 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		})
 	}
 
-	shells := map[string]*guestShell{}
+	shells := map[string]*homeShell{}
 	for _, ws := range []workspace.Workspace{a, b, a2} {
-		shells[ws.Name] = openGuestShell(t, s.provider, provider.InstanceName(workspaceIn(t, s, ws.ID).CurrentCompute))
+		shells[ws.Name] = openHomeShell(t, s.provider, provider.InstanceName(workspaceIn(t, s, ws.ID).CurrentCompute))
 	}
 
 	// EACH GUEST MOUNTED A HOME WITH ITS OWN KERNEL CLIENT, the owner's subvolume, under the
@@ -379,6 +391,9 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 	if err != nil {
 		t.Fatalf("read A's key back: %v", err)
 	}
+
+	// A'S KEY IS TYPED INTO A'S GUEST BELOW, and never printed by what fails there.
+	shells["home-a"].secrets = append(shells["home-a"].secrets, keyA.Key.Reveal())
 
 	pathB := homePath(t, provisioner, owners["home-b"], workspaceIn(t, s, b.ID).CurrentCompute)
 
@@ -462,6 +477,14 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 				"and the agent, run by hand, says:\n%s", out, said)
 		}
 
+		// THE UNIT DONE STARTING: its start watches the session for ten seconds before it
+		// returns, and the session is there meanwhile.
+		waitUntilWithin(t, time.Minute, "the coding agent's unit to finish starting", func() bool {
+			out, _ := shells["home-a"].run(t, "systemctl is-active billet-guest-coding-agent.service")
+
+			return strings.TrimSpace(out) == "active"
+		})
+
 		// THE GUEST'S AGENT HAS EXITED, AND THE SESSION OUTLIVED IT, its server in the coding
 		// agent's own unit's cgroup: the very thing a server left in the agent's would not.
 		if out, status := shells["home-a"].run(t, "systemctl is-active billet-agent.service; "+
@@ -514,7 +537,8 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		cmd := exec.CommandContext(t.Context(), "ceph", "--conf", homes.cfg.ConfPath, "--keyring", homes.adminKeyring,
 			"auth", "get", "client."+keyA.Entity)
 		if out, err := cmd.CombinedOutput(); err == nil || !bytes.Contains(out, []byte("ENOENT")) {
-			t.Errorf("A's compute's key outlived its destroy (%v): %s", err, bytes.TrimSpace(out[:min(len(out), 120)]))
+			// NOTHING OF WHAT ceph PRINTED: a key that outlived its destroy is in it.
+			t.Errorf("A's compute's key, client.%s, outlived its destroy (%v)", keyA.Entity, err)
 		}
 	}
 
@@ -524,6 +548,20 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 	}
 
 	holdForLogin(t, s.provider, provider.InstanceName(workspaceIn(t, s, a2.ID).CurrentCompute))
+
+	// THE OTHER TWO DESTROYED AS A IS, through the controller while it runs, so each compute's
+	// key is revoked by its node rather than left to the cluster's teardown.
+	for _, ws := range []struct {
+		id, owner string
+	}{{b.ID, "hubot"}, {a2.ID, "octocat"}} {
+		if err := ctl.Request(t.Context(), ws.id, workspace.RequestDestroy, ws.owner); err != nil {
+			t.Fatalf("request destroy: %v", err)
+		}
+
+		waitUntilWithin(t, 3*time.Minute, "workspace "+ws.id+" to be destroyed", func() bool {
+			return workspaceIn(t, s, ws.id).State == workspace.StateDestroyed
+		})
+	}
 }
 
 // holdForLogin, where BILLET_TEST_LOGIN_HOLD names a duration and this test runs on a
@@ -539,7 +577,7 @@ func holdForLogin(t *testing.T, p provider.Provider, instance string) {
 		return
 	}
 
-	shell := openGuestShell(t, p, instance)
+	shell := openHomeShell(t, p, instance)
 	if err := relay.WriteFrame(shell.stream, relay.KindData, []byte(
 		"exec sudo -u runner tmux -S /run/billet/agent/tmux.sock attach -t =billet-agent\n")); err != nil {
 		t.Fatalf("attach to the agent's session: %v", err)

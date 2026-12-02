@@ -869,6 +869,14 @@ func (r *Runner) detachHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 // checkout may hold its guest's writes is still answered stopped, which is recovery's.
 func (r *Runner) homeNotAttached(ctx context.Context, compute string, failed error, out *nodeapi.WorkspaceResult,
 ) error {
+	// A KEY THAT MAY LIVE WHERE NO RECORD SAYS is released by no record: the start is
+	// could-not-tell, its record kept, and nothing is asked of the store again.
+	if errors.Is(failed, errStoreMoved) {
+		out.NothingStarted, out.Stopped, out.NotAttempted = false, false, false
+
+		return failed
+	}
+
 	err := errors.Join(failed, r.releaseFailedHome(ctx, compute, failed, out))
 
 	// A STOPPED START STAYS STOPPED, which is recovery's; its record was let go of here, so

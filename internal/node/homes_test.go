@@ -1147,6 +1147,20 @@ func TestAHomeGivenElsewhereThanItsRecordIsNotDelivered(t *testing.T) {
 	if len(host.specs()) != 0 {
 		t.Error("a home given elsewhere than its record was delivered")
 	}
+
+	// NOTHING LET GO OF BY THE RECORD, which names a place the key may not be, and the
+	// start could-not-tell, so neither the plane nor this node takes the key for gone.
+	if _, detached := homes.seen(); len(detached) != 0 {
+		t.Errorf("a home given elsewhere was let go of by its record: %v", detached)
+	}
+
+	if _, found, err := r.readHomeRecord(cmd.Compute); err != nil || !found {
+		t.Errorf("the record of a home given elsewhere is gone (%v)", err)
+	}
+
+	if res.Workspace.NothingStarted || res.Workspace.Stopped || res.Workspace.NotAttempted {
+		t.Errorf("a home given elsewhere answered %+v, want could-not-tell", res.Workspace)
+	}
 }
 
 // A RECORDS DIRECTORY OTHERS COULD WRITE IS REFUSED BY A START, NEVER MENDED: a mode

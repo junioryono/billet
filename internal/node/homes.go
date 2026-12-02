@@ -61,6 +61,11 @@ func (r *Runner) HomeBackends() []string {
 // errNoHomes is a home asked of a node that provisions none on its backend.
 var errNoHomes = errors.New("this node provisions no home on that backend")
 
+// errStoreMoved is a home given while its store moved, or given somewhere other than its
+// record names: a key may live where no record says, so nothing is released by the record
+// and the start is could-not-tell, for an operator.
+var errStoreMoved = errors.New("the home's store moved while it was given")
+
 // homeAttacher is this node's attacher for req's backend.
 func (r *Runner) homeAttacher(req agentauth.HomeRequest) (HomeAttacher, error) {
 	a, ok := r.homes[req.Backend]
@@ -101,12 +106,12 @@ func (r *Runner) attachHome(ctx context.Context, compute string, req agentauth.H
 	// it elsewhere, and its guest is given nothing; the record stays.
 	if att.Where != where {
 		return HomeAttachment{}, fmt.Errorf("attach the owner's home: it was given at %s, and the record says %s, so "+
-			"it is not delivered", att.Where, where)
+			"it is not delivered: %w", att.Where, where, errStoreMoved)
 	}
 
 	if after, err := a.Where(ctx); err != nil || after != where {
 		return HomeAttachment{}, fmt.Errorf("attach the owner's home: where its store is changed or could not be told "+
-			"while it was given, so it is not delivered: %w", errors.Join(err, errors.New("asked again")))
+			"while it was given, so it is not delivered: %w", errors.Join(err, errStoreMoved))
 	}
 
 	if err := att.Guest.Validate(); err != nil {

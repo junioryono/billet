@@ -2198,6 +2198,9 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if ! mount_checkout; then
 		exit 1
 	fi
+	# NO AGENT REQUEST BUT THIS FORK'S, cleared before the terminal or anything of the
+	# owner's starts, so a restart of the agent's unit never reads one left from before.
+	rm -f "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}" "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}.tmp"
 	place_secrets
 	# BILLET_GUEST_WORKSPACE_CHECKOUT_START_BEGIN
 	# WHAT THE CHECKOUT HOLDS (#1039): the service that answers the host what the checkout
