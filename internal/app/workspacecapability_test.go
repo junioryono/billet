@@ -47,8 +47,9 @@ func TestANodeSaysItSuspendsOnlyFromTheInterface(t *testing.T) {
 	}
 
 	c := NodeWorkspaceCapability(t.Context(), p, log)
-	if c == nil || !c.Runs || !c.Suspends || !c.Forks {
-		t.Fatalf("the simulated backend's capability is %+v, want it to run, suspend and fork", c)
+	if c == nil || !c.Runs || !c.Suspends || c.Forks {
+		t.Fatalf("the simulated backend's capability is %+v, want it to run and suspend, its forking "+
+			"left to its suspending", c)
 	}
 
 	host := hostOnly{p}

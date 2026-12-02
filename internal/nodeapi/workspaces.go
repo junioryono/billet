@@ -112,12 +112,14 @@ type WorkspaceCapability struct {
 	// Suspends says its provider suspends and resumes a workspace, takes a view of its
 	// checkout and forks one, the readiness a resume needs among it
 	// (provider.WorkspaceSuspender), from VersionWorkspaceSuspends (#1070). Absent, a
-	// suspend or a fork of a workspace on it is refused before anything is recorded.
+	// suspend of a workspace on it is refused before anything is recorded, and below
+	// VersionWorkspaceForks a view or a fork too.
 	Suspends bool `json:"suspends,omitempty"`
 	// Forks says its provider takes a view of a workspace's checkout and forks one
 	// (provider.WorkspaceForker), from VersionWorkspaceForks (#1150); a provider that
-	// suspends forks too. Absent, a view or a fork of a workspace on it is refused before
-	// anything is recorded.
+	// suspends forks too, and so sends Suspends alone. A view or a fork is placed on a node
+	// that says either; absent both, one of a workspace on it is refused before anything
+	// is recorded.
 	Forks bool `json:"forks,omitempty"`
 	// Browsers says its provider runs browser sessions and can now
 	// (provider.BrowserHost's BrowserReady), from VersionBrowserSessions (#1022). Absent,

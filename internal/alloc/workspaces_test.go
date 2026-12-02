@@ -1872,7 +1872,7 @@ func TestAHostThatForksAndDoesNotSuspendIsGivenForksOnly(t *testing.T) {
 
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
+	reg.WireMax, reg.WireVersion = ForksWireVersion, ForksWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 	reg.ForksWorkspaces = true
 
@@ -1908,11 +1908,12 @@ func TestAHostForksOnlyWhereTheWireCouldSayIt(t *testing.T) {
 		wire                  int
 		want                  bool
 	}{
-		"forking":              {true, true, false, SuspendsWireVersion, true},
-		"suspending":           {true, false, true, SuspendsWireVersion, true},
-		"neither":              {true, false, false, SuspendsWireVersion, false},
-		"below the wire":       {true, true, false, SuspendsWireVersion - 1, false},
-		"running no workspace": {false, true, false, SuspendsWireVersion, false},
+		"forking":                            {true, true, false, ForksWireVersion, true},
+		"forking below the forking wire":     {true, true, false, ForksWireVersion - 1, false},
+		"suspending":                         {true, false, true, SuspendsWireVersion, true},
+		"suspending below the suspends wire": {true, false, true, SuspendsWireVersion - 1, false},
+		"neither":                            {true, false, false, ForksWireVersion, false},
+		"running no workspace":               {false, true, false, ForksWireVersion, false},
 	} {
 		reg := testRegistration(wsHost, config.ProviderFirecracker)
 		reg.VCPU, reg.Memory = 8, 16*config.GiB

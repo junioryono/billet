@@ -56,6 +56,18 @@ const ContextWireVersion = 68
 // is recorded as suspending nothing.
 const SuspendsWireVersion = 60
 
+// forksWorkspaces is whether reg's node forks a workspace: it runs workspaces and says it
+// suspends one at the suspending wire, or forks one at the forking wire (a backend that
+// suspends forks too).
+func forksWorkspaces(reg NodeRegistration) bool {
+	return reg.RunsWorkspaces && ((reg.SuspendsWorkspaces && reg.WireVersion >= SuspendsWireVersion) ||
+		(reg.ForksWorkspaces && reg.WireVersion >= ForksWireVersion))
+}
+
+// ForksWireVersion is the oldest wire a registration says it forks at apart from
+// suspending (nodeapi.VersionWorkspaceForks, mirrored and held equal by the wire's tests).
+const ForksWireVersion = 72
+
 // workspaceCaps is what a host's registration said it can do with workspaces.
 type workspaceCaps struct {
 	runs     bool

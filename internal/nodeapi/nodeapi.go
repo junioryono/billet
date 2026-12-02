@@ -959,9 +959,10 @@ const (
 	// checkout and forks one (WorkspaceCapability.Forks, provider.WorkspaceForker, #1150),
 	// so a backend that forks and does not yet suspend is placed views and forks.
 	//
-	// REPORTED, NEVER REFUSED: an older plane's strict decoder refuses a registration
-	// naming Forks, so a fleet upgrades its server first, and the plane reads Forks only at
-	// this version; below it, a node that says it suspends is taken to fork, as
+	// REFUSED BY AN OLDER PLANE AT REGISTRATION: its strict decoder refuses a registration
+	// naming Forks, so a fleet upgrades its server first; a node that suspends never names it.
+	// The plane reads Forks only at this version; below it, a node that says it suspends is
+	// taken to fork, as
 	// VersionWorkspaceSuspends always meant. The view, release and fork commands keep
 	// VersionWorkspaceSuspends as their floor. MinVersion does not move.
 	VersionWorkspaceForks = 72

@@ -862,12 +862,17 @@ func TestABackendThatForksIsAskedForksAndNoSuspend(t *testing.T) {
 	}
 
 	// ASKED OF THE BACKEND, which answers the stand-in's own error: never refused for want
-	// of the capability.
-	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView} {
+	// of the capability. A fork restores its VMM, then asks the backend's copy.
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView,
+		nodeapi.CommandWorkspaceFork} {
 		if res := r.WorkspaceCommand(t.Context(), kind, cmd, false); strings.Contains(res.Error, "cannot") ||
 			!strings.Contains(res.Error, errUnused.Error()) {
 			t.Errorf("%s on a backend that forks = %+v (%s), want it asked of the backend", kind, res.Workspace,
 				res.Error)
 		}
+	}
+
+	if specs := host.specs(); len(specs) != 1 {
+		t.Errorf("a fork on a backend that forks restored %d VMMs, want one before its copy", len(specs))
 	}
 }

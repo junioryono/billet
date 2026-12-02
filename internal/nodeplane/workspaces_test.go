@@ -116,6 +116,8 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 		node := releasedNode()
 		node.Provider = config.ProviderFirecracker
 		node.Version, node.MinVersion, node.Incarnation = version, nodeapi.MinVersion, incarnation
+		// A PROCESS THAT FORKS, so a fork is held to its wire alone here.
+		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Suspends: true}
 
 		if _, err := p.Register(t.Context(), node); err != nil {
 			t.Fatalf("register at %d: %v", version, err)
@@ -530,5 +532,117 @@ func TestATokensDeliveryGoesOnlyToAProcessThatTakesIt(t *testing.T) {
 
 	if res := <-answered; !res.OK {
 		t.Fatalf("the delivered deliver answered %+v", res)
+	}
+}
+
+// A VIEW, A RELEASE OR A FORK GOES ONLY TO A PROCESS THAT SAID IT FORKS (#1150): a host
+// that forks and does not suspend, replaced by a process at the same wire floor that says
+// neither, is never handed one, which is answered as nothing attempted.
+func TestAViewGoesOnlyToAProcessThatForks(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	register := func(forks bool, incarnation string) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionWorkspaceForks, nodeapi.MinVersion, incarnation
+		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Forks: forks}
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register %s: %v", incarnation, err)
+		}
+	}
+
+	view := nodeapi.WorkspaceCommand{Compute: "c1", Workspace: strings.Repeat("a", 32), View: strings.Repeat("b", 32),
+		ViewWorkspace: strings.Repeat("a", 32)}
+
+	send := func() chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceView, view, WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	register(false, "neither")
+
+	answered := send()
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "neither"); err != nil || took {
+		t.Fatalf("a process that does not fork was handed %s, %t, %v", cmd.Kind, took, err)
+	}
+
+	if res := <-answered; res.OK || res.Workspace == nil || !res.Workspace.NotAttempted ||
+		!strings.Contains(res.Error, "not delivered") {
+		t.Fatalf("a view a process that does not fork was not handed answered %+v, want not attempted", res)
+	}
+
+	register(true, "forks")
+
+	answered = send()
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "forks")
+	if err != nil || !took || cmd.Kind != nodeapi.CommandWorkspaceView {
+		t.Fatalf("a process that forks polled %+v, %t, %v, want the view", cmd, took, err)
+	}
+
+	if err := p.Result("n1", "forks", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the view a process that forks took answered %+v", res)
+	}
+}
+
+// A REGISTRATION CARRIES FORKING TO THE LEDGER AS THE WIRE SAYS IT (#1150): a node that forks
+// apart from suspending is recorded forking only at the forking wire, and a node that
+// suspends is recorded forking at any wire it suspends at.
+func TestARegistrationCarriesForkingAsTheWireSaysIt(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		version         int
+		forks, suspends bool
+		want            bool
+	}{
+		"forking below the forking wire": {nodeapi.VersionWorkspaceForks - 1, true, false, false},
+		"forking at the forking wire":    {nodeapi.VersionWorkspaceForks, true, false, true},
+		"suspending at its own wire":     {nodeapi.VersionWorkspaceSuspends, false, true, true},
+		"neither":                        {nodeapi.VersionWorkspaceForks, false, false, false},
+	} {
+		reg := &recordingRegistrar{}
+		p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(reg))
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion = c.version, nodeapi.MinVersion
+		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Forks: c.forks, Suspends: c.suspends}
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("%s: register: %v", name, err)
+		}
+
+		reg.mu.Lock()
+		got := reg.last.ForksWorkspaces
+		reg.mu.Unlock()
+
+		if got != c.want {
+			t.Errorf("%s: the registration carried forking %t, want %t", name, got, c.want)
+		}
 	}
 }

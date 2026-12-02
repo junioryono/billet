@@ -224,6 +224,14 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSuspends)
 	}
 
+	// AND A VIEW, A RELEASE OR A FORK ONLY TO A PROCESS THAT SAID IT FORKS (#1150): a host
+	// that forks and does not suspend may be replaced by an older process at the same wire
+	// floor, which never said it can.
+	switch kind {
+	case nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView:
+		pend.needsForks = true
+	}
+
 	// A BROWSER SESSION ONLY TO A PROCESS THAT KNOWS ONE (VersionBrowserSessions, #1022):
 	// an older one would ignore its Browser and start nothing it could answer for.
 	if kind == nodeapi.CommandBrowserLaunch {

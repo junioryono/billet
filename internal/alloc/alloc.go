@@ -2895,8 +2895,7 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 			GoldenStore: strings.TrimSpace(reg.GoldenStore),
 			SuspendsWorkspaces: boolInt(reg.SuspendsWorkspaces && reg.RunsWorkspaces &&
 				reg.WireVersion >= SuspendsWireVersion),
-			ForksWorkspaces: boolInt((reg.ForksWorkspaces || reg.SuspendsWorkspaces) && reg.RunsWorkspaces &&
-				reg.WireVersion >= SuspendsWireVersion),
+			ForksWorkspaces: boolInt(forksWorkspaces(reg)),
 		}); err != nil {
 			return fmt.Errorf("alloc: record what node %s does with workspaces: %w", name, err)
 		}
