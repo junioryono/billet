@@ -877,6 +877,15 @@ func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provi
 			continue
 		}
 
+		// A HOME THIS NODE ATTACHES NONE OF: it lists no homes backend at registration, so
+		// the plane places it no workspace whose deployment gives one, and a home that
+		// reaches it anyway is refused rather than dropped, since a workspace never runs
+		// without its owner's home (#513).
+		if d.Kind == nodeapi.DeliveryHome {
+			return provider.WorkspaceDeliveries{}, fmt.Errorf("a %s home was delivered to a node that attaches no "+
+				"homes", d.Home.Backend)
+		}
+
 		// Check admits only the kinds defined, so this is the repository token.
 		if out.RepositoryToken != nil {
 			return provider.WorkspaceDeliveries{}, errors.New("the command delivers two repository tokens")

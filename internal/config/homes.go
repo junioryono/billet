@@ -102,6 +102,16 @@ func AWSPartition(region string) string {
 	}
 }
 
+// HomesBackend is the deployment's credential homes backend, or "" when its workspaces
+// have none.
+func (c *Config) HomesBackend() string {
+	if c == nil || c.Server == nil || c.Server.Workspaces == nil || c.Server.Workspaces.Homes == nil {
+		return ""
+	}
+
+	return c.Server.Workspaces.Homes.Backend
+}
+
 // EffectiveUIDs is the configured range, or the default.
 func (e *EFSHomesConfig) EffectiveUIDs() UIDRange {
 	if e == nil || e.UIDs == nil {

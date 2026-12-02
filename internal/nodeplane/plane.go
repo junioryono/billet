@@ -165,6 +165,8 @@ type Plane struct {
 	// sshAttach is where a triggering user reaches a job's VM over SSH, which a launch
 	// on a tier that lets them carries to the job's log; nil with no gateway.
 	sshAttach *nodeapi.SSHAttachSpec
+	// homes is the deployment's credential homes backend (WithHomes), "" for none.
+	homes string
 	// logIndexID names the index of job logs this control plane holds, empty for none.
 	logIndexID string
 	// streams are the connections nodes below VersionRelayChannel dial back on command.
@@ -984,6 +986,14 @@ func WithMacOSLimits(limit func(node string) int) Option {
 	return func(p *Plane) { p.macOSLimit = limit }
 }
 
+// WithHomes gives the plane the deployment's credential homes backend
+// (server.workspaces.homes.backend, #513): a node whose registration does not list it is
+// recorded as running no workspace, so none is placed where its owner's home could not be
+// attached. Empty gives no workspace a home and places them as before.
+func WithHomes(backend string) Option {
+	return func(p *Plane) { p.homes = backend }
+}
+
 // tierFor reports a tier from the catalogue.
 func (p *Plane) tierFor(label string) (config.Tier, bool) {
 	t, ok := p.tiers[label]
@@ -1553,6 +1563,18 @@ func (p *Plane) register(
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = capability.Runs, capability.Builds, capability.Store
 		reg.SuspendsWorkspaces = capability.Suspends
 		reg.RunsBrowsers = capability.Browsers
+
+		// A WORKSPACE NEVER RUNS WITHOUT ITS OWNER'S HOME (#513): on a deployment whose
+		// workspaces have homes, a node that does not list its backend runs none, so
+		// placement never picks it. A browser session has no home and is unchanged.
+		if p.homes != "" && !capability.ServesHome(p.homes) {
+			if reg.RunsWorkspaces {
+				p.log.Warn("a node that runs workspaces attaches no home of this deployment's backend, so it "+
+					"is placed none", "node", req.Node, "homes", p.homes)
+			}
+
+			reg.RunsWorkspaces = false
+		}
 
 		var err error
 

@@ -550,6 +550,9 @@ func (c *Controller) ServeWire(ctx context.Context, fleet FleetForgotten, adopte
 		// The macOS limit placement holds each node to, told to that node so a
 		// verification beside it counts its probe against the same number.
 		nodeplane.WithMacOSLimits(cp.cfg.MacOSLimitForNode),
+		// The deployment's credential homes backend: a node that does not attach it is
+		// placed no workspace (#513).
+		nodeplane.WithHomes(cp.cfg.HomesBackend()),
 		// The durable half of a compute barrier. `billet drain` and
 		// `billet local down` write a request into the ledger; this is what
 		// observes it, because a sealed idle deployment dispatches nothing at all

@@ -187,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 67
+	Version = 68
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -896,6 +896,20 @@ const (
 	// registered at this version (alloc.WorkspaceWireVersion), so it can always be given
 	// its secrets. MinVersion does not move.
 	VersionWorkspaceSecrets = 67
+
+	// VersionHomes is the version from which a registration names the credential homes
+	// its node serves (WorkspaceCapability.Homes, #513, #1176), and a workspace's launch,
+	// fork and resume may carry its owner's home as a delivery (WorkspaceDelivery of kind
+	// DeliveryHome), and a deliver an EFS home's renewed credential.
+	//
+	// REFUSED, NEVER REPORTED. An older plane's strict decoder refuses a registration
+	// naming Homes, so a fleet upgrades its server first, and the plane reads Homes only
+	// at this version, so a pairing below it serves no home. A node is placed a workspace
+	// only when its registration lists the deployment's backend
+	// (server.workspaces.homes), so a home goes only to a node that said it attaches one,
+	// and an older node, which lists none, is never sent the kind. MinVersion does not
+	// move.
+	VersionHomes = 68
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

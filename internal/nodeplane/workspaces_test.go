@@ -2,6 +2,7 @@ package nodeplane
 
 import (
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -18,26 +19,26 @@ func TestAWorkspaceCapabilityCountsOnlyAtTheWireThatCarriesIt(t *testing.T) {
 
 	said := &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool"}
 
-	if got := negotiatedWorkspaces(said, nodeapi.VersionWorkspaces-1); got != (nodeapi.WorkspaceCapability{}) {
+	if got := negotiatedWorkspaces(said, nodeapi.VersionWorkspaces-1); !reflect.DeepEqual(got, nodeapi.WorkspaceCapability{}) {
 		t.Fatalf("a capability negotiated at %d was kept: %+v", nodeapi.VersionWorkspaces-1, got)
 	}
 
-	if got := negotiatedWorkspaces(said, nodeapi.VersionWorkspaces); got != *said {
+	if got := negotiatedWorkspaces(said, nodeapi.VersionWorkspaces); !reflect.DeepEqual(got, *said) {
 		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaces, got, *said)
 	}
 
-	if got := negotiatedWorkspaces(nil, nodeapi.VersionWorkspaces); got != (nodeapi.WorkspaceCapability{}) {
+	if got := negotiatedWorkspaces(nil, nodeapi.VersionWorkspaces); !reflect.DeepEqual(got, nodeapi.WorkspaceCapability{}) {
 		t.Fatalf("a registration that said nothing has a capability: %+v", got)
 	}
 
 	// SUSPENDING ONLY AT THE WIRE THAT SAYS IT: below, the rest is kept and it is not.
 	suspends := &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool", Suspends: true}
 
-	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends-1); got != *said {
+	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends-1); !reflect.DeepEqual(got, *said) {
 		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceSuspends-1, got, *said)
 	}
 
-	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends); got != *suspends {
+	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends); !reflect.DeepEqual(got, *suspends) {
 		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceSuspends, got,
 			*suspends)
 	}

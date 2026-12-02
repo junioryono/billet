@@ -354,5 +354,11 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 		out.Browsers = false
 	}
 
+	// HOMES ONLY AT THE WIRE THAT CARRIES THEM (VersionHomes): below it, a node is taken to
+	// attach none, and is never sent one.
+	if negotiated < nodeapi.VersionHomes {
+		out.Homes = nil
+	}
+
 	return out
 }
