@@ -114,6 +114,13 @@ type Host struct {
 	// clones is what a clone of a repository at a ref becomes (ScriptClone), keyed
 	// "owner/name@ref" lower-cased in its repository.
 	clones map[string]guestclone.Outcome
+	// forkRefusal and viewRefusal, when set, are the reasons every later fork's copy and
+	// view is refused for for good (ScriptForkRefusal, ScriptViewRefusal), as a fork's guest
+	// or a source's host refuses one.
+	forkRefusal, viewRefusal string
+	// ownerIDs is the owner's GitHub id each workspace's last VMM was started with, by the
+	// workspace's id (OwnerIDOf).
+	ownerIDs map[string]int64
 }
 
 // InstalledToken is one repository token a workspace's guest was handed, and whether its
@@ -130,6 +137,7 @@ func NewHost() *Host {
 		instances: make(map[string]*record), goldens: make(map[string]*goldenRecord),
 		volumes: make(map[string]*volumeRecord), generations: make(map[string]*generationRecord),
 		views: make(map[string]map[string]string), clones: make(map[string]guestclone.Outcome),
+		ownerIDs: make(map[string]int64),
 	}
 }
 

@@ -194,12 +194,31 @@ func (c *Computes) StartAt(ctx context.Context, cmp workspace.Compute, kind node
 		// where its restore cannot start and no refusal waits on a fetch that cannot be.
 		goldenAbsent := res.Workspace.Absent && kind != nodeapi.CommandGoldenBuild
 
-		return nil, false, c.ledger.MarkComputeRefused(ctx, cmp.ID, epoch, "the node proved nothing started: "+res.Error,
-			goldenAbsent)
+		return nil, false, errors.Join(c.ledger.MarkComputeRefused(ctx, cmp.ID, epoch,
+			"the node proved nothing started: "+res.Error, goldenAbsent), forkRefusal(kind, res.Workspace))
 	default:
-		return nil, false, fmt.Errorf("%s of %s on %s did not answer whether anything started: %s",
-			kind, cmp.ID, cmp.Node, res.Error)
+		return nil, false, errors.Join(fmt.Errorf("%s of %s on %s did not answer whether anything started: %s",
+			kind, cmp.ID, cmp.Node, res.Error), forkRefusal(kind, res.Workspace))
 	}
+}
+
+// ForkRefused is a fork's start, or its view, its host refused for good (#1150), for
+// Reason, one of the wire's closed set: the fork is ended, never asked again.
+type ForkRefused struct {
+	Reason nodeapi.ForkRefusal
+}
+
+func (e *ForkRefused) Error() string { return "the fork cannot be made: " + string(e.Reason) }
+
+// forkRefusal is a fork's start answered refused for good, nil for anything else: only a
+// fork's start or a view is ended by one, and only for a reason of the closed set.
+func forkRefusal(kind nodeapi.CommandKind, res *nodeapi.WorkspaceResult) error {
+	if (kind != nodeapi.CommandWorkspaceFork && kind != nodeapi.CommandWorkspaceView) || res == nil ||
+		!res.ForkRefused.Valid() {
+		return nil
+	}
+
+	return &ForkRefused{Reason: res.ForkRefused}
 }
 
 // Stop asks a compute's host to stop it, and releases its charge only on the host's

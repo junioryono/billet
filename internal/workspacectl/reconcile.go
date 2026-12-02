@@ -847,6 +847,13 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		body.Name = ws.Name
 	}
 
+	// ITS OWNER'S GITHUB ID, which its host records and stamps on every view of its
+	// checkout, so a fork is given only a view of its own owner's (#1150): only to a
+	// process that reads it.
+	if target.Wire >= nodeapi.VersionForkRefusals {
+		body.OwnerID = ws.OwnerID
+	}
+
 	// A CREATE'S CLONE (#1150), asked only of a process that carries one and only beside a
 	// token, which proves the repository is the one the workspace was created for; the
 	// fork's copy is its view's. Why none is asked is recorded once the start is proved,
@@ -861,6 +868,18 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	res, started, err := c.Start(ctx, cmp, kind, body)
+
+	// A FORK WHOSE COPY ITS HOST REFUSED FOR GOOD is destroyed on a request recorded in its
+	// name, saying why, never asked again (#1150): its compute is stopped on the destroy's
+	// own proof, as any workspace's is.
+	if refused, ok := errors.AsType[*ForkRefused](err); ok && kind == nodeapi.CommandWorkspaceFork {
+		c.log.Warn("a fork's copy was refused for good; the fork is destroyed", "workspace", ws.ID, "compute", cmp.ID,
+			"reason", string(refused.Reason))
+
+		return errors.Join(err, c.alloc.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy,
+			"billet: its checkout could not be copied from its source's: "+string(refused.Reason)))
+	}
+
 	if err != nil || !started {
 		return err
 	}
@@ -980,6 +999,14 @@ func (c *Controller) forkView(ctx context.Context, ws workspace.Workspace) (work
 	}, nodeplane.WorkspaceDispatch{Provider: source.Provider})
 	if err != nil {
 		return view, false, err
+	}
+
+	// A VIEW ITS SOURCE'S HOST REFUSED FOR GOOD leaves a fork that can never be finished,
+	// which is destroyed on a request recorded in its name, saying why (#1150).
+	if refused, ok := errors.AsType[*ForkRefused](forkRefusal(nodeapi.CommandWorkspaceView, res.Workspace)); ok &&
+		!res.OK {
+		return view, false, c.alloc.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy,
+			"billet: its source's checkout could not be viewed: "+string(refused.Reason))
 	}
 
 	if !res.OK || res.Workspace.ViewSnap == "" {
