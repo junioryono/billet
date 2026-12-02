@@ -177,6 +177,36 @@ func TestACaptureTriedAgainSettlesTheGenerationsBeforeIt(t *testing.T) {
 	}
 }
 
+// A GENERATION THE CAPTURE FOUND ALREADY ON THE CLONE IS NOT ITS TO REMOVE (#1267): the
+// record stops naming it, so the builder's teardown leaves the snapshot that was there.
+func TestAGenerationAlreadyOnTheCloneIsLeftByTheTeardown(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launchGolden(t)
+
+	h.disk.mu.Lock()
+	h.disk.generationTaken = true
+	h.disk.mu.Unlock()
+
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); !errors.Is(err, ErrGenerationTaken) {
+		t.Fatalf("Capture = %v, want the generation found taken", err)
+	}
+
+	res, err := resourcesOf(h.p.jailFor(theInstance))
+	if err != nil || len(res.Captures) != 0 {
+		t.Fatalf("the jail records %v (%v), want no generation this capture did not create", res.Captures, err)
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+
+	if s := h.disk.captureState(); len(s.removed) != 0 {
+		t.Errorf("the teardown removed %v, a snapshot the capture did not create", s.removed)
+	}
+}
+
 // A GENERATION THAT CANNOT BE RECORDED IS NEVER CREATED, AND THE GUEST IS NEVER PAUSED
 // (#1267): a snapshot nothing names is the leak this closes.
 func TestACaptureWhoseGenerationCannotBeRecordedPausesNothing(t *testing.T) {

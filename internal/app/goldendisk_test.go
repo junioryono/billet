@@ -153,3 +153,14 @@ esac
 		t.Errorf("PublishRoot of a retired name = %v, want ErrGoldenRetired", err)
 	}
 }
+
+// A GENERATION THE STORE FOUND ALREADY TAKEN IS THE PROVIDER'S ErrGenerationTaken (#1267),
+// which a capture reads to stop naming a snapshot it did not create.
+func TestATakenGenerationIsTheProvidersWord(t *testing.T) {
+	t.Parallel()
+
+	err := reclaimRefusal(fmt.Errorf("%w: rbd: (17) File exists", ceph.ErrGenerationTaken))
+	if !errors.Is(err, firecracker.ErrGenerationTaken) {
+		t.Fatalf("reclaimRefusal = %v, want the provider's ErrGenerationTaken", err)
+	}
+}

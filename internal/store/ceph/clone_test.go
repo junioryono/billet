@@ -50,6 +50,8 @@ type cloneFake struct {
 	snapListErr error
 	poolList    string
 	poolListErr error
+	// poolListSeq, when set, is what each pool `rbd ls` answers in turn before poolList.
+	poolListSeq []string
 }
 
 func newCloneFake() *cloneFake {
@@ -187,6 +189,13 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 			return nil, nil
 		}
 	case "ls":
+		if len(f.poolListSeq) > 0 {
+			next := f.poolListSeq[0]
+			f.poolListSeq = f.poolListSeq[1:]
+
+			return []byte(next), nil
+		}
+
 		switch {
 		case f.poolListErr != nil:
 			return nil, f.poolListErr

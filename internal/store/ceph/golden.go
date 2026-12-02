@@ -30,6 +30,10 @@ var ErrNoSuchGolden = errors.New("the golden's system disk or its generation is 
 // an answer that could not tell.
 var ErrGoldenOpen = errors.New("the golden is still open, or its build may run again")
 
+// ErrGenerationTaken is a generation a publication found already on its builder's clone
+// (`snap create` exiting 17): not the publication's, which neither undoes nor names it.
+var ErrGenerationTaken = errors.New("the generation was already on the builder's root disk")
+
 // ErrGoldenRetired is a golden name a reclaim retired, which is never published again:
 // its build is captured under a new lease.
 var ErrGoldenRetired = errors.New("the golden's name was retired by a reclaim")
@@ -162,7 +166,7 @@ func (c *Client) PublishRoot( //nolint:nonamedreturns // the deferred release of
 			clone, generation, c.cfg.User, err)
 
 		if taken {
-			return "", err
+			return "", fmt.Errorf("%w: %w", ErrGenerationTaken, err)
 		}
 
 		if rmErr := c.undo(ctx, func(ctx context.Context) error {
@@ -307,6 +311,19 @@ func (c *Client) generationProvedAbsent(ctx context.Context, name, generation st
 	if slices.ContainsFunc(trashed, func(e cacheTrashImage) bool { return e.Name == name }) {
 		return fmt.Errorf("ceph: %s is in the trash, so whether %s is still on it could not be told here: %w", clone,
 			generation, err)
+	}
+
+	// AND THE POOL ONCE MORE: a clone restored from the trash between the two listings is
+	// in neither, and one move back into the pool cannot also leave this listing.
+	again, listErr := c.cacheImages(ctx)
+	if listErr != nil {
+		return fmt.Errorf("ceph: whether %s@%s is gone could not be told: the pool's second listing %w", clone,
+			generation, listErr)
+	}
+
+	if slices.Contains(again, name) {
+		return fmt.Errorf("ceph: %s came back into the pool while its absence was read, so whether %s is gone "+
+			"could not be told: %w", clone, generation, err)
 	}
 
 	return nil

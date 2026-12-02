@@ -91,7 +91,8 @@ func TestAPublicationLeavesAGenerationThatWasAlreadyThere(t *testing.T) {
 		f := newCloneFake()
 		f.failOn, f.failSeq = "snap", []error{c.err}
 
-		if _, err := publishTestGolden(t.Context(), cloneClient(t, f)); err == nil {
+		_, err := publishTestGolden(t.Context(), cloneClient(t, f))
+		if err == nil {
 			t.Fatalf("%s: PublishRoot succeeded though its snapshot failed", c.name)
 		}
 
@@ -99,6 +100,10 @@ func TestAPublicationLeavesAGenerationThatWasAlreadyThere(t *testing.T) {
 
 		if undone := countCalls(f, "snap", "rm") > 0; undone != c.undone {
 			t.Errorf("%s: the publication's undo ran %t, want %t", c.name, undone, c.undone)
+		}
+
+		if taken := errors.Is(err, ErrGenerationTaken); taken == c.undone {
+			t.Errorf("%s: PublishRoot answered %v, taken %t, want taken %t", c.name, err, taken, !c.undone)
 		}
 	}
 }
@@ -168,6 +173,9 @@ func TestAGenerationIsGoneOnlyOnAListingsProof(t *testing.T) {
 		{"the clone does not open and the pool lists it", func(f *cloneFake) {
 			f.snapListErr, f.poolList = notOpen, `["`+testBuilderClone+`"]`
 		}, false, true, false},
+		{"the clone came back into the pool between the listings", func(f *cloneFake) {
+			f.snapListErr, f.poolListSeq = notOpen, []string{`["golden-x"]`, `["` + testBuilderClone + `"]`}
+		}, false, true, true},
 		{"the clone does not open and the trash holds it", func(f *cloneFake) {
 			f.snapListErr, f.poolList, f.trash = notOpen, `["golden-x"]`, inTrash
 		}, false, true, true},

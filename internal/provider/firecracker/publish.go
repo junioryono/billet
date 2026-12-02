@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -230,17 +231,6 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: capture %s: %w", id, err)
 	}
 
-	// THE GENERATION IS NAMED AND RECORDED BEFORE IT IS CREATED, BEFORE THE PAUSE (#1267).
-	// A `snap create` whose answer is lost leaves a snapshot on the builder's clone that
-	// nothing else names, and the trash refuses to delete a clone that carries one; with
-	// its name in the jail's record, the builder's teardown removes it by that name
-	// before the clone goes. One an earlier attempt recorded is settled first, so a
-	// retry never carries it into the golden.
-	generation, err := p.recordCaptureGeneration(ctx, goldens, j, res)
-	if err != nil {
-		return provider.SnapshotEvidence{}, err
-	}
-
 	// THE STORE IS TAKEN BEFORE THE GUEST IS PAUSED, and the wait for it can be
 	// abandoned: a capture queued behind another's multi-GiB copy holds this lease's
 	// lock while it waits, and a guest paused for that long has stopped for nothing.
@@ -249,6 +239,18 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 		return provider.SnapshotEvidence{}, err
 	}
 	defer store.close()
+
+	// THE GENERATION IS NAMED AND RECORDED BEFORE IT IS CREATED, BEFORE THE PAUSE (#1267),
+	// and after the store is held, so a capture that could not take it spends none of the
+	// record's bound. A `snap create` whose answer is lost leaves a snapshot on the
+	// builder's clone that nothing else names, and the trash refuses to delete a clone
+	// that carries one; with its name in the jail's record, the builder's teardown removes
+	// it by that name before the clone goes. One an earlier attempt recorded is settled
+	// first, so a retry never carries it into the golden.
+	generation, err := p.recordCaptureGeneration(ctx, goldens, j, res)
+	if err != nil {
+		return provider.SnapshotEvidence{}, err
+	}
 
 	// EVERY CONNECTION CHECKED FOR WHOSE VMM ANSWERS (newVMMAPIAs): this guest has
 	// run, so the socket's name is no longer evidence of where it leads.
@@ -267,6 +269,16 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 		"deployment": p.owner, "node": p.nodeName, "snapshot": snapshot, "scope": scope, "builder": lease,
 	})
 	if err != nil {
+		// A GENERATION THAT WAS ALREADY THERE IS NOT THIS CAPTURE'S: the record no longer
+		// names it, so no teardown removes a snapshot on this capture's say.
+		if errors.Is(err, ErrGenerationTaken) {
+			if forgetErr := p.forgetCaptureGeneration(j, res, generation); forgetErr != nil {
+				return provider.SnapshotEvidence{}, errors.Join(err, forgetErr)
+			}
+
+			return provider.SnapshotEvidence{}, err
+		}
+
 		// A GENERATION ANSWERED WITH THE ERROR IS A DISK PUBLISHED, which nothing will
 		// name: withdrawn, so the builder's teardown discards it.
 		if disk != "" {
@@ -342,6 +354,33 @@ func (p *Provider) recordCaptureGeneration(ctx context.Context, goldens GoldenRo
 	}
 
 	return generation, nil
+}
+
+// ErrGenerationTaken is a generation a publication found already on its builder's clone,
+// which it neither created nor removes: the disk answers it, through the error it wraps.
+var ErrGenerationTaken = errors.New("the generation was already on the builder's root disk")
+
+// forgetCaptureGeneration takes generation out of j's record, whose capture found it
+// already on the clone and so did not create it. The caller holds the lease's lock.
+func (p *Provider) forgetCaptureGeneration(j jail, claimed resources, generation string) error {
+	res, err := claimedResources(j, claimed)
+	if err != nil {
+		return err
+	}
+
+	i := slices.Index(res.Captures, generation)
+	if i < 0 {
+		return nil
+	}
+
+	res.Captures = slices.Delete(res.Captures, i, i+1)
+
+	if err := p.writeResources(j, res); err != nil {
+		return fmt.Errorf("firecracker: capture %s: the record still names the generation %s it did not create, "+
+			"which a teardown would remove: %w", j.id, generation, err)
+	}
+
+	return nil
 }
 
 // CaptureGenerations is a root disk that can remove a capture's generation from a

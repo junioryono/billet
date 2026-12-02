@@ -38,9 +38,12 @@ func (d cephRootDisk) ReclaimGolden(ctx context.Context, builder, deployment str
 }
 
 // reclaimRefusal is the store's refusal of a golden still in use, or of a name a
-// reclaim retired, by a reclaim or a publication, in the provider's words.
+// reclaim retired, by a reclaim or a publication, or a publication's generation found
+// already taken (#1267), in the provider's words.
 func reclaimRefusal(err error) error {
 	switch {
+	case errors.Is(err, ceph.ErrGenerationTaken):
+		return fmt.Errorf("%w: %w", firecracker.ErrGenerationTaken, err)
 	case errors.Is(err, ceph.ErrGoldenRetired):
 		return fmt.Errorf("%w: %w", provider.ErrGoldenRetired, err)
 	case errors.Is(err, ceph.ErrGoldenOpen):

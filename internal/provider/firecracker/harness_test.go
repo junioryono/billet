@@ -444,6 +444,8 @@ type fakeDisk struct {
 	// carried are the snapshots a successful publication carried into its golden from
 	// the clone beside the one it created.
 	carried []string
+	// generationTaken has PublishRoot find its generation already on the clone.
+	generationTaken bool
 	// nextGeneration is what NameGeneration answers, fakeGeneration when empty.
 	nextGeneration string
 	// publishedMeta is what each publication labelled its golden with.
@@ -684,6 +686,16 @@ func (d *fakeDisk) PublishRoot(_ context.Context, name, golden, generation strin
 	defer d.mu.Unlock()
 
 	d.generations = append(d.generations, name+"@"+generation)
+
+	if d.generationTaken {
+		if d.snapshots == nil {
+			d.snapshots = map[string]bool{}
+		}
+
+		d.snapshots[name+"@"+generation] = true
+
+		return "", fmt.Errorf("%w: rbd: failed to create snapshot: (17) File exists", ErrGenerationTaken)
+	}
 
 	// THE CLUSTER APPLIED THE SNAPSHOT AND ITS ANSWER WAS LOST: the clone carries it, and
 	// the publication answers an error (#1267).
