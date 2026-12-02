@@ -1085,6 +1085,20 @@ node:
     #   size: 1GiB                       # each home's quota
     #   public_network: [10.20.0.0/24]   # the cluster's public network
 
+  # THE EFS FILE SYSTEM THIS NODE CARRIES ITS WORKSPACES' OWNERS' HOMES TO
+  # (#1178), when server.workspaces.homes is `efs`: the same region and
+  # file_system_id, which a node beside the server is refused if it differs. The
+  # node makes a tunnel per workspace from a listener on the guest's gateway to the
+  # file system's mount targets on TCP 2049, under a credential the control plane
+  # minted for the owner's one access point; the guest mounts its home with its
+  # kernel's NFS client and holds no credential. A home on any other file system is
+  # refused. Absent, the node attaches no EFS home and says none at registration.
+  # See docs/deploying/efs-homes.md.
+  #
+  # efs_homes:
+  #   region: us-west-2
+  #   file_system_id: fs-0123456789abcdef0
+
   # THE PER-JOB CACHE API, bound to one literal address on the Firecracker guest
   # bridge. It is optional; without it guests still boot from Ceph but workflows
   # receive no sticky disks and Docker pulls cold. A wildcard, loopback address,

@@ -533,9 +533,10 @@ func TestAHomeAndAnAgentsStartAreCheckedWhole(t *testing.T) {
 		"two homes": {nodeapi.CommandWorkspaceLaunch, func(c *nodeapi.WorkspaceCommand) {
 			c.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery(), aHomeDelivery()}
 		}, "two homes"},
-		"a home on a deliver": {nodeapi.CommandWorkspaceDeliver, func(c *nodeapi.WorkspaceCommand) {
+		// A DELIVER RENEWS ONLY A HOME WHOSE CREDENTIAL LAPSES: a cephfs home's key does not.
+		"a cephfs home on a deliver": {nodeapi.CommandWorkspaceDeliver, func(c *nodeapi.WorkspaceCommand) {
 			c.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
-		}, "only a workspace's start"},
+		}, "never lapses"},
 		"a destroy's home on a launch": {nodeapi.CommandWorkspaceLaunch, func(c *nodeapi.WorkspaceCommand) {
 			c.Home = aHomeDelivery().Home
 		}, "only a workspace's destroy"},

@@ -2,7 +2,12 @@
 
 package workspacenet
 
-import "errors"
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+)
 
 // errNoNamespaces says this platform has no network namespaces, so no workspace runs
 // on it.
@@ -32,3 +37,8 @@ func (*Namespace) Do(func() error) error { return errNoNamespaces }
 
 // Close has nothing to close.
 func (*Namespace) Close() error { return nil }
+
+// ListenHome refuses: there are no network namespaces here.
+func (*Namespace) ListenHome(context.Context, string, netip.Addr) (net.Listener, error) {
+	return nil, errNoNamespaces
+}

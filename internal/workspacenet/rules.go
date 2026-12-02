@@ -63,7 +63,14 @@ type Binding struct {
 	// and nothing of them reaches anywhere (#938, #1070). Its DHCP and the node's
 	// connections to its preview ports are inside the namespace, and are unchanged.
 	Held bool
+	// Home admits the guest's NFS to its gateway's HomePort, where the node's tunnel to its
+	// owner's EFS home listens (#1178), and only once it is released: a held fork's
+	// golden services reach no home.
+	Home bool
 }
+
+// HomePort is where a workspace's guest mounts its EFS home, on its gateway.
+const HomePort = 2049
 
 // Check refuses a binding that would not render into the rules it names.
 func (b Binding) Check() error {
@@ -94,7 +101,9 @@ func (b Binding) Check() error {
 //   - What the guest sends anywhere else leaves through the veth, under the address
 //     of the namespace's end, and the host's rules on that veth decide where it may go.
 //   - Nothing new reaches the guest through the veth: only replies to what it sent.
-//   - The namespace itself answers the guest's DHCP and nothing else it sends there.
+//   - The namespace itself answers the guest's DHCP and nothing else it sends there, but
+//     for a released guest's NFS to its gateway when it has a home, which the node's
+//     tunnel listens for.
 //   - A connection opened in the namespace (the node's, which alone can enter it)
 //     reaches the guest only on a preview port, and the namespace's DHCP replies
 //     reach it; every other new connection toward the guest is dropped.
@@ -147,6 +156,12 @@ func NamespaceScript(b Binding) (string, error) {
 	rule("input", `iifname "lo" accept`)
 	rule("input", "ct state established,related accept")
 	rule("input", "iifname %s udp sport 68 udp dport 67 accept", guest)
+
+	// ITS HOME, TO THE TUNNEL'S LISTENER ON THE GATEWAY, and nothing else of the namespace;
+	// the tunnel takes only a reserved source port, which only root in the guest binds.
+	if b.Home && !b.Held {
+		rule("input", "iifname %s ip daddr %s tcp dport %d ct state new accept", guest, b.Gateway.Addr(), HomePort)
+	}
 
 	line("add chain %s output { type filter hook output priority filter; policy accept; }", namespaceTable)
 	// COUNTED, AND FIRST, so the namespace says whether its guest has been answered: the

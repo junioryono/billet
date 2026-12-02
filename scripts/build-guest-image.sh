@@ -1966,8 +1966,10 @@ check_home() {
 	fi
 	# THE MOUNT'S OWN FILESYSTEM, as the kernel names it: a directory of the guest's disk
 	# is not the owner's home, whatever is in it.
+	# AN NFS HOME (#1178) IS ITS NODE'S TUNNEL AT THE GUEST'S GATEWAY, and the kernel names
+	# its filesystem nfs.
 	fstype=$(stat -f -c %T "${BILLET_HOME_MOUNT:-/var/lib/billet/home}" 2>/dev/null) || fstype=
-	if [ "$home" = cephfs ] && [ "$fstype" = ceph ]; then
+	if { [ "$home" = cephfs ] && [ "$fstype" = ceph ]; } || { [ "$home" = nfs ] && [ "$fstype" = nfs ]; }; then
 		workspace_home=1
 		log "the owner's home is mounted"
 	else
@@ -3621,10 +3623,14 @@ UNIT
 	install -m 0644 /dev/stdin "$rootfs/etc/profile.d/billet-agent-home.sh" <<'PROFILE'
 # billet: a workspace's coding agents keep their configuration in the owner's home (#513).
 # Only for the account the home is given to (-O), and only on the mounted home: a
-# directory of the guest's own disk is never where a sign-in goes.
+# directory of the guest's own disk is never where a sign-in goes. An NFS home's store
+# forces its access point's uid on everything (#1178), so its directory is nobody's here:
+# it is the runner account's, and that account's alone, when it may write it.
 # Codex keeps its own home on the VM's disk, its default ~/.codex, whose auth.json and
 # config.toml the agent's start links into the shared home's codex/.
-if mountpoint -q /var/lib/billet/home 2>/dev/null && [ -O /var/lib/billet/home/claude ]; then
+if [ "$(id -un 2>/dev/null)" = runner ] && mountpoint -q /var/lib/billet/home 2>/dev/null &&
+	{ [ -O /var/lib/billet/home/claude ] || { [ "$(stat -f -c %T /var/lib/billet/home 2>/dev/null)" = nfs ] &&
+		[ -d /var/lib/billet/home/claude ] && [ -w /var/lib/billet/home/claude ]; }; }; then
 	export CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude
 fi
 PROFILE

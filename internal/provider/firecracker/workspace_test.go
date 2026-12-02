@@ -329,9 +329,41 @@ type fakeNS struct {
 	// idErr fails a read of its identity, and listenErr a DHCP listener in it.
 	idErr     error
 	listenErr error
+	// homes are the listeners ListenHome made, each on loopback, by the device and gateway
+	// it was asked for.
+	homes []fakeHomeListen
+}
+
+// fakeHomeListen is one listener a fake namespace made for an nfs home.
+type fakeHomeListen struct {
+	device  string
+	gateway netip.Addr
+	ln      net.Listener
 }
 
 func (n *fakeNS) Path() string { return n.path }
+
+// ListenHome listens on loopback for the home, recording the device and gateway it was
+// asked for: the namespace it would be made in is the fake's.
+func (n *fakeNS) ListenHome(ctx context.Context, device string, gateway netip.Addr) (net.Listener, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if n.listenErr != nil {
+		return nil, n.listenErr
+	}
+
+	var lc net.ListenConfig
+
+	ln, err := lc.Listen(ctx, "tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+
+	n.homes = append(n.homes, fakeHomeListen{device: device, gateway: gateway, ln: ln})
+
+	return ln, nil
+}
 
 // Inode is the namespace's identity: id, or one of its own derived from its path.
 func (n *fakeNS) Inode() (uint64, error) {
