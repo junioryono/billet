@@ -88,7 +88,10 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 	})
 	keepWorkspaceTables(t)
 	t.Cleanup(func() {
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), builder); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := p.Destroy(ctx, builder); err != nil {
 			t.Errorf("cleanup the builder: %v", err)
 		}
 	})
@@ -132,9 +135,7 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 
 	t.Cleanup(func() {
 		for _, name := range names {
-			if _, err := p.Destroy(context.WithoutCancel(t.Context()), name); err != nil {
-				t.Errorf("cleanup the fork %s: %v", name, err)
-			}
+			destroyWithin(t, p, name, "cleanup the fork")
 		}
 	})
 

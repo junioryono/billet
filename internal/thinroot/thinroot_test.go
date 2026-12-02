@@ -35,6 +35,8 @@ type fakeStore struct {
 	// released and discarded are the origins released and the names discarded.
 	released  []string
 	discarded []string
+	// generationsRemoved are the capture generations removed, as "name@generation".
+	generationsRemoved []string
 	// createName, when set, is the name the next CreateOrigin answers.
 	createName string
 	createErr  error
@@ -136,6 +138,15 @@ func (s *fakeStore) DiscardRoot(_ context.Context, name string) error {
 }
 
 func (s *fakeStore) PurgeTrash(context.Context) (int, error) { return 0, nil }
+
+func (s *fakeStore) RemoveRootGeneration(_ context.Context, name, generation string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.generationsRemoved = append(s.generationsRemoved, name+"@"+generation)
+
+	return nil
+}
 
 // fakeHost is the device-mapper commands a pool's volumes need.
 type fakeHost struct {
@@ -444,6 +455,22 @@ func TestADiscardOfANameTheRegistryDoesNotHoldGoesToTheStore(t *testing.T) {
 		if err := h.disk.DiscardRoot(t.Context(), nameB); err != nil {
 			t.Errorf("discarding %s: %v", nameB, err)
 		}
+	}
+}
+
+// A CAPTURE'S GENERATION ON A CLONE MADE BEFORE THE NODE MOVED TO A ROOT POOL GOES TO THE
+// STORE (#1267), as the clone's discard does, by the name and generation it was given.
+func TestACapturesGenerationIsRemovedByTheStore(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	if err := h.disk.RemoveRootGeneration(t.Context(), nameA, "g20261202092212"); err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Equal(h.store.generationsRemoved, []string{nameA + "@g20261202092212"}) {
+		t.Errorf("the store removed %v", h.store.generationsRemoved)
 	}
 }
 

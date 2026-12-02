@@ -15,6 +15,12 @@ import (
 	"github.com/junioryono/billet/internal/thinroot"
 )
 
+// A NODE MOVED TO A ROOT POOL STILL REMOVES THE GENERATIONS ITS EARLIER CAPTURES NAMED
+// (#1267): a builder's clone made before the move is discarded through its store, and so
+// is what its capture left on it. Without this, every such builder's teardown would keep
+// its jail, safely and for ever.
+var _ firecracker.CaptureGenerations = (*thinroot.Disk)(nil)
+
 // rootPoolOpenTimeout bounds a node's start on its root pool: the drive's proof, the
 // pool's activation and the reclaim of origins no volume reads, each under its own
 // command bounds.

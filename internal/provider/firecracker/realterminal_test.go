@@ -56,7 +56,10 @@ func TestRealFirecrackerTerminalAcrossARestoreAndASnapshot(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), goldenName); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := p.Destroy(ctx, goldenName); err != nil {
 			t.Errorf("cleanup the golden: %v", err)
 		}
 	})
@@ -92,7 +95,10 @@ func TestRealFirecrackerTerminalAcrossARestoreAndASnapshot(t *testing.T) {
 	})
 
 	t.Cleanup(func() {
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), forkName); err != nil {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := p.Destroy(ctx, forkName); err != nil {
 			t.Errorf("cleanup the fork: %v", err)
 		}
 	})

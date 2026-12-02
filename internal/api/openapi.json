@@ -1062,13 +1062,23 @@
             "type": "string"
           },
           "repository": {
-            "description": "Repository is owner/name, a repository the deployment serves and its owner's workspaces App reaches.",
+            "description": "Repository is owner/name, a repository the deployment serves and its owner's workspaces App reaches; required but with Resume, where empty is the conversation's own workspace's repository.",
             "type": "string"
+          },
+          "resume": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Resume is a conversation of the asker's, by its id, that the new workspace's agent resumes rather than beginning a new one (#1037); none of their open workspaces may still hold it. An empty repository is the one its workspace was of, and an empty ref the branch that workspace's guest last said its checkout was on. Given empty, it is refused: an unset variable is never a new conversation."
           }
         },
         "required": [
-          "name",
-          "repository"
+          "name"
         ],
         "type": "object"
       },
@@ -1116,11 +1126,26 @@
             "description": "Branch is the branch a fork was given, and ForkedFrom the workspace it was forked from.",
             "type": "string"
           },
+          "checkout_branch": {
+            "description": "CheckoutBranch is the branch its guest said its checkout was on when its removal read it: THE GUEST'S CLAIM, and what `resume` of its conversation is cloned at unless the create names a ref. Empty for none claimed.",
+            "type": "string"
+          },
           "clone": {
             "type": "string"
           },
           "clone_refusal": {
             "type": "string"
+          },
+          "conversation": {
+            "description": "Conversation is the conversation billet asked its agent to start on, a UUID, and ConversationResumed whether that was a resume of one an earlier workspace held (#1037): what billet asked, not a proof the agent did it, since the conversation is in its owner's home, which billet never reads. Empty for a workspace from before.",
+            "type": "string"
+          },
+          "conversation_in_home": {
+            "description": "ConversationInHome says a launch or fork of it carried its owner's home beside its conversation, so its agent kept the conversation there and a create may resume it once it is removed; false, that was never proved, and a conversation on its own disk ends with it.",
+            "type": "boolean"
+          },
+          "conversation_resumed": {
+            "type": "boolean"
           },
           "created_at": {
             "type": "string"
@@ -1204,8 +1229,12 @@
         },
         "required": [
           "branch",
+          "checkout_branch",
           "clone",
           "clone_refusal",
+          "conversation",
+          "conversation_in_home",
+          "conversation_resumed",
           "created_at",
           "destroyed_at",
           "forked_from",

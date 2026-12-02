@@ -73,22 +73,31 @@ func (e *edgeWorkspaces) Get(ctx context.Context, id string) (workspace.Workspac
 	return ws, err
 }
 
-func (e *edgeWorkspaces) Create(ctx context.Context, owner api.WorkspaceOwner, repository, name, golden, ref string,
+func (e *edgeWorkspaces) Create(ctx context.Context, owner api.WorkspaceOwner, repository, name, golden, ref,
+	resume string,
 ) (workspace.Workspace, error) {
 	if !e.req.Configured() {
 		return workspace.Workspace{}, workspaceRefusal(workspacectl.ErrNotConfigured, repository)
 	}
 
+	// A RESUMED CONVERSATION MAY NAME NO REPOSITORY: the controller reads its own
+	// workspace's (#1037).
 	organisation, _, ok := config.SplitRepository(repository)
-	if !ok {
+	if !ok && (resume == "" || repository != "") {
 		return workspace.Workspace{}, &api.Refusal{Status: http.StatusBadRequest, Code: api.CodeBadRequest,
 			Message: "repository is owner/name"}
 	}
 
 	ws, err := e.req.Create(ctx, workspacectl.CreateRequest{Owner: owner.Login, Organisation: organisation,
-		Repository: repository, Name: name, GoldenID: golden, By: owner.Login, OwnerID: owner.ID, Ref: ref})
+		Repository: repository, Name: name, GoldenID: golden, By: owner.Login, OwnerID: owner.ID, Ref: ref,
+		Resume: resume})
 
-	return ws, workspaceRefusal(err, repository)
+	named := repository
+	if named == "" {
+		named = "the conversation's repository"
+	}
+
+	return ws, workspaceRefusal(err, named)
 }
 
 func (e *edgeWorkspaces) Fork(ctx context.Context, owner api.WorkspaceOwner, sourceID, name, branch string,
@@ -118,6 +127,12 @@ func (e *edgeWorkspaces) Checkout(ctx context.Context, ws workspace.Workspace) (
 	}
 
 	return e.checkout(ctx, ws)
+}
+
+// SetCheckoutBranch records the branch a workspace's guest said its checkout is on: its
+// claim, which the checkout's reader held to the ref grammar (#1037).
+func (e *edgeWorkspaces) SetCheckoutBranch(ctx context.Context, id, branch string) error {
+	return e.a.SetCheckoutBranch(ctx, id, branch)
 }
 
 func (e *edgeWorkspaces) Request(ctx context.Context, id string, req workspace.Request, by string) error {

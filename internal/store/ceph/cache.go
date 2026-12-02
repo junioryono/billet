@@ -1673,13 +1673,9 @@ func (c *Client) goneFromTrash(
 		return 0, nil
 	}
 
-	out, err := c.rbdCmd(ctx, true, "trash", "list", c.cfg.CachePool)
+	// A LISTING WITH AN ENTRY IT CANNOT READ PROVES NO ENTRY GONE: that one could be it.
+	images, err := c.trashEntries(ctx)
 	if err != nil {
-		return 0, failures
-	}
-
-	var images []cacheTrashImage
-	if err := json.Unmarshal(out, &images); err != nil || images == nil {
 		return 0, failures
 	}
 
@@ -2961,20 +2957,48 @@ func (c *Client) cacheIndexMetadata(ctx context.Context) (map[string]string, err
 	return metadata, nil
 }
 
+// trashEntries lists the cache pool's trash, every entry named and identified: one this
+// cannot read could be the image a caller looks for.
+func (c *Client) trashEntries(ctx context.Context) ([]cacheTrashImage, error) {
+	out, err := c.rbdCmd(ctx, true, "trash", "list", c.cfg.CachePool)
+	if err != nil {
+		return nil, fmt.Errorf("ceph: list the cache pool's trash: %w", err)
+	}
+
+	var entries []*cacheTrashImage
+	if err := json.Unmarshal(out, &entries); err != nil || entries == nil ||
+		slices.ContainsFunc(entries, func(e *cacheTrashImage) bool { return e == nil || e.Name == "" || e.ID == "" }) {
+		return nil, fmt.Errorf("ceph: %s did not answer with a json trash list", c.bin)
+	}
+
+	listed := make([]cacheTrashImage, 0, len(entries))
+	for _, e := range entries {
+		listed = append(listed, *e)
+	}
+
+	return listed, nil
+}
+
 func (c *Client) cacheImages(ctx context.Context) ([]string, error) {
 	out, err := c.rbdCmd(ctx, true, "-p", c.cfg.CachePool, "ls")
 	if err != nil {
 		return nil, fmt.Errorf("ceph: list cache images: %w", err)
 	}
 
-	var names []string
-	if err := json.Unmarshal(out, &names); err != nil || names == nil {
+	var names []*string
+	if err := json.Unmarshal(out, &names); err != nil || names == nil ||
+		slices.ContainsFunc(names, func(n *string) bool { return n == nil || *n == "" }) {
 		return nil, fmt.Errorf("ceph: %s did not answer with a json cache image list", c.bin)
 	}
 
-	slices.Sort(names)
+	listed := make([]string, 0, len(names))
+	for _, n := range names {
+		listed = append(listed, *n)
+	}
 
-	return names, nil
+	slices.Sort(listed)
+
+	return listed, nil
 }
 
 func cacheTimeFromName(name string) (time.Time, bool) {
