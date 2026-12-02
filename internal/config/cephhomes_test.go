@@ -124,6 +124,24 @@ func TestANodesHomesBlockBilletCannotUseIsRefused(t *testing.T) {
 	}
 }
 
+// THE BOUNDARIES OF A NODE'S REACH ARE ON THE ACCEPTED SIDE.
+func TestANodesHomesBlockAtEachLimitLoads(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ name, old, replacement string }{
+		{"a /8", "10.20.0.0/24", "10.0.0.0/8"},
+		{"one address", "10.20.0.0/24", "10.20.0.5/32"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if _, err := Load(writeConfig(t, withHomes(t, tc.old, tc.replacement))); err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+		})
+	}
+}
+
 // A CONTROL PLANE'S CEPHFS BLOCK WITH ONLY WHAT IT REQUIRES LOADS, AND GETS ITS DEFAULTS.
 func TestAMinimalCephFSHomesBlockLoadsWithItsDefaults(t *testing.T) {
 	t.Parallel()

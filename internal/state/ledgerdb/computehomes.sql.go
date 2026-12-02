@@ -15,8 +15,8 @@ SELECT CAST(COUNT(*) AS BIGINT)
  WHERE state = 'owed'
 `
 
-// How many keys are still owed their revocation, whatever their compute's phase: what a
-// control plane with no homes configured says it cannot revoke.
+// How many keys are still owed their revocation, whatever their compute's phase: what
+// `billet check` says on the control plane's host.
 func (q *Queries) CountOwedComputeHomes(ctx context.Context) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countOwedComputeHomes)
 	var column_1 int64

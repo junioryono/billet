@@ -398,6 +398,8 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 			}
 		}
 
+		reportOwedHomeKeys(ctx, env, a)
+
 		// NOT ON THE UPGRADE'S QUIESCENT PROBE, whose stopped-service window pays for
 		// every read, and which decides nothing from this.
 		if !opts.maintenanceProbe {

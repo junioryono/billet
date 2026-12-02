@@ -172,6 +172,13 @@ func (c *Controller) startHome(ctx context.Context, ws workspace.Workspace, cmp 
 		return nil, time.Time{}, false, nil
 	}
 
+	// NOR A KEY THE CONTROL PLANE REVOKES TO A PROCESS BELOW THE WIRE THAT CARRIES IT
+	// (VersionPlaneHomes, #1157): the start could never be sent there, and the key made for it
+	// would wait owed on a compute that may run for weeks.
+	if _, revokes := c.homes.(HomeRevoker); revokes && target.Wire < nodeapi.VersionPlaneHomes {
+		return nil, time.Time{}, false, nil
+	}
+
 	// NOR TO ONE THAT DOES NOT SAY NOW THAT IT ATTACHES THE BACKEND: placement chose it when
 	// it did, and a home with its credential goes only to a process that says it. The start
 	// waits, as it does for a node a version behind, since the node may say it again.
@@ -294,8 +301,11 @@ func (c *Controller) makeStartHome(ctx context.Context, ws workspace.Workspace, 
 	// recorded owed there and delivered nowhere.
 	given, givenErr := r.Given(home)
 	if givenErr == nil && given != place {
-		if err := c.alloc.RecordComputeHome(context.WithoutCancel(ctx), cmp.ID, given, ws.OrganisationID,
-			ws.OwnerID); err != nil {
+		// RECORDED THOUGH THE PASS WAS CANCELLED: the key exists there now.
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
+		defer cancel()
+
+		if err := c.alloc.RecordComputeHome(recordCtx, cmp.ID, given, ws.OrganisationID, ws.OwnerID); err != nil {
 			return nodeapi.HomeDelivery{}, errors.Join(fmt.Errorf("%w: at %s, and it was recorded at %s",
 				errHomeElsewhere, given, place), err)
 		}
@@ -321,13 +331,18 @@ const (
 	// homeRevokeBudget bounds the revocations one pass makes, by the wall clock; what is
 	// left is taken first on the next.
 	homeRevokeBudget = time.Minute
-	// homeRevokeBound bounds one revocation.
+	// homeRevokeBound bounds one revocation, and the pass's one question of where the homes
+	// are.
 	homeRevokeBound = 30 * time.Second
+	// homeRevokeFailures is how many revocations may fail in one pass before it asks no more:
+	// a store whose monitors answer and whose volumes module does not would otherwise cost a
+	// bound a row.
+	homeRevokeFailures = 3
 )
 
 // revokeHomes revokes every home key owed its revocation whose compute is proved gone
 // (#1214): a teardown's confirmation, two absences, an operator's assertion for a
-// decommissioned host, or a start that proved nothing began. ON THE COMPUTE'S PROOF ALONE,
+// decommissioned host, a start that proved nothing began, or a suspend. ON THE COMPUTE'S PROOF ALONE,
 // never a timer, and whatever its node did: a node lost, wiped or replaced by a build that
 // revokes nothing leaves a key no one else would. A revocation that fails is asked again
 // after a backoff; a place this control plane does not reach now holds the key owed.
@@ -361,27 +376,62 @@ func (c *Controller) revokeHomes(ctx context.Context) error {
 			"by hand (docs/operating/credential-homes.md)", len(owed))
 	}
 
-	var errs []error
+	// WHERE THIS CONTROL PLANE'S HOMES ARE, asked once a pass: a store that cannot say asks
+	// nothing more this pass, so an outage costs one bounded question rather than every
+	// row's revocations, and a row given elsewhere is held without asking the store.
+	whereCtx, cancelWhere := context.WithTimeout(ctx, homeRevokeBound)
+	began := time.Now()
+	here, err := r.Where(whereCtx)
 
-	for _, h := range owed {
+	cancelWhere()
+
+	c.homeRevokeSpent += time.Since(began)
+
+	if err != nil {
+		return fmt.Errorf("%d home keys of computes proved gone are owed their revocation, and where this control "+
+			"plane's homes are could not be told, so none is revoked this pass: %w", len(owed), err)
+	}
+
+	var (
+		errs     []error
+		failures int
+		held     int
+	)
+
+	// FROM WHERE THE LAST PASS STOPPED, so keys that keep failing first in the list never
+	// hold the ones after them past every pass's allowance.
+	first := c.homeRevokeNext % len(owed)
+
+	for i := range owed {
+		at := (first + i) % len(owed)
+		h := owed[at]
 		key := h.Compute + "\x00" + h.Place
 
 		if until, ok := c.homeRevokeRetry[key]; ok && c.now().Before(until.at) {
 			continue
 		}
 
+		// GIVEN WHERE THIS CONTROL PLANE'S HOMES ARE NOT: could-not-tell, held owed.
+		if h.Place != here {
+			held++
+
+			continue
+		}
+
 		left := homeRevokeBudget - c.homeRevokeSpent
-		if left <= 0 {
+		if left <= 0 || failures >= homeRevokeFailures {
+			c.homeRevokeNext = at
+
 			break
 		}
 
+		// THE ALLOWANCE COUNTS THE LEDGER'S WRITE TOO, so a contended ledger cannot stretch a
+		// pass past it behind fast revocations.
 		began := time.Now()
 		revokeCtx, cancel := context.WithTimeout(ctx, min(left, homeRevokeBound))
 		err := r.Revoke(revokeCtx, nodeapi.HomeOwner{Org: h.Org, User: h.User}, h.Compute, h.Place)
 
 		cancel()
-
-		c.homeRevokeSpent += time.Since(began)
 
 		if err == nil {
 			// RECORDED THOUGH THE PASS WAS CANCELLED: the key is gone, and asking again only
@@ -392,6 +442,8 @@ func (c *Controller) revokeHomes(ctx context.Context) error {
 			cancelRecord()
 		}
 
+		c.homeRevokeSpent += time.Since(began)
+
 		if err != nil {
 			retry := c.homeRevokeRetry[key]
 			retry.failures++
@@ -399,6 +451,7 @@ func (c *Controller) revokeHomes(ctx context.Context) error {
 			c.homeRevokeRetry[key] = retry
 
 			errs = append(errs, fmt.Errorf("revoke compute %s's home key at %s: %w", h.Compute, h.Place, err))
+			failures++
 
 			continue
 		}
@@ -406,6 +459,12 @@ func (c *Controller) revokeHomes(ctx context.Context) error {
 		delete(c.homeRevokeRetry, key)
 		c.log.Info("revoked the home key of a compute proved gone", "compute", h.Compute, "workspace", h.Workspace,
 			"place", h.Place)
+	}
+
+	if held > 0 {
+		errs = append(errs, fmt.Errorf("%d home keys of computes proved gone are owed their revocation at a place "+
+			"other than %s, where this control plane's homes are now, so whether each is revoked cannot be told here "+
+			"(docs/operating/credential-homes.md)", held, here))
 	}
 
 	return errors.Join(errs...)
@@ -501,8 +560,10 @@ func (c *Controller) renewHomes(ctx context.Context) error {
 	}
 
 	// A HOME THAT NEVER LAPSES IS NEVER RENEWED; what is kept of the starts above is pruned
-	// whatever the backend.
-	if len(running) == 0 || c.homes.RenewAfter() <= 0 {
+	// whatever the backend. NOR ONE WHOSE KEY THE CONTROL PLANE REVOKES (HomeRevoker): its key
+	// is made only by a start, after its obligation is recorded (makeStartHome), and a renewal
+	// would make one no row names.
+	if _, revokes := c.homes.(HomeRevoker); revokes || len(running) == 0 || c.homes.RenewAfter() <= 0 {
 		return nil
 	}
 

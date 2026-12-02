@@ -30,10 +30,21 @@ type fakeCephHomes struct {
 	// place); whereErr fails Where, and revokeErr every revocation.
 	place, given string
 	whereErr     error
-	revokeErr    error
+	// renew is what RenewAfter answers: a key the control plane revokes is never renewed,
+	// whatever it says.
+	renew     time.Duration
+	revokeErr error
 	// made counts the keys made, and unowed those made with no obligation recorded.
 	made, unowed int
 	revoked      []string
+	// owners are the owners each revocation named, in order; wheres counts the questions of
+	// where the homes are, and movedAfterMade, when set, is what Where answers once a key
+	// was made: a store that moved while the key was made.
+	owners []nodeapi.HomeOwner
+	// revokeFails fails the revocation of the computes it names.
+	revokeFails    map[string]bool
+	wheres         int
+	movedAfterMade string
 }
 
 var (
@@ -42,7 +53,7 @@ var (
 )
 
 func (*fakeCephHomes) Backend() string                                     { return config.HomesCephFS }
-func (*fakeCephHomes) RenewAfter() time.Duration                           { return 0 }
+func (f *fakeCephHomes) RenewAfter() time.Duration                         { return f.renew }
 func (*fakeCephHomes) Current(context.Context, nodeapi.HomeDelivery) error { return nil }
 
 func (*fakeCephHomes) Named(_ context.Context, ws workspace.Workspace) (nodeapi.HomeDelivery, bool, error) {
@@ -88,6 +99,12 @@ func (f *fakeCephHomes) Where(context.Context) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	f.wheres++
+
+	if f.movedAfterMade != "" && f.made > 0 {
+		return f.movedAfterMade, f.whereErr
+	}
+
 	return f.place, f.whereErr
 }
 
@@ -107,11 +124,16 @@ func (f *fakeCephHomes) Revoke(_ context.Context, owner nodeapi.HomeOwner, compu
 		return f.revokeErr
 	}
 
+	if f.revokeFails[compute] {
+		return errors.New("this compute's key could not be revoked")
+	}
+
 	if owner.Org <= 0 || owner.User <= 0 {
 		return errors.New("an owner that is not one")
 	}
 
 	f.revoked = append(f.revoked, compute+" "+place)
+	f.owners = append(f.owners, owner)
 
 	return nil
 }
@@ -232,6 +254,100 @@ func TestNoKeyIsMadeWithoutItsObligation(t *testing.T) {
 	if err != nil || got.State != workspace.StateCreating {
 		t.Fatalf("the workspace is %s (%v), want still creating", got.State, err)
 	}
+}
+
+// A KEY WHOSE OBLIGATION THE LEDGER REFUSES IS NEVER MADE: the store said where it is, and
+// the record failed, so nothing is asked of the store and nothing is delivered.
+func TestNoKeyIsMadeWhenItsObligationIsRefused(t *testing.T) {
+	t.Parallel()
+
+	ctl, wire, homes, _, a := cephHomesController(t)
+	homes.set(func(f *fakeCephHomes) { f.place = " " })
+
+	createdWorkspace(t, ctl, a, "refused-record")
+	passes(t, ctl, 3)
+
+	homes.mu.Lock()
+	made, wheres := homes.made, homes.wheres
+	homes.mu.Unlock()
+
+	if wheres == 0 {
+		t.Fatal("the start never asked where the key would be given, so this case proves nothing")
+	}
+
+	if made != 0 {
+		t.Fatalf("%d keys were made whose obligation the ledger refused", made)
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != 0 {
+		t.Fatalf("%d launches were sent with no home", n)
+	}
+}
+
+// A KEY MADE WHILE THE STORE MOVED IS DELIVERED TO NO GUEST: the store answers elsewhere
+// once the key is made, so whether it is the one recorded cannot be told; it stays owed.
+func TestAKeyMadeWhileItsStoreMovedIsNotDelivered(t *testing.T) {
+	t.Parallel()
+
+	ctl, wire, homes, _, a := cephHomesController(t)
+	homes.set(func(f *fakeCephHomes) { f.movedAfterMade = "cephfs 0b7e5a40-d93c-4e23-8289-ff75d0d39b85 homes/billet" })
+
+	ws := createdWorkspace(t, ctl, a, "moved-after")
+	passes(t, ctl, 3)
+
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != 0 {
+		t.Fatalf("%d launches were sent with a key whose store moved while it was made", n)
+	}
+
+	got, err := a.Workspace(t.Context(), ws.ID)
+	if err != nil {
+		t.Fatalf("Workspace: %v", err)
+	}
+
+	if owed := keysOwed(t, a, got.CurrentCompute); len(owed) != 1 || owed[0] != cephPlace {
+		t.Fatalf("the key is owed at %v, want %s", owed, cephPlace)
+	}
+}
+
+// A KEY IS REVOKED IN THE PASS ITS COMPUTE IS PROVED GONE IN, the revocations running after
+// the computes: never one pass late, and never before.
+func TestAKeyIsRevokedInThePassItsComputeIsProvedGone(t *testing.T) {
+	t.Parallel()
+
+	ctl, _, homes, _, a := cephHomesController(t)
+	ws := runningWorkspace(t, ctl, a)
+	compute := ws.CurrentCompute
+
+	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestDestroy, "test"); err != nil {
+		t.Fatalf("Request: %v", err)
+	}
+
+	for range 5 {
+		passes(t, ctl, 1)
+
+		c, err := a.WorkspaceCompute(t.Context(), compute)
+		if err != nil {
+			t.Fatalf("WorkspaceCompute: %v", err)
+		}
+
+		got := homes.revocations()
+
+		if c.Phase.Charged() {
+			if len(got) != 0 {
+				t.Fatalf("revoked %v while the compute is %s", got, c.Phase)
+			}
+
+			continue
+		}
+
+		if len(got) != 1 {
+			t.Fatalf("the pass that proved the compute gone revoked %v, want its key", got)
+		}
+
+		return
+	}
+
+	t.Fatal("the destroy never proved the compute gone")
 }
 
 // A KEY GIVEN SOMEWHERE OTHER THAN ITS OBLIGATION SAYS IS OWED THERE TOO, AND DELIVERED TO
@@ -365,6 +481,16 @@ func TestAKeyIsRevokedOnItsComputesProofWhateverItsNode(t *testing.T) {
 				t.Fatalf("revoked %v, want %s's key at %s once", got, compute, cephPlace)
 			}
 
+			// THE OWNER IT WAS GIVEN FOR, by GitHub's ids, whose subvolume names the key.
+			homes.mu.Lock()
+			owners := append([]nodeapi.HomeOwner(nil), homes.owners...)
+			homes.mu.Unlock()
+
+			if want := (nodeapi.HomeOwner{Org: provedOctocat.Organisation, User: provedOctocat.User}); len(owners) != 1 ||
+				owners[0] != want {
+				t.Fatalf("the revocation named owners %+v, want %+v", owners, want)
+			}
+
 			if owed := keysOwed(t, a, compute); len(owed) != 0 {
 				t.Fatalf("the key is still owed at %v after its revocation", owed)
 			}
@@ -420,6 +546,11 @@ func TestAFailedRevocationIsAskedAgainAndAnUnrevokableOneIsSaid(t *testing.T) {
 	homes.set(func(f *fakeCephHomes) { f.revokeErr = errors.New("the volumes module did not answer") })
 	requestAndPass(t, ctl, ws, workspace.RequestDestroy)
 
+	// PROVED GONE, so what is owed is owed for the failure and not for want of a proof.
+	if c, err := a.WorkspaceCompute(t.Context(), compute); err != nil || c.Phase.Charged() {
+		t.Fatalf("the compute is %s (%v), want it proved gone", c.Phase, err)
+	}
+
 	if owed := keysOwed(t, a, compute); len(owed) != 1 {
 		t.Fatalf("a failed revocation left %v owed, want its place", owed)
 	}
@@ -457,6 +588,181 @@ func TestAFailedRevocationIsAskedAgainAndAnUnrevokableOneIsSaid(t *testing.T) {
 
 	if owed := keysOwed(t, a, compute); len(owed) != 0 {
 		t.Fatalf("a revoked key is still owed at %v", owed)
+	}
+}
+
+// A STORE THAT CANNOT SAY WHERE IT IS REVOKES NOTHING THAT PASS, AND A KEY GIVEN WHERE THE
+// HOMES ARE NOT NOW IS HELD OWED, never asked of the store; once it can say, and the homes
+// are where the key was given, the key is revoked.
+func TestARevocationWaitsForTheStoreToSayWhereItIs(t *testing.T) {
+	t.Parallel()
+
+	ctl, _, homes, _, a := cephHomesController(t)
+	ws := runningWorkspace(t, ctl, a)
+	compute := ws.CurrentCompute
+
+	homes.set(func(f *fakeCephHomes) { f.whereErr = errors.New("the monitors did not answer") })
+	requestAndPass(t, ctl, ws, workspace.RequestDestroy)
+
+	if c, err := a.WorkspaceCompute(t.Context(), compute); err != nil || c.Phase.Charged() {
+		t.Fatalf("the compute is %s (%v), want it proved gone", c.Phase, err)
+	}
+
+	if got := homes.revocations(); len(got) != 0 {
+		t.Fatalf("a store that could not say where it is was asked to revoke %v", got)
+	}
+
+	err := ctl.Pass(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "could not be told, so none is revoked this pass") {
+		t.Fatalf("a pass whose store could not say where it is answered %v", err)
+	}
+
+	// THE HOMES ARE ELSEWHERE NOW: held, and the store asked nothing.
+	homes.set(func(f *fakeCephHomes) {
+		f.whereErr = nil
+		f.place = "cephfs 0b7e5a40-d93c-4e23-8289-ff75d0d39b85 homes/billet"
+	})
+
+	err = ctl.Pass(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "1 home keys of computes proved gone are owed their revocation "+
+		"at a place other than") {
+		t.Fatalf("a pass whose homes moved answered %v, want the key held and said", err)
+	}
+
+	if got := homes.revocations(); len(got) != 0 {
+		t.Fatalf("a key given elsewhere was revoked here: %v", got)
+	}
+
+	homes.set(func(f *fakeCephHomes) { f.place = cephPlace })
+	passes(t, ctl, 1)
+
+	if got := homes.revocations(); len(got) != 1 || got[0] != compute+" "+cephPlace {
+		t.Fatalf("revoked %v once the homes are where the key was given, want it once", got)
+	}
+}
+
+// A KEY THE CONTROL PLANE REVOKES IS MADE ONLY BY A START, after its obligation: whatever its
+// renewal period says, a running workspace's home is never made again by a renewal.
+func TestARevocableKeyIsNeverMadeByARenewal(t *testing.T) {
+	t.Parallel()
+
+	clock := &tokenClock{t: time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)}
+	homes := &fakeCephHomes{place: cephPlace, renew: time.Minute}
+
+	ctl, a, wire, _, _ := controllerOnLedger(t, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}},
+		workspacectl.WithClock(clock.now), workspacectl.WithHomes(homes))
+
+	homes.a = a
+
+	wire.mu.Lock()
+	wire.homes = []string{config.HomesCephFS}
+	wire.mu.Unlock()
+
+	runningWorkspace(t, ctl, a)
+
+	homes.mu.Lock()
+	made := homes.made
+	homes.mu.Unlock()
+
+	for range 3 {
+		clock.advance(5 * time.Minute)
+		passes(t, ctl, 1)
+	}
+
+	homes.mu.Lock()
+	again := homes.made
+	homes.mu.Unlock()
+
+	if again != made {
+		t.Fatalf("%d keys were made after the start's %d, by renewals no obligation names", again-made, made)
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceDeliver); n != 0 {
+		t.Fatalf("%d delivers were sent to a workspace whose home never lapses", n)
+	}
+}
+
+// KEYS THAT KEEP FAILING NEVER STARVE THE ONES AFTER THEM: a pass that stops at its failures'
+// bound starts the next where it stopped, so a key whose store answers is revoked though
+// the keys owed before it fail every pass.
+func TestFailingKeysNeverStarveTheRevocationsAfterThem(t *testing.T) {
+	t.Parallel()
+
+	ctl, _, homes, clock, a := cephHomesController(t)
+
+	var computes []string
+
+	for _, name := range []string{"one", "two", "three", "four"} {
+		ws := createdWorkspace(t, ctl, a, name)
+		passes(t, ctl, 3)
+
+		got, err := a.Workspace(t.Context(), ws.ID)
+		if err != nil || got.State != workspace.StateRunning {
+			t.Fatalf("workspace %s is %s (%v), want running", name, got.State, err)
+		}
+
+		computes = append(computes, got.CurrentCompute)
+	}
+
+	// EVERY KEY OWED, its compute proved gone, while the store answers nothing.
+	homes.set(func(f *fakeCephHomes) { f.revokeErr = errors.New("the volumes module did not answer") })
+
+	for _, c := range computes {
+		cmp, err := a.WorkspaceCompute(t.Context(), c)
+		if err != nil {
+			t.Fatalf("WorkspaceCompute: %v", err)
+		}
+
+		if err := ctl.Request(t.Context(), cmp.WorkspaceID, workspace.RequestDestroy, "test"); err != nil {
+			t.Fatalf("Request: %v", err)
+		}
+	}
+
+	passes(t, ctl, 3)
+
+	// THE FIRST THREE OWED FAIL FOR GOOD; THE FOURTH'S STORE ANSWERS. Each pass comes after
+	// every backoff, so the first three are asked again every time.
+	homes.set(func(f *fakeCephHomes) {
+		f.revokeErr = nil
+		f.revokeFails = map[string]bool{computes[0]: true, computes[1]: true, computes[2]: true}
+	})
+
+	for range 3 {
+		clock.advance(10 * time.Minute)
+		passes(t, ctl, 1)
+	}
+
+	if got := homes.revocations(); len(got) != 1 || got[0] != computes[3]+" "+cephPlace {
+		t.Fatalf("revoked %v, want the fourth key, which the three failing before it never starve", got)
+	}
+}
+
+// NO KEY IS MADE FOR A NODE BELOW THE WIRE THAT CARRIES IT (#1157): its start could never be
+// sent there, so a node a version behind that still says it attaches cephfs (a registration
+// that kept a newer process's list) makes the start wait, holding no key.
+func TestNoKeyIsMadeForANodeBelowItsWire(t *testing.T) {
+	t.Parallel()
+
+	ctl, wire, homes, _, a := cephHomesController(t)
+
+	wire.mu.Lock()
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionPlaneHomes - 1}
+	wire.mu.Unlock()
+
+	createdWorkspace(t, ctl, a, "behind")
+	passes(t, ctl, 3)
+
+	homes.mu.Lock()
+	made := homes.made
+	homes.mu.Unlock()
+
+	if made != 0 {
+		t.Fatalf("%d keys were made for a node a version behind the wire that carries them", made)
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != 0 {
+		t.Fatalf("%d launches were sent", n)
 	}
 }
 

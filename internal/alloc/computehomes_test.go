@@ -3,6 +3,7 @@ package alloc
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/workspace"
 )
@@ -13,7 +14,8 @@ const homePlace = "cephfs 3ca15a40-d93c-4e23-8289-ff75d0d39b85 homes/billet"
 // compute is charged, listed for revocation only once a proof closes it, and recorded
 // revoked only then; a second record or a second revocation changes nothing.
 func TestAComputesHomeKeyIsOwedUntilItsComputeIsProvedGone(t *testing.T) {
-	a, epoch := newWorkspaceAllocator(t)
+	now := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	a, epoch := newWorkspaceAllocator(t, WithClock(func() time.Time { return now }))
 	g := publishedGolden(t, a, epoch)
 	_, c := runningWorkspace(t, a, g, "homed")
 	ctx := t.Context()
@@ -74,6 +76,23 @@ func TestAComputesHomeKeyIsOwedUntilItsComputeIsProvedGone(t *testing.T) {
 		t.Fatalf("MarkComputeHomeRevoked: %v", err)
 	}
 
+	var firstRevokedAt string
+
+	if homes, err := a.ComputeHomes(ctx, c.ID); err == nil {
+		for _, h := range homes {
+			if h.Place == homePlace {
+				firstRevokedAt = h.RevokedAt
+			}
+		}
+	}
+
+	if firstRevokedAt == "" {
+		t.Fatal("the revocation recorded no time")
+	}
+
+	// A SECOND PROOF CHANGES NOTHING, not even when the key was revoked.
+	now = now.Add(time.Minute)
+
 	if err := a.MarkComputeHomeRevoked(ctx, c.ID, homePlace); err != nil {
 		t.Fatalf("a second revocation: %v", err)
 	}
@@ -89,9 +108,22 @@ func TestAComputesHomeKeyIsOwedUntilItsComputeIsProvedGone(t *testing.T) {
 	}
 
 	homes, err = a.ComputeHomes(ctx, c.ID)
-	if err != nil || len(homes) != 2 || homes[0].Place != "cephfs another homes/billet" || homes[0].Revoked ||
-		!homes[1].Revoked || homes[1].RevokedAt == "" {
-		t.Fatalf("ComputeHomes = %+v, %v, want one revoked and one owed", homes, err)
+	if err != nil || len(homes) != 2 {
+		t.Fatalf("ComputeHomes = %+v, %v, want two places", homes, err)
+	}
+
+	byPlace := map[string]ComputeHome{}
+	for _, h := range homes {
+		byPlace[h.Place] = h
+	}
+
+	revoked, other := byPlace[homePlace], byPlace["cephfs another homes/billet"]
+	if !revoked.Revoked || revoked.RevokedAt == "" || other.Revoked || other.RevokedAt != "" {
+		t.Fatalf("ComputeHomes = %+v, want %s revoked and the other owed", homes, homePlace)
+	}
+
+	if revoked.RevokedAt != firstRevokedAt {
+		t.Fatalf("a second revocation rewrote when the key was revoked: %s, then %s", firstRevokedAt, revoked.RevokedAt)
 	}
 }
 

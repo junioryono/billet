@@ -390,6 +390,12 @@ func (h *Homes) monitors(ctx context.Context) (string, []netip.AddrPort, error) 
 				return "", nil, fmt.Errorf("ceph: monitor %s's address is not an address and port", mon.Name)
 			}
 
+			// IPv4 ALONE, as a guest's document holds a home's monitors (agentauth.Home): a
+			// guest's network is IPv4, and a dual-stack monitor's other address is passed over.
+			if !addr.Addr().Is4() || addr.Port() == 0 {
+				continue
+			}
+
 			// WHETHER A GUEST REACHES IT IS ITS NODE'S QUESTION, asked of the home it is
 			// handed against its own node.ceph.homes.public_network: the control plane
 			// serves nodes at every site.
@@ -397,10 +403,11 @@ func (h *Homes) monitors(ctx context.Context) (string, []netip.AddrPort, error) 
 			found = true
 		}
 
-		// msgr2 BECAUSE THE MOUNT ASKS FOR ms_mode=secure, which only msgr2 speaks.
+		// msgr2 BECAUSE THE MOUNT ASKS FOR ms_mode=secure, which only msgr2 speaks, and IPv4
+		// because a guest's network is.
 		if !found {
-			return "", nil, fmt.Errorf("ceph: monitor %s has no msgr2 address, and a home is mounted over msgr2",
-				mon.Name)
+			return "", nil, fmt.Errorf("ceph: monitor %s has no IPv4 msgr2 address, and a home is mounted over msgr2 "+
+				"from a guest whose network is IPv4", mon.Name)
 		}
 	}
 

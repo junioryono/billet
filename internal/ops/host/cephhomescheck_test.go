@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -132,5 +133,58 @@ func TestTheNodesClusterCheckSaysItsHomesReachAlone(t *testing.T) {
 
 	if strings.Contains(out.String(), "client.billet-homes") {
 		t.Errorf("a node's check asked about a provisioning identity:\n%s", out.String())
+	}
+}
+
+type owedAnswer struct {
+	n   int64
+	err error
+}
+
+func (a owedAnswer) OwedComputeHomes(context.Context) (int64, error) { return a.n, a.err }
+
+// THE KEYS OWED THEIR REVOCATION ARE SAID, AND A LEDGER THAT CANNOT SAY IS SAID TOO; none
+// owed says nothing.
+func TestTheCheckSaysTheHomeKeysOwedTheirRevocation(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		a    owedAnswer
+		want string
+	}{
+		{"two owed", owedAnswer{n: 2}, "2 home keys owed their revocation"},
+		{"a ledger that cannot say", owedAnswer{err: errors.New("locked")}, "could not read the home keys owed"},
+		{"none owed", owedAnswer{}, ""},
+	} {
+		var out bytes.Buffer
+
+		reportOwedHomeKeys(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, tc.a)
+
+		if (tc.want == "" && out.Len() != 0) || !strings.Contains(out.String(), tc.want) {
+			t.Errorf("%s: the check said %q, want %q", tc.name, out.String(), tc.want)
+		}
+	}
+}
+
+// THE CONTROL PLANE'S CHECK ASKS THE HOMES' CLUSTER AND SAYS THE KEYS OWED (#1157, #1214):
+// neither call can be driven from a check that opens a ledger and reaches a cluster, so the
+// call sites are held here, the cluster's skipped on a maintenance probe.
+func TestTheControlPlanesCheckAsksAboutCephFSHomes(t *testing.T) {
+	t.Parallel()
+
+	body, err := os.ReadFile("check.go")
+	if err != nil {
+		t.Fatalf("read check.go: %v", err)
+	}
+
+	for _, call := range []string{
+		"case skipNetworkProbes:\n\t\t\tfmt.Fprintln(env.Stdout, \"homes    the cephfs homes' cluster is not asked during maintenance\")",
+		"if err := checkCephHomes(ctx, env, *cfg.Server.Workspaces.Homes.CephFS); err != nil {\n\t\t\t\treturn report, err",
+		"reportOwedHomeKeys(ctx, env, a)",
+	} {
+		if strings.Count(string(body), call) != 1 {
+			t.Errorf("check.go does not hold exactly once:\n%s", call)
+		}
 	}
 }

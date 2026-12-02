@@ -513,6 +513,16 @@ func TestEnsureRefusesAMonitorAGuestCannotReach(t *testing.T) {
 		t.Errorf("a monitor on another network was not handed on as it is: %v, %v", home.Monitors, err)
 	}
 
+	// A DUAL-STACK MONITOR IS HANDED ON BY ITS IPv4 ADDRESS ALONE, the one a guest reaches.
+	f = newHomesFake()
+	f.mons = `[{"name": "a", "public_addrs": {"addrvec": [{"type": "v2", "addr": "[fd00::5]:3300"}, ` +
+		`{"type": "v2", "addr": "10.20.0.5:3300"}]}}]`
+
+	if home, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner, homeCompute); err != nil ||
+		len(home.Monitors) != 1 || home.Monitors[0].String() != "10.20.0.5:3300" {
+		t.Errorf("a dual-stack monitor was handed on as %v, %v, want its IPv4 address alone", home.Monitors, err)
+	}
+
 	for label, tc := range map[string]struct {
 		edit func(*homesFake)
 		want string
@@ -521,7 +531,12 @@ func TestEnsureRefusesAMonitorAGuestCannotReach(t *testing.T) {
 		"no msgr2": {func(f *homesFake) {
 			f.mons = `[{"name": "a", "public_addrs": {"addrvec": [{"type": "v2", "addr": "10.20.0.5:3300"}]}}, ` +
 				`{"name": "b", "public_addrs": {"addrvec": [{"type": "v1", "addr": "10.20.0.6:6789"}]}}]`
-		}, "monitor b has no msgr2 address"},
+		}, "monitor b has no IPv4 msgr2 address"},
+		// AN IPv6 MSGR2 ADDRESS ALONE IS NONE A GUEST REACHES.
+		"only IPv6": {func(f *homesFake) {
+			f.mons = `[{"name": "a", "public_addrs": {"addrvec": [{"type": "v2", "addr": "10.20.0.5:3300"}]}}, ` +
+				`{"name": "c", "public_addrs": {"addrvec": [{"type": "v2", "addr": "[fd00::6]:3300"}]}}]`
+		}, "monitor c has no IPv4 msgr2 address"},
 	} {
 		f := newHomesFake()
 		tc.edit(f)

@@ -52,6 +52,8 @@ type recordingHomes struct {
 	givenWhere string
 	// onAttach, when set, runs as an attach gives its home, under h.mu.
 	onAttach func(compute string)
+	// keys are the cephfs homes each attach was handed, as the control plane provisioned them.
+	keys []*agentauth.Home
 }
 
 func (h *recordingHomes) Where(context.Context) (string, error) {
@@ -97,6 +99,7 @@ func (h *recordingHomes) Attach(_ context.Context, compute string, req agentauth
 
 	h.attachedOnce = true
 	h.attached = append(h.attached, compute+"/"+req.Backend)
+	h.keys = append(h.keys, req.Ceph)
 
 	if h.onAttach != nil {
 		h.onAttach(compute)
@@ -224,6 +227,17 @@ func TestAWorkspaceIsStartedWithItsOwnersHome(t *testing.T) {
 
 	if attached, _ := homes.seen(); !slices.Equal(attached, []string{cmd.Compute + "/cephfs"}) {
 		t.Errorf("attached %v, want the compute's own home", attached)
+	}
+
+	// THE KEY THE CONTROL PLANE PROVISIONED (#1157), handed to the attacher as it was delivered.
+	homes.mu.Lock()
+	keys := slices.Clone(homes.keys)
+	homes.mu.Unlock()
+
+	delivered := aHomeDelivery().Home.Ceph
+	if len(keys) != 1 || keys[0] == nil || keys[0].Entity != delivered.Entity ||
+		keys[0].Key.Reveal() != delivered.Key.Reveal() || keys[0].FSID != delivered.FSID {
+		t.Errorf("the attacher was handed %v, want the delivered key", keys)
 	}
 
 	specs := host.specs()
@@ -1531,5 +1545,51 @@ func TestARestartedNodeHoldsEveryMarkedRecord(t *testing.T) {
 
 	if rec, found, err := next.readHomeRecord(own); err != nil || !found || rec != other {
 		t.Errorf("the other mark became %+v, %v (%v)", rec, found, err)
+	}
+}
+
+// A RECORD OF A KEY THE CONTROL PLANE REVOKES IS LET GO OF WITH NO BACKEND CONFIGURED
+// (#1157): its guest held the only copy, so a node whose node.ceph.homes was removed never
+// strands its compute's destroy; a record a node wrote when it provisioned its own, naming a
+// cluster, is still could-not-tell.
+func TestARecordOfAKeyTheControlPlaneRevokesNeedsNoBackend(t *testing.T) {
+	t.Parallel()
+
+	req := agentauth.HomeRequest{Backend: config.HomesCephFS, Owner: agentauth.Owner{Org: 42, User: 7}}
+
+	for _, tc := range []struct {
+		name, where string
+		released    bool
+	}{
+		{"given by the control plane", HomeGivenByControlPlane, true},
+		{"provisioned by a node, naming a cluster", "cephfs 3ca15a40-d93c-4e23-8289-ff75d0d39b85 homes/billet", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			compute := strings.Repeat("e", workspace.IDLength)
+			records := filepath.Join(t.TempDir(), "homes")
+
+			// THE RECORD A NODE WITH THE BACKEND WROTE.
+			writer, _ := homesRunnerAt(t, nil, &recordingHomes{where: tc.where}, records)
+			if err := writer.recordHome(compute, req, tc.where); err != nil {
+				t.Fatalf("recordHome: %v", err)
+			}
+
+			// THE SAME NODE STARTED AGAIN WITH node.ceph.homes REMOVED, its VMM gone.
+			r, _ := homesRunnerAt(t, nil, nil, records)
+
+			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
+				nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker}, false)
+
+			_, err := os.Stat(filepath.Join(records, compute+".json"))
+
+			switch {
+			case tc.released && (!res.OK || !res.Workspace.Stopped || !errors.Is(err, os.ErrNotExist)):
+				t.Fatalf("the destroy answered %+v (record %v), want stopped and the record let go of", res, err)
+			case !tc.released && (res.Workspace != nil && res.Workspace.Stopped || err != nil):
+				t.Fatalf("the destroy answered %+v (record %v), want could-not-tell and the record kept", res, err)
+			}
+		})
 	}
 }

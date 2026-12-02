@@ -45,6 +45,28 @@ func checkCephHomes(ctx context.Context, env cli.Env, cfg config.CephFSHomesConf
 	return reportCephHomes(ctx, env, cfg, h)
 }
 
+// owedHomeKeys is what reportOwedHomeKeys asks: the allocator, or a test's.
+type owedHomeKeys interface {
+	OwedComputeHomes(ctx context.Context) (int64, error)
+}
+
+// reportOwedHomeKeys says how many cephfs home keys the ledger holds owed their revocation
+// (#1214), whatever the backend now: a key is owed from before it is made until its
+// compute is proved gone and the control plane proved it revoked, so a count that stays up
+// while no workspace runs is a key held for a store this control plane no longer reaches.
+// ADVISORY: it fails nothing, and a ledger it cannot read is said.
+func reportOwedHomeKeys(ctx context.Context, env cli.Env, a owedHomeKeys) {
+	n, err := a.OwedComputeHomes(ctx)
+
+	switch {
+	case err != nil:
+		fmt.Fprintf(env.Stdout, "homes    could not read the home keys owed their revocation from the ledger: %v\n", err)
+	case n > 0:
+		fmt.Fprintf(env.Stdout, "homes    %d home keys owed their revocation: each is revoked once its compute is "+
+			"proved gone, and one held longer is said in the controller's log\n", n)
+	}
+}
+
 // reportCephHomes prints what the check found, whether or not it passed: a pool's
 // quota and the monitors a guest would reach are worth seeing either way.
 func reportCephHomes(ctx context.Context, env cli.Env, cfg config.CephFSHomesConfig, h homesChecker) error {

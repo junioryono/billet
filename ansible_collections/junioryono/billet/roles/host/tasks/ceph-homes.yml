@@ -34,10 +34,15 @@
       - billet_homes_user != 'admin'
       - billet_homes_user != billet_ceph_user
       - not (billet_homes_user is match('^client[.]'))
+      # THE CLUSTER THIS HOST ADMINISTERS, the one every command below asks: a homes block
+      # naming another cluster's conf is provisioned on that cluster, by hand.
+      - (billet_effective_config.server.workspaces.homes.cephfs.conf_path | default('', true)) in ['', '/etc/ceph/ceph.conf']
     fail_msg: >-
       server.workspaces.homes.cephfs.fs and its group are required, one volume per deployment, each of letters,
-      digits and '.', with neither '-' nor '_'; and server.workspaces.homes.cephfs.user ({{ billet_homes_user }}) is neither
-      admin nor the node's rbd identity, and carries no client. prefix.
+      digits and '.', with neither '-' nor '_'; server.workspaces.homes.cephfs.user ({{ billet_homes_user }}) is neither
+      admin nor the node's rbd identity, and carries no client. prefix; and the role provisions homes only on the
+      cluster this host administers, so a conf_path naming another cluster is provisioned there by hand
+      (docs/operating/credential-homes.md).
 
 # EXACTLY ProvisioningCaps' (TestTheRoleGrantsTheProvisioningCaps renders these and
 # compares): authorize only for its homes' keys, because without `auth_id prefix` an

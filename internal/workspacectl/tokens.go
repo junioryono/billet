@@ -321,6 +321,12 @@ func scrubbed(text string, deliveries nodeapi.WorkspaceDeliveries) string {
 
 			text = redactAll(text, values)
 		}
+
+		// A CEPHFS HOME'S KEY, the same way (#1157): a node that echoed it would put a key that
+		// still works into the log and the ledger's refusal.
+		if d.Home != nil && d.Home.Ceph != nil && d.Home.Ceph.Key != nil && len(d.Home.Ceph.Key.Reveal()) >= minScrubbed {
+			text = redactAll(text, []string{d.Home.Ceph.Key.Reveal()})
+		}
 	}
 
 	return text

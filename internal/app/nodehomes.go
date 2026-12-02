@@ -19,7 +19,7 @@ import (
 // plane's, which provisions each and revokes each key (#1157). A record a node wrote when
 // it provisioned homes itself names a cluster, and is could-not-tell here, held for an
 // operator, since its key was minted by an identity no row of the ledger names.
-const cephHomesWhere = "cephfs, provisioned by the control plane"
+const cephHomesWhere = node.HomeGivenByControlPlane
 
 // cephHomes carries a workspace owner's cephfs home to its guest (node.ceph.homes,
 // #513): the subvolume and the key the control plane authorized for the compute alone,

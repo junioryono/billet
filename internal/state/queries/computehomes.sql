@@ -30,8 +30,8 @@ SELECT h.compute_id, h.place, h.workspace_id, h.backend, h.owner_org, h.owner_us
  ORDER BY h.recorded_at, h.compute_id, h.place;
 
 -- name: CountOwedComputeHomes :one
--- How many keys are still owed their revocation, whatever their compute's phase: what a
--- control plane with no homes configured says it cannot revoke.
+-- How many keys are still owed their revocation, whatever their compute's phase: what
+-- `billet check` says on the control plane's host.
 SELECT CAST(COUNT(*) AS BIGINT)
   FROM workspace_compute_homes
  WHERE state = 'owed';

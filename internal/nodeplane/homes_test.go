@@ -42,7 +42,7 @@ func TestACephFSHomeCountsOnlyFromTheWireThatCarriesItsKey(t *testing.T) {
 		t.Errorf("a capability negotiated at %d serves %+v, want efs alone", nodeapi.VersionPlaneHomes-1, below.Homes)
 	}
 
-	if len(said.Homes) != 2 {
+	if len(said.Homes) != 2 || said.Homes[0].Kind != config.HomesCephFS || said.Homes[1].Kind != config.HomesEFS {
 		t.Errorf("negotiating changed what the node said: %+v", said.Homes)
 	}
 
@@ -368,5 +368,69 @@ func TestWhatAStartNamesNeedsTheHomesWire(t *testing.T) {
 
 	if namesItsStart(nodeapi.WorkspaceCommand{Compute: "c1", Workspace: "w1"}) {
 		t.Error("a start naming none of them raises its floor")
+	}
+}
+
+// NO DESTROY IS HELD FOR ITS NODE'S HOMES (#1215): the control plane revokes a cephfs key
+// itself, on the compute's proof, so a destroy naming a cephfs home goes to a process a
+// version behind the key's wire and to one that lists no homes alike.
+func TestADestroyNamingACephFSHomeIsHeldForNoNodesHomes(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		version int
+		homes   []nodeapi.HomeBackend
+	}{
+		{"a version behind the key's wire", nodeapi.VersionPlaneHomes - 1, []nodeapi.HomeBackend{{Kind: config.HomesCephFS}}},
+		{"at the homes' first wire", nodeapi.VersionHomes, nil},
+		{"listing no homes", nodeapi.Version, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+				WithCommandTimeout(5*time.Second))
+			p.SetPollWindowForTest(50 * time.Millisecond)
+
+			node := releasedNode()
+			node.Provider = config.ProviderFirecracker
+			node.Version, node.MinVersion, node.Incarnation = tc.version, nodeapi.MinVersion, "inc"
+			node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Homes: tc.homes}
+
+			if _, err := p.Register(t.Context(), node); err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+
+			answered := make(chan nodeapi.CommandResult, 1)
+
+			go func() {
+				res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceDestroy,
+					nodeapi.WorkspaceCommand{Compute: strings.Repeat("c", 32), Home: &nodeapi.HomeDelivery{
+						Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7}}},
+					WorkspaceDispatch{MinWire: nodeapi.VersionWorkspaceStore})
+				if err != nil {
+					res.Error = err.Error()
+				}
+
+				answered <- res
+			}()
+
+			waitForQueued(t, p, "n1")
+
+			cmd, took, err := p.Poll(t.Context(), "n1", "inc")
+			if err != nil || !took || cmd.Kind != nodeapi.CommandWorkspaceDestroy {
+				t.Fatalf("the destroy was not handed over: %+v, %t, %v", cmd, took, err)
+			}
+
+			if err := p.Result("n1", "inc", nodeapi.CommandResult{ID: cmd.ID, OK: true,
+				Workspace: &nodeapi.WorkspaceResult{Stopped: true}}); err != nil {
+				t.Fatalf("result: %v", err)
+			}
+
+			if res := <-answered; !res.OK || res.Workspace == nil || !res.Workspace.Stopped {
+				t.Fatalf("the destroy answered %+v", res)
+			}
+		})
 	}
 }

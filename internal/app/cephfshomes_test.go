@@ -11,6 +11,7 @@ import (
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/store/ceph"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
 )
@@ -29,17 +30,30 @@ type fakeCephClient struct {
 	asked     int
 	revokeErr error
 	revoked   []string
+	// ensured and revokedFor are the owners Ensure and Revoke were asked for, in order.
+	ensured, revokedFor []agentauth.Owner
 }
 
 func (f *fakeCephClient) Ensure(_ context.Context, owner agentauth.Owner, compute string) (agentauth.Home, error) {
+	f.mu.Lock()
+	f.ensured = append(f.ensured, owner)
+	f.mu.Unlock()
+
+	// AS THE STORE ANSWERS A KEY ASKED FOR WHAT IS NOT A COMPUTE'S ID.
+	if len(compute) != 32 {
+		return agentauth.Home{}, ceph.ErrNotACompute
+	}
+
 	return agentauth.Home{FSID: cephTestFSID, Monitors: []netip.AddrPort{netip.MustParseAddrPort("10.20.0.5:3300")},
 		FS: "homes", Path: "/volumes/billet/h1/x", Entity: "billet-home-homes-billet-h1-" + compute,
 		Key: agentauth.Secret(cephTestKey)}, owner.Validate()
 }
 
-func (f *fakeCephClient) Revoke(_ context.Context, _ agentauth.Owner, compute string) error {
+func (f *fakeCephClient) Revoke(_ context.Context, owner agentauth.Owner, compute string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	f.revokedFor = append(f.revokedFor, owner)
 
 	if f.revokeErr != nil {
 		return f.revokeErr
@@ -57,6 +71,11 @@ func (f *fakeCephClient) Where(context.Context) (string, error) {
 	at := min(f.asked, len(f.wheres)-1)
 	f.asked++
 
+	// AN EMPTY ANSWER IS A CLUSTER THAT DID NOT SAY.
+	if f.wheres[at] == "" {
+		return "", errors.New("the monitors did not answer")
+	}
+
 	return f.wheres[at], nil
 }
 
@@ -69,13 +88,21 @@ func TestACephFSHomeCarriesTheKeyItsComputeMountsWith(t *testing.T) {
 	t.Parallel()
 
 	place := "cephfs " + cephTestFSID + " homes/billet"
-	h := &CephFSHomes{homes: &fakeCephClient{wheres: []string{place}}}
+	client := &fakeCephClient{wheres: []string{place}}
+	h := &CephFSHomes{homes: client}
 
 	home, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{ID: cephCompute})
 	if err != nil || home.Backend != config.HomesCephFS || home.Owner != (nodeapi.HomeOwner{Org: 42, User: 7}) ||
 		home.EFS != nil || home.Ceph == nil || home.Ceph.Key.Reveal() != cephTestKey ||
 		home.Ceph.Monitors[0] != "10.20.0.5:3300" || h.RenewAfter() != 0 {
 		t.Fatalf("a cephfs home = %+v, %v", home, err)
+	}
+
+	// THE KEY IS THE COMPUTE'S, MADE FOR THE WORKSPACE'S OWNER: one made for another compute, or
+	// another owner, would be another guest's.
+	if !strings.HasSuffix(home.Ceph.Entity, "-"+cephCompute) || len(client.ensured) != 1 ||
+		client.ensured[0] != (agentauth.Owner{Org: 42, User: 7}) {
+		t.Errorf("the key is %s, made for %+v, want compute %s's for 42/7", home.Ceph.Entity, client.ensured, cephCompute)
 	}
 
 	if err := (nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryHome, Home: &home}).Check(); err != nil {
@@ -94,6 +121,12 @@ func TestACephFSHomeCarriesTheKeyItsComputeMountsWith(t *testing.T) {
 	if _, err := h.Home(t.Context(), ownedWorkspace(0, 7), workspace.Compute{ID: cephCompute}); !errors.Is(err,
 		workspacectl.ErrHomeRefused) {
 		t.Errorf("an owner without ids = %v, want refused", err)
+	}
+
+	// A KEY FOR WHAT IS NOT A COMPUTE CAN NEVER BE MADE, so its start ends rather than waits.
+	if _, err := h.Home(t.Context(), ownedWorkspace(42, 7), workspace.Compute{ID: "not-a-compute"}); !errors.Is(err,
+		workspacectl.ErrHomeRefused) {
+		t.Errorf("a key for what is not a compute = %v, want refused", err)
 	}
 }
 
@@ -116,6 +149,8 @@ func TestACephFSKeyIsRevokedOnlyWhereItWasGiven(t *testing.T) {
 		{"its own place", []string{place}, "", 1},
 		{"another place now", []string{other}, "cannot be told here", 0},
 		{"moved while revoked", []string{place, other}, "moved to", 1},
+		{"no answer before", []string{""}, "could not be told", 0},
+		{"no answer after", []string{place, ""}, "after the revocation", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -135,11 +170,19 @@ func TestACephFSKeyIsRevokedOnlyWhereItWasGiven(t *testing.T) {
 			if len(client.revoked) != tc.revoked {
 				t.Errorf("the cluster was asked %d revocations, want %d", len(client.revoked), tc.revoked)
 			}
+
+			for _, o := range client.revokedFor {
+				if o != (agentauth.Owner{Org: owner.Org, User: owner.User}) {
+					t.Errorf("a revocation named owner %+v, want %+v", o, owner)
+				}
+			}
 		})
 	}
 
-	client := &fakeCephClient{wheres: []string{place}, revokeErr: errors.New("the volumes module did not answer")}
-	if err := (&CephFSHomes{homes: client}).Revoke(t.Context(), owner, cephCompute, place); err == nil {
+	unanswered := errors.New("the volumes module did not answer")
+
+	client := &fakeCephClient{wheres: []string{place}, revokeErr: unanswered}
+	if err := (&CephFSHomes{homes: client}).Revoke(t.Context(), owner, cephCompute, place); !errors.Is(err, unanswered) {
 		t.Error("a revocation the cluster did not prove was answered revoked")
 	}
 }

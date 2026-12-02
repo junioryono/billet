@@ -59,9 +59,11 @@ func TestAHomeIsCheckedWhole(t *testing.T) {
 	// A CEPHFS HOME WITH NO KEY IS ONE ONLY A NODE THAT PROVISIONS COULD ATTACH (#1157), and
 	// each part of the key's home is held to what the guest's document holds it to.
 	for name, change := range map[string]func(*WorkspaceDelivery){
-		"no subvolume or key":     func(d *WorkspaceDelivery) { d.Home.Ceph = nil },
-		"EFS's beside it":         func(d *WorkspaceDelivery) { d.Home.EFS = anEFSHome().Home.EFS },
-		"an EFS home with it":     func(d *WorkspaceDelivery) { d.Home.Backend = config.HomesEFS },
+		"no subvolume or key": func(d *WorkspaceDelivery) { d.Home.Ceph = nil },
+		"EFS's beside it":     func(d *WorkspaceDelivery) { d.Home.EFS = anEFSHome().Home.EFS },
+		"an EFS home with it": func(d *WorkspaceDelivery) {
+			d.Home.Backend, d.Home.EFS = config.HomesEFS, anEFSHome().Home.EFS
+		},
 		"no fsid":                 func(d *WorkspaceDelivery) { d.Home.Ceph.FSID = "cluster" },
 		"no monitor":              func(d *WorkspaceDelivery) { d.Home.Ceph.Monitors = nil },
 		"a monitor with no port":  func(d *WorkspaceDelivery) { d.Home.Ceph.Monitors = []string{"10.20.0.5"} },

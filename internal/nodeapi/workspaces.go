@@ -497,7 +497,8 @@ func (h HomeDelivery) Check() error {
 		case h.Ceph == nil:
 			// A HOME WITH NO KEY IS ONE ONLY A NODE THAT PROVISIONS COULD ATTACH, which none
 			// does from VersionPlaneHomes (#1157).
-			return errors.New("a cephfs home carries no subvolume or key")
+			return fmt.Errorf("a cephfs home carries no subvolume or key, which the control plane provisions from "+
+				"protocol %d; upgrade the control plane", VersionPlaneHomes)
 		}
 
 		return h.Ceph.check()

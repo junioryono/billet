@@ -75,8 +75,8 @@ func (a *Allocator) RecordComputeHome(ctx context.Context, compute, place string
 			return fmt.Errorf("alloc: read compute %s's homes: %w", compute, err)
 		}
 
-		for _, r := range rows {
-			if r.Place == place && (r.OwnerOrg != org || r.OwnerUser != user) {
+		for i := range rows {
+			if r := &rows[i]; r.Place == place && (r.OwnerOrg != org || r.OwnerUser != user) {
 				return fmt.Errorf("%w: compute %s's home at %s is recorded for %d/%d, not %d/%d", ErrComputeHomeRefused,
 					compute, place, r.OwnerOrg, r.OwnerUser, org, user)
 			}
@@ -169,7 +169,8 @@ func (a *Allocator) MarkComputeHomeRevoked(ctx context.Context, compute, place s
 func computeHomesFrom(rows []ledgerdb.WorkspaceComputeHome) []ComputeHome {
 	out := make([]ComputeHome, 0, len(rows))
 
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		out = append(out, ComputeHome{Compute: r.ComputeID, Place: r.Place, Workspace: r.WorkspaceID,
 			Backend: r.Backend, Org: r.OwnerOrg, User: r.OwnerUser, Revoked: r.State == "revoked",
 			RecordedAt: r.RecordedAt, RevokedAt: r.RevokedAt})
