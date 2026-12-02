@@ -120,7 +120,7 @@ func TestAConversationIsHeldByOneOpenWorkspaceOfItsOwner(t *testing.T) {
 }
 
 // THE INDEX REFUSES WHAT THE CHECK COULD MISS: a second open row of one owner's on one
-// conversation, however it is written (migration 107).
+// conversation, however it is written (migration 108).
 func TestTheLedgerRefusesTwoOpenWorkspacesOnOneConversation(t *testing.T) {
 	ctx := t.Context()
 

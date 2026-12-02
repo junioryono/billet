@@ -36,6 +36,7 @@
    deploying/aws-codebuild
    deploying/hybrid-owned-hardware
    deploying/postgres-and-active-passive
+   deploying/efs-homes
    deploying/reaching-hosts
    deploying/many-deployments
    deploying/converging-from-ci

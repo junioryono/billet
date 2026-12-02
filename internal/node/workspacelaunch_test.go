@@ -89,13 +89,36 @@ func (h *launchingHost) ResumeWorkspace(context.Context, provider.Spec, provider
 	return nil, errUnused
 }
 
-func (h *launchingHost) TakeView(context.Context, string, string) (string, error) {
+// forkingHost is a launchingHost that takes views and forks, and does not suspend; calls
+// records which of its forking methods ran, in order.
+type forkingHost struct {
+	*launchingHost
+
+	calls *[]string
+}
+
+func (h forkingHost) record(method string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	*h.calls = append(*h.calls, method)
+}
+
+func (h forkingHost) TakeView(context.Context, string, string) (string, error) {
+	h.record("TakeView")
+
 	return "", errUnused
 }
 
-func (h *launchingHost) ReleaseView(context.Context, provider.CheckoutView) error { return errUnused }
+func (h forkingHost) ReleaseView(context.Context, provider.CheckoutView) error {
+	h.record("ReleaseView")
 
-func (h *launchingHost) ForkCheckout(context.Context, string, provider.CheckoutView, string) error {
+	return errUnused
+}
+
+func (h forkingHost) ForkCheckout(context.Context, string, provider.CheckoutView, string) error {
+	h.record("ForkCheckout")
+
 	return errUnused
 }
 
@@ -110,6 +133,16 @@ type suspendingHost struct {
 
 	released bool
 	resumed  int
+}
+
+func (h *suspendingHost) TakeView(context.Context, string, string) (string, error) {
+	return "", errUnused
+}
+
+func (h *suspendingHost) ReleaseView(context.Context, provider.CheckoutView) error { return errUnused }
+
+func (h *suspendingHost) ForkCheckout(context.Context, string, provider.CheckoutView, string) error {
+	return errUnused
 }
 
 func (h *suspendingHost) RestoredReleased(context.Context, string) (bool, error) {
@@ -544,15 +577,16 @@ func TestADeliverRenewsTheTokenThroughTheBackend(t *testing.T) {
 	}
 }
 
-// A BACKEND THAT DOES NOT SUSPEND IS ASKED NO SUSPEND, RESUME, VIEW OR FORK (#1070): each
-// is refused, a resume and a fork as not attempted, and a fork restores nothing.
+// A BACKEND THAT NEITHER SUSPENDS NOR FORKS IS ASKED NO SUSPEND, RESUME, VIEW OR FORK
+// (#1070, #1150): each is refused, a resume and a fork as not attempted, and a fork
+// restores nothing.
 func TestABackendThatDoesNotSuspendIsAskedNothingOfIt(t *testing.T) {
 	t.Parallel()
 
 	r, host := launchingRunner(t, nil)
 
-	if _, suspends := any(host).(provider.WorkspaceSuspender); suspends {
-		t.Fatal("the test's host suspends; it must not")
+	if _, forks := any(host).(provider.WorkspaceForker); forks {
+		t.Fatal("the test's host forks; it must not")
 	}
 
 	cmd := aLaunch()
@@ -819,5 +853,55 @@ func TestAWorkspaceIsStartedOnlyOnTheStoreItNames(t *testing.T) {
 			t.Errorf("%s: started %d, nothing started %t, not attempted %t, stopped %t, %v; want none, gone with "+
 				"its checkout kept", name, len(host.specs()), out.NothingStarted, out.NotAttempted, out.Stopped, err)
 		}
+	}
+}
+
+// A BACKEND THAT FORKS AND DOES NOT SUSPEND IS ASKED VIEWS AND FORKS, AND NO SUSPEND OR
+// RESUME (#1150): the two are capabilities apart, each asked of the interface that says it.
+func TestABackendThatForksIsAskedForksAndNoSuspend(t *testing.T) {
+	t.Parallel()
+
+	host := forkingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker}},
+		calls: &[]string{}}
+	if _, suspends := any(host).(provider.WorkspaceSuspender); suspends {
+		t.Fatal("the test's forking host suspends; it must not")
+	}
+
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+	cmd := aLaunch()
+	cmd.Generation, cmd.View, cmd.ViewSnap, cmd.Branch = strings.Repeat("d", workspace.IDLength),
+		strings.Repeat("e", workspace.IDLength), "snap", "billet/fork"
+	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume} {
+		if res := r.WorkspaceCommand(t.Context(), kind, cmd, false); res.OK || !strings.Contains(res.Error, "cannot") {
+			t.Errorf("%s on a backend that forks and does not suspend = %+v (%s), want it refused", kind,
+				res.Workspace, res.Error)
+		}
+	}
+
+	// ASKED OF THE BACKEND, which answers the stand-in's own error: never refused for want
+	// of the capability. A fork restores its VMM, then asks the backend's copy.
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView,
+		nodeapi.CommandWorkspaceFork} {
+		if res := r.WorkspaceCommand(t.Context(), kind, cmd, false); strings.Contains(res.Error, "cannot") ||
+			!strings.Contains(res.Error, errUnused.Error()) {
+			t.Errorf("%s on a backend that forks = %+v (%s), want it asked of the backend", kind, res.Workspace,
+				res.Error)
+		}
+	}
+
+	if specs := host.specs(); len(specs) != 1 {
+		t.Errorf("a fork on a backend that forks restored %d VMMs, want one before its copy", len(specs))
+	}
+
+	host.mu.Lock()
+	calls := slices.Clone(*host.calls)
+	host.mu.Unlock()
+
+	if want := []string{"TakeView", "ReleaseView", "ForkCheckout"}; !slices.Equal(calls, want) {
+		t.Errorf("the backend was asked %v, want %v", calls, want)
 	}
 }

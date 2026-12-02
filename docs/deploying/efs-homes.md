@@ -1,0 +1,80 @@
+# EFS homes
+
+A workspace's agent keeps its configuration and its conversations in its owner's **credential home**, which outlives every workspace the owner opens ([ADR-017](../reference/decisions/adr-017-workspaces.md)). A deployment keeps every owner's home on one backend, `server.workspaces.homes`: each workspace node's CephFS (`cephfs`), or one EFS file system the control plane provisions (`efs`). This page sets up `efs`.
+
+## What keeps one owner's home from another's
+
+- **One access point per owner**, made by the control plane at the owner's first workspace: it forces a uid and gid the ledger allocates (never shared, never freed) and roots the owner at `/homes/<org id>/<user id>`, created 0700. The control plane reads it back and uses it only once it is exactly that, and proves it again at every start.
+- **A deny-only file-system policy**: no access without TLS, without an access point, as root, other than through a mount target, or through EFS's own endpoints. A file system with no policy admits any client that reaches a mount target, so the control plane and `billet check` refuse one.
+- **A credential per workspace, for one access point and an hour**: the control plane assumes the homes client role under a session policy naming that owner's access point alone, and renews it every half hour. The node holds it in memory; the guest never sees it.
+- **The node's tunnel**: the guest mounts its home with its kernel's NFS 4.1 client at its own gateway, where the node carries it over TLS to a mount target under that credential. The tunnel's measurement against a real mount target, an owner's home mounting 0700 under their uid and their credential on another owner's access point, a mount naming no access point and a mount without TLS each refused, is recorded with the node's half ([#1178](https://github.com/billet-dev/billet/issues/1178)).
+
+## Setting it up
+
+Each step reads what the one before wrote. Run them in order.
+
+1. **Turn the homes on in the Terraform root.** In a root over billet's module, set `enable_homes = true` and re-export the module's `homes_file_system_id`, `homes_region`, `homes_client_role_arn` and `homes_mount_target_ips` as outputs of your own root, since `terraform output -json` prints a root's outputs alone; with `billet init hybrid`, generate with `--homes efs`, which sets it, re-exports them, and declares `homes_client_cidrs` as a variable of the generated root, so a connector's range set in `terraform/homes.auto.tfvars`, which every plan and apply there reads, survives the next render. If workspace nodes outside AWS reach the VPC through a WARP or cloudflared connector whose traffic arrives from its own range rather than the VPC's, name that range in `homes_client_cidrs` (over WARP it arrives from inside the VPC, measured 2026-12-02, and needs nothing).
+
+2. **Apply it, and save its outputs.**
+
+   ```bash
+   terraform -chdir=terraform apply
+   terraform -chdir=terraform output -json > outputs.json
+   ```
+
+   The module makes an encrypted file system with billet's deny-only policy, a mount target in the deployment's subnet admitting NFS from the VPC and `homes_client_cidrs` alone, the homes client role trusting the controller's role alone, the controller's grant to make access points and mint, and a daily backup kept 35 days. It makes no access point: those are the control plane's, one per owner. The controller's grant and the client role's trust land on the role the co-located controller runs with, the fleet's node role, and any host carrying that role could mint any owner's home credential: attach the fleet's instance profile to the controller alone. Every policy but AWS Backup's role's is billet's generator's (`billet init iam` prints the controller's grant, and `billet init iam --homes-client` the client role's); AWS Backup's is the EFS part of AWS's own, scoped to this file system and vault, and whether AWS Backup's reads satisfy the deny-only policy's TLS denial is not yet measured.
+
+3. **Print the homes block from the outputs.**
+
+   ```bash
+   billet init homes --backend efs --terraform-output outputs.json
+   ```
+
+   It prints the `homes:` block with the file system, region and client role the apply wrote, checked as `billet.yaml` is, so no id is copied by hand. It refuses outputs from an apply with the homes off.
+
+4. **Put it in the control plane's `billet.yaml`**, under `server.workspaces`, beside that block's `golden_images` and `network`:
+
+   ```yaml
+   server:
+     workspaces:
+       golden_images: [...]
+       network: {...}
+       homes:
+         backend: efs
+         efs:
+           region: us-west-2
+           file_system_id: fs-0123456789abcdef0
+           client_role_arn: arn:aws:iam::123456789012:role/acme-ci-homes-client
+   ```
+
+   Owners' uids come from `1000000000` to `1999999999` unless `uid_range` says otherwise; billet refuses a range overlapping the guest image's own accounts and subordinate ids.
+
+5. **Let workspace nodes reach the mount targets.** A node in the VPC does already. A node outside AWS reaches them through the collection's `warp_connector` or `cloudflared_connector` role ([Reaching hosts](reaching-hosts.md)); the `homes_mount_target_ips` output lists the addresses it must reach on TCP 2049.
+
+6. **Converge the control plane** with the new configuration, as you converge any change to it, so the controller reads `server.workspaces.homes`.
+
+7. **Run `billet check` on the control plane, and read the homes lines.** It proves the file system as every start will: encrypted, its policy billet's, every access point on it a forced-uid home of this deployment, an available mount target, and a credential minted from the client role. Passing, it says:
+
+   ```text
+   homes    efs fs-0123456789abcdef0 in us-west-2, owners' uids from 1000000000 to 1999999999
+            policy denies 5 ways in and allows nothing
+            mount targets 10.0.1.25
+            0 access points of EFS's 10000 a file system
+            mints from arn:aws:iam::123456789012:role/acme-ci-homes-client, one access point a credential
+   ```
+
+   Anything else is a refusal naming what is wrong, and every workspace start waits until it is right rather than starting without a home.
+
+A workspace is then placed only on a node that says, at registration, that it attaches EFS homes, and a start is never sent without its owner's home. The node's half, its tunnel and the guest's mount, is [#1178](https://github.com/billet-dev/billet/issues/1178); until a node running it registers, no node attaches EFS homes, and workspace starts wait.
+
+## Removing it
+
+An owner's home outlives the stack: the file system and its policy carry `prevent_destroy`, so Terraform refuses to turn `enable_homes` off while it manages them, and the backup vault cannot be deleted while it holds recovery points. To stop using the homes, in this order, naming the control plane's own configuration (`--config /etc/billet/billet.yaml` on a packaged controller) on every billet command, so each acts on that controller's ledger:
+
+1. **Seal admission** with `billet drain --config /etc/billet/billet.yaml` (without `--wait`), so no workspace is created or resumed while the homes are taken away; a suspend still runs. Note whether it says it sealed admission or found it already sealed: only a seal this procedure made is this procedure's to lift.
+2. **Let what was admitted before the seal settle**: a workspace still creating or resuming may already be running with its home mounted, and is suspended only once it is running. Wait until `billet workspaces show` reports none creating or resuming.
+3. **Suspend every running workspace**, while the control plane still renews their homes' credentials, and confirm each one suspended (`billet workspaces suspend`, then `billet workspaces show`): a control plane with no EFS homes renews none, and a running workspace would lose its home within the hour.
+4. **Move `server.workspaces.homes` off `efs`** and converge the control plane; if the fleet's node policy is an `iam_policy_json` override pasted from `billet init iam`, generate it again from the changed configuration, so it carries no homes grant (with the homes on, generate it with `--without-homes`, since the homes module attaches that grant itself).
+5. **Take what the homes keep out of Terraform's state**: the file system, its policy, the vault, and the backup role and its policy, which AWS Backup uses to manage the recovery points the vault keeps (`terraform state rm` on each, under `module.billet.module.homes[0]`). The apply that turns `enable_homes` off then removes the mount targets, the security group, the client role and the control plane's grant, and leaves those in place; read its plan first.
+6. **Reopen admission** with `billet resume --config /etc/billet/billet.yaml`, only if step 1 sealed it: a seal that was there before is its owner's.
+7. **Remove the file system, its policy, the vault and the backup role yourself** when their homes and recovery points are no longer wanted.

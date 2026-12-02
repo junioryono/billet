@@ -1250,6 +1250,15 @@ func imagesAcceptYAML() string {
 #
 #   accept: [android-sdk, codeql, firefox, google-chrome, microsoft-edge]
 #
+# The coding agents a workspace may start are installed the same way, from their
+# vendors' published releases, only when named:
+#
+#   claude-code     Claude Code, which a workspace starts in its checkout; its use
+#                   is subject to Anthropic's terms
+#                   (https://code.claude.com/docs/en/legal-and-compliance)
+#   codex           OpenAI's Codex CLI, beside it
+#                   (https://github.com/openai/codex/blob/main/LICENSE)
+#
 # Anything not named is missing from every generation this deployment completes
 # from billet's published image, and a job that uses it fails or fetches it
 # itself. ` + "`billet check`" + ` says what

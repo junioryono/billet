@@ -265,7 +265,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 
 		// ONE OPEN WORKSPACE OF AN OWNER HOLDS A CONVERSATION, decided in the transaction
 		// that records the new one, so two creates cannot both take it; the index
-		// migration 107 made refuses whatever this check could miss.
+		// migration 108 made refuses whatever this check could miss.
 		if err := conversationFreeTx(ctx, q, req.OwnerID, req.Conversation); err != nil {
 			return err
 		}
@@ -292,7 +292,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			func(n nodeRow, c workspaceCaps) bool {
 				return c.runs && n.wire >= max(WorkspaceWireVersion, req.MinWire) && n.provider == golden.Provider &&
 					c.store == golden.StoreID && matching[n.name] && (golden.Shared || present[n.name]) &&
-					(req.ForkedFrom == "" || c.suspends)
+					(req.ForkedFrom == "" || c.forks)
 			})
 		if err != nil {
 			return err
@@ -448,7 +448,7 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 
 		// THE VIEW IS TAKEN ON THE SOURCE'S HOST, so only one that takes views is asked:
 		// refused before the fork or its view is recorded (#1070).
-		if err := hostSuspends(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout",
+		if err := hostForks(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout",
 			WorkspaceRecoveryWireVersion); err != nil {
 			return err
 		}

@@ -800,3 +800,126 @@ func TestInitHybridRefusesTerraformOutputWithNoRegion(t *testing.T) {
 		t.Fatalf("a missing region output must be refused by name, got %v", err)
 	}
 }
+
+// --homes efs MAKES THE MODULE'S EFS HOMES AND DECLARES THE OUTPUTS billet init homes
+// READS, the runbook prints that command, and its re-run repeats the flag; any other
+// value is refused before anything is written.
+func TestInitHybridHomesTurnsOnTheEFSHomes(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "acme-ci")
+
+	if _, err := runInitHybrid(t, append(hybridArgs(out, filepath.Join(dir, "none.yaml")), "--homes", "efs")...); err != nil {
+		t.Fatalf("init hybrid: %v", err)
+	}
+
+	tf := readHybrid(t, out, initconfig.HybridTerraformFile)
+	for _, want := range []string{"enable_homes = true", `output "homes_file_system_id"`, `output "homes_region"`,
+		`output "homes_client_role_arn"`, "module.billet.homes_client_role_arn"} {
+		if !strings.Contains(tf, want) {
+			t.Errorf("the root lacks %q", want)
+		}
+	}
+
+	runbook := readHybrid(t, out, HybridRunbookFile)
+	if !strings.Contains(runbook, "billet init homes --backend efs --terraform-output outputs.json") {
+		t.Errorf("the runbook does not print the homes' block from the outputs:\n%s", runbook)
+	}
+
+	// EVERY RE-RUN THE RUNBOOK PRINTS CARRIES --homes efs EXACTLY ONCE, or the next render
+	// loses the homes.
+	reruns := 0
+
+	for line := range strings.SplitSeq(runbook, "\n") {
+		if !strings.HasPrefix(line, "billet init hybrid ") {
+			continue
+		}
+
+		reruns++
+
+		if n := strings.Count(line, " --homes efs"); n != 1 {
+			t.Errorf("a re-run carries --homes efs %d times: %s", n, line)
+		}
+	}
+
+	if reruns == 0 {
+		t.Fatalf("the runbook prints no re-run of billet init hybrid:\n%s", runbook)
+	}
+
+	if !strings.Contains(tf, `output "homes_mount_target_ips"`) {
+		t.Error("the root does not re-export the mount targets a node's tunnel must reach")
+	}
+
+	plain := filepath.Join(dir, "plain")
+	if _, err := runInitHybrid(t, hybridArgs(plain, filepath.Join(dir, "none.yaml"))...); err != nil {
+		t.Fatalf("init hybrid: %v", err)
+	}
+
+	if tf := readHybrid(t, plain, initconfig.HybridTerraformFile); strings.Contains(tf, "enable_homes") ||
+		strings.Contains(tf, "homes_file_system_id") {
+		t.Error("a generation without --homes efs makes homes")
+	}
+
+	bad := filepath.Join(dir, "bad")
+	if _, err := runInitHybrid(t, append(hybridArgs(bad, filepath.Join(dir, "none.yaml")), "--homes", "nfs")...); err == nil ||
+		!strings.Contains(err.Error(), "--homes") {
+		t.Errorf("--homes nfs = %v, want a refusal", err)
+	}
+
+	if _, err := os.Stat(bad); !os.IsNotExist(err) {
+		t.Errorf("a refused --homes wrote %s (%v)", bad, err)
+	}
+}
+
+// A RE-RENDER WITH --homes efs REFUSES OUTPUTS FROM BEFORE THE HOMES WERE ON, before it
+// writes anything, and takes outputs that carry them.
+func TestInitHybridHomesRefusesOutputsWithoutTheHomes(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "acme-ci")
+	cfg := filepath.Join(dir, "none.yaml")
+	outputs := filepath.Join(dir, "outputs.json")
+
+	if err := os.WriteFile(outputs, []byte(hybridOutputsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runInitHybrid(t, append(hybridArgs(out, cfg), "--homes", "efs", "--terraform-output", outputs)...); err == nil ||
+		!strings.Contains(err.Error(), "homes_") {
+		t.Fatalf("outputs with no homes = %v, want a refusal naming the homes' outputs", err)
+	}
+
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Errorf("a refused re-render wrote %s (%v)", out, err)
+	}
+
+	withHomes := strings.Replace(hybridOutputsJSON, `"account_id":`, `"homes_file_system_id": {"value": "fs-0123456789abcdef0"},
+  "homes_region": {"value": "us-west-2"},
+  "homes_client_role_arn": {"value": "arn:aws:iam::123456789012:role/acme-ci-homes-client"},
+  "account_id":`, 1)
+	if err := os.WriteFile(outputs, []byte(withHomes), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// WELL-FORMED, AND ANOTHER ROOT'S: a region or an account other than the one bound.
+	for name, wrong := range map[string]string{
+		"another region":            strings.Replace(withHomes, `"homes_region": {"value": "us-west-2"}`, `"homes_region": {"value": "us-east-1"}`, 1),
+		"another account":           strings.Replace(withHomes, "arn:aws:iam::123456789012:role/", "arn:aws:iam::210987654321:role/", 1),
+		"another deployment's role": strings.Replace(withHomes, "role/acme-ci-homes-client", "role/other-ci-homes-client", 1),
+	} {
+		if err := os.WriteFile(outputs, []byte(wrong), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := runInitHybrid(t, append(hybridArgs(out, cfg), "--homes", "efs", "--terraform-output",
+			outputs)...); err == nil {
+			t.Errorf("%s: homes outputs that contradict the root were taken", name)
+		}
+	}
+
+	if err := os.WriteFile(outputs, []byte(withHomes), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runInitHybrid(t, append(hybridArgs(out, cfg), "--homes", "efs", "--terraform-output", outputs)...); err != nil {
+		t.Fatalf("outputs carrying the homes: %v", err)
+	}
+}

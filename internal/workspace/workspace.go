@@ -292,7 +292,7 @@ type Workspace struct {
 	// RemovalRefusal is why the last guarded removal was refused when it was carried out,
 	// empty when none was, or a removal was recorded since.
 	RemovalRefusal RemovalRefusal
-	// Conversation is the conversation billet asked its agent to start on (migration 107,
+	// Conversation is the conversation billet asked its agent to start on (migration 108,
 	// #1037): a lower-case UUID billet made, begun under that id, or, where
 	// ConversationResumed, one of its owner's earlier workspaces held, resumed. It is what
 	// billet asked, never a proof the agent did it; empty for a workspace from before.

@@ -125,7 +125,7 @@ UPDATE workspaces SET checkout_branch = @checkout_branch
 UPDATE workspaces SET conversation_home = @conversation_home WHERE id = @id AND conversation_home = '';
 
 -- name: ListOpenWorkspacesOfConversation :many
--- One person's open workspaces on a conversation, by the partial index migration 107
+-- One person's open workspaces on a conversation, by the partial index migration 108
 -- made: the ones that may still have an agent on it (#1037).
 SELECT id, name, state FROM workspaces
  WHERE owner_id = @owner_id AND conversation = @conversation AND conversation <> ''
@@ -310,7 +310,8 @@ SELECT id, workspace_id, compute_id, node, store_id, snap, for_workspace, state,
 -- The hosts a workspace or a golden build may be placed on: in contact, taking
 -- work, and saying what they can do with workspaces.
 SELECT name, provider, site, total_vcpu, total_memory, wire_version, architectures,
-       runs_workspaces, builds_goldens, golden_store, suspends_workspaces, runs_browsers
+       runs_workspaces, builds_goldens, golden_store, suspends_workspaces, runs_browsers,
+       forks_workspaces
   FROM nodes
  WHERE live = 1 AND drained = 0
  ORDER BY name;
@@ -320,7 +321,8 @@ SELECT name, provider, site, total_vcpu, total_memory, wire_version, architectur
 -- own transaction, so a re-registration that says less is held to it at once.
 UPDATE nodes
    SET runs_workspaces = @runs_workspaces, builds_goldens = @builds_goldens,
-       golden_store = @golden_store, suspends_workspaces = @suspends_workspaces
+       golden_store = @golden_store, suspends_workspaces = @suspends_workspaces,
+       forks_workspaces = @forks_workspaces
  WHERE name = @name;
 
 -- name: UpsertNodeFingerprint :exec

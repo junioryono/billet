@@ -107,8 +107,9 @@ func run(args []string, out *os.File) error {
 	// SAID BEFORE THE STATUS, because a non-zero exit with no sentence is a gate
 	// somebody disables rather than satisfies.
 	fmt.Fprintf(out, "\n%d change(s) above stop compute or lose data.\n", len(blocking))
-	fmt.Fprintf(out, "Drain the deployment first — `billet drain --wait` seals admission and\n")
-	fmt.Fprintf(out, "waits for what is running, with no time limit — then re-run with\n")
+	fmt.Fprintf(out, "Carry out each one's remedy above first — for a host's compute, `billet drain\n")
+	fmt.Fprintf(out, "--wait` seals admission and waits for what is running, with no time limit;\n")
+	fmt.Fprintf(out, "for owners' homes, every running workspace suspended — then re-run with\n")
 	fmt.Fprintf(out, "-acknowledge. A Terraform timeout is not permission to terminate a job.\n")
 
 	return &blockedError{n: len(blocking)}

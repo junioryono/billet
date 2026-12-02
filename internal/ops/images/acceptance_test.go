@@ -224,7 +224,7 @@ func TestWhatCannotBeToldRefusesRatherThanInstallLess(t *testing.T) {
 // record naming a component this build cannot install, one that does not parse,
 // and one with no identity to compare it with all still refuse.
 func TestANodeThatAcceptsEverythingNeedsNoRecord(t *testing.T) {
-	every := "images:\n  accept: [android-sdk, codeql, firefox, google-chrome, microsoft-edge]\n"
+	every := "images:\n  accept: [" + everyComponent() + "]\n"
 
 	for name, stage := range map[string]func(t *testing.T, nodeDir string){
 		"no record": func(t *testing.T, _ string) { t.Helper() },
@@ -453,7 +453,7 @@ func TestAFirstPullBeforeRegistrationInstallsTheKernelThoughArchitecturesCannotB
 // node had taken this pull to the architecture error before anything was installed.
 func TestAFirstPullThatAcceptsEverythingStillInstallsTheKernelThoughArchitecturesCannotBeTold(t *testing.T) {
 	store := &fakeCompletionStore{verified: ceph.Generation{Name: "g20260901000000"}, found: true}
-	run := newCompletionPull(t, "android-sdk, codeql, firefox, google-chrome, microsoft-edge",
+	run := newCompletionPull(t, everyComponent(),
 		completionReportFor("installed=google-chrome 155.0.8059.84"), store)
 	run.fixture.publisher.learnErr = errors.New("rbd: the cluster could not be reached")
 
@@ -628,4 +628,15 @@ func TestAFirstPullThatAcceptsLessInstallsTheKernelAndAnswers(t *testing.T) {
 		t.Fatalf("a completion ran %d times, want none: nothing is completed before the deployment is known",
 			len(run.backend.launched))
 	}
+}
+
+// everyComponent is every image component billet knows, as images.accept lists them, read
+// from the closed set so a component added to it is in "everything" here too.
+func everyComponent() string {
+	names := make([]string, 0, len(config.ImageComponents()))
+	for _, c := range config.ImageComponents() {
+		names = append(names, string(c))
+	}
+
+	return strings.Join(names, ", ")
 }

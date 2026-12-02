@@ -187,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 71
+	Version = 72
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -953,6 +953,19 @@ const (
 	// one, and its workspace says its host predates the clone. MinVersion does not move,
 	// and a workspace is placed as before.
 	VersionWorkspaceClone = 71
+
+	// VersionWorkspaceForks is the version from which a registration says, apart from
+	// whether it suspends a workspace, whether its backend takes a view of a workspace's
+	// checkout and forks one (WorkspaceCapability.Forks, provider.WorkspaceForker, #1150),
+	// so a backend that forks and does not yet suspend is placed views and forks.
+	//
+	// REFUSED BY AN OLDER PLANE AT REGISTRATION: its strict decoder refuses a registration
+	// naming Forks, so a fleet upgrades its server first; a node that suspends never names it.
+	// The plane reads Forks only at this version; below it, a node that says it suspends is
+	// taken to fork, as
+	// VersionWorkspaceSuspends always meant. The view, release and fork commands keep
+	// VersionWorkspaceSuspends as their floor. MinVersion does not move.
+	VersionWorkspaceForks = 72
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

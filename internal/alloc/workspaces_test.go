@@ -1859,3 +1859,85 @@ func TestAHostThatMovedStoresHasLeftTheOldOne(t *testing.T) {
 		t.Errorf("FinishDestroy with its host moved to another store: %v", err)
 	}
 }
+
+// A HOST THAT FORKS AND DOES NOT SUSPEND IS PLACED VIEWS AND FORKS, AND NO SUSPEND (#1150):
+// forking is its own capability, so a backend that forks before it suspends (Firecracker)
+// is given what it can do and refused what it cannot.
+func TestAHostThatForksAndDoesNotSuspendIsGivenForksOnly(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	source, _ := runningWorkspace(t, a, g, "source")
+
+	reg := testRegistration(wsHost, config.ProviderFirecracker)
+	reg.VCPU, reg.Memory = 8, 16*config.GiB
+	reg.WireMax, reg.WireVersion = ForksWireVersion, ForksWireVersion
+	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+	reg.ForksWorkspaces = true
+
+	next, err := a.RegisterNode(ctx, reg)
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	if err := a.RecordNodeFingerprint(ctx, wsHost, next, wsImage, wsFingerprint); err != nil {
+		t.Fatalf("RecordNodeFingerprint: %v", err)
+	}
+
+	if _, c, view, err := a.ForkWorkspace(ctx, source.ID, "forked", "", "test", 0, octocatOnTest); err != nil ||
+		c.Node != wsHost || view.Node != wsHost {
+		t.Fatalf("a fork on a host that forks = %v, its compute on %q and its view on %q", err, c.Node, view.Node)
+	}
+
+	if err := a.RequestWorkspace(ctx, source.ID, workspace.RequestSuspend, "octocat"); !errors.Is(err,
+		ErrWorkspaceRefused) {
+		t.Errorf("a suspend request on a host that forks and does not suspend = %v, want ErrWorkspaceRefused", err)
+	}
+}
+
+// A HOST IS RECORDED AS FORKING ONLY WHERE THE WIRE COULD SAY IT, and whenever it suspends:
+// a backend that suspends forks too.
+func TestAHostForksOnlyWhereTheWireCouldSayIt(t *testing.T) {
+	ctx := t.Context()
+
+	a, _ := newWorkspaceAllocator(t)
+
+	for name, c := range map[string]struct {
+		runs, forks, suspends bool
+		wire                  int
+		want                  bool
+	}{
+		"forking":                            {true, true, false, ForksWireVersion, true},
+		"forking below the forking wire":     {true, true, false, ForksWireVersion - 1, false},
+		"suspending":                         {true, false, true, SuspendsWireVersion, true},
+		"suspending below the suspends wire": {true, false, true, SuspendsWireVersion - 1, false},
+		"neither":                            {true, false, false, ForksWireVersion, false},
+		"running no workspace":               {false, true, false, ForksWireVersion, false},
+	} {
+		reg := testRegistration(wsHost, config.ProviderFirecracker)
+		reg.VCPU, reg.Memory = 8, 16*config.GiB
+		reg.WireMax, reg.WireVersion = c.wire, c.wire
+		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = c.runs, true, wsStore
+		reg.ForksWorkspaces, reg.SuspendsWorkspaces = c.forks, c.suspends
+
+		if _, err := a.RegisterNode(ctx, reg); err != nil {
+			t.Fatalf("%s: RegisterNode: %v", name, err)
+		}
+
+		var caps map[string]workspaceCaps
+
+		if err := a.db.View(ctx, func(tx querier) error {
+			var err error
+			caps, err = readWorkspaceCaps(ctx, tx)
+
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := caps[wsHost].forks; got != c.want {
+			t.Errorf("%s: recorded forking %t, want %t", name, got, c.want)
+		}
+	}
+}
