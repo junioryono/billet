@@ -81,6 +81,9 @@ type scriptedWire struct {
 	others  []string
 	wires   map[string]int
 	offline map[string]bool
+	// wireReads, when set, are what successive reads of ctlNode's target answer, one each,
+	// before wires is asked: a process that changes between two reads of one pass.
+	wireReads []int
 
 	mu    sync.Mutex
 	asked []nodeapi.Command
@@ -107,6 +110,10 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 	wire, said := w.wires[name]
 	if !said {
 		wire = nodeapi.Version
+	}
+
+	if name == ctlNode && len(w.wireReads) > 0 {
+		wire, w.wireReads = w.wireReads[0], w.wireReads[1:]
 	}
 
 	return nodeplane.WorkspaceTarget{Node: name, Incarnation: w.incarnation, LedgerEpoch: w.epoch,

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -35,12 +36,50 @@ type fakeWorkspaces struct {
 	checkout    api.Checkout
 	checkoutErr error
 	checkouts   int
+	// branches are the checkout branches recorded, by workspace, in order.
+	branches []string
+	// events are the removals and branches recorded, in one order; hang makes every
+	// checkout read wait for its context to end.
+	events []string
+	hang   bool
+	// recordDeadlines is whether each branch record was given a deadline of its own that
+	// had not passed.
+	recordDeadlines []bool
 }
 
-func (f *fakeWorkspaces) Checkout(context.Context, workspace.Workspace) (api.Checkout, error) {
+func (f *fakeWorkspaces) SetCheckoutBranch(ctx context.Context, id, branch string) error {
+	// A STORE THAT HEEDS ITS CONTEXT, as the ledger does: a record asked on an ended one is
+	// no record.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	deadline, bounded := ctx.Deadline()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.recordDeadlines = append(f.recordDeadlines, bounded && time.Until(deadline) > time.Second)
+	f.branches = append(f.branches, id+" "+branch)
+	f.events = append(f.events, "branch "+id)
+
+	return nil
+}
+
+func (f *fakeWorkspaces) Checkout(ctx context.Context, ws workspace.Workspace) (api.Checkout, error) {
+	f.mu.Lock()
 	f.checkouts++
+	f.events = append(f.events, "checkout "+ws.ID)
+	hang := f.hang
+	f.mu.Unlock()
+
+	if hang {
+		<-ctx.Done()
+
+		return api.Checkout{}, ctx.Err()
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
 	return f.checkout, f.checkoutErr
 }
@@ -76,7 +115,7 @@ func (f *fakeWorkspaces) Get(_ context.Context, id string) (workspace.Workspace,
 	return ws, nil
 }
 
-func (f *fakeWorkspaces) Create(_ context.Context, o api.WorkspaceOwner, repo, name, golden, ref string,
+func (f *fakeWorkspaces) Create(_ context.Context, o api.WorkspaceOwner, repo, name, golden, ref, resume string,
 ) (workspace.Workspace, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -86,6 +125,9 @@ func (f *fakeWorkspaces) Create(_ context.Context, o api.WorkspaceOwner, repo, n
 	created := o.Login + " " + repo + " " + name + " " + golden
 	if ref != "" {
 		created += " ref=" + ref
+	}
+	if resume != "" {
+		created += " resume=" + resume
 	}
 	f.created = append(f.created, created)
 	ws := workspace.Workspace{ID: wsID(9), OwnerID: o.ID, Owner: o.Login, Repository: repo, Name: name, Ref: ref,
@@ -135,6 +177,7 @@ func (f *fakeWorkspaces) Request(_ context.Context, id string, req workspace.Req
 func (f *fakeWorkspaces) Remove(ctx context.Context, id, by string, guarded bool) error {
 	f.mu.Lock()
 	f.guards = append(f.guards, guarded)
+	f.events = append(f.events, "remove "+id)
 	f.mu.Unlock()
 
 	if err := f.Request(ctx, id, workspace.RequestDestroy, by); err != nil {
@@ -336,13 +379,27 @@ func TestRequestsAreRecordedForThePerson(t *testing.T) {
 		t.Errorf("a create shows where it runs: %s", body)
 	}
 
+	// A RESUMED CONVERSATION MAY NAME NO REPOSITORY, its own workspace's being the one
+	// (#1037); the backend is asked with the conversation.
+	const conversation = "0f8a3a3e-5c1d-4b7e-9a51-2e6b0c4d9f10"
+
+	code, body = send(t, a, me, http.MethodPost, "/api/v1/workspaces", "/api/v1/workspaces",
+		`{"name":"resumed","resume":"`+conversation+`"}`)
+	if code != http.StatusAccepted || len(ws.created) != 2 ||
+		ws.created[1] != "octocat  resumed  resume="+conversation {
+		t.Fatalf("a resume naming no repository: %d %s, backend asked %v", code, body, ws.created)
+	}
+
 	for _, bad := range []string{`{"repository":"acme/api","name":"Not A Label"}`, `{"repository":"api","name":"x"}`,
-		`{"repository":"acme/api","name":"x","golden":"nope"}`, `{"repository":"acme/api","name":"x","extra":1}`} {
+		`{"repository":"acme/api","name":"x","golden":"nope"}`, `{"repository":"acme/api","name":"x","extra":1}`,
+		`{"name":"x"}`, `{"name":"x","resume":"` + strings.ToUpper(conversation) + `"}`,
+		`{"repository":"acme/api","name":"x","resume":""}`,
+		`{"repository":"api","name":"x","resume":"` + conversation + `"}`} {
 		if code, _ := send(t, a, me, http.MethodPost, "/api/v1/workspaces", "/api/v1/workspaces", bad); code != http.StatusBadRequest {
 			t.Errorf("%s: %d", bad, code)
 		}
 	}
-	if len(ws.created) != 1 {
+	if len(ws.created) != 2 {
 		t.Errorf("refused creates reached the backend: %v", ws.created)
 	}
 
@@ -458,10 +515,128 @@ func TestARemovalWaitsOnTheCheckoutUnlessDiscarded(t *testing.T) {
 			if wantRequests := tc.status == http.StatusAccepted; (len(ws.requests) == 1) != wantRequests {
 				t.Errorf("requests recorded: %v", ws.requests)
 			}
-			if tc.discard && ws.checkouts != 0 {
-				t.Errorf("a discarding removal read the checkout %d times", ws.checkouts)
+			// A DISCARD READS ONLY THE BRANCH, once and best effort (#1037): its failure is
+			// recorded as none claimed, and the removal is recorded whatever it said.
+			if tc.discard && (ws.checkouts > 1 || !slices.Equal(ws.branches, []string{wsID(1) + " "})) {
+				t.Errorf("a discarding removal read the checkout %d times and recorded branches %q",
+					ws.checkouts, ws.branches)
 			}
 		})
+	}
+}
+
+// A DISCARD RECORDS THE BRANCH ITS GUEST CLAIMS, AND NOTHING ELSE DECIDES IT (#1037): the
+// branch read is recorded; a workspace not running is asked nothing and claims none; and a
+// read that fails is none, but for a discard lifting a guarded removal, whose own read
+// moments before recorded what the guest said then.
+func TestADiscardRecordsTheBranchItsGuestClaims(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		state    workspace.State
+		guarded  bool
+		checkout api.Checkout
+		err      error
+		reads    int
+		branches []string
+	}{
+		"read": {state: workspace.StateRunning, checkout: api.Checkout{Branch: "feat"}, reads: 1,
+			branches: []string{wsID(1) + " feat"}},
+		"not running": {state: workspace.StateSuspended, checkout: api.Checkout{Branch: "feat"},
+			branches: []string{wsID(1) + " "}},
+		"unread": {state: workspace.StateRunning, err: errors.New("the guest did not answer"), reads: 1,
+			branches: []string{wsID(1) + " "}},
+		"unread, lifting a guard": {state: workspace.StateRunning, guarded: true,
+			err: errors.New("the guest did not answer"), reads: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ws := backend()
+			row := ws.rows[wsID(1)]
+			row.State = tc.state
+			if tc.guarded {
+				row.Request, row.RequestGuarded = workspace.RequestDestroy, true
+			}
+			ws.rows[wsID(1)] = row
+			ws.checkout, ws.checkoutErr = tc.checkout, tc.err
+
+			code, body := send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
+				"/api/v1/workspaces/"+wsID(1)+"?discard=true", "")
+			if code != http.StatusAccepted {
+				t.Fatalf("the discard answered %d: %s", code, body)
+			}
+
+			if ws.checkouts != tc.reads || !slices.Equal(ws.branches, tc.branches) {
+				t.Fatalf("the discard read the checkout %d times and recorded %q; want %d and %q", ws.checkouts,
+					ws.branches, tc.reads, tc.branches)
+			}
+
+			// THE REMOVAL IS RECORDED BEFORE ITS BRANCH IS ASKED, and the branch after.
+			want := []string{"remove " + wsID(1)}
+			if tc.reads > 0 {
+				want = append(want, "checkout "+wsID(1))
+			}
+			if len(tc.branches) > 0 {
+				want = append(want, "branch "+wsID(1))
+			}
+
+			if !slices.Equal(ws.events, want) {
+				t.Fatalf("the discard did %q; want %q", ws.events, want)
+			}
+		})
+	}
+}
+
+// A GUARDED REMOVAL RECORDS ITS GUEST'S BRANCH ONLY ONCE THE REMOVAL IS RECORDED (#1037):
+// the branch is an observation, and never what the removal's deadline is spent on.
+func TestAGuardedRemovalRecordsItsBranchAfterItself(t *testing.T) {
+	t.Parallel()
+
+	ws := backend()
+	ws.checkout = api.Checkout{Branch: "feat"}
+
+	code, body := send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
+		"/api/v1/workspaces/"+wsID(1), "")
+	if code != http.StatusAccepted {
+		t.Fatalf("the removal answered %d: %s", code, body)
+	}
+
+	want := []string{"checkout " + wsID(1), "remove " + wsID(1), "branch " + wsID(1)}
+	if !slices.Equal(ws.events, want) || !slices.Equal(ws.branches, []string{wsID(1) + " feat"}) {
+		t.Fatalf("the guarded removal did %q and recorded %q; want %q and feat", ws.events, ws.branches, want)
+	}
+}
+
+// A GUEST THAT NEVER ANSWERS COSTS A DISCARD AT MOST ITS BOUND (#1037): the removal is
+// recorded, and no branch is claimed.
+func TestADiscardWaitsOnItsBranchNoLongerThanItsBound(t *testing.T) {
+	t.Parallel()
+
+	ws := backend()
+	ws.hang = true
+
+	start := time.Now()
+
+	code, body := send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
+		"/api/v1/workspaces/"+wsID(1)+"?discard=true", "")
+	if code != http.StatusAccepted {
+		t.Fatalf("the discard answered %d: %s", code, body)
+	}
+
+	// ITS BOUND, AND ITS RECORD'S, AND LITTLE MORE: the read is never waited on past it.
+	if took := time.Since(start); took > 3500*time.Millisecond {
+		t.Fatalf("a discard whose guest never answered took %s, past its bound", took)
+	}
+
+	if !slices.Equal(ws.branches, []string{wsID(1) + " "}) || len(ws.requests) != 1 {
+		t.Fatalf("the discard recorded branches %q and requests %q; want no branch claimed and its removal",
+			ws.branches, ws.requests)
+	}
+
+	// THE RECORD HAS A BOUND OF ITS OWN, fresh after the read spent its whole.
+	if !slices.Equal(ws.recordDeadlines, []bool{true}) {
+		t.Fatalf("the branch record's deadlines were %v; want one of its own, not yet near", ws.recordDeadlines)
 	}
 }
 

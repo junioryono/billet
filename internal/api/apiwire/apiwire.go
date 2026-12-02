@@ -74,6 +74,21 @@ type WorkspaceResponse struct {
 	Ref          string `json:"ref"`
 	Clone        string `json:"clone"`
 	CloneRefusal string `json:"clone_refusal"`
+	// Conversation is the conversation billet asked its agent to start on, a UUID, and
+	// ConversationResumed whether that was a resume of one an earlier workspace held
+	// (#1037): what billet asked, not a proof the agent did it, since the conversation is
+	// in its owner's home, which billet never reads. Empty for a workspace from before.
+	Conversation        string `json:"conversation"`
+	ConversationResumed bool   `json:"conversation_resumed"`
+	// ConversationInHome says a launch or fork of it carried its owner's home beside its
+	// conversation, so its agent kept the conversation there and a create may resume it
+	// once it is removed; false, that was never proved, and a conversation on its own
+	// disk ends with it.
+	ConversationInHome bool `json:"conversation_in_home"`
+	// CheckoutBranch is the branch its guest said its checkout was on when its removal
+	// read it: THE GUEST'S CLAIM, and what `resume` of its conversation is cloned at unless
+	// the create names a ref. Empty for none claimed.
+	CheckoutBranch string `json:"checkout_branch"`
 	// IdleWarnedAt is when its owner was warned it had been idle; a suspension is
 	// recommended, and nothing is stopped.
 	IdleWarnedAt string `json:"idle_warned_at"`
@@ -90,8 +105,9 @@ type WorkspaceList struct {
 // CreateWorkspaceRequest asks for a workspace.
 type CreateWorkspaceRequest struct {
 	// Repository is owner/name, a repository the deployment serves and its owner's
-	// workspaces App reaches.
-	Repository string `json:"repository"`
+	// workspaces App reaches; required but with Resume, where empty is the conversation's
+	// own workspace's repository.
+	Repository string `json:"repository,omitempty"`
 	// Name is a lowercase DNS label, unique among the owner's open workspaces.
 	Name string `json:"name"`
 	// Golden is the golden to restore from; empty is the newest published golden of
@@ -101,6 +117,12 @@ type CreateWorkspaceRequest struct {
 	// the repository's default branch. A branch is checked out as a local branch
 	// tracking origin's, and a tag or a commit leaves HEAD detached.
 	Ref string `json:"ref,omitempty"`
+	// Resume is a conversation of the asker's, by its id, that the new workspace's agent
+	// resumes rather than beginning a new one (#1037); none of their open workspaces may
+	// still hold it. An empty repository is the one its workspace was of, and an empty
+	// ref the branch that workspace's guest last said its checkout was on.
+	// Given empty, it is refused: an unset variable is never a new conversation.
+	Resume *string `json:"resume,omitempty"`
 }
 
 // ForkWorkspaceRequest asks for a fork of a running workspace.

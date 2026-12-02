@@ -100,8 +100,10 @@ type fakeEdge struct {
 	readState, readStorage string
 	readStates             []string
 	readRequest            string
-	// readRemovalRefusal is what a read answers the last removal's refusal with.
+	// readRemovalRefusal is what a read answers the last removal's refusal with, and
+	// readRecovery why a start was ended.
 	readRemovalRefusal string
+	readRecovery       string
 	// removalGuarded is whether a removal's answer says it is carried out only on a saved
 	// checkout.
 	removalGuarded bool
@@ -228,7 +230,7 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		e.mu.Lock()
 		id, poll, pad := e.answerID, e.pollID, e.padRead
 		readState, readStorage, readRequest := e.readState, e.readStorage, e.readRequest
-		removalRefusal := e.readRemovalRefusal
+		removalRefusal, recovery := e.readRemovalRefusal, e.readRecovery
 		if len(e.readStates) > 0 {
 			readState = e.readStates[0]
 			if len(e.readStates) > 1 {
@@ -257,7 +259,7 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			state = readState
 		}
 		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: state,
-			Storage: readStorage, Request: readRequest, RemovalRefusal: removalRefusal})
+			Storage: readStorage, Request: readRequest, RemovalRefusal: removalRefusal, Recovery: recovery})
 	})
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {
@@ -2450,6 +2452,70 @@ func TestANewWorkspaceAnsweredWithNoneIsNotRecorded(t *testing.T) {
 	}
 }
 
+// A RESUME IS ASKED AS IT WAS NAMED, AND ITS ANSWER HELD TO IT (#1037): an empty --resume is
+// refused before anything is sent, a resume with no --repository is sent, and an answer
+// that is not that conversation, resumed, is not the workspace asked for.
+func TestANewWorkspaceResumingAConversationIsHeldToIt(t *testing.T) {
+	t.Parallel()
+
+	const conversation = "0f8a3a3e-5c1d-4b7e-9a51-2e6b0c4d9f10"
+
+	e := newFakeEdge(t)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	asked := func() int {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+
+		return e.creates
+	}
+
+	if err := Run(t.Context(), env, []string{"new", "--repository", "acme/api", "--name", "feature", "--resume",
+		""}); err == nil || !strings.Contains(err.Error(), "given empty") || asked() != 0 {
+		t.Fatalf("an empty --resume: %v, %d creates sent", err, asked())
+	}
+
+	for name, a := range map[string]apiwire.WorkspaceResponse{
+		"another conversation": {ID: strings.Repeat("3", 32), Name: "feature", Repository: "acme/api",
+			Conversation: strings.Repeat("1", 8) + conversation[8:], ConversationResumed: true},
+		"one begun, not resumed": {ID: strings.Repeat("3", 32), Name: "feature", Repository: "acme/api",
+			Conversation: conversation},
+		"the one asked for": {ID: strings.Repeat("3", 32), Name: "feature", Repository: "acme/api",
+			Conversation: conversation, ConversationResumed: true},
+	} {
+		e.mu.Lock()
+		e.createAnswer = &a
+		e.mu.Unlock()
+		out.Reset()
+
+		err := Run(t.Context(), env, []string{"new", "--name", "feature", "--resume", conversation})
+
+		e.mu.Lock()
+		sent := e.created
+		e.mu.Unlock()
+
+		if sent.Resume == nil || *sent.Resume != conversation || sent.Repository != "" {
+			t.Fatalf("the edge was asked %+v, want the conversation and no repository", sent)
+		}
+
+		if name == "the one asked for" {
+			if err != nil {
+				t.Errorf("a resume answered with %s: %v", name, err)
+			}
+
+			continue
+		}
+
+		if err == nil || !strings.Contains(err.Error(), "not the workspace asked for") {
+			t.Errorf("a resume answered with %s: %v", name, err)
+		}
+	}
+}
+
 // A REFRESH ANSWERED WITH A REFUSAL AND MORE AFTER IT is no refusal: try again.
 func TestARefreshAnsweredWithMoreThanOneDocumentIsNoRefusal(t *testing.T) {
 	t.Parallel()
@@ -2653,6 +2719,37 @@ func TestAWaitForARemovalEndsOnItsRefusal(t *testing.T) {
 
 	if took := time.Since(start); took > 30*time.Second {
 		t.Fatalf("a refused removal's wait took %s", took)
+	}
+}
+
+// A WAIT FOR A WORKSPACE TO RUN ENDS AS SOON AS ITS START IS ENDED (#1037): the reason is
+// recorded as it goes to destroying, and its storage may outlast the wait.
+func TestAWaitToRunEndsOnAnEndedStart(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.readStates = []string{string(workspace.StateDestroying)}
+	e.readRecovery = "its host could not be told to resume the conversation"
+	env := testEnv(t, &syncBuffer{}, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+
+	e.createAnswer = &apiwire.WorkspaceResponse{ID: strings.Repeat("1", 32), Name: "feature-one", Repository: "acme/api",
+		State: string(workspace.StateCreating)}
+
+	err := Run(t.Context(), env, []string{"new", "--repository", "acme/api", "--name", "feature-one", "--wait",
+		"--timeout", "1m"})
+	if err == nil || !strings.Contains(err.Error(), "will not run") ||
+		!strings.Contains(err.Error(), "could not be told") {
+		t.Fatalf("a wait for a start that was ended answered %v", err)
+	}
+
+	if took := time.Since(start); took > 30*time.Second {
+		t.Fatalf("a wait for an ended start took %s", took)
 	}
 }
 

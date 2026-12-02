@@ -87,7 +87,7 @@ func TestTheEdgeCreatesOnlyForThePersonWhoAsked(t *testing.T) {
 	}
 
 	_, err = e.Create(t.Context(), api.WorkspaceOwner{Login: "octocat", ID: provedOctocat.User + 1}, "acme/web",
-		"someone-else", "", "")
+		"someone-else", "", "", "")
 	if r := refusalOf(t, err); r.Status != http.StatusForbidden {
 		t.Errorf("a login resolved to another user: %+v", r)
 	}
@@ -96,7 +96,7 @@ func TestTheEdgeCreatesOnlyForThePersonWhoAsked(t *testing.T) {
 	}
 
 	ws, err := e.Create(t.Context(), api.WorkspaceOwner{Login: "octocat", ID: provedOctocat.User}, "acme/web",
-		"second", "", "release/1")
+		"second", "", "release/1", "")
 	if err != nil {
 		t.Fatalf("a proved create: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestTheEdgeCreatesOnlyForThePersonWhoAsked(t *testing.T) {
 
 	// NO GOLDEN OF ITS OWN IS SAID SO, never another repository's golden tried.
 	if _, err := e.Create(t.Context(), api.WorkspaceOwner{Login: "octocat", ID: provedOctocat.User}, "acme/other",
-		"third", "", ""); refusalOf(t, err).Status != http.StatusConflict ||
+		"third", "", "", ""); refusalOf(t, err).Status != http.StatusConflict ||
 		!strings.Contains(refusalOf(t, err).Message, "no published golden of acme/other") {
 		t.Errorf("a repository with no golden: %v", err)
 	}
@@ -185,7 +185,7 @@ func TestACreateTakesItsRepositorysNewestGolden(t *testing.T) {
 	}
 
 	ws, err := edgeOver(t, a, grantedAccess{}).Create(t.Context(),
-		api.WorkspaceOwner{Login: "octocat", ID: provedOctocat.User}, "acme/web", "newest", "", "")
+		api.WorkspaceOwner{Login: "octocat", ID: provedOctocat.User}, "acme/web", "newest", "", "", "")
 	if err != nil {
 		t.Fatalf("a create naming no golden: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestACreateNamingAnotherRepositorysGoldenLearnsNothing(t *testing.T) {
 
 	var words []string
 	for _, golden := range []string{theirs.ID, strings.Repeat("f", 32)} {
-		_, err := ops.Create(t.Context(), owner, "acme/web", "named", golden, "")
+		_, err := ops.Create(t.Context(), owner, "acme/web", "named", golden, "", "")
 		r := refusalOf(t, err)
 		if r.Status != http.StatusConflict || strings.Contains(r.Message, "acme/other") {
 			t.Errorf("a create naming golden %s: %+v", golden, r)

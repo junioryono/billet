@@ -70,7 +70,7 @@ type UpsertEFSHomeProbeParams struct {
 	ProbedAt     string
 }
 
-// EFS home probes (migration 109, #1184): each node's last answer to whether its tunnel
+// EFS home probes (migration 110, #1184): each node's last answer to whether its tunnel
 // reaches the EFS homes, one row a node, every mount target's outcome packed in it.
 // Records a node's answer, replacing the one before it, only while the process that
 // answered is the one the node presents: an answer that arrives after the node registered

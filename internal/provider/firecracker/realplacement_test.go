@@ -78,7 +78,7 @@ func TestRealPlacementExperiment(t *testing.T) {
 		t.Fatalf("List: %v", err)
 	}
 	for _, inst := range left {
-		if _, err := p.Destroy(context.WithoutCancel(t.Context()), inst.ID); err != nil {
+		if _, err := p.Destroy(t.Context(), inst.ID); err != nil {
 			t.Fatalf("destroy %s, left by an earlier run: %v", inst.ID, err)
 		}
 		t.Logf("destroyed %s, left by an earlier run", inst.ID)

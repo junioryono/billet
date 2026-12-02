@@ -1,4 +1,4 @@
--- EFS home probes (migration 109, #1184): each node's last answer to whether its tunnel
+-- EFS home probes (migration 110, #1184): each node's last answer to whether its tunnel
 -- reaches the EFS homes, one row a node, every mount target's outcome packed in it.
 
 -- name: UpsertEFSHomeProbe :execrows

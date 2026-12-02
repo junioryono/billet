@@ -91,6 +91,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A browser context's one writer is its open persisting session, decided where a session is recorded; its save settles before its VMM is stopped, within its bound, and only a verified read-back makes a version READY (#1023).**
 - **A create's clone is recorded pending, asked of its first VMM's host, and settled once on the guest's word, which decides nothing (#1150).**
 - **A workspace's VMM is started with its repository token, given the next before the last expires, and loses it on GitHub's refusal or as soon as it is not its running workspace's current VMM (#1001).**
+- **A workspace's agent starts on a conversation billet chose, one open workspace of its owner's holds it, and a resume is the owner's own, in its own repository and home, on its newest holder's branch (#1037).**
 - **A removal its owner asked without discard is carried out only by its node, once the guest, its checkout frozen, reports it saved, with the VMM paused while the freeze holds and stopped paused; anything else refuses it and the workspace runs on (#1039).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).

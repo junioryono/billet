@@ -1,4 +1,4 @@
--- migration 109: EFS home probes
+-- migration 110: EFS home probes
 --
 -- EACH NODE'S LAST PROOF THAT ITS TUNNEL REACHES THE EFS HOMES (#1184). The controller
 -- asks every node that attaches EFS homes to probe each mount target of the deployment's

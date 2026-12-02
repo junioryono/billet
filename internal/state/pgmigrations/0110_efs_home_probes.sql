@@ -1,6 +1,6 @@
--- migration 109: EFS home probes
+-- migration 110: EFS home probes
 --
--- The twin of internal/state/migrations/0109_efs_home_probes.sql; the reasoning is there.
+-- The twin of internal/state/migrations/0110_efs_home_probes.sql; the reasoning is there.
 
 -- +billet:statement
 CREATE TABLE efs_home_probes (

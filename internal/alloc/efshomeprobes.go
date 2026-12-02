@@ -15,7 +15,7 @@ import (
 )
 
 // EFSHomeProbe is a node's last answer to whether its tunnel reaches the EFS homes
-// (migration 109, #1184): the file system it was asked of, when the answer came, and each
+// (migration 110, #1184): the file system it was asked of, when the answer came, and each
 // mount target's outcome, nodeapi's closed set.
 type EFSHomeProbe struct {
 	Node string
