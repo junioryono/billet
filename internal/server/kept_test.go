@@ -619,9 +619,10 @@ func TestTheLoopWakesWhenAKeptAssignmentTurnsUrgent(t *testing.T) {
 }
 
 // A RETIREMENT THAT LEAVES AN ALREADY URGENT ASSIGNMENT UNCOVERED WAKES THE LOOP AT
-// ONCE, which no timer would, since its two minutes are past (Codex review, 2026-12-02);
-// a failed purchase's refresh does not, or a failure that persists would wake the loop
-// into it again at once.
+// ONCE, which no timer would, since its two minutes are past (Codex review, 2026-12-02).
+// Only one the pass had published as covered: one it already published as owed it
+// already tried to buy for, and waking for it would spin on a refusal that persists;
+// and a failed purchase's refresh wakes nothing.
 func TestARetirementThatUncoversAnUrgentAssignmentWakesTheLoop(t *testing.T) {
 	t.Parallel()
 
@@ -636,13 +637,23 @@ func TestARetirementThatUncoversAnUrgentAssignmentWakesTheLoop(t *testing.T) {
 			<-st.small.loopWake
 		}
 
-		st.small.refreshKept(t.Context(), 2, false)
+		// AS THE PASS PUBLISHED IT, an idle runner covering the kept assignment.
+		covered := keptCover{known: true, desired: 2, active: 2, claimed: 1, busy: 1}
+
+		st.small.refreshKept(t.Context(), covered, false)
 
 		if len(st.small.loopWake) != 0 {
 			t.Fatal("a failed purchase's refresh woke the loop")
 		}
 
-		st.small.refreshKept(t.Context(), 2, true)
+		uncovered := keptCover{known: true, desired: 2, active: 1, claimed: 1, busy: 1}
+		st.small.refreshKept(t.Context(), uncovered, true)
+
+		if len(st.small.loopWake) != 0 {
+			t.Fatal("a refresh woke the loop for an assignment the pass had already published as owed")
+		}
+
+		st.small.refreshKept(t.Context(), covered, true)
 
 		if len(st.small.loopWake) != 1 {
 			t.Fatal("a retirement that left an urgent assignment uncovered did not wake the loop")

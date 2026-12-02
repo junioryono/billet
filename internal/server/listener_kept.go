@@ -60,13 +60,14 @@ func (l *Listener) keptSet() alloc.KeptSet {
 }
 
 // refreshKept reads again what covers the tier's kept assignments and publishes the
-// debt, after the runners that cover it changed. After a retirement (retired) it also
-// arms the wake, and wakes the loop at once for an assignment the retirement left
-// uncovered that is already urgent, which no timer would (Codex review, 2026-12-02);
-// after a purchase that failed it does neither, or a failure that persists would wake
-// the loop into it again at once.
-func (l *Listener) refreshKept(ctx context.Context, desired int, retired bool) {
-	cover := keptCover{desired: desired}
+// debt, after the runners that cover it may have changed since this pass published
+// published. After a retirement may have happened (retired) it also arms the wake, and
+// wakes the loop at once if more assignments are urgent and uncovered than the pass
+// published, which no timer would, their two minutes past (Codex review, 2026-12-02).
+// Only MORE: what the pass already published it already tried to buy for, and a wake
+// for it would spin the loop on a refusal that persists.
+func (l *Listener) refreshKept(ctx context.Context, published keptCover, retired bool) {
+	cover := keptCover{desired: published.desired}
 
 	if read, err := l.alloc.KeptCover(ctx, l.tier); err == nil {
 		cover.known, cover.active, cover.claimed, cover.busy = true, read.Active, read.Claimed, read.Busy
@@ -80,9 +81,24 @@ func (l *Listener) refreshKept(ctx context.Context, desired int, retired bool) {
 
 	l.armKeptWake(cover, l.clock())
 
-	if _, urgent := l.urgentKept(cover); urgent {
+	if l.urgentUncovered(cover) > l.urgentUncovered(published) {
 		l.wakeLoop()
 	}
+}
+
+// urgentUncovered counts the kept assignments cover leaves uncovered that are urgent
+// now.
+func (l *Listener) urgentUncovered(cover keptCover) int {
+	now := l.clock()
+	n := 0
+
+	for _, r := range l.uncoveredKept(cover) {
+		if now.Sub(r.ReceivedAt) >= KeptAssignmentUrgency {
+			n++
+		}
+	}
+
+	return n
 }
 
 // loadKept reads the tier's kept assignments once, which is how a restart or a promoted

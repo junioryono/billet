@@ -76,9 +76,9 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 		cover.known, cover.active, cover.claimed, cover.busy = true, read.Active, read.Claimed, read.Busy
 	}
 
-	// PUBLISHED AS READ, BEFORE ANY PURCHASE: a pass a purchase or a launch fails out of
-	// publishes nothing after, and another tier must not go past this one on what it
-	// last said (Codex review, 2026-12-02).
+	// PUBLISHED AS READ, BEFORE ANY PURCHASE: another tier must not go past this one on
+	// what it last said while this pass buys (Codex review, 2026-12-02). A pass a
+	// purchase or a launch fails out of reads it again and publishes that.
 	l.publishKept(cover)
 
 	launched := false
@@ -119,7 +119,7 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 
 				// WHAT THIS PASS BOUGHT BEFORE IT FAILED covers what it covers (Codex
 				// review, 2026-12-02).
-				l.refreshKept(ctx, desired, false)
+				l.refreshKept(ctx, cover, false)
 
 				return err
 			}
@@ -144,7 +144,7 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 			break
 		}
 		if err := l.launchPool(ctx, batch); err != nil {
-			l.refreshKept(ctx, desired, false)
+			l.refreshKept(ctx, cover, false)
 
 			return err
 		}
@@ -243,15 +243,14 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 			l.recountDemand(ctx, desired)
 		}
 
-		// AND WHAT COVERS ITS KEPT ASSIGNMENTS: a retired runner covered one, which may
-		// now be uncovered, owed and due to turn urgent (Codex review, 2026-12-02).
-		if invalidated {
-			l.refreshKept(ctx, desired, true)
-		}
+		// AND WHAT COVERS ITS KEPT ASSIGNMENTS, whatever a retirement claimed or failed
+		// to say it claimed: a retired runner covered one, which may now be uncovered,
+		// owed and urgent (Codex review, 2026-12-02).
+		l.refreshKept(ctx, cover, true)
 
 		return nil
 	}
-	retiredSurplus := false
+	attempted := false
 
 	for i := range runners {
 		if surplus == 0 {
@@ -261,6 +260,9 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 			l.cleanupOwns(runners[i].LaunchRequestID) {
 			continue
 		}
+		// ATTEMPTED IS ENOUGH: a claim whose answer was lost may have been made.
+		attempted = true
+
 		if err := l.alloc.RetirePoolRunner(ctx, runners[i].LeaseID); err != nil {
 			l.log.Error("could not claim an idle pool member for scale-down", "tier", l.tier,
 				"runner", runners[i].RunnerName, "error", err)
@@ -269,13 +271,12 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 		runners[i].Status = alloc.PoolRunnerRetiring
 		l.retirePoolMember(ctx, runners[i])
 		surplus--
-		retiredSurplus = true
 	}
 
 	// A SURPLUS RUNNER RETIRED covered a kept assignment as idle, and may have been all
 	// that did (Codex review, 2026-12-02).
-	if retiredSurplus {
-		l.refreshKept(ctx, desired, true)
+	if attempted {
+		l.refreshKept(ctx, cover, true)
 	}
 
 	return nil
