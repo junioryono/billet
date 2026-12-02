@@ -11,11 +11,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/application"
 	"github.com/junioryono/billet/internal/browser"
+	"github.com/junioryono/billet/internal/browserctl"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/contextstore"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -269,9 +271,10 @@ func TestAPackThatIsNotTheSavedOneIsNeverKept(t *testing.T) {
 	}
 }
 
-// AN OBJECT AT A VERSION'S KEY IS JUDGED BEFORE THE NODE IS ASKED: one that is not the
-// version's pack (another stream sealed for another version, here) is proved so, removed
-// and kept anew from the node; one that is the pack is answered without the node.
+// AN OBJECT AT A VERSION'S KEY IS JUDGED BEFORE THE NODE IS ASKED, AND NOTHING HERE
+// REMOVES ONE: an object proved not the version's pack (another stream sealed for another
+// version, here) fails the pull as browserctl.ErrNotThePack and is left where it is; one
+// that is the pack is answered without the node.
 func TestAnObjectAlreadyAtTheKeyIsJudgedFirst(t *testing.T) {
 	t.Parallel()
 
@@ -294,33 +297,104 @@ func TestAnObjectAlreadyAtTheKeyIsJudgedFirst(t *testing.T) {
 		t.Fatalf("Pull the stray version: %v", err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(filepath.Join(f.store, filepath.FromSlash(v.ObjectKey))), 0o700); err != nil {
+	at := filepath.Join(f.store, filepath.FromSlash(v.ObjectKey))
+	if err := os.MkdirAll(filepath.Dir(at), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := os.Rename(filepath.Join(f.store, filepath.FromSlash(strayKey)),
-		filepath.Join(f.store, filepath.FromSlash(v.ObjectKey))); err != nil {
+	if err := os.Rename(filepath.Join(f.store, filepath.FromSlash(strayKey)), at); err != nil {
 		t.Fatal(err)
 	}
 
 	opens := len(f.node.opens)
 
+	if _, err := f.profiles.Pull(t.Context(), "node-a", s, v); !errors.Is(err, browserctl.ErrNotThePack) {
+		t.Fatalf("Pull over another version's object: %v, want browserctl.ErrNotThePack", err)
+	}
+
+	if len(f.node.opens) != opens {
+		t.Errorf("the node was asked %d times over an object proved not v's", len(f.node.opens)-opens)
+	}
+
+	if _, err := os.Stat(at); err != nil {
+		t.Errorf("the object proved not v's was removed: %v", err)
+	}
+}
+
+// flakyGets fails its first n reads with err, as a store that could not be read does, and
+// reads through after.
+type flakyGets struct {
+	contextstore.Store
+	err error
+	n   atomic.Int64
+}
+
+func (f *flakyGets) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	if f.n.Add(-1) >= 0 {
+		return nil, 0, f.err
+	}
+
+	return f.Store.Get(ctx, key)
+}
+
+// A READ THAT COULD NOT TELL IS NEVER A PROOF: a read-back that fails, a data key that
+// could not be unwrapped, and a store that refuses a read of a key it holds no object at
+// (S3's 403 to a caller that may not list the bucket) each leave every object where it is;
+// the last asks the node and keeps the version by its conditional put.
+func TestAReadThatCouldNotTellRemovesNothing(t *testing.T) {
+	t.Parallel()
+
+	pack := bytes.Repeat([]byte("signed in;"), 3000)
+	f := newContextFixture(t, pack)
+	v, s := f.version(t, pack)
+
+	// A FIRST READ REFUSED, as S3 refuses a missing key to a caller that may not list it.
+	store := f.profiles.store
+	refused := &flakyGets{Store: store, err: errors.New("contextstore: GET returned AccessDenied")}
+	refused.n.Store(1)
+	f.profiles.store = refused
+
 	if _, err := f.profiles.Pull(t.Context(), "node-a", s, v); err != nil {
-		t.Fatalf("Pull over another version's object: %v", err)
+		t.Fatalf("Pull past a refused first read: %v", err)
 	}
 
-	if len(f.node.opens) != opens+1 {
-		t.Errorf("the node was asked %d times, want once after the stray object was proved not v's",
-			len(f.node.opens)-opens)
+	if len(f.node.opens) != 1 {
+		t.Fatalf("the node was asked %d times, want once", len(f.node.opens))
 	}
 
-	// NOW THE OBJECT IS v'S, a pull asked again asks the node nothing.
-	if _, err := f.profiles.Pull(t.Context(), "node-a", s, v); err != nil {
-		t.Fatalf("Pull again: %v", err)
+	at := filepath.Join(f.store, filepath.FromSlash(v.ObjectKey))
+
+	// THE VERSION KEPT, EVERY READ BACK FAILING: the pull fails and the object stays.
+	cut := &flakyGets{Store: store, err: io.ErrUnexpectedEOF}
+	cut.n.Store(2)
+	f.profiles.store = cut
+
+	if _, err := f.profiles.Pull(t.Context(), "node-a", s, v); err == nil || errors.Is(err, browserctl.ErrNotThePack) {
+		t.Errorf("a pull whose reads failed: %v, want could-not-tell", err)
 	}
 
-	if len(f.node.opens) != opens+1 {
-		t.Errorf("a pull of a kept version asked the node again")
+	if _, err := os.Stat(at); err != nil {
+		t.Fatalf("a read that failed removed the object: %v", err)
+	}
+
+	// A DATA KEY THAT COULD NOT BE UNWRAPPED says nothing of the object.
+	dk, err := f.profiles.versionKey(t.Context(), v)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// One character of the wrapping changed: it decodes, and does not authenticate.
+	w := []byte(dk.Wrapped)
+	if w[len(w)/2] == 'A' {
+		w[len(w)/2] = 'B'
+	} else {
+		w[len(w)/2] = 'A'
+	}
+
+	dk.Wrapped = string(w)
+
+	if _, err := f.profiles.verify(t.Context(), v, dk); err == nil || errors.Is(err, browserctl.ErrNotThePack) {
+		t.Errorf("a read-back under a key that could not be unwrapped: %v, want could-not-tell", err)
 	}
 }
 

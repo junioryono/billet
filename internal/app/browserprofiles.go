@@ -105,7 +105,7 @@ func (p *browserProfiles) inStore(v browser.Version) error {
 }
 
 // ErrAnotherStore is a version kept in a store this control plane is not configured with.
-var ErrAnotherStore = errors.New("the version is kept in another store")
+var ErrAnotherStore = browserctl.ErrAnotherStore
 
 // ObjectKey is where a context's version is kept.
 func (p *browserProfiles) ObjectKey(contextID, versionID string) (string, error) {
@@ -177,18 +177,13 @@ func versionPlace(dk alloc.DataKey, v browser.Version) sealing.ValuePlace {
 		Fields: []sealing.Field{{Name: "version", Value: v.ID}}}
 }
 
-// ErrNotThePack is an object that authenticates under no key here as v's, or opens to
-// another pack than the one v recorded: a proof it is not v's, and the one ground an object
-// is removed on before its version is settled.
-var ErrNotThePack = errors.New("the object is not the version's pack")
-
 // Pull reads session s's saved pack from node, seals it into a staged file as it
 // arrives, puts it at v's object, and answers the object's size only once it was read
 // back, opened and found to be the pack v recorded.
 //
-// AN OBJECT ALREADY AT v'S KEY IS JUDGED FIRST: one an earlier asking kept is answered
-// without the node, whose spool may be gone; one proved not v's is removed and kept anew;
-// and one that could not be read leaves everything as it is, to be asked again.
+// AN OBJECT PROVED NOT v'S (browserctl.ErrNotThePack) IS NEVER REMOVED HERE: a delete by
+// key cannot be bound to the object judged, and a successor controller may have kept the
+// version's own object at the key since.
 func (p *browserProfiles) Pull(ctx context.Context, node string, s browser.Session, v browser.Version) (int64,
 	error,
 ) {
@@ -205,17 +200,17 @@ func (p *browserProfiles) Pull(ctx context.Context, node string, s browser.Sessi
 		return 0, err
 	}
 
+	// AN OBJECT ALREADY THERE THAT IS v'S answers without the node, whose spool may be gone.
+	// Anything short of that is asked of the node: absence, a refusal (S3 answers a missing
+	// key 403 to a caller that may not list the bucket), or a read that failed, since the
+	// put below is conditional and writes nothing over an object that is there.
 	size, err := p.verify(ctx, v, dk)
 
 	switch {
 	case err == nil:
 		return size, nil
-	case errors.Is(err, ErrNotThePack):
-		if err := p.store.Delete(ctx, v.ObjectKey); err != nil {
-			return 0, fmt.Errorf("remove version %s's object, which is not its pack: %w", v.ID, err)
-		}
-	case !errors.Is(err, contextstore.ErrNoSuchObject):
-		return 0, fmt.Errorf("read version %s back: %w", v.ID, err)
+	case errors.Is(err, browserctl.ErrNotThePack):
+		return 0, fmt.Errorf("version %s: %w", v.ID, err)
 	}
 
 	staged, sealedDigest, sealedSize, err := p.sealFromNode(ctx, node, s, v, dk)
@@ -231,15 +226,10 @@ func (p *browserProfiles) Pull(ctx context.Context, node string, s browser.Sessi
 		return 0, fmt.Errorf("keep version %s: %w", v.ID, err)
 	}
 
+	// NOTHING HERE REMOVES AN OBJECT: one proved not v's fails the save and is left for the
+	// sweep, which removes only what the ledger settled, and one that could not be read back
+	// is judged when the save is asked again.
 	if size, err = p.verify(ctx, v, dk); err != nil {
-		// ONLY A PROOF REMOVES IT: an object that could not be read back is left, and judged
-		// when the save is asked again.
-		if errors.Is(err, ErrNotThePack) {
-			if rerr := p.store.Delete(ctx, v.ObjectKey); rerr != nil {
-				err = errors.Join(err, rerr)
-			}
-		}
-
 		return 0, fmt.Errorf("verify version %s: %w", v.ID, err)
 	}
 
@@ -347,8 +337,11 @@ func (p *browserProfiles) verify(ctx context.Context, v browser.Version, dk allo
 	opened, err := p.ring(ctx).OpenStream(ctx, dataKeyPlace(dk), dk.Wrapped, versionPlace(dk, v), counted)
 
 	switch {
+	case errors.Is(err, sealing.ErrDataKeyUnopened):
+		// A KEY THAT COULD NOT BE UNWRAPPED SAYS NOTHING OF THE OBJECT.
+		return 0, err
 	case errors.Is(err, sealing.ErrWrongKey), errors.Is(err, sealing.ErrStreamMalformed):
-		return 0, fmt.Errorf("%w: %w", ErrNotThePack, err)
+		return 0, fmt.Errorf("%w: %w", browserctl.ErrNotThePack, err)
 	case err != nil:
 		return 0, err
 	}
@@ -359,11 +352,11 @@ func (p *browserProfiles) verify(ctx context.Context, v browser.Version, dk allo
 
 	switch {
 	case errors.Is(err, sealing.ErrWrongKey):
-		return 0, fmt.Errorf("%w: %w", ErrNotThePack, err)
+		return 0, fmt.Errorf("%w: %w", browserctl.ErrNotThePack, err)
 	case err != nil:
 		return 0, err
 	case n != v.PlainSize || hex.EncodeToString(h.Sum(nil)) != v.PlainDigest:
-		return 0, fmt.Errorf("%w: it opens to another pack than the one saved", ErrNotThePack)
+		return 0, fmt.Errorf("%w: it opens to another pack than the one saved", browserctl.ErrNotThePack)
 	case counted.n != size || size != n+sealing.StreamOverhead(n):
 		// EVERY BYTE THE STORE ANSWERED WAS READ, and is the sealed size of the pack.
 		return 0, fmt.Errorf("version %s's object is %d bytes, read %d, of a pack sealing to %d", v.ID, size,

@@ -1593,7 +1593,7 @@ func browserContextStatements(partition, suffix, region, owner string, b Browser
 
 	stmts := []Statement{{
 		Sid: "BilletBrowserContextObjects", Effect: "Allow",
-		Action:   contextstore.ObjectIAMActions(),
+		Action: contextstore.ObjectIAMActions(),
 		Resource: []string{fmt.Sprintf("arn:%s:s3:::%s/%s/%s/browser-contexts/*", partition, b.Bucket, prefix,
 			deployment)},
 	}}

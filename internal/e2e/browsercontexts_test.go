@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/junioryono/billet/internal/browserctl"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/guestbrowser"
+	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/provider/simulated"
 )
 
@@ -57,6 +59,24 @@ func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T)
 	const hostB = "e2e-host-b"
 
 	gateB := &gatedProvider{Provider: second}
+
+	// EACH NODE LISTS WHAT RUNS ON IT: an instance whose compute the ledger places on the other
+	// node is not this one's.
+	on := func(node string) func(context.Context, string) bool {
+		return func(ctx context.Context, name string) bool {
+			id, ok := provider.LeaseOf(name)
+			if !ok {
+				return false
+			}
+
+			cmp, err := s.alloc.WorkspaceCompute(ctx, id)
+
+			return err == nil && cmp.Node != node
+		}
+	}
+
+	gate.listOnly(on("e2e-host"))
+	gateB.listOnly(on(hostB))
 
 	b := startNodeLoop(t, testLogger(t), s.wireAddr, nodeProcess{host: hostB, deployment: deployment,
 		provider: gateB, kind: config.ProviderSimulated, hurry: s.hurry})
@@ -106,8 +126,9 @@ func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T)
 	}
 
 	// ITS SAVE HELD AT THE HOST'S TEARDOWN, so a start mid-save is seen.
-	enteredA, releaseA := gate.holdDestroys()
-	enteredB, releaseB := gateB.holdDestroys()
+	vmm := provider.InstanceName(first.ComputeID)
+	enteredA, releaseA := gate.holdDestroysOf(vmm)
+	enteredB, releaseB := gateB.holdDestroysOf(vmm)
 	release := func() { releaseA(); releaseB() }
 	// RELEASED BEFORE THE STACK STOPS on every path, a failure's included: a held destroy
 	// would keep the deferred stop waiting.
@@ -123,20 +144,17 @@ func TestASignInSavedFromOneSessionIsPresentInTheNextOnAnotherHost(t *testing.T)
 		t.Fatalf("a persisting session mid-save = %v, want ErrContextNotReady", err)
 	}
 
-	waitUntil(t, "the context's save to be READY", func() bool {
-		v, err := s.alloc.BrowserContext(t.Context(), c.ID)
-		if err != nil {
-			t.Fatalf("BrowserContext: %v", err)
-		}
-
-		return v.Context.ReadyVersion != ""
-	})
-
+	// THE SAVE IS READY BEFORE ITS VMM'S TEARDOWN BEGINS: the teardown is held as it enters,
+	// and the version must already be READY then.
 	select {
 	case <-enteredA:
 	case <-enteredB:
 	case <-time.After(time.Minute):
-		t.Fatal("no host's teardown began after the save was READY")
+		t.Fatal("no host's teardown began after the release")
+	}
+
+	if v, err := s.alloc.BrowserContext(t.Context(), c.ID); err != nil || v.Context.ReadyVersion == "" {
+		t.Fatalf("the VMM's teardown began with its context reading %+v, %v; want its save READY first", v.Context, err)
 	}
 
 	release()

@@ -771,11 +771,7 @@ func (a *Allocator) MarkContextVersionReady(ctx context.Context, versionID strin
 		if why != "" {
 			refused = fmt.Errorf("%w: %s", ErrContextVersionRefused, why)
 
-			_, err := q.SettleBrowserContextVersion(ctx, ledgerdb.SettleBrowserContextVersionParams{
-				State: string(browser.VersionFailed), Reason: boundDetail(why), SettledAt: now, ID: versionID,
-			})
-
-			return err
+			return a.failVersionTx(ctx, q, versionID, why)
 		}
 
 		c, err := q.ReadBrowserContext(ctx, v.ContextID)
@@ -876,40 +872,55 @@ func (a *Allocator) FailContextVersion(ctx context.Context, versionID, reason st
 	}
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
-		q := state.WriteQueries(tx)
-
-		n, err := q.SettleBrowserContextVersion(ctx, ledgerdb.SettleBrowserContextVersionParams{
-			State: string(browser.VersionFailed), Reason: boundDetail(reason), SettledAt: ts(a.now()), ID: versionID,
-		})
-		if err != nil {
-			return fmt.Errorf("alloc: fail version %s: %w", versionID, err)
-		}
-
-		if n == 0 {
-			return nil
-		}
-
-		v, err := q.ReadBrowserContextVersion(ctx, versionID)
-		if err != nil {
-			return fmt.Errorf("alloc: read version %s: %w", versionID, err)
-		}
-
-		// ITS SESSION SAYS IT WAS RELEASED WITHOUT ITS SAVE, beside the version's reason.
-		s, err := readSessionTx(ctx, q, v.SessionID)
-		if err != nil || s.Detail != "" {
-			return err
-		}
-
-		s.Detail = "released without its save: " + reason
-
-		return setSessionTx(ctx, q, s)
+		return a.failVersionTx(ctx, state.WriteQueries(tx), versionID, reason)
 	})
 }
 
-// ReleasedWithoutSave records on a persisting session, when nothing else says it already,
-// that it is released without its save, and why: a save never begun (its context
-// deleted, contexts no longer kept, its bound passed before a data key could be had), so
-// no version records it.
+// failVersionTx settles a saving version failed and says on its session that it was
+// released without its save, in one transaction, whoever found the failure.
+func (a *Allocator) failVersionTx(ctx context.Context, q state.WriteOps, versionID, reason string) error {
+	n, err := q.SettleBrowserContextVersion(ctx, ledgerdb.SettleBrowserContextVersionParams{
+		State: string(browser.VersionFailed), Reason: boundDetail(reason), SettledAt: ts(a.now()), ID: versionID,
+	})
+	if err != nil {
+		return fmt.Errorf("alloc: fail version %s: %w", versionID, err)
+	}
+
+	if n == 0 {
+		return nil
+	}
+
+	v, err := q.ReadBrowserContextVersion(ctx, versionID)
+	if err != nil {
+		return fmt.Errorf("alloc: read version %s: %w", versionID, err)
+	}
+
+	return lostSaveTx(ctx, q, v.SessionID, reason)
+}
+
+// lostSaveTx says on a persisting session that it is released without its save, and ends
+// its persisting: A LOSS IS DURABLE, so no later pass, and no successor controller with
+// another bound or contexts kept again, begins a save the session was told it lost; and
+// the context, whose writer it no longer is, may be written by another session at once.
+func lostSaveTx(ctx context.Context, q state.WriteOps, sessionID, reason string) error {
+	if _, err := q.EndBrowserSessionPersist(ctx, sessionID); err != nil {
+		return fmt.Errorf("alloc: end session %s's persisting: %w", sessionID, err)
+	}
+
+	s, err := readSessionTx(ctx, q, sessionID)
+	if err != nil || s.Detail != "" {
+		return err
+	}
+
+	s.Detail = "released without its save: " + reason
+
+	return setSessionTx(ctx, q, s)
+}
+
+// ReleasedWithoutSave records on a persisting session that it is released without its
+// save, and why, when nothing else says it already: a save never begun (its context
+// deleted, contexts no longer kept, its bound passed before a data key could be had). A
+// save begun meanwhile fails with it, so the loss is one answer.
 func (a *Allocator) ReleasedWithoutSave(ctx context.Context, sessionID, reason string) error {
 	if strings.TrimSpace(reason) == "" {
 		return fmt.Errorf("%w: a session released without its save says why", ErrBrowserContextRefused)
@@ -919,13 +930,17 @@ func (a *Allocator) ReleasedWithoutSave(ctx context.Context, sessionID, reason s
 		q := state.WriteQueries(tx)
 
 		s, err := readSessionTx(ctx, q, sessionID)
-		if err != nil || s.Detail != "" || !s.Persist {
+		if err != nil || !s.Persist {
 			return err
 		}
 
-		s.Detail = "released without its save: " + reason
+		if _, err := q.FailSavingVersionOfSession(ctx, ledgerdb.FailSavingVersionOfSessionParams{
+			Reason: boundDetail(reason), SettledAt: ts(a.now()), SessionID: sessionID,
+		}); err != nil {
+			return fmt.Errorf("alloc: fail session %s's save: %w", sessionID, err)
+		}
 
-		return setSessionTx(ctx, q, s)
+		return lostSaveTx(ctx, q, sessionID, reason)
 	})
 }
 

@@ -88,6 +88,7 @@
       "size": 2000854698,
       "digest": "WorkspaceCommand.browser.profile.digest"
     },
-    "launch": "WorkspaceCommand.browser.launch"
+    "launch": "WorkspaceCommand.browser.launch",
+    "save_within_ms": 1037492808
   }
 }

@@ -115,26 +115,34 @@ func TestASaveOrALaunchThatSaysTheOthersWordsIsRefused(t *testing.T) {
 
 	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}))
 
+	launchWith := func(change func(*nodeapi.BrowserStart)) nodeapi.WorkspaceCommand {
+		b := aBrowserStart()
+		change(b.Browser)
+
+		return b
+	}
+
 	for name, c := range map[string]struct {
 		kind nodeapi.CommandKind
 		body nodeapi.WorkspaceCommand
+		want string
 	}{
 		"a save with an identity": {nodeapi.CommandBrowserSave, nodeapi.WorkspaceCommand{Compute: aCompute,
-			Browser: &nodeapi.BrowserStart{Session: aSession, Identity: `{"locale":"en-US"}`}}},
+			Browser: &nodeapi.BrowserStart{Session: aSession, Identity: `{"locale":"en-US"}`}}, "its launch alone"},
 		"a save with a profile": {nodeapi.CommandBrowserSave, nodeapi.WorkspaceCommand{Compute: aCompute,
-			Browser: &nodeapi.BrowserStart{Session: aSession, Profile: aProfile()}}},
+			Browser: &nodeapi.BrowserStart{Session: aSession, Profile: aProfile()}}, "its launch alone"},
 		"a save naming no session": {nodeapi.CommandBrowserSave, nodeapi.WorkspaceCommand{Compute: aCompute,
-			Browser: &nodeapi.BrowserStart{}}},
-		"a launch naming a launch": {nodeapi.CommandBrowserLaunch, func() nodeapi.WorkspaceCommand {
-			b := aBrowserStart()
-			b.Browser.Launch = "launch-1"
-
-			return b
-		}()},
+			Browser: &nodeapi.BrowserStart{}}, "by their ids"},
+		"a save with no time left": {nodeapi.CommandBrowserSave, nodeapi.WorkspaceCommand{Compute: aCompute,
+			Browser: &nodeapi.BrowserStart{Session: aSession, SaveWithin: -1}}, "no time left"},
+		"a launch naming a launch": {nodeapi.CommandBrowserLaunch,
+			launchWith(func(b *nodeapi.BrowserStart) { b.Launch = "launch-1" }), "only a save carries"},
+		"a launch with a save's bound": {nodeapi.CommandBrowserLaunch,
+			launchWith(func(b *nodeapi.BrowserStart) { b.SaveWithin = 1000 }), "only a save carries"},
 	} {
 		_, _, err := p.WorkspaceCommand(t.Context(), "n1", c.kind, c.body, WorkspaceDispatch{})
-		if err == nil || !strings.Contains(err.Error(), "nodeplane: a ") {
-			t.Errorf("%s: %v, want it refused before it is queued", name, err)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want it refused before it is queued, naming %q", name, err, c.want)
 		}
 	}
 }

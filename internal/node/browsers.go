@@ -283,6 +283,12 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 		// else is could-not-tell, and the launch is asked again, finding its fork.
 		if engineWillNeverStart(err) {
 			r.endBrowserFork(ctx, name, out)
+
+			// ITS PROFILE GOES WITH IT once nothing started is proved, since no destroy follows
+			// that proof.
+			if out.NothingStarted {
+				r.forgetProfiles(cmd.Compute)
+			}
 		}
 
 		return fmt.Errorf("start the browser of session %s: %w", cmd.Browser.Session, err)

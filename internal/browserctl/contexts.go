@@ -42,6 +42,17 @@ func newID() (string, error) {
 
 // ErrContextsNotConfigured is a session of a context asked of a control plane whose
 // server.browsers.contexts is absent.
+// ErrAnotherStore is a Profiles answer that a version is kept in a store this control plane
+// is not configured with: none of it is read or removed here, and no asking again changes
+// that until the configuration names its store again.
+var ErrAnotherStore = errors.New("browserctl: the version is kept in another store")
+
+// ErrNotThePack is a Profiles answer that the object at a version's key is proved not its
+// pack: it does not authenticate under the version's data key, or opens to another pack.
+// No asking again changes it, so the save fails; the object is left for the sweep, which
+// alone removes what the ledger settled.
+var ErrNotThePack = errors.New("browserctl: the object at the version's key is not its pack")
+
 var ErrContextsNotConfigured = errors.New("browserctl: this control plane keeps no browser contexts " +
 	"(server.browsers.contexts is not configured)")
 
@@ -265,12 +276,25 @@ func (c *Controller) pushProfile(ctx context.Context, s browser.Session, cmp wor
 		return nil, err
 	}
 
-	pushCtx, cancel := context.WithTimeout(ctx, transferTimeout)
+	// A PUSH IS HELD TO ITS SESSION'S START, whose deadline releases it.
+	within := transferTimeout
+	if !s.StartBy.IsZero() {
+		within = min(within, max(s.StartBy.Sub(c.now()), 0))
+	}
+
+	pushCtx, cancel := context.WithTimeout(ctx, within)
 	defer cancel()
 
 	p, err := c.profiles.Push(pushCtx, cmp.Node, s, v)
 
 	switch {
+	case errors.Is(err, ErrAnotherStore):
+		// ITS VERSION IS IN ANOTHER STORE: this control plane can never restore it.
+		if rerr := c.alloc.RequestBrowserRelease(ctx, s.ID, browser.ReleaseFailedStart, controllerName); rerr != nil {
+			return nil, errors.Join(err, rerr)
+		}
+
+		return nil, fmt.Errorf("session %s starts from version %s: %w", s.ID, v.ID, err)
 	case errors.Is(err, alloc.ErrNoDataKey), errors.Is(err, alloc.ErrBrowserContextNotFound):
 		// ITS CONTEXT WAS DELETED BEFORE ITS START: no asking again restores it, so its start
 		// is released as one that can never succeed.
@@ -365,11 +389,15 @@ func (c *Controller) saved(ctx context.Context, s browser.Session, cmp workspace
 	case errors.Is(err, alloc.ErrNoDataKey), errors.Is(err, alloc.ErrBrowserContextNotFound):
 		// ITS CONTEXT WAS DELETED: its data key is gone, which no asking again changes.
 		return true, c.failSave(ctx, s, v, "its context was deleted while it was saved")
+	case errors.Is(err, ErrNotThePack):
+		return true, c.failSave(ctx, s, v, "the store holds another object at its key")
 	case err != nil:
 		return false, fmt.Errorf("keep session %s's save: %w", s.ID, err)
 	}
 
-	err = c.alloc.MarkContextVersionReady(ctx, v.ID, size, v.DataKeyID)
+	// THE COMMIT TOO IS HELD TO THE BOUND: a transaction still open at it is ended, and the
+	// next pass finds the bound passed.
+	err = c.alloc.MarkContextVersionReady(bounded, v.ID, size, v.DataKeyID)
 	if errors.Is(err, alloc.ErrContextVersionRefused) {
 		c.log.Info("a browser context's save was refused", "session", s.ID, "version", v.ID, "error", err)
 
@@ -439,6 +467,12 @@ func (r *Requests) saveTimeout() time.Duration {
 	return r.cfg.Contexts.SaveTimeoutDuration()
 }
 
+// saveWithin is the time left to bound in milliseconds, at least one: a save sent with no
+// time left is answered at once by its node, never held unbounded.
+func saveWithin(bound, now time.Time) int64 {
+	return max(bound.Sub(now).Milliseconds(), 1)
+}
+
 // askSave asks the session's node to stop its browser with its profile saved, naming the
 // launch its start recorded, and records the pack it kept; it answers false when the node
 // proved nothing new was kept, which fails the version. An answer that says both, or
@@ -447,7 +481,7 @@ func (c *Controller) askSave(ctx context.Context, s browser.Session, cmp workspa
 ) (bool, error) {
 	res, _, err := c.computes.Ask(ctx, cmp.Node, nodeapi.CommandBrowserSave,
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider,
-			Browser: &nodeapi.BrowserStart{Session: s.ID, Launch: s.Launch}},
+			Browser: &nodeapi.BrowserStart{Session: s.ID, Launch: s.Launch, SaveWithin: saveWithin(v.SaveBy, c.now())}},
 		nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: nodeapi.VersionBrowserContexts})
 	if err != nil || !res.OK {
 		return false, workspacectl.ResultErr(res, err)
@@ -490,6 +524,8 @@ const (
 // sweep removes the objects of versions nothing needs, each recorded gone only on its
 // store's proof, then forgets the rows of what is gone.
 func (c *Controller) sweep(ctx context.Context) error {
+	// ONLY THIS STORE'S OBJECTS ARE LISTED: one kept in another is never proved gone through
+	// this one, and its row stays until a control plane configured with that store removes it.
 	blobs, err := c.alloc.ContextBlobsToRemove(ctx, c.profiles.Store(), blobsAPass)
 	if err != nil {
 		return err
@@ -497,15 +533,7 @@ func (c *Controller) sweep(ctx context.Context) error {
 
 	var errs []error
 
-	store := c.profiles.Store()
-
 	for _, b := range blobs {
-		// AN OBJECT KEPT IN ANOTHER STORE IS NEVER PROVED GONE THROUGH THIS ONE: its row
-		// stays until a control plane configured with that store removes it.
-		if b.Store != store {
-			continue
-		}
-
 		if err := c.profiles.Remove(ctx, b.ObjectKey); err != nil {
 			errs = append(errs, fmt.Errorf("remove version %s's object: %w", b.VersionID, err))
 

@@ -135,9 +135,9 @@ type Runner struct {
 	// profiles is where browser contexts' profiles are spooled (#1023, WithBrowserProfiles),
 	// empty for a node that keeps none.
 	profiles string
-	// profilesSwept is set by the first sweep of the profiles, the one that may remove what
-	// an earlier process left staged.
-	profilesSwept atomic.Bool
+	// born is when this process's runner was made: a staged profile written before it is an
+	// earlier process's, which no write of this one finishes.
+	born time.Time
 	// purging is set while a background purge of discarded storage runs, so a
 	// sweep starts at most one.
 	purging atomic.Bool
@@ -380,6 +380,7 @@ func New(
 	}
 
 	r := &Runner{
+		born:     time.Now(),
 		jit:      jit,
 		provider: p,
 		alloc:    a,

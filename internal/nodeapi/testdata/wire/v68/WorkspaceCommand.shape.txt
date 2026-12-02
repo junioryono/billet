@@ -105,3 +105,5 @@ WorkspaceCommand.browser.profile.size int64
 WorkspaceCommand.browser.profile.digest string
 WorkspaceCommand.browser.launch tag omitempty
 WorkspaceCommand.browser.launch string
+WorkspaceCommand.browser.save_within_ms tag omitempty
+WorkspaceCommand.browser.save_within_ms int64

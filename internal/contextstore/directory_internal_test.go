@@ -1,6 +1,7 @@
 package contextstore
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -136,5 +137,63 @@ func TestALinkedDirectoryIsNeverFollowed(t *testing.T) {
 
 	if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
 		t.Errorf("something was written where the link leads: %v (%v)", entries, err)
+	}
+}
+
+// A READ ANSWERS ONLY A DURABLE NAME: an object whose directory cannot be synced is not
+// answered, since a version made READY on a name a crash would undo is lost; and a read
+// past its caller's bound stops between reads.
+func TestAReadAnswersOnlyADurableName(t *testing.T) {
+	t.Parallel()
+
+	d, err := NewDirectory(filepath.Join(t.TempDir(), "contexts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := []byte("sealed")
+	f, err := os.CreateTemp(t.TempDir(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = f.Close() }()
+
+	if _, err := f.Write(body); err != nil {
+		t.Fatal(err)
+	}
+
+	sum := sha256.Sum256(body)
+
+	if err := d.Put(t.Context(), testKey, f, int64(len(body)), hex.EncodeToString(sum[:])); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	sync := d.inst.SyncDir
+	d.inst.SyncDir = func(string) error { return errors.New("the disk is gone") }
+
+	if r, _, err := d.Get(t.Context(), testKey); err == nil || errors.Is(err, ErrNoSuchObject) {
+		if r != nil {
+			_ = r.Close()
+		}
+
+		t.Errorf("a read whose directory could not be synced: %v, want it refused", err)
+	}
+
+	d.inst.SyncDir = sync
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	r, _, err := d.Get(ctx, testKey)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+
+	defer func() { _ = r.Close() }()
+
+	cancel()
+
+	if _, err := r.Read(make([]byte, 1)); !errors.Is(err, context.Canceled) {
+		t.Errorf("a read past its caller's bound: %v, want context.Canceled", err)
 	}
 }

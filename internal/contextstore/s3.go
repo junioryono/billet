@@ -78,9 +78,11 @@ func (s S3) GoString() string { return s.String() }
 // Identity is the bucket, where it is reached and its prefix, which a version records it
 // was kept in.
 func (s S3) Identity() string {
+	// THE ENDPOINT AS ITS REQUESTS NAME IT, so one written with a trailing slash is the same
+	// store.
 	where := s.cfg.Region
 	if s.cfg.Endpoint != "" {
-		where = s.cfg.Endpoint
+		where = strings.TrimSuffix(s.cfg.Endpoint, "/")
 	}
 
 	return "s3:" + where + "/" + s.cfg.Bucket + "/" + s.cfg.Prefix
@@ -268,11 +270,18 @@ func (s S3) Delete(ctx context.Context, key string) error {
 
 	defer func() { _ = response.Body.Close() }()
 
-	if response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusOK {
-		return s.refusalError("DELETE", key, awss3.ReadRefusal(response), response)
+	// ONLY S3'S OWN ANSWERS ARE PROOF: 204, which it gives a key it removed and one that held
+	// nothing alike, or NoSuchKey. Anything else, an unexplained 200 included, is not.
+	if response.StatusCode == http.StatusNoContent {
+		return nil
 	}
 
-	return nil
+	refusal := awss3.ReadRefusal(response)
+	if refusal.Absent() {
+		return nil
+	}
+
+	return s.refusalError("DELETE", key, refusal, response)
 }
 
 // refusalError names the cause when the answer carries one: the bucket's real region,

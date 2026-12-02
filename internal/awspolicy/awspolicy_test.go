@@ -901,11 +901,17 @@ func TestABrowserContextPolicyIsScopedToItsPrefix(t *testing.T) {
 		t.Fatalf("Build: %v", err)
 	}
 
+	var granted []Statement
+
 	for _, s := range wide.Statement {
-		if s.Sid == "BilletBrowserContextObjects" && !slices.Equal(s.Resource,
-			[]string{"arn:aws:s3:::billet-contexts/billet-browser-contexts/*/browser-contexts/*"}) {
-			t.Errorf("an account-wide policy's objects are %v", s.Resource)
+		if s.Sid == "BilletBrowserContextObjects" {
+			granted = append(granted, s)
 		}
+	}
+
+	if len(granted) != 1 || !slices.Equal(granted[0].Resource,
+		[]string{"arn:aws:s3:::billet-contexts/billet-browser-contexts/*/browser-contexts/*"}) {
+		t.Errorf("an account-wide policy grants the objects as %+v, want one statement on every deployment's", granted)
 	}
 
 	for name, c := range map[string]struct {

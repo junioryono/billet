@@ -224,12 +224,8 @@ func OpenStream(dek Key, deployment string, place ValuePlace, src io.Reader) (io
 		return nil, err
 	}
 
-	header := make([]byte, streamHeader)
-	if _, err := io.ReadFull(src, header); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, ErrStreamMalformed
-		}
-
+	header, err := readHeader(src)
+	if err != nil {
 		return nil, err
 	}
 
@@ -353,6 +349,34 @@ func (r Ring) SealStream(ctx context.Context, dataKey DataKeyPlace, wrapped stri
 	return SealStream(dek, r.deployment, place, dst)
 }
 
+// readHeader reads a stream's header whole. ONLY THE SOURCE'S OWN END IS A SHORT HEADER
+// (ErrStreamMalformed): a source that fails, even with io.ErrUnexpectedEOF, as a body cut
+// in transit does, says nothing of the stream, and its error is answered as it is.
+func readHeader(src io.Reader) ([]byte, error) {
+	header := make([]byte, streamHeader)
+
+	for n := 0; n < len(header); {
+		m, err := src.Read(header[n:])
+		n += m
+
+		switch {
+		case n == len(header):
+			return header, nil
+		case errors.Is(err, io.EOF):
+			return nil, ErrStreamMalformed
+		case err != nil:
+			return nil, err
+		}
+	}
+
+	return header, nil
+}
+
+// ErrDataKeyUnopened is a data key the ring could not unwrap, which says nothing of what
+// was sealed under it: a caller judging a sealed object tells it from one that does not
+// authenticate. It is also ErrWrongKey, which it was before.
+var ErrDataKeyUnopened = errors.New("sealing: the data key could not be unwrapped")
+
 // OpenStream opens a stream sealed under the data key wrapped for dataKey, for the
 // place, as OpenValue opens a value.
 func (r Ring) OpenStream(ctx context.Context, dataKey DataKeyPlace, wrapped string, place ValuePlace,
@@ -364,7 +388,7 @@ func (r Ring) OpenStream(ctx context.Context, dataKey DataKeyPlace, wrapped stri
 
 	dek, err := r.dataKey(ctx, dataKey, wrapped)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrDataKeyUnopened, err)
 	}
 
 	return OpenStream(dek, r.deployment, place, src)

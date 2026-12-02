@@ -458,6 +458,16 @@ func (c *Controller) Pass(ctx context.Context) error {
 		}
 
 		open[cmp.ID] = true
+
+		// A CONTEXT'S SESSION ON A WORKER OF ITS OWN, started here and never behind its host's:
+		// its push and its save each move up to a whole profile and are held to its save's
+		// bound, which no other session's step, and no busy host, may spend.
+		if s.ContextID != "" {
+			c.startSessionWorker(ctx, cmp.Node, s.ID, cmp.ID)
+
+			continue
+		}
+
 		byNode[cmp.Node] = append(byNode[cmp.Node], sessionAndCompute{s, cmp})
 	}
 
@@ -531,15 +541,6 @@ func (c *Controller) work(ctx context.Context, node string, work []sessionAndCom
 
 	for i := range work {
 		w := &work[i]
-
-		// A CONTEXT'S SESSION ON A WORKER OF ITS OWN: its push and its save each move up to a
-		// whole profile, and are held to its save's bound, which no other session on its
-		// host waits behind.
-		if w.s.ContextID != "" {
-			c.startSessionWorker(ctx, node, w.s.ID, w.cmp.ID)
-
-			continue
-		}
 
 		if err := c.freshStep(ctx, w.s.ID, w.cmp.ID); err != nil && ctx.Err() == nil {
 			c.log.Warn("a browser session's step did not finish; a later pass asks again", "session", w.s.ID,

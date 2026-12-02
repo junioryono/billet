@@ -122,7 +122,7 @@ func (d *Directory) Put(ctx context.Context, key string, body *os.File, size int
 	_, err = d.inst.InstallNew(dir, filepath.Base(path), 0o600, func(w io.Writer) error {
 		h := sha256.New()
 
-		n, err := io.Copy(io.MultiWriter(w, h), io.NewSectionReader(body, 0, size))
+		n, err := io.Copy(io.MultiWriter(w, h), &heeding{ctx: ctx, r: io.NewSectionReader(body, 0, size)})
 		if err != nil {
 			return fmt.Errorf("contextstore: copy %s: %w", key, err)
 		}
@@ -149,7 +149,7 @@ func (d *Directory) Put(ctx context.Context, key string, body *os.File, size int
 }
 
 // Get opens key's file, which must be a regular file on an ordinary filesystem.
-func (d *Directory) Get(_ context.Context, key string) (io.ReadCloser, int64, error) {
+func (d *Directory) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
 	path, err := d.path(key)
 	if err != nil {
 		return nil, 0, err
@@ -172,8 +172,40 @@ func (d *Directory) Get(_ context.Context, key string) (io.ReadCloser, int64, er
 		return nil, 0, fmt.Errorf("contextstore: %s is larger than %d bytes, which no version is", key, MaxObject)
 	}
 
-	return f, info.Size(), nil
+	// ONLY A DURABLE NAME IS ANSWERED: an earlier put may have linked it and never synced its
+	// directory, and a version made READY on a name a crash would undo is lost.
+	if dir := filepath.Dir(path); d.inst.SyncDirectory(dir) != nil {
+		_ = f.Close()
+
+		return nil, 0, fmt.Errorf("contextstore: sync %s before reading %s", dir, key)
+	}
+
+	return &heedingFile{heeding: heeding{ctx: ctx, r: f}, f: f}, info.Size(), nil
 }
+
+// heeding reads r until ctx ends, so a copy or a read-back held at a slow disk stops at
+// its caller's bound between reads.
+type heeding struct {
+	ctx context.Context //nolint:containedctx // a reader has no other way to be told its bound
+	r   io.Reader
+}
+
+func (h *heeding) Read(p []byte) (int, error) {
+	if err := h.ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	return h.r.Read(p)
+}
+
+// heedingFile is an object read until its caller's context ends.
+type heedingFile struct {
+	heeding
+
+	f *os.File
+}
+
+func (h *heedingFile) Close() error { return h.f.Close() }
 
 // Delete removes key's file; one already gone is gone. The emptied directories above it
 // are left, since a context's next version may be written there.

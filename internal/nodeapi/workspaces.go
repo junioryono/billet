@@ -224,6 +224,11 @@ type BrowserStart struct {
 	// replaced the one that started it asks the engine for that launch's pack, which a stop
 	// already made keeps for it. Only a save carries it.
 	Launch string `json:"launch,omitempty"`
+	// SaveWithin is the time, in milliseconds, left to a save's bound when the plane sent it
+	// (CommandBrowserSave, from VersionBrowserContexts): the node holds the engine's stop to
+	// it, so a save the plane will have given up on never holds the node's command loop. Only
+	// a save carries it; zero is no bound of the plane's.
+	SaveWithin int64 `json:"save_within_ms,omitempty"`
 }
 
 // BrowserProfile is a saved browser profile on the wire: a pack's size and its SHA-256,

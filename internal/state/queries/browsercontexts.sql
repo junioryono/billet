@@ -162,3 +162,10 @@ DELETE FROM browser_context_versions
      OR (state = 'failed' AND id <> (SELECT n.id FROM browser_context_versions n
                                       WHERE n.context_id = browser_context_versions.context_id
                                       ORDER BY n.created_at DESC, n.id DESC LIMIT 1)));
+
+-- name: EndBrowserSessionPersist :execrows
+-- A persisting session told it is released without its save: it persists no more, so no
+-- save of it begins later and its context has no writer.
+UPDATE browser_sessions
+   SET persist = 0
+ WHERE id = @id AND persist = 1;

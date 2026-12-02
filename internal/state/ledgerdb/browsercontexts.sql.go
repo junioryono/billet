@@ -23,6 +23,22 @@ func (q *Queries) CountStandingBrowserContextsOfApplication(ctx context.Context,
 	return column_1, err
 }
 
+const endBrowserSessionPersist = `-- name: EndBrowserSessionPersist :execrows
+UPDATE browser_sessions
+   SET persist = 0
+ WHERE id = $1 AND persist = 1
+`
+
+// A persisting session told it is released without its save: it persists no more, so no
+// save of it begins later and its context has no writer.
+func (q *Queries) EndBrowserSessionPersist(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, endBrowserSessionPersist, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const failSavingVersionOfSession = `-- name: FailSavingVersionOfSession :execrows
 UPDATE browser_context_versions
    SET state = 'failed', reason = $1, settled_at = $2

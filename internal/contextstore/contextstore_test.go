@@ -396,6 +396,23 @@ func TestAConflictIsNotAnObjectAlreadyWritten(t *testing.T) {
 		t.Errorf("a 409 put: %v, want a refusal that is not ErrObjectExists", err)
 	}
 
+	slashed, err := contextstore.NewS3(config.ObjectStoreS3{Bucket: "billet-contexts", Region: "us-east-1",
+		Endpoint: "https://objects.example.internal/"}, plainSource{key: "k", secret: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bare, err := contextstore.NewS3(config.ObjectStoreS3{Bucket: "billet-contexts", Region: "us-east-1",
+		Endpoint: "https://objects.example.internal"}, plainSource{key: "k", secret: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ONE ENDPOINT WRITTEN TWO WAYS IS ONE STORE.
+	if slashed.Identity() != bare.Identity() {
+		t.Errorf("an endpoint with a trailing slash is %q and without one %q", slashed.Identity(), bare.Identity())
+	}
+
 	if s.Identity() == "" || !strings.Contains(s.Identity(), "billet-contexts") {
 		t.Errorf("the bucket's identity is %q", s.Identity())
 	}
@@ -548,5 +565,36 @@ func TestABucketWritesEachVersionEncryptedAndOnce(t *testing.T) {
 				t.Errorf("the put was signed over %q, want the body's digest %q", got, digest)
 			}
 		})
+	}
+}
+
+// A DELETE IS PROVED ONLY BY S3'S OWN ANSWERS: 204, or NoSuchKey; an unexplained 200 and a
+// bare 404 prove nothing gone.
+func TestABucketDeleteIsProvedOnlyByItsOwnAnswers(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		answer func(w http.ResponseWriter)
+		gone   bool
+	}{
+		"204":                {func(w http.ResponseWriter) { w.WriteHeader(http.StatusNoContent) }, true},
+		"NoSuchKey":          {func(w http.ResponseWriter) { writeError(w, http.StatusNotFound, "NoSuchKey") }, true},
+		"an unexplained 200": {func(w http.ResponseWriter) { w.WriteHeader(http.StatusOK) }, false},
+		"a bare 404":         {func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) }, false},
+	} {
+		f := &fakeS3{objects: map[string][]byte{}, answer: func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodDelete {
+				return false
+			}
+
+			c.answer(w)
+
+			return true
+		}}
+
+		err := newS3(t, f).Delete(t.Context(), key(t))
+		if gone := err == nil; gone != c.gone {
+			t.Errorf("%s: a delete answered %v, want gone %t", name, err, c.gone)
+		}
 	}
 }

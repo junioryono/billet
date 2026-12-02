@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sync"
+	"time"
 
 	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/guestbrowser"
@@ -120,6 +121,16 @@ func (r *Runner) browserSave(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		out.Saved = &nodeapi.BrowserSaved{NothingKept: true}
 
 		return nil
+	}
+
+	// HELD TO WHAT THE PLANE HAS LEFT OF ITS BOUND: past it the plane has released the session
+	// without its save, and a stop still waiting would hold this node's command loop for
+	// nothing.
+	if within := cmd.Browser.SaveWithin; within > 0 {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(within)*time.Millisecond)
+		defer cancel()
 	}
 
 	launch, err := r.launchOf(ctx, host, cmd.Compute, name, session, cmd.Browser.Launch)
@@ -343,15 +354,15 @@ func (r *Runner) sweepProfiles(ctx context.Context) {
 		return
 	}
 
-	first := r.profilesSwept.CompareAndSwap(false, true)
-
 	for _, e := range entries {
 		m := spoolName.FindStringSubmatch(e.Name())
 
 		switch {
 		case len(m) == 3 && computes[m[1]] == workspace.KindBrowserSession:
 			continue
-		case len(m) != 3 && (!first || !durablefile.IsStagingName(e.Name())):
+		case len(m) != 3 && (!durablefile.IsStagingName(e.Name()) || !r.earlier(e)):
+			// A STAGED WRITE OF THIS PROCESS'S may be in flight; an earlier one's never finishes,
+			// and goes at any sweep, so one whose removal failed is tried again.
 			continue
 		}
 
@@ -359,6 +370,14 @@ func (r *Runner) sweepProfiles(ctx context.Context) {
 			r.log.Warn("could not remove a browser profile no session holds", "file", e.Name(), "error", err)
 		}
 	}
+}
+
+// earlier says e was last written before this process's runner was made; one that cannot
+// be read is not said to be.
+func (r *Runner) earlier(e fs.DirEntry) bool {
+	info, err := e.Info()
+
+	return err == nil && info.ModTime().Before(r.born)
 }
 
 // openBrowserProfile serves a profile stream (#1023): a session's saved pack to the plane,

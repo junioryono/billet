@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -389,10 +390,19 @@ func TestAProfileStreamReachesOnlyABrowserSessionsSpool(t *testing.T) {
 }
 
 // A NODE'S RECOVERY REMOVES THE PROFILES NO SESSION HERE HOLDS AND KEEPS A SESSION'S OWN:
-// on its first recovery, before it has taken any command, what an earlier process left
-// staged goes too; on a later one, a staged file may be a save of this process's own still
-// being written, and stays; a file that is no spool of billet's stays always; and a ledger
-// that cannot say removes nothing.
+// what an earlier process left staged goes too, at any recovery; a staged file written
+// since this process began may be its own save still being written, and stays; a file
+// that is no spool of billet's stays always; and a ledger that cannot say removes nothing.
+// older makes name look written an hour before this test's runner was made.
+func older(t *testing.T, dir, name string) {
+	t.Helper()
+
+	then := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, name), then, then); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestARecoveryRemovesProfilesNoSessionHolds(t *testing.T) {
 	t.Parallel()
 
@@ -436,6 +446,7 @@ func TestARecoveryRemovesProfilesNoSessionHolds(t *testing.T) {
 			node, &fakeJIT{setID: 7}, newBrowsingHost(t, &fakeEngine{}), nil, WithBrowserProfiles(dir))
 
 		write(t, dir, heldSpool, goneSpool, ".durable-1", "notes.txt")
+		older(t, dir, ".durable-1")
 
 		if err := r.Recover(t.Context()); err != nil {
 			t.Fatalf("Recover: %v", err)
@@ -445,8 +456,10 @@ func TestARecoveryRemovesProfilesNoSessionHolds(t *testing.T) {
 			t.Fatalf("after the first recovery %v are left, want %v", got, want)
 		}
 
-		// A LATER RECOVERY LEAVES WHAT IS STAGED, which may be this process's own save.
-		write(t, dir, goneSpool, ".durable-2")
+		// A LATER RECOVERY LEAVES WHAT THIS PROCESS STAGED, which may be its own save, and
+		// removes what an earlier one staged, which no write finishes.
+		write(t, dir, goneSpool, ".durable-2", ".durable-3")
+		older(t, dir, ".durable-3")
 
 		if err := r.Recover(t.Context()); err != nil {
 			t.Fatalf("Recover: %v", err)
@@ -473,4 +486,74 @@ func TestARecoveryRemovesProfilesNoSessionHolds(t *testing.T) {
 			t.Errorf("a sweep whose ledger could not say left %v, want everything", got)
 		}
 	})
+}
+
+// A PUSHED PROFILE GOES WITH A START THAT WILL NEVER BE: an engine that refuses for good
+// ends its fork, nothing started is proved, no destroy follows, and the pack pushed for it
+// is removed then rather than left until a recovery.
+func TestAPushedProfileGoesWithAStartThatWillNeverBe(t *testing.T) {
+	t.Parallel()
+
+	pack := []byte("a signed-in profile")
+	r, launch := profilingRunner(t, newBrowsingHost(t, &fakeEngine{startErr: guestbrowser.ErrChromeAbsent}))
+	launch.Browser.Profile = &nodeapi.BrowserProfile{}
+	*launch.Browser.Profile = profileOfBytes(pack)
+
+	load, err := openProfile(t, r, launch, nodeapi.ProfileLoad, profileOfBytes(pack))
+	if err != nil {
+		t.Fatalf("open a load: %v", err)
+	}
+
+	if verdict := loadOver(t, load, pack); verdict != nodeapi.ProfileLoaded {
+		t.Fatalf("the pack was answered %q", verdict)
+	}
+
+	path, err := r.profilePath(launch.Compute, launch.Browser.Session, profileLoaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, launch, false)
+	if res.OK || res.Workspace == nil || !res.Workspace.NothingStarted {
+		t.Fatalf("a start the engine refused for good answered %+v (%s), want nothing started", res.Workspace,
+			res.Error)
+	}
+
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("after a start proved never to be, its pushed profile is still there: %v", err)
+	}
+}
+
+// A SAVE IS HELD TO WHAT ITS PLANE HAS LEFT OF ITS BOUND: an engine whose stop never answers
+// keeps the node's command no longer than the save says, and is could-not-tell, never a
+// pack and never nothing kept.
+func TestASaveIsHeldToItsBound(t *testing.T) {
+	t.Parallel()
+
+	// RELEASED BEFORE THE TEST'S CLEANUPS, which wait for the engine's held stop.
+	hold := make(chan struct{})
+	defer close(hold)
+
+	engine := &fakeEngine{pack: []byte("a profile"), stopHold: hold}
+	r, launch := profilingRunner(t, newBrowsingHost(t, engine))
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, launch, false); !res.OK {
+		t.Fatalf("the launch failed: %s", res.Error)
+	}
+
+	save := saveOf(launch)
+	save.Browser.SaveWithin = 200
+
+	answered := make(chan nodeapi.CommandResult, 1)
+
+	go func() { answered <- r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserSave, save, false) }()
+
+	select {
+	case res := <-answered:
+		if res.OK || res.Workspace == nil || res.Workspace.Saved != nil {
+			t.Errorf("a save past its bound answered %+v (%s), want could-not-tell", res.Workspace, res.Error)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("a save whose engine never answered held the node past its bound")
+	}
 }

@@ -43,6 +43,14 @@ type gatedProvider struct {
 	// signalled once when a Destroy reaches the gate.
 	hold    chan struct{}
 	entered chan struct{}
+	// holdName, when set, holds only the Destroy of the instance of that name; every other
+	// goes through.
+	holdName string
+
+	// elsewhere, when set, hides from List an instance it says runs on another node: two
+	// nodes on one simulated machine would otherwise each list the other's VMMs and sweep
+	// them as orphans, which no real host sees, since its provider lists only what runs on it.
+	elsewhere func(ctx context.Context, name string) bool
 
 	// requestOnlyOn makes every Destroy answer TeardownRequested and remove
 	// nothing, a backend that accepted the request and proved nothing, and
@@ -55,6 +63,42 @@ type gatedProvider struct {
 // called again with false.
 func (g *gatedProvider) requestOnly(on bool) { g.requestOnlyOn.Store(on) }
 
+// listOnly hides from List what elsewhere says runs on another node.
+func (g *gatedProvider) listOnly(elsewhere func(ctx context.Context, name string) bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	g.elsewhere = elsewhere
+}
+
+// holdDestroysOf arms the gate for the instance named name alone: an orphan's or another
+// job's destroy meanwhile is neither held nor taken for it.
+func (g *gatedProvider) holdDestroysOf(name string) (entered <-chan struct{}, release func()) {
+	entered, release = g.holdDestroys()
+
+	g.mu.Lock()
+	g.holdName = name
+	g.mu.Unlock()
+
+	return entered, release
+}
+
+// named says the instance id is the one named name.
+func (g *gatedProvider) named(ctx context.Context, id, name string) bool {
+	instances, err := g.Provider.List(ctx)
+	if err != nil {
+		return false
+	}
+
+	for _, inst := range instances {
+		if inst.ID == id {
+			return inst.Name == name
+		}
+	}
+
+	return false
+}
+
 // holdDestroys arms the gate. The first Destroy to arrive signals entered and
 // waits until release is closed.
 func (g *gatedProvider) holdDestroys() (entered <-chan struct{}, release func()) {
@@ -63,17 +107,30 @@ func (g *gatedProvider) holdDestroys() (entered <-chan struct{}, release func())
 
 	g.hold = make(chan struct{})
 	g.entered = make(chan struct{}, 1)
+	g.holdName = ""
 
 	return g.entered, sync.OnceFunc(func() { close(g.hold) })
 }
 
 func (g *gatedProvider) List(ctx context.Context) ([]*provider.Instance, error) {
 	instances, err := g.Provider.List(ctx)
-	if err == nil {
-		g.inventoryReads.Add(1)
+	if err != nil {
+		return nil, err
 	}
 
-	return instances, err
+	g.inventoryReads.Add(1)
+
+	g.mu.Lock()
+	elsewhere := g.elsewhere
+	g.mu.Unlock()
+
+	if elsewhere != nil {
+		instances = slices.DeleteFunc(instances, func(inst *provider.Instance) bool {
+			return elsewhere(ctx, inst.Name)
+		})
+	}
+
+	return instances, nil
 }
 
 // awaitInventoryRead waits until the node has listed the host at least once
@@ -99,8 +156,12 @@ func (g *gatedProvider) awaitInventoryRead(t *testing.T, baseline int64) {
 
 func (g *gatedProvider) Destroy(ctx context.Context, id string) (provider.Teardown, error) {
 	g.mu.Lock()
-	hold, entered := g.hold, g.entered
+	hold, entered, name := g.hold, g.entered, g.holdName
 	g.mu.Unlock()
+
+	if hold != nil && name != "" && !g.named(ctx, id, name) {
+		hold = nil
+	}
 
 	if hold != nil {
 		select {

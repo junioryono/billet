@@ -818,7 +818,57 @@ func TestAVersionSealedUnderAnotherDataKeyIsNeverReady(t *testing.T) {
 		t.Errorf("the refused version reads %+v, %v; want failed as another key's", got, err)
 	}
 
+	if got := sessionOf(t, a, s.ID); !strings.Contains(got.Detail, "released without its save") ||
+		!strings.Contains(got.Detail, "not the one it was sealed under") {
+		t.Errorf("the session whose save was refused reads %q, want it released without its save", got.Detail)
+	}
+
 	if view := contextOf(t, a, c.ID); view.Context.ReadyVersion != "" || view.Context.Pinned != "" {
 		t.Errorf("a refused version moved its context: %+v", view.Context)
 	}
+}
+
+// A SAVE A SESSION WAS TOLD IT LOST IS LOST FOR GOOD: once released without its save, no
+// save of it begins later, whatever bound a later pass or controller holds it to, and its
+// context has no writer, so another session may persist it at once.
+func TestALostSaveIsNeverBegunLater(t *testing.T) {
+	a, epoch := newContextAllocator(t, nil)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	ring, _, keyID := keyed(t, a)
+	c := newContext(t, a, app, "user-1")
+	dk := withDataKey(t, a, ring, keyID, c.ID)
+
+	s := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+
+	if err := a.RequestBrowserRelease(t.Context(), s.ID, browser.ReleaseExplicit, "application"); err != nil {
+		t.Fatalf("RequestBrowserRelease: %v", err)
+	}
+
+	if err := a.ReleasedWithoutSave(t.Context(), s.ID, "its bound passed before a data key could be had"); err != nil {
+		t.Fatalf("ReleasedWithoutSave: %v", err)
+	}
+
+	versionID, err := newLeaseID()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.BeginContextSave(t.Context(), ContextSave{SessionID: s.ID, VersionID: versionID,
+		ObjectKey: "objects/" + versionID, Store: testStore, DataKeyID: dk.ID,
+		SaveBy: time.Now().Add(time.Hour)}); !errors.Is(err, ErrBrowserContextRefused) {
+		t.Errorf("a save begun after the session was told it lost it = %v, want ErrBrowserContextRefused", err)
+	}
+
+	got := sessionOf(t, a, s.ID)
+	if got.Persist || !strings.Contains(got.Detail, "released without its save") {
+		t.Errorf("the session reads persist %t, %q", got.Persist, got.Detail)
+	}
+
+	if view := contextOf(t, a, c.ID); view.Writer != nil {
+		t.Errorf("a session that lost its save is still its context's writer: %+v", view.Writer)
+	}
+
+	// ANOTHER PERSISTING SESSION IS ITS WRITER NOW.
+	runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
 }

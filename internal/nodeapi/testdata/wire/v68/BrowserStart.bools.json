@@ -7,7 +7,8 @@
       "size": 549167551,
       "digest": "BrowserStart.profile.digest"
     },
-    "launch": "BrowserStart.launch"
+    "launch": "BrowserStart.launch",
+    "save_within_ms": 773558172
   },
   "BrowserStart.open": {
     "session": "BrowserStart.session",
@@ -17,6 +18,7 @@
       "size": 549167551,
       "digest": "BrowserStart.profile.digest"
     },
-    "launch": "BrowserStart.launch"
+    "launch": "BrowserStart.launch",
+    "save_within_ms": 773558172
   }
 }

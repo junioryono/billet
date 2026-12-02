@@ -3,6 +3,7 @@ package browserctl
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +35,18 @@ type fakeProfiles struct {
 	pullErr  error
 	pushErr  error
 	dataKeys int
+	// pullLeft and pushLeft are the time left to each call's deadline as it was made, and
+	// none for a call given no deadline.
+	pullLeft, pushLeft []time.Duration
+}
+
+// leftOf is the time left to ctx's deadline, or -1 for a context with none.
+func leftOf(ctx context.Context) time.Duration {
+	if d, ok := ctx.Deadline(); ok {
+		return time.Until(d)
+	}
+
+	return -1
 }
 
 func (p *fakeProfiles) DataKey(ctx context.Context, contextID string) (string, error) {
@@ -64,11 +77,13 @@ func (p *fakeProfiles) ObjectKey(contextID, versionID string) (string, error) {
 	return "objects/" + contextID + "/" + versionID, nil
 }
 
-func (p *fakeProfiles) Push(_ context.Context, _ string, _ browser.Session, v browser.Version) (
+func (p *fakeProfiles) Push(ctx context.Context, _ string, _ browser.Session, v browser.Version) (
 	nodeapi.BrowserProfile, error,
 ) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	p.pushLeft = append(p.pushLeft, leftOf(ctx))
 
 	if p.pushErr != nil {
 		return nodeapi.BrowserProfile{}, p.pushErr
@@ -79,9 +94,11 @@ func (p *fakeProfiles) Push(_ context.Context, _ string, _ browser.Session, v br
 	return nodeapi.BrowserProfile{Size: v.PlainSize, Digest: v.PlainDigest}, nil
 }
 
-func (p *fakeProfiles) Pull(_ context.Context, _ string, _ browser.Session, v browser.Version) (int64, error) {
+func (p *fakeProfiles) Pull(ctx context.Context, _ string, _ browser.Session, v browser.Version) (int64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	p.pullLeft = append(p.pullLeft, leftOf(ctx))
 
 	if p.pullErr != nil {
 		return 0, p.pullErr
@@ -187,8 +204,10 @@ func TestAPersistingReleaseSavesBeforeItsStopAndTheNextStartsFromIt(t *testing.T
 
 	h.pass(t)
 
-	launch, _, _ := h.wire.lastOf(nodeapi.CommandBrowserLaunch)
-	if launch.Browser.Profile != nil || !launch.Browser.Learn || launch.Browser.Identity != h.context.Chosen {
+	// EVEN A FIRST START, which restores nothing, goes only to a node that can save it.
+	launch, firstFence, _ := h.wire.lastOf(nodeapi.CommandBrowserLaunch)
+	if launch.Browser.Profile != nil || !launch.Browser.Learn || launch.Browser.Identity != h.context.Chosen ||
+		firstFence.MinWire != nodeapi.VersionBrowserContexts {
 		t.Fatalf("a context's first start carried %+v, want its own identity, learning, from no profile",
 			launch.Browser)
 	}
@@ -249,6 +268,19 @@ func TestAPersistingReleaseSavesBeforeItsStopAndTheNextStartsFromIt(t *testing.T
 		t.Errorf("the next start was pushed %v, want the READY version", pushed)
 	}
 
+	// THE PUSH WAS HELD TO ITS SESSION'S START, and the pull to its save's bound.
+	h.profiles.mu.Lock()
+	pushLeft, pullLeft := slices.Clone(h.profiles.pushLeft), slices.Clone(h.profiles.pullLeft)
+	h.profiles.mu.Unlock()
+
+	if len(pushLeft) != 1 || pushLeft[0] <= 0 || pushLeft[0] > config.DefaultBrowserStartTimeout {
+		t.Errorf("the push was given %v, want at most its start's %s", pushLeft, config.DefaultBrowserStartTimeout)
+	}
+
+	if len(pullLeft) != 1 || pullLeft[0] <= 0 || pullLeft[0] > 2*time.Minute {
+		t.Errorf("the pull was given %v, want at most its save's 2m", pullLeft)
+	}
+
 	launch, fence, _ = h.wire.lastOf(nodeapi.CommandBrowserLaunch)
 	if launch.Browser.Profile == nil || launch.Browser.Profile.Digest != savedDigest || launch.Browser.Learn ||
 		launch.Browser.Identity != v.Context.Pinned || fence.MinWire != nodeapi.VersionBrowserContexts {
@@ -304,6 +336,14 @@ func TestASaveThatNeverSettlesReleasesWithoutIt(t *testing.T) {
 
 	if n := h.wire.count(nodeapi.CommandWorkspaceDestroy); n != 0 {
 		t.Fatalf("a second short of its bound the VMM was destroyed %d times", n)
+	}
+
+	h.profiles.mu.Lock()
+	last := h.profiles.pullLeft[len(h.profiles.pullLeft)-1]
+	h.profiles.mu.Unlock()
+
+	if last <= 0 || last > time.Second {
+		t.Errorf("a second short of its bound the pull was given %s, want at most that second", last)
 	}
 
 	h.advance(2 * time.Second)
@@ -497,5 +537,51 @@ func TestASweepRemovesTheObjectsNothingNeeds(t *testing.T) {
 
 	if _, _, removed := h.profiles.calls(); len(removed) != 1 {
 		t.Errorf("a second sweep removed %v, want nothing more", removed)
+	}
+}
+
+// A CONTEXT'S SESSION IS NEVER CARRIED BEHIND ITS HOST'S OTHER SESSIONS: with its host busy
+// with another session's step, a pass still carries its save, which would otherwise spend
+// its bound waiting.
+func TestAContextsSaveIsNeverBehindItsHost(t *testing.T) {
+	t.Parallel()
+
+	h := newContextHarness(t)
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, ContextID: h.context.ID, Persist: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	h.pass(t)
+
+	cmp, err := h.a.WorkspaceCompute(t.Context(), s.ComputeID)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	// ITS HOST HELD BY ANOTHER SESSION'S STEP.
+	h.c.mu.Lock()
+	h.c.busy[cmp.Node] = true
+	h.c.mu.Unlock()
+
+	if err := h.c.Release(t.Context(), s.ID, browser.ReleaseExplicit, "application"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	h.pass(t)
+
+	if n := h.wire.count(nodeapi.CommandBrowserSave); n != 1 {
+		t.Errorf("with its host busy, the session's save was asked %d times, want once", n)
+	}
+
+	// THE SAVE CARRIES WHAT IS LEFT OF ITS BOUND, all of it on a clock that has not moved.
+	if body, fence, ok := h.wire.lastOf(nodeapi.CommandBrowserSave); !ok || body.Browser == nil ||
+		body.Browser.SaveWithin != (2 * time.Minute).Milliseconds() || fence.MinWire != nodeapi.VersionBrowserContexts {
+		t.Errorf("the save was sent %+v fenced %+v, want its whole bound at the contexts' wire", body.Browser, fence)
+	}
+
+	if v := h.view(t); v.Ready == nil {
+		t.Errorf("with its host busy, the context reads %s with no READY version", v.Status)
 	}
 }

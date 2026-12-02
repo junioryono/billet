@@ -10,3 +10,5 @@ BrowserStart.profile.size int64
 BrowserStart.profile.digest string
 BrowserStart.launch tag omitempty
 BrowserStart.launch string
+BrowserStart.save_within_ms tag omitempty
+BrowserStart.save_within_ms int64

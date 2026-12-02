@@ -140,6 +140,21 @@ func TestASourcesFailureIsNeverTheStreamsEnd(t *testing.T) {
 		}
 	}
 
+	// NOR IS IT A HEADER THAT IS NOT BILLET'S: a source failing inside the header, or before
+	// it, is its own failure, never ErrStreamMalformed; only its own end is a short header.
+	for _, cut := range []int{0, 7, header - 1} {
+		_, err := sealing.OpenStream(dek, deployment, streamPlace,
+			&cutReader{r: bytes.NewReader(sealed[:cut]), err: io.ErrUnexpectedEOF})
+		if !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, sealing.ErrStreamMalformed) {
+			t.Errorf("a source failing at %d inside the header: %v, want its own failure", cut, err)
+		}
+
+		if _, err := sealing.OpenStream(dek, deployment, streamPlace, bytes.NewReader(sealed[:cut])); !errors.Is(err,
+			sealing.ErrStreamMalformed) {
+			t.Errorf("a stream ending at %d inside its header: %v, want ErrStreamMalformed", cut, err)
+		}
+	}
+
 	// A FLIPPED BIT IN THE SECOND SEGMENT hands out the first and nothing of the second.
 	flipped := bytes.Clone(sealed)
 	flipped[header+segment+3] ^= 1
@@ -412,19 +427,26 @@ func TestTheRingSealsAndOpensAStreamUnderItsOwnersDataKey(t *testing.T) {
 		t.Fatalf("wrap the other owner's key: %v", err)
 	}
 
-	before := looked.Load()
+	// A RING THAT HAS LOOKED UP NOTHING YET, so a key it holds from before is no answer.
+	var freshLooked atomic.Int64
 
-	if _, err := ring.SealStream(t.Context(), foreign, foreignWrapped, streamPlace, io.Discard); err == nil ||
+	fresh := sealing.NewRing(filepath.Dir(dir), deployment, func(id string) (string, error) {
+		freshLooked.Add(1)
+
+		return fingerprints(id)
+	})
+
+	if _, err := fresh.SealStream(t.Context(), foreign, foreignWrapped, streamPlace, io.Discard); err == nil ||
 		!strings.Contains(err.Error(), "only under its own owner's data key") {
 		t.Errorf("a stream sealed under another owner's data key: %v, want the owner's refusal", err)
 	}
 
-	if _, err := ring.OpenStream(t.Context(), foreign, foreignWrapped, streamPlace,
+	if _, err := fresh.OpenStream(t.Context(), foreign, foreignWrapped, streamPlace,
 		bytes.NewReader(out.Bytes())); !errors.Is(err, sealing.ErrWrongKey) {
 		t.Errorf("opened under another owner's data key: %v, want ErrWrongKey", err)
 	}
 
-	if n := looked.Load() - before; n != 0 {
+	if n := freshLooked.Load(); n != 0 {
 		t.Errorf("another owner's data key was looked up %d times, want refused before", n)
 	}
 }
