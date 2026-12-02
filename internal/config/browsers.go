@@ -116,6 +116,26 @@ func (b *BrowsersConfig) FitsGoldenShape(vcpu int, memory ByteSize) error {
 	return nil
 }
 
+// MaxBrowserImage is the longest image a browser golden may boot: its scope, "browser:"
+// and the image, is at most 256 bytes, as a node records one.
+const MaxBrowserImage = 256 - len("browser:")
+
+// BrowserImageScoped says a browser golden of image has a scope a node can record:
+// printable ASCII, at most MaxBrowserImage bytes.
+func BrowserImageScoped(image string) bool {
+	if image == "" || len(image) > MaxBrowserImage {
+		return false
+	}
+
+	for i := range len(image) {
+		if image[i] < 0x20 || image[i] > 0x7e {
+			return false
+		}
+	}
+
+	return true
+}
+
 // validateBrowsers checks `server.browsers`.
 func (c *Config) validateBrowsers() []error {
 	if c.Server == nil || c.Server.Browsers == nil {
@@ -187,6 +207,11 @@ func (c *Config) validateBrowsers() []error {
 			errs = append(errs, fmt.Errorf("%s %q has surrounding whitespace", where, image))
 		case seen[image]:
 			errs = append(errs, fmt.Errorf("%s %q is listed twice", where, image))
+		case !BrowserImageScoped(image):
+			// ITS GOLDEN'S SCOPE IS "browser:" AND IT, which a node records beside the golden's
+			// disk and compares exactly: printable ASCII, at most 256 bytes.
+			errs = append(errs, fmt.Errorf("%s is more than %d bytes or holds a byte outside printable ASCII, so "+
+				"its golden's scope could not be recorded", where, MaxBrowserImage))
 		}
 
 		seen[image] = true

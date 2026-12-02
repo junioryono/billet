@@ -89,7 +89,8 @@ WorkspaceCommand.deliveries[].secrets.entries slice
 WorkspaceCommand.deliveries[].secrets.entries[].target string
 WorkspaceCommand.deliveries[].secrets.entries[].name string
 WorkspaceCommand.deliveries[].secrets.entries[].value pointer
-WorkspaceCommand.deliveries[].secrets.entries[].value bytes
+WorkspaceCommand.deliveries[].secrets.entries[].value.b pointer
+WorkspaceCommand.deliveries[].secrets.entries[].value.b bytes
 WorkspaceCommand.browser tag omitempty
 WorkspaceCommand.browser pointer
 WorkspaceCommand.browser.session string

@@ -967,3 +967,125 @@ func TestTheNewestPlaceableGoldenIsChosen(t *testing.T) {
 		t.Errorf("the session starts from golden %s (%v), want the newest %s", s.GoldenID, err, g.ID)
 	}
 }
+
+// AN ANSWER THAT CARRIES NO OBSERVATION IS NO ABSENCE: a find answered OK with nothing
+// in it starts the run of absences again, so two absences around it, across the grace,
+// prove nothing.
+func TestAFindThatSaysNothingIsNoAbsence(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID, IdleTimeout: 30 * time.Minute})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	h.pass(t)
+
+	var answers []nodeapi.CommandResult
+
+	absent := nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{}}
+	answers = append(answers, absent, nodeapi.CommandResult{OK: true}, absent)
+
+	h.wire.mu.Lock()
+	h.wire.answer[nodeapi.CommandWorkspaceFind] = func(nodeapi.WorkspaceCommand) nodeapi.CommandResult {
+		next := answers[0]
+		if len(answers) > 1 {
+			answers = answers[1:]
+		}
+
+		return next
+	}
+	h.wire.mu.Unlock()
+
+	for range 3 {
+		h.advance(90 * time.Second)
+
+		_ = h.passed(t) //nolint:errcheck // the find that says nothing is a pass that says so
+	}
+
+	if got := h.session(t, s.ID); got.State != browser.StateRunning {
+		t.Errorf("absences around a find that said nothing ended the session: %s", got.State)
+	}
+}
+
+// A START'S ANSWER THAT SAYS NOTHING OF ITS BROWSER IS NO START: the session stays
+// starting, charged, and is asked again.
+func TestAStartThatSaysNothingOfItsBrowserIsNoStart(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	h.wire.mu.Lock()
+	h.wire.answer[nodeapi.CommandBrowserLaunch] = func(nodeapi.WorkspaceCommand) nodeapi.CommandResult {
+		return nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{Browser: &nodeapi.BrowserStarted{}}}
+	}
+	h.wire.mu.Unlock()
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if err := h.passed(t); err == nil {
+		t.Error("a start that said nothing of its browser was a pass that said nothing")
+	}
+
+	if got := h.session(t, s.ID); got.State != browser.StateStarting {
+		t.Errorf("a start that said nothing of its browser left the session %s, want starting", got.State)
+	}
+}
+
+// A RELEASE ASKED WHILE A START IS IN FLIGHT KEEPS THE START IT PROVED: the session ran,
+// so it ends released, with what its engine verified, and never as failed.
+func TestAReleaseDuringAStartKeepsTheStart(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	var id string
+
+	h.wire.mu.Lock()
+	h.wire.answer[nodeapi.CommandBrowserLaunch] = func(b nodeapi.WorkspaceCommand) nodeapi.CommandResult {
+		// THE APPLICATION ASKS FOR ITS RELEASE while the node is starting its browser.
+		if err := h.a.RequestBrowserRelease(t.Context(), id, browser.ReleaseExplicit, "application"); err != nil {
+			t.Errorf("RequestBrowserRelease: %v", err)
+		}
+
+		return aStartedBrowser(b)
+	}
+	h.wire.mu.Unlock()
+
+	s, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	id = s.ID
+
+	h.pass(t)
+	h.pass(t)
+
+	got := h.session(t, s.ID)
+	if got.State != browser.StateReleased || got.Launch != "launch-1" || got.Reason != browser.ReleaseExplicit {
+		t.Errorf("a session released during its start reads %s launch %q for %q, want released with its launch",
+			got.State, got.Launch, got.Reason)
+	}
+}
+
+// A GOLDEN BUILT BEFORE THE SHAPE'S LIMITS WERE LOWERED STARTS NO NEW SESSION.
+func TestAGoldenPastTheShapesLimitsStartsNoSession(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	narrower, err := NewRequests(h.a, &config.BrowsersConfig{GoldenImages: []string{image}, MaxVCPU: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := narrower.Start(t.Context(), StartRequest{ApplicationID: h.app.ID}); !errors.Is(err, ErrNoGolden) {
+		t.Errorf("a start under a lowered max_vcpu = %v, want ErrNoGolden", err)
+	}
+}

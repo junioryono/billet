@@ -108,9 +108,13 @@ const (
 	ReasonRules = "rules"
 	// ReasonStore is a set the guest could not write to its ramfs.
 	ReasonStore = "store"
+	// ReasonConflict is a set of the identity the guest holds with other contents: a
+	// controller numbering from a ledger restored behind the guest, which asks again with
+	// the next number.
+	ReasonConflict = "conflict"
 )
 
-var reasons = map[string]bool{ReasonMalformed: true, ReasonRules: true, ReasonStore: true}
+var reasons = map[string]bool{ReasonMalformed: true, ReasonRules: true, ReasonStore: true, ReasonConflict: true}
 
 // Answer is a receiver's answer to one set.
 type Answer struct {
@@ -160,7 +164,12 @@ type wireEntry struct {
 func encode(s Set) ([]byte, error) {
 	w := wireSet{Epoch: s.Epoch, Sequence: s.Sequence, Entries: make([]wireEntry, 0, len(s.Entries))}
 	for _, e := range s.Entries {
-		w.Entries = append(w.Entries, wireEntry{Target: string(e.Target), Name: e.Name, Value: e.Value.Reveal()})
+		value := e.Value.Reveal()
+		if value == nil {
+			value = []byte{}
+		}
+
+		w.Entries = append(w.Entries, wireEntry{Target: string(e.Target), Name: e.Name, Value: value})
 	}
 
 	body, err := marshal(w)
@@ -225,8 +234,20 @@ func decode(r *bufio.Reader) (Set, error) {
 		return Set{}, errors.New("guestsecrets: the set is not one JSON object of a set's fields")
 	}
 
-	if dec.More() {
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return Set{}, errors.New("guestsecrets: the set is followed by more")
+	}
+
+	// WHAT THE SENDER ALWAYS WRITES IS REQUIRED: a set with no entries named is no
+	// withdrawal, and an entry with no value is none of an empty one.
+	if w.Entries == nil {
+		return Set{}, errors.New("guestsecrets: the set names no entries")
+	}
+
+	for _, e := range w.Entries {
+		if e.Value == nil {
+			return Set{}, errors.New("guestsecrets: an entry carries no value")
+		}
 	}
 
 	s := Set{Epoch: w.Epoch, Sequence: w.Sequence, Entries: make([]workspacesecret.Delivered, 0, len(w.Entries))}

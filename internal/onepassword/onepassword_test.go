@@ -715,8 +715,25 @@ func TestAnOpAnotherUserCouldReplaceIsNeverRun(t *testing.T) {
 		t.Errorf("the op others could write was started: %v", err)
 	}
 
-	if got, err := (Runner{Path: inSticky, Max: 64}).Read(t.Context(), tok(t), field); err != nil || string(got) != "v" {
-		t.Errorf("an op in a sticky directory: %q, %v; want it run", got, err)
+	// OP'S OWN DIRECTORY STICKY is refused: another user takes op's name the moment its
+	// owner replaces op. A private directory beneath a sticky one is run.
+	if _, err := (Runner{Path: inSticky, Max: 64}).Read(t.Context(), tok(t), field); !errors.Is(err, ErrUntrustedOp) {
+		t.Errorf("an op whose own directory is sticky: %v, want ErrUntrustedOp", err)
+	}
+
+	beneath := filepath.Join(sticky, "private")
+	if err := os.Mkdir(beneath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	underSticky := filepath.Join(beneath, "op")
+	if err := forkSafeWriteFile(underSticky, []byte("#!/bin/sh\nprintf v\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := (Runner{Path: underSticky, Max: 64}).Read(t.Context(), tok(t), field); err != nil ||
+		string(got) != "v" {
+		t.Errorf("an op in a private directory beneath a sticky one: %q, %v; want it run", got, err)
 	}
 }
 
@@ -833,5 +850,38 @@ func TestAnOpWithASecondNameIsNeverRun(t *testing.T) {
 
 	if _, err := os.Stat(dir + "/args"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("an op with two names was started: %v", err)
+	}
+}
+
+// OP'S HOME IS NEVER MADE WHERE ANOTHER USER COULD RENAME IT: a temporary directory
+// others may write, and that is not sticky, could have the home replaced between its
+// making and its removal, so nothing is made there; a sticky one is used.
+func TestOpsHomeIsNeverMadeWhereAnotherUserCouldReplaceIt(t *testing.T) {
+	open := filepath.Join(realTempDir(t), "open")
+	if err := os.Mkdir(open, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("TMPDIR", open)
+
+	if h, err := newHome(); !errors.Is(err, ErrOpNotRun) || h != nil {
+		t.Errorf("a home under a directory others may write: %v, %v; want ErrOpNotRun", h, err)
+	}
+
+	if err := os.Chmod(open, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := newHome()
+	if err != nil {
+		t.Fatalf("a home under a sticky directory: %v", err)
+	}
+
+	if err := h.remove(); err != nil {
+		t.Errorf("remove: %v", err)
 	}
 }

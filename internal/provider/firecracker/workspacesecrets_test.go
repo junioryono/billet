@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -374,9 +375,15 @@ func TestASetTheGuestsRulesRefuseIsNotReceived(t *testing.T) {
 		t.Fatalf("LaunchWorkspace: %v", err)
 	}
 
+	// AN OLDER GOLDEN'S RULES refuse a set with values, and take the empty set, as every
+	// rule does.
 	r.mu.Lock()
-	r.answer = func(guestsecrets.Set) guestsecrets.Answer {
-		return guestsecrets.Answer{Outcome: guestsecrets.Refused, Reason: guestsecrets.ReasonRules}
+	r.answer = func(s guestsecrets.Set) guestsecrets.Answer {
+		if len(s.Entries) > 0 {
+			return guestsecrets.Answer{Outcome: guestsecrets.Refused, Reason: guestsecrets.ReasonRules}
+		}
+
+		return guestsecrets.Answer{Outcome: guestsecrets.Applied}
 	}
 	r.mu.Unlock()
 
@@ -385,8 +392,23 @@ func TestASetTheGuestsRulesRefuseIsNotReceived(t *testing.T) {
 		t.Errorf("a set the guest's rules refuse = %+v, %v; want NotReceived", out, err)
 	}
 
+	// CLEARED OF WHAT IT HELD BEFORE, under the refused set's own number.
+	r.mu.Lock()
+	received := slices.Clone(r.received)
+	r.mu.Unlock()
+
+	if last := received[len(received)-1]; len(received) < 2 || len(last.Entries) != 0 || !last.Same(aSecretSet(2)) {
+		t.Errorf("after its rules refused a set, the guest was sent %v, want the empty set under its number", received)
+	}
+
 	// THE EMPTY SET REFUSED is no older golden's word, since every rule takes it: it is
 	// could-not-tell, never a set not received.
+	r.mu.Lock()
+	r.answer = func(guestsecrets.Set) guestsecrets.Answer {
+		return guestsecrets.Answer{Outcome: guestsecrets.Refused, Reason: guestsecrets.ReasonRules}
+	}
+	r.mu.Unlock()
+
 	empty := guestsecrets.Set{Epoch: 3, Sequence: 3}
 
 	if out, err := h.p.DeliverWorkspaceSecrets(t.Context(), theInstance, theWorkspaceID, empty); !errors.Is(err,

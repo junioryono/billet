@@ -453,6 +453,13 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 	// of an op the reap did not see end.
 	gone := reaped && groupGone(cmd.Process.Pid, cleanup)
 
+	// A GROUP NOT PROVED GONE AFTER OP WAS REAPED is one Drain reports: its id is free
+	// once op is reaped, so nothing may signal it again, and something op started may
+	// still hold the token.
+	if reaped && !gone {
+		gaveUp.Add(1)
+	}
+
 	switch {
 	case waitErr != nil || killErr != nil || !gone || !settled || copyErr != nil || ctx.Err() != nil:
 		out.clear()
@@ -547,6 +554,15 @@ func reap(cmd *exec.Cmd, deadline time.Time) (bool, error) {
 		// REAPED ONLY IF WAIT SAYS HOW OP ENDED: a failed wait reaps nothing.
 		return cmd.ProcessState != nil, err
 	case <-timer.C:
+		// THE WAITER GOES ON, and Drain waits for it: an op no kill reached still holds
+		// the token, and a process that exits before it is reaped never says so.
+		supervisors.Add(1)
+
+		go func() {
+			defer supervisors.Done()
+			<-done
+		}()
+
 		return false, errUnreaped
 	}
 }
@@ -579,6 +595,14 @@ func newHome() (*privateHome, error) {
 	parent, err := filepath.Abs(os.TempDir())
 	if err != nil {
 		return nil, fmt.Errorf("%w: a home for op", ErrOpNotRun)
+	}
+
+	// A PARENT NO OTHER USER CAN RENAME BILLET'S HOME IN: writable by no other user, or
+	// sticky, so the home made there is the one used and removed.
+	pfi, err := os.Lstat(parent)
+	if err != nil || !pfi.IsDir() || !trustedEntry(pfi, true) {
+		return nil, fmt.Errorf("%w: the temporary directory is one another user could replace op's home in",
+			ErrOpNotRun)
 	}
 
 	path, err := os.MkdirTemp(parent, "billet-op-")
@@ -664,7 +688,12 @@ func checkOp(path string) error {
 		}
 
 		if i < len(parts)-1 {
-			if !fi.IsDir() || !trustedEntry(fi, true) {
+			// OP'S OWN DIRECTORY IS WRITABLE BY NO OTHER USER, sticky or not: a sticky one lets
+			// another user take op's name in the moment its owner replaces op, which an update
+			// does, between this check and the exec. A sticky directory higher up (/tmp) is
+			// accepted: the same opening there needs op's owner to remove or rename a
+			// directory of its own on the path, which no update of op does.
+			if !fi.IsDir() || !trustedEntry(fi, i < len(parts)-2) {
 				return ErrUntrustedOp
 			}
 
@@ -692,9 +721,10 @@ func links(fi os.FileInfo) uint64 {
 	return uint64(st.Nlink)
 }
 
-// trustedEntry is a file or a directory owned by root or by this process's user
-// and writable by no other user, a directory writable by others only when sticky.
-func trustedEntry(fi os.FileInfo, dir bool) bool {
+// trustedEntry is a file or a directory owned by root or by this process's user and
+// writable by no other user, or, where sticky says so, a directory writable by others
+// only when sticky.
+func trustedEntry(fi os.FileInfo, sticky bool) bool {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok || (st.Uid != 0 && int(st.Uid) != os.Getuid()) {
 		return false
@@ -704,5 +734,5 @@ func trustedEntry(fi os.FileInfo, dir bool) bool {
 		return true
 	}
 
-	return dir && fi.Mode()&os.ModeSticky != 0
+	return sticky && fi.IsDir() && fi.Mode()&os.ModeSticky != 0
 }

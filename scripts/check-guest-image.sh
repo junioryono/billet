@@ -481,7 +481,7 @@ check_browser_engine() {
 	done
 	local -a dirs=() linked=() files=()
 
-	if [ ! -f "$unit" ] || [ -L "$unit" ] || ! grep -Fxq 'ExecStart=/opt/billet/bin/billet guest browser serve' "$unit"; then
+	if [ ! -f "$unit" ] || [ -L "$unit" ] || ! grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest browser serve' "$unit"; then
 		fail "no billet-guest-browser.service of its own running billet guest browser serve; a guest
         asked for a browser could not start one"
 		return 0
@@ -516,7 +516,7 @@ check_browser_engine() {
 			if (section == "[Unit]" && key == "Description") next
 			if (section == "[Service]" && ((key == "Type" && value == "exec") || (key == "Restart" && value == "no") ||
 				(key == "StandardOutput" && value == "journal") || (key == "StandardError" && value == "journal") ||
-				(key == "ExecStart" && value == "/opt/billet/bin/billet guest browser serve"))) next
+				(key == "ExecStart" && value == "/usr/libexec/billet/billet guest browser serve"))) next
 			bad = "key " key
 		}
 		END {
@@ -541,7 +541,7 @@ check_browser_engine() {
 	# be added after the gate read it; and none of them is a link the gate would follow
 	# on the host.
 	local -a guarded=("$unit" "$root/etc/systemd/system" "$root/etc/systemd" "$root/etc" "$root"
-		"$root/opt/billet/bin/billet" "$root/opt/billet/bin" "$root/opt/billet" "$root/opt")
+		"$root/usr/libexec/billet/billet" "$root/usr/libexec/billet" "$root/usr/libexec")
 	for d in "$root/usr/local/lib/systemd/system" "$root/usr/local/lib/systemd" "$root/usr/local/lib" \
 		"$root/usr/local" "$root/usr/lib/systemd/system" "$root/usr/lib/systemd" "$root/usr/lib" "$root/usr"; do
 		{ [ -e "$d" ] || [ -L "$d" ]; } && guarded+=("$d")
@@ -841,7 +841,7 @@ check_filesystem_ready() {
 # place the build gets them: Ubuntu's base, billet's own build and the runner's
 # tarball. An image built with one of them from the other machine boots, and then
 # fails when the agent execs it, inside a guest nobody has a console for.
-ELF_BINARIES=(/usr/bin/env /opt/billet/bin/billet /home/runner/runner/bin/Runner.Listener)
+ELF_BINARIES=(/usr/bin/env /usr/libexec/billet/billet /home/runner/runner/bin/Runner.Listener)
 
 # check_image_machine passes or fails the gate on the image mounted at $1 being of
 # this machine: the manifest, when one is named, says so, and each of ELF_BINARIES is:
@@ -1550,7 +1550,7 @@ else
 fi
 GUEST_ATTACH_UNIT="$MNT/etc/systemd/system/billet-guest-attach.service"
 if [ -f "$GUEST_ATTACH_UNIT" ] &&
-	grep -Fxq 'ExecStart=/opt/billet/bin/billet guest attach-serve' "$GUEST_ATTACH_UNIT"; then
+	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest attach-serve' "$GUEST_ATTACH_UNIT"; then
 	pass "the terminal server is a unit of its own, which outlives the runner"
 else
 	fail "no billet-guest-attach.service running billet guest attach-serve; a job on a tier with
@@ -1559,12 +1559,27 @@ fi
 
 GUEST_ATTACH_WORKSPACE_UNIT="$MNT/etc/systemd/system/billet-guest-attach-workspace.service"
 if [ -f "$GUEST_ATTACH_WORKSPACE_UNIT" ] &&
-	grep -Fxq 'ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout' \
+	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest attach-serve --dir /run/billet/checkout --secrets /run/billet/secrets' \
 		"$GUEST_ATTACH_WORKSPACE_UNIT"; then
-	pass "a workspace's terminal server is a unit of its own, starting in its checkout"
+	pass "a workspace's terminal server is a unit of its own, starting in its checkout with its secrets"
 else
-	fail "no billet-guest-attach-workspace.service running billet guest attach-serve in the checkout;
-        a workspace could not be attached to"
+	fail "no billet-guest-attach-workspace.service running billet guest attach-serve in the checkout
+        with the workspace's secrets; a workspace could not be attached to"
+fi
+
+# THE SECRETS' RECEIVER (#1008, ADR-043): a unit of its own, root's, which only a fork's
+# hold starts and waits for, so it is wanted by no target; a guest without it proves a
+# barrier revision that says it receives secrets, and every fork of its golden is refused.
+GUEST_SECRETS_UNIT="$MNT/etc/systemd/system/billet-guest-secrets.service"
+if [ -f "$GUEST_SECRETS_UNIT" ] && [ ! -L "$GUEST_SECRETS_UNIT" ] &&
+	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest secrets serve' "$GUEST_SECRETS_UNIT" &&
+	grep -Fxq 'Type=notify' "$GUEST_SECRETS_UNIT" && ! grep -q '^\[Install\]' "$GUEST_SECRETS_UNIT" &&
+	! grep -q '^User=' "$GUEST_SECRETS_UNIT" &&
+	[ -z "$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" -name 'billet-guest-secrets.service' -path '*.wants/*' 2>/dev/null)" ]; then
+	pass "a workspace's secrets have a receiver of their own, root's, which only a fork's hold starts"
+else
+	fail "no billet-guest-secrets.service of its own running billet guest secrets serve, waited for
+        and enabled nowhere; a fork of a golden built from this image would never be released"
 fi
 
 DOCKER_CACHE="$MNT/usr/local/bin/billet-docker-cache"
@@ -1691,25 +1706,28 @@ fi
 # THE BUILD CACHES NEED BILLET INSIDE THE GUEST: the go command runs it as
 # GOCACHEPROG and Bazel as its credential helper. The agent configures neither
 # without the binary, so a missing one is a tier that silently builds cold.
-GUEST_BILLET="$MNT/opt/billet/bin/billet"
-if [ -x "$GUEST_BILLET" ] && [ -s "$GUEST_BILLET" ] &&
-	grep -Fq 'exec /opt/billet/bin/billet cache credential-helper "$@"' \
-		"$MNT/opt/billet/bin/bazel-credential-helper" &&
-	grep -Fq 'runner_env+=("GOCACHEPROG=$GUEST_BILLET cache gocacheprog")' "$AGENT" &&
+GUEST_BILLET="$MNT/usr/libexec/billet/billet"
+if [ -x "$GUEST_BILLET" ] && [ -s "$GUEST_BILLET" ] && [ ! -L "$GUEST_BILLET" ] &&
+	grep -Fq 'exec /usr/libexec/billet/billet cache credential-helper "$@"' \
+		"$MNT/usr/libexec/billet/bazel-credential-helper" &&
+	[ -x "$MNT/usr/libexec/billet/bazel-credential-helper" ] &&
+	[ "$(readlink "$MNT/opt/billet/bin/billet")" = /usr/libexec/billet/billet ] &&
+	[ "$(readlink "$MNT/opt/billet/bin/bazel-credential-helper")" = /usr/libexec/billet/bazel-credential-helper ] &&
+	grep -Fq 'runner_env+=("GOCACHEPROG=$JOB_BILLET cache gocacheprog")' "$AGENT" &&
 	grep -Fq 'build --credential_helper=' "$AGENT" &&
-	grep -Fq 'helper = $GUEST_BILLET cache git-credential' "$AGENT"; then
+	grep -Fq 'helper = $JOB_BILLET cache git-credential' "$AGENT"; then
 	pass "billet is in the guest for the go, bazel and git caches"
 else
-	fail "no billet at /opt/billet/bin/billet, no bazel credential helper beside it, or an
-        agent that does not configure them; a tier with the go, bazel or git cache would
-        build cold"
+	fail "no billet at /usr/libexec/billet/billet, no bazel credential helper beside it, no
+        link to each from /opt/billet/bin, or an agent that does not configure them; a
+        tier with the go, bazel or git cache would build cold"
 fi
 
 # A GOLDEN BUILD HOLDS BEFORE IT READS ANYTHING PER-LEASE (ADR-017, #508), through
 # billet in the guest. An agent that cannot hold is a golden build its node can never
 # capture, and a fork that is never released.
 if [ -x "$GUEST_BILLET" ] && grep -Fq 'hold=$(fetch hold-for-capture)' "$AGENT" &&
-	grep -Fq '"${GUEST_BILLET:-/opt/billet/bin/billet}" guest hold' "$AGENT"; then
+	grep -Fq '"${GUEST_BILLET:-/usr/libexec/billet/billet}" guest hold' "$AGENT"; then
 	pass "the agent holds a golden build for its capture through billet guest hold"
 else
 	fail "the agent does not hold a golden build for its capture, or billet is not in the

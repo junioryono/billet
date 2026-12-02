@@ -868,6 +868,28 @@ func TestAClientRefusedChannelsThroughAKeyExchangeCannotStopTheGateway(t *testin
 
 	var asked atomic.Int32
 
+	// THE ASKING IS JOINED LAST, after the proxy's own cleanup has closed both of its
+	// sockets: cleanups run last-registered-first, so this one, registered before the
+	// proxy, runs after it. Joined before it, an OpenChannel whose request the deaf proxy
+	// held stayed blocked on a far end still open, and the package ran to its 35-minute
+	// timeout (#1142). Bounded, so a regression fails here, naming itself.
+	var asking sync.WaitGroup
+
+	t.Cleanup(func() {
+		joined := make(chan struct{})
+
+		go func() {
+			asking.Wait()
+			close(joined)
+		}()
+
+		select {
+		case <-joined:
+		case <-time.After(30 * time.Second):
+			t.Error("a channel request was still asking 30 s after the client and the proxy closed")
+		}
+	})
+
 	signer, line := newKey(t)
 	g := startGateway(t, []string{line}, func(c *Config) {
 		c.rekeyThreshold = 256
@@ -889,12 +911,7 @@ func TestAClientRefusedChannelsThroughAKeyExchangeCannotStopTheGateway(t *testin
 
 	proxy.deafen()
 
-	var asking sync.WaitGroup
-
-	t.Cleanup(func() {
-		client.Close()
-		asking.Wait()
-	})
+	t.Cleanup(func() { _ = client.Close() })
 
 	for range maxRepliesOwed + 240 {
 		asking.Go(func() {

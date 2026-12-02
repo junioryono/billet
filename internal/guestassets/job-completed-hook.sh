@@ -9,7 +9,7 @@
 # command included. `billet guest flush` waits at most 2 s for the monitor's answer
 # and exits 0 either way; timeout holds the whole hook to 4 s whatever it does.
 exec </dev/null >/dev/null 2>&1
-billet=/opt/billet/bin/billet
+billet=/usr/libexec/billet/billet
 if [ -x "$billet" ]; then
 	timeout -k 1 3 "$billet" guest flush || true
 fi

@@ -110,10 +110,12 @@ func (p *Provider) pushSecretsLocked(ctx context.Context, j jail, res resources,
 		return provider.SecretsOutcome{Held: &held}, nil
 	case guestsecrets.Refused:
 		// A SET THE GUEST'S OWN RULES REFUSE is a golden whose billet is older than the
-		// controller's rules, and asking again changes nothing: it runs without the set,
-		// answered as one that cannot receive it, which names the golden to rebuild.
+		// controller's rules, and asking again changes nothing: it is cleared of the set it
+		// held before, under the refused set's own number, which the guest has not held, and
+		// only then answered as one that cannot receive it, which names the golden to
+		// rebuild. A clear that is not answered is could-not-tell.
 		if answer.Reason == guestsecrets.ReasonRules && len(set.Entries) > 0 {
-			return provider.SecretsOutcome{NotReceived: true}, nil
+			return p.clearRefusedLocked(ctx, j, res, set)
 		}
 
 		return provider.SecretsOutcome{}, fmt.Errorf("firecracker: %s's receiver refused its secrets (%s): %w", j.id,
@@ -123,6 +125,27 @@ func (p *Provider) pushSecretsLocked(ctx context.Context, j jail, res resources,
 		return provider.SecretsOutcome{}, fmt.Errorf("firecracker: %s's receiver refused its secrets (%s): %w", j.id,
 			answer.Reason, errSecretsUnanswered)
 	}
+}
+
+// clearRefusedLocked pushes the empty set under set's identity to a guest whose rules
+// refused set, so nothing it held before stays readable.
+func (p *Provider) clearRefusedLocked(ctx context.Context, j jail, res resources, set guestsecrets.Set) (
+	provider.SecretsOutcome, error,
+) {
+	stream, err := p.dialReceiver(ctx, j, res)
+	if err != nil {
+		return provider.SecretsOutcome{}, fmt.Errorf("%w: clear a guest whose rules refused its set: %w",
+			errSecretsUnanswered, err)
+	}
+	defer stream.Close()
+
+	answer, err := guestsecrets.Push(ctx, stream, guestsecrets.Set{Epoch: set.Epoch, Sequence: set.Sequence})
+	if err != nil || answer.Outcome != guestsecrets.Applied {
+		return provider.SecretsOutcome{}, fmt.Errorf("firecracker: %s refused its set by its rules, and its clear "+
+			"was not taken: %w", j.id, errors.Join(err, errSecretsUnanswered))
+	}
+
+	return provider.SecretsOutcome{NotReceived: true}, nil
 }
 
 // dialReceiver reaches the secrets' receiver in j's guest, asking again for a short

@@ -132,7 +132,7 @@ func TestTheReceiversUnitIsWaitedForAndSharesTheGuestsMounts(t *testing.T) {
 	unit, _, _ := strings.Cut(rest, "\nUNIT\n")
 
 	for _, want := range []string{"Type=notify", "NotifyAccess=main", "Restart=always",
-		"ExecStart=/opt/billet/bin/billet guest secrets serve"} {
+		"ExecStart=/usr/libexec/billet/billet guest secrets serve"} {
 		if !strings.Contains(unit, "\n"+want+"\n") {
 			t.Errorf("the receiver's unit lacks %s:\n%s", want, unit)
 		}
@@ -150,7 +150,20 @@ func TestTheReceiversUnitIsWaitedForAndSharesTheGuestsMounts(t *testing.T) {
 	}
 
 	if !strings.Contains(string(raw),
-		"ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout --secrets /run/billet/secrets") {
+		"ExecStart=/usr/libexec/billet/billet guest attach-serve --dir /run/billet/checkout --secrets /run/billet/secrets") {
 		t.Error("a workspace's terminal is not given the secrets' store")
+	}
+	// THE GATE INSISTS ON THE RECEIVER'S UNIT AS THE BUILD WRITES IT, waited for and enabled
+	// nowhere: an image without it would prove a revision whose forks are never released.
+	gate, err := os.ReadFile("check-guest-image.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, want := range []string{"billet-guest-secrets.service", "'ExecStart=/usr/libexec/billet/billet guest secrets serve'",
+		"'Type=notify'", "-path '*.wants/*'"} {
+		if !strings.Contains(string(gate), want) {
+			t.Errorf("check-guest-image.sh does not hold the receiver's unit as the build writes it: no %s", want)
+		}
 	}
 }
