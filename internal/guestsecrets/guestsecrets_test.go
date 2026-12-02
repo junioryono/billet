@@ -178,6 +178,10 @@ func TestAFrameThatIsNotOneSetIsRefusedUnapplied(t *testing.T) {
 		"an unknown field":  framed(`{"epoch":1,"sequence":1,"entries":[],"more":1}`),
 		"two values":        framed(body + `{}`),
 		"not json":          framed(`epoch=1`),
+		"no entries named":  framed(`{"epoch":1,"sequence":1}`),
+		"null entries":      framed(`{"epoch":1,"sequence":1,"entries":null}`),
+		"an entry no value": framed(`{"epoch":1,"sequence":1,"entries":[{"target":"env","name":"A"}]}`),
+		"a stray delimiter": framed(body + `]`),
 	} {
 		answer := receiveRaw(t, frame, func(Set) Answer {
 			t.Errorf("%s: apply was asked", name)

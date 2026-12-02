@@ -72,7 +72,9 @@
             {
               "target": "WorkspaceCommand.deliveries[0].secrets.entries[0].target",
               "name": "WorkspaceCommand.deliveries[0].secrets.entries[0].name",
-              "value": "V29ya3NwYWNlQ29tbWFuZC5kZWxpdmVyaWVzWzBdLnNlY3JldHMuZW50cmllc1swXS52YWx1ZQ=="
+              "value": {
+                "b": "V29ya3NwYWNlQ29tbWFuZC5kZWxpdmVyaWVzWzBdLnNlY3JldHMuZW50cmllc1swXS52YWx1ZS5i"
+              }
             }
           ]
         }
@@ -157,7 +159,9 @@
             {
               "target": "WorkspaceCommand.deliveries[0].secrets.entries[0].target",
               "name": "WorkspaceCommand.deliveries[0].secrets.entries[0].name",
-              "value": "V29ya3NwYWNlQ29tbWFuZC5kZWxpdmVyaWVzWzBdLnNlY3JldHMuZW50cmllc1swXS52YWx1ZQ=="
+              "value": {
+                "b": "V29ya3NwYWNlQ29tbWFuZC5kZWxpdmVyaWVzWzBdLnNlY3JldHMuZW50cmllc1swXS52YWx1ZS5i"
+              }
             }
           ]
         }

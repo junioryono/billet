@@ -226,7 +226,9 @@
             {
               "target": "Command.workspace.deliveries[0].secrets.entries[0].target",
               "name": "Command.workspace.deliveries[0].secrets.entries[0].name",
-              "value": "Q29tbWFuZC53b3Jrc3BhY2UuZGVsaXZlcmllc1swXS5zZWNyZXRzLmVudHJpZXNbMF0udmFsdWU="
+              "value": {
+                "b": "Q29tbWFuZC53b3Jrc3BhY2UuZGVsaXZlcmllc1swXS5zZWNyZXRzLmVudHJpZXNbMF0udmFsdWUuYg=="
+              }
             }
           ]
         }

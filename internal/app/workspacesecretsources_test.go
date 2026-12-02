@@ -184,6 +184,8 @@ func TestASyncThatCannotReadEveryValueKeepsThemAllStale(t *testing.T) {
 		"not a target's": {values: map[string]string{opRef("second"): "a\x00b"}, want: "not one its target holds",
 			read: 2},
 		"absent from vault": {values: map[string]string{}, want: "the source's CLI read no value", read: 1},
+		"holds its source's token": {values: map[string]string{opRef("second"): "backup: ops_first\n"},
+			want: "holds its source's own token", read: 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a, ring, db, src := sourceLedger(t)

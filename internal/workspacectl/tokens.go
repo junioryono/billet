@@ -116,8 +116,12 @@ type computeTokens struct {
 	// once the guest is proved cleared or GitHub proves the owner again, never by an
 	// answer GitHub did not give (#1008).
 	withdrawOwed bool
-	// seeded says withdrawOwed was read from the ledger's record of a refusal once.
-	seeded bool
+	// seeded says withdrawOwed was read from the ledger's record of a refusal once, and
+	// owedFromLedger that it is owed on that record alone, which a refusal the ledger
+	// kept past a proof (its clear written only once a token is delivered) can be: such
+	// a removal is sent only once GitHub has been asked again and has not proved the owner.
+	seeded         bool
+	owedFromLedger bool
 }
 
 // pendingRevocation is a token GitHub has not confirmed revoked, asked again at
@@ -292,26 +296,59 @@ func scrubbed(text string, deliveries nodeapi.WorkspaceDeliveries) string {
 		}
 
 		// A SECRET'S VALUE TOO, defence in depth: a node composes its own words, and a value
-		// too short to tell from them is left, since replacing it would garble the text. The
-		// longest first, so one that holds another is never cut by the shorter's replacement.
+		// too short to tell from them is left, since replacing it would garble the text.
 		if d.Secrets != nil {
 			var values []string
 
 			for _, e := range d.Secrets.Entries {
-				if e.Value != nil && len(*e.Value) >= minScrubbed {
-					values = append(values, string(*e.Value))
+				if e.Value != nil && e.Value.Len() >= minScrubbed {
+					values = append(values, string(e.Value.Reveal()))
 				}
 			}
 
-			slices.SortFunc(values, func(a, b string) int { return len(b) - len(a) })
-
-			for _, v := range values {
-				text = strings.ReplaceAll(text, v, "[redacted]")
-			}
+			text = redactAll(text, values)
 		}
 	}
 
 	return text
+}
+
+// redactAll replaces every byte of text any of values covers where it occurs, every
+// occurrence found in the text as it came, so values that hold or overlap one another
+// are redacted whole.
+func redactAll(text string, values []string) string {
+	covered := make([]bool, len(text))
+
+	for _, v := range values {
+		for at := 0; at <= len(text)-len(v); {
+			i := strings.Index(text[at:], v)
+			if i < 0 {
+				break
+			}
+
+			for j := at + i; j < at+i+len(v); j++ {
+				covered[j] = true
+			}
+
+			at += i + 1
+		}
+	}
+
+	var b strings.Builder
+
+	for i := range len(text) {
+		if !covered[i] {
+			b.WriteByte(text[i])
+
+			continue
+		}
+
+		if i == 0 || !covered[i-1] {
+			b.WriteString("[redacted]")
+		}
+	}
+
+	return b.String()
 }
 
 // minScrubbed is the shortest value scrubbed from a node's words.
@@ -370,6 +407,11 @@ func (c *Controller) mint(ctx context.Context, ws workspace.Workspace, cmp works
 	case err == nil:
 		st.live = append(st.live, liveToken{tok: tok})
 		st.retryAt, st.failures = time.Time{}, 0
+
+		// GITHUB'S LATEST WORD IS NOW A PROOF: no refused owner's removal is owed or sent from
+		// here, whether or not this token reaches the guest (#1008). What the owner is shown
+		// changes once it does.
+		st.refused, st.withdrawOwed, st.owedFromLedger = false, false, false
 
 		return tok, mintMinted
 	case why != "":
@@ -878,15 +920,16 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	if !st.seeded {
 		st.seeded = true
 
-		if ws.TokenRefusal != "" {
-			st.withdrawOwed = true
+		if ws.TokenRefusal != "" && !st.known {
+			st.withdrawOwed, st.owedFromLedger = true, true
 		}
 	}
 
 	// AN OWNER GITHUB'S LATEST WORD REFUSED KEEPS NO SECRETS (#1008): removed until its
 	// guest is proved cleared, at a pace of its own, whatever GitHub answers meanwhile short
-	// of proving the owner again.
-	if st.refused || st.withdrawOwed {
+	// of proving the owner again. One owed on the ledger's record alone waits for GitHub to
+	// be asked first, below.
+	if st.refused || (st.withdrawOwed && !st.owedFromLedger) {
 		if err := c.withdrawSecrets(ctx, ws, cmp, target, st); err != nil {
 			return err
 		}
@@ -916,6 +959,14 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		case mintRefused:
 			return c.withdrawSecrets(ctx, ws, cmp, target, st)
 		default:
+			// GITHUB DID NOT ANSWER: a removal the ledger's record owes is sent now, since
+			// nothing has proved the owner since that refusal.
+			if st.withdrawOwed {
+				st.owedFromLedger = false
+
+				return c.withdrawSecrets(ctx, ws, cmp, target, st)
+			}
+
 			return nil
 		}
 

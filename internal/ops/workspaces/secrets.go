@@ -12,8 +12,6 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"golang.org/x/term"
-
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/cli"
@@ -419,8 +417,20 @@ func valueFor(target workspacesecret.TargetKind, raw []byte) []byte {
 var ErrTypedSecret = errors.New("a value or a token is never typed at a terminal, where it would be shown: " +
 	"give it in a file, or on standard input from a pipe")
 
-// isTerminal reports whether f is a terminal.
-var isTerminal = func(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
+// fedInput reports whether f is proved to be fed by something other than a person
+// typing: a pipe, a socket or a regular file, by its own fstat. Anything else (a
+// terminal, any other character device, a directory) and a failed fstat are refused:
+// a terminal whose ioctl failed would otherwise show what is pasted at it.
+func fedInput(f *os.File) bool {
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+
+	t := fi.Mode().Type()
+
+	return t == os.ModeNamedPipe || t == os.ModeSocket || fi.Mode().IsRegular()
+}
 
 // readSecretValue reads a value from a regular file, or from standard input when it
 // is not a terminal, never from an argument. The caller clears what it answers.
@@ -438,7 +448,7 @@ func readSecretValue(env cli.Env, path string) ([]byte, error) {
 		defer func() { _ = f.Close() }()
 
 		r = f
-	} else if f, ok := r.(*os.File); ok && isTerminal(f) {
+	} else if f, ok := r.(*os.File); ok && !fedInput(f) {
 		return nil, ErrTypedSecret
 	}
 

@@ -9,12 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -37,6 +39,7 @@ const (
 	checkoutName = "checkout"
 	placedName   = "placed"
 	identityName = "identity"
+	digestName   = "digest"
 	manifestName = "manifest"
 	envName      = "env"
 	filesName    = "f"
@@ -109,6 +112,11 @@ func (s *Store) Apply(set Set) Answer {
 	switch {
 	case has && held.Newer(set):
 		return Answer{Outcome: Superseded, Held: Set{Epoch: held.Epoch, Sequence: held.Sequence}}
+	case has && held.Same(set) && s.heldDigest() != digest(set):
+		// THE SAME IDENTITY, OTHER CONTENTS: a controller numbering from a ledger restored
+		// behind this guest. Never answered as held: refused, so the controller asks again
+		// with the next number.
+		return Answer{Outcome: Refused, Reason: ReasonConflict}
 	case has && held.Same(set):
 		// THE SAME SET ASKED AGAIN, its answer lost: held already, its links placed again.
 	default:
@@ -216,9 +224,33 @@ func (s *Store) root() error {
 
 // isRamfs reports whether dir is a ramfs.
 func isRamfs(dir string) bool {
-	var fs unix.Statfs_t
+	var st unix.Statfs_t
 
-	return unix.Statfs(dir, &fs) == nil && uint64(fs.Type) == ramfsMagic //nolint:gosec // f_type is a magic number
+	return unix.Statfs(dir, &st) == nil && uint64(st.Type) == ramfsMagic
+}
+
+// digest is a set's contents as one hex string: every target, name and value, in order.
+func digest(set Set) string {
+	h := sha256.New()
+
+	for _, e := range set.Entries {
+		value := e.Value.Reveal()
+		_, _ = fmt.Fprintf(h, "%s\x00%d:%s\x00%d:", e.Target, len(e.Name), e.Name, len(value))
+		_, _ = h.Write(value)
+		clear(value)
+	}
+
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// heldDigest is the digest of the set the store holds, "" when it cannot be read.
+func (s *Store) heldDigest() string {
+	raw, err := readSmall(filepath.Join(s.Root, setName, digestName), 128)
+	if err != nil {
+		return ""
+	}
+
+	return string(raw)
 }
 
 // identity is the set the store holds, has false for none.
@@ -248,8 +280,18 @@ func (s *Store) identity() (Set, bool, error) {
 // one overwritten and removed.
 func (s *Store) write(set Set) error {
 	next := filepath.Join(s.Root, nextName)
+
+	// WHAT AN EARLIER WIPE LEFT is overwritten again, and never blocks this set: one that
+	// still cannot be is moved aside under a name of its own, and said.
+	s.wipeAside()
+
 	if err := wipe(next); err != nil {
-		return err
+		aside := filepath.Join(s.Root, asideName+strconv.FormatInt(time.Now().UnixNano(), 10))
+		if rerr := os.Rename(next, aside); rerr != nil {
+			return errors.Join(err, rerr)
+		}
+
+		s.Log.Warn("could not overwrite a set; it is moved aside and overwritten again later", "error", err)
 	}
 
 	if err := os.Mkdir(next, 0o711); err != nil {
@@ -304,6 +346,10 @@ func (s *Store) write(set Set) error {
 
 	identity := strconv.FormatInt(set.Epoch, 10) + " " + strconv.FormatInt(set.Sequence, 10) + "\n"
 	if err := writeRoot(filepath.Join(next, identityName), []byte(identity)); err != nil {
+		return err
+	}
+
+	if err := writeRoot(filepath.Join(next, digestName), []byte(digest(set))); err != nil {
 		return err
 	}
 
@@ -410,38 +456,51 @@ func (s *Store) writeRecord(name string, data []byte) error {
 	return nil
 }
 
+// wipeChunk is how much of a file wipe writes at once, so a value grown past any bound
+// costs no more memory than this to overwrite.
+const wipeChunk = 64 << 10
+
 // wipe overwrites every file under dir with zeros and removes dir: the guest's kernel
 // does not zero a freed page (INIT_ON_FREE is off), so a value removed and not
-// overwritten would stay in memory a later capture could hold.
+// overwritten would stay in memory a later capture could hold. Walked beneath dir alone
+// (os.Root), a dir that is a link refused, and every file overwritten that can be, the
+// errors joined, before dir is removed only when every one was.
 func wipe(dir string) error {
-	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 
-	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
-			return err
-		}
+	if err != nil {
+		return fmt.Errorf("guestsecrets: read a set to overwrite: %w", err)
+	}
 
-		// WRITABLE FIRST: a value is read-only to its owner, and the store only runs as root
-		// in a guest, where that is no bar; the directory is root's, so nothing swaps the
-		// file the walk found.
-		if err := os.Chmod(path, 0o600); err != nil {
-			return err
-		}
+	if !info.IsDir() {
+		return errors.New("guestsecrets: a set to overwrite is not a directory")
+	}
 
-		f, err := os.OpenFile(path, os.O_WRONLY|unix.O_NOFOLLOW, 0)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("guestsecrets: open a set to overwrite: %w", err)
+	}
+
+	var errs []error
+
+	walkErr := fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			errs = append(errs, err)
+
+			return nil
 		}
 
-		info, err := f.Stat()
-		if err == nil {
-			_, err = f.Write(make([]byte, info.Size()))
+		if d.Type().IsRegular() {
+			errs = append(errs, overwrite(root, path))
 		}
 
-		return errors.Join(err, f.Close())
+		return nil
 	})
+
+	err = errors.Join(append(errs, walkErr, root.Close())...)
 	if err != nil {
 		return fmt.Errorf("guestsecrets: overwrite a set: %w", err)
 	}
@@ -451,6 +510,69 @@ func wipe(dir string) error {
 	}
 
 	return nil
+}
+
+// overwrite writes zeros over the file at path beneath root, in chunks. Opened as it is:
+// the store runs as root in a guest, which writes a value read-only to its owner; only a
+// process that may not, a test's, is given the file's mode first.
+func overwrite(root *os.Root, path string) error {
+	f, err := root.OpenFile(path, os.O_WRONLY, 0)
+	if errors.Is(err, os.ErrPermission) {
+		if cerr := root.Chmod(path, 0o600); cerr != nil {
+			return errors.Join(err, cerr)
+		}
+
+		f, err = root.OpenFile(path, os.O_WRONLY, 0)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	// NO MORE THAN A VALUE MAY BE: every byte billet wrote is within the bound, so a
+	// file its owner grew past it, sparse or not, is overwritten to the bound and cut
+	// there, which frees every page past it without writing them.
+	info, err := f.Stat()
+	if err == nil {
+		zeros := make([]byte, wipeChunk)
+
+		for left := min(info.Size(), int64(maxWiped)); left > 0 && err == nil; left -= int64(len(zeros)) {
+			_, err = f.Write(zeros[:min(int64(len(zeros)), left)])
+		}
+
+		if info.Size() > int64(maxWiped) {
+			err = errors.Join(err, f.Truncate(int64(maxWiped)))
+		}
+	}
+
+	return errors.Join(err, f.Close())
+}
+
+// maxWiped is the most of one file a wipe overwrites: the largest a value or the
+// environment may be.
+const maxWiped = max(workspacesecret.MaxFileValue, workspacesecret.MaxEnvironment)
+
+// asideName prefixes a set an earlier wipe could not finish, moved aside.
+const asideName = "aside."
+
+// wipeAside overwrites and removes every set moved aside, saying what it still cannot.
+func (s *Store) wipeAside() {
+	entries, err := os.ReadDir(s.Root)
+	if err != nil {
+		s.Log.Warn("could not read the store for sets moved aside", "error", err)
+
+		return
+	}
+
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), asideName) {
+			continue
+		}
+
+		if err := wipe(filepath.Join(s.Root, e.Name())); err != nil {
+			s.Log.Warn("could not overwrite a set moved aside", "error", err)
+		}
+	}
 }
 
 // readSmall reads a file of the store's own, refusing one past most bytes.
@@ -548,7 +670,9 @@ func (s *Store) place() (int, error) {
 	}
 
 	unplaced := 0
-	placed := kept
+	// THE RECORD HOLDS WHAT IS PLACED FIRST, then what is kept for a later removal, never
+	// more than it is read back to.
+	var placed []placement
 
 	var excluded []string
 
@@ -556,6 +680,13 @@ func (s *Store) place() (int, error) {
 		dir := dirs[p.Root]
 		if dir == "" {
 			continue
+		}
+
+		// EVERY DECLARED CHECKOUT PATH STAYS EXCLUDED, placed or not: what stands there in
+		// place of billet's link is most often the owner's editor saving the value over it, a
+		// plaintext file `git add -A` must not take.
+		if p.Root == workspacesecret.RootCheckout {
+			excluded = append(excluded, p.Rel)
 		}
 
 		ok, err := s.placeLink(dir, p.Rel, s.target(p.ID))
@@ -570,11 +701,9 @@ func (s *Store) place() (int, error) {
 		}
 
 		placed = append(placed, p)
-
-		if p.Root == workspacesecret.RootCheckout {
-			excluded = append(excluded, p.Rel)
-		}
 	}
+
+	placed = append(placed, kept[:min(len(kept), max(0, workspacesecret.MaxEntries-len(placed)))]...)
 
 	if checkout != "" {
 		if err := s.exclude(checkout, excluded); err != nil {
@@ -774,7 +903,32 @@ func removeLink(dir, rel, target string) error {
 		return nil
 	}
 
-	if err := unix.Unlinkat(fd, base, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+	// MOVED ASIDE FIRST, THEN JUDGED, so an editor saving the owner's file over the link
+	// between the look and the removal never has that file removed: what was moved is
+	// removed only when it is billet's link, and anything else is put back, or, its name
+	// taken meanwhile, left beside it under the name it was moved to.
+	aside := ".billet-removing-" + base
+	if len(aside) > 255 {
+		aside = aside[:255]
+	}
+
+	if err := unix.Renameat2(fd, base, fd, aside, unix.RENAME_NOREPLACE); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+
+		return fmt.Errorf("move a link aside: %w", err)
+	}
+
+	if ours, _ := isLinkTo(fd, aside, target); !ours {
+		if err := unix.Renameat2(fd, aside, fd, base, unix.RENAME_NOREPLACE); err != nil {
+			return fmt.Errorf("put back what stood at a link's path, left as %s: %w", aside, err)
+		}
+
+		return nil
+	}
+
+	if err := unix.Unlinkat(fd, aside, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 		return fmt.Errorf("remove a link: %w", err)
 	}
 
