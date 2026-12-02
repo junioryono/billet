@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -751,6 +752,44 @@ func (p *Provider) UpdateRepositoryToken(ctx context.Context, instance, workspac
 	p.host.installLocked(r, &tok, tokenByRenewal)
 
 	return nil
+}
+
+// A running workspace's secrets reach the simulated guest here, as Firecracker's do.
+var _ provider.WorkspaceSecretsHolder = (*Provider)(nil)
+
+// DeliverWorkspaceSecrets hands a running workspace's guest its whole set of secrets,
+// refusing an instance that is not this deployment's workspace, as Firecracker's does: a
+// simulated guest holds the set's identity and names, never its values.
+func (p *Provider) DeliverWorkspaceSecrets(ctx context.Context, instance, workspace string, set guestsecrets.Set) (
+	provider.SecretsOutcome, error,
+) {
+	if err := ctx.Err(); err != nil {
+		return provider.SecretsOutcome{}, err
+	}
+
+	if err := set.Check(); err != nil {
+		return provider.SecretsOutcome{}, fmt.Errorf("simulated: %w", err)
+	}
+
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	r, ok := p.host.instances[instance]
+	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace || r.workspace != workspace {
+		return provider.SecretsOutcome{}, fmt.Errorf("simulated: there is no VMM %s of workspace %s to give its "+
+			"secrets", instance, workspace)
+	}
+
+	if r.secrets != nil && r.secrets.Newer(set) {
+		held := guestsecrets.Set{Epoch: r.secrets.Epoch, Sequence: r.secrets.Sequence}
+
+		return provider.SecretsOutcome{Held: &held}, nil
+	}
+
+	held := guestsecrets.Set{Epoch: set.Epoch, Sequence: set.Sequence}
+	r.secrets = &held
+
+	return provider.SecretsOutcome{}, nil
 }
 
 // installLocked hands r's guest tok, as via says, and keeps it in the host's history.

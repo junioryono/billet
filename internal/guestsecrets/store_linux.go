@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -216,9 +217,9 @@ func (s *Store) root() error {
 
 // isRamfs reports whether dir is a ramfs.
 func isRamfs(dir string) bool {
-	var fs unix.Statfs_t
+	var st unix.Statfs_t
 
-	return unix.Statfs(dir, &fs) == nil && uint64(fs.Type) == ramfsMagic //nolint:gosec // f_type is a magic number
+	return unix.Statfs(dir, &st) == nil && uint64(st.Type) == ramfsMagic
 }
 
 // identity is the set the store holds, has false for none.
@@ -412,25 +413,30 @@ func (s *Store) writeRecord(name string, data []byte) error {
 
 // wipe overwrites every file under dir with zeros and removes dir: the guest's kernel
 // does not zero a freed page (INIT_ON_FREE is off), so a value removed and not
-// overwritten would stay in memory a later capture could hold.
+// overwritten would stay in memory a later capture could hold. Walked beneath dir alone
+// (os.Root), so nothing outside it is written whatever stands inside.
 func wipe(dir string) error {
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 
-	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("guestsecrets: open a set to overwrite: %w", err)
+	}
+
+	err = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || !d.Type().IsRegular() {
 			return err
 		}
 
 		// WRITABLE FIRST: a value is read-only to its owner, and the store only runs as root
-		// in a guest, where that is no bar; the directory is root's, so nothing swaps the
-		// file the walk found.
-		if err := os.Chmod(path, 0o600); err != nil {
+		// in a guest, where that is no bar.
+		if err := root.Chmod(path, 0o600); err != nil {
 			return err
 		}
 
-		f, err := os.OpenFile(path, os.O_WRONLY|unix.O_NOFOLLOW, 0)
+		f, err := root.OpenFile(path, os.O_WRONLY|unix.O_NOFOLLOW, 0)
 		if err != nil {
 			return err
 		}
@@ -442,6 +448,10 @@ func wipe(dir string) error {
 
 		return errors.Join(err, f.Close())
 	})
+	if cerr := root.Close(); err == nil {
+		err = cerr
+	}
+
 	if err != nil {
 		return fmt.Errorf("guestsecrets: overwrite a set: %w", err)
 	}

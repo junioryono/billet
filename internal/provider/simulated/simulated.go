@@ -35,6 +35,7 @@ import (
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -150,6 +151,8 @@ type record struct {
 	token      *agentauth.RepositoryToken
 	tokenVia   string
 	repository string
+	// secrets is the identity of the set of secrets its guest holds (#1008), nil for none.
+	secrets *guestsecrets.Set
 }
 
 // How a simulated guest was handed its token.
