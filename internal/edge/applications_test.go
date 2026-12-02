@@ -38,8 +38,10 @@ type memKeys struct {
 	// rowTakes is how long a read of one id takes.
 	stallWidth int
 	rowTakes   time.Duration
-	// slowID is a row whose read always runs past its budget.
-	slowID string
+	// slowID is a row whose read always runs past its budget; stallIf, when set,
+	// says a read runs past its budget.
+	slowID  string
+	stallIf func(ids []string) bool
 	// fail, when set, refuses a batch it answers an error for, at once; answered is
 	// every id a read answered.
 	fail     func(ids []string) error
@@ -90,8 +92,13 @@ func (m *memKeys) ByIDs(ctx context.Context, ids []string) ([]ApplicationKey, er
 		return nil, err
 	}
 	m.mu.Lock()
-	rowTakes := m.rowTakes
+	rowTakes, stallIf := m.rowTakes, m.stallIf
 	m.mu.Unlock()
+	if stallIf != nil && stallIf(ids) {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
 	if rowTakes > 0 && len(ids) == 1 {
 		select {
 		case <-time.After(rowTakes):
@@ -733,19 +740,19 @@ func TestAPassIsReconciledAsOfWhenItBegan(t *testing.T) {
 		defer r.srv.holdForKey(keyID, g)()
 		defer r.srv.holdForKey(other, g)()
 
-		// THE SECOND AND THIRD READS FAIL, whichever id the set hands over first: the
-		// first batch is read, the second fails twice and is read on the third tick.
+		// THE SECOND AND THIRD READS RUN LONG, whichever id the set hands over first:
+		// the first row is read, the second yields twice and is read on the third tick.
 		reads, failures := 0, 0
 		r.keys.mu.Lock()
-		r.keys.fail = func([]string) error {
+		r.keys.stallIf = func([]string) bool {
 			reads++
 			if reads == 2 || reads == 3 {
 				failures++
 
-				return errors.New("ledger busy")
+				return true
 			}
 
-			return nil
+			return false
 		}
 		r.keys.mu.Unlock()
 
@@ -802,11 +809,11 @@ func TestAFailedPairIsReadOneAtATimeNext(t *testing.T) {
 	}
 }
 
-// A LEDGER THAT ANSWERS ONLY NARROW READS IS READ AT THE WIDTH IT ANSWERS: 64 keys
-// in use, reads of 16 or more refused, are split down to eight a read and every
-// one decided in the tick, the revoked key's grant ended and the standing ones
-// kept.
-func TestALedgerThatAnswersOnlyNarrowReadsIsNarrowedUntilItAnswers(t *testing.T) {
+// A LEDGER THAT ANSWERS ONLY NARROW READS IS READ A ROW AT A TIME: 64 keys in use,
+// reads of 16 or more refused, are read as one refused batch of 64 and then each
+// of the 64 alone, every one decided in the tick, the revoked key's grant ended
+// and the standing ones kept.
+func TestALedgerThatAnswersOnlyNarrowReadsIsReadByRows(t *testing.T) {
 	t.Parallel()
 
 	r := newKeyRig(t, nil, false)
@@ -832,16 +839,10 @@ func TestALedgerThatAnswersOnlyNarrowReadsIsNarrowedUntilItAnswers(t *testing.T)
 	r.keys.mu.Lock()
 	widths := slices.Clone(r.keys.batches)
 	r.keys.mu.Unlock()
-	answered := 0
-	for _, w := range widths {
-		if w < 16 {
-			answered += w
-		}
-	}
-	if left != nil || widths[0] != 64 || answered != 64 || gone.Holds() || !allHold(held) {
-		t.Errorf("left %v, read in batches of %v (%d answered), the revoked grant holding %t; want all 64 "+
-			"answered eight at a time in the tick, only the revoked one ended", left, widths, answered,
-			gone.Holds())
+	want := append([]int{64}, slices.Repeat([]int{1}, 64)...)
+	if left != nil || !slices.Equal(widths, want) || gone.Holds() || !allHold(held) {
+		t.Errorf("left %v, read in batches of %v, the revoked grant holding %t; want one refused read of 64 "+
+			"and then each of the 64 alone, only the revoked one ended", left, widths, gone.Holds())
 	}
 }
 
@@ -1135,5 +1136,48 @@ func TestAPassBegunAgainTriesBatchesAgain(t *testing.T) {
 	q.next([]string{"a", "b"}, time.Unix(1, 0))
 	if !q.byRows {
 		t.Error("a pass going on forgot that its batch failed")
+	}
+}
+
+// A BATCH THAT FAILS AS THE PHASE ENDS FAILED STILL: its pass reads its rows next,
+// rather than try the same batch on every tick and never reach a row the ledger
+// answers alone.
+func TestABatchThatFailsAsThePhaseEndsFailedStill(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	held := heldKeys(t, r, 2)
+	phase, endPhase := context.WithCancel(t.Context())
+	r.keys.mu.Lock()
+	r.keys.fail = func(ids []string) error {
+		if len(ids) > 1 {
+			// THE PHASE ENDS WHILE THE WIDE READ RUNS, and it returns its failure after.
+			endPhase()
+
+			return errors.New("interrupted")
+		}
+
+		return nil
+	}
+	r.keys.mu.Unlock()
+
+	now := r.clock.Now()
+	p := heldPhase{since: now, reconciled: now.Add(-reconcileEvery)}
+	r.srv.tick(phase, r.srv.keySource(), &p, now)
+	if !p.pass.underway() || !p.pass.byRows {
+		t.Fatalf("after a batch failed as the phase ended the pass is underway %t, by rows %t; want both",
+			p.pass.underway(), p.pass.byRows)
+	}
+
+	r.keys.mu.Lock()
+	before := len(r.keys.batches)
+	r.keys.mu.Unlock()
+	r.srv.tick(t.Context(), r.srv.keySource(), &p, now)
+	r.keys.mu.Lock()
+	next := slices.Clone(r.keys.batches[before:])
+	r.keys.mu.Unlock()
+	if !slices.Equal(next, []int{1, 1}) || p.pass.underway() || !allHold(held) {
+		t.Errorf("the next tick read in batches of %v, underway %t; want each row alone and the pass done", next,
+			p.pass.underway())
 	}
 }

@@ -2,6 +2,7 @@ package alloc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -38,6 +39,20 @@ func packEdgeIDs(ids []string) (string, error) {
 // EdgeTokensByID reads the grants of ids in one statement (#1114); an id that
 // names none is absent from the answer.
 func (a *Allocator) EdgeTokensByID(ctx context.Context, ids []string) ([]EdgeToken, error) {
+	// ONE ID IS THE ONE-ROW READ, the primary key's own lookup, as it was before
+	// batches: a row read alone never depends on the batched statement.
+	if len(ids) == 1 {
+		t, err := a.EdgeToken(ctx, ids[0])
+		switch {
+		case errors.Is(err, ErrEdgeTokenNotFound):
+			return nil, nil
+		case err != nil:
+			return nil, err
+		}
+
+		return []EdgeToken{t}, nil
+	}
+
 	packed, err := packEdgeIDs(ids)
 	if err != nil || packed == "" {
 		return nil, err
@@ -66,6 +81,18 @@ func (a *Allocator) EdgeTokensByID(ctx context.Context, ids []string) ([]EdgeTok
 // application as ApplicationKey reads one (#1114); an id that names none is absent
 // from the answer.
 func (a *Allocator) ApplicationKeysByID(ctx context.Context, ids []string) ([]ApplicationKey, error) {
+	if len(ids) == 1 {
+		k, err := a.ApplicationKey(ctx, ids[0])
+		switch {
+		case errors.Is(err, ErrApplicationKeyNotFound):
+			return nil, nil
+		case err != nil:
+			return nil, err
+		}
+
+		return []ApplicationKey{k}, nil
+	}
+
 	packed, err := packEdgeIDs(ids)
 	if err != nil || packed == "" {
 		return nil, err

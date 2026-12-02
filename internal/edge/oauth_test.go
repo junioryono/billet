@@ -2208,8 +2208,8 @@ func TestTheQueueOfEndsBoundsGrantsNotPeople(t *testing.T) {
 
 // A TOKEN RECONCILIATION ITS BUDGET CUT SHORT ANSWERS WHAT IT DID NOT READ, which
 // the next pass reads first; a row that runs long yields behind the rows not yet
-// read, and one refused is carried, even alone; one that read everything answers
-// nothing left.
+// read, even alone; one refused at once had its turn; one that read everything
+// answers nothing left.
 func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 	t.Parallel()
 
@@ -2263,14 +2263,14 @@ func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 		t.Errorf("a pass of one slow row left %v; want it carried", left)
 	}
 
-	// A ROW THAT FAILS AT ONCE IS CARRIED TOO: a refusal reads nothing, so a ledger
-	// refusing every row leaves every one, and the pass is not done.
+	// A ROW THAT FAILS AT ONCE IS NO SLOW ROW: it had its turn, and is not carried,
+	// as it never was.
 	r.tokens.mu.Lock()
 	r.tokens.onByID = nil
 	r.tokens.readErr = errors.New("ledger busy")
 	r.tokens.mu.Unlock()
-	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); strings.Join(left, ",") != "a,b,c" {
-		t.Errorf("a pass whose rows all failed at once left %v; want a,b,c", left)
+	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); left != nil {
+		t.Errorf("a pass whose rows failed at once left %v", left)
 	}
 	r.tokens.mu.Lock()
 	r.tokens.readErr = nil

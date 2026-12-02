@@ -69,8 +69,9 @@ func TestAGrantsAndKeysAreReadInOneBatch(t *testing.T) {
 }
 
 // EACH BATCHED READ IS ONE STATEMENT (#1114): EdgeTokensByID and ApplicationKeysByID
-// each call their batched query once, outside any loop, and no one-row read; the
-// statement itself takes every id of the batch.
+// each call their batched query once, outside any loop, and hand a batch of one
+// id to the allocator's own one-row read, the primary key's lookup, so a row read
+// alone never depends on the batched statement.
 func TestEachBatchedReadIsOneStatement(t *testing.T) {
 	t.Parallel()
 
@@ -79,11 +80,11 @@ func TestEachBatchedReadIsOneStatement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for fn, want := range map[string]struct{ batch, single string }{
-		"EdgeTokensByID":      {"ReadEdgeTokensByID", "ReadEdgeToken"},
-		"ApplicationKeysByID": {"ReadApplicationKeysByID", "ReadApplicationKey"},
+	for fn, want := range map[string]struct{ batch, single, oneRow string }{
+		"EdgeTokensByID":      {"ReadEdgeTokensByID", "ReadEdgeToken", "EdgeToken"},
+		"ApplicationKeysByID": {"ReadApplicationKeysByID", "ReadApplicationKey", "ApplicationKey"},
 	} {
-		var calls, single, inLoop int
+		var calls, single, inLoop, oneRow int
 		for _, decl := range f.Decls {
 			d, ok := decl.(*ast.FuncDecl)
 			if !ok || d.Name.Name != fn {
@@ -105,15 +106,20 @@ func TestEachBatchedReadIsOneStatement(t *testing.T) {
 						calls++
 					case want.single:
 						single++
+					case want.oneRow:
+						if recv, ok := n.X.(*ast.Ident); ok && recv.Name == "a" {
+							oneRow++
+						}
 					}
 				}
 
 				return true
 			})
 		}
-		if calls != 1 || single != 0 || inLoop != 0 {
-			t.Errorf("%s calls %s %d times (%d in a loop) and %s %d times; want once, outside any loop, and the "+
-				"one-row read never", fn, want.batch, calls, inLoop, want.single, single)
+		if calls != 1 || single != 0 || inLoop != 0 || oneRow != 1 {
+			t.Errorf("%s calls %s %d times (%d in a loop), %s %d times and the allocator's %s %d times; want the "+
+				"batch once, outside any loop, the batched one-row query never, and one id handed to the "+
+				"one-row read", fn, want.batch, calls, inLoop, want.single, single, want.oneRow, oneRow)
 		}
 	}
 }
