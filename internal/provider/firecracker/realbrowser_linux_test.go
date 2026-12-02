@@ -88,7 +88,7 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 			t.Errorf("remove the golden's system disk: %v", err)
 		}
 	})
-	t.Cleanup(func() { removeWorkspaceTables(t) })
+	keepWorkspaceTables(t)
 	t.Cleanup(func() {
 		if _, err := p.Destroy(context.WithoutCancel(t.Context()), builder); err != nil {
 			t.Errorf("cleanup the builder: %v", err)

@@ -81,7 +81,7 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 			t.Errorf("remove the golden's system disk: %v", err)
 		}
 	})
-	t.Cleanup(func() { removeWorkspaceTables(t) })
+	keepWorkspaceTables(t)
 	t.Cleanup(func() {
 		if _, err := p.Destroy(context.WithoutCancel(t.Context()), builder); err != nil {
 			t.Errorf("cleanup the builder: %v", err)
@@ -613,30 +613,82 @@ func newWorkspacePeer(t *testing.T, tag string, pool netip.Prefix) string {
 	return ns
 }
 
-// removeWorkspaceTables removes the host's workspace tables, once no workspace veth is
-// left that they guard.
-func removeWorkspaceTables(t *testing.T) {
+// keepWorkspaceTables holds the host's workspace tables as they are now, for the test
+// that calls it: each that stands is listed, and at the test's end put back exactly as it
+// was; one that did not is removed, the test's own. A TEST NEVER REMOVES WHAT IT DID NOT
+// MAKE: another's workspace, or another session's tables, are the host's. While a
+// workspace veth is still on the host, its tables are left as they are. A table that cannot
+// be read fails the test before it changes anything.
+func keepWorkspaceTables(t *testing.T) {
 	t.Helper()
 
-	entries, err := os.ReadDir(sysClassNet)
-	if err != nil {
-		t.Errorf("list the host's devices: %v", err)
-
-		return
+	type held struct {
+		family, name string
+		// listing is the table as it stood, empty when there was none.
+		listing string
 	}
 
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), workspacenet.LinkPrefix) || strings.HasPrefix(e.Name(), workspacenet.PendingPrefix) {
-			t.Logf("a workspace veth %s is still on the host, so its tables stay", e.Name())
-
-			return
-		}
-	}
+	var tables []held
 
 	for _, table := range workspacenet.HostTables() {
 		family, name, _ := strings.Cut(table, " ")
-		if err := run("nft", "delete", "table", family, name); err != nil {
-			t.Logf("remove the table %s: %v", table, err)
+
+		out, err := exec.Command("nft", "-s", "list", "table", family, name).CombinedOutput() //nolint:noctx // a short command this test composes
+
+		switch {
+		case err == nil:
+			tables = append(tables, held{family: family, name: name, listing: string(out)})
+		case strings.Contains(string(out), "No such file or directory"):
+			tables = append(tables, held{family: family, name: name})
+		default:
+			t.Fatalf("read the host's table %s: %v", table, err)
 		}
 	}
+
+	t.Cleanup(func() {
+		entries, err := os.ReadDir(sysClassNet)
+		if err != nil {
+			t.Errorf("list the host's devices: %v", err)
+
+			return
+		}
+
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), workspacenet.LinkPrefix) ||
+				strings.HasPrefix(e.Name(), workspacenet.PendingPrefix) {
+				t.Logf("a workspace veth %s is still on the host, so its tables are left as they are", e.Name())
+
+				return
+			}
+		}
+
+		for _, h := range tables {
+			table := h.family + " " + h.name
+
+			if h.listing == "" {
+				if err := run("nft", "delete", "table", h.family, h.name); err != nil {
+					t.Logf("remove the table %s: %v", table, err)
+				}
+
+				continue
+			}
+
+			// THE TABLE AS IT STOOD, whatever the test made of it: declared, so its deletion
+			// cannot fail, deleted, and listed again.
+			restore := exec.Command("nft", "-f", "-") //nolint:noctx // a short command this test composes
+			restore.Stdin = strings.NewReader("table " + table + "\ndelete table " + table + "\n" + h.listing)
+
+			if out, err := restore.CombinedOutput(); err != nil {
+				t.Errorf("put the table %s back as it stood: %v: %s", table, err, out)
+
+				continue
+			}
+
+			now, err := exec.Command("nft", "-s", "list", "table", h.family, h.name).Output() //nolint:noctx // a short command this test composes
+			if err != nil || string(now) != h.listing {
+				t.Errorf("the table %s is not as it stood once put back (%v):\n%s\nwant:\n%s", table, err, now,
+					h.listing)
+			}
+		}
+	})
 }

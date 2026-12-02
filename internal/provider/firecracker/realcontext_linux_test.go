@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -78,7 +79,7 @@ func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
 			t.Errorf("remove the golden's system disk: %v", err)
 		}
 	})
-	t.Cleanup(func() { removeWorkspaceTables(t) })
+	keepWorkspaceTables(t)
 	t.Cleanup(func() {
 		if _, err := p.Destroy(context.WithoutCancel(t.Context()), builder); err != nil {
 			t.Errorf("cleanup the builder: %v", err)
@@ -349,5 +350,70 @@ func requireNoWorkspaces(t *testing.T) {
 		if strings.HasPrefix(e.Name(), workspacenet.LinkPrefix) || strings.HasPrefix(e.Name(), workspacenet.PendingPrefix) {
 			t.Skipf("this host runs workspaces (%s): the test would make their host rules again", e.Name())
 		}
+	}
+}
+
+// A TEST PUTS BACK THE HOST'S WORKSPACE TABLES AS THEY STOOD, and removes only one it made:
+// a table another session left is listed before the test and is the same listing after,
+// whatever the test made of it, and one that was not there is gone again.
+//
+// It changes nftables, so it runs only as root, only when BILLET_TEST_NFT_NETNS=1 says it
+// was started in a network namespace of its own (unshare -n), and never in the namespace
+// the machine's first process runs in.
+func TestAHostsWorkspaceTablesAreKeptAsTheyStood(t *testing.T) {
+	if os.Geteuid() != 0 || os.Getenv("BILLET_TEST_NFT_NETNS") != "1" {
+		t.Skip("set BILLET_TEST_NFT_NETNS=1 and run as root under unshare -n to run this")
+	}
+
+	own, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if first, err := os.Readlink("/proc/1/ns/net"); err != nil || first == own {
+		t.Fatalf("this is the machine's own network namespace (%s, %v): run it under unshare -n", own, err)
+	}
+
+	tables := workspacenet.HostTables()
+	stood, made := tables[0], tables[1]
+
+	another := "table " + stood + " {\n\tchain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n" +
+		"\t\tip daddr 10.224.0.0/18 counter drop\n\t}\n}\n"
+
+	load := exec.Command("nft", "-f", "-") //nolint:noctx // a short command this test composes
+	load.Stdin = strings.NewReader(another)
+
+	if out, err := load.CombinedOutput(); err != nil {
+		t.Fatalf("load another session's table: %v: %s", err, out)
+	}
+
+	family, name, _ := strings.Cut(stood, " ")
+
+	before, err := exec.Command("nft", "-s", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	madeFamily, madeName, _ := strings.Cut(made, " ")
+
+	t.Run("a test that remakes them", func(t *testing.T) {
+		keepWorkspaceTables(t)
+
+		remake := exec.Command("nft", "-f", "-") //nolint:noctx // a short command this test composes
+		remake.Stdin = strings.NewReader("flush table " + stood + "\ntable " + made + " {\n\tchain postrouting {\n" +
+			"\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tip saddr 10.222.64.0/18 masquerade\n\t}\n}\n")
+
+		if out, err := remake.CombinedOutput(); err != nil {
+			t.Fatalf("remake the tables: %v: %s", err, out)
+		}
+	})
+
+	after, err := exec.Command("nft", "-s", "list", "table", family, name).Output() //nolint:noctx // a short command this test composes
+	if err != nil || string(after) != string(before) {
+		t.Errorf("another session's table is not as it stood (%v):\n%s\nwant:\n%s", err, after, before)
+	}
+
+	if out, err := exec.Command("nft", "list", "table", madeFamily, madeName).CombinedOutput(); err == nil { //nolint:noctx // a short command this test composes
+		t.Errorf("the table the test made is still there:\n%s", out)
 	}
 }
