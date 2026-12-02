@@ -159,7 +159,16 @@ func TestTheHomesModuleKeepsItsGuards(t *testing.T) {
 			t.Fatalf("%s is not closed", header)
 		}
 
-		return s[i : i+j]
+		// WHAT TERRAFORM READS: a guard commented out is no guard.
+		var live []string
+
+		for line := range strings.SplitSeq(s[i:i+j], "\n") {
+			if code, _, _ := strings.Cut(line, "#"); strings.TrimSpace(code) != "" {
+				live = append(live, code)
+			}
+		}
+
+		return strings.Join(live, "\n")
 	}
 
 	if mt := block(`resource "aws_efs_mount_target" "homes" {`); !strings.Contains(mt,

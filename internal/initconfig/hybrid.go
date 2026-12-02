@@ -1119,8 +1119,9 @@ module "billet" {
   # homes_* outputs below fill server.workspaces.homes through billet init homes.
   enable_homes = true
 
-  # A CONNECTOR'S OWN RANGE, when nodes outside AWS arrive from one: set it in a .tfvars
-  # file of your own, which a later render does not rewrite.
+  # A CONNECTOR'S OWN RANGE, when nodes outside AWS arrive from one: set it in
+  # homes.auto.tfvars beside this file, which every plan and apply here reads and a later
+  # render does not rewrite.
   homes_client_cidrs = var.homes_client_cidrs
 `)
 	}

@@ -102,9 +102,12 @@ module "homes" {
   subnets                = { primary = local.subnet_id }
   client_cidrs           = merge({ vpc = local.vpc_cidr }, var.homes_client_cidrs)
   control_plane_role_arn = module.fleet.node_role_arn
-  kms_key_arn            = var.homes_kms_key_arn
-  backup_retention_days  = var.homes_backup_retention_days
-  tags                   = var.tags
+  # THE FLEET'S OWN ROLE, made in this apply: its ARN is the role's, and a lookup by name
+  # would find nothing at plan.
+  verify_control_plane_role = false
+  kms_key_arn               = var.homes_kms_key_arn
+  backup_retention_days     = var.homes_backup_retention_days
+  tags                      = var.tags
 }
 
 module "control_plane" {

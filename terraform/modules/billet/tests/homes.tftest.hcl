@@ -31,6 +31,13 @@ mock_provider "aws" {
       region = "us-west-2"
     }
   }
+
+  # THE ROLE AS IAM HAS IT, under its path, as the caller names it.
+  mock_data "aws_iam_role" {
+    defaults = {
+      arn = "arn:aws:iam::123456789012:role/platform/billet-test-node"
+    }
+  }
 }
 
 override_resource {
@@ -47,6 +54,7 @@ override_data {
   target = data.aws_subnet.homes["a"]
   values = {
     availability_zone_id = "usw2-az1"
+    vpc_id               = "vpc-0123456789abcdef0"
   }
 }
 
@@ -54,6 +62,7 @@ override_data {
   target = data.aws_subnet.homes["b"]
   values = {
     availability_zone_id = "usw2-az2"
+    vpc_id               = "vpc-0123456789abcdef0"
   }
 }
 
@@ -332,10 +341,75 @@ run "two_subnets_in_one_zone_are_refused" {
     target = data.aws_subnet.homes["b"]
     values = {
       availability_zone_id = "usw2-az1"
+      vpc_id               = "vpc-0123456789abcdef0"
     }
   }
 
   expect_failures = [aws_efs_mount_target.homes]
+}
+
+# A SUBNET IN ANOTHER VPC IS REFUSED BEFORE EITHER MOUNT TARGET IS MADE.
+run "a_subnet_in_another_vpc_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/homes-efs"
+  }
+
+  override_data {
+    target = data.aws_subnet.homes["b"]
+    values = {
+      availability_zone_id = "usw2-az2"
+      vpc_id               = "vpc-0ffffffffffffffff"
+    }
+  }
+
+  expect_failures = [aws_efs_mount_target.homes]
+}
+
+# A ROLE UNDER ANOTHER PATH THAN THE ONE NAMED IS REFUSED BY THE TRUST AND THE GRANT: its
+# name would grant the role that exists, which is not the one named.
+run "a_role_under_another_path_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/homes-efs"
+  }
+
+  variables {
+    control_plane_role_arn = "arn:aws:iam::123456789012:role/old/billet-test-node"
+  }
+
+  expect_failures = [aws_iam_role.client, aws_iam_role_policy.control_plane]
+}
+
+# A RANGE WITH NO PREFIX, OR ANY /0, IS REFUSED BY ITS OWN MESSAGE.
+run "a_range_with_no_prefix_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/homes-efs"
+  }
+
+  variables {
+    client_cidrs = { host = "10.0.0.10" }
+  }
+
+  expect_failures = [var.client_cidrs]
+}
+
+run "any_slash_zero_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/homes-efs"
+  }
+
+  variables {
+    client_cidrs = { everything = "192.0.2.1/0" }
+  }
+
+  expect_failures = [var.client_cidrs]
 }
 
 # TWO KEYS FOR ONE SUBNET, OR ONE RANGE TWICE, ARE REFUSED.

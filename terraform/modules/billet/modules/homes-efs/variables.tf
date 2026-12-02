@@ -30,7 +30,7 @@ variable "client_cidrs" {
 
   validation {
     condition = length(var.client_cidrs) > 0 && length(distinct(values(var.client_cidrs))) == length(var.client_cidrs) && alltrue([
-      for c in values(var.client_cidrs) : can(cidrnetmask(c)) && tonumber(split("/", c)[1]) > 0
+      for c in values(var.client_cidrs) : try(cidrnetmask(c), "0.0.0.0") != "0.0.0.0"
     ])
     error_message = "client_cidrs must name at least one IPv4 CIDR, each once, and never a /0."
   }
@@ -44,6 +44,12 @@ variable "control_plane_role_arn" {
     condition     = can(regex("^arn:[a-z-]+:iam::[0-9]{12}:role/", var.control_plane_role_arn))
     error_message = "control_plane_role_arn must be an IAM role's ARN."
   }
+}
+
+variable "verify_control_plane_role" {
+  description = "Look the control plane's role up by its name and require its ARN to be control_plane_role_arn exactly, path included, before any IAM is written. A root that passes a role it makes in the same apply, whose ARN is that role's own, turns it off: the lookup would find nothing at plan."
+  type        = bool
+  default     = true
 }
 
 variable "kms_key_arn" {

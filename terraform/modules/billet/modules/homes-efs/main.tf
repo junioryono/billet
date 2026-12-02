@@ -132,6 +132,11 @@ resource "aws_efs_mount_target" "homes" {
       condition     = length(distinct([for s in data.aws_subnet.homes : s.availability_zone_id])) == length(var.subnets)
       error_message = "subnets must each be in a zone of their own: EFS takes one mount target a zone."
     }
+
+    precondition {
+      condition     = alltrue([for s in data.aws_subnet.homes : s.vpc_id == var.vpc_id])
+      error_message = "subnets must each be in vpc_id, where the homes' security group is."
+    }
   }
 }
 
@@ -139,6 +144,13 @@ data "aws_subnet" "homes" {
   for_each = var.subnets
 
   id = each.value
+}
+
+# THE ROLE AS IAM HAS IT, when the caller named one that exists already.
+data "aws_iam_role" "control_plane" {
+  count = var.verify_control_plane_role ? 1 : 0
+
+  name = local.control_plane_role_name
 }
 
 # THE CLIENT ROLE, TRUSTING THE CONTROL PLANE'S ROLE ALONE: every workspace's credential
@@ -157,12 +169,18 @@ resource "aws_iam_role" "client" {
   })
   tags = local.tags
 
-  # NEVER TRUSTING ANOTHER ACCOUNT'S ROLE, checked here and not only where the grant is
-  # attached: an ARN known only at apply would otherwise reach this trust first.
+  # NEVER TRUSTING ANOTHER ACCOUNT'S ROLE, OR A ROLE OTHER THAN THE ONE GRANTED, checked
+  # here and not only where the grant is attached: an ARN known only at apply would
+  # otherwise reach this trust first.
   lifecycle {
     precondition {
       condition     = split(":", var.control_plane_role_arn)[4] == local.account
       error_message = "control_plane_role_arn must be a role in this account."
+    }
+
+    precondition {
+      condition     = !var.verify_control_plane_role || try(data.aws_iam_role.control_plane[0].arn, "") == var.control_plane_role_arn
+      error_message = "control_plane_role_arn must be the ARN of the role its name names, path included."
     }
   }
 }
@@ -178,13 +196,18 @@ resource "aws_iam_role_policy" "control_plane" {
   role   = local.control_plane_role_name
   policy = local.control_plane_policy
 
-  # THE ROLE IS IN THIS ACCOUNT, so the name its ARN ends in names it: a role's name is
-  # unique in its account whatever its path, and one in another account would grant a
-  # namesake here, or nothing.
+  # THE ROLE IS IN THIS ACCOUNT AND IS THE ONE ITS ARN NAMES, so the name its ARN ends in
+  # names it: a role's name is unique in its account whatever its path, and one in another
+  # account, or under another path, would grant a namesake here, or nothing.
   lifecycle {
     precondition {
       condition     = split(":", var.control_plane_role_arn)[4] == local.account
       error_message = "control_plane_role_arn must be a role in this account."
+    }
+
+    precondition {
+      condition     = !var.verify_control_plane_role || try(data.aws_iam_role.control_plane[0].arn, "") == var.control_plane_role_arn
+      error_message = "control_plane_role_arn must be the ARN of the role its name names, path included."
     }
   }
 }

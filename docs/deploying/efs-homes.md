@@ -13,7 +13,7 @@ A workspace's agent keeps its configuration and its conversations in its owner's
 
 Each step reads what the one before wrote. Run them in order.
 
-1. **Turn the homes on in the Terraform root.** In a root over billet's module, set `enable_homes = true` and re-export the module's `homes_file_system_id`, `homes_region`, `homes_client_role_arn` and `homes_mount_target_ips` as outputs of your own root, since `terraform output -json` prints a root's outputs alone; with `billet init hybrid`, generate with `--homes efs`, which sets it, re-exports them, and declares `homes_client_cidrs` as a variable of the generated root, so a connector's range set in a `.tfvars` file of your own survives the next render. If workspace nodes outside AWS reach the VPC through a WARP or cloudflared connector whose traffic arrives from its own range rather than the VPC's, name that range in `homes_client_cidrs` (over WARP it arrives from inside the VPC, measured 2026-12-02, and needs nothing).
+1. **Turn the homes on in the Terraform root.** In a root over billet's module, set `enable_homes = true` and re-export the module's `homes_file_system_id`, `homes_region`, `homes_client_role_arn` and `homes_mount_target_ips` as outputs of your own root, since `terraform output -json` prints a root's outputs alone; with `billet init hybrid`, generate with `--homes efs`, which sets it, re-exports them, and declares `homes_client_cidrs` as a variable of the generated root, so a connector's range set in `terraform/homes.auto.tfvars`, which every plan and apply there reads, survives the next render. If workspace nodes outside AWS reach the VPC through a WARP or cloudflared connector whose traffic arrives from its own range rather than the VPC's, name that range in `homes_client_cidrs` (over WARP it arrives from inside the VPC, measured 2026-12-02, and needs nothing).
 
 2. **Apply it, and save its outputs.**
 
@@ -69,4 +69,9 @@ A workspace is then placed only on a node that says, at registration, that it at
 
 ## Removing it
 
-An owner's home outlives the stack: the file system and its policy carry `prevent_destroy`, so Terraform refuses to turn `enable_homes` off while it manages them, and the backup vault cannot be deleted while it holds recovery points. To stop using the homes: move `server.workspaces.homes` off `efs` and converge the control plane; then take the file system, its policy and the vault out of Terraform's state (`terraform state rm` on each, under `module.billet.module.homes[0]`) so the apply that turns `enable_homes` off leaves them in place; and remove them yourself, the mount targets first, when their homes and recovery points are no longer wanted.
+An owner's home outlives the stack: the file system and its policy carry `prevent_destroy`, so Terraform refuses to turn `enable_homes` off while it manages them, and the backup vault cannot be deleted while it holds recovery points. To stop using the homes, in this order:
+
+1. **Suspend every running workspace first**, while the control plane still renews their homes' credentials, and confirm each one suspended (`billet workspaces suspend`, then `billet workspaces show`): a control plane with no EFS homes renews none, and a running workspace would lose its home within the hour.
+2. **Move `server.workspaces.homes` off `efs`** and converge the control plane.
+3. **Take the file system, its policy and the vault out of Terraform's state** (`terraform state rm` on each, under `module.billet.module.homes[0]`), so the apply that turns `enable_homes` off leaves them in place; it removes the mount targets, the security group and the roles.
+4. **Remove the file system, its policy and the vault yourself** when their homes and recovery points are no longer wanted.
