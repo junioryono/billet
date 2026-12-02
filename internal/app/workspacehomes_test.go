@@ -444,6 +444,45 @@ func TestAStartNamesItsWorkspaceAndADestroyNamesItsHome(t *testing.T) {
 	}
 }
 
+// A REMOVAL WITHOUT DISCARD NAMES THE HOME ITS NODE LETS GO OF, as a destroy does: its node
+// answers it stopped and the compute is released on that, so a node whose record of the
+// home was lost lets go of the one named.
+func TestAGuardedRemovalNamesItsHome(t *testing.T) {
+	t.Parallel()
+
+	ctl, wire, _, _, a := homesController(t, 30*time.Minute)
+	ws := runningWorkspace(t, ctl, a)
+
+	if err := a.RequestRemoval(t.Context(), ws.ID, ws.Owner, true); err != nil {
+		t.Fatalf("RequestRemoval: %v", err)
+	}
+
+	passes(t, ctl, 2)
+
+	wire.mu.Lock()
+	defer wire.mu.Unlock()
+
+	found := false
+
+	for idx := range wire.asked {
+		c := wire.asked[idx]
+		if c.Kind != nodeapi.CommandWorkspaceDestroySaved || c.Workspace.Compute != ws.CurrentCompute {
+			continue
+		}
+
+		found = true
+
+		if c.Workspace.Home == nil || c.Workspace.Home.CheckNamed() != nil {
+			t.Errorf("the removal named home %+v (%v), want one naming no credential", c.Workspace.Home,
+				c.Workspace.Home.CheckNamed())
+		}
+	}
+
+	if !found {
+		t.Fatal("no removal of the workspace's VMM was asked")
+	}
+}
+
 // A RESUME WHOSE HOME IS REFUSED WAITS, holding its generation, and goes on once its home
 // can be made: ending it would leave the generation claimed by a start that never ran.
 func TestAResumeWhoseHomeIsRefusedWaitsAndKeepsItsGeneration(t *testing.T) {

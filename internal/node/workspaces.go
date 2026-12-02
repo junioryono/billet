@@ -868,19 +868,7 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 // asks again, finds the VMM gone, and detaches again, and the compute stays charged
 // until its home is let go of, the obligation being the compute's.
 func (r *Runner) detachHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
-	var hint *agentauth.HomeRequest
-
-	// A HINT THAT IS NOT ONE IS NONE: the record decides, so a destroy's malformed home
-	// never stands between a compute and the release of what it was given.
-	// It is checked as the plane names a destroy's home, by backend and owner, with no
-	// credential.
-	if cmd.Home != nil && cmd.Home.CheckNamed() == nil {
-		req := agentauth.HomeRequest{Backend: cmd.Home.Backend,
-			Owner: agentauth.Owner{Org: cmd.Home.Owner.Org, User: cmd.Home.Owner.User}}
-		if req.Validate() == nil {
-			hint = &req
-		}
-	}
+	hint := homeHint(cmd)
 
 	// NOT STOPPED UNTIL ITS HOME IS LET GO OF: an answer read without its OK would
 	// otherwise release the compute's charge with its key still live.
@@ -1102,8 +1090,9 @@ func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provi
 	case !carries && len(cmd.Deliveries) > 0:
 		return out, nil, fmt.Errorf("the command carries %d deliveries, and only a workspace's start or a deliver "+
 			"carries any", len(cmd.Deliveries))
-	case cmd.Home != nil && kind != nodeapi.CommandWorkspaceDestroy:
-		return out, nil, fmt.Errorf("the %s names a home to let go of, which only a workspace's destroy does", kind)
+	case cmd.Home != nil && kind != nodeapi.CommandWorkspaceDestroy && kind != nodeapi.CommandWorkspaceDestroySaved:
+		return out, nil, fmt.Errorf("the %s names a home to let go of, which only a workspace's destroy or removal "+
+			"does", kind)
 	}
 
 	for _, d := range cmd.Deliveries {
@@ -1179,6 +1168,24 @@ func homeRequest(d nodeapi.HomeDelivery) (agentauth.HomeRequest, error) {
 	req := agentauth.HomeRequest{Backend: d.Backend, Owner: agentauth.Owner{Org: d.Owner.Org, User: d.Owner.User}}
 
 	return req, req.Validate()
+}
+
+// homeHint is the home a destroy or a removal names, nil for none or one that is not one:
+// the record decides, so a malformed hint never stands between a compute and the release
+// of what it was given. It is checked as the plane names it, by backend and owner, with no
+// credential.
+func homeHint(cmd nodeapi.WorkspaceCommand) *agentauth.HomeRequest {
+	if cmd.Home == nil || cmd.Home.CheckNamed() != nil {
+		return nil
+	}
+
+	req := agentauth.HomeRequest{Backend: cmd.Home.Backend,
+		Owner: agentauth.Owner{Org: cmd.Home.Owner.Org, User: cmd.Home.Owner.User}}
+	if req.Validate() != nil {
+		return nil
+	}
+
+	return &req
 }
 
 // conversationRule is a conversation's id as the agent prints one: a lower-case UUID.

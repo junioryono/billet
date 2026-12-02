@@ -363,7 +363,8 @@ func namesItsStart(body nodeapi.WorkspaceCommand) bool {
 }
 
 // refusedHomeFields says why a command's home, name or conversation is not one its kind
-// carries, "" for none: a destroy alone names a home, and that home names no credential;
+// carries, "" for none: a destroy or a removal alone names a home, and that home names no
+// credential;
 // a workspace's start alone names the workspace and its conversation.
 func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
 	if namesItsStart(body) && !nodeapi.LaunchesWorkspace(kind) {
@@ -375,8 +376,8 @@ func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 	}
 
 	switch {
-	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy:
-		return "names a home, and only a destroy does"
+	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy && kind != nodeapi.CommandWorkspaceDestroySaved:
+		return "names a home, and only a destroy or a removal does"
 	case body.Home != nil:
 		if err := body.Home.CheckNamed(); err != nil {
 			return fmt.Sprintf("names a home that is refused: %v", err)

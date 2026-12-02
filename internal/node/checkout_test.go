@@ -564,3 +564,52 @@ func TestARemovalFindingItsVMMGoneLetsGoOfItsHome(t *testing.T) {
 		t.Errorf("the home's record outlived the removal (%v)", err)
 	}
 }
+
+// A REMOVAL WHOSE RECORD OF ITS HOME WAS LOST LETS GO OF THE HOME IT NAMES, as a destroy
+// does, whether it stops its VMM or finds it gone: the plane releases the compute on
+// either answer and asks nothing after it (#513).
+func TestARemovalLetsGoOfTheHomeItNamesWhenItsRecordIsLost(t *testing.T) {
+	t.Parallel()
+
+	for name, gone := range map[string]bool{"stopped": false, "found gone": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			fake, compute := aWorkspaceVMM()
+			if gone {
+				delete(fake.live, provider.InstanceName(compute))
+			}
+
+			cp := &checkoutProvider{fakeProvider: fake}
+			a, host := newAllocatorWithHost(t)
+			ledger := workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}
+
+			homes := &recordingHomes{}
+			records := filepath.Join(t.TempDir(), "homes")
+			homes.records = records
+
+			r := New(ledger, host, &fakeJIT{setID: 7}, cp, nil,
+				WithHomes(map[string]HomeAttacher{config.HomesCephFS: homes}, records))
+
+			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroySaved,
+				nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderDocker, Home: &nodeapi.HomeDelivery{
+					Backend: config.HomesCephFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7},
+				}}, false)
+			if !res.OK {
+				t.Fatalf("the removal answered %+v (%s)", res.Workspace, res.Error)
+			}
+
+			if _, detached := homes.seen(); !slices.Equal(detached, []string{compute + "/cephfs"}) {
+				t.Errorf("the removal let go of %v, want the home it names", detached)
+			}
+
+			homes.mu.Lock()
+			owners := slices.Clone(homes.owners)
+			homes.mu.Unlock()
+
+			if !slices.Equal(owners, []agentauth.Owner{{Org: 42, User: 7}}) {
+				t.Errorf("the home let go of was %v's, want the named owner's", owners)
+			}
+		})
+	}
+}
