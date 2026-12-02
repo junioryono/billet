@@ -1,6 +1,6 @@
 # Browser contexts
 
-What a browser context's save and restore did in real Firecracker guests, measured for #1023 on 2026-12-02. The decision is [ADR-045](../decisions/adr-045-browser-contexts.md); the sessions it builds on are [the browser sessions record](browser-sessions.md)'s.
+What a browser context's save and restore did in real Firecracker guests, measured for #1023 on 2026-12-02. The decision is [ADR-046](../decisions/adr-046-browser-contexts.md); the sessions it builds on are [the browser sessions record](browser-sessions.md)'s.
 
 ## Where it ran
 

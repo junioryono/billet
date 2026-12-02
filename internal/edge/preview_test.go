@@ -1,12 +1,14 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +16,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -648,6 +651,17 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 		"a trusted issuer's token folded before a space": {[]string{"Bearer app-token-123, " + issuerToken + " , Basic eA=="}, false},
 		"a whole key as a quoted parameter":              {[]string{`Digest username="bak_` + strings.Repeat("A", 43) + `"`}, false},
 		"a trusted issuer's token under another scheme":  {[]string{"DPoP " + issuerToken}, false},
+		// AN ISSUER'S TOKEN IS THE EDGE'S BY ITS AUDIENCE (ADR-045): one for the edge's
+		// own audience is dropped, one whose audience cannot be read is too, and one
+		// for the application's own client reaches its guest.
+		"a trusted issuer's token for the edge's audience": {[]string{"Bearer " +
+			unsignedToken(`{"iss":"https://idp.example.com","aud":"billet-edge"}`)}, false},
+		"a trusted issuer's token naming the edge among its audiences": {[]string{"Bearer " +
+			unsignedToken(`{"iss":"https://idp.example.com","aud":["app","billet-edge"]}`)}, false},
+		"the application's own token from the same issuer": {[]string{"Bearer " +
+			unsignedToken(`{"iss":"https://idp.example.com","aud":"the-application"}`)}, true},
+		"the application's own token, among its audiences": {[]string{"Bearer " +
+			unsignedToken(`{"iss":"https://idp.example.com","aud":["the-application","its-api"]}`)}, true},
 		"a trusted issuer's token folded with no scheme": {[]string{"Bearer app-token-123, " + issuerToken}, false},
 		"a billet token in a second field":               {[]string{"Bearer app-token-123", "Bearer bat_abcdef"}, false},
 	} {
@@ -2607,5 +2621,282 @@ func TestALinkedIssuersPersonOpensTheirOwnPreview(t *testing.T) {
 	got := pr.at(http.MethodGet, host, "/page", func(req *http.Request) { req.AddCookie(cookie) })
 	if got.Code != http.StatusOK || got.Body.String() != "guest /page" {
 		t.Fatalf("a linked owner's preview answered %d %q, want the guest's page", got.Code, got.Body)
+	}
+}
+
+// breachCounts is a PreviewObserver that counts each reason it is told.
+type breachCounts struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (b *breachCounts) PreviewStripped(reason string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.counts[reason]++
+}
+
+func (b *breachCounts) snapshot() map[string]int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return maps.Clone(b.counts)
+}
+
+// lockedLog is a log a test reads while the edge writes it.
+type lockedLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.buf.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.buf.String()
+}
+
+// A BREACH OF THE PREVIEW CONTRACT IS COUNTED AND SAID (ADR-045): what a front end
+// covering the preview domain adds (Cloudflare Access's fields and cookies, a
+// configured issuer's assertion, a trusted issuer's token for the edge's audience)
+// is counted by reason at every request and warned of once a binding, naming the
+// fields and never their values; what an application or a client put there itself
+// is neither, and the request is served either way.
+func TestABreachOfThePreviewContractIsCountedAndSaid(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	counts := &breachCounts{counts: map[string]int{}}
+	logs := &lockedLog{}
+	pr.srv.opts.Previews.Observer = counts
+	pr.srv.opts.Log = slog.New(slog.NewTextHandler(logs, nil))
+	pr.srv.opts.Issuers = append(slices.Clone(pr.srv.opts.Issuers), Issuer{Route: "iap",
+		Verifier: pr.issuer, Assertion: &AssertionSource{Header: "X-Goog-Iap-Jwt-Assertion",
+			Cookie: "GCP_IAP_UID"}})
+	b := pr.signIn()
+	cookie := pr.openPreview(b)
+	host := previewHostOf(3000, aWorkspace)
+	key := "bak_" + strings.Repeat("Q", 43)
+
+	// THE APPLICATION'S OWN, AND A CLIENT'S: its token from the same issuer for its own
+	// client, its cookies, a key its client chose to send in a field of its own and in
+	// an authorization field, and an issuer's token whose audience cannot be read, which
+	// is dropped as could-not-tell but proves no front end.
+	audienceless := unsignedToken(`{"iss":"https://idp.example.com","sub":"u-1"}`)
+	own := pr.at(http.MethodGet, host, "/own", func(req *http.Request) {
+		req.AddCookie(cookie)
+		req.AddCookie(&http.Cookie{Name: "app", Value: "mine"})
+		req.Header.Set("Authorization", "Bearer "+
+			unsignedToken(`{"iss":"https://idp.example.com","aud":"the-application"}`))
+		req.Header.Set("X-Api-Key", key)
+		req.Header.Set("X-Original-Authorization", "Bearer bat_"+strings.Repeat("Z", 43))
+		req.Header.Set("X-Upstream-Authorization", "Bearer "+audienceless)
+	})
+	if own.Code != http.StatusOK || len(counts.snapshot()) != 0 || strings.Contains(logs.String(), "ADR-045") {
+		t.Fatalf("the application's own request answered %d, counted %v, and logged %q; want served, none "+
+			"counted and nothing said", own.Code, counts.snapshot(), logs.String())
+	}
+	if last := pr.lastGuestRequest(); last.Header.Get("X-Upstream-Authorization") != "" {
+		t.Errorf("an issuer's token whose audience cannot be read reached the guest")
+	}
+
+	const secret = "front-door-secret-value"
+	edgeToken := unsignedToken(`{"iss":"https://idp.example.com","aud":"billet-edge","s":"` + secret + `"}`)
+	breach := func(req *http.Request) {
+		req.AddCookie(cookie)
+		req.AddCookie(&http.Cookie{Name: "GCP_IAP_UID", Value: secret})
+		req.AddCookie(&http.Cookie{Name: "CF_Authorization", Value: secret})
+		req.Header.Set("Cf-Access-Jwt-Assertion", secret)
+		req.Header.Set("X-Goog-Iap-Jwt-Assertion", secret)
+		// AN EDGE TOKEN BEHIND A CLIENT'S KEY IN ONE FIELD is still counted.
+		req.Header.Set("Authorization", "Bearer "+key+", Bearer "+edgeToken)
+	}
+	for range 2 {
+		if got := pr.at(http.MethodGet, host, "/breach", breach); got.Code != http.StatusOK {
+			t.Fatalf("a breaching request answered %d: %s; want it served, stripped", got.Code, got.Body)
+		}
+	}
+
+	want := map[string]int{BreachCloudflareAccess: 2, BreachAssertion: 2, BreachIssuerToken: 2}
+	if got := counts.snapshot(); !maps.Equal(got, want) {
+		t.Errorf("two breaching requests counted %v; want %v", got, want)
+	}
+
+	said := logs.String()
+	if n := strings.Count(said, "ADR-045"); n != 1 {
+		t.Errorf("two breaching requests of one binding warned %d times; want once: %q", n, said)
+	}
+	fields := warnedFields(t, said)
+	for _, field := range []string{"Authorization", "Cf-Access-Jwt-Assertion", "X-Goog-Iap-Jwt-Assertion",
+		"cookie CF_Authorization", "cookie GCP_IAP_UID"} {
+		if !slices.Contains(fields, field) {
+			t.Errorf("the warning names %q, not %q", fields, field)
+		}
+	}
+	if !strings.Contains(said, aWorkspace) {
+		t.Errorf("the warning does not name the workspace: %q", said)
+	}
+	if strings.Contains(said, secret) || strings.Contains(said, edgeToken) || strings.Contains(said, key) {
+		t.Errorf("the warning quotes what a field held: %q", said)
+	}
+
+	// THE GUEST WAS SENT NONE OF IT.
+	for name, values := range pr.lastGuestRequest().Header {
+		for _, v := range values {
+			if strings.Contains(v, secret) || strings.Contains(v, edgeToken) {
+				t.Errorf("the guest was sent %s holding a front end's value", name)
+			}
+		}
+	}
+
+	// A FIELD THE PROXY TAKES OUT ITSELF is still counted: Proxy-Authorization, read as
+	// the browser sent it.
+	if got := pr.at(http.MethodGet, host, "/proxy", func(req *http.Request) {
+		req.AddCookie(cookie)
+		req.Header.Set("Proxy-Authorization", "Bearer "+edgeToken)
+	}); got.Code != http.StatusOK || counts.snapshot()[BreachIssuerToken] != 3 {
+		t.Errorf("an edge token in Proxy-Authorization answered %d and counted %v; want served and counted",
+			got.Code, counts.snapshot())
+	}
+
+	// ANOTHER BINDING WARNS OF ITS OWN: the once is a binding's, not the process's.
+	other := pr.openPreview(pr.signIn())
+	if got := pr.at(http.MethodGet, host, "/again", func(req *http.Request) {
+		req.AddCookie(other)
+		req.Header.Set("Cf-Access-Jwt-Assertion", secret)
+	}); got.Code != http.StatusOK {
+		t.Fatalf("a second binding's breach answered %d", got.Code)
+	}
+	if n := strings.Count(logs.String(), "ADR-045"); n != 2 {
+		t.Errorf("a second binding's breach brought the warnings to %d; want 2", n)
+	}
+}
+
+// warnedFields is the fields the one contract warning in logs names, as it lists them.
+func warnedFields(t *testing.T, logs string) []string {
+	t.Helper()
+
+	// QUOTED WHEN THE LIST HAS A SPACE, as slog's text handler writes a value.
+	m := regexp.MustCompile(`fields=(?:"([^"]*)"|(\S+))`).FindStringSubmatch(logs)
+	if m == nil {
+		t.Fatalf("no warning names its fields: %q", logs)
+	}
+
+	return strings.Split(m[1]+m[2], ", ")
+}
+
+// lastGuestRequest is the request the guest was sent last.
+func (pr *previewRig) lastGuestRequest() *http.Request {
+	pr.guest.mu.Lock()
+	defer pr.guest.mu.Unlock()
+
+	return pr.guest.reqs[len(pr.guest.reqs)-1]
+}
+
+// EACH ISSUER'S TOKEN IS THE EDGE'S BY THAT ISSUER'S OWN AUDIENCE: with two issuers of
+// different audiences, a token of one for the other's audience is an application's,
+// and reaches its guest.
+func TestEachIssuersTokenIsTheEdgesByItsOwnAudience(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	pr.srv.opts.Issuers = append(slices.Clone(pr.srv.opts.Issuers), Issuer{Route: "second",
+		Verifier: &fakeIssuer{name: "https://idp2.example.com", audience: "second-edge"}})
+	b := pr.signIn()
+	cookie := pr.openPreview(b)
+
+	for _, tc := range []struct {
+		iss, aud  string
+		forwarded bool
+	}{
+		{"https://idp.example.com", "billet-edge", false},
+		{"https://idp.example.com", "second-edge", true},
+		{"https://idp2.example.com", "second-edge", false},
+		{"https://idp2.example.com", "billet-edge", true},
+	} {
+		token := unsignedToken(`{"iss":"` + tc.iss + `","aud":"` + tc.aud + `"}`)
+		if got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/x", func(req *http.Request) {
+			req.AddCookie(cookie)
+			req.Header.Set("Authorization", "Bearer "+token)
+		}); got.Code != http.StatusOK {
+			t.Fatalf("%s for %s answered %d", tc.iss, tc.aud, got.Code)
+		}
+		if forwarded := pr.lastGuestRequest().Header.Get("Authorization") != ""; forwarded != tc.forwarded {
+			t.Errorf("a token of %s for %s reached the guest: %t, want %t", tc.iss, tc.aud, forwarded, tc.forwarded)
+		}
+	}
+}
+
+// A BREACH IS COUNTED AS IT ARRIVES, before anyone has a preview session: a first
+// navigation carrying a front end's field is handed off, never proxied, and counted.
+func TestABreachIsCountedAsItArrives(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	counts := &breachCounts{counts: map[string]int{}}
+	pr.srv.opts.Previews.Observer = counts
+
+	got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/first", func(req *http.Request) {
+		req.Header.Set("Cf-Access-Jwt-Assertion", "front-door")
+	})
+	if got.Code != http.StatusSeeOther || counts.snapshot()[BreachCloudflareAccess] != 1 {
+		t.Errorf("a first navigation with a front end's field answered %d and counted %v; want a hand-off and "+
+			"one cloudflare_access", got.Code, counts.snapshot())
+	}
+}
+
+// A RESERVED COOKIE NAME HOWEVER IT IS SPELLED never reaches a guest: behind a no-break
+// space it is counted as what it spells, and dropped.
+func TestAReservedCookieBehindAnySpaceNeverReachesAGuest(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	counts := &breachCounts{counts: map[string]int{}}
+	pr.srv.opts.Previews.Observer = counts
+	cookie := pr.openPreview(pr.signIn())
+
+	if got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/x", func(req *http.Request) {
+		req.AddCookie(cookie)
+		req.Header.Add("Cookie", "app=mine; \u00a0CF_Authorization=front-door; \u00a0__Host-billet-session=s")
+	}); got.Code != http.StatusOK {
+		t.Fatalf("answered %d", got.Code)
+	}
+
+	sent := strings.Join(pr.lastGuestRequest().Header.Values("Cookie"), "; ")
+	if strings.Contains(sent, "front-door") || strings.Contains(sent, "billet-session") ||
+		!strings.Contains(sent, "app=mine") {
+		t.Errorf("the guest was sent the cookies %q; want the application's alone", sent)
+	}
+	if counts.snapshot()[BreachCloudflareAccess] != 1 {
+		t.Errorf("counted %v; want the front end's cookie counted", counts.snapshot())
+	}
+}
+
+// A REQUEST FOR THE CONTROL PLANE ON A CONNECTION MADE FOR A PREVIEW is refused and not
+// counted: it was never addressed to a preview host.
+func TestAMisdirectedRequestIsNotCounted(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	counts := &breachCounts{counts: map[string]int{}}
+	pr.srv.opts.Previews.Observer = counts
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/api/v1/session", http.NoBody)
+	req.TLS = &tls.ConnectionState{ServerName: previewHostOf(3000, aWorkspace)}
+	req.Header.Set("Cf-Access-Jwt-Assertion", "front-door")
+	rec := httptest.NewRecorder()
+	pr.h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMisdirectedRequest || len(counts.snapshot()) != 0 {
+		t.Errorf("a control plane request on a preview's connection answered %d and counted %v; want 421 and "+
+			"none", rec.Code, counts.snapshot())
 	}
 }

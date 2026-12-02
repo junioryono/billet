@@ -1,4 +1,4 @@
-# ADR-045: Browser contexts: an application's saved browser state, sealed on the control plane, one writer at a time
+# ADR-046: Browser contexts: an application's saved browser state, sealed on the control plane, one writer at a time
 
 Accepted, 2026-12-02. Issue #1023, building on [ADR-042](adr-042-browser-engine.md) (the browser engine and its profile pack), [ADR-044](adr-044-applications.md) (applications, their keys and quotas) and [ADR-039](adr-039-sealing.md) (sealing). Built: contexts and their versions in the ledger (migration 102), the profile's save and load over the node wire (wire 68), the streamed seal, the context store (`internal/contextstore`), the controller's save before stop and push before start, the sweep of objects nothing needs, and the API's context routes. The measurements are in [the browser contexts record](../records/browser-contexts.md).
 

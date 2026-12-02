@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -30,11 +31,14 @@ type goldenRecord struct {
 	shared   bool
 }
 
-// volumeRecord is a workspace's checkout volume.
+// volumeRecord is a workspace's checkout volume. clone is what became of the clone its
+// create asked for (#1150), nil when none was: a volume, so a launch asked again finds
+// the clone made, as a guest finds it in its checkout.
 type volumeRecord struct {
 	owner  string
 	files  map[string]string
 	branch string
+	clone  *guestclone.Outcome
 }
 
 // generationRecord is a suspension.
@@ -44,6 +48,8 @@ type generationRecord struct {
 	files    map[string]string
 	branch   string
 	ran      bool
+	// clone is what became of the clone of the volume it copied, which its resume carries.
+	clone *guestclone.Outcome
 }
 
 func digest(parts ...string) string {
@@ -408,10 +414,67 @@ func (p *Provider) LaunchWorkspace(
 	if v, ok := p.host.volumes[volume]; ok && v.owner != p.owner {
 		return nil, fmt.Errorf("simulated: volume %s belongs to another deployment", volume)
 	} else if !ok {
-		p.host.volumes[volume] = &volumeRecord{owner: p.owner, files: map[string]string{}}
+		v = &volumeRecord{owner: p.owner, files: map[string]string{}}
+		p.host.volumes[volume] = v
+
+		// A NEW CHECKOUT ASKED TO CLONE HOLDS THE CLONE, as its guest would make it
+		// before anything of its owner's runs (#1150): what the harness scripted for its
+		// repository and ref, or the repository at the ref.
+		if clone := spec.Workspace.Clone; clone != nil {
+			o := p.host.cloneOutcomeLocked(spec.Workspace.Repository, clone.Ref)
+			v.clone = &o
+
+			if o.State == guestclone.Cloned {
+				v.files[".git/HEAD"] = "ref: " + clone.Ref
+				v.branch = clone.Ref
+			}
+		}
 	}
 
 	return p.recordLocked(spec, spec.Workspace.WorkspaceID, volume)
+}
+
+// cloneOutcomeLocked is what a clone of repository at ref becomes on this host: what
+// the harness scripted, or a clone of a commit named for both.
+func (h *Host) cloneOutcomeLocked(repository, ref string) guestclone.Outcome {
+	if o, ok := h.clones[strings.ToLower(repository)+"@"+ref]; ok {
+		return o
+	}
+
+	return guestclone.Outcome{State: guestclone.Cloned,
+		Commit: strings.TrimPrefix(digest("commit", strings.ToLower(repository), ref), "sha256:")[:40]}
+}
+
+// ScriptClone makes every later clone of repository at ref become o, as a guest's would:
+// a refusal, or one still pending.
+func (h *Host) ScriptClone(repository, ref string, o guestclone.Outcome) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.clones[strings.ToLower(repository)+"@"+ref] = o
+}
+
+// CloneOutcome says what became of a running workspace's clone, from its checkout: a
+// VMM whose checkout was never asked to clone is answered NotAsked.
+func (p *Provider) CloneOutcome(ctx context.Context, instance, workspace string) (provider.CloneOutcome, error) {
+	if err := ctx.Err(); err != nil {
+		return provider.CloneOutcome{}, err
+	}
+
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	r, ok := p.host.instances[instance]
+	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace || r.workspace != workspace {
+		return provider.CloneOutcome{}, fmt.Errorf("simulated: %s is not workspace %s's VMM", instance, workspace)
+	}
+
+	v, ok := p.host.volumes[r.volume]
+	if !ok || v.clone == nil {
+		return provider.CloneOutcome{NotAsked: true}, nil
+	}
+
+	return provider.CloneOutcome{Outcome: *v.clone}, nil
 }
 
 // SuspendWorkspace copies the workspace's volume into a generation, records it,
@@ -463,7 +526,7 @@ func (p *Provider) SuspendWorkspace(
 
 	g := &generationRecord{owner: p.owner, evidence: ev}
 	if v != nil {
-		g.files, g.branch = maps.Clone(v.files), v.branch
+		g.files, g.branch, g.clone = maps.Clone(v.files), v.branch, v.clone
 	}
 
 	p.host.generations[generation] = g
@@ -527,7 +590,8 @@ func (p *Provider) ResumeWorkspace(
 
 	g.ran = true
 
-	p.host.volumes[spec.Workspace.Volume] = &volumeRecord{owner: p.owner, files: maps.Clone(g.files), branch: g.branch}
+	p.host.volumes[spec.Workspace.Volume] = &volumeRecord{owner: p.owner, files: maps.Clone(g.files), branch: g.branch,
+		clone: g.clone}
 
 	return p.recordLocked(spec, spec.Workspace.WorkspaceID, spec.Workspace.Volume)
 }

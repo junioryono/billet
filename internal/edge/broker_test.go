@@ -4,8 +4,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -83,7 +86,11 @@ func TestAnApplicationsSignInIsBrokeredToItsCallback(t *testing.T) {
 		t.Error("the start's redirect may send the preview's URL as a referrer")
 	}
 
-	answer := BrokerCallbackPath + "?" + url.Values{"code": {"provider-code"}, "state": {ticket}}.Encode()
+	// THE CODE FLOW'S ANSWER AND NOTHING ELSE (ADR-045): a token in the query, or a
+	// parameter the code flow does not define, never reaches the guest's callback.
+	answer := BrokerCallbackPath + "?" + url.Values{"code": {"provider-code"}, "state": {ticket},
+		"iss": {"https://provider.example"}, "access_token": {"provider-token"}, "id_token": {"a.b.c"},
+		"session_state": {"s"}}.Encode()
 
 	back := pr.do(http.MethodGet, answer, b.send)
 	if back.Code != http.StatusSeeOther {
@@ -98,6 +105,14 @@ func TestAnApplicationsSignInIsBrokeredToItsCallback(t *testing.T) {
 	if got.Scheme+"://"+got.Host != "https://"+previewHostOf(3000, aWorkspace) || got.Path != "/auth/callback" ||
 		got.Query().Get("code") != "provider-code" || got.Query().Get("state") != "app-state" {
 		t.Fatalf("the callback forwarded to %q, want the application's callback with its own state", got)
+	}
+	if forwarded := got.Query(); forwarded.Get("iss") != "https://provider.example" || len(forwarded) != 3 {
+		t.Errorf("the callback forwarded %v; want code, state and iss alone", forwarded)
+	}
+	// AN EMPTY FRAGMENT OF ITS OWN, so the browser carries none of the provider's redirect
+	// to the guest's page, where its script would read it.
+	if raw := back.Header().Get("Location"); !strings.HasSuffix(raw, "#") {
+		t.Errorf("the callback's Location %q has no fragment of its own, so it inherits the provider's", raw)
 	}
 
 	// ONCE: the ticket is spent.
@@ -485,5 +500,60 @@ func TestASessionThatEndsDuringTheCallbackForwardsNothing(t *testing.T) {
 		rec.Header().Get("Location") != "" || strings.Contains(rec.Body.String(), "the-providers-secret-code") {
 		t.Errorf("a callback whose session ended as it read the workspace answered %d to %q, want 401 and "+
 			"nothing forwarded", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
+// A PROVIDER'S REFUSAL REACHES THE CALLBACK AS THE CODE FLOW WRITES ONE, and an answer
+// that repeats a field is refused rather than forwarded twice.
+func TestAProvidersRefusalIsBrokeredAndARepeatIsNot(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	b := pr.signIn()
+	preview := pr.openPreview(b)
+
+	ticket := ticketOf(t, pr.startSignIn(preview, providerURL(nil), "/cb", nil))
+	refusal := url.Values{"state": {ticket}, "error": {"access_denied"}, "error_description": {"no"},
+		"error_uri": {"https://provider.example/e"}, "iss": {"https://provider.example"}, "extra": {"x"}}
+	back := pr.do(http.MethodGet, BrokerCallbackPath+"?"+refusal.Encode(), b.send)
+
+	got, err := url.Parse(back.Header().Get("Location"))
+	if err != nil || back.Code != http.StatusSeeOther {
+		t.Fatalf("a provider's refusal answered %d to %q", back.Code, back.Header().Get("Location"))
+	}
+	want := url.Values{"state": {"app-state"}, "error": {"access_denied"}, "error_description": {"no"},
+		"error_uri": {"https://provider.example/e"}, "iss": {"https://provider.example"}}
+	if q := got.Query(); !maps.EqualFunc(q, want, slices.Equal) {
+		t.Errorf("the refusal was forwarded as %v; want %v", q, want)
+	}
+
+	ticket = ticketOf(t, pr.startSignIn(preview, providerURL(nil), "/cb", nil))
+	twice := BrokerCallbackPath + "?state=" + url.QueryEscape(ticket) + "&code=one&code=two"
+	if again := pr.do(http.MethodGet, twice, b.send); again.Code != http.StatusBadRequest {
+		t.Errorf("an answer naming two codes answered %d to %q; want 400", again.Code, again.Header().Get("Location"))
+	}
+}
+
+// A SIGN-IN'S START WARNS OF WHAT ARRIVED, once its binding: a front end that adds its
+// assertion on the broker's path alone is still a breach said.
+func TestASignInsStartWarnsOfABreach(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	logs := &lockedLog{}
+	pr.srv.opts.Log = slog.New(slog.NewTextHandler(logs, nil))
+	b := pr.signIn()
+	preview := pr.openPreview(b)
+
+	start := pr.startSignIn(preview, providerURL(nil), "/cb", func(req *http.Request) {
+		req.Header.Set("Cf-Access-Jwt-Assertion", "front-door")
+	})
+	if start.Code != http.StatusSeeOther {
+		t.Fatalf("the sign-in's start answered %d: %s", start.Code, start.Body)
+	}
+	if n := strings.Count(logs.String(), "ADR-045"); n != 1 || !slices.Contains(warnedFields(t, logs.String()),
+		"Cf-Access-Jwt-Assertion") {
+		t.Errorf("a sign-in's start carrying a front end's field warned %d times: %q; want once, naming it", n,
+			logs.String())
 	}
 }

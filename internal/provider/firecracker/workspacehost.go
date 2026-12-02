@@ -265,13 +265,23 @@ func (p *Provider) launchWorkspaceOnce(
 
 	var secrets provider.SecretsOutcome
 
+	// A CLONE ONLY BESIDE A TOKEN (#1150): without one nothing proves the repository the
+	// guest would fetch is the one the workspace was created for.
+	clone := spec.Workspace.Clone
+	if spec.Workspace.Deliveries.RepositoryToken == nil {
+		clone = nil
+	}
+
 	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume, spec.Workspace.WorkspaceID,
-		spec.Workspace.Deliveries, &secrets); err != nil {
+		spec.Workspace.Deliveries, clone, &secrets); err != nil {
 		// ANOTHER WORKSPACE'S VMM IS NOT THIS LAUNCH'S TO END: it is refused and left as it is.
 		// NOR IS A FORK WHOSE SECRETS WERE NOT ANSWERED (#1008): released, proved and held at
 		// its checkout, it is asked again, never ended and answered as one that started
 		// nothing, which would end the workspace's create over a receiver's hiccup.
-		if errors.Is(err, errNotThisWorkspace) || errors.Is(err, errSecretsUnanswered) {
+		// NOR ONE WHOSE CLONE COULD NOT BE ASKED FOR (#1150): its checkout is not yet marked, and
+		// it is asked again, as one whose secrets were not answered is.
+		if errors.Is(err, errNotThisWorkspace) || errors.Is(err, errSecretsUnanswered) ||
+			errors.Is(err, errCloneUnasked) {
 			return nil, err
 		}
 
@@ -444,13 +454,14 @@ func (p *Provider) vmmNeverStartedOrExited(j jail) bool {
 //     attachment (CheckoutDevice), unless that record and the slot both already say
 //     so: the device node is renamed into the slot before the PATCH, so a slot that
 //     holds the device proves nothing about what the VMM has open;
+//   - a create's clone asked for (#1150), before the checkout is marked;
 //   - its deliveries handed over (#1001), the fork proved unique and released;
 //   - and only then the guest told.
 //
 // AN ATTACHED CHECKOUT IS FINISHED WITHOUT THE STORE: a re-asked launch of a fork whose
 // recorded attachment the slot still holds only delivers and tells the guest again.
 func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID string,
-	deliveries provider.WorkspaceDeliveries, secrets *provider.SecretsOutcome,
+	deliveries provider.WorkspaceDeliveries, clone *provider.CheckoutClone, secrets *provider.SecretsOutcome,
 ) error {
 	volumes, err := p.workspaceVolumes()
 	if err != nil {
@@ -539,6 +550,13 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 		return fmt.Errorf("firecracker: read the size of the checkout of %s at %s: %w", name, device, err)
 	}
 
+	// A CREATE'S CLONE IS ASKED FOR BEFORE THE CHECKOUT IS MARKED (#1150), so it is in the
+	// metadata before the guest is told its checkout, after which the agent reads it; a
+	// launch whose checkout an earlier one already marked without asking leaves it unasked.
+	if err := p.askCloneLocked(ctx, j, &res, clone); err != nil {
+		return err
+	}
+
 	// MARKED ON THE VOLUME BEFORE THE GUEST IS TOLD, which is the first moment it may
 	// write to it (its agent touches /dev/vdb only once checkout-bytes is there): a guest
 	// that may have written is then known by the volume itself, past a crash, a teardown
@@ -567,6 +585,10 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 	// delivers it again.
 	if tok := deliveries.RepositoryToken; tok != nil {
 		if err := p.repositoryTokenLocked(ctx, j, res, workspaceID, *tok); err != nil {
+			return err
+		}
+
+		if err := p.cloneTokenedLocked(j, &res); err != nil {
 			return err
 		}
 	}

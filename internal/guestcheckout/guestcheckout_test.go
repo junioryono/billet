@@ -150,8 +150,13 @@ func (f *fakeCheckout) Report(ctx context.Context) Report {
 		f.mu.Unlock()
 	}
 
-	if f.block {
-		<-f.thaw
+	// READ UNDER THE LOCK the thaw clears it under.
+	f.mu.Lock()
+	thawed := f.thaw
+	f.mu.Unlock()
+
+	if f.block && thawed != nil {
+		<-thawed
 	}
 
 	f.mu.Lock()
