@@ -285,11 +285,13 @@ func TestAViewNotProvedTakenWhileHeldIsRemoved(t *testing.T) {
 	t.Parallel()
 
 	h, _ := viewSourceHarness(t, aSourceSpec(t))
-	h.p.checkoutStopWithin = 200 * time.Millisecond
+	h.p.checkoutStopWithin = 2 * time.Second
 
-	// THE SNAPSHOT CONFIRMED PAST THE WINDOW, the write-back inside it.
+	// THE SNAPSHOT CONFIRMED PAST THE WINDOW, the write-back well inside it however loaded
+	// the run: the window is counted from the hold's request, so sleeping all of it at the
+	// snapshot is always past it.
 	h.disk.mu.Lock()
-	h.disk.onSnapshot = func() { time.Sleep(400 * time.Millisecond) }
+	h.disk.onSnapshot = func() { time.Sleep(2*time.Second + 200*time.Millisecond) }
 	h.disk.mu.Unlock()
 
 	snap, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView)
@@ -329,6 +331,90 @@ func TestAViewWhoseHoldWasLetGoIsRemoved(t *testing.T) {
 
 	if _, held, err := h.disk.WorkspaceView(t.Context(), theCheckout, h.p.owner, theView); err != nil || held {
 		t.Errorf("a view whose hold was let go was left: %t, %v", held, err)
+	}
+}
+
+// A CHECKOUT THAT COULD NOT BE WRITTEN BACK IS NEVER VIEWED, and asked again: a device
+// that would not open, or that would not close once written back, proves nothing reached
+// its storage, and neither is a refusal for good, which only a loss the kernel told is.
+func TestAViewOfACheckoutNotWrittenBackIsNotTaken(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		openErr, closeErr error
+		says              string
+	}{
+		"a device that would not open":  {openErr: errors.New("busy"), says: "to write it back"},
+		"a device that would not close": {closeErr: errors.New("io"), says: "after writing it back"},
+	} {
+		h, _ := viewSourceHarness(t, aSourceSpec(t))
+
+		open := h.p.openDisk
+		h.p.openDisk = func(device string) (diskHandle, error) {
+			if device == theCheckoutDevice && c.openErr != nil {
+				return nil, c.openErr
+			}
+
+			d, err := open(device)
+			if device == theCheckoutDevice && c.closeErr != nil {
+				return closeFails{diskHandle: d, err: c.closeErr}, err
+			}
+
+			return d, err
+		}
+
+		snap, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView)
+		if err == nil || snap != "" || errors.Is(err, provider.ErrForkRefused) || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: TakeView = %q, %v; want could-not-tell saying %q", name, snap, err, c.says)
+		}
+
+		for _, call := range h.disk.calledViews() {
+			if strings.HasPrefix(call, "snapshot ") {
+				t.Errorf("%s: a view was snapshotted over a checkout not written back: %q", name, call)
+			}
+		}
+	}
+}
+
+// closeFails is a disk whose close fails, its writes synced.
+type closeFails struct {
+	diskHandle
+
+	err error
+}
+
+func (d closeFails) Close() error {
+	_ = d.diskHandle.Close() //nolint:errcheck // the close's own answer is the one this stands for
+
+	return d.err
+}
+
+// A LOSS IS KEPT FOR THE DISK THAT LOST IT, never for the next one given its name: a view
+// of the disk mapped there since is taken.
+func TestALossIsKeptForItsDiskAlone(t *testing.T) {
+	t.Parallel()
+
+	h, _ := viewSourceHarness(t, aSourceSpec(t))
+
+	var seq atomic.Value
+
+	seq.Store("7")
+	h.p.diskSeq = func(string) (string, bool) { return seq.Load().(string), true } //nolint:forcetypeassert // only strings are stored
+
+	h.p.keepLostWrites(theCheckoutDevice)
+
+	if !h.p.lostWrites(theCheckoutDevice) {
+		t.Fatal("a disk that lost writes is not kept as having lost them")
+	}
+
+	seq.Store("8")
+
+	if h.p.lostWrites(theCheckoutDevice) {
+		t.Error("the next disk given the name is kept as having lost the last one's writes")
+	}
+
+	if _, err := h.p.TakeView(t.Context(), theInstance, theWorkspaceID, theView); err != nil {
+		t.Errorf("a view of the disk mapped since a loss = %v, want it taken", err)
 	}
 }
 
@@ -941,6 +1027,11 @@ func TestAWriteBackLeftRunningIsWaitedForAndItsLossTold(t *testing.T) {
 
 	release := make(chan struct{})
 
+	var once sync.Once
+
+	letGo := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(letGo)
+
 	var opens atomic.Int64
 
 	open := h.p.openDisk
@@ -993,7 +1084,7 @@ func TestAWriteBackLeftRunningIsWaitedForAndItsLossTold(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	close(release)
+	letGo()
 
 	select {
 	case err := <-next:

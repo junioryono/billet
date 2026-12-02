@@ -62,6 +62,9 @@ func sourceView(t *testing.T) (dir, head string) {
 
 	// WHAT NO COMMIT HOLDS, which a fork exists to carry.
 	write("README.md", "changed, not committed\n", 0o644)
+	write("src/main.go", "package main // staged\n", 0o644)
+	gitIn(t, dir, "add", "src/main.go")
+	write("src/main.go", "package main // staged, then changed\n", 0o644)
 	write("notes/untracked.txt", "not tracked\n", 0o600)
 	write("bin/setuid", "x\n", 0o755|os.ModeSetuid)
 
@@ -131,7 +134,8 @@ func TestAForkCopiesTheViewWholeAndLeavesItOnItsOwnBranch(t *testing.T) {
 	}
 
 	for name, want := range map[string]string{
-		"README.md": "changed, not committed\n", "notes/untracked.txt": "not tracked\n", "src/main.go": "package main\n",
+		"README.md": "changed, not committed\n", "notes/untracked.txt": "not tracked\n",
+		"src/main.go": "package main // staged, then changed\n",
 	} {
 		if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != want {
 			t.Errorf("%s in the copy holds %q, %v, want %q", name, got, err, want)
@@ -151,6 +155,15 @@ func TestAForkCopiesTheViewWholeAndLeavesItOnItsOwnBranch(t *testing.T) {
 		if err != nil || st.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid) != want {
 			t.Errorf("%s in the copy has mode %v, %v, want %v and never setuid", name, st.Mode(), err, want)
 		}
+	}
+
+	// THE INDEX IS THE SOURCE'S, apart from HEAD and the worktree both.
+	if got := readGit(t, dir, "show", ":src/main.go"); got != "package main // staged" {
+		t.Errorf("the copy's index holds %q for src/main.go, want what the source staged", got)
+	}
+
+	if got := readGit(t, dir, "show", "HEAD:src/main.go"); got != "package main" {
+		t.Errorf("the copy's HEAD holds %q for src/main.go, want what was committed", got)
 	}
 
 	// NOTHING THE SOURCE PUSHED TO IS AIMED AT.
@@ -353,14 +366,14 @@ func TestAViewAForkCannotBeMadeFromIsRefusedAndLeavesNothing(t *testing.T) {
 			t.Helper()
 
 			gitIn(t, view, "config", "include.path", "/work/acme/web/.git/pushes")
-		}, want: Failed},
+		}, want: ViewUnsafe},
 		// AN INCLUDE THAT DEPENDS ON WHERE THE REPOSITORY IS may hold a push setting once it is
 		// published and not now.
 		"an include that depends on where it is": {spoil: func(t *testing.T, view string) {
 			t.Helper()
 
 			gitIn(t, view, "config", "includeIf.gitdir:/work/.path", "pushes")
-		}, want: Failed},
+		}, want: ViewUnsafe},
 		// A PUSH SETTING IN AN INCLUDED FILE IS ONE AN UNSET DOES NOT REACH.
 		"push settings in an included file": {spoil: func(t *testing.T, view string) {
 			t.Helper()
@@ -371,7 +384,7 @@ func TestAViewAForkCannotBeMadeFromIsRefusedAndLeavesNothing(t *testing.T) {
 			}
 
 			gitIn(t, view, "config", "include.path", "pushes")
-		}, want: Failed},
+		}, want: ViewUnsafe},
 		// A COPY WHOSE .git IS NO REPOSITORY, beside a root that looks like a bare one, is
 		// never read as that one: every git a fork runs is pinned to the .git it publishes.
 		"a root that looks like a bare repository beside a .git that is none": {spoil: func(t *testing.T,
@@ -392,6 +405,43 @@ func TestAViewAForkCannotBeMadeFromIsRefusedAndLeavesNothing(t *testing.T) {
 			}
 		}, want: ViewIncomplete},
 		// ONLY A DIRECTORY OF A RESERVED NAME IS LEFT OUT.
+		"a reflog that is a link out of the repository": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			// GIT APPENDS TO A REFLOG BY ITS PATHNAME, so one that is a link would have the
+			// fork's branch write wherever it leads.
+			outside := filepath.Join(t.TempDir(), "owners-file")
+			if err := os.WriteFile(outside, []byte("the owner's\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			logs := filepath.Join(view, ".git", "logs", "refs", "heads")
+			if err := os.MkdirAll(logs, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Symlink(outside, filepath.Join(logs, "billet")); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ViewUnsafe},
+		"a staging directory that holds something": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			if err := os.MkdirAll(filepath.Join(view, stagingName, "work"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ViewUnsafe},
+		"a lost+found that holds something": {spoil: func(t *testing.T, view string) {
+			t.Helper()
+
+			if err := os.Mkdir(filepath.Join(view, lostFound), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(filepath.Join(view, lostFound, "#12"), []byte("recovered\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ViewUnsafe},
 		"a lost+found that is no directory": {spoil: func(t *testing.T, view string) {
 			t.Helper()
 

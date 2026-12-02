@@ -193,7 +193,12 @@ func (p *Provider) TakeView(ctx context.Context, instance, workspace, view strin
 		return "", fmt.Errorf("firecracker: write back %s's checkout before its view: %w", instance, err)
 	}
 
-	if err := views.SnapshotWorkspaceView(ctx, volume, p.owner, view, res.Workspace.OwnerID); err != nil {
+	// THE SNAPSHOT'S OWN WORK BOUNDED BY THE HOLD'S WINDOW TOO, so none of it is begun after
+	// the guest may have let go.
+	snapCtx, cancelSnap := context.WithDeadline(ctx, sent.Add(within))
+	defer cancelSnap()
+
+	if err := views.SnapshotWorkspaceView(snapCtx, volume, p.owner, view, res.Workspace.OwnerID); err != nil {
 		return "", errors.Join(fmt.Errorf("firecracker: take the view %s of %s: %w", view, instance, err),
 			views.RemoveWorkspaceView(context.WithoutCancel(ctx), volume, p.owner, view))
 	}

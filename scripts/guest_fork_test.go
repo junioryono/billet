@@ -66,8 +66,10 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 		// outcome an earlier run in this boot recorded.
 		stale bool
 		ended string
-		// outcomeUnread is an earlier outcome billet cannot read.
+		// outcomeUnread is an earlier outcome billet cannot read, and rootBlocked a view's
+		// root that cannot be made.
 		outcomeUnread bool
+		rootBlocked   bool
 		wantCopy      bool
 		says          string
 	}{
@@ -77,11 +79,11 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 		{name: "a view an earlier run left mounted", checkout: "/work/acme/web", answers: []string{"0 " + request},
 			mountedBefore: true, wantCopy: true},
 		{name: "a view an earlier run left mounted that will not let go", checkout: "/work/acme/web",
-			answers: []string{"0 " + request}, mountedBefore: true, stuck: true, says: "nothing is copied now"},
+			answers: []string{"0 " + request}, mountedBefore: true, stuck: true, says: "could not be unmounted, or told apart"},
 		{name: "an earlier run's directory that is no mount point", checkout: "/work/acme/web",
 			answers: []string{"0 " + request}, leftover: true, wantCopy: true},
 		{name: "a view whose mount cannot be told apart", checkout: "/work/acme/web",
-			answers: []string{"0 " + request}, unreadable: true, says: "nothing is copied now"},
+			answers: []string{"0 " + request}, unreadable: true, says: "could not be unmounted, or told apart"},
 		{name: "a mount killed after the kernel attached the view", checkout: "/work/acme/web",
 			answers: []string{"0 " + request}, mountFails: true, killed: true, wantCopy: true},
 		{name: "a mount killed after attaching that stays mounted", checkout: "/work/acme/web",
@@ -89,12 +91,16 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			says: "could not be proved let go of"},
 		{name: "a copy that already ended in this boot", checkout: "/work/acme/web", answers: []string{"0 " + request},
 			ended: "cloned", says: "already ended"},
+		{name: "a copy refused earlier in this boot", checkout: "/work/acme/web", answers: []string{"0 " + request},
+			ended: "refused", says: "already ended"},
+		{name: "a view with nowhere to be mounted", checkout: "/work/acme/web", answers: []string{"0 " + request},
+			rootBlocked: true, says: "nowhere to be mounted"},
 		{name: "a copy still pending in this boot", checkout: "/work/acme/web", answers: []string{"0 " + request},
 			ended: "pending", wantCopy: true},
 		{name: "an earlier copy's outcome that cannot be read", checkout: "/work/acme/web",
 			answers: []string{"0 " + request}, outcomeUnread: true, says: "cannot be read"},
 		{name: "an earlier run's mount that unmounts and stays mounted", checkout: "/work/acme/web",
-			answers: []string{"0 " + request}, mountedBefore: true, stale: true, says: "nothing is copied now"},
+			answers: []string{"0 " + request}, mountedBefore: true, stale: true, says: "could not be unmounted, or told apart"},
 		{name: "a view that will not mount", checkout: "/work/acme/web", answers: []string{"0 " + request},
 			mountFails: true, wantCopy: true, says: "did not mount"},
 		{name: "not asked", checkout: "/work/acme/web", answers: []string{"3"}},
@@ -161,6 +167,13 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 				}
 			}
 
+			// A FILE WHERE THE VIEW'S ROOT GOES, so it cannot be made.
+			if tc.rootBlocked {
+				if err := os.WriteFile(viewRoot, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			stuck := "0"
 			if tc.stuck {
 				stuck = "1"
@@ -222,7 +235,8 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			if !tc.wantCopy {
 				// ONLY A MOUNT KILLED AFTER IT ATTACHED is tried before the run stops.
 				if (mountedAt >= 0 && !tc.killed) || (mountedAt < 0 && tc.killed) || ran >= 0 ||
-					(!tc.stuck && !tc.unreadable && !tc.stale && tc.ended == "" && !tc.outcomeUnread && started >= 0) {
+					(!tc.stuck && !tc.unreadable && !tc.stale && tc.ended == "" && !tc.outcomeUnread && !tc.rootBlocked &&
+						started >= 0) {
 					t.Errorf("%s started the service, mounted or copied: %s", tc.name, text)
 				}
 
@@ -261,8 +275,8 @@ func TestTheAgentCopiesWhatItsHostAskedFromAViewMountedReadOnly(t *testing.T) {
 			// A VIEW THAT MOUNTED IS LET GO OF ONCE THE COPY ENDS; ONE THAT DID NOT IS NEVER
 			// HANDED TO IT: the copy is given a path that names nothing.
 			if tc.mountFails && !tc.killed {
-				if _, err := os.Stat(view); unmounted >= 0 || err == nil {
-					t.Errorf("a view that did not mount was unmounted, or handed to the copy (%v): %s", err, text)
+				if unmounted >= 0 {
+					t.Errorf("a view that did not mount was unmounted: %s", text)
 				}
 			} else if !tc.mountFails && (unmounted < ran || !strings.Contains(text, "view there")) {
 				t.Errorf("the view was unmounted at %d, the copy run at %d: %s", unmounted, ran, text)

@@ -200,6 +200,16 @@ func Fork(ctx context.Context, req ForkRequest, view, checkout string, opts Opti
 	staging := checkout + "/" + stagingName
 	rs := r.at(staging)
 
+	// AN INCLUDE OF ANY KIND REFUSES THE VIEW BEFORE GIT READS THE REPOSITORY WITH ITS
+	// INCLUDES: what an include names is no part of the copy, and is never opened.
+	switch included, err := rs.quietOutput(ctx, staging, "config", "--no-includes", "--name-only", "--get-regexp",
+		`^(include|includeif)\.`); {
+	case err == nil && included != "":
+		return refuse(ViewUnsafe)
+	case err != nil && exitCode(err) != 1:
+		return refuse(Failed)
+	}
+
 	// A PARTIAL CLONE'S MISSING OBJECTS ARE PROMISED, WHICH fsck ACCEPTS: no object is fetched
 	// in a fork, so a repository that promises any is refused before git is asked.
 	switch promised, err := rs.promised(ctx, staging); {
@@ -366,6 +376,8 @@ type copier struct {
 	uid, gid int
 	// dev is the view's filesystem, the one entries are copied from.
 	dev uint64
+	// inGit is a copy within the repository's own directory, where no link is carried.
+	inGit bool
 }
 
 // tree copies every entry of src into dst, descending at most maxForkDepth: at the
@@ -404,12 +416,45 @@ func (c copier) tree(ctx context.Context, src, dst, depth int, top bool) error {
 				return fmt.Errorf("%w: a %s that is no directory", errViewUnsafe, name)
 			}
 
+			// AND ONLY ONE THAT HOLDS NOTHING: what a reserved directory holds is no one's
+			// but its owner's, and refuses the view rather than vanish from the copy.
+			if err := emptyDir(ctx, src, name); err != nil {
+				return err
+			}
+
 			continue
 		}
 
-		if err := c.entry(ctx, src, dst, name, depth); err != nil {
+		// WITHIN THE REPOSITORY'S OWN DIRECTORY NO LINK IS CARRIED: git opens what it names
+		// there by pathname, and appends to a reflog it names wherever it leads.
+		within := c
+		if top && name == ".git" {
+			within.inGit = true
+		}
+
+		if err := within.entry(ctx, src, dst, name, depth); err != nil {
 			return err
 		}
+	}
+
+	return nil
+}
+
+// emptyDir answers nil only for src's directory name that holds nothing.
+func emptyDir(ctx context.Context, src int, name string) error {
+	dir, err := openDir(src, name)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errViewRead, err)
+	}
+	defer unix.Close(dir) //nolint:errcheck // a directory only read
+
+	names, err := boundedNames(ctx, dir, 1)
+
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: %w", errViewRead, err)
+	case names == nil || len(names) != 0:
+		return fmt.Errorf("%w: a %s that holds something", errViewUnsafe, name)
 	}
 
 	return nil
@@ -444,6 +489,10 @@ func (c copier) entry(ctx context.Context, src, dst int, name string, depth int)
 
 		return c.settle(dst, name, mode, times, true)
 	case unix.S_IFLNK:
+		if c.inGit {
+			return fmt.Errorf("%w: a link in the repository's own directory", errViewUnsafe)
+		}
+
 		target, err := readLink(src, name)
 		if err != nil {
 			return fmt.Errorf("%w: %w", errViewRead, err)

@@ -147,8 +147,15 @@ func TestRealFirecrackerForkHoldsItsSourcesCheckout(t *testing.T) {
 	// A WRITER THAT NEVER PAUSES, one whole line a write, across the view: nothing is
 	// synced first, so only the view's hold and write-back can put what came before it in
 	// the fork, and a copy of a write torn by the snapshot would break the count.
+	// The job is started with `& true`, since the shell's run appends `; echo`, which may
+	// not follow a bare `&`.
 	src.run("(i=0; while [ $i -lt 2400 ]; do echo $i >> busy.log; i=$((i+1)); sleep 0.05; done) " +
-		">/dev/null 2>&1 &")
+		">/dev/null 2>&1 & true")
+
+	// HOW FAR IT HAD WRITTEN JUST BEFORE THE FORK WAS ASKED, written beside it and synced
+	// by nothing: the fork must hold at least that much of the log, and the count itself,
+	// and the writer must still have been writing when its view was taken.
+	src.run("sleep 1 && test -s busy.log && wc -l < busy.log > count-at-fork")
 
 	began := time.Now()
 
@@ -193,6 +200,8 @@ func TestRealFirecrackerForkHoldsItsSourcesCheckout(t *testing.T) {
 		`! git config --get branch.main.merge && ! git config --get branch.s0/forked.remote && ` +
 		`git fsck --connectivity-only -q`)
 	dup.run(`test -s busy.log && awk 'NR-1 != $0 { exit 1 }' busy.log`)
+	dup.run(`test -s count-at-fork && test "$(wc -l < busy.log)" -ge "$(cat count-at-fork)" && ` +
+		`test "$(wc -l < busy.log)" -lt 2400`)
 	dup.run(`test "$(stat -c %U .git)" = "$(stat -c %U .)" && ! test -e .billet-clone`)
 
 	// NEITHER SEES WHAT THE OTHER WRITES AFTER.
