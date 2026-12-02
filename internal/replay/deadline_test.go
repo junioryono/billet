@@ -140,13 +140,13 @@ const wideWaiterBound = 5 * time.Minute
 func recordOf(t *testing.T, report *Report, seq int64) Record {
 	t.Helper()
 
-	for _, r := range report.Records {
-		if r.Seq == seq {
+	for i := range report.Records {
+		if r := &report.Records[i]; r.Seq == seq {
 			if r.StartedAt.IsZero() {
 				t.Fatalf("job %d has a record and never started", seq)
 			}
 
-			return r
+			return *r
 		}
 	}
 

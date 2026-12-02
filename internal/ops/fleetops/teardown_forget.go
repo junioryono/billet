@@ -3,6 +3,7 @@ package fleetops
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/config"
@@ -51,5 +52,6 @@ func forgetKeptAssignments(ctx context.Context, cfg *config.Config, path string,
 	}
 	defer func() { _ = db.Close() }()
 
-	return db.ForgetKeptAssignments(ctx, path, int64(id))
+	// IN LOWER CASE, as the listener keys them and GitHub reads a path.
+	return db.ForgetKeptAssignments(ctx, strings.ToLower(path), int64(id))
 }

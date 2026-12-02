@@ -718,23 +718,27 @@ func (p *plane) takeOldestLocked(s *scaleSet, lead time.Duration) int64 {
 }
 
 // giveIdleLocked gives each runner waiting idle on the set the oldest assignment it
-// can still be given, once GitHub pairs it, and never before its own boot has ended.
+// can still be given: paired once its boot has ended and GitHub has paired it, which is
+// when its job starts, and judged against the deadline by that same time (Codex review,
+// 2026-12-02).
 func (p *plane) giveIdleLocked(s *scaleSet) {
 	for len(s.idle) > 0 {
-		id := p.takeOldestLocked(s, p.pairing)
+		rn := s.idle[0]
+
+		ready := p.clock.Now()
+		if booted := rn.minted.Add(p.boot); booted.After(ready) {
+			ready = booted
+		}
+
+		started := ready.Add(p.pairing)
+
+		id := p.takeOldestLocked(s, started.Sub(p.clock.Now()))
 		if id == 0 {
 			return
 		}
 
-		rn := s.idle[0]
 		s.idle = s.idle[1:]
 		rn.job = id
-
-		started := p.clock.Now().Add(p.pairing)
-		if booted := rn.minted.Add(p.boot); booted.After(started) {
-			started = booted
-		}
-
 		p.startLocked(rn, started)
 	}
 }

@@ -110,8 +110,8 @@ func stageKept(t *testing.T, smallVCPU int, wall bool) *keptStage {
 		t.Fatalf("the small tier's pool is %v, %v; want %d members", runners, err, fill)
 	}
 
-	for _, r := range runners[1:] {
-		st.finish(t, r)
+	for i := range runners[1:] {
+		st.finish(t, runners[1+i])
 	}
 
 	// THE ONE STILL THERE IS RUNNING A JOB, so it covers no kept assignment.
@@ -305,9 +305,19 @@ func TestAnUnreadDebtHoldsBackEveryUrgentAssignment(t *testing.T) {
 		t.Fatalf("a tier whose rows were never read is owed %q; want it to hold everyone back", owed)
 	}
 
-	unread.publishKept(keptCover{})
+	// A TIER WHOSE ROWS WERE READ, owing nothing, and then whose runners could not be
+	// counted: from no debt to an unknown one.
+	read := st.listener(keptSmall)
+	read.loadKept(t.Context())
+	read.publishKept(keptCover{known: true, desired: 1})
 
-	if owed := st.server.order.owesLonger([]string{keptLarge}, st.start.Add(-time.Hour)); owed != keptLarge {
+	if owed := st.server.order.owesLonger([]string{keptSmall}, st.start.Add(-time.Hour)); owed != "" {
+		t.Fatalf("a tier whose rows were read and owe nothing is owed %q; want none", owed)
+	}
+
+	read.publishKept(keptCover{})
+
+	if owed := st.server.order.owesLonger([]string{keptSmall}, st.start.Add(-time.Hour)); owed != keptSmall {
 		t.Fatalf("a tier whose runners could not be counted is owed %q; want it to hold everyone back", owed)
 	}
 }
@@ -456,9 +466,9 @@ func TestAStartEndsAKeptAssignmentAndAnotherRunsEventDoesNot(t *testing.T) {
 	}
 
 	var idle alloc.PoolRunner
-	for _, r := range runners {
-		if r.Status == alloc.PoolRunnerIdle {
-			idle = r
+	for i := range runners {
+		if runners[i].Status == alloc.PoolRunnerIdle {
+			idle = runners[i]
 		}
 	}
 

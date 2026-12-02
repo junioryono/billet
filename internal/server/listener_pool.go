@@ -163,7 +163,7 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 		// handed its lease back would be published as covering one (Codex review,
 		// 2026-12-02).
 		if read, err := l.alloc.KeptCover(ctx, l.tier); err == nil {
-			cover.active, cover.claimed, cover.busy = read.Active, read.Claimed, read.Busy
+			cover.known, cover.active, cover.claimed, cover.busy = true, read.Active, read.Claimed, read.Busy
 		} else {
 			cover.known = false
 		}

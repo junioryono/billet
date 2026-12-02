@@ -207,7 +207,11 @@ func teardownOnTarget(
 	for i := range present {
 		t := &present[i]
 
-		deleted, err := client.DeleteScaleSet(ctx, t.ScaleSetName(), t.RunnerGroup, []string{t.ScaleSetName()}, force)
+		// THE SET THAT WAS SHOWN, by its id, and nothing that took its name since: what is
+		// deleted is what was confirmed, and its id is what its kept assignments are
+		// forgotten by (Codex review, 2026-12-02).
+		deleted, err := client.DeleteDescribedScaleSet(ctx, t.ScaleSetName(), t.RunnerGroup,
+			[]string{t.ScaleSetName()}, force, ids[i])
 		if err != nil {
 			return err
 		}

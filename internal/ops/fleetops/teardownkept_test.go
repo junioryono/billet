@@ -12,7 +12,6 @@ import (
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/fakeactions"
 	"github.com/junioryono/billet/internal/state"
-	"github.com/junioryono/billet/internal/state/ledgerdb"
 	"github.com/junioryono/billet/internal/state/ledgertest"
 )
 
@@ -87,15 +86,29 @@ func keptTeardown(t *testing.T, present bool, extra string, args ...string) (str
 
 	left := map[string]int{}
 
-	for _, set := range []ledgerdb.ListKeptAssignmentsParams{
-		{Target: "acme", ScaleSetID: 7}, {Target: "acme", ScaleSetID: 9}, {Target: "someone/widgets", ScaleSetID: 7},
-	} {
-		rows, err := state.ReadQueries(db.Reader()).ListKeptAssignments(t.Context(), set)
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(t.Context(),
+			`SELECT target, scale_set_id, COUNT(*) FROM kept_assignments GROUP BY target, scale_set_id`)
 		if err != nil {
-			t.Fatalf("list %+v's kept assignments: %v", set, err)
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+
+		for rows.Next() {
+			var (
+				target string
+				id, n  int
+			)
+			if err := rows.Scan(&target, &id, &n); err != nil {
+				return err
+			}
+
+			left[target+"/"+strconv.Itoa(id)] = n
 		}
 
-		left[set.Target+"/"+strconv.FormatInt(set.ScaleSetID, 10)] = len(rows)
+		return rows.Err()
+	}); err != nil {
+		t.Fatalf("count the kept assignments left: %v", err)
 	}
 
 	return out, left

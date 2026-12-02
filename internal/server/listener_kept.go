@@ -53,10 +53,11 @@ type keptCover struct {
 }
 
 // keptSet is the scale set this listener's kept assignments are keyed by: its target's
-// GitHub path and its scale set's id (WithScaleSetID). A listener built with neither,
-// as a test's is, keys them by the empty path and id zero.
+// GitHub path, in lower case as GitHub reads it, and its scale set's id
+// (WithScaleSetID). A listener built with neither, as a test's is, keys them by the
+// empty path and id zero.
 func (l *Listener) keptSet() alloc.KeptSet {
-	return alloc.KeptSet{Target: l.githubTarget, ScaleSetID: l.scaleSetID}
+	return alloc.KeptSet{Target: strings.ToLower(l.githubTarget), ScaleSetID: l.scaleSetID}
 }
 
 // loadKept reads the tier's kept assignments once, which is how a restart or a promoted
