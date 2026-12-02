@@ -2223,7 +2223,7 @@ fork_checkout() {
 	# THE VIEW, PROVED NOT MOUNTED, mounted now; one that will not mount hands the copy a path
 	# that names nothing, so it says it could not read the view, but only once the directory is
 	# proved no mount point again: a mount that failed may still have left the device mounted
-	# (its command killed after the kernel attached it), and is let go of first.
+	# (mount killed after the kernel attached it), and is let go of first.
 	if mount -t ext4 -o ro,noload,nosuid,nodev,noexec "$view_device" "$view_root/view" 2>/dev/null; then
 		view="$view_root/view"
 	else
