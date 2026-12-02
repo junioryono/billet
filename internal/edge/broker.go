@@ -141,6 +141,10 @@ func (s *Server) brokerStart(w http.ResponseWriter, r *http.Request, ps *preview
 		return
 	}
 
+	// WHAT ARRIVED IS SAID OF THE BINDING, as a proxied request's is: a front end that
+	// adds its assertion on this path alone is still a breach.
+	s.warnBreaches(r.Header, b)
+
 	ticket, err := webauth.NewSecret()
 	if err != nil {
 		http.Error(w, "a sign-in could not be started just now", http.StatusServiceUnavailable)
@@ -392,9 +396,19 @@ func (s *Server) brokerCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// THE CODE FLOW'S ANSWER BY NAME AND NOTHING ELSE (#1118, ADR-045): a parameter the
+	// authorization code flow does not define never reaches a guest's request target,
+	// and one it does is forwarded once or not at all, so the application and anything
+	// in front of it cannot read two answers. The application's state is its own, set
+	// below from the ticket.
 	forward := url.Values{}
-	for k, vs := range q {
-		if k != "state" {
+	for _, k := range brokeredParameters {
+		switch vs := q[k]; {
+		case len(vs) > 1:
+			http.Error(w, "the provider's answer repeats "+k+"; start the sign-in again", http.StatusBadRequest)
+
+			return
+		case len(vs) == 1:
 			forward[k] = vs
 		}
 	}
@@ -408,8 +422,18 @@ func (s *Server) brokerCallback(w http.ResponseWriter, r *http.Request) {
 		to += "?" + forward.Encode()
 	}
 
+	// AN EMPTY FRAGMENT OF ITS OWN: a redirect without one inherits the fragment the
+	// provider's redirect here carried (RFC 9110 section 10.2.2), where a token the
+	// guest's script reads from location.hash could sit.
+	to += "#"
+
 	http.Redirect(w, r, to, http.StatusSeeOther)
 }
+
+// brokeredParameters are what a provider's answer to the code flow carries to an
+// application's callback (RFC 6749 section 4.1.2 and 4.1.2.1, and RFC 9207's iss),
+// besides the state the edge sets from the ticket.
+var brokeredParameters = []string{"code", "error", "error_description", "error_uri", "iss"}
 
 // reserveTicket takes a place for one more of parent's tickets, false when parent's or
 // every session's are at their bound.

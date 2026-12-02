@@ -187,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 70
+	Version = 71
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -941,6 +941,18 @@ const (
 	// and an older node, which lists none, is never sent the kind. MinVersion does not
 	// move.
 	VersionHomes = 70
+
+	// VersionWorkspaceClone is the version from which a workspace's launch may ask its
+	// guest to clone the workspace's repository into its checkout (WorkspaceCommand.Clone,
+	// #1150), at the ref its owner asked for, and from which a node answers what became
+	// of that clone (CommandWorkspaceClone, WorkspaceResult.Clone), as its guest says.
+	//
+	// REPORTED, NEVER REFUSED: an older node would decode a launch leniently and ignore
+	// its Clone, so the plane sends a launch carrying one, and asks the clone's outcome,
+	// only of a process at this version; a create whose host is older is started without
+	// one, and its workspace says its host predates the clone. MinVersion does not move,
+	// and a workspace is placed as before.
+	VersionWorkspaceClone = 71
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

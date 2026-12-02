@@ -1,6 +1,7 @@
 package alloc
 
 import (
+	"database/sql"
 	"errors"
 	"slices"
 	"strings"
@@ -909,5 +910,302 @@ func TestALostSaveFailsTheVersionAlreadyBegun(t *testing.T) {
 
 	if err := a.MarkContextVersionReady(t.Context(), v.ID, 8192, dk.ID); !errors.Is(err, ErrBadTransition) {
 		t.Errorf("the lost save made ready = %v, want ErrBadTransition", err)
+	}
+}
+
+// A PERSISTING SESSION WHOSE COMPUTE IS PROVED GONE BEFORE ITS SAVE BEGAN LOST IT TOO: it
+// ran, its profile went with its compute, and it says so and persists no more; one whose
+// save was kept says nothing of a loss.
+func TestASessionGoneBeforeItsSaveBeganLostIt(t *testing.T) {
+	a, epoch := newContextAllocator(t, time.Now)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	ring, _, keyID := keyed(t, a)
+	c := newContext(t, a, app, "user-1")
+	dk := withDataKey(t, a, ring, keyID, c.ID)
+
+	lost := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+	endedSession(t, a, lost)
+
+	if got := sessionOf(t, a, lost.ID); got.Persist || !got.SaveLost() {
+		t.Errorf("a session gone before its save began reads persist %t, %q; want its save lost", got.Persist,
+			got.Detail)
+	}
+
+	kept := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+	v := savedVersion(t, a, kept, dk.ID)
+
+	if err := a.MarkContextVersionReady(t.Context(), v.ID, 8192, dk.ID); err != nil {
+		t.Fatalf("MarkContextVersionReady: %v", err)
+	}
+
+	endedSession(t, a, kept)
+
+	if got := sessionOf(t, a, kept.ID); !got.Persist || got.SaveLost() {
+		t.Errorf("a session whose save was kept reads persist %t, %q; want no loss", got.Persist, got.Detail)
+	}
+}
+
+// ANOTHER APPLICATION'S CONTEXT IS NONE TO AN APPLICATION'S READ, told before anything it
+// holds is read; its own is read whole.
+func TestAnApplicationReadsOnlyItsOwnContext(t *testing.T) {
+	a, _ := newContextAllocator(t, time.Now)
+	app, other := newApp(t, a), newApp2(t, a)
+	c := newContext(t, a, app, "user-1")
+
+	if v, err := a.BrowserContextOf(t.Context(), app.ID, c.ID); err != nil || v.Context.ID != c.ID {
+		t.Errorf("an application's read of its own context = %+v, %v", v.Context, err)
+	}
+
+	if _, err := a.BrowserContextOf(t.Context(), other.ID, c.ID); !errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("another application's read of the context = %v, want ErrBrowserContextNotFound", err)
+	}
+
+	if _, err := a.BrowserContextOf(t.Context(), "", c.ID); !errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("a read naming no application = %v, want ErrBrowserContextNotFound", err)
+	}
+}
+
+// AN APPLICATION DELETES ONLY ITS OWN CONTEXT, told in the transaction that deletes, and is
+// answered the context as it stood with the deletion's time.
+func TestAnApplicationDeletesOnlyItsOwnContext(t *testing.T) {
+	a, _ := newContextAllocator(t, time.Now)
+	app, other := newApp(t, a), newApp2(t, a)
+	c := newContext(t, a, app, "user-1")
+
+	if _, err := a.DeleteBrowserContextOf(t.Context(), other.ID, c.ID, "application"); !errors.Is(err,
+		ErrBrowserContextNotFound) {
+		t.Errorf("another application's deletion = %v, want ErrBrowserContextNotFound", err)
+	}
+
+	if v := contextOf(t, a, c.ID); !v.Context.Stands() {
+		t.Fatalf("another application's deletion deleted the context: %+v", v.Context)
+	}
+
+	v, err := a.DeleteBrowserContextOf(t.Context(), app.ID, c.ID, "application")
+	if err != nil || v.Context.ID != c.ID || v.Context.DeletedAt.IsZero() || v.Status != browser.StatusEmpty {
+		t.Fatalf("the application's deletion = %+v, %v; want its context with when it was deleted", v, err)
+	}
+
+	if _, err := a.BrowserContext(t.Context(), c.ID); !errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("the deleted context reads %v, want ErrBrowserContextNotFound", err)
+	}
+}
+
+// A SESSION THAT NEVER STARTED LOST NO SAVE, AND ONE WHOSE CONTEXT WAS DELETED LOST IT TO
+// THAT: one never started had no profile, and persists no more; one whose context was
+// deleted with its application says so, as the controller does when it finds the context
+// gone.
+func TestAContextsDeletionIsTheLossItSaysAndNoOther(t *testing.T) {
+	a, epoch := newContextAllocator(t, time.Now)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	c := newContext(t, a, app, "user-1")
+
+	never, _, err := a.CreateBrowserSession(t.Context(), contextSessionRequest(t, a, app, g, c.ID, true))
+	if err != nil {
+		t.Fatalf("CreateBrowserSession: %v", err)
+	}
+
+	endedSession(t, a, never)
+
+	if got := sessionOf(t, a, never.ID); got.Persist || got.SaveLost() || got.State != browser.StateFailed {
+		t.Errorf("a session that never started reads %s, persist %t, %q; want failed, no persisting, no loss",
+			got.State, got.Persist, got.Detail)
+	}
+
+	running := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+
+	if _, err := a.RemoveApplication(t.Context(), app.ID, "operator ops"); err != nil {
+		t.Fatalf("RemoveApplication: %v", err)
+	}
+
+	endedSession(t, a, running)
+
+	if got := sessionOf(t, a, running.ID); got.Persist || got.Detail != browser.SaveLostDetail+saveLostWithContext {
+		t.Errorf("a session whose context was deleted with its application reads persist %t, %q; want its "+
+			"save lost to the deletion", got.Persist, got.Detail)
+	}
+}
+
+// A READY POINTER THAT IS NOT ITS CONTEXT'S OWN IS A LEDGER NOT AS BILLET WROTE IT: a read
+// of the context is could-not-tell, never another context's version answered; a save of it
+// never retires the other context's READY version; and the context is still deleted, its
+// answer naming no ready version.
+func TestAReadyPointerThatIsNotItsOwnRetiresNothing(t *testing.T) {
+	a, epoch := newContextAllocator(t, time.Now)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	ring, _, keyID := keyed(t, a)
+
+	two := 2
+	if _, err := a.SetApplicationQuotas(t.Context(), app.ID, QuotaChange{Contexts: &two}, appCeilings,
+		"operator ops"); err != nil {
+		t.Fatalf("SetApplicationQuotas: %v", err)
+	}
+
+	mine, theirs := newContext(t, a, app, "user-1"), newContext(t, a, app, "user-2")
+	mineKey, theirsKey := withDataKey(t, a, ring, keyID, mine.ID), withDataKey(t, a, ring, keyID, theirs.ID)
+
+	writer := runningContextSession(t, a, contextSessionRequest(t, a, app, g, theirs.ID, true))
+	ready := savedVersion(t, a, writer, theirsKey.ID)
+
+	if err := a.MarkContextVersionReady(t.Context(), ready.ID, 8192, theirsKey.ID); err != nil {
+		t.Fatalf("MarkContextVersionReady: %v", err)
+	}
+
+	endedSession(t, a, writer)
+
+	// A WRITER OF MINE, ADMITTED BEFORE THE POINTER WENT WRONG, with its save recorded.
+	s := runningContextSession(t, a, contextSessionRequest(t, a, app, g, mine.ID, true))
+	v := savedVersion(t, a, s, mineKey.ID)
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), "UPDATE browser_contexts SET ready_version = '"+ready.ID+
+			"' WHERE id = '"+mine.ID+"'")
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.BrowserContext(t.Context(), mine.ID); err == nil ||
+		errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("a context whose ready pointer is another's reads %v, want could-not-tell", err)
+	}
+
+	if err := a.MarkContextVersionReady(t.Context(), v.ID, 8192, mineKey.ID); !errors.Is(err, ErrContextVersionRefused) {
+		t.Errorf("a save over another context's READY version = %v, want ErrContextVersionRefused", err)
+	}
+
+	if got, err := a.BrowserContextVersion(t.Context(), v.ID); err != nil || got.State != browser.VersionFailed {
+		t.Errorf("the refused save reads %+v, %v; want it failed at once", got, err)
+	}
+
+	if got, err := a.BrowserContextVersion(t.Context(), ready.ID); err != nil || got.State != browser.VersionReady {
+		t.Errorf("the other context's READY version reads %+v, %v; want it READY still", got, err)
+	}
+
+	endedSession(t, a, s)
+
+	view, err := a.DeleteBrowserContextOf(t.Context(), app.ID, mine.ID, "application")
+	if err != nil || view.Ready != nil || view.Context.DeletedAt.IsZero() {
+		t.Errorf("the deletion of a context whose ready pointer is another's = %+v, %v; want it deleted", view, err)
+	}
+}
+
+// A LIVE VIEW OF A SESSION OF A CONTEXT NEEDS browser:contexts: the view shows, and takes
+// input into, the context's sign-in, so a key without it mints none, and a session of no
+// context needs only browser:live-view.
+func TestALiveViewOfAContextsSessionNeedsTheContextsScope(t *testing.T) {
+	a, epoch := newContextAllocator(t, time.Now)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	c := newContext(t, a, app, "user-1")
+	s := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, false))
+
+	key, err := a.CreateApplicationKey(t.Context(), keyFor(app, "lv", "browser:live-view"))
+	if err != nil {
+		t.Fatalf("CreateApplicationKey: %v", err)
+	}
+
+	mint := NewBrowserLiveView{SessionID: s.ID, ApplicationID: app.ID, KeyID: key.ID, Mode: browser.ViewInput,
+		Hash: hashOf("context-view"), TTL: browser.DefaultViewTTL}
+
+	if _, err := a.MintBrowserLiveView(t.Context(), mint); !errors.Is(err, ErrBrowserLiveViewOfContext) {
+		t.Errorf("a view of a context's session without browser:contexts = %v, want ErrBrowserLiveViewOfContext", err)
+	}
+
+	mint.Contexts = true
+
+	if _, err := a.MintBrowserLiveView(t.Context(), mint); err != nil {
+		t.Errorf("a view of a context's session with browser:contexts = %v, want it minted", err)
+	}
+}
+
+// A WRITER'S ANSWER IS ITS OWN APPLICATION'S: asked by another application, its context is
+// one that does not exist, never one that is held.
+func TestAWritersAnswerIsItsApplicationsAlone(t *testing.T) {
+	a, epoch := newContextAllocator(t, time.Now)
+	g := publishedBrowserGolden(t, a, epoch)
+	app, other := newApp(t, a), newApp2(t, a)
+	c := newContext(t, a, app, "user-1")
+
+	runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+
+	if err := a.ContextWriterAdmits(t.Context(), app.ID, c.ID, time.Minute); !errors.Is(err, ErrContextLocked) {
+		t.Errorf("the application's own persisting start beside its writer = %v, want ErrContextLocked", err)
+	}
+
+	if err := a.ContextWriterAdmits(t.Context(), other.ID, c.ID, time.Minute); !errors.Is(err,
+		ErrBrowserContextNotFound) {
+		t.Errorf("another application's persisting start = %v, want ErrBrowserContextNotFound", err)
+	}
+}
+
+// A READY POINTER TO NO VERSION AT ALL is as wrong as one to another context's: a read is
+// could-not-tell, and the context is still deleted, its key shredded.
+func TestADanglingReadyPointerStillDeletes(t *testing.T) {
+	a, _ := newContextAllocator(t, time.Now)
+	app := newApp(t, a)
+	ring, _, keyID := keyed(t, a)
+	c := newContext(t, a, app, "user-1")
+	withDataKey(t, a, ring, keyID, c.ID)
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), "UPDATE browser_contexts SET ready_version = '"+
+			strings.Repeat("d", 32)+"' WHERE id = '"+c.ID+"'")
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.BrowserContext(t.Context(), c.ID); err == nil || errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("a context whose ready pointer names no version reads %v, want could-not-tell", err)
+	}
+
+	view, err := a.DeleteBrowserContextOf(t.Context(), app.ID, c.ID, "application")
+	if err != nil || view.Ready != nil || view.Context.DeletedAt.IsZero() {
+		t.Errorf("the deletion of a context whose ready pointer names no version = %+v, %v; want it deleted", view,
+			err)
+	}
+
+	if _, err := a.ExistingDataKey(t.Context(), contextsDomain, c.ID); !errors.Is(err, ErrNoDataKey) {
+		t.Errorf("the deleted context's data key reads %v, want it shredded", err)
+	}
+
+	if _, err := a.BrowserContext(t.Context(), c.ID); !errors.Is(err, ErrBrowserContextNotFound) {
+		t.Errorf("the deleted context reads %v, want ErrBrowserContextNotFound", err)
+	}
+}
+
+// A SAVE IN FLIGHT WHEN ITS CONTEXT IS DELETED FAILS FOR THAT, and the session says the
+// same: one reason on both records, never the compute's on one and the deletion's on the
+// other.
+func TestASaveLostToItsContextsDeletionSaysSoOnBoth(t *testing.T) {
+	a, epoch := newContextAllocator(t, time.Now)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+	ring, _, keyID := keyed(t, a)
+	c := newContext(t, a, app, "user-1")
+	dk := withDataKey(t, a, ring, keyID, c.ID)
+
+	s := runningContextSession(t, a, contextSessionRequest(t, a, app, g, c.ID, true))
+	v := savedVersion(t, a, s, dk.ID)
+
+	if _, err := a.RemoveApplication(t.Context(), app.ID, "operator ops"); err != nil {
+		t.Fatalf("RemoveApplication: %v", err)
+	}
+
+	endedSession(t, a, s)
+
+	got, err := a.BrowserContextVersion(t.Context(), v.ID)
+	if err != nil || got.State != browser.VersionFailed || got.Reason != saveLostWithContext {
+		t.Errorf("the save in flight reads %+v, %v; want failed for its context's deletion", got, err)
+	}
+
+	if ended := sessionOf(t, a, s.ID); ended.Detail != browser.SaveLostDetail+saveLostWithContext {
+		t.Errorf("the session reads %q, want its save lost to its context's deletion", ended.Detail)
 	}
 }

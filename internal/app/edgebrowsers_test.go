@@ -98,6 +98,7 @@ func TestALiveViewMintsRefusalIsTheAPIsWord(t *testing.T) {
 		fmt.Errorf("x: %w", alloc.ErrBrowserSessionEnding):                             api.ErrBrowserSessionEnding,
 		fmt.Errorf("x: %w", alloc.ErrTooManyBrowserLiveViews):                          api.ErrTooManyLiveViews,
 		fmt.Errorf("x: %w", alloc.ErrBrowserLiveViewsHeld):                             api.ErrLiveViewsHeld,
+		fmt.Errorf("x: %w", alloc.ErrBrowserLiveViewOfContext):                         api.ErrLiveViewOfContext,
 		alloc.ErrApplicationNotFound:                                                   api.ErrNoApplication,
 		fmt.Errorf("%w: application a1", alloc.ErrApplicationRemoved):                  api.ErrNoApplication,
 		fmt.Errorf("%w: a live view opens for 30s to 1h0m0s", alloc.ErrBrowserRefused): api.ErrBrowserRefused,
@@ -1003,5 +1004,59 @@ func TestALastReadPastTheOpensBoundAdmitsNone(t *testing.T) {
 
 	if got := streams.streams[0]; len(got.resets) != 1 || got.resets[0] != mux.ResetLost {
 		t.Errorf("the stream was reset %v, want reset as lost", got.resets)
+	}
+}
+
+// CDP TO A SESSION OF A CONTEXT NEEDS browser:contexts: the browser holds the context's
+// sign-in, which CDP reads and writes whole. A key of the same application without it is
+// refused before any stream opens, and one with it opens the stream.
+func TestCDPToAContextsSessionNeedsTheContextsScope(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		l := newCDPLedger()
+		l.session.ContextID = "ctx1"
+		streams := &cdpStreamsFake{}
+		e := &edgeBrowserCDP{a: l, plane: streams, base: t.Context(), every: time.Minute,
+			log: slog.New(slog.DiscardHandler)}
+
+		if _, refused := e.OpenCDP(t.Context(), applicationGrant("app1"), "s1"); refused != refuseCDPOfContext {
+			t.Errorf("a key without browser:contexts answered %v, want refuseCDPOfContext", refused)
+		}
+
+		if len(streams.streams) != 0 {
+			t.Fatalf("%d streams were opened for a key without browser:contexts", len(streams.streams))
+		}
+
+		g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
+			ApplicationID: "app1"}, []string{webauth.ScopeBrowserSessions, webauth.ScopeBrowserContexts}, time.Time{})
+		defer g.End()
+
+		st, refused := e.OpenCDP(t.Context(), g, "s1")
+		if refused != nil {
+			t.Fatalf("a key with browser:contexts answered %v", refused)
+		}
+
+		st.End()
+	})
+}
+
+// A MINT CARRIES ITS KEY'S browser:contexts TO THE LEDGER, which refuses a view of a
+// context's session without it: the edge neither drops it nor grants it.
+func TestALiveViewsMintCarriesItsKeysContextsScope(t *testing.T) {
+	t.Parallel()
+
+	for _, contexts := range []bool{false, true} {
+		ledger := &viewLedgerFake{}
+		e := &edgeBrowsers{views: ledger}
+
+		if _, err := e.MintLiveView(t.Context(), api.LiveViewMint{ApplicationID: "a1", KeyID: "k1", SessionID: "s1",
+			Mode: browser.ViewInput, TTL: browser.DefaultViewTTL, Contexts: contexts}); err != nil {
+			t.Fatalf("MintLiveView: %v", err)
+		}
+
+		if ledger.asked.Contexts != contexts {
+			t.Errorf("a mint by a key whose browser:contexts is %t asked the ledger %t", contexts, ledger.asked.Contexts)
+		}
 	}
 }

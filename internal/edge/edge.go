@@ -182,6 +182,9 @@ type GitHub interface {
 type Verifier interface {
 	Name() string
 	CanSignIn() bool
+	// Audience is the audience a bearer or an assertion must hold for the edge to
+	// take it.
+	Audience() string
 	Verify(ctx context.Context, raw string, now time.Time) (oidc.Claims, error)
 	AuthorizeURL(ctx context.Context, redirect, state, nonce, challenge string, now time.Time) (string, error)
 	Exchange(ctx context.Context, code, redirect, verifier, nonce string, now time.Time) (oidc.Claims, error)

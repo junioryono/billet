@@ -643,3 +643,20 @@ func TestTheTimeoutRecordedIsTheOneDueNow(t *testing.T) {
 			got.Request, got.Reason)
 	}
 }
+
+// A GOLDEN RETIRED SINCE A START CHOSE IT HAS NO ROOM FOR A SESSION, which the start asks
+// of its next golden: never a refusal of what the request asked.
+func TestARetiredGoldenHasNoRoomForASession(t *testing.T) {
+	a, epoch := newBrowserAllocator(t, nil)
+	g := publishedBrowserGolden(t, a, epoch)
+	app := newApp(t, a)
+
+	if err := a.RetireGolden(t.Context(), g.ID); err != nil {
+		t.Fatalf("RetireGolden: %v", err)
+	}
+
+	_, _, err := a.CreateBrowserSession(t.Context(), aSessionRequest(app, g))
+	if !errors.Is(err, ErrNoCapacity) || errors.Is(err, ErrBrowserRefused) {
+		t.Errorf("a session of a retired golden = %v, want ErrNoCapacity", err)
+	}
+}

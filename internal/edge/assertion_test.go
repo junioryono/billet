@@ -29,6 +29,7 @@ const (
 type tokenIssuer struct {
 	mu       sync.Mutex
 	name     string
+	audience string
 	tokens   map[string]oidc.Claims
 	err      error
 	verified int
@@ -37,8 +38,9 @@ type tokenIssuer struct {
 	during func()
 }
 
-func (f *tokenIssuer) Name() string    { return f.name }
-func (f *tokenIssuer) CanSignIn() bool { return false }
+func (f *tokenIssuer) Name() string     { return f.name }
+func (f *tokenIssuer) CanSignIn() bool  { return false }
+func (f *tokenIssuer) Audience() string { return f.audience }
 
 func (f *tokenIssuer) Verify(_ context.Context, raw string, _ time.Time) (oidc.Claims, error) {
 	f.mu.Lock()

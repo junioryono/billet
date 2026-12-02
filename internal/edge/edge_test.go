@@ -545,6 +545,7 @@ func (f *fakeGitHub) asked() int {
 type fakeIssuer struct {
 	mu        sync.Mutex
 	name      string
+	audience  string
 	verifyErr error
 	claims    oidc.Claims
 	verified  int
@@ -553,8 +554,9 @@ type fakeIssuer struct {
 	during func()
 }
 
-func (f *fakeIssuer) Name() string    { return f.name }
-func (f *fakeIssuer) CanSignIn() bool { return true }
+func (f *fakeIssuer) Name() string     { return f.name }
+func (f *fakeIssuer) CanSignIn() bool  { return true }
+func (f *fakeIssuer) Audience() string { return f.audience }
 
 func (f *fakeIssuer) Verify(context.Context, string, time.Time) (oidc.Claims, error) {
 	f.mu.Lock()
@@ -655,8 +657,9 @@ func newRig(t *testing.T, now func() time.Time) *rig {
 	t.Helper()
 
 	r := &rig{t: t, browsers: map[string]signedIn{}, gh: &fakeGitHub{repos: []string{"acme/api", "globex/x"}},
-		issuer: &fakeIssuer{name: "https://idp.example.com", claims: oidc.Claims{Subject: "u-1", Name: "Ursula"}},
-		api:    newWhoAPI()}
+		issuer: &fakeIssuer{name: "https://idp.example.com", audience: "billet-edge",
+			claims: oidc.Claims{Subject: "u-1", Name: "Ursula"}},
+		api: newWhoAPI()}
 	if now == nil {
 		r.clock = &clock{now: time.Now().UTC().Truncate(time.Second)}
 		now = r.clock.Now

@@ -48,7 +48,7 @@ func TestAnExternalIDIsTheApplicationsWithinBounds(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"", " padded", "padded ", "a\x00b", "line\nbreak", "\xff",
+	for _, bad := range []string{"", " padded", "padded ", "a\x00b", "line\nbreak", "\xff", "a\uFFFDb",
 		strings.Repeat("x", browser.MaxExternalID+1)} {
 		if err := browser.CheckExternalID(bad); err == nil {
 			t.Errorf("%q accepted", bad)
