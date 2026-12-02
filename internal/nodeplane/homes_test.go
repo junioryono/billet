@@ -165,3 +165,40 @@ func TestAHomeIsHandedOnlyToAProcessThatAttachesIt(t *testing.T) {
 		t.Fatalf("the delivered home answered %+v", res)
 	}
 }
+
+// A HOME, A NAME OR A CONVERSATION ON A COMMAND THAT DOES NOT CARRY ONE IS REFUSED BEFORE
+// ANYTHING IS QUEUED, and a destroy's home naming a credential is too.
+func TestHomeFieldsOnTheWrongCommandAreRefusedUnqueued(t *testing.T) {
+	t.Parallel()
+
+	named := &nodeapi.HomeDelivery{Backend: config.HomesEFS, Owner: nodeapi.HomeOwner{Org: 42, User: 7},
+		EFS: &nodeapi.EFSHomeDelivery{FileSystem: "fs-0123456789abcdef0", AccessPoint: "fsap-0123456789abcdef0"}}
+
+	if why := refusedHomeFields(nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Home: named}); why != "" {
+		t.Fatalf("a destroy naming a home without a credential was refused: %s", why)
+	}
+
+	withKeys := *aHomeDeliver().Deliveries[0].Home
+
+	for name, tc := range map[string]struct {
+		kind nodeapi.CommandKind
+		body nodeapi.WorkspaceCommand
+	}{
+		"a home on a launch":       {nodeapi.CommandWorkspaceLaunch, nodeapi.WorkspaceCommand{Home: named}},
+		"a home on a deliver":      {nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{Home: named}},
+		"a credential on destroy":  {nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Home: &withKeys}},
+		"a name on a destroy":      {nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Name: "w"}},
+		"a conversation on a find": {nodeapi.CommandWorkspaceFind, nodeapi.WorkspaceCommand{AgentConversation: "c"}},
+	} {
+		if why := refusedHomeFields(tc.kind, tc.body); why == "" {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceResume,
+		nodeapi.CommandWorkspaceFork} {
+		if why := refusedHomeFields(kind, nodeapi.WorkspaceCommand{Name: "w", AgentConversation: "c"}); why != "" {
+			t.Errorf("a %s naming its workspace was refused: %s", kind, why)
+		}
+	}
+}

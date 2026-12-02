@@ -379,3 +379,57 @@ func TestAStartWaitsWhenNothingMakesItsHome(t *testing.T) {
 		t.Errorf("the workspace is %s (%v), want still creating", got.State, err)
 	}
 }
+
+// A START CARRIES ITS WORKSPACE'S NAME, AND A DESTROY NAMES THE HOME ITS NODE LETS GO OF,
+// with no credential, each to a process at the homes' wire.
+func TestAStartNamesItsWorkspaceAndADestroyNamesItsHome(t *testing.T) {
+	t.Parallel()
+
+	ctl, wire, _, _, a := homesController(t, 30*time.Minute)
+	ws := runningWorkspace(t, ctl, a)
+
+	wire.mu.Lock()
+	var launch *nodeapi.WorkspaceCommand
+	for idx := range wire.asked {
+		if wire.asked[idx].Kind == nodeapi.CommandWorkspaceLaunch {
+			launch = wire.asked[idx].Workspace
+		}
+	}
+	wire.mu.Unlock()
+
+	if launch == nil || launch.Name != ws.Name || ws.Name == "" {
+		t.Fatalf("the launch named %+v, want the workspace's name %q", launch, ws.Name)
+	}
+
+	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestDestroy, "test"); err != nil {
+		t.Fatalf("Request destroy: %v", err)
+	}
+
+	passes(t, ctl, 3)
+
+	wire.mu.Lock()
+	defer wire.mu.Unlock()
+
+	found := false
+
+	for idx := range wire.asked {
+		c := wire.asked[idx]
+		if c.Kind != nodeapi.CommandWorkspaceDestroy || c.Workspace.Compute != ws.CurrentCompute {
+			continue
+		}
+
+		found = true
+
+		if c.Workspace.Home == nil || c.Workspace.Home.CheckNamed() != nil {
+			t.Errorf("the destroy named home %+v, want one naming no credential", c.Workspace.Home)
+		}
+
+		if wire.askedFloors[idx] < nodeapi.VersionHomes {
+			t.Errorf("the destroy naming a home went with floor %d", wire.askedFloors[idx])
+		}
+	}
+
+	if !found {
+		t.Fatal("no destroy of the workspace's VMM was asked")
+	}
+}
