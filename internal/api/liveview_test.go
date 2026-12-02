@@ -159,8 +159,17 @@ func TestALiveViewIsRevokedByItsApplication(t *testing.T) {
 	}
 
 	var got map[string]any
-	if err := json.Unmarshal(body, &got); err != nil || got["token"] != nil || got["revoked_at"] == "" {
-		t.Errorf("a revoke answered %s (%v)", body, err)
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, has := got["token"]; has {
+		t.Errorf("a revoke answered a token: %s", body)
+	}
+
+	revokedAt, _ := got["revoked_at"].(string) //nolint:errcheck // a missing or other value is the empty string, which fails below
+	if at, err := time.Parse(time.RFC3339, revokedAt); err != nil || !at.Equal(now) {
+		t.Errorf("a revoke answered revoked_at %q (%v), want %s", revokedAt, err, now.Format(time.RFC3339))
 	}
 
 	// THE CALLER'S OWN APPLICATION AND KEY, which the revoke requires to stand.

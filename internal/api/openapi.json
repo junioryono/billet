@@ -470,12 +470,54 @@
       },
       "api.LiveViewResponse": {
         "additionalProperties": false,
-        "description": "LiveViewResponse is one live view's token: never the token itself but at its mint.",
+        "description": "LiveViewResponse is one live view's token as it is kept: never the token itself.",
         "properties": {
           "created_at": {
             "type": "string"
           },
           "expires_at": {
+            "description": "ExpiresAt is when the token stops opening views, to the nanosecond the ledger keeps.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "revoked_at": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "subprotocol": {
+            "type": "string"
+          },
+          "url": {
+            "description": "URL is the session's view, a WebSocket. The token goes in its subprotocols, never in the URL: offer Subprotocol and \"billet.token.\" followed by the token.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "created_at",
+          "expires_at",
+          "id",
+          "mode",
+          "session_id",
+          "subprotocol"
+        ],
+        "type": "object"
+      },
+      "api.MintedLiveViewResponse": {
+        "additionalProperties": false,
+        "description": "MintedLiveViewResponse is a token minted: its record, and the token itself, answered this once; billet keeps only its hash.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "ExpiresAt is when the token stops opening views, to the nanosecond the ledger keeps.",
             "type": "string"
           },
           "id": {
@@ -494,7 +536,6 @@
             "type": "string"
           },
           "token": {
-            "description": "Token is the token, answered once, at its mint; billet keeps only its hash.",
             "type": "string"
           },
           "url": {
@@ -508,47 +549,8 @@
           "id",
           "mode",
           "session_id",
-          "subprotocol"
-        ],
-        "type": "object"
-      },
-      "api.LiveViewResponseForReader": {
-        "additionalProperties": false,
-        "description": "LiveViewResponse is one live view's token: never the token itself but at its mint.",
-        "properties": {
-          "created_at": {
-            "type": "string"
-          },
-          "expires_at": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          },
-          "mode": {
-            "type": "string"
-          },
-          "revoked_at": {
-            "type": "string"
-          },
-          "session_id": {
-            "type": "string"
-          },
-          "subprotocol": {
-            "type": "string"
-          },
-          "url": {
-            "description": "URL is the session's view, a WebSocket. The token goes in its subprotocols, never in the URL: offer Subprotocol and \"billet.token.\" followed by the token.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "created_at",
-          "expires_at",
-          "id",
-          "mode",
-          "session_id",
-          "subprotocol"
+          "subprotocol",
+          "token"
         ],
         "type": "object"
       },
@@ -3446,7 +3448,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/api.LiveViewResponseForReader"
+                  "$ref": "#/components/schemas/api.LiveViewResponse"
                 }
               }
             },
@@ -3827,7 +3829,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/api.LiveViewResponse"
+                  "$ref": "#/components/schemas/api.MintedLiveViewResponse"
                 }
               }
             },
