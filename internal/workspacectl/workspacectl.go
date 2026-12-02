@@ -296,16 +296,16 @@ type CreateRequest struct {
 // ErrConversationUnknown is a create that resumes a conversation none of the asker's
 // workspaces recorded: one billet never started an agent on may be held by a workspace
 // from before it recorded them, which nothing could tell.
-var ErrConversationUnknown = errors.New("workspacectl: none of your workspaces held that conversation")
+var ErrConversationUnknown = errors.New("none of your workspaces held that conversation")
 
 // ErrConversationNotKept is a create that resumes a conversation no workspace of its
 // owner's proved it kept in their home: one kept on a workspace's own disk ended with it.
-var ErrConversationNotKept = errors.New("workspacectl: this conversation was never proved kept in your home, " +
+var ErrConversationNotKept = errors.New("this conversation was never proved kept in your home, " +
 	"so it may have been on its workspace's own disk, which ended with it")
 
 // ErrConversationElsewhere is a create that resumes a conversation kept in a home the
 // deployment no longer gives its workspaces: another home holds no such conversation.
-var ErrConversationElsewhere = errors.New("workspacectl: this conversation is kept in a home this deployment " +
+var ErrConversationElsewhere = errors.New("this conversation is kept in a home this deployment " +
 	"no longer gives its workspaces")
 
 // homesGiven says what homes a deployment gives its workspaces, in words.
@@ -314,7 +314,15 @@ func homesGiven(h *config.HomesConfig) string {
 		return "none"
 	}
 
-	return "the " + configuredHome(h) + " home"
+	return h.Backend + " homes"
+}
+
+// homeKind is a home's backend, all an owner is told of it: its file system and region
+// are the deployment's.
+func homeKind(identity string) string {
+	kind, _, _ := strings.Cut(identity, ":")
+
+	return kind
 }
 
 // HomeIdentity is a home as a conversation's proof names it (#1037): its backend, and for
@@ -354,7 +362,7 @@ func resumeWire(resume string) int {
 
 // ErrResumeNeedsRef is a create that resumes a conversation whose workspace's guest
 // claimed no branch, naming no ref of its own.
-var ErrResumeNeedsRef = errors.New("workspacectl: the conversation's workspace said its checkout was on no branch")
+var ErrResumeNeedsRef = errors.New("the conversation's workspace said its checkout was on no branch")
 
 // resumeFrom fills req's repository, organisation and ref from the newest of the
 // asker's workspaces that held req.Resume (#1037). Only the asker's, by GitHub's id for
@@ -395,8 +403,9 @@ func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
 	case kept == nil:
 		return fmt.Errorf("%w: %w (workspace %s)", alloc.ErrWorkspaceRefused, ErrConversationNotKept, latest.Name)
 	case configuredHome(c.cfg.Homes) != kept.ConversationHome:
-		return fmt.Errorf("%w: %w: it is kept in the %s home, and this deployment gives workspaces %s",
-			alloc.ErrWorkspaceRefused, ErrConversationElsewhere, kept.ConversationHome, homesGiven(c.cfg.Homes))
+		return fmt.Errorf("%w: %w (it is kept in a %s home, and this deployment gives its workspaces %s)",
+			alloc.ErrWorkspaceRefused, ErrConversationElsewhere, homeKind(kept.ConversationHome),
+			homesGiven(c.cfg.Homes))
 	}
 
 	newest := kept

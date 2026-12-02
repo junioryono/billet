@@ -387,6 +387,7 @@ func TestRequestsAreRecordedForThePerson(t *testing.T) {
 	for _, bad := range []string{`{"repository":"acme/api","name":"Not A Label"}`, `{"repository":"api","name":"x"}`,
 		`{"repository":"acme/api","name":"x","golden":"nope"}`, `{"repository":"acme/api","name":"x","extra":1}`,
 		`{"name":"x"}`, `{"name":"x","resume":"` + strings.ToUpper(conversation) + `"}`,
+		`{"repository":"acme/api","name":"x","resume":""}`,
 		`{"repository":"api","name":"x","resume":"` + conversation + `"}`} {
 		if code, _ := send(t, a, me, http.MethodPost, "/api/v1/workspaces", "/api/v1/workspaces", bad); code != http.StatusBadRequest {
 			t.Errorf("%s: %d", bad, code)
@@ -578,6 +579,26 @@ func TestADiscardRecordsTheBranchItsGuestClaims(t *testing.T) {
 				t.Fatalf("the discard did %q; want %q", ws.events, want)
 			}
 		})
+	}
+}
+
+// A GUARDED REMOVAL RECORDS ITS GUEST'S BRANCH ONLY ONCE THE REMOVAL IS RECORDED (#1037):
+// the branch is an observation, and never what the removal's deadline is spent on.
+func TestAGuardedRemovalRecordsItsBranchAfterItself(t *testing.T) {
+	t.Parallel()
+
+	ws := backend()
+	ws.checkout = api.Checkout{Branch: "feat"}
+
+	code, body := send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
+		"/api/v1/workspaces/"+wsID(1), "")
+	if code != http.StatusAccepted {
+		t.Fatalf("the removal answered %d: %s", code, body)
+	}
+
+	want := []string{"checkout " + wsID(1), "remove " + wsID(1), "branch " + wsID(1)}
+	if !slices.Equal(ws.events, want) || !slices.Equal(ws.branches, []string{wsID(1) + " feat"}) {
+		t.Fatalf("the guarded removal did %q and recorded %q; want %q and feat", ws.events, ws.branches, want)
 	}
 }
 

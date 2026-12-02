@@ -60,21 +60,16 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	const signOut = "sudo -u runner env CLAUDE_CONFIG_DIR=/var/lib/billet/home/claude " +
 		"timeout 60 /usr/local/bin/claude auth logout </dev/null"
 
-	// marker is what the owner asks A's agent to remember, which only B's resumed
-	// conversation can recall.
-	marker := "billet-" + rand.Text()[:10]
+	// marker is what the owner tells A's agent, which B's resumed conversation recalls; nonce
+	// is what B is asked with, which must land in A's transcript.
+	marker, nonce := "billet-"+rand.Text()[:10], "q-"+rand.Text()[:10]
 
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)
 		defer cancel()
 
-		// THE LOGIN MADE FOR THE RUN IS REVOKED BEFORE ANYTHING IS TORN DOWN, from a guest still
-		// running, through a terminal of its own whose lifetime is this cleanup's, whatever
-		// failed above; one that cannot be revoked is said.
-		if !signedOut && current != nil {
-			signedOut = signOutFrom(t, ctx, current, computes)
-		}
-
+		// A LOGIN NOT REVOKED IS SAID, whatever else failed: the sign-out ran in a cleanup of
+		// its own, before the stack's sweep destroyed the guests.
 		if !signedOut {
 			t.Errorf("cleanup: the run's sign-in may still be live; revoke its session at claude.ai")
 		}
@@ -172,6 +167,21 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	stop := s.run(t)
 	defer stop()
 
+	// THE LOGIN MADE FOR THE RUN IS REVOKED BEFORE ANYTHING IS TORN DOWN, whatever failed:
+	// registered after the stack, so it runs before the stack's sweep destroys the guests,
+	// from a guest still running, through a terminal whose lifetime is its own, and alone,
+	// so a failure here stops no teardown.
+	t.Cleanup(func() {
+		if signedOut || current == nil {
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)
+		defer cancel()
+
+		signedOut = signOutFrom(t, ctx, current, computes)
+	})
+
 	ctl := s.scheduler.Workspaces()
 
 	g, err := ctl.BuildGolden(t.Context(), alloc.GoldenBuildRequest{
@@ -258,8 +268,8 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	}
 
 	t.Logf("A's agent: %s", agentArgv(shA))
-	t.Logf("SIGN IN with /login, then tell the agent: \"Remember the word %s.\" and wait for its answer; then "+
-		"detach (ctrl-b d). Conversation %s, at most %s", marker, conversation, hold)
+	t.Logf("SIGN IN with /login, then tell the agent: \"My codename for this session is %s.\" and wait for its "+
+		"answer; then detach (ctrl-b d). Conversation %s, at most %s", marker, conversation, hold)
 	holdForLogin(t, s.provider, provider.InstanceName(workspaceIn(t, s, a.ID).CurrentCompute))
 
 	// THE TRANSCRIPT, WHERE THE AGENT KEEPS IT: under the home's claude/projects/, in a
@@ -318,20 +328,27 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	// THE CONVERSATION CONTINUES IN B'S OWN AGENT, the one its unit started in its
 	// checkout from the home: asked in its tmux session, it recalls what only A was told.
 	const agentTmux = "sudo -u runner tmux -S /run/billet/agent/tmux.sock "
-	if _, status := shB.run(t, agentTmux+"send-keys -t =billet-agent -l 'Reply with only the word I asked you "+
-		"to remember.' && "+agentTmux+"send-keys -t =billet-agent Enter"); status != "0" {
+	if _, status := shB.run(t, agentTmux+"send-keys -t =billet-agent -l 'Question "+nonce+": reply with only my "+
+		"codename for this session.' && "+agentTmux+"send-keys -t =billet-agent Enter"); status != "0" {
 		t.Fatalf("could not ask B's agent (%s)", status)
 	}
 
 	// ITS ANSWER IS WHAT FOLLOWS THE QUESTION in the pane, never the word A was told.
 	waitUntilWithin(t, 3*time.Minute, "B's agent to recall A's word", func() bool {
 		pane, status := shB.run(t, agentTmux+"capture-pane -p -t =billet-agent -S -200")
-		asked := strings.LastIndex(pane, "Reply with only the word")
+		asked := strings.LastIndex(pane, "Question "+nonce)
 
 		return status == "0" && asked >= 0 && strings.Contains(pane[asked:], marker)
 	})
 
-	t.Logf("MEASURED: B's own agent recalled A's word %s", marker)
+	// AND ITS TURN IS IN A'S TRANSCRIPT: the conversation it continued is A's, not a memory
+	// of it.
+	transcript := strings.Fields(where)[0] + "/" + conversation + ".jsonl"
+	if out, status := shB.run(t, "grep -c -F '"+nonce+"' '"+transcript+"'"); status != "0" || out == "0" {
+		t.Fatalf("B's question %s is not in A's transcript %s (%s): %s", nonce, transcript, status, out)
+	}
+
+	t.Logf("MEASURED: B's own agent recalled A's word %s, its turn appended to A's transcript", marker)
 
 	// WHAT THE AGENT DOES WITH AN ID IT HOLDS, AN ID IT DOES NOT, AND A SECOND AGENT ON ONE
 	// CONVERSATION, each its own print run in B, bounded, recorded as measured.

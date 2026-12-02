@@ -121,7 +121,8 @@ type CreateWorkspaceRequest struct {
 	// resumes rather than beginning a new one (#1037); none of their open workspaces may
 	// still hold it. An empty repository is the one its workspace was of, and an empty
 	// ref the branch that workspace's guest last said its checkout was on.
-	Resume string `json:"resume,omitempty"`
+	// Given empty, it is refused: an unset variable is never a new conversation.
+	Resume *string `json:"resume,omitempty"`
 }
 
 // ForkWorkspaceRequest asks for a fork of a running workspace.

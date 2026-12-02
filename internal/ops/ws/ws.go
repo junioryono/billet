@@ -199,7 +199,7 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 	var ws apiwire.WorkspaceResponse
 	if err := cl.do(ctx, http.MethodPost, "/api/v1/workspaces",
 		apiwire.CreateWorkspaceRequest{Repository: *repository, Name: *name, Golden: *golden, Ref: *ref,
-			Resume: *resume},
+			Resume: optional(*resume)},
 		&ws); err != nil {
 		return err
 	}
@@ -212,6 +212,15 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 
 	return cl.settle(ctx, env, c, ws, workspace.StateRunning, "Recorded workspace %s (%s); the control plane "+
 		"starts it.")
+}
+
+// optional is s as a field a request leaves out when it is empty.
+func optional(s string) *string {
+	if s == "" {
+		return nil
+	}
+
+	return &s
 }
 
 func fork(ctx context.Context, env cli.Env, args []string) error {
@@ -382,6 +391,9 @@ func (c *client) await(ctx context.Context, id string, want workspace.State, tim
 			// controller ends it, and the wait goes on.
 		case state == workspace.StateNeedsRecovery:
 			return ws, fmt.Errorf("workspace %s needs recovery (%s); an operator recovers it", id, dash(ws.Recovery))
+		case state.Terminal() && ws.Recovery != "":
+			// ENDED BEFORE IT RAN, and why, as a resume a host could not be told of (#1037).
+			return ws, fmt.Errorf("workspace %s is %s, not %s: %s", id, state, want, ws.Recovery)
 		case state.Terminal():
 			return ws, fmt.Errorf("workspace %s is %s, not %s", id, state, want)
 		}

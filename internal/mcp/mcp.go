@@ -110,11 +110,11 @@ type (
 		Discard bool   `json:"discard,omitempty" jsonschema:"true removes it whatever its checkout holds that is nowhere else; without it, uncommitted changes, unpushed commits or a checkout that cannot be read refuse the removal"`
 	}
 	createArgs struct {
-		Repository string `json:"repository,omitempty" jsonschema:"the repository, owner/name; may be left out with resume, which is resumed in its own workspace's repository"`
-		Name       string `json:"name" jsonschema:"a lowercase DNS label naming the workspace"`
-		Golden     string `json:"golden,omitempty" jsonschema:"the golden to start from; empty is the newest of the repository"`
-		Ref        string `json:"ref,omitempty" jsonschema:"the branch, tag or whole commit the checkout is cloned at; empty is the repository's default branch, or with resume the branch its workspace's guest last said it was on"`
-		Resume     string `json:"resume,omitempty" jsonschema:"a conversation of yours, by its id (a UUID), that the new workspace's agent resumes; one none of your open workspaces still holds"`
+		Repository string  `json:"repository,omitempty" jsonschema:"the repository, owner/name; may be left out with resume, which is resumed in its own workspace's repository"`
+		Name       string  `json:"name" jsonschema:"a lowercase DNS label naming the workspace"`
+		Golden     string  `json:"golden,omitempty" jsonschema:"the golden to start from; empty is the newest of the repository"`
+		Ref        string  `json:"ref,omitempty" jsonschema:"the branch, tag or whole commit the checkout is cloned at; empty is the repository's default branch, or with resume the branch its workspace's guest last said it was on"`
+		Resume     *string `json:"resume,omitempty" jsonschema:"a conversation of yours, by its id (a UUID), that the new workspace's agent resumes; one none of your open workspaces still holds"`
 	}
 	forkArgs struct {
 		ID     string `json:"id" jsonschema:"the id of the running workspace to fork"`

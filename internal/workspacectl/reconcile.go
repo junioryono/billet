@@ -892,7 +892,11 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// starts anything or refuses the start. A suspended workspace's resume proves nothing
 	// of where its agent began. Recorded though the pass ends; one not recorded leaves the
 	// conversation unresumable, the safe side, and said as never proved.
-	if backend := homeBackend(deliveries); backend != "" && ws.ConversationHome == "" &&
+	//
+	// ONLY FROM A START NO HOST WAS HANDED BEFORE: one asked again after a lost answer may
+	// find a VMM its first send started, whose guest read that send's metadata, which may
+	// have named no home.
+	if backend := homeBackend(deliveries); backend != "" && ws.ConversationHome == "" && firstSend &&
 		body.AgentConversation != "" && kind != nodeapi.CommandWorkspaceResume {
 		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
 		err := c.alloc.SetConversationHome(recordCtx, ws.ID, backend)
@@ -965,9 +969,13 @@ func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Works
 	// create: a start that would mount another, or none, never resumes it.
 	var why error
 
-	if have := configuredHome(c.cfg.Homes); have != ws.ResumeHome {
-		why = fmt.Errorf("workspace %s resumes a conversation kept in the %s home, and this deployment now gives "+
-			"workspaces %s", ws.ID, ws.ResumeHome, homesGiven(c.cfg.Homes))
+	// NONE NEEDED MATCHES NONE GIVEN NEVER: a resume names its home.
+	if have := configuredHome(c.cfg.Homes); ws.ResumeHome == "" || have != ws.ResumeHome {
+		why = fmt.Errorf("workspace %s resumes a conversation kept in a %s home, and this deployment now gives its "+
+			"workspaces %s", ws.ID, homeKind(ws.ResumeHome), homesGiven(c.cfg.Homes))
+
+		c.log.Warn("a resumed start's home is not the deployment's", "workspace", ws.ID, "needs", ws.ResumeHome,
+			"gives", configuredHome(c.cfg.Homes))
 	}
 
 	if why == nil {

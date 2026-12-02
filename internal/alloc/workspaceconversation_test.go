@@ -36,7 +36,7 @@ func TestAConversationIsHeldByOneOpenWorkspaceOfItsOwner(t *testing.T) {
 		ws, _, err := a.CreateWorkspace(ctx, CreateRequest{
 			Owner: "octocat", Organisation: "acme", OwnerID: owner, OrganisationID: 9919, RepositoryID: 7777,
 			Repository: "acme/test", Name: name, GoldenID: g.ID, CreatedBy: "test",
-			Conversation: holder.Conversation, ConversationResumed: true,
+			Conversation: holder.Conversation, ConversationResumed: true, ResumeHome: "cephfs",
 		})
 
 		return ws, err
@@ -154,6 +154,53 @@ func TestTheLedgerRefusesTwoOpenWorkspacesOnOneConversation(t *testing.T) {
 		return err
 	}); err != nil {
 		t.Fatalf("the ledger refused a conversation whose other workspace is destroyed: %v", err)
+	}
+}
+
+// A REMOVAL WITH DISCARD FORGETS THE BRANCH CLAIMED BEFORE, in the transaction accepting
+// it, but one lifting a guarded removal keeps that removal's claim (#1037).
+func TestADiscardForgetsTheBranchClaimedBefore(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+
+	plain, _ := runningWorkspace(t, a, g, "plain")
+	lifted, _ := runningWorkspace(t, a, g, "lifted")
+
+	for _, id := range []string{plain.ID, lifted.ID} {
+		if err := a.SetCheckoutBranch(ctx, id, "feature/a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := a.RequestRemoval(ctx, plain.ID, "octocat", false); err != nil {
+		t.Fatalf("RequestRemoval: %v", err)
+	}
+
+	if got := wsOf(t, a, plain.ID).CheckoutBranch; got != "" {
+		t.Fatalf("a discard kept the branch claimed before, %q", got)
+	}
+
+	if err := a.RequestRemoval(ctx, lifted.ID, "octocat", true); err != nil {
+		t.Fatalf("RequestRemoval guarded: %v", err)
+	}
+
+	if err := a.RequestRemoval(ctx, lifted.ID, "octocat", false); err != nil {
+		t.Fatalf("RequestRemoval lifting the guard: %v", err)
+	}
+
+	if got := wsOf(t, a, lifted.ID).CheckoutBranch; got != "feature/a" {
+		t.Fatalf("a discard lifting a guarded removal forgot that removal's claim, %q", got)
+	}
+
+	// A RESUME NAMES THE HOME IT IS KEPT IN.
+	if _, _, err := a.CreateWorkspace(ctx, CreateRequest{
+		Owner: "octocat", Organisation: "acme", OwnerID: 583231, OrganisationID: 9919, RepositoryID: 7777,
+		Repository: "acme/test", Name: "homeless", GoldenID: g.ID, CreatedBy: "test",
+		Conversation: "0f8a3a3e-5c1d-4b7e-9a51-2e6b0c4d9f10", ConversationResumed: true,
+	}); !errors.Is(err, ErrWorkspaceRefused) || !strings.Contains(err.Error(), "names the home") {
+		t.Fatalf("a resume naming no home answered %v", err)
 	}
 }
 

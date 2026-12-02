@@ -299,6 +299,12 @@ func TestEachCallActsForItsOwnPerson(t *testing.T) {
 		t.Errorf("a create made %+v", created)
 	}
 
+	// AN EMPTY RESUME IS REFUSED, never a new conversation (#1037).
+	if res := call(t, me, "create_workspace", map[string]any{"repository": "acme/api", "name": "empty",
+		"resume": ""}); !res.IsError {
+		t.Errorf("a create with an empty resume answered %+v", res)
+	}
+
 	if _, ok := seen.Load("session"); ok {
 		t.Error("the endpoint issued an MCP session; every call must stand on its own grant")
 	}

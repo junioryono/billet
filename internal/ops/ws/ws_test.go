@@ -2450,6 +2450,70 @@ func TestANewWorkspaceAnsweredWithNoneIsNotRecorded(t *testing.T) {
 	}
 }
 
+// A RESUME IS ASKED AS IT WAS NAMED, AND ITS ANSWER HELD TO IT (#1037): an empty --resume is
+// refused before anything is sent, a resume with no --repository is sent, and an answer
+// that is not that conversation, resumed, is not the workspace asked for.
+func TestANewWorkspaceResumingAConversationIsHeldToIt(t *testing.T) {
+	t.Parallel()
+
+	const conversation = "0f8a3a3e-5c1d-4b7e-9a51-2e6b0c4d9f10"
+
+	e := newFakeEdge(t)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	asked := func() int {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+
+		return e.creates
+	}
+
+	if err := Run(t.Context(), env, []string{"new", "--repository", "acme/api", "--name", "feature", "--resume",
+		""}); err == nil || !strings.Contains(err.Error(), "given empty") || asked() != 0 {
+		t.Fatalf("an empty --resume: %v, %d creates sent", err, asked())
+	}
+
+	for name, a := range map[string]apiwire.WorkspaceResponse{
+		"another conversation": {ID: strings.Repeat("3", 32), Name: "feature", Repository: "acme/api",
+			Conversation: strings.Repeat("1", 8) + conversation[8:], ConversationResumed: true},
+		"one begun, not resumed": {ID: strings.Repeat("3", 32), Name: "feature", Repository: "acme/api",
+			Conversation: conversation},
+		"the one asked for": {ID: strings.Repeat("3", 32), Name: "feature", Repository: "acme/api",
+			Conversation: conversation, ConversationResumed: true},
+	} {
+		e.mu.Lock()
+		e.createAnswer = &a
+		e.mu.Unlock()
+		out.Reset()
+
+		err := Run(t.Context(), env, []string{"new", "--name", "feature", "--resume", conversation})
+
+		e.mu.Lock()
+		sent := e.created
+		e.mu.Unlock()
+
+		if sent.Resume == nil || *sent.Resume != conversation || sent.Repository != "" {
+			t.Fatalf("the edge was asked %+v, want the conversation and no repository", sent)
+		}
+
+		if name == "the one asked for" {
+			if err != nil {
+				t.Errorf("a resume answered with %s: %v", name, err)
+			}
+
+			continue
+		}
+
+		if err == nil || !strings.Contains(err.Error(), "not the workspace asked for") {
+			t.Errorf("a resume answered with %s: %v", name, err)
+		}
+	}
+}
+
 // A REFRESH ANSWERED WITH A REFUSAL AND MORE AFTER IT is no refusal: try again.
 func TestARefreshAnsweredWithMoreThanOneDocumentIsNoRefusal(t *testing.T) {
 	t.Parallel()

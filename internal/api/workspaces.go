@@ -293,12 +293,16 @@ func (o *WorkspaceOps) Create(ctx context.Context, g *webauth.Grant, req CreateW
 		return WorkspaceResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
 			"name is a lowercase DNS label of 1 to 63 letters, digits and inner hyphens"}
 	}
-	if req.Resume != "" && workspace.CheckConversation(req.Resume) != nil {
+	resume := ""
+	if req.Resume != nil {
+		resume = *req.Resume
+	}
+	if req.Resume != nil && workspace.CheckConversation(resume) != nil {
 		return WorkspaceResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
 			"resume is a conversation's id, a UUID in lower case"}
 	}
 	// A RESUMED CONVERSATION MAY NAME NO REPOSITORY: its own workspace's is the one.
-	if owner, name, ok := strings.Cut(req.Repository, "/"); (req.Resume == "" || req.Repository != "") &&
+	if owner, name, ok := strings.Cut(req.Repository, "/"); (resume == "" || req.Repository != "") &&
 		(!ok || owner == "" || name == "" || strings.Contains(name, "/") || len(req.Repository) > 140) {
 		return WorkspaceResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
 			"repository is owner/name"}
@@ -308,7 +312,7 @@ func (o *WorkspaceOps) Create(ctx context.Context, g *webauth.Grant, req CreateW
 			"ref is a branch, a tag or a whole commit, as git names one, of at most 255 printable characters"}
 	}
 
-	ws, err := o.ws.Create(ctx, owner, req.Repository, req.Name, req.Golden, req.Ref, req.Resume)
+	ws, err := o.ws.Create(ctx, owner, req.Repository, req.Name, req.Golden, req.Ref, resume)
 	if err != nil {
 		return WorkspaceResponse{}, asRefusal(err)
 	}
@@ -385,14 +389,25 @@ func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, 
 		return workspaceResponse(&ws), nil
 	}
 
+	var read *Checkout
+
 	if !discard {
-		if refused := o.unsaved(ctx, &ws); refused != nil {
+		c, refused := o.unsaved(ctx, &ws)
+		if refused != nil {
 			return WorkspaceResponse{}, refused
 		}
+
+		read = c
 	}
 
 	if err := o.ws.Remove(ctx, id, owner.Login, !discard); err != nil {
 		return WorkspaceResponse{}, asRefusal(err)
+	}
+
+	// THE BRANCH ITS READ CLAIMED IS RECORDED ONLY ONCE THE REMOVAL IS (#1037), so the
+	// record never costs the removal its deadline.
+	if read != nil {
+		o.recordBranch(ctx, ws.ID, read.Branch)
 	}
 
 	// A DISCARD'S BRANCH IS ASKED ONLY ONCE THE REMOVAL IS RECORDED, so nothing it waits
@@ -411,11 +426,11 @@ func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, 
 
 // unsaved refuses the removal of a workspace whose checkout holds work that is
 // nowhere else, naming it as the guest reports it, or whose checkout cannot be
-// read.
-func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Refusal {
+// read; it answers the checkout it read, nil when there was none to read.
+func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) (*Checkout, *Refusal) {
 	// GONE: nothing is left to lose.
 	if ws.State == workspace.StateDestroyed || ws.State == workspace.StateFailed {
-		return nil
+		return nil, nil
 	}
 
 	c, err := o.ws.Checkout(ctx, *ws)
@@ -425,22 +440,17 @@ func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Re
 			why = " (" + u.Why + ")"
 		}
 
-		return &Refusal{Status: http.StatusServiceUnavailable, Code: CodeUnavailable, Message: "whether workspace " +
+		return nil, &Refusal{Status: http.StatusServiceUnavailable, Code: CodeUnavailable, Message: "whether workspace " +
 			ws.ID + "'s checkout holds work that is nowhere else could not be read" + why + ", so it was not " +
 			"removed: remove it with discard to lose whatever it holds, or suspend it to keep everything"}
 	}
-	// WHAT BRANCH IT CLAIMS IS RECORDED WHATEVER IT HOLDS, for a create that resumes its
-	// conversation (#1037), under a bound of its own, so the record never costs the
-	// removal its deadline.
-	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), branchReadBound)
-	defer cancel()
-
-	//nolint:errcheck // the branch is an observation for a later create, and a record that fails decides nothing about this removal.
-	o.ws.SetCheckoutBranch(recordCtx, ws.ID, c.Branch)
-
 	if len(c.Uncommitted)+c.UncommittedMore == 0 && len(c.Unpushed)+c.UnpushedMore == 0 {
-		return nil
+		return &c, nil
 	}
+
+	// A REFUSED REMOVAL RECORDS WHAT BRANCH ITS GUEST CLAIMS TOO, for a create that resumes
+	// its conversation (#1037).
+	o.recordBranch(ctx, ws.ID, c.Branch)
 
 	words := "workspace " + ws.ID + "'s checkout holds work that is nowhere else, so it was not removed. As " +
 		"its guest reports it:"
@@ -451,7 +461,7 @@ func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Re
 		words += " commits not on the remote: " + named(c.Unpushed, c.UnpushedMore) + "."
 	}
 
-	return &Refusal{Status: http.StatusConflict, Code: CodeConflict, Message: words + " Push or commit it, " +
+	return nil, &Refusal{Status: http.StatusConflict, Code: CodeConflict, Message: words + " Push or commit it, " +
 		"remove the workspace with discard to lose it, or suspend it to keep everything"}
 }
 
@@ -480,13 +490,17 @@ func (o *WorkspaceOps) claimBranch(ctx context.Context, ws *workspace.Workspace)
 		c.Branch = ""
 	}
 
-	// ITS RECORD HAS A BOUND OF ITS OWN, so a read that spent the whole of its bound still
-	// replaces an earlier claim with none.
+	o.recordBranch(ctx, ws.ID, c.Branch)
+}
+
+// recordBranch records the branch a workspace's guest claimed, under a bound of its own, so
+// a read that spent the whole of its bound still records what it found (#1037).
+func (o *WorkspaceOps) recordBranch(ctx context.Context, id, branch string) {
 	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), branchReadBound)
 	defer cancel()
 
-	//nolint:errcheck // the branch is an observation for a later create, and a record that fails decides nothing about this removal.
-	o.ws.SetCheckoutBranch(recordCtx, ws.ID, c.Branch)
+	//nolint:errcheck // the branch is an observation for a later create, and a record that fails decides nothing about a removal.
+	o.ws.SetCheckoutBranch(recordCtx, id, branch)
 }
 
 // errCheckoutNotRunning is a discard's branch read of a workspace that is not running:

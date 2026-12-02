@@ -199,11 +199,12 @@ func TestAResumeIsTheAskersOwnConversationInItsOwnRepository(t *testing.T) {
 		t.Fatalf("a resume of a conversation a running workspace holds answered %v", err)
 	}
 
+	removeWorkspace(t, ctl, a, first.ID)
+
+	// THE BRANCH ITS GUEST CLAIMED, as the discard's own read records it once the removal is.
 	if err := a.SetCheckoutBranch(ctx, first.ID, "feature/resumed"); err != nil {
 		t.Fatal(err)
 	}
-
-	removeWorkspace(t, ctl, a, first.ID)
 
 	// EACH REFUSED BY ITS OWN RULE, not by a later check that would refuse it anyway: the
 	// golden's repository, the owner's proof, or a lookup that found nothing.
@@ -336,7 +337,8 @@ func TestAConversationKeptInAnotherBackendsHomeIsNotResumed(t *testing.T) {
 
 	_, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "resumed", By: "octocat",
 		GoldenID: first.GoldenID, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"})
-	if !errors.Is(err, workspacectl.ErrConversationElsewhere) || !strings.Contains(err.Error(), "kept in the cephfs home") {
+	if !errors.Is(err, workspacectl.ErrConversationElsewhere) || !strings.Contains(err.Error(), "kept in a cephfs home") ||
+		strings.Contains(err.Error(), fakeEFSFileSystem) {
 		t.Fatalf("a resume of a conversation kept in another backend's home answered %v", err)
 	}
 }
@@ -482,8 +484,8 @@ func TestAResumedCreateStartsOnlyInTheHomeItsConversationIsKeptIn(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	if cmp.Phase != workspace.PhaseRefused || !strings.Contains(cmp.Detail, "now gives workspaces") ||
-		strings.Contains(cmp.Detail, ctlNode) {
+	if cmp.Phase != workspace.PhaseRefused || !strings.Contains(cmp.Detail, "now gives its workspaces") ||
+		strings.Contains(cmp.Detail, ctlNode) || strings.Contains(cmp.Detail, "fs-") {
 		t.Fatalf("the resume's compute is %s (%q), want refused for its home, naming no host", cmp.Phase, cmp.Detail)
 	}
 }
@@ -565,6 +567,39 @@ func TestASuspendedWorkspacesResumeCarriesNoConversation(t *testing.T) {
 		got.Name != "suspended" {
 		t.Fatalf("a suspended workspace's resume carried conversation %q (resume %t) beside %q; want none",
 			got.AgentConversation, got.AgentResume, got.Name)
+	}
+}
+
+// A START ASKED AGAIN PROVES NO HOME (#1037): its first send's answer was lost, and the
+// VMM that send may have started read that send's metadata, which the second does not
+// prove named the home; only a start no host was handed before records the proof.
+func TestAStartAskedAgainProvesNoHome(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire := conversationController(t, &renamedAccess{})
+
+	wire.mu.Lock()
+	wire.loseLaunch = true
+	wire.mu.Unlock()
+
+	ws := createdWorkspace(t, ctl, a, "retried")
+	passes(t, ctl, 1)
+
+	if cmp, err := a.WorkspaceCompute(t.Context(), ws.CurrentCompute); err != nil ||
+		cmp.Phase != workspace.PhaseLaunching {
+		t.Fatalf("the lost start's compute is %s (%v), want launching", cmp.Phase, err)
+	}
+
+	wire.mu.Lock()
+	wire.loseLaunch = false
+	wire.mu.Unlock()
+
+	passes(t, ctl, 2)
+
+	got := workspaceRow(t, a, ws.ID)
+	if got.State != workspace.StateRunning || got.ConversationHome != "" {
+		t.Fatalf("a start asked again is %s with its conversation home %q; want running, none proved", got.State,
+			got.ConversationHome)
 	}
 }
 

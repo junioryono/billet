@@ -137,7 +137,7 @@ type CreateRequest struct {
 
 // ErrConversationHeld is a create that resumes a conversation one of its owner's
 // workspaces may still have an agent on (#1037).
-var ErrConversationHeld = errors.New("alloc: the conversation is held by a workspace that is not removed")
+var ErrConversationHeld = errors.New("the conversation is held by a workspace that is not removed")
 
 // CreateWorkspace places and charges a workspace's first compute and records the
 // workspace, in one transaction: a workspace exists from the moment its compute is
@@ -175,6 +175,14 @@ func (a *Allocator) CreateWorkspace(ctx context.Context, req CreateRequest) (wor
 		if err := workspace.CheckConversation(req.Conversation); err != nil {
 			return workspace.Workspace{}, workspace.Compute{}, fmt.Errorf("%w: %w", ErrWorkspaceRefused, err)
 		}
+	}
+
+	// A RESUMED CONVERSATION IS RESUMED ONLY FROM THE HOME IT IS KEPT IN, which the create
+	// names: none would be every deployment with no homes, where the agent's disk holds no
+	// such conversation.
+	if req.ConversationResumed && req.ResumeHome == "" {
+		return workspace.Workspace{}, workspace.Compute{}, fmt.Errorf("%w: a resumed conversation names the home "+
+			"it is kept in", ErrWorkspaceRefused)
 	}
 
 	var ws workspace.Workspace
@@ -604,6 +612,19 @@ func (a *Allocator) requestWorkspace(ctx context.Context, id string, req workspa
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: record the %s request for %s: %w", req, ws.ID, err)
+		}
+
+		// A REMOVAL WITH DISCARD FORGETS THE BRANCH ITS GUEST CLAIMED BEFORE (#1037), in the
+		// transaction that accepts it, so a claim from an earlier refused removal is never
+		// what a resume clones once the guest has moved on; what the guest says now is
+		// recorded after. One lifting a guarded removal keeps the claim that removal's read
+		// recorded moments before.
+		if req == workspace.RequestDestroy && !guarded && !upgrade {
+			if _, err := q.SetWorkspaceCheckoutBranch(ctx, ledgerdb.SetWorkspaceCheckoutBranchParams{
+				ID: ws.ID, CheckoutBranch: "",
+			}); err != nil {
+				return fmt.Errorf("alloc: forget workspace %s's checkout branch: %w", ws.ID, err)
+			}
 		}
 
 		if rows == 0 {
