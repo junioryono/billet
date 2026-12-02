@@ -180,7 +180,12 @@ type LoopOptions struct {
 	ReadMemory  func() (nodeapi.MemoryReportRequest, bool)
 	// MemoryEvery is how often a guarded node reports its memory.
 	MemoryEvery time.Duration
-	Log         *slog.Logger
+	// ReadUpgradeClaim reads what claims this node's host's upgrade root (#1256),
+	// reported every UpgradeClaimEvery (nodeapi.UpgradeClaimEvery when zero); nil
+	// reports nothing.
+	ReadUpgradeClaim  func() nodeapi.UpgradeClaimRequest
+	UpgradeClaimEvery time.Duration
+	Log               *slog.Logger
 	// SweepEvery bounds how often the node looks for compute nothing is asking
 	// about. Zero disables it.
 	SweepEvery time.Duration
@@ -454,6 +459,19 @@ func Run(ctx context.Context, c *Client, compute Compute, opts LoopOptions) erro
 			defer janitor.Done()
 
 			reportMemory(janitorCtx, c, log, opts)
+		}()
+	}
+
+	// THE HOST'S UPGRADE CLAIM IS REPORTED FOR AS LONG AS THE NODE RUNS, so a rollout
+	// sees a claim a cordoned transaction kept, and sees an operator's resume
+	// release it, without the node registering again.
+	if opts.ReadUpgradeClaim != nil {
+		janitor.Add(1)
+
+		go func() {
+			defer janitor.Done()
+
+			reportUpgradeClaim(janitorCtx, c, log, opts)
 		}()
 	}
 
@@ -1731,10 +1749,17 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 		// lease, and a search should not wait out a destroy or an upgrade. NOR THE LOOP
 		// FOR A READ: with every slot taken it is answered busy at once, since a destroy
 		// behind it matters more, and a reader can ask again.
-		if cmd.Kind == nodeapi.CommandReadLog {
+		// A PROBE OF THE EFS HOMES THE SAME (#1184): it makes a tunnel of its own and
+		// touches no compute, and the plane's answer is bounded by its own wait.
+		if cmd.Kind == nodeapi.CommandReadLog || cmd.Kind == nodeapi.CommandHomesProbe {
 			if !reads.tryStart(run) {
+				busy := "this node is reading as many logs as it may; ask again"
+				if cmd.Kind == nodeapi.CommandHomesProbe {
+					busy = "this node is reading as many logs and probes as it may; ask again"
+				}
+
 				err := reportOutcome(ctx, launchCtx, c, compute, log, &custody, cmd, nodeapi.CommandResult{
-					ID: cmd.ID, Error: "this node is reading as many logs as it may; ask again",
+					ID: cmd.ID, Error: busy,
 				})
 				if err != nil {
 					return err
@@ -2143,6 +2168,12 @@ func execute(
 			// plane below it never sends either, and the answer would carry what it cannot read.
 			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
 				cmd.Kind, nodeapi.VersionWorkspaceClone, negotiated)
+		case (cmd.Kind == nodeapi.CommandHomesProbe || cmd.Workspace.HomeProbe != nil) &&
+			negotiated < nodeapi.VersionHomesProbe:
+			// A PROBE OF THE EFS HOMES ONLY ON THE WIRE THAT CARRIES IT (#1184): a plane below it
+			// never sends one, and its answer would carry what that plane cannot read.
+			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
+				cmd.Kind, nodeapi.VersionHomesProbe, negotiated)
 		case cmd.Kind == nodeapi.CommandBrowserLaunch && negotiated < nodeapi.VersionBrowserSessions:
 			// A BROWSER SESSION ONLY ON THE WIRE THAT CARRIES IT (#1022): a plane below it
 			// never sends one, and its answer would carry what that plane cannot read.
@@ -2389,6 +2420,58 @@ func ServerCacheAuthority(a *nodeapi.CacheAuthority) dispatch.CacheAuthority {
 		Repository: a.Repository, Event: a.Event, Ref: a.Ref, BaseRef: a.BaseRef,
 		DefaultRef: a.DefaultRef, Proven: a.Proven, WriteOwnRef: a.WriteOwnRef,
 		PublishDefault: a.PublishDefault, Provisional: a.Provisional,
+	}
+}
+
+// upgradeClaimReporter is where a report of the host's upgrade claim is sent; the
+// Client is one.
+type upgradeClaimReporter interface {
+	ReportUpgradeClaim(ctx context.Context, report nodeapi.UpgradeClaimRequest) error
+}
+
+// reportUpgradeClaim reads and reports the host's upgrade claim every
+// opts.UpgradeClaimEvery until ctx ends, and every sixth of that until a report
+// is taken, so a registration the plane holds no report for gets one soon: the
+// plane reads a claim not reported under the current registration as unknown,
+// which refuses nothing, and writes its ledger only when a report changes.
+func reportUpgradeClaim(ctx context.Context, c upgradeClaimReporter, log *slog.Logger, opts LoopOptions) {
+	every := opts.UpgradeClaimEvery
+	if every <= 0 {
+		every = nodeapi.UpgradeClaimEvery
+	}
+
+	for {
+		reportCtx, cancel := context.WithTimeout(ctx, every)
+		err := c.ReportUpgradeClaim(reportCtx, opts.ReadUpgradeClaim())
+		cancel()
+
+		// AGAIN SOON ONLY FOR AN ANSWER THAT MAY CHANGE SOON: not registered yet, or
+		// no answer. A refusal, or a process another replaced, is asked at the
+		// ordinary cadence, and a refusal is said where an operator looks.
+		wait := every
+
+		switch {
+		case err == nil, ctx.Err() != nil:
+		case errors.Is(err, ErrRefused):
+			log.Warn("the control plane refused this host's upgrade claim; it is reported again", "error", err)
+		case errors.Is(err, ErrSuperseded):
+		case errors.Is(err, errUnregistered):
+			wait = every / 6
+		default:
+			wait = every / 6
+
+			log.Debug("could not report this host's upgrade claim; it is reported again", "error", err)
+		}
+
+		timer := time.NewTimer(wait)
+
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return
+		case <-timer.C:
+		}
 	}
 }
 

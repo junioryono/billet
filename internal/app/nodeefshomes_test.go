@@ -371,6 +371,46 @@ func TestARenewalsNewTunnelIsRefusedPastItsExpiry(t *testing.T) {
 	}
 }
 
+// A NODE PROBES ONLY ITS OWN FILE SYSTEM, UNDER A CREDENTIAL STILL ACCEPTED: another file
+// system or region, and an expired credential, are refused before any tunnel is made.
+func TestANodesProbeIsOfItsOwnFileSystemAlone(t *testing.T) {
+	t.Parallel()
+
+	e := nodeEFSHomesAt4()
+
+	for name, change := range map[string]func(*agentauth.EFSHome){
+		"another file system": func(h *agentauth.EFSHome) { h.FileSystem = "fs-00000000000000000" },
+		"another region":      func(h *agentauth.EFSHome) { h.Region = "us-east-1" },
+		"an expired credential": func(h *agentauth.EFSHome) {
+			h.ExpiresAt = time.Date(2026, 12, 2, 4, 0, 0, 0, time.UTC)
+		},
+		"no session token": func(h *agentauth.EFSHome) { h.SessionToken = "" },
+	} {
+		home := *efsRequest(apA, 1_000_000_000, "ASIAEXAMPLEEXAMPLE01").EFS
+		change(&home)
+
+		if got, err := e.Probe(t.Context(), home); err == nil {
+			t.Errorf("a probe with %s answered %v", name, got)
+		}
+	}
+}
+
+// A TUNNEL'S PROBE REASONS ARE THE WIRE'S OUTCOMES, one for one, and anything else is a
+// refusal, never a reach.
+func TestAProbesReasonIsItsWireOutcome(t *testing.T) {
+	t.Parallel()
+
+	for reason, want := range map[string]string{
+		"": nodeapi.ProbeReached, efstunnel.ProbeUnreachable: nodeapi.ProbeUnreachable,
+		efstunnel.ProbeTLS: nodeapi.ProbeTLS, efstunnel.ProbeRefused: nodeapi.ProbeRefused,
+		efstunnel.ProbeTimeout: nodeapi.ProbeTimeout, "something new": nodeapi.ProbeRefused,
+	} {
+		if got := probeOutcome(reason); got != want {
+			t.Errorf("reason %q is outcome %q, want %q", reason, got, want)
+		}
+	}
+}
+
 // A CREDENTIAL STS NO LONGER ACCEPTS IS REFUSED BEFORE ANY TUNNEL IS MADE OR CHANGED: a
 // delivery that arrived late replaces nothing that works.
 func TestAnExpiredCredentialIsRefused(t *testing.T) {

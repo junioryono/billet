@@ -389,7 +389,16 @@ jobs:
     # 2026-12-01 morning, then 18 and 18 from that afternoon, and on 2026-12-02 the
     # capacity suite hit its 20m bound twice under runner load (runs 46844915548,
     # 46859366763), its last tests taking 1 to 2 s, so outgrown rather than hung.
-    # The step bounds are now 35m and the job 85; the slowdown is #1241's.
+    # The step bounds became 35m and the job 85; the slowdown is #1241's, measured
+    # on the shared Linux host on 2026-12-02 (fixed hardware, so the suites' own
+    # growth): the capacity suite took 354 s at 14170f5ef and 653 s at b5f2bd968,
+    # because each of its tests migrated a PostgreSQL ledger from empty, 551 to
+    # 580 ms an open at 108 migrations. It now copies a database migrated once
+    # (ledgertest.PostgresDSN), which took it to 211 s there; on CI's ratio to
+    # that host (1171 s here against 653 s there) about 380 s, so its bound is
+    # 20m again. The ledger backend grew from 789 s to 1129 s there, all but 20 s
+    # of it SQLite tests under -race that migrate from empty, which the copy does
+    # not reach (internal/state cannot import ledgertest); it keeps 35m.
     timeout-minutes: 85
     services:
       postgres:
@@ -455,8 +464,9 @@ jobs:
           version=$(/usr/lib/postgresql/18/bin/pg_dump --version)
           case "$version" in *'(PostgreSQL) 18.'*) ;; *) echo "installed $version, want 18" >&2; exit 1 ;; esac
           echo /usr/lib/postgresql/18/bin >>"$GITHUB_PATH"
-      # ROOM IN THE LOCK TABLE. Each test opens a ledger of its own and migrates
-      # it in parallel; a migration's transaction holds a lock per object it
+      # ROOM IN THE LOCK TABLE. Each test opens a ledger of its own, which the ledger
+      # backend's tests migrate in parallel (the capacity suite's are copies of one
+      # migrated once, #1241); a migration's transaction holds a lock per object it
       # creates, and with the image's default max_locks_per_transaction (64) the
       # shared lock table ran out: "out of shared memory (SQLSTATE 53200)" while
       # applying migrations 86, 95, 96, 101, 104 and 105 on main on 2026-12-02
@@ -476,7 +486,7 @@ jobs:
       - name: Test the ledger backend against PostgreSQL
         run: go test -race -count=1 -timeout 35m -vet=off ./internal/state/
       - name: Test the capacity suite against PostgreSQL
-        run: go test -count=1 -timeout 35m ./internal/alloc/
+        run: go test -count=1 -timeout 20m ./internal/alloc/
         env:
           BILLET_TEST_LEDGER: postgres
       # THE ARCHIVE'S POSTGRESQL DUMP, through the real pg_dump and pg_restore:

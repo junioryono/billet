@@ -36,13 +36,3 @@ WorkspaceDelivery.home.efs.secret_access_key string
 WorkspaceDelivery.home.efs.session_token pointer
 WorkspaceDelivery.home.efs.session_token string
 WorkspaceDelivery.home.efs.expires_at time
-WorkspaceDelivery.home.ceph tag omitempty
-WorkspaceDelivery.home.ceph pointer
-WorkspaceDelivery.home.ceph.fsid string
-WorkspaceDelivery.home.ceph.monitors slice
-WorkspaceDelivery.home.ceph.monitors[] string
-WorkspaceDelivery.home.ceph.fs string
-WorkspaceDelivery.home.ceph.path string
-WorkspaceDelivery.home.ceph.entity string
-WorkspaceDelivery.home.ceph.key pointer
-WorkspaceDelivery.home.ceph.key string

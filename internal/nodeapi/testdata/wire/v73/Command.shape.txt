@@ -281,16 +281,6 @@ Command.workspace.deliveries[].home.efs.secret_access_key string
 Command.workspace.deliveries[].home.efs.session_token pointer
 Command.workspace.deliveries[].home.efs.session_token string
 Command.workspace.deliveries[].home.efs.expires_at time
-Command.workspace.deliveries[].home.ceph tag omitempty
-Command.workspace.deliveries[].home.ceph pointer
-Command.workspace.deliveries[].home.ceph.fsid string
-Command.workspace.deliveries[].home.ceph.monitors slice
-Command.workspace.deliveries[].home.ceph.monitors[] string
-Command.workspace.deliveries[].home.ceph.fs string
-Command.workspace.deliveries[].home.ceph.path string
-Command.workspace.deliveries[].home.ceph.entity string
-Command.workspace.deliveries[].home.ceph.key pointer
-Command.workspace.deliveries[].home.ceph.key string
 Command.workspace.name tag omitempty
 Command.workspace.name string
 Command.workspace.agent_conversation tag omitempty
@@ -317,16 +307,6 @@ Command.workspace.home.efs.secret_access_key string
 Command.workspace.home.efs.session_token pointer
 Command.workspace.home.efs.session_token string
 Command.workspace.home.efs.expires_at time
-Command.workspace.home.ceph tag omitempty
-Command.workspace.home.ceph pointer
-Command.workspace.home.ceph.fsid string
-Command.workspace.home.ceph.monitors slice
-Command.workspace.home.ceph.monitors[] string
-Command.workspace.home.ceph.fs string
-Command.workspace.home.ceph.path string
-Command.workspace.home.ceph.entity string
-Command.workspace.home.ceph.key pointer
-Command.workspace.home.ceph.key string
 Command.workspace.clone tag omitempty
 Command.workspace.clone pointer
 Command.workspace.clone.ref string
@@ -346,3 +326,19 @@ Command.workspace.browser.launch tag omitempty
 Command.workspace.browser.launch string
 Command.workspace.browser.save_within_ms tag omitempty
 Command.workspace.browser.save_within_ms int64
+Command.workspace.home_probe tag omitempty
+Command.workspace.home_probe pointer
+Command.workspace.home_probe.efs pointer
+Command.workspace.home_probe.efs.file_system string
+Command.workspace.home_probe.efs.region string
+Command.workspace.home_probe.efs.access_point string
+Command.workspace.home_probe.efs.access_point_arn string
+Command.workspace.home_probe.efs.mount_targets slice
+Command.workspace.home_probe.efs.mount_targets[] string
+Command.workspace.home_probe.efs.uid int64
+Command.workspace.home_probe.efs.access_key_id string
+Command.workspace.home_probe.efs.secret_access_key pointer
+Command.workspace.home_probe.efs.secret_access_key string
+Command.workspace.home_probe.efs.session_token pointer
+Command.workspace.home_probe.efs.session_token string
+Command.workspace.home_probe.efs.expires_at time

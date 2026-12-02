@@ -9,6 +9,8 @@ import (
 	"slices"
 
 	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -41,6 +43,51 @@ type HomeAttacher interface {
 // guest). Any error is could-not-tell, and the deliver is asked again.
 type HomeRenewer interface {
 	Renew(ctx context.Context, compute string, req agentauth.HomeRequest) (HomeAttachment, error)
+}
+
+// HomeProber is an attacher that proves this node reaches its homes' store (#1184): a
+// tunnel made under the home's credential to every mount target it names, each asked an
+// NFS NULL call, and each target's outcome answered from nodeapi's closed set, in the
+// home's order. Nothing is attached and no listener is made. Any error is the whole probe's
+// refusal, as a home on another file system than this node's.
+type HomeProber interface {
+	Probe(ctx context.Context, home agentauth.EFSHome) ([]nodeapi.HomeProbeTarget, error)
+}
+
+// homesProbe answers the plane's probe of this node's EFS homes with each mount target's
+// outcome, refusing a probe that is not whole, a node that attaches no EFS home, and an
+// answer that is not one outcome for each target the probe named.
+func (r *Runner) homesProbe(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	if cmd.HomeProbe == nil {
+		return errors.New("the probe names nothing to probe")
+	}
+
+	if err := cmd.HomeProbe.Check(); err != nil {
+		return fmt.Errorf("the probe is refused: %w", err)
+	}
+
+	prober, ok := r.homes[config.HomesEFS].(HomeProber)
+	if !ok {
+		return fmt.Errorf("%w: an EFS home", errNoHomes)
+	}
+
+	home, err := efsHomeOf(*cmd.HomeProbe.EFS)
+	if err != nil {
+		return fmt.Errorf("the probe is refused: %w", err)
+	}
+
+	got, err := prober.Probe(ctx, home)
+	if err != nil {
+		return fmt.Errorf("probe the EFS homes' mount targets: %w", err)
+	}
+
+	if err := nodeapi.CheckProbes(cmd.HomeProbe.EFS.MountTargets, got); err != nil {
+		return err
+	}
+
+	out.Probes = got
+
+	return nil
 }
 
 // HomeAttachment is a home attached for one compute.

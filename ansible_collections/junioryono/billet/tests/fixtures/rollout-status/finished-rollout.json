@@ -27,7 +27,19 @@
       "incarnation": "0000000000000000000000000000bbbb",
       "live": true,
       "name": "node-a",
-      "release": "v0.9.4"
+      "release": "v0.9.4",
+      "upgrade_claim": {
+        "dir": "",
+        "failure": "",
+        "from_version": "",
+        "kind": "",
+        "reason": "",
+        "remedy": "",
+        "rollout_id": "",
+        "state": "unknown",
+        "step": "",
+        "to_version": ""
+      }
     }
   ],
   "retirement": null,

@@ -154,9 +154,12 @@ func TestAHomesCredentialIsRedactedEverywhereButTheWire(t *testing.T) {
 	ceph := aCephHome()
 	cephWS := WorkspaceCommand{Compute: "c1", Workspace: "w1", Deliveries: WorkspaceDeliveries{ceph}}
 
+	probe := HomeProbe{EFS: d.Home.EFS}
+
 	for name, value := range map[string]any{"delivery": d, "home": *d.Home, "efs": *d.Home.EFS, "command": ws,
 		"deliveries": ws.Deliveries, "cephfs delivery": ceph, "cephfs home": *ceph.Home, "ceph": *ceph.Home.Ceph,
-		"cephfs command": cephWS} {
+		"cephfs command": cephWS, "probe": probe, "a probe's pointer": &probe,
+		"a probe's command": WorkspaceCommand{HomeProbe: &probe}} {
 		var text, js bytes.Buffer
 
 		slog.New(slog.NewTextHandler(&text, nil)).Info("x", "value", value)

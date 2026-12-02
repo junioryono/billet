@@ -80,6 +80,9 @@ type Plane struct {
 	// memory is each guarded node's newest memory reading (#754), which the
 	// allocator asks through MemoryReading.
 	memory memoryReadings
+
+	// claims is what the plane last wrote of each node's upgrade claim (#1256).
+	claims upgradeClaims
 	// owners records which incarnation was given the launch for each lease.
 	//
 	// A SUPERSEDED PROCESS MAY MAINTAIN WHAT IT HOLDS AND NOTHING ELSE. Routing by node
@@ -911,6 +914,11 @@ type Registrar interface {
 	// AND the incarnation, and answers alloc.ErrWithdrawalStale when the fence
 	// has moved. It releases nothing and marks no disruption; see Plane.Withdraw.
 	NodeWithdrawn(ctx context.Context, name string, epoch int64, incarnation string) error
+
+	// RecordUpgradeClaim keeps the upgrade claim a host's node reported, encoded,
+	// fenced on the registration epoch: alloc.ErrUpgradeClaimStale when the host
+	// has registered again since (#1256).
+	RecordUpgradeClaim(ctx context.Context, name string, epoch int64, claim string) error
 
 	// ForgetEveryNode marks the whole fleet unreachable, for a plane that has just
 	// started and has no judgement about anything yet.

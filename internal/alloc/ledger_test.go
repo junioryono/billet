@@ -1,13 +1,8 @@
 package alloc
 
 import (
-	"crypto/sha256"
-	"database/sql"
-	"fmt"
-	"net/url"
 	"os"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/junioryono/billet/internal/state"
@@ -109,16 +104,16 @@ func mustOpen(tb testing.TB, open func() (*state.DB, error)) *state.DB {
 	return db
 }
 
-// testSchemaSeq makes every schema this package creates unique, so two ledgers
-// opened by one test are two deployments rather than one shared by accident.
-var testSchemaSeq atomic.Int64
-
-// requireTestSchema hands back a DSN pointing at a schema of its own.
+// requireTestSchema hands back a DSN naming a ledger of its own: a database copied
+// from a template this binary migrated once (ledgertest.PostgresDSN, #1241).
 //
-// ONE PER CALL, because these tests assume a ledger nobody else is writing to —
-// which is what a deployment gets, and what two of them sharing one schema would
-// not. It also exercises the scoping the backend depends on: every catalogue
-// question it asks is scoped to current_schema().
+// ONE PER CALL, because these tests assume a ledger nobody else is writing to,
+// which is what a deployment gets, and a test that opens the ledger more than
+// once is opening more than one DEPLOYMENT, each with its own fleet and its own
+// leases; on PostgreSQL two of them on one ledger would be two control planes,
+// which the controller exclusion refuses. The copy keeps the ledger in a schema
+// of its own, so every catalogue question the backend asks is still scoped to
+// current_schema().
 func requireTestSchema(tb testing.TB) state.DSN {
 	tb.Helper()
 
@@ -128,68 +123,7 @@ func requireTestSchema(tb testing.TB) state.DSN {
 			"quietly exercised SQLite and reported a PostgreSQL pass", ledgerEnv, postgresDSNEnv)
 	}
 
-	// LOWERCASE, because search_path folds an unquoted identifier while the
-	// CREATE SCHEMA below quotes one. A mixed-case name creates a schema nothing
-	// then selects, and the failure names neither.
-	//
-	// AND TRUNCATED WITH A DIGEST RATHER THAN CUT SHORT. PostgreSQL identifiers
-	// stop at 63 bytes, and this package's names are long enough that two
-	// SUBTESTS of one test truncate to the same string — which does not read as
-	// a name collision, it reads as `duplicate key value violates
-	// pg_namespace_nspname_index` from a CREATE SCHEMA nobody was looking at.
-	//
-	// AND ONE SCHEMA PER CALL, NOT PER TEST. A test that opens the ledger more
-	// than once is opening more than one DEPLOYMENT — each with its own fleet and
-	// its own leases — and a shared schema would let the second see the first's
-	// rows. It used to be per test and got away with it because this function
-	// DROPS and recreates, which is a dependency on teardown ordering rather than
-	// on isolation; on PostgreSQL it is also two control planes on one ledger,
-	// which the controller exclusion now correctly refuses.
-	seq := testSchemaSeq.Add(1)
-	name := strings.ToLower(strings.ReplaceAll(tb.Name(), "/", "_"))
-	sum := sha256.Sum256(fmt.Appendf(nil, "%s#%d", tb.Name(), seq))
-	schema := fmt.Sprintf("billet_%.32s_%x", name, sum[:4])
-
-	quoted := `"` + strings.ReplaceAll(schema, `"`, `""`) + `"`
-
-	admin, err := sql.Open("pgx", dsn)
-	if err != nil {
-		tb.Fatalf("open %s: %v", postgresDSNEnv, err)
-	}
-
-	defer func() { _ = admin.Close() }()
-
-	for _, stmt := range []string{
-		`DROP SCHEMA IF EXISTS ` + quoted + ` CASCADE`,
-		`CREATE SCHEMA ` + quoted,
-	} {
-		if _, err := admin.ExecContext(tb.Context(), stmt); err != nil {
-			tb.Fatalf("prepare the test schema: %v", err)
-		}
-	}
-
-	tb.Cleanup(func() {
-		cleanup, err := sql.Open("pgx", dsn)
-		if err != nil {
-			return
-		}
-
-		defer func() { _ = cleanup.Close() }()
-
-		//nolint:errcheck,noctx // teardown, after the test's context is gone.
-		_, _ = cleanup.Exec(`DROP SCHEMA IF EXISTS ` + quoted + ` CASCADE`)
-	})
-
-	u, err := url.Parse(dsn)
-	if err != nil {
-		tb.Fatalf("parse %s: %v", postgresDSNEnv, err)
-	}
-
-	q := u.Query()
-	q.Set("search_path", schema)
-	u.RawQuery = q.Encode()
-
-	return state.DSN(u.String())
+	return ledgertest.PostgresDSN(tb, dsn)
 }
 
 // skipOnPostgres skips a test that asserts something about SQLITE ITSELF.

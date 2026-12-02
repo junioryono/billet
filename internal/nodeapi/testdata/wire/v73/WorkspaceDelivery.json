@@ -35,16 +35,6 @@
       "secret_access_key": "WorkspaceDelivery.home.efs.secret_access_key",
       "session_token": "WorkspaceDelivery.home.efs.session_token",
       "expires_at": "2029-10-03T14:09:57Z"
-    },
-    "ceph": {
-      "fsid": "WorkspaceDelivery.home.ceph.fsid",
-      "monitors": [
-        "WorkspaceDelivery.home.ceph.monitors[0]"
-      ],
-      "fs": "WorkspaceDelivery.home.ceph.fs",
-      "path": "WorkspaceDelivery.home.ceph.path",
-      "entity": "WorkspaceDelivery.home.ceph.entity",
-      "key": "WorkspaceDelivery.home.ceph.key"
     }
   }
 }

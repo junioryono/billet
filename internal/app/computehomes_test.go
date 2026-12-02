@@ -63,6 +63,10 @@ func (*fakeCephHomes) Backend() string                                     { ret
 func (f *fakeCephHomes) RenewAfter() time.Duration                         { return f.renew }
 func (*fakeCephHomes) Current(context.Context, nodeapi.HomeDelivery) error { return nil }
 
+func (*fakeCephHomes) Probe(context.Context) (*nodeapi.HomeProbe, error) {
+	return nil, nil //nolint:nilnil // no probe is a state, not an error
+}
+
 func (*fakeCephHomes) Named(_ context.Context, ws workspace.Workspace) (nodeapi.HomeDelivery, bool, error) {
 	return nodeapi.HomeDelivery{Backend: config.HomesCephFS,
 		Owner: nodeapi.HomeOwner{Org: ws.OrganisationID, User: ws.OwnerID}}, true, nil

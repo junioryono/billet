@@ -16,13 +16,3 @@ HomeDelivery.efs.secret_access_key string
 HomeDelivery.efs.session_token pointer
 HomeDelivery.efs.session_token string
 HomeDelivery.efs.expires_at time
-HomeDelivery.ceph tag omitempty
-HomeDelivery.ceph pointer
-HomeDelivery.ceph.fsid string
-HomeDelivery.ceph.monitors slice
-HomeDelivery.ceph.monitors[] string
-HomeDelivery.ceph.fs string
-HomeDelivery.ceph.path string
-HomeDelivery.ceph.entity string
-HomeDelivery.ceph.key pointer
-HomeDelivery.ceph.key string

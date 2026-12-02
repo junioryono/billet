@@ -439,6 +439,7 @@ func Handler(log *slog.Logger, p *Plane, store LeaseStore, jit JITSource, opts .
 	// process's word on its store would be taken as its replacement's.
 	mux.HandleFunc("POST /v1/nodes/{node}/cache-store", h.forNewWork(h.cacheStore))
 	mux.HandleFunc("POST /v1/nodes/{node}/memory", h.forNewWork(h.nodeMemory))
+	mux.HandleFunc("POST /v1/nodes/{node}/upgrade-claim", h.forNewWork(h.upgradeClaim))
 
 	return mux
 }

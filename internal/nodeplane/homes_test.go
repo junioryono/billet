@@ -108,7 +108,7 @@ func TestACephFSKeyIsHandedOnlyToAProcessAtItsWire(t *testing.T) {
 		t.Fatalf("a process a version behind was handed %s, %t, %v", cmd.Kind, took, err)
 	}
 
-	if res := <-answered; res.OK || !strings.Contains(res.Error, "this command needs 73") {
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "this command needs 75") {
 		t.Fatalf("a key a process a version behind was not handed answered %+v, want its wire named", res)
 	}
 

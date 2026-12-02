@@ -49,6 +49,9 @@ type fakeEFS struct {
 	burned   map[string]string
 	// listFails fails every listing of the access points, as a page cut short does.
 	listFails bool
+	// unlisted leaves out of every listing the access points it names, as a listing that
+	// does not show one just made yet does.
+	unlisted func(efshome.AccessPoint) bool
 	// describesLeft, when not nil, is how many more describes answer; every one after it
 	// fails.
 	describesLeft *int
@@ -196,6 +199,10 @@ func (f *fakeEFS) AccessPoints(context.Context, string) ([]efshome.AccessPoint, 
 
 	var out []efshome.AccessPoint
 	for _, ap := range f.points {
+		if f.unlisted != nil && f.unlisted(ap) {
+			continue
+		}
+
 		out = append(out, f.answerListed(ap))
 	}
 
@@ -732,7 +739,7 @@ func TestTheAccessPointJudge(t *testing.T) {
 		{"two deployments', named by none", "", []efshome.AccessPoint{point("a", 1, "d2", a, 0),
 			point("b", 2, "d3", b, 0)}, true},
 	} {
-		if got := len(JudgeEFSAccessPoints(tc.aps, tc.deployment, fs, 0)) > 0; got != tc.refused {
+		if got := len(JudgeEFSAccessPoints(tc.aps, tc.deployment, fs)) > 0; got != tc.refused {
 			t.Errorf("%s: refused = %v, want %v", tc.name, got, tc.refused)
 		}
 	}
@@ -766,35 +773,52 @@ func TestAnAmbiguousSurvivorIsRefusedBeforeAnyUIDIsGiven(t *testing.T) {
 	}
 }
 
-// BILLET'S OWN CHECK ACCESS POINT IS NOT A STRANGER'S: the judge passes it beside owners'
-// homes, made under the check's token at the check's root, and refuses one at the check's
-// root under any other token.
+// BILLET'S OWN CHECK ACCESS POINT IS NOT A STRANGER'S, AND ITS UID IS ITS ALONE: the judge
+// passes it at the check's root under one of the check's tokens forcing config.EFSCheckUID,
+// and refuses one there under another token or forcing another uid, and any owner's access
+// point forcing the check's uid, whether or not the check's is in the same listing.
 func TestTheCheckAccessPointPassesTheJudge(t *testing.T) {
 	t.Parallel()
 
+	uid := config.EFSCheckUID
 	check := efshome.AccessPoint{ID: "fsap-00000000000000010", RootPath: efshome.CheckRoot,
-		ClientToken: efshome.CheckClientToken("d1", efsTestFS), PosixUser: &efshome.PosixUser{UID: 5, GID: 5},
+		ClientToken: efshome.CheckClientToken("d1", efsTestFS), PosixUser: &efshome.PosixUser{UID: uid, GID: uid},
 		Tags: map[string]string{efshome.TagDeployment: "d1"}}
 
-	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{check}, "d1", efsTestFS, 5); len(errs) > 0 {
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{check}, "d1", efsTestFS); len(errs) > 0 {
 		t.Fatalf("billet's own check access point was refused: %v", errs)
 	}
 
-	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{check}, "", efsTestFS, 5); len(errs) > 0 {
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{check}, "", efsTestFS); len(errs) > 0 {
 		t.Fatalf("billet's own check access point was refused with no deployment named: %v", errs)
+	}
+
+	later := check
+	later.ClientToken = efshome.CheckClientTokenAt("d1", efsTestFS, 3)
+
+	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{later}, "d1", efsTestFS); len(errs) > 0 {
+		t.Errorf("the check access point under a later token was refused: %v", errs)
 	}
 
 	forged := check
 	forged.ClientToken = "someone-elses"
 
-	if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{forged}, "d1", efsTestFS, 5); len(errs) == 0 {
-		t.Error("an access point at the check's root under another token passed")
-	}
+	elsewhere := check
+	elsewhere.PosixUser = &efshome.PosixUser{UID: 1000000000, GID: 1000000000}
 
-	// AT ANOTHER UID THAN THE LEDGER RECORDED FOR THE CHECK, or with none recorded.
-	for name, uid := range map[string]int64{"another uid": 6, "none recorded": 0} {
-		if errs := JudgeEFSAccessPoints([]efshome.AccessPoint{check}, "d1", efsTestFS, uid); len(errs) == 0 {
-			t.Errorf("%s: the check access point passed", name)
+	owner := agentauth.Owner{Org: 42, User: 7}
+	atCheckUID := efshome.AccessPoint{ID: "fsap-00000000000000011", RootPath: efshome.RootPath(owner),
+		ClientToken: efshome.ClientToken("d1", efsTestFS, owner, 0), PosixUser: &efshome.PosixUser{UID: uid, GID: uid},
+		Tags: map[string]string{efshome.TagDeployment: "d1", efshome.TagHome: efshome.HomeTag(owner)}}
+
+	for name, aps := range map[string][]efshome.AccessPoint{
+		"one at the check's root under another token": {forged},
+		"one at the check's root forcing another uid": {elsewhere},
+		"an owner's forcing the check's uid, alone":   {atCheckUID},
+		"an owner's forcing the check's uid, beside":  {check, atCheckUID},
+	} {
+		if errs := JudgeEFSAccessPoints(aps, "d1", efsTestFS); len(errs) == 0 {
+			t.Errorf("%s passed", name)
 		}
 	}
 }
@@ -1101,17 +1125,14 @@ func TestAHomeWhoseProofLapsedIsNotCurrent(t *testing.T) {
 	}
 }
 
-// BILLET'S OWN CHECK ACCESS POINT, AT THE UID THE LEDGER RECORDS FOR IT, LEAVES THE FILE
-// SYSTEM PROVED; at another uid it does not.
-func TestTheCheckAccessPointAtItsRecordedUIDLeavesTheFileSystemProved(t *testing.T) {
+// BILLET'S OWN CHECK ACCESS POINT, AT config.EFSCheckUID, LEAVES THE FILE SYSTEM PROVED
+// on a ledger that records nothing of it; at another uid it does not.
+func TestTheCheckAccessPointAtItsUIDLeavesTheFileSystemProved(t *testing.T) {
 	t.Parallel()
 
-	h, efs, _, a := testEFSHomes(t)
+	h, efs, _, _ := testEFSHomes(t)
 
-	checkUID, err := a.EFSCheckUID(t.Context(), alloc.EFSUIDRequest{Range: h.cfg.EffectiveUIDs()})
-	if err != nil {
-		t.Fatalf("EFSCheckUID: %v", err)
-	}
+	checkUID := config.EFSCheckUID
 
 	check := efshome.AccessPoint{ID: "fsap-00000000000000060", FileSystemID: efsTestFS, LifeCycleState: "available",
 		ClientToken: efshome.CheckClientToken("d1", efsTestFS), RootPath: efshome.CheckRoot,
@@ -1123,7 +1144,7 @@ func TestTheCheckAccessPointAtItsRecordedUIDLeavesTheFileSystemProved(t *testing
 	efs.mu.Unlock()
 
 	if _, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{}); err != nil {
-		t.Fatalf("a file system holding billet's check access point at its recorded uid: %v", err)
+		t.Fatalf("a file system holding billet's check access point at its uid: %v", err)
 	}
 
 	check.PosixUser = &efshome.PosixUser{UID: checkUID + 1, GID: checkUID + 1}
@@ -1135,7 +1156,7 @@ func TestTheCheckAccessPointAtItsRecordedUIDLeavesTheFileSystemProved(t *testing
 	h.dropProof()
 
 	if _, err := h.Home(t.Context(), ownedWorkspace(42, 8), workspace.Compute{}); err == nil ||
-		!strings.Contains(err.Error(), "the one the ledger records for it") {
+		!strings.Contains(err.Error(), "the check's") {
 		t.Errorf("a check access point at another uid = %v, want held, naming the uid", err)
 	}
 }

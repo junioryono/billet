@@ -40,6 +40,11 @@ type Homes interface {
 	// workspace never given one (an owner not recorded by GitHub's ids, or no access point
 	// made); an error is could-not-tell, on which the destroy waits.
 	Named(ctx context.Context, ws workspace.Workspace) (home nodeapi.HomeDelivery, ok bool, err error)
+	// Probe is what every node attaching the backend's homes proves its reach with
+	// (#1184): billet's own check access point and a credential that mounts it and writes
+	// nothing. Nil is a backend whose nodes are probed no such way; an error is
+	// could-not-tell, and no node is asked this pass.
+	Probe(ctx context.Context) (*nodeapi.HomeProbe, error)
 }
 
 // HomeRevoker is a Homes whose keys stay valid until the control plane revokes them: a

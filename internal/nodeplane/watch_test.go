@@ -82,6 +82,9 @@ type withdrawal struct {
 	incarnation string
 }
 
+// RecordUpgradeClaim keeps nothing: no watch test reports a claim.
+func (l *ledger) RecordUpgradeClaim(context.Context, string, int64, string) error { return nil }
+
 // NodeWithdrawn records a withdrawal and the fence it presented.
 func (l *ledger) NodeWithdrawn(
 	_ context.Context, name string, epoch int64, incarnation string,

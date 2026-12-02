@@ -188,6 +188,8 @@ func (r *Runner) WorkspaceCommand(
 		err = r.workspaceDeliver(ctx, cmd, deliveries, home, res.Workspace)
 	case nodeapi.CommandWorkspaceClone:
 		err = r.workspaceClone(ctx, cmd, res.Workspace)
+	case nodeapi.CommandHomesProbe:
+		err = r.homesProbe(ctx, cmd, res.Workspace)
 	default:
 		err = fmt.Errorf("unknown workspace command %q", kind)
 	}
@@ -1179,22 +1181,8 @@ func homeRequest(d nodeapi.HomeDelivery) (agentauth.HomeRequest, error) {
 	req := agentauth.HomeRequest{Backend: d.Backend, Owner: agentauth.Owner{Org: d.Owner.Org, User: d.Owner.User}}
 
 	if d.EFS != nil {
-		e := d.EFS
-		home := agentauth.EFSHome{FileSystem: e.FileSystem, Region: e.Region, AccessPoint: e.AccessPoint,
-			AccessPointARN: e.AccessPointARN, UID: e.UID, AccessKeyID: e.AccessKeyID,
-			SecretAccessKey: agentauth.Secret(e.SecretAccessKey.Reveal()),
-			SessionToken:    agentauth.Secret(e.SessionToken.Reveal()), ExpiresAt: e.ExpiresAt}
-
-		for _, mt := range e.MountTargets {
-			addr, err := netip.ParseAddr(mt)
-			if err != nil {
-				return agentauth.HomeRequest{}, errors.New("an EFS home's mount target is not an address")
-			}
-
-			home.MountTargets = append(home.MountTargets, addr)
-		}
-
-		if err := home.Validate(); err != nil {
+		home, err := efsHomeOf(*d.EFS)
+		if err != nil {
 			return agentauth.HomeRequest{}, err
 		}
 
@@ -1225,6 +1213,36 @@ func homeRequest(d nodeapi.HomeDelivery) (agentauth.HomeRequest, error) {
 	}
 
 	return req, req.Validate()
+}
+
+// efsHomeOf is an EFS home as the wire carries it, in the words the node attaches it by,
+// refusing one a tunnel could not be made with.
+func efsHomeOf(e nodeapi.EFSHomeDelivery) (agentauth.EFSHome, error) {
+	home := agentauth.EFSHome{FileSystem: e.FileSystem, Region: e.Region, AccessPoint: e.AccessPoint,
+		AccessPointARN: e.AccessPointARN, UID: e.UID, AccessKeyID: e.AccessKeyID, ExpiresAt: e.ExpiresAt}
+
+	if e.SecretAccessKey != nil {
+		home.SecretAccessKey = agentauth.Secret(e.SecretAccessKey.Reveal())
+	}
+
+	if e.SessionToken != nil {
+		home.SessionToken = agentauth.Secret(e.SessionToken.Reveal())
+	}
+
+	for _, mt := range e.MountTargets {
+		addr, err := netip.ParseAddr(mt)
+		if err != nil {
+			return agentauth.EFSHome{}, errors.New("an EFS home's mount target is not an address")
+		}
+
+		home.MountTargets = append(home.MountTargets, addr)
+	}
+
+	if err := home.Validate(); err != nil {
+		return agentauth.EFSHome{}, err
+	}
+
+	return home, nil
 }
 
 // homeHint is the home a destroy or a removal names, nil for none or one that is not one:

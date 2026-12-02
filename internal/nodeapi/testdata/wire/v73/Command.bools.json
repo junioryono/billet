@@ -246,16 +246,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -281,16 +271,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -305,6 +285,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -556,16 +552,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -591,16 +577,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -615,6 +591,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -865,16 +857,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -900,16 +882,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -924,6 +896,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -1174,16 +1162,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -1209,16 +1187,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -1233,6 +1201,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -1483,16 +1467,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -1518,16 +1492,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -1542,6 +1506,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -1792,16 +1772,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -1827,16 +1797,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -1851,6 +1811,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -2102,16 +2078,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -2137,16 +2103,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -2161,6 +2117,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -2411,16 +2383,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -2446,16 +2408,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -2470,6 +2422,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -2720,16 +2688,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -2755,16 +2713,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -2779,6 +2727,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -3029,16 +2993,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -3064,16 +3018,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -3088,6 +3032,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -3338,16 +3298,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -3373,16 +3323,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -3397,6 +3337,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -3647,16 +3603,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -3682,16 +3628,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -3706,6 +3642,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -3957,16 +3909,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -3992,16 +3934,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -4016,6 +3948,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -4267,16 +4215,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -4302,16 +4240,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -4326,6 +4254,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -4577,16 +4521,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -4612,16 +4546,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -4636,6 +4560,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -4886,16 +4826,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -4921,16 +4851,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -4945,6 +4865,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -5196,16 +5132,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -5231,16 +5157,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -5255,6 +5171,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -5505,16 +5437,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -5541,16 +5463,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -5565,6 +5477,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -5815,16 +5743,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -5850,16 +5768,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -5875,6 +5783,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   },
@@ -6125,16 +6049,6 @@
               "secret_access_key": "Command.workspace.deliveries[0].home.efs.secret_access_key",
               "session_token": "Command.workspace.deliveries[0].home.efs.session_token",
               "expires_at": "2060-02-24T22:56:30Z"
-            },
-            "ceph": {
-              "fsid": "Command.workspace.deliveries[0].home.ceph.fsid",
-              "monitors": [
-                "Command.workspace.deliveries[0].home.ceph.monitors[0]"
-              ],
-              "fs": "Command.workspace.deliveries[0].home.ceph.fs",
-              "path": "Command.workspace.deliveries[0].home.ceph.path",
-              "entity": "Command.workspace.deliveries[0].home.ceph.entity",
-              "key": "Command.workspace.deliveries[0].home.ceph.key"
             }
           }
         }
@@ -6160,16 +6074,6 @@
           "secret_access_key": "Command.workspace.home.efs.secret_access_key",
           "session_token": "Command.workspace.home.efs.session_token",
           "expires_at": "2049-12-07T07:16:26Z"
-        },
-        "ceph": {
-          "fsid": "Command.workspace.home.ceph.fsid",
-          "monitors": [
-            "Command.workspace.home.ceph.monitors[0]"
-          ],
-          "fs": "Command.workspace.home.ceph.fs",
-          "path": "Command.workspace.home.ceph.path",
-          "entity": "Command.workspace.home.ceph.entity",
-          "key": "Command.workspace.home.ceph.key"
         }
       },
       "clone": {
@@ -6185,6 +6089,22 @@
         },
         "launch": "Command.workspace.browser.launch",
         "save_within_ms": 1406290299
+      },
+      "home_probe": {
+        "efs": {
+          "file_system": "Command.workspace.home_probe.efs.file_system",
+          "region": "Command.workspace.home_probe.efs.region",
+          "access_point": "Command.workspace.home_probe.efs.access_point",
+          "access_point_arn": "Command.workspace.home_probe.efs.access_point_arn",
+          "mount_targets": [
+            "Command.workspace.home_probe.efs.mount_targets[0]"
+          ],
+          "uid": 1169618698,
+          "access_key_id": "Command.workspace.home_probe.efs.access_key_id",
+          "secret_access_key": "Command.workspace.home_probe.efs.secret_access_key",
+          "session_token": "Command.workspace.home_probe.efs.session_token",
+          "expires_at": "2053-04-08T00:39:17Z"
+        }
       }
     }
   }

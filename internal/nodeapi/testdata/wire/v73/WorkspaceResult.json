@@ -69,5 +69,11 @@
     "commit": "WorkspaceResult.clone.commit",
     "golden_predates": true,
     "not_asked": true
-  }
+  },
+  "probes": [
+    {
+      "target": "WorkspaceResult.probes[0].target",
+      "outcome": "WorkspaceResult.probes[0].outcome"
+    }
+  ]
 }
