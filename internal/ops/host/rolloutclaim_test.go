@@ -163,7 +163,8 @@ func TestRolloutStatusNamesAKeptClaimAndHowToClearIt(t *testing.T) {
 		err = printKeptClaims(t.Context(), processEnv(), store, map[string]bool{"epyc-1": true})
 	})
 	if err != nil || !strings.Contains(out, "epyc-1 (this rollout is moving it)") ||
-		!strings.Contains(out, "if its updater stopped: on epyc-1") || strings.Contains(out, "to clear it") {
+		!strings.Contains(out, "if its updater stopped: on epyc-1") || strings.Contains(out, "to clear it") ||
+		strings.Contains(out, "rollout retry") {
 		t.Errorf("a host the rollout is moving was listed as %q, %v", out, err)
 	}
 

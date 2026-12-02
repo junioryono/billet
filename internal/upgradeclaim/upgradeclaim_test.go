@@ -151,6 +151,7 @@ func TestAClaimRefusesOnlyWhatTheHostRefusesUntilSomebodyActs(t *testing.T) {
 		{Claim{State: StateHeld, Kind: KindHostUpgrade, Step: "rolled_back", Failure: "x"}, true},
 		{Claim{State: StateHeld, Kind: KindHostUpgrade, Step: "staged"}, true},
 		{Claim{State: StateHeld, Kind: KindUnpublishedGuard}, true},
+		{Claim{State: StateHeld, Kind: KindGuardedTransaction}, false},
 		{Claim{State: StateHeld, Kind: KindHostUpgrade, Reason: "no journal"}, true},
 		{Claim{State: StateHeld, Kind: KindLegacyRole}, true},
 		{Claim{State: StateHeld, Kind: KindOther}, true},
@@ -226,8 +227,18 @@ func TestARemedyNamesOnlyWhatIsSafe(t *testing.T) {
 		t.Errorf("an unpublished guard's remedy is %q", got)
 	}
 
-	// A RETRY ONLY WHERE ONE APPLIES: no rollout may name the host.
-	if got := running.Remedy("epyc-1"); !strings.Contains(got, "if a rollout here names epyc-1") {
-		t.Errorf("the remedy prescribes a retry with no rollout open: %q", got)
+	// A RETRY ONLY WHERE ONE APPLIES: no rollout may name the host, and a host the
+	// rollout is still moving takes none, so the host's part says nothing of one.
+	if got := running.Remedy("epyc-1"); !strings.Contains(got, "if a rollout here holds epyc-1 rolled back or blocked") {
+		t.Errorf("the remedy prescribes a retry where none applies: %q", got)
+	}
+
+	if got := running.HostRemedy("epyc-1"); strings.Contains(got, "retry") || got == "" {
+		t.Errorf("the host's part of the remedy is %q", got)
+	}
+
+	if got := (Claim{State: StateHeld, Kind: KindGuardedTransaction}).HostRemedy("epyc-1"); !strings.Contains(got,
+		"--recover-from OLD --old-driver-stopped") || !strings.Contains(got, "never remove the pointer by hand") {
+		t.Errorf("a guarded transaction's remedy is %q", got)
 	}
 }

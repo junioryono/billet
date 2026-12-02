@@ -433,15 +433,16 @@ func printKeptClaims(ctx context.Context, env cli.Env, store *rollout.Store, mov
 		}
 
 		if !said {
-			fmt.Fprintf(env.Stdout, "\nupgrade claims held; each host refuses every upgrade until its claim is released:\n")
+			fmt.Fprintf(env.Stdout, "\nupgrade claims held (a host refuses every upgrade while one is held):\n")
 
 			said = true
 		}
 
 		// A NODE'S REPORT IS A FOREIGN PROCESS'S TEXT and each is one line.
 		if moving[r.Name] {
-			fmt.Fprintf(env.Stdout, "  %s (this rollout is moving it)  %s\n    if its updater stopped: %s\n", r.Name,
-				escapeControl(r.UpgradeClaim.Describe()), escapeControl(r.UpgradeClaim.Remedy(r.Name)))
+			fmt.Fprintf(env.Stdout, "  %s (this rollout is moving it)  %s\n    if its updater stopped: %s, and "+
+				"read this status again\n", r.Name, escapeControl(r.UpgradeClaim.Describe()),
+				escapeControl(r.UpgradeClaim.HostRemedy(r.Name)))
 
 			continue
 		}

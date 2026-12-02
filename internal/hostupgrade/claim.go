@@ -65,8 +65,10 @@ func ReadClaim(root string) upgradeclaim.Claim {
 
 		journal, err := readJournalIn(root, name)
 		if errors.Is(err, errRoleJournal) {
-			// THE ROLE'S TRANSACTION, behind the same link: the role resumes it.
-			return upgradeclaim.Claim{State: upgradeclaim.StateHeld, Kind: upgradeclaim.KindLegacyRole}
+			// THE ROLE'S JOURNAL BEHIND THE TOP-LEVEL LINK is a shape neither
+			// program writes (the role refuses a top-level link), so it is for a
+			// person to read, never to resume.
+			return upgradeclaim.Claim{State: upgradeclaim.StateHeld, Kind: upgradeclaim.KindOther}
 		}
 
 		if err != nil {
@@ -81,16 +83,19 @@ func ReadClaim(root string) upgradeclaim.Claim {
 		// A GUARD WITHOUT ITS RECORD never finished its publication, and the host
 		// refuses it until it is recovered, where a published one is its
 		// converge's to release.
-		switch _, err := os.Lstat(filepath.Join(active, guardRecordName)); {
+		switch record, err := os.Lstat(filepath.Join(active, guardRecordName)); {
+		case err == nil && !record.Mode().IsRegular():
+			// A RECORD THAT IS NOT A FILE is one the host cannot read either.
+			held.Kind = upgradeclaim.KindOther
 		case err == nil:
 			held.Kind = upgradeclaim.KindConvergeGuard
 
 			// A GUARD HOLDING THE ROLE'S POINTER is an interrupted converge's
-			// transaction, which the role resumes, and not its converge's to
-			// release by ending.
+			// transaction, which the next converge takes over, and not its
+			// converge's to release by ending.
 			switch _, err := os.Lstat(filepath.Join(active, guardPointerName)); {
 			case err == nil:
-				held.Kind = upgradeclaim.KindLegacyRole
+				held.Kind = upgradeclaim.KindGuardedTransaction
 			case !errors.Is(err, fs.ErrNotExist):
 				return upgradeclaim.Claim{
 					State:  upgradeclaim.StateUnreadable,
@@ -169,12 +174,20 @@ func readJournalIn(root, name string) (*Journal, error) {
 	defer func() { _ = dir.Close() }()
 
 	journal, err := ReadJournalAt(dir, nil)
-	if errors.Is(err, ErrNoJournal) {
-		var st unix.Stat_t
-		if unix.Fstatat(fd, roleJournalName, &st, unix.AT_SYMLINK_NOFOLLOW) == nil {
-			return nil, errRoleJournal
-		}
+	if !errors.Is(err, ErrNoJournal) {
+		return journal, err
 	}
 
-	return journal, err
+	// NO JOURNAL OF THIS PROGRAM'S: the role's, a positive absence of both, or
+	// could-not-tell, which is never read as no transaction.
+	var st unix.Stat_t
+
+	switch statErr := unix.Fstatat(fd, roleJournalName, &st, unix.AT_SYMLINK_NOFOLLOW); {
+	case statErr == nil:
+		return nil, errRoleJournal
+	case errors.Is(statErr, unix.ENOENT):
+		return nil, err
+	default:
+		return nil, &fs.PathError{Op: "examine", Path: filepath.Join(root, name, roleJournalName), Err: statErr}
+	}
 }

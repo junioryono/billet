@@ -140,16 +140,24 @@ func (p *Plane) RecordUpgradeClaim(ctx context.Context, name, incarnation string
 
 	defer release()
 
+	// A WAITER WHOSE REQUEST ENDED is answered as one, never from the cache.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	want := writtenClaim{epoch: epoch, claim: encoded}
 	if p.claims.cached(name) == want {
 		return nil
 	}
 
-	// A FENCE THAT DID NOT MATCH IS A REGISTRATION THAT MOVED, this process's own
-	// as often as another's, so the answer is to report again, not superseded.
-	if err := p.registrar.RecordUpgradeClaim(ctx, name, epoch, encoded); err != nil {
-		p.claims.remember(name, nil)
+	// FORGOTTEN BEFORE THE WRITE, and remembered only once it is known to have
+	// landed: a write that fails, or never returns, leaves no claim in the cache
+	// the ledger may not hold. A fence that did not match is a registration that
+	// moved, this process's own as often as another's, so the answer is to report
+	// again, not superseded.
+	p.claims.remember(name, nil)
 
+	if err := p.registrar.RecordUpgradeClaim(ctx, name, epoch, encoded); err != nil {
 		return fmt.Errorf("nodeplane: could not keep node %q's upgrade claim: %w", name, err)
 	}
 
@@ -183,8 +191,7 @@ func (h *handler) upgradeClaim(w http.ResponseWriter, r *http.Request) {
 	node := r.PathValue("node")
 
 	switch err := h.plane.RecordUpgradeClaim(r.Context(), node, r.Header.Get(nodeapi.HeaderIncarnation), claim); {
-	case errors.Is(err, ErrSuperseded), errors.Is(err, ErrUnregistered), errors.Is(err, ErrRefused),
-		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, ErrSuperseded), errors.Is(err, ErrUnregistered), errors.Is(err, ErrRefused):
 		writeStoreErr(w, err)
 
 		return

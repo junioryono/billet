@@ -172,8 +172,8 @@ func TestReadClaimSaysWhatClaimsTheRoot(t *testing.T) {
 		}
 
 		if got := ReadClaim(root); got != (upgradeclaim.Claim{State: upgradeclaim.StateHeld,
-			Kind: upgradeclaim.KindLegacyRole}) {
-			t.Fatalf("the role's transaction read as %+v", got)
+			Kind: upgradeclaim.KindOther}) {
+			t.Fatalf("the role's journal behind the top-level link read as %+v, want a shape to inspect", got)
 		}
 	})
 
@@ -194,8 +194,22 @@ func TestReadClaimSaysWhatClaimsTheRoot(t *testing.T) {
 		}
 
 		if got := ReadClaim(root); got != (upgradeclaim.Claim{State: upgradeclaim.StateHeld,
-			Kind: upgradeclaim.KindLegacyRole}) {
+			Kind: upgradeclaim.KindGuardedTransaction}) {
 			t.Fatalf("a guard holding the role's pointer read as %+v", got)
+		}
+	})
+
+	t.Run("a guard whose record is not a file", func(t *testing.T) {
+		t.Parallel()
+
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, upgradeclaim.ActivePointer, "guard.json"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := ReadClaim(root); got != (upgradeclaim.Claim{State: upgradeclaim.StateHeld,
+			Kind: upgradeclaim.KindOther}) {
+			t.Fatalf("a guard whose record is a directory read as %+v, want a shape to inspect", got)
 		}
 	})
 
