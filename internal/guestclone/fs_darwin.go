@@ -1,0 +1,15 @@
+//go:build darwin
+
+package guestclone
+
+import "golang.org/x/sys/unix"
+
+// renameNoReplace renames from under fromDir to to under toDir, refusing a name toDir
+// already holds rather than replacing it.
+func renameNoReplace(fromDir int, from string, toDir int, to string) error {
+	return unix.RenameatxNp(fromDir, from, toDir, to, unix.RENAME_EXCL)
+}
+
+// syncFilesystem writes back what macOS can for dir, which has no syncfs: the directory
+// itself. A clone runs in a Linux guest; this is a test's.
+func syncFilesystem(dir int) error { return unix.Fsync(dir) }

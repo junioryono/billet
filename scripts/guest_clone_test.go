@@ -131,6 +131,10 @@ func TestTheAgentClonesWhatItsHostAskedThroughItsBillet(t *testing.T) {
 				return
 			}
 
+			if again := strings.LastIndex(text, "systemctl start --no-block billet-guest-clone.service"); again < ran {
+				t.Errorf("the service was not started again once the clone ended: %s", text)
+			}
+
 			if started < 0 || ran < started {
 				t.Errorf("the service was started at %d and the clone run at %d, want the service first: %s",
 					started, ran, text)

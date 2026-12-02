@@ -24,8 +24,15 @@ var _ provider.CloneReporter = (*Provider)(nil)
 const checkoutCloneKey = "checkout-clone"
 
 // cloneStatusBound bounds one ask of the guest's status service: the connection, its
-// handshake and the one line each way.
-const cloneStatusBound = 10 * time.Second
+// handshake and the one line each way. Short, since a node answers its commands one at a
+// time and an ask the guest leaves unanswered holds up the next.
+const cloneStatusBound = 5 * time.Second
+
+// errCloneUnasked is a create's clone whose request could not be put in its guest's
+// metadata, or recorded asked: whether the guest will read it cannot be told, so a launch
+// leaves its fork running, held at its checkout, and is asked again (attachCheckout),
+// never ended as one that started nothing over a write the VMM did not answer.
+var errCloneUnasked = errors.New("the guest's clone could not be asked for")
 
 // clonesCheckout reports whether the fork's proof says its guest clones a new workspace's
 // repository when asked.
@@ -41,30 +48,29 @@ func (u *uniqueRecord) clonesCheckout() bool {
 // and a key written then would be read by nothing, so it is not asked at all (NotAsked).
 // A guest whose golden predates the clone is asked nothing (GoldenPredates).
 func (p *Provider) askCloneLocked(ctx context.Context, j jail, res *resources, clone provider.CheckoutClone) error {
-	switch {
-	case res.CloneAsked:
-		// ASKED ALREADY, by a launch whose answer was lost: written again, which changes
-		// nothing the guest has read.
-	case res.CheckoutMarked, !res.Unique.clonesCheckout(), res.Workspace == nil || res.Workspace.Repository == "":
+	// ASKED ALREADY, by a launch whose answer was lost: the key the guest may be reading
+	// is never written again. NOR ONCE MARKED, nor of a guest that clones nothing.
+	if res.CloneAsked || res.CheckoutMarked || !res.Unique.clonesCheckout() || res.Workspace == nil ||
+		res.Workspace.Repository == "" {
 		return nil
 	}
 
 	doc, err := guestclone.Request{Repository: res.Workspace.Repository, Ref: clone.Ref}.Encode()
 	if err != nil {
-		return fmt.Errorf("firecracker: the clone of %s: %w", j.id, err)
+		return fmt.Errorf("firecracker: the clone of %s: %w: %w", j.id, errCloneUnasked, err)
 	}
 
 	if err := p.mergeMetadataLocked(ctx, j, checkoutCloneKey, doc, "checkout's clone"); err != nil {
-		return err
-	}
-
-	if res.CloneAsked {
-		return nil
+		return fmt.Errorf("%w: %w", errCloneUnasked, err)
 	}
 
 	res.CloneAsked = true
 
-	return p.writeResources(j, *res)
+	if err := p.writeResources(j, *res); err != nil {
+		return fmt.Errorf("%w: %w", errCloneUnasked, err)
+	}
+
+	return nil
 }
 
 // CloneOutcome says what became of instance's clone, as its guest's status service says,

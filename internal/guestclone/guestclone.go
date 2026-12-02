@@ -51,8 +51,9 @@ const ExchangeBound = 10 * time.Second
 // maxLine bounds one line of the exchange's, and the outcome's record.
 const maxLine = 512
 
-// maxRequest bounds a request as the metadata carries it.
-const maxRequest = 1024
+// maxRequest bounds a request as the metadata carries it: past the largest that encodes,
+// a repository of 201 bytes and a ref of 255, each byte at most two once escaped (a quote).
+const maxRequest = 2048
 
 // Request is what the node asks the guest to clone: the workspace's repository, from the
 // host's own record of the workspace, and the ref its owner asked for, empty for the
@@ -77,12 +78,18 @@ func (r Request) Encode() (string, error) {
 		return "", err
 	}
 
-	out, err := json.Marshal(r)
-	if err != nil {
+	// NOTHING ESCAPED FOR HTML: encoding/json writes `&`, `<` and `>` as six bytes each,
+	// which a ref may hold many of, past what maxRequest reads.
+	var b bytes.Buffer
+
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+
+	if err := enc.Encode(r); err != nil {
 		return "", fmt.Errorf("guestclone: encode the request: %w", err)
 	}
 
-	return string(out), nil
+	return strings.TrimSuffix(b.String(), "\n"), nil
 }
 
 // ParseRequest reads one request, strictly: one JSON object of a request's fields and
@@ -134,10 +141,15 @@ func CheckRepository(repository string) error {
 // maxRef bounds a ref, as GitHub bounds a branch's name.
 const maxRef = 255
 
-// commitGrammar is a whole commit's name: SHA-1's 40 hexadecimal digits or SHA-256's 64.
-var commitGrammar = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+// commitGrammar is a whole commit's name as one may be written: SHA-1's 40 hexadecimal
+// digits or SHA-256's 64, in either case.
+var commitGrammar = regexp.MustCompile(`^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
 
-// IsCommit reports whether ref names a commit whole, rather than a branch or a tag.
+// canonicalCommit is a whole commit's name as git writes one: in lower case.
+var canonicalCommit = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+
+// IsCommit reports whether ref names a commit whole, in either case, rather than a branch
+// or a tag.
 func IsCommit(ref string) bool { return commitGrammar.MatchString(ref) }
 
 // CheckRef refuses a ref git would not take as a branch's or a tag's short name, or a
@@ -245,8 +257,9 @@ func (o Outcome) Check() error {
 			return errors.New("guestclone: a pending outcome carries a reason or a commit")
 		}
 	case Cloned:
-		if o.Reason != "" || !IsCommit(o.Commit) {
-			return errors.New("guestclone: a cloned outcome carries a reason, or no commit")
+		// NO COMMIT IS A REPOSITORY WITH NONE, which GitHub's empty repository is.
+		if o.Reason != "" || (o.Commit != "" && !canonicalCommit.MatchString(o.Commit)) {
+			return errors.New("guestclone: a cloned outcome carries a reason, or a commit git would not write")
 		}
 	case Refused:
 		if !o.Reason.Valid() || o.Commit != "" {

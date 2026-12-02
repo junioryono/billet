@@ -26,8 +26,10 @@ type gitServer struct {
 	*httptest.Server
 	root   string
 	authed atomic.Int64
-	// hang holds every request until the test ends.
-	hang atomic.Bool
+	// hang holds every request until its client goes, or the test ends; hung counts the
+	// requests held, and left those whose client went.
+	hang       atomic.Bool
+	hung, left atomic.Int64
 }
 
 func gitEnviron() []string {
@@ -125,6 +127,24 @@ func newGitServer(t *testing.T) (*gitServer, repository) {
 	gitIn(t, root, "clone", "-q", "--bare", work, bare)
 	gitIn(t, bare, "config", "uploadpack.allowAnySHA1InWant", "true")
 
+	// acme/empty HOLDS NO COMMIT, as a repository just made on GitHub does; acme/odd TRACKS
+	// THE STAGING DIRECTORY'S OWN NAME at its top.
+	gitIn(t, root, "init", "-q", "--bare", "-b", "main", filepath.Join(root, "acme", "empty.git"))
+
+	odd := filepath.Join(root, "odd")
+	if err := os.MkdirAll(filepath.Join(odd, stagingName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(odd, stagingName, "x"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gitIn(t, odd, "init", "-q", "-b", "main")
+	gitIn(t, odd, "add", "-A")
+	gitIn(t, odd, "commit", "-q", "-m", "odd")
+	gitIn(t, root, "clone", "-q", "--bare", odd, filepath.Join(root, "acme", "odd.git"))
+
 	s := &gitServer{root: root}
 	backend := &cgi.Handler{
 		Path: filepath.Join(strings.TrimSpace(string(execPath)), "git-http-backend"),
@@ -135,7 +155,13 @@ func newGitServer(t *testing.T) (*gitServer, repository) {
 
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.hang.Load() {
-			<-release
+			s.hung.Add(1)
+
+			select {
+			case <-r.Context().Done():
+				s.left.Add(1)
+			case <-release:
+			}
 
 			return
 		}
@@ -149,7 +175,8 @@ func newGitServer(t *testing.T) (*gitServer, repository) {
 
 		s.authed.Add(1)
 
-		if !strings.HasPrefix(r.URL.Path, "/acme/api.git/") {
+		if !strings.HasPrefix(r.URL.Path, "/acme/api.git/") && !strings.HasPrefix(r.URL.Path, "/acme/empty.git/") &&
+			!strings.HasPrefix(r.URL.Path, "/acme/odd.git/") {
 			http.Error(w, "Repository not found.", http.StatusNotFound)
 
 			return
@@ -165,22 +192,11 @@ func newGitServer(t *testing.T) (*gitServer, repository) {
 	return s, repo
 }
 
-// systemConfig writes a git system configuration naming a credential helper that answers
-// with helper's lines, as the guest's names `billet guest repository-token`, and answers
-// the environment that points git at it.
-func systemConfig(t *testing.T, helper string) []string {
-	t.Helper()
-
-	file := filepath.Join(t.TempDir(), "gitconfig")
-	gitIn(t, t.TempDir(), "config", "--file", file, "credential.helper", helper)
-	gitIn(t, t.TempDir(), "config", "--file", file, "credential.useHttpPath", "true")
-
-	return []string{"GIT_CONFIG_SYSTEM=" + file}
-}
-
 // tokenHelper is a helper that hands git the token, as the guest's does for its own
-// repository.
-const tokenHelper = `!f() { test "$1" = get && printf 'username=x-access-token\npassword=` + cloneToken + `\n'; }; f`
+// repository, reading it from a file of the test's so it is in no command line: a
+// placeholder the options replace with that file.
+const tokenHelper = `!f() { test "$1" = get || exit 0; printf 'username=x-access-token\n'; ` +
+	`printf 'password=%s\n' "$(cat TOKENFILE)"; }; f`
 
 // quitHelper is a helper that tells git to stop, as the guest's does when its node gave
 // it no token.
@@ -194,11 +210,16 @@ func (s *gitServer) options(t *testing.T, helper string) Options {
 		t.Fatal(err)
 	}
 
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte(cloneToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	return Options{
-		Git:   gitPath,
-		URL:   func(repository string) string { return s.URL + "/" + repository + ".git" },
-		Env:   systemConfig(t, helper),
-		Bound: time.Minute,
+		Git:    gitPath,
+		URL:    func(repository string) string { return s.URL + "/" + repository + ".git" },
+		Helper: strings.ReplaceAll(helper, "TOKENFILE", token),
+		Bound:  time.Minute,
 	}
 }
 
@@ -383,17 +404,32 @@ func TestACloneThatRunsPastItsBoundIsTimedOut(t *testing.T) {
 
 	opts := s.options(t, tokenHelper)
 	opts.Bound = 2 * time.Second
-	start := time.Now()
+	dir := checkout(t)
 
-	if got := Clone(t.Context(), Request{Repository: "acme/api"}, checkout(t), opts); got !=
+	if got := Clone(t.Context(), Request{Repository: "acme/api"}, dir, opts); got !=
 		(Outcome{State: Refused, Reason: TimedOut}) {
 		t.Errorf("a clone that hangs = %+v, want refused timed_out", got)
 	}
 
-	// A FAILURE GUARD, NOT THE CONDITION: the group is killed at the bound, so the call
-	// returns well before the WaitDelay a git left alive would add.
-	if took := time.Since(start); took > 30*time.Second {
-		t.Errorf("the clone took %v to return after a bound of %v", took, opts.Bound)
+	// THE WHOLE GROUP WAS KILLED: git's transport helper, which holds the connection, is
+	// gone, so every request the server held has lost its client. A helper left alive
+	// would hold its request until the test ends, which the server would not count.
+	if hung := s.hung.Load(); hung == 0 {
+		t.Fatal("the server held no request, so the clone never reached it")
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for s.left.Load() < s.hung.Load() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	if left, hung := s.left.Load(), s.hung.Load(); left < hung {
+		t.Errorf("%d of the %d requests the server held still have their client: git's group was not killed",
+			hung-left, hung)
+	}
+
+	if names := entries(t, dir); len(names) != 0 {
+		t.Errorf("a clone killed at its bound left %v in the checkout", names)
 	}
 }
 

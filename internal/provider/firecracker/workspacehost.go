@@ -271,7 +271,10 @@ func (p *Provider) launchWorkspaceOnce(
 		// NOR IS A FORK WHOSE SECRETS WERE NOT ANSWERED (#1008): released, proved and held at
 		// its checkout, it is asked again, never ended and answered as one that started
 		// nothing, which would end the workspace's create over a receiver's hiccup.
-		if errors.Is(err, errNotThisWorkspace) || errors.Is(err, errSecretsUnanswered) {
+		// NOR ONE WHOSE CLONE COULD NOT BE ASKED FOR (#1150): its checkout is not yet marked, and
+		// it is asked again, as one whose secrets were not answered is.
+		if errors.Is(err, errNotThisWorkspace) || errors.Is(err, errSecretsUnanswered) ||
+			errors.Is(err, errCloneUnasked) {
 			return nil, err
 		}
 

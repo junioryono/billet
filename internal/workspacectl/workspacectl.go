@@ -157,6 +157,9 @@ type Controller struct {
 	// workspace's clone (clone.go), so a host is asked at most once each findEvery. Only
 	// the pass reads or writes it.
 	cloneAsked map[string]time.Time
+	// cloneNext is where the next pass begins asking, so a pass that ran out of time
+	// leaves none to wait behind the same ones again.
+	cloneNext int
 }
 
 // Option configures a Controller.

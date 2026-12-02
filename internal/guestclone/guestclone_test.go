@@ -91,14 +91,14 @@ func TestAnOutcomeIsOneOfTheThreeStatesWhole(t *testing.T) {
 	commit := strings.Repeat("ab", 20)
 
 	for _, o := range []Outcome{{State: Pending}, {State: Cloned, Commit: commit},
-		{State: Refused, Reason: RefNotFound}, {State: Refused, Reason: Failed}} {
+		{State: Refused, Reason: RefNotFound}, {State: Refused, Reason: Failed}, {State: Cloned}} {
 		if err := o.Check(); err != nil {
 			t.Errorf("%+v: %v", o, err)
 		}
 	}
 
 	for _, o := range []Outcome{{}, {State: "done"}, {State: Pending, Reason: Failed}, {State: Pending, Commit: commit},
-		{State: Cloned}, {State: Cloned, Commit: "HEAD"}, {State: Cloned, Commit: commit, Reason: Failed},
+		{State: Cloned, Commit: "HEAD"}, {State: Cloned, Commit: strings.ToUpper(commit)}, {State: Cloned, Commit: commit, Reason: Failed},
 		{State: Refused}, {State: Refused, Reason: "git said no"}, {State: Refused, Reason: Failed, Commit: commit}} {
 		if err := o.Check(); err == nil {
 			t.Errorf("%+v was taken", o)
@@ -137,7 +137,7 @@ func TestTheOutcomeIsRecordedWholeAndAbsentIsPending(t *testing.T) {
 		t.Fatalf("a refused write changed the record to %+v", got)
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, outcomeFile), []byte(`{"state":"cloned"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, outcomeFile), []byte(`{"state":"cloned","commit":"main"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -213,7 +213,7 @@ func TestAnAnswerNoGuestOfThisPackageWritesIsUnanswered(t *testing.T) {
 
 	for _, line := range []string{
 		`{"state":"refused","reason":"git: fatal: Authentication failed"}`,
-		`{"state":"cloned"}`,
+		`{"state":"cloned","commit":"HEAD"}`,
 		`{"state":"done"}`,
 		`{"state":"pending","extra":1}`,
 		`refused unreachable`,

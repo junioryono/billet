@@ -317,4 +317,25 @@ func TestACreatesCloneIsWhatItsCheckoutHolds(t *testing.T) {
 	if _, err := p.CloneOutcome(ctx, provider.InstanceName(cloned), refused); err == nil {
 		t.Error("a VMM was answered for another workspace's clone")
 	}
+
+	// A RESUME CARRIES ITS VOLUME'S CLONE: the checkout it restores is the one cloned, so
+	// its VMM says so, never that it was never asked.
+	gen, _, err := p.SuspendWorkspace(ctx, provider.InstanceName(cloned), "gen-1")
+	if err != nil {
+		t.Fatalf("SuspendWorkspace: %v", err)
+	}
+
+	resumed := provider.InstanceName(strings.Repeat("4", 32))
+	if _, err := p.ResumeWorkspace(ctx, provider.Spec{
+		Name: resumed, Image: "img", VCPU: 2, Memory: config.GiB, Trust: provider.TrustTrusted,
+		Workload: provider.WorkloadWorkspace,
+		Workspace: &provider.WorkspaceSpec{WorkspaceID: cloned, Volume: "workspace-" + cloned,
+			Repository: "acme/web"},
+	}, gen); err != nil {
+		t.Fatalf("ResumeWorkspace: %v", err)
+	}
+
+	if got, err := p.CloneOutcome(ctx, resumed, cloned); err != nil || got.State != guestclone.Cloned || got.NotAsked {
+		t.Errorf("a resumed workspace's clone = %+v, %v; want the clone its checkout holds", got, err)
+	}
 }

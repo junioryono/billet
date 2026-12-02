@@ -48,6 +48,8 @@ type generationRecord struct {
 	files    map[string]string
 	branch   string
 	ran      bool
+	// clone is what became of the clone of the volume it copied, which its resume carries.
+	clone *guestclone.Outcome
 }
 
 func digest(parts ...string) string {
@@ -524,7 +526,7 @@ func (p *Provider) SuspendWorkspace(
 
 	g := &generationRecord{owner: p.owner, evidence: ev}
 	if v != nil {
-		g.files, g.branch = maps.Clone(v.files), v.branch
+		g.files, g.branch, g.clone = maps.Clone(v.files), v.branch, v.clone
 	}
 
 	p.host.generations[generation] = g
@@ -588,7 +590,8 @@ func (p *Provider) ResumeWorkspace(
 
 	g.ran = true
 
-	p.host.volumes[spec.Workspace.Volume] = &volumeRecord{owner: p.owner, files: maps.Clone(g.files), branch: g.branch}
+	p.host.volumes[spec.Workspace.Volume] = &volumeRecord{owner: p.owner, files: maps.Clone(g.files), branch: g.branch,
+		clone: g.clone}
 
 	return p.recordLocked(spec, spec.Workspace.WorkspaceID, spec.Workspace.Volume)
 }

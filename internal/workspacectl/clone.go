@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -17,57 +18,63 @@ import (
 // the guest says. What the guest says is its own word: it is recorded, shown to the
 // owner, and decides nothing.
 
-// cloneFor is the clone a create's start asks of target, and whether one is asked: only
-// a workspace recorded with its clone pending, never a fork, and only of a process at
-// the wire that carries one. A start on an older process goes ahead without, and its
-// workspace says its host predates the clone once it has started.
-func cloneFor(ws workspace.Workspace, target nodeplane.WorkspaceTarget) (*nodeapi.WorkspaceClone, bool) {
-	if ws.ForkedFrom != "" || ws.Clone != workspace.ClonePending {
-		return nil, false
+// cloneBudget bounds the wall-clock time one pass spends asking what became of clones,
+// so hosts slow to answer never hold up the pass's other steps; the next pass begins
+// where this one stopped (cloneNext).
+const cloneBudget = 20 * time.Second
+
+// cloneFor is what a create's start asks of its clone: the clone to send, or the reason
+// none is (its host's process predates the clone, or the start carries no repository
+// token, without which nothing proves the repository cloned is the one the workspace was
+// created for). Neither for a fork, nor for a workspace whose clone is not pending.
+func cloneFor(ws workspace.Workspace, target nodeplane.WorkspaceTarget, tokened bool) (
+	*nodeapi.WorkspaceClone, workspace.CloneRefusal,
+) {
+	switch {
+	case ws.ForkedFrom != "" || ws.Clone != workspace.ClonePending:
+		return nil, ""
+	case target.Wire < nodeapi.VersionWorkspaceClone:
+		return nil, workspace.CloneHostPredates
+	case !tokened:
+		return nil, workspace.CloneNoToken
 	}
 
-	if target.Wire < nodeapi.VersionWorkspaceClone {
-		return nil, true
-	}
-
-	return &nodeapi.WorkspaceClone{Ref: ws.Ref}, true
+	return &nodeapi.WorkspaceClone{Ref: ws.Ref}, ""
 }
 
-// startedWithClone records, once a create's start has run, that its host predates the
-// clone when it was started without one.
-func (c *Controller) startedWithClone(ctx context.Context, ws workspace.Workspace, asked bool,
-	clone *nodeapi.WorkspaceClone,
-) {
-	if !asked || clone != nil {
-		return
+// startingWithoutClone records why a create's start asks no clone, before the start is
+// sent, and only for a compute no host was ever asked to start: one asked before may have
+// carried a clone its guest is running, and is left pending for its host to say. Recorded
+// first, so no crash between the start and its record leaves the clone pending for good.
+func (c *Controller) startingWithoutClone(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
+	why workspace.CloneRefusal,
+) error {
+	if why == "" || cmp.Phase != workspace.PhasePlaced {
+		return nil
 	}
 
-	c.recordClone(ctx, ws, workspace.CloneRefused, workspace.CloneHostPredates)
+	return c.alloc.SetWorkspaceClone(ctx, ws.ID, workspace.CloneRefused, why)
 }
 
 // clones asks the host of each running workspace whose clone is pending what became of
-// it, at most once each findEvery per compute, and records what the guest says once it
-// has ended. An answer that cannot be read, or none, leaves the clone pending.
+// it, at most once each findEvery per compute and for at most cloneBudget a pass, taking
+// the workspaces in turn across passes, and records what the guest says once it has
+// ended. An answer that cannot be read, or none, leaves the clone pending.
 func (c *Controller) clones(ctx context.Context) error {
 	open, err := c.alloc.OpenWorkspaces(ctx)
 	if err != nil {
 		return err
 	}
 
-	asked := map[string]bool{}
+	var pending []workspace.Workspace
 
-	var errs []error
+	asked := map[string]bool{}
 
 	for idx := range open {
 		ws := &open[idx]
-		if ws.Clone != workspace.ClonePending || ws.State != workspace.StateRunning || ws.CurrentCompute == "" {
-			continue
-		}
-
-		asked[ws.CurrentCompute] = true
-
-		if err := c.clone(ctx, *ws); err != nil {
-			errs = append(errs, fmt.Errorf("workspace %s's clone: %w", ws.ID, err))
+		if ws.Clone == workspace.ClonePending && ws.State == workspace.StateRunning && ws.CurrentCompute != "" {
+			pending = append(pending, *ws)
+			asked[ws.CurrentCompute] = true
 		}
 	}
 
@@ -76,6 +83,30 @@ func (c *Controller) clones(ctx context.Context) error {
 			delete(c.cloneAsked, id)
 		}
 	}
+
+	if len(pending) == 0 {
+		return nil
+	}
+
+	start := c.cloneNext % len(pending)
+	began := time.Now()
+
+	var errs []error
+
+	for i := range pending {
+		if time.Since(began) >= cloneBudget {
+			c.cloneNext = start + i
+
+			return errors.Join(errs...)
+		}
+
+		ws := pending[(start+i)%len(pending)]
+		if err := c.clone(ctx, ws); err != nil {
+			errs = append(errs, fmt.Errorf("workspace %s's clone: %w", ws.ID, err))
+		}
+	}
+
+	c.cloneNext = start + len(pending)
 
 	return errors.Join(errs...)
 }
@@ -96,6 +127,8 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 		return nil
 	}
 
+	// A HOST BELOW THE CLONE'S WIRE IS ASKED NOTHING, and the clone waits for one that can
+	// say: an earlier process of it may have asked the guest for the clone.
 	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
 	if !ok || target.Wire < nodeapi.VersionWorkspaceClone {
 		return nil
@@ -124,26 +157,32 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) error {
 	}
 
 	if state == workspace.CloneRefused {
-		c.log.Warn("a workspace's repository was not cloned into its checkout; the guest's reason is its own word",
-			"workspace", ws.ID, "repository", ws.Repository, "ref", ws.Ref, "reason", string(why))
+		c.log.Warn("a workspace's repository was not cloned into its checkout; a reason the guest gave is its "+
+			"own word", "workspace", ws.ID, "repository", ws.Repository, "ref", ws.Ref, "reason", string(why))
 	}
 
-	c.recordClone(ctx, ws, state, why)
+	if err := c.alloc.SetWorkspaceClone(ctx, ws.ID, state, why); err != nil {
+		return fmt.Errorf("record what became of the clone: %w", err)
+	}
 
 	return nil
 }
 
 // cloneOutcome reads a host's answer: the outcome to record, or false for one still
-// pending, never asked of this VMM, or not one the guest's words allow.
+// pending, or one in no form a host of this billet's gives (a host's own answer beside
+// the guest's, or both of the host's), which is could-not-tell.
 func cloneOutcome(o nodeapi.CloneOutcome) (workspace.CloneState, workspace.CloneRefusal, bool) {
+	guestSaid := o.State != "" || o.Reason != "" || o.Commit != ""
+
 	switch {
-	case o.GoldenPredates:
+	case o.GoldenPredates && !o.NotAsked && !guestSaid:
 		return workspace.CloneRefused, workspace.CloneGoldenPredates, true
-	case o.NotAsked:
+	case o.NotAsked && !o.GoldenPredates && !guestSaid:
 		// A VMM ITS HOST NEVER ASKED TO CLONE: a launch whose checkout an earlier one had
-		// already marked, from a process that asked none. Its guest never clones, so its
-		// host is said to predate the clone.
-		return workspace.CloneRefused, workspace.CloneHostPredates, true
+		// already marked, from a process that asked none. Its guest never clones.
+		return workspace.CloneRefused, workspace.CloneNotAsked, true
+	case o.GoldenPredates || o.NotAsked:
+		return "", "", false
 	}
 
 	outcome := guestclone.Outcome{State: guestclone.State(o.State), Reason: guestclone.Reason(o.Reason),
@@ -163,15 +202,4 @@ func cloneOutcome(o nodeapi.CloneOutcome) (workspace.CloneState, workspace.Clone
 	}
 
 	return "", "", false
-}
-
-// recordClone records what became of ws's clone, logging a failure to record it: the
-// next pass asks again.
-func (c *Controller) recordClone(ctx context.Context, ws workspace.Workspace, state workspace.CloneState,
-	why workspace.CloneRefusal,
-) {
-	if err := c.alloc.SetWorkspaceClone(ctx, ws.ID, state, why); err != nil {
-		c.log.Warn("could not record what became of a workspace's clone; it is asked again", "workspace", ws.ID,
-			"error", err)
-	}
 }

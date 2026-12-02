@@ -1980,6 +1980,11 @@ clone_checkout() {
 	if ! printf '%s' "$clone" | "$billet" guest clone run --checkout "$workspace_checkout"; then
 		log "what became of the clone could not be recorded"
 	fi
+	# AND STARTED AGAIN ONCE IT HAS ENDED: a start that queued nothing the first time would
+	# leave the host asking for good about a clone that has long ended.
+	if ! systemctl start --no-block billet-guest-clone.service 2>/dev/null; then
+		log "the clone's status service did not start, so its host cannot be told what became of the clone"
+	fi
 }
 # BILLET_GUEST_WORKSPACE_CLONE_END
 

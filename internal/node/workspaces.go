@@ -840,9 +840,18 @@ func (r *Runner) workspaceClone(ctx context.Context, cmd nodeapi.WorkspaceComman
 		return fmt.Errorf("what became of %s's clone: %w", name, err)
 	}
 
-	// THE GUEST'S WORD, CARRIED ONLY WHOLE: an outcome no guest of this billet's writes is
-	// could-not-tell.
-	if !o.GoldenPredates && !o.NotAsked {
+	// ONE ANSWER, CARRIED ONLY WHOLE: one of the host's own (its golden predates the clone,
+	// or it never asked) with nothing of the guest's beside it, or the guest's word in a
+	// form a guest of this billet's writes. Anything else is could-not-tell.
+	switch {
+	case o.GoldenPredates && o.NotAsked:
+		return fmt.Errorf("what became of %s's clone: the backend answered both that its golden predates the "+
+			"clone and that it never asked", name)
+	case o.GoldenPredates || o.NotAsked:
+		if o.Outcome != (guestclone.Outcome{}) {
+			return fmt.Errorf("what became of %s's clone: the backend answered its own word and the guest's", name)
+		}
+	default:
 		if err := o.Check(); err != nil {
 			return fmt.Errorf("what became of %s's clone: %w", name, err)
 		}

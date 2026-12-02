@@ -159,6 +159,13 @@ func TestRealFirecrackerWorkspaceClonesItsRepository(t *testing.T) {
 	}
 
 	said, err := reporter.CloneOutcome(t.Context(), provider.InstanceName(got.CurrentCompute), got.ID)
+
+	// A BRANCH THAT MOVED WHILE THE GOLDEN WAS BUILT IS ASKED AGAIN, so only a checkout at
+	// neither head fails.
+	if err == nil && said.Commit != head {
+		head = lsRemote(t, repository, ref)
+	}
+
 	if err != nil || said.Commit != head {
 		t.Fatalf("the guest says its checkout holds %q (%v), and GitHub names %s@%s %s", said.Commit, err,
 			repository, ref, head)

@@ -333,13 +333,19 @@ const (
 	// CloneGoldenPredates is a workspace whose golden was built from an image whose guest
 	// clones nothing.
 	CloneGoldenPredates CloneRefusal = "golden_predates"
+	// CloneNoToken is a workspace started without a repository token, whose clone could
+	// not prove it fetched the repository the workspace was created for, so none was asked.
+	CloneNoToken CloneRefusal = "no_token"
+	// CloneNotAsked is a workspace whose running VMM was started without its clone asked
+	// for, by a process that asked none before it gave the guest its checkout.
+	CloneNotAsked CloneRefusal = "not_asked"
 )
 
 // Valid reports whether r is one of the reasons.
 func (r CloneRefusal) Valid() bool {
 	switch r {
 	case CloneRefNotFound, CloneUnreachable, CloneNetwork, CloneNotEmpty, CloneInterrupted, CloneTimedOut,
-		CloneFailed, CloneHostPredates, CloneGoldenPredates:
+		CloneFailed, CloneHostPredates, CloneGoldenPredates, CloneNoToken, CloneNotAsked:
 		return true
 	default:
 		return false
@@ -398,6 +404,11 @@ func (r CloneRefusal) Describe(repository, ref, golden string) string {
 	case CloneGoldenPredates:
 		return "not cloned: the golden " + golden + " predates the clone; rebuild it from a newer image, or clone " +
 			at + " by hand"
+	case CloneNoToken:
+		return "not cloned: it was started without a repository token, so nothing proved the repository is the " +
+			"one it was created for (see the repository token's state); clone " + at + " by hand"
+	case CloneNotAsked:
+		return "not cloned: its VMM was started without asking for the clone; clone " + at + " by hand"
 	}
 
 	return ""

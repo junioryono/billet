@@ -125,8 +125,46 @@ func TestACheckoutMarkedWithoutAskingIsNeverAskedLater(t *testing.T) {
 }
 
 // THE CLONE NAMES THE REPOSITORY THE HOST RECORDED FOR THE JAIL, never the command's: a
-// launch asked again of a jail whose record names another writes that one.
+// jail whose record names another repository is asked to clone that one.
 func TestTheCloneNamesTheRepositoryTheHostRecorded(t *testing.T) {
+	t.Parallel()
+
+	h, vmm := launchedFork(t)
+	j := h.p.jailFor(theInstance)
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res.CheckoutMarked, res.Workspace.Repository = false, "acme/recorded"
+
+	before := len(patched(vmm))
+
+	if err := h.p.askCloneLocked(t.Context(), j, &res, provider.CheckoutClone{Ref: "main"}); err != nil {
+		t.Fatalf("askCloneLocked: %v", err)
+	}
+
+	asked := patched(vmm)[before:]
+
+	i := patchIndex(asked, checkoutCloneKey)
+	if i < 0 {
+		t.Fatal("a guest never asked to clone was not asked")
+	}
+
+	if got, _ := guestclone.ParseRequest([]byte(metadataValue(asked[i].body, checkoutCloneKey))); got.Repository !=
+		"acme/recorded" {
+		t.Errorf("the clone names %q, want the jail's recorded acme/recorded", got.Repository)
+	}
+
+	if !recordedClone(t, h) {
+		t.Error("the jail does not record its guest asked to clone")
+	}
+}
+
+// A GUEST ASKED TO CLONE IS NEVER ASKED AGAIN: a launch whose answer was lost, asked
+// again, writes nothing more of the clone, since the guest may be reading the key.
+func TestAGuestAskedToCloneIsNeverAskedAgain(t *testing.T) {
 	t.Parallel()
 
 	h, _ := checkoutHarness(t)
@@ -137,18 +175,57 @@ func TestTheCloneNamesTheRepositoryTheHostRecorded(t *testing.T) {
 		t.Fatalf("LaunchWorkspace: %v", err)
 	}
 
-	j := h.p.jailFor(theInstance)
+	before := len(patched(vmm))
 
-	res, err := resourcesOf(j)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCloneSpec(t, "feature"), "gold-1", want); err != nil {
+		t.Fatalf("the launch asked again: %v", err)
 	}
 
-	res.Workspace.Repository = "acme/recorded"
-
-	if err := h.p.writeResources(j, res); err != nil {
-		t.Fatal(err)
+	if i := patchIndex(patched(vmm)[before:], checkoutCloneKey); i >= 0 {
+		t.Fatal("a launch asked again wrote the clone again")
 	}
+}
+
+// A CLONE THAT COULD NOT BE ASKED FOR KEEPS ITS FORK (#1150): a PATCH of the key the VMM
+// refused is could-not-tell, so the fork is left running, its checkout neither marked nor
+// told, and the launch asked again asks, marks and tells, never ending the create.
+func TestACloneThatCouldNotBeAskedForKeepsItsForkForTheReask(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	var vmm *fakeVMM
+
+	h.mu.Lock()
+	h.onJailer = func(id string) {
+		vmm = h.serveVMM(t, id)
+		vmm.mu.Lock()
+		vmm.failMetadataKey = checkoutCloneKey
+		vmm.mu.Unlock()
+	}
+	h.mu.Unlock()
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCloneSpec(t, "main"), "gold-1", want); !errors.Is(err,
+		errCloneUnasked) {
+		t.Fatalf("a launch whose clone could not be asked for = %v, want errCloneUnasked", err)
+	}
+
+	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+		t.Fatalf("the fork is found %t (%v), want it left running", found, err)
+	}
+
+	if i := patchIndex(patched(vmm), checkoutBytesKey); i >= 0 {
+		t.Fatal("the guest was told its checkout though its clone was never asked for")
+	}
+
+	vmm.mu.Lock()
+	vmm.failMetadataKey = ""
+	vmm.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(string) { t.Error("a launch asked again started a jailer") }
+	h.mu.Unlock()
 
 	before := len(patched(vmm))
 
@@ -157,15 +234,9 @@ func TestTheCloneNamesTheRepositoryTheHostRecorded(t *testing.T) {
 	}
 
 	again := patched(vmm)[before:]
-
-	i := patchIndex(again, checkoutCloneKey)
-	if i < 0 {
-		t.Fatal("a launch asked again of a guest asked to clone did not ask again")
-	}
-
-	if got, _ := guestclone.ParseRequest([]byte(metadataValue(again[i].body, checkoutCloneKey))); got.Repository !=
-		"acme/recorded" {
-		t.Errorf("the clone names %q, want the jail's recorded acme/recorded", got.Repository)
+	if asked, told := patchIndex(again, checkoutCloneKey), patchIndex(again, checkoutBytesKey); asked < 0 ||
+		told < asked {
+		t.Errorf("the launch asked again asked the clone at %d and told the checkout at %d", asked, told)
 	}
 }
 

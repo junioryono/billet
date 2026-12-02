@@ -2,11 +2,14 @@ package app
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
@@ -28,13 +31,59 @@ func cloneOf(t *testing.T, a *alloc.Allocator, id string) (workspace.CloneState,
 func cloneController(t *testing.T) (*workspacectl.Controller, *alloc.Allocator, *scriptedWire, *tokenClock) {
 	t.Helper()
 
-	ctl, a, wire, _, clock := tokenController(t)
+	ctl, a, wire, _, clock := cloneControllerWithAccess(t)
+
+	return ctl, a, wire, clock
+}
+
+// cloneControllerWithAccess is cloneController with the access its tokens are minted by.
+func cloneControllerWithAccess(t *testing.T) (*workspacectl.Controller, *alloc.Allocator, *scriptedWire,
+	*tokenAccess, *tokenClock,
+) {
+	t.Helper()
+
+	ctl, a, wire, access, clock := tokenController(t)
 
 	wire.mu.Lock()
 	wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceClone}
 	wire.mu.Unlock()
 
-	return ctl, a, wire, clock
+	return ctl, a, wire, access, clock
+}
+
+// publishedGoldenFor builds and publishes acme/web's golden through the controller, as
+// runningWorkspace does before its create, and answers its id.
+func publishedGoldenFor(t *testing.T, ctl *workspacectl.Controller, a *alloc.Allocator) string {
+	t.Helper()
+
+	ctx := t.Context()
+
+	g, b, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
+		Scope: "acme/web", RepositoryID: 7777, Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+	})
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	epoch, err := a.MarkComputeLaunching(ctx, b.ID, b.Epoch, "inc-1")
+	if err != nil {
+		t.Fatalf("MarkComputeLaunching: %v", err)
+	}
+
+	if epoch, err = a.MarkComputeRunning(ctx, b.ID, epoch); err != nil {
+		t.Fatalf("MarkComputeRunning: %v", err)
+	}
+
+	if err := a.RecordGoldenEvidence(ctx, b.ID, epoch, "inc-1", ctlDeployment, workspace.GoldenEvidence{
+		Deployment: ctlDeployment, Builder: b.ID, Scope: g.Scope, Disk: "golden-" + b.ID + "@g1",
+		Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+	}); err != nil {
+		t.Fatalf("RecordGoldenEvidence: %v", err)
+	}
+
+	passes(t, ctl, 3)
+
+	return g.ID
 }
 
 // clonesSent is every clone a launch carried, in order.
@@ -116,12 +165,17 @@ func TestAClonesAnswerIsRecordedOnlyWhole(t *testing.T) {
 		wantState workspace.CloneState
 		wantWhy   workspace.CloneRefusal
 	}{
-		"a reason the guest has not":  {nodeapi.CloneOutcome{State: "refused", Reason: "fatal: auth"}, workspace.ClonePending, ""},
-		"cloned at no commit":         {nodeapi.CloneOutcome{State: "cloned"}, workspace.ClonePending, ""},
+		"a reason the guest has not": {nodeapi.CloneOutcome{State: "refused", Reason: "fatal: auth"}, workspace.ClonePending, ""},
+		"cloned at no commit":        {nodeapi.CloneOutcome{State: "cloned"}, workspace.CloneCloned, ""},
+		"cloned at no git commit":    {nodeapi.CloneOutcome{State: "cloned", Commit: "HEAD"}, workspace.ClonePending, ""},
+		"the host's word and the guest's": {nodeapi.CloneOutcome{GoldenPredates: true, State: "cloned",
+			Commit: strings.Repeat("ab", 20)}, workspace.ClonePending, ""},
+		"both of the host's words": {nodeapi.CloneOutcome{GoldenPredates: true, NotAsked: true},
+			workspace.ClonePending, ""},
 		"still pending":               {nodeapi.CloneOutcome{State: "pending"}, workspace.ClonePending, ""},
 		"cloned":                      {nodeapi.CloneOutcome{State: "cloned", Commit: strings.Repeat("ab", 20)}, workspace.CloneCloned, ""},
 		"a golden older than a clone": {nodeapi.CloneOutcome{GoldenPredates: true}, workspace.CloneRefused, workspace.CloneGoldenPredates},
-		"a VMM never asked":           {nodeapi.CloneOutcome{NotAsked: true}, workspace.CloneRefused, workspace.CloneHostPredates},
+		"a VMM never asked":           {nodeapi.CloneOutcome{NotAsked: true}, workspace.CloneRefused, workspace.CloneNotAsked},
 	} {
 		ctl, a, wire, clock := cloneController(t)
 
@@ -168,6 +222,69 @@ func TestACreateOnAHostBelowTheClonesWireSaysItsHostPredatesIt(t *testing.T) {
 
 	if got := wire.count(nodeapi.CommandWorkspaceClone); got != 0 {
 		t.Errorf("a host below the clone's wire was asked %d times what became of a clone", got)
+	}
+}
+
+// A START WITHOUT A REPOSITORY TOKEN ASKS NO CLONE, AND SAYS WHY (#1150): nothing then
+// proves the repository cloned is the one the workspace was created for, by GitHub's id.
+func TestACreateStartedWithoutATokenClonesNothingAndSaysWhy(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, access, clock := cloneControllerWithAccess(t)
+	access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+
+	ws := runningWorkspace(t, ctl, a)
+
+	for _, sent := range wire.clonesSent() {
+		if sent != nil {
+			t.Fatalf("a start with no token carried a clone %+v", sent)
+		}
+	}
+
+	clock.advance(time.Minute)
+	passes(t, ctl, 1)
+
+	if state, why := cloneOf(t, a, ws.ID); state != workspace.CloneRefused || why != workspace.CloneNoToken {
+		t.Errorf("the clone is %q/%q, want refused/no_token", state, why)
+	}
+}
+
+// A START ASKED AGAIN OF AN OLDER HOST NEVER SETTLES A CLONE AN EARLIER ATTEMPT MAY HAVE
+// ASKED FOR: only a compute no host was ever asked to start is said to predate it.
+func TestAStartAskedAgainOfAnOlderHostLeavesItsClonePending(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, clock := cloneController(t)
+
+	wire.mu.Lock()
+	wire.loseLaunch = true
+	wire.mu.Unlock()
+
+	ws, err := ctl.Create(t.Context(), workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "relaunched", By: "test",
+		GoldenID: publishedGoldenFor(t, ctl, a), Ref: "main",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	passes(t, ctl, 2)
+
+	if sent := wire.clonesSent(); len(sent) == 0 || sent[0] == nil {
+		t.Fatalf("the first start carried no clone: %v", sent)
+	}
+
+	// THE HOST'S PROCESS IS NOW OLDER, and the start whose answer was lost is asked again.
+	wire.mu.Lock()
+	wire.loseLaunch = false
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceClone - 1}
+	wire.mu.Unlock()
+
+	clock.advance(time.Minute)
+	passes(t, ctl, 3)
+
+	if state, why := cloneOf(t, a, ws.ID); state != workspace.ClonePending {
+		t.Errorf("a clone an earlier attempt asked for was recorded %q/%q, want it left pending", state, why)
 	}
 }
 

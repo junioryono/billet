@@ -41,9 +41,21 @@ type Options struct {
 	URL func(repository string) string
 	// Bound is how long the clone may run; zero is DefaultBound.
 	Bound time.Duration
-	// Env is added to git's environment, which is otherwise built from nothing; only a
-	// test sets it.
-	Env []string
+	// Helper is git's credential helper for the repository's host, as a credential.helper
+	// value; empty is the guest's billet (DefaultHelper). ONLY A TEST SETS IT.
+	Helper string
+}
+
+// DefaultHelper is the guest's credential helper: billet, reading the repository's token
+// where the node keeps it, answering only for its repository's path.
+const DefaultHelper = "!/usr/libexec/billet/billet guest repository-token"
+
+func (o Options) helper() string {
+	if o.Helper == "" {
+		return DefaultHelper
+	}
+
+	return o.Helper
 }
 
 // GitHubURL is the repository's address as the guest clones it: no credential in it.
@@ -106,6 +118,11 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 
 	r := runner{opts: opts, uid: st.Uid, gid: st.Gid}
 
+	// ONE BOUND FOR EVERY GIT THIS RUNS, a read of a checkout cloned before included: the
+	// agent waits on it, and nothing of the owner's starts until it returns.
+	ctx, cancel := context.WithTimeout(ctx, opts.bound())
+	defer cancel()
+
 	switch state, err := checkoutState(root); {
 	case err != nil:
 		return Outcome{State: Refused, Reason: Failed}
@@ -114,42 +131,68 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 		// only an empty one is removed.
 		_ = unix.Unlinkat(root, stagingName, unix.AT_REMOVEDIR)
 
-		commit, err := r.head(ctx, checkout)
-		if err != nil {
-			return Outcome{State: Refused, Reason: Failed}
-		}
-
-		return Outcome{State: Cloned, Commit: commit}
+		return r.cloned(ctx, checkout)
 	case state == holdsStaging:
 		return Outcome{State: Refused, Reason: Interrupted}
 	case state == holdsOther:
 		return Outcome{State: Refused, Reason: NotEmpty}
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, opts.bound())
-	defer cancel()
+	// A REFUSED CLONE LEAVES THE CHECKOUT AS IT FOUND IT: whatever git made in the staging
+	// directory (a whole clone whose ref was then not found, a clone killed at its bound)
+	// is removed, so the next VMM to mount the checkout clones afresh rather than find an
+	// earlier clone that never finished.
+	staging := checkout + "/" + stagingName
 
-	if reason, ok := r.clone(ctx, req, checkout+"/"+stagingName); !ok {
+	if reason, ok := r.clone(ctx, req, staging); !ok {
+		_ = removeTree(root, stagingName)
+
 		return Outcome{State: Refused, Reason: reason}
 	}
 
+	// VERIFIED WHILE IT IS STILL STAGED, so nothing read after the clone is published
+	// decides it: the remote is the URL cloned and nothing more, since a URL carrying a
+	// credential would leave it in the checkout's configuration, readable by everything
+	// the owner runs; and its HEAD is read here.
+	outcome := r.cloned(ctx, staging)
+	if got, err := r.output(ctx, staging, "config", "--get", "remote.origin.url"); err != nil ||
+		got != opts.url(req.Repository) || strings.Contains(got, "@") || outcome.State != Cloned {
+		_ = removeTree(root, stagingName)
+
+		return Outcome{State: Refused, Reason: Failed}
+	}
+
 	if err := moveIntoPlace(root); err != nil {
+		// NOTHING IN THE ROOT WAS REPLACED: a name taken there refused the whole move before
+		// any of it, and one taken since refuses its own rename; what was moved stays, and
+		// .git, moved last, is not among it, so the checkout never reads as cloned.
+		_ = removeTree(root, stagingName)
+
 		return Outcome{State: Refused, Reason: Failed}
 	}
 
-	// THE REMOTE IS THE URL CLONED, AND NOTHING MORE: a URL carrying a credential would
-	// leave it in the checkout's configuration, readable by everything the owner runs.
-	if got, err := r.output(ctx, checkout, "config", "--get", "remote.origin.url"); err != nil ||
-		got != opts.url(req.Repository) || strings.Contains(got, "@") {
+	// WRITTEN BACK BEFORE IT IS SAID: the outcome reaches the ledger, which a crash after
+	// it must not find holding a clone whose files never left the guest's page cache.
+	if err := syncFilesystem(root); err != nil {
 		return Outcome{State: Refused, Reason: Failed}
 	}
 
-	commit, err := r.head(ctx, checkout)
-	if err != nil {
-		return Outcome{State: Refused, Reason: Failed}
+	return outcome
+}
+
+// cloned is the outcome of a checkout that holds a repository: its HEAD's commit, or no
+// commit for a repository with none (GitHub's empty repository), which holds no ref.
+func (r runner) cloned(ctx context.Context, checkout string) Outcome {
+	if commit, err := r.head(ctx, checkout); err == nil {
+		return Outcome{State: Cloned, Commit: commit}
 	}
 
-	return Outcome{State: Cloned, Commit: commit}
+	if refs, err := r.output(ctx, checkout, "for-each-ref", "--count=1", "--format=%(refname)"); err == nil &&
+		refs == "" {
+		return Outcome{State: Cloned}
+	}
+
+	return Outcome{State: Refused, Reason: Failed}
 }
 
 // The states a checkout's root is found in before a clone.
@@ -243,6 +286,11 @@ func emptyRootDir(dir int, name string) (bool, error) {
 // .git last, so a root holding .git holds the whole clone, and removes the staging
 // directory. Every name is read from, and moved between, directories held by their
 // descriptors, so nothing a link names is followed.
+//
+// NOTHING IN THE ROOT IS EVER REPLACED: a name the root already holds (root's own
+// lost+found, or the staging directory's own name tracked by the repository) refuses the
+// move before any of it, and each rename refuses a name taken since (renameNoReplace), so
+// a file written into the root while the clone ran is never lost.
 func moveIntoPlace(root int) error {
 	staging, err := openDir(root, stagingName)
 	if err != nil {
@@ -272,13 +320,71 @@ func moveIntoPlace(root int) error {
 		return errors.New("guestclone: the clone holds no .git")
 	}
 
-	for _, name := range append(gitLast, ".git") {
-		if err := unix.Renameat(staging, name, root, name); err != nil {
+	names = append(gitLast, ".git")
+
+	for _, name := range names {
+		var st unix.Stat_t
+
+		err := unix.Fstatat(root, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil || name == stagingName {
+			return fmt.Errorf("guestclone: the checkout already holds %s, which the clone holds too", bounded(name))
+		}
+
+		if !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("guestclone: read whether the checkout holds %s: %w", bounded(name), err)
+		}
+	}
+
+	for _, name := range names {
+		if err := renameNoReplace(staging, name, root, name); err != nil {
 			return fmt.Errorf("guestclone: move %s into place: %w", bounded(name), err)
 		}
 	}
 
 	return unix.Unlinkat(root, stagingName, unix.AT_REMOVEDIR)
+}
+
+// removeTree removes name under dir and everything beneath it, by descriptor, following
+// no link: a link is removed as itself, and a directory is opened only as what it is.
+func removeTree(dir int, name string) error {
+	fd, err := openDir(dir, name)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	names, err := dirNames(fd)
+	if err != nil {
+		_ = unix.Close(fd)
+
+		return err
+	}
+
+	var errs []error
+
+	for _, n := range names {
+		var st unix.Stat_t
+		if err := unix.Fstatat(fd, n, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			errs = append(errs, err)
+
+			continue
+		}
+
+		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			errs = append(errs, removeTree(fd, n))
+
+			continue
+		}
+
+		errs = append(errs, unix.Unlinkat(fd, n, 0))
+	}
+
+	errs = append(errs, unix.Close(fd), unix.Unlinkat(dir, name, unix.AT_REMOVEDIR))
+
+	return errors.Join(errs...)
 }
 
 // openDir opens name under dir as a directory, following no link.
@@ -315,21 +421,27 @@ type runner struct {
 // command is git with args, as the checkout's owner, in an environment built from
 // nothing, in a process group of its own that ctx's end kills whole.
 func (r runner) command(ctx context.Context, home string, args ...string) *exec.Cmd {
-	// NO GLOBAL CONFIGURATION AND NO HOOK: the system's configuration is kept, since it
-	// names the credential helper, and the owner's own, from a home the golden carried,
-	// is not read. Only https reaches a remote.
+	// NO CONFIGURATION BUT THIS, NO HOOK, AND ONE CREDENTIAL HELPER: neither the system's
+	// configuration, which a golden's build may have given a helper of its own that git
+	// would hand the token to store, nor the owner's, from a home the golden carried, is
+	// read. The helper list is emptied and billet's alone named, for the repository's host
+	// and path. Only https reaches a remote.
+	base := r.base()
 	full := append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-		"-c", "protocol.allow=never", "-c", "protocol." + r.scheme() + ".allow=always"}, args...)
+		"-c", "protocol.allow=never", "-c", "protocol." + r.scheme() + ".allow=always",
+		"-c", "credential.helper=", "-c", "credential." + base + ".helper=" + r.opts.helper(),
+		"-c", "credential." + base + ".useHttpPath=true"}, args...)
 
 	cmd := exec.CommandContext(ctx, r.opts.git(), full...)
-	cmd.Env = append([]string{
+	cmd.Env = []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin",
 		"HOME=" + home,
+		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_LFS_SKIP_SMUDGE=1",
 		"LC_ALL=C",
-	}, r.opts.Env...)
+	}
 
 	cred := &syscall.Credential{Uid: r.uid, Gid: r.gid}
 	if os.Geteuid() != 0 {
@@ -361,6 +473,16 @@ func (r runner) scheme() string {
 	}
 
 	return "https"
+}
+
+// base is the repository's host as a credential's URL names it, scheme and host alone:
+// https://github.com for the guest's.
+func (r runner) base() string {
+	url := r.opts.url("o/n")
+	scheme, rest, _ := strings.Cut(url, "://")
+	host, _, _ := strings.Cut(rest, "/")
+
+	return scheme + "://" + host
 }
 
 // home is an empty directory of the owner's for git's HOME, removed by the returned
@@ -430,7 +552,7 @@ func (r runner) head(ctx context.Context, dir string) (string, error) {
 		return "", err
 	}
 
-	if !IsCommit(commit) {
+	if !canonicalCommit.MatchString(commit) {
 		return "", errors.New("guestclone: HEAD is not a commit's name")
 	}
 
@@ -444,14 +566,17 @@ func (r runner) clone(ctx context.Context, req Request, staging string) (Reason,
 	parent := staging[:strings.LastIndex(staging, "/")]
 
 	args := []string{"clone", "--origin", "origin"}
+	ref := req.Ref
 
 	switch {
-	case IsCommit(req.Ref):
+	case IsCommit(ref):
+		// A COMMIT IS GIT'S IN LOWER CASE, however it was written.
+		ref = strings.ToLower(ref)
 		args = append(args, "--no-checkout")
 	case req.Ref != "":
 		// --branch TAKES A BRANCH OR A TAG: a branch is checked out as a local branch
 		// tracking origin's, and a tag leaves HEAD detached at it.
-		args = append(args, "--branch="+req.Ref)
+		args = append(args, "--branch="+ref)
 	}
 
 	args = append(args, "--", url, staging)
@@ -460,20 +585,20 @@ func (r runner) clone(ctx context.Context, req Request, staging string) (Reason,
 		return reasonOf(ctx, stderr), false
 	}
 
-	if !IsCommit(req.Ref) {
+	if !IsCommit(ref) {
 		return "", true
 	}
 
 	// A WHOLE COMMIT is checked out detached, fetched first when the clone did not bring
 	// it (a commit no branch or tag reaches).
-	if _, err := r.run(ctx, staging, "cat-file", "-e", req.Ref+"^{commit}"); err != nil {
-		if stderr, err := r.run(ctx, staging, "fetch", "--quiet", "origin", req.Ref); err != nil {
+	if _, err := r.run(ctx, staging, "cat-file", "-e", ref+"^{commit}"); err != nil {
+		if stderr, err := r.run(ctx, staging, "fetch", "--quiet", "origin", ref); err != nil {
 			return reasonOf(ctx, stderr), false
 		}
 	}
 
 	if stderr, err := r.run(ctx, staging, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach",
-		req.Ref); err != nil {
+		ref); err != nil {
 		return reasonOf(ctx, stderr), false
 	}
 
