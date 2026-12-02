@@ -29,6 +29,8 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 	}
 	runners, err := l.alloc.PoolRunners(ctx, l.tier)
 	if err != nil {
+		l.order.keeps(l.tier, keptUnknown)
+
 		return fmt.Errorf("server: read runner pool for %s reconciliation: %w", l.tier, err)
 	}
 
@@ -40,12 +42,18 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 	}
 	l.recheckReinstated(ctx, runners)
 
+	// A RECONCILIATION THAT CANNOT READ ITS RUNNERS LEAVES THIS TIER'S DEBT UNKNOWN, which
+	// no other tier's urgent assignment goes past, rather than what it last said.
 	runners, err = l.alloc.PoolRunners(ctx, l.tier)
 	if err != nil {
+		l.order.keeps(l.tier, keptUnknown)
+
 		return fmt.Errorf("server: refresh runner pool for %s reconciliation: %w", l.tier, err)
 	}
 	active, releases, err := l.alloc.ActiveRunnersAt(ctx, l.tier)
 	if err != nil {
+		l.order.keeps(l.tier, keptUnknown)
+
 		return fmt.Errorf("server: count active runner leases for %s reconciliation: %w", l.tier, err)
 	}
 
@@ -61,11 +69,11 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 	checked := l.clock()
 	cover := keptCover{desired: desired}
 
-	if coverActive, claimed, err := l.alloc.KeptCover(ctx, l.tier); err != nil {
+	if read, err := l.alloc.KeptCover(ctx, l.tier); err != nil {
 		l.log.Warn("could not count what covers this tier's kept assignments; none buys out of turn "+
 			"until it is counted", "tier", l.tier, "error", err)
 	} else {
-		cover.known, cover.active, cover.claimed = true, coverActive, claimed
+		cover.known, cover.active, cover.claimed, cover.busy = true, read.Active, read.Claimed, read.Busy
 	}
 
 	launched := false
@@ -149,6 +157,15 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 
 			l.log.Warn("could not count this tier's runners after launching; what it still wants "+
 				"is reported unknown until the next reconciliation", "tier", l.tier, "error", err)
+		}
+
+		// AND WHAT COVERS THE KEPT ASSIGNMENTS, read again, or a launch that failed and
+		// handed its lease back would be published as covering one (Codex review,
+		// 2026-12-02).
+		if read, err := l.alloc.KeptCover(ctx, l.tier); err == nil {
+			cover.active, cover.claimed, cover.busy = read.Active, read.Claimed, read.Busy
+		} else {
+			cover.known = false
 		}
 	}
 

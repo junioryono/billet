@@ -12,7 +12,15 @@ import (
 	"github.com/junioryono/billet/internal/state/ledgerdb"
 )
 
-// KeptAssignment is a job GitHub.com assigned to a tier's scale set that billet has
+// KeptSet is the scale set kept assignments are keyed by: its target's GitHub path and
+// its GitHub id there (migration 102). An assignment is the scale set's, and a tier can
+// come to answer to another one.
+type KeptSet struct {
+	Target     string
+	ScaleSetID int64
+}
+
+// KeptAssignment is a job GitHub.com assigned to a scale set that billet has
 // acknowledged and no runner has started yet (migration 102, #950). billet owes it a
 // runner: GitHub hands a direct assignment over with no acquisition and no way to give
 // it back, cancels it after five minutes if no runner took it, and assigns it again
@@ -39,12 +47,12 @@ const (
 	keptRecordWidth = keptJobIDWidth + 2*keptNumberWidth + keptStampWidth
 )
 
-// KeepAssignments records a tier's kept assignments in one statement. One already
+// KeepAssignments records a scale set's kept assignments in one statement. One already
 // recorded keeps its first receipt time, so a redelivered message does not restart
 // its five minutes.
-func (a *Allocator) KeepAssignments(ctx context.Context, tier string, kept []KeptAssignment) error {
-	if strings.TrimSpace(tier) == "" {
-		return errors.New("alloc: a kept assignment needs a tier")
+func (a *Allocator) KeepAssignments(ctx context.Context, set KeptSet, kept []KeptAssignment) error {
+	if set.ScaleSetID < 0 {
+		return fmt.Errorf("alloc: a kept assignment's scale set has id %d", set.ScaleSetID)
 	}
 
 	if len(kept) == 0 {
@@ -58,9 +66,9 @@ func (a *Allocator) KeepAssignments(ctx context.Context, tier string, kept []Kep
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
 		if err := state.WriteQueries(tx).KeepAssignments(ctx, ledgerdb.KeepAssignmentsParams{
-			Tier: tier, Packed: packed, RowCount: int64(len(kept)),
+			Target: set.Target, ScaleSetID: set.ScaleSetID, Packed: packed, RowCount: int64(len(kept)),
 		}); err != nil {
-			return fmt.Errorf("alloc: keep %d assignment(s) of %s: %w", len(kept), tier, err)
+			return fmt.Errorf("alloc: keep %d assignment(s) of scale set %d: %w", len(kept), set.ScaleSetID, err)
 		}
 
 		return nil
@@ -74,11 +82,11 @@ type KeptEnd struct {
 	RunID int64
 }
 
-// EndKeptAssignments ends the tier's kept assignments these name, on GitHub's word that
-// a runner started each or that each is over, and returns how many it ended: never one
-// of another run than an end that names one. A job id with no kept assignment is no
+// EndKeptAssignments ends the scale set's kept assignments these name, on GitHub's word
+// that a runner started each or that each is over, and returns how many it ended: never
+// one of another run than an end that names one. A job id with no kept assignment is no
 // error: most starts name a job billet launched for at once.
-func (a *Allocator) EndKeptAssignments(ctx context.Context, tier string, ends []KeptEnd) (int64, error) {
+func (a *Allocator) EndKeptAssignments(ctx context.Context, set KeptSet, ends []KeptEnd) (int64, error) {
 	if len(ends) == 0 {
 		return 0, nil
 	}
@@ -105,10 +113,10 @@ func (a *Allocator) EndKeptAssignments(ctx context.Context, tier string, ends []
 		var err error
 
 		ended, err = state.WriteQueries(tx).EndKeptAssignments(ctx, ledgerdb.EndKeptAssignmentsParams{
-			Tier: tier, Packed: b.String(), RowCount: int64(len(ends)),
+			Target: set.Target, ScaleSetID: set.ScaleSetID, Packed: b.String(), RowCount: int64(len(ends)),
 		})
 		if err != nil {
-			return fmt.Errorf("alloc: end kept assignment(s) of %s: %w", tier, err)
+			return fmt.Errorf("alloc: end kept assignment(s) of scale set %d: %w", set.ScaleSetID, err)
 		}
 
 		return nil
@@ -118,36 +126,49 @@ func (a *Allocator) EndKeptAssignments(ctx context.Context, tier string, ends []
 }
 
 // KeptCover is what a tier's runners cover of its kept assignments, read in one
-// statement: every runner GitHub can route a job to, and how many of those are busy
-// with a job or being retired, the rest being free to take the oldest assignment.
-func (a *Allocator) KeptCover(ctx context.Context, tier string) (active, claimed int, err error) {
+// statement.
+type KeptCover struct {
+	// Active is every runner GitHub can route a job to.
+	Active int
+	// Claimed is how many of those are busy with a job or being retired, the rest
+	// being free to take the oldest assignment.
+	Claimed int
+	// Busy is how many of those are running a job, which GitHub's count of what the
+	// tier is assigned includes.
+	Busy int
+}
+
+// KeptCover reads what a tier's runners cover of its kept assignments.
+func (a *Allocator) KeptCover(ctx context.Context, tier string) (KeptCover, error) {
 	var row ledgerdb.CountKeptCoverRow
 
-	err = a.db.View(ctx, func(tx querier) error {
+	err := a.db.View(ctx, func(tx querier) error {
 		var err error
 		row, err = state.ReadQueries(tx).CountKeptCover(ctx, tier)
 
 		return err
 	})
 	if err != nil {
-		return 0, 0, fmt.Errorf("alloc: count what covers the kept assignments of %s: %w", tier, err)
+		return KeptCover{}, fmt.Errorf("alloc: count what covers the kept assignments of %s: %w", tier, err)
 	}
 
-	return int(row.Active), int(row.Claimed), nil
+	return KeptCover{Active: int(row.Active), Claimed: int(row.Claimed), Busy: int(row.Busy)}, nil
 }
 
-// KeptAssignments is a tier's kept assignments, the first received first.
-func (a *Allocator) KeptAssignments(ctx context.Context, tier string) ([]KeptAssignment, error) {
+// KeptAssignments is a scale set's kept assignments, the first received first.
+func (a *Allocator) KeptAssignments(ctx context.Context, set KeptSet) ([]KeptAssignment, error) {
 	var rows []ledgerdb.ListKeptAssignmentsRow
 
 	err := a.db.View(ctx, func(tx querier) error {
 		var err error
-		rows, err = state.ReadQueries(tx).ListKeptAssignments(ctx, tier)
+		rows, err = state.ReadQueries(tx).ListKeptAssignments(ctx, ledgerdb.ListKeptAssignmentsParams{
+			Target: set.Target, ScaleSetID: set.ScaleSetID,
+		})
 
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("alloc: list the kept assignments of %s: %w", tier, err)
+		return nil, fmt.Errorf("alloc: list the kept assignments of scale set %d: %w", set.ScaleSetID, err)
 	}
 
 	out := make([]KeptAssignment, 0, len(rows))
@@ -155,8 +176,8 @@ func (a *Allocator) KeptAssignments(ctx context.Context, tier string) ([]KeptAss
 	for _, row := range rows {
 		at, err := time.Parse(timestampFormat, row.ReceivedAt)
 		if err != nil {
-			return nil, fmt.Errorf("alloc: kept assignment %s of %s has an unreadable receipt time %q: %w",
-				row.JobID, tier, row.ReceivedAt, err)
+			return nil, fmt.Errorf("alloc: kept assignment %s of scale set %d has an unreadable receipt time %q: %w",
+				row.JobID, set.ScaleSetID, row.ReceivedAt, err)
 		}
 
 		out = append(out, KeptAssignment{JobID: row.JobID, RunID: row.RunID, RequestID: row.RequestID,

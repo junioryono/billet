@@ -15,56 +15,67 @@ SELECT CAST((SELECT COUNT(*) FROM leases l
                 AND l.deregistered = 0) AS BIGINT) AS active,
        CAST((SELECT COUNT(*) FROM leases l JOIN pool_runners p ON p.lease_id = l.id
               WHERE l.tier = $1 AND l.phase NOT IN ('capacity','done','failed')
-                AND l.deregistered = 0 AND p.status <> 'idle') AS BIGINT) AS claimed
+                AND l.deregistered = 0 AND p.status <> 'idle') AS BIGINT) AS claimed,
+       CAST((SELECT COUNT(*) FROM leases l JOIN pool_runners p ON p.lease_id = l.id
+              WHERE l.tier = $1 AND l.phase NOT IN ('capacity','done','failed')
+                AND l.deregistered = 0 AND p.status = 'busy') AS BIGINT) AS busy
 `
 
 type CountKeptCoverRow struct {
 	Active  int64
 	Claimed int64
+	Busy    int64
 }
 
 // What a tier's runners cover of its kept assignments, IN ONE STATEMENT: every runner
-// GitHub can route a job to (CountActiveRunnersAt's predicate), and how many of those a
+// GitHub can route a job to (CountActiveRunnersAt's predicate), how many of those a
 // pool record says are no longer free to take one (busy with a job, or being
-// retired). A busy record whose lease has ended counts in neither: counted in the
+// retired), and how many are running a job, which GitHub's count of what the tier is
+// assigned includes. A busy record whose lease has ended counts in neither: counted in the
 // second alone, it made a free runner look claimed and a kept assignment look
 // uncovered (Codex review, 2026-12-02).
 func (q *Queries) CountKeptCover(ctx context.Context, tier string) (CountKeptCoverRow, error) {
 	row := q.db.QueryRowContext(ctx, countKeptCover, tier)
 	var i CountKeptCoverRow
-	err := row.Scan(&i.Active, &i.Claimed)
+	err := row.Scan(&i.Active, &i.Claimed, &i.Busy)
 	return i, err
 }
 
 const endKeptAssignments = `-- name: EndKeptAssignments :execrows
 WITH RECURSIVE slot (n, id, run, rest) AS (
-    SELECT 0, rtrim(substr(CAST($2 AS TEXT), 1, 64)),
-           CAST(substr(CAST($2 AS TEXT), 65, 19) AS BIGINT),
-           substr(CAST($2 AS TEXT), 84)
-     WHERE 0 < CAST($3 AS BIGINT)
+    SELECT 0, rtrim(substr(CAST($3 AS TEXT), 1, 64)),
+           CAST(substr(CAST($3 AS TEXT), 65, 19) AS BIGINT),
+           substr(CAST($3 AS TEXT), 84)
+     WHERE 0 < CAST($4 AS BIGINT)
     UNION ALL
     SELECT n + 1, rtrim(substr(rest, 1, 64)), CAST(substr(rest, 65, 19) AS BIGINT), substr(rest, 84)
-      FROM slot WHERE n + 1 < CAST($3 AS BIGINT)
+      FROM slot WHERE n + 1 < CAST($4 AS BIGINT)
 )
 DELETE FROM kept_assignments
- WHERE tier = CAST($1 AS TEXT)
+ WHERE target = CAST($1 AS TEXT) AND scale_set_id = CAST($2 AS BIGINT)
    AND EXISTS (SELECT 1 FROM slot
                 WHERE slot.id = kept_assignments.job_id
                   AND (slot.run = 0 OR kept_assignments.run_id = 0 OR slot.run = kept_assignments.run_id))
 `
 
 type EndKeptAssignmentsParams struct {
-	Tier     string
-	Packed   string
-	RowCount int64
+	Target     string
+	ScaleSetID int64
+	Packed     string
+	RowCount   int64
 }
 
-// End the tier's kept assignments the packed list names, each a job id space-padded to
+// End the scale set's kept assignments the packed list names, each a job id space-padded to
 // 64 characters and the run the event named as 19 zero-padded digits, zero for none:
 // GitHub said a runner started each, or that each is over. NEVER ACROSS RUNS: a row
 // and an event that both name a run end together only when it is the same one.
 func (q *Queries) EndKeptAssignments(ctx context.Context, arg EndKeptAssignmentsParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, endKeptAssignments, arg.Tier, arg.Packed, arg.RowCount)
+	result, err := q.db.ExecContext(ctx, endKeptAssignments,
+		arg.Target,
+		arg.ScaleSetID,
+		arg.Packed,
+		arg.RowCount,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -72,12 +83,17 @@ func (q *Queries) EndKeptAssignments(ctx context.Context, arg EndKeptAssignments
 }
 
 const forgetKeptAssignments = `-- name: ForgetKeptAssignments :execrows
-DELETE FROM kept_assignments WHERE tier = $1
+DELETE FROM kept_assignments WHERE target = $1 AND scale_set_id = $2
 `
 
-// Every kept assignment of a tier whose scale set GitHub acknowledged deleting.
-func (q *Queries) ForgetKeptAssignments(ctx context.Context, tier string) (int64, error) {
-	result, err := q.db.ExecContext(ctx, forgetKeptAssignments, tier)
+type ForgetKeptAssignmentsParams struct {
+	Target     string
+	ScaleSetID int64
+}
+
+// Every kept assignment of a scale set GitHub acknowledged deleting.
+func (q *Queries) ForgetKeptAssignments(ctx context.Context, arg ForgetKeptAssignmentsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, forgetKeptAssignments, arg.Target, arg.ScaleSetID)
 	if err != nil {
 		return 0, err
 	}
@@ -87,35 +103,37 @@ func (q *Queries) ForgetKeptAssignments(ctx context.Context, tier string) (int64
 const keepAssignments = `-- name: KeepAssignments :exec
 
 WITH RECURSIVE slot (n, rec, rest) AS (
-    SELECT 0, substr(CAST($2 AS TEXT), 1, 132),
-           substr(CAST($2 AS TEXT), 133)
-     WHERE 0 < CAST($3 AS BIGINT)
+    SELECT 0, substr(CAST($3 AS TEXT), 1, 132),
+           substr(CAST($3 AS TEXT), 133)
+     WHERE 0 < CAST($4 AS BIGINT)
     UNION ALL
     SELECT n + 1, substr(rest, 1, 132), substr(rest, 133)
-      FROM slot WHERE n + 1 < CAST($3 AS BIGINT)
+      FROM slot WHERE n + 1 < CAST($4 AS BIGINT)
 )
-INSERT INTO kept_assignments (tier, job_id, run_id, request_id, received_at)
-SELECT CAST($1 AS TEXT),
+INSERT INTO kept_assignments (target, scale_set_id, job_id, run_id, request_id, received_at)
+SELECT CAST($1 AS TEXT), CAST($2 AS BIGINT),
        rtrim(substr(rec, 1, 64)),
        CAST(substr(rec, 65, 19) AS BIGINT),
        0 - CAST(substr(rec, 84, 19) AS BIGINT),
        substr(rec, 103, 30)
   FROM slot WHERE true
-ON CONFLICT (tier, job_id) DO NOTHING
+ON CONFLICT (target, scale_set_id, job_id) DO NOTHING
 `
 
 type KeepAssignmentsParams struct {
-	Tier     string
-	Packed   string
-	RowCount int64
+	Target     string
+	ScaleSetID int64
+	Packed     string
+	RowCount   int64
 }
 
 // Kept assignments (migration 102, #950).
 //
-// A job GitHub.com assigned to a tier's scale set, acknowledged by billet and not yet
-// started by any runner. A row is written before the message carrying the assignment
-// is acknowledged, and ended only on GitHub's word: a JobStarted or JobCompleted that
-// names its job id, or the scale set's deletion GitHub acknowledged.
+// A job GitHub.com assigned to a scale set, acknowledged by billet and not yet started
+// by any runner, keyed by the scale set's GitHub id within its target. A row is written
+// before the message carrying the assignment is acknowledged, and ended only on
+// GitHub's word: a JobStarted or JobCompleted that names its job id, or the scale set's
+// deletion GitHub acknowledged.
 //
 // ONE STATEMENT FOR A MESSAGE'S ROWS, for RecordJobDestinations' reason: a write
 // transaction holds the writer slot (SQLite) or the deployment's write lock
@@ -129,16 +147,26 @@ type KeepAssignmentsParams struct {
 // Record each assignment in the packed list, keeping the first receipt of any already
 // recorded: a redelivered message must not restart an assignment's five minutes.
 func (q *Queries) KeepAssignments(ctx context.Context, arg KeepAssignmentsParams) error {
-	_, err := q.db.ExecContext(ctx, keepAssignments, arg.Tier, arg.Packed, arg.RowCount)
+	_, err := q.db.ExecContext(ctx, keepAssignments,
+		arg.Target,
+		arg.ScaleSetID,
+		arg.Packed,
+		arg.RowCount,
+	)
 	return err
 }
 
 const listKeptAssignments = `-- name: ListKeptAssignments :many
 SELECT job_id, run_id, request_id, received_at
   FROM kept_assignments
- WHERE tier = $1
+ WHERE target = $1 AND scale_set_id = $2
  ORDER BY received_at, job_id
 `
+
+type ListKeptAssignmentsParams struct {
+	Target     string
+	ScaleSetID int64
+}
 
 type ListKeptAssignmentsRow struct {
 	JobID      string
@@ -147,9 +175,9 @@ type ListKeptAssignmentsRow struct {
 	ReceivedAt string
 }
 
-// One tier's kept assignments, the first received first.
-func (q *Queries) ListKeptAssignments(ctx context.Context, tier string) ([]ListKeptAssignmentsRow, error) {
-	rows, err := q.db.QueryContext(ctx, listKeptAssignments, tier)
+// One scale set's kept assignments, the first received first.
+func (q *Queries) ListKeptAssignments(ctx context.Context, arg ListKeptAssignmentsParams) ([]ListKeptAssignmentsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listKeptAssignments, arg.Target, arg.ScaleSetID)
 	if err != nil {
 		return nil, err
 	}

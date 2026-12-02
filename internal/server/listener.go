@@ -406,6 +406,9 @@ type Listener struct {
 	// and now its clock; nil is the wall clock. See retireOfflineMembers.
 	offline offlineWatch
 	now     func() time.Time
+	// scaleSetID is GitHub's id for this tier's scale set (WithScaleSetID), which kept
+	// assignments are keyed by beside githubTarget.
+	scaleSetID int64
 	// kept is the tier's kept assignments (#950), the poll goroutine's alone; see
 	// keptBook.
 	kept keptBook

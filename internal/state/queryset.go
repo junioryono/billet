@@ -126,7 +126,7 @@ type ReadOps interface {
 	ListJobHistory(ctx context.Context, maxRows int64) ([]ledgerdb.ListJobHistoryRow, error)
 	ListJoinTokenHashes(ctx context.Context) ([]string, error)
 	ListJoinTokens(ctx context.Context) ([]ledgerdb.ListJoinTokensRow, error)
-	ListKeptAssignments(ctx context.Context, tier string) ([]ledgerdb.ListKeptAssignmentsRow, error)
+	ListKeptAssignments(ctx context.Context, arg ledgerdb.ListKeptAssignmentsParams) ([]ledgerdb.ListKeptAssignmentsRow, error)
 	CountKeptCover(ctx context.Context, tier string) (ledgerdb.CountKeptCoverRow, error)
 	ListLeaseIDsOnNode(ctx context.Context, arg ledgerdb.ListLeaseIDsOnNodeParams) ([]string, error)
 	ListLiveNodeNames(ctx context.Context) ([]string, error)
@@ -513,7 +513,7 @@ type WriteOps interface {
 	RecordJobDestinations(ctx context.Context, arg ledgerdb.RecordJobDestinationsParams) error
 	KeepAssignments(ctx context.Context, arg ledgerdb.KeepAssignmentsParams) error
 	EndKeptAssignments(ctx context.Context, arg ledgerdb.EndKeptAssignmentsParams) (int64, error)
-	ForgetKeptAssignments(ctx context.Context, tier string) (int64, error)
+	ForgetKeptAssignments(ctx context.Context, arg ledgerdb.ForgetKeptAssignmentsParams) (int64, error)
 	RecordJobDestinationOpenings(ctx context.Context, arg ledgerdb.RecordJobDestinationOpeningsParams) error
 	RecordJobGuestReport(ctx context.Context, arg ledgerdb.RecordJobGuestReportParams) (int64, error)
 	RecordJobTestResults(ctx context.Context, arg ledgerdb.RecordJobTestResultsParams) (int64, error)

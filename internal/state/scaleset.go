@@ -108,21 +108,23 @@ func (db *DB) ForgetScaleSet(ctx context.Context, target, group, label string) e
 	})
 }
 
-// ForgetKeptAssignments ends every kept assignment of a tier whose scale set GitHub
-// acknowledged deleting (migration 102, #950), and returns how many it ended. GitHub
-// sends no cancellation for an assignment of a scale set that is gone: at its pickup
-// deadline it assigns the job again wherever a scale set has its label (measured,
-// assignment-protocol.md U9), so nothing else would ever end the row. Keyed by the
-// tier's label, which names its kept assignments, never its scale set's name.
-func (db *DB) ForgetKeptAssignments(ctx context.Context, tier string) (int64, error) {
+// ForgetKeptAssignments ends every kept assignment of a scale set GitHub acknowledged
+// deleting, by its target's GitHub path and its id (migration 102, #950), and returns
+// how many it ended. GitHub sends no cancellation for an assignment of a scale set
+// that is gone: at its pickup deadline it assigns the job again wherever a scale set
+// has its label (measured, assignment-protocol.md U9), so nothing else would ever end
+// the row.
+func (db *DB) ForgetKeptAssignments(ctx context.Context, target string, scaleSetID int64) (int64, error) {
 	var ended int64
 
 	err := db.Tx(ctx, func(tx *sql.Tx) error {
 		var err error
 
-		ended, err = WriteQueries(tx).ForgetKeptAssignments(ctx, tier)
+		ended, err = WriteQueries(tx).ForgetKeptAssignments(ctx, ledgerdb.ForgetKeptAssignmentsParams{
+			Target: target, ScaleSetID: scaleSetID,
+		})
 		if err != nil {
-			return fmt.Errorf("state: forget the kept assignments of %s: %w", tier, err)
+			return fmt.Errorf("state: forget the kept assignments of scale set %d: %w", scaleSetID, err)
 		}
 
 		return nil

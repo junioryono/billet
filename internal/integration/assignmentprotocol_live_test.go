@@ -812,11 +812,13 @@ func (p *protocolProbe) measureU9() {
 			result := p.startRunnerNow(image)
 			runnerStarted <- fmt.Sprintf("%s %s", time.Since(assignedAt).Round(time.Second), result)
 		})
-		joinRunner = func() {
+		// ONCE: a second call after the first stopped the timer would wait for a
+		// callback that never ran.
+		joinRunner = sync.OnceFunc(func() {
 			if !timer.Stop() {
 				<-done
 			}
-		}
+		})
 	}
 
 	// JOINED ON EVERY WAY OUT, a failed poll's fatal included, and on the way out of the

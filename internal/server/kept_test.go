@@ -134,9 +134,14 @@ func stageKept(t *testing.T, smallVCPU int, wall bool) *keptStage {
 	return st
 }
 
-// listener builds a tier's listener as the control plane does.
+// keptSets are the stage's tiers' scale sets' ids, which their kept assignments are
+// keyed by.
+var keptSets = map[string]int{keptSmall: 101, keptLarge: 102}
+
+// listener builds a tier's listener as the control plane does, on its tier's scale set.
 func (st *keptStage) listener(tier string) *Listener {
-	return NewListener(st.a, tier, &fakeSession{}, st.server.listenerOpts(nil)...)
+	return NewListener(st.a, tier, &fakeSession{},
+		append(st.server.listenerOpts(nil), WithScaleSetID(keptSets[tier]))...)
 }
 
 // finish ends a small runner and hands its lease back, as a job's completion does.
@@ -173,7 +178,7 @@ func (st *keptStage) openLeases(t *testing.T) int {
 func (st *keptStage) keptJobs(t *testing.T) []string {
 	t.Helper()
 
-	kept, err := st.a.KeptAssignments(t.Context(), keptSmall)
+	kept, err := st.a.KeptAssignments(t.Context(), st.small.keptSet())
 	if err != nil {
 		t.Fatalf("KeptAssignments: %v", err)
 	}
@@ -195,7 +200,7 @@ func TestAKeptAssignmentBuysAheadOfTheOrderOnceUrgent(t *testing.T) {
 
 	st := stageKept(t, 4, false)
 
-	kept, err := st.a.KeptAssignments(t.Context(), keptSmall)
+	kept, err := st.a.KeptAssignments(t.Context(), st.small.keptSet())
 	if err != nil || len(kept) != 1 || kept[0].JobID != "J-kept" || !kept[0].ReceivedAt.Equal(st.start) {
 		t.Fatalf("the ledger keeps %+v, %v; want J-kept received at %s", kept, err, st.start)
 	}
@@ -266,7 +271,7 @@ func TestAStaleKeptAssignmentBuysNothingPastGitHubsCount(t *testing.T) {
 
 	st := stageKept(t, 4, false)
 
-	if err := st.a.KeepAssignments(t.Context(), keptSmall, []alloc.KeptAssignment{
+	if err := st.a.KeepAssignments(t.Context(), st.small.keptSet(), []alloc.KeptAssignment{
 		{JobID: "J-stale", RunID: 3, RequestID: -99, ReceivedAt: st.start.Add(-time.Hour)},
 	}); err != nil {
 		t.Fatalf("keep the stale row: %v", err)
@@ -375,7 +380,7 @@ func TestAKeptAssignmentEndsOnGitHubsWordAndItsReassignmentIsKeptAfresh(t *testi
 		t.Fatalf("handle the cancellation and reassignment: %v", err)
 	}
 
-	kept, err := st.a.KeptAssignments(t.Context(), keptSmall)
+	kept, err := st.a.KeptAssignments(t.Context(), st.small.keptSet())
 	if err != nil || len(kept) != 1 || kept[0].JobID != "J-again" || !kept[0].ReceivedAt.Equal(deadline) {
 		t.Fatalf("after the cancellation the ledger keeps %+v, %v; want only J-again, received at %s", kept,
 			err, deadline)

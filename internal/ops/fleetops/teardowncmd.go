@@ -134,7 +134,7 @@ func Teardown(ctx context.Context, env cli.Env, args []string) error {
 			continue
 		}
 
-		if err := teardownOnTarget(ctx, env, cfg, target, mine, undeclared, *force, *yes); err != nil {
+		if err := teardownOnTarget(ctx, env, cfg, target, mine, *force, *yes); err != nil {
 			return err
 		}
 	}
@@ -144,11 +144,10 @@ func Teardown(ctx context.Context, env cli.Env, args []string) error {
 	return nil
 }
 
-// teardownOnTarget removes the wanted scale sets from one target. undeclared says the
-// wanted tiers are names the config does not declare, made up for the teardown.
+// teardownOnTarget removes the wanted scale sets from one target.
 func teardownOnTarget(
 	ctx context.Context, env cli.Env, cfg *config.Config, target config.GitHubTarget,
-	wanted []config.Tier, undeclared, force, yes bool,
+	wanted []config.Tier, force, yes bool,
 ) error {
 	client, err := app.NewScaleSetClientFor(ctx, cfg, target)
 	if err != nil {
@@ -163,6 +162,8 @@ func teardownOnTarget(
 	fmt.Fprintf(env.Stdout, "This deletes the following from %s (target %s):\n\n", app.DescribeGitHubTarget(target), target.Name)
 
 	present := make([]config.Tier, 0, len(wanted))
+	// ids are GitHub's ids for the sets present, which their kept assignments are keyed by.
+	ids := make([]int, 0, len(wanted))
 
 	for i := range wanted {
 		t := &wanted[i]
@@ -184,6 +185,7 @@ func teardownOnTarget(
 		}
 
 		present = append(present, *t)
+		ids = append(ids, set.ID)
 
 		fmt.Fprintf(env.Stdout, "  %-32s id %d, group %s, labels %v\n", t.ScaleSetName(), set.ID, set.Group, labels)
 	}
@@ -226,32 +228,29 @@ func teardownOnTarget(
 				"the control plane will keep reporting it until this is cleared\n", t.ScaleSetName(), err)
 		}
 
-		// ONLY A DECLARED TIER'S OWN SET, and only on GitHub's acknowledged deletion: a
-		// set left under another name or group, which an undeclared name reaches, may
-		// share its name with a live tier's label, and a set absent from its tier's group
-		// may still stand in the group it had (Codex review, 2026-12-02).
-		if !undeclared {
-			forgetKeptFor(ctx, env, cfg, *t)
-		}
+		// THE ASSIGNMENTS KEPT FOR THE SET GITHUB DELETED, by the id it was described
+		// under, and only on GitHub's acknowledged deletion: kept assignments are keyed by
+		// their scale set's id, so no name, runner group or tier can stand for another
+		// set's (Codex review, 2026-12-02).
+		forgetKeptFor(ctx, env, cfg, path, ids[i], t.ScaleSetName())
 	}
 
 	return nil
 }
 
-// forgetKeptFor forgets the kept assignments of a declared tier whose scale set GitHub
-// acknowledged deleting (#950). A row left by a forget that failed buys nothing past
-// GitHub's count of what the tier is assigned, which is none once its set is gone.
-func forgetKeptFor(ctx context.Context, env cli.Env, cfg *config.Config, t config.Tier) {
-	ended, err := forgetKeptAssignments(ctx, cfg, t.Label)
+// forgetKeptFor forgets the kept assignments of a scale set GitHub acknowledged
+// deleting (#950). A row left by a forget that failed is never read again, since a set
+// made again has another id.
+func forgetKeptFor(ctx context.Context, env cli.Env, cfg *config.Config, path string, id int, name string) {
+	ended, err := forgetKeptAssignments(ctx, cfg, path, id)
 
 	switch {
 	case err != nil:
 		fmt.Fprintf(env.Stdout, "%s: deleted, but billet could not forget the assignments it kept for it "+
-			"(%v); they buy nothing, since GitHub assigns the tier nothing while its set is gone\n",
-			t.ScaleSetName(), err)
+			"(%v); nothing reads them again, since a scale set made again has another id\n", name, err)
 	case ended > 0:
 		fmt.Fprintf(env.Stdout, "%s: forgot %d assignment(s) it kept, which GitHub assigns again elsewhere at "+
-			"their deadline\n", t.ScaleSetName(), ended)
+			"their deadline\n", name, ended)
 	}
 }
 

@@ -43,12 +43,20 @@ type keptBook struct {
 // keptCover is what a tier's runners and GitHub's count say of its kept assignments,
 // read once a reconciliation: active is every runner GitHub can route a job to,
 // claimed those of them busy with a job or being retired, so the rest take the oldest
-// assignments waiting, and desired is GitHub's count of what the tier is assigned,
-// running included. known says the runners could be read; a cover that could not be
-// read makes nothing urgent and tells the order this tier's debt is unknown.
+// assignments waiting, busy those running a job, and desired is GitHub's count of what
+// the tier is assigned, running included. known says the runners could be read; a
+// cover that could not be read makes nothing urgent and tells the order this tier's
+// debt is unknown.
 type keptCover struct {
-	known                    bool
-	active, claimed, desired int
+	known                          bool
+	active, claimed, busy, desired int
+}
+
+// keptSet is the scale set this listener's kept assignments are keyed by: its target's
+// GitHub path and its scale set's id (WithScaleSetID). A listener built with neither,
+// as a test's is, keys them by the empty path and id zero.
+func (l *Listener) keptSet() alloc.KeptSet {
+	return alloc.KeptSet{Target: l.githubTarget, ScaleSetID: l.scaleSetID}
 }
 
 // loadKept reads the tier's kept assignments once, which is how a restart or a promoted
@@ -59,7 +67,7 @@ func (l *Listener) loadKept(ctx context.Context) {
 		return
 	}
 
-	rows, err := l.alloc.KeptAssignments(ctx, l.tier)
+	rows, err := l.alloc.KeptAssignments(ctx, l.keptSet())
 	if err != nil {
 		l.log.Warn("could not read this tier's kept assignments; none buys out of turn until they "+
 			"are read", "tier", l.tier, "error", err)
@@ -115,7 +123,7 @@ func (l *Listener) keepAssignments(ctx context.Context, assigned []resolvedJob) 
 		return nil
 	}
 
-	if err := l.alloc.KeepAssignments(ctx, l.tier, kept); err != nil {
+	if err := l.alloc.KeepAssignments(ctx, l.keptSet(), kept); err != nil {
 		return err
 	}
 
@@ -157,8 +165,10 @@ func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 
 	for _, group := range [][]dispatch.Job{msg.Started, msg.Completed} {
 		for i := range group {
-			end := alloc.KeptEnd{JobID: group[i].JobID, RunID: max(group[i].RunID, 0)}
-			if slices.Contains(ends, end) || alloc.ValidKeptJobID(end.JobID) != nil {
+			// A NEGATIVE RUN IS NO RUN AT ALL, and names nothing: read as none, it would end
+			// a row of any run (Codex review, 2026-12-02).
+			end := alloc.KeptEnd{JobID: group[i].JobID, RunID: group[i].RunID}
+			if end.RunID < 0 || slices.Contains(ends, end) || alloc.ValidKeptJobID(end.JobID) != nil {
 				continue
 			}
 
@@ -176,7 +186,7 @@ func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 		return nil
 	}
 
-	if _, err := l.alloc.EndKeptAssignments(ctx, l.tier, ends); err != nil {
+	if _, err := l.alloc.EndKeptAssignments(ctx, l.keptSet(), ends); err != nil {
 		return err
 	}
 
@@ -186,18 +196,25 @@ func (l *Listener) endKept(ctx context.Context, msg *Message) error {
 
 	now := l.clock()
 
+	counted := map[string]bool{}
+
 	for i := range msg.Completed {
 		job := &msg.Completed[i]
-		if job.RunnerName != "" || job.RunnerID != 0 || !strings.EqualFold(job.Result, resultCanceled) {
+		if job.RunnerName != "" || job.RunnerID != 0 || job.RunID < 0 ||
+			!strings.EqualFold(job.Result, resultCanceled) {
 			continue
 		}
 
+		// THE ROW THIS CANCELLATION NAMES, not one a start in the same message ended, and
+		// each once.
 		at := slices.IndexFunc(l.kept.rows, func(r alloc.KeptAssignment) bool {
-			return r.JobID == job.JobID && ended(r)
+			return !counted[r.JobID] && endsKept(alloc.KeptEnd{JobID: job.JobID, RunID: job.RunID}, r)
 		})
 		if at < 0 {
 			continue
 		}
+
+		counted[l.kept.rows[at].JobID] = true
 
 		l.timings.keptCancelled(l.tier)
 		l.log.Info("GitHub cancelled a kept assignment no runner took; it assigns the job again",
@@ -238,7 +255,7 @@ func (l *Listener) uncoveredKept(cover keptCover) []alloc.KeptAssignment {
 		return nil
 	}
 
-	waiting := max(cover.desired-cover.claimed, 0)
+	waiting := max(cover.desired-cover.busy, 0)
 	rows := l.kept.rows[max(len(l.kept.rows)-waiting, 0):]
 	covered := min(max(cover.active-cover.claimed, 0), len(rows))
 

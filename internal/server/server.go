@@ -863,6 +863,10 @@ func (s *Server) runTier(ctx context.Context, t *config.Tier, set *ScaleSet, pro
 		opts = append(opts, WithGitHubTarget(target.Config.Path()))
 	}
 
+	if set != nil {
+		opts = append(opts, WithScaleSetID(set.ID))
+	}
+
 	return NewListener(s.alloc, t.Label, nil, opts...).Run(ctx)
 }
 

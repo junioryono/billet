@@ -104,6 +104,10 @@ type runner struct {
 	name string
 	set  *scaleSet
 	job  int64
+	// minted is when it was minted, which its boot is counted from.
+	minted time.Time
+	// done says its job has completed, after which it may be removed.
+	done bool
 }
 
 // message is one envelope on a set's queue, with the assignments it carries
@@ -627,7 +631,7 @@ func (p *plane) mint(w http.ResponseWriter, r *http.Request, s *scaleSet) {
 		p.t.Errorf("replay: runner %q was minted twice", req.Name)
 	}
 
-	rn := &runner{id: p.nextRunner, name: req.Name, set: s}
+	rn := &runner{id: p.nextRunner, name: req.Name, set: s, minted: p.clock.Now()}
 	p.nextRunner++
 	p.runners[rn.name] = rn
 	p.runnersByID[rn.id] = rn
@@ -638,7 +642,7 @@ func (p *plane) mint(w http.ResponseWriter, r *http.Request, s *scaleSet) {
 	// waits idle for the next. Without a deadline, the launch's own, as before.
 	switch {
 	case p.deadline > 0:
-		rn.job = p.takeOldestLocked(s)
+		rn.job = p.takeOldestLocked(s, p.lead)
 		if rn.job == 0 {
 			s.idle = append(s.idle, rn)
 		}
@@ -666,16 +670,20 @@ func (p *plane) mint(w http.ResponseWriter, r *http.Request, s *scaleSet) {
 	fakeactions.WriteJSON(p.t, w, resp)
 }
 
-// takeOldestLocked takes for a runner minted now the oldest assignment on the set it can
-// still be given before its deadline, the acknowledged ones before the one being
-// served, or none.
-func (p *plane) takeOldestLocked(s *scaleSet) int64 {
+// takeOldestLocked takes the oldest assignment waiting on the set that a runner can
+// still be given before its deadline if GitHub pairs it lead from now: the acknowledged
+// ones, then the one being served, then those of messages not yet served. A job's third
+// assignment has no deadline (U4). It returns none when nothing can be.
+func (p *plane) takeOldestLocked(s *scaleSet, lead time.Duration) int64 {
 	now := p.clock.Now()
+	eligible := func(id int64) bool {
+		return !p.taken[id] &&
+			(p.cycle[id] >= cancelledAtMost || !now.After(p.assignedAt[id].Add(p.deadline-lead)))
+	}
 
 	for _, waiting := range []*[]int64{&s.unpaired, &s.inflight} {
 		for i, id := range *waiting {
-			// A JOB'S THIRD ASSIGNMENT HAS NO DEADLINE (U4).
-			if p.cycle[id] < cancelledAtMost && now.After(p.assignedAt[id].Add(p.deadline-p.lead)) {
+			if !eligible(id) {
 				continue
 			}
 
@@ -690,7 +698,45 @@ func (p *plane) takeOldestLocked(s *scaleSet) int64 {
 		}
 	}
 
+	// AN ASSIGNMENT NOT YET DELIVERED IS GITHUB'S TO GIVE ALL THE SAME, and the serve
+	// that delivers it leaves out one taken.
+	for i := range s.queue {
+		if i == 0 && s.served {
+			continue
+		}
+
+		for _, id := range s.queue[i].assigned {
+			if eligible(id) {
+				p.taken[id] = true
+
+				return id
+			}
+		}
+	}
+
 	return 0
+}
+
+// giveIdleLocked gives each runner waiting idle on the set the oldest assignment it
+// can still be given, once GitHub pairs it, and never before its own boot has ended.
+func (p *plane) giveIdleLocked(s *scaleSet) {
+	for len(s.idle) > 0 {
+		id := p.takeOldestLocked(s, p.pairing)
+		if id == 0 {
+			return
+		}
+
+		rn := s.idle[0]
+		s.idle = s.idle[1:]
+		rn.job = id
+
+		started := p.clock.Now().Add(p.pairing)
+		if booted := rn.minted.Add(p.boot); booted.After(started) {
+			started = booted
+		}
+
+		p.startLocked(rn, started)
+	}
 }
 
 // startLocked schedules the start of the job a runner was given, at started, and its
@@ -736,7 +782,25 @@ func (p *plane) agents(w http.ResponseWriter, r *http.Request) {
 		}
 
 		p.mu.Lock()
-		if rn := p.runnersByID[id]; rn != nil {
+		rn := p.runnersByID[id]
+
+		// A RUNNER GIVEN A JOB IS NOT REMOVED, as GitHub refuses to remove one running a job
+		// (JobStillRunningException), which billet reads as the runner being busy: removed
+		// here, a job paired with it at a deadline would start on a runner that is gone
+		// (Codex review, 2026-12-02).
+		if rn != nil && rn.job != 0 && !rn.done {
+			p.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			fakeactions.WriteJSON(p.t, w, map[string]any{
+				"typeName": "GitHub.DistributedTask.WebApi.JobStillRunningException",
+				"message":  "the runner is running a job",
+			})
+
+			return
+		}
+
+		if rn != nil {
 			delete(p.runnersByID, id)
 			delete(p.runners, rn.name)
 
@@ -991,19 +1055,8 @@ func (p *plane) assignLocked(s *scaleSet, capacity int) bool {
 
 	p.pushLocked(s, ids, nil, jobs...)
 
-	// A RUNNER WAITING WITH NOTHING TO TAKE IS GIVEN THE OLDEST NEW ASSIGNMENT, once
-	// GitHub pairs it.
-	for _, id := range ids {
-		if len(s.idle) == 0 {
-			break
-		}
-
-		rn := s.idle[0]
-		s.idle = s.idle[1:]
-		rn.job = id
-		p.taken[id] = true
-		p.startLocked(rn, p.clock.Now().Add(p.pairing))
-	}
+	// A RUNNER WAITING WITH NOTHING TO TAKE IS GIVEN THE OLDEST ASSIGNMENT IT CAN BE.
+	p.giveIdleLocked(s)
 
 	return true
 }
@@ -1194,6 +1247,8 @@ func (p *plane) ack(w http.ResponseWriter, s *scaleSet, msgID int) {
 	s.inflight = nil
 	s.queue = s.queue[1:]
 	s.served = false
+
+	p.giveIdleLocked(s)
 	p.cond.Broadcast()
 
 	w.WriteHeader(http.StatusNoContent)
@@ -1316,6 +1371,7 @@ func (p *plane) deliver(ev event) {
 		// NOTHING IS SENT: the run loop's pass after this event is the wake.
 
 	case eventCompleted:
+		ev.runner.done = true
 		p.completed[a.Seq] = true
 		delete(ev.runner.set.assigned, a.Seq)
 		p.pushLocked(ev.runner.set, nil, nil, p.jobJSON("JobCompleted", a, fakeactions.JobFields{

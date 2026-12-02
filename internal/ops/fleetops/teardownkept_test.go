@@ -5,24 +5,26 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/fakeactions"
 	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgerdb"
 	"github.com/junioryono/billet/internal/state/ledgertest"
 )
 
 // keptTeardown runs a teardown with args against a scripted GitHub on whose word a scale
 // set of every name asked for is present (or none, without present) and deleted, over a
-// ledger holding two kept assignments of billet-4vcpu, the tier the config declares,
-// and one of another tier. It returns what the teardown printed and how many kept
+// ledger holding two kept assignments of billet-4vcpu, the tier the config declares
+// (with extra appended to its block), and one of another tier. It returns what the teardown printed and how many kept
 // assignments each tier has left.
-func keptTeardown(t *testing.T, present bool, args ...string) (string, map[string]int) {
+func keptTeardown(t *testing.T, present bool, extra string, args ...string) (string, map[string]int) {
 	t.Helper()
 
-	cfgPath := writeTargetConfig(t, "  org: acme", "")
+	cfgPath := writeTargetConfig(t, "  org: acme", extra)
 	ledgerDir := filepath.Join(filepath.Dir(cfgPath), "server")
 
 	if err := os.MkdirAll(ledgerDir, 0o700); err != nil {
@@ -30,10 +32,12 @@ func keptTeardown(t *testing.T, present bool, args ...string) (string, map[strin
 	}
 
 	ledgertest.Seed(t, ledgerDir)
-	keptRows(t, ledgerDir, `INSERT INTO kept_assignments (tier, job_id, run_id, request_id, received_at) VALUES
-		('billet-4vcpu', 'job-a', 1, -1, '2026-12-02T02:05:00.000000000Z'),
-		('billet-4vcpu', 'job-b', 2, -2, '2026-12-02T02:06:00.000000000Z'),
-		('another-tier', 'job-c', 3, -3, '2026-12-02T02:07:00.000000000Z')`)
+	keptRows(t, ledgerDir, `INSERT INTO kept_assignments
+		(target, scale_set_id, job_id, run_id, request_id, received_at) VALUES
+		('acme', 7, 'job-a', 1, -1, '2026-12-02T02:05:00.000000000Z'),
+		('acme', 7, 'job-b', 2, -2, '2026-12-02T02:06:00.000000000Z'),
+		('acme', 9, 'job-c', 3, -3, '2026-12-02T02:07:00.000000000Z'),
+		('someone/widgets', 7, 'job-d', 4, -4, '2026-12-02T02:08:00.000000000Z')`)
 
 	fake := fakeactions.New(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -83,56 +87,45 @@ func keptTeardown(t *testing.T, present bool, args ...string) (string, map[strin
 
 	left := map[string]int{}
 
-	for _, tier := range []string{"billet-4vcpu", "another-tier"} {
-		rows, err := state.ReadQueries(db.Reader()).ListKeptAssignments(t.Context(), tier)
+	for _, set := range []ledgerdb.ListKeptAssignmentsParams{
+		{Target: "acme", ScaleSetID: 7}, {Target: "acme", ScaleSetID: 9}, {Target: "someone/widgets", ScaleSetID: 7},
+	} {
+		rows, err := state.ReadQueries(db.Reader()).ListKeptAssignments(t.Context(), set)
 		if err != nil {
-			t.Fatalf("list %s's kept assignments: %v", tier, err)
+			t.Fatalf("list %+v's kept assignments: %v", set, err)
 		}
 
-		left[tier] = len(rows)
+		left[set.Target+"/"+strconv.FormatInt(set.ScaleSetID, 10)] = len(rows)
 	}
 
 	return out, left
 }
 
-// A SCALE SET GITHUB DELETED TAKES ITS TIER'S KEPT ASSIGNMENTS WITH IT (#950): GitHub
+// A SCALE SET GITHUB DELETED TAKES ITS KEPT ASSIGNMENTS WITH IT (#950), by its id: GitHub
 // sends no cancellation for them and assigns each job again where a scale set has its
 // label at its deadline (assignment-protocol.md U9), so the teardown that deleted it is
-// the only thing that can end them. Another tier's are left alone.
+// the only thing that can end them. Another set's, of this target or another, are left
+// alone, whatever its name.
 func TestATeardownForgetsTheDeletedTiersKeptAssignments(t *testing.T) {
-	out, left := keptTeardown(t, true, "--all")
+	out, left := keptTeardown(t, true, "    runs_on: ci-4vcpu\n", "--all")
 
-	if !strings.Contains(out, "billet-4vcpu: forgot 2 assignment(s) it kept") {
+	if !strings.Contains(out, "ci-4vcpu: forgot 2 assignment(s) it kept") {
 		t.Errorf("the report does not say the deleted tier's two kept assignments were forgotten:\n%s", out)
 	}
 
-	if left["billet-4vcpu"] != 0 || left["another-tier"] != 1 {
-		t.Errorf("after the teardown the tiers keep %v; want billet-4vcpu none and another-tier one", left)
+	if left["acme/7"] != 0 || left["acme/9"] != 1 || left["someone/widgets/7"] != 1 {
+		t.Errorf("after the teardown the sets keep %v; want acme's set 7 none and the others one each", left)
 	}
 }
 
-// A SET THE CONFIG DOES NOT DECLARE OWES NOTHING ANY TIER KEPT, and neither does one
-// absent from its tier's group: a set left in another group, which an undeclared name
-// reaches, shares its name with a live tier whose kept assignments are its own set's,
-// and a set absent from its tier's group may still stand in the group it had (Codex
-// review, 2026-12-02).
-func TestATeardownForgetsNothingButADeclaredTiersDeletedSet(t *testing.T) {
-	for _, c := range []struct {
-		name    string
-		present bool
-		args    []string
-	}{
-		{"a set of the declared name in another group", true, []string{"--tier", "billet-4vcpu", "--runner-group",
-			"retired"}},
-		{"the declared set, not there", false, []string{"--tier", "billet-4vcpu"}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			out, left := keptTeardown(t, c.present, c.args...)
+// A SET NOT THERE IS NO SET GITHUB DELETED, and forgets nothing: one absent from the
+// runner group asked about may still stand in another, its assignments still owed
+// (Codex review, 2026-12-02).
+func TestATeardownOfASetNotThereForgetsNothing(t *testing.T) {
+	out, left := keptTeardown(t, false, "", "--tier", "billet-4vcpu")
 
-			if left["billet-4vcpu"] != 2 || left["another-tier"] != 1 {
-				t.Errorf("the teardown left %v; want every kept assignment kept\n%s", left, out)
-			}
-		})
+	if left["acme/7"] != 2 || left["acme/9"] != 1 || left["someone/widgets/7"] != 1 {
+		t.Errorf("the teardown left %v; want every kept assignment kept\n%s", left, out)
 	}
 }
 
