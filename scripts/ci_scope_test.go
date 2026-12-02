@@ -499,6 +499,7 @@ func TestCIScopeMapsEachPathToItsFamilies(t *testing.T) {
 		{"scripts/power-log.sh", "none"},
 		{"scripts/power-summary.sh", "none"},
 		{"scripts/verify-changed.sh", "none"},
+		{"scripts/verify-readers.tsv", "none"},
 		// The release scripts: test runs them against fixtures and release-config
 		// runs the resolver through scripts/check-module-sources.sh; cut-release.yml is not CI.
 		{"scripts/release-ref.sh", "none"},

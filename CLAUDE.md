@@ -84,7 +84,7 @@ Layering is enforced by `depguard` in `.golangci.yml`, not by convention: `confi
 ## Commands
 
 ```bash
-scripts/gates/verify.sh         # THE CHECK WHILE WORKING: gofmt, go build ./..., then vet, tests (no -race), golangci-lint and billetlint's forksafe (darwin and linux) on the changed packages only; says what it ran and why; one run at a time per machine (the shared check lock)
+scripts/gates/verify.sh         # THE CHECK WHILE WORKING: gofmt, go build ./..., then vet, tests (no -race), golangci-lint and billetlint's forksafe (darwin and linux) on the changed packages only, a changed non-Go file selecting what embeds it, their importers and what scripts/verify-readers.tsv says reads it; says what it ran and why; one run at a time per machine (the shared check lock)
 scripts/gates/build.sh          # ./bin/billet
 scripts/gates/docs.sh           # Sphinx with -W, as CI and Read the Docs run it (15 s); verify.sh runs it when docs/ changed and sphinx-build is installed
 sqlc generate                   # regenerate internal/state/ledgerdb after editing queries/ or adding a migration (the pinned sqlc)
