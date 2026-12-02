@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -29,8 +30,8 @@ type memKeys struct {
 	// stallEnded makes the ended-since read wait out its caller's budget, as a
 	// ledger that does not answer it does.
 	stallEnded bool
-	// forgot is the bound of each sweep asked of it.
-	forgot []time.Time
+	// batches is the size of each batch of ids read by ByIDs.
+	batches []int
 }
 
 func newMemKeys() *memKeys {
@@ -69,19 +70,22 @@ func (m *memKeys) ByHash(_ context.Context, hash string) (ApplicationKey, error)
 	return *k, nil
 }
 
-func (m *memKeys) ByID(_ context.Context, id string) (ApplicationKey, error) {
+func (m *memKeys) ByIDs(_ context.Context, ids []string) ([]ApplicationKey, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	m.batches = append(m.batches, len(ids))
 	if m.readErr != nil {
-		return ApplicationKey{}, m.readErr
+		return nil, m.readErr
 	}
-	k, ok := m.byID[id]
-	if !ok {
-		return ApplicationKey{}, ErrNoApplicationKey
+	var out []ApplicationKey
+	for _, id := range ids {
+		if k, ok := m.byID[id]; ok {
+			out = append(out, *k)
+		}
 	}
 
-	return *k, nil
+	return out, nil
 }
 
 func (m *memKeys) EndedSince(ctx context.Context, since time.Time, afterID string, limit int) ([]EndedSession, error) {
@@ -121,15 +125,6 @@ func (m *memKeys) Touch(_ context.Context, id string, at time.Time) error {
 	}
 
 	return nil
-}
-
-func (m *memKeys) Forget(_ context.Context, before time.Time) (int64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.forgot = append(m.forgot, before)
-
-	return 0, nil
 }
 
 // touched is how many uses were recorded.
@@ -398,30 +393,6 @@ func TestAStalledLookStillLetsAKeysEndBeReconciled(t *testing.T) {
 	})
 }
 
-// THE SWEEP FORGETS KEYS THAT ENDED A RETENTION AGO, every hour, on an edge that
-// mints no tokens.
-func TestTheSweepForgetsOldApplicationKeys(t *testing.T) {
-	t.Parallel()
-
-	synctest.Test(t, func(t *testing.T) {
-		r := newKeyRig(t, time.Now, false)
-		ctx, stop := context.WithCancel(t.Context())
-		defer stop()
-		go r.srv.Sweep(ctx)
-
-		time.Sleep(sweepEvery + time.Second)
-		synctest.Wait()
-
-		r.keys.mu.Lock()
-		forgot := slices.Clone(r.keys.forgot)
-		r.keys.mu.Unlock()
-		if len(forgot) != 1 || !forgot[0].Equal(time.Now().Add(-time.Second).Add(-sessionsKept)) {
-			t.Errorf("an hour's sweep asked the keys to forget before %v; want once, %s ago", forgot, sessionsKept)
-		}
-		stop()
-	})
-}
-
 // A KEY'S STAMP OF USE IS FORGOTTEN ONCE IT IS TWO MINUTES OLD, so the edge's
 // memory of keys holds only those used lately.
 func TestAKeysStampOfUseIsForgottenOnceOld(t *testing.T) {
@@ -562,32 +533,6 @@ func TestAUseWithNoSlotIsRecordedAtTheNext(t *testing.T) {
 	})
 }
 
-// THE SWEEP FORGETS OLD KEYS THROUGH ITS HOOK ON AN EDGE THAT ACCEPTS NONE: the
-// ledger's retention does not stop when keys are taken away.
-func TestTheSweepForgetsOldKeysWhenKeysAreOff(t *testing.T) {
-	t.Parallel()
-
-	synctest.Test(t, func(t *testing.T) {
-		r := newKeyRig(t, time.Now, false)
-		r.srv.opts.Applications = nil
-		r.srv.opts.ForgetApplicationKeys = r.keys.Forget
-		ctx, stop := context.WithCancel(t.Context())
-		defer stop()
-		go r.srv.Sweep(ctx)
-
-		time.Sleep(sweepEvery + time.Second)
-		synctest.Wait()
-
-		r.keys.mu.Lock()
-		forgot := len(r.keys.forgot)
-		r.keys.mu.Unlock()
-		if forgot != 1 {
-			t.Errorf("an hour's sweep with keys off forgot %d times; want once", forgot)
-		}
-		stop()
-	})
-}
-
 // awaitEntered waits for a handler to be entered, and fails at once if the request
 // ended first: an authentication that refused would otherwise leave the bubble's
 // watch ticking until the package timed out.
@@ -598,5 +543,49 @@ func awaitEntered(t *testing.T, entered <-chan struct{}, done <-chan int) {
 	case <-entered:
 	case code := <-done:
 		t.Fatalf("the request ended %d before its handler was entered", code)
+	}
+}
+
+// A RECONCILIATION READS THE KEYS IN USE A BATCH AT A TIME (#1114): six hundred
+// keys held cost three reads, never six hundred, so a pass, and the bound on
+// ending a stream the look missed, do not grow a row at a time with how many are
+// held; and every key the batches do not answer as standing is ended.
+func TestAReconciliationReadsTheKeysInUseByBatch(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	ids := make([]string, 0, 600)
+	for i := range 600 {
+		ids = append(ids, fmt.Sprintf("%032x", i+1))
+	}
+	ids[0] = keyID
+
+	// A GRANT HELD UNDER THE STANDING KEY, AND ONE UNDER A KEY NO BATCH ANSWERS.
+	grant := func() *webauth.Grant {
+		g := webauth.NewApplicationGrant(t.Context(), webauth.Principal{Kind: webauth.KindApplication,
+			Issuer: webauth.IssuerApplication, Subject: "backend", ApplicationID: appID, KeyID: keyID},
+			[]string{webauth.ScopeBrowserSessions}, time.Time{})
+		t.Cleanup(g.End)
+
+		return g
+	}
+	standing, gone := grant(), grant()
+	defer r.srv.holdForKey(keyID, standing)()
+	defer r.srv.holdForKey(ids[599], gone)()
+
+	if left := r.srv.reconcileHeld(t.Context(), r.srv.keySource(), r.clock.Now(), ids); left != nil {
+		t.Fatalf("a pass left %v", left)
+	}
+
+	r.keys.mu.Lock()
+	batches := slices.Clone(r.keys.batches)
+	r.keys.mu.Unlock()
+	if !slices.Equal(batches, []int{heldBatch, heldBatch, 600 - 2*heldBatch}) {
+		t.Errorf("six hundred keys in use were read in batches of %v; want %d, %d and %d", batches, heldBatch,
+			heldBatch, 600-2*heldBatch)
+	}
+	if !standing.Holds() || gone.Holds() {
+		t.Errorf("after the pass the standing key's grant holds %t, the unanswered one's %t; want only the "+
+			"standing one held", standing.Holds(), gone.Holds())
 	}
 }

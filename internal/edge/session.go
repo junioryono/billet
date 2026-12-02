@@ -1296,8 +1296,9 @@ const (
 	// reconcilePages bounds what one look reads of a reconciliation; a pass with
 	// more to read goes on at the next look.
 	reconcilePages = 20
-	sweepEvery     = time.Hour
-	sessionsKept   = 30 * 24 * time.Hour
+	// heldBatch is how many ids in use one read of a reconciliation of tokens or
+	// keys takes, at most what the ledger's batched read takes (alloc.EdgeReadBatch).
+	heldBatch = 256
 )
 
 // watchPhaseBudget bounds one phase of a watch pass, the sessions' or the
@@ -1552,47 +1553,6 @@ func (s *Server) prune() bool {
 	}
 
 	return len(s.live) > 0
-}
-
-// Sweep forgets sessions, tokens and applications' keys that expired or ended
-// more than thirty days ago, every hour until ctx ends.
-func (s *Server) Sweep(ctx context.Context) {
-	ticker := time.NewTicker(sweepEvery)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-
-		if n, err := s.opts.Store.Forget(ctx, s.opts.Now().Add(-sessionsKept)); err != nil {
-			s.opts.Log.Warn("old sessions could not be forgotten", "error", err)
-		} else if n > 0 {
-			s.opts.Log.Info("forgot old sessions", "count", n)
-		}
-
-		if s.tokensOn() {
-			if n, err := s.opts.Tokens.Store.Forget(ctx, s.opts.Now().Add(-sessionsKept)); err != nil {
-				s.opts.Log.Warn("old tokens could not be forgotten", "error", err)
-			} else if n > 0 {
-				s.opts.Log.Info("forgot old tokens", "count", n)
-			}
-		}
-
-		forget := s.opts.ForgetApplicationKeys
-		if forget == nil && s.applicationsOn() {
-			forget = s.opts.Applications.Store.Forget
-		}
-		if forget != nil {
-			if n, err := forget(ctx, s.opts.Now().Add(-sessionsKept)); err != nil {
-				s.opts.Log.Warn("old application keys could not be forgotten", "error", err)
-			} else if n > 0 {
-				s.opts.Log.Info("forgot old application keys", "count", n)
-			}
-		}
-	}
 }
 
 // passOf is what a token reconciliation reads next: what the pass left unread, then

@@ -73,6 +73,14 @@ func (c *Controller) ServeEdge(ctx context.Context, wire *ServingWire) (*Serving
 	}
 
 	cp := c.cp
+
+	// THE RETENTION OF THE EDGE'S ROWS IS THE CONTROLLER'S, before whether an edge
+	// is served is asked (#1122): rows an edge wrote, and keys revoked since, are
+	// forgotten on schedule even after server.edge is taken away.
+	c.loops.Background("edge retention", func(ctx context.Context) {
+		retainEdgeRows(ctx, cp.allocator, time.Now, slog.Default())
+	})
+
 	if cp.cfg.Server.Edge == nil {
 		return &ServingEdge{}, nil
 	}
@@ -199,7 +207,6 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 		<-stopped
 	})
 	background("edge session watch", srv.Watch)
-	background("edge session sweep", srv.Sweep)
 
 	if bindings != nil {
 		background("edge workspace bindings", bindings.Run)
@@ -256,9 +263,6 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 			MCP: mcp.Handler(served.Workspaces(), version.Version())}
 	}
 
-	// A KEY'S RETENTION HOLDS WITH OR WITHOUT THE BLOCK: an operator may revoke keys
-	// and then take keys away, and the ledger still forgets them thirty days on.
-	opts.ForgetApplicationKeys = edgeApplications{a: a, now: time.Now}.Forget
 	if e.Applications != nil {
 		opts.Applications = &edge.ApplicationOptions{Store: edgeApplications{a: a, now: time.Now}}
 	}
@@ -486,10 +490,6 @@ func (s edgeSessions) EndedSince(ctx context.Context, since time.Time, afterID s
 
 func (s edgeSessions) Standing(ctx context.Context, now time.Time, afterID string, limit int) ([]string, error) {
 	return s.a.StandingEdgeSessionIDs(ctx, now, afterID, limit)
-}
-
-func (s edgeSessions) Forget(ctx context.Context, before time.Time) (int64, error) {
-	return s.a.ForgetEdgeSessionsBefore(ctx, before)
 }
 
 // edgeJobs is the API's jobs over the allocator, through the one read path

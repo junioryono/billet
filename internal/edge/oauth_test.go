@@ -124,23 +124,32 @@ func (m *memTokens) ByRefresh(_ context.Context, h string) (Token, bool, error) 
 	return r.Token, r.refresh == h, nil
 }
 
-func (m *memTokens) ByID(ctx context.Context, id string) (Token, error) {
+// ByIDs reads each id in turn, calling onByID for each before its row, so a test
+// of the reconciliation one row a batch sees what it saw one row a read.
+func (m *memTokens) ByIDs(ctx context.Context, ids []string) ([]Token, error) {
 	m.mu.Lock()
 	hook := m.onByID
 	m.mu.Unlock()
-	if hook != nil {
-		hook(ctx, id)
-		if ctx.Err() != nil {
-			return Token{}, ctx.Err()
+
+	var out []Token
+	for _, id := range ids {
+		if hook != nil {
+			hook(ctx, id)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 		}
+		r, err := m.find(func(r *tokenRow) bool { return r.ID == id })
+		switch {
+		case errors.Is(err, ErrNoToken):
+			continue
+		case err != nil:
+			return nil, err
+		}
+		out = append(out, r.Token)
 	}
 
-	r, err := m.find(func(r *tokenRow) bool { return r.ID == id })
-	if err != nil {
-		return Token{}, err
-	}
-
-	return r.Token, nil
+	return out, nil
 }
 
 // Rotate is fenced on the refresh token presented ALONE, so a test sees whether
@@ -234,8 +243,6 @@ func (m *memTokens) EndedSince(ctx context.Context, since time.Time, afterID str
 
 	return out, nil
 }
-
-func (m *memTokens) Forget(context.Context, time.Time) (int64, error) { return 0, nil }
 
 // endedInStore says the store holds the one grant ended.
 func (m *memTokens) endedInStore() bool {
@@ -2206,6 +2213,8 @@ func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 	t.Parallel()
 
 	r := newTokenRig(t, nil)
+	// ONE ROW A BATCH, so a cut, a slow read and a failure each fall on one row.
+	r.srv.heldBatch = 1
 	ids := []string{"a", "b", "c"}
 
 	// CUT AFTER THE FIRST ROW: the rest is what is left.

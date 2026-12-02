@@ -99,9 +99,10 @@ type heldSource struct {
 	// endedSince is the ids ended after the cursor (since, after), oldest first, at
 	// most limit.
 	endedSince func(ctx context.Context, since time.Time, after string, limit int) ([]EndedSession, error)
-	// stands reads one id's row at now: false with no error for a row that no longer
-	// stands or does not exist, and an error for a read that could not tell.
-	stands func(ctx context.Context, id string, now time.Time) (bool, error)
+	// standing reads a batch of ids' rows together at now (#1114): true for each
+	// that stands, and an id that does not or names no row is false or absent; an
+	// error is could-not-tell for the whole batch.
+	standing func(ctx context.Context, ids []string, now time.Time) (map[string]bool, error)
 }
 
 // lookHeld reads the ids ended after the cursor, a page at a time, ending each
@@ -136,36 +137,44 @@ func (s *Server) lookHeld(ctx context.Context, src heldSource, since time.Time, 
 // fails ends nothing. It answers the ids its budget left unread, which the next
 // pass reads first, or nil when it read them all.
 func (s *Server) reconcileHeld(ctx context.Context, src heldSource, now time.Time, ids []string) []string {
-	for i, id := range ids {
+	// ONE READ A BATCH, never one a row (#1114): a pass costs a read for every
+	// heldBatch ids in use, so its time, and the bound on ending a stream the look
+	// missed, do not grow a row at a time with how many are held.
+	for start := 0; start < len(ids); start += s.heldBatch {
 		if ctx.Err() != nil {
-			return ids[i:]
+			return ids[start:]
 		}
+		batch := ids[start:min(start+s.heldBatch, len(ids))]
 
-		// EACH ROW BOUNDED, so one that keeps running long is moved behind the rows
-		// not yet read rather than read first on every pass.
-		row, cancel := context.WithTimeout(ctx, retryCallBudget)
-		stands, err := src.stands(row, id, now)
-		ranLong := err != nil && errors.Is(row.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		// EACH BATCH BOUNDED, so one that keeps running long is moved behind the
+		// batches not yet read rather than read first on every pass.
+		read, cancel := context.WithTimeout(ctx, retryCallBudget)
+		standing, err := src.standing(read, batch, now)
+		ranLong := err != nil && errors.Is(read.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		cancel()
 		if ranLong {
-			// The rows not yet read go first next pass; a row left alone is not
+			// The batches not yet read go first next pass; a batch left alone is not
 			// carried, so it never stands between the pass and its end.
-			s.opts.Log.Warn("a "+src.what+" in use took too long to read", src.what, id)
-			if i+1 < len(ids) {
-				return append(append([]string(nil), ids[i+1:]...), id)
+			s.opts.Log.Warn("the "+src.what+"s in use took too long to read", "count", len(batch))
+			if rest := ids[start+len(batch):]; len(rest) > 0 {
+				return append(append([]string(nil), rest...), batch...)
 			}
 
 			continue
 		}
 
-		switch {
-		case err != nil:
+		if err != nil {
 			if ctx.Err() != nil {
-				return ids[i:]
+				return ids[start:]
 			}
-			s.opts.Log.Warn("a "+src.what+" in use could not be read", src.what, id, "error", err)
-		case !stands:
-			src.set.end(id)
+			s.opts.Log.Warn("the "+src.what+"s in use could not be read", "count", len(batch), "error", err)
+
+			continue
+		}
+		for _, id := range batch {
+			if !standing[id] {
+				src.set.end(id)
+			}
 		}
 	}
 
