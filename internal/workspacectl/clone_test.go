@@ -1,6 +1,8 @@
 package workspacectl
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/junioryono/billet/internal/guestclone"
@@ -56,6 +58,38 @@ func TestOnlyAWellFormedPendingIsAPendingAnswer(t *testing.T) {
 	} {
 		if clonePending(o) {
 			t.Errorf("%+v was read as the guest's pending", o)
+		}
+	}
+}
+
+// AN ASK IS CUT SHORT BY THE BUDGET ONLY WHEN NO ANSWER ENDED IT (#1150): a failure, or a
+// command its node was never handed, once the budget has ended; a delivered answer, could-
+// not-tell included, is the host's, and is spaced out as one.
+func TestOnlyAnAskNoAnswerEndedIsCutShort(t *testing.T) {
+	t.Parallel()
+
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	undelivered := nodeapi.CommandResult{Error: "was not delivered", Workspace: &nodeapi.WorkspaceResult{NotAttempted: true}}
+	couldNotTell := nodeapi.CommandResult{Error: "the guest did not answer", Workspace: &nodeapi.WorkspaceResult{}}
+	failed := errors.New("the plane's wait ended")
+
+	for name, c := range map[string]struct {
+		ctx  context.Context
+		res  nodeapi.CommandResult
+		err  error
+		want bool
+	}{
+		"a failure after the budget":           {ended, nodeapi.CommandResult{}, failed, true},
+		"an undelivered ask after the budget":  {ended, undelivered, nil, true},
+		"a delivered could-not-tell after it":  {ended, couldNotTell, nil, false},
+		"an answer after the budget":           {ended, nodeapi.CommandResult{OK: true}, nil, false},
+		"a failure within the budget":          {t.Context(), nodeapi.CommandResult{}, failed, false},
+		"an undelivered ask within the budget": {t.Context(), undelivered, nil, false},
+	} {
+		if got := cutShort(c.ctx, c.res, c.err); got != c.want {
+			t.Errorf("%s: cutShort = %t, want %t", name, got, c.want)
 		}
 	}
 }

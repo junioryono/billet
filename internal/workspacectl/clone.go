@@ -207,7 +207,7 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) (bool, e
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID},
 		nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
 	// AN ASK THE STEP'S OWN BUDGET CUT SHORT is charged to nobody: asked again next pass.
-	if err != nil && ctx.Err() != nil {
+	if cutShort(ctx, res, err) {
 		delete(c.cloneAsked, ws.CurrentCompute)
 
 		return true, nil
@@ -275,6 +275,18 @@ func (c *Controller) clone(ctx context.Context, ws workspace.Workspace) (bool, e
 	}
 
 	return false, nil
+}
+
+// cutShort reports whether an ask ended by the step's budget ending before any answer:
+// one that failed, or one its node was never handed (NotAttempted, which a node never
+// answers a workspace_clone with), once the budget has ended. A delivered answer, could-
+// not-tell included, is an answer, whenever it came.
+func cutShort(ctx context.Context, res nodeapi.CommandResult, err error) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+
+	return err != nil || (!res.OK && res.Workspace != nil && res.Workspace.NotAttempted)
 }
 
 // clonePending reports whether a host's answer is the guest's well-formed word that its

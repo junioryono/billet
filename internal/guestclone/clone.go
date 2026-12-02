@@ -181,7 +181,7 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 		// (a failed git clone empties what it did not make), so no later run reads the
 		// other repository as the clone.
 		if rootHoldsGit(root) {
-			markStaged(root)
+			markStaged(root, int(st.Uid), int(st.Gid))
 
 			return Outcome{State: Refused, Reason: Interrupted}
 		}
@@ -453,12 +453,15 @@ func moveIntoPlace(ctx context.Context, root int) (int, error) {
 }
 
 // markStaged leaves the staging directory, made again if it is gone, holding a .git, so
-// every later run reads the checkout as a move staged and never finished; it is written
-// back, and what fails of it leaves the checkout no worse than it was.
-func markStaged(root int) {
+// every later run reads the checkout as a move staged and never finished; what it makes
+// is the checkout's owner's, uid and gid, so the owner can clear it; it is written back,
+// and what fails of it leaves the checkout no worse than it was.
+func markStaged(root, uid, gid int) {
 	if err := unix.Mkdirat(root, stagingName, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
 		return
 	}
+
+	_ = unix.Fchownat(root, stagingName, uid, gid, unix.AT_SYMLINK_NOFOLLOW) //nolint:errcheck // root's or the owner's, either reads as staged
 
 	staging, err := openDir(root, stagingName)
 	if err != nil {
@@ -469,6 +472,8 @@ func markStaged(root int) {
 	if err := unix.Mkdirat(staging, ".git", 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
 		return
 	}
+
+	_ = unix.Fchownat(staging, ".git", uid, gid, unix.AT_SYMLINK_NOFOLLOW) //nolint:errcheck // root's or the owner's, either reads as staged
 
 	_ = syncFilesystem(root) //nolint:errcheck // the refusal is interrupted either way
 }
