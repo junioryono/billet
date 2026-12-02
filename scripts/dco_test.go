@@ -34,6 +34,7 @@ func TestAContributorsCommitsMustBeSignedOffByTheirAuthors(t *testing.T) {
 		tmpdir  string // a TMPDIR of this name inside the repository, where git could find its config
 		author  string
 		owner   string // the repository's owner; empty is dcoOwner
+		holders string // DCO_COPYRIGHT_HOLDERS; empty sets none
 		commits func(t *testing.T, repo string)
 		code    int
 		names   string
@@ -264,6 +265,59 @@ func TestAContributorsCommitsMustBeSignedOffByTheirAuthors(t *testing.T) {
 			names: "unsigned in someone else's repository",
 		},
 		{
+			// AN ORGANISATION OWNS THE REPOSITORY WHILE A PERSON HOLDS THE
+			// COPYRIGHT: the holder's own pull request is not asked to sign off.
+			name:    "a copyright holder's pull request in an organisation's repository",
+			author:  dcoOwner,
+			owner:   "billet-dev",
+			holders: "someone-else " + dcoOwner,
+			commits: func(t *testing.T, repo string) {
+				t.Helper()
+
+				authored(t, repo, ada, "unsigned by the holder")
+			},
+		},
+		{
+			// COMPARED WHOLE, never as a prefix or a pattern.
+			name:    "a login that only begins with a holder's",
+			author:  dcoOwner + "2",
+			owner:   "billet-dev",
+			holders: dcoOwner,
+			commits: func(t *testing.T, repo string) {
+				t.Helper()
+
+				authored(t, repo, ada, "unsigned by a near name")
+			},
+			code:  1,
+			names: "unsigned by a near name",
+		},
+		{
+			name:    "a holder list that is a pattern",
+			author:  "ada",
+			owner:   "billet-dev",
+			holders: "*",
+			commits: func(t *testing.T, repo string) {
+				t.Helper()
+
+				authored(t, repo, ada, "unsigned under a pattern")
+			},
+			code:  1,
+			names: "unsigned under a pattern",
+		},
+		{
+			name:    "a contributor in an organisation's repository with holders named",
+			author:  "ada",
+			owner:   "billet-dev",
+			holders: dcoOwner,
+			commits: func(t *testing.T, repo string) {
+				t.Helper()
+
+				authored(t, repo, ada, "unsigned by a contributor")
+			},
+			code:  1,
+			names: "unsigned by a contributor",
+		},
+		{
 			name:  "a push",
 			event: "push",
 			commits: func(t *testing.T, repo string) {
@@ -289,6 +343,9 @@ func TestAContributorsCommitsMustBeSignedOffByTheirAuthors(t *testing.T) {
 			}
 
 			var env []string
+			if tc.holders != "" {
+				env = append(env, "DCO_COPYRIGHT_HOLDERS="+tc.holders)
+			}
 			if tc.tmpdir != "" {
 				tmp := filepath.Join(repo, tc.tmpdir)
 				if err := os.Mkdir(tmp, 0o700); err != nil {
