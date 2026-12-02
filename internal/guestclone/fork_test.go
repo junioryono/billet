@@ -242,6 +242,55 @@ func TestAForkRunsNoHookOrMonitorItsSourceConfigures(t *testing.T) {
 	}
 }
 
+// A REPOSITORY AS GIT LEAVES ONE IN USE IS FORKED: a stash, packed refs, a reflog, a linked
+// worktree elsewhere and a branch's rebase stopped part way, none of which the fork's
+// refusals may take for a view it cannot be made from.
+func TestARepositoryAsGitLeavesOneInUseIsForked(t *testing.T) {
+	t.Parallel()
+
+	view, _ := sourceView(t)
+
+	gitIn(t, view, "stash", "push", "--quiet", "--include-untracked", "-m", "kept aside")
+	gitIn(t, view, "worktree", "add", "--quiet", "-b", "elsewhere", filepath.Join(t.TempDir(), "elsewhere"))
+	gitIn(t, view, "pack-refs", "--all")
+	gitIn(t, view, "checkout", "--quiet", "-b", "topic")
+
+	if err := forkSafeWriteFile(filepath.Join(view, "README.md"), []byte("topic\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gitIn(t, view, "commit", "--quiet", "-am", "on topic")
+	gitIn(t, view, "checkout", "--quiet", "main")
+
+	if err := forkSafeWriteFile(filepath.Join(view, "README.md"), []byte("main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gitIn(t, view, "commit", "--quiet", "-am", "on main")
+	gitIn(t, view, "checkout", "--quiet", "topic")
+
+	// A REBASE THAT STOPS AT ITS CONFLICT, left as it stopped.
+	rebase := exec.CommandContext(t.Context(), "git", "-c", "safe.directory=*", "rebase", "--quiet", "main")
+	rebase.Dir = view
+	rebase.Env = append(gitEnviron(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "HOME="+view)
+
+	if err := rebase.Run(); err == nil {
+		t.Fatal("the rebase did not stop at its conflict, so this proves nothing of one in progress")
+	}
+
+	head := gitIn(t, view, "rev-parse", "HEAD")
+	dir := checkout(t)
+
+	out := Fork(t.Context(), ForkRequest{Branch: "billet/fork"}, view, dir, gitOptions())
+	if out.State != Cloned || out.Commit != head {
+		t.Fatalf("a repository in use answered %+v, want copied at %s", out, head)
+	}
+
+	if got := readGit(t, dir, "stash", "list"); !strings.Contains(got, "kept aside") {
+		t.Errorf("the copy's stash is %q, want the source's", got)
+	}
+}
+
 // A CHECKOUT ALREADY COPIED IS ANSWERED WITHOUT COPYING AGAIN, since its owner may have
 // worked in it since.
 func TestACheckoutAlreadyForkedIsAnsweredWithoutCopyingAgain(t *testing.T) {
