@@ -1006,7 +1006,13 @@ type agentHomeRequest struct {
 
 // serveControl answers the control directory's requests in order of their names (NNN.json),
 // writing each answer beside it (NNN.result.json) and to the results file, until a request
-// says stop.
+// says stop. The protocol, which a driver keeps:
+//   - the run is ready once `ready` exists: its first line is the stand-in endpoint's URL, its
+//     second this run's id;
+//   - a request is an agentHomeRequest, published whole (written beside its name and renamed
+//     onto it), and names this run's id in run_id; one without it is removed unanswered;
+//   - a number is used once a run: one published again is removed unanswered, and the answer
+//     its first request was given stays.
 func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, serving agentHomeServing,
 	tokens *standInTokens, cluster string, record func(any), p *firecracker.Provider,
 ) {

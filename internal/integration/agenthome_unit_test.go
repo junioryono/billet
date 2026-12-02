@@ -314,6 +314,12 @@ func TestAgentHomeRedactsACredentialItCannotBound(t *testing.T) {
 		`{"\u0054OKEN":"opaque-first"}`:                                   `{"TOKEN":"<redacted>"`,
 		`{"password":"\u0022opaque-first"}`:                               `{"password":"<redacted>"`,
 		`no credential \u007f here`:                                       `no credential \u007f here`,
+		// A COUNT OR A FLAG UNDER A CREDENTIAL'S NAME IS NO CREDENTIAL, and what follows it
+		// is judged on its own.
+		`{"input_tokens":123,"output_tokens":4.5e2,"has_key":true,"api_key":null,"model":"m"}`: `{"input_tokens":123,"output_tokens":4.5e2,"has_key":true,"api_key":null,"model":"m"}`,
+		`{"input_tokens": 12, "token":"opaque-first"} after`:                                   `{"input_tokens": 12, "token":"<redacted>"`,
+		`{"token":123abc}`: `{"token":"<redacted>"`,
+		`{"token":-1}`:     `{"token":-1}`,
 	} {
 		if got := redactText("before " + in); got != "before "+want {
 			t.Errorf("%q redacted as %q, want %q", in, got, "before "+want)

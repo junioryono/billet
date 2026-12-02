@@ -59,25 +59,49 @@ var secretPatterns = []struct {
 	with string
 }{
 	{regexp.MustCompile(`\bsecret=[^,\s"]*`), "secret=<redacted>"},
-	{
-		// ANY FIELD NAMED FOR A CREDENTIAL, under any spelling a name can have between its quotes
-		// (session_token, OPENAI_API_KEY, x-api-key, db.password, "Api Key", aws:secret), in
-		// double or single quotes, escaped any number of times or not, before a `:` or a `=>`:
-		// its value and everything after it, to the end of the text. A value is never matched
-		// for its end, which every round of review found a way to fool (a quoted bracket, a
-		// nesting, an escape, a doubled quote, a cut, a prefixed literal); what follows a
-		// credential in the guest's output is lost, which is the price, since the probe's own
-		// result lines are read before anything is redacted.
-		regexp.MustCompile(`(?i)((?:"[^"\\\n]*?(?:key|token|secret|password|credential)[^"\\\n]*\\*"|` +
-			`'[^'\\\n]*?(?:key|token|secret|password|credential)[^'\\\n]*\\*')\s*(?::|=>)\s*)[\s\S]*`),
-		`${1}"<redacted>"`,
-	},
 	{regexp.MustCompile(`(?im)^(\s*key\s*=\s*)\S+`), "${1}<redacted>"},
 	// A CEPH KEY ALONE: 28 bytes, so 40 characters of base64, AQ and 36 more and ==.
 	{regexp.MustCompile(`\bAQ[A-Za-z0-9+/]{36}==`), "<redacted>"},
 	{regexp.MustCompile(`(?i)\b(authorization:\s*bearer)\s+\S+`), "${1} <redacted>"},
 	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`), "<redacted>"},
 	{regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}`), "<redacted>"},
+}
+
+// credentialName is a field named for a credential, under any spelling a name can have between
+// its quotes (session_token, OPENAI_API_KEY, x-api-key, db.password, "Api Key", aws:secret), in
+// double or single quotes, escaped any number of times or not, before a `:` or a `=>`.
+var credentialName = regexp.MustCompile(`(?i)(?:"[^"\\\n]*?(?:key|token|secret|password|credential)[^"\\\n]*\\*"|` +
+	`'[^'\\\n]*?(?:key|token|secret|password|credential)[^'\\\n]*\\*')\s*(?::|=>)\s*`)
+
+// scalarValue is a value that is a JSON number, true, false or null, and ends there: what a
+// field named for a credential holds when it counts or flags one (input_tokens, has_key).
+var scalarValue = regexp.MustCompile(`^(?:-?\d[0-9.eE+\-]*|true|false|null)(?:[\s,}\]]|$)`)
+
+// redactCredentialFields takes, after the first field named for a credential whose value is
+// not a scalar, everything to the end of the text. A value is never matched for its end, which
+// every round of review found a way to fool (a quoted bracket, a nesting, an escape, a doubled
+// quote, a cut, a prefixed literal, an unquoted value); what follows a credential in the
+// guest's output is lost, which is the price, since the probe's own result lines are read
+// before anything is redacted. A scalar is passed over, since a count or a flag is no
+// credential, and a bare number is no credential this redaction looks for.
+func redactCredentialFields(s string) string {
+	for at := 0; at < len(s); {
+		m := credentialName.FindStringIndex(s[at:])
+		if m == nil {
+			return s
+		}
+
+		value := at + m[1]
+		if v := scalarValue.FindStringIndex(s[value:]); v != nil {
+			at = value + v[1]
+
+			continue
+		}
+
+		return s[:value] + `"<redacted>"`
+	}
+
+	return s
 }
 
 // credentialField is a field name of a record the harness builds itself under which a
@@ -98,7 +122,7 @@ func redactText(s string) string {
 	s = ansiEscape.ReplaceAllString(s, "")
 
 	// A PRINTABLE CHARACTER WRITTEN AS AN ESCAPE is read as itself, so a name spelled
-	// "token" is the name it decodes to.
+	// "to\u006ben" is the name it decodes to.
 	s = asciiEscape.ReplaceAllStringFunc(s, func(e string) string {
 		c, err := strconv.ParseUint(e[2:], 16, 8)
 		if err != nil {
@@ -107,6 +131,8 @@ func redactText(s string) string {
 
 		return string(rune(c))
 	})
+
+	s = redactCredentialFields(s)
 
 	for _, p := range secretPatterns {
 		s = p.re.ReplaceAllString(s, p.with)
