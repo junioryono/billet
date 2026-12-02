@@ -1603,9 +1603,9 @@ func TestAProofIsJudgedThreeWays(t *testing.T) {
 func TestABarrierProofThatCouldNotBeReadIsCouldNotTell(t *testing.T) {
 	e, _, ran := testEngine(t)
 
-	// A NAME TOO LONG FOR THE KERNEL is a read that failed, never an absence.
-	unreadable := filepath.Join(t.TempDir(), strings.Repeat("d", 300))
-	e.marker, e.hardened = filepath.Join(unreadable, "unique"), filepath.Join(unreadable, "browser-path")
+	// A NAME TOO LONG FOR THE KERNEL is a read that failed, never an absence: the barrier's
+	// marker alone, so the hardening's proof, which stays valid, cannot answer for it.
+	e.marker = filepath.Join(t.TempDir(), strings.Repeat("d", 300), "unique")
 
 	if _, err := e.Start(t.Context(), validIdentity(), false, nil); !errors.Is(err, ErrInternal) {
 		t.Errorf("Start with the proofs' directory unreadable = %v, want ErrInternal", err)
