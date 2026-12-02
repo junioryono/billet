@@ -1867,6 +1867,8 @@ func (countingRegistrar) NodeGone(context.Context, string, int64) error { return
 
 func (countingRegistrar) NodeWithdrawn(context.Context, string, int64, string) error { return nil }
 
+func (countingRegistrar) RecordUpgradeClaim(context.Context, string, int64, string) error { return nil }
+
 func (countingRegistrar) ForgetEveryNode(context.Context) error { return nil }
 
 func (countingRegistrar) BumpDispatch(context.Context, string) (int64, error) { return 0, nil }

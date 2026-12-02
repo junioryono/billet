@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/lease"
@@ -187,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 73
+	Version = 74
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -978,7 +979,23 @@ const (
 	// this command answers Probes, which an older plane, never sending it, never decodes.
 	// MinVersion does not move.
 	VersionHomesProbe = 73
+
+	// VersionUpgradeClaim is the version from which a node reports its host's
+	// upgrade claim (POST /v1/nodes/{node}/upgrade-claim, UpgradeClaimRequest) once it
+	// has registered and every UpgradeClaimEvery after, so a rollout shows a host a
+	// cordoned transaction left claimed, with the command that clears it, and refuses
+	// a retry the host would refuse (#1256).
+	//
+	// REPORTED, NOT REFUSED, IN BOTH DIRECTIONS: a node sends it only at this version,
+	// since an older plane has no such route, and a plane that has heard nothing from a
+	// node reads its claim as unknown, which refuses nothing. MinVersion does not move.
+	VersionUpgradeClaim = 74
 )
+
+// UpgradeClaimEvery is how often a node reports its host's upgrade claim: often
+// enough that a claim an operator's resume released stops refusing a retry within
+// a minute, and a report the plane writes to its ledger only when it changes.
+const UpgradeClaimEvery = 30 * time.Second
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.
 type Range struct {
@@ -1794,6 +1811,21 @@ type CommandResult struct {
 
 	// Workspace is a workspace or golden command's answer (VersionWorkspaces).
 	Workspace *WorkspaceResult `json:"workspace,omitempty"`
+}
+
+// UpgradeClaimRequest is a node's report of its host's upgrade claim
+// (VersionUpgradeClaim): internal/upgradeclaim's words in the wire's own shape, so
+// the wire keeps its encoding whatever that package grows.
+type UpgradeClaimRequest struct {
+	State       string `json:"state"`
+	Kind        string `json:"kind,omitempty"`
+	Dir         string `json:"dir,omitempty"`
+	Step        string `json:"step,omitempty"`
+	Failure     string `json:"failure,omitempty"`
+	RolloutID   string `json:"rollout_id,omitempty"`
+	FromVersion string `json:"from_version,omitempty"`
+	ToVersion   string `json:"to_version,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 // MemoryGuard is a node's memory guard as its registration states it (#754).

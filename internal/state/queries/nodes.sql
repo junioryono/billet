@@ -35,9 +35,29 @@ SELECT name, live, node_release, wire_min, wire_max, wire_version, epoch,
 -- reader that proves a node's receipt names the process the controller knows.
 -- Offline hosts included: a row outlives the connection, and a reader compares
 -- the incarnation, not the liveness.
-SELECT name, live, epoch, incarnation, node_release, node_digest, highest_release
+--
+-- WITH THE UPGRADE CLAIM ITS NODE LAST REPORTED (#1256), and the epoch it was
+-- reported under, which a reader compares with the row's own.
+SELECT name, live, epoch, incarnation, node_release, node_digest, highest_release,
+       upgrade_claim, upgrade_claim_epoch
   FROM nodes
  ORDER BY name;
+
+-- name: ReadNodeUpgradeClaim :one
+-- One host's registration epoch and the upgrade claim its node last reported,
+-- with the epoch it was reported under, for the retry that is refused while the
+-- current registration reports the claim held (#1256). sql.ErrNoRows is a host
+-- that was never registered.
+SELECT epoch, upgrade_claim, upgrade_claim_epoch FROM nodes WHERE name = @name;
+
+-- name: RecordNodeUpgradeClaim :execrows
+-- Keep the upgrade claim a host's node reported (#1256).
+--
+-- FENCED ON THE EPOCH: a report is the registration's that made it, so one that
+-- arrives after the host registered again matches nothing, and zero rows is the
+-- caller's answer that the fence moved.
+UPDATE nodes SET upgrade_claim = @upgrade_claim, upgrade_claim_epoch = epoch
+ WHERE name = @name AND epoch = @epoch;
 
 -- name: ReadNodeHighestRelease :one
 -- The newest release one host has registered with, for the registration that is
