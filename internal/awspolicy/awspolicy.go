@@ -466,6 +466,10 @@ type Inputs struct {
 	// an application's browser contexts in their bucket (#1023): only a controller seals
 	// and keeps a version, and a node holds none.
 	BrowserContexts *BrowserContexts
+	// Homes, when non-nil, adds the statements the CONTROL PLANE needs to make and prove
+	// workspace owners' homes on EFS and mint each one's credential (#1176, #1177): only a
+	// controller holds them, and a node holds only the credential it is handed.
+	Homes *Homes
 	// Identity, when non-nil, adds the statements a CONTROL PLANE needs to read
 	// and publish this deployment's identity material. Only a controller ever gets
 	// these: a node holds no App key and no certificate authority.
@@ -744,6 +748,15 @@ func (in Inputs) Build() (Policy, error) {
 
 	if in.BrowserContexts != nil {
 		stmts, err := browserContextStatements(partition, suffix, in.Region, in.Owner, *in.BrowserContexts)
+		if err != nil {
+			return Policy{}, err
+		}
+
+		p.Statement = append(p.Statement, stmts...)
+	}
+
+	if in.Homes != nil {
+		stmts, err := homesStatements(partition, *in.Homes)
 		if err != nil {
 			return Policy{}, err
 		}
