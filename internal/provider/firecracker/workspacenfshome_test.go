@@ -46,6 +46,8 @@ func (s *servedTunnel) drop() {
 
 // newServedTunnel is a tunnel whose last listener is closed with the test.
 func newServedTunnel(t *testing.T) *servedTunnel {
+	t.Helper()
+
 	s := &servedTunnel{each: make(chan struct{}, 16)}
 	t.Cleanup(s.drop)
 
