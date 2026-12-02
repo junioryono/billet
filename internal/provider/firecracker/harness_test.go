@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -429,6 +430,24 @@ type fakeDisk struct {
 	onCloneGolden func()
 	// goldens are the golden disk names published and not withdrawn.
 	goldens map[string]bool
+	// snapshots are the generations left on builders' clones, as "clone@generation":
+	// what a `snap create` whose answer was lost leaves (snapshotLost). generations are
+	// the names PublishRoot was asked to create, removedGenerations the removals asked
+	// for by name, removeGenerationErr fails each, and discardedHolding every clone a
+	// discard moved while it still carried one, which the store's trash then refuses.
+	snapshots           map[string]bool
+	snapshotLost        bool
+	generations         []string
+	removedGenerations  []string
+	removeGenerationErr error
+	discardedHolding    []string
+	// carried are the snapshots a successful publication carried into its golden from
+	// the clone beside the one it created.
+	carried []string
+	// generationTaken has PublishRoot find its generation already on the clone.
+	generationTaken bool
+	// nextGeneration is what NameGeneration answers, fakeGeneration when empty.
+	nextGeneration string
 	// publishedMeta is what each publication labelled its golden with.
 	publishedMeta []map[string]string
 
@@ -649,12 +668,58 @@ func (d *fakeDisk) GoldenNameFree(context.Context, string) error {
 	return d.nameErr
 }
 
-func (d *fakeDisk) PublishRoot(_ context.Context, name, golden string, meta map[string]string) (string, error) {
+func (d *fakeDisk) FreeGeneration(context.Context, string, time.Time) (string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	if d.nextGeneration != "" {
+		return d.nextGeneration, nil
+	}
+
+	return fakeGeneration, nil
+}
+
+func (d *fakeDisk) PublishRoot(_ context.Context, name, golden, generation string, meta map[string]string) (string,
+	error,
+) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.generations = append(d.generations, name+"@"+generation)
+
+	if d.generationTaken {
+		if d.snapshots == nil {
+			d.snapshots = map[string]bool{}
+		}
+
+		d.snapshots[name+"@"+generation] = true
+
+		return "", fmt.Errorf("%w: rbd: failed to create snapshot: (17) File exists", ErrGenerationTaken)
+	}
+
+	// THE CLUSTER APPLIED THE SNAPSHOT AND ITS ANSWER WAS LOST: the clone carries it, and
+	// the publication answers an error (#1267).
+	if d.snapshotLost {
+		if d.snapshots == nil {
+			d.snapshots = map[string]bool{}
+		}
+
+		d.snapshots[name+"@"+generation] = true
+
+		return "", errors.New("ceph: snapshot the root disk: rbd did not answer: context deadline exceeded")
+	}
+
 	if d.publishErr != nil {
 		return "", d.publishErr
+	}
+
+	// A RENAME CARRIES EVERY SNAPSHOT THE CLONE HAS INTO THE GOLDEN: one an earlier
+	// attempt left, unsettled, rides into the published golden.
+	for s := range d.snapshots {
+		if strings.HasPrefix(s, name+"@") {
+			d.carried = append(d.carried, s)
+			delete(d.snapshots, s)
+		}
 	}
 
 	d.publishedMeta = append(d.publishedMeta, meta)
@@ -671,10 +736,48 @@ func (d *fakeDisk) PublishRoot(_ context.Context, name, golden string, meta map[
 
 	d.goldens[golden] = true
 
-	ref := golden + "@" + fakeGeneration
+	ref := golden + "@" + generation
 	d.published = append(d.published, name+" -> "+ref)
 
 	return ref, d.publishRefErr
+}
+
+func (d *fakeDisk) RemoveRootGeneration(_ context.Context, name, generation string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.removedGenerations = append(d.removedGenerations, name+"@"+generation)
+
+	if d.removeGenerationErr != nil {
+		return d.removeGenerationErr
+	}
+
+	delete(d.snapshots, name+"@"+generation)
+
+	return nil
+}
+
+// captureState is what the disk holds and was asked of a capture's generations.
+type captureState struct {
+	snapshots, generations, removed, discardedHolding, carried []string
+}
+
+func (d *fakeDisk) captureState() captureState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	state := captureState{
+		generations: slices.Clone(d.generations), removed: slices.Clone(d.removedGenerations),
+		discardedHolding: slices.Clone(d.discardedHolding), carried: slices.Clone(d.carried),
+	}
+
+	for s := range d.snapshots {
+		state.snapshots = append(state.snapshots, s)
+	}
+
+	slices.Sort(state.snapshots)
+
+	return state
 }
 
 func (d *fakeDisk) WithdrawRoot(_ context.Context, ref, name string) error {
@@ -777,6 +880,12 @@ func (d *fakeDisk) DiscardRoot(_ context.Context, name string) error {
 	defer d.mu.Unlock()
 
 	d.discarded = append(d.discarded, name)
+
+	for s := range d.snapshots {
+		if strings.HasPrefix(s, name+"@") {
+			d.discardedHolding = append(d.discardedHolding, s)
+		}
+	}
 
 	if d.onDiscard != nil {
 		d.onDiscard()

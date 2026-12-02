@@ -136,9 +136,11 @@ type Provider struct {
 	lifecycleOnce sync.Once
 	lifecycleGate *semaphore.Weighted
 
-	// claimsMu stands in front of the claims flock inside this process; see
-	// lockClaims.
-	claimsMu sync.Mutex
+	// claimsGate stands in front of the claims flock inside this process, one holder at
+	// a time, waited for within the caller's context; see lockClaims. Built on first
+	// use, as lifecycleGate is.
+	claimsOnce sync.Once
+	claimsGate *semaphore.Weighted
 
 	// egress puts each guest's network policy on its tap; nil refuses a listed one.
 	egress *egress.Host
@@ -856,13 +858,13 @@ func (p *Provider) start(
 	// A uid and a device name are allocated rather than derived, so teardown can only
 	// find them again by reading what this recorded — and it has to be readable
 	// before the first thing that would need releasing exists.
-	res, err := p.claimResources(j)
+	res, err := p.claimResources(ctx, j)
 	if err != nil {
 		return nil, errors.Join(err, j.remove())
 	}
 
-	if res, err = p.claimCPUs(j, res, spec.VCPU); err != nil {
-		return nil, errors.Join(err, p.unwindBeforeClone(j, res))
+	if res, err = p.claimCPUs(ctx, j, res, spec.VCPU); err != nil {
+		return nil, errors.Join(err, p.unwindBeforeClone(ctx, j, res))
 	}
 
 	// AND A WORKSPACE'S NETWORK, RECORDED BEFORE ANY OF IT IS MADE, so a teardown after a
@@ -870,7 +872,7 @@ func (p *Provider) start(
 	if spec.Workspace != nil {
 		rec, err := p.workspaceRecordFor(res, network, spec)
 		if err != nil {
-			return nil, errors.Join(err, p.unwindBeforeClone(j, res))
+			return nil, errors.Join(err, p.unwindBeforeClone(ctx, j, res))
 		}
 
 		res.Workspace = &rec
@@ -880,7 +882,7 @@ func (p *Provider) start(
 		}
 
 		if err := p.writeResources(j, res); err != nil {
-			return nil, errors.Join(err, p.unwindBeforeClone(j, res))
+			return nil, errors.Join(err, p.unwindBeforeClone(ctx, j, res))
 		}
 	}
 
@@ -897,7 +899,7 @@ func (p *Provider) start(
 	// than at an artifact somebody can go and look at.
 	image, err := p.resolveRoot(ctx, spec)
 	if err != nil {
-		return nil, errors.Join(err, p.unwindBeforeClone(j, res))
+		return nil, errors.Join(err, p.unwindBeforeClone(ctx, j, res))
 	}
 
 	spec.Image = image
@@ -909,7 +911,7 @@ func (p *Provider) start(
 	// than at launch.
 	kernel, err := p.kernelFor(ctx, spec.Image)
 	if err != nil {
-		return nil, errors.Join(err, p.unwindBeforeClone(j, res))
+		return nil, errors.Join(err, p.unwindBeforeClone(ctx, j, res))
 	}
 
 	cloneStarted := time.Now()
@@ -2290,6 +2292,15 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 		return errors.Join(failures...)
 	}
 
+	// A CAPTURE'S GENERATION BEFORE THE DISK, by the name the record holds, so the clone
+	// the discard moves to the trash carries no snapshot the trash would refuse it for
+	// (#1267); one that would not go keeps the jail, as a discard that fails does.
+	if err := p.removeCaptureGenerations(ctx, j, res); err != nil {
+		failures = append(failures, err)
+
+		return errors.Join(failures...)
+	}
+
 	// BEFORE REMOVING THE JAIL OR ITS CLAIMS. The jail is the durable evidence
 	// that this lease still owns a root clone. If Ceph is unavailable and the
 	// discard fails, retaining it makes List report the lease and gives a later
@@ -2318,7 +2329,7 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 	// legitimately taken this uid or device name in the gap. Deleting it by name
 	// alone would then free a live claim and hand a running microVM's uid to the
 	// launch after it.
-	if err := p.releaseResources(releasable(res, keep), j.id); err != nil {
+	if err := p.releaseResources(ctx, releasable(res, keep), j.id); err != nil {
 		failures = append(failures, err)
 	}
 
@@ -2620,14 +2631,20 @@ const exitWait = 5 * time.Second
 
 // unwindBeforeClone releases bookkeeping established before any host device,
 // cgroup or root disk could exist.
-func (p *Provider) unwindBeforeClone(j jail, res resources) error {
+//
+// ON A FRESH CONTEXT, BOUNDED, as unwind's: the usual reason a launch failed is that
+// its caller's ended, and the claims lock waits only within the context it is given.
+func (p *Provider) unwindBeforeClone(ctx context.Context, j jail, res resources) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.bootWait)
+	defer cancel()
+
 	if err := j.remove(); err != nil {
 		return err
 	}
 	if err := p.syncDir(filepath.Dir(j.dir())); err != nil {
 		return fmt.Errorf("firecracker: sync removal of the failed jail %s: %w", j.dir(), err)
 	}
-	if err := p.releaseResources(res, j.id); err != nil {
+	if err := p.releaseResources(ctx, res, j.id); err != nil {
 		return err
 	}
 
@@ -2707,6 +2724,14 @@ func (p *Provider) unwind(
 	// THE JAIL STAYS UNTIL THE DISK IS GONE. A correlated Ceph failure can make
 	// both the launch and this cleanup fail; preserving the owner marker and claims
 	// is what turns that from an unattributable RBD orphan into retryable custody.
+	// A launch captures nothing, so its record names no capture's generation; one that
+	// did is removed first all the same, as Destroy removes it.
+	if err := p.removeCaptureGenerations(ctx, j, res); err != nil {
+		failures = append(failures, err)
+
+		return errors.Join(failures...)
+	}
+
 	if err := p.disk.DiscardRoot(ctx, spec.Name); err != nil {
 		failures = append(failures, fmt.Errorf("firecracker: discard the root disk of %s after a "+
 			"failed launch: %w", spec.Name, err))
@@ -2722,7 +2747,7 @@ func (p *Provider) unwind(
 	// let another launch take the uid a live VMM is running as — and each release
 	// checks the claim still names THIS jail, since the jail is gone by now and a
 	// concurrent launch may have legitimately reaped and re-taken it.
-	if err := p.releaseResources(releasable(res, keep), j.id); err != nil {
+	if err := p.releaseResources(ctx, releasable(res, keep), j.id); err != nil {
 		failures = append(failures, err)
 	}
 

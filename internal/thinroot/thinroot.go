@@ -33,6 +33,7 @@ type Store interface {
 	Origins(ctx context.Context, prefix string) ([]string, error)
 	DiscardRoot(ctx context.Context, name string) error
 	PurgeTrash(ctx context.Context) (int, error)
+	RemoveRootGeneration(ctx context.Context, name, generation string) error
 }
 
 // lockFile is the lock beside the registry that every process serialises on.
@@ -212,6 +213,14 @@ func (d *Disk) KernelFor(ctx context.Context, image, generation string) (string,
 
 // GenerationGone asks the store, whose errors CloneRoot wraps.
 func (d *Disk) GenerationGone(err error) bool { return d.store.GenerationGone(err) }
+
+// RemoveRootGeneration removes a capture's generation from a builder's root disk clone
+// in the store (#1267). A thin volume is never captured, but a clone made before the node
+// moved to a root pool may have been, and its teardown removes what its capture recorded
+// before the clone is discarded, as DiscardRoot discards such a clone.
+func (d *Disk) RemoveRootGeneration(ctx context.Context, name, generation string) error {
+	return d.store.RemoveRootGeneration(ctx, name, generation)
+}
 
 // PurgeTrash purges the store's trash, where released origins and the RBD clones of
 // a node's earlier root disks go.

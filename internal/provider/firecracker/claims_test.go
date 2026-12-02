@@ -58,7 +58,7 @@ func TestConcurrentLaunchesNeverShareAUIDOrADevice(t *testing.T) {
 				return
 			}
 
-			res, err := h.p.claimResources(j)
+			res, err := h.p.claimResources(t.Context(), j)
 
 			mu.Lock()
 			defer mu.Unlock()
@@ -118,7 +118,7 @@ func TestAClaimAlwaysNamesItsJailTheMomentItExists(t *testing.T) {
 		t.Fatalf("claim: %v", err)
 	}
 
-	res, err := h.p.claimResources(j)
+	res, err := h.p.claimResources(t.Context(), j)
 	if err != nil {
 		t.Fatalf("claimResources: %v", err)
 	}
@@ -158,7 +158,7 @@ func TestReleasingAClaimSomebodyElseNowHoldsLeavesItAlone(t *testing.T) {
 		t.Fatalf("claim: %v", err)
 	}
 
-	res, err := h.p.claimResources(first)
+	res, err := h.p.claimResources(t.Context(), first)
 	if err != nil {
 		t.Fatalf("claimResources: %v", err)
 	}
@@ -176,7 +176,7 @@ func TestReleasingAClaimSomebodyElseNowHoldsLeavesItAlone(t *testing.T) {
 		}
 	}
 
-	if err := h.p.releaseResources(res, first.id); err != nil {
+	if err := h.p.releaseResources(t.Context(), res, first.id); err != nil {
 		t.Fatalf("releaseResources: %v", err)
 	}
 

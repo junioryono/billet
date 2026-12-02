@@ -7,12 +7,15 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 )
@@ -26,6 +29,9 @@ type Env struct {
 	Stderr io.Writer
 	Stdin  io.Reader
 	Getenv func(string) string
+	// RefusalMark is the RefusalMarkEnv this process was handed, taken out of its
+	// environment before any command ran, so no billet it starts inherits it.
+	RefusalMark string
 }
 
 // Command is one entry of the command tree. Run is handed the env the
@@ -39,6 +45,55 @@ type Command struct {
 // Tree is the commands the binary dispatches, built over the lifecycle so the
 // two long-running roles can close over it.
 type Tree func(lc *Lifecycle) []Command
+
+// ErrorPrefix begins the line Main writes a failed command's error on, the last
+// thing a failing billet says.
+const ErrorPrefix = "billet: "
+
+// RefusalMarkEnv names the mark a parent that runs another billet, and keeps all
+// it says, hands it: Main writes the mark on a line of its own, after a newline
+// of its own, just before a failed command's error, so the parent can tell the
+// error from everything said before it, a line beginning ErrorPrefix included
+// (#1255). A value that is not a mark NewRefusalMark could have made is ignored.
+const RefusalMarkEnv = "BILLET_REFUSAL_MARK"
+
+// refusalMarkPrefix and the 32 lowercase hex digits that follow it are a contract
+// between releases: the release running an upgrade makes the mark and the
+// candidate it upgrades to checks it, so a change to either shape makes every
+// candidate's refusal be read by its last line instead.
+const refusalMarkPrefix = "billet-refusal-"
+
+// NewRefusalMark is a fresh mark for RefusalMarkEnv, unguessable so nothing a
+// command prints can pass for it.
+func NewRefusalMark() string {
+	var token [16]byte
+
+	// crypto/rand.Read never fails: the runtime ends the process first.
+	_, _ = rand.Read(token[:])
+
+	return refusalMarkPrefix + hex.EncodeToString(token[:])
+}
+
+// TakeRefusalMark is the RefusalMarkEnv this process was handed, taken out of its
+// environment so no billet it starts inherits it and writes it inside this one's
+// refusal. cmd/billet's main calls it before any command runs.
+func TakeRefusalMark() string {
+	mark := os.Getenv(RefusalMarkEnv)
+	_ = os.Unsetenv(RefusalMarkEnv)
+
+	return mark
+}
+
+// refusalMark is the mark env was handed, or empty for anything NewRefusalMark
+// could not have made.
+func refusalMark(env Env) string {
+	token, ok := strings.CutPrefix(env.RefusalMark, refusalMarkPrefix)
+	if !ok || len(token) != 32 || strings.Trim(token, "0123456789abcdef") != "" {
+		return ""
+	}
+
+	return env.RefusalMark
+}
 
 // Main runs the command args name and returns the status the process exits
 // with: 0 for success and for an explicit request for help, the status a
@@ -58,7 +113,13 @@ func Main(args []string, env Env, tree Tree, exit func(int)) int {
 		return coded.Code
 	}
 
-	fmt.Fprintf(env.Stderr, "billet: %v\n", err)
+	// ONE WRITE WITH THE MARK, so nothing another goroutine writes lands between
+	// the mark and the error it marks.
+	if mark := refusalMark(env); mark != "" {
+		fmt.Fprintf(env.Stderr, "\n%s\n%s%v\n", mark, ErrorPrefix, err)
+	} else {
+		fmt.Fprintf(env.Stderr, "%s%v\n", ErrorPrefix, err)
+	}
 
 	return ExitStatus(err)
 }
