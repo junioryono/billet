@@ -293,13 +293,17 @@ func TestAgentHomeFindsTheTemporariesItLeaves(t *testing.T) {
 func TestAgentHomeRedactsACredentialItCannotBound(t *testing.T) {
 	t.Parallel()
 
-	for _, in := range []string{
-		`{"access-token":["opaque-first","label]`,
-		`{"x-api-key":{"inner":{"v":"opaque-first"}}}`,
-		`{"refresh_token":"opaque-first`,
+	for in, want := range map[string]string{
+		`{"access-token":["opaque-first","label]`:                         `{"access-token":"<redacted>"`,
+		`{"x-api-key":{"inner":{"v":"opaque-first"}}}`:                    `{"x-api-key":"<redacted>"`,
+		`{"refresh_token":"opaque-first`:                                  `{"refresh_token":"<redacted>"`,
+		`{"token":[["a"],["opaque-first"]]} after`:                        `{"token":"<redacted>"`,
+		`{"token":[{"v":["a"]},"opaque-first"]}`:                          `{"token":"<redacted>"`,
+		"{\"x-api-key\": [\n  \"a\",\n  \"opaque-first\"\n]}\nlater line": `{"x-api-key": "<redacted>"`,
+		`{"token":"bounded","next":"kept"}`:                               `{"token":"<redacted>","next":"kept"}`,
 	} {
-		if got := redactText("before " + in); strings.Contains(got, "opaque-first") || !strings.HasPrefix(got, "before ") {
-			t.Errorf("%s redacted as %s", in, got)
+		if got := redactText("before " + in); got != "before "+want {
+			t.Errorf("%q redacted as %q, want %q", in, got, "before "+want)
 		}
 	}
 }
@@ -964,19 +968,20 @@ func TestAgentHomeRedactsWhatAGuestShowedOfACredential(t *testing.T) {
 	in := `ceph rw,name=billet-home-x,secret=AQBxyz==,ms_mode=secure` + "\n" +
 		`{"claudeAiOauth":{"accessToken":"sk-ant-oat01-abcdefghijklmnop","refreshToken":"rt-with-\"quote\"-def",` +
 		`"expiresAt":1}}` + "\n" +
-		`{"tokens":{"id_token":"eyJhbGc.eyJzdWI.c2ln","access_token":"opaque-at","refresh_token":"rt_1"}}` + "\n" +
 		`{"OPENAI_API_KEY":"sk-proj-abcdefghijklmnopqrst","fsid":"f","key":"AQBkey=="}` + "\n" +
 		`Authorization: Bearer tok-in-a-header` + "\n" +
 		`a bare eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig in a log line` + "\n" +
 		"\x1b[1;34m\"session_token\"\x1b[0m\x1b[1;39m: \x1b[0;32m\"colour-tok\"\x1b[0m" + "\n" +
 		"[client.billet-home-x]\n\tkey = AQBkeyringvalueAAAAAAAAAAAAAAAAAAAAAAAAAA==\n" +
 		`{"aws":{"secret_access_key":"wJalrXUt"}}` + "\n" +
-		// PRINTED, a hyphenated name and a list, which only the text's patterns see.
-		`{"access-token":["printedvalue51"],"db.password":"printedvalue52","refreshes":3}` + "\n" +
-		// A CLOSING BRACKET OR BRACE INSIDE A QUOTED VALUE does not end the value early.
-		`{"db.credential":{"v":"printedvalue53}leak53"},"x-api-key":["leak54]x","printedvalue55"]}` + "\n" +
 		// A KEY ALONE, as `ceph auth print-key` prints one: 28 bytes, 40 characters.
-		"AQBCYXJlS2V5T2ZUd2VudHlFaWdodEJ5dGVzIQ==" + "\n"
+		"AQBCYXJlS2V5T2ZUd2VudHlFaWdodEJ5dGVzIQ==" + "\n" +
+		// PRINTED under a dotted name, which only the text's patterns see.
+		`{"db.password":"printedvalue52","refreshes":3}` + "\n" +
+		// LAST, since a credential's list or object takes the rest of the text with it.
+		`{"tokens":{"id_token":"eyJhbGc.eyJzdWI.c2ln","access_token":"opaque-at","refresh_token":"rt_1"}}` + "\n" +
+		`{"access-token":["printedvalue51"]}` + "\n" +
+		`{"db.credential":{"v":"printedvalue53}leak53"},"x-api-key":["leak54]x","printedvalue55"]}` + "\n"
 
 	// AS THE HARNESS KEEPS IT: the guest's output inside a recorded JSON document.
 	recorded, err := json.Marshal(map[string]any{"a": map[string]any{"output": in, "exit": 0}, "request": "001.json"})

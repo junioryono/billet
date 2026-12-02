@@ -61,15 +61,13 @@ var secretPatterns = []struct {
 	{regexp.MustCompile(`\bsecret=[^,\s"]*`), "secret=<redacted>"},
 	{
 		// ANY FIELD NAMED FOR A CREDENTIAL, under any prefix and spelling (session_token,
-		// secret_access_key, OPENAI_API_KEY, x-api-key, db.password), whose value is a
-		// string, a list or an object with nothing nested: the value whole. A container's
-		// quoted strings are taken whole, so a `]` or `}` inside one does not end it. A
-		// container that does not close as a flat one (cut off, or nested) is taken to the end
-		// of the text, and a string cut off likewise: whatever follows a credential's name and
-		// cannot be bounded is the credential's.
+		// secret_access_key, OPENAI_API_KEY, x-api-key, db.password): a string value whole,
+		// and a list or an object, or a string cut off, with everything after it to the end of
+		// the text. A container is never matched for its end, which nesting, a quoted bracket or
+		// a cut can each fool; what follows it in the guest's output is lost, which is the
+		// price, since the probe's own result lines are read before anything is redacted.
 		regexp.MustCompile(`(?i)("[a-z0-9_.\-]*(?:key|token|secret|password|credential)[a-z0-9_.\-]*"\s*:\s*)` +
-			`(?:"(?:[^"\\]|\\.)*"|\[(?:"(?:[^"\\]|\\.)*"|[^\]"])*\]|\{(?:"(?:[^"\\]|\\.)*"|[^{}"])*\}|` +
-			`["\[{][\s\S]*)`),
+			`(?:"(?:[^"\\]|\\.)*"|["\[{][\s\S]*)`),
 		`${1}"<redacted>"`,
 	},
 	{regexp.MustCompile(`(?im)^(\s*key\s*=\s*)\S+`), "${1}<redacted>"},

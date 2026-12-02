@@ -958,7 +958,14 @@ func unshape(ctx context.Context, g *agentHomeGuest) error {
 	}
 
 	out, err := exec.CommandContext(ctx, "tc", "qdisc", "show", "dev", g.tap).CombinedOutput()
-	if err != nil {
+
+	switch {
+	case err != nil && strings.Contains(string(out), "Cannot find device"):
+		// A TAP THAT IS GONE CARRIES NO SHAPING, on the kernel's word.
+		g.shaped = false
+
+		return nil
+	case err != nil:
 		return fmt.Errorf("could not tell whether %s is still shaped: %w", g.tap, err)
 	}
 
@@ -1094,8 +1101,10 @@ func serveControl(t *testing.T, dir string, guests map[string]*agentHomeGuest, s
 			continue
 		}
 
+		// A NUMBER IS USED ONCE A RUN: one published again is recorded and never answered, so
+		// the answer its first request was given stays as it was.
 		if done[name] {
-			answer(t, dir, name, record, map[string]any{"error": "this request number was served already; take the next"})
+			record(map[string]string{"event": "refused", "request": name, "why": "its number was served already"})
 
 			continue
 		}
