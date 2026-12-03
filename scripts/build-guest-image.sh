@@ -1594,7 +1594,8 @@ fetch() {
 		code=${answer##*$'\n'}
 		if [ "$code" = 200 ] && [ "$got" -eq 0 ]; then
 			rm -f "$fetch_gave_up"
-			printf '%s' "${answer%$'\n'*}"
+			# A VALUE NOT WRITTEN WHOLE IS NOT READ: a caller writing it to a file is told.
+			printf '%s' "${answer%$'\n'*}" || return 1
 			return 0
 		fi
 		if [ "$code" = 404 ]; then
@@ -2000,7 +2001,7 @@ start_agent() {
 	# NO REQUEST BUT THIS START'S: one a golden or an earlier start left would otherwise be
 	# read by a restart of the unit whatever this start decides, and one that cannot be
 	# removed starts no agent.
-	if ! rm -f "$request" "$request.tmp"; then
+	if ! rm -f "$request" "$request.tmp" "$request.prompt"; then
 		log "an earlier coding agent's request could not be removed, so no coding agent starts"
 		return 0
 	fi
@@ -2061,16 +2062,58 @@ start_agent() {
 			resume=true
 		fi
 	fi
+	# WHAT A SCHEDULED RUN'S AGENT IS ASKED (#1321), only where its conversation begins:
+	# optional keys, absent for every workspace a person opened, asked again after a fresh
+	# token when the read gets no answer, as the conversation is. The prompt is read into a
+	# file and from it whole, since $(...) drops its trailing newlines.
+	local prompt="$request.prompt" prompt_read=3 mode="" mode_read=3
+	if ! (umask 077 && : >"$prompt"); then
+		log "the coding agent's prompt could not be written, so it does not start"
+		return 0
+	fi
+	if [ -n "$conversation" ] && [ "$resume" = false ]; then
+		while :; do
+			prompt_read=0
+			fetch agent-prompt >"$prompt" 2>/dev/null || prompt_read=$?
+			if [ "$prompt_read" -eq 0 ] || [ "$prompt_read" -eq 3 ]; then
+				break
+			fi
+			remint
+			sleep 5
+		done
+		while [ "$prompt_read" -eq 0 ]; do
+			mode_read=0
+			mode=$(fetch agent-permission-mode 2>/dev/null) || mode_read=$?
+			if [ "$mode_read" -eq 0 ] || [ "$mode_read" -eq 3 ]; then
+				break
+			fi
+			remint
+			sleep 5
+		done
+	fi
+	if [ "$prompt_read" -ne 0 ] && ! : >"$prompt"; then
+		log "the coding agent's prompt could not be written, so it does not start"
+		return 0
+	fi
+	if [ "$mode_read" -ne 0 ]; then
+		mode=
+	fi
 	if ! jq -n --arg checkout "$workspace_checkout" --arg name "$name" --arg conversation "$conversation" \
-		--argjson home "$home" --argjson resume "$resume" \
+		--argjson home "$home" --argjson resume "$resume" --rawfile prompt "$prompt" --arg mode "$mode" \
 		'{checkout: $checkout, name: $name} + (if $conversation == "" then {} else {conversation: $conversation} end) +
-			(if $resume then {resume: true} else {} end) + (if $home then {home: true} else {} end)' >"$request.tmp" ||
+			(if $resume then {resume: true} else {} end) + (if $home then {home: true} else {} end) +
+			(if $prompt == "" then {} else {prompt: $prompt} end) +
+			(if $mode == "" then {} else {permission_mode: $mode} end)' >"$request.tmp" ||
 		! chmod 0644 "$request.tmp" || ! mv -f "$request.tmp" "$request"; then
 		if ! rm -f "$request.tmp"; then
 			log "what was written of the coding agent's start could not be removed"
 		fi
 		log "the coding agent's start could not be written, so it does not start"
+		rm -f "$prompt"
 		return 0
+	fi
+	if ! rm -f "$prompt"; then
+		log "the coding agent's prompt could not be removed after its start was written"
 	fi
 	if systemctl restart --no-block billet-guest-coding-agent.service 2>/dev/null; then
 		log "starting the coding agent"

@@ -463,6 +463,22 @@ linters:
             - pkg: "os/exec"
               desc: "internal/application is words a ledger writer imports, and runs no program (#1025)."
 
+        # A SCHEDULE'S WORDS ARE A LEAF (#1321). The ledger writer fires and admits by
+        # them, the controller carries a run out in them and the API answers in them,
+        # so whatever this imported each would; the standard library only.
+        schedule:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/schedule/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/schedule$
+          deny:
+            - pkg: "net"
+              desc: "internal/schedule is words a ledger writer imports, and reaches no network (#1321)."
+            - pkg: "os/exec"
+              desc: "internal/schedule is words a ledger writer imports, and runs no program (#1321)."
+
         # A BROWSER SESSION'S WORDS ARE A LEAF (#1022). The ledger writer, the
         # controller that carries a session out and the API that answers it all name
         # one through internal/browser, so whatever it imported each would; the
@@ -1218,6 +1234,7 @@ linters:
             - github.com/junioryono/billet/internal/browser$
             - github.com/junioryono/billet/internal/guestclone$
             - github.com/junioryono/billet/internal/jobrecord$
+            - github.com/junioryono/billet/internal/schedule$
             - github.com/junioryono/billet/internal/webauth$
             - github.com/junioryono/billet/internal/workspace$
             - github.com/junioryono/billet/internal/workspacesecret$
@@ -1636,6 +1653,8 @@ linters:
           msg: "Build the workspace controller through internal/app (ADR-015)."
         - pattern: '^browserctl\.(New|NewRequests)$'
           msg: "Build the browser session controller through internal/app (ADR-015)."
+        - pattern: '^schedulectl\.New$'
+          msg: "Build the schedule controller through internal/app (ADR-015)."
         - pattern: '^sshattach\.New$'
           msg: "Build the SSH gateway through internal/app, which gives it the authority that decides who may attach (ADR-015, ADR-038)."
         - pattern: '^alloc\.New$'
@@ -1763,6 +1782,11 @@ linters:
         linters:
           - forbidigo
         text: 'forbidden because "Build the browser session controller through internal/app'
+
+      - path: (^|/)internal/(app|schedulectl)/[^/]+\.go$
+        linters:
+          - forbidigo
+        text: 'forbidden because "Build the schedule controller through internal/app'
 
       - path: (^|/)internal/(app|sshattach)/[^/]+\.go$
         linters:

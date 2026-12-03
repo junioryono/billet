@@ -100,8 +100,19 @@ const ClockTolerance = time.Second
 // repository and the service that says what became of it (ClonesCheckout); 4, that
 // receiver mounting its owner's home (ReceivesHome); 5, its checkout service's hold, and
 // its agent's copy of a fork's view (ForksCheckout); 6, that receiver holding the
-// workspace's repository token, and git's helper reading it there (ReceivesToken).
-const BarrierRevision = 6
+// workspace's repository token, and git's helper reading it there (ReceivesToken); 7, its
+// start asking its coding agent a scheduled run's prompt (TakesAgentTask).
+const BarrierRevision = 7
+
+// TaskRevision is the first revision whose guest reads a scheduled run's prompt and
+// permission mode from its metadata and starts its coding agent asked it, through
+// `billet guest agent exec` (#1321). A golden captured before is the same image's billet
+// and start, so it would start its agent asked nothing.
+const TaskRevision = 7
+
+// TakesAgentTask reports whether a fork whose barrier ran revision asks its coding agent a
+// scheduled run's prompt: one that does not is refused such a start before it is released.
+func TakesAgentTask(revision int) bool { return revision >= TaskRevision }
 
 // SecretsRevision is the first revision whose guest starts the receiver of a workspace's
 // secrets at the end of its barrier, before it answers its proof (#1008).
