@@ -105,6 +105,45 @@ type WorkspaceResponse struct {
 	// Shares is who its owner shares it with, shown to its owner alone; a person it is
 	// shared with sees only their own Role.
 	Shares []WorkspaceShare `json:"shares,omitempty"`
+	// Agent is what its coding agent is doing, AS ITS GUEST REPORTS IT (#1324), read when
+	// one workspace is shown and it runs; absent from a list and for a workspace that does
+	// not run.
+	Agent *AgentState `json:"agent,omitempty"`
+}
+
+// The words an agent's state is read in (#1324): closed sets, so nothing a guest wrote
+// reaches a reader.
+const (
+	// AgentRead is a read the guest answered; AgentUnknown one it did not, or whose answer
+	// could not be read, which says nothing of whether an agent runs.
+	AgentRead    = "read"
+	AgentUnknown = "unknown"
+
+	// AgentReportedByGuest labels every state: the guest's word, never billet's judgement.
+	AgentReportedByGuest = "guest"
+
+	// Why a read is unknown.
+	AgentWhyNotOffered  = "not_offered"  // this control plane serves no node wire to ask through
+	AgentWhyNodeTooOld  = "node_too_old" // its node's billet does not ask an agent's state
+	AgentWhyNoService   = "no_service"   // its guest serves no state: still starting, or its golden predates it
+	AgentWhyStarting    = "starting"     // its guest is not yet proved running
+	AgentWhyUnreachable = "unreachable"  // its node could not be reached, or did not answer in time
+	AgentWhyUnreadable  = "unreadable"   // its guest's answer is not one billet reads
+	AgentWhyBusy        = "busy"         // the control plane is asking as many guests as it asks at once
+)
+
+// AgentState is what a workspace's coding agent is doing, as its guest reports it: whether
+// its session is up (up, down, unknown), what its hooks last recorded (none, working,
+// waiting, finished, unknown) with the hook's event (UserPromptSubmit, Notification, Stop,
+// other) and when, by the guest's clock. Only a read the guest answered says any of them.
+type AgentState struct {
+	Read       string `json:"read"`
+	Why        string `json:"why,omitempty"`
+	ReportedBy string `json:"reported_by"`
+	Session    string `json:"session,omitempty"`
+	State      string `json:"state,omitempty"`
+	Event      string `json:"event,omitempty"`
+	At         string `json:"at,omitempty"`
 }
 
 // WorkspaceList is one person's workspaces: their own, or those shared with them.

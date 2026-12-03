@@ -154,7 +154,9 @@ func tools(ops *api.WorkspaceOps) []tool {
 				return ops.List(ctx, g, in.All)
 			}),
 		add(sdk.Tool{Name: "get_workspace", Description: "Show one of your workspaces, or one shared with you: " +
-			"its state, any request not yet carried out, and the role you reach it as.",
+			"its state, any request not yet carried out, the role you reach it as, and, while it runs, what its " +
+			"coding agent is doing as its guest reports it (agent: whether its session is up and what its hooks " +
+			"last recorded; unknown, with why, when the guest could not be asked).",
 			Annotations: &sdk.ToolAnnotations{Title: "Inspect a workspace", ReadOnlyHint: true,
 				OpenWorldHint: boolPtr(false)}},
 			func(ctx context.Context, g *webauth.Grant, in idArgs) (api.WorkspaceResponse, *api.Refusal) {

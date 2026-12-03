@@ -3,9 +3,12 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"syscall"
+	"time"
 
+	"github.com/junioryono/billet/internal/guestagentstate"
 	"github.com/junioryono/billet/internal/guestattach"
 	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -32,6 +35,8 @@ func (r *Runner) OpenStream(ctx context.Context, open nodeapi.StreamOpen) (io.Re
 		return r.openWorkspacePort(ctx, open)
 	case nodeapi.StreamWorkspaceCheckout:
 		return r.openWorkspaceCheckout(ctx, open)
+	case nodeapi.StreamWorkspaceAgent:
+		return r.openWorkspaceAgent(ctx, open)
 	case nodeapi.StreamBrowserCDP, nodeapi.StreamBrowserView, nodeapi.StreamBrowserInput:
 		return r.openBrowserStream(ctx, open)
 	case nodeapi.StreamBrowserProfile:
@@ -116,6 +121,107 @@ func (r *Runner) openWorkspaceTerminal(ctx context.Context, open nodeapi.StreamO
 
 	return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
 }
+
+// openWorkspaceAgent reaches a workspace's guest's coding agent's state service (#1324),
+// only for a compute the ledger charges to this node as a workspace, and writes the one
+// request it answers, so the plane only ever reads: what comes back is the guest's word,
+// which this process never reads.
+func (r *Runner) openWorkspaceAgent(ctx context.Context, open nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
+	instance, err := instanceOf(open.Compute)
+	if err != nil {
+		return nil, refuse(nodeapi.StreamNotFound, "the open names no compute")
+	}
+
+	computes, err := r.workspaceComputesOrUnknown(ctx)
+	if err != nil {
+		r.log.Warn("could not tell whether a relay stream names a workspace here", "compute", open.Compute,
+			"error", err)
+
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not tell which workspaces it runs")
+	}
+
+	if computes[open.Compute] != workspace.KindWorkspace {
+		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such workspace")
+	}
+
+	dialer, ok := r.provider.(provider.GuestDialer)
+	if !ok {
+		return nil, refuse(nodeapi.StreamUnavailable, "this node's backend cannot reach a workspace's guest")
+	}
+
+	stream, err := dialer.DialGuest(ctx, instance, guestagentstate.Port)
+	if err != nil {
+		r.log.Info("could not ask a workspace's guest what its agent is doing", "compute", open.Compute,
+			"error", err)
+
+		switch {
+		case errors.Is(err, provider.ErrNoGuestListener):
+			return nil, refuse(nodeapi.StreamNoListener, "nothing in the workspace is serving its agent's state")
+		case errors.Is(err, provider.ErrWorkspaceNotRunning):
+			return nil, refuse(nodeapi.StreamNotRunning, "the workspace could not be proved running yet")
+		case errors.Is(err, provider.ErrNotWorkspace):
+			return nil, refuse(nodeapi.StreamNotFound, "this node runs no such workspace")
+		default:
+			return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
+		}
+	}
+
+	if err := askAgentState(ctx, stream); err != nil {
+		_ = stream.Close()
+
+		r.log.Info("could not ask a workspace's guest what its agent is doing", "compute", open.Compute,
+			"error", err)
+
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
+	}
+
+	// THE PLANE ONLY READS: the guest's one request is this node's, and anything the plane
+	// sent would end the stream rather than reach the guest.
+	return readOnlyStream{stream}, nil
+}
+
+// agentAskBound bounds the node's write of the one request.
+const agentAskBound = 5 * time.Second
+
+// askAgentState writes the one request on stream, within agentAskBound and the open's own
+// context: a write that does not finish closes the stream, which the caller then refuses.
+func askAgentState(ctx context.Context, stream io.ReadWriteCloser) error {
+	ctx, cancel := context.WithTimeout(ctx, agentAskBound)
+	defer cancel()
+
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+	defer stop()
+
+	if err := guestagentstate.Ask(stream); err != nil {
+		return err
+	}
+
+	// A WRITE THAT FINISHED AT OR PAST ITS DEADLINE IS NOT ONE IN TIME, whether or not the
+	// close its deadline asks for has begun: the stream is closed, and the open refused.
+	deadline, _ := ctx.Deadline()
+
+	if stopped := stop(); !stopped || ctx.Err() != nil || !time.Now().Before(deadline) {
+		_ = stream.Close()
+
+		// THE OPEN'S OWN REASON when it ended, and the deadline's when only the clock says so.
+		why := context.Cause(ctx)
+		if why == nil {
+			why = context.DeadlineExceeded
+		}
+
+		return fmt.Errorf("the request was written as the open ended: %w", why)
+	}
+
+	return nil
+}
+
+// readOnlyStream is a guest's stream the plane may read and close and never write to.
+type readOnlyStream struct{ io.ReadWriteCloser }
+
+// errReadOnly is a write to a stream the plane only reads.
+var errReadOnly = errors.New("node: the plane only reads this stream")
+
+func (readOnlyStream) Write([]byte) (int, error) { return 0, errReadOnly }
 
 // openWorkspacePort reaches one of a workspace's preview ports, from inside its own
 // network namespace: the provider refuses any port the workspace does not permit, and

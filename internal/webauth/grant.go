@@ -303,6 +303,17 @@ func (g *Grant) Done() <-chan struct{} { return g.done.Done() }
 // Holds says the grant has not ended or expired.
 func (g *Grant) Holds() bool { return g.done.Err() == nil }
 
+// HoldsAt says the grant holds and its deadline (its own expiry, or the earlier end of what
+// it was made under) has not passed by now: the clock decides a deadline before the timer
+// that ends the grant has run.
+func (g *Grant) HoldsAt(now time.Time) bool {
+	if d, ok := g.done.Deadline(); ok && !now.Before(d) {
+		return false
+	}
+
+	return g.Holds()
+}
+
 // End ends the grant and every request that derives from it.
 func (g *Grant) End() { g.cancel() }
 

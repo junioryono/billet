@@ -1045,6 +1045,38 @@
         ],
         "type": "object"
       },
+      "apiwire.AgentState": {
+        "additionalProperties": false,
+        "description": "AgentState is what a workspace's coding agent is doing, as its guest reports it: whether its session is up (up, down, unknown), what its hooks last recorded (none, working, waiting, finished, unknown) with the hook's event (UserPromptSubmit, Notification, Stop, other) and when, by the guest's clock. Only a read the guest answered says any of them.",
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string"
+          },
+          "read": {
+            "type": "string"
+          },
+          "reported_by": {
+            "type": "string"
+          },
+          "session": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "read",
+          "reported_by"
+        ],
+        "type": "object"
+      },
       "apiwire.CreateWorkspaceRequest": {
         "additionalProperties": false,
         "description": "CreateWorkspaceRequest asks for a workspace.",
@@ -1174,6 +1206,17 @@
         "additionalProperties": false,
         "description": "WorkspaceResponse is a workspace as its owner is shown it. Every empty string is \"not recorded\"; the times are the ledger's, RFC 3339 in UTC. Where it runs (its host, its volume, its compute leases) is the operator's and is not shown.",
         "properties": {
+          "agent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/apiwire.AgentState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Agent is what its coding agent is doing, AS ITS GUEST REPORTS IT (#1324), read when one workspace is shown and it runs; absent from a list and for a workspace that does not run."
+          },
           "branch": {
             "description": "Branch is the branch a fork was given, and ForkedFrom the workspace it was forked from.",
             "type": "string"

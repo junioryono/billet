@@ -241,8 +241,10 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 	staleListener := stale.homeListener
 	stale.homeMu.Unlock()
 
-	if staleListener == nil {
-		t.Fatal("the held handle records no home listener, so this proves nothing")
+	// LIVE BEFORE THE DROP, the one the tunnel carries: a listener already closed would make
+	// its closed state below prove nothing.
+	if staleListener == nil || !renewed.Carrying(staleListener) {
+		t.Fatal("the held handle records no live home listener the tunnel carries, so this proves nothing")
 	}
 
 	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: "/proc/99/ns/net"}, nil }
@@ -256,14 +258,10 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 		t.Fatal("a handle proved another namespace than the VMM's is still held, or still serving its DHCP")
 	}
 
-	// AND THE HOME'S LISTENER IN IT IS CLOSED, so the tunnel carries nothing there.
-	d := net.Dialer{Timeout: 5 * time.Second}
-
-	if c, err := d.DialContext(t.Context(), "tcp4", staleListener.Addr().String()); err == nil {
-		_ = c.Close()
-
-		t.Error("the home's listener in a namespace proved stale still accepts")
-	}
+	// AND THE HOME'S LISTENER IN IT IS CLOSED, so the tunnel carries nothing there: proved by
+	// the listener's own state, never by dialing its old port, which a parallel test may have
+	// bound since (#1357). Still open, its Accept waits out the deadline instead.
+	assertListenerClosed(t, staleListener, "the home's listener in a namespace proved stale")
 
 	// THE RECOVERY THAT FOLLOWS SERVES THE VMM'S NAMESPACE, as the kernel names its pid's,
 	// and the home's tunnel is served again there, in the recovered handle.
@@ -613,5 +611,35 @@ func TestANamespaceAdmitsItsHomeOnlyOnceReleased(t *testing.T) {
 	if !strings.Contains(released, "dport 2049") || strings.Contains(heldScript, "dport 2049") {
 		t.Errorf("a released namespace admits its home %v, and a held one %v",
 			strings.Contains(released, "dport 2049"), strings.Contains(heldScript, "dport 2049"))
+	}
+}
+
+// assertListenerClosed fails t unless ln, a TCP listener, is closed now, by its own state:
+// setting a closed listener's deadline answers net.ErrClosed at once, before any wait, so a
+// close that lands later fails it, and its Accept answers the same. An open one's deadline is
+// set, and its Accept would answer the deadline's timeout or a connection.
+func assertListenerClosed(t *testing.T, ln net.Listener, what string) {
+	t.Helper()
+
+	tcp, ok := ln.(*net.TCPListener)
+	if !ok {
+		t.Fatalf("%s is a %T, not the TCP listener this check reads", what, ln)
+	}
+
+	// CLOSED NOW, not within the deadline: a close the call under test left for later
+	// would otherwise land during Accept's wait and answer the same.
+	if err := tcp.SetDeadline(time.Now().Add(200 * time.Millisecond)); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("%s is not closed: setting its deadline answered %v", what, err)
+
+		return
+	}
+
+	c, err := tcp.Accept()
+	if c != nil {
+		_ = c.Close()
+	}
+
+	if !errors.Is(err, net.ErrClosed) {
+		t.Errorf("%s is not closed: its Accept answered %v", what, err)
 	}
 }

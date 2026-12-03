@@ -522,6 +522,9 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 
 		fmt.Fprintf(out, "  conversation: %s (recorded for its agent, %s; kept %s)\n", ws.Conversation, verb, kept)
 	}
+	if ws.Agent != nil {
+		fmt.Fprintf(out, "  agent:       %s\n", describeAgent(*ws.Agent))
+	}
 	if ws.CheckoutBranch != "" {
 		fmt.Fprintf(out, "  branch:      %q, as its guest last said\n", ws.CheckoutBranch)
 	}

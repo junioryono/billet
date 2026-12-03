@@ -257,6 +257,11 @@ func TestAViewerSeesTheSharedWorkspaceAndNothingMore(t *testing.T) {
 		t.Fatalf("the viewer's read: %d %s", code, body)
 	}
 
+	// THE AGENT'S STATE IS A VIEWER'S TO SEE (#1324), labelled the guest's word.
+	if got.Agent == nil || got.Agent.ReportedBy != "guest" {
+		t.Errorf("the viewer's read of a running workspace shows its agent as %+v", got.Agent)
+	}
+
 	// NOTHING ELSE OF THE OWNER'S: their other workspace is one that does not exist.
 	if code, _, _ := getAs(t, a, hubot(t), wsID(4)); code != http.StatusNotFound {
 		t.Errorf("the owner's other workspace answered the viewer %d", code)
@@ -682,7 +687,8 @@ func TestEveryAnswerFieldIsPlacedForAGrantee(t *testing.T) {
 	shown := map[string]bool{"ID": true, "Name": true, "Repository": true, "Organisation": true, "Owner": true,
 		"Golden": true, "State": true, "Storage": true, "Request": true, "RequestedAt": true, "Branch": true,
 		"RemovalGuarded": true, "Ref": true, "Clone": true, "CheckoutBranch": true,
-		"IdleWarnedAt": true, "CreatedAt": true, "UpdatedAt": true, "DestroyedAt": true, "Role": true}
+		"IdleWarnedAt": true, "CreatedAt": true, "UpdatedAt": true, "DestroyedAt": true, "Role": true,
+		"Agent": true}
 	hidden := map[string]bool{"RequestedBy": true, "ForkedFrom": true, "TokenRefusal": true,
 		"SecretsRefusal": true, "RemovalRefusal": true, "CloneRefusal": true, "Conversation": true,
 		"ConversationResumed": true, "ConversationInHome": true, "HomeUnsettled": true, "Recovery": true,
@@ -699,6 +705,8 @@ func TestEveryAnswerFieldIsPlacedForAGrantee(t *testing.T) {
 			f.SetBool(true)
 		case reflect.Slice:
 			f.Set(reflect.MakeSlice(f.Type(), 1, 1))
+		case reflect.Pointer:
+			f.Set(reflect.New(f.Type().Elem()))
 		default:
 			t.Fatalf("field %s is a %s this test cannot fill", v.Type().Field(i).Name, f.Kind())
 		}
