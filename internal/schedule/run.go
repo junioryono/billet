@@ -255,8 +255,16 @@ func CheckName(name string) error {
 			"inner hyphens, and %q is not", MaxName, bounded(name))
 	}
 
+	// NEVER AN ID'S SHAPE, which the command line reads a schedule's id by.
+	if idShape.MatchString(name) {
+		return fmt.Errorf("schedule: a schedule's name is never 32 hexadecimal digits, a schedule's id's shape")
+	}
+
 	return nil
 }
+
+// idShape is a schedule's id: 32 lowercase hexadecimal digits.
+var idShape = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // RunName is the workspace name of schedule's run for slot: the schedule's name and the
 // slot's date and time in loc, "nightly-20261207-0900", and, past the first try, a suffix

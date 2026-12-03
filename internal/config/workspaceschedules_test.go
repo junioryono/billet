@@ -6,6 +6,28 @@ import (
 	"time"
 )
 
+// A SCHEDULES BLOCK IS READ FROM billet.yaml, AND ITS REFUSAL STOPS THE LOAD (#1321): the
+// block reaches the configuration under its key, and a bad value refuses the whole file.
+func TestASchedulesBlockLoadsFromTheFile(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Load(writeConfig(t, workspacesYAML(goodWorkspaces+"schedules:\n  timezone: Europe/London\n"+
+		"  runs_per_day: 5\n  grace: 30m\n")))
+	if err != nil {
+		t.Fatalf("a good schedules block was refused: %v", err)
+	}
+
+	if got := cfg.Server.Workspaces.ScheduleSettings(); got.Timezone != "Europe/London" || got.RunsPerDay != 5 ||
+		got.Grace != 30*time.Minute {
+		t.Errorf("the block loaded as %+v", got)
+	}
+
+	if _, err := Load(writeConfig(t, workspacesYAML(goodWorkspaces+"schedules:\n  grace: 30s\n"))); err == nil ||
+		!strings.Contains(err.Error(), "schedules.grace") {
+		t.Errorf("a file whose schedules' grace is 30s loaded (%v), want it refused naming the key", err)
+	}
+}
+
 // SCHEDULES' SETTINGS ARE THEIR DEFAULTS UNLESS CONFIGURED, AND A VALUE THAT IS NOT ONE IS
 // REFUSED, naming its key (#1321).
 func TestScheduleSettingsAreTheirDefaultsUnlessConfigured(t *testing.T) {

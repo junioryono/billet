@@ -56,7 +56,18 @@ func TestABranchsStateIsGitHubsWord(t *testing.T) {
 
 	own := "https://github.com/acme/widgets/pull/"
 
+	// A PULL REQUEST FROM A FORK SINCE DELETED, whose head GitHub names no repository of; one
+	// of another branch; and one numbered nothing: none is the run's.
+	deleted := pull(12, fakeRepoID, own+"12")
+	deleted["head"] = map[string]any{"ref": "billet/fix", "repo": nil}
+
+	other := pull(11, fakeRepoID, own+"11")
+	other["head"] = map[string]any{"ref": "billet/other", "repo": map[string]any{"id": fakeRepoID}}
+
 	w, asked := branchFake(t, http.StatusOK, []map[string]any{
+		deleted,
+		other,
+		pull(0, fakeRepoID, own+"0"),
 		pull(9, 99, own+"9"),
 		pull(8, fakeRepoID, "https://evil.example/acme/widgets/pull/8"),
 		pull(7, fakeRepoID, own+"7"),
@@ -83,8 +94,9 @@ func TestABranchsStateIsGitHubsWord(t *testing.T) {
 	}
 
 	w, _ = branchFake(t, http.StatusBadGateway, nil)
-	if got, err := w.BranchState(t.Context(), "acme/widgets", fakeRepoID, "billet/fix"); err == nil {
-		t.Errorf("a branch GitHub did not answer reads %+v, want could-not-tell", got)
+	if got, err := w.BranchState(t.Context(), "acme/widgets", fakeRepoID, "billet/fix"); err == nil ||
+		got != (BranchState{}) {
+		t.Errorf("a branch GitHub did not answer reads %+v (%v), want could-not-tell", got, err)
 	}
 
 	// ANOTHER REPOSITORY'S ID IS NOT THIS ONE: the repository's own read refuses it before any

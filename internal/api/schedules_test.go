@@ -44,6 +44,10 @@ func newFakeSchedules() *fakeSchedules {
 			scheduleID(5): {ID: scheduleID(5), ScheduleID: scheduleID(1), State: schedule.RunEnded,
 				Outcome: schedule.OutcomeFinished, WorkspaceName: "nightly-20261203-0900", PRNumber: 42,
 				Slot: now, CreatedAt: now},
+			// ANOTHER'S SCHEDULE'S RUN, which the fake's Runs lists beside the owner's, as a
+			// backend that ignored the schedule asked would.
+			scheduleID(7): {ID: scheduleID(7), ScheduleID: scheduleID(2), State: schedule.RunEnded,
+				Outcome: schedule.OutcomeFinished, WorkspaceName: "theirs-20261203-0900", Slot: now, CreatedAt: now},
 		},
 	}
 }

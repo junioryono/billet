@@ -38,6 +38,9 @@ type access struct {
 
 	mu  sync.Mutex
 	err error
+	// proved, when set, is who GitHub now says the names are: a login or a repository
+	// renamed and its name given to another.
+	proved *alloc.ProvedOwner
 }
 
 func (a *access) set(err error) {
@@ -52,6 +55,10 @@ func (a *access) ResolveRepository(context.Context, string) (int64, error) { ret
 func (a *access) ProveNewOwner(context.Context, string, string, string) (alloc.ProvedOwner, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+
+	if a.proved != nil {
+		return *a.proved, a.err
+	}
 
 	return alloc.ProvedOwner{User: ownerID, Organisation: orgID, Repository: repoID}, a.err
 }
@@ -358,27 +365,37 @@ func TestCouldNotTellHoldsARunUntilItsGrace(t *testing.T) {
 
 	for name, c := range map[string]struct {
 		err    error
+		proved *alloc.ProvedOwner
 		after  time.Duration
 		state  schedule.RunState
 		reason schedule.Reason
 	}{
-		"could not tell, within the grace": {errors.New("github: timeout"), 5 * time.Minute, schedule.RunFiring, ""},
-		"could not tell, past the grace": {errors.New("github: timeout"), 20 * time.Minute, schedule.RunEnded,
+		"could not tell, within the grace": {errors.New("github: timeout"), nil, 5 * time.Minute, schedule.RunFiring,
+			""},
+		"could not tell, past the grace": {errors.New("github: timeout"), nil, 20 * time.Minute, schedule.RunEnded,
 			schedule.ReasonStartWindowPassed},
-		"GitHub refused": {github.ErrNoWriteAccess, time.Minute, schedule.RunEnded, schedule.ReasonNoWriteAccess},
+		"GitHub refused": {github.ErrNoWriteAccess, nil, time.Minute, schedule.RunEnded,
+			schedule.ReasonNoWriteAccess},
+		"the owner's login now another's": {nil, &alloc.ProvedOwner{User: 1, Organisation: orgID,
+			Repository: repoID}, time.Minute, schedule.RunEnded, schedule.ReasonNoWriteAccess},
+		"the repository's name now another's": {nil, &alloc.ProvedOwner{User: ownerID, Organisation: orgID,
+			Repository: 1}, time.Minute, schedule.RunEnded, schedule.ReasonNoWriteAccess},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			h := newHarness(t, schedule.EndDestroy, 0)
 			h.access.set(c.err)
+			h.access.mu.Lock()
+			h.access.proved = c.proved
+			h.access.mu.Unlock()
 
 			slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
 			h.clock.set(slot)
 			h.pass(t)
 
 			// COULD-NOT-TELL HOLDS IT FIRING; a refusal has ended it already.
-			if run := h.only(t); c.reason != schedule.ReasonNoWriteAccess && run.State != schedule.RunFiring {
+			if run := h.only(t); c.state == schedule.RunFiring && run.State != schedule.RunFiring {
 				t.Fatalf("an unproved run is %+v, want held firing", run)
 			}
 

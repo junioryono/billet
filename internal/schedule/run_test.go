@@ -93,7 +93,8 @@ func TestARunsWorkspaceNameIsALabel(t *testing.T) {
 
 	for name, ok := range map[string]bool{"nightly": true, "a": true, "fix-tests-2": true,
 		strings.Repeat("a", MaxName): true, strings.Repeat("a", MaxName+1): false, "Nightly": false,
-		"-nightly": false, "nightly-": false, "night_ly": false, "": false} {
+		"-nightly": false, "nightly-": false, "night_ly": false, "": false,
+		strings.Repeat("ab", 16): false, strings.Repeat("ab", 16) + "c": true} {
 		if err := CheckName(name); (err == nil) != ok {
 			t.Errorf("CheckName(%q) = %v, want ok %t", name, err, ok)
 		}

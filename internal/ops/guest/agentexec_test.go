@@ -36,6 +36,15 @@ func TestAScheduledRunsAgentIsAskedItsPromptOnce(t *testing.T) {
 		t.Errorf("the resume's command is %q, want Claude Code's resume alone, in the run's mode", got)
 	}
 
+	// THE SESSION'S COMMAND, AS THE START RUNS IT, IS THE EXEC, ending in Claude Code's, and
+	// tmux's arguments never hold the prompt.
+	args := sessionArgs(c, agentUser{home: t.TempDir()}, agentAttempt{id: strings.Repeat("ab", 16),
+		conversation: conversation})
+	if i := slices.Index(args, "exec"); i < 0 || !slices.Equal(args[len(args)-len(claude):], claude) ||
+		slices.Contains(args, c.prompt) {
+		t.Errorf("the session's arguments are %q, want the exec of Claude Code's command and no prompt", args)
+	}
+
 	// A PERSON'S WORKSPACE, asked nothing: Claude Code alone, no mode.
 	plain := agentStartConfig{claude: "/usr/local/bin/claude", name: "w", conversation: conversation}
 	if got := plain.command(); slices.Contains(got, "exec") || slices.Contains(got, "--permission-mode") {

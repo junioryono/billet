@@ -99,7 +99,20 @@ func (e *edgeSchedules) SchedulesOf(ctx context.Context, ownerID int64, includeD
 func (e *edgeSchedules) Edit(ctx context.Context, id string, epoch int64,
 	edit func(*schedule.Schedule) error,
 ) (schedule.Schedule, error) {
-	return e.a.EditSchedule(ctx, id, epoch, edit)
+	// A RULE WRITTEN AGAIN IS READ IN THE DEPLOYMENT'S TIMEZONE NOW, which an operator may have
+	// changed since the schedule was made.
+	return e.a.EditSchedule(ctx, id, epoch, func(s *schedule.Schedule) error {
+		before := s.Rule
+		if err := edit(s); err != nil {
+			return err
+		}
+
+		if s.Rule != before {
+			s.Timezone = e.settings.Timezone
+		}
+
+		return nil
+	})
 }
 
 // RunNow fires the schedule now, judged as the controller judges a slot.
