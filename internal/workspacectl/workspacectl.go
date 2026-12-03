@@ -978,7 +978,9 @@ func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest
 // network it covers (#1013), each refused before GitHub is asked; then the repository
 // named by GitHub's id through access, which every workspace restored from it is compared
 // with; then the repository's own declaration of its golden (#518), read at ref and held to
-// every rule. It answers the request with that id for alloc.RequestGoldenBuild to record;
+// every rule, unless read.Plain says the golden is its image alone, whose declaration is not
+// read and which records no network but the request's (a ref is refused with it). It answers
+// the request with that id for alloc.RequestGoldenBuild to record;
 // a declaration that reads is refused once it is checked (ErrApplicationUnbuilt), since no
 // node of this release builds an application's stack, so nothing of one is recorded. An
 // operator's command admits before it opens the ledger, so a refused build opens nothing

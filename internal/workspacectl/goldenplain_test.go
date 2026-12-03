@@ -49,7 +49,7 @@ func TestAPlainBuildIsItsImageAloneOnlyWhenAsked(t *testing.T) {
 
 	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, brought, DeclarationRead{Plain: true})
 	if err != nil || admitted.Application != "" || admitted.ApplicationCommit != "" ||
-		admitted.ApplicationDigest != "" {
+		admitted.ApplicationDigest != "" || admitted.Network != nil {
 		t.Errorf("a plain build bringing an application admitted %q at %q (%q), %v", admitted.Application,
 			admitted.ApplicationCommit, admitted.ApplicationDigest, err)
 	}

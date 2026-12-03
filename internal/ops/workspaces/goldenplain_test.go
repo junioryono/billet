@@ -18,8 +18,9 @@ func TestAPlainBuildTakesNoRefAndIsNoBrowsers(t *testing.T) {
 		args []string
 		says string
 	}{
-		"with --ref":     {[]string{"--plain", "--ref", "main", "--scope", "acme/web"}, "--plain reads no declaration"},
-		"with --browser": {[]string{"--plain", "--browser"}, "a browser golden is no repository's"},
+		"with --ref":          {[]string{"--plain", "--ref", "main", "--scope", "acme/web"}, "--plain reads no declaration"},
+		"with --browser":      {[]string{"--plain", "--browser"}, "a browser golden is no repository's"},
+		"with an empty --ref": {[]string{"--plain", "--ref=", "--scope", "acme/web"}, "--plain reads no declaration"},
 	} {
 		var out bytes.Buffer
 
