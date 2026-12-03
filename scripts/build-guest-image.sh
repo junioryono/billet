@@ -2504,13 +2504,15 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	# only, started in every workspace before the agent's own start, whether or not an agent
 	# starts, so its host is told none started rather than nothing; --no-block, and one that
 	# does not start leaves the host's read unknown, never the workspace's start.
-	# NO RECORD BUT THIS WORKSPACE'S: a fork's /run is its snapshot's, and a record its source's
-	# agent wrote would be answered as this one's until its first hook. rm names the link,
-	# never its target; one that cannot be removed starts no service to answer it.
-	agent_record=${BILLET_AGENT_RECORD:-/run/billet/agent/state.json}
+	# NO ATTEMPT AND NO RECORD BUT THIS WORKSPACE'S: a fork's /run is its snapshot's, whose
+	# source's attempt and its records would be answered as this workspace's agent, started
+	# or not. The attempt goes first, so a record left behind is no attempt's. rm names each
+	# link, never its target; anything that cannot be removed starts no service to answer it.
+	agent_dir=${BILLET_AGENT_DIR:-/run/billet/agent}
+	agent_attempt=${BILLET_AGENT_ATTEMPT_FILE:-/run/billet/agent-attempt}
 	if [ -x "${GUEST_BILLET:-/usr/libexec/billet/billet}" ]; then
-		if ! rm -f -- "$agent_record"; then
-			log "an earlier record of the coding agent's state could not be removed, so its state service does not start"
+		if ! rm -f -- "$agent_attempt" || ! rm -f -- "$agent_dir"/state.json "$agent_dir"/state.*.json; then
+			log "an earlier attempt or record of the coding agent's state could not be removed, so its state service does not start"
 		elif systemctl start --no-block billet-guest-agent-state.service 2>/dev/null; then
 			log "started the coding agent's state service"
 		else

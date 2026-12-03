@@ -4,6 +4,7 @@ import (
 	"errors"
 	iofs "io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -31,14 +32,32 @@ func served(t *testing.T) agentServeConfig {
 	c := agentServeConfig{state: filepath.Join(dir, "agent"), cgroup: filepath.Join(dir, "unit.service"),
 		attempt: filepath.Join(dir, "agent-attempt"), rootOnly: func(iofs.FileInfo) bool { return true }}
 
-	// CGROUP2 FOR THE UNIT'S DIRECTORY AND ITS SLICE ALONE: a check asked of any other path is
-	// one the service should not ask.
+	// CGROUP2 FOR THE UNIT'S SLICE ALONE, which only an absent unit's judgement asks: a check
+	// asked of any other path is one the service should not ask.
 	c.isCgroup2 = func(p string) (bool, error) {
-		if p == c.cgroup || p == filepath.Dir(c.cgroup) {
+		if p == filepath.Dir(c.cgroup) {
 			return true, nil
 		}
 
 		return false, errors.New("isCgroup2 asked of " + p)
+	}
+
+	// THE UNIT'S EVENTS AS THE KERNEL'S cgroup2 WOULD GIVE THEM: absent when the file is.
+	c.readEvents = func(unit string, limit int) ([]byte, error) {
+		if unit != c.cgroup {
+			return nil, errors.New("readEvents asked of " + unit)
+		}
+
+		raw, err := os.ReadFile(filepath.Join(unit, "cgroup.events"))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, iofs.ErrNotExist
+		}
+
+		if len(raw) > limit+1 {
+			raw = raw[:limit+1]
+		}
+
+		return raw, err
 	}
 
 	return c
@@ -125,7 +144,7 @@ func TestOnlyTheAttemptThatRunsNowIsAnswered(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := c.record(); got.State != guestagentstate.StateNone {
+	if got := agentAnswer(c)(t.Context()); got.State != guestagentstate.StateNone {
 		t.Errorf("an earlier attempt's late record is answered %+v, want none", got)
 	}
 
@@ -134,14 +153,14 @@ func TestOnlyTheAttemptThatRunsNowIsAnswered(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := c.record(); got.State != guestagentstate.StateWorking {
+	if got := agentAnswer(c)(t.Context()); got.State != guestagentstate.StateWorking {
 		t.Errorf("the attempt that runs now is answered %+v, want working", got)
 	}
 
 	notRoots := c
 	notRoots.rootOnly = func(iofs.FileInfo) bool { return false }
 
-	if got := notRoots.record(); got.State != guestagentstate.StateUnknown {
+	if got := agentAnswer(notRoots)(t.Context()); got.State != guestagentstate.StateUnknown {
 		t.Errorf("an attempt not root's alone is answered %+v, want unknown", got)
 	}
 
@@ -149,7 +168,7 @@ func TestOnlyTheAttemptThatRunsNowIsAnswered(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := c.record(); got.State != guestagentstate.StateUnknown {
+	if got := agentAnswer(c)(t.Context()); got.State != guestagentstate.StateUnknown {
 		t.Errorf("an attempt that is not one is answered %+v, want unknown", got)
 	}
 }
@@ -318,6 +337,7 @@ func TestAnAgentsSessionIsWhatItsUnitsCgroupSays(t *testing.T) {
 		absentNotCgroup2
 		absentUnjudged
 		noEvents
+		eventsNotCgroup2
 	)
 
 	for name, c := range map[string]struct {
@@ -332,6 +352,7 @@ func TestAnAgentsSessionIsWhatItsUnitsCgroupSays(t *testing.T) {
 		"absent where the kernel cannot say": {absentUnjudged, "",
 			guestagentstate.SessionUnknown},
 		"a cgroup without its events":  {noEvents, "", guestagentstate.SessionUnknown},
+		"events on another filesystem": {eventsNotCgroup2, "", guestagentstate.SessionUnknown},
 		"no populated line":            {hasEvents, "frozen 0\n", guestagentstate.SessionUnknown},
 		"populated twice":              {hasEvents, "populated 0\npopulated 1\n", guestagentstate.SessionUnknown},
 		"a malformed second populated": {hasEvents, "populated 1\npopulated\n", guestagentstate.SessionUnknown},
@@ -352,6 +373,10 @@ func TestAnAgentsSessionIsWhatItsUnitsCgroupSays(t *testing.T) {
 			if err := os.MkdirAll(s.cgroup, 0o755); err != nil {
 				t.Fatal(err)
 			}
+		case eventsNotCgroup2:
+			// EVENTS THE KERNEL SAYS ARE NOT ON cgroup2, whatever they say.
+			withEvents(t, s, "populated 0\n")
+			s.readEvents = func(string, int) ([]byte, error) { return nil, errors.New("not on cgroup2") }
 		}
 
 		if got := agentSessionOf(s); got != c.want {
@@ -382,20 +407,56 @@ func TestAReportWithNoEnvironmentRecordsNothingAndNeverFails(t *testing.T) {
 func TestTheAgentsIdentityIsItsCommandsAlone(t *testing.T) {
 	t.Parallel()
 
-	raw, err := os.ReadFile("agent.go")
+	dir := t.TempDir()
+	seen := filepath.Join(dir, "seen")
+
+	// TMUX'S STAND-IN, which records the environment it was run in and its arguments.
+	tmux := filepath.Join(dir, "tmux")
+	if err := forkSafeWriteFile(tmux, []byte("#!/bin/sh\n{ env; echo ARGS; for a in \"$@\"; do echo \"$a\"; done; } >\""+
+		seen+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	c := agentStartConfig{checkout: dir, name: "w", conversation: conversation, claude: "/usr/local/bin/claude",
+		tmux: tmux, state: dir}
+	attempt := agentAttempt{id: strings.Repeat("cd", 16), conversation: conversation}
+
+	// THE SESSION AS THE START RUNS IT, through the real prelude, in the environment the
+	// start gives tmux, and without the account's credential, which a test cannot take.
+	environment, err := agentEnvironment(agentStartConfig{}, agentUser{name: "runner", home: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	_, body, found := strings.Cut(string(raw), "\nfunc startAgentSession(")
-	if !found {
-		t.Fatal("agent.go has no startAgentSession")
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", sessionArgs(c, agentUser{home: dir}, attempt)...)
+	cmd.Env = environment
+
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the session's command failed: %v\n%s", err, out)
 	}
 
-	body, _, _ = strings.Cut(body, "\n}\n")
+	raw, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	if strings.Contains(body, `"-e"`) || !strings.Contains(body, "attempt.command(c.argv())") {
-		t.Errorf("startAgentSession does not give the identity to the agent's command alone:\n%s", body)
+	env, args, _ := strings.Cut(string(raw), "ARGS\n")
+
+	if strings.Contains(env, envAgentAttempt) || strings.Contains(env, envAgentConversation) {
+		t.Errorf("tmux was run with the attempt in its environment, which every later pane inherits:\n%s", env)
+	}
+
+	got := strings.Split(strings.TrimSuffix(args, "\n"), "\n")
+
+	i := slices.Index(got, "--")
+	if i < 0 || slices.Contains(got[:i], "-e") {
+		t.Fatalf("tmux was given an environment of its own, or no command: %q", got)
+	}
+
+	want := []string{"/usr/bin/env", envAgentAttempt + "=" + attempt.id, envAgentConversation + "=" + conversation,
+		"/usr/local/bin/claude", "--remote-control", "w", "--session-id", conversation}
+	if !slices.Equal(got[i+1:], want) {
+		t.Errorf("the agent's command is %q, want %q", got[i+1:], want)
 	}
 }
 
@@ -418,7 +479,7 @@ func TestALateHookNeverTakesTheCurrentAttemptsRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := c.record(); got.State != guestagentstate.StateFinished || got.Attempt != second.id {
+	if got := agentAnswer(c)(t.Context()); got.State != guestagentstate.StateFinished {
 		t.Errorf("the current attempt's record is answered %+v, want its finished", got)
 	}
 }
@@ -437,9 +498,15 @@ func TestAReadThatSpansANewAttemptAnswersNothingOfTheOldOne(t *testing.T) {
 		if !rotated {
 			rotated = true
 
-			// THE NEW ATTEMPT, AND THE OLD ONE'S LATE HOOK, after the old was read.
-			if _, err := beginAttempt(agentStartConfig{state: c.state, attempt: c.attempt,
-				conversation: conversation}); err != nil {
+			// THE NEW ATTEMPT, WORKING, AND THE OLD ONE'S LATE HOOK, after the old was read.
+			current, err := beginAttempt(agentStartConfig{state: c.state, attempt: c.attempt,
+				conversation: conversation})
+			if err != nil {
+				t.Error(err)
+			}
+
+			if err := writeAgentState(c.state, "working", current, hook("UserPromptSubmit", conversation),
+				time.Now()); err != nil {
 				t.Error(err)
 			}
 
@@ -451,8 +518,31 @@ func TestAReadThatSpansANewAttemptAnswersNothingOfTheOldOne(t *testing.T) {
 		return true
 	}
 
-	if got := c.record(); got.State != guestagentstate.StateNone {
-		t.Errorf("a read spanning a new attempt answered %+v, want none (the new attempt has recorded nothing)",
-			got)
+	// THE READ ASKED AGAIN, OF THE NEW ATTEMPT: its working, never the old one's finished.
+	if got := agentAnswer(c)(t.Context()); got.State != guestagentstate.StateWorking {
+		t.Errorf("a read spanning a new attempt answered %+v, want the new attempt's working", got)
+	}
+}
+
+// A RECORD WHOSE OWN ATTEMPT IS NOT ITS NAME'S IS NOBODY'S: an earlier attempt's record put
+// under the current attempt's name is unknown, never its state.
+func TestARecordWhoseAttemptIsNotItsNamesIsUnknown(t *testing.T) {
+	t.Parallel()
+
+	c := served(t)
+	old := started(t, c)
+	current := started(t, c)
+
+	if err := writeAgentState(c.state, "finished", old, hook("Stop", conversation), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Rename(filepath.Join(c.state, recordName(old.id)),
+		filepath.Join(c.state, recordName(current.id))); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := agentAnswer(c)(t.Context()); got.State != guestagentstate.StateUnknown {
+		t.Errorf("a record of another attempt under the current one's name answered %+v, want unknown", got)
 	}
 }

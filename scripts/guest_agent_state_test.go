@@ -206,17 +206,22 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 				}
 			}
 
-			// AN EARLIER RECORD, AND A LINK BESIDE IT TO A FILE THAT MUST SURVIVE: rm removes
-			// the name it is given, never what a link names.
-			record := filepath.Join(dir, "agent", "state.json")
+			// A SNAPSHOT'S ATTEMPT AND ITS RECORD, A RECORD OF BEFORE ATTEMPTS, AND A LINK TO A
+			// FILE THAT MUST SURVIVE: rm removes the name it is given, never what a link names.
+			agentDir := filepath.Join(dir, "agent")
+			record := filepath.Join(agentDir, "state.json")
+			attempt := filepath.Join(dir, "agent-attempt")
+			scoped := filepath.Join(agentDir, "state."+strings.Repeat("ab", 16)+".json")
 			kept := filepath.Join(dir, "kept.json")
 
-			if err := os.MkdirAll(filepath.Dir(record), 0o755); err != nil {
+			if err := os.MkdirAll(agentDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
 
-			if err := os.WriteFile(kept, []byte(`{"state":"finished"}`), 0o600); err != nil {
-				t.Fatal(err)
+			for _, f := range []string{kept, attempt, scoped} {
+				if err := os.WriteFile(f, []byte(`{"state":"finished"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			if tc.stuck {
@@ -239,8 +244,8 @@ echo after >>"$CALLS"
 `
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
-			cmd.Env = append(os.Environ(), "CALLS="+calls, "GUEST_BILLET="+billet, "BILLET_AGENT_RECORD="+record,
-				"START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
+			cmd.Env = append(os.Environ(), "CALLS="+calls, "GUEST_BILLET="+billet, "BILLET_AGENT_DIR="+agentDir,
+				"BILLET_AGENT_ATTEMPT_FILE="+attempt, "START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
 
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed the workspace's branch: %v\n%s", err, out)
@@ -255,8 +260,15 @@ echo after >>"$CALLS"
 				t.Errorf("what a link in the record's place named was touched: %v", err)
 			}
 
-			if _, err := os.Lstat(record); !tc.noBillet && !tc.stuck && !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("the earlier record is still there: %v", err)
+			for _, f := range []string{record, attempt, scoped} {
+				if _, err := os.Lstat(f); !tc.noBillet && !tc.stuck && !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the snapshot's %s is still there: %v", filepath.Base(f), err)
+				}
+			}
+
+			// THE ATTEMPT GOES EVEN WHEN A RECORD CANNOT: no record left behind is any attempt's.
+			if _, err := os.Lstat(attempt); tc.stuck && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the snapshot's attempt survived a record that could not be removed: %v", err)
 			}
 
 			want := []string{"after"}
