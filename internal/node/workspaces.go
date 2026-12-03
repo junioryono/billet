@@ -760,12 +760,15 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 	}
 
 	// ITS GENERATION OPENED ONLY UNDER ITS KEY (#514), checked before anything is attached,
-	// claimed or handed over for it, a resume asked again included. A PLAIN ERROR, never
+	// claimed or handed over for it, a resume asked again included. NOT ATTEMPTED, never
 	// nothing-started: a plane that sends a resume without its key is one a version behind,
-	// which would end a nothing-started resume for good; asked again, it waits until it is
-	// upgraded, and a VMM a resume started stays as it is.
+	// which ends a nothing-started resume for good, and settles a plain error as an answer
+	// lost, sending the workspace to recovery; one not attempted it places again and asks
+	// again, until it is upgraded. A VMM an earlier resume started stays as it is.
 	sealer, err := r.generationSealer(cmd)
 	if err != nil {
+		out.NotAttempted = true
+
 		return err
 	}
 

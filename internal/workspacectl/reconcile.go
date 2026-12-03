@@ -487,6 +487,18 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 	// wire, and a node registered lower since waits, since an earlier ask may have reached
 	// it and only "never asked" would let the suspend be undone here.
 	if target.Wire < nodeapi.VersionSealedSuspends {
+		// ONE THIS PASS BEGAN WAS NEVER ASKED, and is undone, the workspace running on.
+		if begun {
+			current, err := c.alloc.Workspace(ctx, ws.ID)
+			if err != nil {
+				return err
+			}
+
+			return c.alloc.AbortSuspend(ctx, ws.ID, current.Epoch, gen.ID, true,
+				fmt.Sprintf("its node speaks wire %d, below the %d a sealed suspend is sent at", target.Wire,
+					nodeapi.VersionSealedSuspends))
+		}
+
 		c.log.Warn("a suspend waits: its node no longer speaks the wire a sealed suspend is sent at",
 			"workspace", ws.ID, "compute", cmp.ID, "node", cmp.Node, "wire", target.Wire)
 
@@ -573,10 +585,21 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 	ev := *res.Workspace.Generation
 
 	if gen.State == workspace.GenerationWriting {
-		if err := c.alloc.CompleteGeneration(ctx, gen.ID, workspace.GenerationEvidence{
+		evidence := workspace.GenerationEvidence{
 			Workspace: ev.Workspace, Generation: ev.Generation, Source: ev.Source, Fingerprint: ev.Fingerprint,
 			Record: ev.Record, State: ev.State, Memory: ev.Memory, SystemSnap: ev.SystemSnap, VolumeSnap: ev.VolumeSnap,
-		}); err != nil {
+		}
+
+		// EVIDENCE CARRYING THE KEY IT WAS SENT IS NEVER RECORDED (#514): refused as any
+		// evidence the ledger refuses, and quoted nowhere.
+		var err error
+		if echoesKey(evidence, body.GenerationKey) {
+			err = fmt.Errorf("%w: the node's evidence carries the generation key it was sent", alloc.ErrEvidenceRefused)
+		} else {
+			err = c.alloc.CompleteGeneration(ctx, gen.ID, evidence)
+		}
+
+		if err != nil {
 			// EVIDENCE THE LEDGER REFUSES IS NO GENERATION, and a VMM the node proved
 			// stopped is still gone: it is released on that proof, which leaves the
 			// generation unwritten and the workspace needing recovery, rather than held

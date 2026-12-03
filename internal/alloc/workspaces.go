@@ -583,7 +583,7 @@ func (a *Allocator) requestWorkspace(ctx context.Context, id string, req workspa
 					return err
 				}
 
-				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", WorkspaceWireVersion); err != nil {
+				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", SuspendsWireVersion); err != nil {
 					return err
 				}
 
@@ -1150,7 +1150,10 @@ func setComputeTx(ctx context.Context, q state.WriteOps, c workspace.Compute) (i
 // generation of its running compute is opened for writing. At most one generation
 // is written at a time (the ledger's unique index).
 func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (workspace.Generation, error) {
-	var gen workspace.Generation
+	var (
+		gen        workspace.Generation
+		unsealable error
+	)
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
@@ -1176,11 +1179,20 @@ func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (w
 
 		// AND AGAIN WHERE THE GENERATION WOULD BE MADE, in its transaction: a host that
 		// registered since the request saying it no longer suspends is asked nothing.
-		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", WorkspaceWireVersion); err != nil {
+		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", SuspendsWireVersion); err != nil {
 			return err
 		}
 
-		if err := suspensionSealable(ctx, tx); err != nil {
+		// A SUSPEND NOTHING CAN SEAL IS ANSWERED, NOT HELD (#514): one an earlier billet
+		// recorded on a ledger with no sealing key would otherwise stand for ever, and its
+		// running workspace go without its renewals. Answered in this transaction, the
+		// workspace running on, and refused after it commits.
+		if err := suspensionSealable(ctx, tx); errors.Is(err, ErrWorkspaceRefused) {
+			unsealable = err
+
+			return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: id, Epoch: epoch, To: workspace.StateRunning,
+				Answers: workspace.RequestSuspend})
+		} else if err != nil {
 			return err
 		}
 
@@ -1204,6 +1216,10 @@ func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (w
 		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch,
 			To: workspace.StateSuspending})
 	})
+
+	if err == nil && unsealable != nil {
+		return workspace.Generation{}, unsealable
+	}
 
 	return gen, err
 }
@@ -1364,7 +1380,7 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return matches && c.runs && c.suspends && n.wire >= WorkspaceWireVersion && n.name == gen.Node &&
+				return matches && c.runs && c.suspends && n.wire >= SuspendsWireVersion && n.name == gen.Node &&
 					n.provider == golden.Provider && c.store == gen.StoreID
 			})
 		if err != nil {

@@ -78,20 +78,26 @@ func settleTo(t *testing.T, ctl *workspacectl.Controller, id string, a interface
 
 // A SUSPEND THAT CANNOT BE SEALED IS NEVER SENT (#514): on a deployment with no sealing key
 // it is undone and the workspace runs on, its VMM never asked; and a node registered below
-// the wire that seals one is sent none, the suspend waiting rather than undone, since an
-// earlier ask may have reached it.
+// the wire that seals one is sent none: a suspend begun in that pass, never asked, is undone,
+// and one begun in an earlier pass waits rather than undone, since an earlier ask may have
+// reached it.
 func TestASuspendThatCannotBeSealedIsNeverSent(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
 		keyErr error
 		wire   int
-		want   workspace.State
+		// later, when set, is the wire the node speaks once the suspend was begun, its key
+		// service answering by then.
+		later int
+		want  workspace.State
 	}{
 		"no sealing key":        {keyErr: workspacectl.ErrNoSealingKey, wire: nodeapi.Version, want: workspace.StateRunning},
-		"a node below the wire": {wire: nodeapi.VersionSealedSuspends - 1, want: workspace.StateSuspending},
-		"a key service silent":  {keyErr: context.DeadlineExceeded, wire: nodeapi.Version, want: workspace.StateSuspending},
-		"sealed, at the wire":   {wire: nodeapi.VersionSealedSuspends, want: workspace.StateSuspended},
+		"a node below the wire": {wire: nodeapi.VersionSealedSuspends - 1, want: workspace.StateRunning},
+		"a node below the wire once begun": {keyErr: context.DeadlineExceeded, wire: nodeapi.Version,
+			later: nodeapi.VersionSealedSuspends - 1, want: workspace.StateSuspending},
+		"a key service silent": {keyErr: context.DeadlineExceeded, wire: nodeapi.Version, want: workspace.StateSuspending},
+		"sealed, at the wire":  {wire: nodeapi.VersionSealedSuspends, want: workspace.StateSuspended},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -113,6 +119,16 @@ func TestASuspendThatCannotBeSealedIsNeverSent(t *testing.T) {
 
 			// EVERY PASS RUN FIRST: a workspace reads running before its suspend is begun.
 			passes(t, ctl, 4)
+
+			if tc.later != 0 {
+				keys.set(nil, nil)
+
+				wire.mu.Lock()
+				wire.wires = map[string]int{ctlNode: tc.later}
+				wire.mu.Unlock()
+
+				passes(t, ctl, 2)
+			}
 
 			got := settleTo(t, ctl, ws.ID, a, tc.want)
 			if got.State != tc.want {
@@ -270,4 +286,42 @@ func resumeEnded(t *testing.T, a interface {
 	}
 
 	return false
+}
+
+// EVIDENCE CARRYING THE KEY A SUSPEND WAS SENT IS NEVER RECORDED (#514): refused as any
+// evidence the ledger refuses, its VMM released on the node's proof it stopped and the
+// workspace sent to recovery, and no generation the ledger holds names the key.
+func TestASuspendsEvidenceEchoingItsKeyIsNeverRecorded(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire := controllerOver(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	sealable(t, a)
+
+	wire.mu.Lock()
+	wire.echoKey = true
+	wire.mu.Unlock()
+
+	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestSuspend, "test"); err != nil {
+		t.Fatalf("request a suspend: %v", err)
+	}
+
+	passes(t, ctl, 3)
+
+	if got, err := a.Workspace(t.Context(), ws.ID); err != nil || got.State != workspace.StateNeedsRecovery {
+		t.Fatalf("a suspend whose evidence echoed its key left the workspace %s (%v), want needs_recovery",
+			got.State, err)
+	}
+
+	gens, err := a.Generations(t.Context(), ws.ID)
+	if err != nil {
+		t.Fatalf("Generations: %v", err)
+	}
+
+	for i := range gens {
+		if g := &gens[i]; strings.Contains(g.Evidence.Record, fixedGenerationKey) || g.State == workspace.GenerationComplete {
+			t.Fatalf("generation %s was recorded %s with the evidence the node echoed", g.ID, g.State)
+		}
+	}
 }

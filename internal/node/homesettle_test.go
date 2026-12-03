@@ -396,8 +396,12 @@ func TestNoGenerationIsSuspendedOrResumedWithoutItsKey(t *testing.T) {
 					t.Fatalf("the %s answered OK %v (%s), want refused saying %q", kind, res.OK, res.Error, tc.want)
 				}
 
-				if res.Workspace.Aborted || res.Workspace.NothingStarted || res.Workspace.NotAttempted {
-					t.Fatalf("the %s without its key answered %+v, want a plain refusal asked again", kind, res.Workspace)
+				// NEVER ABORTED OR NOTHING-STARTED, each final to the plane; A RESUME NOT ATTEMPTED,
+				// which an older plane places again and asks again, and a suspend a plain error it
+				// asks again.
+				if res.Workspace.Aborted || res.Workspace.NothingStarted ||
+					res.Workspace.NotAttempted != (kind == nodeapi.CommandWorkspaceResume) {
+					t.Fatalf("the %s without its key answered %+v, want it asked again", kind, res.Workspace)
 				}
 
 				// THE KEY IS NEVER QUOTED, by the refusal or by what the sealers said.

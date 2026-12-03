@@ -3,8 +3,10 @@ package workspacectl
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // GenerationKeys answers a workspace's generation key (#514): the data key a suspend seals
@@ -35,6 +37,22 @@ func WithGenerationKeys(k GenerationKeys) Option { return func(c *Controller) { 
 // errNoGenerationKeys is a controller given no keys, which asks no suspend and no resume.
 var errNoGenerationKeys = errors.New("this control plane seals no workspace's generation, so it asks no suspend " +
 	"and no resume")
+
+// echoesKey is whether any field of a node's evidence holds the key the command sent it.
+func echoesKey(ev workspace.GenerationEvidence, key *nodeapi.Credential) bool {
+	if key == nil || len(key.Reveal()) < minScrubbed {
+		return false
+	}
+
+	for _, field := range []string{ev.Workspace, ev.Generation, ev.Source, ev.Fingerprint, ev.Record, ev.State,
+		ev.Memory, ev.SystemSnap, ev.VolumeSnap} {
+		if strings.Contains(field, key.Reveal()) {
+			return true
+		}
+	}
+
+	return false
+}
 
 // withGenerationKey puts the workspace's key on body, making it first when create says so.
 func (c *Controller) withGenerationKey(ctx context.Context, workspaceID string, create bool,

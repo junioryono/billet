@@ -1929,7 +1929,10 @@ func TestAHostForksOnlyWhereTheWireCouldSayIt(t *testing.T) {
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
 		reg.WireMax, reg.WireVersion = c.wire, c.wire
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = c.runs, true, wsStore
-		reg.ForksWorkspaces, reg.SuspendsWorkspaces, reg.SaidSuspends = c.forks, c.suspends, c.suspends
+		// AS THE PLANE PASSES THEM: suspending counted only from the sealed wire, and said apart
+		// from it at any wire that meant forking.
+		reg.ForksWorkspaces, reg.SaidSuspends = c.forks, c.suspends
+		reg.SuspendsWorkspaces = c.suspends && c.wire >= SuspendsWireVersion
 
 		if _, err := a.RegisterNode(ctx, reg); err != nil {
 			t.Fatalf("%s: RegisterNode: %v", name, err)
@@ -1944,6 +1947,10 @@ func TestAHostForksOnlyWhereTheWireCouldSayIt(t *testing.T) {
 			return err
 		}); err != nil {
 			t.Fatal(err)
+		}
+
+		if got, want := caps[wsHost].suspends, c.runs && c.suspends && c.wire >= SuspendsWireVersion; got != want {
+			t.Errorf("%s: recorded suspending %t, want %t", name, got, want)
 		}
 
 		if got := caps[wsHost].forks; got != c.want {

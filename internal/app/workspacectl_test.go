@@ -48,6 +48,8 @@ type scriptedWire struct {
 	launchStopped bool
 	// badSuspend answers every suspend stopped, with evidence naming another generation.
 	badSuspend bool
+	// echoKey answers every suspend stopped, its evidence's record the key it was sent.
+	echoKey bool
 	// shareFails and fetchFails answer every share and every fetch with a failure.
 	shareFails, fetchFails bool
 	// deliverFails answers every deliver as one whose answer cannot be told, saying, with
@@ -261,6 +263,10 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 			Workspace: body.Workspace, Generation: body.Generation, Source: body.Compute,
 			Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
 			SystemSnap: "system@" + body.Generation, VolumeSnap: "volume@" + body.Generation,
+		}
+
+		if w.echoKey && body.GenerationKey != nil {
+			res.Workspace.Generation.Record = "sha256:" + body.GenerationKey.Reveal()
 		}
 	case nodeapi.CommandGoldenDisks:
 		res.Workspace.Disks = w.disks
