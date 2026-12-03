@@ -35,9 +35,9 @@ func TestTheSubjectIndexesDropOnlyOverlongSubjects(t *testing.T) {
 	// workspace_secret_sources, 98, applications, 97, workspace_token_refusal, 96,
 	// workspace_destroy_proofs, 95, workspace_secrets, 94, workspace_suspends, and 93
 	// itself), and must be taught any migration after those.
-	if newestMigration != edgeGitHubLinksVersion+25 {
+	if newestMigration != edgeGitHubLinksVersion+26 {
 		t.Fatalf("the newest migration is %d, not %d which this test rewinds across; teach it the migrations "+
-			"after", newestMigration, edgeGitHubLinksVersion+25)
+			"after", newestMigration, edgeGitHubLinksVersion+26)
 	}
 
 	dir := t.TempDir()
