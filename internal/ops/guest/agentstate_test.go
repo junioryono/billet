@@ -5,6 +5,7 @@ import (
 	iofs "io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -27,15 +28,25 @@ func served(t *testing.T) agentServeConfig {
 		t.Fatal(err)
 	}
 
-	return agentServeConfig{state: filepath.Join(dir, "agent"), cgroup: filepath.Join(dir, "unit.service"),
-		attempt:   filepath.Join(dir, "agent-attempt"),
-		isCgroup2: func(string) (bool, error) { return true, nil },
-		rootOnly:  func(iofs.FileInfo) bool { return true }}
+	c := agentServeConfig{state: filepath.Join(dir, "agent"), cgroup: filepath.Join(dir, "unit.service"),
+		attempt: filepath.Join(dir, "agent-attempt"), rootOnly: func(iofs.FileInfo) bool { return true }}
+
+	// CGROUP2 FOR THE UNIT'S DIRECTORY AND ITS SLICE ALONE: a check asked of any other path is
+	// one the service should not ask.
+	c.isCgroup2 = func(p string) (bool, error) {
+		if p == c.cgroup || p == filepath.Dir(c.cgroup) {
+			return true, nil
+		}
+
+		return false, errors.New("isCgroup2 asked of " + p)
+	}
+
+	return c
 }
 
-// started is an attempt begun for c: its identity, recorded where c's service reads it, and
-// the conversation it names.
-func started(t *testing.T, c agentServeConfig, conversation string) agentAttempt {
+// started is an attempt begun for c on conversation: its identity, recorded where c's
+// service reads it.
+func started(t *testing.T, c agentServeConfig) agentAttempt {
 	t.Helper()
 
 	a, err := beginAttempt(agentStartConfig{state: c.state, attempt: c.attempt, conversation: conversation})
@@ -72,7 +83,7 @@ func TestTheAgentsStateServiceReadsWhatItsHooksWrite(t *testing.T) {
 	c := served(t)
 	withEvents(t, c, "populated 1\nfrozen 0\n")
 
-	a := started(t, c, conversation)
+	a := started(t, c)
 	at := time.Date(2026, 12, 2, 9, 30, 15, 250, time.UTC)
 
 	if err := writeAgentState(c.state, "finished", a, hook("Stop", conversation), at); err != nil {
@@ -106,8 +117,8 @@ func TestOnlyTheAttemptThatRunsNowIsAnswered(t *testing.T) {
 	t.Parallel()
 
 	c := served(t)
-	first := started(t, c, conversation)
-	second := started(t, c, conversation)
+	first := started(t, c)
+	second := started(t, c)
 
 	// THE FIRST ATTEMPT'S HOOK, LATE, after the second began.
 	if err := writeAgentState(c.state, "finished", first, hook("Stop", conversation), time.Now()); err != nil {
@@ -188,7 +199,7 @@ func TestAHookRecordsOnlyUnderAStartedAttempt(t *testing.T) {
 			t.Errorf("%s: the report failed the hook: %v", name, err)
 		}
 
-		rec := guestagentstate.ReadRecord(filepath.Join(dir, agentRecord))
+		rec := guestagentstate.ReadRecord(filepath.Join(dir, recordName(id)))
 
 		switch {
 		case c.recorded && rec.State != guestagentstate.StateFinished:
@@ -222,7 +233,7 @@ func TestAnAttemptBeginsFromNoRecordAndAnIdentityOfItsOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	first := started(t, c, conversation)
+	first := started(t, c)
 
 	if _, err := os.Lstat(filepath.Join(c.state, agentRecord)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the earlier record is still there: %v", err)
@@ -237,13 +248,15 @@ func TestAnAttemptBeginsFromNoRecordAndAnIdentityOfItsOwn(t *testing.T) {
 		t.Errorf("the attempt recorded is %q (%v), want %q", recorded, err, first.id)
 	}
 
-	if second := started(t, c, conversation); second.id == first.id {
+	if second := started(t, c); second.id == first.id {
 		t.Error("two attempts drew one identity")
 	}
 
-	if got := first.environment(); len(got) != 4 || got[1] != envAgentAttempt+"="+first.id ||
-		got[3] != envAgentConversation+"="+conversation {
-		t.Errorf("the attempt's environment is %q", got)
+	// ITS IDENTITY ON THE AGENT'S OWN COMMAND, by env, never in its tmux session.
+	if got := first.command([]string{"/usr/local/bin/claude", "--remote-control", "w"}); !slices.Equal(got,
+		[]string{"/usr/bin/env", envAgentAttempt + "=" + first.id, envAgentConversation + "=" + conversation,
+			"/usr/local/bin/claude", "--remote-control", "w"}) {
+		t.Errorf("the attempt's command is %q", got)
 	}
 
 	stuck := served(t)
@@ -359,7 +372,87 @@ func TestAReportWithNoEnvironmentRecordsNothingAndNeverFails(t *testing.T) {
 		t.Errorf("the report failed the hook: %v", err)
 	}
 
-	if rec := guestagentstate.ReadRecord(filepath.Join(dir, agentRecord)); rec.State != guestagentstate.StateNone {
-		t.Errorf("a report with no attempt recorded %+v", rec)
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Errorf("a report with no attempt recorded %v (%v)", entries, err)
+	}
+}
+
+// THE AGENT'S SESSION CARRIES NO IDENTITY: tmux is given none (-e would set it for every
+// pane the session opens later), and the agent's own command sets it by env.
+func TestTheAgentsIdentityIsItsCommandsAlone(t *testing.T) {
+	t.Parallel()
+
+	raw, err := os.ReadFile("agent.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, body, found := strings.Cut(string(raw), "\nfunc startAgentSession(")
+	if !found {
+		t.Fatal("agent.go has no startAgentSession")
+	}
+
+	body, _, _ = strings.Cut(body, "\n}\n")
+
+	if strings.Contains(body, `"-e"`) || !strings.Contains(body, "attempt.command(c.argv())") {
+		t.Errorf("startAgentSession does not give the identity to the agent's command alone:\n%s", body)
+	}
+}
+
+// A LATE HOOK OF AN EARLIER ATTEMPT NEVER TAKES THE CURRENT ONE'S RECORD: each attempt keeps
+// its own, so the current attempt's finished survives a hook of the one before it written
+// after.
+func TestALateHookNeverTakesTheCurrentAttemptsRecord(t *testing.T) {
+	t.Parallel()
+
+	c := served(t)
+	first := started(t, c)
+	second := started(t, c)
+
+	if err := writeAgentState(c.state, "finished", second, hook("Stop", conversation), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writeAgentState(c.state, "working", first, hook("UserPromptSubmit", conversation),
+		time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := c.record(); got.State != guestagentstate.StateFinished || got.Attempt != second.id {
+		t.Errorf("the current attempt's record is answered %+v, want its finished", got)
+	}
+}
+
+// A READ THAT SPANS A NEW ATTEMPT ANSWERS NOTHING OF THE ONE BEFORE IT: the attempt is read
+// again after its record, and a record of an attempt no longer recorded is nobody's. Here the
+// new attempt begins, and the old one's late finished lands, while the old attempt is read.
+func TestAReadThatSpansANewAttemptAnswersNothingOfTheOldOne(t *testing.T) {
+	t.Parallel()
+
+	c := served(t)
+	old := started(t, c)
+
+	rotated := false
+	c.rootOnly = func(iofs.FileInfo) bool {
+		if !rotated {
+			rotated = true
+
+			// THE NEW ATTEMPT, AND THE OLD ONE'S LATE HOOK, after the old was read.
+			if _, err := beginAttempt(agentStartConfig{state: c.state, attempt: c.attempt,
+				conversation: conversation}); err != nil {
+				t.Error(err)
+			}
+
+			if err := writeAgentState(c.state, "finished", old, hook("Stop", conversation), time.Now()); err != nil {
+				t.Error(err)
+			}
+		}
+
+		return true
+	}
+
+	if got := c.record(); got.State != guestagentstate.StateNone {
+		t.Errorf("a read spanning a new attempt answered %+v, want none (the new attempt has recorded nothing)",
+			got)
 	}
 }

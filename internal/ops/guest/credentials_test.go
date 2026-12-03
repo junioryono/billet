@@ -615,22 +615,25 @@ func TestAReportRecordsTheGuestsWordAndNeverFails(t *testing.T) {
 
 	dir := t.TempDir()
 	long := strings.Repeat("é", maxAgentMessage)
-
-	env, _, _ := testEnv()
-	env.Stdin = strings.NewReader(`{"hook_event_name":"Notification","message":"needs you\n` + long +
-		`","session_id":"0f6c2b8e-3a4d-4c1e-9b7a-2d5e8f1a6c3b"}`)
+	attempt := strings.Repeat("ab", 16)
 
 	// THE ATTEMPT ITS START GAVE THE AGENT'S ENVIRONMENT, and the conversation it named.
-	env.Getenv = func(k string) string {
-		return map[string]string{envAgentAttempt: strings.Repeat("ab", 16),
-			envAgentConversation: "0f6c2b8e-3a4d-4c1e-9b7a-2d5e8f1a6c3b"}[k]
+	started := func(k string) string {
+		return map[string]string{envAgentAttempt: attempt, envAgentConversation: conversation}[k]
 	}
+
+	// A HOOK PAST THE 64 KIB AN EARLIER BOUND TOOK, as a prompt's carries the whole prompt:
+	// recorded all the same.
+	env, _, _ := testEnv()
+	env.Getenv = started
+	env.Stdin = strings.NewReader(`{"hook_event_name":"Notification","prompt":"` + strings.Repeat("p", 100<<10) +
+		`","message":"needs you\n` + long + `","session_id":"` + conversation + `"}`)
 
 	if err := Run(t.Context(), env, []string{"agent", "report", "waiting", "--state", dir}); err != nil {
 		t.Fatalf("report: %v", err)
 	}
 
-	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	raw, err := os.ReadFile(filepath.Join(dir, recordName(attempt)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -645,15 +648,27 @@ func TestAReportRecordsTheGuestsWordAndNeverFails(t *testing.T) {
 		t.Errorf("recorded %+v", got)
 	}
 
-	for _, args := range [][]string{{"agent", "report", "asleep", "--state", dir}, {"agent", "report", "working", "--state",
-		filepath.Join(dir, "missing", "deeper")}, {"agent", "report", "finished", "--bogus"}} {
+	// WHATEVER GOES WRONG IS SAID AND NEVER FAILS THE HOOK: a state outside the three, a write
+	// to a directory that is not there (by the agent's own hook, so it reaches the write), and
+	// a flag it does not take.
+	for _, c := range []struct {
+		args []string
+		says string
+	}{
+		{[]string{"agent", "report", "asleep", "--state", dir}, "the state is working, waiting or finished"},
+		{[]string{"agent", "report", "working", "--state", filepath.Join(dir, "missing", "deeper")}, "missing"},
+		{[]string{"agent", "report", "finished", "--bogus"}, "bogus"},
+	} {
 		env, _, stderr := testEnv()
-		if err := Run(t.Context(), env, args); err != nil {
-			t.Errorf("%v failed the hook: %v", args, err)
+		env.Getenv = started
+		env.Stdin = strings.NewReader(`{"hook_event_name":"Stop","session_id":"` + conversation + `"}`)
+
+		if err := Run(t.Context(), env, c.args); err != nil {
+			t.Errorf("%v failed the hook: %v", c.args, err)
 		}
 
-		if stderr.Len() == 0 {
-			t.Errorf("%v said nothing of what went wrong", args)
+		if !strings.Contains(stderr.String(), c.says) {
+			t.Errorf("%v said %q, not what went wrong (%q)", c.args, stderr.String(), c.says)
 		}
 	}
 }

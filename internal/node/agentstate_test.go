@@ -190,6 +190,49 @@ func TestAnAgentStateRequestWrittenAtItsDeadlineIsRefused(t *testing.T) {
 	})
 }
 
+// cancellingStream is a guest's connection whose write succeeds after it has ended the open
+// with a cause of its own, as an open cancelled while the write ran would.
+type cancellingStream struct {
+	cancel context.CancelCauseFunc
+	cause  error
+	closed atomic.Bool
+}
+
+func (s *cancellingStream) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (s *cancellingStream) Write(p []byte) (int, error) {
+	s.cancel(s.cause)
+
+	return len(p), nil
+}
+
+func (s *cancellingStream) Close() error {
+	s.closed.Store(true)
+
+	return nil
+}
+
+// AN OPEN ENDED WHILE ITS REQUEST WAS WRITTEN GIVES ITS OWN REASON, never the deadline's.
+func TestAnOpenEndedDuringItsRequestGivesItsOwnReason(t *testing.T) {
+	t.Parallel()
+
+	why := errors.New("the plane went away")
+
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+
+	s := &cancellingStream{cancel: cancel, cause: why}
+
+	err := askAgentState(ctx, s)
+	if !errors.Is(err, why) || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("the write answered %v, want the open's own reason and not the deadline's", err)
+	}
+
+	if !s.closed.Load() {
+		t.Error("the stream of an ended open was left open")
+	}
+}
+
 // THE REQUEST'S WRITE HAS TWO BOUNDS, EACH ENOUGH ALONE: the open's context, and its own
 // agentAskBound when the open has none. Whichever comes first closes the guest's connection
 // at that moment and the write fails.

@@ -426,6 +426,24 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	// THE PARENTS ROOT'S AND PASSABLE, made so where a guest has none yet: a parent made 0700
+	// by the state directory's own make would keep the account from its tmux socket, and the
+	// attempt's record from its place.
+	for _, dir := range []string{filepath.Dir(c.state), filepath.Dir(c.attempt)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("make %s: %w", dir, err)
+		}
+	}
+
+	// ONE START AT A TIME, from the running check through every attempt: two would each
+	// record an attempt, and the one whose session lost would leave its identity standing for
+	// the one that runs.
+	unlock, err := lockAgentStart(c.attempt)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	// THE HOOKS' DIRECTORY IS THE ACCOUNT'S ALONE, so what they write (a notification's
 	// text among it) is the guest's word in a place nothing of billet's decides from, and
 	// its tmux socket is reached by that account and root.
@@ -489,15 +507,43 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	return nil
 }
 
-// clearRecord removes the hooks' record in the agent's state directory: one an earlier
-// session of this guest left, or a fork's source's in the /run its snapshot held. The name
-// is removed, never followed, and a record that cannot be removed starts no agent.
-func clearRecord(state string) error {
-	if err := os.Remove(filepath.Join(state, agentRecord)); err != nil && !errors.Is(err, iofs.ErrNotExist) {
-		return fmt.Errorf("clear an earlier session's record of the agent's state: %w", err)
+// clearRecords removes every hooks' record in the agent's state directory: those earlier
+// attempts of this guest left, or a fork's source's in the /run its snapshot held. Each name
+// is removed, never followed, and a record that cannot be removed begins no attempt.
+func clearRecords(state string) error {
+	entries, err := os.ReadDir(state)
+	if errors.Is(err, iofs.ErrNotExist) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("read the agent's state directory: %w", err)
+	}
+
+	for _, e := range entries {
+		if !isRecordName(e.Name()) {
+			continue
+		}
+
+		if err := os.Remove(filepath.Join(state, e.Name())); err != nil && !errors.Is(err, iofs.ErrNotExist) {
+			return fmt.Errorf("clear an earlier attempt's record of the agent's state: %w", err)
+		}
 	}
 
 	return nil
+}
+
+// recordName is the name an attempt's hooks keep their record under: one file an attempt,
+// so a late hook of an earlier attempt never writes over the current attempt's record.
+func recordName(attempt string) string { return "state." + attempt + ".json" }
+
+// isRecordName says name is an attempt's record, or the one record of a billet from before
+// attempts, which every attempt clears too.
+func isRecordName(name string) bool {
+	id, ok := strings.CutPrefix(name, "state.")
+	id, ok2 := strings.CutSuffix(id, ".json")
+
+	return name == agentRecord || (ok && ok2 && attemptRe.MatchString(id))
 }
 
 // The environment an attempt gives its agent, which its hooks record under, and which no
@@ -517,12 +563,12 @@ type agentAttempt struct {
 var attemptRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // beginAttempt makes an attempt of c's start: a fresh identity, recorded root's alone at
-// c.attempt for the state service, which answers only a record made under it, once the
-// hooks' record an earlier attempt left is gone. A late hook of an earlier attempt, a
-// Claude Code the owner runs in the terminal, and one the agent runs itself under another
-// session each record under another identity, or none, and are never answered as this one.
+// c.attempt for the state service, which answers only the record made under it, once every
+// record an earlier attempt left is gone. A late hook of an earlier attempt, a Claude Code
+// the owner runs in the terminal, and one the agent runs itself under another session each
+// record under another identity, or none, and are never answered as this one.
 func beginAttempt(c agentStartConfig) (agentAttempt, error) {
-	if err := clearRecord(c.state); err != nil {
+	if err := clearRecords(c.state); err != nil {
 		return agentAttempt{}, err
 	}
 
@@ -547,15 +593,30 @@ func beginAttempt(c agentStartConfig) (agentAttempt, error) {
 	return a, nil
 }
 
-// environment is what an attempt sets in its agent's session, through tmux's own -e, so it
-// reaches the agent whatever server its session is made on.
-func (a agentAttempt) environment() []string {
-	env := []string{"-e", envAgentAttempt + "=" + a.id}
-	if a.conversation != "" {
-		env = append(env, "-e", envAgentConversation+"="+a.conversation)
+// command is the agent's command line under the attempt: its identity and conversation set
+// by env on the agent's own process alone, never in its tmux session's environment, which
+// every pane opened in the session after it would inherit.
+func (a agentAttempt) command(argv []string) []string {
+	cmd := []string{"/usr/bin/env", envAgentAttempt + "=" + a.id, envAgentConversation + "=" + a.conversation}
+
+	return append(cmd, argv...)
+}
+
+// lockAgentStart holds the one start of the agent at a time, on a lock beside its attempt's
+// record, until the answer is called.
+func lockAgentStart(attempt string) (func(), error) {
+	f, err := os.OpenFile(attempt+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open the agent's start lock: %w", err)
 	}
 
-	return env
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+
+		return nil, fmt.Errorf("hold the agent's start lock: %w", err)
+	}
+
+	return func() { _ = f.Close() }, nil
 }
 
 // startAndWatch starts the agent and holds the start to its staying up.
@@ -612,9 +673,9 @@ func startAgentSession(ctx context.Context, c agentStartConfig, account agentUse
 	// A TMUX SERVER OF ITS OWN, on a socket in the agent's state directory: a server the
 	// owner started from the terminal on the account's default socket would otherwise take
 	// the session, and give the agent that server's environment and umask, not this one's.
-	shellArgs := []string{"-c", agentPrelude, "billet-agent", c.codexShared(), c.codexHome(account), c.tmux,
-		"-S", c.socket(), "new-session", "-d", "-s", agentSession, "-c", c.checkout}
-	shellArgs = append(append(append(shellArgs, attempt.environment()...), "--"), c.argv()...)
+	shellArgs := append([]string{"-c", agentPrelude, "billet-agent", c.codexShared(), c.codexHome(account), c.tmux,
+		"-S", c.socket(), "new-session", "-d", "-s", agentSession, "-c", c.checkout, "--"},
+		attempt.command(c.argv())...)
 
 	cmd := exec.CommandContext(ctx, "/bin/sh", shellArgs...)
 	cmd.Dir = c.checkout
@@ -849,25 +910,47 @@ func agentAnswer(c agentServeConfig) func(context.Context) guestagentstate.Answe
 // now: none when no attempt is recorded or the record is another attempt's, and unknown
 // when either cannot be read.
 func (c agentServeConfig) record() guestagentstate.Record {
+	// ONCE AGAIN AT MOST: a new attempt recorded while its predecessor's record was read
+	// leaves that record nobody's, and the read is made again of the new one.
+	for range 2 {
+		rec, held := c.recordOnce()
+		if held {
+			return rec
+		}
+	}
+
+	return guestagentstate.Record{State: guestagentstate.StateUnknown}
+}
+
+// recordOnce is the record of the attempt recorded now, and whether that attempt was still
+// the one recorded once its record was read: an answer only of an attempt that ran
+// throughout its read.
+func (c agentServeConfig) recordOnce() (guestagentstate.Record, bool) {
 	attempt, err := readAttempt(c.attempt, c.rootOnly)
 
 	switch {
 	case errors.Is(err, iofs.ErrNotExist):
-		return guestagentstate.Record{State: guestagentstate.StateNone}
+		return guestagentstate.Record{State: guestagentstate.StateNone}, true
 	case err != nil:
-		return guestagentstate.Record{State: guestagentstate.StateUnknown}
+		return guestagentstate.Record{State: guestagentstate.StateUnknown}, true
 	}
 
-	rec := guestagentstate.ReadRecord(filepath.Join(c.state, agentRecord))
+	rec := guestagentstate.ReadRecord(filepath.Join(c.state, recordName(attempt)))
 
 	switch {
 	case rec.State == guestagentstate.StateUnknown || rec.State == guestagentstate.StateNone:
-		return guestagentstate.Record{State: rec.State}
+		rec = guestagentstate.Record{State: rec.State}
 	case rec.Attempt != attempt:
-		return guestagentstate.Record{State: guestagentstate.StateNone}
+		// ITS NAME IS ITS ATTEMPT'S, AND SO IS WHAT IT SAYS: a file whose own attempt says
+		// otherwise is not this attempt's record.
+		rec = guestagentstate.Record{State: guestagentstate.StateUnknown}
 	}
 
-	return rec
+	if now, err := readAttempt(c.attempt, c.rootOnly); err != nil || now != attempt {
+		return guestagentstate.Record{}, false
+	}
+
+	return rec, true
 }
 
 // readAttempt is the attempt recorded at path, which must be root's alone and one identity.
@@ -934,6 +1017,12 @@ func agentSessionOf(c agentServeConfig) guestagentstate.Session {
 		return guestagentstate.SessionUnknown
 	}
 	defer f.Close()
+
+	// THE UNIT'S OWN DIRECTORY ON cgroup2 TOO: events a file of another filesystem holds are
+	// nobody's word of its processes.
+	if v2, err := c.isCgroup2(c.cgroup); err != nil || !v2 {
+		return guestagentstate.SessionUnknown
+	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxCgroupEvents+1))
 	if err != nil || len(raw) > maxCgroupEvents {
@@ -1089,7 +1178,7 @@ func writeAgentState(dir, state string, attempt agentAttempt, stdin io.Reader, n
 		return err
 	}
 
-	_, err = durablefile.Installer{}.Install(dir, agentRecord, 0o600, func(w io.Writer) error {
+	_, err = durablefile.Installer{}.Install(dir, recordName(attempt.id), 0o600, func(w io.Writer) error {
 		_, err := w.Write(append(out, '\n'))
 
 		return err
