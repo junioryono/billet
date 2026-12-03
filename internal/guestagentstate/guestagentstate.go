@@ -8,11 +8,12 @@
 // "state"; the guest answers one line, an Answer as JSON, and changes nothing.
 //
 // WHAT THE GUEST SAYS IS ITS GUEST'S WORD, from closed sets, labelled so wherever it is
-// shown, and a ground for no decision but ending that guest's own scheduled run (#1321).
-// An answer the asker cannot read is could-not-tell, never an agent that is not running.
+// shown, and a ground for no decision but ending that guest's own scheduled run (#1321):
+// the workspace's account may become root in its guest and answer anything. An answer the
+// asker cannot read is could-not-tell, never an agent that is not running.
 //
-// A leaf: the standard library, and x/sys/unix for the guest's listener and the record it
-// opens without following a link.
+// A leaf: the standard library, x/sys/unix for the guest's listener, and regularfile for
+// the record it opens without following a link.
 package guestagentstate
 
 import (
@@ -27,8 +28,9 @@ import (
 )
 
 // Port is the service's vsock port: below 1024, so a process in the guest without
-// CAP_NET_BIND_SERVICE cannot bind it and answer for the agent (the secrets' receiver's
-// measurement, guestsecrets.Port, holds here), beside the clone's status service's 1010.
+// CAP_NET_BIND_SERVICE cannot bind it (the secrets' receiver's measurement,
+// guestsecrets.Port, holds here), beside the clone's status service's 1010. That keeps out
+// a process of the account acting alone, not the account become root.
 const Port = 1011
 
 // DefaultRecord is where the agent's hooks record its state (`billet guest agent

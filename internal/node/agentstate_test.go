@@ -143,6 +143,50 @@ func (p *stallingProvider) DialGuest(context.Context, string, int) (io.ReadWrite
 	return p.stream, nil
 }
 
+// slowStream is a guest's connection whose write succeeds only after took, as one that
+// finishes exactly as its deadline passes would.
+type slowStream struct {
+	took   time.Duration
+	closed bool
+}
+
+func (s *slowStream) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (s *slowStream) Write(p []byte) (int, error) {
+	time.Sleep(s.took)
+
+	return len(p), nil
+}
+
+func (s *slowStream) Close() error {
+	s.closed = true
+
+	return nil
+}
+
+// A WRITE THAT SUCCEEDS ONLY AS ITS DEADLINE PASSES IS NOT IN TIME: the stream is closed and
+// the write refused, whichever of the deadline's close and the write's return came first.
+func TestAnAgentStateRequestWrittenAtItsDeadlineIsRefused(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		s := &slowStream{took: agentAskBound}
+
+		if err := askAgentState(t.Context(), s); err == nil {
+			t.Error("a write that finished at its deadline was accepted")
+		}
+
+		if !s.closed {
+			t.Error("the stream of a write past its deadline was left open")
+		}
+
+		on := &slowStream{took: agentAskBound - time.Millisecond}
+		if err := askAgentState(t.Context(), on); err != nil || on.closed {
+			t.Errorf("a write in time was refused (%v) or closed (%t)", err, on.closed)
+		}
+	})
+}
+
 // THE REQUEST'S WRITE HAS TWO BOUNDS, EACH ENOUGH ALONE: the open's context, and its own
 // agentAskBound when the open has none. Whichever comes first closes the guest's connection
 // at that moment and the write fails.

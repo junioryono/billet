@@ -617,9 +617,17 @@ func TestAReportRecordsTheGuestsWordAndNeverFails(t *testing.T) {
 	long := strings.Repeat("é", maxAgentMessage)
 
 	env, _, _ := testEnv()
-	env.Stdin = strings.NewReader(`{"hook_event_name":"Notification","message":"needs you\n` + long + `"}`)
+	env.Stdin = strings.NewReader(`{"hook_event_name":"Notification","message":"needs you\n` + long +
+		`","session_id":"0f6c2b8e-3a4d-4c1e-9b7a-2d5e8f1a6c3b"}`)
 
-	if err := Run(t.Context(), env, []string{"agent", "report", "waiting", "--state", dir}); err != nil {
+	// THE START REQUEST, root's alone in a guest, which names the agent's conversation.
+	started := func(_ string, c *agentStartConfig) error {
+		c.conversation = "0f6c2b8e-3a4d-4c1e-9b7a-2d5e8f1a6c3b"
+
+		return nil
+	}
+
+	if err := report(env, []string{"waiting", "--state", dir}, started); err != nil {
 		t.Fatalf("report: %v", err)
 	}
 

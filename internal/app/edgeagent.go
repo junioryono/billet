@@ -240,6 +240,8 @@ func agentStreamWhy(err error) string {
 		return apiwire.AgentWhyNodeTooOld
 	case errors.Is(err, nodeplane.ErrStreamNoListener):
 		return apiwire.AgentWhyNoService
+	case errors.Is(err, nodeplane.ErrStreamBusy):
+		return apiwire.AgentWhyBusy
 	case errors.Is(err, nodeplane.ErrStreamNotRunning):
 		return apiwire.AgentWhyStarting
 	default:

@@ -120,22 +120,27 @@ func TestAnAgentsStateIsReadFromItsGuestThroughItsNode(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			r := newAgentReader(computes, tc.plane)
-			r.wait = 200 * time.Millisecond
+			// IN A BUBBLE, so a guest's answer is never raced by a deadline the machine's load
+			// moved, and a silent guest is let go at the read's own bound.
+			synctest.Test(t, func(t *testing.T) {
+				r := newAgentReader(computes, tc.plane)
 
-			if got := r.read(t.Context(), tc.ws); got != tc.want {
-				t.Errorf("read %+v, want %+v", got, tc.want)
-			}
+				if got := r.read(t.Context(), tc.ws); got != tc.want {
+					t.Errorf("read %+v, want %+v", got, tc.want)
+				}
 
-			if got := tc.plane.opened(); got != tc.opens {
-				t.Fatalf("opened %d streams, want %d", got, tc.opens)
-			}
+				if got := tc.plane.opened(); got != tc.opens {
+					t.Fatalf("opened %d streams, want %d", got, tc.opens)
+				}
 
-			if tc.opens > 0 && (tc.plane.nodes[0] != "node-7" || tc.plane.opens[0] != (nodeapi.StreamOpen{
-				Kind: nodeapi.StreamWorkspaceAgent, Compute: "c1"})) {
-				t.Errorf("opened %+v on %s, want the agent's stream of c1 on node-7", tc.plane.opens[0],
-					tc.plane.nodes[0])
-			}
+				if tc.opens > 0 && (tc.plane.nodes[0] != "node-7" || tc.plane.opens[0] != (nodeapi.StreamOpen{
+					Kind: nodeapi.StreamWorkspaceAgent, Compute: "c1"})) {
+					t.Errorf("opened %+v on %s, want the agent's stream of c1 on node-7", tc.plane.opens[0],
+						tc.plane.nodes[0])
+				}
+
+				synctest.Wait()
+			})
 		})
 	}
 }
@@ -387,8 +392,27 @@ func TestAReadWhoseRelayHangsAnswersItsReadersByItsDeadline(t *testing.T) {
 				time.Since(start), plane.opened())
 		}
 
+		// THE HUNG READ ITSELF, whose answer, when the relay brings a good one, must be nobody's.
+		r.mu.Lock()
+		hung := r.asking["c1"]
+		r.mu.Unlock()
+
+		if hung == nil {
+			t.Fatal("the hung read holds no slot")
+		}
+
 		plane.letGo()
 		synctest.Wait()
+
+		select {
+		case <-hung.done:
+		default:
+			t.Fatal("the hung read did not end once its relay answered")
+		}
+
+		if hung.state != unknownAgent(apiwire.AgentWhyUnreachable) {
+			t.Errorf("the hung read published %+v, an answer found after its deadline", hung.state)
+		}
 
 		r.mu.Lock()
 		asking, kept := len(r.asking), len(r.answered)

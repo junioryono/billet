@@ -18,11 +18,12 @@ type record struct {
 	State   string `json:"state"`
 	Event   string `json:"event"`
 	Message string `json:"message"`
+	Session string `json:"session"`
 	At      string `json:"at"`
 }
 
 // recordMembers are the record's members, as the hooks' writer spells them.
-var recordMembers = map[string]bool{"state": true, "event": true, "message": true, "at": true}
+var recordMembers = map[string]bool{"state": true, "event": true, "message": true, "session": true, "at": true}
 
 // ReadRecord is what the hooks' record at path says, in an answer's words: StateNone when
 // there is no record, StateUnknown when there is one this cannot read (not a regular file

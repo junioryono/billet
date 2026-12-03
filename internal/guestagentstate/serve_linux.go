@@ -61,7 +61,10 @@ func Serve(ctx context.Context, listener *os.File, read func(context.Context) An
 	}
 
 	fd, derr := -1, error(nil)
-	if err := raw.Control(func(d uintptr) { fd, derr = unix.Dup(int(d)) }); err != nil || derr != nil {
+	// CLOSE-ON-EXEC, as the listener is: a plain dup would make it inheritable.
+	if err := raw.Control(func(d uintptr) {
+		fd, derr = unix.FcntlInt(d, unix.F_DUPFD_CLOEXEC, 0)
+	}); err != nil || derr != nil {
 		return fmt.Errorf("guestagentstate: reach the listener: %w", errors.Join(err, derr))
 	}
 	defer unix.Close(fd)

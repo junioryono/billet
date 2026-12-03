@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/api/apiwire"
@@ -122,30 +121,26 @@ func (e *endingWorkspaces) AgentState(context.Context, workspace.Workspace) api.
 }
 
 // WHATEVER ENDS WHILE THE GUEST IS ASKED, THE SHOW ANSWERS NOTHING OF THE WORKSPACE: the
-// grant ended with the request still live (the grant's own check), the request ended with
-// the grant still live (the request's), or the grant's expiry passed (the clock's).
+// grant ended with the request still live (the grant's own check), or the request ended with
+// the grant still live (the request's). Each deadline by the clock is
+// TestStillAuthorisedJudgesEachDeadlineByTheClock's.
 func TestWhatEndsDuringTheAgentsReadIsShownNothing(t *testing.T) {
 	t.Parallel()
 
 	for name, c := range map[string]func(t *testing.T) (context.Context, *webauth.Grant, func()){
 		"the grant ended": func(t *testing.T) (context.Context, *webauth.Grant, func()) {
+			t.Helper()
+
 			g := person(t, "")
 
 			return t.Context(), g, g.End
 		},
 		"the request ended": func(t *testing.T) (context.Context, *webauth.Grant, func()) {
+			t.Helper()
+
 			ctx, cancel := context.WithCancel(t.Context())
 
 			return ctx, person(t, ""), cancel
-		},
-		"the grant expired": func(t *testing.T) (context.Context, *webauth.Grant, func()) {
-			p := webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "octocat",
-				SubjectID: "1001", SessionID: lease(999)}
-			g := webauth.NewGrant(context.Background(), p, webauth.NewScope(nil, []string{"acme/api"}),
-				time.Now().Add(50*time.Millisecond))
-			t.Cleanup(g.End)
-
-			return t.Context(), g, func() { time.Sleep(60 * time.Millisecond) }
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

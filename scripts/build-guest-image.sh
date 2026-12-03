@@ -3765,8 +3765,8 @@ UNIT
 	# THE CODING AGENT'S STATE SERVICE (#1324), NOT ENABLED EITHER: a workspace's agent starts
 	# it before the coding agent's own start, so the host can ask what the agent is doing.
 	# Root, which alone may bind its vsock port below 1024 and read the hooks' record in the
-	# agent's own directory; it asks the agent's tmux as the agent's account, and writes
-	# nothing. Restarted whenever it ends.
+	# agent's own directory; it reads whether the agent's unit's cgroup holds a process, asks
+	# no tmux, and writes nothing. Restarted whenever it ends.
 	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-guest-agent-state.service" <<'UNIT'
 [Unit]
 Description=billet: tell this workspace's host what its coding agent is doing over vsock

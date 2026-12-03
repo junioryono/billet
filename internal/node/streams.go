@@ -196,8 +196,15 @@ func askAgentState(ctx context.Context, stream io.ReadWriteCloser) error {
 		return err
 	}
 
-	if !stop() {
-		return fmt.Errorf("the request was written as the open ended: %w", context.Cause(ctx))
+	// A WRITE THAT FINISHED AT OR PAST ITS DEADLINE IS NOT ONE IN TIME, whether or not the
+	// close its deadline asks for has begun: the stream is closed, and the open refused.
+	deadline, _ := ctx.Deadline()
+
+	if stopped := stop(); !stopped || ctx.Err() != nil || !time.Now().Before(deadline) {
+		_ = stream.Close()
+
+		return fmt.Errorf("the request was written as the open ended: %w", errors.Join(context.Cause(ctx),
+			context.DeadlineExceeded))
 	}
 
 	return nil

@@ -260,27 +260,21 @@ func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (Wo
 	// for it before. THE GRANT ITSELF IS ASKED, since its end reaches a request bound to it
 	// only on a goroutine of its own, AND BOTH DEADLINES AGAINST THE CLOCK, since a deadline
 	// passes before the timer that says so has run.
-	if !stillAuthorised(ctx, g) {
+	if !stillAuthorised(ctx, g, time.Now()) {
 		return WorkspaceResponse{}, refuseUnreadable
 	}
 
 	return resp, nil
 }
 
-// stillAuthorised says a request and its grant both still hold: neither ended, and neither's
-// deadline passed by the clock.
-func stillAuthorised(ctx context.Context, g *webauth.Grant) bool {
-	now := time.Now()
-
+// stillAuthorised says a request and its grant both still hold at now: neither ended, and
+// neither's deadline passed by the clock.
+func stillAuthorised(ctx context.Context, g *webauth.Grant, now time.Time) bool {
 	if d, ok := ctx.Deadline(); ok && !now.Before(d) {
 		return false
 	}
 
-	if !g.ExpiresAt.IsZero() && !now.Before(g.ExpiresAt) {
-		return false
-	}
-
-	return ctx.Err() == nil && g.Holds()
+	return ctx.Err() == nil && g.HoldsAt(now)
 }
 
 // AgentState is what a workspace's coding agent is doing, as its guest reports it (#1324).
