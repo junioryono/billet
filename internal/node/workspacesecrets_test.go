@@ -165,8 +165,9 @@ func (h *tokenSecretsHost) UpdateRepositoryToken(context.Context, string, string
 }
 
 // A GUEST THAT HOLDS NO TOKEN STILL GETS ITS SECRETS FROM A RENEWAL (#1191): its golden
-// predates the token's receiver, the secrets ride every renewal, and the token's refusal is
-// still the answer; a token that could not be told delivered stops the renewal there.
+// predates the token's receiver, so the deliver is answered done with TokenUnsupported,
+// the secrets handed over; a token that could not be told delivered stops the renewal
+// there, as its error.
 func TestARenewalToAGuestHoldingNoTokenStillHandsOverItsSecrets(t *testing.T) {
 	t.Parallel()
 
@@ -175,11 +176,15 @@ func TestARenewalToAGuestHoldingNoTokenStillHandsOverItsSecrets(t *testing.T) {
 		Provider: config.ProviderFirecracker, Deliveries: []nodeapi.WorkspaceDelivery{aDelivered(), aSet()}}
 
 	for name, c := range map[string]struct {
-		tokenErr error
-		handed   int
+		tokenErr    error
+		ok          bool
+		unsupported bool
+		handed      int
 	}{
-		"a guest holding no token":       {fmt.Errorf("billet-x: %w", provider.ErrRepositoryTokenUnsupported), 1},
-		"a token that could not be told": {errors.New("whether it took its repository token could not be told"), 0},
+		"a guest holding no token": {fmt.Errorf("billet-x: %w", provider.ErrRepositoryTokenUnsupported), true, true,
+			1},
+		"a token that could not be told": {errors.New("whether it took its repository token could not be told"), false,
+			false, 0},
 	} {
 		_, base := secretsRunner(t)
 		host := &tokenSecretsHost{secretsHost: base, tokenErr: c.tokenErr}
@@ -187,8 +192,10 @@ func TestARenewalToAGuestHoldingNoTokenStillHandsOverItsSecrets(t *testing.T) {
 		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
 
 		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, cmd, false)
-		if res.OK || !strings.Contains(res.Error, c.tokenErr.Error()) {
-			t.Errorf("%s: answered %+v (%s), want the token's error", name, res.Workspace, res.Error)
+		if res.OK != c.ok || res.Workspace == nil || res.Workspace.TokenUnsupported != c.unsupported ||
+			(!c.ok && !strings.Contains(res.Error, c.tokenErr.Error())) {
+			t.Errorf("%s: answered %+v (%s), want OK %t and unsupported %t", name, res.Workspace, res.Error, c.ok,
+				c.unsupported)
 		}
 
 		if host.renewals != 1 || len(host.delivered) != c.handed {

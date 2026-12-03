@@ -368,24 +368,54 @@ func TestTheReceiverHoldsOnlyATokenItsHelperWouldRead(t *testing.T) {
 	}
 }
 
+// THE LARGEST TOKEN AGENTAUTH TAKES FITS EVERY BOUND IT CROSSES: its document, whatever
+// its bytes, is within what the receiver takes and the helper reads, and parses back.
+func TestTheLargestTokenFitsEveryBoundItCrosses(t *testing.T) {
+	t.Parallel()
+
+	for _, b := range []string{`"`, `\`, `<`, `&`, "x"} {
+		tok := agentauth.RepositoryToken{Repository: "a" + strings.Repeat("b", 38) + "/" + strings.Repeat("c", 100),
+			Token: agentauth.Secret(strings.Repeat(b, 4096)), Expiration: time.Now().Add(time.Hour)}
+
+		doc, err := tok.Document()
+		if err != nil {
+			t.Fatalf("%q: %v", b, err)
+		}
+
+		if len(doc) > guestsecrets.MaxTokenDocument || len(doc) > maxHeldToken {
+			t.Errorf("a token of %q encodes to %d bytes, past the %d the receiver takes", b, len(doc),
+				guestsecrets.MaxTokenDocument)
+		}
+
+		if back, err := agentauth.ParseRepositoryToken(doc); err != nil || back.Token.Reveal() != tok.Token.Reveal() {
+			t.Errorf("a token of %q does not parse back: %v", b, err)
+		}
+	}
+}
+
 // A READ THE RECEIVER'S REPLACEMENT CROSSED IS READ AGAIN, ONCE: one that met the old
-// file's zeros or its closed directory, and an absence is the answer at once.
+// file's zeros, its closed directory or its file removed, and an absence read twice is the
+// answer that none is held.
 func TestATokenReadThatCrossedItsReplacementIsReadAgainOnce(t *testing.T) {
 	t.Parallel()
 
 	doc := []byte(tokenDocument(t, time.Now().Add(time.Hour)))
 
-	for name, first := range map[string]func() ([]byte, error){
-		"the old file's zeros":       func() ([]byte, error) { return make([]byte, len(doc)), nil },
-		"its closed directory":       func() ([]byte, error) { return nil, os.ErrPermission },
-		"a document cut mid-replace": func() ([]byte, error) { return append([]byte(nil), doc[:len(doc)/2]...), nil },
+	for name, first := range map[string]struct {
+		raw []byte
+		err error
+	}{
+		"the old file's zeros":       {raw: make([]byte, len(doc))},
+		"its closed directory":       {err: os.ErrPermission},
+		"its file removed":           {err: os.ErrNotExist},
+		"a document cut mid-replace": {raw: doc[:len(doc)/2]},
 	} {
 		reads := 0
 
 		tok, err := heldToken("path", func(string) ([]byte, error) {
 			reads++
 			if reads == 1 {
-				return first()
+				return append([]byte(nil), first.raw...), first.err
 			}
 
 			return append([]byte(nil), doc...), nil
@@ -411,7 +441,7 @@ func TestATokenReadThatCrossedItsReplacementIsReadAgainOnce(t *testing.T) {
 		reads++
 
 		return nil, os.ErrNotExist
-	}); !errors.Is(err, os.ErrNotExist) || reads != 1 {
-		t.Errorf("an absent token answered %v after %d reads, want the absence at once", err, reads)
+	}); !errors.Is(err, os.ErrNotExist) || reads != 2 {
+		t.Errorf("an absent token answered %v after %d reads, want the absence read twice", err, reads)
 	}
 }

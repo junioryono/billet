@@ -39,6 +39,36 @@ func TestAForkRefusalIsSaidOnlyOnTheWireThatCarriesIt(t *testing.T) {
 	}
 }
 
+// unheldCompute answers every workspace command done, its guest holding no token.
+type unheldCompute struct{ workspaceCompute }
+
+func (u *unheldCompute) WorkspaceCommand(context.Context, nodeapi.CommandKind, nodeapi.WorkspaceCommand,
+	bool,
+) nodeapi.CommandResult {
+	return nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{TokenUnsupported: true}}
+}
+
+// A GUEST THAT HOLDS NO TOKEN IS SAID SO ONLY ON THE WIRE THAT CARRIES IT (#1191): a plane
+// below it would refuse the whole answer, so it is answered as the error it is, which that
+// plane reads as could-not-tell; at it, done and unsupported.
+func TestAnUnheldTokenIsSaidOnlyOnTheWireThatCarriesIt(t *testing.T) {
+	t.Parallel()
+
+	cmd := nodeapi.Command{ID: "d1", Kind: nodeapi.CommandWorkspaceDeliver,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
+
+	below := execute(t.Context(), &unheldCompute{}, cmd, false, nodeapi.VersionTokenReceiver-1)
+	if below.OK || !strings.Contains(below.Error, "build the golden again") || below.Workspace == nil ||
+		below.Workspace.TokenUnsupported {
+		t.Errorf("below the receiver's wire answered %+v (%s), want the error alone", below.Workspace, below.Error)
+	}
+
+	at := execute(t.Context(), &unheldCompute{}, cmd, false, nodeapi.VersionTokenReceiver)
+	if !at.OK || at.Workspace == nil || !at.Workspace.TokenUnsupported {
+		t.Errorf("at the receiver's wire answered %+v (%s), want done and unsupported", at.Workspace, at.Error)
+	}
+}
+
 // A CLONE, AND THE QUESTION OF WHAT BECAME OF ONE, ARE TAKEN ONLY ON THE WIRE THAT CARRIES
 // THEM (#1150): from a pairing that negotiated below VersionWorkspaceClone each is refused
 // by name and never reaches the runtime, and at it each does.

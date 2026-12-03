@@ -1,6 +1,7 @@
 package agentauth
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,12 +67,21 @@ func (t RepositoryToken) Document() (string, error) {
 		return "", err
 	}
 
-	out, err := json.Marshal(repositoryTokenDocument{
+	// NOTHING ESCAPED FOR HTML: encoding/json writes `<`, `>` and `&` as six bytes each, so a
+	// token of 4096 of them would encode past maxDocument, which its own parse holds it to;
+	// unescaped, a token of `"` or `\` at most doubles.
+	var b bytes.Buffer
+
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+
+	if err := enc.Encode(repositoryTokenDocument{
 		Repository: t.Repository, Token: t.Token.Reveal(), Expiration: t.Expiration.UTC().Format(time.RFC3339),
-	})
-	if err != nil {
+	}); err != nil {
 		return "", fmt.Errorf("agentauth: encode a repository token: %w", err)
 	}
+
+	out := bytes.TrimSuffix(b.Bytes(), []byte("\n"))
 
 	return string(out), nil
 }

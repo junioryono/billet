@@ -87,7 +87,9 @@ func TestACephFSKeyIsHandedOnlyToAProcessAtItsWire(t *testing.T) {
 		answered := make(chan nodeapi.CommandResult, 1)
 
 		go func() {
-			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceLaunch, deliver,
+			// A DELIVER, whose floor is the home's alone: a start's is the token's receiver's,
+			// above it (#1191).
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceDeliver, deliver,
 				WorkspaceDispatch{})
 			if err != nil {
 				res.Error = err.Error()

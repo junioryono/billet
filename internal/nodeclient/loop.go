@@ -2195,6 +2195,15 @@ func execute(
 				out.Workspace.ForkRefused = ""
 			}
 
+			// A TOKEN ITS GUEST CANNOT HOLD, ONLY ON THE WIRE THAT CARRIES IT (#1191): a plane
+			// below it would refuse the whole answer, so it is answered as the error it is,
+			// which that plane reads as could-not-tell and asks again.
+			if out.Workspace != nil && out.Workspace.TokenUnsupported && negotiated < nodeapi.VersionTokenReceiver {
+				out.Workspace.TokenUnsupported = false
+				out.OK, out.Error = false, "the workspace's golden predates the repository token's receiver, so its "+
+					"guest holds no token; build the golden again"
+			}
+
 			return out
 		}
 

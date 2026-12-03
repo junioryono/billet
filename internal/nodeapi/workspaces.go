@@ -1140,6 +1140,11 @@ type WorkspaceResult struct {
 	// SecretsHeld, from VersionWorkspaceSecrets, is the identity of a newer set the
 	// guest holds and kept in place of the one this command carried.
 	SecretsHeld *SecretSetIdentity `json:"secrets_held,omitempty"`
+	// TokenUnsupported, from VersionTokenReceiver, is a deliver or a resume whose guest's
+	// golden predates the token's receiver (#1191): its token was never handed over, and
+	// never will be, while what else the command carried was; the workspace goes on
+	// without a token until its golden is built again.
+	TokenUnsupported bool `json:"token_unsupported,omitempty"`
 	// CheckoutUnsaved, from VersionWorkspaceCheckout, is a CommandWorkspaceDestroySaved
 	// whose guest reported its checkout holds work that is nowhere else: nothing was
 	// stopped, and the removal is refused. Only that command answers it.

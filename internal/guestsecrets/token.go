@@ -25,9 +25,11 @@ import (
 // nothing of it is ever quoted.
 
 // MaxTokenDocument bounds a token's document, as it is pushed, held and read by the
-// helper: a repository's name, its expiry and a token of at most 4096 printable bytes,
-// each of which JSON may write as six (`<` is <), with the JSON around them.
-const MaxTokenDocument = 32 << 10
+// helper: agentauth's bound on a document it parses, which holds a repository's name, its
+// expiry and a token of at most 4096 printable bytes, each of which its encoding writes as
+// two at most, with the JSON around them (a test in internal/ops/guest, which reads both,
+// holds the two to each other).
+const MaxTokenDocument = 16 << 10
 
 // maxTokenFrame is MaxTokenDocument, the frame's own bound.
 const maxTokenFrame = MaxTokenDocument

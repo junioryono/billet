@@ -206,7 +206,7 @@ func TestTheTokensPathIsBelowTheRootApartFromTheSet(t *testing.T) {
 	}
 
 	// "set" is the held set's directory (store_linux.go's setName).
-	if filepath.Dir(TokenPath("/r")) == filepath.Join("/", "r", "set") {
+	if filepath.Base(filepath.Dir(TokenPath("/r"))) == "set" {
 		t.Error("the token is held inside the set, which every set's swap replaces")
 	}
 }

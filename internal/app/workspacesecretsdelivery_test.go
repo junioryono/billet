@@ -344,6 +344,104 @@ func TestANodeBelowTheReceiversWireIsHandedNoToken(t *testing.T) {
 	}
 }
 
+// AN OWNER GITHUB REFUSES ON A NODE BELOW THE TOKEN'S RECEIVER'S WIRE KEEPS NO SECRETS
+// (#1191): the owner is proved there without a token, on the token's cadence, and a refusal
+// sends the empty set, which carries no token, though nothing in the ledger owed it.
+func TestAnOwnerRefusedOnANodeBelowTheReceiversWireKeepsNoSecrets(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	ctl, a, wire, clock := f.ctl, f.a, f.wire, f.clock
+	ws := runningWorkspace(t, ctl, a)
+
+	wire.mu.Lock()
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver - 1}
+	wire.mu.Unlock()
+
+	tokens, sets := len(wire.tokensSent(nodeapi.CommandWorkspaceDeliver)), len(wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+
+	clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, ctl, 2)
+
+	sent := wire.setsSent(nodeapi.CommandWorkspaceDeliver)
+	if len(sent) <= sets || sent[len(sent)-1] == nil || len(sent[len(sent)-1].Entries) != 0 {
+		t.Fatalf("an owner GitHub refused on a node below the receiver's wire was sent %v, want the empty set",
+			sent[sets:])
+	}
+
+	if got := wire.tokensSent(nodeapi.CommandWorkspaceDeliver); slices.ContainsFunc(got[tokens:],
+		func(tok string) bool { return tok != "" }) {
+		t.Errorf("a node below the receiver's wire was handed a token: %q", got[tokens:])
+	}
+
+	if back, err := a.Workspace(t.Context(), ws.ID); err != nil || back.TokenRefusal != workspace.TokenNoWriteAccess {
+		t.Errorf("the ledger records %q, %v; want the refusal shown", back.TokenRefusal, err)
+	}
+}
+
+// A GUEST WHOSE GOLDEN PREDATES THE TOKEN'S RECEIVER IS MINTED NO TOKEN AGAIN (#1191): its
+// node answers that the token was not taken and the set was, so the token is revoked, the
+// workspace says why it has none, and its owner is proved again without a token, on the
+// token's cadence, never minted for.
+func TestAGuestThatHoldsNoTokenIsMintedNoneAgain(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	ctl, a, wire, clock, access := f.ctl, f.a, f.wire, f.clock, f.access
+	ws := runningWorkspace(t, ctl, a)
+
+	wire.mu.Lock()
+	wire.tokenUnheld = true
+	wire.mu.Unlock()
+
+	clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, ctl, 2)
+
+	if back, err := a.Workspace(t.Context(), ws.ID); err != nil || back.TokenRefusal != workspace.TokenGoldenPredates {
+		t.Fatalf("the ledger records %q, %v; want golden_predates (delivers %d)", back.TokenRefusal, err,
+			len(wire.tokensSent(nodeapi.CommandWorkspaceDeliver)))
+	}
+
+	_, minted, revoked := access.counts()
+
+	if len(revoked) == 0 {
+		t.Error("the token its guest never took was not revoked")
+	}
+
+	access.mu.Lock()
+	proofs := access.proofs
+	access.mu.Unlock()
+
+	delivered := len(wire.tokensSent(nodeapi.CommandWorkspaceDeliver))
+
+	clock.advance(time.Hour)
+	passes(t, ctl, 2)
+
+	if _, again, _ := access.counts(); again != minted {
+		t.Errorf("%d more tokens minted for a guest that holds none", again-minted)
+	}
+
+	access.mu.Lock()
+	proved := access.proofs - proofs
+	access.mu.Unlock()
+
+	if proved == 0 {
+		t.Error("the owner of a guest that holds no token was not proved again")
+	}
+
+	if got := wire.tokensSent(nodeapi.CommandWorkspaceDeliver); slices.ContainsFunc(got[delivered:],
+		func(tok string) bool { return tok != "" }) {
+		t.Errorf("a guest that holds no token was handed one again: %q", got[delivered:])
+	}
+
+	if back, err := a.Workspace(t.Context(), ws.ID); err != nil || back.TokenRefusal != workspace.TokenGoldenPredates {
+		t.Errorf("after its owner was proved the ledger records %q, %v; want golden_predates still", back.TokenRefusal,
+			err)
+	}
+}
+
 // A WORKSPACE THAT RUNS WITHOUT ITS SECRETS SAYS WHY WHERE ITS OWNER LOOKS (#1008): one
 // whose golden predates the receiver names that golden to rebuild, one whose union is
 // refused whole says so, and the record clears once a set is applied.
@@ -662,12 +760,8 @@ func TestARemovalAnOldNodeCannotCarryIsSaid(t *testing.T) {
 	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets - 1}
 	f.wire.mu.Unlock()
 
-	// THE REFUSAL THE LEDGER RECORDS: a node below the token's receiver's wire is asked
-	// nothing of GitHub for (#1191), so what it owes is the ledger's.
-	if err := f.a.SetWorkspaceTokenRefusal(t.Context(), ws.ID, workspace.TokenNoWriteAccess); err != nil {
-		t.Fatal(err)
-	}
-
+	// GITHUB'S REFUSAL, asked without a token for a node below the token's receiver's wire
+	// (#1191), and nothing recorded in the ledger before it.
 	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
 
 	var logged bytes.Buffer

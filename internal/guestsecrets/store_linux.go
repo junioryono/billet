@@ -192,12 +192,20 @@ func (s *Store) lock() (func(), error) {
 		return nil, err
 	}
 
+	if rootMade != nil {
+		rootMade(s.Root)
+	}
+
 	held, err := lockFile(filepath.Join(s.Root, lockName), false)
 
 	mount()
 
 	return held, err
 }
+
+// rootMade, when a test sets it, runs once a store's root is made, its outer lock still
+// held: the seam a test proves that lock is held across the making by.
+var rootMade func(root string)
 
 // mountLockName is the lock beside root its making is taken under.
 func mountLockName(root string) string { return "." + filepath.Base(root) + ".lock" }
@@ -261,8 +269,14 @@ func (s *Store) root() error {
 		return fmt.Errorf("guestsecrets: mount a ramfs for the store: %w", err)
 	}
 
-	if mounted, err := isRamfs(s.Root); err != nil || !mounted {
-		return errors.Join(errors.New("guestsecrets: the store is not a ramfs after it was mounted"), err)
+	// A FILESYSTEM THAT CANNOT BE READ IS ITS OWN ERROR, never one called no ramfs.
+	mounted, err = isRamfs(s.Root)
+
+	switch {
+	case err != nil:
+		return err
+	case !mounted:
+		return errors.New("guestsecrets: the store is not a ramfs after it was mounted")
 	}
 
 	return nil
@@ -331,11 +345,11 @@ func (s *Store) identity() (Set, bool, error) {
 func (s *Store) write(set Set) error {
 	next := filepath.Join(s.Root, nextName)
 
-	if err := os.Mkdir(next, 0o711); err != nil {
+	if err := passable(next); err != nil {
 		return fmt.Errorf("guestsecrets: make the next set: %w", err)
 	}
 
-	if err := os.Mkdir(filepath.Join(next, filesName), 0o711); err != nil {
+	if err := passable(filepath.Join(next, filesName)); err != nil {
 		return fmt.Errorf("guestsecrets: make the next set's files: %w", err)
 	}
 
@@ -469,14 +483,7 @@ func (s *Store) HoldToken(document []byte) TokenAnswer {
 
 	next := filepath.Join(s.Root, tokenNextName)
 
-	// 0711 WHATEVER THE RECEIVER'S UMASK: the helper, as the workspace user, passes through
-	// it to the token, and a directory the umask left 0700 would answer held a token nobody
-	// but root reads.
-	err = os.Mkdir(next, 0o711)
-	if err == nil {
-		err = os.Chmod(next, 0o711)
-	}
-
+	err = passable(next)
 	if err == nil {
 		err = s.writeValue(filepath.Join(next, TokenFile), document)
 	}
@@ -494,6 +501,17 @@ func (s *Store) HoldToken(document []byte) TokenAnswer {
 	return TokenAnswer{Outcome: Held}
 }
 
+// passable makes the directory dir, root's and 0711 whatever the receiver's umask: the
+// workspace user passes through it to a value or the token, and a directory the umask
+// left 0700 would hold one nobody but root reads, answered held.
+func passable(dir string) error {
+	if err := os.Mkdir(dir, 0o711); err != nil {
+		return err
+	}
+
+	return os.Chmod(dir, 0o711)
+}
+
 // writeValue writes a value the workspace user reads and nobody writes.
 func (s *Store) writeValue(path string, value []byte) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|unix.O_NOFOLLOW, 0o400)
@@ -501,7 +519,8 @@ func (s *Store) writeValue(path string, value []byte) error {
 		return fmt.Errorf("guestsecrets: make a value's file: %w", err)
 	}
 
-	err = errors.Join(f.Chown(s.UID, s.GID), writeAll(f, value))
+	// 0400 WHATEVER THE RECEIVER'S UMASK, which may have taken its owner's read.
+	err = errors.Join(f.Chmod(0o400), f.Chown(s.UID, s.GID), writeAll(f, value))
 
 	if cerr := f.Close(); err == nil && cerr != nil {
 		err = cerr

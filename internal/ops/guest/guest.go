@@ -396,22 +396,18 @@ func repositoryToken(_ context.Context, env cli.Env, args []string) error {
 // heldToken reads the token the receiver holds at path: os.ErrNotExist for a guest given
 // none, and otherwise the token or an error that quotes nothing of the file.
 //
-// READ AGAIN ONCE on anything but an absence: the receiver replaces the token by
-// exchanging its directory and then closing and overwriting the old one, so a read that
-// reached the old directory or file just before the exchange can be refused it, or read
-// its zeros. read is readHeldToken, or a test's.
+// READ AGAIN ONCE on any failure: the receiver replaces the token by exchanging its
+// directory and then closing, overwriting and removing the old one, so a read that reached
+// the old directory just before the exchange can be refused it, find its file gone, or
+// read its zeros. An absence read twice is the answer that none is held. read is
+// readHeldToken, or a test's.
 func heldToken(path string, read func(string) ([]byte, error)) (agentauth.RepositoryToken, error) {
 	var err error
 
 	for range 2 {
 		var raw []byte
 
-		raw, err = read(path)
-
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-			return agentauth.RepositoryToken{}, err
-		case err != nil:
+		if raw, err = read(path); err != nil {
 			continue
 		}
 

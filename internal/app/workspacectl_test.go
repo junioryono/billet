@@ -68,6 +68,9 @@ type scriptedWire struct {
 	secretsNotReceived bool
 	// echoHome refuses every deliver carrying a home, quoting the credential it carried.
 	echoHome bool
+	// tokenUnheld answers every deliver carrying a token as one whose guest's golden
+	// predates the token's receiver (#1191): done, the token not taken.
+	tokenUnheld bool
 	// clone is what every ask of what became of a clone answers, nil for an answer that
 	// carries none (could-not-tell).
 	clone *nodeapi.CloneOutcome
@@ -165,6 +168,10 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 
 	if w.secretsNotReceived && setOf(body.Deliveries) != nil && len(setOf(body.Deliveries).Entries) > 0 {
 		res.Workspace.SecretsNotReceived = true
+	}
+
+	if w.tokenUnheld && kind == nodeapi.CommandWorkspaceDeliver && body.Deliveries.Has(nodeapi.DeliveryRepositoryToken) {
+		res.Workspace.TokenUnsupported = true
 	}
 
 	if w.unattempted && (kind == nodeapi.CommandGoldenBuild || kind == nodeapi.CommandWorkspaceLaunch ||

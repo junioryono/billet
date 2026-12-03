@@ -4,11 +4,11 @@ package guestsecrets
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -166,8 +166,9 @@ func TestASetAndATokenEachSweepOnlyTheirOwn(t *testing.T) {
 	}
 }
 
-// A TOKEN'S DIRECTORY IS 0711 WHATEVER THE RECEIVER'S UMASK, so the workspace user passes
-// through it to the token. Not parallel: the umask is the process's.
+// A TOKEN'S AND A SET'S DIRECTORIES ARE 0711 WHATEVER THE RECEIVER'S UMASK, so the
+// workspace user passes through them to the token and the values. Not parallel: the umask
+// is the process's.
 func TestATokensDirectoryIsPassableUnderAnyUmask(t *testing.T) {
 	old := unix.Umask(0o077)
 	defer unix.Umask(old)
@@ -178,55 +179,61 @@ func TestATokensDirectoryIsPassableUnderAnyUmask(t *testing.T) {
 		t.Fatalf("answered %+v", a)
 	}
 
-	dir, err := os.Lstat(filepath.Dir(TokenPath(s.Root)))
-	if err != nil || dir.Mode().Perm() != 0o711 {
-		t.Errorf("under umask 077 the token's directory is %v, %v; want 0711", dir.Mode(), err)
+	if a := s.Apply(set(1, 1, file("~/.billet/secrets/k", "key"))); a.Outcome != Applied {
+		t.Fatalf("a set answered %+v", a)
+	}
+
+	for _, dir := range []string{filepath.Dir(TokenPath(s.Root)), filepath.Join(s.Root, setName),
+		filepath.Join(s.Root, setName, filesName)} {
+		info, err := os.Lstat(dir)
+		if err != nil || info.Mode().Perm() != 0o711 {
+			t.Errorf("under umask 077 %s is %v, %v; want 0711", filepath.Base(dir), info.Mode(), err)
+		}
 	}
 }
 
 // THE STORE'S ROOT IS MADE UNDER A LOCK OUTSIDE IT, in its parent, which two processes
-// finding no ramfs at once both take before either mounts one.
+// finding no ramfs at once both take before either mounts one: held, as the root is made,
+// against another descriptor's try. Not parallel: rootMade is the package's.
 func TestTheStoresRootIsMadeUnderALockOutsideIt(t *testing.T) {
-	t.Parallel()
-
 	s, _ := testStore(t)
+	lock := filepath.Join(filepath.Dir(s.Root), mountLockName(s.Root))
+
+	var tried, held int
+
+	rootMade = func(root string) {
+		if root != s.Root {
+			return
+		}
+
+		tried++
+
+		f, err := os.OpenFile(lock, os.O_RDWR, 0)
+		if err != nil {
+			t.Errorf("open the lock outside the root as the root is made: %v", err)
+
+			return
+		}
+		defer f.Close()
+
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); errors.Is(err, unix.EWOULDBLOCK) {
+			held++
+		} else if err == nil {
+			_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		}
+	}
+	t.Cleanup(func() { rootMade = nil })
 
 	if a := s.HoldToken([]byte(tokenDocument)); a.Outcome != Held {
 		t.Fatalf("answered %+v", a)
 	}
 
-	lock := filepath.Join(filepath.Dir(s.Root), mountLockName(s.Root))
-	if info, err := os.Lstat(lock); err != nil || !info.Mode().IsRegular() {
-		t.Fatalf("the lock outside the root is %v, %v", info, err)
+	if a := s.Apply(set(1, 1, env("A", "1"))); a.Outcome != Applied {
+		t.Fatalf("a set answered %+v", a)
 	}
 
-	// HELD WHILE THE ROOT IS MADE: a store whose outer lock another holds waits for it.
-	f, err := os.OpenFile(lock, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
-		t.Fatal(err)
-	}
-
-	done := make(chan TokenAnswer, 1)
-
-	go func() { done <- s.HoldToken([]byte(tokenDocument)) }()
-
-	select {
-	case a := <-done:
-		t.Fatalf("a token was held, %+v, while another held the root's lock", a)
-	case <-time.After(200 * time.Millisecond):
-	}
-
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_UN); err != nil {
-		t.Fatal(err)
-	}
-
-	if a := <-done; a.Outcome != Held {
-		t.Errorf("once the lock was let go the token answered %+v", a)
+	if tried != 2 || held != 2 {
+		t.Errorf("the lock outside the root was held as it was made %d times of %d, want every time of 2", held, tried)
 	}
 }
 
