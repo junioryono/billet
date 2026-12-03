@@ -196,14 +196,17 @@ func (r *agentReader) ask(ctx context.Context, compute string, ask *agentAsk) {
 // HERE: the read runs on a goroutine of its own that several readers wait on, which nothing
 // else recovers, so one would end the control plane, scheduling included. What it panicked
 // with is never quoted.
-func (r *agentReader) safely(ctx context.Context, compute string) (state api.AgentState) {
-	defer func() {
-		if recover() != nil {
-			state = unknownAgent(apiwire.AgentWhyUnreachable)
-		}
+func (r *agentReader) safely(ctx context.Context, compute string) api.AgentState {
+	// UNREACHABLE UNLESS THE READ RETURNS: a panic leaves it standing.
+	state := unknownAgent(apiwire.AgentWhyUnreachable)
+
+	func() {
+		defer func() { _ = recover() }()
+
+		state = r.readOnce(ctx, compute)
 	}()
 
-	return r.readOnce(ctx, compute)
+	return state
 }
 
 // keep records compute's answer, first letting go of every stale one and, while the
