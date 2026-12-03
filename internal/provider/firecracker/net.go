@@ -96,11 +96,13 @@ func (p *Provider) createTap(ctx context.Context, tap string, uid int, jailID st
 // judges both names by their aliases.
 func (p *Provider) settleRename(ctx context.Context, pending, tap, jailID string, renameErr error) error {
 	ours := p.tapAliasOf(jailID)
-
-	// RENAMED ONLY WHEN THE NAME CARRIES THIS JAIL'S ALIAS AND THE PENDING ONE HOLDS NOTHING: a
-	// stale tap of this jail's under the name says nothing of where the one just made went.
+	exists := isDeviceExists(renameErr)
 	tapAlias, tapPresent, tapErr := p.tapAlias(tap)
-	if tapErr == nil && tapPresent && tapAlias == ours {
+
+	// A LOST ANSWER IS A RENAME ONLY WHEN THE NAME CARRIES THIS JAIL'S ALIAS AND THE PENDING ONE
+	// IS NOT THIS JAIL'S: a stale tap of this jail's under the name says nothing of where the one
+	// just made went. NEVER ON THE KERNEL'S REFUSAL, which says the rename did not happen.
+	if !exists && tapErr == nil && tapPresent && tapAlias == ours {
 		if pendingAlias, pendingPresent, err := p.tapAlias(pending); err == nil &&
 			(!pendingPresent || pendingAlias != ours) {
 			return nil
@@ -120,14 +122,15 @@ func (p *Provider) settleRename(ctx context.Context, pending, tap, jailID string
 		return p.deleteTap(ctx, pending)
 	}
 
-	// A STALE TAP OF THIS JAIL'S UNDER THE NAME IS NOT SOMEBODY ELSE'S: the unwind removes it
-	// by its alias, rather than leave a device that keeps its name out of the pool.
-	if isDeviceExists(renameErr) && tapErr == nil && tapPresent && tapAlias == ours {
-		return fmt.Errorf("firecracker: %s is a stale device of this jail's: %w", tap,
-			joinCleanup(renameErr, cleanup()))
+	// A STALE TAP OF THIS JAIL'S UNDER THE NAME IS NOT SOMEBODY ELSE'S, AND ONE WHOSE ALIAS COULD
+	// NOT BE READ MAY BE: the unwind judges it again by its alias, removing it only as this
+	// jail's, rather than leave a device that keeps its name out of the pool.
+	if exists && (tapErr != nil || (tapPresent && tapAlias == ours)) {
+		return fmt.Errorf("firecracker: %s is a stale device of this jail's, or whose could not be told: %w", tap,
+			joinCleanup(errors.Join(renameErr, tapErr), cleanup()))
 	}
 
-	if isDeviceExists(renameErr) {
+	if exists {
 		taken := fmt.Errorf("%s is already a device on this host, so it is not billet's to use", tap)
 
 		// ITS OWN DEVICE LEFT UNDER PENDING IS NOT A NAME TAKEN: the unwind judges both names by

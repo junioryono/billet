@@ -1522,8 +1522,7 @@ func (h *Host) heldBeside(key, iface string) *attached {
 
 	candidates := slices.Concat(slices.Collect(maps.Values(h.live)), slices.Collect(maps.Values(h.foundOnStart)))
 	for _, x := range candidates {
-		names := x.interfaces()
-		if x.removalOnly || x.Key == key || len(names) < 2 || !slices.Contains(names, iface) {
+		if x.removalOnly || x.Key == key || !slices.Contains(x.interfaces(), iface) {
 			continue
 		}
 
@@ -1543,15 +1542,21 @@ func (h *Host) heldBeside(key, iface string) *attached {
 	h.mu.Unlock()
 
 	for _, x := range unserved {
-		if file, err := h.readFile(x.Key); err == nil && file.Interface == iface {
-			continue
-		}
+		// THE NAME ITS FILE RECORDS, WHETHER OR NOT ITS RULES STILL DISPATCH IT: a flush can take
+		// the guest's own and leave a stale one, and its file is all that restores it.
+		others := slices.DeleteFunc(x.interfaces(), func(name string) bool { return name == iface })
 
-		for _, other := range x.interfaces() {
-			if other == iface {
+		if file, err := h.readFile(x.Key); err == nil {
+			if file.Interface == iface {
 				continue
 			}
 
+			if !slices.Contains(others, file.Interface) {
+				others = append(others, file.Interface)
+			}
+		}
+
+		for _, other := range others {
 			if present, err := h.linkPresent(other); err != nil || present {
 				return x
 			}

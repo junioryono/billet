@@ -374,12 +374,18 @@ func TestAStateDirectoryTooLongForTheRecordIsRefused(t *testing.T) {
 	}
 
 	// EVERY COMPONENT ONE A FILESYSTEM ACCEPTS, so nothing but the record's bound refuses it.
-	// THE SHORTEST THAT THE WIDEST IDENTITY CANNOT NAME, which the holder's own record still can:
-	// the bound is the identity's, the wider of the two.
-	long := "/d"
-	for len(holderIDRecord(math.MaxInt32, long, dirID{dev: math.MaxUint64, ino: math.MaxUint64, known: true})) <=
-		maxHolderRecord {
-		long += "/d"
+	// THE SHORTEST THAT THE WIDEST IDENTITY CANNOT NAME, by the byte, which the holder's own record
+	// still can: the bound is the identity's, the wider of the two.
+	widest := func(dir string) int {
+		return len(holderIDRecord(math.MaxInt32, dir, dirID{dev: math.MaxUint64, ino: math.MaxUint64, known: true}))
+	}
+
+	fits := pathOfLen(len("/") + maxHolderRecord - widest("/"))
+	long := fits + "d"
+
+	if widest(fits) != maxHolderRecord || widest(long) != maxHolderRecord+1 {
+		t.Fatalf("the fixtures' records are %d and %d bytes, want %d and one more", widest(fits), widest(long),
+			maxHolderRecord)
 	}
 
 	if len(holderRecord(math.MaxInt32, long)) > maxHolderRecord {
@@ -400,8 +406,8 @@ func TestAStateDirectoryTooLongForTheRecordIsRefused(t *testing.T) {
 		t.Fatalf("a take with a state directory its record cannot name = %v, want it too long to name", err)
 	}
 
-	// AND ONE COMPONENT SHORTER, IT NAMES IT.
-	if err := CheckHolderRecord(strings.TrimSuffix(long, "/d")); err != nil {
+	// AND ONE BYTE SHORTER, IT NAMES IT.
+	if err := CheckHolderRecord(fits); err != nil {
 		t.Fatalf("the longest state directory the identity's record can name was refused: %v", err)
 	}
 }
@@ -1134,9 +1140,18 @@ func TestANewGuestsListStartsFromNothing(t *testing.T) {
 		t.Fatalf("a new guest's cidr set was not emptied before its own prefixes went in:\n%s", script)
 	}
 
-	if !strings.Contains(script, "flush set bridge billet_egress denied_"+guestKey) {
-		t.Fatalf("a new guest's denied set was not emptied, so its report could say what another was refused:\n%s",
-			script)
+	declare := strings.Index(script, "add set bridge billet_egress denied_"+guestKey)
+	empty := strings.Index(script, "flush set bridge billet_egress denied_"+guestKey)
+
+	if declare < 0 || empty < declare {
+		t.Fatalf("a new guest's denied set was not declared and then emptied, so its report could say what another "+
+			"was refused:\n%s", script)
+	}
+
+	for _, c := range []string{"denied_c_", "outside_c_", "ipv6_c_"} {
+		if !strings.Contains(script, "reset counter bridge billet_egress "+c+guestKey) {
+			t.Errorf("a new guest's %s counter was not reset:\n%s", c, script)
+		}
 	}
 }
 
@@ -1152,7 +1167,7 @@ func TestARunningGuestsListPutBackKeepsItsSets(t *testing.T) {
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
 	script := scriptWith(t, f, "add chain bridge billet_egress job_"+guestKey)
-	if strings.Contains(script, "flush set") {
+	if strings.Contains(script, "flush set") || strings.Contains(script, "reset counter") {
 		t.Fatalf("a running guest's list put back was emptied:\n%s", script)
 	}
 }
@@ -1278,5 +1293,59 @@ func TestATakeKnowsItsLastHolderByItsDirectorysIdentity(t *testing.T) {
 
 	if err := h.Ready(); err == nil || !strings.Contains(err.Error(), "is not the directory its holder named there") {
 		t.Fatalf("the refused take = %v, want could-not-tell: the directory is not the one its holder named", err)
+	}
+}
+
+// pathOfLen is an absolute path of n bytes whose every component a filesystem accepts.
+func pathOfLen(n int) string {
+	var b strings.Builder
+
+	for b.Len() < n {
+		if b.Len()%101 == 0 {
+			b.WriteByte('/')
+		} else {
+			b.WriteByte('d')
+		}
+	}
+
+	// NEVER ENDING IN A SEPARATOR, which naming it absolutely would drop.
+	s := b.String()
+	if strings.HasSuffix(s, "/") {
+		s = s[:len(s)-2] + "dd"
+	}
+
+	return s
+}
+
+// RULES WHOSE GUEST'S OWN DISPATCH A FLUSH TOOK KEEP THEIR STALE ONE WHILE THE GUEST'S DEVICE
+// IS THERE (#1296): its file, naming where it runs, is all that restores it, so an attach on
+// the stale name before the guest is adopted is refused, and takes neither rules nor file.
+func TestRulesWhoseGuestLostItsDispatchKeepTheStaleOneUntilAdopted(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+	f.guests = guestsMap("bt-2", "job_"+guestKey)
+
+	h := aHost(t, f)
+	keepFile(t, h, aGuest(), listed(t, "example.com"))
+	h.Prepare(t.Context())
+
+	if err := h.NameFree(t.Context(), "bt-2", BridgePort); !errors.Is(err, ErrNameHeld) {
+		t.Fatalf("the owner offered the stale name of a guest whose device is there: %v", err)
+	}
+
+	other := Attachment{Key: "billet-fedcba9876543210", Interface: "bt-2", Network: "billet0", Kind: BridgePort,
+		Made: true}
+	if err := h.Attach(t.Context(), other, Observe()); !errors.Is(err, ErrForeignRules) {
+		t.Fatalf("an attach on the stale name of a guest whose device is there = %v, want it refused", err)
+	}
+
+	if got := deletesIn(f); len(got) != 0 {
+		t.Fatalf("the rules of a guest whose device is there were taken off: %q", got)
+	}
+
+	if _, err := h.readFile(guestKey); err != nil {
+		t.Fatalf("the file that restores the guest went: %v", err)
 	}
 }

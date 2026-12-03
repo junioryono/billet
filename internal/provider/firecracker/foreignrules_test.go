@@ -669,3 +669,42 @@ func TestAPendingNameAnotherDeviceHoldsIsANameTaken(t *testing.T) {
 		t.Fatal("the device another holds under the pending name was deleted")
 	}
 }
+
+// THE KERNEL'S REFUSAL OF A RENAME IS NEVER READ AS ONE (#1298): a stale tap of this jail's under
+// the name, and a pending name gone by the time it is looked at, say the rename did not happen.
+func TestARefusedRenameIsNeverReadAsMade(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	var once sync.Once
+
+	h.refuse = func(bin string, args []string) error {
+		if bin != ipBinary || len(args) != 6 || args[4] != "name" {
+			return nil
+		}
+
+		var refused bool
+
+		once.Do(func() {
+			h.mu.Lock()
+			h.devices[args[5]], h.aliases[args[5]] = 900011, h.p.tapAliasOf(theInstance)
+			delete(h.devices, args[3])
+			delete(h.aliases, args[3])
+			h.mu.Unlock()
+
+			refused = true
+		})
+
+		if refused {
+			return errors.New("RTNETLINK answers: File exists")
+		}
+
+		return nil
+	}
+
+	if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || !strings.Contains(err.Error(), "is a stale device of this jail's") {
+		t.Fatalf("a launch whose rename the kernel refused = %v, want it refused at the rename: it went on as if "+
+			"the rename had been made", err)
+	}
+}
