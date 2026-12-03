@@ -11,6 +11,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
 )
@@ -130,6 +131,17 @@ func (a *WorkspaceAccess) ResolveRepository(ctx context.Context, repository stri
 	}
 
 	return ref.ID, nil
+}
+
+// ReadGoldenFile reads the repository's golden declaration at ref through the workspaces
+// App serving it, with a build token minted for the read and revoked after it (#518).
+func (a *WorkspaceAccess) ReadGoldenFile(ctx context.Context, repository, ref string) (github.GoldenFile, error) {
+	tokens, err := a.tokensFor(repository)
+	if err != nil {
+		return github.GoldenFile{}, err
+	}
+
+	return tokens.ReadGoldenFile(ctx, repository, ref, goldenspec.Path)
 }
 
 // ProveNewOwner resolves a new workspace's owner, organisation and repository to

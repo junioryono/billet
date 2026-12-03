@@ -4,7 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -39,6 +42,11 @@ var provedOctocat = alloc.ProvedOwner{User: 583231, Organisation: 9919, Reposito
 type grantedAccess struct{}
 
 func (grantedAccess) ResolveRepository(context.Context, string) (int64, error) { return 7777, nil }
+
+// ReadGoldenFile finds no declaration: a golden of its image alone.
+func (grantedAccess) ReadGoldenFile(context.Context, string, string) (github.GoldenFile, error) {
+	return github.GoldenFile{RepositoryID: 7777, Repository: "acme/test", Commit: strings.Repeat("a", 40)}, nil
+}
 
 func (grantedAccess) ProveNewOwner(context.Context, string, string, string) (alloc.ProvedOwner, error) {
 	return provedOctocat, nil
@@ -135,8 +143,28 @@ func TestAControlPlaneWithoutAWorkspacesAppCreatesNothing(t *testing.T) {
 type githubWorkspaces struct {
 	requests    atomic.Int32
 	proofMints  atomic.Int32
+	buildMints  atomic.Int32
 	revocations atomic.Int32
 	permission  atomic.Value
+	// read is every path the contents API was asked for.
+	mu   sync.Mutex
+	read []string
+}
+
+// githubDeclaration is acme/web's .billet/golden.yaml on the fake GitHub, at githubCommit.
+const (
+	githubDeclaration = "version: 1\ncompose: {files: [compose.yaml], project: web}\n" +
+		"services:\n  db: {class: warm, health: compose}\n"
+	githubCommit     = "0123456789abcdef0123456789abcdef01234567"
+	githubBilletTree = "1111111111111111111111111111111111111111"
+)
+
+// gitBlob is git's name for a blob of data.
+func gitBlob(data string) string {
+	h := sha1.New()
+	fmt.Fprintf(h, "blob %d\x00%s", len(data), data)
+
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func githubForWorkspaces(t *testing.T, permission string) *githubWorkspaces {
@@ -171,6 +199,16 @@ func githubForWorkspaces(t *testing.T, permission string) *githubWorkspaces {
 			return
 		}
 
+		// A GOLDEN'S BUILD TOKEN: its contents, read, and nothing else.
+		if perms, ok := asked["permissions"].(map[string]any); ok && len(perms) == 1 && perms["contents"] == "read" {
+			g.buildMints.Add(1)
+			answer(w, http.StatusCreated, map[string]any{"token": "ghs_build", "expires_at": expires,
+				"permissions":          map[string]any{"contents": "read", "metadata": "read"},
+				"repository_selection": "selected", "repositories": []any{map[string]any{"id": 7777, "full_name": "acme/web"}}})
+
+			return
+		}
+
 		answer(w, http.StatusCreated, map[string]any{"token": "ghs_minted", "expires_at": expires,
 			"permissions":          map[string]any{"contents": "write", "pull_requests": "write", "metadata": "read"},
 			"repository_selection": "selected", "repositories": []any{map[string]any{"id": 7777, "full_name": "acme/web"}}})
@@ -183,6 +221,44 @@ func githubForWorkspaces(t *testing.T, permission string) *githubWorkspaces {
 	mux.HandleFunc("GET /user/583231", func(w http.ResponseWriter, _ *http.Request) { answer(w, http.StatusOK, user) })
 	mux.HandleFunc("GET /repositories/7777/collaborators/octocat/permission", func(w http.ResponseWriter, _ *http.Request) {
 		answer(w, http.StatusOK, map[string]any{"permission": g.permission.Load(), "user": map[string]any{"id": 583231}})
+	})
+	// THE DEFAULT BRANCH IS ANOTHER COMMIT, whose trees the fake lacks: a read that dropped
+	// its ref would read there and fail.
+	mux.HandleFunc("GET /repositories/7777/commits/HEAD", func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := w.Write([]byte(strings.Repeat("2", 40))); err != nil {
+			t.Errorf("answer: %v", err)
+		}
+	})
+	mux.HandleFunc("GET /repositories/7777/git/matching-refs/heads/golden", func(w http.ResponseWriter, _ *http.Request) {
+		answer(w, http.StatusOK, []any{map[string]any{"ref": "refs/heads/golden",
+			"object": map[string]any{"sha": githubCommit, "type": "commit"}}})
+	})
+	mux.HandleFunc("GET /repositories/7777/git/matching-refs/tags/golden", func(w http.ResponseWriter, _ *http.Request) {
+		answer(w, http.StatusOK, []any{})
+	})
+	mux.HandleFunc("GET /repositories/7777/git/trees/"+githubCommit, func(w http.ResponseWriter, _ *http.Request) {
+		answer(w, http.StatusOK, map[string]any{"sha": githubCommit, "truncated": false, "tree": []any{
+			map[string]any{"path": ".billet", "mode": "040000", "type": "tree", "sha": githubBilletTree}}})
+	})
+	mux.HandleFunc("GET /repositories/7777/git/trees/"+githubBilletTree, func(w http.ResponseWriter, _ *http.Request) {
+		answer(w, http.StatusOK, map[string]any{"sha": githubBilletTree, "truncated": false, "tree": []any{
+			map[string]any{"path": "golden.yaml", "mode": "100644", "type": "blob", "sha": gitBlob(githubDeclaration),
+				"size": len(githubDeclaration)}}})
+	})
+	mux.HandleFunc("GET /repositories/7777/contents/{path...}", func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		g.read = append(g.read, r.PathValue("path"))
+		g.mu.Unlock()
+
+		if r.PathValue("path") != ".billet/golden.yaml" {
+			answer(w, http.StatusNotFound, map[string]any{"message": "Not Found"})
+
+			return
+		}
+
+		answer(w, http.StatusOK, map[string]any{"type": "file", "path": ".billet/golden.yaml",
+			"sha": gitBlob(githubDeclaration), "encoding": "base64", "size": len(githubDeclaration),
+			"content": base64.StdEncoding.EncodeToString([]byte(githubDeclaration))})
 	})
 	mux.HandleFunc("DELETE /installation/token", func(w http.ResponseWriter, _ *http.Request) {
 		g.revocations.Add(1)
@@ -265,6 +341,35 @@ func TestTheRealAccessCreatesAndForksByIDs(t *testing.T) {
 
 	if after, err := a.OpenWorkspaces(t.Context()); err != nil || len(after) != len(before) {
 		t.Errorf("a refused fork recorded a workspace: %d before, %d after, %v", len(before), len(after), err)
+	}
+}
+
+// THE REAL ACCESS READS A REPOSITORY'S DECLARATION THROUGH ITS TARGET'S WORKSPACES APP (#518):
+// .billet/golden.yaml at the branch asked, with a build token of its own, revoked after the read.
+func TestTheRealAccessReadsTheDeclaration(t *testing.T) {
+	gh := githubForWorkspaces(t, "write")
+	access := NewWorkspaceAccess(workspacesConfig(writeTestKey(t)))
+
+	file, err := access.ReadGoldenFile(t.Context(), "acme/web", "golden")
+	if err != nil {
+		t.Fatalf("ReadGoldenFile: %v", err)
+	}
+
+	if !file.Found || string(file.Raw) != githubDeclaration || file.Commit != githubCommit || file.RepositoryID != 7777 {
+		t.Errorf("read %+v, want acme/web's declaration at its commit", file)
+	}
+
+	gh.mu.Lock()
+	read := slices.Clone(gh.read)
+	gh.mu.Unlock()
+
+	if !slices.Equal(read, []string{".billet/golden.yaml"}) {
+		t.Errorf("the contents read were %q, want the declaration's path", read)
+	}
+
+	if gh.buildMints.Load() != 1 || gh.revocations.Load() < 1 {
+		t.Errorf("%d build tokens minted and %d revoked, want the read's own, revoked", gh.buildMints.Load(),
+			gh.revocations.Load())
 	}
 }
 
@@ -424,6 +529,14 @@ func (r *recordingAccess) record(s string) error {
 
 func (r *recordingAccess) ResolveRepository(_ context.Context, repository string) (int64, error) {
 	return 7777, r.record("resolve " + repository)
+}
+
+func (r *recordingAccess) ReadGoldenFile(ctx context.Context, repository, ref string) (github.GoldenFile, error) {
+	if err := r.record("golden " + repository + " " + ref); err != nil {
+		return github.GoldenFile{}, err
+	}
+
+	return grantedAccess{}.ReadGoldenFile(ctx, repository, ref)
 }
 
 func (r *recordingAccess) ProveNewOwner(_ context.Context, owner, organisation, repository string,

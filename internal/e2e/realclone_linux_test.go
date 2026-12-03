@@ -93,7 +93,7 @@ func TestRealFirecrackerWorkspaceClonesItsRepository(t *testing.T) {
 
 	g, err := ctl.BuildGolden(t.Context(), alloc.GoldenBuildRequest{
 		Scope: repository, Image: env.image, VCPU: 2, Memory: config.GiB, RequestedBy: "e2e",
-	})
+	}, "")
 	if err != nil {
 		t.Fatalf("BuildGolden: %v", err)
 	}

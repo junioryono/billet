@@ -22,6 +22,10 @@ type refusingAccess struct{ err error }
 
 func (r refusingAccess) ResolveRepository(context.Context, string) (int64, error) { return 0, r.err }
 
+func (r refusingAccess) ReadGoldenFile(context.Context, string, string) (github.GoldenFile, error) {
+	return github.GoldenFile{}, r.err
+}
+
 func (r refusingAccess) ProveNewOwner(context.Context, string, string, string) (alloc.ProvedOwner, error) {
 	return alloc.ProvedOwner{}, r.err
 }

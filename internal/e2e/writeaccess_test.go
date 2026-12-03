@@ -24,6 +24,11 @@ type grantedWriteAccess struct{}
 
 func (grantedWriteAccess) ResolveRepository(context.Context, string) (int64, error) { return 7777, nil }
 
+// ReadGoldenFile finds no declaration: the suite's goldens are of their image alone.
+func (grantedWriteAccess) ReadGoldenFile(context.Context, string, string) (github.GoldenFile, error) {
+	return github.GoldenFile{RepositoryID: 7777, Commit: strings.Repeat("a", 40)}, nil
+}
+
 func (grantedWriteAccess) ProveNewOwner(context.Context, string, string, string) (alloc.ProvedOwner, error) {
 	return alloc.ProvedOwner{User: 1001, Organisation: 9919, Repository: 7777}, nil
 }
