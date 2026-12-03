@@ -187,7 +187,10 @@ func realRemoveByID(t *testing.T, bin string, cfg config.CephConfig, id string, 
 	for _, name := range names {
 		image := cfg.CachePool + "/" + name
 		for _, args := range [][]string{{"snap", "purge", image}, {"rm", image}} {
-			_, _ = rbd(append([]string{"--rbd_blocklist_on_break_lock", "false"}, args...)...)
+			if _, err := rbd(append([]string{"--rbd_blocklist_on_break_lock", "false"}, args...)...); err != nil &&
+				!strings.Contains(err.Error(), "No such file") {
+				t.Logf("cleanup: rbd %v: %v", args, err)
+			}
 		}
 	}
 
