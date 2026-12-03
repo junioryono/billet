@@ -170,6 +170,10 @@ func (r *agentReader) ask(ctx context.Context, compute string, ask *agentAsk) {
 
 	state := r.safely(ctx, compute)
 
+	// JUDGED WHEN THE READ ENDED, never when the lock was had: a lock taken past the deadline
+	// says nothing of when the guest answered.
+	found := time.Now()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -178,7 +182,7 @@ func (r *agentReader) ask(ctx context.Context, compute string, ask *agentAsk) {
 	// then is answered unknown at once.
 	delete(r.asking, compute)
 
-	if !time.Now().Before(ask.deadline) {
+	if !found.Before(ask.deadline) {
 		state = unknownAgent(apiwire.AgentWhyUnreachable)
 	}
 
@@ -245,7 +249,12 @@ func (r *agentReader) readOnce(ctx context.Context, compute string) api.AgentSta
 	defer stream.Close()
 
 	// THE READ ENDS WITH ITS BOUND, whatever the guest does: the stream is closed under it.
-	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+	// ITS OWN GOROUTINE, so its own recover: a panic there is outside safely's.
+	stop := context.AfterFunc(ctx, func() {
+		defer func() { _ = recover() }()
+
+		_ = stream.Close()
+	})
 	defer stop()
 
 	answer, err := guestagentstate.ReadAnswer(stream)

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/junioryono/billet/internal/api/apiwire"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -30,18 +31,27 @@ func TestAPanicInTheSharedReadIsAnsweredUnreachable(t *testing.T) {
 			CurrentCompute: "c1"}
 		r := newAgentReader(checkoutComputesOf{"c1": {ID: "c1", Node: "node-7"}}, panickingPlane{})
 
-		if state := r.read(t.Context(), running); state != unknownAgent(apiwire.AgentWhyUnreachable) {
-			t.Errorf("a read that panicked answered %+v, want unreachable", state)
+		start := time.Now()
+
+		// AT ONCE, never at the deadline: the read's readers are let go by its own end.
+		if state := r.read(t.Context(), running); state != unknownAgent(apiwire.AgentWhyUnreachable) ||
+			time.Since(start) != 0 {
+			t.Errorf("a read that panicked answered %+v after %v, want unreachable at once", state,
+				time.Since(start))
 		}
 
 		synctest.Wait()
 
 		r.mu.Lock()
-		asking := len(r.asking)
+		asking, kept := len(r.asking), r.answered["c1"]
 		r.mu.Unlock()
 
 		if asking != 0 {
 			t.Errorf("a read that panicked still holds %d slots", asking)
+		}
+
+		if kept.state != unknownAgent(apiwire.AgentWhyUnreachable) {
+			t.Errorf("a read that panicked kept %+v, want unreachable to back off from", kept.state)
 		}
 	})
 }

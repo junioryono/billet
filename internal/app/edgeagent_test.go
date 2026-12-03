@@ -527,21 +527,32 @@ func TestTheAnswersKeptStayAtTheirBound(t *testing.T) {
 		t.Error("the oldest answer was kept over the newest")
 	}
 
-	// TWO STALE ANSWERS IN THE PLACE OF TWO FRESH ONES: both go, and nothing fresh does.
-	delete(r.answered, "c1")
-	delete(r.answered, "c2")
-	r.answered["stale-a"] = agentAnswer{at: now.Add(-time.Hour)}
-	r.answered["stale-b"] = agentAnswer{at: now.Add(-2 * time.Hour)}
-	r.keep("after", unknownAgent(apiwire.AgentWhyUnreachable))
-
-	if len(r.answered) != agentAnswersKept-1 {
-		t.Errorf("%d answers kept, want %d: every stale one let go, and no fresh one", len(r.answered),
-			agentAnswersKept-1)
+	// TWO STALE ANSWERS, A GOOD ONE PAST ITS FRESHNESS AND AN UNREACHABLE ONE OF THE SAME AGE
+	// STILL BACKING OFF, IN THE PLACE OF FOUR FRESH ONES: each answer's own lifetime decides,
+	// so the three stale go, the backing-off one stays, and nothing fresh goes.
+	for _, id := range []string{"c1", "c2", "c3", "c4"} {
+		delete(r.answered, id)
 	}
 
-	for _, id := range []string{"stale-a", "stale-b"} {
+	aged := now.Add(-agentBackOff * agentReadFresh / 2)
+	r.answered["stale-a"] = agentAnswer{at: now.Add(-time.Hour)}
+	r.answered["stale-b"] = agentAnswer{at: now.Add(-2 * time.Hour)}
+	r.answered["aged-good"] = agentAnswer{state: api.AgentState{Read: apiwire.AgentRead}, at: aged}
+	r.answered["backing-off"] = agentAnswer{state: unknownAgent(apiwire.AgentWhyUnreachable), at: aged}
+	r.keep("after", unknownAgent(apiwire.AgentWhyUnreachable))
+
+	if len(r.answered) != agentAnswersKept-2 {
+		t.Errorf("%d answers kept, want %d: every stale one let go, and no fresh one", len(r.answered),
+			agentAnswersKept-2)
+	}
+
+	for _, id := range []string{"stale-a", "stale-b", "aged-good"} {
 		if _, ok := r.answered[id]; ok {
 			t.Errorf("stale answer %s was kept", id)
 		}
+	}
+
+	if _, ok := r.answered["backing-off"]; !ok {
+		t.Error("an unreachable answer still backing off was let go as if it were a good one")
 	}
 }

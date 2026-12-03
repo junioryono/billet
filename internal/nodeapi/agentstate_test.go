@@ -18,7 +18,7 @@ func TestTheAgentStateStreamsKindIsPinned(t *testing.T) {
 	}
 
 	if open.Kind != StreamWorkspaceAgent || open.Compute != "c1" {
-		t.Errorf("the v77 open %s decodes as %+v", payload, open)
+		t.Errorf("the v78 open %s decodes as %+v", payload, open)
 	}
 
 	out, err := json.Marshal(StreamOpen{Kind: StreamWorkspaceAgent, Compute: "c1"})
