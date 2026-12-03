@@ -320,7 +320,7 @@ func TestTheToolsSayWhatTheyDo(t *testing.T) {
 		readOnly := name == "list_workspaces" || name == "get_workspace"
 		destructive := tool.Annotations.DestructiveHint != nil && *tool.Annotations.DestructiveHint
 		if tool.Annotations.ReadOnlyHint != readOnly ||
-			destructive != (name == "remove_workspace" || name == "unshare_workspace") {
+			destructive != (name == "remove_workspace" || name == "share_workspace" || name == "unshare_workspace") {
 			t.Errorf("%s says read-only %v, destructive %v", name, tool.Annotations.ReadOnlyHint, destructive)
 		}
 	}

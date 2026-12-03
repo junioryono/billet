@@ -49,7 +49,7 @@ func (w attachWorkspaces) ProveGrantee(_ context.Context, _ workspace.Workspace,
 	fresh := ask.Fresh
 
 	if w.proofs != nil {
-		*w.proofs = append(*w.proofs, fmt.Sprintf("%d write=%t fresh=%t", person, write, fresh))
+		*w.proofs = append(*w.proofs, fmt.Sprintf("%d write=%t fresh=%t payer=%d", person, write, fresh, ask.Payer))
 	}
 
 	if w.writers[person] {

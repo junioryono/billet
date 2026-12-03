@@ -175,8 +175,10 @@ func (o *WorkspaceOps) access(ctx context.Context, g *webauth.Grant, id string, 
 		return o.proved(ctx, named, false, fresh, act)
 	case s.Named.Permits(act) || s.Writers.Permits(act):
 		// A TERMINAL, AND ANYTHING THE WRITERS SHARE GIVES, is a writer's.
+		// A NAMED SHARE IS PREFERRED, being the owner's word about this one person: a
+		// revoked writers share then leaves alone what it also gave.
 		via := named
-		if !s.Named.Permits(act) || s.Writers == workspace.RoleCollaborator {
+		if !s.Named.Permits(act) {
 			via = writers
 		}
 
@@ -419,9 +421,13 @@ func (o *WorkspaceOps) response(a *Access, shares []workspace.Share) WorkspaceRe
 	r := workspaceResponse(&a.Workspace)
 	r.Role = a.Basis
 
-	// A FORK'S SOURCE IS ANOTHER WORKSPACE, which a share of this one does not show.
+	// WHAT IS THE OWNER'S OWN is not a share's to see: a fork's source is another
+	// workspace, the conversation and the home are the owner's sign-in, and what GitHub or
+	// the guest refused the owner, or who asked a request, is said to the owner alone.
 	if !a.Owner() {
 		r.ForkedFrom = ""
+		r.Conversation, r.ConversationResumed, r.ConversationInHome, r.HomeUnsettled = "", false, false, ""
+		r.TokenRefusal, r.SecretsRefusal, r.RemovalRefusal, r.RequestedBy = "", "", "", ""
 	}
 
 	if a.Owner() {

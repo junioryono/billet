@@ -261,7 +261,9 @@ func TestAnOperatorRevokesAShareAndAnEndedWorkspaceIsSharedWithNobody(t *testing
 	}
 }
 
-// A LOGIN RENAMED AND TAKEN CAN NAME TWO PEOPLE A WORKSPACE IS SHARED WITH: a revocation by
+// A LOGIN RENAMED AND TAKEN CAN NAME TWO PEOPLE: a new share by a login the workspace is
+// already shared under, for another id, is refused naming both, since the owner may mean
+// either; a re-share of the one by id records their new login, and then a revocation by
 // that login revokes neither, and names their ids; one by GitHub's id revokes the one meant.
 func TestARevocationByALoginTwoPeopleHeldRevokesNeither(t *testing.T) {
 	a, epoch := newWorkspaceAllocator(t)
@@ -269,18 +271,39 @@ func TestARevocationByALoginTwoPeopleHeldRevokesNeither(t *testing.T) {
 	ws, _ := createWorkspace(t, a, g, "renamed")
 	ctx := t.Context()
 
-	knownPerson(t, a, 1002, "alice")
+	knownPerson(t, a, 1002, "bob")
 	knownPerson(t, a, 1003, "alice")
+	knownPerson(t, a, 1004, "alice")
 
-	for _, id := range []int64{1002, 1003} {
-		if _, err := a.ShareWorkspace(ctx, shareOf(ws, id, "alice", workspace.RoleViewer)); err != nil {
-			t.Fatalf("share with %d: %v", id, err)
-		}
+	if _, err := a.ShareWorkspace(ctx, shareOf(ws, 1003, "alice", workspace.RoleCollaborator)); err != nil {
+		t.Fatalf("share with 1003: %v", err)
 	}
 
-	_, err := a.UnshareWorkspace(ctx, UnshareRequest{WorkspaceID: ws.ID, OwnerID: ws.OwnerID, Actor: "octocat",
+	// ALICE RENAMED, AND 1004 TOOK HER LOGIN: the owner naming "alice" means one of them.
+	_, err := a.ShareWorkspace(ctx, shareOf(ws, 1004, "ALICE", workspace.RoleViewer))
+	if !errors.Is(err, ErrShareRefused) || !strings.Contains(err.Error(), "GitHub user 1003") ||
+		!strings.Contains(err.Error(), "GitHub user 1004") {
+		t.Fatalf("a share by a login recorded for another id = %v, want ErrShareRefused naming both", err)
+	}
+
+	if shares, err := a.WorkspaceShares(ctx, ws.ID); err != nil || len(shares) != 1 ||
+		shares[0].Role != workspace.RoleCollaborator {
+		t.Fatalf("a refused share changed the shares: %+v, %v", shares, err)
+	}
+
+	// BOB IS NOW CALLED ALICE, and is shared by his id: his record takes the new login.
+	if _, err := a.ShareWorkspace(ctx, shareOf(ws, 1002, "bob", workspace.RoleViewer)); err != nil {
+		t.Fatalf("share with 1002: %v", err)
+	}
+
+	if _, err := a.ShareWorkspace(ctx, shareOf(ws, 1002, "alice", workspace.RoleViewer)); err != nil {
+		t.Fatalf("re-share with 1002 under a new login: %v", err)
+	}
+
+	_, err = a.UnshareWorkspace(ctx, UnshareRequest{WorkspaceID: ws.ID, OwnerID: ws.OwnerID, Actor: "octocat",
 		Kind: workspace.GranteePerson, GranteeLogin: "alice"})
-	if !errors.Is(err, ErrShareRefused) || !strings.Contains(err.Error(), "1002, 1003") {
+	if !errors.Is(err, ErrShareRefused) ||
+		!strings.Contains(err.Error(), "1002") || !strings.Contains(err.Error(), "1003") {
 		t.Fatalf("a revocation by a login two people hold = %v, want ErrShareRefused naming both ids", err)
 	}
 
@@ -296,6 +319,33 @@ func TestARevocationByALoginTwoPeopleHeldRevokesNeither(t *testing.T) {
 
 	if shares, err := a.WorkspaceShares(ctx, ws.ID); err != nil || len(shares) != 1 || shares[0].GranteeID != 1002 {
 		t.Errorf("the revocation by id left %+v, %v", shares, err)
+	}
+
+	// ONLY ITS OWNER REVOKES A SHARE: anyone else is answered as about no workspace, and
+	// nothing is revoked; the writers share is revoked by its kind.
+	if _, err := a.UnshareWorkspace(ctx, UnshareRequest{WorkspaceID: ws.ID, OwnerID: 4242, Actor: "mallory",
+		Kind: workspace.GranteePerson, GranteeID: 1002}); !errors.Is(err, ErrWorkspaceNotFound) {
+		t.Errorf("a revocation by someone else = %v, want ErrWorkspaceNotFound", err)
+	}
+
+	if shares, err := a.WorkspaceShares(ctx, ws.ID); err != nil || len(shares) != 1 {
+		t.Errorf("a refused revocation revoked something: %+v, %v", shares, err)
+	}
+
+	writers := shareOf(ws, 0, "", workspace.RoleViewer)
+	writers.Kind = workspace.GranteeWriters
+	if _, err := a.ShareWorkspace(ctx, writers); err != nil {
+		t.Fatalf("share with the writers: %v", err)
+	}
+
+	gone, err = a.UnshareWorkspace(ctx, UnshareRequest{WorkspaceID: ws.ID, OwnerID: ws.OwnerID, Actor: "octocat",
+		Kind: workspace.GranteeWriters})
+	if err != nil || gone.Kind != workspace.GranteeWriters {
+		t.Fatalf("a revocation of the writers share = %+v, %v", gone, err)
+	}
+
+	if shares, err := a.WorkspaceShares(ctx, ws.ID); err != nil || len(shares) != 1 || shares[0].GranteeID != 1002 {
+		t.Errorf("the writers share's revocation left %+v, %v", shares, err)
 	}
 }
 

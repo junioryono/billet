@@ -207,8 +207,8 @@ func tools(ops *api.WorkspaceOps) []tool {
 			"previews) or collaborator (a terminal too). A collaborator drives your agent on your sign-in and can " +
 			"read your home. A person must have signed in to this control plane, and GitHub must say they may read " +
 			"the repository, or write it for a collaborator.",
-			Annotations: &sdk.ToolAnnotations{Title: "Share a workspace", DestructiveHint: boolPtr(false),
-				IdempotentHint: true, OpenWorldHint: boolPtr(false)}},
+			Annotations: &sdk.ToolAnnotations{Title: "Share a workspace", DestructiveHint: boolPtr(true),
+				IdempotentHint: true, OpenWorldHint: boolPtr(true)}},
 			func(ctx context.Context, g *webauth.Grant, in shareArgs) (api.ShareResponse, *api.Refusal) {
 				return ops.Share(ctx, g, in.ID, api.ShareRequest{Login: in.Login, Writers: in.Writers, Role: in.Role})
 			}),

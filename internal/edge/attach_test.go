@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1110,7 +1111,17 @@ func TestACollaboratorsTerminalHoldsTwoPlaces(t *testing.T) {
 			t.Errorf("shared %t: an open terminal holds %d places, want %d", shared, got, want)
 		}
 
+		// BOTH COME BACK when the terminal ends; the deadline only bounds a failure.
 		_ = stream.Close()
+
+		deadline := time.Now().Add(10 * time.Second)
+		for len(ar.srv.attaches.slots) != 0 && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+
+		if got := len(ar.srv.attaches.slots); got != 0 {
+			t.Errorf("shared %t: an ended terminal still holds %d places", shared, got)
+		}
 	}
 
 	for _, shared := range []bool{false, true} {

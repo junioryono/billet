@@ -34,6 +34,9 @@ type sharing struct {
 	budgetSpent bool
 	// paid is every proof asked with whom it was counted against.
 	paid []string
+	// during runs once, under the backend's lock, while a proof is asked, as GitHub
+	// answering slowly lets the ledger move.
+	during func(f *fakeWorkspaces)
 }
 
 func (f *fakeWorkspaces) share() *sharing {
@@ -102,6 +105,11 @@ func (f *fakeWorkspaces) ProveGrantee(_ context.Context, _ workspace.Workspace, 
 	}
 	s.proofs = append(s.proofs, asked)
 	s.paid = append(s.paid, asked+" payer "+strconv.FormatInt(ask.Payer, 10))
+
+	if during := s.during; during != nil {
+		s.during = nil
+		during(f)
+	}
 
 	switch {
 	case s.budgetSpent:
@@ -539,12 +547,110 @@ func TestASharedListShowsOnlyWhatIsSharedWithThePerson(t *testing.T) {
 		}
 	}
 
-	// GITHUB NO LONGER LETTING THEM READ leaves the row out.
+	// GITHUB NO LONGER LETTING THEM READ leaves the row out, and the list still answers.
 	ws.sharing.readers[2002] = false
 	ws.sharing.writers[2002] = false
 
-	_, body := send(t, a, hubot(t), http.MethodGet, "/api/v1/workspaces", "/api/v1/workspaces?shared=true", "")
-	if strings.Contains(string(body), wsID(1)) {
-		t.Errorf("a row GitHub no longer lets its grantee read was listed: %s", body)
+	code, body := send(t, a, hubot(t), http.MethodGet, "/api/v1/workspaces", "/api/v1/workspaces?shared=true", "")
+
+	var list api.WorkspaceList
+	if err := json.Unmarshal(body, &list); err != nil || code != http.StatusOK || len(list.Workspaces) != 0 {
+		t.Errorf("a row GitHub no longer lets its grantee read: %d %s, want 200 and none", code, body)
+	}
+}
+
+// A SHARE REVOKED, OR GRANTED AGAIN, OR A WORKSPACE THAT MOVED, WHILE GITHUB IS ASKED,
+// GRANTS NOTHING: GitHub's yes was about a grant or a repository that is no longer the one.
+func TestAShareChangedWhileGitHubIsAskedGrantsNothing(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		during func(f *fakeWorkspaces)
+	}{
+		{"revoked", func(f *fakeWorkspaces) { f.sharing.shares[wsID(1)] = nil }},
+		{"granted again", func(f *fakeWorkspaces) { f.sharing.shares[wsID(1)][0].GrantID = "g2" }},
+		{"moved", func(f *fakeWorkspaces) {
+			row := f.rows[wsID(1)]
+			row.RepositoryID++
+			f.rows[wsID(1)] = row
+		}},
+	} {
+		ws := sharedBackend(workspace.RoleViewer)
+		ws.sharing.shares[wsID(1)][0].GrantID = "g1"
+		a := workspacesAPI(t, ws)
+
+		if code, _, body := getAs(t, a, hubot(t), wsID(1)); code != http.StatusOK {
+			t.Fatalf("%s: the viewer's read before: %d %s", tc.name, code, body)
+		}
+
+		ws.sharing.during = tc.during
+		if code, _, body := getAs(t, a, hubot(t), wsID(1)); code != http.StatusNotFound {
+			t.Errorf("%s while GitHub was asked: %d %s, want 404", tc.name, code, body)
+		}
+	}
+}
+
+// WHAT IS THE OWNER'S OWN IS NOT A SHARE'S TO SEE: the conversation, the home, who asked a
+// request and what was refused the owner are shown to the owner alone.
+func TestAGranteeSeesNoneOfTheOwnersOwn(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend(workspace.RoleCollaborator)
+	row := ws.rows[wsID(1)]
+	row.Conversation, row.ConversationHome, row.RequestedBy = "11111111-2222-4333-8444-555555555555", "cephfs",
+		"octocat"
+	ws.rows[wsID(1)] = row
+	a := workspacesAPI(t, ws)
+
+	code, got, body := getAs(t, a, hubot(t), wsID(1))
+	if code != http.StatusOK || got.Conversation != "" || got.ConversationInHome || got.RequestedBy != "" {
+		t.Errorf("a collaborator's read shows the owner's own: %d %s", code, body)
+	}
+
+	code, got, body = getAs(t, a, person(t, ""), wsID(1))
+	if code != http.StatusOK || got.Conversation == "" || !got.ConversationInHome || got.RequestedBy != "octocat" {
+		t.Errorf("the owner's read hides their own: %d %s", code, body)
+	}
+}
+
+// A NAMED SHARE CARRIES A TERMINAL BEFORE THE WRITERS SHARE: revoking the writers leaves
+// alone the terminal the owner gave this one person.
+func TestANamedShareCarriesATerminalBeforeTheWriters(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend(workspace.RoleCollaborator)
+	ws.sharing.shares[wsID(1)][0].GrantID = "g1"
+	ws.sharing.shares[wsID(1)] = append(ws.sharing.shares[wsID(1)], workspace.Share{WorkspaceID: wsID(1),
+		GrantID: "g2", Kind: workspace.GranteeWriters, Role: workspace.RoleCollaborator})
+
+	access, refused := api.NewWorkspaceOps(ws).Attachable(t.Context(), hubot(t), wsID(1))
+	if refused != nil || access.Via != workspace.GranteePerson || access.Version != "g1" {
+		t.Errorf("a terminal on a named and a writers share: %+v, %+v, want the named share's", access, refused)
+	}
+}
+
+// ONLY ITS OWNER REVOKES A SHARE: anyone else, a grantee too, is answered as about no
+// workspace, since a revocation asks GitHub nothing to prove their sight first, and revokes
+// nothing.
+func TestOnlyItsOwnerRevokesAShare(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend(workspace.RoleCollaborator)
+	a := workspacesAPI(t, ws)
+	target := "/api/v1/workspaces/" + wsID(1) + "/shares"
+
+	if code, body := send(t, a, hubot(t), http.MethodDelete, "/api/v1/workspaces/{id}/shares",
+		target+"?login=hubot", ""); code != http.StatusNotFound {
+		t.Errorf("a collaborator's revocation: %d %s, want 404", code, body)
+	}
+
+	if code, body := send(t, a, monalisa(t), http.MethodDelete, "/api/v1/workspaces/{id}/shares",
+		target+"?writers=true", ""); code != http.StatusNotFound {
+		t.Errorf("a stranger's revocation: %d %s, want 404", code, body)
+	}
+
+	if len(ws.sharing.unshared) != 0 || len(ws.sharing.shares[wsID(1)]) != 1 {
+		t.Errorf("a refused revocation revoked: %v, %v", ws.sharing.unshared, ws.sharing.shares[wsID(1)])
 	}
 }

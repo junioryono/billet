@@ -57,19 +57,21 @@ func TestACollaboratorAttachesOnTheirOwnAndTheOwnersProof(t *testing.T) {
 	defer att.End()
 
 	// THE OWNER IS PROVED BY THE WORKSPACE'S OWN IDS, never the collaborator's; the
-	// collaborator fresh, and again, from that proof, as the open reads the workspace back.
+	// collaborator fresh, and again, from that proof, as the open reads the workspace back,
+	// each paid for by the collaborator.
 	if !att.Shared || !slices.Equal(owned.owners, []int64{1001}) ||
-		!slices.Equal(proofs, []string{"2002 write=true fresh=true", "2002 write=true fresh=false"}) {
+		!slices.Equal(proofs, []string{"2002 write=true fresh=true payer=2002", "2002 write=true fresh=false payer=2002"}) {
 		t.Errorf("the attach is shared %t, the owner proved as %v, the grantee asked %q", att.Shared, owned.owners,
 			proofs)
 	}
 
-	// A RECHECK PROVES BOTH AGAIN, the collaborator fresh.
+	// A RECHECK PROVES BOTH AGAIN, the collaborator fresh, paid for by nobody: an open
+	// terminal is bounded by its places, and a budget spent by others never ends it.
 	if refused := a.Recheck(t.Context(), hubotGrant(t), previewWS); refused != nil {
 		t.Fatalf("a collaborator's recheck: %+v", refused)
 	}
 
-	if !slices.Equal(owned.owners, []int64{1001, 1001}) || len(proofs) != 3 || proofs[2] != "2002 write=true fresh=true" {
+	if !slices.Equal(owned.owners, []int64{1001, 1001}) || len(proofs) != 3 || proofs[2] != "2002 write=true fresh=true payer=0" {
 		t.Errorf("a recheck proved the owner as %v and asked %q", owned.owners, proofs)
 	}
 
@@ -439,6 +441,8 @@ type granteeAccess struct {
 	err   error
 	asked int
 	now   time.Time
+	// readOnly makes GitHub say the person reads the repository and does not write it.
+	readOnly bool
 }
 
 func (g *granteeAccess) ProveOwner(context.Context, string, alloc.ProvedOwner) error {
@@ -456,7 +460,37 @@ func (g *granteeAccess) ProveReader(context.Context, string, alloc.ProvedOwner) 
 func (g *granteeAccess) ProveGranteeWriter(context.Context, string, alloc.ProvedOwner) error {
 	g.asked++
 
+	if g.readOnly {
+		return fmt.Errorf("%w: %w", workspacectl.ErrNotProved, github.ErrNoWriteAccess)
+	}
+
 	return g.err
+}
+
+// A READER IS NEVER PROVED A WRITER: a terminal and the writers share ask GitHub whether
+// the person writes, and a person GitHub says only reads is refused them, as a read is
+// answered.
+func TestAReaderIsNeverProvedAWriter(t *testing.T) {
+	t.Parallel()
+
+	_, a, _ := controllerOver(t)
+	e := edgeOver(t, a, &granteeAccess{readOnly: true})
+	ws := workspace.Workspace{ID: previewWS, Repository: "acme/api", OwnerID: 1001, OrganisationID: 9919,
+		RepositoryID: 7777}
+
+	if err := e.ProveGrantee(t.Context(), ws, 2002, true, api.Ask{Fresh: true, Payer: 2002}); !errors.Is(err,
+		api.ErrNotProved) {
+		t.Errorf("a reader proved a writer answered %v, want ErrNotProved", err)
+	}
+
+	if err := e.ProveGrantee(t.Context(), ws, 2002, false, api.Ask{Fresh: true, Payer: 2002}); err != nil {
+		t.Errorf("a reader proved a reader answered %v", err)
+	}
+
+	// NOR FROM WHAT IS KEPT: the reader's yes answers no write.
+	if err := e.ProveGrantee(t.Context(), ws, 2002, true, api.Ask{Payer: 2002}); !errors.Is(err, api.ErrNotProved) {
+		t.Errorf("a reader's kept read proved them a writer: %v", err)
+	}
 }
 
 func (g *granteeAccess) ResolveGrantee(context.Context, string, string) (int64, error) {
@@ -494,7 +528,7 @@ type gatedAccess struct {
 	started chan struct{}
 }
 
-func (g *gatedAccess) ask() error {
+func (g *gatedAccess) ask(ctx context.Context) error {
 	gate := make(chan error, 1)
 
 	g.mu.Lock()
@@ -504,10 +538,18 @@ func (g *gatedAccess) ask() error {
 
 	g.started <- struct{}{}
 
-	return <-gate
+	// AS GITHUB'S CLIENT DOES, a question whose context ends is abandoned.
+	select {
+	case err := <-gate:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
-func (g *gatedAccess) ProveReader(context.Context, string, alloc.ProvedOwner) error { return g.ask() }
+func (g *gatedAccess) ProveReader(ctx context.Context, _ string, _ alloc.ProvedOwner) error {
+	return g.ask(ctx)
+}
 
 func (g *gatedAccess) answer(i int, err error) {
 	g.mu.Lock()
@@ -595,24 +637,31 @@ func TestAProofsCallersHearGitHubsNewestWord(t *testing.T) {
 	access.answer(3, nil)
 
 	deadline := time.Now().Add(10 * time.Second)
-	for !access.kept(e, other) && time.Now().Before(deadline) {
+	for !access.kept(e, other, &clock) && time.Now().Before(deadline) {
 		runtime.Gosched()
 	}
 
 	asked := access.count()
-	if err := e.ProveGrantee(t.Context(), other, 2002, false, api.Ask{Payer: 2002}); err != nil ||
+	bounded, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+
+	if err := e.ProveGrantee(bounded, other, 2002, false, api.Ask{Payer: 2002}); err != nil ||
 		access.count() != asked {
 		t.Errorf("a read after a question its first caller gave up on answered %v after %d more asks", err,
 			access.count()-asked)
 	}
 }
 
-// kept says e holds a yes for person 2002 reading ws.
-func (g *gatedAccess) kept(e *edgeWorkspaces, ws workspace.Workspace) bool {
+// kept says e holds a yes for person 2002 reading ws, at the clock's time without moving it.
+func (g *gatedAccess) kept(e *edgeWorkspaces, ws workspace.Workspace, clock *sync.Mutex) bool {
 	key := grantProofKey{person: 2002, repository: ws.RepositoryID, organisation: ws.OrganisationID,
 		name: strings.ToLower(ws.Repository)}
 
-	return e.proofs.fresh(key, e.now())
+	clock.Lock()
+	now := g.now
+	clock.Unlock()
+
+	return e.proofs.fresh(key, now)
 }
 
 // count is how many questions were asked.
@@ -621,4 +670,15 @@ func (g *gatedAccess) count() int {
 	defer g.mu.Unlock()
 
 	return g.asked
+}
+
+// THE EDGE SPELLS THE OWNER'S BASIS ON ITS OWN, since its layer may not import workspace's
+// words, and the app hands it workspace's: a difference would refuse an owner the broker
+// and recheck them as a grantee.
+func TestTheEdgeAndTheWorkspaceSpellTheOwnersBasisAlike(t *testing.T) {
+	t.Parallel()
+
+	if edge.BasisOwner != workspace.BasisOwner {
+		t.Fatalf("the edge's owner basis is %q, the workspace's %q", edge.BasisOwner, workspace.BasisOwner)
+	}
 }

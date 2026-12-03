@@ -524,6 +524,9 @@ func (s *Server) recheckWhileOpen(ctx context.Context, cancel context.CancelFunc
 		if b.target.Basis != BasisOwner {
 			switch status := s.reauthorizePreview(ctx, g, port, b); {
 			case status == http.StatusOK:
+				// A stream with no request beside it keeps its binding proved by its own
+				// rechecks, so a budget short later counts from the last one that answered.
+				ps.refreshed(b, s.opts.Now())
 			case status == statusUnasked &&
 				s.opts.Now().Sub(time.Unix(0, b.proved.Load())) < previewShareStale:
 			default:
