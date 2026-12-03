@@ -599,6 +599,7 @@ type WorkspaceScheduleRun struct {
 	Removal       string
 	RemoveAfter   string
 	RemovalDetail string
+	Suspension    string
 	CreatedAt     string
 }
 

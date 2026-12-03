@@ -477,6 +477,10 @@ func TestARunStartsOneWorkspaceNamedForItsSlot(t *testing.T) {
 		t.Fatalf("StartRun: %v", err)
 	}
 
+	if started.ComputeID == "" || started.ComputeID != ws.CurrentCompute {
+		t.Errorf("the run records compute %q, want its workspace's first, %q", started.ComputeID, ws.CurrentCompute)
+	}
+
 	if !started.LaunchedAt.Equal(run.Slot.Add(time.Minute)) ||
 		!started.StartBy.Equal(run.Slot.Add(time.Minute).Add(schedule.StartWindow)) {
 		t.Errorf("the run launched at %v, to be running by %v; want now and its window from now",
@@ -594,6 +598,31 @@ func TestARunMovesForwardOnly(t *testing.T) {
 			t.Errorf("%s answered %v, want refused", name, err)
 		}
 	}
+
+	// A COMPUTE ONCE RECORDED IS THE RUN'S, AND A DAY GIVEN BACK IS NEVER TAKEN AGAIN.
+	given, err := a.MoveRun(t.Context(), run.ID, run.Epoch, func(r *schedule.Run) error {
+		r.ComputeID, r.Admitted = "c1", false
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("recording a compute and giving back the day: %v", err)
+	}
+
+	for name, edit := range map[string]func(r *schedule.Run){
+		"another compute":     func(r *schedule.Run) { r.ComputeID = "c2" },
+		"the day taken again": func(r *schedule.Run) { r.Admitted = true },
+	} {
+		if _, err := a.MoveRun(t.Context(), run.ID, given.Epoch, func(r *schedule.Run) error {
+			edit(r)
+
+			return nil
+		}); !errors.Is(err, ErrScheduleRefused) {
+			t.Errorf("%s answered %v, want refused", name, err)
+		}
+	}
+
+	run = given
 
 	ended, err := a.MoveRun(t.Context(), run.ID, run.Epoch, func(r *schedule.Run) error {
 		r.State, r.Outcome, r.Reason = schedule.RunEnded, schedule.OutcomeFailed, schedule.ReasonNoCapacity

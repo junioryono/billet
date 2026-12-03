@@ -1594,7 +1594,8 @@ fetch() {
 		code=${answer##*$'\n'}
 		if [ "$code" = 200 ] && [ "$got" -eq 0 ]; then
 			rm -f "$fetch_gave_up"
-			printf '%s' "${answer%$'\n'*}"
+			# A VALUE NOT WRITTEN WHOLE IS NOT READ: a caller writing it to a file is told.
+			printf '%s' "${answer%$'\n'*}" || return 1
 			return 0
 		fi
 		if [ "$code" = 404 ]; then
@@ -2000,7 +2001,7 @@ start_agent() {
 	# NO REQUEST BUT THIS START'S: one a golden or an earlier start left would otherwise be
 	# read by a restart of the unit whatever this start decides, and one that cannot be
 	# removed starts no agent.
-	if ! rm -f "$request" "$request.tmp"; then
+	if ! rm -f "$request" "$request.tmp" "$request.prompt"; then
 		log "an earlier coding agent's request could not be removed, so no coding agent starts"
 		return 0
 	fi
@@ -2064,9 +2065,9 @@ start_agent() {
 	# WHAT A SCHEDULED RUN'S AGENT IS ASKED (#1321), only where its conversation begins:
 	# optional keys, absent for every workspace a person opened, asked again after a fresh
 	# token when the read gets no answer, as the conversation is. The prompt is read into a
-	# file and from it whole, since a command substitution drops its trailing newlines.
+	# file and from it whole, since $(...) drops its trailing newlines.
 	local prompt="$request.prompt" prompt_read=3 mode="" mode_read=3
-	if ! : >"$prompt"; then
+	if ! (umask 077 && : >"$prompt"); then
 		log "the coding agent's prompt could not be written, so it does not start"
 		return 0
 	fi

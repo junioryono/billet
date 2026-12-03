@@ -115,6 +115,7 @@ CREATE TABLE workspace_schedule_runs (
     removal TEXT NOT NULL DEFAULT '',
     remove_after TEXT NOT NULL DEFAULT '',
     removal_detail TEXT NOT NULL DEFAULT '',
+    suspension TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 ) STRICT
 -- +billet:end

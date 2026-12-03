@@ -84,7 +84,10 @@ type Run struct {
 	Removal       Removal
 	RemoveAfter   time.Time
 	RemovalDetail string
-	CreatedAt     time.Time
+	// Suspension is what became of its workspace's suspend, asked when its time limit ended
+	// a run whose workspace stays: due until the ledger takes it.
+	Suspension Suspension
+	CreatedAt  time.Time
 }
 
 // What GitHub said of a run's branch.

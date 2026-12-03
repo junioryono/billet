@@ -2025,10 +2025,6 @@ func (p *Provider) startAndRestore(ctx context.Context, j jail, spec provider.Sp
 		return nil, fmt.Errorf("firecracker: %s's record holds no whole proof that it is unique", j.id)
 	}
 
-	if err := refuseUntakenTask(spec, recorded.Unique); err != nil {
-		return nil, fmt.Errorf("firecracker: %s: %w", j.id, err)
-	}
-
 	recorded.Released = true
 
 	if err := p.writeResources(j, recorded); err != nil {

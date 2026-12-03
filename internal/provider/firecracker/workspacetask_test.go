@@ -3,6 +3,7 @@ package firecracker
 import (
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/junioryono/billet/internal/guesthold"
@@ -27,8 +28,12 @@ func TestAForkThatTakesNoTaskIsRefusedItsPrompt(t *testing.T) {
 			t.Parallel()
 
 			h, _, launch := homeHarness(t)
+
+			var released atomic.Int32
+
 			h.hold.mu.Lock()
 			h.hold.revision = c.revision
+			h.hold.beforeRelease = func(string) { released.Add(1) }
 			h.hold.mu.Unlock()
 
 			spec := aHomeSpec(t)
@@ -47,6 +52,11 @@ func TestAForkThatTakesNoTaskIsRefusedItsPrompt(t *testing.T) {
 
 			if _, found, ferr := h.p.Find(t.Context(), theInstance); ferr != nil || found == c.refused {
 				t.Errorf("the fork is found %t (%v), want %t", found, ferr, !c.refused)
+			}
+
+			// A REFUSED FORK IS NEVER RELEASED, so its agent never starts.
+			if want := map[bool]int32{true: 0, false: 1}[c.refused]; released.Load() != want {
+				t.Errorf("the fork was released %d times, want %d", released.Load(), want)
 			}
 		})
 	}

@@ -492,6 +492,9 @@ func (a *Allocator) StartRun(ctx context.Context, id string, epoch int64, st Sch
 		run.State, run.WorkspaceID, run.WorkspaceName, run.Renamed = schedule.RunStarting, ws.ID, ws.Name, renamed
 		run.Conversation, run.LaunchedAt, run.StartBy = ws.Conversation, now, now.Add(schedule.StartWindow)
 
+		// THE COMPUTE IT WAS CREATED ON IS THE RUN'S: one its owner resumed it onto later is theirs.
+		run.ComputeID = ws.CurrentCompute
+
 		return setRunTx(ctx, q, &run)
 	})
 	if err != nil {
@@ -691,6 +694,14 @@ func (a *Allocator) DueScheduleRemovals(ctx context.Context, now time.Time) ([]s
 func (a *Allocator) AskedScheduleRemovals(ctx context.Context) ([]schedule.Run, error) {
 	return a.listRuns(ctx, func(q state.ReadOps) ([]ledgerdb.WorkspaceScheduleRun, error) {
 		return q.ListAskedWorkspaceScheduleRemovals(ctx)
+	})
+}
+
+// DueScheduleSuspensions are the ended runs whose workspace's suspend is due and not yet
+// asked.
+func (a *Allocator) DueScheduleSuspensions(ctx context.Context) ([]schedule.Run, error) {
+	return a.listRuns(ctx, func(q state.ReadOps) ([]ledgerdb.WorkspaceScheduleRun, error) {
+		return q.ListDueWorkspaceScheduleSuspensions(ctx)
 	})
 }
 
@@ -906,6 +917,7 @@ func setRunTx(ctx context.Context, q state.WriteOps, r *schedule.Run) error {
 		AgentSeenAt: stampOrEmpty(r.AgentSeenAt), Branch: r.Branch, BranchPushed: r.BranchPushed,
 		PrNumber: int64(r.PRNumber), PrUrl: r.PRURL, Removal: string(r.Removal),
 		RemoveAfter: stampOrEmpty(r.RemoveAfter), RemovalDetail: boundDetail(r.RemovalDetail),
+		Suspension: string(r.Suspension),
 	})
 	if err != nil {
 		return fmt.Errorf("alloc: write run %s: %w", r.ID, err)
@@ -1016,7 +1028,8 @@ func runFrom(r *ledgerdb.WorkspaceScheduleRun) (schedule.Run, error) {
 		AgentSeenAt: p.at("agent's read", r.AgentSeenAt), Branch: r.Branch, BranchPushed: r.BranchPushed,
 		PRNumber: int(r.PrNumber), PRURL: r.PrUrl, Removal: schedule.Removal(r.Removal),
 		RemoveAfter: p.at("removal", r.RemoveAfter), RemovalDetail: r.RemovalDetail,
-		CreatedAt: p.at("creation", r.CreatedAt),
+		Suspension: schedule.Suspension(r.Suspension),
+		CreatedAt:  p.at("creation", r.CreatedAt),
 	}
 
 	return run, p.err

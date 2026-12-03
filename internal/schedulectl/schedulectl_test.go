@@ -430,7 +430,8 @@ func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 	}{
 		"a finished its guest stamped before the plane saw it running": {Agent{Read: true, State: "finished",
 			At: slot.Add(30 * time.Second)}, 2 * time.Minute, schedule.OutcomeFinished, ""},
-		"an unread finished": {Agent{State: "finished", At: slot.Add(3 * time.Minute)}, 5 * time.Minute, "", ""},
+		"an unread finished":                             {Agent{State: "finished", At: slot.Add(3 * time.Minute)}, 5 * time.Minute, "", ""},
+		"an agent nothing answered for, past its window": {Agent{}, 15 * time.Minute, "", ""},
 		"an agent never seen": {Agent{Read: true, State: "none"}, 11 * time.Minute, schedule.OutcomeFailed,
 			schedule.ReasonAgentNotStarted},
 		"working, stamped before the plane saw it running, past the agent's window": {Agent{Read: true,
@@ -471,9 +472,10 @@ func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 			}
 
 			suspended := after.Request == workspace.RequestSuspend && after.RequestedBy == "schedule:"+h.s.ID
-			if suspended != (c.outcome == schedule.OutcomeTimedOut) {
-				t.Errorf("the kept workspace asks %q by %q; want its suspend only when its time limit ended the run",
-					after.Request, after.RequestedBy)
+			if timedOut := c.outcome == schedule.OutcomeTimedOut; suspended != timedOut ||
+				(run.Suspension == schedule.SuspensionRequested) != timedOut {
+				t.Errorf("the kept workspace asks %q by %q, the run's suspend %q; want its suspend asked and "+
+					"recorded only when its time limit ended the run", after.Request, after.RequestedBy, run.Suspension)
 			}
 		})
 	}
@@ -657,5 +659,183 @@ func TestAKeptWorkspacesRemovalIsAskedOnceItsHoursHavePassed(t *testing.T) {
 	if err != nil || !after.GuardedRemoval() || after.RequestedBy != "schedule:"+h.s.ID {
 		t.Errorf("the kept workspace asks %q guarded %t by %q (%v), want its schedule's guarded removal",
 			after.Request, after.RequestGuarded, after.RequestedBy, err)
+	}
+}
+
+// endRunning ends h's one run, running, with outcome by the controller's own ending: what a
+// pass after its agent finished or its time limit passed would leave.
+func (h *harness) endRunning(t *testing.T, slot time.Time, agent Agent, at time.Duration) (schedule.Run,
+	workspace.Workspace,
+) {
+	t.Helper()
+
+	h.clock.set(slot)
+	h.pass(t)
+	ws := h.running(t, h.only(t))
+
+	h.clock.set(slot.Add(time.Minute))
+	h.pass(t)
+
+	h.agents.set(agent)
+	h.clock.set(slot.Add(at))
+	h.pass(t)
+
+	return h.only(t), ws
+}
+
+// A TIMED-OUT RUN WHOSE REMOVAL WAS REFUSED SUSPENDS ITS WORKSPACE, which ends its agent and
+// keeps the work the refusal protected; and a removal already refused is never asked again
+// over the refusal, by this controller or a successor.
+func TestATimedOutRunsRefusedRemovalSuspendsItsWorkspace(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndDestroy, 0)
+	ctx := t.Context()
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	run, ws := h.endRunning(t, slot, Agent{Read: true, State: "working", At: slot.Add(3 * time.Minute)}, 62*time.Minute)
+	h.pass(t)
+
+	run = h.only(t)
+	if run.Outcome != schedule.OutcomeTimedOut || run.Removal != schedule.RemovalRequested || run.Suspension != "" {
+		t.Fatalf("a timed-out destroy run is %+v, want its guarded removal asked and no suspend yet", run)
+	}
+
+	asked, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ITS GUEST SAYS THE CHECKOUT HOLDS UNSAVED WORK: the removal is refused.
+	if err := h.a.RefuseRemoval(ctx, ws.ID, asked.Epoch, workspace.RemovalUnsaved); err != nil {
+		t.Fatalf("RefuseRemoval: %v", err)
+	}
+
+	h.clock.set(slot.Add(63 * time.Minute))
+	h.pass(t)
+
+	run = h.only(t)
+	after, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if run.Removal != schedule.RemovalRefused || run.RemovalDetail != string(workspace.RemovalUnsaved) ||
+		run.Suspension != schedule.SuspensionRequested || after.Request != workspace.RequestSuspend ||
+		after.RequestedBy != "schedule:"+h.s.ID {
+		t.Errorf("after the refusal the run is %+v and its workspace asks %q by %q, want the refusal recorded and "+
+			"its suspend asked", run, after.Request, after.RequestedBy)
+	}
+}
+
+// A REMOVAL THE WORKSPACE ALREADY REFUSED IS RECORDED AS REFUSED, never asked again: a
+// successor that finds the run's removal due after its predecessor asked it, and the guest
+// refused it, leaves the workspace with its owner.
+func TestARefusedRemovalIsNeverAskedAgain(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndKeepHours, 1)
+	ctx := t.Context()
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	run, ws := h.endRunning(t, slot, Agent{Read: true, State: "finished", At: slot.Add(3 * time.Minute)},
+		5*time.Minute)
+	h.pass(t)
+
+	if run = h.only(t); run.State != schedule.RunEnded || run.RemoveAfter.IsZero() {
+		t.Fatalf("the kept run is %+v, want ended with its removal due later", run)
+	}
+
+	// THE PREDECESSOR ASKED IT AND DIED BEFORE IT RECORDED SO; THE GUEST REFUSED IT.
+	if err := h.req.Remove(ctx, ws.ID, "schedule:"+h.s.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	asked, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.a.RefuseRemoval(ctx, ws.ID, asked.Epoch, workspace.RemovalUnsaved); err != nil {
+		t.Fatal(err)
+	}
+
+	h.clock.set(run.RemoveAfter.Add(time.Minute))
+	h.pass(t)
+
+	run = h.only(t)
+	after, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if run.Removal != schedule.RemovalRefused || after.Request != workspace.RequestNone {
+		t.Errorf("a removal refused before it was due reads %q and the workspace asks %q, want refused and "+
+			"nothing asked again", run.Removal, after.Request)
+	}
+}
+
+// A SUSPEND RECORDED DUE IS CARRIED BY WHOEVER PASSES NEXT: the run's end records it before
+// anything is asked, so a controller that stopped between the two leaves it to its successor.
+func TestADueSuspendIsCarriedByTheNextPass(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndKeep, 0)
+	ctx := t.Context()
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	run, ws := h.endRunning(t, slot, Agent{Read: true, State: "finished", At: slot.Add(3 * time.Minute)},
+		5*time.Minute)
+	h.pass(t)
+
+	run = h.only(t)
+	if run.State != schedule.RunEnded || run.Suspension != "" {
+		t.Fatalf("a finished kept run is %+v, want ended and nothing suspended", run)
+	}
+
+	// AS A RUN ITS TIME LIMIT ENDED WOULD BE LEFT by a controller that stopped after its end.
+	if _, err := h.a.MoveRun(ctx, run.ID, run.Epoch, func(r *schedule.Run) error {
+		r.Suspension = schedule.SuspensionDue
+
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.pass(t)
+
+	after, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if run = h.only(t); run.Suspension != schedule.SuspensionRequested || after.Request != workspace.RequestSuspend {
+		t.Errorf("a due suspend is %q and the workspace asks %q, want it asked by the next pass", run.Suspension,
+			after.Request)
+	}
+}
+
+// A MISSED STRETCH AND THE SLOT STILL WITHIN ITS GRACE ARE FIRED IN ONE PASS, the slot's
+// workspace created in it: a controller back from a long stop never waits a pass more.
+func TestAMissedStretchAndItsEligibleSlotFireInOnePass(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndDestroy, 0)
+
+	h.clock.set(time.Date(2026, 12, 5, 9, 1, 0, 0, time.UTC))
+	h.pass(t)
+
+	runs, err := h.a.ScheduleRuns(t.Context(), h.s.ID, 10)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("one pass after a missed stretch recorded %d runs (%v), want the stretch and its slot", len(runs), err)
+	}
+
+	states := map[schedule.Outcome]schedule.RunState{}
+	for _, r := range runs {
+		states[r.Outcome] = r.State
+	}
+
+	if states[schedule.OutcomeMissed] != schedule.RunEnded || states[""] != schedule.RunStarting {
+		t.Errorf("the pass left %+v, want the stretch missed and the slot's workspace created", runs)
 	}
 }

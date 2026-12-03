@@ -409,6 +409,7 @@ type ReadOps interface {
 	ListOpenWorkspaceScheduleRuns(ctx context.Context) ([]ledgerdb.WorkspaceScheduleRun, error)
 	ListDueWorkspaceScheduleRemovals(ctx context.Context, now string) ([]ledgerdb.WorkspaceScheduleRun, error)
 	ListAskedWorkspaceScheduleRemovals(ctx context.Context) ([]ledgerdb.WorkspaceScheduleRun, error)
+	ListDueWorkspaceScheduleSuspensions(ctx context.Context) ([]ledgerdb.WorkspaceScheduleRun, error)
 	CountOpenRunsOfSchedule(ctx context.Context, scheduleID string) (int64, error)
 	CountOpenAdmittedRunsOfOwner(ctx context.Context, ownerID int64) (int64, error)
 	ListAdmittedRunStartsOfOwner(ctx context.Context, arg ledgerdb.ListAdmittedRunStartsOfOwnerParams) ([]string,

@@ -871,10 +871,14 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	// NOR IS A SCHEDULED RUN'S AGENT ASKED ITS PROMPT BESIDE NOTHING OF ITS REPOSITORY
 	// (#1321): one whose owner GitHub refused a token now would work, unattended, on a
-	// checkout that holds nothing, so its start is ended, saying why.
-	if task.Prompt != "" && !proved {
-		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s is a scheduled run's, and GitHub gave its owner no "+
-			"token for its repository, so its agent would be asked its prompt beside no checkout", ws.ID))
+	// checkout that holds nothing. A launch never sent is ended, saying why; one sent before,
+	// whose answer is not known, may run with what it was sent, so it is never stopped here:
+	// it is sent again asking nothing, and a guest that never had it starts asked nothing,
+	// which its run fails.
+	task, end := taskBesideToken(task, proved, cmp.Phase)
+	if end {
+		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s is a scheduled run's, and GitHub gave its owner "+
+			"no token for its repository, so its agent would be asked its prompt beside no checkout", ws.ID))
 	}
 
 	secrets, ready := c.secretsDelivery(ctx, ws, target, c.tokensOf(cmp.ID), proved)
@@ -959,9 +963,9 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	case task.Prompt != "" && body.AgentConversation != "" && !body.AgentResume:
 		body.AgentPrompt, body.AgentPermissionMode = task.Prompt, task.Mode
 		minWire = max(minWire, nodeapi.VersionAgentPrompt)
-	case task.Prompt != "":
-		// A TASK NO CONVERSATION BEGINS BESIDE is never dropped: its agent would start asked
-		// nothing.
+	case task.Prompt != "" && cmp.Phase == workspace.PhasePlaced:
+		// A TASK NO CONVERSATION BEGINS BESIDE is never dropped silently: a launch never sent
+		// is ended, and one sent before goes again as it is, asking nothing.
 		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s's task has no conversation its launch begins to "+
 			"ask it in", ws.ID))
 	}
@@ -1428,6 +1432,21 @@ func (c *Controller) previewURLs(id string, ports []uint16) []nodeapi.PreviewURL
 // mode as the wire names it, empty for the agent's default.
 type agentTask struct {
 	Prompt, Mode string
+}
+
+// taskBesideToken is the task a start sends, and whether the start is ended instead: a task
+// goes only beside a repository token GitHub proved; without one, a launch never sent is
+// ended, and one sent before goes again asking nothing, never stopped, since it may already
+// run with what it was sent.
+func taskBesideToken(task agentTask, proved bool, phase workspace.Phase) (agentTask, bool) {
+	switch {
+	case task.Prompt == "" || proved:
+		return task, false
+	case phase == workspace.PhasePlaced:
+		return agentTask{}, true
+	}
+
+	return agentTask{}, false
 }
 
 // taskOf is the task a launch of ws carries: a creating workspace's launch alone, never a

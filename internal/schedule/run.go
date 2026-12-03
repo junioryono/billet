@@ -111,6 +111,22 @@ const (
 	RemovalUnread Removal = "unread"
 )
 
+// Suspension is what became of a timed-out run's workspace's suspend, which ends its agent
+// and keeps what it did: a closed set.
+type Suspension string
+
+// The suspensions.
+const (
+	// SuspensionDue is a suspend the run's end recorded, not yet taken by the ledger.
+	SuspensionDue Suspension = "due"
+	// SuspensionRequested is a suspend the ledger took.
+	SuspensionRequested Suspension = "requested"
+	// SuspensionRefused is a suspend the ledger refused for good: its host suspends nothing.
+	SuspensionRefused Suspension = "refused"
+	// SuspensionUnread is a suspend due on a workspace no longer the run's to stop.
+	SuspensionUnread Suspension = "unread"
+)
+
 // PermissionMode is how the agent asks for a tool's permission on an unattended run.
 type PermissionMode string
 

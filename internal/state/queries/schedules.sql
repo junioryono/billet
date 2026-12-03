@@ -69,7 +69,8 @@ VALUES (@id, @schedule_id, @owner_id, @slot, @manual, @admitted, @state, @outcom
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
        time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
        renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
-       branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
+       branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
+       created_at
   FROM workspace_schedule_runs WHERE id = @id;
 
 -- name: ListWorkspaceScheduleRuns :many
@@ -77,7 +78,8 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
        time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
        renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
-       branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
+       branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
+       created_at
   FROM workspace_schedule_runs
  WHERE schedule_id = @schedule_id
  ORDER BY created_at DESC, id
@@ -88,7 +90,8 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
        time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
        renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
-       branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
+       branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
+       created_at
   FROM workspace_schedule_runs
  WHERE state <> 'ended'
  ORDER BY created_at, id;
@@ -98,17 +101,31 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
        time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
        renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
-       branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
+       branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
+       created_at
   FROM workspace_schedule_runs
  WHERE remove_after <> '' AND remove_after <= @now AND removal = ''
  ORDER BY remove_after, id;
+
+-- name: ListDueWorkspaceScheduleSuspensions :many
+-- Every ended run whose workspace's suspend is due and not yet asked: a run its time limit
+-- ended, whose workspace stays.
+SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
+       time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
+       renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
+       branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
+       created_at
+  FROM workspace_schedule_runs
+ WHERE suspension = 'due'
+ ORDER BY created_at, id;
 
 -- name: ListAskedWorkspaceScheduleRemovals :many
 -- Every run whose workspace's removal was asked and whose end is not yet known.
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
        time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
        renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
-       branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
+       branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
+       created_at
   FROM workspace_schedule_runs
  WHERE removal = 'requested'
  ORDER BY created_at, id;
@@ -140,6 +157,7 @@ UPDATE workspace_schedule_runs
        agent_event = @agent_event, agent_at = @agent_at, agent_seen_at = @agent_seen_at,
        branch = @branch, branch_pushed = @branch_pushed, pr_number = @pr_number, pr_url = @pr_url,
        removal = @removal, remove_after = @remove_after, removal_detail = @removal_detail,
+       suspension = @suspension,
        epoch = epoch + 1
  WHERE id = @id AND epoch = @epoch;
 
