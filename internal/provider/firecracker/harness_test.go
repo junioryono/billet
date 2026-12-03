@@ -1111,11 +1111,16 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 			held(instance)
 		}
 
+		// RECORDED BEFORE IT IS ANSWERED, as every other answer of this guest's is: an asker
+		// that reads the answer may return, and its test read the record, before a write
+		// made after the answer is.
+		f.record("held " + instance)
+
 		if _, err := io.WriteString(guest, guesthold.Held+"\n"); err != nil {
+			f.record("unanswered " + instance)
+
 			return
 		}
-
-		f.record("held " + instance)
 
 		f.mu.Lock()
 		vanish := f.vanishOnRelease
