@@ -82,7 +82,7 @@ func HoldStart(path string, now time.Time) (time.Time, bool, error) {
 func markOwedLocked(path string, until time.Time) error {
 	deadline := strconv.FormatInt(until.Unix(), 10)
 
-	if raw, err := os.ReadFile(path); err == nil { //nolint:gosec // G304: the marker's fixed path, root's
+	if raw, err := os.ReadFile(path); err == nil {
 		if fields := strings.Fields(string(raw)); len(fields) > 0 {
 			if _, err := strconv.ParseInt(fields[0], 10, 64); err == nil {
 				deadline = fields[0]

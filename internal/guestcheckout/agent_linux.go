@@ -63,7 +63,7 @@ func (a SystemdAgent) End(ctx context.Context) error {
 
 	// AN EARLIER MARKER THAT CANNOT BE READ may say its settle ended the agent: its start is
 	// taken as owed, could-not-tell never being taken as nothing.
-	prior, err := os.ReadFile(a.marker()) //nolint:gosec // G304: the marker's fixed path, root's
+	prior, err := os.ReadFile(a.marker())
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		prior = []byte("0\n")
 	}
@@ -283,7 +283,7 @@ func (a SystemdAgent) markIdle(mine []byte, until string) error {
 	}
 	defer unlock()
 
-	current, err := os.ReadFile(a.marker()) //nolint:gosec // G304: the marker's fixed path, root's
+	current, err := os.ReadFile(a.marker())
 	if err != nil || !bytes.Equal(current, mine) {
 		return nil //nolint:nilerr // a marker not End's own any more is someone's since, and kept
 	}
@@ -304,7 +304,7 @@ func (a SystemdAgent) takeMarker() ([]byte, error) {
 	}
 	defer unlock()
 
-	raw, err := os.ReadFile(a.marker()) //nolint:gosec // G304: the marker's fixed path, root's
+	raw, err := os.ReadFile(a.marker())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	} else if err != nil {
