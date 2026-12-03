@@ -3,9 +3,11 @@ package alloc
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/junioryono/billet/internal/config"
@@ -263,6 +265,23 @@ func checkApplication(req GoldenBuildRequest) error {
 func (a *Allocator) RecordGoldenEvidence(
 	ctx context.Context, computeID string, epoch int64, holder, deployment string, ev workspace.GoldenEvidence,
 ) error {
+	return a.RecordGoldenEvidenceWith(ctx, computeID, epoch, holder, deployment, ev, nil)
+}
+
+// RecordGoldenEvidenceWith is RecordGoldenEvidence with the image components the capture's
+// node read for the golden's generation (#1230), written in the same update and never
+// after: nil records none (a node that could not tell, or one before the wire carried
+// them), and an unknown name refuses the record. A repeat with the same evidence changes
+// nothing, components included.
+func (a *Allocator) RecordGoldenEvidenceWith(
+	ctx context.Context, computeID string, epoch int64, holder, deployment string, ev workspace.GoldenEvidence,
+	components *[]config.ImageComponent,
+) error {
+	encoded, err := encodeComponents(components)
+	if err != nil {
+		return err
+	}
+
 	if missing := ev.Complete(); missing != "" {
 		return fmt.Errorf("%w: the golden's evidence has no %s", ErrEvidenceRefused, missing)
 	}
@@ -312,7 +331,7 @@ func (a *Allocator) RecordGoldenEvidence(
 
 		rows, err := q.RecordGoldenEvidence(ctx, ledgerdb.RecordGoldenEvidenceParams{
 			ID: golden.ID, Deployment: ev.Deployment, Disk: ev.Disk, Fingerprint: ev.Fingerprint,
-			RecordDigest: ev.Record, StateDigest: ev.State, MemoryDigest: ev.Memory,
+			RecordDigest: ev.Record, StateDigest: ev.State, MemoryDigest: ev.Memory, Components: encoded,
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: record golden %s's evidence: %w", golden.ID, err)
@@ -704,9 +723,60 @@ func goldenFrom(r ledgerdb.Golden) workspace.Golden {
 		RequestedBy: r.RequestedBy, CreatedAt: r.CreatedAt, PublishedAt: r.PublishedAt,
 		RetiredAt: r.RetiredAt, RemovedAt: r.RemovedAt, Detail: r.Detail, Network: r.Network,
 		Application: r.Application, ApplicationCommit: r.ApplicationCommit, ApplicationDigest: r.ApplicationDigest,
+		Components: decodeComponents(r.Components),
 		Evidence: workspace.GoldenEvidence{
 			Deployment: r.Deployment, Builder: r.BuilderCompute, Scope: r.Scope, Disk: r.Disk,
 			Fingerprint: r.Fingerprint, Record: r.RecordDigest, State: r.StateDigest, Memory: r.MemoryDigest,
 		},
 	}
+}
+
+// encodeComponents is a golden's components as the ledger records them: NULL for nil, and
+// otherwise their names sorted and once each, an unknown name refused.
+func encodeComponents(components *[]config.ImageComponent) (sql.NullString, error) {
+	if components == nil {
+		return sql.NullString{}, nil
+	}
+
+	names := make([]string, 0, len(*components))
+
+	for _, c := range *components {
+		if !config.IsImageComponent(string(c)) {
+			return sql.NullString{}, fmt.Errorf("%w: the golden's components name %q, which this billet does not "+
+				"know", ErrEvidenceRefused, c)
+		}
+
+		if !slices.Contains(names, string(c)) {
+			names = append(names, string(c))
+		}
+	}
+
+	slices.Sort(names)
+
+	raw, err := json.Marshal(names)
+	if err != nil {
+		return sql.NullString{}, fmt.Errorf("alloc: encode a golden's components: %w", err)
+	}
+
+	return sql.NullString{String: string(raw), Valid: true}, nil
+}
+
+// decodeComponents reads what encodeComponents wrote: nil for NULL, and nil for a value
+// that does not read, which records none rather than a guess.
+func decodeComponents(raw sql.NullString) *[]config.ImageComponent {
+	if !raw.Valid {
+		return nil
+	}
+
+	var names []string
+	if err := json.Unmarshal([]byte(raw.String), &names); err != nil {
+		return nil
+	}
+
+	out := make([]config.ImageComponent, 0, len(names))
+	for _, n := range names {
+		out = append(out, config.ImageComponent(n))
+	}
+
+	return &out
 }
