@@ -39,14 +39,17 @@ func TestAWorkspaceStartNamesTheGoldenItRestores(t *testing.T) {
 		t.Errorf("a start naming no snapshot names golden %q", spec.Workspace.GoldenID)
 	}
 
-	// A SNAPSHOT THAT IS NO GOLDEN'S ID NAMES NO GOLDEN, rather than one its guest refuses.
-	cmd.Snapshot = "gold-1"
+	// A SNAPSHOT THAT IS NO GOLDEN'S ID NAMES NO GOLDEN, rather than one its guest refuses:
+	// short, upper-case, or of the right length with a character no id has.
+	for _, snapshot := range []string{"gold-1", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdeg"} {
+		cmd.Snapshot = snapshot
 
-	if spec, err = workspaceSpec("billet-x", cmd, provider.WorkspaceDeliveries{}, HomeAttachment{}, nil); err != nil {
-		t.Fatalf("workspaceSpec: %v", err)
-	}
+		if spec, err = workspaceSpec("billet-x", cmd, provider.WorkspaceDeliveries{}, HomeAttachment{}, nil); err != nil {
+			t.Fatalf("workspaceSpec: %v", err)
+		}
 
-	if spec.Workspace.GoldenID != "" {
-		t.Errorf("a start naming snapshot gold-1 names golden %q", spec.Workspace.GoldenID)
+		if spec.Workspace.GoldenID != "" {
+			t.Errorf("a start naming snapshot %s names golden %q", snapshot, spec.Workspace.GoldenID)
+		}
 	}
 }

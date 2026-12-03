@@ -64,12 +64,17 @@ func TestTheWorkspaceAgentSaysWhichWorkspaceItIs(t *testing.T) {
 		// mounted is where mount_checkout mounted the checkout, "" for nowhere.
 		mounted string
 		// left is what is already at the block's names (a removal that failed): "dir" for a
-		// directory at workspace.env, "file" for a file at workspace.json.
+		// directory at workspace.env, "file" for a file at workspace.json, "dangling" for a
+		// link at workspace.env to nothing, and "tmp" for a file at .workspace.env.tmp.
 		left string
-		// jqFails is a jq that cannot write, so what was begun is removed.
-		jqFails  bool
-		wantJSON map[string]string
-		wantEnv  string
+		// unclean is an earlier removal of what another workspace left that failed.
+		unclean bool
+		// jqFails is a jq that cannot write, and jsonMoveFails a rename of the description
+		// into place that fails once the environment's has: either way what was begun is
+		// removed.
+		jqFails, jsonMoveFails bool
+		wantJSON               map[string]string
+		wantEnv                string
 	}{
 		{name: "its own", meta: good, mounted: mounted, wantJSON: whole, wantEnv: wholeEnv},
 		{name: "after a fresh token, minted once", meta: good, expired: true, mounted: mounted, wantJSON: whole,
@@ -97,6 +102,7 @@ func TestTheWorkspaceAgentSaysWhichWorkspaceItIs(t *testing.T) {
 		{name: "a name that is no label", meta: with("workspace-name", "-x"), mounted: mounted},
 		{name: "an upper-case name", meta: with("workspace-name", "Feature-x"), mounted: mounted},
 		{name: "a repository with a space", meta: with("repository", "acme/a b"), mounted: mounted},
+		{name: "a repository not the checkout's", meta: with("repository", "Acme/Other"), mounted: mounted},
 		{name: "a checkout that climbs", meta: with("checkout-dir", "/work/../etc"), mounted: "/work/../etc"},
 		{name: "a checkout with a dot half", meta: with("checkout-dir", "/work/./widgets"), mounted: "/work/./widgets"},
 		{name: "a checkout of one segment", meta: with("checkout-dir", "/work/acme"), mounted: "/work/acme"},
@@ -105,16 +111,19 @@ func TestTheWorkspaceAgentSaysWhichWorkspaceItIs(t *testing.T) {
 		{name: "a golden and a line", meta: with("golden", golden+"\nBILLET_X=1"), mounted: mounted},
 		{name: "a directory where its environment goes", meta: good, mounted: mounted, left: "dir"},
 		{name: "a file where its description goes", meta: good, mounted: mounted, left: "file"},
+		{name: "a link to nothing where its environment goes", meta: good, mounted: mounted, left: "dangling"},
+		{name: "a temporary file left", meta: good, mounted: mounted, left: "tmp"},
+		{name: "an earlier one not removed", meta: good, mounted: mounted, unclean: true},
 		{name: "a description that cannot be written", meta: good, mounted: mounted, jqFails: true},
+		{name: "a description that cannot be put in place", meta: good, mounted: mounted, jsonMoveFails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			dir := t.TempDir()
 			run := filepath.Join(dir, "run", "billet")
-			bin := filepath.Join(dir, "bin")
 
-			for _, d := range []string{run, bin, filepath.Join(dir, "meta")} {
+			for _, d := range []string{run, filepath.Join(dir, "meta")} {
 				if err := os.MkdirAll(d, 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -135,16 +144,19 @@ func TestTheWorkspaceAgentSaysWhichWorkspaceItIs(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(run, "workspace.json"), []byte("theirs"), 0o644); err != nil {
 					t.Fatal(err)
 				}
-			}
-
-			if tc.jqFails {
-				if err := os.WriteFile(filepath.Join(bin, "jq"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			case "dangling":
+				if err := os.Symlink(filepath.Join(dir, "nowhere"), filepath.Join(run, "workspace.env")); err != nil {
+					t.Fatal(err)
+				}
+			case "tmp":
+				if err := os.WriteFile(filepath.Join(run, ".workspace.env.tmp"), []byte("theirs"), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}
 
 			// THE TOKEN IS THE SHELL'S: a fresh one minted where its reads do not see it (a
-			// subshell) leaves every later read refused, and is minted again for each.
+			// subshell) leaves every later read refused, and is minted again for each, and the
+			// read after the block finds it stale. Every rename is recorded in order.
 			script := `set -euo pipefail
 umask 077
 log() { echo "billet-agent: $*" >&2; }
@@ -161,11 +173,28 @@ fetch() {
 	[ -e "$META/$1" ] || return 3
 	cat "$META/$1"
 }
+if [ "$JQ_FAILS" = 1 ]; then
+	jq() { echo jq >>"$CALLS"; return 1; }
+fi
+mv() {
+	local dest=${!#}
+	echo "mv $dest" >>"$CALLS"
+	if [ "$JSON_MOVE_FAILS" = 1 ] && [[ "$dest" == */workspace.json ]]; then
+		return 1
+	fi
+	command mv "$@"
+}
 checkout_root=
 workspace_checkout=$MOUNTED
+descriptor_unclean=$UNCLEAN
 ` + block + `
+if [ "$EXPIRED" = 1 ] && [ "$token" != fresh ]; then
+	echo "the shell's token was lost"
+fi
 echo after
 `
+
+			flag := map[bool]string{false: "0", true: "1"}
 
 			expired := "0"
 			if tc.expired {
@@ -175,21 +204,41 @@ echo after
 			calls := filepath.Join(dir, "calls")
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
-			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "META="+filepath.Join(dir, "meta"),
-				"EXPIRED="+expired, "MOUNTED="+tc.mounted, "CALLS="+calls, "BILLET_DESCRIPTOR_DIR="+run)
+			cmd.Env = append(os.Environ(), "META="+filepath.Join(dir, "meta"), "EXPIRED="+expired,
+				"MOUNTED="+tc.mounted, "CALLS="+calls, "BILLET_DESCRIPTOR_DIR="+run, "UNCLEAN="+flag[tc.unclean],
+				"JQ_FAILS="+flag[tc.jqFails], "JSON_MOVE_FAILS="+flag[tc.jsonMoveFails])
 
 			out, err := cmd.CombinedOutput()
 			if err != nil || !strings.HasSuffix(strings.TrimSpace(string(out)), "after") {
 				t.Fatalf("the block ended the workspace's branch: %v\n%s", err, out)
 			}
 
-			remints := 0
-			if raw, err := os.ReadFile(calls); err == nil {
-				remints = strings.Count(string(raw), "remint")
+			if strings.Contains(string(out), "the shell's token was lost") {
+				t.Errorf("the block's fresh token did not reach the shell that runs it\n%s", out)
 			}
 
-			if want := map[bool]int{false: 0, true: 1}[tc.expired]; remints != want {
-				t.Errorf("a fresh token was minted %d times, want %d", remints, want)
+			raw, err := os.ReadFile(calls)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+
+			if want := map[bool]int{false: 0, true: 1}[tc.expired]; strings.Count(string(raw), "remint") != want {
+				t.Errorf("a fresh token was minted %d times, want %d", strings.Count(string(raw), "remint"), want)
+			}
+
+			// A FAILURE PROVED HAPPENED, where the case says one does.
+			if tc.jqFails && !strings.Contains(string(raw), "jq") {
+				t.Error("the case's jq was never asked")
+			}
+
+			// THE ENVIRONMENT BEFORE THE DESCRIPTION, whose presence says both are there.
+			if tc.wantJSON != nil {
+				env := strings.Index(string(raw), "mv "+filepath.Join(run, "workspace.env"))
+				desc := strings.Index(string(raw), "mv "+filepath.Join(run, "workspace.json"))
+
+				if env < 0 || desc < 0 || env > desc {
+					t.Errorf("the renames were %q, want workspace.env's before workspace.json's", raw)
+				}
 			}
 
 			checkWritten(t, run, tc.wantJSON, tc.wantEnv, tc.left)
@@ -222,10 +271,22 @@ func checkWritten(t *testing.T, run string, wantJSON map[string]string, wantEnv,
 		if _, err := os.Lstat(jsonPath); !os.IsNotExist(err) {
 			t.Errorf("workspace.json was written beside a directory at workspace.env (%v)", err)
 		}
+	case left == "dangling":
+		if info, err := os.Lstat(envPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("the link at workspace.env was replaced (%v)", err)
+		}
+
+		if _, err := os.Lstat(filepath.Join(filepath.Dir(filepath.Dir(run)), "nowhere")); !os.IsNotExist(err) {
+			t.Errorf("something was written where the link at workspace.env points (%v)", err)
+		}
+
+		if _, err := os.Lstat(jsonPath); !os.IsNotExist(err) {
+			t.Errorf("workspace.json was written beside a link at workspace.env (%v)", err)
+		}
 	case wantJSON == nil:
 		for _, p := range []string{jsonPath, envPath} {
-			if got, err := os.ReadFile(p); !os.IsNotExist(err) {
-				t.Errorf("%s holds %q (%v), want none", filepath.Base(p), got, err)
+			if _, err := os.Lstat(p); !os.IsNotExist(err) {
+				t.Errorf("%s is there (%v), want none", filepath.Base(p), err)
 			}
 		}
 	default:
@@ -269,6 +330,12 @@ func checkWritten(t *testing.T, run string, wantJSON map[string]string, wantEnv,
 	}
 
 	for _, e := range entries {
+		// WHAT WAS LEFT BEFORE THE BLOCK RAN is the earlier removal's to report, not this
+		// block's to remove.
+		if left == "tmp" && e.Name() == ".workspace.env.tmp" {
+			continue
+		}
+
 		if strings.HasPrefix(e.Name(), ".") {
 			t.Errorf("the block left %s behind", e.Name())
 		}

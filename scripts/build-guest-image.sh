@@ -2340,16 +2340,21 @@ configure_git() {
 	fi
 }
 
-# NO PREVIEW URLS BUT THIS WORKSPACE'S, before the first read of the metadata, which may
-# wait: a fork restored from another workspace's snapshot holds that workspace's in /run,
-# which its application must never read as its own, and a guest that turns out to be no
-# workspace's keeps none (BILLET_GUEST_WORKSPACE_PREVIEWS writes them).
-rm -f "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.json" "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.env"
+# NO PREVIEW URLS BUT THIS WORKSPACE'S, before it reads what it runs, which may wait: a
+# fork restored from another workspace's snapshot holds that workspace's in /run, which
+# its application must never read as its own, and a guest that turns out to be no
+# workspace's keeps none (BILLET_GUEST_WORKSPACE_PREVIEWS writes them). One that cannot
+# be removed ends nothing here, and that block writes over it or says it could not.
+if ! rm -f "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.json" "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.env"; then
+	log "an earlier workspace's preview URLs could not be removed"
+fi
 # NOR WHICH WORKSPACE IT IS BUT THIS ONE'S, for the same reason and as early
-# (BILLET_GUEST_WORKSPACE_DESCRIPTOR writes them), and one that cannot be removed ends
-# nothing here: that block refuses to write over anything left at its names.
+# (BILLET_GUEST_WORKSPACE_DESCRIPTOR writes them); one that cannot be removed ends nothing
+# here, and that block then writes nothing, so no part of an earlier one passes for this.
+descriptor_unclean=0
 if ! rm -f "${BILLET_DESCRIPTOR_DIR:-/run/billet}/workspace.json" "${BILLET_DESCRIPTOR_DIR:-/run/billet}/workspace.env" \
 	"${BILLET_DESCRIPTOR_DIR:-/run/billet}/.workspace.json.tmp" "${BILLET_DESCRIPTOR_DIR:-/run/billet}/.workspace.env.tmp"; then
+	descriptor_unclean=1
 	log "an earlier workspace's description of itself could not be removed"
 fi
 workload_unread=0
@@ -2406,8 +2411,9 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	# is left out of both. Written from this guest's own metadata once its checkout is
 	# mounted, and only naming the directory it was mounted at, so a guest that says it is
 	# a workspace has its checkout where it says; what an earlier workspace left was removed
-	# before the first read of the metadata. Every value is held to the host's grammar, and
-	# one outside it, or anything left at either name, writes neither. A read that got no
+	# before the guest read what it runs. Every value is held to the host's grammar, and
+	# one outside it, anything left at either name, or a removal of what an earlier one left
+	# that failed, writes neither. A read that got no
 	# answer is asked again after a fresh token, in this shell, so the token it mints is the
 	# one every later read uses.
 	descriptor_dir=${BILLET_DESCRIPTOR_DIR:-/run/billet}
@@ -2434,14 +2440,16 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if descriptor_read golden; then descriptor_golden=$descriptor_value; fi
 	# THE HOST'S GRAMMAR FOR EACH: an id is 32 lower-case hex digits, a name a DNS label,
 	# a repository owner/name in GitHub's characters, and the checkout the directory
-	# mount_checkout mounted, /work/<owner>/<name> by workspace.CheckoutDir's rule; and
-	# nothing at any name this writes, which a rename would move a file into.
-	if [ "$descriptor_ok" -eq 1 ] &&
+	# mount_checkout mounted, /work/<owner>/<name> by workspace.CheckoutDir's rule, which is
+	# the repository's own, lower-cased; and nothing at any name this writes, which a rename
+	# would move a file into.
+	if [ "$descriptor_ok" -eq 1 ] && [ "$descriptor_unclean" -eq 0 ] &&
 		[[ "$descriptor_workspace" =~ ^[0-9a-f]{32}$ ]] &&
 		[[ "$descriptor_repository" =~ ^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$ ]] &&
 		[[ "$descriptor_checkout" =~ ^/work/[a-z0-9._-]{1,100}/[a-z0-9._-]{1,100}$ ]] &&
 		[[ "$descriptor_checkout/" != */./* && "$descriptor_checkout/" != */../* ]] &&
 		[ -n "$workspace_checkout" ] && [ "$checkout_root$descriptor_checkout" = "$workspace_checkout" ] &&
+		[ "/work/${descriptor_repository,,}" = "$descriptor_checkout" ] &&
 		{ [ -z "$descriptor_name" ] || [[ "$descriptor_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; } &&
 		{ [ -z "$descriptor_golden" ] || [[ "$descriptor_golden" =~ ^[0-9a-f]{32}$ ]]; } &&
 		[ ! -e "$descriptor_dir/workspace.json" ] && [ ! -L "$descriptor_dir/workspace.json" ] &&
@@ -2477,7 +2485,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 			log "which workspace this is was not written"
 		fi
 	else
-		log "which workspace this is was not written: the host named it in a form the guest does not take, or something is at its names"
+		log "which workspace this is was not written: the host named it in a form the guest does not take, or an earlier one could not be removed"
 	fi
 	# BILLET_GUEST_WORKSPACE_DESCRIPTOR_END
 	clone_checkout
@@ -2558,7 +2566,9 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		remint
 		sleep 5
 	done
-	rm -f "$previews_dir/previews.json" "$previews_dir/previews.env"
+	if ! rm -f "$previews_dir/previews.json" "$previews_dir/previews.env"; then
+		log "an earlier workspace's preview URLs could not be removed"
+	fi
 	if [ "$previews_read" -eq 0 ]; then
 		# ONE VALUE, judged whole and written from: jq's status is its last value's, so a
 		# second value could pass a first that failed. Anchored with \A and \z, since jq's

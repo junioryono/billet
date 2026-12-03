@@ -58,10 +58,12 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		// that exits 1.
 		unique, billet, gitFails bool
 		// describes is a host that names the workspace whole (#518), which the guest writes
-		// once its checkout is mounted; every other case names none of it.
-		describes bool
-		want      []string
-		exit      int
+		// once its checkout is mounted; every other case names none of it. staleDir is a
+		// directory an earlier workspace left at workspace.json and at previews.env, which no
+		// removal takes.
+		describes, staleDir bool
+		want                []string
+		exit                int
 	}{
 		{name: "a job's guest", want: []string{"fetch workload", "after"}},
 		{name: "another workload", workload: "job", want: []string{"fetch workload", "after"}},
@@ -169,6 +171,14 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
 				"fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden",
 				"fetch previews"}},
+		// AN EARLIER ONE THAT CANNOT BE REMOVED ends nothing, a job's guest's or a workspace's,
+		// and nothing of this workspace's is written beside it.
+		{name: "a job's guest beside what cannot be removed", staleDir: true, want: []string{"fetch workload", "after"}},
+		{name: "a workspace beside what cannot be removed", workload: "workspace", describes: true, staleDir: true,
+			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
+				"fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden",
+				"fetch previews"}},
 		{name: "a git that cannot be told", workload: "workspace", billet: true, gitFails: true, bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"git config --system --replace-all credential.https://github.com.helper",
@@ -222,7 +232,17 @@ GUEST_BILLET=$GUEST_BILLET_PATH
 asked="` + filepath.Join(dir, "asked") + `"
 fetch() {
 	echo "fetch $1" >>"$CALLS"
-	local value
+	local value name
+	# WHAT AN EARLIER WORKSPACE LEFT, AS THE GUEST FIRST ASKS WHAT IT RUNS: it must be gone
+	# by then, but for what no removal takes.
+	if [ "$1" = workload ] && [ ! -e "$FIRST_READ" ]; then
+		: >"$FIRST_READ"
+		for name in workspace.json workspace.env .workspace.json.tmp .workspace.env.tmp; do
+			if [ -e "$BILLET_DESCRIPTOR_DIR/$name" ] || [ -L "$BILLET_DESCRIPTOR_DIR/$name" ]; then
+				echo "$name" >>"$FIRST_READ"
+			fi
+		done
+	fi
 	case "$1" in
 	workload) value=$WORKLOAD ;;
 	checkout-bytes) value=$BYTES ;;
@@ -309,10 +329,20 @@ echo after >>"$CALLS"
 			// AND ANOTHER WORKSPACE'S DESCRIPTION OF ITSELF (#518), whole and half written.
 			for _, name := range []string{"previews.json", "previews.env", "workspace.json", "workspace.env",
 				".workspace.json.tmp", ".workspace.env.tmp"} {
+				if (name == "workspace.json" || name == "previews.env") && tc.staleDir {
+					if err := os.MkdirAll(filepath.Join(previewsDir, name, "held"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+
+					continue
+				}
+
 				if err := os.WriteFile(filepath.Join(previewsDir, name), []byte("theirs"), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}
+
+			firstRead := filepath.Join(dir, "first-read")
 
 			describe := map[string]string{"WS_ID": "", "WS_REPOSITORY": "", "WS_NAME": "", "WS_GOLDEN": ""}
 			if tc.describes {
@@ -348,6 +378,8 @@ echo after >>"$CALLS"
 				cmd.Env = append(cmd.Env, k+"="+v)
 			}
 
+			cmd.Env = append(cmd.Env, "FIRST_READ="+firstRead)
+
 			out, err := cmd.CombinedOutput()
 
 			exit := 0
@@ -369,14 +401,41 @@ echo after >>"$CALLS"
 			// GONE WHATEVER THE GUEST TURNED OUT TO RUN, a branch that failed and a guest that is
 			// no workspace's included: they are removed before the first read of the metadata.
 			for _, name := range []string{"previews.json", "previews.env", ".workspace.json.tmp", ".workspace.env.tmp"} {
+				if name == "previews.env" && tc.staleDir {
+					continue
+				}
+
 				if _, err := os.Stat(filepath.Join(previewsDir, name)); !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("the agent left another workspace's %s (%v)", name, err)
+				}
+			}
+
+			// REMOVED BEFORE THE GUEST ASKED WHAT IT RUNS, but for what no removal takes.
+			if seen, err := os.ReadFile(firstRead); err != nil {
+				t.Errorf("the guest never asked what it runs: %v", err)
+			} else if want := map[bool]string{false: "", true: "workspace.json"}[tc.staleDir]; strings.TrimSpace(string(seen)) != want {
+				t.Errorf("as the guest first asked what it runs, an earlier workspace's %q were still there, want %q",
+					strings.TrimSpace(string(seen)), want)
+			}
+
+			// WHAT NO REMOVAL TAKES IS LEFT AS IT WAS, and nothing of this workspace's written beside it.
+			if tc.staleDir {
+				if entries, err := os.ReadDir(filepath.Join(previewsDir, "workspace.json")); err != nil || len(entries) != 1 {
+					t.Errorf("the directory at workspace.json became %v (%v)", entries, err)
+				}
+
+				if _, err := os.Lstat(filepath.Join(previewsDir, "workspace.env")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("workspace.env was written beside what could not be removed (%v)", err)
 				}
 			}
 
 			// THIS WORKSPACE'S DESCRIPTION, AND ONLY WHERE ITS HOST NAMED IT WHOLE; never the one
 			// another workspace left.
 			for _, name := range []string{"workspace.json", "workspace.env"} {
+				if tc.staleDir {
+					continue
+				}
+
 				got, err := os.ReadFile(filepath.Join(previewsDir, name))
 
 				switch {
