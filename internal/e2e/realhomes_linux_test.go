@@ -661,6 +661,23 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		}
 	}
 
+	// WHAT A WROTE TO THE HOME AND NEVER SYNCED IS THERE ONCE ITS VMM IS STOPPED (#1316): one
+	// file written and closed, and one still held open by a writer, as the coding agent holds
+	// its transcript, each with nothing synced. Its size and hash, read in A's guest now, are
+	// what A2 must read after A's destroy.
+	const flushDir = "/var/lib/billet/home/claude/flush-probe"
+
+	written, status := shells["home-a"].run(t, "set -o pipefail; sudo -u runner sh -c 'mkdir -p "+flushDir+
+		" && head -c 400000 /dev/urandom >"+flushDir+"/closed && "+
+		"( exec 3>>"+flushDir+"/open; head -c 300000 /dev/urandom >&3; exec sleep 3600 ) >/dev/null 2>&1 &' && "+
+		"sleep 2 && cd "+flushDir+" && for f in closed open; do printf '%s %s ' \"$(stat -c %s $f)\" "+
+		"\"$(sha256sum <$f | cut -c1-64)\"; done")
+	if status != "0" || len(strings.Fields(written)) != 4 {
+		t.Fatalf("A could not write its flush probe (%s): %q", status, written)
+	}
+
+	t.Logf("MEASURED: A wrote, unsynced (size sha, closed then open): %s", written)
+
 	// DESTROYING A REVOKES A'S COMPUTE'S KEY AND NOTHING ELSE: A2's mount still writes. THE
 	// CONTROL PLANE REVOKES IT (#1157, #1214), once the destroy proved its VMM gone, and
 	// records it revoked.
@@ -673,6 +690,36 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 	waitUntilWithin(t, 3*time.Minute, "workspace home-a to be destroyed", func() bool {
 		return workspaceIn(t, s, a.ID).State == workspace.StateDestroyed
 	})
+
+	destroyed := time.Now()
+
+	// A2 READS EXACTLY WHAT A WROTE, as a resume in a new workspace would, at once: the size
+	// and hash of both files. What it read until then is measured, every few seconds, for at
+	// most six minutes (past the MDS's eviction of A's session, which may recover a size).
+	readBack := func() string {
+		out, _ := shells["home-a2"].run(t, "cd "+flushDir+" && for f in closed open; do printf '%s %s ' "+
+			"\"$(stat -c %s $f)\" \"$(sha256sum <$f | cut -c1-64)\"; done")
+
+		return strings.TrimSpace(out)
+	}
+
+	first := readBack()
+	t.Logf("MEASURED: A2 read at once after A's destroy: %s", first)
+
+	if first != strings.TrimSpace(written) {
+		for time.Since(destroyed) < 6*time.Minute {
+			time.Sleep(10 * time.Second)
+
+			if got := readBack(); got == strings.TrimSpace(written) {
+				t.Logf("MEASURED: A2 read A's writes whole %s after A's destroy", time.Since(destroyed).Round(time.Second))
+
+				break
+			}
+		}
+
+		t.Errorf("A's unsynced writes were not in the home when its VMM was stopped: A wrote %q, A2 read %q at once",
+			written, first)
+	}
 
 	waitUntilWithin(t, time.Minute, "A's compute's key, client."+entities[a.ID]+", to be revoked", func() bool {
 		return !keyThere(t, homes, entities[a.ID]) && keysRevoked(t, s, aCompute)
