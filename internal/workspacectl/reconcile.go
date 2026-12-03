@@ -10,6 +10,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/schedule"
 	"github.com/junioryono/billet/internal/workspace"
 )
 
@@ -839,6 +840,18 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
+	// A CREATE ASKED A TASK STARTS ONLY WHERE ITS AGENT IS TOLD IT (#1321): read on every
+	// send of its launch, so a send again carries what the first did, and a ledger that
+	// cannot say holds the start rather than starting an agent asked nothing.
+	task, err := c.taskOf(ctx, ws, kind)
+	if err != nil {
+		return err
+	}
+
+	if task.Prompt != "" && target.Wire < nodeapi.VersionAgentPrompt {
+		return nil
+	}
+
 	deliveries, ready := c.startToken(ctx, ws, cmp, target)
 	if !ready {
 		return nil
@@ -930,6 +943,13 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	minWire := 0
 	if ws.ConversationResumed && ws.State == workspace.StateCreating {
 		minWire = ResumeWire
+	}
+
+	// ITS TASK BESIDE THE CONVERSATION ITS LAUNCH BEGINS (#1321), and only to a process at the
+	// wire that carries it, read again at its dispatch.
+	if task.Prompt != "" && body.AgentConversation != "" && !body.AgentResume {
+		body.AgentPrompt, body.AgentPermissionMode = task.Prompt, task.Mode
+		minWire = max(minWire, nodeapi.VersionAgentPrompt)
 	}
 
 	res, started, err := c.StartAt(ctx, cmp, kind, body, minWire)
@@ -1388,4 +1408,36 @@ func (c *Controller) previewURLs(id string, ports []uint16) []nodeapi.PreviewURL
 	}
 
 	return out
+}
+
+// agentTask is what a create's launch asks its agent (#1321): its prompt, and its permission
+// mode as the wire names it, empty for the agent's default.
+type agentTask struct {
+	Prompt, Mode string
+}
+
+// taskOf is the task a launch of ws carries: a creating workspace's launch alone, never a
+// fork's or a resume's, and never one that resumes a conversation, which was asked before.
+func (c *Controller) taskOf(ctx context.Context, ws workspace.Workspace, kind nodeapi.CommandKind) (agentTask,
+	error,
+) {
+	if kind != nodeapi.CommandWorkspaceLaunch || ws.State != workspace.StateCreating || ws.ConversationResumed {
+		return agentTask{}, nil
+	}
+
+	prompt, mode, found, err := c.alloc.WorkspaceTask(ctx, ws.ID)
+	if err != nil {
+		return agentTask{}, fmt.Errorf("workspacectl: read workspace %s's task: %w", ws.ID, err)
+	}
+
+	if !found {
+		return agentTask{}, nil
+	}
+
+	task := agentTask{Prompt: prompt}
+	if mode != schedule.PermissionDefault {
+		task.Mode = string(mode)
+	}
+
+	return task, nil
 }

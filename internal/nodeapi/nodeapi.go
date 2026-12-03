@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 78
+	Version = 79
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1041,6 +1041,18 @@ const (
 	// agent that is not running. A node below it refuses the kind as unknown, which the
 	// plane reads the same way. MinVersion does not move.
 	VersionAgentState = 78
+
+	// VersionAgentPrompt is the version from which a workspace's launch may carry what its
+	// agent is asked to do when its conversation begins (WorkspaceCommand.AgentPrompt and
+	// AgentPermissionMode, #1321): a scheduled workspace's run, whose node writes them into
+	// its guest's metadata for the agent's start.
+	//
+	// REFUSED, NEVER DROPPED: an older node decodes a command leniently, so it would drop the
+	// prompt and start an agent waiting for a person nobody scheduled. The plane sends a
+	// launch carrying one only to a process at this version, a create carrying one is
+	// placed only there, and a node holds a launch carrying one it did not negotiate.
+	// MinVersion does not move.
+	VersionAgentPrompt = 79
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

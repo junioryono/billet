@@ -65,6 +65,12 @@ type WorkspaceSpec struct {
 	// empty to let the agent choose; AgentResume resumes it rather than begins it (#1037).
 	AgentConversation string
 	AgentResume       bool
+	// AgentPrompt is what a scheduled workspace's agent is asked when its conversation
+	// begins, and AgentPermissionMode how it asks for a tool's permission, empty for its
+	// default (#1321): a create's launch alone carries them. The prompt is the owner's
+	// words, never logged.
+	AgentPrompt         string
+	AgentPermissionMode string
 	// Clone asks the guest to clone the workspace's repository into its checkout once it
 	// is mounted (#1150): a create's alone, nil for a fork, a resume or a launch asked of a
 	// workspace started before its clone was asked for. No credential: the guest's git

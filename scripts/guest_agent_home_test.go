@@ -116,12 +116,19 @@ func TestTheWorkspaceAgentStartsTheCodingAgentOnlyWhereItCan(t *testing.T) {
 	start := "systemctl restart --no-block billet-guest-coding-agent.service"
 	fetches := []string{"check home", "fetch workspace-name", "fetch agent-conversation", start}
 
+	resumed := []string{"check home", "fetch workspace-name", "fetch agent-conversation", "fetch agent-resume", start}
+
+	// A BEGUN CONVERSATION ASKS WHETHER A SCHEDULED RUN GAVE IT A TASK (#1321); a resumed one
+	// was asked when it began.
 	withConversation := []string{"check home", "fetch workspace-name", "fetch agent-conversation", "fetch agent-resume",
-		start}
+		"fetch agent-prompt", start}
+	withTask := []string{"check home", "fetch workspace-name", "fetch agent-conversation", "fetch agent-resume",
+		"fetch agent-prompt", "fetch agent-permission-mode", start}
 
 	for _, tc := range []struct {
 		name                      string
 		home, name_, conv, resume string
+		prompt, mode              string
 		noAgent, noBillet, fails  bool
 		// stuck leaves a request no rm removes, a directory holding a file.
 		stuck   bool
@@ -133,8 +140,12 @@ func TestTheWorkspaceAgentStartsTheCodingAgentOnlyWhereItCan(t *testing.T) {
 		{name: "a new conversation under billet's id", home: "1", name_: "feature-x", conv: conversation,
 			calls:   withConversation,
 			request: `{"checkout":"/work/acme/web","name":"feature-x","conversation":"` + conversation + `","home":true}`},
+		{name: "a scheduled run's task", home: "1", name_: "feature-x", conv: conversation,
+			prompt: "Fix it \"now\"\n\t-- please", mode: "acceptEdits", calls: withTask,
+			request: `{"checkout":"/work/acme/web","name":"feature-x","conversation":"` + conversation +
+				`","home":true,"prompt":"Fix it \"now\"\n\t-- please","permission_mode":"acceptEdits"}`},
 		{name: "a resumed conversation", home: "1", name_: "feature-x", conv: conversation, resume: "1",
-			calls: withConversation,
+			calls: resumed,
 			request: `{"checkout":"/work/acme/web","name":"feature-x","conversation":"` + conversation +
 				`","resume":true,"home":true}`},
 		{name: "no home configured", name_: "feature-x", calls: fetches,
@@ -188,6 +199,8 @@ fetch() {
 	workspace-name) [ -n "$NAME" ] || return 3; printf '%s' "$NAME" ;;
 	agent-conversation) [ -n "$CONV" ] || return 3; printf '%s' "$CONV" ;;
 	agent-resume) [ -n "$RESUME" ] || return 3; printf '%s' "$RESUME" ;;
+	agent-prompt) [ -n "$PROMPT" ] || return 3; printf '%s' "$PROMPT" ;;
+	agent-permission-mode) [ -n "$MODE" ] || return 3; printf '%s' "$MODE" ;;
 	*) return 3 ;;
 	esac
 }
@@ -203,7 +216,8 @@ echo after >>"$CALLS"
 `
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
-			cmd.Env = append(os.Environ(), "CALLS="+calls, "NAME="+tc.name_, "CONV="+tc.conv, "RESUME="+tc.resume, "HOME_STATE="+tc.home,
+			cmd.Env = append(os.Environ(), "CALLS="+calls, "NAME="+tc.name_, "CONV="+tc.conv, "RESUME="+tc.resume, "PROMPT="+tc.prompt, "MODE="+tc.mode,
+				"HOME_STATE="+tc.home,
 				"GUEST_BILLET="+billet, "BILLET_AGENT_CLAUDE="+claude, "BILLET_AGENT_REQUEST="+request,
 				"FAILS="+map[bool]string{false: "0", true: "1"}[tc.fails])
 

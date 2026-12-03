@@ -2200,6 +2200,12 @@ func execute(
 			// record names, and the field is only a hint.
 			res.Error = fmt.Sprintf("command %q carries a home or an agent's start, which needs protocol %d, and "+
 				"this registration negotiated %d", cmd.Kind, nodeapi.VersionHomes, negotiated)
+		case (cmd.Workspace.AgentPrompt != "" || cmd.Workspace.AgentPermissionMode != "") &&
+			negotiated < nodeapi.VersionAgentPrompt:
+			// AN AGENT'S PROMPT ONLY ON THE WIRE THAT CARRIES IT (#1321): a plane below it never
+			// sends one, so one that does is not to be trusted with what it meant.
+			res.Error = fmt.Sprintf("command %q carries an agent's prompt, which needs protocol %d, and this "+
+				"registration negotiated %d", cmd.Kind, nodeapi.VersionAgentPrompt, negotiated)
 		case cephHomeOf(cmd.Workspace) && negotiated < nodeapi.VersionPlaneHomes:
 			// A CEPHFS HOME ONLY ON THE WIRE AT WHICH THE CONTROL PLANE PROVISIONS IT (#1157): a
 			// plane below it sends the owner alone, for a node that provisions its own, which

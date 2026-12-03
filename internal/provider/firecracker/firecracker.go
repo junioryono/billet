@@ -1706,6 +1706,17 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 			}
 		}
 
+		// WHAT A SCHEDULED RUN'S AGENT IS ASKED (#1321), only where it begins its
+		// conversation. Optional keys: an image older than this reads neither and starts its
+		// agent asked nothing, which its node's wire refuses before it is placed there.
+		if spec.Workspace.AgentPrompt != "" && spec.Workspace.AgentConversation != "" && !spec.Workspace.AgentResume {
+			billet["agent-prompt"] = spec.Workspace.AgentPrompt
+
+			if spec.Workspace.AgentPermissionMode != "" {
+				billet["agent-permission-mode"] = spec.Workspace.AgentPermissionMode
+			}
+		}
+
 		// A HOME COMES, BY ITS KIND ALONE (#513): its key reaches the guest only by its
 		// receiver, once the fork is proved unique, and this tells the guest's agent to
 		// start the coding agent only once that home is mounted. An optional key: an image

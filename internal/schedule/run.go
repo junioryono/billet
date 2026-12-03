@@ -1,6 +1,7 @@
 package schedule
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -196,8 +197,13 @@ func CheckEnd(limit time.Duration, policy EndPolicy, keepHours int) error {
 }
 
 // MaxPrompt bounds a schedule's prompt: it rides its run's launch into the guest's metadata
-// beside every other key.
-const MaxPrompt = 8 << 10
+// beside every other key. MaxPromptEncoded bounds it as that metadata's JSON writes it,
+// where "<", ">" and "&" take six bytes each, so a prompt of them still fits Firecracker's
+// 51200-byte store beside the rest.
+const (
+	MaxPrompt        = 8 << 10
+	MaxPromptEncoded = 16 << 10
+)
 
 // CheckPrompt says prompt is one a schedule keeps: not blank, UTF-8, at most MaxPrompt
 // bytes, and printable but for newlines and tabs. Its words are never quoted.
@@ -215,6 +221,11 @@ func CheckPrompt(prompt string) error {
 		if r != '\n' && r != '\t' && !unicode.IsPrint(r) && !unicode.Is(unicode.Zs, r) {
 			return fmt.Errorf("schedule: a prompt holds printable text, spaces, newlines and tabs, not %U", r)
 		}
+	}
+
+	if encoded, err := json.Marshal(prompt); err != nil || len(encoded) > MaxPromptEncoded {
+		return fmt.Errorf("schedule: a prompt is at most %d bytes as JSON writes it; this one has too many "+
+			"characters JSON escapes", MaxPromptEncoded)
 	}
 
 	return nil

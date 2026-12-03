@@ -72,6 +72,7 @@ func TestAPromptIsPrintableTextWithinItsBound(t *testing.T) {
 		"lines, tabs, quotes":      {"Do this:\n\t1. \"quoted\" and 'single' $(not run)\n\t2. ünïcødé ✓", true},
 		"a no-break space":         {"a b", true},
 		"at its bound":             {strings.Repeat("a", MaxPrompt), true},
+		"brackets JSON escapes":    {strings.Repeat("<", MaxPrompt), false},
 		"blank":                    {" \n\t", false},
 		"past its bound":           {strings.Repeat("a", MaxPrompt+1), false},
 		"a carriage return":        {"a\r\nb", false},
