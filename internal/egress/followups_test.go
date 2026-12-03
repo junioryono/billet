@@ -57,7 +57,6 @@ func TestARemovalTakesOnlyWhatDispatchesToItsGuest(t *testing.T) {
 
 	for _, gone := range []string{
 		`delete element bridge billet_egress guests { "` + guestTap + `" }`,
-		`delete element bridge billet_egress ports { "` + guestTap + `" }`,
 		`delete element inet billet_egress_routed bridge_ports { "` + guestTap + `" }`,
 	} {
 		if strings.Contains(script, gone) {
@@ -392,9 +391,18 @@ func TestAStateDirectoryTooLongForTheRecordIsRefused(t *testing.T) {
 	}
 
 	e := exclusion{path: filepath.Join(t.TempDir(), "egress.lock")}
-	if err := e.take(long, func(Holder) error { return nil }); err == nil {
-		e.release()
-		t.Fatal("a node took the exclusion with a state directory its record cannot name")
+	if err := e.take(long, func(Holder) error { return nil }); err == nil || !strings.Contains(err.Error(),
+		"too long to name") {
+		if err == nil {
+			e.release()
+		}
+
+		t.Fatalf("a take with a state directory its record cannot name = %v, want it too long to name", err)
+	}
+
+	// AND ONE COMPONENT SHORTER, IT NAMES IT.
+	if err := CheckHolderRecord(strings.TrimSuffix(long, "/d")); err != nil {
+		t.Fatalf("the longest state directory the identity's record can name was refused: %v", err)
 	}
 }
 
@@ -586,6 +594,10 @@ func TestAPortAnotherGuestStillForwardsStaysRefused(t *testing.T) {
 	script := scriptWith(t, f, "delete chain bridge billet_egress job_"+guestKey)
 	if strings.Contains(script, "bridge_ports") {
 		t.Fatalf("a removal took the IP-layer refusal of a port another guest still forwards:\n%s", script)
+	}
+
+	if strings.Contains(script, `delete element bridge billet_egress ports { "`+guestTap+`" }`) {
+		t.Fatalf("a removal took the port another guest still forwards:\n%s", script)
 	}
 }
 
@@ -1083,6 +1095,12 @@ func TestFoundRulesOnTwoNamesKeepTheOtherWhileItsDeviceIsThere(t *testing.T) {
 				t.Fatalf("the running guest's file went: %v", err)
 			}
 
+			// THE NAME THE FILE RECORDS IS THE GUEST'S OWN, judged as found rules are, never held
+			// beside the stale one.
+			if err := h.NameFree(t.Context(), guestTap, BridgePort); err != nil {
+				t.Fatalf("the name the guest's file records was held beside its stale one: %v", err)
+			}
+
 			gone.Store(true)
 
 			if err := h.Attach(t.Context(), other, Observe()); err != nil {
@@ -1256,5 +1274,9 @@ func TestATakeKnowsItsLastHolderByItsDirectorysIdentity(t *testing.T) {
 
 	if h.Owns() {
 		t.Fatal("a node took the tables as its own on a record naming its path with another directory's identity")
+	}
+
+	if err := h.Ready(); err == nil || !strings.Contains(err.Error(), "is not the directory its holder named there") {
+		t.Fatalf("the refused take = %v, want could-not-tell: the directory is not the one its holder named", err)
 	}
 }

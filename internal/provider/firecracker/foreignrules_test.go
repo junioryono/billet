@@ -329,6 +329,34 @@ func TestARenameWhoseAnswerWasLostIsSettledByTheAliases(t *testing.T) {
 		}
 	})
 
+	t.Run("the kernel renamed it, and another launch holds the pending name since", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.refuse = func(bin string, args []string) error {
+			if bin == ipBinary && len(args) == 6 && args[4] == "name" {
+				h.mu.Lock()
+				h.devices[args[5]], h.aliases[args[5]] = h.devices[args[3]], h.aliases[args[3]]
+				h.devices[args[3]], h.aliases[args[3]] = 900007, "billet:another-deployment/billet-other"
+				h.mu.Unlock()
+
+				return errors.New("signal: killed")
+			}
+
+			return nil
+		}
+
+		h.launch(t)
+
+		if h.aliasOf("bt-0") != h.p.tapAliasOf(theInstance) {
+			t.Fatal("the launch did not go on with the tap the kernel renamed")
+		}
+
+		if !h.hasDevice(config.TapPendingPrefix + "0") {
+			t.Fatal("the pending name another launch holds was deleted")
+		}
+	})
+
 	t.Run("another launch holds the pending name", func(t *testing.T) {
 		t.Parallel()
 
@@ -560,7 +588,8 @@ func TestARenameRefusedOntoAStaleTapOfThisJailIsNotMade(t *testing.T) {
 		return nil
 	}
 
-	if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || errors.Is(err, errTapTaken) {
+	if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || errors.Is(err, errTapTaken) ||
+		!strings.Contains(err.Error(), "is a stale device of this jail's") {
 		t.Fatalf("a launch whose rename onto a stale tap of its jail was refused = %v, want a failure that is "+
 			"not a name taken: the rename never happened, and the name is this jail's", err)
 	}
