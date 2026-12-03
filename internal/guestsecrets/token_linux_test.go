@@ -239,10 +239,17 @@ func TestTheStoresRootIsMadeUnderALockOutsideIt(t *testing.T) {
 		}
 		defer f.Close()
 
-		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); errors.Is(err, unix.EWOULDBLOCK) {
+		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+
+		switch {
+		case errors.Is(err, unix.EWOULDBLOCK):
 			held++
-		} else if err == nil {
-			_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		case err == nil:
+			if err := unix.Flock(int(f.Fd()), unix.LOCK_UN); err != nil {
+				t.Errorf("let go of the lock it took: %v", err)
+			}
+		default:
+			t.Errorf("try the lock outside the root: %v", err)
 		}
 	}
 	t.Cleanup(func() { rootMaking = nil })

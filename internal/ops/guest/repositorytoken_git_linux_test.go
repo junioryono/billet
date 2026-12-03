@@ -44,7 +44,10 @@ func TestMain(m *testing.M) {
 	if os.Getenv(helperEnv) == "1" {
 		env := cli.Env{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr, Getenv: os.Getenv}
 		if err := Run(context.Background(), env, os.Args[1:]); err != nil {
-			_, _ = io.WriteString(os.Stderr, err.Error()+"\n")
+			if _, werr := os.Stderr.WriteString(err.Error() + "\n"); werr != nil {
+				os.Exit(2)
+			}
+
 			os.Exit(1)
 		}
 
@@ -116,7 +119,8 @@ func newGitHub(t *testing.T) *gitHub {
 	cgiBackend := &cgi.Handler{Path: backend, Env: []string{"GIT_PROJECT_ROOT=" + g.root, "GIT_HTTP_EXPORT_ALL=1"}}
 
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		want := "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+g.want.Load().(string)))
+		token, _ := g.want.Load().(string) //nolint:errcheck // a test's token, always a string; empty takes none
+		want := "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
 		if r.Header.Get("Authorization") != want {
 			w.Header().Set("WWW-Authenticate", `Basic realm="GitHub"`)
 			http.Error(w, "authentication required", http.StatusUnauthorized)
@@ -178,7 +182,9 @@ func githubCertificate(t *testing.T) (tls.Certificate, []byte) {
 func connectProxy(t *testing.T, upstream string, connects *atomic.Int64) string {
 	t.Helper()
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ctx := context.WithoutCancel(t.Context())
+
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +192,10 @@ func connectProxy(t *testing.T, upstream string, connects *atomic.Int64) string 
 	var wg sync.WaitGroup
 
 	t.Cleanup(func() {
-		_ = ln.Close()
+		if err := ln.Close(); err != nil {
+			t.Errorf("close the proxy: %v", err)
+		}
+
 		wg.Wait()
 	})
 
@@ -197,17 +206,20 @@ func connectProxy(t *testing.T, upstream string, connects *atomic.Int64) string 
 				return
 			}
 
-			wg.Go(func() { tunnel(conn, upstream, connects) })
+			wg.Go(func() { tunnel(ctx, conn, upstream, connects) })
 		}
 	})
 
 	return "http://" + ln.Addr().String()
 }
 
-func tunnel(conn net.Conn, upstream string, connects *atomic.Int64) {
+// tunnel serves one CONNECT. Its errors end the tunnel, and git, the far end, says so.
+func tunnel(ctx context.Context, conn net.Conn, upstream string, connects *atomic.Int64) {
 	defer conn.Close()
 
-	_ = conn.SetDeadline(time.Now().Add(time.Minute))
+	if err := conn.SetDeadline(time.Now().Add(time.Minute)); err != nil {
+		return
+	}
 
 	br := bufio.NewReader(conn)
 
@@ -217,18 +229,22 @@ func tunnel(conn net.Conn, upstream string, connects *atomic.Int64) {
 	}
 
 	if req.Method != http.MethodConnect || req.Host != "github.com:443" {
-		_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+		if _, err := io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"); err != nil {
+			return
+		}
 
 		return
 	}
 
-	up, err := net.Dial("tcp", upstream)
+	up, err := (&net.Dialer{}).DialContext(ctx, "tcp", upstream)
 	if err != nil {
 		return
 	}
 	defer up.Close()
 
-	_ = up.SetDeadline(time.Now().Add(time.Minute))
+	if err := up.SetDeadline(time.Now().Add(time.Minute)); err != nil {
+		return
+	}
 
 	connects.Add(1)
 
@@ -239,16 +255,19 @@ func tunnel(conn net.Conn, upstream string, connects *atomic.Int64) {
 	// BOTH COPIES JOINED: the first to end closes both ends, which ends the other.
 	var copies sync.WaitGroup
 
-	copies.Go(func() {
-		_, _ = io.Copy(up, br)
-		_ = conn.Close()
-		_ = up.Close()
-	})
-	copies.Go(func() {
-		_, _ = io.Copy(conn, up)
-		_ = conn.Close()
-		_ = up.Close()
-	})
+	// AN END OF EITHER COPY, an error or not, ends the tunnel: both ends are closed. What
+	// each copy ended on is git's to say, the far end of the tunnel.
+	var ended [2]error
+
+	pipe := func(i int, dst io.Writer, src io.Reader) {
+		_, ended[i] = io.Copy(dst, src)
+
+		conn.Close()
+		up.Close()
+	}
+
+	copies.Go(func() { pipe(0, up, br) })
+	copies.Go(func() { pipe(1, conn, up) })
 	copies.Wait()
 }
 
