@@ -24,15 +24,16 @@ func aSet() nodeapi.WorkspaceDelivery {
 }
 
 // secretsHost is a launching host that also hands a running workspace's guest its
-// secrets, answering outcome, and whose launch answers launched.
+// secrets, answering outcome, and whose launch answers launched, and tokenUnsupported.
 type secretsHost struct {
 	*launchingHost
 
-	delivered []guestsecrets.Set
-	names     []string
-	outcome   provider.SecretsOutcome
-	launched  provider.SecretsOutcome
-	err       error
+	delivered        []guestsecrets.Set
+	names            []string
+	outcome          provider.SecretsOutcome
+	launched         provider.SecretsOutcome
+	tokenUnsupported bool
+	err              error
 }
 
 func (h *secretsHost) DeliverWorkspaceSecrets(_ context.Context, instance, ws string, set guestsecrets.Set) (
@@ -52,7 +53,7 @@ func (h *secretsHost) LaunchWorkspace(ctx context.Context, spec provider.Spec, s
 ) (*provider.Instance, error) {
 	inst, err := h.launchingHost.LaunchWorkspace(ctx, spec, snapshot, want)
 	if inst != nil {
-		inst.Secrets = h.launched
+		inst.Secrets, inst.TokenUnsupported = h.launched, h.tokenUnsupported
 	}
 
 	return inst, err
@@ -102,6 +103,28 @@ func TestASetReachesTheBackendWithTheStart(t *testing.T) {
 
 	if !res.Workspace.SecretsNotReceived {
 		t.Errorf("a start whose guest runs no receiver answered %+v, without saying so", res.Workspace)
+	}
+}
+
+// A START WHOSE GUEST HOLDS NO TOKEN SAYS SO, AND IS ANSWERED DONE (#1191): its backend
+// went on without one (a fork an earlier billet marked), so the plane is told, never asked
+// to start it again, and a start whose guest holds its token says nothing.
+func TestAStartWhoseGuestHoldsNoTokenSaysSo(t *testing.T) {
+	t.Parallel()
+
+	for _, unsupported := range []bool{true, false} {
+		r, host := secretsRunner(t)
+		host.tokenUnsupported = unsupported
+
+		cmd := aLaunch()
+		cmd.Repository = "acme/web"
+		cmd.Deliveries = []nodeapi.WorkspaceDelivery{aDelivered(), aSet()}
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+		if !res.OK || res.Workspace == nil || res.Workspace.TokenUnsupported != unsupported {
+			t.Errorf("a start whose backend said token-unsupported %t answered %+v (%s)", unsupported, res.Workspace,
+				res.Error)
+		}
 	}
 }
 

@@ -177,7 +177,7 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 		res.Workspace.SecretsNotReceived = true
 	}
 
-	if w.tokenUnheld && kind == nodeapi.CommandWorkspaceDeliver && body.Deliveries.Has(nodeapi.DeliveryRepositoryToken) {
+	if w.tokenUnheld && body.Deliveries.Has(nodeapi.DeliveryRepositoryToken) {
 		res.Workspace.TokenUnsupported = true
 	}
 

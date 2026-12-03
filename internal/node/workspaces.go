@@ -695,6 +695,7 @@ func (r *Runner) workspaceLaunch(
 
 	if launched != nil {
 		secretsResult(launched.Secrets, out)
+		out.TokenUnsupported = launched.TokenUnsupported
 	}
 
 	if kind != nodeapi.CommandWorkspaceFork {

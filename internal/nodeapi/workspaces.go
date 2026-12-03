@@ -1143,7 +1143,7 @@ type WorkspaceResult struct {
 	// TokenUnsupported, from VersionTokenReceiver, is a deliver or a resume whose guest's
 	// golden predates the token's receiver (#1191): its token was never handed over, and
 	// never will be, while what else the command carried was; the workspace goes on
-	// without a token until its golden is built again.
+	// without a token, as only one created again from a golden built again holds one.
 	TokenUnsupported bool `json:"token_unsupported,omitempty"`
 	// CheckoutUnsaved, from VersionWorkspaceCheckout, is a CommandWorkspaceDestroySaved
 	// whose guest reported its checkout holds work that is nowhere else: nothing was

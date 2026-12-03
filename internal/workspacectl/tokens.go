@@ -495,6 +495,13 @@ func (c *Controller) proveWithoutToken(ctx context.Context, ws workspace.Workspa
 ) error {
 	now := c.now()
 
+	// A TOKEN A NODE BELOW THE RECEIVER'S WIRE MAY HOLD IS REVOKED: one this process handed
+	// a VMM there could only sit in its guest's metadata, which every process in it reads,
+	// and none is renewed there anyway.
+	if target.Wire < nodeapi.VersionTokenReceiver && len(st.live) > 0 {
+		c.revokeAll(st, now)
+	}
+
 	// A REFUSAL KNOWN: its removal is carried on, at its own pace, and asked at most once a
 	// pass, whatever the proof below says.
 	withdrew := false
@@ -530,8 +537,16 @@ func (c *Controller) proveWithoutToken(ctx context.Context, ws workspace.Workspa
 		// THE SECRETS RIDE THE PROOF (#1008), as they ride a token's: GitHub proved the owner
 		// just now, so the set its guest holds is replaced by the current one, alone, a change
 		// to a secret reaching it on the token's cadence, and a guest once cleared for a
-		// refusal given its set again.
-		return c.deliverSecretsAlone(ctx, ws, cmp, target, st)
+		// refusal given its set again. A deliver not answered is proved and sent again on
+		// the backoff, never only at the next proof.
+		if err := c.deliverSecretsAlone(ctx, ws, cmp, target, st); err != nil {
+			st.failures++
+			st.provedAt, st.retryAt = time.Time{}, done.Add(st.wait(done))
+
+			return err
+		}
+
+		return nil
 	case why != "":
 		c.log.Warn("GitHub refused the owner of a workspace that is given no repository token; its secrets are "+
 			"removed", "workspace", ws.ID, "compute", cmp.ID, "repository", ws.Repository,
@@ -610,7 +625,8 @@ func (c *Controller) proved(ctx context.Context, ws workspace.Workspace, st *com
 }
 
 // unrefused is what a proved owner's workspace is shown: nothing, or that its guest's
-// golden predates the token's receiver, which its owner may cure by building it again.
+// golden predates the token's receiver, which only a workspace created again from a
+// golden built again cures.
 func unrefused(st *computeTokens) workspace.TokenRefusal {
 	if st.tokenUnsupported {
 		return workspace.TokenGoldenPredates
@@ -636,14 +652,17 @@ func (c *Controller) tokenUnheld(ctx context.Context, ws workspace.Workspace, cm
 		if minted := st.live[n-1].tok.ExpiresAt().Add(-time.Hour); minted.Before(now) {
 			provedAt = minted
 		}
-
-		c.queueRevocation(st.live[n-1].tok, now)
-		st.dropNewest()
 	}
+
+	// EVERY TOKEN IT WAS GIVEN IS REVOKED, delivered or not: a guest that holds no token in
+	// its receiver could only have been given one in its metadata, by a node before #1191,
+	// which every process in it reads.
+	c.revokeAll(st, now)
 
 	if !st.tokenUnsupported {
 		c.log.Warn("a workspace's guest holds no repository token, its golden predating the token's receiver; it "+
-			"runs without one until its golden is built again", "workspace", ws.ID, "compute", cmp.ID,
+			"runs without one; a workspace created from a golden built again holds one", "workspace", ws.ID,
+			"compute", cmp.ID,
 			"golden", ws.GoldenID)
 	}
 
@@ -902,11 +921,8 @@ func (c *Controller) startToken(ctx context.Context, ws workspace.Workspace, cmp
 	st := c.tokensOf(cmp.ID)
 
 	// A VMM ITS NODE SAID HOLDS NO TOKEN (#1191), asked to start again (a resume whose answer
-	// was lost), is minted none: it goes ahead without one, as before.
-	if st.tokenUnsupported {
-		return nil, true
-	}
-
+	// was lost), is still minted one: the mint is what proves its owner, which the start's
+	// set rides, and its node answers token_unsupported again, which revokes it.
 	now := c.now()
 	st.prune(now)
 
@@ -1145,13 +1161,9 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		st.seeded = true
 
 		// ONLY A REFUSAL OF THE OWNER OWES A REMOVAL; a golden older than the token's
-		// receiver refuses no one, and is what this compute is (#1191).
+		// receiver refuses no one, and its node says again whether this compute is one (#1191).
 		if ws.TokenRefusal.Refuses() && !st.known {
 			st.withdrawOwed, st.owedFromLedger = true, true
-		}
-
-		if ws.TokenRefusal == workspace.TokenGoldenPredates {
-			st.tokenUnsupported = true
 		}
 	}
 

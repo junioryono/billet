@@ -40,12 +40,18 @@ func TestAForkRefusalIsSaidOnlyOnTheWireThatCarriesIt(t *testing.T) {
 }
 
 // unheldCompute answers every workspace command done, its guest holding no token.
-type unheldCompute struct{ workspaceCompute }
+type unheldCompute struct {
+	workspaceCompute
+
+	// failed is an error the answer carries beside it.
+	failed string
+}
 
 func (u *unheldCompute) WorkspaceCommand(context.Context, nodeapi.CommandKind, nodeapi.WorkspaceCommand,
 	bool,
 ) nodeapi.CommandResult {
-	return nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{TokenUnsupported: true}}
+	return nodeapi.CommandResult{OK: u.failed == "", Error: u.failed,
+		Workspace: &nodeapi.WorkspaceResult{TokenUnsupported: true}}
 }
 
 // A GUEST THAT HOLDS NO TOKEN IS SAID SO ONLY ON THE WIRE THAT CARRIES IT (#1191): a plane
@@ -58,9 +64,17 @@ func TestAnUnheldTokenIsSaidOnlyOnTheWireThatCarriesIt(t *testing.T) {
 		Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
 
 	below := execute(t.Context(), &unheldCompute{}, cmd, false, nodeapi.VersionTokenReceiver-1)
-	if below.OK || !strings.Contains(below.Error, "build the golden again") || below.Workspace == nil ||
+	if below.OK || !strings.Contains(below.Error, "golden built again") || below.Workspace == nil ||
 		below.Workspace.TokenUnsupported {
 		t.Errorf("below the receiver's wire answered %+v (%s), want the error alone", below.Workspace, below.Error)
+	}
+
+	// AN ERROR THE ANSWER ALREADY CARRIES IS KEPT, the token's beside it.
+	failed := execute(t.Context(), &unheldCompute{failed: "the set could not be handed over"}, cmd, false,
+		nodeapi.VersionTokenReceiver-1)
+	if failed.OK || !strings.HasPrefix(failed.Error, "the set could not be handed over; and ") ||
+		!strings.Contains(failed.Error, "golden built again") {
+		t.Errorf("below the receiver's wire an answer carrying an error answered %q, want both", failed.Error)
 	}
 
 	at := execute(t.Context(), &unheldCompute{}, cmd, false, nodeapi.VersionTokenReceiver)

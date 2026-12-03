@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -125,7 +126,8 @@ func TestATokenFrameThatDoesNotReadIsRefusedMalformed(t *testing.T) {
 	t.Parallel()
 
 	for name, frame := range map[string]string{
-		"a length past the bound": "token 99999\n" + tokenDocument,
+		// WHOLE, ONE BYTE PAST: only the bound refuses it.
+		"a length past the bound": "token " + strconv.Itoa(MaxTokenDocument+1) + "\n" + strings.Repeat("x", MaxTokenDocument+1),
 		"a length of nothing":     "token 0\n",
 		"a length padded":         "token 0012\n" + tokenDocument[:12],
 		"a body cut short":        "token 4000\n" + tokenDocument,

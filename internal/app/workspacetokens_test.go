@@ -50,8 +50,11 @@ type tokenAccess struct {
 	err      error
 	attempts int
 	minted   int
-	// proofs counts the proofs of an owner asked without a token.
-	proofs int
+	// proofs counts the proofs of an owner asked without a token, and provedRepository
+	// and provedOwner are what the latest asked.
+	proofs           int
+	provedRepository string
+	provedOwner      alloc.ProvedOwner
 	// revoked is every revocation asked, confirmed or not, and revokeErr what each
 	// answers while it is set.
 	revoked   []string
@@ -95,13 +98,22 @@ func (a *tokenAccess) Revoke(_ context.Context, tok github.RepositoryToken) erro
 
 // ProveOwner answers as a mint's proof does, err or nothing: a node below the token's
 // receiver's wire is proved without a token (#1191).
-func (a *tokenAccess) ProveOwner(context.Context, string, alloc.ProvedOwner) error {
+func (a *tokenAccess) ProveOwner(_ context.Context, repository string, owner alloc.ProvedOwner) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	a.proofs++
+	a.provedRepository, a.provedOwner = repository, owner
 
 	return a.err
+}
+
+// proved is how many proofs without a token were asked, and what the latest asked.
+func (a *tokenAccess) proved() (int, string, alloc.ProvedOwner) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	return a.proofs, a.provedRepository, a.provedOwner
 }
 
 func (a *tokenAccess) setRevokeErr(err error) {

@@ -2210,7 +2210,7 @@ func execute(
 
 				// AN ERROR IT ALREADY CARRIES IS KEPT, the token's only added beside it.
 				unheld := "the workspace's golden predates the repository token's receiver, so its guest holds no " +
-					"token; build the golden again"
+					"token; create the workspace again from a golden built again"
 				if out.Error != "" {
 					unheld = out.Error + "; and " + unheld
 				}

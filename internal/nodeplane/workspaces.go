@@ -200,8 +200,8 @@ func (p *Plane) WorkspaceCommand(
 	}
 
 	// A SET OF SECRETS ONLY TO A PROCESS THAT TAKES ONE (VersionWorkspaceSecrets, #1008):
-	// an older one refuses the kind. A command without one goes where the token goes, so a
-	// running workspace on a node a version behind keeps its token through an upgrade.
+	// an older one refuses the kind. A command without one, a token or a start goes to a
+	// process at the secrets' wire, so a node a version behind is still sent a removal.
 	if body.Deliveries.Has(nodeapi.DeliveryWorkspaceSecrets) {
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSecrets)
 	}

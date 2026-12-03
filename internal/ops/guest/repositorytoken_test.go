@@ -233,13 +233,21 @@ func TestOnlyATokenTheReceiverWroteIsRead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for name, root := range map[string]string{
-		"a link to a token":    link,
-		"a FIFO":               fifo,
-		"past the bound":       holding(t, []byte(strings.Repeat("x", maxHeldToken+1))),
-		"zeros":                holding(t, make([]byte, 200)),
-		"not a token, secrets": holding(t, []byte(`{"repository":"acme/widgets","token":"SECRET-BYTES"}`)),
+	// unread is the read's own refusal: a link, a FIFO or a file past the bound is refused by
+	// the read, never by a parse that happens to fail on what it read.
+	const unread = "could not be read as the file its receiver wrote"
+
+	for name, c := range map[string]struct {
+		root, clause string
+	}{
+		"a link to a token":    {link, unread},
+		"a FIFO":               {fifo, unread},
+		"past the bound":       {holding(t, []byte(strings.Repeat("x", maxHeldToken+1))), unread},
+		"zeros":                {holding(t, make([]byte, 200)), ""},
+		"not a token, secrets": {holding(t, []byte(`{"repository":"acme/widgets","token":"SECRET-BYTES"}`)), ""},
 	} {
+		root := c.root
+
 		done := make(chan struct{})
 
 		var (
@@ -260,7 +268,8 @@ func TestOnlyATokenTheReceiverWroteIsRead(t *testing.T) {
 			t.Fatalf("%s: the helper waited on what is at the token's path", name)
 		}
 
-		if err == nil || errors.Is(err, errNoRepositoryToken) || stdout != "" {
+		if err == nil || errors.Is(err, errNoRepositoryToken) || stdout != "" ||
+			(c.clause != "" && !strings.Contains(err.Error(), c.clause)) {
 			t.Errorf("%s: answered %q, %v; want a refusal and nothing", name, stdout, err)
 
 			continue

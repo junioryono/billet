@@ -142,6 +142,9 @@ func TestARunningGuestsRepositoryTokenReachesItsReceiverAndNothingElse(t *testin
 // HOLDS A TOKEN, IS GIVEN ONE (#1001, #1191): a job's guest, a fork whose proof was never
 // recorded, one never recorded released and one whose proof names an older barrier are
 // each refused before its receiver is reached, and the refusal quotes no token.
+// unprovedClause is the refusal of a fork never recorded proved unique and released.
+const unprovedClause = "never recorded proved unique and released"
+
 func TestARepositoryTokenReachesOnlyAProvedReleasedWorkspace(t *testing.T) {
 	t.Parallel()
 
@@ -162,22 +165,29 @@ func TestARepositoryTokenReachesOnlyAProvedReleasedWorkspace(t *testing.T) {
 
 	for name, c := range map[string]struct {
 		change func(*resources)
+		// want is the refusal's sentinel, or with none its clause: a fork refused for what
+		// its record says is never answered as one whose golden holds no token.
 		want   error
+		clause string
 	}{
-		"never recorded proved":   {func(res *resources) { res.Unique = nil }, nil},
-		"an empty proof":          {func(res *resources) { res.Unique = &uniqueRecord{} }, nil},
-		"never recorded released": {func(res *resources) { res.Released = false }, nil},
+		"never recorded proved":   {func(res *resources) { res.Unique = nil }, nil, unprovedClause},
+		"an empty proof":          {func(res *resources) { res.Unique = &uniqueRecord{} }, nil, unprovedClause},
+		"never recorded released": {func(res *resources) { res.Released = false }, nil, unprovedClause},
 		// THE HOST'S OWN RECORD OF WHOSE VMM IT IS, never the command's word: a jail
 		// recorded for another workspace or another repository, or with no record of
 		// either (from before them), is given none.
-		"recorded for another workspace":  {func(res *resources) { res.Workspace.WorkspaceID = strings.Repeat("e", 32) }, nil},
-		"recorded for another repository": {func(res *resources) { res.Workspace.Repository = "acme/gadgets" }, nil},
+		"recorded for another workspace": {func(res *resources) {
+			res.Workspace.WorkspaceID = strings.Repeat("e", 32)
+		}, nil, "is not recorded as workspace"},
+		"recorded for another repository": {func(res *resources) {
+			res.Workspace.Repository = "acme/gadgets"
+		}, nil, "so it is given no token for"},
 		"recorded for no workspace": {func(res *resources) {
 			res.Workspace.WorkspaceID, res.Workspace.Repository = "", ""
-		}, nil},
+		}, nil, "is not recorded as workspace"},
 		// A GOLDEN WHOSE GUEST READS ITS TOKEN FROM ITS METADATA is given none at all.
-		"proved by an older barrier": {func(res *resources) { res.Unique.Barrier = guesthold.ForkRevision }, errTokenUnsupported},
-		"proved before revisions":    {func(res *resources) { res.Unique.Barrier = 0 }, errTokenUnsupported},
+		"proved by an older barrier": {func(res *resources) { res.Unique.Barrier = guesthold.ForkRevision }, errTokenUnsupported, ""},
+		"proved before revisions":    {func(res *resources) { res.Unique.Barrier = 0 }, errTokenUnsupported, ""},
 	} {
 		h, vmm, r := launchedFork(t)
 		j := h.p.jailFor(theInstance)
@@ -197,8 +207,9 @@ func TestARepositoryTokenReachesOnlyAProvedReleasedWorkspace(t *testing.T) {
 		dials := r.dialled()
 
 		err = h.p.UpdateRepositoryToken(t.Context(), theInstance, theWorkspaceID, aRenewedToken())
-		if err == nil || strings.Contains(err.Error(), renewedToken) || (c.want != nil && !errors.Is(err, c.want)) {
-			t.Errorf("a fork %s was given a token: %v", name, err)
+		if err == nil || strings.Contains(err.Error(), renewedToken) || (c.want != nil && !errors.Is(err, c.want)) ||
+			(c.want == nil && (errors.Is(err, errTokenUnsupported) || !strings.Contains(err.Error(), c.clause))) {
+			t.Errorf("a fork %s was given a token, or refused for another reason: %v", name, err)
 		}
 
 		if got := vmm.calls()[before:]; len(got) != 0 || r.dialled() != dials {
@@ -525,4 +536,71 @@ func TestAGoldenOlderThanTheTokensRevisionIsRefusedBeforeItsCheckout(t *testing.
 			t.Errorf("%s: the fork is found %t (%v), want it ended", name, found, ferr)
 		}
 	}
+}
+
+// A FORK MARKED BY AN EARLIER BILLET WHOSE GOLDEN HOLDS NO TOKEN IS NEVER ENDED OVER IT, AND
+// ITS LAUNCH ASKED AGAIN SAYS SO (#1191): its checkout may hold its guest's writes, so it goes
+// on handed no token, its guest told its checkout, and the launch answers TokenUnsupported
+// rather than an error the plane would ask again for ever.
+func TestAMarkedForkWhoseGoldenHoldsNoTokenGoesOnWithout(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+	h.receiver.answerTokens(refuseTokens)
+
+	// MARKED, AND LEFT RUNNING, its token not taken; then recorded as an earlier billet's
+	// fork of a golden whose guest holds none.
+	vmm, err := launchWorkspace(t, h, aTokenSpec(t), want)
+	if !errors.Is(err, errTokenUnanswered) {
+		t.Fatalf("the first launch = %v, want errTokenUnanswered", err)
+	}
+
+	j := h.p.jailFor(theInstance)
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !res.CheckoutMarked {
+		t.Fatal("the first launch left the checkout unmarked, so this stages nothing")
+	}
+
+	res.Unique.Barrier = guesthold.ForkRevision
+	if err := h.p.writeResources(j, res); err != nil {
+		t.Fatal(err)
+	}
+
+	h.receiver.answerTokens(nil)
+
+	asked := len(patched(vmm))
+	pushed := len(h.receiver.heldTokens())
+
+	inst, err := h.p.LaunchWorkspace(t.Context(), aTokenSpec(t), "gold-1", want)
+	if err != nil || inst == nil || !inst.TokenUnsupported {
+		t.Fatalf("the launch asked again = %+v, %v; want it answered, saying its guest holds no token", inst, err)
+	}
+
+	if got := len(h.receiver.heldTokens()) - pushed; got != 0 {
+		t.Errorf("a guest that holds no token was handed %d", got)
+	}
+
+	signals := 0
+
+	for _, p := range patched(vmm)[asked:] {
+		if p.path == "/mmds" && checkoutSignal(p) != "" {
+			signals++
+		}
+	}
+
+	if signals != 1 {
+		t.Errorf("the guest was told its checkout %d times, want 1", signals)
+	}
+
+	if _, found, ferr := h.p.Find(t.Context(), theInstance); ferr != nil || !found {
+		t.Errorf("the marked fork is found %t (%v), want it running", found, ferr)
+	}
+
+	noTokenInMetadata(t, vmm)
 }
