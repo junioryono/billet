@@ -364,21 +364,12 @@ func (d *Disk) RootStoreHolds(ctx context.Context, name, recorded string) error 
 		return nil
 	}
 
-	unlock, err := d.lock(ctx)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	reg, err := thinpool.OpenRegistry(d.dir)
-	if err != nil {
+	held, err := d.holds(ctx, name)
+	if err != nil || held {
 		return err
 	}
 
-	if _, ok := reg.Lookup(name); ok {
-		return nil
-	}
-
+	// ASKED WITH NO LOCK HELD: a store slow to answer holds up no volume's clone or discard.
 	now, err := d.store.StoreID(ctx)
 	if err != nil {
 		return err
@@ -389,6 +380,24 @@ func (d *Disk) RootStoreHolds(ctx context.Context, name, recorded string) error 
 	}
 
 	return nil
+}
+
+// holds says whether the registry holds the volume name, read under the lock.
+func (d *Disk) holds(ctx context.Context, name string) (bool, error) {
+	unlock, err := d.lock(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+
+	reg, err := thinpool.OpenRegistry(d.dir)
+	if err != nil {
+		return false, err
+	}
+
+	_, ok := reg.Lookup(name)
+
+	return ok, nil
 }
 
 // DiscardRoot removes the thin volume name and, if no other volume reads its origin,

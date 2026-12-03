@@ -342,11 +342,10 @@ func (p *Provider) recordCaptureGeneration(ctx context.Context, goldens GoldenRo
 			"golden build's captures may; launch the golden build again", j.id, len(res.Captures))
 	}
 
-	// ONLY WHERE THE CLONE WAS MADE (#1285), as a teardown removes them.
-	if len(res.Captures) > 0 {
-		if err := p.rootStoreHolds(ctx, j.id, res); err != nil {
-			return "", fmt.Errorf("firecracker: capture %s: %w", j.id, err)
-		}
+	// ONLY WHERE THE CLONE WAS MADE (#1285), before a generation is chosen or its guest paused:
+	// what the capture settles, flushes and publishes is that clone's.
+	if err := p.rootStoreHolds(ctx, j.id, res); err != nil {
+		return "", fmt.Errorf("firecracker: capture %s: %w", j.id, err)
 	}
 
 	if err := removeGenerations(ctx, goldens, j.id, res.Captures); err != nil {
@@ -442,16 +441,24 @@ func (p *Provider) rootStoreHolds(ctx context.Context, id string, res resources)
 	return nil
 }
 
-// forgetRootStore takes the store out of j's record once its root disk is discarded: what is
-// gone is gone wherever a node is configured now.
-func (p *Provider) forgetRootStore(j jail, res *resources) error {
-	if res.RootStore == "" {
-		return nil
+// markRootDiscarded records in j's record that its root disk, and what its microVM held of its
+// store, is let go of: a Destroy after it skips all of it, rather than ask a store configured
+// since and act there by name. A record that cannot be written (a filesystem out of inodes)
+// does not stop the jail's removal, which may free what it needs; a Destroy after a removal
+// that also failed lets go of it again, as one did before this was recorded.
+func (p *Provider) markRootDiscarded(j jail, res *resources) {
+	// THE RECORD AS IT IS NOW, its flag the one change: a launch's unwind holds the copy it
+	// started with, and what its restore wrote since stays.
+	if current, err := claimedResources(j, *res); err == nil {
+		*res = current
 	}
 
-	res.RootStore = ""
+	res.RootDiscarded = true
 
-	return p.writeResources(j, *res)
+	if err := p.writeResources(j, *res); err != nil {
+		p.log.Warn("could not record that a microVM's root disk is discarded; a Destroy after a removal that "+
+			"fails lets go of it again", "runner", j.id, "error", err)
+	}
 }
 
 // removeGenerations removes each of generations from the root disk clone name.

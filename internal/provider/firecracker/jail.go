@@ -606,7 +606,14 @@ func (p *Provider) findJail(name string) (jail, bool, error) {
 	for _, dir := range dirs {
 		j := jail{base: p.cfg.ChrootBase, execName: dir, id: name}
 
-		if _, err := os.Stat(j.dir()); err == nil {
+		if info, err := os.Lstat(j.dir()); err == nil {
+			// A LINK AT A JAIL'S PATH IS NOT A JAIL, and what it names is never read or written
+			// as this one's.
+			if !info.IsDir() {
+				return jail{}, false, fmt.Errorf("firecracker: %s is not a directory, so it is not a microVM's jail",
+					j.dir())
+			}
+
 			return j, true, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			// NOT "NOT FOUND". A directory billet could not stat is not evidence
@@ -618,6 +625,18 @@ func (p *Provider) findJail(name string) (jail, bool, error) {
 	}
 
 	return jail{}, false, nil
+}
+
+// realDirs says whether each of paths is a directory, never a link to one.
+func realDirs(paths ...string) bool {
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
+
+	return true
 }
 
 // remove takes a jail and everything in it away.
@@ -651,8 +670,18 @@ func (j jail) remove() error {
 	// THE VMM'S SOCKET BEFORE ITS PID FILE: one with no pid file beside it is a VMM that could
 	// not be told gone (vmmPID), which a removal that stopped between the two would leave for
 	// every later Destroy.
-	if err := os.Remove(j.socket()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fail(j.socket(), err)
+	//
+	// ONLY THROUGH THE CHROOT'S OWN DIRECTORIES: the VMM had them, so a link it left at either
+	// would carry the unlink elsewhere. Its VMM is proved gone, so nothing changes them now;
+	// a link is left to the removal below, which unlinks it.
+	// AND ONLY WHAT A SOCKET CAN BE: a directory under its name, which no VMM makes, is left to
+	// the removal below, rather than refuse every Destroy for ever.
+	if realDirs(j.root(), filepath.Dir(j.socket())) {
+		if info, err := os.Lstat(j.socket()); err == nil && !info.IsDir() {
+			if err := os.Remove(j.socket()); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fail(j.socket(), err)
+			}
+		}
 	}
 
 	if err := os.RemoveAll(j.root()); err != nil {

@@ -129,7 +129,7 @@ func TestARootDiskIsDiscardedOnlyInTheStoreItWasMadeIn(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				res.Captures, res.ForkView = []string{"g20261203000000"}, theForkView()
+				res.Captures, res.ForkView, res.Checkout = []string{"g20261203000000"}, theForkView(), "workspace-1"
 
 				if err := h.p.writeResources(j, res); err != nil {
 					t.Fatal(err)
@@ -175,18 +175,25 @@ func TestARootDiskIsDiscardedOnlyInTheStoreItWasMadeIn(t *testing.T) {
 					"the jail kept", discarded, removed, statErr)
 			}
 
-			if res, err := resourcesOf(j); err != nil || res.ForkView != theForkView() || slices.Contains(
-				h.disk.calledViews(), "release "+theForkView()) {
+			released := slices.ContainsFunc(h.disk.calledViews(), func(call string) bool {
+				return strings.HasPrefix(call, "release ")
+			})
+
+			if res, err := resourcesOf(j); err != nil || res.ForkView != theForkView() || released {
 				t.Fatalf("a refused Destroy let go of its fork's view: %+v, %v, %v", res, err, h.disk.calledViews())
+			}
+
+			if calls := h.disk.calledVolumes(); len(calls) != 0 {
+				t.Fatalf("a refused Destroy let go of its checkout: %v", calls)
 			}
 		})
 	}
 }
 
-// A JAIL WHOSE DISK IS DISCARDED NAMES NO STORE (#1285): what is gone is gone wherever a node is
-// configured, so a jail that then would not go is not kept for a person by a store configured
-// before its retry.
-func TestADiscardedRootDiskNamesNoStore(t *testing.T) {
+// A JAIL WHOSE DISK IS DISCARDED LETS GO OF NOTHING AGAIN (#1285): a Destroy after one whose jail
+// would not go skips its store whole, rather than ask a store configured since and discard there
+// by name, and finishes.
+func TestADiscardedRootDiskIsNotLetGoOfAgain(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
@@ -215,6 +222,83 @@ func TestADiscardedRootDiskNamesNoStore(t *testing.T) {
 
 	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
 		t.Fatalf("the retry, its disk discarded before the store was configured anew: %v", err)
+	}
+
+	h.disk.mu.Lock()
+	discards := 0
+
+	for _, name := range h.disk.discarded {
+		if name == theInstance {
+			discards++
+		}
+	}
+
+	asked := len(h.disk.rootStoreAsked)
+	h.disk.mu.Unlock()
+
+	if discards != 1 || asked != 1 {
+		t.Fatalf("the disk was discarded %d times and the store asked %d times over both, want once each: the "+
+			"retry lets go of nothing again", discards, asked)
+	}
+}
+
+// A CAPTURE ASKS WHERE ITS CLONE WAS MADE EVERY TIME (#1285), its first among them: what it
+// flushes and publishes is that clone's.
+func TestAFirstCaptureAsksWhereItsCloneWasMade(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.disk.rootStore = "ceph:aaaa/billet-cache"
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+
+	res, err := resourcesOf(j)
+	if err != nil || len(res.Captures) != 0 {
+		t.Fatalf("the launch's record = %+v, %v, want no capture yet", res, err)
+	}
+
+	h.disk.mu.Lock()
+	h.disk.rootStoreNow = "ceph:bbbb/billet-cache"
+	h.disk.mu.Unlock()
+
+	if _, err := h.p.recordCaptureGeneration(t.Context(), h.disk, j, res); err == nil ||
+		!strings.Contains(err.Error(), "the store is ceph:bbbb/billet-cache now") {
+		t.Fatalf("a first capture on a node whose store changed = %v, want it refused", err)
+	}
+}
+
+// A FORK LETS GO OF ITS VIEW ONLY WHERE ITS DISK WAS MADE (#1285), as its teardown does.
+func TestAForkLetsGoOfItsViewOnlyWhereItsDiskWasMade(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.disk.rootStore = "ceph:aaaa/billet-cache"
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res.ForkView, res.ForkFrom = theForkView(), "view-1"
+	if err := h.p.writeResources(j, res); err != nil {
+		t.Fatal(err)
+	}
+
+	h.disk.mu.Lock()
+	h.disk.rootStoreNow = "ceph:bbbb/billet-cache"
+	h.disk.mu.Unlock()
+
+	if err := h.p.releaseForkViewOf(t.Context(), theInstance, "view-1"); err == nil ||
+		!strings.Contains(err.Error(), "the store is ceph:bbbb/billet-cache now") {
+		t.Fatalf("a fork's release of its view on a node whose store changed = %v, want it refused", err)
+	}
+
+	if res, err := resourcesOf(j); err != nil || res.ForkView != theForkView() {
+		t.Fatalf("the refused release forgot the fork's view: %+v, %v", res, err)
 	}
 }
 

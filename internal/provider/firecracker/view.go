@@ -643,6 +643,11 @@ func (p *Provider) releaseForkViewOf(ctx context.Context, instance, view string)
 		return fmt.Errorf("firecracker: %s was given no view %s", instance, bounded(view))
 	}
 
+	// ONLY WHERE ITS DISK WAS MADE (#1285), as its teardown lets go of it.
+	if err := p.rootStoreHolds(ctx, j.id, res); err != nil {
+		return err
+	}
+
 	if res.ForkViewDevice != "" {
 		if err := p.replaceVolumePath(j, res, viewSlot, ""); err != nil {
 			return err

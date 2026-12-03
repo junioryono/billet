@@ -1202,26 +1202,7 @@ func (c *Client) StoreID(ctx context.Context) (string, error) {
 // it is had (#1285): a jail records it beside its clone, so a node configured since with
 // another cluster or pool never discards a clone there in its stead.
 func (c *Client) RootStoreID(ctx context.Context) (string, error) {
-	c.rootStoreMu.Lock()
-	id := c.rootStore
-	c.rootStoreMu.Unlock()
-
-	if id != "" {
-		return id, nil
-	}
-
-	// ASKED OUTSIDE THE LOCK, which waits on no context: a cluster slow to answer holds up
-	// only the callers asking it, each within its own.
-	id, err := c.StoreID(ctx)
-	if err != nil {
-		return "", err
-	}
-
-	c.rootStoreMu.Lock()
-	c.rootStore = id
-	c.rootStoreMu.Unlock()
-
-	return id, nil
+	return c.StoreID(ctx)
 }
 
 // RootStoreHolds answers nil when the store a teardown of name acts on is recorded, the one

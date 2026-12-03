@@ -298,3 +298,92 @@ func TestAJailsRemovalTakesTheSocketBeforeThePidFile(t *testing.T) {
 		t.Errorf("the pid file went while the socket stayed, which no later Destroy can tell gone: %v", err)
 	}
 }
+
+// A DIRECTORY UNDER THE SOCKET'S NAME IS LEFT TO THE CHROOT'S REMOVAL (#1284): no VMM makes one,
+// and an unlink of it would refuse every Destroy for ever.
+func TestADirectoryUnderTheSocketsNameDoesNotWedgeTheRemoval(t *testing.T) {
+	t.Parallel()
+
+	j := jail{base: t.TempDir(), execName: "firecracker", id: theInstance}
+
+	if err := os.MkdirAll(j.socket(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(j.socket(), "inside"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := j.remove(); err != nil {
+		t.Fatalf("a directory under the socket's name wedged the removal: %v", err)
+	}
+
+	if _, err := os.Stat(j.dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the jail is still there: %v", err)
+	}
+}
+
+// A LINK AT A JAIL'S PATH IS NO JAIL TO FIND (#1284): what it names is never read or written as
+// this one's.
+func TestALinkAtAJailsPathIsNoJail(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	j := h.p.jailFor(theInstance)
+
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(j.dir()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(target, j.dir()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, found, err := h.p.findJail(theInstance); err == nil || found {
+		t.Fatalf("findJail through a link at the jail's path = found %t, %v, want refused", found, err)
+	}
+}
+
+// A LINK THE VMM LEFT AT ITS CHROOT'S run IS UNLINKED, NEVER FOLLOWED (#1284): the socket's
+// unlink resolves through it, so what it names would lose a socket of its own, another jail's.
+func TestALinkAtTheChrootsRunIsNotFollowed(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	j := jail{base: base, execName: "firecracker", id: theInstance}
+
+	other := filepath.Join(base, "another-jail-run")
+	if err := os.MkdirAll(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	victim := filepath.Join(other, filepath.Base(j.socket()))
+	if err := os.WriteFile(victim, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(j.root(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(other, filepath.Dir(j.socket())); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := j.remove(); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("another jail's socket, through a link at this chroot's run, was unlinked: %v", err)
+	}
+
+	if _, err := os.Lstat(j.dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the jail is still there: %v", err)
+	}
+}
