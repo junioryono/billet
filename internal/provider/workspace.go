@@ -56,6 +56,11 @@ type WorkspaceSpec struct {
 	// Name is the workspace's name, which its agent's Remote Control session is titled
 	// (#1151); empty names none, and the guest starts no agent.
 	Name string
+	// GoldenID is the golden the VMM is restored from, which the guest names in what it
+	// writes of which workspace it is (/run/billet/workspace.json, #518): a create's or a
+	// fork's, empty for a resume, which restores the workspace's own suspension. It names
+	// and authorises nothing.
+	GoldenID string
 	// AgentConversation is the conversation its agent starts on, a UUID billet chose, or
 	// empty to let the agent choose; AgentResume resumes it rather than begins it (#1037).
 	AgentConversation string
