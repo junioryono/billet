@@ -212,8 +212,8 @@ func (c *Controller) withdrawSecrets(ctx context.Context, ws workspace.Workspace
 
 	// A REMOVAL HELD ONLY BECAUSE ITS NODE COULD NOT CARRY ONE is tried as soon as it can,
 	// never at the pace that said so (#1380).
-	if now := c.now(); now.Before(st.withdrawAt) &&
-		!(st.withdrawBlocked && target.Wire >= nodeapi.VersionWorkspaceSecrets) {
+	carriable := st.withdrawBlocked && target.Wire >= nodeapi.VersionWorkspaceSecrets
+	if now := c.now(); now.Before(st.withdrawAt) && !carriable {
 		return nil
 	}
 
