@@ -74,6 +74,10 @@ complete   yes
 
 `complete: no` means these are a lower bound: the node's resolver did not see the whole job (it was adopted across a handover), more was asked than is kept, or a count could not be read.
 
+## A guest's own tunnel
+
+The guest kernel carries TUN, and `/dev/net/tun` is in every guest from its boot (#1381), so a job or a workspace can run a userspace VPN client (WireGuard-go, Tailscale, a corporate zero-trust client) to reach its owner's private network. The tunnel's outer traffic is judged by the guest's list like anything else: name the tunnel's provider (its endpoint's name or IPv4 prefix) on the list, or the client cannot connect. What travels inside the tunnel is not seen: the guest reaches whatever the tunnel's owner routes and permits, and that owner decides what it may reach. Give the guest a credential of its own for the tunnel, scoped to the routes it needs, never a person's. A job without a list is not watched either way. [ADR-028](../reference/decisions/adr-028-host-enforced-egress.md) says what this means for the boundary.
+
 ## Before the first list
 
 1. **Upgrade every node and then the control plane's tiers.** A listed tier is refused to a node older than wire 40, which would ignore the block and run the job open; the job waits for a node that can honour it.

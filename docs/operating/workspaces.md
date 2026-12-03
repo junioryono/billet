@@ -100,6 +100,10 @@ billet workspaces goldens retire <golden>
 
 A retired golden is removed once nothing restored from it is still charged: each host's copy, then its family in the store. A sweep removes golden families from a store only when this deployment's ledger names no builder of theirs, and reports, without touching, a family another deployment owns or whose owner cannot be read.
 
+## A workspace's own VPN
+
+A workspace can run its owner's VPN client (a corporate zero-trust client, WireGuard-go, Tailscale) to reach a private network the way a developer's laptop does: its kernel carries TUN, and `/dev/net/tun` is there from its boot (#1381). Put the client's endpoint on the workspace's egress list (the golden's default, or the create's own network), since its outer traffic is judged by the list like any other. Inside the tunnel, the workspace reaches whatever the tunnel's owner routes and permits, which billet does not see. Use a credential made for the workspace, scoped to the routes it needs, not the owner's own. See [a guest's own tunnel](egress.md#a-guests-own-tunnel).
+
 ## Drains, upgrades and restarts
 
 A node process that restarts, an upgrade's included, leaves its workspaces running and recovers none of them as orphans or jobs. What needs a host empty waits on, or refuses over, the workspaces it holds, because only an explicit request ends one: a compute barrier (`billet drain --wait`) sees their VMMs in the host's inventory, and a decommission and a pool release count their compute leases.
