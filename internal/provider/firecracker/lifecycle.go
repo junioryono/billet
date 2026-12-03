@@ -479,6 +479,11 @@ func (p *Provider) cleanupLifecycleOnly(ctx context.Context, id string) error {
 		return err
 	}
 
+	// ITS RULES COME OFF NOW, its tap and veth gone and its disk discarded, and before its
+	// lifecycle record goes: whichever caller finishes a teardown an earlier one left (a later
+	// Destroy, or a List's reconciliation), nothing is left to take them off after this.
+	p.detachEgress(ctx, id)
+
 	return p.releaseLifecycle(id)
 }
 

@@ -139,3 +139,53 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// ONCE RUNNING WORKSPACES AND BROWSER SESSIONS ARE PUBLISHED, NOTHING IS ASKED AGAIN (#1302):
+// asking can change the host's rules, and gains nothing a host's readiness gates.
+func TestACapabilityIsNotAskedForOnceEverythingItGatesIsPublished(t *testing.T) {
+	t.Parallel()
+
+	_, c := harness(t)
+
+	compute := &fakeCompute{}
+
+	var asked atomic.Int32
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+
+	go func() {
+		done <- nodeclient.Run(ctx, c, compute, nodeclient.LoopOptions{
+			VCPU: testNodeVCPU, Memory: testNodeMemory, Provider: config.ProviderDocker,
+			GuestOS: []config.GuestOS{config.GuestLinux}, Deployment: deployment,
+			Log: slog.New(slog.DiscardHandler), Backoff: 20 * time.Millisecond, SweepEvery: 20 * time.Millisecond,
+			Workspaces: &nodeapi.WorkspaceCapability{Store: "ceph:s/p", Runs: true, Browsers: true},
+			WorkspacesNow: func(context.Context) *nodeapi.WorkspaceCapability {
+				asked.Add(1)
+
+				return &nodeapi.WorkspaceCapability{Store: "ceph:s/p", Runs: true, Browsers: true}
+			},
+		})
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("the loop stopped for a reason other than shutdown: %v", err)
+		}
+	})
+
+	swept := func() int {
+		compute.mu.Lock()
+		defer compute.mu.Unlock()
+
+		return compute.swept
+	}
+
+	waitUntil(t, "three sweeps", func() bool { return swept() >= 3 })
+
+	if n := asked.Load(); n != 0 {
+		t.Fatalf("the capability was asked for %d times with everything it gates published", n)
+	}
+}

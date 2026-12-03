@@ -486,7 +486,11 @@ func TestADetachThatCannotReadItsStateDirectoryRemovesNothingFound(t *testing.T)
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = os.Chmod(h.stateDir, 0o700) })
+	t.Cleanup(func() {
+		if err := os.Chmod(h.stateDir, 0o700); err != nil {
+			t.Errorf("give the state directory its mode back: %v", err)
+		}
+	})
 
 	h.Detach(t.Context(), guestKey)
 
@@ -737,11 +741,201 @@ func TestAnOwnerPassesOverANameItCouldNotClear(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = os.Chmod(h.stateDir, 0o700) })
+	t.Cleanup(func() {
+		if err := os.Chmod(h.stateDir, 0o700); err != nil {
+			t.Errorf("give the state directory its mode back: %v", err)
+		}
+	})
 
 	if os.Geteuid() != 0 {
 		if err := h.NameFree(t.Context(), guestTap, BridgePort); !errors.Is(err, ErrNameHeld) {
 			t.Fatalf("a name whose found rules this owner could not judge = %v, want it held", err)
 		}
+	}
+}
+
+// A RUNNING GUEST WHOSE RULES ALSO DISPATCH A NAME KEEPS THEM WHEN ANOTHER IS GIVEN THAT NAME
+// (#1296): taking its key's rules off for the name would take them off the interface it runs
+// on, so the other's attach is refused.
+func TestARunningGuestWhoseRulesAlsoHoldANameKeepsThem(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	h.mu.Lock()
+	h.live[guestKey].also = []string{"bt-2"}
+	h.mu.Unlock()
+
+	before := len(deletesIn(f))
+
+	other := Attachment{Key: "billet-fedcba9876543210", Interface: "bt-2", Network: "billet0", Kind: BridgePort, Made: true}
+	if err := h.Attach(t.Context(), other, Observe()); !errors.Is(err, ErrForeignRules) {
+		t.Fatalf("an attach on a name a running guest's rules also hold = %v, want it refused", err)
+	}
+
+	if got := deletesIn(f)[before:]; len(got) != 0 {
+		t.Fatalf("a running guest's rules were taken off for a name they also held: %q", got)
+	}
+
+	if h.live[guestKey] == nil {
+		t.Fatal("the running guest was taken off the books")
+	}
+
+	if err := h.NameFree(t.Context(), "bt-2", BridgePort); !errors.Is(err, ErrNameHeld) {
+		t.Fatalf("the owner offered a name a running guest's rules also hold: %v", err)
+	}
+}
+
+// A MARK THE OTHER FAMILY'S REPLIES KEY IS ANOTHER GUEST'S TOO (#1296): a guest's reply chain
+// is in its own family's table alone, so the other's every mark is another's.
+func TestAMarkTheOtherFamilysRepliesKeyIsKept(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	mark := h.live[guestKey].mark
+
+	f.mu.Lock()
+	f.jobs = fmt.Sprintf(`{"nftables":[{"map":{"elem":[[%d,{"jump":{"target":"dns_%s"}}]]}}]}`, mark, guestKey)
+	f.routedReplies = fmt.Sprintf(`{"nftables":[{"map":{"elem":[[%d,{"jump":{"target":"reply_billet-fedcba9876543210"}}]]}}]}`,
+		mark)
+	f.forgotten = nil
+	f.mu.Unlock()
+
+	h.Detach(t.Context(), guestKey)
+
+	if slices.Contains(f.forgotten, mark) {
+		t.Error("a mark the other family's replies key had its connections forgotten")
+	}
+
+	if _, held := h.slots[mark]; !held {
+		t.Error("a mark the other family's replies key was freed for the next guest")
+	}
+}
+
+// RULES NO RECORD SAYS WERE OPEN TAKE A LIST'S OBJECTS WITH THEM (#1296): a flush that stopped
+// partway can take their deny chain and leave their sets, which a later list under the key
+// would add to.
+func TestRulesNoRecordSaysWereOpenTakeAListsObjectsWithThem(t *testing.T) {
+	t.Parallel()
+
+	const leftover = "billet-fedcba9876543210"
+
+	f := newFakeNft()
+	f.guests = guestsMap("bt-4", "job_"+leftover)
+
+	h := aHost(t, f, WithLinkProbe(func(string) (bool, error) { return false, nil }))
+	h.Prepare(t.Context())
+
+	scriptWith(t, f, "delete set bridge billet_egress allow_"+leftover)
+}
+
+// A REFUSED DETACH OF A GUEST BOOKED ON AN INVENTORY'S WORD PUTS ITS RULES BACK FOR THE SWEEPS
+// (#1296): its guest is gone, so it is served no longer, and a sweep takes its rules off once
+// their device has gone; its report is kept once, however often it is asked.
+func TestARefusedDetachPutsAnUnprovedGuestBackForTheSweeps(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	f.denyHeld = true
+	aFoundGuest(f, 0xb1e70009)
+
+	var gone atomic.Bool
+
+	h := aHost(t, f, WithLinkProbe(func(string) (bool, error) { return !gone.Load(), nil }))
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if a := h.live[guestKey]; a == nil || !a.unproved {
+		t.Fatalf("the guest booked on the inventory's word = %+v, want it live and unproved", a)
+	}
+
+	before := len(deletesIn(f))
+
+	h.Detach(t.Context(), guestKey)
+	h.Detach(t.Context(), guestKey)
+
+	if got := deletesIn(f)[before:]; len(got) != 0 {
+		t.Fatalf("a refused detach removed rules: %q", got)
+	}
+
+	if h.live[guestKey] != nil || h.foundOnStart[guestKey] == nil {
+		t.Fatal("a refused detach left the guest served, or off the books for the sweeps")
+	}
+
+	if _, ok := h.Take(guestKey); !ok {
+		t.Fatal("a refused detach kept no report")
+	}
+
+	h.Detach(t.Context(), guestKey)
+
+	if _, ok := h.Take(guestKey); ok {
+		t.Fatal("a refused detach asked again kept its report a second time")
+	}
+
+	gone.Store(true)
+	h.Reconcile(t.Context(), map[string]bool{})
+
+	scriptWith(t, f, "delete chain bridge billet_egress job_"+guestKey)
+}
+
+// AN IDENTITY RECORD HOLDING A PREDECESSOR'S LINE BESIDE A HOLDER'S IS READ BY THE LINE THAT
+// NAMES THE HOLDER'S RECORD (#1297): a holder that dies between writing its identity and its
+// record leaves the predecessor's record beside an identity that still names it; and a take
+// leaves its own line alone.
+func TestAnIdentityRecordIsReadByTheLineThatNamesTheHolder(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	id, err := dirIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other := dirID{dev: id.dev, ino: id.ino + 1, known: true}
+	both := holderIDRecord(7, dir, id) + holderIDRecord(8, dir, other)
+
+	for pid, want := range map[int]dirID{7: id, 8: other} {
+		h, err := withIdentity(Holder{PID: pid, StateDir: dir}, []byte(both), nil)
+		if err != nil || h.id != want {
+			t.Errorf("the holder pid %d read from both lines = %+v, %v, want identity %+v", pid, h, err, want)
+		}
+	}
+
+	three := both + holderIDRecord(9, dir, id)
+	if _, err := withIdentity(Holder{PID: 7, StateDir: dir}, []byte(three), nil); err == nil {
+		t.Error("an identity record of three lines was read")
+	}
+
+	lock := filepath.Join(t.TempDir(), "egress.lock")
+	if err := os.WriteFile(HolderPath(lock), []byte(holderRecord(1, dir)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(HolderIDPath(lock), []byte(holderIDRecord(1, dir, id)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	e := exclusion{path: lock}
+	if err := e.take(dir, func(Holder) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	e.release()
+
+	raw, err := os.ReadFile(HolderIDPath(lock))
+	if err != nil || string(raw) != holderIDRecord(os.Getpid(), dir, id) {
+		t.Fatalf("the identity record after a take = %q, %v, want its own line alone", raw, err)
 	}
 }

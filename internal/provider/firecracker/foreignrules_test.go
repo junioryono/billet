@@ -11,7 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
@@ -142,15 +144,27 @@ func TestANonOwnerPassesOverANameAnotherNodesRulesHold(t *testing.T) {
 
 	dir := t.TempDir()
 	lock := filepath.Join(dir, "egress.lock")
+	ownerDir := filepath.Join(dir, "owner")
 
-	owner := egress.NewHost(filepath.Join(dir, "owner"), slog.Default(), egress.WithRunner(k.run),
-		egress.WithExclusionFile(lock), egress.WithLinkProbe(func(string) (bool, error) { return false, nil }),
+	// THE OWNER OWNED THE TABLES LAST, and the rule's device is there, so the rule stays as the
+	// fake lists it: a guest of another's the owner does not take off.
+	if err := os.WriteFile(egress.HolderPath(lock), []byte("pid=1 state_dir="+strconv.Quote(ownerDir)+"\n"),
+		0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := egress.NewHost(ownerDir, slog.Default(), egress.WithRunner(k.run),
+		egress.WithExclusionFile(lock), egress.WithLinkProbe(func(string) (bool, error) { return true, nil }),
 		egress.WithGateway(func(string) (netip.Prefix, error) { return netip.MustParsePrefix("127.0.0.1/8"), nil }))
 	t.Cleanup(owner.Close)
 	owner.Prepare(t.Context())
 
 	if err := owner.Ready(); err != nil {
 		t.Fatalf("the owner is not ready: %v", err)
+	}
+
+	if k.holds("delete element bridge billet_egress guests") {
+		t.Fatal("the owner took off the rule this test needs it to keep")
 	}
 
 	host := egress.NewHost(filepath.Join(dir, "node"), slog.Default(), egress.WithRunner(k.run),
@@ -264,12 +278,118 @@ func TestATapThatWouldNotGoKeepsItsGuestsRules(t *testing.T) {
 
 	h.refuse = nil
 
-	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
-		t.Fatalf("the Destroy that removes the tap: %v", err)
+	// A LIST'S RECONCILIATION FINISHES THE TEARDOWN THE DESTROY LEFT, and takes the rules off
+	// before it lets the lifecycle record go: the Destroy after it finds nothing to do.
+	if _, err := h.p.List(t.Context()); err != nil {
+		t.Fatalf("List: %v", err)
 	}
 
 	if !k.holds("delete chain bridge billet_egress job_" + theInstance) {
-		t.Fatal("the Destroy that removed the tap left its guest's rules")
+		t.Fatal("the reconciliation that removed the tap left its guest's rules")
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("the Destroy after the reconciliation: %v", err)
+	}
+}
+
+// A RENAME WHOSE ANSWER WAS LOST IS SETTLED BY THE ALIASES (#1298): one the kernel made is
+// made, and a pending name another launch holds by then is never deleted.
+func TestARenameWhoseAnswerWasLostIsSettledByTheAliases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("the kernel renamed it", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.refuse = func(bin string, args []string) error {
+			if bin == ipBinary && len(args) == 6 && args[4] == "name" {
+				h.mu.Lock()
+				h.devices[args[5]], h.aliases[args[5]] = h.devices[args[3]], h.aliases[args[3]]
+				delete(h.devices, args[3])
+				delete(h.aliases, args[3])
+				h.mu.Unlock()
+
+				return errors.New("signal: killed")
+			}
+
+			return nil
+		}
+
+		h.launch(t)
+
+		if h.aliasOf("bt-0") != h.p.tapAliasOf(theInstance) {
+			t.Fatal("the launch did not go on with the tap the kernel renamed")
+		}
+	})
+
+	t.Run("another launch holds the pending name", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.refuse = func(bin string, args []string) error {
+			if bin == ipBinary && len(args) == 6 && args[4] == "name" {
+				h.mu.Lock()
+				delete(h.devices, args[3])
+				h.devices[args[3]], h.aliases[args[3]] = 900007, "billet:another-deployment/billet-other"
+				h.mu.Unlock()
+
+				return errors.New("signal: killed")
+			}
+
+			return nil
+		}
+
+		if _, err := h.p.Launch(t.Context(), aSpec()); err == nil {
+			t.Fatal("a launch whose rename failed succeeded")
+		}
+
+		if !h.hasDevice(config.TapPendingPrefix + "0") {
+			t.Fatal("a pending name another launch held was deleted")
+		}
+	})
+}
+
+// A NAME WHOSE WORKSPACE VETH ANOTHER NODE'S RULES HOLD IS PASSED OVER (#1297): a workspace's
+// launch makes bw-<index>, so a non-owner reads that name as well as the tap's.
+func TestANonOwnerPassesOverANameWhoseVethAnotherNodesRulesHold(t *testing.T) {
+	t.Parallel()
+
+	k := &egressKernel{routedGuests: `{"nftables":[{"map":{"elem":[["bw-0",{"jump":{"target":"job_` + foreignGuest +
+		`"}}]]}}]}`}
+
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "egress.lock")
+	ownerDir := filepath.Join(dir, "owner")
+
+	// THE OWNER OWNED THE TABLES LAST, so it takes them whatever runs.
+	if err := os.WriteFile(egress.HolderPath(lock), []byte("pid=1 state_dir="+strconv.Quote(ownerDir)+"\n"),
+		0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := egress.NewHost(ownerDir, slog.Default(), egress.WithRunner(k.run),
+		egress.WithExclusionFile(lock), egress.WithLinkProbe(func(string) (bool, error) { return true, nil }),
+		egress.WithGateway(func(string) (netip.Prefix, error) { return netip.MustParsePrefix("127.0.0.1/8"), nil }))
+	t.Cleanup(owner.Close)
+	owner.Prepare(t.Context())
+
+	if !owner.Owns() {
+		t.Fatal("the owner does not own the tables, so this proves nothing")
+	}
+
+	host := egress.NewHost(filepath.Join(dir, "node"), slog.Default(), egress.WithRunner(k.run),
+		egress.WithExclusionFile(lock), egress.WithLinkProbe(func(string) (bool, error) { return false, nil }))
+	t.Cleanup(host.Close)
+	host.Prepare(t.Context())
+
+	h := newHarness(t, WithEgress(host))
+	h.launch(t)
+
+	res, err := resourcesOf(h.p.jailFor(theInstance))
+	if err != nil || res.Tap != "bt-1" {
+		t.Fatalf("the launch's tap = %q (%v), want bt-1, passing over the index whose veth another node's rules hold",
+			res.Tap, err)
 	}
 }
 
@@ -309,5 +429,86 @@ func TestTheHostsRulesAreWrittenHoldingTheEgressExclusion(t *testing.T) {
 
 	if handed.Load() != 1 {
 		t.Fatal("a node that no longer holds the exclusion ran nft on the host's tables")
+	}
+}
+
+// AN nft THE HOST'S RULES ARE WRITTEN WITH HOLDS THE LOCK IT WAS HANDED UNTIL IT EXITS (#1297):
+// the child inherits the descriptor itself, so its holder letting the lock go keeps a taker
+// out until that child too has ended. Through execRunnerHolding, with sh as the child.
+func TestTheRunnerThatHoldsHandsTheChildTheLock(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	lock, started, release := filepath.Join(dir, "lock"), filepath.Join(dir, "started"), filepath.Join(dir, "release")
+
+	held, err := os.OpenFile(lock, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syscall.Flock(int(held.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+
+	fd, err := syscall.Dup(int(held.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := execRunnerHolding(t.Context(), "/bin/sh", []string{"-c",
+			`[ -e /dev/fd/3 ] || exit 7; : > "$1"; while [ ! -e "$2" ]; do sleep 0.05; done`, "sh", started, release},
+			os.NewFile(uintptr(fd), lock))
+		done <- err
+	}()
+
+	waitForFile(t, started)
+
+	// THE HOLDER LETS IT GO; THE CHILD STILL HOLDS IT.
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	taker, err := os.OpenFile(lock, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taker.Close()
+
+	if err := syscall.Flock(int(taker.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		t.Fatal("the lock was free while the child it was handed to still ran")
+	}
+
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := <-done; err != nil {
+		t.Fatalf("the child: %v", err)
+	}
+
+	if err := syscall.Flock(int(taker.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("the lock was still held once the child had ended: %v", err)
+	}
+}
+
+// waitForFile waits, within a bound, for path to exist.
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("%s did not appear within 10s", path)
+		}
+
+		time.Sleep(10 * time.Millisecond)
 	}
 }

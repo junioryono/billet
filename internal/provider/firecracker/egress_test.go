@@ -26,8 +26,9 @@ type egressKernel struct {
 	// guardTable is a listing of the guard's whole table; empty, it is one with no
 	// storage network, and "-" is a table that is not there.
 	guardTable string
-	// guests is the bridge table's guests map as nft lists it; empty, it holds none.
-	guests string
+	// guests is the bridge table's guests map as nft lists it, and routedGuests the routed
+	// table's; empty, each holds none.
+	guests, routedGuests string
 }
 
 func (k *egressKernel) run(_ context.Context, script string, args ...string) ([]byte, error) {
@@ -66,6 +67,8 @@ func (k *egressKernel) run(_ context.Context, script string, args ...string) ([]
 		return []byte(`{"nftables":[{"rule":{"comment":"` + egress.GuardRuleComment + `"}}]}`), nil
 	case strings.Contains(call, "list map bridge billet_egress guests") && k.guests != "":
 		return []byte(k.guests), nil
+	case strings.Contains(call, "list map inet billet_egress_routed guests") && k.routedGuests != "":
+		return []byte(k.routedGuests), nil
 	case strings.Contains(call, "list map"):
 		return []byte(`{"nftables":[{"map":{"elem":[]}}]}`), nil
 	case strings.Contains(call, "list counter"):
@@ -163,13 +166,14 @@ func TestATapIsMadeBeforeItsRulesAndBridgedOnlyAfter(t *testing.T) {
 	h, _ := egressHarness(t, k)
 
 	var (
-		sawRules          bool
-		rulesBeforeTap    bool
-		rulesBeforeBridge bool
-		rulesBeforeUp     bool
-		rulesBeforeVMM    bool
-		aliasBeforeRules  bool
-		tap               string
+		sawRules            bool
+		rulesBeforeTap      bool
+		rulesBeforeBridge   bool
+		rulesBeforeUp       bool
+		rulesBeforeVMM      bool
+		aliasBeforeRules    bool
+		aliasedBeforeRename bool
+		tap                 string
 	)
 
 	k.onScript = func(script string) {
@@ -183,10 +187,12 @@ func TestATapIsMadeBeforeItsRulesAndBridgedOnlyAfter(t *testing.T) {
 		switch {
 		case slices.Contains(args, "tuntap"):
 			rulesBeforeTap = sawRules
-		// THE NAME IT IS GIVEN once its alias is on it, made under its pending one.
+		// THE NAME IT IS GIVEN once its alias is on it, made under its pending one: never a
+		// device under a guest's name without its jail's alias.
 		case len(args) == 6 && args[4] == "name":
 			rulesBeforeTap = rulesBeforeTap || sawRules
 			tap = args[5]
+			aliasedBeforeRename = h.aliasOf(args[3]) == h.p.tapAliasOf(theInstance)
 		case slices.Contains(args, "master"):
 			rulesBeforeBridge = sawRules
 		case slices.Contains(args, "up") && slices.Contains(args, tap):
@@ -212,8 +218,9 @@ func TestATapIsMadeBeforeItsRulesAndBridgedOnlyAfter(t *testing.T) {
 		t.Error("the guest's rules went on its name before its tap was made")
 	}
 
-	if !aliasBeforeRules {
-		t.Error("the tap was not named as its jail's before its rules went on")
+	if !aliasBeforeRules || !aliasedBeforeRename {
+		t.Errorf("the tap was named as its jail's before its rename %t, before its rules %t", aliasedBeforeRename,
+			aliasBeforeRules)
 	}
 
 	if !rulesBeforeBridge || !rulesBeforeUp {

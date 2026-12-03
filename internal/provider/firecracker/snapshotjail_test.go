@@ -346,10 +346,16 @@ func TestARestoreRefusesASnapshotThatIsNotReadOnly(t *testing.T) {
 func assertNoTapDeleted(t *testing.T, h *harness) {
 	t.Helper()
 
+	// ITS OWN TAP UNDER ITS PENDING NAME is the one device it may delete: one it made.
+	made := map[string]bool{}
+
 	for _, run := range h.commands() {
-		// ITS OWN TAP UNDER ITS PENDING NAME is the one device it may delete: it made it.
-		if run.bin == ipBinary && slices.Contains(run.args, "del") &&
-			!strings.HasPrefix(run.args[len(run.args)-1], config.TapPendingPrefix) {
+		if run.bin == ipBinary && len(run.args) > 3 && run.args[0] == "tuntap" && run.args[1] == "add" &&
+			strings.HasPrefix(run.args[3], config.TapPendingPrefix) {
+			made[run.args[3]] = true
+		}
+
+		if run.bin == ipBinary && slices.Contains(run.args, "del") && !made[run.args[len(run.args)-1]] {
 			t.Errorf("a refused restore deleted a network device it never made: %s %v", run.bin, run.args)
 		}
 	}

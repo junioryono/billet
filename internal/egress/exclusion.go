@@ -25,8 +25,12 @@ import (
 // tables.
 const ExclusionDir = "/run/billet/locks"
 
-// maxHolderRecord bounds reading the holder's record.
-const maxHolderRecord = 512
+// maxHolderRecord bounds reading the holder's record, and maxHolderIDRecord its identity's,
+// which holds a predecessor's line beside the holder's own while a holder takes over.
+const (
+	maxHolderRecord   = 512
+	maxHolderIDRecord = 2 * maxHolderRecord
+)
 
 // ErrExclusionHeld says another process owns this network namespace's egress tables.
 var ErrExclusionHeld = errors.New("another billet node owns this network namespace's egress tables")
@@ -67,7 +71,7 @@ type Holder struct {
 // never read in its place. Nil, with no error, when nothing is there: a holder that is gone
 // left nothing at its path. Could-not-tell is an error.
 func (h Holder) openStateDir() (*os.File, error) {
-	f, err := os.Open(h.StateDir)
+	f, err := os.OpenFile(h.StateDir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil //nolint:nilnil // nothing there is not an error
 	}
@@ -256,21 +260,41 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous Holder) erro
 
 	// ITS IDENTITY FIRST, in a record of its own that names the same pid and directory, so a
 	// release that reads only the holder's record (one without #1297) still reads this one,
-	// and a reader trusts the identity only beside the record it matches. One that is not
-	// known removes what an earlier holder wrote there.
+	// and a reader trusts an identity only beside the record it matches. THE PREDECESSOR'S
+	// STAYS IN IT UNTIL THE HOLDER'S RECORD IS REPLACED: a holder that dies between the two
+	// writes leaves the predecessor's record beside an identity that still names it.
 	idName := filepath.Base(HolderIDPath(path))
 
-	if id.known {
-		if _, err := (durablefile.Installer{}).Install(dirName(dir), idName, 0o600, func(w io.Writer) error {
-			_, err := io.WriteString(w, holderIDRecord(os.Getpid(), stateDir, id))
+	writeID := func(lines string) error {
+		if lines == "" {
+			if err := os.Remove(filepath.Join(dirName(dir), idName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+
+			return nil
+		}
+
+		_, err := (durablefile.Installer{}).Install(dirName(dir), idName, 0o600, func(w io.Writer) error {
+			_, err := io.WriteString(w, lines)
 
 			return err
-		}); err != nil {
-			return errors.Join(fmt.Errorf("egress: write the identity of %s's holder: %w", path, err), f.Close())
-		}
-	} else if err := os.Remove(filepath.Join(dirName(dir), idName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return errors.Join(fmt.Errorf("egress: remove an earlier holder's identity beside %s: %w", path, err),
-			f.Close())
+		})
+
+		return err
+	}
+
+	mine := ""
+	if id.known {
+		mine = holderIDRecord(os.Getpid(), stateDir, id)
+	}
+
+	predecessor := ""
+	if prev.id.known {
+		predecessor = holderIDRecord(prev.PID, prev.StateDir, prev.id)
+	}
+
+	if err := writeID(predecessor + mine); err != nil {
+		return errors.Join(fmt.Errorf("egress: write the identity of %s's holder: %w", path, err), f.Close())
 	}
 
 	// THE HOLDER'S OWN RECORD, written only once the lock is held, so what a refused process
@@ -285,6 +309,14 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous Holder) erro
 			return err
 		}); err != nil {
 		return errors.Join(fmt.Errorf("egress: write the holder of %s: %w", path, err), f.Close())
+	}
+
+	// THEN ITS OWN ALONE. A failure leaves both lines, of which a reader takes the one that
+	// names the holder's record.
+	if predecessor != "" {
+		if err := writeID(mine); err != nil {
+			return errors.Join(fmt.Errorf("egress: write the identity of %s's holder: %w", path, err), f.Close())
+		}
 	}
 
 	e.held = f
@@ -492,17 +524,17 @@ func sameFileAt(f *os.File, dir *os.File, name string) error {
 // beside it matches; a record that is not there is fs.ErrNotExist, as no holder has written
 // one.
 func readHolderAt(dir *os.File, name string) (Holder, error) {
-	read := func(name string) ([]byte, error) {
+	read := func(name string, limit int64) ([]byte, error) {
 		f, _, err := regularfile.OpenAt(dir, name)
 		if err != nil {
 			return nil, err
 		}
 		defer f.Close()
 
-		return regularfile.ReadAllLimited(f, f.Name(), maxHolderRecord)
+		return regularfile.ReadAllLimited(f, f.Name(), limit)
 	}
 
-	raw, err := read(name)
+	raw, err := read(name, maxHolderRecord)
 	if err != nil {
 		return Holder{}, err
 	}
@@ -512,7 +544,7 @@ func readHolderAt(dir *os.File, name string) (Holder, error) {
 		return Holder{}, err
 	}
 
-	idRaw, err := read(name + ".id")
+	idRaw, err := read(name+".id", maxHolderIDRecord)
 
 	return withIdentity(holder, idRaw, err)
 }
@@ -528,40 +560,49 @@ func withIdentity(holder Holder, raw []byte, readErr error) (Holder, error) {
 		return Holder{}, fmt.Errorf("the holder's identity could not be read: %w", readErr)
 	}
 
-	var (
-		pid      int
-		quoted   string
-		dev, ino uint64
-	)
-
-	line, ok := bytes.CutSuffix(raw, []byte("\n"))
-	if !ok || bytes.ContainsRune(line, '\n') {
-		return Holder{}, errors.New("the holder's identity is not one line")
+	body, ok := bytes.CutSuffix(raw, []byte("\n"))
+	if !ok {
+		return Holder{}, errors.New("the holder's identity does not end its line")
 	}
 
-	pidField, rest, _ := strings.Cut(string(line), " state_dir=")
-
-	if n, err := fmt.Sscanf(pidField, "pid=%d", &pid); err != nil || n != 1 {
-		return Holder{}, errors.New("the holder's identity names no pid")
+	// EVERY LINE ONE A HOLDER WRITES, at most a predecessor's and its own; the one that names
+	// the holder's record is its identity.
+	lines := strings.Split(string(body), "\n")
+	if len(lines) > 2 {
+		return Holder{}, errors.New("the holder's identity holds more lines than any holder writes")
 	}
 
-	var err error
-	if quoted, err = strconv.QuotedPrefix(rest); err != nil {
-		return Holder{}, errors.New("the holder's identity names no quoted state directory")
+	for _, line := range lines {
+		var (
+			pid      int
+			dev, ino uint64
+		)
+
+		pidField, rest, _ := strings.Cut(line, " state_dir=")
+
+		if n, err := fmt.Sscanf(pidField, "pid=%d", &pid); err != nil || n != 1 {
+			return Holder{}, errors.New("the holder's identity names no pid")
+		}
+
+		quoted, err := strconv.QuotedPrefix(rest)
+		if err != nil {
+			return Holder{}, errors.New("the holder's identity names no quoted state directory")
+		}
+
+		dir, err := strconv.Unquote(quoted)
+		if err != nil {
+			return Holder{}, errors.New("the holder's identity names no quoted state directory")
+		}
+
+		if n, err := fmt.Sscanf(rest[len(quoted):], " dev=%d ino=%d", &dev, &ino); err != nil || n != 2 ||
+			holderIDRecord(pid, dir, dirID{dev: dev, ino: ino, known: true}) != line+"\n" {
+			return Holder{}, errors.New("the holder's identity is not one a holder writes")
+		}
+
+		if pid == holder.PID && dir == holder.StateDir {
+			holder.id = dirID{dev: dev, ino: ino, known: true}
+		}
 	}
-
-	dir, _ := strconv.Unquote(quoted)
-
-	if n, err := fmt.Sscanf(rest[len(quoted):], " dev=%d ino=%d", &dev, &ino); err != nil || n != 2 ||
-		holderIDRecord(pid, dir, dirID{dev: dev, ino: ino, known: true}) != string(raw) {
-		return Holder{}, errors.New("the holder's identity is not one a holder writes")
-	}
-
-	if pid != holder.PID || dir != holder.StateDir {
-		return holder, nil
-	}
-
-	holder.id = dirID{dev: dev, ino: ino, known: true}
 
 	return holder, nil
 }
@@ -603,7 +644,7 @@ func readHolderFile(path string) (Holder, error) {
 		return Holder{}, err
 	}
 
-	idRaw, err := regularfile.ReadFile(path+".id", maxHolderRecord, regularfile.Options{NoFollow: true})
+	idRaw, err := regularfile.ReadFile(path+".id", maxHolderIDRecord, regularfile.Options{NoFollow: true})
 
 	return withIdentity(holder, idRaw, err)
 }

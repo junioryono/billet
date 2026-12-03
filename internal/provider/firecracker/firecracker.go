@@ -2218,12 +2218,8 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 	if !found {
 		// NO JAIL, BUT NOT NECESSARILY NOTHING. Claims outlive the jail they
 		// named, and a root clone is addressed independently by lease id. Its rules come
-		// off once what it held is gone, its tap and veth among them, as a Destroy with a
-		// jail takes them.
+		// off there, once what it held is gone (cleanupLifecycleOnly).
 		err := p.cleanupLifecycleOnly(ctx, id)
-		if err == nil {
-			p.detachEgress(ctx, id)
-		}
 
 		// NO JAIL IS NO VMM TO KEEP A NAMESPACE FOR: one this process still holds is let
 		// go, after the veth releaseOrphaned deleted while it was held.

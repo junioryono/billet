@@ -595,7 +595,6 @@ func detachScript(key string, kind Kind, listed bool, d dispatch) string {
 	}
 
 	if listed {
-
 		fmt.Fprintf(&s, "delete chain %s deny_%s\n", table, key)
 
 		for _, set := range []string{"allow", "cidr", "denied"} {

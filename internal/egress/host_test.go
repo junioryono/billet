@@ -51,8 +51,9 @@ type fakeNft struct {
 	// (composedGuard).
 	guardTable string
 	guests     string
-	// routedGuests answers a listing of the routed table's guests map, when set.
-	routedGuests string
+	// routedGuests answers a listing of the routed table's guests map, when set, and
+	// routedReplies its replies map.
+	routedGuests, routedReplies string
 	// owners and replies answer listings of those maps, with none empty.
 	owners, replies string
 	jobs            string
@@ -196,6 +197,8 @@ func (f *fakeNft) run(_ context.Context, script string, args ...string) ([]byte,
 		return []byte(f.guests), nil
 	case strings.Contains(call, "list map inet billet_egress_routed guests") && f.routedGuests != "":
 		return []byte(f.routedGuests), nil
+	case strings.Contains(call, "list map inet billet_egress_routed replies") && f.routedReplies != "":
+		return []byte(f.routedReplies), nil
 	case strings.Contains(call, "list map ip billet_egress_nat owners") && f.owners != "":
 		return []byte(f.owners), nil
 	case strings.Contains(call, "list map bridge billet_egress replies") && f.replies != "":

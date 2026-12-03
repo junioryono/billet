@@ -94,6 +94,8 @@ type attached struct {
 	// an inventory alone, with no file of this node's for it: a detach takes its rules off only
 	// on the proof found rules need, since a key is no proof they are this node's (#1296).
 	unproved bool
+	// reported says its report was kept, so one refused detach after another keeps it once.
+	reported bool
 	// unknown says nothing could tell whether these rules were a list, so the job's report says
 	// it had one and is incomplete, rather than nothing having been asked of it.
 	unknown bool
@@ -1429,13 +1431,30 @@ func (h *Host) clearName(ctx context.Context, a Attachment) error {
 		}
 	}
 
+	var running *attached
+
 	for _, l := range h.live {
 		if l.unproved && holds(l) {
 			judged = append(judged, l)
 		}
+
+		// A GUEST THIS NODE SERVES WHOSE RULES ALSO DISPATCH THE NAME, a stale second
+		// interface of its key: taking it off would take the running guest's rules too, on the
+		// interface it runs on, so the attach is refused and the name stays its.
+		if l.Key != a.Key && l.Interface != a.Interface && slices.Contains(l.also, a.Interface) {
+			running = l
+		}
 	}
 
 	h.mu.Unlock()
+
+	if running != nil {
+		err := fmt.Errorf("%w: %s also dispatches to %s, which runs on %s", ErrForeignRules, a.Interface, running.Key,
+			running.Interface)
+		h.refuseForeign(running, err)
+
+		return err
+	}
 
 	for _, f := range judged {
 		if err := h.mayClearFound(f, a); err != nil {
@@ -1577,6 +1596,17 @@ func (h *Host) nameClearable(iface string) error {
 	for _, f := range h.foundOnStart {
 		if !f.removalOnly && slices.Contains(f.interfaces(), iface) {
 			found = append(found, f)
+		}
+	}
+
+	for _, l := range h.live {
+		switch {
+		case l.unproved && slices.Contains(l.interfaces(), iface):
+			found = append(found, l)
+		case l.Interface != iface && slices.Contains(l.also, iface):
+			h.mu.Unlock()
+
+			return fmt.Errorf("%w: %s also dispatches to %s, which runs on %s", ErrNameHeld, iface, l.Key, l.Interface)
 		}
 	}
 
@@ -1946,15 +1976,34 @@ func (h *Host) Detach(ctx context.Context, key string) {
 				"its own or idle; a sweep takes them off once their device has gone", "guest", key,
 				"interface", judged.Interface, "error", err)
 
-			if judged.rec != nil {
+			// A LIVE GUEST BOOKED ON THE INVENTORY'S WORD GOES BACK TO WHAT WAS FOUND, its guest
+			// proved gone, for the sweeps to judge again; its report is kept once.
+			h.mu.Lock()
+			wasLive := h.live[key] == judged
+			if wasLive {
+				delete(h.live, key)
+				h.bookFoundLocked(judged)
+			}
+
+			report := judged.rec != nil && !judged.reported
+			judged.reported = judged.reported || report
+			h.mu.Unlock()
+
+			if wasLive && judged.fwd != nil {
+				judged.fwd.stop()
+			}
+
+			if report {
 				h.keep(key, judged.rec.freeze(counts{unread: true}))
 			}
 
 			return
 		}
 
-		own, _ := h.recordOf(key)
-		proved = !own
+		// PROVED BY A DEVICE'S ABSENCE unless this node's file names the guest: mayClearFound
+		// has just read that file, and one it could not tell of refused above.
+		own, err := h.recordOf(key)
+		proved = err != nil || !own
 	}
 
 	h.mu.Lock()
@@ -2061,7 +2110,14 @@ func (h *Host) remove(ctx context.Context, a *attached) error {
 
 // removeRules deletes a guest's rules and frees its mark, keeping its file.
 func (h *Host) removeRules(ctx context.Context, a *attached) error {
+	// RULES NO RECORD SAYS WERE OPEN TAKE A LIST'S OBJECTS WITH THEM, whatever their deny
+	// chain says: a flush that stopped partway can take the chain and leave the sets, which a
+	// later list under the key would add to. What is not there goes a statement at a time.
 	listed := h.listedOf(ctx, a)
+	if !listed && a.rec == nil {
+		file, err := h.readFile(a.Key)
+		listed = err != nil || file.Listed
+	}
 
 	// WHAT DISPATCHES TO IT, READ JUST BEFORE: nothing else of this process changes the maps
 	// while its caller holds the lifecycle lock, and no other process does while this one owns
@@ -2196,6 +2252,18 @@ func (h *Host) dispatchOf(ctx context.Context, a *attached) (dispatch, error) {
 	}
 
 	if d.replies, err = marks(family, name, "replies", "reply_"+a.Key); err != nil {
+		return d, err
+	}
+
+	// THE OTHER FAMILY'S REPLIES TOO, whose every mark is another guest's: a guest's reply
+	// chain is in its own family's table alone.
+	other := Routed
+	if a.Kind == Routed {
+		other = BridgePort
+	}
+
+	otherFamily, otherName, _ := strings.Cut(other.table(), " ")
+	if _, err = marks(otherFamily, otherName, "replies", ""); err != nil {
 		return d, err
 	}
 

@@ -12,6 +12,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 // maxIfName is the kernel's IFNAMSIZ limit, less the terminator. Every device name
@@ -75,18 +76,51 @@ func (p *Provider) createTap(ctx context.Context, tap string, uid int, jailID st
 	}
 
 	if _, err := p.run(ctx, ipBinary, []string{"link", "set", "dev", pending, "name", tap}); err != nil {
-		// A RENAME ONTO A NAME A DEVICE HOLDS IS REFUSED BY THE KERNEL (`File exists`,
-		// measured 2026-12-03), and that device is left alone.
-		if isDeviceExists(err) {
-			return fmt.Errorf("%w: %s is already a device on this host, so it is not billet's to use",
-				errTapTaken, joinCleanup(fmt.Errorf("%s", tap), p.deleteTap(ctx, pending)))
-		}
-
-		return fmt.Errorf("firecracker: give the network device %s its name %s: %w", pending, tap,
-			joinCleanup(err, p.deleteTap(ctx, pending)))
+		return p.settleRename(ctx, pending, tap, jailID, err)
 	}
 
 	return nil
+}
+
+// settleRename settles a rename of this jail's tap from pending onto tap that answered err,
+// by what the kernel's aliases say rather than by the answer: one whose process died after
+// the kernel renamed it has done so, and pending may by then be another launch's.
+//
+//   - tap carries this jail's alias: the rename happened, and the tap is made.
+//   - A device holds tap (`File exists`, measured 2026-12-03): the name is somebody else's;
+//     this jail's own device under pending is deleted, and only that one.
+//   - Anything else: this jail's own device under pending is deleted, and the failure said.
+//
+// A device under pending deleted only when its alias is this jail's, so another launch's is
+// never touched; one that could not be told, or would not go, is left for the unwind, which
+// judges both names by their aliases.
+func (p *Provider) settleRename(ctx context.Context, pending, tap, jailID string, renameErr error) error {
+	ours := p.tapAliasOf(jailID)
+
+	if alias, present, err := p.tapAlias(tap); err == nil && present && alias == ours {
+		return nil
+	}
+
+	cleanup := func() error {
+		alias, present, err := p.tapAlias(pending)
+
+		switch {
+		case err != nil:
+			return fmt.Errorf("whose device %s is could not be told: %w", pending, err)
+		case !present || alias != ours:
+			return nil
+		}
+
+		return p.deleteTap(ctx, pending)
+	}
+
+	if isDeviceExists(renameErr) {
+		return fmt.Errorf("%w: %w", errTapTaken, joinCleanup(fmt.Errorf("%s is already a device on this host, so "+
+			"it is not billet's to use", tap), cleanup()))
+	}
+
+	return fmt.Errorf("firecracker: give the network device %s its name %s: %w", pending, tap,
+		joinCleanup(renameErr, cleanup()))
 }
 
 // tapAliasOf is the alias a tap this deployment makes for the jail jailID carries: the
@@ -252,7 +286,13 @@ func (p *Provider) nameFree(ctx context.Context, tap string) (bool, error) {
 		return true, nil
 	}
 
+	// THE TAP'S NAME, AND THE WORKSPACE VETH ITS INDEX NAMES, either of which a launch may make.
 	err := p.egress.NameFree(ctx, tap, egress.BridgePort)
+	if err == nil {
+		if index, indexErr := tapIndex(tap); indexErr == nil {
+			err = p.egress.NameFree(ctx, workspacenet.LinkPrefix+strconv.Itoa(index), egress.Routed)
+		}
+	}
 
 	switch {
 	case err == nil:
