@@ -1,0 +1,75 @@
+package guest
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/cli"
+)
+
+// THE AGENT'S START REFUSES WHILE ITS HOME IS SETTLED FOR A STOP, and only until the
+// settle's deadline (#1316): a start queued at boot that runs after a settle answered never
+// starts the writer again before the VMM is stopped, and a marker a refused removal left
+// behind never keeps the agent down for good. Not parallel: it names the start's marker.
+func TestAnAgentStartRefusesWhileItsHomeIsSettledForAStop(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "agent-settled")
+
+	before := settledMarker
+	settledMarker = marker
+
+	t.Cleanup(func() { settledMarker = before })
+
+	start := func() error {
+		env := cli.Env{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, Stdin: strings.NewReader("")}
+
+		return agentStart(t.Context(), env, []string{"--checkout", t.TempDir(), "--name", "feature-x",
+			"--claude", installedAgent(t), "--user", "nobody-billet-test"})
+	}
+
+	// A SETTLE THAT FOUND NO AGENT, before this start queued at boot ran: the start it refuses
+	// is owed, its deadline kept, so a refused removal starts the agent.
+	deadline := strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10)
+	if err := os.WriteFile(marker, []byte(deadline+" idle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := start(); err == nil || !strings.Contains(err.Error(), "settled for its VM's stop") {
+		t.Fatalf("a start while its home is settled for a stop answered %v, want it refused", err)
+	}
+
+	if raw, err := os.ReadFile(marker); err != nil || string(raw) != deadline+" owed\n" {
+		t.Fatalf("the refused start left the marker %q (%v), want its start owed by %q", raw, err, deadline)
+	}
+
+	// PAST ITS DEADLINE: no stop is under way for that settle, and the start goes on to what
+	// comes after (here, an account the test host does not have).
+	if err := os.WriteFile(marker, []byte(strconv.FormatInt(time.Now().Add(-time.Minute).Unix(), 10)+"\n"),
+		0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := start(); err == nil || strings.Contains(err.Error(), "settled for its VM's stop") ||
+		!strings.Contains(err.Error(), "nobody-billet-test") {
+		t.Fatalf("a start after the settle's deadline answered %v, want it to go on to its account", err)
+	}
+
+	// THE LAPSED MARKER IS CLEARED by the start it no longer held back.
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Fatalf("a start past the settle's deadline left its marker (%v)", err)
+	}
+
+	// A MARKER THAT CANNOT BE LOOKED UP refuses, never taken as absent.
+
+	if err := os.Symlink(marker, marker); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := start(); err == nil || !strings.Contains(err.Error(), "whether the home was settled") {
+		t.Fatalf("a start whose marker could not be looked up answered %v, want it refused", err)
+	}
+}

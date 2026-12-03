@@ -372,7 +372,7 @@ type ReadOps interface {
 	ReadApplication(ctx context.Context, applicationID string) (ledgerdb.Application, error)
 	ReadStandingApplicationNamed(ctx context.Context, name string) (ledgerdb.Application, error)
 	ListApplications(ctx context.Context, arg ledgerdb.ListApplicationsParams) ([]ledgerdb.Application, error)
-	// The embed origins of a browser session's standing application (migration 113, #1026).
+	// The embed origins of a browser session's standing application (migration 114, #1026).
 	ReadBrowserSessionEmbedOrigins(ctx context.Context, sessionID string) ([]string, error)
 	CountStandingApplicationKeys(ctx context.Context, arg ledgerdb.CountStandingApplicationKeysParams) (int64, error)
 	ReadApplicationKey(ctx context.Context, keyID string) (ledgerdb.ReadApplicationKeyRow, error)
@@ -656,6 +656,7 @@ type WriteOps interface {
 	SetWorkspaceRemovalRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceRemovalRefusalParams) (int64, error)
 	SetWorkspaceClone(ctx context.Context, arg ledgerdb.SetWorkspaceCloneParams) (int64, error)
 	SetWorkspaceCheckoutBranch(ctx context.Context, arg ledgerdb.SetWorkspaceCheckoutBranchParams) (int64, error)
+	SetWorkspaceHomeUnsettled(ctx context.Context, arg ledgerdb.SetWorkspaceHomeUnsettledParams) (int64, error)
 	SetWorkspaceConversationHome(ctx context.Context, arg ledgerdb.SetWorkspaceConversationHomeParams) (int64, error)
 	RequestWorkspace(ctx context.Context, arg ledgerdb.RequestWorkspaceParams) (int64, error)
 	SetGoldenState(ctx context.Context, arg ledgerdb.SetGoldenStateParams) (int64, error)

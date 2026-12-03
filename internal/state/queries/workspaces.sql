@@ -21,7 +21,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
   FROM workspaces WHERE id = @id;
 
 -- name: ListWorkspaces :many
@@ -32,7 +32,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
   FROM workspaces
  WHERE (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -47,7 +47,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
   FROM workspaces
  WHERE owner_id = @owner_id AND owner_id > 0
    AND (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -62,7 +62,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id;
@@ -141,7 +141,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
   FROM workspaces
  WHERE owner_id = @owner_id AND owner_id > 0 AND conversation = @conversation AND conversation <> ''
    AND (CAST(@kept_only AS BIGINT) = 0 OR conversation_home <> '')
@@ -408,3 +408,10 @@ SELECT CAST(COUNT(*) AS BIGINT) FROM nodes n
 SELECT name, wire_version FROM nodes
  WHERE live = 1 AND decommissioned_at = '' AND golden_store = @store_id
  ORDER BY name;
+
+-- name: SetWorkspaceHomeUnsettled :execrows
+-- Why the last stop of a VMM of a workspace did not settle its owner's home (#1316), or
+-- empty when it did: what its node answered, in the closed set the caller held it to. An
+-- observation: it moves no epoch.
+UPDATE workspaces SET home_unsettled = @home_unsettled
+WHERE id = @id AND home_unsettled <> @home_unsettled;

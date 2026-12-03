@@ -1102,6 +1102,10 @@
         "additionalProperties": false,
         "description": "CreateWorkspaceRequest asks for a workspace.",
         "properties": {
+          "accept_unsettled": {
+            "description": "AcceptUnsettled resumes a conversation whose workspace was stopped before its home was written back, whose latest turns may be missing from the home (#1316): without it, such a resume is refused, saying why.",
+            "type": "boolean"
+          },
           "golden": {
             "description": "Golden is the golden to restore from; empty is the newest published golden of the repository.",
             "type": "string"
@@ -1213,6 +1217,10 @@
             "description": "Golden is the golden snapshot it was restored from.",
             "type": "string"
           },
+          "home_unsettled": {
+            "description": "HomeUnsettled is why its last stop did not write its owner's home back, in words, empty when it did or nothing was asked (#1316): the home may lack its guest's latest writes, its agent's conversation among them, and a resume of that conversation says so.",
+            "type": "string"
+          },
           "id": {
             "type": "string"
           },
@@ -1292,6 +1300,7 @@
           "destroyed_at",
           "forked_from",
           "golden",
+          "home_unsettled",
           "id",
           "idle_warned_at",
           "name",
