@@ -49,7 +49,7 @@ func TestACaptureVisibleButNotDurableKeepsItsDisk(t *testing.T) {
 
 			// A VISIBLE SNAPSHOT'S EVIDENCE COMES WITH THE ERROR, because a restore can
 			// already find it.
-			if want := h.capturedEvidence(t); evidence != want {
+			if want := h.capturedEvidence(t); restoreEvidence(evidence) != want || !carriesNothing(evidence) {
 				t.Errorf("Capture answered the evidence %+v with the error, want %+v", evidence, want)
 			}
 

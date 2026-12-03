@@ -1,8 +1,10 @@
 package alloc
 
 import (
+	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/config"
@@ -85,5 +87,29 @@ func TestAGoldensComponentsAreRecordedWithItsEvidenceOnce(t *testing.T) {
 	if err := a.RecordGoldenEvidenceWith(ctx, bID, epoch, wsHolder, wsDeployment, evidenceFor(g, bID),
 		&unknown); !errors.Is(err, ErrEvidenceRefused) {
 		t.Errorf("an unknown component answered %v, want ErrEvidenceRefused", err)
+	}
+
+	// A RECORD THAT DOES NOT READ, JSON's null among them: an error, never none and never an
+	// empty list, from a read of the golden and from every list that holds it.
+	for _, raw := range []string{"not json", "null", `{"claude-code":1}`} {
+		if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE goldens SET components = '`+raw+`' WHERE id = '`+gID+`'`)
+
+			return err
+		}); err != nil {
+			t.Fatalf("damage the golden's components: %v", err)
+		}
+
+		if back, err := a.Golden(ctx, gID); err == nil || !strings.Contains(err.Error(), "does not read") {
+			t.Errorf("a components record %q read as %v (%v), want an error", raw, back.Components, err)
+		}
+
+		if list, err := a.Goldens(ctx, true, 100); err == nil {
+			t.Errorf("a components record %q listed as %d goldens, want an error", raw, len(list))
+		}
+
+		if list, err := a.UnsettledGoldens(ctx); err == nil {
+			t.Errorf("a components record %q listed as %d unsettled goldens, want an error", raw, len(list))
+		}
 	}
 }

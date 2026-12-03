@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"slices"
 	"strings"
@@ -309,6 +310,11 @@ func (c *Client) Components(ctx context.Context, image, generation string,
 	if err := dec.Decode(&components); err != nil {
 		return GenerationComponents{}, false, fmt.Errorf("ceph: the %s record of %s@%s does not "+
 			"parse: %w", ComponentsKey, image, generation, err)
+	}
+	// ONE RECORD AND NOTHING AFTER IT: a record followed by anything is not one billet wrote.
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return GenerationComponents{}, false, fmt.Errorf("ceph: the %s record of %s@%s has "+
+			"something after it", ComponentsKey, image, generation)
 	}
 	if err := components.validate(); err != nil {
 		return GenerationComponents{}, false, fmt.Errorf("ceph: the %s record of %s@%s: %w",

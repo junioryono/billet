@@ -18,8 +18,9 @@ const MaxPreviewPorts = 64
 // wherever workspaces are configured.
 type WorkspaceNetwork struct {
 	// Egress is the allowlist, in a tier's grammar (ParseEgressEntry). Present means
-	// listed: `allow: []` reaches GitHub's runner endpoints and the node's own services
-	// and nothing else.
+	// listed: `allow: []` reaches GitHub's runner endpoints, the node's own services and
+	// the hosts of the coding agents a workspace's golden carries (OmitAgentHosts), and
+	// nothing else.
 	Egress *TierEgress `yaml:"egress"`
 	// PreviewPorts are the guest's TCP ports the relay may open a connection to, at
 	// most MaxPreviewPorts of them; empty admits none.
@@ -41,11 +42,21 @@ func (n *WorkspaceNetwork) UnmarshalYAML(value *yaml.Node) error {
 		return fmt.Errorf("line %d: server.workspaces.network must be a mapping", value.Line)
 	}
 
+	var seen []string
+
 	for i := 0; i+1 < len(value.Content); i += 2 {
 		key, val := value.Content[i], value.Content[i+1]
 		if val.Kind == yaml.AliasNode {
 			val = val.Alias
 		}
+
+		// A KEY TWICE IS REFUSED, never the last one read: a second omit_agent_hosts would
+		// otherwise silently undo the first.
+		if slices.Contains(seen, key.Value) {
+			return fmt.Errorf("line %d: server.workspaces.network names %q twice", key.Line, key.Value)
+		}
+
+		seen = append(seen, key.Value)
 
 		switch key.Value {
 		case "egress":
@@ -80,17 +91,19 @@ func (n *WorkspaceNetwork) UnmarshalYAML(value *yaml.Node) error {
 }
 
 // CheckWorkspaceNetwork refuses an allowlist or preview ports a workspace's node could
-// not apply: an entry ParseEgressEntry refuses, more than MaxEgressEntries entries,
-// an entry twice, or a preview port that is zero, repeated or past MaxPreviewPorts.
-// where names the block in each error.
+// not apply: an entry ParseEgressEntry refuses, more than MaxWorkspaceEgressEntries
+// entries (the rest of a node's MaxEgressEntries kept for its coding agents' hosts), an
+// entry twice, or a preview port that is zero, repeated or past MaxPreviewPorts. where
+// names the block in each error.
 func CheckWorkspaceNetwork(where string, allow []string, ports []uint16) []error {
 	var errs []error
 
 	// PAST ITS BOUND A LIST IS REFUSED WHOLE, and none of its entries read or quoted: a
 	// refusal's words stay as short as the bound they name.
-	if len(allow) > MaxEgressEntries {
-		return []error{fmt.Errorf("%s.egress.allow has %d entries, over the %d a workspace may have", where,
-			len(allow), MaxEgressEntries)}
+	if len(allow) > MaxWorkspaceEgressEntries {
+		return []error{fmt.Errorf("%s.egress.allow has %d entries, over the %d a workspace may have (%d of "+
+			"the %d its node applies are kept for its coding agents' hosts)", where, len(allow),
+			MaxWorkspaceEgressEntries, AgentHostsReserve, MaxEgressEntries)}
 	}
 
 	if len(ports) > MaxPreviewPorts {
@@ -156,8 +169,10 @@ func CheckOmitAgentHosts(where string, omit []ImageComponent) []error {
 }
 
 func agentComponentNames() string {
-	var names []string
-	for _, c := range AgentComponents() {
+	agents := AgentComponents()
+
+	names := make([]string, 0, len(agents))
+	for _, c := range agents {
 		names = append(names, string(c))
 	}
 

@@ -61,6 +61,38 @@ func TestAGoldensCodingAgentsAddTheirHosts(t *testing.T) {
 			allowances, err)
 	}
 
+	// A HOST AN ENTRY ALREADY REACHES IS NOT LISTED AGAIN: a wildcard above it, or the same
+	// name in another case.
+	covering := Network{Allow: []string{"*.anthropic.com", "API.OPENAI.COM"}}
+
+	got, allowances, err = covering.Effective(&both, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if slices.Contains(got.Allow, "api.anthropic.com") || slices.Contains(got.Allow, "api.openai.com") ||
+		!slices.Contains(got.Allow, "claude.ai") || !slices.Contains(got.Allow, "chatgpt.com") {
+		t.Errorf("a list already reaching api.anthropic.com and api.openai.com became %v", got.Allow)
+	}
+
+	if len(allowances) != 2 || !slices.Contains(allowances[0].Hosts, "api.anthropic.com") {
+		t.Errorf("the allowances are %+v, want every host each agent is given", allowances)
+	}
+
+	// AT A WORKSPACE'S OWN BOUND, EVERY AGENT STILL FITS: what is kept for their hosts holds them.
+	atBound := Network{}
+	for i := range config.MaxWorkspaceEgressEntries {
+		atBound.Allow = append(atBound.Allow, fmt.Sprintf("host%d.example.com", i))
+	}
+
+	if err := atBound.Check(); err != nil {
+		t.Fatalf("a list at a workspace's bound was refused: %v", err)
+	}
+
+	if _, _, err := atBound.Effective(&both, nil); err != nil {
+		t.Errorf("a list at a workspace's bound, with both agents, was refused: %v", err)
+	}
+
 	// PAST THE BOUND: refused, saying how to narrow it.
 	full := Network{}
 	for i := range config.MaxEgressEntries {

@@ -69,3 +69,36 @@ func TestOmitAgentHostsIsReadAndChecked(t *testing.T) {
 		}
 	}
 }
+
+// WHAT IS KEPT FOR THE AGENTS' HOSTS HOLDS ALL OF THEM (#1230), so a workspace's list within
+// its own bound and every agent its golden can carry never pass what a node applies.
+func TestTheReserveHoldsEveryAgentsHosts(t *testing.T) {
+	t.Parallel()
+
+	total := 0
+	for _, c := range AgentComponents() {
+		total += len(AgentHosts(c))
+	}
+
+	if total > AgentHostsReserve || MaxWorkspaceEgressEntries+AgentHostsReserve != MaxEgressEntries {
+		t.Errorf("the agents name %d hosts and %d are kept for them, of %d with %d a workspace's own", total,
+			AgentHostsReserve, MaxEgressEntries, MaxWorkspaceEgressEntries)
+	}
+}
+
+// A KEY OF THE WORKSPACES' NETWORK NAMED TWICE IS REFUSED, never read as its last: a second
+// omit_agent_hosts would otherwise undo the first.
+func TestAWorkspaceNetworkKeyTwiceIsRefused(t *testing.T) {
+	t.Parallel()
+
+	block := strings.Replace(goodWorkspaces, "  preview_ports: [3000, 8080]\n",
+		"  preview_ports: [3000, 8080]\n  omit_agent_hosts: [codex]\n  omit_agent_hosts: []\n", 1)
+	if block == goodWorkspaces {
+		t.Fatal("the good block has changed, so this edit tests nothing")
+	}
+
+	_, err := Load(writeConfig(t, workspacesYAML(block)))
+	if err == nil || !strings.Contains(err.Error(), `names "omit_agent_hosts" twice`) {
+		t.Errorf("a block naming omit_agent_hosts twice answered %v", err)
+	}
+}

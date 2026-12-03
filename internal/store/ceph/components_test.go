@@ -106,6 +106,7 @@ func TestAComponentsRecordThatDoesNotParseIsAnError(t *testing.T) {
 		"not json":      "left out: codeql",
 		"unknown field": `{"left_out":["codeql"],"installed":{},"pinned":true}`,
 		"invalid":       `{"left_out":[],"installed":{}}`,
+		"trailing":      `{"left_out":["codeql"],"installed":{}} {"left_out":[]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := componentsClient(t, func(context.Context, string, []string) ([]byte, error) {

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/junioryono/billet/internal/config"
 )
 
 // theApplication is a declaration as the first application writes one: two compose files and
@@ -450,7 +452,7 @@ func TestADeclarationAtItsBoundsReadsBack(t *testing.T) {
 	argv := "[x" + strings.Repeat(", "+quotes, 4) + "]"
 
 	list := func(prefix string) string {
-		names := make([]string, 256)
+		names := make([]string, config.MaxWorkspaceEgressEntries)
 		for i := range names {
 			names[i] = fmt.Sprintf("%s%03d-%s.example.com", prefix, i, strings.Repeat("e", 40))
 		}

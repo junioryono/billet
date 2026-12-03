@@ -532,10 +532,16 @@ func TestACapturesComponentsAreThoseThisBilletKnows(t *testing.T) {
 		t.Errorf("a capture that named none recorded %v", got)
 	}
 
-	named := []string{"codex", "gemini", "claude-code"}
+	named := []string{"codex", "claude-code"}
 	if got := knownComponents(&named); got == nil ||
 		!slices.Equal(*got, []config.ImageComponent{config.ComponentCodex, config.ComponentClaudeCode}) {
 		t.Errorf("a capture naming %v recorded %v", named, got)
+	}
+
+	// ONE NAME THIS BILLET DOES NOT KNOW: none recorded, never the list read past it.
+	unknown := []string{"codex", "gemini", "claude-code"}
+	if got := knownComponents(&unknown); got != nil {
+		t.Errorf("a capture naming %v recorded %v, want none", unknown, *got)
 	}
 
 	empty := []string{}

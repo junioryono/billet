@@ -536,8 +536,12 @@ func (a *Allocator) Goldens(ctx context.Context, includeRemoved bool, limit int)
 		}
 
 		for idx := range rows {
-			r := &rows[idx]
-			out = append(out, goldenFrom(*r))
+			g, err := goldenFrom(rows[idx])
+			if err != nil {
+				return err
+			}
+
+			out = append(out, g)
 		}
 
 		return nil
@@ -557,7 +561,12 @@ func (a *Allocator) PublishedGoldens(ctx context.Context) ([]workspace.Golden, e
 		}
 
 		for i := range rows {
-			out = append(out, goldenFrom(rows[i]))
+			g, err := goldenFrom(rows[i])
+			if err != nil {
+				return err
+			}
+
+			out = append(out, g)
 		}
 
 		return nil
@@ -577,8 +586,12 @@ func (a *Allocator) UnsettledGoldens(ctx context.Context) ([]workspace.Golden, e
 		}
 
 		for idx := range rows {
-			r := &rows[idx]
-			out = append(out, goldenFrom(*r))
+			g, err := goldenFrom(rows[idx])
+			if err != nil {
+				return err
+			}
+
+			out = append(out, g)
 		}
 
 		return nil
@@ -711,10 +724,24 @@ func readGoldenTx(ctx context.Context, q state.ReadOps, id string) (workspace.Go
 		return workspace.Golden{}, fmt.Errorf("alloc: read golden %s: %w", id, err)
 	}
 
-	return goldenFrom(row), nil
+	return goldenFrom(row)
 }
 
-func goldenFrom(r ledgerdb.Golden) workspace.Golden {
+// goldenFrom is a golden's row as billet reads it, or an error for a record of its
+// components that does not read: could-not-tell, never a golden that records none.
+func goldenFrom(r ledgerdb.Golden) (workspace.Golden, error) {
+	// NULL IS A GOLDEN THAT RECORDS NONE, which adds no agent's hosts.
+	var components *[]config.ImageComponent
+
+	if r.Components.Valid {
+		list, err := decodeComponents(r.Components.String)
+		if err != nil {
+			return workspace.Golden{}, fmt.Errorf("alloc: golden %s: %w", r.ID, err)
+		}
+
+		components = &list
+	}
+
 	return workspace.Golden{
 		ID: r.ID, Kind: workspace.GoldenKind(r.Kind), Scope: r.Scope, RepositoryID: r.RepositoryID, Image: r.Image, VCPU: int(r.Vcpu),
 		Memory:   config.ByteSize(r.Memory),
@@ -723,12 +750,12 @@ func goldenFrom(r ledgerdb.Golden) workspace.Golden {
 		RequestedBy: r.RequestedBy, CreatedAt: r.CreatedAt, PublishedAt: r.PublishedAt,
 		RetiredAt: r.RetiredAt, RemovedAt: r.RemovedAt, Detail: r.Detail, Network: r.Network,
 		Application: r.Application, ApplicationCommit: r.ApplicationCommit, ApplicationDigest: r.ApplicationDigest,
-		Components: decodeComponents(r.Components),
+		Components: components,
 		Evidence: workspace.GoldenEvidence{
 			Deployment: r.Deployment, Builder: r.BuilderCompute, Scope: r.Scope, Disk: r.Disk,
 			Fingerprint: r.Fingerprint, Record: r.RecordDigest, State: r.StateDigest, Memory: r.MemoryDigest,
 		},
-	}
+	}, nil
 }
 
 // encodeComponents is a golden's components as the ledger records them: NULL for nil, and
@@ -761,16 +788,12 @@ func encodeComponents(components *[]config.ImageComponent) (sql.NullString, erro
 	return sql.NullString{String: string(raw), Valid: true}, nil
 }
 
-// decodeComponents reads what encodeComponents wrote: nil for NULL, and nil for a value
-// that does not read, which records none rather than a guess.
-func decodeComponents(raw sql.NullString) *[]config.ImageComponent {
-	if !raw.Valid {
-		return nil
-	}
-
+// decodeComponents reads a value encodeComponents wrote, or refuses one that is not a JSON
+// list of names, JSON's null among them, never reading it as none or as an empty list.
+func decodeComponents(raw string) ([]config.ImageComponent, error) {
 	var names []string
-	if err := json.Unmarshal([]byte(raw.String), &names); err != nil {
-		return nil
+	if err := json.Unmarshal([]byte(raw), &names); err != nil || names == nil {
+		return nil, errors.New("its record of the components it carries does not read")
 	}
 
 	out := make([]config.ImageComponent, 0, len(names))
@@ -778,5 +801,5 @@ func decodeComponents(raw sql.NullString) *[]config.ImageComponent {
 		out = append(out, config.ImageComponent(n))
 	}
 
-	return &out
+	return out, nil
 }

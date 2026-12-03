@@ -116,15 +116,25 @@ type AgentAllowance struct {
 
 // Effective is n with the hosts of every coding agent components carries added (#1230),
 // outside the configured ceiling, except those omit names: what a workspace's node is asked
-// to apply. components nil is a golden that records none, and adds nothing. A host already
-// listed is not listed again; a union past MaxEgressEntries is refused in words. The
-// allowances say what was added, and what was omitted, for each agent carried.
+// to apply. components nil is a golden that records none, and adds nothing. A host an entry
+// already listed reaches (the same name in any case, or a wildcard above it) is not listed
+// again; a union past MaxEgressEntries, which a list within MaxWorkspaceEgressEntries never
+// reaches, is refused in words. The allowances say what each agent carried is given, all of
+// its hosts whether listed already or not, or that it was omitted.
 func (n Network) Effective(components *[]config.ImageComponent, omit []config.ImageComponent) (Network,
 	[]AgentAllowance, error,
 ) {
 	out := Network{Allow: slices.Clone(n.Allow), PreviewPorts: n.PreviewPorts}
 	if components == nil {
 		return out, nil, nil
+	}
+
+	var listed []config.EgressEntry
+
+	for _, raw := range out.Allow {
+		if e, err := config.ParseEgressEntry(raw); err == nil {
+			listed = append(listed, e)
+		}
 	}
 
 	var allowances []AgentAllowance
@@ -144,8 +154,14 @@ func (n Network) Effective(components *[]config.ImageComponent, omit []config.Im
 		allowances = append(allowances, AgentAllowance{Component: c, Hosts: hosts})
 
 		for _, h := range hosts {
-			if !slices.Contains(out.Allow, h) {
+			e, err := config.ParseEgressEntry(h)
+			if err != nil {
+				return Network{}, nil, fmt.Errorf("coding agent %s's host %q is no egress entry: %w", c, h, err)
+			}
+
+			if !slices.ContainsFunc(listed, func(l config.EgressEntry) bool { return l.Covers(e) }) {
 				out.Allow = append(out.Allow, h)
+				listed = append(listed, e)
 			}
 		}
 	}

@@ -540,20 +540,23 @@ func (c *Requests) omitAgentHosts() []config.ImageComponent {
 	return c.cfg.Network.OmitAgentHosts
 }
 
-// knownComponents are the components a capture's node named that this billet knows (#1230):
-// nil for a node that named none, and a name a newer build installed and this one does not
-// know left out, so it adds nothing rather than refusing the golden's record.
+// knownComponents are the components a capture's node named, as this billet records them
+// (#1230): nil, none recorded, for a node that named none or one that named any this billet
+// does not know, since a list read past a name is not the list the node meant; the golden
+// is recorded either way, and adds no agent's hosts.
 func knownComponents(names *[]string) *[]config.ImageComponent {
 	if names == nil {
 		return nil
 	}
 
-	known := []config.ImageComponent{}
+	known := make([]config.ImageComponent, 0, len(*names))
 
 	for _, n := range *names {
-		if config.IsImageComponent(n) {
-			known = append(known, config.ImageComponent(n))
+		if !config.IsImageComponent(n) {
+			return nil
 		}
+
+		known = append(known, config.ImageComponent(n))
 	}
 
 	return &known
@@ -594,6 +597,36 @@ func (c *Requests) withinConfigured(raw string) (workspace.Network, error) {
 	}
 
 	return recorded, nil
+}
+
+// startNetwork is the network a start of ws applies, or the refusal that ends it (refused),
+// or an error for a read that could not tell (err), which ends nothing. The workspace's own
+// network, only while the configuration still allows it: one recorded with none (a row from
+// before migration 89) is never started, its egress would be no list. And the hosts of every
+// coding agent its golden carries (#1230), outside the configured ceiling, unless the
+// operator omits them: added at every start from the golden's record, never recorded on the
+// workspace, so omitting an agent reaches every VMM started after.
+func (c *Controller) startNetwork(ctx context.Context, ws workspace.Workspace) (workspace.Network, error, error) {
+	network, err := c.withinConfigured(ws.Network)
+	if err != nil {
+		return workspace.Network{}, err, nil
+	}
+
+	if ws.GoldenID == "" {
+		return network, nil, nil
+	}
+
+	golden, err := c.alloc.Golden(ctx, ws.GoldenID)
+	if err != nil {
+		return workspace.Network{}, nil, err
+	}
+
+	network, _, err = network.Effective(golden.Components, c.omitAgentHosts())
+	if err != nil {
+		return workspace.Network{}, err, nil
+	}
+
+	return network, nil, nil
 }
 
 // checkRequested refuses a network a request names that a node could not apply or the

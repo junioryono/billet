@@ -108,7 +108,13 @@ func show(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	// ONE READ OF THE CONFIGURATION, which opens the ledger and says what a start omits.
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+
+	a, _, closeDB, err := app.OpenOperatorWith(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -140,7 +146,7 @@ func show(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	printWorkspace(env.Stdout, ws, computes, gens)
-	printAgentHosts(env.Stdout, agentHostsOf(ctx, a, ws, *cfgPath))
+	printAgentHosts(env.Stdout, agentHostsOf(ctx, a, ws, omitAgentHostsOf(cfg)))
 	printShares(env.Stdout, shares, events)
 
 	return nil
@@ -598,7 +604,7 @@ func describeNetwork(raw string) string {
 		return "unreadable: " + err.Error()
 	}
 
-	egress := "only GitHub's runner endpoints"
+	egress := "only GitHub's runner endpoints, and its golden's coding agents' hosts"
 	if len(n.Allow) > 0 {
 		egress = strings.Join(n.Allow, ", ")
 	}
@@ -841,9 +847,22 @@ func goldenComponents(components *[]config.ImageComponent) string {
 	return strings.Join(names, ",")
 }
 
-// agentHostsOf is the lines `show` says of the coding agents' hosts a workspace's starts add
-// to its egress (#1230), read from its golden and the configuration as a start reads them.
-func agentHostsOf(ctx context.Context, a *alloc.Allocator, ws workspace.Workspace, cfgPath string) []string {
+// omitAgentHostsOf is cfg's server.workspaces.network.omit_agent_hosts: none where it
+// configures no workspaces' network.
+func omitAgentHostsOf(cfg *config.Config) []config.ImageComponent {
+	if cfg.Server == nil || cfg.Server.Workspaces == nil || cfg.Server.Workspaces.Network == nil {
+		return nil
+	}
+
+	return cfg.Server.Workspaces.Network.OmitAgentHosts
+}
+
+// agentHostsOf is the lines `show` says of the coding agents' hosts a workspace's next start
+// adds to its egress (#1230), from its golden, its recorded network and the configuration
+// read now, as that start reads them; a VMM running now was given what its own start read.
+func agentHostsOf(ctx context.Context, a *alloc.Allocator, ws workspace.Workspace,
+	omit []config.ImageComponent,
+) []string {
 	if ws.GoldenID == "" {
 		return nil
 	}
@@ -854,33 +873,28 @@ func agentHostsOf(ctx context.Context, a *alloc.Allocator, ws workspace.Workspac
 	}
 
 	if g.Components == nil {
-		return agentHostLines(g, nil)
+		return agentHostLines(g, workspace.Network{}, nil)
 	}
 
-	var omit []config.ImageComponent
-
-	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		return []string{fmt.Sprintf("could not tell: the configuration could not be read: %v", err)}
-	}
-
-	if cfg.Server.Workspaces != nil && cfg.Server.Workspaces.Network != nil {
-		omit = cfg.Server.Workspaces.Network.OmitAgentHosts
-	}
-
-	return agentHostLines(g, omit)
-}
-
-// agentHostLines is what a golden's starts add for its coding agents, as `show` says it.
-func agentHostLines(g workspace.Golden, omit []config.ImageComponent) []string {
-	if g.Components == nil {
-		return []string{fmt.Sprintf("none: golden %s records no components (captured before billet recorded "+
-			"them, or its node could not tell); build it again for its agents' hosts", g.ID)}
-	}
-
-	_, allowances, err := workspace.Network{}.Effective(g.Components, omit)
+	network, err := workspace.ParseNetwork(ws.Network)
 	if err != nil {
 		return []string{fmt.Sprintf("could not tell: %v", err)}
+	}
+
+	return agentHostLines(g, network, omit)
+}
+
+// agentHostLines is what the next start of a workspace with network, from g, adds for its
+// golden's coding agents, as `show` says it.
+func agentHostLines(g workspace.Golden, network workspace.Network, omit []config.ImageComponent) []string {
+	if g.Components == nil {
+		return []string{fmt.Sprintf("none: golden %s records no components (captured before billet recorded "+
+			"them, or by a node too old to say them); build it again for its agents' hosts", g.ID)}
+	}
+
+	_, allowances, err := network.Effective(g.Components, omit)
+	if err != nil {
+		return []string{fmt.Sprintf("refused: its next start would be refused: %v", err)}
 	}
 
 	if len(allowances) == 0 {
@@ -896,8 +910,8 @@ func agentHostLines(g workspace.Golden, omit []config.ImageComponent) []string {
 			continue
 		}
 
-		lines = append(lines, fmt.Sprintf("%s: %s (added outside server.workspaces.network.egress)", al.Component,
-			strings.Join(al.Hosts, ", ")))
+		lines = append(lines, fmt.Sprintf("%s: %s (added at its next start, outside "+
+			"server.workspaces.network.egress)", al.Component, strings.Join(al.Hosts, ", ")))
 	}
 
 	return lines

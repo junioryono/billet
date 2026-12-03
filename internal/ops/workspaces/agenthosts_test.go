@@ -1,6 +1,7 @@
 package workspaces
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -15,7 +16,7 @@ func TestShowSaysWhatAGoldensAgentsAdd(t *testing.T) {
 	t.Parallel()
 
 	carried := []config.ImageComponent{config.ComponentClaudeCode, config.ComponentCodex}
-	lines := agentHostLines(workspace.Golden{ID: "g1", Components: &carried},
+	lines := agentHostLines(workspace.Golden{ID: "g1", Components: &carried}, workspace.Network{},
 		[]config.ImageComponent{config.ComponentCodex})
 
 	if len(lines) != 2 || !strings.HasPrefix(lines[0], "claude-code: api.anthropic.com") ||
@@ -23,15 +24,27 @@ func TestShowSaysWhatAGoldensAgentsAdd(t *testing.T) {
 		t.Errorf("a golden carrying claude-code and an omitted codex is shown as %q", lines)
 	}
 
-	if lines := agentHostLines(workspace.Golden{ID: "g1"}, nil); len(lines) != 1 ||
+	if lines := agentHostLines(workspace.Golden{ID: "g1"}, workspace.Network{}, nil); len(lines) != 1 ||
 		!strings.Contains(lines[0], "golden g1 records no components") {
 		t.Errorf("a golden recording no components is shown as %q", lines)
 	}
 
 	none := []config.ImageComponent{config.ComponentFirefox}
-	if lines := agentHostLines(workspace.Golden{ID: "g1", Components: &none}, nil); len(lines) != 1 ||
+	if lines := agentHostLines(workspace.Golden{ID: "g1", Components: &none}, workspace.Network{}, nil); len(lines) != 1 ||
 		lines[0] != "none: its golden carries no coding agent" {
 		t.Errorf("a golden carrying no agent is shown as %q", lines)
+	}
+
+	// JUDGED AGAINST THE WORKSPACE'S OWN LIST, as its next start is: one its golden's agents
+	// would take past the bound is said to be refused, never shown as hosts added.
+	full := workspace.Network{}
+	for i := range config.MaxEgressEntries {
+		full.Allow = append(full.Allow, fmt.Sprintf("host%d.example.com", i))
+	}
+
+	if lines := agentHostLines(workspace.Golden{ID: "g1", Components: &carried}, full, nil); len(lines) != 1 ||
+		!strings.HasPrefix(lines[0], "refused: its next start would be refused") {
+		t.Errorf("a workspace whose list its agents' hosts would take past the bound is shown as %q", lines)
 	}
 
 	if got := goldenComponents(nil); got != "-" {
