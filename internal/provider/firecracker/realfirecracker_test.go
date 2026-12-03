@@ -761,3 +761,88 @@ func freshLease(t *testing.T) string {
 
 	return id
 }
+
+// A LAUNCH ON A NAME ANOTHER'S TAP HOLDS IS REFUSED BEFORE ANY RULE OR BRIDGE TOUCHES IT,
+// AND THE NEXT LAUNCH TAKES THE NEXT NAME (#1308, #1298), against the real kernel and
+// jailer: a tap under the first name, owned by this sandbox's first jail uid as another
+// deployment's on the same range is, refuses the launch with the device left as it was
+// (its owner and its lack of an alias); its name stays claimed while the device is there,
+// so the next launch gets bt-1, named by its deployment's and jail's alias, and its destroy
+// takes bt-1 and leaves bt-0.
+func TestRealFirecrackerLaunchesBesideATapNameAnotherDeviceHolds(t *testing.T) {
+	env := requireRealHost(t)
+
+	p, err := New(selftestDeployment, env.cfg, env.disk, WithBootWait(20*time.Second))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	taken := tapPrefix + "0"
+
+	if out, err := exec.CommandContext(t.Context(), "ip", "tuntap", "add", "dev", taken, "mode", "tap", "user",
+		strconv.Itoa(env.cfg.JailUIDMin)).CombinedOutput(); err != nil {
+		t.Fatalf("make another's tap %s: %v: %s", taken, err, out)
+	}
+
+	t.Cleanup(func() {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if out, err := exec.CommandContext(ctx, "ip", "link", "del", "dev", taken).CombinedOutput(); err != nil {
+			t.Errorf("remove the tap %s this test made: %v: %s", taken, err, out)
+		}
+	})
+
+	spec := func(name string) provider.Spec {
+		return provider.Spec{
+			Name: name, Image: env.image, VCPU: 1, Memory: 512 * config.MiB, Command: []string{"./run.sh"},
+			Trust: provider.TrustTrusted, JITConfig: "not-a-real-registration",
+		}
+	}
+
+	refused := provider.InstanceName(env.lease)
+	t.Cleanup(func() { destroyWithin(t, p, refused, "cleanup") })
+
+	if _, err := p.Launch(t.Context(), spec(refused)); !errors.Is(err, errTapTaken) {
+		t.Fatalf("a launch on a name another's tap holds = %v, want it refused as taken", err)
+	}
+
+	owner, present, err := sysTapOwner(taken)
+	if err != nil || !present || owner != env.cfg.JailUIDMin {
+		t.Fatalf("another's tap after the refused launch: present %t, owner %d (%v), want it as it was", present,
+			owner, err)
+	}
+
+	if alias, _, err := sysTapAlias(taken); err != nil || alias != "" {
+		t.Fatalf("another's tap was named %q (%v) by a launch that did not make it", alias, err)
+	}
+
+	next := provider.InstanceName(freshLease(t))
+	t.Cleanup(func() { destroyWithin(t, p, next, "cleanup") })
+
+	if _, err := p.Launch(t.Context(), spec(next)); err != nil {
+		t.Fatalf("the next launch: %v", err)
+	}
+
+	res, err := resourcesOf(p.jailFor(next))
+	if err != nil || res.Tap != tapPrefix+"1" {
+		t.Fatalf("the next launch's tap = %q (%v), want %s1", res.Tap, err, tapPrefix)
+	}
+
+	if alias, present, err := sysTapAlias(res.Tap); err != nil || !present || alias != p.tapAliasOf(next) {
+		t.Fatalf("the next launch's tap %s is named %q (present %t, %v), want %s", res.Tap, alias, present, err,
+			p.tapAliasOf(next))
+	}
+
+	if _, err := p.Destroy(t.Context(), next); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+
+	if _, present, err := sysTapOwner(res.Tap); err != nil || present {
+		t.Errorf("the next launch's tap %s is still there after its destroy (%v)", res.Tap, err)
+	}
+
+	if _, present, err := sysTapOwner(taken); err != nil || !present {
+		t.Errorf("another's tap %s went with a destroy that was not its own (%v)", taken, err)
+	}
+}

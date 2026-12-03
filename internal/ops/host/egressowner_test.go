@@ -96,6 +96,29 @@ func TestTheCheckSaysWhoOwnsTheEgressTables(t *testing.T) {
 			owned: egressOwnership{state: mine, foreignErr: errors.New("nft: permission denied")}, tiers: listed,
 			wantErr: true, wantSaid: []string{"holds no record of could not be told", "nft: permission denied"},
 		},
+		// ONE RECORD THAT COULD NOT BE READ IS ITS OWN RULE'S COULD-NOT-TELL (#1297): a node that
+		// would take the tables judges it by its device; the owner refuses only its name.
+		"a record that could not be read, its device there, by a node that would take them": {
+			owned: egressOwnership{foreign: []egress.ForeignRule{{Key: "billet-0123456789abcdef", Interface: "bt-7",
+				Present: true, RecordErr: errors.New("unexpected end of JSON input")}}},
+			tiers: listed, wantErr: true, wantIs: egress.ErrTablesInUse,
+			wantSaid: []string{"whose record here could not be read", "unexpected end of JSON input"},
+		},
+		"a record that could not be read, its device gone, by a node that would take them": {
+			owned: egressOwnership{foreign: []egress.ForeignRule{{Key: "billet-0123456789abcdef", Interface: "bt-7",
+				RecordErr: errors.New("unexpected end of JSON input")}}},
+			tiers: listed, wantSaid: []string{"whose record here could not be read"},
+		},
+		"a record that could not be read, by the owner": {
+			owned: egressOwnership{state: mine, foreign: []egress.ForeignRule{{Key: "billet-0123456789abcdef",
+				Interface: "bt-7", Present: true, RecordErr: errors.New("unexpected end of JSON input")}}},
+			tiers: listed, wantSaid: []string{"a launch given that name is refused"},
+		},
+		// THE BOUND A NODE'S START APPLIES TO ITS RECORD (#1297).
+		"a state directory the record cannot name": {
+			owned: egressOwnership{state: mine, recordErr: errors.New("too long to name in the exclusion's record")},
+			tiers: listed, wantErr: true, wantSaid: []string{"could not take the egress tables", "too long"},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

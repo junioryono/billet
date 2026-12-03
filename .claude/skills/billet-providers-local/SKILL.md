@@ -39,7 +39,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A guest's balloon only reports, and only where the node asks (#753).**
 - **A golden is captured only from a golden build at its hold, and a fork is released only once it runs with its own metadata (#508).**
 - **A fork is proved unique before it is released, never after (#938, 2026-12-01).**
-- **A guest's network policy goes on its tap's name before the tap exists, and comes off only on proof it is gone.**
+- **A guest's tap is made, down, on no bridge and named as its jail's, before its policy goes on its name; it is bridged only after, and its rules come off only on proof it is gone (#1308).**
 - **A workspace is a fork in a network namespace of its own, made before its VMM and unmade only after it (#510, `workspace.go`).**
 - **A root disk on a thin pool is a volume over a per-node read-only origin clone, recorded before it is made and removed only once its table proves it the pool's (ADR-033).**
 - **A frame to a link-local MAC never reaches the bridge's prerouting hook, so no rule there sees it.**

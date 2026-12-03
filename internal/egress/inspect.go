@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,9 @@ type ForeignRule struct {
 	// PresentErr that it could not be told. Set by ForeignRules alone.
 	Present    bool
 	PresentErr error
+	// RecordErr says this node's record of the guest could not be read, so whether these
+	// rules are its own could not be told: they are judged as another's.
+	RecordErr error
 }
 
 // ForeignRules lists, changing nothing, the guests whose rules the network namespace's
@@ -41,18 +45,68 @@ func ForeignRules(ctx context.Context, stateDir string) ([]ForeignRule, error) {
 }
 
 func foreignRules(ctx context.Context, run runFunc, stateDir string) ([]ForeignRule, error) {
+	dispatched, err := dispatchedNames(ctx, run)
+	if err != nil {
+		return nil, err
+	}
+
 	var foreign []ForeignRule
 
-	for _, kind := range []Kind{BridgePort, Routed} {
-		family, name, _ := strings.Cut(kind.table(), " ")
+	seen := map[string]bool{}
 
-		out, err := run(ctx, "", "-j", "list", "map", family, name, "guests")
+	for _, n := range dispatched {
+		if seen[n.key+" "+n.iface] {
+			continue
+		}
+
+		seen[n.key+" "+n.iface] = true
+
+		// ONE RECORD THAT CANNOT BE READ MAKES ITS OWN RULE COULD-NOT-TELL, never the whole
+		// list (#1297): it is judged as another's, by its device.
+		_, err := readRecord(stateDir, n.key)
+
+		switch {
+		case err == nil:
+		case errors.Is(err, fs.ErrNotExist):
+			foreign = append(foreign, ForeignRule{Key: n.key, Interface: n.iface})
+		default:
+			foreign = append(foreign, ForeignRule{Key: n.key, Interface: n.iface,
+				RecordErr: fmt.Errorf("egress: read the record of %s: %w", n.key, err)})
+		}
+	}
+
+	slices.SortFunc(foreign, func(a, b ForeignRule) int {
+		return cmp.Or(strings.Compare(a.Interface, b.Interface), strings.Compare(a.Key, b.Key))
+	})
+
+	return foreign, nil
+}
+
+// dispatchedName is an interface a keyed map dispatches to a guest's chains, and whose.
+type dispatchedName struct {
+	key, iface string
+	kind       Kind
+}
+
+// dispatchedNames is every interface the tables dispatch to a guest by name: each kind's
+// guests map, and the bridge's ports map, which a flush that stopped partway can leave alone
+// (#1296). A map that is not there holds nothing; one that cannot be read is an error.
+func dispatchedNames(ctx context.Context, run runFunc) ([]dispatchedName, error) {
+	var names []dispatchedName
+
+	for _, m := range []struct {
+		kind         Kind
+		name, prefix string
+	}{{BridgePort, "guests", "job_"}, {BridgePort, "ports", "fwd_"}, {Routed, "guests", "job_"}} {
+		family, table, _ := strings.Cut(m.kind.table(), " ")
+
+		out, err := run(ctx, "", "-j", "list", "map", family, table, m.name)
 		if absent(err) {
 			continue
 		}
 
 		if err != nil {
-			return nil, fmt.Errorf("egress: read the guests of %s: %w", kind.table(), err)
+			return nil, fmt.Errorf("could not read this node's firewall tables: %w", err)
 		}
 
 		elements, err := parseVerdictMap(out)
@@ -66,24 +120,14 @@ func foreignRules(ctx context.Context, run runFunc, stateDir string) ([]ForeignR
 				return nil, fmt.Errorf("egress: an interface in nft's map: %w", err)
 			}
 
-			key := strings.TrimPrefix(e.target, "job_")
-			if !keyRe.MatchString(key) {
-				return nil, fmt.Errorf("egress: %q in nft's map does not name a guest", e.target)
+			key, ok := strings.CutPrefix(e.target, m.prefix)
+			if !ok || !keyRe.MatchString(key) {
+				return nil, fmt.Errorf("egress: %q in nft's %s map does not name a guest", e.target, m.name)
 			}
 
-			_, err := readRecord(stateDir, key)
-
-			switch {
-			case err == nil:
-			case errors.Is(err, fs.ErrNotExist):
-				foreign = append(foreign, ForeignRule{Key: key, Interface: iface})
-			default:
-				return nil, fmt.Errorf("egress: read the record of %s: %w", key, err)
-			}
+			names = append(names, dispatchedName{key: key, iface: iface, kind: m.kind})
 		}
 	}
 
-	slices.SortFunc(foreign, func(a, b ForeignRule) int { return strings.Compare(a.Interface, b.Interface) })
-
-	return foreign, nil
+	return names, nil
 }
