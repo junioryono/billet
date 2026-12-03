@@ -195,7 +195,11 @@ type Controller struct {
 	// heldResumes are the starts resuming a conversation a host took and that are held,
 	// for a process that cannot be told or a home the deployment no longer gives, each
 	// said once (#1037).
-	heldResumes    map[string]bool
+	heldResumes map[string]bool
+	// heldDispatched is when each held dispatched start's host was last asked what it
+	// became (dispatchedStartAnswerLost), whatever it answered, so it is asked at most once
+	// each findEvery, and whether its hold was said, once a hold (#1380).
+	heldDispatched map[string]heldStart
 	startHomeRetry map[string]startRetry
 	// homeRevokeSpent is the wall-clock time this pass has spent revoking keys owed their
 	// revocation, and homeRevokeRetry when each that failed is asked again (homes.go).
@@ -278,6 +282,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		homeProbes:      map[string]homeProbed{},
 		startHomes:      map[string]startHomeMade{},
 		heldResumes:     map[string]bool{},
+		heldDispatched:  map[string]heldStart{},
 		startHomeRetry:  map[string]startRetry{},
 		homeRevokeRetry: map[string]startRetry{},
 		cloneAsked:      map[string]time.Time{}, cloneUnanswered: map[string]int{},
@@ -1400,4 +1405,11 @@ func generationEvidence(e workspace.GenerationEvidence) *nodeapi.GenerationEvide
 		Workspace: e.Workspace, Generation: e.Generation, Source: e.Source, Fingerprint: e.Fingerprint,
 		Record: e.Record, State: e.State, Memory: e.Memory, SystemSnap: e.SystemSnap, VolumeSnap: e.VolumeSnap,
 	}
+}
+
+// heldStart is when a held dispatched start's host was last asked what it became, and
+// whether its hold has been said.
+type heldStart struct {
+	asked time.Time
+	said  bool
 }
