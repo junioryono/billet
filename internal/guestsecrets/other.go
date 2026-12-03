@@ -36,6 +36,12 @@ func (s *Store) HoldToken([]byte) TokenAnswer {
 // Place refuses outside a Linux guest.
 func (s *Store) Place(string) (int, error) { return 0, errNotLinux }
 
+// Drop refuses outside a Linux guest.
+func (s *Store) Drop() error { return errNotLinux }
+
+// Dropped cannot tell outside a Linux guest.
+func Dropped(string) (bool, error) { return false, errNotLinux }
+
 // Listen refuses outside a Linux guest.
 func Listen() (*os.File, error) { return nil, errNotLinux }
 

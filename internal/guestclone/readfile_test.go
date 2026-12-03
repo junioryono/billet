@@ -1,0 +1,90 @@
+package guestclone
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+// A FILE IS READ AS ITS COMMIT STORES IT (#518): the blob, never the work tree's copy that
+// the repository's attributes rewrote, and never what a link names; a path the commit
+// holds no regular file at is ErrNoFile, and a file past the bound is refused.
+func TestAFileIsReadAsItsCommitStoresIt(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("git runs as the checkout's owner, which a test run as root is not")
+	}
+
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git on this host")
+	}
+
+	dir := checkout(t)
+	gitIn(t, dir, "init", "-q", "-b", "main")
+
+	stored := []byte("version: 1\nlines: lf\n")
+
+	write := func(name string, body []byte) {
+		t.Helper()
+
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(filepath.Join(dir, name), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(".billet/golden.yaml", stored)
+	write("large", bytes.Repeat([]byte("x"), MaxRead+1))
+	write("sub/file", []byte("inside"))
+
+	if err := os.Symlink("../large", filepath.Join(dir, ".billet", "link.yaml")); err != nil {
+		t.Fatal(err)
+	}
+
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-q", "-m", "files")
+	commit := gitIn(t, dir, "rev-parse", "HEAD")
+
+	// THE WORK TREE REWRITTEN AFTER THE COMMIT: what a checkout's attributes or its owner may
+	// leave there is not what the commit holds.
+	write(".billet/golden.yaml", []byte("version: 1\r\nlines: crlf\r\n"))
+
+	opts := Options{Git: gitPath}
+
+	got, err := ReadFile(t.Context(), dir, commit, ".billet/golden.yaml", opts)
+	if err != nil || !bytes.Equal(got, stored) {
+		t.Fatalf("ReadFile = %q, %v, want the stored %q", got, err, stored)
+	}
+
+	for name, want := range map[string]error{
+		".billet/link.yaml": ErrNoFile,
+		".billet/none.yaml": ErrNoFile,
+		"sub":               ErrNoFile,
+	} {
+		if _, err := ReadFile(t.Context(), dir, commit, name, opts); !errors.Is(err, want) {
+			t.Errorf("ReadFile(%s) = %v, want %v", name, err, want)
+		}
+	}
+
+	if _, err := ReadFile(t.Context(), dir, commit, "large", opts); err == nil || errors.Is(err, ErrNoFile) {
+		t.Errorf("a file past the bound: ReadFile = %v, want it refused as no answer", err)
+	}
+
+	for _, name := range []string{"../x", "/etc/passwd", "a//b", ""} {
+		if _, err := ReadFile(t.Context(), dir, commit, name, opts); err == nil || errors.Is(err, ErrNoFile) {
+			t.Errorf("ReadFile(%q) = %v, want it refused before git is asked", name, err)
+		}
+	}
+
+	if _, err := ReadFile(t.Context(), dir, "main", ".billet/golden.yaml", opts); err == nil {
+		t.Error("a file read by a branch's name, not a whole commit, was answered")
+	}
+}
