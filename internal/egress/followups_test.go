@@ -796,30 +796,39 @@ func TestARunningGuestWhoseRulesAlsoHoldANameKeepsThem(t *testing.T) {
 func TestAMarkTheOtherFamilysRepliesKeyIsKept(t *testing.T) {
 	t.Parallel()
 
-	f := newFakeNft()
-	h := preparedHost(t, f)
+	// A JUMP, AND A VERDICT nft LISTS WITHOUT A JUMP'S TARGET, which is no less another's.
+	for name, verdict := range map[string]string{
+		"jump": `{"jump":{"target":"reply_billet-fedcba9876543210"}}`,
+		"goto": `{"goto":{"target":"reply_billet-fedcba9876543210"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
-		t.Fatal(err)
-	}
+			f := newFakeNft()
+			h := preparedHost(t, f)
 
-	mark := h.live[guestKey].mark
+			if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+				t.Fatal(err)
+			}
 
-	f.mu.Lock()
-	f.jobs = fmt.Sprintf(`{"nftables":[{"map":{"elem":[[%d,{"jump":{"target":"dns_%s"}}]]}}]}`, mark, guestKey)
-	f.routedReplies = fmt.Sprintf(`{"nftables":[{"map":{"elem":[[%d,{"jump":{"target":"reply_billet-fedcba9876543210"}}]]}}]}`,
-		mark)
-	f.forgotten = nil
-	f.mu.Unlock()
+			mark := h.live[guestKey].mark
 
-	h.Detach(t.Context(), guestKey)
+			f.mu.Lock()
+			f.jobs = fmt.Sprintf(`{"nftables":[{"map":{"elem":[[%d,{"jump":{"target":"dns_%s"}}]]}}]}`, mark, guestKey)
+			f.routedReplies = fmt.Sprintf(`{"nftables":[{"map":{"elem":[[%d,%s]]}}]}`, mark, verdict)
+			f.forgotten = nil
+			f.mu.Unlock()
 
-	if slices.Contains(f.forgotten, mark) {
-		t.Error("a mark the other family's replies key had its connections forgotten")
-	}
+			h.Detach(t.Context(), guestKey)
 
-	if _, held := h.slots[mark]; !held {
-		t.Error("a mark the other family's replies key was freed for the next guest")
+			if slices.Contains(f.forgotten, mark) {
+				t.Error("a mark the other family's replies key had its connections forgotten")
+			}
+
+			if _, held := h.slots[mark]; !held {
+				t.Error("a mark the other family's replies key was freed for the next guest")
+			}
+		})
 	}
 }
 
@@ -883,10 +892,22 @@ func TestARefusedDetachPutsAnUnprovedGuestBackForTheSweeps(t *testing.T) {
 		t.Fatal("a refused detach asked again kept its report a second time")
 	}
 
+	// AN INVENTORY TAKEN BEFORE THE DETACH serves it no more.
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if h.live[guestKey] != nil {
+		t.Fatal("an inventory taken before a refused detach served its guest again")
+	}
+
+	// ITS DEVICE GONE, THE DETACH ASKED AGAIN TAKES ITS RULES OFF, and keeps no report again.
 	gone.Store(true)
-	h.Reconcile(t.Context(), map[string]bool{})
+	h.Detach(t.Context(), guestKey)
 
 	scriptWith(t, f, "delete chain bridge billet_egress job_"+guestKey)
+
+	if _, ok := h.Take(guestKey); ok {
+		t.Fatal("a detach after a refused one kept the report a second time")
+	}
 }
 
 // AN IDENTITY RECORD HOLDING A PREDECESSOR'S LINE BESIDE A HOLDER'S IS READ BY THE LINE THAT
@@ -911,6 +932,12 @@ func TestAnIdentityRecordIsReadByTheLineThatNamesTheHolder(t *testing.T) {
 		if err != nil || h.id != want {
 			t.Errorf("the holder pid %d read from both lines = %+v, %v, want identity %+v", pid, h, err, want)
 		}
+	}
+
+	// TWO LINES NAMING THE RECORD WITH TWO IDENTITIES record none.
+	tied := holderIDRecord(7, dir, id) + holderIDRecord(7, dir, other)
+	if h, err := withIdentity(Holder{PID: 7, StateDir: dir}, []byte(tied), nil); err != nil || h.id.known {
+		t.Errorf("a record named by two lines of two identities = %+v, %v, want no identity", h, err)
 	}
 
 	three := both + holderIDRecord(9, dir, id)
@@ -938,4 +965,144 @@ func TestAnIdentityRecordIsReadByTheLineThatNamesTheHolder(t *testing.T) {
 	if err != nil || string(raw) != holderIDRecord(os.Getpid(), dir, id) {
 		t.Fatalf("the identity record after a take = %q, %v, want its own line alone", raw, err)
 	}
+}
+
+// A GUEST ADOPTED FROM RULES ON TWO NAMES RUNS ON THE ONE ITS FILE NAMES, AND KEEPS THE OTHER
+// (#1296): whichever order the kernel lists them in, another guest is not given the stale one,
+// and its attach there is refused rather than taking the running guest's rules.
+func TestAnAdoptedGuestKeepsEveryNameItsRulesHold(t *testing.T) {
+	t.Parallel()
+
+	for _, order := range [][]string{{guestTap, "bt-2"}, {"bt-2", guestTap}} {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			t.Parallel()
+
+			f := newFakeNft()
+			aFoundGuest(f, 0xb1e70009)
+			f.guests = guestsMap(order[0], "job_"+guestKey, order[1], "job_"+guestKey)
+
+			h := aHost(t, f)
+			keepFile(t, h, aGuest(), listed(t, "example.com"))
+			h.Prepare(t.Context())
+			h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+			a := h.live[guestKey]
+			if a == nil || a.Interface != guestTap || !slices.Contains(a.also, "bt-2") {
+				t.Fatalf("the adopted guest = %+v, want it on %s with bt-2 kept", a, guestTap)
+			}
+
+			if strings.Contains(strings.Join(f.scripts, "\n"), "flush set") {
+				t.Fatal("an adoption emptied a running guest's list")
+			}
+
+			if err := h.NameFree(t.Context(), "bt-2", BridgePort); !errors.Is(err, ErrNameHeld) {
+				t.Fatalf("the owner offered a name an adopted guest's rules also hold: %v", err)
+			}
+
+			before := len(deletesIn(f))
+
+			other := Attachment{Key: "billet-fedcba9876543210", Interface: "bt-2", Network: "billet0",
+				Kind: BridgePort, Made: true}
+			if err := h.Attach(t.Context(), other, Observe()); !errors.Is(err, ErrForeignRules) {
+				t.Fatalf("an attach on a name an adopted guest's rules also hold = %v, want it refused", err)
+			}
+
+			if got := deletesIn(f)[before:]; len(got) != 0 {
+				t.Fatalf("an adopted guest's rules were taken off for a name they also held: %q", got)
+			}
+		})
+	}
+}
+
+// RULES FOUND ON TWO NAMES, THIS NODE'S BY ITS FILE, KEEP THE OTHER WHILE ITS DEVICE IS THERE
+// (#1296): a file says they are this node's, not that their guest has ended, so an attach on
+// the stale name is refused while the name they run on holds a device, and goes ahead once it
+// holds none.
+func TestFoundRulesOnTwoNamesKeepTheOtherWhileItsDeviceIsThere(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+	f.guests = guestsMap(guestTap, "job_"+guestKey, "bt-2", "job_"+guestKey)
+
+	var gone atomic.Bool
+
+	h := aHost(t, f, WithLinkProbe(func(iface string) (bool, error) { return iface != guestTap || !gone.Load(), nil }))
+	keepFile(t, h, aGuest(), listed(t, "example.com"))
+	h.Prepare(t.Context())
+
+	other := Attachment{Key: "billet-fedcba9876543210", Interface: "bt-2", Network: "billet0", Kind: BridgePort,
+		Made: true}
+	if err := h.Attach(t.Context(), other, Observe()); !errors.Is(err, ErrForeignRules) {
+		t.Fatalf("an attach on a name found rules also hold, their device there = %v, want it refused", err)
+	}
+
+	if got := deletesIn(f); len(got) != 0 {
+		t.Fatalf("found rules were taken off while the device they run on was there: %q", got)
+	}
+
+	gone.Store(true)
+
+	if err := h.Attach(t.Context(), other, Observe()); err != nil {
+		t.Fatalf("an attach once the device had gone: %v", err)
+	}
+
+	scriptWith(t, f, "delete chain bridge billet_egress job_"+guestKey)
+}
+
+// A NEW GUEST'S LIST ADMITS ONLY WHAT IT NAMES (#1296): sets an earlier guest of its key left
+// are emptied as its rules go on.
+func TestANewGuestsListStartsFromNothing(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	script := scriptWith(t, f, "flush set bridge billet_egress allow_"+guestKey)
+	if !strings.Contains(script, "flush set bridge billet_egress cidr_"+guestKey) {
+		t.Fatalf("a new guest's cidr set was not emptied:\n%s", script)
+	}
+}
+
+// RULES WHOSE POLICY THIS PROCESS NEVER HELD TAKE A LIST'S OBJECTS WITH THEM, REPORT OR NOT
+// (#1296): a guest whose file could not be read and whose deny chain is gone may have had a
+// list, and keeping a report of it says nothing of which.
+func TestUnknownRulesTakeAListsObjectsWithThemWhateverIsReported(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file whatever its mode")
+	}
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+
+	h := aHost(t, f)
+	keepFile(t, h, aGuest(), listed(t, "example.com"))
+
+	path := filepath.Join(h.stateDir, guestKey+recordSuffix)
+	if err := os.Chmod(path, 0o000); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("give the file its mode back: %v", err)
+		}
+	})
+
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if a := h.foundOnStart[guestKey]; a == nil || !a.unknown {
+		t.Fatalf("the guest whose file could not be read = %+v, want it found and unknown", a)
+	}
+
+	h.Detach(t.Context(), guestKey)
+
+	scriptWith(t, f, "delete set bridge billet_egress allow_"+guestKey)
 }

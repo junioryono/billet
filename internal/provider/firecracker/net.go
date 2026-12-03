@@ -97,8 +97,12 @@ func (p *Provider) createTap(ctx context.Context, tap string, uid int, jailID st
 func (p *Provider) settleRename(ctx context.Context, pending, tap, jailID string, renameErr error) error {
 	ours := p.tapAliasOf(jailID)
 
+	// RENAMED ONLY WHEN THE NAME CARRIES THIS JAIL'S ALIAS AND THE PENDING ONE HOLDS NOTHING: a
+	// stale tap of this jail's under the name says nothing of where the one just made went.
 	if alias, present, err := p.tapAlias(tap); err == nil && present && alias == ours {
-		return nil
+		if _, pendingPresent, err := p.tapAlias(pending); err == nil && !pendingPresent {
+			return nil
+		}
 	}
 
 	cleanup := func() error {
@@ -115,8 +119,15 @@ func (p *Provider) settleRename(ctx context.Context, pending, tap, jailID string
 	}
 
 	if isDeviceExists(renameErr) {
-		return fmt.Errorf("%w: %w", errTapTaken, joinCleanup(fmt.Errorf("%s is already a device on this host, so "+
-			"it is not billet's to use", tap), cleanup()))
+		taken := fmt.Errorf("%s is already a device on this host, so it is not billet's to use", tap)
+
+		// ITS OWN DEVICE LEFT UNDER PENDING IS NOT A NAME TAKEN: the unwind judges both names by
+		// their aliases and removes it, keeping what it cannot.
+		if err := cleanup(); err != nil {
+			return fmt.Errorf("firecracker: %w: %w", taken, err)
+		}
+
+		return fmt.Errorf("%w: %w", errTapTaken, taken)
 	}
 
 	return fmt.Errorf("firecracker: give the network device %s its name %s: %w", pending, tap,

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -450,7 +451,15 @@ func TestTheRunnerThatHoldsHandsTheChildTheLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// CLOSE-ON-EXEC FROM ITS MAKING, so no other test's child inherits it: ExtraFiles hands it
+	// to the one child it is for.
+	syscall.ForkLock.RLock()
 	fd, err := syscall.Dup(int(held.Fd()))
+	if err == nil {
+		syscall.CloseOnExec(fd)
+	}
+	syscall.ForkLock.RUnlock()
+
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,8 +486,8 @@ func TestTheRunnerThatHoldsHandsTheChildTheLock(t *testing.T) {
 	}
 	defer taker.Close()
 
-	if err := syscall.Flock(int(taker.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-		t.Fatal("the lock was free while the child it was handed to still ran")
+	if err := syscall.Flock(int(taker.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("a taker while the child it was handed to still ran = %v, want EWOULDBLOCK", err)
 	}
 
 	if err := os.WriteFile(release, nil, 0o600); err != nil {
@@ -510,5 +519,94 @@ func waitForFile(t *testing.T, path string) {
 		}
 
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A RENAME REFUSED ONTO A NAME THIS JAIL'S STALE TAP HOLDS IS NOT MADE (#1298): the alias under
+// the name says nothing of where the tap just made went, so it counts as made only once the
+// pending name holds nothing; and this launch's own device goes when it fails.
+func TestARenameRefusedOntoAStaleTapOfThisJailIsNotMade(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	var once sync.Once
+
+	h.refuse = func(bin string, args []string) error {
+		if bin != ipBinary || len(args) != 6 || args[4] != "name" || args[5] != "bt-0" {
+			return nil
+		}
+
+		var refused bool
+
+		once.Do(func() {
+			h.mu.Lock()
+			h.devices["bt-0"], h.aliases["bt-0"] = 900011, h.p.tapAliasOf(theInstance)
+			h.mu.Unlock()
+
+			refused = true
+		})
+
+		if refused {
+			return errors.New("RTNETLINK answers: File exists")
+		}
+
+		return nil
+	}
+
+	if _, err := h.p.Launch(t.Context(), aSpec()); !errors.Is(err, errTapTaken) {
+		t.Fatalf("a launch whose rename onto a stale tap of its jail was refused = %v, want errTapTaken: the "+
+			"rename never happened", err)
+	}
+
+	if h.hasDevice(config.TapPendingPrefix + "0") {
+		t.Fatal("this launch's own device under its pending name was left")
+	}
+}
+
+// A NAME TAKEN WHILE THIS LAUNCH'S OWN PENDING DEVICE WOULD NOT GO IS NOT A NAME TAKEN (#1298):
+// the unwind judges both names by their aliases and removes it, rather than leave a device of
+// this jail's that keeps its index out of the pool.
+func TestAPendingTapThatWouldNotGoAtARenameIsUnwound(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	var renamed, deleted sync.Once
+
+	h.refuse = func(bin string, args []string) error {
+		if bin != ipBinary {
+			return nil
+		}
+
+		var err error
+
+		switch {
+		case len(args) == 6 && args[4] == "name":
+			renamed.Do(func() {
+				h.mu.Lock()
+				h.devices[args[5]], h.aliases[args[5]] = 900013, "billet:another-deployment/billet-other"
+				h.mu.Unlock()
+
+				err = errors.New("RTNETLINK answers: File exists")
+			})
+		case len(args) == 4 && args[1] == "del" && args[3] == config.TapPendingPrefix+"0":
+			deleted.Do(func() { err = errors.New("RTNETLINK answers: Operation not permitted") })
+		}
+
+		return err
+	}
+
+	if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || errors.Is(err, errTapTaken) {
+		t.Fatalf("a launch whose own pending device would not go at the rename = %v, want a failure that is not "+
+			"a name taken", err)
+	}
+
+	if h.hasDevice(config.TapPendingPrefix + "0") {
+		t.Fatal("this launch's own pending device, which would not go at the rename, was left by the unwind")
+	}
+
+	if !h.hasDevice("bt-0") {
+		t.Fatal("the device another deployment holds under the name was deleted")
 	}
 }

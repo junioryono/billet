@@ -255,6 +255,9 @@ type binding struct {
 	storageClosed bool
 	// local is every address this host answers on.
 	local []netip.Addr
+	// fresh says the rules are a new guest's, not a running one's put back: its list starts
+	// from nothing, whatever sets an earlier guest of its key left behind.
+	fresh bool
 }
 
 // attachScript installs a guest's rules, in one transaction across the tables: the
@@ -331,6 +334,13 @@ func attachScript(b binding) string {
 	if b.listed {
 		line("add set %s allow_%s { type ipv4_addr; size %d; }", table, b.key, maxAllowed)
 		line("add set %s cidr_%s { type ipv4_addr; flags interval; auto-merge; }", table, b.key)
+
+		// A NEW GUEST'S LIST ADMITS ONLY WHAT IT NAMES: a set an earlier guest of its key left,
+		// by a removal that stopped partway, keeps what that guest's names admitted.
+		if b.fresh {
+			line("flush set %s allow_%s", table, b.key)
+			line("flush set %s cidr_%s", table, b.key)
+		}
 
 		if len(b.prefixes) > 0 {
 			elements := make([]string, 0, len(b.prefixes))

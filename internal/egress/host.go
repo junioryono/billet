@@ -94,8 +94,11 @@ type attached struct {
 	// an inventory alone, with no file of this node's for it: a detach takes its rules off only
 	// on the proof found rules need, since a key is no proof they are this node's (#1296).
 	unproved bool
-	// reported says its report was kept, so one refused detach after another keeps it once.
+	// reported says its report was kept, so one detach after another keeps it once.
 	reported bool
+	// detached says its detach was asked and refused: its guest has ended, so no inventory
+	// serves it again.
+	detached bool
 	// unknown says nothing could tell whether these rules were a list, so the job's report says
 	// it had one and is incomplete, rather than nothing having been asked of it.
 	unknown bool
@@ -1431,27 +1434,17 @@ func (h *Host) clearName(ctx context.Context, a Attachment) error {
 		}
 	}
 
-	var running *attached
-
 	for _, l := range h.live {
 		if l.unproved && holds(l) {
 			judged = append(judged, l)
-		}
-
-		// A GUEST THIS NODE SERVES WHOSE RULES ALSO DISPATCH THE NAME, a stale second
-		// interface of its key: taking it off would take the running guest's rules too, on the
-		// interface it runs on, so the attach is refused and the name stays its.
-		if l.Key != a.Key && l.Interface != a.Interface && slices.Contains(l.also, a.Interface) {
-			running = l
 		}
 	}
 
 	h.mu.Unlock()
 
-	if running != nil {
-		err := fmt.Errorf("%w: %s also dispatches to %s, which runs on %s", ErrForeignRules, a.Interface, running.Key,
-			running.Interface)
-		h.refuseForeign(running, err)
+	if held := h.heldBeside(a.Key, a.Interface); held != nil {
+		err := heldBesideErr(ErrForeignRules, a.Interface, held)
+		h.refuseForeign(held, err)
 
 		return err
 	}
@@ -1510,6 +1503,53 @@ func (h *Host) clearName(ctx context.Context, a Attachment) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// heldBeside answers which guest's rules hold iface beside another interface of theirs, a
+// stale second name of their key, when taking them off for iface could take a running
+// guest's rules with them, or nil for none: one this node serves, whatever its devices; or
+// one found, unless no device holds, or may hold, any other name they dispatch. A guest of
+// key itself is not asked, its own rules being what an attach replaces.
+func (h *Host) heldBeside(key, iface string) *attached {
+	h.mu.Lock()
+
+	var found []*attached
+
+	for _, l := range h.live {
+		if l.Key != key && l.Interface != iface && slices.Contains(l.also, iface) {
+			h.mu.Unlock()
+
+			return l
+		}
+	}
+
+	for _, f := range h.foundOnStart {
+		if !f.removalOnly && f.Key != key && f.Interface != iface && slices.Contains(f.also, iface) {
+			found = append(found, f)
+		}
+	}
+
+	h.mu.Unlock()
+
+	for _, f := range found {
+		for _, other := range f.interfaces() {
+			if other == iface {
+				continue
+			}
+
+			if present, err := h.linkPresent(other); err != nil || present {
+				return f
+			}
+		}
+	}
+
+	return nil
+}
+
+// heldBesideErr is the refusal of iface, which held's rules hold beside another name.
+func heldBesideErr(sentinel error, iface string, held *attached) error {
+	return fmt.Errorf("%w: %s also dispatches to %s, whose guest may still run on %s", sentinel, iface, held.Key,
+		held.Interface)
 }
 
 // ErrForeignRules says an interface carries rules an earlier process left that this
@@ -1600,17 +1640,17 @@ func (h *Host) nameClearable(iface string) error {
 	}
 
 	for _, l := range h.live {
-		switch {
-		case l.unproved && slices.Contains(l.interfaces(), iface):
+		if l.unproved && slices.Contains(l.interfaces(), iface) {
 			found = append(found, l)
-		case l.Interface != iface && slices.Contains(l.also, iface):
-			h.mu.Unlock()
-
-			return fmt.Errorf("%w: %s also dispatches to %s, which runs on %s", ErrNameHeld, iface, l.Key, l.Interface)
 		}
 	}
 
 	h.mu.Unlock()
+
+	// WHAT AN ATTACH WOULD REFUSE FIRST, so the name a launch is given is one it can take.
+	if held := h.heldBeside("", iface); held != nil {
+		return heldBesideErr(ErrNameHeld, iface, held)
+	}
 
 	for _, f := range found {
 		if err := h.mayClearFound(f, Attachment{Interface: iface, Made: true}); err != nil {
@@ -1837,7 +1877,10 @@ func (h *Host) attach(ctx context.Context, a Attachment, p *Policy, reserved uin
 		}
 	}()
 
-	if _, err := h.nft(ctx, baseScript()+attachScript(guest.binding(local)), "-f", "-"); err != nil {
+	b := guest.binding(local)
+	b.fresh = !restoring
+
+	if _, err := h.nft(ctx, baseScript()+attachScript(b), "-f", "-"); err != nil {
 		err = fmt.Errorf("egress: install the rules of %s: %w", a.Key, err)
 
 		if settleErr := h.settleFailedInstall(ctx, guest, restoring); settleErr != nil {
@@ -1985,6 +2028,8 @@ func (h *Host) Detach(ctx context.Context, key string) {
 				h.bookFoundLocked(judged)
 			}
 
+			judged.detached = true
+
 			report := judged.rec != nil && !judged.reported
 			judged.reported = judged.reported || report
 			h.mu.Unlock()
@@ -2062,7 +2107,8 @@ func (h *Host) Detach(ctx context.Context, key string) {
 		h.freeMark(reserved)
 	}
 
-	if a.rec != nil {
+	if a.rec != nil && !a.reported {
+		a.reported = true
 		h.keep(key, a.rec.freeze(c))
 	}
 
@@ -2114,7 +2160,7 @@ func (h *Host) removeRules(ctx context.Context, a *attached) error {
 	// chain says: a flush that stopped partway can take the chain and leave the sets, which a
 	// later list under the key would add to. What is not there goes a statement at a time.
 	listed := h.listedOf(ctx, a)
-	if !listed && a.rec == nil {
+	if !listed && a.policy == nil {
 		file, err := h.readFile(a.Key)
 		listed = err != nil || file.Listed
 	}
@@ -2205,7 +2251,8 @@ func (h *Host) dispatchOf(ctx context.Context, a *attached) (dispatch, error) {
 				return nil, fmt.Errorf("egress: a mark in nft's %s map: %w", m, err)
 			}
 
-			if e.target == target {
+			// NO TARGET NAMES NONE OF THEM MINE: a verdict nft lists without one is another's.
+			if target != "" && e.target == target {
 				mine = append(mine, mark)
 			} else if !slices.Contains(d.othersMarks, mark) {
 				d.othersMarks = append(d.othersMarks, mark)
@@ -2546,6 +2593,10 @@ func (h *Host) reconcileOne(ctx context.Context, a *attached, running bool) {
 		return
 	}
 
+	// A GUEST WHOSE DETACH WAS ASKED HAS ENDED, whatever an inventory taken before it said:
+	// its rules are judged as an ended guest's, and come off only on the proof those need.
+	running = running && !a.detached
+
 	file, err := h.readFile(a.Key)
 
 	switch {
@@ -2671,8 +2722,16 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 		return
 	}
 
-	// THE INTERFACE AND KIND THE KERNEL DISPATCHES ON, which are what is being served.
-	attachment.Interface, attachment.Kind = a.Interface, a.Kind
+	// THE KIND THE KERNEL DISPATCHES ON, and the interface the file names when the kernel
+	// dispatches it, else the one it does: the guest runs where it was launched, and every
+	// other name its rules hold stays booked as theirs.
+	primary := a.Interface
+	if slices.Contains(a.interfaces(), attachment.Interface) {
+		primary = attachment.Interface
+	}
+
+	also := slices.DeleteFunc(a.interfaces(), func(iface string) bool { return iface == primary })
+	attachment.Interface, attachment.Kind = primary, a.Kind
 
 	gateway, err := h.gatewayOf(attachment)
 	if err != nil {
@@ -2693,8 +2752,8 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 	}
 
 	guest := &attached{
-		Attachment: attachment,
-		mark:       mark, listed: file.Listed, policy: p, gateway: gateway,
+		Attachment: attachment, also: also,
+		mark: mark, listed: file.Listed, policy: p, gateway: gateway,
 		rec: newRecorder(file.Listed, true), admitted: map[netip.Addr]struct{}{},
 	}
 
@@ -2735,7 +2794,11 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 	delete(h.unrestored, a.Key)
 	delete(h.orphanMarks, a.Key)
 	h.live[a.Key] = guest
-	h.byIface[a.Interface] = a.Key
+
+	for _, iface := range guest.interfaces() {
+		h.byIface[iface] = a.Key
+	}
+
 	h.log.Info("resolving for a guest an earlier process launched", "guest", a.Key, "listed", file.Listed)
 }
 

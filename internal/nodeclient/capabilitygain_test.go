@@ -140,8 +140,9 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// ONCE RUNNING WORKSPACES AND BROWSER SESSIONS ARE PUBLISHED, NOTHING IS ASKED AGAIN (#1302):
-// asking can change the host's rules, and gains nothing a host's readiness gates.
+// ONCE RUNNING WORKSPACES AND BROWSER SESSIONS ARE BOTH PUBLISHED, NOTHING IS ASKED AGAIN
+// (#1302): asking can change the host's rules, and gains nothing a host's readiness gates.
+// Published with one of them, the node asks, gains the other, and asks no more.
 func TestACapabilityIsNotAskedForOnceEverythingItGatesIsPublished(t *testing.T) {
 	t.Parallel()
 
@@ -159,7 +160,7 @@ func TestACapabilityIsNotAskedForOnceEverythingItGatesIsPublished(t *testing.T) 
 			VCPU: testNodeVCPU, Memory: testNodeMemory, Provider: config.ProviderDocker,
 			GuestOS: []config.GuestOS{config.GuestLinux}, Deployment: deployment,
 			Log: slog.New(slog.DiscardHandler), Backoff: 20 * time.Millisecond, SweepEvery: 20 * time.Millisecond,
-			Workspaces: &nodeapi.WorkspaceCapability{Store: "ceph:s/p", Runs: true, Browsers: true},
+			Workspaces: &nodeapi.WorkspaceCapability{Store: "ceph:s/p", Runs: true},
 			WorkspacesNow: func(context.Context) *nodeapi.WorkspaceCapability {
 				asked.Add(1)
 
@@ -183,9 +184,12 @@ func TestACapabilityIsNotAskedForOnceEverythingItGatesIsPublished(t *testing.T) 
 		return compute.swept
 	}
 
-	waitUntil(t, "three sweeps", func() bool { return swept() >= 3 })
+	waitUntil(t, "the capability asked for", func() bool { return asked.Load() > 0 })
 
-	if n := asked.Load(); n != 0 {
-		t.Fatalf("the capability was asked for %d times with everything it gates published", n)
+	sweeps := swept()
+	waitUntil(t, "five more sweeps", func() bool { return swept() >= sweeps+5 })
+
+	if n := asked.Load(); n != 1 {
+		t.Fatalf("the capability was asked for %d times, want once: published with one flag, it gains the other", n)
 	}
 }

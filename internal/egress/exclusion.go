@@ -572,6 +572,8 @@ func withIdentity(holder Holder, raw []byte, readErr error) (Holder, error) {
 		return Holder{}, errors.New("the holder's identity holds more lines than any holder writes")
 	}
 
+	matched := false
+
 	for _, line := range lines {
 		var (
 			pid      int
@@ -599,8 +601,17 @@ func withIdentity(holder Holder, raw []byte, readErr error) (Holder, error) {
 			return Holder{}, errors.New("the holder's identity is not one a holder writes")
 		}
 
+		// TWO LINES NAMING THE RECORD WITH TWO IDENTITIES say nothing of which is its: it is
+		// read as recording none, and own-ness falls back to the directory's path.
 		if pid == holder.PID && dir == holder.StateDir {
-			holder.id = dirID{dev: dev, ino: ino, known: true}
+			id := dirID{dev: dev, ino: ino, known: true}
+			if matched && holder.id != id {
+				holder.id = dirID{}
+
+				return holder, nil
+			}
+
+			holder.id, matched = id, true
 		}
 	}
 
