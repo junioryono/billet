@@ -760,11 +760,11 @@ func TestOwnerOnlyRecoveryRetainsAuthorityUntilEveryHistoricalCgroupIsGone(t *te
 			t.Fatalf("make historical cgroup directory: %v", err)
 		}
 	}
-	mounts := filepath.Join(t.TempDir(), "mounts")
-	if err := os.WriteFile(mounts, []byte("cgroup2 "+cgroupBase+" cgroup2 rw 0 0\n"), 0o600); err != nil {
+	mountinfo := filepath.Join(t.TempDir(), "mountinfo")
+	if err := os.WriteFile(mountinfo, []byte("47 44 0:30 / "+cgroupBase+" rw - cgroup2 cgroup2 rw\n"), 0o600); err != nil {
 		t.Fatalf("write the test mount table: %v", err)
 	}
-	h.p.procMountsPath = mounts
+	h.p.procMountInfoPath = mountinfo
 	wantFailure := errors.New("legacy cgroup is still occupied")
 	var removed []string
 	h.p.removeCgroupAtFn = func(root string, j jail) error {
@@ -812,27 +812,38 @@ func TestOwnerOnlyRecoveryRetainsAuthorityUntilEveryHistoricalCgroupIsGone(t *te
 func TestOwnerOnlyRecoveryPreservesAuthorityWhenTheCgroupHierarchyIsUnverifiable(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t)
-	if err := os.MkdirAll(h.p.lifecycleDir(), 0o700); err != nil {
-		t.Fatalf("make lifecycle directory: %v", err)
-	}
-	if err := os.WriteFile(h.p.lifecycleFile(theInstance), []byte(testDeployment+"\n"), 0o600); err != nil {
-		t.Fatalf("stage the owner-only predecessor record: %v", err)
-	}
-	mounts := filepath.Join(t.TempDir(), "mounts")
-	if err := os.WriteFile(mounts, []byte("proc /proc proc rw 0 0\n"), 0o600); err != nil {
-		t.Fatalf("write the test mount table: %v", err)
-	}
-	h.p.procMountsPath = mounts
+	// NO CGROUP2 MOUNT, OR ONE OF A SUBTREE (#1392), whose listing would hold none of the
+	// executables' directories and so read as nothing left to remove.
+	for name, table := range map[string]string{
+		"no cgroup2 mount":  "53 48 0:25 / /proc rw - proc proc rw\n",
+		"a subtree's mount": "47 44 0:30 /tenant " + t.TempDir() + " rw - cgroup2 cgroup2 rw\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	if _, err := h.p.List(t.Context()); err == nil {
-		t.Fatal("List retired legacy authority without a verifiable cgroup-v2 hierarchy")
-	}
-	if _, err := os.Stat(h.p.lifecycleFile(theInstance)); err != nil {
-		t.Fatalf("unverifiable cgroup hierarchy retired lifecycle authority: %v", err)
-	}
-	if got := h.disk.discards(); len(got) != 0 {
-		t.Fatalf("unverifiable cgroup hierarchy discarded the root disk: %v", got)
+			h := newHarness(t)
+			if err := os.MkdirAll(h.p.lifecycleDir(), 0o700); err != nil {
+				t.Fatalf("make lifecycle directory: %v", err)
+			}
+			if err := os.WriteFile(h.p.lifecycleFile(theInstance), []byte(testDeployment+"\n"), 0o600); err != nil {
+				t.Fatalf("stage the owner-only predecessor record: %v", err)
+			}
+			mountinfo := filepath.Join(t.TempDir(), "mountinfo")
+			if err := os.WriteFile(mountinfo, []byte(table), 0o600); err != nil {
+				t.Fatalf("write the test mount table: %v", err)
+			}
+			h.p.procMountInfoPath = mountinfo
+
+			if _, err := h.p.List(t.Context()); err == nil {
+				t.Fatal("List retired legacy authority without a verifiable cgroup-v2 hierarchy")
+			}
+			if _, err := os.Stat(h.p.lifecycleFile(theInstance)); err != nil {
+				t.Fatalf("unverifiable cgroup hierarchy retired lifecycle authority: %v", err)
+			}
+			if got := h.disk.discards(); len(got) != 0 {
+				t.Fatalf("unverifiable cgroup hierarchy discarded the root disk: %v", got)
+			}
+		})
 	}
 }
 

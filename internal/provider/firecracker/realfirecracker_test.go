@@ -899,7 +899,7 @@ func TestRealFirecrackerStopsAVMMThroughItsCgroup(t *testing.T) {
 		t.Fatalf("the cgroup after the pid file and socket went = %v, %v, want still populated", state, err)
 	}
 
-	dir, err := p.vmmCgroup(j)
+	dir, _, err := p.vmmCgroup(j)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -167,6 +167,46 @@ func TestAMicroVMSurvivesTheBinaryBeingUpgradedUnderIt(t *testing.T) {
 	}
 	upgraded.procMountsPath = h.p.procMountsPath
 	upgraded.procMountInfoPath, upgraded.cgroupNS = h.p.procMountInfoPath, h.p.cgroupNS
+	upgraded.mountIDFn, upgraded.bootIDPath = h.p.mountIDFn, h.p.bootIDPath
+
+	// THE VMM'S CGROUP IS WHERE THE OLD BINARY'S JAILER MADE IT, under the old executable's
+	// name, and its pid file says nothing usable: only a stop through that cgroup ends it.
+	old := filepath.Join(cgroupBaseOf(t, h), h.p.jailFor(theInstance).execName, theInstance)
+	if err := os.MkdirAll(old, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for file, content := range map[string]string{"cgroup.events": "populated 1\n", "cgroup.kill": ""} {
+		if err := os.WriteFile(filepath.Join(old, file), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(h.p.jailFor(theInstance).pidFile(), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// THE KERNEL EMPTIES A KILLED CGROUP AND LETS IT BE REMOVED ONCE EMPTY, which a directory
+	// standing in for one does not.
+	upgraded.cgroupKillFn = func(j jail) error {
+		if err := upgraded.killCgroup(j); err != nil {
+			return err
+		}
+
+		return os.WriteFile(filepath.Join(old, "cgroup.events"), []byte("populated 0\n"), 0o600)
+	}
+
+	removeAt := upgraded.removeCgroupAtFn
+	upgraded.removeCgroupAtFn = func(root string, j jail) error {
+		dir := filepath.Join(root, j.execName, j.id)
+		for _, file := range []string{"cgroup.events", "cgroup.kill"} {
+			if err := os.Remove(filepath.Join(dir, file)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+
+		return removeAt(root, j)
+	}
 
 	if upgraded.execName != "firecracker-v1.17.0" {
 		t.Fatalf("the upgraded provider resolved %q, so this case stages nothing",
@@ -195,6 +235,10 @@ func TestAMicroVMSurvivesTheBinaryBeingUpgradedUnderIt(t *testing.T) {
 
 	if _, err := os.Stat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the pre-upgrade jail survived its destroy: %v", err)
+	}
+
+	if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the cgroup the old binary's jailer made survived its destroy: %v", err)
 	}
 }
 

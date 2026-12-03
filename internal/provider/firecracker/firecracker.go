@@ -294,10 +294,13 @@ type Provider struct {
 	// (#1392); seams, so a test stands in for the kernel's cgroup v2.
 	cgroupStateFn func(jail) (cgroupState, error)
 	cgroupKillFn  func(jail) error
-	// procMountInfoPath is this process's mountinfo, and cgroupNS reads a cgroup namespace's
-	// link: together they prove the cgroup2 mount the host's whole hierarchy.
+	// procMountInfoPath is this process's mountinfo, cgroupNS reads a cgroup namespace's link
+	// and mountIDFn a path's mount: together they prove the cgroup2 mount the host's whole
+	// hierarchy. bootIDPath is this boot's id.
 	procMountInfoPath string
 	cgroupNS          func(path string) (string, error)
+	mountIDFn         func(path string) (uint64, error)
+	bootIDPath        string
 
 	// bootWait bounds how long Launch waits for a VMM to answer its own API.
 	bootWait time.Duration
@@ -577,6 +580,8 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	p.procMountsPath = defaultProcMountsPath
 	p.procMountInfoPath = "/proc/self/mountinfo"
 	p.cgroupNS = os.Readlink
+	p.mountIDFn = mountIDOf
+	p.bootIDPath = "/proc/sys/kernel/random/boot_id"
 	p.cpuSysfs = cpuSysfs
 	p.createNS = func() (netNamespace, error) {
 		ns, err := workspacenet.Create()
@@ -830,6 +835,14 @@ func (p *Provider) start(
 	// asked politely is not a boundary.
 	if err := p.Accepts(spec.Trust); err != nil {
 		return nil, fmt.Errorf("%w (job %s)", err, spec.Name)
+	}
+
+	// NOTHING IS STARTED THAT COULD NOT BE STOPPED (#1392): a microVM is stopped only through
+	// its cgroup, on the hierarchy proved the host's, so a host where that cannot be proved
+	// runs none, rather than a microVM no teardown could ever release.
+	if _, _, err := p.cgroupRoot(); err != nil {
+		return nil, fmt.Errorf("firecracker: %s is not started, since its microVM could not be stopped: %w",
+			spec.Name, err)
 	}
 
 	// AND SO IS AN ALLOWLIST, for the same reason. Without this a provider built
@@ -2533,15 +2546,17 @@ func (p *Provider) stopVMM(ctx context.Context, j jail, observe bool) error {
 		return p.stopVMMByCgroup(ctx, j, observe, state)
 	}
 
-	// A CGROUP BILLET KILLED THROUGH AND DID NOT REMOVE, gone: something else removed it, which
-	// says nothing of what it held, so the chroot is not asked.
-	switch _, err := os.Lstat(filepath.Join(j.dir(), hadCgroupFile)); {
-	case err == nil:
-		return fmt.Errorf("firecracker: the cgroup billet killed the microVM %s through is gone, removed by "+
+	// A CGROUP BILLET FOUND AND DID NOT REMOVE, gone: in this boot something else removed it,
+	// which says nothing of what it held, so the chroot is not asked; since a boot, it went with
+	// every process the host ran, the VMM's among them.
+	switch marked, sameBoot, err := p.cgroupMark(j); {
+	case err != nil:
+		return fmt.Errorf("firecracker: whether the microVM %s had a cgroup could not be told: %w", j.id, err)
+	case marked && sameBoot:
+		return fmt.Errorf("firecracker: the cgroup billet found the microVM %s in is gone, removed by "+
 			"something else, so whether it was emptied could not be told", j.id)
-	case !errors.Is(err, os.ErrNotExist):
-		return fmt.Errorf("firecracker: whether the microVM %s was killed through its cgroup could not be "+
-			"told: %w", j.id, err)
+	case marked:
+		return nil
 	}
 
 	// NO CGROUP: a VMM a release from before every launch asked for one started, which the
@@ -3108,6 +3123,14 @@ func (p *Provider) runState(ctx context.Context, j jail) (bool, bool, error) {
 		return false, false, err
 	}
 
+	// AN EMPTIED CGROUP IS AN ENDED VMM (#1392), whatever its socket and pid file, which are
+	// the chroot's, say: asked first, so a socket the VMM left as a loop or a link does not
+	// hold a drain for ever.
+	cgroup := p.cgroupKnown(j)
+	if cgroup == cgroupEmpty {
+		return false, true, nil
+	}
+
 	// WHOSE VMM ANSWERS IS CHECKED (newVMMAPIAs). The socket is in the jail root, so
 	// a guest that has run could make it a link to another lease's socket, and an
 	// answer from that VMM would describe the wrong microVM. A socket answered by
@@ -3123,15 +3146,8 @@ func (p *Provider) runState(ctx context.Context, j jail) (bool, bool, error) {
 		// A VMM WHOSE SOCKET NOTHING ANSWERS IS GONE ONLY IF ITS CGROUP SAYS SO (#1392): the
 		// socket and the pid file are in the chroot it had, and a VMM that took them away
 		// still runs. A cgroup that cannot be read is could-not-tell, which is running.
-		if vmmGone {
-			switch p.cgroupKnown(j) {
-			case cgroupPopulated:
-				return true, false, nil
-			case cgroupEmpty:
-				// A CGROUP THE JAILER MADE, EMPTIED: its VMM started and has ended, whatever
-				// its pid file says.
-				return false, true, nil
-			}
+		if vmmGone && cgroup == cgroupPopulated {
+			return true, false, nil
 		}
 
 		return !vmmGone, vmmGone && p.vmmExited(j), nil

@@ -851,7 +851,9 @@ func keepEither(a, b resources) resources {
 const defaultProcMountsPath = "/proc/mounts"
 
 func (p *Provider) cgroupExecDirs() (string, []string, error) {
-	root, err := cgroup2Mount(p.procMountsPath)
+	// THE STOP'S PROVED ROOT (#1392): a view of a subtree would list none of them, and the
+	// lifecycle-only cleanup would read that as nothing left to remove.
+	root, _, err := p.cgroupRoot()
 	if err != nil {
 		return "", nil, err
 	}
@@ -912,7 +914,7 @@ func decodeMountPath(path string) string {
 func (p *Provider) removeCgroup(j jail) error {
 	// THE SAME PROVED ROOT AS THE STOP'S (#1392): a view that answered absent would read a
 	// cgroup removed that is not.
-	root, err := p.cgroupRoot()
+	root, _, err := p.cgroupRoot()
 	if err != nil {
 		return err
 	}

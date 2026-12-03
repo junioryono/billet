@@ -1605,7 +1605,16 @@ func tryHarness(t *testing.T, opts ...Option) (*harness, error) {
 	}
 
 	h.p.procMountInfoPath = mountinfo
-	h.p.cgroupNS = func(string) (string, error) { return "cgroup:[4026531835]", nil }
+	h.p.cgroupNS = func(string) (string, error) { return initCgroupNS, nil }
+	h.p.mountIDFn = func(string) (uint64, error) { return 47, nil }
+
+	// AND A BOOT, which a cgroup billet found is recorded in.
+	bootID := filepath.Join(t.TempDir(), "boot_id")
+	if err := os.WriteFile(bootID, []byte(thisBoot+"\n"), 0o600); err != nil {
+		t.Fatalf("write the stub boot id: %v", err)
+	}
+
+	h.p.bootIDPath = bootID
 
 	// A CGROUP'S REMOVAL TAKES THE FAKE ONE TOO, refused while it holds a process, as rmdir is.
 	removeCgroup := h.p.removeCgroupFn
@@ -1960,3 +1969,9 @@ func (v *fakeVMM) writeSnapshot(body map[string]any) error {
 // answeringAsAnyone is the VMM client for fake VMMs, which answer as the test's own
 // account rather than a jail uid.
 func answeringAsAnyone(socket string, _ int) *vmmAPI { return newVMMAPI(socket) }
+
+// thisBoot is the harness's boot id; anotherBoot is one from before a reboot.
+const (
+	thisBoot    = "6f1c2f0e-3d4b-4c8e-9a1b-2c3d4e5f6a7b"
+	anotherBoot = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+)
