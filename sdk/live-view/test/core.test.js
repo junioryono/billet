@@ -304,12 +304,31 @@ test("only a composition's repeat is dropped after its end, and only its own wai
   assert.equal(p.repeatsCommit(null), false, "a paste after a composition was taken for its commit");
   assert.equal(p.discarding, "", "a paste did not end the wait for a commit");
 
+  // A DISCARDED COMPOSITION'S COMMIT IS DROPPED WHATEVER IT HOLDS: its field kept none of
+  // its text to compare with (Chrome's order: its inputs, then its end).
+  const d = new Mirror();
+  d.compositionStart();
+  d.discard();
+  d.input(SENTINEL + "wo", true);
+  d.compositionEnd(SENTINEL, 2000);
+  assert.equal(d.input(SENTINEL + "word", false).send, null, "a discarded composition's commit was sent");
+  assert.equal(d.input(SENTINEL + "a", false).send, "a", "the edit after a discarded commit was dropped");
+
   const n = new Mirror();
   n.compositionStart();
   n.discard();
   n.compositionEnd("日本", 5000);
   n.settleAfter(5000 + COMMIT_WAIT - 1);
-  assert.equal(n.input("日本", false).send, null, "an earlier timer ended this composition's wait");
+  assert.equal(n.discarding, "ended", "an earlier timer ended this composition's wait");
+  // ITS OWN TIME ENDS IT, and what it waited for is forgotten.
+  n.settleAfter(5000 + COMMIT_WAIT);
+  assert.deepEqual([n.discarding, n.commit], ["", ""], "a composition's wait outlived its own time");
+
+  // A PASTE THE BROWSER NAMES IS THE PERSON'S, though its text repeats the commit.
+  const q = new Mirror();
+  q.compositionStart();
+  q.compositionEnd(SENTINEL + "你好", 1000);
+  assert.equal(q.input(SENTINEL + "你好", false, "insertFromPaste").send, "你好", "a named paste was dropped");
 });
 
 // WHAT THE ENGINE SAYS OF A FIELD IS HELD AGAIN TO THE VIEWER'S OWN VOCABULARY: the engine

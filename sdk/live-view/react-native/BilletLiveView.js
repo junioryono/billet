@@ -179,6 +179,11 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       return;
     }
     if (stage.current === "ended") {
+      // A DOCUMENT GOING after the view ended takes the WebView kept to show why; nothing
+      // more is told.
+      if (ev.type === "ended" && ev.departed) {
+        setOver(true);
+      }
       return;
     }
     if (ev.type === "connected") {

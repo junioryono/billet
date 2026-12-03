@@ -378,6 +378,7 @@ export class Mirror {
     this.discarding = "";
     this.commit = "";
     this.endedAt = 0;
+    this.discarded = false;
   }
 
   // compositionStart begins a composition: nothing is sent until it ends.
@@ -396,15 +397,23 @@ export class Mirror {
   // their own), so the next thing typed is theirs.
   settle() {
     if (this.discarding === "ended") {
-      this.discarding = "";
+      this.endWait();
     }
+  }
+
+  // endWait ends the wait for a commit, and forgets what it was waiting for.
+  endWait() {
+    this.discarding = "";
+    this.commit = "";
+    this.endedAt = 0;
+    this.discarded = false;
   }
 
   // settleAfter ends that wait once COMMIT_WAIT has passed since the composition ended, at
   // now: a timer armed for an earlier composition never ends a later one's.
   settleAfter(now) {
     if (this.discarding === "ended" && now - this.endedAt >= COMMIT_WAIT) {
-      this.discarding = "";
+      this.endWait();
     }
   }
 
@@ -412,7 +421,7 @@ export class Mirror {
   compositionEnd(value, now = 0) {
     if (this.discarding) {
       this.composing = false;
-      this.waitForCommit(withoutSentinel(value), now);
+      this.waitForCommit("", now, true);
       return { send: null, backspace: false, reset: true };
     }
     // A COMPOSITION THIS MIRROR NEVER SAW BEGIN (one begun for a field since changed) ends
@@ -424,16 +433,18 @@ export class Mirror {
     const step = this.input(value, false);
     // ONE SEND A COMPOSITION: the commit a browser may still write after its end (Safari's
     // order) is the same text again, and is dropped as a discarded one's is.
-    this.waitForCommit(step.send || "", now);
+    this.waitForCommit(step.send || "", now, false);
     return step;
   }
 
-  // waitForCommit drops the one input after a composition's end that repeats what it
-  // composed, until the person's next key or COMMIT_WAIT.
-  waitForCommit(text, now) {
+  // waitForCommit drops the one edit after a composition's end that is its commit, until
+  // the person's next key or COMMIT_WAIT: for a composition sent, an edit repeating what
+  // it sent; for one discarded (whose text the field never kept), the first edit at all.
+  waitForCommit(text, now, discarded) {
     this.discarding = "ended";
     this.commit = text;
     this.endedAt = now;
+    this.discarded = discarded;
   }
 
   // repeatsCommit says an edit carrying text is a composition's trailing commit, which is
@@ -444,24 +455,31 @@ export class Mirror {
       return true;
     }
     if (this.discarding === "ended") {
-      this.discarding = "";
-      return typeof text === "string" && text === this.commit;
+      const repeat = this.discarded || (typeof text === "string" && text === this.commit);
+      this.endWait();
+      return repeat;
     }
     return false;
   }
 
   // input is the field's value after an input event. While a composition runs, the
   // field keeps what the keyboard is composing and nothing is sent.
-  input(value, isComposing) {
+  input(value, isComposing, inputType = "") {
     // WHAT A DISCARDED COMPOSITION STILL WRITES is dropped while it runs; after a
     // composition's end, the one input repeating what it composed is dropped, and any other
     // is the person's.
     if (this.discarding === "composing" || (this.discarding === "ended" && isComposing)) {
       return { send: null, backspace: false, reset: true };
     }
-    // THE FIELD HOLDING ITS OWN CHARACTER ALONE says nothing yet; the wait goes on.
-    if (this.discarding === "ended" && value !== SENTINEL && this.repeatsCommit(withoutSentinel(value))) {
-      return { send: null, backspace: false, reset: true };
+    // THE FIELD HOLDING ITS OWN CHARACTER ALONE says nothing yet; the wait goes on. An edit
+    // a browser names as a paste or a replacement is the person's, and ends the wait.
+    if (this.discarding === "ended" && value !== SENTINEL) {
+      const named = inputType !== "" && !/^insert(Text|CompositionText|FromComposition)$/.test(inputType);
+      if (named) {
+        this.endWait();
+      } else if (this.repeatsCommit(withoutSentinel(value))) {
+        return { send: null, backspace: false, reset: true };
+      }
     }
     if (this.composing || isComposing) {
       return { send: null, backspace: false, reset: false };

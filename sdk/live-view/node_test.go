@@ -67,9 +67,12 @@ func TestThePageLoadsOnlyItsOwnFiles(t *testing.T) {
 		t.Error("the page holds a comment")
 	}
 
-	// NOR A TEMPLATE, whose elements the browser never runs.
-	if strings.Contains(strings.ToLower(string(page)), "<template") {
-		t.Error("the page holds a template")
+	// NOR ANY ELEMENT WHOSE CONTENTS THE BROWSER NEVER RUNS AS MARKUP (a template, a text
+	// area, a noscript), where the required tags could sit inert.
+	for _, inert := range []string{"<template", "<textarea", "<noscript", "<xmp", "<plaintext", "<iframe"} {
+		if strings.Contains(strings.ToLower(string(page)), inert) {
+			t.Errorf("the page holds %s>", inert)
+		}
 	}
 
 	lower := strings.ToLower(string(page))

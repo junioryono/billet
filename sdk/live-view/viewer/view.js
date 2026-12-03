@@ -46,6 +46,11 @@ const FOCUS_WAIT = 2500;
 // MAX_FOCUS bounds a focus report's bytes, as the engine bounds what it reads of a field.
 const MAX_FOCUS = 4096;
 
+// MAX_PAGES and MAX_PAGE_ENTRIES bound a page list's bytes and entries, beyond the engine's
+// own 64 pages.
+const MAX_PAGES = 256 * 1024;
+const MAX_PAGE_ENTRIES = 64;
+
 // clock is the time a tap's authority and a click's count are measured on: monotonic, so
 // a wall clock stepped back never stretches the moment a tap holds.
 const clock = () => performance.now();
@@ -184,16 +189,24 @@ export class LiveView {
         break;
       }
       case KIND.focus:
-        // A FOCUS IS A FEW SHORT WORDS: one larger is no report, never parsed.
+        // A FOCUS IS A FEW SHORT WORDS: one larger is never parsed, and leaves nothing
+        // focused (no field it confirmed outlives a report it cannot read).
         if (frame.payload.length <= MAX_FOCUS) {
           this.onFocus(readJSON(frame.payload));
+        } else {
+          this.focus = null;
+          this.focusDoc = null;
+          this.endMirror();
         }
         break;
       case KIND.pages:
-        this.onPages(readJSON(frame.payload));
+        // A PAGE LIST IS THE ENGINE'S FEW PAGES: one larger is never parsed.
+        if (frame.payload.length <= MAX_PAGES) {
+          this.onPages(readJSON(frame.payload));
+        }
         break;
       case KIND.input: {
-        const v = readJSON(frame.payload);
+        const v = frame.payload.length <= MAX_FOCUS ? readJSON(frame.payload) : null;
         this.held = !!(v && v.held === true);
         this.root.classList.toggle("held", this.held);
         this.emit("input", { held: this.held });
@@ -268,7 +281,7 @@ export class LiveView {
   onPages(v) {
     const select = this.pagesSelect;
     select.replaceChildren();
-    const pages = v && Array.isArray(v.pages) ? v.pages : [];
+    const pages = v && Array.isArray(v.pages) ? v.pages.slice(0, MAX_PAGE_ENTRIES) : [];
     for (const p of pages) {
       if (!p || typeof p.id !== "string") {
         continue;
@@ -329,15 +342,16 @@ export class LiveView {
       const changed = this.field.dataset.kind !== kindOf(want);
       // A COMPOSITION UNDER WAY FOR THE LAST FIELD is dropped to its end and its commit; one
       // already being dropped stays as it is (clearField carries it), never begun again.
-      const composing = this.mirror.composing;
-      this.shape(this.field, want);
-      this.field.dataset.kind = kindOf(want);
+      // DROPPED BEFORE THE FIELD IS RESHAPED: a browser may end the composition as the
+      // field's type changes, and its end must find it dropped.
       if (changed) {
-        this.clearField();
-        if (composing) {
+        if (this.mirror.composing) {
           this.mirror.discard();
         }
+        this.clearField();
       }
+      this.shape(this.field, want);
+      this.field.dataset.kind = kindOf(want);
     } else {
       this.makeField(want);
     }
@@ -389,7 +403,8 @@ export class LiveView {
       // composition's end at most, on the field's state as it is then.
       setTimeout(() => this.mirror.settleAfter(clock()), COMMIT_WAIT + 10);
     });
-    field.addEventListener("input", (ev) => live() && this.act(this.mirror.input(field.value, ev.isComposing)));
+    field.addEventListener("input", (ev) => live() &&
+      this.act(this.mirror.input(field.value, ev.isComposing, typeof ev.inputType === "string" ? ev.inputType : "")));
     field.addEventListener("keydown", (ev) => live() && this.mirrorKey(ev));
     field.addEventListener("focus", () => this.caretEnd());
     // THE NEW FIELD IS THE FIELD BEFORE THE OLD ONE LEAVES, so what the old one fires as
@@ -421,10 +436,10 @@ export class LiveView {
   clearField() {
     // A COMPOSITION BEING DROPPED, or one whose commit is awaited, stays so through the
     // field's emptying, with what it committed and when it ended.
-    const { discarding, commit, endedAt } = this.mirror;
+    const { discarding, commit, endedAt, discarded } = this.mirror;
     this.mirror = new Mirror();
     if (discarding) {
-      Object.assign(this.mirror, { discarding, commit, endedAt });
+      Object.assign(this.mirror, { discarding, commit, endedAt, discarded });
     }
     if (this.field) {
       this.field.value = SENTINEL;
@@ -532,6 +547,8 @@ export class LiveView {
     this.arm.end();
     clearTimeout(this.focusTimer);
     this.hideMirror();
+    // NOTHING TYPED OUTLIVES ITS FIELD, a composition's commit among it.
+    this.mirror = new Mirror();
     if (this.field) {
       this.field.remove();
       this.field = null;
@@ -725,6 +742,12 @@ export class LiveView {
       return;
     }
     const rect = this.canvas.getBoundingClientRect();
+    // SEEN is the picture as the person sees it: the canvas, zoomed or not, within the
+    // stage that clips it. A contact outside it is off the picture, wherever the canvas
+    // would place it.
+    const box = this.stage.getBoundingClientRect();
+    const seen = (t) => t.clientX >= Math.max(rect.left, box.left) && t.clientX <= Math.min(rect.right, box.right) &&
+      t.clientY >= Math.max(rect.top, box.top) && t.clientY <= Math.min(rect.bottom, box.bottom);
     if (type === "start" || type === "move") {
       // A CONTACT THAT TRAVELLED is a drag, wherever it ends and whether or not it left the
       // picture on the way: it never arms the field.
@@ -734,7 +757,7 @@ export class LiveView {
       }
       const points = [];
       for (const t of touches) {
-        const at = toPage(this.meta, rect, t.clientX, t.clientY);
+        const at = seen(t) ? toPage(this.meta, rect, t.clientX, t.clientY) : null;
         if (at) {
           points.push({ x: at.x, y: at.y, id: t.identifier & 0xfffff });
         }
@@ -763,7 +786,7 @@ export class LiveView {
       const t = ev.changedTouches[0];
       // A CONTACT LIFTED OFF THE PICTURE is cancelled on the page, never ended where it last
       // was, and raises nothing.
-      const off = type === "end" && (!t || !toPage(this.meta, this.canvas.getBoundingClientRect(), t.clientX, t.clientY));
+      const off = type === "end" && (!t || !seen(t) || !toPage(this.meta, rect, t.clientX, t.clientY));
       this.send(touchFrame(tap.target, off ? "cancel" : type, []));
       // A TAP IS A PERSON'S GESTURE: the keyboard comes up in it, or never.
       if (type === "end" && t && !off && !tap.moved && sameDoc(tap.target, this.meta) && clock() - tap.at < 600 &&
