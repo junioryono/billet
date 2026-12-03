@@ -362,13 +362,6 @@ func attachScript(b binding) string {
 		line("add counter %s outside_c_%s", table, b.key)
 		line("add counter %s ipv6_c_%s", table, b.key)
 
-		// ITS COUNTS FROM NOTHING, a running guest's put back keeping its own.
-		if b.fresh {
-			for _, c := range []string{"denied_c_", "outside_c_", "ipv6_c_"} {
-				line("reset counter %s %s%s", table, c, b.key)
-			}
-		}
-
 		chainIn(table, "deny")
 		rule("deny", "ip protocol { tcp, udp } update @denied_%s { ip daddr . ip protocol . th dport }", b.key)
 		rule("deny", "counter name denied_c_%s", b.key)

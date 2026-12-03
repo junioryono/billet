@@ -1546,7 +1546,10 @@ func (h *Host) heldBeside(key, iface string) *attached {
 		// the guest's own and leave a stale one, and its file is all that restores it.
 		others := slices.DeleteFunc(x.interfaces(), func(name string) bool { return name == iface })
 
-		if file, err := h.readFile(x.Key); err == nil {
+		// A READ THAT FAILED IS COULD-NOT-TELL, AND HOLDS: the file may name another name the guest
+		// runs on. One read whole that is not a record never will, and is no file to restore from.
+		switch file, err := h.readFile(x.Key); {
+		case err == nil:
 			if file.Interface == iface {
 				continue
 			}
@@ -1554,6 +1557,8 @@ func (h *Host) heldBeside(key, iface string) *attached {
 			if !slices.Contains(others, file.Interface) {
 				others = append(others, file.Interface)
 			}
+		case !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errRecordUnparsable):
+			return x
 		}
 
 		for _, other := range others {
@@ -2982,8 +2987,17 @@ func readRecord(stateDir, key string) (attachmentFile, error) {
 		return attachmentFile{}, err
 	}
 
-	return parseRecord(data, key)
+	file, err := parseRecord(data, key)
+	if err != nil {
+		return attachmentFile{}, fmt.Errorf("%w: %w", errRecordUnparsable, err)
+	}
+
+	return file, nil
 }
+
+// errRecordUnparsable says a guest's record was read whole and is not one this node writes:
+// unlike a read that failed, reading it again says the same.
+var errRecordUnparsable = errors.New("egress: a guest's record is not one this node writes")
 
 // parseRecord reads a guest's record, data, as strictly as a recovery does.
 func parseRecord(data []byte, key string) (attachmentFile, error) {

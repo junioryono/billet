@@ -707,4 +707,8 @@ func TestARefusedRenameIsNeverReadAsMade(t *testing.T) {
 		t.Fatalf("a launch whose rename the kernel refused = %v, want it refused at the rename: it went on as if "+
 			"the rename had been made", err)
 	}
+
+	if h.hasDevice("bt-0") {
+		t.Fatal("the stale tap of this jail's under the name, proved by its alias, was left by the unwind")
+	}
 }

@@ -1147,12 +1147,6 @@ func TestANewGuestsListStartsFromNothing(t *testing.T) {
 		t.Fatalf("a new guest's denied set was not declared and then emptied, so its report could say what another "+
 			"was refused:\n%s", script)
 	}
-
-	for _, c := range []string{"denied_c_", "outside_c_", "ipv6_c_"} {
-		if !strings.Contains(script, "reset counter bridge billet_egress "+c+guestKey) {
-			t.Errorf("a new guest's %s counter was not reset:\n%s", c, script)
-		}
-	}
 }
 
 // A RUNNING GUEST'S LIST PUT BACK KEEPS WHAT ITS SETS HOLD (#1296): what its names admitted stays
@@ -1167,7 +1161,7 @@ func TestARunningGuestsListPutBackKeepsItsSets(t *testing.T) {
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
 	script := scriptWith(t, f, "add chain bridge billet_egress job_"+guestKey)
-	if strings.Contains(script, "flush set") || strings.Contains(script, "reset counter") {
+	if strings.Contains(script, "flush set") {
 		t.Fatalf("a running guest's list put back was emptied:\n%s", script)
 	}
 }
@@ -1347,5 +1341,41 @@ func TestRulesWhoseGuestLostItsDispatchKeepTheStaleOneUntilAdopted(t *testing.T)
 
 	if _, err := h.readFile(guestKey); err != nil {
 		t.Fatalf("the file that restores the guest went: %v", err)
+	}
+
+	// A READ OF ITS FILE THAT FAILS, the file still there, is could-not-tell, and holds the name.
+	if os.Geteuid() != 0 {
+		path := filepath.Join(h.stateDir, guestKey+recordSuffix)
+		if err := os.Chmod(path, 0o000); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Cleanup(func() {
+			if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("give the file its mode back: %v", err)
+			}
+		})
+
+		if err := h.NameFree(t.Context(), "bt-2", BridgePort); !errors.Is(err, ErrNameHeld) {
+			t.Fatalf("the owner offered the stale name of a guest whose file could not be read: %v", err)
+		}
+	}
+}
+
+// AND ONCE THE NAME ITS FILE RECORDS HOLDS NO DEVICE, THE STALE ONE IS FREE (#1296): its guest has
+// ended, so the rules come off on this node's record.
+func TestRulesWhoseGuestHasEndedFreeTheirStaleName(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+	f.guests = guestsMap("bt-2", "job_"+guestKey)
+
+	h := aHost(t, f, WithLinkProbe(func(iface string) (bool, error) { return iface != guestTap, nil }))
+	keepFile(t, h, aGuest(), listed(t, "example.com"))
+	h.Prepare(t.Context())
+
+	if err := h.NameFree(t.Context(), "bt-2", BridgePort); err != nil {
+		t.Fatalf("the stale name of a guest whose recorded device has gone was held: %v", err)
 	}
 }
