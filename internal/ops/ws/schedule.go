@@ -348,8 +348,8 @@ func printSchedule(w io.Writer, s *apiwire.ScheduleResponse, runs []apiwire.RunR
 	// THE WORKSPACES ITS RUNS SUSPENDED, which stay, each counted against the owner's cap,
 	// until they resume or remove it.
 	if held := suspendedBy(runs); len(held) > 0 {
-		lines = append(lines, "suspended:   "+strings.Join(held, ", ")+" (stopped by their runs; each still "+
-			"suspended counts against your workspace cap until you resume or remove it)")
+		lines = append(lines, "stopped:     "+strings.Join(held, ", ")+" (no longer running their runs' agents; "+
+			"each still suspended counts against your workspace cap until you resume or remove it)")
 	}
 
 	for _, l := range lines {
@@ -399,7 +399,7 @@ func printRuns(w io.Writer, runs []apiwire.RunResponse) error {
 		case "requested":
 			name += " (suspend asked)"
 		case "done":
-			name += " (stopped by its run; a suspended one counts against your cap)"
+			name += " (no longer running the run's agent; if suspended, counts against your cap)"
 		case "refused":
 			name += " (not suspended yet: its host cannot now)"
 		}

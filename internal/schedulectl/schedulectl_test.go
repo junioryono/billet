@@ -1299,3 +1299,110 @@ func TestAnUnreadRemovalIsRecordedOnceItsWhileHasPassed(t *testing.T) {
 			run.RemovalDetail)
 	}
 }
+
+// A RETRY OF AN UNREAD REFUSAL DUE PAST ITS HOUR IS NEVER ASKED: a refusal just inside the hour
+// puts the removal off past it, and the pass that finds it due then records the refusal.
+func TestAnUnreadRetryDuePastItsHourIsRecordedNotAsked(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndDestroy, 0)
+	ctx := t.Context()
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	ws := h.endRunning(t, slot, Agent{Read: true, State: "finished", At: slot.Add(3 * time.Minute)},
+		5*time.Minute)
+	h.pass(t)
+
+	run := h.only(t)
+
+	asked, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.a.RefuseRemoval(ctx, ws.ID, asked.Epoch, workspace.RemovalUnread); err != nil {
+		t.Fatal(err)
+	}
+
+	h.clock.set(run.EndedAt.Add(59 * time.Minute))
+	h.pass(t)
+
+	if run = h.only(t); run.Removal != "" || !run.RemoveAfter.After(run.EndedAt.Add(time.Hour)) {
+		t.Fatalf("a refusal inside its hour leaves the removal %q due %v, want put off past the hour", run.Removal,
+			run.RemoveAfter)
+	}
+
+	h.clock.set(run.RemoveAfter.Add(time.Second))
+	h.pass(t)
+
+	after, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if run = h.only(t); run.Removal != schedule.RemovalRefused || after.Request != workspace.RequestNone {
+		t.Errorf("a retry due past its hour reads %q and its workspace asks %q, want the refusal recorded and "+
+			"nothing asked", run.Removal, after.Request)
+	}
+}
+
+// A SUSPEND OPEN ON A WORKSPACE RECOVERING IS DONE ONCE ITS COMPUTE IS PROVED GONE, not before:
+// the recovery keeps the compute's id, and only the compute's own proof says it runs nothing.
+func TestASuspendOnARecoveringWorkspaceIsDoneOnceItsComputeIsGone(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndKeep, 0)
+	ctx := t.Context()
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	ws := h.timedOut(t, slot)
+	h.pass(t)
+
+	asked, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gen, err := h.a.BeginSuspend(ctx, ws.ID, asked.Epoch)
+	if err != nil {
+		t.Fatalf("BeginSuspend: %v", err)
+	}
+
+	suspending, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// THE NODE COULD NOT PROVE ITS VMM RESUMED: the workspace needs recovery, its compute held.
+	if err := h.a.AbortSuspend(ctx, ws.ID, suspending.Epoch, gen.ID, false, "not proved resumed"); err != nil {
+		t.Fatalf("AbortSuspend: %v", err)
+	}
+
+	h.pass(t)
+
+	recovering, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if run := h.only(t); recovering.State != workspace.StateNeedsRecovery || recovering.CurrentCompute == "" ||
+		run.Suspension != schedule.SuspensionRequested {
+		t.Fatalf("a recovering workspace holding its compute is %s on %q, the run's suspend %q; want it held open",
+			recovering.State, recovering.CurrentCompute, run.Suspension)
+	}
+
+	cmp, err := h.a.WorkspaceCompute(ctx, recovering.CurrentCompute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.a.MarkComputeGone(ctx, cmp.ID, cmp.Epoch, workspace.ProofTeardownStopped, ""); err != nil {
+		t.Fatalf("MarkComputeGone: %v", err)
+	}
+
+	h.pass(t)
+
+	if run := h.only(t); run.Suspension != schedule.SuspensionDone {
+		t.Errorf("once its compute is proved gone the run's suspend is %q, want done", run.Suspension)
+	}
+}

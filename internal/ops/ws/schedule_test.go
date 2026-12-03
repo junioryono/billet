@@ -85,7 +85,9 @@ func TestAScheduleIsShownAsTheEditorReadsIt(t *testing.T) {
 		{Slot: "2026-12-02T09:00:00Z", State: "ended", Outcome: "timed_out", WorkspaceName: "nightly-20261202-0900",
 			Suspension: "done"},
 		{Slot: "2026-12-01T09:00:00Z", State: "ended", Outcome: "timed_out", WorkspaceName: "nightly-20261201-0900",
-			Suspension: "refused"}}
+			Suspension: "refused"},
+		{Slot: "2026-11-30T09:00:00Z", State: "ended", Outcome: "failed", WorkspaceName: "nightly-20261130-0900",
+			Suspension: "requested"}}
 
 	if err := printSchedule(&out, &s, runs); err != nil {
 		t.Fatal(err)
@@ -96,16 +98,17 @@ func TestAScheduleIsShownAsTheEditorReadsIt(t *testing.T) {
 		"Then open a PR.", "https://github.com/acme/test/pull/42",
 		`"nightly-20261203-0900" at https://claude.ai/code`,
 		// THE WORKSPACES ITS RUNS SUSPENDED ARE LISTED, each counted against the cap.
-		"suspended:   nightly-20261202-0900 (stopped by their runs; each still suspended counts against",
-		"nightly-20261202-0900 (stopped by its run; a suspended one counts against your cap)",
+		"stopped:     nightly-20261202-0900 (no longer running their runs' agents",
+		"nightly-20261202-0900 (no longer running the run's agent; if suspended, counts against your cap)",
+		"nightly-20261130-0900 (suspend asked)",
 		"nightly-20261201-0900 (not suspended yet: its host cannot now)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the schedule is shown without %q:\n%s", want, out.String())
 		}
 	}
 
-	if strings.Contains(out.String(), "suspended:   nightly-20261203") ||
-		strings.Contains(out.String(), "suspended:   nightly-20261202-0900, nightly-20261201") {
+	if strings.Contains(out.String(), "stopped:     nightly-20261203") ||
+		strings.Contains(out.String(), "stopped:     nightly-20261202-0900, nightly-") {
 		t.Errorf("a workspace its run did not suspend is listed as suspended:\n%s", out.String())
 	}
 }

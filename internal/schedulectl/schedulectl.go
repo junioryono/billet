@@ -709,8 +709,14 @@ func (c *Controller) carryRemoval(ctx context.Context, run schedule.Run) {
 		removal = schedule.RemovalRequested
 	case ws.RemovalRefusal != "" && definite(ws.RemovalRefusal):
 		removal, detail = schedule.RemovalRefused, string(ws.RemovalRefusal)
+	case run.RemovalDetail != "" && c.now().Sub(run.EndedAt) >= unreadFor:
+		// A RETRY OF AN UNREAD REFUSAL PAST ITS HOUR IS NEVER ASKED: the refusal is recorded.
+		removal, detail = schedule.RemovalRefused, run.RemovalDetail
+	case run.ComputeID != "" && ws.CurrentCompute != "" && ws.CurrentCompute != run.ComputeID:
+		// ITS OWNER RESUMED IT ONTO ANOTHER COMPUTE, whatever is under way there now.
+		removal = schedule.RemovalUnread
 	case ws.State == workspace.StateSuspending, ws.State == workspace.StateResuming:
-		// UNDER WAY, whoever asked it: decided from what it leaves.
+		// UNDER WAY ON THE RUN'S COMPUTE, whoever asked it: decided from what it leaves.
 		return
 	case ownersAct(run, ws):
 		removal = schedule.RemovalUnread
@@ -833,7 +839,7 @@ func (c *Controller) carrySuspensions(ctx context.Context) error {
 		var suspension schedule.Suspension
 
 		switch {
-		case errors.Is(err, alloc.ErrWorkspaceNotFound), stopped(run, ws):
+		case errors.Is(err, alloc.ErrWorkspaceNotFound), stopped(run, ws), c.computeEnded(ctx, ws):
 			suspension = schedule.SuspensionDone
 		case ws.State != workspace.StateRunning, ws.Request != workspace.RequestNone:
 			continue
@@ -879,6 +885,18 @@ func (c *Controller) carrySuspensions(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// computeEnded says a workspace recovering still names a compute the ledger proves ended: the
+// recovery keeps its compute's id, which no longer runs anything.
+func (c *Controller) computeEnded(ctx context.Context, ws workspace.Workspace) bool {
+	if ws.State != workspace.StateNeedsRecovery || ws.CurrentCompute == "" {
+		return false
+	}
+
+	cmp, err := c.alloc.WorkspaceCompute(ctx, ws.CurrentCompute)
+
+	return err == nil && (cmp.Phase == workspace.PhaseGone || cmp.Phase == workspace.PhaseRefused)
 }
 
 // stopped says ws no longer runs the run's agent on the run's compute, whoever stopped it:
