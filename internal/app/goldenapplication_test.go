@@ -658,7 +658,8 @@ func TestAPollOfABuildsHoldIsBounded(t *testing.T) {
 	left := slices.Clone(h.wire.heldLeft)
 	h.wire.mu.Unlock()
 
-	if len(left) != 1 || left[0] <= 0 || left[0] > 35*time.Second {
+	// ROOM FOR WHAT A NODE SPENDS ON ONE (its push's 4 s and its hold's 30 s), and no more.
+	if len(left) != 1 || left[0] <= 34*time.Second || left[0] > 35*time.Second {
 		t.Errorf("the hanging poll was asked with %v left, want one poll held to 35s", left)
 	}
 

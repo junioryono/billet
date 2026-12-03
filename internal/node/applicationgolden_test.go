@@ -411,7 +411,7 @@ func TestABuildTokenOutsideItsLifeIsNotPushed(t *testing.T) {
 		"past any token GitHub mints": time.Now().Add(3 * time.Hour),
 	} {
 		r, host := buildRunner(t)
-		host.hold = provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedToken}
+		host.hold = provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedWarm}
 
 		tok := aBuildToken()
 		tok.ExpiresAt = expiry
@@ -422,14 +422,13 @@ func TestABuildTokenOutsideItsLifeIsNotPushed(t *testing.T) {
 
 		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandGoldenHeld, cmd, false)
 		if !res.OK || res.Workspace.Hold == nil || !sameHold(*res.Workspace.Hold,
-			nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitToken}) {
+			nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitWarm}) {
 			t.Errorf("%s: answered %+v (%s), want the guest's refusal", name, res.Workspace.Hold, res.Error)
 		}
 
-		for _, e := range host.log() {
-			if strings.HasPrefix(e, "push ") {
-				t.Errorf("%s: the token was pushed: %v", name, host.log())
-			}
+		// THE HOLD READ, ONCE, AND NOTHING PUSHED.
+		if got := host.log(); !slices.Equal(got, []string{"hold " + provider.InstanceName(cmd.Compute)}) {
+			t.Errorf("%s: the backend was asked %q, want its hold read alone", name, got)
 		}
 	}
 }
