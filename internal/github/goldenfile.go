@@ -3,7 +3,9 @@ package github
 import (
 	"bytes"
 	"context"
+	"crypto/sha1" //nolint:gosec // git names its objects by SHA-1; see blobName
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -185,6 +187,13 @@ func (w WorkspaceTokens) ReadGoldenFile(ctx context.Context, repository, ref, pa
 			boundedText(path), file.Commit)
 	}
 
+	// THE BYTES ARE THE BLOB THE TREE NAMED: git names a blob by them, so no other bytes answer
+	// to its name.
+	if blobName(raw) != entry.SHA {
+		return GoldenFile{}, fmt.Errorf("%w: %s at %s is not the blob its tree named", errNoAnswer,
+			boundedText(path), file.Commit)
+	}
+
 	// THE FILE'S BYTES TOO, which the encoding hid from the scan of the answer: they are
 	// recorded in the ledger.
 	// A file is no JSON to scan by token, so each credential is looked for as written.
@@ -266,8 +275,9 @@ func (w WorkspaceTokens) exactRef(ctx context.Context, tok RepositoryToken, base
 		return "", unshown(operation, status, header, body)
 	}
 
-	// ONE PAGE IS THE WHOLE ANSWER only when GitHub says there is no next one.
-	if strings.Contains(header.Get("Link"), `rel="next"`) {
+	// ONE PAGE IS THE WHOLE ANSWER only when GitHub links no other: it answered 502 refs in
+	// one, with no Link (measured 2026-12-03), and any Link, however written, may be a next.
+	if len(header.Values("Link")) > 0 {
 		return "", fmt.Errorf("%w: github: %s was answered in pages", errNoAnswer, operation)
 	}
 
@@ -370,6 +380,15 @@ type treeEntry struct {
 	Size *int64 `json:"size,omitempty"`
 }
 
+// blobName is git's name for a blob of data: the SHA-1 of its header and its bytes.
+func blobName(data []byte) string {
+	h := sha1.New() //nolint:gosec // git's own object name, which a tree compares; nothing is secured by it alone
+	fmt.Fprintf(h, "blob %d\x00", len(data))
+	h.Write(data)
+
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // regular is a regular file, executable or not.
 func (e treeEntry) regular() bool {
 	return e.Type == "blob" && (e.Mode == "100644" || e.Mode == "100755")
@@ -454,7 +473,7 @@ func (w WorkspaceTokens) readTree(ctx context.Context, tok RepositoryToken, base
 	seen := make(map[string]bool, len(*doc.Tree))
 
 	for _, e := range *doc.Tree {
-		if e.Path == "" || e.Path == "." || e.Path == ".." || strings.Contains(e.Path, "/") || seen[e.Path] ||
+		if e.Path == "" || e.Path == "." || e.Path == ".." || strings.ContainsAny(e.Path, "/\x00") || seen[e.Path] ||
 			!e.known() || !commitSHA.MatchString(e.SHA) {
 			return nil, fmt.Errorf("%w: github: %s listed an entry that is not one", errNoAnswer, operation)
 		}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -206,6 +207,9 @@ func TestEveryRuleRefuses(t *testing.T) {
 		"a URL holding an angle":             {with(`/_localstack/health"`, `/a<b"`), "a character no URL does"},
 		"a URL holding a letter past ASCII":  {with(`/_localstack/health"`, `/caf\u00e9"`), "a character no URL does"},
 		"a paragraph separator in a command": {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: ["a\Pb"]`), "control character"},
+		"a TAG directive":                    {"%TAG !x! tag:example.com:\n---\n" + theApplication, "a directive"},
+		"a YAML directive":                   {"%YAML 1.2\n---\n" + theApplication, "a directive"},
+		"UTF-16":                             {"\xff\xfev\x00e\x00r\x00", "not UTF-8"},
 		"an empty file":                      {"", "is empty"},
 		"a file of comments":                 {"# nothing yet\n", "is empty"},
 		"a carriage return in a command":     {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: ["a\rb"]`), "control character"},
@@ -296,6 +300,36 @@ func TestARefusalIsNoLargerThanItsDeclaration(t *testing.T) {
 			t.Errorf("%s: Parse = ErrRefused %t, %d bytes of error, want a refusal of a few KiB at most", name,
 				errors.Is(err, ErrRefused), len(fmt.Sprint(err)))
 		}
+	}
+}
+
+// A DIRECTIVE IS REFUSED BEFORE THE PARSER BUILDS ANYTHING OF IT: one %TAG's prefix, copied
+// into each node it tags, made 273 MB of 64 KiB.
+//
+// NOT PARALLEL: the allocation it bounds is the whole process's, so it is read alone.
+func TestADirectiveIsRefusedUnread(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("%TAG !x! tag:" + strings.Repeat("p", 30<<10) + ":\n---\nx: [")
+
+	for b.Len() < MaxFile-16 {
+		b.WriteString("!x!a 1, ")
+	}
+
+	b.WriteString("1]\n")
+
+	var before, after runtime.MemStats
+
+	runtime.ReadMemStats(&before)
+	_, err := Parse([]byte(b.String()))
+	runtime.ReadMemStats(&after)
+
+	if !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "a directive") {
+		t.Errorf("Parse = %v, want the directive refused", err)
+	}
+
+	// A FAILURE GUARD, generous: refused unread, it allocates a few times the file.
+	if spent := after.TotalAlloc - before.TotalAlloc; spent > 32<<20 {
+		t.Errorf("refusing a %d-byte file allocated %d MB", b.Len(), spent>>20)
 	}
 }
 

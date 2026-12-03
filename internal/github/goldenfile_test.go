@@ -284,7 +284,8 @@ func newGoldenRepo(t *testing.T) (*goldenRepo, WorkspaceTokens) {
 			name, _, sub := strings.Cut(rel, "/")
 			full := strings.TrimPrefix(dir+"/"+name, "/")
 
-			size := int64(len(g.fileOf(p)))
+			size := int64(len(g.fileOfLocked(p)))
+			blob := blobName([]byte(g.fileOfLocked(p)))
 			sized := &size
 
 			if g.noSize {
@@ -299,9 +300,9 @@ func newGoldenRepo(t *testing.T) (*goldenRepo, WorkspaceTokens) {
 			case sub:
 				entries[name] = treeEntry{Path: name, Mode: "040000", Type: "tree", SHA: treeOf(full)}
 			case g.executables[full]:
-				entries[name] = treeEntry{Path: name, Mode: "100755", Type: "blob", SHA: another, Size: sized}
+				entries[name] = treeEntry{Path: name, Mode: "100755", Type: "blob", SHA: blob, Size: sized}
 			default:
-				entries[name] = treeEntry{Path: name, Mode: "100644", Type: "blob", SHA: another, Size: sized}
+				entries[name] = treeEntry{Path: name, Mode: "100644", Type: "blob", SHA: blob, Size: sized}
 			}
 		}
 
@@ -362,7 +363,7 @@ func newGoldenRepo(t *testing.T) (*goldenRepo, WorkspaceTokens) {
 			return
 		}
 
-		asJSON(w, map[string]any{"type": "file", "path": r.PathValue("path"), "sha": another, "encoding": "base64",
+		asJSON(w, map[string]any{"type": "file", "path": r.PathValue("path"), "sha": blobName([]byte(body)), "encoding": "base64",
 			"content": wrapped(base64.StdEncoding.EncodeToString([]byte(body))), "size": len(body)})
 	})
 
@@ -371,6 +372,9 @@ func newGoldenRepo(t *testing.T) (*goldenRepo, WorkspaceTokens) {
 
 	return g, NewWorkspaceTokensAt(srv.URL, OrganizationTarget("acme"), 7, 42, testAppKey())
 }
+
+// fileOfLocked is fileOf for a caller holding g.mu.
+func (g *goldenRepo) fileOfLocked(p string) string { return g.fileOf(p) }
 
 // fileOf is path's bytes, with {JWT} the last JWT a mint carried.
 func (g *goldenRepo) fileOf(p string) string {
@@ -610,7 +614,7 @@ func TestAGoldenReadThatCannotTellSaysSo(t *testing.T) {
 			g.files[".billet/golden.yaml"] = "version: 1\n"
 
 			if strings.HasPrefix(raw, "{") && !strings.Contains(raw, `"sha"`) {
-				raw = `{"sha":"` + another + `",` + raw[1:]
+				raw = `{"sha":"` + blobName([]byte("version: 1\n")) + `",` + raw[1:]
 			}
 
 			g.status["contents"], g.raw["contents"] = http.StatusOK, raw
@@ -633,6 +637,7 @@ func TestAGoldenReadThatCannotTellSaysSo(t *testing.T) {
 	askedOnly := map[string][]string{
 		"HEAD with a newline":   {"head"},
 		"HEAD of forty letters": {"head"},
+		"a ref naming no sha":   {"refs:heads/main"},
 	}
 
 	for name, c := range map[string]struct {
@@ -649,6 +654,9 @@ func TestAGoldenReadThatCannotTellSaysSo(t *testing.T) {
 		"refs failing":                  {"main", route("refs:heads/main", 502)},
 		"tags lost":                     {"main", route("refs:tags/main", 404)},
 		"refs in pages":                 {"main", func(g *goldenRepo) { g.link = `<https://x/?page=2>; rel="next"` }},
+		"refs linking anything":         {"main", func(g *goldenRepo) { g.link = `<https://x/?page=2>; rel=next` }},
+		"other bytes of its size":       {"main", contents(`{"type":"file","path":".billet/golden.yaml","encoding":"base64","content":"dmVyc2lvbjogMgo=","size":11}`)},
+		"a tree entry holding a NUL":    {"main", trees(`{"sha":"` + theCommit + `","tree":[{"path":".billet\u0000","mode":"040000","type":"tree","sha":"` + treeOf(".billet") + `"}],"truncated":false}`)},
 		"refs that are no list":         {"main", refs(`{}`)},
 		"refs that are null":            {"main", refs(`null`)},
 		"a ref twice":                   {"main", refs(twice)},
@@ -683,7 +691,7 @@ func TestAGoldenReadThatCannotTellSaysSo(t *testing.T) {
 		"a file of another size than its tree's": {"main", func(g *goldenRepo) {
 			g.files[".billet/golden.yaml"] = "version: 1\n"
 			g.status["contents"], g.raw["contents"] = http.StatusOK,
-				`{"type":"file","path":".billet/golden.yaml","sha":"`+another+`","encoding":"base64","content":"eA==","size":1}`
+				`{"type":"file","path":".billet/golden.yaml","sha":"`+blobName([]byte("version: 1\n"))+`","encoding":"base64","content":"eA==","size":1}`
 		}},
 		"a ref naming no sha":      {"main", func(g *goldenRepo) { g.refs["refs/heads/main"] = gitObject{"main", "commit"} }},
 		"a tag lost":               {"v2", func(g *goldenRepo) { g.refs = map[string]gitObject{"refs/tags/v2": {aTag, "tag"}} }},
@@ -833,7 +841,7 @@ func TestAGoldenReadRevokesItsTokenWhenCancelled(t *testing.T) {
 // wholeFile is the contents API's answer for an 11-byte declaration, whole, with extra
 // fields.
 func wholeFile(extra string) string {
-	return `{"type":"file","path":".billet/golden.yaml","sha":"` + another + `","encoding":"base64",` +
+	return `{"type":"file","path":".billet/golden.yaml","sha":"` + blobName([]byte("version: 1\n")) + `","encoding":"base64",` +
 		`"content":"dmVyc2lvbjogMQo=","size":11` + extra + `}`
 }
 

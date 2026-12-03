@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -283,6 +284,21 @@ func decodeStrict(node *yaml.Node, v any) error {
 func Parse(raw []byte) (Spec, error) {
 	if len(raw) > MaxFile {
 		return Spec{}, fmt.Errorf("%w: %s is %d bytes, past %d", ErrRefused, Path, len(raw), MaxFile)
+	}
+
+	// UTF-8, AND NO DIRECTIVE, before the parser reads a byte: a %TAG directive's prefix is
+	// copied into every node it tags as the tree is built, so 64 KiB of one allocates hundreds
+	// of megabytes (measured: 273 MB) before any rule here could refuse it; and the parser
+	// would read UTF-16 too, where no byte scan finds a directive. A declaration needs neither.
+	if !utf8.Valid(raw) {
+		return Spec{}, fmt.Errorf("%w: %s is not UTF-8", ErrRefused, Path)
+	}
+
+	for line := range bytes.Lines(raw) {
+		if bytes.HasPrefix(bytes.TrimPrefix(line, []byte("\ufeff")), []byte("%")) {
+			return Spec{}, fmt.Errorf("%w: %s holds a directive (a line beginning %%), which a declaration "+
+				"needs none of", ErrRefused, Path)
+		}
 	}
 
 	// THE FILE AS WRITTEN, before anything is decoded from it: an alias expands what the
