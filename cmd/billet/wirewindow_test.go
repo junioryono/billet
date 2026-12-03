@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/junioryono/billet/internal/ops/fleetops"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
@@ -16,7 +17,7 @@ import (
 func registerWireNodes(t *testing.T, regs ...alloc.NodeRegistration) string {
 	t.Helper()
 
-	stateDir := t.TempDir()
+	stateDir := ledgertest.Dir(t)
 	cfg := writeCAConfig(t, stateDir)
 
 	a, closeDB, err := fleetops.ControlPlaneAllocator(t.Context(), cfg)

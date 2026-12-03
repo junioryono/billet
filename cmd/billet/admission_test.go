@@ -8,6 +8,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 )
 
 // A SEALED DEPLOYMENT SAYS SO, WITH ITS ATTRIBUTION. The operator reading this
@@ -84,7 +85,7 @@ func TestStatusReportsWhoSealedTheDeploymentAndWhetherItSurvives(t *testing.T) {
 // other line, and an operator who has to scroll to learn their fleet is
 // deliberately idle has been told too late.
 func TestStatusReportsTheSealBeforeAnythingElse(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := ledgertest.Dir(t)
 	cfg := writeCAConfig(t, stateDir)
 	ctx := t.Context()
 
@@ -146,7 +147,7 @@ func TestStatusReportsTheSealBeforeAnythingElse(t *testing.T) {
 // So a zero must never read as clearance, must never be aggregated into a
 // fleet-wide verdict, and must never touch an exit status.
 func TestStatusShowsWhatEachHostReportedWithoutCallingItIdle(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := ledgertest.Dir(t)
 	cfg := writeCAConfig(t, stateDir)
 	ctx := t.Context()
 
@@ -250,7 +251,7 @@ func hostLineSays(out, host, says string) bool {
 // Liveness is a different fact from anything in the report, and a stale report
 // from a host that is gone reads very differently once you know it is gone.
 func TestStatusSaysWhenItCannotReachAHostThatReported(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := ledgertest.Dir(t)
 	cfg := writeCAConfig(t, stateDir)
 	ctx := t.Context()
 
@@ -306,7 +307,7 @@ func TestStatusSaysWhenItCannotReachAHostThatReported(t *testing.T) {
 // `billet status` exited with and stopped `held` — which IS authoritative —
 // from printing at all.
 func TestStatusSurvivesTelemetryItCannotRead(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := ledgertest.Dir(t)
 	cfg := writeCAConfig(t, stateDir)
 	ctx := t.Context()
 
