@@ -288,10 +288,6 @@ func TestAGoldenBuildsHoldRefusesWhatIsNotItsOwn(t *testing.T) {
 	another.Repository = "acme/other"
 	workspaceToken := aBuildToken()
 	workspaceToken.Kind = nodeapi.DeliveryRepositoryToken
-	expired := aBuildToken()
-	expired.ExpiresAt = time.Now().Add(-time.Minute)
-	farOff := aBuildToken()
-	farOff.ExpiresAt = time.Now().Add(3 * time.Hour)
 
 	for name, c := range map[string]struct {
 		app        bool
@@ -306,10 +302,7 @@ func TestAGoldenBuildsHoldRefusesWhatIsNotItsOwn(t *testing.T) {
 		"another repository's token": {true, []nodeapi.WorkspaceDelivery{another}, nil, nil, "delivered to a build of", 0},
 		"a workspace's repository token": {true, []nodeapi.WorkspaceDelivery{workspaceToken}, nil, nil,
 			"takes its token alone", 0},
-		"two tokens":              {true, []nodeapi.WorkspaceDelivery{aBuildToken(), aBuildToken()}, nil, nil, "two build tokens", 0},
-		"a token already expired": {true, []nodeapi.WorkspaceDelivery{expired}, nil, nil, "expires already", 0},
-		"a token expiring past any GitHub mints": {true, []nodeapi.WorkspaceDelivery{farOff}, nil, nil,
-			"later than any token", 0},
+		"two tokens":                     {true, []nodeapi.WorkspaceDelivery{aBuildToken(), aBuildToken()}, nil, nil, "two build tokens", 0},
 		"a hold the backend cannot read": {true, nil, nil, errors.New("could not tell"), "where its guest is", 0},
 	} {
 		r, host := buildRunner(t)
@@ -403,6 +396,40 @@ func TestAnApplicationsBuildIsCapturedOnlyAsOne(t *testing.T) {
 		if res.OK || !strings.Contains(res.Error, c.says) || len(host.log()) != before {
 			t.Errorf("%s: answered %+v (%s), backend asked %q, want it refused saying %q before anything is "+
 				"captured", name, res.Workspace, res.Error, host.log()[before:], c.says)
+		}
+	}
+}
+
+// A TOKEN WHOSE EXPIRY NO TOKEN GITHUB MINTS COULD HAVE IS NEVER PUSHED, and the guest's place is
+// read all the same: an expiry already past, or past any token's life, is what a capture would
+// clear it by, so it is refused at the push, never at the cost of the hold's answer.
+func TestABuildTokenOutsideItsLifeIsNotPushed(t *testing.T) {
+	t.Parallel()
+
+	for name, expiry := range map[string]time.Time{
+		"already expired":             time.Now().Add(-time.Minute),
+		"past any token GitHub mints": time.Now().Add(3 * time.Hour),
+	} {
+		r, host := buildRunner(t)
+		host.hold = provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedToken}
+
+		tok := aBuildToken()
+		tok.ExpiresAt = expiry
+
+		cmd := aBuild()
+		cmd.Application = anApplication(t)
+		cmd.Deliveries = []nodeapi.WorkspaceDelivery{tok}
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandGoldenHeld, cmd, false)
+		if !res.OK || res.Workspace.Hold == nil || !sameHold(*res.Workspace.Hold,
+			nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitToken}) {
+			t.Errorf("%s: answered %+v (%s), want the guest's refusal", name, res.Workspace.Hold, res.Error)
+		}
+
+		for _, e := range host.log() {
+			if strings.HasPrefix(e, "push ") {
+				t.Errorf("%s: the token was pushed: %v", name, host.log())
+			}
 		}
 	}
 }

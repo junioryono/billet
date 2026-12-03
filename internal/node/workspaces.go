@@ -438,9 +438,19 @@ func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 		app = &a
 	}
 
-	tok, err := buildTokenOf(cmd, app, r.now())
+	tok, err := buildTokenOf(cmd, app)
 	if err != nil {
 		return err
+	}
+
+	// AN EXPIRY A TOKEN COULD HAVE, what it is cleared by at the capture: one outside it is
+	// never pushed, and the guest's place is read all the same.
+	if now := r.now(); tok != nil &&
+		(!tok.Expiration.After(now) || tok.Expiration.After(now.Add(maxBuildTokenLife))) {
+		r.log.Warn("a golden build's token expires already, or later than any token GitHub mints, so it is not "+
+			"pushed; its hold is read all the same", "instance", name)
+
+		tok = nil
 	}
 
 	// THE TOKEN FIRST, while the guest waits for it, and the guest's place read whatever
@@ -526,7 +536,7 @@ func (r *Runner) captureApplication(ctx context.Context, name string, cmd nodeap
 // arrives with is the one every capture clears it by, so one outside it is refused.
 const maxBuildTokenLife = time.Hour + 10*time.Minute
 
-func buildTokenOf(cmd nodeapi.WorkspaceCommand, app *provider.GoldenApplication, now time.Time) (
+func buildTokenOf(cmd nodeapi.WorkspaceCommand, app *provider.GoldenApplication) (
 	*agentauth.RepositoryToken, error,
 ) {
 	var tok *agentauth.RepositoryToken
@@ -553,11 +563,6 @@ func buildTokenOf(cmd nodeapi.WorkspaceCommand, app *provider.GoldenApplication,
 			Expiration: d.ExpiresAt}
 		if err := t.Validate(); err != nil {
 			return nil, fmt.Errorf("a delivery to the golden build is refused: %w", err)
-		}
-
-		// AN EXPIRY A TOKEN COULD HAVE: what it is cleared by at the capture.
-		if !t.Expiration.After(now) || t.Expiration.After(now.Add(maxBuildTokenLife)) {
-			return nil, errors.New("a golden build's token expires already, or later than any token GitHub mints")
 		}
 
 		tok = &t

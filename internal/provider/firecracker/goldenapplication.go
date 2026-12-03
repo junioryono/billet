@@ -20,11 +20,12 @@ import (
 var _ provider.GoldenBuildHolder = (*Provider)(nil)
 
 const (
-	// buildPushBound and claimExchange bound a build token's push and each ask of its hold's
-	// claim, which golden_held makes at most twice: together under the bound the control
-	// plane holds one poll to, so a poll's answer is never computed after it gave up.
+	// buildPushBound bounds a build token's push, and claimAttempt each ask of its hold's
+	// claim, which golden_held makes at most twice: its dial, the guest's judgement at the
+	// greeting (guestunique.UnfitBound, inside the hold's own exchange) and its answer.
+	// Together under the bound the control plane holds one poll to.
 	buildPushBound = 4 * time.Second
-	claimExchange  = 4 * time.Second
+	claimAttempt   = vsockHandshakeTimeout + holdExchange
 )
 
 // PushBuildToken hands a golden build's guest its token (#518), over its root receiver on
@@ -178,8 +179,8 @@ func (p *Provider) askClaim(ctx context.Context, id string) (provider.GoldenHold
 
 	for range 2 {
 		// EACH ASK BOUNDED WHOLE, its dial included.
-		attempt, cancel := context.WithTimeout(ctx, claimExchange)
-		err = p.askOnce(attempt, id, claimExchange, func(stream io.Reader) error {
+		attempt, cancel := context.WithTimeout(ctx, claimAttempt)
+		err = p.askOnce(attempt, id, holdExchange, func(stream io.Reader) error {
 			rw, ok := stream.(io.ReadWriter)
 			if !ok {
 				return errors.New("firecracker: the hold's stream cannot be written")
