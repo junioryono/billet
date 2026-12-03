@@ -179,7 +179,7 @@ func TestRulesAFlushTookArePutBackThoughTheHostsNetworksCannotBeRead(t *testing.
 		t.Fatal("rules a flush took were not put back while the host's networks could not be read")
 	}
 
-	if last := scripts[len(scripts)-1]; !slices.Contains(refusedRanges(t, last, guestKey),
+	if last := scripts[len(scripts)-1]; !slices.Contains(refusedRanges(t, last),
 		netip.MustParsePrefix("203.0.114.0/24")) {
 		t.Errorf("the rules put back do not refuse the network they were written for:\n%s", last)
 	}
@@ -315,7 +315,7 @@ func TestAnUncertainWriteKeepsEveryNetworkEitherRefused(t *testing.T) {
 		t.Fatal("rules a flush took were not put back")
 	}
 
-	if last := scripts[len(scripts)-1]; !slices.Contains(refusedRanges(t, last, guestKey),
+	if last := scripts[len(scripts)-1]; !slices.Contains(refusedRanges(t, last),
 		netip.MustParsePrefix("203.0.114.0/24")) {
 		t.Errorf("a repair after an uncertain write does not refuse the network it may have written:\n%s", last)
 	}
@@ -371,7 +371,7 @@ func TestARepairIsWrittenFromTheSweepsOwnRead(t *testing.T) {
 		t.Fatal("rules a flush took were not put back")
 	}
 
-	if last := scripts[len(scripts)-1]; !slices.Contains(refusedRanges(t, last, guestKey),
+	if last := scripts[len(scripts)-1]; !slices.Contains(refusedRanges(t, last),
 		netip.MustParsePrefix("203.0.114.0/24")) {
 		t.Errorf("a repair does not refuse the network the sweep read:\n%s", last)
 	}

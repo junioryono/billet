@@ -382,8 +382,10 @@ func TestAPublicGuestsResolverAnswersEveryNameAndAdmitsNothing(t *testing.T) {
 
 // refusedRanges is the prefixes a workspace's script refuses whatever its list, failing when it
 // refuses none.
-func refusedRanges(t *testing.T, script, key string) []netip.Prefix {
+func refusedRanges(t *testing.T, script string) []netip.Prefix {
 	t.Helper()
+
+	key := guestKey
 
 	for _, line := range strings.Split(script, "\n") {
 		body, ok := strings.CutPrefix(line, "add rule inet billet_egress_routed job_"+key+" ip daddr { ")
@@ -437,7 +439,7 @@ func TestAWorkspaceIsRefusedTheHostsNetworksAndTheDenyListAtEveryLevel(t *testin
 	}
 
 	script := scriptWith(t, f, "add chain inet billet_egress_routed job_"+guestKey)
-	refused := refusedRanges(t, script, guestKey)
+	refused := refusedRanges(t, script)
 
 	for _, want := range []string{"45.12.7.128/26", "203.0.114.0/24", "203.0.113.7/32", "10.0.0.0/8", "169.254.0.0/16"} {
 		if !slices.Contains(refused, netip.MustParsePrefix(want)) {
@@ -544,7 +546,7 @@ func TestAWorkspacesRefusalFollowsTheHostsNetworks(t *testing.T) {
 	if len(scripts) == before {
 		t.Fatal("the sweep after a failed rewrite wrote nothing")
 	}
-	if last := scripts[len(scripts)-1]; !slices.Contains(refusedRanges(t, last, guestKey), netip.MustParsePrefix("203.0.114.0/24")) {
+	if last := scripts[len(scripts)-1]; !slices.Contains(refusedRanges(t, last), netip.MustParsePrefix("203.0.114.0/24")) {
 		t.Errorf("after a failed rewrite the next sweep wrote:\n%s", last)
 	}
 
