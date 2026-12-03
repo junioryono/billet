@@ -1661,6 +1661,13 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 			billet["workspace-name"] = spec.Workspace.Name
 		}
 
+		// THE GOLDEN IT IS RESTORED FROM, which the guest names in what it writes of which
+		// workspace it is (#518). An optional key: an image older than this writes nothing of
+		// it, and a resume, which restores its own suspension, names none.
+		if spec.Workspace.GoldenID != "" {
+			billet["golden"] = spec.Workspace.GoldenID
+		}
+
 		if spec.Workspace.AgentConversation != "" {
 			billet["agent-conversation"] = spec.Workspace.AgentConversation
 

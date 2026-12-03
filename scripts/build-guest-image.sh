@@ -2065,7 +2065,9 @@ start_agent() {
 		'{checkout: $checkout, name: $name} + (if $conversation == "" then {} else {conversation: $conversation} end) +
 			(if $resume then {resume: true} else {} end) + (if $home then {home: true} else {} end)' >"$request.tmp" ||
 		! chmod 0644 "$request.tmp" || ! mv -f "$request.tmp" "$request"; then
-		rm -f "$request.tmp"
+		if ! rm -f "$request.tmp"; then
+			log "what was written of the coding agent's start could not be removed"
+		fi
 		log "the coding agent's start could not be written, so it does not start"
 		return 0
 	fi
@@ -2340,11 +2342,24 @@ configure_git() {
 	fi
 }
 
-# NO PREVIEW URLS BUT THIS WORKSPACE'S, before the first read of the metadata, which may
-# wait: a fork restored from another workspace's snapshot holds that workspace's in /run,
-# which its application must never read as its own, and a guest that turns out to be no
-# workspace's keeps none (BILLET_GUEST_WORKSPACE_PREVIEWS writes them).
-rm -f "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.json" "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.env"
+# NO PREVIEW URLS BUT THIS WORKSPACE'S, before it reads what it runs, which may wait: a
+# fork restored from another workspace's snapshot holds that workspace's in /run, which
+# its application must never read as its own, and a guest that turns out to be no
+# workspace's keeps none (BILLET_GUEST_WORKSPACE_PREVIEWS writes them). One that cannot
+# be removed ends nothing here, and that block then writes nothing over it.
+if ! rm -f "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.json" "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.env" \
+	"${BILLET_PREVIEWS_DIR:-/run/billet}/.previews.json.tmp" "${BILLET_PREVIEWS_DIR:-/run/billet}/.previews.env.tmp"; then
+	log "an earlier workspace's preview URLs could not be removed"
+fi
+# NOR WHICH WORKSPACE IT IS BUT THIS ONE'S, for the same reason and as early
+# (BILLET_GUEST_WORKSPACE_DESCRIPTOR writes them); one that cannot be removed ends nothing
+# here, and that block then writes nothing, so no part of an earlier one passes for this.
+descriptor_unclean=0
+if ! rm -f "${BILLET_DESCRIPTOR_DIR:-/run/billet}/workspace.json" "${BILLET_DESCRIPTOR_DIR:-/run/billet}/workspace.env" \
+	"${BILLET_DESCRIPTOR_DIR:-/run/billet}/.workspace.json.tmp" "${BILLET_DESCRIPTOR_DIR:-/run/billet}/.workspace.env.tmp"; then
+	descriptor_unclean=1
+	log "an earlier workspace's description of itself could not be removed"
+fi
 workload_unread=0
 while :; do
 	workload_read=0
@@ -2390,6 +2405,97 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if ! rm -f "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}" "${BILLET_AGENT_REQUEST:-/run/billet/agent-start.json}.tmp"; then
 		log "an earlier coding agent's request could not be removed"
 	fi
+	# BILLET_GUEST_WORKSPACE_DESCRIPTOR_BEGIN
+	# WHICH WORKSPACE THIS IS (#518), where the workspace's own scripts read it and tell
+	# that they run in a billet workspace: workspace.env, a BILLET_WORKSPACE_ID,
+	# BILLET_WORKSPACE_NAME, BILLET_REPOSITORY, BILLET_CHECKOUT and BILLET_GOLDEN_ID line
+	# each, then workspace.json, {"workspace", "name", "repository", "checkout", "golden"},
+	# last, so its presence says both are there; a name or a golden the host names none of
+	# is left out of both. Written from this guest's own metadata once its checkout is
+	# mounted, and only naming the directory it was mounted at, so a guest that says it is
+	# a workspace has its checkout where it says; what an earlier workspace left was removed
+	# before the guest read what it runs. Every value is held to the host's grammar, and
+	# one outside it, anything left at either name, or a removal of what an earlier one left
+	# that failed, writes neither. A read that got no
+	# answer is asked again after a fresh token, in this shell, so the token it mints is the
+	# one every later read uses.
+	descriptor_dir=${BILLET_DESCRIPTOR_DIR:-/run/billet}
+	descriptor_value=
+	descriptor_read() {
+		local got
+		while :; do
+			got=0
+			descriptor_value=$(fetch "$1" 2>/dev/null) || got=$?
+			if [ "$got" -eq 0 ] || [ "$got" -eq 3 ]; then
+				break
+			fi
+			remint
+			sleep 5
+		done
+		[ "$got" -eq 0 ]
+	}
+	descriptor_ok=1
+	descriptor_workspace= descriptor_repository= descriptor_checkout= descriptor_name= descriptor_golden=
+	if descriptor_read workspace; then descriptor_workspace=$descriptor_value; else descriptor_ok=0; fi
+	if descriptor_read repository; then descriptor_repository=$descriptor_value; else descriptor_ok=0; fi
+	if descriptor_read checkout-dir; then descriptor_checkout=$descriptor_value; else descriptor_ok=0; fi
+	if descriptor_read workspace-name; then descriptor_name=$descriptor_value; fi
+	if descriptor_read golden; then descriptor_golden=$descriptor_value; fi
+	# THE REPOSITORY'S CHECKOUT, lower-cased in ASCII as the host does (strings.ToLower over
+	# GitHub's characters), whatever the shell's locale; none when that cannot be told.
+	if ! descriptor_lower=$(printf '%s' "$descriptor_repository" | LC_ALL=C tr 'A-Z' 'a-z'); then
+		descriptor_lower=
+	fi
+	# THE HOST'S GRAMMAR FOR EACH: an id is 32 lower-case hex digits, a name a DNS label,
+	# a repository owner/name in GitHub's characters, and the checkout the directory
+	# mount_checkout mounted, /work/<owner>/<name> by workspace.CheckoutDir's rule, which is
+	# the repository's own, lower-cased; and nothing at any name this writes, which a rename
+	# would move a file into.
+	if [ "$descriptor_ok" -eq 1 ] && [ "$descriptor_unclean" -eq 0 ] &&
+		[[ "$descriptor_workspace" =~ ^[0-9a-f]{32}$ ]] &&
+		[[ "$descriptor_repository" =~ ^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$ ]] &&
+		[[ "$descriptor_checkout" =~ ^/work/[a-z0-9._-]{1,100}/[a-z0-9._-]{1,100}$ ]] &&
+		[[ "$descriptor_checkout/" != */./* && "$descriptor_checkout/" != */../* ]] &&
+		[ -n "$workspace_checkout" ] && [ "$checkout_root$descriptor_checkout" = "$workspace_checkout" ] &&
+		[ -n "$descriptor_lower" ] && [ "/work/$descriptor_lower" = "$descriptor_checkout" ] &&
+		{ [ -z "$descriptor_name" ] || [[ "$descriptor_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; } &&
+		{ [ -z "$descriptor_golden" ] || [[ "$descriptor_golden" =~ ^[0-9a-f]{32}$ ]]; } &&
+		[ ! -e "$descriptor_dir/workspace.json" ] && [ ! -L "$descriptor_dir/workspace.json" ] &&
+		[ ! -e "$descriptor_dir/workspace.env" ] && [ ! -L "$descriptor_dir/workspace.env" ] &&
+		[ ! -e "$descriptor_dir/.workspace.json.tmp" ] && [ ! -L "$descriptor_dir/.workspace.json.tmp" ] &&
+		[ ! -e "$descriptor_dir/.workspace.env.tmp" ] && [ ! -L "$descriptor_dir/.workspace.env.tmp" ]; then
+		# THE ENVIRONMENT WHOLE, then written in one write whose status is the verdict.
+		descriptor_env="BILLET_WORKSPACE_ID=$descriptor_workspace"$'\n'
+		if [ -n "$descriptor_name" ]; then
+			descriptor_env+="BILLET_WORKSPACE_NAME=$descriptor_name"$'\n'
+		fi
+		descriptor_env+="BILLET_REPOSITORY=$descriptor_repository"$'\n'
+		descriptor_env+="BILLET_CHECKOUT=$descriptor_checkout"$'\n'
+		if [ -n "$descriptor_golden" ]; then
+			descriptor_env+="BILLET_GOLDEN_ID=$descriptor_golden"$'\n'
+		fi
+		if mkdir -p "$descriptor_dir" &&
+			printf '%s' "$descriptor_env" >"$descriptor_dir/.workspace.env.tmp" &&
+			jq -n -c --arg workspace "$descriptor_workspace" --arg name "$descriptor_name" \
+				--arg repository "$descriptor_repository" --arg checkout "$descriptor_checkout" \
+				--arg golden "$descriptor_golden" \
+				'{workspace: $workspace, name: $name, repository: $repository, checkout: $checkout, golden: $golden}
+					| with_entries(select(.value != ""))' >"$descriptor_dir/.workspace.json.tmp" &&
+			chmod 0644 "$descriptor_dir/.workspace.env.tmp" "$descriptor_dir/.workspace.json.tmp" &&
+			mv -f "$descriptor_dir/.workspace.env.tmp" "$descriptor_dir/workspace.env" &&
+			mv -f "$descriptor_dir/.workspace.json.tmp" "$descriptor_dir/workspace.json"; then
+			log "wrote which workspace this is"
+		else
+			if ! rm -f "$descriptor_dir/.workspace.json.tmp" "$descriptor_dir/.workspace.env.tmp" \
+				"$descriptor_dir/workspace.json" "$descriptor_dir/workspace.env"; then
+				log "what was written of which workspace this is could not be removed"
+			fi
+			log "which workspace this is was not written"
+		fi
+	else
+		log "which workspace this is was not written: the host named it in a form the guest does not take, or an earlier one could not be removed"
+	fi
+	# BILLET_GUEST_WORKSPACE_DESCRIPTOR_END
 	clone_checkout
 	fork_checkout
 	place_secrets
@@ -2468,13 +2574,22 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		remint
 		sleep 5
 	done
-	rm -f "$previews_dir/previews.json" "$previews_dir/previews.env"
+	if ! rm -f "$previews_dir/previews.json" "$previews_dir/previews.env" "$previews_dir/.previews.json.tmp" \
+		"$previews_dir/.previews.env.tmp"; then
+		log "an earlier workspace's preview URLs could not be removed"
+	fi
 	if [ "$previews_read" -eq 0 ]; then
 		# ONE VALUE, judged whole and written from: jq's status is its last value's, so a
 		# second value could pass a first that failed. Anchored with \A and \z, since jq's
 		# $ also matches before a final line break. The node holds a URL to the same
-		# expression (provider.previewOriginGrammar).
-		if jq -e -s '
+		# expression (provider.previewOriginGrammar). NOTHING AT ANY NAME THIS WRITES, which
+		# a rename would move a file into and a redirection would follow: what could not be
+		# removed above is written over by nothing.
+		if [ ! -e "$previews_dir/previews.json" ] && [ ! -L "$previews_dir/previews.json" ] &&
+			[ ! -e "$previews_dir/previews.env" ] && [ ! -L "$previews_dir/previews.env" ] &&
+			[ ! -e "$previews_dir/.previews.json.tmp" ] && [ ! -L "$previews_dir/.previews.json.tmp" ] &&
+			[ ! -e "$previews_dir/.previews.env.tmp" ] && [ ! -L "$previews_dir/.previews.env.tmp" ] &&
+			jq -e -s '
 			length == 1 and (.[0] |
 				type == "array" and length <= 64 and
 				all(.[]; type == "object" and keys == ["port", "url"] and
@@ -2492,8 +2607,10 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 			mv -f "$previews_dir/.previews.env.tmp" "$previews_dir/previews.env"; then
 			log "wrote the workspace's preview URLs"
 		else
-			rm -f "$previews_dir/.previews.json.tmp" "$previews_dir/.previews.env.tmp" \
-				"$previews_dir/previews.json" "$previews_dir/previews.env"
+			if ! rm -f "$previews_dir/.previews.json.tmp" "$previews_dir/.previews.env.tmp" \
+				"$previews_dir/previews.json" "$previews_dir/previews.env"; then
+				log "what was written of the preview URLs could not be removed"
+			fi
 			log "the workspace's preview URLs were not written"
 		fi
 	fi
