@@ -21,11 +21,11 @@ import (
 // billet runs, on images this test makes and their own trash ids only:
 //
 //   - one carrying a generation and nothing else is claimed by a restore under this client's
-//     name, its generation removed, renamed back and moved back to the trash under the same id,
-//     from which `trash rm` deletes it;
-//   - one whose generation a clone-v2 child reads is put back in the trash untouched, under the
-//     name it had, its generation still the user namespace's (`snap rm` would have moved it to
-//     the trash namespace rather than refuse, measured 2026-12-03).
+//     name, marked, its generation removed, unmarked and moved back to the trash under the same
+//     id and its claim's name, from which `trash rm` deletes it;
+//   - one whose generation a clone-v2 child reads is returned to the trash untouched, under its
+//     claim's name and unmarked, its generation still the user namespace's (`snap rm` would have
+//     moved it to the trash namespace rather than refuse, measured 2026-12-03).
 //
 // BESIDE A LIVE NODE: the images are named `claimtest-<hex>`, which no node's purge takes (it
 // takes `billet-` names only), so only this test acts on them; the purge's own name check is the
@@ -98,14 +98,22 @@ func TestARealTrashedClonesGenerationIsSettledByAClaim(t *testing.T) {
 			t.Fatalf("settleCarriedGenerations = %t, %v, want settled", settled, err)
 		}
 
-		// BACK IN THE TRASH UNDER ITS NAME, CARRYING NOTHING, AND IN THE POOL UNDER NO NAME.
+		// BACK IN THE TRASH UNDER ITS CLAIM'S NAME, CARRYING NOTHING, AND IN THE POOL UNDER NO NAME.
+		claim := c.trashClaimName(id, name)
+
 		entries := realTrashEntries(t.Context(), t, bin, cfg)
-		if !slices.Contains(entries, cacheTrashImage{ID: id, Name: name}) {
-			t.Fatalf("the settled entry %s is not in the trash under %s: %v", id, name, entries)
+		if !slices.Contains(entries, cacheTrashImage{ID: id, Name: claim}) {
+			t.Fatalf("the settled entry %s is not in the trash under %s: %v", id, claim, entries)
+		}
+
+		var left []claimSnapshot
+		if err := json.Unmarshal([]byte(must("--format", "json", "snap", "ls", "--all", "-p", cfg.CachePool,
+			"--image-id", id)), &left); err != nil || len(left) != 0 {
+			t.Fatalf("the settled entry carries %+v (%v), want nothing", left, err)
 		}
 
 		pool := must("--format", "json", "ls", cfg.CachePool)
-		if strings.Contains(pool, `"`+name+`"`) || strings.Contains(pool, c.trashClaimName(id, name)) {
+		if strings.Contains(pool, `"`+name+`"`) || strings.Contains(pool, claim) {
 			t.Fatal("the settled entry is still in the pool")
 		}
 
@@ -114,22 +122,28 @@ func TestARealTrashedClonesGenerationIsSettledByAClaim(t *testing.T) {
 
 	t.Run("a generation a child reads", func(t *testing.T) {
 		name, image, id := made(t)
-		childName, child, _ := made(t)
 
-		must("--rbd_blocklist_on_break_lock", "false", "rm", child)
+		suffix := make([]byte, 16)
+		if _, err := rand.Read(suffix); err != nil {
+			t.Fatal(err)
+		}
+
+		childName := "claimtest-" + hex.EncodeToString(suffix)
+		child := cfg.CachePool + "/" + childName
+
 		must("--rbd_blocklist_on_break_lock", "false", "snap", "create", image+"@"+gen)
 		must("clone", "--rbd-default-clone-format", "2", image+"@"+gen, child)
 
-		// THE CHILD GOES BEFORE ITS PARENT: this runs ahead of the parent's own cleanup.
-		t.Cleanup(func() {
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 3*time.Minute)
-			defer cancel()
+		var childInfo struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(must("--format", "json", "info", child)), &childInfo); err != nil ||
+			childInfo.ID == "" {
+			t.Fatalf("read the child %s's id: %v", child, err)
+		}
 
-			if out, err := realRBD(ctx, bin, cfg.User, "--rbd_blocklist_on_break_lock", "false", "rm", child); err != nil &&
-				!strings.Contains(err.Error(), "No such file") {
-				t.Errorf("cleanup: remove the child %s: %v: %s", childName, err, out)
-			}
-		})
+		// THE CHILD GOES BEFORE ITS PARENT, by its own id: this runs ahead of the parent's cleanup.
+		t.Cleanup(func() { realRemoveByID(t, bin, cfg, childInfo.ID, childName) })
 
 		must("--rbd_blocklist_on_break_lock", "false", "trash", "mv", image)
 
@@ -139,11 +153,11 @@ func TestARealTrashedClonesGenerationIsSettledByAClaim(t *testing.T) {
 				err)
 		}
 
-		// PUT BACK UNTOUCHED: in the trash under its name, its generation still the user
+		// RETURNED UNTOUCHED: in the trash under its claim's name, its generation still the user
 		// namespace's.
 		if entries := realTrashEntries(t.Context(), t, bin, cfg); !slices.Contains(entries,
-			cacheTrashImage{ID: id, Name: name}) {
-			t.Fatalf("the entry %s is not back in the trash under %s: %v", id, name, entries)
+			cacheTrashImage{ID: id, Name: c.trashClaimName(id, name)}) {
+			t.Fatalf("the entry %s is not back in the trash under its claim's name: %v", id, entries)
 		}
 
 		var snaps []claimSnapshot
@@ -200,13 +214,23 @@ func realRemoveByID(t *testing.T, bin string, cfg config.CephConfig, id string, 
 		// ONLY THE IMAGE OF THIS ID, under whichever name it has.
 		out, err := rbd("--format", "json", "info", image)
 		if err != nil {
+			if !strings.Contains(err.Error(), "No such file") {
+				t.Errorf("cleanup: read %s: %v", image, err)
+			}
+
 			continue
 		}
 
 		var info struct {
 			ID string `json:"id"`
 		}
-		if json.Unmarshal(out, &info) != nil || info.ID != id {
+		if json.Unmarshal(out, &info) != nil || info.ID == "" {
+			t.Errorf("cleanup: %s did not say which image it is", image)
+
+			continue
+		}
+
+		if info.ID != id {
 			continue
 		}
 
@@ -219,5 +243,20 @@ func realRemoveByID(t *testing.T, bin string, cfg config.CephConfig, id string, 
 
 	if slices.ContainsFunc(realTrashEntries(ctx, t, bin, cfg), func(e cacheTrashImage) bool { return e.ID == id }) {
 		t.Errorf("cleanup: the trash still holds %s", id)
+	}
+
+	if out, err := rbd("--format", "json", "ls", cfg.CachePool); err != nil {
+		t.Errorf("cleanup: list the pool: %v", err)
+	} else {
+		var pool []string
+		if json.Unmarshal(out, &pool) != nil {
+			t.Error("cleanup: read the pool's listing")
+		}
+
+		for _, name := range names {
+			if slices.Contains(pool, name) {
+				t.Errorf("cleanup: the pool still holds %s", name)
+			}
+		}
 	}
 }

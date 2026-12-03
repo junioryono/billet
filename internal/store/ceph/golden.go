@@ -345,7 +345,7 @@ func (c *Client) generationProvedAbsent(ctx context.Context, name, generation st
 			"trash's %w", clone, generation, err, trashErr)
 	}
 
-	if slices.ContainsFunc(trashed, func(e cacheTrashImage) bool { return e.Name == name }) {
+	if trashHolds(trashed, name) {
 		return fmt.Errorf("ceph: %s is in the trash, so whether %s is still on it could not be told here: %w", clone,
 			generation, err)
 	}
@@ -365,7 +365,31 @@ func (c *Client) generationProvedAbsent(ctx context.Context, name, generation st
 			"could not be told: %w", clone, generation, err)
 	}
 
+	// AND THE TRASH ONCE MORE (#1282): a purge's claim of it, restored after the first trash
+	// listing and returned before the second pool listing, is in neither of those, and back here.
+	trashedAgain, trashErr := c.trashEntries(ctx)
+	if trashErr != nil {
+		return fmt.Errorf("ceph: whether %s@%s is gone could not be told: the trash's second listing %w", clone,
+			generation, trashErr)
+	}
+
+	if trashHolds(trashedAgain, name) {
+		return fmt.Errorf("ceph: %s came back into the trash while its absence was read, so whether %s is gone "+
+			"could not be told: %w", clone, generation, err)
+	}
+
 	return nil
+}
+
+// trashHolds reports whether the trash holds the clone name, under its own name or as any
+// purge's claim of it (#1282).
+func trashHolds(entries []cacheTrashImage, name string) bool {
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name)
+	}
+
+	return slices.Contains(names, name) || claimedIn(names, name)
 }
 
 // checkBuilderClone refuses a name that is not a builder's root disk clone,

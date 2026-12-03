@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // claimFake is rbd as the reference node's Ceph 20.2.0 answered the trash claim's commands
@@ -31,13 +32,17 @@ type claimFake struct {
 	childrenErrs int
 	// snapRmErr answers every `snap rm` with it, removing nothing.
 	snapRmErr error
+	// meta is each image's metadata, by its id.
+	meta map[string]map[string]string
+	// infoUnread answers that many `info` calls with something that is not json.
+	infoUnread int
 }
 
 func newClaimFake() *claimFake {
 	return &claimFake{
 		trash: map[string]string{}, pool: map[string]string{}, snaps: map[string]map[string]string{},
 		children: map[string]int{}, taken: map[string]bool{}, infoID: map[string]string{},
-		trashedChildren: map[string]int{},
+		trashedChildren: map[string]int{}, meta: map[string]map[string]string{},
 	}
 }
 
@@ -81,21 +86,42 @@ func (f *claimFake) run(_ context.Context, _ string, args []string) ([]byte, err
 		}
 
 		return json.Marshal(entries)
-	case slices.Contains(args, "rename"):
-		from, to := claimFakeName(args[len(args)-2]), claimFakeName(args[len(args)-1])
-		id, ok := f.pool[from]
+	case slices.Contains(args, "image-meta"):
+		verb := args[slices.Index(args, "image-meta")+1]
+		id, ok := f.pool[claimFakeName(args[slices.Index(args, "image-meta")+2])]
 		if !ok {
-			return nil, exitError(2, "rbd: rename error: (2) No such file or directory")
-		}
-		if _, ok := f.pool[to]; ok {
-			return nil, exitError(17, "rbd: rename error: (17) File exists")
+			return nil, exitError(2, "rbd: error opening image: (2) No such file or directory")
 		}
 
-		delete(f.pool, from)
-		f.pool[to] = id
+		switch verb {
+		case "set":
+			if f.meta[id] == nil {
+				f.meta[id] = map[string]string{}
+			}
 
-		return nil, nil
+			f.meta[id][args[len(args)-2]] = args[len(args)-1]
+
+			return nil, nil
+		case "remove":
+			delete(f.meta[id], args[len(args)-1])
+
+			return nil, nil
+		case "list":
+			if len(f.meta[id]) == 0 {
+				return nil, nil
+			}
+
+			return json.Marshal(f.meta[id])
+		}
+
+		return nil, fmt.Errorf("claimFake does not understand image-meta %v", args)
 	case slices.Contains(args, "info"):
+		if f.infoUnread > 0 {
+			f.infoUnread--
+
+			return []byte("rbd: image info unavailable"), nil
+		}
+
 		name := claimFakeName(args[len(args)-1])
 		id, ok := f.pool[name]
 		if !ok {
@@ -350,7 +376,8 @@ func TestAGenerationAChildReadsPutsTheClaimBack(t *testing.T) {
 		t.Fatalf("a snapshot a child reads was removed: %q", f.calls)
 	}
 
-	if f.trash[claimID] != claimBuilder || f.snaps[claimID][claimGen] != "user" || len(f.pool) != 0 {
+	if f.trash[claimID] != c.trashClaimName(claimID, claimBuilder) || f.snaps[claimID][claimGen] != "user" ||
+		len(f.pool) != 0 || len(f.meta[claimID]) != 0 {
 		t.Fatalf("the claim was not put back untouched: trash %v, snapshots %v, pool %v", f.trash, f.snaps[claimID],
 			f.pool)
 	}
@@ -407,7 +434,9 @@ func TestAClaimACrashLeftIsFinishedOnlyByItsOwnNode(t *testing.T) {
 
 	f.pool[c.trashClaimName(claimID, claimBuilder)] = claimID
 	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.meta[claimID] = map[string]string{claimActiveKey: "active"}
 	f.pool[other] = "8f0a42a02d588e"
+	f.meta["8f0a42a02d588e"] = map[string]string{claimActiveKey: "active"}
 	f.snaps["8f0a42a02d588e"] = map[string]string{claimGen: "user"}
 
 	n, err := c.PurgeTrash(t.Context())
@@ -431,6 +460,7 @@ func TestAClaimThatIsNotItsEntryIsLeft(t *testing.T) {
 	claim := c.trashClaimName(claimID, claimBuilder)
 	f.pool[claim] = claimID
 	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.meta[claimID] = map[string]string{claimActiveKey: "active"}
 	f.infoID[claim] = "ffffffffffffff"
 
 	if _, err := c.PurgeTrash(t.Context()); err == nil {
@@ -527,27 +557,6 @@ func TestAClaimNotReadIsFinishedByTheNextPass(t *testing.T) {
 	}
 }
 
-// A CLAIM OF A NAME THE POOL HOLDS AGAIN GOES BACK TO THE TRASH UNDER ITS CLAIM'S NAME, AND SAYS
-// SO (#1282): a relaunch of the lease made the name again.
-func TestAClaimWhoseNameIsTakenAgainSaysSo(t *testing.T) {
-	t.Parallel()
-
-	f := newClaimFake()
-	f.trash[claimID] = claimBuilder
-	f.snaps[claimID] = map[string]string{claimGen: "user"}
-	f.pool[claimBuilder] = "relaunched"
-
-	c := claimClient(t, f, claimOwner)
-
-	if _, err := c.PurgeTrash(t.Context()); err == nil || !strings.Contains(err.Error(), "in the pool again") {
-		t.Fatalf("PurgeTrash = %v, want the taken name said", err)
-	}
-
-	if f.pool[claimBuilder] != "relaunched" || f.trash[claimID] == "" {
-		t.Fatalf("the relaunched image or the entry moved: pool %v, trash %v", f.pool, f.trash)
-	}
-}
-
 // A ROOT DISK A PURGE HAS CLAIMED IS NOT PROVED GONE (#1282): the claim in the pool still carries
 // what it carried, so a generation's absence is could-not-tell while it is there.
 func TestAClaimedRootDiskIsNotProvedGone(t *testing.T) {
@@ -604,5 +613,152 @@ func TestASnapshotsRemovalIsJudgedByItsExitStatus(t *testing.T) {
 
 	if _, ok := f.pool[c.trashClaimName(claimID, claimBuilder)]; !ok {
 		t.Fatalf("a claim whose removal may not have run left the pool: pool %v, trash %v", f.pool, f.trash)
+	}
+}
+
+// A CLAIM OF THIS CLIENT'S IN THE POOL WITH NO ACTIVE MARK IS LEFT FOR A PERSON, SAID ONCE (#1282): a
+// person's restore of a claim a pass returned carries its claim's name, and the mark came off
+// before it went back.
+func TestAnUnmarkedClaimIsLeftForAPerson(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	c := claimClient(t, f, claimOwner)
+
+	claim := c.trashClaimName(claimID, claimBuilder)
+	f.pool[claim] = claimID
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+
+	if _, err := c.PurgeTrash(t.Context()); err == nil || !errors.Is(err, errClaimForAPerson) {
+		t.Fatalf("PurgeTrash = %v, want an unmarked claim said for a person", err)
+	}
+
+	if f.ran("snap", "rm") || f.ran("trash", "mv") || f.pool[claim] != claimID {
+		t.Fatalf("an unmarked claim was finished or moved: pool %v, calls %q", f.pool, f.calls)
+	}
+
+	f.calls = nil
+
+	if _, err := c.PurgeTrash(t.Context()); err != nil {
+		t.Fatalf("the next pass = %v, want the claim said once", err)
+	}
+}
+
+// A CLAIM A PASS RETURNED TO THE TRASH IS SETTLED AGAIN BY A LATER ONE (#1282): its claim's name
+// encodes the builder's clone it was, so it is not held for ever once its child has gone.
+func TestAReturnedClaimIsSettledAgain(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	c := claimClient(t, f, claimOwner)
+
+	other := claimClient(t, newClaimFake(), "deployment-a/node-2").trashClaimName(claimID, claimBuilder)
+	f.trash[claimID] = other
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+
+	n, err := c.PurgeTrash(t.Context())
+	if err != nil || n != 1 || len(f.trash) != 0 || len(f.pool) != 0 {
+		t.Fatalf("PurgeTrash = %d, %v, trash %v, pool %v, want the returned claim settled and purged", n, err,
+			f.trash, f.pool)
+	}
+}
+
+// A CLAIM OF A ROOT DISK BACK IN THE TRASH IS NOT PROVED GONE EITHER (#1282).
+func TestAClaimInTheTrashIsNotProvedGone(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	c := claimClient(t, f, claimOwner)
+
+	f.trash[claimID] = c.trashClaimName(claimID, claimBuilder)
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+
+	if err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen); err == nil {
+		t.Fatal("a generation of a root disk whose claim is in the trash was proved gone")
+	}
+}
+
+// A CLAIM WHOSE info CANNOT BE READ IS COULD-NOT-TELL, NOT ANOTHER IMAGE (#1282): it stays marked in
+// the pool and the next pass finishes it, where a claim that is not its entry is said once and
+// left.
+func TestAClaimWhoseInfoCannotBeReadIsFinishedLater(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	f.trash[claimID] = claimBuilder
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.infoUnread = 1
+
+	c := claimClient(t, f, claimOwner)
+
+	if _, err := c.PurgeTrash(t.Context()); err == nil || errors.Is(err, errClaimForAPerson) {
+		t.Fatalf("PurgeTrash = %v, want could-not-tell, not a claim for a person", err)
+	}
+
+	n, err := c.PurgeTrash(t.Context())
+	if err != nil || n != 1 {
+		t.Fatalf("the next pass = %d, %v, want the claim finished and purged", n, err)
+	}
+}
+
+// A SETTLEMENT REFUSED IS ASKED AGAIN BY THE HOUR, NOT AT EVERY REMOVAL (#1282): each ask costs a
+// claim, and a cache client removes images all the time.
+func TestARefusedSettlementIsHeldByTheHour(t *testing.T) {
+	t.Parallel()
+
+	c := claimClient(t, newClaimFake(), claimOwner)
+	now := time.Now()
+
+	hold := trashHold{at: now, removals: c.cacheRemovals.Load(), settleRefused: true}
+	c.cacheRemovals.Add(1)
+
+	if c.trashHeldDue(hold, now.Add(time.Minute)) {
+		t.Fatal("a refused settlement was due again at the next removal")
+	}
+
+	if !c.trashHeldDue(hold, now.Add(trashHeldRecheck)) {
+		t.Fatal("a refused settlement was not due again after the hour")
+	}
+}
+
+// A CLAIM THAT ROUND-TRIPS WHILE A GENERATION'S ABSENCE IS READ IS STILL CAUGHT (#1282): restored
+// after the first trash listing and returned before the second pool listing, it is in neither of
+// those, and in the trash's second listing.
+func TestAClaimThatRoundTripsWhileAbsenceIsReadIsCaught(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+
+	var (
+		trashLists int
+		claim      string
+	)
+
+	run := func(ctx context.Context, bin string, args []string) ([]byte, error) {
+		if slices.Contains(args, "trash") && slices.Contains(args, "list") {
+			trashLists++
+			if trashLists == 2 {
+				f.trash[claimID] = claim
+			}
+		}
+
+		return f.run(ctx, bin, args)
+	}
+
+	c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(run),
+		WithMapOwner(claimOwner))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	claim = c.trashClaimName(claimID, claimBuilder)
+
+	if err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen); err == nil {
+		t.Fatal("a generation whose clone's claim came back into the trash while its absence was read was proved gone")
+	}
+
+	if trashLists != 2 {
+		t.Fatalf("the trash was listed %d times, want the absence proof's two listings", trashLists)
 	}
 }

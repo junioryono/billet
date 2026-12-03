@@ -1414,6 +1414,9 @@ type trashHold struct {
 	// disks, and rootPurges how many this client had purged before it was asked.
 	golden     bool
 	rootPurges uint64
+	// settleRefused says a settlement of the entry was refused or failed (#1282): asked again
+	// only once trashHeldRecheck has passed.
+	settleRefused bool
 }
 
 // holdTrash remembers that a child holds a trash entry.
@@ -1444,6 +1447,10 @@ func (c *Client) holdTrash(handle string, hold trashHold) {
 func (c *Client) trashHeldDue(hold trashHold, now time.Time) bool {
 	if now.Sub(hold.at) >= trashHeldRecheck {
 		return true
+	}
+
+	if hold.settleRefused {
+		return false
 	}
 
 	if hold.golden {
@@ -1613,7 +1620,7 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 				// A BUILDER'S CLONE CARRYING ITS CAPTURE GENERATIONS is settled and deleted, not
 				// held as one a child reads (#1282, trashclaim.go). One that cannot be settled is
 				// reported and held, as one a child holds is.
-				if isImageNotEmpty(err) && checkBuilderClone(d.name) == nil {
+				if _, settleable := settleableName(d.name); isImageNotEmpty(err) && settleable {
 					id := strings.TrimPrefix(d.handle, c.cfg.CachePool+"/")
 
 					settled, settleErr := c.settleCarriedGenerations(ctx, d.name, id)
@@ -1621,7 +1628,9 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 						mu.Lock()
 						failures = append(failures, fmt.Errorf("ceph: delete %s (%s) from the trash: %w",
 							d.name, d.handle, settleErr))
-						hold.at = c.now()
+						// ASKED AGAIN BY THE HOUR, NOT AT EVERY REMOVAL: a settlement refused
+						// costs a claim each time it is asked.
+						hold.at, hold.settleRefused = c.now(), true
 						c.holdTrash(d.handle, hold)
 						mu.Unlock()
 

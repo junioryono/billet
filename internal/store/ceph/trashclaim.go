@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"syscall"
 )
 
 // A BUILDER'S CLONE THE TRASH HOLDS CARRYING ITS CAPTURE GENERATIONS (#1282). A `snap create`
@@ -24,23 +23,30 @@ import (
 //     takes the entry instead, and this purge then does nothing (measured on the reference node,
 //     Ceph 20.2.0, 2026-12-03: a second restore of the id exits 2, one onto a name the pool
 //     holds exits 17 and leaves the entry in the trash);
+//   - MARKED ACTIVE at once (claimActiveKey), the mark recovery adopts a claim by and the only
+//     one: it is taken off before the claim goes back to the trash, so a person's restore of a
+//     returned claim, whose name is still a claim's, is never adopted;
 //   - checked again on the claim, by name (`snap ls --all`), with no child of any snapshot
 //     (`children --all`): `snap rm` of a snapshot a clone-v2 child reads does not refuse, it
 //     moves the snapshot to the trash namespace and exits 0 (the same measurement), so a child
 //     is asked about before anything is removed;
-//   - each generation removed by its exact name, the claim found carrying none, then renamed
-//     back to the name it had and moved back to the trash, where the purge deletes it by the id
-//     the restore and the move keep.
+//   - each generation removed by its exact name, the claim found carrying none, unmarked and
+//     moved back to the trash, where the purge deletes it by the id the restore and the move
+//     keep.
 //
-// EVERY RETURN TO THE TRASH IS UNDER THE NAME THE ENTRY HAD, so the builder's teardown still
-// finds it there (generationProvedAbsent), a later pass can settle it again, and a person's
-// restore of it gets back that name, never one this client would take for its own. A positive
-// refusal (another namespace, a name outside the grammar, a child) puts the claim back untouched
-// and is reported. An answer that cannot be read leaves the claim in the pool, for this client's
-// next pass to finish (finishOwnTrashClaims), as it finishes one a crash left.
+// NO RENAME: a claim goes back to the trash under its claim's name, which encodes the name the
+// entry had, so the purge can settle it again (settleableName) and the builder's teardown still
+// finds it there (claimedIn). A positive refusal (another namespace, a name outside the grammar,
+// a child) returns it untouched and is reported; an answer that cannot be read leaves it in the
+// pool, marked, for this client's next pass to finish (finishOwnTrashClaims), as it finishes one
+// a crash left; a claim of this client's in the pool with no mark (a person's restore, or a
+// return cut short between the unmark and the move) is said once and left for a person.
 
 // trashClaimPrefix begins every name a purge restores a trash entry under.
 const trashClaimPrefix = "billet-trashclaim-"
+
+// claimActiveKey is the image metadata a claim carries while its client works on it.
+const claimActiveKey = "billet.trash-claim"
 
 // claimer is the identity a client claims trash entries under: its claim owner, else its map
 // owner, else none, and then it claims nothing.
@@ -61,29 +67,54 @@ func (c *Client) trashClaimTag() string {
 }
 
 // trashClaimName is the name this client restores the trash entry id, named original, under: its
-// tag, the id, and the original name, which every return to the trash takes back.
+// tag, the id, and the original name.
 func (c *Client) trashClaimName(id, original string) string {
 	return c.trashClaimTag() + id + "." + original
 }
 
-// ownTrashClaim reads one of this client's claim names: the trash id it holds and the name the
-// entry had.
-func (c *Client) ownTrashClaim(name string) (string, string, bool) {
-	rest, ok := strings.CutPrefix(name, c.trashClaimTag())
+// parseTrashClaim reads any client's claim name: its tag, the trash id it holds and the name the
+// entry had, which must be a builder's clone, as only such an entry is ever claimed.
+func parseTrashClaim(name string) (string, string, string, bool) {
+	rest, ok := strings.CutPrefix(name, trashClaimPrefix)
 	if !ok {
-		return "", "", false
+		return "", "", "", false
+	}
+
+	tag, rest, ok := strings.Cut(rest, "-")
+	if !ok || len(tag) != 16 {
+		return "", "", "", false
 	}
 
 	id, original, ok := strings.Cut(rest, ".")
 
-	return id, original, ok && id != "" && original != "" && checkTrashEntryID(id) == nil &&
-		checkCloneName(original) == nil
+	return tag, id, original, ok && checkTrashEntryID(id) == nil && checkBuilderClone(original) == nil
 }
 
-// claimedIn reports whether images holds any purge's claim of the entry named name.
-func claimedIn(images []string, name string) bool {
-	return slices.ContainsFunc(images, func(image string) bool {
-		return strings.HasPrefix(image, trashClaimPrefix) && strings.HasSuffix(image, "."+name)
+// ownTrashClaim reads one of this client's claim names.
+func (c *Client) ownTrashClaim(name string) (string, string, bool) {
+	tag, id, original, ok := parseTrashClaim(name)
+
+	return id, original, ok && trashClaimPrefix+tag+"-" == c.trashClaimTag()
+}
+
+// settleableName is the builder's clone a trash entry named name is, or was before a claim of it
+// went back to the trash: what the purge settles.
+func settleableName(name string) (string, bool) {
+	if checkBuilderClone(name) == nil {
+		return name, true
+	}
+
+	_, _, original, ok := parseTrashClaim(name)
+
+	return original, ok
+}
+
+// claimedIn reports whether names holds any client's claim of the entry named original.
+func claimedIn(names []string, original string) bool {
+	return slices.ContainsFunc(names, func(name string) bool {
+		_, _, of, ok := parseTrashClaim(name)
+
+		return ok && of == original
 	})
 }
 
@@ -129,8 +160,12 @@ func (c *Client) claimSnapshots(ctx context.Context, selector ...string) ([]clai
 }
 
 // errNotACapture is a snapshot a claim may not remove: another namespace, a name outside the
-// capture grammar, or a child reading it. A positive refusal, which puts the claim back.
+// capture grammar, or a child reading it. A positive refusal, which returns the claim untouched.
 var errNotACapture = errors.New("left for a person")
+
+// errClaimForAPerson is a claim of this client's that it may not finish: one that is not the
+// entry it names, or one in the pool with no active mark. Said once, then left.
+var errClaimForAPerson = errors.New("left for a person to settle")
 
 // captureGenerationsOnly refuses a snapshot that is not a capture generation of the user
 // namespace.
@@ -145,16 +180,22 @@ func captureGenerationsOnly(where string, snaps []claimSnapshot) error {
 	return nil
 }
 
-// settleCarriedGenerations settles the trash entry id, named name, which `trash rm` refused with
-// 39: true once its claim carries no generation and is back in the trash under name for `trash
-// rm`, false with no error when it carries none (a child holds it, as before), another took it
-// first, it is no longer listed under name, or this client has no claimer.
+// settleCarriedGenerations settles the trash entry id, listed as name (a builder's clone, or a
+// claim of one a pass returned), which `trash rm` refused with 39: true once its claim carries
+// no generation and is back in the trash for `trash rm`; false with no error when it carries none
+// (a child holds it, as before), another took it first, it is no longer listed as name, or this
+// client has no claimer.
 func (c *Client) settleCarriedGenerations(ctx context.Context, name, id string) (bool, error) {
 	if c.claimer() == "" {
 		return false, nil
 	}
 
-	if err := errors.Join(checkTrashEntryID(id), checkCloneName(name)); err != nil {
+	original, ok := settleableName(name)
+	if !ok {
+		return false, fmt.Errorf("ceph: %s is not a builder's clone or a claim of one", bounded(name))
+	}
+
+	if err := checkTrashEntryID(id); err != nil {
 		return false, err
 	}
 
@@ -180,7 +221,8 @@ func (c *Client) settleCarriedGenerations(ctx context.Context, name, id string) 
 		return false, nil
 	}
 
-	claim := c.trashClaimName(id, name)
+	claim := c.trashClaimName(id, original)
+	handle := pool + "/" + claim
 
 	// A CLAIM THAT MAY HAVE LANDED IS ONE TO FINISH, so the next pass looks for it whatever
 	// this one learns.
@@ -196,21 +238,29 @@ func (c *Client) settleCarriedGenerations(ctx context.Context, name, id string) 
 		return false, fmt.Errorf("ceph: claim %s (%s/%s) from the trash: %w", name, pool, id, err)
 	}
 
-	if err := c.finishTrashClaim(ctx, claim, id, name); err != nil {
+	// MARKED BEFORE ANYTHING ELSE, or returned at once: a claim with no mark is one recovery
+	// leaves for a person.
+	if _, err := c.rbdCmd(ctx, false, "image-meta", "set", handle, claimActiveKey, "active"); err != nil {
+		return false, errors.Join(fmt.Errorf("ceph: mark the claim %s: %w", handle, err),
+			c.rbdCmdWithin(ctx, PurgeTimeout, noBlocklist("trash", "mv", handle)...))
+	}
+
+	if err := c.finishTrashClaim(ctx, claim, id); err != nil {
 		return false, err
 	}
 
 	return true, nil
 }
 
-// finishTrashClaim removes the capture generations the claim of the trash entry id, named original,
-// carries, and returns it to the trash under original. A positive refusal returns it there
-// untouched; an answer that cannot be read leaves it in the pool for the next pass. nil only once
-// it is back in the trash carrying none.
-func (c *Client) finishTrashClaim(ctx context.Context, claim, id, original string) error {
+// finishTrashClaim removes the capture generations the marked claim of the trash entry id carries,
+// and returns it to the trash. A positive refusal returns it untouched; an answer that cannot be
+// read leaves it in the pool, marked, for the next pass. nil only once it is back in the trash
+// carrying none.
+func (c *Client) finishTrashClaim(ctx context.Context, claim, id string) error {
 	handle := c.cfg.CachePool + "/" + claim
 
-	// THE CLAIM IS THE ENTRY IT WAS RESTORED FROM, by the id the restore keeps.
+	// THE CLAIM IS THE ENTRY IT WAS RESTORED FROM, by the id the restore keeps; an answer that
+	// cannot be read is could-not-tell, and only a different id is another image.
 	out, err := c.rbdCmd(ctx, true, "info", handle)
 	if err != nil {
 		return fmt.Errorf("ceph: read the claim %s: %w", handle, err)
@@ -219,9 +269,13 @@ func (c *Client) finishTrashClaim(ctx context.Context, claim, id, original strin
 	var image struct {
 		ID string `json:"id"`
 	}
-	if json.Unmarshal(trimSpace(out), &image) != nil || image.ID != id {
+	if json.Unmarshal(trimSpace(out), &image) != nil || image.ID == "" {
+		return fmt.Errorf("ceph: %s did not say which image the claim %s is", c.bin, handle)
+	}
+
+	if image.ID != id {
 		return fmt.Errorf("ceph: the claim %s is not the trash entry %s, so it is %w", handle, bounded(id),
-			errNotACapture)
+			errClaimForAPerson)
 	}
 
 	snaps, err := c.claimSnapshots(ctx, handle)
@@ -230,7 +284,7 @@ func (c *Client) finishTrashClaim(ctx context.Context, claim, id, original strin
 	}
 
 	if err := captureGenerationsOnly(handle, snaps); err != nil {
-		return errors.Join(err, c.returnToTrash(ctx, claim, original))
+		return errors.Join(err, c.returnToTrash(ctx, handle))
 	}
 
 	// NO CHILD OF ANY: `snap rm` of a snapshot a child reads moves it to the trash namespace
@@ -249,7 +303,7 @@ func (c *Client) finishTrashClaim(ctx context.Context, claim, id, original strin
 
 		if len(children) != 0 {
 			return errors.Join(fmt.Errorf("ceph: %s@%s has %d children, so it is %w", handle, s.Name,
-				len(children), errNotACapture), c.returnToTrash(ctx, claim, original))
+				len(children), errNotACapture), c.returnToTrash(ctx, handle))
 		}
 	}
 
@@ -263,7 +317,7 @@ func (c *Client) finishTrashClaim(ctx context.Context, claim, id, original strin
 	}
 
 	// CARRYING NONE, ON THE CLAIM'S OWN LISTING: anything else (a snapshot moved to the trash
-	// namespace by a child that came since) is put back.
+	// namespace by a child that came since) returns it untouched.
 	left, err := c.claimSnapshots(ctx, handle)
 	if err != nil {
 		return err
@@ -271,40 +325,49 @@ func (c *Client) finishTrashClaim(ctx context.Context, claim, id, original strin
 
 	if len(left) != 0 {
 		return errors.Join(fmt.Errorf("ceph: %s still carries %d snapshots after its generations' removal, so "+
-			"it is %w", handle, len(left), errNotACapture), c.returnToTrash(ctx, claim, original))
+			"it is %w", handle, len(left), errNotACapture), c.returnToTrash(ctx, handle))
 	}
 
-	return c.returnToTrash(ctx, claim, original)
+	return c.returnToTrash(ctx, handle)
 }
 
-// returnToTrash renames a claim back to the name its entry had and moves it to the trash. A name
-// the pool holds again (a relaunch of the lease) keeps the claim's name, and says so.
-func (c *Client) returnToTrash(ctx context.Context, claim, original string) error {
-	pool := c.cfg.CachePool
-	handle := pool + "/" + claim
-
-	err := c.rbdCmdWithin(ctx, PurgeTimeout, "rename", handle, pool+"/"+original)
-
-	switch {
-	case err == nil:
-		handle = pool + "/" + original
-	case exitedWith(err, int(syscall.EEXIST)):
-		err = fmt.Errorf("ceph: %s is in the pool again, so its claim %s goes back to the trash under its "+
-			"claim's name, for a person", original, claim)
-	default:
-		return fmt.Errorf("ceph: rename the claim %s back to %s: %w", handle, original, err)
+// returnToTrash takes a claim's active mark off and moves it to the trash under its claim's name.
+// THE MARK FIRST, so nothing a person restores from the trash carries it.
+func (c *Client) returnToTrash(ctx context.Context, handle string) error {
+	if _, err := c.rbdCmd(ctx, false, "image-meta", "remove", handle, claimActiveKey); err != nil {
+		return fmt.Errorf("ceph: unmark the claim %s: %w", handle, err)
 	}
 
-	if mvErr := c.rbdCmdWithin(ctx, PurgeTimeout, noBlocklist("trash", "mv", handle)...); mvErr != nil {
-		return errors.Join(err, fmt.Errorf("ceph: move %s back to the trash: %w", handle, mvErr))
+	if err := c.rbdCmdWithin(ctx, PurgeTimeout, noBlocklist("trash", "mv", handle)...); err != nil {
+		return fmt.Errorf("ceph: move the claim %s back to the trash: %w", handle, err)
 	}
 
-	return err
+	return nil
 }
 
-// finishOwnTrashClaims finishes the claims this client's purge left in the pool, as a crash or an
-// answer that could not be read leaves them. A claim name is this client's own, so no other
-// client finishes it. One that is not its entry is reported once and left.
+// claimMarked reads whether a claim carries its active mark, from its metadata's whole listing.
+func (c *Client) claimMarked(ctx context.Context, handle string) (bool, error) {
+	out, err := c.rbdCmd(ctx, true, "image-meta", "list", handle)
+	if err != nil {
+		return false, fmt.Errorf("ceph: read the metadata of the claim %s: %w", handle, err)
+	}
+
+	// AN ANSWER OF NOTHING, as an image with no metadata may give, is no mark.
+	if len(trimSpace(out)) == 0 {
+		return false, nil
+	}
+
+	var meta map[string]string
+	if err := json.Unmarshal(trimSpace(out), &meta); err != nil || meta == nil {
+		return false, fmt.Errorf("ceph: %s did not answer with the json metadata of the claim %s", c.bin, handle)
+	}
+
+	return meta[claimActiveKey] == "active", nil
+}
+
+// finishOwnTrashClaims finishes the marked claims this client's purge left in the pool, as a crash
+// or an answer that could not be read leaves them. A claim name is this client's own, so no other
+// client finishes it; one with no mark, or that is not its entry, is said once and left.
 func (c *Client) finishOwnTrashClaims(ctx context.Context) []error {
 	if c.claimer() == "" || !c.claimsUnsettled.Load() {
 		return nil
@@ -321,16 +384,14 @@ func (c *Client) finishOwnTrashClaims(ctx context.Context) []error {
 	)
 
 	for _, name := range names {
-		id, original, ok := c.ownTrashClaim(name)
-		if !ok {
+		id, _, ok := c.ownTrashClaim(name)
+		if !ok || c.claimsReported[name] {
 			continue
 		}
 
-		if c.claimsReported[name] {
-			continue
-		}
+		handle := c.cfg.CachePool + "/" + name
 
-		err := c.finishTrashClaim(ctx, name, id, original)
+		err := c.finishMarkedClaim(ctx, handle, name, id)
 		if err == nil {
 			// DUE THIS PASS: the hold a pass that could not finish it set is over.
 			c.trashHeldMu.Lock()
@@ -342,8 +403,7 @@ func (c *Client) finishOwnTrashClaims(ctx context.Context) []error {
 
 		left = true
 
-		// A CLAIM THAT IS NOT ITS ENTRY IS SAID ONCE, then left for a person.
-		if errors.Is(err, errNotACapture) {
+		if errors.Is(err, errClaimForAPerson) {
 			if c.claimsReported == nil {
 				c.claimsReported = map[string]bool{}
 			}
@@ -359,4 +419,19 @@ func (c *Client) finishOwnTrashClaims(ctx context.Context) []error {
 	}
 
 	return failures
+}
+
+// finishMarkedClaim finishes one of this client's claims in the pool, only while it is marked.
+func (c *Client) finishMarkedClaim(ctx context.Context, handle, name, id string) error {
+	marked, err := c.claimMarked(ctx, handle)
+	if err != nil {
+		return err
+	}
+
+	if !marked {
+		return fmt.Errorf("ceph: %s is in the pool with no active mark (a person's restore, or a return cut "+
+			"short), so it is %w", handle, errClaimForAPerson)
+	}
+
+	return c.finishTrashClaim(ctx, name, id)
 }
