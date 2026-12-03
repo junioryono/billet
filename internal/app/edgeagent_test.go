@@ -140,7 +140,6 @@ func TestAnAgentsStateIsReadFromItsGuestThroughItsNode(t *testing.T) {
 	}
 }
 
-
 // blockingPlane is a relay whose open never returns until it is released, whatever its
 // context says, as a transport write that stalls would hold it.
 type blockingPlane struct {
