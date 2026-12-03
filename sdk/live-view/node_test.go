@@ -42,8 +42,8 @@ func TestTheViewerAndTheSDKPassTheirOwnTests(t *testing.T) {
 	}
 }
 
-// EVERY FILE THE EDGE SERVES IS EMBEDDED WHOLE, and the page loads exactly what is
-// embedded, from where the edge serves it.
+// THE PAGE LOADS ITS OWN FILES, from where the edge serves them, and nothing inline,
+// which its policy would refuse.
 func TestThePageLoadsOnlyItsOwnFiles(t *testing.T) {
 	t.Parallel()
 

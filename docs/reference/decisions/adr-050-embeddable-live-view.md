@@ -31,7 +31,7 @@ Until now the edge served no script: its few pages ([ADR-041](adr-041-workspaces
 - **The token in the viewer's URL or fragment.** Kept by history, logs and referrers.
 - **An SDK that opens the WebSocket on the application's own page, with no billet page.** It works for a web page, but leaves every application its own renderer to keep in step with the engine's frames, and a mobile app its own native one; one page billet ships serves both.
 - **A frame-ancestors chosen per token.** The page's policy is decided before it holds a token.
-- **Trusting a WebView's message source.** What `event.source` a WebView reports for a message its native side sent is the WebView's own (measured in the [browser sessions record](../records/browser-sessions.md)); a function only same-origin script or the native side can call needs no such trust.
+- **Trusting a WebView's message source.** What `event.source` a WebView reports for a message its native side sent is the WebView's own and may change with its version (a real WKWebView is not yet measured, a follow-up the [browser sessions record](../records/browser-sessions.md) names); a function only same-origin script or the native side can call needs no such trust.
 
 ## Consequences
 

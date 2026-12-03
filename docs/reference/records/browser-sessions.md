@@ -53,3 +53,36 @@ A node takes a session's start on its serial command loop: only a job's launch a
 **Over vsock, the CDP proxy ended every WebSocket it had just upgraded.** The upgrade answered 101 and the connection then read its end. The engine's vsock connection is an `*os.File`, whose errors are `*fs.PathError`; `net/http` tells the read it wakes on purpose, when a handler hijacks the connection, only by an error that is a `net.Error`, asserted on the error itself. So the server took that wake for a client gone, cancelled the request, and `httputil.ReverseProxy` closed the upgraded connection. Over TCP, where the container tests ran, the error is a `*net.OpError`. The connection now answers its errors as a socket does; `TestAWebSocketIsCarriedOverTheVsockListener` reproduces it on the shared host's vsock loopback, and failed before the change.
 
 **A golden build was refused under load more often than not.** Eight builds in ten answered `the guest cannot be a golden (services)` at a load average near 30. Read from the builder's own disk, the hold's barrier had logged `could not stop what starts a service on demand: stop snapd.socket: ... signal: killed`: its stop of snapd's socket outran its bound while snapd was starting. It is #938's barrier, not this change, and is tracked in #1110; the measurement's clone masked snapd, which a browser golden does not use.
+
+## The embeddable live view on a phone (#1026)
+
+Measured on 2026-12-03 on the shared Linux test host, for [ADR-050](../decisions/adr-050-embeddable-live-view.md), with `TestRealLiveViewOnAPhone` (`internal/integration/liveviewer_real_linux_test.go`, driven by `testdata/liveviewer.mjs`), in a disposable `golang:1.26-bookworm` container carrying Google Chrome 158.0.8127.107, Xvfb and the `billet-browser` account, with seccomp and AppArmor unconfined as [the browser engine record](browser-engine.md) explains, and `CAP_SYS_ADMIN` for the driver's own PID namespace. billet's engine (`guestbrowser.NewEngine` and `ServeOn`, on loopback in place of vsock) ran Chrome as a phone (412 by 800, scale 2.625, five touch points); billet's edge (`edge.New`, over TLS) served its CDP, its view and its viewer page; an application's page on another origin, named as the session's embed origin, loaded `sdk.js` from the edge and mounted the view; and the person was Playwright's Chromium (`playwright-core` 1.49.1, the same Chrome) emulating a Pixel 7, as an account of no privilege.
+
+| Step | What happened |
+|---|---|
+| The application drives its session over CDP | the session's page is a sign-in form (an email field with `autocomplete=username`, a password field with `current-password`) |
+| The person opens the application's page | the SDK framed the viewer, posted the token once the frame said it was ready, and reported `connected` and `input` held |
+| A tap on the remote email field | the remote field took the focus, and the viewer's mirrored field became an `email` input with `autocomplete=username`, focused in the tap |
+| Typing `person@example.comx` and a Backspace | the remote field read `person@example.com` |
+| A tap on the password field and a paste from the clipboard | the mirrored field became a `password` input with `current-password`; the remote field read the pasted password, and the mirrored field held nothing of it afterwards |
+| Enter | the remote form submitted; the site was sent exactly the email and the password, and the engine's log held neither |
+| The token revoked | the SDK reported `ended`, `revoked`, 4401, 1.06 s after the revocation (the edge's watch looks every two seconds) |
+| A second token's view, then the session stopped | `ended`, `session-ended`, 4409, 7 ms after |
+| The token offered to another session's view | 404 |
+
+**What it found.** The first run's tap reached the remote field and the viewer showed its mirrored field, but the field was still hidden at the moment of the tap, so its `focus()` did nothing and no keyboard would have come up; the tap now shows the field before it focuses it. The viewer's policy refuses `eval`, which Playwright's own polling inside a page uses, so the driver polls from outside. And the engine's list of pages never carries a page's title: it shows Chrome's name for the page before its title was read (its address), before and after the title changes, filed under #1022; the viewer shows whatever the list holds as text.
+
+**Not measured: a real WKWebView.** The React Native wrapper was not run on iOS: opening an Expo Go link on this Mac's simulator always asks a person to tap "Open", which a session cannot do unattended. The wrapper's message protocol and its token hand-off are unit-tested through JavaScript (`sdk/live-view/test`), and the hand-off rests on a function only the page's own origin or the native side can call, not on what a WebView reports as a message's source; the manual run is a follow-up.
+
+## Lease commands while live views stream (#1026)
+
+Measured on 2026-12-03 on the shared Linux test host under its heavy lock, with `TestLeaseCommandsWhileViewsStream` (`internal/e2e/liveviewlatency_test.go`, opt-in by `BILLET_TEST_MEASURE_VIEWS`): the real plane, wire, relay channel and node over the simulated backend, one session's engine streaming 256 KiB frames as fast as its viewers take them, and ten cycles of another session's start (its compute's launch, carried to the node over the long-poll) and release (its destroy), each timed from the API's answer to the ledger's record, first with no view open and then with the views streaming at their budget over the same node's relay channel.
+
+| Views streaming | Start to running, p50 / p95 / max | Release to released, p50 / p95 / max | Each view after its burst |
+|---|---|---|---|
+| none | 109 / 162 / 162 ms | 107 / 117 / 117 ms | |
+| 8 (32 MiB/s in all) | 111 / 160 / 160 ms | 108 / 111 / 111 ms | 4.00 MiB/s |
+| none | 110 / 111 / 111 ms | 109 / 114 / 114 ms | |
+| 32 (128 MiB/s in all) | 109 / 157 / 157 ms | 106 / 111 / 111 ms | 4.00 MiB/s |
+
+Lease commands took no longer with views streaming: they travel the long-poll, and views the relay channel, a connection of their own. Each view was held to its 4 MiB a second, its rate counted over ten seconds after its first two, which hold its one-second burst. Not measured here: a real guest's engine and a network between the plane and its node, which a real view's frames cross.

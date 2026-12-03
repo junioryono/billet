@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"log/slog"
@@ -291,7 +292,7 @@ func TestTheBudgetHoldsFramesBackAndAnEndEndsTheWait(t *testing.T) {
 	var at []time.Duration
 
 	for range 4 {
-		if _, err := io.ReadFull(s, got); err != nil || string(got) != string(sent) {
+		if _, err := io.ReadFull(s, got); err != nil || !bytes.Equal(got, sent) {
 			t.Fatalf("the viewer read %q (%v)", got, err)
 		}
 
@@ -302,7 +303,6 @@ func TestTheBudgetHoldsFramesBackAndAnEndEndsTheWait(t *testing.T) {
 	if at[3]-at[0] < 3*150*time.Millisecond || at[3] > 5*time.Second {
 		t.Errorf("four frames at one byte a second arrived at %v; want each after the first held about 200ms", at)
 	}
-
 }
 
 // A VIEW'S END ENDS ITS BUDGET'S WAIT: a revocation while the edge holds the engine's

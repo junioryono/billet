@@ -256,17 +256,29 @@ func TestLeaseCommandsWhileViewsStream(t *testing.T) {
 		})
 	}
 
+	// THE BURST SPENT FIRST: each view may take a second's budget at once, so the rate is
+	// counted from after it.
+	time.Sleep(2 * time.Second)
+
+	fromBytes, from := carried.Load(), time.Now()
+
 	measure("with " + strconv.Itoa(views) + " views streaming")
 
-	elapsed := time.Since(streamsBegan)
-	rate := float64(carried.Load()) / elapsed.Seconds()
+	// AT LEAST TEN SECONDS COUNTED, however quickly the cycles ran.
+	if left := 10*time.Second - time.Since(from); left > 0 {
+		time.Sleep(left)
+	}
+
+	elapsed := time.Since(from)
+	rate := float64(carried.Load()-fromBytes) / elapsed.Seconds()
 	budget := float64(config.DefaultViewBandwidth)
 
-	t.Logf("%d views carried %.1f MiB/s in all over %s, %.2f MiB/s a view against a budget of %.0f MiB/s",
-		views, rate/(1<<20), elapsed.Round(time.Millisecond), rate/float64(views)/(1<<20), budget/(1<<20))
+	t.Logf("%d views carried %.1f MiB/s in all over %s after their burst, %.2f MiB/s a view against a budget "+
+		"of %.0f MiB/s (%s since they opened)", views, rate/(1<<20), elapsed.Round(time.Millisecond),
+		rate/float64(views)/(1<<20), budget/(1<<20), time.Since(streamsBegan).Round(time.Millisecond))
 
-	// HELD TO THE BUDGET, a second's burst a view aside.
-	if perView := rate / float64(views); perView > budget*1.1+budget/elapsed.Seconds() {
+	// HELD TO THE BUDGET, once its burst is spent.
+	if perView := rate / float64(views); perView > budget*1.05 {
 		t.Errorf("a view carried %.2f MiB/s, past its budget of %.0f MiB/s", perView/(1<<20), budget/(1<<20))
 	}
 
