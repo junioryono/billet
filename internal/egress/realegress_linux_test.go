@@ -173,7 +173,12 @@ func (u *realUpstream) answer(t *testing.T, q []byte) []byte {
 func (u *realUpstream) serve(t *testing.T, gateway netip.Addr) {
 	t.Helper()
 
-	addr := netip.AddrPortFrom(gateway, upstreamDNSPort)
+	u.serveOn(t, netip.AddrPortFrom(gateway, upstreamDNSPort))
+}
+
+// serveOn answers as the upstream on addr.
+func (u *realUpstream) serveOn(t *testing.T, addr netip.AddrPort) {
+	t.Helper()
 
 	udp, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(addr))
 	if err != nil {
@@ -229,8 +234,17 @@ func (u *realUpstream) serve(t *testing.T, gateway netip.Addr) {
 	}()
 }
 
-// newRealNetwork builds it, as kind, under names no two kinds share.
+// newRealNetwork builds it, as kind, under names no two kinds share, with the host's
+// resolver answering on the gateway, as dnsmasq does on a bridge.
 func newRealNetwork(t *testing.T, kind Kind) *realNetwork {
+	t.Helper()
+
+	return newRealNetworkWith(t, kind, true)
+}
+
+// newRealNetworkWith is newRealNetwork with nothing answering DNS on the gateway unless
+// gatewayResolver says so: a workspace's veth, which holds no resolver of its own.
+func newRealNetworkWith(t *testing.T, kind Kind, gatewayResolver bool) *realNetwork {
 	t.Helper()
 	requireRealHost(t)
 
@@ -363,7 +377,9 @@ add rule inet billet_guard input iifname %q meta nfproto ipv4 counter drop
 		n.listen(n.outside6, 443)
 	})
 
-	n.upstream.serve(t, n.gateway)
+	if gatewayResolver {
+		n.upstream.serve(t, n.gateway)
+	}
 
 	return n
 }
@@ -1895,4 +1911,48 @@ func TestRealEgressTakesOverlappingPrefixes(t *testing.T) { //nolint:paralleltes
 	}
 
 	n.mustBeRefused(realPrefix, 443)
+}
+
+// A HANDED-OVER ROUTED GUEST GETS ITS RESOLVER BACK (#1307): a browser session's namespace
+// sends its DNS to its veth, where nothing but billet's resolver answers, so once a node
+// hands it over it resolves nothing, and the next node's recovery gives it its resolver
+// back from its file's gateway and upstream. The upstream is off the gateway, so nothing
+// but that resolver can answer there, which the control in between proves.
+func TestRealEgressGivesAHandedOverRoutedGuestItsResolverBack(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	dropTables(t)
+
+	n := newRealNetworkWith(t, Routed, false)
+
+	upstream := netip.MustParseAddrPort("127.0.0.1:5353")
+	n.upstream.serveOn(t, upstream)
+
+	dir := t.TempDir()
+	h := realHost(t, dir)
+
+	a := realAttachment(n, Routed)
+	a.Upstream = upstream
+
+	if err := h.Attach(t.Context(), a, Observe()); err != nil {
+		t.Fatal(err)
+	}
+
+	n.mustResolve("udp4", "before.test.", dnsmessage.RCodeSuccess)
+
+	h.HandOver(t.Context())
+	h.Close()
+
+	// NOTHING ELSE ANSWERS ON THE GATEWAY, so what answers after is the restored resolver.
+	if rcode, err := n.resolve("udp4", n.gateway, "between.test."); err == nil {
+		t.Fatalf("something answered the routed guest's DNS with no node serving it: %v", rcode)
+	}
+
+	next := realHost(t, dir)
+	next.Reconcile(t.Context(), map[string]bool{a.Key: true})
+
+	n.mustResolve("udp4", "after.test.", dnsmessage.RCodeSuccess)
+	n.mustResolve("tcp4", "after.test.", dnsmessage.RCodeSuccess)
+
+	if got := n.upstream.names(); !slices.Contains(got, "after.test") {
+		t.Fatalf("the upstream heard %q, want the restored resolver's question", got)
+	}
 }

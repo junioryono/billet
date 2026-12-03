@@ -871,6 +871,13 @@ func (c *Config) validateNode() []error {
 
 	if c.Node.StateDir == "" {
 		errs = append(errs, errors.New("node.state_dir is required"))
+	} else if !filepath.IsAbs(c.Node.StateDir) {
+		// Absolute, as node.lock_dir is: a node resolves a relative one against its working
+		// directory (/ under systemd) and `billet check` against the operator's shell, so the
+		// two would judge different directories, the egress exclusion's owner among them.
+		errs = append(errs, fmt.Errorf("node.state_dir must be an absolute path, got %q: a relative one "+
+			"resolves against each process's working directory, so the node and billet check would read "+
+			"different directories", c.Node.StateDir))
 	}
 	if _, err := c.Node.Logs.Limits(); err != nil {
 		errs = append(errs, err)

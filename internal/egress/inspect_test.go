@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -19,10 +20,14 @@ func TestTheRulesANodeHoldsNoRecordOfAreNamed(t *testing.T) {
 	h := NewHost(dir, nil, WithRunner(newFakeNft().run))
 	keepFile(t, h, Attachment{Key: "billet-ours", Interface: "bt-1", Network: "billet0", Kind: BridgePort}, listed(t, "example.com"))
 
+	// A FLUSH THAT STOPPED PARTWAY can leave a guest's ports element and not its guests one
+	// (#1296): it dispatches by name all the same, and is named.
 	maps := map[string]string{
-		"billet_egress": `{"nftables":[{"map":{"elem":[["bt-1",{"jump":{"target":"job_billet-ours"}}],` +
+		"billet_egress guests": `{"nftables":[{"map":{"elem":[["bt-1",{"jump":{"target":"job_billet-ours"}}],` +
 			`["bt-2",{"jump":{"target":"job_billet-theirs"}}]]}}]}`,
-		"billet_egress_routed": `{"nftables":[{"map":{"elem":[["bw-3",{"jump":{"target":"job_billet-theirs-too"}}]]}}]}`,
+		"billet_egress ports": `{"nftables":[{"map":{"elem":[["bt-2",{"jump":{"target":"fwd_billet-theirs"}}],` +
+			`["bt-4",{"jump":{"target":"fwd_billet-partial"}}]]}}]}`,
+		"billet_egress_routed guests": `{"nftables":[{"map":{"elem":[["bw-3",{"jump":{"target":"job_billet-theirs-too"}}]]}}]}`,
 	}
 
 	run := func(_ context.Context, script string, args ...string) ([]byte, error) {
@@ -30,7 +35,7 @@ func TestTheRulesANodeHoldsNoRecordOfAreNamed(t *testing.T) {
 			return nil, fmt.Errorf("an inspection ran %v", args)
 		}
 
-		return []byte(maps[args[len(args)-2]]), nil
+		return []byte(maps[args[len(args)-2]+" "+args[len(args)-1]]), nil
 	}
 
 	got, err := foreignRules(t.Context(), run, dir)
@@ -38,9 +43,21 @@ func TestTheRulesANodeHoldsNoRecordOfAreNamed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := []ForeignRule{{Key: "billet-theirs", Interface: "bt-2"}, {Key: "billet-theirs-too", Interface: "bw-3"}}
+	want := []ForeignRule{{Key: "billet-theirs", Interface: "bt-2"}, {Key: "billet-partial", Interface: "bt-4"},
+		{Key: "billet-theirs-too", Interface: "bw-3"}}
 	if !slices.Equal(got, want) {
 		t.Fatalf("foreignRules = %+v, want %+v", got, want)
+	}
+
+	// ONE RECORD THAT CANNOT BE READ MAKES ITS RULE COULD-NOT-TELL, NOT THE LIST (#1297).
+	if err := os.WriteFile(filepath.Join(dir, "billet-ours"+recordSuffix), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err = foreignRules(t.Context(), run, dir)
+	if err != nil || len(got) != 4 || got[0].Key != "billet-ours" || got[0].RecordErr == nil ||
+		got[1].RecordErr != nil {
+		t.Fatalf("foreignRules with one unreadable record = %+v, %v, want only that rule could-not-tell", got, err)
 	}
 
 	// AN ABSENT TABLE HOLDS NOTHING; ONE THAT CANNOT BE READ IS COULD-NOT-TELL.

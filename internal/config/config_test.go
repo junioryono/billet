@@ -2634,3 +2634,24 @@ func TestASeparateBootstrapListenLoads(t *testing.T) {
 		t.Errorf("node.bootstrap_addr = %q, want billet.example:7718", cfg.Node.BootstrapAddr)
 	}
 }
+
+// A NODE'S STATE DIRECTORY IS ABSOLUTE (#1297), as its lock directory is: a node resolves a
+// relative one against its own working directory and `billet check` against the
+// operator's shell, so the two would judge different directories, the egress tables'
+// owner among them.
+func TestANodesStateDirectoryIsAbsolute(t *testing.T) {
+	t.Parallel()
+
+	for dir, ok := range map[string]bool{"/var/lib/billet/node": true, "var/lib/billet/node": false, "./node": false} {
+		body := strings.Replace(validConfig, "  state_dir: /var/lib/billet/node\n", "  state_dir: "+dir+"\n", 1)
+
+		_, err := Load(writeConfig(t, body))
+
+		switch {
+		case ok && err != nil:
+			t.Errorf("node.state_dir %q was refused: %v", dir, err)
+		case !ok && (err == nil || !strings.Contains(err.Error(), "node.state_dir must be an absolute path")):
+			t.Errorf("node.state_dir %q = %v, want it refused as relative", dir, err)
+		}
+	}
+}

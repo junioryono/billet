@@ -979,6 +979,9 @@ type harness struct {
 	// `ip link del` change it as they would change the kernel's, and a test puts a
 	// device billet did not make here to see what teardown does with it.
 	devices map[string]int
+	// aliases is each device's alias, as `ip link set dev <name> alias` leaves it; none
+	// for a device never given one.
+	aliases map[string]string
 	// ownerErr makes asking the kernel whose a device is fail.
 	ownerErr error
 	// flushed is every root device a capture flushed, and flushErr fails the flush.
@@ -1316,6 +1319,30 @@ func (h *harness) tapOwner(tap string) (int, bool, error) {
 	return owner, ok, nil
 }
 
+// tapAlias is the kernel's answer for a device's alias on the fake host.
+func (h *harness) tapAlias(tap string) (string, bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.ownerErr != nil {
+		return "", false, h.ownerErr
+	}
+
+	if _, ok := h.devices[tap]; !ok {
+		return "", false, nil
+	}
+
+	return h.aliases[tap], true, nil
+}
+
+// aliasOf is a device's alias on the fake host, empty for none.
+func (h *harness) aliasOf(name string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return h.aliases[name]
+}
+
 // putDevice places a network device on the fake host, as something other than this
 // launch would.
 func (h *harness) putDevice(name string, owner int) {
@@ -1323,6 +1350,7 @@ func (h *harness) putDevice(name string, owner int) {
 	defer h.mu.Unlock()
 
 	h.devices[name] = owner
+	delete(h.aliases, name)
 }
 
 // hasDevice reports whether the fake host still has a network device.
@@ -1401,7 +1429,8 @@ func tryHarness(t *testing.T, opts ...Option) (*harness, error) {
 		t.Fatalf("make the stub kernel readable: %v", err)
 	}
 
-	h := &harness{disk: &fakeDisk{device: "/dev/rbd0"}, devices: map[string]int{}, hold: &fakeHold{}}
+	h := &harness{disk: &fakeDisk{device: "/dev/rbd0"}, devices: map[string]int{}, aliases: map[string]string{},
+		hold: &fakeHold{}}
 
 	cfg := config.FirecrackerConfig{
 		BinaryPath:   link,
@@ -1419,6 +1448,7 @@ func tryHarness(t *testing.T, opts ...Option) (*harness, error) {
 		WithLogger(slog.New(slog.DiscardHandler)),
 		withRunner(h.record),
 		withTapOwner(h.tapOwner),
+		withTapAlias(h.tapAlias),
 		// mknod and chown need root and a real device; what matters for these tests
 		// is that they were CALLED with the right arguments, which the jail
 		// assertions check by the file the fake creates.
@@ -1596,8 +1626,10 @@ func (h *harness) changeDevices(args []string) error {
 	switch {
 	// tuntap add dev <name> mode tap user <uid>
 	case len(args) == 8 && args[0] == "tuntap" && args[1] == "add":
+		// WHAT THE KERNEL ANSWERS for a name any device holds (measured, kernel 7.0 and
+		// iproute2 6.1.0, 2026-12-03; isTapTaken).
 		if _, taken := h.devices[args[3]]; taken {
-			return errors.New("ioctl(TUNSETIFF): Device or resource busy; RTNETLINK answers: File exists")
+			return errors.New("ioctl(TUNSETIFF): Device or resource busy")
 		}
 
 		owner, err := strconv.Atoi(args[7])
@@ -1606,9 +1638,28 @@ func (h *harness) changeDevices(args []string) error {
 		}
 
 		h.devices[args[3]] = owner
+	// link set dev <name> alias <alias>
+	// (a workspace's veth is not modelled here, so its alias is kept without one)
+	case len(args) == 6 && args[0] == "link" && args[1] == "set" && args[4] == "alias":
+		h.aliases[args[3]] = args[5]
+	// link set dev <name> name <new>: a tap's rename; a workspace's veth is not modelled
+	case len(args) == 6 && args[0] == "link" && args[1] == "set" && args[4] == "name":
+		owner, ok := h.devices[args[3]]
+		if !ok {
+			return nil
+		}
+
+		if _, taken := h.devices[args[5]]; taken {
+			return errors.New("RTNETLINK answers: File exists")
+		}
+
+		h.devices[args[5]], h.aliases[args[5]] = owner, h.aliases[args[3]]
+		delete(h.devices, args[3])
+		delete(h.aliases, args[3])
 	// link del dev <name>
 	case len(args) == 4 && args[0] == "link" && args[1] == "del":
 		delete(h.devices, args[3])
+		delete(h.aliases, args[3])
 	}
 
 	return nil

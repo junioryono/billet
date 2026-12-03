@@ -433,7 +433,15 @@ func defaultStateDir(role string) string {
 	if dir, err := os.UserConfigDir(); err == nil {
 		return filepath.Join(dir, "billet", role)
 	}
-	return filepath.Join(".", ".billet", role)
+
+	// ABSOLUTE, where the config is loaded: a node.state_dir must be (#1297), and a relative
+	// one is resolved against whatever directory each later reader runs in.
+	rel := filepath.Join(".", ".billet", role)
+	if abs, err := filepath.Abs(rel); err == nil {
+		return abs
+	}
+
+	return rel
 }
 
 // validateState refuses every way of naming the ledger that would leave a

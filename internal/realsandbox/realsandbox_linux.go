@@ -929,6 +929,7 @@ func removeExclusionOf(t *testing.T, st syscall.Stat_t) {
 	f, err := os.OpenFile(lock, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		_ = os.Remove(egress.HolderPath(lock))
+		_ = os.Remove(egress.HolderIDPath(lock))
 
 		return
 	}
@@ -946,7 +947,7 @@ func removeExclusionOf(t *testing.T, st syscall.Stat_t) {
 		return
 	}
 
-	for _, file := range []string{egress.HolderPath(lock), lock} {
+	for _, file := range []string{egress.HolderIDPath(lock), egress.HolderPath(lock), lock} {
 		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("realsandbox: remove the sandbox's egress exclusion %s: %v", file, err)
 		}
