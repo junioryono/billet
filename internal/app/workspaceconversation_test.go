@@ -349,6 +349,11 @@ func TestAConversationNeverKeptInAHomeIsNotResumed(t *testing.T) {
 
 	removeWorkspace(t, ctl, a, first.ID)
 
+	// ITS STOP OWED NO HOME AN ANSWER (#1316): none was kept.
+	if got := workspaceRow(t, a, first.ID).HomeUnsettled; got != "" {
+		t.Fatalf("the stop of a workspace keeping no home recorded %q of one", got)
+	}
+
 	if _, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "resumed", By: "octocat",
 		GoldenID: golden, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"}); !errors.Is(err,
 		workspacectl.ErrConversationNotKept) {

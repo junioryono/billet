@@ -57,8 +57,15 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		// own binary in the guest, which git is told to ask; gitFails is a git config
 		// that exits 1.
 		unique, billet, gitFails bool
-		want                     []string
-		exit                     int
+		// describes is a host that names the workspace whole (#518), which the guest writes
+		// once its checkout is mounted; every other case names none of it. staleDir is a
+		// directory an earlier workspace left at workspace.json and at previews.env, which no
+		// removal takes. rmFailsOnce is a removal of an earlier description that removes it
+		// and still fails. previews is what the metadata says for previews, "" for none.
+		describes, staleDir, rmFailsOnce bool
+		previews                         string
+		want                             []string
+		exit                             int
 	}{
 		{name: "a job's guest", want: []string{"fetch workload", "after"}},
 		{name: "another workload", workload: "job", want: []string{"fetch workload", "after"}},
@@ -66,10 +73,10 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 			want: []string{"fetch workload", "remint", "fetch workload", "after"}},
 		{name: "a workload read that got no answer, then a workspace's", workload: "?-workspace", bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "remint", "fetch workload",
-				"fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch previews"}},
+				"fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden", "fetch previews"}},
 		{name: "a new checkout", workload: "workspace", bytes: size, sectors: "67108864", blkid: 2,
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero", "mkfs.ext4 /dev/vdb",
-				"mount /dev/vdb", "chown runner:runner", "fetch previews"}},
+				"mount /dev/vdb", "chown runner:runner", "fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden", "fetch previews"}},
 		// BLKID'S 2 IS ALSO A DEVICE IT COULD NOT READ: a checkout is formatted only on a
 		// whole read of zeros.
 		{name: "a checkout blkid could not read", workload: "workspace", bytes: size, sectors: "67108864",
@@ -80,17 +87,17 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero"}, exit: 1},
 		{name: "a checkout from an earlier VMM", workload: "workspace", bytes: size, sectors: "67108864",
 			fs: "ext4", want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
-				"chown runner:runner", "fetch previews"}},
+				"chown runner:runner", "fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden", "fetch previews"}},
 		{name: "a host that says it later", workload: "workspace", bytes: "-", sectors: "67108864", fs: "ext4",
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "fetch checkout-bytes", "blkid",
-				"mount /dev/vdb", "chown runner:runner", "fetch previews"}},
+				"mount /dev/vdb", "chown runner:runner", "fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden", "fetch previews"}},
 		{name: "a host that never says it", workload: "workspace", sectors: "67108864", blkid: 2, never: true,
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes"}, exit: 1},
 		// A READ THAT GOT NO ANSWER IS ASKED AGAIN, AFTER A FRESH TOKEN, and the answer that
 		// follows is taken: what a wait that outlived its token gets.
 		{name: "a read that got no answer, then one", workload: "workspace", bytes: "?-", sectors: "67108864",
 			fs: "ext4", bounded: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "remint", "fetch checkout-bytes",
-				"blkid", "mount /dev/vdb", "chown runner:runner", "fetch previews"}},
+				"blkid", "mount /dev/vdb", "chown runner:runner", "fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden", "fetch previews"}},
 		// AND WAITED OUT, as production does without a bound.
 		{name: "a checkout-bytes that could not be read", workload: "workspace", bytes: "?", sectors: "67108864",
 			never: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "remint"}, exit: 1},
@@ -112,11 +119,11 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		// before the checkout is asked about.
 		{name: "an empty delivery list", workload: "workspace", deliveries: "[]", bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
-				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch previews"}},
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden", "fetch previews"}},
 		{name: "a deliveries read that got no answer, then none", workload: "workspace", deliveries: "?-[]",
 			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"remint", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
-				"chown runner:runner", "fetch previews"}},
+				"chown runner:runner", "fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden", "fetch previews"}},
 		// WHERE THE HOST SAYS, AND ONLY A PATH OF THE SHAPE IT MAKES: none, or one outside
 		// /work/<owner>/<name>, mounts nothing and touches no device.
 		{name: "no checkout directory", workload: "workspace", checkoutDir: "-", bytes: size,
@@ -130,7 +137,7 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"fetch checkout-dir"}, exit: 1},
 		{name: "a dotted repository's checkout", workload: "workspace", checkoutDir: "/work/acme/.github",
 			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
-				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch previews"}},
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden", "fetch previews"}},
 		{name: "a checkout directory naming the workspace", workload: "workspace", checkoutDir: "/workspace",
 			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"fetch checkout-dir"}, exit: 1},
@@ -142,7 +149,7 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		{name: "a repository token on a fork made unique", workload: "workspace", unique: true,
 			deliveries: `[{"kind":"repository-token"}]`, bytes: size, sectors: "67108864", fs: "ext4",
 			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid",
-				"mount /dev/vdb", "chown runner:runner", "fetch previews"}},
+				"mount /dev/vdb", "chown runner:runner", "fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden", "fetch previews"}},
 		{name: "a kind this guest does not receive", workload: "workspace", unique: true,
 			deliveries: `[{"kind":"model-credential"}]`, bytes: size, sectors: "67108864", fs: "ext4",
 			want: []string{"fetch workload", "fetch deliveries"}, exit: 1},
@@ -156,12 +163,46 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"git config --system --replace-all credential.https://github.com.helper",
 				"git config --system --replace-all credential.https://github.com.useHttpPath",
 				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
+				"fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden",
 				"fetch checkout-clone", "fetch checkout-fork", "fetch guest-browser", "fetch guest-attach",
 				"fetch previews"}},
+		// WHICH WORKSPACE IT IS (#518), written once the checkout is mounted, of the directory
+		// mount_checkout mounted under its root.
+		{name: "a workspace that says which it is", workload: "workspace", describes: true, bytes: size,
+			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
+				"fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden",
+				"fetch previews"}},
+		// AN EARLIER ONE THAT CANNOT BE REMOVED ends nothing, a job's guest's or a workspace's,
+		// and nothing of this workspace's is written beside it.
+		{name: "a job's guest beside what cannot be removed", staleDir: true, want: []string{"fetch workload", "after"}},
+		{name: "a workspace beside what cannot be removed", workload: "workspace", describes: true, staleDir: true,
+			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
+				"fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden",
+				"fetch previews"}},
+		{name: "a workspace whose earlier description was removed by a removal that failed", workload: "workspace",
+			describes: true, rmFailsOnce: true, bytes: size, sectors: "67108864", fs: "ext4",
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid",
+				"mount /dev/vdb", "chown runner:runner", "fetch workspace", "fetch repository", "fetch checkout-dir",
+				"fetch workspace-name", "fetch golden", "fetch previews"}},
+		// PREVIEWS OVER WHAT CANNOT BE REMOVED are written nowhere, whatever the host says, and
+		// the branch goes on.
+		{name: "previews beside what cannot be removed", workload: "workspace", describes: true, staleDir: true,
+			previews: `[{"port":3000,"url":"https://p3000.previews.example"}]`, bytes: size, sectors: "67108864",
+			fs: "ext4", want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir",
+				"fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch workspace",
+				"fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden", "fetch previews"}},
+		{name: "previews no guest takes beside what cannot be removed", workload: "workspace", staleDir: true,
+			previews: `not a list`, bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload",
+				"fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
+				"chown runner:runner", "fetch workspace", "fetch repository", "fetch checkout-dir",
+				"fetch workspace-name", "fetch golden", "fetch previews"}},
 		{name: "a git that cannot be told", workload: "workspace", billet: true, gitFails: true, bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"git config --system --replace-all credential.https://github.com.helper",
 				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
+				"fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden",
 				"fetch checkout-clone", "fetch checkout-fork", "fetch guest-browser", "fetch guest-attach",
 				"fetch previews"}},
 	} {
@@ -201,6 +242,14 @@ remint() {
 	: >"` + filepath.Join(dir, "reminted") + `"
 }
 sleep() { command sleep 0.1; }
+rm() {
+	if [ "$RM_FAILS_ONCE" = 1 ] && [[ "$*" == *workspace.json* ]] && [ ! -e "$RM_FAILED" ]; then
+		: >"$RM_FAILED"
+		command rm "$@"
+		return 1
+	fi
+	command rm "$@"
+}
 checkout_dev=/dev/vdb
 checkout_size="` + sectors + `"
 checkout_root="` + filepath.Join(dir, "root") + `"
@@ -210,12 +259,28 @@ GUEST_BILLET=$GUEST_BILLET_PATH
 asked="` + filepath.Join(dir, "asked") + `"
 fetch() {
 	echo "fetch $1" >>"$CALLS"
-	local value
+	local value name
+	# WHAT AN EARLIER WORKSPACE LEFT, AS THE GUEST FIRST ASKS WHAT IT RUNS: it must be gone
+	# by then, but for what no removal takes.
+	if [ "$1" = workload ] && [ ! -e "$FIRST_READ" ]; then
+		: >"$FIRST_READ"
+		for name in workspace.json workspace.env .workspace.json.tmp .workspace.env.tmp previews.json \
+			.previews.json.tmp .previews.env.tmp; do
+			if [ -e "$BILLET_DESCRIPTOR_DIR/$name" ] || [ -L "$BILLET_DESCRIPTOR_DIR/$name" ]; then
+				echo "$name" >>"$FIRST_READ"
+			fi
+		done
+	fi
 	case "$1" in
 	workload) value=$WORKLOAD ;;
 	checkout-bytes) value=$BYTES ;;
 	deliveries) value=$DELIVERIES ;;
 	checkout-dir) value=$CHECKOUT_DIR ;;
+	workspace) value=$WS_ID ;;
+	repository) value=$WS_REPOSITORY ;;
+	workspace-name) value=$WS_NAME ;;
+	golden) value=$WS_GOLDEN ;;
+	previews) value=$PREVIEWS ;;
 	*) return 3 ;;
 	esac
 	if [ "$value" = "?" ]; then
@@ -290,9 +355,29 @@ echo after >>"$CALLS"
 				t.Fatal(err)
 			}
 
-			for _, name := range []string{"previews.json", "previews.env"} {
+			// AND ANOTHER WORKSPACE'S DESCRIPTION OF ITSELF (#518), whole and half written.
+			for _, name := range []string{"previews.json", "previews.env", ".previews.json.tmp", ".previews.env.tmp",
+				"workspace.json", "workspace.env", ".workspace.json.tmp", ".workspace.env.tmp"} {
+				if (name == "workspace.json" || name == "previews.env") && tc.staleDir {
+					if err := os.MkdirAll(filepath.Join(previewsDir, name, "held"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+
+					continue
+				}
+
 				if err := os.WriteFile(filepath.Join(previewsDir, name), []byte("theirs"), 0o644); err != nil {
 					t.Fatal(err)
+				}
+			}
+
+			firstRead := filepath.Join(dir, "first-read")
+
+			describe := map[string]string{"WS_ID": "", "WS_REPOSITORY": "", "WS_NAME": "", "WS_GOLDEN": ""}
+			if tc.describes {
+				describe = map[string]string{
+					"WS_ID": "fedcba9876543210fedcba9876543210", "WS_REPOSITORY": "acme/web", "WS_NAME": "feature-x",
+					"WS_GOLDEN": "0123456789abcdef0123456789abcdef",
 				}
 			}
 
@@ -309,6 +394,7 @@ echo after >>"$CALLS"
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CALLS="+calls,
 				"BILLET_AGENT_CLAUDE="+filepath.Join(dir, "no-claude"), "BILLET_AGENT_REQUEST="+request,
 				"BILLET_PREVIEWS_DIR="+filepath.Join(dir, "run", "billet"),
+				"BILLET_DESCRIPTOR_DIR="+filepath.Join(dir, "run", "billet"),
 				"WORKLOAD="+tc.workload, "BYTES="+tc.bytes, "BLKID="+map[int]string{0: "0", 2: "2", 8: "8"}[tc.blkid],
 				"FS="+tc.fs, "WITHIN="+within, "DELIVERIES="+tc.deliveries, "CHECKOUT_DIR="+checkoutDir,
 				"MOUNTED_AT="+filepath.Join(dir, "mounted-at"), "CHOWNED_AT="+filepath.Join(dir, "chowned-at"),
@@ -316,6 +402,14 @@ echo after >>"$CALLS"
 				"CMP="+map[int]string{0: "0", 1: "1", 2: "2"}[tc.cmp],
 				"GUEST_BILLET_PATH="+guestBillet, "BILLET_UNIQUE_MARK="+uniqueMark,
 				"GIT="+map[bool]string{false: "0", true: "1"}[tc.gitFails], "GIT_VALUES="+filepath.Join(dir, "git-values"))
+
+			for k, v := range describe {
+				cmd.Env = append(cmd.Env, k+"="+v)
+			}
+
+			cmd.Env = append(cmd.Env, "FIRST_READ="+firstRead, "PREVIEWS="+tc.previews,
+				"RM_FAILS_ONCE="+map[bool]string{false: "0", true: "1"}[tc.rmFailsOnce],
+				"RM_FAILED="+filepath.Join(dir, "rm-failed"))
 
 			out, err := cmd.CombinedOutput()
 
@@ -337,9 +431,61 @@ echo after >>"$CALLS"
 
 			// GONE WHATEVER THE GUEST TURNED OUT TO RUN, a branch that failed and a guest that is
 			// no workspace's included: they are removed before the first read of the metadata.
-			for _, name := range []string{"previews.json", "previews.env"} {
+			for _, name := range []string{"previews.json", "previews.env", ".previews.json.tmp", ".previews.env.tmp",
+				".workspace.json.tmp", ".workspace.env.tmp"} {
+				if name == "previews.env" && tc.staleDir {
+					continue
+				}
+
 				if _, err := os.Stat(filepath.Join(previewsDir, name)); !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("the agent left another workspace's %s (%v)", name, err)
+				}
+			}
+
+			// REMOVED BEFORE THE GUEST ASKED WHAT IT RUNS, but for what no removal takes.
+			if seen, err := os.ReadFile(firstRead); err != nil {
+				t.Errorf("the guest never asked what it runs: %v", err)
+			} else if want := map[bool]string{false: "", true: "workspace.json"}[tc.staleDir]; strings.TrimSpace(string(seen)) != want {
+				t.Errorf("as the guest first asked what it runs, an earlier workspace's %q were still there, want %q",
+					strings.TrimSpace(string(seen)), want)
+			}
+
+			// WHAT NO REMOVAL TAKES IS LEFT AS IT WAS, and nothing of this workspace's written beside it.
+			if tc.staleDir {
+				if entries, err := os.ReadDir(filepath.Join(previewsDir, "previews.env")); err != nil || len(entries) != 1 {
+					t.Errorf("the directory at previews.env became %v (%v)", entries, err)
+				}
+
+				if _, err := os.Lstat(filepath.Join(previewsDir, "previews.json")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("previews.json was written beside what could not be removed (%v)", err)
+				}
+
+				if entries, err := os.ReadDir(filepath.Join(previewsDir, "workspace.json")); err != nil || len(entries) != 1 {
+					t.Errorf("the directory at workspace.json became %v (%v)", entries, err)
+				}
+
+				if _, err := os.Lstat(filepath.Join(previewsDir, "workspace.env")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("workspace.env was written beside what could not be removed (%v)", err)
+				}
+			}
+
+			// THIS WORKSPACE'S DESCRIPTION, AND ONLY WHERE ITS HOST NAMED IT WHOLE; never the one
+			// another workspace left.
+			for _, name := range []string{"workspace.json", "workspace.env"} {
+				if tc.staleDir {
+					continue
+				}
+
+				got, err := os.ReadFile(filepath.Join(previewsDir, name))
+
+				written := tc.describes && !tc.rmFailsOnce
+
+				switch {
+				case !written && !errors.Is(err, os.ErrNotExist):
+					t.Errorf("the agent left %s holding %q (%v)", name, got, err)
+				case written && (err != nil || !strings.Contains(string(got), "fedcba9876543210fedcba9876543210") ||
+					!strings.Contains(string(got), "/work/acme/web")):
+					t.Errorf("the agent wrote %s as %q (%v), want this workspace's", name, got, err)
 				}
 			}
 
@@ -955,6 +1101,9 @@ func TestTheWorkspaceAgentWritesItsOwnPreviewURLs(t *testing.T) {
 		wantJSON  string
 		wantEnv   string
 		wantCalls []string
+		// envMoveFails is a rename of previews.env into place that fails once previews.json
+		// is in place, which takes both back.
+		envMoveFails bool
 	}{
 		{name: "its own", value: ours, wantJSON: ours,
 			wantEnv: "BILLET_PREVIEW_URL_3000=https://p3000-ours.previews.example\n" +
@@ -986,6 +1135,8 @@ func TestTheWorkspaceAgentWritesItsOwnPreviewURLs(t *testing.T) {
 			wantCalls: []string{"fetch previews"}},
 		{name: "a port past range", value: `[{"port":3000,"url":"https://a.example:70000"}]`,
 			wantCalls: []string{"fetch previews"}},
+		{name: "an environment that cannot be put in place", value: ours, envMoveFails: true,
+			wantCalls: []string{"fetch previews", "previews.json in place"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1012,6 +1163,16 @@ remint() {
 	: >"$REMINTED"
 }
 sleep() { :; }
+mv() {
+	local dest=${!#}
+	if [ "$ENV_MOVE_FAILS" = 1 ] && [[ "$dest" == */previews.env ]]; then
+		if [ -e "${dest%/*}/previews.json" ]; then
+			echo "previews.json in place" >>"$CALLS"
+		fi
+		return 1
+	fi
+	command mv "$@"
+}
 fetch() {
 	echo "fetch $1" >>"$CALLS"
 	[ "$1" = previews ] || return 3
@@ -1031,7 +1192,7 @@ echo after >>"$CALLS"
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "VALUE="+tc.value, "REMINTED="+filepath.Join(dir, "reminted"),
-				"BILLET_PREVIEWS_DIR="+run)
+				"BILLET_PREVIEWS_DIR="+run, "ENV_MOVE_FAILS="+map[bool]string{false: "0", true: "1"}[tc.envMoveFails])
 
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed the workspace's branch: %v\n%s", err, out)

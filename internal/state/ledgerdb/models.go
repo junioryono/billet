@@ -201,6 +201,7 @@ type Golden struct {
 	Detail         string
 	RepositoryID   int64
 	Kind           string
+	Network        string
 }
 
 type GoldenCopy struct {
@@ -466,6 +467,7 @@ type Workspace struct {
 	CheckoutBranch      string
 	ConversationHome    string
 	ResumeHome          string
+	HomeUnsettled       string
 }
 
 type WorkspaceCompute struct {
