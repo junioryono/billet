@@ -316,6 +316,14 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	kept, shK := started(workspacectl.CreateRequest{Repository: "acme/test", Name: "resume-keeper"})
 	keeper = kept.CurrentCompute
 
+	// THE ASK THIS RUN ENDS WITH WORKS BEFORE THE OWNER SPENDS ANY TIME: the same send and
+	// capture reach A's pane now, an empty send typing nothing on the owner's screen.
+	if out, status := shA.run(t, agentTmux+"send-keys -t "+agentPane+" -l '' && "+agentTmux+"capture-pane -p -t "+
+		agentPane+" -S -1 >/dev/null"); status != "0" {
+		diagnose(t, shA, "A, whose agent could not be reached before the owner's sign-in")
+		t.Fatalf("the agent's pane cannot be reached the way B's is asked later (%s): %s", status, out)
+	}
+
 	signedIn = true
 	t.Logf("SIGN IN with /login, then tell the agent: \"My codename for this session is %s.\" and wait for its "+
 		"answer; then detach (ctrl-b d). Conversation %s, at most %s", marker, conversation, hold)
@@ -437,9 +445,8 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 	// THE CONVERSATION CONTINUES IN B'S OWN AGENT, the one its unit started in its
 	// checkout from the home: asked in its tmux session, it recalls what only A was told.
-	const agentTmux = "sudo -u runner tmux -S /run/billet/agent/tmux.sock "
-	if out, status := shB.run(t, agentTmux+"send-keys -t =billet-agent -l 'Question "+nonce+": reply with only my "+
-		"codename for this session.' && "+agentTmux+"send-keys -t =billet-agent Enter"); status != "0" {
+	if out, status := shB.run(t, agentTmux+"send-keys -t "+agentPane+" -l 'Question "+nonce+": reply with only my "+
+		"codename for this session.' && "+agentTmux+"send-keys -t "+agentPane+" Enter"); status != "0" {
 		// WHAT B'S GUEST SAW, before anything is torn down: an agent gone after its resume
 		// may be #1037's own defect, and the sandbox takes its guest's logs with it.
 		diagnose(t, shB, "B, whose agent could not be asked")
@@ -448,7 +455,7 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 	// ITS ANSWER IS WHAT FOLLOWS THE QUESTION in the pane, never the word A was told.
 	waitUntilWithin(t, 3*time.Minute, "B's agent to recall A's word", func() bool {
-		pane, status := shB.run(t, agentTmux+"capture-pane -p -t =billet-agent -S -200")
+		pane, status := shB.run(t, agentTmux+"capture-pane -p -t "+agentPane+" -S -200")
 		asked := strings.LastIndex(pane, "Question "+nonce)
 
 		return status == "0" && asked >= 0 && strings.Contains(pane[asked:], marker)
@@ -562,7 +569,7 @@ const guestDiagnosis = "{ " +
 	"echo '== claude --version'; timeout 20 sudo -u runner /usr/local/bin/claude --version </dev/null; " +
 	"echo '== tmux ls'; sudo -u runner tmux -S /run/billet/agent/tmux.sock ls; " +
 	"echo '== the agent session, its last screen'; " +
-	"sudo -u runner tmux -S /run/billet/agent/tmux.sock capture-pane -p -t =billet-agent -S -60; " +
+	"sudo -u runner tmux -S /run/billet/agent/tmux.sock capture-pane -p -t " + agentPane + " -S -60; " +
 	"echo '== the runner processes'; pgrep -a -u runner; " +
 	"echo '== the agent unit'; sudo systemctl status billet-guest-coding-agent.service --no-pager -l -n 0; " +
 	"echo '== its journal'; sudo journalctl -u billet-guest-coding-agent.service -n 150 --no-pager -o short-precise; " +
@@ -577,3 +584,13 @@ func diagnose(t *testing.T, sh *homeShell, label string) {
 	out, status, err := sh.runErr(guestDiagnosis)
 	t.Logf("diagnosis of %s (%s, %v):\n%s", label, status, err, out)
 }
+
+const (
+	// agentTmux is the agent's own tmux server, as its account.
+	agentTmux = "sudo -u runner tmux -S /run/billet/agent/tmux.sock "
+	// agentPane is the agent's pane, named by its session: send-keys and capture-pane take a
+	// pane, and read "=billet-agent" without the colon as a window of that name, which the
+	// agent's session does not have ("can't find pane", measured 2026-12-03 on tmux 3.4 in a
+	// guest and 3.6 on its host), while has-session, list-panes and attach take it either way.
+	agentPane = "'=billet-agent:'"
+)
