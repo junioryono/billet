@@ -352,6 +352,29 @@ func TestARefusalOfCoverageOrOfThePersonTakesAwayTheirReading(t *testing.T) {
 	}
 }
 
+// NOTHING REACHING A REPOSITORY OUTLIVES ANYONE'S YES ASKED BEFORE IT, kept already or
+// answering later: a yes asked before GitHub said nothing here reaches it never stands.
+func TestAnUnreachableRepositoryOutlivesAYesAnsweringLater(t *testing.T) {
+	t.Parallel()
+
+	var p grantProofs
+
+	asker := grantProofKey{person: 2002, repository: 7777, organisation: 9919, name: "acme/api"}
+	other := asker
+	other.person = 3003
+	t0 := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	p.unreachable(asker, t0.Add(time.Second))
+
+	if p.keep(other, t0, true, false) || p.fresh(other, t0.Add(2*time.Second)) || p.stands(other, t0) {
+		t.Error("another person's yes asked before the repository was unreachable stood")
+	}
+
+	if !p.keep(other, t0.Add(2*time.Second), true, false) || !p.fresh(other, t0.Add(3*time.Second)) {
+		t.Error("a yes asked after the repository was unreachable did not stand")
+	}
+}
+
 // NO SUCH PERSON OUTLIVES A YES ASKED BEFORE IT, kept already or answering later: a yes asked
 // before GitHub said no person holds the id never stands, on any repository.
 func TestNoSuchPersonOutlivesAYesAnsweringLater(t *testing.T) {

@@ -229,7 +229,7 @@ type previewBinding struct {
 	// proved is when the binding's person was last authorised, in Unix nanoseconds: a
 	// share's binding is authorised again once it is previewShareRecheck old, by the one
 	// request that takes rechecking, the others served meanwhile.
-	proved     atomic.Int64
+	proved     atomic.Pointer[time.Time]
 	rechecking atomic.Bool
 }
 
@@ -536,7 +536,7 @@ func (s *Server) recheckWhileOpen(ctx context.Context, cancel context.CancelFunc
 				return
 			case status == http.StatusServiceUnavailable:
 				// COULD NOT TELL: nothing serves on the last proof until a recheck answers.
-				b.proved.Store(0)
+				b.proved.Store(nil)
 				cancel()
 
 				return
@@ -954,7 +954,8 @@ func (s *Server) install(ps *previewSession, t PreviewTarget, port uint16, gener
 	life, cancel := s.opts.Previews.Source.Bind(s.base, bound)
 
 	b := &previewBinding{target: t, life: life, cancel: cancel, conns: make(chan struct{}, previewStreams)}
-	b.proved.Store(s.opts.Now().UnixNano())
+	installed := s.opts.Now()
+	b.proved.Store(&installed)
 	b.transport = &http.Transport{
 		DialContext: func(dial context.Context, _, _ string) (net.Conn, error) {
 			return s.dialPreview(dial, b, port)
@@ -1022,7 +1023,7 @@ func (s *Server) recheckShare(ctx context.Context, ps *previewSession, g *webaut
 	case status == http.StatusServiceUnavailable:
 		// A RECHECK THAT COULD NOT TELL leaves nothing to serve on: until one answers, no
 		// request takes the last proof as standing.
-		b.proved.Store(0)
+		b.proved.Store(nil)
 
 		return nil, http.StatusServiceUnavailable, false
 	}
@@ -1040,28 +1041,32 @@ func (s *Server) recheckShare(ctx context.Context, ps *previewSession, g *webaut
 
 // serves says b may be served on its last proof at now: it is still ps's live binding, ps
 // stands, and the proof is younger than previewShareStale. again says b is no longer ps's
-// binding, dropped by a stream's refusal or replaced, so the request authorises and binds
-// anew rather than being served on grace or refused as could-not-tell.
-func (ps *previewSession) serves(b *previewBinding, now time.Time) (serve, again bool) {
+// live binding (dropped by a stream's refusal, replaced, or ended) or ps ended, so the
+// request authorises again, binding anew or told the session ended, rather than being
+// served on grace or refused as could-not-tell.
+func (ps *previewSession) serves(b *previewBinding, now time.Time) (bool, bool) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
-	if !ps.ended && ps.binding != b {
+	// NO LONGER THE SESSION'S LIVE BINDING, or the session ended: the request authorises
+	// again, which binds anew or says the session's end.
+	if ps.ended || ps.binding != b || b.life.Err() != nil {
 		return false, true
 	}
 
-	return !ps.ended && b.life.Err() == nil && proofAge(now, b) < previewShareStale, false
+	return proofAge(now, b) < previewShareStale, false
 }
 
-// proofAge is how long ago b's proof was, at now: a clock that stepped back before it, or a
-// proof taken away, is as old as a proof can be, never younger than none.
+// proofAge is how long ago b's proof was, at now, by the monotonic clock where both carry
+// it, so a wall clock stepped back makes no proof young; a clock that reads before the
+// proof anyway, or a proof taken away, is as old as a proof can be, never younger than none.
 func proofAge(now time.Time, b *previewBinding) time.Duration {
 	proved := b.proved.Load()
-	if proved == 0 {
+	if proved == nil {
 		return math.MaxInt64
 	}
 
-	age := now.Sub(time.Unix(0, proved))
+	age := now.Sub(*proved)
 	if age < 0 {
 		return math.MaxInt64
 	}
@@ -1079,7 +1084,7 @@ func (ps *previewSession) refreshed(b *previewBinding, now time.Time) bool {
 		return false
 	}
 
-	b.proved.Store(now.UnixNano())
+	b.proved.Store(&now)
 
 	return true
 }

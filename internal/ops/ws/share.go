@@ -210,6 +210,6 @@ func printSharing(out io.Writer, ws apiwire.WorkspaceResponse) {
 		fmt.Fprintln(out, "  "+workspace.ShareNotice)
 	}
 
-	fmt.Fprintf(out, "  agent:       its Remote Control session is titled %q; sharing that session is "+
+	fmt.Fprintf(out, "  session:     its agent's Remote Control session is titled %q; sharing that session is "+
 		"claude.ai's (%s), and billet's share is what reaches this workspace\n", ws.Name, workspace.AgentSessionDoc)
 }

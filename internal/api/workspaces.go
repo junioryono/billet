@@ -294,28 +294,35 @@ func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (Wo
 	}
 
 	resp := o.response(&a, shares)
-	resp.Agent = o.agentOf(ctx, a.Workspace)
+	agent := o.agentOf(ctx, a.Workspace)
+
+	// A SHARE REVOKED, OR GRANTED AGAIN, OR GITHUB'S NEWER NO, WHILE ITS GUEST WAS ASKED
+	// answers nothing either: the grant that let this person see it, and GitHub's word on
+	// it, are read again, a yes still kept costing nothing, and the answer is the workspace
+	// and role as that last read found them.
+	var again *Refusal
+
+	if !a.Owner() {
+		var last Access
+		if last, again = o.provedOr429(ctx, a, false, proveCached, workspace.ActionView); again == nil {
+			resp = o.response(&last, nil)
+		}
+	}
+
+	resp.Agent = agent
 
 	// A REQUEST THAT ENDED WHILE ITS GUEST WAS ASKED IS ANSWERED NOTHING OF THE WORKSPACE: its
 	// grant may have ended (a revocation, a proxy's token expiring), and the answer was read
 	// for it before. THE GRANT ITSELF IS ASKED, since its end reaches a request bound to it
 	// only on a goroutine of its own, AND BOTH DEADLINES AGAINST THE CLOCK, since a deadline
-	// passes before the timer that says so has run.
+	// passes before the timer that says so has run. It is asked last, after every read, and
+	// before what the last read refused is said.
 	if refused := afterRead(ctx, g, time.Now()); refused != nil {
 		return WorkspaceResponse{}, refused
 	}
 
-	// A SHARE REVOKED, OR GRANTED AGAIN, WHILE ITS GUEST WAS ASKED answers nothing either:
-	// the grant that let this person see it is read again.
-	if !a.Owner() {
-		shares, err := o.ws.Shares(ctx, a.Workspace.ID)
-
-		switch {
-		case err != nil:
-			return WorkspaceResponse{}, refuseUnreadable
-		case !a.Holds(shares, workspace.ActionView):
-			return WorkspaceResponse{}, refuseGrantGone
-		}
+	if again != nil {
+		return WorkspaceResponse{}, again
 	}
 
 	return resp, nil

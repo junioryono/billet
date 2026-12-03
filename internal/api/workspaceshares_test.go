@@ -69,12 +69,14 @@ func (f *fakeWorkspaces) SharedWith(context.Context, int64, bool, int) ([]worksp
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	// EVERY ROW, whoever's: the API must keep the ones shared with the person whatever a
-	// backend answers.
+	// EVERY ROW, whoever's, in the order of their ids: the API must keep the ones shared with
+	// the person whatever a backend answers.
 	var out []workspace.Workspace
 	for id := range f.rows {
 		out = append(out, f.rows[id])
 	}
+
+	slices.SortFunc(out, func(a, b workspace.Workspace) int { return strings.Compare(a.ID, b.ID) })
 
 	return out, nil
 }
@@ -332,7 +334,9 @@ func TestAShareIsProvedAgainAtEveryUse(t *testing.T) {
 		t.Fatalf("a collaborator's attach: %+v, %+v", access, refused)
 	}
 
-	if want := []string{"read 2002", "write 2002 fresh"}; !slices.Equal(ws.sharing.proofs, want) {
+	// A READ IS PROVED, THEN AGAIN AFTER ITS GUEST IS ASKED (from a kept yes, where one is
+	// kept); a terminal fresh.
+	if want := []string{"read 2002", "read 2002", "write 2002 fresh"}; !slices.Equal(ws.sharing.proofs, want) {
 		t.Errorf("the proofs asked were %q, want %q", ws.sharing.proofs, want)
 	}
 
@@ -587,6 +591,59 @@ func TestASharedListShowsOnlyWhatIsSharedWithThePerson(t *testing.T) {
 	var list api.WorkspaceList
 	if err := json.Unmarshal(body, &list); err != nil || code != http.StatusOK || len(list.Workspaces) != 0 {
 		t.Errorf("a row GitHub no longer lets its grantee read: %d %s, want 200 and none", code, body)
+	}
+}
+
+// A SHARED LIST PROVES ITS ROWS AGAIN UNTIL A PASS HEARS NO REFUSAL: one heard late in a
+// pass may take away a yes a row earlier in the same pass stood on.
+func TestASharedListProvesAgainUntilAPassHearsNoRefusal(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend(workspace.RoleViewer)
+	for id, repo := range map[string]string{wsID(5): "acme/web", wsID(7): "acme/ops"} {
+		ws.rows[id] = workspace.Workspace{ID: id, OwnerID: 1001, Owner: "octocat", Repository: repo,
+			RepositoryID: int64(len(repo)), Name: repo, State: workspace.StateRunning}
+		ws.sharing.shares[id] = []workspace.Share{{WorkspaceID: id, Kind: workspace.GranteePerson,
+			GranteeID: 2002, GranteeLogin: "hubot", Role: workspace.RoleViewer, GrantedBy: "octocat"}}
+	}
+
+	// IN ID ORDER: acme/api, acme/web, acme/ops. The first pass refuses acme/ops; the second
+	// refuses acme/web after acme/api was proved again; the third refuses acme/api.
+	ws.sharing.repoAnswers = map[string][]error{"acme/api": {nil, nil, api.ErrNotProved},
+		"acme/web": {nil, api.ErrNotProved}, "acme/ops": {api.ErrNotProved}}
+	a := workspacesAPI(t, ws)
+
+	code, body := send(t, a, hubot(t), http.MethodGet, "/api/v1/workspaces", "/api/v1/workspaces?shared=true", "")
+
+	var list api.WorkspaceList
+	if err := json.Unmarshal(body, &list); err != nil || code != http.StatusOK || len(list.Workspaces) != 0 {
+		t.Errorf("a list whose rows were refused one a pass: %d %s, want 200 and none", code, body)
+	}
+}
+
+// downgradingAgent is a backend whose guest, asked its agent's state, answers after the
+// person's share was changed to a viewer's.
+type downgradingAgent struct{ *fakeWorkspaces }
+
+func (d downgradingAgent) AgentState(_ context.Context, ws workspace.Workspace) api.AgentState {
+	d.mu.Lock()
+	d.sharing.shares[ws.ID][0].Role = workspace.RoleViewer
+	d.mu.Unlock()
+
+	return api.AgentState{Read: "unknown", Why: "busy"}
+}
+
+// A SHOW ANSWERS THE ROLE ITS LAST READ FOUND: a collaborator made a viewer while the guest
+// was asked is shown as a viewer.
+func TestAShowAnswersTheRoleItsLastReadFound(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend(workspace.RoleCollaborator)
+	ws.sharing.shares[wsID(1)][0].GrantID = "g1"
+	a := workspacesAPI(t, downgradingAgent{ws})
+
+	if code, got, body := getAs(t, a, hubot(t), wsID(1)); code != http.StatusOK || got.Role != "viewer" {
+		t.Errorf("a collaborator made a viewer while the guest was asked: %d %s, want 200 as a viewer", code, body)
 	}
 }
 

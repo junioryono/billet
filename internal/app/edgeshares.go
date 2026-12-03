@@ -77,6 +77,9 @@ type grantProofs struct {
 	// gone is when GitHub last said no person holds an id, which no yes asked before it
 	// outlives, on any repository, kept or not yet.
 	gone map[int64]time.Time
+	// unreached is when GitHub last said nothing here reaches a repository, which no yes
+	// asked before it outlives, for anyone, kept or not yet.
+	unreached map[grantRepository]time.Time
 }
 
 // stands says no no was heard for k after asked: a yes asked then is still GitHub's word.
@@ -84,7 +87,21 @@ func (p *grantProofs) stands(k grantProofKey, asked time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	return asked.After(p.held[k].no) && asked.After(p.gone[k.person])
+	return !p.supersededLocked(k, asked)
+}
+
+// grantRepository is a repository as a proof names it.
+type grantRepository struct {
+	repository, organisation int64
+	name                     string
+}
+
+// supersededLocked says a no heard since asked answers k: GitHub's for k, its person's
+// absence, or its repository reached by nothing. p.mu is held.
+func (p *grantProofs) supersededLocked(k grantProofKey, asked time.Time) bool {
+	repo := grantRepository{repository: k.repository, organisation: k.organisation, name: k.name}
+
+	return !asked.After(p.held[k].no) || !asked.After(p.gone[k.person]) || !asked.After(p.unreached[repo])
 }
 
 // fresh says GitHub said yes for k less than grantProofLife before now, and has not said
@@ -101,7 +118,7 @@ func (p *grantProofs) freshSince(k grantProofKey, now time.Time) (time.Time, boo
 	defer p.mu.Unlock()
 
 	at, ok := p.held[k]
-	if !ok || !at.yes.After(at.no) || !at.yes.After(p.gone[k.person]) || now.Sub(at.yes) >= grantProofLife ||
+	if !ok || at.yes.IsZero() || p.supersededLocked(k, at.yes) || now.Sub(at.yes) >= grantProofLife ||
 		now.Before(at.yes) {
 		return time.Time{}, false
 	}
@@ -144,7 +161,7 @@ func (p *grantProofs) keep(k grantProofKey, asked time.Time, yes, noRead bool) b
 	at := p.held[k]
 
 	if yes {
-		if !asked.After(at.no) || !asked.After(p.gone[k.person]) {
+		if p.supersededLocked(k, asked) {
 			return false
 		}
 
@@ -190,18 +207,20 @@ func (p *grantProofs) forget(person int64, asked time.Time) {
 	}
 }
 
-// unreachable records a no at asked against every person's proof kept of k's repository,
-// reading and writing: GitHub said nothing here reaches it, which is no one person's answer.
+// unreachable records that GitHub said at asked nothing here reaches k's repository, which
+// is no one person's answer: no yes of anyone's about it asked before it answers again, kept
+// already or answering later.
 func (p *grantProofs) unreachable(k grantProofKey, asked time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	for key, held := range p.held {
-		if key.repository == k.repository && key.organisation == k.organisation && key.name == k.name &&
-			asked.After(held.no) {
-			held.no = asked
-			p.held[key] = held
-		}
+	if p.unreached == nil {
+		p.unreached = make(map[grantRepository]time.Time)
+	}
+
+	repo := grantRepository{repository: k.repository, organisation: k.organisation, name: k.name}
+	if asked.After(p.unreached[repo]) {
+		p.unreached[repo] = asked
 	}
 }
 
@@ -215,13 +234,11 @@ func (p *grantProofs) standsFresh(k grantProofKey, asked, now time.Time) bool {
 
 // judge is, in one look, whether a no was heard for k after asked (superseded), and whether
 // a yes asked at asked is still within its life at now (fresh).
-func (p *grantProofs) judge(k grantProofKey, asked, now time.Time) (superseded, fresh bool) {
+func (p *grantProofs) judge(k grantProofKey, asked, now time.Time) (bool, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	superseded = !asked.After(p.held[k].no) || !asked.After(p.gone[k.person])
-
-	return superseded, now.Sub(asked) < grantProofLife && !now.Before(asked)
+	return p.supersededLocked(k, asked), now.Sub(asked) < grantProofLife && !now.Before(asked)
 }
 
 // spend counts one question of payer's against the hour's budget, and says whether it
@@ -331,8 +348,7 @@ func (e *edgeWorkspaces) ProveGrantee(ctx context.Context, ws workspace.Workspac
 		// reading it. A yes that says no time is could-not-tell.
 		asked, ok := r.Val.(time.Time)
 
-		switch {
-		case !ok || asked.IsZero():
+		if !ok || asked.IsZero() {
 			return fmt.Errorf("a grantee's proof for GitHub user %d answered yes at no time", person)
 		}
 

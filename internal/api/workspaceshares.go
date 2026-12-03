@@ -423,29 +423,50 @@ func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended b
 	// A ROW PROVED ON A KEPT YES whose repository GitHub refused later in the list leaves
 	// it too: GitHub's newest word answers every row of the repository. A refusal heard
 	// during the list may also be of the person, on every repository (GitHub knowing no such
-	// person), so every row left is proved again, from what is kept: a row whose kept yes
-	// that refusal took away leaves as well.
-	kept := out.Workspaces[:0]
-	for i := range out.Workspaces {
-		if refusedIn[listed[i]] {
-			continue
+	// person), so every row left is proved again, a yes still kept costing nothing and one
+	// that refusal took away asked again: a row GitHub now refuses, or that ended meanwhile,
+	// leaves as well.
+	var rows []Access
+
+	for i := range proved {
+		if !refusedIn[listed[i]] {
+			rows = append(rows, proved[i])
 		}
+	}
 
-		if len(refusedIn) > 0 {
-			ws := proved[i]
+	// UNTIL A PASS HEARS NO REFUSAL: one heard in a pass may take away a yes a row earlier
+	// in it stood on, so the pass is run again; each pass that hears one leaves a row
+	// fewer, so there are at most as many passes as rows. Each row is shown as its last
+	// proof read it.
+	for pass := 0; len(refusedIn) > 0 && pass <= len(proved); pass++ {
+		var (
+			next    []Access
+			refused bool
+		)
 
-			switch _, refused := o.provedOr429(ctx, ws, false, proveCached, workspace.ActionView); {
-			case refused == refuseNoWorkspace, refused == refuseGrantGone:
-				continue
-			case refused != nil:
-				return WorkspaceList{}, refused
+		for i := range rows {
+			switch again, refusal := o.provedOr429(ctx, rows[i], false, proveCached, workspace.ActionView); {
+			case refusal == refuseNoWorkspace, refusal == refuseGrantGone:
+				refused = true
+			case refusal != nil:
+				return WorkspaceList{}, refusal
+			case !ended && again.Workspace.State.Terminal():
+			default:
+				next = append(next, again)
 			}
 		}
 
-		kept = append(kept, out.Workspaces[i])
+		rows = next
+
+		if !refused {
+			break
+		}
 	}
 
-	out.Workspaces = kept
+	out.Workspaces = make([]WorkspaceResponse, 0, len(rows))
+	for i := range rows {
+		out.Workspaces = append(out.Workspaces, o.response(&rows[i], nil))
+	}
 
 	return out, nil
 }
