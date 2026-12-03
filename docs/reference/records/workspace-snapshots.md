@@ -210,3 +210,33 @@ On the reference deployment's Firecracker node (`ubuntu-01`, Firecracker v1.16.1
 | `TestRealFirecrackerRestoresAGoldenAsManyForks` | 1, 5 and 10 forks of one golden, thirty runs (the last fifteen with the sweep of what the golden started; the last six with each unit killed whole before it starts again, systemd asked for its machine id, the proof's barrier revision, the bracketed clock and the hold answering only the host's CID; the last three with the bus and systemd before the clock, units judged by their cgroup's path against systemd's, the SSH server's and Docker engine's configuration judged, and the identity proved again last; the last three with no `clock_realtime` on load, units that came while the barrier ran dated by systemd, the SSH server's and Docker engine's units and options read as they read them, and an ended service's socket started again; the last three with the keys `sshd -T` says it would load, the units' programs and environment read, scopes that came refused, the on-demand sockets stopped before their services end, and the layouts proved again last; the last six with every service started again before the second mark and the clock, the on-demand sockets quieted in the golden, and the units' own files judged; the last six with what systemd started during the restarts ended once its jobs drained, and every fork recorded released, the last six also with every unit's own files read from a whole answer; two of those nine runs refused one fork each, for a timer's service the barrier did not know, and the last three ended it as it ends any service that came), every fork released proved unique and no machine id, host keys, hostname or Docker identity shared between any two forks of a golden |
 
 **What this does not establish.** Only the reference runner image was classified, over 24 goldens and the forks above; another image's units are refused until they are, and a boot job this sample never caught at a hold makes a golden `unfit` until it is in the table. The barrier's refusals were proved on fakes, and on real guests only for a service it could not end in time and a unit it did not know: every other real fork passed. The sweep's kill of a process a restart left behind was proved on fakes only: no reference golden held one at its hold to be found. An aged golden (hours to days) was not tried, and nor was arm64: if its 6.1 guest kernel's VMGenID driver does not bind there (not measured), an arm64 fork never sees the reseed and stays held, which is the barrier refusing what it cannot prove.
+
+## A warm application stack in a guest (#518), measured 2026-12-03
+
+What a Docker Compose stack does inside a guest of the production image. It decides how the restore barrier treats a golden whose warm services run (ADR-017, "Only what does not depend on the checkout stays warm"). Measured on `ubuntu-01`, 06:13 to 06:45 UTC, with production jobs beside it at a load average of about 33. There were two runs, each one job guest of `ubuntu-2404-x64@g20261203023255` with its paired kernel `vmlinux-6.1.155-2e2ef2c06fbb`, 4 vCPU and 4 GiB, inside `internal/realsandbox`, driven through its terminal by a probe test that was not committed.
+
+**The guest.** Docker 28.0.4 and containerd 2.4.2, on the systemd cgroup driver and cgroup v2, with systemd 255. `docker.service` and `containerd.service` both run with `KillMode=process`, and `live-restore` is off by default.
+
+**The stack.** A compose project of `postgres:16-alpine` (a named volume, a healthcheck) and `valkey/valkey:8-alpine`, both `restart: unless-stopped`. It came up healthy in 18 s, its images pulled from Docker Hub.
+
+| Question | Measured |
+|---|---|
+| Where a container runs | `system.slice/docker-<64 hex>.scope`, a systemd scope carrying its compose project and service as labels |
+| Where its shim runs | `containerd.service`'s own cgroup, beside containerd |
+| `systemctl restart docker.service`, live-restore off | every container restarted (new pids, brought back by its restart policy); warm state lost, disk data kept |
+| `systemctl restart docker.service`, live-restore on | every container kept, same pids, Postgres's rows intact |
+| The barrier's way on `docker.service` (stop, `cgroup.kill`, start), live-restore on | every container kept, same pids, rows intact |
+| `systemctl restart containerd.service` | every container and shim kept |
+| The barrier's way on `containerd.service` (stop, `cgroup.kill`, start) | every shim killed; the containers came back restarted with new pids; warm state lost, the named volume's rows kept |
+| What a warm container carries into every fork | its hostname (the container id), its bridge addresses (172.18.0.0/16), Postgres's `system_identifier`, Valkey's `run_id`; the Alpine images have no `/etc/machine-id` |
+| `resolvectl flush-caches` | the guest's resolver cache emptied (9 entries to 0) |
+
+**What it means for the barrier.** A warm container is kept across a fork's barrier only under these conditions:
+- `live-restore` is on, so dockerd can be started again on the fork's identity (a new engine id) the way the barrier starts every unit again;
+- `containerd.service` is started again by its main process alone, never by killing its whole cgroup;
+- a `docker-<id>.scope` is admitted for a container whose compose labels name the golden's declared project and one of its warm services, and is neither started again nor swept.
+
+What a warm container carries crosses no VM, since each fork is a VM of its own, so none of it refuses a fork. The resolver cache is flushed at the barrier, which settles the note under "A namespace per fork" that a workspace's golden is to flush it.
+
+**What this does not establish.** A golden captured with its warm containers running, and a fork of it restored through the barrier, with the time from a workspace's request to a healthy stack. That is the run #518 is done when.
+
