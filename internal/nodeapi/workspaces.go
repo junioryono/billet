@@ -208,6 +208,13 @@ type WorkspaceCommand struct {
 	// Generation names a suspension to write, and GenerationEvidence one to resume.
 	Generation         string              `json:"generation,omitempty"`
 	GenerationEvidence *GenerationEvidence `json:"generation_evidence,omitempty"`
+	// GenerationKey, from VersionSealedSuspends, is the workspace's data key a suspend
+	// seals its generation's memory and state under and a resume opens them with (#514),
+	// base64, and GenerationKeyID the id the ledger knows it by, which the seal binds. Sent
+	// on a suspend and a resume alone, a Credential held by pointer, so it renders redacted
+	// everywhere but on the wire; a node keeps it only for the command.
+	GenerationKey   *Credential `json:"generation_key,omitempty"`
+	GenerationKeyID string      `json:"generation_key_id,omitempty"`
 	// View, ViewWorkspace and ViewSnap name a fork's source view, and Branch the
 	// branch the fork is left on.
 	View          string `json:"view,omitempty"`

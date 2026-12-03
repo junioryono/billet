@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 79
+	Version = 80
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1059,6 +1059,16 @@ const (
 	// plane's strict decoder refusing it, and answers as the error it is. MinVersion does
 	// not move.
 	VersionTokenReceiver = 79
+
+	// VersionSealedSuspends is the version from which a node suspends and resumes a
+	// workspace with its generation's memory and state sealed at rest under the
+	// workspace's data key (#514, ADR-017), which a suspend and a resume command carry
+	// (WorkspaceCommand.GenerationKey): a node below it is never sent one, so a generation
+	// is never written in the clear.
+	//
+	// REFUSED, NEVER REPORTED: a suspend or a resume is placed only on a host registered at
+	// it (alloc.SuspendsWireVersion, which a test holds equal). MinVersion does not move.
+	VersionSealedSuspends = 80
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

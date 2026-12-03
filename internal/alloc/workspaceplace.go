@@ -54,10 +54,11 @@ const BrowserWireVersion = 66
 const ContextWireVersion = 68
 
 // SuspendsWireVersion is the oldest wire a registration says it suspends at
-// (nodeapi.VersionWorkspaceSuspends, mirrored for the same reason and held equal by the
-// same test): a claim from a pairing below it, or from a node that runs no workspace,
-// is recorded as suspending nothing.
-const SuspendsWireVersion = 60
+// (nodeapi.VersionSealedSuspends, mirrored for the same reason and held equal by the same
+// test): a claim from a pairing below it, or from a node that runs no workspace, is
+// recorded as suspending nothing, so no suspend is placed where its generation would be
+// written in the clear (#514).
+const SuspendsWireVersion = 80
 
 // forksWorkspaces is whether reg's node forks a workspace: it runs workspaces and says it
 // suspends one at the suspending wire, or forks one at the forking wire (a backend that

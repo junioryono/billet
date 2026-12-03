@@ -1107,6 +1107,15 @@ func sameOwner(place ValuePlace, dataKey DataKeyPlace) bool {
 	return place.DataKeyID == dataKey.DataKeyID && place.Domain == dataKey.Domain && place.Owner == dataKey.Owner
 }
 
+// DataKey is the data key wrapped answers, unwrapped, for a feature whose sealing is done
+// where no key-encryption key is held: a workspace's node, which seals its suspension's
+// memory and state as they are written and opens them for a resume (#514). The key leaves
+// this process only as the node wire's redacted credential, for one command, and a
+// caller holds it no longer than that.
+func (r Ring) DataKey(ctx context.Context, place DataKeyPlace, wrapped string) (Key, error) {
+	return r.dataKey(ctx, place, wrapped)
+}
+
 func (r Ring) dataKey(ctx context.Context, place DataKeyPlace, wrapped string) (Key, error) {
 	at, service, err := r.where(place.KeyID)
 	if err != nil {
