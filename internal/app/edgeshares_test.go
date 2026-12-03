@@ -352,6 +352,31 @@ func TestARefusalOfCoverageOrOfThePersonTakesAwayTheirReading(t *testing.T) {
 	}
 }
 
+// AN OWNER NAMING A LOGIN TOLD NOTHING REACHES THE REPOSITORY tells everyone's proofs of it.
+func TestAGranteesLookupToldNothingReachesTheRepositoryTakesAwayEveryonesProofs(t *testing.T) {
+	t.Parallel()
+
+	_, a, _ := controllerOver(t)
+	access := &granteeAccess{}
+	e := edgeOver(t, a, access)
+	ws := workspace.Workspace{ID: previewWS, Repository: "acme/api", OwnerID: 1001, OrganisationID: 9919,
+		RepositoryID: 7777}
+
+	if err := e.ProveGrantee(t.Context(), ws, 3003, false, api.Ask{Fresh: true}); err != nil {
+		t.Fatalf("a read of acme/api: %v", err)
+	}
+
+	access.err = fmt.Errorf("%w: %w", workspacectl.ErrNotProved, github.ErrNotCovered)
+	if _, err := e.ResolveGrantee(t.Context(), ws, "hubot"); err == nil {
+		t.Fatal("a lookup told nothing reaches the repository answered an id")
+	}
+
+	key := grantProofKey{person: 3003, repository: 7777, organisation: 9919, name: "acme/api"}
+	if e.proofs.fresh(key, e.now()) {
+		t.Error("another person's read of a repository nothing reaches was kept")
+	}
+}
+
 // NOTHING REACHING A REPOSITORY OUTLIVES ANYONE'S YES ASKED BEFORE IT, kept already or
 // answering later: a yes asked before GitHub said nothing here reaches it never stands.
 func TestAnUnreachableRepositoryOutlivesAYesAnsweringLater(t *testing.T) {

@@ -284,6 +284,7 @@ func (e *edgeWorkspaces) ResolveGrantee(ctx context.Context, ws workspace.Worksp
 		return 0, api.ErrTooManyProofs
 	}
 
+	asked := e.now()
 	id, err := e.req.ResolveGrantee(ctx, ws, login)
 
 	switch {
@@ -295,6 +296,12 @@ func (e *edgeWorkspaces) ResolveGrantee(ctx context.Context, ws workspace.Worksp
 		return 0, refuseNoGranteeProof
 	case errors.Is(err, github.ErrNotCovered) || errors.Is(err, github.ErrOutsideTarget) ||
 		errors.Is(err, ErrNoWorkspacesApp):
+		// NOTHING HERE REACHES THE REPOSITORY, which is everyone's answer, not the owner's.
+		if ws.RepositoryID > 0 {
+			e.proofs.unreachable(grantProofKey{repository: ws.RepositoryID, organisation: ws.OrganisationID,
+				name: strings.ToLower(ws.Repository)}, asked)
+		}
+
 		return 0, &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden,
 			Message: "no workspaces App of this deployment reaches " + ws.Repository}
 	case errors.Is(err, github.ErrNoWriteAccess):

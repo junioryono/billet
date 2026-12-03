@@ -279,6 +279,22 @@ func (o *WorkspaceOps) List(ctx context.Context, g *webauth.Grant, ended bool) (
 
 // Get is one of the grant's person's workspaces.
 func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (WorkspaceResponse, *Refusal) {
+	resp, refused := o.get(ctx, g, id)
+
+	// A REQUEST THAT ENDED WHILE IT WAS READ IS ANSWERED NOTHING OF THE WORKSPACE, whatever
+	// the reads found or refused: its grant may have ended (a revocation, a proxy's token
+	// expiring), and the answer was read for it before. THE GRANT ITSELF IS ASKED, since its
+	// end reaches a request bound to it only on a goroutine of its own, AND BOTH DEADLINES
+	// AGAINST THE CLOCK, since a deadline passes before the timer that says so has run.
+	if ended := afterRead(ctx, g, time.Now()); ended != nil {
+		return WorkspaceResponse{}, ended
+	}
+
+	return resp, refused
+}
+
+// get is Get's reads, before the session is asked whether its answer may be said.
+func (o *WorkspaceOps) get(ctx context.Context, g *webauth.Grant, id string) (WorkspaceResponse, *Refusal) {
 	a, refused := o.access(ctx, g, id, workspace.ActionView, proveCached)
 	if refused != nil {
 		return WorkspaceResponse{}, refused
@@ -303,23 +319,21 @@ func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (Wo
 	var again *Refusal
 
 	if !a.Owner() {
+		// THE SAME QUESTION the person was first let in on: a writer's, for the writers share.
 		var last Access
-		if last, again = o.provedOr429(ctx, a, false, proveCached, workspace.ActionView); again == nil {
+		if last, again = o.proved(ctx, a, a.ProvedWriter, proveCached, workspace.ActionView); again == nil {
 			resp = o.response(&last, nil)
+
+			// AN AGENT READ OF ANOTHER COMPUTE, or of a workspace that stopped meanwhile, is
+			// not this answer's.
+			if last.Workspace.State != workspace.StateRunning ||
+				last.Workspace.CurrentCompute != a.Workspace.CurrentCompute {
+				agent = nil
+			}
 		}
 	}
 
 	resp.Agent = agent
-
-	// A REQUEST THAT ENDED WHILE ITS GUEST WAS ASKED IS ANSWERED NOTHING OF THE WORKSPACE: its
-	// grant may have ended (a revocation, a proxy's token expiring), and the answer was read
-	// for it before. THE GRANT ITSELF IS ASKED, since its end reaches a request bound to it
-	// only on a goroutine of its own, AND BOTH DEADLINES AGAINST THE CLOCK, since a deadline
-	// passes before the timer that says so has run. It is asked last, after every read, and
-	// before what the last read refused is said.
-	if refused := afterRead(ctx, g, time.Now()); refused != nil {
-		return WorkspaceResponse{}, refused
-	}
 
 	if again != nil {
 		return WorkspaceResponse{}, again

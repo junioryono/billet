@@ -621,6 +621,72 @@ func TestASharedListProvesAgainUntilAPassHearsNoRefusal(t *testing.T) {
 	}
 }
 
+// A SHOW PROVES ITS GRANTEE AGAIN ON THE QUESTION THEY WERE LET IN ON: a writer's for the
+// writers share, never a reader's; a spent budget on that second proof answers as no
+// workspace, never 429; and a session that ended while it was read is told so, as is one
+// that ended while a list was.
+func TestAShowProvesAgainOnTheSameQuestionAndAsksTheSessionLast(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend("")
+	ws.sharing.shares[wsID(1)] = []workspace.Share{{WorkspaceID: wsID(1), Kind: workspace.GranteeWriters,
+		Role: workspace.RoleViewer, GrantID: "w1"}}
+	a := workspacesAPI(t, ws)
+
+	if code, _, body := getAs(t, a, hubot(t), wsID(1)); code != http.StatusOK ||
+		!slices.Equal(ws.sharing.proofs, []string{"write 2002", "write 2002"}) {
+		t.Errorf("a writer's show: %d %s, the proofs %q, want two write proofs", code, body, ws.sharing.proofs)
+	}
+
+	ws.sharing.next = []error{nil, api.ErrTooManyProofs}
+	if code, _, body := getAs(t, a, hubot(t), wsID(1)); code != http.StatusNotFound {
+		t.Errorf("a show whose second proof found the budget spent: %d %s, want 404", code, body)
+	}
+
+	ended := hubot(t)
+	ws.sharing.during = func(*fakeWorkspaces) { ended.End() }
+
+	if code, _, body := getAs(t, a, ended, wsID(1)); code != http.StatusUnauthorized {
+		t.Errorf("a show whose session ended while it was read: %d %s, want 401", code, body)
+	}
+
+	ws.sharing.shares[wsID(1)] = []workspace.Share{{WorkspaceID: wsID(1), Kind: workspace.GranteePerson,
+		GranteeID: 2002, GranteeLogin: "hubot", Role: workspace.RoleViewer}}
+	listed := hubot(t)
+	ws.sharing.during = func(*fakeWorkspaces) { listed.End() }
+
+	if code, body := send(t, a, listed, http.MethodGet, "/api/v1/workspaces", "/api/v1/workspaces?shared=true",
+		""); code != http.StatusUnauthorized {
+		t.Errorf("a list whose session ended while it was read: %d %s, want 401", code, body)
+	}
+}
+
+// movingAgent is a backend whose guest, asked its agent's state, answers after the
+// workspace moved to another compute.
+type movingAgent struct{ *fakeWorkspaces }
+
+func (m movingAgent) AgentState(_ context.Context, ws workspace.Workspace) api.AgentState {
+	m.mu.Lock()
+	row := m.rows[ws.ID]
+	row.CurrentCompute = "c2"
+	m.rows[ws.ID] = row
+	m.mu.Unlock()
+
+	return api.AgentState{Read: "read", Session: "up"}
+}
+
+// AN AGENT READ OF A COMPUTE THE WORKSPACE NO LONGER RUNS ON is not shown with it.
+func TestAShowShowsNoAgentOfAComputeItLeft(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend(workspace.RoleViewer)
+	a := workspacesAPI(t, movingAgent{ws})
+
+	if code, got, body := getAs(t, a, hubot(t), wsID(1)); code != http.StatusOK || got.Agent != nil {
+		t.Errorf("a show whose workspace moved while its guest was asked: %d %s, want no agent", code, body)
+	}
+}
+
 // downgradingAgent is a backend whose guest, asked its agent's state, answers after the
 // person's share was changed to a viewer's.
 type downgradingAgent struct{ *fakeWorkspaces }

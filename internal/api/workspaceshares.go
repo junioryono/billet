@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/junioryono/billet/internal/api/apiwire"
 	"github.com/junioryono/billet/internal/webauth"
@@ -355,6 +356,19 @@ func (o *WorkspaceOps) Access(ctx context.Context, g *webauth.Grant, id string, 
 // refuses is left out, and one GitHub could not be asked about is could-not-tell. The
 // writers share names nobody, and lists nothing.
 func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended bool) (WorkspaceList, *Refusal) {
+	list, refused := o.listShared(ctx, g, ended)
+
+	// A REQUEST WHOSE SESSION ENDED WHILE IT WAS LISTED is answered nothing of it, as a show is.
+	if gone := afterRead(ctx, g, time.Now()); gone != nil {
+		return WorkspaceList{}, gone
+	}
+
+	return list, refused
+}
+
+// listShared is ListShared's reads, before the session is asked whether its answer may be
+// said.
+func (o *WorkspaceOps) listShared(ctx context.Context, g *webauth.Grant, ended bool) (WorkspaceList, *Refusal) {
 	person, refused := o.owner(g)
 	if refused != nil {
 		return WorkspaceList{}, refused
@@ -415,7 +429,6 @@ func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended b
 			continue
 		}
 
-		out.Workspaces = append(out.Workspaces, o.response(&a, nil))
 		listed = append(listed, repo)
 		proved = append(proved, a)
 	}
@@ -434,11 +447,12 @@ func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended b
 		}
 	}
 
-	// UNTIL A PASS HEARS NO REFUSAL: one heard in a pass may take away a yes a row earlier
-	// in it stood on, so the pass is run again; each pass that hears one leaves a row
-	// fewer, so there are at most as many passes as rows. Each row is shown as its last
-	// proof read it.
-	for pass := 0; len(refusedIn) > 0 && pass <= len(proved); pass++ {
+	// EVERY ROW IS PROVED AGAIN, UNTIL A PASS HEARS NO REFUSAL: a refusal heard in the list,
+	// or by another request while it was listed, may take away a yes a row stood on, so the
+	// last pass, a kept yes costing nothing, is what the list answers on; each pass that
+	// hears a refusal leaves a row fewer, so there are at most as many passes as rows. Each
+	// row is shown as its last proof read it.
+	for pass := 0; pass <= len(proved); pass++ {
 		var (
 			next    []Access
 			refused bool

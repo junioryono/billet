@@ -226,8 +226,8 @@ type previewBinding struct {
 	// binding: once a binding, so a front end covering the preview domain is said
 	// without a line a request.
 	breachWarned atomic.Bool
-	// proved is when the binding's person was last authorised, in Unix nanoseconds: a
-	// share's binding is authorised again once it is previewShareRecheck old, by the one
+	// proved is when the binding's person was last authorised, nil once that is taken away:
+	// a share's binding is authorised again once it is previewShareRecheck old, by the one
 	// request that takes rechecking, the others served meanwhile.
 	proved     atomic.Pointer[time.Time]
 	rechecking atomic.Bool
@@ -902,6 +902,10 @@ func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth
 		b, status, done, generation := ps.current(g, port, s.opts.Now(), s.mayPreview)
 		if done && b != nil && b.target.Basis != BasisOwner {
 			if b, status, again := s.recheckShare(ctx, ps, g, port, b); !again {
+				if status == http.StatusServiceUnavailable && ps.hasEnded() {
+					return nil, http.StatusUnauthorized
+				}
+
 				return b, status
 			}
 
@@ -922,7 +926,20 @@ func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth
 		}
 	}
 
+	// A SESSION THAT ENDED is said, as its next request would be told.
+	if ps.hasEnded() {
+		return nil, http.StatusUnauthorized
+	}
+
 	return nil, http.StatusServiceUnavailable
+}
+
+// hasEnded says ps ended.
+func (ps *previewSession) hasEnded() bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	return ps.ended
 }
 
 // install makes ps's binding to t, the workspace as read when ps's bindings had reached
@@ -1057,21 +1074,22 @@ func (ps *previewSession) serves(b *previewBinding, now time.Time) (bool, bool) 
 	return proofAge(now, b) < previewShareStale, false
 }
 
-// proofAge is how long ago b's proof was, at now, by the monotonic clock where both carry
-// it, so a wall clock stepped back makes no proof young; a clock that reads before the
-// proof anyway, or a proof taken away, is as old as a proof can be, never younger than none.
+// proofAge is how long ago b's proof was, at now: the older of the monotonic clock's age,
+// which a wall clock stepped back cannot make young, and the wall clock's, which counts a
+// host's sleep the monotonic clock does not. A clock reading before the proof, or a proof
+// taken away, is as old as a proof can be, never younger than none.
 func proofAge(now time.Time, b *previewBinding) time.Duration {
 	proved := b.proved.Load()
 	if proved == nil {
 		return math.MaxInt64
 	}
 
-	age := now.Sub(*proved)
-	if age < 0 {
+	age, wall := now.Sub(*proved), now.Round(0).Sub(proved.Round(0))
+	if age < 0 || wall < 0 {
 		return math.MaxInt64
 	}
 
-	return age
+	return max(age, wall)
 }
 
 // refreshed marks b authorised again at now, and answers true, only while b is still ps's
