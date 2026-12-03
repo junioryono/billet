@@ -3,6 +3,7 @@ package workspace
 import (
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/junioryono/billet/internal/config"
 )
@@ -78,11 +79,13 @@ const (
 // MaxShares bounds the shares one workspace holds, the writers share included.
 const MaxShares = 32
 
-// Share is one share of a workspace as the ledger holds it. GranteeID and GranteeLogin
-// are a person's, GitHub's id and the login it resolved from when the share was made;
-// both are zero for the writers share.
+// Share is one share of a workspace as the ledger holds it. GrantID names the grant, made
+// when it was granted and kept by a change of role; GranteeID and GranteeLogin are a
+// person's, GitHub's id and the login it resolved from when the share was made; both are
+// zero for the writers share.
 type Share struct {
 	WorkspaceID  string
+	GrantID      string
 	Kind         GranteeKind
 	GranteeID    int64
 	GranteeLogin string
@@ -95,8 +98,8 @@ type Share struct {
 
 // Shared is what a workspace's shares give one person, before anything is proved: the
 // role a share naming them gives, and the role the writers share gives anyone GitHub
-// says may write. Each is empty when there is none. NamedAt and WritersAt are when each
-// share was granted, which a change of role keeps and a revocation followed by a new grant
+// says may write. Each is empty when there is none. NamedAt and WritersAt name each
+// share's grant, which a change of role keeps and a revocation followed by a new grant
 // does not: they tell a share that stood all along from one revoked and granted again.
 type Shared struct {
 	Named     Role
@@ -117,16 +120,16 @@ func SharedWith(shares []Share, person int64) Shared {
 	for i := range shares {
 		switch sh := &shares[i]; {
 		case sh.Kind == GranteePerson && sh.GranteeID == person:
-			s.Named, s.NamedAt = sh.Role, sh.GrantedAt
+			s.Named, s.NamedAt = sh.Role, sh.GrantID
 		case sh.Kind == GranteeWriters:
-			s.Writers, s.WritersAt = sh.Role, sh.GrantedAt
+			s.Writers, s.WritersAt = sh.Role, sh.GrantID
 		}
 	}
 
 	return s
 }
 
-// Still says the share of kind that gave person their access, granted at version, still
+// Still says the share of kind that gave person their access, its grant version, still
 // stands and still lets them do act: the same grant, its role perhaps changed since, never
 // one revoked and granted again in between. A collaborator's role changed to viewer no
 // longer lets them attach, and so ends their terminal while their preview stands.
@@ -152,6 +155,20 @@ const ShareNotice = "A collaborator drives your agent on your sign-in and can re
 // workspace's agent runs as a Remote Control session titled with its name. billet's share
 // is what governs the VM.
 const AgentSessionDoc = "https://code.claude.com/docs/en/share-sessions"
+
+// ErrBadGitHubID is a GitHub id that is not a positive decimal number as GitHub writes one.
+var ErrBadGitHubID = errors.New("workspace: a GitHub id is a positive decimal number, written without leading zeros")
+
+// ParseGitHubID is a GitHub id as a person or a query writes it: a positive decimal number,
+// with no sign, no leading zero and no base prefix, so one id is never read as another.
+func ParseGitHubID(s string) (int64, error) {
+	id, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != s {
+		return 0, fmt.Errorf("%w, and %q is not", ErrBadGitHubID, bounded(s))
+	}
+
+	return id, nil
+}
 
 // CheckGranteeLogin refuses a login GitHub could not name, by the rule an owner's is
 // held to.

@@ -7,7 +7,9 @@
 -- again through the repository's workspaces App at every use, and the edge ends a
 -- preview or a terminal a share authorised once its row no longer permits it.
 --
--- workspace_shares is one row per grantee: grantee_kind person with the grantee's
+-- workspace_shares is one row per grantee: grant_id names the grant, made at its insert
+-- and kept by a change of role, so a share revoked and granted again is another grant
+-- whatever the clock said; grantee_kind person with the grantee's
 -- GitHub id and the login it resolved from when the share was made, or writers with
 -- an id of 0 and no login, at most one of those a workspace by the primary key. A
 -- revocation deletes the row, so what stands is what is read. role and grantee_kind
@@ -29,6 +31,7 @@
 -- +billet:statement
 CREATE TABLE workspace_shares (
     workspace_id TEXT NOT NULL CHECK (length(workspace_id) > 0),
+    grant_id TEXT NOT NULL CHECK (length(grant_id) > 0),
     grantee_kind TEXT NOT NULL CHECK (grantee_kind IN ('person', 'writers')),
     grantee_id INTEGER NOT NULL CHECK (grantee_id >= 0),
     grantee_login TEXT NOT NULL DEFAULT '',

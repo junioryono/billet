@@ -88,9 +88,10 @@ type Workspaces interface {
 	// could-not-tell.
 	ResolveGrantee(ctx context.Context, ws workspace.Workspace, login string) (int64, error)
 	// ProveGrantee proves person, by GitHub's id, able to read ws's repository, or to
-	// write it when write: ErrNotProved is GitHub's refusal, anything else
-	// could-not-tell. Unless fresh, a proof GitHub gave recently may answer.
-	ProveGrantee(ctx context.Context, ws workspace.Workspace, person int64, write, fresh bool) error
+	// write it when write: ErrNotProved is GitHub's refusal, ErrTooManyProofs a question
+	// past ask's payer's budget, anything else could-not-tell. Unless ask is fresh, a proof
+	// GitHub gave recently may answer.
+	ProveGrantee(ctx context.Context, ws workspace.Workspace, person int64, write bool, ask Ask) error
 	// Share records a share its owner asked, its grantee already proved, and answers it.
 	Share(ctx context.Context, call ShareCall) (workspace.Share, error)
 	// Unshare revokes the share of ws naming the person by login or GitHub id, or the

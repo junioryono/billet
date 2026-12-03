@@ -561,6 +561,7 @@ type WorkspaceSecretSource struct {
 
 type WorkspaceShare struct {
 	WorkspaceID  string
+	GrantID      string
 	GranteeKind  string
 	GranteeID    int64
 	GranteeLogin string

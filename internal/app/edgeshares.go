@@ -14,6 +14,7 @@ import (
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
+	"golang.org/x/sync/singleflight"
 )
 
 // A workspace's shares as the API's backend keeps and proves them (#1322): the rows are
@@ -26,15 +27,18 @@ import (
 // a refusal and could-not-tell are asked again every time.
 const grantProofLife = 5 * time.Minute
 
-// grantProofsHeld bounds the proofs kept at once; past it, the oldest are forgotten
-// first only by being asked again, since the cache is cleared whole when full.
+// grantProofsHeld bounds the proofs kept at once; past it, those whose every answer is
+// older than grantProofLife are forgotten first, which answer nothing, and only then the
+// rest.
 const grantProofsHeld = 4096
 
 // The proofs a person, and every person together, may cause GitHub to be asked in an
-// hour (each three reads of the workspaces App's installation): a person GitHub refuses,
-// whose no is never kept, or who names logins to share with, cannot spend the
-// installation's hourly limit that every owner's tokens, creates and terminals share. A
-// yes answered from what is kept costs nothing.
+// hour (each three reads of the workspaces App's installation), counted against whoever
+// asked for them: a person GitHub refuses, whose no is never kept, or an owner naming
+// logins to share with, cannot spend the installation's hourly limit that every owner's
+// tokens, creates and terminals share. A yes answered from what is kept costs nothing,
+// and a terminal's open and rechecks, which the edge's 128 places bound, are counted
+// against nobody's.
 const (
 	grantProofsPerPerson = 120
 	grantProofsAll       = 600
@@ -55,7 +59,8 @@ type grantProof struct {
 	yes, no time.Time
 }
 
-// grantProofs is the proofs GitHub gave lately, and what each person has spent.
+// grantProofs is the proofs GitHub gave lately, and what each person has spent; asking
+// holds the questions in flight, so requests asking the same at once ask GitHub once.
 type grantProofs struct {
 	mu   sync.Mutex
 	held map[grantProofKey]grantProof
@@ -63,6 +68,8 @@ type grantProofs struct {
 	start time.Time
 	spent map[int64]int
 	all   int
+
+	asking singleflight.Group
 }
 
 // fresh says GitHub said yes for k less than grantProofLife before now, and has not said
@@ -76,43 +83,82 @@ func (p *grantProofs) fresh(k grantProofKey, now time.Time) bool {
 	return ok && at.yes.After(at.no) && now.Sub(at.yes) < grantProofLife && !now.Before(at.yes)
 }
 
-// keep records GitHub's answer for k, asked at asked: a yes only when no no was heard
-// after it was asked, so an older ask that answers late never restores what a newer
-// refusal took away; a no takes away every yes asked before it.
-func (p *grantProofs) keep(k grantProofKey, asked time.Time, yes bool) {
+// keep records GitHub's answer for k, asked at asked, and answers whether it stands: a
+// yes only when no no was heard after it was asked, so an older ask that answers late never
+// restores, or answers its own caller with, what a newer refusal took away; a no takes away
+// every yes asked before it, and a no to reading takes away a yes to writing too.
+func (p *grantProofs) keep(k grantProofKey, asked time.Time, yes bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.held == nil || len(p.held) >= grantProofsHeld {
+	if p.held == nil {
 		p.held = make(map[grantProofKey]grantProof)
+	}
+
+	// FULL: what answers nothing goes first, a no too old to stand against any ask still
+	// in flight among it, and then every yes; a no heard lately is never forgotten for
+	// room, and the budget holds those to fewer than the table holds.
+	if len(p.held) >= grantProofsHeld {
+		for key, held := range p.held {
+			if asked.Sub(held.yes) >= grantProofLife && asked.Sub(held.no) >= grantProofLife {
+				delete(p.held, key)
+			}
+		}
+	}
+
+	if len(p.held) >= grantProofsHeld {
+		for key, held := range p.held {
+			if held.no.IsZero() {
+				delete(p.held, key)
+			}
+		}
 	}
 
 	at := p.held[k]
 
-	switch {
-	case yes && asked.After(at.no):
+	if yes {
+		if !asked.After(at.no) {
+			return false
+		}
+
 		at.yes = asked
-	case !yes && asked.After(at.no):
-		at.no = asked
+		p.held[k] = at
+
+		return true
 	}
 
-	p.held[k] = at
+	keys := []grantProofKey{k}
+	if !k.write {
+		writing := k
+		writing.write = true
+		keys = append(keys, writing)
+	}
+
+	for _, key := range keys {
+		if held := p.held[key]; asked.After(held.no) {
+			held.no = asked
+			p.held[key] = held
+		}
+	}
+
+	return false
 }
 
-// spend counts one proof of person's against the hour's budget, and says whether it fits.
-func (p *grantProofs) spend(person int64, now time.Time) bool {
+// spend counts one question of payer's against the hour's budget, and says whether it
+// fits. The clock is read under the lock, and the hour only moves forward.
+func (p *grantProofs) spend(payer int64, now func() time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.spent == nil || now.Sub(p.start) >= time.Hour || now.Before(p.start) {
-		p.start, p.spent, p.all = now, map[int64]int{}, 0
+	if at := now(); p.spent == nil || at.Sub(p.start) >= time.Hour {
+		p.start, p.spent, p.all = at, map[int64]int{}, 0
 	}
 
-	if p.spent[person] >= grantProofsPerPerson || p.all >= grantProofsAll {
+	if p.spent[payer] >= grantProofsPerPerson || p.all >= grantProofsAll {
 		return false
 	}
 
-	p.spent[person]++
+	p.spent[payer]++
 	p.all++
 
 	return true
@@ -133,9 +179,14 @@ var refuseNoGranteeProof = &api.Refusal{Status: http.StatusNotImplemented, Code:
 	Message: "this control plane cannot prove who may see a repository: no target has a workspaces App"}
 
 // ResolveGrantee names login by GitHub's id through the workspaces App serving ws's
-// repository: a login GitHub knows nobody by is api.ErrNotProved, a repository no App
-// reaches a refusal in billet's words, and anything else could-not-tell.
+// repository, the question counted against ws's owner, who asks it: a login GitHub knows
+// nobody by is api.ErrNotProved, a repository no App reaches a refusal in billet's words,
+// past the owner's budget api.ErrTooManyProofs, and anything else could-not-tell.
 func (e *edgeWorkspaces) ResolveGrantee(ctx context.Context, ws workspace.Workspace, login string) (int64, error) {
+	if !e.proofs.spend(ws.OwnerID, e.now) {
+		return 0, api.ErrTooManyProofs
+	}
+
 	id, err := e.req.ResolveGrantee(ctx, ws, login)
 
 	switch {
@@ -155,30 +206,60 @@ func (e *edgeWorkspaces) ResolveGrantee(ctx context.Context, ws workspace.Worksp
 }
 
 // ProveGrantee proves person able to read ws's repository, or to write it when write,
-// through the workspace controller's request side, a recent yes answering unless fresh.
-// GitHub's refusal, and a repository nothing here can ask about, are api.ErrNotProved:
-// what cannot be proved gives nobody access.
-func (e *edgeWorkspaces) ProveGrantee(ctx context.Context, ws workspace.Workspace, person int64, write, fresh bool,
+// through the workspace controller's request side, a recent yes answering unless ask is
+// fresh, the question counted against ask's payer. GitHub's refusal, and a repository
+// nothing here can ask about, are api.ErrNotProved: what cannot be proved gives nobody
+// access. Requests asking the same, not fresh, at once ask GitHub once and share its
+// answer.
+func (e *edgeWorkspaces) ProveGrantee(ctx context.Context, ws workspace.Workspace, person int64, write bool,
+	ask api.Ask,
 ) error {
 	key := grantProofKey{person: person, repository: ws.RepositoryID, organisation: ws.OrganisationID,
 		name: strings.ToLower(ws.Repository), write: write}
 
-	if !fresh && ws.RepositoryID > 0 && e.proofs.fresh(key, e.now()) {
+	if ask.Fresh {
+		return e.prove(ctx, ws, key, ask.Payer)
+	}
+
+	if ws.RepositoryID > 0 && e.proofs.fresh(key, e.now()) {
 		return nil
 	}
 
-	asked := e.now()
-	if !e.proofs.spend(person, asked) {
+	flight := fmt.Sprintf("%d/%d/%d/%s/%t/%d", key.person, key.repository, key.organisation, key.name, key.write,
+		ask.Payer)
+
+	// THE QUESTION OUTLIVES NO ONE ASKING IT: each caller waits only as long as its own
+	// context, and the first caller's bounds GitHub's answer.
+	result := e.proofs.asking.DoChan(flight, func() (any, error) {
+		return nil, e.prove(ctx, ws, key, ask.Payer)
+	})
+
+	select {
+	case r := <-result:
+		return r.Err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// prove asks GitHub about key, counted against payer (nobody for 0), and keeps its yes or
+// its no.
+func (e *edgeWorkspaces) prove(ctx context.Context, ws workspace.Workspace, key grantProofKey, payer int64) error {
+	if payer != 0 && !e.proofs.spend(payer, e.now) {
 		return api.ErrTooManyProofs
 	}
 
+	asked := e.now()
+
+	person, write := key.person, key.write
 	err := e.req.ProveGrantee(ctx, ws, person, write)
 
 	switch {
-	case err == nil:
-		e.proofs.keep(key, asked, true)
-
+	case err == nil && e.proofs.keep(key, asked, true):
 		return nil
+	case err == nil:
+		// A NEWER NO WAS HEARD WHILE THIS WAS ASKED: GitHub's latest word stands.
+		return fmt.Errorf("%w: GitHub refused GitHub user %d after it was asked", api.ErrNotProved, person)
 	case grantRefused(err):
 		e.proofs.keep(key, asked, false)
 

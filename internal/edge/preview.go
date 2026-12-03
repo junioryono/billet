@@ -209,8 +209,19 @@ type previewBinding struct {
 	// without a line a request.
 	breachWarned atomic.Bool
 	// proved is when the binding's person was last authorised, in Unix nanoseconds: a
-	// share's binding is authorised again once it is previewShareRecheck old.
-	proved atomic.Int64
+	// share's binding is authorised again once it is previewShareRecheck old, by the one
+	// request that takes rechecking, the others served meanwhile.
+	proved     atomic.Int64
+	rechecking atomic.Bool
+}
+
+// sameGrant says t, a share's binding authorised again, stands on the grant b was opened
+// on, on the same compute: a share revoked and granted again, the writers share standing
+// in for a person's, or a move is another binding. A change of role is the same grant, and
+// every share's role lets its person preview.
+func (b *previewBinding) sameGrant(t PreviewTarget) bool {
+	return t.Basis != "" && t.Basis != BasisOwner && t.Person == b.target.Person && t.Compute == b.target.Compute &&
+		t.ShareVia == b.target.ShareVia && t.ShareVersion == b.target.ShareVersion
 }
 
 // previews is the edge's preview state, on its own lock.
@@ -463,7 +474,14 @@ func (s *Server) previewOriginAllowed(r *http.Request, workspace string) bool {
 func (s *Server) recheckWhileOpen(ctx context.Context, cancel context.CancelFunc, ps *previewSession,
 	b *previewBinding, port uint16,
 ) {
-	tick := time.NewTicker(s.opts.Recheck)
+	// A SHARE'S STREAM IS ASKED ABOUT AS OFTEN AS ITS BINDING'S REQUESTS ARE, so an open
+	// one lasts no longer past GitHub's no than a short one does.
+	every := s.opts.Recheck
+	if b.target.Basis != BasisOwner {
+		every = min(every, previewShareRecheck)
+	}
+
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 
 	for {
@@ -485,7 +503,8 @@ func (s *Server) recheckWhileOpen(ctx context.Context, cancel context.CancelFunc
 		// A SHARE IS PROVED AGAIN, through GitHub, as a new request's binding would be: a
 		// person who can no longer see the repository loses what the share opened.
 		if b.target.Basis != BasisOwner {
-			if _, status := s.authorizePreview(ctx, g, port, b.target.Workspace); status != http.StatusOK {
+			if t, status := s.authorizePreview(ctx, g, port, b.target.Workspace); status != http.StatusOK ||
+				!b.sameGrant(t) {
 				cancel()
 
 				return
@@ -814,18 +833,23 @@ func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth
 	for range previewBindTries {
 		b, status, done, generation := ps.current(g, port, s.opts.Now(), s.mayPreview)
 		if done && b != nil && b.target.Basis != BasisOwner &&
-			s.opts.Now().Sub(time.Unix(0, b.proved.Load())) >= previewShareRecheck {
-			// A SHARE IS AUTHORISED AGAIN, its person proved through the source: one it no
-			// longer gives, or that moved, ends the binding and everything it opened.
+			s.opts.Now().Sub(time.Unix(0, b.proved.Load())) >= previewShareRecheck &&
+			b.rechecking.CompareAndSwap(false, true) {
+			// A SHARE IS AUTHORISED AGAIN, its person proved through the source, by this one
+			// request: one it no longer gives, another grant, or a move ends the binding and
+			// everything it opened.
 			t, status := s.authorizePreview(ctx, g, port, workspace)
 
-			if status == http.StatusOK && t.Compute == b.target.Compute && t.Basis == b.target.Basis &&
-				t.ShareVia == b.target.ShareVia && t.ShareVersion == b.target.ShareVersion {
-				b.proved.Store(s.opts.Now().UnixNano())
+			if status == http.StatusOK && b.sameGrant(t) {
+				if ps.refreshed(b, s.opts.Now()) {
+					return b, http.StatusOK
+				}
 
-				return b, http.StatusOK
+				// ENDED OR REPLACED MEANWHILE: bound again, or the session's end said.
+				continue
 			}
 
+			b.rechecking.Store(false)
 			ps.dropBinding(b)
 
 			if status != http.StatusOK {
@@ -897,6 +921,23 @@ func (s *Server) install(ps *previewSession, t PreviewTarget, port uint16, gener
 	ps.generation++
 
 	return b, http.StatusOK, true
+}
+
+// refreshed marks b authorised again at now, and answers true, only while b is still ps's
+// live binding and ps stands; it lets the next request recheck either way.
+func (ps *previewSession) refreshed(b *previewBinding, now time.Time) bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	defer b.rechecking.Store(false)
+
+	if ps.ended || ps.binding != b || b.life.Err() != nil {
+		return false
+	}
+
+	b.proved.Store(now.UnixNano())
+
+	return true
 }
 
 // dropBinding ends b, when it is still ps's binding, and everything it opened: the next

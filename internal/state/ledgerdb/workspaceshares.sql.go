@@ -65,14 +65,15 @@ func (q *Queries) GitHubPersonKnown(ctx context.Context, arg GitHubPersonKnownPa
 }
 
 const insertWorkspaceShare = `-- name: InsertWorkspaceShare :exec
-INSERT INTO workspace_shares (workspace_id, grantee_kind, grantee_id, grantee_login, role, granted_by_id,
-                              granted_by, granted_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7,
-        $8, $8)
+INSERT INTO workspace_shares (workspace_id, grant_id, grantee_kind, grantee_id, grantee_login, role,
+                              granted_by_id, granted_by, granted_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+        $9, $9)
 `
 
 type InsertWorkspaceShareParams struct {
 	WorkspaceID  string
+	GrantID      string
 	GranteeKind  string
 	GranteeID    int64
 	GranteeLogin string
@@ -86,6 +87,7 @@ type InsertWorkspaceShareParams struct {
 func (q *Queries) InsertWorkspaceShare(ctx context.Context, arg InsertWorkspaceShareParams) error {
 	_, err := q.db.ExecContext(ctx, insertWorkspaceShare,
 		arg.WorkspaceID,
+		arg.GrantID,
 		arg.GranteeKind,
 		arg.GranteeID,
 		arg.GranteeLogin,
@@ -134,7 +136,7 @@ func (q *Queries) InsertWorkspaceShareEvent(ctx context.Context, arg InsertWorks
 }
 
 const listSharesOfOpenWorkspaces = `-- name: ListSharesOfOpenWorkspaces :many
-SELECT s.workspace_id, s.grantee_kind, s.grantee_id, s.grantee_login, s.role, s.granted_by_id, s.granted_by,
+SELECT s.workspace_id, s.grant_id, s.grantee_kind, s.grantee_id, s.grantee_login, s.role, s.granted_by_id, s.granted_by,
        s.granted_at, s.updated_at
   FROM workspace_shares s
   JOIN workspaces w ON w.id = s.workspace_id
@@ -155,6 +157,7 @@ func (q *Queries) ListSharesOfOpenWorkspaces(ctx context.Context) ([]WorkspaceSh
 		var i WorkspaceShare
 		if err := rows.Scan(
 			&i.WorkspaceID,
+			&i.GrantID,
 			&i.GranteeKind,
 			&i.GranteeID,
 			&i.GranteeLogin,
@@ -227,7 +230,7 @@ func (q *Queries) ListWorkspaceShareEvents(ctx context.Context, arg ListWorkspac
 
 const listWorkspaceShares = `-- name: ListWorkspaceShares :many
 
-SELECT workspace_id, grantee_kind, grantee_id, grantee_login, role, granted_by_id, granted_by, granted_at,
+SELECT workspace_id, grant_id, grantee_kind, grantee_id, grantee_login, role, granted_by_id, granted_by, granted_at,
        updated_at
   FROM workspace_shares
  WHERE workspace_id = $1
@@ -249,6 +252,7 @@ func (q *Queries) ListWorkspaceShares(ctx context.Context, workspaceID string) (
 		var i WorkspaceShare
 		if err := rows.Scan(
 			&i.WorkspaceID,
+			&i.GrantID,
 			&i.GranteeKind,
 			&i.GranteeID,
 			&i.GranteeLogin,
@@ -361,7 +365,7 @@ func (q *Queries) ListWorkspacesSharedWith(ctx context.Context, arg ListWorkspac
 }
 
 const readWorkspaceShare = `-- name: ReadWorkspaceShare :one
-SELECT workspace_id, grantee_kind, grantee_id, grantee_login, role, granted_by_id, granted_by, granted_at,
+SELECT workspace_id, grant_id, grantee_kind, grantee_id, grantee_login, role, granted_by_id, granted_by, granted_at,
        updated_at
   FROM workspace_shares
  WHERE workspace_id = $1 AND grantee_kind = $2 AND grantee_id = $3
@@ -379,6 +383,7 @@ func (q *Queries) ReadWorkspaceShare(ctx context.Context, arg ReadWorkspaceShare
 	var i WorkspaceShare
 	err := row.Scan(
 		&i.WorkspaceID,
+		&i.GrantID,
 		&i.GranteeKind,
 		&i.GranteeID,
 		&i.GranteeLogin,

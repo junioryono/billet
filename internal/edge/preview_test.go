@@ -2992,3 +2992,56 @@ func TestASharesPreviewIsAuthorisedAgainEveryMinute(t *testing.T) {
 			pr.source.readCount()-reads)
 	}
 }
+
+// A SHARE'S PREVIEW AUTHORISED AGAIN ON ANOTHER GRANT IS ANOTHER BINDING: a share revoked
+// and granted again ends what the first grant opened, and the next request binds afresh;
+// a change of role keeps the binding (#1322).
+func TestASharesPreviewOnAnotherGrantBindsAgain(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+
+	pr.source.mu.Lock()
+	target := pr.source.targets[aWorkspace]
+	target.OwnerID = 4242
+	target.ShareVia, target.ShareVersion = "person", "grant-1"
+	pr.source.targets[aWorkspace] = target
+	pr.source.shares = map[string]map[int64]string{aWorkspace: {1001: "collaborator"}}
+	pr.source.mu.Unlock()
+
+	preview := pr.openPreview(pr.signIn())
+	host := previewHostOf(3000, aWorkspace)
+	send := func(req *http.Request) { req.AddCookie(preview) }
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK {
+		t.Fatalf("the preview answered %d", got.Code)
+	}
+
+	first := len(pr.source.bound)
+
+	// A CHANGE OF ROLE, the same grant: the binding stands.
+	pr.source.mu.Lock()
+	pr.source.shares = map[string]map[int64]string{aWorkspace: {1001: "viewer"}}
+	pr.source.mu.Unlock()
+
+	pr.clock.advance(previewShareRecheck)
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK || len(pr.source.bound) != first {
+		t.Fatalf("a change of role answered %d and bound %d more", got.Code, len(pr.source.bound)-first)
+	}
+
+	// REVOKED AND GRANTED AGAIN: another grant, so the binding ends and the next request
+	// binds again.
+	pr.source.mu.Lock()
+	target.ShareVersion = "grant-2"
+	pr.source.targets[aWorkspace] = target
+	pr.source.mu.Unlock()
+
+	pr.clock.advance(previewShareRecheck)
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK || len(pr.source.bound) != first+1 ||
+		pr.source.bound[len(pr.source.bound)-1].ShareVersion != "grant-2" {
+		t.Errorf("another grant answered %d and bound %d more, want one on grant-2", got.Code,
+			len(pr.source.bound)-first)
+	}
+}

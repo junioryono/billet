@@ -5,7 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
-	"strconv"
+	"strings"
 
 	"github.com/junioryono/billet/internal/api/apiwire"
 	"github.com/junioryono/billet/internal/webauth"
@@ -59,6 +59,26 @@ const (
 	proveCached = false
 	proveFresh  = true
 )
+
+// Ask is how a grantee's proof may be answered, and who pays for asking GitHub. Fresh
+// asks GitHub whatever it said lately. Payer is the GitHub id whose hourly budget the
+// question is counted against, the person who asked for it; zero counts it against
+// nobody's, for a question something else bounds: a terminal's open and recheck, which
+// the edge's places for terminals bound.
+type Ask struct {
+	Fresh bool
+	Payer int64
+}
+
+// askFor is how access asks: a terminal fresh and bounded by its places, anything else
+// from what GitHub said lately, paid by the person asking.
+func askFor(person int64, fresh bool) Ask {
+	if fresh {
+		return Ask{Fresh: true}
+	}
+
+	return Ask{Payer: person}
+}
 
 // ErrTooManyProofs is a proof the backend did not ask GitHub for: the person, or every
 // person together, asked as many this hour as the installation can spare.
@@ -128,7 +148,7 @@ func (o *WorkspaceOps) access(ctx context.Context, g *webauth.Grant, id string, 
 		return Access{}, refuseNoWorkspace
 	case s.Named.Permits(act) && act == workspace.ActionView:
 		// A NAMED PERSON SEES IT while GitHub says they may read its repository.
-		return o.proved(ctx, named, false, fresh)
+		return o.proved(ctx, named, false, fresh, act)
 	case s.Named.Permits(act) || s.Writers.Permits(act):
 		// A TERMINAL, AND ANYTHING THE WRITERS SHARE GIVES, is a writer's.
 		via := named
@@ -138,14 +158,14 @@ func (o *WorkspaceOps) access(ctx context.Context, g *webauth.Grant, id string, 
 
 		via.ProvedWriter = true
 
-		a, refused := o.proved(ctx, via, true, fresh)
+		a, refused := o.proved(ctx, via, true, fresh, act)
 		if refused != refuseNoWorkspace || act == workspace.ActionView || s.Named == "" {
 			return a, refused
 		}
 
 		// A NAMED PERSON GITHUB NO LONGER LETS WRITE is told so only while GitHub says
 		// they may still read: one who reads nothing either learns nothing of it.
-		if _, refused := o.proved(ctx, named, false, proveFresh); refused != nil {
+		if _, refused := o.proved(ctx, named, false, proveFresh, workspace.ActionView); refused != nil {
 			return Access{}, refused
 		}
 
@@ -166,9 +186,25 @@ func (o *WorkspaceOps) access(ctx context.Context, g *webauth.Grant, id string, 
 }
 
 // proved is a once GitHub says its person may read its workspace's repository, or write
-// it when write.
-func (o *WorkspaceOps) proved(ctx context.Context, a Access, write, fresh bool) (Access, *Refusal) {
-	err := o.ws.ProveGrantee(ctx, a.Workspace, a.Person, write, fresh)
+// it when write, and the grant that gave it still stands, read again after GitHub answered,
+// so a share revoked while GitHub was asked gives nothing. A question past its person's
+// budget answers as a workspace that does not exist: a person who is not its owner may not
+// learn from the budget which workspaces are shared.
+func (o *WorkspaceOps) proved(ctx context.Context, a Access, write, fresh bool, act workspace.Action,
+) (Access, *Refusal) {
+	a, refused := o.provedOr429(ctx, a, write, fresh, act)
+	if refused == refuseTooManyProofs {
+		return Access{}, refuseNoWorkspace
+	}
+
+	return a, refused
+}
+
+// provedOr429 is proved, a question past its budget answered as such: for the person's
+// own list, which names no workspace they could not otherwise learn of.
+func (o *WorkspaceOps) provedOr429(ctx context.Context, a Access, write, fresh bool, act workspace.Action,
+) (Access, *Refusal) {
+	err := o.ws.ProveGrantee(ctx, a.Workspace, a.Person, write, askFor(a.Person, fresh))
 
 	switch {
 	case errors.Is(err, ErrNotProved):
@@ -177,6 +213,15 @@ func (o *WorkspaceOps) proved(ctx context.Context, a Access, write, fresh bool) 
 		return Access{}, refuseTooManyProofs
 	case err != nil:
 		return Access{}, refuseGranteeUnproved
+	}
+
+	shares, err := o.ws.Shares(ctx, a.Workspace.ID)
+
+	switch {
+	case err != nil:
+		return Access{}, refuseUnreadable
+	case !workspace.SharedWith(shares, a.Person).Still(a.Via, a.Version, act):
+		return Access{}, refuseNoWorkspace
 	}
 
 	return a, nil
@@ -228,6 +273,15 @@ func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended b
 
 	out := WorkspaceList{Workspaces: make([]WorkspaceResponse, 0, len(list))}
 
+	// ONE QUESTION A REPOSITORY: rows of one repository share GitHub's answer within this
+	// list, so a list of many asks no more than it has repositories.
+	type repository struct {
+		id, organisation int64
+		name             string
+	}
+
+	refusedIn := map[repository]bool{}
+
 	for i := range list {
 		ws := &list[i]
 
@@ -242,11 +296,18 @@ func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended b
 			continue
 		}
 
-		a, refused := o.proved(ctx, Access{Workspace: *ws, Person: person.ID, Basis: string(shared.Named),
-			Via: workspace.GranteePerson, Version: shared.NamedAt}, false, proveCached)
+		repo := repository{id: ws.RepositoryID, organisation: ws.OrganisationID, name: strings.ToLower(ws.Repository)}
+		if refusedIn[repo] {
+			continue
+		}
+
+		a, refused := o.provedOr429(ctx, Access{Workspace: *ws, Person: person.ID, Basis: string(shared.Named),
+			Via: workspace.GranteePerson, Version: shared.NamedAt}, false, proveCached, workspace.ActionView)
 
 		switch {
 		case refused == refuseNoWorkspace:
+			refusedIn[repo] = true
+
 			continue
 		case refused != nil:
 			return WorkspaceList{}, refused
@@ -315,7 +376,7 @@ func (o *WorkspaceOps) Share(ctx context.Context, g *webauth.Grant, id string, r
 	// A SHARE IS NEW ACCESS TO WHAT THE OWNER HOLDS, so the owner is proved first, now: one
 	// GitHub no longer lets write the repository shares it with nobody, and learns nothing
 	// of whom GitHub lets.
-	switch err := o.ws.ProveGrantee(ctx, ws, owner.ID, true, proveFresh); {
+	switch err := o.ws.ProveGrantee(ctx, ws, owner.ID, true, Ask{Fresh: true, Payer: owner.ID}); {
 	case errors.Is(err, ErrNotProved):
 		return apiwire.ShareResponse{}, &Refusal{http.StatusForbidden, CodeForbidden,
 			"GitHub no longer says you may write to " + ws.Repository + ", so you share it with nobody"}
@@ -335,6 +396,8 @@ func (o *WorkspaceOps) Share(ctx context.Context, g *webauth.Grant, id string, r
 		switch {
 		case isWorded:
 			return apiwire.ShareResponse{}, worded
+		case errors.Is(err, ErrTooManyProofs):
+			return apiwire.ShareResponse{}, refuseTooManyProofs
 		case errors.Is(err, ErrNotProved):
 			return apiwire.ShareResponse{}, &Refusal{http.StatusNotFound, CodeNotFound,
 				"GitHub knows no person " + login}
@@ -347,7 +410,9 @@ func (o *WorkspaceOps) Share(ctx context.Context, g *webauth.Grant, id string, r
 		}
 
 		// PROVED NOW, never from a recent proof: a share is new access.
-		err = o.ws.ProveGrantee(ctx, ws, person, role == workspace.RoleCollaborator, proveFresh)
+		// PAID BY THE OWNER WHO ASKED, never the person named: one owner naming another
+		// over and over spends their own budget, not the other's.
+		err = o.ws.ProveGrantee(ctx, ws, person, role == workspace.RoleCollaborator, Ask{Fresh: true, Payer: owner.ID})
 
 		verb := "read"
 		if role == workspace.RoleCollaborator {
@@ -470,10 +535,7 @@ func (a *API) unshareWorkspace(w http.ResponseWriter, r *http.Request, g *webaut
 
 	var id int64
 	if err == nil && len(q["github_id"]) == 1 {
-		id, err = strconv.ParseInt(q.Get("github_id"), 10, 64)
-		if err == nil && (id <= 0 || strconv.FormatInt(id, 10) != q.Get("github_id")) {
-			err = errors.New("not a GitHub id")
-		}
+		id, err = workspace.ParseGitHubID(q.Get("github_id"))
 	}
 
 	if err != nil || len(q["login"]) > 1 || len(q["github_id"]) > 1 || len(q["writers"]) > 1 ||

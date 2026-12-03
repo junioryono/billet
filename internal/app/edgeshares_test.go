@@ -29,7 +29,7 @@ func hubotGrant(t *testing.T) *webauth.Grant {
 
 func hubotShare(role workspace.Role) []workspace.Share {
 	return []workspace.Share{{WorkspaceID: previewWS, Kind: workspace.GranteePerson, GranteeID: 2002,
-		GranteeLogin: "hubot", Role: role, GrantedAt: "g1"}}
+		GranteeLogin: "hubot", Role: role, GrantID: "g1"}}
 }
 
 // A COLLABORATOR ATTACHES, PROVED A WRITER BY GITHUB NOW AND THE OWNER PROVED TOO; THEIR
@@ -115,9 +115,9 @@ func TestAShareBindingEndsWhenItsShareNoLongerGivesIt(t *testing.T) {
 	collaborator := hubotShare(workspace.RoleCollaborator)
 	viewer := hubotShare(workspace.RoleViewer)
 	writers := append(hubotShare(workspace.RoleViewer), workspace.Share{WorkspaceID: previewWS,
-		Kind: workspace.GranteeWriters, Role: workspace.RoleCollaborator, GrantedAt: "w1"})
+		Kind: workspace.GranteeWriters, Role: workspace.RoleCollaborator, GrantID: "w1"})
 	regranted := hubotShare(workspace.RoleCollaborator)
-	regranted[0].GrantedAt = "g2"
+	regranted[0].GrantID = "g2"
 
 	named := func(t edge.PreviewTarget) edge.PreviewTarget {
 		t.ShareVia, t.ShareVersion = string(workspace.GranteePerson), "g1"
@@ -142,7 +142,7 @@ func TestAShareBindingEndsWhenItsShareNoLongerGivesIt(t *testing.T) {
 			edge.PreviewTarget{Person: 2002, Basis: "collaborator", ShareVia: string(workspace.GranteeWriters),
 				ShareVersion: "w1", ProvedWriter: true, Attach: true}, true},
 		"a preview, another person's share revoked": {append(viewer, workspace.Share{WorkspaceID: previewWS,
-			Kind: workspace.GranteePerson, GranteeID: 3003, Role: workspace.RoleViewer, GrantedAt: "g3"}), viewer,
+			Kind: workspace.GranteePerson, GranteeID: 3003, Role: workspace.RoleViewer, GrantID: "g3"}), viewer,
 			named(edge.PreviewTarget{Person: 2002, Basis: "viewer"}), false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -220,9 +220,11 @@ func TestSharesAreReadOnlyForAShareBinding(t *testing.T) {
 		time.Sleep(previewBindEvery + time.Second)
 		synctest.Wait()
 
-		if shared.Err() == nil || owner.Err() == nil {
-			t.Errorf("shares that could not be read left bindings standing: shared %v, owner %v", shared.Err(),
-				owner.Err())
+		// THE SHARE'S AS ITS AUTHORISATION THAT COULD NOT BE TOLD, the owner's as its compute.
+		if !errors.Is(context.Cause(shared), edge.ErrAccessRevoked) || !errors.Is(context.Cause(owner),
+			context.Canceled) || errors.Is(context.Cause(owner), edge.ErrAccessRevoked) {
+			t.Errorf("shares that could not be read ended the share's binding with %v and the owner's with %v",
+				context.Cause(shared), context.Cause(owner))
 		}
 	})
 }
@@ -243,60 +245,73 @@ func TestAGranteesProofIsKeptOnlyAsAYesAndBriefly(t *testing.T) {
 		RepositoryID: 7777}
 	ctx := t.Context()
 
-	if err := e.ProveGrantee(ctx, ws, 2002, false, false); err != nil || access.asked != 1 {
+	if err := e.ProveGrantee(ctx, ws, 2002, false, api.Ask{Payer: 2002}); err != nil || access.asked != 1 {
 		t.Fatalf("the first proof: %v after %d asks", err, access.asked)
 	}
 
-	if err := e.ProveGrantee(ctx, ws, 2002, false, false); err != nil || access.asked != 1 {
+	if err := e.ProveGrantee(ctx, ws, 2002, false, api.Ask{Payer: 2002}); err != nil || access.asked != 1 {
 		t.Errorf("a proof a minute old was asked again: %v after %d asks", err, access.asked)
 	}
 
-	if err := e.ProveGrantee(ctx, ws, 2002, false, true); err != nil || access.asked != 2 {
+	if err := e.ProveGrantee(ctx, ws, 2002, false, api.Ask{Fresh: true}); err != nil || access.asked != 2 {
 		t.Errorf("a fresh proof was not asked: %v after %d asks", err, access.asked)
 	}
 
 	// A WRITE IS ANOTHER PROOF than a read.
-	if err := e.ProveGrantee(ctx, ws, 2002, true, false); err != nil || access.asked != 3 {
+	if err := e.ProveGrantee(ctx, ws, 2002, true, api.Ask{Payer: 2002}); err != nil || access.asked != 3 {
 		t.Errorf("a writer's proof answered from a reader's: %v after %d asks", err, access.asked)
 	}
 
 	access.now = access.now.Add(grantProofLife)
-	if err := e.ProveGrantee(ctx, ws, 2002, false, false); err != nil || access.asked != 4 {
+	if err := e.ProveGrantee(ctx, ws, 2002, false, api.Ask{Payer: 2002}); err != nil || access.asked != 4 {
 		t.Errorf("a proof five minutes old answered: %v after %d asks", err, access.asked)
 	}
 
 	access.err = github.ErrNoReadAccess
-	if err := e.ProveGrantee(ctx, ws, 3003, false, false); !errors.Is(err, api.ErrNotProved) {
+	if err := e.ProveGrantee(ctx, ws, 3003, false, api.Ask{Payer: 3003}); !errors.Is(err, api.ErrNotProved) {
 		t.Errorf("GitHub's no answered %v, want ErrNotProved", err)
 	}
 
-	if err := e.ProveGrantee(ctx, ws, 3003, false, false); !errors.Is(err, api.ErrNotProved) || access.asked != 6 {
+	if err := e.ProveGrantee(ctx, ws, 3003, false, api.Ask{Payer: 3003}); !errors.Is(err, api.ErrNotProved) || access.asked != 6 {
 		t.Errorf("a no was kept: %v after %d asks", err, access.asked)
 	}
 
 	access.err = &github.APIError{Status: http.StatusBadGateway}
-	if err := e.ProveGrantee(ctx, ws, 4004, false, false); err == nil || errors.Is(err, api.ErrNotProved) {
+	if err := e.ProveGrantee(ctx, ws, 4004, false, api.Ask{Payer: 4004}); err == nil || errors.Is(err, api.ErrNotProved) {
 		t.Errorf("GitHub's silence answered %v, want could-not-tell", err)
 	}
 
 	access.err = nil
-	if err := e.ProveGrantee(ctx, ws, 4004, false, false); err != nil || access.asked != 8 {
+	if err := e.ProveGrantee(ctx, ws, 4004, false, api.Ask{Payer: 4004}); err != nil || access.asked != 8 {
 		t.Errorf("a could-not-tell was kept: %v after %d asks", err, access.asked)
 	}
 
 	// A FRESH NO TAKES AWAY THE YES KEPT BEFORE IT: 4004's yes is a second old.
 	access.err = github.ErrNoReadAccess
-	if err := e.ProveGrantee(ctx, ws, 4004, false, true); !errors.Is(err, api.ErrNotProved) {
+	if err := e.ProveGrantee(ctx, ws, 4004, false, api.Ask{Fresh: true}); !errors.Is(err, api.ErrNotProved) {
 		t.Fatalf("a fresh no answered %v", err)
 	}
 
 	access.err = nil
-	if err := e.ProveGrantee(ctx, ws, 4004, false, false); err != nil || access.asked != 10 {
+	access.now = access.now.Add(time.Second)
+
+	if err := e.ProveGrantee(ctx, ws, 4004, false, api.Ask{Payer: 4004}); err != nil || access.asked != 10 {
 		t.Errorf("a yes kept from before a fresh no answered without asking: %v after %d asks", err, access.asked)
 	}
 
 	// A REPOSITORY WHOSE ID IS ANOTHER ORGANISATION'S NOW, or whose name is another's, is
-	// another proof: 4004's yes was for organisation 9919 and acme/api.
+	// another proof. 5005's yes for organisation 9919 and acme/api answers again first, so
+	// what follows can only be the key's doing.
+	access.now = access.now.Add(time.Second)
+	if err := e.ProveGrantee(ctx, ws, 5005, false, api.Ask{Payer: 5005}); err != nil {
+		t.Fatal(err)
+	}
+
+	asked := access.asked
+	if err := e.ProveGrantee(ctx, ws, 5005, false, api.Ask{Payer: 5005}); err != nil || access.asked != asked {
+		t.Fatalf("5005's own yes did not answer again: %v after %d asks", err, access.asked-asked)
+	}
+
 	for name, moved := range map[string]workspace.Workspace{
 		"another organisation": {ID: previewWS, Repository: "acme/api", OwnerID: 1001, OrganisationID: 9920,
 			RepositoryID: 7777},
@@ -304,10 +319,59 @@ func TestAGranteesProofIsKeptOnlyAsAYesAndBriefly(t *testing.T) {
 			RepositoryID: 7777},
 	} {
 		asked := access.asked
-		if err := e.ProveGrantee(ctx, moved, 4004, false, false); err != nil || access.asked != asked+1 {
-			t.Errorf("%s: a proof of another repository answered from 4004's: %v after %d asks", name, err,
+		if err := e.ProveGrantee(ctx, moved, 5005, false, api.Ask{Payer: 5005}); err != nil ||
+			access.asked != asked+1 {
+			t.Errorf("%s: a proof of another repository answered from 5005's: %v after %d asks", name, err,
 				access.asked-asked)
 		}
+	}
+
+	// A NO TO READING TAKES AWAY A YES TO WRITING: 6006 proved a writer, then refused a
+	// read, sees nothing through a write proof either.
+	access.now = access.now.Add(time.Second)
+	if err := e.ProveGrantee(ctx, ws, 6006, true, api.Ask{Payer: 6006}); err != nil {
+		t.Fatal(err)
+	}
+
+	access.now = access.now.Add(time.Second)
+	access.err = github.ErrNoReadAccess
+	if err := e.ProveGrantee(ctx, ws, 6006, false, api.Ask{Fresh: true}); !errors.Is(err, api.ErrNotProved) {
+		t.Fatalf("a fresh no to reading answered %v", err)
+	}
+
+	asked = access.asked
+	if err := e.ProveGrantee(ctx, ws, 6006, true, api.Ask{Payer: 6006}); !errors.Is(err, api.ErrNotProved) ||
+		access.asked != asked+1 {
+		t.Errorf("a write proof from before a no to reading answered %v after %d asks", err, access.asked-asked)
+	}
+}
+
+// A YES ASKED BEFORE A NO, ANSWERING AFTER IT, IS NEITHER KEPT NOR ITS CALLER'S: GitHub's
+// newest word stands, however its answers arrive.
+func TestALateYesNeverOutlivesANewerNo(t *testing.T) {
+	t.Parallel()
+
+	var p grantProofs
+
+	k := grantProofKey{person: 2002, repository: 7777, organisation: 9919, name: "acme/api"}
+	t0 := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	// THE NO, asked at t0+2s, is heard first; the yes, asked at t0+1s, after it.
+	if p.keep(k, t0.Add(2*time.Second), false) {
+		t.Fatal("a no answered as standing")
+	}
+
+	if p.keep(k, t0.Add(time.Second), true) {
+		t.Error("a yes asked before a no it answered after was answered as standing")
+	}
+
+	if p.fresh(k, t0.Add(3*time.Second)) {
+		t.Error("a yes asked before a no was kept")
+	}
+
+	// A YES ASKED AFTER IT stands.
+	if !p.keep(k, t0.Add(4*time.Second), true) || !p.fresh(k, t0.Add(5*time.Second)) {
+		t.Error("a yes asked after the no was not kept")
 	}
 }
 
@@ -327,30 +391,39 @@ func TestAGranteesProofsAreBudgeted(t *testing.T) {
 		RepositoryID: 7777}
 	ctx := t.Context()
 
-	for range grantProofsPerPerson {
-		if err := e.ProveGrantee(ctx, ws, 2002, false, false); !errors.Is(err, api.ErrNotProved) {
-			t.Fatalf("a proof within the budget answered %v", err)
+	for i := range grantProofsPerPerson {
+		if err := e.ProveGrantee(ctx, ws, 2002, false, api.Ask{Payer: 2002}); !errors.Is(err, api.ErrNotProved) {
+			t.Fatalf("proof %d within the budget answered %v", i, err)
 		}
 	}
 
 	asked := access.asked
-	if err := e.ProveGrantee(ctx, ws, 2002, false, false); !errors.Is(err, api.ErrTooManyProofs) ||
+	if err := e.ProveGrantee(ctx, ws, 2002, false, api.Ask{Payer: 2002}); !errors.Is(err, api.ErrTooManyProofs) ||
 		access.asked != asked {
 		t.Errorf("a proof past a person's budget answered %v after %d asks", err, access.asked-asked)
 	}
 
-	// EVERYONE TOGETHER: past the deployment's budget, a person who asked nothing yet is
-	// refused too.
-	for person := int64(3000); access.asked < grantProofsAll; person++ {
-		_ = e.ProveGrantee(ctx, ws, person, false, false) //nolint:errcheck // spending the budget is the point
+	// A FRESH ASK THAT NAMES NO PAYER is counted against nobody's: a terminal's, which the
+	// edge's places bound.
+	if err := e.ProveGrantee(ctx, ws, 2002, false, api.Ask{Fresh: true}); !errors.Is(err, api.ErrNotProved) {
+		t.Errorf("an unbudgeted fresh ask past a person's budget answered %v", err)
 	}
 
-	if err := e.ProveGrantee(ctx, ws, 9999, false, false); !errors.Is(err, api.ErrTooManyProofs) {
+	// EVERYONE TOGETHER: past the deployment's budget, a person who asked nothing yet is
+	// refused too.
+	for i := range grantProofsAll - grantProofsPerPerson {
+		person := int64(3000 + i)
+		if err := e.ProveGrantee(ctx, ws, person, false, api.Ask{Payer: person}); !errors.Is(err, api.ErrNotProved) {
+			t.Fatalf("proof %d within everyone's budget answered %v", i, err)
+		}
+	}
+
+	if err := e.ProveGrantee(ctx, ws, 9999, false, api.Ask{Payer: 9999}); !errors.Is(err, api.ErrTooManyProofs) {
 		t.Errorf("a proof past everyone's budget answered %v", err)
 	}
 
 	access.now = access.now.Add(time.Hour)
-	if err := e.ProveGrantee(ctx, ws, 2002, false, false); !errors.Is(err, api.ErrNotProved) {
+	if err := e.ProveGrantee(ctx, ws, 2002, false, api.Ask{Payer: 2002}); !errors.Is(err, api.ErrNotProved) {
 		t.Errorf("a proof in the next hour answered %v, want GitHub asked", err)
 	}
 }

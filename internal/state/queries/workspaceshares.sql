@@ -4,7 +4,7 @@
 
 -- name: ListWorkspaceShares :many
 -- One workspace's shares, the writers share first, then by when they were granted.
-SELECT workspace_id, grantee_kind, grantee_id, grantee_login, role, granted_by_id, granted_by, granted_at,
+SELECT workspace_id, grant_id, grantee_kind, grantee_id, grantee_login, role, granted_by_id, granted_by, granted_at,
        updated_at
   FROM workspace_shares
  WHERE workspace_id = @workspace_id
@@ -13,7 +13,7 @@ SELECT workspace_id, grantee_kind, grantee_id, grantee_login, role, granted_by_i
 -- name: ListSharesOfOpenWorkspaces :many
 -- Every open workspace's shares, unbounded as the open workspaces are: what the edge's
 -- bindings are held to.
-SELECT s.workspace_id, s.grantee_kind, s.grantee_id, s.grantee_login, s.role, s.granted_by_id, s.granted_by,
+SELECT s.workspace_id, s.grant_id, s.grantee_kind, s.grantee_id, s.grantee_login, s.role, s.granted_by_id, s.granted_by,
        s.granted_at, s.updated_at
   FROM workspace_shares s
   JOIN workspaces w ON w.id = s.workspace_id
@@ -40,7 +40,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
 
 -- name: ReadWorkspaceShare :one
 -- One share of a workspace by whom it names. sql.ErrNoRows is none.
-SELECT workspace_id, grantee_kind, grantee_id, grantee_login, role, granted_by_id, granted_by, granted_at,
+SELECT workspace_id, grant_id, grantee_kind, grantee_id, grantee_login, role, granted_by_id, granted_by, granted_at,
        updated_at
   FROM workspace_shares
  WHERE workspace_id = @workspace_id AND grantee_kind = @grantee_kind AND grantee_id = @grantee_id;
@@ -51,9 +51,9 @@ SELECT CAST(COUNT(*) AS BIGINT) FROM workspace_shares WHERE workspace_id = @work
 
 -- name: InsertWorkspaceShare :exec
 -- A share made.
-INSERT INTO workspace_shares (workspace_id, grantee_kind, grantee_id, grantee_login, role, granted_by_id,
-                              granted_by, granted_at, updated_at)
-VALUES (@workspace_id, @grantee_kind, @grantee_id, @grantee_login, @role, @granted_by_id, @granted_by,
+INSERT INTO workspace_shares (workspace_id, grant_id, grantee_kind, grantee_id, grantee_login, role,
+                              granted_by_id, granted_by, granted_at, updated_at)
+VALUES (@workspace_id, @grant_id, @grantee_kind, @grantee_id, @grantee_login, @role, @granted_by_id, @granted_by,
         @granted_at, @granted_at);
 
 -- name: SetWorkspaceShareRole :execrows

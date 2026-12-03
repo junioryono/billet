@@ -323,7 +323,15 @@ func TestASharedWorkspaceIsSeenAndAttachedByRoleUntilRevoked(t *testing.T) {
 	frames := make(chan string, 8)
 	terminalEnded := make(chan int, 1)
 
+	readerDone := make(chan struct{})
+	t.Cleanup(func() {
+		_ = terminal.Close()
+		<-readerDone
+	})
+
 	go func() {
+		defer close(readerDone)
+
 		for {
 			f, err := relay.ReadFrame(terminal)
 			if err != nil {
@@ -332,7 +340,11 @@ func TestASharedWorkspaceIsSeenAndAttachedByRoleUntilRevoked(t *testing.T) {
 				return
 			}
 
-			frames <- string(f.Payload)
+			select {
+			case frames <- string(f.Payload):
+			case <-t.Context().Done():
+				return
+			}
 		}
 	}()
 
@@ -379,8 +391,15 @@ func TestASharedWorkspaceIsSeenAndAttachedByRoleUntilRevoked(t *testing.T) {
 		_, _ = io.Copy(io.Discard, stream.lines) //nolint:errcheck // its end is what is waited on
 	}()
 
-	// THE OWNER REVOKES THE VIEWER: their open preview ends within seconds, and the
-	// collaborator's terminal, which another share opened, goes on.
+	// THE OWNER REVOKES THE VIEWER: their open preview, still open as the revocation is
+	// asked, ends within seconds, and the collaborator's terminal, which another share
+	// opened, goes on.
+	select {
+	case <-streamEnded:
+		t.Fatal("the viewer's preview stream ended before its share was revoked")
+	default:
+	}
+
 	if got := b.api(octocat, http.MethodDelete, shares+"?login=hubot", ""); got.StatusCode != http.StatusOK {
 		t.Fatalf("revoking hubot: %d %s", got.StatusCode, got.Body)
 	}
@@ -391,9 +410,8 @@ func TestASharedWorkspaceIsSeenAndAttachedByRoleUntilRevoked(t *testing.T) {
 		t.Fatal("the viewer's preview stream outlived the revocation of their share")
 	}
 
-	// THE LOOP HAS PASSED SINCE: a pass ends a binding within two seconds.
-	time.Sleep(3 * time.Second)
-
+	// THE PASS THAT ENDED THE VIEWER'S STREAM JUDGED THE COLLABORATOR'S TERMINAL TOO, which
+	// still answers.
 	if err := relay.WriteFrame(terminal, relay.KindData, []byte("still here")); err != nil {
 		t.Fatalf("write to the collaborator's terminal: %v", err)
 	}

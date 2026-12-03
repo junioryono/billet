@@ -71,7 +71,7 @@ func unshare(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws unshare", env.Stdout)
 	c := addCommon(fs)
 	with := fs.String("with", "", "the GitHub login the share names")
-	githubID := fs.Int64("github-id", 0, "GitHub's id for the person the share names, as `billet ws show` lists it")
+	githubIDFlag := fs.String("github-id", "", "GitHub's id for the person the share names, as `billet ws show` lists it")
 	writers := fs.Bool("writers", false, "revoke the share with everyone who may write its repository")
 
 	usage := "billet ws unshare <workspace> (--with <login> | --github-id <id> | --writers)"
@@ -82,14 +82,25 @@ func unshare(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	named := 0
-	for _, given := range []bool{*with != "", *githubID != 0, *writers} {
+	for _, given := range []bool{*with != "", *githubIDFlag != "", *writers} {
 		if given {
 			named++
 		}
 	}
 
-	if named != 1 || *githubID < 0 {
+	if named != 1 {
 		return errors.New("usage: " + usage)
+	}
+
+	// ONE CANONICAL SPELLING, as the API reads it: 010 is never id 8.
+	var githubID int64
+	if *githubIDFlag != "" {
+		id, err := workspace.ParseGitHubID(*githubIDFlag)
+		if err != nil {
+			return fmt.Errorf("usage: %s: %w", usage, err)
+		}
+
+		githubID = id
 	}
 
 	cl, err := signedIn(ctx, env, *c.server)
@@ -102,8 +113,8 @@ func unshare(ctx context.Context, env cli.Env, args []string) error {
 	switch {
 	case *writers:
 		q.Set("writers", "true")
-	case *githubID > 0:
-		q.Set("github_id", fmt.Sprint(*githubID))
+	case githubID > 0:
+		q.Set("github_id", fmt.Sprint(githubID))
 	default:
 		q.Set("login", *with)
 	}
@@ -113,7 +124,7 @@ func unshare(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	if out.Workspace != id || !out.Revoked || !answersFor(out.Share, *with, *githubID, *writers) {
+	if out.Workspace != id || !out.Revoked || !answersFor(out.Share, *with, githubID, *writers) {
 		return fmt.Errorf("the control plane's answer to the revocation names another; whether it was recorded " +
 			"is not known")
 	}

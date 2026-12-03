@@ -32,6 +32,8 @@ type sharing struct {
 	// budget.
 	unshared    []string
 	budgetSpent bool
+	// paid is every proof asked with whom it was counted against.
+	paid []string
 }
 
 func (f *fakeWorkspaces) share() *sharing {
@@ -78,8 +80,11 @@ func (f *fakeWorkspaces) ResolveGrantee(_ context.Context, _ workspace.Workspace
 	return 0, api.ErrNotProved
 }
 
-func (f *fakeWorkspaces) ProveGrantee(_ context.Context, _ workspace.Workspace, person int64, write, fresh bool,
+func (f *fakeWorkspaces) ProveGrantee(_ context.Context, _ workspace.Workspace, person int64, write bool,
+	ask api.Ask,
 ) error {
+	fresh := ask.Fresh
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -94,6 +99,7 @@ func (f *fakeWorkspaces) ProveGrantee(_ context.Context, _ workspace.Workspace, 
 		asked += " fresh"
 	}
 	s.proofs = append(s.proofs, asked)
+	s.paid = append(s.paid, asked+" payer "+strconv.FormatInt(ask.Payer, 10))
 
 	switch {
 	case s.budgetSpent:
@@ -446,8 +452,9 @@ func TestAGranteeLearnsNothingBeyondTheShare(t *testing.T) {
 	ws.rows[wsID(1)] = row
 	a := workspacesAPI(t, ws)
 
-	if _, got, body := getAs(t, a, hubot(t), wsID(1)); got.ForkedFrom != "" || strings.Contains(body, wsID(4)) {
-		t.Errorf("a grantee was shown the fork's source: %s", body)
+	if code, got, body := getAs(t, a, hubot(t), wsID(1)); code != http.StatusOK || got.ID != wsID(1) ||
+		got.ForkedFrom != "" || strings.Contains(body, wsID(4)) {
+		t.Errorf("a grantee's read of a shared fork: %d %s", code, body)
 	}
 
 	if _, got, _ := getAs(t, a, person(t, ""), wsID(1)); got.ForkedFrom != wsID(4) {
@@ -462,11 +469,44 @@ func TestAGranteeLearnsNothingBeyondTheShare(t *testing.T) {
 		t.Errorf("a collaborator GitHub lets read nothing asked for a terminal: %+v, want 404", refused)
 	}
 
+	// PAST THE BUDGET, a grantee is answered as about a workspace that does not exist, as
+	// a stranger is, so the budget tells nobody which workspaces are shared; their own list
+	// says the budget is spent; and an owner sharing is told so.
 	ws.sharing.readers[2002] = true
 	ws.sharing.budgetSpent = true
 
-	if code, _, _ := getAs(t, a, hubot(t), wsID(1)); code != http.StatusTooManyRequests {
-		t.Errorf("a proof past its budget answered %d, want 429", code)
+	if code, _, _ := getAs(t, a, hubot(t), wsID(1)); code != http.StatusNotFound {
+		t.Errorf("a grantee's read past the budget answered %d, want 404", code)
+	}
+
+	if code, _ := send(t, a, hubot(t), http.MethodGet, "/api/v1/workspaces", "/api/v1/workspaces?shared=true",
+		""); code != http.StatusTooManyRequests {
+		t.Errorf("a grantee's own list past the budget answered %d, want 429", code)
+	}
+
+	if code, _ := send(t, a, person(t, ""), http.MethodPut, "/api/v1/workspaces/{id}/shares",
+		"/api/v1/workspaces/"+wsID(1)+"/shares", `{"login":"monalisa","role":"viewer"}`); code !=
+		http.StatusTooManyRequests {
+		t.Errorf("a share past the budget answered %d, want 429", code)
+	}
+}
+
+// A SHARE IS PAID FOR BY THE OWNER WHO ASKS, never the person it names: one owner naming
+// another over and over spends their own budget.
+func TestAShareIsPaidForByItsOwner(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend("")
+	a := workspacesAPI(t, ws)
+
+	if code, body := send(t, a, person(t, ""), http.MethodPut, "/api/v1/workspaces/{id}/shares",
+		"/api/v1/workspaces/"+wsID(1)+"/shares", `{"login":"hubot","role":"viewer"}`); code != http.StatusOK {
+		t.Fatalf("a share: %d %s", code, body)
+	}
+
+	if want := []string{"write 1001 fresh payer 1001", "read 2002 fresh payer 1001"}; !slices.Equal(ws.sharing.paid,
+		want) {
+		t.Errorf("the share's questions were paid as %q, want %q", ws.sharing.paid, want)
 	}
 }
 

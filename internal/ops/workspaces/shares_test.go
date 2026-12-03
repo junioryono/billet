@@ -54,6 +54,7 @@ func TestAnOperatorsUnshareNamesOneGrantee(t *testing.T) {
 		{"unshare", id, "--config", "/nonexistent/billet.yaml"},
 		{"unshare", id, "--with", "hubot", "--writers", "--config", "/nonexistent/billet.yaml"},
 		{"unshare", id, "--with", "hubot", "--github-id", "2002", "--config", "/nonexistent/billet.yaml"},
+		{"unshare", id, "--github-id", "010", "--config", "/nonexistent/billet.yaml"},
 	} {
 		var out bytes.Buffer
 

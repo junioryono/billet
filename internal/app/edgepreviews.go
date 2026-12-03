@@ -336,7 +336,11 @@ func (p *edgePreviews) Run(ctx context.Context) {
 		}
 
 		running := make(map[string]*workspace.Workspace, len(open))
+		opened := make(map[string]bool, len(open))
+
 		for i := range open {
+			opened[open[i].ID] = true
+
 			if ws := &open[i]; ws.State == workspace.StateRunning {
 				running[ws.ID] = ws
 			}
@@ -347,11 +351,14 @@ func (p *edgePreviews) Run(ctx context.Context) {
 		for _, b := range held {
 			ws, ok := running[b.workspace]
 
+			// A GRANT SEEN GONE FROM A WORKSPACE STILL OPEN COMES FIRST, whatever else moved: a
+			// terminal is told its authorisation ended, not that its workspace moved and may be
+			// joined again. A workspace no longer open holds no shares to read, and is gone.
 			switch {
+			case b.shared() && opened[b.workspace] && !b.access.Holds(shares[b.workspace], b.action()):
+				b.cancel(edge.ErrAccessRevoked)
 			case !ok || ws.CurrentCompute != b.compute || !portsStill(b.ports, p.ports(*ws)):
 				b.cancel(nil)
-			case b.shared() && !b.access.Holds(shares[b.workspace], b.action()):
-				b.cancel(edge.ErrAccessRevoked)
 			}
 		}
 	}

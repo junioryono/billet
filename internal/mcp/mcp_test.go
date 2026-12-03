@@ -140,7 +140,7 @@ func (b *backend) ResolveGrantee(_ context.Context, _ workspace.Workspace, login
 	return 0, api.ErrNotProved
 }
 
-func (b *backend) ProveGrantee(context.Context, workspace.Workspace, int64, bool, bool) error {
+func (b *backend) ProveGrantee(context.Context, workspace.Workspace, int64, bool, api.Ask) error {
 	return nil
 }
 

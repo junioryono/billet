@@ -8,6 +8,7 @@
 -- +billet:statement
 CREATE TABLE workspace_shares (
     workspace_id text NOT NULL CHECK (length(workspace_id) > 0),
+    grant_id text NOT NULL CHECK (length(grant_id) > 0),
     grantee_kind text NOT NULL CHECK (grantee_kind IN ('person', 'writers')),
     grantee_id bigint NOT NULL CHECK (grantee_id >= 0),
     grantee_login text NOT NULL DEFAULT '',

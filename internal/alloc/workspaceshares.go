@@ -154,8 +154,13 @@ func (a *Allocator) ShareWorkspace(ctx context.Context, req ShareRequest) (works
 					ErrShareRefused, ws.ID, n)
 			}
 
+			grant, err := newLeaseID()
+			if err != nil {
+				return err
+			}
+
 			if err := w.InsertWorkspaceShare(ctx, ledgerdb.InsertWorkspaceShareParams{WorkspaceID: ws.ID,
-				GranteeKind: string(req.Kind), GranteeID: req.GranteeID, GranteeLogin: req.GranteeLogin,
+				GrantID: grant, GranteeKind: string(req.Kind), GranteeID: req.GranteeID, GranteeLogin: req.GranteeLogin,
 				Role: string(req.Role), GrantedByID: req.OwnerID, GrantedBy: req.Owner, GrantedAt: now}); err != nil {
 				return fmt.Errorf("alloc: record workspace %s's share: %w", ws.ID, err)
 			}
@@ -431,7 +436,7 @@ func (a *Allocator) recordShareEventTx(ctx context.Context, q state.WriteOps, e 
 }
 
 func shareFrom(r ledgerdb.WorkspaceShare) workspace.Share {
-	return workspace.Share{WorkspaceID: r.WorkspaceID, Kind: workspace.GranteeKind(r.GranteeKind),
+	return workspace.Share{WorkspaceID: r.WorkspaceID, GrantID: r.GrantID, Kind: workspace.GranteeKind(r.GranteeKind),
 		GranteeID: r.GranteeID, GranteeLogin: r.GranteeLogin, Role: workspace.Role(r.Role), GrantedByID: r.GrantedByID,
 		GrantedBy: r.GrantedBy, GrantedAt: r.GrantedAt, UpdatedAt: r.UpdatedAt}
 }

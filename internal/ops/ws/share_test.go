@@ -107,6 +107,9 @@ func TestShareAndUnshareSayWhomTheyName(t *testing.T) {
 		{"unshare", id},
 		{"unshare", id, "--with", "hubot", "--writers"},
 		{"unshare", id, "--with", "hubot", "--github-id", "2002"},
+		{"unshare", id, "--github-id", "010"},
+		{"unshare", id, "--github-id", "0x7d2"},
+		{"unshare", id, "--github-id", "0", "--writers"},
 	} {
 		if err := Run(t.Context(), senv, args); err == nil || !strings.Contains(err.Error(), "usage") {
 			t.Errorf("%v: %v, want its usage", args, err)

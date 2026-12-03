@@ -73,7 +73,7 @@ func unshare(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet workspaces unshare", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 	with := fs.String("with", "", "the GitHub login the share names")
-	githubID := fs.Int64("github-id", 0, "GitHub's id for the person the share names, as show lists it")
+	githubIDFlag := fs.String("github-id", "", "GitHub's id for the person the share names, as show lists it")
 	writers := fs.Bool("writers", false, "revoke the share with everyone who may write its repository")
 	by := fs.String("by", "", "who is revoking it, recorded with the revocation")
 
@@ -85,14 +85,25 @@ func unshare(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	named := 0
-	for _, given := range []bool{*with != "", *githubID != 0, *writers} {
+	for _, given := range []bool{*with != "", *githubIDFlag != "", *writers} {
 		if given {
 			named++
 		}
 	}
 
-	if named != 1 || *githubID < 0 {
+	if named != 1 {
 		return errors.New("usage: " + usage)
+	}
+
+	// ONE CANONICAL SPELLING, as the API reads it: 010 is never id 8.
+	var githubID int64
+	if *githubIDFlag != "" {
+		id, err := workspace.ParseGitHubID(*githubIDFlag)
+		if err != nil {
+			return fmt.Errorf("usage: %s: %w", usage, err)
+		}
+
+		githubID = id
 	}
 
 	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
@@ -107,7 +118,7 @@ func unshare(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	s, err := a.UnshareWorkspace(ctx, alloc.UnshareRequest{WorkspaceID: id, Actor: operatorName(*by), Kind: kind,
-		GranteeLogin: *with, GranteeID: *githubID})
+		GranteeLogin: *with, GranteeID: githubID})
 	if err != nil {
 		return err
 	}
