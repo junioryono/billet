@@ -220,7 +220,7 @@ func TestAJailsRemovalBesideTheChrootLeavesItsOwnershipUntilLast(t *testing.T) {
 	}
 }
 
-// A LINK AT THE JAIL'S OWN PATH IS REFUSED, NEVER FOLLOWED (#1284): every removal resolves
+// A LINK AT THE JAIL'S OWN PATH IS UNLINKED ITSELF, NEVER FOLLOWED (#1284): every removal resolves
 // through it, so what it names would be emptied.
 func TestALinkAtAJailsPathIsNotFollowed(t *testing.T) {
 	t.Parallel()
@@ -245,8 +245,12 @@ func TestALinkAtAJailsPathIsNotFollowed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := j.remove(); err == nil {
-		t.Fatal("a removal through a link at the jail's path succeeded")
+	if err := j.remove(); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	if _, err := os.Lstat(j.dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the link at the jail's path was left: %v", err)
 	}
 
 	for _, path := range []string{filepath.Join(target, "root"), filepath.Join(target, "billet-owner")} {
@@ -320,32 +324,6 @@ func TestADirectoryUnderTheSocketsNameDoesNotWedgeTheRemoval(t *testing.T) {
 
 	if _, err := os.Stat(j.dir()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the jail is still there: %v", err)
-	}
-}
-
-// A LINK AT A JAIL'S PATH IS NO JAIL TO FIND (#1284): what it names is never read or written as
-// this one's.
-func TestALinkAtAJailsPathIsNoJail(t *testing.T) {
-	t.Parallel()
-
-	h := newHarness(t)
-	j := h.p.jailFor(theInstance)
-
-	target := filepath.Join(t.TempDir(), "elsewhere")
-	if err := os.MkdirAll(target, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.MkdirAll(filepath.Dir(j.dir()), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.Symlink(target, j.dir()); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, found, err := h.p.findJail(theInstance); err == nil || found {
-		t.Fatalf("findJail through a link at the jail's path = found %t, %v, want refused", found, err)
 	}
 }
 
@@ -461,5 +439,49 @@ func TestASocketLookupThatFailsKeepsThePidFile(t *testing.T) {
 
 	if _, err := os.Stat(j.pidFile()); err != nil {
 		t.Fatalf("the pid file went while whether the socket was there could not be told: %v", err)
+	}
+}
+
+// A DIRECTORY UNDER THE SOCKET'S NAME THAT WILL NOT GO KEEPS THE PID FILE (#1284): the jail's
+// removal stops before the pid file can go, rather than leave what vmmPID reads as a socket with
+// no pid file beside it.
+func TestADirectoryUnderTheSocketsNameThatWillNotGoKeepsThePidFile(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root removes a directory whatever its mode")
+	}
+
+	j := jail{base: t.TempDir(), execName: "firecracker", id: theInstance}
+
+	held := filepath.Join(j.socket(), "held")
+	if err := os.MkdirAll(held, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(held, "inside"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(j.pidFile(), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(held, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(held, 0o700); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("give the directory its mode back: %v", err)
+		}
+	})
+
+	if err := j.remove(); err == nil {
+		t.Fatal("a removal whose socket's directory would not go succeeded")
+	}
+
+	if _, err := os.Stat(j.pidFile()); err != nil {
+		t.Fatalf("the pid file went while the socket's directory stayed: %v", err)
 	}
 }

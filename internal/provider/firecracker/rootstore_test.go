@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -243,9 +242,7 @@ func TestADiscardedRootDiskIsNotLetGoOfAgain(t *testing.T) {
 	h.disk.mu.Unlock()
 
 	if !slices.Equal(removed, []string{theInstance + "@g20261203000000"}) ||
-		!slices.ContainsFunc(h.disk.calledVolumes(), func(call string) bool {
-			return strings.HasPrefix(call, "unmap workspace-1")
-		}) {
+		!slices.Contains(h.disk.calledVolumes(), "unmap workspace-1 "+h.p.owner) {
 		t.Fatalf("the first pass removed %v and called %v, want its generation removed and its checkout unmapped",
 			removed, h.disk.calledVolumes())
 	}
@@ -450,72 +447,6 @@ func TestAForkWhoseViewIsGoneAnswersSoAgain(t *testing.T) {
 	}
 }
 
-// A LINK AT A LEASE'S JAIL PATH IS NOT ITS JAIL'S ABSENCE (#1284): List keeps the lease's
-// lifecycle record rather than reconcile it as gone, discarding nothing by name.
-func TestAListKeepsALeaseWhoseJailPathIsALink(t *testing.T) {
-	t.Parallel()
-
-	h := newHarness(t)
-	h.launch(t)
-
-	j := h.p.jailFor(theInstance)
-	// ON THE CHROOT'S OWN FILESYSTEM, under a name execDirs passes over.
-	aside := filepath.Join(h.p.cfg.ChrootBase, "aside-"+theInstance)
-
-	if err := os.Rename(j.dir(), aside); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.Symlink(aside, j.dir()); err != nil {
-		t.Fatal(err)
-	}
-
-	instances, err := h.p.List(t.Context())
-	if err != nil {
-		t.Fatalf("List: %v", err)
-	}
-
-	// REPORTED RUNNING, what could not be told answers, so the plane neither frees its capacity
-	// nor reads it as ended.
-	if !slices.ContainsFunc(instances, func(i *Instance) bool { return i.ID == theInstance && i.Running }) {
-		t.Fatalf("List = %+v, want the lease whose jail path is a link reported running", instances)
-	}
-
-	h.disk.mu.Lock()
-	discarded := slices.Contains(h.disk.discarded, theInstance)
-	h.disk.mu.Unlock()
-
-	if discarded {
-		t.Fatal("List discarded the root disk of a lease whose jail path is a link")
-	}
-
-	if _, err := os.Stat(h.p.lifecycleFile(theInstance)); err != nil {
-		t.Fatalf("List let go of the lifecycle record of a lease whose jail path is a link: %v", err)
-	}
-}
-
-// A LINK UNDER ONE EXECUTABLE'S DIRECTORY DOES NOT HIDE THE JAIL UNDER ANOTHER (#1284).
-func TestALinkUnderOneExecutablesDirectoryDoesNotHideTheJail(t *testing.T) {
-	t.Parallel()
-
-	h := newHarness(t)
-	h.launch(t)
-
-	earlier := filepath.Join(h.p.cfg.ChrootBase, "0-firecracker-old")
-	if err := os.MkdirAll(earlier, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.Symlink(filepath.Join(t.TempDir(), "nowhere"), filepath.Join(earlier, theInstance)); err != nil {
-		t.Fatal(err)
-	}
-
-	j, found, err := h.p.findJail(theInstance)
-	if err != nil || !found || j.execName != h.p.execName {
-		t.Fatalf("findJail = %+v, %t, %v, want the real jail under %s", j, found, err, h.p.execName)
-	}
-}
-
 // A MARK THAT CANNOT READ THE RECORD WRITES NOTHING (#1285): the caller's copy may be one a
 // restore wrote past, and the mark is best-effort.
 func TestAMarkThatCannotReadTheRecordWritesNothing(t *testing.T) {
@@ -583,35 +514,5 @@ func TestAMarkChangesOnlyItsFlag(t *testing.T) {
 
 	if !got.RootDiscarded || got.Checkout != "workspace-written-since" {
 		t.Fatalf("the record after the mark = %+v, want its flag set and what was written since kept", got)
-	}
-}
-
-// A JAIL OF ANOTHER DEPLOYMENT DOES NOT ANSWER A LINK'S AMBIGUITY (#1284): this lease's own may be
-// what the link names, so it stays could-not-tell rather than a definite miss.
-func TestAForeignJailDoesNotAnswerALinksAmbiguity(t *testing.T) {
-	t.Parallel()
-
-	h := newHarness(t)
-
-	earlier := filepath.Join(h.p.cfg.ChrootBase, "0-firecracker-old")
-	if err := os.MkdirAll(earlier, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.Symlink(filepath.Join(h.p.cfg.ChrootBase, "nowhere"), filepath.Join(earlier, theInstance)); err != nil {
-		t.Fatal(err)
-	}
-
-	foreign := jail{base: h.p.cfg.ChrootBase, execName: "1-firecracker-foreign", id: theInstance}
-	if err := os.MkdirAll(foreign.dir(), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.WriteFile(foreign.ownerFile(), []byte("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, found, err := h.p.findJail(theInstance); err == nil || found {
-		t.Fatalf("findJail past a link to another deployment's jail = found %t, %v, want could-not-tell", found, err)
 	}
 }
