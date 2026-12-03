@@ -21,6 +21,7 @@ import (
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
 )
@@ -417,6 +418,9 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	vcpu := fs.Int("vcpu", 0, "the golden's vCPUs, and every workspace's restored from it (required)")
 	memory := fs.String("memory", "", "the golden's memory, such as 8GiB (required)")
 	by := fs.String("by", "", "who is asking, recorded with the build")
+	ref := fs.String("ref", "", "the branch or tag whose .billet/golden.yaml the golden is built from, read at the "+
+		"commit it names now and recorded; empty is the default branch, where a repository without one builds a "+
+		"golden of its image alone")
 
 	var egress egressFlag
 
@@ -450,6 +454,11 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 			"something in it")
 	}
 
+	if *browser && *ref != "" {
+		return errors.New("--ref names where a repository declares its golden, and a browser golden is no " +
+			"repository's")
+	}
+
 	if *browser && (egress.set || ports.set) {
 		return errors.New("--egress and --preview-port name a workspace's network, and a browser golden's " +
 			"sessions take none")
@@ -477,7 +486,7 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	admitted, err := workspacectl.AdmitGoldenBuild(ctx, block, app.NewWorkspaceAccess(cfg), alloc.GoldenBuildRequest{
 		Scope: *scope, Image: *image, VCPU: *vcpu, Memory: mem, RequestedBy: operatorName(*by),
 		Network: buildNetwork(egress, ports, *empty),
-	})
+	}, *ref)
 	if err != nil {
 		return err
 	}
@@ -497,6 +506,11 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 
 	fmt.Fprintf(env.Stdout, "Recorded golden %s of %s on %s; the control plane builds and publishes it.\n",
 		g.ID, g.Scope, g.Node)
+
+	if g.Application != "" {
+		fmt.Fprintf(env.Stdout, "It is built from %s at commit %s (%s).\n", goldenspec.Path, g.ApplicationCommit,
+			g.ApplicationDigest)
+	}
 
 	return nil
 }

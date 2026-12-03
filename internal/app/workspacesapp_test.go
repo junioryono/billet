@@ -40,6 +40,11 @@ type grantedAccess struct{}
 
 func (grantedAccess) ResolveRepository(context.Context, string) (int64, error) { return 7777, nil }
 
+// ReadGoldenFile finds no declaration: a golden of its image alone.
+func (grantedAccess) ReadGoldenFile(context.Context, string, string) (github.GoldenFile, error) {
+	return github.GoldenFile{RepositoryID: 7777, Repository: "acme/test", Commit: strings.Repeat("a", 40)}, nil
+}
+
 func (grantedAccess) ProveNewOwner(context.Context, string, string, string) (alloc.ProvedOwner, error) {
 	return provedOctocat, nil
 }
@@ -424,6 +429,14 @@ func (r *recordingAccess) record(s string) error {
 
 func (r *recordingAccess) ResolveRepository(_ context.Context, repository string) (int64, error) {
 	return 7777, r.record("resolve " + repository)
+}
+
+func (r *recordingAccess) ReadGoldenFile(ctx context.Context, repository, ref string) (github.GoldenFile, error) {
+	if err := r.record("golden " + repository + " " + ref); err != nil {
+		return github.GoldenFile{}, err
+	}
+
+	return grantedAccess{}.ReadGoldenFile(ctx, repository, ref)
 }
 
 func (r *recordingAccess) ProveNewOwner(_ context.Context, owner, organisation, repository string,
