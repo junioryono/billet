@@ -1618,6 +1618,8 @@ linters:
           msg: "Build the workspace controller through internal/app (ADR-015)."
         - pattern: '^browserctl\.(New|NewRequests)$'
           msg: "Build the browser session controller through internal/app (ADR-015)."
+        - pattern: '^schedulectl\.New$'
+          msg: "Build the schedule controller through internal/app (ADR-015)."
         - pattern: '^sshattach\.New$'
           msg: "Build the SSH gateway through internal/app, which gives it the authority that decides who may attach (ADR-015, ADR-038)."
         - pattern: '^alloc\.New$'
@@ -1745,6 +1747,11 @@ linters:
         linters:
           - forbidigo
         text: 'forbidden because "Build the browser session controller through internal/app'
+
+      - path: (^|/)internal/(app|schedulectl)/[^/]+\.go$
+        linters:
+          - forbidigo
+        text: 'forbidden because "Build the schedule controller through internal/app'
 
       - path: (^|/)internal/(app|sshattach)/[^/]+\.go$
         linters:

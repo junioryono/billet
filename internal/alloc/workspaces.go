@@ -262,8 +262,8 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			}
 
 			if int(open) >= req.MaxPerOwner {
-				return fmt.Errorf("%w: %s already has %d open workspaces in %s, the most server.workspaces "+
-					"allows one owner", ErrWorkspaceRefused, req.Owner, open, req.Organisation)
+				return fmt.Errorf("%w: %w: %s already has %d open workspaces in %s, the most server.workspaces "+
+					"allows one owner", ErrWorkspaceRefused, ErrOwnerCap, req.Owner, open, req.Organisation)
 			}
 		}
 

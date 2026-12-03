@@ -24,6 +24,9 @@ var (
 	// ErrScheduleRefused is a schedule, an edit or a run the ledger refuses, its words beside
 	// it.
 	ErrScheduleRefused = errors.New("schedule refused")
+	// ErrOwnerCap is a workspace refused because its owner holds as many open workspaces as
+	// server.workspaces allows one owner: a scheduled run refused for it names the cap.
+	ErrOwnerCap = errors.New("the owner holds the most open workspaces allowed")
 )
 
 // ScheduleRequest is a new schedule, its owner proved able to write to Repository by
