@@ -1,6 +1,6 @@
-# ADR-051: Scheduled workspaces start their owner's coding agent on a prompt
+# ADR-052: Scheduled workspaces start their owner's coding agent on a prompt
 
-Accepted, 2026-12-03. Issue #1321, building on [ADR-017](adr-017-workspaces.md) (a workspace is its owner's, and only an explicit request starts, suspends or removes one), #1037 (an agent starts on a conversation billet chose), #1039 (a removal without discard is carried out only on its guest's proof the checkout is saved) and #1324 (what a workspace's agent is doing, as its guest reports it). Built: the schedule leaf (`internal/schedule`), migration 117, the allocator's firing and run state machine, the schedule controller (`internal/schedulectl`), wire 80 (`VersionAgentPrompt`), the guest's `billet guest agent exec`, the API's and MCP's schedules, and `billet ws schedule`.
+Accepted, 2026-12-03. Issue #1321, building on [ADR-017](adr-017-workspaces.md) (a workspace is its owner's, and only an explicit request starts, suspends or removes one), #1037 (an agent starts on a conversation billet chose), #1039 (a removal without discard is carried out only on its guest's proof the checkout is saved) and #1324 (what a workspace's agent is doing, as its guest reports it). Built: the schedule leaf (`internal/schedule`), migration 118, the allocator's firing and run state machine, the schedule controller (`internal/schedulectl`), wire 80 (`VersionAgentPrompt`), the guest's `billet guest agent exec`, the API's and MCP's schedules, and `billet ws schedule`.
 
 ## Context
 

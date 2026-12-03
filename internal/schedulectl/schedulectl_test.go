@@ -3,6 +3,7 @@ package schedulectl
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -51,6 +52,11 @@ func (a *access) set(err error) {
 }
 
 func (a *access) ResolveRepository(context.Context, string) (int64, error) { return repoID, nil }
+
+// ReadGoldenFile finds no declaration: a golden of its image alone.
+func (a *access) ReadGoldenFile(context.Context, string, string) (github.GoldenFile, error) {
+	return github.GoldenFile{RepositoryID: repoID, Repository: repository, Commit: strings.Repeat("a", 40)}, nil
+}
 
 func (a *access) ProveNewOwner(context.Context, string, string, string) (alloc.ProvedOwner, error) {
 	a.mu.Lock()
@@ -190,7 +196,7 @@ func (h *harness) publish(t *testing.T) {
 	ctx := t.Context()
 
 	g, err := h.req.BuildGolden(ctx, alloc.GoldenBuildRequest{Scope: repository, Image: image, VCPU: 2,
-		Memory: 4 * config.GiB, RequestedBy: "test"})
+		Memory: 4 * config.GiB, RequestedBy: "test"}, "")
 	if err != nil {
 		t.Fatalf("BuildGolden: %v", err)
 	}

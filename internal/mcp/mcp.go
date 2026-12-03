@@ -100,7 +100,21 @@ func boolPtr(b bool) *bool { return &b }
 // The tools' arguments.
 type (
 	listArgs struct {
-		All bool `json:"all,omitempty" jsonschema:"true includes destroyed and failed workspaces"`
+		All    bool `json:"all,omitempty" jsonschema:"true includes destroyed and failed workspaces"`
+		Shared bool `json:"shared,omitempty" jsonschema:"true lists the workspaces others shared with you instead of your own"`
+	}
+	shareArgs struct {
+		ID      string `json:"id" jsonschema:"the workspace's id, 32 lowercase hexadecimal digits"`
+		Login   string `json:"login,omitempty" jsonschema:"the GitHub login of the person to share it with; leave out with writers"`
+		Writers bool   `json:"writers,omitempty" jsonschema:"true shares it with everyone GitHub says may write its repository, each proved when they use it"`
+		Role    string `json:"role" jsonschema:"viewer (the workspace and its previews) or collaborator (a terminal too, which drives its agent on your sign-in, reads and writes your home and reads the workspace's secrets)"`
+		Ack     bool   `json:"acknowledge_owner_access,omitempty" jsonschema:"true, and required, for a collaborator: the owner acknowledges a collaborator drives their agent on their sign-in, can read and write their home and read every secret the workspace receives, and that what they leave there keeps running after they are revoked"`
+	}
+	unshareArgs struct {
+		ID       string `json:"id" jsonschema:"the workspace's id, 32 lowercase hexadecimal digits"`
+		Login    string `json:"login,omitempty" jsonschema:"the GitHub login the share names; give this, github_id or writers"`
+		GitHubID int64  `json:"github_id,omitempty" jsonschema:"GitHub's id for the person the share names, as get_workspace shows it; what a login renamed and taken cannot confuse"`
+		Writers  bool   `json:"writers,omitempty" jsonschema:"true revokes the share with everyone who may write its repository"`
 	}
 	idArgs struct {
 		ID string `json:"id" jsonschema:"the workspace's id, 32 lowercase hexadecimal digits"`
@@ -129,16 +143,21 @@ type (
 // added once the edge serves its stream (#511).
 func tools(ops *api.WorkspaceOps) []tool {
 	return []tool{
-		add(sdk.Tool{Name: "list_workspaces", Description: "List your own workspaces, newest first.",
+		add(sdk.Tool{Name: "list_workspaces", Description: "List your own workspaces, newest first, or with " +
+			"shared those others shared with you.",
 			Annotations: &sdk.ToolAnnotations{Title: "List workspaces", ReadOnlyHint: true,
 				OpenWorldHint: boolPtr(false)}},
 			func(ctx context.Context, g *webauth.Grant, in listArgs) (api.WorkspaceList, *api.Refusal) {
+				if in.Shared {
+					return ops.ListShared(ctx, g, in.All)
+				}
+
 				return ops.List(ctx, g, in.All)
 			}),
-		add(sdk.Tool{Name: "get_workspace", Description: "Show one of your workspaces: its state, any " +
-			"request not yet carried out, and, while it runs, what its coding agent is doing as its guest reports " +
-			"it (agent: whether its session is up and what its hooks last recorded; unknown, with why, when the " +
-			"guest could not be asked).",
+		add(sdk.Tool{Name: "get_workspace", Description: "Show one of your workspaces, or one shared with you: " +
+			"its state, any request not yet carried out, the role you reach it as, and, while it runs, what its " +
+			"coding agent is doing as its guest reports it (agent: whether its session is up and what its hooks " +
+			"last recorded; unknown, with why, when the guest could not be asked).",
 			Annotations: &sdk.ToolAnnotations{Title: "Inspect a workspace", ReadOnlyHint: true,
 				OpenWorldHint: boolPtr(false)}},
 			func(ctx context.Context, g *webauth.Grant, in idArgs) (api.WorkspaceResponse, *api.Refusal) {
@@ -185,6 +204,27 @@ func tools(ops *api.WorkspaceOps) []tool {
 				IdempotentHint: true, OpenWorldHint: boolPtr(false)}},
 			func(ctx context.Context, g *webauth.Grant, in removeArgs) (api.WorkspaceResponse, *api.Refusal) {
 				return ops.Remove(ctx, g, in.ID, in.Discard)
+			}),
+		add(sdk.Tool{Name: "share_workspace", Description: "Share one of your workspaces with a person by their " +
+			"GitHub login, or with everyone who may write its repository, as viewer (the workspace and its " +
+			"previews) or collaborator (a terminal too). A collaborator drives your agent on your sign-in, can read " +
+			"and write your home and read every secret the workspace receives, and what they leave there keeps " +
+			"running after they are revoked; a collaborator share needs acknowledge_owner_access, which only the " +
+			"person whose workspace it is should give. A person must have signed in to this control plane, and " +
+			"GitHub must say they may read the repository, or write it for a collaborator.",
+			Annotations: &sdk.ToolAnnotations{Title: "Share a workspace", DestructiveHint: boolPtr(true),
+				IdempotentHint: true, OpenWorldHint: boolPtr(true)}},
+			func(ctx context.Context, g *webauth.Grant, in shareArgs) (api.ShareResponse, *api.Refusal) {
+				return ops.Share(ctx, g, in.ID, api.ShareRequest{Login: in.Login, Writers: in.Writers, Role: in.Role,
+					AcknowledgeOwnerAccess: in.Ack})
+			}),
+		add(sdk.Tool{Name: "unshare_workspace", Description: "Revoke a share of one of your workspaces: the " +
+			"person's previews and terminals in it end at once.",
+			Annotations: &sdk.ToolAnnotations{Title: "Revoke a workspace's share", DestructiveHint: boolPtr(true),
+				IdempotentHint: false, OpenWorldHint: boolPtr(false)}},
+			func(ctx context.Context, g *webauth.Grant, in unshareArgs) (api.ShareResponse, *api.Refusal) {
+				return ops.Unshare(ctx, g, in.ID, api.UnshareCall{Login: in.Login, GitHubID: in.GitHubID,
+					Writers: in.Writers})
 			}),
 	}
 }

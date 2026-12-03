@@ -21,12 +21,13 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
-	// AT 112, JUST BEFORE THE MIGRATION UNDER TEST: rewindNewest takes back the newest (116),
-	// and this takes back 115, 114 and 113 itself, which the open below applies again.
+	// AT 112, JUST BEFORE THE MIGRATION UNDER TEST: rewindNewest takes back the newest (117),
+	// and this takes back 116, 115, 114 and 113 itself, which the open below applies again.
 	rewindNewest(t, db)
 
 	if err := db.Tx(ctx, func(tx *sql.Tx) error {
-		for _, stmt := range slices.Concat(undoApplicationEmbedOrigins, undoGoldenApplication, undoGoldenNetwork, undoWorkspaceHomeUnsettled) {
+		for _, stmt := range slices.Concat(undoWorkspaceShares, undoApplicationEmbedOrigins, undoGoldenApplication, undoGoldenNetwork,
+			undoWorkspaceHomeUnsettled) {
 			if _, err := tx.ExecContext(ctx, stmt); err != nil {
 				return err
 			}

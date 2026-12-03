@@ -84,6 +84,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A workspace is created or forked only after its owner is proved able to write, by GitHub's ids, which the row records (#512).**
 - **A generation is eligible only once its source is proved gone, and runs at most once: a claim is never undone.**
 - **A golden's evidence is accepted only from the node process that took its build, and it is published only once its builder is proved gone.**
+- **A golden's declaration is read at its ref and held to every rule before anything is recorded, and an application golden is never built or published of its image alone (#518).**
 - **A workspace is its owner's by GitHub's id, and what grants new access is proved again (#517, ADR-041).**
 - **A workspace's network is recorded on it, within the configured one, and no VMM of it starts without it (#976).**
 - **A failed workspace start is answered nothing started only on the checkout's proof that no guest was ever given it (#976).**
@@ -95,7 +96,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A workspace's agent starts on a conversation billet chose, one open workspace of its owner's holds it, and a resume is the owner's own, in its own repository and home, on its newest holder's branch (#1037).**
 - **A workspace's VMM with a home is stopped only after its guest is asked to settle the home, and a stop left unsettled is recorded and refuses a resume (#1316).**
 - **A workspace's agent's state is its guest's word, read on demand, unknown when unread, and decides nothing but its own scheduled run's end (#1324).**
-- **A schedule is its owner's request made in advance: a slot fires once, its run's owner is proved again by GitHub's ids before its workspace is created, could-not-tell holds a run until its grace, and only the run's own guest's finished ends it (#1321, ADR-051).**
+- **A schedule's slot fires once, and an ended run's stop stays open until its workspace proves it moot (#1321, ADR-052).**
 - **A removal its owner asked without discard is carried out only by its node, once the guest, its checkout frozen, reports it saved, with the VMM paused while the freeze holds and stopped paused; anything else refuses it and the workspace runs on (#1039).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).

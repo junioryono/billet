@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +29,8 @@ type backend struct {
 	removed []string
 	// unread, when set, is every checkout read failing.
 	unread bool
+	// shares is each workspace's shares, by its id.
+	shares map[string][]workspace.Share
 }
 
 func (b *backend) Checkout(context.Context, workspace.Workspace) (api.Checkout, error) {
@@ -102,6 +105,75 @@ func (b *backend) Request(_ context.Context, id string, req workspace.Request, _
 
 func (b *backend) Remove(ctx context.Context, id, by string, _ bool) error {
 	return b.Request(ctx, id, workspace.RequestDestroy, by)
+}
+
+// The shares (#1322): hubot (2002) is known by login, and GitHub says everyone may read
+// and write.
+
+func (b *backend) Shares(_ context.Context, id string) ([]workspace.Share, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return slices.Clone(b.shares[id]), nil
+}
+
+func (b *backend) SharedWith(_ context.Context, person int64, _ bool, _ int) ([]workspace.Workspace, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	var out []workspace.Workspace
+
+	for i := range b.rows {
+		if workspace.SharedWith(b.shares[b.rows[i].ID], person).Named != "" {
+			out = append(out, b.rows[i])
+		}
+	}
+
+	return out, nil
+}
+
+func (b *backend) ResolveGrantee(_ context.Context, _ workspace.Workspace, login string) (int64, error) {
+	if login == "hubot" {
+		return 2002, nil
+	}
+
+	return 0, api.ErrNotProved
+}
+
+func (b *backend) ProveGrantee(context.Context, workspace.Workspace, int64, bool, api.Ask) error {
+	return nil
+}
+
+func (b *backend) Share(_ context.Context, call api.ShareCall) (workspace.Share, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	s := workspace.Share{WorkspaceID: call.Workspace.ID, Kind: call.Kind, GranteeID: call.GranteeID,
+		GranteeLogin: call.GranteeLogin, Role: call.Role, GrantedBy: call.Owner.Login}
+	if b.shares == nil {
+		b.shares = map[string][]workspace.Share{}
+	}
+	b.shares[s.WorkspaceID] = append(b.shares[s.WorkspaceID], s)
+
+	return s, nil
+}
+
+func (b *backend) Unshare(_ context.Context, id string, _ api.WorkspaceOwner, kind workspace.GranteeKind,
+	login string, _ int64,
+) (workspace.Share, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	for i := range b.shares[id] {
+		s := b.shares[id][i]
+		if s.Kind == kind && (kind == workspace.GranteeWriters || s.GranteeLogin == login) {
+			b.shares[id] = slices.Delete(b.shares[id], i, i+1)
+
+			return s, nil
+		}
+	}
+
+	return workspace.Share{}, api.ErrNoShare
 }
 
 var (
@@ -241,13 +313,14 @@ func TestTheToolsSayWhatTheyDo(t *testing.T) {
 	}
 	readOnly := map[string]bool{"list_workspaces": true, "get_workspace": true, "list_schedules": true,
 		"get_schedule": true, "list_schedule_runs": true, "get_schedule_run": true}
-	destructives := map[string]bool{"remove_workspace": true, "delete_schedule": true, "create_schedule": true,
+	destructives := map[string]bool{"remove_workspace": true, "share_workspace": true, "unshare_workspace": true,
+		"delete_schedule": true, "create_schedule": true,
 		"update_schedule": true}
 
 	for _, name := range []string{"list_workspaces", "get_workspace", "create_workspace", "fork_workspace",
-		"suspend_workspace", "resume_workspace", "remove_workspace", "list_schedules", "get_schedule",
-		"create_schedule", "update_schedule", "run_schedule_now", "delete_schedule", "list_schedule_runs",
-		"get_schedule_run"} {
+		"suspend_workspace", "resume_workspace", "remove_workspace", "share_workspace", "unshare_workspace",
+		"list_schedules", "get_schedule", "create_schedule", "update_schedule", "run_schedule_now",
+		"delete_schedule", "list_schedule_runs", "get_schedule_run"} {
 		tool, ok := got[name]
 		if !ok || tool.Annotations == nil || tool.InputSchema == nil {
 			t.Fatalf("tool %s is %+v", name, tool)
@@ -257,7 +330,7 @@ func TestTheToolsSayWhatTheyDo(t *testing.T) {
 			t.Errorf("%s says read-only %v, destructive %v", name, tool.Annotations.ReadOnlyHint, destructive)
 		}
 	}
-	if len(got) != 15 {
+	if len(got) != 17 {
 		t.Errorf("%d tools are listed", len(got))
 	}
 }
@@ -313,6 +386,69 @@ func TestEachCallActsForItsOwnPerson(t *testing.T) {
 
 	if _, ok := seen.Load("session"); ok {
 		t.Error("the endpoint issued an MCP session; every call must stand on its own grant")
+	}
+}
+
+// A WORKSPACE SHARED THROUGH THE TOOLS IS SEEN BY ITS GRANTEE, AS A VIEWER AND NO MORE,
+// UNTIL ITS OWNER REVOKES IT (#1322); the share's answer says what a collaborator may do on
+// the owner's behalf.
+func TestAWorkspaceSharedThroughTheToolsIsSeenUntilItIsRevoked(t *testing.T) {
+	t.Parallel()
+
+	b := newBackend()
+	srv := edge(t, Handler(api.NewWorkspaceOps(b), api.NewScheduleOps(nil, time.Now), "test"), grants{"me": token(t, "1001"), "them": token(t, "2002")})
+	me, them := session(t, srv, "me", "", nil), session(t, srv, "them", "", nil)
+
+	if res := call(t, them, "get_workspace", map[string]any{"id": mine}); !res.IsError {
+		t.Fatalf("a workspace not shared was shown: %+v", res)
+	}
+
+	var shared api.ShareResponse
+	structured(t, call(t, me, "share_workspace", map[string]any{"id": mine, "login": "hubot", "role": "viewer"}),
+		&shared)
+	if shared.Share.GitHubID != 2002 || shared.Share.Role != "viewer" || !strings.Contains(shared.Notice,
+		"drives your agent on your sign-in") {
+		t.Fatalf("the share answered %+v", shared)
+	}
+
+	var got api.WorkspaceResponse
+	structured(t, call(t, them, "get_workspace", map[string]any{"id": mine}), &got)
+	if got.ID != mine || got.Role != "viewer" || len(got.Shares) != 0 {
+		t.Errorf("the viewer was shown %+v", got)
+	}
+
+	var list api.WorkspaceList
+	structured(t, call(t, them, "list_workspaces", map[string]any{"shared": true}), &list)
+	if len(list.Workspaces) != 1 || list.Workspaces[0].ID != mine {
+		t.Errorf("the viewer's shared list is %+v", list.Workspaces)
+	}
+
+	// A COLLABORATOR IS CHOSEN DELIBERATELY: unacknowledged, refused, saying what is needed.
+	if res := call(t, me, "share_workspace", map[string]any{"id": mine, "login": "hubot", "role": "collaborator"}); !res.IsError || !strings.Contains(textOf(res), "acknowledge_owner_access") {
+		t.Errorf("an unacknowledged collaborator share: %+v", res)
+	}
+
+	// A VIEWER MAY NOT DO WHAT ONLY ITS OWNER MAY, and is told so.
+	if res := call(t, them, "suspend_workspace", map[string]any{"id": mine}); !res.IsError ||
+		!strings.Contains(textOf(res), "shared with you as a viewer") {
+		t.Errorf("a viewer's suspend: %+v", res)
+	}
+
+	structured(t, call(t, me, "unshare_workspace", map[string]any{"id": mine, "login": "hubot"}), &shared)
+	if !shared.Revoked {
+		t.Errorf("the revocation answered %+v", shared)
+	}
+
+	if res := call(t, them, "get_workspace", map[string]any{"id": mine}); !res.IsError ||
+		!strings.Contains(textOf(res), "no such workspace") {
+		t.Errorf("a revoked share still shows the workspace: %+v", res)
+	}
+
+	// ACKNOWLEDGED, a collaborator share is made.
+	structured(t, call(t, me, "share_workspace", map[string]any{"id": mine, "login": "hubot",
+		"role": "collaborator", "acknowledge_owner_access": true}), &shared)
+	if shared.Share.Role != "collaborator" {
+		t.Errorf("an acknowledged collaborator share answered %+v", shared)
 	}
 }
 

@@ -157,7 +157,7 @@ type InsertWorkspaceScheduleParams struct {
 }
 
 // Workspace schedules, their runs, and the task a create asks its workspace's agent to do
-// (migration 117, #1321). Every time is alloc's fixed-width UTC timestamp, so text order
+// (migration 118, #1321). Every time is alloc's fixed-width UTC timestamp, so text order
 // is time order.
 func (q *Queries) InsertWorkspaceSchedule(ctx context.Context, arg InsertWorkspaceScheduleParams) error {
 	_, err := q.db.ExecContext(ctx, insertWorkspaceSchedule,
