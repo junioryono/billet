@@ -1147,6 +1147,14 @@ func TestANewGuestsListStartsFromNothing(t *testing.T) {
 		t.Fatalf("a new guest's denied set was not declared and then emptied, so its report could say what another "+
 			"was refused:\n%s", script)
 	}
+
+	// NO COUNTER RESET IN THE TRANSACTION: nft 1.0.x asks the kernel for it at once, before the
+	// batch that adds the counter commits, and fails the attach (measured 2026-12-03).
+	for _, l := range strings.Split(script, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "reset counter ") {
+			t.Fatalf("an attach script resets a counter in its transaction:\n%s", script)
+		}
+	}
 }
 
 // A RUNNING GUEST'S LIST PUT BACK KEEPS WHAT ITS SETS HOLD (#1296): what its names admitted stays
@@ -1163,6 +1171,14 @@ func TestARunningGuestsListPutBackKeepsItsSets(t *testing.T) {
 	script := scriptWith(t, f, "add chain bridge billet_egress job_"+guestKey)
 	if strings.Contains(script, "flush set") {
 		t.Fatalf("a running guest's list put back was emptied:\n%s", script)
+	}
+
+	// NO COUNTER RESET IN THE TRANSACTION: nft 1.0.x asks the kernel for it at once, before the
+	// batch that adds the counter commits, and fails the attach (measured 2026-12-03).
+	for _, l := range strings.Split(script, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "reset counter ") {
+			t.Fatalf("an attach script resets a counter in its transaction:\n%s", script)
+		}
 	}
 }
 
@@ -1343,22 +1359,24 @@ func TestRulesWhoseGuestLostItsDispatchKeepTheStaleOneUntilAdopted(t *testing.T)
 		t.Fatalf("the file that restores the guest went: %v", err)
 	}
 
-	// A READ OF ITS FILE THAT FAILS, the file still there, is could-not-tell, and holds the name.
-	if os.Geteuid() != 0 {
-		path := filepath.Join(h.stateDir, guestKey+recordSuffix)
-		if err := os.Chmod(path, 0o000); err != nil {
-			t.Fatal(err)
-		}
+	// A READ OF ITS FILE THAT FAILS, something still there, is could-not-tell, and holds the name:
+	// a directory in its place, which no reader, root among them, reads as a record.
+	path := filepath.Join(h.stateDir, guestKey+recordSuffix)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
 
-		t.Cleanup(func() {
-			if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("give the file its mode back: %v", err)
-			}
-		})
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
 
-		if err := h.NameFree(t.Context(), "bt-2", BridgePort); !errors.Is(err, ErrNameHeld) {
-			t.Fatalf("the owner offered the stale name of a guest whose file could not be read: %v", err)
-		}
+	if _, err := h.readFile(guestKey); err == nil || errors.Is(err, fs.ErrNotExist) ||
+		errors.Is(err, errRecordUnparsable) {
+		t.Fatalf("the record's read = %v, want one that failed, so this proves nothing", err)
+	}
+
+	if err := h.NameFree(t.Context(), "bt-2", BridgePort); !errors.Is(err, ErrNameHeld) {
+		t.Fatalf("the owner offered the stale name of a guest whose file could not be read: %v", err)
 	}
 }
 
@@ -1377,5 +1395,36 @@ func TestRulesWhoseGuestHasEndedFreeTheirStaleName(t *testing.T) {
 
 	if err := h.NameFree(t.Context(), "bt-2", BridgePort); err != nil {
 		t.Fatalf("the stale name of a guest whose recorded device has gone was held: %v", err)
+	}
+}
+
+// A RECORD READ WHOLE THAT IS NOT ONE THIS NODE WRITES DOES NOT HOLD A STALE NAME (#1296): it
+// names no interface, now or at any later read, and holding on it would keep the name out of
+// the pool for good.
+func TestAnUnparsableRecordDoesNotHoldAStaleName(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+	f.guests = guestsMap("bt-2", "job_"+guestKey)
+
+	h := aHost(t, f)
+
+	if err := os.MkdirAll(h.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(h.stateDir, guestKey+recordSuffix), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h.Prepare(t.Context())
+
+	if _, err := h.readFile(guestKey); !errors.Is(err, errRecordUnparsable) {
+		t.Fatalf("a record read whole that is not one = %v, want errRecordUnparsable", err)
+	}
+
+	if err := h.NameFree(t.Context(), "bt-2", BridgePort); err != nil {
+		t.Fatalf("an unparsable record held the stale name: %v", err)
 	}
 }
