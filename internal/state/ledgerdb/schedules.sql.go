@@ -35,6 +35,27 @@ func (q *Queries) CountOpenRunsOfSchedule(ctx context.Context, scheduleID string
 	return column_1, err
 }
 
+const countOpenWorkspacesNamed = `-- name: CountOpenWorkspacesNamed :one
+SELECT CAST(COUNT(*) AS BIGINT) FROM workspaces
+ WHERE organisation = $1 AND owner = $2 AND name = $3
+   AND state NOT IN ('destroyed', 'failed')
+`
+
+type CountOpenWorkspacesNamedParams struct {
+	Organisation string
+	Owner        string
+	Name         string
+}
+
+// An owner's workspaces in an organisation, not destroyed or failed, that hold a name, which
+// the name index refuses a second of: what a run's workspace name is suffixed past.
+func (q *Queries) CountOpenWorkspacesNamed(ctx context.Context, arg CountOpenWorkspacesNamedParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countOpenWorkspacesNamed, arg.Organisation, arg.Owner, arg.Name)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const countProvedHomesOfOwner = `-- name: CountProvedHomesOfOwner :one
 SELECT CAST(COUNT(*) AS BIGINT) FROM workspaces
  WHERE owner_id = $1 AND organisation_id = $2 AND conversation_home <> ''

@@ -411,6 +411,7 @@ type ReadOps interface {
 	ListAdmittedRunStartsOfOwner(ctx context.Context, arg ledgerdb.ListAdmittedRunStartsOfOwnerParams) ([]string,
 		error)
 	CountProvedHomesOfOwner(ctx context.Context, arg ledgerdb.CountProvedHomesOfOwnerParams) (int64, error)
+	CountOpenWorkspacesNamed(ctx context.Context, arg ledgerdb.CountOpenWorkspacesNamedParams) (int64, error)
 	ReadWorkspaceTask(ctx context.Context, workspaceID string) (ledgerdb.WorkspaceTask, error)
 	// Browser contexts (migration 102, #1023).
 	ReadBrowserContext(ctx context.Context, id string) (ledgerdb.BrowserContext, error)

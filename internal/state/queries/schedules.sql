@@ -147,6 +147,13 @@ UPDATE workspace_schedule_runs
 SELECT CAST(COUNT(*) AS BIGINT) FROM workspaces
  WHERE owner_id = @owner_id AND organisation_id = @organisation_id AND conversation_home <> '';
 
+-- name: CountOpenWorkspacesNamed :one
+-- An owner's workspaces in an organisation, not destroyed or failed, that hold a name, which
+-- the name index refuses a second of: what a run's workspace name is suffixed past.
+SELECT CAST(COUNT(*) AS BIGINT) FROM workspaces
+ WHERE organisation = @organisation AND owner = @owner AND name = @name
+   AND state NOT IN ('destroyed', 'failed');
+
 -- name: InsertWorkspaceTask :exec
 INSERT INTO workspace_tasks (workspace_id, prompt, permission_mode, created_at)
 VALUES (@workspace_id, @prompt, @permission_mode, @created_at);
