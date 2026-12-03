@@ -1374,6 +1374,20 @@ linters:
             - golang.org/x/sys/unix$
             - github.com/junioryono/billet/internal/guestclone$
 
+        # WHAT A WORKSPACE'S CODING AGENT IS DOING IS SPOKEN BY THE GUEST'S SERVICE, BY THE
+        # NODE AND BY THE CONTROL PLANE (#1324), so the exchange carries nothing of any of
+        # them: the standard library, x/sys/unix for the guest's vsock, and regularfile, the
+        # one open of the record that waits on no FIFO and opens no device.
+        guestagentstate:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/guestagentstate/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix$
+            - github.com/junioryono/billet/internal/regularfile$
+
         # A NEW WORKSPACE'S CLONE IS RUN BY THE GUEST AND ASKED ABOUT BY THE NODE'S PROVIDER
         # (#1150), and its grammar of a ref is held by the plane, the controller and the API
         # too, so it carries nothing of any of them: the standard library, and x/sys/unix for

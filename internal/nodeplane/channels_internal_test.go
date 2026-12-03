@@ -562,6 +562,49 @@ func TestACheckoutStreamGoesOnlyToAProcessThatReadsOne(t *testing.T) {
 	}
 }
 
+// A WORKSPACE'S AGENT'S STATE IS ASKED ONLY OF A PROCESS THAT ASKS IT (VersionAgentState,
+// #1324): one below it, which reads a checkout, is refused before anything is opened, so the
+// plane says the node is too old rather than that no agent runs; one at it is opened, on the
+// interactive channel.
+func TestAnAgentStateStreamGoesOnlyToAProcessThatAsksIt(t *testing.T) {
+	t.Parallel()
+
+	open := nodeapi.StreamOpen{Kind: nodeapi.StreamWorkspaceAgent, Compute: "compute-1"}
+
+	p := aPlaneWithNode()
+	p.nodes["n1"].wireVersion = nodeapi.VersionAgentState - 1
+	p.publishRegistration(p.nodes["n1"])
+
+	c, node := dialled(t, "incarnation-1")
+	p.channels.install(t.Context(), interactive, c, p.registrationOf("n1"))
+
+	if _, err := p.OpenNodeStream(t.Context(), "n1", open); !errors.Is(err, ErrChannelTooOld) {
+		t.Errorf("an agent's state stream to a process below its wire answered %v, want ErrChannelTooOld", err)
+	}
+
+	if n := node.opens.Load(); n != 0 {
+		t.Errorf("a process below the wire was sent %d opens, want none", n)
+	}
+
+	p = aPlaneWithNode()
+	p.nodes["n1"].wireVersion = nodeapi.VersionAgentState
+	p.publishRegistration(p.nodes["n1"])
+
+	c, _ = dialled(t, "incarnation-1")
+	p.channels.install(t.Context(), interactive, c, p.registrationOf("n1"))
+
+	stream, err := p.OpenNodeStream(t.Context(), "n1", open)
+	if err != nil {
+		t.Fatalf("an agent's state stream to a process at its wire: %v", err)
+	}
+
+	_ = stream.Close()
+
+	if got := nodeapi.StreamClass(nodeapi.StreamWorkspaceAgent); got != nodeapi.ChannelInteractive {
+		t.Errorf("an agent's state stream is opened on the %s channel, want interactive", got)
+	}
+}
+
 // A CHANNEL'S CERTIFICATE IS ASKED ABOUT AT EVERY OPEN: one revoked since the channel was
 // dialled closes it and opens nothing, and a revocation list that cannot be read opens
 // nothing as could-not-tell, leaving the channel for the next open.
