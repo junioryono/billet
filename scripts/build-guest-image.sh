@@ -2510,8 +2510,19 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	# link, never its target; anything that cannot be removed starts no service to answer it.
 	agent_dir=${BILLET_AGENT_DIR:-/run/billet/agent}
 	agent_attempt=${BILLET_AGENT_ATTEMPT_FILE:-/run/billet/agent-attempt}
+	# EACH RECORD BY ITS OWN rm, AND ONLY A RECORD'S NAME (state.json or state.<32 hex>.json, as
+	# the agent's start judges one): no argument list a full directory could overflow, and no
+	# file of the account's that is not a record. Each rm's own status is the verdict: find's
+	# -delete answers 0 on macOS for what it could not remove.
+	clear_agent_records() {
+		local record
+		for record in "$agent_dir"/state.json "$agent_dir"/state.*.json; do
+			[[ ${record##*/} =~ ^state(\.[0-9a-f]{32})?\.json$ ]] || continue
+			rm -f -- "$record" || return 1
+		done
+	}
 	if [ -x "${GUEST_BILLET:-/usr/libexec/billet/billet}" ]; then
-		if ! rm -f -- "$agent_attempt" || ! rm -f -- "$agent_dir"/state.json "$agent_dir"/state.*.json; then
+		if ! rm -f -- "$agent_attempt" || ! clear_agent_records; then
 			log "an earlier attempt or record of the coding agent's state could not be removed, so its state service does not start"
 		elif systemctl start --no-block billet-guest-agent-state.service 2>/dev/null; then
 			log "started the coding agent's state service"

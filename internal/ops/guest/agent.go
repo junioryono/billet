@@ -436,19 +436,20 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	// THE ATTEMPT'S RECORD AND ITS LOCK OUTSIDE THE ACCOUNT'S DIRECTORY, which the account
-	// could replace them in.
-	if rel, err := filepath.Rel(c.state, c.attempt); err != nil || !strings.HasPrefix(rel, "..") {
-		return errors.New("--attempt names a place outside --state, which the workspace's account owns")
+	// could replace them in: judged on the directories as the kernel resolves them, a link's
+	// alias included, and by whole components.
+	if inside, err := within(c.attempt, c.state); err != nil || inside {
+		return errors.New("--attempt must name a place outside --state, which the workspace's account owns")
 	}
+
+	// ONE BOUND FOR THE WHOLE START, the wait for another's lock and every attempt alike.
+	ctx, cancel := context.WithTimeout(ctx, agentStartBound)
+	defer cancel()
 
 	// ONE START AT A TIME, from the running check through every attempt: two would each
 	// record an attempt, and the one whose session lost would leave its identity standing for
-	// the one that runs. Waited for within the start's own bound.
-	lockCtx, cancelLock := context.WithTimeout(ctx, agentStartBound)
-	unlock, err := lockAgentStart(lockCtx, c.attempt)
-
-	cancelLock()
-
+	// the one that runs.
+	unlock, err := lockAgentStart(ctx, c.attempt)
 	if err != nil {
 		return err
 	}
@@ -468,9 +469,6 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	if err := os.Chmod(c.state, 0o700); err != nil {
 		return fmt.Errorf("hold %s to 0700: %w", c.state, err)
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, agentStartBound)
-	defer cancel()
 
 	if running, err := agentRunning(ctx, c, account, environment); err != nil || running {
 		if running {
@@ -550,7 +548,7 @@ func clearRecords(state string) error {
 			return nil
 		case err != nil:
 			return fmt.Errorf("read the agent's state directory: %w", err)
-		case seen >= maxStateEntries:
+		case seen > maxStateEntries:
 			return fmt.Errorf("the agent's state directory holds more than %d entries", maxStateEntries)
 		}
 	}
@@ -626,7 +624,8 @@ func beginAttempt(c agentStartConfig) (agentAttempt, error) {
 // by env on the agent's own process alone, never in its tmux session's environment, which
 // every pane opened in the session after it would inherit.
 func (a agentAttempt) command(argv []string) []string {
-	cmd := []string{"/usr/bin/env", envAgentAttempt + "=" + a.id, envAgentConversation + "=" + a.conversation}
+	cmd := make([]string, 0, 3+len(argv))
+	cmd = append(cmd, "/usr/bin/env", envAgentAttempt+"="+a.id, envAgentConversation+"="+a.conversation)
 
 	return append(cmd, argv...)
 }
@@ -662,6 +661,36 @@ func lockAgentStart(ctx context.Context, attempt string) (func(), error) {
 		case <-tick.C:
 		}
 	}
+}
+
+// within says path lies within dir, by whole components, once each's parent is resolved as
+// the kernel resolves it: dir's parent and path's parent exist, which the start made.
+func within(path, dir string) (bool, error) {
+	resolve := func(p string) (string, error) {
+		parent, err := filepath.EvalSymlinks(filepath.Dir(p))
+		if err != nil {
+			return "", err
+		}
+
+		return filepath.Join(parent, filepath.Base(p)), nil
+	}
+
+	p, err := resolve(path)
+	if err != nil {
+		return false, err
+	}
+
+	d, err := resolve(dir)
+	if err != nil {
+		return false, err
+	}
+
+	rel, err := filepath.Rel(d, p)
+	if err != nil {
+		return false, err
+	}
+
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)), nil
 }
 
 // agentLockPoll is how often a start held back by another asks for the lock again.
@@ -731,7 +760,9 @@ func sessionArgs(c agentStartConfig, account agentUser, attempt agentAttempt) []
 func startAgentSession(ctx context.Context, c agentStartConfig, account agentUser, environment []string,
 	attempt agentAttempt,
 ) error {
-	cmd := exec.CommandContext(ctx, "/bin/sh", sessionArgs(c, account, attempt)...)
+	shellArgs := sessionArgs(c, account, attempt)
+
+	cmd := exec.CommandContext(ctx, "/bin/sh", shellArgs...)
 	cmd.Dir = c.checkout
 	cmd.Env = environment
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: account.credential(), Setsid: true}
@@ -978,7 +1009,18 @@ func (c agentServeConfig) answerOnce() (guestagentstate.Answer, bool) {
 
 	switch {
 	case errors.Is(err, iofs.ErrNotExist):
-		return guestagentstate.Answer{Session: agentSessionOf(c), State: guestagentstate.StateNone}, true
+		// NONE ONLY IF STILL NONE once the session is read: a first attempt recorded
+		// meanwhile makes the read one of no attempt's, and it is asked again.
+		session := agentSessionOf(c)
+
+		switch _, now := readAttempt(c.attempt, c.rootOnly); {
+		case errors.Is(now, iofs.ErrNotExist):
+			return guestagentstate.Answer{Session: session, State: guestagentstate.StateNone}, true
+		case now == nil:
+			return guestagentstate.Answer{}, false
+		default:
+			return guestagentstate.Answer{Session: session, State: guestagentstate.StateUnknown}, true
+		}
 	case err != nil:
 		return guestagentstate.Answer{Session: agentSessionOf(c), State: guestagentstate.StateUnknown}, true
 	}

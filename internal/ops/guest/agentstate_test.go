@@ -484,43 +484,72 @@ func TestALateHookNeverTakesTheCurrentAttemptsRecord(t *testing.T) {
 	}
 }
 
-// A READ THAT SPANS A NEW ATTEMPT ANSWERS NOTHING OF THE ONE BEFORE IT: the attempt is read
-// again after its record, and a record of an attempt no longer recorded is nobody's. Here the
-// new attempt begins, and the old one's late finished lands, while the old attempt is read.
+// A READ THAT SPANS A NEW ATTEMPT ANSWERS NOTHING OF THE ONE BEFORE IT, its record nor its
+// session: the attempt is read again after both, and a read of an attempt no longer recorded
+// is asked again of the new one. Here the new attempt begins, working, and the old one's late
+// finished lands, while the old one's session is read; the session reads up, then down.
 func TestAReadThatSpansANewAttemptAnswersNothingOfTheOldOne(t *testing.T) {
 	t.Parallel()
 
-	c := served(t)
-	old := started(t, c)
+	for name, oldExists := range map[string]bool{"an attempt was recorded": true, "none was yet": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	rotated := false
-	c.rootOnly = func(iofs.FileInfo) bool {
-		if !rotated {
-			rotated = true
+			c := served(t)
+			withEvents(t, c, "populated 1\n")
 
-			// THE NEW ATTEMPT, WORKING, AND THE OLD ONE'S LATE HOOK, after the old was read.
-			current, err := beginAttempt(agentStartConfig{state: c.state, attempt: c.attempt,
-				conversation: conversation})
-			if err != nil {
-				t.Error(err)
+			var old agentAttempt
+			if oldExists {
+				old = started(t, c)
 			}
 
-			if err := writeAgentState(c.state, "working", current, hook("UserPromptSubmit", conversation),
-				time.Now()); err != nil {
-				t.Error(err)
+			reads := 0
+			read := c.readEvents
+			c.readEvents = func(unit string, limit int) ([]byte, error) {
+				reads++
+
+				if reads == 1 {
+					// THE NEW ATTEMPT, WORKING, AND THE OLD ONE'S LATE HOOK, while the old one's
+					// session is read; the session reads down from now on.
+					current, err := beginAttempt(agentStartConfig{state: c.state, attempt: c.attempt,
+						conversation: conversation})
+					if err != nil {
+						t.Error(err)
+					}
+
+					if err := writeAgentState(c.state, "working", current, hook("UserPromptSubmit", conversation),
+						time.Now()); err != nil {
+						t.Error(err)
+					}
+
+					if oldExists {
+						if err := writeAgentState(c.state, "finished", old, hook("Stop", conversation),
+							time.Now()); err != nil {
+							t.Error(err)
+						}
+					}
+
+					withEvents(t, c, "populated 0\n")
+
+					return []byte("populated 1\n"), nil
+				}
+
+				return read(unit, limit)
 			}
 
-			if err := writeAgentState(c.state, "finished", old, hook("Stop", conversation), time.Now()); err != nil {
-				t.Error(err)
+			got := agentAnswer(c)(t.Context())
+
+			want := guestagentstate.Answer{Session: guestagentstate.SessionDown, State: guestagentstate.StateWorking,
+				Event: guestagentstate.EventUserPromptSubmit}
+			if got.Session != want.Session || got.State != want.State || got.Event != want.Event {
+				t.Errorf("a read spanning a new attempt answered %+v, want the new attempt's whole answer %+v", got,
+					want)
 			}
-		}
 
-		return true
-	}
-
-	// THE READ ASKED AGAIN, OF THE NEW ATTEMPT: its working, never the old one's finished.
-	if got := agentAnswer(c)(t.Context()); got.State != guestagentstate.StateWorking {
-		t.Errorf("a read spanning a new attempt answered %+v, want the new attempt's working", got)
+			if reads != 2 {
+				t.Errorf("the session was read %d times, want once for each attempt", reads)
+			}
+		})
 	}
 }
 

@@ -182,16 +182,20 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name       string
-		noBillet   bool
-		startFails bool
-		stuck      bool
-		started    bool
+		name         string
+		noBillet     bool
+		startFails   bool
+		stuck        bool
+		attemptStuck bool
+		empty        bool
+		started      bool
 	}{
 		{name: "a guest with billet", started: true},
 		{name: "no billet in the guest", noBillet: true},
 		{name: "a service that does not start", startFails: true, started: true},
 		{name: "an earlier record that cannot be removed", stuck: true},
+		{name: "an earlier attempt that cannot be removed", attemptStuck: true},
+		{name: "nothing earlier at all", empty: true, started: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -214,23 +218,41 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 			scoped := filepath.Join(agentDir, "state."+strings.Repeat("ab", 16)+".json")
 			kept := filepath.Join(dir, "kept.json")
 
+			// A FILE OF THE ACCOUNT'S THAT IS NO RECORD, which survives every case.
+			stray := filepath.Join(agentDir, "state.backup.json")
+
 			if err := os.MkdirAll(agentDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
 
-			for _, f := range []string{kept, attempt, scoped} {
-				if err := os.WriteFile(f, []byte(`{"state":"finished"}`), 0o600); err != nil {
-					t.Fatal(err)
+			if !tc.empty {
+				for _, f := range []string{kept, attempt, scoped, stray} {
+					if err := os.WriteFile(f, []byte(`{"state":"finished"}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 
-			if tc.stuck {
-				// A NON-EMPTY DIRECTORY IN THE RECORD'S PLACE, which rm -f cannot remove.
+			switch {
+			case tc.empty:
+			case tc.stuck:
+				// A NON-EMPTY DIRECTORY IN THE RECORD'S PLACE, which nothing here can remove.
 				if err := os.MkdirAll(filepath.Join(record, "x"), 0o755); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := os.Symlink(kept, record); err != nil {
-				t.Fatal(err)
+			case tc.attemptStuck:
+				// AND ONE IN THE ATTEMPT'S, which rm -f cannot remove either.
+				if err := os.Remove(attempt); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.MkdirAll(filepath.Join(attempt, "x"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := os.Symlink(kept, record); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			script := `set -euo pipefail
@@ -256,12 +278,19 @@ echo after >>"$CALLS"
 				t.Fatal(err)
 			}
 
-			if _, err := os.Stat(kept); err != nil {
-				t.Errorf("what a link in the record's place named was touched: %v", err)
+			if !tc.empty {
+				if _, err := os.Stat(kept); err != nil {
+					t.Errorf("what a link in the record's place named was touched: %v", err)
+				}
+
+				if _, err := os.Stat(stray); err != nil {
+					t.Errorf("a file of the account's that is no record was removed: %v", err)
+				}
 			}
 
+			cleared := !tc.noBillet && !tc.stuck && !tc.attemptStuck && !tc.empty
 			for _, f := range []string{record, attempt, scoped} {
-				if _, err := os.Lstat(f); !tc.noBillet && !tc.stuck && !errors.Is(err, os.ErrNotExist) {
+				if _, err := os.Lstat(f); cleared && !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("the snapshot's %s is still there: %v", filepath.Base(f), err)
 				}
 			}
@@ -269,6 +298,11 @@ echo after >>"$CALLS"
 			// THE ATTEMPT GOES EVEN WHEN A RECORD CANNOT: no record left behind is any attempt's.
 			if _, err := os.Lstat(attempt); tc.stuck && !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("the snapshot's attempt survived a record that could not be removed: %v", err)
+			}
+
+			// AND WHEN THE ATTEMPT CANNOT GO, NOTHING AFTER IT IS TOUCHED.
+			if _, err := os.Stat(scoped); tc.attemptStuck && err != nil {
+				t.Errorf("a record was removed after its attempt could not be: %v", err)
 			}
 
 			want := []string{"after"}

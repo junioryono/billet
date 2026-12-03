@@ -3,13 +3,33 @@ package guest
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
 
-// A START HELD BACK BY ANOTHER WAITS NO LONGER THAN ITS BOUND: the lock is asked again until
-// its context ends, and the one that held it is let go of by its holder alone.
+// lockResult is what one start's ask for the lock came to.
+type lockResult struct {
+	unlock func()
+	err    error
+}
+
+// asked asks for the lock on its own goroutine, so a regression to a blocking lock fails the
+// test by its watchdog rather than hanging it.
+func asked(ctx context.Context, attempt string) <-chan lockResult {
+	got := make(chan lockResult, 1)
+
+	go func() {
+		unlock, err := lockAgentStart(ctx, attempt)
+		got <- lockResult{unlock, err}
+	}()
+
+	return got
+}
+
+// A START HELD BACK BY ANOTHER WAITS NO LONGER THAN ITS BOUND, and one that waits is given
+// the lock as soon as its holder lets go within that bound.
 func TestAStartsLockIsWaitedForWithinItsBound(t *testing.T) {
 	t.Parallel()
 
@@ -20,26 +40,78 @@ func TestAStartsLockIsWaitedForWithinItsBound(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	released := false
+	release := func() {
+		if !released {
+			released = true
+
+			unlock()
+		}
+	}
+	defer release()
+
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
 
-	start := time.Now()
-
-	if _, err := lockAgentStart(ctx, attempt); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("a second start while the first held the lock answered %v, want its bound", err)
+	select {
+	case r := <-asked(ctx, attempt):
+		if !errors.Is(r.err, context.DeadlineExceeded) {
+			t.Errorf("a second start while the first held the lock answered %v, want its bound", r.err)
+		}
+	case <-time.After(10 * time.Second):
+		release()
+		t.Fatal("a start held back by another waited past its bound")
 	}
 
-	// A FAILURE GUARD, never the condition: the wait above ended with its context.
-	if waited := time.Since(start); waited > 10*time.Second {
-		t.Errorf("the second start waited %v past its bound", waited)
+	// A WAITER GIVEN THE LOCK WHEN ITS HOLDER LETS GO, before its own bound.
+	waiting := asked(t.Context(), attempt)
+
+	time.Sleep(2 * agentLockPoll)
+	release()
+
+	select {
+	case r := <-waiting:
+		if r.err != nil {
+			t.Fatalf("the waiter was not given the lock once its holder let go: %v", r.err)
+		}
+
+		r.unlock()
+	case <-time.After(10 * time.Second):
+		t.Fatal("the waiter was never given the lock")
+	}
+}
+
+// AN ATTEMPT IS WITHIN THE ACCOUNT'S DIRECTORY BY WHOLE COMPONENTS, AS THE KERNEL RESOLVES
+// THEM: a child named "..attempt" is within, a sibling is not, and a link's alias of the
+// directory is the directory.
+func TestAnAttemptWithinTheStateIsJudgedByResolvedComponents(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	state := filepath.Join(root, "agent")
+
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
 	}
 
-	unlock()
-
-	again, err := lockAgentStart(t.Context(), attempt)
-	if err != nil {
-		t.Fatalf("the lock was not given once its holder let go: %v", err)
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(state, alias); err != nil {
+		t.Fatal(err)
 	}
 
-	again()
+	for name, c := range map[string]struct {
+		attempt string
+		inside  bool
+	}{
+		"a sibling":              {filepath.Join(root, "agent-attempt"), false},
+		"a child":                {filepath.Join(state, "attempt"), true},
+		"a child named ..x":      {filepath.Join(state, "..attempt"), true},
+		"the directory itself":   {state, true},
+		"through a link's alias": {filepath.Join(alias, "attempt"), true},
+	} {
+		inside, err := within(c.attempt, state)
+		if err != nil || inside != c.inside {
+			t.Errorf("%s: within = %t, %v, want %t", name, inside, err, c.inside)
+		}
+	}
 }
