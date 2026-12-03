@@ -139,9 +139,9 @@ func TestALaunchWithoutWhatItNeedsIsRefused(t *testing.T) {
 			s.Application = &provider.GoldenApplication{}
 			s.Egress = egress.Observe()
 		}, "listed network"},
-		"a workspace":      {func(s *provider.Spec) { s.Workspace = &provider.WorkspaceSpec{} }, "through LaunchWorkspace"},
-		"no registration":  {func(s *provider.Spec) { s.JITConfig = "" }, "JIT config"},
-		"no command":       {func(s *provider.Spec) { s.Command = nil }, "RunFor"},
+		"a workspace":     {func(s *provider.Spec) { s.Workspace = &provider.WorkspaceSpec{} }, "through LaunchWorkspace"},
+		"no registration": {func(s *provider.Spec) { s.JITConfig = "" }, "JIT config"},
+		"no command":      {func(s *provider.Spec) { s.Command = nil }, "RunFor"},
 		"another backend's command": {func(s *provider.Spec) {
 			s.Command = []string{"./run.sh"}
 		}, "RunFor"},

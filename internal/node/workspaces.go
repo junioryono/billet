@@ -363,8 +363,10 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 			_, err = capability[provider.GoldenBuildHolder](r.provider, "build an application's golden")
 		}
 
+		// A REFUSAL HERE ASKS THE PROVIDER, never asserts: a command replayed to a node whose
+		// rules have moved since its build was launched may find that build running.
 		if err != nil {
-			out.NothingStarted = true
+			out.NothingStarted = r.nothingStarted(ctx, name)
 
 			return err
 		}
@@ -376,7 +378,7 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		// plane held to its ceiling, never open; an empty list is GitHub's endpoints alone.
 		policy, err := buildPolicy(app)
 		if err != nil {
-			out.NothingStarted = true
+			out.NothingStarted = r.nothingStarted(ctx, name)
 
 			return err
 		}

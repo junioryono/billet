@@ -74,7 +74,7 @@ func TestAnApplicationsBuildRunsOnlyListed(t *testing.T) {
 	}{
 		"an application's build with no network": {unlisted, "runs only on a listed network"},
 		"an application's build on an open one":  {open, "runs only on a listed network"},
-		"a golden of its image alone, listed":     {plain, "a network policy"},
+		"a golden of its image alone, listed":    {plain, "a network policy"},
 	} {
 		if err := checkGoldenBuild(c.spec); err == nil || !strings.Contains(err.Error(), c.says) {
 			t.Errorf("%s: checkGoldenBuild = %v, want it refused saying %q", name, err, c.says)
