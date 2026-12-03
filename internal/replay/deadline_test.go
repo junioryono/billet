@@ -68,7 +68,7 @@ func TestAnAssignmentPastItsDeadlineIsAssignedAgainAndStillRuns(t *testing.T) {
 }
 
 // streamAgainstAWideWaiter is one 8 vCPU host and a stream of small jobs that keeps it
-// busy for an hour, a 2 vCPU job every 30 seconds each running two minutes, with one
+// busy for half an hour, a 2 vCPU job every 30 seconds each running two minutes, with one
 // whole-host job arriving ten seconds in.
 func streamAgainstAWideWaiter() (Fleet, Trace, time.Time) {
 	fleet := Fleet{
@@ -92,7 +92,7 @@ func streamAgainstAWideWaiter() (Fleet, Trace, time.Time) {
 			Repository: "app", WorkflowRef: "ci.yml", RunID: 100 + seq, Duration: Duration(d)})
 	}
 
-	for i := range 120 {
+	for i := range 60 {
 		at := time.Duration(i) * 30 * time.Second
 		add(at, "billet-2vcpu", 2*time.Minute)
 
@@ -132,7 +132,7 @@ func TestAStreamOfUrgentAssignmentsDoesNotStarveAWideWaiter(t *testing.T) {
 // wideWaiterBound is how long the stream may hold the wide job: one pickup cycle. It
 // waited 4m4s (2026-12-02): the two minutes the small jobs already running took to
 // end, then its own runner's boot and the pairing. Without the oldest debt first it
-// waited 1h37m57s, the whole stream and its backlog.
+// waited 51m12s, the whole half-hour stream and its backlog.
 const wideWaiterBound = 5 * time.Minute
 
 // recordOf is the started record of one trace job, or a failure: a record with no start

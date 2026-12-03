@@ -10,15 +10,12 @@ import (
 )
 
 const countKeptCover = `-- name: CountKeptCover :one
-SELECT CAST((SELECT COUNT(*) FROM leases l
-              WHERE l.tier = $1 AND l.phase NOT IN ('capacity','done','failed')
-                AND l.deregistered = 0) AS BIGINT) AS active,
-       CAST((SELECT COUNT(*) FROM leases l JOIN pool_runners p ON p.lease_id = l.id
-              WHERE l.tier = $1 AND l.phase NOT IN ('capacity','done','failed')
-                AND l.deregistered = 0 AND p.status <> 'idle') AS BIGINT) AS claimed,
-       CAST((SELECT COUNT(*) FROM leases l JOIN pool_runners p ON p.lease_id = l.id
-              WHERE l.tier = $1 AND l.phase NOT IN ('capacity','done','failed')
-                AND l.deregistered = 0 AND p.status = 'busy') AS BIGINT) AS busy
+SELECT CAST(COUNT(*) AS BIGINT) AS active,
+       CAST(COALESCE(SUM(CASE WHEN p.status IS NOT NULL AND p.status <> 'idle' THEN 1 ELSE 0 END), 0)
+            AS BIGINT) AS claimed,
+       CAST(COALESCE(SUM(CASE WHEN p.status = 'busy' THEN 1 ELSE 0 END), 0) AS BIGINT) AS busy
+  FROM leases l LEFT JOIN pool_runners p ON p.lease_id = l.id
+ WHERE l.tier = $1 AND l.phase NOT IN ('capacity','done','failed') AND l.deregistered = 0
 `
 
 type CountKeptCoverRow struct {
@@ -34,6 +31,10 @@ type CountKeptCoverRow struct {
 // assigned includes. A busy record whose lease has ended counts in neither: counted in the
 // second alone, it made a free runner look claimed and a kept assignment look
 // uncovered (Codex review, 2026-12-02).
+//
+// ONE SCAN of the tier's open leases, each with its pool record if it has one: it is
+// read every reconciliation of a tier holding kept assignments, and three scans were
+// as costly as reading the whole pool (2026-12-02).
 func (q *Queries) CountKeptCover(ctx context.Context, tier string) (CountKeptCoverRow, error) {
 	row := q.db.QueryRowContext(ctx, countKeptCover, tier)
 	var i CountKeptCoverRow

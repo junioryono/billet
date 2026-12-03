@@ -67,14 +67,8 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 	l.loadKept(ctx)
 
 	checked := l.clock()
-	cover := keptCover{desired: desired}
 
-	if read, err := l.alloc.KeptCover(ctx, l.tier); err != nil {
-		l.log.Warn("could not count what covers this tier's kept assignments; none buys out of turn "+
-			"until it is counted", "tier", l.tier, "error", err)
-	} else {
-		cover.known, cover.active, cover.claimed, cover.busy = true, read.Active, read.Claimed, read.Busy
-	}
+	cover := l.readKeptCover(ctx, desired)
 
 	// PUBLISHED AS READ, BEFORE ANY PURCHASE: another tier must not go past this one on
 	// what it last said while this pass buys (Codex review, 2026-12-02). A pass a
@@ -175,11 +169,7 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 		// AND WHAT COVERS THE KEPT ASSIGNMENTS, read again, or a launch that failed and
 		// handed its lease back would be published as covering one (Codex review,
 		// 2026-12-02).
-		if read, err := l.alloc.KeptCover(ctx, l.tier); err == nil {
-			cover.known, cover.active, cover.claimed, cover.busy = true, read.Active, read.Claimed, read.Busy
-		} else {
-			cover.known = false
-		}
+		cover = l.readKeptCover(ctx, desired)
 	}
 
 	// WHAT THIS TIER STILL WANTS, recorded for the order. Demand that is met, or
@@ -229,6 +219,7 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 
 	surplus := active - desired
 	if surplus <= 0 {
+		claims := l.offline.claims
 		l.retireOfflineMembers(ctx, runners)
 
 		// A RUNNER RETIRED FOR BEING OFFLINE may have been one the count above
@@ -243,10 +234,13 @@ func (l *Listener) reconcilePool(ctx context.Context, desired int) error {
 			l.recountDemand(ctx, desired)
 		}
 
-		// AND WHAT COVERS ITS KEPT ASSIGNMENTS, whatever a retirement claimed or failed
-		// to say it claimed: a retired runner covered one, which may now be uncovered,
-		// owed and urgent (Codex review, 2026-12-02).
-		l.refreshKept(ctx, cover, true)
+		// AND WHAT COVERS ITS KEPT ASSIGNMENTS after a retirement was claimed or tried,
+		// whatever its claim answered: a retired runner covered one, which may now be
+		// uncovered, owed and urgent (Codex review, 2026-12-02). Only then: read every
+		// pass, it was a fifth of a contended replay's reads (2026-12-02).
+		if l.offline.claims != claims {
+			l.refreshKept(ctx, cover, true)
+		}
 
 		return nil
 	}

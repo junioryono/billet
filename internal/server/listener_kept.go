@@ -38,6 +38,9 @@ type keptBook struct {
 	// wake and wakeAt are the armed timer and when it fires.
 	wake   *time.Timer
 	wakeAt time.Time
+	// coverReads counts the ledger reads of what covers the rows, which a tier keeping
+	// none makes none of.
+	coverReads int
 }
 
 // keptCover is what a tier's runners and GitHub's count say of its kept assignments,
@@ -59,6 +62,38 @@ func (l *Listener) keptSet() alloc.KeptSet {
 	return alloc.KeptSet{Target: l.githubTarget, ScaleSetID: l.scaleSetID}
 }
 
+// readKeptCover reads what covers the tier's kept assignments against GitHub's count of
+// what it is assigned, desired: unknown, and said, when it cannot be read.
+//
+// NOTHING KEPT, NOTHING READ: with the rows read and none of them, no runner can leave
+// one uncovered, so the cover is known without asking the ledger. It is read up to
+// three times a reconciliation, which runs before every poll, and a deployment on
+// offers, or a tier whose assignments were all taken, keeps none (#950's replay suite
+// ran 26 to 36% slower in the race suite while it read it regardless, 2026-12-02).
+func (l *Listener) readKeptCover(ctx context.Context, desired int) keptCover {
+	cover := keptCover{desired: desired}
+
+	if l.kept.loaded && len(l.kept.rows) == 0 {
+		cover.known = true
+
+		return cover
+	}
+
+	l.kept.coverReads++
+
+	read, err := l.alloc.KeptCover(ctx, l.tier)
+	if err != nil {
+		l.log.Warn("could not count what covers this tier's kept assignments; none buys out of turn "+
+			"until it is counted", "tier", l.tier, "error", err)
+
+		return cover
+	}
+
+	cover.known, cover.active, cover.claimed, cover.busy = true, read.Active, read.Claimed, read.Busy
+
+	return cover
+}
+
 // refreshKept reads again what covers the tier's kept assignments and publishes the
 // debt, after the runners that cover it may have changed since this pass published
 // published. After a retirement may have happened (retired) it also arms the wake, and
@@ -67,11 +102,7 @@ func (l *Listener) keptSet() alloc.KeptSet {
 // Only MORE: what the pass already published it already tried to buy for, and a wake
 // for it would spin the loop on a refusal that persists.
 func (l *Listener) refreshKept(ctx context.Context, published keptCover, retired bool) {
-	cover := keptCover{desired: published.desired}
-
-	if read, err := l.alloc.KeptCover(ctx, l.tier); err == nil {
-		cover.known, cover.active, cover.claimed, cover.busy = true, read.Active, read.Claimed, read.Busy
-	}
+	cover := l.readKeptCover(ctx, published.desired)
 
 	l.publishKept(cover)
 
