@@ -748,7 +748,8 @@ const uapiReply = "errno=0\n\n"
 func uapiPython(path, reqExpr string) string {
 	return "import base64,socket,sys,time\nreq=" + reqExpr + "\nwant=b'errno=0\\n\\n'\n" +
 		"end=time.monotonic()+10\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(10)\n" +
-		"s.connect('" + path + "')\ns.sendall(req)\ns.shutdown(socket.SHUT_WR)\nbuf=b''\n" +
+		"s.connect('" + path + "')\ns.settimeout(max(0.001,end-time.monotonic()))\ns.sendall(req)\n" +
+		"s.shutdown(socket.SHUT_WR)\nbuf=b''\n" +
 		"while len(buf)<=len(want):\n  left=end-time.monotonic()\n  if left<=0: sys.exit(1)\n" +
 		"  s.settimeout(left)\n  c=s.recv(len(want)+1-len(buf))\n  if not c: break\n  buf+=c\n" +
 		"sys.exit(0 if buf==want else 1)\n"
@@ -1171,10 +1172,16 @@ func startTunnelPeer(t *testing.T, wg, base, tag string) *tunnelPeerHost {
 	cmd := exec.Command("ip", append([]string{"netns", "exec", pr.ns, //nolint:noctx // ended by its handle, not a context
 		"python3", "-I", script, pr.dir, filepath.Join(pr.dir, "requests.log")}, listeners...)...)
 
-	ready, err := cmd.StdoutPipe()
+	// A PIPE OF THE TEST'S OWN, not StdoutPipe: Wait closes a StdoutPipe when the server
+	// exits, which could be before DRAINED is read. Here the reader holds its end to EOF.
+	ready, writer, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	t.Cleanup(func() { _ = ready.Close() })
+
+	cmd.Stdout = writer
 
 	stderr := filepath.Join(t.TempDir(), "peer-server.err")
 
@@ -1187,6 +1194,11 @@ func startTunnelPeer(t *testing.T, wg, base, tag string) *tunnelPeerHost {
 
 	cmd.Stderr = errFile
 	pr.server = startHeld(t, "the peer's HTTP server", cmd)
+
+	// THE SERVER HOLDS ITS OWN COPY; with this one closed, the reader sees EOF when it exits.
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
 	pr.server.grace = 30 * time.Second
 
 	// failed is the server's own standard error, the test's process and not a guest's.
