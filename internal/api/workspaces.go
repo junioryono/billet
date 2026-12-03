@@ -156,6 +156,8 @@ var (
 	refuseNoWorkspace = &Refusal{http.StatusNotFound, CodeNotFound, "no such workspace"}
 	refuseUnreadable  = &Refusal{http.StatusServiceUnavailable, CodeUnavailable,
 		"the workspace could not be read just now; try again"}
+	refuseGrantEnded = &Refusal{http.StatusUnauthorized, CodeUnauthenticated,
+		"this request's sign-in ended while it was answered; sign in again"}
 )
 
 // owner is the person a grant acts for, or why it may not act on workspaces at all.
@@ -253,7 +255,70 @@ func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (Wo
 		return WorkspaceResponse{}, refused
 	}
 
-	return workspaceResponse(&ws), nil
+	resp := workspaceResponse(&ws)
+	resp.Agent = o.agentOf(ctx, ws)
+
+	// A REQUEST THAT ENDED WHILE ITS GUEST WAS ASKED IS ANSWERED NOTHING OF THE WORKSPACE: its
+	// grant may have ended (a revocation, a proxy's token expiring), and the answer was read
+	// for it before. THE GRANT ITSELF IS ASKED, since its end reaches a request bound to it
+	// only on a goroutine of its own, AND BOTH DEADLINES AGAINST THE CLOCK, since a deadline
+	// passes before the timer that says so has run.
+	if refused := afterRead(ctx, g, time.Now()); refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	return resp, nil
+}
+
+// afterRead is why a show read for g in ctx may not be answered at now, or nil. THE GRANT IS
+// ASKED ONCE, AND FIRST: one that ended is refused as unauthenticated, never asked to try
+// again, since a retry would only be refused then; a request that ended is unreadable.
+func afterRead(ctx context.Context, g *webauth.Grant, now time.Time) *Refusal {
+	if !g.HoldsAt(now) {
+		return refuseGrantEnded
+	}
+
+	if d, ok := ctx.Deadline(); (ok && !now.Before(d)) || ctx.Err() != nil {
+		return refuseUnreadable
+	}
+
+	return nil
+}
+
+// stillAuthorised says a request and its grant both still hold at now: neither ended, and
+// neither's deadline passed by the clock.
+func stillAuthorised(ctx context.Context, g *webauth.Grant, now time.Time) bool {
+	return afterRead(ctx, g, now) == nil
+}
+
+// AgentState is what a workspace's coding agent is doing, as its guest reports it (#1324).
+type AgentState = apiwire.AgentState
+
+// AgentStateReader is a backend that reads what a running workspace's coding agent is
+// doing, as its guest reports it (#1324): bounded, and never an error, so a guest that is
+// slow or absent is an unknown read and never keeps the workspace from being shown. A
+// backend without it shows every agent's state unknown.
+type AgentStateReader interface {
+	AgentState(ctx context.Context, ws workspace.Workspace) AgentState
+}
+
+// agentOf is ws's agent's state for its show: none for a workspace that does not run, and
+// the backend's read, labelled the guest's, for one that does.
+func (o *WorkspaceOps) agentOf(ctx context.Context, ws workspace.Workspace) *AgentState {
+	if ws.State != workspace.StateRunning || ws.CurrentCompute == "" {
+		return nil
+	}
+
+	reader, ok := o.ws.(AgentStateReader)
+	if !ok {
+		return &AgentState{Read: apiwire.AgentUnknown, Why: apiwire.AgentWhyNotOffered,
+			ReportedBy: apiwire.AgentReportedByGuest}
+	}
+
+	state := reader.AgentState(ctx, ws)
+	state.ReportedBy = apiwire.AgentReportedByGuest
+
+	return &state
 }
 
 // Attachable is one of the grant's person's workspaces that runs now, which they may
