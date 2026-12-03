@@ -139,14 +139,7 @@ func TestRealFirecrackerAGuestsTunnelIsJudgedByItsEgress(t *testing.T) { //nolin
 	// THE TRUSTED GUEST, through its terminal.
 	trusted := provider.InstanceName(env.lease)
 
-	t.Cleanup(func() {
-		ctx, cancel := teardownContext(t)
-		defer cancel()
-
-		if _, err := p.Destroy(ctx, trusted); err != nil {
-			t.Errorf("cleanup the trusted guest: %v", err)
-		}
-	})
+	t.Cleanup(func() { destroyWithin(t, p, trusted, "cleanup the trusted guest") })
 
 	if _, err := p.Launch(t.Context(), provider.Spec{
 		Name: trusted, Image: env.image, VCPU: 2, Memory: 1 * config.GiB, Command: []string{"sleep", "1800"},
@@ -156,6 +149,10 @@ func TestRealFirecrackerAGuestsTunnelIsJudgedByItsEgress(t *testing.T) { //nolin
 	}
 
 	session := awaitTerminal(t, p, trusted)
+
+	// EACH GUEST'S TAP IS ON ITS TRUST'S BRIDGE: counted after each launch, so a trusted
+	// guest on the untrusted bridge, or the reverse, fails here.
+	bridgesHold(t, map[string]int{cfg.Bridge: 1, cfg.UntrustedBridge: 0})
 
 	// /dev/net/tun IS THERE FROM THE GUEST'S BOOT, devtmpfs's: a character device 10:200.
 	if out, status := tunnelRun(t, session, "read /dev/net/tun", "stat -c '%F %t:%T' /dev/net/tun"); status != 0 ||
@@ -194,14 +191,7 @@ func TestRealFirecrackerAGuestsTunnelIsJudgedByItsEgress(t *testing.T) { //nolin
 	// THE UNTRUSTED CI JOB, whose own job runs the probes; read on the host.
 	untrusted := provider.InstanceName(freshLease(t))
 
-	t.Cleanup(func() {
-		ctx, cancel := teardownContext(t)
-		defer cancel()
-
-		if _, err := p.Destroy(ctx, untrusted); err != nil {
-			t.Errorf("cleanup the untrusted guest: %v", err)
-		}
-	})
+	t.Cleanup(func() { destroyWithin(t, p, untrusted, "cleanup the untrusted guest") })
 
 	if _, err := p.Launch(t.Context(), provider.Spec{
 		Name: untrusted, Image: env.image, VCPU: 2, Memory: 1 * config.GiB,
@@ -211,12 +201,7 @@ func TestRealFirecrackerAGuestsTunnelIsJudgedByItsEgress(t *testing.T) { //nolin
 		t.Fatalf("Launch the untrusted guest: %v", err)
 	}
 
-	// EACH GUEST'S TAP IS ON ITS TRUST'S BRIDGE, read while both run.
-	for bridge, want := range map[string]int{cfg.Bridge: 1, cfg.UntrustedBridge: 1} {
-		if got := tapsOn(t, bridge); got != want {
-			t.Fatalf("bridge %s holds %d guest taps while both guests run, want %d", bridge, got, want)
-		}
-	}
+	bridgesHold(t, map[string]int{cfg.Bridge: 1, cfg.UntrustedBridge: 1})
 
 	untrustedNet := netip.MustParsePrefix(untrustedSubnet + ".0/24")
 	fromUntrusted := func(a netip.Addr) bool { return untrustedNet.Contains(a) }
@@ -288,19 +273,25 @@ func TestRealFirecrackerAGuestsTunnelIsJudgedByItsEgress(t *testing.T) { //nolin
 			}
 		}
 
-		// AND NOTHING ELSE AT THE UNLISTED ADDRESS: each guest's probes have ports of their
-		// own, so another guest's port in this record is a refusal recorded against the wrong
-		// tap.
-		own := map[uint16]bool{}
+		// AND NOTHING ELSE AT THE UNLISTED ADDRESS: each guest's TCP probes have ports of
+		// their own, so another guest's in this record is a refusal recorded against the wrong
+		// tap. WireGuard's UDP 51820 is both guests', and each tap's own is held by the check
+		// above.
+		type entry struct {
+			protocol string
+			port     uint16
+		}
+
+		own := map[entry]bool{}
 		for _, want := range guest.wants {
-			own[want.Port] = true
+			own[entry{want.Protocol, want.Port}] = true
 		}
 
 		for _, d := range rec.Denied {
 			switch {
 			case d.Addr == netip.MustParseAddr(tunnelListed):
 				t.Errorf("%s's tap refused the listed address: %+v", guest.name, d)
-			case d.Addr == unlisted && !own[d.Port]:
+			case d.Addr == unlisted && !own[entry{d.Protocol, d.Port}]:
 				t.Errorf("%s's tap recorded a refusal another guest made: %+v", guest.name, d)
 			}
 		}
@@ -423,6 +414,17 @@ func peerURL(addr string, port uint16, tag string) string {
 
 func listedAt() netip.AddrPort {
 	return netip.AddrPortFrom(netip.MustParseAddr(tunnelListed), portListed)
+}
+
+// bridgesHold fails the test unless each bridge holds the number of guest taps given.
+func bridgesHold(t *testing.T, want map[string]int) {
+	t.Helper()
+
+	for bridge, n := range want {
+		if got := tapsOn(t, bridge); got != n {
+			t.Fatalf("bridge %s holds %d guest taps, want %d", bridge, got, n)
+		}
+	}
 }
 
 // tapsOn counts the guest taps a bridge holds.
@@ -625,8 +627,11 @@ func tunnelKey(t *testing.T) tunnelKeyPair {
 	return tunnelKeyPair{priv: hex.EncodeToString(k.Bytes()), pub: hex.EncodeToString(k.PublicKey().Bytes())}
 }
 
-// wireGuardSocket is where WireGuard-go keeps iface's control socket, in the host's /run.
-func wireGuardSocket(iface string) string { return "/var/run/wireguard/" + iface + ".sock" }
+// wireGuardDir is where WireGuard-go keeps its control sockets, in the host's /run.
+const wireGuardDir = "/var/run/wireguard"
+
+// wireGuardSocket is where WireGuard-go keeps iface's control socket.
+func wireGuardSocket(iface string) string { return wireGuardDir + "/" + iface + ".sock" }
 
 // startWireGuard runs WireGuard-go in the foreground as iface in namespace ns, held by its
 // handle, and waits for its control socket. The socket must not be there before; at cleanup,
@@ -637,6 +642,19 @@ func startWireGuard(t *testing.T, wg, ns, iface, what string) {
 	sock := wireGuardSocket(iface)
 	if _, err := os.Lstat(sock); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("%s is there before this test made it, or could not be read (%v)", sock, err)
+	}
+
+	// THE DIRECTORY, WHEN WIREGUARD-GO MAKES IT HERE, IS REMOVED LAST, and only empty:
+	// another process's socket in it keeps it.
+	if _, err := os.Lstat(wireGuardDir); errors.Is(err, fs.ErrNotExist) {
+		t.Cleanup(func() {
+			if err := os.Remove(wireGuardDir); err != nil && !errors.Is(err, fs.ErrNotExist) &&
+				!errors.Is(err, syscall.ENOTEMPTY) {
+				t.Errorf("cleanup: remove %s: %v", wireGuardDir, err)
+			}
+		})
+	} else if err != nil {
+		t.Fatalf("read %s: %v", wireGuardDir, err)
 	}
 
 	logFile, err := os.Create(filepath.Join(t.TempDir(), iface+".log"))
@@ -955,7 +973,27 @@ func startTunnelPeer(t *testing.T, wg, tag string) *tunnelPeerHost {
 		t.Fatal(err)
 	}
 
+	stderr := filepath.Join(t.TempDir(), "peer-server.err")
+
+	errFile, err := os.Create(stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = errFile.Close() })
+
+	cmd.Stderr = errFile
 	pr.server = startHeld(t, "the peer's HTTP server", cmd)
+
+	// failed is the server's own standard error, the test's process and not a guest's.
+	failed := func() string {
+		raw, err := os.ReadFile(stderr)
+		if err != nil {
+			return "its standard error could not be read: " + err.Error()
+		}
+
+		return string(raw)
+	}
 
 	line := make(chan string, 1)
 
@@ -967,10 +1005,10 @@ func startTunnelPeer(t *testing.T, wg, tag string) *tunnelPeerHost {
 	select {
 	case s := <-line:
 		if s != "READY\n" {
-			t.Fatalf("the peer's HTTP server did not bind every listener: %q", s)
+			t.Fatalf("the peer's HTTP server did not bind every listener: %q\n%s", s, failed())
 		}
 	case <-time.After(30 * time.Second):
-		t.Fatal("the peer's HTTP server did not say it was ready within 30 seconds")
+		t.Fatalf("the peer's HTTP server did not say it was ready within 30 seconds\n%s", failed())
 	}
 
 	return pr
