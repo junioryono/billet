@@ -54,6 +54,41 @@ type fakeViews struct {
 	// bytes the reads before it took; consumed counts them.
 	readEntered func(consumed int)
 	consumed    int
+	// origins are each session's embed origins, originsErr what their read answers in
+	// their place, originsLate how long that read takes, whatever its context says, and
+	// originsAsked counts the reads.
+	origins      map[string][]string
+	originsErr   error
+	originsLate  time.Duration
+	originsAsked int
+	// originsGate, when set, holds every read until it is closed, whatever its context
+	// says, and originsDone counts the reads that returned.
+	originsGate chan struct{}
+	originsDone int
+}
+
+func (f *fakeViews) EmbedOrigins(_ context.Context, id string) ([]string, error) {
+	f.mu.Lock()
+	f.originsAsked++
+	late, err, origins, gate := f.originsLate, f.originsErr, f.origins[id], f.originsGate
+	f.mu.Unlock()
+
+	defer func() {
+		f.mu.Lock()
+		f.originsDone++
+		f.mu.Unlock()
+	}()
+
+	// AN ANSWER THAT COMES LATE, AND WHOLE: the edge must refuse it by the time itself.
+	time.Sleep(late)
+
+	if gate != nil {
+		<-gate
+	}
+
+	// A FAILED READ ANSWERS WHAT IT HOLDS BESIDE ITS ERROR: the edge must refuse it by the
+	// error, not by an empty list.
+	return append([]string{}, origins...), err
 }
 
 func (f *fakeViews) Now() time.Time {
@@ -230,9 +265,14 @@ func newViewRigIn(t *testing.T, base context.Context, input bool) *viewRig {
 	srv, err := New(base, Options{Origin: origin, Secure: true, Lifetime: 12 * time.Hour,
 		Recheck: 5 * time.Minute, Served: webauth.NewScope([]string{"acme"}, nil), Store: r.store, GitHub: r.gh,
 		API: r.api, Schema: []byte(`{}`), Now: r.clock.Now, Log: slog.New(slog.DiscardHandler),
-		Applications: &ApplicationOptions{Store: r.keys}, Views: views})
+		Applications: &ApplicationOptions{Store: r.keys}, Views: views, ViewBandwidth: 3 << 20})
 	if err != nil {
 		t.Fatalf("New: %v", err)
+	}
+
+	// THE BUDGET A VIEW IS PACED TO IS THE ONE THE EDGE WAS GIVEN, not the default.
+	if srv.views.budget != 3<<20 {
+		t.Fatalf("the views are paced to %d bytes a second, want the %d the edge was given", srv.views.budget, 3<<20)
 	}
 
 	r.srv, r.h = srv, srv.Handler()

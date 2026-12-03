@@ -999,6 +999,10 @@ type recordedRun struct {
 type harness struct {
 	p    *Provider
 	disk *fakeDisk
+	// receiver is every guest's secrets' receiver in a checkout harness, which a
+	// workspace's repository token is pushed to (#1191); receiverOn replaces it with one
+	// that reads what each guest had been told.
+	receiver *fakeReceiver
 
 	mu   sync.Mutex
 	runs []recordedRun

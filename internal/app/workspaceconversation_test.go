@@ -389,10 +389,10 @@ func TestAConversationKeptInAnotherBackendsHomeIsNotResumed(t *testing.T) {
 }
 
 // A RESUMED CONVERSATION IS NEVER SENT TO A PROCESS THAT CANNOT BE TOLD (#1037): placement
-// takes it only to a node at ResumeWire; one whose process there is now older (a node
-// rolled back after it registered) is ended before anything is fetched or minted for it,
-// saying why, while it was handed to no host; and a new conversation goes to such a
-// process as before, without the fields it does not read.
+// takes it only to a node at ResumeWire, and any create only to one at the token's
+// receiver's wire, above it (#1191); one whose process there is now older (a node rolled
+// back after it registered) is ended before anything is fetched or minted for it, saying
+// why, while it was handed to no host.
 func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 	t.Parallel()
 
@@ -409,38 +409,16 @@ func TestAResumeIsNeverSentWhereItsAgentCannotBeTold(t *testing.T) {
 	}
 
 	// PLACED ONLY ON A NODE THAT CAN BE TOLD: the ledger's node below ResumeWire takes none,
-	// though it takes an ordinary create.
+	// nor, below the token's receiver's wire, which is above ResumeWire, an ordinary create
+	// either (#1191).
 	registerAt(t, a, wire, nodeapi.VersionWorkspaceClone-1)
 	passes(t, ctl, 2)
 
-	wire.mu.Lock()
-	wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceClone - 1}
-	wire.mu.Unlock()
-
-	plain, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme",
-		Repository: "acme/web", Name: "plain", By: "octocat", GoldenID: first.GoldenID, OwnerID: provedOctocat.User})
-	if err != nil {
-		t.Fatalf("an ordinary create on a node below ResumeWire: %v", err)
+	if _, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme",
+		Repository: "acme/web", Name: "plain", By: "octocat", GoldenID: first.GoldenID,
+		OwnerID: provedOctocat.User}); !errors.Is(err, alloc.ErrNoCapacity) {
+		t.Fatalf("an ordinary create with only a node below the receiver's wire answered %v, want no capacity", err)
 	}
-
-	passes(t, ctl, 2)
-
-	// STARTED THERE, ON A CONVERSATION OF ITS OWN.
-	if row := workspaceRow(t, a, plain.ID); row.State != workspace.StateRunning {
-		t.Fatalf("an ordinary create on a node below ResumeWire is %s, want running", row.State)
-	}
-
-	if got := lastStart(t, wire, nodeapi.CommandWorkspaceLaunch); got.AgentConversation != plain.Conversation ||
-		got.AgentResume {
-		t.Fatalf("the ordinary start carried conversation %q (resume %t), want its own begun",
-			got.AgentConversation, got.AgentResume)
-	}
-
-	removeWorkspace(t, ctl, a, plain.ID)
-
-	wire.mu.Lock()
-	wire.wires = nil
-	wire.mu.Unlock()
 
 	if _, err := ctl.Create(ctx, resumeReq("unplaced")); !errors.Is(err, alloc.ErrNoCapacity) {
 		t.Fatalf("a resume with only a node below ResumeWire answered %v, want no capacity", err)

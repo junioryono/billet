@@ -1872,7 +1872,9 @@ func TestAHostThatForksAndDoesNotSuspendIsGivenForksOnly(t *testing.T) {
 
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = ForksWireVersion, ForksWireVersion
+	// AT THE WORKSPACES' OWN WIRE TOO, which is above the forks' (#1191).
+	wire := max(ForksWireVersion, WorkspaceWireVersion)
+	reg.WireMax, reg.WireVersion = wire, wire
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 	reg.ForksWorkspaces = true
 

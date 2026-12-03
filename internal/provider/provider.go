@@ -268,6 +268,10 @@ type Instance struct {
 	// guest (#1008); the zero value for a launch that carried none, or whose guest holds
 	// it.
 	Secrets SecretsOutcome
+	// TokenUnsupported is a workspace's launch whose guest holds no repository token
+	// (#1191), its checkout marked already by an earlier billet, so it is left running and
+	// handed none; false for a launch that carried no token, or whose guest holds it.
+	TokenUnsupported bool
 
 	// Running reports whether the instance is still executing.
 	//

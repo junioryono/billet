@@ -744,7 +744,14 @@ func (h *hub) pollFocus(ctx context.Context) {
 
 	h.world = world
 
-	if f := parseFocus(answer.Result.Value); f != h.focus {
+	// THE FIELD NAMES ITS DOCUMENT: a new document's field is told even when it is of the
+	// same kind as the last one's.
+	f := parseFocus(answer.Result.Value)
+	if f.Tag != "" {
+		f.Page, f.Doc = page.target, page.doc
+	}
+
+	if f != h.focus {
 		h.focus = f
 		h.tellFocusLocked()
 	}

@@ -246,8 +246,12 @@ func (c *Controller) withdrawSecrets(ctx context.Context, ws workspace.Workspace
 
 	c.secretsDelivered(ctx, ws, cmp, st, deliveries, res.Workspace)
 
+	// A REMOVAL ANSWERED BUT NOT PROVED (a guest that kept a newer set, or runs no receiver)
+	// is asked again at a pace of its own, never twice in one pass.
 	if st.secretsCleared {
 		st.withdrawOwed = false
+	} else {
+		st.withdrawAt = c.now().Add(st.wait(c.now()))
 	}
 
 	return nil

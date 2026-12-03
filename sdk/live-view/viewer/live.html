@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Live view</title>
+<link rel="stylesheet" href="/browser/live-view/live.css">
+<script type="module" src="/browser/live-view/boot.js"></script>
+</head>
+<body tabindex="-1">
+<main id="stage" aria-label="The browser session's screen">
+<div id="surface" tabindex="0"><canvas id="screen" aria-label="The page the session shows"></canvas></div>
+</main>
+<div id="bar">
+<span id="status" role="status" aria-live="polite"></span>
+<select id="pages" aria-label="The page to watch"></select>
+<button id="keyboard" type="button" aria-label="Type into the page's field">Keyboard</button>
+</div>
+<div id="mirror"><label for="mirror-field"></label></div>
+<div id="ended" role="alert"><p></p></div>
+</body>
+</html>

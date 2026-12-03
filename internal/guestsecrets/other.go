@@ -28,6 +28,11 @@ type Store struct {
 // Apply refuses: no set is held outside a Linux guest.
 func (s *Store) Apply(Set) Answer { return Answer{Outcome: Refused, Reason: ReasonStore} }
 
+// HoldToken refuses: no token is held outside a Linux guest.
+func (s *Store) HoldToken([]byte) TokenAnswer {
+	return TokenAnswer{Outcome: TokenRefused, Reason: TokenReasonStore}
+}
+
 // Place refuses outside a Linux guest.
 func (s *Store) Place(string) (int, error) { return 0, errNotLinux }
 

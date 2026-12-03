@@ -77,9 +77,16 @@ func (n *WorkspaceNetwork) UnmarshalYAML(value *yaml.Node) error {
 func CheckWorkspaceNetwork(where string, allow []string, ports []uint16) []error {
 	var errs []error
 
+	// PAST ITS BOUND A LIST IS REFUSED WHOLE, and none of its entries read or quoted: a
+	// refusal's words stay as short as the bound they name.
 	if len(allow) > MaxEgressEntries {
-		errs = append(errs, fmt.Errorf("%s.egress.allow has %d entries, over the %d a workspace may have", where,
-			len(allow), MaxEgressEntries))
+		return []error{fmt.Errorf("%s.egress.allow has %d entries, over the %d a workspace may have", where,
+			len(allow), MaxEgressEntries)}
+	}
+
+	if len(ports) > MaxPreviewPorts {
+		return []error{fmt.Errorf("%s.preview_ports has %d ports, over the %d a workspace may have", where,
+			len(ports), MaxPreviewPorts)}
 	}
 
 	for i, raw := range allow {
@@ -88,11 +95,6 @@ func CheckWorkspaceNetwork(where string, allow []string, ports []uint16) []error
 		} else if slices.Contains(allow[:i], raw) {
 			errs = append(errs, fmt.Errorf("%s.egress.allow lists %q twice", where, raw))
 		}
-	}
-
-	if len(ports) > MaxPreviewPorts {
-		errs = append(errs, fmt.Errorf("%s.preview_ports has %d ports, over the %d a workspace may have", where,
-			len(ports), MaxPreviewPorts))
 	}
 
 	for i, port := range ports {

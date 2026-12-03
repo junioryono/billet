@@ -8,7 +8,9 @@
 // CAP_NET_BIND_SERVICE, and answers the host's CID alone; the node reaches it through
 // the jail's own vsock socket, and only once the fork is recorded proved unique and
 // released. One exchange is one set: "set <length>" and the set's JSON, answered by one
-// line, "applied <unplaced>", "superseded" or "refused <reason>".
+// line, "applied <unplaced>", "superseded" or "refused <reason>". The same port takes the
+// owner's home (home.go) and the workspace's repository token (token.go), each an exchange
+// of its own.
 //
 // WHAT THE RECEIVER SAYS IS ITS GUEST'S WORD, and decides nothing but that guest's own
 // state: a node never quotes it, and reads anything it does not know as could-not-tell.
@@ -377,22 +379,27 @@ func Push(ctx context.Context, stream io.ReadWriter, set Set) (Answer, error) {
 }
 
 // Handlers are what a receiver does with each kind of exchange: Set applies a
-// workspace's secrets, and Home mounts its owner's home (#513). A nil Home refuses
-// every home as one this guest does not take.
+// workspace's secrets, Home mounts its owner's home (#513), and Token holds its repository
+// token (#1191). A nil Home or Token refuses every one as one this guest does not take.
 type Handlers struct {
-	Set  func(Set) Answer
-	Home func(document []byte) HomeAnswer
+	Set   func(Set) Answer
+	Home  func(document []byte) HomeAnswer
+	Token func(document []byte) TokenAnswer
 }
 
 // Receive reads one exchange from stream and writes its handler's answer to it: the
 // receiver's half. A set it cannot read or the rules refuse is refused without its
-// handler being asked, and a frame of neither kind is answered as a malformed set.
+// handler being asked, and a frame of no kind it knows is answered as a malformed set.
 func Receive(stream io.ReadWriter, h Handlers) error {
 	r := bufio.NewReaderSize(stream, 64<<10)
 
 	header, err := readLine(r)
 	if err == nil && strings.HasPrefix(header, frameHome+" ") {
 		return receiveHome(stream, r, header, h.Home)
+	}
+
+	if err == nil && strings.HasPrefix(header, frameToken+" ") {
+		return receiveToken(stream, r, header, h.Token)
 	}
 
 	var set Set
