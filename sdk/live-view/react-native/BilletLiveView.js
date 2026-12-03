@@ -14,13 +14,14 @@
 // token, mount another (give it a new React key), so a token never reaches a page it
 // was not minted for.
 
-import React, { useCallback, useEffect, useMemo, useRef } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { WebView } from "react-native-webview";
 
 import { isViewer, openScript, parseEvent, viewerURL } from "./protocol";
 
 // READY_WAIT is how long the page has to say it is ready before the view ends as
-// unavailable and its token is dropped.
+// unavailable and its token is dropped, and then how long it has from the hand-off to
+// say it connected or ended.
 const READY_WAIT = 20000;
 
 export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
@@ -34,6 +35,10 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
   const handler = useRef(onEvent);
   handler.current = onEvent;
   const url = useMemo(() => viewerURL(viewer.current), []);
+  const connectTimer = useRef(0);
+  // OVER once this component ended the view itself: the WebView goes with it, so a view
+  // the application was told had ended is not still showing, or still holding input.
+  const [over, setOver] = useState(false);
 
   const tell = useCallback((ev) => {
     if (handler.current) {
@@ -41,44 +46,50 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
     }
   }, []);
 
-  // A HAND-OFF THAT CANNOT HAPPEN ends the view, once, and its token goes.
+  // END HERE: the one ending this component gives, once, its token and its WebView gone.
+  const endHere = useCallback((why) => {
+    pending.current = null;
+    if (stage.current === "ended") {
+      return;
+    }
+    stage.current = "ended";
+    clearTimeout(connectTimer.current);
+    setOver(true);
+    tell({ type: "ended", why, code: 0 });
+  }, [tell]);
+
+  // A HAND-OFF THAT CANNOT HAPPEN ends the view as unavailable.
   const fail = useCallback(() => {
     pending.current = null;
     if (stage.current === "waiting") {
-      stage.current = "ended";
-      tell({ type: "ended", why: "unavailable", code: 0 });
+      endHere("unavailable");
     }
-  }, [tell]);
+  }, [endHere]);
 
-  // A WEBVIEW WHOSE PAGE DIED after the hand-off ends the view, once; before it, as fail.
+  // A WEBVIEW WHOSE PAGE DIED after the hand-off ends the view as lost; before it, as fail.
   const lost = useCallback(() => {
-    pending.current = null;
     if (stage.current === "waiting") {
       fail();
       return;
     }
-    if (stage.current === "handed" || stage.current === "open") {
-      stage.current = "ended";
-      tell({ type: "ended", why: "lost", code: 0 });
-    }
-  }, [fail, tell]);
+    endHere("lost");
+  }, [fail, endHere]);
 
-  // THE DEADLINE runs until the page says it connected or ended, not only until the token
-  // is injected: an injection that landed in a document reloaded meanwhile reaches no
-  // opener, and the view then ends rather than waiting forever. It is cancelled by the
-  // effect's cleanup alone: a cleanup that React replays (Strict Mode) leaves the token
-  // where it is, and the effect's next run starts the deadline again.
+  // THE READY DEADLINE, cancelled by the effect's cleanup alone: a cleanup that React
+  // replays (Strict Mode) leaves the token where it is, and the effect's next run starts
+  // the deadline again. The connect deadline is started at the hand-off, so a page that
+  // was ready late still has its whole time to connect.
   useEffect(() => {
     const timer = setTimeout(() => {
       if (stage.current === "waiting") {
         fail();
-      } else if (stage.current === "handed") {
-        stage.current = "ended";
-        tell({ type: "ended", why: "unavailable", code: 0 });
       }
     }, READY_WAIT);
-    return () => clearTimeout(timer);
-  }, [fail, tell]);
+    return () => {
+      clearTimeout(timer);
+      clearTimeout(connectTimer.current);
+    };
+  }, [fail]);
 
   const onMessage = useCallback((e) => {
     const { data, url: from } = e.nativeEvent;
@@ -93,8 +104,7 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
     if (ev.type === "ready") {
       // A SECOND READY is a page that reloaded after its token went: it holds none now.
       if (stage.current === "handed" || stage.current === "open") {
-        stage.current = "ended";
-        tell({ type: "ended", why: "lost", code: 0 });
+        endHere("lost");
         return;
       }
       if (stage.current !== "waiting") {
@@ -107,6 +117,14 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       }
       pending.current = null;
       stage.current = "handed";
+      // THE CONNECT DEADLINE: an injection that landed in a document reloaded meanwhile
+      // reaches no opener, and the view then ends rather than waiting forever.
+      clearTimeout(connectTimer.current);
+      connectTimer.current = setTimeout(() => {
+        if (stage.current === "handed") {
+          endHere("unavailable");
+        }
+      }, READY_WAIT);
       webview.current.injectJavaScript(script);
       return;
     }
@@ -115,13 +133,15 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
     }
     if (ev.type === "connected") {
       stage.current = "open";
+      clearTimeout(connectTimer.current);
     } else if (ev.type === "ended") {
       stage.current = "ended";
+      clearTimeout(connectTimer.current);
     }
     tell(ev);
-  }, [tell, fail]);
+  }, [tell, fail, endHere]);
 
-  if (!url) {
+  if (!url || over) {
     return null;
   }
 

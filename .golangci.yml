@@ -448,7 +448,8 @@ linters:
 
         # AN APPLICATION'S WORDS ARE A LEAF (#1025). The ledger writer admits by its
         # quotas, the API answers its refusal and #1022's sessions count against it,
-        # so whatever this imported each would; the standard library only.
+        # and the edge holds a viewer page's embed origins to its parser (#1026), so
+        # whatever this imported each would; the standard library only.
         application:
           list-mode: strict
           files:
@@ -1243,6 +1244,17 @@ linters:
         # them is the assembly's to open. The live view's page and scripts it serves
         # (#1026) are sdk/live-view's embedded files, and the origins it lets frame them
         # are held to application's parser, a leaf, before they reach a header.
+        # THE LIVE VIEW'S BROWSER SIDE IS FILES (#1026). The edge links the package
+        # for its embedded page and scripts alone, so it imports embed and nothing
+        # else: no ledger, no network, no program the control plane would then link.
+        liveview:
+          list-mode: strict
+          files:
+            - "${config-path}/sdk/live-view/**"
+            - "!$test"
+          allow:
+            - embed$
+
         edge:
           list-mode: strict
           files:

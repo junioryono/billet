@@ -255,7 +255,13 @@ func (a *API) setEmbedOrigins(w http.ResponseWriter, r *http.Request, g *webauth
 	kept, err := a.applications.SetEmbedOrigins(r.Context(), g.Principal.ApplicationID, g.Principal.KeyID, origins,
 		"application "+g.Principal.ApplicationID+" key "+g.Principal.KeyID)
 
+	var exceeded *application.Exceeded
+
 	switch {
+	case errors.As(err, &exceeded):
+		WriteQuotaRefusal(w, exceeded)
+
+		return
 	case errors.Is(err, ErrNoApplication):
 		a.writeRefusal(w, refuseApplicationGone)
 

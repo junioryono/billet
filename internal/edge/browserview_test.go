@@ -86,11 +86,9 @@ func (f *fakeViews) EmbedOrigins(_ context.Context, id string) ([]string, error)
 		<-gate
 	}
 
-	if err != nil {
-		return nil, err
-	}
-
-	return append([]string{}, origins...), nil
+	// A FAILED READ ANSWERS WHAT IT HOLDS BESIDE ITS ERROR: the edge must refuse it by the
+	// error, not by an empty list.
+	return append([]string{}, origins...), err
 }
 
 func (f *fakeViews) Now() time.Time {
@@ -270,6 +268,11 @@ func newViewRigIn(t *testing.T, base context.Context, input bool) *viewRig {
 		Applications: &ApplicationOptions{Store: r.keys}, Views: views, ViewBandwidth: 4 << 20})
 	if err != nil {
 		t.Fatalf("New: %v", err)
+	}
+
+	// THE BUDGET A VIEW IS PACED TO IS THE ONE THE EDGE WAS GIVEN.
+	if srv.views.budget != 4<<20 {
+		t.Fatalf("the views are paced to %d bytes a second, want the %d the edge was given", srv.views.budget, 4<<20)
 	}
 
 	r.srv, r.h = srv, srv.Handler()

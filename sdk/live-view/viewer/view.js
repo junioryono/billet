@@ -12,6 +12,7 @@
 
 import {
   Arm,
+  Clicks,
   KIND,
   Mirror,
   SENTINEL,
@@ -84,6 +85,8 @@ export class LiveView {
     this.field = null;
     this.focus = null;
     this.focusDoc = null;
+    // clicks counts a press's clicks, as a pointer event does not
+    this.clicks = new Clicks();
     // arm is the mirrored field's authority, a person's own tap on one document: only
     // under it is a field shown, so a page that focuses a password field cannot raise a
     // field the platform fills by itself.
@@ -309,6 +312,9 @@ export class LiveView {
   makeField(want) {
     const old = this.field;
     const field = document.createElement(want.element);
+    // A NEW FIELD STARTS A NEW MIRROR: a composition the old field never ended is not
+    // carried into it.
+    this.mirror = new Mirror();
     field.id = "mirror-field";
     field.dataset.element = want.element;
     this.shape(field, want);
@@ -447,7 +453,9 @@ export class LiveView {
   }
 
   // focusMirror is called in a person's gesture: the keyboard comes up now, for the
-  // document shown, and goes again if the page says no field took the focus.
+  // document shown, and goes again once the tap's wait passes with no field reported
+  // (a tap on something that is not a field brings no report), or the page reports one
+  // taken away after the tap was confirmed.
   focusMirror() {
     if (!this.held || !this.meta) {
       return;
@@ -524,11 +532,14 @@ export class LiveView {
       }
       this.surface.focus({ preventScroll: true });
       this.surface.setPointerCapture(ev.pointerId);
+      // THE CLICK COUNT IS THE VIEWER'S OWN: a pointer event's detail is 0, so a double
+      // or triple click is counted here, from presses near in time and place.
+      const button = buttonName(ev.button);
+      const clicks = this.clicks.press(button, ev.clientX, ev.clientY, Date.now());
       this.press = { id: ev.pointerId, target: { page: this.meta.page, doc: this.meta.doc }, at,
-        button: buttonName(ev.button), dropped: false };
+        button, clicks, dropped: false };
       ev.preventDefault();
-      this.send(pointerFrame(this.press.target, "down", at, ev, { button: this.press.button,
-        clicks: Math.max(1, Math.min(3, ev.detail || 1)) }));
+      this.send(pointerFrame(this.press.target, "down", at, ev, { button, clicks }));
       return;
     }
     if (press && press.id === ev.pointerId) {
@@ -541,14 +552,16 @@ export class LiveView {
       }
       const mapped = toPage(this.meta, rect, ev.clientX, ev.clientY, true);
       const button = type === "move" ? "none" : press.button;
-      // A RELEASE WHOSE PLACE CANNOT BE MAPPED counts no click, at the page's corner.
-      const clicks = type === "move" || !mapped ? 0 : 1;
+      // A RELEASE WHOSE PLACE CANNOT BE MAPPED counts no click, at the page's corner;
+      // one that can carries its press's count.
+      const clicks = type === "move" || !mapped ? 0 : press.clicks;
       this.send(pointerFrame(press.target, type, mapped || { x: 0, y: 0 }, ev, { button, clicks }));
       return;
     }
-    // A HOVER: no button held, on the picture, to the document shown.
+    // A HOVER: no button held, on the picture, to the document shown, and no other
+    // pointer's press live, whose drag the remote mouse is making.
     const at = toPage(this.meta, rect, ev.clientX, ev.clientY);
-    if (type !== "move" || (ev.buttons | 0) !== 0 || !at) {
+    if (type !== "move" || (ev.buttons | 0) !== 0 || !at || (press && !press.dropped)) {
       return;
     }
     this.send(pointerFrame(this.meta, "move", at, ev, { button: "none", clicks: 0 }));

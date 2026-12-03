@@ -3,6 +3,7 @@ package alloc
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -110,6 +111,62 @@ func TestARemovedApplicationsSessionsFrameNowhere(t *testing.T) {
 		if got, err := r.a.BrowserSessionEmbedOrigins(ctx, id); err != nil || got == nil || len(got) != 0 {
 			t.Errorf("session %q's embed origins read %#v, %v; want an empty list", id, got, err)
 		}
+	}
+}
+
+// AN APPLICATION'S KEYS CHANGE ITS ORIGINS A FEW TIMES A MINUTE: each change is an event
+// the ledger keeps, so the next past the bound is refused, naming when it would be taken;
+// an unchanged list and an operator's change are never refused by it.
+func TestAnApplicationsKeysChangeItsOriginsAFewTimesAMinute(t *testing.T) {
+	r := newViewRig(t)
+	ctx := t.Context()
+
+	first := r.now.Add(time.Second)
+
+	for i := range application.EmbedOriginChangesPerMinute {
+		*r.now = first.Add(time.Duration(i) * time.Second)
+
+		if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID,
+			[]string{fmt.Sprintf("https://a%d.example", i)}, "application"); err != nil {
+			t.Fatalf("change %d of %d: %v", i+1, application.EmbedOriginChangesPerMinute, err)
+		}
+	}
+
+	*r.now = r.now.Add(time.Second)
+
+	_, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://next.example"},
+		"application")
+
+	var exceeded *application.Exceeded
+	if !errors.As(err, &exceeded) || exceeded.Which != application.QuotaEmbedOriginChanges ||
+		exceeded.RetryAfter != first.Add(time.Minute).Sub(*r.now) {
+		t.Fatalf("the change past the bound answered %v (%+v), want it refused until the first leaves the minute",
+			err, exceeded)
+	}
+
+	last := fmt.Sprintf("https://a%d.example", application.EmbedOriginChangesPerMinute-1)
+	if got := mustRead[Application](t)(r.a.Application(ctx, r.app.ID)); !slices.Equal(got.EmbedOrigins,
+		[]string{last}) {
+		t.Errorf("the refused change wrote %q", got.EmbedOrigins)
+	}
+
+	// THE LIST KEPT, AGAIN, IS ANSWERED; an operator's change is taken.
+	if got, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{last},
+		"application"); err != nil || !slices.Equal(got, []string{last}) {
+		t.Errorf("the unchanged list past the bound answered %q, %v", got, err)
+	}
+
+	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://ops.example"},
+		"operator ops"); err != nil {
+		t.Errorf("an operator's change past the bound: %v", err)
+	}
+
+	// ONCE THE FIRST HAS LEFT THE MINUTE, the key's next is taken.
+	*r.now = first.Add(time.Minute + 6*time.Second)
+
+	if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://later.example"},
+		"application"); err != nil {
+		t.Errorf("a change once the window moved on: %v", err)
 	}
 }
 

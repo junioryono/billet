@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -598,6 +599,21 @@ func TestAnOperatorNamesTheSitesThatMayFrameTheLiveView(t *testing.T) {
 	} {
 		if err := appsErr(t, cfg, "", c.args...); err == nil || !strings.Contains(err.Error(), c.why) {
 			t.Errorf("%q answered %v; want a refusal saying %q", c.args, err, c.why)
+		}
+	}
+
+	// AN ORIGIN IS REFUSED BEFORE ANY CONFIGURATION OR LEDGER IS READ: with none there to
+	// read, the refusal is still the origin's.
+	absent := filepath.Join(t.TempDir(), "absent.yaml")
+	for _, c := range []struct {
+		origin, why string
+	}{
+		{"http://c.example", "https://"},
+		{"https://*.c.example", "character other than"},
+	} {
+		if err := appsErr(t, absent, "", "embed", "backend", "--origin", c.origin); err == nil ||
+			!strings.Contains(err.Error(), c.why) {
+			t.Errorf("origin %q with no configuration answered %v; want the origin's refusal, %q", c.origin, err, c.why)
 		}
 	}
 

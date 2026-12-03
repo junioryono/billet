@@ -24,6 +24,25 @@
   var TOKEN = /^blv_[A-Za-z0-9_-]{43}$/;
   var VIEWER = /^\/browser\/sessions\/[0-9a-f]{32}\/live$/;
   var LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
+  // SERVED is the origin of the edge this script was loaded from, when it was loaded
+  // from an edge's own address for it: a token is then posted to that edge's viewer
+  // alone, whatever viewerUrl an embedding page was given.
+  var SERVED = servedFrom(root);
+
+  function servedFrom(r) {
+    try {
+      var s = r.document && r.document.currentScript;
+      if (s && typeof s.src === "string" && s.src) {
+        var u = new URL(s.src);
+        if (u.pathname === "/browser/live-view/sdk.js") {
+          return u.origin;
+        }
+      }
+    } catch (e) {
+      // A script with no address of its own pins nothing.
+    }
+    return null;
+  }
 
   function mount(container, options) {
     var opts = options || {};
@@ -38,6 +57,9 @@
     var secure = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.indexOf(url.hostname) >= 0);
     if (!secure || !VIEWER.test(url.pathname) || url.search || url.hash || url.username || url.password) {
       throw new Error("BilletLiveView: viewerUrl is not a session's viewer page (viewer_url, as billet answered it)");
+    }
+    if (SERVED !== null && url.origin !== SERVED) {
+      throw new Error("BilletLiveView: viewerUrl is not on the billet edge this script was loaded from");
     }
     if (typeof opts.token !== "string" || !TOKEN.test(opts.token)) {
       throw new Error("BilletLiveView: token is not a live view's token (token, as billet answered it)");
@@ -63,6 +85,7 @@
     var waitReady = typeof opts.readyTimeout === "number" && opts.readyTimeout > 0 ? opts.readyTimeout : 20000;
     var readyTimer = 0;
     var ended = false;
+    var handed = false;
 
     function emit(out) {
       if (out.type === "ended") {
@@ -92,6 +115,11 @@
           win.clearTimeout(readyTimer);
           frame.contentWindow.postMessage({ type: PREFIX + "open", token: token }, origin);
           token = null;
+          handed = true;
+        } else if (handed) {
+          // A SECOND READY is a frame that loaded again after its token went: it holds
+          // none now, and the view has ended.
+          emit({ type: "ended", why: "lost", code: 0 });
         }
         return;
       }

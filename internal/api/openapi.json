@@ -516,7 +516,7 @@
             "type": "string"
           },
           "quota": {
-            "description": "Quota names the quota that refused a request answered 429 quota_exceeded: contexts, concurrent_sessions or sessions_per_minute. Absent otherwise.",
+            "description": "Quota names the quota that refused a request answered 429 quota_exceeded: contexts, concurrent_sessions, sessions_per_minute or embed_origin_changes. Absent otherwise.",
             "type": "string"
           }
         },
@@ -3743,6 +3743,16 @@
               }
             },
             "description": "the request is not allowed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
           },
           "501": {
             "content": {

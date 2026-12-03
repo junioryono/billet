@@ -193,6 +193,26 @@ const mirrorFocused = (type) => until(frame,
   (type) => !!document.activeElement && document.activeElement.id === "mirror-field" && document.activeElement.type === type,
   type, `the mirrored ${type} field focused`);
 
+// A FIELD THE PAGE FOCUSED ON ITS OWN RAISES NOTHING: the remote page's script focuses
+// its password field with no tap on the phone, and after longer than a tap's wait (and
+// many of the engine's looks at the focus) the viewer shows no field and holds no focus.
+await remote.focus("#password");
+if (!(await remote.evaluate(() => document.activeElement === document.getElementById("password")))) {
+  throw new Error(`the remote page did not focus its password field: ${await diagnose()}`);
+}
+await new Promise((r) => setTimeout(r, 4000));
+const raised = await frame.evaluate(() => {
+  const f = document.getElementById("mirror-field");
+  // SHOWN is the viewer's typing state, or the field laid out (an offsetParent, which a
+  // field inside a container not displayed has none of).
+  return { shown: !!document.querySelector(".typing") || (!!f && f.offsetParent !== null), type: f ? f.type : "",
+    focused: !!f && document.activeElement === f };
+});
+if (raised.shown || raised.focused) {
+  throw new Error(`a field the page focused on its own was raised: ${JSON.stringify(raised)}`);
+}
+say("unasked");
+
 // THE EMAIL: a tap, the keyboard, a typo corrected with Backspace.
 await tap("#email");
 await mirrorFocused("email");

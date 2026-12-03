@@ -189,6 +189,17 @@ DELETE FROM application_keys
 INSERT INTO application_events (id, at, kind, application_id, key_id, actor, detail)
 VALUES (@id, @at, @kind, @application_id, @key_id, @actor, @detail);
 
+-- name: ApplicationEventsSince :many
+-- When each of one application's events of one kind at or after a time happened,
+-- bounded: a rate's window, read in the transaction that would add to it.
+SELECT at
+  FROM application_events
+ WHERE application_id = @application_id
+   AND kind = @kind
+   AND at >= CAST(@since AS TEXT)
+ ORDER BY at
+ LIMIT CAST(@max_rows AS BIGINT);
+
 -- name: ListApplicationEvents :many
 -- What was done to one application, newest first, bounded.
 SELECT id, at, kind, application_id, key_id, actor, detail

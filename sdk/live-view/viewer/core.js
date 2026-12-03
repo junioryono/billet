@@ -313,6 +313,28 @@ export function mirrorFor(focus) {
 // empty field.
 export const SENTINEL = "​";
 
+// CLICK_GAP and CLICK_SLOP are how near in time (milliseconds) and place (CSS pixels)
+// a press must be to the last one to count as its next click.
+export const CLICK_GAP = 500;
+export const CLICK_SLOP = 4;
+
+// Clicks counts a press's clicks, one to three, as a platform counts a double or triple
+// click: a press of the same button near in time and place to the last one counts on
+// from it, any other press counts one. A pointer event's own detail is always 0.
+export class Clicks {
+  constructor() {
+    this.last = null;
+  }
+
+  press(button, x, y, now) {
+    const l = this.last;
+    const count = l && l.button === button && now - l.at <= CLICK_GAP &&
+      Math.abs(x - l.x) <= CLICK_SLOP && Math.abs(y - l.y) <= CLICK_SLOP ? (l.count % 3) + 1 : 1;
+    this.last = { button, x, y, at: now, count };
+    return count;
+  }
+}
+
 // Mirror is the mirrored field's state machine: it is given the field's value after
 // each input event and whether an IME composition is under way, and says what to send
 // (text, or a Backspace) and what the field holds afterwards. Nothing typed stays in it.

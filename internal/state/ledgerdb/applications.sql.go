@@ -9,6 +9,53 @@ import (
 	"context"
 )
 
+const applicationEventsSince = `-- name: ApplicationEventsSince :many
+SELECT at
+  FROM application_events
+ WHERE application_id = $1
+   AND kind = $2
+   AND at >= CAST($3 AS TEXT)
+ ORDER BY at
+ LIMIT CAST($4 AS BIGINT)
+`
+
+type ApplicationEventsSinceParams struct {
+	ApplicationID string
+	Kind          string
+	Since         string
+	MaxRows       int64
+}
+
+// When each of one application's events of one kind at or after a time happened,
+// bounded: a rate's window, read in the transaction that would add to it.
+func (q *Queries) ApplicationEventsSince(ctx context.Context, arg ApplicationEventsSinceParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, applicationEventsSince,
+		arg.ApplicationID,
+		arg.Kind,
+		arg.Since,
+		arg.MaxRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var at string
+		if err := rows.Scan(&at); err != nil {
+			return nil, err
+		}
+		items = append(items, at)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const countStandingApplicationKeys = `-- name: CountStandingApplicationKeys :one
 SELECT CAST(COUNT(*) AS BIGINT) FROM application_keys
  WHERE application_id = $1 AND revoked_at = ''

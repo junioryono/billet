@@ -297,6 +297,21 @@ func TestTheKeepCountsFromTheReadAndEvictsOneAtItsBound(t *testing.T) {
 	if d.get("warm-0", now) == nil || d.get("new", now) == nil {
 		t.Error("a warm entry, or the new one, went at the bound")
 	}
+
+	// AT THE BOUND WITH EVERY ENTRY WARM: one goes, never the bound passed.
+	var w viewerCache
+
+	for i := range viewerKeepMost + 3 {
+		w.put(fmt.Sprintf("warm-%d", i), []string{"https://w.example"}, now, later)
+	}
+
+	if len(w.kept) != viewerKeepMost {
+		t.Errorf("an all-warm cache holds %d entries past its bound of %d", len(w.kept), viewerKeepMost)
+	}
+
+	if w.get(fmt.Sprintf("warm-%d", viewerKeepMost+2), now) == nil {
+		t.Error("the newest entry was not kept at the bound")
+	}
 }
 
 // WHAT CANNOT BE PROVED FRAMES NOWHERE: a session that does not exist or whose
@@ -321,13 +336,13 @@ func TestAPageWhoseOriginsCannotBeProvedIsFramedNowhere(t *testing.T) {
 			vr.views.origins = map[string][]string{viewerSID: {"https://app.example"}}
 			vr.views.originsErr = errors.New("ledger busy")
 		}, id: viewerSID, reads: 1},
-		// A SOURCE THAT IGNORES ITS CONTEXT, and answers whole long after: the page answers
-		// at its bound regardless, and frames nowhere.
+		// A SOURCE THAT IGNORES ITS CONTEXT, held until the test lets it go and then
+		// answering whole: the page answers at its bound regardless, and frames nowhere.
 		"a read past its bound": {set: func(vr *viewRig) {
 			vr.views.origins = map[string][]string{viewerSID: {"https://app.example"}}
-			vr.views.originsLate = 300 * time.Millisecond
+			vr.views.originsGate = make(chan struct{})
 			vr.srv.viewerWait = 50 * time.Millisecond
-		}, id: viewerSID, reads: 1, within: 250 * time.Millisecond},
+		}, id: viewerSID, reads: 1, within: 30 * time.Second},
 		"every read slot taken": {set: func(vr *viewRig) {
 			vr.views.origins = map[string][]string{viewerSID: {"https://app.example"}}
 			vr.srv.viewerWait = 50 * time.Millisecond
@@ -355,10 +370,16 @@ func TestAPageWhoseOriginsCannotBeProvedIsFramedNowhere(t *testing.T) {
 			vr := newViewRig(t, true)
 			vr.views.mu.Lock()
 			tc.set(vr)
+			gate := vr.views.originsGate
 			vr.views.mu.Unlock()
 
 			began := time.Now()
 			rec := vr.page(t, "/browser/sessions/"+tc.id+"/live")
+
+			// THE HELD READ LET GO only once the page has answered without it.
+			if gate != nil {
+				close(gate)
+			}
 
 			if took := time.Since(began); tc.within > 0 && took > tc.within {
 				t.Errorf("the page took %s to answer, its source still reading; want it within %s", took, tc.within)

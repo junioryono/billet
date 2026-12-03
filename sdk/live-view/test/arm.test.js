@@ -4,7 +4,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { Arm, kindOf, mirrorFor } from "../viewer/core.js";
+import { Arm, CLICK_GAP, Clicks, kindOf, mirrorFor } from "../viewer/core.js";
+
+// A DOUBLE AND A TRIPLE CLICK ARE COUNTED, a pointer event carrying none: near in time
+// and place, of one button; anything else starts again at one.
+test("presses near in time and place count up to three", () => {
+  const c = new Clicks();
+  assert.deepEqual([c.press("left", 10, 10, 0), c.press("left", 12, 11, 200), c.press("left", 12, 11, 400),
+    c.press("left", 12, 11, 600)], [1, 2, 3, 1]);
+  assert.equal(c.press("left", 12, 11, 600 + CLICK_GAP + 1), 1, "a press past the gap counts one");
+  assert.equal(c.press("right", 12, 11, 600 + CLICK_GAP + 2), 1, "another button counts one");
+  assert.equal(c.press("right", 30, 11, 600 + CLICK_GAP + 3), 1, "a press far away counts one");
+});
 
 const doc = { page: "T1", doc: 7 };
 const email = kindOf(mirrorFor({ tag: "input", type: "email", inputmode: "", autocomplete: "username" }));

@@ -58,8 +58,25 @@ func TestThePageLoadsOnlyItsOwnFiles(t *testing.T) {
 		}
 	}
 
-	if strings.Contains(string(page), "<script>") || strings.Contains(string(page), "style=") {
-		t.Error("the page carries an inline script or style, which its policy refuses")
+	// EVERY SCRIPT AND STYLESHEET IS ONE OF ITS FILES: a script element of any type with
+	// no source of the edge's, a style element or a style attribute is inline.
+	lower := strings.ToLower(string(page))
+	for rest := lower; ; {
+		i := strings.Index(rest, "<script")
+		if i < 0 {
+			break
+		}
+
+		tag, _, _ := strings.Cut(rest[i:], ">")
+		if !strings.Contains(tag, `src="/browser/live-view/`) {
+			t.Errorf("the page carries an inline script, which its policy refuses: %s>", tag)
+		}
+
+		rest = rest[i+len("<script"):]
+	}
+
+	if strings.Contains(lower, "<style") || strings.Contains(lower, "style=") {
+		t.Error("the page carries an inline style, which its policy refuses")
 	}
 }
 

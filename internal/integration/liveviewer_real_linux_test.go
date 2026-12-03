@@ -250,7 +250,7 @@ func TestRealLiveViewOnAPhone(t *testing.T) {
 		t.Fatalf("the driver: %v\n%s", err, redact(stderr.String(), key.Reveal(), first.Reveal(), second.Reveal()))
 	}
 
-	for _, want := range []string{"site", "stranger-refused", "framed", "connected", "held", "drawn", "email",
+	for _, want := range []string{"site", "stranger-refused", "framed", "connected", "held", "drawn", "unasked", "email",
 		"password", "titled", "submitted", "signed-in", "revoked", "second-open", "session-ended"} {
 		if _, ok := seen[want]; !ok {
 			t.Errorf("the driver never said %q", want)

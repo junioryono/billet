@@ -15,7 +15,7 @@ const TOKEN = "blv_" + "Q".repeat(43);
 
 // loadSDK runs sdk.js as a page's classic script, in a world of its own with a window
 // that records its message listeners.
-function loadSDK() {
+function loadSDK(script) {
   const listeners = new Set();
   const timers = [];
   const win = {
@@ -37,7 +37,7 @@ function loadSDK() {
     appendChild(el) { this.children.push(el); el.parentNode = this; },
     removeChild(el) { this.children = this.children.filter((c) => c !== el); el.parentNode = null; },
   };
-  const context = vm.createContext({ URL });
+  const context = vm.createContext(script === undefined ? { URL } : { URL, document: { currentScript: { src: script } } });
   vm.runInContext(readFileSync(new URL("../js/sdk.js", import.meta.url), "utf8"), context);
   const deliver = (ev) => [...listeners].forEach((f) => f(ev));
   // fire runs every timer not cleared, as if its time had come.
@@ -56,6 +56,33 @@ test("a frame that never says ready ends visibly, and its token is given to nobo
   // A READY THAT COMES LATE IS GIVEN NOTHING.
   deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } });
   assert.equal(posted.length, 0);
+});
+
+// LOADED FROM AN EDGE, THE SDK HANDS A TOKEN TO THAT EDGE'S VIEWER ALONE, whatever
+// viewerUrl an embedding page was given; loaded from anywhere else it pins nothing.
+test("an SDK an edge served refuses another origin's viewer", () => {
+  const { sdk, container } = loadSDK("https://edge.example/browser/live-view/sdk.js");
+  assert.throws(() => sdk.mount(container, { viewerUrl: VIEWER.replace("edge.example", "attacker.example"),
+    token: TOKEN }), /not on the billet edge this script was loaded from/);
+  assert.doesNotThrow(() => sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN }));
+
+  const copied = loadSDK("https://app.example/vendor/sdk.js");
+  assert.doesNotThrow(() => copied.sdk.mount(copied.container, { viewerUrl: VIEWER, token: TOKEN }));
+});
+
+// A FRAME THAT LOADS AGAIN AFTER ITS TOKEN WENT holds none: the view has ended, once,
+// and the frame is given nothing.
+test("a second ready after the hand-off ends the view as lost", () => {
+  const { sdk, container, posted, frameWindow, deliver } = loadSDK();
+  const events = [];
+  sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN, onEvent: (e) => events.push(e) });
+  const ready = { source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } };
+  deliver(ready);
+  deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.connected" } });
+  deliver(ready);
+  deliver(ready);
+  assert.equal(posted.length, 1, "the token went once");
+  assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ type: "connected" }, { type: "ended", why: "lost", code: 0 }]);
 });
 
 test("a frame that says ready in time is not ended by the deadline", () => {
@@ -86,10 +113,6 @@ test("the token goes once to the frame's own origin, and only when the frame say
   // ACROSS THE SCRIPT'S OWN REALM, compared as JSON.
   assert.deepEqual(JSON.parse(JSON.stringify(posted)),
     [{ msg: { type: "billet.live-view.open", token: TOKEN }, origin: "https://edge.example" }]);
-
-  // A SECOND READY (the frame reloaded) IS GIVEN NOTHING: the token was dropped.
-  deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } });
-  assert.equal(posted.length, 1);
 
   deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.input", held: true } });
   deliver({ source: frameWindow, origin: "https://edge.example",

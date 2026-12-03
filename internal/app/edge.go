@@ -141,19 +141,7 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	// once the person is known to own the workspace.
 	opts.Attach = attach
 
-	// A BROWSER SESSION'S CDP where the API serves sessions (#1022): the same session, read
-	// again, on its node's relay channel.
-	var cdp *edgeBrowserCDP
-	if e.Applications != nil && cfg.Server.Browsers != nil {
-		cdp = &edgeBrowserCDP{a: a, every: cdpRecheck, now: a.Now, log: log}
-		if plane != nil {
-			cdp.plane = plane
-		}
-
-		opts.Browsers = cdp
-		opts.Views = cdp
-		opts.ViewBandwidth = int64(cfg.Server.Browsers.EffectiveViewBandwidth())
-	}
+	cdp := edgeBrowserOptions(&opts, cfg, a, plane, log)
 
 	if e.Previews != nil {
 		if plane == nil {
@@ -244,6 +232,28 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	log.Info("serving the edge", "listen", ln.Addr().String(), "origin", e.Origin(), "tls", tlsConfig != nil)
 
 	return &ServingEdge{addr: ln.Addr()}, nil
+}
+
+// edgeBrowserOptions gives the edge a browser session's CDP and live view where the API
+// serves sessions (#1022): the same session, read again, on its node's relay channel,
+// each view paced to the configured budget (#1026). Nil where it serves none.
+func edgeBrowserOptions(opts *edge.Options, cfg *config.Config, a *alloc.Allocator, plane *nodeplane.Plane,
+	log *slog.Logger,
+) *edgeBrowserCDP {
+	if cfg.Server.Edge == nil || cfg.Server.Edge.Applications == nil || cfg.Server.Browsers == nil {
+		return nil
+	}
+
+	cdp := &edgeBrowserCDP{a: a, every: cdpRecheck, now: a.Now, log: log}
+	if plane != nil {
+		cdp.plane = plane
+	}
+
+	opts.Browsers = cdp
+	opts.Views = cdp
+	opts.ViewBandwidth = int64(cfg.Server.Browsers.EffectiveViewBandwidth())
+
+	return cdp
 }
 
 // edgeOptions is the edge's options from the configuration: the served scope,

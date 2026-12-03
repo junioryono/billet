@@ -158,7 +158,8 @@ func baseRoutes() []Route {
 		{Method: http.MethodPut, Pattern: "/api/v1/application/embed-origins", OperationID: "setEmbedOrigins",
 			Summary:  "Replace the https origins that may frame the application's sessions' live view",
 			Response: EmbedOriginsResponse{}, Request: EmbedOriginsRequest{},
-			Refusals: []int{http.StatusBadRequest, http.StatusNotImplemented}, ApplicationKey: true},
+			Refusals:       []int{http.StatusBadRequest, http.StatusTooManyRequests, http.StatusNotImplemented},
+			ApplicationKey: true},
 	}
 }
 

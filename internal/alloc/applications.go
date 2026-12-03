@@ -520,6 +520,11 @@ func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, o
 // which must still stand in the write's own transaction, so a key revoked while its
 // request waited for the writer changes nothing. An id of no key's shape is refused
 // before anything is read.
+//
+// Its keys' changes are bounded, application.EmbedOriginChangesPerMinute a minute, an
+// *application.Exceeded refusing the next: each is an event the ledger keeps. A list
+// equal to the one kept is answered from a read, without the writer, once the key is
+// seen to stand.
 func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, keyID string, origins []string,
 	by string,
 ) ([]string, error) {
@@ -527,7 +532,60 @@ func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, key
 		return nil, ErrApplicationNotFound
 	}
 
+	if !edgeSessionID.MatchString(id) {
+		return nil, ErrApplicationNotFound
+	}
+
+	parsed, err := application.ParseEmbedOrigins(origins)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrEmbedOrigins, err)
+	}
+
+	// AN UNCHANGED LIST TAKES NO WRITER: the key and the row read together, and a list
+	// already kept answered from them.
+	unchanged := false
+
+	err = a.db.View(ctx, func(db querier) error {
+		q := state.ReadQueries(db)
+		if err := keyStandsTx(ctx, q, keyID, id, a.now()); err != nil {
+			return err
+		}
+
+		r, err := q.ReadApplication(ctx, id)
+
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrApplicationNotFound
+		case err != nil:
+			return fmt.Errorf("alloc: read application %s: %w", id, err)
+		case r.RemovedAt != "":
+			return fmt.Errorf("%w: %s", ErrApplicationRemoved, id)
+		}
+
+		unchanged = r.EmbedOrigins == strings.Join(parsed, " ")
+
+		return nil
+	})
+
+	switch {
+	case err != nil:
+		return nil, err
+	case unchanged:
+		return parsed, nil
+	}
+
 	return a.setEmbedOrigins(ctx, id, origins, by, keyID)
+}
+
+// retryAfter is how long until a change counted at oldest leaves the minute's window,
+// at least a second: a stamp that does not read waits the whole minute.
+func retryAfter(oldest string, now time.Time) time.Duration {
+	at := parseStamp(oldest)
+	if at.IsZero() {
+		return time.Minute
+	}
+
+	return max(at.Add(time.Minute).Sub(now), time.Second)
 }
 
 // setEmbedOrigins is both: keyID is the key held to standing, or empty for an operator's,
@@ -558,6 +616,17 @@ func (a *Allocator) setEmbedOrigins(ctx context.Context, id string, origins []st
 			}
 		}
 
+		var keyChanges []string
+		if keyID != "" {
+			var err error
+			if keyChanges, err = q.ApplicationEventsSince(ctx, ledgerdb.ApplicationEventsSinceParams{
+				ApplicationID: id, Kind: application.EventEmbedOrigins, Since: ts(a.now().Add(-time.Minute)),
+				MaxRows: application.EmbedOriginChangesPerMinute,
+			}); err != nil {
+				return fmt.Errorf("alloc: read application %s's embed origins changes: %w", id, err)
+			}
+		}
+
 		r, err := q.ReadApplication(ctx, id)
 
 		switch {
@@ -570,6 +639,11 @@ func (a *Allocator) setEmbedOrigins(ctx context.Context, id string, origins []st
 		case r.EmbedOrigins == stored:
 			// NOTHING CHANGES, and nothing is recorded: a retry is not a change.
 			return nil
+		case len(keyChanges) >= application.EmbedOriginChangesPerMinute:
+			// A KEY'S CHANGES ARE BOUNDED, an operator's counted with them but never
+			// refused; the next is admitted a minute after the oldest in the window.
+			return &application.Exceeded{Which: application.QuotaEmbedOriginChanges,
+				Limit: application.EmbedOriginChangesPerMinute, RetryAfter: retryAfter(keyChanges[0], a.now())}
 		}
 
 		n, err := q.SetApplicationEmbedOrigins(ctx, ledgerdb.SetApplicationEmbedOriginsParams{
