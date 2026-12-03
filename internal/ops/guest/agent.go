@@ -551,6 +551,10 @@ func clearRecords(state string) error {
 	defer dir.Close()
 
 	// IN BATCHES, AND SO MANY AT MOST: the directory is the account's, which could fill it.
+	// A RECORD THAT CANNOT BE REMOVED STOPS NOTHING AFTER IT: the rest are still removed, and
+	// the first failure is said once the walk ends.
+	var stuck error
+
 	for seen := 0; ; {
 		names, err := dir.Readdirnames(recordBatch)
 
@@ -559,14 +563,15 @@ func clearRecords(state string) error {
 				continue
 			}
 
-			if err := os.Remove(filepath.Join(state, name)); err != nil && !errors.Is(err, iofs.ErrNotExist) {
-				return fmt.Errorf("clear an earlier attempt's record of the agent's state: %w", err)
+			if err := os.Remove(filepath.Join(state, name)); err != nil && !errors.Is(err, iofs.ErrNotExist) &&
+				stuck == nil {
+				stuck = fmt.Errorf("clear an earlier attempt's record of the agent's state: %w", err)
 			}
 		}
 
 		switch seen += len(names); {
 		case errors.Is(err, io.EOF):
-			return nil
+			return stuck
 		case err != nil:
 			return fmt.Errorf("read the agent's state directory: %w", err)
 		case seen > maxStateEntries:
@@ -1279,18 +1284,12 @@ func writeAgentState(dir, state string, attempt agentAttempt, stdin io.Reader, n
 	if stdin != nil {
 		raw, err := io.ReadAll(io.LimitReader(stdin, maxHookInput+1))
 		if err == nil && len(raw) <= maxHookInput {
-			var input struct {
-				Event   string `json:"hook_event_name"`
-				Message string `json:"message"`
-				Session string `json:"session_id"`
-			}
+			if input, ok := readHook(raw); ok {
+				record.Event = boundedText(input["hook_event_name"], 64)
+				record.Message = boundedText(input["message"], maxAgentMessage)
 
-			if json.Unmarshal(raw, &input) == nil {
-				record.Event = boundedText(input.Event, 64)
-				record.Message = boundedText(input.Message, maxAgentMessage)
-
-				if conversationRe.MatchString(input.Session) {
-					record.Session = input.Session
+				if conversationRe.MatchString(input["session_id"]) {
+					record.Session = input["session_id"]
 				}
 			}
 		}
@@ -1319,6 +1318,67 @@ func writeAgentState(dir, state string, attempt agentAttempt, stdin io.Reader, n
 	})
 
 	return err
+}
+
+// hookMembers are the members of a hook's input a record reads, each a string when it is
+// one: the session judges whose hook it is, and the event and message are words only.
+var hookMembers = map[string]bool{"hook_event_name": true, "message": true, "session_id": true}
+
+// readHook is a hook's input as one JSON object: its string members of hookMembers, spelled
+// exactly, and false when the input is not one object or names any of them twice. A member
+// of another type is left out, never the whole input, so an optional field the hook's
+// author changes cannot make a readable session unknown; one named twice cannot be told
+// which, so nothing of the input is read.
+func readHook(raw []byte) (map[string]string, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+
+	members, seen := map[string]string{}, map[string]bool{}
+
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+
+		name, ok := t.(string)
+		if !ok {
+			return nil, false
+		}
+
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, false
+		}
+
+		if !hookMembers[name] {
+			continue
+		}
+
+		if seen[name] {
+			return nil, false
+		}
+
+		seen[name] = true
+
+		var text string
+		if json.Unmarshal(value, &text) == nil {
+			members[name] = text
+		}
+	}
+
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
+		return nil, false
+	}
+
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+
+	return members, true
 }
 
 // boundedText is s cut to at most n bytes on a rune's boundary, with its control

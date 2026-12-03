@@ -513,7 +513,7 @@ func TestTheAnswersKeptStayAtTheirBound(t *testing.T) {
 			time.Millisecond)}
 	}
 
-	r.keep("newest", unknownAgent(apiwire.AgentWhyUnreachable))
+	r.keep("newest", unknownAgent(apiwire.AgentWhyUnreachable), now)
 
 	if len(r.answered) != agentAnswersKept {
 		t.Errorf("%d answers kept, want %d", len(r.answered), agentAnswersKept)
@@ -539,7 +539,7 @@ func TestTheAnswersKeptStayAtTheirBound(t *testing.T) {
 	r.answered["stale-b"] = agentAnswer{at: now.Add(-2 * time.Hour)}
 	r.answered["aged-good"] = agentAnswer{state: api.AgentState{Read: apiwire.AgentRead}, at: aged}
 	r.answered["backing-off"] = agentAnswer{state: unknownAgent(apiwire.AgentWhyUnreachable), at: aged}
-	r.keep("after", unknownAgent(apiwire.AgentWhyUnreachable))
+	r.keep("after", unknownAgent(apiwire.AgentWhyUnreachable), now)
 
 	if len(r.answered) != agentAnswersKept-2 {
 		t.Errorf("%d answers kept, want %d: every stale one let go, and no fresh one", len(r.answered),

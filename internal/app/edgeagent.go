@@ -172,7 +172,7 @@ func (r *agentReader) ask(ctx context.Context, compute string, ask *agentAsk) {
 
 	// JUDGED WHEN THE READ ENDED, never when the lock was had: a lock taken past the deadline
 	// says nothing of when the guest answered.
-	found := time.Now()
+	found, observed := time.Now(), r.now()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -187,7 +187,7 @@ func (r *agentReader) ask(ctx context.Context, compute string, ask *agentAsk) {
 	}
 
 	ask.state = state
-	r.keep(compute, state)
+	r.keep(compute, state, observed)
 
 	close(ask.done)
 }
@@ -212,9 +212,10 @@ func (r *agentReader) safely(ctx context.Context, compute string) api.AgentState
 	return state
 }
 
-// keep records compute's answer, first letting go of every stale one and, while the
-// answers kept are still at their bound, of the oldest. The caller holds mu.
-func (r *agentReader) keep(compute string, state api.AgentState) {
+// keep records compute's answer as observed then, its age counted from the observation,
+// first letting go of every stale one and, while the answers kept are still at their
+// bound, of the oldest. The caller holds mu.
+func (r *agentReader) keep(compute string, state api.AgentState, observed time.Time) {
 	now := r.now()
 
 	if len(r.answered) >= agentAnswersKept {
@@ -236,7 +237,7 @@ func (r *agentReader) keep(compute string, state api.AgentState) {
 		delete(r.answered, oldest)
 	}
 
-	r.answered[compute] = agentAnswer{state: state, at: now}
+	r.answered[compute] = agentAnswer{state: state, at: observed}
 }
 
 // readOnce asks compute's guest over its node's relay, within ctx, which carries the read's

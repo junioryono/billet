@@ -306,9 +306,36 @@ func TestAnAttemptBeginsFromNoRecordAndAnIdentityOfItsOwn(t *testing.T) {
 		t.Errorf("the attempt's command is %q", got)
 	}
 
+	// AN IDENTITY THAT CANNOT BE INSTALLED CLEARS NOTHING: the records are cleared only once
+	// the identity is the new one, so an earlier attempt's record survives as it was.
+	unborn := served(t)
+	prior := filepath.Join(unborn.state, recordName(strings.Repeat("cd", 16)))
+
+	if err := os.WriteFile(prior, []byte(`{"state":"working"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := beginAttempt(t.Context(), agentStartConfig{state: unborn.state,
+		attempt: filepath.Join(t.TempDir(), "missing", "agent-attempt")}, io.Discard); err == nil {
+		t.Error("an attempt whose identity could not be installed began")
+	}
+
+	if raw, err := os.ReadFile(prior); err != nil || string(raw) != `{"state":"working"}` {
+		t.Errorf("an attempt that never began cleared an earlier record: %q, %v", raw, err)
+	}
+
 	stuck := served(t)
 	if err := os.MkdirAll(filepath.Join(stuck.state, agentRecord, "x"), 0o755); err != nil {
 		t.Fatal(err)
+	}
+
+	// RECORDS BESIDE THE STUCK ONE, which its failure must not keep.
+	beside := []string{filepath.Join(stuck.state, recordName(strings.Repeat("01", 16))),
+		filepath.Join(stuck.state, recordName(strings.Repeat("23", 16)))}
+	for _, f := range beside {
+		if err := os.WriteFile(f, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// A RECORD THAT CANNOT BE REMOVED KEEPS NO AGENT FROM STARTING: the attempt begins, its
@@ -326,6 +353,12 @@ func TestAnAttemptBeginsFromNoRecordAndAnIdentityOfItsOwn(t *testing.T) {
 
 	if !strings.Contains(warned.String(), "were not all removed") {
 		t.Errorf("a record that could not be removed was not said: %q", warned.String())
+	}
+
+	for _, f := range beside {
+		if _, err := os.Lstat(f); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a record beside a stuck one was kept: %s (%v)", filepath.Base(f), err)
+		}
 	}
 }
 

@@ -263,28 +263,32 @@ func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (Wo
 	// for it before. THE GRANT ITSELF IS ASKED, since its end reaches a request bound to it
 	// only on a goroutine of its own, AND BOTH DEADLINES AGAINST THE CLOCK, since a deadline
 	// passes before the timer that says so has run.
-	// A GRANT THAT ENDED IS REFUSED AS ONE, never asked to try again: a retry would only be
-	// refused then.
-	now := time.Now()
-	if !g.HoldsAt(now) {
-		return WorkspaceResponse{}, refuseGrantEnded
-	}
-
-	if !stillAuthorised(ctx, g, now) {
-		return WorkspaceResponse{}, refuseUnreadable
+	if refused := afterRead(ctx, g, time.Now()); refused != nil {
+		return WorkspaceResponse{}, refused
 	}
 
 	return resp, nil
 }
 
+// afterRead is why a show read for g in ctx may not be answered at now, or nil. THE GRANT IS
+// ASKED ONCE, AND FIRST: one that ended is refused as unauthenticated, never asked to try
+// again, since a retry would only be refused then; a request that ended is unreadable.
+func afterRead(ctx context.Context, g *webauth.Grant, now time.Time) *Refusal {
+	if !g.HoldsAt(now) {
+		return refuseGrantEnded
+	}
+
+	if d, ok := ctx.Deadline(); (ok && !now.Before(d)) || ctx.Err() != nil {
+		return refuseUnreadable
+	}
+
+	return nil
+}
+
 // stillAuthorised says a request and its grant both still hold at now: neither ended, and
 // neither's deadline passed by the clock.
 func stillAuthorised(ctx context.Context, g *webauth.Grant, now time.Time) bool {
-	if d, ok := ctx.Deadline(); ok && !now.Before(d) {
-		return false
-	}
-
-	return ctx.Err() == nil && g.HoldsAt(now)
+	return afterRead(ctx, g, now) == nil
 }
 
 // AgentState is what a workspace's coding agent is doing, as its guest reports it (#1324).
