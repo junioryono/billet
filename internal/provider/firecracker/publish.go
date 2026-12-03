@@ -412,6 +412,35 @@ func (p *Provider) removeCaptureGenerations(ctx context.Context, j jail, res res
 	return removeGenerations(ctx, disk, j.id, res.Captures)
 }
 
+// rootStoreHolds answers nil when the root disk clone of the jail id is kept where its
+// record says it was made (#1285): in this node's own keeping, or the store its record
+// names. Another store, or one that cannot be read, keeps the jail for a person to decide;
+// a jail whose record names none is judged as it was before stores were recorded.
+func (p *Provider) rootStoreHolds(ctx context.Context, id string, res resources) error {
+	if res.RootStore == "" {
+		return nil
+	}
+
+	stores, ok := p.disk.(RootStores)
+	if !ok {
+		return fmt.Errorf("firecracker: %s's root disk was made in %s, and this node's root disk cannot say which "+
+			"store it is kept in now, so it is kept for a person to decide", id, res.RootStore)
+	}
+
+	now, err := stores.RootStoreOf(ctx, id)
+	if err != nil {
+		return fmt.Errorf("firecracker: which store %s's root disk is kept in could not be told, so it is kept: %w",
+			id, err)
+	}
+
+	if now != "" && now != res.RootStore {
+		return fmt.Errorf("firecracker: %s's root disk was made in %s, and this node's store is %s now: it is not "+
+			"discarded there, and its jail is kept for a person to decide", id, res.RootStore, now)
+	}
+
+	return nil
+}
+
 // removeGenerations removes each of generations from the root disk clone name.
 func removeGenerations(ctx context.Context, disk CaptureGenerations, name string, generations []string) error {
 	for _, generation := range generations {

@@ -139,6 +139,10 @@ func (s *fakeStore) DiscardRoot(_ context.Context, name string) error {
 
 func (s *fakeStore) PurgeTrash(context.Context) (int, error) { return 0, nil }
 
+func (s *fakeStore) RootStoreID(context.Context) (string, error) {
+	return "ceph:fake/billet-cache", nil
+}
+
 func (s *fakeStore) RemoveRootGeneration(_ context.Context, name, generation string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -943,5 +947,26 @@ func TestAnUnreadableStatusHidesNoMark(t *testing.T) {
 	h.host.status = "not a status"
 	if lost, err := h.disk.LostWrites(t.Context()); err != nil || len(lost) != 1 || lost[0] != nameA {
 		t.Errorf("with the status unreadable the marks answered %v, %v; want %s", lost, err, nameA)
+	}
+}
+
+// A THIN VOLUME IS THE NODE'S OWN AND ANY OTHER ROOT DISK ITS STORE'S (#1285): a jail records
+// the store its clone was made in, and a teardown judges by where the clone is kept, which no
+// store's configuration moves for a thin volume.
+func TestARootDiskIsKeptInThePoolOrTheStore(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if store, err := h.disk.RootStoreOf(t.Context(), nameA); err != nil || store != "" {
+		t.Fatalf("a thin volume is kept in %q (%v), want the node's own keeping", store, err)
+	}
+
+	if store, err := h.disk.RootStoreOf(t.Context(), nameB); err != nil || store != "ceph:fake/billet-cache" {
+		t.Fatalf("a root disk the pool does not hold is kept in %q (%v), want the store's", store, err)
 	}
 }

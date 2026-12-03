@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -380,6 +381,13 @@ func (v *fakeVMM) bodyPut(path string) (map[string]any, bool) {
 type fakeDisk struct {
 	mu sync.Mutex
 
+	// rootStore is the store a new clone is made in, and rootStoreNow the one a clone is kept in
+	// now, each "ceph:fake/billet-cache" when empty; rootStoreErr fails reading either.
+	rootStore, rootStoreNow string
+	rootStoreErr            error
+	// rootStoreLocal says a clone is kept in this node's own keeping, as a thin volume is.
+	rootStoreLocal bool
+
 	// stamps are the views the store holds, each "volume@view" to the owner it is stamped
 	// with; forkViews are the forks' clones it holds; viewCalls is every view call, in
 	// order; onSnapshot runs as a view's snapshot is taken.
@@ -521,6 +529,32 @@ func (d *fakeDisk) calledStore() []string {
 	defer d.mu.Unlock()
 
 	return append([]string(nil), d.storeCalls...)
+}
+
+func (d *fakeDisk) RootStoreID(context.Context) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.rootStoreErr != nil {
+		return "", d.rootStoreErr
+	}
+
+	return cmp.Or(d.rootStore, "ceph:fake/billet-cache"), nil
+}
+
+func (d *fakeDisk) RootStoreOf(context.Context, string) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.rootStoreErr != nil {
+		return "", d.rootStoreErr
+	}
+
+	if d.rootStoreLocal {
+		return "", nil
+	}
+
+	return cmp.Or(d.rootStoreNow, d.rootStore, "ceph:fake/billet-cache"), nil
 }
 
 func (d *fakeDisk) StoreID(context.Context) (string, error) {

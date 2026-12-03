@@ -541,6 +541,9 @@ type resources struct {
 	// CPUs are the host cpus a placement pinned the guest to, in the kernel's
 	// cpu list form; empty for a guest that runs on every cpu.
 	CPUs string `json:"cpus,omitempty"`
+	// RootStore is the store the root disk's clone was made in, recorded before it was
+	// (#1285); empty for a jail from before it was recorded, or a disk that names none.
+	RootStore string `json:"root_store,omitempty"`
 	// Workspace is a workspace's network, nil for a guest on a bridge. Recorded before
 	// any of it is made; its veth is named after Tap's index, which Tap's claim reserves.
 	Workspace *workspaceRecord `json:"workspace,omitempty"`

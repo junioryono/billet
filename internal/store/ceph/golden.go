@@ -1198,6 +1198,33 @@ func (c *Client) StoreID(ctx context.Context) (string, error) {
 	return "ceph:" + fsid + "/" + c.cfg.CachePool, nil
 }
 
+// RootStoreID names the store a root disk's clone is made in, StoreID's answer, read once
+// it is had (#1285): a jail records it beside its clone, so a node configured since with
+// another cluster or pool never discards a clone there in its stead.
+func (c *Client) RootStoreID(ctx context.Context) (string, error) {
+	c.rootStoreMu.Lock()
+	defer c.rootStoreMu.Unlock()
+
+	if c.rootStore != "" {
+		return c.rootStore, nil
+	}
+
+	id, err := c.StoreID(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	c.rootStore = id
+
+	return id, nil
+}
+
+// RootStoreOf names the store the root disk clone name is kept in: this node's, every clone
+// of which is in its store.
+func (c *Client) RootStoreOf(ctx context.Context, _ string) (string, error) {
+	return c.RootStoreID(ctx)
+}
+
 // isFSID reports whether s has a cluster fsid's shape: a lowercase UUID.
 func isFSID(s string) bool {
 	if len(s) != 36 {

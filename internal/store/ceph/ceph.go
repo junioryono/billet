@@ -75,6 +75,10 @@ const mapRequestTimeout = 5 * time.Minute
 // other, and a missing binary is one diagnostic rather than two.
 type Client struct {
 	cfg config.CephConfig
+	// rootStore is RootStoreID's answer, read once it is had: a process's client names one
+	// cluster and pool for as long as it runs.
+	rootStoreMu sync.Mutex
+	rootStore   string
 	// sysfs is where the kernel's tables are read, "" meaning /sys; only a test sets
 	// it (withSysfs), and readSysfs how an attribute there is read, nil meaning
 	// os.ReadFile (withSysfsReader), for the answers kernfs gives a node it removes.

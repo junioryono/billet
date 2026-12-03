@@ -1148,3 +1148,30 @@ func TestASharedFileThatCannotBeOpenedWithoutItsDiskIsLeft(t *testing.T) {
 			goldens, err)
 	}
 }
+
+// A ROOT DISK'S STORE IS READ ONCE IT IS HAD (#1285): every launch records it, and a client
+// names one cluster and pool for as long as it runs; one that could not be read is asked again.
+func TestARootDisksStoreIsReadOnce(t *testing.T) {
+	t.Parallel()
+
+	f := newGoldenFake()
+	f.answer["fsid"] = answering("", errors.New("ceph: timed out"))
+	c := goldenFakeClient(t, f)
+
+	if _, err := c.RootStoreID(t.Context()); err == nil {
+		t.Fatal("a store whose fsid could not be read was named")
+	}
+
+	f.answer["fsid"] = answering("56ce464e-972e-11f1-8000-7cc255e29d6d\n", nil)
+
+	for range 3 {
+		id, err := c.RootStoreOf(t.Context(), "billet-0123456789abcdef")
+		if err != nil || id != "ceph:56ce464e-972e-11f1-8000-7cc255e29d6d/billet-cache" {
+			t.Fatalf("RootStoreOf = %q, %v", id, err)
+		}
+	}
+
+	if got := len(f.bins); got != 2 {
+		t.Fatalf("ceph was asked %d times, want once for the failure and once for the answer", got)
+	}
+}

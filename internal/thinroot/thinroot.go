@@ -34,6 +34,7 @@ type Store interface {
 	DiscardRoot(ctx context.Context, name string) error
 	PurgeTrash(ctx context.Context) (int, error)
 	RemoveRootGeneration(ctx context.Context, name, generation string) error
+	RootStoreID(ctx context.Context) (string, error)
 }
 
 // lockFile is the lock beside the registry that every process serialises on.
@@ -342,6 +343,34 @@ func (d *Disk) originFor(ctx context.Context, reg *thinpool.Registry, generation
 	}
 
 	return origin, nil
+}
+
+// RootStoreID names the store this node's origins, and any root disk not a thin volume,
+// are kept in.
+func (d *Disk) RootStoreID(ctx context.Context) (string, error) {
+	return d.store.RootStoreID(ctx)
+}
+
+// RootStoreOf names the store the root disk name is kept in: "" for a thin volume, which this
+// node's own pool holds and no store's configuration moves, and the store's otherwise (an RBD
+// clone from before the node's root disks moved to a pool, or a restore's).
+func (d *Disk) RootStoreOf(ctx context.Context, name string) (string, error) {
+	unlock, err := d.lock(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
+	reg, err := thinpool.OpenRegistry(d.dir)
+	if err != nil {
+		return "", err
+	}
+
+	if _, ok := reg.Lookup(name); ok {
+		return "", nil
+	}
+
+	return d.store.RootStoreID(ctx)
 }
 
 // DiscardRoot removes the thin volume name and, if no other volume reads its origin,

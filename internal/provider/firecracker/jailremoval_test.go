@@ -1,0 +1,158 @@
+package firecracker
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"sync/atomic"
+	"testing"
+)
+
+// claimsOf are the claim files that name a jail's uid and tap.
+func claimsOf(h *harness, res resources) []string {
+	return []string{
+		filepath.Join(h.p.claimsDir("uids"), strconv.Itoa(res.UID)),
+		filepath.Join(h.p.claimsDir("taps"), res.Tap),
+	}
+}
+
+// A JAIL THAT WOULD NOT GO KEEPS ITS CLAIMS (#1284): it still names its uid and its tap, so
+// releasing them would let another launch take what the jail names; the Destroy that removes
+// it releases them.
+func TestADestroyWhoseJailWouldNotGoKeepsItsClaims(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	res, err := resourcesOf(h.p.jailFor(theInstance))
+	if err != nil || res.UID == 0 || res.Tap == "" {
+		t.Fatalf("the launch's resources = %+v, %v, so this proves nothing", res, err)
+	}
+
+	var refused atomic.Bool
+
+	h.p.removeJailFn = func(j jail) error {
+		if refused.CompareAndSwap(false, true) {
+			return errors.New("firecracker: remove the jail: device or resource busy")
+		}
+
+		return j.remove()
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err == nil {
+		t.Fatal("a Destroy whose jail would not go succeeded")
+	}
+
+	for _, claim := range claimsOf(h, res) {
+		if !claimExists(t, claim) {
+			t.Errorf("the claim %s was released while the jail that names it stayed", claim)
+		}
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("the Destroy that removes the jail: %v", err)
+	}
+
+	for _, claim := range claimsOf(h, res) {
+		if claimExists(t, claim) {
+			t.Errorf("the claim %s stayed once its jail had gone", claim)
+		}
+	}
+}
+
+// A FAILED LAUNCH WHOSE JAIL WOULD NOT GO KEEPS ITS CLAIMS TOO (#1284), for the Destroy that
+// removes it.
+func TestAnUnwindWhoseJailWouldNotGoKeepsItsClaims(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.refuse = func(bin string, args []string) error {
+		if bin == ipBinary && slices.Contains(args, "master") {
+			return errors.New("RTNETLINK answers: Operation not permitted")
+		}
+
+		return nil
+	}
+
+	h.p.removeJailFn = func(jail) error { return errors.New("firecracker: remove the jail: device or resource busy") }
+
+	if _, err := h.p.Launch(t.Context(), aSpec()); err == nil {
+		t.Fatal("a launch whose tap could not be bridged succeeded")
+	}
+
+	res, err := resourcesOf(h.p.jailFor(theInstance))
+	if err != nil || res.UID == 0 || res.Tap == "" {
+		t.Fatalf("the failed launch's resources = %+v, %v, want its jail kept with them", res, err)
+	}
+
+	for _, claim := range claimsOf(h, res) {
+		if !claimExists(t, claim) {
+			t.Errorf("the claim %s was released while the jail that names it stayed", claim)
+		}
+	}
+}
+
+// A JAIL'S REMOVAL THAT STOPS PARTWAY LEAVES WHAT SAYS WHOSE IT IS (#1284): the owner marker
+// and the record of what the host allocated go last, so a later Destroy can still read and
+// authorise the jail, and finish.
+func TestAJailsRemovalLeavesItsOwnershipUntilLast(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root removes a directory whatever its mode")
+	}
+
+	j := jail{base: t.TempDir(), execName: "firecracker", id: theInstance}
+
+	stuck := filepath.Join(j.root(), "dev")
+	if err := os.MkdirAll(stuck, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(stuck, "node"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{j.ownerFile(), j.resourceFile(), filepath.Join(j.dir(), "billet-other")} {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A DIRECTORY ITS ENTRIES CANNOT BE REMOVED FROM, as a removal that stops on what the kernel
+	// holds.
+	if err := os.Chmod(stuck, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(stuck, 0o700); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("give the directory its mode back: %v", err)
+		}
+	})
+
+	if err := j.remove(); err == nil {
+		t.Fatal("a removal that could not empty the chroot succeeded")
+	}
+
+	for _, path := range []string{j.ownerFile(), j.resourceFile()} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("%s went before the removal stopped: %v", filepath.Base(path), err)
+		}
+	}
+
+	if err := os.Chmod(stuck, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := j.remove(); err != nil {
+		t.Fatalf("the removal asked again: %v", err)
+	}
+
+	if _, err := os.Stat(j.dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the jail is still there: %v", err)
+	}
+}

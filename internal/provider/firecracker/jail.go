@@ -626,9 +626,46 @@ func (p *Provider) findJail(name string) (jail, bool, error) {
 // still exists, so a jail left behind is a lease that can never be relaunched — and
 // the directory holds a hard link to the guest kernel and a device node, neither of
 // which anything else will collect.
+//
+// WHAT SAYS WHOSE IT IS GOES LAST: the chroot first, where a removal stops on a mount or a
+// device the kernel holds, then everything else beside it, then the record of what the host
+// allocated, then the owner marker, then the directory. A removal that stops partway leaves a
+// jail a later Destroy can still read and authorise, and so retry, never one it refuses for
+// a marker that went first (#1284).
 func (j jail) remove() error {
-	if err := os.RemoveAll(j.dir()); err != nil {
-		return fmt.Errorf("firecracker: remove the jail at %s: %w", j.dir(), err)
+	fail := func(path string, err error) error {
+		return fmt.Errorf("firecracker: remove the jail at %s (%s): %w", j.dir(), filepath.Base(path), err)
+	}
+
+	if err := os.RemoveAll(j.root()); err != nil {
+		return fail(j.root(), err)
+	}
+
+	entries, err := os.ReadDir(j.dir())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+
+	if err != nil {
+		return fail(j.dir(), err)
+	}
+
+	last := map[string]bool{filepath.Base(j.resourceFile()): true, filepath.Base(j.ownerFile()): true}
+
+	for _, e := range entries {
+		if last[e.Name()] {
+			continue
+		}
+
+		if err := os.RemoveAll(filepath.Join(j.dir(), e.Name())); err != nil {
+			return fail(e.Name(), err)
+		}
+	}
+
+	for _, path := range []string{j.resourceFile(), j.ownerFile(), j.dir()} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fail(path, err)
+		}
 	}
 
 	return nil
