@@ -38,12 +38,27 @@ func TestAWorkspaceCapabilityCountsOnlyAtTheWireThatCarriesIt(t *testing.T) {
 		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceSuspends-1, got, *said)
 	}
 
-	// A NODE THAT SUSPENDS FORKS, at any wire it suspends at (#1150).
+	// A NODE THAT SUSPENDS FORKS, at any wire it says it suspends at (#1150), AND IS PLACED
+	// A SUSPEND ONLY FROM THE WIRE THAT SEALS ONE (#514): between the two it forks and
+	// suspends nothing.
+	forksAlone := *said
+	forksAlone.Forks = true
+
+	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends); !reflect.DeepEqual(got, forksAlone) {
+		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceSuspends, got,
+			forksAlone)
+	}
+
+	if got := negotiatedWorkspaces(suspends, nodeapi.VersionSealedSuspends-1); !reflect.DeepEqual(got, forksAlone) {
+		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionSealedSuspends-1, got,
+			forksAlone)
+	}
+
 	suspendsForks := *suspends
 	suspendsForks.Forks = true
 
-	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends); !reflect.DeepEqual(got, suspendsForks) {
-		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceSuspends, got,
+	if got := negotiatedWorkspaces(suspends, nodeapi.VersionSealedSuspends); !reflect.DeepEqual(got, suspendsForks) {
+		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionSealedSuspends, got,
 			suspendsForks)
 	}
 

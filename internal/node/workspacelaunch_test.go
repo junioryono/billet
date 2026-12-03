@@ -78,15 +78,15 @@ func (h *launchingHost) specs() []provider.Spec {
 	return slices.Clone(h.launched)
 }
 
-func (h *launchingHost) SuspendWorkspace(context.Context, string, string) (provider.GenerationEvidence,
+func (h *launchingHost) SuspendWorkspace(context.Context, provider.SuspendRequest) (provider.GenerationEvidence,
 	provider.Teardown, error,
 ) {
 	return provider.GenerationEvidence{}, provider.TeardownRequested, errUnused
 }
 
-func (h *launchingHost) ResumeWorkspace(context.Context, provider.Spec, provider.GenerationEvidence) (
-	*provider.Instance, error,
-) {
+func (h *launchingHost) ResumeWorkspace(context.Context, provider.Spec, provider.GenerationEvidence,
+	provider.GenerationSealer,
+) (*provider.Instance, error) {
 	return nil, errUnused
 }
 
@@ -167,9 +167,9 @@ func (h *suspendingHost) RestoredReleased(context.Context, string) (bool, error)
 	return h.released, nil
 }
 
-func (h *suspendingHost) ResumeWorkspace(_ context.Context, spec provider.Spec, _ provider.GenerationEvidence) (
-	*provider.Instance, error,
-) {
+func (h *suspendingHost) ResumeWorkspace(_ context.Context, spec provider.Spec, _ provider.GenerationEvidence,
+	_ provider.GenerationSealer,
+) (*provider.Instance, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 

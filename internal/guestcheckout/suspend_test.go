@@ -13,7 +13,7 @@ import (
 type fakeWorkloads struct {
 	log                            *fakeAgent
 	freezeErr, thawErr, unmountErr error
-	clockErr                       error
+	clockErr, remountErr           error
 	clock                          time.Time
 }
 
@@ -33,6 +33,12 @@ func (f *fakeWorkloads) UnmountHome(context.Context) error {
 	f.log.note("unmount")
 
 	return f.unmountErr
+}
+
+func (f *fakeWorkloads) RemountHome(context.Context) error {
+	f.log.note("remount")
+
+	return f.remountErr
 }
 
 func (f *fakeWorkloads) SetClock(t time.Time) error {
@@ -142,12 +148,60 @@ func TestAWakeReleasesTheApplicationsOnlyOnceTheClockAndTheAgentAreBack(t *testi
 	}
 }
 
-// A WAKE CARRIES THE NODE'S TIME AND NOTHING ELSE: anything else after the word is no wake,
-// and asks nothing of the agent or the applications.
+// AN UNSUSPEND MOUNTS THE HOME AGAIN AFTER THE CLOCK AND BEFORE THE AGENT (#514): an
+// aborted suspend's guest runs on the compute and the key it had, so the receiver's
+// document mounts it; a home that will not mount leaves the applications held, and a wake,
+// whose node pushes its new compute's home, never mounts the old one.
+func TestAnUnsuspendMountsTheHomeBeforeTheAgentAndAWakeNever(t *testing.T) {
+	t.Parallel()
+
+	failed := errors.New("failed")
+
+	for _, tc := range []struct {
+		name      string
+		request   string
+		workloads fakeWorkloads
+		offBy     time.Duration
+		want      Report
+		acts      string
+	}{
+		{"an unsuspend", RequestUnsuspend, fakeWorkloads{}, 0, Report{State: Woken}, "remount,start,thaw"},
+		{"an unsuspend, the clock off", RequestUnsuspend, fakeWorkloads{}, time.Hour, Report{State: Woken},
+			"clock,remount,start,thaw"},
+		{"an unsuspend whose home does not mount", RequestUnsuspend, fakeWorkloads{remountErr: failed}, 0,
+			Report{State: Unsettled, Why: WhyHome}, "remount"},
+		{"a wake", RequestWake, fakeWorkloads{remountErr: failed}, 0, Report{State: Woken}, "start,thaw"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			agent := &fakeAgent{}
+			w := tc.workloads
+			w.log = agent
+
+			conn, _ := serve(t, t.Context(), &Server{Checkout: &fakeCheckout{report: Report{State: Saved}},
+				Agent: agent, Workloads: &w})
+
+			at := time.Now().Add(tc.offBy)
+			if got := ask(t, conn, tc.request+" "+strconv.FormatInt(at.UnixNano(), 10)); got.State != tc.want.State ||
+				got.Why != tc.want.Why {
+				t.Fatalf("%s answered %+v, want %+v", tc.request, got, tc.want)
+			}
+
+			if got := agent.acts(); got != tc.acts {
+				t.Fatalf("%s asked %q, want %q", tc.request, got, tc.acts)
+			}
+		})
+	}
+}
+
+// A WAKE CARRIES THE NODE'S TIME AND NOTHING ELSE, as an unsuspend does: anything else after
+// the word is neither, and asks nothing of the agent, the home or the applications.
 func TestAWakeWithoutAWholeTimeIsNoWake(t *testing.T) {
 	t.Parallel()
 
-	for _, line := range []string{"wake", "wake ", "wake abc", "wake 0", "wake -5", "wake 0123", "wake 12 34"} {
+	for _, line := range []string{"wake", "wake ", "wake abc", "wake 0", "wake -5", "wake 0123", "wake 12 34",
+		"unsuspend", "unsuspend 0", "unsuspend 12 34", "unsuspend12"} {
 		agent := &fakeAgent{}
 		w := &fakeWorkloads{log: agent}
 

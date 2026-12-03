@@ -41,6 +41,10 @@ func newWorkspaceController(cfg *config.Config, a *alloc.Allocator, plane *nodep
 	// ring is, and never written anywhere in the clear.
 	opts = append(opts, workspacectl.WithSecrets(newWorkspaceSecretSets(cfg, deployment, a)))
 
+	// EACH WORKSPACE'S GENERATION KEY (#514), made and unwrapped here, where the sealing ring
+	// is, and carried to a node on a suspend or a resume alone.
+	opts = append(opts, workspacectl.WithGenerationKeys(generationKeys{cfg: cfg, deployment: deployment, a: a}))
+
 	// EACH WORKSPACE'S OWNER'S HOME (#513), on the deployment's backend, provisioned by the
 	// control plane alone: an EFS home's access point and an hour's credential (#1176,
 	// #1177), a cephfs home's subvolume and a key per compute, which this control plane

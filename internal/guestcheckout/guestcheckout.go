@@ -81,11 +81,17 @@ const (
 	// with what was done of it undone but the agent's end and the home's unmount, which the
 	// node's wake puts back.
 	RequestSuspend = "suspend"
-	// RequestWake, followed by the node's time in Unix nanoseconds, releases a suspension
-	// restored, or one whose suspend was aborted, once the node has pushed the home back:
-	// the clock is set to the node's when it is off, the agent starts, and the applications
-	// are thawed last. It is answered Woken, or Unsettled with the applications still held.
+	// RequestWake, followed by the node's time in Unix nanoseconds, releases a restored
+	// suspension once the node has pushed it its new compute's home: the clock is set to the
+	// node's when it is off, the agent starts, and the applications are thawed last. It is
+	// answered Woken, or Unsettled with the applications still held.
 	RequestWake = "wake"
+	// RequestUnsuspend, followed by the node's time as a wake's is, releases a guest whose
+	// suspend was aborted and whose VM never stopped: its owner's home is mounted again
+	// from the document its receiver mounted it from, since its compute and its key are
+	// the same ones, and then it is released as a wake is. It is answered Woken, or
+	// Unsettled with the applications still held.
+	RequestUnsuspend = "unsuspend"
 )
 
 // State is what a report says of the checkout.
@@ -694,14 +700,20 @@ func (s *Server) Answer(ctx context.Context, stream io.ReadWriter) error {
 		return s.write(stream, d, s.suspend(ctx))
 	}
 
-	// A WAKE CARRIES THE NODE'S TIME, and nothing else: anything after it is no wake.
-	if at, ok := strings.CutPrefix(string(line), RequestWake+" "); ok {
+	// A WAKE AND AN UNSUSPEND CARRY THE NODE'S TIME, and nothing else: anything after it is
+	// neither.
+	for _, request := range []string{RequestWake, RequestUnsuspend} {
+		at, ok := strings.CutPrefix(string(line), request+" ")
+		if !ok {
+			continue
+		}
+
 		nanos, err := strconv.ParseInt(at, 10, 64)
 		if err != nil || nanos <= 0 || strconv.FormatInt(nanos, 10) != at {
 			return s.write(stream, d, unread(WhyRequest))
 		}
 
-		return s.write(stream, d, s.wake(ctx, time.Unix(0, nanos)))
+		return s.write(stream, d, s.wake(ctx, time.Unix(0, nanos), request == RequestUnsuspend))
 	}
 
 	return s.write(stream, d, unread(WhyRequest))

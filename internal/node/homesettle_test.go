@@ -220,8 +220,8 @@ func TestABackendThatCannotSettleAHomeIsTooOld(t *testing.T) {
 type settlingSuspender struct {
 	*suspendingHost
 
-	syncErr error
-	acts    []string
+	syncErr, suspendErr error
+	acts                []string
 }
 
 func (h *settlingSuspender) note(act string) {
@@ -249,26 +249,37 @@ func (h *settlingSuspender) ResumeAgent(context.Context, string) error {
 	return nil
 }
 
-func (h *settlingSuspender) SuspendWorkspace(context.Context, string, string) (provider.GenerationEvidence,
-	provider.Teardown, error,
+func (h *settlingSuspender) SuspendWorkspace(_ context.Context, req provider.SuspendRequest) (
+	provider.GenerationEvidence, provider.Teardown, error,
 ) {
 	h.note("suspend")
+
+	if req.Sealer == nil {
+		return provider.GenerationEvidence{}, provider.TeardownRequested, errors.New("no sealer")
+	}
+
+	if h.suspendErr != nil {
+		return provider.GenerationEvidence{}, provider.TeardownRequested, h.suspendErr
+	}
 
 	return provider.GenerationEvidence{}, provider.TeardownStopped, nil
 }
 
-// A SUSPEND WRITES ITS HOME BACK AND KEEPS ITS AGENT (#1316): the guest is asked to sync,
-// never to settle, before the suspend, and the answer says what became of the home.
-func TestASuspendSyncsItsHomeAndNeverEndsItsAgent(t *testing.T) {
+// A SUSPEND'S HOME IS SETTLED BY ITS GUEST'S OWN BARRIER (#514, #1316): the node asks the
+// backend's suspend alone, never a sync or a settle before it, and the home is answered
+// settled only by a suspend that answered; an aborted one stopped nothing, and what its
+// home holds is what it held.
+func TestASuspendSettlesItsHomeOnlyThroughItsBarrier(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		syncErr   error
-		settled   bool
-		unsettled string
+		suspendErr error
+		ok         bool
+		settled    bool
 	}{
-		"synced":   {settled: true},
-		"unsynced": {syncErr: &provider.HomeUnsettled{Why: provider.UnsettledSync}, unsettled: provider.UnsettledSync},
+		"suspended": {ok: true, settled: true},
+		"aborted":   {suspendErr: provider.ErrSuspendAborted},
+		"unknown":   {suspendErr: errors.New("could not tell")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -276,34 +287,96 @@ func TestASuspendSyncsItsHomeAndNeverEndsItsAgent(t *testing.T) {
 			fake, compute := aWorkspaceVMM()
 			fake.kind = config.ProviderFirecracker
 			host := &settlingSuspender{suspendingHost: &suspendingHost{launchingHost: &launchingHost{fakeProvider: fake}},
-				syncErr: tc.syncErr}
+				suspendErr: tc.suspendErr}
 
 			a, node := newAllocatorWithHost(t)
 			ledger := workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}
 			records := filepath.Join(t.TempDir(), "homes")
 			r := New(ledger, node, &fakeJIT{setID: 7}, host, nil,
-				WithHomes(map[string]HomeAttacher{config.HomesCephFS: &recordingHomes{records: records}}, records))
+				WithHomes(map[string]HomeAttacher{config.HomesCephFS: &recordingHomes{records: records}}, records),
+				WithGenerationSealers(fakeGenerationSealers))
 
-			cmd := nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker,
+			cmd := withGenerationKey(nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker,
 				Workspace: strings.Repeat("b", workspace.IDLength), Generation: strings.Repeat("d", workspace.IDLength),
-				Home: aNamedHome()}
+				Home: aNamedHome()})
 
 			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceSuspend, cmd, false)
-			if !res.OK {
-				t.Fatalf("the suspend answered %s", res.Error)
+			if res.OK != tc.ok {
+				t.Fatalf("the suspend answered OK %v (%s), want %v", res.OK, res.Error, tc.ok)
 			}
 
 			host.mu.Lock()
 			acts := strings.Join(host.acts, ",")
 			host.mu.Unlock()
 
-			if acts != "sync,suspend" {
-				t.Fatalf("a suspend asked the backend %q, want its home synced and then the suspend", acts)
+			if acts != "suspend" {
+				t.Fatalf("a suspend asked the backend %q, want the suspend alone", acts)
 			}
 
-			if res.Workspace.HomeSettled != tc.settled || res.Workspace.HomeUnsettled != tc.unsettled {
-				t.Fatalf("a suspend answered settled %v unsettled %q, want %v %q", res.Workspace.HomeSettled,
-					res.Workspace.HomeUnsettled, tc.settled, tc.unsettled)
+			if res.Workspace.HomeSettled != tc.settled || res.Workspace.HomeUnsettled != "" {
+				t.Fatalf("a suspend answered settled %v unsettled %q, want %v and none", res.Workspace.HomeSettled,
+					res.Workspace.HomeUnsettled, tc.settled)
+			}
+		})
+	}
+}
+
+// A SUSPEND OR A RESUME WITHOUT ITS KEY, OR ON A NODE THAT SEALS NOTHING, ASKS NOTHING OF
+// THE BACKEND (#514): its generation would be written, or read, in the clear.
+func TestNoGenerationIsSuspendedOrResumedWithoutItsKey(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		sealers GenerationSealers
+		keyed   bool
+		want    string
+	}{
+		"no key on the command":  {fakeGenerationSealers, false, "carries no key"},
+		"a node sealing nothing": {nil, true, "seals no workspace's generation"},
+		"a key the sealers refuse": {func(string, string, *nodeapi.Credential) (provider.GenerationSealer, error) {
+			return nil, errors.New("refused " + strings.Repeat("k", 8))
+		}, true, "does not make a sealer"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			fake, compute := aWorkspaceVMM()
+			fake.kind = config.ProviderFirecracker
+			host := &settlingSuspender{suspendingHost: &suspendingHost{launchingHost: &launchingHost{fakeProvider: fake}}}
+
+			a, node := newAllocatorWithHost(t)
+			ledger := workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}
+
+			var opts []Option
+			if tc.sealers != nil {
+				opts = append(opts, WithGenerationSealers(tc.sealers))
+			}
+
+			r := New(ledger, node, &fakeJIT{setID: 7}, host, nil, opts...)
+
+			cmd := nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker,
+				Workspace: strings.Repeat("b", workspace.IDLength), Generation: strings.Repeat("d", workspace.IDLength)}
+			if tc.keyed {
+				cmd = withGenerationKey(cmd)
+			}
+
+			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceSuspend, cmd, false)
+			if res.OK || !strings.Contains(res.Error, tc.want) {
+				t.Fatalf("the suspend answered OK %v (%s), want refused saying %q", res.OK, res.Error, tc.want)
+			}
+
+			// THE KEY IS NEVER QUOTED, by the refusal or by what the sealers said.
+			if strings.Contains(res.Error, string(*withGenerationKey(cmd).GenerationKey)) ||
+				strings.Contains(res.Error, strings.Repeat("k", 8)) {
+				t.Fatalf("the refusal quoted the key or the sealers' word: %s", res.Error)
+			}
+
+			host.mu.Lock()
+			acts := strings.Join(host.acts, ",")
+			host.mu.Unlock()
+
+			if acts != "" {
+				t.Fatalf("a suspend without its key asked the backend %q", acts)
 			}
 		})
 	}

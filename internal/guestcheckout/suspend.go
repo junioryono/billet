@@ -24,6 +24,10 @@ type Workloads interface {
 	// UnmountHome unmounts the owner's home, within ctx: an error is a home still mounted.
 	// One that was not mounted is nothing to do.
 	UnmountHome(ctx context.Context) error
+	// RemountHome mounts the owner's home again, within ctx, from the document the guest's
+	// receiver last mounted it from: one the guest was never handed is nothing to do, and
+	// one already mounted is left as it is.
+	RemountHome(ctx context.Context) error
 	// SetClock sets the guest's clock to t.
 	SetClock(t time.Time) error
 }
@@ -38,8 +42,9 @@ const (
 	// SuspendBound is the most a suspend takes: its agent's end, the freeze, the sync and
 	// the unmount.
 	SuspendBound = AgentEndBound + FreezeAppsBound + SyncBound + UnmountBound
-	// WakeBound is the most a wake takes: its agent's start and the thaw.
-	WakeBound = AgentStartBound + FreezeAppsBound
+	// WakeBound is the most a wake takes: an unsuspend's remount, its agent's start and the
+	// thaw.
+	WakeBound = UnmountBound + AgentStartBound + FreezeAppsBound
 	// WakeClockTolerance is how far the guest's clock may be from the node's time a wake
 	// carries before it is set to it: the line's passage, microseconds over vsock.
 	WakeClockTolerance = time.Second
@@ -107,11 +112,12 @@ func (s *Server) thawRefusing(ctx context.Context, why string) Report {
 	return unsettled(why)
 }
 
-// wake releases a restored suspension, or an aborted one, at the node's time at: the clock
-// first, then the agent, then the applications, each only once the one before is proved.
-// A refusal leaves the applications held, since a barrier released on an unknown step
-// would run them on a wrong clock or before their agent.
-func (s *Server) wake(ctx context.Context, at time.Time) Report {
+// wake releases a restored suspension, or with remount an aborted one, at the node's time
+// at: the clock first, then an aborted one's home, then the agent, then the applications,
+// each only once the one before is proved. A refusal leaves the applications held, since a
+// barrier released on an unknown step would run them on a wrong clock, without their
+// home, or before their agent.
+func (s *Server) wake(ctx context.Context, at time.Time, remount bool) Report {
 	if s.Agent == nil || s.Workloads == nil {
 		return unsettled(WhyNoAgent)
 	}
@@ -121,6 +127,19 @@ func (s *Server) wake(ctx context.Context, at time.Time) Report {
 			s.logf("the clock could not be set to the node's before a wake", err)
 
 			return unsettled(WhyClock)
+		}
+	}
+
+	if remount {
+		remountCtx, cancel := context.WithTimeout(ctx, UnmountBound)
+		mounted := s.Workloads.RemountHome(remountCtx)
+
+		cancel()
+
+		if mounted != nil {
+			s.logf("the owner's home could not be mounted again after an aborted suspend", mounted)
+
+			return unsettled(WhyHome)
 		}
 	}
 

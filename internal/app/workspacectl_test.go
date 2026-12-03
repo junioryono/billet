@@ -385,7 +385,7 @@ func controllerOnLedger(
 
 	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
 		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
-		WireMin: nodeapi.MinVersion, WireMax: alloc.WorkspaceWireVersion, WireVersion: alloc.WorkspaceWireVersion,
+		WireMin: nodeapi.MinVersion, WireMax: alloc.SuspendsWireVersion, WireVersion: alloc.SuspendsWireVersion,
 		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore, SuspendsWorkspaces: true,
 	})
 	if err != nil {
@@ -398,7 +398,7 @@ func controllerOnLedger(
 	wire := &scriptedWire{epoch: epoch, incarnation: "inc-1", found: true, running: true}
 
 	ctl, err := workspacectl.New(a, wire, cfg, ctlDeployment, nil, append([]workspacectl.Option{workspacectl.WithInterval(time.Hour, time.Nanosecond),
-		workspacectl.WithWriteAccess(grantedAccess{})}, opts...)...)
+		workspacectl.WithWriteAccess(grantedAccess{}), workspacectl.WithGenerationKeys(fixedGenerationKeys{})}, opts...)...)
 	if err != nil {
 		t.Fatalf("workspacectl.New: %v", err)
 	}

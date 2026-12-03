@@ -136,6 +136,16 @@ func (r *Runner) WorkspaceCommand(
 		return res
 	}
 
+	// A GENERATION'S KEY RIDES A SUSPEND OR A RESUME ALONE (#514), as the plane sends it:
+	// any other command carrying one is not what it says, and nothing of it is kept.
+	if (cmd.GenerationKey != nil || cmd.GenerationKeyID != "") && kind != nodeapi.CommandWorkspaceSuspend &&
+		kind != nodeapi.CommandWorkspaceResume {
+		res.Error = fmt.Sprintf("the %s carries a workspace's generation key, which only a suspend or a resume does",
+			kind)
+
+		return res
+	}
+
 	// A BROWSER START ONLY ON A BROWSER SESSION'S LAUNCH, and a save naming its session, as
 	// the plane refuses it: any other command carrying one is not what it says.
 	if cmd.Browser != nil && kind != nodeapi.CommandBrowserLaunch && kind != nodeapi.CommandBrowserSave {
@@ -781,6 +791,15 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		return errors.New("a resume names the generation it runs, and the command names none")
 	}
 
+	// ITS GENERATION OPENED ONLY UNDER ITS KEY (#514), checked before anything is attached
+	// or claimed for it.
+	sealer, err := r.generationSealer(cmd)
+	if err != nil {
+		out.NothingStarted = true
+
+		return err
+	}
+
 	if r.power != nil {
 		r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
 	}
@@ -802,7 +821,7 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 	}
 
 	if _, err := host.ResumeWorkspace(ctx, spec,
-		providerGenerationEvidence(*cmd.GenerationEvidence)); err != nil {
+		providerGenerationEvidence(*cmd.GenerationEvidence), sealer); err != nil {
 		out.NothingStarted = r.nothingStarted(ctx, name)
 
 		return fmt.Errorf("resume workspace %s: %w", cmd.Workspace, err)
@@ -826,12 +845,20 @@ func (r *Runner) workspaceSuspend(ctx context.Context, cmd nodeapi.WorkspaceComm
 		return fmt.Errorf("the command's generation: %w", err)
 	}
 
-	// ITS OWNER'S HOME WRITTEN BACK FIRST, its agent kept (#1316): the suspend captures the
-	// agent as it runs, and what the home holds while it is suspended is what another
-	// workspace of the owner reads.
-	r.settleHome(ctx, cmd, name, true, out)
+	// NOTHING WRITTEN IN THE CLEAR (#514): a command without its key, or a node that
+	// seals nothing, captures nothing.
+	sealer, err := r.generationSealer(cmd)
+	if err != nil {
+		return err
+	}
 
-	ev, teardown, err := host.SuspendWorkspace(ctx, name, cmd.Generation)
+	// ITS OWNER'S HOME IS SETTLED BY THE GUEST'S OWN BARRIER (#514, #1316): the agent ended,
+	// the applications frozen, the home and the checkout synced and the home unmounted,
+	// all before the VM is paused, which the backend's suspend asks and answers only once
+	// the guest said it.
+	ev, teardown, err := host.SuspendWorkspace(ctx, provider.SuspendRequest{
+		Instance: name, Generation: cmd.Generation, Sealer: sealer,
+	})
 	if errors.Is(err, provider.ErrSuspendAborted) {
 		out.Aborted = true
 
@@ -846,7 +873,25 @@ func (r *Runner) workspaceSuspend(ctx context.Context, cmd nodeapi.WorkspaceComm
 	out.Generation = &wire
 	out.Stopped = teardown == provider.TeardownStopped
 
+	// A SUSPEND THAT ANSWERED IS A HOME SETTLED, whose barrier synced and unmounted it, when
+	// the compute had one: the command named it, or this node recorded giving it.
+	if r.hadHome(cmd) {
+		out.HomeSettled = true
+	}
+
 	return nil
+}
+
+// hadHome is whether cmd's compute was given a home: the command names one, or this node
+// recorded giving one, or cannot tell, which is answered as one given.
+func (r *Runner) hadHome(cmd nodeapi.WorkspaceCommand) bool {
+	if homeHint(cmd) != nil {
+		return true
+	}
+
+	_, found, err := r.readHomeRecord(cmd.Compute)
+
+	return err != nil || found
 }
 
 func (r *Runner) workspaceView(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {

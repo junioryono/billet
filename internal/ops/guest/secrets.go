@@ -109,7 +109,7 @@ func secretsServe(ctx context.Context, env cli.Env, args []string) error {
 // (#1191).
 func receiverHandlers(store *guestsecrets.Store, log *slog.Logger) guestsecrets.Handlers {
 	return guestsecrets.Handlers{Set: store.Apply,
-		Home:  mountHome(agentguest.HomeOwner{UID: store.UID, GID: store.GID}, log),
+		Home:  mountHome(agentguest.HomeOwner{UID: store.UID, GID: store.GID}, heldHome{dir: defaultHeldHome}, log),
 		Token: holdToken(store.HoldToken)}
 }
 

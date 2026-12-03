@@ -1634,9 +1634,33 @@ func (a *Allocator) FinishDestroy(ctx context.Context, id string, epoch int64, p
 			return fmt.Errorf("alloc: record how workspace %s's storage was settled: %w", id, err)
 		}
 
-		return nil
+		// ITS GENERATIONS' KEY DESTROYED WITH IT (#514), in the same transaction: whatever
+		// copy of a suspension's sealed files a node kept never opens from this ledger again.
+		// A workspace never suspended has none, and its destruction records no shred.
+		shredded, err := q.ShredSealingDataKey(ctx, ledgerdb.ShredSealingDataKeyParams{
+			Domain: workspaceGenerationsDomain, Owner: id,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: shred workspace %s's generation key: %w", id, err)
+		}
+
+		if shredded == 0 {
+			return nil
+		}
+
+		return a.recordSealingEventTx(ctx, q, SealingEvent{Kind: SealingEventShred, Domain: workspaceGenerationsDomain,
+			Owner: id, Actor: generationShredActor, Detail: "the workspace is destroyed and its generations' key destroyed"})
 	})
 }
+
+// workspaceGenerationsDomain is sealing's domain for a workspace's generations, spelled as
+// the ledger keeps it (sealing.DomainWorkspaceGenerations, which a ledger writer does not
+// import).
+const workspaceGenerationsDomain = "workspace-generations"
+
+// generationShredActor is who a destroyed workspace's generation key is shredded by: its
+// destruction, which no person asks of the ledger directly.
+const generationShredActor = "billet: workspace destroyed"
 
 // settledTx refuses unless the ledger proves proof of workspace id, and answers the
 // acknowledgement a lost store's proof names.

@@ -480,6 +480,37 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 		return nil
 	}
 
+	// ONLY TO A PROCESS THAT SEALS WHAT IT CAPTURES (#514): placement asked for one at the
+	// wire, and a node registered lower since waits, since an earlier ask may have reached
+	// it and only "never asked" would let the suspend be undone here.
+	if target.Wire < nodeapi.VersionSealedSuspends {
+		c.log.Warn("a suspend waits: its node no longer speaks the wire a sealed suspend is sent at",
+			"workspace", ws.ID, "compute", cmp.ID, "node", cmp.Node, "wire", target.Wire)
+
+		return nil
+	}
+
+	// ITS KEY ON THE COMMAND ALONE (#514), made outside any transaction, before anything is
+	// recorded of the suspend's home: a key that cannot be had now is a suspend asked again
+	// next pass, with the same generation.
+	var keyed nodeapi.WorkspaceCommand
+
+	err = c.withGenerationKey(ctx, ws.ID, true, &keyed)
+
+	switch {
+	case errors.Is(err, ErrNoSealingKey):
+		// NEVER ASKED, SO NOTHING STOPPED: a workspace with no generation key was never sent
+		// a suspend, which carries one, so the suspend is undone and the workspace runs on.
+		current, cerr := c.alloc.Workspace(ctx, ws.ID)
+		if cerr != nil {
+			return cerr
+		}
+
+		return c.alloc.AbortSuspend(ctx, ws.ID, current.Epoch, gen.ID, true, err.Error())
+	case err != nil:
+		return fmt.Errorf("suspend of workspace %s waits for its generation key: %w", ws.ID, err)
+	}
+
 	// ITS OWNER'S HOME NAMED, so its node writes it back before the capture, keeping its
 	// agent (#1316): sent only to a process that settles one, since an older one refuses a
 	// suspend naming a home, and recorded as a destroy's is either way. A hint: one that
@@ -501,9 +532,14 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 
 	c.homeUnanswered(ctx, ws.ID, cmp, sent)
 
-	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, nodeapi.WorkspaceCommand{
+	body := nodeapi.WorkspaceCommand{
 		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Generation: gen.ID, Home: sent,
-	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
+	}
+
+	body.GenerationKeyID, body.GenerationKey = keyed.GenerationKeyID, keyed.GenerationKey
+
+	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, body,
+		nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
 	if err != nil {
 		return err
 	}
@@ -808,6 +844,19 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		body.Image, body.VCPU, body.Memory = g.Image, g.VCPU, g.Memory
 		body.GenerationEvidence = generationEvidence(gen.Evidence)
 
+		// A RESUME WAITS FOR ITS KEY, holding its generation, as it waits for its home: it
+		// runs at most once, and a key that cannot be had now may be had next pass. ONE
+		// THAT HAS NONE NEVER OPENS, and its start is ended.
+		switch err := c.withGenerationKey(ctx, ws.ID, false, &body); {
+		case errors.Is(err, ErrNoGenerationKey):
+			return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be resumed: %w", ws.ID, err))
+		case err != nil:
+			c.log.Warn("a resume waits: its workspace's generation key cannot be had", "workspace", ws.ID,
+				"compute", cmp.ID, "error", err)
+
+			return nil
+		}
+
 	case workspace.StateCreating:
 		g, err := c.alloc.Golden(ctx, ws.GoldenID)
 		if err != nil {
@@ -855,6 +904,12 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// went older since the check above holds the start for the next pass to judge, before
 	// anything is minted for it.
 	if ws.ConversationResumed && ws.State == workspace.StateCreating && target.Wire < ResumeWire {
+		return nil
+	}
+
+	// A RESUME ONLY TO A PROCESS THAT OPENS A SEALED GENERATION (#514): one registered lower
+	// since placement waits, its generation held, and nothing is minted for it.
+	if kind == nodeapi.CommandWorkspaceResume && target.Wire < nodeapi.VersionSealedSuspends {
 		return nil
 	}
 

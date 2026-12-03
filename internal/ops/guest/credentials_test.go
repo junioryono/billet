@@ -49,7 +49,8 @@ func TestTheHomeHandlerRefusesWhatTheRulesRefuse(t *testing.T) {
 
 	var logged bytes.Buffer
 
-	handle := mountHome(agentguest.HomeOwner{UID: 1001, GID: 1001}, slog.New(slog.NewTextHandler(&logged, nil)))
+	held := heldHome{dir: filepath.Join(t.TempDir(), "held"), uid: uint32(os.Getuid())}
+	handle := mountHome(agentguest.HomeOwner{UID: 1001, GID: 1001}, held, slog.New(slog.NewTextHandler(&logged, nil)))
 
 	for name, doc := range map[string]string{
 		"not json":      "{",
