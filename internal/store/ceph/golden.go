@@ -320,51 +320,93 @@ func (c *Client) generationProvedAbsent(ctx context.Context, name, generation st
 				removal)
 		}
 
-		return nil
+		// AND NOTHING ELSE STILL HOLDS IT (#1282): an image a relaunch made again under the
+		// name says nothing of the one a purge took, or the one in the trash under it.
+		return c.noneElsewhereHolds(ctx, name, generation, false, removal)
 	}
 
-	images, listErr := c.cacheImages(ctx)
-	if listErr != nil {
-		return fmt.Errorf("ceph: whether %s@%s is gone could not be told: its removal answered %w, its listing "+
-			"%w, and the pool's %w", clone, generation, removal, err, listErr)
+	// THE CLONE FAILING TO OPEN: not in the pool, nor in the trash, nor in any purge's claim of
+	// it that may carry the generation.
+	return c.noneElsewhereHolds(ctx, name, generation, true, fmt.Errorf("its listing answered %w, after its "+
+		"removal answered %w", err, removal))
+}
+
+// noneElsewhereHolds answers nil only when nothing outside the clone name's own readable listing
+// may still hold generation: the clone under its own name in the trash (and in the pool, when
+// ownName says its listing could not be read), and any purge's claim of it, in the pool while its
+// own listing may carry the generation and in the trash while its listing by id may (#1282).
+//
+// POOL, TRASH, POOL, TRASH: an image restored from the trash, or a claim returned to it, between
+// two listings is in neither, and back in the next one. (One that is restored and returned again
+// within the gap between two listings is not seen.) A listing that cannot be read is
+// could-not-tell.
+func (c *Client) noneElsewhereHolds(ctx context.Context, name, generation string, ownName bool, why error) error {
+	clone := c.cfg.CachePool + "/" + name
+
+	held := func(where string, err error) error {
+		if err != nil {
+			return fmt.Errorf("ceph: whether %s@%s is gone could not be told: %s: %w (%w)", clone, generation, where,
+				err, why)
+		}
+
+		return fmt.Errorf("ceph: %s and may still hold %s, so whether it is gone could not be told (%w)", where,
+			generation, why)
 	}
 
-	if slices.Contains(images, name) {
-		return fmt.Errorf("ceph: %s is in the pool and its snapshots could not be listed, so whether %s is gone "+
-			"could not be told: %w", clone, generation, err)
-	}
+	for round := range 2 {
+		images, err := c.cacheImages(ctx)
+		if err != nil {
+			return held("the pool's listing", err)
+		}
 
-	// NOR IN THE TRASH, which the pool's listing leaves out: a clone moved there may still
-	// carry the generation, and its teardown is not over while it might. A Destroy asked
-	// again after its discard succeeded waits here for the purge to delete the entry, and
-	// one whose clone still carries a generation keeps its jail until a person settles it.
-	trashed, trashErr := c.trashEntries(ctx)
-	if trashErr != nil {
-		return fmt.Errorf("ceph: whether %s@%s is gone could not be told: its listing answered %w, and the "+
-			"trash's %w", clone, generation, err, trashErr)
-	}
+		if ownName && slices.Contains(images, name) {
+			return held(clone+" is in the pool", nil)
+		}
 
-	if slices.ContainsFunc(trashed, func(e cacheTrashImage) bool { return e.Name == name }) {
-		return fmt.Errorf("ceph: %s is in the trash, so whether %s is still on it could not be told here: %w", clone,
-			generation, err)
-	}
+		if carried, err := c.claimCarries(ctx, images, name, generation); carried || err != nil {
+			return held("a claim of "+clone+" is in the pool", err)
+		}
 
-	// AND THE POOL ONCE MORE: a clone restored from the trash between the two listings is
-	// in neither, and one move back into the pool cannot also leave this listing. (A clone
-	// a person restores and moves back to the trash again between these listings is not
-	// seen; the teardown's own discard moves nothing back while it holds the lease.)
-	again, listErr := c.cacheImages(ctx)
-	if listErr != nil {
-		return fmt.Errorf("ceph: whether %s@%s is gone could not be told: the pool's second listing %w", clone,
-			generation, listErr)
-	}
+		trashed, err := c.trashEntries(ctx)
+		if err != nil {
+			return held("the trash's listing", err)
+		}
 
-	if slices.Contains(again, name) {
-		return fmt.Errorf("ceph: %s came back into the pool while its absence was read, so whether %s is gone "+
-			"could not be told: %w", clone, generation, err)
+		if inTrash, err := c.trashMayHold(ctx, trashed, name, generation); inTrash || err != nil {
+			return held(fmt.Sprintf("%s is in the trash (listing %d)", clone, round+1), err)
+		}
 	}
 
 	return nil
+}
+
+// trashMayHold reports whether the trash may hold generation of the clone name: an entry under
+// its own name, or a purge's claim of it whose encoded id is its row's, whose listing by id lists
+// the generation or a snapshot of another namespace (#1282). A claim's name under another id is
+// another image, and an entry carrying only other snapshots of the user namespace holds nothing
+// of this generation, so neither keeps a teardown for ever.
+func (c *Client) trashMayHold(ctx context.Context, entries []cacheTrashImage, name, generation string) (bool, error) {
+	for _, e := range entries {
+		if e.Name != name {
+			_, claimed, of, ok := parseTrashClaim(e.Name)
+			if !ok || of != name || claimed != e.ID {
+				continue
+			}
+		}
+
+		snaps, err := c.claimSnapshots(ctx, "-p", c.cfg.CachePool, "--image-id", e.ID)
+		if err != nil {
+			return false, err
+		}
+
+		if slices.ContainsFunc(snaps, func(s claimSnapshot) bool {
+			return s.Name == generation || s.Namespace.Type != "user"
+		}) {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 // checkBuilderClone refuses a name that is not a builder's root disk clone,
