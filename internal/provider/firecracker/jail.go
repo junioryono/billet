@@ -619,6 +619,15 @@ func (p *Provider) findJail(name string) (jail, bool, error) {
 				continue
 			}
 
+			// A JAIL OF ANOTHER DEPLOYMENT DOES NOT ANSWER A LINK'S AMBIGUITY: this lease's own may be
+			// what the link names, so it stays could-not-tell.
+			if notJail != nil {
+				if owner, err := ownerOf(j); err != nil || owner != p.owner {
+					return jail{}, false, errors.Join(notJail, fmt.Errorf("firecracker: %s is not this "+
+						"deployment's", j.dir()))
+				}
+			}
+
 			return j, true, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			// NOT "NOT FOUND". A directory billet could not stat is not evidence
@@ -640,24 +649,57 @@ func (p *Provider) findJail(name string) (jail, bool, error) {
 // (os.Root), which resolves every name beneath it and refuses one that leaves it. A chroot or
 // a socket that is not there, a name that leaves the chroot, and a directory under the
 // socket's name are each left to the chroot's removal; only an unlink that fails is an error.
+//
+// ABSENT ONLY ON PROOF: a lookup that fails otherwise stops the removal before the pid file
+// can go, rather than leave a socket with no pid file beside it for every later Destroy. A
+// link at run, which the VMM left, is unlinked itself, never followed.
 func removeSocketBeneath(j jail) error {
 	info, err := os.Lstat(j.root())
-	if err != nil || !info.IsDir() {
+
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case !info.IsDir():
+		// A LINK AT THE CHROOT ITSELF: j.dir() is root's, so only root made it; the removal
+		// unlinks it without following it.
 		return nil
 	}
 
 	root, err := os.OpenRoot(j.root())
 	if err != nil {
-		return nil
+		return err
 	}
 	defer root.Close()
 
-	name, err := filepath.Rel(j.root(), j.socket())
+	run, err := filepath.Rel(j.root(), filepath.Dir(j.socket()))
 	if err != nil {
 		return err
 	}
 
-	if info, err := root.Lstat(name); err != nil || info.IsDir() {
+	switch info, err := root.Lstat(run); {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case !info.IsDir():
+		// A LINK, OR ANYTHING ELSE, AT run: unlinked itself, so nothing reaches the socket through it.
+		if err := root.Remove(run); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+
+		return nil
+	}
+
+	name := filepath.Join(run, filepath.Base(j.socket()))
+
+	switch info, err := root.Lstat(name); {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case info.IsDir():
 		return nil
 	}
 
@@ -699,7 +741,6 @@ func (j jail) remove() error {
 	// THE VMM'S SOCKET BEFORE ITS PID FILE: one with no pid file beside it is a VMM that could
 	// not be told gone (vmmPID), which a removal that stopped between the two would leave for
 	// every later Destroy.
-	//
 	//
 	// ONLY BENEATH THE CHROOT, resolved there and never through a link that leaves it: the VMM
 	// had the chroot, so a link it left, or put there between a check and the unlink, would

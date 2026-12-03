@@ -238,9 +238,16 @@ func TestADiscardedRootDiskIsNotLetGoOfAgain(t *testing.T) {
 
 	volumes := len(h.disk.calledVolumes())
 
-	if generations != 1 || volumes == 0 {
-		t.Fatalf("the first pass removed %d generations and made %d checkout calls, want each let go of", generations,
-			volumes)
+	h.disk.mu.Lock()
+	removed := slices.Clone(h.disk.removedGenerations)
+	h.disk.mu.Unlock()
+
+	if !slices.Equal(removed, []string{theInstance + "@g20261203000000"}) ||
+		!slices.ContainsFunc(h.disk.calledVolumes(), func(call string) bool {
+			return strings.HasPrefix(call, "unmap workspace-1")
+		}) {
+		t.Fatalf("the first pass removed %v and called %v, want its generation removed and its checkout unmapped",
+			removed, h.disk.calledVolumes())
 	}
 
 	h.disk.mu.Lock()
@@ -452,7 +459,8 @@ func TestAListKeepsALeaseWhoseJailPathIsALink(t *testing.T) {
 	h.launch(t)
 
 	j := h.p.jailFor(theInstance)
-	aside := filepath.Join(t.TempDir(), "aside")
+	// ON THE CHROOT'S OWN FILESYSTEM, under a name execDirs passes over.
+	aside := filepath.Join(h.p.cfg.ChrootBase, "aside-"+theInstance)
 
 	if err := os.Rename(j.dir(), aside); err != nil {
 		t.Fatal(err)
@@ -462,8 +470,15 @@ func TestAListKeepsALeaseWhoseJailPathIsALink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := h.p.List(t.Context()); err != nil {
+	instances, err := h.p.List(t.Context())
+	if err != nil {
 		t.Fatalf("List: %v", err)
+	}
+
+	// REPORTED RUNNING, what could not be told answers, so the plane neither frees its capacity
+	// nor reads it as ended.
+	if !slices.ContainsFunc(instances, func(i *Instance) bool { return i.ID == theInstance && i.Running }) {
+		t.Fatalf("List = %+v, want the lease whose jail path is a link reported running", instances)
 	}
 
 	h.disk.mu.Lock()
@@ -534,5 +549,69 @@ func TestAMarkThatCannotReadTheRecordWritesNothing(t *testing.T) {
 
 	if !bytes.Equal(after, before) {
 		t.Fatalf("a mark that could not read the record wrote over it:\nbefore %s\nafter  %s", before, after)
+	}
+}
+
+// A MARK CHANGES THE RECORD'S FLAG AND NOTHING ELSE (#1285): what a restore wrote since the
+// caller took its copy stays.
+func TestAMarkChangesOnlyItsFlag(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+
+	stale, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	since := stale
+	since.Checkout = "workspace-written-since"
+
+	if err := h.p.writeResources(j, since); err != nil {
+		t.Fatal(err)
+	}
+
+	h.p.markRootDiscarded(j, &stale)
+
+	got, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !got.RootDiscarded || got.Checkout != "workspace-written-since" {
+		t.Fatalf("the record after the mark = %+v, want its flag set and what was written since kept", got)
+	}
+}
+
+// A JAIL OF ANOTHER DEPLOYMENT DOES NOT ANSWER A LINK'S AMBIGUITY (#1284): this lease's own may be
+// what the link names, so it stays could-not-tell rather than a definite miss.
+func TestAForeignJailDoesNotAnswerALinksAmbiguity(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	earlier := filepath.Join(h.p.cfg.ChrootBase, "0-firecracker-old")
+	if err := os.MkdirAll(earlier, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(filepath.Join(h.p.cfg.ChrootBase, "nowhere"), filepath.Join(earlier, theInstance)); err != nil {
+		t.Fatal(err)
+	}
+
+	foreign := jail{base: h.p.cfg.ChrootBase, execName: "1-firecracker-foreign", id: theInstance}
+	if err := os.MkdirAll(foreign.dir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(foreign.ownerFile(), []byte("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, found, err := h.p.findJail(theInstance); err == nil || found {
+		t.Fatalf("findJail past a link to another deployment's jail = found %t, %v, want could-not-tell", found, err)
 	}
 }

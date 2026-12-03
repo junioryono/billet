@@ -387,3 +387,79 @@ func TestALinkAtTheChrootsRunIsNotFollowed(t *testing.T) {
 		t.Fatalf("the jail is still there: %v", err)
 	}
 }
+
+// A LINK AT run THAT STAYS WITHIN THE CHROOT IS UNLINKED ITSELF, NEVER FOLLOWED (#1284): what it
+// names keeps its own socket.
+func TestALinkAtRunWithinTheChrootIsUnlinkedItself(t *testing.T) {
+	t.Parallel()
+
+	j := jail{base: t.TempDir(), execName: "firecracker", id: theInstance}
+
+	inside := filepath.Join(j.root(), "elsewhere")
+	if err := os.MkdirAll(inside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	kept := filepath.Join(inside, filepath.Base(j.socket()))
+	if err := os.WriteFile(kept, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink("elsewhere", filepath.Dir(j.socket())); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := removeSocketBeneath(j); err != nil {
+		t.Fatalf("removeSocketBeneath: %v", err)
+	}
+
+	if _, err := os.Lstat(filepath.Dir(j.socket())); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the link at run was left: %v", err)
+	}
+
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatalf("what the link at run named lost its socket: %v", err)
+	}
+}
+
+// A LOOKUP THAT FAILS STOPS THE REMOVAL BEFORE THE PID FILE GOES (#1284): only proof the socket is
+// not there lets the chroot be emptied in whatever order.
+func TestASocketLookupThatFailsKeepsThePidFile(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory whatever its mode")
+	}
+
+	j := jail{base: t.TempDir(), execName: "firecracker", id: theInstance}
+
+	run := filepath.Dir(j.socket())
+	if err := os.MkdirAll(run, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{j.socket(), j.pidFile()} {
+		if err := os.WriteFile(path, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A run THAT CANNOT BE READ, so whether the socket is there cannot be told.
+	if err := os.Chmod(run, 0o000); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(run, 0o700); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("give the directory its mode back: %v", err)
+		}
+	})
+
+	if err := j.remove(); err == nil {
+		t.Fatal("a removal whose socket could not be looked up succeeded")
+	}
+
+	if _, err := os.Stat(j.pidFile()); err != nil {
+		t.Fatalf("the pid file went while whether the socket was there could not be told: %v", err)
+	}
+}
