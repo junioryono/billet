@@ -49,8 +49,10 @@ type ApplicationView struct {
 	KeyCreated time.Time
 	// KeyExpires is zero for a key made with no expiry.
 	KeyExpires time.Time
-	// EmbedOrigins are the sites that may frame its sessions' live view (#1026).
-	EmbedOrigins []string
+	// EmbedOrigins are the sites that may frame its sessions' live view (#1026), and
+	// EmbedOriginsUnreadable says the ledger holds a list billet did not write.
+	EmbedOrigins           []string
+	EmbedOriginsUnreadable bool
 }
 
 // ApplicationResponse is the application a key belongs to, and that key: never
@@ -67,7 +69,10 @@ type ApplicationResponse struct {
 	Key ApplicationKeyResponse `json:"key"`
 	// EmbedOrigins are the https origins that may frame the application's sessions'
 	// live view (#1026), sorted; empty frames it nowhere.
-	EmbedOrigins []string `json:"embed_origins"`
+	EmbedOrigins []string `json:"embed_origins" nullable:"false"`
+	// EmbedOriginsUnreadable says the ledger holds a list of embed origins billet did not
+	// write: the live view is framed nowhere until they are set again. Absent otherwise.
+	EmbedOriginsUnreadable bool `json:"embed_origins_unreadable,omitempty"`
 }
 
 // EmbedOriginsRequest replaces the application's embed origins whole.
@@ -81,7 +86,7 @@ type EmbedOriginsRequest struct {
 // EmbedOriginsResponse is the application's embed origins as kept: lower-cased and
 // sorted.
 type EmbedOriginsResponse struct {
-	EmbedOrigins []string `json:"embed_origins"`
+	EmbedOrigins []string `json:"embed_origins" nullable:"false"`
 }
 
 // ApplicationOwner is a GitHub account.
@@ -193,7 +198,7 @@ func (a *API) application(w http.ResponseWriter, r *http.Request, g *webauth.Gra
 		out.Key.ExpiresAt = v.KeyExpires.UTC().Format(time.RFC3339)
 	}
 
-	out.EmbedOrigins = v.EmbedOrigins
+	out.EmbedOrigins, out.EmbedOriginsUnreadable = v.EmbedOrigins, v.EmbedOriginsUnreadable
 	if out.EmbedOrigins == nil {
 		out.EmbedOrigins = []string{}
 	}
@@ -213,6 +218,14 @@ func (a *API) setEmbedOrigins(w http.ResponseWriter, r *http.Request, g *webauth
 
 	if refused := RequireApplication(g, webauth.ScopeBrowserEmbed); refused != nil {
 		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	// A KEY WITH NO ID IS NO KEY: the write is held to the key that asked, and an empty id
+	// would ask it to hold to none.
+	if g.Principal.KeyID == "" {
+		a.writeRefusal(w, refuseNotAnApplication)
 
 		return
 	}

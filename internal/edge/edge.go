@@ -310,6 +310,7 @@ type Server struct {
 	// viewerWait each read's bound, viewerReadWait, which a test shortens.
 	viewerReading chan struct{}
 	viewerWait    time.Duration
+	viewerKept    viewerCache
 	// codes and devices are the authorisation server's approvals waiting to be
 	// exchanged, and inflight the token grants of requests being served.
 	codes    codeBook

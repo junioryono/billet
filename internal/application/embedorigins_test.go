@@ -49,6 +49,9 @@ func TestAnEmbedOriginIsAnHTTPSOriginWrittenExactly(t *testing.T) {
 		{"https://010.0.0.1", "IPv4"},
 		{"https://1.2.3.256", "IPv4"},
 		{"https://app.123", "IPv4"},
+		{"https://0x7f000001", "IPv4"},
+		{"https://127.0.0.0x1", "IPv4"},
+		{"https://app.0x", "IPv4"},
 		{"https://[::1]", "character other than"},
 		{"https://app..example", "empty label"},
 		{"https://-app.example", "hyphen"},
@@ -85,8 +88,8 @@ func TestEmbedOriginsAreBoundedUniqueAndSorted(t *testing.T) {
 	}
 
 	if _, err := application.ParseEmbedOrigins([]string{"https://a.example", "https://A.EXAMPLE"}); err == nil ||
-		!strings.Contains(err.Error(), "named twice") {
-		t.Fatalf("a repeat once lower-cased answered %v, want named twice", err)
+		!strings.Contains(err.Error(), "origin 2 of 2 names the same origin") || strings.Contains(err.Error(), "a.example") {
+		t.Fatalf("a repeat once lower-cased answered %v, want its place and nothing of it", err)
 	}
 
 	many := make([]string, application.MaxEmbedOrigins+1)

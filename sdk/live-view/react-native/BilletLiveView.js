@@ -14,24 +14,51 @@
 // token, mount another (give it a new React key), so a token never reaches a page it
 // was not minted for.
 
-import React, { useCallback, useMemo, useRef } from "react";
+import React, { useCallback, useEffect, useMemo, useRef } from "react";
 import { WebView } from "react-native-webview";
 
 import { isViewer, openScript, parseEvent, viewerURL } from "./protocol";
 
+// READY_WAIT is how long the page has to say it is ready before the view ends as
+// unavailable and its token is dropped.
+const READY_WAIT = 20000;
+
 export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
   const webview = useRef(null);
-  // READ ONCE, AT MOUNT: a later viewerUrl or token is ignored, not mixed with these.
-  const mounted = useRef({ viewerUrl, token });
-  const pending = useRef(mounted.current.token);
+  // READ ONCE, AT MOUNT: a later viewerUrl or token is ignored, not mixed with these. The
+  // token is held in one place, until it is handed over or the page fails to ask for it.
+  const viewer = useRef(viewerUrl);
+  const pending = useRef(token);
   const handler = useRef(onEvent);
   handler.current = onEvent;
-  const url = useMemo(() => viewerURL(mounted.current.viewerUrl), []);
+  const url = useMemo(() => viewerURL(viewer.current), []);
+
+  const tell = useCallback((ev) => {
+    if (handler.current) {
+      handler.current(ev);
+    }
+  }, []);
+
+  // A PAGE THAT NEVER ASKS ends the view, and its token goes.
+  const fail = useCallback(() => {
+    if (pending.current !== null) {
+      pending.current = null;
+      tell({ type: "ended", why: "unavailable", code: 0 });
+    }
+  }, [tell]);
+
+  useEffect(() => {
+    const timer = setTimeout(fail, READY_WAIT);
+    return () => {
+      clearTimeout(timer);
+      pending.current = null;
+    };
+  }, [fail]);
 
   const onMessage = useCallback((e) => {
     const { data, url: from } = e.nativeEvent;
     // A MESSAGE IS THE VIEWER'S ONLY FROM THE VIEWER'S OWN ADDRESS.
-    if (!from || !isViewer(from, mounted.current.viewerUrl)) {
+    if (!from || !isViewer(from, viewer.current)) {
       return;
     }
     const ev = parseEvent(data);
@@ -39,17 +66,15 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       return;
     }
     if (ev.type === "ready") {
-      const script = openScript(pending.current, mounted.current.viewerUrl);
+      const script = openScript(pending.current, viewer.current);
       pending.current = null;
       if (script && webview.current) {
         webview.current.injectJavaScript(script);
       }
       return;
     }
-    if (handler.current) {
-      handler.current(ev);
-    }
-  }, []);
+    tell(ev);
+  }, [tell]);
 
   if (!url) {
     return null;
@@ -60,8 +85,10 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       ref={webview}
       source={{ uri: url.href }}
       originWhitelist={[url.origin]}
-      onShouldStartLoadWithRequest={(req) => isViewer(req.url, mounted.current.viewerUrl)}
+      onShouldStartLoadWithRequest={(req) => isViewer(req.url, viewer.current)}
       onMessage={onMessage}
+      onError={fail}
+      onHttpError={fail}
       javaScriptEnabled
       domStorageEnabled={false}
       incognito

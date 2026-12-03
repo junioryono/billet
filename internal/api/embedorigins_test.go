@@ -81,7 +81,7 @@ func TestAnEmbedOriginsRefusalWritesNothing(t *testing.T) {
 		{`{"origins": ["http://a.example"]}`, "https://"},
 		{`{"origins": ["https://*.a.example"]}`, "character other than"},
 		{`{"origins": ["https://a.example/"]}`, "character other than"},
-		{`{"origins": ["https://a.example", "https://A.example"]}`, "named twice"},
+		{`{"origins": ["https://a.example", "https://A.example"]}`, "names the same origin"},
 		{`{"origins": ["https://a.example:443"]}`, "443"},
 		{`{}`, "origins is required"},
 		{`{"origins": null}`, "names a member"},

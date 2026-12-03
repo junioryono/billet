@@ -45,7 +45,8 @@ func ParseEmbedOrigins(origins []string) ([]string, error) {
 		}
 
 		if slices.Contains(out, o) {
-			return nil, fmt.Errorf("application: embed origin %s is named twice", o)
+			return nil, fmt.Errorf("application: embed origin %d of %d names the same origin as one before it",
+				i+1, len(origins))
 		}
 
 		out = append(out, o)
@@ -161,15 +162,38 @@ func checkHost(host string) string {
 		}
 	}
 
-	// A HOST ENDING IN A NUMBER IS AN IPv4 ADDRESS TO A BROWSER, which it writes as four
-	// decimal numbers: any other spelling (127.1, 0x7f.0.0.1, 010.0.0.1) names a host the
-	// browser would write otherwise, and so frames nothing as written.
-	if allDigits(labels[len(labels)-1]) && !canonicalIPv4(labels) {
+	// A HOST ENDING IN A NUMBER IS AN IPv4 ADDRESS TO A BROWSER (its last label decimal,
+	// or 0x and hexadecimal, as the URL standard reads it), which it writes as four
+	// decimal numbers: any other spelling (127.1, 0x7f000001, 127.0.0.0x1, 010.0.0.1)
+	// names a host the browser would write otherwise, and so frames nothing as written.
+	if endsInANumber(labels[len(labels)-1]) && !canonicalIPv4(labels) {
 		return "its host ends in a number, so it is an IPv4 address, which is written as four decimal numbers " +
 			"from 0 to 255 with no leading zero"
 	}
 
 	return ""
+}
+
+// endsInANumber says a host's last label makes it an IPv4 address to a browser: all
+// decimal digits, or 0x followed by hexadecimal digits or nothing.
+func endsInANumber(label string) bool {
+	if allDigits(label) {
+		return true
+	}
+
+	hex, ok := strings.CutPrefix(label, "0x")
+	if !ok {
+		return false
+	}
+
+	for i := range len(hex) {
+		c := hex[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+
+	return true
 }
 
 func allDigits(s string) bool {

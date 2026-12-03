@@ -73,11 +73,25 @@ const eventOn = (on, pred, what, timeout = 20000) => on.waitForFunction(
 // A PAGE THE APPLICATION DOES NOT NAME: the browser refuses it the frame, the frame never
 // says it is ready, and its token is given to nobody.
 const stranger = await phone.newPage();
+// THE BROWSER'S OWN REFUSAL, by its policy, and no view's WebSocket from the frame.
+let refusedByPolicy = false;
+let sockets = 0;
+stranger.on("console", (m) => {
+  if (/frame-ancestors/.test(m.text())) {
+    refusedByPolicy = true;
+  }
+});
+stranger.on("websocket", () => {
+  sockets += 1;
+});
 await stranger.goto(strangerURL, { waitUntil: "load" });
 await mountOn(stranger, tokens[1], 5000);
 await eventOn(stranger, "e.type === 'ended' && e.why === 'unavailable'", "stranger-refused", 15000);
 if (await stranger.evaluate(() => window.__events.some((e) => e.type === "connected"))) {
   throw new Error("a page the application does not name opened the view");
+}
+if (!refusedByPolicy || sockets !== 0) {
+  throw new Error(`the unnamed page's frame: refused by frame-ancestors ${refusedByPolicy}, sockets ${sockets}`);
 }
 await stranger.close();
 
@@ -114,12 +128,12 @@ const diagnose = async () => {
     active: document.activeElement ? `${document.activeElement.tagName}#${document.activeElement.id}` : "",
     mirror: document.getElementById("mirror-field") ? document.getElementById("mirror-field").type : "none",
     status: document.getElementById("status").textContent,
-    pages: [...document.querySelectorAll("#pages option")].map((o) => o.textContent),
-  })).catch((e) => String(e));
+    pages: document.querySelectorAll("#pages option").length,
+  })).catch(() => "unreadable");
   const r = await remote.evaluate(() => ({
     active: document.activeElement ? `${document.activeElement.tagName}#${document.activeElement.id}` : "",
     touch: navigator.maxTouchPoints, w: innerWidth, h: innerHeight,
-  })).catch((e) => String(e));
+  })).catch(() => "unreadable");
   return JSON.stringify({ viewer: v, remote: r, events: await page.evaluate(() => window.__events) });
 };
 await page.waitForFunction((u) => [...document.querySelectorAll("iframe")].some((f) => f.src === u), viewerURL);

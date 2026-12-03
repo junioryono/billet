@@ -97,10 +97,11 @@
             "items": {
               "type": "string"
             },
-            "type": [
-              "array",
-              "null"
-            ]
+            "type": "array"
+          },
+          "embed_origins_unreadable": {
+            "description": "EmbedOriginsUnreadable says the ledger holds a list of embed origins billet did not write: the live view is framed nowhere until they are set again. Absent otherwise.",
+            "type": "boolean"
           },
           "id": {
             "type": "string"
@@ -492,10 +493,7 @@
             "items": {
               "type": "string"
             },
-            "type": [
-              "array",
-              "null"
-            ]
+            "type": "array"
           }
         },
         "required": [

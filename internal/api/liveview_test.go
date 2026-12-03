@@ -87,7 +87,10 @@ func TestALiveViewIsMintedWithItsScope(t *testing.T) {
 	if !strings.HasPrefix(got.Token, webauth.LiveViewTokenPrefix) || got.Mode != "input" ||
 		got.URL != "wss://edge.example/api/v1/browser/sessions/"+wsID(20)+"/view" || strings.Contains(got.URL, got.Token) ||
 		got.Subprotocol != api.LiveViewSubprotocol {
-		t.Errorf("the mint answered %+v", got)
+		// NEVER THE TOKEN, which the answer holds.
+		t.Errorf("the mint answered mode %q, url %q (token in it: %t), subprotocol %q, token prefixed: %t",
+			got.Mode, strings.ReplaceAll(got.URL, got.Token, "[token]"), strings.Contains(got.URL, got.Token),
+			got.Subprotocol, strings.HasPrefix(got.Token, webauth.LiveViewTokenPrefix))
 	}
 
 	// THE VIEWER'S PAGE ON THE EDGE'S OWN ORIGIN (#1026), and never the token in it.
@@ -173,7 +176,7 @@ func TestALiveViewIsRevokedByItsApplication(t *testing.T) {
 	}
 
 	if _, has := got["token"]; has {
-		t.Errorf("a revoke answered a token: %s", body)
+		t.Error("a revoke answered a token")
 	}
 
 	revokedAt, _ := got["revoked_at"].(string) //nolint:errcheck // a missing or other value is the empty string, which fails below

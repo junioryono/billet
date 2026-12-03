@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/junioryono/billet/internal/api"
@@ -26,14 +27,63 @@ import (
 // public on the pages that embed it. The page and its scripts are billet's own, run
 // nothing inline, and put what a guest's page says (its titles) in text alone.
 
-// The page's bounds: the reads of the ledger it holds at once, few beside the ledger's
-// own readers so an anonymous page never takes them all from the control plane's other
-// reads, and how long a page waits for one, its slot and its answer together, before it
-// frames nowhere.
+// The page's bounds: the one read of the ledger it holds at a time, so its pages, which
+// anybody may ask for, hold at most one of the ledger's readers (a deployment may have
+// one: the view's own route reads by token beside it, at up to its 512 views), and how
+// long that read may take before the page frames nowhere. A page that finds the read
+// taken frames nowhere at once, and waits for nothing.
 const (
-	viewerReads    = 2
+	viewerReads    = 1
 	viewerReadWait = 2 * time.Second
 )
+
+// A SESSION'S ORIGINS, ONCE READ, ARE KEPT A WHILE: a flood of pages for ids that name no
+// session takes the one read from nobody whose application's origins were read in the
+// last viewerKeep, so a page of a real session is framed as its application says through
+// it. Only origins that frame somewhere are kept (an id naming no session keeps
+// nothing), at most viewerKeepMost sessions; a change of an application's origins, or its
+// removal, reaches a page within viewerKeep.
+const (
+	viewerKeep     = 30 * time.Second
+	viewerKeepMost = 4096
+)
+
+// viewerCache is the origins kept by session id.
+type viewerCache struct {
+	mu   sync.Mutex
+	kept map[string]viewerEntry
+}
+
+type viewerEntry struct {
+	origins []string
+	until   time.Time
+}
+
+func (c *viewerCache) get(id string, now time.Time) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	k, ok := c.kept[id]
+	if !ok || !now.Before(k.until) {
+		delete(c.kept, id)
+
+		return nil
+	}
+
+	return k.origins
+}
+
+func (c *viewerCache) put(id string, origins []string, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.kept == nil || len(c.kept) >= viewerKeepMost {
+		// THE WHOLE SET GOES AT ITS BOUND: what it held is read again.
+		c.kept = map[string]viewerEntry{}
+	}
+
+	c.kept[id] = viewerEntry{origins: origins, until: now.Add(viewerKeep)}
+}
 
 // viewerSession is a browser session's id: what the page reads anything for.
 var viewerSession = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -72,6 +122,8 @@ func (s *Server) viewerPage(w http.ResponseWriter, r *http.Request) {
 	// A FRAME ANOTHER SITE EMBEDS: a page that isolates itself (COEP require-corp) loads
 	// a frame only of a resource that says it may be.
 	h.Set("Cross-Origin-Resource-Policy", "cross-origin")
+	// AND FRAMED BENEATH SUCH A PAGE: its own subresources are all its origin's.
+	h.Set("Cross-Origin-Embedder-Policy", "require-corp")
 	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' "+
 		s.viewSocketOrigin()+"; img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors "+ancestors)
 	api.WriteBody(w, liveview.Page)
@@ -95,16 +147,20 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 		return nil
 	}
 
+	if kept := s.viewerKept.get(id, time.Now()); kept != nil {
+		return kept
+	}
+
+	select {
+	case s.viewerReading <- struct{}{}:
+	default:
+		return nil
+	}
+
 	by := time.Now().Add(s.viewerWait)
 
 	read, cancel := context.WithDeadline(ctx, by)
 	defer cancel()
-
-	select {
-	case s.viewerReading <- struct{}{}:
-	case <-read.Done():
-		return nil
-	}
 
 	type answer struct {
 		origins []string
@@ -130,7 +186,7 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 
 	// AN ANSWER PAST ITS BOUND FRAMES NOTHING, asked of the time itself, since the
 	// context's own timer may not have run yet.
-	if got.err != nil || !time.Now().Before(by) {
+	if got.err != nil || read.Err() != nil || !time.Now().Before(by) {
 		return nil
 	}
 
@@ -139,6 +195,10 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 	held, err := application.ParseEmbedOrigins(got.origins)
 	if err != nil {
 		return nil
+	}
+
+	if len(held) > 0 {
+		s.viewerKept.put(id, held, time.Now())
 	}
 
 	return held

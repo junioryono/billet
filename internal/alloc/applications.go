@@ -69,8 +69,10 @@ type Application struct {
 	RemovedAt time.Time
 	RemovedBy string
 	// EmbedOrigins are the sites that may frame its sessions' live view (#1026), sorted;
-	// none frames nowhere.
-	EmbedOrigins []string
+	// none frames nowhere. EmbedOriginsUnreadable says the row holds a list billet did not
+	// write, which frames nowhere and is read as none until it is set again.
+	EmbedOrigins           []string
+	EmbedOriginsUnreadable bool
 }
 
 // Stands says the application was not removed. A removal is for good, so it
@@ -268,24 +270,28 @@ func (a *Allocator) recordApplicationEventTx(ctx context.Context, q state.WriteO
 }
 
 func applicationFrom(r *ledgerdb.Application) Application {
-	return Application{ID: r.ApplicationID, Name: r.Name,
+	return withEmbedOrigins(Application{ID: r.ApplicationID, Name: r.Name,
 		Owner: ApplicationOwner{ID: r.OwnerID, Login: r.OwnerLogin, Type: r.OwnerType},
 		Quotas: application.Quotas{Contexts: int(r.MaxContexts), ConcurrentSessions: int(r.MaxConcurrentSessions),
 			SessionsPerMinute: int(r.MaxSessionsPerMinute)},
 		CreatedAt: parseStamp(r.CreatedAt), CreatedBy: r.CreatedBy, RemovedAt: endedStamp(r.RemovedAt),
-		RemovedBy: r.RemovedBy, EmbedOrigins: embedOriginsFrom(r.EmbedOrigins)}
+		RemovedBy: r.RemovedBy}, r.EmbedOrigins)
 }
 
-// embedOriginsFrom is the embed origins as the ledger keeps them, space-separated: never
-// nil, so an application with none answers an empty list.
-func embedOriginsFrom(stored string) []string {
+// withEmbedOrigins is a with the embed origins its row keeps, space-separated: never nil,
+// so an application with none answers an empty list, and a row billet did not write is
+// none and says it is unreadable.
+func withEmbedOrigins(a Application, stored string) Application {
 	origins, err := application.StoredEmbedOrigins(stored)
 	if err != nil {
-		// A ROW BILLET DID NOT WRITE IS READ AS NONE; the viewer's own read refuses it.
-		return []string{}
+		a.EmbedOrigins, a.EmbedOriginsUnreadable = []string{}, true
+
+		return a
 	}
 
-	return origins
+	a.EmbedOrigins = origins
+
+	return a
 }
 
 // Application reads one application by its id, standing or removed.

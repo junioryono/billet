@@ -96,13 +96,21 @@ export function decodeScreen(payload) {
 // toPage is where a point on the screen, in client pixels, falls on the page the frame
 // shows, in the page's CSS pixels, given where the picture is drawn (rect, as
 // getBoundingClientRect answers it, after any zoom); null outside it.
-export function toPage(meta, rect, clientX, clientY) {
+// With clamp, a point outside the picture is taken to its nearest edge, as a press's
+// release dragged off the picture is.
+export function toPage(meta, rect, clientX, clientY, clamp = false) {
   if (!meta || !(rect.width > 0) || !(rect.height > 0)) {
     return null;
   }
-  const fx = (clientX - rect.left) / rect.width;
-  const fy = (clientY - rect.top) / rect.height;
-  if (!(fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1)) {
+  let fx = (clientX - rect.left) / rect.width;
+  let fy = (clientY - rect.top) / rect.height;
+  if (!Number.isFinite(fx) || !Number.isFinite(fy)) {
+    return null;
+  }
+  if (clamp) {
+    fx = Math.min(1, Math.max(0, fx));
+    fy = Math.min(1, Math.max(0, fy));
+  } else if (!(fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1)) {
     return null;
   }
   return { x: round2(fx * meta.width), y: round2(fy * meta.height) };
@@ -204,7 +212,9 @@ export function keyPress(meta, key, mods = 0) {
     return null;
   }
   const base = { page: meta.page, doc: meta.doc, key, code: k.code, key_code: k.keyCode, location: 0, modifiers: mods };
-  const down = k.text && mods === 0 ? { ...base, type: "down", text: k.text } : { ...base, type: "raw" };
+  // A KEY THAT TYPES (Enter) TYPES WITH SHIFT TOO, as a form submits on Shift+Enter; with
+  // any other modifier it is the key alone.
+  const down = k.text && (mods & ~8) === 0 ? { ...base, type: "down", text: k.text } : { ...base, type: "raw" };
   return [encodeFrame(KIND.key, down), encodeFrame(KIND.key, { ...base, type: "up" })];
 }
 
@@ -223,17 +233,17 @@ export function keyFromEvent(meta, ev) {
   if (typeof ev.key !== "string" || [...ev.key].length !== 1) {
     return null;
   }
-  // ALTGR TYPES A CHARACTER: Windows reports it as Control and Alt together, so a
-  // character with both that is not the key's own letter (@ on AltGr+Q) is text, as it is
-  // with the AltGraph state itself.
+  // ALTGR TYPES A CHARACTER: by the AltGraph state where the browser reports it, and
+  // otherwise, Control and Alt together making a character that is no letter of any
+  // script (@, €, {): a Control-Alt shortcut is of a letter, whatever the layout.
   const altGr = (typeof ev.getModifierState === "function" && ev.getModifierState("AltGraph")) ||
-    (ev.ctrlKey && ev.altKey && !ev.metaKey && !(/^Key[A-Z]$/.test(ev.code || "") &&
-      ev.key.toLowerCase() === ev.code.slice(3).toLowerCase()));
+    (ev.ctrlKey && ev.altKey && !ev.metaKey && !/\p{L}/u.test(ev.key));
   if (altGr) {
     return textFrames(meta, ev.key);
   }
   if (ev.ctrlKey || ev.metaKey) {
-    if (/^Key[A-Z]$/.test(ev.code || "") && (ev.key.toLowerCase() === "v")) {
+    // PASTE IS THE PASTE EVENT'S, by the key's place, whatever the layout writes on it.
+    if (ev.code === "KeyV") {
       return null;
     }
     const keyCode = /^Key[A-Z]$/.test(ev.code || "") ? ev.code.charCodeAt(3) : 0;

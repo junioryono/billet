@@ -189,15 +189,17 @@ type applicationJSON struct {
 	CreatedBy          string `json:"created_by"`
 	RemovedAt          string `json:"removed_at,omitempty"`
 	RemovedBy          string `json:"removed_by,omitempty"`
-	// EmbedOrigins are the sites that may frame its sessions' live view (#1026).
-	EmbedOrigins []string `json:"embed_origins"`
+	// EmbedOrigins are the sites that may frame its sessions' live view (#1026), and
+	// EmbedOriginsUnreadable says the ledger holds a list billet did not write.
+	EmbedOrigins           []string `json:"embed_origins"`
+	EmbedOriginsUnreadable bool     `json:"embed_origins_unreadable,omitempty"`
 }
 
 func applicationOut(a *alloc.Application) applicationJSON {
 	out := applicationJSON{ID: a.ID, Name: a.Name, OwnerLogin: a.Owner.Login, OwnerID: a.Owner.ID,
 		OwnerType: a.Owner.Type, Contexts: a.Quotas.Contexts, ConcurrentSessions: a.Quotas.ConcurrentSessions,
 		SessionsPerMinute: a.Quotas.SessionsPerMinute, CreatedAt: appStamp(a.CreatedAt), CreatedBy: a.CreatedBy,
-		EmbedOrigins: append([]string{}, a.EmbedOrigins...)}
+		EmbedOrigins: append([]string{}, a.EmbedOrigins...), EmbedOriginsUnreadable: a.EmbedOriginsUnreadable}
 	if !a.Stands() {
 		out.RemovedAt, out.RemovedBy = appStamp(a.RemovedAt), a.RemovedBy
 	}
@@ -546,7 +548,13 @@ func cmdApplicationsShow(ctx context.Context, env cli.Env, args []string) error 
 	fmt.Fprintf(env.Stdout, "  owner:  %s, GitHub %s %d\n", strconv.Quote(ap.Owner.Login), ap.Owner.Type, ap.Owner.ID)
 	fmt.Fprintf(env.Stdout, "  quotas: %d contexts, %d sessions at once, %d sessions a minute\n",
 		ap.Quotas.Contexts, ap.Quotas.ConcurrentSessions, ap.Quotas.SessionsPerMinute)
-	fmt.Fprintf(env.Stdout, "  embeds: %s\n", embedWords(ap.EmbedOrigins))
+	embeds := embedWords(ap.EmbedOrigins)
+	if ap.EmbedOriginsUnreadable {
+		embeds = "unreadable: the ledger holds a list billet did not write, so nowhere frames the live view; " +
+			"set it again with `billet applications embed`"
+	}
+
+	fmt.Fprintf(env.Stdout, "  embeds: %s\n", embeds)
 	fmt.Fprintf(env.Stdout, "  made:   %s by %s\n\n", appStamp(ap.CreatedAt), strconv.Quote(ap.CreatedBy))
 	printKeys(env, keys, now)
 

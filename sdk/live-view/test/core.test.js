@@ -95,6 +95,9 @@ test("a point on the picture is the page's point in its CSS pixels, at any zoom"
   assert.deepEqual(toPage(meta, zoomed, 110, 220), { x: 200, y: 400 });
 
   assert.equal(toPage(meta, rect, 9, 20), null, "left of the picture");
+  // A RELEASE DRAGGED OFF THE PICTURE is taken to its nearest edge.
+  assert.deepEqual(toPage(meta, rect, -500, 220, true), { x: 0, y: 400 });
+  assert.deepEqual(toPage(meta, rect, 110, 9999, true), { x: 200, y: 800 });
   assert.equal(toPage(meta, rect, 10, 421), null, "below it");
   assert.equal(toPage(null, rect, 50, 50), null, "no frame yet");
 });
@@ -156,16 +159,29 @@ test("a desktop key: a character is typed as text, a shortcut is the key, and pa
 
   assert.equal(keyFromEvent(meta, { key: "v", code: "KeyV", metaKey: true }), null, "paste is the paste event's");
 
-  // ALTGR, as Windows reports it (Control and Alt) or by its own state, types its character.
+  // ALTGR, as Windows reports it (Control and Alt making no letter) or by its own state,
+  // types its character.
   for (const ev of [{ key: "@", code: "KeyQ", ctrlKey: true, altKey: true },
-    { key: "ą", code: "KeyA", ctrlKey: true, altKey: true },
+    { key: "€", code: "KeyE", ctrlKey: true, altKey: true },
+    { key: "ą", code: "KeyA", ctrlKey: true, altKey: true, getModifierState: (m) => m === "AltGraph" },
     { key: "@", code: "Digit0", getModifierState: (m) => m === "AltGraph" }]) {
     const frames = keyFromEvent(meta, ev).map((f) => body(f));
     assert.deepEqual(frames.map((f) => [f.kind, f.value.text]), [["x", ev.key]], JSON.stringify(ev));
   }
-  // A CONTROL-ALT SHORTCUT OF THE KEY'S OWN LETTER stays a shortcut.
-  const shortcut = keyFromEvent(meta, { key: "t", code: "KeyT", ctrlKey: true, altKey: true }).map((f) => body(f));
-  assert.deepEqual(shortcut.map((f) => [f.kind, f.value.type, f.value.modifiers]), [["k", "raw", 3], ["k", "up", 3]]);
+  // A CONTROL-ALT SHORTCUT OF A LETTER stays a shortcut, on any layout (AZERTY's a sits
+  // on KeyQ), when the browser says AltGraph is not held.
+  for (const ev of [{ key: "t", code: "KeyT", ctrlKey: true, altKey: true },
+    { key: "a", code: "KeyQ", ctrlKey: true, altKey: true, getModifierState: () => false }]) {
+    const shortcut = keyFromEvent(meta, ev).map((f) => body(f));
+    assert.deepEqual(shortcut.map((f) => [f.kind, f.value.type, f.value.modifiers]), [["k", "raw", 3], ["k", "up", 3]],
+      JSON.stringify(ev));
+  }
+  // PASTE BY THE KEY'S PLACE: Control and the key where V is, on a Cyrillic layout too.
+  assert.equal(keyFromEvent(meta, { key: "м", code: "KeyV", ctrlKey: true }), null);
+  // SHIFT+ENTER TYPES ITS ENTER, so a form submits.
+  const [shiftEnter] = keyPress(meta, "Enter", 8).map((f) => body(f).value);
+  assert.equal(shiftEnter.type, "down");
+  assert.equal(shiftEnter.text, "\r");
   assert.equal(keyFromEvent(meta, { key: "Shift", code: "ShiftLeft" }), null);
   assert.equal(keyFromEvent(meta, { key: "a", isComposing: true }), null, "a composition sends nothing");
   assert.equal(body(keyFromEvent(meta, { key: "Backspace", code: "Backspace" })[0]).value.key_code, 8);

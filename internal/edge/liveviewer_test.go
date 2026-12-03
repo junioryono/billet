@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -92,6 +93,114 @@ func TestThePageIsFramedByItsApplicationsOriginsAlone(t *testing.T) {
 	// A FRAME A CROSS-ORIGIN-ISOLATED PAGE MAY LOAD.
 	if corp := rec.Header().Get("Cross-Origin-Resource-Policy"); corp != "cross-origin" {
 		t.Errorf("the page is served with Cross-Origin-Resource-Policy %q, want cross-origin", corp)
+	}
+
+	if coep := rec.Header().Get("Cross-Origin-Embedder-Policy"); coep != "require-corp" {
+		t.Errorf("the page is served with Cross-Origin-Embedder-Policy %q, want require-corp", coep)
+	}
+}
+
+// THE ONE READ IS HELD BY ITS READ, NOT ITS PAGE, AND A PAGE FINDING IT TAKEN WAITS FOR
+// NOTHING: a source that never answers keeps the slot past its page's answer, every page
+// meanwhile frames nowhere at once without reading, and once the source returns the next
+// page reads again.
+func TestThePagesReadIsHeldByItsReadAndNeverWaitedFor(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, true)
+	vr.srv.viewerWait = 50 * time.Millisecond
+
+	gate := make(chan struct{})
+
+	vr.views.mu.Lock()
+	vr.views.origins = map[string][]string{viewerSID: {"https://app.example"}}
+	vr.views.originsGate = gate
+	vr.views.mu.Unlock()
+
+	if got := frameAncestors(t, vr.page(t, "/browser/sessions/"+viewerSID+"/live")); got != "'none'" {
+		t.Fatalf("a page whose read never answered framed %q", got)
+	}
+
+	// THE READ STILL RUNS, holding the slot, after its page answered.
+	for range 3 {
+		began := time.Now()
+
+		if got := frameAncestors(t, vr.page(t, "/browser/sessions/"+viewerSID+"/live")); got != "'none'" {
+			t.Errorf("a page beside a read in flight framed %q", got)
+		}
+
+		if took := time.Since(began); took > 40*time.Millisecond {
+			t.Errorf("a page that found the read taken waited %s", took)
+		}
+	}
+
+	vr.views.mu.Lock()
+	asked, done := vr.views.originsAsked, vr.views.originsDone
+	vr.views.mu.Unlock()
+
+	if asked != 1 || done != 0 {
+		t.Fatalf("the source was asked %d times and answered %d, want one read still running", asked, done)
+	}
+
+	close(gate)
+
+	waitFor(t, func() bool {
+		vr.views.mu.Lock()
+		defer vr.views.mu.Unlock()
+
+		return vr.views.originsDone == 1 && len(vr.srv.viewerReading) == 0
+	})
+
+	vr.views.mu.Lock()
+	vr.views.originsGate = nil
+	vr.views.mu.Unlock()
+
+	if got := frameAncestors(t, vr.page(t, "/browser/sessions/"+viewerSID+"/live")); got != "https://app.example" {
+		t.Errorf("once the read returned, a page framed %q, want the application's origin", got)
+	}
+}
+
+// A SESSION'S ORIGINS ONCE READ ARE KEPT: a page of a real session is framed as its
+// application says while the one read is taken by somebody else, until the keep runs
+// out; an id naming no session keeps nothing.
+func TestASessionsOriginsAreKeptAWhile(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, true)
+
+	vr.views.mu.Lock()
+	vr.views.origins = map[string][]string{viewerSID: {"https://app.example"}}
+	vr.views.mu.Unlock()
+
+	if got := frameAncestors(t, vr.page(t, "/browser/sessions/"+viewerSID+"/live")); got != "https://app.example" {
+		t.Fatalf("the first page framed %q", got)
+	}
+
+	// THE READ TAKEN BY ANOTHER: the kept origins answer.
+	vr.srv.viewerReading <- struct{}{}
+
+	if got := frameAncestors(t, vr.page(t, "/browser/sessions/"+viewerSID+"/live")); got != "https://app.example" {
+		t.Errorf("a page while the read was taken framed %q, want the kept origin", got)
+	}
+
+	other := strings.Repeat("e", 32)
+	if got := frameAncestors(t, vr.page(t, "/browser/sessions/"+other+"/live")); got != "'none'" {
+		t.Errorf("an id never read framed %q", got)
+	}
+
+	<-vr.srv.viewerReading
+
+	vr.views.mu.Lock()
+	asked := vr.views.originsAsked
+	vr.views.mu.Unlock()
+
+	if asked != 1 {
+		t.Errorf("the source was asked %d times, want once", asked)
+	}
+
+	// THE KEEP RUNS OUT: read again.
+	if got := vr.srv.viewerKept.get(viewerSID, time.Now().Add(viewerKeep)); got != nil {
+		t.Errorf("origins kept past their keep: %q", got)
 	}
 }
 
@@ -295,6 +404,18 @@ func TestTheBudgetHoldsFramesBackWithinItsCap(t *testing.T) {
 	vr := newViewRig(t, false)
 	vr.srv.views.budget, vr.srv.views.pauseCap = 1, 200*time.Millisecond
 
+	var waits struct {
+		mu sync.Mutex
+		d  []time.Duration
+	}
+
+	vr.srv.views.waiting = func(d time.Duration) {
+		waits.mu.Lock()
+		defer waits.mu.Unlock()
+
+		waits.d = append(waits.d, d)
+	}
+
 	s, err := vr.open(t, viewToken)
 	if err != nil {
 		t.Fatalf("open: %v", err)
@@ -311,21 +432,25 @@ func TestTheBudgetHoldsFramesBackWithinItsCap(t *testing.T) {
 		}
 	}()
 
-	var at []time.Time
-
 	for i := range 4 {
 		got, err := readWithin(s, len(sent), 5*time.Second)
 		if err != nil || !bytes.Equal(got, sent) {
 			t.Fatalf("frame %d: the viewer read %q (%v)", i+1, got, err)
 		}
-
-		at = append(at, time.Now())
 	}
 
-	// ONE BYTE A SECOND: every frame after the first waits the cap, about 200ms, each.
-	for i := 1; i < len(at); i++ {
-		if gap := at[i].Sub(at[i-1]); gap < 150*time.Millisecond || gap > 1500*time.Millisecond {
-			t.Errorf("frame %d came %s after the one before; want about the cap of 200ms", i+1, gap)
+	// ONE BYTE A SECOND: the relay waited the cap after each frame, exactly, every wait
+	// within it, the edge's own record of each wait and not the reader's clock.
+	waits.mu.Lock()
+	defer waits.mu.Unlock()
+
+	if len(waits.d) < 3 {
+		t.Fatalf("the relay waited %d times for four frames past the budget, want at least 3", len(waits.d))
+	}
+
+	for i, d := range waits.d {
+		if d != 200*time.Millisecond {
+			t.Errorf("wait %d was %s, want the cap of 200ms", i+1, d)
 		}
 	}
 }

@@ -96,7 +96,8 @@ func (s edgeApplications) Application(ctx context.Context, id, keyID string) (ap
 
 	return api.ApplicationView{ID: app.ID, Name: app.Name, OwnerLogin: app.Owner.Login, OwnerID: app.Owner.ID,
 		OwnerType: app.Owner.Type, Quotas: app.Quotas, KeyID: k.ID, KeyPrefix: k.Prefix, KeyLabel: k.Label,
-		KeyScopes: k.Scopes, KeyCreated: k.CreatedAt, KeyExpires: k.ExpiresAt, EmbedOrigins: app.EmbedOrigins}, nil
+		KeyScopes: k.Scopes, KeyCreated: k.CreatedAt, KeyExpires: k.ExpiresAt, EmbedOrigins: app.EmbedOrigins,
+		EmbedOriginsUnreadable: app.EmbedOriginsUnreadable}, nil
 }
 
 // SetEmbedOrigins is the API's write of an application's own embed origins (#1026): an

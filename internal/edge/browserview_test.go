@@ -61,16 +61,30 @@ type fakeViews struct {
 	originsErr   error
 	originsLate  time.Duration
 	originsAsked int
+	// originsGate, when set, holds every read until it is closed, whatever its context
+	// says, and originsDone counts the reads that returned.
+	originsGate chan struct{}
+	originsDone int
 }
 
 func (f *fakeViews) EmbedOrigins(_ context.Context, id string) ([]string, error) {
 	f.mu.Lock()
 	f.originsAsked++
-	late, err, origins := f.originsLate, f.originsErr, f.origins[id]
+	late, err, origins, gate := f.originsLate, f.originsErr, f.origins[id], f.originsGate
 	f.mu.Unlock()
+
+	defer func() {
+		f.mu.Lock()
+		f.originsDone++
+		f.mu.Unlock()
+	}()
 
 	// AN ANSWER THAT COMES LATE, AND WHOLE: the edge must refuse it by the time itself.
 	time.Sleep(late)
+
+	if gate != nil {
+		<-gate
+	}
 
 	if err != nil {
 		return nil, err

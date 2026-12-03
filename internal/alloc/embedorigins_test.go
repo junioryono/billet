@@ -188,7 +188,71 @@ func TestAStoredRowBilletDidNotWriteFramesNowhere(t *testing.T) {
 	}
 
 	if got := mustRead[Application](t)(r.a.Application(ctx, r.app.ID)); got.EmbedOrigins == nil ||
-		len(got.EmbedOrigins) != 0 {
-		t.Errorf("the application reads %q, want none", got.EmbedOrigins)
+		len(got.EmbedOrigins) != 0 || !got.EmbedOriginsUnreadable {
+		t.Errorf("the application reads %q, unreadable %t; want none, said unreadable", got.EmbedOrigins,
+			got.EmbedOriginsUnreadable)
+	}
+
+	// AND IT IS SET AGAIN OVER THE DAMAGED ROW, which then reads.
+	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://a.example"}, "operator ops",
+		""); err != nil {
+		t.Fatalf("setting origins over a damaged row: %v", err)
+	}
+
+	if got := mustRead[Application](t)(r.a.Application(ctx, r.app.ID)); got.EmbedOriginsUnreadable ||
+		len(got.EmbedOrigins) != 1 {
+		t.Errorf("after it was set again the application reads %q, unreadable %t", got.EmbedOrigins,
+			got.EmbedOriginsUnreadable)
+	}
+}
+
+// A KEY REVOKED WHILE ITS WRITE WAITS FOR THE WRITER CHANGES NOTHING: the revocation
+// commits while the write is held behind it, so only a check inside the write's own
+// transaction sees it.
+func TestAKeyRevokedWhileItsWriteWaitsChangesNothing(t *testing.T) {
+	r := newViewRig(t)
+	ctx := t.Context()
+
+	holding, release := make(chan struct{}), make(chan struct{})
+	revoked := make(chan error, 1)
+
+	go func() {
+		revoked <- r.a.db.Tx(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `UPDATE application_keys SET revoked_at = $1, revoked_reason = 'revoked', `+
+				`revoked_by = 'operator ops' WHERE key_id = $2`, ts(*r.now), r.key.ID); err != nil {
+				return err
+			}
+
+			close(holding)
+			<-release
+
+			return nil
+		})
+	}()
+
+	<-holding
+
+	wrote := make(chan error, 1)
+
+	go func() {
+		_, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://a.example"}, "application", r.key.ID)
+		wrote <- err
+	}()
+
+	// THE WRITE IS GIVEN TIME TO REACH THE WRITER AND WAIT THERE; a write that checked its
+	// key before it began would have found it standing.
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+
+	if err := <-revoked; err != nil {
+		t.Fatalf("the revocation: %v", err)
+	}
+
+	if err := <-wrote; !errors.Is(err, ErrApplicationNotFound) {
+		t.Errorf("the write behind the revocation answered %v, want ErrApplicationNotFound", err)
+	}
+
+	if got := mustRead[Application](t)(r.a.Application(ctx, r.app.ID)); len(got.EmbedOrigins) != 0 {
+		t.Errorf("a key revoked while its write waited wrote %q", got.EmbedOrigins)
 	}
 }
