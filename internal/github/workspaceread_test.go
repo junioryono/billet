@@ -90,3 +90,48 @@ func TestAReadAnswerThatContradictsItselfIsUndecided(t *testing.T) {
 		t.Errorf("a repository of another account: %v, want ErrOutsideTarget", err)
 	}
 }
+
+// A GRANTEE'S WRITE PROOF IS HELD TO EVERY FLAG OF THEIR ROLE (#1322): admin and write
+// prove; read refuses as ErrNoWriteAccess; a write role that pulls nothing, or a role no
+// record measured, is could-not-tell; an archived repository refuses.
+func TestAGranteesWriteIsProvedOnEveryFlag(t *testing.T) {
+	t.Parallel()
+
+	for role, want := range map[string]string{"admin": "yes", "write": "yes", "read": "no"} {
+		f := newWorkspacesFake(t)
+		f.perm = map[string]any{"permission": role, "user": map[string]any{"id": fakeUserID,
+			"permissions": map[string]any{"pull": true, "push": role != "read", "admin": role == "admin"}}}
+
+		_, err := f.tokens(t, OrganizationTarget("acme")).ProveGranteeWrite(t.Context(), adaOnWidgets)
+
+		switch {
+		case want == "yes" && err != nil:
+			t.Errorf("role %s: %v", role, err)
+		case want == "no" && (!errors.Is(err, ErrNoWriteAccess) || Undecided(err)):
+			t.Errorf("role %s: %v, want ErrNoWriteAccess", role, err)
+		}
+	}
+
+	for name, perm := range map[string]map[string]any{
+		"a writer who pulls nothing": {"permission": "write", "user": map[string]any{"id": fakeUserID,
+			"permissions": map[string]any{"pull": false, "push": true}}},
+		"a role no record measured": {"permission": "triage", "user": map[string]any{"id": fakeUserID}},
+	} {
+		f := newWorkspacesFake(t)
+		f.perm = perm
+
+		_, err := f.tokens(t, OrganizationTarget("acme")).ProveGranteeWrite(t.Context(), adaOnWidgets)
+		if !Undecided(err) || errors.Is(err, ErrNoWriteAccess) {
+			t.Errorf("%s: %v, want could-not-tell", name, err)
+		}
+	}
+
+	f := newWorkspacesFake(t)
+	f.perm = map[string]any{"permission": "admin", "user": map[string]any{"id": fakeUserID}}
+	f.repo["archived"] = true
+
+	if _, err := f.tokens(t, OrganizationTarget("acme")).ProveGranteeWrite(t.Context(), adaOnWidgets); !errors.Is(err,
+		ErrNoWriteAccess) {
+		t.Errorf("an archived repository: %v, want ErrNoWriteAccess", err)
+	}
+}

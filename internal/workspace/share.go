@@ -95,10 +95,14 @@ type Share struct {
 
 // Shared is what a workspace's shares give one person, before anything is proved: the
 // role a share naming them gives, and the role the writers share gives anyone GitHub
-// says may write. Each is empty when there is none.
+// says may write. Each is empty when there is none. NamedAt and WritersAt are when each
+// share was granted, which a change of role keeps and a revocation followed by a new grant
+// does not: they tell a share that stood all along from one revoked and granted again.
 type Shared struct {
-	Named   Role
-	Writers Role
+	Named     Role
+	Writers   Role
+	NamedAt   string
+	WritersAt string
 }
 
 // SharedWith is what shares give person, a GitHub id: nothing for an id that is not
@@ -113,13 +117,28 @@ func SharedWith(shares []Share, person int64) Shared {
 	for i := range shares {
 		switch sh := &shares[i]; {
 		case sh.Kind == GranteePerson && sh.GranteeID == person:
-			s.Named = sh.Role
+			s.Named, s.NamedAt = sh.Role, sh.GrantedAt
 		case sh.Kind == GranteeWriters:
-			s.Writers = sh.Role
+			s.Writers, s.WritersAt = sh.Role, sh.GrantedAt
 		}
 	}
 
 	return s
+}
+
+// Still says the share of kind that gave person their access, granted at version, still
+// stands and still lets them do act: the same grant, its role perhaps changed since, never
+// one revoked and granted again in between. A collaborator's role changed to viewer no
+// longer lets them attach, and so ends their terminal while their preview stands.
+func (s Shared) Still(kind GranteeKind, version string, act Action) bool {
+	switch kind {
+	case GranteePerson:
+		return s.NamedAt == version && s.Named.Permits(act)
+	case GranteeWriters:
+		return s.WritersAt == version && s.Writers.Permits(act)
+	}
+
+	return false
 }
 
 // ShareNotice is what an owner is told whenever they share a workspace: a collaborator

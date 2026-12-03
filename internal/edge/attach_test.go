@@ -38,7 +38,9 @@ type fakeAttach struct {
 	// lost, and gives up the guest's Exit it already holds only once release is closed.
 	lostAfterExit bool
 	release       chan struct{}
-	opened        int
+	// shared opens each terminal as a collaborator's (#1322).
+	shared bool
+	opened int
 	ended         int
 	aborted       int
 	guest         net.Conn
@@ -76,7 +78,7 @@ func (f *fakeAttach) Open(context.Context, *webauth.Grant, string) (*Attachment,
 		move()
 	}
 
-	return &Attachment{Stream: near, Life: life, End: func() {
+	return &Attachment{Stream: near, Life: life, Shared: f.shared, End: func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 
@@ -1076,5 +1078,62 @@ func TestAProxysTokenThatExpiresAsATerminalOpensRefusesIt(t *testing.T) {
 
 	if opened, _ := ar.source.counts(); opened != 1 || ar.source.abortedCount() != 1 {
 		t.Errorf("%d terminals opened, %d aborted, want one of each", opened, ar.source.abortedCount())
+	}
+}
+
+// A COLLABORATOR'S TERMINAL HOLDS TWO OF EVERY PERSON'S PLACES WHILE IT IS OPEN, AND AN
+// OWNER'S ONE (#1322); with one place left, an owner attaches and a collaborator is refused
+// with 503, their terminal aborted.
+func TestACollaboratorsTerminalHoldsTwoPlaces(t *testing.T) {
+	t.Parallel()
+
+	for _, shared := range []bool{false, true} {
+		ar := newAttachRig(t, time.Hour)
+		ar.source.shared = shared
+
+		stream, resp, err := ar.dial(nil)
+		if err != nil {
+			t.Fatalf("shared %t: the attach: %v (%v)", shared, err, resp)
+		}
+
+		want := 1
+		if shared {
+			want = 2
+		}
+
+		// THE PLACES ARE COUNTED BEFORE THE UPGRADE, so the dial's answer follows them.
+		if got := len(ar.srv.attaches.slots); got != want {
+			t.Errorf("shared %t: an open terminal holds %d places, want %d", shared, got, want)
+		}
+
+		_ = stream.Close()
+	}
+
+	for _, shared := range []bool{false, true} {
+		ar := newAttachRig(t, time.Hour)
+		ar.source.shared = shared
+
+		for range attachAll - 1 {
+			ar.srv.attaches.slots <- struct{}{}
+		}
+
+		stream, resp, err := ar.dial(nil)
+
+		switch {
+		case !shared && err != nil:
+			t.Errorf("an owner's attach with one place left: %v", err)
+		case shared && err == nil:
+			t.Error("a collaborator's attach with one place left was upgraded")
+		case shared:
+			if status, _ := attachRefusal(t, resp); status != http.StatusServiceUnavailable ||
+				ar.source.abortedCount() != 1 {
+				t.Errorf("a collaborator's attach with one place left: %d, aborted %d", status,
+					ar.source.abortedCount())
+			}
+		}
+
+		if stream != nil {
+			_ = stream.Close()
+		}
 	}
 }

@@ -115,11 +115,12 @@ type fakeEdge struct {
 	deviceBody   map[string]any
 	deviceAsked  int
 	// shared is the last share's body as the edge read it, and unshared the last
-	// revocation's query; shareLogin, when set, is the login a share's answer names
-	// instead of the one asked (#1322).
+	// revocation's query; shareLogin and shareRole, when set, are the login and role a
+	// share's answer names instead of the ones asked (#1322).
 	shared     apiwire.ShareRequest
 	unshared   string
 	shareLogin string
+	shareRole  string
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -333,17 +334,19 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		}
 		e.mu.Lock()
 		e.shared = body
-		login := e.shareLogin
+		login, role := e.shareLogin, e.shareRole
 		e.mu.Unlock()
 		if login == "" {
 			login = body.Login
 		}
-		grantee := apiwire.GranteePerson
-		if body.Writers {
-			grantee, login = apiwire.GranteeWriters, ""
+		if role == "" {
+			role = body.Role
 		}
-		writeJSON(w, http.StatusOK, apiwire.ShareResponse{Workspace: r.PathValue("id"),
-			Share:  apiwire.WorkspaceShare{Grantee: grantee, Login: login, Role: body.Role},
+		share := apiwire.WorkspaceShare{Grantee: apiwire.GranteePerson, Login: login, GitHubID: 2002, Role: role}
+		if body.Writers {
+			share = apiwire.WorkspaceShare{Grantee: apiwire.GranteeWriters, Role: role}
+		}
+		writeJSON(w, http.StatusOK, apiwire.ShareResponse{Workspace: r.PathValue("id"), Share: share,
 			Notice: "A collaborator drives your agent on your sign-in and can read your home."})
 	})
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}/shares", func(w http.ResponseWriter, r *http.Request) {
@@ -354,7 +357,7 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		e.unshared = r.URL.RawQuery
 		e.mu.Unlock()
 		share := apiwire.WorkspaceShare{Grantee: apiwire.GranteePerson, Login: r.URL.Query().Get("login"),
-			Role: "viewer"}
+			GitHubID: 2002, Role: "viewer"}
 		if r.URL.Query().Get("writers") == "true" {
 			share = apiwire.WorkspaceShare{Grantee: apiwire.GranteeWriters, Role: "viewer"}
 		}

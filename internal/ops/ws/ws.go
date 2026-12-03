@@ -125,6 +125,17 @@ func list(ctx context.Context, env cli.Env, args []string) error {
 		return errors.New("the control plane's list of your workspaces is not one; try again")
 	}
 
+	// A SHARED LIST NAMES EACH ROW'S ROLE: an edge from before shares answers the person's
+	// own list to the same query, which is not this one.
+	if *shared {
+		for i := range out.Workspaces {
+			if r := out.Workspaces[i].Role; r != "viewer" && r != "collaborator" {
+				return errors.New("the control plane did not answer a list of the workspaces shared with you; it may " +
+					"be older than sharing")
+			}
+		}
+	}
+
 	if *c.asJSON {
 		return printJSON(env.Stdout, out)
 	}

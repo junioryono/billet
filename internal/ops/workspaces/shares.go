@@ -73,17 +73,25 @@ func unshare(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet workspaces unshare", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 	with := fs.String("with", "", "the GitHub login the share names")
+	githubID := fs.Int64("github-id", 0, "GitHub's id for the person the share names, as show lists it")
 	writers := fs.Bool("writers", false, "revoke the share with everyone who may write its repository")
 	by := fs.String("by", "", "who is revoking it, recorded with the revocation")
 
-	usage := "billet workspaces unshare <workspace> (--with <login> | --writers) [--by NAME]"
+	usage := "billet workspaces unshare <workspace> (--with <login> | --github-id <id> | --writers) [--by NAME]"
 
 	id, err := oneID(fs, args, usage)
 	if err != nil {
 		return err
 	}
 
-	if (*with == "") == !*writers {
+	named := 0
+	for _, given := range []bool{*with != "", *githubID != 0, *writers} {
+		if given {
+			named++
+		}
+	}
+
+	if named != 1 || *githubID < 0 {
 		return errors.New("usage: " + usage)
 	}
 
@@ -99,7 +107,7 @@ func unshare(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	s, err := a.UnshareWorkspace(ctx, alloc.UnshareRequest{WorkspaceID: id, Actor: operatorName(*by), Kind: kind,
-		GranteeLogin: *with})
+		GranteeLogin: *with, GranteeID: *githubID})
 	if err != nil {
 		return err
 	}

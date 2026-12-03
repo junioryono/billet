@@ -479,7 +479,7 @@ func TestAnAnswerPastTheBoundIsDiscarded(t *testing.T) {
 		ledger := &previewLedgerFake{ws: aRunningPreviewWorkspace(), found: true, late: true}
 		p := newEdgePreviews(ledger, &previewStreamsFake{}, previewsConfigured(3000), discard())
 
-		if _, err := p.readOpen(t.Context()); err == nil {
+		if _, _, err := p.readOpen(t.Context(), false); err == nil {
 			t.Fatal("an answer that came after the read's bound was taken")
 		}
 
@@ -487,7 +487,7 @@ func TestAnAnswerPastTheBoundIsDiscarded(t *testing.T) {
 
 		ledger.set(func(l *previewLedgerFake) { l.late = false })
 
-		if open, err := p.readOpen(t.Context()); err != nil || len(open) != 1 {
+		if open, _, err := p.readOpen(t.Context(), false); err != nil || len(open) != 1 {
 			t.Fatalf("the read after it answered %v, %v", open, err)
 		}
 	})
@@ -545,7 +545,7 @@ func TestAnAnswerAtTheBoundIsNotOneWithinIt(t *testing.T) {
 		ledger := &previewLedgerFake{ws: aRunningPreviewWorkspace(), found: true, after: previewBindRead}
 		p := newEdgePreviews(ledger, &previewStreamsFake{}, previewsConfigured(3000), discard())
 
-		if _, err := p.readOpen(t.Context()); err == nil {
+		if _, _, err := p.readOpen(t.Context(), false); err == nil {
 			t.Fatal("an answer at the read's bound was taken")
 		}
 

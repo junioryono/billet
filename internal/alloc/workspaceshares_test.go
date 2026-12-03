@@ -230,6 +230,15 @@ func TestAnOperatorRevokesAShareAndAnEndedWorkspaceIsSharedWithNobody(t *testing
 		t.Errorf("the revocation's event is %+v, %v", events, err)
 	}
 
+	// A SHARE STANDS WHILE ITS WORKSPACE IS OPEN, and is held open no longer once it ends.
+	if _, err := a.ShareWorkspace(ctx, shareOf(ws, 1002, "hubot", workspace.RoleViewer)); err != nil {
+		t.Fatalf("ShareWorkspace again: %v", err)
+	}
+
+	if open, err := a.OpenWorkspaceShares(ctx); err != nil || len(open[ws.ID]) != 1 {
+		t.Fatalf("an open workspace's share is not held open: %v, %v", open[ws.ID], err)
+	}
+
 	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy, "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -249,5 +258,43 @@ func TestAnOperatorRevokesAShareAndAnEndedWorkspaceIsSharedWithNobody(t *testing
 
 	if open, err := a.OpenWorkspaceShares(ctx); err != nil || len(open[ws.ID]) != 0 {
 		t.Errorf("an ended workspace's shares are held open: %v, %v", open[ws.ID], err)
+	}
+}
+
+// A LOGIN RENAMED AND TAKEN CAN NAME TWO PEOPLE A WORKSPACE IS SHARED WITH: a revocation by
+// that login revokes neither, and names their ids; one by GitHub's id revokes the one meant.
+func TestARevocationByALoginTwoPeopleHeldRevokesNeither(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, _ := createWorkspace(t, a, g, "renamed")
+	ctx := t.Context()
+
+	knownPerson(t, a, 1002, "alice")
+	knownPerson(t, a, 1003, "alice")
+
+	for _, id := range []int64{1002, 1003} {
+		if _, err := a.ShareWorkspace(ctx, shareOf(ws, id, "alice", workspace.RoleViewer)); err != nil {
+			t.Fatalf("share with %d: %v", id, err)
+		}
+	}
+
+	_, err := a.UnshareWorkspace(ctx, UnshareRequest{WorkspaceID: ws.ID, OwnerID: ws.OwnerID, Actor: "octocat",
+		Kind: workspace.GranteePerson, GranteeLogin: "alice"})
+	if !errors.Is(err, ErrShareRefused) || !strings.Contains(err.Error(), "1002, 1003") {
+		t.Fatalf("a revocation by a login two people hold = %v, want ErrShareRefused naming both ids", err)
+	}
+
+	if shares, err := a.WorkspaceShares(ctx, ws.ID); err != nil || len(shares) != 2 {
+		t.Fatalf("an ambiguous revocation revoked something: %+v, %v", shares, err)
+	}
+
+	gone, err := a.UnshareWorkspace(ctx, UnshareRequest{WorkspaceID: ws.ID, OwnerID: ws.OwnerID, Actor: "octocat",
+		Kind: workspace.GranteePerson, GranteeID: 1003})
+	if err != nil || gone.GranteeID != 1003 {
+		t.Fatalf("a revocation by GitHub's id = %+v, %v", gone, err)
+	}
+
+	if shares, err := a.WorkspaceShares(ctx, ws.ID); err != nil || len(shares) != 1 || shares[0].GranteeID != 1002 {
+		t.Errorf("the revocation by id left %+v, %v", shares, err)
 	}
 }

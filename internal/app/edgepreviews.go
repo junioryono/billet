@@ -173,14 +173,20 @@ func (p *edgePreviews) Target(ctx context.Context, id string, g *webauth.Grant) 
 		a, refused := p.ops.Access(ctx, g, id, workspace.ActionView)
 
 		switch {
-		case refused != nil && refused.Status == http.StatusServiceUnavailable:
+		case refused != nil && (refused.Status == http.StatusNotFound || refused.Status == http.StatusForbidden ||
+			refused.Status == http.StatusNotImplemented):
+			return edge.PreviewTarget{}, edge.ErrNoWorkspace
+		case refused != nil:
 			return edge.PreviewTarget{}, fmt.Errorf("whether a person may preview workspace %s could not be told: %s",
 				id, refused.Message)
-		case refused != nil:
-			return edge.PreviewTarget{}, edge.ErrNoWorkspace
 		}
 
-		t.Person, t.Basis, t.ProvedWriter = a.Person, a.Basis, a.ProvedWriter
+		// THE WORKSPACE AS THE DECISION READ IT, after its proof: its compute and ports are
+		// what the binding is held to, never a read from before GitHub was asked.
+		ws = a.Workspace
+		t = edge.PreviewTarget{Workspace: ws.ID, Repository: ws.Repository, OwnerID: ws.OwnerID,
+			Compute: ws.CurrentCompute, Ports: p.ports(ws), Person: a.Person, Basis: a.Basis,
+			ShareVia: string(a.Via), ShareVersion: a.Version, ProvedWriter: a.ProvedWriter}
 	}
 
 	if ws.State != workspace.StateRunning || ws.CurrentCompute == "" {
@@ -196,7 +202,8 @@ func (p *edgePreviews) Target(ctx context.Context, id string, g *webauth.Grant) 
 func (p *edgePreviews) Bind(ctx context.Context, t edge.PreviewTarget) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	b := &previewBound{workspace: t.Workspace, compute: t.Compute, ports: slices.Clone(t.Ports), cancel: cancel,
-		access: api.Access{Person: t.Person, Basis: t.Basis, ProvedWriter: t.ProvedWriter}, attach: t.Attach}
+		access: api.Access{Person: t.Person, Basis: t.Basis, Via: workspace.GranteeKind(t.ShareVia),
+			Version: t.ShareVersion, ProvedWriter: t.ProvedWriter}, attach: t.Attach}
 
 	// A BINDING THAT NAMES NOBODY is its owner's, as every binding was before a share
 	// could open one.
@@ -315,7 +322,10 @@ func (p *edgePreviews) Run(ctx context.Context) {
 			continue
 		}
 
-		open, err := p.readOpen(ctx)
+		// A SHARE'S BINDINGS ARE HELD TO THE SHARES (#1322), read beside the workspaces, in
+		// the same bound, only while one is held: a share revoked, or narrowed below what a
+		// binding was opened for, ends it with its cause.
+		open, shares, err := p.readOpen(ctx, slices.ContainsFunc(held, (*previewBound).shared))
 		if err != nil {
 			p.log.Warn("the open workspaces could not be read; every preview stream ends", "error", err)
 
@@ -323,20 +333,6 @@ func (p *edgePreviews) Run(ctx context.Context) {
 			p.cancelAll()
 
 			continue
-		}
-
-		// A SHARE'S BINDINGS ARE HELD TO THE SHARES (#1322), read only while one is held:
-		// a share revoked, or narrowed below what a binding was opened for, ends it with
-		// its cause. A read that fails ends every binding, as the workspaces' does.
-		var shares map[string][]workspace.Share
-
-		if slices.ContainsFunc(held, (*previewBound).shared) {
-			if shares, err = p.readShares(ctx); err != nil {
-				p.log.Warn("the open workspaces' shares could not be read; every preview stream ends", "error", err)
-				p.cancelAll()
-
-				continue
-			}
 		}
 
 		running := make(map[string]*workspace.Workspace, len(open))
@@ -361,23 +357,42 @@ func (p *edgePreviews) Run(ctx context.Context) {
 	}
 }
 
-// cancelAll ends every binding held, those made meanwhile included.
+// cancelAll ends every binding held, those made meanwhile included: a share's as its
+// authorisation that could not be told (a terminal closing 4401), an owner's as its
+// compute that could not be (4409).
 func (p *edgePreviews) cancelAll() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	for b := range p.bound {
+		if b.shared() {
+			b.cancel(edge.ErrAccessRevoked)
+
+			continue
+		}
+
 		b.cancel(nil)
 	}
 }
 
-// readShares is the open workspaces' shares, bounded by its own clock as readOpen is, in
-// the same pass and after it.
-func (p *edgePreviews) readShares(ctx context.Context) (map[string][]workspace.Share, error) {
+// readOpen is the open workspaces, and with shares their shares, read as one in one bound,
+// or an error when either read fails, takes longer than previewBindRead, or the last one
+// has not returned. BOUNDED BY ITS OWN CLOCK, not by the ledger's answer to a cancelled
+// read, so a ledger that stops answering stops forwarding rather than leaving every stream
+// running unwatched; an answer after the bound is discarded.
+func (p *edgePreviews) readOpen(ctx context.Context, shares bool,
+) ([]workspace.Workspace, map[string][]workspace.Share, error) {
+	select {
+	case p.reading <- struct{}{}:
+	default:
+		return nil, nil, errors.New("the last read of the open workspaces has not returned")
+	}
+
 	read, cancel := context.WithTimeout(ctx, previewBindRead)
 	defer cancel()
 
 	type answer struct {
+		open   []workspace.Workspace
 		shares map[string][]workspace.Share
 		err    error
 	}
@@ -389,56 +404,17 @@ func (p *edgePreviews) readShares(ctx context.Context) (map[string][]workspace.S
 	go func() {
 		defer p.readers.Done()
 
-		shares, err := p.a.OpenWorkspaceShares(read)
-		got <- answer{shares, err}
-	}()
+		var a answer
 
-	select {
-	case a := <-got:
-		deadline, _ := read.Deadline()
-		if a.err == nil && (read.Err() != nil || !time.Now().Before(deadline)) {
-			return nil, fmt.Errorf("the open workspaces' shares were read only at the bound of %s", previewBindRead)
+		a.open, a.err = p.a.OpenWorkspaces(read)
+		if a.err == nil && shares {
+			a.shares, a.err = p.a.OpenWorkspaceShares(read)
 		}
-
-		return a.shares, a.err
-	case <-read.Done():
-		return nil, fmt.Errorf("the open workspaces' shares were not read in %s: %w", previewBindRead, read.Err())
-	}
-}
-
-// readOpen is the open workspaces, or an error when the read fails, takes longer than
-// previewBindRead, or the last one has not returned. BOUNDED BY ITS OWN CLOCK, not by the
-// ledger's answer to a cancelled read, so a ledger that stops answering stops forwarding
-// rather than leaving every stream running unwatched; an answer after the bound is
-// discarded.
-func (p *edgePreviews) readOpen(ctx context.Context) ([]workspace.Workspace, error) {
-	select {
-	case p.reading <- struct{}{}:
-	default:
-		return nil, errors.New("the last read of the open workspaces has not returned")
-	}
-
-	read, cancel := context.WithTimeout(ctx, previewBindRead)
-	defer cancel()
-
-	type answer struct {
-		open []workspace.Workspace
-		err  error
-	}
-
-	got := make(chan answer, 1)
-
-	p.readers.Add(1)
-
-	go func() {
-		defer p.readers.Done()
-
-		open, err := p.a.OpenWorkspaces(read)
 
 		// THE SLOT FIRST, so the next tick never finds it taken by a read that answered.
 		<-p.reading
 
-		got <- answer{open, err}
+		got <- a
 	}()
 
 	select {
@@ -447,12 +423,12 @@ func (p *edgePreviews) readOpen(ctx context.Context) ([]workspace.Workspace, err
 		// deadline's timer may not have run yet, so the clock is asked too.
 		deadline, _ := read.Deadline()
 		if a.err == nil && (read.Err() != nil || !time.Now().Before(deadline)) {
-			return nil, fmt.Errorf("the open workspaces were read only at the bound of %s", previewBindRead)
+			return nil, nil, fmt.Errorf("the open workspaces were read only at the bound of %s", previewBindRead)
 		}
 
-		return a.open, a.err
+		return a.open, a.shares, a.err
 	case <-read.Done():
-		return nil, fmt.Errorf("the open workspaces were not read in %s: %w", previewBindRead, read.Err())
+		return nil, nil, fmt.Errorf("the open workspaces were not read in %s: %w", previewBindRead, read.Err())
 	}
 }
 

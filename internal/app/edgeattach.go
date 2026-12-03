@@ -110,7 +110,8 @@ func (e *edgeAttach) Open(ctx context.Context, g *webauth.Grant, id string) (*ed
 	// bound, so a move while it opens never leaves a terminal on the compute the
 	// workspace left.
 	life, end := e.bindings.Bind(e.base, edge.PreviewTarget{Workspace: ws.ID, Compute: ws.CurrentCompute,
-		Person: access.Person, Basis: access.Basis, ProvedWriter: access.ProvedWriter, Attach: true})
+		Person: access.Person, Basis: access.Basis, ShareVia: string(access.Via), ShareVersion: access.Version,
+		ProvedWriter: access.ProvedWriter, Attach: true})
 
 	open, cancel := context.WithTimeout(ctx, attachOpenWait)
 	defer cancel()

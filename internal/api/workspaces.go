@@ -93,10 +93,10 @@ type Workspaces interface {
 	ProveGrantee(ctx context.Context, ws workspace.Workspace, person int64, write, fresh bool) error
 	// Share records a share its owner asked, its grantee already proved, and answers it.
 	Share(ctx context.Context, call ShareCall) (workspace.Share, error)
-	// Unshare revokes the share of ws naming login, or the writers share for
-	// GranteeWriters, recording owner as who did; ErrNoShare for none.
+	// Unshare revokes the share of ws naming the person by login or GitHub id, or the
+	// writers share for GranteeWriters, recording owner as who did; ErrNoShare for none.
 	Unshare(ctx context.Context, id string, owner WorkspaceOwner, kind workspace.GranteeKind, login string,
-	) (workspace.Share, error)
+		githubID int64) (workspace.Share, error)
 }
 
 // ErrNoShare is a share the backend has no row for.

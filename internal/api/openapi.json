@@ -5667,6 +5667,16 @@
             },
             "description": "the request is not allowed"
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
+          },
           "501": {
             "content": {
               "application/json": {
@@ -5860,6 +5870,16 @@
             },
             "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
+          },
           "501": {
             "content": {
               "application/json": {
@@ -5945,6 +5965,16 @@
               }
             },
             "description": "nothing the caller may see is there"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
           },
           "501": {
             "content": {
@@ -6054,6 +6084,16 @@
             },
             "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
+          },
           "501": {
             "content": {
               "application/json": {
@@ -6152,6 +6192,16 @@
             },
             "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
+          },
           "501": {
             "content": {
               "application/json": {
@@ -6192,6 +6242,15 @@
             "description": "the person the share names, by GitHub login",
             "in": "query",
             "name": "login",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "the person the share names, by GitHub's id, which a login renamed and taken cannot confuse",
+            "in": "query",
+            "name": "github_id",
             "required": false,
             "schema": {
               "type": "string"
@@ -6257,6 +6316,16 @@
               }
             },
             "description": "nothing the caller may see is there"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
           },
           "501": {
             "content": {
@@ -6364,6 +6433,16 @@
             },
             "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
           },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
+          },
           "501": {
             "content": {
               "application/json": {
@@ -6461,6 +6540,16 @@
               }
             },
             "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
           },
           "501": {
             "content": {

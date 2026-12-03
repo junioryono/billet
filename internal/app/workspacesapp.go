@@ -184,6 +184,19 @@ func (a *WorkspaceAccess) ProveReader(ctx context.Context, repository string, wh
 	return err
 }
 
+// ProveGranteeWriter proves, by GitHub's ids, that a person a workspace is shared with may
+// still write its repository, every flag of their role agreeing (#1322).
+func (a *WorkspaceAccess) ProveGranteeWriter(ctx context.Context, repository string, who alloc.ProvedOwner) error {
+	tokens, err := a.tokensFor(repository)
+	if err != nil {
+		return err
+	}
+
+	_, err = tokens.ProveGranteeWrite(ctx, requestFor(repository, who))
+
+	return err
+}
+
 // ResolveGrantee names a person a workspace's owner shares it with, by GitHub's id for
 // the login, read through the App serving the repository. It proves nothing about their
 // access.

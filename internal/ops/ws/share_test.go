@@ -66,6 +66,28 @@ func TestShareAndUnshareSayWhomTheyName(t *testing.T) {
 		t.Error("an answer naming another grantee was taken")
 	}
 
+	// AN ANSWER NAMING ANOTHER ROLE is not this share's either.
+	e.mu.Lock()
+	e.shareLogin, e.shareRole = "", "collaborator"
+	e.mu.Unlock()
+
+	if err := Run(t.Context(), senv, []string{"share", id, "--with", "hubot", "--role", "viewer"}); err == nil {
+		t.Error("an answer naming another role was taken")
+	}
+
+	// A REVOCATION BY GITHUB'S ID asks by it.
+	if err := Run(t.Context(), senv, []string{"unshare", id, "--github-id", "2002"}); err != nil {
+		t.Fatalf("unshare by GitHub's id: %v", err)
+	}
+
+	e.mu.Lock()
+	byID := e.unshared
+	e.mu.Unlock()
+
+	if byID != "github_id=2002" {
+		t.Errorf("the revocation by id asked %q", byID)
+	}
+
 	if err := Run(t.Context(), senv, []string{"unshare", id, "--with", "hubot"}); err != nil {
 		t.Fatalf("unshare: %v", err)
 	}
@@ -84,6 +106,7 @@ func TestShareAndUnshareSayWhomTheyName(t *testing.T) {
 		{"share", id, "--with", "hubot"},
 		{"unshare", id},
 		{"unshare", id, "--with", "hubot", "--writers"},
+		{"unshare", id, "--with", "hubot", "--github-id", "2002"},
 	} {
 		if err := Run(t.Context(), senv, args); err == nil || !strings.Contains(err.Error(), "usage") {
 			t.Errorf("%v: %v, want its usage", args, err)
@@ -107,7 +130,7 @@ func TestShowSaysHowAWorkspaceIsShared(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, want := range []string{"shared with: hubot as viewer", "shared with: everyone GitHub says may write " +
+	for _, want := range []string{"shared with: hubot (GitHub id 2002) as viewer", "shared with: everyone GitHub says may write " +
 		"its repository as collaborator", "drives your agent on your sign-in", `session is titled "steady"`,
 		"https://code.claude.com/docs/en/share-sessions"} {
 		if !strings.Contains(out.String(), want) {

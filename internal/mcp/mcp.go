@@ -110,9 +110,10 @@ type (
 		Role    string `json:"role" jsonschema:"viewer (the workspace and its previews) or collaborator (a terminal too, which drives its agent on your sign-in and can read your home)"`
 	}
 	unshareArgs struct {
-		ID      string `json:"id" jsonschema:"the workspace's id, 32 lowercase hexadecimal digits"`
-		Login   string `json:"login,omitempty" jsonschema:"the GitHub login the share names; leave out with writers"`
-		Writers bool   `json:"writers,omitempty" jsonschema:"true revokes the share with everyone who may write its repository"`
+		ID       string `json:"id" jsonschema:"the workspace's id, 32 lowercase hexadecimal digits"`
+		Login    string `json:"login,omitempty" jsonschema:"the GitHub login the share names; give this, github_id or writers"`
+		GitHubID int64  `json:"github_id,omitempty" jsonschema:"GitHub's id for the person the share names, as get_workspace shows it; what a login renamed and taken cannot confuse"`
+		Writers  bool   `json:"writers,omitempty" jsonschema:"true revokes the share with everyone who may write its repository"`
 	}
 	idArgs struct {
 		ID string `json:"id" jsonschema:"the workspace's id, 32 lowercase hexadecimal digits"`
@@ -215,7 +216,8 @@ func tools(ops *api.WorkspaceOps) []tool {
 			Annotations: &sdk.ToolAnnotations{Title: "Revoke a workspace's share", DestructiveHint: boolPtr(true),
 				IdempotentHint: false, OpenWorldHint: boolPtr(false)}},
 			func(ctx context.Context, g *webauth.Grant, in unshareArgs) (api.ShareResponse, *api.Refusal) {
-				return ops.Unshare(ctx, g, in.ID, in.Login, in.Writers)
+				return ops.Unshare(ctx, g, in.ID, api.UnshareCall{Login: in.Login, GitHubID: in.GitHubID,
+					Writers: in.Writers})
 			}),
 	}
 }

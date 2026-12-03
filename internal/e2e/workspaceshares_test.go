@@ -221,7 +221,8 @@ func TestASharedWorkspaceIsSeenAndAttachedByRoleUntilRevoked(t *testing.T) {
 		_, _ = io.WriteString(w, "workspace "+ws.ID+" says "+r.URL.Path) //nolint:errcheck // the browser reads it
 	})))
 
-	// THE GUEST'S TERMINAL says it is ready, then holds until the edge closes it.
+	// THE GUEST'S TERMINAL says it is ready, then echoes what it is sent until the edge
+	// closes it.
 	host.ServeGuest(ws.ID, guestattach.Port, func(conn net.Conn) {
 		defer func() { _ = conn.Close() }()
 
@@ -229,7 +230,16 @@ func TestASharedWorkspaceIsSeenAndAttachedByRoleUntilRevoked(t *testing.T) {
 			return
 		}
 
-		_, _ = io.Copy(io.Discard, conn) //nolint:errcheck // the guest drains until the edge closes it
+		for {
+			f, err := relay.ReadFrame(conn)
+			if err != nil {
+				return
+			}
+
+			if f.Kind == relay.KindData && relay.WriteFrame(conn, relay.KindData, f.Payload) != nil {
+				return
+			}
+		}
 	})
 
 	client := &http.Client{Timeout: 30 * time.Second,
@@ -309,14 +319,57 @@ func TestASharedWorkspaceIsSeenAndAttachedByRoleUntilRevoked(t *testing.T) {
 	}
 	defer func() { _ = terminal.Close() }()
 
-	frame, err := relay.ReadFrame(terminal)
-	if err != nil || string(frame.Payload) != "ready\n" {
-		t.Fatalf("the collaborator's terminal read %q, %v", frame.Payload, err)
+	// THE TERMINAL'S FRAMES, read beside the test, and the code it closed with.
+	frames := make(chan string, 8)
+	terminalEnded := make(chan int, 1)
+
+	go func() {
+		for {
+			f, err := relay.ReadFrame(terminal)
+			if err != nil {
+				terminalEnded <- websocket.CloseCode(err)
+
+				return
+			}
+
+			frames <- string(f.Payload)
+		}
+	}()
+
+	frame := func(what string) string {
+		t.Helper()
+
+		select {
+		case got := <-frames:
+			return got
+		case code := <-terminalEnded:
+			t.Fatalf("%s: the terminal closed with %d", what, code)
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%s: nothing came", what)
+		}
+
+		return ""
+	}
+
+	if got := frame("the collaborator's terminal"); got != "ready\n" {
+		t.Fatalf("the collaborator's terminal read %q", got)
 	}
 
 	stream := openStream(t, client, previewOrigin+"/events", viewerPreview)
-	if line, err := stream.lines.ReadString('\n'); err != nil || line != "pong\n" {
-		t.Fatalf("the viewer's preview stream read %q, %v", line, err)
+
+	firstLine := make(chan string, 1)
+	go func() {
+		line, _ := stream.lines.ReadString('\n') //nolint:errcheck // an empty line fails the comparison below
+		firstLine <- line
+	}()
+
+	select {
+	case line := <-firstLine:
+		if line != "pong\n" {
+			t.Fatalf("the viewer's preview stream read %q", line)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the viewer's preview stream said nothing")
 	}
 
 	streamEnded := make(chan struct{})
@@ -326,23 +379,32 @@ func TestASharedWorkspaceIsSeenAndAttachedByRoleUntilRevoked(t *testing.T) {
 		_, _ = io.Copy(io.Discard, stream.lines) //nolint:errcheck // its end is what is waited on
 	}()
 
-	terminalEnded := make(chan int, 1)
-	go func() {
-		_, err := io.Copy(io.Discard, terminal)
-		terminalEnded <- websocket.CloseCode(err)
-	}()
-
-	// THE OWNER REVOKES BOTH, and what each opened ends within seconds.
-	for _, login := range []string{"hubot", "monalisa"} {
-		if got := b.api(octocat, http.MethodDelete, shares+"?login="+login, ""); got.StatusCode != http.StatusOK {
-			t.Fatalf("revoking %s: %d %s", login, got.StatusCode, got.Body)
-		}
+	// THE OWNER REVOKES THE VIEWER: their open preview ends within seconds, and the
+	// collaborator's terminal, which another share opened, goes on.
+	if got := b.api(octocat, http.MethodDelete, shares+"?login=hubot", ""); got.StatusCode != http.StatusOK {
+		t.Fatalf("revoking hubot: %d %s", got.StatusCode, got.Body)
 	}
 
 	select {
 	case <-streamEnded:
 	case <-time.After(30 * time.Second):
 		t.Fatal("the viewer's preview stream outlived the revocation of their share")
+	}
+
+	// THE LOOP HAS PASSED SINCE: a pass ends a binding within two seconds.
+	time.Sleep(3 * time.Second)
+
+	if err := relay.WriteFrame(terminal, relay.KindData, []byte("still here")); err != nil {
+		t.Fatalf("write to the collaborator's terminal: %v", err)
+	}
+
+	if got := frame("the collaborator's terminal after the viewer's revocation"); got != "still here" {
+		t.Fatalf("the collaborator's terminal echoed %q", got)
+	}
+
+	// THEN THE COLLABORATOR: their terminal closes as its authorisation ended.
+	if got := b.api(octocat, http.MethodDelete, shares+"?login=monalisa", ""); got.StatusCode != http.StatusOK {
+		t.Fatalf("revoking monalisa: %d %s", got.StatusCode, got.Body)
 	}
 
 	select {

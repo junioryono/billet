@@ -71,8 +71,8 @@ type WriteAccess interface {
 
 // GranteeAccess is what proves a person a workspace is shared with (#1322), through the
 // same workspaces App a WriteAccess asks: their login named by GitHub's id, and whether
-// they may still read the repository. A writer is proved as an owner is, by
-// WriteAccess.ProveOwner with their id. A WriteAccess that is not one proves no grantee.
+// they may still read, or write, the repository. A WriteAccess that is not one proves no
+// grantee.
 type GranteeAccess interface {
 	// ResolveGrantee names a login by GitHub's id, read through the App serving
 	// repository. It proves nothing about access; GitHub knowing no such user is
@@ -82,6 +82,10 @@ type GranteeAccess interface {
 	// github.ErrNoReadAccess, ErrNotCovered or ErrOutsideTarget, anything else
 	// could-not-tell.
 	ProveReader(ctx context.Context, repository string, who alloc.ProvedOwner) error
+	// ProveGranteeWriter proves, by ids, that who may write the repository, held to every
+	// flag of their role: GitHub's refusal is github.ErrNoWriteAccess, ErrNotCovered or
+	// ErrOutsideTarget, a role or flags that disagree could-not-tell.
+	ProveGranteeWriter(ctx context.Context, repository string, who alloc.ProvedOwner) error
 }
 
 // ErrNoWriteProof is a create or a fork asked of a controller that can prove
@@ -847,7 +851,7 @@ func (c *Requests) ProveGrantee(ctx context.Context, ws workspace.Workspace, per
 
 	var err error
 	if write {
-		err = c.access.ProveOwner(ctx, ws.Repository, who)
+		err = grantees.ProveGranteeWriter(ctx, ws.Repository, who)
 	} else {
 		err = grantees.ProveReader(ctx, ws.Repository, who)
 	}

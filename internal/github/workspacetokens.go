@@ -430,6 +430,26 @@ type ReadProof struct {
 // refusal is ErrNoReadAccess, ErrNotCovered or ErrOutsideTarget; a role none of the
 // records measured, or flags that disagree, is could-not-tell (#1322).
 func (w WorkspaceTokens) ProveReadAccess(ctx context.Context, req WorkspaceRequest) (ReadProof, error) {
+	return w.proveGrantee(ctx, req, false)
+}
+
+// ProveGranteeWrite asks GitHub whether a person a workspace is shared with may write its
+// repository (#1322), as ProveReadAccess asks and held to the same agreement of role and
+// flags: admin or write proves, read and none refuse as ErrNoWriteAccess, an archived
+// repository refuses, and a role none of the records measured, or flags that disagree,
+// are could-not-tell. An owner's write proof (ProveWriteAccess) reads the push flag
+// alone; a grantee's terminal is held to every flag.
+func (w WorkspaceTokens) ProveGranteeWrite(ctx context.Context, req WorkspaceRequest) (ReadProof, error) {
+	return w.proveGrantee(ctx, req, true)
+}
+
+// proveGrantee is ProveReadAccess, or with write ProveGranteeWrite.
+func (w WorkspaceTokens) proveGrantee(ctx context.Context, req WorkspaceRequest, write bool) (ReadProof, error) {
+	refusal := ErrNoReadAccess
+	if write {
+		refusal = ErrNoWriteAccess
+	}
+
 	if err := w.inTarget(req); err != nil {
 		return ReadProof{}, err
 	}
@@ -446,12 +466,15 @@ func (w WorkspaceTokens) ProveReadAccess(ctx context.Context, req WorkspaceReque
 	case repo.Owner.ID != req.OrgID:
 		return ReadProof{}, fmt.Errorf("%w: %s belongs to account %d, not organisation %d", ErrOutsideTarget,
 			repo.FullName, repo.Owner.ID, req.OrgID)
+	case write && *repo.Archived:
+		return ReadProof{}, fmt.Errorf("%w: %s is archived, and nothing can be pushed to it", ErrNoWriteAccess,
+			repo.FullName)
 	}
 
 	login, err := w.login(ctx, req.UserID)
 	if errors.Is(err, ErrNoWriteAccess) {
 		// NO SUCH USER, OR AN ACCOUNT THAT IS NOT A PERSON, reads nothing either.
-		return ReadProof{}, fmt.Errorf("%w: %w", ErrNoReadAccess, err)
+		return ReadProof{}, fmt.Errorf("%w: %w", refusal, err)
 	}
 	if err != nil {
 		return ReadProof{}, err
@@ -466,9 +489,13 @@ func (w WorkspaceTokens) ProveReadAccess(ctx context.Context, req WorkspaceReque
 		return ReadProof{}, err
 	}
 
-	if role.permission == "none" {
-		return ReadProof{}, fmt.Errorf("%w: user %d holds no role on repository %d", ErrNoReadAccess, req.UserID,
+	switch {
+	case role.permission == "none":
+		return ReadProof{}, fmt.Errorf("%w: user %d holds no role on repository %d", refusal, req.UserID,
 			req.RepositoryID)
+	case write && role.permission != "admin" && role.permission != "write":
+		return ReadProof{}, fmt.Errorf("%w: user %d does not hold admin or write on repository %d", ErrNoWriteAccess,
+			req.UserID, req.RepositoryID)
 	}
 
 	return ReadProof{RepositoryID: repo.ID, UserID: req.UserID, Login: login, Permission: role.permission}, nil

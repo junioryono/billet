@@ -30,39 +30,92 @@ const grantProofLife = 5 * time.Minute
 // first only by being asked again, since the cache is cleared whole when full.
 const grantProofsHeld = 4096
 
-// grantProofKey is one proof: who, of which repository by GitHub's id, and whether it
-// proved writing.
+// The proofs a person, and every person together, may cause GitHub to be asked in an
+// hour (each three reads of the workspaces App's installation): a person GitHub refuses,
+// whose no is never kept, or who names logins to share with, cannot spend the
+// installation's hourly limit that every owner's tokens, creates and terminals share. A
+// yes answered from what is kept costs nothing.
+const (
+	grantProofsPerPerson = 120
+	grantProofsAll       = 600
+)
+
+// grantProofKey is one proof: who, of which repository by GitHub's ids and its name as
+// the workspace recorded it, and whether it proved writing. A proof asks by all of them,
+// so a repository whose id moved to another organisation, or whose name another took, is
+// another proof.
 type grantProofKey struct {
-	person, repository int64
-	write              bool
+	person, repository, organisation int64
+	name                             string
+	write                            bool
 }
 
-// grantProofs is the proofs GitHub gave lately.
+// grantProof is what GitHub last said of one key: when it said yes, and when it said no.
+type grantProof struct {
+	yes, no time.Time
+}
+
+// grantProofs is the proofs GitHub gave lately, and what each person has spent.
 type grantProofs struct {
 	mu   sync.Mutex
-	held map[grantProofKey]time.Time
+	held map[grantProofKey]grantProof
+
+	start time.Time
+	spent map[int64]int
+	all   int
 }
 
-// fresh says a proof of k was given less than grantProofLife before now.
+// fresh says GitHub said yes for k less than grantProofLife before now, and has not said
+// no since.
 func (p *grantProofs) fresh(k grantProofKey, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	at, ok := p.held[k]
 
-	return ok && now.Sub(at) < grantProofLife && !now.Before(at)
+	return ok && at.yes.After(at.no) && now.Sub(at.yes) < grantProofLife && !now.Before(at.yes)
 }
 
-// keep records GitHub's yes for k at now.
-func (p *grantProofs) keep(k grantProofKey, now time.Time) {
+// keep records GitHub's answer for k, asked at asked: a yes only when no no was heard
+// after it was asked, so an older ask that answers late never restores what a newer
+// refusal took away; a no takes away every yes asked before it.
+func (p *grantProofs) keep(k grantProofKey, asked time.Time, yes bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if p.held == nil || len(p.held) >= grantProofsHeld {
-		p.held = make(map[grantProofKey]time.Time)
+		p.held = make(map[grantProofKey]grantProof)
 	}
 
-	p.held[k] = now
+	at := p.held[k]
+
+	switch {
+	case yes && asked.After(at.no):
+		at.yes = asked
+	case !yes && asked.After(at.no):
+		at.no = asked
+	}
+
+	p.held[k] = at
+}
+
+// spend counts one proof of person's against the hour's budget, and says whether it fits.
+func (p *grantProofs) spend(person int64, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.spent == nil || now.Sub(p.start) >= time.Hour || now.Before(p.start) {
+		p.start, p.spent, p.all = now, map[int64]int{}, 0
+	}
+
+	if p.spent[person] >= grantProofsPerPerson || p.all >= grantProofsAll {
+		return false
+	}
+
+	p.spent[person]++
+	p.all++
+
+	return true
 }
 
 func (e *edgeWorkspaces) Shares(ctx context.Context, id string) ([]workspace.Share, error) {
@@ -107,21 +160,28 @@ func (e *edgeWorkspaces) ResolveGrantee(ctx context.Context, ws workspace.Worksp
 // what cannot be proved gives nobody access.
 func (e *edgeWorkspaces) ProveGrantee(ctx context.Context, ws workspace.Workspace, person int64, write, fresh bool,
 ) error {
-	key := grantProofKey{person: person, repository: ws.RepositoryID, write: write}
+	key := grantProofKey{person: person, repository: ws.RepositoryID, organisation: ws.OrganisationID,
+		name: strings.ToLower(ws.Repository), write: write}
 
 	if !fresh && ws.RepositoryID > 0 && e.proofs.fresh(key, e.now()) {
 		return nil
 	}
 
 	asked := e.now()
+	if !e.proofs.spend(person, asked) {
+		return api.ErrTooManyProofs
+	}
+
 	err := e.req.ProveGrantee(ctx, ws, person, write)
 
 	switch {
 	case err == nil:
-		e.proofs.keep(key, asked)
+		e.proofs.keep(key, asked, true)
 
 		return nil
 	case grantRefused(err):
+		e.proofs.keep(key, asked, false)
+
 		return fmt.Errorf("%w: %w", api.ErrNotProved, err)
 	}
 
@@ -153,10 +213,10 @@ func (e *edgeWorkspaces) Share(ctx context.Context, call api.ShareCall) (workspa
 }
 
 func (e *edgeWorkspaces) Unshare(ctx context.Context, id string, owner api.WorkspaceOwner, kind workspace.GranteeKind,
-	login string,
+	login string, githubID int64,
 ) (workspace.Share, error) {
 	s, err := e.a.UnshareWorkspace(ctx, alloc.UnshareRequest{WorkspaceID: id, OwnerID: owner.ID, Actor: owner.Login,
-		Kind: kind, GranteeLogin: login})
+		Kind: kind, GranteeLogin: login, GranteeID: githubID})
 
 	return s, shareError(err)
 }

@@ -225,19 +225,30 @@ func (a *Allocator) UnshareWorkspace(ctx context.Context, req UnshareRequest) (w
 			return fmt.Errorf("alloc: read workspace %s's shares: %w", ws.ID, err)
 		}
 
-		found := false
+		var matched []workspace.Share
 
 		for i := range shares {
 			if s := shareFrom(shares[i]); s.Kind == req.Kind && namesGrantee(s, req) {
-				out, found = s, true
-
-				break
+				matched = append(matched, s)
 			}
 		}
 
-		if !found {
+		switch {
+		case len(matched) == 0:
 			return fmt.Errorf("%w: %s", ErrShareNotFound, describeGrantee(req))
+		case len(matched) > 1:
+			// A LOGIN RENAMED AND TAKEN can name two people a workspace is shared with:
+			// neither is revoked on a guess, and the owner names one by GitHub's id.
+			ids := make([]string, 0, len(matched))
+			for _, m := range matched {
+				ids = append(ids, strconv.FormatInt(m.GranteeID, 10))
+			}
+
+			return fmt.Errorf("%w: %s names %d people this workspace is shared with (GitHub ids %s); name one "+
+				"by its GitHub id", ErrShareRefused, req.GranteeLogin, len(matched), strings.Join(ids, ", "))
 		}
+
+		out = matched[0]
 
 		if _, err := w.DeleteWorkspaceShare(ctx, ledgerdb.DeleteWorkspaceShareParams{WorkspaceID: ws.ID,
 			GranteeKind: string(out.Kind), GranteeID: out.GranteeID}); err != nil {

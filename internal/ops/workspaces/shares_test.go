@@ -53,6 +53,7 @@ func TestAnOperatorsUnshareNamesOneGrantee(t *testing.T) {
 	for _, args := range [][]string{
 		{"unshare", id, "--config", "/nonexistent/billet.yaml"},
 		{"unshare", id, "--with", "hubot", "--writers", "--config", "/nonexistent/billet.yaml"},
+		{"unshare", id, "--with", "hubot", "--github-id", "2002", "--config", "/nonexistent/billet.yaml"},
 	} {
 		var out bytes.Buffer
 

@@ -159,7 +159,7 @@ func (b *backend) Share(_ context.Context, call api.ShareCall) (workspace.Share,
 }
 
 func (b *backend) Unshare(_ context.Context, id string, _ api.WorkspaceOwner, kind workspace.GranteeKind,
-	login string,
+	login string, _ int64,
 ) (workspace.Share, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 
 	"github.com/junioryono/billet/internal/api/apiwire"
 	"github.com/junioryono/billet/internal/webauth"
@@ -24,30 +25,32 @@ import (
 // viewer is not given, is told so once their sight of it is proved; anyone else is
 // answered as about a workspace that does not exist.
 
-// Access is how a grant's person reaches one workspace: as its owner, or by a share
-// at Basis (viewer or collaborator). ProvedWriter says GitHub was asked, and said, that
-// they may write its repository, which is what a writers share asks of them.
+// Access is how a grant's person reaches one workspace: as its owner, or by a share at
+// Basis (viewer or collaborator). Via is the share that gave it, the one naming them or
+// the writers', and Version when that share was granted; ProvedWriter says GitHub was
+// asked, and said, that they may write its repository.
 type Access struct {
 	Workspace    workspace.Workspace
 	Person       int64
 	Basis        string
+	Via          workspace.GranteeKind
+	Version      string
 	ProvedWriter bool
 }
 
 // Owner says the access is the workspace's owner's.
 func (a Access) Owner() bool { return a.Basis == workspace.BasisOwner }
 
-// Holds says the shares s still give the access's person what it needs to do act,
-// without asking GitHub again: the owner always; a person by a share naming them at a
-// role that permits act, or by the writers share when they were proved a writer.
+// Holds says the shares s still give the access's person what it needs to do act, without
+// asking GitHub again: the owner always; a person by the very grant that gave it, at a role
+// that still permits act. A share revoked and granted again between two looks is not the
+// grant that gave it.
 func (a Access) Holds(shares []workspace.Share, act workspace.Action) bool {
 	if a.Owner() {
 		return true
 	}
 
-	s := workspace.SharedWith(shares, a.Person)
-
-	return s.Named.Permits(act) || (a.ProvedWriter && s.Writers.Permits(act))
+	return workspace.SharedWith(shares, a.Person).Still(a.Via, a.Version, act)
 }
 
 // Proof freshness: an API read may take a recent proof, and a terminal asks GitHub
@@ -57,7 +60,14 @@ const (
 	proveFresh  = true
 )
 
+// ErrTooManyProofs is a proof the backend did not ask GitHub for: the person, or every
+// person together, asked as many this hour as the installation can spare.
+var ErrTooManyProofs = errors.New("api: too many questions of GitHub this hour")
+
 var (
+	refuseTooManyProofs = &Refusal{http.StatusTooManyRequests, CodeTooManyRequests,
+		"too many questions of GitHub this hour about whom workspaces are shared with, yours or everyone's; " +
+			"try again later in the hour"}
 	refuseGranteeUnproved = &Refusal{http.StatusServiceUnavailable, CodeUnavailable,
 		"GitHub could not be asked whether this workspace's repository is yours to see; try again"}
 	refuseGranteeLostWrite = &Refusal{http.StatusForbidden, CodeForbidden,
@@ -108,29 +118,42 @@ func (o *WorkspaceOps) access(ctx context.Context, g *webauth.Grant, id string, 
 	}
 
 	s := workspace.SharedWith(shares, person.ID)
+	named := Access{Workspace: ws, Person: person.ID, Basis: string(s.Named), Via: workspace.GranteePerson,
+		Version: s.NamedAt}
+	writers := Access{Workspace: ws, Person: person.ID, Basis: string(s.Writers), Via: workspace.GranteeWriters,
+		Version: s.WritersAt, ProvedWriter: true}
 
 	switch {
 	case s.Named == "" && s.Writers == "":
 		return Access{}, refuseNoWorkspace
 	case s.Named.Permits(act) && act == workspace.ActionView:
 		// A NAMED PERSON SEES IT while GitHub says they may read its repository.
-		return o.proved(ctx, ws, person.ID, s.Named, false, fresh)
+		return o.proved(ctx, named, false, fresh)
 	case s.Named.Permits(act) || s.Writers.Permits(act):
 		// A TERMINAL, AND ANYTHING THE WRITERS SHARE GIVES, is a writer's.
-		role := s.Named
-		if !role.Permits(act) || s.Writers == workspace.RoleCollaborator {
-			role = s.Writers
+		via := named
+		if !s.Named.Permits(act) || s.Writers == workspace.RoleCollaborator {
+			via = writers
 		}
 
-		a, refused := o.proved(ctx, ws, person.ID, role, true, fresh)
+		via.ProvedWriter = true
 
-		switch {
-		case refused != refuseNoWorkspace || act == workspace.ActionView || s.Named == "":
+		a, refused := o.proved(ctx, via, true, fresh)
+		if refused != refuseNoWorkspace || act == workspace.ActionView || s.Named == "" {
 			return a, refused
-		case s.Named.Permits(act):
-			// A NAMED PERSON WHO LOST WRITE is told so: they know it is shared with them.
+		}
+
+		// A NAMED PERSON GITHUB NO LONGER LETS WRITE is told so only while GitHub says
+		// they may still read: one who reads nothing either learns nothing of it.
+		if _, refused := o.proved(ctx, named, false, proveFresh); refused != nil {
+			return Access{}, refused
+		}
+
+		if s.Named.Permits(act) {
 			return Access{}, refuseGranteeLostWrite
 		}
+
+		return Access{}, refuseNotTheirs(string(s.Named), "attach a terminal")
 	}
 
 	// SHARED WITH THEM, BUT NOT FOR THIS: said only once their sight of it is proved.
@@ -142,21 +165,21 @@ func (o *WorkspaceOps) access(ctx context.Context, g *webauth.Grant, id string, 
 	return Access{}, refuseNotTheirs(sight.Basis, "attach a terminal")
 }
 
-// proved is the access a share gives person at role once GitHub says they may read ws's
-// repository, or write it when write.
-func (o *WorkspaceOps) proved(ctx context.Context, ws workspace.Workspace, person int64, role workspace.Role,
-	write, fresh bool,
-) (Access, *Refusal) {
-	err := o.ws.ProveGrantee(ctx, ws, person, write, fresh)
+// proved is a once GitHub says its person may read its workspace's repository, or write
+// it when write.
+func (o *WorkspaceOps) proved(ctx context.Context, a Access, write, fresh bool) (Access, *Refusal) {
+	err := o.ws.ProveGrantee(ctx, a.Workspace, a.Person, write, fresh)
 
 	switch {
 	case errors.Is(err, ErrNotProved):
 		return Access{}, refuseNoWorkspace
+	case errors.Is(err, ErrTooManyProofs):
+		return Access{}, refuseTooManyProofs
 	case err != nil:
 		return Access{}, refuseGranteeUnproved
 	}
 
-	return Access{Workspace: ws, Person: person, Basis: string(role), ProvedWriter: write}, nil
+	return a, nil
 }
 
 // owned is workspace id when g's person owns it; a person it is shared with is told only
@@ -214,12 +237,13 @@ func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended b
 			return WorkspaceList{}, refuseUnreadable
 		}
 
-		named := workspace.SharedWith(shares, person.ID).Named
-		if named == "" || ws.OwnerID == person.ID {
+		shared := workspace.SharedWith(shares, person.ID)
+		if shared.Named == "" || ws.OwnerID == person.ID {
 			continue
 		}
 
-		a, refused := o.proved(ctx, *ws, person.ID, named, false, proveCached)
+		a, refused := o.proved(ctx, Access{Workspace: *ws, Person: person.ID, Basis: string(shared.Named),
+			Via: workspace.GranteePerson, Version: shared.NamedAt}, false, proveCached)
 
 		switch {
 		case refused == refuseNoWorkspace:
@@ -238,6 +262,11 @@ func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended b
 func (o *WorkspaceOps) response(a *Access, shares []workspace.Share) WorkspaceResponse {
 	r := workspaceResponse(&a.Workspace)
 	r.Role = a.Basis
+
+	// A FORK'S SOURCE IS ANOTHER WORKSPACE, which a share of this one does not show.
+	if !a.Owner() {
+		r.ForkedFrom = ""
+	}
 
 	if a.Owner() {
 		r.Shares = make([]apiwire.WorkspaceShare, 0, len(shares))
@@ -283,6 +312,20 @@ func (o *WorkspaceOps) Share(ctx context.Context, g *webauth.Grant, id string, r
 		return apiwire.ShareResponse{}, refused
 	}
 
+	// A SHARE IS NEW ACCESS TO WHAT THE OWNER HOLDS, so the owner is proved first, now: one
+	// GitHub no longer lets write the repository shares it with nobody, and learns nothing
+	// of whom GitHub lets.
+	switch err := o.ws.ProveGrantee(ctx, ws, owner.ID, true, proveFresh); {
+	case errors.Is(err, ErrNotProved):
+		return apiwire.ShareResponse{}, &Refusal{http.StatusForbidden, CodeForbidden,
+			"GitHub no longer says you may write to " + ws.Repository + ", so you share it with nobody"}
+	case errors.Is(err, ErrTooManyProofs):
+		return apiwire.ShareResponse{}, refuseTooManyProofs
+	case err != nil:
+		return apiwire.ShareResponse{}, &Refusal{http.StatusServiceUnavailable, CodeUnavailable,
+			"GitHub could not be asked whether you may still write to " + ws.Repository + "; try again"}
+	}
+
 	call := ShareCall{Workspace: ws, Owner: owner, Role: role, Kind: workspace.GranteeWriters}
 
 	if !writers {
@@ -312,6 +355,8 @@ func (o *WorkspaceOps) Share(ctx context.Context, g *webauth.Grant, id string, r
 		}
 
 		switch {
+		case errors.Is(err, ErrTooManyProofs):
+			return apiwire.ShareResponse{}, refuseTooManyProofs
 		case errors.Is(err, ErrNotProved):
 			return apiwire.ShareResponse{}, &Refusal{http.StatusForbidden, CodeForbidden,
 				"GitHub does not say " + login + " may " + verb + " " + ws.Repository + ", so it is not shared with them"}
@@ -331,17 +376,33 @@ func (o *WorkspaceOps) Share(ctx context.Context, g *webauth.Grant, id string, r
 	return apiwire.ShareResponse{Workspace: ws.ID, Share: shareResponse(&s), Notice: workspace.ShareNotice}, nil
 }
 
-// Unshare revokes a share of workspace id, the grant's person's own: the one naming
-// login, by the login it recorded, or the writers share. It asks nothing of GitHub, so
-// nothing GitHub says keeps an owner from revoking a share.
-func (o *WorkspaceOps) Unshare(ctx context.Context, g *webauth.Grant, id, login string, writers bool,
+// UnshareCall names the share an owner revokes: a person by the login the share recorded,
+// or by GitHub's id, which a login renamed and taken cannot confuse, or the writers'.
+type UnshareCall struct {
+	Login    string
+	GitHubID int64
+	Writers  bool
+}
+
+// Unshare revokes a share of workspace id, the grant's person's own: the one naming the
+// person call names, or the writers share. It asks nothing of GitHub, so nothing GitHub
+// says keeps an owner from revoking a share.
+func (o *WorkspaceOps) Unshare(ctx context.Context, g *webauth.Grant, id string, call UnshareCall,
 ) (apiwire.ShareResponse, *Refusal) {
-	if writers == (login != "") {
-		return apiwire.ShareResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
-			"a share is named by one person's login, or as the writers, and not both"}
+	named := 0
+	for _, given := range []bool{call.Login != "", call.GitHubID != 0, call.Writers} {
+		if given {
+			named++
+		}
 	}
 
-	if !writers && workspace.CheckGranteeLogin(login) != nil {
+	if named != 1 || call.GitHubID < 0 {
+		return apiwire.ShareResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
+			"a share is named by one person's login or GitHub id, or as the writers, and only one of them"}
+	}
+
+	login, writers := call.Login, call.Writers
+	if login != "" && workspace.CheckGranteeLogin(login) != nil {
 		return apiwire.ShareResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
 			"the person is named by their GitHub login"}
 	}
@@ -364,7 +425,7 @@ func (o *WorkspaceOps) Unshare(ctx context.Context, g *webauth.Grant, id, login 
 		kind = workspace.GranteeWriters
 	}
 
-	s, err := o.ws.Unshare(ctx, ws.ID, owner, kind, login)
+	s, err := o.ws.Unshare(ctx, ws.ID, owner, kind, login, call.GitHubID)
 	if err != nil {
 		return apiwire.ShareResponse{}, asRefusal(err)
 	}
@@ -402,19 +463,29 @@ func (a *API) shareWorkspace(w http.ResponseWriter, r *http.Request, g *webauth.
 	WriteJSON(w, http.StatusOK, out)
 }
 
-// unshareWorkspace revokes the share ?login= names, or ?writers=true, each given once.
+// unshareWorkspace revokes the share ?login= or ?github_id= names, or ?writers=true, each
+// given once.
 func (a *API) unshareWorkspace(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || len(q["login"]) > 1 || len(q["writers"]) > 1 ||
+
+	var id int64
+	if err == nil && len(q["github_id"]) == 1 {
+		id, err = strconv.ParseInt(q.Get("github_id"), 10, 64)
+		if err == nil && (id <= 0 || strconv.FormatInt(id, 10) != q.Get("github_id")) {
+			err = errors.New("not a GitHub id")
+		}
+	}
+
+	if err != nil || len(q["login"]) > 1 || len(q["github_id"]) > 1 || len(q["writers"]) > 1 ||
 		(len(q["writers"]) == 1 && q.Get("writers") != "true") {
 		a.writeRefusal(w, &Refusal{http.StatusBadRequest, CodeBadRequest,
-			"a share is named by login, given once, or by writers=true"})
+			"a share is named by login or github_id, given once, or by writers=true"})
 
 		return
 	}
 
-	out, refused := a.workspaces.Unshare(r.Context(), g, r.PathValue("id"), q.Get("login"),
-		q.Get("writers") == "true")
+	out, refused := a.workspaces.Unshare(r.Context(), g, r.PathValue("id"), UnshareCall{Login: q.Get("login"),
+		GitHubID: id, Writers: q.Get("writers") == "true"})
 	if refused != nil {
 		a.writeRefusal(w, refused)
 

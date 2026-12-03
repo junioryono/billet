@@ -46,8 +46,8 @@ func share(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	// AN ANSWER FOR ANOTHER WORKSPACE OR GRANTEE, OR NONE, is not this request's.
-	if out.Workspace != id || out.Revoked || !answersFor(out.Share, *with, *writers) {
+	// AN ANSWER FOR ANOTHER WORKSPACE, GRANTEE OR ROLE, OR NONE, is not this request's.
+	if out.Workspace != id || out.Revoked || !answersFor(out.Share, *with, 0, *writers) || out.Share.Role != *role {
 		return fmt.Errorf("the control plane's answer to the share names another; whether it was recorded is " +
 			"not known")
 	}
@@ -65,22 +65,30 @@ func share(ctx context.Context, env cli.Env, args []string) error {
 	return nil
 }
 
-// unshare is `billet ws unshare <workspace> (--with <login> | --writers)`: a share of one
-// of the person's own workspaces revoked, and what it opened ended at once.
+// unshare is `billet ws unshare <workspace> (--with <login> | --github-id <id> | --writers)`:
+// a share of one of the person's own workspaces revoked, and what it opened ended at once.
 func unshare(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws unshare", env.Stdout)
 	c := addCommon(fs)
 	with := fs.String("with", "", "the GitHub login the share names")
+	githubID := fs.Int64("github-id", 0, "GitHub's id for the person the share names, as `billet ws show` lists it")
 	writers := fs.Bool("writers", false, "revoke the share with everyone who may write its repository")
 
-	usage := "billet ws unshare <workspace> (--with <login> | --writers)"
+	usage := "billet ws unshare <workspace> (--with <login> | --github-id <id> | --writers)"
 
 	id, err := oneID(fs, args, usage)
 	if err != nil {
 		return err
 	}
 
-	if (*with == "") == !*writers {
+	named := 0
+	for _, given := range []bool{*with != "", *githubID != 0, *writers} {
+		if given {
+			named++
+		}
+	}
+
+	if named != 1 || *githubID < 0 {
 		return errors.New("usage: " + usage)
 	}
 
@@ -90,9 +98,13 @@ func unshare(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	q := url.Values{}
-	if *writers {
+
+	switch {
+	case *writers:
 		q.Set("writers", "true")
-	} else {
+	case *githubID > 0:
+		q.Set("github_id", fmt.Sprint(*githubID))
+	default:
 		q.Set("login", *with)
 	}
 
@@ -101,7 +113,7 @@ func unshare(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	if out.Workspace != id || !out.Revoked || !answersFor(out.Share, *with, *writers) {
+	if out.Workspace != id || !out.Revoked || !answersFor(out.Share, *with, *githubID, *writers) {
 		return fmt.Errorf("the control plane's answer to the revocation names another; whether it was recorded " +
 			"is not known")
 	}
@@ -115,14 +127,20 @@ func unshare(ctx context.Context, env cli.Env, args []string) error {
 	return nil
 }
 
-// answersFor says s is the share a command named: the writers share, or a person's by the
-// login, compared as GitHub compares logins.
-func answersFor(s apiwire.WorkspaceShare, login string, writers bool) bool {
-	if writers {
-		return s.Grantee == apiwire.GranteeWriters
+// answersFor says s is the share a command named: the writers share, naming nobody, or a
+// person's, by GitHub's id when the command named one, else by the login, compared as
+// GitHub compares logins, with an id of its own.
+func answersFor(s apiwire.WorkspaceShare, login string, githubID int64, writers bool) bool {
+	switch {
+	case writers:
+		return s.Grantee == apiwire.GranteeWriters && s.Login == "" && s.GitHubID == 0
+	case s.Grantee != apiwire.GranteePerson || s.GitHubID <= 0:
+		return false
+	case githubID > 0:
+		return s.GitHubID == githubID
+	default:
+		return equalFoldASCII(s.Login, login)
 	}
-
-	return s.Grantee == apiwire.GranteePerson && equalFoldASCII(s.Login, login)
 }
 
 // equalFoldASCII compares two logins as GitHub does: in ASCII, case aside.
@@ -167,6 +185,13 @@ func printSharing(out io.Writer, ws apiwire.WorkspaceResponse) {
 	}
 
 	for _, s := range ws.Shares {
+		if s.Grantee == apiwire.GranteePerson {
+			fmt.Fprintf(out, "  shared with: %s (GitHub id %d) as %s, since %s\n", s.Login, s.GitHubID, s.Role,
+				dash(s.GrantedAt))
+
+			continue
+		}
+
 		fmt.Fprintf(out, "  shared with: %s as %s, since %s\n", granteeWords(s), s.Role, dash(s.GrantedAt))
 	}
 

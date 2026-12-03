@@ -164,6 +164,24 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 
 	id := r.PathValue("id")
 
+	// A SECOND PLACE, taken before the terminal opens where one is free, in case it is a
+	// collaborator's: its rechecks ask GitHub about the owner and the collaborator both,
+	// and the bound on every person's terminals is what keeps those asks within an
+	// installation's hourly limit. An owner's terminal gives it back once it opened.
+	second := false
+
+	select {
+	case s.attaches.slots <- struct{}{}:
+		second = true
+	default:
+	}
+
+	defer func() {
+		if second {
+			<-s.attaches.slots
+		}
+	}()
+
 	att, refused := s.opts.Attach.Open(r.Context(), grant, id)
 	if refused != nil {
 		// A GRANT THAT ENDED WHILE THE TERMINAL OPENED is why it was refused, whatever the
@@ -212,21 +230,19 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A COLLABORATOR'S TERMINAL TAKES A SECOND PLACE, never waited for: its rechecks ask
-	// GitHub about the owner and the collaborator both, and the bound on every person's
-	// terminals is what keeps those asks within an installation's hourly limit.
-	if att.Shared {
-		select {
-		case s.attaches.slots <- struct{}{}:
-			defer func() { <-s.attaches.slots }()
-		default:
-			att.Abort()
+	// A COLLABORATOR'S TERMINAL HOLDS ITS SECOND PLACE, and is refused without one; an
+	// owner's gives it back.
+	switch {
+	case att.Shared && !second:
+		att.Abort()
 
-			api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
-				"the control plane holds as many terminals open as it may; try again")
+		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
+			"the control plane holds as many terminals open as it may; try again")
 
-			return
-		}
+		return
+	case !att.Shared && second:
+		second = false
+		<-s.attaches.slots
 	}
 
 	// A TERMINAL IS LONG: the edge's read and write bounds are for its own small

@@ -28,8 +28,10 @@ type sharing struct {
 	// proofs is every proof asked, as "read 2002" or "write 2002", with " fresh" when no
 	// recent one may answer.
 	proofs []string
-	// unshared is every revocation asked.
-	unshared []string
+	// unshared is every revocation asked; budgetSpent answers every proof as past its
+	// budget.
+	unshared    []string
+	budgetSpent bool
 }
 
 func (f *fakeWorkspaces) share() *sharing {
@@ -94,6 +96,8 @@ func (f *fakeWorkspaces) ProveGrantee(_ context.Context, _ workspace.Workspace, 
 	s.proofs = append(s.proofs, asked)
 
 	switch {
+	case s.budgetSpent:
+		return api.ErrTooManyProofs
 	case s.undecided:
 		return errors.New("GitHub did not answer")
 	case write && s.writers[person], !write && (s.readers[person] || s.writers[person]):
@@ -120,7 +124,7 @@ func (f *fakeWorkspaces) Share(_ context.Context, call api.ShareCall) (workspace
 }
 
 func (f *fakeWorkspaces) Unshare(_ context.Context, id string, owner api.WorkspaceOwner, kind workspace.GranteeKind,
-	login string,
+	login string, githubID int64,
 ) (workspace.Share, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -129,7 +133,8 @@ func (f *fakeWorkspaces) Unshare(_ context.Context, id string, owner api.Workspa
 	s.unshared = append(s.unshared, id+" "+string(kind)+" "+login+" by "+owner.Login)
 
 	for i, sh := range s.shares[id] {
-		if sh.Kind == kind && (kind == workspace.GranteeWriters || strings.EqualFold(sh.GranteeLogin, login)) {
+		if sh.Kind == kind && (kind == workspace.GranteeWriters || (githubID > 0 && sh.GranteeID == githubID) ||
+			(login != "" && strings.EqualFold(sh.GranteeLogin, login))) {
 			s.shares[id] = slices.Delete(s.shares[id], i, i+1)
 
 			return sh, nil
@@ -164,11 +169,12 @@ func monalisa(t *testing.T) *webauth.Grant {
 }
 
 // sharedBackend is backend() with octocat's workspace 1 shared with hubot as given, GitHub
-// knowing hubot and monalisa and saying both may read acme/api, and hubot write it.
+// knowing hubot and monalisa and saying both may read acme/api, and octocat (its owner) and
+// hubot write it.
 func sharedBackend(role workspace.Role) *fakeWorkspaces {
 	ws := backend()
 	ws.sharing = &sharing{logins: map[string]int64{"hubot": 2002, "monalisa": 3003},
-		readers: map[int64]bool{2002: true, 3003: true}, writers: map[int64]bool{2002: true},
+		readers: map[int64]bool{2002: true, 3003: true}, writers: map[int64]bool{1001: true, 2002: true},
 		shares: map[string][]workspace.Share{}}
 
 	if role != "" {
@@ -363,9 +369,28 @@ func TestAShareIsMadeOnGitHubsWordAndRevokedWithoutIt(t *testing.T) {
 		t.Fatalf("a share: %d %s", code, body)
 	}
 
-	if !slices.Contains(ws.sharing.proofs, "write 2002 fresh") {
-		t.Errorf("a collaborator's share was not proved fresh: %q", ws.sharing.proofs)
+	if !slices.Contains(ws.sharing.proofs, "write 2002 fresh") || !slices.Contains(ws.sharing.proofs,
+		"write 1001 fresh") {
+		t.Errorf("a collaborator's share did not prove both the owner and the collaborator fresh: %q",
+			ws.sharing.proofs)
 	}
+
+	// AN OWNER GITHUB NO LONGER LETS WRITE SHARES IT WITH NOBODY, and learns nothing of whom
+	// GitHub lets: refused before the grantee is named.
+	ws.sharing.writers[1001] = false
+	proofs := len(ws.sharing.proofs)
+
+	if code, got := send(t, a, me, http.MethodPut, "/api/v1/workspaces/{id}/shares", target,
+		`{"login":"monalisa","role":"viewer"}`); code != http.StatusForbidden || !strings.Contains(string(got),
+		"you share it with nobody") {
+		t.Errorf("an owner who lost write shared: %d %s", code, got)
+	}
+
+	if got := ws.sharing.proofs[proofs:]; !slices.Equal(got, []string{"write 1001 fresh"}) {
+		t.Errorf("an owner who lost write had GitHub asked %q, want the owner alone", got)
+	}
+
+	ws.sharing.writers[1001] = true
 
 	// ANOTHER'S WORKSPACE IS SHARED BY NOBODY BUT ITS OWNER.
 	if code, _ := send(t, a, me, http.MethodPut, "/api/v1/workspaces/{id}/shares", "/api/v1/workspaces/"+wsID(2)+
@@ -391,9 +416,57 @@ func TestAShareIsMadeOnGitHubsWordAndRevokedWithoutIt(t *testing.T) {
 		t.Errorf("a share revoked twice: %d", code)
 	}
 
-	if code, _ := send(t, a, me, http.MethodDelete, "/api/v1/workspaces/{id}/shares", target+"?writers=yes",
-		""); code != http.StatusBadRequest {
-		t.Errorf("writers named other than true: %d", code)
+	for _, query := range []string{"?writers=yes", "?login=hubot&github_id=2002", "?github_id=-1",
+		"?github_id=02002", ""} {
+		if code, _ := send(t, a, me, http.MethodDelete, "/api/v1/workspaces/{id}/shares", target+query,
+			""); code != http.StatusBadRequest {
+			t.Errorf("a revocation naming %q: %d, want 400", query, code)
+		}
+	}
+
+	// BY GITHUB'S ID, which a login renamed and taken cannot confuse.
+	ws.sharing.shares[wsID(1)] = []workspace.Share{{WorkspaceID: wsID(1), Kind: workspace.GranteePerson,
+		GranteeID: 2002, GranteeLogin: "hubot", Role: workspace.RoleViewer}}
+
+	code, body = send(t, a, me, http.MethodDelete, "/api/v1/workspaces/{id}/shares", target+"?github_id=2002", "")
+	if err := json.Unmarshal(body, &made); err != nil || code != http.StatusOK || made.Share.GitHubID != 2002 {
+		t.Errorf("a revocation by GitHub's id: %d %s", code, body)
+	}
+}
+
+// A GRANTEE IS NOT SHOWN THE WORKSPACE A SHARED FORK WAS FORKED FROM, which is another
+// workspace; a named collaborator GitHub lets read nothing learns nothing of the workspace;
+// a proof past its budget is 429.
+func TestAGranteeLearnsNothingBeyondTheShare(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend(workspace.RoleCollaborator)
+	row := ws.rows[wsID(1)]
+	row.ForkedFrom = wsID(4)
+	ws.rows[wsID(1)] = row
+	a := workspacesAPI(t, ws)
+
+	if _, got, body := getAs(t, a, hubot(t), wsID(1)); got.ForkedFrom != "" || strings.Contains(body, wsID(4)) {
+		t.Errorf("a grantee was shown the fork's source: %s", body)
+	}
+
+	if _, got, _ := getAs(t, a, person(t, ""), wsID(1)); got.ForkedFrom != wsID(4) {
+		t.Errorf("the owner was not shown their fork's source: %+v", got)
+	}
+
+	// LOST EVERYTHING: a terminal asked is answered as a workspace that does not exist.
+	ws.sharing.readers[2002], ws.sharing.writers[2002] = false, false
+
+	if _, refused := api.NewWorkspaceOps(ws).Attachable(t.Context(), hubot(t), wsID(1)); refused == nil ||
+		refused.Status != http.StatusNotFound {
+		t.Errorf("a collaborator GitHub lets read nothing asked for a terminal: %+v, want 404", refused)
+	}
+
+	ws.sharing.readers[2002] = true
+	ws.sharing.budgetSpent = true
+
+	if code, _, _ := getAs(t, a, hubot(t), wsID(1)); code != http.StatusTooManyRequests {
+		t.Errorf("a proof past its budget answered %d, want 429", code)
 	}
 }
 

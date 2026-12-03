@@ -51,10 +51,14 @@ type PreviewTarget struct {
 	Ports      []uint16
 	// Person is whom it was authorised for, by GitHub's id, and Basis on what: owner, or
 	// the role a share gives them (#1322), viewer or collaborator, which every share
-	// lets preview. ProvedWriter says GitHub said they may write its repository, which a
-	// writers share asks. Empty for a binding that names nobody.
+	// lets preview. ShareVia and ShareVersion are the share that gave it, a person's or the
+	// writers', and when it was last granted or changed, which the source holds the binding
+	// to; ProvedWriter says GitHub said they may write its repository. Empty for a binding
+	// that names nobody.
 	Person       int64
 	Basis        string
+	ShareVia     string
+	ShareVersion string
 	ProvedWriter bool
 	// Attach says the binding is a terminal's, held to what a terminal needs; otherwise
 	// what a preview needs.
@@ -65,8 +69,8 @@ type PreviewTarget struct {
 const BasisOwner = "owner"
 
 // ErrAccessRevoked is why a binding ended when the share it was opened under no longer
-// gives its person what it needs (#1322): the context's cause, which a terminal closes
-// as its authorisation ending.
+// gives its person what it needs, or could not be read (#1322): the context's cause,
+// which a terminal closes as its authorisation ending.
 var ErrAccessRevoked = errors.New("edge: the share this was opened under no longer gives it")
 
 // PreviewSource is where a preview's workspace is read and reached: the ledger and the
@@ -135,6 +139,11 @@ const (
 	previewAuthorizing = 64
 	// previewSessionPath is where a preview origin redeems its hand-off code.
 	previewSessionPath = "/__billet/preview/session"
+	// previewShareRecheck is how long a binding opened on a share serves requests before
+	// its person is authorised again (#1322): the source's proof through GitHub, which a
+	// recent yes answers, so that a share whose person GitHub no longer lets see the
+	// repository ends even for a preview whose requests are all short.
+	previewShareRecheck = time.Minute
 )
 
 // previewAuthority is the one host a binding's transport knows its connections by; its
@@ -199,6 +208,9 @@ type previewBinding struct {
 	// binding: once a binding, so a front end covering the preview domain is said
 	// without a line a request.
 	breachWarned atomic.Bool
+	// proved is when the binding's person was last authorised, in Unix nanoseconds: a
+	// share's binding is authorised again once it is previewShareRecheck old.
+	proved atomic.Int64
 }
 
 // previews is the edge's preview state, on its own lock.
@@ -801,6 +813,28 @@ func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth
 	// been ended by a move: a read that raced one is made again, never installed stale.
 	for range previewBindTries {
 		b, status, done, generation := ps.current(g, port, s.opts.Now(), s.mayPreview)
+		if done && b != nil && b.target.Basis != BasisOwner &&
+			s.opts.Now().Sub(time.Unix(0, b.proved.Load())) >= previewShareRecheck {
+			// A SHARE IS AUTHORISED AGAIN, its person proved through the source: one it no
+			// longer gives, or that moved, ends the binding and everything it opened.
+			t, status := s.authorizePreview(ctx, g, port, workspace)
+
+			if status == http.StatusOK && t.Compute == b.target.Compute && t.Basis == b.target.Basis &&
+				t.ShareVia == b.target.ShareVia && t.ShareVersion == b.target.ShareVersion {
+				b.proved.Store(s.opts.Now().UnixNano())
+
+				return b, http.StatusOK
+			}
+
+			ps.dropBinding(b)
+
+			if status != http.StatusOK {
+				return nil, status
+			}
+
+			continue
+		}
+
 		if done {
 			return b, status
 		}
@@ -847,6 +881,7 @@ func (s *Server) install(ps *previewSession, t PreviewTarget, port uint16, gener
 	life, cancel := s.opts.Previews.Source.Bind(s.base, bound)
 
 	b := &previewBinding{target: t, life: life, cancel: cancel, conns: make(chan struct{}, previewStreams)}
+	b.proved.Store(s.opts.Now().UnixNano())
 	b.transport = &http.Transport{
 		DialContext: func(dial context.Context, _, _ string) (net.Conn, error) {
 			return s.dialPreview(dial, b, port)
@@ -862,6 +897,20 @@ func (s *Server) install(ps *previewSession, t PreviewTarget, port uint16, gener
 	ps.generation++
 
 	return b, http.StatusOK, true
+}
+
+// dropBinding ends b, when it is still ps's binding, and everything it opened: the next
+// request authorises and binds again.
+func (ps *previewSession) dropBinding(b *previewBinding) {
+	ps.mu.Lock()
+
+	if ps.binding == b {
+		ps.binding = nil
+	}
+
+	ps.mu.Unlock()
+
+	b.closeOutside()
 }
 
 // current is the session's live binding, judged for g on port, and true; or false and

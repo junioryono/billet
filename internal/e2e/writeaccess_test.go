@@ -46,6 +46,9 @@ func (grantedWriteAccess) ResolveGrantee(_ context.Context, _, login string) (in
 // ProveReader says everyone may read the suite's repository, as they may write it.
 func (grantedWriteAccess) ProveReader(context.Context, string, alloc.ProvedOwner) error { return nil }
 
+// ProveGranteeWriter says everyone may write the suite's repository.
+func (grantedWriteAccess) ProveGranteeWriter(context.Context, string, alloc.ProvedOwner) error { return nil }
+
 // minted numbers every token the suite's stacks mint, so a renewal is told from the
 // token it replaced.
 var minted atomic.Int64

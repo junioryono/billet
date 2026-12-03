@@ -2944,3 +2944,51 @@ func TestAMisdirectedRequestIsNotCounted(t *testing.T) {
 			"none", rec.Code, counts.snapshot())
 	}
 }
+
+// A PREVIEW OPENED ON A SHARE IS AUTHORISED AGAIN ONCE ITS BINDING IS A MINUTE OLD, however
+// short its requests (#1322): a share GitHub no longer gives its person ends the binding and
+// answers as a preview that does not exist, while an owner's binding is never asked again.
+func TestASharesPreviewIsAuthorisedAgainEveryMinute(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+
+	// THE SIGNED-IN PERSON (1001) IS A VIEWER of a workspace another owns.
+	pr.source.mu.Lock()
+	target := pr.source.targets[aWorkspace]
+	target.OwnerID = 4242
+	pr.source.targets[aWorkspace] = target
+	pr.source.shares = map[string]map[int64]string{aWorkspace: {1001: "viewer"}}
+	pr.source.mu.Unlock()
+
+	preview := pr.openPreview(pr.signIn())
+	host := previewHostOf(3000, aWorkspace)
+	send := func(req *http.Request) { req.AddCookie(preview) }
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK {
+		t.Fatalf("the viewer's preview answered %d", got.Code)
+	}
+
+	reads := pr.source.readCount()
+
+	// WITHIN THE MINUTE, the binding answers without asking.
+	pr.clock.advance(previewShareRecheck / 2)
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK ||
+		pr.source.readCount() != reads {
+		t.Fatalf("a binding half a minute old answered %d after %d reads", got.Code, pr.source.readCount()-reads)
+	}
+
+	// THE SHARE NO LONGER GIVES IT: a minute on, the next request asks and is refused.
+	pr.source.mu.Lock()
+	pr.source.shares = nil
+	pr.source.mu.Unlock()
+
+	pr.clock.advance(previewShareRecheck)
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusNotFound ||
+		pr.source.readCount() == reads {
+		t.Errorf("a share no longer given answered %d after %d reads, want 404 on a read of its own", got.Code,
+			pr.source.readCount()-reads)
+	}
+}
