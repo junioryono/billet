@@ -1085,9 +1085,9 @@ func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Works
 }
 
 // resumeWithoutClone ends a resumed create's start that would carry no clone, since GitHub
-// gave its owner no repository token (#1037): refused while no host was handed it, and
-// stopped once one was, through a process resumeOnlyWhereTold has just read at
-// ResumeWire, which can let go of what it was given.
+// gave its owner no repository token (#1037): refused while no host was handed it; once one
+// was, settled by what its host says (dispatchedStartAnswerLost, #1380), never stopped on
+// the refusal alone.
 func (c *Controller) resumeWithoutClone(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute) error {
 	why := fmt.Errorf("workspace %s resumes a conversation, and GitHub gave its owner no token for its "+
 		"repository, so its checkout could not be cloned for the conversation to go on in", ws.ID)
@@ -1104,9 +1104,13 @@ func (c *Controller) resumeWithoutClone(ctx context.Context, ws workspace.Worksp
 }
 
 // dispatchedStartAnswerLost settles a create whose start was sent, its answer lost, that
-// must not be sent again (a resumed conversation its owner GitHub refused), by what its
-// host says now: a VMM executing is a start that ran, recorded running; one found stopped,
-// or none, is ended as endStart ends it.
+// must not be sent again now (a resumed conversation its owner GitHub refused), by what its
+// host says: a VMM executing is held, launching, and one found stopped, or none, is ended as
+// endStart ends it. A VMM executing is NOT a start that finished: a create's fork runs, and
+// is found running, once it is released, before its secrets, its home, its checkout and its
+// clone are given it, so it is never recorded running here; its secrets are removed and its
+// tokens revoked by the renewal (renewTokens), and its start is sent again, finishing it,
+// once GitHub proves its owner, or a destroy ends it.
 func (c *Controller) dispatchedStartAnswerLost(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
 	why error,
 ) error {
@@ -1114,8 +1118,11 @@ func (c *Controller) dispatchedStartAnswerLost(ctx context.Context, ws workspace
 		return nil
 	}
 
+	// ONLY A PROCESS AT ResumeWire IS ASKED, read again when it takes the question: one older
+	// is held, as resumeOnlyWhereTold holds it, and never answers what this ends on.
 	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
-		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})
+		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider},
+		nodeplane.WorkspaceDispatch{MinWire: ResumeWire})
 	if err != nil || !res.OK {
 		return resultErr(res, err)
 	}
@@ -1124,15 +1131,11 @@ func (c *Controller) dispatchedStartAnswerLost(ctx context.Context, ws workspace
 		return c.endStart(ctx, cmp, why)
 	}
 
-	c.log.Warn("a resumed conversation's start ran though its owner was refused since; it goes on running, its "+
-		"secrets removed and given no token until GitHub proves its owner again", "workspace", ws.ID,
+	c.log.Warn("a resumed conversation's start is running though its owner was refused since; it is held, its "+
+		"secrets' removal owed and no token given, and sent again once GitHub proves its owner", "workspace", ws.ID,
 		"compute", cmp.ID)
 
-	if _, err := c.alloc.MarkComputeRunning(ctx, cmp.ID, cmp.Epoch); err != nil {
-		return err
-	}
-
-	return c.alloc.FinishStart(ctx, ws.ID, ws.Epoch, cmp.ID)
+	return nil
 }
 
 // endStart ends a start that must not go ahead (a workspace whose recorded network the

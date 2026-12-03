@@ -1094,17 +1094,17 @@ func TestAFirstResumeSaysWhatBecameOfItsTokenAndSet(t *testing.T) {
 	cmd := aLaunch()
 	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
 
-	for _, unheld := range []bool{true, false} {
+	for _, c := range []struct{ unheld, notReceived bool }{{true, false}, {false, true}, {false, false}} {
 		host := &suspendingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{
 			kind: config.ProviderFirecracker, live: map[string]*provider.Instance{}}},
-			resumedTokenUnsupported: unheld, resumedSecrets: provider.SecretsOutcome{NotReceived: unheld}}
+			resumedTokenUnsupported: c.unheld, resumedSecrets: provider.SecretsOutcome{NotReceived: c.notReceived}}
 		a, node := newAllocatorWithHost(t)
 		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
 
 		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false)
-		if !res.OK || host.resumed != 1 || res.Workspace == nil || res.Workspace.TokenUnsupported != unheld ||
-			res.Workspace.SecretsNotReceived != unheld {
-			t.Errorf("a first resume whose instance says unheld %t answered %+v (%s) after %d resumes", unheld,
+		if !res.OK || host.resumed != 1 || res.Workspace == nil || res.Workspace.TokenUnsupported != c.unheld ||
+			res.Workspace.SecretsNotReceived != c.notReceived {
+			t.Errorf("a first resume whose instance says %+v answered %+v (%s) after %d resumes", c,
 				res.Workspace, res.Error, host.resumed)
 		}
 	}

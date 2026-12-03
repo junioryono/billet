@@ -627,10 +627,11 @@ func TestAPlacedResumeWaitsForItsHostsProcess(t *testing.T) {
 
 // A TAKEN RESUME GITHUB THEN REFUSES A TOKEN IS SETTLED BY ITS HOST, NEVER ENDED ON THE
 // REFUSAL ALONE (#1037, #1380): its launch's answer lost, its token due again and refused, it
-// is never sent again; through a process at ResumeWire its host is asked what the start
-// became, a VMM executing kept running (its guest may have cloned its checkout and started
-// its agent) and one not there stopped; at a process older than that, the hold comes first
-// and nothing is stopped.
+// is not sent again now; through a process at ResumeWire its host is asked what the start
+// became, a VMM executing held launching (its guest may have cloned its checkout and started
+// its agent, or be held short of its checkout, which a VMM executing does not tell apart) and
+// one not there stopped; at a process older than that, the hold comes first and nothing is
+// stopped.
 func TestATakenResumeRefusedATokenIsSettledByItsHost(t *testing.T) {
 	t.Parallel()
 
@@ -641,7 +642,7 @@ func TestATakenResumeRefusedATokenIsSettledByItsHost(t *testing.T) {
 		stops          int
 		want           workspace.Phase
 	}{
-		{"at ResumeWire, its VMM running", nodeapi.Version, true, true, 0, workspace.PhaseRunning},
+		{"at ResumeWire, its VMM running", nodeapi.Version, true, true, 0, workspace.PhaseLaunching},
 		{"at ResumeWire, its VMM not there", nodeapi.Version, false, false, 1, workspace.PhaseGone},
 		{"older", nodeapi.VersionWorkspaceClone - 1, true, true, 0, workspace.PhaseLaunching},
 	} {

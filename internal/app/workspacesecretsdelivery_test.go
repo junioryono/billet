@@ -1463,7 +1463,18 @@ func TestADispatchedStartsOwedRemovalSurvivesItsNodesReturn(t *testing.T) {
 	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
 	passes(t, f.ctl, 1)
 
+	// GITHUB GOES DOWN, AND A DUE PROOF IS ASKED AND NOT ANSWERED, the removal still failing:
+	// nothing refuses the owner now, and only the debt says the removal is owed.
 	f.access.set(errors.New("github: the installation's token could not be minted: timeout"))
+
+	proofs, _, _ := f.access.proved()
+
+	f.clock.advance(github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 1)
+
+	if n, _, _ := f.access.proved(); n <= proofs {
+		t.Fatal("no proof was asked while GitHub was down, so this stages nothing")
+	}
 
 	f.wire.mu.Lock()
 	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver}
@@ -1471,12 +1482,17 @@ func TestADispatchedStartsOwedRemovalSurvivesItsNodesReturn(t *testing.T) {
 	f.wire.mu.Unlock()
 
 	sets := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+	launches := f.wire.count(nodeapi.CommandWorkspaceLaunch)
 
 	f.clock.advance(10 * time.Minute)
 	passes(t, f.ctl, 2)
 
 	if n := emptySetsSince(t, f.wire, sets); n == 0 {
 		t.Error("a dispatched start's owed removal was not sent once its node came back to the receiver's wire")
+	}
+
+	if got := f.wire.count(nodeapi.CommandWorkspaceLaunch); got != launches {
+		t.Errorf("a start GitHub did not prove was sent again %d times", got-launches)
 	}
 }
 
@@ -1601,9 +1617,10 @@ func TestAProofOnANodeThatCannotCarryASetOwesIt(t *testing.T) {
 	}
 }
 
-// A DISPATCHED START'S OWNER IS ASKED OF GITHUB ONCE A CADENCE BETWEEN ITS START AND ITS
-// RENEWAL (#1380): the start's mint is the proof the renewal reads.
-func TestADispatchedStartsOwnerIsAskedOnceACadence(t *testing.T) {
+// A DISPATCHED START'S OWNER IS NOT ASKED AGAIN WITHIN ITS START'S MINT'S CADENCE (#1380):
+// the start's mint is the proof the renewal reads. (A start still launching past its token's
+// renewal point, or a successor's first pass, can ask twice in one pass: once in each path.)
+func TestADispatchedStartsOwnerIsNotAskedAgainWithinItsMintsCadence(t *testing.T) {
 	t.Parallel()
 
 	f := secretsController(t)
@@ -1635,4 +1652,80 @@ func successorOf(t *testing.T, f secretsFixture) *workspacectl.Controller {
 	}
 
 	return successor
+}
+
+// A REMOVAL HELD BY A NODE TOO OLD TO CARRY IT IS SENT AS SOON AS THE NODE CAN (#1380), never
+// at the pace that said it was held.
+func TestARemovalHeldByAnOldNodeIsSentOnceItCan(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	_ = runningWorkspace(t, f.ctl, f.a)
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets - 1}
+	f.wire.mu.Unlock()
+
+	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 1)
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets}
+	f.wire.mu.Unlock()
+
+	sets := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	f.clock.advance(time.Minute)
+	passes(t, f.ctl, 1)
+
+	if n := emptySetsSince(t, f.wire, sets); n == 0 {
+		t.Error("a minute after its node could carry it, a removal held by an old node was not sent")
+	}
+}
+
+// A SET DELIVERED BESIDE A TOKEN IS NO LONGER OWED (#1380): a guest proved while its node could
+// carry no set, then handed its set with a renewed token, is not proved again at once when its
+// node goes below the receiver's wire, the cadence counting from that token's mint.
+func TestASetDeliveredBesideATokenIsNoLongerOwed(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	_ = runningWorkspace(t, f.ctl, f.a)
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets - 1}
+	f.wire.mu.Unlock()
+
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 1)
+
+	// AT THE RECEIVER'S WIRE: renewed, the set going with the token.
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver}
+	f.wire.mu.Unlock()
+
+	tokens := len(f.wire.tokensSent(nodeapi.CommandWorkspaceDeliver))
+
+	f.clock.advance(time.Minute)
+	passes(t, f.ctl, 1)
+
+	if got := f.wire.tokensSent(nodeapi.CommandWorkspaceDeliver)[tokens:]; len(got) == 0 || got[len(got)-1] == "" {
+		t.Fatalf("at the receiver's wire the guest was handed %q, want its renewed token", got)
+	}
+
+	// BELOW IT AGAIN: no proof within the renewed token's cadence.
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver - 1}
+	f.wire.mu.Unlock()
+
+	proofs, _, _ := f.access.proved()
+
+	f.clock.advance(time.Minute)
+	passes(t, f.ctl, 2)
+
+	if n, _, _ := f.access.proved(); n != proofs {
+		t.Errorf("a set delivered beside a token was still owed: the owner was proved %d more times at once",
+			n-proofs)
+	}
 }
