@@ -268,7 +268,7 @@ func scheduleShow(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws schedule show", env.Stdout)
 	c := addCommon(fs)
 
-	ref, err := oneID(fs, args, "billet ws schedule show <schedule>")
+	ref, err := oneSchedule(fs, args, "billet ws schedule show <schedule>")
 	if err != nil {
 		return err
 	}
@@ -393,6 +393,21 @@ func printRuns(w io.Writer, runs []apiwire.RunResponse) error {
 	return tw.Flush()
 }
 
+// oneSchedule is the one schedule args name, by its id or its name, after its flags.
+func oneSchedule(fs *flag.FlagSet, args []string, usage string) (string, error) {
+	ref, err := cli.ParseWithName(fs, args)
+	if err != nil {
+		return "", err
+	}
+
+	if ref == "" {
+		return "", fmt.Errorf("usage: %s: a schedule is named by its id or its name (`billet ws schedule ls` "+
+			"lists them)", usage)
+	}
+
+	return ref, nil
+}
+
 func orDash(s string) string {
 	if s == "" {
 		return "-"
@@ -453,7 +468,7 @@ func scheduleEdit(ctx context.Context, env cli.Env, args []string) error {
 	c := addCommon(fs)
 	f := addScheduleFlags(fs)
 
-	ref, err := oneID(fs, args, "billet ws schedule edit <schedule> [flags]")
+	ref, err := oneSchedule(fs, args, "billet ws schedule edit <schedule> [flags]")
 	if err != nil {
 		return err
 	}
@@ -508,7 +523,7 @@ func schedulePause(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws schedule pause", env.Stdout)
 	c := addCommon(fs)
 
-	ref, err := oneID(fs, args, "billet ws schedule pause <schedule>")
+	ref, err := oneSchedule(fs, args, "billet ws schedule pause <schedule>")
 	if err != nil {
 		return err
 	}
@@ -522,7 +537,7 @@ func scheduleResume(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws schedule resume", env.Stdout)
 	c := addCommon(fs)
 
-	ref, err := oneID(fs, args, "billet ws schedule resume <schedule>")
+	ref, err := oneSchedule(fs, args, "billet ws schedule resume <schedule>")
 	if err != nil {
 		return err
 	}
@@ -560,7 +575,7 @@ func scheduleRun(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws schedule run", env.Stdout)
 	c := addCommon(fs)
 
-	ref, err := oneID(fs, args, "billet ws schedule run <schedule>")
+	ref, err := oneSchedule(fs, args, "billet ws schedule run <schedule>")
 	if err != nil {
 		return err
 	}
@@ -591,7 +606,7 @@ func scheduleRemove(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws schedule rm", env.Stdout)
 	c := addCommon(fs)
 
-	ref, err := oneID(fs, args, "billet ws schedule rm <schedule>")
+	ref, err := oneSchedule(fs, args, "billet ws schedule rm <schedule>")
 	if err != nil {
 		return err
 	}
@@ -624,7 +639,7 @@ func scheduleRuns(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws schedule runs", env.Stdout)
 	c := addCommon(fs)
 
-	ref, err := oneID(fs, args, "billet ws schedule runs <schedule>")
+	ref, err := oneSchedule(fs, args, "billet ws schedule runs <schedule>")
 	if err != nil {
 		return err
 	}

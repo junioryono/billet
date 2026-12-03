@@ -21,7 +21,7 @@ import (
 // removal), the node plane's relay (which reads a run's agent and checkout from its guest)
 // and the workspaces Apps (which read its branch's pull request from GitHub).
 func newScheduleController(cfg *config.Config, a *alloc.Allocator, plane *nodeplane.Plane,
-	requests *workspacectl.Requests,
+	requests *workspacectl.Requests, steering ...schedulectl.Option,
 ) (*schedulectl.Controller, error) {
 	block := cfg.Server.Workspaces
 
@@ -33,7 +33,7 @@ func newScheduleController(cfg *config.Config, a *alloc.Allocator, plane *nodepl
 		Settings:     block.ScheduleSettings(),
 		Homes:        block.Homes != nil,
 		Log:          slog.Default(),
-	})
+	}, steering...)
 }
 
 // scheduleAgents is the edge's read of a workspace's agent, in the controller's words: only

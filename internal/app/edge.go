@@ -292,7 +292,7 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 	}
 
 	// A PERSON'S OWN SCHEDULES (#1321) where workspaces run and an App can prove an owner.
-	if schedules := newEdgeSchedules(cfg, a); schedules != nil {
+	if schedules := newEdgeSchedules(cfg, a, workspaces.req); schedules != nil {
 		apiOpts = append(apiOpts, api.WithSchedules(schedules))
 	}
 

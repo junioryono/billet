@@ -34,22 +34,11 @@ var ErrOwnerChanged = errors.New("workspacectl: the schedule's owner or reposito
 // ErrRefusedByGitHub, ErrOwnerChanged or ErrNoGolden; anything else is could-not-tell,
 // ErrNotProved wrapping what GitHub or the ledger said.
 func (c *Requests) ProveRun(ctx context.Context, p RunProof) (alloc.ScheduledStart, error) {
-	if c.cfg == nil {
-		return alloc.ScheduledStart{}, ErrNotConfigured
-	}
-
-	if c.access == nil {
-		return alloc.ScheduledStart{}, ErrNoWriteProof
-	}
-
-	proved, err := c.access.ProveNewOwner(ctx, p.Owner, p.Organisation, p.Repository)
+	proved, err := c.ProveNewOwner(ctx, p.Owner, p.Organisation, p.Repository)
 
 	switch {
-	case errors.Is(err, github.ErrNoWriteAccess), errors.Is(err, github.ErrNotCovered),
-		errors.Is(err, github.ErrOutsideTarget):
-		return alloc.ScheduledStart{}, fmt.Errorf("%w: %w", ErrRefusedByGitHub, err)
 	case err != nil:
-		return alloc.ScheduledStart{}, fmt.Errorf("%w: %w", ErrNotProved, err)
+		return alloc.ScheduledStart{}, err
 	case proved.User != p.OwnerID || proved.Organisation != p.OrganisationID || proved.Repository != p.RepositoryID:
 		return alloc.ScheduledStart{}, ErrOwnerChanged
 	}
@@ -74,4 +63,32 @@ func (c *Requests) ProveRun(ctx context.Context, p RunProof) (alloc.ScheduledSta
 
 	return alloc.ScheduledStart{Owner: proved, GoldenID: g.ID, Network: network, MaxPerOwner: c.cfg.MaxPerOwner,
 		MinWire: nodeapi.VersionAgentPrompt}, nil
+}
+
+// ProveNewOwner proves, as a create does, that owner may write to repository, by GitHub's
+// ids, which it answers: what a schedule is recorded with (#1321). GitHub's refusal is
+// ErrRefusedByGitHub; a controller that can prove nothing is ErrNotConfigured or
+// ErrNoWriteProof; anything else is could-not-tell, ErrNotProved wrapping what GitHub said.
+func (c *Requests) ProveNewOwner(ctx context.Context, owner, organisation, repository string) (alloc.ProvedOwner,
+	error,
+) {
+	if c.cfg == nil {
+		return alloc.ProvedOwner{}, ErrNotConfigured
+	}
+
+	if c.access == nil {
+		return alloc.ProvedOwner{}, ErrNoWriteProof
+	}
+
+	proved, err := c.access.ProveNewOwner(ctx, owner, organisation, repository)
+
+	switch {
+	case errors.Is(err, github.ErrNoWriteAccess), errors.Is(err, github.ErrNotCovered),
+		errors.Is(err, github.ErrOutsideTarget):
+		return alloc.ProvedOwner{}, fmt.Errorf("%w: %w", ErrRefusedByGitHub, err)
+	case err != nil:
+		return alloc.ProvedOwner{}, fmt.Errorf("%w: %w", ErrNotProved, err)
+	}
+
+	return proved, nil
 }

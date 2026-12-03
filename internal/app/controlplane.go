@@ -23,6 +23,7 @@ import (
 	"github.com/junioryono/billet/internal/provider/firecracker"
 	"github.com/junioryono/billet/internal/releasesource"
 	"github.com/junioryono/billet/internal/rollout"
+	"github.com/junioryono/billet/internal/schedulectl"
 	"github.com/junioryono/billet/internal/server"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/supervise"
@@ -96,6 +97,8 @@ type Steering struct {
 	Workspaces []workspacectl.Option
 	// Browsers are options for the browser session controller (#1022).
 	Browsers []browserctl.Option
+	// Schedules are options for the schedule controller (#1321).
+	Schedules []schedulectl.Option
 }
 
 // ControlPlane is a control plane opened and not yet this deployment's
@@ -776,7 +779,8 @@ func (c *Controller) Schedule(
 	// and carries a run, since two would each fire it; a dry run fires none, and a control
 	// plane that runs no workspaces has no schedule to fire.
 	if workspaces != nil && cp.cfg.Server != nil && cp.cfg.Server.Workspaces != nil {
-		schedules, err := newScheduleController(cp.cfg, cp.allocator, wire.nodes, workspaces.Requests)
+		schedules, err := newScheduleController(cp.cfg, cp.allocator, wire.nodes, workspaces.Requests,
+			cp.steering.Schedules...)
 		if err != nil {
 			return nil, err
 		}

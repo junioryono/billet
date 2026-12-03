@@ -9,8 +9,8 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/config"
-	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/schedule"
+	"github.com/junioryono/billet/internal/workspacectl"
 )
 
 // edgeSchedules is the API's schedules (#1321), over the ledger and the workspaces Apps that
@@ -18,21 +18,22 @@ import (
 // repository, by the ids the signed-in person's own.
 type edgeSchedules struct {
 	a        *alloc.Allocator
-	access   *WorkspaceAccess
+	req      *workspacectl.Requests
 	settings config.ScheduleSettings
 	homes    bool
 }
 
 var _ api.Schedules = (*edgeSchedules)(nil)
 
-// newEdgeSchedules is the schedules a control plane running workspaces serves; nil where no
-// workspaces App can prove an owner, which the API answers as not offered.
-func newEdgeSchedules(cfg *config.Config, a *alloc.Allocator) *edgeSchedules {
-	if cfg.Server == nil || cfg.Server.Workspaces == nil || !anyWorkspacesApp(cfg) {
+// newEdgeSchedules is the schedules a control plane running workspaces serves, proving an
+// owner through the edge's own workspace requests; nil where it runs none, which the API
+// answers as not offered.
+func newEdgeSchedules(cfg *config.Config, a *alloc.Allocator, req *workspacectl.Requests) *edgeSchedules {
+	if cfg.Server == nil || cfg.Server.Workspaces == nil || req == nil {
 		return nil
 	}
 
-	return &edgeSchedules{a: a, access: NewWorkspaceAccess(cfg), settings: cfg.Server.Workspaces.ScheduleSettings(),
+	return &edgeSchedules{a: a, req: req, settings: cfg.Server.Workspaces.ScheduleSettings(),
 		homes: cfg.Server.Workspaces.Homes != nil}
 }
 
@@ -44,6 +45,9 @@ var (
 		Message: "GitHub names another person by your login now; sign in again"}
 	refuseScheduleUnproved = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
 		Message: "GitHub did not say whether you may write to that repository; try again"}
+	refuseScheduleNoProof = &api.Refusal{Status: http.StatusNotImplemented, Code: api.CodeNotOffered,
+		Message: "no workspaces App of this deployment can prove who may write to a repository, so it keeps no " +
+			"schedule"}
 )
 
 func (e *edgeSchedules) quotas() schedule.Quotas {
@@ -57,12 +61,13 @@ func (e *edgeSchedules) Create(ctx context.Context, owner api.WorkspaceOwner, re
 ) {
 	organisation, _, _ := config.SplitRepository(req.Repository)
 
-	proved, err := e.access.ProveNewOwner(ctx, owner.Login, organisation, req.Repository)
+	proved, err := e.req.ProveNewOwner(ctx, owner.Login, organisation, req.Repository)
 
 	switch {
-	case errors.Is(err, github.ErrNoWriteAccess), errors.Is(err, github.ErrNotCovered),
-		errors.Is(err, github.ErrOutsideTarget):
+	case errors.Is(err, workspacectl.ErrRefusedByGitHub):
 		return schedule.Schedule{}, refuseScheduleWriter
+	case errors.Is(err, workspacectl.ErrNoWriteProof), errors.Is(err, workspacectl.ErrNotConfigured):
+		return schedule.Schedule{}, refuseScheduleNoProof
 	case err != nil:
 		return schedule.Schedule{}, refuseScheduleUnproved
 	case proved.User != owner.ID:
