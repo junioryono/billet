@@ -161,6 +161,10 @@ type Server struct {
 	// alertEvaluateEvery, alertDeliverEvery and alertRetryFirst pace the alert loops;
 	// see WithAlertPacing. Zero selects each default.
 	alertEvaluateEvery, alertDeliverEvery, alertRetryFirst time.Duration
+	// alertElapsed is how long a delivery pass has taken since it began, which a failed
+	// try's wait is counted after: time.Since where nil, and a fixed span in a test, so a
+	// loaded runner's slow pass never moves the instant a retry is due.
+	alertElapsed func(began time.Time) time.Duration
 }
 
 // ControlPlaneOption configures a Server.

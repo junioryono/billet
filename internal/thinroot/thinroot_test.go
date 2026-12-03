@@ -43,6 +43,9 @@ type fakeStore struct {
 	mapErr     error
 	releaseErr error
 	listErr    error
+	// storeIDErr fails StoreID, and storeIDs counts it.
+	storeIDErr error
+	storeIDs   int
 	size       int64
 }
 
@@ -138,6 +141,19 @@ func (s *fakeStore) DiscardRoot(_ context.Context, name string) error {
 }
 
 func (s *fakeStore) PurgeTrash(context.Context) (int, error) { return 0, nil }
+
+func (s *fakeStore) StoreID(context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.storeIDs++
+
+	if s.storeIDErr != nil {
+		return "", s.storeIDErr
+	}
+
+	return "ceph:fake/billet-cache", nil
+}
 
 func (s *fakeStore) RemoveRootGeneration(_ context.Context, name, generation string) error {
 	s.mu.Lock()
@@ -943,5 +959,56 @@ func TestAnUnreadableStatusHidesNoMark(t *testing.T) {
 	h.host.status = "not a status"
 	if lost, err := h.disk.LostWrites(t.Context()); err != nil || len(lost) != 1 || lost[0] != nameA {
 		t.Errorf("with the status unreadable the marks answered %v, %v; want %s", lost, err, nameA)
+	}
+}
+
+// A THIN VOLUME IS WHERE IT WAS MADE, AND ANY OTHER ROOT DISK ONLY IN THE STORE IT WAS MADE IN
+// (#1285): a thin launch records this node's pool, which holds whether or not its volume is
+// still there and asks no store; a volume the pool holds is its own whatever was recorded;
+// anything else holds only in the store recorded, and could-not-tell does not.
+func TestARootDiskHoldsWhereItWasMade(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.store.storeIDErr = errors.New("ceph: timed out")
+
+	if id, err := h.disk.RootStoreID(t.Context()); err != nil || id != RootStore {
+		t.Fatalf("RootStoreID = %q, %v, want this node's pool", id, err)
+	}
+
+	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// NEITHER ASKS THE STORE, which does not answer.
+	for _, name := range []string{nameA, nameB} {
+		if err := h.disk.RootStoreHolds(t.Context(), name, RootStore); err != nil {
+			t.Errorf("a thin launch's %s did not hold: %v", name, err)
+		}
+	}
+
+	if err := h.disk.RootStoreHolds(t.Context(), nameA, "ceph:other/pool"); err != nil {
+		t.Errorf("a volume the pool holds did not hold: %v", err)
+	}
+
+	if err := h.disk.RootStoreHolds(t.Context(), nameB, "ceph:fake/billet-cache"); err == nil {
+		t.Error("a root disk the pool does not hold held when its store could not be told")
+	}
+
+	h.store.mu.Lock()
+	asked := h.store.storeIDs
+	h.store.storeIDErr = nil
+	h.store.mu.Unlock()
+
+	if asked != 1 {
+		t.Fatalf("the store was asked %d times, want only for the disk the pool does not hold", asked)
+	}
+
+	if err := h.disk.RootStoreHolds(t.Context(), nameB, "ceph:fake/billet-cache"); err != nil {
+		t.Errorf("a root disk in the store it was made in did not hold: %v", err)
+	}
+
+	if err := h.disk.RootStoreHolds(t.Context(), nameB, "ceph:other/pool"); err == nil {
+		t.Error("a root disk made in another store held")
 	}
 }

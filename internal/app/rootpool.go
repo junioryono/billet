@@ -21,6 +21,11 @@ import (
 // its jail, safely and for ever.
 var _ firecracker.CaptureGenerations = (*thinroot.Disk)(nil)
 
+// AND NAMES THE STORE EACH ROOT DISK IS KEPT IN (#1285): a jail records it before its clone,
+// and a teardown discards only there. Without this a node on a root pool records nothing,
+// and a store configured since is discarded in as before.
+var _ firecracker.RootStores = (*thinroot.Disk)(nil)
+
 // rootPoolOpenTimeout bounds a node's start on its root pool: the drive's proof, the
 // pool's activation and the reclaim of origins no volume reads, each under its own
 // command bounds.

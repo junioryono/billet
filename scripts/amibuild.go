@@ -22,7 +22,7 @@ import (
 //go:embed runner-images/upstream/helpers runner-images/upstream/images/ubuntu runner-images/completer
 //go:embed runner-images/plan.json runner-images/plan-arm64.json runner-images/differences.tsv
 //go:embed runner-images/pam-environment.awk runner-images/write-image-env.sh
-//go:embed runner-images/install-completer.sh runner-images/LICENSE
+//go:embed runner-images/install-completer.sh runner-images/LICENSE runner-images/replacements
 var amiBuild embed.FS
 
 // amiBuildWindows is every file the EC2 builder runs on a Windows build, at its path

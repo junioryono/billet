@@ -34,7 +34,12 @@ type Store interface {
 	DiscardRoot(ctx context.Context, name string) error
 	PurgeTrash(ctx context.Context) (int, error)
 	RemoveRootGeneration(ctx context.Context, name, generation string) error
+	StoreID(ctx context.Context) (string, error)
 }
+
+// RootStore is what a jail records of a root disk made as a thin volume: this node's pool,
+// which no store's configuration moves (#1285).
+const RootStore = "thin"
 
 // lockFile is the lock beside the registry that every process serialises on.
 const lockFile = "thin-volumes.lock"
@@ -342,6 +347,57 @@ func (d *Disk) originFor(ctx context.Context, reg *thinpool.Registry, generation
 	}
 
 	return origin, nil
+}
+
+// RootStoreID names where this disk makes a root disk: a thin volume in this node's pool.
+func (d *Disk) RootStoreID(context.Context) (string, error) {
+	return RootStore, nil
+}
+
+// RootStoreHolds answers nil when a teardown of the root disk name, recorded as made in
+// recorded, acts where it was made: a thin volume's, here, whether or not its volume is still
+// in the pool; a volume the pool holds, whatever was recorded; and anything else in the
+// store, only when the store is the one recorded (an RBD clone from before the node's root
+// disks moved to a pool).
+func (d *Disk) RootStoreHolds(ctx context.Context, name, recorded string) error {
+	if recorded == RootStore {
+		return nil
+	}
+
+	held, err := d.holds(ctx, name)
+	if err != nil || held {
+		return err
+	}
+
+	// ASKED WITH NO LOCK HELD: a store slow to answer holds up no volume's clone or discard.
+	now, err := d.store.StoreID(ctx)
+	if err != nil {
+		return err
+	}
+
+	if now != recorded {
+		return fmt.Errorf("thinroot: %s was made in %s, and this node's store is %s", name, recorded, now)
+	}
+
+	return nil
+}
+
+// holds says whether the registry holds the volume name, read under the lock.
+func (d *Disk) holds(ctx context.Context, name string) (bool, error) {
+	unlock, err := d.lock(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+
+	reg, err := thinpool.OpenRegistry(d.dir)
+	if err != nil {
+		return false, err
+	}
+
+	_, ok := reg.Lookup(name)
+
+	return ok, nil
 }
 
 // DiscardRoot removes the thin volume name and, if no other volume reads its origin,

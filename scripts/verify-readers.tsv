@@ -105,6 +105,8 @@ scripts/run-runner-images.sh	internal/provider/firecracker
 scripts/runner-images/LICENSE	scripts/mknotices
 scripts/runner-images/differences.tsv	internal/provider/firecracker
 scripts/runner-images/plan.json	internal/provider/firecracker
+scripts/runner-images/replacements/	scripts/mknotices
+scripts/runner-images/replacements/LICENSE	scripts/mknotices
 scripts/runner-images/upstream/	scripts/mknotices
 sqlc.yaml	scripts
 terraform/modules/billet/	internal/tfclass

@@ -53,10 +53,12 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 		return goldens(ctx, env, args[1:])
 	case "secrets":
 		return secrets(ctx, env, args[1:])
+	case "unshare":
+		return unshare(ctx, env, args[1:])
 	}
 
 	return fmt.Errorf("unknown workspaces command %q; try ls, show, suspend, resume, destroy, force-gone, "+
-		"forget-store, goldens or secrets", args[0])
+		"forget-store, goldens, secrets or unshare", args[0])
 }
 
 func list(ctx context.Context, env cli.Env, args []string) error {
@@ -127,7 +129,18 @@ func show(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	shares, err := a.WorkspaceShares(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	events, err := a.WorkspaceShareEvents(ctx, id, shareEventsShown)
+	if err != nil {
+		return err
+	}
+
 	printWorkspace(env.Stdout, ws, computes, gens)
+	printShares(env.Stdout, shares, events)
 
 	return nil
 }
@@ -417,6 +430,12 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	vcpu := fs.Int("vcpu", 0, "the golden's vCPUs, and every workspace's restored from it (required)")
 	memory := fs.String("memory", "", "the golden's memory, such as 8GiB (required)")
 	by := fs.String("by", "", "who is asking, recorded with the build")
+	ref := fs.String("ref", "", "the branch or tag whose .billet/golden.yaml is read and held to every rule (#518); "+
+		"empty is the default branch, where a repository without one builds a golden of its image alone. No node of "+
+		"this release builds an application's stack, so a declaration that reads is refused once it is checked")
+	plain := fs.Bool("plain", false, "build the golden of its image alone: the repository's .billet/golden.yaml is "+
+		"not read, and the golden records no application and no default network but --egress's, "+
+		"--preview-port's or --empty-network's; not with --ref")
 
 	var egress egressFlag
 
@@ -450,6 +469,26 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 			"something in it")
 	}
 
+	// GIVEN AT ALL, an empty one included: --ref= names the default branch as where a
+	// declaration is read.
+	refGiven := false
+
+	fs.Visit(func(f *flag.Flag) { refGiven = refGiven || f.Name == "ref" })
+
+	if *plain && refGiven {
+		return errors.New("--plain reads no declaration, and --ref names where one is read")
+	}
+
+	if *browser && *plain {
+		return errors.New("--plain builds a repository's golden of its image alone, and a browser golden is no " +
+			"repository's")
+	}
+
+	if *browser && *ref != "" {
+		return errors.New("--ref names where a repository declares its golden, and a browser golden is no " +
+			"repository's")
+	}
+
 	if *browser && (egress.set || ports.set) {
 		return errors.New("--egress and --preview-port name a workspace's network, and a browser golden's " +
 			"sessions take none")
@@ -477,7 +516,7 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	admitted, err := workspacectl.AdmitGoldenBuild(ctx, block, app.NewWorkspaceAccess(cfg), alloc.GoldenBuildRequest{
 		Scope: *scope, Image: *image, VCPU: *vcpu, Memory: mem, RequestedBy: operatorName(*by),
 		Network: buildNetwork(egress, ports, *empty),
-	})
+	}, workspacectl.DeclarationRead{Ref: *ref, Plain: *plain})
 	if err != nil {
 		return err
 	}

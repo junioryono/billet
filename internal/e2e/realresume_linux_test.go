@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -175,6 +176,55 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	stop := s.run(t)
 	defer stop()
 
+	// A FAILED RUN KEEPS ITS GUESTS' LOGS: registered before the sign-out, so it runs after
+	// it, never delaying the login's revocation, and before the stack's sweep destroys the
+	// guests, from every guest still running, each through a terminal of its own. Signed
+	// out, a guest still holds everything this keeps.
+	t.Cleanup(func() {
+		if !t.Failed() || current == nil {
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)
+		defer cancel()
+
+		for i := len(computes) - 1; i >= 0; i-- {
+			instance := provider.InstanceName(computes[i])
+
+			in, found, err := current.Find(ctx, instance)
+			if err != nil {
+				t.Logf("diagnosis: whether %s is running could not be read, so nothing of it is kept", instance)
+
+				continue
+			}
+
+			if !found || in == nil || !in.Running {
+				t.Logf("diagnosis: %s is not running, so nothing of it is kept", instance)
+
+				continue
+			}
+
+			sh, closeShell, err := openHomeShellErr(ctx, current, instance, time.Minute)
+			if err != nil {
+				t.Logf("diagnosis: no terminal could be opened in %s, so nothing of it is kept", instance)
+
+				continue
+			}
+
+			out, status, err := sh.runErr(guestDiagnosis)
+			closeShell()
+
+			// A READ THAT DID NOT END is said as such: its error quotes the terminal it read.
+			if err != nil {
+				t.Logf("diagnosis of %s: its terminal's answer did not end (status %q)", instance, status)
+
+				continue
+			}
+
+			t.Logf("diagnosis of %s, kept before its teardown:\n%s", instance, diagnosisLines(out))
+		}
+	})
+
 	// THE LOGIN MADE FOR THE RUN IS REVOKED BEFORE ANYTHING IS TORN DOWN, whatever failed:
 	// registered after the stack, so it runs before the stack's sweep destroys the guests,
 	// from a guest still running, through a terminal whose lifetime is its own, and alone,
@@ -194,7 +244,7 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 	g, err := ctl.BuildGolden(t.Context(), alloc.GoldenBuildRequest{
 		Scope: "acme/test", Image: env.image, VCPU: 2, Memory: config.GiB, RequestedBy: "e2e",
-	})
+	}, workspacectl.DeclarationRead{})
 	if err != nil {
 		t.Fatalf("BuildGolden: %v", err)
 	}
@@ -251,11 +301,18 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		return ws, sh
 	}
 
-	// agentArgv is the running agent's command line, as its guest's process table has it.
-	agentArgv := func(sh *homeShell) string {
-		out, status := sh.run(t, "pgrep -a -u runner -x claude || pgrep -a -u runner -f '/usr/local/bin/claude'")
+	// agentMode is how the agent in its pane runs conversation, judged in the guest from that
+	// one process's command line, which never leaves it: begun (--session-id of it), resumed
+	// (--resume of it), or other, neither or with --continue or the other flag beside.
+	agentMode := func(sh *homeShell, conversation string) string {
+		out, status := sh.run(t, agentTmux+"list-panes -t "+agentPane+" -F '#{pane_pid}' | head -n 1 | "+
+			"{ read -r pid && a=\" $(tr '\\0' ' ' </proc/$pid/cmdline) \" && case $a in "+
+			"*' --continue '*) echo other ;; "+
+			"*' --session-id "+conversation+" '*) case $a in *' --resume '*) echo other ;; *) echo begun ;; esac ;; "+
+			"*' --resume "+conversation+" '*) case $a in *' --session-id '*) echo other ;; *) echo resumed ;; esac ;; "+
+			"*) echo other ;; esac; }")
 		if status != "0" {
-			t.Fatalf("no agent runs in the guest (%s): %s", status, out)
+			t.Fatalf("no agent runs in the guest's pane (%s): %s", status, out)
 		}
 
 		return out
@@ -270,17 +327,23 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 			a.ConversationResumed)
 	}
 
-	if argv := agentArgv(shA); !strings.Contains(argv, "--session-id "+conversation) ||
-		strings.Contains(argv, "--continue") || strings.Contains(argv, "--resume") {
-		t.Fatalf("A's agent runs %q, want it begun under --session-id %s", argv, conversation)
+	if mode := agentMode(shA, conversation); mode != "begun" {
+		t.Fatalf("A's agent runs conversation %s as %q, want it begun under --session-id", conversation, mode)
 	}
 
-	t.Logf("A's agent: %s", agentArgv(shA))
+	t.Logf("A's agent: begun under --session-id %s", conversation)
 
 	// A KEEPER ON THE SAME HOME, on a conversation of its own, from which the run's login can
 	// be revoked whatever fails between A's removal and B's start.
 	kept, shK := started(workspacectl.CreateRequest{Repository: "acme/test", Name: "resume-keeper"})
 	keeper = kept.CurrentCompute
+
+	// THE ASK THIS RUN ENDS WITH WORKS BEFORE THE OWNER SPENDS ANY TIME: the same send and
+	// capture reach A's pane now, an empty send typing nothing on the owner's screen.
+	if out, status := shA.run(t, agentTmux+"send-keys -t "+agentPane+" -l '' && "+agentTmux+"capture-pane -p -t "+
+		agentPane+" -S -1 >/dev/null"); status != "0" {
+		t.Fatalf("the agent's pane cannot be reached the way B's is asked later (%s): %s", status, out)
+	}
 
 	signedIn = true
 	t.Logf("SIGN IN with /login, then tell the agent: \"My codename for this session is %s.\" and wait for its "+
@@ -377,13 +440,11 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 			b.ConversationResumed, conversation)
 	}
 
-	argv := agentArgv(shB)
-	if !strings.Contains(argv, "--resume "+conversation) || strings.Contains(argv, "--continue") ||
-		strings.Contains(argv, "--session-id") {
-		t.Fatalf("B's agent runs %q, want it resuming %s", argv, conversation)
+	if mode := agentMode(shB, conversation); mode != "resumed" {
+		t.Fatalf("B's agent runs conversation %s as %q, want it resumed under --resume", conversation, mode)
 	}
 
-	t.Logf("B's agent: %s", argv)
+	t.Logf("B's agent: resuming %s under --resume", conversation)
 
 	again, status := shB.run(t, "find /var/lib/billet/home/claude/projects -name '"+conversation+".jsonl' "+
 		"-printf '%h %s\\n'")
@@ -403,18 +464,23 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 	// THE CONVERSATION CONTINUES IN B'S OWN AGENT, the one its unit started in its
 	// checkout from the home: asked in its tmux session, it recalls what only A was told.
-	const agentTmux = "sudo -u runner tmux -S /run/billet/agent/tmux.sock "
-	if _, status := shB.run(t, agentTmux+"send-keys -t =billet-agent -l 'Question "+nonce+": reply with only my "+
-		"codename for this session.' && "+agentTmux+"send-keys -t =billet-agent Enter"); status != "0" {
-		t.Fatalf("could not ask B's agent (%s)", status)
+	if out, status := shB.run(t, agentTmux+"send-keys -t "+agentPane+" -l 'Question "+nonce+": reply with only my "+
+		"codename for this session.' && "+agentTmux+"send-keys -t "+agentPane+" Enter"); status != "0" {
+		// WHAT B'S GUEST SAW is kept by the failed run's cleanup, before anything is torn
+		// down.
+		t.Fatalf("could not ask B's agent (%s): %s", status, out)
 	}
 
-	// ITS ANSWER IS WHAT FOLLOWS THE QUESTION in the pane, never the word A was told.
+	// ITS ANSWER IS WHAT FOLLOWS THE QUESTION in the pane, never the word A was told: judged
+	// in the guest, after the question's last appearance, so the pane's text never leaves it
+	// (a screen may show a sign-in's URL or code) and only the verdict comes back.
 	waitUntilWithin(t, 3*time.Minute, "B's agent to recall A's word", func() bool {
-		pane, status := shB.run(t, agentTmux+"capture-pane -p -t =billet-agent -S -200")
-		asked := strings.LastIndex(pane, "Question "+nonce)
+		verdict, status := shB.run(t, agentTmux+"capture-pane -p -t "+agentPane+" -S -200 | awk -v q='Question "+
+			nonce+"' -v m='"+marker+"' '{ s = $0; while ((i = index(s, q)) > 0) { asked = 1; told = 0; "+
+			"s = substr(s, i + length(q)) } } asked && index(s, m) { told = 1 } "+
+			"END { print (told ? \"recalled\" : (asked ? \"asked\" : \"unasked\")) }'")
 
-		return status == "0" && asked >= 0 && strings.Contains(pane[asked:], marker)
+		return status == "0" && verdict == "recalled"
 	})
 
 	// AND ITS TURN IS IN A'S TRANSCRIPT: the conversation it continued is A's, not a memory
@@ -515,4 +581,148 @@ func signOutFrom(t *testing.T, ctx context.Context, p provider.Provider, first, 
 	}
 
 	return false
+}
+
+// guestDiagnosis is what a failed run keeps of a guest with an agent (#1037), as counts,
+// numbers and fixed words alone, never text the guest wrote: the agent's version number,
+// whether its tmux session is there, its pane's pid and whether it is dead with what status,
+// how many runner processes and agents run, its unit's state fields, the settle marker's
+// deadline and word, and how many debug logs it keeps. Each command's own output beyond that,
+// its errors included, is reduced to its exit status in the guest, since a name, a message or
+// a listing there may show a sign-in's URL or code or a credential. Each line is bounded in
+// time on its own, so one that stalls (a listing on the home's filesystem) loses nothing
+// before it.
+const guestDiagnosis = "" +
+	"diag() { label=$1; shift; out=$(timeout 20 \"$@\" </dev/null 2>/dev/null); st=$?; " +
+	"printf '== %s: %s (status %s)\\n' \"$label\" \"$(printf '%s' \"$out\" | tr -cd '0-9a-z=. \\n' | " +
+	"tr '\\n' ' ' | head -c 300)\" \"$st\"; }; " +
+	"diag 'claude version' sh -c '/usr/local/bin/claude --version | grep -oE \"^[0-9][0-9.]*\"'; " +
+	"diag 'agent session there' sudo -u runner tmux -S /run/billet/agent/tmux.sock has-session -t =billet-agent; " +
+	"diag 'agent pane pid dead status' sudo -u runner tmux -S /run/billet/agent/tmux.sock list-panes -t " +
+	agentPane + " -F 'pid=#{pane_pid} dead=#{pane_dead} status=#{pane_dead_status}'; " +
+	"diag 'runner processes' pgrep -c -u runner; " +
+	"diag 'agents running' pgrep -c -u runner -x claude; " +
+	"diag 'agent unit' sh -c 'systemctl show billet-guest-coding-agent.service -p ActiveState -p SubState " +
+	"-p Result -p ExecMainStatus | tr \"[:upper:]\" \"[:lower:]\"'; " +
+	"diag 'settle marker' sh -c 'sudo cat /run/billet/agent-settled | grep -oE \"^[0-9]+( (idle|owed))?$\"'; " +
+	"diag 'debug logs kept' sh -c 'sudo ls /var/lib/billet/home/claude/debug | wc -l'"
+
+const (
+	// agentTmux is the agent's own tmux server, as its account.
+	agentTmux = "sudo -u runner tmux -S /run/billet/agent/tmux.sock "
+	// agentPane is the agent's pane, named by its session: send-keys and capture-pane take a
+	// pane, and read "=billet-agent" without the colon as a window of that name, which the
+	// agent's session does not have ("can't find pane", measured 2026-12-03 on tmux 3.4 in a
+	// guest and 3.6 on its host), while has-session, list-panes and attach take it either way.
+	agentPane = "'=billet-agent:'"
+)
+
+// diagnosisLine is one line guestDiagnosis prints: its label, its value and the command's
+// status.
+var diagnosisLine = regexp.MustCompile(`^== ([a-z ]+): (.*) \(status (\d+)\)$`)
+
+// diagnosisValues is each label guestDiagnosis prints and the one grammar its value may have
+// (counts, numbers and fixed words, empty when its command failed): a line under another label,
+// or with another value, is not logged.
+var diagnosisValues = map[string]*regexp.Regexp{
+	"claude version":             regexp.MustCompile(`^(\d+(\.\d+)*)?$`),
+	"agent session there":        regexp.MustCompile(`^$`),
+	"agent pane pid dead status": regexp.MustCompile(`^(pid=\d+ dead=[01] status=\d*( |$))*$`),
+	"runner processes":           regexp.MustCompile(`^\d*$`),
+	"agents running":             regexp.MustCompile(`^\d*$`),
+	"agent unit":                 regexp.MustCompile(`^((` + unitFields + `)( |$))*$`),
+	"settle marker":              regexp.MustCompile(`^(\d+( (idle|owed))?)?$`),
+	"debug logs kept":            regexp.MustCompile(`^\d*$`),
+}
+
+// unitFields is each field of the agent's unit guestDiagnosis keeps and the values systemd
+// gives it, lower-cased and with their hyphens removed as the diagnosis prints them: an exit
+// status in digits, and each state from systemd's own fixed set for a service.
+const unitFields = `execmainstatus=\d+` +
+	`|result=(success|exitcode|signal|coredump|timeout|resources|startlimithit|oomkill|protocol|watchdog|` +
+	`corelimithit|unset)` +
+	`|activestate=(active|inactive|failed|activating|deactivating|reloading|maintenance|refreshing)` +
+	`|substate=(dead|condition|startpre|start|startpost|running|exited|reload|stop|stopwatchdog|stopsigterm|` +
+	`stopsigkill|stoppost|finalwatchdog|finalsigterm|finalsigkill|failed|deadbeforeautorestart|` +
+	`failedbeforeautorestart|deadresourcespinned|autorestart|autorestartqueued|cleaning)`
+
+// diagnosisLines is what of out is guestDiagnosis's own lines, each label held to its own
+// value's grammar here as well, and how many others there were, never their text: the
+// terminal around them, and anything a guest could print in their shape, is the guest's.
+func diagnosisLines(out string) string {
+	var kept []string
+
+	others := 0
+
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+
+		m := diagnosisLine.FindStringSubmatch(line)
+		if m == nil {
+			others++
+
+			continue
+		}
+
+		value := strings.TrimSpace(m[2])
+		if grammar, ok := diagnosisValues[m[1]]; !ok || !grammar.MatchString(value) {
+			others++
+
+			continue
+		}
+
+		kept = append(kept, "== "+m[1]+": "+value+" (status "+m[3]+")")
+	}
+
+	return strings.Join(kept, "\n") + "\n(" + strconv.Itoa(others) + " other lines of the terminal not shown)"
+}
+
+// THE DIAGNOSIS LOGS ONLY ITS OWN LINES, each value in its label's grammar: a guest's prompt,
+// a sign-in URL, or free text in a line of the diagnosis's shape under a real label, is
+// counted and never shown.
+func TestTheDiagnosisLogsOnlyValuesInTheirGrammar(t *testing.T) {
+	t.Parallel()
+
+	out := strings.Join([]string{
+		"runner@billet-1ac84ff040e3:/work/acme/test$ echo BEGIN-abc",
+		"== claude version: 2.1.331 (status 0)",
+		"== agent session there:  (status 1)",
+		"== agent pane pid dead status: pid=4557 dead=0 status=  (status 0)",
+		"== runner processes: 7  (status 0)",
+		"== agents running: 1 (status 0)",
+		"== agent unit: result=success execmainstatus=0 activestate=active substate=exited  (status 0)",
+		"== settle marker: 1796303999 owed  (status 0)",
+		"== debug logs kept: 0  (status 0)",
+		"Open https://claude.ai/oauth/authorize?code=true to sign in",
+		"== runner processes: private conversation text (status 0)",
+		"== agent unit: result=success token=abc (status 0)",
+		"== agent unit: execmainstatus=privateconversation (status 0)",
+		"== agent unit: activestate=somethingelse (status 0)",
+		"== a label of its own: 1 (status 0)",
+		"END-abc 0",
+	}, "\n")
+
+	got := diagnosisLines(out)
+
+	for _, kept := range []string{"== claude version: 2.1.331 (status 0)", "== runner processes: 7 (status 0)",
+		"== settle marker: 1796303999 owed (status 0)", "== debug logs kept: 0 (status 0)",
+		"== agent unit: result=success execmainstatus=0 activestate=active substate=exited (status 0)"} {
+		if !strings.Contains(got, kept+"\n") {
+			t.Errorf("the diagnosis did not keep %q:\n%s", kept, got)
+		}
+	}
+
+	for _, dropped := range []string{"BEGIN", "oauth", "private conversation", "token=", "a label of its own", "END-",
+		"privateconversation", "somethingelse"} {
+		if strings.Contains(got, dropped) {
+			t.Errorf("the diagnosis logged %q:\n%s", dropped, got)
+		}
+	}
+
+	if !strings.HasSuffix(got, "(8 other lines of the terminal not shown)") {
+		t.Errorf("the diagnosis counted the other lines wrongly:\n%s", got)
+	}
 }

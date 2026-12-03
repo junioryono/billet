@@ -46,6 +46,10 @@ type Attachment struct {
 	Life   context.Context //nolint:containedctx // the workspace's binding, which the stream ends with
 	End    func()
 	Abort  func()
+	// Shared says the terminal is a collaborator's, not the owner's (#1322): its every
+	// recheck proves two people through GitHub rather than one, so it holds two of the
+	// places every person's terminals share.
+	Shared bool
 }
 
 // The attach bounds: the attaches one person holds open, and every person's, taken
@@ -70,6 +74,20 @@ type attaches struct {
 	// bound when it is not zero.
 	onDrain   func(guestDone <-chan struct{})
 	closeWait time.Duration
+}
+
+// attachShareRecheck is the longest a terminal on a share goes without GitHub asked again
+// whether its collaborator, and its owner, may still write (ADR-051).
+const attachShareRecheck = 5 * time.Minute
+
+// attachRecheckEvery is how often a terminal is asked again: the deployment's recheck, and
+// for a terminal on a share never less often than attachShareRecheck.
+func attachRecheckEvery(recheck time.Duration, shared bool) time.Duration {
+	if shared {
+		return min(recheck, attachShareRecheck)
+	}
+
+	return recheck
 }
 
 // WaitAttaches waits, until ctx ends, for every terminal being served to close: the
@@ -160,6 +178,24 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 
 	id := r.PathValue("id")
 
+	// A SECOND PLACE, taken before the terminal opens where one is free, in case it is a
+	// collaborator's: its rechecks ask GitHub about the owner and the collaborator both,
+	// and the bound on every person's terminals is what keeps those asks within an
+	// installation's hourly limit. An owner's terminal gives it back once it opened.
+	second := false
+
+	select {
+	case s.attaches.slots <- struct{}{}:
+		second = true
+	default:
+	}
+
+	defer func() {
+		if second {
+			<-s.attaches.slots
+		}
+	}()
+
 	att, refused := s.opts.Attach.Open(r.Context(), grant, id)
 	if refused != nil {
 		// A GRANT THAT ENDED WHILE THE TERMINAL OPENED is why it was refused, whatever the
@@ -206,6 +242,21 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 		}
 
 		return
+	}
+
+	// A COLLABORATOR'S TERMINAL HOLDS ITS SECOND PLACE, and is refused without one; an
+	// owner's gives it back.
+	switch {
+	case att.Shared && !second:
+		att.Abort()
+
+		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
+			"the control plane holds as many terminals open as it may; try again")
+
+		return
+	case !att.Shared && second:
+		second = false
+		<-s.attaches.slots
 	}
 
 	// A TERMINAL IS LONG: the edge's read and write bounds are for its own small
@@ -415,7 +466,9 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 	// THE OWNER, AND THE SESSION, ASKED AGAIN while the terminal is open, as a request
 	// would be: GitHub's word on writing to the workspace, and on the person's sign-in.
 	wg.Go(func() {
-		tick := time.NewTicker(s.opts.Recheck)
+		// A TERMINAL ON A SHARE is asked again at least every five minutes, whatever the
+		// deployment's recheck, since it reaches the owner's sign-in and home for another.
+		tick := time.NewTicker(attachRecheckEvery(s.opts.Recheck, att.Shared))
 		defer tick.Stop()
 
 		for {
@@ -646,7 +699,9 @@ func (s *Server) attachClose(g *webauth.Grant, att *Attachment, end *attachEnd) 
 	// stopping edge has ended the grant too, and the client is told the edge stopped.
 	case s.base.Err() != nil:
 		return websocket.CloseGoingAway, reasonStopping
-	case end.authEnded || !g.Holds():
+	case end.authEnded || !g.Holds() || errors.Is(context.Cause(att.Life), ErrAccessRevoked):
+		// A SHARE THAT NO LONGER GIVES A TERMINAL is the authorisation ending (#1322), never
+		// the workspace moving.
 		return websocket.CloseAuthorisationEnded, reasonAuthEnded
 	case end.moved || att.Life.Err() != nil:
 		return websocket.CloseMoved, reasonMoved

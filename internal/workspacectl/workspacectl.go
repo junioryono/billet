@@ -22,6 +22,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
@@ -68,6 +69,29 @@ type WriteAccess interface {
 	Mint(ctx context.Context, ws workspace.Workspace) (github.RepositoryToken, error)
 	// Revoke ends a repository token at GitHub.
 	Revoke(ctx context.Context, tok github.RepositoryToken) error
+	// ReadGoldenFile reads the repository's golden declaration (#518) at ref, a branch or a
+	// tag by name or empty for the default branch, with a token minted for the read and
+	// revoked after it: found, proved absent, or a refusal; anything else could-not-tell.
+	ReadGoldenFile(ctx context.Context, repository, ref string) (github.GoldenFile, error)
+}
+
+// GranteeAccess is what proves a person a workspace is shared with (#1322), through the
+// same workspaces App a WriteAccess asks: their login named by GitHub's id, and whether
+// they may still read, or write, the repository. A WriteAccess that is not one proves no
+// grantee.
+type GranteeAccess interface {
+	// ResolveGrantee names a login by GitHub's id, read through the App serving
+	// repository. It proves nothing about access; GitHub knowing no such user is
+	// github.ErrNoWriteAccess.
+	ResolveGrantee(ctx context.Context, repository, login string) (int64, error)
+	// ProveReader proves, by ids, that who may read the repository: GitHub's refusal is
+	// github.ErrNoReadAccess, ErrNotCovered or ErrOutsideTarget, anything else
+	// could-not-tell.
+	ProveReader(ctx context.Context, repository string, who alloc.ProvedOwner) error
+	// ProveGranteeWriter proves, by ids, that who may write the repository, held to every
+	// flag of their role: GitHub's refusal is github.ErrNoWriteAccess, ErrNotCovered or
+	// ErrOutsideTarget, a role or flags that disagree could-not-tell.
+	ProveGranteeWriter(ctx context.Context, repository string, who alloc.ProvedOwner) error
 }
 
 // ErrNoWriteProof is a create or a fork asked of a controller that can prove
@@ -886,6 +910,54 @@ func (c *Requests) ProveOwner(ctx context.Context, ws workspace.Workspace, what 
 	return nil
 }
 
+// ResolveGrantee names login, a person ws's owner shares it with, by GitHub's id, read
+// through the workspaces App serving ws's repository (#1322). Nothing names a grantee
+// for a control plane with no App to ask; an error that is not ErrNotProved is
+// could-not-tell.
+func (c *Requests) ResolveGrantee(ctx context.Context, ws workspace.Workspace, login string) (int64, error) {
+	grantees, ok := c.access.(GranteeAccess)
+	if c.access == nil || !ok {
+		return 0, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
+	}
+
+	id, err := grantees.ResolveGrantee(ctx, ws.Repository, login)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w: %s could not be named: %w", alloc.ErrWorkspaceRefused, ErrNotProved, login, err)
+	}
+
+	return id, nil
+}
+
+// ProveGrantee proves person, a GitHub id ws is shared with, still able to read ws's
+// repository, or to write it when write: by ws's recorded ids, as its owner is proved
+// (#1322). ErrNotProved is GitHub's refusal, and any other error could-not-tell.
+func (c *Requests) ProveGrantee(ctx context.Context, ws workspace.Workspace, person int64, write bool) error {
+	grantees, ok := c.access.(GranteeAccess)
+	if c.access == nil || !ok {
+		return fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
+	}
+
+	who := alloc.ProvedOwner{User: person, Organisation: ws.OrganisationID, Repository: ws.RepositoryID}
+	if who.User <= 0 || who.Organisation <= 0 || who.Repository <= 0 {
+		return fmt.Errorf("%w: workspace %s's repository was never recorded by GitHub's ids, so nobody it is "+
+			"shared with can be proved", alloc.ErrWorkspaceRefused, ws.ID)
+	}
+
+	var err error
+	if write {
+		err = grantees.ProveGranteeWriter(ctx, ws.Repository, who)
+	} else {
+		err = grantees.ProveReader(ctx, ws.Repository, who)
+	}
+
+	if err != nil {
+		return fmt.Errorf("%w: %w: GitHub user %d's access to %s: %w", alloc.ErrWorkspaceRefused, ErrNotProved, person,
+			ws.Repository, err)
+	}
+
+	return nil
+}
+
 // Configured says this control plane runs workspaces.
 func (c *Requests) Configured() bool { return c.cfg != nil }
 
@@ -893,8 +965,10 @@ func (c *Requests) Configured() bool { return c.cfg != nil }
 // shape, its builder placed and charged; the reconciler builds it. It is AdmitGoldenBuild
 // and then the ledger's record of what it admitted, exactly what the operator's command
 // does with the ledger opened between the two, so the harnesses build a golden as it does.
-func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest) (workspace.Golden, error) {
-	admitted, err := AdmitGoldenBuild(ctx, c.cfg, c.access, req)
+func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest, read DeclarationRead) (
+	workspace.Golden, error,
+) {
+	admitted, err := AdmitGoldenBuild(ctx, c.cfg, c.access, req, read)
 	if err != nil {
 		return workspace.Golden{}, err
 	}
@@ -908,14 +982,30 @@ func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest
 // and touches no ledger: an image server.workspaces names, a shape within it, a default
 // network it covers (#1013), each refused before GitHub is asked; then the repository
 // named by GitHub's id through access, which every workspace restored from it is compared
-// with. It answers the request with that id, for alloc.RequestGoldenBuild to record. An
+// with; then the repository's own declaration of its golden (#518), read at ref and held to
+// every rule, unless read.Plain says the golden is its image alone, whose declaration is not
+// read and which records no network but the request's (a ref is refused with it). It answers
+// the request with that id for alloc.RequestGoldenBuild to record;
+// a declaration that reads is refused once it is checked (ErrApplicationUnbuilt), since no
+// node of this release builds an application's stack, so nothing of one is recorded. An
 // operator's command admits before it opens the ledger, so a refused build opens nothing
 // and a GitHub that is slow to answer holds no ledger.
+//
+// THE DECLARATION'S NETWORK IS THE GOLDEN'S DEFAULT unless the request names its own, which
+// replaces it whole; either is held to server.workspaces.network, and so is the build's own
+// egress. A repository without a declaration builds a golden of its image alone, as one
+// always did; a ref names where a declaration is read, so a ref with none there is refused.
 func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access WriteAccess,
-	req alloc.GoldenBuildRequest,
+	req alloc.GoldenBuildRequest, read DeclarationRead,
 ) (alloc.GoldenBuildRequest, error) {
 	if cfg == nil {
 		return alloc.GoldenBuildRequest{}, ErrNotConfigured
+	}
+
+	// A PLAIN BUILD READS NO DECLARATION, so nothing names where one is read.
+	if read.Plain && read.Ref != "" {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: a plain build reads no declaration, and a ref names "+
+			"where one is read", alloc.ErrWorkspaceRefused)
 	}
 
 	// WHAT THE LEDGER WOULD REFUSE ANYWAY, refused here before GitHub is asked about it: a
@@ -968,6 +1058,115 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 	}
 
 	req.RepositoryID = id
+
+	// A PLAIN BUILD IS ITS IMAGE ALONE, on the operator's explicit word: its declaration is
+	// not read, and it records no application and no default network but the request's.
+	if read.Plain {
+		req.Application, req.ApplicationCommit, req.ApplicationDigest = "", "", ""
+
+		return req, nil
+	}
+
+	admitted, err := admitDeclaration(ctx, cfg, access, req, read.Ref)
+	if err != nil {
+		return alloc.GoldenBuildRequest{}, err
+	}
+
+	// A DECLARATION IS READ AND HELD TO EVERY RULE, AND NOT YET RECORDED: no node of this
+	// release builds an application's stack (#518), and a golden recorded with one could be
+	// built of its image alone by a controller that does not know to refuse it, then publish
+	// as though it held the stack it records. Nothing is recorded, so nothing can be.
+	if admitted.Application != "" {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w: %s's %s at %s reads and is within the configuration; "+
+			"a plain build, which reads no declaration, builds the image alone", alloc.ErrWorkspaceRefused,
+			ErrApplicationUnbuilt, req.Scope, goldenspec.Path, admitted.ApplicationCommit)
+	}
+
+	return admitted, nil
+}
+
+// DeclarationRead is how a golden build reads its repository's declaration (#518). The zero
+// value reads it at the default branch.
+type DeclarationRead struct {
+	// Ref is the branch or the tag it is read at, the default branch when empty.
+	Ref string
+	// Plain builds the golden of its image alone, its declaration not read: an operator's
+	// explicit choice, which a ref is refused with.
+	Plain bool
+}
+
+// ErrApplicationUnbuilt is a golden build whose repository declares an application, which
+// no node of this release builds yet (#518): the declaration is read and checked, and the
+// build refused rather than made of the image alone.
+var ErrApplicationUnbuilt = errors.New("the repository declares an application, and no node of this release builds " +
+	"one yet")
+
+// admitDeclaration reads the repository's declaration at ref and holds it to the
+// configuration: what the build may reach, and the default network it gives.
+func admitDeclaration(ctx context.Context, cfg *config.WorkspacesConfig, access WriteAccess,
+	req alloc.GoldenBuildRequest, ref string,
+) (alloc.GoldenBuildRequest, error) {
+	// WHAT A GOLDEN IS BUILT FROM IS WHAT WAS READ, never what the caller brought: a request
+	// naming an application of its own leaves with the repository's, or with none.
+	req.Application, req.ApplicationCommit, req.ApplicationDigest = "", "", ""
+
+	file, err := access.ReadGoldenFile(ctx, req.Scope, ref)
+	if err != nil {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's %s could not be read: %w", alloc.ErrWorkspaceRefused,
+			req.Scope, goldenspec.Path, err)
+	}
+
+	// THE REPOSITORY READ IS THE ONE NAMED: a rename between the two reads could give the
+	// name to another.
+	if file.RepositoryID != req.RepositoryID {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's declaration was read from repository %d, and the "+
+			"golden is %d's; ask again", alloc.ErrWorkspaceRefused, req.Scope, file.RepositoryID, req.RepositoryID)
+	}
+
+	if !file.Found {
+		if ref != "" {
+			return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s holds no %s at %q, and a ref names where a "+
+				"declaration is read", alloc.ErrWorkspaceRefused, req.Scope, goldenspec.Path, ref)
+		}
+
+		return req, nil
+	}
+
+	spec, err := goldenspec.Parse(file.Raw)
+	if err != nil {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's %s at %s: %w", alloc.ErrWorkspaceRefused, req.Scope,
+			goldenspec.Path, file.Commit, err)
+	}
+
+	// WHAT THE BUILD MAY REACH, within what any workspace may.
+	if err := checkWithin(cfg, &workspace.Network{Allow: slices.Clone(spec.Build.Egress)}); err != nil {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's build.egress: %w", alloc.ErrWorkspaceRefused,
+			req.Scope, err)
+	}
+
+	// THE DECLARATION'S NETWORK IS HELD TO THE CEILING WHATEVER THE REQUEST NAMES: it is
+	// recorded within the application either way, and nothing recorded goes unchecked.
+	if spec.Network != nil {
+		declared := &workspace.Network{Allow: slices.Clone(spec.Network.Egress),
+			PreviewPorts: slices.Clone(spec.Network.PreviewPorts)}
+
+		if err := checkWithin(cfg, declared); err != nil {
+			return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's network, the golden's default: %w",
+				alloc.ErrWorkspaceRefused, req.Scope, err)
+		}
+
+		if req.Network == nil {
+			req.Network = declared
+		}
+	}
+
+	encoded, err := spec.Encode()
+	if err != nil {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
+	req.Application, req.ApplicationCommit = string(encoded), file.Commit
+	req.ApplicationDigest = goldenspec.FileDigest(file.Raw)
 
 	return req, nil
 }
