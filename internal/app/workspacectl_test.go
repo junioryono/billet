@@ -74,6 +74,10 @@ type scriptedWire struct {
 	// probes is what every EFS homes probe answers, nil for every target the probe names
 	// reached.
 	probes []nodeapi.HomeProbeTarget
+	// homeSettled and homeUnsettled are what every destroy and suspend naming a home answers
+	// of its settlement (#1316): settled on its guest's word, or unsettled for a reason.
+	homeSettled   bool
+	homeUnsettled string
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -220,6 +224,9 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 		res.Workspace.Found, res.Workspace.Running = w.found, w.running
 	case nodeapi.CommandWorkspaceSuspend:
 		res.Workspace.Stopped = true
+		if body.Home != nil {
+			res.Workspace.HomeSettled, res.Workspace.HomeUnsettled = w.homeSettled, w.homeUnsettled
+		}
 		res.Workspace.Generation = &nodeapi.GenerationEvidence{
 			Workspace: body.Workspace, Generation: body.Generation, Source: body.Compute,
 			Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
@@ -233,6 +240,9 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 		res.Workspace.Fingerprint = "sha256:fp"
 	case nodeapi.CommandWorkspaceDestroy:
 		res.Workspace.Stopped = !w.stopUnproved
+		if body.Home != nil {
+			res.Workspace.HomeSettled, res.Workspace.HomeUnsettled = w.homeSettled, w.homeUnsettled
+		}
 	case nodeapi.CommandWorkspaceDestroySaved:
 		switch {
 		case w.removalFails:
