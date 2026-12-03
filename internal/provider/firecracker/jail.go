@@ -603,15 +603,20 @@ func (p *Provider) findJail(name string) (jail, bool, error) {
 		return jail{}, false, err
 	}
 
+	// A LINK AT A JAIL'S PATH IS NOT A JAIL, and what it names is never read or written as this
+	// one's; the search goes on, since the jail may be under another executable's directory,
+	// and refuses only when none holds it.
+	var notJail error
+
 	for _, dir := range dirs {
 		j := jail{base: p.cfg.ChrootBase, execName: dir, id: name}
 
 		if info, err := os.Lstat(j.dir()); err == nil {
-			// A LINK AT A JAIL'S PATH IS NOT A JAIL, and what it names is never read or written
-			// as this one's.
 			if !info.IsDir() {
-				return jail{}, false, fmt.Errorf("firecracker: %s is not a directory, so it is not a microVM's jail",
-					j.dir())
+				notJail = errors.Join(notJail, fmt.Errorf("firecracker: %s is not a directory, so it is not a "+
+					"microVM's jail", j.dir()))
+
+				continue
 			}
 
 			return j, true, nil
@@ -624,19 +629,43 @@ func (p *Provider) findJail(name string) (jail, bool, error) {
 		}
 	}
 
+	if notJail != nil {
+		return jail{}, false, notJail
+	}
+
 	return jail{}, false, nil
 }
 
-// realDirs says whether each of paths is a directory, never a link to one.
-func realDirs(paths ...string) bool {
-	for _, path := range paths {
-		info, err := os.Lstat(path)
-		if err != nil || !info.IsDir() {
-			return false
-		}
+// removeSocketBeneath unlinks j's VMM socket through its chroot as a root of its own
+// (os.Root), which resolves every name beneath it and refuses one that leaves it. A chroot or
+// a socket that is not there, a name that leaves the chroot, and a directory under the
+// socket's name are each left to the chroot's removal; only an unlink that fails is an error.
+func removeSocketBeneath(j jail) error {
+	info, err := os.Lstat(j.root())
+	if err != nil || !info.IsDir() {
+		return nil
 	}
 
-	return true
+	root, err := os.OpenRoot(j.root())
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+
+	name, err := filepath.Rel(j.root(), j.socket())
+	if err != nil {
+		return err
+	}
+
+	if info, err := root.Lstat(name); err != nil || info.IsDir() {
+		return nil
+	}
+
+	if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	return nil
 }
 
 // remove takes a jail and everything in it away.
@@ -671,17 +700,14 @@ func (j jail) remove() error {
 	// not be told gone (vmmPID), which a removal that stopped between the two would leave for
 	// every later Destroy.
 	//
-	// ONLY THROUGH THE CHROOT'S OWN DIRECTORIES: the VMM had them, so a link it left at either
-	// would carry the unlink elsewhere. Its VMM is proved gone, so nothing changes them now;
-	// a link is left to the removal below, which unlinks it.
-	// AND ONLY WHAT A SOCKET CAN BE: a directory under its name, which no VMM makes, is left to
-	// the removal below, rather than refuse every Destroy for ever.
-	if realDirs(j.root(), filepath.Dir(j.socket())) {
-		if info, err := os.Lstat(j.socket()); err == nil && !info.IsDir() {
-			if err := os.Remove(j.socket()); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fail(j.socket(), err)
-			}
-		}
+	//
+	// ONLY BENEATH THE CHROOT, resolved there and never through a link that leaves it: the VMM
+	// had the chroot, so a link it left, or put there between a check and the unlink, would
+	// carry the unlink to another jail's socket. One that leaves it is left to the removal
+	// below, which unlinks it. AND ONLY WHAT A SOCKET CAN BE: a directory under its name, which
+	// no VMM makes, is left to the removal below too, rather than refuse every Destroy for ever.
+	if err := removeSocketBeneath(j); err != nil {
+		return fail(j.socket(), err)
 	}
 
 	if err := os.RemoveAll(j.root()); err != nil {

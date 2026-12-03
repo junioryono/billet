@@ -2969,11 +2969,20 @@ func (p *Provider) List(ctx context.Context) ([]*Instance, error) {
 		}
 
 		for _, entry := range entries {
+			name := entry.Name()
+
+			// SOMETHING UNDER A LEASE'S NAME THAT IS NO JAIL, a link among them, is not its jail's
+			// absence: its lease's lifecycle record is kept, never reconciled as gone, as Destroy
+			// refuses it (findJail). It is reported to nobody.
 			if !entry.IsDir() {
+				if _, ours := provider.LeaseOf(name); ours {
+					jails[name] = struct{}{}
+					p.log.Warn("a lease's jail path holds something that is not a directory; it is left for a "+
+						"person, and its lease's record kept", "path", filepath.Join(p.cfg.ChrootBase, dir, name))
+				}
+
 				continue
 			}
-
-			name := entry.Name()
 
 			if _, ours := provider.LeaseOf(name); !ours {
 				// A jail billet did not name. Nothing else writes into this

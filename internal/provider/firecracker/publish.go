@@ -449,10 +449,15 @@ func (p *Provider) rootStoreHolds(ctx context.Context, id string, res resources)
 func (p *Provider) markRootDiscarded(j jail, res *resources) {
 	// THE RECORD AS IT IS NOW, its flag the one change: a launch's unwind holds the copy it
 	// started with, and what its restore wrote since stays.
-	if current, err := claimedResources(j, *res); err == nil {
-		*res = current
+	current, err := claimedResources(j, *res)
+	if err != nil {
+		p.log.Warn("could not read a microVM's record to say its root disk is discarded; a Destroy after a "+
+			"removal that fails lets go of it again", "runner", j.id, "error", err)
+
+		return
 	}
 
+	*res = current
 	res.RootDiscarded = true
 
 	if err := p.writeResources(j, *res); err != nil {

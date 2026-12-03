@@ -1188,4 +1188,11 @@ func TestARootDisksStoreIsAskedOfTheClusterEachTime(t *testing.T) {
 	if err := c.RootStoreHolds(t.Context(), "billet-0123456789abcdef", b); err != nil {
 		t.Fatalf("a teardown in the store the cluster is did not hold: %v", err)
 	}
+
+	// AND AGAIN WITH NO LAUNCH BETWEEN: a teardown asks the cluster itself.
+	f.answer["fsid"] = answering("56ce464e-972e-11f1-8000-7cc255e29d6d\n", nil)
+
+	if err := c.RootStoreHolds(t.Context(), "billet-0123456789abcdef", b); err == nil {
+		t.Fatal("a teardown held on the answer a launch was given, not the cluster's now")
+	}
 }

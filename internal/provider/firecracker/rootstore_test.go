@@ -1,9 +1,11 @@
 package firecracker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -200,6 +202,20 @@ func TestADiscardedRootDiskIsNotLetGoOfAgain(t *testing.T) {
 	h.disk.rootStore = "ceph:aaaa/billet-cache"
 	h.launch(t)
 
+	// A CHECKOUT AND A CAPTURE'S GENERATION, which the first pass lets go of and the retry does
+	// not ask about again.
+	j := h.p.jailFor(theInstance)
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res.Checkout, res.Captures = "workspace-1", []string{"g20261203000000"}
+	if err := h.p.writeResources(j, res); err != nil {
+		t.Fatal(err)
+	}
+
 	var refused bool
 
 	h.p.removeJailFn = func(j jail) error {
@@ -214,6 +230,17 @@ func TestADiscardedRootDiskIsNotLetGoOfAgain(t *testing.T) {
 
 	if _, err := h.p.Destroy(t.Context(), theInstance); err == nil {
 		t.Fatal("a Destroy whose jail would not go succeeded")
+	}
+
+	h.disk.mu.Lock()
+	generations := len(h.disk.removedGenerations)
+	h.disk.mu.Unlock()
+
+	volumes := len(h.disk.calledVolumes())
+
+	if generations != 1 || volumes == 0 {
+		t.Fatalf("the first pass removed %d generations and made %d checkout calls, want each let go of", generations,
+			volumes)
 	}
 
 	h.disk.mu.Lock()
@@ -235,6 +262,14 @@ func TestADiscardedRootDiskIsNotLetGoOfAgain(t *testing.T) {
 
 	asked := len(h.disk.rootStoreAsked)
 	h.disk.mu.Unlock()
+
+	h.disk.mu.Lock()
+	generations = len(h.disk.removedGenerations) - generations
+	h.disk.mu.Unlock()
+
+	if again := len(h.disk.calledVolumes()) - volumes; again != 0 || generations != 0 {
+		t.Fatalf("the retry made %d checkout calls and removed %d generations again, want none", again, generations)
+	}
 
 	if discards != 1 || asked != 1 {
 		t.Fatalf("the disk was discarded %d times and the store asked %d times over both, want once each: the "+
@@ -375,5 +410,129 @@ func TestACaptureSettlesItsGenerationsOnlyWhereItsCloneWasMade(t *testing.T) {
 
 	if len(removed) != 0 {
 		t.Fatalf("a capture's settling removed %v in a store other than the one its clone was made in", removed)
+	}
+}
+
+// A FORK WHOSE VIEW IS LET GO OF ALREADY ANSWERS SO AGAIN (#1285): a release whose answer was lost
+// is asked again, with nothing left of the store to ask about.
+func TestAForkWhoseViewIsGoneAnswersSoAgain(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.disk.rootStore = "ceph:aaaa/billet-cache"
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res.ForkFrom = "view-1"
+	if err := h.p.writeResources(j, res); err != nil {
+		t.Fatal(err)
+	}
+
+	h.disk.mu.Lock()
+	h.disk.rootStoreNow = "ceph:bbbb/billet-cache"
+	h.disk.mu.Unlock()
+
+	if err := h.p.releaseForkViewOf(t.Context(), theInstance, "view-1"); err != nil {
+		t.Fatalf("a fork whose view is let go of already = %v, want done", err)
+	}
+}
+
+// A LINK AT A LEASE'S JAIL PATH IS NOT ITS JAIL'S ABSENCE (#1284): List keeps the lease's
+// lifecycle record rather than reconcile it as gone, discarding nothing by name.
+func TestAListKeepsALeaseWhoseJailPathIsALink(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+	aside := filepath.Join(t.TempDir(), "aside")
+
+	if err := os.Rename(j.dir(), aside); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(aside, j.dir()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.p.List(t.Context()); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+
+	h.disk.mu.Lock()
+	discarded := slices.Contains(h.disk.discarded, theInstance)
+	h.disk.mu.Unlock()
+
+	if discarded {
+		t.Fatal("List discarded the root disk of a lease whose jail path is a link")
+	}
+
+	if _, err := os.Stat(h.p.lifecycleFile(theInstance)); err != nil {
+		t.Fatalf("List let go of the lifecycle record of a lease whose jail path is a link: %v", err)
+	}
+}
+
+// A LINK UNDER ONE EXECUTABLE'S DIRECTORY DOES NOT HIDE THE JAIL UNDER ANOTHER (#1284).
+func TestALinkUnderOneExecutablesDirectoryDoesNotHideTheJail(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	earlier := filepath.Join(h.p.cfg.ChrootBase, "0-firecracker-old")
+	if err := os.MkdirAll(earlier, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(filepath.Join(t.TempDir(), "nowhere"), filepath.Join(earlier, theInstance)); err != nil {
+		t.Fatal(err)
+	}
+
+	j, found, err := h.p.findJail(theInstance)
+	if err != nil || !found || j.execName != h.p.execName {
+		t.Fatalf("findJail = %+v, %t, %v, want the real jail under %s", j, found, err, h.p.execName)
+	}
+}
+
+// A MARK THAT CANNOT READ THE RECORD WRITES NOTHING (#1285): the caller's copy may be one a
+// restore wrote past, and the mark is best-effort.
+func TestAMarkThatCannotReadTheRecordWritesNothing(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+
+	before, err := os.ReadFile(j.resourceFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// NOT THE RECORD ITS CLAIM WROTE, so it cannot be read as this one's.
+	stale := res
+	stale.UID++
+
+	h.p.markRootDiscarded(j, &stale)
+
+	after, err := os.ReadFile(j.resourceFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(after, before) {
+		t.Fatalf("a mark that could not read the record wrote over it:\nbefore %s\nafter  %s", before, after)
 	}
 }

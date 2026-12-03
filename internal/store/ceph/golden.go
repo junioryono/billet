@@ -1198,9 +1198,9 @@ func (c *Client) StoreID(ctx context.Context) (string, error) {
 	return "ceph:" + fsid + "/" + c.cfg.CachePool, nil
 }
 
-// RootStoreID names the store a root disk's clone is made in, StoreID's answer, read once
-// it is had (#1285): a jail records it beside its clone, so a node configured since with
-// another cluster or pool never discards a clone there in its stead.
+// RootStoreID names the store a root disk's clone is made in, StoreID's answer, asked of the
+// cluster at every launch (#1285): a jail records it beside its clone, so a node configured
+// since with another cluster or pool never discards a clone there in its stead.
 func (c *Client) RootStoreID(ctx context.Context) (string, error) {
 	return c.StoreID(ctx)
 }
