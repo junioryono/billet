@@ -1041,6 +1041,7 @@ func TestARecordOfAnotherBootBesideALiveCgroupKillsNothing(t *testing.T) {
 		"a pending record of another boot":        {pendingCgroupFile: anotherBoot},
 		"a published record of another boot":      {hadCgroupFile: anotherBoot},
 		"a pending record beside a published one": {hadCgroupFile: thisBoot, pendingCgroupFile: anotherBoot},
+		"both records, of this boot":              {hadCgroupFile: thisBoot, pendingCgroupFile: thisBoot},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1064,7 +1065,7 @@ func TestARecordOfAnotherBootBesideALiveCgroupKillsNothing(t *testing.T) {
 			c := &fakeCgroup{populated: true}
 			h.putCgroup(theInstance, c)
 
-			if _, err := h.p.Destroy(t.Context(), theInstance); !errors.Is(err, errBootContradiction) {
+			if _, err := h.p.Destroy(t.Context(), theInstance); !errors.Is(err, errCgroupUnproved) {
 				t.Fatalf("Destroy = %v, want held for the contradiction", err)
 			}
 
@@ -1341,14 +1342,17 @@ func TestARecordOfAnotherBootBesideAnEmptiedCgroupHolds(t *testing.T) {
 func TestAClaimCutShortBeforeItsRecordHoldsNothing(t *testing.T) {
 	t.Parallel()
 
-	var visibleUnsynced bool
+	var visibleUnsynced, stagedSynced, placedSynced bool
 
 	h := newHarness(t, withDurability(
 		func(f *os.File) error {
 			// THE STAGED RECORD IS SYNCED WHILE ITS NAME IS STILL ITS OWN.
 			switch filepath.Base(f.Name()) {
 			case pendingCgroupFile + ".new":
-				_, err := os.Lstat(filepath.Join(filepath.Dir(f.Name()), pendingCgroupFile))
+				// SYNCED WHOLE: the boot is written before the sync, not after.
+				raw, err := os.ReadFile(f.Name())
+				stagedSynced = stagedSynced || (err == nil && string(raw) == thisBoot+"\n")
+				_, err = os.Lstat(filepath.Join(filepath.Dir(f.Name()), pendingCgroupFile))
 				visibleUnsynced = visibleUnsynced || !errors.Is(err, os.ErrNotExist)
 			case pendingCgroupFile:
 				visibleUnsynced = true
@@ -1356,12 +1360,20 @@ func TestAClaimCutShortBeforeItsRecordHoldsNothing(t *testing.T) {
 
 			return f.Sync()
 		},
-		syncTestDirectory,
+		func(dir string) error {
+			// THE DIRECTORY IS SYNCED ONCE THE RECORD IS IN PLACE.
+			if _, err := os.Lstat(filepath.Join(dir, pendingCgroupFile)); err == nil {
+				placedSynced = true
+			}
+
+			return syncTestDirectory(dir)
+		},
 	))
 	h.launch(t)
 
-	if visibleUnsynced {
-		t.Fatal("the claim's record was in place before it was synced")
+	if visibleUnsynced || !stagedSynced || !placedSynced {
+		t.Fatalf("the claim's record: in place before it was synced %t, synced while staged %t, its directory "+
+			"synced once in place %t", visibleUnsynced, stagedSynced, placedSynced)
 	}
 
 	j := h.p.jailFor(theInstance)
@@ -1396,11 +1408,13 @@ func TestAClaimCutShortBeforeItsRecordHoldsNothing(t *testing.T) {
 func TestACgroupNotProvedThisJailsIsNeitherKilledNorReleased(t *testing.T) {
 	t.Parallel()
 
-	for name, tc := range map[string]struct {
+	type unprovedCase struct {
 		setup     func(t *testing.T, h *harness, j jail)
 		populated bool
-	}{
-		"a record that is not a regular file": {populated: true, setup: func(t *testing.T, _ *harness, j jail) {
+	}
+
+	reasons := map[string]unprovedCase{
+		"a record that is not a regular file": {setup: func(t *testing.T, _ *harness, j jail) {
 			t.Helper()
 
 			if err := os.Remove(filepath.Join(j.dir(), pendingCgroupFile)); err != nil {
@@ -1411,7 +1425,7 @@ func TestACgroupNotProvedThisJailsIsNeitherKilledNorReleased(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		"a claim cut short": {populated: true, setup: func(t *testing.T, _ *harness, j jail) {
+		"a claim cut short": {setup: func(t *testing.T, _ *harness, j jail) {
 			t.Helper()
 
 			pending := filepath.Join(j.dir(), pendingCgroupFile)
@@ -1419,12 +1433,21 @@ func TestACgroupNotProvedThisJailsIsNeitherKilledNorReleased(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		"this boot's id unread beside an emptied cgroup": {setup: func(t *testing.T, h *harness, _ jail) {
+		"this boot's id unread": {setup: func(t *testing.T, h *harness, _ jail) {
 			t.Helper()
 
 			h.p.bootIDPath = filepath.Join(t.TempDir(), "missing")
 		}},
-	} {
+	}
+
+	cases := map[string]unprovedCase{}
+
+	for reason, tc := range reasons {
+		cases[reason+" beside a populated cgroup"] = unprovedCase{setup: tc.setup, populated: true}
+		cases[reason+" beside an emptied cgroup"] = unprovedCase{setup: tc.setup}
+	}
+
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -1437,8 +1460,33 @@ func TestACgroupNotProvedThisJailsIsNeitherKilledNorReleased(t *testing.T) {
 			c := &fakeCgroup{populated: tc.populated}
 			h.putCgroup(theInstance, c)
 
-			if _, err := h.p.Destroy(t.Context(), theInstance); !errors.Is(err, errCgroupUnproved) {
-				t.Fatalf("Destroy = %v, want held for a cgroup not proved this jail's", err)
+			names := func() []string {
+				t.Helper()
+
+				entries, err := os.ReadDir(j.dir())
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				listed := make([]string, 0, len(entries))
+				for _, e := range entries {
+					listed = append(listed, e.Name())
+				}
+
+				return listed
+			}
+
+			before := names()
+
+			// AND AGAIN: a refusal changes none of the evidence, so a retry refuses too.
+			for attempt := range 2 {
+				if _, err := h.p.Destroy(t.Context(), theInstance); !errors.Is(err, errCgroupUnproved) {
+					t.Fatalf("Destroy %d = %v, want held for a cgroup not proved this jail's", attempt, err)
+				}
+
+				if after := names(); !slices.Equal(after, before) {
+					t.Fatalf("Destroy %d changed the jail's records from %q to %q", attempt, before, after)
+				}
 			}
 
 			h.mu.Lock()
@@ -1477,5 +1525,85 @@ func TestBothCgroupRecordsBesideNoCgroupHold(t *testing.T) {
 
 	if _, err := h.p.Destroy(t.Context(), theInstance); !errors.Is(err, errBootContradiction) {
 		t.Fatalf("Destroy beside both records = %v, want held", err)
+	}
+}
+
+// A PROVED RECORD THAT CANNOT BE PUBLISHED STILL KILLS, AND HOLDS THE RELEASE (#1392): the rename of
+// the claim's record failing is a publication's failure, not a cgroup unproved.
+func TestARenameThatFailsStillKillsAndHolds(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root renames in a directory whatever its mode")
+	}
+
+	h := newHarness(t)
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+	if err := os.Chmod(j.dir(), 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(j.dir(), 0o755); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("give the jail its mode back: %v", err)
+		}
+	})
+
+	c := &fakeCgroup{populated: true}
+	h.putCgroup(theInstance, c)
+
+	_, err := h.p.Destroy(t.Context(), theInstance)
+	if err == nil || errors.Is(err, errCgroupUnproved) {
+		t.Fatalf("Destroy with a rename that failed = %v, want held for the publication", err)
+	}
+
+	h.mu.Lock()
+	kills := c.kills
+	h.mu.Unlock()
+
+	h.disk.mu.Lock()
+	discarded := len(h.disk.discarded)
+	h.disk.mu.Unlock()
+
+	if kills != 1 || discarded != 0 {
+		t.Fatalf("the cgroup was killed %d times and the disk discarded %d times, want killed once and no discard",
+			kills, discarded)
+	}
+}
+
+// A JAIL IS NOT CLAIMED BESIDE A CGROUP ALREADY AT ITS PATH (#1392): its stop would read that
+// cgroup, another jail's of the same id, as its own VMM's.
+func TestALaunchIsRefusedBesideACgroupAlreadyAtItsPath(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]*fakeCgroup{
+		"populated":      {populated: true},
+		"emptied":        {},
+		"cannot be read": {readErr: errors.New("read cgroup.events: input/output error")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.putCgroup(theInstance, c)
+
+			if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || !strings.Contains(err.Error(), "at its path") {
+				t.Fatalf("a launch beside a cgroup already at its path = %v, want refused", err)
+			}
+
+			if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("a refused launch claimed its jail: %v", err)
+			}
+
+			h.mu.Lock()
+			kills := c.kills
+			h.mu.Unlock()
+
+			if kills != 0 {
+				t.Fatalf("a refused launch killed the cgroup %d times", kills)
+			}
+		})
 	}
 }

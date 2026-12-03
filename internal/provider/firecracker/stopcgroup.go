@@ -250,10 +250,18 @@ const pendingCgroupFile = "billet-cgroup-boot"
 
 // readJailBoot reads a boot id billet recorded in j's directory: a regular file, never a link,
 // a FIFO or a device, of a boot id and nothing else.
+//
+// ABSENCE IS ONLY THE OPEN'S: a failure to read a record that was opened is could-not-tell,
+// never a record that is not there, whatever errno it carries.
 func readJailBoot(path string) (string, error) {
-	raw, err := regularfile.ReadFile(path, 64, regularfile.Options{NoFollow: true})
+	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if err != nil {
 		return "", err
+	}
+
+	raw, err := regularfile.ReadAllLimited(f, path, 64)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return "", fmt.Errorf("%w %s: %s", errRecordUnread, path, err.Error())
 	}
 
 	id, err := parseBootID(raw)
@@ -313,8 +321,10 @@ func (p *Provider) writeCgroupPending(j jail) error {
 // VMM in that boot, and it went with it, as one recorded there did. One claimed in this boot
 // with no cgroup found is no cgroup found.
 func (p *Provider) cgroupMark(j jail) (bool, bool, error) {
-	recorded, finalErr := readJailBoot(filepath.Join(j.dir(), hadCgroupFile))
+	// THE PENDING RECORD FIRST: a publication between the two reads then shows both, which is
+	// could-not-tell, never neither.
 	claimed, pendingErr := readJailBoot(filepath.Join(j.dir(), pendingCgroupFile))
+	recorded, finalErr := readJailBoot(filepath.Join(j.dir(), hadCgroupFile))
 
 	for _, err := range []error{finalErr, pendingErr} {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -353,6 +363,13 @@ func (p *Provider) cgroupMark(j jail) (bool, bool, error) {
 // no VMM. Nothing in it is this teardown's to kill, and its release holds.
 var errCgroupUnproved = errors.New("the cgroup is not proved this jail's microVM's")
 
+// errRecordUnread is a record that was opened and could not be read.
+var errRecordUnread = errors.New("could not read the opened record")
+
+// errClaimCutShort is a staged claim record and no other: the claim stopped before its record
+// was in place, so no VMM was started from it, and a cgroup at its path is not its VMM's.
+var errClaimCutShort = errors.New("its claim was cut short before any microVM was started from it")
+
 // errBootUnknown is this boot's id unread: whether a record beside a cgroup is a contradiction
 // could not be told.
 var errBootUnknown = errors.New("this boot's id could not be read")
@@ -376,9 +393,9 @@ func (p *Provider) checkCgroupRecords(j jail) (string, bool, bool, error) {
 		return unproved(err)
 	}
 
-	recorded, finalErr := readJailBoot(filepath.Join(j.dir(), hadCgroupFile))
-	claimed, pendingErr := readJailBoot(filepath.Join(j.dir(), pendingCgroupFile))
 	_, stagedErr := os.Lstat(filepath.Join(j.dir(), pendingCgroupFile+".new"))
+	claimed, pendingErr := readJailBoot(filepath.Join(j.dir(), pendingCgroupFile))
+	recorded, finalErr := readJailBoot(filepath.Join(j.dir(), hadCgroupFile))
 
 	for _, err := range []error{finalErr, pendingErr, stagedErr} {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -394,7 +411,7 @@ func (p *Provider) checkCgroupRecords(j jail) (string, bool, bool, error) {
 	case staged && !final && !pending:
 		// A CLAIM CUT SHORT before its record was in place started no VMM, so the cgroup is
 		// not one this jail's launch made.
-		return unproved(fmt.Errorf("its claim was cut short: %w", errBootContradiction))
+		return unproved(errClaimCutShort)
 	}
 
 	return boot, final, pending, nil

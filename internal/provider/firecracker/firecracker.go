@@ -920,6 +920,17 @@ func (p *Provider) start(
 	// to touch a previous microVM's state, so tearing it down would destroy exactly
 	// what the error says was left alone. claim cleans up only a directory whose
 	// successful Mkdir proved this call created it.
+	//
+	// NOR IS ONE CLAIMED BESIDE A CGROUP ALREADY AT ITS PATH (#1392): its stop would read
+	// that cgroup as its own VMM's, and it is another jail's of the same id (another chroot
+	// base, or a probe a verifier left). A relaunch of the id had its own removed by the
+	// lifecycle's reservation. A cgroup that cannot be read is could-not-tell.
+	if state, err := p.cgroupStateFn(j); err != nil || state != cgroupAbsent {
+		return nil, errors.Join(fmt.Errorf("firecracker: %s is not started: a cgroup is at its path already, or "+
+			"could not be read, so its stop could not tell its microVM from another (%w)", spec.Name, err),
+			p.releaseLifecycle(spec.Name))
+	}
+
 	if err := p.claim(j); err != nil {
 		if _, statErr := os.Stat(j.dir()); errors.Is(statErr, os.ErrNotExist) {
 			return nil, errors.Join(err, p.releaseLifecycle(spec.Name))
