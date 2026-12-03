@@ -71,7 +71,8 @@ func TestALiveViewIsMintedWithItsScope(t *testing.T) {
 	code, body := send(t, browsersAPI(t, b), g, http.MethodPost, "/api/v1/browser/sessions/{id}/live-view",
 		"/api/v1/browser/sessions/"+wsID(20)+"/live-view", `{"mode": "input", "ttl_s": 120}`)
 	if code != http.StatusCreated {
-		t.Fatalf("a mint answered %d %s", code, body)
+		// THE STATUS AND THE ERROR'S CODE ALONE: a body could hold a token.
+		t.Fatalf("a mint answered %d (%s)", code, codeOf(t, body))
 	}
 
 	var got api.MintedLiveViewResponse
@@ -87,7 +88,19 @@ func TestALiveViewIsMintedWithItsScope(t *testing.T) {
 	if !strings.HasPrefix(got.Token, webauth.LiveViewTokenPrefix) || got.Mode != "input" ||
 		got.URL != "wss://edge.example/api/v1/browser/sessions/"+wsID(20)+"/view" || strings.Contains(got.URL, got.Token) ||
 		got.Subprotocol != api.LiveViewSubprotocol {
-		t.Errorf("the mint answered %+v", got)
+		// NEVER THE TOKEN, which the answer holds.
+		t.Errorf("the mint answered mode %q, url %q (token in it: %t), subprotocol %q, token prefixed: %t",
+			got.Mode, strings.ReplaceAll(got.URL, got.Token, "[token]"), strings.Contains(got.URL, got.Token),
+			got.Subprotocol, strings.HasPrefix(got.Token, webauth.LiveViewTokenPrefix))
+	}
+
+	// THE VIEWER'S PAGE ON THE EDGE'S OWN ORIGIN (#1026), and never the token in it.
+	// A URL CARRYING THE TOKEN IS NEVER PRINTED.
+	if want := "https://edge.example/browser/sessions/" + wsID(20) + "/live"; strings.Contains(got.ViewerURL,
+		got.Token) {
+		t.Error("viewer_url carries the live view's token")
+	} else if got.ViewerURL != want {
+		t.Errorf("viewer_url is %q, want %q", got.ViewerURL, want)
 	}
 
 	if m := b.mints(); len(m) != 1 || m[0].ApplicationID != wsID(7) || m[0].KeyID != wsID(8) ||
@@ -164,7 +177,7 @@ func TestALiveViewIsRevokedByItsApplication(t *testing.T) {
 	}
 
 	if _, has := got["token"]; has {
-		t.Errorf("a revoke answered a token: %s", body)
+		t.Error("a revoke answered a token")
 	}
 
 	revokedAt, _ := got["revoked_at"].(string) //nolint:errcheck // a missing or other value is the empty string, which fails below

@@ -92,7 +92,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The device grant is the command line's alone, behind a confirmation naming what asked.**
 - **MCP takes only a token minted for it, and the SDK decides nothing.**
 - **In-flight token grants are held apart from sessions.**
-- **A browser session's CDP is its application's and answers with the edge's own 101; a live view's token is its one credential, and the view ends with it, its key or its session (#1022).**
+- **A session's CDP is its application's, behind the edge's own 101; a live view's token is its one credential, never in a URL; its page is framed by its application's origins (#1022, #1026).**
 - **An application's key is a hash, the API's alone, permits only its scopes and no person's route, and its revocation ends what it is running (#1025, ADR-044).**
 
 ### Root-owned evidence: [references/host-evidence.md](references/host-evidence.md)

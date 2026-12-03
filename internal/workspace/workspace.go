@@ -622,13 +622,20 @@ type Golden struct {
 	// of its own (#1013), as the ledger records it (ParseNetwork reads it): written once,
 	// when the build is asked for, and never changed. Empty declares none, and such a
 	// golden's workspaces take server.workspaces.network.
-	Network     string
-	RequestedBy string
-	CreatedAt   string
-	PublishedAt string
-	RetiredAt   string
-	RemovedAt   string
-	Detail      string
+	Network string
+	// Application is the application the golden was built from (#518): the canonical
+	// encoding of its repository's .billet/golden.yaml (goldenspec), read at
+	// ApplicationCommit, whose file's digest as read is ApplicationDigest. Written once,
+	// when the build is asked for; empty for a golden that declares none.
+	Application       string
+	ApplicationCommit string
+	ApplicationDigest string
+	RequestedBy       string
+	CreatedAt         string
+	PublishedAt       string
+	RetiredAt         string
+	RemovedAt         string
+	Detail            string
 }
 
 // GenerationEvidence is what a suspend captured, which the resume carries back and

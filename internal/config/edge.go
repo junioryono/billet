@@ -518,6 +518,21 @@ func (e *EdgeConfig) publicURLErrors() []error {
 	return errs
 }
 
+// numericEnd says host's last label is a number (decimal, or hex with 0x), which a browser
+// reads as an IPv4 address and writes in its own four-part form.
+func numericEnd(host string) bool {
+	last := host[strings.LastIndex(host, ".")+1:]
+	if last == "" {
+		return false
+	}
+
+	if l := strings.ToLower(last); strings.HasPrefix(l, "0x") {
+		return strings.Trim(l[2:], "0123456789abcdef") == ""
+	}
+
+	return strings.Trim(last, "0123456789") == ""
+}
+
 // originHostErrors refuses a host or port a browser would write differently in
 // its Origin header, or that nobody can reach.
 func originHostErrors(field, shown string, u *url.URL, ip net.IP) []error {
@@ -525,6 +540,17 @@ func originHostErrors(field, shown string, u *url.URL, ip net.IP) []error {
 
 	host := u.Hostname()
 	switch {
+	case strings.IndexFunc(host, func(r rune) bool { return r > 0x7e }) >= 0:
+		errs = append(errs, fmt.Errorf("%s %s names a host outside ASCII, which a browser writes in another form "+
+			"(punycode); write that form", field, shown))
+	case ip == nil && strings.IndexFunc(host, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '.' && r != '-'
+	}) >= 0:
+		errs = append(errs, fmt.Errorf("%s %s names a host with a character other than a letter, a digit, a dot "+
+			"or a hyphen", field, shown))
+	case ip == nil && numericEnd(host):
+		errs = append(errs, fmt.Errorf("%s %s names a host ending in a number that is not an address written "+
+			"as a browser writes one (four parts, as 127.0.0.1)", field, shown))
 	case strings.Contains(host, "%"):
 		errs = append(errs, fmt.Errorf("%s %s names an address with a zone, which no browser origin carries", field,
 			shown))
@@ -539,6 +565,12 @@ func originHostErrors(field, shown string, u *url.URL, ip net.IP) []error {
 
 	port := u.Port()
 	if port == "" {
+		// AN EMPTY PORT (a host ending in a colon) a browser leaves out of its origin.
+		if strings.HasSuffix(u.Host, ":") {
+			errs = append(errs, fmt.Errorf("%s %s ends its host in a colon with no port; leave the colon out",
+				field, shown))
+		}
+
 		return errs
 	}
 

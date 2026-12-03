@@ -24,6 +24,87 @@ import (
 	"github.com/junioryono/billet/internal/github"
 )
 
+// THE API'S WRITE OF AN APPLICATION'S EMBED ORIGINS SAYS WHAT IT ANSWERS BY (#1026): its
+// own standing key's change is kept and read back; a key revoked, or an application
+// removed, is no application (a 401, never a 503).
+func TestTheApplicationsStoreSetsEmbedOriginsByAStandingKey(t *testing.T) {
+	t.Parallel()
+
+	a := bareAllocator(t)
+	store := edgeApplications{a: a, now: time.Now}
+	ctx := t.Context()
+
+	app, err := a.CreateApplication(ctx, alloc.NewApplication{Name: "embedder",
+		Owner:    alloc.ApplicationOwner{ID: 1, Login: "acme", Type: "Organization"},
+		Quotas:   application.Quotas{Contexts: 1, ConcurrentSessions: 1, SessionsPerMinute: 1},
+		Ceilings: application.Quotas{Contexts: 1, ConcurrentSessions: 1, SessionsPerMinute: 1},
+		By:       "operator test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newKey := func(secret string) alloc.ApplicationKey {
+		sum := sha256.Sum256([]byte(secret))
+		k, err := a.CreateApplicationKey(ctx, alloc.NewApplicationKey{ApplicationID: app.ID,
+			Hash: hex.EncodeToString(sum[:]), Prefix: "bak_" + secret[4:12], Scopes: []string{"browser:embed"},
+			By: "operator test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return k
+	}
+
+	k := newKey("bak_embedkey1")
+
+	if got, err := store.SetEmbedOrigins(ctx, app.ID, k.ID, []string{"https://A.example"}, "application"); err != nil ||
+		len(got) != 1 || got[0] != "https://a.example" {
+		t.Fatalf("the key's own change = %q, %v", got, err)
+	}
+
+	if v, err := store.Application(ctx, app.ID, k.ID); err != nil || len(v.EmbedOrigins) != 1 ||
+		v.EmbedOrigins[0] != "https://a.example" || v.EmbedOriginsUnreadable {
+		t.Errorf("the application read back = %+v, %v", v, err)
+	}
+
+	if _, err := a.RevokeApplicationKey(ctx, k.ID, alloc.ApplicationKeyRevoked, "operator test"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.SetEmbedOrigins(ctx, app.ID, k.ID, []string{"https://b.example"}, "application"); !errors.Is(err,
+		api.ErrNoApplication) {
+		t.Errorf("a revoked key's change = %v; want api.ErrNoApplication", err)
+	}
+
+	// THE APPLICATION'S KEYS PAST THEIR BOUND (the first key's change counts among them):
+	// the refusal reaches the API whole, for its 429.
+	other := newKey("bak_embedkey2")
+
+	for i := range application.EmbedOriginChangesPerMinute - 1 {
+		if _, err := store.SetEmbedOrigins(ctx, app.ID, other.ID, []string{fmt.Sprintf("https://n%d.example", i)},
+			"application"); err != nil {
+			t.Fatalf("change %d: %v", i+1, err)
+		}
+	}
+
+	var exceeded *application.Exceeded
+	if _, err := store.SetEmbedOrigins(ctx, app.ID, other.ID, []string{"https://past.example"},
+		"application"); !errors.As(err, &exceeded) || exceeded.Which != application.QuotaEmbedOriginChanges {
+		t.Errorf("a change past the bound = %v; want the quota's refusal, whole", err)
+	}
+
+	// A REMOVED APPLICATION'S KEYS WENT WITH IT, so its change is no application's (the
+	// adapter's ErrApplicationRemoved mapping is for a removal the key outlived).
+	if _, err := a.RemoveApplication(ctx, app.ID, "operator test"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.SetEmbedOrigins(ctx, app.ID, other.ID, []string{"https://c.example"}, "application"); !errors.Is(err,
+		api.ErrNoApplication) {
+		t.Errorf("a removed application's change = %v; want api.ErrNoApplication", err)
+	}
+}
+
 // THE EDGE'S AND THE API'S READS OF AN APPLICATION SAY WHAT THEY ANSWER BY: a key
 // the ledger does not hold is edge.ErrNoApplicationKey (a 401, never a 503), and
 // the API reads an application only through a standing key of that very
