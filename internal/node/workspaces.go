@@ -801,11 +801,18 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		return err
 	}
 
-	if _, err := host.ResumeWorkspace(ctx, spec,
-		providerGenerationEvidence(*cmd.GenerationEvidence)); err != nil {
+	resumed, err := host.ResumeWorkspace(ctx, spec, providerGenerationEvidence(*cmd.GenerationEvidence))
+	if err != nil {
 		out.NothingStarted = r.nothingStarted(ctx, name)
 
 		return fmt.Errorf("resume workspace %s: %w", cmd.Workspace, err)
+	}
+
+	// WHAT BECAME OF ITS TOKEN AND ITS SET, as a launch answers it (#1380): a guest that
+	// holds no token is said, never taken as one that took it.
+	if resumed != nil {
+		secretsResult(resumed.Secrets, out)
+		out.TokenUnsupported = resumed.TokenUnsupported
 	}
 
 	return nil

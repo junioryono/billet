@@ -846,3 +846,73 @@ func TestRealFirecrackerLaunchesBesideATapNameAnotherDeviceHolds(t *testing.T) {
 		t.Errorf("another's tap %s went with a destroy that was not its own (%v)", taken, err)
 	}
 }
+
+// A REAL VMM WHOSE PID FILE AND SOCKET ARE GONE IS STILL STOPPED THROUGH ITS CGROUP (#1392):
+// an escaped VMM can remove both from the chroot it owns, and the teardown that read them read
+// it as gone. Against the real jailer and kernel, Destroy kills it as a group, and its cgroup,
+// read where billet's record says, holds nothing after.
+func TestRealFirecrackerStopsAVMMThroughItsCgroup(t *testing.T) {
+	env := requireRealHost(t)
+
+	p, err := New(selftestDeployment, env.cfg, env.disk, WithBootWait(20*time.Second))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	name := provider.InstanceName(env.lease)
+
+	t.Cleanup(func() {
+		ctx, cancel := teardownContext(t)
+		defer cancel()
+
+		if _, err := p.Destroy(ctx, name); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
+
+	if _, err := p.Launch(t.Context(), provider.Spec{
+		Name:      name,
+		Image:     env.image,
+		VCPU:      1,
+		Memory:    512 * config.MiB,
+		Command:   []string{"./run.sh"},
+		Trust:     provider.TrustTrusted,
+		JITConfig: "not-a-real-registration",
+	}); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+
+	j := p.jailFor(name)
+
+	if state, err := p.cgroupStateOf(j); err != nil || state != cgroupPopulated {
+		t.Fatalf("the running VMM's cgroup = %v, %v, want populated", state, err)
+	}
+
+	// WHAT AN ESCAPED VMM CAN DO: take its pid file and its socket away.
+	for _, path := range []string{j.pidFile(), j.socket()} {
+		if err := os.Remove(path); err != nil {
+			t.Fatalf("remove %s: %v", path, err)
+		}
+	}
+
+	if state, err := p.cgroupStateOf(j); err != nil || state != cgroupPopulated {
+		t.Fatalf("the cgroup after the pid file and socket went = %v, %v, want still populated", state, err)
+	}
+
+	dir, _, err := p.vmmCgroup(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := teardownContext(t)
+	defer cancel()
+
+	if _, err := p.Destroy(ctx, name); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+
+	// THE CGROUP IS GONE, which its rmdir proves empty: nothing of the VMM is left.
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the VMM's cgroup %s is still there: %v", dir, err)
+	}
+}
