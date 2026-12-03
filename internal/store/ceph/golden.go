@@ -320,7 +320,9 @@ func (c *Client) generationProvedAbsent(ctx context.Context, name, generation st
 				removal)
 		}
 
-		return nil
+		// AND NO PURGE'S CLAIM OF THE CLONE STILL HOLDS IT (#1282): an image a relaunch made
+		// again under the name says nothing of the one a claim took.
+		return c.noClaimHolds(ctx, name, generation, removal)
 	}
 
 	images, listErr := c.cacheImages(ctx)
@@ -378,6 +380,40 @@ func (c *Client) generationProvedAbsent(ctx context.Context, name, generation st
 	if trashHolds(trashedAgain, name) {
 		return fmt.Errorf("ceph: %s came back into the trash while its absence was read, so whether %s is gone "+
 			"could not be told: %w", clone, generation, err)
+	}
+
+	return nil
+}
+
+// noClaimHolds answers nil only when no purge's claim of the clone name, in the pool carrying
+// generation or anywhere in the trash, could still hold it; a listing that cannot be read is
+// could-not-tell.
+func (c *Client) noClaimHolds(ctx context.Context, name, generation string, removal error) error {
+	images, err := c.cacheImages(ctx)
+	if err != nil {
+		return fmt.Errorf("ceph: whether a claim of %s holds %s could not be told: %w (its removal answered: %w)",
+			name, generation, err, removal)
+	}
+
+	if held, err := c.claimCarries(ctx, images, name, generation); held || err != nil {
+		return fmt.Errorf("ceph: a claim of %s in the pool may hold %s: %w (its removal answered: %w)", name,
+			generation, err, removal)
+	}
+
+	trashed, err := c.trashEntries(ctx)
+	if err != nil {
+		return fmt.Errorf("ceph: whether a claim of %s holds %s could not be told: %w (its removal answered: %w)",
+			name, generation, err, removal)
+	}
+
+	names := make([]string, 0, len(trashed))
+	for _, e := range trashed {
+		names = append(names, e.Name)
+	}
+
+	if claimedIn(names, name) {
+		return fmt.Errorf("ceph: a claim of %s is in the trash, so whether %s is still on it could not be told "+
+			"(its removal answered: %w)", name, generation, removal)
 	}
 
 	return nil

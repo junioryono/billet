@@ -48,6 +48,10 @@ const trashClaimPrefix = "billet-trashclaim-"
 // claimActiveKey is the image metadata a claim carries while its client works on it.
 const claimActiveKey = "billet.trash-claim"
 
+// claimMarkTries is how many times a claim's mark is asked for before its claim is left in the
+// pool unmarked: setting it is idempotent, so a later success proves it.
+const claimMarkTries = 3
+
 // claimer is the identity a client claims trash entries under: its claim owner, else its map
 // owner, else none, and then it claims nothing.
 func (c *Client) claimer() string {
@@ -137,7 +141,11 @@ func (c *Client) claimCarries(ctx context.Context, images []string, name, genera
 			return false, err
 		}
 
-		if slices.ContainsFunc(snaps, func(s claimSnapshot) bool { return s.Name == generation }) {
+		// ANY SNAPSHOT OF ANOTHER NAMESPACE MAY BE IT: one a child reads is moved to the trash
+		// namespace under a name of Ceph's own, keeping the generation's only as its original.
+		if slices.ContainsFunc(snaps, func(s claimSnapshot) bool {
+			return s.Name == generation || s.Namespace.Type != "user"
+		}) {
 			return true, nil
 		}
 	}
@@ -264,10 +272,14 @@ func (c *Client) settleCarriedGenerations(ctx context.Context, name, id string) 
 	// this one learns.
 	c.claimsUnsettled.Store(true)
 
-	// THE RESTORE AND ITS MARK AS ONE PAIR, on a context of their own: a pass that ends between
+	// NO CLAIM STARTED ONCE THE PASS HAS ENDED.
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	// THE RESTORE AND ITS MARK AS ONE PAIR, on contexts of their own: a pass that ends between
 	// them would leave a claim with no mark, which recovery leaves for a person.
-	pair, cancel := context.WithTimeout(context.WithoutCancel(ctx), PurgeTimeout)
-	defer cancel()
+	pair := context.WithoutCancel(ctx)
 
 	err = c.rbdCmdWithin(pair, PurgeTimeout, "trash", "restore", "-p", pool, "--image-id", id, "--image", claim)
 
@@ -279,11 +291,22 @@ func (c *Client) settleCarriedGenerations(ctx context.Context, name, id string) 
 		return false, fmt.Errorf("ceph: claim %s (%s/%s) from the trash: %w", name, pool, id, err)
 	}
 
-	// MARKED BEFORE ANYTHING ELSE. A mark that fails stays in the pool, never the trash: it may
-	// have landed, and a marked claim a person restores from the trash would be taken for this
-	// client's. In the pool, recovery finishes it if it is marked and says it if it is not.
-	if _, err := c.rbdCmd(pair, false, noBlocklist("image-meta", "set", handle, claimActiveKey, "active")...); err != nil {
-		return false, fmt.Errorf("ceph: mark the claim %s, which stays in the pool: %w", handle, err)
+	// MARKED BEFORE ANYTHING ELSE, each try with a bound of its own after the restore's, and
+	// asked again, since a later answer proves the mark. A mark that fails stays in the pool,
+	// never the trash: it may have landed, and a marked claim a person restores from the trash
+	// would be taken for this client's. In the pool, recovery finishes it if it is marked and
+	// says it if it is not.
+	var markErr error
+
+	for range claimMarkTries {
+		if _, markErr = c.rbdCmd(pair, false, noBlocklist("image-meta", "set", handle, claimActiveKey,
+			"active")...); markErr == nil {
+			break
+		}
+	}
+
+	if markErr != nil {
+		return false, fmt.Errorf("ceph: mark the claim %s, which stays in the pool: %w", handle, markErr)
 	}
 
 	if err := c.finishTrashClaim(ctx, claim, id); err != nil {
@@ -375,20 +398,18 @@ func (c *Client) finishTrashClaim(ctx context.Context, claim, id string) error {
 // returnToTrash takes a claim's active mark off and moves it to the trash under its claim's name.
 // THE MARK FIRST, so nothing a person restores from the trash carries it.
 //
-// AS ONE PAIR, on a context of its own, and a move that fails marks it again: an unmarked claim in
-// the pool is one recovery leaves for a person.
+// AS ONE PAIR, on a context of its own. A move that fails is said, and the claim is not marked
+// again: the move may have landed, and a person's restore of it would then carry the mark.
 func (c *Client) returnToTrash(ctx context.Context, handle string) error {
-	pair, cancel := context.WithTimeout(context.WithoutCancel(ctx), PurgeTimeout)
-	defer cancel()
+	pair := context.WithoutCancel(ctx)
 
 	if _, err := c.rbdCmd(pair, false, noBlocklist("image-meta", "remove", handle, claimActiveKey)...); err != nil {
 		return fmt.Errorf("ceph: unmark the claim %s: %w", handle, err)
 	}
 
 	if err := c.rbdCmdWithin(pair, PurgeTimeout, noBlocklist("trash", "mv", handle)...); err != nil {
-		_, markErr := c.rbdCmd(pair, false, noBlocklist("image-meta", "set", handle, claimActiveKey, "active")...)
-
-		return errors.Join(fmt.Errorf("ceph: move the claim %s back to the trash: %w", handle, err), markErr)
+		return fmt.Errorf("ceph: move the claim %s back to the trash, which is left for a person if it is still "+
+			"in the pool: %w", handle, err)
 	}
 
 	return nil
@@ -432,6 +453,13 @@ func (c *Client) finishOwnTrashClaims(ctx context.Context) []error {
 		left     bool
 		reported = map[string]bool{}
 	)
+
+	// SAID ALREADY, AND STILL IN THE POOL, it stays said, whatever this pass reads of it.
+	for _, name := range names {
+		if c.claimsReported[name] {
+			reported[name] = true
+		}
+	}
 
 	// A NAME SAID BEFORE AND NO LONGER IN THE POOL IS FORGOTTEN, so a later claim under it is
 	// said again if it must be.

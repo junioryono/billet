@@ -106,10 +106,19 @@ func TestARealTrashedClonesGenerationIsSettledByAClaim(t *testing.T) {
 		}
 
 		if listed {
+			// GONE SINCE THE LISTING, to the live node's purge, is gone too.
+			out, err := realRBD(t.Context(), bin, cfg.User, "--format", "json", "snap", "ls", "--all", "-p",
+				cfg.CachePool, "--image-id", id)
+
 			var left []claimSnapshot
-			if err := json.Unmarshal([]byte(must("--format", "json", "snap", "ls", "--all", "-p", cfg.CachePool,
-				"--image-id", id)), &left); err != nil || len(left) != 0 {
-				t.Fatalf("the settled entry carries %+v (%v), want nothing", left, err)
+
+			switch {
+			case err != nil && !slices.ContainsFunc(realTrashEntries(t.Context(), t, bin, cfg),
+				func(e cacheTrashImage) bool { return e.ID == id }):
+			case err != nil:
+				t.Fatalf("list the settled entry's snapshots: %v", err)
+			case json.Unmarshal(out, &left) != nil || len(left) != 0:
+				t.Fatalf("the settled entry carries %+v, want nothing", left)
 			}
 		}
 

@@ -1540,6 +1540,14 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 			continue
 		}
 
+		// A CLAIM'S NAME ONLY FOR THE ENTRY IT ENCODES (#1282): any other entry under one, even
+		// one carrying nothing, is not billet's to delete.
+		if strings.HasPrefix(image.Name, trashClaimPrefix) {
+			if _, claimed, _, ok := parseTrashClaim(image.Name); !ok || claimed != image.ID {
+				continue
+			}
+		}
+
 		if image.ID == "" || strings.ContainsAny(image.ID, "/@") ||
 			strings.HasPrefix(image.ID, "-") || strings.TrimSpace(image.ID) != image.ID {
 			failures = append(failures, fmt.Errorf("ceph: the trash holds %s under an unusable "+

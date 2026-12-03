@@ -38,6 +38,8 @@ type claimFake struct {
 	infoUnread int
 	// markLostAnswers makes that many `image-meta set` calls land and then answer an error.
 	markLostAnswers int
+	// snapsUnread is a pool name whose `snap ls` cannot be read.
+	snapsUnread string
 }
 
 func newClaimFake() *claimFake {
@@ -219,6 +221,10 @@ func (f *claimFake) trashVerb(args []string) ([]byte, error) {
 func (f *claimFake) snapVerb(args []string) ([]byte, error) {
 	switch args[0] {
 	case "ls":
+		if f.snapsUnread != "" && claimFakeName(args[len(args)-1]) == f.snapsUnread {
+			return nil, exitError(110, "rbd: listing snapshots failed: (110) Connection timed out")
+		}
+
 		var id string
 		if i := slices.Index(args, "--image-id"); i >= 0 {
 			id = args[i+1]
@@ -492,12 +498,15 @@ func TestAClaimThatIsNotItsEntryIsLeft(t *testing.T) {
 	}
 
 	// SAID ONCE: the next pass asks again, and says nothing of it.
+	f.calls = nil
+
 	if _, err := c.PurgeTrash(t.Context()); err != nil {
 		t.Fatalf("the next pass = %v, want the claim said once and left", err)
 	}
 
-	if _, ok := f.pool[claim]; !ok || f.ran("snap", "rm") {
-		t.Fatalf("the next pass changed a claim that is not its entry: pool %v, calls %q", f.pool, f.calls)
+	if _, ok := f.pool[claim]; !ok || f.ran("snap", "rm") || !f.ran("info") {
+		t.Fatalf("the next pass changed, or did not ask again about, a claim that is not its entry: pool %v, "+
+			"calls %q", f.pool, f.calls)
 	}
 }
 
@@ -777,15 +786,25 @@ func TestAClaimThatRoundTripsWhileAbsenceIsReadIsCaught(t *testing.T) {
 	}
 }
 
-// A MARK THAT LANDED AND LOST ITS ANSWER STAYS IN THE POOL, NEVER THE TRASH (#1282): a marked claim
-// a person restores from the trash would be taken for this client's. The next pass finishes it.
+// A MARK WHOSE EVERY ANSWER IS LOST STAYS IN THE POOL, NEVER THE TRASH (#1282): it may have landed,
+// and a marked claim a person restores from the trash would be taken for this client's. The next
+// pass finishes it; one lost answer is asked again and settles in the same pass.
 func TestAMarkWhoseAnswerIsLostStaysInThePool(t *testing.T) {
 	t.Parallel()
+
+	once := newClaimFake()
+	once.trash[claimID] = claimBuilder
+	once.snaps[claimID] = map[string]string{claimGen: "user"}
+	once.markLostAnswers = 1
+
+	if n, err := claimClient(t, once, claimOwner).PurgeTrash(t.Context()); err != nil || n != 1 {
+		t.Fatalf("PurgeTrash with one lost answer = %d, %v, want the mark asked again and the entry purged", n, err)
+	}
 
 	f := newClaimFake()
 	f.trash[claimID] = claimBuilder
 	f.snaps[claimID] = map[string]string{claimGen: "user"}
-	f.markLostAnswers = 1
+	f.markLostAnswers = claimMarkTries
 
 	c := claimClient(t, f, claimOwner)
 
@@ -804,23 +823,33 @@ func TestAMarkWhoseAnswerIsLostStaysInThePool(t *testing.T) {
 	}
 }
 
-// A RETURNED CLAIM LISTED FOR ANOTHER ID IS NOT SETTLED (#1282): its name encodes the entry it was,
-// so under another id it is another image, a person's.
-func TestAClaimListedForAnotherIDIsNotSettled(t *testing.T) {
+// AN ENTRY UNDER A CLAIM'S NAME LISTED FOR ANOTHER ID IS NOT BILLET'S (#1282): the name encodes the
+// entry it was, so under another id it is another image, a person's, and it is neither settled
+// nor deleted, carrying snapshots or none.
+func TestAClaimListedForAnotherIDIsLeftAlone(t *testing.T) {
 	t.Parallel()
 
-	f := newClaimFake()
-	c := claimClient(t, f, claimOwner)
+	for name, snaps := range map[string]map[string]string{
+		"carrying a generation": {claimGen: "user"},
+		"carrying nothing":      {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	f.trash["ffffffffffffff"] = c.trashClaimName(claimID, claimBuilder)
-	f.snaps["ffffffffffffff"] = map[string]string{claimGen: "user"}
+			f := newClaimFake()
+			c := claimClient(t, f, claimOwner)
 
-	if _, err := c.PurgeTrash(t.Context()); err == nil {
-		t.Fatal("a claim listed for another id was settled without a word")
-	}
+			f.trash["ffffffffffffff"] = c.trashClaimName(claimID, claimBuilder)
+			f.snaps["ffffffffffffff"] = snaps
 
-	if f.ran("trash", "restore") || f.ran("snap", "rm") {
-		t.Fatalf("a claim listed for another id was claimed: %q", f.calls)
+			if _, err := c.PurgeTrash(t.Context()); err != nil {
+				t.Fatalf("PurgeTrash = %v, want an entry that is not billet's left alone", err)
+			}
+
+			if f.ran("trash", "rm") || f.ran("trash", "restore") || len(f.trash) != 1 {
+				t.Fatalf("an entry under a claim's name listed for another id was acted on: %q", f.calls)
+			}
+		})
 	}
 }
 
@@ -891,5 +920,57 @@ func TestAClaimNotCarryingTheGenerationDoesNotHoldItsAbsence(t *testing.T) {
 
 	if err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen); err != nil {
 		t.Fatalf("RemoveRootGeneration beside a claim that carries no generation = %v, want it proved absent", err)
+	}
+}
+
+// A CLAIM WHOSE LISTING CANNOT BE READ, OR THAT CARRIES A SNAPSHOT OF ANOTHER NAMESPACE, HOLDS ITS
+// CLONE'S GENERATION'S ABSENCE (#1282): a snapshot a child came to read is renamed into the trash
+// namespace, keeping the generation's name only as its original.
+func TestAClaimThatMayCarryTheGenerationHoldsItsAbsence(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		snaps    map[string]string
+		snapsErr bool
+	}{
+		"a snapshot in the trash namespace": {snaps: map[string]string{"6f1c2f0e-renamed": "trash"}},
+		"a listing that cannot be read":     {snapsErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newClaimFake()
+			c := claimClient(t, f, claimOwner)
+
+			claim := c.trashClaimName(claimID, claimBuilder)
+			f.pool[claim] = claimID
+			f.snaps[claimID] = tc.snaps
+
+			if tc.snapsErr {
+				f.snapsUnread = claim
+			}
+
+			if err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen); err == nil {
+				t.Fatal("a generation a claim may still carry was proved gone")
+			}
+		})
+	}
+}
+
+// AN IMAGE MADE AGAIN UNDER THE CLONE'S NAME SAYS NOTHING OF THE ONE A CLAIM TOOK (#1282): a relaunch
+// of the lease reuses the name, while a claim of the old image may still carry the generation.
+func TestAReplacementUnderTheClonesNameDoesNotProveItsGenerationGone(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	c := claimClient(t, f, claimOwner)
+
+	f.pool[claimBuilder] = "relaunched"
+	f.snaps["relaunched"] = map[string]string{}
+	f.pool[c.trashClaimName(claimID, claimBuilder)] = claimID
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+
+	if err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen); err == nil {
+		t.Fatal("a generation a claim of the old image carries was proved gone by its replacement's listing")
 	}
 }
