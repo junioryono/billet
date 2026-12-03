@@ -293,11 +293,18 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		return ws, sh
 	}
 
-	// agentArgv is the running agent's command line, as its guest's process table has it.
-	agentArgv := func(sh *homeShell) string {
-		out, status := sh.run(t, "pgrep -a -u runner -x claude || pgrep -a -u runner -f '/usr/local/bin/claude'")
+	// agentMode is how the agent in its pane runs conversation, judged in the guest from that
+	// one process's command line, which never leaves it: begun (--session-id of it), resumed
+	// (--resume of it), or other, neither or with --continue or the other flag beside.
+	agentMode := func(sh *homeShell, conversation string) string {
+		out, status := sh.run(t, agentTmux+"list-panes -t "+agentPane+" -F '#{pane_pid}' | head -n 1 | "+
+			"{ read -r pid && a=\" $(tr '\\0' ' ' </proc/$pid/cmdline) \" && case $a in "+
+			"*' --continue '*) echo other ;; "+
+			"*' --session-id "+conversation+" '*) case $a in *' --resume '*) echo other ;; *) echo begun ;; esac ;; "+
+			"*' --resume "+conversation+" '*) case $a in *' --session-id '*) echo other ;; *) echo resumed ;; esac ;; "+
+			"*) echo other ;; esac; }")
 		if status != "0" {
-			t.Fatalf("no agent runs in the guest (%s): %s", status, out)
+			t.Fatalf("no agent runs in the guest's pane (%s): %s", status, out)
 		}
 
 		return out
@@ -312,12 +319,11 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 			a.ConversationResumed)
 	}
 
-	if argv := agentArgv(shA); !strings.Contains(argv, "--session-id "+conversation) ||
-		strings.Contains(argv, "--continue") || strings.Contains(argv, "--resume") {
-		t.Fatalf("A's agent runs %q, want it begun under --session-id %s", argv, conversation)
+	if mode := agentMode(shA, conversation); mode != "begun" {
+		t.Fatalf("A's agent runs conversation %s as %q, want it begun under --session-id", conversation, mode)
 	}
 
-	t.Logf("A's agent: %s", agentArgv(shA))
+	t.Logf("A's agent: begun under --session-id %s", conversation)
 
 	// A KEEPER ON THE SAME HOME, on a conversation of its own, from which the run's login can
 	// be revoked whatever fails between A's removal and B's start.
@@ -426,13 +432,11 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 			b.ConversationResumed, conversation)
 	}
 
-	argv := agentArgv(shB)
-	if !strings.Contains(argv, "--resume "+conversation) || strings.Contains(argv, "--continue") ||
-		strings.Contains(argv, "--session-id") {
-		t.Fatalf("B's agent runs %q, want it resuming %s", argv, conversation)
+	if mode := agentMode(shB, conversation); mode != "resumed" {
+		t.Fatalf("B's agent runs conversation %s as %q, want it resumed under --resume", conversation, mode)
 	}
 
-	t.Logf("B's agent: %s", argv)
+	t.Logf("B's agent: resuming %s under --resume", conversation)
 
 	again, status := shB.run(t, "find /var/lib/billet/home/claude/projects -name '"+conversation+".jsonl' "+
 		"-printf '%h %s\\n'")
@@ -464,7 +468,8 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	// (a screen may show a sign-in's URL or code) and only the verdict comes back.
 	waitUntilWithin(t, 3*time.Minute, "B's agent to recall A's word", func() bool {
 		verdict, status := shB.run(t, agentTmux+"capture-pane -p -t "+agentPane+" -S -200 | awk -v q='Question "+
-			nonce+"' -v m='"+marker+"' 'index($0, q) { asked = 1; told = 0 } asked && index($0, m) { told = 1 } "+
+			nonce+"' -v m='"+marker+"' '{ s = $0; while ((i = index(s, q)) > 0) { asked = 1; told = 0; "+
+			"s = substr(s, i + length(q)) } } asked && index(s, m) { told = 1 } "+
 			"END { print (told ? \"recalled\" : (asked ? \"asked\" : \"unasked\")) }'")
 
 		return status == "0" && verdict == "recalled"
@@ -572,11 +577,10 @@ func signOutFrom(t *testing.T, ctx context.Context, p provider.Provider, first, 
 
 // guestDiagnosis is what a failed run keeps of a guest with an agent (#1037): the agent's
 // version, its tmux sessions, whether its pane is alive and what runs in it, the runner's
-// processes by name and how many agents run, its unit's state and the journal lines billet
-// and systemd wrote for it, the settle's marker, and the names of the agent's debug logs.
-// Never the pane's text, any process's command line, a line anything else in the unit
-// journaled, or a debug log's contents, any of which may show a sign-in's URL or code or a
-// credential. Each section is
+// processes by name and how many agents run, its unit's state fields, the settle's marker,
+// and the names of the agent's debug logs. Never the pane's text, any process's command
+// line, a journal line (whose identifier anything in the unit may claim) or a debug log's
+// contents, any of which may show a sign-in's URL or code or a credential. Each section is
 // bounded in time and size on its own, so one that stalls (a listing on the home's
 // filesystem) loses nothing printed before it. The guest's word.
 const guestDiagnosis = "" +
@@ -589,8 +593,6 @@ const guestDiagnosis = "" +
 	"diag 'the agents running, counted' pgrep -c -u runner -x claude; " +
 	"diag 'the agent unit' sudo systemctl show billet-guest-coding-agent.service " +
 	"-p ActiveState -p SubState -p Result -p ExecMainStatus -p ExecMainExitTimestamp; " +
-	"diag 'its journal, billet and systemd alone' sudo journalctl -u billet-guest-coding-agent.service " +
-	"-t billet -t systemd -n 60 --no-pager -o short-precise; " +
 	"diag 'the settle marker' sudo cat /run/billet/agent-settled; " +
 	"diag 'the agent debug logs, named' sudo ls -la --time-style=+%T /var/lib/billet/home/claude/debug"
 
