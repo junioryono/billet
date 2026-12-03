@@ -111,6 +111,33 @@ func (s *savedStops) has(compute string) bool {
 	return ok
 }
 
+// resumeAgent starts again the coding agent a settle ended, once the removal it was ended
+// for is refused, and says so in out when it could not: the workspace runs on without it.
+func (r *Runner) resumeAgent(ctx context.Context, cmd nodeapi.WorkspaceCommand, instance string,
+	out *nodeapi.WorkspaceResult,
+) {
+	if !out.HomeSettled && out.HomeUnsettled == "" {
+		return
+	}
+
+	settler, ok := r.provider.(provider.HomeSettler)
+	if !ok {
+		out.AgentNotRestarted = true
+
+		return
+	}
+
+	if err := settler.ResumeAgent(ctx, instance); err != nil {
+		r.log.Warn("a refused removal's workspace runs without its coding agent: it could not be started again",
+			"compute", cmd.Compute, "workspace", cmd.Workspace, "error", err)
+
+		out.AgentNotRestarted = true
+	}
+
+	// THE REFUSED REMOVAL STOPPED NOTHING: what the settle said is not a stop's.
+	out.HomeSettled, out.HomeUnsettled = false, ""
+}
+
 // workspaceDestroySaved stops a running workspace's VMM only once its guest, every write
 // to its checkout held, reports the checkout saved. A checkout that holds work, or cannot
 // be read that way, is answered so and its VMM left running, untouched; anything else
@@ -170,7 +197,16 @@ func (r *Runner) workspaceDestroySaved(ctx context.Context, cmd nodeapi.Workspac
 		return nil
 	}
 
+	// ITS OWNER'S HOME SETTLED BEFORE THE FREEZE (#1316), which must reach the kill within
+	// its bound: the agent ended, the home written back. A removal then refused starts the
+	// agent again.
+	r.settleHome(ctx, cmd, name, false, out)
+
 	teardown, err := keeper.DestroySaved(ctx, name)
+
+	if errors.Is(err, provider.ErrCheckoutUnsaved) || errors.Is(err, provider.ErrCheckoutUnread) {
+		r.resumeAgent(ctx, cmd, name, out)
+	}
 
 	// A STOP IS REMEMBERED THOUGH WHAT FOLLOWED IT FAILED: the removal is asked again, and
 	// may find no instance left to ask.

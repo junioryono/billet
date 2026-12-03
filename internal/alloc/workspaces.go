@@ -2416,6 +2416,7 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 		CloneRefusal: workspace.CloneRefusal(r.CloneRefusal),
 		Conversation: r.Conversation, ConversationResumed: r.ConversationResumed == 1,
 		CheckoutBranch: r.CheckoutBranch, ConversationHome: r.ConversationHome, ResumeHome: r.ResumeHome,
+		HomeUnsettled: r.HomeUnsettled,
 	}
 }
 
@@ -2503,6 +2504,21 @@ func (a *Allocator) SetCheckoutBranch(ctx context.Context, id, branch string) er
 			ID: id, CheckoutBranch: branch,
 		}); err != nil {
 			return fmt.Errorf("alloc: record workspace %s's checkout branch: %w", id, err)
+		}
+
+		return nil
+	})
+}
+
+// SetHomeUnsettled records why the last stop of a VMM of workspace id did not settle its
+// owner's home, or empty when it did (#1316): what its node answered, which the caller held
+// to the node's closed set. An observation: it moves no epoch.
+func (a *Allocator) SetHomeUnsettled(ctx context.Context, id, why string) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).SetWorkspaceHomeUnsettled(ctx, ledgerdb.SetWorkspaceHomeUnsettledParams{
+			ID: id, HomeUnsettled: why,
+		}); err != nil {
+			return fmt.Errorf("alloc: record workspace %s's home unsettled: %w", id, err)
 		}
 
 		return nil

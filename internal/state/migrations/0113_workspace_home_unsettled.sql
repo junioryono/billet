@@ -1,0 +1,18 @@
+-- migration 113: workspace home unsettled
+--
+-- WHAT A WORKSPACE'S OWNER'S HOME HOLDS OF ITS GUEST'S LAST WRITES, WHEN THAT IS
+-- COULD-NOT-TELL (#1316). A workspace's VMM is stopped with no warning its guest sees, and
+-- a CephFS home kept nothing of a coding agent's transcript once its VMM was killed
+-- (measured 2026-12-03: 367511 bytes in the guest, 0 in the home). So before a stop, the
+-- node asks the guest to end its agent and write the home back, and answers what became of
+-- it. home_unsettled is why the last stop of a VMM of this workspace was not settled (one
+-- of a closed set: agent, sync, no_agent, unanswered, too_old), and empty when it was, or
+-- when nothing was asked. A resume of the conversation this workspace held is refused
+-- while it is set, unless its owner accepts what may be missing.
+--
+-- Everything between the markers below is PUBLISHED BYTES; the prose is not.
+-- Reformat one tab and every ledger that applied this migration refuses to open.
+
+-- +billet:statement
+ALTER TABLE workspaces ADD COLUMN home_unsettled TEXT NOT NULL DEFAULT ''
+-- +billet:end

@@ -466,6 +466,7 @@ type Workspace struct {
 	CheckoutBranch      string
 	ConversationHome    string
 	ResumeHome          string
+	HomeUnsettled       string
 }
 
 type WorkspaceCompute struct {

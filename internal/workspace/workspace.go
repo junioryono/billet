@@ -309,6 +309,11 @@ type Workspace struct {
 	// conversation needs, its source's proof, which its start is held to.
 	ConversationHome string
 	ResumeHome       string
+	// HomeUnsettled is why the last stop of a VMM of it did not settle its owner's home
+	// (#1316), one of the node's closed set, empty when it did or nothing was asked: what
+	// the home holds of its guest's last writes, its agent's conversation among them, is
+	// then could-not-tell, and a resume of that conversation says so.
+	HomeUnsettled string
 }
 
 // HoldsConversation reports whether the workspace may still have an agent on its

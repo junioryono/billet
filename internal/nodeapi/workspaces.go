@@ -1159,6 +1159,23 @@ type WorkspaceResult struct {
 	// reason that will not pass if asked again, one of ForkRefusals (#1150): the control
 	// plane ends the fork. Only CommandWorkspaceView and CommandWorkspaceFork answer it.
 	ForkRefused ForkRefusal `json:"fork_refused,omitempty"`
+	// HomeUnsettled, from VersionHomeSettle, is why the guest of a stopped or suspended VMM
+	// with a home did not settle it, one of HomeUnsettledReasons, empty when it did or when
+	// the compute has no home: what the home holds of the guest's last writes is then
+	// could-not-tell (#1316). A destroy, a removal and a suspend answer it.
+	HomeUnsettled string `json:"home_unsettled,omitempty"`
+	// HomeSettled, from VersionHomeSettle, is a guest that settled its home (or synced it,
+	// for a suspend) on this command: neither it nor HomeUnsettled is a command that asked
+	// nothing of a guest (no home, or no VMM left to ask), which changes nothing recorded.
+	HomeSettled bool `json:"home_settled,omitempty"`
+	// AgentNotRestarted, from VersionHomeSettle, is a removal refused after its guest was
+	// settled whose coding agent could not be started again: the workspace runs without it.
+	AgentNotRestarted bool `json:"agent_not_restarted,omitempty"`
+}
+
+// HomeUnsettledReasons are the reasons a home is unsettled, provider's closed set.
+var HomeUnsettledReasons = map[string]bool{
+	"agent": true, "sync": true, "no_agent": true, "unanswered": true, "too_old": true,
 }
 
 // ForkRefusal is why a host refused a view of a workspace's checkout or a fork's copy of

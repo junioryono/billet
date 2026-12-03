@@ -817,6 +817,11 @@ func (r *Runner) workspaceSuspend(ctx context.Context, cmd nodeapi.WorkspaceComm
 		return fmt.Errorf("the command's generation: %w", err)
 	}
 
+	// ITS OWNER'S HOME WRITTEN BACK FIRST, its agent kept (#1316): the suspend captures the
+	// agent as it runs, and what the home holds while it is suspended is what another
+	// workspace of the owner reads.
+	r.settleHome(ctx, cmd, name, true, out)
+
 	ev, teardown, err := host.SuspendWorkspace(ctx, name, cmd.Generation)
 	if errors.Is(err, provider.ErrSuspendAborted) {
 		out.Aborted = true
@@ -905,6 +910,10 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 		return r.detachHome(ctx, cmd, out)
 	}
 
+	// ITS OWNER'S HOME SETTLED FIRST (#1316): the VMM is stopped with no warning its guest
+	// sees, so the guest ends its agent and writes the home back before it is.
+	r.settleHome(ctx, cmd, inst.ID, false, out)
+
 	teardown, err := r.provider.Destroy(ctx, inst.ID)
 	if err != nil {
 		return fmt.Errorf("destroy %s: %w", name, err)
@@ -941,6 +950,45 @@ func (r *Runner) detachHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 	}
 
 	return nil
+}
+
+// settleHome asks the guest of instance, whose compute has a home, to settle it before
+// its VMM is stopped (#1316): to end its coding agent and write the home back, or, for a
+// suspend (sync), only to write it back. What became of it is answered in out: settled on
+// the guest's word alone, and anything else unsettled for a reason of the set. A command
+// naming no home asks nothing.
+func (r *Runner) settleHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, instance string, sync bool,
+	out *nodeapi.WorkspaceResult,
+) {
+	if homeHint(cmd) == nil {
+		return
+	}
+
+	settler, ok := r.provider.(provider.HomeSettler)
+	if !ok {
+		out.HomeUnsettled = provider.UnsettledTooOld
+
+		return
+	}
+
+	var err error
+	if sync {
+		err = settler.SyncHome(ctx, instance)
+	} else {
+		err = settler.SettleHome(ctx, instance)
+	}
+
+	if why := provider.UnsettledWhy(err); why != "" {
+		r.log.Warn("a workspace's guest did not settle its owner's home before its VMM was stopped; what the home "+
+			"holds of its last writes is could-not-tell", "compute", cmd.Compute, "workspace", cmd.Workspace,
+			"reason", why, "error", err)
+
+		out.HomeUnsettled = why
+
+		return
+	}
+
+	out.HomeSettled = true
 }
 
 // homeNotAttached answers a start whose home could not be attached: what the attach
