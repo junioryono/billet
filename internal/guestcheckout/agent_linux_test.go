@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -120,6 +121,7 @@ func TestAnAgentThatDoesNotEndIsAnErrorAndOneWithNoProcessIsEnded(t *testing.T) 
 
 	emptyRoot, emptyCgroup := unitCgroup(t, false)
 	idle, calls := fakeSystemctl(t, emptyCgroup, false)
+	marker = filepath.Join(t.TempDir(), "agent-settled")
 
 	if err := (SystemdAgent{Systemctl: idle, Unit: agentUnit, CgroupRoot: emptyRoot, Marker: marker}).
 		End(t.Context()); err != nil {
@@ -203,7 +205,9 @@ func TestTheAgentIsStartedAgainByRestartingItsUnit(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "agent-settled")
 	t.Setenv("BILLET_TEST_MARKER", marker)
 
-	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+	// A MARKER SAYING ITS SETTLE ENDED THE AGENT.
+	if err := os.WriteFile(marker, []byte(strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10)+"\n"),
+		0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -291,5 +295,53 @@ func TestAMountedHomeIsSyncedAndThenTheCheckout(t *testing.T) {
 
 	if err := failing.Sync(t.Context()); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("a home whose sync failed answered %v, want its failure", err)
+	}
+}
+
+// A RESTART THAT FAILED LEAVES THE START OWED: a later settle finding no agent keeps it, and
+// its refused removal starts the agent again.
+func TestARestartThatFailedLeavesItsStartOwed(t *testing.T) {
+	root, cgroup := unitCgroup(t, false)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "agent-settled")
+	failing := filepath.Join(dir, "systemctl")
+
+	if err := forkSafeWriteFile(failing, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(marker, []byte(strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10)+"\n"),
+		0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := SystemdAgent{Systemctl: failing, Unit: agentUnit, CgroupRoot: root, Marker: marker}
+	if err := a.Start(t.Context()); err == nil || errors.Is(err, ErrNotEnded) {
+		t.Fatalf("a restart that failed answered %v", err)
+	}
+
+	raw, err := os.ReadFile(marker)
+	if err != nil || !a.endedBefore(raw) {
+		t.Fatalf("a restart that failed left %q (%v), want its start owed", raw, err)
+	}
+
+	if _, held, err := SettledUntil(marker, time.Now().Add(time.Second)); held || err != nil {
+		t.Fatalf("a restart that failed left a marker holding the agent's start back (%v)", err)
+	}
+
+	systemctl, calls := fakeSystemctl(t, cgroup, false)
+	t.Setenv("BILLET_TEST_MARKER", marker)
+
+	a.Systemctl = systemctl
+	if err := a.End(t.Context()); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+
+	if err := a.Start(t.Context()); err != nil {
+		t.Fatalf("the owed start: %v", err)
+	}
+
+	if got := calledWith(t, calls); got != "restart -- "+agentUnit {
+		t.Fatalf("the owed start ran systemctl %q, want the unit restarted", got)
 	}
 }

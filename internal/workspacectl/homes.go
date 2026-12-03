@@ -76,12 +76,12 @@ var ErrHomeRefused = errors.New("workspacectl: the workspace cannot be given its
 func WithHomes(h Homes) Option { return func(c *Controller) { c.homes = h } }
 
 // recordHome records on workspace id what became of its owner's home when cmp's VMM was
-// proved stopped or suspended (#1316): nothing for a compute that is not a workspace's, or
-// whose stop named no home; too old for a node that settles none; cleared on its guest's
-// word that it settled; its node's reason, held to the closed set, when it did not; and
-// nothing changed when nothing was asked of a guest (no VMM left). A write that fails is
-// logged and nothing more: asked again, the stop finds no VMM to ask, so it could not be
-// recorded later either, and it holds no proof of a stop.
+// proved stopped or suspended (#1316): cleared on its guest's word that it settled; its
+// node's reason, held to the closed set, when it did not; and with no answer, too old below
+// VersionHomeSettle or unanswered at it, when a home was owed (named, or the workspace's own
+// record keeps its conversation in one), nothing otherwise. Its write's error is returned,
+// so the caller holds the stop's proof for a later pass rather than release the compute
+// beside a record that does not say what became of the home.
 func (c *Computes) recordHome(ctx context.Context, id string, cmp workspace.Compute, home *nodeapi.HomeDelivery,
 	wire int, res *nodeapi.WorkspaceResult,
 ) error {
@@ -138,7 +138,8 @@ func (c *Computes) homeOwed(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 
-	return ws.ConversationHome != "", nil
+	// A RESUME'S HOME TOO: a launch whose answer was lost writes it without proving it kept.
+	return ws.ConversationHome != "" || ws.ResumeHome != "", nil
 }
 
 // endedUnsettled records the home of cmp's workspace unanswered before cmp is proved gone

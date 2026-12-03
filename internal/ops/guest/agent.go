@@ -417,7 +417,21 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("billet guest agent start: whether the home was settled for a stop: %w", err)
 	}
 
+	// A MARKER PAST ITS DEADLINE IS THIS START'S TO CLEAR: whatever it owed, this start
+	// gives, and an agent its owner later stops is not restarted for it.
+	if !held && !until.IsZero() {
+		if err := os.Remove(settledMarker); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("billet guest agent start: clear the settle's lapsed marker: %w", err)
+		}
+	}
+
 	if held {
+		// THE START REFUSED IS OWED: a settle that found no agent may have come before this
+		// start, queued at boot, ran; a refused removal then starts the agent.
+		if err := guestcheckout.MarkStartOwed(settledMarker, until); err != nil {
+			return fmt.Errorf("billet guest agent start: %w", err)
+		}
+
 		return fmt.Errorf("billet guest agent start: this workspace's home was settled for its VM's stop, so its "+
 			"agent is not started before %s; a refused removal starts it again", until.UTC().Format(time.RFC3339))
 	}

@@ -253,3 +253,52 @@ func TestAnAbortedSuspendKeepsWhatItsHomeHeld(t *testing.T) {
 			"too_old as before", row.State, row.HomeUnsettled)
 	}
 }
+
+// A RESUMED WORKSPACE WHOSE LAUNCH ANSWER WAS LOST OWES ITS HOME AN ANSWER STILL (#1316): its
+// start may have written the conversation's home though its record never proved it kept
+// there, so its stop by a node that cannot say what became of the home is recorded so.
+func TestAResumeWhoseLaunchAnswerWasLostOwesItsHome(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire := conversationController(t, &renamedAccess{})
+	ctx := t.Context()
+
+	first := createdWorkspace(t, ctl, a, "first")
+	passes(t, ctl, 2)
+	removeWorkspace(t, ctl, a, first.ID)
+
+	wire.mu.Lock()
+	wire.loseLaunch = true
+	wire.mu.Unlock()
+
+	second, err := ctl.Create(ctx, workspacectl.CreateRequest{Owner: "octocat", Name: "second", By: "octocat",
+		GoldenID: first.GoldenID, OwnerID: provedOctocat.User, Resume: first.Conversation, Ref: "main"})
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+
+	passes(t, ctl, 1)
+
+	wire.mu.Lock()
+	wire.loseLaunch = false
+	wire.found, wire.running = true, true
+	wire.mu.Unlock()
+
+	passes(t, ctl, 3)
+
+	row := workspaceRow(t, a, second.ID)
+	if row.ConversationHome != "" || row.ResumeHome == "" {
+		t.Fatalf("the resumed workspace recorded its conversation kept in %q, resumed from %q; the test needs "+
+			"none proved and a resume's home", row.ConversationHome, row.ResumeHome)
+	}
+
+	wire.mu.Lock()
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionHomes - 1}
+	wire.mu.Unlock()
+
+	removeWorkspace(t, ctl, a, second.ID)
+
+	if got := workspaceRow(t, a, second.ID).HomeUnsettled; got != nodeapi.HomeTooOld {
+		t.Fatalf("the stop of a resume whose launch answer was lost recorded %q of its home, want too_old", got)
+	}
+}

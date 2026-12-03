@@ -22,8 +22,10 @@ type settlingProvider struct {
 	*checkoutProvider
 
 	settleErr, startErr error
-	// afterSaved runs once DestroySaved has answered.
-	afterSaved func()
+	// afterSaved runs once DestroySaved has answered, and settleTakes is how long a settle
+	// takes.
+	afterSaved  func()
+	settleTakes time.Duration
 
 	mu   sync.Mutex
 	acts []string
@@ -38,6 +40,7 @@ func (p *settlingProvider) note(act string) {
 
 func (p *settlingProvider) SettleHome(context.Context, string) error {
 	p.note("settle")
+	time.Sleep(p.settleTakes)
 
 	return p.settleErr
 }
@@ -115,7 +118,8 @@ func TestAWorkspacesHomeIsSettledBeforeItsVMMIsStopped(t *testing.T) {
 		unsettled         string
 		agentRestarted    bool
 		agentNotRestarted bool
-		// outlived proves every stop after its settle's hold.
+		// outlived proves every stop after its settle's hold: a settle that takes longer than
+		// the hold, the stop then immediate.
 		outlived bool
 	}{
 		"a destroy, settled": {kind: nodeapi.CommandWorkspaceDestroy, home: true, acts: "settle,destroy",
@@ -141,6 +145,10 @@ func TestAWorkspacesHomeIsSettledBeforeItsVMMIsStopped(t *testing.T) {
 		"a removal refused, its settle having ended nothing": {kind: nodeapi.CommandWorkspaceDestroySaved, home: true,
 			saved: provider.ErrCheckoutUnsaved, startErr: &provider.HomeUnsettled{Why: provider.UnsettledNoAgent},
 			acts: "settle,destroy-saved,resume-agent"},
+		"a removal refused, its guest too old to start the agent again": {kind: nodeapi.CommandWorkspaceDestroySaved,
+			home: true, settleErr: &provider.HomeUnsettled{Why: provider.UnsettledUnanswered},
+			saved: provider.ErrCheckoutUnsaved, startErr: &provider.HomeUnsettled{Why: provider.UnsettledTooOld},
+			acts: "settle,destroy-saved,resume-agent"},
 		"a destroy proved after its settle's hold": {kind: nodeapi.CommandWorkspaceDestroy, home: true,
 			outlived: true, acts: "settle,destroy", unsettled: provider.UnsettledUnanswered},
 		"a removal proved after its settle's hold": {kind: nodeapi.CommandWorkspaceDestroySaved, home: true,
@@ -154,7 +162,7 @@ func TestAWorkspacesHomeIsSettledBeforeItsVMMIsStopped(t *testing.T) {
 				settleErr: tc.settleErr, startErr: tc.startErr}
 			r := settlingRunner(t, p, compute)
 			if tc.outlived {
-				r.settleHolds = time.Nanosecond
+				r.settleHolds, p.settleTakes = 20*time.Millisecond, 50*time.Millisecond
 			}
 
 			cmd := nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderDocker}

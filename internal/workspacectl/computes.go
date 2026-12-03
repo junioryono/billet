@@ -295,7 +295,7 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	// WHAT BECAME OF ITS OWNER'S HOME, before the proof (#1316): a write that fails holds the
-	// proof for a later pass, whose stop finds no VMM and leaves the pending recorded before.
+	// proof for a later pass, whose stop finds no VMM and records the home unanswered.
 	if err := c.recordHome(ctx, cmp.WorkspaceID, cmp, home, target.Wire, res.Workspace); err != nil {
 		return err
 	}

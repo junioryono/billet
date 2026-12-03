@@ -55,7 +55,12 @@ const pollEvery = 100 * time.Millisecond
 func (a SystemdAgent) End(ctx context.Context) error {
 	// THE MARKER FIRST, so a start queued at boot that runs after this answered never starts
 	// the writer again before the VMM is stopped.
-	prior, _ := os.ReadFile(a.marker()) //nolint:gosec // G304: the marker's fixed path, root's
+	// AN EARLIER MARKER THAT CANNOT BE READ may say its settle ended the agent: its start is
+	// taken as owed, could-not-tell never being taken as nothing.
+	prior, err := os.ReadFile(a.marker()) //nolint:gosec // G304: the marker's fixed path, root's
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		prior = []byte("0\n")
+	}
 
 	until := strconv.FormatInt(time.Now().Add(SettledFor).Unix(), 10)
 	if err := os.WriteFile(a.marker(), []byte(until+"\n"), 0o644); err != nil { //nolint:gosec // G306: root's, read by root's start
@@ -245,6 +250,12 @@ func (a SystemdAgent) Start(ctx context.Context) error {
 
 	//nolint:gosec // G204: systemctl by the absolute path the service was started with, and the unit it names.
 	if out, err := exec.CommandContext(ctx, a.Systemctl, "restart", "--", a.Unit).CombinedOutput(); err != nil {
+		// STILL OWED, holding nothing back: a later settle that finds no agent keeps it, and
+		// its refused removal starts the agent again.
+		if markErr := MarkStartOwed(a.marker(), time.Now()); markErr != nil {
+			err = errors.Join(err, markErr)
+		}
+
 		return fmt.Errorf("guestcheckout: start the coding agent: %w (%d bytes said)", err, len(out))
 	}
 

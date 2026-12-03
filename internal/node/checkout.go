@@ -151,8 +151,9 @@ func (r *Runner) resumeAgent(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 	// settle ended stopped. Its own bound is the guest's.
 	err := settler.ResumeAgent(context.WithoutCancel(ctx), instance)
 
-	// NOTHING THE SETTLE ENDED (its guest says so): nothing was started, nor left stopped.
-	if provider.UnsettledWhy(err) == provider.UnsettledNoAgent {
+	// NOTHING THE SETTLE ENDED (its guest says so, or is too old to have ended anything):
+	// nothing was started, nor left stopped.
+	if why := provider.UnsettledWhy(err); why == provider.UnsettledNoAgent || why == provider.UnsettledTooOld {
 		return
 	}
 

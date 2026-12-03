@@ -208,8 +208,29 @@ func TestASettlesMarkerHoldsUntilItsDeadline(t *testing.T) {
 		t.Fatalf("a marker before its deadline does not hold (%v)", err)
 	}
 
-	if _, held, _ := SettledUntil(marker, now.Add(2*time.Minute)); held {
-		t.Fatal("a marker past its deadline holds")
+	if _, held, err := SettledUntil(marker, now.Add(2*time.Minute)); held || err != nil {
+		t.Fatalf("a marker past its deadline holds %t (%v)", held, err)
+	}
+
+	// ITS DEADLINE, NOT ITS WRITING, though it says idle.
+	old := now.Add(-time.Hour)
+	if err := os.Chtimes(marker, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	if until, held, err := SettledUntil(marker, now); err != nil || !held ||
+		!until.Equal(time.Unix(now.Add(time.Minute).Unix(), 0)) {
+		t.Fatalf("an idle marker holds until %s (%t, %v), want its own deadline", until, held, err)
+	}
+
+	// A START OWED KEEPS ITS DEADLINE.
+	if err := MarkStartOwed(marker, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	if until, held, err := SettledUntil(marker, now); err != nil || !held ||
+		!until.Equal(time.Unix(now.Add(time.Minute).Unix(), 0)) {
+		t.Fatalf("a start owed holds until %s (%t, %v), want the deadline it had", until, held, err)
 	}
 
 	// NO DEADLINE: SettledFor past its writing, to the second.
@@ -240,6 +261,11 @@ func TestASettlesMarkerHoldsUntilItsDeadline(t *testing.T) {
 // A START THAT STARTED NOTHING, since no settle ended the agent, is answered as no agent, so
 // its node says neither that it started the agent nor that it left it stopped.
 func TestAResumeThatStartedNothingSaysNoAgent(t *testing.T) {
+	// THE NODE'S HOLD ENDS BEFORE THE GUEST'S, a whole second of truncation to spare.
+	if SettledFor < 50*time.Second+time.Second {
+		t.Fatalf("the guest's hold %s leaves the node's 45 s and a second of truncation no room", SettledFor)
+	}
+
 	t.Parallel()
 
 	agent := &fakeAgent{startErr: ErrNotEnded}

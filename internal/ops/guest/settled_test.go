@@ -52,10 +52,12 @@ func TestAnAgentStartRefusesWhileItsHomeIsSettledForAStop(t *testing.T) {
 		t.Fatalf("a start after the settle's deadline answered %v, want it to go on to its account", err)
 	}
 
-	// A MARKER THAT CANNOT BE LOOKED UP refuses, never taken as absent.
-	if err := os.Remove(marker); err != nil {
-		t.Fatal(err)
+	// THE LAPSED MARKER IS CLEARED by the start it no longer held back.
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Fatalf("a start past the settle's deadline left its marker (%v)", err)
 	}
+
+	// A MARKER THAT CANNOT BE LOOKED UP refuses, never taken as absent.
 
 	if err := os.Symlink(marker, marker); err != nil {
 		t.Fatal(err)

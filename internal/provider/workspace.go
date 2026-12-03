@@ -611,7 +611,7 @@ type HomeSettler interface {
 
 // SettleHolds is how long a settle holds, from before it is asked: a stop proved within it
 // killed the VMM before the guest's own hold on its agent lapsed (guestcheckout.SettledFor,
-// counted from the agent's end, which is later), so the agent wrote nothing after its home
+// counted from the settle's start in the guest, which is later), so the agent wrote nothing after its home
 // was written back. A stop proved later is answered as one whose settle could not be told.
 const SettleHolds = 45 * time.Second
 
