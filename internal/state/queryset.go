@@ -385,7 +385,7 @@ type ReadOps interface {
 		arg ledgerdb.ListApplicationKeysEndedSinceParams) ([]ledgerdb.ListApplicationKeysEndedSinceRow, error)
 	ListApplicationEvents(ctx context.Context,
 		arg ledgerdb.ListApplicationEventsParams) ([]ledgerdb.ApplicationEvent, error)
-	ApplicationEventsSince(ctx context.Context, arg ledgerdb.ApplicationEventsSinceParams) ([]string, error)
+	ApplicationKeyEventsSince(ctx context.Context, arg ledgerdb.ApplicationKeyEventsSinceParams) ([]string, error)
 	// Browser sessions (migration 101, #1022).
 	ReadBrowserSession(ctx context.Context, id string) (ledgerdb.BrowserSession, error)
 	ReadBrowserSessionOfCompute(ctx context.Context, computeID string) (ledgerdb.BrowserSession, error)

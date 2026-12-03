@@ -15,6 +15,8 @@ test("presses near in time and place count up to three", () => {
   assert.equal(c.press("left", 12, 11, 600 + CLICK_GAP + 1), 1, "a press past the gap counts one");
   assert.equal(c.press("right", 12, 11, 600 + CLICK_GAP + 2), 1, "another button counts one");
   assert.equal(c.press("right", 30, 11, 600 + CLICK_GAP + 3), 1, "a press far away counts one");
+  assert.equal(c.press("right", 30, 30, 600 + CLICK_GAP + 4), 1, "a press far away in y alone counts one");
+  assert.equal(c.press("right", 30, 30, 600 + 2 * CLICK_GAP + 4), 2, "a press exactly the gap after counts on");
 });
 
 const doc = { page: "T1", doc: 7 };

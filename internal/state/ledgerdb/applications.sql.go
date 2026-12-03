@@ -9,30 +9,37 @@ import (
 	"context"
 )
 
-const applicationEventsSince = `-- name: ApplicationEventsSince :many
+const applicationKeyEventsSince = `-- name: ApplicationKeyEventsSince :many
 SELECT at
   FROM application_events
  WHERE application_id = $1
    AND kind = $2
-   AND at >= CAST($3 AS TEXT)
+   AND key_id <> ''
+   AND at > CAST($3 AS TEXT)
+   AND at <= CAST($4 AS TEXT)
  ORDER BY at
- LIMIT CAST($4 AS BIGINT)
+ LIMIT CAST($5 AS BIGINT)
 `
 
-type ApplicationEventsSinceParams struct {
+type ApplicationKeyEventsSinceParams struct {
 	ApplicationID string
 	Kind          string
 	Since         string
+	Until         string
 	MaxRows       int64
 }
 
-// When each of one application's events of one kind at or after a time happened,
-// bounded: a rate's window, read in the transaction that would add to it.
-func (q *Queries) ApplicationEventsSince(ctx context.Context, arg ApplicationEventsSinceParams) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, applicationEventsSince,
+// When each of one application's events of one kind that a key of its own did after
+// since and no later than until happened, oldest first, bounded: a rate's window, read
+// in the transaction that would add to it. An operator's events name no key and are not
+// among them, and an event stamped after until (a clock since stepped back) counts
+// nothing.
+func (q *Queries) ApplicationKeyEventsSince(ctx context.Context, arg ApplicationKeyEventsSinceParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, applicationKeyEventsSince,
 		arg.ApplicationID,
 		arg.Kind,
 		arg.Since,
+		arg.Until,
 		arg.MaxRows,
 	)
 	if err != nil {

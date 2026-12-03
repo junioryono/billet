@@ -150,6 +150,12 @@ func TestAnApplicationsKeysChangeItsOriginsAFewTimesAMinute(t *testing.T) {
 		t.Errorf("the refused change wrote %q", got.EmbedOrigins)
 	}
 
+	if events := mustRead[[]ApplicationEvent](t)(r.a.ApplicationEvents(ctx, r.app.ID, 100)); countKind(events,
+		application.EventEmbedOrigins) != application.EmbedOriginChangesPerMinute {
+		t.Errorf("the refused change recorded an event: %d embed origins events, want %d",
+			countKind(events, application.EventEmbedOrigins), application.EmbedOriginChangesPerMinute)
+	}
+
 	// THE LIST KEPT, AGAIN, IS ANSWERED; an operator's change is taken.
 	if got, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{last},
 		"application"); err != nil || !slices.Equal(got, []string{last}) {
@@ -161,13 +167,108 @@ func TestAnApplicationsKeysChangeItsOriginsAFewTimesAMinute(t *testing.T) {
 		t.Errorf("an operator's change past the bound: %v", err)
 	}
 
-	// ONCE THE FIRST HAS LEFT THE MINUTE, the key's next is taken.
-	*r.now = first.Add(time.Minute + 6*time.Second)
+	// AT EXACTLY THE MOMENT RETRY-AFTER NAMED, the first has left the minute and the key's
+	// next is taken; the operator's change in between counted nothing.
+	*r.now = first.Add(time.Minute)
 
 	if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://later.example"},
 		"application"); err != nil {
-		t.Errorf("a change once the window moved on: %v", err)
+		t.Errorf("a change at the moment the first left the minute: %v", err)
 	}
+}
+
+// AN OPERATOR'S CHANGES ARE NOT AN APPLICATION'S: however many an operator makes in a
+// minute, the application's own keys still have their whole bound.
+func TestAnOperatorsEmbedOriginsChangesCountNothingAgainstTheApplication(t *testing.T) {
+	r := newViewRig(t)
+	ctx := t.Context()
+
+	for i := range application.EmbedOriginChangesPerMinute + 2 {
+		*r.now = r.now.Add(time.Second)
+
+		if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{fmt.Sprintf("https://ops%d.example", i)},
+			"operator ops"); err != nil {
+			t.Fatalf("operator change %d: %v", i+1, err)
+		}
+	}
+
+	for i := range application.EmbedOriginChangesPerMinute {
+		*r.now = r.now.Add(time.Second)
+
+		if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID,
+			[]string{fmt.Sprintf("https://key%d.example", i)}, "application"); err != nil {
+			t.Fatalf("the key's change %d after the operator's: %v", i+1, err)
+		}
+	}
+}
+
+// THE WINDOW IS THE MINUTE, NO SHORTER: changes spread over most of it still count, and
+// the refusal names when the oldest leaves it.
+func TestAKeysChangesAreCountedOverTheWholeMinute(t *testing.T) {
+	r := newViewRig(t)
+	ctx := t.Context()
+
+	first := r.now.Add(time.Second)
+
+	for i, at := range []time.Duration{0, 50 * time.Second, 51 * time.Second, 52 * time.Second, 53 * time.Second,
+		54 * time.Second} {
+		*r.now = first.Add(at)
+
+		if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID,
+			[]string{fmt.Sprintf("https://w%d.example", i)}, "application"); err != nil {
+			t.Fatalf("change %d: %v", i+1, err)
+		}
+	}
+
+	*r.now = first.Add(55 * time.Second)
+
+	_, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://next.example"},
+		"application")
+
+	var exceeded *application.Exceeded
+	if !errors.As(err, &exceeded) || exceeded.RetryAfter != 5*time.Second {
+		t.Errorf("a change 55 s after the first of six answered %v (%+v), want it refused for 5 s", err, exceeded)
+	}
+}
+
+// A CLOCK STEPPED BACK DOES NOT HOLD A KEY'S CHANGES REFUSED: changes stamped after now
+// count nothing, and a refusal never names more than the minute.
+func TestAClockSteppedBackCountsNoChangeFromTheFuture(t *testing.T) {
+	r := newViewRig(t)
+	ctx := t.Context()
+
+	for i := range application.EmbedOriginChangesPerMinute {
+		*r.now = r.now.Add(time.Second)
+
+		if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID,
+			[]string{fmt.Sprintf("https://a%d.example", i)}, "application"); err != nil {
+			t.Fatalf("change %d: %v", i+1, err)
+		}
+	}
+
+	*r.now = r.now.Add(-time.Hour)
+
+	if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://back.example"},
+		"application"); err != nil {
+		t.Errorf("a change after the clock stepped back an hour: %v", err)
+	}
+
+	if got := retryAfter(ts(r.now.Add(time.Hour)), *r.now); got != time.Minute {
+		t.Errorf("a change stamped an hour ahead asks a wait of %s, want the minute at most", got)
+	}
+}
+
+// countKind is how many of events are of kind.
+func countKind(events []ApplicationEvent, kind string) int {
+	n := 0
+
+	for _, e := range events {
+		if e.Kind == kind {
+			n++
+		}
+	}
+
+	return n
 }
 
 // AN APPLICATION'S OWN KEY CHANGES ITS ORIGINS ONLY WHILE IT STANDS, judged in the write's
@@ -213,6 +314,16 @@ func TestAnEmbedOriginsWriteIsHeldToItsKeyAndRecordsOnlyAChange(t *testing.T) {
 
 	if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://c.example"}, "application"); !errors.Is(err, ErrApplicationNotFound) {
 		t.Errorf("a revoked key answered %v, want ErrApplicationNotFound", err)
+	}
+
+	// THE LIST ALREADY KEPT, BY A KEY THAT NO LONGER STANDS OR IS ANOTHER'S, is refused
+	// as any change is: the answer that takes no writer still asks the key first.
+	if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://a.example"}, "application"); !errors.Is(err, ErrApplicationNotFound) {
+		t.Errorf("a revoked key sending the list kept answered %v, want ErrApplicationNotFound", err)
+	}
+
+	if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, other.ID, r.key.ID, nil, "application"); !errors.Is(err, ErrApplicationNotFound) {
+		t.Errorf("another application's key sending its list kept answered %v, want ErrApplicationNotFound", err)
 	}
 
 	if got := mustRead[Application](t)(r.a.Application(ctx, r.app.ID)); !slices.Equal(got.EmbedOrigins,

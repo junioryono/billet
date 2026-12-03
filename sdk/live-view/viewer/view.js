@@ -324,12 +324,18 @@ export class LiveView {
     field.setAttribute("spellcheck", "false");
     field.setAttribute("enterkeyhint", want.element === "textarea" ? "enter" : "go");
     field.value = SENTINEL;
-    field.addEventListener("beforeinput", (ev) => this.beforeInput(ev));
-    field.addEventListener("compositionstart", () => this.mirror.compositionStart());
-    field.addEventListener("compositionend", () => this.act(this.mirror.compositionEnd(field.value)));
-    field.addEventListener("input", (ev) => this.act(this.mirror.input(field.value, ev.isComposing)));
-    field.addEventListener("keydown", (ev) => this.mirrorKey(ev));
+    // A FIELD REPLACED SAYS NOTHING MORE: a late event of the old field (a composition
+    // ending as it leaves the page) reaches neither the new field's state nor the page.
+    const live = () => this.field === field;
+    field.addEventListener("beforeinput", (ev) => live() && this.beforeInput(ev));
+    field.addEventListener("compositionstart", () => live() && this.mirror.compositionStart());
+    field.addEventListener("compositionend", () => live() && this.act(this.mirror.compositionEnd(field.value)));
+    field.addEventListener("input", (ev) => live() && this.act(this.mirror.input(field.value, ev.isComposing)));
+    field.addEventListener("keydown", (ev) => live() && this.mirrorKey(ev));
     field.addEventListener("focus", () => this.caretEnd());
+    // THE NEW FIELD IS THE FIELD BEFORE THE OLD ONE LEAVES, so what the old one fires as
+    // it is removed is already not live.
+    this.field = field;
     if (old && old.parentNode) {
       const focused = document.activeElement === old;
       old.replaceWith(field);
@@ -339,7 +345,6 @@ export class LiveView {
     } else {
       this.mirrorWrap.append(field);
     }
-    this.field = field;
     return field;
   }
 

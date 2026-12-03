@@ -373,13 +373,27 @@ func TestAPageWhoseOriginsCannotBeProvedIsFramedNowhere(t *testing.T) {
 			gate := vr.views.originsGate
 			vr.views.mu.Unlock()
 
+			// THE HELD READ LET GO once the page has answered without it, or at the page's
+			// own bound of 30 s, so a page that waited for it fails here by name rather
+			// than at the suite's timeout.
+			var once sync.Once
+
+			release := func() {
+				if gate != nil {
+					once.Do(func() { close(gate) })
+				}
+			}
+
+			guard := time.AfterFunc(30*time.Second, release)
+			t.Cleanup(func() {
+				guard.Stop()
+				release()
+			})
+
 			began := time.Now()
 			rec := vr.page(t, "/browser/sessions/"+tc.id+"/live")
 
-			// THE HELD READ LET GO only once the page has answered without it.
-			if gate != nil {
-				close(gate)
-			}
+			release()
 
 			if took := time.Since(began); tc.within > 0 && took > tc.within {
 				t.Errorf("the page took %s to answer, its source still reading; want it within %s", took, tc.within)

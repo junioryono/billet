@@ -3,6 +3,7 @@ package liveview_test
 import (
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -77,6 +78,12 @@ func TestThePageLoadsOnlyItsOwnFiles(t *testing.T) {
 
 	if strings.Contains(lower, "<style") || strings.Contains(lower, "style=") {
 		t.Error("the page carries an inline style, which its policy refuses")
+	}
+
+	// NOR AN EVENT HANDLER IN AN ATTRIBUTE (on<event>=), NOR A javascript: ADDRESS, both
+	// inline script.
+	if regexp.MustCompile(`\son[a-z]+\s*=`).MatchString(lower) || strings.Contains(lower, "javascript:") {
+		t.Error("the page carries an inline event handler or a javascript: address, which its policy refuses")
 	}
 }
 

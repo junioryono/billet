@@ -24,15 +24,22 @@
   var TOKEN = /^blv_[A-Za-z0-9_-]{43}$/;
   var VIEWER = /^\/browser\/sessions\/[0-9a-f]{32}\/live$/;
   var LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
-  // SERVED is the origin of the edge this script was loaded from, when it was loaded
-  // from an edge's own address for it: a token is then posted to that edge's viewer
-  // alone, whatever viewerUrl an embedding page was given.
+  // SERVED is the origin of the edge this script was loaded from, when a classic script
+  // element loaded it from an edge's own address for it: a token is then posted to that
+  // edge's viewer alone, whatever viewerUrl an embedding page was given. A module or a
+  // copy has no such element, and is held only to viewerUrl's shape.
   var SERVED = servedFrom(root);
 
   function servedFrom(r) {
     try {
       var s = r.document && r.document.currentScript;
-      if (s && typeof s.src === "string" && s.src) {
+      // A SCRIPT ELEMENT, NOT WHATEVER document.currentScript NAMES: a page's own markup
+      // can put an element of another kind under that name (<img name="currentScript">),
+      // whose src would otherwise pin a token to the origin it names.
+      if (typeof r.HTMLScriptElement !== "function" || !(s instanceof r.HTMLScriptElement)) {
+        return null;
+      }
+      if (typeof s.src === "string" && s.src) {
         var u = new URL(s.src);
         if (u.pathname === "/browser/live-view/sdk.js") {
           return u.origin;
@@ -84,8 +91,10 @@
     var win = container.ownerDocument.defaultView;
     var waitReady = typeof opts.readyTimeout === "number" && opts.readyTimeout > 0 ? opts.readyTimeout : 20000;
     var readyTimer = 0;
+    var connectTimer = 0;
     var ended = false;
     var handed = false;
+    var connected = false;
 
     function emit(out) {
       if (out.type === "ended") {
@@ -116,12 +125,24 @@
           frame.contentWindow.postMessage({ type: PREFIX + "open", token: token }, origin);
           token = null;
           handed = true;
+          // THE CONNECT DEADLINE: a token posted into a document navigating away, or a
+          // frame that loaded again into a page that never says ready, would otherwise
+          // leave the view neither connected nor ended.
+          connectTimer = win.setTimeout(function () {
+            if (!connected) {
+              emit({ type: "ended", why: "unavailable", code: 0 });
+            }
+          }, waitReady);
         } else if (handed) {
           // A SECOND READY is a frame that loaded again after its token went: it holds
           // none now, and the view has ended.
           emit({ type: "ended", why: "lost", code: 0 });
         }
         return;
+      }
+      if (type === "connected" || type === "ended") {
+        win.clearTimeout(connectTimer);
+        connected = connected || type === "connected";
       }
       var out = { type: type };
       if (type === "input") {
@@ -151,6 +172,7 @@
       destroy: function () {
         token = null;
         win.clearTimeout(readyTimer);
+        win.clearTimeout(connectTimer);
         win.removeEventListener("message", onMessage);
         if (frame.parentNode) {
           frame.parentNode.removeChild(frame);

@@ -15,6 +15,14 @@ const TOKEN = "blv_" + "Q".repeat(43);
 
 // loadSDK runs sdk.js as a page's classic script, in a world of its own with a window
 // that records its message listeners.
+// Script stands for HTMLScriptElement in the SDK's realm: what a page's own script
+// elements are, as a clobbering element of another kind is not.
+class Script {
+  constructor(src) {
+    this.src = src;
+  }
+}
+
 function loadSDK(script) {
   const listeners = new Set();
   const timers = [];
@@ -37,7 +45,10 @@ function loadSDK(script) {
     appendChild(el) { this.children.push(el); el.parentNode = this; },
     removeChild(el) { this.children = this.children.filter((c) => c !== el); el.parentNode = null; },
   };
-  const context = vm.createContext(script === undefined ? { URL } : { URL, document: { currentScript: { src: script } } });
+  // A STRING IS A SCRIPT ELEMENT'S ADDRESS; AN OBJECT, WHATEVER A PAGE PUT UNDER THE NAME.
+  const current = typeof script === "string" ? new Script(script) : script;
+  const context = vm.createContext(script === undefined ? { URL }
+    : { URL, HTMLScriptElement: Script, document: { currentScript: current } });
   vm.runInContext(readFileSync(new URL("../js/sdk.js", import.meta.url), "utf8"), context);
   const deliver = (ev) => [...listeners].forEach((f) => f(ev));
   // fire runs every timer not cleared, as if its time had come.
@@ -68,6 +79,12 @@ test("an SDK an edge served refuses another origin's viewer", () => {
 
   const copied = loadSDK("https://app.example/vendor/sdk.js");
   assert.doesNotThrow(() => copied.sdk.mount(copied.container, { viewerUrl: VIEWER, token: TOKEN }));
+
+  // AN ELEMENT OF ANOTHER KIND UNDER THE NAME (<img name="currentScript">) PINS NOTHING:
+  // it cannot turn the pin to the origin it names.
+  const clobbered = loadSDK({ src: "https://attacker.example/browser/live-view/sdk.js" });
+  assert.doesNotThrow(() => clobbered.sdk.mount(clobbered.container, { viewerUrl: VIEWER, token: TOKEN }),
+    "a clobbered currentScript pinned the SDK to another origin");
 });
 
 // A FRAME THAT LOADS AGAIN AFTER ITS TOKEN WENT holds none: the view has ended, once,
@@ -85,13 +102,29 @@ test("a second ready after the hand-off ends the view as lost", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ type: "connected" }, { type: "ended", why: "lost", code: 0 }]);
 });
 
-test("a frame that says ready in time is not ended by the deadline", () => {
-  const { sdk, container, frameWindow, deliver, fire } = loadSDK();
+test("a frame that says ready and connects in time is not ended by either deadline", () => {
+  const { sdk, container, frameWindow, deliver, fire, timers } = loadSDK();
   const events = [];
   sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN, onEvent: (e) => events.push(e), readyTimeout: 5000 });
   deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } });
+  deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.connected" } });
   fire();
-  assert.deepEqual(events, []);
+  assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ type: "connected" }]);
+  // BOTH DEADLINES ARE THE ONE readyTimeout NAMES.
+  assert.deepEqual(timers.map((tm) => tm.ms), [5000, 5000]);
+});
+
+// A TOKEN HANDED TO A FRAME THAT NEVER CONNECTS (a document navigating away, a frame
+// that loaded again into a page that never says ready) ends the view, once.
+test("a frame given its token that never connects ends as unavailable", () => {
+  const { sdk, container, frameWindow, deliver, fire, posted } = loadSDK();
+  const events = [];
+  sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN, onEvent: (e) => events.push(e), readyTimeout: 5000 });
+  deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } });
+  assert.equal(posted.length, 1);
+  fire();
+  fire();
+  assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ type: "ended", why: "unavailable", code: 0 }]);
 });
 
 test("the token goes once to the frame's own origin, and only when the frame says it is ready", () => {

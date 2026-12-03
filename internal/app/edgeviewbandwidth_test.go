@@ -47,4 +47,13 @@ func TestTheEdgePacesViewsToTheConfiguredBandwidth(t *testing.T) {
 	if edgeBrowserOptions(&none, served(nil), a, nil, log) != nil || none.Views != nil || none.ViewBandwidth != 0 {
 		t.Error("an edge serving no browser sessions was given live views")
 	}
+
+	// AN EDGE TAKING NO APPLICATION'S KEY, browsers configured or not, is given none.
+	noKeys := served(&config.BrowsersConfig{})
+	noKeys.Server.Edge.Applications = nil
+
+	var keyless edge.Options
+	if edgeBrowserOptions(&keyless, noKeys, a, nil, log) != nil || keyless.Views != nil {
+		t.Error("an edge taking no application's key was given live views")
+	}
 }

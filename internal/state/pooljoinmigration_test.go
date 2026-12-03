@@ -8,11 +8,11 @@ import (
 )
 
 // ledgerAt75 is a ledger migrated to 75 and no further, so the next open applies
-// migration 76 and every one after it. rewindNewest takes back the newest, 114 (a
-// golden's network), and then 113 through 76 are undone.
+// migration 76 and every one after it. rewindNewest takes back the newest, 115 (an
+// application's embed origins), and then 114 through 76 are undone.
 //
-// IT REFUSES A NEWER BINARY, as rewindNewest does: a migration 115 would be the one
-// rewindNewest took back, and 114 would stay behind on a ledger this test still calls 75.
+// IT REFUSES A NEWER BINARY, as rewindNewest does: a migration 116 would be the one
+// rewindNewest took back, and 115 would stay behind on a ledger this test still calls 75.
 func ledgerAt75(t *testing.T) string {
 	t.Helper()
 

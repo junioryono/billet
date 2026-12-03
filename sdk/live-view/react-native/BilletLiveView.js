@@ -85,11 +85,21 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
         fail();
       }
     }, READY_WAIT);
+    // AN EFFECT RUN AGAIN WHILE THE TOKEN IS HANDED (a refresh in development, a hidden
+    // screen shown again) arms the connect deadline again, as its cleanup cleared it.
+    if (stage.current === "handed") {
+      clearTimeout(connectTimer.current);
+      connectTimer.current = setTimeout(() => {
+        if (stage.current === "handed") {
+          endHere("unavailable");
+        }
+      }, READY_WAIT);
+    }
     return () => {
       clearTimeout(timer);
       clearTimeout(connectTimer.current);
     };
-  }, [fail]);
+  }, [fail, endHere]);
 
   const onMessage = useCallback((e) => {
     const { data, url: from } = e.nativeEvent;
@@ -152,8 +162,8 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       originWhitelist={[url.origin]}
       onShouldStartLoadWithRequest={(req) => isViewer(req.url, viewer.current)}
       onMessage={onMessage}
-      onError={fail}
-      onHttpError={fail}
+      onError={lost}
+      onHttpError={lost}
       onContentProcessDidTerminate={lost}
       onRenderProcessGone={lost}
       javaScriptEnabled

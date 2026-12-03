@@ -76,8 +76,25 @@ func TestTheApplicationsStoreSetsEmbedOriginsByAStandingKey(t *testing.T) {
 		t.Errorf("a revoked key's change = %v; want api.ErrNoApplication", err)
 	}
 
+	// THE APPLICATION'S KEYS PAST THEIR BOUND (the first key's change counts among them):
+	// the refusal reaches the API whole, for its 429.
 	other := newKey("bak_embedkey2")
 
+	for i := range application.EmbedOriginChangesPerMinute - 1 {
+		if _, err := store.SetEmbedOrigins(ctx, app.ID, other.ID, []string{fmt.Sprintf("https://n%d.example", i)},
+			"application"); err != nil {
+			t.Fatalf("change %d: %v", i+1, err)
+		}
+	}
+
+	var exceeded *application.Exceeded
+	if _, err := store.SetEmbedOrigins(ctx, app.ID, other.ID, []string{"https://past.example"},
+		"application"); !errors.As(err, &exceeded) || exceeded.Which != application.QuotaEmbedOriginChanges {
+		t.Errorf("a change past the bound = %v; want the quota's refusal, whole", err)
+	}
+
+	// A REMOVED APPLICATION'S KEYS WENT WITH IT, so its change is no application's (the
+	// adapter's ErrApplicationRemoved mapping is for a removal the key outlived).
 	if _, err := a.RemoveApplication(ctx, app.ID, "operator test"); err != nil {
 		t.Fatal(err)
 	}

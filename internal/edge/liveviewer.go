@@ -275,8 +275,10 @@ func (s *Server) viewerFile(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Type", asset.contentType)
 
 	if asset.crossOrigin {
-		// THE SDK IS LOADED BY AN APPLICATION'S OWN PAGE, as a script or a module: it
-		// carries nothing of anyone's, and no credential is sent for it.
+		// THE SDK IS LOADED BY AN APPLICATION'S OWN PAGE: it carries nothing of anyone's,
+		// and no credential is sent for it. Loaded by a classic script element from this
+		// address, it hands a token to this edge's viewer alone; a module or a copy has no
+		// script element to read its address from, and is held only to viewer_url's shape.
 		h.Set("Cross-Origin-Resource-Policy", "cross-origin")
 		h.Set("Access-Control-Allow-Origin", "*")
 	}

@@ -563,8 +563,18 @@ func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, key
 		}
 
 		unchanged = r.EmbedOrigins == strings.Join(parsed, " ")
+		if unchanged {
+			return nil
+		}
 
-		return nil
+		// A KEY PAST ITS BOUND IS REFUSED HERE, without the writer; the transaction asks
+		// again, and its answer is the one that holds.
+		keyChanges, err := a.keyEmbedChanges(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		return embedChangesExceeded(keyChanges, a.now())
 	})
 
 	switch {
@@ -577,15 +587,42 @@ func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, key
 	return a.setEmbedOrigins(ctx, id, origins, by, keyID)
 }
 
+// keyEmbedChanges is when each change an application's keys made to its embed origins
+// in the minute up to now happened, oldest first, at most the bound's worth.
+func (a *Allocator) keyEmbedChanges(ctx context.Context, q state.ReadOps, id string) ([]string, error) {
+	now := a.now()
+
+	at, err := q.ApplicationKeyEventsSince(ctx, ledgerdb.ApplicationKeyEventsSinceParams{
+		ApplicationID: id, Kind: application.EventEmbedOrigins, Since: ts(now.Add(-time.Minute)), Until: ts(now),
+		MaxRows: application.EmbedOriginChangesPerMinute,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("alloc: read application %s's embed origins changes: %w", id, err)
+	}
+
+	return at, nil
+}
+
+// embedChangesExceeded refuses a key's change once the minute holds the bound's worth,
+// naming when the oldest leaves it; nil admits.
+func embedChangesExceeded(changes []string, now time.Time) error {
+	if len(changes) < application.EmbedOriginChangesPerMinute {
+		return nil
+	}
+
+	return &application.Exceeded{Which: application.QuotaEmbedOriginChanges,
+		Limit: application.EmbedOriginChangesPerMinute, RetryAfter: retryAfter(changes[0], now)}
+}
+
 // retryAfter is how long until a change counted at oldest leaves the minute's window,
-// at least a second: a stamp that does not read waits the whole minute.
+// from a second to the minute: a stamp that does not read waits the whole minute.
 func retryAfter(oldest string, now time.Time) time.Duration {
 	at := parseStamp(oldest)
 	if at.IsZero() {
 		return time.Minute
 	}
 
-	return max(at.Add(time.Minute).Sub(now), time.Second)
+	return min(max(at.Add(time.Minute).Sub(now), time.Second), time.Minute)
 }
 
 // setEmbedOrigins is both: keyID is the key held to standing, or empty for an operator's,
@@ -619,11 +656,8 @@ func (a *Allocator) setEmbedOrigins(ctx context.Context, id string, origins []st
 		var keyChanges []string
 		if keyID != "" {
 			var err error
-			if keyChanges, err = q.ApplicationEventsSince(ctx, ledgerdb.ApplicationEventsSinceParams{
-				ApplicationID: id, Kind: application.EventEmbedOrigins, Since: ts(a.now().Add(-time.Minute)),
-				MaxRows: application.EmbedOriginChangesPerMinute,
-			}); err != nil {
-				return fmt.Errorf("alloc: read application %s's embed origins changes: %w", id, err)
+			if keyChanges, err = a.keyEmbedChanges(ctx, q, id); err != nil {
+				return err
 			}
 		}
 
@@ -639,11 +673,11 @@ func (a *Allocator) setEmbedOrigins(ctx context.Context, id string, origins []st
 		case r.EmbedOrigins == stored:
 			// NOTHING CHANGES, and nothing is recorded: a retry is not a change.
 			return nil
-		case len(keyChanges) >= application.EmbedOriginChangesPerMinute:
-			// A KEY'S CHANGES ARE BOUNDED, an operator's counted with them but never
-			// refused; the next is admitted a minute after the oldest in the window.
-			return &application.Exceeded{Which: application.QuotaEmbedOriginChanges,
-				Limit: application.EmbedOriginChangesPerMinute, RetryAfter: retryAfter(keyChanges[0], a.now())}
+		case embedChangesExceeded(keyChanges, a.now()) != nil:
+			// A KEY'S CHANGES ARE BOUNDED, and only its application's keys' are counted:
+			// an operator's are neither counted nor refused. The next is admitted a minute
+			// after the oldest in the window.
+			return embedChangesExceeded(keyChanges, a.now())
 		}
 
 		n, err := q.SetApplicationEmbedOrigins(ctx, ledgerdb.SetApplicationEmbedOriginsParams{
