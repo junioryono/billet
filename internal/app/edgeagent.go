@@ -197,11 +197,14 @@ func (r *agentReader) ask(ctx context.Context, compute string, ask *agentAsk) {
 // else recovers, so one would end the control plane, scheduling included. What it panicked
 // with is never quoted.
 func (r *agentReader) safely(ctx context.Context, compute string) api.AgentState {
-	// UNREACHABLE UNLESS THE READ RETURNS: a panic leaves it standing.
-	state := unknownAgent(apiwire.AgentWhyUnreachable)
+	var state api.AgentState
 
 	func() {
-		defer func() { _ = recover() }()
+		defer func() {
+			if recover() != nil {
+				state = unknownAgent(apiwire.AgentWhyUnreachable)
+			}
+		}()
 
 		state = r.readOnce(ctx, compute)
 	}()
@@ -252,12 +255,7 @@ func (r *agentReader) readOnce(ctx context.Context, compute string) api.AgentSta
 	defer stream.Close()
 
 	// THE READ ENDS WITH ITS BOUND, whatever the guest does: the stream is closed under it.
-	// ITS OWN GOROUTINE, so its own recover: a panic there is outside safely's.
-	stop := context.AfterFunc(ctx, func() {
-		defer func() { _ = recover() }()
-
-		_ = stream.Close()
-	})
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
 	defer stop()
 
 	answer, err := guestagentstate.ReadAnswer(stream)
