@@ -473,7 +473,7 @@ func TestAKeyIsRevokedOnItsComputesProofWhateverItsNode(t *testing.T) {
 			requestAndPass(t, ctl, ws, workspace.RequestDestroy)
 		}},
 		{"two absences across the grace", func(t *testing.T, ctl *workspacectl.Controller, wire *scriptedWire,
-			clock *tokenClock, _ *alloc.Allocator, _ workspace.Workspace,
+			clock *tokenClock, a *alloc.Allocator, ws workspace.Workspace,
 		) {
 			t.Helper()
 
@@ -484,6 +484,11 @@ func TestAKeyIsRevokedOnItsComputesProofWhateverItsNode(t *testing.T) {
 			for range 4 {
 				clock.advance(2 * time.Minute)
 				passes(t, ctl, 1)
+			}
+
+			// A VMM THAT ENDED BY ITSELF SETTLED NOTHING (#1316): its home is recorded so.
+			if got := workspaceRow(t, a, ws.ID).HomeUnsettled; got != nodeapi.HomeUnanswered {
+				t.Fatalf("a VMM proved gone by its absence left its home recorded %q, want unanswered", got)
 			}
 		}},
 		{"an operator's assertion for a decommissioned host", func(t *testing.T, ctl *workspacectl.Controller,

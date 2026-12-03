@@ -136,6 +136,9 @@ type Runner struct {
 	// savedStops are the computes whose VMM this process stopped on a saved checkout
 	// (#1039), so a removal asked again after its answer was lost is answered by that stop.
 	savedStops savedStops
+	// settleHolds is how long a settle holds before the stop it came before must be proved
+	// (#1316): provider.SettleHolds unless a test says otherwise.
+	settleHolds time.Duration
 	// givenElsewhere holds each compute whose home an attach said it gave somewhere other
 	// than its record names, as the homeRecord marking it (#513): every start and release of
 	// that compute is refused while the process lives, whether or not its record could be

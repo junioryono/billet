@@ -61,7 +61,8 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Migration 101 carries browser sessions: a session beside its compute, the identity its start sends, and a golden's kind (#1022).**
 - **Migration 102 carries browser contexts: a context by its application's external id, its versions and their objects, its pin, and a session's `persist` and `from_version` (#1023).**
 - **Migration 112 carries the cephfs home keys owed their revocation: one row per compute and place, written before the key is made, revoked only on its compute's proof (#1214).**
-- **Migration 113 carries workspace shares: one row per grantee, a revocation a delete, and every grant, change and revocation audited (#1322).**
+- **Migration 114 carries a golden's default network: the egress and preview ports a workspace created from it without naming its own is recorded with, written once at its build and never changed (#1013).**
+- **Migration 115 carries workspace shares: one row per grantee, a revocation a delete, and every grant, change and revocation audited (#1322).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).
 

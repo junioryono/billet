@@ -1,4 +1,4 @@
--- Workspace shares (migration 113, #1322): who a workspace is shared with and at what
+-- Workspace shares (migration 115, #1322): who a workspace is shared with and at what
 -- role, and the audit record of each grant, change and revocation. A share grants
 -- nothing on its own; the control plane proves its grantee again at every use.
 
@@ -29,7 +29,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
        updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal,
        secrets_refusal, request_guarded, removal_refusal, ref, clone_state, clone_refusal,
-       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home
+       conversation, conversation_resumed, checkout_branch, conversation_home, resume_home, home_unsettled
   FROM workspaces
  WHERE id IN (SELECT workspace_id FROM workspace_shares
                WHERE grantee_kind = 'person' AND grantee_id = @grantee_id AND grantee_id > 0)

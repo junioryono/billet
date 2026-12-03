@@ -4,20 +4,22 @@
 -- name: InsertGolden :exec
 INSERT INTO goldens
    (id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
-    state, requested_by, created_at, repository_id, kind)
+    state, requested_by, created_at, repository_id, kind, network)
 VALUES (@id, @scope, @image, @vcpu, @memory, @provider, @builder_compute, @node, @store_id,
-        @snapshot, 'building', @requested_by, @created_at, @repository_id, @kind);
+        @snapshot, 'building', @requested_by, @created_at, @repository_id, @kind, @network);
 
 -- name: ReadGolden :one
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
-       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind
+       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind,
+       network
   FROM goldens WHERE id = @id;
 
 -- name: ListGoldens :many
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
-       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind
+       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind,
+       network
   FROM goldens
  WHERE (CAST(@include_removed AS BIGINT) = 1 OR state NOT IN ('removed', 'failed'))
  ORDER BY created_at DESC, id
@@ -28,7 +30,8 @@ SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id
 -- no listing's bound may leave one out.
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
-       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind
+       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind,
+       network
   FROM goldens
  WHERE state = 'published'
  ORDER BY created_at, id;
@@ -37,7 +40,8 @@ SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id
 -- Every golden the reconciler still has something to do for.
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
-       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind
+       requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind,
+       network
   FROM goldens
  WHERE state IN ('building', 'publishing', 'retired', 'removing')
  ORDER BY created_at, id;

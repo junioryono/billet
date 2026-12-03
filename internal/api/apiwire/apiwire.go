@@ -89,6 +89,10 @@ type WorkspaceResponse struct {
 	// read it: THE GUEST'S CLAIM, and what `resume` of its conversation is cloned at unless
 	// the create names a ref. Empty for none claimed.
 	CheckoutBranch string `json:"checkout_branch"`
+	// HomeUnsettled is why its last stop did not write its owner's home back, in words, empty
+	// when it did or nothing was asked (#1316): the home may lack its guest's latest writes,
+	// its agent's conversation among them, and a resume of that conversation says so.
+	HomeUnsettled string `json:"home_unsettled"`
 	// IdleWarnedAt is when its owner was warned it had been idle; a suspension is
 	// recommended, and nothing is stopped.
 	IdleWarnedAt string `json:"idle_warned_at"`
@@ -178,6 +182,10 @@ type CreateWorkspaceRequest struct {
 	// ref the branch that workspace's guest last said its checkout was on.
 	// Given empty, it is refused: an unset variable is never a new conversation.
 	Resume *string `json:"resume,omitempty"`
+	// AcceptUnsettled resumes a conversation whose workspace was stopped before its home was
+	// written back, whose latest turns may be missing from the home (#1316): without it, such
+	// a resume is refused, saying why.
+	AcceptUnsettled bool `json:"accept_unsettled,omitempty"`
 }
 
 // ForkWorkspaceRequest asks for a fork of a running workspace.

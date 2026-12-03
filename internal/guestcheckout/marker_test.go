@@ -1,0 +1,69 @@
+package guestcheckout
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// THE MARKER'S LOCK HOLDS EVERY OTHER READER AND WRITER BACK (#1316): the agent's start does
+// not read the marker, nor write it, while a settle holds the lock, and does once it lets go.
+func TestTheMarkersLockHoldsTheAgentsStartBack(t *testing.T) {
+	t.Parallel()
+
+	marker := filepath.Join(t.TempDir(), "agent-settled")
+
+	unlock, err := lockMarker(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	read := make(chan error, 1)
+
+	go func() {
+		_, _, err := HoldStart(marker, time.Now())
+		read <- err
+	}()
+
+	select {
+	case err := <-read:
+		unlock()
+		t.Fatalf("the agent's start read the marker while its lock was held (%v)", err)
+	case <-time.After(markerLockBound / 4):
+	}
+
+	unlock()
+
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Fatalf("the agent's start, once the lock was let go: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the agent's start never read the marker once its lock was let go")
+	}
+}
+
+// A LOCK HELD PAST ITS BOUND IS AN ERROR, never a wait without end: a caller refuses rather than
+// hang on a holder that does not let go.
+func TestAMarkerLockHeldPastItsBoundIsAnError(t *testing.T) {
+	t.Parallel()
+
+	marker := filepath.Join(t.TempDir(), "run", "billet", "agent-settled")
+
+	unlock, err := lockMarker(marker)
+	if err != nil {
+		t.Fatalf("a lock whose directory did not exist: %v", err)
+	}
+	defer unlock()
+
+	began := time.Now()
+
+	if _, _, err := HoldStart(marker, time.Now()); err == nil {
+		t.Fatal("the agent's start read the marker while another held its lock")
+	}
+
+	if waited := time.Since(began); waited < markerLockBound || waited > markerLockBound+5*time.Second {
+		t.Fatalf("the agent's start waited %s for the lock, want its bound, %s", waited, markerLockBound)
+	}
+}

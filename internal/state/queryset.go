@@ -415,7 +415,7 @@ type ReadOps interface {
 	ReadBrowserViewAdmission(ctx context.Context, viewID string) (ledgerdb.ReadBrowserViewAdmissionRow, error)
 	ListBrowserLiveViewsRevokedSince(ctx context.Context,
 		arg ledgerdb.ListBrowserLiveViewsRevokedSinceParams) ([]ledgerdb.ListBrowserLiveViewsRevokedSinceRow, error)
-	// Workspace shares (migration 113, #1322).
+	// Workspace shares (migration 115, #1322).
 	ListWorkspaceShares(ctx context.Context, workspaceID string) ([]ledgerdb.WorkspaceShare, error)
 	ListSharesOfOpenWorkspaces(ctx context.Context) ([]ledgerdb.WorkspaceShare, error)
 	ListWorkspacesSharedWith(ctx context.Context, arg ledgerdb.ListWorkspacesSharedWithParams) ([]ledgerdb.Workspace,
@@ -664,6 +664,7 @@ type WriteOps interface {
 	SetWorkspaceRemovalRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceRemovalRefusalParams) (int64, error)
 	SetWorkspaceClone(ctx context.Context, arg ledgerdb.SetWorkspaceCloneParams) (int64, error)
 	SetWorkspaceCheckoutBranch(ctx context.Context, arg ledgerdb.SetWorkspaceCheckoutBranchParams) (int64, error)
+	SetWorkspaceHomeUnsettled(ctx context.Context, arg ledgerdb.SetWorkspaceHomeUnsettledParams) (int64, error)
 	SetWorkspaceConversationHome(ctx context.Context, arg ledgerdb.SetWorkspaceConversationHomeParams) (int64, error)
 	RequestWorkspace(ctx context.Context, arg ledgerdb.RequestWorkspaceParams) (int64, error)
 	SetGoldenState(ctx context.Context, arg ledgerdb.SetGoldenStateParams) (int64, error)
@@ -746,7 +747,7 @@ type WriteOps interface {
 		arg ledgerdb.DeleteRevokedBrowserLiveViewsOfSessionParams) (int64, error)
 	DeleteBrowserLiveViewsOfSession(ctx context.Context, sessionID string) (int64, error)
 	RevokeBrowserLiveView(ctx context.Context, arg ledgerdb.RevokeBrowserLiveViewParams) (int64, error)
-	// Workspace shares (migration 113, #1322).
+	// Workspace shares (migration 115, #1322).
 	InsertWorkspaceShare(ctx context.Context, arg ledgerdb.InsertWorkspaceShareParams) error
 	SetWorkspaceShareRole(ctx context.Context, arg ledgerdb.SetWorkspaceShareRoleParams) (int64, error)
 	DeleteWorkspaceShare(ctx context.Context, arg ledgerdb.DeleteWorkspaceShareParams) (int64, error)
