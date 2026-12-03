@@ -236,6 +236,16 @@ func TestALinkAtAJailsPathIsNotFollowed(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// WHAT THE LINK NAMES HOLDS A SOCKET OF ITS OWN, which must not be taken for this jail's.
+	theirs := filepath.Join(target, "root", "run", "firecracker.socket")
+	if err := os.MkdirAll(filepath.Dir(theirs), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(theirs, []byte("theirs"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	j := jail{base: base, execName: "firecracker", id: theInstance}
 	if err := os.MkdirAll(filepath.Dir(j.dir()), 0o700); err != nil {
 		t.Fatal(err)
@@ -253,7 +263,7 @@ func TestALinkAtAJailsPathIsNotFollowed(t *testing.T) {
 		t.Fatalf("the link at the jail's path was left: %v", err)
 	}
 
-	for _, path := range []string{filepath.Join(target, "root"), filepath.Join(target, "billet-owner")} {
+	for _, path := range []string{filepath.Join(target, "root"), filepath.Join(target, "billet-owner"), theirs} {
 		if _, err := os.Stat(path); err != nil {
 			t.Errorf("what the link names lost %s: %v", filepath.Base(path), err)
 		}
@@ -303,7 +313,7 @@ func TestAJailsRemovalTakesTheSocketBeforeThePidFile(t *testing.T) {
 	}
 }
 
-// A DIRECTORY UNDER THE SOCKET'S NAME IS LEFT TO THE CHROOT'S REMOVAL (#1284): no VMM makes one,
+// A DIRECTORY UNDER THE SOCKET'S NAME DOES NOT WEDGE THE REMOVAL (#1284): only a VMM makes one,
 // and an unlink of it would refuse every Destroy for ever.
 func TestADirectoryUnderTheSocketsNameDoesNotWedgeTheRemoval(t *testing.T) {
 	t.Parallel()
@@ -483,5 +493,33 @@ func TestADirectoryUnderTheSocketsNameThatWillNotGoKeepsThePidFile(t *testing.T)
 
 	if _, err := os.Stat(j.pidFile()); err != nil {
 		t.Fatalf("the pid file went while the socket's directory stayed: %v", err)
+	}
+}
+
+// A DIRECTORY UNDER THE SOCKET'S NAME GOES BEFORE THE PID FILE (#1284), as a socket does: by
+// any account, root's among them.
+func TestADirectoryUnderTheSocketsNameGoesBeforeThePidFile(t *testing.T) {
+	t.Parallel()
+
+	j := jail{base: t.TempDir(), execName: "firecracker", id: theInstance}
+
+	if err := os.MkdirAll(filepath.Join(j.socket(), "deeper"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(j.pidFile(), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := removeSocketBeneath(j); err != nil {
+		t.Fatalf("removeSocketBeneath: %v", err)
+	}
+
+	if _, err := os.Lstat(j.socket()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the directory under the socket's name was left: %v", err)
+	}
+
+	if _, err := os.Stat(j.pidFile()); err != nil {
+		t.Fatalf("the pid file went with the socket: %v", err)
 	}
 }

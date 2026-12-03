@@ -2373,7 +2373,7 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 	// WHAT IT HELD OF ITS STORE, unless a Destroy before this one let go of it all and could not
 	// then remove the jail: that is done, and asked again of a store configured since, would be
 	// done there by name.
-	if !res.RootDiscarded {
+	if res.RootDiscarded != id {
 		if err := p.releaseStorage(ctx, j, id, &res); err != nil {
 			failures = append(failures, err)
 
@@ -2866,7 +2866,11 @@ func (p *Provider) unwind(
 		return errors.Join(failures...)
 	}
 
-	p.markRootDiscarded(j, &res)
+	// ONLY WHAT IT LET GO OF: an unwind lets go of no checkout and no fork's view, so a record
+	// naming either is left for the Destroy that does.
+	if res.Checkout == "" && res.ForkView == "" {
+		p.markRootDiscarded(j, &res)
+	}
 
 	// A JAIL THAT WOULD NOT GO KEEPS ITS CLAIMS (#1284), for the Destroy that removes it.
 	if err := p.removeJailFn(j); err != nil {

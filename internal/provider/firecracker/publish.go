@@ -458,7 +458,7 @@ func (p *Provider) markRootDiscarded(j jail, res *resources) {
 	}
 
 	*res = current
-	res.RootDiscarded = true
+	res.RootDiscarded = j.id
 
 	if err := p.writeResources(j, *res); err != nil {
 		p.log.Warn("could not record that a microVM's root disk is discarded; a Destroy after a removal that "+

@@ -544,9 +544,10 @@ type resources struct {
 	// RootStore is the store the root disk's clone was made in, recorded before it was
 	// (#1285); empty for a jail from before it was recorded, or a disk that names none.
 	RootStore string `json:"root_store,omitempty"`
-	// RootDiscarded says the root disk, and what the microVM held of its store, is let go of: a
-	// Destroy after one whose jail would not go skips all of it.
-	RootDiscarded bool `json:"root_discarded,omitempty"`
+	// RootDiscarded names the lease whose root disk, and what its microVM held of its store, is
+	// let go of: a Destroy of that lease after one whose jail would not go skips all of it. The
+	// lease is named, so a record read through another path is never taken as this one's.
+	RootDiscarded string `json:"root_discarded,omitempty"`
 	// Workspace is a workspace's network, nil for a guest on a bridge. Recorded before
 	// any of it is made; its veth is named after Tap's index, which Tap's claim reserves.
 	Workspace *workspaceRecord `json:"workspace,omitempty"`

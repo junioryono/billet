@@ -643,6 +643,10 @@ func removeSocketBeneath(j jail) error {
 	}
 
 	root, err := os.OpenRoot(j.root())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+
 	if err != nil {
 		return err
 	}

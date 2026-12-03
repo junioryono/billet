@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -512,7 +513,62 @@ func TestAMarkChangesOnlyItsFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !got.RootDiscarded || got.Checkout != "workspace-written-since" {
+	if got.RootDiscarded != theInstance || got.Checkout != "workspace-written-since" {
 		t.Fatalf("the record after the mark = %+v, want its flag set and what was written since kept", got)
+	}
+}
+
+// A DISCARD IS THE LEASE'S IT NAMES (#1285): a record that says another lease's root disk is let
+// go of, read through a path that is not that lease's, lets go of nothing of this one's.
+func TestADiscardRecordedForAnotherLeaseIsNotThisOnes(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res.RootDiscarded = "billet-0000000000000000000000000000000b"
+	if err := h.p.writeResources(j, res); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+
+	h.disk.mu.Lock()
+	discarded := slices.Contains(h.disk.discarded, theInstance)
+	h.disk.mu.Unlock()
+
+	if !discarded {
+		t.Fatal("a record naming another lease's discard skipped this lease's")
+	}
+}
+
+// A LINK UNDER ONE EXECUTABLE'S DIRECTORY DOES NOT HIDE THE JAIL UNDER ANOTHER (#1284).
+func TestALinkUnderOneExecutablesDirectoryDoesNotHideTheJail(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	earlier := filepath.Join(h.p.cfg.ChrootBase, "0-firecracker-old")
+	if err := os.MkdirAll(earlier, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(filepath.Join(t.TempDir(), "nowhere"), filepath.Join(earlier, theInstance)); err != nil {
+		t.Fatal(err)
+	}
+
+	j, found, err := h.p.findJail(theInstance)
+	if err != nil || !found || j.execName != h.p.execName {
+		t.Fatalf("findJail = %+v, %t, %v, want the real jail under %s", j, found, err, h.p.execName)
 	}
 }
