@@ -13,7 +13,9 @@
 -- compute launching, running or stopping: destroyed, failed, suspended, needing recovery,
 -- destroying past its stop, or a resume only placed) had its last VMM stopped by a billet
 -- that settled nothing, so it is too old; one whose VMM may still run is settled at its next
--- stop, which a proved settle clears.
+-- stop, which a proved settle clears. A resume whose launch answer was lost has its
+-- resume_home and no conversation_home, its start never proved kept there: one with a VMM
+-- since proved gone is too old as well, and one whose start was refused is not.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.
@@ -23,5 +25,5 @@ ALTER TABLE workspaces ADD COLUMN home_unsettled TEXT NOT NULL DEFAULT ''
 -- +billet:end
 
 -- +billet:statement
-UPDATE workspaces SET home_unsettled = 'too_old' WHERE conversation_home <> '' AND NOT EXISTS (SELECT 1 FROM workspace_computes c WHERE c.workspace_id = workspaces.id AND c.phase IN ('launching', 'running', 'stopping'))
+UPDATE workspaces SET home_unsettled = 'too_old' WHERE (conversation_home <> '' OR (resume_home <> '' AND EXISTS (SELECT 1 FROM workspace_computes g WHERE g.workspace_id = workspaces.id AND g.phase = 'gone'))) AND NOT EXISTS (SELECT 1 FROM workspace_computes c WHERE c.workspace_id = workspaces.id AND c.phase IN ('launching', 'running', 'stopping'))
 -- +billet:end

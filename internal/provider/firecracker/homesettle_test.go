@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/guestcheckout"
 	"github.com/junioryono/billet/internal/provider"
@@ -143,5 +144,17 @@ func TestAHomeNobodyCouldAskIsUnanswered(t *testing.T) {
 	if got := provider.UnsettledWhy(h.p.SettleHome(t.Context(), "billet-0000000000000000000000000000dead")); got !=
 		provider.UnsettledUnanswered {
 		t.Fatalf("an instance with no jail was answered %q, want unanswered", got)
+	}
+}
+
+// THE NODE'S HOLD ENDS BEFORE THE GUEST'S (#1316), a second of the guest deadline's
+// truncation to spare: a stop the node proves within its hold was killed while the guest
+// still held its agent's start back.
+func TestTheNodesSettleHoldEndsBeforeTheGuests(t *testing.T) {
+	t.Parallel()
+
+	if provider.SettleHolds+time.Second >= guestcheckout.SettledFor {
+		t.Fatalf("the node holds a settle %s and the guest %s: a stop proved inside the node's may come after "+
+			"the guest's", provider.SettleHolds, guestcheckout.SettledFor)
 	}
 }

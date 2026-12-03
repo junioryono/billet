@@ -23,6 +23,16 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 	rewindNewest(t, db)
 
 	if err := db.Tx(ctx, func(tx *sql.Tx) error {
+		// RESUMES WHOSE LAUNCH ANSWERS WERE LOST: their home only as the resume's.
+		for _, id := range []string{"resume-lost-gone", "resume-lost-refused"} {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO workspaces (id, owner, organisation, repository, name, `+
+				`golden_id, volume, state, created_at, updated_at, resume_home) VALUES (?, 'octocat', 'acme', `+
+				`'acme/web', ?, 'g', 'v', 'needs_recovery', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', `+
+				`'cephfs')`, id, id); err != nil {
+				return err
+			}
+		}
+
 		for _, row := range []struct{ id, state, home string }{
 			{"stopped-kept", "destroyed", "cephfs"},
 			{"failed-kept", "failed", "efs:us-west-2/fs-0123456789abcdef0"},
@@ -31,6 +41,8 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 			{"destroying-kept", "destroying", "cephfs"},
 			{"recovery-still-charged", "needs_recovery", "cephfs"},
 			{"resume-placed", "resuming", "cephfs"},
+			{"resume-launching", "resuming", "cephfs"},
+			{"stopping-kept", "destroying", "cephfs"},
 			{"running-kept", "running", "cephfs"},
 			{"stopped-on-its-disk", "destroyed", ""},
 		} {
@@ -50,6 +62,10 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 			{"c-charged", "recovery-still-charged", "running"},
 			{"c-source", "resume-placed", "gone"},
 			{"c-placed", "resume-placed", "placed"},
+			{"c-launching", "resume-launching", "launching"},
+			{"c-stopping", "stopping-kept", "stopping"},
+			{"c-resume-gone", "resume-lost-gone", "gone"},
+			{"c-resume-refused", "resume-lost-refused", "refused"},
 			{"c-running-old", "running-kept", "gone"},
 			{"c-running", "running-kept", "running"},
 		} {
@@ -77,7 +93,8 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 
 	want := map[string]string{"stopped-kept": "too_old", "failed-kept": "too_old", "suspended-kept": "too_old",
-		"recovery-kept": "too_old", "destroying-kept": "too_old", "recovery-still-charged": "", "resume-placed": "too_old", "running-kept": "",
+		"recovery-kept": "too_old", "destroying-kept": "too_old", "recovery-still-charged": "", "resume-placed": "too_old", "resume-launching": "", "stopping-kept": "",
+		"resume-lost-gone": "too_old", "resume-lost-refused": "", "running-kept": "",
 		"stopped-on-its-disk": ""}
 
 	if err := db.View(ctx, func(tx Querier) error {

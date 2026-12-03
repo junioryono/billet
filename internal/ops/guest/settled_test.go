@@ -31,13 +31,19 @@ func TestAnAgentStartRefusesWhileItsHomeIsSettledForAStop(t *testing.T) {
 			"--claude", installedAgent(t), "--user", "nobody-billet-test"})
 	}
 
-	if err := os.WriteFile(marker, []byte(strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10)+"\n"),
-		0o644); err != nil {
+	// A SETTLE THAT FOUND NO AGENT, before this start queued at boot ran: the start it refuses
+	// is owed, its deadline kept, so a refused removal starts the agent.
+	deadline := strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10)
+	if err := os.WriteFile(marker, []byte(deadline+" idle\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	if err := start(); err == nil || !strings.Contains(err.Error(), "settled for its VM's stop") {
 		t.Fatalf("a start while its home is settled for a stop answered %v, want it refused", err)
+	}
+
+	if raw, err := os.ReadFile(marker); err != nil || string(raw) != deadline+" owed\n" {
+		t.Fatalf("the refused start left the marker %q (%v), want its start owed by %q", raw, err, deadline)
 	}
 
 	// PAST ITS DEADLINE: no stop is under way for that settle, and the start goes on to what

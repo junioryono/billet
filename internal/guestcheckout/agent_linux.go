@@ -3,6 +3,7 @@
 package guestcheckout
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -55,6 +56,11 @@ const pollEvery = 100 * time.Millisecond
 func (a SystemdAgent) End(ctx context.Context) error {
 	// THE MARKER FIRST, so a start queued at boot that runs after this answered never starts
 	// the writer again before the VMM is stopped.
+	unlock, err := lockMarker(a.marker())
+	if err != nil {
+		return err
+	}
+
 	// AN EARLIER MARKER THAT CANNOT BE READ may say its settle ended the agent: its start is
 	// taken as owed, could-not-tell never being taken as nothing.
 	prior, err := os.ReadFile(a.marker()) //nolint:gosec // G304: the marker's fixed path, root's
@@ -63,7 +69,12 @@ func (a SystemdAgent) End(ctx context.Context) error {
 	}
 
 	until := strconv.FormatInt(time.Now().Add(SettledFor).Unix(), 10)
-	if err := os.WriteFile(a.marker(), []byte(until+"\n"), 0o644); err != nil { //nolint:gosec // G306: root's, read by root's start
+	mine := []byte(until + "\n")
+
+	err = os.WriteFile(a.marker(), mine, 0o644) //nolint:gosec // G306: root's, read by root's start
+	unlock()
+
+	if err != nil {
 		return fmt.Errorf("guestcheckout: leave the settle's marker: %w", err)
 	}
 
@@ -76,11 +87,7 @@ func (a SystemdAgent) End(ctx context.Context) error {
 			return nil
 		}
 
-		if err := os.WriteFile(a.marker(), []byte(until+" "+settledIdle+"\n"), 0o644); err != nil { //nolint:gosec // G306: as above
-			return fmt.Errorf("guestcheckout: leave the settle's marker: %w", err)
-		}
-
-		return nil
+		return a.markIdle(mine, until)
 	}
 
 	// THE WHOLE CGROUP, the tmux server and every agent it holds: each is told to end, and
@@ -233,15 +240,11 @@ func (a SystemdAgent) Start(ctx context.Context) error {
 	// (the settle leaves it before its SIGTERM): a healthy agent, or one its owner stopped,
 	// is never restarted for one. The marker goes first otherwise, or the start would refuse
 	// itself.
-	raw, err := os.ReadFile(a.marker())
+	raw, err := a.takeMarker()
 	if errors.Is(err, os.ErrNotExist) {
 		return ErrNotEnded
 	} else if err != nil {
-		return fmt.Errorf("guestcheckout: read the settle's marker: %w", err)
-	}
-
-	if err := os.Remove(a.marker()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("guestcheckout: remove the settle's marker: %w", err)
+		return err
 	}
 
 	if !a.endedBefore(raw) {
@@ -268,4 +271,49 @@ func (SystemdAgent) endedBefore(raw []byte) bool {
 	fields := strings.Fields(string(raw))
 
 	return len(fields) > 0 && (len(fields) < 2 || fields[1] != settledIdle)
+}
+
+// markIdle rewrites the marker End wrote (mine) to say its settle found no agent running,
+// unless something since marked the start it held back owed: a start queued at boot that
+// ran meanwhile is a start a refused removal gives back.
+func (a SystemdAgent) markIdle(mine []byte, until string) error {
+	unlock, err := lockMarker(a.marker())
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	current, err := os.ReadFile(a.marker()) //nolint:gosec // G304: the marker's fixed path, root's
+	if err != nil || !bytes.Equal(current, mine) {
+		return nil //nolint:nilerr // a marker not End's own any more is someone's since, and kept
+	}
+
+	//nolint:gosec // G306: root's, read by root's start
+	if err := os.WriteFile(a.marker(), []byte(until+" "+settledIdle+"\n"), 0o644); err != nil {
+		return fmt.Errorf("guestcheckout: leave the settle's marker: %w", err)
+	}
+
+	return nil
+}
+
+// takeMarker reads the settle's marker and removes it, under its lock.
+func (a SystemdAgent) takeMarker() ([]byte, error) {
+	unlock, err := lockMarker(a.marker())
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	raw, err := os.ReadFile(a.marker()) //nolint:gosec // G304: the marker's fixed path, root's
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	} else if err != nil {
+		return nil, fmt.Errorf("guestcheckout: read the settle's marker: %w", err)
+	}
+
+	if err := os.Remove(a.marker()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("guestcheckout: remove the settle's marker: %w", err)
+	}
+
+	return raw, nil
 }

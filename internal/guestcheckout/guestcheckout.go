@@ -567,28 +567,6 @@ func SettledUntil(path string, now time.Time) (time.Time, bool, error) {
 	return until, now.Before(until), nil
 }
 
-// MarkStartOwed rewrites the settle's marker at path, keeping its deadline (until is used
-// when it holds none), as one whose agent is owed its start again (#1316): a start the
-// marker refused, or a start again that failed, so a refused removal starts the agent.
-func MarkStartOwed(path string, until time.Time) error {
-	deadline := strconv.FormatInt(until.Unix(), 10)
-
-	if raw, err := os.ReadFile(path); err == nil { //nolint:gosec // G304: the marker's fixed path, root's
-		if fields := strings.Fields(string(raw)); len(fields) > 0 {
-			if _, err := strconv.ParseInt(fields[0], 10, 64); err == nil {
-				deadline = fields[0]
-			}
-		}
-	}
-
-	//nolint:gosec // G306: root's, read by root's start
-	if err := os.WriteFile(path, []byte(deadline+"\n"), 0o644); err != nil {
-		return fmt.Errorf("guestcheckout: mark the coding agent's start owed: %w", err)
-	}
-
-	return nil
-}
-
 // ErrNotEnded is an agent's Start that started nothing, since no settle ended it.
 var ErrNotEnded = errors.New("guestcheckout: no settle ended the coding agent")
 
