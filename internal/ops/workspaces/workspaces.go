@@ -433,6 +433,9 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	ref := fs.String("ref", "", "the branch or tag whose .billet/golden.yaml is read and held to every rule (#518); "+
 		"empty is the default branch, where a repository without one builds a golden of its image alone. No node of "+
 		"this release builds an application's stack, so a declaration that reads is refused once it is checked")
+	plain := fs.Bool("plain", false, "build the golden of its image alone: the repository's .billet/golden.yaml is "+
+		"not read, and the golden records no application and no default network but --egress's and "+
+		"--preview-port's; not with --ref")
 
 	var egress egressFlag
 
@@ -464,6 +467,15 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	if *empty && (egress.set || ports.set) {
 		return errors.New("--empty-network names a network of nothing, and --egress or --preview-port names " +
 			"something in it")
+	}
+
+	if *plain && *ref != "" {
+		return errors.New("--plain reads no declaration, and --ref names where one is read")
+	}
+
+	if *browser && *plain {
+		return errors.New("--plain builds a repository's golden of its image alone, and a browser golden is no " +
+			"repository's")
 	}
 
 	if *browser && *ref != "" {
@@ -498,7 +510,7 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	admitted, err := workspacectl.AdmitGoldenBuild(ctx, block, app.NewWorkspaceAccess(cfg), alloc.GoldenBuildRequest{
 		Scope: *scope, Image: *image, VCPU: *vcpu, Memory: mem, RequestedBy: operatorName(*by),
 		Network: buildNetwork(egress, ports, *empty),
-	}, *ref)
+	}, workspacectl.DeclarationRead{Ref: *ref, Plain: *plain})
 	if err != nil {
 		return err
 	}
