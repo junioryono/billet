@@ -196,15 +196,17 @@ func TestADeclarationIsHeldToTheConfiguration(t *testing.T) {
 	req := appRequest()
 	req.Network = &workspace.Network{Allow: []string{"registry.npmjs.org"}}
 
-	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, ""); !errors.Is(err, alloc.ErrWorkspaceRefused) {
-		t.Errorf("a build reaching past the ceiling beside a request's network = %v", err)
+	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, ""); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
+		errors.Is(err, ErrApplicationUnbuilt) || !strings.Contains(err.Error(), "build.egress") {
+		t.Errorf("a build reaching past the ceiling beside a request's network = %v, want it refused for its egress", err)
 	}
+
 	// AND SO IS A DECLARED NETWORK PAST IT: it is recorded within the application either way.
 	h = newNetworkHarness(t, ceiling)
 	h.declares(strings.Replace(appDeclaration, "preview_ports: [3000]", "preview_ports: [8080]", 1))
 
 	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, ""); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
-		!strings.Contains(err.Error(), "the golden's default") {
+		errors.Is(err, ErrApplicationUnbuilt) || !strings.Contains(err.Error(), "the golden's default") {
 		t.Errorf("a declared network past the ceiling beside a request's network = %v", err)
 	}
 }

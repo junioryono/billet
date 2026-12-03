@@ -910,9 +910,10 @@ func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest
 // and touches no ledger: an image server.workspaces names, a shape within it, a default
 // network it covers (#1013), each refused before GitHub is asked; then the repository
 // named by GitHub's id through access, which every workspace restored from it is compared
-// with; then the repository's own declaration of its golden (#518), read at ref. It answers
-// the request with that id, and with the declaration, the commit it was read at and its
-// digest when the repository has one, for alloc.RequestGoldenBuild to record. An
+// with; then the repository's own declaration of its golden (#518), read at ref and held to
+// every rule. It answers the request with that id for alloc.RequestGoldenBuild to record;
+// a declaration that reads is refused once it is checked (ErrApplicationUnbuilt), since no
+// node of this release builds an application's stack, so nothing of one is recorded. An
 // operator's command admits before it opens the ledger, so a refused build opens nothing
 // and a GitHub that is slow to answer holds no ledger.
 //

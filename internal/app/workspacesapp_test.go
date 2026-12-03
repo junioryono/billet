@@ -222,10 +222,19 @@ func githubForWorkspaces(t *testing.T, permission string) *githubWorkspaces {
 	mux.HandleFunc("GET /repositories/7777/collaborators/octocat/permission", func(w http.ResponseWriter, _ *http.Request) {
 		answer(w, http.StatusOK, map[string]any{"permission": g.permission.Load(), "user": map[string]any{"id": 583231}})
 	})
+	// THE DEFAULT BRANCH IS ANOTHER COMMIT, whose trees the fake lacks: a read that dropped
+	// its ref would read there and fail.
 	mux.HandleFunc("GET /repositories/7777/commits/HEAD", func(w http.ResponseWriter, _ *http.Request) {
-		if _, err := w.Write([]byte(githubCommit)); err != nil {
+		if _, err := w.Write([]byte(strings.Repeat("2", 40))); err != nil {
 			t.Errorf("answer: %v", err)
 		}
+	})
+	mux.HandleFunc("GET /repositories/7777/git/matching-refs/heads/golden", func(w http.ResponseWriter, _ *http.Request) {
+		answer(w, http.StatusOK, []any{map[string]any{"ref": "refs/heads/golden",
+			"object": map[string]any{"sha": githubCommit, "type": "commit"}}})
+	})
+	mux.HandleFunc("GET /repositories/7777/git/matching-refs/tags/golden", func(w http.ResponseWriter, _ *http.Request) {
+		answer(w, http.StatusOK, []any{})
 	})
 	mux.HandleFunc("GET /repositories/7777/git/trees/"+githubCommit, func(w http.ResponseWriter, _ *http.Request) {
 		answer(w, http.StatusOK, map[string]any{"sha": githubCommit, "truncated": false, "tree": []any{
@@ -336,12 +345,12 @@ func TestTheRealAccessCreatesAndForksByIDs(t *testing.T) {
 }
 
 // THE REAL ACCESS READS A REPOSITORY'S DECLARATION THROUGH ITS TARGET'S WORKSPACES APP (#518):
-// .billet/golden.yaml, with a build token of its own, revoked after the read.
+// .billet/golden.yaml at the branch asked, with a build token of its own, revoked after the read.
 func TestTheRealAccessReadsTheDeclaration(t *testing.T) {
 	gh := githubForWorkspaces(t, "write")
 	access := NewWorkspaceAccess(workspacesConfig(writeTestKey(t)))
 
-	file, err := access.ReadGoldenFile(t.Context(), "acme/web", "")
+	file, err := access.ReadGoldenFile(t.Context(), "acme/web", "golden")
 	if err != nil {
 		t.Fatalf("ReadGoldenFile: %v", err)
 	}

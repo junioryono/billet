@@ -417,9 +417,9 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	vcpu := fs.Int("vcpu", 0, "the golden's vCPUs, and every workspace's restored from it (required)")
 	memory := fs.String("memory", "", "the golden's memory, such as 8GiB (required)")
 	by := fs.String("by", "", "who is asking, recorded with the build")
-	ref := fs.String("ref", "", "the branch or tag whose .billet/golden.yaml the golden is built from, read at the "+
-		"commit it names now and recorded; empty is the default branch, where a repository without one builds a "+
-		"golden of its image alone")
+	ref := fs.String("ref", "", "the branch or tag whose .billet/golden.yaml is read and held to every rule (#518); "+
+		"empty is the default branch, where a repository without one builds a golden of its image alone. No node of "+
+		"this release builds an application's stack, so a declaration that reads is refused once it is checked")
 
 	var egress egressFlag
 
