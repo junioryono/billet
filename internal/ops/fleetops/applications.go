@@ -710,12 +710,13 @@ func cmdApplicationsEmbed(ctx context.Context, env cli.Env, args []string) error
 		return err
 	}
 
-	kept, err := a.SetApplicationEmbedOrigins(ctx, ap.ID, origins, operatorBy(), "")
+	kept, err := a.SetApplicationEmbedOrigins(ctx, ap.ID, origins, operatorBy(), alloc.ByOperator)
 	if err != nil {
 		return err
 	}
 
-	fmt.Fprintf(env.Stdout, "Application %s's sessions' live view may now be framed by: %s.\n",
+	fmt.Fprintf(env.Stdout, "Application %s's sessions' live view may now be framed by: %s. A page loaded before "+
+		"may keep what it was framed by, and the edge what it read, for up to 30 seconds.\n",
 		strconv.Quote(ap.Name), embedWords(kept))
 
 	return nil

@@ -242,8 +242,10 @@ export function keyFromEvent(meta, ev) {
     return textFrames(meta, ev.key);
   }
   if (ev.ctrlKey || ev.metaKey) {
-    // PASTE IS THE PASTE EVENT'S, by the key's place, whatever the layout writes on it.
-    if (ev.code === "KeyV") {
+    // PASTE IS THE PASTE EVENT'S, as the browser decides it: Control or Meta and the key
+    // that types v (Dvorak's and Workman's v sit elsewhere), or the key at V's place where
+    // the layout types no Latin letter there (Cyrillic); never with Alt, a shortcut.
+    if (!ev.altKey && (ev.key.toLowerCase() === "v" || (ev.code === "KeyV" && !/^[a-z]$/i.test(ev.key)))) {
       return null;
     }
     const keyCode = /^Key[A-Z]$/.test(ev.code || "") ? ev.code.charCodeAt(3) : 0;
@@ -364,6 +366,73 @@ export function pinchZoom(start, centre, mid0, dist0, mid, dist) {
     x: mid.x - centre.x - k * (mid0.x - centre.x - start.x),
     y: mid.y - centre.y - k * (mid0.y - centre.y - start.y),
   };
+}
+
+// Arm is the mirrored field's authority (#1026, ADR-050): a person's tap arms it for one
+// page and document, WAITING until the page names the field the tap focused, then
+// CONFIRMED for that field's kind (what the platform would offer to fill in it). The
+// page's focus leaving every field ends a confirmed arm, and so does its focus moving to
+// a field of another kind once the tap's own time has passed (a report a moment stale may
+// name the field before); a waiting arm no field takes ends at its time. So a page can
+// never raise a field, a password's or an address's, but under the person's own tap on
+// it. Each method takes the time, so a test steers the clock.
+export class Arm {
+  constructor(wait) {
+    this.wait = wait;
+    this.state = null;
+  }
+
+  // tap arms it for doc ({page, doc}) at now.
+  tap(doc, now) {
+    this.state = { page: doc.page, doc: doc.doc, at: now, phase: "waiting", kind: "" };
+  }
+
+  // holds says it is armed for doc.
+  holds(doc) {
+    return !!this.state && !!doc && this.state.page === doc.page && this.state.doc === doc.doc;
+  }
+
+  // focus is the page's report of the field it has in focus, by its kind ("" for none),
+  // on doc at now: "show" to mirror it, "end" to end the arm, or "" for nothing.
+  focus(kind, doc, now) {
+    const s = this.state;
+    if (!s || !this.holds(doc)) {
+      return "";
+    }
+    if (kind === "") {
+      if (s.phase === "confirmed") {
+        this.state = null;
+        return "end";
+      }
+      return "";
+    }
+    if (s.phase === "confirmed" && kind !== s.kind && now - s.at >= this.wait) {
+      this.state = null;
+      return "end";
+    }
+    s.phase = "confirmed";
+    s.kind = kind;
+    return "show";
+  }
+
+  // expire ends a waiting arm whose time has passed at now: "end", or "".
+  expire(now) {
+    const s = this.state;
+    if (s && s.phase === "waiting" && now - s.at >= this.wait) {
+      this.state = null;
+      return "end";
+    }
+    return "";
+  }
+
+  end() {
+    this.state = null;
+  }
+}
+
+// kindOf is a mirrored field's kind: what the platform would offer to fill in it.
+export function kindOf(want) {
+  return want ? `${want.element}:${want.type}:${want.autocomplete}` : "";
 }
 
 // OPEN is the one message a framed viewer takes its token from.

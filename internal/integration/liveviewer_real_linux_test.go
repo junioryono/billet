@@ -276,8 +276,7 @@ const hostileTitle = `Sign in <img src=x onerror="window.__pwned=1">`
 type titledStream struct {
 	net.Conn
 
-	buf      []byte
-	injected bool
+	buf []byte
 }
 
 func (s *titledStream) Read(p []byte) (int, error) {
@@ -294,19 +293,29 @@ func (s *titledStream) Read(p []byte) (int, error) {
 
 		s.buf = append(head[:], body...)
 
-		if head[0] == 't' && !s.injected {
-			s.injected = true
+		// EVERY PAGE LIST CARRIES THE TITLED PAGE beside the engine's own, so whichever
+		// list the viewer holds last holds it; the engine's pages keep their places.
+		if head[0] == 't' {
+			var list struct {
+				Pages []map[string]any `json:"pages"`
+			}
 
-			pages, err := json.Marshal(map[string]any{"pages": []map[string]any{{"id": "hostile",
-				"url": "https://site.example/", "title": hostileTitle, "watched": true}}})
+			if err := json.Unmarshal(body, &list); err != nil {
+				return 0, err
+			}
+
+			list.Pages = append(list.Pages, map[string]any{"id": "hostile", "url": "https://site.example/",
+				"title": hostileTitle, "watched": false})
+
+			pages, err := json.Marshal(list)
 			if err != nil {
 				return 0, err
 			}
 
-			extra := make([]byte, 5, 5+len(pages))
-			extra[0] = 't'
-			binary.BigEndian.PutUint32(extra[1:], uint32(len(pages)))
-			s.buf = append(s.buf, append(extra, pages...)...)
+			framed := make([]byte, 5, 5+len(pages))
+			framed[0] = 't'
+			binary.BigEndian.PutUint32(framed[1:], uint32(len(pages)))
+			s.buf = append(framed, pages...)
 		}
 	}
 

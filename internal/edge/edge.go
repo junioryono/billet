@@ -309,6 +309,7 @@ type Server struct {
 	// viewerReading is the slots of the viewer page's reads of the ledger (#1026), and
 	// viewerWait each read's bound, viewerReadWait, which a test shortens.
 	viewerReading chan struct{}
+	viewerWaiting chan struct{}
 	viewerWait    time.Duration
 	viewerKept    viewerCache
 	// codes and devices are the authorisation server's approvals waiting to be
@@ -384,7 +385,8 @@ func New(base context.Context, o Options) (*Server, error) {
 		cdps: cdps{byApp: map[string]int{}, slots: make(chan struct{}, cdpAll), wait: cdpHandshakeWait},
 		views: views{byApp: map[string]int{}, slots: make(chan struct{}, viewAll), frameWait: viewWriteWait,
 			admitWait: viewAdmitWait, budget: budget, pauseCap: viewPauseCap},
-		viewerReading: make(chan struct{}, viewerReads), viewerWait: viewerReadWait}, nil
+		viewerReading: make(chan struct{}, viewerReads), viewerWaiting: make(chan struct{}, viewerWaiters),
+		viewerWait: viewerReadWait}, nil
 }
 
 // Handler is the edge's routes, each behind the edge's headers and limits.

@@ -176,8 +176,15 @@ test("a desktop key: a character is typed as text, a shortcut is the key, and pa
     assert.deepEqual(shortcut.map((f) => [f.kind, f.value.type, f.value.modifiers]), [["k", "raw", 3], ["k", "up", 3]],
       JSON.stringify(ev));
   }
-  // PASTE BY THE KEY'S PLACE: Control and the key where V is, on a Cyrillic layout too.
+  // PASTE BY THE KEY'S PLACE: Control and the key where V is, on a Cyrillic layout too;
+  // Control and Alt and V is a shortcut, sent as one.
   assert.equal(keyFromEvent(meta, { key: "м", code: "KeyV", ctrlKey: true }), null);
+  // WORKMAN'S v SITS ON KeyB: still paste; and the letter on KeyV keeps its shortcut.
+  assert.equal(keyFromEvent(meta, { key: "v", code: "KeyB", ctrlKey: true }), null);
+  assert.equal(body(keyFromEvent(meta, { key: "c", code: "KeyV", ctrlKey: true })[0]).value.key, "c");
+  const ctrlAltV = keyFromEvent(meta, { key: "v", code: "KeyV", ctrlKey: true, altKey: true,
+    getModifierState: () => false }).map((f) => body(f).value);
+  assert.deepEqual(ctrlAltV.map((v) => [v.type, v.key_code, v.modifiers]), [["raw", 86, 3], ["up", 86, 3]]);
   // SHIFT+ENTER TYPES ITS ENTER, so a form submits.
   const [shiftEnter] = keyPress(meta, "Enter", 8).map((f) => body(f).value);
   assert.equal(shiftEnter.type, "down");

@@ -29,11 +29,14 @@ import (
 
 // The page's bounds: the one read of the ledger it holds at a time, so its pages, which
 // anybody may ask for, hold at most one of the ledger's readers (a deployment may have
-// one: the view's own route reads by token beside it, at up to its 512 views), and how
-// long that read may take before the page frames nowhere. A page that finds the read
-// taken frames nowhere at once, and waits for nothing.
+// one: the view's own route reads by token beside it, at up to its 512 views); the pages
+// that may wait for that read at once, so an application that mounts several views
+// together has each framed, while a flood beyond them frames nowhere at once and holds
+// nothing; and how long a page waits, for the read and its answer together, before it
+// frames nowhere.
 const (
 	viewerReads    = 1
+	viewerWaiters  = 32
 	viewerReadWait = 2 * time.Second
 )
 
@@ -73,16 +76,34 @@ func (c *viewerCache) get(id string, now time.Time) []string {
 	return k.origins
 }
 
-func (c *viewerCache) put(id string, origins []string, now time.Time) {
+// put keeps origins for id until viewerKeep after read, when the read that found them
+// began: a change committed while it ran reaches a page within viewerKeep of the change.
+// At its bound the entries past their keep go first, and then any one, never the rest.
+func (c *viewerCache) put(id string, origins []string, read, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.kept == nil || len(c.kept) >= viewerKeepMost {
-		// THE WHOLE SET GOES AT ITS BOUND: what it held is read again.
+	if c.kept == nil {
 		c.kept = map[string]viewerEntry{}
 	}
 
-	c.kept[id] = viewerEntry{origins: origins, until: now.Add(viewerKeep)}
+	if _, has := c.kept[id]; !has && len(c.kept) >= viewerKeepMost {
+		for k, e := range c.kept {
+			if !now.Before(e.until) {
+				delete(c.kept, k)
+			}
+		}
+
+		for k := range c.kept {
+			if len(c.kept) < viewerKeepMost {
+				break
+			}
+
+			delete(c.kept, k)
+		}
+	}
+
+	c.kept[id] = viewerEntry{origins: origins, until: read.Add(viewerKeep)}
 }
 
 // viewerSession is a browser session's id: what the page reads anything for.
@@ -151,8 +172,10 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 		return kept
 	}
 
+	// A PLACE IN THE LINE, or nothing at once.
 	select {
-	case s.viewerReading <- struct{}{}:
+	case s.viewerWaiting <- struct{}{}:
+		defer func() { <-s.viewerWaiting }()
 	default:
 		return nil
 	}
@@ -162,46 +185,55 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 	read, cancel := context.WithDeadline(ctx, by)
 	defer cancel()
 
-	type answer struct {
-		origins []string
-		err     error
-	}
-
-	answered := make(chan answer, 1)
-
-	go func() {
-		defer func() { <-s.viewerReading }()
-
-		origins, err := s.opts.Views.EmbedOrigins(read, id)
-		answered <- answer{origins, err}
-	}()
-
-	var got answer
-
 	select {
-	case got = <-answered:
+	case s.viewerReading <- struct{}{}:
 	case <-read.Done():
 		return nil
 	}
 
-	// AN ANSWER PAST ITS BOUND FRAMES NOTHING, asked of the time itself, since the
-	// context's own timer may not have run yet.
-	if got.err != nil || read.Err() != nil || !time.Now().Before(by) {
+	began := time.Now()
+
+	answered := make(chan []string, 1)
+
+	// THE READ, ITS JUDGEMENT AND ITS KEEPING, ALL BEFORE ITS SLOT IS GIVEN BACK: no later
+	// read of the same session can be kept before it, and an answer past its bound (asked
+	// of the time itself, since the context's timer may not have run yet), a failed read
+	// or origins the parser refuses (a row billet did not write names nothing) frame
+	// nowhere and are kept nowhere.
+	go func() {
+		defer func() { <-s.viewerReading }()
+
+		origins, err := s.opts.Views.EmbedOrigins(read, id)
+		if err != nil || read.Err() != nil || !time.Now().Before(by) {
+			answered <- nil
+
+			return
+		}
+
+		held, err := application.ParseEmbedOrigins(origins)
+		if err != nil {
+			answered <- nil
+
+			return
+		}
+
+		if len(held) > 0 {
+			s.viewerKept.put(id, held, began, time.Now())
+		}
+
+		answered <- held
+	}()
+
+	select {
+	case held := <-answered:
+		if read.Err() != nil || !time.Now().Before(by) {
+			return nil
+		}
+
+		return held
+	case <-read.Done():
 		return nil
 	}
-
-	// A ROW BILLET DID NOT WRITE NAMES NOTHING: every origin is held to the parser again
-	// before it reaches a header, and one it refuses frames nowhere.
-	held, err := application.ParseEmbedOrigins(got.origins)
-	if err != nil {
-		return nil
-	}
-
-	if len(held) > 0 {
-		s.viewerKept.put(id, held, time.Now())
-	}
-
-	return held
 }
 
 // viewerFile serves one of the page's files.

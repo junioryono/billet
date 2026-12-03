@@ -36,6 +36,10 @@ var (
 	ErrEmbedOrigins = errors.New("alloc: the embed origins are not ones an application may name")
 )
 
+// ByOperator is the key an operator's change of embed origins names: none, and no key id
+// a key could have.
+const ByOperator = "operator"
+
 // ApplicationKeyEnd is why a key was revoked.
 type ApplicationKeyEnd string
 
@@ -510,10 +514,11 @@ func (a *Allocator) SetApplicationQuotas(ctx context.Context, id string, change 
 // with origins, held to application.ParseEmbedOrigins, and records the change in the
 // same transaction, and answers what they now are. None frames nowhere.
 //
-// keyID, when not empty, is the application's own key that asked (PUT
-// /api/v1/application/embed-origins): it must still stand in this transaction, so a key
-// revoked while its request waited for the writer changes nothing. An operator's change
-// names none. A list equal to the one kept writes nothing and records nothing.
+// keyID is the application's own key that asked (PUT /api/v1/application/embed-origins):
+// it must still stand in this transaction, so a key revoked while its request waited for
+// the writer changes nothing. An operator's change names ByOperator instead, and an empty
+// keyID is refused: no zero value is an operator's authority. A list equal to the one
+// kept writes nothing and records nothing.
 func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, origins []string, by, keyID string,
 ) ([]string, error) {
 	switch {
@@ -530,11 +535,20 @@ func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, o
 
 	stored := strings.Join(parsed, " ")
 
+	if keyID == "" {
+		return nil, errors.New("alloc: an embed origins change names the key that asked, or ByOperator")
+	}
+
+	recordKey := keyID
+	if keyID == ByOperator {
+		recordKey = ""
+	}
+
 	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
 		// THE KEY THAT ASKED STANDS NOW, in the transaction that writes, before anything else.
-		if keyID != "" {
+		if keyID != ByOperator {
 			if err := keyStandsTx(ctx, q, keyID, id, a.now()); err != nil {
 				return err
 			}
@@ -569,7 +583,7 @@ func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, o
 			detail = "none"
 		}
 
-		return a.recordApplicationEventTx(ctx, q, id, application.EventEmbedOrigins, keyID, by, detail)
+		return a.recordApplicationEventTx(ctx, q, id, application.EventEmbedOrigins, recordKey, by, detail)
 	})
 	if err != nil {
 		return nil, err

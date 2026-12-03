@@ -117,6 +117,13 @@ func TestAnEmbedOriginsRefusalWritesNothing(t *testing.T) {
 		t.Errorf("a person: %d; want 403", code)
 	}
 
+	// AN APPLICATION'S PRINCIPAL WITH NO KEY ID IS NO KEY: the write is held to the key that
+	// asked, and there would be none.
+	if code, _ := send(t, a, keyGrant(t, wsID(7), "", webauth.ScopeBrowserEmbed), http.MethodPut, embedPath,
+		embedPath, `{"origins": []}`); code != http.StatusForbidden {
+		t.Errorf("a key with no id: %d; want 403", code)
+	}
+
 	apps.mu.Lock()
 	setBy := slices.Clone(apps.setBy)
 	apps.mu.Unlock()

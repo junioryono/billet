@@ -125,13 +125,14 @@ const viewer = () => page.frames().find((f) => f.url() === viewerURL);
 const diagnose = async () => {
   const v = await viewer()?.evaluate(() => ({
     body: document.body.className,
-    active: document.activeElement ? `${document.activeElement.tagName}#${document.activeElement.id}` : "",
+    active: document.activeElement ? (document.activeElement.id === "mirror-field" ? "mirror" : "other") : "",
     mirror: document.getElementById("mirror-field") ? document.getElementById("mirror-field").type : "none",
     status: document.getElementById("status").textContent,
     pages: document.querySelectorAll("#pages option").length,
   })).catch(() => "unreadable");
   const r = await remote.evaluate(() => ({
-    active: document.activeElement ? `${document.activeElement.tagName}#${document.activeElement.id}` : "",
+    // THE GUEST'S OWN IDS ARE NOT PRINTED: only which of the fixture's fields has focus.
+    active: ["email", "password"].find((id) => document.activeElement === document.getElementById(id)) || "other",
     touch: navigator.maxTouchPoints, w: innerWidth, h: innerHeight,
   })).catch(() => "unreadable");
   return JSON.stringify({ viewer: v, remote: r, events: await page.evaluate(() => window.__events) });

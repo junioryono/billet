@@ -11,6 +11,7 @@
 // the mirrored field and whatever it held.
 
 import {
+  Arm,
   KIND,
   Mirror,
   SENTINEL,
@@ -23,6 +24,7 @@ import {
   endedWords,
   keyFromEvent,
   keyPress,
+  kindOf,
   mirrorFor,
   modifiers,
   pinchZoom,
@@ -50,6 +52,8 @@ function sameDoc(a, b) {
   return !!a && !!b && a.page === b.page && a.doc === b.doc;
 }
 
+
+
 // LiveView draws the view into root's elements and speaks to the view's WebSocket.
 // emit tells whoever embeds the page what happened, never what was shown or typed.
 export class LiveView {
@@ -70,10 +74,10 @@ export class LiveView {
     this.mirror = new Mirror();
     this.field = null;
     this.focus = null;
-    // armed is the document a person's own gesture opened the mirrored field for: only
-    // then is it shown, so a page that focuses a password field cannot raise a field the
-    // platform fills by itself.
-    this.armed = null;
+    // arm is the mirrored field's authority, a person's own tap on one document: only
+    // under it is a field shown, so a page that focuses a password field cannot raise a
+    // field the platform fills by itself.
+    this.arm = new Arm(FOCUS_WAIT);
     this.focusTimer = 0;
     this.drawing = false;
     this.pending = null;
@@ -153,7 +157,8 @@ export class LiveView {
         this.root.classList.toggle("held", this.held);
         this.emit("input", { held: this.held });
         if (!this.held) {
-          this.disarm();
+          this.endMirror();
+          this.dropGestures();
         }
         break;
       }
@@ -187,7 +192,8 @@ export class LiveView {
         this.ctx.drawImage(bitmap, 0, 0);
         bitmap.close();
         if (this.meta && !sameDoc(this.meta, screen.meta)) {
-          this.disarm();
+          this.endMirror();
+          this.dropGestures();
         }
         this.meta = screen.meta;
         this.root.classList.add("showing");
@@ -237,23 +243,26 @@ export class LiveView {
   }
 
   // onFocus is the page's word on which field it has in focus. A field is mirrored only
-  // while a person's tap has armed it; the page's focus leaving every field ends that
-  // authority, once the tap's own report has had its time to come, so a page cannot later
-  // raise a field the platform would fill by itself.
+  // under a person's tap, which arms it for one document: WAITING until the page names
+  // the field the tap focused, then CONFIRMED for that field's kind (its element, type
+  // and autocomplete). The page's focus leaving every field ends a confirmed field, and
+  // so does its focus moving to a field of another kind once the tap's own time has
+  // passed (a report a moment stale may name the field before); a waiting tap that no
+  // field takes ends at FOCUS_WAIT. So a page can never raise a field, a password's or
+  // an address's that the platform would fill, but under the person's own tap on it.
   onFocus(v) {
     this.focus = mirrorFor(v);
-    if (this.focus && this.held && sameDoc(this.armed, this.meta)) {
-      clearTimeout(this.focusTimer);
-      this.showMirror(this.focus);
-    } else if (!this.focus) {
-      if (this.armed && Date.now() - this.armed.at >= FOCUS_WAIT) {
-        this.disarm();
-        return;
-      }
-      this.root.classList.remove("typing");
-      if (this.field && document.activeElement !== this.field) {
-        this.hideMirror();
-      }
+    if (!this.held) {
+      return;
+    }
+    switch (this.arm.focus(kindOf(this.focus), this.meta, Date.now())) {
+      case "show":
+        clearTimeout(this.focusTimer);
+        this.showMirror(this.focus);
+        break;
+      case "end":
+        this.endMirror();
+        break;
     }
   }
 
@@ -345,8 +354,8 @@ export class LiveView {
     let step = null;
     if (ev.inputType === "insertText" && typeof ev.data === "string" && ev.data !== "") {
       step = { send: ev.data, backspace: false, reset: true };
-    } else if (ev.inputType === "insertFromPaste" && ev.dataTransfer) {
-      const text = ev.dataTransfer.getData("text/plain");
+    } else if (ev.inputType === "insertFromPaste" && (typeof ev.data === "string" || ev.dataTransfer)) {
+      const text = typeof ev.data === "string" ? ev.data : ev.dataTransfer.getData("text/plain");
       step = { send: text === "" ? null : text, backspace: false, reset: true };
     } else if (ev.inputType === "deleteContentBackward") {
       step = { send: null, backspace: true, reset: true };
@@ -360,17 +369,17 @@ export class LiveView {
   // act sends what the mirror said, to the document the person opened it on, and clears
   // the field: what was typed for a document no longer shown is dropped.
   act(step) {
-    if (!sameDoc(this.armed, this.meta)) {
+    if (!this.arm.holds(this.meta)) {
       if (step.reset) {
         this.clearField();
       }
       return;
     }
     if (step.backspace) {
-      this.sendAll(keyPress(this.armed, "Backspace"));
+      this.sendAll(keyPress(this.meta, "Backspace"));
     }
     if (step.send) {
-      this.sendAll(textFrames(this.armed, step.send));
+      this.sendAll(textFrames(this.meta, step.send));
     }
     if (step.reset && this.field) {
       this.field.value = SENTINEL;
@@ -381,16 +390,16 @@ export class LiveView {
   // mirrorKey sends the keys a field does not type: Enter, Tab, the arrows and the like,
   // with their modifiers.
   mirrorKey(ev) {
-    if (ev.isComposing || !sameDoc(this.armed, this.meta)) {
+    if (ev.isComposing || !this.arm.holds(this.meta)) {
       return;
     }
     const mods = modifiers(ev);
     if ((ev.key === "Enter" && this.field.dataset.element === "input") || MIRROR_KEYS.includes(ev.key)) {
       ev.preventDefault();
-      this.sendAll(keyPress(this.armed, ev.key, mods));
+      this.sendAll(keyPress(this.meta, ev.key, mods));
     } else if (ev.key === "Enter") {
       ev.preventDefault();
-      this.sendAll(textFrames(this.armed, "\n"));
+      this.sendAll(textFrames(this.meta, "\n"));
     }
   }
 
@@ -403,20 +412,23 @@ export class LiveView {
     this.clearField();
   }
 
-  // disarm ends the mirrored field's authority: its document left, input lost, the page's
-  // focus gone from every field, or the view ended. The field itself goes, so nothing of
-  // its kind (a password's, an address's) is focused again before a new gesture makes a
-  // field for what the page then has in focus. A press or a touch under way is dropped,
-  // its release or end with it.
-  disarm() {
-    this.armed = null;
+  // endMirror ends the mirrored field's authority: the field itself goes, so nothing of
+  // its kind (a password's, an address's) is focused again before a new tap makes a field
+  // for what the page then has in focus. The page's last word on its focus is kept.
+  endMirror() {
+    this.arm.end();
     clearTimeout(this.focusTimer);
     this.hideMirror();
     if (this.field) {
       this.field.remove();
       this.field = null;
     }
-    this.focus = null;
+  }
+
+  // dropGestures drops a press or a touch under way, its release or end with it: its
+  // document left, input lost, or the view ended. A change of the mirrored field alone
+  // never drops one, which still ends on the document it began on.
+  dropGestures() {
     this.press = this.press ? { ...this.press, dropped: true } : null;
     this.remoteTouch = null;
   }
@@ -427,7 +439,7 @@ export class LiveView {
     if (!this.held || !this.meta) {
       return;
     }
-    this.armed = { page: this.meta.page, doc: this.meta.doc, at: Date.now() };
+    this.arm.tap(this.meta, Date.now());
     const want = this.focus || mirrorFor({ tag: "input", type: "text" });
     const field = this.field || this.makeField(want);
     // SHOWN BEFORE IT IS FOCUSED: a hidden field takes no focus, and the page's word on
@@ -440,8 +452,8 @@ export class LiveView {
     clearTimeout(this.focusTimer);
     // NO FIELD TOOK THE FOCUS in the tap's time: the tap's authority ends with it.
     this.focusTimer = setTimeout(() => {
-      if (!this.focus) {
-        this.disarm();
+      if (this.arm.expire(Date.now()) === "end") {
+        this.endMirror();
       }
     }, FOCUS_WAIT);
   }
@@ -451,8 +463,8 @@ export class LiveView {
     s.addEventListener("pointerdown", (ev) => this.onPointer(ev, "down"));
     s.addEventListener("pointermove", (ev) => this.onPointer(ev, "move"));
     s.addEventListener("pointerup", (ev) => this.onPointer(ev, "up"));
-    s.addEventListener("pointercancel", () => this.releasePress());
-    s.addEventListener("lostpointercapture", () => this.releasePress());
+    s.addEventListener("pointercancel", (ev) => this.releasePress(ev.pointerId));
+    s.addEventListener("lostpointercapture", (ev) => this.releasePress(ev.pointerId));
     s.addEventListener("wheel", (ev) => this.onWheel(ev), { passive: false });
     s.addEventListener("contextmenu", (ev) => ev.preventDefault());
     s.addEventListener("touchstart", (ev) => this.onTouch(ev, "start"), { passive: false });
@@ -505,7 +517,7 @@ export class LiveView {
       if (press.dropped) {
         return;
       }
-      const at = toPage(this.meta, rect, ev.clientX, ev.clientY, true);
+      const at = toPage(this.meta, rect, ev.clientX, ev.clientY, true) || { x: 0, y: 0 };
       const button = type === "move" ? "none" : press.button;
       this.send(pointerFrame(press.target, type, at, ev, { button, clicks: type === "move" ? 0 : 1 }));
       return;
@@ -518,18 +530,19 @@ export class LiveView {
     this.send(pointerFrame(this.meta, "move", at, ev, { button: "none", clicks: 0 }));
   }
 
-  // releasePress lets a press go that the pointer's capture or the platform ended, at the
-  // page's corner, away from what was pressed, so it completes nothing.
-  releasePress() {
+  // releasePress lets go the press of pointer id that the pointer's capture or the
+  // platform ended: at the page's corner, away from what was pressed, with no click
+  // counted, so it completes as little as a release can.
+  releasePress(id) {
     const press = this.press;
-    if (!press) {
+    if (!press || press.id !== id) {
       return;
     }
     this.press = null;
     if (press.dropped) {
       return;
     }
-    this.send(pointerFrame(press.target, "up", { x: 0, y: 0 }, { buttons: 0 }, { button: press.button, clicks: 1 }));
+    this.send(pointerFrame(press.target, "up", { x: 0, y: 0 }, { buttons: 0 }, { button: press.button, clicks: 0 }));
   }
 
   onWheel(ev) {
@@ -682,7 +695,8 @@ export class LiveView {
     }
     this.over = true;
     this.held = false;
-    this.disarm();
+    this.endMirror();
+    this.dropGestures();
     this.root.classList.remove("held", "typing");
     this.root.classList.add("over");
     this.endedBox.querySelector("p").textContent = words;

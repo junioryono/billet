@@ -1,0 +1,71 @@
+// The mirrored field's authority (#1026): only a person's tap arms it, and a page cannot
+// raise a field the platform would fill after that tap has done its work.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { Arm, kindOf, mirrorFor } from "../viewer/core.js";
+
+const doc = { page: "T1", doc: 7 };
+const email = kindOf(mirrorFor({ tag: "input", type: "email", inputmode: "", autocomplete: "username" }));
+const password = kindOf(mirrorFor({ tag: "input", type: "password", inputmode: "", autocomplete: "current-password" }));
+
+test("no tap, no field: a page's focus alone shows nothing", () => {
+  const a = new Arm(1000);
+  assert.equal(a.focus(password, doc, 0), "");
+  assert.equal(a.holds(doc), false);
+});
+
+test("a tap, then the page names the field: it is shown", () => {
+  const a = new Arm(1000);
+  a.tap(doc, 0);
+  assert.equal(a.focus("", doc, 100), "", "a waiting tap ignores a stale empty report");
+  assert.equal(a.focus(email, doc, 200), "show");
+  assert.equal(a.holds(doc), true);
+});
+
+test("the page's focus leaving every field ends the arm, and a password field it focuses later shows nothing", () => {
+  const a = new Arm(1000);
+  a.tap(doc, 0);
+  assert.equal(a.focus(email, doc, 200), "show");
+  assert.equal(a.focus("", doc, 300), "end");
+  assert.equal(a.focus(password, doc, 5000), "");
+  assert.equal(a.holds(doc), false);
+});
+
+test("a confirmed field's kind changing after the tap's time ends the arm", () => {
+  const a = new Arm(1000);
+  a.tap(doc, 10000);
+  assert.equal(a.focus(email, doc, 10100), "show");
+  assert.equal(a.focus(password, doc, 11500), "end");
+  assert.equal(a.focus(password, doc, 11600), "");
+});
+
+test("within the tap's time a report naming the field before is replaced, and the same kind stays", () => {
+  const a = new Arm(1000);
+  a.tap(doc, 20000);
+  assert.equal(a.focus(email, doc, 20100), "show");
+  assert.equal(a.focus(password, doc, 20300), "show");
+  assert.equal(a.focus(password, doc, 25000), "show");
+});
+
+test("a waiting tap no field takes ends at its time, and not before; a confirmed one never expires", () => {
+  const a = new Arm(1000);
+  a.tap(doc, 30000);
+  assert.equal(a.expire(30500), "");
+  assert.equal(a.expire(31000), "end");
+  assert.equal(a.focus(password, doc, 31100), "");
+
+  a.tap(doc, 40000);
+  assert.equal(a.focus(email, doc, 40100), "show");
+  assert.equal(a.expire(99999), "");
+});
+
+test("another document is never under a tap on this one", () => {
+  const a = new Arm(1000);
+  a.tap(doc, 0);
+  assert.equal(a.focus(email, { page: "T1", doc: 8 }, 100), "");
+  assert.equal(a.focus(email, { page: "T2", doc: 7 }, 100), "");
+  assert.equal(a.holds({ page: "T1", doc: 8 }), false);
+  assert.equal(a.holds(null), false);
+});

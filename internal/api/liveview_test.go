@@ -71,7 +71,8 @@ func TestALiveViewIsMintedWithItsScope(t *testing.T) {
 	code, body := send(t, browsersAPI(t, b), g, http.MethodPost, "/api/v1/browser/sessions/{id}/live-view",
 		"/api/v1/browser/sessions/"+wsID(20)+"/live-view", `{"mode": "input", "ttl_s": 120}`)
 	if code != http.StatusCreated {
-		t.Fatalf("a mint answered %d %s", code, body)
+		// THE STATUS AND THE ERROR'S CODE ALONE: a body could hold a token.
+		t.Fatalf("a mint answered %d (%s)", code, codeOf(t, body))
 	}
 
 	var got api.MintedLiveViewResponse

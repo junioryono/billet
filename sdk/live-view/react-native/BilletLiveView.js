@@ -26,9 +26,11 @@ const READY_WAIT = 20000;
 export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
   const webview = useRef(null);
   // READ ONCE, AT MOUNT: a later viewerUrl or token is ignored, not mixed with these. The
-  // token is held in one place, until it is handed over or the page fails to ask for it.
+  // token is held in one place while the hand-off WAITS; once it is handed over, or the
+  // hand-off failed and the view ENDED, it is held nowhere.
   const viewer = useRef(viewerUrl);
   const pending = useRef(token);
+  const stage = useRef("waiting");
   const handler = useRef(onEvent);
   handler.current = onEvent;
   const url = useMemo(() => viewerURL(viewer.current), []);
@@ -39,20 +41,21 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
     }
   }, []);
 
-  // A PAGE THAT NEVER ASKS ends the view, and its token goes.
+  // A HAND-OFF THAT CANNOT HAPPEN ends the view, once, and its token goes.
   const fail = useCallback(() => {
-    if (pending.current !== null) {
-      pending.current = null;
+    pending.current = null;
+    if (stage.current === "waiting") {
+      stage.current = "ended";
       tell({ type: "ended", why: "unavailable", code: 0 });
     }
   }, [tell]);
 
+  // THE DEADLINE, cancelled by the effect's cleanup alone: a cleanup that React replays
+  // (Strict Mode) leaves the token where it is, and the effect's next run starts the
+  // deadline again.
   useEffect(() => {
     const timer = setTimeout(fail, READY_WAIT);
-    return () => {
-      clearTimeout(timer);
-      pending.current = null;
-    };
+    return () => clearTimeout(timer);
   }, [fail]);
 
   const onMessage = useCallback((e) => {
@@ -66,15 +69,21 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       return;
     }
     if (ev.type === "ready") {
-      const script = openScript(pending.current, viewer.current);
-      pending.current = null;
-      if (script && webview.current) {
-        webview.current.injectJavaScript(script);
+      if (stage.current !== "waiting") {
+        return;
       }
+      const script = openScript(pending.current, viewer.current);
+      if (!script || !webview.current) {
+        fail();
+        return;
+      }
+      pending.current = null;
+      stage.current = "handed";
+      webview.current.injectJavaScript(script);
       return;
     }
     tell(ev);
-  }, [tell]);
+  }, [tell, fail]);
 
   if (!url) {
     return null;
