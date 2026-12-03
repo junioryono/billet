@@ -4,9 +4,9 @@
     "source": "https://github.com/actions/runner-images",
     "pin": "e75633902841aa5479c759492b73409e6d317f12",
     "license": "MIT",
-    "license_files": ["scripts/runner-images/LICENSE", "internal/runnerimages/LICENSE"],
-    "copies": ["scripts/runner-images/upstream", "internal/runnerimages/toolset-2404.json", "internal/runnerimages/toolset-2404-arm64.json", "internal/runnerimages/toolset-2025.json"],
-    "ships_in": ["the billet binary (toolset-2404.json, toolset-2404-arm64.json, toolset-2025.json, and the scripts of the Windows template a Windows AMI build runs)", "the guest image's build (the template it runs)"]
+    "license_files": ["scripts/runner-images/LICENSE", "internal/runnerimages/LICENSE", "scripts/runner-images/replacements/LICENSE"],
+    "copies": ["scripts/runner-images/upstream", "scripts/runner-images/replacements", "internal/runnerimages/toolset-2404.json", "internal/runnerimages/toolset-2404-arm64.json", "internal/runnerimages/toolset-2025.json"],
+    "ships_in": ["the billet binary (toolset-2404.json, toolset-2404-arm64.json, toolset-2025.json, the scripts of the Ubuntu template and billet's replacements of them a Linux AMI build runs, and the scripts of the Windows template a Windows AMI build runs)", "the guest image's build (the template it runs)"]
   },
   {
     "name": "moby/moby contrib/check-config.sh",

@@ -18,7 +18,7 @@ var amiBuildRoots = []string{
 	"runner-images/upstream/helpers", "runner-images/upstream/images/ubuntu", "runner-images/completer",
 	"runner-images/plan.json", "runner-images/plan-arm64.json", "runner-images/differences.tsv",
 	"runner-images/pam-environment.awk", "runner-images/write-image-env.sh",
-	"runner-images/install-completer.sh", "runner-images/LICENSE",
+	"runner-images/install-completer.sh", "runner-images/LICENSE", "runner-images/replacements",
 }
 
 // THE EC2 BUILDER IS SENT THE TREE AS IT IS: every file under what the binary
