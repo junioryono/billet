@@ -350,6 +350,10 @@ server:
   #       level: limited
   #       allow: [registry.npmjs.org, "*.pypi.org"]
   #       # package_managers: false
+  #       # NETWORKS EVERY WORKSPACE IS REFUSED, at every level, beside the internal
+  #       # ranges and the host's own networks: a node behind a home router lists its
+  #       # public address, which NAT hairpinning would otherwise hand a guest.
+  #       # deny: [203.0.113.7/32]
   #     preview_ports: [3000]
   #     # THE CODING AGENTS' VENDOR HOSTS (#1230): billet adds the hosts of every coding
   #     # agent a workspace's golden carries (claude-code, codex) to its egress, outside

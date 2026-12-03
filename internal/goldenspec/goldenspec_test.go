@@ -650,4 +650,50 @@ func TestADeclaredNetworkNamesItsLevel(t *testing.T) {
 			t.Errorf("%s: answered %v, want refused saying %q", name, err, c.want)
 		}
 	}
+
+	// A LIMITED LIST WITH THE PACKAGE MANAGERS' HOSTS KEEPS ROOM FOR THEM: admitted to its bound,
+	// and refused one past it.
+	room := config.MaxWorkspaceEgressEntries - config.PackageHostsReserve
+	hosts := func(n int) string {
+		names := make([]string, n)
+		for i := range names {
+			names[i] = fmt.Sprintf("h%d.example.com", i)
+		}
+
+		return "  level: limited\n  egress: [" + strings.Join(names, ", ") + "]\n"
+	}
+
+	if _, err := Parse([]byte(with(hosts(room)))); err != nil {
+		t.Errorf("a limited list of %d with the package managers' hosts was refused: %v", room, err)
+	}
+
+	if _, err := Parse([]byte(with(hosts(room + 1)))); !errors.Is(err, ErrRefused) ||
+		!strings.Contains(err.Error(), fmt.Sprintf("over the %d a workspace may have with package_managers", room)) {
+		t.Errorf("a limited list of %d with the package managers' hosts answered %v, want refused", room+1, err)
+	}
+
+	// AN ENCODING READ BACK IS HELD TO THE SAME LEVELS.
+	full, err := Parse([]byte(with("  level: full\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	enc, err := full.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, c := range map[string]struct{ from, to, want string }{
+		"no such level":      {`"level":"full"`, `"level":"open"`, `level is "open"`},
+		"full with packages": {`"level":"full"`, `"level":"full","package_managers":true`, "package_managers is level limited's"},
+	} {
+		bad := strings.Replace(string(enc), c.from, c.to, 1)
+		if bad == string(enc) {
+			t.Fatalf("%s: the encoding has changed, so this edit tests nothing", name)
+		}
+
+		if _, err := Decode([]byte(bad)); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: Decode answered %v, want refused saying %q", name, err, c.want)
+		}
+	}
 }

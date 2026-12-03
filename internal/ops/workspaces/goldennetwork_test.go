@@ -2,6 +2,7 @@ package workspaces
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 
@@ -180,5 +181,34 @@ func TestAGoldenIsShownWithItsDefaultNetwork(t *testing.T) {
 
 	if !strings.Contains(out.String(), "network:     egress registry.npmjs.org; preview ports 3000,3001") {
 		t.Errorf("a workspace is shown as\n%s\nwithout its network", out.String())
+	}
+}
+
+// A BUILD'S LEVEL FLAGS ARE REFUSED WHERE THEY MEAN NOTHING (#1320), before any configuration is
+// read: a level that is none of the three, beside --browser, or beside --empty-network.
+func TestABuildsLevelFlagsAreRefusedWhereTheyMeanNothing(t *testing.T) {
+	t.Parallel()
+
+	golden := []string{"--image", "ubuntu-2404-x64@verified", "--vcpu", "2", "--memory", "4GiB",
+		"--config", "/nonexistent/billet.yaml"}
+
+	for name, c := range map[string]struct {
+		args []string
+		want string
+	}{
+		"no such level": {[]string{"--scope", "acme/web", "--egress-level", "open"},
+			`--egress-level is "open", and is none, limited or full`},
+		"a browser golden": {[]string{"--browser", "--egress-level", "full"}, "browser golden's sessions take none"},
+		"packages on a browser golden": {[]string{"--browser", "--package-managers", "true"},
+			"browser golden's sessions take none"},
+		"an empty network": {[]string{"--scope", "acme/web", "--empty-network", "--egress-level", "full"},
+			"--egress-level or --package-managers names how far it reaches"},
+	} {
+		var out bytes.Buffer
+
+		err := buildGolden(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, append(slices.Clone(golden), c.args...))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: answered %v, want refused saying %q", name, err, c.want)
+		}
 	}
 }

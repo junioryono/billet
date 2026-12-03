@@ -58,6 +58,10 @@ func (g *guestShell) output(line string) (string, int) {
 	}
 }
 
+// absentStatus is the status a guest's line exits with when the program it runs is absent, one
+// no tool the measurement runs answers with.
+const absentStatus = 97
+
 // refusedFast is a shell line that succeeds only when a TCP connect to addr:port is refused
 // at once, by the workspace's own chain's reset, rather than timing out or connecting.
 func refusedFast(addr string, port int) string {
@@ -187,17 +191,19 @@ func (r *realWorkspaceStack) running(t *testing.T, name string) workspace.Worksp
 
 // A FULL WORKSPACE ON A REAL FIRECRACKER HOST REACHES EVERY PUBLIC DESTINATION AND NOTHING ELSE
 // (#1320), through the control plane: a public address and a public name it named no list for
-// are reached; an internal range, the metadata address, an outside resolver and IPv6 are
-// refused at once, by its own chain's reset; and after its node's process is replaced the same
-// holds, its rules put back.
+// are reached; an internal range, the metadata address, an outside resolver, a special-purpose
+// address and a public address the operator's deny list names are refused at once, by a reset,
+// and IPv6 fails without waiting; and after its node's process is replaced the same holds, its
+// rules put back.
 //
 // It skips wherever requireRealWorkspaceHost does, and every image, volume and jail it makes is
 // named for it and removed.
 func TestRealFirecrackerFullWorkspaceReachesEveryPublicDestination(t *testing.T) {
 	env := requireRealWorkspaceHost(t)
 
+	// A PUBLIC ADDRESS DENIED BESIDE ONE REACHED: the deny list, not the address, refuses it.
 	r := newRealWorkspaceStack(t, env, &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}},
-		Level: config.EgressFull}, alloc.GoldenBuildRequest{Scope: "acme/test"})
+		Level: config.EgressFull, Deny: []string{"1.0.0.1/32"}}, alloc.GoldenBuildRequest{Scope: "acme/test"})
 
 	ws := r.running(t, "s0-full")
 
@@ -221,15 +227,20 @@ func TestRealFirecrackerFullWorkspaceReachesEveryPublicDestination(t *testing.T)
 			port int
 		}{
 			{"10.0.0.1", 80}, {"172.16.0.1", 80}, {"192.168.1.1", 80}, {"100.64.0.1", 80},
-			{"169.254.169.254", 80}, {"8.8.8.8", 53}, {"198.51.100.7", 443},
+			{"169.254.169.254", 80}, {"8.8.8.8", 53}, {"198.51.100.7", 443}, {"1.0.0.1", 443},
 		} {
 			sh.run(refusedFast(target.addr, target.port))
 		}
 
-		sh.run(`! timeout 10 bash -c 'exec 3<>/dev/tcp/2606:4700:4700::1111/443'`)
+		// IPV6 FAILS AT ONCE, never by waiting out a timeout; whether the guest has a route at all
+		// is logged, since without one the kernel answers before any rule (the chain's own IPv6
+		// refusal is the egress package's kernel test's to prove).
+		routes, _ := sh.output(`ip -6 route show default`)
+		t.Logf("%s: the guest's IPv6 default routes:\n%s", when, routes)
+		sh.run(`timeout 10 bash -c 'exec 3<>/dev/tcp/2606:4700:4700::1111/443'; rc=$?; test $rc -ne 0 && test $rc -ne 124`)
 
 		t.Logf("%s: a public address and name reached; internal, metadata, an outside resolver, a "+
-			"special-purpose address and IPv6 refused", when)
+			"special-purpose address and a denied public address refused, and IPv6 failed", when)
 	}
 
 	checks("running")
@@ -282,6 +293,9 @@ func TestRealFirecrackerLimitedWorkspaceRunsEachPackageManager(t *testing.T) {
 
 	failed := 0
 
+	// EVERY GOLDEN CARRIES curl AND apt-get, so their absence is a failure, never a skip.
+	required := map[string]bool{"curl": true, "apt-get": true}
+
 	for _, tool := range []struct{ name, line string }{
 		{"npm", `npm view left-pad version`},
 		{"yarn", `cd $(mktemp -d) && npx --yes yarn@1 info left-pad version`},
@@ -302,12 +316,17 @@ func TestRealFirecrackerLimitedWorkspaceRunsEachPackageManager(t *testing.T) {
 		// THE PROGRAM THE LINE RUNS, past a scratch directory and sudo.
 		program := strings.Fields(strings.TrimPrefix(strings.TrimPrefix(tool.line, "cd $(mktemp -d) && "), "sudo -n "))[0]
 
-		// IN A SUBSHELL OF ITS OWN: an exit there ends it, never the terminal's shell.
-		out, status := sh.output(fmt.Sprintf("(command -v %s >/dev/null || { echo BILLET-ABSENT; exit 0; }; "+
-			"(%s) 2>&1 | tail -20; exit ${PIPESTATUS[0]})", program, tool.line))
+		// IN A SUBSHELL OF ITS OWN: an exit there ends it, never the terminal's shell. An absent
+		// program is said by its status alone, since the terminal echoes every line typed into it.
+		out, status := sh.output(fmt.Sprintf("(command -v %s >/dev/null || exit %d; "+
+			"(%s) 2>&1 | tail -20; exit ${PIPESTATUS[0]})", program, absentStatus, tool.line))
 
 		switch {
-		case strings.Contains(out, "BILLET-ABSENT"):
+		case status == absentStatus && required[program]:
+			failed++
+
+			t.Errorf("%s: its golden carries no %s, which every golden does", tool.name, program)
+		case status == absentStatus:
 			t.Logf("%s: its golden carries no %s", tool.name, program)
 		case status != 0:
 			failed++

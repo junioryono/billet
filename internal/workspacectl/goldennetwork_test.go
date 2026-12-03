@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -510,5 +511,46 @@ func TestAnUnreadableGoldenNetworkIsCouldNotTell(t *testing.T) {
 		if err == nil || errors.Is(err, alloc.ErrWorkspaceRefused) || errors.Is(err, ErrGoldenNetworkWider) {
 			t.Errorf("a golden network %q resolved with %v, want could-not-tell", raw, err)
 		}
+	}
+}
+
+// A GOLDEN'S DEFAULT NETWORK CARRIES ITS LEVEL (#1320): a full one is admitted under a full
+// configuration and recorded as full, and refused before GitHub is asked under a limited one,
+// which it reaches further than.
+func TestAGoldensLevelIsAdmittedAndRecorded(t *testing.T) {
+	t.Parallel()
+
+	full := &workspace.Network{Allow: []string{}, PreviewPorts: []uint16{3000}, Level: config.EgressFull}
+	build := alloc.GoldenBuildRequest{
+		Scope: netRepository, Image: netImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test", Network: full,
+	}
+
+	limited := newNetworkHarness(t, ceiling)
+
+	if _, err := AdmitGoldenBuild(t.Context(), limited.cfg, limited.access, build, ""); !errors.Is(err,
+		alloc.ErrWorkspaceRefused) || !strings.Contains(err.Error(), "reaches further than") {
+		t.Errorf("a full golden under a limited configuration answered %v, want refused", err)
+	}
+
+	if n := limited.access.resolved.Load(); n != 0 {
+		t.Errorf("a full golden under a limited configuration asked GitHub %d times", n)
+	}
+
+	h := newNetworkHarness(t, ceiling)
+	h.cfg.Network.Level = config.EgressFull
+
+	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, build, "")
+	if err != nil {
+		t.Fatalf("a full golden under a full configuration: %v", err)
+	}
+
+	g, _, err := h.a.RequestGoldenBuild(t.Context(), admitted)
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	if got, err := workspace.ParseNetwork(g.Network); err != nil || got.Level != config.EgressFull ||
+		len(got.Allow) != 0 {
+		t.Errorf("the golden recorded %+v (%v), want its level full", got, err)
 	}
 }
