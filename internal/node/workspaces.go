@@ -14,6 +14,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
+	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/guestsecrets"
@@ -369,6 +370,18 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		}
 
 		spec.Application = &app
+
+		// ITS BUILD'S NETWORK, AS ITS DECLARATION LISTS IT (#518): an application's build runs
+		// only listed, on GitHub's runner endpoints and its build.egress, which the control
+		// plane held to its ceiling, never open; an empty list is GitHub's endpoints alone.
+		policy, err := buildPolicy(app)
+		if err != nil {
+			out.NothingStarted = true
+
+			return err
+		}
+
+		spec.Egress = policy
 	}
 
 	if started, err := r.alreadyStarted(ctx, name); err != nil || started {
@@ -399,6 +412,22 @@ func applicationOf(a nodeapi.GoldenApplication) (provider.GoldenApplication, err
 
 	return provider.GoldenApplication{Declaration: a.Declaration, Commit: a.Commit, Digest: a.Digest,
 		Repository: a.Repository, RepositoryID: a.RepositoryID}, nil
+}
+
+// buildPolicy is the network an application's build runs on: its declaration's build.egress
+// and GitHub's runner endpoints, listed.
+func buildPolicy(app provider.GoldenApplication) (*egress.Policy, error) {
+	spec, err := goldenspec.Decode([]byte(app.Declaration))
+	if err != nil {
+		return nil, fmt.Errorf("the application's declaration: %w", err)
+	}
+
+	policy, err := egress.Compile(spec.Build.Egress)
+	if err != nil {
+		return nil, fmt.Errorf("the application's build.egress: %w", err)
+	}
+
+	return policy, nil
 }
 
 // holdReasons maps the hold's closed refusals to the wire's: a build's own by name, and

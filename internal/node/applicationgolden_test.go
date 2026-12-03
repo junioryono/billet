@@ -103,7 +103,7 @@ func anApplication(t *testing.T) *nodeapi.GoldenApplication {
 	t.Helper()
 
 	spec, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: web}\n" +
-		"services:\n  db: {class: warm, health: compose}\n"))
+		"build:\n  egress: [registry.npmjs.org]\nservices:\n  db: {class: warm, health: compose}\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,6 +187,13 @@ func TestAnApplicationIsBuiltOrRefusedNeverDropped(t *testing.T) {
 	}
 
 	specs := bhost.fakeProvider.launched
+
+	// ON ITS BUILD'S NETWORK, listed: what its declaration names and GitHub's endpoints, no more.
+	if len(specs) != 1 || !specs[0].Egress.Listed() || !specs[0].Egress.AllowsName("registry.npmjs.org") ||
+		!specs[0].Egress.AllowsName("github.com") || specs[0].Egress.AllowsName("example.org") {
+		t.Errorf("the build's network is %+v", specs)
+	}
+
 	if len(specs) != 1 || specs[0].Application == nil ||
 		*specs[0].Application != (provider.GoldenApplication{Declaration: cmd.Application.Declaration,
 			Commit: buildCommit, Digest: buildDigest, Repository: "acme/web", RepositoryID: 7777}) {

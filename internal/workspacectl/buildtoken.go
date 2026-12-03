@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/workspace"
@@ -76,6 +79,12 @@ func (c *Controller) launchApplicationBuild(ctx context.Context, g workspace.Gol
 			"it declares an application, and nothing here mints the token its build clones with")
 	}
 
+	// ITS BUILD'S NETWORK WITHIN THE CEILING NOW, as every workspace's is held at each start:
+	// a ceiling narrowed since its admission fails the build rather than run it wider.
+	if err := buildEgressWithin(c.cfg, g); err != nil {
+		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding, err.Error())
+	}
+
 	if target, ok := c.wire.WorkspaceTargetOf(b.Node); ok && target.Wire < nodeapi.VersionApplicationGolden {
 		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding, fmt.Sprintf("its host's node process "+
 			"speaks wire %d, below the %d an application's build needs", target.Wire,
@@ -87,6 +96,21 @@ func (c *Controller) launchApplicationBuild(ctx context.Context, g workspace.Gol
 	}, nodeapi.VersionApplicationGolden)
 
 	return err
+}
+
+// buildEgressWithin refuses a golden whose declaration's build.egress the configured
+// workspaces' network does not cover now.
+func buildEgressWithin(cfg *config.WorkspacesConfig, g workspace.Golden) error {
+	spec, err := goldenspec.Decode([]byte(g.Application))
+	if err != nil {
+		return fmt.Errorf("its recorded application cannot be read: %w", err)
+	}
+
+	if err := checkWithin(cfg, &workspace.Network{Allow: slices.Clone(spec.Build.Egress)}); err != nil {
+		return fmt.Errorf("its build.egress is no longer within server.workspaces.network: %w", err)
+	}
+
+	return nil
 }
 
 // errRepositoryMoved is a build's token minted for a repository other than the one its

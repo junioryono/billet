@@ -287,7 +287,10 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 		return nil, errors.New("simulated: a spec needs a name")
 	}
 
-	if spec.Egress != nil {
+	// AN APPLICATION'S BUILD CARRIES ITS LISTED NETWORK (#518), which nothing here runs to
+	// enforce; any other policy is a firecracker guest's tap's alone.
+	if spec.Egress != nil && (spec.Workload != provider.WorkloadGoldenBuild || spec.Application == nil ||
+		!spec.Egress.Listed()) {
 		return nil, fmt.Errorf("simulated: %s has a network policy, which only a firecracker guest's "+
 			"tap can carry", spec.Name)
 	}

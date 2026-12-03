@@ -1492,8 +1492,14 @@ func checkGoldenBuild(spec provider.Spec) error {
 		return refuse("guest caches or a monitor")
 	case spec.GuestAttach || spec.GuestHold != "":
 		return refuse("a terminal")
-	case spec.Egress != nil:
+	case spec.Egress != nil && spec.Application == nil:
 		return refuse("a network policy")
+	case spec.Application != nil && !spec.Egress.Listed():
+		// AN APPLICATION'S BUILD RUNS ITS REPOSITORY'S CODE, so only on a listed network
+		// (#518): its tap's rules leave nothing in the guest, whose resolver is the host's on
+		// every tap, and a fork runs on a network of its own.
+		return fmt.Errorf("firecracker: %s is an application's golden build, and runs only on a listed network: "+
+			"its build.egress and GitHub's runner endpoints", spec.Name)
 	case spec.CompletionRoot:
 		return refuse("a completion root")
 	}
