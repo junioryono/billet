@@ -73,20 +73,6 @@ func newWorkspaceController(cfg *config.Config, a *alloc.Allocator, plane *nodep
 	return workspacectl.New(a, plane, block, deployment, slog.Default(), opts...)
 }
 
-// GoldenRequests is the workspace controller's request side for an operator's command
-// (`billet workspaces goldens build`), over the ledger the command opened: the one path a
-// golden build takes, so the operator's build is held to the image, the shape and the
-// network a controller's is, and its repository named by GitHub's id through the
-// target's workspaces App, which refuses where there is none.
-func GoldenRequests(cfg *config.Config, a *alloc.Allocator) (*workspacectl.Requests, error) {
-	var block *config.WorkspacesConfig
-	if cfg.Server != nil {
-		block = cfg.Server.Workspaces
-	}
-
-	return workspacectl.NewRequests(a, block, workspacectl.WithWriteAccess(NewWorkspaceAccess(cfg)))
-}
-
 // alertNotifier sends a workspace's idle warning to every destination server.alerts
 // names. Best effort, as the controller treats it: the warning is recorded first.
 type alertNotifier struct {

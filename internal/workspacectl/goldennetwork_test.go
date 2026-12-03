@@ -2,6 +2,7 @@ package workspacectl
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"sync/atomic"
@@ -50,6 +51,7 @@ func (a *countingAccess) ProveNewOwner(context.Context, string, string, string) 
 // networkHarness is a ledger with one Firecracker host that builds goldens and runs
 // workspaces, and the controller's request side over it, configured with ceiling.
 type networkHarness struct {
+	db     *state.DB
 	a      *alloc.Allocator
 	epoch  int64
 	cfg    *config.WorkspacesConfig
@@ -94,7 +96,7 @@ func newNetworkHarness(t *testing.T, ceiling workspace.Network) *networkHarness 
 		t.Fatalf("NewRequests: %v", err)
 	}
 
-	return &networkHarness{a: a, epoch: epoch, cfg: cfg, access: access, req: req}
+	return &networkHarness{db: db, a: a, epoch: epoch, cfg: cfg, access: access, req: req}
 }
 
 // publish builds a golden of acme/test declaring network (nil for none) through the
@@ -283,6 +285,11 @@ func TestAGoldensDefaultWiderThanTheConfigurationNowIsRefused(t *testing.T) {
 			"and ErrGoldenNetworkWider", err)
 	}
 
+	// THE GOLDEN'S DEFAULT WAS READ ONLY ONCE ITS OWNER WAS PROVED.
+	if n := h.access.proved.Load(); n != 1 {
+		t.Fatalf("a create refused for its golden's default proved its owner %d times, want once, before", n)
+	}
+
 	open, err := h.a.Workspaces(t.Context(), true, 10)
 	if err != nil {
 		t.Fatalf("Workspaces: %v", err)
@@ -315,6 +322,8 @@ func TestAGoldensNetworkOutsideTheConfigurationIsRefusedBeforeGitHub(t *testing.
 		"an entry not covered": {Allow: []string{"evil.example.org"}, PreviewPorts: []uint16{}},
 		"a port not named":     {Allow: []string{}, PreviewPorts: []uint16{8080}},
 		"no node could apply":  {Allow: []string{"not a name!"}, PreviewPorts: []uint16{}},
+		// A PORT NAMED TWICE, both covered: only the network's own check refuses it.
+		"a port named twice": {Allow: []string{}, PreviewPorts: []uint16{3000, 3000}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -353,12 +362,58 @@ func TestARequestsNetworkOutsideTheConfigurationIsRefusedBeforeGitHub(t *testing
 	h := newNetworkHarness(t, ceiling)
 	g := h.publish(t, &workspace.Network{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000}})
 
-	_, err := h.create(t, "outside", g.ID, &workspace.Network{Allow: []string{}, PreviewPorts: []uint16{8080}})
-	if !errors.Is(err, alloc.ErrWorkspaceRefused) {
-		t.Fatalf("Create answered %v, want ErrWorkspaceRefused", err)
+	for name, asked := range map[string]workspace.Network{
+		"a port not named":   {Allow: []string{}, PreviewPorts: []uint16{8080}},
+		"a port named twice": {Allow: []string{}, PreviewPorts: []uint16{3000, 3000}},
+	} {
+		_, err := h.create(t, "outside", g.ID, &asked)
+		if !errors.Is(err, alloc.ErrWorkspaceRefused) {
+			t.Fatalf("%s: Create answered %v, want ErrWorkspaceRefused", name, err)
+		}
 	}
 
 	if n := h.access.proved.Load(); n != 0 {
 		t.Fatalf("GitHub was asked %d times about a create refused for its network", n)
+	}
+}
+
+// A GOLDEN'S DEFAULT THE LEDGER CANNOT READ IS COULD-NOT-TELL, never the configured network
+// in its place and never a refusal: a create taking it answers the ledger's fault, and
+// records nothing.
+func TestAnUnreadableGoldenNetworkIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	h := newNetworkHarness(t, ceiling)
+
+	g := h.publish(t, &workspace.Network{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000}})
+
+	// WHAT NO BILLET WRITES, staged as a ledger fault would leave it.
+	if err := h.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE goldens SET network = '{"allow":' WHERE id = ?`, g.ID)
+
+		return err
+	}); err != nil {
+		t.Fatalf("stage an unreadable network: %v", err)
+	}
+
+	_, err := h.create(t, "unread", g.ID, nil)
+	if err == nil || errors.Is(err, alloc.ErrWorkspaceRefused) || errors.Is(err, ErrGoldenNetworkWider) {
+		t.Fatalf("a create taking an unreadable default answered %v, want could-not-tell", err)
+	}
+
+	open, err := h.a.Workspaces(t.Context(), true, 10)
+	if err != nil {
+		t.Fatalf("Workspaces: %v", err)
+	}
+
+	if len(open) != 0 {
+		t.Fatalf("a create that could not tell its network recorded %d workspaces", len(open))
+	}
+
+	for _, raw := range []string{"{", `{"allow":["registry.npmjs.org"]}`, `{"allow":["not a name!"],"preview_ports":[]}`} {
+		_, err := h.req.resolveNetwork(nil, workspace.Golden{ID: "g1", Network: raw})
+		if err == nil || errors.Is(err, alloc.ErrWorkspaceRefused) || errors.Is(err, ErrGoldenNetworkWider) {
+			t.Errorf("a golden network %q resolved with %v, want could-not-tell", raw, err)
+		}
 	}
 }

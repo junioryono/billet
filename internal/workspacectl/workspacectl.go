@@ -479,18 +479,22 @@ func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
 // configuredNetwork is server.workspaces.network as a workspace's: the most any
 // workspace may reach, now.
 func (c *Requests) configuredNetwork() (workspace.Network, error) {
-	// A CONTROLLER WITH NO CONFIGURATION ONLY SETTLES WHAT IS OUTSTANDING, and starts
-	// nothing.
-	if c.cfg == nil {
+	return configuredNetworkOf(c.cfg)
+}
+
+// configuredNetworkOf is cfg's network as a workspace's. A controller with no
+// configuration only settles what is outstanding, and starts nothing.
+func configuredNetworkOf(cfg *config.WorkspacesConfig) (workspace.Network, error) {
+	if cfg == nil {
 		return workspace.Network{}, ErrNotConfigured
 	}
 
-	if c.cfg.Network == nil || c.cfg.Network.Egress == nil {
+	if cfg.Network == nil || cfg.Network.Egress == nil {
 		return workspace.Network{}, errors.New("server.workspaces.network names no egress list, and a " +
 			"workspace's egress is always one")
 	}
 
-	return workspace.Network{Allow: c.cfg.Network.Egress.Allow, PreviewPorts: c.cfg.Network.PreviewPorts}, nil
+	return workspace.Network{Allow: cfg.Network.Egress.Allow, PreviewPorts: cfg.Network.PreviewPorts}, nil
 }
 
 // withinConfigured refuses a recorded network wider than the configured one is now: a
@@ -519,7 +523,12 @@ func (c *Requests) withinConfigured(raw string) (workspace.Network, error) {
 // configured one does not cover, before anything else is asked; nil names none and is
 // refused only when nothing is configured, which refuses every workspace.
 func (c *Requests) checkRequested(requested *workspace.Network) error {
-	configured, err := c.configuredNetwork()
+	return checkWithin(c.cfg, requested)
+}
+
+// checkWithin is checkRequested against cfg.
+func checkWithin(cfg *config.WorkspacesConfig, requested *workspace.Network) error {
+	configured, err := configuredNetworkOf(cfg)
 	if err != nil {
 		return err
 	}
@@ -538,7 +547,8 @@ func (c *Requests) checkRequested(requested *workspace.Network) error {
 // ErrGoldenNetworkWider is a create taking its golden's default network once the
 // configured one no longer covers it: a narrowed configuration reaches every workspace
 // created after it, and a default is never narrowed in silence.
-var ErrGoldenNetworkWider = errors.New("the golden's default network is wider than server.workspaces.network now")
+var ErrGoldenNetworkWider = errors.New("the golden's default network is wider than server.workspaces.network " +
+	"now; an operator rebuilds the golden with a network within it")
 
 // resolveNetwork is the network a workspace is recorded with (#1013): the request's,
 // checked by checkRequested, which replaces the golden's whole; else the golden's
@@ -652,10 +662,16 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 	req.GoldenID = golden.ID
 
 	// THE GOLDEN'S DEFAULT ONLY ONCE THE GOLDEN IS KNOWN, which is only once the owner is
-	// proved; a request's own network was refused above, before GitHub was asked.
+	// proved; a request's own network was refused above, before GitHub was asked. A default
+	// the configuration no longer covers is a refusal; one the ledger cannot read is
+	// could-not-tell, the ledger's fault, and refuses as that.
 	network, err := c.resolveNetwork(req.Network, golden)
-	if err != nil {
+	if errors.Is(err, ErrGoldenNetworkWider) {
 		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
+	if err != nil {
+		return workspace.Workspace{}, err
 	}
 
 	ws, _, err := c.alloc.CreateWorkspace(ctx, alloc.CreateRequest{
@@ -845,45 +861,62 @@ func (c *Requests) ProveOwner(ctx context.Context, ws workspace.Workspace, what 
 func (c *Requests) Configured() bool { return c.cfg != nil }
 
 // BuildGolden records a golden build of an allowed image within the configured
-// shape, its builder placed and charged; the reconciler builds it. The operator's
-// command and the controller take this one path. A network it names is the default
-// of every workspace created from the golden without naming its own (#1013), refused
-// here unless the configured one covers it, before GitHub is asked.
+// shape, its builder placed and charged; the reconciler builds it. It is AdmitGoldenBuild
+// and then the ledger's record of what it admitted, the one path a golden build takes.
 func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest) (workspace.Golden, error) {
-	if c.cfg == nil {
-		return workspace.Golden{}, ErrNotConfigured
+	admitted, err := AdmitGoldenBuild(ctx, c.cfg, c.access, req)
+	if err != nil {
+		return workspace.Golden{}, err
 	}
 
-	if !c.cfg.AllowsGoldenImage(req.Image) {
-		return workspace.Golden{}, fmt.Errorf("%w: image %q is not in server.workspaces.golden_images",
+	g, _, err := c.alloc.RequestGoldenBuild(ctx, admitted)
+
+	return g, err
+}
+
+// AdmitGoldenBuild is everything a golden build is held to before the ledger records it,
+// and touches no ledger: an image server.workspaces names, a shape within it, a default
+// network it covers (#1013), each refused before GitHub is asked; then the repository
+// named by GitHub's id through access, which every workspace restored from it is compared
+// with. It answers the request with that id, for alloc.RequestGoldenBuild to record. An
+// operator's command admits before it opens the ledger, so a refused build opens nothing
+// and a GitHub that is slow to answer holds no ledger.
+func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access WriteAccess,
+	req alloc.GoldenBuildRequest,
+) (alloc.GoldenBuildRequest, error) {
+	if cfg == nil {
+		return alloc.GoldenBuildRequest{}, ErrNotConfigured
+	}
+
+	if !cfg.AllowsGoldenImage(req.Image) {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: image %q is not in server.workspaces.golden_images",
 			alloc.ErrWorkspaceRefused, req.Image)
 	}
 
-	if err := c.cfg.FitsGoldenShape(req.VCPU, req.Memory); err != nil {
-		return workspace.Golden{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	if err := cfg.FitsGoldenShape(req.VCPU, req.Memory); err != nil {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
 	}
 
-	if err := c.checkRequested(req.Network); err != nil {
-		return workspace.Golden{}, fmt.Errorf("%w: the golden's default network: %w", alloc.ErrWorkspaceRefused, err)
+	if err := checkWithin(cfg, req.Network); err != nil {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: the golden's default network: %w",
+			alloc.ErrWorkspaceRefused, err)
 	}
 
 	// THE GOLDEN'S REPOSITORY BY ITS ID, read before the ledger is touched: every
 	// workspace restored from it is compared with this, never with a name.
-	if c.access == nil {
-		return workspace.Golden{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
+	if access == nil {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
 	}
 
-	id, err := c.access.ResolveRepository(ctx, req.Scope)
+	id, err := access.ResolveRepository(ctx, req.Scope)
 	if err != nil {
-		return workspace.Golden{}, fmt.Errorf("%w: %s cannot be named by its id: %w", alloc.ErrWorkspaceRefused,
-			req.Scope, err)
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s cannot be named by its id: %w",
+			alloc.ErrWorkspaceRefused, req.Scope, err)
 	}
 
 	req.RepositoryID = id
 
-	g, _, err := c.alloc.RequestGoldenBuild(ctx, req)
-
-	return g, err
+	return req, nil
 }
 
 // RetireGolden stops new workspaces starting from a golden; it is removed once

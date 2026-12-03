@@ -21,6 +21,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/workspace"
+	"github.com/junioryono/billet/internal/workspacectl"
 )
 
 // listLimit is how many workspaces or goldens a listing shows.
@@ -454,6 +455,24 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 		return buildBrowserGolden(ctx, env, cfg, *image, *vcpu, mem, operatorName(*by))
 	}
 
+	var block *config.WorkspacesConfig
+	if cfg.Server != nil {
+		block = cfg.Server.Workspaces
+	}
+
+	// THE ADMISSION A CONTROLLER'S BUILD TAKES, BEFORE THE LEDGER IS OPENED: the image, the
+	// shape and the default network held to server.workspaces, and the repository named by
+	// GitHub's id through the target's workspaces App (#512), every workspace restored from
+	// it compared with that id. A refused build opens no ledger, and a GitHub slow to answer
+	// holds none.
+	admitted, err := workspacectl.AdmitGoldenBuild(ctx, block, app.NewWorkspaceAccess(cfg), alloc.GoldenBuildRequest{
+		Scope: *scope, Image: *image, VCPU: *vcpu, Memory: mem, RequestedBy: operatorName(*by),
+		Network: buildNetwork(egress, ports),
+	})
+	if err != nil {
+		return err
+	}
+
 	// THE CONFIG ALREADY LOADED, not the path read again: the admission and the ledger the
 	// build is recorded in are one deployment's.
 	a, _, closeDB, err := app.OpenOperatorWith(ctx, cfg)
@@ -462,22 +481,7 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer closeDB()
 
-	// THE ONE PATH A GOLDEN BUILD TAKES: the image, the shape and the default network held
-	// to server.workspaces, and the repository named by GitHub's id through the target's
-	// workspaces App (#512), every workspace restored from it compared with that id.
-	requests, err := app.GoldenRequests(cfg, a)
-	if err != nil {
-		return err
-	}
-
-	var network *workspace.Network
-	if egress.set || ports.set {
-		network = &workspace.Network{Allow: egress.values, PreviewPorts: ports.values}
-	}
-
-	g, err := requests.BuildGolden(ctx, alloc.GoldenBuildRequest{
-		Scope: *scope, Image: *image, VCPU: *vcpu, Memory: mem, RequestedBy: operatorName(*by), Network: network,
-	})
+	g, _, err := a.RequestGoldenBuild(ctx, admitted)
 	if err != nil {
 		return err
 	}
@@ -499,7 +503,9 @@ func showGolden(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	// ONLY READS, so the ledger is opened to be read: a command run beside a control plane
+	// of another release, or against a stopped one, moves nothing.
+	a, closeDB, err := app.OpenReport(ctx, *cfgPath)
 	if err != nil {
 		return err
 	}
@@ -595,6 +601,16 @@ func portList(ports []uint16) string {
 	}
 
 	return strings.Join(out, ",")
+}
+
+// buildNetwork is the default network the build's flags name: nil when neither was given,
+// and either alone the other half empty.
+func buildNetwork(egress egressFlag, ports portsFlag) *workspace.Network {
+	if !egress.set && !ports.set {
+		return nil
+	}
+
+	return &workspace.Network{Allow: egress.values, PreviewPorts: ports.values}
 }
 
 // egressFlag is a repeatable --egress, which says whether it was given at all.
@@ -733,20 +749,11 @@ func cancelGolden(ctx context.Context, env cli.Env, args []string) error {
 // oneID parses the flags and the one id a command names, which may come before or
 // after them.
 func oneID(fs *flag.FlagSet, args []string, usage string) (string, error) {
-	var id string
-
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		id, args = args[0], args[1:]
-	}
-
-	if err := cli.Parse(fs, args); err != nil {
-		return "", err
-	}
-
-	if id == "" && fs.NArg() == 1 {
-		id = fs.Arg(0)
-	} else if fs.NArg() > 0 {
-		return "", fmt.Errorf("usage: %s", usage)
+	// WHICHEVER SIDE OF THE FLAGS THE ID IS WRITTEN ON: Go's flag package stops at the first
+	// positional, so `--config FILE <id>` would otherwise leave the id refused as unexpected.
+	id, err := cli.ParseWithName(fs, args)
+	if err != nil {
+		return "", fmt.Errorf("usage: %s: %w", usage, err)
 	}
 
 	if err := workspace.CheckID(id); err != nil {

@@ -67,6 +67,55 @@ func TestTheNetworkFlagsRepeatAndSayWhetherTheyWereGiven(t *testing.T) {
 	}
 }
 
+// THE BUILD'S NETWORK IS WHAT ITS FLAGS NAME: none when neither was given, and either
+// alone the other half empty, never dropped.
+func TestTheBuildsNetworkIsWhatItsFlagsName(t *testing.T) {
+	t.Parallel()
+
+	if got := buildNetwork(egressFlag{}, portsFlag{}); got != nil {
+		t.Errorf("no flags name network %+v, want none", got)
+	}
+
+	egressOnly := buildNetwork(egressFlag{values: []string{"registry.npmjs.org"}, set: true}, portsFlag{})
+	if egressOnly == nil || len(egressOnly.Allow) != 1 || len(egressOnly.PreviewPorts) != 0 {
+		t.Errorf("--egress alone names network %+v, want its egress and no ports", egressOnly)
+	}
+
+	portsOnly := buildNetwork(egressFlag{}, portsFlag{values: []uint16{3000}, set: true})
+	if portsOnly == nil || len(portsOnly.Allow) != 0 || len(portsOnly.PreviewPorts) != 1 {
+		t.Errorf("--preview-port alone names network %+v, want its port and no egress", portsOnly)
+	}
+}
+
+// A COMMAND TAKING ONE ID TAKES IT WHICHEVER SIDE OF ITS FLAGS IT IS WRITTEN ON.
+func TestOneIDIsTakenEitherSideOfTheFlags(t *testing.T) {
+	t.Parallel()
+
+	const id = "0123456789abcdef0123456789abcdef"
+
+	for _, args := range [][]string{
+		{id, "--config", "/etc/billet/billet.yaml"},
+		{"--config", "/etc/billet/billet.yaml", id},
+	} {
+		fs := cli.NewFlagSet("test", &bytes.Buffer{})
+		cfg := cli.AddConfigFlag(fs)
+
+		got, err := oneID(fs, args, "test <id>")
+		if err != nil || got != id || *cfg != "/etc/billet/billet.yaml" {
+			t.Errorf("oneID(%v) = %q, config %q, %v; want %q and the config", args, got, *cfg, err, id)
+		}
+	}
+
+	for _, args := range [][]string{{}, {"not-an-id"}, {id, "another"}} {
+		fs := cli.NewFlagSet("test", &bytes.Buffer{})
+		cli.AddConfigFlag(fs)
+
+		if _, err := oneID(fs, args, "test <id>"); err == nil {
+			t.Errorf("oneID(%v) was taken", args)
+		}
+	}
+}
+
 // A GOLDEN IS SHOWN WITH ITS DEFAULT NETWORK, or with what its workspaces take when it
 // declares none, and a browser golden with neither.
 func TestAGoldenIsShownWithItsDefaultNetwork(t *testing.T) {
@@ -114,5 +163,14 @@ func TestAGoldenIsShownWithItsDefaultNetwork(t *testing.T) {
 
 	if got := goldenPreviews(""); got != "-" {
 		t.Errorf("a listing shows a golden declaring none as %q, want -", got)
+	}
+
+	// AND A WORKSPACE WITH THE NETWORK IT WAS RECORDED WITH.
+	var out bytes.Buffer
+
+	printWorkspace(&out, workspace.Workspace{ID: "w1", Network: declared}, nil, nil)
+
+	if !strings.Contains(out.String(), "network:     egress registry.npmjs.org; preview ports 3000,3001") {
+		t.Errorf("a workspace is shown as\n%s\nwithout its network", out.String())
 	}
 }
