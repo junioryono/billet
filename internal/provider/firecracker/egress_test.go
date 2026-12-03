@@ -175,7 +175,7 @@ func TestATapIsMadeBeforeItsRulesAndBridgedOnlyAfter(t *testing.T) {
 	k.onScript = func(script string) {
 		if strings.Contains(script, "add chain bridge billet_egress job_"+theInstance) && !sawRules {
 			sawRules = true
-			aliasBeforeRules = h.aliasOf(tap) == "billet:"+theInstance
+			aliasBeforeRules = h.aliasOf(tap) == h.p.tapAliasOf(theInstance)
 		}
 	}
 
@@ -183,10 +183,10 @@ func TestATapIsMadeBeforeItsRulesAndBridgedOnlyAfter(t *testing.T) {
 		switch {
 		case slices.Contains(args, "tuntap"):
 			rulesBeforeTap = sawRules
-
-			if i := slices.Index(args, "dev"); i >= 0 {
-				tap = args[i+1]
-			}
+		// THE NAME IT IS GIVEN once its alias is on it, made under its pending one.
+		case len(args) == 6 && args[4] == "name":
+			rulesBeforeTap = rulesBeforeTap || sawRules
+			tap = args[5]
 		case slices.Contains(args, "master"):
 			rulesBeforeBridge = sawRules
 		case slices.Contains(args, "up") && slices.Contains(args, tap):

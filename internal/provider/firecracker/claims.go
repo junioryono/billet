@@ -16,7 +16,6 @@ import (
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/guesthold"
-	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 // A microVM needs things that are scarce on a host rather than derivable from its
@@ -230,8 +229,10 @@ func (p *Provider) reapClaim(claim string) bool {
 	// launch takes the next name. A device billet cannot judge keeps it too. Such a name
 	// stays out of the pool until a teardown that names it, or a person, removes its device.
 	if filepath.Dir(claim) == p.claimsDir("taps") {
-		if _, present, err := p.tapOwner(filepath.Base(claim)); err != nil || present {
-			return false
+		for _, name := range tapNames(filepath.Base(claim)) {
+			if _, present, err := p.tapOwner(name); err != nil || present {
+				return false
+			}
 		}
 	}
 
@@ -412,29 +413,41 @@ func (p *Provider) removeTapLocked(ctx context.Context, res resources, jailID st
 		return resources{}, nil
 	}
 
-	owner, present, err := p.tapOwner(res.Tap)
-	if err != nil {
-		return held, fmt.Errorf("firecracker: could not tell whose device %s is: %w", res.Tap, err)
+	// THE TAP'S OWN NAME AND ITS PENDING ONE (#1298): a launch stopped between making its tap
+	// and naming it leaves the pending one, which the claim reserves as well.
+	keep := false
+
+	for _, name := range tapNames(res.Tap) {
+		owner, present, err := p.tapOwner(name)
+		if err != nil {
+			return held, fmt.Errorf("firecracker: could not tell whose device %s is: %w", name, err)
+		}
+
+		if !present {
+			continue
+		}
+
+		ours, err := p.ownsTap(name, owner, jailID)
+		if err != nil {
+			return held, err
+		}
+
+		if !ours {
+			p.log.Warn("left a network device billet did not make under a name it had claimed",
+				"device", name, "owner", owner, "runner", jailID)
+
+			keep = true
+
+			continue
+		}
+
+		if err := p.deleteTap(ctx, name); err != nil {
+			return held, err
+		}
 	}
 
-	if !present {
-		return resources{}, nil
-	}
-
-	ours, err := p.ownsTap(res.Tap, owner, jailID)
-	if err != nil {
-		return held, err
-	}
-
-	if !ours {
-		p.log.Warn("left a network device billet did not make under a name it had claimed",
-			"device", res.Tap, "owner", owner, "runner", jailID)
-
-		return resources{Tap: res.Tap}, nil
-	}
-
-	if err := p.deleteTap(ctx, res.Tap); err != nil {
-		return held, err
+	if keep {
+		return held, nil
 	}
 
 	return resources{}, nil
@@ -453,7 +466,7 @@ func (p *Provider) ownsTap(tap string, owner int, jailID string) (bool, error) {
 		return false, fmt.Errorf("firecracker: could not tell whose device %s is: %w", tap, err)
 	case !present:
 		return false, fmt.Errorf("firecracker: %s went while it was judged", tap)
-	case alias == workspacenet.LinkAlias(jailID):
+	case alias == p.tapAliasOf(jailID):
 		return true, nil
 	case alias != "":
 		return false, nil

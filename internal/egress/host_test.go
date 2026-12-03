@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1327,7 +1328,11 @@ func TestARunningListedGuestWithNoFileStaysClosedThroughAHandOver(t *testing.T) 
 	f.denyHeld = true
 	aFoundGuest(f, 0xb1e70009)
 
-	h := aHost(t, f)
+	// ITS DEVICE GONE BY ITS DETACH, as a Destroy leaves it: with no file of this node's, its
+	// rules come off only on that proof (#1296).
+	var gone atomic.Bool
+
+	h := aHost(t, f, WithLinkProbe(func(string) (bool, error) { return !gone.Load(), nil }))
 	h.Prepare(t.Context())
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 	h.HandOver(t.Context())
@@ -1338,6 +1343,7 @@ func TestARunningListedGuestWithNoFileStaysClosedThroughAHandOver(t *testing.T) 
 		}
 	}
 
+	gone.Store(true)
 	h.Detach(t.Context(), guestKey)
 
 	if rec, ok := h.Take(guestKey); !ok || !rec.Listed || !rec.Incomplete {
@@ -2561,7 +2567,11 @@ func TestADetachAskedAgainChangesNothing(t *testing.T) {
 	f.denyHeld = true
 	f.guests = `{"nftables":[{"map":{"elem":[["` + guestTap + `",{"jump":{"target":"job_` + guestKey + `"}}]]}}]}`
 
-	h := aHost(t, f)
+	// ITS DEVICE GONE BY ITS DETACH, as a Destroy leaves it: with no file of this node's, its
+	// rules come off only on that proof (#1296).
+	var gone atomic.Bool
+
+	h := aHost(t, f, WithLinkProbe(func(string) (bool, error) { return !gone.Load(), nil }))
 	h.Prepare(t.Context())
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
@@ -2569,6 +2579,7 @@ func TestADetachAskedAgainChangesNothing(t *testing.T) {
 		t.Fatal("no mark was held for it, so this proves nothing")
 	}
 
+	gone.Store(true)
 	h.Detach(t.Context(), guestKey)
 
 	if _, held := h.unrestored[guestKey]; held {

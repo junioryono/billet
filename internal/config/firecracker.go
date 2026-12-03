@@ -505,7 +505,7 @@ func checkBridge(field, name string, required bool) []error {
 	// already has it. That launch fails, hands the name back, and the next one draws
 	// the same name and fails identically: the host stops being able to start a
 	// microVM, for a reason that names a device rather than this setting.
-	for _, prefix := range []string{TapPrefix, WorkspaceLinkPrefix, WorkspacePendingPrefix} {
+	for _, prefix := range []string{TapPrefix, TapPendingPrefix, WorkspaceLinkPrefix, WorkspacePendingPrefix} {
 		if strings.HasPrefix(name, prefix) {
 			return []error{fmt.Errorf("node.firecracker.%s %q starts with %q, which is how billet "+
 				"names a device it creates for each guest; a launch would eventually try to create "+
@@ -525,6 +525,10 @@ func checkBridge(field, name string, required bool) []error {
 // drift from the thing it is validating against, which is the whole failure this
 // check exists to prevent.
 const TapPrefix = "bt-"
+
+// TapPendingPrefix names a guest's tap from its making until it carries its jail's alias,
+// when it is renamed to TapPrefix's name (#1298), declared here for TapPrefix's reason.
+const TapPendingPrefix = "btp-"
 
 // WorkspaceLinkPrefix is how the firecracker backend names the host's end of a
 // workspace's veth, bw-<the index of its guest device>, declared here for

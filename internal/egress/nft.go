@@ -108,7 +108,7 @@ func execNft(ctx context.Context, bin string, held *os.File, script string, args
 	ctx, cancel := context.WithTimeout(ctx, nftLimit)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // G204: nft, with arguments this package composes
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Stdin = strings.NewReader(script)
 
 	var stdout, stderr bytes.Buffer
@@ -530,6 +530,9 @@ func closedScript(key, iface string, kind Kind) string {
 type dispatch struct {
 	guests, ports, bridgePorts []string
 	replies, jobs, owners      []uint32
+	// othersMarks are the marks an element of a mark map keys for another guest's chain:
+	// still in use, so neither freed nor forgotten with this guest's.
+	othersMarks []uint32
 }
 
 // marks is every mark an element of d is keyed on.
@@ -585,10 +588,13 @@ func detachScript(key string, kind Kind, listed bool, d dispatch) string {
 	fmt.Fprintf(&s, "delete chain %s job_%s\n", table, key)
 	fmt.Fprintf(&s, "delete chain %s reply_%s\n", table, key)
 
+	// A PORTS ELEMENT IS A LIST'S, so its chain goes with it whatever else says the guest was
+	// open: a flush that stopped partway can leave it beside no deny chain.
+	if kind == BridgePort && (listed || len(d.ports) > 0) {
+		fmt.Fprintf(&s, "delete chain %s fwd_%s\n", table, key)
+	}
+
 	if listed {
-		if kind == BridgePort {
-			fmt.Fprintf(&s, "delete chain %s fwd_%s\n", table, key)
-		}
 
 		fmt.Fprintf(&s, "delete chain %s deny_%s\n", table, key)
 

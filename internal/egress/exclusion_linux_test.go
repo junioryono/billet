@@ -125,7 +125,9 @@ func TestAMutatingNftHoldsTheExclusionUntilItEnds(t *testing.T) {
 	done := make(chan error, 1)
 
 	go func() {
-		_, err := h.run(t.Context(), ": > "+started+"\nwhile [ ! -e "+release+" ]; do sleep 0.05; done\n", "-f", "-")
+		// THE CHILD HOLDS IT ITSELF: its own descriptor 3, which it proves before it says it began.
+		_, err := h.run(t.Context(), "test -e /proc/self/fd/3 || exit 7\n: > "+started+
+			"\nwhile [ ! -e "+release+" ]; do sleep 0.05; done\n", "-f", "-")
 		done <- err
 	}()
 
@@ -225,5 +227,38 @@ func TestALookTakesNothingAndRefusesALockTakenWhileItLooks(t *testing.T) {
 				t.Fatalf("a look over a lock taken while it looked = %+v, want could-not-tell", state)
 			}
 		})
+	}
+}
+
+// A LOOK FROM ANOTHER PID NAMESPACE CANNOT TELL A FREE LOCK (#1297): the kernel's table of
+// locks shows it only the holders it can name, so a free reading there is could-not-tell,
+// never free.
+func TestALookFromAnotherPIDNamespaceCannotTellAFreeLock(t *testing.T) {
+	t.Parallel()
+
+	lock := filepath.Join(t.TempDir(), "egress.lock")
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	asked := false
+	inner := look{inInitialPIDNamespace: func() (bool, error) {
+		asked = true
+
+		return false, nil
+	}}
+
+	state, err := lookAt(lock, inner)
+	if err == nil {
+		t.Fatalf("a look at a free lock from another pid namespace = %+v, want could-not-tell", state)
+	}
+
+	if !asked {
+		t.Error("the look did not ask whether its pid namespace shows every holder")
+	}
+
+	// AND FROM THE INITIAL ONE, THE SAME LOCK IS FREE.
+	if state, err := lookAt(lock, aLook); err != nil || state.Held {
+		t.Fatalf("a look at a free lock from the initial pid namespace = %+v, %v, want free", state, err)
 	}
 }

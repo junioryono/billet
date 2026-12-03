@@ -1339,15 +1339,6 @@ func (h *harness) aliasOf(name string) string {
 	return h.aliases[name]
 }
 
-// putAliased places a network device carrying an alias on the fake host.
-func (h *harness) putAliased(name string, owner int, alias string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	h.devices[name] = owner
-	h.aliases[name] = alias
-}
-
 // putDevice places a network device on the fake host, as something other than this
 // launch would.
 func (h *harness) putDevice(name string, owner int) {
@@ -1647,6 +1638,20 @@ func (h *harness) changeDevices(args []string) error {
 	// (a workspace's veth is not modelled here, so its alias is kept without one)
 	case len(args) == 6 && args[0] == "link" && args[1] == "set" && args[4] == "alias":
 		h.aliases[args[3]] = args[5]
+	// link set dev <name> name <new>: a tap's rename; a workspace's veth is not modelled
+	case len(args) == 6 && args[0] == "link" && args[1] == "set" && args[4] == "name":
+		owner, ok := h.devices[args[3]]
+		if !ok {
+			return nil
+		}
+
+		if _, taken := h.devices[args[5]]; taken {
+			return errors.New("RTNETLINK answers: File exists")
+		}
+
+		h.devices[args[5]], h.aliases[args[5]] = owner, h.aliases[args[3]]
+		delete(h.devices, args[3])
+		delete(h.aliases, args[3])
 	// link del dev <name>
 	case len(args) == 4 && args[0] == "link" && args[1] == "del":
 		delete(h.devices, args[3])

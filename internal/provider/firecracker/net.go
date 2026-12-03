@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/provider"
-	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 // maxIfName is the kernel's IFNAMSIZ limit, less the terminator. Every device name
@@ -39,8 +39,16 @@ const maxIfName = 15
 // tap this deployment's to delete, since another deployment's jail uids may overlap this
 // one's range.
 func (p *Provider) createTap(ctx context.Context, tap string, uid int, jailID string) error {
+	// MADE UNDER ITS PENDING NAME, NAMED, AND ONLY THEN GIVEN ITS OWN (#1298): a device under
+	// a guest's name never lacks its jail's alias, so another deployment's teardown, which
+	// judges a device with no alias by its uid, can never take it for its own.
+	pending, err := tapPendingName(tap)
+	if err != nil {
+		return err
+	}
+
 	if _, err := p.run(ctx, ipBinary, []string{
-		"tuntap", "add", "dev", tap, "mode", "tap", "user", strconv.Itoa(uid),
+		"tuntap", "add", "dev", pending, "mode", "tap", "user", strconv.Itoa(uid),
 	}); err != nil {
 		// A NAME THAT IS TAKEN IS SOMEBODY ELSE'S DEVICE, AND ITS OWN ERROR.
 		//
@@ -51,22 +59,62 @@ func (p *Provider) createTap(ctx context.Context, tap string, uid int, jailID st
 		// cut the network out from under whatever is using it.
 		if isTapTaken(err) {
 			return fmt.Errorf("%w: %s is already a device on this host, so it is not billet's "+
-				"to use", errTapTaken, tap)
+				"to use", errTapTaken, pending)
 		}
 
-		return fmt.Errorf("firecracker: create the network device %s: %w", tap, err)
+		return fmt.Errorf("firecracker: create the network device %s: %w", pending, err)
 	}
 
+	// THE DEVICE THIS CALL JUST MADE is deleted at once on any failure: nothing else can hold
+	// its name while it exists, and nothing reaches it yet.
 	if _, err := p.run(ctx, ipBinary, []string{
-		"link", "set", "dev", tap, "alias", workspacenet.LinkAlias(jailID),
+		"link", "set", "dev", pending, "alias", p.tapAliasOf(jailID),
 	}); err != nil {
-		// THE DEVICE THIS CALL JUST MADE, deleted at once: nothing else can hold its name
-		// while it exists, and nothing reaches it yet.
-		return fmt.Errorf("firecracker: name the network device %s as %s's: %w", tap, jailID,
-			joinCleanup(err, p.deleteTap(ctx, tap)))
+		return fmt.Errorf("firecracker: name the network device %s as %s's: %w", pending, jailID,
+			joinCleanup(err, p.deleteTap(ctx, pending)))
+	}
+
+	if _, err := p.run(ctx, ipBinary, []string{"link", "set", "dev", pending, "name", tap}); err != nil {
+		// A RENAME ONTO A NAME A DEVICE HOLDS IS REFUSED BY THE KERNEL (`File exists`,
+		// measured 2026-12-03), and that device is left alone.
+		if isDeviceExists(err) {
+			return fmt.Errorf("%w: %s is already a device on this host, so it is not billet's to use",
+				errTapTaken, joinCleanup(fmt.Errorf("%s", tap), p.deleteTap(ctx, pending)))
+		}
+
+		return fmt.Errorf("firecracker: give the network device %s its name %s: %w", pending, tap,
+			joinCleanup(err, p.deleteTap(ctx, pending)))
 	}
 
 	return nil
+}
+
+// tapAliasOf is the alias a tap this deployment makes for the jail jailID carries: the
+// deployment and the jail, which no other deployment's launch writes.
+func (p *Provider) tapAliasOf(jailID string) string {
+	return "billet:" + p.owner + "/" + jailID
+}
+
+// tapPendingName is the name a guest's tap is made under before it is named and given
+// tap's: the pending prefix and tap's index.
+func tapPendingName(tap string) (string, error) {
+	n, err := tapIndex(tap)
+	if err != nil {
+		return "", fmt.Errorf("firecracker: %s: %w", bounded(tap), err)
+	}
+
+	return config.TapPendingPrefix + strconv.Itoa(n), nil
+}
+
+// tapNames is every name the device a tap's claim reserves can have: its own, and its
+// pending one.
+func tapNames(tap string) []string {
+	pending, err := tapPendingName(tap)
+	if err != nil {
+		return []string{tap}
+	}
+
+	return []string{tap, pending}
 }
 
 // plugTap puts a guest's tap on its bridge and raises it, once its policy is on its name.
@@ -240,8 +288,8 @@ func sysTapOwner(tap string) (int, bool, error) {
 
 // sysTapOwnerIn is sysTapOwner against a device directory of the caller's choosing.
 func sysTapOwnerIn(root, tap string) (int, bool, error) {
-	if _, err := tapIndex(tap); err != nil {
-		return 0, false, fmt.Errorf("%s: %w", bounded(tap), err)
+	if err := checkTapDeviceName(tap); err != nil {
+		return 0, false, err
 	}
 
 	dev := filepath.Join(root, tap)
@@ -278,6 +326,21 @@ func sysTapOwnerIn(root, tap string) (int, bool, error) {
 // ipBinary is iproute2, which every distribution billet targets installs.
 const ipBinary = "ip"
 
+// checkTapDeviceName refuses anything but a tap's own name or its pending one, each by
+// its canonical index, so nothing outside sysfs's devices is ever read.
+func checkTapDeviceName(name string) error {
+	asTap := name
+	if rest, pending := strings.CutPrefix(name, config.TapPendingPrefix); pending {
+		asTap = config.TapPrefix + rest
+	}
+
+	if _, err := tapIndex(asTap); err != nil {
+		return fmt.Errorf("%s: %w", bounded(name), err)
+	}
+
+	return nil
+}
+
 // isDeviceExists reports whether `ip` refused because the name was already taken.
 func isDeviceExists(err error) bool {
 	msg := strings.ToLower(err.Error())
@@ -306,27 +369,15 @@ func sysTapAlias(tap string) (string, bool, error) {
 }
 
 // sysTapAliasIn is sysTapAlias against a device directory of the caller's choosing.
+//
+// EXACTLY AS IT WAS WRITTEN, but for the newline sysfs ends it with: two aliases that differ
+// only in their spacing are two aliases.
 func sysTapAliasIn(root, tap string) (string, bool, error) {
-	if _, err := tapIndex(tap); err != nil {
-		return "", false, fmt.Errorf("%s: %w", bounded(tap), err)
-	}
-
-	raw, err := os.ReadFile(filepath.Join(root, tap, "ifalias"))
-
-	switch {
-	case err == nil:
-		return strings.TrimSpace(string(raw)), true, nil
-	case errors.Is(err, os.ErrNotExist):
-		if _, statErr := os.Lstat(filepath.Join(root, tap)); statErr == nil {
-			return "", true, nil
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return "", false, statErr
-		}
-
-		return "", false, nil
-	default:
+	if err := checkTapDeviceName(tap); err != nil {
 		return "", false, err
 	}
+
+	return readIfAlias(root, tap)
 }
 
 // isNoSuchDevice reports whether an `ip` failure was "there was nothing there".

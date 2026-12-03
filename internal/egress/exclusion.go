@@ -54,35 +54,51 @@ type exclusion struct {
 
 // Holder is who a network namespace's egress exclusion names: the pid and the egress
 // state directory its holder wrote, as it wrote them, and that directory's device and
-// inode as its holder saw them (#1297), when the record carries them.
+// inode as its holder saw them (#1297), when its identity record says them.
 type Holder struct {
 	PID      int
 	StateDir string
 	id       dirID
 }
 
-// Seen says whether the directory this process sees at the record's path is the one its
-// holder named, as far as the record says: a record that carries no identity is read by
-// its path; could-not-tell is an error.
-func (h Holder) Seen() error {
-	if !h.id.known {
-		return nil
+// openStateDir opens the directory at the record's path, proved, on the descriptor it
+// answers, the one its holder named where the record says its identity (#1297): what is read
+// of it is read through that descriptor, so a directory renamed or mounted over in between is
+// never read in its place. Nil, with no error, when nothing is there: a holder that is gone
+// left nothing at its path. Could-not-tell is an error.
+func (h Holder) openStateDir() (*os.File, error) {
+	f, err := os.Open(h.StateDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil //nolint:nilnil // nothing there is not an error
 	}
 
-	id, err := dirIdentity(h.StateDir)
+	if err != nil {
+		return nil, err
+	}
+
+	if !h.id.known {
+		return f, nil
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+
+	st, ok := info.Sys().(*syscall.Stat_t)
 
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		// NOT THERE IS NOT ANOTHER DIRECTORY: a holder that is gone left nothing at its path.
-		return nil
-	case err != nil:
-		return err
-	case id.dev != h.id.dev || id.ino != h.id.ino:
-		return fmt.Errorf("%s is not the directory its holder named there (device %d, inode %d)", h.StateDir,
-			h.id.dev, h.id.ino)
+	case !ok:
+		return nil, errors.Join(fmt.Errorf("%s's stat carries no device and inode", h.StateDir), f.Close())
+	case devOf(st) != h.id.dev || st.Ino != h.id.ino:
+		return nil, errors.Join(fmt.Errorf("%s is not the directory its holder named there (device %d, inode %d), "+
+			"so its records cannot be read; if this node's own egress state directory was made again at that path "+
+			"and no other node's guest runs, remove the holder's identity record (%s beside the exclusion's lock) "+
+			"while no node holds it", h.StateDir, h.id.dev, h.id.ino, filepath.Base(HolderIDPath("egress.lock"))),
+			f.Close())
 	}
 
-	return nil
+	return f, nil
 }
 
 // Names says whether this record names the egress state directory dir, as a node that
@@ -94,13 +110,17 @@ func (h Holder) Names(dir string) bool {
 		return false
 	}
 
+	byPath := h.StateDir == dir || sameDir(h.StateDir, dir)
+
+	// THE IDENTITY AND THE PATH TOGETHER where an identity is recorded: an inode number freed
+	// and given to another directory elsewhere on the filesystem is no proof it is this one.
 	if h.id.known {
 		id, err := dirIdentity(dir)
 
-		return err == nil && id.dev == h.id.dev && id.ino == h.id.ino
+		return byPath && err == nil && id.dev == h.id.dev && id.ino == h.id.ino
 	}
 
-	return h.StateDir == dir || sameDir(h.StateDir, dir)
+	return byPath
 }
 
 func (h Holder) String() string {
@@ -170,7 +190,7 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous Holder) erro
 		return fmt.Errorf("egress: read the identity of %s: %w", stateDir, err)
 	}
 
-	record := holderRecord(os.Getpid(), stateDir, id)
+	record := holderRecord(os.Getpid(), stateDir)
 
 	path, err := e.lockPath()
 	if err != nil {
@@ -232,6 +252,25 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous Holder) erro
 		if err := mayTakeOver(prev); err != nil {
 			return errors.Join(err, f.Close())
 		}
+	}
+
+	// ITS IDENTITY FIRST, in a record of its own that names the same pid and directory, so a
+	// release that reads only the holder's record (one without #1297) still reads this one,
+	// and a reader trusts the identity only beside the record it matches. One that is not
+	// known removes what an earlier holder wrote there.
+	idName := filepath.Base(HolderIDPath(path))
+
+	if id.known {
+		if _, err := (durablefile.Installer{}).Install(dirName(dir), idName, 0o600, func(w io.Writer) error {
+			_, err := io.WriteString(w, holderIDRecord(os.Getpid(), stateDir, id))
+
+			return err
+		}); err != nil {
+			return errors.Join(fmt.Errorf("egress: write the identity of %s's holder: %w", path, err), f.Close())
+		}
+	} else if err := os.Remove(filepath.Join(dirName(dir), idName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(fmt.Errorf("egress: remove an earlier holder's identity beside %s: %w", path, err),
+			f.Close())
 	}
 
 	// THE HOLDER'S OWN RECORD, written only once the lock is held, so what a refused process
@@ -312,7 +351,7 @@ func CheckHolderRecord(stateDir string) error {
 	}
 
 	// THE WIDEST A RECORD OF IT CAN BE: the largest pid and device and inode numbers.
-	if len(holderRecord(math.MaxInt32, abs, dirID{dev: math.MaxUint64, ino: math.MaxUint64, known: true})) >
+	if len(holderIDRecord(math.MaxInt32, abs, dirID{dev: math.MaxUint64, ino: math.MaxUint64, known: true})) >
 		maxHolderRecord {
 		return fmt.Errorf("egress: the state directory %s is too long to name in the exclusion's record", abs)
 	}
@@ -339,18 +378,23 @@ func dirIdentity(path string) (dirID, error) {
 		return dirID{}, errors.New("its stat carries no device and inode")
 	}
 
-	return dirID{dev: uint64(st.Dev), ino: st.Ino, known: true}, nil //nolint:unconvert // Dev's width differs by platform
+	return dirID{dev: devOf(st), ino: st.Ino, known: true}, nil
 }
 
-// holderRecord is the one line a holder writes: its pid, its state directory quoted, and
-// that directory's identity when it is known.
-func holderRecord(pid int, stateDir string, id dirID) string {
-	if !id.known {
-		return fmt.Sprintf("pid=%d state_dir=%s\n", pid, strconv.Quote(stateDir))
-	}
+// holderRecord is the one line a holder writes: its pid and its state directory quoted.
+func holderRecord(pid int, stateDir string) string {
+	return fmt.Sprintf("pid=%d state_dir=%s\n", pid, strconv.Quote(stateDir))
+}
 
+// holderIDRecord is the holder's identity record: its record's line, and its state
+// directory's device and inode.
+func holderIDRecord(pid int, stateDir string, id dirID) string {
 	return fmt.Sprintf("pid=%d state_dir=%s dev=%d ino=%d\n", pid, strconv.Quote(stateDir), id.dev, id.ino)
 }
+
+// HolderIDPath is the record of the identity of the state directory the holder at lock
+// names (#1297), beside its record.
+func HolderIDPath(lock string) string { return HolderPath(lock) + ".id" }
 
 // openLockDir opens the exclusion's directory, made if missing, refusing a link at its
 // name and one anybody but this user or root owns or can write to.
@@ -369,20 +413,32 @@ func openLockDir(dir string) (*os.File, error) {
 		return nil, errors.Join(fmt.Errorf("egress: stat %s: %w", dir, err), f.Close())
 	}
 
+	if err := lockDirSafe(dir, info); err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+
+	return f, nil
+}
+
+// lockDirSafe refuses a lock directory anybody but this user or root owns or can write to:
+// its names could be replaced between a check and a use.
+func lockDirSafe(dir string, info os.FileInfo) error {
 	st, ok := info.Sys().(*syscall.Stat_t)
 
 	switch {
 	case !ok:
-		return nil, errors.Join(fmt.Errorf("egress: %s's stat carries no owner", dir), f.Close())
+		return fmt.Errorf("egress: %s's stat carries no owner", dir)
+	case !info.IsDir():
+		return fmt.Errorf("egress: %s is not a directory", dir)
 	case st.Uid != 0 && int(st.Uid) != os.Geteuid():
-		return nil, errors.Join(fmt.Errorf("egress: %s is owned by uid %d, neither root nor this user, so its "+
-			"names could be replaced under the lock", dir, st.Uid), f.Close())
+		return fmt.Errorf("egress: %s is owned by uid %d, neither root nor this user, so its names could be "+
+			"replaced under the lock", dir, st.Uid)
 	case info.Mode().Perm()&0o022 != 0:
-		return nil, errors.Join(fmt.Errorf("egress: %s is writable by others (%s), so its names could be "+
-			"replaced under the lock", dir, info.Mode().Perm()), f.Close())
+		return fmt.Errorf("egress: %s is writable by others (%s), so its names could be replaced under the lock",
+			dir, info.Mode().Perm())
 	}
 
-	return f, nil
+	return nil
 }
 
 // openLockAt opens the lock file in dir for writing without following a link at its name,
@@ -432,21 +488,82 @@ func sameFileAt(f *os.File, dir *os.File, name string) error {
 	return nil
 }
 
-// readHolderAt reads the holder's record name in dir; a record that is not there is
-// fs.ErrNotExist, as no holder has written one.
+// readHolderAt reads the holder's record name in dir, with its identity where its record
+// beside it matches; a record that is not there is fs.ErrNotExist, as no holder has written
+// one.
 func readHolderAt(dir *os.File, name string) (Holder, error) {
-	f, _, err := regularfile.OpenAt(dir, name)
+	read := func(name string) ([]byte, error) {
+		f, _, err := regularfile.OpenAt(dir, name)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+
+		return regularfile.ReadAllLimited(f, f.Name(), maxHolderRecord)
+	}
+
+	raw, err := read(name)
 	if err != nil {
 		return Holder{}, err
 	}
-	defer f.Close()
 
-	raw, err := regularfile.ReadAllLimited(f, f.Name(), maxHolderRecord)
+	holder, err := parseHolder(raw)
 	if err != nil {
 		return Holder{}, err
 	}
 
-	return parseHolder(raw)
+	idRaw, err := read(name + ".id")
+
+	return withIdentity(holder, idRaw, err)
+}
+
+// withIdentity is holder with the identity its identity record raw says, read with readErr:
+// none where there is no such record or it names another holder, which a holder that knew
+// no identity, or an earlier one, leaves; one that cannot be read is could-not-tell.
+func withIdentity(holder Holder, raw []byte, readErr error) (Holder, error) {
+	switch {
+	case errors.Is(readErr, fs.ErrNotExist):
+		return holder, nil
+	case readErr != nil:
+		return Holder{}, fmt.Errorf("the holder's identity could not be read: %w", readErr)
+	}
+
+	var (
+		pid      int
+		quoted   string
+		dev, ino uint64
+	)
+
+	line, ok := bytes.CutSuffix(raw, []byte("\n"))
+	if !ok || bytes.ContainsRune(line, '\n') {
+		return Holder{}, errors.New("the holder's identity is not one line")
+	}
+
+	pidField, rest, _ := strings.Cut(string(line), " state_dir=")
+
+	if n, err := fmt.Sscanf(pidField, "pid=%d", &pid); err != nil || n != 1 {
+		return Holder{}, errors.New("the holder's identity names no pid")
+	}
+
+	var err error
+	if quoted, err = strconv.QuotedPrefix(rest); err != nil {
+		return Holder{}, errors.New("the holder's identity names no quoted state directory")
+	}
+
+	dir, _ := strconv.Unquote(quoted)
+
+	if n, err := fmt.Sscanf(rest[len(quoted):], " dev=%d ino=%d", &dev, &ino); err != nil || n != 2 ||
+		holderIDRecord(pid, dir, dirID{dev: dev, ino: ino, known: true}) != string(raw) {
+		return Holder{}, errors.New("the holder's identity is not one a holder writes")
+	}
+
+	if pid != holder.PID || dir != holder.StateDir {
+		return holder, nil
+	}
+
+	holder.id = dirID{dev: dev, ino: ino, known: true}
+
+	return holder, nil
 }
 
 // sameDir says whether two paths name one directory, as a state directory moved to a link
@@ -472,15 +589,23 @@ func sameDir(a, b string) bool {
 // beside the lock, replaced whole by each holder, so the lock itself is never rewritten.
 func HolderPath(lock string) string { return lock + ".holder" }
 
-// readHolderFile reads the holder's record at path; a record that is not there is
-// fs.ErrNotExist, as no holder has written one.
+// readHolderFile reads the holder's record at path, with its identity where its record
+// beside it matches; a record that is not there is fs.ErrNotExist, as no holder has written
+// one.
 func readHolderFile(path string) (Holder, error) {
 	raw, err := regularfile.ReadFile(path, maxHolderRecord, regularfile.Options{NoFollow: true})
 	if err != nil {
 		return Holder{}, err
 	}
 
-	return parseHolder(raw)
+	holder, err := parseHolder(raw)
+	if err != nil {
+		return Holder{}, err
+	}
+
+	idRaw, err := regularfile.ReadFile(path+".id", maxHolderRecord, regularfile.Options{NoFollow: true})
+
+	return withIdentity(holder, idRaw, err)
 }
 
 // parseHolder reads `pid=<pid> state_dir=<quoted path>`.
@@ -514,12 +639,7 @@ func parseHolder(raw []byte) (Holder, error) {
 		return Holder{}, errors.New("the record does not name a state directory")
 	}
 
-	quoted, err := strconv.QuotedPrefix(rawDir)
-	if err != nil {
-		return Holder{}, errors.New("the record's state directory is not quoted")
-	}
-
-	dir, err := strconv.Unquote(quoted)
+	dir, err := strconv.Unquote(rawDir)
 	if err != nil {
 		return Holder{}, errors.New("the record's state directory is not quoted")
 	}
@@ -528,24 +648,7 @@ func parseHolder(raw []byte) (Holder, error) {
 		return Holder{}, errors.New("the record names no absolute state directory")
 	}
 
-	holder := Holder{PID: pid, StateDir: dir}
-
-	// THE DIRECTORY'S IDENTITY, which a record from before it does not carry (#1297): both
-	// numbers or neither, and nothing after them.
-	rest := rawDir[len(quoted):]
-	if rest == "" {
-		return holder, nil
-	}
-
-	var dev, ino uint64
-	if n, err := fmt.Sscanf(rest, " dev=%d ino=%d", &dev, &ino); err != nil || n != 2 ||
-		rest != fmt.Sprintf(" dev=%d ino=%d", dev, ino) {
-		return Holder{}, errors.New("the record's state directory is followed by something other than its identity")
-	}
-
-	holder.id = dirID{dev: dev, ino: ino, known: true}
-
-	return holder, nil
+	return Holder{PID: pid, StateDir: dir}, nil
 }
 
 // ExclusionState is what a look at a namespace's exclusion found, changing nothing.
@@ -598,6 +701,18 @@ func lookAt(path string, l look) (ExclusionState, error) {
 	pause := func() {
 		if l.between != nil {
 			l.between()
+		}
+	}
+
+	// ONLY IN A DIRECTORY A TAKER WOULD TAKE IT IN, so the look and the node agree: one
+	// anybody else can write to answers nothing (#1297). Nothing there is nobody's.
+	switch info, err := os.Lstat(filepath.Dir(path)); {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
+		return ExclusionState{}, fmt.Errorf("egress: look at %s: %w", filepath.Dir(path), err)
+	default:
+		if err := lockDirSafe(filepath.Dir(path), info); err != nil {
+			return ExclusionState{}, err
 		}
 	}
 

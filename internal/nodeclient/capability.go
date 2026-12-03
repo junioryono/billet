@@ -37,6 +37,20 @@ func (w *workspaceCapability) get() *nodeapi.WorkspaceCapability {
 	return cloneCapability(w.published)
 }
 
+// awaiting says whether something a node's host readiness gates, running workspaces or
+// browser sessions, is not yet published: once both are, asking again gains nothing, and
+// each asking can change the host's rules.
+func (w *workspaceCapability) awaiting() bool {
+	if w == nil {
+		return false
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.published == nil || !w.published.Runs || !w.published.Browsers
+}
+
 // gain takes into what is published whatever now adds to it, answering whether it added
 // anything. A capability of another store is not this node's to merge, and adds nothing.
 func (w *workspaceCapability) gain(now *nodeapi.WorkspaceCapability) bool {

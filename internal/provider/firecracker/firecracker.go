@@ -32,6 +32,7 @@
 package firecracker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -158,12 +159,15 @@ type Provider struct {
 	execPath string
 	execName string
 
-	run      runner
-	lookPath func(string) (string, error)
-	mknod    mknodFunc
-	chown    chownFunc
-	chownOne chownFunc
-	apiFor   func(socket string) *vmmAPI
+	run runner
+	// runHolding is run with a descriptor the child inherits and is closed once it has
+	// started: the egress exclusion, for an nft that changes the host's tables.
+	runHolding func(ctx context.Context, bin string, args []string, held *os.File) ([]byte, error)
+	lookPath   func(string) (string, error)
+	mknod      mknodFunc
+	chown      chownFunc
+	chownOne   chownFunc
+	apiFor     func(socket string) *vmmAPI
 	// apiAs is apiFor for a VMM that must answer as a given uid (newVMMAPIAs). A
 	// seam because the fake VMMs in tests answer as the test's own account.
 	apiAs func(socket string, uid int) *vmmAPI
@@ -357,6 +361,13 @@ func withRunner(r runner) Option {
 	return func(p *Provider) {
 		if r != nil {
 			p.run = r
+			p.runHolding = func(ctx context.Context, bin string, args []string, held *os.File) ([]byte, error) {
+				if held != nil {
+					_ = held.Close()
+				}
+
+				return r(ctx, bin, args)
+			}
 		}
 	}
 }
@@ -502,6 +513,7 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 		cfg:          cfg,
 		disk:         disk,
 		run:          execRunner,
+		runHolding:   execRunnerHolding,
 		lookPath:     exec.LookPath,
 		mknod:        mknodBlock,
 		chown:        chownTree,
@@ -2205,10 +2217,13 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 
 	if !found {
 		// NO JAIL, BUT NOT NECESSARILY NOTHING. Claims outlive the jail they
-		// named, and a root clone is addressed independently by lease id.
-		p.detachEgress(ctx, id)
-
+		// named, and a root clone is addressed independently by lease id. Its rules come
+		// off once what it held is gone, its tap and veth among them, as a Destroy with a
+		// jail takes them.
 		err := p.cleanupLifecycleOnly(ctx, id)
+		if err == nil {
+			p.detachEgress(ctx, id)
+		}
 
 		// NO JAIL IS NO VMM TO KEEP A NAMESPACE FOR: one this process still holds is let
 		// go, after the veth releaseOrphaned deleted while it was held.
@@ -2262,11 +2277,6 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 		stopped()
 	}
 
-	// AFTER THE PROOF, since rules taken off a guest that may still run would leave it
-	// open, AND UNDER THE LEASE'S LOCK, since a launch of this name after it is released
-	// has rules of its own that this must not take.
-	p.detachEgress(ctx, id)
-
 	res, err := resourcesOf(j)
 	if err != nil {
 		p.workspaces.drop(id)
@@ -2304,6 +2314,15 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 	}
 
 	keep = keepEither(keep, linkKeep)
+
+	// ITS RULES COME OFF ONCE ITS INTERFACES ARE PROVED GONE, OR NOT ITS OWN: AFTER THE VMM'S
+	// PROOF, since rules taken off a guest that may still run would leave it open; AFTER ITS TAP
+	// AND ITS VETH, since a device that would not go stays on its bridge, and keeps its rules
+	// for the Destroy that removes it; AND UNDER THE LEASE'S LOCK, since a launch of this name
+	// after it is released has rules of its own that this must not take.
+	if len(failures) == 0 {
+		p.detachEgress(ctx, id)
+	}
 
 	if err := p.removeCgroupFn(j); err != nil {
 		failures = append(failures, err)
@@ -3000,6 +3019,37 @@ func execRunner(ctx context.Context, bin string, args []string) ([]byte, error) 
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && len(exitErr.Stderr) > 0 {
 		return nil, fmt.Errorf("%s: %w: %s", filepath.Base(bin), err,
 			bounded(lastLine(string(exitErr.Stderr))))
+	}
+
+	return nil, fmt.Errorf("%s: %w", filepath.Base(bin), err)
+}
+
+// execRunnerHolding is execRunner with held, a descriptor the child inherits, closed here
+// once the child has started (or could not be): the egress exclusion an nft that changes
+// the host's tables holds for as long as it runs (#1297).
+func execRunnerHolding(ctx context.Context, bin string, args []string, held *os.File) ([]byte, error) {
+	// #nosec G204 -- as execRunner's.
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.WaitDelay = waitDelay
+	cmd.ExtraFiles = []*os.File{held}
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+	err := cmd.Start()
+
+	_ = held.Close()
+
+	if err == nil {
+		err = cmd.Wait()
+	}
+
+	if err == nil {
+		return stdout.Bytes(), nil
+	}
+
+	if stderr.Len() > 0 {
+		return nil, fmt.Errorf("%s: %w: %s", filepath.Base(bin), err, bounded(lastLine(stderr.String())))
 	}
 
 	return nil, fmt.Errorf("%s: %w", filepath.Base(bin), err)

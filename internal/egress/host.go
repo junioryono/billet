@@ -87,6 +87,13 @@ type attached struct {
 	// removalOnly says what is owed here is taking these rules off, since their guest is proved
 	// gone: an inventory taken before that must not read as a guest to serve.
 	removalOnly bool
+	// also are the other interfaces a scan found dispatching to this guest by name (#1296):
+	// rules found on more than one come off only on proof for every one of them.
+	also []string
+	// unproved says a live guest was booked from rules an earlier process left on the word of
+	// an inventory alone, with no file of this node's for it: a detach takes its rules off only
+	// on the proof found rules need, since a key is no proof they are this node's (#1296).
+	unproved bool
 	// unknown says nothing could tell whether these rules were a list, so the job's report says
 	// it had one and is incomplete, rather than nothing having been asked of it.
 	unknown bool
@@ -251,6 +258,12 @@ func NewHost(stateDir string, log *slog.Logger, opts ...Option) *Host {
 			var err error
 			if held, err = h.owner.dupHeld(); err != nil {
 				return nil, err
+			}
+
+			// NOTHING CHANGES THE TABLES WITHOUT THE EXCLUSION, whatever path asked.
+			if held == nil {
+				return nil, fmt.Errorf("%w: nft would change the tables, and this host does not hold its network "+
+					"namespace's exclusion", ErrNotReady)
 			}
 		}
 
@@ -438,11 +451,7 @@ func (h *Host) clearForeignGone(ctx context.Context) {
 	h.mu.Unlock()
 
 	for _, a := range found {
-		if a.removalOnly {
-			continue
-		}
-
-		if present, err := h.linkPresent(a.Interface); err != nil || present {
+		if a.removalOnly || h.anyPresent(a) {
 			continue
 		}
 
@@ -463,8 +472,7 @@ func (h *Host) clearForeignGone(ctx context.Context) {
 			// again rather than delete on this one's proof.
 			h.mu.Lock()
 			if _, booked := h.foundOnStart[taken.Key]; !booked {
-				h.foundOnStart[taken.Key] = taken
-				h.byIface[taken.Interface] = taken.Key
+				h.bookFoundLocked(taken)
 			}
 			h.mu.Unlock()
 
@@ -510,11 +518,7 @@ func (h *Host) mayTakeOver(ctx context.Context, previous Holder) error {
 		return nil
 	}
 
-	if err := previous.Seen(); err != nil {
-		return fmt.Errorf("could not tell which guests the last owner, %s, holds a record of: %w", previous, err)
-	}
-
-	held, err := recordsIn(previous.StateDir)
+	held, err := recordsOf(previous)
 	if err != nil {
 		return fmt.Errorf("could not tell which guests the last owner, %s, holds a record of: %w", previous, err)
 	}
@@ -538,11 +542,11 @@ func (h *Host) mayTakeOver(ctx context.Context, previous Holder) error {
 }
 
 // LastOwnersGuests reads, changing nothing, the guests the last owner's state directory,
-// previous, holds a record of, and whether a device holds each one's interface: what keeps
-// a node from taking tables that owner can still put back (mayTakeOver). An error is
-// could-not-tell.
-func LastOwnersGuests(previous string) ([]ForeignRule, error) {
-	held, err := recordsIn(previous)
+// as previous names it, holds a record of, and whether a device holds each one's interface:
+// what keeps a node from taking tables that owner can still put back (mayTakeOver). An error
+// is could-not-tell.
+func LastOwnersGuests(previous Holder) ([]ForeignRule, error) {
+	held, err := recordsOf(previous)
 	if err != nil {
 		return nil, err
 	}
@@ -558,14 +562,17 @@ func LastOwnersGuests(previous string) ([]ForeignRule, error) {
 	return guests, nil
 }
 
-// recordsIn reads every guest's record in stateDir: none when the directory is not there,
-// which a node's sandbox can also make of one it cannot see (ADR-049).
-func recordsIn(stateDir string) ([]attachmentFile, error) {
-	entries, err := os.ReadDir(stateDir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+// recordsOf reads every guest's record in the state directory holder names, through the
+// one descriptor its identity is proved on (openStateDir): none when the directory is not
+// there, which a node's sandbox can also make of one it cannot see (ADR-049).
+func recordsOf(holder Holder) ([]attachmentFile, error) {
+	dir, err := holder.openStateDir()
+	if err != nil || dir == nil {
+		return nil, err
 	}
+	defer dir.Close()
 
+	entries, err := dir.ReadDir(-1)
 	if err != nil {
 		return nil, err
 	}
@@ -578,7 +585,19 @@ func recordsIn(stateDir string) ([]attachmentFile, error) {
 			continue
 		}
 
-		r, err := readRecord(stateDir, key)
+		f, _, err := regularfile.OpenAt(dir, e.Name())
+		if err != nil {
+			return nil, err
+		}
+
+		data, err := regularfile.ReadAllLimited(f, f.Name(), maxRecordBytes)
+		_ = f.Close()
+
+		if err != nil {
+			return nil, err
+		}
+
+		r, err := parseRecord(data, key)
 		if err != nil {
 			return nil, err
 		}
@@ -587,6 +606,24 @@ func recordsIn(stateDir string) ([]attachmentFile, error) {
 	}
 
 	return records, nil
+}
+
+// HeldExclusion is a descriptor of this host's held exclusion, for a child that changes
+// what is namespace-wide on its behalf to inherit (#1297): the lock is the open file's, so
+// the kernel keeps it until that child too has exited, and a write a killed owner had
+// started cannot land after a successor has taken the namespace. The caller closes it once
+// the child has started. One that is not held is an error, and the caller writes nothing.
+func (h *Host) HeldExclusion() (*os.File, error) {
+	held, err := h.owner.dupHeld()
+	if err != nil {
+		return nil, err
+	}
+
+	if held == nil {
+		return nil, fmt.Errorf("%w: it does not hold this network namespace's exclusion", ErrNotReady)
+	}
+
+	return held, nil
 }
 
 // Owns says whether this host holds its network namespace's exclusion now: whether what
@@ -661,6 +698,8 @@ func (h *Host) nft(ctx context.Context, script string, args ...string) ([]byte, 
 func (h *Host) findExisting(ctx context.Context) error {
 	marks := map[string]uint32{}
 
+	var allMarks []uint32
+
 	for _, source := range []struct{ family, table, name, prefix string }{
 		{"ip", "billet_egress_nat", "jobs", "dns_"},
 		{"ip", "billet_egress_nat", "owners", "own_"},
@@ -682,6 +721,10 @@ func (h *Host) findExisting(ctx context.Context) error {
 			if _, seen := marks[key]; !seen && validMark(mark) {
 				marks[key] = mark
 			}
+
+			if validMark(mark) {
+				allMarks = append(allMarks, mark)
+			}
 		}
 	}
 
@@ -693,10 +736,18 @@ func (h *Host) findExisting(ctx context.Context) error {
 	}
 
 	for _, n := range dispatched {
-		if _, seen := found[n.key]; !seen {
+		a, seen := found[n.key]
+		if !seen {
 			found[n.key] = &attached{
 				Attachment: Attachment{Key: n.key, Interface: n.iface, Kind: n.kind}, mark: marks[n.key],
 			}
+
+			continue
+		}
+
+		// EVERY NAME IT DISPATCHES, so proof is asked of each before any comes off.
+		if n.iface != a.Interface && !slices.Contains(a.also, n.iface) {
+			a.also = append(a.also, n.iface)
 		}
 	}
 
@@ -705,9 +756,13 @@ func (h *Host) findExisting(ctx context.Context) error {
 
 	h.scanned = true
 
-	for key, mark := range marks {
+	// EVERY MARK ANY MAP HOLDS IS HELD, not only one per guest: one a guest's rules hold under
+	// a second number is still in use, and handed to another guest it would mix their DNS.
+	for _, mark := range allMarks {
 		h.slots[mark] = struct{}{}
+	}
 
+	for key, mark := range marks {
 		_, isFound := found[key]
 		if _, live := h.live[key]; !isFound && !live {
 			h.orphanMarks[key] = mark
@@ -720,11 +775,26 @@ func (h *Host) findExisting(ctx context.Context) error {
 			continue
 		}
 
-		h.foundOnStart[key] = a
-		h.byIface[a.Interface] = key
+		h.bookFoundLocked(a)
 	}
 
 	return nil
+}
+
+// interfaces is every interface a guest's rules dispatch by name, as far as this process
+// knows.
+func (a *attached) interfaces() []string {
+	return append([]string{a.Interface}, a.also...)
+}
+
+// bookFoundLocked books a as rules an earlier process left, under every interface it holds;
+// the caller holds mu.
+func (h *Host) bookFoundLocked(a *attached) {
+	h.foundOnStart[a.Key] = a
+
+	for _, iface := range a.interfaces() {
+		h.byIface[iface] = a.Key
+	}
 }
 
 // listMap is a verdict map's elements, none if it is not there.
@@ -964,8 +1034,12 @@ func (h *Host) ensureTables(ctx context.Context) error {
 // verify checks that this process's listed guests still have their rules in force, and
 // puts them back if not. The caller holds the lifecycle lock.
 func (h *Host) verify(ctx context.Context) {
+	// A LISTED GUEST, AND AN OPEN ROUTED ONE THIS PROCESS SERVES (#1307): its DNS reaches no
+	// resolver but the one these rules redirect it to, so a flush leaves it resolving nothing.
 	h.mu.Lock()
-	guests := slices.DeleteFunc(slices.Collect(maps.Values(h.live)), func(a *attached) bool { return !a.listed })
+	guests := slices.DeleteFunc(slices.Collect(maps.Values(h.live)), func(a *attached) bool {
+		return !a.listed && (a.Kind != Routed || a.fwd == nil)
+	})
 	h.mu.Unlock()
 
 	if len(guests) == 0 {
@@ -1190,9 +1264,9 @@ func (h *Host) readRules(ctx context.Context) (heldRules, error) {
 // for again, which closes rather than opens. THE JOB'S REPORT SAYS SO FIRST: this has found
 // it ran open, whether or not the repair works.
 func (h *Host) reinstall(ctx context.Context, a *attached) {
-	h.log.Error("a running guest with a network allowlist has lost its rules, so it has been running "+
-		"open; they are being put back. Something other than billet removed them: `nft flush ruleset`, "+
-		"or a firewall service that does", "guest", a.Key)
+	h.log.Error("a running guest has lost its network rules, so a listed one has been running open and an open "+
+		"routed one resolving nothing; they are being put back. Something other than billet removed them: `nft "+
+		"flush ruleset`, or a firewall service that does", "guest", a.Key, "listed", a.listed)
 
 	a.rec.incomplete()
 
@@ -1228,9 +1302,11 @@ func (h *Host) Ready() error {
 	return h.notReady
 }
 
-// Attach puts p on a guest's interface before it exists. A nil p is a guest with
-// no policy, whose interface name may still carry a dead guest's rules, and those
-// are cleared: a name is reused, and the next guest must not inherit them.
+// Attach puts p on a guest's interface, before anything can reach it: a Firecracker tap
+// down and on no bridge, a workspace's veth before its VMM, each made by the caller
+// (Attachment.Made). A nil p is a guest with no policy, whose interface name may still
+// carry a dead guest's rules, and those are cleared: a name is reused, and the next guest
+// must not inherit them.
 //
 // A LISTED GUEST THAT CANNOT BE ATTACHED IS AN ERROR, which refuses its launch, AND SO
 // IS A ROUTED ONE, whose DNS is its resolver and whose file is its claim on its veth. AN
@@ -1272,7 +1348,9 @@ func (h *Host) Attach(ctx context.Context, a Attachment, p *Policy) error {
 	// it was given (#1297): a guest attached on a name they carry rules for would run under
 	// another node's rules, a dead guest's list among them, which only their owner takes off.
 	if err := h.NameFree(ctx, a.Interface, a.Kind); err != nil {
-		h.countRefused()
+		if errors.Is(err, ErrNameHeld) {
+			h.countRefused()
+		}
 
 		return err
 	}
@@ -1337,13 +1415,23 @@ func (h *Host) warnUnwatched(reason error) {
 // than leave that guest open. EVERY ONE IS JUDGED, whichever key it carries: the attaching
 // guest's own key on rules this node holds no file of is no proof they are its.
 func (h *Host) clearName(ctx context.Context, a Attachment) error {
+	holds := func(f *attached) bool { return slices.Contains(f.interfaces(), a.Interface) || f.Key == a.Key }
+
+	// EVERYTHING JUDGED BEFORE ANYTHING IS TAKEN: rules found, and a live guest booked on an
+	// inventory's word alone, which a key does not prove this node's (#1296).
 	h.mu.Lock()
 
 	var judged []*attached
 
 	for _, f := range h.foundOnStart {
-		if !f.removalOnly && (f.Interface == a.Interface || f.Key == a.Key) {
+		if !f.removalOnly && holds(f) {
 			judged = append(judged, f)
+		}
+	}
+
+	for _, l := range h.live {
+		if l.unproved && holds(l) {
+			judged = append(judged, l)
 		}
 	}
 
@@ -1364,13 +1452,13 @@ func (h *Host) clearName(ctx context.Context, a Attachment) error {
 	// ONLY WHAT WAS JUDGED, and this node's own: a guest booked on the name since is judged at
 	// the next attach.
 	for key, f := range h.foundOnStart {
-		if (f.Interface == a.Interface || key == a.Key) && (f.removalOnly || slices.Contains(judged, f)) {
+		if holds(f) && (f.removalOnly || slices.Contains(judged, f)) {
 			stale = append(stale, h.takeLocked(key))
 		}
 	}
 
 	for key, l := range h.live {
-		if l.Interface == a.Interface || key == a.Key {
+		if holds(l) && (!l.unproved || slices.Contains(judged, l)) {
 			stale = append(stale, h.takeLocked(key))
 		}
 	}
@@ -1392,8 +1480,7 @@ func (h *Host) clearName(ctx context.Context, a Attachment) error {
 			// proves their device gone again rather than delete on this one's proof.
 			if slices.Contains(judged, s) {
 				h.mu.Lock()
-				h.foundOnStart[s.Key] = s
-				h.byIface[s.Interface] = s.Key
+				h.bookFoundLocked(s)
 				h.mu.Unlock()
 
 				continue
@@ -1411,33 +1498,94 @@ func (h *Host) clearName(ctx context.Context, a Attachment) error {
 var ErrForeignRules = errors.New("egress: an interface carries rules this node holds no record of")
 
 // mayClearFound answers nil when rules an earlier process left, f, may be taken off for an
-// attach of a (the zero Attachment for none): this node's file names their guest, the caller
-// made the device now holding their interface itself, or no device holds it. A file or a
-// device that cannot be read is could-not-tell, and refuses.
+// attach of a (the zero Attachment for none): this node's file names their guest, or, for
+// every interface they dispatch, the caller made the device now holding it itself or no
+// device holds it. A file or a device that cannot be read is could-not-tell, and refuses.
 func (h *Host) mayClearFound(f *attached, a Attachment) error {
-	_, err := h.readFile(f.Key)
+	switch own, err := h.recordOf(f.Key); {
+	case err != nil:
+		return fmt.Errorf("%w: %s carries the rules of %s, whose record here could not be told: %w", ErrForeignRules,
+			f.Interface, f.Key, err)
+	case own:
+		return nil
+	}
+
+	for _, iface := range f.interfaces() {
+		if a.Made && a.Interface == iface {
+			continue
+		}
+
+		present, err := h.linkPresent(iface)
+		if err != nil {
+			return fmt.Errorf("%w: %s carries the rules of %s, and whether a device holds it could not be told: %w",
+				ErrForeignRules, iface, f.Key, err)
+		}
+
+		if present {
+			return fmt.Errorf("%w: %s carries the rules of %s, and a device holds it: another deployment's guest "+
+				"may be running on it", ErrForeignRules, iface, f.Key)
+		}
+	}
+
+	return nil
+}
+
+// recordOf says whether this node's state directory holds a file for the guest key: one it
+// reads, or one there that it cannot read, which only this node writes in its own state
+// directory. An error is could-not-tell: whether the file is there could not be read.
+func (h *Host) recordOf(key string) (bool, error) {
+	_, err := h.readFile(key)
 
 	switch {
 	case err == nil:
-		return nil
-	case !errors.Is(err, fs.ErrNotExist):
-		return fmt.Errorf("%w: %s carries the rules of %s, whose record here could not be read: %w", ErrForeignRules,
-			f.Interface, f.Key, err)
+		return true, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
 	}
 
-	if a.Made && a.Interface == f.Interface {
-		return nil
+	switch _, statErr := os.Lstat(filepath.Join(h.stateDir, key+recordSuffix)); {
+	case statErr == nil:
+		return true, nil
+	case errors.Is(statErr, fs.ErrNotExist):
+		return false, nil
+	default:
+		return false, errors.Join(err, statErr)
+	}
+}
+
+// anyPresent says whether a device holds, or may hold, any interface a's rules dispatch:
+// could-not-tell is yes.
+func (h *Host) anyPresent(a *attached) bool {
+	for _, iface := range a.interfaces() {
+		if present, err := h.linkPresent(iface); err != nil || present {
+			return true
+		}
 	}
 
-	present, err := h.linkPresent(f.Interface)
-	if err != nil {
-		return fmt.Errorf("%w: %s carries the rules of %s, and whether a device holds it could not be told: %w",
-			ErrForeignRules, f.Interface, f.Key, err)
+	return false
+}
+
+// nameClearable answers ErrNameHeld when rules this owner found on iface would refuse an
+// attach there even of a device the caller made: a record of theirs this node cannot read,
+// or another interface they dispatch that a device holds. A launch given that name would be
+// refused, and the next given it again, so the claim passes over it.
+func (h *Host) nameClearable(iface string) error {
+	h.mu.Lock()
+
+	var found []*attached
+
+	for _, f := range h.foundOnStart {
+		if !f.removalOnly && slices.Contains(f.interfaces(), iface) {
+			found = append(found, f)
+		}
 	}
 
-	if present {
-		return fmt.Errorf("%w: %s carries the rules of %s, and a device holds it: another deployment's guest may "+
-			"be running on it", ErrForeignRules, f.Interface, f.Key)
+	h.mu.Unlock()
+
+	for _, f := range found {
+		if err := h.mayClearFound(f, Attachment{Interface: iface, Made: true}); err != nil {
+			return fmt.Errorf("%w: %w", ErrNameHeld, err)
+		}
 	}
 
 	return nil
@@ -1449,26 +1597,32 @@ func (h *Host) mayClearFound(f *attached, a Attachment) error {
 var ErrNameHeld = errors.New("egress: the interface carries rules in tables another node owns")
 
 // NameFree answers nil when a guest of kind may be attached on iface as far as the
-// network namespace's tables go: always for the node that owns them, which clears what it
-// may and refuses the rest at its attach; and for any other, only once a read of the one
+// network namespace's tables go: always for the node that owns them and has read them,
+// which clears what it may and refuses the rest at its attach; and for any other, only once a read of the one
 // name it was given finds no rule dispatching it, ErrNameHeld when one does. A read that
 // fails is could-not-tell, another error, and refuses too. It changes nothing, and reads
 // nothing else (ADR-049).
 func (h *Host) NameFree(ctx context.Context, iface string, kind Kind) error {
-	if h.Owns() {
-		return nil
+	// THE OWNER JUDGES FROM WHAT IT FOUND, so only once it has: an owner whose scan of the
+	// tables failed has nothing to clear a name by, and reads the name as any other does.
+	h.mu.Lock()
+	scanned := h.scanned
+	h.mu.Unlock()
+
+	if h.Owns() && scanned {
+		return h.nameClearable(iface)
 	}
 
 	if !ifaceRe.MatchString(iface) {
 		return fmt.Errorf("egress: %q cannot name a guest's interface", iface)
 	}
 
-	maps := []string{kind.table() + " guests"}
+	dispatching := []string{kind.table() + " guests"}
 	if kind == BridgePort {
-		maps = append(maps, BridgePort.table()+" ports")
+		dispatching = append(dispatching, BridgePort.table()+" ports")
 	}
 
-	for _, m := range maps {
+	for _, m := range dispatching {
 		fields := strings.Fields(m)
 
 		elements, err := h.listMap(ctx, fields[0], fields[1], fields[2])
@@ -1537,8 +1691,12 @@ func (h *Host) takeLocked(key string) *attached {
 		delete(h.foundOnStart, key)
 	}
 
-	if a != nil && h.byIface[a.Interface] == key {
-		delete(h.byIface, a.Interface)
+	if a != nil {
+		for _, iface := range a.interfaces() {
+			if h.byIface[iface] == key {
+				delete(h.byIface, iface)
+			}
+		}
 	}
 
 	return a
@@ -1682,10 +1840,16 @@ func (h *Host) settleFailedInstall(ctx context.Context, a *attached, restoring b
 
 	d, err := h.dispatchOf(ctx, a)
 	if err == nil {
-		_, err = h.nft(ctx, detachScript(a.Key, a.Kind, a.listed, d), "-f", "-")
+		script := detachScript(a.Key, a.Kind, a.listed, d)
+
+		// ONE OBJECT MISSING FAILS THE WHOLE TRANSACTION, which then removed nothing: what is
+		// there goes a statement at a time, as a removal does.
+		if _, err = h.nft(ctx, script, "-f", "-"); absent(err) {
+			err = h.removeEachOf(ctx, script)
+		}
 	}
 
-	if err == nil || absent(err) {
+	if err == nil {
 		return nil
 	}
 
@@ -1694,8 +1858,7 @@ func (h *Host) settleFailedInstall(ctx context.Context, a *attached, restoring b
 
 	// A LAUNCH THAT FAILED STARTED NOTHING, AND IS OWED ONLY THEIR REMOVAL. A guest being restored
 	// is running, and may have a list.
-	h.foundOnStart[a.Key] = &attached{Attachment: a.Attachment, mark: a.mark, removalOnly: !restoring, unknown: restoring}
-	h.byIface[a.Interface] = a.Key
+	h.bookFoundLocked(&attached{Attachment: a.Attachment, mark: a.mark, removalOnly: !restoring, unknown: restoring})
 
 	return err
 }
@@ -1713,8 +1876,7 @@ func (h *Host) keepForLater(a *attached) {
 		return
 	}
 
-	h.foundOnStart[a.Key] = a
-	h.byIface[a.Interface] = a.Key
+	h.bookFoundLocked(a)
 }
 
 // admit adds addresses to a guest's set and returns once they are there. What is
@@ -1761,23 +1923,38 @@ func (h *Host) Detach(ctx context.Context, key string) {
 		return
 	}
 
-	// RULES AN EARLIER PROCESS LEFT UNDER THIS KEY come off only on the proof an attach's
-	// clearing needs (#1296): a file of this node's under the key, readable or not, which
-	// only this node writes in its own state directory, or no device on their interface.
-	// Otherwise they stay found, for a sweep to judge again once their device has gone.
+	// RULES AN EARLIER PROCESS LEFT UNDER THIS KEY, and a live guest booked from them on an
+	// inventory's word alone, come off only on the proof an attach's clearing needs (#1296): a
+	// file of this node's under the key, readable or not, which only this node writes in its
+	// own state directory, or no device on any interface they dispatch; whether the file is
+	// there could not be told refuses. Otherwise they stay as they are, for a sweep to judge
+	// again once their device has gone.
 	h.mu.Lock()
-	found := h.foundOnStart[key]
-	_, live := h.live[key]
+	judged := h.live[key]
+	if judged == nil {
+		judged = h.foundOnStart[key]
+	} else if !judged.unproved {
+		judged = nil
+	}
 	h.mu.Unlock()
 
-	if _, err := h.readFile(key); found != nil && !live && !found.removalOnly && errors.Is(err, fs.ErrNotExist) {
-		if err := h.mayClearFound(found, Attachment{}); err != nil {
+	proved := false
+
+	if judged != nil && !judged.removalOnly {
+		if err := h.mayClearFound(judged, Attachment{}); err != nil {
 			h.log.Warn("left the rules an earlier process left under a guest's key, which this node cannot prove "+
 				"its own or idle; a sweep takes them off once their device has gone", "guest", key,
-				"interface", found.Interface, "error", err)
+				"interface", judged.Interface, "error", err)
+
+			if judged.rec != nil {
+				h.keep(key, judged.rec.freeze(counts{unread: true}))
+			}
 
 			return
 		}
+
+		own, _ := h.recordOf(key)
+		proved = !own
 	}
 
 	h.mu.Lock()
@@ -1843,6 +2020,19 @@ func (h *Host) Detach(ctx context.Context, key string) {
 	if err := h.remove(ctx, a); err != nil {
 		h.log.Warn("could not remove a guest's network rules; the next guest on its interface, or the "+
 			"node's next recovery, removes them", "guest", key, "error", err)
+
+		// TAKEN OFF ON A DEVICE'S ABSENCE, THEY ARE PROVED AGAIN, never removed later on this
+		// proof: the device can be back by then.
+		if proved {
+			a.removalOnly = false
+
+			h.mu.Lock()
+			h.bookFoundLocked(a)
+			h.mu.Unlock()
+
+			return
+		}
+
 		h.keepForLater(a)
 	}
 }
@@ -1896,16 +2086,16 @@ func (h *Host) removeRules(ctx context.Context, a *attached) error {
 		}
 	}
 
-	h.forgetFlows(a)
-	h.freeMark(a.mark)
-
-	// A MARK THE KERNEL DISPATCHED TO IT under another number than the one booked (one found
-	// with none, or a restore's), its connections and its slot with it.
-	for _, mark := range d.marks() {
-		if mark != a.mark && validMark(mark) {
-			h.forgetFlows(&attached{Attachment: a.Attachment, mark: mark})
-			h.freeMark(mark)
+	// ITS MARKS, the booked one and any the kernel dispatched to it under another number (one
+	// found with none, or a restore's), their connections and their slots with them, but for a
+	// mark another guest's element still keys, which is still that guest's (#1296).
+	for _, mark := range append([]uint32{a.mark}, d.marks()...) {
+		if !validMark(mark) || slices.Contains(d.othersMarks, mark) {
+			continue
 		}
+
+		h.forgetFlows(&attached{Attachment: a.Attachment, mark: mark})
+		h.freeMark(mark)
 	}
 
 	return nil
@@ -1961,6 +2151,8 @@ func (h *Host) dispatchOf(ctx context.Context, a *attached) (dispatch, error) {
 
 			if e.target == target {
 				mine = append(mine, mark)
+			} else if !slices.Contains(d.othersMarks, mark) {
+				d.othersMarks = append(d.othersMarks, mark)
 			}
 		}
 
@@ -1968,8 +2160,8 @@ func (h *Host) dispatchOf(ctx context.Context, a *attached) (dispatch, error) {
 	}
 
 	var (
-		guests map[string]string
-		err    error
+		guests, ports map[string]string
+		err           error
 	)
 
 	if d.guests, guests, err = ifaces("guests", "job_"+a.Key); err != nil {
@@ -1977,22 +2169,25 @@ func (h *Host) dispatchOf(ctx context.Context, a *attached) (dispatch, error) {
 	}
 
 	if a.Kind == BridgePort {
-		if d.ports, _, err = ifaces("ports", "fwd_"+a.Key); err != nil {
+		if d.ports, ports, err = ifaces("ports", "fwd_"+a.Key); err != nil {
 			return d, err
 		}
 
 		// A BRIDGE PORT IS REFUSED AT THE IP LAYER FOR AS LONG AS ANY GUEST'S RULES HOLD ITS
 		// NAME: its own interface and every one it dispatched, unless another guest's chain
-		// holds that name now.
+		// holds that name now in either map, which a flush that stopped partway can leave
+		// one of.
 		held, err := h.listSet(ctx, Routed.table(), "bridge_ports")
 		if err != nil {
 			return d, err
 		}
 
-		for _, iface := range slices.Concat([]string{a.Interface}, d.guests, d.ports) {
-			other, dispatched := guests[iface]
-			if (dispatched && other != "job_"+a.Key) || !slices.Contains(held, iface) ||
-				slices.Contains(d.bridgePorts, iface) {
+		for _, iface := range slices.Concat(a.interfaces(), d.guests, d.ports) {
+			job, inGuests := guests[iface]
+			fwd, inPorts := ports[iface]
+
+			if (inGuests && job != "job_"+a.Key) || (inPorts && fwd != "fwd_"+a.Key) ||
+				!slices.Contains(held, iface) || slices.Contains(d.bridgePorts, iface) {
 				continue
 			}
 
@@ -2305,18 +2500,40 @@ func (h *Host) reconcileOne(ctx context.Context, a *attached, running bool) {
 		h.log.Error("a running guest's network rules have no record of their policy, so it stays as "+
 			"closed as they leave it, and resolves nothing; it runs until it ends", "guest", a.Key, "error", err)
 
+		// BOOKED ON THE INVENTORY'S WORD ALONE when no file of this node's is there: a detach
+		// takes these rules off only on the proof found rules need (#1296).
+		own, ownErr := h.recordOf(a.Key)
+
 		if h.takeFound(a) {
 			h.mu.Lock()
-			a.listed, a.rec = true, newRecorder(true, true)
+			a.listed, a.rec, a.unproved = true, newRecorder(true, true), ownErr != nil || !own
 			h.live[a.Key] = a
-			h.byIface[a.Interface] = a.Key
+
+			for _, iface := range a.interfaces() {
+				h.byIface[iface] = a.Key
+			}
 			h.mu.Unlock()
 
 			h.quarantine(ctx, a)
 		}
 	case errors.Is(err, fs.ErrNotExist):
+		// NOT ON THE INVENTORY'S WORD (#1296): a guest of this key that runs says nothing of
+		// which interface it holds, so the rules come off only on proof no device holds theirs.
+		if err := h.mayClearFound(a, Attachment{}); err != nil {
+			h.log.Warn("left the rules an earlier process left under a running guest's key, which this node cannot "+
+				"prove its own or idle", "guest", a.Key, "interface", a.Interface, "error", err)
+
+			return
+		}
+
 		if h.takeFound(a) {
-			h.removeOrKeep(ctx, a)
+			if err := h.remove(ctx, a); err != nil {
+				h.log.Warn("could not remove the network rules an earlier process left", "guest", a.Key, "error", err)
+
+				h.mu.Lock()
+				h.bookFoundLocked(a)
+				h.mu.Unlock()
+			}
 		}
 	default:
 		// STILL ON THE BOOKS, so a detach or the next guest on its interface can take its rules
@@ -2360,6 +2577,15 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 	fail := func(what string, err error) {
 		h.log.Error("could not "+what+" a running guest, so its DNS goes nowhere and it resolves nothing",
 			"guest", a.Key, "error", err)
+
+		// ITS REPORT SAYS WHAT ITS FILE DOES, open or listed, and that it is not the whole story.
+		h.mu.Lock()
+		a.listed, a.judged = file.Listed, true
+		if a.rec == nil {
+			a.rec = newRecorder(file.Listed, true)
+		}
+		h.mu.Unlock()
+
 		h.quarantine(ctx, a)
 	}
 
@@ -2387,11 +2613,15 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 		return
 	}
 
-	local, err := h.locals()
-	if err != nil {
-		fail("read the host's addresses for", err)
+	// A LIST NEEDS THEM, as an attach's does; an open guest's chain never reads them.
+	var local []netip.Addr
 
-		return
+	if file.Listed {
+		if local, err = h.locals(); err != nil {
+			fail("read the host's addresses for", err)
+
+			return
+		}
 	}
 
 	guest := &attached{
@@ -2606,6 +2836,11 @@ func readRecord(stateDir, key string) (attachmentFile, error) {
 		return attachmentFile{}, err
 	}
 
+	return parseRecord(data, key)
+}
+
+// parseRecord reads a guest's record, data, as strictly as a recovery does.
+func parseRecord(data []byte, key string) (attachmentFile, error) {
 	var file attachmentFile
 	if err := json.Unmarshal(data, &file); err != nil {
 		return attachmentFile{}, fmt.Errorf("egress: read the policy of %s: %w", key, err)

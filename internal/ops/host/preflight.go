@@ -671,9 +671,7 @@ func checkEgress(ctx context.Context, env cli.Env, cfg *config.Config) error {
 
 	if last := owned.state.Last; owned.stateErr == nil && !owned.state.Held && last.StateDir != "" &&
 		!last.Names(own) {
-		if owned.lastErr = last.Seen(); owned.lastErr == nil {
-			owned.lastGuests, owned.lastErr = egress.LastOwnersGuests(last.StateDir)
-		}
+		owned.lastGuests, owned.lastErr = egress.LastOwnersGuests(last)
 	}
 
 	// THE BOUND A NODE'S START APPLIES TO ITS RECORD, so a state directory too long to name
@@ -760,7 +758,12 @@ func judgeEgressOwner(env cli.Env, cfg *config.Config, owned egressOwnership) er
 			fmt.Fprintf(env.Stdout, "         %s carries the rules of %s, whose record here could not be read: %v\n",
 				r.Interface, r.Key, r.RecordErr)
 
-			if r.PresentErr != nil || r.Present {
+			switch {
+			case r.PresentErr != nil:
+				refused = append(refused, fmt.Errorf("whether a device holds %s, which carries the rules of %s "+
+					"whose record could not be read, could not be told: %w", r.Interface, r.Key,
+					errors.Join(r.PresentErr, r.RecordErr)))
+			case r.Present:
 				refused = append(refused, fmt.Errorf("%w: %s on %s, whose record could not be read: %w",
 					egress.ErrTablesInUse, r.Key, r.Interface, r.RecordErr))
 			}

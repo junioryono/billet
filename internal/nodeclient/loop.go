@@ -1637,6 +1637,9 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 	// unanswered counts the polls in a row the controller gave no answer to.
 	unanswered := 0
 
+	// gained says a sweep found this node can do more with workspaces than it registered.
+	var gained atomic.Bool
+
 	tend := func() error {
 		custody.Lock()
 		defer custody.Unlock()
@@ -1665,6 +1668,15 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 		if err := tend(); err != nil && ctx.Err() == nil {
 			log.Error("could not advance custody; leases for compute that may already be "+
 				"gone will keep being renewed until this succeeds", "error", err)
+		}
+
+		// ONCE THE SWEEP HAS RUN, which is what readies an egress host whose namespace's
+		// tables another node held (#1302), whether it ran here or in the destroys' line:
+		// what it adds is registered again, after the next poll this process is still
+		// answered by. Not while draining, which takes no work.
+		if !draining && opts.WorkspacesNow != nil && opts.workspaces.awaiting() &&
+			opts.workspaces.gain(opts.WorkspacesNow(ctx)) {
+			gained.Store(true)
 		}
 	}
 
@@ -1699,16 +1711,6 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 			}
 
 			sweepAt = time.Now().Add(opts.SweepEvery)
-
-			// ONCE A SWEEP HAS RUN, which is what readies an egress host whose namespace's
-			// tables another node held (#1302): what it adds is registered again. Not while
-			// draining, which takes no work.
-			if !draining && opts.WorkspacesNow != nil && opts.workspaces.gain(opts.WorkspacesNow(ctx)) {
-				log.Info("this node can now do more with workspaces than it registered; registering again",
-					"workspaces", opts.workspaces.get())
-
-				return errCapabilityGained
-			}
 		}
 
 		cmd, ok, err := c.PollHolding(ctx, destroys.held())
@@ -1753,6 +1755,16 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 		}
 
 		unanswered = 0
+
+		// A GAIN IS REGISTERED AT A POLL THAT CAME BACK EMPTY (#1302): the plane answered this
+		// process, so no other has taken its name since the last, and nothing it handed out is
+		// left unrun; a registration after that is the same as one after the plane restarted.
+		if !ok && gained.Load() {
+			log.Info("this node can now do more with workspaces than it registered; registering again",
+				"workspaces", opts.workspaces.get())
+
+			return errCapabilityGained
+		}
 
 		if !ok {
 			// A LONG POLL IS ALSO THE CUSTODY CLOCK. Whole-host orphan inventory is

@@ -767,8 +767,8 @@ func freshLease(t *testing.T) string {
 // jailer: a tap under the first name, owned by this sandbox's first jail uid as another
 // deployment's on the same range is, refuses the launch with the device left as it was
 // (its owner and its lack of an alias); its name stays claimed while the device is there,
-// so the next launch gets bt-1, named by its own alias, and its destroy takes bt-1 and
-// leaves bt-0.
+// so the next launch gets bt-1, named by its deployment's and jail's alias, and its destroy
+// takes bt-1 and leaves bt-0.
 func TestRealFirecrackerLaunchesBesideATapNameAnotherDeviceHolds(t *testing.T) {
 	env := requireRealHost(t)
 
@@ -829,9 +829,9 @@ func TestRealFirecrackerLaunchesBesideATapNameAnotherDeviceHolds(t *testing.T) {
 		t.Fatalf("the next launch's tap = %q (%v), want %s1", res.Tap, err, tapPrefix)
 	}
 
-	if alias, present, err := sysTapAlias(res.Tap); err != nil || !present || alias != "billet:"+next {
-		t.Fatalf("the next launch's tap %s is named %q (present %t, %v), want billet:%s", res.Tap, alias, present, err,
-			next)
+	if alias, present, err := sysTapAlias(res.Tap); err != nil || !present || alias != p.tapAliasOf(next) {
+		t.Fatalf("the next launch's tap %s is named %q (present %t, %v), want %s", res.Tap, alias, present, err,
+			p.tapAliasOf(next))
 	}
 
 	if _, err := p.Destroy(t.Context(), next); err != nil {

@@ -27,3 +27,6 @@ func openatCloexec(dir *os.File, name string, flags int, mode uint32) (int, erro
 
 // dirName is the path dir was opened by.
 func dirName(dir *os.File) string { return dir.Name() }
+
+// devOf is a stat's device number, whose width differs by platform.
+func devOf(st *syscall.Stat_t) uint64 { return uint64(st.Dev) }

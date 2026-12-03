@@ -113,3 +113,8 @@ func openatCloexec(dir *os.File, name string, flags int, mode uint32) (int, erro
 func dirName(dir *os.File) string {
 	return fmt.Sprintf("/proc/self/fd/%d", dir.Fd())
 }
+
+// devOf is a stat's device number, whose width differs by architecture.
+func devOf(st *syscall.Stat_t) uint64 {
+	return uint64(st.Dev) //nolint:unconvert // Dev's width differs by architecture
+}

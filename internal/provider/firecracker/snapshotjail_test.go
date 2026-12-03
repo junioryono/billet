@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -346,7 +347,9 @@ func assertNoTapDeleted(t *testing.T, h *harness) {
 	t.Helper()
 
 	for _, run := range h.commands() {
-		if run.bin == ipBinary && slices.Contains(run.args, "del") {
+		// ITS OWN TAP UNDER ITS PENDING NAME is the one device it may delete: it made it.
+		if run.bin == ipBinary && slices.Contains(run.args, "del") &&
+			!strings.HasPrefix(run.args[len(run.args)-1], config.TapPendingPrefix) {
 			t.Errorf("a refused restore deleted a network device it never made: %s %v", run.bin, run.args)
 		}
 	}

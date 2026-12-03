@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/netip"
@@ -9,8 +10,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
 )
 
@@ -192,8 +195,16 @@ func TestATapThatCouldNotBeNamedIsDeletedAtOnce(t *testing.T) {
 		t.Fatalf("Launch = %v, want the naming refused", err)
 	}
 
-	if h.hasDevice("bt-0") {
-		t.Error("the tap that could not be named was left")
+	for _, name := range []string{"bt-0", config.TapPendingPrefix + "0"} {
+		if h.hasDevice(name) {
+			t.Errorf("the tap that could not be named was left as %s", name)
+		}
+	}
+
+	if !slices.ContainsFunc(h.commands(), func(run recordedRun) bool {
+		return run.bin == ipBinary && slices.Contains(run.args, "tuntap")
+	}) {
+		t.Fatal("the launch never made its tap, so this proves nothing")
 	}
 
 	for _, run := range h.commands() {
@@ -218,5 +229,85 @@ func TestATakenTapNameIsReadAsTheKernelWordsIt(t *testing.T) {
 		if got := isTapTaken(errors.New(msg)); got != taken {
 			t.Errorf("isTapTaken(%q) = %t, want %t", msg, got, taken)
 		}
+	}
+}
+
+// A TAP THAT WOULD NOT GO KEEPS ITS GUEST'S RULES (#1308): a device that stays is still on its
+// bridge, and taking its rules off would leave whatever reaches it there open; the Destroy
+// that removes it takes them.
+func TestATapThatWouldNotGoKeepsItsGuestsRules(t *testing.T) {
+	t.Parallel()
+
+	k := &egressKernel{}
+	h, _ := egressHarness(t, k)
+	launchListed(t, h, nil)
+
+	k.mu.Lock()
+	k.guests = `{"nftables":[{"map":{"elem":[["bt-0",{"jump":{"target":"job_` + theInstance + `"}}]]}}]}`
+	k.mu.Unlock()
+
+	h.refuse = func(bin string, args []string) error {
+		if bin == ipBinary && slices.Contains(args, "del") {
+			return errors.New("RTNETLINK answers: Device or resource busy")
+		}
+
+		return nil
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err == nil {
+		t.Fatal("Destroy succeeded although the tap would not go")
+	}
+
+	if k.holds("delete chain bridge billet_egress job_" + theInstance) {
+		t.Fatal("the rules of a guest whose tap is still on the host were taken off")
+	}
+
+	h.refuse = nil
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("the Destroy that removes the tap: %v", err)
+	}
+
+	if !k.holds("delete chain bridge billet_egress job_" + theInstance) {
+		t.Fatal("the Destroy that removed the tap left its guest's rules")
+	}
+}
+
+// THE HOST'S OWN RULES ARE WRITTEN HOLDING THE EGRESS EXCLUSION (#1297): the nft that loads
+// them inherits a descriptor of it, so one a killed node had started cannot commit after a
+// successor took the namespace; a node that does not hold it writes nothing.
+func TestTheHostsRulesAreWrittenHoldingTheEgressExclusion(t *testing.T) {
+	t.Parallel()
+
+	k := &egressKernel{}
+	h, host := egressHarness(t, k)
+
+	var handed atomic.Int32
+
+	h.p.runHolding = func(_ context.Context, _ string, _ []string, held *os.File) ([]byte, error) {
+		if held != nil {
+			handed.Add(1)
+			_ = held.Close()
+		}
+
+		return nil, nil
+	}
+
+	if err := h.p.applyRules(t.Context(), filepath.Join(t.TempDir(), "rules-"), "table inet t {}\n", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if handed.Load() != 1 {
+		t.Fatalf("the host's rules were written handing the exclusion to %d nft runs, want 1", handed.Load())
+	}
+
+	host.Close()
+
+	if err := h.p.applyRules(t.Context(), filepath.Join(t.TempDir(), "rules-"), "table inet t {}\n", nil); err == nil {
+		t.Fatal("a node that no longer holds the exclusion wrote the host's rules")
+	}
+
+	if handed.Load() != 1 {
+		t.Fatal("a node that no longer holds the exclusion ran nft on the host's tables")
 	}
 }

@@ -55,11 +55,19 @@ func TestAGainedWorkspaceCapabilityReachesThePlane(t *testing.T) {
 
 	var ready atomic.Bool
 
+	compute := &fakeCompute{}
+	swept := func() int {
+		compute.mu.Lock()
+		defer compute.mu.Unlock()
+
+		return compute.swept
+	}
+
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 
 	go func() {
-		done <- nodeclient.Run(ctx, c, &fakeCompute{}, nodeclient.LoopOptions{
+		done <- nodeclient.Run(ctx, c, compute, nodeclient.LoopOptions{
 			VCPU: testNodeVCPU, Memory: testNodeMemory, Provider: config.ProviderDocker,
 			GuestOS: []config.GuestOS{config.GuestLinux}, Deployment: deployment,
 			Log: slog.New(slog.DiscardHandler), Backoff: 20 * time.Millisecond, SweepEvery: 20 * time.Millisecond,
@@ -106,6 +114,15 @@ func TestAGainedWorkspaceCapabilityReachesThePlane(t *testing.T) {
 
 		return false
 	})
+
+	// ONCE PER GAIN: sweeps that find nothing more register nothing more.
+	after, sweeps := len(registered()), swept()
+
+	waitUntil(t, "three more sweeps", func() bool { return swept() >= sweeps+3 })
+
+	if got := len(registered()); got != after {
+		t.Fatalf("the node registered %d more times with nothing more gained", got-after)
+	}
 }
 
 // waitUntil waits, within a bound, for cond.

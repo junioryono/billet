@@ -65,8 +65,11 @@ func TestDestroyDeletesOnlyADeviceTheKernelSaysIsBillets(t *testing.T) {
 		{name: "no claim on the name any more", owner: 1000, claimGone: true},
 		{name: "a tap in the jail range named as another jail's", owner: ours, alias: "billet:billet-other",
 			keepTap: true},
-		{name: "a tap owned outside the range named as this jail's", owner: 1000, alias: "billet:" + theInstance,
-			deleted: true},
+		{name: "a tap owned outside the range named as this jail's", owner: 1000, alias: "this jail's", deleted: true},
+		{name: "a tap in the range named as this jail's by another deployment", owner: ours,
+			alias: "billet:another-deployment/" + theInstance, keepTap: true},
+		{name: "a tap in the range named by its jail alone", owner: ours, alias: "billet:" + theInstance,
+			keepTap: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -90,7 +93,11 @@ func TestDestroyDeletesOnlyADeviceTheKernelSaysIsBillets(t *testing.T) {
 				h.devices["bt-0"] = tc.owner
 			}
 
-			if tc.alias != "" {
+			switch tc.alias {
+			case "":
+			case "this jail's":
+				h.aliases["bt-0"] = h.p.tapAliasOf(theInstance)
+			default:
 				h.aliases["bt-0"] = tc.alias
 			}
 			h.mu.Unlock()
