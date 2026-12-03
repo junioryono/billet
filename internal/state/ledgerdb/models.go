@@ -175,33 +175,36 @@ type ForceDestroy struct {
 }
 
 type Golden struct {
-	ID             string
-	Scope          string
-	Image          string
-	Vcpu           int64
-	Memory         int64
-	Provider       string
-	BuilderCompute string
-	Node           string
-	StoreID        string
-	Snapshot       string
-	Deployment     string
-	Disk           string
-	Fingerprint    string
-	RecordDigest   string
-	StateDigest    string
-	MemoryDigest   string
-	State          string
-	Shared         int64
-	RequestedBy    string
-	CreatedAt      string
-	PublishedAt    string
-	RetiredAt      string
-	RemovedAt      string
-	Detail         string
-	RepositoryID   int64
-	Kind           string
-	Network        string
+	ID                string
+	Scope             string
+	Image             string
+	Vcpu              int64
+	Memory            int64
+	Provider          string
+	BuilderCompute    string
+	Node              string
+	StoreID           string
+	Snapshot          string
+	Deployment        string
+	Disk              string
+	Fingerprint       string
+	RecordDigest      string
+	StateDigest       string
+	MemoryDigest      string
+	State             string
+	Shared            int64
+	RequestedBy       string
+	CreatedAt         string
+	PublishedAt       string
+	RetiredAt         string
+	RemovedAt         string
+	Detail            string
+	RepositoryID      int64
+	Kind              string
+	Network           string
+	Application       string
+	ApplicationCommit string
+	ApplicationDigest string
 }
 
 type GoldenCopy struct {
