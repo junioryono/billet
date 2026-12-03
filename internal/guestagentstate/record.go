@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"time"
+	"unicode/utf8"
 
 	"github.com/junioryono/billet/internal/regularfile"
 )
@@ -72,6 +73,12 @@ func ReadRecord(path string) (State, string, string) {
 // decodeRecord is raw as exactly one record: one object naming only a record's members,
 // each once and exactly as spelled, none null, and nothing after it but white space.
 func decodeRecord(raw []byte) (record, bool) {
+	// UTF-8 THROUGHOUT: the decoder would read an invalid byte as a replacement character,
+	// and a record written whole by the hooks' writer holds none.
+	if !utf8.Valid(raw) {
+		return record{}, false
+	}
+
 	dec := json.NewDecoder(bytes.NewReader(raw))
 
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {

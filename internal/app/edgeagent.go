@@ -57,9 +57,6 @@ const (
 	// agentReadWait bounds one read: the relay's open and the guest's one line, which its
 	// own bound limits, short, since a person's show waits on it.
 	agentReadWait = 3 * time.Second
-	// agentReadGrace is how long past a read's bound its readers wait for it to say so
-	// itself, before they are answered unknown without it.
-	agentReadGrace = 500 * time.Millisecond
 	// agentReadFresh is how long one read answers every reader of its compute.
 	agentReadFresh = 2 * time.Second
 	// agentAnswersKept bounds the answers kept.
@@ -123,7 +120,9 @@ func (r *agentReader) read(ctx context.Context, ws workspace.Workspace) api.Agen
 			return unknownAgent(apiwire.AgentWhyBusy)
 		}
 
-		ask = &agentAsk{done: make(chan struct{}), deadline: time.Now().Add(r.bound() + agentReadGrace)}
+		// ONE DEADLINE, the read's and every reader's: what the read finds after it is
+		// nobody's answer.
+		ask = &agentAsk{done: make(chan struct{}), deadline: time.Now().Add(r.bound())}
 		r.asking[compute] = ask
 
 		// ITS OWN BOUND, NOT ITS CALLER'S: a reader that went away never ends the read the
@@ -148,16 +147,29 @@ func (r *agentReader) read(ctx context.Context, ws workspace.Workspace) api.Agen
 	}
 }
 
-// ask reads compute's agent once, records the answer for its readers, and lets them go.
+// ask reads compute's agent once, by its deadline, records the answer for its readers, and
+// lets them go. AN ANSWER FOUND AFTER THE DEADLINE IS NOBODY'S: every reader was answered
+// unknown at it, and it is neither given nor kept.
 func (r *agentReader) ask(ctx context.Context, compute string, ask *agentAsk) {
+	ctx, cancel := context.WithDeadline(ctx, ask.deadline)
+	defer cancel()
+
 	state := r.readOnce(ctx, compute)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	ask.state = state
+	// ITS SLOT IS HELD UNTIL HERE, however long the relay kept it past the deadline, so the
+	// reads under way are never more than agentAsksAtOnce; a reader of this compute until
+	// then is answered unknown at once.
 	delete(r.asking, compute)
-	r.keep(compute, state)
+
+	if !time.Now().Before(ask.deadline) {
+		ask.state = unknownAgent(apiwire.AgentWhyUnreachable)
+	} else {
+		ask.state = state
+		r.keep(compute, state)
+	}
 
 	close(ask.done)
 }
@@ -189,11 +201,9 @@ func (r *agentReader) keep(compute string, state api.AgentState) {
 	r.answered[compute] = agentAnswer{state: state, at: now}
 }
 
-// readOnce asks compute's guest over its node's relay, within the reader's bound.
+// readOnce asks compute's guest over its node's relay, within ctx, which carries the read's
+// deadline.
 func (r *agentReader) readOnce(ctx context.Context, compute string) api.AgentState {
-	ctx, cancel := context.WithTimeout(ctx, r.bound())
-	defer cancel()
-
 	cmp, err := r.computes.WorkspaceCompute(ctx, compute)
 	if err != nil {
 		return unknownAgent(apiwire.AgentWhyUnreachable)

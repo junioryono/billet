@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -184,11 +185,13 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 		name       string
 		noBillet   bool
 		startFails bool
+		stuck      bool
 		started    bool
 	}{
 		{name: "a guest with billet", started: true},
 		{name: "no billet in the guest", noBillet: true},
 		{name: "a service that does not start", startFails: true, started: true},
+		{name: "an earlier record that cannot be removed", stuck: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -203,6 +206,28 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 				}
 			}
 
+			// AN EARLIER RECORD, AND A LINK BESIDE IT TO A FILE THAT MUST SURVIVE: rm removes
+			// the name it is given, never what a link names.
+			record := filepath.Join(dir, "agent", "state.json")
+			kept := filepath.Join(dir, "kept.json")
+
+			if err := os.MkdirAll(filepath.Dir(record), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(kept, []byte(`{"state":"finished"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.stuck {
+				// A NON-EMPTY DIRECTORY IN THE RECORD'S PLACE, which rm -f cannot remove.
+				if err := os.MkdirAll(filepath.Join(record, "x"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Symlink(kept, record); err != nil {
+				t.Fatal(err)
+			}
+
 			script := `set -euo pipefail
 log() { echo "billet-agent: $*" >&2; }
 systemctl() {
@@ -214,7 +239,7 @@ echo after >>"$CALLS"
 `
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
-			cmd.Env = append(os.Environ(), "CALLS="+calls, "GUEST_BILLET="+billet,
+			cmd.Env = append(os.Environ(), "CALLS="+calls, "GUEST_BILLET="+billet, "BILLET_AGENT_RECORD="+record,
 				"START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
 
 			if out, err := cmd.CombinedOutput(); err != nil {
@@ -224,6 +249,14 @@ echo after >>"$CALLS"
 			raw, err := os.ReadFile(calls)
 			if err != nil {
 				t.Fatal(err)
+			}
+
+			if _, err := os.Stat(kept); err != nil {
+				t.Errorf("what a link in the record's place named was touched: %v", err)
+			}
+
+			if _, err := os.Lstat(record); !tc.noBillet && !tc.stuck && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the earlier record is still there: %v", err)
 			}
 
 			want := []string{"after"}

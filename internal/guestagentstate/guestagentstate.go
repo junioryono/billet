@@ -38,8 +38,8 @@ const DefaultRecord = "/run/billet/agent/state.json"
 // RequestState is the one request the service answers.
 const RequestState = "state"
 
-// ExchangeBound is how long one exchange may take on either side: a line each way, a
-// small file read and one tmux question.
+// ExchangeBound is how long one exchange may take on either side: a line each way and two
+// small files read.
 const ExchangeBound = 5 * time.Second
 
 // The bounds a line and the record are held to.
@@ -53,13 +53,16 @@ const (
 	MaxRecord = 4 << 10
 )
 
-// Session is whether the agent's session is up, as the guest's tmux says.
+// Session is whether the agent's session is up, as the guest's kernel says of the unit that
+// started it.
 type Session string
 
 const (
-	// SessionUp is the agent's tmux session there.
+	// SessionUp is the unit that started the agent holding a process: its tmux server, the
+	// agent, or what they started and left running.
 	SessionUp Session = "up"
-	// SessionDown is no such session: the agent never started, or it ended.
+	// SessionDown is that unit holding none, or no such unit: the agent never started, or it
+	// and everything it started ended.
 	SessionDown Session = "down"
 	// SessionUnknown is a guest that could not tell.
 	SessionUnknown Session = "unknown"
@@ -228,15 +231,30 @@ func exactMembers(line []byte) bool {
 }
 
 // ReadAnswer reads one answer from r: one line of at most maxLine bytes that decode
-// accepts. Anything else is ErrMalformed or the stream's own error, could-not-tell either
-// way, and its words quote nothing the guest wrote. The caller bounds the time.
+// accepts, and then the end of the stream, since the service answers once and closes.
+// Anything else is ErrMalformed or the stream's own error, could-not-tell either way, and
+// its words quote nothing the guest wrote. The caller bounds the time.
 func ReadAnswer(r io.Reader) (Answer, error) {
-	line, err := readLine(bufio.NewReaderSize(r, maxLine+1), maxLine)
+	br := bufio.NewReaderSize(r, maxLine+1)
+
+	line, err := readLine(br, maxLine)
 	if err != nil {
 		return Answer{}, err
 	}
 
-	return decode(line)
+	a, err := decode(line)
+	if err != nil {
+		return Answer{}, err
+	}
+
+	switch _, err := br.ReadByte(); {
+	case err == nil:
+		return Answer{}, fmt.Errorf("%w: it is followed by more", ErrMalformed)
+	case !errors.Is(err, io.EOF):
+		return Answer{}, fmt.Errorf("guestagentstate: read the answer's end: %w", err)
+	}
+
+	return a, nil
 }
 
 // readLine reads one line of at most limit bytes, without its newline.

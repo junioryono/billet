@@ -443,6 +443,13 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	// NO RECORD BUT THIS START'S: one an earlier session of this guest left, or a fork's
+	// source's in the /run its snapshot held, would be answered as this agent's state until
+	// its first hook. The name is removed, never followed.
+	if err := os.Remove(filepath.Join(c.state, agentRecord)); err != nil && !errors.Is(err, iofs.ErrNotExist) {
+		return fmt.Errorf("clear an earlier session's record of the agent's state: %w", err)
+	}
+
 	// A PID OF ITS OWN: Claude Code names a live session's files in the shared home by its
 	// pid, and forks of one golden would otherwise start their agents at the same one and
 	// share those files. Bounded on its own, and a failure is said and the agent still
@@ -692,23 +699,23 @@ func agentEnvironment(c agentStartConfig, account agentUser) ([]string, error) {
 
 // agentServe is `billet guest agent serve` (#1324): root, on vsock guestagentstate.Port,
 // answering the host alone whether the agent's session is up and what its hooks last
-// recorded, in closed sets, and writing nothing. The session is asked of the agent's own
-// tmux server as the agent's account; the hooks' record is read without following a link.
+// recorded, in closed sets, and writing nothing. The session is the kernel's word, read from
+// the cgroup of the unit that started the agent; the hooks' record is read without
+// following a link.
 func agentServe(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest agent serve", env.Stdout)
 
-	var c agentStartConfig
+	var c agentServeConfig
 
-	fs.StringVar(&c.user, "user", defaultSecretsUser, "the workspace's account, which the agent runs as")
-	fs.StringVar(&c.tmux, "tmux", defaultTmux, "tmux's executable")
-	fs.StringVar(&c.state, "state", defaultAgentState, "where the agent's hooks record its state, and its tmux socket")
+	fs.StringVar(&c.state, "state", defaultAgentState, "where the agent's hooks record its state")
+	fs.StringVar(&c.cgroup, "cgroup", defaultAgentCgroup, "the cgroup of the unit that starts the agent")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 
-	if !filepath.IsAbs(c.tmux) || !filepath.IsAbs(c.state) {
-		return errors.New("billet guest agent serve: --tmux and --state are absolute paths")
+	if !filepath.IsAbs(c.state) || !filepath.IsAbs(c.cgroup) {
+		return errors.New("billet guest agent serve: --state and --cgroup are absolute paths")
 	}
 
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
@@ -722,109 +729,93 @@ func agentServe(ctx context.Context, env cli.Env, args []string) error {
 	return guestagentstate.Serve(ctx, listener, agentAnswer(c), slog.New(slog.NewTextHandler(env.Stderr, nil)))
 }
 
-// agentAnswer is what the service answers for the agent c describes: its session asked of
-// its own tmux server, and the hooks' record in its state directory.
-func agentAnswer(c agentStartConfig) func(context.Context) guestagentstate.Answer {
-	return func(ctx context.Context) guestagentstate.Answer {
+// agentServeConfig is where the service reads what it answers.
+type agentServeConfig struct {
+	state, cgroup string
+}
+
+// defaultAgentCgroup is the cgroup systemd gives the unit that starts the agent
+// (billet-guest-coding-agent.service, a oneshot that remains), which holds the agent's tmux
+// server, the agent and everything they start, and nothing the workspace's account starts
+// anywhere else (measured, docs/reference/records/credential-homes.md).
+const defaultAgentCgroup = "/sys/fs/cgroup/system.slice/billet-guest-coding-agent.service"
+
+// agentAnswer is what the service answers for the agent c describes: its session as its
+// unit's cgroup says, and the hooks' record in its state directory.
+func agentAnswer(c agentServeConfig) func(context.Context) guestagentstate.Answer {
+	return func(context.Context) guestagentstate.Answer {
 		state, event, at := guestagentstate.ReadRecord(filepath.Join(c.state, agentRecord))
 
-		return guestagentstate.Answer{Session: agentSessionOf(ctx, c), State: state, Event: event, At: at}
+		return guestagentstate.Answer{Session: agentSessionOf(c.cgroup), State: state, Event: event, At: at}
 	}
 }
 
 // agentRecord is the hooks' record's name in the agent's state directory.
 const agentRecord = "state.json"
 
-// agentSessionBound bounds the one tmux question a state's answer asks, well inside the
-// exchange's own bound.
-const agentSessionBound = 2 * time.Second
+// maxCgroupEvents bounds what a cgroup's events file is read to.
+const maxCgroupEvents = 4 << 10
 
-// maxSessionList bounds what tmux's list of sessions is read to.
-const maxSessionList = 16 << 10
+// agentSessionOf is whether the agent's session is up, AS THE KERNEL SAYS: up while the
+// cgroup of the unit that started it holds a process (its tmux server, the agent, or what
+// they started and left running), down when it holds none or there is no such cgroup (the
+// unit never started, or systemd removed its emptied cgroup), and unknown when its events
+// cannot be read. No process of the workspace's account can move itself into that cgroup,
+// which is root's, and nothing here asks tmux, which the account's own processes could
+// stall.
+func agentSessionOf(cgroup string) guestagentstate.Session {
+	f, err := os.Open(filepath.Join(cgroup, "cgroup.events"))
+	if errors.Is(err, iofs.ErrNotExist) {
+		// THE CGROUP ITSELF ABSENT, never its events file in a cgroup that is there: a
+		// cgroup2 directory always holds it.
+		if _, derr := os.Lstat(cgroup); errors.Is(derr, iofs.ErrNotExist) {
+			return guestagentstate.SessionDown
+		}
 
-// agentSessionOf is whether the agent's tmux session is there, as the guest can prove it.
-// DOWN ONLY ON A PROOF: no socket of the agent's own tmux server, which only its start
-// makes, or a list of that server's sessions, which tmux answered, without the agent's. A
-// server that ended and left its socket is asked, fails to answer, and is unknown.
-// Anything else (an account that cannot be read, a socket that cannot be looked at, a tmux
-// that answers with an error, which it also does for a connection refused or denied) is
-// unknown, never down.
-func agentSessionOf(ctx context.Context, c agentStartConfig) guestagentstate.Session {
-	switch _, err := os.Lstat(c.socket()); {
-	case errors.Is(err, iofs.ErrNotExist):
-		return guestagentstate.SessionDown
-	case err != nil:
 		return guestagentstate.SessionUnknown
 	}
 
-	account, err := agentAccount(c.user)
 	if err != nil {
 		return guestagentstate.SessionUnknown
 	}
+	defer f.Close()
 
-	ctx, cancel := context.WithTimeout(ctx, agentSessionBound)
-	defer cancel()
-
-	return sessionFrom(listAgentSessions(ctx, c, account))
-}
-
-// listAgentSessions is the names of the agent's own tmux server's sessions, one a line,
-// asked as the account whose server it is.
-func listAgentSessions(ctx context.Context, c agentStartConfig, account agentUser) ([]byte, error) {
-	//nolint:gosec // G204: the image's own tmux, its socket and a fixed format.
-	cmd := exec.CommandContext(ctx, c.tmux, "-S", c.socket(), "list-sessions", "-F", "#{session_name}")
-	cmd.Env = []string{"HOME=" + account.home, "USER=" + account.name, "LOGNAME=" + account.name, agentPath}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: account.credential()}
-
-	out := &cappedBuffer{limit: maxSessionList}
-	cmd.Stdout = out
-
-	if err := cmd.Run(); err != nil {
-		return nil, err
-	}
-
-	if out.over {
-		return nil, errors.New("tmux's list of sessions is past its bound")
-	}
-
-	return out.b.Bytes(), nil
-}
-
-// sessionFrom is what a list of sessions says of the agent's: up when it names the
-// agent's session exactly, down when tmux answered a list without it, and unknown when
-// tmux did not answer one.
-func sessionFrom(list []byte, err error) guestagentstate.Session {
-	if err != nil {
+	raw, err := io.ReadAll(io.LimitReader(f, maxCgroupEvents+1))
+	if err != nil || len(raw) > maxCgroupEvents {
 		return guestagentstate.SessionUnknown
 	}
 
-	for line := range strings.Lines(string(list)) {
-		if strings.TrimSuffix(line, "\n") == agentSession {
-			return guestagentstate.SessionUp
+	return sessionFromEvents(raw)
+}
+
+// sessionFromEvents is what a cgroup's events say of the processes it holds: its
+// "populated" line, exactly once, 1 or 0; anything else is unknown.
+func sessionFromEvents(raw []byte) guestagentstate.Session {
+	session, seen := guestagentstate.SessionUnknown, false
+
+	for line := range strings.Lines(string(raw)) {
+		key, value, ok := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
+		if !ok || key != "populated" {
+			continue
+		}
+
+		if seen {
+			return guestagentstate.SessionUnknown
+		}
+
+		seen = true
+
+		switch value {
+		case "1":
+			session = guestagentstate.SessionUp
+		case "0":
+			session = guestagentstate.SessionDown
+		default:
+			return guestagentstate.SessionUnknown
 		}
 	}
 
-	return guestagentstate.SessionDown
-}
-
-// cappedBuffer keeps at most limit bytes and says whether more came.
-type cappedBuffer struct {
-	b     bytes.Buffer
-	limit int
-	over  bool
-}
-
-func (w *cappedBuffer) Write(p []byte) (int, error) {
-	if room := w.limit - w.b.Len(); len(p) > room {
-		w.over = true
-		w.b.Write(p[:max(room, 0)])
-
-		return len(p), nil
-	}
-
-	w.b.Write(p)
-
-	return len(p), nil
+	return session
 }
 
 // The states an agent's hooks report (#519): what the dashboard shows of it, labelled

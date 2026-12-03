@@ -141,11 +141,14 @@ func TestAnAgentsStateIsReadFromItsGuestThroughItsNode(t *testing.T) {
 }
 
 // blockingPlane is a relay whose open never returns until it is released, whatever its
-// context says, as a transport write that stalls would hold it.
+// context says, as a transport write that stalls would hold it; then it answers late, its
+// guest's line already written.
 type blockingPlane struct {
 	mu      sync.Mutex
 	opens   int
 	release chan struct{}
+	once    sync.Once
+	answer  string
 }
 
 func (p *blockingPlane) OpenNodeStream(context.Context, string, nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
@@ -155,7 +158,21 @@ func (p *blockingPlane) OpenNodeStream(context.Context, string, nodeapi.StreamOp
 
 	<-p.release
 
-	return nil, fmt.Errorf("x: %w", nodeplane.ErrNoNode)
+	if p.answer == "" {
+		return nil, fmt.Errorf("x: %w", nodeplane.ErrNoNode)
+	}
+
+	near, far := net.Pipe()
+
+	go func() {
+		defer far.Close()
+
+		if _, err := io.WriteString(far, p.answer); err != nil {
+			return
+		}
+	}()
+
+	return near, nil
 }
 
 func (p *blockingPlane) opened() int {
@@ -163,6 +180,24 @@ func (p *blockingPlane) opened() int {
 	defer p.mu.Unlock()
 
 	return p.opens
+}
+
+// letGo releases the relay, once, however often it is asked.
+func (p *blockingPlane) letGo() { p.once.Do(func() { close(p.release) }) }
+
+// releasing is a release channel closed, once, when the test ends, so a test that ends
+// early never strands the relay's goroutines in its bubble.
+func releasing(t *testing.T) (chan struct{}, func()) {
+	t.Helper()
+
+	ch := make(chan struct{})
+
+	var once sync.Once
+
+	release := func() { once.Do(func() { close(ch) }) }
+	t.Cleanup(release)
+
+	return ch, release
 }
 
 // READERS OF ONE COMPUTE SHARE ONE READ: every reader that asks while it is under way
@@ -174,8 +209,9 @@ func TestReadersOfOneAgentShareOneRead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		running := workspace.Workspace{ID: strings.Repeat("a", 32), State: workspace.StateRunning,
 			CurrentCompute: "c1"}
+		ch, release := releasing(t)
 		plane := &agentPlane{answer: `{"session":"up","state":"working","event":"UserPromptSubmit",` +
-			`"at":"2026-12-02T09:00:00Z"}` + "\n", release: make(chan struct{})}
+			`"at":"2026-12-02T09:00:00Z"}` + "\n", release: ch}
 		r := newAgentReader(checkoutComputesOf{"c1": {ID: "c1", Node: "node-7"}}, plane)
 
 		const readers = 8
@@ -197,7 +233,7 @@ func TestReadersOfOneAgentShareOneRead(t *testing.T) {
 			t.Fatalf("%d readers were answered before the guest answered", len(got))
 		}
 
-		close(plane.release)
+		release()
 
 		for range readers {
 			if state := <-got; state.Read != apiwire.AgentRead || state.State != "working" {
@@ -218,28 +254,37 @@ func TestReadersOfOneAgentShareOneRead(t *testing.T) {
 	})
 }
 
-// A READER THAT GOES AWAY ENDS ONLY ITS OWN WAIT: another reader waiting on the same read
-// is answered by it, and the read is asked once.
+// A READER THAT GOES AWAY ENDS ONLY ITS OWN WAIT: the read it began goes on, and a reader
+// that came after and waits on it is answered by it, the read asked once.
 func TestAReaderThatGoesAwayEndsOnlyItsOwnWait(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		running := workspace.Workspace{ID: strings.Repeat("a", 32), State: workspace.StateRunning,
 			CurrentCompute: "c1"}
-		plane := &agentPlane{answer: `{"session":"down","state":"none"}` + "\n", release: make(chan struct{})}
+		ch, release := releasing(t)
+		plane := &agentPlane{answer: `{"session":"down","state":"none"}` + "\n", release: ch}
 		r := newAgentReader(checkoutComputesOf{"c1": {ID: "c1", Node: "node-7"}}, plane)
 
 		gone, cancel := context.WithCancel(t.Context())
 		first, second := make(chan api.AgentState, 1), make(chan api.AgentState, 1)
 
+		// THE READER THAT WILL GO AWAY BEGINS THE READ, alone.
 		go func() { first <- r.read(gone, running) }()
+
+		synctest.Wait()
+
+		if plane.opened() != 1 {
+			t.Fatalf("the first reader opened %d streams, want 1", plane.opened())
+		}
+
 		go func() { second <- r.read(t.Context(), running) }()
 
 		synctest.Wait()
 
-		if plane.opened() != 1 || len(first) != 0 || len(second) != 0 {
-			t.Fatalf("before the guest answered: %d opens, %d and %d answered", plane.opened(), len(first),
-				len(second))
+		if plane.opened() != 1 || len(second) != 0 {
+			t.Fatalf("the second reader opened %d streams in all and was answered %d times before the guest",
+				plane.opened(), len(second))
 		}
 
 		cancel()
@@ -258,7 +303,7 @@ func TestAReaderThatGoesAwayEndsOnlyItsOwnWait(t *testing.T) {
 			t.Fatal("the other reader was answered before the guest answered")
 		}
 
-		close(plane.release)
+		release()
 
 		if state := <-second; state.Read != apiwire.AgentRead || state.Session != "down" || state.State != "none" {
 			t.Errorf("the other reader was answered %+v", state)
@@ -270,15 +315,57 @@ func TestAReaderThatGoesAwayEndsOnlyItsOwnWait(t *testing.T) {
 	})
 }
 
-// A READ WHOSE RELAY NEVER ANSWERS STILL ANSWERS ITS READERS BY ITS DEADLINE: a relay that
-// does not honour its context holds the read, never the person's show.
+// A GUEST THAT NEVER ANSWERS IS LET GO BY THE READ'S DEADLINE: its readers are answered
+// unknown at it, the stream is closed under the read, and the read gives back its slot. The
+// bubble ends only once every goroutine of it has, so a read left waiting fails the test.
+func TestASilentGuestIsLetGoAtTheReadsDeadline(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		running := workspace.Workspace{ID: strings.Repeat("a", 32), State: workspace.StateRunning,
+			CurrentCompute: "c1"}
+		r := newAgentReader(checkoutComputesOf{"c1": {ID: "c1", Node: "node-7"}}, &agentPlane{silent: true})
+
+		start := time.Now()
+
+		if state := r.read(t.Context(), running); state != unknownAgent(apiwire.AgentWhyUnreachable) {
+			t.Errorf("a silent guest's read answered %+v", state)
+		}
+
+		if waited := time.Since(start); waited != agentReadWait {
+			t.Errorf("the reader waited %v, want %v", waited, agentReadWait)
+		}
+
+		synctest.Wait()
+
+		r.mu.Lock()
+		asking, answered := len(r.asking), len(r.answered)
+		r.mu.Unlock()
+
+		if asking != 0 {
+			t.Errorf("%d reads still hold their slot", asking)
+		}
+
+		if answered != 0 {
+			t.Errorf("an answer found after the deadline was kept (%d kept)", answered)
+		}
+	})
+}
+
+// A READ WHOSE RELAY HANGS STILL ANSWERS ITS READERS BY ITS DEADLINE, and an answer the relay
+// brings later is nobody's: never given, never kept, and the next read asks again. Until
+// the hung read ends, a reader of its compute is answered unknown at once, its slot still
+// held.
 func TestAReadWhoseRelayHangsAnswersItsReadersByItsDeadline(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		running := workspace.Workspace{ID: strings.Repeat("a", 32), State: workspace.StateRunning,
 			CurrentCompute: "c1"}
-		plane := &blockingPlane{release: make(chan struct{})}
+		plane := &blockingPlane{release: make(chan struct{}),
+			answer: `{"session":"up","state":"finished"}` + "\n"}
+		t.Cleanup(plane.letGo)
+
 		r := newAgentReader(checkoutComputesOf{"c1": {ID: "c1", Node: "node-7"}}, plane)
 
 		start := time.Now()
@@ -287,11 +374,33 @@ func TestAReadWhoseRelayHangsAnswersItsReadersByItsDeadline(t *testing.T) {
 			t.Errorf("a read whose relay hangs answered %+v", state)
 		}
 
-		if waited := time.Since(start); waited != agentReadWait+agentReadGrace {
-			t.Errorf("the reader waited %v, want %v", waited, agentReadWait+agentReadGrace)
+		if waited := time.Since(start); waited != agentReadWait {
+			t.Errorf("the reader waited %v, want %v", waited, agentReadWait)
 		}
 
-		close(plane.release)
+		// STILL HUNG: answered at once, nothing more opened.
+		start = time.Now()
+
+		if state := r.read(t.Context(), running); state != unknownAgent(apiwire.AgentWhyUnreachable) ||
+			time.Since(start) != 0 || plane.opened() != 1 {
+			t.Errorf("a read while the hung one holds its slot answered %+v after %v, %d opens", state,
+				time.Since(start), plane.opened())
+		}
+
+		plane.letGo()
+		synctest.Wait()
+
+		r.mu.Lock()
+		asking, kept := len(r.asking), len(r.answered)
+		r.mu.Unlock()
+
+		if asking != 0 || kept != 0 {
+			t.Errorf("after the hung read ended: %d reads under way and %d answers kept, want none", asking, kept)
+		}
+
+		if state := r.read(t.Context(), running); state.Read != apiwire.AgentRead || plane.opened() != 2 {
+			t.Errorf("the next read answered %+v after %d opens, want a read of its own", state, plane.opened())
+		}
 	})
 }
 
@@ -308,6 +417,8 @@ func TestAtMostSoManyAgentsAreAskedAtOnce(t *testing.T) {
 		}
 
 		plane := &blockingPlane{release: make(chan struct{})}
+		t.Cleanup(plane.letGo)
+
 		r := newAgentReader(computes, plane)
 
 		for i := range agentAsksAtOnce {
@@ -330,7 +441,7 @@ func TestAtMostSoManyAgentsAreAskedAtOnce(t *testing.T) {
 			t.Errorf("a read past the bound opened a stream: %d in all", n)
 		}
 
-		close(plane.release)
+		plane.letGo()
 		synctest.Wait()
 
 		if state := r.read(t.Context(), last); state.Why == apiwire.AgentWhyBusy {
@@ -339,8 +450,8 @@ func TestAtMostSoManyAgentsAreAskedAtOnce(t *testing.T) {
 	})
 }
 
-// THE ANSWERS KEPT STAY AT THEIR BOUND: a stale one goes first, and while every one kept is
-// fresh the oldest goes, so the newest read is always kept to answer its readers.
+// THE ANSWERS KEPT STAY AT THEIR BOUND: the stale ones go first, every one of them, and
+// only while every one kept is fresh does the oldest go, so the newest read is always kept.
 func TestTheAnswersKeptStayAtTheirBound(t *testing.T) {
 	t.Parallel()
 
@@ -368,15 +479,21 @@ func TestTheAnswersKeptStayAtTheirBound(t *testing.T) {
 		t.Error("the oldest answer was kept over the newest")
 	}
 
-	r.answered["stale"] = agentAnswer{at: now.Add(-time.Hour)}
+	// TWO STALE ANSWERS IN THE PLACE OF TWO FRESH ONES: both go, and nothing fresh does.
 	delete(r.answered, "c1")
+	delete(r.answered, "c2")
+	r.answered["stale-a"] = agentAnswer{at: now.Add(-time.Hour)}
+	r.answered["stale-b"] = agentAnswer{at: now.Add(-2 * time.Hour)}
 	r.keep("after", unknownAgent(apiwire.AgentWhyUnreachable))
 
-	if _, ok := r.answered["stale"]; ok {
-		t.Error("a stale answer was kept")
+	if len(r.answered) != agentAnswersKept-1 {
+		t.Errorf("%d answers kept, want %d: every stale one let go, and no fresh one", len(r.answered),
+			agentAnswersKept-1)
 	}
 
-	if _, ok := r.answered["c2"]; !ok {
-		t.Error("a fresh answer was let go while a stale one could go")
+	for _, id := range []string{"stale-a", "stale-b"} {
+		if _, ok := r.answered[id]; ok {
+			t.Errorf("stale answer %s was kept", id)
+		}
 	}
 }

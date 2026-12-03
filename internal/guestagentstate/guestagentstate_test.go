@@ -81,6 +81,7 @@ func TestReadAnswerIsStrict(t *testing.T) {
 		"second value":   `{"session":"up","state":"none"}{}`,
 		"not an object":  `["up"]`,
 		"refused":        `{"session":"up","state":"none","event":"Stop"}`,
+		"a second line":  `{"session":"up","state":"none"}` + "\n" + `{"session":"down","state":"none"}`,
 		"missing state":  `{"session":"up"}`,
 		// A VALID ANSWER PADDED PAST THE BOUND: only the bound refuses it.
 		"past its bound": `{"session":"up","state":"none"}` + strings.Repeat(" ", maxLine),
@@ -240,6 +241,8 @@ func TestReadRecordSaysOnlyWhatItCanRead(t *testing.T) {
 		"a member twice":             {`{"state":"working","state":"finished"}`, read{StateUnknown, "", ""}},
 		"a member in another case":   {`{"State":"finished"}`, read{StateUnknown, "", ""}},
 		"a null member":              {`{"state":"finished","event":null}`, read{StateUnknown, "", ""}},
+		"bytes that are not UTF-8": {`{"state":"finished","message":"` + "\xff\xfe" + `"}`,
+			read{StateUnknown, "", ""}},
 		"a year past 9999 in UTC": {`{"state":"finished","event":"Stop","at":"9999-12-31T23:59:59-01:00"}`,
 			read{StateFinished, EventStop, ""}},
 		"a year before 0 in UTC": {`{"state":"finished","at":"0000-01-01T00:00:00+01:00"}`,

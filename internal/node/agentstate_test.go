@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/junioryono/billet/internal/config"
@@ -140,6 +141,51 @@ type stallingProvider struct {
 
 func (p *stallingProvider) DialGuest(context.Context, string, int) (io.ReadWriteCloser, error) {
 	return p.stream, nil
+}
+
+// THE REQUEST'S WRITE HAS TWO BOUNDS, EACH ENOUGH ALONE: the open's context, and its own
+// agentAskBound when the open has none. Whichever comes first closes the guest's connection
+// at that moment and the write fails.
+func TestAnAgentStateRequestsWriteEndsAtEitherBound(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		parent time.Duration
+		want   time.Duration
+	}{
+		"the open's context first": {parent: 100 * time.Millisecond, want: 100 * time.Millisecond},
+		"its own bound":            {want: agentAskBound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				if c.parent > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, c.parent)
+					defer cancel()
+				}
+
+				s := &stalledStream{closed: make(chan struct{})}
+				start := time.Now()
+
+				if err := askAgentState(ctx, s); err == nil {
+					t.Error("a write the guest never took was answered nil")
+				}
+
+				if took := time.Since(start); took != c.want {
+					t.Errorf("the write ended after %v, want %v", took, c.want)
+				}
+
+				select {
+				case <-s.closed:
+				default:
+					t.Error("the guest's connection was left open")
+				}
+			})
+		})
+	}
 }
 
 // A REQUEST THE GUEST NEVER TAKES ENDS WITH THE OPEN: the node's write is bounded by the

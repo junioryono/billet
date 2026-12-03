@@ -114,8 +114,8 @@ type StreamOpen struct {
 	// Lease names a job's lease (StreamJobTerminal).
 	Lease string `json:"lease,omitempty"`
 	// Compute names a workspace's compute lease (StreamWorkspaceTerminal,
-	// StreamWorkspacePort, StreamWorkspaceCheckout, StreamWorkspaceAgent) or a browser session's (StreamBrowserCDP, StreamBrowserView,
-	// StreamBrowserInput).
+	// StreamWorkspacePort, StreamWorkspaceCheckout, StreamWorkspaceAgent) or a browser
+	// session's (StreamBrowserCDP, StreamBrowserView, StreamBrowserInput).
 	Compute string `json:"compute,omitempty"`
 	// Port is the preview port (StreamWorkspacePort).
 	Port uint16 `json:"port,omitempty"`

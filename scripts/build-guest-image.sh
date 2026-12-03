@@ -2504,8 +2504,14 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	# only, started in every workspace before the agent's own start, whether or not an agent
 	# starts, so its host is told none started rather than nothing; --no-block, and one that
 	# does not start leaves the host's read unknown, never the workspace's start.
+	# NO RECORD BUT THIS WORKSPACE'S: a fork's /run is its snapshot's, and a record its source's
+	# agent wrote would be answered as this one's until its first hook. rm names the link,
+	# never its target; one that cannot be removed starts no service to answer it.
+	agent_record=${BILLET_AGENT_RECORD:-/run/billet/agent/state.json}
 	if [ -x "${GUEST_BILLET:-/usr/libexec/billet/billet}" ]; then
-		if systemctl start --no-block billet-guest-agent-state.service 2>/dev/null; then
+		if ! rm -f -- "$agent_record"; then
+			log "an earlier record of the coding agent's state could not be removed, so its state service does not start"
+		elif systemctl start --no-block billet-guest-agent-state.service 2>/dev/null; then
 			log "started the coding agent's state service"
 		else
 			log "the coding agent's state service did not start, so its host cannot tell what it is doing"

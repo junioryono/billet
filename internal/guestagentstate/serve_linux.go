@@ -50,18 +50,21 @@ func Listen() (*os.File, error) {
 func Serve(ctx context.Context, listener *os.File, read func(context.Context) Answer, log *slog.Logger) error {
 	defer listener.Close()
 
-	// THE DESCRIPTOR WITHOUT Fd(), which puts the socket back into blocking mode: an accept
-	// whose connection went between the poll and it would then wait for the next, and the
-	// service would see neither its stop nor anything else until one came.
+	// A DESCRIPTOR OF ITS OWN, duplicated inside Control and never through Fd(), which puts
+	// the socket back into blocking mode: an accept whose connection went between the poll and
+	// it would then wait for the next, and the service would see neither its stop nor anything
+	// else until one came. The duplicate shares the listener's non-blocking flag and is this
+	// loop's to close, so no close elsewhere hands its number to something else.
 	raw, err := listener.SyscallConn()
 	if err != nil {
 		return fmt.Errorf("guestagentstate: reach the listener: %w", err)
 	}
 
-	fd := -1
-	if err := raw.Control(func(d uintptr) { fd = int(d) }); err != nil {
-		return fmt.Errorf("guestagentstate: reach the listener: %w", err)
+	fd, derr := -1, error(nil)
+	if err := raw.Control(func(d uintptr) { fd, derr = unix.Dup(int(d)) }); err != nil || derr != nil {
+		return fmt.Errorf("guestagentstate: reach the listener: %w", errors.Join(err, derr))
 	}
+	defer unix.Close(fd)
 
 	for ctx.Err() == nil {
 		ready, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, acceptPollMillis)

@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/api/apiwire"
+	"github.com/junioryono/billet/internal/webauth"
 	"github.com/junioryono/billet/internal/workspace"
 )
 
@@ -105,39 +107,62 @@ func TestAWorkspacesShowSaysWhatItsAgentIsDoingAsItsGuestReportsIt(t *testing.T)
 	}
 }
 
-// endingWorkspaces is the backend whose read of an agent ends the asker's grant, as a
-// revocation arriving while the guest is asked would.
+// endingWorkspaces is the backend whose read of an agent ends something the show depends on,
+// as a revocation or an expiry arriving while the guest is asked would.
 type endingWorkspaces struct {
 	*fakeWorkspaces
 
-	grant interface{ End() }
+	end func()
 }
 
 func (e *endingWorkspaces) AgentState(context.Context, workspace.Workspace) api.AgentState {
-	e.grant.End()
+	e.end()
 
 	return api.AgentState{Read: apiwire.AgentRead, Session: "up", State: "working"}
 }
 
-// A GRANT THAT ENDS WHILE THE GUEST IS ASKED IS SHOWN NOTHING OF THE WORKSPACE: the request
-// bound to it has ended, and what was read for it is not answered.
-func TestAGrantThatEndsDuringTheAgentsReadIsShownNothing(t *testing.T) {
+// WHATEVER ENDS WHILE THE GUEST IS ASKED, THE SHOW ANSWERS NOTHING OF THE WORKSPACE: the
+// grant ended with the request still live (the grant's own check), the request ended with
+// the grant still live (the request's), or the grant's expiry passed (the clock's).
+func TestWhatEndsDuringTheAgentsReadIsShownNothing(t *testing.T) {
 	t.Parallel()
 
-	g := person(t, "")
-	ws := &endingWorkspaces{fakeWorkspaces: backend(), grant: g}
-	a := workspacesAPI(t, ws)
+	for name, c := range map[string]func(t *testing.T) (context.Context, *webauth.Grant, func()){
+		"the grant ended": func(t *testing.T) (context.Context, *webauth.Grant, func()) {
+			g := person(t, "")
 
-	ctx, cancel := g.Bind(t.Context())
-	defer cancel()
+			return t.Context(), g, g.End
+		},
+		"the request ended": func(t *testing.T) (context.Context, *webauth.Grant, func()) {
+			ctx, cancel := context.WithCancel(t.Context())
 
-	got, refused := a.Workspaces().Get(ctx, g, wsID(1))
-	if refused == nil || got.ID != "" {
-		t.Fatalf("a grant that ended during the read was shown %+v (%v)", got, refused)
-	}
+			return ctx, person(t, ""), cancel
+		},
+		"the grant expired": func(t *testing.T) (context.Context, *webauth.Grant, func()) {
+			p := webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "octocat",
+				SubjectID: "1001", SessionID: lease(999)}
+			g := webauth.NewGrant(context.Background(), p, webauth.NewScope(nil, []string{"acme/api"}),
+				time.Now().Add(50*time.Millisecond))
+			t.Cleanup(g.End)
 
-	if refused.Status != http.StatusServiceUnavailable {
-		t.Errorf("refused %d, want 503", refused.Status)
+			return t.Context(), g, func() { time.Sleep(60 * time.Millisecond) }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, g, end := c(t)
+			a := workspacesAPI(t, &endingWorkspaces{fakeWorkspaces: backend(), end: end})
+
+			got, refused := a.Workspaces().Get(ctx, g, wsID(1))
+			if refused == nil || got.ID != "" {
+				t.Fatalf("shown %+v (%v)", got, refused)
+			}
+
+			if refused.Status != http.StatusServiceUnavailable {
+				t.Errorf("refused %d, want 503", refused.Status)
+			}
+		})
 	}
 }
 
