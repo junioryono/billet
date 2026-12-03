@@ -196,7 +196,7 @@ func (h *harness) publish(t *testing.T) {
 	ctx := t.Context()
 
 	g, err := h.req.BuildGolden(ctx, alloc.GoldenBuildRequest{Scope: repository, Image: image, VCPU: 2,
-		Memory: 4 * config.GiB, RequestedBy: "test"}, "")
+		Memory: 4 * config.GiB, RequestedBy: "test"}, workspacectl.DeclarationRead{})
 	if err != nil {
 		t.Fatalf("BuildGolden: %v", err)
 	}
