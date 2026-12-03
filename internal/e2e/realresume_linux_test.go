@@ -279,7 +279,7 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 	// A KEEPER ON THE SAME HOME, on a conversation of its own, from which the run's login can
 	// be revoked whatever fails between A's removal and B's start.
-	kept, _ := started(workspacectl.CreateRequest{Repository: "acme/test", Name: "resume-keeper"})
+	kept, shK := started(workspacectl.CreateRequest{Repository: "acme/test", Name: "resume-keeper"})
 	keeper = kept.CurrentCompute
 
 	signedIn = true
@@ -307,7 +307,8 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		"head -c \"$n\" \"$f\" | grep -F -- '"+marker+"' >/dev/null && "+
 		"d=$(head -c \"$n\" \"$f\" | sha256sum | cut -c1-64) && printf '%s %s\\n' \"$n\" \"$d\"")
 	heldBytes, heldSum, cut := strings.Cut(strings.TrimSpace(held), " ")
-	if n, err := strconv.Atoi(heldBytes); status != "0" || !cut || err != nil || n < 1 || len(heldSum) != 64 {
+	heldN, err := strconv.Atoi(heldBytes)
+	if status != "0" || !cut || err != nil || heldN < 1 || len(heldSum) != 64 {
 		// WHAT THE TRANSCRIPT HOLDS, COUNTED, never quoted: its lines and bytes, and how often
 		// A's word is anywhere in it.
 		counts, _ := shA.run(t, "f=$(find /var/lib/billet/home/claude/projects -name '"+conversation+
@@ -326,8 +327,50 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		return workspaceIn(t, s, a.ID).State == workspace.StateDestroyed
 	})
 
+	// THE TRANSCRIPT AS ANOTHER GUEST OF THE OWNER READS IT (#1316): its size, and the hash of
+	// as many of its first bytes as A held, read in sh's guest. Equal to what A held, the
+	// home kept A's conversation; less, something lost or rewrote it.
+	transcriptIn := func(sh *homeShell) (string, string) {
+		return sh.run(t, "set -o pipefail; f=$(find /var/lib/billet/home/claude/projects -name '"+conversation+
+			".jsonl') && [ \"$(printf '%s\\n' \"$f\" | wc -l)\" = 1 ] && n=$(stat -c %s \"$f\") && "+
+			"d=$(head -c "+heldBytes+" \"$f\" | sha256sum | cut -c1-64) && printf '%s %s\\n' \"$n\" \"$d\"")
+	}
+
+	// whole says whether what transcriptIn read holds A's bytes, as A held them, at its start.
+	whole := func(read, status string) bool {
+		size, sum, cut := strings.Cut(strings.TrimSpace(read), " ")
+		n, err := strconv.Atoi(size)
+
+		return status == "0" && cut && err == nil && n >= heldN && sum == heldSum
+	}
+
+	// ONCE A IS GONE AND BEFORE B EXISTS, from the keeper: what A's stop left in the home.
+	afterA, status := transcriptIn(shK)
+	t.Logf("MEASURED: the keeper reads the transcript after A's destroy, before B: %s (A held %s)", afterA,
+		heldBytes)
+
+	if !whole(afterA, status) {
+		t.Fatalf("A's destroy left the home without A's conversation as A held it: the keeper reads %q (%s), A "+
+			"held %s bytes", afterA, status, heldBytes)
+	}
+
 	// B: CREATED TO RESUME IT, from the same home.
 	b, shB := started(workspacectl.CreateRequest{Name: "resume-b", Resume: conversation, Ref: "main"})
+
+	// ONCE B'S AGENT HAS STARTED, from the keeper and from B, at once and twenty seconds on:
+	// what B's agent's resume did to the transcript.
+	for _, at := range []time.Duration{0, 20 * time.Second} {
+		time.Sleep(at)
+
+		fromKeeper, statusK := transcriptIn(shK)
+		fromB, statusB := transcriptIn(shB)
+		t.Logf("MEASURED: %s after B's agent started, the keeper reads %s and B reads %s", at, fromKeeper, fromB)
+
+		if !whole(fromKeeper, statusK) || !whole(fromB, statusB) {
+			t.Fatalf("B's agent's resume left the transcript without A's conversation as A held it: the keeper "+
+				"reads %q (%s) and B %q (%s), A held %s bytes", fromKeeper, statusK, fromB, statusB, heldBytes)
+		}
+	}
 
 	if b.Repository != "acme/test" || b.Conversation != conversation || !b.ConversationResumed {
 		t.Fatalf("B is %s on %q (resumed %t), want acme/test resuming %s", b.Repository, b.Conversation,
