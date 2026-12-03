@@ -460,6 +460,11 @@ func (p *Provider) notExecuting(ctx context.Context, j jail, res resources) erro
 // vmmNeverStartedOrExited is whether j's VMM is proved gone: never started (vmmPID's
 // zero, with no error), or a process proved exited.
 func (p *Provider) vmmNeverStartedOrExited(j jail) bool {
+	// AN EMPTIED CGROUP IS ITS VMM'S END (#1392), whatever the chroot's pid file says.
+	if state, err := p.cgroupStateFn(j); err == nil && state == cgroupEmpty {
+		return true
+	}
+
 	if pid, err := p.vmmPID(j); err == nil && pid == 0 {
 		return true
 	}

@@ -140,29 +140,49 @@ func TestTheCgroupIsReadAndKilledAtTheRecordsPath(t *testing.T) {
 	j := h.p.jailFor(theInstance)
 
 	hierarchy := t.TempDir()
-	mounts := filepath.Join(t.TempDir(), "mounts")
+	mountinfo := filepath.Join(t.TempDir(), "mountinfo")
 
-	if err := os.WriteFile(mounts, []byte("cgroup2 "+hierarchy+" cgroup2 rw,nosuid 0 0\n"), 0o600); err != nil {
-		t.Fatal(err)
+	mount := func(root string) {
+		t.Helper()
+
+		line := "47 44 0:30 " + root + " " + hierarchy + " rw,nosuid shared:7 - cgroup2 cgroup2 rw\n"
+		if err := os.WriteFile(mountinfo, []byte(line), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	h.p.procMountsPath = mounts
+	h.p.procMountInfoPath = mountinfo
 
-	// A MOUNT THAT DOES NOT HOLD THIS PROCESS'S OWN CGROUP IS NOT THE WHOLE HIERARCHY.
-	self := filepath.Join(t.TempDir(), "cgroup")
-	if err := os.WriteFile(self, []byte("0::/node.slice\n"), 0o600); err != nil {
-		t.Fatal(err)
+	// A MOUNT OF A SUBTREE IS NOT THE HOST'S WHOLE HIERARCHY.
+	mount("/tenant")
+
+	if state, err := h.p.cgroupStateOf(j); !errors.Is(err, errNotTheHierarchy) {
+		t.Fatalf("a cgroup read through a mount of a subtree = %v, %v, want refused", state, err)
 	}
 
-	h.p.procSelfCgroupPath = self
+	// NOR IS A CGROUP NAMESPACE OF THIS PROCESS'S OWN.
+	mount("/")
 
-	if state, err := h.p.cgroupStateOf(j); err == nil || !errors.Is(err, errNotTheHierarchy) {
-		t.Fatalf("a cgroup read through a mount not holding this process's cgroup = %v, %v, want refused", state, err)
+	h.p.cgroupNS = func(path string) (string, error) {
+		if path == "/proc/self/ns/cgroup" {
+			return "cgroup:[4026532999]", nil
+		}
+
+		return "cgroup:[4026531835]", nil
 	}
 
-	if err := os.MkdirAll(filepath.Join(hierarchy, "node.slice"), 0o700); err != nil {
-		t.Fatal(err)
+	if state, err := h.p.cgroupStateOf(j); !errors.Is(err, errNotTheHierarchy) {
+		t.Fatalf("a cgroup read from a namespace of this process's own = %v, %v, want refused", state, err)
 	}
+
+	// AND ONE WHOSE NAMESPACE CANNOT BE READ IS COULD-NOT-TELL.
+	h.p.cgroupNS = func(string) (string, error) { return "", errors.New("permission denied") }
+
+	if state, err := h.p.cgroupStateOf(j); err == nil {
+		t.Fatalf("a cgroup read with its namespace unread = %v, want could-not-tell", state)
+	}
+
+	h.p.cgroupNS = func(string) (string, error) { return "cgroup:[4026531835]", nil }
 
 	if state, err := h.p.cgroupStateOf(j); err != nil || state != cgroupAbsent {
 		t.Fatalf("a cgroup that is not there = %v, %v, want absent", state, err)
@@ -287,5 +307,87 @@ func TestARetryAfterAProvedStopReadsTheCgroupNotThePidFile(t *testing.T) {
 
 	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
 		t.Fatalf("the retry, its VMM proved gone by its cgroup: %v", err)
+	}
+}
+
+// A CGROUP BILLET KILLED THROUGH, GONE SINCE, HOLDS EVERY RETRY, NOT ONLY THE FIRST (#1392): the
+// jail says it had one, so its absence is never read as a VMM that had none.
+func TestACgroupGoneSinceItsKillHoldsEveryRetry(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	var reads int
+
+	h.p.cgroupStateFn = func(jail) (cgroupState, error) {
+		reads++
+		if reads == 1 {
+			return cgroupPopulated, nil
+		}
+
+		return cgroupAbsent, nil
+	}
+	h.p.cgroupKillFn = func(jail) error { return nil }
+
+	for attempt := range 2 {
+		if _, err := h.p.Destroy(t.Context(), theInstance); err == nil || !strings.Contains(err.Error(), "removed by") {
+			t.Fatalf("Destroy %d of a VMM whose cgroup went after its kill = %v, want it held", attempt, err)
+		}
+	}
+
+	h.disk.mu.Lock()
+	discarded := len(h.disk.discarded)
+	h.disk.mu.Unlock()
+
+	if discarded != 0 {
+		t.Fatal("a retry discarded the root disk of a VMM whose cgroup went after its kill")
+	}
+}
+
+// AN EMPTIED CGROUP IS ITS VMM'S END TO A SAVED WORKSPACE'S GUARD (#1392): a pid file the VMM left
+// malformed does not refuse a teardown retried after a proved stop.
+func TestAnEmptiedCgroupIsTheVMMsEndToTheGuard(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+	if err := os.WriteFile(j.pidFile(), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if h.p.vmmNeverStartedOrExited(j) {
+		t.Fatal("a malformed pid file with no cgroup was read as the VMM's end, so this proves nothing")
+	}
+
+	h.putCgroup(theInstance, &fakeCgroup{})
+
+	if !h.p.vmmNeverStartedOrExited(j) {
+		t.Fatal("an emptied cgroup was not read as its VMM's end")
+	}
+}
+
+// A VMM WHOSE CGROUP IS EMPTIED IS LISTED ENDED (#1392), whatever its pid file says, so a drain
+// stops waiting for it.
+func TestAListReadsAVMMEndedWhenItsCgroupIsEmptied(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+	for _, path := range []string{j.pidFile(), j.socket()} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+
+	h.putCgroup(theInstance, &fakeCgroup{})
+
+	running, ended, err := h.p.runState(t.Context(), j)
+	if err != nil || running || !ended {
+		t.Fatalf("runState of a VMM whose cgroup is emptied = running %t, ended %t, %v, want ended", running, ended, err)
 	}
 }

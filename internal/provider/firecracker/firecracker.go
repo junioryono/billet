@@ -294,9 +294,10 @@ type Provider struct {
 	// (#1392); seams, so a test stands in for the kernel's cgroup v2.
 	cgroupStateFn func(jail) (cgroupState, error)
 	cgroupKillFn  func(jail) error
-	// procSelfCgroupPath is this process's cgroup (/proc/self/cgroup), which proves the
-	// cgroup2 mount the whole hierarchy.
-	procSelfCgroupPath string
+	// procMountInfoPath is this process's mountinfo, and cgroupNS reads a cgroup namespace's
+	// link: together they prove the cgroup2 mount the host's whole hierarchy.
+	procMountInfoPath string
+	cgroupNS          func(path string) (string, error)
 
 	// bootWait bounds how long Launch waits for a VMM to answer its own API.
 	bootWait time.Duration
@@ -574,7 +575,8 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	p.openHandle = openVMMHandle
 	p.removeCgroupAtFn = p.removeCgroupAt
 	p.procMountsPath = defaultProcMountsPath
-	p.procSelfCgroupPath = "/proc/self/cgroup"
+	p.procMountInfoPath = "/proc/self/mountinfo"
+	p.cgroupNS = os.Readlink
 	p.cpuSysfs = cpuSysfs
 	p.createNS = func() (netNamespace, error) {
 		ns, err := workspacenet.Create()
@@ -2403,8 +2405,8 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 	// THE CGROUP LAST OF WHAT THE VMM HAD, ONCE ITS JAIL IS GONE (#1392): emptied, it is the
 	// stop's proof, so a teardown retried before the jail went finds it and reads the VMM
 	// gone from it, never from the chroot's pid file, which the VMM could leave malformed.
-	// One that will not go keeps the claims: the lifecycle-only cleanup removes it, or
-	// refuses, after.
+	// One that will not go stops this teardown before it releases the claims itself; with the
+	// jail gone, the reaper may still free them (#1403).
 	if err := p.removeCgroupFn(j); err != nil {
 		failures = append(failures, err)
 
@@ -2529,6 +2531,17 @@ func (p *Provider) stopVMM(ctx context.Context, j jail, observe bool) error {
 
 	if state != cgroupAbsent {
 		return p.stopVMMByCgroup(ctx, j, observe, state)
+	}
+
+	// A CGROUP BILLET KILLED THROUGH AND DID NOT REMOVE, gone: something else removed it, which
+	// says nothing of what it held, so the chroot is not asked.
+	switch _, err := os.Lstat(filepath.Join(j.dir(), hadCgroupFile)); {
+	case err == nil:
+		return fmt.Errorf("firecracker: the cgroup billet killed the microVM %s through is gone, removed by "+
+			"something else, so whether it was emptied could not be told", j.id)
+	case !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("firecracker: whether the microVM %s was killed through its cgroup could not be "+
+			"told: %w", j.id, err)
 	}
 
 	// NO CGROUP: a VMM a release from before every launch asked for one started, which the
@@ -2915,8 +2928,8 @@ func (p *Provider) unwind(
 	// THE CGROUP LAST OF WHAT THE VMM HAD, ONCE ITS JAIL IS GONE (#1392): emptied, it is the
 	// stop's proof, so a teardown retried before the jail went finds it and reads the VMM
 	// gone from it, never from the chroot's pid file, which the VMM could leave malformed.
-	// One that will not go keeps the claims: the lifecycle-only cleanup removes it, or
-	// refuses, after.
+	// One that will not go stops this teardown before it releases the claims itself; with the
+	// jail gone, the reaper may still free them (#1403).
 	if err := p.removeCgroupFn(j); err != nil {
 		failures = append(failures, err)
 
@@ -3110,8 +3123,15 @@ func (p *Provider) runState(ctx context.Context, j jail) (bool, bool, error) {
 		// A VMM WHOSE SOCKET NOTHING ANSWERS IS GONE ONLY IF ITS CGROUP SAYS SO (#1392): the
 		// socket and the pid file are in the chroot it had, and a VMM that took them away
 		// still runs. A cgroup that cannot be read is could-not-tell, which is running.
-		if vmmGone && p.cgroupMayHold(j) {
-			return true, false, nil
+		if vmmGone {
+			switch p.cgroupKnown(j) {
+			case cgroupPopulated:
+				return true, false, nil
+			case cgroupEmpty:
+				// A CGROUP THE JAILER MADE, EMPTIED: its VMM started and has ended, whatever
+				// its pid file says.
+				return false, true, nil
+			}
 		}
 
 		return !vmmGone, vmmGone && p.vmmExited(j), nil

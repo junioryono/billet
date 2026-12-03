@@ -910,7 +910,9 @@ func decodeMountPath(path string) string {
 // that cannot be deleted, and a non-empty one means processes are still in it, which
 // is a refusal worth hearing rather than a state to force past.
 func (p *Provider) removeCgroup(j jail) error {
-	root, err := cgroup2Mount(p.procMountsPath)
+	// THE SAME PROVED ROOT AS THE STOP'S (#1392): a view that answered absent would read a
+	// cgroup removed that is not.
+	root, err := p.cgroupRoot()
 	if err != nil {
 		return err
 	}
