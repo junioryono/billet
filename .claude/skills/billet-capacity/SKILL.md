@@ -95,6 +95,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A workspace's agent starts on a conversation billet chose, one open workspace of its owner's holds it, and a resume is the owner's own, in its own repository and home, on its newest holder's branch (#1037).**
 - **A workspace's VMM with a home is stopped only after its guest is asked to settle the home, and a stop left unsettled is recorded and refuses a resume (#1316).**
 - **A workspace's agent's state is its guest's word, read on demand, unknown when unread, and decides nothing but its own scheduled run's end (#1324).**
+- **A schedule is its owner's request made in advance: a slot fires once, its run's owner is proved again by GitHub's ids before its workspace is created, could-not-tell holds a run until its grace, and only the run's own guest's finished ends it (#1321, ADR-051).**
 - **A removal its owner asked without discard is carried out only by its node, once the guest, its checkout frozen, reports it saved, with the VMM paused while the freeze holds and stopped paused; anything else refuses it and the workspace runs on (#1039).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).
