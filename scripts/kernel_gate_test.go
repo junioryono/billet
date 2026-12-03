@@ -117,6 +117,35 @@ func TestTheKernelGateRefusesAConfigMissingARequiredBuiltIn(t *testing.T) {
 	}
 }
 
+// A GUEST'S OWN TUNNEL NEEDS TUN BUILT IN, on both machines (#1381): a VPN client in a job
+// or a workspace opens /dev/net/tun, which devtmpfs makes only for a kernel carrying it.
+// Absent and a module are each refused, by name.
+func TestTheKernelGateRefusesAGuestKernelWithoutTUN(t *testing.T) {
+	t.Parallel()
+
+	for name, good := range map[string]string{
+		"x86_64":  readGoodKernelConfig(t),
+		"aarch64": readFile(t, "guest-kernel-aarch64.config"),
+	} {
+		if !strings.Contains(good, "\nCONFIG_TUN=y\n") {
+			t.Fatalf("the committed %s config does not build TUN in", name)
+		}
+
+		for what, replacement := range map[string]string{"absent": "", "a module": "CONFIG_TUN=m\n"} {
+			config := writeKernelConfig(t, strings.Replace(good, "\nCONFIG_TUN=y\n", "\n"+replacement, 1))
+
+			out, err := runKernelGate(t, config, passingChecker(t))
+			if err == nil {
+				t.Errorf("a %s kernel with TUN %s was passed:\n%s", name, what, out)
+			}
+
+			if !strings.Contains(out, "CONFIG_TUN") {
+				t.Errorf("the refusal of a %s kernel with TUN %s does not name the option:\n%s", name, what, out)
+			}
+		}
+	}
+}
+
 // A MODULE IS THE SAME AS ABSENT, WHEREVER IT IS. This is how billet stays stricter
 // than moby's checker for every flag moby grades without keeping a second copy of
 // moby's list: one rule refusing =m anywhere covers all of them.

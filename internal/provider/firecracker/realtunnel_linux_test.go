@@ -63,11 +63,10 @@ func TestRealFirecrackerAGuestsTunnelIsJudgedByItsEgress(t *testing.T) { //nolin
 
 	env := requireRealHost(t)
 
-	// AN UNTRUSTED GUEST ON THE SANDBOX'S ONE BRIDGE: trust chooses the bridge a guest's tap
-	// joins, and its egress rules are its tap's, so the rules this measures are the ones an
-	// untrusted guest on its own bridge is held to.
+	// AN UNTRUSTED BRIDGE OF ITS OWN, as a node keeps one: trust chooses the bridge a guest's
+	// tap joins, and its egress rules are its tap's.
 	cfg := env.cfg
-	cfg.UntrustedBridge = cfg.Bridge
+	cfg.UntrustedBridge = untrustedBridge(t, cfg.Bridge)
 
 	host := egress.NewHost(t.TempDir(), slog.Default())
 	host.Prepare(t.Context())
@@ -236,6 +235,63 @@ func TestRealFirecrackerAGuestsTunnelIsJudgedByItsEgress(t *testing.T) { //nolin
 	}
 }
 
+// untrustedSubnet is the untrusted bridge's /24, inside the sandbox's namespace alone.
+const untrustedSubnet = "10.249.77"
+
+// untrustedBridge makes a second bridge in the sandbox's namespace, beside trusted, for
+// untrusted guests: its address, a dnsmasq answering its DHCP, and a place in the guard's
+// set of guest interfaces when the sandbox loaded the host role's rendered guard, so the
+// guard holds it as a node's untrusted bridge is held.
+func untrustedBridge(t *testing.T, trusted string) string {
+	t.Helper()
+
+	name := "bsu" + strings.TrimPrefix(trusted, "bst")
+	if len(name) > 15 {
+		t.Fatalf("the untrusted bridge's name %q is longer than an interface's", name)
+	}
+
+	run := func(args ...string) {
+		t.Helper()
+
+		if out, err := exec.CommandContext(t.Context(), args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v: %s", strings.Join(args, " "), err, out)
+		}
+	}
+
+	out, err := exec.CommandContext(t.Context(), "ip", "-4", "-o", "addr", "show").Output()
+	if err != nil || strings.Contains(string(out), " "+untrustedSubnet+".") {
+		t.Fatalf("%s.0/24 is in use in the sandbox or could not be read (%v): %s", untrustedSubnet, err, out)
+	}
+
+	run("ip", "link", "add", name, "type", "bridge")
+	t.Cleanup(func() {
+		if out, err := exec.Command("ip", "link", "del", name).CombinedOutput(); err != nil { //nolint:noctx // cleanup after the test's context
+			t.Errorf("cleanup: remove the untrusted bridge %s: %v: %s", name, err, out)
+		}
+	})
+	run("ip", "addr", "add", untrustedSubnet+".1/24", "dev", name)
+	run("ip", "link", "set", name, "up")
+
+	if exec.CommandContext(t.Context(), "nft", "list", "set", "inet", "billet_guard", "guest_ifaces").Run() == nil {
+		run("nft", "add", "element", "inet", "billet_guard", "guest_ifaces", "{ \""+name+"\" }")
+	}
+
+	dnsmasq := exec.CommandContext(context.WithoutCancel(t.Context()), "dnsmasq", "--keep-in-foreground", //nolint:gosec // the test's own bridge
+		"--conf-file=/dev/null", "--bind-interfaces", "--interface="+name, "--except-interface=lo",
+		"--dhcp-range="+untrustedSubnet+".10,"+untrustedSubnet+".250,12h", "--port=0",
+		"--dhcp-leasefile="+filepath.Join(t.TempDir(), "dnsmasq.leases"), "--log-facility=-", "--pid-file=")
+	if err := dnsmasq.Start(); err != nil {
+		t.Fatalf("start the untrusted bridge's dnsmasq: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = dnsmasq.Process.Kill()
+		_ = dnsmasq.Wait()
+	})
+
+	return name
+}
+
 // tunnelKeyPair is a WireGuard key pair, each half as WireGuard's UAPI writes it (hex), and
 // the private half as base64 too.
 type tunnelKeyPair struct{ priv, pub string }
@@ -289,7 +345,7 @@ func untrustedJob(key tunnelKeyPair, peerPub string) string {
 	return probe("http://"+tunnelListed+":8000/marker.txt?u-a-listed") +
 		probe("http://"+tunnelUnlisted+":8000/marker.txt?u-a-unlisted") +
 		probe("http://169.254.169.254/latest/meta-data/") +
-		tunnelClientScript(key, peerPub, "10.77.0.3", tunnelUnlisted) + " || true; sleep 3; " +
+		"( " + tunnelClientScript(key, peerPub, "10.77.0.3", tunnelUnlisted) + " ) || true; sleep 3; " +
 		probe("http://"+tunnelPeer+":8000/marker.txt?u-b-unlisted-tunnel") +
 		"sudo python3 -c " + shellQuote(repoint) + " || true; sleep 3; " +
 		"curl -s -m 20 --retry 5 --retry-all-errors -o /dev/null http://" + tunnelPeer +
