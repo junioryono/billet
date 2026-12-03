@@ -119,6 +119,7 @@ const (
 	AgentWhyStarting    = "starting"     // its guest is not yet proved running
 	AgentWhyUnreachable = "unreachable"  // its node could not be reached, or did not answer in time
 	AgentWhyUnreadable  = "unreadable"   // its guest's answer is not one billet reads
+	AgentWhyBusy        = "busy"         // the control plane is asking as many guests as it asks at once
 )
 
 // AgentState is what a workspace's coding agent is doing, as its guest reports it: whether

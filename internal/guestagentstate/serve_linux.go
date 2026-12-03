@@ -50,7 +50,18 @@ func Listen() (*os.File, error) {
 func Serve(ctx context.Context, listener *os.File, read func(context.Context) Answer, log *slog.Logger) error {
 	defer listener.Close()
 
-	fd := int(listener.Fd())
+	// THE DESCRIPTOR WITHOUT Fd(), which puts the socket back into blocking mode: an accept
+	// whose connection went between the poll and it would then wait for the next, and the
+	// service would see neither its stop nor anything else until one came.
+	raw, err := listener.SyscallConn()
+	if err != nil {
+		return fmt.Errorf("guestagentstate: reach the listener: %w", err)
+	}
+
+	fd := -1
+	if err := raw.Control(func(d uintptr) { fd = int(d) }); err != nil {
+		return fmt.Errorf("guestagentstate: reach the listener: %w", err)
+	}
 
 	for ctx.Err() == nil {
 		ready, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, acceptPollMillis)

@@ -105,6 +105,42 @@ func TestAWorkspacesShowSaysWhatItsAgentIsDoingAsItsGuestReportsIt(t *testing.T)
 	}
 }
 
+// endingWorkspaces is the backend whose read of an agent ends the asker's grant, as a
+// revocation arriving while the guest is asked would.
+type endingWorkspaces struct {
+	*fakeWorkspaces
+
+	grant interface{ End() }
+}
+
+func (e *endingWorkspaces) AgentState(context.Context, workspace.Workspace) api.AgentState {
+	e.grant.End()
+
+	return api.AgentState{Read: apiwire.AgentRead, Session: "up", State: "working"}
+}
+
+// A GRANT THAT ENDS WHILE THE GUEST IS ASKED IS SHOWN NOTHING OF THE WORKSPACE: the request
+// bound to it has ended, and what was read for it is not answered.
+func TestAGrantThatEndsDuringTheAgentsReadIsShownNothing(t *testing.T) {
+	t.Parallel()
+
+	g := person(t, "")
+	ws := &endingWorkspaces{fakeWorkspaces: backend(), grant: g}
+	a := workspacesAPI(t, ws)
+
+	ctx, cancel := g.Bind(t.Context())
+	defer cancel()
+
+	got, refused := a.Workspaces().Get(ctx, g, wsID(1))
+	if refused == nil || got.ID != "" {
+		t.Fatalf("a grant that ended during the read was shown %+v (%v)", got, refused)
+	}
+
+	if refused.Status != http.StatusServiceUnavailable {
+		t.Errorf("refused %d, want 503", refused.Status)
+	}
+}
+
 // A BACKEND THAT CANNOT READ AN AGENT SHOWS IT UNKNOWN, never not running, and the
 // workspace is shown all the same.
 func TestABackendWithoutAnAgentReaderShowsItUnknown(t *testing.T) {

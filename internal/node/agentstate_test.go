@@ -50,7 +50,10 @@ func (p *agentGuestProvider) DialGuest(_ context.Context, instance string, port 
 		p.asked <- req
 
 		if err == nil && req == guestagentstate.RequestState+"\n" {
-			_, _ = io.WriteString(far, p.line)
+			// ITS ERROR IS THE PLANE'S CLOSE: what the test asserts is what the plane read.
+			if _, err := io.WriteString(far, p.line); err != nil {
+				return
+			}
 		}
 	}()
 
@@ -96,6 +99,86 @@ func TestAnAgentStateStreamAsksAWorkspaceHereItsOneRequest(t *testing.T) {
 	if want := fmt.Sprintf("billet-%s:%d", compute, guestagentstate.Port); len(p.dials) != 1 || p.dials[0] != want {
 		t.Errorf("dialled %v, want %s", p.dials, want)
 	}
+
+	// THE PLANE ONLY READS: a write on the stream it was handed never reaches the guest.
+	if n, err := stream.Write([]byte("freeze\n")); n != 0 || !errors.Is(err, errReadOnly) {
+		t.Errorf("a write on the plane's stream: %d, %v, want refused", n, err)
+	}
+}
+
+// stalledStream is a guest's connection whose reads and writes never finish until it is
+// closed.
+type stalledStream struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (s *stalledStream) Read([]byte) (int, error) {
+	<-s.closed
+
+	return 0, io.EOF
+}
+
+func (s *stalledStream) Write([]byte) (int, error) {
+	<-s.closed
+
+	return 0, io.ErrClosedPipe
+}
+
+func (s *stalledStream) Close() error {
+	s.once.Do(func() { close(s.closed) })
+
+	return nil
+}
+
+// stallingProvider dials a guest whose connection takes no write.
+type stallingProvider struct {
+	*fakeProvider
+
+	stream *stalledStream
+}
+
+func (p *stallingProvider) DialGuest(context.Context, string, int) (io.ReadWriteCloser, error) {
+	return p.stream, nil
+}
+
+// A REQUEST THE GUEST NEVER TAKES ENDS WITH THE OPEN: the node's write is bounded by the
+// open's context, the connection is closed under it, and the open is refused, never held.
+func TestAnAgentStateRequestTheGuestNeverTakesEndsWithTheOpen(t *testing.T) {
+	t.Parallel()
+
+	compute := strings.Repeat("a", workspace.IDLength)
+
+	a, host := newAllocatorWithHost(t)
+	p := &stallingProvider{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker},
+		stream: &stalledStream{closed: make(chan struct{})}}
+	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}, host,
+		&fakeJIT{setID: 7}, p, nil)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := r.OpenStream(ctx, nodeapi.StreamOpen{Kind: nodeapi.StreamWorkspaceAgent, Compute: compute})
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if got := refusalCode(t, err); got != nodeapi.StreamUnavailable {
+			t.Errorf("refused %s, want %s", got, nodeapi.StreamUnavailable)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the open was held by a write the guest never took")
+	}
+
+	select {
+	case <-p.stream.closed:
+	default:
+		t.Error("the guest's connection was left open")
+	}
 }
 
 // ONLY A WORKSPACE'S, AND THE PROVIDER'S WORDS NEVER CROSS: a job's lease, a golden build
@@ -121,6 +204,8 @@ func TestAnAgentStateStreamIsOnlyAWorkspacesAndSaysNothingTheProviderSaid(t *tes
 			want: nodeapi.StreamNoListener, dials: 1},
 		"not yet released": {open: here, dial: fmt.Errorf("/srv/jail/x: %w", provider.ErrWorkspaceNotRunning),
 			want: nodeapi.StreamNotRunning, dials: 1},
+		"not a workspace's jail": {open: here, dial: fmt.Errorf("/srv/jail/x: %w", provider.ErrNotWorkspace),
+			want: nodeapi.StreamNotFound, dials: 1},
 		"anything else": {open: here, dial: errors.New("/srv/jail/x: vsock refused 10.0.0.7"),
 			want: nodeapi.StreamUnavailable, dials: 1},
 	} {

@@ -82,7 +82,8 @@ func TestReadAnswerIsStrict(t *testing.T) {
 		"not an object":  `["up"]`,
 		"refused":        `{"session":"up","state":"none","event":"Stop"}`,
 		"missing state":  `{"session":"up"}`,
-		"past its bound": `{"session":"up","state":"none","at":"` + strings.Repeat("x", maxLine) + `"}`,
+		// A VALID ANSWER PADDED PAST THE BOUND: only the bound refuses it.
+		"past its bound": `{"session":"up","state":"none"}` + strings.Repeat(" ", maxLine),
 	} {
 		_, err := ReadAnswer(strings.NewReader(line + "\n"))
 		if !errors.Is(err, ErrMalformed) {
@@ -154,8 +155,9 @@ func TestTheExchangeAnswersStateAndNothingElse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := ReadAnswer(asker); err == nil {
-		t.Error("a request that is not state was read as an answer")
+	// NOTHING AT ALL IS WRITTEN: the asker reads the end of the stream and no byte.
+	if got, err := io.ReadAll(asker); err != nil || len(got) != 0 {
+		t.Errorf("a request that is not state was answered %q (%v)", got, err)
 	}
 
 	if err := <-served; err == nil {
@@ -186,8 +188,8 @@ func TestReplyWritesNothingCheckRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := ReadAnswer(asker); err == nil {
-		t.Error("an answer Check refuses reached the asker")
+	if got, err := io.ReadAll(asker); err != nil || len(got) != 0 {
+		t.Errorf("an answer Check refuses reached the asker as %q (%v)", got, err)
 	}
 
 	if err := <-served; !errors.Is(err, ErrMalformed) {
@@ -233,6 +235,15 @@ func TestReadRecordSaysOnlyWhatItCanRead(t *testing.T) {
 		"a time that does not parse": {`{"state":"working","at":"soon"}`, read{StateWorking, "", ""}},
 		"a state outside the set":    {`{"state":"idle","at":"2026-12-02T09:00:00Z"}`, read{StateUnknown, "", ""}},
 		"an unknown member":          {`{"state":"working","pid":7}`, read{StateUnknown, "", ""}},
+		"a second object after it": {`{"state":"working"}{"state":"finished"}`, read{StateUnknown, "", ""}},
+		"bytes after it":           {`{"state":"finished"}garbage`, read{StateUnknown, "", ""}},
+		"a member twice":           {`{"state":"working","state":"finished"}`, read{StateUnknown, "", ""}},
+		"a member in another case": {`{"State":"finished"}`, read{StateUnknown, "", ""}},
+		"a null member":            {`{"state":"finished","event":null}`, read{StateUnknown, "", ""}},
+		"a year past 9999 in UTC": {`{"state":"finished","event":"Stop","at":"9999-12-31T23:59:59-01:00"}`,
+			read{StateFinished, EventStop, ""}},
+		"a year before 0 in UTC": {`{"state":"finished","at":"0000-01-01T00:00:00+01:00"}`,
+			read{StateFinished, "", ""}},
 		"not JSON":                   {`working`, read{StateUnknown, "", ""}},
 		"past its bound": {`{"state":"working","message":"` + strings.Repeat("x", MaxRecord) + `"}`,
 			read{StateUnknown, "", ""}},

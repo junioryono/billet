@@ -19,10 +19,12 @@ import (
 // answers, and what comes back is the guest's word, read here strictly and bounded, and
 // shown only as its. It decides nothing here; a scheduled run may end on it (#1321).
 //
-// A READ NEVER FAILS A WORKSPACE'S SHOW: anything it cannot read is an unknown read with a
-// reason from a closed set, never an error, and never an agent that is not running. Reads
-// of one compute within agentReadFresh share one answer, and reads made while one is asked
-// wait on it, so viewers that poll a workspace ask its guest once.
+// A READ NEVER FAILS OR HOLDS A WORKSPACE'S SHOW: anything it cannot read is an unknown
+// read with a reason from a closed set, never an error and never an agent that is not
+// running, and every reader is answered by its read's deadline whatever the read itself
+// is still waiting on. Reads of one compute within agentReadFresh share one answer, and
+// reads made while one is asked wait on it, so viewers that poll a workspace ask its guest
+// once; at most agentAsksAtOnce computes are asked at once.
 type agentReader struct {
 	computes checkoutComputes
 	plane    previewStreams
@@ -43,20 +45,27 @@ type agentAnswer struct {
 	at    time.Time
 }
 
-// agentAsk is a read under way, which every reader of its compute waits on.
+// agentAsk is a read under way, which every reader of its compute waits on until its
+// deadline.
 type agentAsk struct {
-	done  chan struct{}
-	state api.AgentState
+	done     chan struct{}
+	state    api.AgentState
+	deadline time.Time
 }
 
 const (
 	// agentReadWait bounds one read: the relay's open and the guest's one line, which its
 	// own bound limits, short, since a person's show waits on it.
 	agentReadWait = 3 * time.Second
+	// agentReadGrace is how long past a read's bound its readers wait for it to say so
+	// itself, before they are answered unknown without it.
+	agentReadGrace = 500 * time.Millisecond
 	// agentReadFresh is how long one read answers every reader of its compute.
 	agentReadFresh = 2 * time.Second
-	// agentAnswersKept bounds the answers kept before the stale ones are let go.
+	// agentAnswersKept bounds the answers kept.
 	agentAnswersKept = 256
+	// agentAsksAtOnce bounds the computes asked at once.
+	agentAsksAtOnce = 64
 )
 
 // newAgentReader is the reader over the ledger's computes and the plane's relay.
@@ -72,6 +81,15 @@ func (r *agentReader) freshness() time.Duration {
 	}
 
 	return agentReadFresh
+}
+
+// bound is how long one read may take.
+func (r *agentReader) bound() time.Duration {
+	if r.wait > 0 {
+		return r.wait
+	}
+
+	return agentReadWait
 }
 
 // unknownAgent is an unknown read for why.
@@ -97,7 +115,15 @@ func (r *agentReader) read(ctx context.Context, ws workspace.Workspace) api.Agen
 
 	ask, under := r.asking[compute]
 	if !under {
-		ask = &agentAsk{done: make(chan struct{})}
+		// AS MANY COMPUTES ASKED AT ONCE AS THE BOUND, and a reader past it is answered at
+		// once: each read holds a relay stream and a goroutine until its own bound.
+		if len(r.asking) >= agentAsksAtOnce {
+			r.mu.Unlock()
+
+			return unknownAgent(apiwire.AgentWhyBusy)
+		}
+
+		ask = &agentAsk{done: make(chan struct{}), deadline: time.Now().Add(r.bound() + agentReadGrace)}
 		r.asking[compute] = ask
 
 		// ITS OWN BOUND, NOT ITS CALLER'S: a reader that went away never ends the read the
@@ -107,9 +133,16 @@ func (r *agentReader) read(ctx context.Context, ws workspace.Workspace) api.Agen
 
 	r.mu.Unlock()
 
+	// EVERY READER IS ANSWERED BY THE READ'S DEADLINE, even one whose read waits on a relay
+	// that does not honour its context.
+	timer := time.NewTimer(time.Until(ask.deadline))
+	defer timer.Stop()
+
 	select {
 	case <-ask.done:
 		return ask.state
+	case <-timer.C:
+		return unknownAgent(apiwire.AgentWhyUnreachable)
 	case <-ctx.Done():
 		return unknownAgent(apiwire.AgentWhyUnreachable)
 	}
@@ -124,32 +157,41 @@ func (r *agentReader) ask(ctx context.Context, compute string, ask *agentAsk) {
 
 	ask.state = state
 	delete(r.asking, compute)
+	r.keep(compute, state)
 
+	close(ask.done)
+}
+
+// keep records compute's answer, first letting go of every stale one and, while the
+// answers kept are still at their bound, of the oldest. The caller holds mu.
+func (r *agentReader) keep(compute string, state api.AgentState) {
 	now := r.now()
 
 	if len(r.answered) >= agentAnswersKept {
-		for id, a := range r.answered {
-			if now.Sub(a.at) >= r.freshness() {
+		for id := range r.answered {
+			if now.Sub(r.answered[id].at) >= r.freshness() {
 				delete(r.answered, id)
 			}
 		}
 	}
 
-	if len(r.answered) < agentAnswersKept {
-		r.answered[compute] = agentAnswer{state: state, at: now}
+	for len(r.answered) >= agentAnswersKept {
+		oldest, at := "", now
+		for id := range r.answered {
+			if r.answered[id].at.Before(at) || oldest == "" {
+				oldest, at = id, r.answered[id].at
+			}
+		}
+
+		delete(r.answered, oldest)
 	}
 
-	close(ask.done)
+	r.answered[compute] = agentAnswer{state: state, at: now}
 }
 
 // readOnce asks compute's guest over its node's relay, within the reader's bound.
 func (r *agentReader) readOnce(ctx context.Context, compute string) api.AgentState {
-	wait := r.wait
-	if wait <= 0 {
-		wait = agentReadWait
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, wait)
+	ctx, cancel := context.WithTimeout(ctx, r.bound())
 	defer cancel()
 
 	cmp, err := r.computes.WorkspaceCompute(ctx, compute)

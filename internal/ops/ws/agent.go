@@ -52,6 +52,8 @@ func agentWhyWords(why string) string {
 		return "its node or its guest could not be reached just now"
 	case apiwire.AgentWhyUnreadable:
 		return "its guest's answer could not be read"
+	case apiwire.AgentWhyBusy:
+		return "the control plane is asking as many guests as it asks at once; ask again"
 	default:
 		return "the control plane could not say (" + strconv.Quote(why) + ")"
 	}
@@ -73,7 +75,7 @@ func agentSessionWords(session string) string {
 func agentStateWords(state string) string {
 	switch state {
 	case "none":
-		return "no hook of it has run"
+		return "no record of its hooks is present"
 	case "working":
 		return "working"
 	case "waiting":

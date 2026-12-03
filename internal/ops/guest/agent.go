@@ -735,24 +735,96 @@ func agentAnswer(c agentStartConfig) func(context.Context) guestagentstate.Answe
 // agentRecord is the hooks' record's name in the agent's state directory.
 const agentRecord = "state.json"
 
-// agentSessionOf is whether the agent's tmux session is there, asked as its account of its
-// own tmux server: unknown for an account that cannot be read or a tmux that cannot say.
+// agentSessionBound bounds the one tmux question a state's answer asks, well inside the
+// exchange's own bound.
+const agentSessionBound = 2 * time.Second
+
+// maxSessionList bounds what tmux's list of sessions is read to.
+const maxSessionList = 16 << 10
+
+// agentSessionOf is whether the agent's tmux session is there, as the guest can prove it.
+// DOWN ONLY ON A PROOF: no socket of the agent's own tmux server, which only its start
+// makes, or a list of that server's sessions, which tmux answered, without the agent's. A
+// server that ended and left its socket is asked, fails to answer, and is unknown.
+// Anything else (an account that cannot be read, a socket that cannot be looked at, a tmux
+// that answers with an error, which it also does for a connection refused or denied) is
+// unknown, never down.
 func agentSessionOf(ctx context.Context, c agentStartConfig) guestagentstate.Session {
+	switch _, err := os.Lstat(c.socket()); {
+	case errors.Is(err, iofs.ErrNotExist):
+		return guestagentstate.SessionDown
+	case err != nil:
+		return guestagentstate.SessionUnknown
+	}
+
 	account, err := agentAccount(c.user)
 	if err != nil {
 		return guestagentstate.SessionUnknown
 	}
 
-	environment := []string{"HOME=" + account.home, "USER=" + account.name, "LOGNAME=" + account.name, agentPath}
+	ctx, cancel := context.WithTimeout(ctx, agentSessionBound)
+	defer cancel()
 
-	switch running, err := agentRunning(ctx, c, account, environment); {
-	case err != nil:
-		return guestagentstate.SessionUnknown
-	case running:
-		return guestagentstate.SessionUp
-	default:
-		return guestagentstate.SessionDown
+	return sessionFrom(listAgentSessions(ctx, c, account))
+}
+
+// listAgentSessions is the names of the agent's own tmux server's sessions, one a line,
+// asked as the account whose server it is.
+func listAgentSessions(ctx context.Context, c agentStartConfig, account agentUser) ([]byte, error) {
+	//nolint:gosec // G204: the image's own tmux, its socket and a fixed format.
+	cmd := exec.CommandContext(ctx, c.tmux, "-S", c.socket(), "list-sessions", "-F", "#{session_name}")
+	cmd.Env = []string{"HOME=" + account.home, "USER=" + account.name, "LOGNAME=" + account.name, agentPath}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: account.credential()}
+
+	out := &cappedBuffer{limit: maxSessionList}
+	cmd.Stdout = out
+
+	if err := cmd.Run(); err != nil {
+		return nil, err
 	}
+
+	if out.over {
+		return nil, errors.New("tmux's list of sessions is past its bound")
+	}
+
+	return out.b.Bytes(), nil
+}
+
+// sessionFrom is what a list of sessions says of the agent's: up when it names the
+// agent's session exactly, down when tmux answered a list without it, and unknown when
+// tmux did not answer one.
+func sessionFrom(list []byte, err error) guestagentstate.Session {
+	if err != nil {
+		return guestagentstate.SessionUnknown
+	}
+
+	for line := range strings.Lines(string(list)) {
+		if strings.TrimSuffix(line, "\n") == agentSession {
+			return guestagentstate.SessionUp
+		}
+	}
+
+	return guestagentstate.SessionDown
+}
+
+// cappedBuffer keeps at most limit bytes and says whether more came.
+type cappedBuffer struct {
+	b     bytes.Buffer
+	limit int
+	over  bool
+}
+
+func (w *cappedBuffer) Write(p []byte) (int, error) {
+	if room := w.limit - w.b.Len(); len(p) > room {
+		w.over = true
+		w.b.Write(p[:max(room, 0)])
+
+		return len(p), nil
+	}
+
+	w.b.Write(p)
+
+	return len(p), nil
 }
 
 // The states an agent's hooks report (#519): what the dashboard shows of it, labelled

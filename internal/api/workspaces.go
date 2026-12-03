@@ -255,6 +255,14 @@ func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (Wo
 	resp := workspaceResponse(&ws)
 	resp.Agent = o.agentOf(ctx, ws)
 
+	// A REQUEST THAT ENDED WHILE ITS GUEST WAS ASKED IS ANSWERED NOTHING OF THE WORKSPACE: its
+	// grant may have ended (a revocation, a proxy's token expiring), and the answer was read
+	// for it before. THE GRANT ITSELF IS ASKED, since its end reaches a request bound to it
+	// only on a goroutine of its own.
+	if ctx.Err() != nil || !g.Holds() {
+		return WorkspaceResponse{}, refuseUnreadable
+	}
+
 	return resp, nil
 }
 

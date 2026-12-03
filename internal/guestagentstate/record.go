@@ -4,12 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"time"
 
-	"golang.org/x/sys/unix"
+	"github.com/junioryono/billet/internal/regularfile"
 )
 
 // record is the hooks' record as `billet guest agent report` writes it: its own words,
@@ -21,11 +20,17 @@ type record struct {
 	At      string `json:"at"`
 }
 
+// recordMembers are the record's members, as the hooks' writer spells them.
+var recordMembers = map[string]bool{"state": true, "event": true, "message": true, "at": true}
+
 // ReadRecord is what the hooks' record at path says, in an answer's words: StateNone when
-// there is no record, StateUnknown when there is one this cannot read (not a regular file,
-// a link, past MaxRecord, not the record's JSON, or a state outside the hooks' three).
-// NO LINK IS FOLLOWED and no FIFO waited on: the record's directory is the agent's
-// account's, which could put either in its place, and root reads it.
+// there is no record, StateUnknown when there is one this cannot read (not a regular file
+// on an ordinary filesystem, a link, past MaxRecord, anything but exactly one object of the
+// record's members each once, or a state outside the hooks' three).
+//
+// THROUGH THE ONE OPEN THAT OPENS NO DEVICE AND WAITS ON NO FIFO (regularfile), with no
+// link followed at the record's name: its directory is the agent's account's, which could
+// put any of those in its place, and root reads it.
 func ReadRecord(path string) (State, string, string) {
 	raw, err := readRegular(path)
 
@@ -36,12 +41,8 @@ func ReadRecord(path string) (State, string, string) {
 		return StateUnknown, "", ""
 	}
 
-	var r record
-
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-
-	if err := dec.Decode(&r); err != nil {
+	r, ok := decodeRecord(raw)
+	if !ok {
 		return StateUnknown, "", ""
 	}
 
@@ -55,41 +56,77 @@ func ReadRecord(path string) (State, string, string) {
 		event = EventOther
 	}
 
+	// A TIME AN ANSWER CAN CARRY, OR NONE: one outside years 0 to 9999 once in UTC would make
+	// an answer Check refuses, and lose the session's answer with it.
 	at := ""
 	if t, err := time.Parse(time.RFC3339Nano, r.At); err == nil && !t.IsZero() {
 		at = t.UTC().Truncate(time.Second).Format(time.RFC3339)
+		if (Answer{Session: SessionUnknown, State: state, At: at}).Check() != nil {
+			at = ""
+		}
 	}
 
 	return state, event, at
 }
 
-// readRegular reads path, a regular file reached without following a link at its last
-// component, of at most MaxRecord bytes.
-func readRegular(path string) ([]byte, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, os.ErrNotExist
+// decodeRecord is raw as exactly one record: one object naming only a record's members,
+// each once and exactly as spelled, none null, and nothing after it but white space.
+func decodeRecord(raw []byte) (record, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return record{}, false
+	}
+
+	seen := map[string]bool{}
+
+	for dec.More() {
+		tok, err := dec.Token()
+
+		key, ok := tok.(string)
+		if err != nil || !ok || seen[key] || !recordMembers[key] {
+			return record{}, false
 		}
 
-		return nil, fmt.Errorf("guestagentstate: open the record: %w", err)
+		seen[key] = true
+
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return record{}, false
+		}
 	}
 
-	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return record{}, false
+	}
 
-	st, err := f.Stat()
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return record{}, false
+	}
+
+	strict := json.NewDecoder(bytes.NewReader(raw))
+	strict.DisallowUnknownFields()
+
+	var r record
+	if err := strict.Decode(&r); err != nil {
+		return record{}, false
+	}
+
+	return r, true
+}
+
+// readRegular reads path, a regular file on an ordinary filesystem reached without
+// following a link at its last component, of at most MaxRecord bytes.
+func readRegular(path string) ([]byte, error) {
+	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if err != nil {
-		return nil, fmt.Errorf("guestagentstate: stat the record: %w", err)
+		return nil, err
 	}
-
-	if !st.Mode().IsRegular() {
-		return nil, errors.New("guestagentstate: the record is not a regular file")
-	}
+	defer f.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(f, MaxRecord+1))
 	if err != nil {
-		return nil, fmt.Errorf("guestagentstate: read the record: %w", err)
+		return nil, err
 	}
 
 	if len(raw) > MaxRecord {

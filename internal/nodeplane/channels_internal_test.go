@@ -575,11 +575,15 @@ func TestAnAgentStateStreamGoesOnlyToAProcessThatAsksIt(t *testing.T) {
 	p.nodes["n1"].wireVersion = nodeapi.VersionAgentState - 1
 	p.publishRegistration(p.nodes["n1"])
 
-	c, _ := dialled(t, "incarnation-1")
+	c, node := dialled(t, "incarnation-1")
 	p.channels.install(t.Context(), interactive, c, p.registrationOf("n1"))
 
 	if _, err := p.OpenNodeStream(t.Context(), "n1", open); !errors.Is(err, ErrChannelTooOld) {
 		t.Errorf("an agent's state stream to a process below its wire answered %v, want ErrChannelTooOld", err)
+	}
+
+	if n := node.opens.Load(); n != 0 {
+		t.Errorf("a process below the wire was sent %d opens, want none", n)
 	}
 
 	p = aPlaneWithNode()

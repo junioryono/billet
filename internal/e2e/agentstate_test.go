@@ -49,7 +49,12 @@ func (o *ownerStack) serveAgentState(t *testing.T, id string, answer func() gues
 		defer answering.Done()
 		defer conn.Close()
 
-		_ = guestagentstate.Reply(t.Context(), conn, func(context.Context) guestagentstate.Answer { return answer() })
+		// ITS ERROR IS THE ASKER'S CLOSE: what the test asserts is what the show says.
+		if err := guestagentstate.Reply(t.Context(), conn, func(context.Context) guestagentstate.Answer {
+			return answer()
+		}); err != nil {
+			return
+		}
 	})
 }
 

@@ -3,8 +3,10 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"syscall"
+	"time"
 
 	"github.com/junioryono/billet/internal/guestagentstate"
 	"github.com/junioryono/billet/internal/guestattach"
@@ -157,12 +159,14 @@ func (r *Runner) openWorkspaceAgent(ctx context.Context, open nodeapi.StreamOpen
 			return nil, refuse(nodeapi.StreamNoListener, "nothing in the workspace is serving its agent's state")
 		case errors.Is(err, provider.ErrWorkspaceNotRunning):
 			return nil, refuse(nodeapi.StreamNotRunning, "the workspace could not be proved running yet")
+		case errors.Is(err, provider.ErrNotWorkspace):
+			return nil, refuse(nodeapi.StreamNotFound, "this node runs no such workspace")
 		default:
 			return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
 		}
 	}
 
-	if err := guestagentstate.Ask(stream); err != nil {
+	if err := askAgentState(ctx, stream); err != nil {
 		_ = stream.Close()
 
 		r.log.Info("could not ask a workspace's guest what its agent is doing", "compute", open.Compute,
@@ -171,8 +175,41 @@ func (r *Runner) openWorkspaceAgent(ctx context.Context, open nodeapi.StreamOpen
 		return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
 	}
 
-	return stream, nil
+	// THE PLANE ONLY READS: the guest's one request is this node's, and anything the plane
+	// sent would end the stream rather than reach the guest.
+	return readOnlyStream{stream}, nil
 }
+
+// agentAskBound bounds the node's write of the one request.
+const agentAskBound = 5 * time.Second
+
+// askAgentState writes the one request on stream, within agentAskBound and the open's own
+// context: a write that does not finish closes the stream, which the caller then refuses.
+func askAgentState(ctx context.Context, stream io.ReadWriteCloser) error {
+	ctx, cancel := context.WithTimeout(ctx, agentAskBound)
+	defer cancel()
+
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+	defer stop()
+
+	if err := guestagentstate.Ask(stream); err != nil {
+		return err
+	}
+
+	if !stop() {
+		return fmt.Errorf("the request was written as the open ended: %w", context.Cause(ctx))
+	}
+
+	return nil
+}
+
+// readOnlyStream is a guest's stream the plane may read and close and never write to.
+type readOnlyStream struct{ io.ReadWriteCloser }
+
+// errReadOnly is a write to a stream the plane only reads.
+var errReadOnly = errors.New("node: the plane only reads this stream")
+
+func (readOnlyStream) Write([]byte) (int, error) { return 0, errReadOnly }
 
 // openWorkspacePort reaches one of a workspace's preview ports, from inside its own
 // network namespace: the provider refuses any port the workspace does not permit, and

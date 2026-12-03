@@ -275,14 +275,21 @@ func Ask(stream io.Writer) error {
 type deadliner interface{ SetDeadline(t time.Time) error }
 
 // Reply reads one request from stream and answers it with what read says: the service's
-// half of one exchange, bounded by ExchangeBound where the stream can be. A request that
-// is not "state" is answered with nothing, which the asker reads as could-not-tell.
+// half of one exchange. ONE DEADLINE FOR ALL OF IT, ExchangeBound from its start, on the
+// stream where it can be bounded and on read's context, so a late request and a slow read
+// never hold the service past it. A request that is not "state" is answered with nothing,
+// which the asker reads as could-not-tell.
 func Reply(ctx context.Context, stream io.ReadWriter, read func(context.Context) Answer) error {
+	deadline := time.Now().Add(ExchangeBound)
+
 	if d, ok := stream.(deadliner); ok {
-		if err := d.SetDeadline(time.Now().Add(ExchangeBound)); err != nil {
+		if err := d.SetDeadline(deadline); err != nil {
 			return fmt.Errorf("guestagentstate: bound the exchange: %w", err)
 		}
 	}
+
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 
 	line, err := readLine(bufio.NewReaderSize(stream, maxRequest+1), maxRequest)
 	if err != nil {
@@ -292,9 +299,6 @@ func Reply(ctx context.Context, stream io.ReadWriter, read func(context.Context)
 	if string(line) != RequestState {
 		return errors.New("guestagentstate: a request that is not one the service answers")
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, ExchangeBound)
-	defer cancel()
 
 	out, err := read(ctx).encode()
 	if err != nil {

@@ -23,7 +23,7 @@ func TestAShowSaysWhatItsAgentIsDoingAsItsGuestsWord(t *testing.T) {
 			says: []string{"its session is up", "finished responding", `hook "Stop"`, `"2026-12-02T09:30:00Z"`,
 				"as its guest reports it"}},
 		"none started": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "down", State: "none"},
-			says: []string{"no session of it is running", "no hook of it has run", "as its guest reports it"},
+			says: []string{"no session of it is running", "no record of its hooks is present", "as its guest reports it"},
 			not:  []string{"hook \""}},
 		"an older node": {agent: apiwire.AgentState{Read: apiwire.AgentUnknown, Why: apiwire.AgentWhyNodeTooOld},
 			says: []string{"unknown:", "upgrades the node"}, not: []string{"not running", "as its guest reports it"}},
