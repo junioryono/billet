@@ -90,7 +90,6 @@ func TestADeclarationGivesItsGoldenWhatItDeclares(t *testing.T) {
 	if !slices.Equal(refs, []string{"v1"}) {
 		t.Errorf("the declaration was read at %q, want the ref asked", refs)
 	}
-
 }
 
 // A DECLARATION THAT READS IS NOT YET RECORDED: no node of this release builds an
@@ -199,6 +198,14 @@ func TestADeclarationIsHeldToTheConfiguration(t *testing.T) {
 
 	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, ""); !errors.Is(err, alloc.ErrWorkspaceRefused) {
 		t.Errorf("a build reaching past the ceiling beside a request's network = %v", err)
+	}
+	// AND SO IS A DECLARED NETWORK PAST IT: it is recorded within the application either way.
+	h = newNetworkHarness(t, ceiling)
+	h.declares(strings.Replace(appDeclaration, "preview_ports: [3000]", "preview_ports: [8080]", 1))
+
+	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, ""); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
+		!strings.Contains(err.Error(), "the golden's default") {
+		t.Errorf("a declared network past the ceiling beside a request's network = %v", err)
 	}
 }
 

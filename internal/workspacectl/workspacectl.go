@@ -1044,13 +1044,19 @@ func admitDeclaration(ctx context.Context, cfg *config.WorkspacesConfig, access 
 			req.Scope, err)
 	}
 
-	if req.Network == nil && spec.Network != nil {
-		req.Network = &workspace.Network{Allow: slices.Clone(spec.Network.Egress),
+	// THE DECLARATION'S NETWORK IS HELD TO THE CEILING WHATEVER THE REQUEST NAMES: it is
+	// recorded within the application either way, and nothing recorded goes unchecked.
+	if spec.Network != nil {
+		declared := &workspace.Network{Allow: slices.Clone(spec.Network.Egress),
 			PreviewPorts: slices.Clone(spec.Network.PreviewPorts)}
 
-		if err := checkWithin(cfg, req.Network); err != nil {
+		if err := checkWithin(cfg, declared); err != nil {
 			return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's network, the golden's default: %w",
 				alloc.ErrWorkspaceRefused, req.Scope, err)
+		}
+
+		if req.Network == nil {
+			req.Network = declared
 		}
 	}
 
