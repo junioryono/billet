@@ -36,7 +36,7 @@ import (
 //
 // NO RENAME: a claim goes back to the trash under its claim's name, which encodes the name the
 // entry had, so the purge can settle it again (settleableName) and the builder's teardown still
-// finds it there (claimedIn). A positive refusal (another namespace, a name outside the grammar,
+// finds it there (trashMayHold, claimCarries). A positive refusal (another namespace, a name outside the grammar,
 // a child) returns it untouched and is reported; an answer that cannot be read leaves it in the
 // pool, marked, for this client's next pass to finish (finishOwnTrashClaims), as it finishes one
 // a crash left; a claim of this client's in the pool with no mark (a person's restore, or a
@@ -47,10 +47,6 @@ const trashClaimPrefix = "billet-trashclaim-"
 
 // claimActiveKey is the image metadata a claim carries while its client works on it.
 const claimActiveKey = "billet.trash-claim"
-
-// claimMarkTries is how many times a claim's mark is asked for before its claim is left in the
-// pool unmarked: setting it is idempotent, so a later success proves it.
-const claimMarkTries = 3
 
 // claimer is the identity a client claims trash entries under: its claim owner, else its map
 // owner, else none, and then it claims nothing.
@@ -115,15 +111,6 @@ func settleableName(name string) (string, bool) {
 	_, _, original, ok := parseTrashClaim(name)
 
 	return original, ok
-}
-
-// claimedIn reports whether names holds any client's claim of the entry named original.
-func claimedIn(names []string, original string) bool {
-	return slices.ContainsFunc(names, func(name string) bool {
-		_, _, of, ok := parseTrashClaim(name)
-
-		return ok && of == original
-	})
 }
 
 // claimCarries reports whether any purge's claim of the clone name in the pool listing images
@@ -291,22 +278,13 @@ func (c *Client) settleCarriedGenerations(ctx context.Context, name, id string) 
 		return false, fmt.Errorf("ceph: claim %s (%s/%s) from the trash: %w", name, pool, id, err)
 	}
 
-	// MARKED BEFORE ANYTHING ELSE, each try with a bound of its own after the restore's, and
-	// asked again, since a later answer proves the mark. A mark that fails stays in the pool,
-	// never the trash: it may have landed, and a marked claim a person restores from the trash
-	// would be taken for this client's. In the pool, recovery finishes it if it is marked and
-	// says it if it is not.
-	var markErr error
-
-	for range claimMarkTries {
-		if _, markErr = c.rbdCmd(pair, false, noBlocklist("image-meta", "set", handle, claimActiveKey,
-			"active")...); markErr == nil {
-			break
-		}
-	}
-
-	if markErr != nil {
-		return false, fmt.Errorf("ceph: mark the claim %s, which stays in the pool: %w", handle, markErr)
+	// MARKED BEFORE ANYTHING ELSE, ONCE, with a bound of its own after the restore's. A mark that
+	// fails stays in the pool, never the trash, and is not asked again: it may land late, after
+	// a later unmark, and a marked claim a person restores from the trash would be taken for this
+	// client's. In the pool, recovery finishes it if it is marked and says it if it is not.
+	if _, err := c.rbdCmd(pair, false, noBlocklist("image-meta", "set", handle, claimActiveKey,
+		"active")...); err != nil {
+		return false, fmt.Errorf("ceph: mark the claim %s, which stays in the pool: %w", handle, err)
 	}
 
 	if err := c.finishTrashClaim(ctx, claim, id); err != nil {

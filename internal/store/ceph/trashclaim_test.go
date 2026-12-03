@@ -245,6 +245,10 @@ func (f *claimFake) snapVerb(args []string) ([]byte, error) {
 
 		entries := []entry{}
 		for snap, ns := range f.snaps[id] {
+			if ns != "user" && !slices.Contains(args, "--all") {
+				continue
+			}
+
 			entries = append(entries, entry{Name: snap, Namespace: map[string]string{"type": ns}})
 		}
 
@@ -786,25 +790,16 @@ func TestAClaimThatRoundTripsWhileAbsenceIsReadIsCaught(t *testing.T) {
 	}
 }
 
-// A MARK WHOSE EVERY ANSWER IS LOST STAYS IN THE POOL, NEVER THE TRASH (#1282): it may have landed,
-// and a marked claim a person restores from the trash would be taken for this client's. The next
-// pass finishes it; one lost answer is asked again and settles in the same pass.
+// A MARK WHOSE ANSWER IS LOST STAYS IN THE POOL, NEVER THE TRASH, AND IS NOT ASKED AGAIN (#1282): it
+// may have landed, or land after a later unmark, and a marked claim a person restores from the
+// trash would be taken for this client's. The next pass finishes it.
 func TestAMarkWhoseAnswerIsLostStaysInThePool(t *testing.T) {
 	t.Parallel()
-
-	once := newClaimFake()
-	once.trash[claimID] = claimBuilder
-	once.snaps[claimID] = map[string]string{claimGen: "user"}
-	once.markLostAnswers = 1
-
-	if n, err := claimClient(t, once, claimOwner).PurgeTrash(t.Context()); err != nil || n != 1 {
-		t.Fatalf("PurgeTrash with one lost answer = %d, %v, want the mark asked again and the entry purged", n, err)
-	}
 
 	f := newClaimFake()
 	f.trash[claimID] = claimBuilder
 	f.snaps[claimID] = map[string]string{claimGen: "user"}
-	f.markLostAnswers = claimMarkTries
+	f.markLostAnswers = 1
 
 	c := claimClient(t, f, claimOwner)
 
@@ -972,5 +967,69 @@ func TestAReplacementUnderTheClonesNameDoesNotProveItsGenerationGone(t *testing.
 
 	if err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen); err == nil {
 		t.Fatal("a generation a claim of the old image carries was proved gone by its replacement's listing")
+	}
+}
+
+// THE OLD CLONE IN THE TRASH UNDER ITS OWN NAME HOLDS ITS GENERATION'S ABSENCE, WHATEVER AN IMAGE MADE
+// AGAIN UNDER THE NAME LISTS (#1282).
+func TestTheOldCloneInTheTrashHoldsWhateverItsReplacementLists(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	c := claimClient(t, f, claimOwner)
+
+	f.pool[claimBuilder] = "relaunched"
+	f.snaps["relaunched"] = map[string]string{}
+	f.trash[claimID] = claimBuilder
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+
+	if err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen); err == nil {
+		t.Fatal("a generation the old clone in the trash carries was proved gone by its replacement's listing")
+	}
+}
+
+// A CLAIM'S NAME IN THE TRASH HOLDS NOTHING IT CANNOT CARRY (#1282): one under another id is
+// another image, and one whose listing by id has only an unrelated snapshot of the user namespace
+// does not carry the generation, so neither keeps the builder's teardown for ever.
+func TestAClaimInTheTrashHoldsOnlyWhatItMayCarry(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		id    string
+		snaps map[string]string
+	}{
+		"listed for another id":          {id: "ffffffffffffff", snaps: map[string]string{claimGen: "user"}},
+		"carrying an unrelated snapshot": {id: claimID, snaps: map[string]string{"before-upgrade": "user"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newClaimFake()
+			c := claimClient(t, f, claimOwner)
+
+			f.trash[tc.id] = c.trashClaimName(claimID, claimBuilder)
+			f.snaps[tc.id] = tc.snaps
+
+			if err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen); err != nil {
+				t.Fatalf("RemoveRootGeneration beside a claim that cannot carry %s = %v, want it proved absent", claimGen,
+					err)
+			}
+		})
+	}
+}
+
+// A CLONE WHOSE OWN LISTING LACKS THE GENERATION, WITH NOTHING ELSE OF IT ANYWHERE, IS PROVED (#1267,
+// #1282): the clone's own name in the pool is the listing just read, not a reason to hold.
+func TestAClonesOwnListingProvesItsGenerationGone(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	c := claimClient(t, f, claimOwner)
+
+	f.pool[claimBuilder] = claimID
+	f.snaps[claimID] = map[string]string{}
+
+	if err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen); err != nil {
+		t.Fatalf("RemoveRootGeneration of a generation its clone's own listing leaves out = %v, want it proved gone", err)
 	}
 }
