@@ -1584,6 +1584,29 @@ else
         a workspace's host could never be told what became of its clone"
 fi
 
+# BILLET_GUEST_AGENT_STATE_GATE_BEGIN
+# THE CODING AGENT'S STATE SERVICE (#1324): a unit of its own, root's, which only a
+# workspace's agent starts, so no target wants or requires it; a guest without it answers
+# its host nothing of what its agent is doing, which the host shows as unknown. A search
+# for what enables it that fails is no proof that nothing does.
+GUEST_AGENT_STATE_UNIT="$MNT/etc/systemd/system/billet-guest-agent-state.service"
+guest_agent_state_searched=0
+if guest_agent_state_enabled=$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" \( -path '*.wants/*' -o \
+	-path '*.requires/*' \) -name 'billet-guest-agent-state.service'); then
+	guest_agent_state_searched=1
+fi
+if [ -f "$GUEST_AGENT_STATE_UNIT" ] && [ ! -L "$GUEST_AGENT_STATE_UNIT" ] &&
+	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest agent serve' "$GUEST_AGENT_STATE_UNIT" &&
+	grep -Fxq 'Restart=always' "$GUEST_AGENT_STATE_UNIT" &&
+	! grep -q '^\[Install\]' "$GUEST_AGENT_STATE_UNIT" && ! grep -q '^User=' "$GUEST_AGENT_STATE_UNIT" &&
+	[ "$guest_agent_state_searched" = 1 ] && [ -z "$guest_agent_state_enabled" ]; then
+	pass "a workspace's coding agent has a state service of its own, root's, which only its agent starts"
+else
+	fail "no billet-guest-agent-state.service of its own running billet guest agent serve, enabled nowhere;
+        a workspace's host could never be told what its coding agent is doing"
+fi
+# BILLET_GUEST_AGENT_STATE_GATE_END
+
 # THE SECRETS' RECEIVER (#1008, ADR-043): a unit of its own, root's, which only a fork's
 # hold starts and waits for, so it is wanted by no target; a guest without it proves a
 # barrier revision that says it receives secrets, and every fork of its golden is refused.

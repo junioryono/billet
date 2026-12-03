@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 78
+	Version = 79
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1032,6 +1032,17 @@ const (
 	// not move.
 	VersionHomeSettle = 77
 
+	// VersionAgentState is the version from which a node opens a relay stream to a
+	// workspace's guest's coding agent's state service (StreamWorkspaceAgent, #1324): the
+	// node writes the one request it answers, and the plane reads the guest's answer, which
+	// says whether the agent's session is up and what its hooks last recorded.
+	//
+	// REPORTED, NEVER REFUSED: the plane opens the stream only to a process at this version,
+	// and shows a workspace on an older node as its agent's state unknown, never as an
+	// agent that is not running. A node below it refuses the kind as unknown, which the
+	// plane reads the same way. MinVersion does not move.
+	VersionAgentState = 78
+
 	// VersionTokenReceiver is the version from which a node hands a workspace's repository
 	// token to its guest's root receiver and never to its metadata (#1191, ADR-043), so the
 	// plane sends a command carrying a token only to a process at it: an older one would
@@ -1047,7 +1058,7 @@ const (
 	// WorkspaceResult.TokenUnsupported, which a node leaves out below this version, an older
 	// plane's strict decoder refusing it, and answers as the error it is. MinVersion does
 	// not move.
-	VersionTokenReceiver = 78
+	VersionTokenReceiver = 79
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

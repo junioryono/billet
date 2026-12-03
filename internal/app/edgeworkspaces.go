@@ -10,6 +10,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/api/apiwire"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/edge"
 	"github.com/junioryono/billet/internal/github"
@@ -26,6 +27,21 @@ type edgeWorkspaces struct {
 	req *workspacectl.Requests
 	// checkout reads what a workspace's checkout holds; nil is could-not-tell.
 	checkout func(ctx context.Context, ws workspace.Workspace) (api.Checkout, error)
+	// agent reads what a running workspace's coding agent is doing, as its guest reports it
+	// (#1324); nil is a control plane that serves no node wire to ask through.
+	agent func(ctx context.Context, ws workspace.Workspace) api.AgentState
+}
+
+var _ api.AgentStateReader = (*edgeWorkspaces)(nil)
+
+// AgentState is what ws's coding agent is doing, as its guest reports it, or why that is
+// unknown: never an error, so a show is never held by a guest.
+func (e *edgeWorkspaces) AgentState(ctx context.Context, ws workspace.Workspace) api.AgentState {
+	if e.agent == nil {
+		return unknownAgent(apiwire.AgentWhyNotOffered)
+	}
+
+	return e.agent(ctx, ws)
 }
 
 // errCheckoutUnread is every checkout a control plane that serves no node wire is
