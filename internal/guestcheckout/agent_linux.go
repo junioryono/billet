@@ -3,7 +3,6 @@
 package guestcheckout
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -68,26 +67,30 @@ func (a SystemdAgent) End(ctx context.Context) error {
 		prior = []byte("0\n")
 	}
 
-	until := strconv.FormatInt(time.Now().Add(SettledFor).Unix(), 10)
-	mine := []byte(until + "\n")
+	// NO AGENT RUNNING, decided under the lock that writes the marker, so no other reader ever
+	// sees a marker this settle would take back: it still holds a start queued at boot back,
+	// and says the settle ended nothing, so a refused removal starts nothing either; unless an
+	// earlier settle's start again never came, whose marker said it ended the agent, which is
+	// still owed its start.
+	empty, emptyErr := a.ended()
+	none := emptyErr == nil && empty
 
-	err = os.WriteFile(a.marker(), mine, 0o644) //nolint:gosec // G306: root's, read by root's start
+	until := strconv.FormatInt(time.Now().Add(SettledFor).Unix(), 10)
+	mine := until + "\n"
+
+	if none && !a.endedBefore(prior) {
+		mine = until + " " + settledIdle + "\n"
+	}
+
+	err = os.WriteFile(a.marker(), []byte(mine), 0o644) //nolint:gosec // G306: root's, read by root's start
 	unlock()
 
 	if err != nil {
 		return fmt.Errorf("guestcheckout: leave the settle's marker: %w", err)
 	}
 
-	// NO AGENT RUNNING: the marker still holds a start queued at boot back, and says the
-	// settle ended nothing, so a refused removal starts nothing either; unless an earlier
-	// settle's start again never came, whose marker said it ended the agent, which is still
-	// owed its start.
-	if empty, err := a.ended(); err == nil && empty {
-		if a.endedBefore(prior) {
-			return nil
-		}
-
-		return a.markIdle(mine, until)
+	if none {
+		return nil
 	}
 
 	// THE WHOLE CGROUP, the tmux server and every agent it holds: each is told to end, and
@@ -271,29 +274,6 @@ func (SystemdAgent) endedBefore(raw []byte) bool {
 	fields := strings.Fields(string(raw))
 
 	return len(fields) > 0 && (len(fields) < 2 || fields[1] != settledIdle)
-}
-
-// markIdle rewrites the marker End wrote (mine) to say its settle found no agent running,
-// unless something since marked the start it held back owed: a start queued at boot that
-// ran meanwhile is a start a refused removal gives back.
-func (a SystemdAgent) markIdle(mine []byte, until string) error {
-	unlock, err := lockMarker(a.marker())
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	current, err := os.ReadFile(a.marker())
-	if err != nil || !bytes.Equal(current, mine) {
-		return nil //nolint:nilerr // a marker not End's own any more is someone's since, and kept
-	}
-
-	//nolint:gosec // G306: root's, read by root's start
-	if err := os.WriteFile(a.marker(), []byte(until+" "+settledIdle+"\n"), 0o644); err != nil {
-		return fmt.Errorf("guestcheckout: leave the settle's marker: %w", err)
-	}
-
-	return nil
 }
 
 // takeMarker reads the settle's marker and removes it, under its lock.

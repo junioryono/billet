@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -20,20 +21,45 @@ const settledOwed = "owed"
 // processes, each writing the marker on what it read of it. Held across that read and write
 // alone, never across a kill, a sync or a start, so a start's own check never waits on one.
 // The unlock is closing the lock file, which releases its lock.
+//
+// Waited for at most markerLockBound: a holder only reads and writes a file in /run, so
+// one held longer is could-not-tell, and its caller refuses rather than wait on it.
 func lockMarker(path string) (func(), error) {
+	// ITS DIRECTORY MADE FIRST: an agent started by hand, outside its unit, may come before
+	// anything wrote under /run/billet.
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, fmt.Errorf("guestcheckout: make the settle's marker directory: %w", err)
+	}
+
 	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("guestcheckout: open the settle's marker lock: %w", err)
 	}
 
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
-		_ = f.Close()
+	deadline := time.Now().Add(markerLockBound)
 
-		return nil, fmt.Errorf("guestcheckout: lock the settle's marker: %w", err)
+	for {
+		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			return func() { _ = f.Close() }, nil
+		}
+
+		if !errors.Is(err, unix.EWOULDBLOCK) || time.Now().After(deadline) {
+			_ = f.Close()
+
+			return nil, fmt.Errorf("guestcheckout: lock the settle's marker: %w", err)
+		}
+
+		time.Sleep(markerLockPoll)
 	}
-
-	return func() { _ = f.Close() }, nil
 }
+
+const (
+	// markerLockBound is the longest a reader or writer of the settle's marker waits for its
+	// lock, and markerLockPoll how often it tries.
+	markerLockBound = 2 * time.Second
+	markerLockPoll  = 5 * time.Millisecond
+)
 
 // MarkStartOwed rewrites the settle's marker at path, keeping its deadline (until is used
 // when it holds none), as one whose agent is owed its start again (#1316): a start again

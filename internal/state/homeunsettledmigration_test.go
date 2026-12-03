@@ -24,7 +24,7 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 
 	if err := db.Tx(ctx, func(tx *sql.Tx) error {
 		// RESUMES WHOSE LAUNCH ANSWERS WERE LOST: their home only as the resume's.
-		for _, id := range []string{"resume-lost-gone", "resume-lost-refused"} {
+		for _, id := range []string{"resume-lost-gone", "resume-lost-refused", "resume-never-launched"} {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO workspaces (id, owner, organisation, repository, name, `+
 				`golden_id, volume, state, created_at, updated_at, resume_home) VALUES (?, 'octocat', 'acme', `+
 				`'acme/web', ?, 'g', 'v', 'needs_recovery', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', `+
@@ -55,6 +55,7 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 		}
 
 		// EACH VMM: gone or refused for those stopped, charged for those still running.
+		// LAUNCHED_AT IS WHEN ITS LAUNCH WAS ASKED, empty for one never asked.
 		for _, cmp := range []struct{ id, workspace, phase string }{
 			{"c-stopped", "stopped-kept", "gone"},
 			{"c-recovery", "recovery-kept", "gone"},
@@ -66,12 +67,19 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 			{"c-stopping", "stopping-kept", "stopping"},
 			{"c-resume-gone", "resume-lost-gone", "gone"},
 			{"c-resume-refused", "resume-lost-refused", "refused"},
+			{"c-resume-never", "resume-never-launched", "gone"},
+			{"c-disk", "stopped-on-its-disk", "gone"},
 			{"c-running-old", "running-kept", "gone"},
 			{"c-running", "running-kept", "running"},
 		} {
+			launched := "2026-12-01T00:01:00Z"
+			if cmp.id == "c-resume-never" {
+				launched = ""
+			}
+
 			if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_computes (id, kind, node, provider, vcpu, memory, `+
-				`phase, created_at, workspace_id) VALUES (?, 'workspace', 'n1', 'firecracker', 2, 4096, ?, `+
-				`'2026-12-01T00:00:00Z', ?)`, cmp.id, cmp.phase, cmp.workspace); err != nil {
+				`phase, created_at, workspace_id, launched_at) VALUES (?, 'workspace', 'n1', 'firecracker', 2, 4096, `+
+				`?, '2026-12-01T00:00:00Z', ?, ?)`, cmp.id, cmp.phase, cmp.workspace, launched); err != nil {
 				return err
 			}
 		}
@@ -94,7 +102,7 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 
 	want := map[string]string{"stopped-kept": "too_old", "failed-kept": "too_old", "suspended-kept": "too_old",
 		"recovery-kept": "too_old", "destroying-kept": "too_old", "recovery-still-charged": "", "resume-placed": "too_old", "resume-launching": "", "stopping-kept": "",
-		"resume-lost-gone": "too_old", "resume-lost-refused": "", "running-kept": "",
+		"resume-lost-gone": "too_old", "resume-lost-refused": "", "resume-never-launched": "", "running-kept": "",
 		"stopped-on-its-disk": ""}
 
 	if err := db.View(ctx, func(tx Querier) error {
