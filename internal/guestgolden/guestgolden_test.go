@@ -310,7 +310,7 @@ func TestAnOutcomeIsRecordedWholeAndReadStrictly(t *testing.T) {
 		"two records":     `{"state":"failed","reason":"token"}{"state":"failed","reason":"token"}`,
 		"a field unknown": `{"state":"failed","reason":"token","more":1}`,
 		"not json":        `failed`,
-		"past its bound":  `{"state":"failed","reason":"token","commit":"` + strings.Repeat("a", maxOutcome) + `"}`,
+		"past its bound":  `{"state":"failed","reason":"token"}` + strings.Repeat(" ", maxOutcome),
 	} {
 		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
