@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"regexp"
@@ -26,6 +27,7 @@ import (
 	"github.com/junioryono/billet/internal/agentguest"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/guestagentstate"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/regularfile"
 )
@@ -89,10 +91,12 @@ func agent(ctx context.Context, env cli.Env, args []string) error {
 			return agentStart(ctx, env, args[1:])
 		case "report":
 			return agentReport(env, args[1:])
+		case "serve":
+			return agentServe(ctx, env, args[1:])
 		}
 	}
 
-	return errors.New("usage: billet guest agent <start|report> [flags] (run inside a workspace's VM)")
+	return errors.New("usage: billet guest agent <start|report|serve> [flags] (run inside a workspace's VM)")
 }
 
 // agentStartConfig is what one start of the agent is.
@@ -686,6 +690,71 @@ func agentEnvironment(c agentStartConfig, account agentUser) ([]string, error) {
 	return environment, nil
 }
 
+// agentServe is `billet guest agent serve` (#1324): root, on vsock guestagentstate.Port,
+// answering the host alone whether the agent's session is up and what its hooks last
+// recorded, in closed sets, and writing nothing. The session is asked of the agent's own
+// tmux server as the agent's account; the hooks' record is read without following a link.
+func agentServe(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest agent serve", env.Stdout)
+
+	var c agentStartConfig
+
+	fs.StringVar(&c.user, "user", defaultSecretsUser, "the workspace's account, which the agent runs as")
+	fs.StringVar(&c.tmux, "tmux", defaultTmux, "tmux's executable")
+	fs.StringVar(&c.state, "state", defaultAgentState, "where the agent's hooks record its state, and its tmux socket")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	if !filepath.IsAbs(c.tmux) || !filepath.IsAbs(c.state) {
+		return errors.New("billet guest agent serve: --tmux and --state are absolute paths")
+	}
+
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	listener, err := guestagentstate.Listen()
+	if err != nil {
+		return fmt.Errorf("billet guest agent serve: %w", err)
+	}
+
+	return guestagentstate.Serve(ctx, listener, agentAnswer(c), slog.New(slog.NewTextHandler(env.Stderr, nil)))
+}
+
+// agentAnswer is what the service answers for the agent c describes: its session asked of
+// its own tmux server, and the hooks' record in its state directory.
+func agentAnswer(c agentStartConfig) func(context.Context) guestagentstate.Answer {
+	return func(ctx context.Context) guestagentstate.Answer {
+		state, event, at := guestagentstate.ReadRecord(filepath.Join(c.state, agentRecord))
+
+		return guestagentstate.Answer{Session: agentSessionOf(ctx, c), State: state, Event: event, At: at}
+	}
+}
+
+// agentRecord is the hooks' record's name in the agent's state directory.
+const agentRecord = "state.json"
+
+// agentSessionOf is whether the agent's tmux session is there, asked as its account of its
+// own tmux server: unknown for an account that cannot be read or a tmux that cannot say.
+func agentSessionOf(ctx context.Context, c agentStartConfig) guestagentstate.Session {
+	account, err := agentAccount(c.user)
+	if err != nil {
+		return guestagentstate.SessionUnknown
+	}
+
+	environment := []string{"HOME=" + account.home, "USER=" + account.name, "LOGNAME=" + account.name, agentPath}
+
+	switch running, err := agentRunning(ctx, c, account, environment); {
+	case err != nil:
+		return guestagentstate.SessionUnknown
+	case running:
+		return guestagentstate.SessionUp
+	default:
+		return guestagentstate.SessionDown
+	}
+}
+
 // The states an agent's hooks report (#519): what the dashboard shows of it, labelled
 // as the guest's report.
 var agentStates = map[string]bool{"working": true, "waiting": true, "finished": true}
@@ -766,7 +835,7 @@ func writeAgentState(dir, state string, stdin io.Reader, now time.Time) error {
 		return err
 	}
 
-	_, err = durablefile.Installer{}.Install(dir, "state.json", 0o600, func(w io.Writer) error {
+	_, err = durablefile.Installer{}.Install(dir, agentRecord, 0o600, func(w io.Writer) error {
 		_, err := w.Write(append(out, '\n'))
 
 		return err

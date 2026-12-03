@@ -6,6 +6,7 @@ import (
 	"io"
 	"syscall"
 
+	"github.com/junioryono/billet/internal/guestagentstate"
 	"github.com/junioryono/billet/internal/guestattach"
 	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -32,6 +33,8 @@ func (r *Runner) OpenStream(ctx context.Context, open nodeapi.StreamOpen) (io.Re
 		return r.openWorkspacePort(ctx, open)
 	case nodeapi.StreamWorkspaceCheckout:
 		return r.openWorkspaceCheckout(ctx, open)
+	case nodeapi.StreamWorkspaceAgent:
+		return r.openWorkspaceAgent(ctx, open)
 	case nodeapi.StreamBrowserCDP, nodeapi.StreamBrowserView, nodeapi.StreamBrowserInput:
 		return r.openBrowserStream(ctx, open)
 	case nodeapi.StreamBrowserProfile:
@@ -115,6 +118,60 @@ func (r *Runner) openWorkspaceTerminal(ctx context.Context, open nodeapi.StreamO
 	}
 
 	return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
+}
+
+// openWorkspaceAgent reaches a workspace's guest's coding agent's state service (#1324),
+// only for a compute the ledger charges to this node as a workspace, and writes the one
+// request it answers, so the plane only ever reads: what comes back is the guest's word,
+// which this process never reads.
+func (r *Runner) openWorkspaceAgent(ctx context.Context, open nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
+	instance, err := instanceOf(open.Compute)
+	if err != nil {
+		return nil, refuse(nodeapi.StreamNotFound, "the open names no compute")
+	}
+
+	computes, err := r.workspaceComputesOrUnknown(ctx)
+	if err != nil {
+		r.log.Warn("could not tell whether a relay stream names a workspace here", "compute", open.Compute,
+			"error", err)
+
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not tell which workspaces it runs")
+	}
+
+	if computes[open.Compute] != workspace.KindWorkspace {
+		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such workspace")
+	}
+
+	dialer, ok := r.provider.(provider.GuestDialer)
+	if !ok {
+		return nil, refuse(nodeapi.StreamUnavailable, "this node's backend cannot reach a workspace's guest")
+	}
+
+	stream, err := dialer.DialGuest(ctx, instance, guestagentstate.Port)
+	if err != nil {
+		r.log.Info("could not ask a workspace's guest what its agent is doing", "compute", open.Compute,
+			"error", err)
+
+		switch {
+		case errors.Is(err, provider.ErrNoGuestListener):
+			return nil, refuse(nodeapi.StreamNoListener, "nothing in the workspace is serving its agent's state")
+		case errors.Is(err, provider.ErrWorkspaceNotRunning):
+			return nil, refuse(nodeapi.StreamNotRunning, "the workspace could not be proved running yet")
+		default:
+			return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
+		}
+	}
+
+	if err := guestagentstate.Ask(stream); err != nil {
+		_ = stream.Close()
+
+		r.log.Info("could not ask a workspace's guest what its agent is doing", "compute", open.Compute,
+			"error", err)
+
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
+	}
+
+	return stream, nil
 }
 
 // openWorkspacePort reaches one of a workspace's preview ports, from inside its own

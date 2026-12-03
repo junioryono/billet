@@ -1,0 +1,309 @@
+// Package guestagentstate is how a workspace's node and control plane learn what its
+// coding agent is doing, as its guest reports it (#1324): whether the agent's session is
+// up, and what its hooks last recorded (working, waiting for the person, finished) and
+// when. `billet guest agent serve` in the guest answers; the node writes the one request
+// and the control plane, through a relay stream, reads the answer.
+//
+// THE PROTOCOL IS ONE REQUEST AND ONE ANSWER ON VSOCK Port. The asker writes one line,
+// "state"; the guest answers one line, an Answer as JSON, and changes nothing.
+//
+// WHAT THE GUEST SAYS IS ITS GUEST'S WORD, from closed sets, labelled so wherever it is
+// shown, and a ground for no decision but ending that guest's own scheduled run (#1321).
+// An answer the asker cannot read is could-not-tell, never an agent that is not running.
+//
+// A leaf: the standard library, and x/sys/unix for the guest's listener and the record it
+// opens without following a link.
+package guestagentstate
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+)
+
+// Port is the service's vsock port: below 1024, so a process in the guest without
+// CAP_NET_BIND_SERVICE cannot bind it and answer for the agent (the secrets' receiver's
+// measurement, guestsecrets.Port, holds here), beside the clone's status service's 1010.
+const Port = 1011
+
+// DefaultRecord is where the agent's hooks record its state (`billet guest agent
+// report`), in the agent's own state directory, which is its account's alone.
+const DefaultRecord = "/run/billet/agent/state.json"
+
+// RequestState is the one request the service answers.
+const RequestState = "state"
+
+// ExchangeBound is how long one exchange may take on either side: a line each way, a
+// small file read and one tmux question.
+const ExchangeBound = 5 * time.Second
+
+// The bounds a line and the record are held to.
+const (
+	// maxLine bounds one line of the exchange's: an answer is four short members.
+	maxLine = 256
+	// maxRequest bounds a request's line.
+	maxRequest = 16
+	// MaxRecord bounds the hooks' record as it is read: a state, an event, a message of at
+	// most 512 bytes and a time, each escaped.
+	MaxRecord = 4 << 10
+)
+
+// Session is whether the agent's session is up, as the guest's tmux says.
+type Session string
+
+const (
+	// SessionUp is the agent's tmux session there.
+	SessionUp Session = "up"
+	// SessionDown is no such session: the agent never started, or it ended.
+	SessionDown Session = "down"
+	// SessionUnknown is a guest that could not tell.
+	SessionUnknown Session = "unknown"
+)
+
+// State is what the agent's hooks last recorded.
+type State string
+
+const (
+	// StateNone is no record: no hook of the agent's has run.
+	StateNone State = "none"
+	// StateWorking is the agent working on a prompt (UserPromptSubmit).
+	StateWorking State = "working"
+	// StateWaiting is the agent waiting for the person (Notification).
+	StateWaiting State = "waiting"
+	// StateFinished is the agent having finished responding (Stop).
+	StateFinished State = "finished"
+	// StateUnknown is a record the guest could not read.
+	StateUnknown State = "unknown"
+)
+
+// The hook events a record names, as Claude Code's hooks name them, and EventOther for
+// any it does not: a closed set, so nothing the agent wrote reaches an asker.
+const (
+	EventUserPromptSubmit = "UserPromptSubmit"
+	EventNotification     = "Notification"
+	EventStop             = "Stop"
+	EventOther            = "other"
+)
+
+var (
+	sessions = map[Session]bool{SessionUp: true, SessionDown: true, SessionUnknown: true}
+	states   = map[State]bool{StateNone: true, StateWorking: true, StateWaiting: true, StateFinished: true,
+		StateUnknown: true}
+	events = map[string]bool{EventUserPromptSubmit: true, EventNotification: true, EventStop: true,
+		EventOther: true}
+)
+
+// Answer is what the agent is doing, as the guest says.
+type Answer struct {
+	Session Session `json:"session"`
+	State   State   `json:"state"`
+	// Event is the hook event the record names, empty without a record.
+	Event string `json:"event,omitempty"`
+	// At is when the record was written, by the guest's clock, in UTC to the second, empty
+	// without a record.
+	At string `json:"at,omitempty"`
+}
+
+// ErrMalformed is an answer that is not one this package writes.
+var ErrMalformed = errors.New("guestagentstate: the guest's answer is not an agent's state")
+
+// Check refuses an answer this package would not write: a session or a state outside its
+// set, an event outside its set, a time that is not RFC 3339 in UTC to the second, or an
+// event or a time without a record. Its words quote nothing of the answer.
+func (a Answer) Check() error {
+	switch {
+	case !sessions[a.Session]:
+		return fmt.Errorf("%w: a session outside the set", ErrMalformed)
+	case !states[a.State]:
+		return fmt.Errorf("%w: a state outside the set", ErrMalformed)
+	case a.Event != "" && !events[a.Event]:
+		return fmt.Errorf("%w: an event outside the set", ErrMalformed)
+	}
+
+	recorded := a.State == StateWorking || a.State == StateWaiting || a.State == StateFinished
+	if !recorded && (a.Event != "" || a.At != "") {
+		return fmt.Errorf("%w: an event or a time without a record", ErrMalformed)
+	}
+
+	if a.At != "" {
+		t, err := time.Parse(time.RFC3339, a.At)
+		if err != nil || t.Location() != time.UTC || t.Format(time.RFC3339) != a.At {
+			return fmt.Errorf("%w: a time that is not RFC 3339 in UTC to the second", ErrMalformed)
+		}
+	}
+
+	return nil
+}
+
+// Time is the answer's At, zero when it names none.
+func (a Answer) Time() time.Time {
+	t, err := time.Parse(time.RFC3339, a.At)
+	if err != nil {
+		return time.Time{}
+	}
+
+	return t
+}
+
+// encode is a as one line of the protocol, its newline included.
+func (a Answer) encode() ([]byte, error) {
+	if err := a.Check(); err != nil {
+		return nil, err
+	}
+
+	line, err := json.Marshal(a)
+	if err != nil {
+		return nil, fmt.Errorf("guestagentstate: encode an answer: %w", err)
+	}
+
+	if len(line) > maxLine {
+		return nil, fmt.Errorf("guestagentstate: an answer of %d bytes, more than %d", len(line), maxLine)
+	}
+
+	return append(line, '\n'), nil
+}
+
+// answerMembers are an answer's members, as its JSON names them.
+var answerMembers = map[string]bool{"session": true, "state": true, "event": true, "at": true}
+
+// decode reads one answer's line strictly: one JSON object naming only an answer's
+// members, each once, exactly as spelled and none null, that Check accepts.
+func decode(line []byte) (Answer, error) {
+	if !exactMembers(line) {
+		return Answer{}, fmt.Errorf("%w: it names a member it does not have, or one twice", ErrMalformed)
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+
+	var a Answer
+	if err := dec.Decode(&a); err != nil {
+		return Answer{}, fmt.Errorf("%w: it is not one JSON answer", ErrMalformed)
+	}
+
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return Answer{}, fmt.Errorf("%w: it holds more than one JSON value", ErrMalformed)
+	}
+
+	if err := a.Check(); err != nil {
+		return Answer{}, err
+	}
+
+	return a, nil
+}
+
+// exactMembers reports whether line is a JSON object whose members are each one of an
+// answer's, spelled exactly, once, and none of them null.
+func exactMembers(line []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(line))
+
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+
+	seen := map[string]bool{}
+
+	for dec.More() {
+		tok, err := dec.Token()
+
+		key, ok := tok.(string)
+		if err != nil || !ok || seen[key] || !answerMembers[key] {
+			return false
+		}
+
+		seen[key] = true
+
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// ReadAnswer reads one answer from r: one line of at most maxLine bytes that decode
+// accepts. Anything else is ErrMalformed or the stream's own error, could-not-tell either
+// way, and its words quote nothing the guest wrote. The caller bounds the time.
+func ReadAnswer(r io.Reader) (Answer, error) {
+	line, err := readLine(bufio.NewReaderSize(r, maxLine+1), maxLine)
+	if err != nil {
+		return Answer{}, err
+	}
+
+	return decode(line)
+}
+
+// readLine reads one line of at most limit bytes, without its newline.
+func readLine(r io.ByteReader, limit int) ([]byte, error) {
+	var line []byte
+
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			return nil, fmt.Errorf("guestagentstate: read a line: %w", err)
+		}
+
+		if b == '\n' {
+			return line, nil
+		}
+
+		if len(line) >= limit {
+			return nil, fmt.Errorf("%w: a line longer than %d bytes", ErrMalformed, limit)
+		}
+
+		line = append(line, b)
+	}
+}
+
+// Ask writes the request to stream: the node's half, which the asker then reads the
+// answer of with ReadAnswer.
+func Ask(stream io.Writer) error {
+	if _, err := io.WriteString(stream, RequestState+"\n"); err != nil {
+		return fmt.Errorf("guestagentstate: ask: %w", err)
+	}
+
+	return nil
+}
+
+// deadliner is a stream whose reads and writes can be bounded.
+type deadliner interface{ SetDeadline(t time.Time) error }
+
+// Reply reads one request from stream and answers it with what read says: the service's
+// half of one exchange, bounded by ExchangeBound where the stream can be. A request that
+// is not "state" is answered with nothing, which the asker reads as could-not-tell.
+func Reply(ctx context.Context, stream io.ReadWriter, read func(context.Context) Answer) error {
+	if d, ok := stream.(deadliner); ok {
+		if err := d.SetDeadline(time.Now().Add(ExchangeBound)); err != nil {
+			return fmt.Errorf("guestagentstate: bound the exchange: %w", err)
+		}
+	}
+
+	line, err := readLine(bufio.NewReaderSize(stream, maxRequest+1), maxRequest)
+	if err != nil {
+		return err
+	}
+
+	if string(line) != RequestState {
+		return errors.New("guestagentstate: a request that is not one the service answers")
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, ExchangeBound)
+	defer cancel()
+
+	out, err := read(ctx).encode()
+	if err != nil {
+		return err
+	}
+
+	if _, err := stream.Write(out); err != nil {
+		return fmt.Errorf("guestagentstate: answer: %w", err)
+	}
+
+	return nil
+}

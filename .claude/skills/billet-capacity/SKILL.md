@@ -93,6 +93,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A workspace's VMM is started with its repository token, given the next before the last expires, and loses it on GitHub's refusal or as soon as it is not its running workspace's current VMM (#1001).**
 - **A workspace's CephFS home key is owed its revocation from before it is made, and the control plane revokes it on its compute's proof alone, whatever its node did (#1214, #1215).**
 - **A workspace's agent starts on a conversation billet chose, one open workspace of its owner's holds it, and a resume is the owner's own, in its own repository and home, on its newest holder's branch (#1037).**
+- **A workspace's agent's state is its guest's word, read on demand, unknown when unread, and decides nothing but its own scheduled run's end (#1324).**
 - **A removal its owner asked without discard is carried out only by its node, once the guest, its checkout frozen, reports it saved, with the VMM paused while the freeze holds and stopped paused; anything else refuses it and the workspace runs on (#1039).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).

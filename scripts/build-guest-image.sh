@@ -2498,6 +2498,20 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		fi
 	fi
 	# BILLET_GUEST_WORKSPACE_PREVIEWS_END
+	# BILLET_GUEST_WORKSPACE_AGENT_STATE_START_BEGIN
+	# WHAT THE CODING AGENT IS DOING (#1324): the service that answers the host whether the
+	# agent's session is up and what its hooks last recorded, the guest's word. Root, read
+	# only, started in every workspace before the agent's own start, whether or not an agent
+	# starts, so its host is told none started rather than nothing; --no-block, and one that
+	# does not start leaves the host's read unknown, never the workspace's start.
+	if [ -x "${GUEST_BILLET:-/usr/libexec/billet/billet}" ]; then
+		if systemctl start --no-block billet-guest-agent-state.service 2>/dev/null; then
+			log "started the coding agent's state service"
+		else
+			log "the coding agent's state service did not start, so its host cannot tell what it is doing"
+		fi
+	fi
+	# BILLET_GUEST_WORKSPACE_AGENT_STATE_START_END
 	start_agent
 	exit 0
 fi
@@ -3738,6 +3752,25 @@ Description=billet: start this workspace's coding agent in tmux
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json
+StandardOutput=journal
+StandardError=journal
+UNIT
+
+	# THE CODING AGENT'S STATE SERVICE (#1324), NOT ENABLED EITHER: a workspace's agent starts
+	# it before the coding agent's own start, so the host can ask what the agent is doing.
+	# Root, which alone may bind its vsock port below 1024 and read the hooks' record in the
+	# agent's own directory; it asks the agent's tmux as the agent's account, and writes
+	# nothing. Restarted whenever it ends.
+	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-guest-agent-state.service" <<'UNIT'
+[Unit]
+Description=billet: tell this workspace's host what its coding agent is doing over vsock
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/libexec/billet/billet guest agent serve
+Restart=always
+RestartSec=1
 StandardOutput=journal
 StandardError=journal
 UNIT

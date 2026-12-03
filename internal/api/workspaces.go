@@ -252,7 +252,40 @@ func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (Wo
 		return WorkspaceResponse{}, refused
 	}
 
-	return workspaceResponse(&ws), nil
+	resp := workspaceResponse(&ws)
+	resp.Agent = o.agentOf(ctx, ws)
+
+	return resp, nil
+}
+
+// AgentState is what a workspace's coding agent is doing, as its guest reports it (#1324).
+type AgentState = apiwire.AgentState
+
+// AgentStateReader is a backend that reads what a running workspace's coding agent is
+// doing, as its guest reports it (#1324): bounded, and never an error, so a guest that is
+// slow or absent is an unknown read and never keeps the workspace from being shown. A
+// backend without it shows every agent's state unknown.
+type AgentStateReader interface {
+	AgentState(ctx context.Context, ws workspace.Workspace) AgentState
+}
+
+// agentOf is ws's agent's state for its show: none for a workspace that does not run, and
+// the backend's read, labelled the guest's, for one that does.
+func (o *WorkspaceOps) agentOf(ctx context.Context, ws workspace.Workspace) *AgentState {
+	if ws.State != workspace.StateRunning || ws.CurrentCompute == "" {
+		return nil
+	}
+
+	reader, ok := o.ws.(AgentStateReader)
+	if !ok {
+		return &AgentState{Read: apiwire.AgentUnknown, Why: apiwire.AgentWhyNotOffered,
+			ReportedBy: apiwire.AgentReportedByGuest}
+	}
+
+	state := reader.AgentState(ctx, ws)
+	state.ReportedBy = apiwire.AgentReportedByGuest
+
+	return &state
 }
 
 // Attachable is one of the grant's person's workspaces that runs now, which they may
