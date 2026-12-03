@@ -148,7 +148,17 @@ Its permissions are the owner's to choose (`bedrock:InvokeModel` and `bedrock:In
 
 Run again on the final tree (2026-12-02, 12:11–12:14 UTC), after #1229's control plane, #1238's clone and the hold of a home given elsewhere had merged into the branch. The golden was rebuilt as barrier revision 4 from the same published generation. The test passed in 115 s, its keys now read without changing anything: each compute's key was there before its destroy and gone after, and every other compute's key was still there each time. Its cleanup removed both owners' subvolumes once every VMM of theirs was proved gone.
 
-Not measured here: the owner's claude.ai sign-in through `/login` in a held workspace, and the Remote Control session then listed under the workspace's name in claude.ai/code and the Claude app. The workspace was held for 24 minutes with its agent at sign-in and nobody attached; it is the one step of #1151 left to a person, on a later window.
+Not measured in this round: the owner's claude.ai sign-in through `/login` in a held workspace, and the Remote Control session then listed under the workspace's name in claude.ai/code and the Claude app. The workspace was held for 24 minutes with its agent at sign-in and nobody attached. The next round measured it.
+
+## Round ten: the owner's sign-in, and a resume in a second workspace (2026-12-03, Ceph 20.2.3, guest kernel 6.1.155)
+
+`TestRealFirecrackerAConversationIsResumedInANewWorkspace` (internal/e2e) on ubuntu-01, in a realsandbox of its own (#1310, with #1314's terminal), against the same throwaway Ceph cluster. The sandbox loaded the host role's guard rendered for its bridge with the cluster's storage network. The golden was a clone of the published x86_64 generation with main's billet, guest agent and units, Claude Code 2.1.331 and Codex installed by their pinned installers, and the root filesystem checked by `e2fsck -f` before its snapshot.
+
+- **The owner signs in, and the Remote Control session is listed (#1151):** the owner attached to workspace `resume-a`'s held agent, finished `/login` in the browser, and saw `resume-a` in their claude.ai/code list as a Remote Control session. The agent's screen said `/remote-control is active · Continue here, on your phone, or at https://claude.ai/code/session_…`. The agent answered the owner's turn at 02:03 UTC.
+- **The conversation is kept in the owner's home:** A's guest found the conversation's one transcript at `claude/projects/-work-acme-test/<conversation>.jsonl` in the home, 367407 bytes, holding the owner's turn.
+- **A second workspace resumes it, from the same home, with the agent told to (#1037):** B, created resuming the conversation, ran `claude --remote-control resume-b --resume <conversation>` and found the transcript in the shared home.
+- **But what A's guest had not flushed was lost when A's VMM was stopped (#1316):** B found the transcript at 1397 bytes, and B's agent was gone moments later. Claude Code's writes sat in A's CephFS kernel client's page cache, and the VMM is stopped with SIGKILL. A resume's proof waits on #1316's flush before every stop.
+- **A guest needs DHCP and the host's services through a sandbox's guard (#1313):** a guard rendered with only port 53 admitted for guests dropped their DHCP to the sandbox's dnsmasq. The golden build's guest never got an address and never reached its hold, and capture failed with `nothing in the guest is listening on that port`. Rendered with the role's defaults (udp 53 and 67, tcp 53 and 7718), it held.
 
 ## Round ten: the control plane provisions and revokes (2026-12-02, Ceph 20.2.3, guest kernel 6.1.155)
 

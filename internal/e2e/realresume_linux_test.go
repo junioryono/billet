@@ -298,15 +298,22 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 	t.Logf("MEASURED: A's transcript is at %s (directory, bytes)", where)
 
-	// A'S TURN IS IN IT, and what it held as A left it is what B must append to: its lines
-	// counted and hashed in the guest, the path never carried through shell text.
+	// A'S TURN IS IN IT, and what it held as A left it is what B must append to: its bytes
+	// counted and hashed in the guest, the path never carried through shell text. BYTES, NOT
+	// LINES: a turn cut off as it was written (an agent ended by a ctrl-c) may end without a
+	// newline, and a line count would never search it.
 	held, status := shA.run(t, "set -o pipefail; f=$(find /var/lib/billet/home/claude/projects -name '"+
-		conversation+".jsonl') && [ \"$(printf '%s\\n' \"$f\" | wc -l)\" = 1 ] && n=$(wc -l <\"$f\") && "+
-		"head -n \"$n\" \"$f\" | grep -F -- '"+marker+"' >/dev/null && "+
-		"d=$(head -n \"$n\" \"$f\" | sha256sum | cut -c1-64) && printf '%s %s\\n' \"$n\" \"$d\"")
-	heldLines, heldSum, cut := strings.Cut(strings.TrimSpace(held), " ")
-	if lines, err := strconv.Atoi(heldLines); status != "0" || !cut || err != nil || lines < 1 || len(heldSum) != 64 {
-		t.Fatalf("A's one transcript does not hold A's word %s (%s): %q", marker, status, held)
+		conversation+".jsonl') && [ \"$(printf '%s\\n' \"$f\" | wc -l)\" = 1 ] && n=$(stat -c %s \"$f\") && "+
+		"head -c \"$n\" \"$f\" | grep -F -- '"+marker+"' >/dev/null && "+
+		"d=$(head -c \"$n\" \"$f\" | sha256sum | cut -c1-64) && printf '%s %s\\n' \"$n\" \"$d\"")
+	heldBytes, heldSum, cut := strings.Cut(strings.TrimSpace(held), " ")
+	if n, err := strconv.Atoi(heldBytes); status != "0" || !cut || err != nil || n < 1 || len(heldSum) != 64 {
+		// WHAT THE TRANSCRIPT HOLDS, COUNTED, never quoted: its lines and bytes, and how often
+		// A's word is anywhere in it.
+		counts, _ := shA.run(t, "f=$(find /var/lib/billet/home/claude/projects -name '"+conversation+
+			".jsonl'); wc -lc <\"$f\"; grep -c -F -- '"+marker+"' \"$f\"")
+		t.Fatalf("A's one transcript does not hold A's word %s (%s): %q; lines, bytes and matches: %q", marker,
+			status, held, counts)
 	}
 
 	// A REMOVED, with discard: its checkout holds nothing of the conversation, which is in
@@ -371,11 +378,11 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	// of it.
 	// THE PATH IS FOUND IN THE GUEST, never carried through shell text: one transcript of
 	// the conversation, and B's question in it.
-	// APPENDED, NOT REPLACED: its first lines are A's as A left them, and B's question
+	// APPENDED, NOT REPLACED: its first bytes are A's as A left them, and B's question
 	// comes after them.
 	if out, status := shB.run(t, "set -o pipefail; f=$(find /var/lib/billet/home/claude/projects -name '"+
-		conversation+".jsonl') && [ \"$(printf '%s\\n' \"$f\" | wc -l)\" = 1 ] && head -n "+heldLines+
-		" \"$f\" | sha256sum | cut -c1-64 && tail -n +"+heldLines+" \"$f\" | tail -n +2 | grep -c -F -- '"+nonce+
+		conversation+".jsonl') && [ \"$(printf '%s\\n' \"$f\" | wc -l)\" = 1 ] && head -c "+heldBytes+
+		" \"$f\" | sha256sum | cut -c1-64 && tail -c +$(("+heldBytes+" + 1)) \"$f\" | grep -c -F -- '"+nonce+
 		"'"); status != "0" || !strings.HasPrefix(out, heldSum+"\n") || strings.HasSuffix(out, "\n0") {
 		t.Fatalf("B's question %s is not appended to A's one transcript as A left it (%s): %s", nonce, status, out)
 	}
