@@ -314,6 +314,19 @@ test("only a composition's repeat is dropped after its end, and only its own wai
   assert.equal(d.input(SENTINEL + "word", false).send, null, "a discarded composition's commit was sent");
   assert.equal(d.input(SENTINEL + "a", false).send, "a", "the edit after a discarded commit was dropped");
 
+  // A PASTE OR A DELETION AFTER A DISCARDED COMPOSITION IS THE PERSON'S, on the beforeinput
+  // path (no inserted text) as on the input path (a named edit).
+  const e = new Mirror();
+  e.compositionStart();
+  e.discard();
+  e.compositionEnd(SENTINEL, 2000);
+  assert.equal(e.repeatsCommit(null), false, "a paste after a discarded composition was dropped on beforeinput");
+  const f = new Mirror();
+  f.compositionStart();
+  f.discard();
+  f.compositionEnd(SENTINEL, 2000);
+  assert.equal(f.input(SENTINEL + "x", false, "insertFromPaste").send, "x", "a paste after a discard was dropped");
+
   const n = new Mirror();
   n.compositionStart();
   n.discard();
@@ -323,6 +336,13 @@ test("only a composition's repeat is dropped after its end, and only its own wai
   // ITS OWN TIME ENDS IT, and what it waited for is forgotten.
   n.settleAfter(5000 + COMMIT_WAIT);
   assert.deepEqual([n.discarding, n.commit], ["", ""], "a composition's wait outlived its own time");
+
+  // A NEW COMPOSITION FORGETS THE LAST ONE'S COMMIT.
+  const g = new Mirror();
+  g.compositionStart();
+  g.compositionEnd(SENTINEL + "秘密", 1000);
+  g.compositionStart();
+  assert.deepEqual([g.discarding, g.commit], ["", ""], "a new composition kept the last one's commit");
 
   // A PASTE THE BROWSER NAMES IS THE PERSON'S, though its text repeats the commit.
   const q = new Mirror();

@@ -46,9 +46,10 @@ const FOCUS_WAIT = 2500;
 // MAX_FOCUS bounds a focus report's bytes, as the engine bounds what it reads of a field.
 const MAX_FOCUS = 4096;
 
-// MAX_PAGES and MAX_PAGE_ENTRIES bound a page list's bytes and entries, beyond the engine's
-// own 64 pages.
-const MAX_PAGES = 256 * 1024;
+// MAX_PAGES and MAX_PAGE_ENTRIES bound a page list's bytes and entries: room for the
+// engine's own 64 pages at their longest (a 2048-byte title and address each, escaped at
+// most six bytes a byte), and no more.
+const MAX_PAGES = 2 * 1024 * 1024;
 const MAX_PAGE_ENTRIES = 64;
 
 // clock is the time a tap's authority and a click's count are measured on: monotonic, so
@@ -203,6 +204,8 @@ export class LiveView {
         // A PAGE LIST IS THE ENGINE'S FEW PAGES: one larger is never parsed.
         if (frame.payload.length <= MAX_PAGES) {
           this.onPages(readJSON(frame.payload));
+        } else {
+          this.onPages(null);
         }
         break;
       case KIND.input: {
@@ -307,8 +310,14 @@ export class LiveView {
   onFocus(v) {
     // A REPORT NAMING ITS DOCUMENT ONLY IN PART is no report, whatever it says is focused:
     // an engine names both or neither.
+    // A REPORT NAMING ITS DOCUMENT ONLY IN PART is no report, whatever it says is focused
+    // (an engine names both or neither), and leaves nothing focused: no field it confirmed
+    // outlives a report the viewer cannot place.
     const named = focusDocOf(v);
     if (!named && v && (v.page !== undefined || v.doc !== undefined)) {
+      this.focus = null;
+      this.focusDoc = null;
+      this.endMirror();
       return;
     }
     this.focus = mirrorFor(v);
@@ -673,7 +682,12 @@ export class LiveView {
       if (press.dropped) {
         return;
       }
-      const mapped = toPage(this.meta, rect, ev.clientX, ev.clientY, true);
+      // A RELEASE OUTSIDE THE PICTURE AS THE PERSON SEES IT (beyond the stage that clips a
+      // zoomed canvas) cannot be placed: it counts no click, at the page's corner.
+      const box = this.stage.getBoundingClientRect();
+      const visible = ev.clientX >= Math.max(rect.left, box.left) && ev.clientX <= Math.min(rect.right, box.right) &&
+        ev.clientY >= Math.max(rect.top, box.top) && ev.clientY <= Math.min(rect.bottom, box.bottom);
+      const mapped = visible || type === "move" ? toPage(this.meta, rect, ev.clientX, ev.clientY, true) : null;
       const button = type === "move" ? "none" : press.button;
       // A RELEASE WHOSE PLACE CANNOT BE MAPPED counts no click, at the page's corner, and
       // the next press counts from one; one that can carries its press's count.
@@ -842,6 +856,16 @@ export class LiveView {
   onKey(ev) {
     if (!this.meta || !this.held || (ev.target !== this.surface && ev.target !== document.body)) {
       return;
+    }
+    // A KEY HELD ACROSS A CHANGE OF DOCUMENT repeats nothing into the next one: its press
+    // was for the document before, and only a fresh press is for the one shown.
+    if (ev.type === "keydown") {
+      if (!ev.repeat) {
+        this.keyDoc = { page: this.meta.page, doc: this.meta.doc };
+      } else if (!sameDoc(this.keyDoc, this.meta)) {
+        ev.preventDefault();
+        return;
+      }
     }
     const frames = keyFromEvent(this.meta, ev);
     if (frames) {

@@ -383,8 +383,9 @@ export class Mirror {
 
   // compositionStart begins a composition: nothing is sent until it ends.
   compositionStart() {
+    // A NEW COMPOSITION ends any wait for the last one's commit, and forgets it.
+    this.endWait();
     this.composing = true;
-    this.discarding = "";
   }
 
   // discard drops the composition under way when the field it was begun for changed: its
@@ -455,7 +456,9 @@ export class Mirror {
       return true;
     }
     if (this.discarding === "ended") {
-      const repeat = this.discarded || (typeof text === "string" && text === this.commit);
+      // AN EDIT THAT INSERTS NO TEXT (a paste, a deletion: text null) is the person's on
+      // every path, after a composition sent or discarded alike.
+      const repeat = typeof text === "string" && (this.discarded || text === this.commit);
       this.endWait();
       return repeat;
     }
