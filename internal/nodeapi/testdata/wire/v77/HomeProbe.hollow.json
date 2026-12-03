@@ -1,0 +1,14 @@
+{
+  "efs": {
+    "file_system": "",
+    "region": "",
+    "access_point": "",
+    "access_point_arn": "",
+    "mount_targets": [],
+    "uid": 0,
+    "access_key_id": "",
+    "secret_access_key": "",
+    "session_token": "",
+    "expires_at": "0001-01-01T00:00:00Z"
+  }
+}

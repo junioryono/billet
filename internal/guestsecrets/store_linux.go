@@ -111,7 +111,7 @@ func (s *Store) Apply(set Set) Answer {
 	// NOTHING OF AN EARLIER SET REMAINS BESIDE THE ONE HELD before any answer is applied,
 	// the same set asked again included: what a wipe could not finish is overwritten
 	// again, and while any of it remains every set is refused, never answered as held.
-	if err := s.sweep(); err != nil {
+	if err := s.sweep(leftOfASet); err != nil {
 		s.Log.Warn("could not overwrite what an earlier set left", "error", err)
 
 		return Answer{Outcome: Refused, Reason: ReasonStore}
@@ -174,13 +174,44 @@ func (s *Store) Place(checkout string) (int, error) {
 }
 
 // lock makes the store's root, a ramfs when Ramfs says so, and holds its lock, which
-// Apply and Place take so a set and a placement never interleave.
+// Apply, HoldToken and Place take so a set, a token and a placement never interleave.
+//
+// THE ROOT IS MADE UNDER A LOCK OUTSIDE IT (mountLockName, in its parent): the receiver and
+// `billet guest secrets place` are two processes, and two that each found no ramfs at the
+// root would each mount one, the second hiding what the first wrote under it.
 func (s *Store) lock() (func(), error) {
-	if err := s.root(); err != nil {
+	mount, err := lockFile(filepath.Join(filepath.Dir(s.Root), mountLockName(s.Root)), true)
+	if err != nil {
 		return nil, err
 	}
 
-	f, err := os.OpenFile(filepath.Join(s.Root, lockName), os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW, 0o600)
+	err = s.root()
+	if err != nil {
+		mount()
+
+		return nil, err
+	}
+
+	held, err := lockFile(filepath.Join(s.Root, lockName), false)
+
+	mount()
+
+	return held, err
+}
+
+// mountLockName is the lock beside root its making is taken under.
+func mountLockName(root string) string { return "." + filepath.Base(root) + ".lock" }
+
+// lockFile opens the lock file at path and holds it, making its parent first when
+// parent says so.
+func lockFile(path string, parent bool) (func(), error) {
+	if parent {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return nil, fmt.Errorf("guestsecrets: make the store's parent: %w", err)
+		}
+	}
+
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("guestsecrets: open the store's lock: %w", err)
 	}
@@ -220,26 +251,32 @@ func (s *Store) root() error {
 		return errors.New("guestsecrets: the store is not root's")
 	}
 
-	if isRamfs(s.Root) {
-		return nil
+	// A ROOT WHOSE FILESYSTEM CANNOT BE READ IS NEVER MOUNTED OVER: it may be the ramfs.
+	mounted, err := isRamfs(s.Root)
+	if err != nil || mounted {
+		return err
 	}
 
 	if err := unix.Mount("ramfs", s.Root, "ramfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "mode=0711"); err != nil {
 		return fmt.Errorf("guestsecrets: mount a ramfs for the store: %w", err)
 	}
 
-	if !isRamfs(s.Root) {
-		return errors.New("guestsecrets: the store is not a ramfs after it was mounted")
+	if mounted, err := isRamfs(s.Root); err != nil || !mounted {
+		return errors.Join(errors.New("guestsecrets: the store is not a ramfs after it was mounted"), err)
 	}
 
 	return nil
 }
 
-// isRamfs reports whether dir is a ramfs.
-func isRamfs(dir string) bool {
+// isRamfs reports whether dir is a ramfs, an error for one whose filesystem cannot be read.
+func isRamfs(dir string) (bool, error) {
 	var st unix.Statfs_t
 
-	return unix.Statfs(dir, &st) == nil && uint64(st.Type) == ramfsMagic
+	if err := unix.Statfs(dir, &st); err != nil {
+		return false, fmt.Errorf("guestsecrets: read the store's filesystem: %w", err)
+	}
+
+	return uint64(st.Type) == ramfsMagic, nil
 }
 
 // digest is a set's contents as one hex string: every target, name and value, in order.
@@ -363,7 +400,8 @@ func (s *Store) swap(next string) error {
 
 // exchangeDir makes the directory next the one at held, in one exchange where the filesystem
 // offers one, and overwrites and removes what was held; old is where a filesystem without
-// one moves it aside first.
+// one moves it aside first, or, empty, the replacement is refused: what is held is never
+// absent for a moment then (the token's, whose absence its helper reads as none given).
 func exchangeDir(next, held, old string) error {
 	if _, err := os.Lstat(held); errors.Is(err, os.ErrNotExist) {
 		if err := os.Rename(next, held); err != nil {
@@ -375,6 +413,11 @@ func exchangeDir(next, held, old string) error {
 
 	// ONE EXCHANGE, which ramfs on the guest's 6.1.155 kernel takes (measured 2026-12-01).
 	err := unix.Renameat2(unix.AT_FDCWD, next, unix.AT_FDCWD, held, unix.RENAME_EXCHANGE)
+	if errors.Is(err, unix.EINVAL) && old == "" {
+		return fmt.Errorf("guestsecrets: this filesystem cannot exchange the held %s for the next, and it is "+
+			"never absent for a moment: %w", filepath.Base(held), err)
+	}
+
 	if errors.Is(err, unix.EINVAL) {
 		// NO EXCHANGE ON THIS FILESYSTEM: what is held is moved aside and the next takes its
 		// place, so a link reaches nothing for that moment, and never an old value.
@@ -400,16 +443,14 @@ func exchangeDir(next, held, old string) error {
 	return wipe(next)
 }
 
-// The names a token being replaced takes beside the one held (tokenDir).
-const (
-	tokenNextName = tokenDir + ".next"
-	tokenOldName  = tokenDir + ".old"
-)
+// tokenNextName is where a token is written beside the one held (tokenDir).
+const tokenNextName = tokenDir + ".next"
 
 // HoldToken holds a repository token's document in place of the one held, the receiver's
 // answer: written beside it as the workspace user's, read-only, then exchanged with it,
-// and the old one overwritten and removed, as a set is (#1191). The document is the
-// handler's to judge; nothing of it is logged.
+// and the old one overwritten and removed, as a set is (#1191), and never by moving the
+// held one aside, so a token held is never absent for a moment, which its helper would read
+// as none given. The document is the handler's to judge; nothing of it is logged.
 func (s *Store) HoldToken(document []byte) TokenAnswer {
 	unlock, err := s.lock()
 	if err != nil {
@@ -420,21 +461,28 @@ func (s *Store) HoldToken(document []byte) TokenAnswer {
 	defer unlock()
 
 	// NOTHING OF AN EARLIER TOKEN REMAINS BESIDE THE ONE HELD before another is written.
-	if err := s.sweep(); err != nil {
-		s.Log.Warn("could not overwrite what an earlier set or token left", "error", err)
+	if err := s.sweep(leftOfAToken); err != nil {
+		s.Log.Warn("could not overwrite what an earlier token left", "error", err)
 
 		return TokenAnswer{Outcome: TokenRefused, Reason: TokenReasonStore}
 	}
 
 	next := filepath.Join(s.Root, tokenNextName)
 
+	// 0711 WHATEVER THE RECEIVER'S UMASK: the helper, as the workspace user, passes through
+	// it to the token, and a directory the umask left 0700 would answer held a token nobody
+	// but root reads.
 	err = os.Mkdir(next, 0o711)
+	if err == nil {
+		err = os.Chmod(next, 0o711)
+	}
+
 	if err == nil {
 		err = s.writeValue(filepath.Join(next, TokenFile), document)
 	}
 
 	if err == nil {
-		err = exchangeDir(next, filepath.Join(s.Root, tokenDir), filepath.Join(s.Root, tokenOldName))
+		err = exchangeDir(next, filepath.Join(s.Root, tokenDir), "")
 	}
 
 	if err != nil {
@@ -610,10 +658,20 @@ const maxWiped = max(workspacesecret.MaxFileValue, workspacesecret.MaxEnvironmen
 // asideName prefixes a set an earlier wipe could not finish, moved aside.
 const asideName = "aside."
 
-// sweep overwrites and removes every set and token the store holds beside the ones held:
-// the next a failed write left, the old one a move left, and any set moved aside by an
-// earlier billet. An error is something that remains.
-func (s *Store) sweep() error {
+// leftOfASet names what a set's write leaves beside the set held: the next a failed write
+// left, the old one a move left, and any moved aside by an earlier billet.
+func leftOfASet(name string) bool {
+	return name == nextName || name == oldName || strings.HasPrefix(name, asideName)
+}
+
+// leftOfAToken names what a token's write leaves beside the token held.
+func leftOfAToken(name string) bool { return name == tokenNextName }
+
+// sweep overwrites and removes everything left names the store holds beside what it holds:
+// a set's leftovers before a set is answered, and a token's before a token is, so neither
+// one's wipe that cannot finish ever refuses the other, the withdrawal of a set included.
+// An error is something that remains.
+func (s *Store) sweep(left func(name string) bool) error {
 	entries, err := os.ReadDir(s.Root)
 	if err != nil {
 		return fmt.Errorf("guestsecrets: read the store: %w", err)
@@ -622,9 +680,8 @@ func (s *Store) sweep() error {
 	var errs []error
 
 	for _, e := range entries {
-		if name := e.Name(); name == nextName || name == oldName || name == tokenNextName || name == tokenOldName ||
-			strings.HasPrefix(name, asideName) {
-			errs = append(errs, wipe(filepath.Join(s.Root, name)))
+		if left(e.Name()) {
+			errs = append(errs, wipe(filepath.Join(s.Root, e.Name())))
 		}
 	}
 

@@ -184,8 +184,10 @@ func TestAStartCarriesItsSecretsAndEachRenewalCarriesThemAgain(t *testing.T) {
 	floor := wire.floors[nodeapi.CommandWorkspaceDeliver]
 	wire.mu.Unlock()
 
-	if floor != nodeapi.VersionWorkspaceSecrets {
-		t.Errorf("a deliver carrying a set was dispatched at floor %d, want %d", floor, nodeapi.VersionWorkspaceSecrets)
+	// AT THE TOKEN'S RECEIVER'S WIRE, which is above the secrets' (#1191).
+	if floor != nodeapi.VersionTokenReceiver {
+		t.Errorf("a deliver carrying a set and its token was dispatched at floor %d, want %d", floor,
+			nodeapi.VersionTokenReceiver)
 	}
 }
 
@@ -303,9 +305,10 @@ func TestASetThatCannotBeOpenedWaitsAndOneRefusedWholeIsEmpty(t *testing.T) {
 	})
 }
 
-// A NODE A VERSION BEHIND IS SENT NO SET, and its running workspaces' tokens are renewed
-// as they were, on the token's own wire, through a server-first upgrade.
-func TestANodeBelowTheSecretsWireStillHasItsTokensRenewed(t *testing.T) {
+// A NODE BELOW THE TOKEN'S RECEIVER'S WIRE IS MINTED AND HANDED NO TOKEN, AND NO SET WITH
+// IT (#1191): its process would merge the token into the guest's metadata, so its running
+// workspace goes without its renewal until the node is upgraded, and GitHub is not asked.
+func TestANodeBelowTheReceiversWireIsHandedNoToken(t *testing.T) {
 	t.Parallel()
 
 	f := secretsController(t)
@@ -313,32 +316,31 @@ func TestANodeBelowTheSecretsWireStillHasItsTokensRenewed(t *testing.T) {
 	_ = runningWorkspace(t, ctl, a)
 
 	wire.mu.Lock()
-	wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets - 1}
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver - 1}
 	wire.mu.Unlock()
 
-	opened := sets.opened
+	opened, delivered := sets.opened, len(wire.tokensSent(nodeapi.CommandWorkspaceDeliver))
 
 	clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
 	passes(t, ctl, 2)
 
-	if got := wire.tokensSent(nodeapi.CommandWorkspaceDeliver); len(got) != 1 || got[0] == "" {
-		t.Fatalf("a node a version behind was renewed %q, want its token", got)
-	}
-
-	if got := wire.setsSent(nodeapi.CommandWorkspaceDeliver); len(got) != 1 || got[0] != nil {
-		t.Errorf("a node a version behind was sent %v, want no set", got)
-	}
-
-	wire.mu.Lock()
-	floor := wire.floors[nodeapi.CommandWorkspaceDeliver]
-	wire.mu.Unlock()
-
-	if floor != nodeapi.VersionRepositoryToken {
-		t.Errorf("a token alone was dispatched at floor %d, want the token's %d", floor, nodeapi.VersionRepositoryToken)
+	if got := wire.tokensSent(nodeapi.CommandWorkspaceDeliver); len(got) != delivered {
+		t.Fatalf("a node below the receiver's wire was handed %d tokens", len(got)-delivered)
 	}
 
 	if sets.opened != opened {
-		t.Errorf("a set a node cannot take was opened %d times", sets.opened-opened)
+		t.Errorf("a set that would ride a token never handed was opened %d times", sets.opened-opened)
+	}
+
+	// UPGRADED, IT IS RENEWED.
+	wire.mu.Lock()
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver}
+	wire.mu.Unlock()
+
+	passes(t, ctl, 1)
+
+	if got := wire.tokensSent(nodeapi.CommandWorkspaceDeliver); len(got) != delivered+1 || got[len(got)-1] == "" {
+		t.Errorf("the node at the receiver's wire was handed %q, want its token", got[delivered:])
 	}
 }
 
@@ -659,6 +661,12 @@ func TestARemovalAnOldNodeCannotCarryIsSaid(t *testing.T) {
 	f.wire.mu.Lock()
 	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets - 1}
 	f.wire.mu.Unlock()
+
+	// THE REFUSAL THE LEDGER RECORDS: a node below the token's receiver's wire is asked
+	// nothing of GitHub for (#1191), so what it owes is the ledger's.
+	if err := f.a.SetWorkspaceTokenRefusal(t.Context(), ws.ID, workspace.TokenNoWriteAccess); err != nil {
+		t.Fatal(err)
+	}
 
 	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
 

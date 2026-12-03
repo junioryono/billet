@@ -711,8 +711,9 @@ func (c *Controller) startToken(ctx context.Context, ws workspace.Workspace, cmp
 ) (nodeapi.WorkspaceDeliveries, bool) {
 	// A PROCESS BELOW THE TOKEN'S WIRE IS SENT NO START, with a token or without: the plane
 	// refuses every workspace start below it, so none is recorded as dispatched, and
-	// nothing is minted that could not be delivered.
-	if target.Wire < nodeapi.VersionRepositoryToken {
+	// nothing is minted that could not be delivered. The token's wire is the receiver's
+	// (#1191): a process below it would merge the token into the guest's metadata.
+	if target.Wire < nodeapi.VersionTokenReceiver {
 		return nil, false
 	}
 
@@ -812,14 +813,21 @@ func (c *Controller) deliver(ctx context.Context, ws workspace.Workspace, cmp wo
 	return res, err
 }
 
-// deliveryWire is the oldest wire a command carrying deliveries goes to: the token's,
-// and the secrets' for one that carries a set.
+// deliveryWire is the oldest wire a command carrying deliveries goes to: the receiver's
+// for one that carries a token (#1191), the secrets' for one that carries a set, and the
+// token's otherwise.
 func deliveryWire(deliveries nodeapi.WorkspaceDeliveries) int {
+	wire := nodeapi.VersionRepositoryToken
+
 	if deliveries.Has(nodeapi.DeliveryWorkspaceSecrets) {
-		return nodeapi.VersionWorkspaceSecrets
+		wire = max(wire, nodeapi.VersionWorkspaceSecrets)
 	}
 
-	return nodeapi.VersionRepositoryToken
+	if deliveries.Has(nodeapi.DeliveryRepositoryToken) {
+		wire = max(wire, nodeapi.VersionTokenReceiver)
+	}
+
+	return wire
 }
 
 // renewTokens carries every workspace compute's tokens one step further. It first
@@ -942,9 +950,9 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		c.recordRefusal(ctx, ws, st.refusal)
 	}
 
-	// A RUNNING GUEST ON A NODE A VERSION OR TWO BEHIND IS STILL RENEWED, its token alone: a
-	// set goes only to a node at the secrets' wire (secretsDelivery), and a fork proved by
-	// an older one records no receiver anyway.
+	// A RUNNING GUEST ON A NODE A VERSION OR TWO BEHIND IS STILL HANDED WHAT CARRIES NO TOKEN:
+	// a removal of its secrets, on the secrets' own wire (secretsDelivery). Its token waits
+	// for the receiver's wire, below.
 	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
 	if !ok || target.Wire < nodeapi.VersionRepositoryToken {
 		return nil
@@ -969,6 +977,21 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		if err := c.withdrawSecrets(ctx, ws, cmp, target, st); err != nil {
 			return err
 		}
+	}
+
+	// A RUNNING GUEST ON A NODE BELOW THE RECEIVER'S WIRE IS MINTED AND HANDED NO TOKEN until
+	// that node is upgraded (#1191): its process would merge the token into the guest's
+	// metadata, which every process in the guest reads, so it goes without, and its token's
+	// hour runs out. With nothing asked of GitHub, a removal the ledger's record owes is sent
+	// as one GitHub did not answer sends it, since nothing has proved the owner since.
+	if target.Wire < nodeapi.VersionTokenReceiver {
+		if st.withdrawOwed {
+			st.owedFromLedger = false
+
+			return c.withdrawSecrets(ctx, ws, cmp, target, st)
+		}
+
+		return nil
 	}
 
 	now := c.now()

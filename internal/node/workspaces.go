@@ -1404,16 +1404,28 @@ func (r *Runner) workspaceDeliver(ctx context.Context, cmd nodeapi.WorkspaceComm
 }
 
 // handOver hands a running workspace's guest what deliveries carry, the token first.
+//
+// A GUEST THAT HOLDS NO TOKEN STILL GETS ITS SECRETS (#1191): its golden predates the
+// token's receiver, which asking again never changes, and the secrets ride every renewal,
+// so stopping at the token would leave its set unchanged for the workspace's life. The
+// token's refusal is still the answer.
 func (r *Runner) handOver(ctx context.Context, name, workspaceID string, deliveries provider.WorkspaceDeliveries,
 	out *nodeapi.WorkspaceResult,
 ) error {
+	var tokenErr error
+
 	if deliveries.RepositoryToken != nil {
 		holder, err := capability[provider.RepositoryTokenHolder](r.provider, "renew a workspace's repository token")
 		if err != nil {
 			return err
 		}
 
-		if err := holder.UpdateRepositoryToken(ctx, name, workspaceID, *deliveries.RepositoryToken); err != nil {
+		err = holder.UpdateRepositoryToken(ctx, name, workspaceID, *deliveries.RepositoryToken)
+
+		switch {
+		case errors.Is(err, provider.ErrRepositoryTokenUnsupported):
+			tokenErr = err
+		case err != nil:
 			return err
 		}
 	}
@@ -1432,7 +1444,7 @@ func (r *Runner) handOver(ctx context.Context, name, workspaceID string, deliver
 		secretsResult(secrets, out)
 	}
 
-	return nil
+	return tokenErr
 }
 
 // secretsResult answers what became of a set of secrets beyond its being answered.

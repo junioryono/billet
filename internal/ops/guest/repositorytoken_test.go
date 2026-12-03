@@ -366,9 +366,52 @@ func TestTheReceiverHoldsOnlyATokenItsHelperWouldRead(t *testing.T) {
 	if got := hold([]byte(doc)); got.Outcome != guestsecrets.Held || len(handed) != 1 || string(handed[0]) != doc {
 		t.Errorf("a token the helper reads answered %+v, the store handed %d", got, len(handed))
 	}
+}
 
-	// THE RECEIVER'S OWN HANDLERS HOLD IT THROUGH THIS RULE.
-	if receiverHandlers(&guestsecrets.Store{}, nil).Token == nil {
-		t.Error("the receiver holds no token")
+// A READ THE RECEIVER'S REPLACEMENT CROSSED IS READ AGAIN, ONCE: one that met the old
+// file's zeros or its closed directory, and an absence is the answer at once.
+func TestATokenReadThatCrossedItsReplacementIsReadAgainOnce(t *testing.T) {
+	t.Parallel()
+
+	doc := []byte(tokenDocument(t, time.Now().Add(time.Hour)))
+
+	for name, first := range map[string]func() ([]byte, error){
+		"the old file's zeros":       func() ([]byte, error) { return make([]byte, len(doc)), nil },
+		"its closed directory":       func() ([]byte, error) { return nil, os.ErrPermission },
+		"a document cut mid-replace": func() ([]byte, error) { return append([]byte(nil), doc[:len(doc)/2]...), nil },
+	} {
+		reads := 0
+
+		tok, err := heldToken("path", func(string) ([]byte, error) {
+			reads++
+			if reads == 1 {
+				return first()
+			}
+
+			return append([]byte(nil), doc...), nil
+		})
+		if err != nil || tok.Token.Reveal() != pushToken || reads != 2 {
+			t.Errorf("%s: read %d times, %v; want the token on the second read", name, reads, err)
+		}
+	}
+
+	reads := 0
+
+	if _, err := heldToken("path", func(string) ([]byte, error) {
+		reads++
+
+		return make([]byte, 8), nil
+	}); err == nil || reads != 2 {
+		t.Errorf("a token that never reads answered %v after %d reads, want a refusal after 2", err, reads)
+	}
+
+	reads = 0
+
+	if _, err := heldToken("path", func(string) ([]byte, error) {
+		reads++
+
+		return nil, os.ErrNotExist
+	}); !errors.Is(err, os.ErrNotExist) || reads != 1 {
+		t.Errorf("an absent token answered %v after %d reads, want the absence at once", err, reads)
 	}
 }

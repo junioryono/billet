@@ -528,8 +528,10 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 	// A GUEST WHOSE RECEIVER HOLDS NO TOKEN IS REFUSED ONE BEFORE ANYTHING IS HANDED TO IT
 	// (#1191): its helper reads the token from its metadata, which no token reaches any
 	// more, so it could never clone or push. Refused while its checkout is unmarked, it is
-	// ended, and its golden must be built again.
-	if deliveries.RepositoryToken != nil && !res.Unique.receivesToken() {
+	// ended, and its golden must be built again. One marked already (by an earlier billet)
+	// may hold its guest's writes: it goes on as far as the token's push, which refuses it
+	// the same way, and is left running.
+	if deliveries.RepositoryToken != nil && !res.Unique.receivesToken() && !res.CheckoutMarked {
 		return fmt.Errorf("firecracker: %s: %w", name, errTokenUnsupported)
 	}
 

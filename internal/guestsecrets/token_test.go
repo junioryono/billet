@@ -136,7 +136,9 @@ func TestATokenFrameThatDoesNotReadIsRefusedMalformed(t *testing.T) {
 		go func() {
 			defer node.Close()
 
-			_, _ = io.WriteString(node, frame)
+			if _, err := io.WriteString(node, frame); err != nil {
+				return
+			}
 		}()
 
 		var answer bytes.Buffer
@@ -146,11 +148,14 @@ func TestATokenFrameThatDoesNotReadIsRefusedMalformed(t *testing.T) {
 			io.Writer
 		}{guest, &answer}
 
-		_ = Receive(rw, Handlers{Token: func([]byte) TokenAnswer {
+		// A FRAME THAT DOES NOT READ IS ITS EXCHANGE'S ERROR, answered all the same.
+		if err := Receive(rw, Handlers{Token: func([]byte) TokenAnswer {
 			asked = true
 
 			return TokenAnswer{Outcome: Held}
-		}})
+		}}); err == nil {
+			t.Errorf("%s: the exchange of a frame that does not read ended without an error", name)
+		}
 
 		if asked || answer.String() != "refused malformed\n" {
 			t.Errorf("%s: answered %q, handler asked %v; want refused malformed, unasked", name, answer.String(), asked)
@@ -200,7 +205,8 @@ func TestTheTokensPathIsBelowTheRootApartFromTheSet(t *testing.T) {
 		t.Errorf("TokenPath = %s, want %s", got, want)
 	}
 
-	if filepath.Dir(TokenPath("/r")) == filepath.Join("/r", "set") {
+	// "set" is the held set's directory (store_linux.go's setName).
+	if filepath.Dir(TokenPath("/r")) == filepath.Join("/", "r", "set") {
 		t.Error("the token is held inside the set, which every set's swap replaces")
 	}
 }

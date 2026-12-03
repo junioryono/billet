@@ -72,7 +72,9 @@ func TestACloneGoesOnlyToAProcessThatKnowsIt(t *testing.T) {
 		}
 	}
 
-	register(nodeapi.VersionWorkspaceClone, "current")
+	// AT THE TOKEN'S RECEIVER'S WIRE, above the clone's: the launch carries the token its
+	// clone is made with (#1191).
+	register(max(nodeapi.VersionWorkspaceClone, nodeapi.VersionTokenReceiver), "current")
 
 	for kind, body := range map[nodeapi.CommandKind]nodeapi.WorkspaceCommand{
 		nodeapi.CommandWorkspaceLaunch: launch, nodeapi.CommandWorkspaceClone: status,

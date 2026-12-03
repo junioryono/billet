@@ -3,9 +3,11 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -141,6 +143,58 @@ func TestADeliverHandsASetAloneToTheBackend(t *testing.T) {
 	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, cmd, false); res.OK ||
 		!strings.Contains(res.Error, "could not be told") {
 		t.Errorf("a deliver the backend could not prove = %+v (%s), want its error", res.Workspace, res.Error)
+	}
+}
+
+// tokenSecretsHost is a secrets host that also renews a running workspace's token,
+// answering tokenErr.
+type tokenSecretsHost struct {
+	*secretsHost
+
+	tokenErr error
+	renewals int
+}
+
+func (h *tokenSecretsHost) UpdateRepositoryToken(context.Context, string, string, agentauth.RepositoryToken) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.renewals++
+
+	return h.tokenErr
+}
+
+// A GUEST THAT HOLDS NO TOKEN STILL GETS ITS SECRETS FROM A RENEWAL (#1191): its golden
+// predates the token's receiver, the secrets ride every renewal, and the token's refusal is
+// still the answer; a token that could not be told delivered stops the renewal there.
+func TestARenewalToAGuestHoldingNoTokenStillHandsOverItsSecrets(t *testing.T) {
+	t.Parallel()
+
+	cmd := nodeapi.WorkspaceCommand{Compute: strings.Repeat("b", workspace.IDLength),
+		Workspace: strings.Repeat("c", workspace.IDLength), Repository: "acme/web",
+		Provider: config.ProviderFirecracker, Deliveries: []nodeapi.WorkspaceDelivery{aDelivered(), aSet()}}
+
+	for name, c := range map[string]struct {
+		tokenErr error
+		handed   int
+	}{
+		"a guest holding no token":       {fmt.Errorf("billet-x: %w", provider.ErrRepositoryTokenUnsupported), 1},
+		"a token that could not be told": {errors.New("whether it took its repository token could not be told"), 0},
+	} {
+		_, base := secretsRunner(t)
+		host := &tokenSecretsHost{secretsHost: base, tokenErr: c.tokenErr}
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, cmd, false)
+		if res.OK || !strings.Contains(res.Error, c.tokenErr.Error()) {
+			t.Errorf("%s: answered %+v (%s), want the token's error", name, res.Workspace, res.Error)
+		}
+
+		if host.renewals != 1 || len(host.delivered) != c.handed {
+			t.Errorf("%s: the token was asked %d times and the set handed over %d, want 1 and %d", name,
+				host.renewals, len(host.delivered), c.handed)
+		}
 	}
 }
 

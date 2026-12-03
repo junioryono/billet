@@ -177,7 +177,7 @@ func TestAPassPastItsStartAllowanceMintsNoMoreStarts(t *testing.T) {
 
 	ws := workspace.Workspace{ID: "ws-1", Repository: "acme/web", OwnerID: 1, OrganisationID: 2, RepositoryID: 3}
 	cmp := workspace.Compute{ID: "c1", WorkspaceID: ws.ID}
-	target := nodeplane.WorkspaceTarget{Wire: nodeapi.VersionRepositoryToken}
+	target := nodeplane.WorkspaceTarget{Wire: nodeapi.VersionTokenReceiver}
 
 	c.startMints = tokenStartBudget
 
@@ -233,7 +233,7 @@ func TestAPassesStartAllowanceIsSpentByTheMintsItWaitsOn(t *testing.T) {
 		c := &Controller{Requests: &Requests{access: access}, log: slog.New(slog.DiscardHandler),
 			now: func() time.Time { return now }, tokens: map[string]*computeTokens{}}
 
-		target := nodeplane.WorkspaceTarget{Wire: nodeapi.VersionRepositoryToken}
+		target := nodeplane.WorkspaceTarget{Wire: nodeapi.VersionTokenReceiver}
 		start := func(i int) {
 			ws := workspace.Workspace{ID: fmt.Sprintf("ws-%d", i), Repository: "acme/web", OwnerID: 1,
 				OrganisationID: 2, RepositoryID: 3}
@@ -300,7 +300,7 @@ func TestAStartBelowTheTokensWireWaitsWithOrWithoutIDs(t *testing.T) {
 	c := &Controller{Requests: &Requests{access: access}, log: slog.New(slog.DiscardHandler),
 		now: func() time.Time { return now }, tokens: map[string]*computeTokens{}}
 
-	below := nodeplane.WorkspaceTarget{Wire: nodeapi.VersionRepositoryToken - 1}
+	below := nodeplane.WorkspaceTarget{Wire: nodeapi.VersionTokenReceiver - 1}
 
 	for name, ws := range map[string]workspace.Workspace{
 		"ids recorded":   {ID: "ws-1", Repository: "acme/web", OwnerID: 1, OrganisationID: 2, RepositoryID: 3},

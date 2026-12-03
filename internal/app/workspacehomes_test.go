@@ -133,7 +133,7 @@ func homesController(t *testing.T, renew time.Duration) (*workspacectl.Controlle
 
 	// THE NODE SPEAKS THE HOMES' WIRE AND SAYS IT ATTACHES EFS HOMES.
 	wire.mu.Lock()
-	wire.wires = map[string]int{ctlNode: nodeapi.VersionHomes}
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver}
 	wire.homes = []string{config.HomesEFS}
 	wire.mu.Unlock()
 

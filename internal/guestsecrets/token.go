@@ -24,9 +24,13 @@ import (
 // THE DOCUMENT IS OPAQUE HERE: the receiver's handler judges it (agentauth's rules), and
 // nothing of it is ever quoted.
 
-// maxTokenFrame bounds a token's document: a repository's name, its expiry and a token of
-// at most 4096 bytes, with the JSON around them.
-const maxTokenFrame = 8 << 10
+// MaxTokenDocument bounds a token's document, as it is pushed, held and read by the
+// helper: a repository's name, its expiry and a token of at most 4096 printable bytes,
+// each of which JSON may write as six (`<` is <), with the JSON around them.
+const MaxTokenDocument = 32 << 10
+
+// maxTokenFrame is MaxTokenDocument, the frame's own bound.
+const maxTokenFrame = MaxTokenDocument
 
 // The token's place in a store: a directory of its own beside the set, exchanged whole
 // when the token is replaced, holding the one file.
@@ -45,7 +49,9 @@ type TokenOutcome string
 const (
 	// Held is a token the guest now holds, in place of the one it held.
 	Held TokenOutcome = "held"
-	// TokenRefused is a token the guest did not take, its old one kept.
+	// TokenRefused is a token the guest did not take: refused by its rules or unsupported,
+	// its old one kept; or a failure of its store, after which it may hold either, which the
+	// node reads as could-not-tell.
 	TokenRefused TokenOutcome = "refused"
 )
 

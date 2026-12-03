@@ -259,6 +259,13 @@ func (d WorkspaceDeliveries) MarshalJSON() ([]byte, error) { return json.Marshal
 // LogValue is the slog-safe rendering.
 func (d WorkspaceDeliveries) LogValue() slog.Value { return slog.StringValue(d.redacted()) }
 
+// ErrRepositoryTokenUnsupported is a workspace's guest that holds no repository token
+// where its backend delivers one (#1191): its golden predates that, asking again changes
+// nothing, and the golden must be built again. What else a delivery carries is still
+// handed over.
+var ErrRepositoryTokenUnsupported = errors.New("its golden's guest holds no repository token in its receiver; " +
+	"build the golden again from a guest image of this billet or later")
+
 // RepositoryTokenHolder is a WorkspaceHost that replaces the repository token in a
 // running workspace's guest, and nothing else of it: the renewal of the token its
 // delivery stage received (#1001). It refuses an instance that is not a workspace whose

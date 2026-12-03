@@ -41,6 +41,7 @@ import (
 	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/guestunique"
+	"github.com/junioryono/billet/internal/regularfile"
 	"github.com/junioryono/billet/internal/version"
 )
 
@@ -297,8 +298,8 @@ var errNoRepositoryToken = errors.New("this guest was given no repository token,
 	"the repository")
 
 // maxHeldToken bounds the token's document as the helper reads it: what the receiver
-// takes (guestsecrets' frame), and no more.
-const maxHeldToken = 8 << 10
+// takes, and no more.
+const maxHeldToken = guestsecrets.MaxTokenDocument
 
 // repositoryToken is `billet guest repository-token`: git's credential helper for
 // the workspace's repository, configured as
@@ -367,7 +368,7 @@ func repositoryToken(_ context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("--format is %s or %s", formatGitCredential, formatToken)
 	}
 
-	tok, err := heldToken(guestsecrets.TokenPath(*secretsRoot))
+	tok, err := heldToken(guestsecrets.TokenPath(*secretsRoot), readHeldToken)
 
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -395,17 +396,23 @@ func repositoryToken(_ context.Context, env cli.Env, args []string) error {
 // heldToken reads the token the receiver holds at path: os.ErrNotExist for a guest given
 // none, and otherwise the token or an error that quotes nothing of the file.
 //
-// READ AGAIN ONCE when what it read is not a token: the receiver replaces the token by
-// exchanging its directory and then overwriting the old one, so a read that opened the
-// old file just before the exchange can read its zeros.
-func heldToken(path string) (agentauth.RepositoryToken, error) {
+// READ AGAIN ONCE on anything but an absence: the receiver replaces the token by
+// exchanging its directory and then closing and overwriting the old one, so a read that
+// reached the old directory or file just before the exchange can be refused it, or read
+// its zeros. read is readHeldToken, or a test's.
+func heldToken(path string, read func(string) ([]byte, error)) (agentauth.RepositoryToken, error) {
 	var err error
 
 	for range 2 {
 		var raw []byte
 
-		if raw, err = readHeldToken(path); err != nil {
+		raw, err = read(path)
+
+		switch {
+		case errors.Is(err, os.ErrNotExist):
 			return agentauth.RepositoryToken{}, err
+		case err != nil:
+			continue
 		}
 
 		var tok agentauth.RepositoryToken
@@ -421,30 +428,20 @@ func heldToken(path string) (agentauth.RepositoryToken, error) {
 	return agentauth.RepositoryToken{}, err
 }
 
-// readHeldToken reads the file at path, refusing a link, a FIFO, a device and anything past
-// maxHeldToken: the receiver writes a regular file, and the helper never waits on one that
-// is something else.
+// readHeldToken reads the file at path through regularfile, refusing a link, a FIFO, a
+// device and anything past maxHeldToken before anything of it is read: the receiver
+// writes a regular file, and the helper never waits on, or opens, one that is something
+// else. An absence is os.ErrNotExist; nothing else it answers quotes the file.
 func readHeldToken(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
+	raw, err := regularfile.ReadFile(path, maxHeldToken, regularfile.Options{NoFollow: true})
 
-		return nil, errors.New("this guest's repository token could not be opened")
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, errors.New("this guest's repository token is not a file its receiver wrote")
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(f, maxHeldToken+1))
-	if err != nil || len(raw) > maxHeldToken {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, err
+	case err != nil:
 		clear(raw)
 
-		return nil, errors.New("this guest's repository token could not be read whole")
+		return nil, errors.New("this guest's repository token could not be read as the file its receiver wrote")
 	}
 
 	return raw, nil

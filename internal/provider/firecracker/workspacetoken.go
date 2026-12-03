@@ -28,8 +28,7 @@ var errTokenUnanswered = errors.New("the guest's receiver did not take the works
 // errTokenUnsupported is a fork whose proof says its receiver holds no repository token:
 // its golden was captured from a guest image whose helper reads the token from its
 // metadata, which no token reaches any more, and asking again changes nothing.
-var errTokenUnsupported = errors.New("its golden's guest holds no repository token in its receiver; build the " +
-	"golden again from a guest image of this billet or later")
+var errTokenUnsupported = provider.ErrRepositoryTokenUnsupported
 
 // UpdateRepositoryToken replaces the repository token a running workspace's guest pushes
 // with, and nothing else of it (#512, #1001).

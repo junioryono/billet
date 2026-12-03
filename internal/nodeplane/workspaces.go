@@ -190,6 +190,13 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionRepositoryToken)
 	}
 
+	// A TOKEN ONLY TO A PROCESS THAT HANDS IT TO THE GUEST'S ROOT RECEIVER
+	// (VersionTokenReceiver, #1191): an older one would merge it into the guest's metadata,
+	// which every process in the guest reads.
+	if body.Deliveries.Has(nodeapi.DeliveryRepositoryToken) {
+		pend.minWire = max(pend.minWire, nodeapi.VersionTokenReceiver)
+	}
+
 	// A SET OF SECRETS ONLY TO A PROCESS THAT TAKES ONE (VersionWorkspaceSecrets, #1008):
 	// an older one refuses the kind. A command without one goes where the token goes, so a
 	// running workspace on a node a version behind keeps its token through an upgrade.

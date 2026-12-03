@@ -66,6 +66,10 @@ type gitHub struct {
 	want     atomic.Value
 	authed   atomic.Int64
 	connects atomic.Int64
+	// next, when set, is a helper git is configured to ask after billet's, and
+	// withoutBillet leaves billet's out, the control that next answers.
+	next          string
+	withoutBillet bool
 }
 
 func newGitHub(t *testing.T) *gitHub {
@@ -232,12 +236,20 @@ func tunnel(conn net.Conn, upstream string, connects *atomic.Int64) {
 		return
 	}
 
-	done := make(chan struct{}, 2)
+	// BOTH COPIES JOINED: the first to end closes both ends, which ends the other.
+	var copies sync.WaitGroup
 
-	go func() { _, _ = io.Copy(up, br); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(conn, up); done <- struct{}{} }()
-
-	<-done
+	copies.Go(func() {
+		_, _ = io.Copy(up, br)
+		_ = conn.Close()
+		_ = up.Close()
+	})
+	copies.Go(func() {
+		_, _ = io.Copy(conn, up)
+		_ = conn.Close()
+		_ = up.Close()
+	})
+	copies.Wait()
 }
 
 // plainGit runs git for the test's own setup, reading no configuration of the host's.
@@ -271,10 +283,17 @@ func (g *gitHub) asGuest(t *testing.T, secrets, dir string, args ...string) (str
 
 	base := []string{
 		"-c", "credential.helper=",
-		"-c", "credential.https://github.com.helper=!" + self + " repository-token --secrets " + secrets,
 		"-c", "credential.https://github.com.useHttpPath=true",
 		"-c", "http.proxy=" + g.proxy,
 		"-c", "http.sslCAInfo=" + g.ca,
+	}
+
+	if !g.withoutBillet {
+		base = append(base, "-c", "credential.https://github.com.helper=!"+self+" repository-token --secrets "+secrets)
+	}
+
+	if g.next != "" {
+		base = append(base, "-c", "credential.https://github.com.helper="+g.next)
 	}
 
 	cmd := exec.CommandContext(t.Context(), "git", append(base, args...)...)
@@ -287,6 +306,35 @@ func (g *gitHub) asGuest(t *testing.T, secrets, dir string, args ...string) (str
 	out, err := cmd.CombinedOutput()
 
 	return string(out), err
+}
+
+// THE RECEIVER'S OWN HANDLER HOLDS ONLY A TOKEN ITS HELPER WOULD READ: a document the
+// rules refuse never reaches its Store, and one they take is held where the helper reads it.
+func TestTheReceiversHandlerHoldsOnlyATokenItsHelperWouldRead(t *testing.T) {
+	t.Parallel()
+
+	secrets := filepath.Join(t.TempDir(), "secrets")
+	store := &guestsecrets.Store{Root: secrets, UID: os.Getuid(), GID: os.Getgid(), Home: t.TempDir(),
+		Log: slog.New(slog.DiscardHandler)}
+	handle := receiverHandlers(store, slog.New(slog.DiscardHandler)).Token
+
+	if got := handle([]byte(`{"repository":"acme/widgets","token":"SECRET-BYTES"}`)); got !=
+		(guestsecrets.TokenAnswer{Outcome: guestsecrets.TokenRefused, Reason: guestsecrets.TokenReasonRules}) {
+		t.Errorf("a document the rules refuse answered %+v", got)
+	}
+
+	if _, err := os.Lstat(guestsecrets.TokenPath(secrets)); !os.IsNotExist(err) {
+		t.Fatalf("a document the rules refuse was held: %v", err)
+	}
+
+	doc := tokenDocument(t, time.Now().Add(time.Hour))
+	if got := handle([]byte(doc)); got.Outcome != guestsecrets.Held {
+		t.Fatalf("a token the helper reads answered %+v", got)
+	}
+
+	if raw, err := os.ReadFile(guestsecrets.TokenPath(secrets)); err != nil || string(raw) != doc {
+		t.Errorf("the token held reads %d bytes, %v", len(raw), err)
+	}
 }
 
 // A WORKSPACE'S GIT CLONES AND PUSHES WITH THE TOKEN ITS RECEIVER HOLDS (#1191): the
@@ -383,11 +431,17 @@ func TestAWorkspacesGitClonesAndPushesWithTheTokenItsReceiverHolds(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// NONE HELD, NONE OFFERED: the helper tells git to quit, and the server is asked
-	// nothing it takes.
+	// NONE HELD, NONE OFFERED: the helper tells git to quit, so neither the server is asked
+	// anything it takes nor git's next helper asked at all, though that one would answer
+	// with the token the server takes: a helper that crashed or answered nothing would let
+	// git ask it, and the push would succeed.
 	if err := os.RemoveAll(filepath.Dir(guestsecrets.TokenPath(secrets))); err != nil {
 		t.Fatal(err)
 	}
+
+	asked := filepath.Join(t.TempDir(), "asked")
+	g.next = "!f() { echo asked >> " + asked + "; printf 'username=x-access-token\\npassword=%s\\n' " + second +
+		"; }; f"
 
 	authed := g.authed.Load()
 
@@ -401,5 +455,20 @@ func TestAWorkspacesGitClonesAndPushesWithTheTokenItsReceiverHolds(t *testing.T)
 
 	if got := g.authed.Load(); got != authed {
 		t.Errorf("the server took %d requests with no token held", got-authed)
+	}
+
+	if _, err := os.Stat(asked); !os.IsNotExist(err) {
+		t.Errorf("git asked its next helper after billet's told it to quit: %v", err)
+	}
+
+	// THE NEXT HELPER WOULD HAVE ANSWERED: without billet's, git asks it and the push goes.
+	g.withoutBillet = true
+
+	if out, err := g.asGuest(t, secrets, checkout, "push", "-q", "origin", "HEAD:refs/heads/feature"); err != nil {
+		t.Fatalf("the control push through the next helper alone: %v\n%s", err, out)
+	}
+
+	if _, err := os.Stat(asked); err != nil {
+		t.Errorf("the control push did not ask the next helper: %v", err)
 	}
 }

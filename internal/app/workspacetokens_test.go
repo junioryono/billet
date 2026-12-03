@@ -237,8 +237,10 @@ func TestAStartCarriesItsTokenAndARenewalReplacesIt(t *testing.T) {
 	floor := wire.floors[nodeapi.CommandWorkspaceDeliver]
 	wire.mu.Unlock()
 
-	if floor != nodeapi.VersionRepositoryToken {
-		t.Errorf("the deliver was dispatched at floor %d, want %d", floor, nodeapi.VersionRepositoryToken)
+	// AT THE TOKEN'S RECEIVER'S WIRE (#1191): a process below it would merge the token into
+	// its guest's metadata.
+	if floor != nodeapi.VersionTokenReceiver {
+		t.Errorf("the deliver was dispatched at floor %d, want %d", floor, nodeapi.VersionTokenReceiver)
 	}
 
 	if _, _, revoked := access.counts(); len(revoked) != 0 {
