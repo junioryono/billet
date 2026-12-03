@@ -580,7 +580,11 @@ func (c *Controller) proveWithoutToken(ctx context.Context, ws workspace.Workspa
 	default:
 		st.failures++
 		wait := st.wait(done)
-		st.retryAt = done.Add(wait)
+
+		// ONLY GITHUB'S LATEST WORD DECIDES, as a mint's: an earlier refusal no longer stands,
+		// so nothing starts or stops on it, while the removal it owed goes on being carried
+		// out (withdrawOwed, which withdrawSecrets set) until the guest is proved cleared.
+		st.refused, st.retryAt = false, done.Add(wait)
 
 		c.log.Warn("could not prove the owner of a workspace that is given no repository token; it is asked again",
 			"workspace", ws.ID, "compute", cmp.ID, "repository", ws.Repository, "asked_again_in", wait, "error", err)
@@ -910,19 +914,11 @@ func (c *Controller) startToken(ctx context.Context, ws workspace.Workspace, cmp
 	// refuses every workspace start below it, so none is recorded as dispatched, and
 	// nothing is minted that could not be delivered. The token's wire is the receiver's
 	// (#1191): a process below it would merge the token into the guest's metadata.
+	//
+	// ONE WHOSE START MAY HAVE REACHED THE NODE ALREADY (an answer lost, the node gone back
+	// below the receiver's wire since) has its owner proved by the renewal, whatever becomes
+	// of its start (renewTokens).
 	if target.Wire < nodeapi.VersionTokenReceiver {
-		// UNLESS ITS START MAY HAVE REACHED THE NODE ALREADY (an answer lost, the node gone
-		// back below the receiver's wire since): its guest may hold the secrets that start
-		// carried, so its owner is proved on the token's cadence without one, and GitHub's
-		// refusal removes them, as a running guest's would be.
-		if cmp.Phase == workspace.PhaseLaunching && c.access != nil && hasIDs(ws) &&
-			target.Wire >= nodeapi.VersionStartOnStore {
-			if err := c.proveWithoutToken(ctx, ws, cmp, target, c.tokensOf(cmp.ID), false); err != nil {
-				c.log.Warn("could not carry out what GitHub said of the owner of a start a node below the token's "+
-					"receiver may hold", "workspace", ws.ID, "compute", cmp.ID, "error", err)
-			}
-		}
-
 		return nil, false
 	}
 
@@ -1092,6 +1088,15 @@ func (c *Controller) renewTokens(ctx context.Context) error {
 			}
 		case cmp.Phase == workspace.PhaseRunning:
 			running = append(running, *cmp)
+		case cmp.Phase == workspace.PhaseLaunching:
+			// A START WHOSE ANSWER WAS LOST, ITS NODE BELOW THE RECEIVER'S WIRE SINCE (#1191):
+			// it is sent no start again there, and its guest may hold what the start carried,
+			// so its owner is proved in this rotation, on its allowance, whatever becomes of
+			// its start.
+			if t, ok := c.wire.WorkspaceTargetOf(cmp.Node); ok && t.Wire < nodeapi.VersionTokenReceiver &&
+				t.Wire >= nodeapi.VersionStartOnStore {
+				running = append(running, *cmp)
+			}
 		}
 	}
 
@@ -1127,7 +1132,8 @@ func (c *Controller) renewTokens(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// renewToken is renewTokens for one running workspace compute.
+// renewToken is renewTokens for one running workspace compute, or one whose start may have
+// reached a node below the token's receiver's wire.
 func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) error {
 	ws, err := c.alloc.Workspace(ctx, cmp.WorkspaceID)
 	if err != nil {
@@ -1147,9 +1153,10 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		c.revokeAll(st, c.now())
 
 		return nil
-	case ws.State != workspace.StateRunning:
+	case ws.State != workspace.StateRunning && cmp.Phase != workspace.PhaseLaunching:
 		return nil
-	case ws.Request == workspace.RequestSuspend || (ws.Request == workspace.RequestDestroy && !ws.RequestGuarded):
+	case ws.State == workspace.StateRunning && (ws.Request == workspace.RequestSuspend ||
+		(ws.Request == workspace.RequestDestroy && !ws.RequestGuarded)):
 		// A SUSPEND OR A DESTROY ASKED FOR AND NOT YET BEGUN: the VMM is about to stop, and
 		// is minted and handed nothing new; its tokens go when the request begins. NOT A
 		// REMOVAL ITS OWNER ASKED WITHOUT DISCARD (#1039), which its checkout may refuse when
@@ -1190,10 +1197,13 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		}
 	}
 
-	// AN OWNER GITHUB'S LATEST WORD REFUSED KEEPS NO SECRETS (#1008): removed until its
-	// guest is proved cleared, at a pace of its own, whatever GitHub answers meanwhile short
-	// of proving the owner again. One owed on the ledger's record alone waits for GitHub to
-	// be asked first, below.
+	// A START NOT KNOWN RUNNING IS PROVED HERE ONLY BELOW THE RECEIVER'S WIRE, and handed
+	// nothing but a removal: at the wire its start is asked again, minting.
+	launching := ws.State != workspace.StateRunning
+	if launching && target.Wire >= nodeapi.VersionTokenReceiver {
+		return nil
+	}
+
 	// A RUNNING GUEST ON A NODE BELOW THE RECEIVER'S WIRE IS MINTED AND HANDED NO TOKEN until
 	// that node is upgraded (#1191): its process would merge the token into the guest's
 	// metadata, which every process in the guest reads, so it goes without, and its token's
@@ -1201,9 +1211,13 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	// for as long as it runs. Its owner is still proved on the token's cadence, without a
 	// token, so one GitHub refuses keeps no secrets there (proveWithoutToken).
 	if target.Wire < nodeapi.VersionTokenReceiver || st.tokenUnsupported {
-		return c.proveWithoutToken(ctx, ws, cmp, target, st, true)
+		return c.proveWithoutToken(ctx, ws, cmp, target, st, !launching)
 	}
 
+	// AN OWNER GITHUB'S LATEST WORD REFUSED KEEPS NO SECRETS (#1008): removed until its
+	// guest is proved cleared, at a pace of its own, whatever GitHub answers meanwhile short
+	// of proving the owner again. One owed on the ledger's record alone waits for GitHub to
+	// be asked first, below.
 	if st.refused || (st.withdrawOwed && !st.owedFromLedger) {
 		if err := c.withdrawSecrets(ctx, ws, cmp, target, st); err != nil {
 			return err
@@ -1273,7 +1287,9 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	// was minted, within its renewal period, so the set goes with it; a set that cannot be
 	// made now leaves the token to go alone, and the guest keeps the set it holds.
 	deliveries := nodeapi.WorkspaceDeliveries{tokenDelivery(tok)}
-	if d, ready := c.secretsDelivery(ctx, ws, target, st, true); ready && d != nil {
+
+	d, setReady := c.secretsDelivery(ctx, ws, target, st, true)
+	if setReady && d != nil {
 		deliveries = append(deliveries, *d)
 	}
 
@@ -1334,6 +1350,14 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		st.retryAt, st.failures, st.withdrawOwed = time.Time{}, 0, false
 		c.secretsDelivered(ctx, ws, cmp, st, deliveries, res.Workspace)
 		c.tokenUnheld(ctx, ws, cmp, st)
+
+		// A SET THAT COULD NOT BE MADE BESIDE IT is proved and made again on the backoff,
+		// never left until the token's cadence counted from its mint.
+		if !setReady {
+			now := c.now()
+			st.failures++
+			st.provedAt, st.retryAt = time.Time{}, now.Add(st.wait(now))
+		}
 
 		return nil
 	}
