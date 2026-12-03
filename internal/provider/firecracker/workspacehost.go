@@ -432,6 +432,15 @@ func (p *Provider) destroyNotExecuting(ctx context.Context, name string) error {
 // notExecuting is destroyNotExecuting's judgement of j's VMM, read under the teardown's own
 // hold of the lease's lock: nil only for one proved not executing its guest.
 func (p *Provider) notExecuting(ctx context.Context, j jail, res resources) error {
+	// AN EMPTIED CGROUP IS AN ENDED VMM (#1392), asked first, so a socket the VMM left as a
+	// loop or a link does not refuse every retry of a teardown after a proved stop; and asked
+	// once, so a cgroup seen holding a process is not forgotten by a second read that finds
+	// it gone.
+	cgroup := p.cgroupKnown(j)
+	if cgroup == cgroupEmpty {
+		return nil
+	}
+
 	// AS runState ASKS: whose VMM answers is checked, and a socket nothing answers
 	// on permits only with the VMM proved gone: its process exited, or, as stopVMM
 	// accepts, no VMM ever started (no pid file and a socket provably absent, a start
@@ -439,7 +448,7 @@ func (p *Provider) notExecuting(ctx context.Context, j jail, res resources) erro
 	info, err := p.apiAs(j.socket(), res.UID).info(ctx)
 
 	switch {
-	case err != nil && !errors.Is(err, errVMMPeer) && gone(err) && p.vmmNeverStartedOrExited(j):
+	case err != nil && !errors.Is(err, errVMMPeer) && gone(err) && p.vmmEnded(j, cgroup):
 		return nil
 	case err != nil:
 		return fmt.Errorf("firecracker: %s did not answer and is not proved exited: %w", j.id, err)
@@ -457,9 +466,20 @@ func (p *Provider) notExecuting(ctx context.Context, j jail, res resources) erro
 		j.id, bounded(info.State))
 }
 
-// vmmNeverStartedOrExited is whether j's VMM is proved gone: never started (vmmPID's
-// zero, with no error), or a process proved exited.
-func (p *Provider) vmmNeverStartedOrExited(j jail) bool {
+// vmmEnded is whether j's VMM is proved gone, given what its cgroup said (cgroupKnown):
+// never started (vmmPID's zero, with no error), or a process proved exited.
+func (p *Provider) vmmEnded(j jail, cgroup cgroupState) bool {
+	// THE CGROUP DECIDES WHERE THERE IS ONE (#1392), whatever the chroot's pid file says: an
+	// emptied one is the VMM's end, and one that holds a process, cannot be read or went
+	// since billet found it is a VMM that may run. Only a VMM there never was one for is
+	// read by its pid file.
+	switch cgroup {
+	case cgroupEmpty:
+		return true
+	case cgroupPopulated:
+		return false
+	}
+
 	if pid, err := p.vmmPID(j); err == nil && pid == 0 {
 		return true
 	}

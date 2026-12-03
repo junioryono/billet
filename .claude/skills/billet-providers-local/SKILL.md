@@ -56,6 +56,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The claims lock is waited for within its caller's context, never past it (#1266).**
 - **A capture names its generation, and records it in the builder's jail, before it asks for it (#1267).**
 - **A jail that would not go keeps its claims, and its removal takes what says whose it is last (#1284).**
+- **A VMM is stopped by its cgroup, which it cannot leave, and proved gone only by it (#1392).**
 - **A root disk is discarded only in the store its jail records it was made in (#1285).**
 - **One node process owns a network namespace's egress tables, and one that cannot take them touches nothing (#1197, ADR-049).**
 - **A real Firecracker test runs in a sandbox of its own and never makes a workspace's veth in the host's namespace (#1254, #1257).**
