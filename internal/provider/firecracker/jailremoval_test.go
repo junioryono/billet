@@ -528,3 +528,36 @@ func TestADirectoryUnderTheSocketsNameGoesBeforeThePidFile(t *testing.T) {
 		t.Fatalf("the pid file went with the socket: %v", err)
 	}
 }
+
+// THE CGROUP'S RECORDS GO BEFORE WHAT SAYS WHOSE THE JAIL IS (#1392, #1284): a record that will
+// not go leaves the jail still owned, so a later Destroy can still read and authorise it.
+func TestAJailsRemovalTakesTheCgroupRecordsBeforeItsOwnership(t *testing.T) {
+	t.Parallel()
+
+	j := jail{base: t.TempDir(), execName: "firecracker", id: theInstance}
+
+	if err := os.MkdirAll(j.root(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{j.ownerFile(), j.resourceFile()} {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A RECORD THAT WILL NOT GO: a directory, not empty, under its name.
+	if err := os.MkdirAll(filepath.Join(j.dir(), hadCgroupFile, "held"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := j.remove(); err == nil {
+		t.Fatal("a removal whose cgroup record would not go succeeded")
+	}
+
+	for _, path := range []string{j.ownerFile(), j.resourceFile()} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("%s went before the cgroup's record: %v", filepath.Base(path), err)
+		}
+	}
+}

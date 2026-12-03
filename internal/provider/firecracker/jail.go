@@ -771,9 +771,12 @@ func (j jail) remove() error {
 		}
 	}
 
+	// THE CGROUP'S RECORDS BEFORE WHAT SAYS WHOSE THE JAIL IS, which goes last (#1284): with the
+	// chroot gone, the cgroup is emptied until it is removed after the jail, so a retry reads
+	// its VMM's end from it whatever the records say.
 	for _, path := range []string{
-		j.resourceFile(), j.ownerFile(), filepath.Join(j.dir(), hadCgroupFile),
-		filepath.Join(j.dir(), pendingCgroupFile), j.dir(),
+		filepath.Join(j.dir(), hadCgroupFile), filepath.Join(j.dir(), pendingCgroupFile),
+		j.resourceFile(), j.ownerFile(), j.dir(),
 	} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fail(path, err)

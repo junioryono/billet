@@ -238,7 +238,7 @@ func (p *Provider) bootID() (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("firecracker: read this boot's id from %s: %w", p.bootIDPath, err)
+	return "", fmt.Errorf("firecracker: read this boot's id from %s: %w", p.bootIDPath, errors.Join(errBootUnknown, err))
 }
 
 // pendingCgroupFile, in a jail's directory, is the boot its claim was made in, written whole
@@ -271,7 +271,11 @@ func (p *Provider) writeCgroupPending(j jail) error {
 		return err
 	}
 
-	f, err := os.OpenFile(filepath.Join(j.dir(), pendingCgroupFile), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	// STAGED AND RENAMED INTO PLACE, so a claim cut short leaves it whole or absent, never torn:
+	// absent is a claim no VMM was started from, and a torn one would hold every teardown.
+	staged := filepath.Join(j.dir(), pendingCgroupFile+".new")
+
+	f, err := os.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("firecracker: record the boot %s is claimed in: %w", j.dir(), err)
 	}
@@ -286,6 +290,10 @@ func (p *Provider) writeCgroupPending(j jail) error {
 
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("firecracker: close the boot %s is claimed in: %w", j.dir(), err)
+	}
+
+	if err := os.Rename(staged, filepath.Join(j.dir(), pendingCgroupFile)); err != nil {
+		return fmt.Errorf("firecracker: record the boot %s is claimed in: %w", j.dir(), err)
 	}
 
 	if err := p.syncDir(j.dir()); err != nil {
@@ -331,6 +339,10 @@ func (p *Provider) cgroupMark(j jail) (bool, bool, error) {
 
 	return true, false, nil
 }
+
+// errBootUnknown is this boot's id unread: whether a record beside a cgroup is a contradiction
+// could not be told.
+var errBootUnknown = errors.New("this boot's id could not be read")
 
 // errBootContradiction is a record of another boot beside a cgroup that is there: the cgroup is
 // not this jail's VMM's, whose launch made the claim in the boot it ran in, so nothing in it is
@@ -539,8 +551,10 @@ func (p *Provider) stopVMMByCgroup(ctx context.Context, j jail, observe bool, st
 	//
 	// EXCEPT A CONTRADICTION, which says the cgroup is not this jail's VMM's: another jail of the
 	// same id under another chroot base resolves to the same cgroup, so nothing is killed.
+	//
+	// AND A BOOT THAT CANNOT BE READ, which rules no contradiction out.
 	markErr := p.markCgroup(j)
-	if errors.Is(markErr, errBootContradiction) {
+	if errors.Is(markErr, errBootContradiction) || errors.Is(markErr, errBootUnknown) {
 		return markErr
 	}
 

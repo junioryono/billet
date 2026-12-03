@@ -606,10 +606,9 @@ func TestACgroupGoneSinceABootIsItsVMMsEnd(t *testing.T) {
 	}
 }
 
-// A STOP THAT CANNOT RECORD ITS CGROUP STILL KILLS IT, AND HOLDS THE RELEASE (#1392): the
-// cgroup refuses its removal while it holds a process, so a kill without a record releases
-// nothing, and a VMM that made the record impossible (a full filesystem) is not left running.
-func TestAStopThatCannotRecordItsCgroupKillsItAndHolds(t *testing.T) {
+// A BOOT THAT CANNOT BE READ KILLS NOTHING, AND HOLDS THE RELEASE (#1392): whether a record beside
+// the cgroup is of another boot, and the cgroup another jail's, could not be told.
+func TestABootThatCannotBeReadKillsNothing(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
@@ -632,9 +631,8 @@ func TestAStopThatCannotRecordItsCgroupKillsItAndHolds(t *testing.T) {
 	discarded := len(h.disk.discarded)
 	h.disk.mu.Unlock()
 
-	if kills != 1 || discarded != 0 {
-		t.Fatalf("the cgroup was killed %d times and the disk discarded %d times, want killed once and no discard",
-			kills, discarded)
+	if kills != 0 || discarded != 0 {
+		t.Fatalf("the cgroup was killed %d times and the disk discarded %d times, want neither", kills, discarded)
 	}
 }
 
@@ -1260,8 +1258,15 @@ func TestARecordThatCannotBeWrittenKillsAndDoesNotWedge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// THE RETRY, WITH THE RECORD STILL IMPOSSIBLE: the cgroup emptied in this boot is the proof.
-	h.p.bootIDPath = filepath.Join(t.TempDir(), "missing")
+	// THE RETRY, WITH THE RECORD STILL IMPOSSIBLE (its directory's sync refused, as on a full
+	// filesystem): the cgroup emptied in this boot is the proof.
+	h.p.syncDir = func(path string) error {
+		if path == j.dir() {
+			return errors.New("sync: no space left on device")
+		}
+
+		return syncTestDirectory(path)
+	}
 
 	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
 		t.Fatalf("the retry of a teardown whose VMM its cgroup proved gone: %v", err)
@@ -1293,5 +1298,40 @@ func TestARecordOfAnotherBootBesideAnEmptiedCgroupHolds(t *testing.T) {
 
 	if discarded != 0 {
 		t.Fatal("the root disk was discarded beside a contradictory record")
+	}
+}
+
+// A CLAIM CUT SHORT BEFORE ITS RECORD WAS IN PLACE STARTED NO VMM, AND HOLDS NOTHING (#1392): the
+// record is staged and renamed, so what a crash leaves is a staged file and no record, read as
+// no cgroup found, and the jail's teardown reads its pid file.
+func TestAClaimCutShortBeforeItsRecordHoldsNothing(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+	pending := filepath.Join(j.dir(), pendingCgroupFile)
+
+	if err := os.Rename(pending, pending+".new"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(pending+".new", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{j.pidFile(), j.socket()} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+
+	if marked, _, err := h.p.cgroupMark(j); err != nil || marked {
+		t.Fatalf("a claim cut short = marked %t, %v, want no cgroup found", marked, err)
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("Destroy of a jail whose claim was cut short: %v", err)
 	}
 }

@@ -1102,7 +1102,7 @@ func ownerDurabilityOperations(j jail) []string {
 		"file:" + filepath.Base(j.ownerFile()),
 		"dir:" + j.dir(),
 		"dir:" + filepath.Dir(j.dir()),
-		"file:" + pendingCgroupFile,
+		"file:" + pendingCgroupFile + ".new",
 		"dir:" + j.dir(),
 	}
 
