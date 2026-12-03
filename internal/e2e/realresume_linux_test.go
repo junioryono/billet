@@ -193,7 +193,7 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 			in, found, err := current.Find(ctx, instance)
 			if err != nil {
-				t.Logf("diagnosis: whether %s is running could not be read (%v), so nothing of it is kept", instance, err)
+				t.Logf("diagnosis: whether %s is running could not be read, so nothing of it is kept", instance)
 
 				continue
 			}
@@ -206,7 +206,7 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 			sh, closeShell, err := openHomeShellErr(ctx, current, instance, time.Minute)
 			if err != nil {
-				t.Logf("diagnosis: no terminal in %s: %v", instance, err)
+				t.Logf("diagnosis: no terminal could be opened in %s, so nothing of it is kept", instance)
 
 				continue
 			}
@@ -617,13 +617,28 @@ const (
 	agentPane = "'=billet-agent:'"
 )
 
-// diagnosisLine is one line guestDiagnosis prints: its label, a value of counts, numbers and
-// fixed words, and the command's status.
-var diagnosisLine = regexp.MustCompile(`^== [a-z ]+: [0-9a-z=. ]* \(status [0-9]+\)$`)
+// diagnosisLine is one line guestDiagnosis prints: its label, its value and the command's
+// status.
+var diagnosisLine = regexp.MustCompile(`^== ([a-z ]+): (.*) \(status ([0-9]+)\)$`)
 
-// diagnosisLines is what of out is guestDiagnosis's own lines, each checked here as well,
-// and how many others there were, never their text: the terminal around them is the
-// guest's.
+// diagnosisValues is each label guestDiagnosis prints and the one grammar its value may have
+// (counts, numbers and fixed words, empty when its command failed): a line under another label,
+// or with another value, is not logged.
+var diagnosisValues = map[string]*regexp.Regexp{
+	"claude version":             regexp.MustCompile(`^([0-9]+(\.[0-9]+)*)?$`),
+	"agent session there":        regexp.MustCompile(`^$`),
+	"agent pane pid dead status": regexp.MustCompile(`^(pid=[0-9]+ dead=[01] status=[0-9]*( |$))*$`),
+	"runner processes":           regexp.MustCompile(`^[0-9]*$`),
+	"agents running":             regexp.MustCompile(`^[0-9]*$`),
+	"agent unit": regexp.MustCompile(
+		`^((result|execmainstatus|activestate|substate)=[a-z0-9]*( |$))*$`),
+	"settle marker":   regexp.MustCompile(`^([0-9]+( (idle|owed))?)?$`),
+	"debug logs kept": regexp.MustCompile(`^[0-9]*$`),
+}
+
+// diagnosisLines is what of out is guestDiagnosis's own lines, each label held to its own
+// value's grammar here as well, and how many others there were, never their text: the
+// terminal around them, and anything a guest could print in their shape, is the guest's.
 func diagnosisLines(out string) string {
 	var kept []string
 
@@ -635,12 +650,66 @@ func diagnosisLines(out string) string {
 			continue
 		}
 
-		if diagnosisLine.MatchString(line) {
-			kept = append(kept, line)
-		} else {
+		m := diagnosisLine.FindStringSubmatch(line)
+		if m == nil {
 			others++
+
+			continue
 		}
+
+		value := strings.TrimSpace(m[2])
+		if grammar, ok := diagnosisValues[m[1]]; !ok || !grammar.MatchString(value) {
+			others++
+
+			continue
+		}
+
+		kept = append(kept, "== "+m[1]+": "+value+" (status "+m[3]+")")
 	}
 
 	return strings.Join(kept, "\n") + "\n(" + strconv.Itoa(others) + " other lines of the terminal not shown)"
+}
+
+// THE DIAGNOSIS LOGS ONLY ITS OWN LINES, each value in its label's grammar: a guest's prompt,
+// a sign-in URL, or free text in a line of the diagnosis's shape under a real label, is
+// counted and never shown.
+func TestTheDiagnosisLogsOnlyValuesInTheirGrammar(t *testing.T) {
+	t.Parallel()
+
+	out := strings.Join([]string{
+		"runner@billet-1ac84ff040e3:/work/acme/test$ echo BEGIN-abc",
+		"== claude version: 2.1.331 (status 0)",
+		"== agent session there:  (status 1)",
+		"== agent pane pid dead status: pid=4557 dead=0 status=  (status 0)",
+		"== runner processes: 7  (status 0)",
+		"== agents running: 1 (status 0)",
+		"== agent unit: result=success execmainstatus=0 activestate=active substate=exited  (status 0)",
+		"== settle marker: 1796303999 owed  (status 0)",
+		"== debug logs kept: 0  (status 0)",
+		"Open https://claude.ai/oauth/authorize?code=true to sign in",
+		"== runner processes: private conversation text (status 0)",
+		"== agent unit: result=success token=abc (status 0)",
+		"== a label of its own: 1 (status 0)",
+		"END-abc 0",
+	}, "\n")
+
+	got := diagnosisLines(out)
+
+	for _, kept := range []string{"== claude version: 2.1.331 (status 0)", "== runner processes: 7 (status 0)",
+		"== settle marker: 1796303999 owed (status 0)", "== debug logs kept: 0 (status 0)",
+		"== agent unit: result=success execmainstatus=0 activestate=active substate=exited (status 0)"} {
+		if !strings.Contains(got, kept+"\n") {
+			t.Errorf("the diagnosis did not keep %q:\n%s", kept, got)
+		}
+	}
+
+	for _, dropped := range []string{"BEGIN", "oauth", "private conversation", "token=", "a label of its own", "END-"} {
+		if strings.Contains(got, dropped) {
+			t.Errorf("the diagnosis logged %q:\n%s", dropped, got)
+		}
+	}
+
+	if !strings.HasSuffix(got, "(6 other lines of the terminal not shown)") {
+		t.Errorf("the diagnosis counted the other lines wrongly:\n%s", got)
+	}
 }
