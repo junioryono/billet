@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/junioryono/billet/internal/guestclone"
@@ -34,9 +36,13 @@ func (w WorkspaceTokens) MintBuildToken(ctx context.Context, repository string) 
 
 // GoldenFile is a repository's golden declaration as read at a whole commit.
 type GoldenFile struct {
+	// RepositoryID and Repository are the repository the read's token was minted for, by
+	// the id GitHub answered and its name then: the one the file was read from.
+	RepositoryID int64
+	Repository   string
 	// Commit is the whole commit the ref named when it was read.
 	Commit string
-	// Raw is the file's bytes; Found is false for a commit that holds no such file.
+	// Raw is the file's bytes; Found is false only for a commit proved to hold no such file.
 	Raw   []byte
 	Found bool
 }
@@ -47,10 +53,13 @@ var (
 	// ErrRefRefused is a ref a golden is never built from: anything but a branch's or a
 	// tag's short name, or the default branch.
 	ErrRefRefused = errors.New("github: a golden is built from a branch or a tag")
+	// ErrFileTooLarge is a declaration GitHub says is past the bound a declaration has: an
+	// answer, and one that asking again does not change.
+	ErrFileTooLarge = errors.New("github: the golden's declaration is past its bound")
 )
 
-// commitSHA is a whole commit as GitHub's sha media type answers one: exactly its forty
-// digits, with nothing after them (measured 2026-12-03).
+// commitSHA is a whole object name as GitHub answers one: a commit by the sha media type is
+// exactly its forty digits, with nothing after them (measured 2026-12-03).
 var commitSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // maxGoldenFile bounds the declaration read: the file's own bound.
@@ -64,13 +73,13 @@ const maxGoldenFile = 64 << 10
 // included, and never a ref outside refs/heads and refs/tags (a pull request's head is a
 // fork's). Only a writer moves what a branch or a tag names.
 //
-// A commit that holds no file at path answers Found false; a branch or tag the repository
-// does not have is ErrRefNotFound, which GitHub answers 422 (measured 2026-12-03; a 404 is
-// its answer for a repository the token cannot see, and is could-not-tell); anything else
-// GitHub does not answer plainly is could-not-tell, never a file that is not there.
+// THREE ANSWERS, NEVER TWO. A branch or tag the repository does not have is ErrRefNotFound,
+// only on GitHub's list of the repository's refs holding none of that name; a commit is
+// answered Found false only once its trees prove it holds no file at path; and anything else,
+// a 404 included (GitHub's answer for a repository the token cannot see), is could-not-tell
+// (Undecided), never an absent file. Every read is by the id the token was minted for.
 func (w WorkspaceTokens) ReadGoldenFile(ctx context.Context, repository, ref, path string) (GoldenFile, error) {
-	owner, name, err := w.inScope(repository)
-	if err != nil {
+	if _, _, err := w.inScope(repository); err != nil {
 		return GoldenFile{}, err
 	}
 
@@ -95,15 +104,20 @@ func (w WorkspaceTokens) ReadGoldenFile(ctx context.Context, repository, ref, pa
 		w.Revoke(context.WithoutCancel(ctx), tok)
 	}()
 
-	base := fmt.Sprintf("%s/repos/%s/%s", w.base, urlPathEscape(owner), urlPathEscape(name))
+	// EVERY READ BY THE ID THE TOKEN WAS MINTED FOR, never the name, which a rename or a
+	// transfer could give another repository between the mint and the read.
+	base := fmt.Sprintf("%s/repositories/%d", w.base, tok.RepositoryID)
+	file := GoldenFile{RepositoryID: tok.RepositoryID, Repository: tok.Repository}
 
-	commit, err := w.resolveGoldenRef(ctx, tok, base, ref)
+	file.Commit, err = w.resolveGoldenRef(ctx, tok, base, ref)
 	if err != nil {
 		return GoldenFile{}, err
 	}
 
-	status, body, err := w.buildRead(ctx, tok, base+"/contents/"+escapePath(path)+"?ref="+commit, "",
-		"read "+boundedText(path), true)
+	operation := "read " + boundedText(path)
+
+	status, header, body, err := w.buildRead(ctx, tok, base+"/contents/"+escapePath(path)+"?ref="+file.Commit, "",
+		operation, true)
 	if err != nil {
 		return GoldenFile{}, err
 	}
@@ -111,74 +125,285 @@ func (w WorkspaceTokens) ReadGoldenFile(ctx context.Context, repository, ref, pa
 	switch status {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		return GoldenFile{Commit: commit}, nil
+		if err := w.proveAbsent(ctx, tok, base, file.Commit, path); err != nil {
+			return GoldenFile{}, err
+		}
+
+		return file, nil
 	default:
-		return GoldenFile{}, notAnsweredWith("read "+boundedText(path), status, body, tok.Bearer())
+		return GoldenFile{}, unshown(operation, status, header, body)
 	}
 
 	var doc struct {
-		Type     string `json:"type"`
-		Path     string `json:"path"`
-		Encoding string `json:"encoding"`
-		Content  string `json:"content"`
-		Size     int64  `json:"size"`
+		Type     string  `json:"type"`
+		Path     string  `json:"path"`
+		Encoding string  `json:"encoding"`
+		Content  *string `json:"content"`
+		Size     *int64  `json:"size"`
 	}
 
-	// THE FILE AT PATH ITSELF: a link the contents API follows answers its target as a file
-	// under the target's path, and a clone holds the link.
+	// THE FILE AT PATH ITSELF, whole: a link the contents API follows answers its target as a
+	// file under the target's path, and a clone holds the link; an answer without its size or
+	// its content is not an empty file.
 	if err := json.Unmarshal(body, &doc); err != nil || doc.Type != "file" || doc.Path != path ||
-		doc.Encoding != "base64" {
+		doc.Encoding != "base64" || doc.Content == nil || doc.Size == nil {
 		return GoldenFile{}, fmt.Errorf("%w: %s at %s is not a file GitHub answered whole", errNoAnswer,
-			boundedText(path), commit)
+			boundedText(path), file.Commit)
 	}
 
-	if doc.Size < 0 || doc.Size > maxGoldenFile {
-		return GoldenFile{}, fmt.Errorf("%w: %s at %s is %d bytes, past %d", errNoAnswer, boundedText(path), commit,
-			doc.Size, maxGoldenFile)
+	if *doc.Size > maxGoldenFile {
+		return GoldenFile{}, fmt.Errorf("%w: %s at %s is %d bytes, past %d", ErrFileTooLarge, boundedText(path),
+			file.Commit, *doc.Size, maxGoldenFile)
 	}
 
 	// GitHub wraps the base64 every 60 columns; the decoder skips line breaks.
-	raw, err := base64.StdEncoding.DecodeString(doc.Content)
-	if err != nil || int64(len(raw)) != doc.Size {
+	raw, err := base64.StdEncoding.DecodeString(*doc.Content)
+	if err != nil || int64(len(raw)) != *doc.Size {
 		return GoldenFile{}, fmt.Errorf("%w: %s at %s did not decode to the size GitHub gave", errNoAnswer,
-			boundedText(path), commit)
+			boundedText(path), file.Commit)
 	}
 
-	return GoldenFile{Commit: commit, Raw: raw, Found: true}, nil
+	// THE FILE'S BYTES TOO, which the encoding hid from the scan of the answer: they are
+	// recorded in the ledger.
+	// A file is no JSON to scan by token, so each credential is looked for as written.
+	if slices.ContainsFunc(append(w.proof.sent(), tok.Bearer()), func(c string) bool {
+		return c != "" && bytes.Contains(raw, []byte(c))
+	}) {
+		return GoldenFile{}, fmt.Errorf("%w: %s at %s carried the request's credential, so it is not read",
+			errNoAnswer, boundedText(path), file.Commit)
+	}
+
+	file.Raw, file.Found = raw, true
+
+	return file, nil
 }
 
-// resolveGoldenRef is the whole commit ref names: the default branch's for empty, else the
-// branch's of that name, else the tag's.
+// resolveGoldenRef is the whole commit ref names: the default branch's for empty; else the
+// branch's or the tag's of exactly that name, each asked of GitHub's refs, whose empty list
+// is its answer that there is none.
+//
+// A NAME THAT IS BOTH A BRANCH AND A TAG, at two commits, is refused: whoever may push a
+// branch but not a tag could otherwise put their declaration under a tag's name, and the
+// other order would let a tag shadow a branch.
 func (w WorkspaceTokens) resolveGoldenRef(ctx context.Context, tok RepositoryToken, base, ref string) (string, error) {
-	names := []string{"refs/heads/" + ref, "refs/tags/" + ref}
 	if ref == "" {
-		names = []string{"HEAD"}
-	}
+		operation := "resolve the default branch"
 
-	for _, name := range names {
-		operation := "resolve " + boundedText(name)
-
-		status, body, err := w.buildRead(ctx, tok, base+"/commits/"+escapePath(name), "application/vnd.github.sha",
+		status, header, body, err := w.buildRead(ctx, tok, base+"/commits/HEAD", "application/vnd.github.sha",
 			operation, false)
 		if err != nil {
 			return "", err
 		}
 
-		switch status {
-		case http.StatusOK:
-			if commit := string(body); commitSHA.MatchString(commit) {
-				return commit, nil
-			}
-
+		switch {
+		case status == http.StatusOK && commitSHA.Match(body):
+			return string(body), nil
+		case status == http.StatusOK:
 			return "", fmt.Errorf("%w: github: %s answered no whole commit", errNoAnswer, operation)
-		case http.StatusUnprocessableEntity:
-			continue
 		default:
-			return "", notAnsweredWith(operation, status, body, tok.Bearer())
+			return "", unshown(operation, status, header, body)
 		}
 	}
 
-	return "", fmt.Errorf("%w: %s", ErrRefNotFound, boundedText(ref))
+	branch, err := w.exactRef(ctx, tok, base, "heads/"+ref)
+	if err != nil {
+		return "", err
+	}
+
+	tag, err := w.exactRef(ctx, tok, base, "tags/"+ref)
+	if err != nil {
+		return "", err
+	}
+
+	switch {
+	case branch == "" && tag == "":
+		return "", fmt.Errorf("%w: %s", ErrRefNotFound, boundedText(ref))
+	case branch == "":
+		return tag, nil
+	case tag == "" || tag == branch:
+		return branch, nil
+	default:
+		return "", fmt.Errorf("%w: %s is both a branch and a tag, at two commits; name one apart, or remove one",
+			ErrRefRefused, boundedText(ref))
+	}
+}
+
+// exactRef is the commit the ref refs/<name> names, or empty on GitHub's answer that there
+// is no such ref: a list of the refs that begin with the name holding none that is it. A tag
+// is peeled to its commit.
+func (w WorkspaceTokens) exactRef(ctx context.Context, tok RepositoryToken, base, name string) (string, error) {
+	operation := "read the ref " + boundedText("refs/"+name)
+
+	status, header, body, err := w.buildRead(ctx, tok, base+"/git/matching-refs/"+escapePath(name), "", operation,
+		true)
+	if err != nil {
+		return "", err
+	}
+
+	if status != http.StatusOK {
+		return "", unshown(operation, status, header, body)
+	}
+
+	// ONE PAGE IS THE WHOLE ANSWER only when GitHub says there is no next one.
+	if strings.Contains(header.Get("Link"), `rel="next"`) {
+		return "", fmt.Errorf("%w: github: %s was answered in pages", errNoAnswer, operation)
+	}
+
+	var refs []struct {
+		Ref    string     `json:"ref"`
+		Object *gitObject `json:"object"`
+	}
+
+	if err := json.Unmarshal(body, &refs); err != nil || refs == nil {
+		return "", fmt.Errorf("%w: github: %s was not answered whole", errNoAnswer, operation)
+	}
+
+	var found *gitObject
+
+	for _, r := range refs {
+		if r.Ref != "refs/"+name {
+			continue
+		}
+
+		if found != nil || r.Object == nil {
+			return "", fmt.Errorf("%w: github: %s was answered twice, or without what it names", errNoAnswer,
+				operation)
+		}
+
+		found = r.Object
+	}
+
+	if found == nil {
+		return "", nil
+	}
+
+	return w.peel(ctx, tok, base, *found)
+}
+
+// gitObject is what a ref or a tag names.
+type gitObject struct {
+	SHA  string `json:"sha"`
+	Type string `json:"type"`
+}
+
+// peel is the commit obj is or, for an annotated tag, names: a tag of a tag, or of anything
+// but a commit, is could-not-tell.
+func (w WorkspaceTokens) peel(ctx context.Context, tok RepositoryToken, base string, obj gitObject) (string, error) {
+	if !commitSHA.MatchString(obj.SHA) {
+		return "", fmt.Errorf("%w: github: a ref named no whole object", errNoAnswer)
+	}
+
+	switch obj.Type {
+	case "commit":
+		return obj.SHA, nil
+	case "tag":
+	default:
+		return "", fmt.Errorf("%w: github: a ref names a %s, not a commit", errNoAnswer, boundedText(obj.Type))
+	}
+
+	operation := "read the tag " + obj.SHA
+
+	status, header, body, err := w.buildRead(ctx, tok, base+"/git/tags/"+obj.SHA, "", operation, true)
+	if err != nil {
+		return "", err
+	}
+
+	if status != http.StatusOK {
+		return "", unshown(operation, status, header, body)
+	}
+
+	var tag struct {
+		SHA    string     `json:"sha"`
+		Object *gitObject `json:"object"`
+	}
+
+	if err := json.Unmarshal(body, &tag); err != nil || tag.SHA != obj.SHA || tag.Object == nil ||
+		tag.Object.Type != "commit" || !commitSHA.MatchString(tag.Object.SHA) {
+		return "", fmt.Errorf("%w: github: %s did not name a commit", errNoAnswer, operation)
+	}
+
+	return tag.Object.SHA, nil
+}
+
+// treeEntry is one entry of a git tree as GitHub answers it.
+type treeEntry struct {
+	Path string `json:"path"`
+	Mode string `json:"mode"`
+	Type string `json:"type"`
+	SHA  string `json:"sha"`
+}
+
+// proveAbsent proves commit holds nothing at path, from its trees: the same token reading the
+// same repository, so a tree read is the repository answering, and a tree that lacks a part
+// of the path is the proof. A part that is there but is no directory (a link a clone would
+// follow, a submodule), a last part that is there after all, a tree answered truncated or
+// twice naming one entry, and anything GitHub does not answer plainly are could-not-tell.
+func (w WorkspaceTokens) proveAbsent(ctx context.Context, tok RepositoryToken, base, commit, path string) error {
+	tree := commit
+	parts := strings.Split(path, "/")
+
+	for i, part := range parts {
+		entries, err := w.readTree(ctx, tok, base, tree)
+		if err != nil {
+			return err
+		}
+
+		var found *treeEntry
+
+		for j := range entries {
+			if entries[j].Path != part {
+				continue
+			}
+
+			if found != nil {
+				return fmt.Errorf("%w: github: a tree at %s names %s twice", errNoAnswer, commit, boundedText(part))
+			}
+
+			found = &entries[j]
+		}
+
+		switch {
+		case found == nil:
+			return nil
+		case i == len(parts)-1:
+			return fmt.Errorf("%w: github: %s at %s is in its tree, and its contents were answered absent",
+				errNoAnswer, boundedText(path), commit)
+		case found.Type != "tree" || found.Mode != "040000" || !commitSHA.MatchString(found.SHA):
+			return fmt.Errorf("%w: github: %s at %s is not a directory, so what a clone finds under it is "+
+				"not told", errNoAnswer, boundedText(part), commit)
+		}
+
+		tree = found.SHA
+	}
+
+	return nil
+}
+
+// readTree is one git tree's entries, whole.
+func (w WorkspaceTokens) readTree(ctx context.Context, tok RepositoryToken, base, sha string) ([]treeEntry, error) {
+	operation := "read the tree " + sha
+
+	status, header, body, err := w.buildRead(ctx, tok, base+"/git/trees/"+sha, "", operation, true)
+	if err != nil {
+		return nil, err
+	}
+
+	if status != http.StatusOK {
+		return nil, unshown(operation, status, header, body)
+	}
+
+	var doc struct {
+		SHA       string       `json:"sha"`
+		Tree      *[]treeEntry `json:"tree"`
+		Truncated *bool        `json:"truncated"`
+	}
+
+	if err := json.Unmarshal(body, &doc); err != nil || doc.Tree == nil || doc.Truncated == nil || *doc.Truncated ||
+		doc.SHA != sha {
+		return nil, fmt.Errorf("%w: github: %s was not answered whole", errNoAnswer, operation)
+	}
+
+	return *doc.Tree, nil
 }
 
 // buildRead is one read with a build token, held as every read made with a token is: an
@@ -186,30 +411,38 @@ func (w WorkspaceTokens) resolveGoldenRef(ctx context.Context, tok RepositoryTok
 // that names a field twice says nothing.
 func (w WorkspaceTokens) buildRead(ctx context.Context, tok RepositoryToken, endpoint, accept, operation string,
 	document bool,
-) (int, []byte, error) {
-	status, _, body, err := exchangeAccept(ctx, w.client, w.request, http.MethodGet, endpoint, tok.Bearer(), nil,
+) (int, http.Header, []byte, error) {
+	status, header, body, err := exchangeAccept(ctx, w.client, w.request, http.MethodGet, endpoint, tok.Bearer(), nil,
 		accept)
 	if err != nil {
-		return 0, nil, fmt.Errorf("github: %s: %w", operation, err)
+		return 0, nil, nil, fmt.Errorf("github: %s: %w", operation, err)
 	}
 
 	// A COMMIT ANSWERED IS ITS FORTY DIGITS OR NOTHING, which carry no credential and which
 	// its caller holds it to; every other answer is JSON, scanned whole.
 	if !document && status == http.StatusOK {
-		return status, body, nil
+		return status, header, body, nil
 	}
 
 	if len(body) > 0 && (carries(body, tok.Bearer()) || w.proof.carriesCredential(body)) {
-		return 0, nil, fmt.Errorf("%w: github: %s: the answer carried the request's credential, or could not be "+
-			"checked for it, so it is not read", errNoAnswer, operation)
+		return 0, nil, nil, fmt.Errorf("%w: github: %s: the answer carried the request's credential, or could "+
+			"not be checked for it, so it is not read", errNoAnswer, operation)
 	}
 
 	if document && status == http.StatusOK && repeatsAKey(body) {
-		return 0, nil, fmt.Errorf("%w: github: %s: the answer names a field twice, or is not one document",
+		return 0, nil, nil, fmt.Errorf("%w: github: %s: the answer names a field twice, or is not one document",
 			errNoAnswer, operation)
 	}
 
-	return status, body, nil
+	return status, header, body, nil
+}
+
+// unshown is a golden read GitHub did not answer plainly: could-not-tell, its status and
+// whether it was a throttle kept, and nothing GitHub wrote quoted, since an answer to a read
+// made with a token may carry the token in an encoding no scan finds.
+func unshown(operation string, status int, header http.Header, body []byte) error {
+	return fmt.Errorf("%w: github: %s: %w", errNoAnswer, operation,
+		unshownAPIError(status, header, body, "GitHub's answer is not shown"))
 }
 
 // checkGoldenRef refuses a ref a golden is not built from: a commit, a ref named whole, or

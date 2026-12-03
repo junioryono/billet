@@ -114,6 +114,12 @@ func TestLiveGoldenBuildToken(t *testing.T) {
 		t.Errorf("creating a ref with a build token answered %d, want 403", status)
 	}
 
+	// A TOKEN THAT COULD WRITE LEAVES NOTHING BEHIND: the ref it made is removed with it.
+	if status == http.StatusCreated {
+		gone := apiStatus(t, http.MethodDelete, "https://api.github.com/repos/"+repo+"/git/"+probe, tok.Bearer(), "")
+		t.Logf("MEASURED: removing the probe's ref answered %d", gone)
+	}
+
 	if err := w.Revoke(ctx, tok); err != nil {
 		t.Fatalf("revoke the build token: %v", err)
 	}

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path"
 	"regexp"
 	"slices"
@@ -282,7 +283,7 @@ func Parse(raw []byte) (Spec, error) {
 	// an integer field with a meaning nobody wrote.
 	var tree yaml.Node
 	if err := yaml.Unmarshal(raw, &tree); err != nil {
-		return Spec{}, fmt.Errorf("%w: %s does not read: %w", ErrRefused, Path, err)
+		return Spec{}, fmt.Errorf("%w: %s does not read: %w", ErrRefused, Path, boundedErr(err))
 	}
 
 	if err := plainTree(&tree); err != nil {
@@ -320,7 +321,8 @@ func Parse(raw []byte) (Spec, error) {
 		return Spec{}, err
 	}
 
-	for name, svc := range f.Services {
+	for _, name := range slices.Sorted(maps.Keys(f.Services)) {
+		svc := f.Services[name]
 		if !svc.Health.set {
 			return Spec{}, fmt.Errorf("%w: service %q names no health check (compose, none, or one of "+
 				"{http: url}, {tcp: port} or {exited: code})", ErrRefused, bounded(name))
@@ -340,15 +342,63 @@ func Parse(raw []byte) (Spec, error) {
 	return s, nil
 }
 
-// plainTree refuses an anchor or a fraction anywhere in a parsed document. An alias names an
-// anchor met before it, and YAML refuses one that names none, so refusing every anchor
-// refuses every alias.
+// maxEncoded bounds a declaration's canonical encoding. What parses stays inside it: JSON
+// spends at most two bytes for each byte of a command the file spent (a quote, a line break,
+// a tab), commands are bounded whole, and every other value is held to an alphabet JSON
+// writes as it is.
+const maxEncoded = 2 * MaxFile
+
+// plainTags are the only tags a declaration's values carry: a string, a whole number, a
+// boolean, nothing, a mapping and a list. A fraction is refused by name; a binary scalar
+// would put bytes no string here holds into one.
+var plainTags = map[string]bool{"!!str": true, "!!int": true, "!!bool": true, "!!null": true, "!!map": true,
+	"!!seq": true}
+
+// maxTreeEntries bounds every list a declaration holds (the longest is an egress list) and
+// maxTreePairs every mapping (the largest is services).
+const (
+	maxTreeEntries = config.MaxEgressEntries
+	maxTreePairs   = 2 * maxServices
+)
+
+// plainTree refuses, anywhere in a parsed document: an anchor; a value of any tag but a
+// plain one; a list or a mapping past its bound; and a mapping that names a key twice or by
+// anything but a plain string.
+//
+// AN ALIAS NAMES AN ANCHOR met before it, and YAML refuses one that names none, so refusing
+// every anchor refuses every alias. AND A KEY TWICE IS REFUSED HERE, before the decode, which
+// records one refusal for every pair of equal keys in a mapping: thirteen thousand of one key
+// fit in the file's bound, and their pairs would be eighty-four million refusals.
 func plainTree(n *yaml.Node) error {
 	switch {
 	case n.Anchor != "":
 		return fmt.Errorf("line %d: an anchor; a declaration names each value where it is used", n.Line)
 	case n.Kind == yaml.ScalarNode && n.Tag == "!!float":
 		return fmt.Errorf("line %d: a fraction, where every number here is a whole one", n.Line)
+	case n.Kind != yaml.DocumentNode && !plainTags[n.Tag]:
+		return fmt.Errorf("line %d: a value tagged %s, where a declaration holds strings, whole numbers, "+
+			"booleans, lists and mappings", n.Line, bounded(n.Tag))
+	case n.Kind == yaml.SequenceNode && len(n.Content) > maxTreeEntries:
+		return fmt.Errorf("line %d: a list of %d entries, past %d", n.Line, len(n.Content), maxTreeEntries)
+	case n.Kind == yaml.MappingNode && len(n.Content) > 2*maxTreePairs:
+		return fmt.Errorf("line %d: a mapping of %d keys, past %d", n.Line, len(n.Content)/2, maxTreePairs)
+	}
+
+	if n.Kind == yaml.MappingNode {
+		seen := make(map[string]bool, len(n.Content)/2)
+
+		for i := 0; i < len(n.Content); i += 2 {
+			key := n.Content[i]
+			if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
+				return fmt.Errorf("line %d: a key that is not a plain string", key.Line)
+			}
+
+			if seen[key.Value] {
+				return fmt.Errorf("line %d: the key %q twice", key.Line, bounded(key.Value))
+			}
+
+			seen[key.Value] = true
+		}
 	}
 
 	for _, c := range n.Content {
@@ -361,12 +411,13 @@ func plainTree(n *yaml.Node) error {
 }
 
 // boundedErr is err in words no longer than a refusal needs: a decode lists every value of
-// the wrong type, one line each, and a file of thousands says nothing more than its first.
+// the wrong type, one line each, and quotes a name it does not know (an alias's, a field's)
+// whole.
 func boundedErr(err error) error {
 	const limit = 512
 
 	if s := err.Error(); len(s) > limit {
-		return errors.New(s[:limit] + "...")
+		return errors.New(strings.ToValidUTF8(s[:limit], "") + "...")
 	}
 
 	return err
@@ -590,6 +641,10 @@ func checkPath(p string) error {
 	return nil
 }
 
+// isControl is a control character an argument does not hold: every C0 control but a tab
+// and a line break, which JSON writes in six bytes for the one or two the file spent.
+func isControl(r rune) bool { return r < 0x20 && r != '\t' && r != '\n' && r != '\r' }
+
 // checkArgv holds a command to what a guest can run as written: empty, or at most maxArgs
 // arguments of at most maxArg bytes, none holding a NUL, the first not empty.
 func checkArgv(where string, argv []string) error {
@@ -608,8 +663,9 @@ func checkArgv(where string, argv []string) error {
 	total := 0
 
 	for _, a := range argv {
-		if len(a) > maxArg || strings.ContainsRune(a, 0) {
-			return fmt.Errorf("%s holds an argument past %d bytes or with a NUL", where, maxArg)
+		if len(a) > maxArg || strings.IndexFunc(a, isControl) >= 0 {
+			return fmt.Errorf("%s holds an argument past %d bytes, or with a control character other than a "+
+				"tab or a line break", where, maxArg)
 		}
 
 		total += len(a)
@@ -657,6 +713,11 @@ func (s Spec) CheckoutServices() []string { return s.ofClass(ClassCheckout) }
 // guest carry, the same bytes for the same spec (map keys in order, nothing escaped that
 // JSON does not require).
 func (s Spec) Encode() ([]byte, error) {
+	// ONE ENCODING FOR ONE SPEC: a network's empty list is written as one, never as null.
+	if s.Network != nil {
+		s.Network = &Network{Egress: nonNil(s.Network.Egress), PreviewPorts: nonNilPorts(s.Network.PreviewPorts)}
+	}
+
 	var buf bytes.Buffer
 
 	enc := json.NewEncoder(&buf)
@@ -672,8 +733,8 @@ func (s Spec) Encode() ([]byte, error) {
 // Decode reads a canonical encoding back and holds it to every rule again: what the ledger
 // recorded, or what a node or a guest was handed, is never trusted to have been checked.
 func Decode(raw []byte) (Spec, error) {
-	if len(raw) == 0 || len(raw) > 2*MaxFile {
-		return Spec{}, fmt.Errorf("%w: an encoded declaration is 1 to %d bytes", ErrRefused, 2*MaxFile)
+	if len(raw) == 0 || len(raw) > maxEncoded {
+		return Spec{}, fmt.Errorf("%w: an encoded declaration is 1 to %d bytes", ErrRefused, maxEncoded)
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -681,7 +742,7 @@ func Decode(raw []byte) (Spec, error) {
 
 	var s Spec
 	if err := dec.Decode(&s); err != nil {
-		return Spec{}, fmt.Errorf("%w: the encoded declaration does not read: %w", ErrRefused, err)
+		return Spec{}, fmt.Errorf("%w: the encoded declaration does not read: %w", ErrRefused, boundedErr(err))
 	}
 
 	if err := s.Check(); err != nil {
@@ -734,5 +795,5 @@ func bounded(s string) string {
 		return s
 	}
 
-	return s[:limit] + "..."
+	return strings.ToValidUTF8(s[:limit], "") + "..."
 }

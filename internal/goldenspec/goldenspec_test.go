@@ -154,7 +154,8 @@ func TestEveryRuleRefuses(t *testing.T) {
 		"a start naming nothing":           {with("argv: [bin/stack, up]", `argv: [" "]`), "start.argv names no program"},
 		"a program padded with space":      {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: [" bin/x"]`), "padded"},
 		"too many arguments":               {with("warm_up: [bin/golden-warm-up, --seed]", "warm_up: [x"+strings.Repeat(", a", 64)+"]"), "65 arguments"},
-		"an argument holding a NUL":        {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: ["a\0b"]`), "NUL"},
+		"an argument holding a NUL":        {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: ["a\0b"]`), "control character"},
+		"an argument holding an escape":    {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: ["a\eb"]`), "control character"},
 		"a command too long":               {with("warm_up: [bin/golden-warm-up, --seed]", "warm_up: [x"+strings.Repeat(", "+strings.Repeat("a", 4096), 5)+"]"), "past 16384"},
 		"a start timeout too short":        {with("timeout: 15m", "timeout: 10s"), "start.timeout is 10s"},
 		"too many services":                {strings.Split(theApplication, "services:")[0] + "services:\n" + manyServices(65), "65 services"},
@@ -164,6 +165,12 @@ func TestEveryRuleRefuses(t *testing.T) {
 		"a version as a fraction":          {with("version: 1", "version: 1.0"), "a fraction"},
 		"a port as a fraction":             {with("{tcp: 6379}", "{tcp: 6379.9}"), "a fraction"},
 		"a preview port as a fraction":     {with("preview_ports: [3000, 3001, 3002]", "preview_ports: [3000.5]"), "a fraction"},
+		"a key twice":                      {with("valkey: {class", "postgres: {class"), `the key "postgres" twice`},
+		"a binary value":                   {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: [!!binary "/w=="]`), "tagged !!binary"},
+		"a tag of its own":                 {with("project: app", "project: !app app"), "tagged !app"},
+		"a key that is a number":           {with("valkey: {class", "7: {class"), "not a plain string"},
+		"a list past its bound":            {with("egress: [registry.npmjs.org, proxy.golang.org]", "egress: [a"+strings.Repeat(", a", 256)+"]"), "a list of 257 entries"},
+		"a mapping past its bound":         {strings.Split(theApplication, "services:")[0] + "services:\n" + manyServices(129), "a mapping of 129 keys"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -198,7 +205,7 @@ func TestARefusalIsNoLargerThanItsDeclaration(t *testing.T) {
 	var aliased strings.Builder
 	aliased.WriteString(strings.Split(theApplication, "build:")[0] + "build:\n  egress: [&a \"" + big + "\"")
 
-	for aliased.Len() < MaxFile-8 {
+	for range maxTreeEntries - 1 {
 		aliased.WriteString(", *a")
 	}
 
@@ -225,16 +232,22 @@ func TestARefusalIsNoLargerThanItsDeclaration(t *testing.T) {
 	wrong.WriteString("]\nservices:\n" + manyServices(1))
 
 	for name, raw := range map[string]string{
-		"an anchor aliased":         aliased.String(),
-		"a key aliased":             keys.String(),
-		"a list wrong in each item": wrong.String(),
-		"a list of the wrong type":  strings.Replace(theApplication, "preview_ports: [3000, 3001, 3002]", "preview_ports: [a"+strings.Repeat(", a", 15000)+"]", 1),
+		"an anchor aliased":             aliased.String(),
+		"a key aliased":                 keys.String(),
+		"a list wrong in each item":     wrong.String(),
+		"a list of the wrong type":      strings.Replace(theApplication, "preview_ports: [3000, 3001, 3002]", "preview_ports: [a"+strings.Repeat(", a", 249)+"]", 1),
+		"a key thirteen thousand times": "version: 1\n" + strings.Repeat("a: 1\n", 13000),
+		"an unknown alias, long":        "version: 1\nx: *" + strings.Repeat("n", 60<<10) + "\n",
 	} {
 		if len(raw) > MaxFile {
 			t.Fatalf("%s: the fixture is %d bytes, past the bound it means to stay inside", name, len(raw))
 		}
 
 		_, err := Parse([]byte(raw))
+		if strings.Contains(name, "aliased") && !strings.Contains(fmt.Sprint(err), "an anchor") {
+			t.Errorf("%s: Parse = %v, want it refused for its anchor", name, err)
+		}
+
 		if !errors.Is(err, ErrRefused) || len(err.Error()) > 8<<10 {
 			t.Errorf("%s: Parse = ErrRefused %t, %d bytes of error, want a refusal of a few KiB at most", name,
 				errors.Is(err, ErrRefused), len(fmt.Sprint(err)))
@@ -291,6 +304,11 @@ func TestTheEncodingIsCanonicalAndCheckedWhenRead(t *testing.T) {
 		t.Fatalf("read back and encoded again: %s (%v), want %s", c, err, a)
 	}
 
+	long := strings.Replace(string(a), `{"version":1,`, `{"version":1,"`+strings.Repeat("f", 100<<10)+`":1,`, 1)
+	if _, err := Decode([]byte(long)); !errors.Is(err, ErrRefused) || len(err.Error()) > 4<<10 {
+		t.Errorf("a long unknown field: Decode = %d bytes of error, want a short refusal", len(fmt.Sprint(err)))
+	}
+
 	// ONLY THE CANONICAL BYTES: anything a decoder would read the same while it says
 	// something else is refused.
 	for name, raw := range map[string]string{
@@ -303,6 +321,7 @@ func TestTheEncodingIsCanonicalAndCheckedWhenRead(t *testing.T) {
 		"a space after it":        string(a) + " ",
 		"a field of another kind": strings.Replace(string(a), `"kind":"tcp","port":6379`, `"kind":"tcp","url":"http://example.com/","port":6379`, 1),
 		"past its bound":          string(a) + strings.Repeat(" ", 2*MaxFile),
+		"a list as null":          strings.Replace(string(a), `"preview_ports":[3000,3001,3002]`, `"preview_ports":null`, 1),
 	} {
 		if name == "a field of another kind" && !strings.Contains(string(a), `"kind":"tcp","port":6379`) {
 			t.Fatalf("the encoding holds no tcp port to add a field beside: %s", a)
@@ -319,14 +338,34 @@ func TestTheEncodingIsCanonicalAndCheckedWhenRead(t *testing.T) {
 	}
 }
 
-// WHAT PARSES READS BACK, however much of it JSON might escape: two commands at their bound,
-// every byte of them one an HTML-escaping encoder writes six bytes for.
+// WHAT PARSES READS BACK, at the most JSON spends on it: two commands at their bound, every
+// byte of them a quote JSON writes in two, and both egress lists full. Its encoding is past
+// the file's own bound, and Decode still reads it.
 func TestADeclarationAtItsBoundsReadsBack(t *testing.T) {
 	t.Parallel()
 
-	argv := "[x" + strings.Repeat(", "+strings.Repeat("<", 4000), 4) + "]"
-	raw := strings.Replace(strings.Replace(theApplication, "warm_up: [bin/golden-warm-up, --seed]", "warm_up: "+argv, 1),
-		"argv: [bin/stack, up]", "argv: "+argv, 1)
+	quotes := "'" + strings.Repeat(`"`, 4000) + "'"
+	argv := "[x" + strings.Repeat(", "+quotes, 4) + "]"
+
+	list := func(prefix string) string {
+		names := make([]string, 256)
+		for i := range names {
+			names[i] = fmt.Sprintf("%s%03d-%s.example.com", prefix, i, strings.Repeat("e", 40))
+		}
+
+		return "[" + strings.Join(names, ", ") + "]"
+	}
+
+	raw := strings.NewReplacer(
+		"warm_up: [bin/golden-warm-up, --seed]", "warm_up: "+argv,
+		"argv: [bin/stack, up]", "argv: "+argv,
+		"egress: [registry.npmjs.org, proxy.golang.org]", "egress: "+list("b"),
+		"egress: [registry.npmjs.org]", "egress: "+list("n"),
+	).Replace(theApplication)
+
+	if len(raw) > MaxFile {
+		t.Fatalf("the declaration is %d bytes, past the file's bound it means to stay inside", len(raw))
+	}
 
 	s, err := Parse([]byte(raw))
 	if err != nil {
@@ -336,6 +375,10 @@ func TestADeclarationAtItsBoundsReadsBack(t *testing.T) {
 	enc, err := s.Encode()
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	if len(enc) <= MaxFile {
+		t.Fatalf("the encoding is %d bytes, within the file's bound, so it holds nothing past it", len(enc))
 	}
 
 	if _, err := Decode(enc); err != nil {
@@ -367,7 +410,10 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte(theApplication))
 	f.Add([]byte("version: 1\n"))
 	f.Add([]byte("services:\n  a: {class: warm, health: {http: \"http://127.0.0.1/\"}}\n"))
-	// A WARM-UP WHOSE EVERY BYTE JSON MIGHT ESCAPE: what parses must still read back.
+	// A WARM-UP WHOSE EVERY BYTE JSON MIGHT ESCAPE, and one of escapes JSON writes in six bytes:
+	// what parses must still read back.
+	f.Add([]byte(strings.Replace(theApplication, "warm_up: [bin/golden-warm-up, --seed]",
+		"warm_up: [x"+strings.Repeat(`, "`+strings.Repeat(`\e`, 2000)+`"`, 4)+"]", 1)))
 	f.Add([]byte(strings.Replace(theApplication, "warm_up: [bin/golden-warm-up, --seed]",
 		"warm_up: [x"+strings.Repeat(", "+strings.Repeat("<", 4000), 3)+"]", 1)))
 

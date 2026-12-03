@@ -2,6 +2,7 @@ package alloc
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/config"
@@ -73,6 +74,7 @@ func TestAGoldenRecordsTheApplicationItIsBuiltFrom(t *testing.T) {
 	for name, mutate := range map[string]func(*GoldenBuildRequest){
 		"an application the rules refuse": func(r *GoldenBuildRequest) { r.Application = `{"version":2}` },
 		"no whole commit":                 func(r *GoldenBuildRequest) { r.ApplicationCommit = "main" },
+		"a commit in capitals":            func(r *GoldenBuildRequest) { r.ApplicationCommit = strings.ToUpper(appCommit) },
 		"no digest":                       func(r *GoldenBuildRequest) { r.ApplicationDigest = "" },
 		"a commit with no application":    func(r *GoldenBuildRequest) { r.Application = "" },
 		"a browser golden naming one": func(r *GoldenBuildRequest) {
