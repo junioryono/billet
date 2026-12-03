@@ -17,11 +17,32 @@ import (
 	"github.com/junioryono/billet/internal/webauth"
 )
 
-// fakeApplications answers one application and its key, or fails.
+// fakeApplications answers one application and its key, or fails; it keeps the
+// application's embed origins as SetEmbedOrigins was last given them, and what asked.
 type fakeApplications struct {
-	mu    sync.Mutex
-	err   error
-	asked []string
+	mu      sync.Mutex
+	err     error
+	asked   []string
+	origins []string
+	setBy   []string
+}
+
+func (f *fakeApplications) SetEmbedOrigins(_ context.Context, id string, origins []string, by string,
+) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.setBy = append(f.setBy, id+" by "+by)
+	if f.err != nil {
+		return nil, f.err
+	}
+	if id != wsID(7) {
+		return nil, api.ErrNoApplication
+	}
+
+	f.origins = origins
+
+	return origins, nil
 }
 
 func (f *fakeApplications) Application(_ context.Context, id, keyID string) (api.ApplicationView, error) {
@@ -39,7 +60,7 @@ func (f *fakeApplications) Application(_ context.Context, id, keyID string) (api
 	return api.ApplicationView{ID: id, Name: "backend", OwnerLogin: "acme", OwnerID: 4242,
 		OwnerType: "Organization", Quotas: application.Quotas{Contexts: 1000, ConcurrentSessions: 5,
 			SessionsPerMinute: 30}, KeyID: keyID, KeyPrefix: "bak_abcdefgh", KeyLabel: "production",
-		KeyScopes: []string{webauth.ScopeBrowserSessions}, KeyCreated: now}, nil
+		KeyScopes: []string{webauth.ScopeBrowserSessions}, KeyCreated: now, EmbedOrigins: f.origins}, nil
 }
 
 // keyGrant is an application's key's grant, carrying scopes.

@@ -90,6 +90,12 @@ func TestALiveViewIsMintedWithItsScope(t *testing.T) {
 		t.Errorf("the mint answered %+v", got)
 	}
 
+	// THE VIEWER'S PAGE ON THE EDGE'S OWN ORIGIN (#1026), and never the token in it.
+	if got.ViewerURL != "https://edge.example/browser/sessions/"+wsID(20)+"/live" ||
+		strings.Contains(got.ViewerURL, got.Token) {
+		t.Errorf("the mint answered viewer_url %q", got.ViewerURL)
+	}
+
 	if m := b.mints(); len(m) != 1 || m[0].ApplicationID != wsID(7) || m[0].KeyID != wsID(8) ||
 		m[0].SessionID != wsID(20) || m[0].TTL != 2*time.Minute {
 		t.Errorf("the mint asked %+v", m)

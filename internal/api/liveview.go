@@ -23,6 +23,13 @@ const (
 	LiveViewTokenProtocol = "billet.token."
 )
 
+// ViewerPath is where the edge serves a session's viewer page (#1026): outside /api/v1,
+// since it is a page anybody may load, whose one credential, the token, is handed to it
+// afterwards.
+func ViewerPath(sessionID string) string {
+	return "/browser/sessions/" + sessionID + "/live"
+}
+
 // LiveViewMint is a live view's token to mint for a session of an application, by the
 // key that asked.
 type LiveViewMint struct {
@@ -71,7 +78,11 @@ type LiveViewResponse struct {
 	// in the URL: offer Subprotocol and "billet.token." followed by the token.
 	URL         string `json:"url,omitempty"`
 	Subprotocol string `json:"subprotocol"`
-	CreatedAt   string `json:"created_at"`
+	// ViewerURL is the page an end user is shown the view in (#1026, ADR-050): framed by
+	// one of the application's embed origins through billet's SDK, or opened in a mobile
+	// app's WebView, and handed the token afterwards, never in its URL.
+	ViewerURL string `json:"viewer_url,omitempty"`
+	CreatedAt string `json:"created_at"`
 	// ExpiresAt is when the token stops opening views, to the nanosecond the ledger
 	// keeps.
 	ExpiresAt string `json:"expires_at"`
@@ -227,6 +238,10 @@ func (a *API) liveViewResponse(v browser.LiveView) LiveViewResponse {
 
 	if a.cdpOrigin != "" {
 		out.URL = a.cdpOrigin + "/api/v1/browser/sessions/" + v.SessionID + "/view"
+	}
+
+	if a.edgeOrigin != "" {
+		out.ViewerURL = a.edgeOrigin + ViewerPath(v.SessionID)
 	}
 
 	return out

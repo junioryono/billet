@@ -38,6 +38,7 @@ type Application struct {
 	CreatedBy             string
 	RemovedAt             string
 	RemovedBy             string
+	EmbedOrigins          string
 }
 
 type ApplicationEvent struct {

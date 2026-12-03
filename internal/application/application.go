@@ -175,4 +175,6 @@ const (
 	EventQuotasChanged = "quotas_changed"
 	EventKeyCreated    = "key_created"
 	EventKeyRevoked    = "key_revoked"
+	// EventEmbedOrigins is its embed origins set (#1026), by its operator or itself.
+	EventEmbedOrigins = "embed_origins"
 )

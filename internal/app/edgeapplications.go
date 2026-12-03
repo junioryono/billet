@@ -96,5 +96,17 @@ func (s edgeApplications) Application(ctx context.Context, id, keyID string) (ap
 
 	return api.ApplicationView{ID: app.ID, Name: app.Name, OwnerLogin: app.Owner.Login, OwnerID: app.Owner.ID,
 		OwnerType: app.Owner.Type, Quotas: app.Quotas, KeyID: k.ID, KeyPrefix: k.Prefix, KeyLabel: k.Label,
-		KeyScopes: k.Scopes, KeyCreated: k.CreatedAt, KeyExpires: k.ExpiresAt}, nil
+		KeyScopes: k.Scopes, KeyCreated: k.CreatedAt, KeyExpires: k.ExpiresAt, EmbedOrigins: app.EmbedOrigins}, nil
+}
+
+// SetEmbedOrigins is the API's write of an application's own embed origins (#1026): an
+// application not found or removed is no application.
+func (s edgeApplications) SetEmbedOrigins(ctx context.Context, id string, origins []string, by string,
+) ([]string, error) {
+	kept, err := s.a.SetApplicationEmbedOrigins(ctx, id, origins, by)
+	if errors.Is(err, alloc.ErrApplicationNotFound) || errors.Is(err, alloc.ErrApplicationRemoved) {
+		return nil, api.ErrNoApplication
+	}
+
+	return kept, err
 }

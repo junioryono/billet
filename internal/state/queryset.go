@@ -372,6 +372,8 @@ type ReadOps interface {
 	ReadApplication(ctx context.Context, applicationID string) (ledgerdb.Application, error)
 	ReadStandingApplicationNamed(ctx context.Context, name string) (ledgerdb.Application, error)
 	ListApplications(ctx context.Context, arg ledgerdb.ListApplicationsParams) ([]ledgerdb.Application, error)
+	// The embed origins of a browser session's standing application (migration 113, #1026).
+	ReadBrowserSessionEmbedOrigins(ctx context.Context, sessionID string) ([]string, error)
 	CountStandingApplicationKeys(ctx context.Context, arg ledgerdb.CountStandingApplicationKeysParams) (int64, error)
 	ReadApplicationKey(ctx context.Context, keyID string) (ledgerdb.ReadApplicationKeyRow, error)
 	ReadApplicationKeysByID(ctx context.Context, packed string) ([]ledgerdb.ReadApplicationKeysByIDRow, error)
@@ -703,6 +705,7 @@ type WriteOps interface {
 	ShredSealingDataKey(ctx context.Context, arg ledgerdb.ShredSealingDataKeyParams) (int64, error)
 	CreateApplication(ctx context.Context, arg ledgerdb.CreateApplicationParams) error
 	SetApplicationQuotas(ctx context.Context, arg ledgerdb.SetApplicationQuotasParams) (int64, error)
+	SetApplicationEmbedOrigins(ctx context.Context, arg ledgerdb.SetApplicationEmbedOriginsParams) (int64, error)
 	RemoveApplication(ctx context.Context, arg ledgerdb.RemoveApplicationParams) (int64, error)
 	CreateApplicationKey(ctx context.Context, arg ledgerdb.CreateApplicationKeyParams) error
 	RevokeApplicationKey(ctx context.Context, arg ledgerdb.RevokeApplicationKeyParams) (int64, error)

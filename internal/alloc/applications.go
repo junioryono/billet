@@ -31,6 +31,9 @@ var (
 	// ErrApplicationKeyNotFound is a key never made, or one forgotten past
 	// retention: either way it names nobody.
 	ErrApplicationKeyNotFound = errors.New("alloc: no such application key")
+	// ErrEmbedOrigins is a list of embed origins application.ParseEmbedOrigins refuses;
+	// its error says which and why.
+	ErrEmbedOrigins = errors.New("alloc: the embed origins are not ones an application may name")
 )
 
 // ApplicationKeyEnd is why a key was revoked.
@@ -65,6 +68,9 @@ type Application struct {
 	CreatedBy string
 	RemovedAt time.Time
 	RemovedBy string
+	// EmbedOrigins are the sites that may frame its sessions' live view (#1026), sorted;
+	// none frames nowhere.
+	EmbedOrigins []string
 }
 
 // Stands says the application was not removed. A removal is for good, so it
@@ -267,7 +273,13 @@ func applicationFrom(r *ledgerdb.Application) Application {
 		Quotas: application.Quotas{Contexts: int(r.MaxContexts), ConcurrentSessions: int(r.MaxConcurrentSessions),
 			SessionsPerMinute: int(r.MaxSessionsPerMinute)},
 		CreatedAt: parseStamp(r.CreatedAt), CreatedBy: r.CreatedBy, RemovedAt: endedStamp(r.RemovedAt),
-		RemovedBy: r.RemovedBy}
+		RemovedBy: r.RemovedBy, EmbedOrigins: embedOriginsFrom(r.EmbedOrigins)}
+}
+
+// embedOriginsFrom is the embed origins as the ledger keeps them, space-separated: never
+// nil, so an application with none answers an empty list.
+func embedOriginsFrom(stored string) []string {
+	return append([]string{}, strings.Fields(stored)...)
 }
 
 // Application reads one application by its id, standing or removed.
@@ -480,6 +492,80 @@ func (a *Allocator) SetApplicationQuotas(ctx context.Context, id string, change 
 	})
 
 	return quotas, err
+}
+
+// SetApplicationEmbedOrigins replaces a standing application's embed origins (#1026)
+// with origins, held to application.ParseEmbedOrigins, and records the change in the
+// same transaction, and answers what they now are. None frames nowhere.
+func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, origins []string, by string,
+) ([]string, error) {
+	switch {
+	case !edgeSessionID.MatchString(id):
+		return nil, ErrApplicationNotFound
+	case checkActor(by) != nil:
+		return nil, checkActor(by)
+	}
+
+	parsed, err := application.ParseEmbedOrigins(origins)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrEmbedOrigins, err)
+	}
+
+	stored := strings.Join(parsed, " ")
+
+	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		n, err := q.SetApplicationEmbedOrigins(ctx, ledgerdb.SetApplicationEmbedOriginsParams{
+			EmbedOrigins: stored, ApplicationID: id,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: set application %s's embed origins: %w", id, err)
+		}
+		if n == 0 {
+			return standingOrWhy(ctx, q, id)
+		}
+
+		detail := stored
+		if detail == "" {
+			detail = "none"
+		}
+
+		return a.recordApplicationEventTx(ctx, q, id, application.EventEmbedOrigins, "", by, detail)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return parsed, nil
+}
+
+// BrowserSessionEmbedOrigins is the embed origins of the standing application browser
+// session id is of, which its viewer page names as its frame-ancestors: none for a
+// session that does not exist or whose application was removed. An error is
+// could-not-tell, which the page answers by framing nowhere.
+func (a *Allocator) BrowserSessionEmbedOrigins(ctx context.Context, id string) ([]string, error) {
+	if !edgeSessionID.MatchString(id) {
+		return []string{}, nil
+	}
+
+	var out []string
+
+	err := a.db.View(ctx, func(q querier) error {
+		rows, err := state.ReadQueries(q).ReadBrowserSessionEmbedOrigins(ctx, id)
+		if err != nil {
+			return fmt.Errorf("alloc: read browser session %s's embed origins: %w", id, err)
+		}
+
+		out = []string{}
+		if len(rows) == 1 {
+			out = embedOriginsFrom(rows[0])
+		}
+
+		return nil
+	})
+
+	return out, err
 }
 
 // standingOrWhy is why a write that matched no standing row of application id
