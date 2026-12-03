@@ -754,7 +754,12 @@ func (j jail) remove() error {
 		return fail(j.dir(), err)
 	}
 
-	last := map[string]bool{filepath.Base(j.resourceFile()): true, filepath.Base(j.ownerFile()): true}
+	// AND THE CGROUP'S RECORDS, kept with the ownership through every removal that can fail, so a
+	// retry finds them and needs no inode to make one again (#1392).
+	last := map[string]bool{
+		filepath.Base(j.resourceFile()): true, filepath.Base(j.ownerFile()): true,
+		hadCgroupFile: true, pendingCgroupFile: true,
+	}
 
 	for _, e := range entries {
 		if last[e.Name()] {
@@ -766,7 +771,10 @@ func (j jail) remove() error {
 		}
 	}
 
-	for _, path := range []string{j.resourceFile(), j.ownerFile(), j.dir()} {
+	for _, path := range []string{
+		j.resourceFile(), j.ownerFile(), filepath.Join(j.dir(), hadCgroupFile),
+		filepath.Join(j.dir(), pendingCgroupFile), j.dir(),
+	} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fail(path, err)
 		}

@@ -193,7 +193,12 @@ func TestAJailsRemovalBesideTheChrootLeavesItsOwnershipUntilLast(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, path := range []string{j.ownerFile(), j.resourceFile()} {
+	// AND THE CGROUP'S RECORDS, which sort ahead of the stuck entry (#1392).
+	kept := []string{
+		j.ownerFile(), j.resourceFile(), filepath.Join(j.dir(), hadCgroupFile), filepath.Join(j.dir(), pendingCgroupFile),
+	}
+
+	for _, path := range kept {
 		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -213,7 +218,7 @@ func TestAJailsRemovalBesideTheChrootLeavesItsOwnershipUntilLast(t *testing.T) {
 		t.Fatal("a removal that could not empty an entry beside the chroot succeeded")
 	}
 
-	for _, path := range []string{j.ownerFile(), j.resourceFile()} {
+	for _, path := range kept {
 		if _, err := os.Stat(path); err != nil {
 			t.Errorf("%s went before the removal stopped: %v", filepath.Base(path), err)
 		}

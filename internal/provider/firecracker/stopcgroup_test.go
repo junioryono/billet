@@ -542,9 +542,14 @@ func TestACgroupGoneSinceABootIsItsVMMsEnd(t *testing.T) {
 
 			j := h.p.jailFor(theInstance)
 
-			// WHAT A REBOOT LEAVES: the jail on disk with billet's record of its cgroup and no
-			// cgroup. A VMM that is held leaves no pid file and no socket, so only the record
-			// holds it: the pid file's word would be a VMM never started.
+			// WHAT A REBOOT LEAVES: the jail on disk with billet's record of its cgroup, published
+			// (so the claim's pending one is gone), and no cgroup. A VMM that is held leaves no
+			// pid file and no socket, so only the record holds it: the pid file's word would be a
+			// VMM never started.
+			if err := os.Remove(filepath.Join(j.dir(), pendingCgroupFile)); err != nil {
+				t.Fatal(err)
+			}
+
 			mark := filepath.Join(j.dir(), hadCgroupFile)
 			if err := os.Remove(mark); err != nil && !errors.Is(err, os.ErrNotExist) {
 				t.Fatal(err)
@@ -952,6 +957,10 @@ func TestALaunchIsRefusedWithoutWhatItsStopNeeds(t *testing.T) {
 		if len(entries) != 0 || cloned != 0 {
 			t.Fatalf("a refused launch left %d uid claims and cloned %d root disks", len(entries), cloned)
 		}
+
+		if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a refused launch claimed its jail: %v", err)
+		}
 	}
 
 	t.Run("no boot id", func(t *testing.T) {
@@ -996,28 +1005,43 @@ func TestALaunchIsRefusedWithoutWhatItsStopNeeds(t *testing.T) {
 	})
 }
 
-// A RECORD OF ANOTHER BOOT WHILE THE CGROUP IS THERE IS A CONTRADICTION, AND HOLDS THE RELEASE
-// (#1392): the VMM the cgroup holds was started in this boot, by the launch that made the
-// claim. It is still killed, which releases nothing.
-func TestARecordOfAnotherBootBesideALiveCgroupHoldsTheRelease(t *testing.T) {
+// A RECORD OF ANOTHER BOOT WHILE THE CGROUP IS THERE IS A CONTRADICTION, WHICH KILLS NOTHING AND
+// HOLDS THE RELEASE (#1392): the VMM the cgroup holds was not started by the launch that made
+// this jail's claim, so it may be another jail's of the same id under another chroot base.
+func TestARecordOfAnotherBootBesideALiveCgroupKillsNothing(t *testing.T) {
 	t.Parallel()
 
-	for _, file := range []string{pendingCgroupFile, hadCgroupFile} {
-		t.Run(file, func(t *testing.T) {
+	for name, records := range map[string]map[string]string{
+		"a pending record of another boot":        {pendingCgroupFile: anotherBoot},
+		"a published record of another boot":      {hadCgroupFile: anotherBoot},
+		"a pending record beside a published one": {hadCgroupFile: thisBoot, pendingCgroupFile: anotherBoot},
+	} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			h := newHarness(t)
 			h.launch(t)
 
 			j := h.p.jailFor(theInstance)
-			if err := os.WriteFile(filepath.Join(j.dir(), file), []byte(anotherBoot+"\n"), 0o600); err != nil {
-				t.Fatal(err)
+			for file, boot := range records {
+				if err := os.WriteFile(filepath.Join(j.dir(), file), []byte(boot+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 
-			h.putCgroup(theInstance, &fakeCgroup{populated: true})
+			c := &fakeCgroup{populated: true}
+			h.putCgroup(theInstance, c)
 
-			if _, err := h.p.Destroy(t.Context(), theInstance); err == nil || !strings.Contains(err.Error(), "another boot") {
+			if _, err := h.p.Destroy(t.Context(), theInstance); !errors.Is(err, errBootContradiction) {
 				t.Fatalf("Destroy = %v, want held for the contradiction", err)
+			}
+
+			h.mu.Lock()
+			kills := c.kills
+			h.mu.Unlock()
+
+			if kills != 0 {
+				t.Fatalf("a cgroup beside a contradictory record was killed %d times", kills)
 			}
 
 			h.disk.mu.Lock()
@@ -1076,5 +1100,198 @@ func TestAStopPublishesTheBootItsClaimRecorded(t *testing.T) {
 	// A SECOND STOP IN THE SAME BOOT FINDS IT PUBLISHED.
 	if err := h.p.markCgroup(j); err != nil {
 		t.Fatalf("a second stop's record: %v", err)
+	}
+}
+
+// A JAIL CLAIMED IN AN EARLIER BOOT HAD ITS VMM IN THAT BOOT (#1392): with no cgroup and no
+// record published, the claim's own record says the VMM went with the boot, so a pid file it
+// left does not hold the teardown; one claimed in this boot is read by its pid file.
+func TestAJailClaimedInAnEarlierBootIsItsVMMsEnd(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		claimed  string
+		released bool
+	}{
+		"an earlier boot": {claimed: anotherBoot, released: true},
+		"this boot":       {claimed: thisBoot},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.launch(t)
+
+			j := h.p.jailFor(theInstance)
+			if err := os.WriteFile(filepath.Join(j.dir(), pendingCgroupFile), []byte(tc.claimed+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// A PID FILE THAT SAYS NOTHING USABLE, which holds the teardown unless the claim speaks.
+			if err := os.WriteFile(j.pidFile(), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Remove(j.socket()); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+
+			if _, ended, err := h.p.runState(t.Context(), j); err != nil || ended != tc.released {
+				t.Errorf("runState = ended %t, %v, want ended %t", ended, err, tc.released)
+			}
+
+			_, err := h.p.Destroy(t.Context(), theInstance)
+			if tc.released && err != nil {
+				t.Fatalf("Destroy of a jail claimed in an earlier boot = %v, want it finished", err)
+			}
+
+			if !tc.released && err == nil {
+				t.Fatal("Destroy of a jail claimed in this boot, with a pid file that says nothing usable, finished")
+			}
+		})
+	}
+}
+
+// A RECORD ALREADY PUBLISHED IS SYNCED AGAIN BY EVERY STOP, AND A JAIL FROM BEFORE ITS CLAIM MADE
+// ONE GETS ONE INSTALLED (#1392): a publication whose directory sync failed is visible and not
+// yet durable.
+func TestEveryStopMakesItsCgroupRecordDurable(t *testing.T) {
+	t.Parallel()
+
+	var synced []string
+
+	h := newHarness(t, withDurability(
+		func(f *os.File) error { return f.Sync() },
+		func(path string) error {
+			synced = append(synced, path)
+
+			return syncTestDirectory(path)
+		},
+	))
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+
+	for attempt := range 2 {
+		synced = nil
+
+		if err := h.p.markCgroup(j); err != nil {
+			t.Fatalf("stop %d's record: %v", attempt, err)
+		}
+
+		if !slices.Contains(synced, j.dir()) {
+			t.Fatalf("stop %d did not sync the jail's directory: %q", attempt, synced)
+		}
+	}
+
+	// A JAIL FROM BEFORE ITS CLAIM MADE A RECORD.
+	for _, file := range []string{hadCgroupFile, pendingCgroupFile} {
+		if err := os.Remove(filepath.Join(j.dir(), file)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+
+	if err := h.p.markCgroup(j); err != nil {
+		t.Fatalf("an older jail's record: %v", err)
+	}
+
+	if marked, sameBoot, err := h.p.cgroupMark(j); err != nil || !marked || !sameBoot {
+		t.Fatalf("an older jail's installed record = marked %t, this boot %t, %v", marked, sameBoot, err)
+	}
+}
+
+// A RECORD THAT CANNOT BE WRITTEN STILL KILLS, HOLDS THE RELEASE ONCE, AND NEVER WEDGES (#1392): a
+// VMM that filled its jail's filesystem is killed; the stop that killed it holds; and the retry,
+// which finds the cgroup emptied in this boot, goes on without the record rather than keep the
+// jail that holds the room for ever.
+func TestARecordThatCannotBeWrittenKillsAndDoesNotWedge(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a directory whatever its mode")
+	}
+
+	h := newHarness(t)
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+
+	// NO PENDING RECORD, AS A JAIL FROM BEFORE ITS CLAIM MADE ONE, AND A DIRECTORY NOTHING MORE
+	// CAN BE WRITTEN INTO, AS A FULL FILESYSTEM.
+	if err := os.Remove(filepath.Join(j.dir(), pendingCgroupFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(j.dir(), 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(j.dir(), 0o755); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("give the jail its mode back: %v", err)
+		}
+	})
+
+	c := &fakeCgroup{populated: true}
+	h.putCgroup(theInstance, c)
+
+	_, err := h.p.Destroy(t.Context(), theInstance)
+	if err == nil || !strings.Contains(err.Error(), "record that the microVM") {
+		t.Fatalf("Destroy with a record that could not be written = %v, want held for the record", err)
+	}
+
+	h.mu.Lock()
+	kills, populated := c.kills, c.populated
+	h.mu.Unlock()
+
+	if kills != 1 || populated {
+		t.Fatalf("the cgroup was killed %d times and is populated %t, want killed once and emptied", kills, populated)
+	}
+
+	h.disk.mu.Lock()
+	discarded := len(h.disk.discarded)
+	h.disk.mu.Unlock()
+
+	if discarded != 0 {
+		t.Fatal("the stop that could not record its cgroup released the root disk")
+	}
+
+	if err := os.Chmod(j.dir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// THE RETRY, WITH THE RECORD STILL IMPOSSIBLE: the cgroup emptied in this boot is the proof.
+	h.p.bootIDPath = filepath.Join(t.TempDir(), "missing")
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("the retry of a teardown whose VMM its cgroup proved gone: %v", err)
+	}
+}
+
+// AND BESIDE AN EMPTIED CGROUP, A RECORD OF ANOTHER BOOT HOLDS THE RELEASE TOO (#1392): the
+// cgroup's emptiness is another jail's VMM's end, not this jail's.
+func TestARecordOfAnotherBootBesideAnEmptiedCgroupHolds(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+	if err := os.WriteFile(filepath.Join(j.dir(), pendingCgroupFile), []byte(anotherBoot+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h.putCgroup(theInstance, &fakeCgroup{})
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); !errors.Is(err, errBootContradiction) {
+		t.Fatalf("Destroy = %v, want held for the contradiction", err)
+	}
+
+	h.disk.mu.Lock()
+	discarded := len(h.disk.discarded)
+	h.disk.mu.Unlock()
+
+	if discarded != 0 {
+		t.Fatal("the root disk was discarded beside a contradictory record")
 	}
 }

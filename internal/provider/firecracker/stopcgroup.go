@@ -243,8 +243,9 @@ func (p *Provider) bootID() (string, error) {
 
 // pendingCgroupFile, in a jail's directory, is the boot its claim was made in, written whole
 // and synced before any VMM exists: what a stop that finds the VMM's cgroup publishes as
-// hadCgroupFile by a rename, which needs no inode or block a VMM could have used up on the
-// jail's filesystem and leaves the one name or the other, never a torn record.
+// hadCgroupFile by a rename, which makes no new inode and writes no data a VMM could have
+// taken the room for on the jail's filesystem, and leaves the one name or the other, never a
+// torn record.
 const pendingCgroupFile = "billet-cgroup-boot"
 
 // readJailBoot reads a boot id billet recorded in j's directory: a regular file, never a link,
@@ -297,23 +298,44 @@ func (p *Provider) writeCgroupPending(j jail) error {
 // cgroupMark reads j's hadCgroupFile: whether billet found j's VMM's cgroup, and if it did,
 // whether that was in this boot. None is no cgroup found; one that cannot be read, is not a
 // regular file, or holds anything but a boot id is could-not-tell.
+//
+// WITH NONE PUBLISHED, THE CLAIM'S PENDING RECORD SPEAKS FOR AN EARLIER BOOT: the launch that
+// claims a jail is the one that starts its VMM, so a jail claimed in an earlier boot had its
+// VMM in that boot, and it went with it, as one recorded there did. One claimed in this boot
+// with no cgroup found is no cgroup found.
 func (p *Provider) cgroupMark(j jail) (bool, bool, error) {
-	recorded, err := readJailBoot(filepath.Join(j.dir(), hadCgroupFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, false, nil
-	}
-
-	if err != nil {
-		return false, false, fmt.Errorf("firecracker: read whether the microVM %s had a cgroup: %w", j.id, err)
-	}
-
 	now, err := p.bootID()
 	if err != nil {
 		return false, false, err
 	}
 
-	return true, recorded == now, nil
+	recorded, err := readJailBoot(filepath.Join(j.dir(), hadCgroupFile))
+	if err == nil {
+		return true, recorded == now, nil
+	}
+
+	if !errors.Is(err, os.ErrNotExist) {
+		return false, false, fmt.Errorf("firecracker: read whether the microVM %s had a cgroup: %w", j.id, err)
+	}
+
+	claimed, err := readJailBoot(filepath.Join(j.dir(), pendingCgroupFile))
+
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return false, false, nil
+	case err != nil:
+		return false, false, fmt.Errorf("firecracker: read the boot the microVM %s was claimed in: %w", j.id, err)
+	case claimed == now:
+		return false, false, nil
+	}
+
+	return true, false, nil
 }
+
+// errBootContradiction is a record of another boot beside a cgroup that is there: the cgroup is
+// not this jail's VMM's, whose launch made the claim in the boot it ran in, so nothing in it is
+// this teardown's to kill.
+var errBootContradiction = errors.New("its cgroup is there and its jail was claimed or recorded in another boot")
 
 // markCgroup records in j's directory that billet found its VMM's cgroup in this boot, durably,
 // before anything is killed:
@@ -336,8 +358,13 @@ func (p *Provider) markCgroup(j jail) error {
 
 	switch {
 	case err == nil && recorded == boot:
+		// A PENDING RECORD BESIDE A PUBLISHED ONE IS NOT A STATE A RENAME LEAVES.
+		if _, err := os.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("firecracker: the microVM %s's cgroup records are both there, or could not be "+
+				"told apart: %w", j.id, errors.Join(err, errBootContradiction))
+		}
 	case err == nil:
-		return fmt.Errorf("firecracker: the microVM %s's cgroup is there and was recorded in another boot", j.id)
+		return fmt.Errorf("firecracker: the microVM %s: %w", j.id, errBootContradiction)
 	case !errors.Is(err, os.ErrNotExist):
 		return fmt.Errorf("firecracker: read whether the microVM %s had a cgroup: %w", j.id, err)
 	default:
@@ -349,8 +376,7 @@ func (p *Provider) markCgroup(j jail) error {
 				return fmt.Errorf("firecracker: record that the microVM %s has a cgroup: %w", j.id, err)
 			}
 		case err == nil:
-			return fmt.Errorf("firecracker: the microVM %s's cgroup is there and its jail was claimed in another "+
-				"boot", j.id)
+			return fmt.Errorf("firecracker: the microVM %s: %w", j.id, errBootContradiction)
 		case !errors.Is(err, os.ErrNotExist):
 			return fmt.Errorf("firecracker: read the boot the microVM %s was claimed in: %w", j.id, err)
 		default:
@@ -483,9 +509,15 @@ func (p *Provider) killCgroup(j jail) error {
 func (p *Provider) stopVMMByCgroup(ctx context.Context, j jail, observe bool, state cgroupState) error {
 	if state == cgroupEmpty {
 		// RECORDED TOO, so a teardown that fails after this and is retried after a boot, which
-		// takes the cgroup, does not fall back to a pid file the VMM left.
-		if err := p.markCgroup(j); err != nil {
+		// takes the cgroup, does not fall back to a pid file the VMM left. The VMM is proved
+		// gone in this boot already, so a record that cannot be made (a filesystem the VMM
+		// filled) is only said, never a hold, which would keep the jail that holds the room for
+		// ever; the claim's own record still speaks for its boot. A contradiction holds.
+		if err := p.markCgroup(j); errors.Is(err, errBootContradiction) {
 			return err
+		} else if err != nil {
+			p.log.Warn("could not record that this microVM's cgroup was found emptied; a teardown retried "+
+				"after a boot reads it by the boot its jail was claimed in", "runner", j.id, "error", err)
 		}
 
 		if observe {
@@ -504,7 +536,13 @@ func (p *Provider) stopVMMByCgroup(ctx context.Context, j jail, observe bool, st
 	// finds it gone holds rather than read the VMM by its chroot. A record that could not be
 	// made holds the release, never the kill: the cgroup goes on refusing its removal while
 	// it holds a process, so a kill without a record releases nothing.
+	//
+	// EXCEPT A CONTRADICTION, which says the cgroup is not this jail's VMM's: another jail of the
+	// same id under another chroot base resolves to the same cgroup, so nothing is killed.
 	markErr := p.markCgroup(j)
+	if errors.Is(markErr, errBootContradiction) {
+		return markErr
+	}
 
 	p.markStopping(j)
 
@@ -521,7 +559,8 @@ func (p *Provider) stopVMMByCgroup(ctx context.Context, j jail, observe bool, st
 	for {
 		state, err := p.cgroupStateFn(j)
 		if err != nil {
-			return fmt.Errorf("firecracker: whether the microVM %s was killed could not be told: %w", j.id, err)
+			return errors.Join(markErr,
+				fmt.Errorf("firecracker: whether the microVM %s was killed could not be told: %w", j.id, err))
 		}
 
 		// ONLY AN EMPTY CGROUP IS THE VMM'S END: one gone since the kill was removed by
@@ -530,14 +569,14 @@ func (p *Provider) stopVMMByCgroup(ctx context.Context, j jail, observe bool, st
 		case cgroupEmpty:
 			return markErr
 		case cgroupAbsent:
-			return fmt.Errorf("firecracker: the cgroup of the microVM %s was killed and is gone, removed by "+
-				"something else, so whether it was emptied could not be told", j.id)
+			return errors.Join(markErr, fmt.Errorf("firecracker: the cgroup of the microVM %s was killed and is "+
+				"gone, removed by something else, so whether it was emptied could not be told", j.id))
 		}
 
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("firecracker: the cgroup of the microVM %s was killed and still holds a process: %w",
-				j.id, ctx.Err())
+			return errors.Join(markErr, fmt.Errorf("firecracker: the cgroup of the microVM %s was killed and "+
+				"still holds a process: %w", j.id, ctx.Err()))
 		case <-ticker.C:
 		}
 	}
