@@ -2,6 +2,7 @@ package state
 
 import (
 	"database/sql"
+	"slices"
 	"testing"
 )
 
@@ -25,7 +26,7 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 	rewindNewest(t, db)
 
 	if err := db.Tx(ctx, func(tx *sql.Tx) error {
-		for _, stmt := range undoWorkspaceHomeUnsettled {
+		for _, stmt := range slices.Concat(undoGoldenNetwork, undoWorkspaceHomeUnsettled) {
 			if _, err := tx.ExecContext(ctx, stmt); err != nil {
 				return err
 			}

@@ -527,6 +527,75 @@ type WorkspaceGeneration struct {
 	Detail        string
 }
 
+type WorkspaceSchedule struct {
+	ID             string
+	Owner          string
+	Organisation   string
+	OwnerID        int64
+	OrganisationID int64
+	Repository     string
+	RepositoryID   int64
+	Name           string
+	Ref            string
+	GoldenID       string
+	Prompt         string
+	Agent          string
+	PermissionMode string
+	TimeLimitS     int64
+	EndPolicy      string
+	KeepHours      int64
+	RuleInterval   int64
+	RuleUnit       string
+	RuleDays       int64
+	RulePosition   string
+	RuleKind       string
+	RuleAt         int64
+	Anchor         string
+	Timezone       string
+	NextSlot       string
+	PausedAt       string
+	DeletedAt      string
+	CreatedBy      string
+	CreatedAt      string
+	UpdatedAt      string
+	Epoch          int64
+}
+
+type WorkspaceScheduleRun struct {
+	ID            string
+	ScheduleID    string
+	OwnerID       int64
+	Slot          string
+	Manual        int64
+	Admitted      int64
+	State         string
+	Outcome       string
+	Reason        string
+	Epoch         int64
+	TimeLimitS    int64
+	EndPolicy     string
+	KeepHours     int64
+	StartBy       string
+	WorkspaceID   string
+	WorkspaceName string
+	Renamed       int64
+	Conversation  string
+	StartedAt     string
+	EndedAt       string
+	AgentState    string
+	AgentEvent    string
+	AgentAt       string
+	AgentSeenAt   string
+	Branch        string
+	BranchPushed  string
+	PrNumber      int64
+	PrUrl         string
+	Removal       string
+	RemoveAfter   string
+	RemovalDetail string
+	CreatedAt     string
+}
+
 type WorkspaceSecretEvent struct {
 	ID          string
 	At          string
@@ -559,6 +628,13 @@ type WorkspaceSecretSource struct {
 	CreatedAt    string
 	RemovedBy    string
 	RemovedAt    string
+}
+
+type WorkspaceTask struct {
+	WorkspaceID    string
+	Prompt         string
+	PermissionMode string
+	CreatedAt      string
 }
 
 type WorkspaceView struct {
