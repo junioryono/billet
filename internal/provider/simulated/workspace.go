@@ -106,6 +106,19 @@ func (p *Provider) Capture(ctx context.Context, instance, snapshot, scope string
 		return provider.SnapshotEvidence{}, fmt.Errorf("simulated: %s was not launched as a golden build", instance)
 	}
 
+	// AN APPLICATION'S BUILD ONLY BY ITS OWN CAPTURE (#518), as a firecracker host takes it.
+	if r.application != nil {
+		return provider.SnapshotEvidence{}, fmt.Errorf("simulated: %s is an application's build, and is captured "+
+			"only naming its application and the tokens it clears", instance)
+	}
+
+	return p.captureLocked(r, builder, snapshot, scope)
+}
+
+// captureLocked publishes r's golden; the caller holds the host's lock.
+func (p *Provider) captureLocked(r *record, builder, snapshot, scope string) (provider.SnapshotEvidence, error) {
+	r.captured = true
+
 	if existing, ok := p.host.goldens[snapshot]; ok {
 		if existing.owner == p.owner && existing.evidence.Builder == builder {
 			return existing.evidence, nil

@@ -252,6 +252,9 @@
       "repository": "",
       "repository_id": 0
     },
+    "cleared_tokens": [
+      ""
+    ],
     "clone": {
       "ref": ""
     },

@@ -37,6 +37,10 @@ CommandResult.workspace.hold.digest tag omitempty
 CommandResult.workspace.hold.digest string
 CommandResult.workspace.hold.token_held tag omitempty
 CommandResult.workspace.hold.token_held bool
+CommandResult.workspace.hold.tokens tag omitempty
+CommandResult.workspace.hold.tokens slice
+CommandResult.workspace.hold.tokens[].fingerprint string
+CommandResult.workspace.hold.tokens[].expires_at time
 CommandResult.workspace.stopped tag omitempty
 CommandResult.workspace.stopped bool
 CommandResult.workspace.nothing_started tag omitempty

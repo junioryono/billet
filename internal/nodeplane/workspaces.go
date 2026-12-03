@@ -437,14 +437,22 @@ func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 			"carries any", len(deliveries))
 	}
 
-	// AN APPLICATION ONLY ON ITS BUILD AND ITS BUILD'S POLLS (#518), whole, and every poll
-	// names the one it asks about: the token it carries is held to its repository.
+	// AN APPLICATION ONLY ON ITS BUILD, ITS BUILD'S POLLS AND ITS CAPTURE (#518), whole, and
+	// every poll names the one it asks about: the token it carries is held to its repository.
+	// Tokens are cleared only by an application's capture.
 	switch {
-	case body.Application != nil && kind != nodeapi.CommandGoldenBuild && kind != nodeapi.CommandGoldenHeld:
-		return "names an application, and only a golden build or its poll does"
+	case body.Application != nil && kind != nodeapi.CommandGoldenBuild && kind != nodeapi.CommandGoldenHeld &&
+		kind != nodeapi.CommandGoldenCapture:
+		return "names an application, and only a golden build, its poll or its capture does"
+	case len(body.ClearedTokens) > 0 && (kind != nodeapi.CommandGoldenCapture || body.Application == nil):
+		return "clears tokens, and only an application's capture does"
 	case body.Application != nil:
 		if err := body.Application.Check(); err != nil {
 			return fmt.Sprintf("names an application that is refused: %v", err)
+		}
+
+		if err := nodeapi.CheckCleared(body.ClearedTokens); err != nil {
+			return fmt.Sprintf("clears tokens that are refused: %v", err)
 		}
 	case kind == nodeapi.CommandGoldenHeld:
 		return "names no application, and a golden build's poll asks about one"

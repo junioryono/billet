@@ -1062,16 +1062,18 @@ const (
 
 	// VersionApplicationGolden is the version from which a golden's build may bring an
 	// application's stack up in its guest (#518): golden_build carries the application its
-	// repository declares (WorkspaceCommand.Application), golden_held asks whether the
+	// repository declares (WorkspaceCommand.Application); golden_held asks whether the
 	// build's guest is at its hold and, for an application, claims the commit and the
-	// declaration it built (WorkspaceResult.Hold), and golden_held carries the build's
-	// token (DeliveryGoldenBuildToken) to the guest's root receiver.
+	// declaration it built, with every token the node recorded before it pushed one
+	// (WorkspaceResult.Hold), and carries the build's token (DeliveryGoldenBuildToken) to
+	// the guest's root receiver; and golden_capture of an application's build names it and
+	// clears every token recorded (ClearedTokens), without which the node captures nothing.
 	//
 	// REFUSED, NEVER REPORTED: an older node would ignore the application and build the
 	// image alone, which a golden recording one must never be, so an application build is
-	// placed only on a host registered at this version (alloc.ApplicationGoldenWire) and
-	// sent only to a process at it; a node at it builds the application or refuses it,
-	// never drops it. MinVersion does not move.
+	// placed only on a host registered at this version
+	// (alloc.ApplicationGoldenWireVersion) and sent only to a process at it; a node at it
+	// builds the application or refuses it, never drops it. MinVersion does not move.
 	VersionApplicationGolden = 80
 )
 

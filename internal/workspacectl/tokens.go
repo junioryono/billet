@@ -875,6 +875,12 @@ func (c *Controller) revokeUndelivered(ctx context.Context) {
 		st.live = kept
 	}
 
+	// AND EVERY GOLDEN BUILD'S, whose guest a successor must wait out anyway (#518).
+	for id, st := range c.builds {
+		c.queueBuildTokens(st)
+		delete(c.builds, id)
+	}
+
 	c.drainRevocations(ctx)
 }
 

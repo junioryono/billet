@@ -2226,7 +2226,7 @@ func execute(
 			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
 				cmd.Kind, nodeapi.VersionHomesProbe, negotiated)
 		case (cmd.Kind == nodeapi.CommandGoldenHeld || cmd.Workspace.Application != nil ||
-			cmd.Workspace.Deliveries.Has(nodeapi.DeliveryGoldenBuildToken)) &&
+			len(cmd.Workspace.ClearedTokens) > 0 || cmd.Workspace.Deliveries.Has(nodeapi.DeliveryGoldenBuildToken)) &&
 			negotiated < nodeapi.VersionApplicationGolden:
 			// AN APPLICATION'S BUILD ONLY ON THE WIRE THAT CARRIES IT (#518): a plane below it
 			// never sends one, and one that did would have its application built as an image

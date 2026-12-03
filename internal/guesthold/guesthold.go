@@ -272,6 +272,13 @@ func ReadLine(r *bufio.Reader) (string, error) {
 
 	for len(line) <= maxLine {
 		b, err := r.ReadByte()
+
+		// A LINE CUT SHORT IS NOT A STREAM THAT ENDED: only one that ended before any byte of
+		// it is io.EOF, which an asker may read as a guest that said nothing.
+		if errors.Is(err, io.EOF) && len(line) > 0 {
+			return "", io.ErrUnexpectedEOF
+		}
+
 		if err != nil {
 			return "", err
 		}

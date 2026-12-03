@@ -92,6 +92,9 @@ type scriptedWire struct {
 	// and heldHangs answers none until its asker gives up.
 	hold      *nodeapi.GoldenHold
 	heldHangs bool
+	// heldLeft is what each hanging poll's deadline left when it was asked, none for a poll
+	// asked with no deadline.
+	heldLeft []time.Duration
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -170,6 +173,15 @@ func (w *scriptedWire) WorkspaceCommand(ctx context.Context, node string, kind n
 	w.mu.Unlock()
 
 	if hangs {
+		left := time.Duration(0)
+		if deadline, ok := ctx.Deadline(); ok {
+			left = time.Until(deadline)
+		}
+
+		w.mu.Lock()
+		w.heldLeft = append(w.heldLeft, left)
+		w.mu.Unlock()
+
 		<-ctx.Done()
 
 		return nodeapi.CommandResult{}, "", ctx.Err()

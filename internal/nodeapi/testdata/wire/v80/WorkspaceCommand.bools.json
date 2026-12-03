@@ -153,6 +153,9 @@
       "repository": "WorkspaceCommand.application.repository",
       "repository_id": 151875787
     },
+    "cleared_tokens": [
+      "WorkspaceCommand.cleared_tokens[0]"
+    ],
     "clone": {
       "ref": "WorkspaceCommand.clone.ref"
     },
@@ -336,6 +339,9 @@
       "repository": "WorkspaceCommand.application.repository",
       "repository_id": 151875787
     },
+    "cleared_tokens": [
+      "WorkspaceCommand.cleared_tokens[0]"
+    ],
     "clone": {
       "ref": "WorkspaceCommand.clone.ref"
     },
@@ -520,6 +526,9 @@
       "repository": "WorkspaceCommand.application.repository",
       "repository_id": 151875787
     },
+    "cleared_tokens": [
+      "WorkspaceCommand.cleared_tokens[0]"
+    ],
     "clone": {
       "ref": "WorkspaceCommand.clone.ref"
     },

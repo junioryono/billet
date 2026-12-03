@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
@@ -24,9 +26,9 @@ var (
 	appBuildDigest = "sha256:" + strings.Repeat("b", 64)
 )
 
-// buildAccess is grantedAccess that mints build tokens, numbered, for the repository id it is
-// told, and records every mint and revocation into events beside the commands the wire was
-// asked.
+// buildAccess is grantedAccess that mints build tokens, numbered and each an hour long, for
+// the repository id it is told, and records every mint and revocation into events beside the
+// commands the wire was asked. mintErr, when set, is a mint's answer instead.
 type buildAccess struct {
 	grantedAccess
 
@@ -35,11 +37,17 @@ type buildAccess struct {
 	minted      int
 	repoID      int64
 	revokeFails bool
+	mintErr     error
+	tokens      map[string]github.RepositoryToken
 }
 
 func (b *buildAccess) MintBuildToken(_ context.Context, repository string) (github.RepositoryToken, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	if b.mintErr != nil {
+		return github.RepositoryToken{}, b.mintErr
+	}
 
 	b.minted++
 	id := b.repoID
@@ -50,7 +58,15 @@ func (b *buildAccess) MintBuildToken(_ context.Context, repository string) (gith
 	bearer := fmt.Sprintf("ghs_build-%d", b.minted)
 	*b.events = append(*b.events, "mint "+bearer)
 
-	return github.NewRepositoryToken(bearer, time.Now().Add(time.Hour), id, repository), nil
+	tok := github.NewRepositoryToken(bearer, time.Now().Add(time.Hour), id, repository)
+
+	if b.tokens == nil {
+		b.tokens = map[string]github.RepositoryToken{}
+	}
+
+	b.tokens[bearer] = tok
+
+	return tok, nil
 }
 
 func (b *buildAccess) Revoke(_ context.Context, tok github.RepositoryToken) error {
@@ -72,7 +88,30 @@ func (b *buildAccess) log() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	return append([]string(nil), *b.events...)
+	return slices.Clone(*b.events)
+}
+
+func (b *buildAccess) failRevokes(fail bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.revokeFails = fail
+}
+
+// pushed is the record a build's node keeps of a token this access minted, as golden_held
+// reports it: its fingerprint, by the one function, and its expiry as GitHub gave it.
+func (b *buildAccess) pushed(t *testing.T, bearer string) nodeapi.PushedToken {
+	t.Helper()
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	tok, ok := b.tokens[bearer]
+	if !ok {
+		t.Fatalf("no token %s was minted", bearer)
+	}
+
+	return nodeapi.PushedToken{Fingerprint: agentauth.TokenFingerprint(bearer), ExpiresAt: tok.ExpiresAt()}
 }
 
 // appBuild is a controller whose host builds an application's golden, its access minting
@@ -129,8 +168,8 @@ func newAppBuildWith(t *testing.T, hostWire int, opts ...workspacectl.Option) *a
 	return &appBuild{ctl: ctl, a: a, wire: wire, access: access, offset: offset}
 }
 
-// request records a golden build of acme/web that declares an application.
-func (h *appBuild) request(t *testing.T) (workspace.Golden, workspace.Compute) {
+// anApplicationRequest is a golden build of acme/web that declares an application.
+func anApplicationRequest(t *testing.T) alloc.GoldenBuildRequest {
 	t.Helper()
 
 	spec, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: app}\n" +
@@ -144,10 +183,17 @@ func (h *appBuild) request(t *testing.T) (workspace.Golden, workspace.Compute) {
 		t.Fatal(err)
 	}
 
-	g, b, err := h.a.RequestGoldenBuild(t.Context(), alloc.GoldenBuildRequest{
+	return alloc.GoldenBuildRequest{
 		Scope: "acme/web", RepositoryID: 7777, Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
 		Application: string(encoded), ApplicationCommit: appBuildCommit, ApplicationDigest: appBuildDigest,
-	})
+	}
+}
+
+// request records a golden build of acme/web that declares an application, past admission.
+func (h *appBuild) request(t *testing.T) (workspace.Golden, workspace.Compute) {
+	t.Helper()
+
+	g, b, err := h.a.RequestGoldenBuild(t.Context(), anApplicationRequest(t))
 	if err != nil {
 		t.Fatalf("RequestGoldenBuild: %v", err)
 	}
@@ -162,12 +208,10 @@ func (h *appBuild) holdAnswers(hold *nodeapi.GoldenHold) {
 	h.wire.hold = hold
 }
 
-func (h *appBuild) pass(t *testing.T) {
+func (h *appBuild) pass(t *testing.T) error {
 	t.Helper()
 
-	if err := h.ctl.Pass(t.Context()); err != nil {
-		t.Logf("the pass reported: %v", err)
-	}
+	return h.ctl.Pass(t.Context())
 }
 
 func (h *appBuild) golden(t *testing.T, id string) workspace.Golden {
@@ -195,40 +239,55 @@ func (h *appBuild) lastAsked(kind nodeapi.CommandKind) *nodeapi.WorkspaceCommand
 	return nil
 }
 
-func held() *nodeapi.GoldenHold {
-	return &nodeapi.GoldenHold{State: nodeapi.HoldHeld, Commit: appBuildCommit, Digest: appBuildDigest, TokenHeld: true}
+// held is the guest at its hold claiming the admitted application, its node recording
+// tokens pushed.
+func held(tokens ...nodeapi.PushedToken) *nodeapi.GoldenHold {
+	return &nodeapi.GoldenHold{State: nodeapi.HoldHeld, Commit: appBuildCommit, Digest: appBuildDigest,
+		TokenHeld: true, Tokens: tokens}
 }
 
-// AN APPLICATION'S BUILD IS LAUNCHED NAMING ITS APPLICATION, ITS GUEST HANDED ITS TOKEN UNTIL IT
-// HOLDS ONE, AND IT IS CAPTURED ONLY ONCE IT IS AT ITS HOLD CLAIMING THAT APPLICATION AND
-// EVERY TOKEN MINTED FOR IT IS PROVED REVOKED (#518).
-func TestAnApplicationsBuildIsCapturedOnlyOnceItsTokenIsRevoked(t *testing.T) {
+func indexOf(log []string, e string) int { return slices.Index(log, e) }
+
+func countPrefix(log []string, prefix string) int {
+	n := 0
+
+	for _, l := range log {
+		if strings.HasPrefix(l, prefix) {
+			n++
+		}
+	}
+
+	return n
+}
+
+// AN APPLICATION'S BUILD IS LAUNCHED NAMING ITS APPLICATION, ITS GUEST HANDED ONE TOKEN UNTIL ITS
+// NODE SAYS IT HOLDS ONE, AND CAPTURED ONLY AT ITS HOLD CLAIMING THAT APPLICATION, ONCE EVERY
+// TOKEN MINTED FOR IT IS PROVED REVOKED, BY A CAPTURE NAMING THE APPLICATION AND CLEARING EVERY
+// TOKEN ITS NODE RECORDED (#518).
+func TestAnApplicationsBuildIsCapturedOnlyClearingItsTokens(t *testing.T) {
 	t.Parallel()
 
 	h := newAppBuild(t, nodeapi.Version)
 	g, _ := h.request(t)
 
-	h.pass(t)
+	_ = h.pass(t)
 
 	launch := h.lastAsked(nodeapi.CommandGoldenBuild)
-	if launch == nil || launch.Application == nil || launch.Application.Declaration != g.Application ||
-		launch.Application.Commit != appBuildCommit || launch.Application.Digest != appBuildDigest ||
-		launch.Application.Repository != "acme/web" || launch.Application.RepositoryID != 7777 {
+	if launch == nil || launch.Application == nil || *launch.Application != (nodeapi.GoldenApplication{
+		Declaration: g.Application, Commit: appBuildCommit, Digest: appBuildDigest, Repository: "acme/web",
+		RepositoryID: 7777,
+	}) || len(launch.Deliveries) != 0 {
 		t.Fatalf("the build was launched as %+v", launch)
-	}
-
-	if len(launch.Deliveries) != 0 {
-		t.Errorf("the launch carried %v; a build's token rides its polls alone", launch.Deliveries.Kinds())
 	}
 
 	if floor := h.wire.floors[nodeapi.CommandGoldenBuild]; floor != nodeapi.VersionApplicationGolden {
 		t.Errorf("the launch was held to wire %d, want %d", floor, nodeapi.VersionApplicationGolden)
 	}
 
-	// NOT YET AT ITS HOLD: its poll carries the build's one token, and nothing is captured.
+	// NOT YET AT ITS HOLD: each poll carries the build's one token.
 	h.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
-	h.pass(t)
-	h.pass(t)
+	_ = h.pass(t)
+	_ = h.pass(t)
 
 	poll := h.lastAsked(nodeapi.CommandGoldenHeld)
 	if poll == nil || poll.Application == nil || len(poll.Deliveries) != 1 ||
@@ -241,10 +300,13 @@ func TestAnApplicationsBuildIsCapturedOnlyOnceItsTokenIsRevoked(t *testing.T) {
 		t.Errorf("the poll was held to wire %d, want %d", floor, nodeapi.VersionApplicationGolden)
 	}
 
-	// ONCE ITS GUEST HOLDS IT, no poll carries it again.
-	h.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet, TokenHeld: true})
-	h.pass(t)
-	h.pass(t)
+	recorded := h.access.pushed(t, "ghs_build-1")
+
+	// ONCE ITS NODE SAYS ITS GUEST HOLDS IT, no poll carries it again.
+	h.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet, TokenHeld: true,
+		Tokens: []nodeapi.PushedToken{recorded}})
+	_ = h.pass(t)
+	_ = h.pass(t)
 
 	if poll := h.lastAsked(nodeapi.CommandGoldenHeld); poll == nil || len(poll.Deliveries) != 0 {
 		t.Errorf("a poll after the token was held carried %v", poll.Deliveries.Kinds())
@@ -255,40 +317,100 @@ func TestAnApplicationsBuildIsCapturedOnlyOnceItsTokenIsRevoked(t *testing.T) {
 	}
 
 	// AT ITS HOLD, REVOCATION BEFORE CAPTURE, failed and then proved.
-	h.access.mu.Lock()
-	h.access.revokeFails = true
-	h.access.mu.Unlock()
-
-	h.holdAnswers(held())
-	h.pass(t)
+	h.access.failRevokes(true)
+	h.holdAnswers(held(recorded))
+	_ = h.pass(t)
 
 	if h.wire.count(nodeapi.CommandGoldenCapture) != 0 {
 		t.Fatal("a build was captured while its token's revocation was not proved")
 	}
 
-	h.access.mu.Lock()
-	h.access.revokeFails = false
-	h.access.mu.Unlock()
-
-	h.pass(t)
+	h.access.failRevokes(false)
+	_ = h.pass(t)
 
 	log := h.access.log()
-	mints, revoked, captured := 0, -1, -1
+	revoked, captured := indexOf(log, "revoke ghs_build-1"), indexOf(log, string(nodeapi.CommandGoldenCapture))
 
-	for i, e := range log {
-		switch {
-		case strings.HasPrefix(e, "mint "):
-			mints++
-		case e == "revoke ghs_build-1":
-			revoked = i
-		case e == string(nodeapi.CommandGoldenCapture) && captured < 0:
-			captured = i
-		}
+	if countPrefix(log, "mint ") != 1 || revoked < 0 || captured < revoked {
+		t.Errorf("minted %d, revoked at %d, captured at %d, want one mint, revoked before the capture: %v",
+			countPrefix(log, "mint "), revoked, captured, log)
 	}
 
-	if mints != 1 || revoked < 0 || captured < revoked {
-		t.Errorf("minted %d, revoked at %d, captured at %d, want one mint and the revocation proved before the "+
-			"capture: %v", mints, revoked, captured, log)
+	capture := h.lastAsked(nodeapi.CommandGoldenCapture)
+	if capture == nil || capture.Application == nil || capture.Application.Commit != appBuildCommit ||
+		!slices.Equal(capture.ClearedTokens, []string{recorded.Fingerprint}) {
+		t.Errorf("the capture asked %+v, want the application clearing the token its node recorded", capture)
+	}
+
+	if floor := h.wire.floors[nodeapi.CommandGoldenCapture]; floor != nodeapi.VersionApplicationGolden {
+		t.Errorf("the capture was held to wire %d, want %d", floor, nodeapi.VersionApplicationGolden)
+	}
+}
+
+// A TOKEN THE BUILD'S NODE RECORDED THAT THIS PROCESS NEVER MINTED, as another controller's
+// would be, holds the capture until it expires as GitHub gave it, with the skew to spare, and
+// is cleared then.
+func TestAnotherProcesssTokenIsWaitedOutBeforeCapture(t *testing.T) {
+	t.Parallel()
+
+	h := newAppBuild(t, nodeapi.Version)
+	_, b := h.request(t)
+
+	// LAUNCHED BY ANOTHER PROCESS, its guest holding that process's token.
+	epoch, err := h.a.MarkComputeLaunching(t.Context(), b.ID, b.Epoch, "inc-1")
+	if err == nil {
+		_, err = h.a.MarkComputeRunning(t.Context(), b.ID, epoch)
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	foreign := nodeapi.PushedToken{Fingerprint: agentauth.TokenFingerprint("ghs_another-process"),
+		ExpiresAt: time.Now().Add(30 * time.Minute)}
+
+	h.holdAnswers(held(foreign))
+	_ = h.pass(t)
+
+	h.offset.Store(int64(30*time.Minute + 5*time.Minute - time.Minute))
+	_ = h.pass(t)
+
+	if n := h.wire.count(nodeapi.CommandGoldenCapture); n != 0 {
+		t.Fatalf("captured %d times while a token another process pushed could be live", n)
+	}
+
+	h.offset.Store(int64(30*time.Minute + 5*time.Minute + time.Minute))
+	_ = h.pass(t)
+
+	capture := h.lastAsked(nodeapi.CommandGoldenCapture)
+	if capture == nil || !slices.Equal(capture.ClearedTokens, []string{foreign.Fingerprint}) {
+		t.Fatalf("once the token expired the capture asked %+v, want it clearing that token", capture)
+	}
+}
+
+// A BUILD ANOTHER PROCESS LAUNCHED IS HANDED A TOKEN BY THIS ONE WHILE ITS GUEST HOLDS NONE: what
+// another process minted is the node's record to clear, not a reason to give up the build.
+func TestABuildAnotherProcessLaunchedIsHandedItsToken(t *testing.T) {
+	t.Parallel()
+
+	h := newAppBuild(t, nodeapi.Version)
+	g, b := h.request(t)
+
+	epoch, err := h.a.MarkComputeLaunching(t.Context(), b.ID, b.Epoch, "inc-1")
+	if err == nil {
+		_, err = h.a.MarkComputeRunning(t.Context(), b.ID, epoch)
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
+	_ = h.pass(t)
+
+	if poll := h.lastAsked(nodeapi.CommandGoldenHeld); poll == nil || len(poll.Deliveries) != 1 ||
+		poll.Deliveries[0].Token.Reveal() != "ghs_build-1" {
+		t.Errorf("a poll of a build another process launched carried %+v", poll)
 	}
 
 	if got := h.golden(t, g.ID); got.State != workspace.GoldenBuilding {
@@ -309,19 +431,18 @@ func TestAnApplicationsBuildUnfitAtItsHoldFails(t *testing.T) {
 			"refused at its hold: unclassified"},
 		"claiming another commit": {&nodeapi.GoldenHold{State: nodeapi.HoldHeld, Commit: strings.Repeat("c", 40),
 			Digest: appBuildDigest}, "claiming no build of the application"},
-		"claiming nothing": {&nodeapi.GoldenHold{State: nodeapi.HoldHeld}, "claiming no build of the application"},
 		"claiming another declaration": {&nodeapi.GoldenHold{State: nodeapi.HoldHeld, Commit: appBuildCommit,
 			Digest: "sha256:" + strings.Repeat("d", 64)}, "claiming no build of the application"},
+		"claiming nothing": {&nodeapi.GoldenHold{State: nodeapi.HoldHeld}, "claiming no build of the application"},
 	} {
 		h := newAppBuild(t, nodeapi.Version)
 		g, _ := h.request(t)
 
-		h.pass(t)
+		_ = h.pass(t)
 		h.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
-		h.pass(t)
+		_ = h.pass(t)
 		h.holdAnswers(c.hold)
-		h.pass(t)
-		h.pass(t)
+		_ = h.pass(t)
 
 		got := h.golden(t, g.ID)
 		if got.State != workspace.GoldenFailed || !strings.Contains(got.Detail, c.want) {
@@ -332,133 +453,87 @@ func TestAnApplicationsBuildUnfitAtItsHoldFails(t *testing.T) {
 			t.Errorf("%s: a build unfit at its hold was captured", name)
 		}
 
-		if log := h.access.log(); !contains(log, "revoke ghs_build-1") {
+		_ = h.pass(t)
+
+		if log := h.access.log(); indexOf(log, "revoke ghs_build-1") < 0 {
 			t.Errorf("%s: the failed build's token was never revoked: %v", name, log)
 		}
 	}
 }
 
-// A BUILD'S TOKEN IS MINTED ONCE, ONLY WITHIN ITS WINDOW OF THE LAUNCH, AND NEVER CARRIED
-// EXPIRED: a guest that has not taken one by then refuses at its hold for its token.
-func TestABuildsTokenIsMintedOnceAndOnlyWithinItsWindow(t *testing.T) {
+// A HOLD'S ANSWER OUTSIDE ITS CLOSED VOCABULARY IS NEVER READ: a node's own words as a reason
+// fail nothing and capture nothing.
+func TestAHoldAnswerOutsideItsVocabularyIsNeverRead(t *testing.T) {
 	t.Parallel()
 
 	h := newAppBuild(t, nodeapi.Version)
 	g, _ := h.request(t)
-	h.pass(t)
-	h.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
-	h.pass(t)
 
-	if poll := h.lastAsked(nodeapi.CommandGoldenHeld); poll == nil || len(poll.Deliveries) != 1 {
-		t.Fatalf("the first poll carried %+v", poll)
+	_ = h.pass(t)
+	h.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: "anything a node says"})
+
+	if err := h.pass(t); err == nil {
+		t.Error("a pass reading a hold outside its vocabulary reported nothing")
 	}
 
-	if got := h.golden(t, g.ID); got.State != workspace.GoldenBuilding {
-		t.Fatalf("a guest handed its token is %s (%q)", got.State, got.Detail)
-	}
-
-	// EXPIRED, IT IS CARRIED NO LONGER, none replaces it, and a guest still without one fails.
-	h.offset.Store(int64(time.Hour + time.Minute))
-	h.pass(t)
-
-	if poll := h.lastAsked(nodeapi.CommandGoldenHeld); poll == nil || len(poll.Deliveries) != 0 {
-		t.Errorf("a poll after the token expired carried %v", poll.Deliveries.Kinds())
-	}
-
-	if log := h.access.log(); slicesCount(log, "mint ") != 1 {
-		t.Errorf("minted %d tokens, want one: %v", slicesCount(log, "mint "), log)
-	}
-
-	if got := h.golden(t, g.ID); got.State != workspace.GoldenFailed || !strings.Contains(got.Detail, "none can be handed") {
-		t.Errorf("a guest whose token expired untaken: the golden is %s (%q)", got.State, got.Detail)
-	}
-
-	// PAST THE WINDOW BEFORE ITS FIRST POLL, it is minted none at all.
-	late := newAppBuild(t, nodeapi.Version)
-	lg, _ := late.request(t)
-	late.pass(t)
-	late.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
-	late.offset.Store(int64(15*time.Minute + time.Second))
-	late.pass(t)
-
-	if poll := late.lastAsked(nodeapi.CommandGoldenHeld); poll == nil || len(poll.Deliveries) != 0 {
-		t.Errorf("a poll past the window carried %+v", poll)
-	}
-
-	if log := late.access.log(); slicesCount(log, "mint ") != 0 {
-		t.Errorf("a token was minted past the window: %v", log)
-	}
-
-	if got := late.golden(t, lg.ID); got.State != workspace.GoldenFailed {
-		t.Errorf("a guest past its window with no token: the golden is %s (%q)", got.State, got.Detail)
+	if got := h.golden(t, g.ID); got.State != workspace.GoldenBuilding || strings.Contains(got.Detail, "anything") {
+		t.Errorf("the golden is %s (%q)", got.State, got.Detail)
 	}
 }
 
-// A BUILD ANOTHER PROCESS LAUNCHED WHOSE GUEST HOLDS NO TOKEN FAILS: this process can hand it
-// none, and the guest would only wait out its own bound.
-func TestABuildAnotherProcessLaunchedWithoutItsTokenFails(t *testing.T) {
+// A BUILD'S TOKEN IS CARRIED UNTIL IT EXPIRES, ANOTHER MINTED THEN, AND NO MORE THAN A FEW: a
+// guest that takes none of them refuses at its hold for its token.
+func TestABuildsTokenIsMintedAgainOnlyOnceItExpires(t *testing.T) {
 	t.Parallel()
 
 	h := newAppBuild(t, nodeapi.Version)
-	g, b := h.request(t)
+	g, _ := h.request(t)
+	_ = h.pass(t)
+	h.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
 
-	epoch, err := h.a.MarkComputeLaunching(t.Context(), b.ID, b.Epoch, "inc-1")
-	if err == nil {
-		_, err = h.a.MarkComputeRunning(t.Context(), b.ID, epoch)
+	carried := func() string {
+		_ = h.pass(t)
+
+		poll := h.lastAsked(nodeapi.CommandGoldenHeld)
+		if poll == nil || len(poll.Deliveries) == 0 {
+			return ""
+		}
+
+		return poll.Deliveries[0].Token.Reveal()
 	}
 
-	if err != nil {
-		t.Fatal(err)
+	if got := carried(); got != "ghs_build-1" {
+		t.Fatalf("the first poll carried %q", got)
 	}
 
-	// ITS TOKEN HELD, as its node's jail says, it waits for its hold.
-	h.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet, TokenHeld: true})
-	h.pass(t)
+	h.offset.Store(int64(59 * time.Minute))
 
-	if got := h.golden(t, g.ID); got.State != workspace.GoldenBuilding {
-		t.Fatalf("a guest holding its token is %s (%q)", got.State, got.Detail)
+	if got := carried(); got != "ghs_build-1" {
+		t.Errorf("a poll before the token expired carried %q, want the same token", got)
 	}
 
-	h2 := newAppBuild(t, nodeapi.Version)
-	g2, b2 := h2.request(t)
+	for hour, want := range []string{"ghs_build-2", "ghs_build-3", ""} {
+		h.offset.Store(int64(time.Duration(hour+1)*time.Hour + 2*time.Minute))
 
-	epoch, err = h2.a.MarkComputeLaunching(t.Context(), b2.ID, b2.Epoch, "inc-1")
-	if err == nil {
-		_, err = h2.a.MarkComputeRunning(t.Context(), b2.ID, epoch)
-	}
-
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	h2.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
-	h2.pass(t)
-
-	if got := h2.golden(t, g2.ID); got.State != workspace.GoldenFailed || !strings.Contains(got.Detail, "none can be handed") {
-		t.Errorf("a guest with no token nothing can hand: the golden is %s (%q)", got.State, got.Detail)
-	}
-}
-
-func slicesCount(log []string, prefix string) int {
-	n := 0
-
-	for _, l := range log {
-		if strings.HasPrefix(l, prefix) {
-			n++
+		if got := carried(); got != want {
+			t.Errorf("a poll %d hours on carried %q, want %q", hour+1, got, want)
 		}
 	}
 
-	return n
+	if got := h.golden(t, g.ID); got.State != workspace.GoldenBuilding {
+		t.Errorf("a build whose guest took no token is %s (%q); its guest's own refusal ends it", got.State,
+			got.Detail)
+	}
 }
 
-// A POLL OF A BUILD'S HOLD IS BOUNDED: a host that never answers costs a pass a few seconds,
-// never the pass.
+// A POLL OF A BUILD'S HOLD IS BOUNDED: it is asked with a deadline of heldAskBound, so a host
+// that never answers costs a pass a few seconds, never the pass.
 func TestAPollOfABuildsHoldIsBounded(t *testing.T) {
 	t.Parallel()
 
 	h := newAppBuild(t, nodeapi.Version)
 	h.request(t)
-	h.pass(t)
+	_ = h.pass(t)
 
 	h.wire.mu.Lock()
 	h.wire.heldHangs = true
@@ -469,7 +544,7 @@ func TestAPollOfABuildsHoldIsBounded(t *testing.T) {
 	go func() {
 		defer close(done)
 
-		h.pass(t)
+		_ = h.ctl.Pass(t.Context())
 	}()
 
 	// A FAILURE GUARD, never a condition: an unbounded poll holds the pass until this.
@@ -479,64 +554,136 @@ func TestAPollOfABuildsHoldIsBounded(t *testing.T) {
 		t.Fatal("a pass whose poll the host never answered did not end")
 	}
 
+	h.wire.mu.Lock()
+	left := slices.Clone(h.wire.heldLeft)
+	h.wire.mu.Unlock()
+
+	if len(left) != 1 || left[0] <= 0 || left[0] > 8*time.Second {
+		t.Errorf("the hanging poll was asked with %v left, want one poll held to 8s", left)
+	}
+
 	if h.wire.count(nodeapi.CommandGoldenCapture) != 0 {
 		t.Error("a build whose hold never answered was captured")
 	}
 }
 
-// A BUILD ANOTHER CONTROLLER PROCESS LAUNCHED IS HANDED NO TOKEN BY THIS ONE, AND IS CAPTURED
-// ONLY ONCE ANY TOKEN THAT PROCESS COULD HAVE HANDED IT HAS EXPIRED.
-func TestABuildAnotherProcessLaunchedWaitsOutItsTokens(t *testing.T) {
+// A POLL'S REFUSAL NEVER QUOTES THE TOKEN IT CARRIED, whatever the node said.
+func TestAPollsRefusalNeverQuotesItsToken(t *testing.T) {
 	t.Parallel()
 
 	h := newAppBuild(t, nodeapi.Version)
-	g, b := h.request(t)
+	h.request(t)
+	_ = h.pass(t)
 
-	epoch, err := h.a.MarkComputeLaunching(t.Context(), b.ID, b.Epoch, "inc-1")
-	if err == nil {
-		_, err = h.a.MarkComputeRunning(t.Context(), b.ID, epoch)
+	h.wire.mu.Lock()
+	h.wire.echoToken = true
+	h.wire.mu.Unlock()
+
+	err := h.pass(t)
+	if err == nil || strings.Contains(err.Error(), "ghs_build-1") {
+		t.Errorf("a poll whose node quoted its token reported %v", err)
 	}
 
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	h.holdAnswers(held())
-	h.pass(t)
-
-	if poll := h.lastAsked(nodeapi.CommandGoldenHeld); poll == nil || len(poll.Deliveries) != 0 {
-		t.Fatalf("a build another process launched was polled as %+v", poll)
-	}
-
-	// JUST SHORT OF the window, a token's life and the skew: still waiting.
-	h.offset.Store(int64(15*time.Minute + time.Hour + 5*time.Minute - time.Minute))
-	h.pass(t)
-
-	if n := h.wire.count(nodeapi.CommandGoldenCapture); n != 0 {
-		t.Fatalf("captured %d times while a token another process handed it could be live", n)
-	}
-
-	h.offset.Store(int64(15*time.Minute + time.Hour + 5*time.Minute + time.Minute))
-	h.pass(t)
-
-	if n := h.wire.count(nodeapi.CommandGoldenCapture); n == 0 {
-		t.Errorf("never captured once every token it could hold had expired; the golden is %+v", h.golden(t, g.ID))
-	}
-
-	if log := h.access.log(); slicesHasPrefix(log, "mint ") {
-		t.Errorf("a token was minted for a build this process did not launch: %v", log)
+	if poll := h.lastAsked(nodeapi.CommandGoldenHeld); poll == nil || len(poll.Deliveries) != 1 {
+		t.Fatalf("the poll that was refused carried %+v", poll)
 	}
 }
 
-// A BUILD IS NEVER LAUNCHED WHERE IT CANNOT BE BUILT: a host process below the wire, nothing
-// to mint its token, or a repository whose name now names another fails the golden.
+// A TOKEN MINTED FOR ANOTHER REPOSITORY THAN THE GOLDEN'S IS NEVER CARRIED: the golden fails,
+// and the token is revoked; and what a refused mint carried, GitHub not confirming it revoked,
+// is revoked too.
+func TestATokenOfAnotherRepositoryIsNeverCarried(t *testing.T) {
+	t.Parallel()
+
+	moved := newAppBuild(t, nodeapi.Version)
+	moved.access.repoID = 9999
+	g, _ := moved.request(t)
+
+	_ = moved.pass(t)
+	moved.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
+	_ = moved.pass(t)
+	_ = moved.pass(t)
+
+	got := moved.golden(t, g.ID)
+	if got.State != workspace.GoldenFailed || !strings.Contains(got.Detail, "not the one its name names now") {
+		t.Errorf("a repository that moved: the golden is %s (%q)", got.State, got.Detail)
+	}
+
+	if poll := moved.lastAsked(nodeapi.CommandGoldenHeld); poll != nil {
+		t.Errorf("a token for another repository was carried: %+v", poll.Deliveries.Kinds())
+	}
+
+	if log := moved.access.log(); indexOf(log, "revoke ghs_build-1") < 0 {
+		t.Errorf("the token minted for another repository was never revoked: %v", log)
+	}
+
+	refused := newAppBuild(t, nodeapi.Version)
+	refused.request(t)
+	refused.access.mintErr = &github.UnrevokedTokens{Tokens: []github.RepositoryToken{
+		github.NewRepositoryToken("ghs_overscoped", time.Now().Add(time.Hour), 7777, "acme/web")}}
+
+	_ = refused.pass(t)
+	refused.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
+	_ = refused.pass(t)
+
+	if log := refused.access.log(); indexOf(log, "revoke ghs_overscoped") < 0 {
+		t.Errorf("what a refused mint carried was never revoked: %v", log)
+	}
+}
+
+// A STOPPING CONTROLLER REVOKES EVERY BUILD TOKEN IT MINTED: its successor waits out what its
+// node recorded anyway, and a build's guest never needs one once it has cloned.
+func TestAStoppingControllerRevokesItsBuildsTokens(t *testing.T) {
+	t.Parallel()
+
+	h := newAppBuild(t, nodeapi.Version)
+	h.request(t)
+	h.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
+
+	// THE FIRST TWO PASSES launch the build and then poll it with its token, before the loop
+	// runs, so no two passes overlap.
+	_ = h.pass(t)
+	_ = h.pass(t)
+
+	if log := h.access.log(); indexOf(log, "mint ghs_build-1") < 0 || countPrefix(log, "revoke ") != 0 {
+		t.Fatalf("before the controller ran: %v", log)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		h.ctl.Run(ctx)
+	}()
+
+	// ITS LOOP'S FIRST PASS polls once more, and then it is stopped.
+	for h.wire.count(nodeapi.CommandGoldenHeld) < 2 {
+		select {
+		case <-time.After(10 * time.Millisecond):
+		case <-done:
+			t.Fatal("the controller stopped before its loop polled the build")
+		}
+	}
+
+	cancel()
+	<-done
+
+	if log := h.access.log(); indexOf(log, "revoke ghs_build-1") < 0 {
+		t.Errorf("a stopped controller left its build's token live: %v", log)
+	}
+}
+
+// A BUILD IS NEVER LAUNCHED WHERE IT CANNOT BE BUILT: a host process below the wire, or nothing
+// to mint its token, fails the golden.
 func TestAnApplicationsBuildIsRefusedWhereItCannotBeBuilt(t *testing.T) {
 	t.Parallel()
 
 	below := newAppBuild(t, nodeapi.VersionApplicationGolden-1)
 	g, _ := below.request(t)
 
-	below.pass(t)
+	_ = below.pass(t)
 
 	if got := below.golden(t, g.ID); got.State != workspace.GoldenFailed || !strings.Contains(got.Detail, "speaks wire") ||
 		below.wire.count(nodeapi.CommandGoldenBuild) != 0 {
@@ -547,53 +694,11 @@ func TestAnApplicationsBuildIsRefusedWhereItCannotBeBuilt(t *testing.T) {
 	unminted := newAppBuildWith(t, nodeapi.Version, workspacectl.WithWriteAccess(nil))
 	g, _ = unminted.request(t)
 
-	unminted.pass(t)
+	_ = unminted.pass(t)
 
 	if got := unminted.golden(t, g.ID); got.State != workspace.GoldenFailed ||
 		!strings.Contains(got.Detail, "nothing here mints") || unminted.wire.count(nodeapi.CommandGoldenBuild) != 0 {
 		t.Errorf("nothing to mint its token: the golden is %s (%q), %d launches", got.State, got.Detail,
 			unminted.wire.count(nodeapi.CommandGoldenBuild))
 	}
-
-	moved := newAppBuild(t, nodeapi.Version)
-	moved.access.repoID = 9999
-	mg, _ := moved.request(t)
-
-	moved.pass(t)
-	moved.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
-	moved.pass(t)
-	moved.pass(t)
-
-	got := moved.golden(t, mg.ID)
-	if got.State != workspace.GoldenFailed || !strings.Contains(got.Detail, "not the one its name names now") {
-		t.Errorf("a repository that moved: the golden is %s (%q)", got.State, got.Detail)
-	}
-
-	if poll := moved.lastAsked(nodeapi.CommandGoldenHeld); poll != nil {
-		t.Errorf("a token for another repository was carried: %+v", poll.Deliveries.Kinds())
-	}
-
-	if log := moved.access.log(); !contains(log, "revoke ghs_build-1") {
-		t.Errorf("the token minted for another repository was never revoked: %v", log)
-	}
-}
-
-func contains(log []string, e string) bool {
-	for _, l := range log {
-		if l == e {
-			return true
-		}
-	}
-
-	return false
-}
-
-func slicesHasPrefix(log []string, prefix string) bool {
-	for _, l := range log {
-		if strings.HasPrefix(l, prefix) {
-			return true
-		}
-	}
-
-	return false
 }

@@ -4,7 +4,13 @@
     "reason": "WorkspaceResult.hold.reason",
     "commit": "WorkspaceResult.hold.commit",
     "digest": "WorkspaceResult.hold.digest",
-    "token_held": true
+    "token_held": true,
+    "tokens": [
+      {
+        "fingerprint": "WorkspaceResult.hold.tokens[0].fingerprint",
+        "expires_at": "2042-07-14T02:38:58Z"
+      }
+    ]
   },
   "stopped": true,
   "nothing_started": true,

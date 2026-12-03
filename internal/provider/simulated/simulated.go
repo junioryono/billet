@@ -121,6 +121,9 @@ type Host struct {
 	// ownerIDs is the owner's GitHub id each workspace's last VMM was started with, by the
 	// workspace's id (OwnerIDOf).
 	ownerIDs map[string]int64
+	// olderBuildGuest makes every application build's guest one whose image predates the
+	// claim (ScriptOlderBuildGuest): it holds, and claims nothing it built (#518).
+	olderBuildGuest bool
 	// homeUnsettled and agentNotRestarted are what its guests answer a settle, a sync and a
 	// start of their agent again (ScriptHomeUnsettled, ScriptAgentNotRestarted), and
 	// homeActs every one asked (#1316).
@@ -165,6 +168,13 @@ type record struct {
 	// and previewURLs what its guest was told each one's URL is.
 	previews    []uint16
 	previewURLs []provider.PreviewURL
+	// application is the application a golden build brings up (#518), nil for a build of its
+	// image alone; buildTokens every token recorded before it was pushed to its guest,
+	// buildTokenHeld whether its guest holds one, and captured whether a capture was taken.
+	application    *provider.GoldenApplication
+	buildTokens    []provider.PushedToken
+	buildTokenHeld bool
+	captured       bool
 	// token is the repository token its guest was last handed (#1001), nil for none,
 	// tokenVia how it was handed (tokenByStart or tokenByRenewal), and repository the
 	// workspace's, which a token must be for.
@@ -280,7 +290,12 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 	}
 
 	if spec.Workload == provider.WorkloadGoldenBuild {
-		return p.launchUntilStopped(ctx, spec, "", "")
+		inst, err := p.launchUntilStopped(ctx, spec, "", "")
+		if err == nil && spec.Application != nil {
+			p.recordApplication(spec.Name, *spec.Application)
+		}
+
+		return inst, err
 	}
 
 	if spec.Workload != provider.WorkloadJob || spec.Workspace != nil {

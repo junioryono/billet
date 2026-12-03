@@ -458,13 +458,19 @@ func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 
 	answer := nodeapi.GoldenHold{State: hold.State, TokenHeld: hold.TokenHeld}
 
+	// EVERY TOKEN ITS JAIL RECORDED PUSHED, which a capture of the build must clear.
+	for _, t := range hold.Tokens {
+		answer.Tokens = append(answer.Tokens, nodeapi.PushedToken{Fingerprint: t.Fingerprint, ExpiresAt: t.ExpiresAt})
+	}
+
 	switch hold.State {
 	case provider.HoldHeld:
 		answer.Commit, answer.Digest = hold.Commit, hold.Digest
 
 		// A HELD APPLICATION CLAIMS THE ONE THE COMMAND NAMES, or none was built.
 		if app != nil && (hold.Commit != app.Commit || hold.Digest != app.Digest) {
-			answer = nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitClaim, TokenHeld: hold.TokenHeld}
+			answer = nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitClaim, TokenHeld: hold.TokenHeld,
+				Tokens: answer.Tokens}
 		}
 	case provider.HoldUnfit:
 		answer.Reason = holdReasons[hold.Reason]
@@ -480,6 +486,28 @@ func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 	out.Hold = &answer
 
 	return nil
+}
+
+// captureApplication captures an application's build, its application and the tokens its
+// capture clears checked before its backend is asked.
+func (r *Runner) captureApplication(ctx context.Context, name string, cmd nodeapi.WorkspaceCommand) (
+	provider.SnapshotEvidence, error,
+) {
+	holder, err := capability[provider.GoldenBuildHolder](r.provider, "capture an application's golden build")
+	if err != nil {
+		return provider.SnapshotEvidence{}, err
+	}
+
+	app, err := applicationOf(*cmd.Application)
+	if err != nil {
+		return provider.SnapshotEvidence{}, err
+	}
+
+	if err := nodeapi.CheckCleared(cmd.ClearedTokens); err != nil {
+		return provider.SnapshotEvidence{}, err
+	}
+
+	return holder.CaptureApplication(ctx, name, cmd.Snapshot, cmd.Scope, app, cmd.ClearedTokens)
 }
 
 // buildTokenOf is the build's token a golden_held carries, refused unless it is one token,
@@ -528,7 +556,20 @@ func (r *Runner) goldenCapture(ctx context.Context, cmd nodeapi.WorkspaceCommand
 		return err
 	}
 
-	ev, err := capturer.Capture(ctx, name, cmd.Snapshot, cmd.Scope)
+	var ev provider.SnapshotEvidence
+
+	// AN APPLICATION'S BUILD BY ITS BACKEND'S OWN CAPTURE OF ONE (#518), which holds the
+	// application and the tokens cleared to what the build's jail recorded; a build of its
+	// image alone clears none.
+	switch {
+	case cmd.Application != nil:
+		ev, err = r.captureApplication(ctx, name, cmd)
+	case len(cmd.ClearedTokens) > 0:
+		return errors.New("a capture clears tokens and names no application, and only an application's build " +
+			"is pushed any")
+	default:
+		ev, err = capturer.Capture(ctx, name, cmd.Snapshot, cmd.Scope)
+	}
 
 	// PUBLISHED AND NOT YET DURABLE IS STILL PUBLISHED: a restore can already find
 	// it, so its evidence travels with the error and the plane records it.

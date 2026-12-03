@@ -26,7 +26,13 @@
       "reason": "CommandResult.workspace.hold.reason",
       "commit": "CommandResult.workspace.hold.commit",
       "digest": "CommandResult.workspace.hold.digest",
-      "token_held": true
+      "token_held": true,
+      "tokens": [
+        {
+          "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
+          "expires_at": "2059-07-17T20:08:05Z"
+        }
+      ]
     },
     "stopped": true,
     "nothing_started": true,

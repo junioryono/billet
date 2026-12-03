@@ -2,15 +2,17 @@ package firecracker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/guesthold"
+	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -20,74 +22,144 @@ const (
 	buildTokenVal = "ghs_BUILD-TOKEN-DO-NOT-LEAK"
 )
 
-// anApplicationBuild is a golden build that brings an application up in its guest.
+var buildTokenExpiry = time.Date(2026, 12, 3, 18, 0, 0, 0, time.UTC)
+
+// anApplicationBuild is a golden build that brings an application up in its guest. Its
+// declaration carries a marker no metadata key or value could hold by chance.
 func anApplicationBuild() provider.Spec {
 	spec := aGoldenBuild()
-	spec.Application = &provider.GoldenApplication{Declaration: `{"version":1}`, Commit: appCommit, Digest: appDigest,
-		Repository: "acme/widgets", RepositoryID: 7777}
+	spec.Application = &provider.GoldenApplication{Declaration: `{"version":1,"marker":"DECLARATION-MARKER"}`,
+		Commit: appCommit, Digest: appDigest, Repository: "acme/widgets", RepositoryID: 7777}
 
 	return spec
 }
 
+func theApplication() provider.GoldenApplication { return *anApplicationBuild().Application }
+
 func aBuildToken(repository string) agentauth.RepositoryToken {
 	return agentauth.RepositoryToken{Repository: repository, Token: agentauth.Secret(buildTokenVal),
-		Expiration: time.Now().Add(time.Hour).Truncate(time.Second)}
+		Expiration: buildTokenExpiry}
 }
 
-// AN APPLICATION'S BUILD IS RECORDED BEFORE ITS GUEST STARTS, AND ITS GUEST IS TOLD WHAT NAMES
-// IT AND NOTHING IT HOLDS (#518): the repository, the commit and the digest, never the
-// declaration (which the guest reads from the commit it clones) and never a token.
-func TestAnApplicationsBuildIsToldWhatNamesIt(t *testing.T) {
-	t.Parallel()
-
-	h := newHarness(t)
-	_, vmm := h.launchSpec(t, anApplicationBuild())
+// buildRecord reads what the build's jail records, failing the test on a read error.
+func buildRecord(t *testing.T, h *harness) resources {
+	t.Helper()
 
 	res, err := resourcesOf(h.p.jailFor(theInstance))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if res.Application == nil || res.Application.Repository != "acme/widgets" || res.Application.Commit != appCommit ||
-		res.Application.Digest != appDigest || res.Application.RepositoryID != 7777 {
-		t.Errorf("the build's jail records %+v", res.Application)
+	return res
+}
+
+// AN APPLICATION'S BUILD IS RECORDED BEFORE ITS GUEST STARTS, AND ITS GUEST IS TOLD WHAT NAMES
+// IT AND NOTHING IT HOLDS (#518): its metadata is exactly the hold's keys and the repository,
+// the commit and the digest, never the declaration (which the guest reads from the commit it
+// clones) and never a token.
+func TestAnApplicationsBuildIsToldWhatNamesIt(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	var (
+		vmm      *fakeVMM
+		atJailer *applicationRecord
+	)
+
+	h.mu.Lock()
+	h.onJailer = func(id string) {
+		// WHAT THE JAIL RECORDS AS THE JAILER STARTS THE VMM, before any guest runs.
+		if res, err := resourcesOf(h.p.jailFor(theInstance)); err == nil {
+			atJailer = res.Application
+		}
+
+		vmm = h.serveVMM(t, id)
+	}
+	h.mu.Unlock()
+
+	if _, err := h.p.Launch(t.Context(), anApplicationBuild()); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+
+	want := applicationRecord{Repository: "acme/widgets", RepositoryID: 7777, Commit: appCommit, Digest: appDigest}
+	if atJailer == nil || *atJailer != want {
+		t.Errorf("the build's jail recorded %+v as its VMM was started, want %+v", atJailer, want)
 	}
 
 	vmm.mu.Lock()
 	defer vmm.mu.Unlock()
 
-	found := false
+	var named []map[string]any
 
 	for _, p := range vmm.puts {
-		if p.path != "/mmds" {
-			continue
-		}
-
-		raw, err := json.Marshal(p.body)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if strings.Contains(string(raw), `"golden-commit":"`+appCommit+`"`) &&
-			strings.Contains(string(raw), `"golden-digest":"`+appDigest+`"`) &&
-			strings.Contains(string(raw), `"golden-repository":"acme/widgets"`) &&
-			strings.Contains(string(raw), `"golden-application":"1"`) {
-			found = true
-		}
-
-		if strings.Contains(string(raw), `"version"`) || strings.Contains(string(raw), buildTokenVal) ||
-			namesKey(p.body, "repository-token") {
-			t.Errorf("the build's metadata carries its declaration or a token: %s", raw)
+		if p.path == "/mmds" {
+			named = append(named, billetMetadata(t, p.body))
 		}
 	}
 
-	if !found {
-		t.Error("the build's metadata does not name its application")
+	wantKeys := map[string]any{"contract": GuestContract, "runner-name": anApplicationBuild().Name,
+		"hold-for-capture": "1", "golden-application": "1", "golden-repository": "acme/widgets",
+		"golden-commit": appCommit, "golden-digest": appDigest}
+
+	if len(named) != 1 || !maps.Equal(named[0], wantKeys) {
+		t.Errorf("the build's metadata is %v, want exactly %v", named, wantKeys)
 	}
 }
 
-// A BUILD'S TOKEN REACHES ONLY A JAIL RECORDED AS THAT REPOSITORY'S APPLICATION BUILD, through
-// its receiver, once; a receiver not yet listening is asked again, and nothing quotes it.
+// A BUILD'S TOKEN IS RECORDED, BY FINGERPRINT AND EXPIRY, BEFORE A BYTE OF IT REACHES ITS
+// GUEST (#518), and stays recorded whatever the guest answers: a receiver that refuses it
+// leaves it recorded and not held, and the next push dials again without recording it twice.
+func TestABuildsTokenIsRecordedBeforeItReachesItsGuest(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launchSpec(t, anApplicationBuild())
+
+	receiver := &fakeReceiver{}
+	h.p.secretsDialer = receiver.dial
+
+	want := pushedToken{Fingerprint: agentauth.TokenFingerprint(buildTokenVal), ExpiresAt: buildTokenExpiry}
+
+	var atPush []pushedToken
+
+	receiver.answerTokens(func(doc []byte) guestsecrets.TokenAnswer {
+		res, err := resourcesOf(h.p.jailFor(theInstance))
+		if err == nil {
+			atPush = slices.Clone(res.BuildTokens)
+		}
+
+		return refuseTokens(doc)
+	})
+
+	err := h.p.PushBuildToken(t.Context(), theInstance, aBuildToken("acme/widgets"))
+	if err == nil || strings.Contains(err.Error(), buildTokenVal) {
+		t.Fatalf("a token the receiver refused: %v, want an error quoting nothing", err)
+	}
+
+	if !slices.Equal(atPush, []pushedToken{want}) {
+		t.Errorf("as the receiver was handed the token the jail recorded %v, want %v", atPush, []pushedToken{want})
+	}
+
+	if res := buildRecord(t, h); res.BuildTokenHeld || !slices.Equal(res.BuildTokens, []pushedToken{want}) {
+		t.Errorf("a refused token is recorded held %t, tokens %v", res.BuildTokenHeld, res.BuildTokens)
+	}
+
+	receiver.answerTokens(nil)
+
+	if err := h.p.PushBuildToken(t.Context(), theInstance, aBuildToken("acme/widgets")); err != nil ||
+		receiver.dialled() != 2 {
+		t.Fatalf("pushed again: %v, the receiver dialled %d times, want twice", err, receiver.dialled())
+	}
+
+	if res := buildRecord(t, h); !res.BuildTokenHeld || !slices.Equal(res.BuildTokens, []pushedToken{want}) {
+		t.Errorf("the token held is recorded held %t, tokens %v, want it once", res.BuildTokenHeld, res.BuildTokens)
+	}
+}
+
+// A BUILD'S TOKEN REACHES ONLY A JAIL RECORDED AS THAT REPOSITORY'S APPLICATION BUILD, not yet
+// captured and with room in its record, through its receiver, once; a receiver not yet
+// listening is asked again and records nothing; and nothing quotes it.
 func TestABuildsTokenReachesOnlyItsOwnBuild(t *testing.T) {
 	t.Parallel()
 
@@ -102,14 +174,13 @@ func TestABuildsTokenReachesOnlyItsOwnBuild(t *testing.T) {
 	plain.p.secretsDialer = plainReceiver.dial
 
 	for name, c := range map[string]struct {
-		h   *harness
-		r   *fakeReceiver
-		tok agentauth.RepositoryToken
+		h *harness
+		r *fakeReceiver
 	}{
-		"a job's guest":               {job, jobReceiver, aBuildToken("acme/widgets")},
-		"a golden of its image alone": {plain, plainReceiver, aBuildToken("acme/widgets")},
+		"a job's guest":               {job, jobReceiver},
+		"a golden of its image alone": {plain, plainReceiver},
 	} {
-		err := c.h.p.PushBuildToken(t.Context(), theInstance, c.tok)
+		err := c.h.p.PushBuildToken(t.Context(), theInstance, aBuildToken("acme/widgets"))
 		if err == nil || !strings.Contains(err.Error(), "not recorded as an application's golden build") ||
 			strings.Contains(err.Error(), buildTokenVal) || c.r.dialled() != 0 {
 			t.Errorf("%s: PushBuildToken = %v, its receiver dialled %d times", name, err, c.r.dialled())
@@ -127,14 +198,44 @@ func TestABuildsTokenReachesOnlyItsOwnBuild(t *testing.T) {
 		t.Errorf("another repository's token: %v, its receiver dialled %d times", err, receiver.dialled())
 	}
 
-	// A RECEIVER NOT YET LISTENING is asked again, and holds nothing meanwhile.
+	// A RECEIVER NOT YET LISTENING is asked again, and records nothing meanwhile.
 	h.p.secretsDialer = func(context.Context, string) (io.ReadWriteCloser, error) {
 		return nil, provider.ErrNoGuestListener
 	}
 
 	if err := h.p.PushBuildToken(t.Context(), theInstance, aBuildToken("acme/widgets")); !errors.Is(err,
-		provider.ErrBuildTokenNotYet) {
-		t.Errorf("a receiver not yet listening: %v, want ErrBuildTokenNotYet", err)
+		provider.ErrBuildTokenNotYet) || len(buildRecord(t, h).BuildTokens) != 0 {
+		t.Errorf("a receiver not yet listening: %v, recorded %v; want ErrBuildTokenNotYet and nothing recorded", err,
+			buildRecord(t, h).BuildTokens)
+	}
+
+	// A RECORD WITH NO ROOM, or a capture begun, is given no token at all.
+	for name, set := range map[string]func(*resources){
+		"a record of every token a build is pushed": func(res *resources) {
+			for i := range provider.MaxBuildTokens {
+				res.BuildTokens = append(res.BuildTokens, pushedToken{Fingerprint: agentauth.TokenFingerprint(
+					strings.Repeat("x", i+1)), ExpiresAt: buildTokenExpiry})
+			}
+		},
+		"a capture begun": func(res *resources) { res.Captures = []string{"g20261203090000"} },
+	} {
+		full := newHarness(t)
+		full.launchSpec(t, anApplicationBuild())
+
+		r := &fakeReceiver{}
+		full.p.secretsDialer = r.dial
+
+		res := buildRecord(t, full)
+		set(&res)
+
+		if err := full.p.writeResources(full.p.jailFor(theInstance), res); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := full.p.PushBuildToken(t.Context(), theInstance, aBuildToken("acme/widgets")); err == nil ||
+			r.dialled() != 0 {
+			t.Errorf("%s: PushBuildToken = %v, its receiver dialled %d times", name, err, r.dialled())
+		}
 	}
 
 	h.p.secretsDialer = receiver.dial
@@ -143,17 +244,8 @@ func TestABuildsTokenReachesOnlyItsOwnBuild(t *testing.T) {
 		t.Fatalf("PushBuildToken: %v", err)
 	}
 
-	receiver.mu.Lock()
-	tokens := receiver.tokens
-	receiver.mu.Unlock()
-
-	if len(tokens) != 1 || heldToken(t, tokens[0]).Token.Reveal() != buildTokenVal {
+	if tokens := receiver.heldTokens(); len(tokens) != 1 || heldToken(t, tokens[0]).Token.Reveal() != buildTokenVal {
 		t.Fatalf("the receiver was handed %d tokens", len(tokens))
-	}
-
-	res, err := resourcesOf(h.p.jailFor(theInstance))
-	if err != nil || !res.BuildTokenHeld {
-		t.Errorf("a token held is not recorded so: %+v, %v", res, err)
 	}
 
 	// HELD ONCE: a poll asked again pushes none twice.
@@ -163,11 +255,42 @@ func TestABuildsTokenReachesOnlyItsOwnBuild(t *testing.T) {
 	}
 }
 
+// A WORKSPACE'S TOKEN AND SECRETS NEVER REACH A BUILD'S GUEST: its jail is no workspace's, so
+// neither is pushed.
+func TestAWorkspacesDeliveriesNeverReachABuild(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launchSpec(t, anApplicationBuild())
+
+	receiver := &fakeReceiver{}
+	h.p.secretsDialer = receiver.dial
+
+	if err := h.p.UpdateRepositoryToken(t.Context(), theInstance, "ws-1", aBuildToken("acme/widgets")); err == nil ||
+		!strings.Contains(err.Error(), "not a workspace's microVM") {
+		t.Errorf("a workspace's token to a build: %v", err)
+	}
+
+	if _, err := h.p.DeliverWorkspaceSecrets(t.Context(), theInstance, "ws-1", guestsecrets.Set{}); err == nil {
+		t.Error("a workspace's secrets were delivered to a build")
+	}
+
+	if receiver.dialled() != 0 {
+		t.Errorf("the build's receiver was dialled %d times", receiver.dialled())
+	}
+}
+
 // A BUILD'S HOLD IS ASKED ONCE AND ANSWERED AS ITS GUEST SAYS (#518): not yet listening, held
-// claiming what it built, held claiming none (a guest older than the claim), or unfit for its
-// reason; and whether its token is held, as the jail records it.
+// claiming what it built, held claiming none (a guest older than the claim), unfit for its
+// reason, or an answer that is none, could-not-tell; and whether its token is held, and every
+// token recorded, as the jail records them.
 func TestABuildsHoldIsAnsweredAsItsGuestSays(t *testing.T) {
 	t.Parallel()
+
+	same := func(a, b provider.GoldenHold) bool {
+		return a.State == b.State && a.Reason == b.Reason && a.Commit == b.Commit && a.Digest == b.Digest &&
+			a.TokenHeld == b.TokenHeld && slices.Equal(a.Tokens, b.Tokens)
+	}
 
 	for name, c := range map[string]struct {
 		set  func(*fakeHold)
@@ -177,20 +300,31 @@ func TestABuildsHoldIsAnsweredAsItsGuestSays(t *testing.T) {
 		"held, claiming what it built": {func(f *fakeHold) { f.claim = appCommit + " " + appDigest },
 			provider.GoldenHold{State: provider.HoldHeld, Commit: appCommit, Digest: appDigest}},
 		"held, claiming none": {func(*fakeHold) {}, provider.GoldenHold{State: provider.HoldHeld}},
-		"unfit for its build": {func(f *fakeHold) { f.unfit = guesthold.RefusedBuild }, provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedBuild}},
-		"unfit for its token": {func(f *fakeHold) { f.unfit = guesthold.RefusedToken }, provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedToken}},
+		"unfit for its build": {func(f *fakeHold) { f.unfit = guesthold.RefusedBuild },
+			provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedBuild}},
+		"unfit for its token": {func(f *fakeHold) { f.unfit = guesthold.RefusedToken },
+			provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedToken}},
 	} {
 		h := newHarness(t)
 		h.launchSpec(t, anApplicationBuild())
 		c.set(h.hold)
 
 		got, err := h.p.GoldenHold(t.Context(), theInstance)
-		if err != nil || got != c.want {
+		if err != nil || !same(got, c.want) {
 			t.Errorf("%s: GoldenHold = %+v, %v, want %+v", name, got, err, c.want)
 		}
 	}
 
-	// THE TOKEN HELD, as the jail records it.
+	// A CLAIM THAT IS NONE is could-not-tell, never a place.
+	garbled := newHarness(t)
+	garbled.launchSpec(t, anApplicationBuild())
+	garbled.hold.claim = "main " + appDigest
+
+	if got, err := garbled.p.GoldenHold(t.Context(), theInstance); err == nil {
+		t.Errorf("a claim that is none answered %+v", got)
+	}
+
+	// THE TOKEN HELD, AND RECORDED, as the jail records them.
 	h := newHarness(t)
 	h.launchSpec(t, anApplicationBuild())
 	h.hold.claim = appCommit + " " + appDigest
@@ -200,7 +334,98 @@ func TestABuildsHoldIsAnsweredAsItsGuestSays(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got, err := h.p.GoldenHold(t.Context(), theInstance); err != nil || !got.TokenHeld {
+	want := []provider.PushedToken{{Fingerprint: agentauth.TokenFingerprint(buildTokenVal), ExpiresAt: buildTokenExpiry}}
+
+	if got, err := h.p.GoldenHold(t.Context(), theInstance); err != nil || !got.TokenHeld ||
+		!slices.Equal(got.Tokens, want) {
 		t.Errorf("GoldenHold after the token was held = %+v, %v", got, err)
 	}
+}
+
+// AN APPLICATION'S BUILD IS CAPTURED ONLY BY A CAPTURE NAMING ITS APPLICATION AND CLEARING
+// EVERY TOKEN ITS JAIL RECORDS (#518): the plain capture an older control plane asks is
+// refused, and so is one naming another application or leaving a token uncleared, each before
+// the guest is paused; once captured, no token is pushed to it. A build of its image alone is
+// never captured as an application's.
+func TestAnApplicationsBuildIsCapturedOnlyClearingItsTokens(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	_, vmm := h.launchSpec(t, anApplicationBuild())
+	h.hold.claim = appCommit + " " + appDigest
+	h.p.secretsDialer = (&fakeReceiver{}).dial
+
+	if err := h.p.PushBuildToken(t.Context(), theInstance, aBuildToken("acme/widgets")); err != nil {
+		t.Fatal(err)
+	}
+
+	fingerprint := agentauth.TokenFingerprint(buildTokenVal)
+	another := theApplication()
+	another.Commit = strings.Repeat("f", 40)
+
+	for name, capture := range map[string]func() error{
+		"the plain capture": func() error {
+			_, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
+
+			return err
+		},
+		"another application": func() error {
+			_, err := h.p.CaptureApplication(t.Context(), theInstance, "gold-1", theScope, another,
+				[]string{fingerprint})
+
+			return err
+		},
+		"a token left uncleared": func() error {
+			_, err := h.p.CaptureApplication(t.Context(), theInstance, "gold-1", theScope, theApplication(),
+				[]string{agentauth.TokenFingerprint("ghs_another")})
+
+			return err
+		},
+	} {
+		if err := capture(); err == nil {
+			t.Errorf("%s captured the build", name)
+		}
+
+		if paused(vmm) {
+			t.Fatalf("%s paused the guest", name)
+		}
+	}
+
+	if _, err := h.p.CaptureApplication(t.Context(), theInstance, "gold-1", theScope, theApplication(),
+		[]string{fingerprint}); err != nil {
+		t.Fatalf("a capture clearing every token: %v", err)
+	}
+
+	// THE GUARD ABOVE SEES A PAUSE: the capture that was taken paused its guest.
+	if !paused(vmm) {
+		t.Fatal("the capture taken never paused its guest, so no refusal above could have been seen pausing one")
+	}
+
+	if err := h.p.PushBuildToken(t.Context(), theInstance, agentauth.RepositoryToken{Repository: "acme/widgets",
+		Token: agentauth.Secret("ghs_after"), Expiration: buildTokenExpiry}); err == nil ||
+		!strings.Contains(err.Error(), "being captured") {
+		t.Errorf("a token pushed after the capture: %v", err)
+	}
+
+	plain := newHarness(t)
+	plain.launchGolden(t)
+
+	if _, err := plain.p.CaptureApplication(t.Context(), theInstance, "gold-1", theScope, theApplication(),
+		nil); err == nil || !strings.Contains(err.Error(), "not launched as an application's build") {
+		t.Errorf("a build of its image alone captured as an application's: %v", err)
+	}
+}
+
+// paused says whether the VMM was ever asked to pause its guest.
+func paused(v *fakeVMM) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	for _, p := range v.puts {
+		if p.path == "/vm" && p.body["state"] == "Paused" {
+			return true
+		}
+	}
+
+	return false
 }

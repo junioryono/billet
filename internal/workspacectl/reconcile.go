@@ -51,7 +51,7 @@ func (c *Controller) goldens(ctx context.Context) error {
 	}
 
 	// A BUILD THAT ENDED, failed or captured, has its tokens revoked and is forgotten.
-	c.settleBuildTokens(ctx, building)
+	c.settleBuildTokens(building)
 
 	return errors.Join(errs...)
 }
@@ -103,18 +103,23 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 			"the node process that started its builder was replaced before it was captured")
 	}
 
+	capture := nodeapi.WorkspaceCommand{Compute: b.ID, Provider: b.Provider, Snapshot: g.Snapshot, Scope: g.Scope}
+	dispatch := nodeplane.WorkspaceDispatch{Incarnation: b.HolderIncarnation, Provider: b.Provider}
+
 	// AN APPLICATION'S BUILD IS CAPTURED ONLY AT ITS HOLD, claiming the application it was
-	// admitted for, and only once no token it may hold is live (#518).
+	// admitted for, and only clearing every token its node recorded pushed to the guest, each
+	// proved revoked or past its expiry (#518); its node takes no capture that does not.
 	if g.Application != "" {
-		ready, err := c.heldAndRevoked(ctx, g, b)
+		ready, cleared, err := c.heldAndCleared(ctx, g, b)
 		if err != nil || !ready {
 			return err
 		}
+
+		capture.Application, capture.ClearedTokens = applicationOf(g), cleared
+		dispatch.MinWire = nodeapi.VersionApplicationGolden
 	}
 
-	res, incarnation, err := c.Ask(ctx, b.Node, nodeapi.CommandGoldenCapture, nodeapi.WorkspaceCommand{
-		Compute: b.ID, Provider: b.Provider, Snapshot: g.Snapshot, Scope: g.Scope,
-	}, nodeplane.WorkspaceDispatch{Incarnation: b.HolderIncarnation, Provider: b.Provider})
+	res, incarnation, err := c.Ask(ctx, b.Node, nodeapi.CommandGoldenCapture, capture, dispatch)
 	if err != nil {
 		return err
 	}

@@ -166,6 +166,9 @@ WorkspaceCommand.application.commit string
 WorkspaceCommand.application.digest string
 WorkspaceCommand.application.repository string
 WorkspaceCommand.application.repository_id int64
+WorkspaceCommand.cleared_tokens tag omitempty
+WorkspaceCommand.cleared_tokens slice
+WorkspaceCommand.cleared_tokens[] string
 WorkspaceCommand.clone tag omitempty
 WorkspaceCommand.clone pointer
 WorkspaceCommand.clone.ref string
