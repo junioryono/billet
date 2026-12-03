@@ -161,7 +161,7 @@ const (
 
 // gitBlob is git's name for a blob of data.
 func gitBlob(data string) string {
-	h := sha1.New() //nolint:gosec // git's object name, as GitHub answers it
+	h := sha1.New()
 	fmt.Fprintf(h, "blob %d\x00%s", len(data), data)
 
 	return hex.EncodeToString(h.Sum(nil))
@@ -200,7 +200,7 @@ func githubForWorkspaces(t *testing.T, permission string) *githubWorkspaces {
 		}
 
 		// A GOLDEN'S BUILD TOKEN: its contents, read, and nothing else.
-		if perms, _ := asked["permissions"].(map[string]any); len(perms) == 1 && perms["contents"] == "read" {
+		if perms, ok := asked["permissions"].(map[string]any); ok && len(perms) == 1 && perms["contents"] == "read" {
 			g.buildMints.Add(1)
 			answer(w, http.StatusCreated, map[string]any{"token": "ghs_build", "expires_at": expires,
 				"permissions":          map[string]any{"contents": "read", "metadata": "read"},
