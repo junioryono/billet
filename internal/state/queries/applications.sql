@@ -11,7 +11,7 @@ VALUES (@application_id, @name, @owner_id, @owner_login, @owner_type, @max_conte
 -- name: ReadApplication :one
 -- One application by its id, standing or removed.
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
-       max_sessions_per_minute, created_at, created_by, removed_at, removed_by
+       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins
   FROM applications
  WHERE application_id = @application_id;
 
@@ -19,7 +19,7 @@ SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, ma
 -- The standing application a name names: at most one, which the partial unique
 -- index holds.
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
-       max_sessions_per_minute, created_at, created_by, removed_at, removed_by
+       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins
   FROM applications
  WHERE name = @name AND removed_at = '';
 
@@ -30,7 +30,7 @@ SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, ma
 -- it stands (0) or was removed (1), when it was made and its id. A first page
 -- passes a standing of -1, before every row.
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
-       max_sessions_per_minute, created_at, created_by, removed_at, removed_by
+       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins
   FROM applications
  WHERE CASE WHEN removed_at = '' THEN 0 ELSE 1 END > CAST(@after_standing AS BIGINT)
     OR (CASE WHEN removed_at = '' THEN 0 ELSE 1 END = CAST(@after_standing AS BIGINT)
@@ -46,6 +46,22 @@ UPDATE applications
        max_concurrent_sessions = CAST(@max_concurrent_sessions AS BIGINT),
        max_sessions_per_minute = CAST(@max_sessions_per_minute AS BIGINT)
  WHERE application_id = @application_id AND removed_at = '';
+
+-- name: SetApplicationEmbedOrigins :execrows
+-- Sets a standing application's embed origins (#1026), space-separated and sorted; a
+-- removed one keeps what it had, and frames nothing.
+UPDATE applications
+   SET embed_origins = CAST(@embed_origins AS TEXT)
+ WHERE application_id = @application_id AND removed_at = '';
+
+-- name: ReadBrowserSessionEmbedOrigins :many
+-- The embed origins of the standing application a browser session is of, which the
+-- session's viewer page names as its frame-ancestors: no row for a session that does not
+-- exist or whose application was removed.
+SELECT a.embed_origins
+  FROM browser_sessions s
+  JOIN applications a ON a.application_id = s.application_id
+ WHERE s.id = @session_id AND a.removed_at = '';
 
 -- name: RemoveApplication :execrows
 -- Ends an application, once: an application already removed keeps its first end.
@@ -172,6 +188,23 @@ DELETE FROM application_keys
 -- One thing done to an application, in the transaction that did it.
 INSERT INTO application_events (id, at, kind, application_id, key_id, actor, detail)
 VALUES (@id, @at, @kind, @application_id, @key_id, @actor, @detail);
+
+-- name: ApplicationKeyEventsSince :many
+-- When each of one application's events of one kind that a key of its own did after
+-- since and no later than until happened, newest first, bounded: a rate's window, read
+-- in the transaction that would add to it. An operator's events name no key and are not
+-- among them, and an event stamped after until (a clock since stepped back) counts
+-- nothing. The window is the index's range (application_id, at), so a write reads the
+-- minute's events and never the application's history.
+SELECT at
+  FROM application_events
+ WHERE application_id = @application_id
+   AND kind = @kind
+   AND key_id <> ''
+   AND at > CAST(@since AS TEXT)
+   AND at <= CAST(@until AS TEXT)
+ ORDER BY at DESC
+ LIMIT CAST(@max_rows AS BIGINT);
 
 -- name: ListApplicationEvents :many
 -- What was done to one application, newest first, bounded.

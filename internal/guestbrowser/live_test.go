@@ -582,7 +582,8 @@ func TestTheWatchedPagesFocusIsToldToViewers(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if want := (Focus{Tag: "input", Type: "email", InputMode: "email", Autocomplete: "username"}); focus != want {
+		if want := (Focus{Tag: "input", Type: "email", InputMode: "email", Autocomplete: "username", Page: "T1",
+			Doc: 1}); focus != want {
 			t.Errorf("focus %+v, want %+v", focus, want)
 		}
 
@@ -623,6 +624,28 @@ func TestTheWatchedPagesFocusIsToldToViewers(t *testing.T) {
 
 		if got, ok := drain(v).last(kindFocus); !ok || !bytes.Equal(got, mustMarshal(t, Focus{})) {
 			t.Errorf("after focus left the field the viewer was told %q", got)
+		}
+
+		// A NEW DOCUMENT'S FIELD OF THE SAME KIND IS TOLD, naming the new document: a viewer
+		// never takes it for the last one's.
+		mu.Lock()
+		focused = `{"tag":"input","type":"email","inputmode":"email","autocomplete":"username"}`
+		mu.Unlock()
+
+		time.Sleep(focusEvery)
+		synctest.Wait()
+		drain(v)
+
+		h.navigated("S1")
+
+		time.Sleep(focusEvery)
+		synctest.Wait()
+
+		got, ok = drain(v).last(kindFocus)
+
+		var next Focus
+		if !ok || json.Unmarshal(got, &next) != nil || next.Tag != "input" || next.Page != "T1" || next.Doc != 2 {
+			t.Errorf("after a navigation the viewer was told the focus %q, want the same field named document 2", got)
 		}
 
 		for _, c := range f.calls {

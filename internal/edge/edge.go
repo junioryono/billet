@@ -241,8 +241,12 @@ type Options struct {
 	// nil serves no CDP route.
 	Browsers CDPSource
 	// Views opens a running browser session's live view by a token its application
-	// minted (#1022); nil serves no view route.
+	// minted (#1022), and says where its viewer page may be framed (#1026); nil serves
+	// no view route and no viewer page.
 	Views ViewSource
+	// ViewBandwidth is each live view's budget, in bytes a second (server.browsers'
+	// view_bandwidth), required with Views.
+	ViewBandwidth int64
 	// Tokens, when set, is the edge's authorisation server and MCP endpoint
 	// (#517); nil serves neither.
 	Tokens *TokenOptions
@@ -302,6 +306,14 @@ type Server struct {
 	attaches attaches
 	cdps     cdps
 	views    views
+	// viewerReading is the slots of the viewer page's reads of the ledger (#1026), and
+	// viewerWait each read's bound, viewerReadWait, which a test shortens.
+	// viewerSDK is the SDK as this edge serves it, its own origin written into it.
+	viewerSDK     []byte
+	viewerReading chan struct{}
+	viewerWaiting chan struct{}
+	viewerWait    time.Duration
+	viewerKept    viewerCache
 	// codes and devices are the authorisation server's approvals waiting to be
 	// exchanged, and inflight the token grants of requests being served.
 	codes    codeBook
@@ -353,11 +365,25 @@ func New(base context.Context, o Options) (*Server, error) {
 		return nil, errors.New("edge: tokens need a store, a refresh lifetime and GitHub sign-in")
 	case o.Applications != nil && o.Applications.Store == nil:
 		return nil, errors.New("edge: applications' keys need a store")
+	case o.Views != nil && o.ViewBandwidth <= 0:
+		return nil, errors.New("edge: live views need a bandwidth")
 	}
 
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("edge: draw the sign-in key: %w", err)
+	}
+
+	budget := o.ViewBandwidth
+
+	// THE SDK NAMES THIS EDGE, or the edge serves no views: one that named none would hand
+	// a token to any viewer of the right shape.
+	var sdk []byte
+	if o.Views != nil {
+		var err error
+		if sdk, err = sdkFor(o.Origin); err != nil {
+			return nil, err
+		}
 	}
 
 	return &Server{opts: o, cookies: webauth.Cookies{Secure: o.Secure}, base: base, sealKey: key,
@@ -370,7 +396,9 @@ func New(base context.Context, o Options) (*Server, error) {
 			recheckWait: attachRecheckWait},
 		cdps: cdps{byApp: map[string]int{}, slots: make(chan struct{}, cdpAll), wait: cdpHandshakeWait},
 		views: views{byApp: map[string]int{}, slots: make(chan struct{}, viewAll), frameWait: viewWriteWait,
-			admitWait: viewAdmitWait}}, nil
+			admitWait: viewAdmitWait, budget: budget, pauseCap: viewPauseCap},
+		viewerReading: make(chan struct{}, viewerReads), viewerWaiting: make(chan struct{}, viewerWaiters),
+		viewerWait: viewerReadWait, viewerSDK: sdk}, nil
 }
 
 // Handler is the edge's routes, each behind the edge's headers and limits.
@@ -405,6 +433,11 @@ func (s *Server) Handler() http.Handler {
 	// one credential is the token it offers, which the view reads itself (#1022).
 	if s.opts.Views != nil {
 		mux.Handle("/api/v1/browser/sessions/{id}/view", s.viewGate(http.HandlerFunc(s.view)))
+
+		// ITS PAGE, outside the API and anonymous: the token is handed to it afterwards
+		// (#1026, ADR-050).
+		mux.HandleFunc("GET /browser/sessions/{id}/live", s.viewerPage)
+		mux.HandleFunc("GET /browser/live-view/{file}", s.viewerFile)
 	}
 
 	mux.Handle("GET /auth/github/start", approval(s.githubStart))

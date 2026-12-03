@@ -155,6 +155,11 @@ func baseRoutes() []Route {
 		{Method: http.MethodGet, Pattern: "/api/v1/application", OperationID: "getApplication",
 			Summary:  "The application whose key the request presented, its quotas, and that key",
 			Response: ApplicationResponse{}, Refusals: []int{http.StatusNotImplemented}, ApplicationKey: true},
+		{Method: http.MethodPut, Pattern: "/api/v1/application/embed-origins", OperationID: "setEmbedOrigins",
+			Summary:  "Replace the https origins that may frame the application's sessions' live view",
+			Response: EmbedOriginsResponse{}, Request: EmbedOriginsRequest{},
+			Refusals:       []int{http.StatusBadRequest, http.StatusTooManyRequests, http.StatusNotImplemented},
+			ApplicationKey: true},
 	}
 }
 
@@ -171,6 +176,9 @@ type API struct {
 	// the WebSocket origin their CDP endpoints are reached on.
 	browsers  Browsers
 	cdpOrigin string
+	// edgeOrigin is the edge's public origin, where a live view's viewer page is served
+	// (#1026).
+	edgeOrigin string
 	// contexts is an application's browser contexts, nil where none are kept.
 	contexts Contexts
 	now      func() time.Time
@@ -186,6 +194,7 @@ type Option func(*API)
 func WithBrowsers(b Browsers, origin string) Option {
 	return func(a *API) {
 		a.browsers = b
+		a.edgeOrigin = origin
 		a.cdpOrigin = strings.Replace(strings.Replace(origin, "https://", "wss://", 1), "http://", "ws://", 1)
 	}
 }
@@ -293,6 +302,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("PUT /api/v1/secrets/{id}/value", person(on(a.secretRoute(a.setSecretValue))))
 	mux.HandleFunc("PUT /api/v1/secrets/{id}/repositories", person(on(a.secretRoute(a.setSecretRepositories))))
 	mux.HandleFunc("GET /api/v1/application", on(a.application))
+	mux.HandleFunc("PUT /api/v1/application/embed-origins", on(a.setEmbedOrigins))
 	mux.HandleFunc("POST /api/v1/browser/sessions", on(a.browserRoute(a.startBrowserSession)))
 	mux.HandleFunc("GET /api/v1/browser/sessions", on(a.browserRoute(a.listBrowserSessions)))
 	mux.HandleFunc("GET /api/v1/browser/sessions/{id}", on(a.browserRoute(a.getBrowserSession)))

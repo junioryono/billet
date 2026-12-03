@@ -137,7 +137,7 @@ func TestRealFirecrackerBrowserSessionThroughTheEdge(t *testing.T) {
 		Recheck: 5 * time.Minute, Served: webauth.NewScope([]string{"acme"}, nil), Store: noSessions{},
 		GitHub: noGitHub{}, API: http.NotFoundHandler(), Schema: []byte(`{}`), Now: time.Now,
 		Log: slog.Default(), Applications: &edge.ApplicationOptions{Store: oneKey{hash: key.Hash()}},
-		Browsers: src, Views: src})
+		Browsers: src, Views: src, ViewBandwidth: 4 << 20})
 	if err != nil {
 		t.Fatalf("edge.New: %v", err)
 	}
@@ -618,6 +618,12 @@ func (r *realStreams) OpenView(ctx context.Context, ref edge.ViewRef) (*edge.Vie
 }
 
 func (r *realStreams) Now() time.Time { return time.Now() }
+
+// EmbedOrigins frames the one session's viewer page nowhere: this test opens its view
+// directly.
+func (r *realStreams) EmbedOrigins(context.Context, string) ([]string, error) {
+	return []string{}, nil
+}
 
 func (r *realStreams) dial(ctx context.Context, id string, port int) (io.ReadWriteCloser, *api.Refusal) {
 	if id != r.session {
