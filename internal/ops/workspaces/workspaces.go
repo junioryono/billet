@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -135,6 +136,7 @@ func printWorkspace(out io.Writer, ws workspace.Workspace, computes []workspace.
 	fmt.Fprintf(out, "  repository:  %s\n", ws.Repository)
 	fmt.Fprintf(out, "  golden:      %s\n", ws.GoldenID)
 	fmt.Fprintf(out, "  state:       %s\n", ws.ShownState())
+	fmt.Fprintf(out, "  network:     %s\n", describeNetwork(ws.Network))
 
 	if storage := ws.DestroyProof.Describe(); storage != "" {
 		fmt.Fprintf(out, "  storage:     %s\n", storage)
@@ -354,13 +356,15 @@ func goldens(ctx context.Context, env cli.Env, args []string) error {
 		return listGoldens(ctx, env, args[1:])
 	case "build":
 		return buildGolden(ctx, env, args[1:])
+	case "show":
+		return showGolden(ctx, env, args[1:])
 	case "retire":
 		return retireGolden(ctx, env, args[1:])
 	case "cancel":
 		return cancelGolden(ctx, env, args[1:])
 	}
 
-	return fmt.Errorf("unknown goldens command %q; try ls, build, cancel or retire", args[0])
+	return fmt.Errorf("unknown goldens command %q; try ls, show, build, cancel or retire", args[0])
 }
 
 func listGoldens(ctx context.Context, env cli.Env, args []string) error {
@@ -390,12 +394,12 @@ func listGoldens(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	w := tabwriter.NewWriter(env.Stdout, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(w, "GOLDEN\tSCOPE\tIMAGE\tVCPU\tMEMORY\tNODE\tSTATE\tPUBLISHED")
+	fmt.Fprintln(w, "GOLDEN\tSCOPE\tIMAGE\tVCPU\tMEMORY\tNODE\tSTATE\tPREVIEWS\tPUBLISHED")
 
 	for idx := range list {
 		g := &list[idx]
-		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n", g.ID, g.Scope, g.Image, g.VCPU, g.Memory, g.Node,
-			g.State, dash(g.PublishedAt))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n", g.ID, g.Scope, g.Image, g.VCPU, g.Memory, g.Node,
+			g.State, goldenPreviews(g.Network), dash(g.PublishedAt))
 	}
 
 	return w.Flush()
@@ -412,6 +416,16 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	memory := fs.String("memory", "", "the golden's memory, such as 8GiB (required)")
 	by := fs.String("by", "", "who is asking, recorded with the build")
 
+	var egress egressFlag
+
+	var ports portsFlag
+
+	fs.Var(&egress, "egress", "a destination every workspace created from the golden may reach by default, in a "+
+		"tier's egress grammar (repeatable); with --preview-port it is the golden's default network, which a "+
+		"create naming its own replaces whole, and either alone records the other half empty")
+	fs.Var(&ports, "preview-port", "a port every workspace created from the golden serves previews on by default "+
+		"(repeatable); see --egress")
+
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
@@ -426,6 +440,11 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 		return errors.New("--scope names a repository, and a browser golden is no repository's")
 	}
 
+	if *browser && (egress.set || ports.set) {
+		return errors.New("--egress and --preview-port name a workspace's network, and a browser golden's " +
+			"sessions take none")
+	}
+
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
@@ -435,38 +454,29 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 		return buildBrowserGolden(ctx, env, cfg, *image, *vcpu, mem, operatorName(*by))
 	}
 
-	var block *config.WorkspacesConfig
-	if cfg.Server != nil {
-		block = cfg.Server.Workspaces
-	}
-
-	if !block.AllowsGoldenImage(*image) {
-		return fmt.Errorf("image %q is not in server.workspaces.golden_images", *image)
-	}
-
-	if err := block.FitsGoldenShape(*vcpu, mem); err != nil {
-		return err
-	}
-
-	// THE REPOSITORY BY ITS ID, through the target's workspaces App, before the
-	// ledger is opened: every workspace restored from the golden is compared with it
-	// (#512), and a name alone can be renamed and given to another repository.
-	repositoryID, err := app.NewWorkspaceAccess(cfg).ResolveRepository(ctx, *scope)
-	if err != nil {
-		return fmt.Errorf("name %s by its GitHub id: %w", *scope, err)
-	}
-
-	// THE CONFIG ALREADY LOADED, not the path read again: the admission above and the
-	// ledger the build is recorded in are one deployment's.
+	// THE CONFIG ALREADY LOADED, not the path read again: the admission and the ledger the
+	// build is recorded in are one deployment's.
 	a, _, closeDB, err := app.OpenOperatorWith(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer closeDB()
 
-	g, _, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
-		Scope: *scope, RepositoryID: repositoryID, Image: *image, VCPU: *vcpu, Memory: mem,
-		RequestedBy: operatorName(*by),
+	// THE ONE PATH A GOLDEN BUILD TAKES: the image, the shape and the default network held
+	// to server.workspaces, and the repository named by GitHub's id through the target's
+	// workspaces App (#512), every workspace restored from it compared with that id.
+	requests, err := app.GoldenRequests(cfg, a)
+	if err != nil {
+		return err
+	}
+
+	var network *workspace.Network
+	if egress.set || ports.set {
+		network = &workspace.Network{Allow: egress.values, PreviewPorts: ports.values}
+	}
+
+	g, err := requests.BuildGolden(ctx, alloc.GoldenBuildRequest{
+		Scope: *scope, Image: *image, VCPU: *vcpu, Memory: mem, RequestedBy: operatorName(*by), Network: network,
 	})
 	if err != nil {
 		return err
@@ -474,6 +484,148 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 
 	fmt.Fprintf(env.Stdout, "Recorded golden %s of %s on %s; the control plane builds and publishes it.\n",
 		g.ID, g.Scope, g.Node)
+
+	return nil
+}
+
+// showGolden prints one golden: what it was built from, where it is, and the default
+// network of every workspace created from it that names none of its own (#1013).
+func showGolden(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet workspaces goldens show", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+
+	id, err := oneID(fs, args, "billet workspaces goldens show <golden>")
+	if err != nil {
+		return err
+	}
+
+	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	g, err := a.Golden(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	printGolden(env.Stdout, g)
+
+	return nil
+}
+
+func printGolden(out io.Writer, g workspace.Golden) {
+	kind := "repository"
+	if g.Kind == workspace.GoldenBrowser {
+		kind = "browser"
+	}
+
+	fmt.Fprintf(out, "Golden %s (%s)\n", g.ID, kind)
+	fmt.Fprintf(out, "  scope:        %s\n", g.Scope)
+	fmt.Fprintf(out, "  image:        %s\n", g.Image)
+	fmt.Fprintf(out, "  shape:        %d vCPU, %s\n", g.VCPU, g.Memory)
+	fmt.Fprintf(out, "  state:        %s\n", g.State)
+	fmt.Fprintf(out, "  node:         %s, store %s, shared %t\n", dash(g.Node), dash(g.StoreID), g.Shared)
+	fmt.Fprintf(out, "  builder:      %s\n", g.BuilderCompute)
+	fmt.Fprintf(out, "  requested by: %s at %s\n", g.RequestedBy, g.CreatedAt)
+	fmt.Fprintf(out, "  published:    %s\n", dash(g.PublishedAt))
+
+	if g.Kind != workspace.GoldenBrowser {
+		fmt.Fprintf(out, "  network:      %s\n", describeGoldenNetwork(g.Network))
+	}
+
+	if g.Detail != "" {
+		fmt.Fprintf(out, "  detail:       %s\n", g.Detail)
+	}
+}
+
+// describeGoldenNetwork is a golden's default network in words, or what its workspaces
+// take when it declares none.
+func describeGoldenNetwork(raw string) string {
+	if raw == "" {
+		return "none declared; its workspaces take server.workspaces.network unless they name their own"
+	}
+
+	return describeNetwork(raw) + " (the default of its workspaces that name none of their own)"
+}
+
+// describeNetwork is a recorded network in words: its egress list and its preview ports.
+func describeNetwork(raw string) string {
+	n, err := workspace.ParseNetwork(raw)
+	if errors.Is(err, workspace.ErrNoNetwork) {
+		return "none recorded"
+	}
+
+	if err != nil {
+		return "unreadable: " + err.Error()
+	}
+
+	egress := "only GitHub's runner endpoints"
+	if len(n.Allow) > 0 {
+		egress = strings.Join(n.Allow, ", ")
+	}
+
+	return "egress " + egress + "; preview ports " + portList(n.PreviewPorts)
+}
+
+// goldenPreviews is a golden's default preview ports for a listing, "-" when it declares
+// no network.
+func goldenPreviews(raw string) string {
+	if raw == "" {
+		return "-"
+	}
+
+	n, err := workspace.ParseNetwork(raw)
+	if err != nil {
+		return "?"
+	}
+
+	return portList(n.PreviewPorts)
+}
+
+func portList(ports []uint16) string {
+	if len(ports) == 0 {
+		return "none"
+	}
+
+	out := make([]string, 0, len(ports))
+	for _, p := range ports {
+		out = append(out, strconv.Itoa(int(p)))
+	}
+
+	return strings.Join(out, ",")
+}
+
+// egressFlag is a repeatable --egress, which says whether it was given at all.
+type egressFlag struct {
+	values []string
+	set    bool
+}
+
+func (e *egressFlag) String() string { return strings.Join(e.values, ",") }
+
+func (e *egressFlag) Set(v string) error {
+	e.values, e.set = append(e.values, v), true
+
+	return nil
+}
+
+// portsFlag is a repeatable --preview-port, which says whether it was given at all.
+type portsFlag struct {
+	values []uint16
+	set    bool
+}
+
+func (p *portsFlag) String() string { return portList(p.values) }
+
+func (p *portsFlag) Set(v string) error {
+	n, err := strconv.ParseUint(v, 10, 16)
+	if err != nil || n == 0 {
+		return fmt.Errorf("a preview port is a port, 1 to 65535, not %q", v)
+	}
+
+	p.values, p.set = append(p.values, uint16(n)), true
 
 	return nil
 }

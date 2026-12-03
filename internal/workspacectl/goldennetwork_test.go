@@ -1,0 +1,364 @@
+package workspacectl
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync/atomic"
+	"testing"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgertest"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+const (
+	netHost        = "fc-1"
+	netStore       = "ceph:fsid/pool"
+	netImage       = "ubuntu-2404-x64@verified"
+	netHolder      = "incarnation-one"
+	netDeployment  = "deployment-under-test"
+	netFingerprint = "sha256:fingerprint"
+	netRepository  = "acme/test"
+	netRepoID      = 7777
+)
+
+// countingAccess proves every owner of acme/test able to write, by fixed ids, and counts
+// what it was asked, so a test can say GitHub was never reached.
+type countingAccess struct {
+	WriteAccess
+
+	resolved atomic.Int64
+	proved   atomic.Int64
+}
+
+func (a *countingAccess) ResolveRepository(context.Context, string) (int64, error) {
+	a.resolved.Add(1)
+
+	return netRepoID, nil
+}
+
+func (a *countingAccess) ProveNewOwner(context.Context, string, string, string) (alloc.ProvedOwner, error) {
+	a.proved.Add(1)
+
+	return alloc.ProvedOwner{User: 583231, Organisation: 9919, Repository: netRepoID}, nil
+}
+
+// networkHarness is a ledger with one Firecracker host that builds goldens and runs
+// workspaces, and the controller's request side over it, configured with ceiling.
+type networkHarness struct {
+	a      *alloc.Allocator
+	epoch  int64
+	cfg    *config.WorkspacesConfig
+	access *countingAccess
+	req    *Requests
+}
+
+func newNetworkHarness(t *testing.T, ceiling workspace.Network) *networkHarness {
+	t.Helper()
+
+	db, err := state.Open(t.Context(), ledgertest.Dir(t))
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+
+	t.Cleanup(func() { _ = db.Close() })
+
+	a, err := alloc.New(db, alloc.Limits{MaxVCPU: 16, MaxMemory: 32 * config.GiB}, nil)
+	if err != nil {
+		t.Fatalf("alloc.New: %v", err)
+	}
+
+	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
+		Name: netHost, Provider: config.ProviderFirecracker, VCPU: 8, Memory: 16 * config.GiB, WireMin: 12,
+		WireMax: nodeapi.Version, WireVersion: nodeapi.Version, RunsWorkspaces: true, BuildsGoldens: true,
+		GoldenStore: netStore,
+	})
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	cfg := &config.WorkspacesConfig{
+		GoldenImages: []string{netImage}, MaxVCPU: 4, MaxMemory: 8 * config.GiB,
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: ceiling.Allow},
+			PreviewPorts: ceiling.PreviewPorts},
+	}
+
+	access := &countingAccess{}
+
+	req, err := NewRequests(a, cfg, WithWriteAccess(access))
+	if err != nil {
+		t.Fatalf("NewRequests: %v", err)
+	}
+
+	return &networkHarness{a: a, epoch: epoch, cfg: cfg, access: access, req: req}
+}
+
+// publish builds a golden of acme/test declaring network (nil for none) through the
+// request side, and carries it through every step the controller takes until it is
+// published with its host's fingerprint recorded.
+func (h *networkHarness) publish(t *testing.T, network *workspace.Network) workspace.Golden {
+	t.Helper()
+
+	ctx := t.Context()
+
+	g, err := h.req.BuildGolden(ctx, alloc.GoldenBuildRequest{
+		Scope: netRepository, Image: netImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+		Network: network,
+	})
+	if err != nil {
+		t.Fatalf("BuildGolden: %v", err)
+	}
+
+	b, err := h.a.WorkspaceCompute(ctx, g.BuilderCompute)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	next, err := h.a.MarkComputeLaunching(ctx, b.ID, b.Epoch, netHolder)
+	if err == nil {
+		next, err = h.a.MarkComputeRunning(ctx, b.ID, next)
+	}
+
+	if err == nil {
+		err = h.a.RecordGoldenEvidence(ctx, b.ID, next, netHolder, netDeployment, workspace.GoldenEvidence{
+			Deployment: netDeployment, Builder: b.ID, Scope: g.Scope, Disk: "golden@g1", Fingerprint: netFingerprint,
+			Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+		})
+	}
+
+	if err == nil {
+		err = h.a.MarkComputeGone(ctx, b.ID, next, workspace.ProofTeardownStopped, "")
+	}
+
+	if err == nil {
+		err = h.a.PublishGolden(ctx, g.ID)
+	}
+
+	if err == nil {
+		err = h.a.RecordNodeFingerprint(ctx, netHost, h.epoch, netImage, netFingerprint)
+	}
+
+	if err != nil {
+		t.Fatalf("publish the golden: %v", err)
+	}
+
+	got, err := h.a.Golden(ctx, g.ID)
+	if err != nil {
+		t.Fatalf("Golden: %v", err)
+	}
+
+	return got
+}
+
+// create asks for a workspace of acme/test from golden, naming network (nil for none).
+func (h *networkHarness) create(t *testing.T, name, golden string, network *workspace.Network,
+) (workspace.Workspace, error) {
+	t.Helper()
+
+	return h.req.Create(t.Context(), CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: netRepository, Name: name, GoldenID: golden,
+		By: "test", Network: network,
+	})
+}
+
+// recorded is the network the ledger recorded on workspace id.
+func (h *networkHarness) recorded(t *testing.T, id string) workspace.Network {
+	t.Helper()
+
+	ws, err := h.a.Workspace(t.Context(), id)
+	if err != nil {
+		t.Fatalf("Workspace: %v", err)
+	}
+
+	n, err := workspace.ParseNetwork(ws.Network)
+	if err != nil {
+		t.Fatalf("the recorded network %q does not read: %v", ws.Network, err)
+	}
+
+	return n
+}
+
+func sameNetwork(got, want workspace.Network) bool {
+	return slices.Equal(got.Allow, want.Allow) && slices.Equal(got.PreviewPorts, want.PreviewPorts)
+}
+
+// ceiling is the configured network every harness here starts with.
+var ceiling = workspace.Network{
+	Allow: []string{"registry.npmjs.org", "*.example.com"}, PreviewPorts: []uint16{3000, 3001, 3002},
+}
+
+// A WORKSPACE CREATED FROM A GOLDEN THAT DECLARES A NETWORK, NAMING NONE OF ITS OWN, IS
+// RECORDED WITH THE GOLDEN'S (#1013), not the configured one.
+func TestAWorkspaceTakesItsGoldensDefaultNetwork(t *testing.T) {
+	t.Parallel()
+
+	h := newNetworkHarness(t, ceiling)
+	declared := workspace.Network{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000}}
+	g := h.publish(t, &declared)
+
+	ws, err := h.create(t, "inherits", g.ID, nil)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if got := h.recorded(t, ws.ID); !sameNetwork(got, declared) {
+		t.Fatalf("a workspace naming no network was recorded with %+v, want its golden's %+v", got, declared)
+	}
+
+	// AND THE NEWEST GOLDEN, CHOSEN FOR A CREATE NAMING NONE, IS READ THE SAME WAY.
+	ws, err = h.create(t, "newest", "", nil)
+	if err != nil {
+		t.Fatalf("Create naming no golden: %v", err)
+	}
+
+	if got := h.recorded(t, ws.ID); !sameNetwork(got, declared) {
+		t.Fatalf("a workspace of the newest golden was recorded with %+v, want its golden's %+v", got, declared)
+	}
+}
+
+// A REQUEST'S NETWORK REPLACES THE GOLDEN'S WHOLE, narrower or wider, so long as the
+// configured one covers it: nothing of the golden's is merged in.
+func TestARequestsNetworkReplacesTheGoldensWhole(t *testing.T) {
+	t.Parallel()
+
+	h := newNetworkHarness(t, ceiling)
+	g := h.publish(t, &workspace.Network{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000}})
+
+	for name, asked := range map[string]workspace.Network{
+		"narrower": {Allow: []string{}, PreviewPorts: []uint16{}},
+		"wider":    {Allow: []string{"*.example.com"}, PreviewPorts: []uint16{3001, 3002}},
+	} {
+		ws, err := h.create(t, name, g.ID, &asked)
+		if err != nil {
+			t.Fatalf("Create %s: %v", name, err)
+		}
+
+		if got := h.recorded(t, ws.ID); !sameNetwork(got, asked) {
+			t.Fatalf("a %s request was recorded with %+v, want exactly its own %+v", name, got, asked)
+		}
+	}
+}
+
+// A GOLDEN THAT DECLARES NO NETWORK LEAVES ITS WORKSPACES THE CONFIGURED ONE, as before.
+func TestAGoldenDeclaringNoNetworkLeavesTheConfiguredOne(t *testing.T) {
+	t.Parallel()
+
+	h := newNetworkHarness(t, ceiling)
+	g := h.publish(t, nil)
+
+	if g.Network != "" {
+		t.Fatalf("a golden built naming no network recorded %q", g.Network)
+	}
+
+	ws, err := h.create(t, "configured", g.ID, nil)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if got := h.recorded(t, ws.ID); !sameNetwork(got, ceiling) {
+		t.Fatalf("a workspace of a golden declaring none was recorded with %+v, want the configured %+v", got,
+			ceiling)
+	}
+}
+
+// A GOLDEN'S DEFAULT THE CONFIGURED NETWORK NO LONGER COVERS REFUSES THE CREATE, and records
+// nothing: a narrowed configuration reaches every workspace created after it, and the
+// golden's default is never narrowed in silence.
+func TestAGoldensDefaultWiderThanTheConfigurationNowIsRefused(t *testing.T) {
+	t.Parallel()
+
+	h := newNetworkHarness(t, ceiling)
+	g := h.publish(t, &workspace.Network{Allow: []string{"*.example.com"}, PreviewPorts: []uint16{3001}})
+
+	// THE CONFIGURATION NARROWED SINCE THE BUILD: its port is no longer named.
+	h.cfg.Network.PreviewPorts = []uint16{3000}
+
+	_, err := h.create(t, "refused", g.ID, nil)
+	if !errors.Is(err, alloc.ErrWorkspaceRefused) || !errors.Is(err, ErrGoldenNetworkWider) {
+		t.Fatalf("a create taking a default wider than the configuration answered %v, want ErrWorkspaceRefused "+
+			"and ErrGoldenNetworkWider", err)
+	}
+
+	open, err := h.a.Workspaces(t.Context(), true, 10)
+	if err != nil {
+		t.Fatalf("Workspaces: %v", err)
+	}
+
+	if len(open) != 0 {
+		t.Fatalf("a refused create recorded %d workspaces", len(open))
+	}
+
+	// A REQUEST NAMING ITS OWN, within the configuration as it is now, is not refused for
+	// the golden's: its network replaces the golden's.
+	asked := workspace.Network{Allow: []string{}, PreviewPorts: []uint16{3000}}
+
+	ws, err := h.create(t, "own", g.ID, &asked)
+	if err != nil {
+		t.Fatalf("a create naming its own network within the configuration: %v", err)
+	}
+
+	if got := h.recorded(t, ws.ID); !sameNetwork(got, asked) {
+		t.Fatalf("recorded %+v, want %+v", got, asked)
+	}
+}
+
+// A GOLDEN'S DEFAULT NETWORK THE CONFIGURATION DOES NOT COVER, OR NO NODE COULD APPLY, IS
+// REFUSED BEFORE GITHUB IS ASKED, and nothing is recorded or charged.
+func TestAGoldensNetworkOutsideTheConfigurationIsRefusedBeforeGitHub(t *testing.T) {
+	t.Parallel()
+
+	for name, network := range map[string]workspace.Network{
+		"an entry not covered": {Allow: []string{"evil.example.org"}, PreviewPorts: []uint16{}},
+		"a port not named":     {Allow: []string{}, PreviewPorts: []uint16{8080}},
+		"no node could apply":  {Allow: []string{"not a name!"}, PreviewPorts: []uint16{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newNetworkHarness(t, ceiling)
+
+			_, err := h.req.BuildGolden(t.Context(), alloc.GoldenBuildRequest{
+				Scope: netRepository, Image: netImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+				Network: &network,
+			})
+			if !errors.Is(err, alloc.ErrWorkspaceRefused) {
+				t.Fatalf("BuildGolden answered %v, want ErrWorkspaceRefused", err)
+			}
+
+			if n := h.access.resolved.Load(); n != 0 {
+				t.Fatalf("GitHub was asked %d times about a build refused for its network", n)
+			}
+
+			goldens, err := h.a.Goldens(t.Context(), true, 10)
+			if err != nil {
+				t.Fatalf("Goldens: %v", err)
+			}
+
+			if len(goldens) != 0 {
+				t.Fatalf("a refused build recorded %d goldens", len(goldens))
+			}
+		})
+	}
+}
+
+// A CREATE'S OWN NETWORK OUTSIDE THE CONFIGURATION IS STILL REFUSED BEFORE GITHUB IS ASKED,
+// whatever its golden declares.
+func TestARequestsNetworkOutsideTheConfigurationIsRefusedBeforeGitHub(t *testing.T) {
+	t.Parallel()
+
+	h := newNetworkHarness(t, ceiling)
+	g := h.publish(t, &workspace.Network{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000}})
+
+	_, err := h.create(t, "outside", g.ID, &workspace.Network{Allow: []string{}, PreviewPorts: []uint16{8080}})
+	if !errors.Is(err, alloc.ErrWorkspaceRefused) {
+		t.Fatalf("Create answered %v, want ErrWorkspaceRefused", err)
+	}
+
+	if n := h.access.proved.Load(); n != 0 {
+		t.Fatalf("GitHub was asked %d times about a create refused for its network", n)
+	}
+}
