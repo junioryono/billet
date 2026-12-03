@@ -1,6 +1,7 @@
 package liveview_test
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"regexp"
@@ -78,7 +79,7 @@ func TestThePageLoadsOnlyItsOwnFiles(t *testing.T) {
 	lower := strings.ToLower(string(page))
 
 	// THE TITLE ENDS BEFORE THEM, so neither is read as its text.
-	if i, j := strings.Index(string(page), "</title>"), strings.Index(string(page), "<link"); i < 0 || j < i {
+	if i, j := bytes.Index(page, []byte("</title>")), bytes.Index(page, []byte("<link")); i < 0 || j < i {
 		t.Error("the page's title does not end before its stylesheet")
 	}
 
