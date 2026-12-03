@@ -510,8 +510,17 @@ func (s *Server) recheckWhileOpen(ctx context.Context, cancel context.CancelFunc
 		}
 
 		// COULD-NOT-TELL ENDS THE STREAM TOO, as it refuses a new request: the parent
-		// session is kept, and the person reconnects once it can be told.
-		g, _, refused := s.sessionByHash(ctx, ps.parentHash)
+		// session is kept, and the person reconnects once it can be told. A share's stream
+		// reads it within the recheck's bound, so a read that stalls ends the stream rather
+		// than holding it past its proof's.
+		read, readDone := ctx, context.CancelFunc(func() {})
+		if b.target.Basis != BasisOwner {
+			read, readDone = context.WithTimeout(ctx, previewRecheckBound)
+		}
+
+		g, _, refused := s.sessionByHash(read, ps.parentHash)
+		readDone()
+
 		if refused != nil || !s.mayPreview(g, b.target, port) {
 			cancel()
 

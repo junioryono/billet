@@ -58,6 +58,11 @@ func TestShareAndUnshareSayWhomTheyName(t *testing.T) {
 		t.Errorf("the share sent %+v", shared)
 	}
 
+	// WITH --yes TOO, the owner is told what a collaborator reaches.
+	if !strings.Contains(said.String(), "can read and write your home") {
+		t.Errorf("a collaborator share with --yes said %q, want the notice", said.String())
+	}
+
 	if !strings.Contains(said.String(), "Shared "+id+" with hubot as collaborator") ||
 		!strings.Contains(said.String(), "drives your agent on your sign-in") {
 		t.Errorf("share printed %q", said.String())

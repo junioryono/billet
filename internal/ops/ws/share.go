@@ -36,12 +36,20 @@ func share(ctx context.Context, env cli.Env, args []string) error {
 		return errors.New("usage: " + usage)
 	}
 
-	// A COLLABORATOR IS CHOSEN DELIBERATELY: the owner is told what they reach, and shares
-	// as one only with --yes.
-	if *role == string(workspace.RoleCollaborator) && !*yes {
-		fmt.Fprintln(env.Stdout, workspace.ShareNotice)
+	// A COLLABORATOR IS CHOSEN DELIBERATELY: the owner is told what they reach before any
+	// collaborator share is sent, --yes or not (on standard error beside --json, so the
+	// answer stays one document), and shares as one only with --yes.
+	if *role == string(workspace.RoleCollaborator) {
+		told := env.Stdout
+		if *c.asJSON {
+			told = env.Stderr
+		}
 
-		return errors.New("a collaborator share needs --yes, once you have read what a collaborator reaches")
+		fmt.Fprintln(told, workspace.ShareNotice)
+
+		if !*yes {
+			return errors.New("a collaborator share needs --yes, once you have read what a collaborator reaches")
+		}
 	}
 
 	cl, err := signedIn(ctx, env, *c.server)

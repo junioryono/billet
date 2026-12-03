@@ -369,10 +369,11 @@ func (p *edgePreviews) Run(ctx context.Context) {
 		// binding was opened for, ends it with its cause.
 		open, shares, err := p.readOpen(ctx, slices.ContainsFunc(held, (*previewBound).shared))
 		if err != nil {
-			p.log.Warn("the open workspaces could not be read; every preview stream ends", "error", err)
-
-			// EVERY BINDING, those made while the read ran among them: none was watched.
+			// EVERY BINDING, those made while the read ran among them: none was watched. Ended
+			// before it is said, so nothing the log waits on holds a binding open.
 			p.cancelAll()
+
+			p.log.Warn("the open workspaces could not be read; every preview stream ends", "error", err)
 
 			continue
 		}
