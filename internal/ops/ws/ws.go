@@ -166,6 +166,8 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 		"repository's default branch, or with --resume the branch the conversation's workspace said it was on")
 	resume := fs.String("resume", "", "a conversation of yours, by its id, that the new workspace's agent "+
 		"resumes: one a removed workspace of yours held (billet ws show names it)")
+	acceptUnsettled := fs.Bool("accept-unsettled", false, "with --resume, go on from what your home holds of a "+
+		"conversation whose workspace was stopped before its home was written back (its latest turns may be missing)")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
@@ -179,6 +181,10 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 
 	if resumeGiven && *resume == "" {
 		return errors.New("--resume names a conversation, and it was given empty")
+	}
+
+	if *acceptUnsettled && *resume == "" {
+		return errors.New("--accept-unsettled goes with --resume")
 	}
 
 	if (*repository == "" && *resume == "") || *name == "" {
@@ -199,7 +205,7 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 	var ws apiwire.WorkspaceResponse
 	if err := cl.do(ctx, http.MethodPost, "/api/v1/workspaces",
 		apiwire.CreateWorkspaceRequest{Repository: *repository, Name: *name, Golden: *golden, Ref: *ref,
-			Resume: optional(*resume)},
+			Resume: optional(*resume), AcceptUnsettled: *acceptUnsettled},
 		&ws); err != nil {
 		return err
 	}
@@ -478,6 +484,10 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 	}
 	if ws.CheckoutBranch != "" {
 		fmt.Fprintf(out, "  branch:      %q, as its guest last said\n", ws.CheckoutBranch)
+	}
+	if ws.HomeUnsettled != "" {
+		fmt.Fprintf(out, "  home:        not written back at its last stop (%s), so it may lack its latest "+
+			"writes; billet ws new --resume of its conversation needs --accept-unsettled\n", ws.HomeUnsettled)
 	}
 	if ws.ForkedFrom != "" {
 		fmt.Fprintf(out, "  forked from: %s, on branch %s\n", ws.ForkedFrom, ws.Branch)

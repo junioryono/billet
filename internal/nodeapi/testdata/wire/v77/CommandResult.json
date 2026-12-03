@@ -98,6 +98,10 @@
         "outcome": "CommandResult.workspace.probes[0].outcome"
       }
     ],
-    "fork_refused": "CommandResult.workspace.fork_refused"
+    "fork_refused": "CommandResult.workspace.fork_refused",
+    "home_unsettled": "CommandResult.workspace.home_unsettled",
+    "home_settled": true,
+    "agent_restarted": true,
+    "agent_not_restarted": true
   }
 }

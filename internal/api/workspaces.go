@@ -55,7 +55,8 @@ type Workspaces interface {
 	// to write to it, its checkout cloned at ref, empty for the default branch. With
 	// resume, its agent resumes that conversation of the owner's (#1037), and an empty
 	// repository or ref is the one the conversation's workspace held.
-	Create(ctx context.Context, owner WorkspaceOwner, repository, name, golden, ref, resume string) (
+	Create(ctx context.Context, owner WorkspaceOwner, repository, name, golden, ref, resume string,
+		acceptUnsettled bool) (
 		workspace.Workspace, error)
 	// Fork records a fork of the source for its owner, once proved.
 	Fork(ctx context.Context, owner WorkspaceOwner, sourceID, name, branch string) (workspace.Workspace, error)
@@ -373,7 +374,7 @@ func (o *WorkspaceOps) Create(ctx context.Context, g *webauth.Grant, req CreateW
 			"ref is a branch, a tag or a whole commit, as git names one, of at most 255 printable characters"}
 	}
 
-	ws, err := o.ws.Create(ctx, owner, req.Repository, req.Name, req.Golden, req.Ref, resume)
+	ws, err := o.ws.Create(ctx, owner, req.Repository, req.Name, req.Golden, req.Ref, resume, req.AcceptUnsettled)
 	if err != nil {
 		return WorkspaceResponse{}, asRefusal(err)
 	}
@@ -634,7 +635,8 @@ func workspaceResponse(ws *workspace.Workspace) WorkspaceResponse {
 		CloneRefusal: ws.CloneRefusal.Describe(ws.Repository, ws.Ref, ws.GoldenID),
 		Conversation: ws.Conversation, ConversationResumed: ws.ConversationResumed,
 		ConversationInHome: ws.ConversationHome != "", CheckoutBranch: ws.CheckoutBranch,
-		CreatedAt: stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}
+		HomeUnsettled: workspace.DescribeHomeUnsettled(ws.HomeUnsettled),
+		CreatedAt:     stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}
 }
 
 // stamp is a ledger time as RFC 3339 in UTC, or as the ledger wrote it when it does

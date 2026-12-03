@@ -187,6 +187,11 @@ func (c *Computes) StartAt(ctx context.Context, cmp workspace.Compute, kind node
 		c.log.Warn("a start left no VMM and a checkout that may hold a guest's writes; the workspace needs "+
 			"recovery", "compute", cmp.ID, "node", cmp.Node, "reason", res.Error)
 
+		// AND WHAT ITS GUEST WROTE TO ITS HOME IS COULD-NOT-TELL (#1316): nothing settled it.
+		if err := c.endedUnsettled(ctx, cmp); err != nil {
+			return nil, false, err
+		}
+
 		return nil, false, c.ledger.MarkComputeGone(ctx, cmp.ID, epoch, workspace.ProofTeardownStopped, "")
 	case res.Workspace.NothingStarted:
 		// A HOST THAT NO LONGER HOLDS THE GOLDEN is recorded so, in the transaction that
@@ -248,6 +253,11 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 			"error", err)
 
 		home = nil
+
+		// AND WHAT BECOMES OF IT IS COULD-NOT-TELL (#1316): nothing recorded answers for it.
+		if cmp.Kind == workspace.KindWorkspace {
+			c.setHome(ctx, cmp.WorkspaceID, cmp, nodeapi.HomeUnanswered)
+		}
 	}
 
 	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT, AND
@@ -266,6 +276,9 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 		dispatch.MinWire = nodeapi.VersionBrowserSessions
 	}
 
+	// COULD-NOT-TELL UNTIL ITS NODE SAYS (#1316), as a removal's is.
+	c.homeUnanswered(ctx, cmp.WorkspaceID, cmp, home)
+
 	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroy,
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider, Home: home}, dispatch)
 	if err != nil {
@@ -279,6 +292,12 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 	if !res.Workspace.Stopped {
 		// REQUESTED IS NOT STOPPED: the charge stays until a later answer proves it.
 		return nil
+	}
+
+	// WHAT BECAME OF ITS OWNER'S HOME, before the proof (#1316): a write that fails holds the
+	// proof for a later pass, whose stop finds no VMM and records the home unanswered.
+	if err := c.recordHome(ctx, cmp.WorkspaceID, cmp, home, target.Wire, res.Workspace); err != nil {
+		return err
 	}
 
 	return c.ledger.MarkComputeGone(ctx, cmp.ID, epoch, workspace.ProofTeardownStopped, "")
@@ -355,6 +374,13 @@ func (c *Computes) Presence(ctx context.Context, cmp workspace.Compute) (bool, e
 	delete(c.absentSince, cmp.ID)
 	delete(c.lastFind, cmp.ID)
 	c.mu.Unlock()
+
+	// A VMM THAT ENDED BY ITSELF settled nothing (#1316): what its home holds of its guest's
+	// last writes is could-not-tell, recorded before the proof, which waits for a later pass
+	// when the write fails.
+	if err := c.endedUnsettled(ctx, cmp); err != nil {
+		return false, err
+	}
 
 	return true, c.ledger.MarkComputeGone(ctx, cmp.ID, cmp.Epoch, workspace.ProofInventoryAbsent, "")
 }

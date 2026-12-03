@@ -90,7 +90,7 @@ func (e *edgeWorkspaces) Get(ctx context.Context, id string) (workspace.Workspac
 }
 
 func (e *edgeWorkspaces) Create(ctx context.Context, owner api.WorkspaceOwner, repository, name, golden, ref,
-	resume string,
+	resume string, acceptUnsettled bool,
 ) (workspace.Workspace, error) {
 	if !e.req.Configured() {
 		return workspace.Workspace{}, workspaceRefusal(workspacectl.ErrNotConfigured, repository)
@@ -106,7 +106,7 @@ func (e *edgeWorkspaces) Create(ctx context.Context, owner api.WorkspaceOwner, r
 
 	ws, err := e.req.Create(ctx, workspacectl.CreateRequest{Owner: owner.Login, Organisation: organisation,
 		Repository: repository, Name: name, GoldenID: golden, By: owner.Login, OwnerID: owner.ID, Ref: ref,
-		Resume: resume})
+		Resume: resume, AcceptUnsettled: acceptUnsettled})
 
 	named := repository
 	if named == "" {

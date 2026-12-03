@@ -97,3 +97,11 @@ WorkspaceResult.probes[].target string
 WorkspaceResult.probes[].outcome string
 WorkspaceResult.fork_refused tag omitempty
 WorkspaceResult.fork_refused string
+WorkspaceResult.home_unsettled tag omitempty
+WorkspaceResult.home_unsettled string
+WorkspaceResult.home_settled tag omitempty
+WorkspaceResult.home_settled bool
+WorkspaceResult.agent_restarted tag omitempty
+WorkspaceResult.agent_restarted bool
+WorkspaceResult.agent_not_restarted tag omitempty
+WorkspaceResult.agent_not_restarted bool
