@@ -1068,6 +1068,8 @@ const (
 	// (WorkspaceResult.Hold), and carries the build's token (DeliveryGoldenBuildToken) to
 	// the guest's root receiver; and golden_capture of an application's build names it and
 	// clears every token recorded (ClearedTokens), without which the node captures nothing.
+	// A node at it runs an application's build only on a listed network, its declaration's
+	// build.egress and GitHub's runner endpoints, never open.
 	//
 	// REFUSED, NEVER REPORTED: an older node would ignore the application and build the
 	// image alone, which a golden recording one must never be, so an application build is
