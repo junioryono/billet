@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/ops/host"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 
 	"github.com/junioryono/billet/internal/ops/setup"
 
@@ -33,6 +34,10 @@ func writeTargetConfig(t *testing.T, scope string, extra string) string {
 	t.Helper()
 
 	dir := t.TempDir()
+
+	// ITS STATE DIRECTORY HOLDS A MIGRATED LEDGER, so a command it is given opens one rather than
+	// migrating every step from empty inside the production startup budget (#1440).
+	ledgertest.Seed(t, filepath.Join(dir, "server"))
 
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
