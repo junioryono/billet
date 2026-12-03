@@ -95,6 +95,10 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
   const loadStarted = useCallback(() => {
     if (stage.current === "handed" || stage.current === "open") {
       endHere("lost");
+    } else if (stage.current === "ended") {
+      // A VIEW ALREADY ENDED, its WebView kept showing why, loses the WebView when its
+      // page loads again: nothing more is told.
+      setOver(true);
     }
   }, [endHere]);
 

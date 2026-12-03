@@ -61,14 +61,20 @@ func TestThePageLoadsOnlyItsOwnFiles(t *testing.T) {
 
 	// EVERY SCRIPT AND STYLESHEET IS ONE OF ITS FILES: a script element of any type with
 	// no source of the edge's, a style element or a style attribute is inline.
-	// WHAT A COMMENT HOLDS IS NO ELEMENT: the checks below read the page without them.
-	lower := strings.ToLower(regexp.MustCompile(`(?s)<!--.*?-->`).ReplaceAllString(string(page), ""))
+	// THE PAGE HOLDS NO COMMENT, whose ends HTML reads in more ways than one (<!--> ends at
+	// once): every element below is one the browser runs.
+	if strings.Contains(string(page), "<!--") {
+		t.Error("the page holds a comment")
+	}
+
+	lower := strings.ToLower(string(page))
 
 	// THE BOOT SCRIPT IS A MODULE, as its imports need, and the stylesheet a stylesheet,
 	// each outside any comment.
 	for _, want := range []string{`<script type="module" src="/browser/live-view/boot.js"></script>`,
 		`<link rel="stylesheet" href="/browser/live-view/live.css">`} {
-		if !strings.Contains(lower, want) {
+		// AS THE EDGE SERVES IT, its paths compared as they are written.
+		if !strings.Contains(string(page), want) {
 			t.Errorf("the page does not carry %s", want)
 		}
 	}

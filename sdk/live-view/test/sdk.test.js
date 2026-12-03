@@ -21,8 +21,9 @@ function sdkSource(edge) {
     return source;
   }
   const line = '  var EDGE = "";';
-  assert.equal(source.split(line).length, 2, "the SDK holds its edge's line once");
-  return source.replace(line, `  var EDGE = ${JSON.stringify(edge)};`);
+  const lines = source.split("\n");
+  assert.equal(lines.filter((l) => l === line).length, 1, "the SDK holds its edge's line once");
+  return lines.map((l) => (l === line ? `  var EDGE = ${JSON.stringify(edge)};` : l)).join("\n");
 }
 
 // loadSDK runs sdk.js in a world of its own, with a window that records its message
@@ -172,6 +173,20 @@ test("a connection lost keeps its frame and its code", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ type: "connected" },
     { type: "ended", why: "lost", code: 1006 }]);
   assert.equal(container.children.length, 1, "the frame showing a lost connection went");
+
+  // ITS DOCUMENT GOING LATER (a reload) takes the frame, and tells nothing more.
+  ports[0].onmessage({ data: { type: "billet.live-view.ended", why: "lost", code: 0, departed: true } });
+  assert.equal(container.children.length, 0, "a kept frame stayed after its document went");
+  assert.equal(events.length, 2, "a second ending was told");
+});
+
+// A READY A SCRIPT ON THE PAGE MADE UP is given nothing.
+test("a ready the browser did not deliver is given no token", () => {
+  const { sdk, container, frameWindow, deliver, posted } = loadSDK();
+  sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN });
+  deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" },
+    isTrusted: false });
+  assert.equal(posted.length, 0);
 });
 
 // A VIEWER'S PORT CLOSED WITHOUT A WORD (its renderer died) ends the view, where a browser

@@ -274,10 +274,27 @@ test("a composition sends nothing until it ends, then sends what it composed onc
   assert.deepEqual(m.input(SENTINEL + "nih", false), { send: null, backspace: false, reset: false },
     "an input event inside the composition, its isComposing unset, still waits");
   assert.deepEqual(m.compositionEnd(SENTINEL + "你好"), { send: "你好", backspace: false, reset: true });
+  // THE COMMIT A BROWSER WRITES AFTER THE END (Safari's order) IS NOT SENT AGAIN.
+  assert.equal(m.input(SENTINEL + "你好", false).send, null, "a composition's commit was sent twice");
   // AND AFTER IT, typing is sent again.
   assert.deepEqual(m.input(SENTINEL + "!", false), { send: "!", backspace: false, reset: true });
+  // WITH NO COMMIT AFTER THE END (Chrome's order), the person's next key settles it.
+  m.compositionStart();
+  assert.equal(m.compositionEnd(SENTINEL + "好").send, "好");
+  m.settle();
+  assert.equal(m.input(SENTINEL + "?", false).send, "?", "typing after a settled composition was dropped");
   // A REPLACEMENT (an autocorrect or a suggestion taken) sends the field's text whole.
   assert.deepEqual(m.input(SENTINEL + "Hello ", false), { send: "Hello ", backspace: false, reset: true });
+});
+
+// WHAT THE ENGINE SAYS OF A FIELD IS HELD AGAIN TO THE VIEWER'S OWN VOCABULARY: the engine
+// runs in the guest.
+test("a field's inputmode and autocomplete are held to the viewer's own words", () => {
+  const f = mirrorFor({ tag: "input", type: "text", inputmode: "x-evil", autocomplete: "webauthn username <b>" });
+  assert.equal(f.inputmode, "");
+  assert.equal(f.autocomplete, "username");
+  assert.equal(mirrorFor({ tag: "input", type: "tel", inputmode: "tel", autocomplete: "shipping tel" }).autocomplete,
+    "shipping tel");
 });
 
 test("a view's end is said in a person's words, by its close code", () => {

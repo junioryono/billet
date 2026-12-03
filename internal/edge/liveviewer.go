@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -146,7 +147,8 @@ func sdkFor(origin string) ([]byte, error) {
 	// written and not empty, so the SDK's edge is the origin its viewer's URL has.
 	u, err := url.Parse(origin)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Scheme+"://"+u.Host != origin ||
-		strings.HasSuffix(u.Host, ":") || u.Host != strings.ToLower(u.Host) || !ascii(u.Host) {
+		strings.HasSuffix(u.Host, ":") || u.Host != strings.ToLower(u.Host) || !ascii(u.Host) ||
+		!browserHost(u.Hostname()) {
 		return nil, errors.New("edge: the live view's SDK cannot name the edge: its origin is not one as a browser " +
 			"writes it")
 	}
@@ -169,6 +171,26 @@ func sdkFor(origin string) ([]byte, error) {
 	}
 
 	return bytes.Join(lines, []byte("\n")), nil
+}
+
+// browserHost says host is written as a browser writes it: an address in its own form
+// (IPv4 in four parts, IPv6 as net writes it), or a name of letters, digits, dots and
+// hyphens alone that does not end in a number (which a browser would read as an address).
+func browserHost(host string) bool {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String() == host
+	}
+
+	for i := range len(host) {
+		c := host[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '.' && c != '-' {
+			return false
+		}
+	}
+
+	last := host[strings.LastIndex(host, ".")+1:]
+
+	return last != "" && strings.Trim(last, "0123456789") != "" && !strings.HasPrefix(last, "0x")
 }
 
 // ascii says s is printable ASCII alone: a browser writes a host otherwise (an

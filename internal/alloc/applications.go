@@ -553,7 +553,10 @@ func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, key
 	err = a.db.View(ctx, func(db querier) error {
 		q := state.ReadQueries(db)
 
-		keyChanges, err := a.keyEmbedChanges(ctx, q, id)
+		// ONE INSTANT for this read's window and its judgement.
+		now := a.now()
+
+		keyChanges, err := a.keyEmbedChanges(ctx, q, id, now)
 		if err != nil {
 			return err
 		}
@@ -582,7 +585,7 @@ func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, key
 
 		// A KEY PAST ITS BOUND IS REFUSED HERE, without the writer; the transaction asks
 		// again, and its answer is the one that holds.
-		return embedChangesExceeded(keyChanges, a.now())
+		return embedChangesExceeded(keyChanges, now)
 	})
 
 	switch {
@@ -597,9 +600,8 @@ func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, key
 
 // keyEmbedChanges is when each change an application's keys made to its embed origins
 // in the minute up to now happened, newest first, at most the bound's worth.
-func (a *Allocator) keyEmbedChanges(ctx context.Context, q state.ReadOps, id string) ([]string, error) {
-	now := a.now()
-
+func (a *Allocator) keyEmbedChanges(ctx context.Context, q state.ReadOps, id string, now time.Time,
+) ([]string, error) {
 	at, err := q.ApplicationKeyEventsSince(ctx, ledgerdb.ApplicationKeyEventsSinceParams{
 		ApplicationID: id, Kind: application.EventEmbedOrigins, Since: ts(now.Add(-time.Minute)), Until: ts(now),
 		MaxRows: application.EmbedOriginChangesPerMinute,
@@ -676,10 +678,13 @@ func (a *Allocator) setEmbedOrigins(ctx context.Context, id string, origins []st
 			}
 		}
 
+		// ONE INSTANT for the window read and the judgement of it.
+		now := a.now()
+
 		var keyChanges []string
 		if keyID != "" {
 			var err error
-			if keyChanges, err = a.keyEmbedChanges(ctx, q, id); err != nil {
+			if keyChanges, err = a.keyEmbedChanges(ctx, q, id, now); err != nil {
 				return err
 			}
 		}
@@ -701,7 +706,7 @@ func (a *Allocator) setEmbedOrigins(ctx context.Context, id string, origins []st
 		// A KEY'S CHANGES ARE BOUNDED, and only its application's keys' are counted: an
 		// operator's are neither counted nor refused. JUDGED ONCE, so the refusal and the
 		// write it stands in for are one answer.
-		if exceeded := embedChangesExceeded(keyChanges, a.now()); exceeded != nil {
+		if exceeded := embedChangesExceeded(keyChanges, now); exceeded != nil {
 			return exceeded
 		}
 

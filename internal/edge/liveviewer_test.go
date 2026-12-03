@@ -482,8 +482,8 @@ func TestThePagesFilesAreServedByName(t *testing.T) {
 		"core.js":  {liveview.Core, "text/javascript; charset=utf-8", "same-origin", ""},
 		"live.css": {liveview.Style, "text/css; charset=utf-8", "same-origin", ""},
 		// THE SDK WITH THIS EDGE'S ORIGIN WRITTEN INTO IT, and nothing else of it changed.
-		"sdk.js": {bytes.Replace(liveview.SDK, []byte(`  var EDGE = "";`),
-			[]byte(`  var EDGE = "`+origin+`";`), 1), "text/javascript; charset=utf-8", "cross-origin", "*"},
+		"sdk.js": {withEdgeLine(liveview.SDK, `  var EDGE = "`+origin+`";`), "text/javascript; charset=utf-8",
+			"cross-origin", "*"},
 	} {
 		rec := vr.page(t, "/browser/live-view/"+name)
 
@@ -504,6 +504,19 @@ func TestThePagesFilesAreServedByName(t *testing.T) {
 			t.Errorf("%s answered %d, want 404", path, rec.Code)
 		}
 	}
+}
+
+// withEdgeLine is sdk with its whole edge line replaced by line, as the test expects the
+// edge to serve it; the same words elsewhere (a comment) stay.
+func withEdgeLine(sdk []byte, line string) []byte {
+	lines := bytes.Split(sdk, []byte("\n"))
+	for i, l := range lines {
+		if string(l) == sdkEdgeLine {
+			lines[i] = []byte(line)
+		}
+	}
+
+	return bytes.Join(lines, []byte("\n"))
 }
 
 // THE SDK'S LINE FOR ITS EDGE IS THERE ONCE, so every edge writes its origin into it; and
@@ -528,7 +541,8 @@ func TestTheSDKNamesTheEdgeThatServesIt(t *testing.T) {
 	// WHAT IS NOT EXACTLY AN ORIGIN NAMES NO EDGE, and the edge serves no views.
 	for _, bad := range []string{"", "https://edge.example/", "https://edge.example/path", "edge.example",
 		`https://edge.example"</script>`, "ftp://edge.example", "https://user@edge.example", "https://edge.example:",
-		"https://Edge.example", "https://bücher.example"} {
+		"https://Edge.example", "https://bücher.example", "https://127.1", "https://a;b.example",
+		`https://a"b.example`, "https://edge.0x10"} {
 		if _, err := sdkFor(bad); err == nil {
 			t.Errorf("the SDK was written to name %q", bad)
 		}

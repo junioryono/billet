@@ -152,6 +152,10 @@
     // onMessage hears the frame say it is ready: from the frame's own window, at the
     // viewer's origin, with the port of the document that says it.
     function onMessage(ev) {
+      // A MESSAGE A BROWSER DELIVERED, never one a script on this page made up and dispatched.
+      if (ev.isTrusted === false) {
+        return;
+      }
       if (ended || ev.source !== frame.contentWindow || ev.origin !== origin) {
         return;
       }
@@ -195,10 +199,15 @@
 
     // onPort hears what the viewer says once it has its token.
     function onPort(ev) {
+      var d = ev.data;
+      // A VIEW ALREADY ENDED, ITS FRAME KEPT SHOWING WHY, still loses that frame when its
+      // document goes, so no page that replaced it waits for a token; nothing more is told.
       if (ended) {
+        if (d && d.departed === true) {
+          dropFrame();
+        }
         return;
       }
-      var d = ev.data;
       if (!d || typeof d.type !== "string" || d.type.indexOf(PREFIX) !== 0) {
         return;
       }
@@ -231,12 +240,28 @@
         return;
       }
       emit({ type: "ended", why: why, code: typeof d.code === "number" ? d.code : 0 });
+      // ITS PORT STAYS, for its document's going alone; the rest is let go.
+      token = null;
+      win.clearTimeout(readyTimer);
+      win.clearTimeout(connectTimer);
+      win.removeEventListener("message", onMessage);
+    }
+
+    // dropFrame takes away a frame kept after its ending, and the port it was heard on.
+    function dropFrame() {
       release();
+      if (frame.parentNode) {
+        frame.parentNode.removeChild(frame);
+      }
     }
 
     // onPortClosed is the viewer's document gone without a word (its renderer died): where
     // a browser says so, the view has ended.
     function onPortClosed() {
+      if (ended) {
+        dropFrame();
+        return;
+      }
       finish("lost");
     }
 

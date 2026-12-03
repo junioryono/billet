@@ -319,6 +319,40 @@ func TestARefusalCountsOnlyChangesStillInTheMinute(t *testing.T) {
 	}
 }
 
+// A KEY'S CHANGE WHOSE STAMP DOES NOT READ COUNTS: it cannot be shown to have left the
+// minute, so five changes and a damaged one leave no room for a sixth.
+func TestAChangeWhoseStampDoesNotReadCounts(t *testing.T) {
+	r := newViewRig(t)
+	ctx := t.Context()
+
+	for i := range application.EmbedOriginChangesPerMinute - 1 {
+		*r.now = r.now.Add(time.Second)
+
+		if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID,
+			[]string{fmt.Sprintf("https://a%d.example", i)}, "application"); err != nil {
+			t.Fatalf("change %d: %v", i+1, err)
+		}
+	}
+
+	if err := r.a.db.Tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO application_events (id, at, kind, application_id, key_id, actor, `+
+			`detail) VALUES ('damaged', '', $1, $2, $3, 'application', 'x')`, application.EventEmbedOrigins, r.app.ID,
+			r.key.ID)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	*r.now = r.now.Add(time.Second)
+
+	_, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://next.example"},
+		"application")
+	if _, ok := errors.AsType[*application.Exceeded](err); !ok {
+		t.Errorf("five changes and one with a damaged stamp answered %v, want the bound's refusal", err)
+	}
+}
+
 // countKind is how many of events are of kind.
 func countKind(events []ApplicationEvent, kind string) int {
 	n := 0

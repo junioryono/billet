@@ -271,12 +271,28 @@ const TYPED_AS_TEXT = new Set(["date", "datetime-local", "month", "time", "week"
 // mirrorFor is the native field a viewer shows for the page's focused field (#1026):
 // its element and type, inputmode and autocomplete (each already held by the engine to
 // a closed vocabulary), and the words that label it; null when nothing typed is focused.
+// INPUT_MODES and AUTOFILL are the inputmode values and autocomplete tokens a mirrored
+// field takes, the engine's own vocabulary held again here, since the engine runs in the
+// guest; webauthn is not among them, as no passkey belongs to the control plane's origin.
+const INPUT_MODES = new Set(["none", "text", "decimal", "numeric", "tel", "search", "email", "url"]);
+const AUTOFILL = new Set(["on", "off", "shipping", "billing", "home", "work", "mobile", "fax", "pager",
+  "name", "honorific-prefix", "given-name", "additional-name", "family-name", "honorific-suffix",
+  "nickname", "username", "new-password", "current-password", "one-time-code", "organization-title",
+  "organization", "street-address", "address-line1", "address-line2", "address-line3",
+  "address-level4", "address-level3", "address-level2", "address-level1", "country", "country-name",
+  "postal-code", "cc-name", "cc-given-name", "cc-additional-name", "cc-family-name", "cc-number",
+  "cc-exp", "cc-exp-month", "cc-exp-year", "cc-csc", "cc-type", "transaction-currency",
+  "transaction-amount", "language", "bday", "bday-day", "bday-month", "bday-year", "sex", "url",
+  "photo", "tel", "tel-country-code", "tel-national", "tel-area-code", "tel-local", "tel-local-prefix",
+  "tel-local-suffix", "tel-extension", "email", "impp"]);
+
 export function mirrorFor(focus) {
   if (!focus || typeof focus.tag !== "string") {
     return null;
   }
-  const inputmode = typeof focus.inputmode === "string" ? focus.inputmode : "";
-  const autocomplete = typeof focus.autocomplete === "string" ? focus.autocomplete : "";
+  const inputmode = typeof focus.inputmode === "string" && INPUT_MODES.has(focus.inputmode) ? focus.inputmode : "";
+  const autocomplete = typeof focus.autocomplete === "string"
+    ? focus.autocomplete.split(" ").filter((t) => AUTOFILL.has(t)).join(" ") : "";
   if (focus.tag === "textarea" || focus.tag === "contenteditable") {
     return { element: "textarea", type: "", inputmode, autocomplete, label: "Type into the page's text area" };
   }
@@ -382,7 +398,11 @@ export class Mirror {
       return { send: null, backspace: false, reset: true };
     }
     this.composing = false;
-    return this.input(value, false);
+    const step = this.input(value, false);
+    // ONE SEND A COMPOSITION: the commit a browser may still write after its end (Safari's
+    // order) is the same text again, and is taken as it is for a discarded one.
+    this.discarding = "ended";
+    return step;
   }
 
   // input is the field's value after an input event. While a composition runs, the

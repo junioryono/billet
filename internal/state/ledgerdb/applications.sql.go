@@ -15,8 +15,7 @@ SELECT at
  WHERE application_id = $1
    AND kind = $2
    AND key_id <> ''
-   AND at > CAST($3 AS TEXT)
-   AND at <= CAST($4 AS TEXT)
+   AND ((at > CAST($3 AS TEXT) AND at <= CAST($4 AS TEXT)) OR LENGTH(at) <> 30)
  ORDER BY at DESC
  LIMIT CAST($5 AS BIGINT)
 `
@@ -33,7 +32,8 @@ type ApplicationKeyEventsSinceParams struct {
 // since and no later than until happened, newest first, bounded: a rate's window, read
 // in the transaction that would add to it. An operator's events name no key and are not
 // among them, and an event stamped after until (a clock since stepped back) counts
-// nothing.
+// nothing; one whose stamp is not billet's thirty-character form is among them, since
+// it cannot be shown to have left the window.
 func (q *Queries) ApplicationKeyEventsSince(ctx context.Context, arg ApplicationKeyEventsSinceParams) ([]string, error) {
 	rows, err := q.db.QueryContext(ctx, applicationKeyEventsSince,
 		arg.ApplicationID,

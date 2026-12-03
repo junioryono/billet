@@ -12,6 +12,7 @@
 
 import {
   Arm,
+  CLICK_SLOP,
   Clicks,
   KIND,
   Mirror,
@@ -303,14 +304,14 @@ export class LiveView {
       // of kind starts it empty, so a composition begun for one field is never sent to
       // the next.
       const changed = this.field.dataset.kind !== kindOf(want);
-      // A COMPOSITION BEGUN FOR AN EARLIER FIELD, or one already being dropped, is dropped
-      // to its end and its commit, however many times the field changes meanwhile.
-      const dropping = this.mirror.composing || !!this.mirror.discarding;
+      // A COMPOSITION UNDER WAY FOR THE LAST FIELD is dropped to its end and its commit; one
+      // already being dropped stays as it is (clearField carries it), never begun again.
+      const composing = this.mirror.composing;
       this.shape(this.field, want);
       this.field.dataset.kind = kindOf(want);
       if (changed) {
         this.clearField();
-        if (dropping) {
+        if (composing) {
           this.mirror.discard();
         }
       }
@@ -360,10 +361,10 @@ export class LiveView {
         return;
       }
       this.act(this.mirror.compositionEnd(field.value));
-      // A DISCARDED COMPOSITION'S COMMIT, if a browser writes one, comes before the person
-      // types again: the discard ends at their next key, or a second after its end at most.
-      const mirror = this.mirror;
-      setTimeout(() => mirror.settle(), 1000);
+      // A COMPOSITION'S TRAILING COMMIT, if a browser writes one, comes before the person
+      // types again: what waits for it ends at their next key, or a second after the
+      // composition's end at most, on the field's state as it is then.
+      setTimeout(() => this.mirror.settle(), 1000);
     });
     field.addEventListener("input", (ev) => live() && this.act(this.mirror.input(field.value, ev.isComposing)));
     field.addEventListener("keydown", (ev) => live() && this.mirrorKey(ev));
@@ -613,7 +614,7 @@ export class LiveView {
       const button = buttonName(ev.button);
       const clicks = this.clicks.press(button, ev.clientX, ev.clientY, clock(), this.meta);
       this.press = { id: ev.pointerId, target: { page: this.meta.page, doc: this.meta.doc }, at,
-        button, clicks, dropped: false };
+        button, clicks, dropped: false, x: ev.clientX, y: ev.clientY };
       ev.preventDefault();
       this.send(pointerFrame(this.press.target, "down", at, ev, { button, clicks }));
       return;
@@ -622,6 +623,10 @@ export class LiveView {
       ev.preventDefault();
       if (type === "up") {
         this.press = null;
+      }
+      // A PRESS THAT TRAVELLED IS A DRAG: the next press counts from one.
+      if (Math.abs(ev.clientX - press.x) > CLICK_SLOP || Math.abs(ev.clientY - press.y) > CLICK_SLOP) {
+        this.clicks.reset();
       }
       if (press.dropped) {
         return;
@@ -710,6 +715,12 @@ export class LiveView {
         }
       }
       if (points.length === 0) {
+        // A CONTACT THAT LEFT THE PICTURE is cancelled on the page, never ended there: a
+        // touch whose moves went unseen would read as a tap where it began.
+        if (type === "move" && this.remoteTouch) {
+          this.send(touchFrame(this.remoteTouch.target, "cancel", []));
+          this.remoteTouch = null;
+        }
         return;
       }
       if (type === "start") {
