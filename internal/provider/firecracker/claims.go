@@ -853,7 +853,7 @@ const defaultProcMountsPath = "/proc/mounts"
 func (p *Provider) cgroupExecDirs() (string, []string, error) {
 	// THE STOP'S PROVED ROOT (#1392): a view of a subtree would list none of them, and the
 	// lifecycle-only cleanup would read that as nothing left to remove.
-	root, _, err := p.cgroupRoot()
+	root, mount, err := p.cgroupRoot()
 	if err != nil {
 		return "", nil, err
 	}
@@ -870,6 +870,11 @@ func (p *Provider) cgroupExecDirs() (string, []string, error) {
 			return "", nil, fmt.Errorf("firecracker: inspect cgroup entry %s: %w", entry.Name(), err)
 		}
 		if info.IsDir() && strings.Contains(entry.Name(), "firecracker") {
+			// ON THE HIERARCHY, not mounted over: what is beneath it is what the jailer made.
+			if err := p.onTheHierarchy(filepath.Join(root, entry.Name()), mount); err != nil {
+				return "", nil, err
+			}
+
 			dirs = append(dirs, entry.Name())
 		}
 	}
@@ -914,9 +919,21 @@ func decodeMountPath(path string) string {
 func (p *Provider) removeCgroup(j jail) error {
 	// THE SAME PROVED ROOT AS THE STOP'S (#1392): a view that answered absent would read a
 	// cgroup removed that is not.
-	root, _, err := p.cgroupRoot()
+	root, mount, err := p.cgroupRoot()
 	if err != nil {
 		return err
+	}
+
+	// AND THE EXECUTABLE'S DIRECTORY AND THE CGROUP'S ON IT, where they are there: an
+	// absence read beneath a mount over either is no cgroup removed.
+	for _, dir := range []string{filepath.Join(root, j.execName), filepath.Join(root, j.execName, j.id)} {
+		if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+
+		if err := p.onTheHierarchy(dir, mount); err != nil {
+			return err
+		}
 	}
 
 	return p.removeCgroupAtFn(root, j)

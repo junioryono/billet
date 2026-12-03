@@ -840,7 +840,7 @@ func (p *Provider) start(
 	// NOTHING IS STARTED THAT COULD NOT BE STOPPED (#1392): a microVM is stopped only through
 	// its cgroup, on the hierarchy proved the host's, so a host where that cannot be proved
 	// runs none, rather than a microVM no teardown could ever release.
-	if _, _, err := p.cgroupRoot(); err != nil {
+	if err := p.stoppable(); err != nil {
 		return nil, fmt.Errorf("firecracker: %s is not started, since its microVM could not be stopped: %w",
 			spec.Name, err)
 	}
@@ -3115,8 +3115,10 @@ func (p *Provider) running(ctx context.Context, j jail) (bool, error) {
 // not running and not ended.
 //
 // A GONE SOCKET IS NOT AN EXITED PROCESS. Unlinking a Unix socket leaves its
-// listener and the guest running, so `ended` needs the pid file to name a
-// process that /proc proves is no longer this jail's VMM (vmmExited).
+// listener and the guest running, so `ended` needs the VMM's cgroup emptied, or
+// gone since a boot (cgroupKnown, #1392); only a VMM there never was a cgroup for
+// is ended by its pid file naming a process that /proc proves is no longer this
+// jail's VMM (vmmExited).
 func (p *Provider) runState(ctx context.Context, j jail) (bool, bool, error) {
 	res, err := resourcesOf(j)
 	if err != nil {

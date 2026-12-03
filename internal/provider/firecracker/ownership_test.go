@@ -834,8 +834,9 @@ func TestOwnerOnlyRecoveryPreservesAuthorityWhenTheCgroupHierarchyIsUnverifiable
 			}
 			h.p.procMountInfoPath = mountinfo
 
-			if _, err := h.p.List(t.Context()); err == nil {
-				t.Fatal("List retired legacy authority without a verifiable cgroup-v2 hierarchy")
+			if _, err := h.p.List(t.Context()); err == nil ||
+				(name == "a subtree's mount" && !errors.Is(err, errNotTheHierarchy)) {
+				t.Fatalf("List = %v without a verifiable cgroup-v2 hierarchy, want refused", err)
 			}
 			if _, err := os.Stat(h.p.lifecycleFile(theInstance)); err != nil {
 				t.Fatalf("unverifiable cgroup hierarchy retired lifecycle authority: %v", err)

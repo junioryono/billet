@@ -141,29 +141,43 @@ func TestTheCgroupIsReadAndKilledAtTheRecordsPath(t *testing.T) {
 	h := newHarness(t)
 	j := h.p.jailFor(theInstance)
 
-	// A MOUNT POINT THE KERNEL ESCAPES (a space) AND ONE IT DOES NOT (a no-break space, which
-	// strings.Fields would split on), behind a line that is not cgroup2's.
+	// A MOUNT POINT WITH A NO-BREAK SPACE, which the kernel does not escape and strings.Fields
+	// would split on, behind a line that is not cgroup2's and a cgroup2 line the jailer's
+	// pattern skips for its source.
 	const noBreakSpace = "\u00a0"
 
-	hierarchy := filepath.Join(t.TempDir(), "cg"+noBreakSpace+"roup x")
+	hierarchy := filepath.Join(t.TempDir(), "cg"+noBreakSpace+"roup")
 	if err := os.MkdirAll(hierarchy, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	escaped := strings.ReplaceAll(hierarchy, " ", `\040`)
 	mountinfo := filepath.Join(t.TempDir(), "mountinfo")
 
-	mount := func(root string) {
+	table := func(root, point string) {
 		t.Helper()
 
 		lines := "34 48 0:29 / /run rw,nosuid,nodev shared:13 - tmpfs tmpfs rw\n" +
-			"47 44 0:30 " + root + " " + escaped + " rw,nosuid - cgroup2 cgroup2 rw\n"
+			"52 44 0:30 / /elsewhere rw,nosuid - cgroup2 Cgroup2 rw\n" +
+			"47 44 0:30 " + root + " " + point + " rw,nosuid - cgroup2 cgroup2 rw\n"
 		if err := os.WriteFile(mountinfo, []byte(lines), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 
+	mount := func(root string) {
+		t.Helper()
+
+		table(root, hierarchy)
+	}
+
 	h.p.procMountInfoPath = mountinfo
+
+	// A MOUNT POINT THE KERNEL ESCAPED IS ONE THE JAILER WOULD NOT DECODE.
+	table("/", strings.ReplaceAll(filepath.Join(t.TempDir(), "cg roup"), " ", `\040`))
+
+	if _, _, err := h.p.cgroupRoot(); !errors.Is(err, errNotTheHierarchy) {
+		t.Fatalf("an escaped cgroup2 mount point = %v, want refused", err)
+	}
 
 	// A MOUNT OF A SUBTREE IS NOT THE HOST'S WHOLE HIERARCHY.
 	mount("/tenant")
@@ -175,13 +189,7 @@ func TestTheCgroupIsReadAndKilledAtTheRecordsPath(t *testing.T) {
 	// NOR IS A CGROUP NAMESPACE OF THIS PROCESS'S OWN, whatever /proc/1's is.
 	mount("/")
 
-	h.p.cgroupNS = func(path string) (string, error) {
-		if path == "/proc/self/ns/cgroup" {
-			return "cgroup:[4026532999]", nil
-		}
-
-		return "cgroup:[4026532999]", nil
-	}
+	h.p.cgroupNS = func(string) (string, error) { return "cgroup:[4026532999]", nil }
 
 	if state, err := h.p.cgroupStateOf(j); !errors.Is(err, errNotTheHierarchy) {
 		t.Fatalf("a cgroup read from a namespace of this process's own = %v, %v, want refused", state, err)
@@ -258,12 +266,18 @@ func TestTheCgroupIsReadAndKilledAtTheRecordsPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A CGROUP'S DIRECTORY MOUNTED OVER IS NOT READ AS THE CGROUP, NOR KILLED.
-	shadowed[dir] = 99
+	// A CGROUP'S DIRECTORY, OR ITS EVENTS, MOUNTED OVER IS NOT READ AS THE CGROUP, NOR KILLED.
+	for _, over := range []string{dir, filepath.Join(dir, "cgroup.events")} {
+		shadowed[over] = 99
 
-	if state, err := h.p.cgroupStateOf(j); !errors.Is(err, errNotTheHierarchy) {
-		t.Fatalf("a cgroup read through its directory mounted over = %v, %v, want refused", state, err)
+		if state, err := h.p.cgroupStateOf(j); !errors.Is(err, errNotTheHierarchy) {
+			t.Fatalf("a cgroup read with %s mounted over = %v, %v, want refused", over, state, err)
+		}
+
+		delete(shadowed, over)
 	}
+
+	shadowed[dir] = 99
 
 	if err := h.p.killCgroup(j); !errors.Is(err, errNotTheHierarchy) {
 		t.Fatalf("a kill through a cgroup's directory mounted over = %v, want refused", err)
@@ -283,6 +297,19 @@ func TestTheCgroupIsReadAndKilledAtTheRecordsPath(t *testing.T) {
 	if err := os.WriteFile(kill, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+
+	// NOR ITS cgroup.kill.
+	shadowed[kill] = 99
+
+	if err := h.p.killCgroup(j); !errors.Is(err, errNotTheHierarchy) {
+		t.Fatalf("a kill through a cgroup.kill mounted over = %v, want refused", err)
+	}
+
+	if raw, err := os.ReadFile(kill); err != nil || len(raw) != 0 {
+		t.Fatalf("a refused kill wrote %q, %v", raw, err)
+	}
+
+	delete(shadowed, kill)
 
 	if err := h.p.killCgroup(j); err != nil {
 		t.Fatalf("killCgroup: %v", err)
@@ -388,13 +415,9 @@ func TestACgroupGoneSinceItsKillHoldsEveryRetry(t *testing.T) {
 	h := newHarness(t)
 	h.launch(t)
 
-	var (
-		killed bool
-		reads  int
-	)
+	var killed bool
 
 	h.p.cgroupStateFn = func(jail) (cgroupState, error) {
-		reads++
 		if !killed {
 			return cgroupPopulated, nil
 		}
@@ -496,11 +519,15 @@ func TestACgroupGoneSinceABootIsItsVMMsEnd(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		recorded string
+		link     bool
 		released bool
 	}{
-		"an earlier boot":  {recorded: anotherBoot, released: true},
-		"this boot":        {recorded: thisBoot},
-		"no boot it names": {recorded: "x"},
+		"an earlier boot":                {recorded: anotherBoot, released: true},
+		"this boot":                      {recorded: thisBoot},
+		"no boot it names":               {recorded: "x"},
+		"one of a boot id's length only": {recorded: "zzzzzzzz-zzzz-4zzz-8zzz-zzzzzzzzzzzz"},
+		"this boot in upper case":        {recorded: strings.ToUpper(thisBoot)},
+		"a link":                         {link: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -510,17 +537,32 @@ func TestACgroupGoneSinceABootIsItsVMMsEnd(t *testing.T) {
 
 			j := h.p.jailFor(theInstance)
 
-			// WHAT A REBOOT LEAVES: the jail on disk with billet's record of its cgroup, no
-			// cgroup, a socket nothing answers and a pid file that says nothing usable.
-			if err := os.WriteFile(filepath.Join(j.dir(), hadCgroupFile), []byte(tc.recorded+"\n"), 0o600); err != nil {
+			// WHAT A REBOOT LEAVES: the jail on disk with billet's record of its cgroup and no
+			// cgroup. A VMM that is held leaves no pid file and no socket, so only the record
+			// holds it: the pid file's word would be a VMM never started.
+			mark := filepath.Join(j.dir(), hadCgroupFile)
+			if err := os.Remove(mark); err != nil && !errors.Is(err, os.ErrNotExist) {
 				t.Fatal(err)
 			}
 
-			if err := os.WriteFile(j.pidFile(), []byte("x"), 0o600); err != nil {
+			if tc.link {
+				if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), mark); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(mark, []byte(tc.recorded+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 
 			if err := os.Remove(j.socket()); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+
+			if tc.released {
+				// A PID FILE THAT SAYS NOTHING USABLE, which would hold the destroy alone.
+				if err := os.WriteFile(j.pidFile(), []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Remove(j.pidFile()); err != nil && !errors.Is(err, os.ErrNotExist) {
 				t.Fatal(err)
 			}
 
@@ -765,4 +807,141 @@ func TestALaunchIsRefusedWhereItsVMMCouldNotBeStopped(t *testing.T) {
 	if cloned != 0 {
 		t.Fatalf("a refused launch cloned %d root disks", cloned)
 	}
+}
+
+// AN EMPTY CGROUP IS RECORDED TOO (#1392): a teardown that found its VMM ended, failed after,
+// and is retried after a boot took the cgroup goes on, rather than read a pid file the VMM
+// left.
+func TestAnEmptyCgroupIsRecordedForARetryAfterABoot(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	h.putCgroup(theInstance, &fakeCgroup{})
+
+	h.disk.mu.Lock()
+	h.disk.discardErr = errors.New("ceph: timed out")
+	h.disk.mu.Unlock()
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err == nil {
+		t.Fatal("a Destroy whose discard failed succeeded")
+	}
+
+	// THE BOOT: the cgroup gone, another boot id, and a pid file that says nothing usable.
+	h.mu.Lock()
+	delete(h.cgroups, theInstance)
+	h.mu.Unlock()
+
+	if err := os.WriteFile(h.p.bootIDPath, []byte(anotherBoot+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(h.p.jailFor(theInstance).pidFile(), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h.disk.mu.Lock()
+	h.disk.discardErr = nil
+	h.disk.mu.Unlock()
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("the retry after a boot: %v", err)
+	}
+}
+
+// A GUARD THAT SAW ITS CGROUP HOLD A PROCESS DOES NOT FORGET IT (#1392): a second read that
+// finds the cgroup gone, with no record, would let a pid file the VMM removed say it never
+// started.
+func TestTheGuardKeepsWhatItsCgroupFirstSaid(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+	for _, path := range []string{j.pidFile(), j.socket()} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+
+	var reads int
+
+	h.p.cgroupStateFn = func(jail) (cgroupState, error) {
+		reads++
+		if reads == 1 {
+			return cgroupPopulated, nil
+		}
+
+		return cgroupAbsent, nil
+	}
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.p.notExecuting(t.Context(), j, res); err == nil {
+		t.Fatalf("the guard passed a VMM its cgroup held when first read (%d reads)", reads)
+	}
+}
+
+// A CGROUP'S REMOVAL READS ITS ABSENCE ONLY ON THE HIERARCHY (#1392): beneath an executable's
+// directory mounted over, an rmdir that finds nothing has removed nothing.
+func TestACgroupsRemovalRefusesADirectoryMountedOver(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	j := h.p.jailFor(theInstance)
+
+	execDir := filepath.Join(cgroupBaseOf(t, h), j.execName)
+	if err := os.MkdirAll(execDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	h.p.mountIDFn = func(path string) (uint64, error) {
+		if path == execDir {
+			return 99, nil
+		}
+
+		return 47, nil
+	}
+
+	if err := h.p.removeCgroup(j); !errors.Is(err, errNotTheHierarchy) {
+		t.Fatalf("a cgroup's removal beneath a directory mounted over = %v, want refused", err)
+	}
+
+	if _, _, err := h.p.cgroupExecDirs(); !errors.Is(err, errNotTheHierarchy) {
+		t.Fatalf("a listing of executables' directories with one mounted over = %v, want refused", err)
+	}
+}
+
+// NOTHING IS STARTED WITHOUT A BOOT TO RECORD, OR A KERNEL THAT KILLS A CGROUP WHOLE (#1392).
+func TestALaunchIsRefusedWithoutWhatItsStopNeeds(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no boot id", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.p.bootIDPath = filepath.Join(t.TempDir(), "missing")
+
+		if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || !strings.Contains(err.Error(), "boot") {
+			t.Fatalf("a launch with no boot id to record = %v, want refused", err)
+		}
+	})
+
+	t.Run("no cgroup.kill", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		if err := os.MkdirAll(filepath.Join(cgroupBaseOf(t, h), h.p.execName), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || !strings.Contains(err.Error(), "cgroup.kill") {
+			t.Fatalf("a launch on a kernel with no cgroup.kill = %v, want refused", err)
+		}
+	})
 }

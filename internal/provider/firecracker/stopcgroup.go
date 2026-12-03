@@ -5,12 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/junioryono/billet/internal/durablefile"
 )
 
 // cgroupState is what a microVM's cgroup says of its processes.
@@ -78,8 +82,10 @@ func (p *Provider) cgroupRoot() (string, uint64, error) {
 
 		// SPLIT ON THE KERNEL'S OWN SEPARATOR, a space: it escapes only space, tab, newline and
 		// backslash in a path, and strings.Fields would also split on any other Unicode space.
+		// THE LINE THE JAILER TAKES: its pattern (v1.16.1) skips a cgroup2 mount whose source
+		// is not lower-case letters and 2s, so this does too.
 		fields, fs := strings.Split(head, " "), strings.Split(tail, " ")
-		if len(fields) < 5 || fs[0] != "cgroup2" {
+		if len(fields) < 5 || len(fs) < 2 || fs[0] != "cgroup2" || !jailerSource.MatchString(fs[1]) {
 			continue
 		}
 
@@ -89,6 +95,13 @@ func (p *Provider) cgroupRoot() (string, uint64, error) {
 		}
 
 		root := decodeMountPath(fields[4])
+
+		// A MOUNT POINT THE KERNEL ESCAPED is one the jailer reads undecoded, so the cgroups it
+		// makes are not beneath the path this would prove.
+		if root != fields[4] {
+			return "", 0, fmt.Errorf("firecracker: the cgroup2 mount point %q is escaped, which the jailer "+
+				"would not decode: %w", fields[4], errNotTheHierarchy)
+		}
 
 		if fields[3] != "/" {
 			return "", 0, fmt.Errorf("firecracker: the cgroup2 mount at %s is of %s, not of the hierarchy's "+
@@ -130,36 +143,101 @@ func (p *Provider) onTheHierarchy(path string, mount uint64) error {
 	return nil
 }
 
+// jailerSource is the source the jailer's pattern accepts on a cgroup mount's line.
+var jailerSource = regexp.MustCompile(`^[a-z2]*$`)
+
+// stoppable is whether a microVM started now could be stopped: the hierarchy proved the
+// host's, this executable's directory on it where it is there, and a boot to record.
+func (p *Provider) stoppable() error {
+	root, mount, err := p.cgroupRoot()
+	if err != nil {
+		return err
+	}
+
+	// AND A KERNEL THAT KILLS A CGROUP WHOLE (5.14), asked of this executable's cgroup, the
+	// first beneath the root (which has no cgroup.kill), once a jailer has made it.
+	if dir := filepath.Join(root, p.execName); !errors.Is(lstatErr(dir), os.ErrNotExist) {
+		if err := p.onTheHierarchy(dir, mount); err != nil {
+			return err
+		}
+
+		if err := lstatErr(filepath.Join(dir, "cgroup.kill")); err != nil {
+			return fmt.Errorf("firecracker: %s has no cgroup.kill, which this kernel does not offer: %w", dir, err)
+		}
+	}
+
+	_, err = p.bootID()
+
+	return err
+}
+
+// lstatErr is os.Lstat's error alone.
+func lstatErr(path string) error {
+	_, err := os.Lstat(path)
+
+	return err
+}
+
 // errNotTheHierarchy says a cgroup2 mount is not the host's whole hierarchy.
 var errNotTheHierarchy = errors.New("not the host's cgroup2 hierarchy")
 
 // hadCgroupFile, in a jail's directory (root's, never the VMM's), says billet found its VMM's
-// cgroup and asked it killed, and in which boot: a cgroup gone since in the same boot is one
+// cgroup, emptied or to be killed, and in which boot: a cgroup gone since in the same boot is one
 // something else removed, never a VMM that had none, and one gone since a boot is gone with
 // every process the host ran before it.
 const hadCgroupFile = "billet-cgroup"
 
-// bootID is this boot's id, which the kernel draws at each boot.
-func (p *Provider) bootID() (string, error) {
-	raw, err := os.ReadFile(p.bootIDPath)
+// bootIDGrammar is a boot id as the kernel writes one: a version-4 UUID in lower case.
+var bootIDGrammar = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+// readBootID reads a boot id from path, refusing a link and anything the kernel would not
+// write: a value that only looks like another boot's must never be read as one.
+func readBootID(path string) (string, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return "", fmt.Errorf("firecracker: read this boot's id: %w", err)
+		return "", err
 	}
 
-	id := strings.TrimSpace(string(raw))
-	if len(id) != 36 {
-		return "", fmt.Errorf("firecracker: %s does not hold a boot id", p.bootIDPath)
+	raw := make([]byte, 64)
+	n, err := io.ReadFull(f, raw)
+
+	if closeErr := f.Close(); closeErr != nil {
+		return "", closeErr
+	}
+
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+
+	// NOTHING IS NOTHING RECORDED, which the caller judges; anything else must be a boot id.
+	id := strings.TrimSuffix(string(raw[:n]), "\n")
+	if id != "" && !bootIDGrammar.MatchString(id) {
+		return "", fmt.Errorf("%s does not hold a boot id", path)
+	}
+
+	return id, nil
+}
+
+// bootID is this boot's id, which the kernel draws at each boot.
+func (p *Provider) bootID() (string, error) {
+	id, err := readBootID(p.bootIDPath)
+	if err == nil && id == "" {
+		err = errors.New("it is empty")
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("firecracker: read this boot's id: %w", err)
 	}
 
 	return id, nil
 }
 
 // cgroupMark reads j's hadCgroupFile: whether billet found j's VMM's cgroup, and if it did,
-// whether that was in this boot. One that cannot be read, or that names no boot, is
-// could-not-tell.
+// whether that was in this boot. None, or the empty one its claim made, is no cgroup found;
+// one that cannot be read, is a link, or holds anything but a boot id is could-not-tell.
 func (p *Provider) cgroupMark(j jail) (bool, bool, error) {
-	raw, err := os.ReadFile(filepath.Join(j.dir(), hadCgroupFile))
-	if errors.Is(err, os.ErrNotExist) {
+	recorded, err := readBootID(filepath.Join(j.dir(), hadCgroupFile))
+	if errors.Is(err, os.ErrNotExist) || (err == nil && recorded == "") {
 		return false, false, nil
 	}
 
@@ -172,13 +250,52 @@ func (p *Provider) cgroupMark(j jail) (bool, bool, error) {
 		return false, false, err
 	}
 
-	recorded := strings.TrimSpace(string(raw))
-	if len(recorded) != len(now) {
-		return false, false, fmt.Errorf("firecracker: the record that the microVM %s had a cgroup names no boot",
-			j.id)
+	return true, recorded == now, nil
+}
+
+// markCgroup records in j's directory that billet found its VMM's cgroup in this boot, and
+// syncs it.
+//
+// INTO THE FILE THE CLAIM MADE, never a new one: a VMM that escaped its chroot can use up
+// the inodes of the filesystem its jail is on, and a record that needed one would then keep
+// every VMM there from being killed. One small write at its start, synced, leaves it empty
+// (no cgroup found, the pid file's word after the boot a crash is) or whole. A jail from
+// before the claim made it gets one installed whole.
+func (p *Provider) markCgroup(j jail) error {
+	boot, err := p.bootID()
+	if err != nil {
+		return fmt.Errorf("firecracker: record that the microVM %s has a cgroup: %w", j.id, err)
 	}
 
-	return true, recorded == now, nil
+	path := filepath.Join(j.dir(), hadCgroupFile)
+
+	f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, err := (durablefile.Installer{}).Install(j.dir(), hadCgroupFile, 0o600, func(w io.Writer) error {
+			_, err := io.WriteString(w, boot+"\n")
+
+			return err
+		}); err != nil {
+			return fmt.Errorf("firecracker: record that the microVM %s has a cgroup: %w", j.id, err)
+		}
+
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("firecracker: open the record of the microVM %s's cgroup: %w", j.id, err)
+	}
+
+	_, err = f.WriteAt([]byte(boot+"\n"), 0)
+	if err == nil {
+		err = f.Sync()
+	}
+
+	if err = errors.Join(err, f.Close()); err != nil {
+		return fmt.Errorf("firecracker: record that the microVM %s has a cgroup: %w", j.id, err)
+	}
+
+	return nil
 }
 
 // cgroupStateOf reads j's cgroup's cgroup.events. A file that cannot be read, or that says
@@ -214,9 +331,11 @@ func (p *Provider) cgroupStateOf(j jail) (cgroupState, error) {
 		return 0, fmt.Errorf("firecracker: read the cgroup of %s: %w", j.id, err)
 	}
 
-	// WHAT WAS READ IS THE HIERARCHY'S, NOT A MOUNT OVER THE CGROUP'S DIRECTORY.
-	if err := p.onTheHierarchy(dir, mount); err != nil {
-		return 0, err
+	// WHAT WAS READ IS THE HIERARCHY'S, NOT A MOUNT OVER THE CGROUP'S DIRECTORY OR ITS FILE.
+	for _, path := range []string{dir, filepath.Join(dir, "cgroup.events")} {
+		if err := p.onTheHierarchy(path, mount); err != nil {
+			return 0, err
+		}
 	}
 
 	return parseCgroupEvents(raw)
@@ -256,7 +375,16 @@ func (p *Provider) killCgroup(j jail) error {
 		return err
 	}
 
-	f, err := os.OpenFile(filepath.Join(dir, "cgroup.kill"), os.O_WRONLY|syscall.O_NOFOLLOW, 0)
+	kill := filepath.Join(dir, "cgroup.kill")
+
+	f, err := os.OpenFile(kill, os.O_WRONLY|syscall.O_NOFOLLOW, 0)
+	if err == nil {
+		// THE FILE OPENED IS THE HIERARCHY'S, not one mounted over it.
+		if err := p.onTheHierarchy(kill, mount); err != nil {
+			return errors.Join(err, f.Close())
+		}
+	}
+
 	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("firecracker: %s has no cgroup.kill, which this kernel does not offer, so the "+
 			"microVM %s cannot be killed as a group: %w", dir, j.id, err)
@@ -281,6 +409,12 @@ func (p *Provider) killCgroup(j jail) error {
 // and the teardown stops.
 func (p *Provider) stopVMMByCgroup(ctx context.Context, j jail, observe bool, state cgroupState) error {
 	if state == cgroupEmpty {
+		// RECORDED TOO, so a teardown that fails after this and is retried after a boot, which
+		// takes the cgroup, does not fall back to a pid file the VMM left.
+		if err := p.markCgroup(j); err != nil {
+			return err
+		}
+
 		if observe {
 			p.noteEndedFirst(j)
 		}
@@ -294,18 +428,12 @@ func (p *Provider) stopVMMByCgroup(ctx context.Context, j jail, observe bool, st
 
 	// BEFORE THE KILL, so a destroy retried after it finds billet's mark and does not count
 	// the guest as having ended first; and that it had a cgroup, in this boot, so a retry that
-	// finds it gone holds rather than read the VMM by its chroot. Not synced: a crash that loses
-	// it is a boot, which ends the VMM, and the pid file's word is then the truth.
+	// finds it gone holds rather than read the VMM by its chroot.
+	if err := p.markCgroup(j); err != nil {
+		return err
+	}
+
 	p.markStopping(j)
-
-	boot, err := p.bootID()
-	if err != nil {
-		return fmt.Errorf("firecracker: record that the microVM %s has a cgroup: %w", j.id, err)
-	}
-
-	if err := os.WriteFile(filepath.Join(j.dir(), hadCgroupFile), []byte(boot+"\n"), 0o600); err != nil {
-		return fmt.Errorf("firecracker: record that the microVM %s has a cgroup: %w", j.id, err)
-	}
 
 	if err := p.cgroupKillFn(j); err != nil {
 		return err
