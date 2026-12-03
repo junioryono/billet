@@ -630,11 +630,21 @@ var diagnosisValues = map[string]*regexp.Regexp{
 	"agent pane pid dead status": regexp.MustCompile(`^(pid=[0-9]+ dead=[01] status=[0-9]*( |$))*$`),
 	"runner processes":           regexp.MustCompile(`^[0-9]*$`),
 	"agents running":             regexp.MustCompile(`^[0-9]*$`),
-	"agent unit": regexp.MustCompile(
-		`^((result|execmainstatus|activestate|substate)=[a-z0-9]*( |$))*$`),
-	"settle marker":   regexp.MustCompile(`^([0-9]+( (idle|owed))?)?$`),
-	"debug logs kept": regexp.MustCompile(`^[0-9]*$`),
+	"agent unit":                 regexp.MustCompile(`^((` + unitFields + `)( |$))*$`),
+	"settle marker":              regexp.MustCompile(`^([0-9]+( (idle|owed))?)?$`),
+	"debug logs kept":            regexp.MustCompile(`^[0-9]*$`),
 }
+
+// unitFields is each field of the agent's unit guestDiagnosis keeps and the values systemd
+// gives it, lower-cased and with their hyphens removed as the diagnosis prints them: an exit
+// status in digits, and each state from systemd's own fixed set for a service.
+const unitFields = `execmainstatus=[0-9]+` +
+	`|result=(success|exitcode|signal|coredump|timeout|resources|startlimithit|oomkill|protocol|watchdog|` +
+	`corelimithit|unset)` +
+	`|activestate=(active|inactive|failed|activating|deactivating|reloading|maintenance|refreshing)` +
+	`|substate=(dead|condition|startpre|start|startpost|running|exited|reload|stop|stopwatchdog|stopsigterm|` +
+	`stopsigkill|stoppost|finalwatchdog|finalsigterm|finalsigkill|failed|deadbeforeautorestart|` +
+	`failedbeforeautorestart|deadresourcespinned|autorestart|autorestartqueued|cleaning)`
 
 // diagnosisLines is what of out is guestDiagnosis's own lines, each label held to its own
 // value's grammar here as well, and how many others there were, never their text: the
@@ -689,6 +699,8 @@ func TestTheDiagnosisLogsOnlyValuesInTheirGrammar(t *testing.T) {
 		"Open https://claude.ai/oauth/authorize?code=true to sign in",
 		"== runner processes: private conversation text (status 0)",
 		"== agent unit: result=success token=abc (status 0)",
+		"== agent unit: execmainstatus=privateconversation (status 0)",
+		"== agent unit: activestate=somethingelse (status 0)",
 		"== a label of its own: 1 (status 0)",
 		"END-abc 0",
 	}, "\n")
@@ -703,13 +715,14 @@ func TestTheDiagnosisLogsOnlyValuesInTheirGrammar(t *testing.T) {
 		}
 	}
 
-	for _, dropped := range []string{"BEGIN", "oauth", "private conversation", "token=", "a label of its own", "END-"} {
+	for _, dropped := range []string{"BEGIN", "oauth", "private conversation", "token=", "a label of its own", "END-",
+		"privateconversation", "somethingelse"} {
 		if strings.Contains(got, dropped) {
 			t.Errorf("the diagnosis logged %q:\n%s", dropped, got)
 		}
 	}
 
-	if !strings.HasSuffix(got, "(6 other lines of the terminal not shown)") {
+	if !strings.HasSuffix(got, "(8 other lines of the terminal not shown)") {
 		t.Errorf("the diagnosis counted the other lines wrongly:\n%s", got)
 	}
 }
