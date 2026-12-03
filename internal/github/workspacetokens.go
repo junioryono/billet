@@ -473,8 +473,9 @@ func (w WorkspaceTokens) proveGrantee(ctx context.Context, req WorkspaceRequest,
 
 	login, err := w.login(ctx, req.UserID)
 	if errors.Is(err, ErrNoWriteAccess) {
-		// NO SUCH USER, OR AN ACCOUNT THAT IS NOT A PERSON, reads nothing either.
-		return ReadProof{}, fmt.Errorf("%w: %w", refusal, err)
+		// NO SUCH USER, OR AN ACCOUNT THAT IS NOT A PERSON, reads nothing either, whichever
+		// proof asked: a caller keeping GitHub's word drops their reading and their writing.
+		return ReadProof{}, fmt.Errorf("%w: %w: %w", refusal, ErrNoReadAccess, err)
 	}
 	if err != nil {
 		return ReadProof{}, err

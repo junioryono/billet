@@ -261,10 +261,12 @@ func TestAnOperatorRevokesAShareAndAnEndedWorkspaceIsSharedWithNobody(t *testing
 	}
 }
 
-// A LOGIN RENAMED AND TAKEN CAN NAME TWO PEOPLE: a new share by a login the workspace is
-// already shared under, for another id, is refused naming both, since the owner may mean
-// either; a re-share of the one by id records their new login, and then a revocation by
-// that login revokes neither, and names their ids; one by GitHub's id revokes the one meant.
+// A LOGIN RENAMED AND TAKEN CAN NAME TWO PEOPLE: a share by a login the workspace is already
+// shared under for another id is refused naming both, whether the one it names now is shared
+// already or not, since the owner may mean either, and sharing again with the one recorded
+// under their new login settles it. A ledger holding two shares under one login (as one
+// written before that refusal may) revokes neither by that login, and names their ids; a
+// revocation by GitHub's id revokes the one meant.
 func TestARevocationByALoginTwoPeopleHeldRevokesNeither(t *testing.T) {
 	a, epoch := newWorkspaceAllocator(t)
 	g := publishedGolden(t, a, epoch)
@@ -291,13 +293,44 @@ func TestARevocationByALoginTwoPeopleHeldRevokesNeither(t *testing.T) {
 		t.Fatalf("a refused share changed the shares: %+v, %v", shares, err)
 	}
 
-	// BOB IS NOW CALLED ALICE, and is shared by his id: his record takes the new login.
+	// BOB, SHARED ALREADY, NOW HOLDS ALICE'S OLD LOGIN: the owner asking a collaborator share
+	// for "alice" may mean her, and Bob is not promoted on the guess.
 	if _, err := a.ShareWorkspace(ctx, shareOf(ws, 1002, "bob", workspace.RoleViewer)); err != nil {
 		t.Fatalf("share with 1002: %v", err)
 	}
 
+	_, err = a.ShareWorkspace(ctx, shareOf(ws, 1002, "alice", workspace.RoleCollaborator))
+	if !errors.Is(err, ErrShareRefused) || !strings.Contains(err.Error(), "GitHub user 1003") {
+		t.Fatalf("a re-share under a login recorded for another id = %v, want ErrShareRefused", err)
+	}
+
+	if shares, err := a.WorkspaceShares(ctx, ws.ID); err != nil || len(shares) != 2 ||
+		shares[0].GranteeID != 1002 && shares[1].GranteeID != 1002 {
+		t.Fatalf("the shares after a refused re-share: %+v, %v", shares, err)
+	} else {
+		for _, s := range shares {
+			if s.GranteeID == 1002 && (s.Role != workspace.RoleViewer || s.GranteeLogin != "bob") {
+				t.Fatalf("a refused re-share changed Bob's share: %+v", s)
+			}
+		}
+	}
+
+	// ALICE SHARED AGAIN UNDER HER NEW LOGIN settles which "alice" is which.
+	if _, err := a.ShareWorkspace(ctx, shareOf(ws, 1003, "alice2", workspace.RoleCollaborator)); err != nil {
+		t.Fatalf("re-share with 1003 under her new login: %v", err)
+	}
+
 	if _, err := a.ShareWorkspace(ctx, shareOf(ws, 1002, "alice", workspace.RoleViewer)); err != nil {
-		t.Fatalf("re-share with 1002 under a new login: %v", err)
+		t.Fatalf("re-share with 1002 under his new login once it names nobody else: %v", err)
+	}
+
+	// A LEDGER HOLDING TWO SHARES UNDER ONE LOGIN, as one written before the refusal may.
+	if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE workspace_shares SET grantee_login = 'alice' WHERE grantee_id = 1003`)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	_, err = a.UnshareWorkspace(ctx, UnshareRequest{WorkspaceID: ws.ID, OwnerID: ws.OwnerID, Actor: "octocat",

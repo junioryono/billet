@@ -249,6 +249,9 @@ func (e *edgeAttach) prove(ctx context.Context, ws workspace.Workspace, shared b
 		return nil
 	case errors.Is(err, workspacectl.ErrNoWriteProof):
 		return refuseAttachNoProof
+	case errors.Is(err, ErrWorkspacesAppAmbiguous):
+		// WHICH APP TO ASK IS THE CONFIGURATION'S AMBIGUITY, which says nothing of the owner.
+		return refuseAttachUnproved
 	case errors.Is(err, workspacectl.ErrNotProved) && errors.Is(err, github.ErrNoWriteAccess) && shared:
 		return refuseAttachOwnerNotProved
 	case errors.Is(err, workspacectl.ErrNotProved) && errors.Is(err, github.ErrNoWriteAccess):

@@ -529,7 +529,20 @@ func (s *Server) recheckWhileOpen(ctx context.Context, cancel context.CancelFunc
 				ps.refreshed(b, s.opts.Now())
 			case status == statusUnasked &&
 				s.opts.Now().Sub(time.Unix(0, b.proved.Load())) < previewShareStale:
+			case status == statusUnasked:
+				cancel()
+
+				return
+			case status == http.StatusServiceUnavailable:
+				// COULD NOT TELL: nothing serves on the last proof until a recheck answers.
+				b.proved.Store(0)
+				cancel()
+
+				return
 			default:
+				// A GRANT GONE, OR A WORKSPACE MOVED, ends everything the binding opened, not
+				// only this stream: no other request on it serves from what GitHub refused.
+				ps.dropBinding(b)
 				cancel()
 
 				return
@@ -991,10 +1004,16 @@ func (s *Server) recheckShare(ctx context.Context, ps *previewSession, g *webaut
 	case status == http.StatusOK:
 		// ENDED OR REPLACED MEANWHILE: bound again, or the session's end said.
 		return nil, 0, true
-	case status == statusUnasked && age < previewShareStale:
+	case status == statusUnasked && s.opts.Now().Sub(time.Unix(0, b.proved.Load())) < previewShareStale:
 		// NOT ASKED, NOT REFUSED: GitHub said yes lately, and is asked again next time.
 		return b, http.StatusOK, false
-	case status == statusUnasked || status == http.StatusServiceUnavailable:
+	case status == http.StatusServiceUnavailable:
+		// A RECHECK THAT COULD NOT TELL leaves nothing to serve on: until one answers, no
+		// request takes the last proof as standing.
+		b.proved.Store(0)
+
+		return nil, http.StatusServiceUnavailable, false
+	case status == statusUnasked:
 		return nil, http.StatusServiceUnavailable, false
 	}
 

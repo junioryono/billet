@@ -306,7 +306,7 @@ func TestAPreviewsBindingEndsWhenItsWorkspaceMovesOrStops(t *testing.T) {
 
 				go p.Run(ctx)
 
-				life, cancel := p.Bind(t.Context(), edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute,
+				life, cancel := p.Bind(t.Context(), edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute, Basis: edge.BasisOwner,
 					Ports: []uint16{3000}})
 				defer cancel()
 
@@ -343,7 +343,7 @@ func TestABindingMadeDuringAFailedReadEnds(t *testing.T) {
 
 		go p.Run(ctx)
 
-		_, first := p.Bind(t.Context(), edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute,
+		_, first := p.Bind(t.Context(), edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute, Basis: edge.BasisOwner,
 			Ports: []uint16{3000}})
 		defer first()
 
@@ -354,7 +354,7 @@ func TestABindingMadeDuringAFailedReadEnds(t *testing.T) {
 			l.during = func() {
 				ledger.set(func(l *previewLedgerFake) { l.during = nil })
 
-				life, cancel := p.Bind(t.Context(), edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute,
+				life, cancel := p.Bind(t.Context(), edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute, Basis: edge.BasisOwner,
 					Ports: []uint16{3000}})
 				t.Cleanup(cancel)
 
@@ -502,7 +502,7 @@ func TestTheBindingLoopReturnsAfterItsRead(t *testing.T) {
 		ledger := &previewLedgerFake{ws: aRunningPreviewWorkspace(), found: true, stuck: stuck}
 		p := newEdgePreviews(ledger, &previewStreamsFake{}, previewsConfigured(3000), discard())
 
-		_, cancel := p.Bind(t.Context(), edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute,
+		_, cancel := p.Bind(t.Context(), edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute, Basis: edge.BasisOwner,
 			Ports: []uint16{3000}})
 		defer cancel()
 

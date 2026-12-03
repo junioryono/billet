@@ -192,6 +192,96 @@ func TestAShareBindingEndsWhenItsShareNoLongerGivesIt(t *testing.T) {
 	}
 }
 
+// A BINDING THAT NAMES NO BASIS HOLDS NOTHING: only a target saying it is the owner's is
+// exempt from the shares, so one that forgot to say ends at the next pass.
+func TestABindingNamingNoBasisEnds(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ledger := &previewLedgerFake{ws: aRunningPreviewWorkspace(), found: true,
+			shares: map[string][]workspace.Share{previewWS: hubotShare(workspace.RoleCollaborator)}}
+		p := newEdgePreviews(ledger, &previewStreamsFake{}, previewsConfigured(3000), discard())
+
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+
+		go p.Run(ctx)
+
+		life, cancel := p.Bind(t.Context(), edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute,
+			Ports: []uint16{3000}, Person: 2002})
+		defer cancel()
+
+		time.Sleep(previewBindEvery + time.Second)
+		synctest.Wait()
+
+		if !errors.Is(context.Cause(life), edge.ErrAccessRevoked) {
+			t.Errorf("a binding naming no basis ended with %v, want ErrAccessRevoked", context.Cause(life))
+		}
+	})
+}
+
+// THE NEWEST YES STANDS: an older yes answering after a newer one never moves the kept yes
+// back, where a no asked between the two would then take it away.
+func TestAnOlderYesNeverMovesANewerOneBack(t *testing.T) {
+	t.Parallel()
+
+	var p grantProofs
+
+	key := grantProofKey{person: 2002, repository: 7777, organisation: 9919, name: "acme/api"}
+	t0 := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	p.keep(key, t0.Add(2*time.Second), true, false)
+	p.keep(key, t0, true, false)
+	p.keep(key, t0.Add(time.Second), false, false)
+
+	if !p.fresh(key, t0.Add(3*time.Second)) {
+		t.Error("a no asked before the newest yes took it away")
+	}
+}
+
+// A QUESTION ANSWERED FROM WHAT IS KEPT SAYS WHEN THAT YES WAS ASKED, so each caller sharing
+// it holds it to GitHub's newer word; a yes at no time is never taken as one.
+func TestASharedAnswerFromTheKeptYesSaysWhenItWasAsked(t *testing.T) {
+	t.Parallel()
+
+	_, a, _ := controllerOver(t)
+	access := &granteeAccess{}
+	e := edgeOver(t, a, access)
+	t0 := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	e.now = func() time.Time { return t0.Add(time.Minute) }
+
+	ws := workspace.Workspace{ID: previewWS, Repository: "acme/api", OwnerID: 1001, OrganisationID: 9919,
+		RepositoryID: 7777}
+	key := grantProofKey{person: 2002, repository: 7777, organisation: 9919, name: "acme/api"}
+	e.proofs.keep(key, t0, true, false)
+
+	asked, err := e.shared(t.Context(), ws, key, 2002)
+	if at, ok := asked.(time.Time); err != nil || !ok || !at.Equal(t0) || access.asked != 0 {
+		t.Fatalf("a shared answer from the kept yes = %v, %v after %d asks, want the yes's own time", asked, err,
+			access.asked)
+	}
+
+	// A NO HEARD AFTER IT: the time it carries no longer stands.
+	e.proofs.keep(key, t0.Add(time.Second), false, false)
+
+	if e.proofs.stands(key, t0) {
+		t.Error("the kept yes's time stands after a newer no")
+	}
+}
+
+// AN AMBIGUOUS WORKSPACES APP IS COULD-NOT-TELL TO AN OWNER'S TERMINAL TOO: which App to ask
+// is the configuration's question, never an answer that no App covers the repository.
+func TestAnOwnersTerminalOnAnAmbiguousAppCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	a, _ := anAttach(attachProver{err: fmt.Errorf("%w: %w: %w", workspacectl.ErrNotProved,
+		ErrWorkspacesAppAmbiguous, ErrNoWorkspacesApp)}, &attachStreams{})
+
+	if _, refused := a.Open(t.Context(), theOwner(t), previewWS); refused != refuseAttachUnproved {
+		t.Errorf("an owner's terminal on an ambiguous App answered %+v, want could-not-tell", refused)
+	}
+}
+
 // AN OWNER'S BINDING READS NO SHARES, and a share's binding ends with every other when the
 // shares cannot be read.
 func TestSharesAreReadOnlyForAShareBinding(t *testing.T) {

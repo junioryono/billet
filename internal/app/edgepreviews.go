@@ -242,10 +242,10 @@ func (p *edgePreviews) Bind(ctx context.Context, t edge.PreviewTarget) (context.
 		access: api.Access{Person: t.Person, Basis: t.Basis, Via: workspace.GranteeKind(t.ShareVia),
 			Version: t.ShareVersion, ProvedWriter: t.ProvedWriter}, attach: t.Attach}
 
-	// A BINDING THAT NAMES NOBODY is its owner's, as every binding was before a share
-	// could open one.
+	// A BINDING THAT NAMES NO BASIS is judged as a share's that gives nothing, so the next
+	// pass ends it: only a target saying it is the owner's is exempt from the shares.
 	if b.access.Basis == "" {
-		b.access.Basis = workspace.BasisOwner
+		b.access.Basis = "unknown"
 	}
 
 	p.mu.Lock()

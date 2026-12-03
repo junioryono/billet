@@ -135,6 +135,27 @@ func (a *Allocator) ShareWorkspace(ctx context.Context, req ShareRequest) (works
 			}
 		}
 
+		// A LOGIN THAT NOW NAMES ANOTHER PERSON: a share standing under it for another id is
+		// someone GitHub once called that, and the owner meant them or this one, whether this
+		// one is shared already or not; neither is guessed, and the owner names who by sharing
+		// again with the one recorded under their login now, or revoking them by their id.
+		if req.Kind == workspace.GranteePerson {
+			shares, err := r.ListWorkspaceShares(ctx, ws.ID)
+			if err != nil {
+				return fmt.Errorf("alloc: read workspace %s's shares: %w", ws.ID, err)
+			}
+
+			for i := range shares {
+				if shares[i].GranteeKind == string(workspace.GranteePerson) && shares[i].GranteeID != req.GranteeID &&
+					strings.EqualFold(shares[i].GranteeLogin, req.GranteeLogin) {
+					return fmt.Errorf("%w: workspace %s is shared with GitHub user %d, recorded as %s, and %s "+
+						"is now GitHub user %d; share again with the one recorded under their login now, or "+
+						"revoke that share by its GitHub id, first", ErrShareRefused, ws.ID,
+						shares[i].GranteeID, shares[i].GranteeLogin, req.GranteeLogin, req.GranteeID)
+				}
+			}
+		}
+
 		key := ledgerdb.ReadWorkspaceShareParams{WorkspaceID: ws.ID, GranteeKind: string(req.Kind),
 			GranteeID: req.GranteeID}
 
@@ -144,26 +165,6 @@ func (a *Allocator) ShareWorkspace(ctx context.Context, req ShareRequest) (works
 
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
-			// A LOGIN THAT NOW NAMES ANOTHER PERSON: the share standing under it is someone
-			// GitHub once called that, and the owner meant them or this one; neither is
-			// guessed, and the owner names who by changing or revoking the one by its id.
-			if req.Kind == workspace.GranteePerson {
-				shares, err := r.ListWorkspaceShares(ctx, ws.ID)
-				if err != nil {
-					return fmt.Errorf("alloc: read workspace %s's shares: %w", ws.ID, err)
-				}
-
-				for i := range shares {
-					if shares[i].GranteeKind == string(workspace.GranteePerson) &&
-						strings.EqualFold(shares[i].GranteeLogin, req.GranteeLogin) {
-						return fmt.Errorf("%w: workspace %s is shared with GitHub user %d, recorded as %s, and %s "+
-							"is now GitHub user %d; share again with the one recorded under their login now, or "+
-							"revoke that share by its GitHub id, first", ErrShareRefused, ws.ID,
-							shares[i].GranteeID, shares[i].GranteeLogin, req.GranteeLogin, req.GranteeID)
-					}
-				}
-			}
-
 			n, err := r.CountWorkspaceShares(ctx, ws.ID)
 			if err != nil {
 				return fmt.Errorf("alloc: count workspace %s's shares: %w", ws.ID, err)

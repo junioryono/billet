@@ -38,6 +38,8 @@ type sharing struct {
 	// during runs once, under the backend's lock, while a proof is asked, as GitHub
 	// answering slowly lets the ledger move.
 	during func(f *fakeWorkspaces)
+	// next answers the proofs asked, in turn, before readers and writers do.
+	next []error
 }
 
 func (f *fakeWorkspaces) share() *sharing {
@@ -110,6 +112,13 @@ func (f *fakeWorkspaces) ProveGrantee(_ context.Context, _ workspace.Workspace, 
 	if during := s.during; during != nil {
 		s.during = nil
 		during(f)
+	}
+
+	if len(s.next) > 0 {
+		err := s.next[0]
+		s.next = s.next[1:]
+
+		return err
 	}
 
 	switch {
@@ -560,6 +569,27 @@ func TestASharedListShowsOnlyWhatIsSharedWithThePerson(t *testing.T) {
 	}
 }
 
+// A REPOSITORY GITHUB REFUSES LATER IN A SHARED LIST TAKES ITS EARLIER ROWS OUT: a row proved
+// on a kept yes is answered by GitHub's newer no about the same repository.
+func TestASharedListKeepsNoRowOfARepositoryRefusedLater(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend(workspace.RoleViewer)
+	ws.rows[wsID(4)] = workspace.Workspace{ID: wsID(4), OwnerID: 1001, Owner: "octocat", Repository: "acme/api",
+		Name: "also-shared", State: workspace.StateRunning}
+	ws.sharing.shares[wsID(4)] = []workspace.Share{{WorkspaceID: wsID(4), Kind: workspace.GranteePerson,
+		GranteeID: 2002, GranteeLogin: "hubot", Role: workspace.RoleViewer, GrantedBy: "octocat"}}
+	ws.sharing.next = []error{nil, api.ErrNotProved}
+	a := workspacesAPI(t, ws)
+
+	code, body := send(t, a, hubot(t), http.MethodGet, "/api/v1/workspaces", "/api/v1/workspaces?shared=true", "")
+
+	var list api.WorkspaceList
+	if err := json.Unmarshal(body, &list); err != nil || code != http.StatusOK || len(list.Workspaces) != 0 {
+		t.Errorf("a list whose repository GitHub refused at its second row: %d %s, want 200 and none", code, body)
+	}
+}
+
 // A SHARE REVOKED, OR GRANTED AGAIN, OR A WORKSPACE THAT MOVED, WHILE GITHUB IS ASKED,
 // GRANTS NOTHING: GitHub's yes was about a grant or a repository that is no longer the one.
 func TestAShareChangedWhileGitHubIsAskedGrantsNothing(t *testing.T) {
@@ -622,18 +652,20 @@ func TestEveryAnswerFieldIsPlacedForAGrantee(t *testing.T) {
 
 	shown := map[string]bool{"ID": true, "Name": true, "Repository": true, "Organisation": true, "Owner": true,
 		"Golden": true, "State": true, "Storage": true, "Request": true, "RequestedAt": true, "Branch": true,
-		"Recovery": true, "RemovalGuarded": true, "Ref": true, "Clone": true, "CheckoutBranch": true,
+		"RemovalGuarded": true, "Ref": true, "Clone": true, "CheckoutBranch": true,
 		"IdleWarnedAt": true, "CreatedAt": true, "UpdatedAt": true, "DestroyedAt": true, "Role": true}
 	hidden := map[string]bool{"RequestedBy": true, "ForkedFrom": true, "TokenRefusal": true,
 		"SecretsRefusal": true, "RemovalRefusal": true, "CloneRefusal": true, "Conversation": true,
-		"ConversationResumed": true, "ConversationInHome": true, "HomeUnsettled": true, "Shares": true}
+		"ConversationResumed": true, "ConversationInHome": true, "HomeUnsettled": true, "Recovery": true,
+		"Shares": true}
 
 	var full api.WorkspaceResponse
 	v := reflect.ValueOf(&full).Elem()
 	for i := range v.NumField() {
 		switch f := v.Field(i); f.Kind() {
 		case reflect.String:
-			f.SetString("x")
+			// EACH ITS OWN NAME, so a value copied into another field is seen.
+			f.SetString(v.Type().Field(i).Name)
 		case reflect.Bool:
 			f.SetBool(true)
 		case reflect.Slice:
@@ -649,6 +681,9 @@ func TestEveryAnswerFieldIsPlacedForAGrantee(t *testing.T) {
 		isShown := !got.Field(i).IsZero()
 
 		switch {
+		case isShown && !reflect.DeepEqual(got.Field(i).Interface(), v.Field(i).Interface()):
+			t.Errorf("field %s is shown as %v, not the owner's %v", name, got.Field(i).Interface(),
+				v.Field(i).Interface())
 		case !shown[name] && !hidden[name]:
 			t.Errorf("field %s is placed neither shown to a grantee nor hidden from one", name)
 		case shown[name] && !isShown:

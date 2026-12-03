@@ -87,12 +87,22 @@ func (p *grantProofs) stands(k grantProofKey, asked time.Time) bool {
 // fresh says GitHub said yes for k less than grantProofLife before now, and has not said
 // no since.
 func (p *grantProofs) fresh(k grantProofKey, now time.Time) bool {
+	_, ok := p.freshSince(k, now)
+
+	return ok
+}
+
+// freshSince is fresh, with when the yes that answers was asked.
+func (p *grantProofs) freshSince(k grantProofKey, now time.Time) (time.Time, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	at, ok := p.held[k]
+	if !ok || !at.yes.After(at.no) || now.Sub(at.yes) >= grantProofLife || now.Before(at.yes) {
+		return time.Time{}, false
+	}
 
-	return ok && at.yes.After(at.no) && now.Sub(at.yes) < grantProofLife && !now.Before(at.yes)
+	return at.yes, true
 }
 
 // keep records GitHub's answer for k, asked at asked, and answers whether it stands: a
@@ -134,8 +144,12 @@ func (p *grantProofs) keep(k grantProofKey, asked time.Time, yes, noRead bool) b
 			return false
 		}
 
-		at.yes = asked
-		p.held[k] = at
+		// THE NEWEST YES STANDS: an older one answering late never moves it back, where a
+		// no asked between the two would take away a yes it was not newer than.
+		if asked.After(at.yes) {
+			at.yes = asked
+			p.held[k] = at
+		}
 
 		return true
 	}
@@ -255,14 +269,23 @@ func (e *edgeWorkspaces) ProveGrantee(ctx context.Context, ws workspace.Workspac
 
 	select {
 	case r := <-result:
+		if r.Err != nil {
+			return r.Err
+		}
+
 		// A YES SHARED WITH THIS CALLER STANDS ONLY WHILE NO NEWER NO WAS HEARD: one may have
-		// been between GitHub's answer and this caller's reading it.
+		// been between GitHub's answer, or the kept yes that answered, and this caller's
+		// reading it. A yes that says no time is could-not-tell.
 		asked, ok := r.Val.(time.Time)
-		if r.Err == nil && ok && !asked.IsZero() && !e.proofs.stands(key, asked) {
+
+		switch {
+		case !ok || asked.IsZero():
+			return fmt.Errorf("a grantee's proof for GitHub user %d answered yes at no time", person)
+		case !e.proofs.stands(key, asked):
 			return fmt.Errorf("%w: GitHub refused GitHub user %d after it was asked", api.ErrNotProved, person)
 		}
 
-		return r.Err
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -285,7 +308,9 @@ func (e *edgeWorkspaces) shared(ctx context.Context, ws workspace.Workspace, key
 			}
 		}()
 
-		if e.proofs.fresh(key, e.now()) {
+		if at, ok := e.proofs.freshSince(key, e.now()); ok {
+			asked = at
+
 			return
 		}
 

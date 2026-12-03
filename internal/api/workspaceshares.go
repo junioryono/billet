@@ -375,6 +375,7 @@ func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended b
 	}
 
 	refusedIn := map[repository]bool{}
+	listed := make([]repository, 0, len(list))
 
 	for i := range list {
 		ws := &list[i]
@@ -404,14 +405,26 @@ func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended b
 			refusedIn[repo] = true
 
 			continue
-		case refused == refuseGrantGone:
+		case refused == refuseGrantGone, !ended && a.Workspace.State.Terminal():
 			continue
 		case refused != nil:
 			return WorkspaceList{}, refused
 		}
 
 		out.Workspaces = append(out.Workspaces, o.response(&a, nil))
+		listed = append(listed, repo)
 	}
+
+	// A ROW PROVED ON A KEPT YES whose repository GitHub refused later in the list leaves
+	// it too: GitHub's newest word answers every row of the repository.
+	kept := out.Workspaces[:0]
+	for i := range out.Workspaces {
+		if !refusedIn[listed[i]] {
+			kept = append(kept, out.Workspaces[i])
+		}
+	}
+
+	out.Workspaces = kept
 
 	return out, nil
 }
@@ -436,12 +449,13 @@ func (o *WorkspaceOps) response(a *Access, shares []workspace.Share) WorkspaceRe
 // granteeResponse is what of the owner's answer r a person a share names is shown, field by
 // field, so a field added later is the owner's alone until it is named here. Not shown:
 // a fork's source, which is another workspace; the conversation and the home, which are the
-// owner's sign-in; who asked a request; and what GitHub or the guest refused the owner, a
-// clone's refusal among it, which speaks of the owner's repository token.
+// owner's sign-in; who asked a request; what GitHub or the guest refused the owner, a
+// clone's refusal among it, which speaks of the owner's repository token; and why the
+// workspace needs recovery, which can speak of the owner's home or token.
 func granteeResponse(r *WorkspaceResponse) WorkspaceResponse {
 	return WorkspaceResponse{ID: r.ID, Name: r.Name, Repository: r.Repository, Organisation: r.Organisation,
 		Owner: r.Owner, Golden: r.Golden, State: r.State, Storage: r.Storage, Request: r.Request,
-		RequestedAt: r.RequestedAt, Branch: r.Branch, Recovery: r.Recovery, RemovalGuarded: r.RemovalGuarded,
+		RequestedAt: r.RequestedAt, Branch: r.Branch, RemovalGuarded: r.RemovalGuarded,
 		Ref: r.Ref, Clone: r.Clone, CheckoutBranch: r.CheckoutBranch,
 		IdleWarnedAt: r.IdleWarnedAt, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, DestroyedAt: r.DestroyedAt,
 		Role: r.Role}

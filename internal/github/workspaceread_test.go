@@ -107,6 +107,16 @@ func TestAGranteesWriteIsProvedOnEveryFlag(t *testing.T) {
 		t.Errorf("no role at all: %v, want both ErrNoWriteAccess and ErrNoReadAccess", err)
 	}
 
+	// AN ACCOUNT THAT IS NOT A PERSON, asked whether it writes, is told it reads nothing too.
+	org := newWorkspacesFake(t)
+	org.perm = map[string]any{"permission": "write", "user": map[string]any{"id": fakeUserID}}
+	org.user["type"] = "Organization"
+
+	if _, err := org.tokens(t, OrganizationTarget("acme")).ProveGranteeWrite(t.Context(), adaOnWidgets); !errors.Is(err,
+		ErrNoWriteAccess) || !errors.Is(err, ErrNoReadAccess) || Undecided(err) {
+		t.Errorf("an account that is not a person: %v, want both ErrNoWriteAccess and ErrNoReadAccess", err)
+	}
+
 	for role, want := range map[string]string{"admin": "yes", "write": "yes", "read": "no"} {
 		f := newWorkspacesFake(t)
 		f.perm = map[string]any{"permission": role, "user": map[string]any{"id": fakeUserID,

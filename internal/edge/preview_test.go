@@ -3043,6 +3043,57 @@ func TestASharesPreviewUnaskedForItsBudgetServesUntilItsProofIsStale(t *testing.
 	}
 }
 
+// A SHARE'S RECHECK THAT COULD NOT TELL LEAVES NOTHING TO SERVE ON: a request that follows
+// it, GitHub then not asked for its budget, is refused as could-not-tell too, however
+// young the proof was, until a recheck answers (#1322).
+func TestASharesPreviewRecheckThatCouldNotTellStalesItsProof(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+
+	pr.source.mu.Lock()
+	target := pr.source.targets[aWorkspace]
+	target.OwnerID = 4242
+	pr.source.targets[aWorkspace] = target
+	pr.source.shares = map[string]map[int64]string{aWorkspace: {1001: "viewer"}}
+	pr.source.mu.Unlock()
+
+	preview := pr.openPreview(pr.signIn())
+	host := previewHostOf(3000, aWorkspace)
+	send := func(req *http.Request) { req.AddCookie(preview) }
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK {
+		t.Fatalf("the viewer's preview answered %d", got.Code)
+	}
+
+	pr.source.mu.Lock()
+	pr.source.errs = map[string]error{aWorkspace: errors.New("GitHub did not answer")}
+	pr.source.mu.Unlock()
+
+	pr.clock.advance(previewShareRecheck)
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a recheck GitHub did not answer: %d, want 503", got.Code)
+	}
+
+	pr.source.mu.Lock()
+	pr.source.errs = map[string]error{aWorkspace: ErrUnasked}
+	pr.source.mu.Unlock()
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusServiceUnavailable {
+		t.Errorf("an unasked recheck after one that could not tell: %d, want 503", got.Code)
+	}
+
+	// A RECHECK THAT ANSWERS serves again.
+	pr.source.mu.Lock()
+	pr.source.errs = nil
+	pr.source.mu.Unlock()
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK {
+		t.Errorf("a recheck that answered: %d, want 200", got.Code)
+	}
+}
+
 // A SHARE'S PREVIEW AUTHORISED AGAIN ON ANOTHER GRANT IS ANOTHER BINDING: a share revoked
 // and granted again ends what the first grant opened, and the next request binds afresh;
 // a change of role keeps the binding (#1322).
