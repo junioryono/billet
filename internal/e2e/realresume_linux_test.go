@@ -190,6 +190,40 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		signedOut = signOutFrom(t, ctx, current, []string{keeper}, computes)
 	})
 
+	// A FAILED RUN KEEPS ITS GUESTS' LOGS: registered after the sign-out, so it runs before
+	// it and before the stack's sweep, from every guest still running, each through a
+	// terminal of its own.
+	t.Cleanup(func() {
+		if !t.Failed() || current == nil {
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)
+		defer cancel()
+
+		for i := len(computes) - 1; i >= 0; i-- {
+			instance := provider.InstanceName(computes[i])
+
+			if in, found, err := current.Find(ctx, instance); err != nil || !found || in == nil || !in.Running {
+				t.Logf("diagnosis: %s is not running (%v), so nothing of it is kept", instance, err)
+
+				continue
+			}
+
+			sh, closeShell, err := openHomeShellErr(ctx, current, instance, time.Minute)
+			if err != nil {
+				t.Logf("diagnosis: no terminal in %s: %v", instance, err)
+
+				continue
+			}
+
+			out, status, err := sh.runErr(guestDiagnosis)
+			closeShell()
+
+			t.Logf("diagnosis of %s, kept before its teardown (%s, %v):\n%s", instance, status, err, out)
+		}
+	})
+
 	ctl := s.scheduler.Workspaces()
 
 	g, err := ctl.BuildGolden(t.Context(), alloc.GoldenBuildRequest{
@@ -404,9 +438,12 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 	// THE CONVERSATION CONTINUES IN B'S OWN AGENT, the one its unit started in its
 	// checkout from the home: asked in its tmux session, it recalls what only A was told.
 	const agentTmux = "sudo -u runner tmux -S /run/billet/agent/tmux.sock "
-	if _, status := shB.run(t, agentTmux+"send-keys -t =billet-agent -l 'Question "+nonce+": reply with only my "+
+	if out, status := shB.run(t, agentTmux+"send-keys -t =billet-agent -l 'Question "+nonce+": reply with only my "+
 		"codename for this session.' && "+agentTmux+"send-keys -t =billet-agent Enter"); status != "0" {
-		t.Fatalf("could not ask B's agent (%s)", status)
+		// WHAT B'S GUEST SAW, before anything is torn down: an agent gone after its resume
+		// may be #1037's own defect, and the sandbox takes its guest's logs with it.
+		diagnose(t, shB, "B, whose agent could not be asked")
+		t.Fatalf("could not ask B's agent (%s): %s", status, out)
 	}
 
 	// ITS ANSWER IS WHAT FOLLOWS THE QUESTION in the pane, never the word A was told.
@@ -515,4 +552,28 @@ func signOutFrom(t *testing.T, ctx context.Context, p provider.Provider, first, 
 	}
 
 	return false
+}
+
+// guestDiagnosis is what a failed run keeps of a guest with an agent (#1037): the agent's
+// version, its tmux sessions and its last screen, the runner's processes, its unit's status
+// and journal, and the settle's marker. The agent's own debug logs are named, never read,
+// since they may hold its credentials. Bounded, and the guest's word.
+const guestDiagnosis = "{ " +
+	"echo '== claude --version'; timeout 20 sudo -u runner /usr/local/bin/claude --version </dev/null; " +
+	"echo '== tmux ls'; sudo -u runner tmux -S /run/billet/agent/tmux.sock ls; " +
+	"echo '== the agent session, its last screen'; " +
+	"sudo -u runner tmux -S /run/billet/agent/tmux.sock capture-pane -p -t =billet-agent -S -60; " +
+	"echo '== the runner processes'; pgrep -a -u runner; " +
+	"echo '== the agent unit'; sudo systemctl status billet-guest-coding-agent.service --no-pager -l -n 0; " +
+	"echo '== its journal'; sudo journalctl -u billet-guest-coding-agent.service -n 150 --no-pager -o short-precise; " +
+	"echo '== the settle marker'; sudo cat /run/billet/agent-settled; " +
+	"echo '== the agent debug logs, named'; sudo ls -la --time-style=+%T /var/lib/billet/home/claude/debug; " +
+	"} 2>&1 | tail -c 20000"
+
+// diagnose logs guestDiagnosis from the guest sh is a terminal in, labelled.
+func diagnose(t *testing.T, sh *homeShell, label string) {
+	t.Helper()
+
+	out, status, err := sh.runErr(guestDiagnosis)
+	t.Logf("diagnosis of %s (%s, %v):\n%s", label, status, err, out)
 }
