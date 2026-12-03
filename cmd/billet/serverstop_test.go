@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -455,7 +456,7 @@ func TestAProbeThatCannotReportReadinessSaysWhatItsOpenMigrated(t *testing.T) {
 	}
 
 	moved, ok := errors.AsType[*state.SchemaMoved](err)
-	if !ok || moved.From != state.LatestSchemaVersion()-1 || moved.To != state.LatestSchemaVersion() {
+	if !ok || moved.Unknown || moved.From != state.LatestSchemaVersion()-1 || moved.To != state.LatestSchemaVersion() {
 		t.Errorf("a probe that could not report readiness does not say what its open migrated: %v", err)
 	}
 }
@@ -485,8 +486,13 @@ func TestAFailureBeforeTheClaimSaysWhatTheOpenMigrated(t *testing.T) {
 		t.Fatal("a control plane whose metrics port was taken started")
 	}
 
+	// THE BIND'S OWN FAILURE, not an open that failed before it was asked.
+	if !errors.Is(run.exit, syscall.EADDRINUSE) {
+		t.Errorf("a control plane whose metrics port was taken ended for another reason: %v", run.exit)
+	}
+
 	moved, ok := errors.AsType[*state.SchemaMoved](run.exit)
-	if !ok || moved.From != state.LatestSchemaVersion()-1 || moved.To != state.LatestSchemaVersion() {
+	if !ok || moved.Unknown || moved.From != state.LatestSchemaVersion()-1 || moved.To != state.LatestSchemaVersion() {
 		t.Errorf("a failure between the open and the claim does not say what the open migrated: %v", run.exit)
 	}
 }

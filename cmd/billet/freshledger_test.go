@@ -15,9 +15,19 @@ import (
 // loaded runner that alone missed thirty seconds and failed the release cut. A
 // test seeds its ledger from ledgertest's migrated template (ledgertest.Dir,
 // ledgertest.Seed), or ledgertest.DirOneBehind for a test of what an open
-// migrated. This walk refuses a t.TempDir(), directly or through a variable
-// assigned one in the same function, given to state.Open, to writeCAConfig as
-// the server's state directory, or as a server's IdentityDir.
+// migrated. This walk refuses a t.TempDir() (or a path joined under one),
+// directly or through a variable given one in the same function and not seeded
+// there, handed to state.Open or state.OpenAdmin, to writeCAConfig or
+// writeAdminConfig as the server's state directory, or as a server's
+// IdentityDir; and it fails if it saw none of those calls at all, so a renamed
+// helper cannot leave it checking nothing.
+//
+// WHAT IT DOES NOT SEE: it reads a function whole, closures included, so a seed
+// in one subtest exempts a same-named directory in another; a state directory a
+// helper writes into YAML (writeTargetConfig's, whose tests ask
+// requireMigratedLedger instead); and the acceptance workspaces, which take
+// their ledger from acceptanceInputs' seedLedger. A test about migrating from
+// empty would need an exemption here; there is none in this package.
 func TestNoTestHandsALedgerAnEmptyDirectory(t *testing.T) {
 	t.Parallel()
 
@@ -28,7 +38,10 @@ func TestNoTestHandsALedgerAnEmptyDirectory(t *testing.T) {
 
 	fset := token.NewFileSet()
 
-	var found []string
+	var (
+		found []string
+		calls = map[string]int{}
+	)
 
 	for _, name := range files {
 		file, err := parser.ParseFile(fset, name, nil, 0)
@@ -43,6 +56,21 @@ func TestNoTestHandsALedgerAnEmptyDirectory(t *testing.T) {
 			}
 
 			found = append(found, emptyLedgerDirs(fset, fn.Body)...)
+
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok && ledgerCallees[callee(call.Fun)] {
+					calls[callee(call.Fun)]++
+				}
+
+				return true
+			})
+		}
+	}
+
+	// A WALK THAT SAW NONE OF WHAT IT GUARDS proves nothing: a helper renamed or an import aliased.
+	for _, name := range []string{"state.Open", "writeCAConfig"} {
+		if calls[name] == 0 {
+			t.Errorf("the walk saw no call of %s in this package's tests, so it checks nothing there", name)
 		}
 	}
 
@@ -55,19 +83,41 @@ func TestNoTestHandsALedgerAnEmptyDirectory(t *testing.T) {
 
 // emptyLedgerDirs names, by position, each place body hands a ledger a fresh t.TempDir().
 func emptyLedgerDirs(fset *token.FileSet, body *ast.BlockStmt) []string {
-	fresh := map[string]bool{}
+	fresh, seeded := map[string]bool{}, map[string]bool{}
 
 	ast.Inspect(body, func(n ast.Node) bool {
-		if assign, ok := n.(*ast.AssignStmt); ok && len(assign.Lhs) == len(assign.Rhs) {
-			for i, lhs := range assign.Lhs {
-				if id, ok := lhs.(*ast.Ident); ok && isTempDir(assign.Rhs[i]) {
-					fresh[id.Name] = true
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			if len(n.Lhs) == len(n.Rhs) {
+				for i, lhs := range n.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok && isTempDir(n.Rhs[i]) {
+						fresh[id.Name] = true
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			if len(n.Names) == len(n.Values) {
+				for i, id := range n.Names {
+					if isTempDir(n.Values[i]) {
+						fresh[id.Name] = true
+					}
+				}
+			}
+		case *ast.CallExpr:
+			// A DIRECTORY THE FUNCTION SEEDS holds a migrated ledger, wherever it was made.
+			if c := callee(n.Fun); (c == "ledgertest.Seed" || c == "ledgertest.SeedOneBehind") && len(n.Args) >= 2 {
+				if id, ok := n.Args[1].(*ast.Ident); ok {
+					seeded[id.Name] = true
 				}
 			}
 		}
 
 		return true
 	})
+
+	for name := range seeded {
+		delete(fresh, name)
+	}
 
 	empty := func(e ast.Expr) bool {
 		if isTempDir(e) {
@@ -88,15 +138,8 @@ func emptyLedgerDirs(fset *token.FileSet, body *ast.BlockStmt) []string {
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.CallExpr:
-			switch callee(n.Fun) {
-			case "state.Open":
-				if len(n.Args) >= 2 && empty(n.Args[1]) {
-					say(n.Pos(), "state.Open of an empty directory")
-				}
-			case "writeCAConfig":
-				if len(n.Args) >= 2 && empty(n.Args[1]) {
-					say(n.Pos(), "writeCAConfig with an empty state directory")
-				}
+			if c := callee(n.Fun); ledgerCallees[c] && len(n.Args) >= 2 && empty(n.Args[1]) {
+				say(n.Pos(), c+" of an empty directory")
 			}
 		case *ast.AssignStmt:
 			for i, lhs := range n.Lhs {
@@ -117,16 +160,26 @@ func emptyLedgerDirs(fset *token.FileSet, body *ast.BlockStmt) []string {
 	return found
 }
 
-// isTempDir reports whether e is a call of a test's TempDir.
+// ledgerCallees are the calls whose second argument is a directory a ledger is opened in, by
+// the code under test or by the command a config it writes is given.
+var ledgerCallees = map[string]bool{
+	"state.Open": true, "state.OpenAdmin": true, "writeCAConfig": true, "writeAdminConfig": true,
+}
+
+// isTempDir reports whether e is a call of a test's TempDir, or a path filepath.Join puts under one.
 func isTempDir(e ast.Expr) bool {
 	call, ok := e.(*ast.CallExpr)
-	if !ok || len(call.Args) != 0 {
+	if !ok {
 		return false
+	}
+
+	if callee(call.Fun) == "filepath.Join" {
+		return len(call.Args) > 0 && isTempDir(call.Args[0])
 	}
 
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 
-	return ok && sel.Sel.Name == "TempDir"
+	return ok && len(call.Args) == 0 && sel.Sel.Name == "TempDir"
 }
 
 // callee names a call's function as written: a bare name, or a package and name.
@@ -141,4 +194,40 @@ func callee(fun ast.Expr) string {
 	}
 
 	return ""
+}
+
+// THE WALK SEES WHAT IT NAMES, and nothing it exempts: each case is a test body as written.
+func TestTheEmptyLedgerWalkSeesWhatItNames(t *testing.T) {
+	t.Parallel()
+
+	for body, want := range map[string]int{
+		`db, _ := state.Open(ctx, t.TempDir())`:                                           1,
+		`dir := t.TempDir(); db, _ := state.Open(ctx, dir)`:                               1,
+		`dir := t.TempDir(); _ = writeCAConfig(t, dir)`:                                   1,
+		`cfg.Server.IdentityDir = t.TempDir()`:                                            1,
+		`_ = config.ServerConfig{IdentityDir: t.TempDir()}`:                               1,
+		`dir := t.TempDir(); ledgertest.Seed(t, dir); db, _ := state.Open(ctx, dir)`:      0,
+		`dir := t.TempDir(); ledgertest.SeedOneBehind(t, dir); _ = writeCAConfig(t, dir)`: 0,
+		`db, _ := state.Open(ctx, ledgertest.Dir(t))`:                                     0,
+		`cfg.Server.IdentityDir = ledgertest.DirOneBehind(t)`:                             0,
+		`key := filepath.Join(t.TempDir(), "key.pem"); _ = key`:                           0,
+		`db, _ := state.OpenAdmin(ctx, filepath.Join(t.TempDir(), "server"))`:             1,
+		`var dir = t.TempDir(); _ = writeAdminConfig(t, dir)`:                             1,
+	} {
+		fset := token.NewFileSet()
+
+		file, err := parser.ParseFile(fset, "case.go", "package main\nfunc f() {\n"+body+"\n}\n", 0)
+		if err != nil {
+			t.Fatalf("parse %q: %v", body, err)
+		}
+
+		fn, ok := file.Decls[0].(*ast.FuncDecl)
+		if !ok {
+			t.Fatalf("%q did not parse as a function", body)
+		}
+
+		if got := emptyLedgerDirs(fset, fn.Body); len(got) != want {
+			t.Errorf("the walk over %q found %v, want %d", body, got, want)
+		}
+	}
 }

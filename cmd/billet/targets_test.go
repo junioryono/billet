@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/ops/host"
+	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgertest"
 
 	"github.com/junioryono/billet/internal/ops/setup"
@@ -86,6 +87,29 @@ tiers:
 	return cfgPath
 }
 
+// requireMigratedLedger fails the test unless the ledger the config at cfgPath names is migrated
+// through this binary's newest migration, so a command run on it opens one rather than migrating
+// every step from empty inside the production startup budget (#1440). writeTargetConfig's state
+// directory reaches the ledger through the YAML it writes, where no source walk sees it.
+func requireMigratedLedger(t *testing.T, cfgPath string) {
+	t.Helper()
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load %s: %v", cfgPath, err)
+	}
+
+	applied, err := state.PeekMigrations(t.Context(), cfg.Server.LedgerPath())
+	if err != nil {
+		t.Fatalf("read the ledger %s names: %v", cfgPath, err)
+	}
+
+	if len(applied) == 0 || applied[len(applied)-1].Version != state.LatestSchemaVersion() {
+		t.Fatalf("the ledger %s names is not migrated (%d migrations applied), so the command would migrate it "+
+			"inside the production startup budget", cfgPath, len(applied))
+	}
+}
+
 // installationAt answers the installation endpoint for one target and records
 // every path asked, refusing every runner-group path outright.
 func installationAt(t *testing.T, want map[string]string) *[]string {
@@ -132,6 +156,7 @@ func TestCheckAtRepositoryScopeSkipsTheRunnerGroupProbeAndSaysSo(t *testing.T) {
 	t.Setenv("BILLET_MAINTENANCE", "")
 
 	cfgPath := writeTargetConfig(t, "  repository: acme/widgets", "")
+	requireMigratedLedger(t, cfgPath)
 
 	asked := installationAt(t, map[string]string{
 		"/repos/acme/widgets/installation": `{"id": 42, "account": {"login": "acme", "type": "User"},
@@ -189,6 +214,8 @@ targets:
     installation_id: 43
     private_key_path: EXTRA_KEY
 `)
+
+	requireMigratedLedger(t, cfgPath)
 
 	// Only the organization answers; the repository's installation is a 404,
 	// which is a definite verdict.
@@ -472,6 +499,8 @@ targets:
 	if err := os.MkdirAll(filepath.Join(filepath.Dir(cfgPath), "server"), 0o700); err != nil {
 		t.Fatalf("state dir: %v", err)
 	}
+
+	requireMigratedLedger(t, cfgPath)
 
 	out := capture(t, func() {
 		if err := cmdStatus(t.Context(), processEnv(), []string{"--config", cfgPath}); err != nil {
