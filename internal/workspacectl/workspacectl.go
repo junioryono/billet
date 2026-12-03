@@ -978,14 +978,38 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 
 	req.RepositoryID = id
 
-	return admitDeclaration(ctx, cfg, access, req, ref)
+	admitted, err := admitDeclaration(ctx, cfg, access, req, ref)
+	if err != nil {
+		return alloc.GoldenBuildRequest{}, err
+	}
+
+	// A DECLARATION IS READ AND HELD TO EVERY RULE, AND NOT YET RECORDED: no node of this
+	// release builds an application's stack (#518), and a golden recorded with one could be
+	// built of its image alone by a controller that does not know to refuse it, then publish
+	// as though it held the stack it records. Nothing is recorded, so nothing can be.
+	if admitted.Application != "" {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w: %s's %s at %s reads and is within the configuration",
+			alloc.ErrWorkspaceRefused, ErrApplicationUnbuilt, req.Scope, goldenspec.Path, admitted.ApplicationCommit)
+	}
+
+	return admitted, nil
 }
+
+// ErrApplicationUnbuilt is a golden build whose repository declares an application, which
+// no node of this release builds yet (#518): the declaration is read and checked, and the
+// build refused rather than made of the image alone.
+var ErrApplicationUnbuilt = errors.New("the repository declares an application, and no node of this release builds " +
+	"one yet")
 
 // admitDeclaration reads the repository's declaration at ref and holds it to the
 // configuration: what the build may reach, and the default network it gives.
 func admitDeclaration(ctx context.Context, cfg *config.WorkspacesConfig, access WriteAccess,
 	req alloc.GoldenBuildRequest, ref string,
 ) (alloc.GoldenBuildRequest, error) {
+	// WHAT A GOLDEN IS BUILT FROM IS WHAT WAS READ, never what the caller brought: a request
+	// naming an application of its own leaves with the repository's, or with none.
+	req.Application, req.ApplicationCommit, req.ApplicationDigest = "", "", ""
+
 	file, err := access.ReadGoldenFile(ctx, req.Scope, ref)
 	if err != nil {
 		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's %s could not be read: %w", alloc.ErrWorkspaceRefused,

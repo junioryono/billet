@@ -44,18 +44,21 @@ func (h *networkHarness) declares(declaration string) {
 		Raw: []byte(declaration), Found: true}
 }
 
-// A GOLDEN IS BUILT FROM ITS REPOSITORY'S DECLARATION (#518): read at the ref asked, recorded
-// in its canonical encoding with the commit it was read at and the file's digest, and its
-// network the golden's default when the request names none.
-func TestAGoldenIsBuiltFromItsDeclaration(t *testing.T) {
+// A REPOSITORY'S DECLARATION IS READ AT THE REF ASKED AND HELD TO EVERY RULE (#518): what it
+// gives a golden is its canonical encoding, the commit it was read at and the file's digest,
+// and its network the golden's default when the request names none.
+func TestADeclarationGivesItsGoldenWhatItDeclares(t *testing.T) {
 	t.Parallel()
 
 	h := newNetworkHarness(t, ceiling)
 	h.declares(appDeclaration)
 
-	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), "v1")
+	req := appRequest()
+	req.RepositoryID = netRepoID
+
+	admitted, err := admitDeclaration(t.Context(), h.cfg, h.access, req, "v1")
 	if err != nil {
-		t.Fatalf("AdmitGoldenBuild: %v", err)
+		t.Fatalf("admitDeclaration: %v", err)
 	}
 
 	spec, err := goldenspec.Parse([]byte(appDeclaration))
@@ -88,14 +91,49 @@ func TestAGoldenIsBuiltFromItsDeclaration(t *testing.T) {
 		t.Errorf("the declaration was read at %q, want the ref asked", refs)
 	}
 
-	// AND THE LEDGER RECORDS IT, through the path the controller's request takes.
-	g, err := h.req.BuildGolden(t.Context(), appRequest(), "v1")
-	if err != nil {
-		t.Fatalf("BuildGolden: %v", err)
+}
+
+// A DECLARATION THAT READS IS NOT YET RECORDED: no node of this release builds an
+// application's stack, so the build is refused once the declaration is checked, and nothing
+// is recorded for a controller that does not know to refuse it to build of its image alone.
+func TestADeclaredApplicationIsRefusedOnceChecked(t *testing.T) {
+	t.Parallel()
+
+	h := newNetworkHarness(t, ceiling)
+	h.declares(appDeclaration)
+
+	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), "v1"); !errors.Is(err,
+		alloc.ErrWorkspaceRefused) || !errors.Is(err, ErrApplicationUnbuilt) {
+		t.Errorf("AdmitGoldenBuild = %v, want ErrApplicationUnbuilt", err)
 	}
 
-	if g.Application != string(want) || g.ApplicationCommit != appCommit {
-		t.Errorf("the golden records application %q at %q", g.Application, g.ApplicationCommit)
+	if _, err := h.req.BuildGolden(t.Context(), appRequest(), "v1"); !errors.Is(err, ErrApplicationUnbuilt) {
+		t.Errorf("BuildGolden = %v, want ErrApplicationUnbuilt", err)
+	}
+
+	if goldens, err := h.a.Goldens(t.Context(), true, 0); err != nil || len(goldens) != 0 {
+		t.Errorf("the ledger holds %d goldens (%v), want none recorded", len(goldens), err)
+	}
+}
+
+// WHAT A GOLDEN IS BUILT FROM IS WHAT WAS READ: a request bringing an application of its own,
+// of a repository proved to hold none, leaves with none.
+func TestARequestsOwnApplicationIsNeverKept(t *testing.T) {
+	t.Parallel()
+
+	h := newNetworkHarness(t, ceiling)
+
+	req := appRequest()
+	req.Application, req.ApplicationCommit, req.ApplicationDigest = "{}", appCommit, "sha256:"+strings.Repeat("a", 64)
+
+	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, "")
+	if err != nil {
+		t.Fatalf("AdmitGoldenBuild: %v", err)
+	}
+
+	if admitted.Application != "" || admitted.ApplicationCommit != "" || admitted.ApplicationDigest != "" {
+		t.Errorf("a repository holding no declaration admitted application %q at %q (%q)", admitted.Application,
+			admitted.ApplicationCommit, admitted.ApplicationDigest)
 	}
 }
 
@@ -108,11 +146,12 @@ func TestARequestsNetworkReplacesTheDeclarations(t *testing.T) {
 	h.declares(appDeclaration)
 
 	req := appRequest()
+	req.RepositoryID = netRepoID
 	req.Network = &workspace.Network{Allow: []string{"registry.npmjs.org"}}
 
-	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, "")
+	admitted, err := admitDeclaration(t.Context(), h.cfg, h.access, req, "")
 	if err != nil {
-		t.Fatalf("AdmitGoldenBuild: %v", err)
+		t.Fatalf("admitDeclaration: %v", err)
 	}
 
 	if !slices.Equal(admitted.Network.Allow, []string{"registry.npmjs.org"}) || len(admitted.Network.PreviewPorts) != 0 {

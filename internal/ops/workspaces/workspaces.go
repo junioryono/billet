@@ -21,7 +21,6 @@ import (
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
-	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
 )
@@ -506,11 +505,6 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 
 	fmt.Fprintf(env.Stdout, "Recorded golden %s of %s on %s; the control plane builds and publishes it.\n",
 		g.ID, g.Scope, g.Node)
-
-	if g.Application != "" {
-		fmt.Fprintf(env.Stdout, "It is built from %s at commit %s (%s).\n", goldenspec.Path, g.ApplicationCommit,
-			g.ApplicationDigest)
-	}
 
 	return nil
 }

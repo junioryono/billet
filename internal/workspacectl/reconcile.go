@@ -30,6 +30,12 @@ func (c *Controller) goldens(ctx context.Context) error {
 		case workspace.GoldenBuilding:
 			err = c.build(ctx, *g)
 		case workspace.GoldenPublishing:
+			if g.Application != "" {
+				err = c.alloc.FailGolden(ctx, g.ID, workspace.GoldenPublishing, unbuiltApplication)
+
+				break
+			}
+
 			err = c.publish(ctx, *g)
 		case workspace.GoldenRetired:
 			if err = c.alloc.BeginGoldenRemoval(ctx, g.ID); errors.Is(err, alloc.ErrWorkspaceRefused) {
@@ -47,6 +53,12 @@ func (c *Controller) goldens(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// unbuiltApplication is why a golden that declares an application fails: a release whose
+// admission records none may still have recorded one, and it is never built or published
+// of its image alone.
+const unbuiltApplication = "it declares an application (.billet/golden.yaml), and no node of this release builds " +
+	"one yet (#518)"
+
 // build starts a golden's builder, captures it once it runs, and records the
 // evidence only from the node process that took the builder's launch.
 func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
@@ -55,8 +67,7 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 	// golden published of its image alone would read as built from the declaration it
 	// records. It fails, saying so, and its builder is stopped on proof.
 	if g.Application != "" {
-		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
-			"it declares an application (.billet/golden.yaml), and no node of this release builds one yet (#518)")
+		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding, unbuiltApplication)
 	}
 
 	b, err := c.alloc.WorkspaceCompute(ctx, g.BuilderCompute)
