@@ -93,8 +93,8 @@ func TestReadAnswerIsStrict(t *testing.T) {
 	}
 
 	// A LINE THAT NEVER ENDS is the stream's error, never an answer.
-	if _, err := ReadAnswer(strings.NewReader(`{"session":"up","state":"none"}`)); err == nil {
-		t.Error("ReadAnswer(a line with no end) = nil error")
+	if _, err := ReadAnswer(strings.NewReader(`{"session":"up","state":"none"}`)); !errors.Is(err, io.EOF) {
+		t.Errorf("ReadAnswer(a line with no end) = %v, want the stream's end", err)
 	}
 }
 

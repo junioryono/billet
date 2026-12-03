@@ -262,10 +262,28 @@ func TestAnAttemptBeginsFromNoRecordAndAnIdentityOfItsOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// AN EARLIER ATTEMPT'S RECORD, AND FILES OF THE ACCOUNT'S THAT ARE NO RECORD, which stay.
+	earlier := filepath.Join(c.state, recordName(strings.Repeat("ef", 16)))
+	strays := []string{filepath.Join(c.state, "state.backup.json"), filepath.Join(c.state, "tmux.sock")}
+
+	for _, f := range append([]string{earlier}, strays...) {
+		if err := os.WriteFile(f, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	first := started(t, c)
 
-	if _, err := os.Lstat(filepath.Join(c.state, agentRecord)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the earlier record is still there: %v", err)
+	for _, f := range []string{filepath.Join(c.state, agentRecord), earlier} {
+		if _, err := os.Lstat(f); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the earlier record %s is still there: %v", filepath.Base(f), err)
+		}
+	}
+
+	for _, f := range strays {
+		if _, err := os.Lstat(f); err != nil {
+			t.Errorf("%s, which is no record, was removed: %v", filepath.Base(f), err)
+		}
 	}
 
 	if _, err := os.Stat(kept); err != nil {
@@ -342,7 +360,7 @@ func TestEveryAttemptOfAStartBeginsItsOwnAttemptFirst(t *testing.T) {
 		t.Errorf("the start function begins the attempt at %d, want before the session's start (%d)", begun, started)
 	}
 
-	if strings.Count(body, "beginAttempt(") != 1 || strings.Contains(body, "clearRecord(") {
+	if strings.Count(body, "beginAttempt(") != 1 || strings.Contains(body, "clearRecords(") {
 		t.Error("agentStart begins an attempt or clears the record outside the start function, which its retry " +
 			"would skip")
 	}
@@ -391,7 +409,8 @@ func TestAnAgentsSessionIsWhatItsUnitsCgroupSays(t *testing.T) {
 		case absentNotCgroup2:
 			s.isCgroup2 = func(string) (bool, error) { return false, nil }
 		case absentUnjudged:
-			s.isCgroup2 = func(string) (bool, error) { return false, errors.New("statfs failed") }
+			// AN ERROR BESIDE A YES, so only the error can make it unknown.
+			s.isCgroup2 = func(string) (bool, error) { return true, errors.New("statfs failed") }
 		case noEvents:
 			if err := os.MkdirAll(s.cgroup, 0o755); err != nil {
 				t.Fatal(err)

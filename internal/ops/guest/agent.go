@@ -609,10 +609,6 @@ func beginAttempt(ctx context.Context, c agentStartConfig, warn io.Writer) (agen
 
 	a := agentAttempt{id: fmt.Sprintf("%x", raw), conversation: c.conversation}
 
-	if err := ctx.Err(); err != nil {
-		return agentAttempt{}, fmt.Errorf("begin the agent's attempt: %w", err)
-	}
-
 	// ROOT'S ALONE, in /run/billet, which only root may write: the account the agent runs as
 	// cannot name the attempt the service answers for.
 	if _, err := (durablefile.Installer{}).Install(filepath.Dir(c.attempt), filepath.Base(c.attempt), 0o644,

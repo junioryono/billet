@@ -306,8 +306,10 @@ func TestAnAgentStateRequestTheGuestNeverTakesEndsWithTheOpen(t *testing.T) {
 		if got := refusalCode(t, err); got != nodeapi.StreamUnavailable {
 			t.Errorf("refused %s, want %s", got, nodeapi.StreamUnavailable)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the open was held by a write the guest never took")
+	// BELOW agentAskBound, so only the open's own context can have ended the write: the
+	// write's fallback bound would end it only after this has failed the test.
+	case <-time.After(agentAskBound / 2):
+		t.Fatal("the open was held by a write the guest never took past its own context")
 	}
 
 	select {

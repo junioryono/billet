@@ -59,6 +59,10 @@ const (
 	agentReadWait = 3 * time.Second
 	// agentReadFresh is how long one read answers every reader of its compute.
 	agentReadFresh = 2 * time.Second
+	// agentBackOff is how many times agentReadFresh an unreachable answer is kept: a guest or
+	// node that could not answer within the bound is asked again only after it, so a show
+	// polled, or a guest holding its stream past every deadline, costs a read that rarely.
+	agentBackOff = 5
 	// agentAnswersKept bounds the answers kept.
 	agentAnswersKept = 256
 	// agentAsksAtOnce bounds the computes asked at once.
@@ -78,6 +82,15 @@ func (r *agentReader) freshness() time.Duration {
 	}
 
 	return agentReadFresh
+}
+
+// lifetime is how long state answers every reader of its compute: unreachable backs off.
+func (r *agentReader) lifetime(state api.AgentState) time.Duration {
+	if state.Why == apiwire.AgentWhyUnreachable {
+		return agentBackOff * r.freshness()
+	}
+
+	return r.freshness()
 }
 
 // bound is how long one read may take.
@@ -104,7 +117,7 @@ func (r *agentReader) read(ctx context.Context, ws workspace.Workspace) api.Agen
 
 	r.mu.Lock()
 
-	if a, ok := r.answered[compute]; ok && r.now().Sub(a.at) < r.freshness() {
+	if a, ok := r.answered[compute]; ok && r.now().Sub(a.at) < r.lifetime(a.state) {
 		r.mu.Unlock()
 
 		return a.state
@@ -149,12 +162,13 @@ func (r *agentReader) read(ctx context.Context, ws workspace.Workspace) api.Agen
 
 // ask reads compute's agent once, by its deadline, records the answer for its readers, and
 // lets them go. AN ANSWER FOUND AFTER THE DEADLINE IS NOBODY'S: every reader was answered
-// unknown at it, and it is neither given nor kept.
+// unknown at it, and it is not given; unreachable is kept in its place, so a guest that
+// holds its stream past every deadline is asked again only once the answer is stale.
 func (r *agentReader) ask(ctx context.Context, compute string, ask *agentAsk) {
 	ctx, cancel := context.WithDeadline(ctx, ask.deadline)
 	defer cancel()
 
-	state := r.readOnce(ctx, compute)
+	state := r.safely(ctx, compute)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -165,13 +179,27 @@ func (r *agentReader) ask(ctx context.Context, compute string, ask *agentAsk) {
 	delete(r.asking, compute)
 
 	if !time.Now().Before(ask.deadline) {
-		ask.state = unknownAgent(apiwire.AgentWhyUnreachable)
-	} else {
-		ask.state = state
-		r.keep(compute, state)
+		state = unknownAgent(apiwire.AgentWhyUnreachable)
 	}
 
+	ask.state = state
+	r.keep(compute, state)
+
 	close(ask.done)
+}
+
+// safely is readOnce, with a panic in it answered unreachable. A PANIC HERE IS RECOVERED
+// HERE: the read runs on a goroutine of its own that several readers wait on, which nothing
+// else recovers, so one would end the control plane, scheduling included. What it panicked
+// with is never quoted.
+func (r *agentReader) safely(ctx context.Context, compute string) (state api.AgentState) {
+	defer func() {
+		if recover() != nil {
+			state = unknownAgent(apiwire.AgentWhyUnreachable)
+		}
+	}()
+
+	return r.readOnce(ctx, compute)
 }
 
 // keep records compute's answer, first letting go of every stale one and, while the
@@ -181,7 +209,7 @@ func (r *agentReader) keep(compute string, state api.AgentState) {
 
 	if len(r.answered) >= agentAnswersKept {
 		for id := range r.answered {
-			if now.Sub(r.answered[id].at) >= r.freshness() {
+			if now.Sub(r.answered[id].at) >= r.lifetime(r.answered[id].state) {
 				delete(r.answered, id)
 			}
 		}

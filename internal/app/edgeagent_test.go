@@ -111,6 +111,11 @@ func TestAnAgentsStateIsReadFromItsGuestThroughItsNode(t *testing.T) {
 			want: unknownAgent(apiwire.AgentWhyStarting)},
 		"no node": {ws: running, plane: &agentPlane{err: fmt.Errorf("x: %w", nodeplane.ErrNoNode)}, opens: 1,
 			want: unknownAgent(apiwire.AgentWhyUnreachable)},
+		"a node's streams all busy": {ws: running,
+			plane: &agentPlane{err: fmt.Errorf("x: %w", nodeplane.ErrStreamBusy)}, opens: 1,
+			want: unknownAgent(apiwire.AgentWhyBusy)},
+		"running with no compute": {ws: workspace.Workspace{ID: running.ID, State: workspace.StateRunning},
+			plane: &agentPlane{answer: finished}, want: unknownAgent(apiwire.AgentWhyStarting)},
 		"a compute the ledger cannot read": {ws: workspace.Workspace{ID: running.ID, State: workspace.StateRunning,
 			CurrentCompute: "gone"}, plane: &agentPlane{answer: finished},
 			want: unknownAgent(apiwire.AgentWhyUnreachable)},
@@ -350,14 +355,21 @@ func TestASilentGuestIsLetGoAtTheReadsDeadline(t *testing.T) {
 			t.Errorf("%d reads still hold their slot", asking)
 		}
 
-		if answered != 0 {
-			t.Errorf("an answer found after the deadline was kept (%d kept)", answered)
+		// ONLY UNREACHABLE KEPT, to back off from: nothing the guest might have said.
+		r.mu.Lock()
+		kept, ok := r.answered["c1"]
+		r.mu.Unlock()
+
+		if answered != 1 || !ok || kept.state != unknownAgent(apiwire.AgentWhyUnreachable) {
+			t.Errorf("after a silent guest's read %d answers were kept (%+v), want unreachable alone", answered,
+				kept.state)
 		}
 	})
 }
 
 // A READ WHOSE RELAY HANGS STILL ANSWERS ITS READERS BY ITS DEADLINE, and an answer the relay
-// brings later is nobody's: never given, never kept, and the next read asks again. Until
+// brings later is nobody's: never given, unreachable kept in its place, and the next read
+// asks again only once that has backed off. Until
 // the hung read ends, a reader of its compute is answered unknown at once, its slot still
 // held.
 func TestAReadWhoseRelayHangsAnswersItsReadersByItsDeadline(t *testing.T) {
@@ -417,12 +429,25 @@ func TestAReadWhoseRelayHangsAnswersItsReadersByItsDeadline(t *testing.T) {
 		asking, kept := len(r.asking), len(r.answered)
 		r.mu.Unlock()
 
-		if asking != 0 || kept != 0 {
-			t.Errorf("after the hung read ended: %d reads under way and %d answers kept, want none", asking, kept)
+		if asking != 0 || kept != 1 {
+			t.Errorf("after the hung read ended: %d reads under way and %d answers kept, want 0 and 1", asking, kept)
 		}
 
+		// BACKED OFF: answered unreachable from what was kept, nothing more opened, until the
+		// back-off has passed; a good read's freshness alone is not enough.
+		time.Sleep(agentReadFresh)
+
+		if state := r.read(t.Context(), running); state != unknownAgent(apiwire.AgentWhyUnreachable) ||
+			plane.opened() != 1 {
+			t.Errorf("a read inside the back-off answered %+v after %d opens, want unreachable and no open", state,
+				plane.opened())
+		}
+
+		time.Sleep(agentBackOff*agentReadFresh - agentReadFresh)
+
 		if state := r.read(t.Context(), running); state.Read != apiwire.AgentRead || plane.opened() != 2 {
-			t.Errorf("the next read answered %+v after %d opens, want a read of its own", state, plane.opened())
+			t.Errorf("the read after the back-off answered %+v after %d opens, want a read of its own", state,
+				plane.opened())
 		}
 	})
 }

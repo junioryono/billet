@@ -246,7 +246,12 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				t.Cleanup(func() { _ = os.Chmod(agentDir, 0o755) })
+				// LISTABLE AGAIN, so the test's own directory can be removed.
+				t.Cleanup(func() {
+					if err := os.Chmod(agentDir, 0o755); err != nil {
+						t.Error(err)
+					}
+				})
 			case tc.empty:
 			case tc.stuck:
 				// A NON-EMPTY DIRECTORY IN THE RECORD'S PLACE, which nothing here can remove.
