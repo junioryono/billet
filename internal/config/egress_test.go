@@ -155,26 +155,27 @@ func TestParseEgressEntryRefuses(t *testing.T) {
 	t.Parallel()
 
 	for raw, want := range map[string]string{
-		"":                   "empty",
-		"example.com.":       "ends in a dot",
-		"*.example.com.":     "ends in a dot",
-		"*":                  "not a name",
-		"*.com":              "top-level domain",
-		"foo.*.com":          "not a name",
-		"*example.com":       "not a name",
-		"exa mple.com":       "not a name",
-		"a..b":               "not a name",
-		"-a.example.com":     "not a name",
-		"203.0.113":          "no name ends in digits",
-		"203.0.113.0/33":     "not an address prefix",
-		"example.com/24":     "not an address prefix",
-		"203.0.113.5/24":     "write 203.0.113.0/24",
-		"0.0.0.0/0":          "every address",
-		"2001:db8::/32":      "is IPv6",
-		"2001:db8::1":        "is IPv6",
-		"::ffff:192.0.2.1":   "is IPv6",
-		"fe80::1%eth0":       "is IPv6",
-		"https://github.com": "not an address prefix",
+		"":                                "empty",
+		"example.com.":                    "ends in a dot",
+		"*.example.com.":                  "ends in a dot",
+		"*":                               "not a name",
+		"*.com":                           "top-level domain",
+		"foo.*.com":                       "not a name",
+		"*example.com":                    "not a name",
+		"exa mple.com":                    "not a name",
+		"a..b":                            "not a name",
+		"-a.example.com":                  "not a name",
+		"203.0.113":                       "no name ends in digits",
+		"203.0.113.0/33":                  "not an address prefix",
+		"example.com/24":                  "not an address prefix",
+		"203.0.113.5/24":                  "write 203.0.113.0/24",
+		"0.0.0.0/0":                       "every address",
+		"2001:db8::/32":                   "is IPv6",
+		"2001:db8::1":                     "is IPv6",
+		"::ffff:192.0.2.1":                "is IPv6",
+		"fe80::1%eth0":                    "is IPv6",
+		"https://github.com":              "not an address prefix",
+		strings.Repeat("a", 256) + ".com": "past the 255 a name may be",
 	} {
 		_, err := ParseEgressEntry(raw)
 		if err == nil || !strings.Contains(err.Error(), want) {
@@ -214,6 +215,41 @@ func TestOnlyFirecrackerMayCarryAnAllowlist(t *testing.T) {
 	// AND NOTHING IS ASKED OF A TIER WITH NO LIST.
 	if errs := (Tier{Provider: ProviderEC2}).EgressErrors("tier"); len(errs) != 0 {
 		t.Fatalf("an open EC2 tier was refused: %v", errs)
+	}
+}
+
+// AN ENTRY PAST ITS BOUND IS REFUSED UNQUOTED: a refusal names its start, never all of it.
+func TestAnEntryPastItsBoundIsRefusedUnquoted(t *testing.T) {
+	t.Parallel()
+
+	raw := strings.Repeat("a", 30<<10)
+
+	_, err := ParseEgressEntry(raw)
+	if err == nil || len(err.Error()) > 256 {
+		t.Fatalf("ParseEgressEntry(30 KiB) = %d bytes of error, want a short refusal", len(fmt.Sprint(err)))
+	}
+}
+
+// A WORKSPACE'S LIST PAST ITS BOUND IS REFUSED WHOLE, and none of its entries read: one
+// refusal, however many entries it holds and whatever they say.
+func TestAWorkspaceListPastItsBoundIsOneRefusal(t *testing.T) {
+	t.Parallel()
+
+	allow := make([]string, MaxEgressEntries+1)
+	for i := range allow {
+		allow[i] = "not a name!"
+	}
+
+	errs := CheckWorkspaceNetwork("workspaces.network", allow, nil)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "257 entries") {
+		t.Fatalf("errors = %v, want the bound named once", errs)
+	}
+
+	ports := make([]uint16, MaxPreviewPorts+1)
+
+	errs = CheckWorkspaceNetwork("workspaces.network", nil, ports)
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), fmt.Sprintf("%d ports", MaxPreviewPorts+1)) {
+		t.Fatalf("errors = %v, want the ports' bound named once", errs)
 	}
 }
 

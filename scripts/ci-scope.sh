@@ -107,7 +107,7 @@ is_replay_input() {
 		internal/thinpool/* | internal/thinroot/* | \
 		internal/tokenbroker/* | internal/usage/* | internal/version/* | internal/wallmeter/* | internal/wirecert/* | internal/wireshare/* | \
 		internal/workspace/* | internal/workspacectl/* | internal/thinpool/* | internal/thinroot/* | internal/workspacenet/* | \
-		internal/sealing/* | internal/workspacesecret/* | internal/onepassword/* | internal/guestsecrets/* | internal/guestcheckout/* | internal/guestclone/* | internal/guestagentstate/* | internal/deployarchive/* | \
+		internal/sealing/* | internal/workspacesecret/* | internal/onepassword/* | internal/guestsecrets/* | internal/guestcheckout/* | internal/guestclone/* | internal/guestagentstate/* | internal/deployarchive/* | internal/goldenspec/* | \
 		internal/contextstore/* | sdk/live-view/*) return 0 ;;
 	# internal/lifeops embeds the units and plists, so the harness builds deploy.
 	deploy/*) return 0 ;;

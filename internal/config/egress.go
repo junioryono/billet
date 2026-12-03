@@ -9,6 +9,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// maxEgressEntryLen bounds one entry: a DNS name is at most 253 bytes, and a range far
+// less.
+const maxEgressEntryLen = 255
+
 // MaxEgressEntries bounds one tier's allowlist. Each entry is compared with
 // every name a guest asks for, and the guests of a tier live under it for as
 // long as it stands; a longer list is a list nobody is reading.
@@ -109,6 +113,13 @@ type EgressEntry struct {
 func ParseEgressEntry(raw string) (EgressEntry, error) {
 	if raw == "" {
 		return EgressEntry{}, errors.New("an allowlist entry is empty")
+	}
+
+	// NO NAME OR RANGE IS LONGER THAN A NAME MAY BE, and an entry past it is refused
+	// before anything quotes it whole.
+	if len(raw) > maxEgressEntryLen {
+		return EgressEntry{}, fmt.Errorf("allowlist entry %q... is %d bytes, past the %d a name may be", raw[:32],
+			len(raw), maxEgressEntryLen)
 	}
 
 	if strings.Contains(raw, "/") {
