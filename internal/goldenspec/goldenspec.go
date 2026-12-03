@@ -21,12 +21,14 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
@@ -105,6 +107,11 @@ type Health struct {
 type Service struct {
 	Class  Class  `json:"class"`
 	Health Health `json:"health"`
+	// KeepProcess keeps a warm service's process running across a fork's release, where it
+	// is otherwise restarted (ADR-017): every fork then shares what the process held in
+	// memory when the golden was captured, its random state and any secret it made among it.
+	// Only a warm service may say so, and the golden records that it did.
+	KeepProcess bool `json:"keep_process,omitempty"`
 }
 
 // Compose names the application's own compose files and project.
@@ -187,8 +194,9 @@ type fileStart struct {
 }
 
 type fileService struct {
-	Class  Class      `yaml:"class"`
-	Health fileHealth `yaml:"health"`
+	Class       Class      `yaml:"class"`
+	Health      fileHealth `yaml:"health"`
+	KeepProcess bool       `yaml:"keep_process"`
 }
 
 type fileNetwork struct {
@@ -328,7 +336,7 @@ func Parse(raw []byte) (Spec, error) {
 				"{http: url}, {tcp: port} or {exited: code})", ErrRefused, bounded(name))
 		}
 
-		s.Services[name] = Service{Class: svc.Class, Health: svc.Health.Health}
+		s.Services[name] = Service{Class: svc.Class, Health: svc.Health.Health, KeepProcess: svc.KeepProcess}
 	}
 
 	if f.Network != nil {
@@ -339,20 +347,29 @@ func Parse(raw []byte) (Spec, error) {
 		return Spec{}, err
 	}
 
+	// WHAT PARSES READS BACK, by construction: JSON may spend more on a value than the file
+	// did (a quote, a line break), and the encoding is what Decode bounds.
+	enc, err := s.Encode()
+	if err != nil {
+		return Spec{}, err
+	}
+
+	if len(enc) > maxEncoded {
+		return Spec{}, fmt.Errorf("%w: %s encodes to %d bytes, past the %d a declaration is carried in", ErrRefused,
+			Path, len(enc), maxEncoded)
+	}
+
 	return s, nil
 }
 
-// maxEncoded bounds a declaration's canonical encoding. What parses stays inside it: JSON
-// spends at most two bytes for each byte of a command the file spent (a quote, a line break,
-// a tab), commands are bounded whole, and every other value is held to an alphabet JSON
-// writes as it is.
+// maxEncoded bounds a declaration's canonical encoding, which Parse holds what it accepts to.
 const maxEncoded = 2 * MaxFile
 
 // plainTags are the only tags a declaration's values carry: a string, a whole number, a
-// boolean, nothing, a mapping and a list. A fraction is refused by name; a binary scalar
+// boolean, a mapping and a list. A null is refused by name: in a list the decoder drops it,
+// so a command would run with an argument fewer than written. A fraction is refused by name; a binary scalar
 // would put bytes no string here holds into one.
-var plainTags = map[string]bool{"!!str": true, "!!int": true, "!!bool": true, "!!null": true, "!!map": true,
-	"!!seq": true}
+var plainTags = map[string]bool{"!!str": true, "!!int": true, "!!bool": true, "!!map": true, "!!seq": true}
 
 // maxTreeEntries bounds every list a declaration holds (the longest is an egress list) and
 // maxTreePairs every mapping (the largest is services).
@@ -373,6 +390,8 @@ func plainTree(n *yaml.Node) error {
 	switch {
 	case n.Anchor != "":
 		return fmt.Errorf("line %d: an anchor; a declaration names each value where it is used", n.Line)
+	case n.Kind == yaml.ScalarNode && n.Tag == "!!null":
+		return fmt.Errorf("line %d: a value left empty or null; write it, or leave its key out", n.Line)
 	case n.Kind == yaml.ScalarNode && n.Tag == "!!float":
 		return fmt.Errorf("line %d: a fraction, where every number here is a whole one", n.Line)
 	case n.Kind != yaml.DocumentNode && !plainTags[n.Tag]:
@@ -553,6 +572,11 @@ func checkService(name string, svc Service) error {
 		return fmt.Errorf("service %s: class %q is warm or checkout", name, bounded(string(svc.Class)))
 	}
 
+	if svc.KeepProcess && svc.Class != ClassWarm {
+		return fmt.Errorf("service %s: keep_process is a warm service's, and a checkout service is started in "+
+			"every workspace", name)
+	}
+
 	h := svc.Health
 
 	// ONLY ITS OWN KIND'S FIELD: a url on a tcp check, or a port on a compose one, is a check
@@ -616,9 +640,13 @@ func checkLoopbackURL(raw string) error {
 	}
 
 	for _, r := range raw {
-		if r <= 0x20 || r == 0x7f || r == '\\' || r > 0x7e {
+		if r <= 0x20 || r >= 0x7f || strings.ContainsRune(`"<>\\^`+"`"+`{|}`, r) {
 			return fmt.Errorf("an http health check's URL %q holds a character no URL does", bounded(raw))
 		}
+	}
+
+	if _, err := url.ParseRequestURI(raw); err != nil {
+		return fmt.Errorf("an http health check's URL %q is not one a request can be made to", bounded(raw))
 	}
 
 	return nil
@@ -641,9 +669,12 @@ func checkPath(p string) error {
 	return nil
 }
 
-// isControl is a control character an argument does not hold: every C0 control but a tab
-// and a line break, which JSON writes in six bytes for the one or two the file spent.
-func isControl(r rune) bool { return r < 0x20 && r != '\t' && r != '\n' && r != '\r' }
+// isControl is a character an argument does not hold: every control but a tab and a line
+// feed (a carriage return rewrites what a terminal shows), and the line and paragraph
+// separators.
+func isControl(r rune) bool {
+	return (unicode.IsControl(r) && r != '\t' && r != '\n') || r == '\u2028' || r == '\u2029'
+}
 
 // checkArgv holds a command to what a guest can run as written: empty, or at most maxArgs
 // arguments of at most maxArg bytes, none holding a NUL, the first not empty.
@@ -665,7 +696,7 @@ func checkArgv(where string, argv []string) error {
 	for _, a := range argv {
 		if len(a) > maxArg || strings.IndexFunc(a, isControl) >= 0 {
 			return fmt.Errorf("%s holds an argument past %d bytes, or with a control character other than a "+
-				"tab or a line break", where, maxArg)
+				"tab or a line feed", where, maxArg)
 		}
 
 		total += len(a)
@@ -714,8 +745,9 @@ func (s Spec) CheckoutServices() []string { return s.ofClass(ClassCheckout) }
 // JSON does not require).
 func (s Spec) Encode() ([]byte, error) {
 	// ONE ENCODING FOR ONE SPEC: a network's empty list is written as one, never as null.
+	written := s
 	if s.Network != nil {
-		s.Network = &Network{Egress: nonNil(s.Network.Egress), PreviewPorts: nonNilPorts(s.Network.PreviewPorts)}
+		written.Network = &Network{Egress: nonNil(s.Network.Egress), PreviewPorts: nonNilPorts(s.Network.PreviewPorts)}
 	}
 
 	var buf bytes.Buffer
@@ -723,7 +755,7 @@ func (s Spec) Encode() ([]byte, error) {
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 
-	if err := enc.Encode(s); err != nil {
+	if err := enc.Encode(written); err != nil {
 		return nil, fmt.Errorf("goldenspec: encode the golden's declaration: %w", err)
 	}
 

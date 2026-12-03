@@ -2,7 +2,7 @@ package github
 
 import (
 	"context"
-	"crypto/sha1" //nolint:gosec // the fake names its trees as git does, by SHA-1; nothing is secured by it
+	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -28,9 +28,10 @@ const (
 // theDeclaration is longer than one line of GitHub's base64, which wraps at 60 columns.
 const theDeclaration = "version: 1\ncompose:\n  project: widgets\n  files: [compose.yaml]\nservices: {}\n"
 
-// treeOf names a fake directory's tree as git would, by a SHA-1 of something its own.
+// treeOf names a fake directory's tree as git would, by a SHA-1 of something its own: a
+// name, which nothing is secured by.
 func treeOf(dir string) string {
-	sum := sha1.Sum([]byte("tree:" + dir)) //nolint:gosec // see the import
+	sum := sha1.Sum([]byte("tree:" + dir))
 
 	return hex.EncodeToString(sum[:])
 }
@@ -60,6 +61,13 @@ type goldenRepo struct {
 	// set, runs as the contents are read.
 	echoJWT    bool
 	onContents func()
+	// noSize lists every file without its size; submodules are paths listed as submodules;
+	// tagSHA, when set, is the sha every tag is answered as.
+	noSize     bool
+	submodules map[string]bool
+	tagSHA     string
+	// twice is a name every tree lists twice.
+	twice string
 	// truncated answers every tree truncated; treeSHA, when set, is the sha every tree is
 	// answered as; nested answers every tag as a tag of a tag.
 	truncated bool
@@ -84,10 +92,10 @@ func newGoldenRepo(t *testing.T) (*goldenRepo, WorkspaceTokens) {
 	}
 
 	g := &goldenRepo{f: f, head: theCommit,
-		refs:   map[string]gitObject{"refs/heads/main": {SHA: theCommit, Type: "commit"}},
-		tags:   map[string]string{},
-		files:  map[string]string{".billet/golden.yaml": theDeclaration},
-		links:  map[string]bool{},
+		refs:  map[string]gitObject{"refs/heads/main": {SHA: theCommit, Type: "commit"}},
+		tags:  map[string]string{},
+		files: map[string]string{".billet/golden.yaml": theDeclaration},
+		links: map[string]bool{}, submodules: map[string]bool{},
 		status: map[string]int{}, raw: map[string]string{}}
 
 	mux := http.NewServeMux()
@@ -206,7 +214,14 @@ func newGoldenRepo(t *testing.T) (*goldenRepo, WorkspaceTokens) {
 		}
 		g.mu.Unlock()
 
-		asJSON(w, map[string]any{"sha": r.PathValue("sha"), "object": gitObject{SHA: commit, Type: kind}})
+		g.mu.Lock()
+		sha := r.PathValue("sha")
+		if g.tagSHA != "" {
+			sha = g.tagSHA
+		}
+		g.mu.Unlock()
+
+		asJSON(w, map[string]any{"sha": sha, "object": gitObject{SHA: commit, Type: kind}})
 	})
 
 	mux.HandleFunc("GET /repositories/{id}/git/trees/{sha}", func(w http.ResponseWriter, r *http.Request) {
@@ -247,19 +262,32 @@ func newGoldenRepo(t *testing.T) (*goldenRepo, WorkspaceTokens) {
 			name, _, sub := strings.Cut(rel, "/")
 			full := strings.TrimPrefix(dir+"/"+name, "/")
 
+			size := int64(len(g.fileOf(p)))
+			sized := &size
+
+			if g.noSize {
+				sized = nil
+			}
+
 			switch {
+			case g.submodules[full]:
+				entries[name] = treeEntry{Path: name, Mode: "160000", Type: "commit", SHA: another}
 			case g.links[full]:
-				entries[name] = treeEntry{Path: name, Mode: "120000", Type: "blob", SHA: treeOf(full)}
+				entries[name] = treeEntry{Path: name, Mode: "120000", Type: "blob", SHA: treeOf(full), Size: &size}
 			case sub:
 				entries[name] = treeEntry{Path: name, Mode: "040000", Type: "tree", SHA: treeOf(full)}
 			default:
-				entries[name] = treeEntry{Path: name, Mode: "100644", Type: "blob", SHA: another}
+				entries[name] = treeEntry{Path: name, Mode: "100644", Type: "blob", SHA: another, Size: sized}
 			}
 		}
 
 		list := []treeEntry{}
 		for _, e := range entries {
 			list = append(list, e)
+
+			if e.Path == g.twice {
+				list = append(list, e)
+			}
 		}
 
 		sort.Slice(list, func(i, j int) bool { return list[i].Path < list[j].Path })
@@ -300,8 +328,10 @@ func newGoldenRepo(t *testing.T) (*goldenRepo, WorkspaceTokens) {
 		}
 
 		g.mu.Lock()
-		body, ok := g.files[r.PathValue("path")]
+		_, ok := g.files[r.PathValue("path")]
 		g.mu.Unlock()
+
+		body := g.fileOf(r.PathValue("path"))
 
 		if !ok {
 			answer(w, http.StatusNotFound, `{"message":"Not Found"}`)
@@ -317,6 +347,19 @@ func newGoldenRepo(t *testing.T) (*goldenRepo, WorkspaceTokens) {
 	t.Cleanup(srv.Close)
 
 	return g, NewWorkspaceTokensAt(srv.URL, OrganizationTarget("acme"), 7, 42, testAppKey())
+}
+
+// fileOf is path's bytes, with {JWT} the last JWT a mint carried.
+func (g *goldenRepo) fileOf(p string) string {
+	g.f.mu.Lock()
+	defer g.f.mu.Unlock()
+
+	jwt := ""
+	if n := len(g.f.mintJWTs); n > 0 {
+		jwt = g.f.mintJWTs[n-1]
+	}
+
+	return strings.ReplaceAll(g.files[p], "{JWT}", jwt)
 }
 
 // wrapped is base64 as GitHub's contents API answers it: a line break every 60 columns.
@@ -512,7 +555,15 @@ func TestAGoldensFileIsAbsentOnlyWhenItsTreesSaySo(t *testing.T) {
 		}
 	}
 
+	// A CLONE HOLDS NOTHING UNDER A REGULAR FILE: .billet a file proves the path absent.
 	g, w := newGoldenRepo(t)
+	g.files = map[string]string{".billet": "x"}
+
+	if got, err := w.ReadGoldenFile(t.Context(), "acme/widgets", "main", ".billet/golden.yaml"); err != nil || got.Found {
+		t.Errorf("a .billet that is a file read %+v, %v, want proved absent", got, err)
+	}
+
+	g, w = newGoldenRepo(t)
 	if _, err := w.ReadGoldenFile(t.Context(), "acme/widgets", "no-such-branch", ".billet/golden.yaml"); !errors.Is(err, ErrRefNotFound) {
 		t.Errorf("a missing ref read %v, want ErrRefNotFound", err)
 	}
@@ -532,7 +583,13 @@ func TestAGoldenReadThatCannotTellSaysSo(t *testing.T) {
 	t.Parallel()
 
 	contents := func(raw string) func(*goldenRepo) {
-		return func(g *goldenRepo) { g.status["contents"], g.raw["contents"] = http.StatusOK, raw }
+		return func(g *goldenRepo) {
+			g.files[".billet/golden.yaml"] = "version: 1\n"
+			g.status["contents"], g.raw["contents"] = http.StatusOK, raw
+		}
+	}
+	trees := func(raw string) func(*goldenRepo) {
+		return func(g *goldenRepo) { g.status["trees"], g.raw["trees"] = http.StatusOK, raw }
 	}
 	route := func(r string, status int) func(*goldenRepo) {
 		return func(g *goldenRepo) { g.status[r], g.raw[r] = status, `{"message":"no"}` }
@@ -548,37 +605,46 @@ func TestAGoldenReadThatCannotTellSaysSo(t *testing.T) {
 		ref string
 		set func(*goldenRepo)
 	}{
-		"HEAD that is no commit": {"", func(g *goldenRepo) { g.headAnswer = "not-a-sha" }},
-		"HEAD with a newline":    {"", func(g *goldenRepo) { g.headAnswer = theCommit + "\n" }},
-		"HEAD of forty letters":  {"", func(g *goldenRepo) { g.headAnswer = strings.Repeat("g", 40) }},
-		"a tag of a tag": {"v2", func(g *goldenRepo) {
+		"HEAD that is no commit":                {"", func(g *goldenRepo) { g.headAnswer = "not-a-sha" }},
+		"HEAD with a newline":                   {"", func(g *goldenRepo) { g.headAnswer = theCommit + "\n" }},
+		"HEAD of forty letters":                 {"", func(g *goldenRepo) { g.headAnswer = strings.Repeat("g", 40) }},
+		"a tree answered for another":           {"main", func(g *goldenRepo) { g.files = map[string]string{}; g.treeSHA = another }},
+		"HEAD lost":                             {"", route("head", 404)},
+		"refs lost":                             {"main", route("refs:heads/main", 404)},
+		"refs refused":                          {"main", route("refs:heads/main", 422)},
+		"refs failing":                          {"main", route("refs:heads/main", 502)},
+		"tags lost":                             {"main", route("refs:tags/main", 404)},
+		"refs in pages":                         {"main", func(g *goldenRepo) { g.link = `<https://x/?page=2>; rel="next"` }},
+		"refs that are no list":                 {"main", refs(`{}`)},
+		"refs that are null":                    {"main", refs(`null`)},
+		"a ref twice":                           {"main", refs(twice)},
+		"a ref naming nothing":                  {"main", refs(`[{"ref":"refs/heads/main"}]`)},
+		"a ref that is null":                    {"main", refs(`[null]`)},
+		"a ref that names nothing":              {"main", refs(`[{}]`)},
+		"a ref not asked for":                   {"main", refs(`[{"ref":"refs/heads/other","object":{"sha":"` + another + `","type":"commit"}}]`)},
+		"a ref's name twice":                    {"main", refs(`[{"ref":"refs/heads/x","Ref":"refs/heads/main","object":{"sha":"` + theCommit + `","type":"commit"}}]`)},
+		"a tree entry that is none":             {"main", trees(`{"sha":"` + theCommit + `","tree":[{}],"truncated":false}`)},
+		"a tree entry's path twice":             {"main", trees(`{"sha":"` + theCommit + `","tree":[{"path":"x","Path":".billet","mode":"040000","type":"tree","sha":"` + another + `"}],"truncated":false}`)},
+		"a file listed without its size":        {"main", func(g *goldenRepo) { g.noSize = true }},
+		"a tree naming an entry twice":          {"main", func(g *goldenRepo) { g.twice = ".billet" }},
+		"a tree not saying whether it is whole": {"main", trees(`{"sha":"` + theCommit + `","tree":[]}`)},
+		"a tag answered for another": {"v2", func(g *goldenRepo) {
 			g.refs = map[string]gitObject{"refs/tags/v2": {aTag, "tag"}}
 			g.tags[aTag] = theCommit
-			g.nested = true
+			g.tagSHA = another
 		}},
-		"a tree answered for another": {"main", func(g *goldenRepo) { g.files = map[string]string{}; g.treeSHA = another }},
-		"HEAD lost":                   {"", route("head", 404)},
-		"refs lost":                   {"main", route("refs:heads/main", 404)},
-		"refs refused":                {"main", route("refs:heads/main", 422)},
-		"refs failing":                {"main", route("refs:heads/main", 502)},
-		"tags lost":                   {"main", route("refs:tags/main", 404)},
-		"refs in pages":               {"main", func(g *goldenRepo) { g.link = `<https://x/?page=2>; rel="next"` }},
-		"refs that are no list":       {"main", refs(`{}`)},
-		"refs that are null":          {"main", refs(`null`)},
-		"a ref twice":                 {"main", refs(twice)},
-		"a ref naming nothing":        {"main", refs(`[{"ref":"refs/heads/main"}]`)},
-		"a ref naming a tree":         {"main", func(g *goldenRepo) { g.refs["refs/heads/main"] = gitObject{theCommit, "tree"} }},
-		"a ref naming no sha":         {"main", func(g *goldenRepo) { g.refs["refs/heads/main"] = gitObject{"main", "commit"} }},
-		"a tag lost":                  {"v2", func(g *goldenRepo) { g.refs = map[string]gitObject{"refs/tags/v2": {aTag, "tag"}} }},
-		"the contents lost":           {"main", route("contents", 404)},
-		"the contents failing":        {"main", route("contents", 502)},
-		"the trees lost":              {"main", func(g *goldenRepo) { g.files = map[string]string{}; route("trees", 404)(g) }},
-		"a tree truncated":            {"main", func(g *goldenRepo) { g.files = map[string]string{}; g.truncated = true }},
-		"a file its contents lost":    {"main", func(g *goldenRepo) { g.status["contents"], g.raw["contents"] = 404, `{"message":"Not Found"}` }},
-		"a .billet that is a link": {"main", func(g *goldenRepo) {
-			g.files = map[string]string{".billet/x": ""}
-			g.links[".billet"] = true
+		"a file of another size than its tree's": {"main", func(g *goldenRepo) {
+			g.files[".billet/golden.yaml"] = "version: 1\n"
+			g.status["contents"], g.raw["contents"] = http.StatusOK,
+				`{"type":"file","path":".billet/golden.yaml","encoding":"base64","content":"eA==","size":1}`
 		}},
+		"a ref naming no sha":      {"main", func(g *goldenRepo) { g.refs["refs/heads/main"] = gitObject{"main", "commit"} }},
+		"a tag lost":               {"v2", func(g *goldenRepo) { g.refs = map[string]gitObject{"refs/tags/v2": {aTag, "tag"}} }},
+		"the contents lost":        {"main", route("contents", 404)},
+		"the contents failing":     {"main", route("contents", 502)},
+		"the trees lost":           {"main", func(g *goldenRepo) { g.files = map[string]string{}; route("trees", 404)(g) }},
+		"a tree truncated":         {"main", func(g *goldenRepo) { g.files = map[string]string{}; g.truncated = true }},
+		"a file its contents lost": {"main", func(g *goldenRepo) { g.status["contents"], g.raw["contents"] = 404, `{"message":"Not Found"}` }},
 		"a directory":              {"main", contents(`[{"type":"file"}]`)},
 		"a link":                   {"main", contents(`{"type":"symlink","path":".billet/golden.yaml","encoding":"base64","content":"dmVyc2lvbjogMQo=","size":11}`)},
 		"another path's file":      {"main", contents(`{"type":"file","path":"elsewhere.yaml","encoding":"base64","content":"dmVyc2lvbjogMQo=","size":11}`)},
@@ -603,20 +669,64 @@ func TestAGoldenReadThatCannotTellSaysSo(t *testing.T) {
 	}
 }
 
-// A DECLARATION PAST ITS BOUND IS AN ANSWER, not could-not-tell: asking again changes nothing.
-func TestAGoldensFilePastItsBoundIsRefused(t *testing.T) {
+// A DECLARATION PAST ITS BOUND, OR NO REGULAR FILE AT ITS OWN PATH, OR A REF NAMING NO COMMIT,
+// IS AN ANSWER, not could-not-tell: asking again changes nothing. A file's trees say so before
+// any of it is read, so a file too large for any answer to carry is refused for what it is.
+func TestAGoldensFileThatIsNoneIsRefused(t *testing.T) {
 	t.Parallel()
 
-	g, w := newGoldenRepo(t)
-	g.files[".billet/golden.yaml"] = strings.Repeat("a", maxGoldenFile+1)
+	for name, c := range map[string]struct {
+		ref  string
+		want error
+		set  func(*goldenRepo)
+	}{
+		"past its bound": {"main", ErrFileRefused, func(g *goldenRepo) {
+			g.files[".billet/golden.yaml"] = strings.Repeat("a", 800<<10)
+		}},
+		"a link":           {"main", ErrFileRefused, func(g *goldenRepo) { g.links[".billet/golden.yaml"] = true }},
+		"a directory":      {"main", ErrFileRefused, func(g *goldenRepo) { g.files = map[string]string{".billet/golden.yaml/x": "x"} }},
+		"a submodule":      {"main", ErrFileRefused, func(g *goldenRepo) { g.submodules[".billet/golden.yaml"] = true }},
+		"a .billet link":   {"main", ErrFileRefused, func(g *goldenRepo) { g.files = map[string]string{".billet/x": ""}; g.links[".billet"] = true }},
+		"a .billet module": {"main", ErrFileRefused, func(g *goldenRepo) { g.files = map[string]string{".billet/x": ""}; g.submodules[".billet"] = true }},
+		"a ref naming a tree": {"main", ErrRefRefused, func(g *goldenRepo) {
+			g.refs["refs/heads/main"] = gitObject{theCommit, "tree"}
+		}},
+		"a tag of a tag": {"v2", ErrRefRefused, func(g *goldenRepo) {
+			g.refs = map[string]gitObject{"refs/tags/v2": {aTag, "tag"}}
+			g.tags[aTag] = theCommit
+			g.nested = true
+		}},
+	} {
+		g, w := newGoldenRepo(t)
+		c.set(g)
 
-	got, err := w.ReadGoldenFile(t.Context(), "acme/widgets", "main", ".billet/golden.yaml")
-	if !errors.Is(err, ErrFileTooLarge) || Undecided(err) || got.Found {
-		t.Errorf("a file past its bound read %+v, %v, want ErrFileTooLarge", got, err)
+		got, err := w.ReadGoldenFile(t.Context(), "acme/widgets", c.ref, ".billet/golden.yaml")
+		if !errors.Is(err, c.want) || Undecided(err) || got.Found {
+			t.Errorf("%s: read %+v, %v, want %v", name, got, err, c.want)
+		}
+
+		if asked := g.asked(); slices.Contains(asked, "contents") {
+			t.Errorf("%s: its contents were read: %v", name, asked)
+		}
+
+		if revoked := g.revoked(); len(revoked) != 1 {
+			t.Errorf("%s: revoked %v, want the build token", name, revoked)
+		}
+	}
+}
+
+// A WORKSPACES APP NOBODY CONFIGURED REFUSES, and mints and reads nothing.
+func TestAGoldenReadWithNoAppRefuses(t *testing.T) {
+	t.Parallel()
+
+	var w WorkspaceTokens
+
+	if _, err := w.ReadGoldenFile(t.Context(), "acme/widgets", "main", ".billet/golden.yaml"); !errors.Is(err, errNoWorkspacesApp) {
+		t.Errorf("ReadGoldenFile on no App = %v", err)
 	}
 
-	if revoked := g.revoked(); len(revoked) != 1 {
-		t.Errorf("revoked %v, want the build token", revoked)
+	if _, err := w.MintBuildToken(t.Context(), "acme/widgets"); !errors.Is(err, errNoWorkspacesApp) {
+		t.Errorf("MintBuildToken on no App = %v", err)
 	}
 }
 
@@ -663,6 +773,9 @@ func TestAGoldenReadNeverQuotesItsToken(t *testing.T) {
 			g.files[".billet/golden.yaml"] = "token: " + tok + "\n"
 		},
 		"an App credential echoed": func(g *goldenRepo) { g.echoJWT = true },
+		"a file that holds the App's JWT": func(g *goldenRepo) {
+			g.files[".billet/golden.yaml"] = "jwt: {JWT}\n"
+		},
 	} {
 		g, w := newGoldenRepo(t)
 		set(g)
@@ -676,6 +789,16 @@ func TestAGoldenReadNeverQuotesItsToken(t *testing.T) {
 
 		if msg := err.Error(); strings.Contains(msg, tok) || strings.Contains(msg, hidden) || strings.Contains(msg, "you sent") {
 			t.Errorf("%s: the error quotes GitHub's answer: %v", name, err)
+		}
+
+		g.f.mu.Lock()
+		jwts := slices.Clone(g.f.mintJWTs)
+		g.f.mu.Unlock()
+
+		for _, jwt := range jwts {
+			if strings.Contains(err.Error(), jwt) {
+				t.Errorf("%s: the error quotes the App's JWT", name)
+			}
 		}
 	}
 }

@@ -234,9 +234,9 @@ What a Docker Compose stack does inside a guest of the production image. It deci
 **What it means for the barrier.** A warm container is kept across a fork's barrier only under these conditions:
 - `live-restore` is on, so dockerd can be started again on the fork's identity (a new engine id) the way the barrier starts every unit again;
 - `containerd.service` is started again by its main process alone, never by killing its whole cgroup;
-- a `docker-<id>.scope` is admitted for a container whose compose labels name the golden's declared project and one of its warm services, and is neither started again nor swept.
+- a `docker-<id>.scope` is admitted for a container whose compose labels name the golden's declared project and one of its warm services, and is not swept.
 
-What a warm container carries crosses no VM, since each fork is a VM of its own, so none of it refuses a fork. The resolver cache is flushed at the barrier, which settles the note under "A namespace per fork" that a workspace's golden is to flush it.
+What a warm container carries on its disk crosses no VM, since each fork is a VM of its own, so none of it refuses a fork. What its process carries in memory, its userspace random state and any secret it made, would be the same in every fork, so the process is started again at each fork's release (`docker restart`, which goes through dockerd and so keeps the containerd rule above) unless the declaration says `keep_process` for it (ADR-017, decided 2026-12-03). The resolver cache is flushed at the barrier, which settles the note under "A namespace per fork" that a workspace's golden is to flush it.
 
 **What this does not establish.** A golden captured with its warm containers running, and a fork of it restored through the barrier, with the time from a workspace's request to a healthy stack. That is the run #518 is done when.
 

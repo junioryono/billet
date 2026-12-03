@@ -28,7 +28,7 @@ start:
   timeout: 15m
 services:
   postgres: {class: warm, health: compose}
-  valkey: {class: warm, health: {tcp: 6379}}
+  valkey: {class: warm, health: {tcp: 6379}, keep_process: true}
   aws: {class: warm, health: {http: "http://127.0.0.1:4566/_localstack/health"}}
   migrate: {class: checkout, health: {exited: 0}}
   api: {class: checkout, health: {http: "http://localhost:3000/healthz"}}
@@ -59,6 +59,11 @@ func TestADeclarationReadsAsWritten(t *testing.T) {
 	case s.Network == nil || !slices.Equal(s.Network.PreviewPorts, []uint16{3000, 3001, 3002}),
 		!slices.Equal(s.Network.Egress, []string{"registry.npmjs.org"}):
 		t.Errorf("network reads %+v", s.Network)
+	}
+
+	if !s.Services["valkey"].KeepProcess || s.Services["postgres"].KeepProcess {
+		t.Errorf("keep_process reads valkey %t, postgres %t", s.Services["valkey"].KeepProcess,
+			s.Services["postgres"].KeepProcess)
 	}
 
 	if got := s.WarmServices(); !slices.Equal(got, []string{"aws", "postgres", "valkey"}) {
@@ -166,6 +171,17 @@ func TestEveryRuleRefuses(t *testing.T) {
 		"a port as a fraction":             {with("{tcp: 6379}", "{tcp: 6379.9}"), "a fraction"},
 		"a preview port as a fraction":     {with("preview_ports: [3000, 3001, 3002]", "preview_ports: [3000.5]"), "a fraction"},
 		"a key twice":                      {with("valkey: {class", "postgres: {class"), `the key "postgres" twice`},
+		"a null in a command":              {with("argv: [bin/stack, up]", "argv: [bin/stack, null, up]"), "left empty or null"},
+		"a null beside a health check":     {with("{tcp: 6379}", "{tcp: 6379, http: null}"), "left empty or null"},
+		"a value left empty":               {with("env_file: .env.workspace", "env_file:"), "left empty or null"},
+		"a URL no request is made to":      {with(`/_localstack/health"`, `/%zz"`), "not one a request"},
+		"an argument holding a DEL":        {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: ["a\x7fb"]`), "control character"},
+		"an argument holding a C1 control": {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: ["a\x85b"]`), "control character"},
+		"a checkout service kept":          {with("migrate: {class: checkout, health: {exited: 0}}", "migrate: {class: checkout, health: {exited: 0}, keep_process: true}"), "keep_process is a warm service's"},
+		"a URL holding a quote":            {with(`/_localstack/health"`, `/a\"b"`), "a character no URL does"},
+		"a URL holding a brace":            {with(`/_localstack/health"`, `/a{b}"`), "a character no URL does"},
+		"a carriage return in a command":   {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: ["a\rb"]`), "control character"},
+		"a line separator in a command":    {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: ["a\Lb"]`), "control character"},
 		"a binary value":                   {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: [!!binary "/w=="]`), "tagged !!binary"},
 		"a tag of its own":                 {with("project: app", "project: !app app"), "tagged !app"},
 		"a key that is a number":           {with("valkey: {class", "7: {class"), "not a plain string"},

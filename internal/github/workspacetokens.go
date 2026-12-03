@@ -1029,10 +1029,14 @@ func repeatsAKey(body []byte) bool {
 
 // structPaths are where an answer billet reads is decoded into a struct, by field
 // names folded as foldKey folds them: the top of every answer, the repository's
-// owner, the permission's user and its flags, and each minted repository.
+// owner, the permission's user and its flags, each minted repository, and what a
+// golden's read decodes.
 var structPaths = func() map[string]bool {
 	paths := map[string]bool{}
-	for _, p := range []string{"", "owner", "user", "user.permissions", "repositories[]"} {
+	for _, p := range []string{"", "owner", "user", "user.permissions", "repositories[]",
+		// A golden's read (goldenfile.go): a list of refs and what each names, a tag's
+		// object, a tree's entries.
+		"[]", "[].object", "object", "tree[]"} {
 		parts := strings.Split(p, ".")
 		for i := range parts {
 			parts[i] = foldKey(parts[i])
