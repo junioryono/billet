@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/junioryono/billet/internal/agentauth"
 )
 
 // Workload is what a Spec asks a backend to run.
@@ -252,3 +254,56 @@ type HostFingerprinter interface {
 type GoldenStore interface {
 	StoreID(ctx context.Context) (string, error)
 }
+
+// GoldenApplication is the application a golden's build brings up in its guest (#518): the
+// declaration's canonical encoding, the commit it was read at and the file's digest, and the
+// repository by its name and GitHub's id. The guest clones that commit, compares the file's
+// digest, and claims both at its hold.
+type GoldenApplication struct {
+	Declaration  string
+	Commit       string
+	Digest       string
+	Repository   string
+	RepositoryID int64
+}
+
+// The states a golden build's hold is in (GoldenHold.State).
+const (
+	// HoldHeld is a guest at its hold, its build ended well.
+	HoldHeld = "held"
+	// HoldNotYet is a guest not at its hold yet: booting, or still building.
+	HoldNotYet = "not_yet"
+	// HoldUnfit is a guest at its hold that can never be a golden, for its reason.
+	HoldUnfit = "unfit"
+)
+
+// GoldenHold is where a golden build's guest is, asked once and briefly (#518): at its hold
+// and claiming what it built, not yet there, or unfit for a reason of the hold's closed set.
+type GoldenHold struct {
+	State  string
+	Reason string
+	// Commit and Digest are what a held guest claims it built: empty for none, which an
+	// application's build reads as unfit.
+	Commit string
+	Digest string
+	// TokenHeld says the guest's receiver holds the build's token, pushed by this host.
+	TokenHeld bool
+}
+
+// GoldenBuildHolder hands an application's golden build its token and asks where its guest
+// is (#518). Only a backend that brings an application up in a build's guest implements it,
+// and a node whose backend does not refuses an application's build rather than build its
+// image alone.
+type GoldenBuildHolder interface {
+	// PushBuildToken hands instance's guest the build's token, over its root receiver and
+	// never its metadata, refusing an instance the backend has not recorded as a build of
+	// the token's repository with an application. A receiver not yet listening is
+	// ErrBuildTokenNotYet, which the caller asks again.
+	PushBuildToken(ctx context.Context, instance string, tok agentauth.RepositoryToken) error
+	// GoldenHold asks instance's guest once, within a short bound, where it is.
+	GoldenHold(ctx context.Context, instance string) (GoldenHold, error)
+}
+
+// ErrBuildTokenNotYet is a build's token its guest's receiver cannot take yet: the guest is
+// still booting, or its build has not started the receiver.
+var ErrBuildTokenNotYet = errors.New("the golden build's guest does not take its token yet")

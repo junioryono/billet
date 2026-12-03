@@ -15,6 +15,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/guestclone"
+	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
@@ -90,6 +91,20 @@ func (r *Runner) WorkspaceCommand(
 
 			return res
 		}
+	}
+
+	// A GOLDEN BUILD'S HOLD (#518) carries the build's token, which no workspace's command
+	// may, so it is answered before a workspace's deliveries are read.
+	if kind == nodeapi.CommandGoldenHeld {
+		if err := r.goldenHeld(ctx, cmd, res.Workspace); err != nil {
+			res.Error = err.Error()
+
+			return res
+		}
+
+		res.OK = true
+
+		return res
 	}
 
 	// A DELIVERY THIS NODE DOES NOT DEFINE, OR NOT WHOLE, is refused: each kind's issue
@@ -338,6 +353,24 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		Trust: provider.TrustTrusted, Workload: provider.WorkloadGoldenBuild,
 	}
 
+	// AN APPLICATION IS BUILT OR REFUSED, NEVER DROPPED (#518): a backend that brings none up
+	// would build the image alone under a golden recording one, so the build is refused
+	// before anything is asked of it, and answered as one that started nothing.
+	if cmd.Application != nil {
+		app, err := applicationOf(*cmd.Application)
+		if err == nil {
+			_, err = capability[provider.GoldenBuildHolder](r.provider, "build an application's golden")
+		}
+
+		if err != nil {
+			out.NothingStarted = true
+
+			return err
+		}
+
+		spec.Application = &app
+	}
+
 	if started, err := r.alreadyStarted(ctx, name); err != nil || started {
 		return err
 	}
@@ -355,6 +388,133 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 	}
 
 	return nil
+}
+
+// applicationOf is an application as the wire carries it, in the words the backend builds
+// it by, refused unless it is one a guest could build (nodeapi.GoldenApplication.Check).
+func applicationOf(a nodeapi.GoldenApplication) (provider.GoldenApplication, error) {
+	if err := a.Check(); err != nil {
+		return provider.GoldenApplication{}, err
+	}
+
+	return provider.GoldenApplication{Declaration: a.Declaration, Commit: a.Commit, Digest: a.Digest,
+		Repository: a.Repository, RepositoryID: a.RepositoryID}, nil
+}
+
+// holdReasons maps the hold's closed refusals to the wire's: a build's own by name, and
+// any other the hold refuses a guest for as the guest's.
+var holdReasons = map[string]string{
+	guesthold.RefusedBuild: nodeapi.UnfitBuild, guesthold.RefusedUnclassified: nodeapi.UnfitUnclassified,
+	guesthold.RefusedUnhealthy: nodeapi.UnfitUnhealthy, guesthold.RefusedTimedOut: nodeapi.UnfitTimedOut,
+	guesthold.RefusedToken: nodeapi.UnfitToken, guesthold.RefusedWarm: nodeapi.UnfitWarm,
+}
+
+// goldenHeld answers where a golden build's guest is (#518), asked once and briefly, and
+// hands an application build's guest its token first when the command carries one.
+//
+// A HELD APPLICATION CLAIMS WHAT IT BUILT: the commit and the declaration's digest the
+// command names, or it is unfit (nodeapi.UnfitClaim). A guest that claims none, an image
+// older than the application's build among them, built the image alone, and is never
+// captured as the application's.
+func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		return err
+	}
+
+	holder, err := capability[provider.GoldenBuildHolder](r.provider, "ask a golden build where its guest is")
+	if err != nil {
+		return err
+	}
+
+	var app *provider.GoldenApplication
+
+	if cmd.Application != nil {
+		a, err := applicationOf(*cmd.Application)
+		if err != nil {
+			return err
+		}
+
+		app = &a
+	}
+
+	tok, err := buildTokenOf(cmd, app)
+	if err != nil {
+		return err
+	}
+
+	// THE TOKEN FIRST, while the guest waits for it: a receiver not yet listening is asked
+	// again by the next poll, and anything else refuses the poll, its guest's place unread.
+	if tok != nil {
+		if err := holder.PushBuildToken(ctx, name, *tok); err != nil && !errors.Is(err, provider.ErrBuildTokenNotYet) {
+			return fmt.Errorf("hand %s its build's token: %w", name, err)
+		}
+	}
+
+	hold, err := holder.GoldenHold(ctx, name)
+	if err != nil {
+		return fmt.Errorf("ask %s where its guest is: %w", name, err)
+	}
+
+	answer := nodeapi.GoldenHold{State: hold.State, TokenHeld: hold.TokenHeld}
+
+	switch hold.State {
+	case provider.HoldHeld:
+		answer.Commit, answer.Digest = hold.Commit, hold.Digest
+
+		// A HELD APPLICATION CLAIMS THE ONE THE COMMAND NAMES, or none was built.
+		if app != nil && (hold.Commit != app.Commit || hold.Digest != app.Digest) {
+			answer = nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitClaim, TokenHeld: hold.TokenHeld}
+		}
+	case provider.HoldUnfit:
+		answer.Reason = holdReasons[hold.Reason]
+		if answer.Reason == "" {
+			answer.Reason = nodeapi.UnfitGuest
+		}
+	}
+
+	if err := answer.Check(); err != nil {
+		return fmt.Errorf("%s's hold: %w", name, err)
+	}
+
+	out.Hold = &answer
+
+	return nil
+}
+
+// buildTokenOf is the build's token a golden_held carries, refused unless it is one token,
+// for the application's repository, and whole.
+func buildTokenOf(cmd nodeapi.WorkspaceCommand, app *provider.GoldenApplication) (*agentauth.RepositoryToken, error) {
+	var tok *agentauth.RepositoryToken
+
+	for _, d := range cmd.Deliveries {
+		if err := d.Check(); err != nil {
+			return nil, fmt.Errorf("a delivery to the golden build is refused: %w", err)
+		}
+
+		switch {
+		case d.Kind != nodeapi.DeliveryGoldenBuildToken:
+			return nil, fmt.Errorf("a golden build's hold takes its token alone, never a delivery of kind %q", d.Kind)
+		case app == nil:
+			return nil, errors.New("a golden build's token names no application, and only an application's " +
+				"build is given one")
+		case tok != nil:
+			return nil, errors.New("the hold delivers two build tokens")
+		case !strings.EqualFold(d.Repository, app.Repository):
+			return nil, fmt.Errorf("a build token for %s was delivered to a build of %s", d.Repository,
+				app.Repository)
+		}
+
+		t := agentauth.RepositoryToken{Repository: d.Repository, Token: agentauth.Secret(d.Token.Reveal()),
+			Expiration: d.ExpiresAt}
+		if err := t.Validate(); err != nil {
+			return nil, fmt.Errorf("a delivery to the golden build is refused: %w", err)
+		}
+
+		tok = &t
+	}
+
+	return tok, nil
 }
 
 func (r *Runner) goldenCapture(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
