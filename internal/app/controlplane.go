@@ -772,6 +772,18 @@ func (c *Controller) Schedule(
 		c.loops.Background("browser sessions", browsers.Run)
 	}
 
+	// AND THE SCHEDULES (#1321), on a loop of their own: only the controller fires a slot
+	// and carries a run, since two would each fire it; a dry run fires none, and a control
+	// plane that runs no workspaces has no schedule to fire.
+	if workspaces != nil && cp.cfg.Server != nil && cp.cfg.Server.Workspaces != nil {
+		schedules, err := newScheduleController(cp.cfg, cp.allocator, wire.nodes, workspaces.Requests)
+		if err != nil {
+			return nil, err
+		}
+
+		c.loops.Background("schedules", schedules.Run)
+	}
+
 	// THE REMOTE PLANE DRIVES ALL COMPUTE, and it is the only thing that can. A
 	// control plane without it serves the node wire, accepts registrations, and then
 	// never sends a single command.

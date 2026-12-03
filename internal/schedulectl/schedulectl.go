@@ -140,8 +140,8 @@ func New(d Deps, opts ...Option) (*Controller, error) {
 	return c, nil
 }
 
-// Run passes until ctx ends.
-func (c *Controller) Run(ctx context.Context) error {
+// Run passes until ctx ends: a background loop, which stops nothing else when a pass fails.
+func (c *Controller) Run(ctx context.Context) {
 	ticker := time.NewTicker(c.every)
 	defer ticker.Stop()
 
@@ -152,7 +152,7 @@ func (c *Controller) Run(ctx context.Context) error {
 
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-ticker.C:
 		}
 	}
