@@ -3094,6 +3094,39 @@ func TestASharesPreviewRecheckThatCouldNotTellStalesItsProof(t *testing.T) {
 	}
 }
 
+// A CLOCK THAT STEPS BACK MAKES A SHARE'S PROOF OLD, NEVER YOUNG: the next request asks
+// again, and a recheck GitHub was not asked for is refused as could-not-tell (#1322).
+func TestASharesPreviewProofIsOldWhenTheClockStepsBack(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+
+	pr.source.mu.Lock()
+	target := pr.source.targets[aWorkspace]
+	target.OwnerID = 4242
+	pr.source.targets[aWorkspace] = target
+	pr.source.shares = map[string]map[int64]string{aWorkspace: {1001: "viewer"}}
+	pr.source.mu.Unlock()
+
+	preview := pr.openPreview(pr.signIn())
+	host := previewHostOf(3000, aWorkspace)
+	send := func(req *http.Request) { req.AddCookie(preview) }
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK {
+		t.Fatalf("the viewer's preview answered %d", got.Code)
+	}
+
+	pr.source.mu.Lock()
+	pr.source.errs = map[string]error{aWorkspace: ErrUnasked}
+	pr.source.mu.Unlock()
+
+	pr.clock.advance(-10 * time.Minute)
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusServiceUnavailable {
+		t.Errorf("a proof from the clock's future, its recheck not asked: %d, want 503", got.Code)
+	}
+}
+
 // A SHARE'S PREVIEW AUTHORISED AGAIN ON ANOTHER GRANT IS ANOTHER BINDING: a share revoked
 // and granted again ends what the first grant opened, and the next request binds afresh;
 // a change of role keeps the binding (#1322).

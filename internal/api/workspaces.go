@@ -305,6 +305,19 @@ func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (Wo
 		return WorkspaceResponse{}, refused
 	}
 
+	// A SHARE REVOKED, OR GRANTED AGAIN, WHILE ITS GUEST WAS ASKED answers nothing either:
+	// the grant that let this person see it is read again.
+	if !a.Owner() {
+		shares, err := o.ws.Shares(ctx, a.Workspace.ID)
+
+		switch {
+		case err != nil:
+			return WorkspaceResponse{}, refuseUnreadable
+		case !a.Holds(shares, workspace.ActionView):
+			return WorkspaceResponse{}, refuseGrantGone
+		}
+	}
+
 	return resp, nil
 }
 

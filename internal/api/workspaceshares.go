@@ -376,6 +376,7 @@ func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended b
 
 	refusedIn := map[repository]bool{}
 	listed := make([]repository, 0, len(list))
+	proved := make([]Access, 0, len(list))
 
 	for i := range list {
 		ws := &list[i]
@@ -416,15 +417,32 @@ func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended b
 
 		out.Workspaces = append(out.Workspaces, o.response(&a, nil))
 		listed = append(listed, repo)
+		proved = append(proved, a)
 	}
 
 	// A ROW PROVED ON A KEPT YES whose repository GitHub refused later in the list leaves
-	// it too: GitHub's newest word answers every row of the repository.
+	// it too: GitHub's newest word answers every row of the repository. A refusal heard
+	// during the list may also be of the person, on every repository (GitHub knowing no such
+	// person), so every row left is proved again, from what is kept: a row whose kept yes
+	// that refusal took away leaves as well.
 	kept := out.Workspaces[:0]
 	for i := range out.Workspaces {
-		if !refusedIn[listed[i]] {
-			kept = append(kept, out.Workspaces[i])
+		if refusedIn[listed[i]] {
+			continue
 		}
+
+		if len(refusedIn) > 0 {
+			ws := proved[i]
+
+			switch _, refused := o.provedOr429(ctx, ws, false, proveCached, workspace.ActionView); {
+			case refused == refuseNoWorkspace, refused == refuseGrantGone:
+				continue
+			case refused != nil:
+				return WorkspaceList{}, refused
+			}
+		}
+
+		kept = append(kept, out.Workspaces[i])
 	}
 
 	out.Workspaces = kept

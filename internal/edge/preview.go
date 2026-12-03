@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -528,7 +529,7 @@ func (s *Server) recheckWhileOpen(ctx context.Context, cancel context.CancelFunc
 				// rechecks, so a budget short later counts from the last one that answered.
 				ps.refreshed(b, s.opts.Now())
 			case status == statusUnasked &&
-				s.opts.Now().Sub(time.Unix(0, b.proved.Load())) < previewShareStale:
+				proofAge(s.opts.Now(), b) < previewShareStale:
 			case status == statusUnasked:
 				cancel()
 
@@ -978,7 +979,7 @@ func (s *Server) install(ps *previewSession, t PreviewTarget, port uint16, gener
 func (s *Server) recheckShare(ctx context.Context, ps *previewSession, g *webauth.Grant, port uint16,
 	b *previewBinding,
 ) (*previewBinding, int, bool) {
-	age := s.opts.Now().Sub(time.Unix(0, b.proved.Load()))
+	age := proofAge(s.opts.Now(), b)
 
 	switch {
 	case age < previewShareRecheck:
@@ -986,7 +987,10 @@ func (s *Server) recheckShare(ctx context.Context, ps *previewSession, g *webaut
 	case !b.rechecking.CompareAndSwap(false, true):
 		// ANOTHER REQUEST RECHECKS IT: served meanwhile, unless no recheck has answered
 		// for longer than any should take.
-		if !ps.serves(b, s.opts.Now()) {
+		switch serve, again := ps.serves(b, s.opts.Now()); {
+		case again:
+			return nil, 0, true
+		case !serve:
 			return nil, http.StatusServiceUnavailable, false
 		}
 
@@ -1004,16 +1008,22 @@ func (s *Server) recheckShare(ctx context.Context, ps *previewSession, g *webaut
 	case status == http.StatusOK:
 		// ENDED OR REPLACED MEANWHILE: bound again, or the session's end said.
 		return nil, 0, true
-	case status == statusUnasked && ps.serves(b, s.opts.Now()):
-		// NOT ASKED, NOT REFUSED: GitHub said yes lately, and is asked again next time.
-		return b, http.StatusOK, false
+	case status == statusUnasked:
+		// NOT ASKED, NOT REFUSED: served while GitHub said yes lately, and asked again next
+		// time; a binding that is no longer the session's binds anew.
+		switch serve, again := ps.serves(b, s.opts.Now()); {
+		case again:
+			return nil, 0, true
+		case serve:
+			return b, http.StatusOK, false
+		}
+
+		return nil, http.StatusServiceUnavailable, false
 	case status == http.StatusServiceUnavailable:
 		// A RECHECK THAT COULD NOT TELL leaves nothing to serve on: until one answers, no
 		// request takes the last proof as standing.
 		b.proved.Store(0)
 
-		return nil, http.StatusServiceUnavailable, false
-	case status == statusUnasked:
 		return nil, http.StatusServiceUnavailable, false
 	}
 
@@ -1029,14 +1039,34 @@ func (s *Server) recheckShare(ctx context.Context, ps *previewSession, g *webaut
 }
 
 // serves says b may be served on its last proof at now: it is still ps's live binding, ps
-// stands, and the proof is younger than previewShareStale. A binding a stream's refusal
-// dropped meanwhile is not served on grace.
-func (ps *previewSession) serves(b *previewBinding, now time.Time) bool {
+// stands, and the proof is younger than previewShareStale. again says b is no longer ps's
+// binding, dropped by a stream's refusal or replaced, so the request authorises and binds
+// anew rather than being served on grace or refused as could-not-tell.
+func (ps *previewSession) serves(b *previewBinding, now time.Time) (serve, again bool) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
-	return !ps.ended && ps.binding == b && b.life.Err() == nil &&
-		now.Sub(time.Unix(0, b.proved.Load())) < previewShareStale
+	if !ps.ended && ps.binding != b {
+		return false, true
+	}
+
+	return !ps.ended && b.life.Err() == nil && proofAge(now, b) < previewShareStale, false
+}
+
+// proofAge is how long ago b's proof was, at now: a clock that stepped back before it, or a
+// proof taken away, is as old as a proof can be, never younger than none.
+func proofAge(now time.Time, b *previewBinding) time.Duration {
+	proved := b.proved.Load()
+	if proved == 0 {
+		return math.MaxInt64
+	}
+
+	age := now.Sub(time.Unix(0, proved))
+	if age < 0 {
+		return math.MaxInt64
+	}
+
+	return age
 }
 
 // refreshed marks b authorised again at now, and answers true, only while b is still ps's

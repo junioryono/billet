@@ -74,6 +74,9 @@ type grantProofs struct {
 	all   int
 
 	asking singleflight.Group
+	// gone is when GitHub last said no person holds an id, which no yes asked before it
+	// outlives, on any repository, kept or not yet.
+	gone map[int64]time.Time
 }
 
 // stands says no no was heard for k after asked: a yes asked then is still GitHub's word.
@@ -81,7 +84,7 @@ func (p *grantProofs) stands(k grantProofKey, asked time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	return asked.After(p.held[k].no)
+	return asked.After(p.held[k].no) && asked.After(p.gone[k.person])
 }
 
 // fresh says GitHub said yes for k less than grantProofLife before now, and has not said
@@ -98,7 +101,8 @@ func (p *grantProofs) freshSince(k grantProofKey, now time.Time) (time.Time, boo
 	defer p.mu.Unlock()
 
 	at, ok := p.held[k]
-	if !ok || !at.yes.After(at.no) || now.Sub(at.yes) >= grantProofLife || now.Before(at.yes) {
+	if !ok || !at.yes.After(at.no) || !at.yes.After(p.gone[k.person]) || now.Sub(at.yes) >= grantProofLife ||
+		now.Before(at.yes) {
 		return time.Time{}, false
 	}
 
@@ -140,7 +144,7 @@ func (p *grantProofs) keep(k grantProofKey, asked time.Time, yes, noRead bool) b
 	at := p.held[k]
 
 	if yes {
-		if !asked.After(at.no) {
+		if !asked.After(at.no) || !asked.After(p.gone[k.person]) {
 			return false
 		}
 
@@ -171,14 +175,30 @@ func (p *grantProofs) keep(k grantProofKey, asked time.Time, yes, noRead bool) b
 	return false
 }
 
-// forget records a no for person at asked against every proof kept of them, so no yes asked
-// before it answers again, on any repository.
+// forget records that GitHub said at asked no person holds person's id, so no yes asked
+// before it answers again, on any repository, kept already or answering later.
 func (p *grantProofs) forget(person int64, asked time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.gone == nil {
+		p.gone = make(map[int64]time.Time)
+	}
+
+	if asked.After(p.gone[person]) {
+		p.gone[person] = asked
+	}
+}
+
+// unreachable records a no at asked against every person's proof kept of k's repository,
+// reading and writing: GitHub said nothing here reaches it, which is no one person's answer.
+func (p *grantProofs) unreachable(k grantProofKey, asked time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	for key, held := range p.held {
-		if key.person == person && asked.After(held.no) {
+		if key.repository == k.repository && key.organisation == k.organisation && key.name == k.name &&
+			asked.After(held.no) {
 			held.no = asked
 			p.held[key] = held
 		}
@@ -188,10 +208,20 @@ func (p *grantProofs) forget(person int64, asked time.Time) {
 // standsFresh says a yes for k asked at asked still answers at now: no no heard since, and
 // younger than grantProofLife.
 func (p *grantProofs) standsFresh(k grantProofKey, asked, now time.Time) bool {
+	superseded, fresh := p.judge(k, asked, now)
+
+	return !superseded && fresh
+}
+
+// judge is, in one look, whether a no was heard for k after asked (superseded), and whether
+// a yes asked at asked is still within its life at now (fresh).
+func (p *grantProofs) judge(k grantProofKey, asked, now time.Time) (superseded, fresh bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	return asked.After(p.held[k].no) && now.Sub(asked) < grantProofLife && !now.Before(asked)
+	superseded = !asked.After(p.held[k].no) || !asked.After(p.gone[k.person])
+
+	return superseded, now.Sub(asked) < grantProofLife && !now.Before(asked)
 }
 
 // spend counts one question of payer's against the hour's budget, and says whether it
@@ -304,10 +334,15 @@ func (e *edgeWorkspaces) ProveGrantee(ctx context.Context, ws workspace.Workspac
 		switch {
 		case !ok || asked.IsZero():
 			return fmt.Errorf("a grantee's proof for GitHub user %d answered yes at no time", person)
-		case !e.proofs.stands(key, asked):
+		}
+
+		// ONE LOOK decides: a no heard since is GitHub's refusal, never could-not-tell.
+		switch superseded, fresh := e.proofs.judge(key, asked, e.now()); {
+		case superseded:
 			return fmt.Errorf("%w: GitHub refused GitHub user %d after it was asked", api.ErrNotProved, person)
-		case !e.proofs.standsFresh(key, asked, e.now()):
-			// OUTLIVED WHILE THIS CALLER WAITED: asked again rather than taken past its life.
+		case !fresh:
+			// OUTLIVED WHILE THIS CALLER WAITED: could-not-tell rather than taken past its life,
+			// and the next request asks again.
 			return fmt.Errorf("a grantee's proof for GitHub user %d outlived its life while it was shared", person)
 		}
 
@@ -378,6 +413,11 @@ func (e *edgeWorkspaces) prove(ctx context.Context, ws workspace.Workspace, key 
 
 		if errors.Is(err, github.ErrNoSuchPerson) {
 			e.proofs.forget(key.person, asked)
+		}
+
+		if errors.Is(err, github.ErrNotCovered) || errors.Is(err, github.ErrOutsideTarget) ||
+			errors.Is(err, ErrNoWorkspacesApp) {
+			e.proofs.unreachable(key, asked)
 		}
 
 		return asked, fmt.Errorf("%w: %w", api.ErrNotProved, err)

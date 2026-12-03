@@ -297,17 +297,17 @@ func TestARefusalOfCoverageOrOfThePersonTakesAwayTheirReading(t *testing.T) {
 	}
 
 	for name, tc := range map[string]struct {
-		refusal      error
-		apiGone, web bool
+		refusal                   error
+		apiGone, web, othersOnAPI bool
 	}{
 		"a repository no App reaches": {fmt.Errorf("%w: %w", workspacectl.ErrNotProved, github.ErrNotCovered),
-			true, false},
+			true, false, true},
 		"a repository outside the target": {fmt.Errorf("%w: %w", workspacectl.ErrNotProved,
-			github.ErrOutsideTarget), true, false},
+			github.ErrOutsideTarget), true, false, true},
 		"no such person": {fmt.Errorf("%w: %w: %w", workspacectl.ErrNotProved, github.ErrNoWriteAccess,
-			github.ErrNoSuchPerson), true, true},
+			github.ErrNoSuchPerson), true, true, false},
 		"an archived repository": {fmt.Errorf("%w: %w", workspacectl.ErrNotProved, github.ErrNoWriteAccess),
-			false, false},
+			false, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -320,6 +320,10 @@ func TestARefusalOfCoverageOrOfThePersonTakesAwayTheirReading(t *testing.T) {
 				if err := e.ProveGrantee(t.Context(), ws, 2002, false, api.Ask{Fresh: true}); err != nil {
 					t.Fatalf("the read of %s: %v", ws.Repository, err)
 				}
+			}
+
+			if err := e.ProveGrantee(t.Context(), api0, 3003, false, api.Ask{Fresh: true}); err != nil {
+				t.Fatalf("another person's read of acme/api: %v", err)
 			}
 
 			access.err = tc.refusal
@@ -335,7 +339,37 @@ func TestARefusalOfCoverageOrOfThePersonTakesAwayTheirReading(t *testing.T) {
 			if kept := e.proofs.fresh(reading(web), e.now()); kept == tc.web {
 				t.Errorf("the read of acme/web kept %t after the refusal, want %t", kept, !tc.web)
 			}
+
+			// A REPOSITORY NOTHING REACHES is no one person's answer: everyone's read of it goes.
+			other := reading(api0)
+			other.person = 3003
+
+			if kept := e.proofs.fresh(other, e.now()); kept == tc.othersOnAPI {
+				t.Errorf("another person's read of acme/api kept %t after the refusal, want %t", kept,
+					!tc.othersOnAPI)
+			}
 		})
+	}
+}
+
+// NO SUCH PERSON OUTLIVES A YES ASKED BEFORE IT, kept already or answering later: a yes asked
+// before GitHub said no person holds the id never stands, on any repository.
+func TestNoSuchPersonOutlivesAYesAnsweringLater(t *testing.T) {
+	t.Parallel()
+
+	var p grantProofs
+
+	web := grantProofKey{person: 2002, repository: 8888, organisation: 9919, name: "acme/web"}
+	t0 := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	p.forget(2002, t0.Add(time.Second))
+
+	if p.keep(web, t0, true, false) || p.fresh(web, t0.Add(2*time.Second)) || p.stands(web, t0) {
+		t.Error("a yes asked before no such person stood")
+	}
+
+	if !p.keep(web, t0.Add(2*time.Second), true, false) || !p.fresh(web, t0.Add(3*time.Second)) {
+		t.Error("a yes asked after no such person did not stand")
 	}
 }
 
@@ -368,6 +402,27 @@ func TestABindingNamingAnUnknownBasisEndsWhateverGrantItNames(t *testing.T) {
 					context.Cause(life))
 			}
 		})
+	}
+}
+
+// A WAITER'S YES IS JUDGED IN ONE LOOK: a no heard since it was asked is GitHub's refusal,
+// whether or not the yes also outlived its life, never could-not-tell.
+func TestAWaitersYesIsJudgedInOneLook(t *testing.T) {
+	t.Parallel()
+
+	var p grantProofs
+
+	key := grantProofKey{person: 2002, repository: 7777, organisation: 9919, name: "acme/api"}
+	t0 := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	p.keep(key, t0, true, false)
+	p.keep(key, t0.Add(time.Second), false, false)
+
+	if superseded, _ := p.judge(key, t0, t0.Add(grantProofLife+time.Minute)); !superseded {
+		t.Error("a yes a newer no took away, past its life too, is not judged superseded")
+	}
+
+	if superseded, fresh := p.judge(key, t0.Add(2*time.Second), t0.Add(3*time.Second)); superseded || !fresh {
+		t.Errorf("a yes asked after the no is judged superseded %t, fresh %t", superseded, fresh)
 	}
 }
 

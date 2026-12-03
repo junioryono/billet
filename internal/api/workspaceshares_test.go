@@ -42,7 +42,7 @@ type sharing struct {
 	// repoAnswers answers another repository's; endsWhileAsked is a workspace that ends
 	// while its proof is asked.
 	next           []error
-	repoAnswers    map[string]error
+	repoAnswers    map[string][]error
 	endsWhileAsked string
 }
 
@@ -124,8 +124,10 @@ func (f *fakeWorkspaces) ProveGrantee(_ context.Context, ws workspace.Workspace,
 		f.rows[ws.ID] = row
 	}
 
-	if err, ok := s.repoAnswers[ws.Repository]; ok {
-		return err
+	if answers := s.repoAnswers[ws.Repository]; len(answers) > 0 {
+		s.repoAnswers[ws.Repository] = answers[1:]
+
+		return answers[0]
 	}
 
 	if len(s.next) > 0 {
@@ -588,6 +590,59 @@ func TestASharedListShowsOnlyWhatIsSharedWithThePerson(t *testing.T) {
 	}
 }
 
+// revokingAgent is a backend whose guest, asked its agent's state, answers after the
+// workspace's shares were revoked.
+type revokingAgent struct{ *fakeWorkspaces }
+
+func (r revokingAgent) AgentState(_ context.Context, ws workspace.Workspace) api.AgentState {
+	r.mu.Lock()
+	r.sharing.shares[ws.ID] = nil
+	r.mu.Unlock()
+
+	return api.AgentState{Read: "unknown", Why: "busy"}
+}
+
+// A REFUSAL HEARD DURING A SHARED LIST MAY BE OF THE PERSON, on every repository: every row
+// left is proved again, and one whose yes that refusal took away leaves too.
+func TestASharedListProvesItsRowsAgainAfterARefusal(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend(workspace.RoleViewer)
+	ws.rows[wsID(5)] = workspace.Workspace{ID: wsID(5), OwnerID: 1001, Owner: "octocat", Repository: "acme/web",
+		RepositoryID: 9, Name: "web", State: workspace.StateRunning}
+	ws.sharing.shares[wsID(5)] = []workspace.Share{{WorkspaceID: wsID(5), Kind: workspace.GranteePerson,
+		GranteeID: 2002, GranteeLogin: "hubot", Role: workspace.RoleViewer, GrantedBy: "octocat"}}
+
+	// GITHUB SAYS NO SUCH PERSON on acme/api, which takes away the yes acme/web was listed on.
+	ws.sharing.repoAnswers = map[string][]error{"acme/web": {nil, api.ErrNotProved}, "acme/api": {api.ErrNotProved}}
+	a := workspacesAPI(t, ws)
+
+	code, body := send(t, a, hubot(t), http.MethodGet, "/api/v1/workspaces", "/api/v1/workspaces?shared=true", "")
+
+	var list api.WorkspaceList
+	if err := json.Unmarshal(body, &list); err != nil || code != http.StatusOK || len(list.Workspaces) != 0 {
+		t.Errorf("a list after a refusal that took away acme/web's yes: %d %s, want 200 and none", code, body)
+	}
+}
+
+// A SHARE REVOKED WHILE ITS GUEST IS ASKED ANSWERS NOTHING OF THE WORKSPACE: the grant that
+// let the person see it is read again after the agent's state is.
+func TestAShareRevokedWhileTheGuestIsAskedAnswersNothing(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend(workspace.RoleViewer)
+	a := workspacesAPI(t, revokingAgent{ws})
+
+	if code, _, body := getAs(t, a, hubot(t), wsID(1)); code != http.StatusNotFound {
+		t.Errorf("a viewer whose share was revoked while the guest was asked: %d %s, want 404", code, body)
+	}
+
+	// THE OWNER is answered as ever.
+	if code, _, body := getAs(t, a, person(t, ""), wsID(1)); code != http.StatusOK {
+		t.Errorf("the owner's read: %d %s", code, body)
+	}
+}
+
 // A REPOSITORY GITHUB REFUSES LATER IN A SHARED LIST TAKES ITS EARLIER ROWS OUT: a row proved
 // on a kept yes is answered by GitHub's newer no about the same repository.
 func TestASharedListKeepsNoRowOfARepositoryRefusedLater(t *testing.T) {
@@ -610,7 +665,7 @@ func TestASharedListKeepsNoRowOfARepositoryRefusedLater(t *testing.T) {
 		RepositoryID: 10, Name: "ops", State: workspace.StateRunning}
 	ws.sharing.shares[wsID(6)] = []workspace.Share{{WorkspaceID: wsID(6), Kind: workspace.GranteePerson,
 		GranteeID: 2002, GranteeLogin: "hubot", Role: workspace.RoleViewer, GrantedBy: "octocat"}}
-	ws.sharing.repoAnswers = map[string]error{"acme/web": nil, "acme/ops": nil}
+	ws.sharing.repoAnswers = map[string][]error{"acme/web": {nil}, "acme/ops": {nil}}
 	ws.sharing.endsWhileAsked = wsID(6)
 	a := workspacesAPI(t, ws)
 
