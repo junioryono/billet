@@ -1588,19 +1588,25 @@ func TestADeliveryIsBoundedAndSpaced(t *testing.T) {
 
 	r.s.alertElapsed = func(time.Time) time.Duration { return pass }
 
-	wait := alertRetryFirst
-	for try := int32(1); try <= alertMaxAttempts; try++ {
+	// THE CONTRACT, AS WRITTEN: five tries, the waits between them 30 s doubling, so a
+	// change to either is a change this test sees.
+	const limit = 5
+
+	waits := []time.Duration{30 * time.Second, 60 * time.Second, 120 * time.Second, 240 * time.Second}
+
+	for try := int32(1); try <= limit; try++ {
 		r.s.deliverAlertsOnce(t.Context(), "hook", dest, r.now)
 		if got := tries.Load(); got != try {
 			t.Fatalf("after try %d: %d requests", try, got)
 		}
 
-		if try == alertMaxAttempts {
+		if try == limit {
 			break
 		}
 
 		// DUE A WAIT AFTER THE TRY ENDED, to the nanosecond: not an instant before it, and
 		// at it, the next try.
+		wait := waits[try-1]
 		due := r.now.Add(pass + wait)
 
 		r.s.deliverAlertsOnce(t.Context(), "hook", dest, due.Add(-time.Nanosecond))
@@ -1609,12 +1615,11 @@ func TestADeliveryIsBoundedAndSpaced(t *testing.T) {
 		}
 
 		r.now = due
-		wait *= 2
 	}
 
 	r.s.deliverAlertsOnce(t.Context(), "hook", dest, r.now.Add(24*time.Hour))
-	if got := tries.Load(); got != alertMaxAttempts {
-		t.Errorf("%d requests, want the limit's %d", got, alertMaxAttempts)
+	if got := tries.Load(); got != limit {
+		t.Errorf("%d requests, want the limit's %d", got, limit)
 	}
 
 	report, err := r.a.AlertReport(t.Context(), 10)
@@ -1647,7 +1652,11 @@ func TestARetryWaitsFromWhenItsTryEnded(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// THE PASS'S OWN SPAN, measured around it: the try ended within it, so its wait ends
+	// no later than a wait after it, however slow the runner.
+	began := time.Now()
 	r.s.deliverAlertsOnce(t.Context(), "hook", dest, r.now)
+	outer := time.Since(began)
 
 	due, err := r.a.DueAlertNotices(t.Context(), "hook", r.now.Add(alertRetryFirst+100*time.Millisecond), 10)
 	if err != nil {
@@ -1655,6 +1664,80 @@ func TestARetryWaitsFromWhenItsTryEnded(t *testing.T) {
 	}
 	if len(due) != 0 {
 		t.Errorf("due %d notices a wait after the look began, before a wait after the try ended", len(due))
+	}
+
+	// AND IT IS DUE AGAIN, a wait after the pass ended at the latest, its one failed try
+	// counted: not settled, and not put off past its wait.
+	due, err = r.a.DueAlertNotices(t.Context(), "hook", r.now.Add(alertRetryFirst+outer), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 1 || due[0].Attempts != 1 {
+		t.Errorf("a wait after the pass ended, due %+v, want the notice with its one try", due)
+	}
+}
+
+// EACH NOTICE IN A PASS WAITS FROM ITS OWN TRY'S END: a second notice sent after the first
+// is due a wait after its own send ended, not the first's.
+func TestEachRetryInAPassWaitsFromItsOwnTry(t *testing.T) {
+	t.Parallel()
+
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(failing.Close)
+
+	r := newAlertStack(t, atRule())
+	dest := alerts.NewSender("hook", alerts.URL(failing.URL))
+
+	for _, lease := range []string{"job-a", "job-b"} {
+		if _, err := r.a.RecordAlertJudgement(t.Context(), &alloc.AlertJudgement{Rule: "deploys", LeaseID: lease,
+			Condition: "failed", Key: lease, Outcome: alloc.AlertHit, InARow: 1,
+			Notices: []alloc.AlertNotice{{Destination: "hook", Payload: []byte("{}")}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// THE FIRST SEND ENDS TWO SECONDS INTO THE PASS, THE SECOND FIVE.
+	var sends atomic.Int32
+
+	r.s.alertElapsed = func(time.Time) time.Duration {
+		if sends.Add(1) == 1 {
+			return 2 * time.Second
+		}
+
+		return 5 * time.Second
+	}
+
+	r.s.deliverAlertsOnce(t.Context(), "hook", dest, r.now)
+
+	dueAt := func(at time.Time) int {
+		t.Helper()
+
+		due, err := r.a.DueAlertNotices(t.Context(), "hook", at, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return len(due)
+	}
+
+	first, second := r.now.Add(2*time.Second+30*time.Second), r.now.Add(5*time.Second+30*time.Second)
+
+	if got := dueAt(first.Add(-time.Nanosecond)); got != 0 {
+		t.Errorf("%d notices due before the first's wait ended", got)
+	}
+
+	if got := dueAt(first); got != 1 {
+		t.Errorf("%d notices due when the first's wait ended, want the first alone", got)
+	}
+
+	if got := dueAt(second.Add(-time.Nanosecond)); got != 1 {
+		t.Errorf("%d notices due before the second's own wait ended, want the first alone", got)
+	}
+
+	if got := dueAt(second); got != 2 {
+		t.Errorf("%d notices due when the second's wait ended, want both", got)
 	}
 }
 
