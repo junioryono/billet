@@ -258,6 +258,45 @@ func TestAClockSteppedBackCountsNoChangeFromTheFuture(t *testing.T) {
 	}
 }
 
+// WITH MORE THAN THE BOUND'S WORTH IN THE MINUTE (a change a clock stepped back let in),
+// THE REFUSAL NAMES WHEN ONE MORE FITS: the oldest of the newest six leaving, not the
+// oldest of all.
+func TestARefusalPastTheBoundNamesWhenOneMoreFits(t *testing.T) {
+	r := newViewRig(t)
+	ctx := t.Context()
+
+	first := r.now.Add(time.Minute)
+
+	for i := range application.EmbedOriginChangesPerMinute {
+		*r.now = first.Add(time.Duration(i) * time.Second)
+
+		if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID,
+			[]string{fmt.Sprintf("https://a%d.example", i)}, "application"); err != nil {
+			t.Fatalf("change %d: %v", i+1, err)
+		}
+	}
+
+	// THE CLOCK STEPS BACK 30 S: the six are ahead of it, and a seventh is taken.
+	*r.now = first.Add(-30 * time.Second)
+
+	if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://back.example"},
+		"application"); err != nil {
+		t.Fatalf("a change with the clock stepped back: %v", err)
+	}
+
+	// CAUGHT UP: seven in the minute; one more fits once the first of the six has left.
+	*r.now = first.Add(6 * time.Second)
+
+	_, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://next.example"},
+		"application")
+
+	var exceeded *application.Exceeded
+	if !errors.As(err, &exceeded) || exceeded.RetryAfter != 54*time.Second {
+		t.Errorf("seven in the minute answered %v (%+v), want a refusal until the first of the newest six leaves",
+			err, exceeded)
+	}
+}
+
 // countKind is how many of events are of kind.
 func countKind(events []ApplicationEvent, kind string) int {
 	n := 0
@@ -306,6 +345,12 @@ func TestAnEmbedOriginsWriteIsHeldToItsKeyAndRecordsOnlyAChange(t *testing.T) {
 
 	if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, other.ID, r.key.ID, []string{"https://b.example"}, "application"); !errors.Is(err, ErrApplicationNotFound) {
 		t.Errorf("another application's key answered %v, want ErrApplicationNotFound", err)
+	}
+
+	// ANOTHER APPLICATION'S LIST AS IT IS KEPT, BY A KEY THAT STANDS but is not its own: the
+	// answer that takes no writer still asks whose key it is.
+	if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, other.ID, r.key.ID, nil, "application"); !errors.Is(err, ErrApplicationNotFound) {
+		t.Errorf("a standing key sending another application's list kept answered %v, want ErrApplicationNotFound", err)
 	}
 
 	if _, err := r.a.RevokeApplicationKey(ctx, r.key.ID, ApplicationKeyRevoked, "operator ops"); err != nil {

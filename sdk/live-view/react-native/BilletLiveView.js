@@ -36,6 +36,9 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
   handler.current = onEvent;
   const url = useMemo(() => viewerURL(viewer.current), []);
   const connectTimer = useRef(0);
+  // connectBy is when the page must have said it connected, from the hand-off: an effect
+  // run again arms only what is left of it, never a fresh deadline.
+  const connectBy = useRef(0);
   // OVER once this component ended the view itself: the WebView goes with it, so a view
   // the application was told had ended is not still showing, or still holding input.
   const [over, setOver] = useState(false);
@@ -75,6 +78,14 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
     endHere("lost");
   }, [fail, endHere]);
 
+  // A SECOND DOCUMENT LOADING after the hand-off has lost the first and its token,
+  // whether or not it ever says ready (one that never boots says nothing).
+  const loadStarted = useCallback(() => {
+    if (stage.current === "handed" || stage.current === "open") {
+      endHere("lost");
+    }
+  }, [endHere]);
+
   // THE READY DEADLINE, cancelled by the effect's cleanup alone: a cleanup that React
   // replays (Strict Mode) leaves the token where it is, and the effect's next run starts
   // the deadline again. The connect deadline is started at the hand-off, so a page that
@@ -86,14 +97,15 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       }
     }, READY_WAIT);
     // AN EFFECT RUN AGAIN WHILE THE TOKEN IS HANDED (a refresh in development, a hidden
-    // screen shown again) arms the connect deadline again, as its cleanup cleared it.
+    // screen shown again) arms what is left of the connect deadline, as its cleanup
+    // cleared it.
     if (stage.current === "handed") {
       clearTimeout(connectTimer.current);
       connectTimer.current = setTimeout(() => {
         if (stage.current === "handed") {
           endHere("unavailable");
         }
-      }, READY_WAIT);
+      }, Math.max(0, connectBy.current - Date.now()));
     }
     return () => {
       clearTimeout(timer);
@@ -130,6 +142,7 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       // THE CONNECT DEADLINE: an injection that landed in a document reloaded meanwhile
       // reaches no opener, and the view then ends rather than waiting forever.
       clearTimeout(connectTimer.current);
+      connectBy.current = Date.now() + READY_WAIT;
       connectTimer.current = setTimeout(() => {
         if (stage.current === "handed") {
           endHere("unavailable");
@@ -162,6 +175,7 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       originWhitelist={[url.origin]}
       onShouldStartLoadWithRequest={(req) => isViewer(req.url, viewer.current)}
       onMessage={onMessage}
+      onLoadStart={loadStarted}
       onError={lost}
       onHttpError={lost}
       onContentProcessDidTerminate={lost}

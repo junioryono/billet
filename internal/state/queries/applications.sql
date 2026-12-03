@@ -191,7 +191,7 @@ VALUES (@id, @at, @kind, @application_id, @key_id, @actor, @detail);
 
 -- name: ApplicationKeyEventsSince :many
 -- When each of one application's events of one kind that a key of its own did after
--- since and no later than until happened, oldest first, bounded: a rate's window, read
+-- since and no later than until happened, newest first, bounded: a rate's window, read
 -- in the transaction that would add to it. An operator's events name no key and are not
 -- among them, and an event stamped after until (a clock since stepped back) counts
 -- nothing.
@@ -202,7 +202,7 @@ SELECT at
    AND key_id <> ''
    AND at > CAST(@since AS TEXT)
    AND at <= CAST(@until AS TEXT)
- ORDER BY at
+ ORDER BY at DESC
  LIMIT CAST(@max_rows AS BIGINT);
 
 -- name: ListApplicationEvents :many

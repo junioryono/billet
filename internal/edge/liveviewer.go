@@ -178,26 +178,31 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 		return kept
 	}
 
-	// A PLACE IN THE LINE, or nothing at once. The place is given back once the page holds
-	// the read, so the line is all waiting pages and the read is apart from it.
-	select {
-	case s.viewerWaiting <- struct{}{}:
-	default:
-		return nil
-	}
-
 	by := time.Now().Add(s.viewerWait)
 
 	read, cancel := context.WithDeadline(ctx, by)
 	defer cancel()
 
+	// THE READ AT ONCE IF IT IS FREE; else a place in the line, or nothing at once. A page
+	// that holds the read holds no place, so the line is all waiting pages and a burst of
+	// one more than it is never refused while the read is free.
 	select {
 	case s.viewerReading <- struct{}{}:
-		<-s.viewerWaiting
-	case <-read.Done():
-		<-s.viewerWaiting
+	default:
+		select {
+		case s.viewerWaiting <- struct{}{}:
+		default:
+			return nil
+		}
 
-		return nil
+		select {
+		case s.viewerReading <- struct{}{}:
+			<-s.viewerWaiting
+		case <-read.Done():
+			<-s.viewerWaiting
+
+			return nil
+		}
 	}
 
 	// A READ TAKEN PAST ITS BOUND STARTS NOTHING, asked of the time itself: the read and
@@ -208,8 +213,9 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 		return nil
 	}
 
-	// WHAT THE READ BEFORE THIS ONE KEPT, while this page waited for it, answers.
-	if kept := s.viewerKept.get(id, time.Now()); kept != nil {
+	// WHAT THE READ BEFORE THIS ONE KEPT, while this page waited for it, answers, still
+	// within this page's bound.
+	if kept := s.viewerKept.get(id, time.Now()); kept != nil && time.Now().Before(by) {
 		<-s.viewerReading
 
 		return kept

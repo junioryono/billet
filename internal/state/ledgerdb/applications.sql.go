@@ -17,7 +17,7 @@ SELECT at
    AND key_id <> ''
    AND at > CAST($3 AS TEXT)
    AND at <= CAST($4 AS TEXT)
- ORDER BY at
+ ORDER BY at DESC
  LIMIT CAST($5 AS BIGINT)
 `
 
@@ -30,7 +30,7 @@ type ApplicationKeyEventsSinceParams struct {
 }
 
 // When each of one application's events of one kind that a key of its own did after
-// since and no later than until happened, oldest first, bounded: a rate's window, read
+// since and no later than until happened, newest first, bounded: a rate's window, read
 // in the transaction that would add to it. An operator's events name no key and are not
 // among them, and an event stamped after until (a clock since stepped back) counts
 // nothing.

@@ -541,15 +541,15 @@ func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, key
 		return nil, fmt.Errorf("%w: %w", ErrEmbedOrigins, err)
 	}
 
-	// AN UNCHANGED LIST TAKES NO WRITER: the key and the row read together, and a list
-	// already kept answered from them.
+	// AN UNCHANGED LIST TAKES NO WRITER, answered from a read of the row and then of the
+	// key. THE ROW FIRST: a read may see each statement at its own moment (PostgreSQL's
+	// READ COMMITTED), and a key's standing never comes back once revoked, expired or its
+	// application removed, so a key that stands after the row was read stood when it was
+	// read, and the list answered is one the key's standing and the row shared.
 	unchanged := false
 
 	err = a.db.View(ctx, func(db querier) error {
 		q := state.ReadQueries(db)
-		if err := keyStandsTx(ctx, q, keyID, id, a.now()); err != nil {
-			return err
-		}
 
 		r, err := q.ReadApplication(ctx, id)
 
@@ -558,7 +558,13 @@ func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, key
 			return ErrApplicationNotFound
 		case err != nil:
 			return fmt.Errorf("alloc: read application %s: %w", id, err)
-		case r.RemovedAt != "":
+		}
+
+		if err := keyStandsTx(ctx, q, keyID, id, a.now()); err != nil {
+			return err
+		}
+
+		if r.RemovedAt != "" {
 			return fmt.Errorf("%w: %s", ErrApplicationRemoved, id)
 		}
 
@@ -588,7 +594,7 @@ func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, key
 }
 
 // keyEmbedChanges is when each change an application's keys made to its embed origins
-// in the minute up to now happened, oldest first, at most the bound's worth.
+// in the minute up to now happened, newest first, at most the bound's worth.
 func (a *Allocator) keyEmbedChanges(ctx context.Context, q state.ReadOps, id string) ([]string, error) {
 	now := a.now()
 
@@ -604,14 +610,15 @@ func (a *Allocator) keyEmbedChanges(ctx context.Context, q state.ReadOps, id str
 }
 
 // embedChangesExceeded refuses a key's change once the minute holds the bound's worth,
-// naming when the oldest leaves it; nil admits.
+// naming when one more would fit: when the oldest of the newest bound's worth leaves it
+// (changes are newest first). Nil admits.
 func embedChangesExceeded(changes []string, now time.Time) error {
 	if len(changes) < application.EmbedOriginChangesPerMinute {
 		return nil
 	}
 
 	return &application.Exceeded{Which: application.QuotaEmbedOriginChanges,
-		Limit: application.EmbedOriginChangesPerMinute, RetryAfter: retryAfter(changes[0], now)}
+		Limit: application.EmbedOriginChangesPerMinute, RetryAfter: retryAfter(changes[len(changes)-1], now)}
 }
 
 // retryAfter is how long until a change counted at oldest leaves the minute's window,

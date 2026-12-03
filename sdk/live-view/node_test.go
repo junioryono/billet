@@ -62,18 +62,25 @@ func TestThePageLoadsOnlyItsOwnFiles(t *testing.T) {
 	// EVERY SCRIPT AND STYLESHEET IS ONE OF ITS FILES: a script element of any type with
 	// no source of the edge's, a style element or a style attribute is inline.
 	lower := strings.ToLower(string(page))
-	for rest := lower; ; {
-		i := strings.Index(rest, "<script")
-		if i < 0 {
-			break
-		}
+	ownSource := regexp.MustCompile(`\s(src|href)="/browser/live-view/[a-z0-9.-]+"`)
 
-		tag, _, _ := strings.Cut(rest[i:], ">")
-		if !strings.Contains(tag, `src="/browser/live-view/`) {
-			t.Errorf("the page carries an inline script, which its policy refuses: %s>", tag)
-		}
+	for _, element := range []string{"<script", "<link"} {
+		for rest := lower; ; {
+			i := strings.Index(rest, element)
+			if i < 0 {
+				break
+			}
 
-		rest = rest[i+len("<script"):]
+			// AN ATTRIBUTE OF ITS OWN NAME, NOT ONE ENDING IN IT (data-src): a source of the
+			// edge's own files.
+			tag, _, _ := strings.Cut(rest[i:], ">")
+			if !ownSource.MatchString(tag) {
+				t.Errorf("the page carries a %s that is not one of its own files, which its policy refuses: %s>",
+					element[1:], tag)
+			}
+
+			rest = rest[i+len(element):]
+		}
 	}
 
 	if strings.Contains(lower, "<style") || strings.Contains(lower, "style=") {

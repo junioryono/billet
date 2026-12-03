@@ -10,13 +10,20 @@ import { Arm, CLICK_GAP, Clicks, kindOf, mirrorFor } from "../viewer/core.js";
 // and place, of one button; anything else starts again at one.
 test("presses near in time and place count up to three", () => {
   const c = new Clicks();
-  assert.deepEqual([c.press("left", 10, 10, 0), c.press("left", 12, 11, 200), c.press("left", 12, 11, 400),
-    c.press("left", 12, 11, 600)], [1, 2, 3, 1]);
-  assert.equal(c.press("left", 12, 11, 600 + CLICK_GAP + 1), 1, "a press past the gap counts one");
-  assert.equal(c.press("right", 12, 11, 600 + CLICK_GAP + 2), 1, "another button counts one");
-  assert.equal(c.press("right", 30, 11, 600 + CLICK_GAP + 3), 1, "a press far away counts one");
-  assert.equal(c.press("right", 30, 30, 600 + CLICK_GAP + 4), 1, "a press far away in y alone counts one");
-  assert.equal(c.press("right", 30, 30, 600 + 2 * CLICK_GAP + 4), 2, "a press exactly the gap after counts on");
+  const d = doc;
+  assert.deepEqual([c.press("left", 10, 10, 0, d), c.press("left", 12, 11, 200, d), c.press("left", 12, 11, 400, d),
+    c.press("left", 12, 11, 600, d)], [1, 2, 3, 1]);
+  assert.equal(c.press("left", 12, 11, 600 + CLICK_GAP + 1, d), 1, "a press past the gap counts one");
+  assert.equal(c.press("right", 12, 11, 600 + CLICK_GAP + 2, d), 1, "another button counts one");
+  assert.equal(c.press("right", 30, 11, 600 + CLICK_GAP + 3, d), 1, "a press far away counts one");
+  assert.equal(c.press("right", 30, 30, 600 + CLICK_GAP + 4, d), 1, "a press far away in y alone counts one");
+  assert.equal(c.press("right", 30, 30, 600 + 2 * CLICK_GAP + 4, d), 2, "a press exactly the gap after counts on");
+  // ANOTHER DOCUMENT, OR A RESET, STARTS AGAIN.
+  assert.equal(c.press("right", 30, 30, 600 + 2 * CLICK_GAP + 5, { page: "T1", doc: 8 }), 1,
+    "the first press on the next document counts one");
+  c.reset();
+  assert.equal(c.press("right", 30, 30, 600 + 2 * CLICK_GAP + 6, { page: "T1", doc: 8 }), 1,
+    "a press after a reset counts one");
 });
 
 const doc = { page: "T1", doc: 7 };

@@ -41,6 +41,10 @@ import {
 // view's budget may hold a frame back up to a second.
 const FOCUS_WAIT = 2500;
 
+// clock is the time a tap's authority and a click's count are measured on: monotonic, so
+// a wall clock stepped back never stretches the moment a tap holds.
+const clock = () => performance.now();
+
 // How long a view waits for its close after the engine said it ended.
 const ENDED_WAIT = 3000;
 
@@ -264,14 +268,21 @@ export class LiveView {
   // field takes ends at FOCUS_WAIT. So a page can never raise a field, a password's or
   // an address's that the platform would fill, but under the person's own tap on it.
   onFocus(v) {
+    // A REPORT NAMING ITS DOCUMENT ONLY IN PART is no report: an engine names both or
+    // neither.
+    const named = focusDocOf(v);
+    if (!named && v && (v.page !== undefined || v.doc !== undefined) && mirrorFor(v)) {
+      return;
+    }
     this.focus = mirrorFor(v);
     // THE DOCUMENT THE FIELD IS IN, as the engine names it; an engine before it names
-    // none, and its report is taken for the document shown.
-    this.focusDoc = focusDocOf(v);
+    // none, and its report is bound to the document shown when it came, so it never
+    // counts for a later one.
+    this.focusDoc = named || (this.focus && this.meta ? { page: this.meta.page, doc: this.meta.doc } : null);
     if (!this.held) {
       return;
     }
-    switch (this.arm.focus(kindOf(this.focus), this.focusDoc || this.meta, Date.now())) {
+    switch (this.arm.focus(kindOf(this.focus), this.focusDoc || this.meta, clock())) {
       case "show":
         clearTimeout(this.focusTimer);
         this.showMirror(this.focus);
@@ -287,8 +298,16 @@ export class LiveView {
   // its keyboard for.
   showMirror(want) {
     if (this.field && this.field.dataset.element === want.element) {
-      // CHANGED IN PLACE, so a field a person is typing into keeps the keyboard.
+      // CHANGED IN PLACE, so a field a person is typing into keeps the keyboard (a field
+      // made anew outside the person's gesture would not raise it on a phone); a change
+      // of kind starts it empty, so a composition begun for one field is never sent to
+      // the next.
+      const changed = this.field.dataset.kind !== kindOf(want);
       this.shape(this.field, want);
+      this.field.dataset.kind = kindOf(want);
+      if (changed) {
+        this.clearField();
+      }
     } else {
       this.makeField(want);
     }
@@ -317,6 +336,7 @@ export class LiveView {
     this.mirror = new Mirror();
     field.id = "mirror-field";
     field.dataset.element = want.element;
+    field.dataset.kind = kindOf(want);
     this.shape(field, want);
     // NOTHING IS KEPT TO CORRECT: the field holds one character between keystrokes.
     field.setAttribute("autocapitalize", "none");
@@ -455,6 +475,7 @@ export class LiveView {
   dropGestures() {
     this.press = this.press ? { ...this.press, dropped: true } : null;
     this.remoteTouch = null;
+    this.clicks.reset();
   }
 
   // focusMirror is called in a person's gesture: the keyboard comes up now, for the
@@ -468,8 +489,8 @@ export class LiveView {
     // THE PAGE'S FIELD COUNTS ONLY ON THE DOCUMENT SHOWN: a field another document named
     // (the last one's, or the next one's before its frame) makes a plain field until the
     // document shown names one.
-    const current = this.focus && (!this.focusDoc || sameDoc(this.focusDoc, this.meta)) ? this.focus : null;
-    this.arm.tap(this.meta, Date.now(), kindOf(current));
+    const current = this.focus && sameDoc(this.focusDoc, this.meta) ? this.focus : null;
+    this.arm.tap(this.meta, clock(), kindOf(current));
     const want = current || mirrorFor({ tag: "input", type: "text" });
     const field = this.field || this.makeField(want);
     // SHOWN BEFORE IT IS FOCUSED: a hidden field takes no focus, and the page's word on
@@ -480,12 +501,19 @@ export class LiveView {
     this.root.classList.add("typing");
     field.focus({ preventScroll: true });
     clearTimeout(this.focusTimer);
-    // NO FIELD TOOK THE FOCUS in the tap's time: the tap's authority ends with it.
-    this.focusTimer = setTimeout(() => {
-      if (this.arm.expire(Date.now()) === "end") {
+    // NO FIELD TOOK THE FOCUS in the tap's time: the tap's authority ends with it. A timer
+    // that runs early waits out what is left of the moment.
+    const check = () => {
+      if (this.arm.expire(clock()) === "end") {
         this.endMirror();
+        return;
       }
-    }, FOCUS_WAIT);
+      const s = this.arm.state;
+      if (s && s.phase === "waiting") {
+        this.focusTimer = setTimeout(check, Math.max(1, FOCUS_WAIT - (clock() - s.at)));
+      }
+    };
+    this.focusTimer = setTimeout(check, FOCUS_WAIT);
   }
 
   listen() {
@@ -540,7 +568,7 @@ export class LiveView {
       // THE CLICK COUNT IS THE VIEWER'S OWN: a pointer event's detail is 0, so a double
       // or triple click is counted here, from presses near in time and place.
       const button = buttonName(ev.button);
-      const clicks = this.clicks.press(button, ev.clientX, ev.clientY, Date.now());
+      const clicks = this.clicks.press(button, ev.clientX, ev.clientY, clock(), this.meta);
       this.press = { id: ev.pointerId, target: { page: this.meta.page, doc: this.meta.doc }, at,
         button, clicks, dropped: false };
       ev.preventDefault();
@@ -581,6 +609,8 @@ export class LiveView {
       return;
     }
     this.press = null;
+    // A CANCELLED PRESS IS NO CLICK: the next press counts from one.
+    this.clicks.reset();
     if (press.dropped) {
       return;
     }

@@ -32,10 +32,12 @@
 
   function servedFrom(r) {
     try {
-      var s = r.document && r.document.currentScript;
-      // A SCRIPT ELEMENT, NOT WHATEVER document.currentScript NAMES: a page's own markup
-      // can put an element of another kind under that name (<img name="currentScript">),
-      // whose src would otherwise pin a token to the origin it names.
+      // THE DOCUMENT'S OWN currentScript, read through Document's accessor and never the
+      // name on the document, which a page's own markup can shadow (<img
+      // name="currentScript">) to switch the pin off or turn it; and a script element,
+      // nothing else.
+      var accessor = r.Document && Object.getOwnPropertyDescriptor(r.Document.prototype, "currentScript");
+      var s = accessor && typeof accessor.get === "function" && r.document ? accessor.get.call(r.document) : null;
       if (typeof r.HTMLScriptElement !== "function" || !(s instanceof r.HTMLScriptElement)) {
         return null;
       }
@@ -95,6 +97,7 @@
     var ended = false;
     var handed = false;
     var connected = false;
+    var loads = 0;
 
     function emit(out) {
       if (out.type === "ended") {
@@ -110,8 +113,25 @@
       }
     }
 
+    // finish is an ending the SDK gives itself, once: its token, its timers, its listener
+    // and its frame all go before the application is told, so a view it was told had
+    // ended never connects or holds input afterwards.
+    function finish(why) {
+      if (ended) {
+        return;
+      }
+      token = null;
+      win.clearTimeout(readyTimer);
+      win.clearTimeout(connectTimer);
+      win.removeEventListener("message", onMessage);
+      if (frame.parentNode) {
+        frame.parentNode.removeChild(frame);
+      }
+      emit({ type: "ended", why: why, code: 0 });
+    }
+
     function onMessage(ev) {
-      if (ev.source !== frame.contentWindow || ev.origin !== origin) {
+      if (ended || ev.source !== frame.contentWindow || ev.origin !== origin) {
         return;
       }
       var d = ev.data;
@@ -130,13 +150,13 @@
           // leave the view neither connected nor ended.
           connectTimer = win.setTimeout(function () {
             if (!connected) {
-              emit({ type: "ended", why: "unavailable", code: 0 });
+              finish("unavailable");
             }
           }, waitReady);
         } else if (handed) {
           // A SECOND READY is a frame that loaded again after its token went: it holds
           // none now, and the view has ended.
-          emit({ type: "ended", why: "lost", code: 0 });
+          finish("lost");
         }
         return;
       }
@@ -157,13 +177,21 @@
     }
 
     win.addEventListener("message", onMessage);
+    // A FRAME THAT LOADS A SECOND DOCUMENT has lost the first, and its token with it,
+    // whether or not the second says ready: one that never boots, or that its policy
+    // refuses to frame, says nothing at all.
+    frame.addEventListener("load", function () {
+      loads++;
+      if (loads > 1) {
+        finish("lost");
+      }
+    });
     container.appendChild(frame);
 
-    // A FRAME THAT NEVER SAYS READY ENDS, visibly, and its token goes with it.
+    // A FRAME THAT NEVER SAYS READY ENDS, and its token goes with it.
     readyTimer = win.setTimeout(function () {
       if (token !== null) {
-        token = null;
-        emit({ type: "ended", why: "unavailable", code: 0 });
+        finish("unavailable");
       }
     }, waitReady);
 

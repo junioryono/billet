@@ -319,19 +319,25 @@ export const CLICK_GAP = 500;
 export const CLICK_SLOP = 4;
 
 // Clicks counts a press's clicks, one to three, as a platform counts a double or triple
-// click: a press of the same button near in time and place to the last one counts on
-// from it, any other press counts one. A pointer event's own detail is always 0.
+// click: a press of the same button on the same document near in time and place to the
+// last one counts on from it, any other press counts one, and reset (a press cancelled,
+// a document left, input lost) starts again. A pointer event's own detail is always 0.
 export class Clicks {
   constructor() {
     this.last = null;
   }
 
-  press(button, x, y, now) {
+  press(button, x, y, now, doc) {
     const l = this.last;
-    const count = l && l.button === button && now - l.at <= CLICK_GAP &&
+    const same = !!l && !!doc && l.page === doc.page && l.doc === doc.doc;
+    const count = same && l.button === button && now - l.at <= CLICK_GAP &&
       Math.abs(x - l.x) <= CLICK_SLOP && Math.abs(y - l.y) <= CLICK_SLOP ? (l.count % 3) + 1 : 1;
-    this.last = { button, x, y, at: now, count };
+    this.last = { button, x, y, at: now, count, page: doc ? doc.page : "", doc: doc ? doc.doc : 0 };
     return count;
+  }
+
+  reset() {
+    this.last = null;
   }
 }
 

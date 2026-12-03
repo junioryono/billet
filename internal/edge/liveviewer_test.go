@@ -350,9 +350,14 @@ func TestAPageWhoseOriginsCannotBeProvedIsFramedNowhere(t *testing.T) {
 				vr.srv.viewerReading <- struct{}{}
 			}
 		}, id: viewerSID, reads: 0, within: time.Second},
+		// THE READ HELD AND EVERY PLACE IN THE LINE TAKEN: nothing at once (a page takes a
+		// free read without a place, so the read is held here too).
 		"every place in the line taken": {set: func(vr *viewRig) {
 			vr.views.origins = map[string][]string{viewerSID: {"https://app.example"}}
 			vr.srv.viewerWait = time.Hour
+			for range viewerReads {
+				vr.srv.viewerReading <- struct{}{}
+			}
 			for range viewerWaiters {
 				vr.srv.viewerWaiting <- struct{}{}
 			}
@@ -427,6 +432,33 @@ func TestAPageWhoseOriginsCannotBeProvedIsFramedNowhere(t *testing.T) {
 				return vr.views.originsDone == vr.views.originsAsked
 			})
 		})
+	}
+}
+
+// A PAGE TAKES A FREE READ WITHOUT A PLACE IN THE LINE: with every place taken and the
+// read free, a burst one larger than the line is still framed by its origins.
+func TestAPageTakesAFreeReadWithEveryPlaceInTheLineTaken(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, true)
+	vr.views.mu.Lock()
+	vr.views.origins = map[string][]string{viewerSID: {"https://app.example"}}
+	vr.views.mu.Unlock()
+
+	for range viewerWaiters {
+		vr.srv.viewerWaiting <- struct{}{}
+	}
+
+	t.Cleanup(func() {
+		for range viewerWaiters {
+			<-vr.srv.viewerWaiting
+		}
+	})
+
+	rec := vr.page(t, "/browser/sessions/"+viewerSID+"/live")
+
+	if got := frameAncestors(t, rec); got != "https://app.example" {
+		t.Errorf("frame-ancestors %q with the read free, want the session's origins", got)
 	}
 }
 
