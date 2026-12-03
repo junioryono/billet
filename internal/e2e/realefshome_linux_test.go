@@ -76,7 +76,7 @@ func requireRealEFSHomes(t *testing.T) realEFSHomes {
 		t.Fatalf("the deliveries file is not a regular file root's alone (mode %v)", fi.Mode())
 	}
 
-	raw, err := os.ReadFile(path) //nolint:gosec // G304: the operator's own file, held to root's alone above
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read the deliveries file: %v", err)
 	}
@@ -267,6 +267,8 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 
 	s := newStack(t, overTheWire, withBackend(config.ProviderFirecracker, build), withWriteAccess(ownersWriteAccess{}),
 		withNodeHomes(func(t *testing.T, _ string) map[string]node.HomeAttacher {
+			t.Helper()
+
 			firstHomes = efsNode(t)
 
 			return firstHomes
@@ -451,7 +453,7 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 	t.Log("MEASURED: the suspension settled the home, and what was written before it was there after the resume")
 
 	// 4. A NODE RESTARTED UNDER A RUNNING GUEST.
-	restartNodeUnderAWriter(t, s, env, sh, a, gateway, fixed, firstHomes, efsNode, deployment, &current)
+	current = restartNodeUnderAWriter(t, s, env, sh, a, gateway, fixed, firstHomes, efsNode, deployment)
 
 	// 3, AGAIN: `billet guest home unmount` by hand, and no nfs4 mount left in any of the
 	// guest's mount namespaces, judged in the guest.
@@ -478,11 +480,12 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 // restartNodeUnderAWriter is item 4: a runner writer on a's home, the node process ended
 // under it (its tunnel closed as its process's end closes it), a replacement started
 // under the same name over a provider and homes of its own, and the writer's progress read
-// from the guest's own disk, never through the home it waits on.
+// from the guest's own disk, never through the home it waits on. It answers the
+// replacement's provider.
 func restartNodeUnderAWriter(t *testing.T, s *stack, env realWorkspaceHost, sh *homeShell, a workspace.Workspace,
 	gateway string, fixed *fixedEFSHomes, firstHomes map[string]node.HomeAttacher,
-	efsNode func(t *testing.T) map[string]node.HomeAttacher, deployment string, current *provider.Provider,
-) {
+	efsNode func(t *testing.T) map[string]node.HomeAttacher, deployment string,
+) provider.Provider {
 	t.Helper()
 
 	home := agentauth.HomeMount
@@ -542,7 +545,6 @@ func restartNodeUnderAWriter(t *testing.T, s *stack, env realWorkspaceHost, sh *
 	// THE REPLACEMENT: a provider and homes of its own over the same host and records.
 	np := s.firstNode
 	np.provider, np.homes = env.build(t, deployment), efsNode(t)
-	*current = np.provider
 
 	replacement := startNodeLoop(t, testLogger(t), s.wireAddr, np)
 	t.Cleanup(replacement.stop)
@@ -585,6 +587,8 @@ func restartNodeUnderAWriter(t *testing.T, s *stack, env realWorkspaceHost, sh *
 		"replacement registered); the plane renewed the home %d time(s) on the replacement's registration, and the "+
 		"writer resumed and finished %s after it, with no error", fields[0],
 		registeredAt.Sub(stoppedAt).Round(time.Second), fixed.renewals.Load(), recoveredIn.Round(time.Second))
+
+	return np.provider
 }
 
 // mountBlocksWhileUnreachable is item 5: every mount target dropped inside the sandbox, a
