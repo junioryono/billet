@@ -547,6 +547,19 @@ func TestTheSDKNamesTheEdgeThatServesIt(t *testing.T) {
 			t.Errorf("the SDK was written to name %q", bad)
 		}
 	}
+
+	// A LAST LABEL THAT ONLY BEGINS LIKE A NUMBER IS A NAME, as the configuration takes it.
+	for _, good := range []string{"https://billet.0xgo", "https://edge.example", "https://127.0.0.1:7718"} {
+		if _, err := sdkFor(good); err != nil {
+			t.Errorf("the SDK refused %q: %v", good, err)
+		}
+	}
+
+	for _, bad := range []string{"https://edge."} {
+		if _, err := sdkFor(bad); err == nil {
+			t.Errorf("the SDK was written to name %q", bad)
+		}
+	}
 }
 
 // AN EDGE THAT SERVES NO VIEWS SERVES NO PAGE.

@@ -13,6 +13,7 @@
 import {
   Arm,
   CLICK_SLOP,
+  COMMIT_WAIT,
   Clicks,
   KIND,
   Mirror,
@@ -41,6 +42,9 @@ import {
 // before it lets the keyboard go: the engine reads the focus four times a second, and a
 // view's budget may hold a frame back up to a second.
 const FOCUS_WAIT = 2500;
+
+// MAX_FOCUS bounds a focus report's bytes, as the engine bounds what it reads of a field.
+const MAX_FOCUS = 4096;
 
 // clock is the time a tap's authority and a click's count are measured on: monotonic, so
 // a wall clock stepped back never stretches the moment a tap holds.
@@ -112,6 +116,22 @@ export class LiveView {
   // open connects with token, which is offered once in the WebSocket's subprotocols and
   // never kept: the caller's copy is its own to drop.
   open(url, token) {
+    // THE DOCUMENT GOING (a reload, a navigation) ENDS THE VIEW, said to the embedder before
+    // it goes, from the moment the view has a token, its socket made or not: what replaces
+    // it may never boot or say anything.
+    window.addEventListener("pagehide", () => {
+      // A VIEW ALREADY ENDED, its page kept showing why, still says its page is going, once,
+      // so its embedder takes the page away rather than leaving a reload with no token.
+      if (this.over) {
+        if (!this.departedSaid) {
+          this.departedSaid = true;
+          this.emit("ended", { why: "lost", code: 0, departed: true });
+        }
+        return;
+      }
+      this.departedSaid = true;
+      this.finish("lost", "The view has closed.", 0, true);
+    });
     let ws;
     try {
       ws = new WebSocket(url, [SUBPROTOCOL, TOKEN_PROTOCOL + token]);
@@ -164,7 +184,10 @@ export class LiveView {
         break;
       }
       case KIND.focus:
-        this.onFocus(readJSON(frame.payload));
+        // A FOCUS IS A FEW SHORT WORDS: one larger is no report, never parsed.
+        if (frame.payload.length <= MAX_FOCUS) {
+          this.onFocus(readJSON(frame.payload));
+        }
         break;
       case KIND.pages:
         this.onPages(readJSON(frame.payload));
@@ -360,11 +383,11 @@ export class LiveView {
       if (!live()) {
         return;
       }
-      this.act(this.mirror.compositionEnd(field.value));
+      this.act(this.mirror.compositionEnd(field.value, clock()));
       // A COMPOSITION'S TRAILING COMMIT, if a browser writes one, comes before the person
       // types again: what waits for it ends at their next key, or a second after the
       // composition's end at most, on the field's state as it is then.
-      setTimeout(() => this.mirror.settle(), 1000);
+      setTimeout(() => this.mirror.settleAfter(clock()), COMMIT_WAIT + 10);
     });
     field.addEventListener("input", (ev) => live() && this.act(this.mirror.input(field.value, ev.isComposing)));
     field.addEventListener("keydown", (ev) => live() && this.mirrorKey(ev));
@@ -396,11 +419,12 @@ export class LiveView {
   // clearField empties the mirrored field and any composition, whatever it held, its
   // caret after its one character.
   clearField() {
-    // A COMPOSITION BEING DROPPED stays dropped through the field's emptying.
-    const discarding = this.mirror.discarding;
+    // A COMPOSITION BEING DROPPED, or one whose commit is awaited, stays so through the
+    // field's emptying, with what it committed and when it ended.
+    const { discarding, commit, endedAt } = this.mirror;
     this.mirror = new Mirror();
     if (discarding) {
-      this.mirror.discarding = discarding;
+      Object.assign(this.mirror, { discarding, commit, endedAt });
     }
     if (this.field) {
       this.field.value = SENTINEL;
@@ -414,7 +438,11 @@ export class LiveView {
   // Backspace. An edit it cannot stop, or one inside a composition, is the input event's.
   beforeInput(ev) {
     // A DISCARDED COMPOSITION'S COMMIT is dropped here too, not sent as typed text.
-    if (this.mirror.discarding && !ev.isComposing && ev.cancelable) {
+    // ONLY INSERTED TEXT CAN REPEAT A COMPOSITION'S COMMIT: a paste or a deletion is the
+    // person's, and ends the wait for one.
+    const inserted = (ev.inputType === "insertText" || ev.inputType === "insertCompositionText" ||
+      ev.inputType === "insertFromComposition") && typeof ev.data === "string" ? ev.data : null;
+    if (this.mirror.discarding && !ev.isComposing && ev.cancelable && this.mirror.repeatsCommit(inserted)) {
       ev.preventDefault();
       return;
     }
@@ -562,9 +590,6 @@ export class LiveView {
     s.addEventListener("pointerdown", (ev) => this.onPointer(ev, "down"));
     s.addEventListener("pointermove", (ev) => this.onPointer(ev, "move"));
     s.addEventListener("pointerup", (ev) => this.onPointer(ev, "up"));
-    // THE DOCUMENT GOING (a reload, a navigation) ENDS THE VIEW, said to the embedder before
-    // it goes: what replaces it may never boot or say anything.
-    window.addEventListener("pagehide", () => this.finish("lost", "The view has closed.", 0, true));
     s.addEventListener("pointercancel", (ev) => this.releasePress(ev.pointerId));
     s.addEventListener("lostpointercapture", (ev) => this.releasePress(ev.pointerId));
     s.addEventListener("wheel", (ev) => this.onWheel(ev), { passive: false });
@@ -735,10 +760,13 @@ export class LiveView {
     if (this.remoteTouch) {
       const tap = this.remoteTouch;
       this.remoteTouch = null;
-      this.send(touchFrame(tap.target, type, []));
       const t = ev.changedTouches[0];
+      // A CONTACT LIFTED OFF THE PICTURE is cancelled on the page, never ended where it last
+      // was, and raises nothing.
+      const off = type === "end" && (!t || !toPage(this.meta, this.canvas.getBoundingClientRect(), t.clientX, t.clientY));
+      this.send(touchFrame(tap.target, off ? "cancel" : type, []));
       // A TAP IS A PERSON'S GESTURE: the keyboard comes up in it, or never.
-      if (type === "end" && t && !tap.moved && sameDoc(tap.target, this.meta) && clock() - tap.at < 600 &&
+      if (type === "end" && t && !off && !tap.moved && sameDoc(tap.target, this.meta) && clock() - tap.at < 600 &&
           Math.hypot(t.clientX - tap.x, t.clientY - tap.y) < 12) {
         this.focusMirror();
       }

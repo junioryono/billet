@@ -188,9 +188,23 @@ func browserHost(host string) bool {
 		}
 	}
 
-	last := host[strings.LastIndex(host, ".")+1:]
+	return !numericEnd(host)
+}
 
-	return last != "" && strings.Trim(last, "0123456789") != "" && !strings.HasPrefix(last, "0x")
+// numericEnd says host's last label is empty or a number (decimal, or hex with 0x),
+// which a browser reads as an IPv4 address and writes in its own form: the rule the
+// configuration holds public_url to (config's numericEnd), held here again.
+func numericEnd(host string) bool {
+	last := strings.ToLower(host[strings.LastIndex(host, ".")+1:])
+	if last == "" {
+		return true
+	}
+
+	if strings.HasPrefix(last, "0x") {
+		return strings.Trim(last[2:], "0123456789abcdef") == ""
+	}
+
+	return strings.Trim(last, "0123456789") == ""
 }
 
 // ascii says s is printable ASCII alone: a browser writes a host otherwise (an

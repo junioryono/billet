@@ -67,6 +67,11 @@ func TestThePageLoadsOnlyItsOwnFiles(t *testing.T) {
 		t.Error("the page holds a comment")
 	}
 
+	// NOR A TEMPLATE, whose elements the browser never runs.
+	if strings.Contains(strings.ToLower(string(page)), "<template") {
+		t.Error("the page holds a template")
+	}
+
 	lower := strings.ToLower(string(page))
 
 	// THE BOOT SCRIPT IS A MODULE, as its imports need, and the stylesheet a stylesheet,
@@ -82,10 +87,11 @@ func TestThePageLoadsOnlyItsOwnFiles(t *testing.T) {
 	// EACH ELEMENT BY ITS OWN ATTRIBUTE (a script's src, a link's href), of that name and
 	// not one ending in it (data-src): a source of the edge's own files.
 	for element, attribute := range map[string]string{"<script": "src", "<link": "href"} {
-		own := regexp.MustCompile(`\s` + attribute + `="/browser/live-view/[a-z0-9.-]+"`)
+		// A PATH ONLY AS THE EDGE SERVES IT, its case as written; an element's name any case.
+		own := regexp.MustCompile(`\s(?i:` + attribute + `)="/browser/live-view/(boot\.js|live\.css)"`)
 
-		for rest := lower; ; {
-			i := strings.Index(rest, element)
+		for rest := string(page); ; {
+			i := strings.Index(strings.ToLower(rest), element)
 			if i < 0 {
 				break
 			}

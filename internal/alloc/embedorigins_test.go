@@ -319,8 +319,8 @@ func TestARefusalCountsOnlyChangesStillInTheMinute(t *testing.T) {
 	}
 }
 
-// A KEY'S CHANGE WHOSE STAMP DOES NOT READ COUNTS: it cannot be shown to have left the
-// minute, so five changes and a damaged one leave no room for a sixth.
+// A KEY'S CHANGE WHOSE STAMP DOES NOT READ, AMONG THE MINUTE'S, COUNTS: it cannot be shown
+// to have left the minute, so five changes and a damaged one leave no room for a sixth.
 func TestAChangeWhoseStampDoesNotReadCounts(t *testing.T) {
 	r := newViewRig(t)
 	ctx := t.Context()
@@ -334,10 +334,14 @@ func TestAChangeWhoseStampDoesNotReadCounts(t *testing.T) {
 		}
 	}
 
+	// A STAMP IN THE MINUTE'S RANGE AS TEXT, that does not read as a time.
+	stamp := ts(r.now.Add(-time.Second))
+	stamp = stamp[:len(stamp)-1] + "X"
+
 	if err := r.a.db.Tx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO application_events (id, at, kind, application_id, key_id, actor, `+
-			`detail) VALUES ('damaged', '', $1, $2, $3, 'application', 'x')`, application.EventEmbedOrigins, r.app.ID,
-			r.key.ID)
+			`detail) VALUES ('damaged', $1, $2, $3, $4, 'application', 'x')`, stamp, application.EventEmbedOrigins,
+			r.app.ID, r.key.ID)
 
 		return err
 	}); err != nil {

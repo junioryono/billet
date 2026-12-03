@@ -291,7 +291,7 @@ export function mirrorFor(focus) {
     return null;
   }
   const inputmode = typeof focus.inputmode === "string" && INPUT_MODES.has(focus.inputmode) ? focus.inputmode : "";
-  const autocomplete = typeof focus.autocomplete === "string"
+  const autocomplete = typeof focus.autocomplete === "string" && focus.autocomplete.length <= 512
     ? focus.autocomplete.split(" ").filter((t) => AUTOFILL.has(t)).join(" ") : "";
   if (focus.tag === "textarea" || focus.tag === "contenteditable") {
     return { element: "textarea", type: "", inputmode, autocomplete, label: "Type into the page's text area" };
@@ -357,12 +357,27 @@ export class Clicks {
   }
 }
 
+// COMMIT_WAIT is how long after a composition's end its trailing commit is waited for,
+// in milliseconds, unless the person types a key first.
+export const COMMIT_WAIT = 1000;
+
+// withoutSentinel is value without the mirrored field's own character at either end.
+function withoutSentinel(value) {
+  if (value.startsWith(SENTINEL)) {
+    return value.slice(SENTINEL.length);
+  }
+  return value.endsWith(SENTINEL) ? value.slice(0, -SENTINEL.length) : value;
+}
+
 // Mirror is the mirrored field's state machine: it is given the field's value after
 // each input event and whether an IME composition is under way, and says what to send
 // (text, or a Backspace) and what the field holds afterwards. Nothing typed stays in it.
 export class Mirror {
   constructor() {
     this.composing = false;
+    this.discarding = "";
+    this.commit = "";
+    this.endedAt = 0;
   }
 
   // compositionStart begins a composition: nothing is sent until it ends.
@@ -377,19 +392,27 @@ export class Mirror {
     this.discarding = "composing";
   }
 
-  // settle ends a discard whose composition ended with no commit after it (a browser that
-  // writes nothing more), so the next thing typed is the person's.
+  // settle ends the wait for a composition's trailing commit (the person typed a key of
+  // their own), so the next thing typed is theirs.
   settle() {
     if (this.discarding === "ended") {
       this.discarding = "";
     }
   }
 
-  // compositionEnd ends one; the value is then read as any input's.
-  compositionEnd(value) {
+  // settleAfter ends that wait once COMMIT_WAIT has passed since the composition ended, at
+  // now: a timer armed for an earlier composition never ends a later one's.
+  settleAfter(now) {
+    if (this.discarding === "ended" && now - this.endedAt >= COMMIT_WAIT) {
+      this.discarding = "";
+    }
+  }
+
+  // compositionEnd ends one at now; the value is then read as any input's.
+  compositionEnd(value, now = 0) {
     if (this.discarding) {
       this.composing = false;
-      this.discarding = "ended";
+      this.waitForCommit(withoutSentinel(value), now);
       return { send: null, backspace: false, reset: true };
     }
     // A COMPOSITION THIS MIRROR NEVER SAW BEGIN (one begun for a field since changed) ends
@@ -400,20 +423,44 @@ export class Mirror {
     this.composing = false;
     const step = this.input(value, false);
     // ONE SEND A COMPOSITION: the commit a browser may still write after its end (Safari's
-    // order) is the same text again, and is taken as it is for a discarded one.
-    this.discarding = "ended";
+    // order) is the same text again, and is dropped as a discarded one's is.
+    this.waitForCommit(step.send || "", now);
     return step;
+  }
+
+  // waitForCommit drops the one input after a composition's end that repeats what it
+  // composed, until the person's next key or COMMIT_WAIT.
+  waitForCommit(text, now) {
+    this.discarding = "ended";
+    this.commit = text;
+    this.endedAt = now;
+  }
+
+  // repeatsCommit says an edit carrying text is a composition's trailing commit, which is
+  // dropped; any other ends the wait for one. While a discarded composition runs, every
+  // edit is its own.
+  repeatsCommit(text) {
+    if (this.discarding === "composing") {
+      return true;
+    }
+    if (this.discarding === "ended") {
+      this.discarding = "";
+      return typeof text === "string" && text === this.commit;
+    }
+    return false;
   }
 
   // input is the field's value after an input event. While a composition runs, the
   // field keeps what the keyboard is composing and nothing is sent.
   input(value, isComposing) {
-    // WHAT A DISCARDED COMPOSITION STILL WRITES is dropped: every input while it runs, and
-    // the one that commits it after its end.
-    if (this.discarding) {
-      if (this.discarding === "ended" && !isComposing) {
-        this.discarding = "";
-      }
+    // WHAT A DISCARDED COMPOSITION STILL WRITES is dropped while it runs; after a
+    // composition's end, the one input repeating what it composed is dropped, and any other
+    // is the person's.
+    if (this.discarding === "composing" || (this.discarding === "ended" && isComposing)) {
+      return { send: null, backspace: false, reset: true };
+    }
+    // THE FIELD HOLDING ITS OWN CHARACTER ALONE says nothing yet; the wait goes on.
+    if (this.discarding === "ended" && value !== SENTINEL && this.repeatsCommit(withoutSentinel(value))) {
       return { send: null, backspace: false, reset: true };
     }
     if (this.composing || isComposing) {

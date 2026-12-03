@@ -87,6 +87,12 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       fail();
       return;
     }
+    // A RENDERER THAT DIED after the view had ended takes its WebView with it; nothing more
+    // is told.
+    if (stage.current === "ended") {
+      setOver(true);
+      return;
+    }
     endHere("lost");
   }, [fail, endHere]);
 

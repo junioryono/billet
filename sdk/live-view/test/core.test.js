@@ -9,6 +9,7 @@ import {
   MAX_VIEWER_FRAME,
   Mirror,
   OPEN,
+  COMMIT_WAIT,
   SENTINEL,
   decodeFrame,
   decodeScreen,
@@ -285,6 +286,30 @@ test("a composition sends nothing until it ends, then sends what it composed onc
   assert.equal(m.input(SENTINEL + "?", false).send, "?", "typing after a settled composition was dropped");
   // A REPLACEMENT (an autocorrect or a suggestion taken) sends the field's text whole.
   assert.deepEqual(m.input(SENTINEL + "Hello ", false), { send: "Hello ", backspace: false, reset: true });
+});
+
+// AFTER A COMPOSITION'S END, ONLY AN EDIT REPEATING IT IS DROPPED: a suggestion taken or a
+// paste with no key first is the person's; and a wait is ended by its own time alone, never
+// by an earlier composition's timer.
+test("only a composition's repeat is dropped after its end, and only its own wait ends it", () => {
+  const m = new Mirror();
+  m.compositionStart();
+  assert.equal(m.compositionEnd(SENTINEL + "你好", 1000).send, "你好");
+  assert.equal(m.input(SENTINEL + "pasted", false).send, "pasted", "an edit not repeating the commit was dropped");
+
+  // A PASTE OR A DELETION (no inserted text) IS NEVER A REPEAT, and ends the wait.
+  const p = new Mirror();
+  p.compositionStart();
+  p.compositionEnd(SENTINEL + "你好", 1000);
+  assert.equal(p.repeatsCommit(null), false, "a paste after a composition was taken for its commit");
+  assert.equal(p.discarding, "", "a paste did not end the wait for a commit");
+
+  const n = new Mirror();
+  n.compositionStart();
+  n.discard();
+  n.compositionEnd("日本", 5000);
+  n.settleAfter(5000 + COMMIT_WAIT - 1);
+  assert.equal(n.input("日本", false).send, null, "an earlier timer ended this composition's wait");
 });
 
 // WHAT THE ENGINE SAYS OF A FIELD IS HELD AGAIN TO THE VIEWER'S OWN VOCABULARY: the engine
