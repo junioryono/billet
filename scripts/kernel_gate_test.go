@@ -118,32 +118,62 @@ func TestTheKernelGateRefusesAConfigMissingARequiredBuiltIn(t *testing.T) {
 }
 
 // A GUEST'S OWN TUNNEL NEEDS TUN BUILT IN, on both machines (#1381): a VPN client in a job
-// or a workspace opens /dev/net/tun, which devtmpfs makes only for a kernel carrying it.
-// Absent and a module are each refused, by name.
+// or a workspace opens /dev/net/tun, which devtmpfs makes only for a kernel carrying it,
+// mounted at boot. Each is refused by the required list, by name, whether absent or a
+// module; the lists are the committed ones whatever the environment names.
 func TestTheKernelGateRefusesAGuestKernelWithoutTUN(t *testing.T) {
 	t.Parallel()
+
+	lists := []string{
+		"REQUIRED_BUILTINS=" + absPath(t, "kernel/required-builtins.txt"),
+		"REQUIRED_BUILTINS_AARCH64=" + absPath(t, "kernel/required-builtins-aarch64.txt"),
+	}
 
 	for name, good := range map[string]string{
 		"x86_64":  readGoodKernelConfig(t),
 		"aarch64": readFile(t, "guest-kernel-aarch64.config"),
 	} {
-		if !strings.Contains(good, "\nCONFIG_TUN=y\n") {
-			t.Fatalf("the committed %s config does not build TUN in", name)
+		if out, err := runKernelGate(t, writeKernelConfig(t, good), append(passingChecker(t), lists...)); err != nil {
+			t.Fatalf("the committed %s config does not pass the gate (%v):\n%s", name, err, out)
 		}
 
-		for what, replacement := range map[string]string{"absent": "", "a module": "CONFIG_TUN=m\n"} {
-			config := writeKernelConfig(t, strings.Replace(good, "\nCONFIG_TUN=y\n", "\n"+replacement, 1))
-
-			out, err := runKernelGate(t, config, passingChecker(t))
-			if err == nil {
-				t.Errorf("a %s kernel with TUN %s was passed:\n%s", name, what, out)
+		for _, option := range []string{"TUN", "DEVTMPFS", "DEVTMPFS_MOUNT"} {
+			line := "\nCONFIG_" + option + "=y\n"
+			if !strings.Contains(good, line) {
+				t.Fatalf("the committed %s config does not build %s in", name, option)
 			}
 
-			if !strings.Contains(out, "CONFIG_TUN") {
-				t.Errorf("the refusal of a %s kernel with TUN %s does not name the option:\n%s", name, what, out)
+			for what, replacement := range map[string]string{
+				"absent from the config":  "",
+				"CONFIG_" + option + "=m": "CONFIG_" + option + "=m\n",
+			} {
+				config := writeKernelConfig(t, strings.Replace(good, line, "\n"+replacement, 1))
+
+				out, err := runKernelGate(t, config, append(passingChecker(t), lists...))
+				if err == nil {
+					t.Errorf("a %s kernel with CONFIG_%s %s was passed:\n%s", name, option, what, out)
+				}
+
+				if !strings.Contains(out, "these options are required and are not built in:\n") ||
+					!strings.Contains(out, "\n  CONFIG_"+option+": "+what+"\n") {
+					t.Errorf("the required list did not refuse a %s kernel with CONFIG_%s %s by name:\n%s",
+						name, option, what, out)
+				}
 			}
 		}
 	}
+}
+
+// absPath is a file under scripts/ by its absolute path.
+func absPath(t *testing.T, name string) string {
+	t.Helper()
+
+	path, err := filepath.Abs(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return path
 }
 
 // A MODULE IS THE SAME AS ABSENT, WHEREVER IT IS. This is how billet stays stricter

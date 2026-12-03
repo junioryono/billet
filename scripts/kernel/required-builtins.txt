@@ -83,8 +83,10 @@ SECCOMP
 SECCOMP_FILTER
 BPF_SYSCALL
 
-# a guest's own tunnel: /dev/net/tun, which devtmpfs makes at boot, for a userspace VPN client (WireGuard-go, Tailscale, a corporate zero-trust client) to reach its owner's private network the way a developer's laptop does (#1381). What it carries leaves the guest through its tap, where the guest's egress rules judge the tunnel's outer traffic like any other; what is inside the tunnel is its owner's to route and permit.
+# a guest's own tunnel: /dev/net/tun, which devtmpfs makes and mounts at boot with nothing in the guest's init, for a userspace VPN client (WireGuard-go, Tailscale, a corporate zero-trust client) to reach a private network the way a developer's laptop does (#1381). What it carries leaves the guest through its tap, or a workspace's veth, where the guest's egress rules judge the tunnel's outer traffic like any other; what is inside the tunnel, either way, is its network's to route and permit.
 TUN
+DEVTMPFS
+DEVTMPFS_MOUNT
 
 # virtio: how a microVM has a disk and a network at all.
 VIRTIO
