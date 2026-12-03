@@ -26,6 +26,7 @@ import (
 	"github.com/junioryono/billet/internal/agentguest"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/guestcheckout"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/regularfile"
 )
@@ -372,6 +373,10 @@ func parseAgentRequest(raw []byte) (agentRequest, error) {
 // unit's own cgroup, which a oneshot unit that remains keeps, never the guest's agent's,
 // which systemd ends with the agent. A session already there is the agent already
 // started, and is left as it is.
+// settledMarker is the settle's marker the start refuses by; a variable so a test names its
+// own.
+var settledMarker = guestcheckout.SettledMarker
+
 func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest agent start", env.Stdout)
 
@@ -401,6 +406,22 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 
 	if err := c.check(); err != nil {
 		return err
+	}
+
+	// NOT WHILE ITS HOME IS SETTLED FOR A STOP (#1316): a start queued at boot that runs after
+	// the settle answered would start the writer again before the VMM is stopped.
+	// Past its deadline, no stop is under way for that settle, and the agent starts: a
+	// refused removal whose start again never reached the guest leaves the marker behind.
+	// HELD, THE START IT REFUSES IS OWED, so a refused removal starts the agent; LAPSED, IT IS
+	// THIS START'S TO CLEAR. One reading under the marker's lock.
+	until, held, err := guestcheckout.HoldStart(settledMarker, time.Now())
+	if err != nil {
+		return fmt.Errorf("billet guest agent start: whether the home was settled for a stop: %w", err)
+	}
+
+	if held {
+		return fmt.Errorf("billet guest agent start: this workspace's home was settled for its VM's stop, so its "+
+			"agent is not started before %s; a refused removal starts it again", until.UTC().Format(time.RFC3339))
 	}
 
 	account, err := agentAccount(c.user)

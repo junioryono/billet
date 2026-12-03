@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 76
+	Version = 77
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1017,6 +1017,18 @@ const (
 	// strict decoder would refuse the refusal, so the node answers it as an error below
 	// this version, which the plane asks again. MinVersion does not move.
 	VersionForkRefusals = 76
+	// VersionHomeSettle is the version from which a node, before it stops a workspace's VMM
+	// that has a home, asks its guest to settle the home (end the coding agent, then write
+	// the home back), syncs it before a suspend, and answers what became of it
+	// (WorkspaceResult.HomeUnsettled, a closed set; AgentNotRestarted): a VMM is stopped with
+	// no warning its guest sees, and what it had not written back was lost from the home
+	// (#1316).
+	//
+	// REPORTED, NEVER REFUSED: an older node settles nothing and answers nothing of it, which
+	// the control plane records as a stop too old to settle; an older plane's strict decoder
+	// would refuse the answer, so the node leaves it out below this version. MinVersion does
+	// not move.
+	VersionHomeSettle = 77
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

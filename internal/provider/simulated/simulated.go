@@ -121,6 +121,12 @@ type Host struct {
 	// ownerIDs is the owner's GitHub id each workspace's last VMM was started with, by the
 	// workspace's id (OwnerIDOf).
 	ownerIDs map[string]int64
+	// homeUnsettled and agentNotRestarted are what its guests answer a settle, a sync and a
+	// start of their agent again (ScriptHomeUnsettled, ScriptAgentNotRestarted), and
+	// homeActs every one asked (#1316).
+	homeUnsettled     string
+	agentNotRestarted bool
+	homeActs          []string
 }
 
 // InstalledToken is one repository token a workspace's guest was handed, and whether its

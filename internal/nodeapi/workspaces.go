@@ -1159,6 +1159,36 @@ type WorkspaceResult struct {
 	// reason that will not pass if asked again, one of ForkRefusals (#1150): the control
 	// plane ends the fork. Only CommandWorkspaceView and CommandWorkspaceFork answer it.
 	ForkRefused ForkRefusal `json:"fork_refused,omitempty"`
+	// HomeUnsettled, from VersionHomeSettle, is why the guest of a stopped or suspended VMM
+	// with a home did not settle it, one of HomeUnsettledReasons, empty when it did or when
+	// the compute has no home: what the home holds of the guest's last writes is then
+	// could-not-tell (#1316). A destroy, a removal and a suspend answer it.
+	HomeUnsettled string `json:"home_unsettled,omitempty"`
+	// HomeSettled, from VersionHomeSettle, is a guest that settled its home (or synced it,
+	// for a suspend) on this command: neither it nor HomeUnsettled is a command that asked
+	// nothing of a guest (no home, or no VMM left to ask), which changes nothing recorded.
+	HomeSettled bool `json:"home_settled,omitempty"`
+	// AgentRestarted and AgentNotRestarted, from VersionHomeSettle, are a removal refused, or
+	// not carried out, after its guest's settle may have ended its coding agent: started
+	// again, or not, so the workspace runs without it. Neither is a removal whose agent was
+	// never ended (no home, no backend or guest that settles one).
+	AgentRestarted    bool `json:"agent_restarted,omitempty"`
+	AgentNotRestarted bool `json:"agent_not_restarted,omitempty"`
+}
+
+// The reasons a home is unsettled that the control plane names itself: a guest that could
+// not be asked or did not answer, and a node or an image too old to settle one.
+const (
+	HomeUnanswered = "unanswered"
+	HomeTooOld     = "too_old"
+	// HomePending is the control plane's own: a stop naming a home asked, whose answer has
+	// not been read. Never a node's.
+	HomePending = "pending"
+)
+
+// HomeUnsettledReasons are the reasons a home is unsettled, provider's closed set.
+var HomeUnsettledReasons = map[string]bool{
+	"agent": true, "sync": true, "no_agent": true, HomeUnanswered: true, HomeTooOld: true,
 }
 
 // ForkRefusal is why a host refused a view of a workspace's checkout or a fork's copy of
