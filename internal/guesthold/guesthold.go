@@ -100,8 +100,9 @@ const ClockTolerance = time.Second
 // repository and the service that says what became of it (ClonesCheckout); 4, that
 // receiver mounting its owner's home (ReceivesHome); 5, its checkout service's hold, and
 // its agent's copy of a fork's view (ForksCheckout); 6, that receiver holding the
-// workspace's repository token, and git's helper reading it there (ReceivesToken).
-const BarrierRevision = 6
+// workspace's repository token, and git's helper reading it there (ReceivesToken); 7, its
+// checkout service's suspend and wake, the barrier of a suspension (Suspends, #514).
+const BarrierRevision = 7
 
 // SecretsRevision is the first revision whose guest starts the receiver of a workspace's
 // secrets at the end of its barrier, before it answers its proof (#1008).
@@ -148,6 +149,15 @@ const TokenRevision = 6
 // token in its receiver: one that does not reads it from its metadata, which no token
 // reaches any more, so its node gives it none.
 func ReceivesToken(revision int) bool { return revision >= TokenRevision }
+
+// SuspendRevision is the first revision whose checkout service prepares its guest for a
+// suspension's capture and releases it once restored (`suspend`, `wake`; #514): its agent
+// ended and started again, its applications frozen and thawed, its home unmounted.
+const SuspendRevision = 7
+
+// Suspends reports whether a guest whose barrier ran revision can be suspended: one that
+// cannot is refused a suspend in words, its golden to be built again.
+func Suspends(revision int) bool { return revision >= SuspendRevision }
 
 // MinBarrierRevision is the least a node accepts: a fork whose barrier proves less is
 // refused for good (RefusedUnsupported), and its golden must be captured again.

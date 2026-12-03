@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/junioryono/billet/internal/agentguest"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/guestcheckout"
 )
@@ -55,6 +56,7 @@ func checkoutServe(ctx context.Context, env cli.Env, args []string) error {
 	home := fs.String("home", defaultHomeDir, "where the owner's home is mounted, synced before the VM is stopped")
 	agentUnit := fs.String("agent-unit", defaultAgentUnit, "the coding agent's unit, ended before the VM is stopped")
 	systemctl := fs.String("systemctl", "/usr/bin/systemctl", "systemctl, by an absolute path")
+	account := fs.String("user", defaultSecretsUser, "the workspace's account, whose home an aborted suspend mounts again")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
@@ -99,8 +101,21 @@ func checkoutServe(ctx context.Context, env cli.Env, args []string) error {
 	// guest wrote is lost with it.
 	agent := guestcheckout.SystemdAgent{Systemctl: *systemctl, Unit: *agentUnit, Home: *home, Checkout: *dir}
 
-	if err := guestcheckout.Serve(ctx, listener, &guestcheckout.Server{Checkout: m, Agent: agent, Log: log},
-		log); err != nil {
+	// A SUSPENSION'S BARRIER (#514) freezes this guest's applications, unmounts the same
+	// home, and sets its clock on the way back; an aborted one mounts the home again, for
+	// the workspace's account, from the document its receiver kept.
+	owner, err := agentAccount(*account)
+	if err != nil {
+		_ = listener.Close()
+
+		return fmt.Errorf("billet guest checkout serve: %w", err)
+	}
+
+	workloads := newSuspendWorkloads(*home, agentguest.HomeOwner{UID: owner.uid, GID: owner.gid},
+		heldHome{dir: defaultHeldHome})
+
+	if err := guestcheckout.Serve(ctx, listener,
+		&guestcheckout.Server{Checkout: m, Agent: agent, Workloads: workloads, Log: log}, log); err != nil {
 		return fmt.Errorf("billet guest checkout serve: %w", err)
 	}
 
