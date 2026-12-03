@@ -712,12 +712,19 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 		// MARKED BEFORE THIS BILLET, ITS GUEST HOLDING NO TOKEN: refused above if unmarked.
 		*tokenUnsupported = true
 	case tok != nil:
-		if err := p.repositoryTokenLocked(ctx, j, res, workspaceID, *tok); err != nil {
-			return err
-		}
+		err := p.repositoryTokenLocked(ctx, j, res, workspaceID, *tok)
 
-		if err := p.cloneTokenedLocked(j, &res); err != nil {
+		switch {
+		case errors.Is(err, errTokenUnsupported):
+			// ITS RECEIVER SAID IT HOLDS NO TOKEN, ITS CHECKOUT MARKED: it goes on handed none
+			// and says so, as a deliver does, never asked again for ever.
+			*tokenUnsupported = true
+		case err != nil:
 			return err
+		default:
+			if err := p.cloneTokenedLocked(j, &res); err != nil {
+				return err
+			}
 		}
 	}
 

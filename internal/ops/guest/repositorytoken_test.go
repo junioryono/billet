@@ -453,4 +453,35 @@ func TestATokenReadThatCrossedItsReplacementIsReadAgainOnce(t *testing.T) {
 	}); !errors.Is(err, os.ErrNotExist) || reads != 2 {
 		t.Errorf("an absent token answered %v after %d reads, want the absence read twice", err, reads)
 	}
+
+	// ONE ABSENCE BESIDE A READ THAT COULD NOT TELL, in either order, is never the answer
+	// that none is held.
+	for name, answers := range map[string][2]error{
+		"refused, then absent": {os.ErrPermission, os.ErrNotExist},
+		"absent, then refused": {os.ErrNotExist, os.ErrPermission},
+	} {
+		reads = 0
+
+		_, err := heldToken("path", func(string) ([]byte, error) {
+			reads++
+
+			return nil, answers[reads-1]
+		})
+		if err == nil || errors.Is(err, os.ErrNotExist) || reads != 2 {
+			t.Errorf("%s: answered %v after %d reads, want could-not-tell, never an absence", name, err, reads)
+		}
+	}
+
+	reads = 0
+
+	if _, err := heldToken("path", func(string) ([]byte, error) {
+		reads++
+		if reads == 1 {
+			return make([]byte, 8), nil
+		}
+
+		return nil, os.ErrNotExist
+	}); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("zeros then an absence answered %v, want could-not-tell, never an absence", err)
+	}
 }

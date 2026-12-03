@@ -461,26 +461,17 @@ const (
 	// TokenIDsUnrecorded is a workspace whose owner was never recorded by GitHub's ids
 	// (a row from before migration 88), whom nothing can prove.
 	TokenIDsUnrecorded TokenRefusal = "ids_unrecorded"
-	// TokenGoldenPredates is a guest whose golden predates the token's receiver (#1191):
-	// its node holds the token back, since its helper reads none but its metadata's, and
-	// it runs without one for as long as it runs: a workspace keeps its golden, so only one
-	// created again from a golden built again holds a token. Its owner is not refused.
-	TokenGoldenPredates TokenRefusal = "golden_predates"
 )
 
 // Valid reports whether r is one of the reasons.
 func (r TokenRefusal) Valid() bool {
 	switch r {
-	case TokenNoWriteAccess, TokenNotCovered, TokenOutsideTarget, TokenIDsUnrecorded, TokenGoldenPredates:
+	case TokenNoWriteAccess, TokenNotCovered, TokenOutsideTarget, TokenIDsUnrecorded:
 		return true
 	default:
 		return false
 	}
 }
-
-// Refuses reports whether r is GitHub refusing the owner, or nothing able to prove them:
-// what owes the removal of the guest's secrets. TokenGoldenPredates refuses no one.
-func (r TokenRefusal) Refuses() bool { return r.Valid() && r != TokenGoldenPredates }
 
 // Describe is how a refusal is shown to the owner and an operator, or "" for none.
 func (r TokenRefusal) Describe() string {
@@ -493,9 +484,6 @@ func (r TokenRefusal) Describe() string {
 		return "the repository is not inside the workspaces App's target"
 	case TokenIDsUnrecorded:
 		return "its owner was never recorded by GitHub's ids, so nothing can prove they may write"
-	case TokenGoldenPredates:
-		return "its golden was built from a guest image older than the repository token's receiver; create the " +
-			"workspace again from a golden built again"
 	}
 
 	return ""

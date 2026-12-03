@@ -404,10 +404,16 @@ func repositoryToken(_ context.Context, env cli.Env, args []string) error {
 func heldToken(path string, read func(string) ([]byte, error)) (agentauth.RepositoryToken, error) {
 	var err error
 
+	absent := 0
+
 	for range 2 {
 		var raw []byte
 
 		if raw, err = read(path); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				absent++
+			}
+
 			continue
 		}
 
@@ -419,6 +425,13 @@ func heldToken(path string, read func(string) ([]byte, error)) (agentauth.Reposi
 		if err == nil {
 			return tok, nil
 		}
+	}
+
+	// AN ABSENCE ONLY WHEN BOTH READS SAID SO: one read that could not tell, before or after
+	// an absence, is could-not-tell, never the answer that none is held.
+	if errors.Is(err, os.ErrNotExist) && absent < 2 {
+		return agentauth.RepositoryToken{}, errors.New("this guest's repository token could not be read twice " +
+			"as the same answer")
 	}
 
 	return agentauth.RepositoryToken{}, err

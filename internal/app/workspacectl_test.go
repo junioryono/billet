@@ -50,7 +50,8 @@ type scriptedWire struct {
 	badSuspend bool
 	// shareFails and fetchFails answer every share and every fetch with a failure.
 	shareFails, fetchFails bool
-	// deliverFails answers every deliver as one whose answer cannot be told.
+	// deliverFails answers every deliver as one whose answer cannot be told, saying, with
+	// tokenUnheld, that the token it carried was not taken.
 	deliverFails bool
 	// stopUnproved answers every destroy as a stop only requested, its VMM not proved gone.
 	stopUnproved bool
@@ -68,9 +69,12 @@ type scriptedWire struct {
 	secretsNotReceived bool
 	// echoHome refuses every deliver carrying a home, quoting the credential it carried.
 	echoHome bool
-	// tokenUnheld answers every deliver carrying a token as one whose guest's golden
-	// predates the token's receiver (#1191): done, the token not taken.
+	// tokenUnheld answers every command carrying a token, a start's or a deliver's, as one
+	// whose guest's golden predates the token's receiver (#1191): done, the token not taken.
 	tokenUnheld bool
+	// tokenUnheldAlways answers every start as token-unsupported, a token or not: a node's
+	// word the controller must weigh against what it sent.
+	tokenUnheldAlways bool
 	// clone is what every ask of what became of a clone answers, nil for an answer that
 	// carries none (could-not-tell).
 	clone *nodeapi.CloneOutcome
@@ -181,6 +185,11 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 		res.Workspace.TokenUnsupported = true
 	}
 
+	if w.tokenUnheldAlways && (kind == nodeapi.CommandWorkspaceLaunch || kind == nodeapi.CommandWorkspaceResume ||
+		kind == nodeapi.CommandWorkspaceFork) {
+		res.Workspace.TokenUnsupported = true
+	}
+
 	if w.unattempted && (kind == nodeapi.CommandGoldenBuild || kind == nodeapi.CommandWorkspaceLaunch ||
 		kind == nodeapi.CommandWorkspaceResume || kind == nodeapi.CommandWorkspaceFork) {
 		return nodeapi.CommandResult{Error: "no node process took the command",
@@ -213,7 +222,12 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	}
 
 	if w.deliverFails && kind == nodeapi.CommandWorkspaceDeliver {
-		return nodeapi.CommandResult{Error: "whether it took its repository token could not be told"}, incarnation, nil
+		failed := nodeapi.CommandResult{Error: "whether it took its repository token could not be told"}
+		if w.tokenUnheld && body.Deliveries.Has(nodeapi.DeliveryRepositoryToken) {
+			failed.Workspace = &nodeapi.WorkspaceResult{TokenUnsupported: true}
+		}
+
+		return failed, incarnation, nil
 	}
 
 	if (w.shareFails && kind == nodeapi.CommandGoldenShare) || (w.fetchFails && kind == nodeapi.CommandGoldenFetch) {

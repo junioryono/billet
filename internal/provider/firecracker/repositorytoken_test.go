@@ -477,8 +477,14 @@ func TestATokenItsReceiverDidNotTakeIsDeliveredByTheReask(t *testing.T) {
 	asked := len(patched(vmm))
 	pushed := len(h.receiver.heldTokens())
 
-	if _, err := h.p.LaunchWorkspace(t.Context(), aTokenSpec(t), "gold-1", want); err != nil {
+	inst, err := h.p.LaunchWorkspace(t.Context(), aTokenSpec(t), "gold-1", want)
+	if err != nil || inst == nil {
 		t.Fatalf("the launch asked again: %v", err)
+	}
+
+	// A GUEST THAT TOOK ITS TOKEN IS NEVER SAID TO HOLD NONE.
+	if inst.TokenUnsupported {
+		t.Error("a launch whose guest took its token answered token-unsupported")
 	}
 
 	signals := 0
@@ -603,4 +609,45 @@ func TestAMarkedForkWhoseGoldenHoldsNoTokenGoesOnWithout(t *testing.T) {
 	}
 
 	noTokenInMetadata(t, vmm)
+}
+
+// A LAUNCH WHOSE RECEIVER REFUSES ITS TOKEN, ITS CHECKOUT MARKED, GOES ON AND SAYS SO (#1191):
+// a refusal of the token as one it cannot hold is answered as a deliver answers it, never as
+// a start that failed and is asked again for ever; one it could not be told about is asked
+// again.
+func TestALaunchWhoseReceiverCannotHoldItsTokenGoesOnAndSaysSo(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		reason      string
+		unsupported bool
+	}{
+		"rules":       {guestsecrets.TokenReasonRules, true},
+		"unsupported": {guestsecrets.TokenReasonUnsupported, true},
+		"store":       {guestsecrets.TokenReasonStore, false},
+	} {
+		h, _ := checkoutHarness(t)
+		want := publishWorkspaceGolden(t, h)
+		h.receiver.answerTokens(func([]byte) guestsecrets.TokenAnswer {
+			return guestsecrets.TokenAnswer{Outcome: guestsecrets.TokenRefused, Reason: c.reason}
+		})
+
+		h.mu.Lock()
+		h.onJailer = func(id string) { h.serveVMM(t, id) }
+		h.mu.Unlock()
+
+		inst, err := h.p.LaunchWorkspace(t.Context(), aTokenSpec(t), "gold-1", want)
+
+		switch {
+		case c.unsupported && (err != nil || inst == nil || !inst.TokenUnsupported):
+			t.Errorf("%s: a launch whose receiver cannot hold its token = %+v, %v; want it answered, saying so", name,
+				inst, err)
+		case !c.unsupported && !errors.Is(err, errTokenUnanswered):
+			t.Errorf("%s: a launch whose receiver did not take its token = %v, want errTokenUnanswered", name, err)
+		}
+
+		if _, found, ferr := h.p.Find(t.Context(), theInstance); ferr != nil || !found {
+			t.Errorf("%s: the marked fork is found %t (%v), want it running", name, found, ferr)
+		}
+	}
 }

@@ -452,8 +452,9 @@ func TestAGuestThatHoldsNoTokenIsMintedNoneAgainAndKeepsItsSecretsCurrent(t *tes
 	clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
 	passes(t, ctl, 2)
 
-	if back, err := a.Workspace(t.Context(), ws.ID); err != nil || back.TokenRefusal != workspace.TokenGoldenPredates {
-		t.Fatalf("the ledger records %q, %v; want golden_predates", back.TokenRefusal, err)
+	if back, err := a.Workspace(t.Context(), ws.ID); err != nil || back.TokenRefusal != "" {
+		t.Fatalf("the ledger records %q, %v; want no refusal, which a controller before #1191 would read as one",
+			back.TokenRefusal, err)
 	}
 
 	// THE TOKEN ITS GUEST NEVER TOOK, by its bearer, is the one revoked.
@@ -523,44 +524,9 @@ func TestAGuestThatHoldsNoTokenIsMintedNoneAgainAndKeepsItsSecretsCurrent(t *tes
 		t.Fatalf("an owner proved again was sent %v, want its set back", last)
 	}
 
-	if back, err := a.Workspace(t.Context(), ws.ID); err != nil || back.TokenRefusal != workspace.TokenGoldenPredates {
-		t.Errorf("after its owner was proved again the ledger records %q, %v; want golden_predates", back.TokenRefusal,
+	if back, err := a.Workspace(t.Context(), ws.ID); err != nil || back.TokenRefusal != "" {
+		t.Errorf("after its owner was proved again the ledger records %q, %v; want no refusal", back.TokenRefusal,
 			err)
-	}
-}
-
-// A SUCCESSOR NEVER READS GOLDEN_PREDATES AS A REFUSAL (#1191): a first ask GitHub does not
-// answer removes no secrets from a guest whose owner nobody refused. Nor does it take the
-// workspace's record for what its compute is, which a compute of a rebuilt golden is not:
-// its node says so again at the next deliver.
-func TestASuccessorReadsAGuestHoldingNoTokenAsNoRefusal(t *testing.T) {
-	t.Parallel()
-
-	f := secretsController(t)
-	ws := runningWorkspace(t, f.ctl, f.a)
-
-	if err := f.a.SetWorkspaceTokenRefusal(t.Context(), ws.ID, workspace.TokenGoldenPredates); err != nil {
-		t.Fatal(err)
-	}
-
-	f.access.set(errors.New("github: the installation's token could not be minted: timeout"))
-
-	successor, err := workspacectl.New(f.a, f.wire, &config.WorkspacesConfig{GoldenImages: []string{"img"},
-		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}}, ctlDeployment, nil,
-		workspacectl.WithInterval(time.Hour, time.Nanosecond), workspacectl.WithWriteAccess(f.access),
-		workspacectl.WithClock(f.clock.now), workspacectl.WithSecrets(f.sets))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	sets := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
-
-	f.clock.advance(time.Hour)
-	passes(t, successor, 2)
-
-	if got := f.wire.setsSent(nodeapi.CommandWorkspaceDeliver)[sets:]; slices.ContainsFunc(got,
-		func(s *nodeapi.SecretSet) bool { return s != nil && len(s.Entries) == 0 }) {
-		t.Errorf("a successor removed the secrets of a guest whose owner nobody refused: %v", got)
 	}
 }
 
@@ -962,8 +928,9 @@ func TestAStartWhoseGuestHoldsNoTokenRevokesItAndKeepsItsSecrets(t *testing.T) {
 		t.Error("the token a guest that holds none was started with was not revoked")
 	}
 
-	if back, err := a.Workspace(t.Context(), ws.ID); err != nil || back.TokenRefusal != workspace.TokenGoldenPredates {
-		t.Fatalf("the ledger records %q, %v; want golden_predates", back.TokenRefusal, err)
+	if back, err := a.Workspace(t.Context(), ws.ID); err != nil || back.TokenRefusal != "" {
+		t.Fatalf("the ledger records %q, %v; want no refusal, which a controller before #1191 would read as one",
+			back.TokenRefusal, err)
 	}
 
 	attempts, _, _ := access.counts()
@@ -990,6 +957,12 @@ func TestAStartWhoseGuestHoldsNoTokenRevokesItAndKeepsItsSecrets(t *testing.T) {
 		func(tok string) bool { return tok != "" }) {
 		t.Errorf("a guest that holds no token was handed one: %q", got)
 	}
+
+	// AT NO POINT, ITS START'S PASS INCLUDED, IS ITS SET TAKEN AWAY: nobody refused its owner.
+	if all := wire.setsSent(nodeapi.CommandWorkspaceDeliver); slices.ContainsFunc(all,
+		func(s *nodeapi.SecretSet) bool { return s != nil && len(s.Entries) == 0 }) {
+		t.Errorf("a guest whose owner nobody refused was sent the empty set: %v", all)
+	}
 }
 
 // A SET NOT ANSWERED AFTER A PROOF WITHOUT A TOKEN IS PROVED AND SENT AGAIN ON THE BACKOFF
@@ -1010,9 +983,10 @@ func TestASetNotAnsweredAfterAProofIsSentAgainOnTheBackoff(t *testing.T) {
 	clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
 	passes(t, ctl, 1)
 
+	// ONCE IN THE PASS THAT FAILED: the backoff, not the next renewal, asks again.
 	sets := len(wire.setsSent(nodeapi.CommandWorkspaceDeliver))
-	if sets == 0 {
-		t.Fatal("no set was sent after the owner was proved")
+	if n, _, _ := f.access.proved(); sets != 1 || n != 1 {
+		t.Fatalf("the pass whose set was not answered sent %d sets and proved %d times, want 1 and 1", sets, n)
 	}
 
 	wire.mu.Lock()
@@ -1025,5 +999,236 @@ func TestASetNotAnsweredAfterAProofIsSentAgainOnTheBackoff(t *testing.T) {
 	if sent := wire.setsSent(nodeapi.CommandWorkspaceDeliver)[sets:]; len(sent) != 1 || sent[0] == nil ||
 		len(sent[0].Entries) != 2 {
 		t.Errorf("ten minutes after a set was not answered the guest was sent %v, want its set again", sent)
+	}
+}
+
+// A SET THAT FAILED BESIDE A TOKEN ITS GUEST CANNOT HOLD IS SENT AGAIN ON THE BACKOFF (#1191):
+// the node answered the deliver failed and token-unsupported, so the token is revoked, and
+// the owner is proved and the set sent alone within minutes, never only at the token's
+// cadence counted from its mint.
+func TestASetThatFailedBesideAnUnheldTokenIsSentAgainOnTheBackoff(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	ctl, a, wire, clock := f.ctl, f.a, f.wire, f.clock
+	ws := runningWorkspace(t, ctl, a)
+
+	// THE NODE ANSWERS A MINUTE AFTER THE MINT: the token's cadence, counted from its mint,
+	// would hold the set back for forty minutes.
+	wire.mu.Lock()
+	wire.tokenUnheld, wire.deliverFails = true, true
+	wire.onAsk = func(kind nodeapi.CommandKind) {
+		if kind == nodeapi.CommandWorkspaceDeliver {
+			clock.advance(time.Minute)
+		}
+	}
+	wire.mu.Unlock()
+
+	clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, ctl, 1)
+
+	wire.mu.Lock()
+	wire.onAsk = nil
+	wire.mu.Unlock()
+
+	if back, err := a.Workspace(t.Context(), ws.ID); err != nil || back.TokenRefusal != "" {
+		t.Fatalf("the ledger records %q, %v; want no refusal, which a controller before #1191 would read as one",
+			back.TokenRefusal, err)
+	}
+
+	sets := len(wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	wire.mu.Lock()
+	wire.deliverFails = false
+	wire.mu.Unlock()
+
+	clock.advance(10 * time.Minute)
+	passes(t, ctl, 2)
+
+	if sent := wire.setsSent(nodeapi.CommandWorkspaceDeliver)[sets:]; len(sent) != 1 || sent[0] == nil ||
+		len(sent[0].Entries) != 2 {
+		t.Errorf("ten minutes after a set failed beside an unheld token the guest was sent %v, want its set alone",
+			sent)
+	}
+
+	if got := wire.tokensSent(nodeapi.CommandWorkspaceDeliver); got[len(got)-1] != "" {
+		t.Error("the set sent again carried a token to a guest that holds none")
+	}
+}
+
+// A START WHOSE ANSWER WAS LOST, ITS NODE GONE BACK BELOW THE RECEIVER'S WIRE, STILL LOSES ITS
+// SECRETS TO GITHUB'S REFUSAL (#1191): the plane sends it no start again, and it is not yet
+// running, but its guest may hold what the start carried, so its owner is proved without a
+// token and a refusal sends the empty set; a proof sends it nothing.
+func TestALostStartOnANodeGoneBackBelowTheReceiversWireLosesItsSecretsToARefusal(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	ctl, a, wire, clock, access := f.ctl, f.a, f.wire, f.clock, f.access
+
+	wire.mu.Lock()
+	wire.loseLaunch = true
+	wire.mu.Unlock()
+
+	g := publishedGoldenThrough(t, ctl, a)
+
+	if _, err := ctl.Create(t.Context(), workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme",
+		Repository: "acme/web", Name: "lost", GoldenID: g.ID, By: "test"}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	passes(t, ctl, 1)
+
+	if launched := wire.setsSent(nodeapi.CommandWorkspaceLaunch); len(launched) == 0 ||
+		len(launched[len(launched)-1].Entries) != 2 {
+		t.Fatalf("the start carried %v, want its set", launched)
+	}
+
+	wire.mu.Lock()
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver - 1}
+	wire.mu.Unlock()
+
+	// PROVED: nothing is sent to a start not known running.
+	proofs, _, _ := access.proved()
+	sets := len(wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	clock.advance(time.Minute)
+	passes(t, ctl, 1)
+
+	if n, _, _ := access.proved(); n <= proofs {
+		t.Fatal("the owner of a start a node below the receiver's wire may hold was never proved")
+	}
+
+	if got := len(wire.setsSent(nodeapi.CommandWorkspaceDeliver)); got != sets {
+		t.Errorf("a proved owner's start not known running was sent %d sets", got-sets)
+	}
+
+	// ON THE TOKEN'S CADENCE, never again within it.
+	proofs, _, _ = access.proved()
+
+	clock.advance(10 * time.Minute)
+	passes(t, ctl, 3)
+
+	if n, _, _ := access.proved(); n != proofs {
+		t.Errorf("within the token's cadence the owner of a start not known running was proved %d more times",
+			n-proofs)
+	}
+
+	// REFUSED: the empty set, with no token.
+	access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+	clock.advance(time.Hour)
+	passes(t, ctl, 1)
+
+	sent := wire.setsSent(nodeapi.CommandWorkspaceDeliver)[sets:]
+	if len(sent) == 0 || sent[len(sent)-1] == nil || len(sent[len(sent)-1].Entries) != 0 {
+		t.Fatalf("a refused owner's start a node below the receiver's wire may hold was sent %v, want the empty set",
+			sent)
+	}
+
+	if got := wire.tokensSent(nodeapi.CommandWorkspaceDeliver); slices.ContainsFunc(got,
+		func(tok string) bool { return tok != "" }) {
+		t.Errorf("a node below the receiver's wire was handed a token: %q", got)
+	}
+}
+
+// A SET THAT CANNOT BE MADE WHEN THE OWNER IS PROVED WITHOUT A TOKEN IS PROVED AND MADE AGAIN
+// ON THE BACKOFF (#1191): a key or ledger that did not answer is could-not-tell, never a set
+// handed over, so the guest is not left until the token's next cadence.
+func TestASetThatCannotBeMadeAfterAProofIsMadeAgainOnTheBackoff(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	ctl, a, wire, clock, sets := f.ctl, f.a, f.wire, f.clock, f.sets
+	_ = runningWorkspace(t, ctl, a)
+
+	wire.mu.Lock()
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver - 1}
+	wire.mu.Unlock()
+
+	sets.set(nil, errors.New("the key service did not answer"))
+
+	sent := len(wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, ctl, 1)
+
+	if got := len(wire.setsSent(nodeapi.CommandWorkspaceDeliver)); got != sent {
+		t.Fatalf("a set that could not be made was sent %d times", got-sent)
+	}
+
+	sets.set(twoSecrets(), nil)
+	clock.advance(10 * time.Minute)
+	passes(t, ctl, 2)
+
+	if got := wire.setsSent(nodeapi.CommandWorkspaceDeliver)[sent:]; len(got) != 1 || got[0] == nil ||
+		len(got[0].Entries) != 2 {
+		t.Errorf("ten minutes after its set could not be made the guest was sent %v, want its set", got)
+	}
+}
+
+// A NODE THAT KEEPS FAILING A SET AFTER EACH PROOF IS ASKED AT A GROWING PACE (#1191): the
+// failures are reset only once a set is handed over, and the wait counts from the deliver's
+// answer, so a stalled node never spends its own backoff on fresh proofs.
+func TestANodeThatKeepsFailingASetIsAskedAtAGrowingPace(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	ctl, a, wire, clock, access := f.ctl, f.a, f.wire, f.clock, f.access
+	_ = runningWorkspace(t, ctl, a)
+
+	wire.mu.Lock()
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver - 1}
+	wire.deliverFails = true
+	wire.mu.Unlock()
+
+	clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, ctl, 1)
+
+	// THE FIRST FAILURE WAITS THIRTY SECONDS: asked again after them.
+	first, _, _ := access.proved()
+
+	clock.advance(31 * time.Second)
+	passes(t, ctl, 1)
+
+	second, _, _ := access.proved()
+	if second != first+1 {
+		t.Fatalf("thirty-one seconds after the first failure the owner was proved %d more times, want 1",
+			second-first)
+	}
+
+	// THE SECOND WAITS A MINUTE: not asked again thirty-one seconds later.
+	clock.advance(31 * time.Second)
+	passes(t, ctl, 1)
+
+	if third, _, _ := access.proved(); third != second {
+		t.Errorf("thirty-one seconds after the second failure the owner was proved %d more times, want none",
+			third-second)
+	}
+}
+
+// A NODE'S TOKEN_UNSUPPORTED ON A START THAT CARRIED NO TOKEN CHANGES NOTHING (#1191): a
+// refused owner's start carries the empty set alone, and a node that says its guest holds no
+// token cannot clear GitHub's refusal, which the ledger keeps.
+func TestTokenUnsupportedOnAStartWithoutATokenKeepsTheRefusal(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	ctl, a, wire, access := f.ctl, f.a, f.wire, f.access
+
+	access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+
+	wire.mu.Lock()
+	wire.tokenUnheldAlways = true
+	wire.mu.Unlock()
+
+	ws := runningWorkspace(t, ctl, a)
+
+	if started := wire.tokensSent(nodeapi.CommandWorkspaceLaunch); len(started) != 1 || started[0] != "" {
+		t.Fatalf("a refused owner's start carried tokens %q, want none", started)
+	}
+
+	if back, err := a.Workspace(t.Context(), ws.ID); err != nil || back.TokenRefusal != workspace.TokenNoWriteAccess {
+		t.Errorf("after a node said a start without a token held none the ledger records %q, %v; want the refusal",
+			back.TokenRefusal, err)
 	}
 }

@@ -1041,8 +1041,9 @@ const (
 	//
 	// REFUSED, NEVER REPORTED: a running workspace on a node a version behind goes without
 	// its renewal until that node is upgraded, and every workspace start waits for one at
-	// it, rather than its token reaching the metadata. From it a deliver or a resume whose
-	// guest's golden predates the receiver is answered done with
+	// it, rather than its token reaching the metadata. From it a deliver, a resume, or a
+	// start of a fork an earlier billet marked, whose guest's golden predates the receiver,
+	// is answered done with
 	// WorkspaceResult.TokenUnsupported, which a node leaves out below this version, an older
 	// plane's strict decoder refusing it, and answers as the error it is. MinVersion does
 	// not move.
