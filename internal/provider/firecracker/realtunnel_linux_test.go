@@ -492,7 +492,7 @@ func cleanupRun(t *testing.T, args ...string) {
 
 // ownNetns makes a named network namespace and removes it at cleanup only while the name
 // still leads to the namespace this test made, once every process the test started in it has
-// been reaped by its handle; anything still in it is reported and left alone, since nothing
+// been ended by its handle; any process still in it is reported and left alone, since nothing
 // proves which process a pid names by then.
 func ownNetns(t *testing.T, name string) string {
 	t.Helper()
@@ -519,7 +519,7 @@ func ownNetns(t *testing.T, name string) string {
 		if err != nil {
 			t.Errorf("cleanup: list the processes in %s: %v", name, err)
 		} else if pids := strings.Fields(string(out)); len(pids) > 0 {
-			t.Errorf("cleanup: %d processes this test did not start are in %s; left alone", len(pids), name)
+			t.Errorf("cleanup: %d processes are still in %s; left alone", len(pids), name)
 		}
 
 		cleanupRun(t, "ip", "netns", "del", name)
@@ -712,11 +712,15 @@ type wireGuard struct {
 // startWireGuard runs WireGuard-go in the foreground as iface in namespace ns, in a mount
 // namespace of its own whose /run is a tmpfs of its own, so its control socket is nowhere
 // but there and nothing of it is left in the host's /run; held by its handle, and waited for
-// until its control socket answers.
+// until its control socket is there. The mount namespace is the host's slave, so another
+// session's namespace unmounted on the host is let go here too, and nothing mounted here
+// reaches the host.
 func startWireGuard(t *testing.T, wg, ns, iface, what string) *wireGuard {
 	t.Helper()
 
-	logFile, err := os.Create(filepath.Join(t.TempDir(), iface+".log"))
+	logPath := filepath.Join(t.TempDir(), iface+".log")
+
+	logFile, err := os.Create(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -725,7 +729,7 @@ func startWireGuard(t *testing.T, wg, ns, iface, what string) *wireGuard {
 
 	// unshare, nsenter and sh each exec the next, so the pid held is WireGuard-go's. The
 	// namespace is entered before /run is covered, since its name is under /run.
-	cmd := exec.Command("unshare", "--mount", "--propagation", "private", "--", //nolint:noctx,gosec // the test's own binary and namespace, ended by its handle
+	cmd := exec.Command("unshare", "--mount", "--propagation", "slave", "--", //nolint:noctx,gosec // the test's own binary and namespace, ended by its handle
 		"nsenter", "--net=/var/run/netns/"+ns, "--",
 		"sh", "-c", `mount -t tmpfs -o mode=0755 billet-tunnel-test /run && exec "$0" -f "$1"`, wg, iface)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
@@ -735,6 +739,14 @@ func startWireGuard(t *testing.T, wg, ns, iface, what string) *wireGuard {
 	deadline := time.Now().Add(10 * time.Second)
 
 	for {
+		// A PROCESS THAT ENDED IS NOT ASKED AFTER BY ITS PID, which may be another's by now.
+		select {
+		case <-w.proc.reaped:
+			raw, _ := os.ReadFile(logPath) // its own log, the test's process and not a guest's
+			t.Fatalf("%s ended before it made its control socket (%v):\n%s", what, w.proc.waitErr, raw)
+		default:
+		}
+
 		probe := w.inMountNamespace(t, "test", "-S", wireGuardSocket(iface))
 		if probe.Run() == nil {
 			return w
