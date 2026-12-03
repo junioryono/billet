@@ -1,0 +1,7 @@
+{
+  "state": "GoldenHold.state",
+  "reason": "GoldenHold.reason",
+  "commit": "GoldenHold.commit",
+  "digest": "GoldenHold.digest",
+  "token_held": true
+}

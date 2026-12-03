@@ -1043,6 +1043,9 @@ linters:
             # A workspace's secrets are judged on the wire by the rules a declaration
             # and the guest judge them by (#1008): a leaf of the standard library.
             - github.com/junioryono/billet/internal/workspacesecret$
+            # So is a golden's application (#518), by the rules its guest reads it by: a
+            # leaf of the standard library, the YAML parser and config.
+            - github.com/junioryono/billet/internal/goldenspec$
 
         # GENERATED QUERIES ARE REACHED BY THE THREE PACKAGES THAT OPEN A
         # TRANSACTION, AND BY NOBODY ELSE. sqlc emits a *Queries carrying every

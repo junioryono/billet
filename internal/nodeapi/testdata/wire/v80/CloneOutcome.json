@@ -1,0 +1,7 @@
+{
+  "state": "CloneOutcome.state",
+  "reason": "CloneOutcome.reason",
+  "commit": "CloneOutcome.commit",
+  "golden_predates": true,
+  "not_asked": true
+}
