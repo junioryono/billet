@@ -45,6 +45,9 @@ type fakeWorkspaces struct {
 	// recordDeadlines is whether each branch record was given a deadline of its own that
 	// had not passed.
 	recordDeadlines []bool
+	// sharing is the workspaces' shares and GitHub's word on their grantees (#1322); nil
+	// shares nothing.
+	sharing *sharing
 }
 
 func (f *fakeWorkspaces) SetCheckoutBranch(ctx context.Context, id, branch string) error {

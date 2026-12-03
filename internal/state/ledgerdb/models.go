@@ -559,6 +559,31 @@ type WorkspaceSecretSource struct {
 	RemovedAt    string
 }
 
+type WorkspaceShare struct {
+	WorkspaceID  string
+	GranteeKind  string
+	GranteeID    int64
+	GranteeLogin string
+	Role         string
+	GrantedByID  int64
+	GrantedBy    string
+	GrantedAt    string
+	UpdatedAt    string
+}
+
+type WorkspaceShareEvent struct {
+	ID           string
+	At           string
+	WorkspaceID  string
+	Kind         string
+	GranteeKind  string
+	GranteeID    int64
+	GranteeLogin string
+	Role         string
+	ActorID      int64
+	Actor        string
+}
+
 type WorkspaceView struct {
 	ID           string
 	WorkspaceID  string

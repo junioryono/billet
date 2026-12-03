@@ -78,12 +78,16 @@ const attachOpenWait = 30 * time.Second
 const attachWhyWait = 5 * time.Second
 
 // Open is a terminal of workspace id for g, once the API decided g may attach to it
-// and the owner is proved again.
+// (its owner, or a collaborator GitHub says again may write its repository, #1322) and
+// the owner is proved again, whoever attaches: a terminal reaches what the owner's
+// credentials reach.
 func (e *edgeAttach) Open(ctx context.Context, g *webauth.Grant, id string) (*edge.Attachment, *api.Refusal) {
-	ws, refused := e.ops.Attachable(ctx, g, id)
+	access, refused := e.ops.Attachable(ctx, g, id)
 	if refused != nil {
 		return nil, refused
 	}
+
+	ws := access.Workspace
 
 	// NO NODE WIRE, NO TERMINAL: said once the person is known to own a running
 	// workspace, as the API says every other refusal.
@@ -103,7 +107,8 @@ func (e *edgeAttach) Open(ctx context.Context, g *webauth.Grant, id string) (*ed
 	// BOUND BEFORE IT IS OPENED, and the open ended by the binding's end as well as its own
 	// bound, so a move while it opens never leaves a terminal on the compute the
 	// workspace left.
-	life, end := e.bindings.Bind(e.base, edge.PreviewTarget{Workspace: ws.ID, Compute: ws.CurrentCompute})
+	life, end := e.bindings.Bind(e.base, edge.PreviewTarget{Workspace: ws.ID, Compute: ws.CurrentCompute,
+		Person: access.Person, Basis: access.Basis, ProvedWriter: access.ProvedWriter, Attach: true})
 
 	open, cancel := context.WithTimeout(ctx, attachOpenWait)
 	defer cancel()
@@ -159,17 +164,21 @@ func (e *edgeAttach) Open(ctx context.Context, g *webauth.Grant, id string) (*ed
 	// warnings see it (and again at every recheck, below).
 	e.bindings.Used(ctx, edge.PreviewTarget{Workspace: ws.ID, Compute: ws.CurrentCompute})
 
-	return &edge.Attachment{Stream: stream, Life: life, End: end, Abort: abort}, nil
+	return &edge.Attachment{Stream: stream, Life: life, End: end, Abort: abort, Shared: !access.Owner()}, nil
 }
 
 // stillOn is nil when workspace id still runs on compute for g, read again from the
-// ledger; otherwise the refusal that says why not.
+// ledger, a collaborator's proof taken from the one the open just made; otherwise the
+// refusal that says why not.
 func (e *edgeAttach) stillOn(ctx context.Context, g *webauth.Grant, id, compute string) *api.Refusal {
-	ws, refused := e.ops.Attachable(ctx, g, id)
+	access, refused := e.ops.Access(ctx, g, id, workspace.ActionAttach)
+	ws := access.Workspace
 
 	switch {
 	case refused != nil:
 		return refused
+	case ws.State != workspace.StateRunning || ws.CurrentCompute == "":
+		return refuseAttachNotRunning
 	case ws.CurrentCompute != compute:
 		return refuseAttachMoved
 	default:
@@ -207,10 +216,12 @@ func abortOf(stream io.ReadWriteCloser) func() {
 // Recheck asks again whether g may still attach to workspace id, its owner proved
 // again: nil while it stands.
 func (e *edgeAttach) Recheck(ctx context.Context, g *webauth.Grant, id string) *api.Refusal {
-	ws, refused := e.ops.Attachable(ctx, g, id)
+	access, refused := e.ops.Attachable(ctx, g, id)
 	if refused != nil {
 		return refused
 	}
+
+	ws := access.Workspace
 
 	if refused := e.prove(ctx, ws); refused != nil {
 		return refused

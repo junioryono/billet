@@ -54,6 +54,9 @@ var (
 	// repository: their base role is write, read, none or anything but admin
 	// (maintain is answered as write, and never proves).
 	ErrNotAdmin = errors.New("github: the user is not an admin of the repository")
+	// ErrNoReadAccess is GitHub's answer that the user may not read the repository:
+	// their base role is none, or GitHub knows no such person (#1322).
+	ErrNoReadAccess = errors.New("github: the user may not read the repository")
 )
 
 // RepositoryTokenRenewal is how long before its expiry a repository token is
@@ -406,6 +409,103 @@ func (w WorkspaceTokens) ProveRepositoryAdmin(ctx context.Context, req Workspace
 
 	return AdminProof{RepositoryID: repo.ID, Repository: repo.FullName, OrgID: req.OrgID, UserID: req.UserID,
 		Login: login}, nil
+}
+
+// ReadProof is what GitHub answered that proved a user may read a repository.
+type ReadProof struct {
+	RepositoryID int64
+	UserID       int64
+	Login        string
+	// Permission is the user's base role: admin, write or read.
+	Permission string
+}
+
+// ProveReadAccess asks GitHub whether the request's user may read its repository,
+// through the workspaces App's installation, by ids, as ProveRepositoryAdmin asks: the
+// repository read by its id, the login by the user's id, and the collaborator
+// permission by the repository's id with the answer's user id compared. A base role of
+// admin, write or read proves, its flags agreeing; none refuses (a stranger to a private
+// repository is answered none, not 404, the workspaces App record measured 2026-11-30,
+// and the four roles are those the workspace secrets record measured the same day). A
+// refusal is ErrNoReadAccess, ErrNotCovered or ErrOutsideTarget; a role none of the
+// records measured, or flags that disagree, is could-not-tell (#1322).
+func (w WorkspaceTokens) ProveReadAccess(ctx context.Context, req WorkspaceRequest) (ReadProof, error) {
+	if err := w.inTarget(req); err != nil {
+		return ReadProof{}, err
+	}
+
+	repo, err := w.readRepository(ctx, fmt.Sprintf("%s/repositories/%d", w.base, req.RepositoryID), req.Repository)
+	if err != nil {
+		return ReadProof{}, err
+	}
+
+	switch {
+	case repo.ID != req.RepositoryID:
+		return ReadProof{}, fmt.Errorf("%w: GitHub answered for repository %d, not %d", errNoAnswer, repo.ID,
+			req.RepositoryID)
+	case repo.Owner.ID != req.OrgID:
+		return ReadProof{}, fmt.Errorf("%w: %s belongs to account %d, not organisation %d", ErrOutsideTarget,
+			repo.FullName, repo.Owner.ID, req.OrgID)
+	}
+
+	login, err := w.login(ctx, req.UserID)
+	if errors.Is(err, ErrNoWriteAccess) {
+		// NO SUCH USER, OR AN ACCOUNT THAT IS NOT A PERSON, reads nothing either.
+		return ReadProof{}, fmt.Errorf("%w: %w", ErrNoReadAccess, err)
+	}
+	if err != nil {
+		return ReadProof{}, err
+	}
+
+	role, err := w.readRole(ctx, req.RepositoryID, login, req.UserID)
+	if err != nil {
+		return ReadProof{}, err
+	}
+
+	if err := roleAgrees(role, req.UserID); err != nil {
+		return ReadProof{}, err
+	}
+
+	if role.permission == "none" {
+		return ReadProof{}, fmt.Errorf("%w: user %d holds no role on repository %d", ErrNoReadAccess, req.UserID,
+			req.RepositoryID)
+	}
+
+	return ReadProof{RepositoryID: repo.ID, UserID: req.UserID, Login: login, Permission: role.permission}, nil
+}
+
+// roleAgrees is nil for a role the records measured whose flags agree with it, and
+// could-not-tell for anything else: a role none measured, permissions written as null,
+// a flag present as anything but true or false, or a flag the role cannot have.
+func roleAgrees(role repositoryRole, userID int64) error {
+	admin := role.permission == "admin"
+	writes := admin || role.permission == "write"
+
+	adminFlag, adminOK := flagOf(role.rawAdmin)
+	pushFlag, pushOK := flagOf(role.rawPush)
+	pullFlag, pullOK := flagOf(role.rawPull)
+	maintainFlag, maintainOK := flagOf(role.rawMaintain)
+	triageFlag, triageOK := flagOf(role.rawTriage)
+
+	switch {
+	case !slices.Contains([]string{"admin", "write", "read", "none"}, role.permission):
+		return fmt.Errorf("%w: user %d's role is none the record measured", errNoAnswer, userID)
+	case role.nullPermissions:
+		return fmt.Errorf("%w: user %d's permissions are null", errNoAnswer, userID)
+	case !adminOK || !pushOK || !pullOK || !maintainOK || !triageOK:
+		return fmt.Errorf("%w: user %d's flags are not booleans", errNoAnswer, userID)
+	case adminFlag != nil && *adminFlag != admin:
+		return fmt.Errorf("%w: user %d's role and its admin flag disagree", errNoAnswer, userID)
+	case pullFlag != nil && *pullFlag != (role.permission != "none"):
+		return fmt.Errorf("%w: user %d's role and its pull flag disagree", errNoAnswer, userID)
+	case pushFlag != nil && *pushFlag != writes:
+		return fmt.Errorf("%w: user %d's role and its push flag disagree", errNoAnswer, userID)
+	case maintainFlag != nil && (*maintainFlag && !writes || !*maintainFlag && admin),
+		triageFlag != nil && (*triageFlag && role.permission == "none" || !*triageFlag && writes):
+		return fmt.Errorf("%w: user %d's role and its maintain or triage flag disagree", errNoAnswer, userID)
+	}
+
+	return nil
 }
 
 // Mint proves the owner may write and then mints the workspace's token, for the one

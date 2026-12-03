@@ -46,6 +46,10 @@ type Attachment struct {
 	Life   context.Context //nolint:containedctx // the workspace's binding, which the stream ends with
 	End    func()
 	Abort  func()
+	// Shared says the terminal is a collaborator's, not the owner's (#1322): its every
+	// recheck proves two people through GitHub rather than one, so it holds two of the
+	// places every person's terminals share.
+	Shared bool
 }
 
 // The attach bounds: the attaches one person holds open, and every person's, taken
@@ -206,6 +210,23 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 		}
 
 		return
+	}
+
+	// A COLLABORATOR'S TERMINAL TAKES A SECOND PLACE, never waited for: its rechecks ask
+	// GitHub about the owner and the collaborator both, and the bound on every person's
+	// terminals is what keeps those asks within an installation's hourly limit.
+	if att.Shared {
+		select {
+		case s.attaches.slots <- struct{}{}:
+			defer func() { <-s.attaches.slots }()
+		default:
+			att.Abort()
+
+			api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
+				"the control plane holds as many terminals open as it may; try again")
+
+			return
+		}
 	}
 
 	// A TERMINAL IS LONG: the edge's read and write bounds are for its own small
@@ -646,7 +667,9 @@ func (s *Server) attachClose(g *webauth.Grant, att *Attachment, end *attachEnd) 
 	// stopping edge has ended the grant too, and the client is told the edge stopped.
 	case s.base.Err() != nil:
 		return websocket.CloseGoingAway, reasonStopping
-	case end.authEnded || !g.Holds():
+	case end.authEnded || !g.Holds() || errors.Is(context.Cause(att.Life), ErrAccessRevoked):
+		// A SHARE THAT NO LONGER GIVES A TERMINAL is the authorisation ending (#1322), never
+		// the workspace moving.
 		return websocket.CloseAuthorisationEnded, reasonAuthEnded
 	case end.moved || att.Life.Err() != nil:
 		return websocket.CloseMoved, reasonMoved

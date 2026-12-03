@@ -131,6 +131,9 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 
 	if plane != nil {
 		bindings = newEdgePreviews(a, plane, cfg.Server.Workspaces, log)
+		// A WORKSPACE SHARED WITH A PERSON IS PREVIEWED ON THE API'S DECISION, the one that
+		// answers every other route (#1322).
+		bindings.ops = served.Workspaces()
 		attach.plane, attach.bindings = plane, bindings
 		// WHAT A WORKSPACE'S CHECKOUT HOLDS, read over the same relay (#1039), so a removal
 		// without discard is refused or recorded on its guest's word.

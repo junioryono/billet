@@ -1,0 +1,287 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/edge"
+	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/webauth"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// hubotGrant is GitHub user 2002's session grant, which sees acme.
+func hubotGrant(t *testing.T) *webauth.Grant {
+	t.Helper()
+
+	return webauth.NewGrant(t.Context(), webauth.Principal{Kind: webauth.KindGitHub, Subject: "hubot",
+		SubjectID: "2002"}, webauth.NewScope([]string{"acme"}, nil), time.Now().Add(time.Hour))
+}
+
+func hubotShare(role workspace.Role) []workspace.Share {
+	return []workspace.Share{{WorkspaceID: previewWS, Kind: workspace.GranteePerson, GranteeID: 2002,
+		GranteeLogin: "hubot", Role: role}}
+}
+
+// A COLLABORATOR ATTACHES, PROVED A WRITER BY GITHUB NOW AND THE OWNER PROVED TOO; THEIR
+// TERMINAL IS SHARED, AND ITS BINDING NAMES THEM. A VIEWER IS REFUSED, ASKED NOTHING OF A
+// TERMINAL'S PROOF (#1322).
+func TestACollaboratorAttachesOnTheirOwnAndTheOwnersProof(t *testing.T) {
+	t.Parallel()
+
+	var proofs []string
+
+	streams := &attachStreams{}
+	a, bindings := anAttach(attachProver{}, streams)
+	owned := countingProver{}
+	a.prover = &owned
+	a.ops = api.NewWorkspaceOps(attachWorkspaces{ws: aRunningPreviewWorkspace(),
+		shares: hubotShare(workspace.RoleCollaborator), writers: map[int64]bool{2002: true}, proofs: &proofs})
+
+	att, refused := a.Open(t.Context(), hubotGrant(t), previewWS)
+	if refused != nil {
+		t.Fatalf("a collaborator's attach was refused: %+v", refused)
+	}
+	defer att.End()
+
+	if !att.Shared || owned.asked != 1 || !slices.Contains(proofs, "2002 write=true fresh=true") {
+		t.Errorf("the attach is shared %t, the owner proved %d times, the grantee asked %q", att.Shared, owned.asked,
+			proofs)
+	}
+
+	bindings.mu.Lock()
+	var bound []api.Access
+	for b := range bindings.bound {
+		bound = append(bound, b.access)
+	}
+	bindings.mu.Unlock()
+
+	if len(bound) != 1 || bound[0].Person != 2002 || bound[0].Basis != "collaborator" || !bound[0].ProvedWriter {
+		t.Errorf("the binding is %+v, want the collaborator's", bound)
+	}
+
+	// A VIEWER IS TOLD A TERMINAL IS NOT THEIRS, and nothing is opened.
+	opened := len(streams.opens)
+	a.ops = api.NewWorkspaceOps(attachWorkspaces{ws: aRunningPreviewWorkspace(), shares: hubotShare(workspace.RoleViewer),
+		writers: map[int64]bool{2002: true}})
+
+	if _, refused := a.Open(t.Context(), hubotGrant(t), previewWS); refused == nil ||
+		refused.Status != http.StatusForbidden {
+		t.Errorf("a viewer's attach answered %+v, want 403", refused)
+	}
+
+	if len(streams.opens) != opened {
+		t.Errorf("a viewer's refused attach opened a stream")
+	}
+}
+
+// countingProver proves the owner, counting each proof.
+type countingProver struct{ asked int }
+
+func (p *countingProver) ProveOwner(context.Context, workspace.Workspace, string) error {
+	p.asked++
+
+	return nil
+}
+
+// A SHARE'S BINDING ENDS, WITH ITS CAUSE, WITHIN A PASS OF ITS SHARE NO LONGER GIVING WHAT
+// IT WAS OPENED FOR: a viewer's preview at a revocation, a collaborator's terminal at a
+// downgrade, while the preview the downgrade leaves stands; and a binding a writers share
+// opened ends when the writers share goes, though a share naming the person remains (#1322).
+func TestAShareBindingEndsWhenItsShareNoLongerGivesIt(t *testing.T) {
+	t.Parallel()
+
+	collaborator := hubotShare(workspace.RoleCollaborator)
+	viewer := hubotShare(workspace.RoleViewer)
+	writers := append(hubotShare(workspace.RoleViewer), workspace.Share{WorkspaceID: previewWS,
+		Kind: workspace.GranteeWriters, Role: workspace.RoleCollaborator})
+
+	for name, tc := range map[string]struct {
+		before, after []workspace.Share
+		target        edge.PreviewTarget
+		ends          bool
+	}{
+		"a viewer's preview, revoked": {viewer, nil,
+			edge.PreviewTarget{Person: 2002, Basis: "viewer"}, true},
+		"a collaborator's terminal, downgraded": {collaborator, viewer,
+			edge.PreviewTarget{Person: 2002, Basis: "collaborator", ProvedWriter: true, Attach: true}, true},
+		"a collaborator's preview, downgraded": {collaborator, viewer,
+			edge.PreviewTarget{Person: 2002, Basis: "collaborator", ProvedWriter: true}, false},
+		"a terminal the writers share opened, the writers share revoked": {writers, viewer,
+			edge.PreviewTarget{Person: 2002, Basis: "collaborator", ProvedWriter: true, Attach: true}, true},
+		"a preview, another person's share revoked": {append(viewer, workspace.Share{WorkspaceID: previewWS,
+			Kind: workspace.GranteePerson, GranteeID: 3003, Role: workspace.RoleViewer}), viewer,
+			edge.PreviewTarget{Person: 2002, Basis: "viewer"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				ledger := &previewLedgerFake{ws: aRunningPreviewWorkspace(), found: true,
+					shares: map[string][]workspace.Share{previewWS: tc.before}}
+				p := newEdgePreviews(ledger, &previewStreamsFake{}, previewsConfigured(3000), discard())
+
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+
+				go p.Run(ctx)
+
+				target := tc.target
+				target.Workspace, target.Compute, target.Ports = previewWS, previewCompute, []uint16{3000}
+
+				life, cancel := p.Bind(t.Context(), target)
+				defer cancel()
+
+				time.Sleep(3 * previewBindEvery)
+				synctest.Wait()
+
+				if err := life.Err(); err != nil {
+					t.Fatalf("a binding its share still gives ended: %v", err)
+				}
+
+				ledger.set(func(l *previewLedgerFake) { l.shares = map[string][]workspace.Share{previewWS: tc.after} })
+
+				time.Sleep(previewBindEvery + time.Second)
+				synctest.Wait()
+
+				switch {
+				case tc.ends && !errors.Is(context.Cause(life), edge.ErrAccessRevoked):
+					t.Errorf("the binding ended with %v, want ErrAccessRevoked", context.Cause(life))
+				case !tc.ends && life.Err() != nil:
+					t.Errorf("the binding ended: %v", context.Cause(life))
+				}
+			})
+		})
+	}
+}
+
+// AN OWNER'S BINDING READS NO SHARES, and a share's binding ends with every other when the
+// shares cannot be read.
+func TestSharesAreReadOnlyForAShareBinding(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ledger := &previewLedgerFake{ws: aRunningPreviewWorkspace(), found: true,
+			sharesErr: errors.New("the ledger did not answer")}
+		p := newEdgePreviews(ledger, &previewStreamsFake{}, previewsConfigured(3000), discard())
+
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+
+		go p.Run(ctx)
+
+		owner, cancel := p.Bind(t.Context(), edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute,
+			Ports: []uint16{3000}, Person: 1001, Basis: edge.BasisOwner})
+		defer cancel()
+
+		time.Sleep(3 * previewBindEvery)
+		synctest.Wait()
+
+		if err := owner.Err(); err != nil {
+			t.Fatalf("an owner's binding ended over shares it never needed: %v", err)
+		}
+
+		shared, cancelShared := p.Bind(t.Context(), edge.PreviewTarget{Workspace: previewWS,
+			Compute: previewCompute, Ports: []uint16{3000}, Person: 2002, Basis: "viewer"})
+		defer cancelShared()
+
+		time.Sleep(previewBindEvery + time.Second)
+		synctest.Wait()
+
+		if shared.Err() == nil || owner.Err() == nil {
+			t.Errorf("shares that could not be read left bindings standing: shared %v, owner %v", shared.Err(),
+				owner.Err())
+		}
+	})
+}
+
+// A GRANTEE'S PROOF IS KEPT ONLY AS A YES, FOR FIVE MINUTES, AND A FRESH ASK IGNORES IT;
+// GITHUB'S NO IS A REFUSAL AND ITS SILENCE COULD-NOT-TELL, NEITHER KEPT.
+func TestAGranteesProofIsKeptOnlyAsAYesAndBriefly(t *testing.T) {
+	t.Parallel()
+
+	access := &granteeAccess{}
+	_, a, _ := controllerOver(t)
+
+	e := edgeOver(t, a, access)
+	e.now = func() time.Time { return access.now }
+	access.now = time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	ws := workspace.Workspace{ID: previewWS, Repository: "acme/api", OwnerID: 1001, OrganisationID: 9919,
+		RepositoryID: 7777}
+	ctx := t.Context()
+
+	if err := e.ProveGrantee(ctx, ws, 2002, false, false); err != nil || access.asked != 1 {
+		t.Fatalf("the first proof: %v after %d asks", err, access.asked)
+	}
+
+	if err := e.ProveGrantee(ctx, ws, 2002, false, false); err != nil || access.asked != 1 {
+		t.Errorf("a proof a minute old was asked again: %v after %d asks", err, access.asked)
+	}
+
+	if err := e.ProveGrantee(ctx, ws, 2002, false, true); err != nil || access.asked != 2 {
+		t.Errorf("a fresh proof was not asked: %v after %d asks", err, access.asked)
+	}
+
+	// A WRITE IS ANOTHER PROOF than a read.
+	if err := e.ProveGrantee(ctx, ws, 2002, true, false); err != nil || access.asked != 3 {
+		t.Errorf("a writer's proof answered from a reader's: %v after %d asks", err, access.asked)
+	}
+
+	access.now = access.now.Add(grantProofLife)
+	if err := e.ProveGrantee(ctx, ws, 2002, false, false); err != nil || access.asked != 4 {
+		t.Errorf("a proof five minutes old answered: %v after %d asks", err, access.asked)
+	}
+
+	access.err = github.ErrNoReadAccess
+	if err := e.ProveGrantee(ctx, ws, 3003, false, false); !errors.Is(err, api.ErrNotProved) {
+		t.Errorf("GitHub's no answered %v, want ErrNotProved", err)
+	}
+
+	if err := e.ProveGrantee(ctx, ws, 3003, false, false); !errors.Is(err, api.ErrNotProved) || access.asked != 6 {
+		t.Errorf("a no was kept: %v after %d asks", err, access.asked)
+	}
+
+	access.err = &github.APIError{Status: http.StatusBadGateway}
+	if err := e.ProveGrantee(ctx, ws, 4004, false, false); err == nil || errors.Is(err, api.ErrNotProved) {
+		t.Errorf("GitHub's silence answered %v, want could-not-tell", err)
+	}
+
+	access.err = nil
+	if err := e.ProveGrantee(ctx, ws, 4004, false, false); err != nil || access.asked != 8 {
+		t.Errorf("a could-not-tell was kept: %v after %d asks", err, access.asked)
+	}
+}
+
+// granteeAccess is a workspaces App that proves whom it is asked about with err, counting
+// each ask, on its own clock.
+type granteeAccess struct {
+	grantedAccess
+
+	err   error
+	asked int
+	now   time.Time
+}
+
+func (g *granteeAccess) ProveOwner(context.Context, string, alloc.ProvedOwner) error {
+	g.asked++
+
+	return g.err
+}
+
+func (g *granteeAccess) ProveReader(context.Context, string, alloc.ProvedOwner) error {
+	g.asked++
+
+	return g.err
+}
+
+func (g *granteeAccess) ResolveGrantee(context.Context, string, string) (int64, error) {
+	return 2002, g.err
+}

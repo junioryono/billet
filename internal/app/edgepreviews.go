@@ -7,15 +7,18 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/edge"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/webauth"
 	"github.com/junioryono/billet/internal/workspace"
 )
 
@@ -25,7 +28,10 @@ import (
 type edgePreviews struct {
 	a     previewLedger
 	plane previewStreams
-	log   *slog.Logger
+	// ops decides how a person reaches a workspace they do not own (#1322); nil reaches
+	// none but their own.
+	ops *api.WorkspaceOps
+	log *slog.Logger
 	// ports is the ports a workspace lets a preview reach (previewPorts).
 	ports func(workspace.Workspace) []uint16
 	now   func() time.Time
@@ -44,11 +50,25 @@ type edgePreviews struct {
 }
 
 // previewBound is one binding: the workspace, the compute and the ports it was authorised
-// on, and what ends it.
+// on, whom for and on what (#1322), and what ends it.
 type previewBound struct {
 	workspace, compute string
 	ports              []uint16
-	cancel             context.CancelFunc
+	access             api.Access
+	attach             bool
+	cancel             context.CancelCauseFunc
+}
+
+// shared says the binding stands on a share, which the loop holds it to.
+func (b *previewBound) shared() bool { return !b.access.Owner() }
+
+// action is what the binding was opened to do.
+func (b *previewBound) action() workspace.Action {
+	if b.attach {
+		return workspace.ActionAttach
+	}
+
+	return workspace.ActionView
 }
 
 // The binding loop's cadence and how long one read of it may take, how often a preview
@@ -64,6 +84,7 @@ const (
 type previewLedger interface {
 	Workspace(ctx context.Context, id string) (workspace.Workspace, error)
 	OpenWorkspaces(ctx context.Context) ([]workspace.Workspace, error)
+	OpenWorkspaceShares(ctx context.Context) (map[string][]workspace.Share, error)
 	WorkspaceCompute(ctx context.Context, id string) (workspace.Compute, error)
 	RecordWorkspaceActivity(ctx context.Context, id string, at time.Time) error
 }
@@ -123,8 +144,9 @@ func previewPorts(ws workspace.Workspace, configured *config.WorkspacesConfig, l
 
 var _ edge.PreviewSource = (*edgePreviews)(nil)
 
-// Target is the workspace id names, as a preview is authorised against it.
-func (p *edgePreviews) Target(ctx context.Context, id string) (edge.PreviewTarget, error) {
+// Target is the workspace id names, as g's person may preview it: their own, or one a
+// share gives them, its grantee proved through GitHub by the API's decision (#1322).
+func (p *edgePreviews) Target(ctx context.Context, id string, g *webauth.Grant) (edge.PreviewTarget, error) {
 	if workspace.CheckID(id) != nil {
 		return edge.PreviewTarget{}, edge.ErrNoWorkspace
 	}
@@ -140,6 +162,27 @@ func (p *edgePreviews) Target(ctx context.Context, id string) (edge.PreviewTarge
 	t := edge.PreviewTarget{Workspace: ws.ID, Repository: ws.Repository, OwnerID: ws.OwnerID,
 		Compute: ws.CurrentCompute, Ports: p.ports(ws)}
 
+	// THE OWNER BY GITHUB'S ID, from the ledger alone, as before any share; anyone else
+	// only as the API decides, which asks GitHub about them.
+	person, named := g.Principal.GitHubID()
+
+	switch {
+	case named && ws.OwnerID > 0 && person == ws.OwnerID:
+		t.Person, t.Basis = person, edge.BasisOwner
+	case named && p.ops != nil:
+		a, refused := p.ops.Access(ctx, g, id, workspace.ActionView)
+
+		switch {
+		case refused != nil && refused.Status == http.StatusServiceUnavailable:
+			return edge.PreviewTarget{}, fmt.Errorf("whether a person may preview workspace %s could not be told: %s",
+				id, refused.Message)
+		case refused != nil:
+			return edge.PreviewTarget{}, edge.ErrNoWorkspace
+		}
+
+		t.Person, t.Basis, t.ProvedWriter = a.Person, a.Basis, a.ProvedWriter
+	}
+
 	if ws.State != workspace.StateRunning || ws.CurrentCompute == "" {
 		return t, edge.ErrWorkspaceNotRunning
 	}
@@ -151,8 +194,15 @@ func (p *edgePreviews) Target(ctx context.Context, id string) (edge.PreviewTarge
 // running, or the open workspaces can no longer be read (ADR-017: an unknown result
 // stops forwarding).
 func (p *edgePreviews) Bind(ctx context.Context, t edge.PreviewTarget) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(ctx)
-	b := &previewBound{workspace: t.Workspace, compute: t.Compute, ports: slices.Clone(t.Ports), cancel: cancel}
+	ctx, cancel := context.WithCancelCause(ctx)
+	b := &previewBound{workspace: t.Workspace, compute: t.Compute, ports: slices.Clone(t.Ports), cancel: cancel,
+		access: api.Access{Person: t.Person, Basis: t.Basis, ProvedWriter: t.ProvedWriter}, attach: t.Attach}
+
+	// A BINDING THAT NAMES NOBODY is its owner's, as every binding was before a share
+	// could open one.
+	if b.access.Basis == "" {
+		b.access.Basis = workspace.BasisOwner
+	}
 
 	p.mu.Lock()
 	p.bound[b] = struct{}{}
@@ -162,7 +212,7 @@ func (p *edgePreviews) Bind(ctx context.Context, t edge.PreviewTarget) (context.
 
 	return ctx, func() {
 		stop()
-		cancel()
+		cancel(nil)
 		p.unbind(b)
 	}
 }
@@ -270,13 +320,23 @@ func (p *edgePreviews) Run(ctx context.Context) {
 			p.log.Warn("the open workspaces could not be read; every preview stream ends", "error", err)
 
 			// EVERY BINDING, those made while the read ran among them: none was watched.
-			p.mu.Lock()
-			for b := range p.bound {
-				b.cancel()
-			}
-			p.mu.Unlock()
+			p.cancelAll()
 
 			continue
+		}
+
+		// A SHARE'S BINDINGS ARE HELD TO THE SHARES (#1322), read only while one is held:
+		// a share revoked, or narrowed below what a binding was opened for, ends it with
+		// its cause. A read that fails ends every binding, as the workspaces' does.
+		var shares map[string][]workspace.Share
+
+		if slices.ContainsFunc(held, (*previewBound).shared) {
+			if shares, err = p.readShares(ctx); err != nil {
+				p.log.Warn("the open workspaces' shares could not be read; every preview stream ends", "error", err)
+				p.cancelAll()
+
+				continue
+			}
 		}
 
 		running := make(map[string]*workspace.Workspace, len(open))
@@ -290,10 +350,59 @@ func (p *edgePreviews) Run(ctx context.Context) {
 		// authorised on is no longer one the workspace lists.
 		for _, b := range held {
 			ws, ok := running[b.workspace]
-			if !ok || ws.CurrentCompute != b.compute || !portsStill(b.ports, p.ports(*ws)) {
-				b.cancel()
+
+			switch {
+			case !ok || ws.CurrentCompute != b.compute || !portsStill(b.ports, p.ports(*ws)):
+				b.cancel(nil)
+			case b.shared() && !b.access.Holds(shares[b.workspace], b.action()):
+				b.cancel(edge.ErrAccessRevoked)
 			}
 		}
+	}
+}
+
+// cancelAll ends every binding held, those made meanwhile included.
+func (p *edgePreviews) cancelAll() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	for b := range p.bound {
+		b.cancel(nil)
+	}
+}
+
+// readShares is the open workspaces' shares, bounded by its own clock as readOpen is, in
+// the same pass and after it.
+func (p *edgePreviews) readShares(ctx context.Context) (map[string][]workspace.Share, error) {
+	read, cancel := context.WithTimeout(ctx, previewBindRead)
+	defer cancel()
+
+	type answer struct {
+		shares map[string][]workspace.Share
+		err    error
+	}
+
+	got := make(chan answer, 1)
+
+	p.readers.Add(1)
+
+	go func() {
+		defer p.readers.Done()
+
+		shares, err := p.a.OpenWorkspaceShares(read)
+		got <- answer{shares, err}
+	}()
+
+	select {
+	case a := <-got:
+		deadline, _ := read.Deadline()
+		if a.err == nil && (read.Err() != nil || !time.Now().Before(deadline)) {
+			return nil, fmt.Errorf("the open workspaces' shares were read only at the bound of %s", previewBindRead)
+		}
+
+		return a.shares, a.err
+	case <-read.Done():
+		return nil, fmt.Errorf("the open workspaces' shares were not read in %s: %w", previewBindRead, read.Err())
 	}
 }
 

@@ -71,6 +71,15 @@ func (s *Server) brokerStart(w http.ResponseWriter, r *http.Request, ps *preview
 		return
 	}
 
+	// THE OWNER'S ALONE (#1322): a workspace's guest steers its preview, and could steer a
+	// person it is shared with through a provider that approves again without asking, so a
+	// sign-in brokered for them would hand their code to a guest that is not theirs.
+	if ps.basis != BasisOwner {
+		http.Error(w, "an application's sign-in is brokered only for the workspace's owner", http.StatusForbidden)
+
+		return
+	}
+
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil || len(q["to"]) != 1 || len(q["callback"]) != 1 {
 		http.Error(w, "a sign-in names one provider URL (to) and one callback path", http.StatusBadRequest)
@@ -388,6 +397,11 @@ func (s *Server) brokerCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	case status != http.StatusOK:
 		http.Error(w, previewRefusal(status), status)
+
+		return
+	case target.Basis != BasisOwner:
+		// THE OWNER'S STILL: a ticket is only ever minted for the owner's preview session.
+		http.Error(w, "an application's sign-in is brokered only for the workspace's owner", http.StatusForbidden)
 
 		return
 	case target.Compute != t.compute:

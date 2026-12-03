@@ -26,6 +26,10 @@ type edgeWorkspaces struct {
 	req *workspacectl.Requests
 	// checkout reads what a workspace's checkout holds; nil is could-not-tell.
 	checkout func(ctx context.Context, ws workspace.Workspace) (api.Checkout, error)
+	// proofs is GitHub's recent word on the people workspaces are shared with (#1322),
+	// read on now's clock.
+	proofs grantProofs
+	now    func() time.Time
 }
 
 // errCheckoutUnread is every checkout a control plane that serves no node wire is
@@ -54,7 +58,7 @@ func newEdgeWorkspaces(cfg *config.Config, a *alloc.Allocator, steering []worksp
 		return nil, err
 	}
 
-	return &edgeWorkspaces{a: a, req: req}, nil
+	return &edgeWorkspaces{a: a, req: req, now: time.Now}, nil
 }
 
 var _ api.Workspaces = (*edgeWorkspaces)(nil)

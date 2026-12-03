@@ -1,0 +1,145 @@
+package workspace
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/junioryono/billet/internal/config"
+)
+
+// A WORKSPACE SHARED (#1322): its owner lets named people, or everyone GitHub says may
+// write its repository, reach it at a role. A share grants nothing on its own: whoever
+// it names is proved again through the repository's workspaces App at every use, and
+// what it lets them do is closed here. The decision and its proofs are internal/api's,
+// the rows and every write internal/alloc's.
+
+// Role is what a share lets its grantee do. The vocabulary is closed in Go, for the
+// reason migration 35 gives.
+type Role string
+
+const (
+	// RoleViewer sees the workspace and opens its previews.
+	RoleViewer Role = "viewer"
+	// RoleCollaborator also attaches a terminal in it, which is how its agent is driven.
+	RoleCollaborator Role = "collaborator"
+)
+
+// BasisOwner is the basis a workspace's owner reaches it on, beside the roles a share
+// gives: never a share's role.
+const BasisOwner = "owner"
+
+// ErrBadRole is a role that is not viewer or collaborator.
+var ErrBadRole = errors.New("workspace: a share's role is viewer or collaborator")
+
+// CheckRole refuses anything but a role this package names.
+func CheckRole(r Role) error {
+	switch r {
+	case RoleViewer, RoleCollaborator:
+		return nil
+	}
+
+	return fmt.Errorf("%w, and %q is not", ErrBadRole, bounded(string(r)))
+}
+
+// Action is what a grantee asks to do with a workspace.
+type Action string
+
+const (
+	// ActionView is seeing a workspace and opening its previews.
+	ActionView Action = "view"
+	// ActionAttach is a terminal in it.
+	ActionAttach Action = "attach"
+)
+
+// Permits says r lets its grantee do a. Nothing is a yes by default: an unknown role or
+// action permits nothing.
+func (r Role) Permits(a Action) bool {
+	switch {
+	case r == RoleCollaborator:
+		return a == ActionView || a == ActionAttach
+	case r == RoleViewer:
+		return a == ActionView
+	}
+
+	return false
+}
+
+// GranteeKind is whom a share names: one person by GitHub's id, or everyone GitHub says
+// may write the workspace's repository.
+type GranteeKind string
+
+const (
+	// GranteePerson is one person, by GitHub's id for them.
+	GranteePerson GranteeKind = "person"
+	// GranteeWriters is everyone GitHub says may write the repository, each proved at use.
+	GranteeWriters GranteeKind = "writers"
+)
+
+// MaxShares bounds the shares one workspace holds, the writers share included.
+const MaxShares = 32
+
+// Share is one share of a workspace as the ledger holds it. GranteeID and GranteeLogin
+// are a person's, GitHub's id and the login it resolved from when the share was made;
+// both are zero for the writers share.
+type Share struct {
+	WorkspaceID  string
+	Kind         GranteeKind
+	GranteeID    int64
+	GranteeLogin string
+	Role         Role
+	GrantedByID  int64
+	GrantedBy    string
+	GrantedAt    string
+	UpdatedAt    string
+}
+
+// Shared is what a workspace's shares give one person, before anything is proved: the
+// role a share naming them gives, and the role the writers share gives anyone GitHub
+// says may write. Each is empty when there is none.
+type Shared struct {
+	Named   Role
+	Writers Role
+}
+
+// SharedWith is what shares give person, a GitHub id: nothing for an id that is not
+// positive, which names nobody.
+func SharedWith(shares []Share, person int64) Shared {
+	var s Shared
+
+	if person <= 0 {
+		return s
+	}
+
+	for i := range shares {
+		switch sh := &shares[i]; {
+		case sh.Kind == GranteePerson && sh.GranteeID == person:
+			s.Named = sh.Role
+		case sh.Kind == GranteeWriters:
+			s.Writers = sh.Role
+		}
+	}
+
+	return s
+}
+
+// ShareNotice is what an owner is told whenever they share a workspace: a collaborator
+// reaches the guest as its user, where the owner's home and the owner's repository token
+// are.
+const ShareNotice = "A collaborator drives your agent on your sign-in and can read your home: their terminal " +
+	"runs as this workspace's user, beside your home and your repository token. Share as viewer to let someone " +
+	"see the workspace and its previews and nothing more."
+
+// AgentSessionDoc is where claude.ai's sharing of an agent's own session is described; a
+// workspace's agent runs as a Remote Control session titled with its name. billet's share
+// is what governs the VM.
+const AgentSessionDoc = "https://code.claude.com/docs/en/share-sessions"
+
+// CheckGranteeLogin refuses a login GitHub could not name, by the rule an owner's is
+// held to.
+func CheckGranteeLogin(login string) error {
+	if err := config.CheckOrg(login); err != nil {
+		return fmt.Errorf("workspace: a grantee's login: %w", err)
+	}
+
+	return nil
+}

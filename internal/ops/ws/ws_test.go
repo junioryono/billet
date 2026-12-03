@@ -114,6 +114,12 @@ type fakeEdge struct {
 	deviceStatus int
 	deviceBody   map[string]any
 	deviceAsked  int
+	// shared is the last share's body as the edge read it, and unshared the last
+	// revocation's query; shareLogin, when set, is the login a share's answer names
+	// instead of the one asked (#1322).
+	shared     apiwire.ShareRequest
+	unshared   string
+	shareLogin string
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -314,6 +320,45 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		}
 		writeJSON(w, http.StatusAccepted, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: "running",
 			Request: "suspend"})
+	})
+	mux.HandleFunc("PUT /api/v1/workspaces/{id}/shares", func(w http.ResponseWriter, r *http.Request) {
+		if !e.authorised(w, r) {
+			return
+		}
+		var body apiwire.ShareRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "unreadable", http.StatusBadRequest)
+
+			return
+		}
+		e.mu.Lock()
+		e.shared = body
+		login := e.shareLogin
+		e.mu.Unlock()
+		if login == "" {
+			login = body.Login
+		}
+		grantee := apiwire.GranteePerson
+		if body.Writers {
+			grantee, login = apiwire.GranteeWriters, ""
+		}
+		writeJSON(w, http.StatusOK, apiwire.ShareResponse{Workspace: r.PathValue("id"),
+			Share:  apiwire.WorkspaceShare{Grantee: grantee, Login: login, Role: body.Role},
+			Notice: "A collaborator drives your agent on your sign-in and can read your home."})
+	})
+	mux.HandleFunc("DELETE /api/v1/workspaces/{id}/shares", func(w http.ResponseWriter, r *http.Request) {
+		if !e.authorised(w, r) {
+			return
+		}
+		e.mu.Lock()
+		e.unshared = r.URL.RawQuery
+		e.mu.Unlock()
+		share := apiwire.WorkspaceShare{Grantee: apiwire.GranteePerson, Login: r.URL.Query().Get("login"),
+			Role: "viewer"}
+		if r.URL.Query().Get("writers") == "true" {
+			share = apiwire.WorkspaceShare{Grantee: apiwire.GranteeWriters, Role: "viewer"}
+		}
+		writeJSON(w, http.StatusOK, apiwire.ShareResponse{Workspace: r.PathValue("id"), Share: share, Revoked: true})
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]string{"code": "not_found",

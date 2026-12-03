@@ -46,6 +46,26 @@ type previewLedgerFake struct {
 	// after answers a read of the open workspaces, in full, after this long, whatever its
 	// context.
 	after time.Duration
+	// shares is every open workspace's shares, and sharesErr what a read of them answers
+	// instead (#1322).
+	shares    map[string][]workspace.Share
+	sharesErr error
+}
+
+func (l *previewLedgerFake) OpenWorkspaceShares(context.Context) (map[string][]workspace.Share, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.sharesErr != nil {
+		return nil, l.sharesErr
+	}
+
+	out := make(map[string][]workspace.Share, len(l.shares))
+	for id, s := range l.shares {
+		out[id] = slices.Clone(s)
+	}
+
+	return out, nil
 }
 
 func (l *previewLedgerFake) Workspace(context.Context, string) (workspace.Workspace, error) {
@@ -185,34 +205,34 @@ func TestAPreviewsWorkspaceIsReadAsTheEdgeAuthorisesIt(t *testing.T) {
 	ledger := &previewLedgerFake{ws: aRunningPreviewWorkspace(), found: true}
 	p := newEdgePreviews(ledger, &previewStreamsFake{}, previewsConfigured(3000), discard())
 
-	got, err := p.Target(t.Context(), previewWS)
+	got, err := p.Target(t.Context(), previewWS, theOwner(t))
 	if err != nil || got.OwnerID != 1001 || got.Repository != "acme/api" || got.Compute != previewCompute {
 		t.Fatalf("the workspace read as %+v, %v", got, err)
 	}
 
 	ledger.set(func(l *previewLedgerFake) { l.ws.State = workspace.StateSuspended })
 
-	if _, err := p.Target(t.Context(), previewWS); !errors.Is(err, edge.ErrWorkspaceNotRunning) {
+	if _, err := p.Target(t.Context(), previewWS, theOwner(t)); !errors.Is(err, edge.ErrWorkspaceNotRunning) {
 		t.Errorf("a suspended workspace answered %v, want ErrWorkspaceNotRunning", err)
 	}
 
 	ledger.set(func(l *previewLedgerFake) { l.found = false })
 
-	if _, err := p.Target(t.Context(), previewWS); !errors.Is(err, edge.ErrNoWorkspace) {
+	if _, err := p.Target(t.Context(), previewWS, theOwner(t)); !errors.Is(err, edge.ErrNoWorkspace) {
 		t.Errorf("no workspace answered %v, want ErrNoWorkspace", err)
 	}
 
 	// AN ID NO WORKSPACE COULD HAVE IS NONE, and the ledger, which holds one, is not asked.
 	ledger.set(func(l *previewLedgerFake) { l.found, l.ws.ID, l.reads = true, "not-an-id", 0 })
 
-	if _, err := p.Target(t.Context(), "not-an-id"); !errors.Is(err, edge.ErrNoWorkspace) || ledger.reads != 0 {
+	if _, err := p.Target(t.Context(), "not-an-id", theOwner(t)); !errors.Is(err, edge.ErrNoWorkspace) || ledger.reads != 0 {
 		t.Errorf("an id no workspace could have answered %v after %d reads, want ErrNoWorkspace and none", err,
 			ledger.reads)
 	}
 
 	ledger.set(func(l *previewLedgerFake) { l.ws.ID, l.readErr = previewWS, errors.New("the ledger did not answer") })
 
-	if _, err := p.Target(t.Context(), previewWS); err == nil || errors.Is(err, edge.ErrNoWorkspace) ||
+	if _, err := p.Target(t.Context(), previewWS, theOwner(t)); err == nil || errors.Is(err, edge.ErrNoWorkspace) ||
 		errors.Is(err, edge.ErrWorkspaceNotRunning) {
 		t.Errorf("a read that failed answered %v, want could-not-tell", err)
 	}
@@ -242,7 +262,8 @@ func TestAWorkspaceOffersOnlyThePortsItAndTheConfigurationName(t *testing.T) {
 
 		ledger := &previewLedgerFake{ws: ws, found: true}
 
-		got, err := newEdgePreviews(ledger, &previewStreamsFake{}, tc.configured, discard()).Target(t.Context(), previewWS)
+		got, err := newEdgePreviews(ledger, &previewStreamsFake{}, tc.configured, discard()).Target(t.Context(), previewWS,
+			theOwner(t))
 		if err != nil || !slices.Equal(got.Ports, tc.want) {
 			t.Errorf("%s: the workspace offers %v (%v), want %v", name, got.Ports, err, tc.want)
 		}

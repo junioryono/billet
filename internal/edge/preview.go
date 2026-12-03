@@ -49,14 +49,33 @@ type PreviewTarget struct {
 	OwnerID    int64
 	Compute    string
 	Ports      []uint16
+	// Person is whom it was authorised for, by GitHub's id, and Basis on what: owner, or
+	// the role a share gives them (#1322), viewer or collaborator, which every share
+	// lets preview. ProvedWriter says GitHub said they may write its repository, which a
+	// writers share asks. Empty for a binding that names nobody.
+	Person       int64
+	Basis        string
+	ProvedWriter bool
+	// Attach says the binding is a terminal's, held to what a terminal needs; otherwise
+	// what a preview needs.
+	Attach bool
 }
+
+// BasisOwner is the basis a workspace's owner previews it on.
+const BasisOwner = "owner"
+
+// ErrAccessRevoked is why a binding ended when the share it was opened under no longer
+// gives its person what it needs (#1322): the context's cause, which a terminal closes
+// as its authorisation ending.
+var ErrAccessRevoked = errors.New("edge: the share this was opened under no longer gives it")
 
 // PreviewSource is where a preview's workspace is read and reached: the ledger and the
 // node's relay channel, in a deployment.
 type PreviewSource interface {
-	// Target is the workspace id names: ErrNoWorkspace, ErrWorkspaceNotRunning, or any
-	// other error for could-not-tell.
-	Target(ctx context.Context, workspace string) (PreviewTarget, error)
+	// Target is the workspace id names as g's person may preview it, its Person and
+	// Basis saying how (#1322): ErrNoWorkspace for one they may not, ErrWorkspaceNotRunning,
+	// or any other error for could-not-tell.
+	Target(ctx context.Context, workspace string, g *webauth.Grant) (PreviewTarget, error)
 	// Bind is a context ending with ctx, or once t's compute is no longer the
 	// workspace's, it stops running, or that can no longer be read.
 	Bind(ctx context.Context, t PreviewTarget) (context.Context, context.CancelFunc)
@@ -138,12 +157,14 @@ type previewCode struct {
 	returnPath string
 	expires    time.Time
 	sessionEnd time.Time
+	// basis is what the hand-off was authorised on, which the session it makes keeps.
+	basis string
 }
 
 // previewSession is a preview origin's session: the parent session it was handed off
 // from, by the hash of its token, which the edge already keeps, and the workspace and
-// port its host names. Basis is why the person may reach it: "owner", the one basis
-// there is until a workspace may be shared.
+// port its host names. Basis is why the person may reach it: owner, or the role a share
+// gives them (#1322), with which they were handed off.
 type previewSession struct {
 	host       string
 	parentHash string
@@ -442,10 +463,21 @@ func (s *Server) recheckWhileOpen(ctx context.Context, cancel context.CancelFunc
 
 		// COULD-NOT-TELL ENDS THE STREAM TOO, as it refuses a new request: the parent
 		// session is kept, and the person reconnects once it can be told.
-		if g, _, refused := s.sessionByHash(ctx, ps.parentHash); refused != nil || !s.mayPreview(g, b.target, port) {
+		g, _, refused := s.sessionByHash(ctx, ps.parentHash)
+		if refused != nil || !s.mayPreview(g, b.target, port) {
 			cancel()
 
 			return
+		}
+
+		// A SHARE IS PROVED AGAIN, through GitHub, as a new request's binding would be: a
+		// person who can no longer see the repository loses what the share opened.
+		if b.target.Basis != BasisOwner {
+			if _, status := s.authorizePreview(ctx, g, port, b.target.Workspace); status != http.StatusOK {
+				cancel()
+
+				return
+			}
 		}
 	}
 }
@@ -560,7 +592,8 @@ func (s *Server) previewAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, status := s.authorizePreview(r.Context(), grant, port, workspace); status != http.StatusOK {
+	target, status := s.authorizePreview(r.Context(), grant, port, workspace)
+	if status != http.StatusOK {
 		http.Error(w, previewRefusal(status), status)
 
 		return
@@ -577,7 +610,8 @@ func (s *Server) previewAuthorize(w http.ResponseWriter, r *http.Request) {
 	published = true
 
 	if !s.publishHandOff(code.Hash(), &previewCode{host: host, parentHash: token.Hash(), proof: proof,
-		returnPath: returnPath(q.Get("return")), expires: now.Add(previewCodeLife), sessionEnd: grant.ExpiresAt}) {
+		returnPath: returnPath(q.Get("return")), expires: now.Add(previewCodeLife), sessionEnd: grant.ExpiresAt,
+		basis: target.Basis}) {
 		http.Error(w, "the control plane holds as many preview hand-offs as it may", http.StatusServiceUnavailable)
 
 		return
@@ -672,7 +706,7 @@ func (s *Server) redeemPreview(w http.ResponseWriter, r *http.Request, host stri
 
 	port, workspace, _ := s.opts.Previews.Parse(host)
 	ps := &previewSession{host: host, parentHash: code.parentHash, workspace: workspace, port: port,
-		basis: "owner", expires: code.sessionEnd, slots: make(chan struct{}, previewStreams), lastUsed: now}
+		basis: code.basis, expires: code.sessionEnd, slots: make(chan struct{}, previewStreams), lastUsed: now}
 
 	if !s.holdPreview(token.Hash(), ps) {
 		http.Error(w, "the control plane holds as many previews as it may", http.StatusServiceUnavailable)
@@ -689,7 +723,7 @@ func (s *Server) redeemPreview(w http.ResponseWriter, r *http.Request, host stri
 // does not exist.
 func (s *Server) authorizePreview(ctx context.Context, g *webauth.Grant, port uint16, workspace string,
 ) (PreviewTarget, int) {
-	t, err := s.opts.Previews.Source.Target(ctx, workspace)
+	t, err := s.opts.Previews.Source.Target(ctx, workspace, g)
 
 	switch {
 	case errors.Is(err, ErrNoWorkspace):
@@ -708,9 +742,10 @@ func (s *Server) authorizePreview(ctx context.Context, g *webauth.Grant, port ui
 }
 
 // mayPreview says g may reach port of t: its owner, by GitHub's numeric id (a GitHub
-// sign-in's, or the GitHub account an issuer's subject linked), while the grant still sees
+// sign-in's, or the GitHub account an issuer's subject linked), or the person a share
+// gives it to (#1322), whom the source proved through GitHub, while the grant still sees
 // the workspace's repository, on a port the workspace lets a preview reach. Nothing is a
-// yes by default: no owner, no id, no repository or no ports refuse.
+// yes by default: no owner, no id, no basis, no repository or no ports refuse.
 //
 // NEVER A SESSION HELD TO A PROXY'S ASSERTION (#1077): a preview's own requests reach the
 // preview's origin, which the proxy's token is not sent to, so its parent session is read
@@ -728,8 +763,17 @@ func (s *Server) mayPreview(g *webauth.Grant, t PreviewTarget, port uint16) bool
 
 	id, ok := p.GitHubID()
 
-	return ok && t.OwnerID != 0 && id == t.OwnerID && t.Repository != "" && g.Scope().Sees(t.Repository) &&
-		slices.Contains(t.Ports, port)
+	var person bool
+
+	switch t.Basis {
+	case BasisOwner:
+		person = t.OwnerID != 0 && id == t.OwnerID
+	case "":
+	default:
+		person = t.Person > 0 && id == t.Person && id != t.OwnerID
+	}
+
+	return ok && person && t.Repository != "" && g.Scope().Sees(t.Repository) && slices.Contains(t.Ports, port)
 }
 
 // previewRefusal is the words a refused preview is answered with, which quote nothing.

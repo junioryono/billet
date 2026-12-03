@@ -81,15 +81,28 @@ type fakeSource struct {
 	onTarget func()
 	// bound is every target a binding was made for.
 	bound []PreviewTarget
+	// shares is each workspace's shares, person to the basis a share gives them, as the
+	// source's proof through GitHub would answer it (#1322).
+	shares map[string]map[int64]string
 }
 
-func (f *fakeSource) Target(_ context.Context, ws string) (PreviewTarget, error) {
+func (f *fakeSource) Target(_ context.Context, ws string, g *webauth.Grant) (PreviewTarget, error) {
 	f.mu.Lock()
 
 	f.reads++
 
 	t, ok := f.targets[ws]
 	err := f.errs[ws]
+
+	// THE BASIS THE GRANT'S PERSON IS AUTHORISED ON: the owner's, or a share's.
+	if id, named := g.Principal.GitHubID(); named && t.Basis == "" {
+		switch basis := f.shares[ws][id]; {
+		case id == t.OwnerID:
+			t.Person, t.Basis = id, BasisOwner
+		case basis != "":
+			t.Person, t.Basis = id, basis
+		}
+	}
 
 	if err == nil && !ok {
 		err = ErrNoWorkspace
@@ -559,7 +572,8 @@ func TestOnlyTheOwnersGitHubIDOwnsAPreview(t *testing.T) {
 		Assertion: &AssertionSource{Header: "Cf-Access-Jwt-Assertion"}})
 
 	ours := pr.issuer.Name()
-	target := PreviewTarget{Repository: "acme/api", OwnerID: 1001, Ports: []uint16{3000}}
+	target := PreviewTarget{Repository: "acme/api", OwnerID: 1001, Ports: []uint16{3000}, Person: 1001,
+		Basis: BasisOwner}
 	scope := webauth.NewScope([]string{"acme"}, nil)
 	far := time.Now().Add(time.Hour)
 
@@ -586,6 +600,36 @@ func TestOnlyTheOwnersGitHubIDOwnsAPreview(t *testing.T) {
 		g := webauth.NewGrant(t.Context(), tc.p, scope, far)
 
 		if got := pr.srv.mayPreview(g, target, 3000); got != tc.want {
+			t.Errorf("%s: may preview %t, want %t", name, got, tc.want)
+		}
+	}
+
+	// A SHARE'S PERSON PREVIEWS ON THE BASIS THE SOURCE PROVED FOR THEM, and nobody else
+	// does on it (#1322): not the owner's id, not another, and no basis at all is a no.
+	hubot := webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "hubot", SubjectID: "1002"}
+	octocat := webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "octocat", SubjectID: "1001"}
+
+	for name, tc := range map[string]struct {
+		p     webauth.Principal
+		t     PreviewTarget
+		scope webauth.Scope
+		want  bool
+	}{
+		"a viewer": {hubot, PreviewTarget{Repository: "acme/api", OwnerID: 1001, Ports: []uint16{3000},
+			Person: 1002, Basis: "viewer"}, scope, true},
+		"a viewer who no longer sees the repository": {hubot, PreviewTarget{Repository: "acme/api",
+			OwnerID: 1001, Ports: []uint16{3000}, Person: 1002, Basis: "viewer"},
+			webauth.NewScope(nil, []string{"acme/other"}), false},
+		"another person on a viewer's basis": {octocat, PreviewTarget{Repository: "acme/api", OwnerID: 1001,
+			Ports: []uint16{3000}, Person: 1002, Basis: "viewer"}, scope, false},
+		"no basis": {hubot, PreviewTarget{Repository: "acme/api", OwnerID: 1001, Ports: []uint16{3000},
+			Person: 1002}, scope, false},
+		"the owner's basis for another": {hubot, PreviewTarget{Repository: "acme/api", OwnerID: 1001,
+			Ports: []uint16{3000}, Person: 1002, Basis: BasisOwner}, scope, false},
+	} {
+		g := webauth.NewGrant(t.Context(), tc.p, tc.scope, far)
+
+		if got := pr.srv.mayPreview(g, tc.t, 3000); got != tc.want {
 			t.Errorf("%s: may preview %t, want %t", name, got, tc.want)
 		}
 	}

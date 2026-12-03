@@ -1099,9 +1099,57 @@
         ],
         "type": "object"
       },
+      "apiwire.ShareRequest": {
+        "additionalProperties": false,
+        "description": "ShareRequest is a share asked by a workspace's owner: whom it names, exactly one of a person by login or the writers, and the role it gives.",
+        "properties": {
+          "login": {
+            "description": "Login is the person's GitHub login, resolved to GitHub's id once, here.",
+            "type": "string"
+          },
+          "role": {
+            "description": "Role is viewer (the workspace and its previews) or collaborator (a terminal too, which drives its agent on the owner's sign-in).",
+            "type": "string"
+          },
+          "writers": {
+            "description": "Writers, true, names everyone GitHub says may write the workspace's repository, each proved when they use it.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "type": "object"
+      },
+      "apiwire.ShareResponse": {
+        "additionalProperties": false,
+        "description": "ShareResponse is a share made, changed or revoked.",
+        "properties": {
+          "notice": {
+            "description": "Notice is what a share means for its owner, said at every share made or changed: a collaborator drives their agent on their sign-in and can read their home.",
+            "type": "string"
+          },
+          "revoked": {
+            "description": "Revoked says the share was revoked; a share made or changed is false.",
+            "type": "boolean"
+          },
+          "share": {
+            "$ref": "#/components/schemas/apiwire.WorkspaceShare"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revoked",
+          "share",
+          "workspace"
+        ],
+        "type": "object"
+      },
       "apiwire.WorkspaceList": {
         "additionalProperties": false,
-        "description": "WorkspaceList is one person's workspaces.",
+        "description": "WorkspaceList is one person's workspaces: their own, or those shared with them.",
         "properties": {
           "workspaces": {
             "items": {
@@ -1207,9 +1255,23 @@
           "requested_by": {
             "type": "string"
           },
+          "role": {
+            "description": "Role is what the asker reaches it as (#1322): owner, or viewer or collaborator for a person it is shared with.",
+            "type": "string"
+          },
           "secrets_refusal": {
             "description": "SecretsRefusal says why its running VMM holds none of its secrets, so its application finds them missing: its golden predates the receiver, naming the golden to rebuild, or together they are past what a workspace receives (#1008). Empty when a set was applied or none was sent.",
             "type": "string"
+          },
+          "shares": {
+            "description": "Shares is who its owner shares it with, shown to its owner alone; a person it is shared with sees only their own Role.",
+            "items": {
+              "$ref": "#/components/schemas/apiwire.WorkspaceShare"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "state": {
             "description": "State is creating, running, suspending, suspended, resuming, destroying, destroyed, failed or needs_recovery, or store_lost for one whose destroy ended without discarding its checkout, because an operator acknowledged its store lost (#1085): it is never shown destroyed.",
@@ -1252,10 +1314,50 @@
           "request",
           "requested_at",
           "requested_by",
+          "role",
           "secrets_refusal",
           "state",
           "storage",
           "token_refusal",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "apiwire.WorkspaceShare": {
+        "additionalProperties": false,
+        "description": "WorkspaceShare is one share of a workspace: whom it names, at what role, and who granted it when.",
+        "properties": {
+          "github_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "granted_at": {
+            "type": "string"
+          },
+          "granted_by": {
+            "type": "string"
+          },
+          "grantee": {
+            "description": "Grantee is person or writers.",
+            "type": "string"
+          },
+          "login": {
+            "description": "Login and GitHubID are a person's: the login as it was when the share was made, and GitHub's id for them, which decides. Empty for the writers.",
+            "type": "string"
+          },
+          "role": {
+            "description": "Role is viewer or collaborator.",
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "granted_at",
+          "granted_by",
+          "grantee",
+          "role",
           "updated_at"
         ],
         "type": "object"
@@ -5513,6 +5615,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "true lists the workspaces shared with the caller instead of their own",
+            "in": "query",
+            "name": "shared",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -5524,7 +5635,7 @@
                 }
               }
             },
-            "description": "The caller's own workspaces, newest first"
+            "description": "The caller's own workspaces, or those shared with them, newest first"
           },
           "400": {
             "content": {
@@ -5577,7 +5688,7 @@
             "description": "who the caller is, what they may see, or what they asked for could not be read just now"
           }
         },
-        "summary": "The caller's own workspaces, newest first"
+        "summary": "The caller's own workspaces, or those shared with them, newest first"
       },
       "post": {
         "operationId": "createWorkspace",
@@ -5793,7 +5904,7 @@
                 }
               }
             },
-            "description": "One of the caller's workspaces"
+            "description": "One of the caller's workspaces, or one shared with them"
           },
           "400": {
             "content": {
@@ -5856,7 +5967,7 @@
             "description": "who the caller is, what they may see, or what they asked for could not be read just now"
           }
         },
-        "summary": "One of the caller's workspaces"
+        "summary": "One of the caller's workspaces, or one shared with them"
       }
     },
     "/api/v1/workspaces/{id}/fork": {
@@ -6063,6 +6174,218 @@
           }
         },
         "summary": "Record a request to resume one of the caller's suspended workspaces"
+      }
+    },
+    "/api/v1/workspaces/{id}/shares": {
+      "delete": {
+        "operationId": "unshareWorkspace",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "the person the share names, by GitHub login",
+            "in": "query",
+            "name": "login",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "true revokes the share with everyone who may write its repository",
+            "in": "query",
+            "name": "writers",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiwire.ShareResponse"
+                }
+              }
+            },
+            "description": "Revoke a share of one of the caller's workspaces; what it opened ends at once"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "summary": "Revoke a share of one of the caller's workspaces; what it opened ends at once"
+      },
+      "put": {
+        "operationId": "shareWorkspace",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/apiwire.ShareRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/apiwire.ShareResponse"
+                }
+              }
+            },
+            "description": "Share one of the caller's workspaces with a person, or with everyone who may write its repository, as viewer or collaborator; a collaborator drives its agent on the caller's sign-in"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "what was asked conflicts with where the thing it names is, or with what the control plane holds"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "summary": "Share one of the caller's workspaces with a person, or with everyone who may write its repository, as viewer or collaborator; a collaborator drives its agent on the caller's sign-in"
       }
     },
     "/api/v1/workspaces/{id}/suspend": {

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -30,7 +31,7 @@ import (
 // Run is `billet ws`.
 func Run(ctx context.Context, env cli.Env, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: billet ws login|logout|ls|show|new|fork|suspend|resume|rm|attach; " +
+		return errors.New("usage: billet ws login|logout|ls|show|new|fork|suspend|resume|rm|attach|share|unshare; " +
 			"`billet ws <command> -h` says more")
 	}
 
@@ -55,10 +56,14 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 		return remove(ctx, env, args[1:])
 	case "attach":
 		return attach(ctx, env, args[1:])
+	case "share":
+		return share(ctx, env, args[1:])
+	case "unshare":
+		return unshare(ctx, env, args[1:])
 	}
 
-	return fmt.Errorf("unknown ws command %q; try login, logout, ls, show, new, fork, suspend, resume, rm or attach",
-		args[0])
+	return fmt.Errorf("unknown ws command %q; try login, logout, ls, show, new, fork, suspend, resume, rm, attach, "+
+		"share or unshare", args[0])
 }
 
 // common is the flags every command after login takes.
@@ -86,6 +91,7 @@ func list(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws ls", env.Stdout)
 	c := addCommon(fs)
 	all := fs.Bool("all", false, "include destroyed and failed workspaces")
+	shared := fs.Bool("shared", false, "list the workspaces others shared with you instead of your own")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
@@ -96,9 +102,18 @@ func list(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	path := "/api/v1/workspaces"
+	q := url.Values{}
 	if *all {
-		path += "?all=true"
+		q.Set("all", "true")
+	}
+
+	if *shared {
+		q.Set("shared", "true")
+	}
+
+	path := "/api/v1/workspaces"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
 	}
 
 	var out apiwire.WorkspaceList
@@ -115,12 +130,29 @@ func list(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	if len(out.Workspaces) == 0 {
-		fmt.Fprintln(env.Stdout, "No workspaces.")
+		if *shared {
+			fmt.Fprintln(env.Stdout, "No workspaces are shared with you.")
+		} else {
+			fmt.Fprintln(env.Stdout, "No workspaces.")
+		}
 
 		return nil
 	}
 
 	w := tabwriter.NewWriter(env.Stdout, 0, 0, 3, ' ', 0)
+
+	if *shared {
+		fmt.Fprintln(w, "WORKSPACE\tNAME\tREPOSITORY\tOWNER\tROLE\tSTATE\tCREATED")
+
+		for i := range out.Workspaces {
+			ws := &out.Workspaces[i]
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", ws.ID, ws.Name, ws.Repository, ws.Owner, dash(ws.Role),
+				ws.State, dash(ws.CreatedAt))
+		}
+
+		return w.Flush()
+	}
+
 	fmt.Fprintln(w, "WORKSPACE\tNAME\tREPOSITORY\tSTATE\tREQUEST\tCREATED")
 
 	for i := range out.Workspaces {
@@ -482,6 +514,8 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 	if ws.IdleWarnedAt != "" {
 		fmt.Fprintf(out, "  idle warned: %s (a suspension is recommended; nothing is stopped)\n", ws.IdleWarnedAt)
 	}
+
+	printSharing(out, ws)
 
 	fmt.Fprintf(out, "  golden:      %s\n", ws.Golden)
 	fmt.Fprintf(out, "  created:     %s\n", ws.CreatedAt)
