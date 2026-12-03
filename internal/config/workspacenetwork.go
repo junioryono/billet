@@ -24,6 +24,10 @@ type WorkspaceNetwork struct {
 	// PreviewPorts are the guest's TCP ports the relay may open a connection to, at
 	// most MaxPreviewPorts of them; empty admits none.
 	PreviewPorts []uint16 `yaml:"preview_ports,omitempty"`
+	// OmitAgentHosts names coding agents whose hosts (AgentHosts) billet does not add to
+	// the egress of a workspace whose golden carries them (#1230): the operator's control
+	// over what billet adds outside Egress's ceiling. Empty adds every carried agent's.
+	OmitAgentHosts []ImageComponent `yaml:"omit_agent_hosts,omitempty"`
 }
 
 // UnmarshalYAML reads the block by hand, for a tier's reasons: `egress:` with nothing
@@ -61,6 +65,11 @@ func (n *WorkspaceNetwork) UnmarshalYAML(value *yaml.Node) error {
 			if err := val.Decode(&n.PreviewPorts); err != nil {
 				return fmt.Errorf("line %d: server.workspaces.network.preview_ports must be a list of TCP "+
 					"ports: %w", key.Line, err)
+			}
+		case "omit_agent_hosts":
+			if err := val.Decode(&n.OmitAgentHosts); err != nil {
+				return fmt.Errorf("line %d: server.workspaces.network.omit_agent_hosts must be a list of "+
+					"coding agents: %w", key.Line, err)
 			}
 		default:
 			return fmt.Errorf("line %d: server.workspaces.network has no key %q", key.Line, key.Value)
@@ -126,4 +135,31 @@ func (e EgressEntry) Covers(other EgressEntry) bool {
 		// *.example.com covers api.example.com and never example.com itself.
 		return strings.HasSuffix(other.Name, "."+e.Name)
 	}
+}
+
+// CheckOmitAgentHosts refuses an omit_agent_hosts entry that names no coding agent billet
+// adds hosts for, or one named twice.
+func CheckOmitAgentHosts(where string, omit []ImageComponent) []error {
+	var errs []error
+
+	for i, c := range omit {
+		switch {
+		case AgentHosts(c) == nil:
+			errs = append(errs, fmt.Errorf("%s.omit_agent_hosts names %q, which is no coding agent billet adds "+
+				"hosts for (%s)", where, c, agentComponentNames()))
+		case slices.Contains(omit[:i], c):
+			errs = append(errs, fmt.Errorf("%s.omit_agent_hosts names %q twice", where, c))
+		}
+	}
+
+	return errs
+}
+
+func agentComponentNames() string {
+	var names []string
+	for _, c := range AgentComponents() {
+		names = append(names, string(c))
+	}
+
+	return strings.Join(names, ", ")
 }

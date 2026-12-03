@@ -106,6 +106,7 @@ func (c *Config) validateWorkspaces() []error {
 	default:
 		errs = append(errs, CheckWorkspaceNetwork("server.workspaces.network", w.Network.Egress.Allow,
 			w.Network.PreviewPorts)...)
+		errs = append(errs, CheckOmitAgentHosts("server.workspaces.network", w.Network.OmitAgentHosts)...)
 	}
 
 	if w.IdleWarning != "" {
