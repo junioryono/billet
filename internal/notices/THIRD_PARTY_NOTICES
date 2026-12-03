@@ -290,7 +290,7 @@ actions/runner-images
 Source: https://github.com/actions/runner-images
 Pinned at: e75633902841aa5479c759492b73409e6d317f12
 License: MIT
-Copied into billet's repository at: scripts/runner-images/upstream, internal/runnerimages/toolset-2404.json, internal/runnerimages/toolset-2404-arm64.json, internal/runnerimages/toolset-2025.json
+Copied into billet's repository at: scripts/runner-images/upstream, scripts/runner-images/replacements, internal/runnerimages/toolset-2404.json, internal/runnerimages/toolset-2404-arm64.json, internal/runnerimages/toolset-2025.json
 Ships in: the billet binary (toolset-2404.json, toolset-2404-arm64.json, toolset-2025.json, and the scripts of the Windows template a Windows AMI build runs); the guest image's build (the template it runs)
 
 --- scripts/runner-images/LICENSE ---
@@ -318,6 +318,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --- internal/runnerimages/LICENSE: the same text as scripts/runner-images/LICENSE under actions/runner-images above ---
+
+--- scripts/runner-images/replacements/LICENSE: the same text as scripts/runner-images/LICENSE under actions/runner-images above ---
 
 ================================================================================
 moby/moby contrib/check-config.sh

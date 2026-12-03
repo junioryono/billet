@@ -485,6 +485,16 @@ on_exit() {
 }
 trap on_exit EXIT
 
+# source_path is a plan path on the host: the vendored tree, or the one shared
+# copy for a file billet already vendors and verifies elsewhere.
+source_path() {
+	case "$1" in
+	images/ubuntu/toolsets/"$scope_toolset") printf '%s\n' "$toolset" ;;
+	images/ubuntu/toolsets/*) fail "the plan names $1, which is not $scope's declaration" ;;
+	*) printf '%s\n' "$dir/upstream/$1" ;;
+	esac
+}
+
 # THE DIFFERENCE LIST IS READ WHOLE BEFORE ANYTHING RUNS, so an entry naming a step
 # the plan no longer has, or a prepare this script does not implement, stops the
 # build rather than being skipped over an hour in. It is kept as two lookup files
@@ -492,9 +502,11 @@ trap on_exit EXIT
 skips=$staging/skips
 prepare_steps=$staging/prepares
 retries=$staging/retries
+replaced=$staging/replaced
 : >"$skips"
 : >"$prepare_steps"
 : >"$retries"
+: >"$replaced"
 ids=$(jq -r '.[].id' "$plan")
 
 # EXACTLY FOUR FIELDS, EACH SAID ONCE. A read that collapses tabs would take a
@@ -559,6 +571,29 @@ while IFS=$'\t' read -r action id targets reason || [ -n "$action" ]; do
 		esac
 		printf '%s\t%s\n' "$id" "$name" >>"$prepare_steps"
 		;;
+	replace:*)
+		# A SCRIPT OF BILLET'S RUNS IN PLACE OF THE STEP'S, derived from the upstream one
+		# whose sha256 the entry names: an upstream script that changed since stops the
+		# build, so the replacement is looked at again, and dropped once upstream fixes it.
+		spec=${action#replace:}
+		name=${spec%%:*}
+		derived=${spec#*:}
+		case "$name" in
+		'' | */* | .*) fail "differences.tsv replaces $id with $name, which is not a file name under replacements/" ;;
+		esac
+		[[ $derived =~ ^[0-9a-f]{64}$ ]] ||
+			fail "differences.tsv replaces $id without the sha256 of the upstream script it was derived from"
+		[ -f "$dir/replacements/$name" ] ||
+			fail "differences.tsv replaces $id with replacements/$name, which is not there"
+		upstream=$(jq -r --arg id "$id" \
+			'.[] | select(.id == $id and .kind == "shell" and (.script // "") != "") | .script' "$plan")
+		[ -n "$upstream" ] || fail "differences.tsv replaces $id, which is not a script step of $(basename "$plan")"
+		upstream_path=$(source_path "$upstream") || fail "differences.tsv replaces $id, whose script has no source here"
+		upstream_sum=$(sha256sum "$upstream_path" | cut -d ' ' -f 1) || fail "could not hash $upstream_path"
+		[ "$upstream_sum" = "$derived" ] ||
+			fail "differences.tsv replaces $id with replacements/$name, derived from an upstream script hashing to $derived; the vendored one hashes to $upstream_sum, so look at the replacement again, and drop it if upstream fixed what it changes"
+		printf '%s\t%s\n' "$id" "$name" >>"$replaced"
+		;;
 	retry)
 		# ONLY A SCRIPT CAN RUN AGAIN: a file step copies and a reboot is the driver's.
 		if ! jq -e --arg id "$id" 'any(.[]; .id == $id and .kind == "shell" and (.reboots // false) == false)' \
@@ -574,16 +609,6 @@ done <"$differences"
 # lookup prints column two of every row of FILE whose column one is exactly ID.
 lookup() {
 	awk -F'\t' -v id="$2" '$1 == id { print $2 }' "$1"
-}
-
-# source_path is a plan path on the host: the vendored tree, or the one shared
-# copy for a file billet already vendors and verifies elsewhere.
-source_path() {
-	case "$1" in
-	images/ubuntu/toolsets/"$scope_toolset") printf '%s\n' "$toolset" ;;
-	images/ubuntu/toolsets/*) fail "the plan names $1, which is not $scope's declaration" ;;
-	*) printf '%s\n' "$dir/upstream/$1" ;;
-	esac
 }
 
 # pause turns a Go duration of minutes and seconds (5m0s) into a sleep.
@@ -722,7 +747,12 @@ while IFS= read -r step <&3; do
 		fi
 
 		script=$staging/$n
-		if [ "$(jq -r '.script // ""' <<<"$step")" != "" ]; then
+		# READ APART FROM THE BRANCH, where a failed read would run the upstream script.
+		replacement=$(lookup "$replaced" "$id") || fail "step $n $id: could not read its replacement"
+		if [ -n "$replacement" ]; then
+			echo "replaced by replacements/$replacement"
+			cp "$dir/replacements/$replacement" "$script"
+		elif [ "$(jq -r '.script // ""' <<<"$step")" != "" ]; then
 			path=$(source_path "$(jq -r .script <<<"$step")") || fail "step $n $id: its script has no source here"
 			cp "$path" "$script"
 		else
