@@ -381,9 +381,28 @@ func (p *Provider) applyRules(ctx context.Context, staging, script string, in []
 	bin, args := nftBinary, []string{"-f", f.Name()}
 	if in != nil {
 		bin, args = nsenterBinary, append(append(slices.Clone(in), nftBinary), args...)
+
+		if _, err := p.run(ctx, bin, args); err != nil {
+			return fmt.Errorf("firecracker: apply a ruleset: %w", err)
+		}
+
+		return nil
 	}
 
-	if _, err := p.run(ctx, bin, args); err != nil {
+	// THE HOST'S OWN TABLES ARE CHANGED HOLDING THE EGRESS EXCLUSION (#1297): the nft inherits
+	// a descriptor of it, so one a killed node had started cannot commit after a successor has
+	// taken the namespace; a node that does not hold it writes nothing.
+	if p.egress == nil {
+		return fmt.Errorf("firecracker: the host's rules are changed only by the node that owns its egress " +
+			"tables, and this provider has no egress host")
+	}
+
+	held, err := p.egress.HeldExclusion()
+	if err != nil {
+		return fmt.Errorf("firecracker: apply the host's rules: %w", err)
+	}
+
+	if _, err := p.runHolding(ctx, bin, args, held); err != nil {
 		return fmt.Errorf("firecracker: apply a ruleset: %w", err)
 	}
 
@@ -649,7 +668,7 @@ func (p *Provider) hostNamespace() (netNamespace, error) {
 }
 
 // makeTap is the guest's tap in its workspace's namespace, handed to its jail's uid, as
-// addTap makes one on a bridge.
+// createTap makes one on a bridge.
 func makeTap(inside func(bin string, args ...string) error, tap string, uid int) error {
 	return inside(ipBinary, "tuntap", "add", "dev", tap, "mode", "tap", "user", strconv.Itoa(uid))
 }
@@ -673,9 +692,11 @@ func (p *Provider) attachWorkspaceEgress(ctx context.Context, spec provider.Spec
 		return fmt.Errorf("firecracker: find the resolver on %s for %s: %w", p.cfg.Bridge, spec.Name, err)
 	}
 
+	// MADE BY THIS LAUNCH: its veth was renamed onto its name, which the kernel refuses where
+	// any device holds it (#1308).
 	return p.egress.Attach(ctx, egress.Attachment{
 		Key: spec.Name, Interface: n.link.Host, Network: n.link.Host, Kind: egress.Routed,
-		Gateway: n.link.HostAddr, Upstream: netip.AddrPortFrom(upstream.Addr(), 53),
+		Gateway: n.link.HostAddr, Upstream: netip.AddrPortFrom(upstream.Addr(), 53), Made: true,
 	}, spec.Egress)
 }
 
@@ -874,13 +895,21 @@ func sysLinkAlias(name string) (string, bool, error) {
 		return "", false, err
 	}
 
-	raw, err := os.ReadFile(filepath.Join(sysClassNet, name, "ifalias"))
+	return readIfAlias(sysClassNet, name)
+}
+
+// readIfAlias reads the alias the kernel keeps on the device name under root, and whether
+// the device exists: exactly as it was written, but for the newline sysfs ends it with, so
+// two aliases that differ only in their spacing are two aliases; empty for a device never
+// given one. A device gone between the two reads is absent. The caller has checked name.
+func readIfAlias(root, name string) (string, bool, error) {
+	raw, err := os.ReadFile(filepath.Join(root, name, "ifalias"))
 
 	switch {
 	case err == nil:
-		return strings.TrimSpace(string(raw)), true, nil
+		return strings.TrimSuffix(string(raw), "\n"), true, nil
 	case errors.Is(err, os.ErrNotExist):
-		if _, statErr := os.Lstat(filepath.Join(sysClassNet, name)); statErr == nil {
+		if _, statErr := os.Lstat(filepath.Join(root, name)); statErr == nil {
 			return "", true, nil
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return "", false, statErr

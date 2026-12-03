@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"regexp"
@@ -26,6 +27,7 @@ import (
 	"github.com/junioryono/billet/internal/agentguest"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/guestagentstate"
 	"github.com/junioryono/billet/internal/guestcheckout"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/regularfile"
@@ -90,17 +92,23 @@ func agent(ctx context.Context, env cli.Env, args []string) error {
 			return agentStart(ctx, env, args[1:])
 		case "report":
 			return agentReport(env, args[1:])
+		case "serve":
+			return agentServe(ctx, env, args[1:])
 		}
 	}
 
-	return errors.New("usage: billet guest agent <start|report> [flags] (run inside a workspace's VM)")
+	return errors.New("usage: billet guest agent <start|report|serve> [flags] (run inside a workspace's VM)")
 }
 
 // agentStartConfig is what one start of the agent is.
 type agentStartConfig struct {
-	checkout, name, conversation, user, claude, tmux, secrets, state string
-	home, resume                                                     bool
+	checkout, name, conversation, user, claude, tmux, secrets, state, attempt string
+	home, resume                                                              bool
 }
+
+// defaultAgentAttempt is where the agent's start records the attempt that runs now, root's
+// alone, which the state service answers for.
+const defaultAgentAttempt = "/run/billet/agent-attempt"
 
 // check refuses a start that is not one: a checkout that is no absolute directory, a
 // name or a conversation the control plane would not have sent, or an agent that is
@@ -393,9 +401,14 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	fs.StringVar(&c.tmux, "tmux", defaultTmux, "tmux's executable")
 	fs.StringVar(&c.secrets, "secrets", guestsecrets.DefaultRoot, "the store of the workspace's secrets")
 	fs.StringVar(&c.state, "state", defaultAgentState, "where the agent's hooks record its state, and its tmux socket")
+	fs.StringVar(&c.attempt, "attempt", defaultAgentAttempt, "where the attempt that runs now is recorded, root's")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
+	}
+
+	if !filepath.IsAbs(c.attempt) {
+		return errors.New("--attempt is an absolute path")
 	}
 
 	if *request != "" {
@@ -434,6 +447,35 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	// THE PARENTS ROOT'S AND PASSABLE, made so where a guest has none yet: a parent made 0700
+	// by the state directory's own make would keep the account from its tmux socket, and the
+	// attempt's record from its place.
+	for _, dir := range []string{filepath.Dir(c.state), filepath.Dir(c.attempt)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("make %s: %w", dir, err)
+		}
+	}
+
+	// THE ATTEMPT'S RECORD AND ITS LOCK OUTSIDE THE ACCOUNT'S DIRECTORY, which the account
+	// could replace them in: judged on the directories as the kernel resolves them, a link's
+	// alias included, and by whole components.
+	if inside, err := within(c.attempt, c.state); err != nil || inside {
+		return errors.New("--attempt must name a place outside --state, which the workspace's account owns")
+	}
+
+	// ONE BOUND FOR THE WHOLE START, the wait for another's lock and every attempt alike.
+	ctx, cancel := context.WithTimeout(ctx, agentStartBound)
+	defer cancel()
+
+	// ONE START AT A TIME, from the running check through every attempt: two would each
+	// record an attempt, and the one whose session lost would leave its identity standing for
+	// the one that runs.
+	unlock, err := lockAgentStart(ctx, c.attempt)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	// THE HOOKS' DIRECTORY IS THE ACCOUNT'S ALONE, so what they write (a notification's
 	// text among it) is the guest's word in a place nothing of billet's decides from, and
 	// its tmux socket is reached by that account and root.
@@ -448,9 +490,6 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	if err := os.Chmod(c.state, 0o700); err != nil {
 		return fmt.Errorf("hold %s to 0700: %w", c.state, err)
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, agentStartBound)
-	defer cancel()
 
 	if running, err := agentRunning(ctx, c, account, environment); err != nil || running {
 		if running {
@@ -476,8 +515,16 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		_, _ = fmt.Fprintf(env.Stdout, "scattered the agent's pid by %s\n", how)
 	}
 
+	// EVERY ATTEMPT AN IDENTITY OF ITS OWN, the resume startAndWatch makes of a begin that
+	// ended as well as the first: its hooks record only under it, and the state service
+	// answers only a record of the attempt that runs now.
 	if err := startAndWatch(c, func(c agentStartConfig) error {
-		return startAgentSession(ctx, c, account, environment)
+		attempt, err := beginAttempt(ctx, c, env.Stderr)
+		if err != nil {
+			return err
+		}
+
+		return startAgentSession(ctx, c, account, environment, attempt)
 	}, func(c agentStartConfig) (bool, error) {
 		return agentStaysUp(ctx, c, account, environment)
 	}, env.Stderr); err != nil {
@@ -488,6 +535,216 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 
 	return nil
 }
+
+// clearRecords removes every hooks' record in the agent's state directory: those earlier
+// attempts of this guest left, or a fork's source's in the /run its snapshot held. Each name
+// is removed, never followed, and a record that cannot be removed begins no attempt.
+func clearRecords(state string) error {
+	dir, err := os.Open(state)
+	if errors.Is(err, iofs.ErrNotExist) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("read the agent's state directory: %w", err)
+	}
+	defer dir.Close()
+
+	// IN BATCHES, AND SO MANY AT MOST: the directory is the account's, which could fill it.
+	// A RECORD THAT CANNOT BE REMOVED STOPS NOTHING AFTER IT: the rest are still removed, and
+	// the first failure is said once the walk ends.
+	var stuck error
+
+	for seen := 0; ; {
+		names, err := dir.Readdirnames(recordBatch)
+
+		for _, name := range names {
+			if !isRecordName(name) {
+				continue
+			}
+
+			if err := os.Remove(filepath.Join(state, name)); err != nil && !errors.Is(err, iofs.ErrNotExist) &&
+				stuck == nil {
+				stuck = fmt.Errorf("clear an earlier attempt's record of the agent's state: %w", err)
+			}
+		}
+
+		switch seen += len(names); {
+		case errors.Is(err, io.EOF):
+			return stuck
+		case err != nil:
+			return fmt.Errorf("read the agent's state directory: %w", err)
+		case seen > maxStateEntries:
+			return fmt.Errorf("the agent's state directory holds more than %d entries", maxStateEntries)
+		}
+	}
+}
+
+// The bounds clearRecords reads the agent's state directory to.
+const (
+	recordBatch     = 256
+	maxStateEntries = 16 << 10
+)
+
+// recordName is the name an attempt's hooks keep their record under: one file an attempt,
+// so a late hook of an earlier attempt never writes over the current attempt's record.
+func recordName(attempt string) string { return "state." + attempt + ".json" }
+
+// isRecordName says name is an attempt's record, or the one record of a billet from before
+// attempts, which every attempt clears too.
+func isRecordName(name string) bool {
+	id, ok := strings.CutPrefix(name, "state.")
+	id, ok2 := strings.CutSuffix(id, ".json")
+
+	return name == agentRecord || (ok && ok2 && attemptRe.MatchString(id))
+}
+
+// The environment an attempt gives its agent, which its hooks record under, and which no
+// workspace secret may set.
+const (
+	envAgentAttempt      = "BILLET_AGENT_ATTEMPT"
+	envAgentConversation = "BILLET_AGENT_CONVERSATION"
+)
+
+// agentAttempt is one attempt of the agent's start: the identity its hooks record under,
+// and the conversation they record for.
+type agentAttempt struct {
+	id, conversation string
+}
+
+// attemptRe is an attempt's identity: 32 lower-case hexadecimal digits.
+var attemptRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// beginAttempt makes an attempt of c's start: a fresh identity, recorded root's alone at
+// c.attempt for the state service, which answers only the record made under it; then every
+// record an earlier attempt left is removed, as housekeeping only, so one that cannot be is
+// said on warn and stops nothing. A late hook of an earlier attempt, a Claude Code
+// the owner runs in the terminal, and one the agent runs itself under another session each
+// record under another identity, or none, and are never answered as this one.
+func beginAttempt(ctx context.Context, c agentStartConfig, warn io.Writer) (agentAttempt, error) {
+	// NOTHING OF A START PAST ITS BOUND: an expired start neither clears the records nor
+	// replaces the identity that runs now.
+	if err := ctx.Err(); err != nil {
+		return agentAttempt{}, fmt.Errorf("begin the agent's attempt: %w", err)
+	}
+
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return agentAttempt{}, fmt.Errorf("draw the agent's attempt: %w", err)
+	}
+
+	a := agentAttempt{id: fmt.Sprintf("%x", raw), conversation: c.conversation}
+
+	// ROOT'S ALONE, in /run/billet, which only root may write: the account the agent runs as
+	// cannot name the attempt the service answers for.
+	if _, err := (durablefile.Installer{}).Install(filepath.Dir(c.attempt), filepath.Base(c.attempt), 0o644,
+		func(w io.Writer) error {
+			_, err := io.WriteString(w, a.id+"\n")
+
+			return err
+		}); err != nil {
+		return agentAttempt{}, fmt.Errorf("record the agent's attempt: %w", err)
+	}
+
+	// AFTER THE IDENTITY IS THE NEW ONE, never before: a read between the two would find the
+	// old attempt standing without its record. A record left behind is no attempt's now, and
+	// one the account made impossible to remove must not keep its agent from starting.
+	if err := clearRecords(c.state); err != nil {
+		_, _ = fmt.Fprintf(warn, "an earlier attempt's records were not all removed, which the agent's state "+
+			"never answers: %v\n", err)
+	}
+
+	return a, nil
+}
+
+// command is the agent's command line under the attempt: its identity and conversation set
+// by env on the agent's own process alone, never in its tmux session's environment, which
+// every pane opened in the session after it would inherit.
+func (a agentAttempt) command(argv []string) []string {
+	cmd := make([]string, 0, 3+len(argv))
+	cmd = append(cmd, "/usr/bin/env", envAgentAttempt+"="+a.id, envAgentConversation+"="+a.conversation)
+
+	return append(cmd, argv...)
+}
+
+// lockAgentStart holds the one start of the agent at a time, on a lock beside its attempt's
+// record, until the answer is called.
+func lockAgentStart(ctx context.Context, attempt string) (func(), error) {
+	f, err := os.OpenFile(attempt+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open the agent's start lock: %w", err)
+	}
+
+	tick := time.NewTicker(agentLockPoll)
+	defer tick.Stop()
+
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = f.Close() }, nil
+		}
+
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			_ = f.Close()
+
+			return nil, fmt.Errorf("hold the agent's start lock: %w", err)
+		}
+
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+
+			return nil, fmt.Errorf("another start of the agent held its lock past this start's bound: %w", ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+
+// within says path lies within dir, by whole components, once each is resolved as the
+// kernel resolves it: dir's parent and path's parent exist, which the start made.
+func within(path, dir string) (bool, error) {
+	// THE WHOLE PATH WHERE IT EXISTS, a link at its end included (the start's MkdirAll and
+	// Chown follow one), and its parent's resolution beside its name where it does not.
+	resolve := func(p string) (string, error) {
+		p = filepath.Clean(p)
+
+		whole, err := filepath.EvalSymlinks(p)
+
+		switch {
+		case err == nil:
+			return whole, nil
+		case !errors.Is(err, iofs.ErrNotExist):
+			return "", err
+		}
+
+		parent, err := filepath.EvalSymlinks(filepath.Dir(p))
+		if err != nil {
+			return "", err
+		}
+
+		return filepath.Join(parent, filepath.Base(p)), nil
+	}
+
+	p, err := resolve(path)
+	if err != nil {
+		return false, err
+	}
+
+	d, err := resolve(dir)
+	if err != nil {
+		return false, err
+	}
+
+	rel, err := filepath.Rel(d, p)
+	if err != nil {
+		return false, err
+	}
+
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)), nil
+}
+
+// agentLockPoll is how often a start held back by another asks for the lock again.
+const agentLockPoll = 100 * time.Millisecond
 
 // startAndWatch starts the agent and holds the start to its staying up.
 //
@@ -532,16 +789,28 @@ const (
 	scatterBound = 15 * time.Second
 )
 
-// startAgentSession starts the agent's tmux session, through the prelude, as the account.
-func startAgentSession(ctx context.Context, c agentStartConfig, account agentUser, environment []string) error {
-	// UMASK 077, so whatever the agent writes, into its home or anywhere, is its account's
-	// alone: on a home whose server forces one owner for every file, that ownership and
-	// the mode are all that keep it the owner's (#1176).
-	// A TMUX SERVER OF ITS OWN, on a socket in the agent's state directory: a server the
-	// owner started from the terminal on the account's default socket would otherwise take
-	// the session, and give the agent that server's environment and umask, not this one's.
-	shellArgs := append([]string{"-c", agentPrelude, "billet-agent", c.codexShared(), c.codexHome(account), c.tmux,
-		"-S", c.socket(), "new-session", "-d", "-s", agentSession, "-c", c.checkout, "--"}, c.argv()...)
+// startAgentSession starts the agent's tmux session, through the prelude, as the account,
+// under attempt.
+// sessionArgs is /bin/sh's arguments for the agent's session: the prelude, then tmux with the
+// agent's command after its "--".
+//
+// UMASK 077, so whatever the agent writes, into its home or anywhere, is its account's
+// alone: on a home whose server forces one owner for every file, that ownership and the mode
+// are all that keep it the owner's (#1176). A TMUX SERVER OF ITS OWN, on a socket in the
+// agent's state directory: a server the owner started from the terminal on the account's
+// default socket would otherwise take the session, and give the agent that server's
+// environment and umask, not this one's. THE ATTEMPT ON THE AGENT'S COMMAND ALONE, never on
+// tmux's: a session's environment reaches every pane it opens later.
+func sessionArgs(c agentStartConfig, account agentUser, attempt agentAttempt) []string {
+	return append([]string{"-c", agentPrelude, "billet-agent", c.codexShared(), c.codexHome(account), c.tmux,
+		"-S", c.socket(), "new-session", "-d", "-s", agentSession, "-c", c.checkout, "--"},
+		attempt.command(c.argv())...)
+}
+
+func startAgentSession(ctx context.Context, c agentStartConfig, account agentUser, environment []string,
+	attempt agentAttempt,
+) error {
+	shellArgs := sessionArgs(c, account, attempt)
 
 	cmd := exec.CommandContext(ctx, "/bin/sh", shellArgs...)
 	cmd.Dir = c.checkout
@@ -660,6 +929,7 @@ func agentAccount(name string) (agentUser, error) {
 var agentOwnNames = map[string]bool{
 	"HOME": true, "USER": true, "LOGNAME": true, "SHELL": true, "TERM": true, "LANG": true, "PATH": true,
 	"DISABLE_AUTOUPDATER": true, "CLAUDE_CONFIG_DIR": true, "CODEX_HOME": true,
+	envAgentAttempt: true, envAgentConversation: true,
 }
 
 // secretsForAgent is the workspace's secrets without the names the start sets itself: a
@@ -707,13 +977,232 @@ func agentEnvironment(c agentStartConfig, account agentUser) ([]string, error) {
 	return environment, nil
 }
 
+// agentServe is `billet guest agent serve` (#1324): root, on vsock guestagentstate.Port,
+// answering the host alone whether the agent's session is up and what its hooks last
+// recorded under the attempt that runs now, in closed sets, and writing nothing. The
+// session is the kernel's word, read from the cgroup of the unit that started the agent;
+// the hooks' record is read without following a link.
+func agentServe(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest agent serve", env.Stdout)
+
+	c := agentServeConfig{isCgroup2: isCgroup2, readEvents: readCgroupEvents, rootOnly: rootOnly}
+
+	fs.StringVar(&c.state, "state", defaultAgentState, "where the agent's hooks record its state")
+	fs.StringVar(&c.cgroup, "cgroup", defaultAgentCgroup, "the cgroup of the unit that starts the agent")
+	fs.StringVar(&c.attempt, "attempt", defaultAgentAttempt, "where the agent's start records its attempt, root's")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	if !filepath.IsAbs(c.state) || !filepath.IsAbs(c.cgroup) || !filepath.IsAbs(c.attempt) {
+		return errors.New("billet guest agent serve: --state, --cgroup and --attempt are absolute paths")
+	}
+
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	listener, err := guestagentstate.Listen()
+	if err != nil {
+		return fmt.Errorf("billet guest agent serve: %w", err)
+	}
+
+	return guestagentstate.Serve(ctx, listener, agentAnswer(c), slog.New(slog.NewTextHandler(env.Stderr, nil)))
+}
+
+// agentServeConfig is where the service reads what it answers, and how it judges a cgroup
+// directory and a file that must be root's alone; a test gives its own judges.
+type agentServeConfig struct {
+	state, cgroup, attempt string
+	// isCgroup2 judges the slice of an absent unit, and readEvents reads a present unit's
+	// events once its descriptor is held to cgroup2 (readCgroupEvents).
+	isCgroup2  func(dir string) (bool, error)
+	readEvents func(unit string, limit int) ([]byte, error)
+	rootOnly   func(iofs.FileInfo) bool
+}
+
+// rootOnly says a file is root's alone to write.
+func rootOnly(st iofs.FileInfo) bool {
+	sys, ok := st.Sys().(*syscall.Stat_t)
+
+	return ok && requestIsRoots(sys.Uid, st.Mode())
+}
+
+// defaultAgentCgroup is the cgroup systemd gives the unit that starts the agent
+// (billet-guest-coding-agent.service, a oneshot that remains), which holds the agent's tmux
+// server, the agent and everything they start, and nothing the workspace's account starts
+// anywhere else (measured, docs/reference/records/credential-homes.md).
+const defaultAgentCgroup = "/sys/fs/cgroup/system.slice/billet-guest-coding-agent.service"
+
+// agentAnswer is what the service answers for the agent c describes: its session as its
+// unit's cgroup says, and the hooks' record made under the attempt that runs now, both read
+// while that attempt ran.
+func agentAnswer(c agentServeConfig) func(context.Context) guestagentstate.Answer {
+	return func(context.Context) guestagentstate.Answer {
+		// ONCE AGAIN AT MOST: a new attempt recorded while its predecessor was read leaves
+		// that read nobody's, and it is made again of the new one.
+		for range 2 {
+			if a, held := c.answerOnce(); held {
+				return a
+			}
+		}
+
+		return guestagentstate.Answer{Session: guestagentstate.SessionUnknown, State: guestagentstate.StateUnknown}
+	}
+}
+
+// answerOnce is the answer for the attempt recorded now, and whether that attempt was still
+// the one recorded once its record and its session were read: an answer only of an attempt
+// that ran throughout its read.
+func (c agentServeConfig) answerOnce() (guestagentstate.Answer, bool) {
+	attempt, err := readAttempt(c.attempt, c.rootOnly)
+
+	switch {
+	case errors.Is(err, iofs.ErrNotExist):
+		// NONE ONLY IF STILL NONE once the session is read: a first attempt recorded
+		// meanwhile makes the read one of no attempt's, and it is asked again.
+		session := agentSessionOf(c)
+
+		switch _, now := readAttempt(c.attempt, c.rootOnly); {
+		case errors.Is(now, iofs.ErrNotExist):
+			return guestagentstate.Answer{Session: session, State: guestagentstate.StateNone}, true
+		case now == nil:
+			return guestagentstate.Answer{}, false
+		default:
+			return guestagentstate.Answer{Session: session, State: guestagentstate.StateUnknown}, true
+		}
+	case err != nil:
+		return guestagentstate.Answer{Session: agentSessionOf(c), State: guestagentstate.StateUnknown}, true
+	}
+
+	rec := guestagentstate.ReadRecord(filepath.Join(c.state, recordName(attempt)))
+
+	switch {
+	case rec.State == guestagentstate.StateUnknown || rec.State == guestagentstate.StateNone:
+		rec = guestagentstate.Record{State: rec.State}
+	case rec.Attempt != attempt:
+		// ITS NAME IS ITS ATTEMPT'S, AND SO IS WHAT IT SAYS: a file whose own attempt says
+		// otherwise is not this attempt's record.
+		rec = guestagentstate.Record{State: guestagentstate.StateUnknown}
+	}
+
+	session := agentSessionOf(c)
+
+	if now, err := readAttempt(c.attempt, c.rootOnly); err != nil || now != attempt {
+		return guestagentstate.Answer{}, false
+	}
+
+	return guestagentstate.Answer{Session: session, State: rec.State, Event: rec.Event, At: rec.At}, true
+}
+
+// readAttempt is the attempt recorded at path, which must be root's alone and one identity.
+func readAttempt(path string, rootOnly func(iofs.FileInfo) bool) (string, error) {
+	f, st, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
+	if err != nil {
+		if errors.Is(err, iofs.ErrNotExist) {
+			return "", iofs.ErrNotExist
+		}
+
+		return "", err
+	}
+	defer f.Close()
+
+	if !rootOnly(st) {
+		return "", errors.New("the agent's attempt is not a file root alone may write")
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, 64))
+	if err != nil {
+		return "", err
+	}
+
+	attempt := strings.TrimSuffix(string(raw), "\n")
+	if !attemptRe.MatchString(attempt) {
+		return "", errors.New("the agent's attempt is not one")
+	}
+
+	return attempt, nil
+}
+
+// agentRecord is the hooks' record's name in the agent's state directory.
+const agentRecord = "state.json"
+
+// maxCgroupEvents bounds what a cgroup's events file is read to.
+const maxCgroupEvents = 4 << 10
+
+// agentSessionOf is whether the agent's session is up, AS THE GUEST'S KERNEL SAYS: up while
+// the cgroup of the unit that started it holds a process (its tmux server, the agent, or
+// what they started and left running), down when it holds none or there is no such cgroup
+// beneath a slice that is a cgroup2 directory (the unit never started, or systemd removed
+// its emptied cgroup), and unknown when its events cannot be read or the slice is not a
+// cgroup2 directory, which says nothing of the unit. It asks no tmux, which the account's
+// processes could stall. It is still the guest's word: the workspace's account may become
+// root.
+func agentSessionOf(c agentServeConfig) guestagentstate.Session {
+	// THE EVENTS THE KERNEL'S cgroup2 HOLDS, by the descriptor they are read through: a file
+	// of another filesystem, a FIFO or a link in their place is nobody's word of the unit.
+	raw, err := c.readEvents(c.cgroup, maxCgroupEvents)
+	if errors.Is(err, iofs.ErrNotExist) {
+		// THE CGROUP ITSELF ABSENT, never its events file in a cgroup that is there, and
+		// absent beneath a slice the kernel says is cgroup2: a hierarchy not mounted, or
+		// another version's, would leave the unit's path absent while the unit runs.
+		if _, derr := os.Lstat(c.cgroup); !errors.Is(derr, iofs.ErrNotExist) {
+			return guestagentstate.SessionUnknown
+		}
+
+		if v2, err := c.isCgroup2(filepath.Dir(c.cgroup)); err != nil || !v2 {
+			return guestagentstate.SessionUnknown
+		}
+
+		return guestagentstate.SessionDown
+	}
+
+	if err != nil || len(raw) > maxCgroupEvents {
+		return guestagentstate.SessionUnknown
+	}
+
+	return sessionFromEvents(raw)
+}
+
+// sessionFromEvents is what a cgroup's events say of the processes it holds: its
+// "populated" line, exactly once, 1 or 0; anything else is unknown.
+func sessionFromEvents(raw []byte) guestagentstate.Session {
+	session, seen := guestagentstate.SessionUnknown, false
+
+	for line := range strings.Lines(string(raw)) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "populated" {
+			continue
+		}
+
+		// ONE "populated" LINE, OF ONE VALUE: a second, or one malformed, is unknown.
+		if seen || len(fields) != 2 {
+			return guestagentstate.SessionUnknown
+		}
+
+		seen = true
+
+		switch fields[1] {
+		case "1":
+			session = guestagentstate.SessionUp
+		case "0":
+			session = guestagentstate.SessionDown
+		default:
+			return guestagentstate.SessionUnknown
+		}
+	}
+
+	return session
+}
+
 // The states an agent's hooks report (#519): what the dashboard shows of it, labelled
 // as the guest's report.
 var agentStates = map[string]bool{"working": true, "waiting": true, "finished": true}
 
 const (
-	// maxHookInput bounds what a hook's stdin is read to.
-	maxHookInput = 64 << 10
+	// maxHookInput bounds what a hook's stdin is read to: a prompt's hook carries the whole
+	// prompt, and one cut short would leave its state unrecorded.
+	maxHookInput = 32 << 20
 	// maxAgentMessage bounds the message a report keeps.
 	maxAgentMessage = 512
 )
@@ -723,6 +1212,12 @@ const (
 // in <state>/state.json, the guest's own word, which decides nothing in billet. IT NEVER
 // FAILS THE HOOK: whatever goes wrong is said on stderr and the command exits 0, so a
 // report never stops the agent.
+//
+// ONLY THE STARTED AGENT'S OWN ATTEMPT AND SESSION ARE RECORDED: the managed settings run
+// this hook for every Claude Code in the guest, the owner's own in the terminal and any the
+// agent runs itself among them. A hook records only under the attempt its start gave the
+// agent's environment (none, for a Claude Code it did not start), and only for the
+// conversation that attempt named, by the session the hook's input names.
 func agentReport(env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest agent report", env.Stdout)
 	dir := fs.String("state", defaultAgentState, "where the state is recorded")
@@ -747,39 +1242,68 @@ func agentReport(env cli.Env, args []string) error {
 		return nil
 	}
 
-	if err := writeAgentState(*dir, state, env.Stdin, time.Now()); err != nil {
+	getenv := env.Getenv
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+
+	attempt := agentAttempt{id: getenv(envAgentAttempt), conversation: getenv(envAgentConversation)}
+
+	if err := writeAgentState(*dir, state, attempt, env.Stdin, time.Now()); err != nil {
 		_, _ = fmt.Fprintln(env.Stderr, "billet guest agent report:", err)
 	}
 
 	return nil
 }
 
-// agentState is what a report records.
+// agentState is what a report records: the attempt it was made under and the hook's
+// session among it.
 type agentState struct {
 	State   string    `json:"state"`
 	Event   string    `json:"event,omitempty"`
 	Message string    `json:"message,omitempty"`
+	Session string    `json:"session,omitempty"`
+	Attempt string    `json:"attempt"`
 	At      time.Time `json:"at"`
 }
 
-// writeAgentState records state, with the event and message the hook's input names,
-// replacing the last record whole.
-func writeAgentState(dir, state string, stdin io.Reader, now time.Time) error {
-	record := agentState{State: state, At: now.UTC()}
+// errOtherSession is a hook of a Claude Code other than the started agent's attempt and
+// session, whose state is recorded nowhere.
+var errOtherSession = errors.New("the hook is not the started agent's, so nothing is recorded")
+
+// writeAgentState records state, with the event, message and session the hook's input
+// names, under attempt, replacing the last record whole: only for a hook of a started
+// attempt, and, where it named a conversation, only for that conversation's session.
+func writeAgentState(dir, state string, attempt agentAttempt, stdin io.Reader, now time.Time) error {
+	if !attemptRe.MatchString(attempt.id) {
+		return errOtherSession
+	}
+
+	record := agentState{State: state, Attempt: attempt.id, At: now.UTC()}
 
 	if stdin != nil {
 		raw, err := io.ReadAll(io.LimitReader(stdin, maxHookInput+1))
 		if err == nil && len(raw) <= maxHookInput {
-			var input struct {
-				Event   string `json:"hook_event_name"`
-				Message string `json:"message"`
-			}
+			if input, ok := readHook(raw); ok {
+				record.Event = boundedText(input["hook_event_name"], 64)
+				record.Message = boundedText(input["message"], maxAgentMessage)
 
-			if json.Unmarshal(raw, &input) == nil {
-				record.Event = boundedText(input.Event, 64)
-				record.Message = boundedText(input.Message, maxAgentMessage)
+				if conversationRe.MatchString(input["session_id"]) {
+					record.Session = input["session_id"]
+				}
 			}
 		}
+	}
+
+	switch {
+	case attempt.conversation == "" || record.Session == "":
+		// WHOSE HOOK THIS IS CANNOT BE TOLD: no conversation to judge it by (an older plane
+		// names none, and the attempt reaches every Claude Code the agent runs), or an input
+		// that could not be read. It takes the record to unknown, never a state another
+		// session's hook may have left, and never its own claim.
+		record = agentState{State: string(guestagentstate.StateUnknown), Attempt: attempt.id, At: now.UTC()}
+	case record.Session != attempt.conversation:
+		return errOtherSession
 	}
 
 	out, err := json.Marshal(record)
@@ -787,13 +1311,74 @@ func writeAgentState(dir, state string, stdin io.Reader, now time.Time) error {
 		return err
 	}
 
-	_, err = durablefile.Installer{}.Install(dir, "state.json", 0o600, func(w io.Writer) error {
+	_, err = durablefile.Installer{}.Install(dir, recordName(attempt.id), 0o600, func(w io.Writer) error {
 		_, err := w.Write(append(out, '\n'))
 
 		return err
 	})
 
 	return err
+}
+
+// hookMembers are the members of a hook's input a record reads, each a string when it is
+// one: the session judges whose hook it is, and the event and message are words only.
+var hookMembers = map[string]bool{"hook_event_name": true, "message": true, "session_id": true}
+
+// readHook is a hook's input as one JSON object: its string members of hookMembers, spelled
+// exactly, and false when the input is not one object or names any of them twice. A member
+// of another type is left out, never the whole input, so an optional field the hook's
+// author changes cannot make a readable session unknown; one named twice cannot be told
+// which, so nothing of the input is read.
+func readHook(raw []byte) (map[string]string, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+
+	members, seen := map[string]string{}, map[string]bool{}
+
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+
+		name, ok := t.(string)
+		if !ok {
+			return nil, false
+		}
+
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, false
+		}
+
+		if !hookMembers[name] {
+			continue
+		}
+
+		if seen[name] {
+			return nil, false
+		}
+
+		seen[name] = true
+
+		var text string
+		if json.Unmarshal(value, &text) == nil {
+			members[name] = text
+		}
+	}
+
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
+		return nil, false
+	}
+
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+
+	return members, true
 }
 
 // boundedText is s cut to at most n bytes on a rune's boundary, with its control

@@ -223,6 +223,19 @@ func (p *Provider) reapClaim(claim string) bool {
 		return false
 	}
 
+	// A TAP'S NAME WHOSE DEVICE IS STILL THERE IS NOT FREE either (#1308): a launch refused
+	// for a device somebody else holds, and a teardown whose delete failed, keep the claim
+	// so the name is never handed to a launch that would meet the device; and the next
+	// launch takes the next name. A device billet cannot judge keeps it too. Such a name
+	// stays out of the pool until a teardown that names it, or a person, removes its device.
+	if filepath.Dir(claim) == p.claimsDir("taps") {
+		for _, name := range tapNames(filepath.Base(claim)) {
+			if _, present, err := p.tapOwner(name); err != nil || present {
+				return false
+			}
+		}
+	}
+
 	// A DEVICE INDEX WHOSE WORKSPACE VETH IS STILL THERE IS NOT FREE, jail or no jail,
 	// under its own name or its pending one: a teardown that could not prove it its own
 	// kept the claim so the index is not handed to a launch that would collide with it,
@@ -293,7 +306,7 @@ func (p *Provider) releaseUID(uid int, jailID string) error {
 //
 // The number is small and reused, so a host's device list stays readable: `bt-7` is a
 // name an operator can find in `ip link`, and the jail records which lease holds it.
-func (p *Provider) claimTap(j jail) (string, error) {
+func (p *Provider) claimTap(ctx context.Context, j jail) (string, error) {
 	dir := p.claimsDir("taps")
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -308,8 +321,20 @@ func (p *Provider) claimTap(j jail) (string, error) {
 			return "", fmt.Errorf("firecracker: claim the network device %s: %w", name, err)
 		}
 
-		if taken {
+		if !taken {
+			continue
+		}
+
+		// NOT A NAME THIS NODE COULD NOT ATTACH (#1297): where another node owns the egress
+		// tables, a name they carry rules for would refuse the launch, and the next would draw
+		// it again until that owner's sweep, so it is passed over while they do.
+		free, err := p.nameFree(ctx, name)
+		if err == nil && free {
 			return name, nil
+		}
+
+		if releaseErr := p.releaseClaim(filepath.Join(dir, name), j.id); releaseErr != nil || err != nil {
+			return "", errors.Join(err, releaseErr)
 		}
 	}
 
@@ -346,28 +371,28 @@ func (p *Provider) removeTap(ctx context.Context, res resources, jailID string) 
 // what the caller must NOT release: the zero value releases everything.
 //
 // THE KERNEL DECIDES WHOSE A DEVICE IS, NOT A RECORD OF WHAT BILLET MEANT TO DO.
-// addTap creates every tap with `user <jail uid>`, and the kernel reports that owner
-// for as long as the device exists. So a device under this jail's claimed name is
-// deleted only when it is a tap owned by a jail uid (ownedByJail says why whoever
-// holds that uid now does not matter). A launch that failed before creating its tap finds no device, or finds
-// somebody else's, and deletes nothing; and because the proof is the device itself,
-// there is no second record a crash, a failed write or an older billet can leave
-// disagreeing with it.
+// createTap names every tap it makes by its jail's alias (#1298), and the kernel keeps
+// that alias, and the jail uid it was made for, for as long as the device exists. So a
+// device under this jail's claimed name is deleted only when its alias is this jail's, or,
+// for one with no alias (an older billet's, or a launch that died between making it and
+// naming it), when it is a tap owned by a jail uid (ownsTap). A launch that failed before
+// creating its tap finds no device, or finds somebody else's, and deletes nothing; and
+// because the proof is the device itself, there is no second record a crash, a failed
+// write or an older billet can leave disagreeing with it.
 //
 //   - No claim on the name, or one naming another jail: nothing here is this
 //     microVM's. Nothing is deleted and nothing kept.
 //   - No device: nothing to delete. The name goes back.
-//   - A device that is not billet's (no owner, or one outside the jail uid range that
-//     is not this jail's): left alone, and its name kept out of the pool, because a
-//     launch handed it would fail on the device too.
+//   - A device that is not billet's (another jail's alias; or, with none, no owner, or
+//     one outside the jail uid range that is not this jail's): left alone, and its name
+//     kept out of the pool, because a launch handed it would fail on the device too.
 //   - billet's device: deleted, and the name goes back only if it went.
 //   - Anything that could not be read: could not tell, which is not permission.
 //     Nothing is deleted and the name is kept for a later teardown to judge.
 //
-// ONLY THE NAME IS EVER KEPT, as before this rule: the uid goes back with the rest.
-// What a kept claim can and cannot protect against once its jail is gone (the reaper
-// frees it, and the uid that owns a stuck tap can be handed out again) is a property
-// of the claims as a whole, not of this decision (#522).
+// ONLY THE NAME IS EVER KEPT, as before this rule: the uid goes back with the rest. A
+// kept name is not reaped while its device is there (reapClaim); the uid that owns a
+// stuck tap can be handed out again, which the alias, not the uid, now answers for.
 func (p *Provider) removeTapLocked(ctx context.Context, res resources, jailID string) (resources, error) {
 	if res.Tap == "" {
 		return resources{}, nil
@@ -388,32 +413,66 @@ func (p *Provider) removeTapLocked(ctx context.Context, res resources, jailID st
 		return resources{}, nil
 	}
 
-	owner, present, err := p.tapOwner(res.Tap)
-	if err != nil {
-		return held, fmt.Errorf("firecracker: could not tell whose device %s is: %w", res.Tap, err)
+	// THE TAP'S OWN NAME AND ITS PENDING ONE (#1298): a launch stopped between making its tap
+	// and naming it leaves the pending one, which the claim reserves as well.
+	keep := false
+
+	for _, name := range tapNames(res.Tap) {
+		owner, present, err := p.tapOwner(name)
+		if err != nil {
+			return held, fmt.Errorf("firecracker: could not tell whose device %s is: %w", name, err)
+		}
+
+		if !present {
+			continue
+		}
+
+		ours, err := p.ownsTap(name, owner, jailID)
+		if err != nil {
+			return held, err
+		}
+
+		if !ours {
+			p.log.Warn("left a network device billet did not make under a name it had claimed",
+				"device", name, "owner", owner, "runner", jailID)
+
+			keep = true
+
+			continue
+		}
+
+		if err := p.deleteTap(ctx, name); err != nil {
+			return held, err
+		}
 	}
 
-	if !present {
-		return resources{}, nil
-	}
-
-	ours, err := p.ownedByJail(owner, jailID)
-	if err != nil {
-		return held, err
-	}
-
-	if !ours {
-		p.log.Warn("left a network device billet did not make under a name it had claimed",
-			"device", res.Tap, "owner", owner, "runner", jailID)
-
-		return resources{Tap: res.Tap}, nil
-	}
-
-	if err := p.deleteTap(ctx, res.Tap); err != nil {
-		return held, err
+	if keep {
+		return held, nil
 	}
 
 	return resources{}, nil
+}
+
+// ownsTap reports whether a tap under this jail's claimed name is billet's to delete: its
+// alias names this jail (#1298), the proof only this deployment's launch writes, since
+// another deployment's jail uids may overlap this one's range; another alias is somebody
+// else's. A tap with none was made by a billet from before the alias, or by a launch that
+// died between making it and naming it, and is judged by its owner (ownedByJail).
+func (p *Provider) ownsTap(tap string, owner int, jailID string) (bool, error) {
+	alias, present, err := p.tapAlias(tap)
+
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("firecracker: could not tell whose device %s is: %w", tap, err)
+	case !present:
+		return false, fmt.Errorf("firecracker: %s went while it was judged", tap)
+	case alias == p.tapAliasOf(jailID):
+		return true, nil
+	case alias != "":
+		return false, nil
+	}
+
+	return p.ownedByJail(owner, jailID)
 }
 
 // ownedByJail reports whether a tap's owner proves it billet's to delete: a jail uid,
@@ -624,7 +683,7 @@ func (p *Provider) claimResources(ctx context.Context, j jail) (resources, error
 		return resources{}, errors.Join(err, p.releaseUID(uid, j.id))
 	}
 
-	tap, err := p.claimTap(j)
+	tap, err := p.claimTap(ctx, j)
 	if err != nil {
 		return resources{}, err
 	}
