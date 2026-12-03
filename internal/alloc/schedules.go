@@ -592,12 +592,20 @@ func (a *Allocator) MoveRun(ctx context.Context, id string, epoch int64, edit fu
 			r.EndedAt = a.now()
 		}
 
-		// A RUN ENDED BEFORE ITS WORKSPACE RAN TAKES ITS TASK WITH IT, in the same write: a
-		// launch its workspace is sent after asks its agent nothing, with no run to bound it.
+		// A RUN ENDED BEFORE ITS WORKSPACE RAN TAKES ITS TASK WITH IT, in the same write, and
+		// fences its compute while no launch has claimed it: a dispatch that read the task
+		// before is refused at its claim, and one after asks its agent nothing, with no run to
+		// bound it. A launch already claimed runs on, bounded by its run's guarded removal.
 		if (before.State == schedule.RunFiring || before.State == schedule.RunStarting) &&
 			(r.State == schedule.RunEnding || r.State == schedule.RunEnded) && r.WorkspaceID != "" {
 			if err := q.DeleteWorkspaceTask(ctx, r.WorkspaceID); err != nil {
 				return fmt.Errorf("alloc: drop run %s's task: %w", id, err)
+			}
+
+			if r.ComputeID != "" {
+				if _, err := q.FenceWorkspaceComputeUnsent(ctx, r.ComputeID); err != nil {
+					return fmt.Errorf("alloc: fence run %s's compute: %w", id, err)
+				}
 			}
 		}
 

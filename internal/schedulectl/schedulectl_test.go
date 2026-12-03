@@ -923,9 +923,11 @@ func TestASuspendWaitsOnADrainedHostAndIsAskedOnceItReturns(t *testing.T) {
 	}
 }
 
-// A SUSPEND ITS WORKSPACE ABORTED IS ASKED AGAIN, and one carried out is done: what the
-// workspace shows decides, never that it was once asked.
-func TestAnAbortedSuspendIsAskedAgainAndADoneOneIsDone(t *testing.T) {
+// A SUSPEND UNDER WAY IS NEVER DONE, AND ONE ITS WORKSPACE ABORTED IS ASKED AGAIN: a pass that
+// finds the workspace suspending waits, and once the node proves the suspend failed and its
+// VMM resumed, the next pass asks again. What the workspace shows decides, never that it was
+// once asked.
+func TestASuspendUnderWayWaitsAndAnAbortedOneIsAskedAgain(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t, schedule.EndKeep, 0)
@@ -935,8 +937,7 @@ func TestAnAbortedSuspendIsAskedAgainAndADoneOneIsDone(t *testing.T) {
 	ws := h.timedOut(t, slot)
 	h.pass(t)
 
-	run := h.only(t)
-	if run.Suspension != schedule.SuspensionRequested {
+	if run := h.only(t); run.Suspension != schedule.SuspensionRequested {
 		t.Fatalf("the timed-out run's suspend is %q, want asked", run.Suspension)
 	}
 
@@ -948,6 +949,13 @@ func TestAnAbortedSuspendIsAskedAgainAndADoneOneIsDone(t *testing.T) {
 	gen, err := h.a.BeginSuspend(ctx, ws.ID, asked.Epoch)
 	if err != nil {
 		t.Fatalf("BeginSuspend: %v", err)
+	}
+
+	// A PASS WHILE IT IS SUSPENDING WAITS.
+	h.pass(t)
+
+	if run := h.only(t); run.Suspension != schedule.SuspensionRequested {
+		t.Fatalf("while its workspace is suspending the run's suspend is %q, want still asked", run.Suspension)
 	}
 
 	suspending, err := h.a.Workspace(ctx, ws.ID)
@@ -967,20 +975,123 @@ func TestAnAbortedSuspendIsAskedAgainAndADoneOneIsDone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if run = h.only(t); run.Suspension != schedule.SuspensionRequested || again.State != workspace.StateRunning ||
-		again.Request != workspace.RequestSuspend {
-		t.Fatalf("after its suspend was aborted the run's suspend is %q and its workspace is %s asking %q, want it "+
-			"asked again", run.Suspension, again.State, again.Request)
+	if run := h.only(t); run.Suspension != schedule.SuspensionRequested || again.State != workspace.StateRunning ||
+		again.Request != workspace.RequestSuspend || again.RequestedBy != "schedule:"+h.s.ID {
+		t.Errorf("after its suspend was aborted the run's suspend is %q and its workspace is %s asking %q by %q, "+
+			"want it asked again", run.Suspension, again.State, again.Request, again.RequestedBy)
+	}
+}
+
+// A HOST THAT SAYS IT CANNOT SUSPEND LEAVES THE SUSPEND OPEN, recorded refused and asked again
+// once askAgainEvery has passed: a host's capability changes with a restart or an upgrade.
+func TestASuspendItsHostCannotTakeIsAskedAgainLater(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndKeep, 0)
+	ctx := t.Context()
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	register := func(suspends bool) {
+		t.Helper()
+
+		if _, err := h.a.RegisterNode(ctx, alloc.NodeRegistration{
+			Name: host, Provider: config.ProviderFirecracker, VCPU: 8, Memory: 16 * config.GiB, WireMin: 12,
+			WireMax: nodeapi.Version, WireVersion: nodeapi.Version, RunsWorkspaces: true, BuildsGoldens: true,
+			SuspendsWorkspaces: suspends, GoldenStore: store,
+		}); err != nil {
+			t.Fatalf("RegisterNode: %v", err)
+		}
 	}
 
-	if _, err := h.a.BeginSuspend(ctx, ws.ID, again.Epoch); err != nil {
-		t.Fatalf("BeginSuspend: %v", err)
-	}
+	h.clock.set(slot)
+	h.pass(t)
+	ws := h.running(t, h.only(t))
 
+	h.clock.set(slot.Add(time.Minute))
 	h.pass(t)
 
-	if run = h.only(t); run.Suspension != schedule.SuspensionDone {
-		t.Errorf("a workspace suspending leaves the run's suspend %q, want done", run.Suspension)
+	register(false)
+
+	h.agents.set(Agent{Read: true, State: "working", At: slot.Add(3 * time.Minute)})
+	h.clock.set(slot.Add(62 * time.Minute))
+	h.pass(t)
+	h.pass(t)
+
+	if run := h.only(t); run.Outcome != schedule.OutcomeTimedOut || run.Suspension != schedule.SuspensionRefused {
+		t.Fatalf("on a host that cannot suspend the timed-out run is %+v, want its suspend refused", run)
+	}
+
+	register(true)
+
+	// NOT ASKED AGAIN BEFORE ITS TIME, then asked.
+	h.clock.set(slot.Add(65 * time.Minute))
+	h.pass(t)
+
+	if run := h.only(t); run.Suspension != schedule.SuspensionRefused {
+		t.Fatalf("before askAgainEvery the run's suspend is %q, want still refused", run.Suspension)
+	}
+
+	h.clock.set(slot.Add(62*time.Minute + askAgainEvery + time.Minute))
+	h.pass(t)
+
+	after, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if run := h.only(t); run.Suspension != schedule.SuspensionRequested || after.Request != workspace.RequestSuspend {
+		t.Errorf("once its host can suspend the run's suspend is %q and its workspace asks %q, want it asked",
+			run.Suspension, after.Request)
+	}
+}
+
+// A REMOVAL REFUSED BECAUSE ITS CHECKOUT COULD NOT BE READ IS COULD-NOT-TELL: never recorded
+// as a refusal, it is asked again once askAgainEvery has passed; only unsaved work refuses it.
+func TestAnUnreadRemovalIsAskedAgainLater(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndDestroy, 0)
+	ctx := t.Context()
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	ws := h.endRunning(t, slot, Agent{Read: true, State: "finished", At: slot.Add(3 * time.Minute)},
+		5*time.Minute)
+	h.pass(t)
+
+	run := h.only(t)
+	if run.Removal != schedule.RemovalRequested {
+		t.Fatalf("a finished destroy run's removal is %q, want asked", run.Removal)
+	}
+
+	asked, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.a.RefuseRemoval(ctx, ws.ID, asked.Epoch, workspace.RemovalUnread); err != nil {
+		t.Fatal(err)
+	}
+
+	h.clock.set(slot.Add(6 * time.Minute))
+	h.pass(t)
+
+	if run = h.only(t); run.Removal != "" || run.RemovalDetail != string(workspace.RemovalUnread) ||
+		!run.RemoveAfter.After(slot.Add(6*time.Minute)) {
+		t.Fatalf("after an unread refusal the run's removal is %q (%q), due %v; want due again later", run.Removal,
+			run.RemovalDetail, run.RemoveAfter)
+	}
+
+	h.clock.set(run.RemoveAfter.Add(time.Second))
+	h.pass(t)
+
+	after, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if run = h.only(t); run.Removal != schedule.RemovalRequested || !after.GuardedRemoval() {
+		t.Errorf("past its backoff the run's removal is %q and its workspace guarded %t, want asked again",
+			run.Removal, after.GuardedRemoval())
 	}
 }
 

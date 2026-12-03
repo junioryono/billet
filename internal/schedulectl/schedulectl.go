@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
@@ -83,8 +84,9 @@ type Controller struct {
 	log      *slog.Logger
 	now      func() time.Time
 	every    time.Duration
-	// reads is when each running run's agent was last read.
-	reads map[string]time.Time
+	// reads is when each running run's agent was last read, and asked when each refused
+	// suspend was last asked again.
+	reads, asked map[string]time.Time
 }
 
 // Option steers a controller, for internal/app and the harnesses.
@@ -125,6 +127,10 @@ const (
 	// fireEvery is how long a pass carries runs before it fires due slots again, so slow
 	// reads of some runs never make another schedule's slot miss its grace.
 	fireEvery = 5 * time.Second
+	// askAgainEvery is how often a suspend its host said it cannot carry out, and a removal
+	// whose checkout could not be read, are asked again: a host's capability, and a guest's
+	// answer, change with a restart, an upgrade or a moment.
+	askAgainEvery = 10 * time.Minute
 )
 
 // New is a schedule controller over d.
@@ -142,7 +148,7 @@ func New(d Deps, opts ...Option) (*Controller, error) {
 
 	c := &Controller{alloc: d.Alloc, proofs: d.Proofs, removals: d.Removals, agents: d.Agents, branches: d.Branches,
 		prs: d.PullRequests, settings: d.Settings, homes: d.Homes, log: log, now: time.Now, every: defaultInterval,
-		reads: map[string]time.Time{}}
+		reads: map[string]time.Time{}, asked: map[string]time.Time{}}
 
 	for _, opt := range opts {
 		opt(c)
@@ -197,7 +203,11 @@ func (c *Controller) Pass(ctx context.Context) error {
 				troubles = append(troubles, err)
 			}
 
-			runs, fired = append(runs[:i:i], append(more, runs[i:]...)...), c.now()
+			if len(more) > 0 {
+				runs = append(runs[:i:i], append(more, runs[i:]...)...)
+			}
+
+			fired = c.now()
 		}
 
 		if err := c.carry(ctx, runs[i]); err != nil && !errors.Is(err, alloc.ErrFenced) {
@@ -644,9 +654,11 @@ func (c *Controller) ending(ctx context.Context, run schedule.Run) error {
 // carryRemovals asks the guarded removal of every run's workspace whose removal is due, and
 // records what became of every removal asked.
 func (c *Controller) carryRemovals(ctx context.Context) error {
+	var troubles []error
+
 	due, err := c.alloc.DueScheduleRemovals(ctx, c.now())
 	if err != nil {
-		return fmt.Errorf("schedulectl: read the due removals: %w", err)
+		troubles = append(troubles, fmt.Errorf("schedulectl: read the due removals: %w", err))
 	}
 
 	for i := range due {
@@ -655,14 +667,14 @@ func (c *Controller) carryRemovals(ctx context.Context) error {
 
 	asked, err := c.alloc.AskedScheduleRemovals(ctx)
 	if err != nil {
-		return fmt.Errorf("schedulectl: read the removals asked: %w", err)
+		troubles = append(troubles, fmt.Errorf("schedulectl: read the removals asked: %w", err))
 	}
 
 	for i := range asked {
 		c.observeRemoval(ctx, asked[i])
 	}
 
-	return nil
+	return errors.Join(troubles...)
 }
 
 // carryRemoval asks one due removal, once. A removal this schedule already asked, or one the
@@ -691,7 +703,7 @@ func (c *Controller) carryRemoval(ctx context.Context, run schedule.Run) {
 		removal = schedule.RemovalRemoved
 	case ws.Request == workspace.RequestDestroy && ws.RequestedBy == by:
 		removal = schedule.RemovalRequested
-	case ws.RemovalRefusal != "":
+	case ws.RemovalRefusal != "" && definite(ws.RemovalRefusal):
 		removal, detail = schedule.RemovalRefused, string(ws.RemovalRefusal)
 	case ownersAct(run, ws):
 		removal = schedule.RemovalUnread
@@ -728,6 +740,18 @@ func (c *Controller) observeRemoval(ctx context.Context, run schedule.Run) {
 		removal = schedule.RemovalRemoved
 	case err != nil:
 		return
+	case ws.RemovalRefusal != "" && !definite(ws.RemovalRefusal):
+		// ITS CHECKOUT COULD NOT BE READ: could-not-tell, asked again once askAgainEvery has
+		// passed, never recorded as a refusal.
+		if _, err := c.alloc.MoveRun(ctx, run.ID, run.Epoch, func(r *schedule.Run) error {
+			r.Removal, r.RemovalDetail, r.RemoveAfter = "", string(ws.RemovalRefusal), c.now().Add(askAgainEvery)
+
+			return nil
+		}); err != nil && !errors.Is(err, alloc.ErrFenced) {
+			c.log.Warn("a scheduled run's unread removal was not recorded", "run", run.ID, "error", err)
+		}
+
+		return
 	case ws.RemovalRefusal != "":
 		removal, detail = schedule.RemovalRefused, string(ws.RemovalRefusal)
 	case ws.State == workspace.StateNeedsRecovery, ws.State == workspace.StateFailed:
@@ -761,18 +785,30 @@ func stopsItsAgent(o schedule.Outcome) bool {
 	return o == schedule.OutcomeTimedOut || o == schedule.OutcomeFailed
 }
 
-// carrySuspensions carries every open suspend, deciding from the workspace alone: one no
-// longer running on the run's compute is done, whoever stopped it; one running with a request
-// outstanding waits; one running with none is asked, again if a suspend asked before was
-// aborted; and only its host, in contact, saying it cannot suspend refuses it for good.
+// definite says a guarded removal's refusal is its guest's answer that the checkout holds
+// work that is nowhere else; every other refusal is a checkout that could not be read.
+func definite(r workspace.RemovalRefusal) bool {
+	return strings.HasPrefix(string(r), string(workspace.RemovalUnsaved))
+}
+
+// carrySuspensions carries every open suspend, deciding from the workspace alone: one
+// suspended, being or been removed, failed, recovering, or running on another compute is
+// done, whoever stopped it; one whose suspend or resume is under way, or that carries a
+// request, waits; one running with none is asked, again if a suspend asked before was
+// aborted; and one its host, in contact, said it cannot suspend is recorded refused and asked
+// again each askAgainEvery, since a host's capability changes with a restart or an upgrade.
 func (c *Controller) carrySuspensions(ctx context.Context) error {
 	open, err := c.alloc.OpenScheduleSuspensions(ctx)
 	if err != nil {
 		return fmt.Errorf("schedulectl: read the open suspends: %w", err)
 	}
 
+	now := c.now()
+	seen := make(map[string]bool, len(open))
+
 	for i := range open {
 		run := open[i]
+		seen[run.ID] = true
 
 		ws, err := c.alloc.Workspace(ctx, run.WorkspaceID)
 		if err != nil && !errors.Is(err, alloc.ErrWorkspaceNotFound) {
@@ -784,19 +820,22 @@ func (c *Controller) carrySuspensions(ctx context.Context) error {
 		var suspension schedule.Suspension
 
 		switch {
-		case errors.Is(err, alloc.ErrWorkspaceNotFound), ws.State != workspace.StateRunning, ownersAct(run, ws):
+		case errors.Is(err, alloc.ErrWorkspaceNotFound), stopped(run, ws):
 			suspension = schedule.SuspensionDone
-		case ws.Request != workspace.RequestNone:
+		case ws.State != workspace.StateRunning, ws.Request != workspace.RequestNone:
+			continue
+		case run.Suspension == schedule.SuspensionRefused && now.Sub(c.asked[run.ID]) < askAgainEvery:
 			continue
 		default:
+			c.asked[run.ID] = now
 			err := c.removals.Request(ctx, ws.ID, workspace.RequestSuspend, "schedule:"+run.ScheduleID)
 
 			switch {
 			case err == nil:
 				suspension = schedule.SuspensionRequested
 			case errors.Is(err, alloc.ErrHostCannot):
-				c.log.Warn("an ended run's workspace's suspend was refused by its host; its agent runs on in its "+
-					"owner's hands", "run", run.ID, "error", err)
+				c.log.Warn("an ended run's workspace's host says it cannot suspend it now; asked again later",
+					"run", run.ID, "error", err)
 
 				suspension = schedule.SuspensionRefused
 			default:
@@ -820,5 +859,24 @@ func (c *Controller) carrySuspensions(ctx context.Context) error {
 		}
 	}
 
+	for id := range c.asked {
+		if !seen[id] {
+			delete(c.asked, id)
+		}
+	}
+
 	return nil
+}
+
+// stopped says ws no longer runs the run's agent on the run's compute, whoever stopped it:
+// suspended, being or been removed, failed, recovering from its compute's end, or running on
+// another compute. A suspend or a resume under way is not yet either.
+func stopped(run schedule.Run, ws workspace.Workspace) bool {
+	switch ws.State {
+	case workspace.StateSuspended, workspace.StateDestroying, workspace.StateDestroyed, workspace.StateFailed,
+		workspace.StateNeedsRecovery:
+		return true
+	}
+
+	return run.ComputeID != "" && ws.CurrentCompute != "" && ws.CurrentCompute != run.ComputeID
 }

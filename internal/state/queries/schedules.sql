@@ -116,7 +116,7 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
        created_at
   FROM workspace_schedule_runs
- WHERE suspension IN ('due', 'requested')
+ WHERE suspension IN ('due', 'requested', 'refused')
  ORDER BY created_at, id;
 
 -- name: ListAskedWorkspaceScheduleRemovals :many
@@ -182,6 +182,11 @@ VALUES (@workspace_id, @prompt, @permission_mode, @created_at);
 -- Drop a workspace's task: its run ended before the workspace ran, so a launch sent after
 -- asks nothing.
 DELETE FROM workspace_tasks WHERE workspace_id = @workspace_id;
+
+-- name: FenceWorkspaceComputeUnsent :execrows
+-- Move a compute's epoch while no launch has claimed it, so a dispatch that read what its
+-- launch carries before this is fenced out and reads it again.
+UPDATE workspace_computes SET epoch = epoch + 1 WHERE id = @id AND phase = 'placed';
 
 -- name: ReadWorkspaceTask :one
 SELECT workspace_id, prompt, permission_mode, created_at

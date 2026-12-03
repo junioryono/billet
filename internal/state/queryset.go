@@ -744,6 +744,7 @@ type WriteOps interface {
 	SetWorkspaceScheduleRun(ctx context.Context, arg ledgerdb.SetWorkspaceScheduleRunParams) (int64, error)
 	InsertWorkspaceTask(ctx context.Context, arg ledgerdb.InsertWorkspaceTaskParams) error
 	DeleteWorkspaceTask(ctx context.Context, workspaceID string) error
+	FenceWorkspaceComputeUnsent(ctx context.Context, id string) (int64, error)
 	RecordBrowserSessionActivity(ctx context.Context, arg ledgerdb.RecordBrowserSessionActivityParams) (int64, error)
 	RecordNodeBrowserCapability(ctx context.Context, arg ledgerdb.RecordNodeBrowserCapabilityParams) error
 	InsertBrowserContext(ctx context.Context, arg ledgerdb.InsertBrowserContextParams) error

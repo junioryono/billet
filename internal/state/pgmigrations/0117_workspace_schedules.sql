@@ -116,7 +116,7 @@ CREATE INDEX workspace_schedule_runs_removal_idx ON workspace_schedule_runs(remo
 
 -- +billet:statement
 CREATE INDEX workspace_schedule_runs_suspension_idx ON workspace_schedule_runs(created_at, id)
-    WHERE suspension IN ('due', 'requested');
+    WHERE suspension IN ('due', 'requested', 'refused');
 -- +billet:end
 
 -- +billet:statement

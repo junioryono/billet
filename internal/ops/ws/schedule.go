@@ -393,16 +393,16 @@ func printRuns(w io.Writer, runs []apiwire.RunResponse) error {
 			session = strconv.Quote(r.SessionTitle) + " at " + r.SessionURL
 		}
 
-		workspace := orDash(r.WorkspaceName)
+		name := orDash(r.WorkspaceName)
 
 		switch r.Suspension {
 		case "requested", "done":
-			workspace += " (suspended, counts against your cap)"
+			name += " (suspended, counts against your cap)"
 		case "refused":
-			workspace += " (not suspended: its host cannot)"
+			name += " (not suspended yet: its host cannot now)"
 		}
 
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Slot, r.State, outcome, workspace, pr, session)
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Slot, r.State, outcome, name, pr, session)
 	}
 
 	return tw.Flush()

@@ -526,6 +526,57 @@ func TestARunStartsOneWorkspaceNamedForItsSlot(t *testing.T) {
 	}
 }
 
+// A RUN ENDED BEFORE ITS WORKSPACE RAN FENCES ITS UNSENT COMPUTE AND DROPS ITS TASK, in one
+// write: a dispatch that read the compute before is refused at its claim, so no launch carries
+// a prompt its run no longer bounds.
+func TestARunEndedBeforeItRanFencesItsUnsentLaunch(t *testing.T) {
+	t.Parallel()
+
+	a, clock, g, s := scheduled(t)
+	f := homed(t, a, g)
+
+	clock.set(time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC))
+
+	run, _, err := a.FireSlot(t.Context(), s.ID, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fired, err := a.Schedule(t.Context(), s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	started, ws, err := a.StartRun(t.Context(), run.ID, run.Epoch, ScheduledStart{
+		Owner: ProvedOwner{User: 583231, Organisation: 9919, Repository: 7777}, GoldenID: g.ID,
+		CreatedBy: "schedule:" + s.ID, ScheduleEpoch: fired.Epoch, Deadline: run.Slot.Add(15 * time.Minute)})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	// WHAT A DISPATCH READ BEFORE THE RUN ENDED.
+	read, err := a.WorkspaceCompute(t.Context(), ws.CurrentCompute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.MoveRun(t.Context(), started.ID, started.Epoch, func(r *schedule.Run) error {
+		r.State, r.Outcome, r.Reason = schedule.RunEnded, schedule.OutcomeFailed, schedule.ReasonStartTimeout
+
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.MarkComputeLaunching(t.Context(), read.ID, read.Epoch, "incarnation"); !errors.Is(err, ErrFenced) {
+		t.Errorf("a dispatch read before its run ended claimed its compute: %v, want fenced", err)
+	}
+
+	if _, _, found, err := a.WorkspaceTask(t.Context(), ws.ID); err != nil || found {
+		t.Errorf("the ended run's workspace still has its task (%t, %v)", found, err)
+	}
+}
+
 // A RUN ASKED NOW IS JUDGED BY ITS CALLER'S GUARD ON THE SCHEDULE AS ITS OWN TRANSACTION READS
 // IT: a refusal records no run, and a guard that admits records one.
 func TestARunAskedNowIsJudgedByItsGuardInItsOwnTransaction(t *testing.T) {

@@ -114,7 +114,7 @@ const (
 // Suspension is what became of the suspend that stops the agent of a run billet ended
 // before its agent finished, whose workspace stays: a closed set. A suspend stops the
 // workspace's VM, and its agent with it, keeping everything it did until its owner resumes
-// it. Due and requested stay open until the workspace proves it moot.
+// it. Due, requested and refused stay open until the workspace proves it moot.
 type Suspension string
 
 // The suspensions.
@@ -127,7 +127,7 @@ const (
 	// stopped it: its agent no longer runs there.
 	SuspensionDone Suspension = "done"
 	// SuspensionRefused is a suspend the workspace's host, in contact, said it cannot carry
-	// out: its agent runs on in its owner's hands.
+	// out now: its agent runs on, and the suspend is asked again while it stays open.
 	SuspensionRefused Suspension = "refused"
 )
 

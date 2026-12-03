@@ -99,6 +99,20 @@ func (q *Queries) DeleteWorkspaceTask(ctx context.Context, workspaceID string) e
 	return err
 }
 
+const fenceWorkspaceComputeUnsent = `-- name: FenceWorkspaceComputeUnsent :execrows
+UPDATE workspace_computes SET epoch = epoch + 1 WHERE id = $1 AND phase = 'placed'
+`
+
+// Move a compute's epoch while no launch has claimed it, so a dispatch that read what its
+// launch carries before this is fenced out and reads it again.
+func (q *Queries) FenceWorkspaceComputeUnsent(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, fenceWorkspaceComputeUnsent, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const insertWorkspaceSchedule = `-- name: InsertWorkspaceSchedule :exec
 
 INSERT INTO workspace_schedules
@@ -574,7 +588,7 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
        created_at
   FROM workspace_schedule_runs
- WHERE suspension IN ('due', 'requested')
+ WHERE suspension IN ('due', 'requested', 'refused')
  ORDER BY created_at, id
 `
 

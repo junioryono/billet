@@ -98,7 +98,7 @@ func TestAScheduleIsShownAsTheEditorReadsIt(t *testing.T) {
 		// THE WORKSPACES ITS RUNS SUSPENDED ARE LISTED, each counted against the cap.
 		"suspended:   nightly-20261202-0900 (each counts against your workspace cap",
 		"nightly-20261202-0900 (suspended, counts against your cap)",
-		"nightly-20261201-0900 (not suspended: its host cannot)"} {
+		"nightly-20261201-0900 (not suspended yet: its host cannot now)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the schedule is shown without %q:\n%s", want, out.String())
 		}
