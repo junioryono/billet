@@ -459,12 +459,15 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 		t.Fatalf("could not ask B's agent (%s): %s", status, out)
 	}
 
-	// ITS ANSWER IS WHAT FOLLOWS THE QUESTION in the pane, never the word A was told.
+	// ITS ANSWER IS WHAT FOLLOWS THE QUESTION in the pane, never the word A was told: judged
+	// in the guest, after the question's last appearance, so the pane's text never leaves it
+	// (a screen may show a sign-in's URL or code) and only the verdict comes back.
 	waitUntilWithin(t, 3*time.Minute, "B's agent to recall A's word", func() bool {
-		pane, status := shB.run(t, agentTmux+"capture-pane -p -t "+agentPane+" -S -200")
-		asked := strings.LastIndex(pane, "Question "+nonce)
+		verdict, status := shB.run(t, agentTmux+"capture-pane -p -t "+agentPane+" -S -200 | awk -v q='Question "+
+			nonce+"' -v m='"+marker+"' 'index($0, q) { asked = 1; told = 0 } asked && index($0, m) { told = 1 } "+
+			"END { print (told ? \"recalled\" : (asked ? \"asked\" : \"unasked\")) }'")
 
-		return status == "0" && asked >= 0 && strings.Contains(pane[asked:], marker)
+		return status == "0" && verdict == "recalled"
 	})
 
 	// AND ITS TURN IS IN A'S TRANSCRIPT: the conversation it continued is A's, not a memory
@@ -569,10 +572,11 @@ func signOutFrom(t *testing.T, ctx context.Context, p provider.Provider, first, 
 
 // guestDiagnosis is what a failed run keeps of a guest with an agent (#1037): the agent's
 // version, its tmux sessions, whether its pane is alive and what runs in it, the runner's
-// processes by name and the agent's own command line (billet's, carrying no credential), its
-// unit's state and journal (billet's own lines), the settle's marker, and the names of the
-// agent's debug logs. Never the pane's text, another process's command line or a debug log's
-// contents, any of which may show a sign-in's URL or code or a credential. Each section is
+// processes by name and how many agents run, its unit's state and the journal lines billet
+// and systemd wrote for it, the settle's marker, and the names of the agent's debug logs.
+// Never the pane's text, any process's command line, a line anything else in the unit
+// journaled, or a debug log's contents, any of which may show a sign-in's URL or code or a
+// credential. Each section is
 // bounded in time and size on its own, so one that stalls (a listing on the home's
 // filesystem) loses nothing printed before it. The guest's word.
 const guestDiagnosis = "" +
@@ -582,10 +586,11 @@ const guestDiagnosis = "" +
 	"diag 'the agent pane, its state' sudo -u runner tmux -S /run/billet/agent/tmux.sock list-panes -t " + agentPane +
 	" -F '#{pane_id} pid=#{pane_pid} dead=#{pane_dead} status=#{pane_dead_status} command=#{pane_current_command}'; " +
 	"diag 'the runner processes, by name' pgrep -l -u runner; " +
-	"diag 'the agent, its command line' pgrep -a -u runner -x claude; " +
+	"diag 'the agents running, counted' pgrep -c -u runner -x claude; " +
 	"diag 'the agent unit' sudo systemctl show billet-guest-coding-agent.service " +
 	"-p ActiveState -p SubState -p Result -p ExecMainStatus -p ExecMainExitTimestamp; " +
-	"diag 'its journal' sudo journalctl -u billet-guest-coding-agent.service -n 60 --no-pager -o short-precise; " +
+	"diag 'its journal, billet and systemd alone' sudo journalctl -u billet-guest-coding-agent.service " +
+	"-t billet -t systemd -n 60 --no-pager -o short-precise; " +
 	"diag 'the settle marker' sudo cat /run/billet/agent-settled; " +
 	"diag 'the agent debug logs, named' sudo ls -la --time-style=+%T /var/lib/billet/home/claude/debug"
 
