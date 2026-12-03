@@ -462,6 +462,22 @@ linters:
             - pkg: "os/exec"
               desc: "internal/application is words a ledger writer imports, and runs no program (#1025)."
 
+        # A SCHEDULE'S WORDS ARE A LEAF (#1321). The ledger writer fires and admits by
+        # them, the controller carries a run out in them and the API answers in them,
+        # so whatever this imported each would; the standard library only.
+        schedule:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/schedule/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/schedule$
+          deny:
+            - pkg: "net"
+              desc: "internal/schedule is words a ledger writer imports, and reaches no network (#1321)."
+            - pkg: "os/exec"
+              desc: "internal/schedule is words a ledger writer imports, and runs no program (#1321)."
+
         # A BROWSER SESSION'S WORDS ARE A LEAF (#1022). The ledger writer, the
         # controller that carries a session out and the API that answers it all name
         # one through internal/browser, so whatever it imported each would; the
