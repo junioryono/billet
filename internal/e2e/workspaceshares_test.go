@@ -265,7 +265,8 @@ func TestASharedWorkspaceIsSeenAndAttachedByRoleUntilRevoked(t *testing.T) {
 		t.Fatalf("a workspace not yet shared answered %d", got.StatusCode)
 	}
 
-	for _, share := range []string{`{"login":"hubot","role":"viewer"}`, `{"login":"monalisa","role":"collaborator"}`} {
+	for _, share := range []string{`{"login":"hubot","role":"viewer"}`,
+		`{"login":"monalisa","role":"collaborator","acknowledge_owner_access":true}`} {
 		got := b.api(octocat, http.MethodPut, shares, share)
 
 		var made apiwire.ShareResponse

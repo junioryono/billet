@@ -76,6 +76,20 @@ type attaches struct {
 	closeWait time.Duration
 }
 
+// attachShareRecheck is the longest a terminal on a share goes without GitHub asked again
+// whether its collaborator, and its owner, may still write (ADR-050).
+const attachShareRecheck = 5 * time.Minute
+
+// attachRecheckEvery is how often a terminal is asked again: the deployment's recheck, and
+// for a terminal on a share never less often than attachShareRecheck.
+func attachRecheckEvery(recheck time.Duration, shared bool) time.Duration {
+	if shared {
+		return min(recheck, attachShareRecheck)
+	}
+
+	return recheck
+}
+
 // WaitAttaches waits, until ctx ends, for every terminal being served to close: the
 // edge's stopping closes each with 1001, and a process that exits first would leave a
 // client no code.
@@ -452,7 +466,9 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 	// THE OWNER, AND THE SESSION, ASKED AGAIN while the terminal is open, as a request
 	// would be: GitHub's word on writing to the workspace, and on the person's sign-in.
 	wg.Go(func() {
-		tick := time.NewTicker(s.opts.Recheck)
+		// A TERMINAL ON A SHARE is asked again at least every five minutes, whatever the
+		// deployment's recheck, since it reaches the owner's sign-in and home for another.
+		tick := time.NewTicker(attachRecheckEvery(s.opts.Recheck, att.Shared))
 		defer tick.Stop()
 
 		for {

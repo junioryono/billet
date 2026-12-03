@@ -1155,3 +1155,23 @@ func TestACollaboratorsTerminalHoldsTwoPlaces(t *testing.T) {
 		}
 	}
 }
+
+// A TERMINAL ON A SHARE IS ASKED AGAIN AT LEAST EVERY FIVE MINUTES, whatever the deployment's
+// recheck; an owner's terminal keeps the deployment's.
+func TestATerminalOnAShareIsAskedAgainAtLeastEveryFiveMinutes(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		recheck time.Duration
+		shared  bool
+		want    time.Duration
+	}{
+		{12 * time.Hour, true, 5 * time.Minute},
+		{12 * time.Hour, false, 12 * time.Hour},
+		{time.Minute, true, time.Minute},
+	} {
+		if got := attachRecheckEvery(tc.recheck, tc.shared); got != tc.want {
+			t.Errorf("a recheck of %s, shared %t, is every %s, want %s", tc.recheck, tc.shared, got, tc.want)
+		}
+	}
+}

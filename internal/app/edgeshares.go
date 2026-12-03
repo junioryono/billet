@@ -344,7 +344,12 @@ func (e *edgeWorkspaces) ProveGrantee(ctx context.Context, ws workspace.Workspac
 		name: strings.ToLower(ws.Repository), write: write}
 
 	if ask.Fresh {
-		_, err := e.prove(ctx, ws, key, ask.Payer)
+		// A FRESH QUESTION IS BOUNDED as a shared one is: one GitHub answers late is never
+		// kept against a refusal heard meanwhile and forgotten.
+		asking, cancel := context.WithTimeout(ctx, grantProofBound)
+		defer cancel()
+
+		_, err := e.prove(asking, ws, key, ask.Payer)
 
 		return err
 	}

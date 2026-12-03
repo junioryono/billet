@@ -347,7 +347,7 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			share = apiwire.WorkspaceShare{Grantee: apiwire.GranteeWriters, Role: role}
 		}
 		writeJSON(w, http.StatusOK, apiwire.ShareResponse{Workspace: r.PathValue("id"), Share: share,
-			Notice: "A collaborator drives your agent on your sign-in and can read your home."})
+			Notice: workspace.ShareNotice})
 	})
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}/shares", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {

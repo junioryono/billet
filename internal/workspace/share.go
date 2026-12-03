@@ -145,11 +145,14 @@ func (s Shared) Still(kind GranteeKind, version string, act Action) bool {
 }
 
 // ShareNotice is what an owner is told whenever they share a workspace: a collaborator
-// reaches the guest as its user, where the owner's home and the owner's repository token
-// are.
-const ShareNotice = "A collaborator drives your agent on your sign-in and can read your home: their terminal " +
-	"runs as this workspace's user, beside your home and your repository token. Share as viewer to let someone " +
-	"see the workspace and its previews and nothing more."
+// reaches the guest as its user, where the owner's home, secrets and repository token are,
+// and what they leave there outlives revoking them.
+const ShareNotice = "A collaborator drives your agent on your sign-in, can read and write your home, and can " +
+	"read every secret this workspace receives; what they run or leave there keeps running after you revoke " +
+	"them. Their terminal runs as this workspace's user, beside your home, your secrets and your repository " +
+	"token. After revoking a collaborator, remove the workspace, or suspend and resume it, and review your " +
+	"home's agent settings and shell startup files. Share as viewer to let someone see the workspace and its " +
+	"previews and nothing more."
 
 // AgentSessionDoc is where claude.ai's sharing of an agent's own session is described; a
 // workspace's agent runs as a Remote Control session titled with its name. billet's share

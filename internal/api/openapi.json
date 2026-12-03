@@ -1139,6 +1139,10 @@
         "additionalProperties": false,
         "description": "ShareRequest is a share asked by a workspace's owner: whom it names, exactly one of a person by login or the writers, and the role it gives.",
         "properties": {
+          "acknowledge_owner_access": {
+            "description": "AcknowledgeOwnerAccess, true, is the owner's acknowledgement of what a collaborator reaches (workspace.ShareNotice), which a collaborator share requires; a viewer's needs none.",
+            "type": "boolean"
+          },
           "login": {
             "description": "Login is the person's GitHub login, resolved to GitHub's id once, here.",
             "type": "string"
@@ -1162,7 +1166,7 @@
         "description": "ShareResponse is a share made, changed or revoked.",
         "properties": {
           "notice": {
-            "description": "Notice is what a share means for its owner, said at every share made or changed: a collaborator drives their agent on their sign-in and can read their home.",
+            "description": "Notice is what a share means for its owner, said at every share made or changed: a collaborator drives their agent on their sign-in, can read and write their home and read the workspace's secrets, and what they leave there outlives revoking them.",
             "type": "string"
           },
           "revoked": {

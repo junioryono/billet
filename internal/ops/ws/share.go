@@ -22,9 +22,10 @@ func share(ctx context.Context, env cli.Env, args []string) error {
 	with := fs.String("with", "", "the GitHub login of the person to share it with")
 	writers := fs.Bool("writers", false, "share it with everyone GitHub says may write its repository")
 	role := fs.String("role", "", "viewer (the workspace and its previews) or collaborator (a terminal too, "+
-		"which drives your agent on your sign-in and can read your home)")
+		"which drives your agent on your sign-in, reads and writes your home and reads its secrets)")
+	yes := fs.Bool("yes", false, "acknowledge what a collaborator reaches; a collaborator share requires it")
 
-	usage := "billet ws share <workspace> (--with <login> | --writers) --role viewer|collaborator"
+	usage := "billet ws share <workspace> (--with <login> | --writers) --role viewer|collaborator [--yes]"
 
 	id, err := oneID(fs, args, usage)
 	if err != nil {
@@ -35,6 +36,14 @@ func share(ctx context.Context, env cli.Env, args []string) error {
 		return errors.New("usage: " + usage)
 	}
 
+	// A COLLABORATOR IS CHOSEN DELIBERATELY: the owner is told what they reach, and shares
+	// as one only with --yes.
+	if *role == string(workspace.RoleCollaborator) && !*yes {
+		fmt.Fprintln(env.Stdout, workspace.ShareNotice)
+
+		return errors.New("a collaborator share needs --yes, once you have read what a collaborator reaches")
+	}
+
 	cl, err := signedIn(ctx, env, *c.server)
 	if err != nil {
 		return err
@@ -42,7 +51,8 @@ func share(ctx context.Context, env cli.Env, args []string) error {
 
 	var out apiwire.ShareResponse
 	if err := cl.do(ctx, http.MethodPut, "/api/v1/workspaces/"+id+"/shares",
-		apiwire.ShareRequest{Login: *with, Writers: *writers, Role: *role}, &out); err != nil {
+		apiwire.ShareRequest{Login: *with, Writers: *writers, Role: *role,
+			AcknowledgeOwnerAccess: *role == string(workspace.RoleCollaborator) && *yes}, &out); err != nil {
 		return err
 	}
 

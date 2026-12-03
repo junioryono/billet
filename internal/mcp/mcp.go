@@ -107,7 +107,8 @@ type (
 		ID      string `json:"id" jsonschema:"the workspace's id, 32 lowercase hexadecimal digits"`
 		Login   string `json:"login,omitempty" jsonschema:"the GitHub login of the person to share it with; leave out with writers"`
 		Writers bool   `json:"writers,omitempty" jsonschema:"true shares it with everyone GitHub says may write its repository, each proved when they use it"`
-		Role    string `json:"role" jsonschema:"viewer (the workspace and its previews) or collaborator (a terminal too, which drives its agent on your sign-in and can read your home)"`
+		Role    string `json:"role" jsonschema:"viewer (the workspace and its previews) or collaborator (a terminal too, which drives its agent on your sign-in, reads and writes your home and reads the workspace's secrets)"`
+		Ack     bool   `json:"acknowledge_owner_access,omitempty" jsonschema:"true, and required, for a collaborator: the owner acknowledges a collaborator drives their agent on their sign-in, can read and write their home and read every secret the workspace receives, and that what they leave there keeps running after they are revoked"`
 	}
 	unshareArgs struct {
 		ID       string `json:"id" jsonschema:"the workspace's id, 32 lowercase hexadecimal digits"`
@@ -206,13 +207,16 @@ func tools(ops *api.WorkspaceOps) []tool {
 			}),
 		add(sdk.Tool{Name: "share_workspace", Description: "Share one of your workspaces with a person by their " +
 			"GitHub login, or with everyone who may write its repository, as viewer (the workspace and its " +
-			"previews) or collaborator (a terminal too). A collaborator drives your agent on your sign-in and can " +
-			"read your home. A person must have signed in to this control plane, and GitHub must say they may read " +
-			"the repository, or write it for a collaborator.",
+			"previews) or collaborator (a terminal too). A collaborator drives your agent on your sign-in, can read " +
+			"and write your home and read every secret the workspace receives, and what they leave there keeps " +
+			"running after they are revoked; a collaborator share needs acknowledge_owner_access, which only the " +
+			"person whose workspace it is should give. A person must have signed in to this control plane, and " +
+			"GitHub must say they may read the repository, or write it for a collaborator.",
 			Annotations: &sdk.ToolAnnotations{Title: "Share a workspace", DestructiveHint: boolPtr(true),
 				IdempotentHint: true, OpenWorldHint: boolPtr(true)}},
 			func(ctx context.Context, g *webauth.Grant, in shareArgs) (api.ShareResponse, *api.Refusal) {
-				return ops.Share(ctx, g, in.ID, api.ShareRequest{Login: in.Login, Writers: in.Writers, Role: in.Role})
+				return ops.Share(ctx, g, in.ID, api.ShareRequest{Login: in.Login, Writers: in.Writers, Role: in.Role,
+					AcknowledgeOwnerAccess: in.Ack})
 			}),
 		add(sdk.Tool{Name: "unshare_workspace", Description: "Revoke a share of one of your workspaces: the " +
 			"person's previews and terminals in it end at once.",

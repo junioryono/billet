@@ -573,6 +573,13 @@ func (o *WorkspaceOps) Share(ctx context.Context, g *webauth.Grant, id string, r
 			"role is viewer or collaborator"}
 	}
 
+	// A COLLABORATOR IS CHOSEN DELIBERATELY: what they reach is the owner's, and outlives
+	// revoking them, so the owner acknowledges it with each collaborator share.
+	if role == workspace.RoleCollaborator && !req.AcknowledgeOwnerAccess {
+		return apiwire.ShareResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
+			"a collaborator share sets acknowledge_owner_access to true: " + workspace.ShareNotice}
+	}
+
 	login, writers := req.Login, req.Writers
 	if writers == (login != "") {
 		return apiwire.ShareResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,

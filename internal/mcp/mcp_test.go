@@ -417,6 +417,11 @@ func TestAWorkspaceSharedThroughTheToolsIsSeenUntilItIsRevoked(t *testing.T) {
 		t.Errorf("the viewer's shared list is %+v", list.Workspaces)
 	}
 
+	// A COLLABORATOR IS CHOSEN DELIBERATELY: unacknowledged, refused, saying what is needed.
+	if res := call(t, me, "share_workspace", map[string]any{"id": mine, "login": "hubot", "role": "collaborator"}); !res.IsError || !strings.Contains(textOf(res), "acknowledge_owner_access") {
+		t.Errorf("an unacknowledged collaborator share: %+v", res)
+	}
+
 	// A VIEWER MAY NOT DO WHAT ONLY ITS OWNER MAY, and is told so.
 	if res := call(t, them, "suspend_workspace", map[string]any{"id": mine}); !res.IsError ||
 		!strings.Contains(textOf(res), "shared with you as a viewer") {
@@ -431,6 +436,13 @@ func TestAWorkspaceSharedThroughTheToolsIsSeenUntilItIsRevoked(t *testing.T) {
 	if res := call(t, them, "get_workspace", map[string]any{"id": mine}); !res.IsError ||
 		!strings.Contains(textOf(res), "no such workspace") {
 		t.Errorf("a revoked share still shows the workspace: %+v", res)
+	}
+
+	// ACKNOWLEDGED, a collaborator share is made.
+	structured(t, call(t, me, "share_workspace", map[string]any{"id": mine, "login": "hubot",
+		"role": "collaborator", "acknowledge_owner_access": true}), &shared)
+	if shared.Share.Role != "collaborator" {
+		t.Errorf("an acknowledged collaborator share answered %+v", shared)
 	}
 }
 

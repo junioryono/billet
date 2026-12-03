@@ -400,7 +400,10 @@ func TestAShareIsMadeOnGitHubsWordAndRevokedWithoutIt(t *testing.T) {
 		`{"role":"viewer"}`:                                http.StatusBadRequest,
 		`{"login":"nobody-at-all","role":"viewer"}`:        http.StatusNotFound,
 		// monalisa reads and does not write.
-		`{"login":"monalisa","role":"collaborator"}`: http.StatusForbidden,
+		`{"login":"monalisa","role":"collaborator","acknowledge_owner_access":true}`: http.StatusForbidden,
+		// A COLLABORATOR IS CHOSEN DELIBERATELY: one the owner did not acknowledge is refused.
+		`{"login":"hubot","role":"collaborator"}`:                                  http.StatusBadRequest,
+		`{"login":"hubot","role":"collaborator","acknowledge_owner_access":false}`: http.StatusBadRequest,
 	} {
 		if code, got := send(t, a, me, http.MethodPut, "/api/v1/workspaces/{id}/shares", target, body); code != want {
 			t.Errorf("%s: %d %s, want %d", body, code, got, want)
@@ -412,12 +415,13 @@ func TestAShareIsMadeOnGitHubsWordAndRevokedWithoutIt(t *testing.T) {
 	}
 
 	code, body := send(t, a, me, http.MethodPut, "/api/v1/workspaces/{id}/shares", target,
-		`{"login":"hubot","role":"collaborator"}`)
+		`{"login":"hubot","role":"collaborator","acknowledge_owner_access":true}`)
 
 	var made api.ShareResponse
 	if err := json.Unmarshal(body, &made); err != nil || code != http.StatusOK || made.Share.GitHubID != 2002 ||
-		made.Share.Role != "collaborator" || !strings.Contains(made.Notice, "drives your agent on your sign-in and can "+
-		"read your home") {
+		made.Share.Role != "collaborator" || !strings.Contains(made.Notice, "can read and write your home, and can "+
+		"read every secret this workspace receives; what they run or leave there keeps running after you revoke "+
+		"them") {
 		t.Fatalf("a share: %d %s", code, body)
 	}
 

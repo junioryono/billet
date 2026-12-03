@@ -28,7 +28,25 @@ func TestShareAndUnshareSayWhomTheyName(t *testing.T) {
 	senv := env
 	senv.Stdout = &said
 
-	if err := Run(t.Context(), senv, []string{"share", id, "--with", "hubot", "--role", "collaborator"}); err != nil {
+	// A COLLABORATOR WITHOUT --yes: the owner is told what one reaches, and nothing is sent.
+	err := Run(t.Context(), senv, []string{"share", id, "--with", "hubot", "--role", "collaborator"})
+	if err == nil || !strings.Contains(err.Error(), "--yes") || !strings.Contains(said.String(),
+		"can read and write your home") {
+		t.Fatalf("a collaborator share without --yes: %v, said %q", err, said.String())
+	}
+
+	e.mu.Lock()
+	sent := e.shared
+	e.mu.Unlock()
+
+	if sent != (apiwire.ShareRequest{}) {
+		t.Fatalf("a collaborator share without --yes sent %+v", sent)
+	}
+
+	said.Reset()
+
+	if err := Run(t.Context(), senv, []string{"share", id, "--with", "hubot", "--role", "collaborator",
+		"--yes"}); err != nil {
 		t.Fatalf("share: %v", err)
 	}
 
@@ -36,7 +54,7 @@ func TestShareAndUnshareSayWhomTheyName(t *testing.T) {
 	shared := e.shared
 	e.mu.Unlock()
 
-	if shared != (apiwire.ShareRequest{Login: "hubot", Role: "collaborator"}) {
+	if shared != (apiwire.ShareRequest{Login: "hubot", Role: "collaborator", AcknowledgeOwnerAccess: true}) {
 		t.Errorf("the share sent %+v", shared)
 	}
 

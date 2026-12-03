@@ -187,6 +187,10 @@ type ShareRequest struct {
 	// Role is viewer (the workspace and its previews) or collaborator (a terminal
 	// too, which drives its agent on the owner's sign-in).
 	Role string `json:"role"`
+	// AcknowledgeOwnerAccess, true, is the owner's acknowledgement of what a collaborator
+	// reaches (workspace.ShareNotice), which a collaborator share requires; a viewer's
+	// needs none.
+	AcknowledgeOwnerAccess bool `json:"acknowledge_owner_access,omitempty"`
 }
 
 // ShareResponse is a share made, changed or revoked.
@@ -196,7 +200,8 @@ type ShareResponse struct {
 	// Revoked says the share was revoked; a share made or changed is false.
 	Revoked bool `json:"revoked"`
 	// Notice is what a share means for its owner, said at every share made or changed:
-	// a collaborator drives their agent on their sign-in and can read their home.
+	// a collaborator drives their agent on their sign-in, can read and write their home and
+	// read the workspace's secrets, and what they leave there outlives revoking them.
 	Notice string `json:"notice,omitempty"`
 }
 
