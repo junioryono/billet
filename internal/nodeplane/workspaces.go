@@ -272,6 +272,14 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceClone)
 	}
 
+	// AN APPLICATION'S BUILD, ITS POLL AND ITS TOKEN ONLY TO A PROCESS THAT KNOWS THEM
+	// (VersionApplicationGolden, #518): an older one would build the image alone, which a
+	// golden recording an application must never be.
+	if body.Application != nil || kind == nodeapi.CommandGoldenHeld ||
+		body.Deliveries.Has(nodeapi.DeliveryGoldenBuildToken) {
+		pend.minWire = max(pend.minWire, nodeapi.VersionApplicationGolden)
+	}
+
 	if fence.MinWire > pend.minWire {
 		pend.minWire = fence.MinWire
 	}
@@ -418,14 +426,28 @@ func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 
 func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
 	deliveries := body.Deliveries
-	carries := nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver
+	carries := nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver ||
+		kind == nodeapi.CommandGoldenHeld
 
 	switch {
 	case kind == nodeapi.CommandWorkspaceDeliver && len(deliveries) == 0:
 		return "delivers nothing"
 	case !carries && len(deliveries) > 0:
-		return fmt.Sprintf("carries %d deliveries, and only a workspace's start or a deliver carries any",
-			len(deliveries))
+		return fmt.Sprintf("carries %d deliveries, and only a workspace's start, a deliver or a golden build's poll "+
+			"carries any", len(deliveries))
+	}
+
+	// AN APPLICATION ONLY ON ITS BUILD AND ITS BUILD'S POLLS (#518), whole, and every poll
+	// names the one it asks about: the token it carries is held to its repository.
+	switch {
+	case body.Application != nil && kind != nodeapi.CommandGoldenBuild && kind != nodeapi.CommandGoldenHeld:
+		return "names an application, and only a golden build or its poll does"
+	case body.Application != nil:
+		if err := body.Application.Check(); err != nil {
+			return fmt.Sprintf("names an application that is refused: %v", err)
+		}
+	case kind == nodeapi.CommandGoldenHeld:
+		return "names no application, and a golden build's poll asks about one"
 	}
 
 	kinds := make(map[string]bool, len(deliveries))
@@ -445,6 +467,16 @@ func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 
 		if d.Kind == nodeapi.DeliveryRepositoryToken && !strings.EqualFold(d.Repository, body.Repository) {
 			return fmt.Sprintf("carries a token for %s to a workspace of %s", d.Repository, body.Repository)
+		}
+
+		// A BUILD'S TOKEN ON A BUILD'S POLL ALONE, and a poll carries nothing else: a workspace's
+		// guest is never handed a build's token, nor a build's guest a workspace's delivery.
+		switch {
+		case (d.Kind == nodeapi.DeliveryGoldenBuildToken) != (kind == nodeapi.CommandGoldenHeld):
+			return fmt.Sprintf("carries a delivery of kind %s, and a golden build's token rides its poll alone", d.Kind)
+		case d.Kind == nodeapi.DeliveryGoldenBuildToken && !strings.EqualFold(d.Repository, body.Application.Repository):
+			return fmt.Sprintf("carries a build's token for %s to a build of %s", d.Repository,
+				body.Application.Repository)
 		}
 	}
 
