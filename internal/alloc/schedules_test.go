@@ -577,6 +577,56 @@ func TestARunEndedBeforeItRanFencesItsUnsentLaunch(t *testing.T) {
 	}
 }
 
+// A LAUNCH ALREADY CLAIMED IS NEVER FENCED BY ITS RUN'S END: the fence moves only a compute no
+// launch has claimed, so a start already under way is proved as any is.
+func TestARunsEndLeavesAClaimedLaunchAlone(t *testing.T) {
+	t.Parallel()
+
+	a, clock, g, s := scheduled(t)
+	f := homed(t, a, g)
+
+	clock.set(time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC))
+
+	run, _, err := a.FireSlot(t.Context(), s.ID, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fired, err := a.Schedule(t.Context(), s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	started, ws, err := a.StartRun(t.Context(), run.ID, run.Epoch, ScheduledStart{
+		Owner: ProvedOwner{User: 583231, Organisation: 9919, Repository: 7777}, GoldenID: g.ID,
+		CreatedBy: "schedule:" + s.ID, ScheduleEpoch: fired.Epoch, Deadline: run.Slot.Add(15 * time.Minute)})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	cmp, err := a.WorkspaceCompute(t.Context(), ws.CurrentCompute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, err := a.MarkComputeLaunching(t.Context(), cmp.ID, cmp.Epoch, "incarnation")
+	if err != nil {
+		t.Fatalf("MarkComputeLaunching: %v", err)
+	}
+
+	if _, err := a.MoveRun(t.Context(), started.ID, started.Epoch, func(r *schedule.Run) error {
+		r.State, r.Outcome, r.Reason = schedule.RunEnded, schedule.OutcomeFailed, schedule.ReasonStartTimeout
+
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.MarkComputeRunning(t.Context(), cmp.ID, claimed); err != nil {
+		t.Errorf("a launch claimed before its run ended could not be proved running: %v", err)
+	}
+}
+
 // A RUN ASKED NOW IS JUDGED BY ITS CALLER'S GUARD ON THE SCHEDULE AS ITS OWN TRANSACTION READS
 // IT: a refusal records no run, and a guard that admits records one.
 func TestARunAskedNowIsJudgedByItsGuardInItsOwnTransaction(t *testing.T) {

@@ -96,8 +96,8 @@ func TestAScheduleIsShownAsTheEditorReadsIt(t *testing.T) {
 		"Then open a PR.", "https://github.com/acme/test/pull/42",
 		`"nightly-20261203-0900" at https://claude.ai/code`,
 		// THE WORKSPACES ITS RUNS SUSPENDED ARE LISTED, each counted against the cap.
-		"suspended:   nightly-20261202-0900 (each counts against your workspace cap",
-		"nightly-20261202-0900 (suspended, counts against your cap)",
+		"suspended:   nightly-20261202-0900 (stopped by their runs; each still suspended counts against",
+		"nightly-20261202-0900 (stopped by its run; a suspended one counts against your cap)",
 		"nightly-20261201-0900 (not suspended yet: its host cannot now)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the schedule is shown without %q:\n%s", want, out.String())

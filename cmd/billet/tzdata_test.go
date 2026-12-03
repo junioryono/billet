@@ -11,9 +11,10 @@ import (
 	"time"
 )
 
-// THE BINARY CARRIES ITS OWN ZONE DATABASE (#1321): a non-UTC zone loads with ZONEINFO unset,
-// and the binary's own files import time/tzdata, so a host without zoneinfo, which this
-// machine's own database would otherwise hide, still reads every schedule's zone.
+// THE BINARY CARRIES ITS OWN ZONE DATABASE (#1321): the binary's own files import time/tzdata,
+// so a host without zoneinfo still reads every schedule's zone. The import is the proof; the
+// loads with ZONEINFO unset hold only that the zones the docs name read as they should, since
+// this machine's own database would answer them too.
 func TestTheBinaryCarriesItsOwnZoneDatabase(t *testing.T) {
 	t.Setenv("ZONEINFO", "")
 

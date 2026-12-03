@@ -131,6 +131,10 @@ const (
 	// whose checkout could not be read, are asked again: a host's capability, and a guest's
 	// answer, change with a restart, an upgrade or a moment.
 	askAgainEvery = 10 * time.Minute
+	// unreadFor bounds how long after its run's end a removal whose checkout could not be read
+	// is asked again: each ask freezes a checkout its owner may be working in, so past it the
+	// refusal is recorded, and a run that stops its agent suspends it.
+	unreadFor = time.Hour
 )
 
 // New is a schedule controller over d.
@@ -705,6 +709,9 @@ func (c *Controller) carryRemoval(ctx context.Context, run schedule.Run) {
 		removal = schedule.RemovalRequested
 	case ws.RemovalRefusal != "" && definite(ws.RemovalRefusal):
 		removal, detail = schedule.RemovalRefused, string(ws.RemovalRefusal)
+	case ws.State == workspace.StateSuspending, ws.State == workspace.StateResuming:
+		// UNDER WAY, whoever asked it: decided from what it leaves.
+		return
 	case ownersAct(run, ws):
 		removal = schedule.RemovalUnread
 	case ws.State == workspace.StateCreating, ws.State == workspace.StateRunning && ws.Request != workspace.RequestNone:
@@ -740,11 +747,17 @@ func (c *Controller) observeRemoval(ctx context.Context, run schedule.Run) {
 		removal = schedule.RemovalRemoved
 	case err != nil:
 		return
-	case ws.RemovalRefusal != "" && !definite(ws.RemovalRefusal):
+	case ws.RemovalRefusal != "" && !definite(ws.RemovalRefusal) && c.now().Sub(run.EndedAt) < unreadFor:
 		// ITS CHECKOUT COULD NOT BE READ: could-not-tell, asked again once askAgainEvery has
 		// passed, never recorded as a refusal.
+		// AND A RUN BILLET ENDED BEFORE ITS AGENT FINISHED STOPS ITS AGENT MEANWHILE, in the
+		// same write: the guest may have started it again to settle the removal.
 		if _, err := c.alloc.MoveRun(ctx, run.ID, run.Epoch, func(r *schedule.Run) error {
 			r.Removal, r.RemovalDetail, r.RemoveAfter = "", string(ws.RemovalRefusal), c.now().Add(askAgainEvery)
+
+			if stopsItsAgent(r.Outcome) && r.Suspension == "" {
+				r.Suspension = schedule.SuspensionDue
+			}
 
 			return nil
 		}); err != nil && !errors.Is(err, alloc.ErrFenced) {
@@ -869,13 +882,15 @@ func (c *Controller) carrySuspensions(ctx context.Context) error {
 }
 
 // stopped says ws no longer runs the run's agent on the run's compute, whoever stopped it:
-// suspended, being or been removed, failed, recovering from its compute's end, or running on
-// another compute. A suspend or a resume under way is not yet either.
+// suspended, being or been removed, failed, recovering from its compute's proved end, or
+// running on another compute. A suspend or a resume under way is not yet either.
 func stopped(run schedule.Run, ws workspace.Workspace) bool {
 	switch ws.State {
-	case workspace.StateSuspended, workspace.StateDestroying, workspace.StateDestroyed, workspace.StateFailed,
-		workspace.StateNeedsRecovery:
+	case workspace.StateSuspended, workspace.StateDestroying, workspace.StateDestroyed, workspace.StateFailed:
 		return true
+	case workspace.StateNeedsRecovery:
+		// ONLY ONCE ITS COMPUTE IS PROVED ENDED: one still held may run its agent yet.
+		return ws.CurrentCompute == ""
 	}
 
 	return run.ComputeID != "" && ws.CurrentCompute != "" && ws.CurrentCompute != run.ComputeID

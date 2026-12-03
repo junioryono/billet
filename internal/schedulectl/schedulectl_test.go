@@ -1076,9 +1076,16 @@ func TestAnUnreadRemovalIsAskedAgainLater(t *testing.T) {
 	h.pass(t)
 
 	if run = h.only(t); run.Removal != "" || run.RemovalDetail != string(workspace.RemovalUnread) ||
-		!run.RemoveAfter.After(slot.Add(6*time.Minute)) {
-		t.Fatalf("after an unread refusal the run's removal is %q (%q), due %v; want due again later", run.Removal,
-			run.RemovalDetail, run.RemoveAfter)
+		!run.RemoveAfter.Equal(slot.Add(6*time.Minute).Add(10*time.Minute)) {
+		t.Fatalf("after an unread refusal the run's removal is %q (%q), due %v; want due again in ten minutes",
+			run.Removal, run.RemovalDetail, run.RemoveAfter)
+	}
+
+	h.clock.set(run.RemoveAfter.Add(-time.Second))
+	h.pass(t)
+
+	if before, err := h.a.Workspace(ctx, ws.ID); err != nil || before.Request != workspace.RequestNone {
+		t.Fatalf("before its backoff the workspace asks %q (%v), want nothing", before.Request, err)
 	}
 
 	h.clock.set(run.RemoveAfter.Add(time.Second))
@@ -1121,5 +1128,174 @@ func TestARunEndedBeforeItsWorkspaceRanTakesItsTask(t *testing.T) {
 
 	if _, _, found, err := h.a.WorkspaceTask(ctx, run.WorkspaceID); err != nil || found {
 		t.Errorf("an ended run's workspace still has its task (%t, %v), want none", found, err)
+	}
+}
+
+// A TIMED-OUT RUN WHOSE REMOVAL COULD NOT READ ITS CHECKOUT STOPS ITS AGENT MEANWHILE: the
+// guest may have started the agent again to settle the removal, so its suspend is due in the
+// same write that puts the removal off.
+func TestAnUnreadRemovalOfATimedOutRunSuspendsItsWorkspaceMeanwhile(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndDestroy, 0)
+	ctx := t.Context()
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	ws := h.endRunning(t, slot, Agent{Read: true, State: "working", At: slot.Add(3 * time.Minute)}, 62*time.Minute)
+	h.pass(t)
+
+	if run := h.only(t); run.Outcome != schedule.OutcomeTimedOut || run.Removal != schedule.RemovalRequested {
+		t.Fatalf("a timed-out destroy run is %+v, want its removal asked", run)
+	}
+
+	asked, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.a.RefuseRemoval(ctx, ws.ID, asked.Epoch, workspace.RemovalUnreadAgentRestarted); err != nil {
+		t.Fatal(err)
+	}
+
+	h.clock.set(slot.Add(63 * time.Minute))
+	h.pass(t)
+
+	after, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if run := h.only(t); run.Removal != "" || run.Suspension != schedule.SuspensionRequested ||
+		after.Request != workspace.RequestSuspend {
+		t.Errorf("after an unread refusal the timed-out run's removal is %q, its suspend %q, its workspace asks %q; "+
+			"want the removal put off and the suspend asked", run.Removal, run.Suspension, after.Request)
+	}
+}
+
+// A REMOVAL DUE WHILE ITS WORKSPACE IS SUSPENDING WAITS, whoever asked the suspend, and is
+// asked once a suspend that aborted leaves the workspace running again.
+func TestADueRemovalWaitsOnASuspendUnderWay(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndKeepHours, 1)
+	ctx := t.Context()
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	ws := h.endRunning(t, slot, Agent{Read: true, State: "finished", At: slot.Add(3 * time.Minute)},
+		5*time.Minute)
+	h.pass(t)
+
+	run := h.only(t)
+	if run.State != schedule.RunEnded || run.RemoveAfter.IsZero() {
+		t.Fatalf("the kept run is %+v, want ended with its removal due later", run)
+	}
+
+	// ITS OWNER SUSPENDS IT JUST BEFORE ITS HOURS PASS.
+	if err := h.req.Request(ctx, ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
+		t.Fatal(err)
+	}
+
+	asked, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gen, err := h.a.BeginSuspend(ctx, ws.ID, asked.Epoch)
+	if err != nil {
+		t.Fatalf("BeginSuspend: %v", err)
+	}
+
+	h.clock.set(run.RemoveAfter.Add(time.Minute))
+	h.pass(t)
+
+	if run = h.only(t); run.Removal != "" {
+		t.Fatalf("a removal due while its workspace suspends reads %q, want still due", run.Removal)
+	}
+
+	suspending, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.a.AbortSuspend(ctx, ws.ID, suspending.Epoch, gen.ID, true, "the node could not suspend it"); err != nil {
+		t.Fatalf("AbortSuspend: %v", err)
+	}
+
+	h.pass(t)
+
+	after, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if run = h.only(t); run.Removal != schedule.RemovalRequested || !after.GuardedRemoval() {
+		t.Errorf("once the suspend aborted the run's removal is %q and its workspace guarded %t, want asked",
+			run.Removal, after.GuardedRemoval())
+	}
+}
+
+// WHAT IS A STOPPED AGENT: a workspace suspended, being or been removed, failed, recovering
+// from its compute's proved end, or running on another compute; never one whose suspend or
+// resume is under way, nor one recovering that still holds the run's compute.
+func TestWhatIsAStoppedAgent(t *testing.T) {
+	t.Parallel()
+
+	run := schedule.Run{ComputeID: "c1"}
+
+	for name, c := range map[string]struct {
+		ws   workspace.Workspace
+		want bool
+	}{
+		"running on its compute":    {workspace.Workspace{State: workspace.StateRunning, CurrentCompute: "c1"}, false},
+		"suspending":                {workspace.Workspace{State: workspace.StateSuspending, CurrentCompute: "c1"}, false},
+		"resuming":                  {workspace.Workspace{State: workspace.StateResuming}, false},
+		"creating":                  {workspace.Workspace{State: workspace.StateCreating, CurrentCompute: "c1"}, false},
+		"recovering, compute held":  {workspace.Workspace{State: workspace.StateNeedsRecovery, CurrentCompute: "c1"}, false},
+		"recovering, compute ended": {workspace.Workspace{State: workspace.StateNeedsRecovery}, true},
+		"suspended":                 {workspace.Workspace{State: workspace.StateSuspended}, true},
+		"being removed":             {workspace.Workspace{State: workspace.StateDestroying}, true},
+		"removed":                   {workspace.Workspace{State: workspace.StateDestroyed}, true},
+		"failed":                    {workspace.Workspace{State: workspace.StateFailed}, true},
+		"running on another":        {workspace.Workspace{State: workspace.StateRunning, CurrentCompute: "c2"}, true},
+	} {
+		if got := stopped(run, c.ws); got != c.want {
+			t.Errorf("%s: stopped %t, want %t", name, got, c.want)
+		}
+	}
+}
+
+// A REMOVAL WHOSE CHECKOUT STAYS UNREADABLE IS ASKED AGAIN ONLY FOR A WHILE: each ask freezes a
+// checkout its owner may be working in, so an hour after its run ended the refusal is recorded.
+func TestAnUnreadRemovalIsRecordedOnceItsWhileHasPassed(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndDestroy, 0)
+	ctx := t.Context()
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	ws := h.endRunning(t, slot, Agent{Read: true, State: "finished", At: slot.Add(3 * time.Minute)},
+		5*time.Minute)
+	h.pass(t)
+
+	run := h.only(t)
+	if run.Removal != schedule.RemovalRequested {
+		t.Fatalf("a finished destroy run's removal is %q, want asked", run.Removal)
+	}
+
+	asked, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.a.RefuseRemoval(ctx, ws.ID, asked.Epoch, workspace.RemovalUnread); err != nil {
+		t.Fatal(err)
+	}
+
+	h.clock.set(run.EndedAt.Add(61 * time.Minute))
+	h.pass(t)
+
+	if run = h.only(t); run.Removal != schedule.RemovalRefused || run.RemovalDetail != string(workspace.RemovalUnread) {
+		t.Errorf("an hour after its run ended an unread removal reads %q (%q), want recorded refused", run.Removal,
+			run.RemovalDetail)
 	}
 }
