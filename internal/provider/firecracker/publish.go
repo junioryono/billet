@@ -342,6 +342,12 @@ func (p *Provider) recordCaptureGeneration(ctx context.Context, goldens GoldenRo
 			"golden build's captures may; launch the golden build again", j.id, len(res.Captures))
 	}
 
+	// ONLY WHERE THE CLONE WAS MADE (#1285), before a generation is chosen or its guest paused:
+	// what the capture settles, flushes and publishes is that clone's.
+	if err := p.rootStoreHolds(ctx, j.id, res); err != nil {
+		return "", fmt.Errorf("firecracker: capture %s: %w", j.id, err)
+	}
+
 	if err := removeGenerations(ctx, goldens, j.id, res.Captures); err != nil {
 		return "", fmt.Errorf("firecracker: capture %s: %w", j.id, err)
 	}
@@ -410,6 +416,54 @@ func (p *Provider) removeCaptureGenerations(ctx context.Context, j jail, res res
 	}
 
 	return removeGenerations(ctx, disk, j.id, res.Captures)
+}
+
+// rootStoreHolds answers nil when a teardown of the jail id's root disk acts where its
+// record says the disk was made (#1285). Elsewhere, or where that cannot be told, keeps the
+// jail for a person to decide; a jail whose record names none is judged as it was before
+// stores were recorded.
+func (p *Provider) rootStoreHolds(ctx context.Context, id string, res resources) error {
+	if res.RootStore == "" {
+		return nil
+	}
+
+	stores, ok := p.disk.(RootStores)
+	if !ok {
+		return fmt.Errorf("firecracker: %s's root disk was made in %s, and this node's root disk cannot say where "+
+			"it is kept now, so its jail is kept for a person to decide", id, res.RootStore)
+	}
+
+	if err := stores.RootStoreHolds(ctx, id, res.RootStore); err != nil {
+		return fmt.Errorf("firecracker: %s's root disk was made in %s, and is not let go of here; its jail is kept "+
+			"for a person to decide: %w", id, res.RootStore, err)
+	}
+
+	return nil
+}
+
+// markRootDiscarded records in j's record that its root disk, and what its microVM held of its
+// store, is let go of: a Destroy after it skips all of it, rather than ask a store configured
+// since and act there by name. A record that cannot be written (a filesystem out of inodes)
+// does not stop the jail's removal, which may free what it needs; a Destroy after a removal
+// that also failed lets go of it again, as one did before this was recorded.
+func (p *Provider) markRootDiscarded(j jail, res *resources) {
+	// THE RECORD AS IT IS NOW, its flag the one change: a launch's unwind holds the copy it
+	// started with, and what its restore wrote since stays.
+	current, err := claimedResources(j, *res)
+	if err != nil {
+		p.log.Warn("could not read a microVM's record to say its root disk is discarded; a Destroy after a "+
+			"removal that fails lets go of it again", "runner", j.id, "error", err)
+
+		return
+	}
+
+	*res = current
+	res.RootDiscarded = j.id
+
+	if err := p.writeResources(j, *res); err != nil {
+		p.log.Warn("could not record that a microVM's root disk is discarded; a Destroy after a removal that "+
+			"fails lets go of it again", "runner", j.id, "error", err)
+	}
 }
 
 // removeGenerations removes each of generations from the root disk clone name.

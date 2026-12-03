@@ -1148,3 +1148,51 @@ func TestASharedFileThatCannotBeOpenedWithoutItsDiskIsLeft(t *testing.T) {
 			goldens, err)
 	}
 }
+
+// A ROOT DISK'S STORE IS ASKED OF THE CLUSTER AT EVERY LAUNCH AND EVERY TEARDOWN (#1285): a
+// configuration replaced under a running process sends every command to the cluster it names,
+// so a launch records, and a teardown judges, the cluster it is asking now.
+func TestARootDisksStoreIsAskedOfTheClusterEachTime(t *testing.T) {
+	t.Parallel()
+
+	f := newGoldenFake()
+	f.answer["fsid"] = answering("", errors.New("ceph: timed out"))
+	c := goldenFakeClient(t, f)
+
+	if _, err := c.RootStoreID(t.Context()); err == nil {
+		t.Fatal("a store whose fsid could not be read was named")
+	}
+
+	const (
+		a = "ceph:56ce464e-972e-11f1-8000-7cc255e29d6d/billet-cache"
+		b = "ceph:11111111-972e-11f1-8000-7cc255e29d6d/billet-cache"
+	)
+
+	f.answer["fsid"] = answering("56ce464e-972e-11f1-8000-7cc255e29d6d\n", nil)
+
+	if got, err := c.RootStoreID(t.Context()); err != nil || got != a {
+		t.Fatalf("RootStoreID = %q, %v, want %s", got, err, a)
+	}
+
+	// THE CLUSTER ANSWERS ANOTHER NOW: a launch records it, and a teardown sees it.
+	f.answer["fsid"] = answering("11111111-972e-11f1-8000-7cc255e29d6d\n", nil)
+
+	if got, err := c.RootStoreID(t.Context()); err != nil || got != b {
+		t.Fatalf("RootStoreID after the cluster changed = %q, %v, want %s", got, err, b)
+	}
+
+	if err := c.RootStoreHolds(t.Context(), "billet-0123456789abcdef", a); err == nil {
+		t.Fatal("a teardown held in a store the cluster no longer is")
+	}
+
+	if err := c.RootStoreHolds(t.Context(), "billet-0123456789abcdef", b); err != nil {
+		t.Fatalf("a teardown in the store the cluster is did not hold: %v", err)
+	}
+
+	// AND AGAIN WITH NO LAUNCH BETWEEN: a teardown asks the cluster itself.
+	f.answer["fsid"] = answering("56ce464e-972e-11f1-8000-7cc255e29d6d\n", nil)
+
+	if err := c.RootStoreHolds(t.Context(), "billet-0123456789abcdef", b); err == nil {
+		t.Fatal("a teardown held on the answer a launch was given, not the cluster's now")
+	}
+}

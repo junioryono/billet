@@ -117,6 +117,19 @@ type RootDisk interface {
 	GenerationGone(err error) bool
 }
 
+// RootStores is a root disk that names where its clones are made (#1285): a jail records it
+// before its clone, and a teardown acts on the clone, its capture's generations, its
+// checkout or its fork's view only where the disk says that record still holds, never in a
+// store, or on a disk, a node was configured with since.
+type RootStores interface {
+	// RootStoreID names where a new clone is made: never empty.
+	RootStoreID(ctx context.Context) (string, error)
+	// RootStoreHolds answers nil when a teardown of the clone name, recorded as made in
+	// recorded, acts where it was made; an error when it would act elsewhere, or that could
+	// not be told.
+	RootStoreHolds(ctx context.Context, name, recorded string) error
+}
+
 // Provider launches one Firecracker microVM per job.
 type Provider struct {
 	log   *slog.Logger
@@ -273,7 +286,10 @@ type Provider struct {
 	// recovery tests can prove that a failed removal retains its retry authority.
 	removeCgroupFn   func(jail) error
 	removeCgroupAtFn func(string, jail) error
-	procMountsPath   string
+	// removeJailFn is a teardown's removal of a jail, a seam so a test can prove that one
+	// that would not go keeps the claims it names (#1284).
+	removeJailFn   func(jail) error
+	procMountsPath string
 
 	// bootWait bounds how long Launch waits for a VMM to answer its own API.
 	bootWait time.Duration
@@ -535,6 +551,7 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 		releaseBound: releaseTimeout,
 	}
 	p.removeCgroupFn = p.removeCgroup
+	p.removeJailFn = jail.remove
 	p.runningVMM = func(ctx context.Context, j jail, res resources) (*os.File, error) {
 		return apiPeerExecutable(ctx, j.socket(), res.UID)
 	}
@@ -945,6 +962,28 @@ func (p *Provider) start(
 	kernel, err := p.kernelFor(ctx, spec.Image)
 	if err != nil {
 		return nil, errors.Join(err, p.unwindBeforeClone(ctx, j, res))
+	}
+
+	// THE STORE THE CLONE IS MADE IN, RECORDED BEFORE IT IS (#1285), so a teardown by a node
+	// configured since with another store keeps the jail rather than discard there. One that
+	// cannot be read refuses the launch: a clone it cannot name is one a teardown could not
+	// judge.
+	if stores, ok := p.disk.(RootStores); ok {
+		id, err := stores.RootStoreID(ctx)
+		if err == nil && id == "" {
+			err = errors.New("the disk named none")
+		}
+
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("firecracker: name the store %s's root disk is made in: %w",
+				spec.Name, err), p.unwindBeforeClone(ctx, j, res))
+		}
+
+		res.RootStore = id
+
+		if err := p.writeResources(j, res); err != nil {
+			return nil, errors.Join(err, p.unwindBeforeClone(ctx, j, res))
+		}
 	}
 
 	cloneStarted := time.Now()
@@ -2331,50 +2370,28 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 		failures = append(failures, err)
 	}
 
-	// A WORKSPACE'S CHECKOUT IS LET GO OF, never discarded: the VMM that had it open is
-	// proved gone, and the volume is the workspace's until DiscardWorkspace. A mapping
-	// that would not go keeps the jail, which names it, for a later Destroy to retry.
-	if err := p.releaseCheckout(ctx, res); err != nil {
-		failures = append(failures, err)
+	// WHAT IT HELD OF ITS STORE, unless a Destroy before this one let go of it all and could not
+	// then remove the jail: that is done, and asked again of a store configured since, would be
+	// done there by name.
+	if res.RootDiscarded != id {
+		if err := p.releaseStorage(ctx, j, id, &res); err != nil {
+			failures = append(failures, err)
 
-		return errors.Join(failures...)
-	}
-
-	// A FORK'S VIEW TOO (#1150), which only the VMM proved gone read: its clone is removed,
-	// and one that would not go keeps the jail, which names it, for a later Destroy.
-	if err := p.releaseForkView(ctx, j, &res); err != nil {
-		failures = append(failures, err)
-
-		return errors.Join(failures...)
-	}
-
-	// A CAPTURE'S GENERATION BEFORE THE DISK, by the name the record holds, so the clone
-	// the discard moves to the trash carries no snapshot the trash would refuse it for
-	// (#1267); one that would not go keeps the jail, as a discard that fails does.
-	if err := p.removeCaptureGenerations(ctx, j, res); err != nil {
-		failures = append(failures, err)
-
-		return errors.Join(failures...)
-	}
-
-	// BEFORE REMOVING THE JAIL OR ITS CLAIMS. The jail is the durable evidence
-	// that this lease still owns a root clone. If Ceph is unavailable and the
-	// discard fails, retaining it makes List report the lease and gives a later
-	// Destroy something to find and retry. Removing it first turns the clone into
-	// pool space no inventory can attribute.
-	if err := p.disk.DiscardRoot(ctx, id); err != nil {
-		failures = append(failures,
-			fmt.Errorf("firecracker: discard the root disk of %s: %w", id, err))
-
-		return errors.Join(failures...)
+			return errors.Join(failures...)
+		}
 	}
 
 	// PAST A FAILED TAP REMOVAL, deliberately, unlike the stop above. The VMM is
 	// already gone by here, so the remaining steps are reclaiming things rather than
 	// acting on live compute — and stopping at the first would leave a mapped block
 	// device behind because a network device would not go.
-	if err := j.remove(); err != nil {
+	//
+	// BUT NOT PAST A JAIL THAT WOULD NOT GO (#1284): it still names its uid and its tap, so
+	// its claims are kept for the Destroy that removes it.
+	if err := p.removeJailFn(j); err != nil {
 		failures = append(failures, err)
+
+		return errors.Join(failures...)
 	}
 
 	// AFTER THE JAIL. Releasing a claim while the jail still names it would let
@@ -2396,6 +2413,53 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 	p.log.Info("destroyed a microVM", "runner", id)
 
 	return p.releaseLifecycle(id)
+}
+
+// releaseStorage lets go of what a jail's microVM held of its store, its VMM proved gone: its
+// workspace's checkout, its fork's view, its capture's generations and its root disk, each
+// only where its record says the disk was made (#1285), and marks the disk discarded in the
+// record. The first that would not go keeps the jail, which names it, for a later Destroy.
+func (p *Provider) releaseStorage(ctx context.Context, j jail, id string, res *resources) error {
+	// ONLY WHERE THE ROOT DISK WAS MADE (#1285), before anything of the store is let go of: a
+	// node configured since with another cluster, pool or root disk would discard a clone,
+	// or forget a fork's view, there, find it absent, and let the jail go while the clone
+	// stays with nothing naming it. One it cannot tell keeps the jail too.
+	if err := p.rootStoreHolds(ctx, j.id, *res); err != nil {
+		return err
+	}
+
+	// A WORKSPACE'S CHECKOUT IS LET GO OF, never discarded: the VMM that had it open is
+	// proved gone, and the volume is the workspace's until DiscardWorkspace. A mapping
+	// that would not go keeps the jail, which names it, for a later Destroy to retry.
+	if err := p.releaseCheckout(ctx, *res); err != nil {
+		return err
+	}
+
+	// A FORK'S VIEW TOO (#1150), which only the VMM proved gone read: its clone is removed,
+	// and one that would not go keeps the jail, which names it, for a later Destroy.
+	if err := p.releaseForkView(ctx, j, res); err != nil {
+		return err
+	}
+
+	// A CAPTURE'S GENERATION BEFORE THE DISK, by the name the record holds, so the clone
+	// the discard moves to the trash carries no snapshot the trash would refuse it for
+	// (#1267); one that would not go keeps the jail, as a discard that fails does.
+	if err := p.removeCaptureGenerations(ctx, j, *res); err != nil {
+		return err
+	}
+
+	// BEFORE REMOVING THE JAIL OR ITS CLAIMS. The jail is the durable evidence
+	// that this lease still owns a root clone. If Ceph is unavailable and the
+	// discard fails, retaining it makes List report the lease and gives a later
+	// Destroy something to find and retry. Removing it first turns the clone into
+	// pool space no inventory can attribute.
+	if err := p.disk.DiscardRoot(ctx, id); err != nil {
+		return fmt.Errorf("firecracker: discard the root disk of %s: %w", id, err)
+	}
+
+	p.markRootDiscarded(j, res)
+
+	return nil
 }
 
 // discardWith releases the root disk and reports it alongside whatever else failed.
@@ -2694,7 +2758,7 @@ func (p *Provider) unwindBeforeClone(ctx context.Context, j jail, res resources)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.bootWait)
 	defer cancel()
 
-	if err := j.remove(); err != nil {
+	if err := p.removeJailFn(j); err != nil {
 		return err
 	}
 	if err := p.syncDir(filepath.Dir(j.dir())); err != nil {
@@ -2781,7 +2845,14 @@ func (p *Provider) unwind(
 	// both the launch and this cleanup fail; preserving the owner marker and claims
 	// is what turns that from an unattributable RBD orphan into retryable custody.
 	// A launch captures nothing, so its record names no capture's generation; one that
-	// did is removed first all the same, as Destroy removes it.
+	// did is removed first all the same, as Destroy removes it. ONLY IN THE STORE THE CLONE
+	// WAS MADE IN (#1285).
+	if err := p.rootStoreHolds(ctx, j.id, res); err != nil {
+		failures = append(failures, err)
+
+		return errors.Join(failures...)
+	}
+
 	if err := p.removeCaptureGenerations(ctx, j, res); err != nil {
 		failures = append(failures, err)
 
@@ -2795,8 +2866,17 @@ func (p *Provider) unwind(
 		return errors.Join(failures...)
 	}
 
-	if err := j.remove(); err != nil {
+	// ONLY WHAT IT LET GO OF: an unwind lets go of no checkout and no fork's view, so a record
+	// naming either is left for the Destroy that does.
+	if res.Checkout == "" && res.ForkView == "" {
+		p.markRootDiscarded(j, &res)
+	}
+
+	// A JAIL THAT WOULD NOT GO KEEPS ITS CLAIMS (#1284), for the Destroy that removes it.
+	if err := p.removeJailFn(j); err != nil {
 		failures = append(failures, err)
+
+		return errors.Join(failures...)
 	}
 
 	// AFTER THE JAIL, because releasing a claim while the jail still names it would

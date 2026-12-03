@@ -28,6 +28,7 @@ var (
 	_ firecracker.GoldenRootDisk   = cephRootDisk{}
 	_ firecracker.GoldenFileStore  = cephRootDisk{}
 	_ firecracker.WorkspaceVolumes = cephRootDisk{}
+	_ firecracker.RootStores       = cephRootDisk{}
 )
 
 // ReclaimGolden reclaims builder's golden, answering the store's refusal of one still
