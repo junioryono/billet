@@ -16,7 +16,11 @@ import (
 func TestAStopAnsweredWithNothingOfItsHomeIsUnanswered(t *testing.T) {
 	t.Parallel()
 
-	for name, unsettled := range map[string]string{"nothing said": "", "a reason outside the set": "lost"} {
+	for name, tc := range map[string]struct{ unsettled, want string }{
+		"nothing said":             {"", nodeapi.HomePending},
+		"a reason outside the set": {"lost", nodeapi.HomeUnanswered},
+	} {
+		unsettled := tc.unsettled
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -26,13 +30,13 @@ func TestAStopAnsweredWithNothingOfItsHomeIsUnanswered(t *testing.T) {
 			passes(t, ctl, 2)
 
 			wire.mu.Lock()
-			wire.homeSettled, wire.homeUnsettled = false, unsettled
+			wire.homeSilent, wire.homeUnsettled = unsettled == "", unsettled
 			wire.mu.Unlock()
 
 			removeWorkspace(t, ctl, a, first.ID)
 
-			if got := workspaceRow(t, a, first.ID).HomeUnsettled; got != nodeapi.HomeUnanswered {
-				t.Fatalf("a stop answered with %q of its home recorded %q, want unanswered", unsettled, got)
+			if got := workspaceRow(t, a, first.ID).HomeUnsettled; got != tc.want {
+				t.Fatalf("a stop answered with %q of its home recorded %q, want %q", unsettled, got, tc.want)
 			}
 		})
 	}
@@ -45,14 +49,18 @@ func TestARefusedRemovalSaysWhatItsNodeDidWithItsAgent(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		answer nodeapi.WorkspaceResult
-		want   workspace.RemovalRefusal
+		answer        nodeapi.WorkspaceResult
+		want          workspace.RemovalRefusal
+		before, after string
 	}{
 		"started again": {nodeapi.WorkspaceResult{CheckoutUnsaved: true, AgentRestarted: true},
-			workspace.RemovalUnsavedAgentRestarted},
+			workspace.RemovalUnsavedAgentRestarted, "sync", "sync"},
 		"stopped": {nodeapi.WorkspaceResult{CheckoutUnread: true, AgentNotRestarted: true},
-			workspace.RemovalUnreadAgentStopped},
-		"never ended": {nodeapi.WorkspaceResult{CheckoutUnsaved: true}, workspace.RemovalUnsaved},
+			workspace.RemovalUnreadAgentStopped, "sync", "sync"},
+		"never ended": {nodeapi.WorkspaceResult{CheckoutUnsaved: true}, workspace.RemovalUnsaved, "sync", "sync"},
+		// AN EARLIER ASK'S PLACEHOLDER IS NEVER KEPT: nothing stopped then either.
+		"after a lost answer": {nodeapi.WorkspaceResult{CheckoutUnsaved: true}, workspace.RemovalUnsaved,
+			nodeapi.HomePending, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -63,7 +71,7 @@ func TestARefusedRemovalSaysWhatItsNodeDidWithItsAgent(t *testing.T) {
 			first := createdWorkspace(t, ctl, a, "first")
 			passes(t, ctl, 2)
 
-			if err := a.SetHomeUnsettled(ctx, first.ID, "sync"); err != nil {
+			if err := a.SetHomeUnsettled(ctx, first.ID, tc.before); err != nil {
 				t.Fatal(err)
 			}
 
@@ -85,9 +93,9 @@ func TestARefusedRemovalSaysWhatItsNodeDidWithItsAgent(t *testing.T) {
 					row.RemovalRefusal, row.State, tc.want)
 			}
 
-			if row.HomeUnsettled != "sync" {
-				t.Fatalf("a removal that stopped nothing left the home recorded %q, want what it was, sync",
-					row.HomeUnsettled)
+			if row.HomeUnsettled != tc.after {
+				t.Fatalf("a removal that stopped nothing left the home recorded %q, want %q", row.HomeUnsettled,
+					tc.after)
 			}
 		})
 	}
@@ -103,15 +111,11 @@ func TestEitherHolderUnsettledRefusesAResume(t *testing.T) {
 		t.Run(unsettled, func(t *testing.T) {
 			t.Parallel()
 
-			ctl, a, wire := conversationController(t, &renamedAccess{})
+			ctl, a, _ := conversationController(t, &renamedAccess{})
 			ctx := t.Context()
 
 			first := createdWorkspace(t, ctl, a, "first")
 			passes(t, ctl, 2)
-
-			wire.mu.Lock()
-			wire.homeSettled = true
-			wire.mu.Unlock()
 
 			removeWorkspace(t, ctl, a, first.ID)
 

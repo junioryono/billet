@@ -330,6 +330,8 @@ func DescribeHomeUnsettled(why string) string {
 		return "its home could not be written back"
 	case "no_agent":
 		return "its guest had no agent to settle"
+	case "pending":
+		return "what its stop did was never answered"
 	default:
 		return "its guest did not answer"
 	}

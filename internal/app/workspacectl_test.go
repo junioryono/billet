@@ -74,10 +74,11 @@ type scriptedWire struct {
 	// probes is what every EFS homes probe answers, nil for every target the probe names
 	// reached.
 	probes []nodeapi.HomeProbeTarget
-	// homeSettled and homeUnsettled are what every destroy and suspend naming a home answers
-	// of its settlement (#1316): settled on its guest's word, or unsettled for a reason.
-	homeSettled   bool
+	// homeUnsettled is what every destroy and suspend naming a home answers of its settlement
+	// (#1316): settled, as a current node's guest does, when empty, unsettled for its reason
+	// otherwise; and homeSilent answers nothing of it, as a node that asked nothing.
 	homeUnsettled string
+	homeSilent    bool
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -225,7 +226,7 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	case nodeapi.CommandWorkspaceSuspend:
 		res.Workspace.Stopped = true
 		if body.Home != nil {
-			res.Workspace.HomeSettled, res.Workspace.HomeUnsettled = w.homeSettled, w.homeUnsettled
+			res.Workspace.HomeSettled, res.Workspace.HomeUnsettled = !w.homeSilent && w.homeUnsettled == "", w.homeUnsettled
 		}
 		res.Workspace.Generation = &nodeapi.GenerationEvidence{
 			Workspace: body.Workspace, Generation: body.Generation, Source: body.Compute,
@@ -241,7 +242,7 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	case nodeapi.CommandWorkspaceDestroy:
 		res.Workspace.Stopped = !w.stopUnproved
 		if body.Home != nil {
-			res.Workspace.HomeSettled, res.Workspace.HomeUnsettled = w.homeSettled, w.homeUnsettled
+			res.Workspace.HomeSettled, res.Workspace.HomeUnsettled = !w.homeSilent && w.homeUnsettled == "", w.homeUnsettled
 		}
 	case nodeapi.CommandWorkspaceDestroySaved:
 		switch {

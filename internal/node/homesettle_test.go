@@ -176,3 +176,96 @@ func TestABackendThatCannotSettleAHomeIsTooOld(t *testing.T) {
 			res.Workspace, res.Error)
 	}
 }
+
+// settlingSuspender is a backend that suspends and settles a home, recording each act.
+type settlingSuspender struct {
+	*suspendingHost
+
+	syncErr error
+	acts    []string
+}
+
+func (h *settlingSuspender) note(act string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.acts = append(h.acts, act)
+}
+
+func (h *settlingSuspender) SettleHome(context.Context, string) error {
+	h.note("settle")
+
+	return nil
+}
+
+func (h *settlingSuspender) SyncHome(context.Context, string) error {
+	h.note("sync")
+
+	return h.syncErr
+}
+
+func (h *settlingSuspender) ResumeAgent(context.Context, string) error {
+	h.note("resume-agent")
+
+	return nil
+}
+
+func (h *settlingSuspender) SuspendWorkspace(context.Context, string, string) (provider.GenerationEvidence,
+	provider.Teardown, error,
+) {
+	h.note("suspend")
+
+	return provider.GenerationEvidence{}, provider.TeardownStopped, nil
+}
+
+// A SUSPEND WRITES ITS HOME BACK AND KEEPS ITS AGENT (#1316): the guest is asked to sync,
+// never to settle, before the suspend, and the answer says what became of the home.
+func TestASuspendSyncsItsHomeAndNeverEndsItsAgent(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		syncErr   error
+		settled   bool
+		unsettled string
+	}{
+		"synced":   {settled: true},
+		"unsynced": {syncErr: &provider.HomeUnsettled{Why: provider.UnsettledSync}, unsettled: provider.UnsettledSync},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			fake, compute := aWorkspaceVMM()
+			fake.kind = config.ProviderFirecracker
+			host := &settlingSuspender{suspendingHost: &suspendingHost{launchingHost: &launchingHost{fakeProvider: fake}},
+				syncErr: tc.syncErr}
+
+			a, node := newAllocatorWithHost(t)
+			ledger := workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}
+			records := filepath.Join(t.TempDir(), "homes")
+			r := New(ledger, node, &fakeJIT{setID: 7}, host, nil,
+				WithHomes(map[string]HomeAttacher{config.HomesCephFS: &recordingHomes{records: records}}, records))
+
+			cmd := nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker,
+				Workspace: strings.Repeat("b", workspace.IDLength), Generation: strings.Repeat("d", workspace.IDLength),
+				Home: aNamedHome()}
+
+			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceSuspend, cmd, false)
+			if !res.OK {
+				t.Fatalf("the suspend answered %s", res.Error)
+			}
+
+			host.mu.Lock()
+			acts := strings.Join(host.acts, ",")
+			host.mu.Unlock()
+
+			if acts != "sync,suspend" {
+				t.Fatalf("a suspend asked the backend %q, want its home synced and then the suspend", acts)
+			}
+
+			if res.Workspace.HomeSettled != tc.settled || res.Workspace.HomeUnsettled != tc.unsettled {
+				t.Fatalf("a suspend answered settled %v unsettled %q, want %v %q", res.Workspace.HomeSettled,
+					res.Workspace.HomeUnsettled, tc.settled, tc.unsettled)
+			}
+		})
+	}
+}

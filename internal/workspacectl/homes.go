@@ -83,9 +83,12 @@ func WithHomes(h Homes) Option { return func(c *Controller) { c.homes = h } }
 // recorded later either, and it holds no proof of a stop.
 func (c *Computes) recordHome(ctx context.Context, id string, cmp workspace.Compute, home *nodeapi.HomeDelivery,
 	wire int, res *nodeapi.WorkspaceResult,
-) {
-	if cmp.Kind != workspace.KindWorkspace || home == nil || id == "" || res == nil {
-		return
+) error {
+	// AN ANSWER IS RECORDED THOUGH NO HOME WAS NAMED: the node settles from its own record of
+	// one, which a deployment that no longer names homes still holds.
+	answered := res != nil && (res.HomeSettled || res.HomeUnsettled != "")
+	if cmp.Kind != workspace.KindWorkspace || id == "" || res == nil || (home == nil && !answered) {
+		return nil
 	}
 
 	var why string
@@ -101,7 +104,7 @@ func (c *Computes) recordHome(ctx context.Context, id string, cmp workspace.Comp
 			why = nodeapi.HomeUnanswered
 		}
 	default:
-		return
+		return nil
 	}
 
 	if why != "" {
@@ -109,24 +112,30 @@ func (c *Computes) recordHome(ctx context.Context, id string, cmp workspace.Comp
 			"its last writes is could-not-tell", "workspace", id, "compute", cmp.ID, "node", cmp.Node, "reason", why)
 	}
 
-	c.setHome(ctx, id, cmp, why)
+	return c.ledger.SetHomeUnsettled(ctx, id, why)
 }
 
-// homeUnanswered records workspace id's home unanswered before a stop of cmp that names it
-// is asked (#1316), so an answer lost after the VMM stopped leaves could-not-tell, never what
+// homeUnanswered records workspace id's home pending before a stop of cmp that names it is
+// asked (#1316), so an answer lost after the VMM stopped leaves could-not-tell, never what
 // was recorded before: what the node answers replaces it.
 func (c *Computes) homeUnanswered(ctx context.Context, id string, cmp workspace.Compute, home *nodeapi.HomeDelivery) {
 	if cmp.Kind != workspace.KindWorkspace || home == nil || id == "" {
 		return
 	}
 
-	c.setHome(ctx, id, cmp, nodeapi.HomeUnanswered)
+	c.setHome(ctx, id, cmp, nodeapi.HomePending)
 }
 
 // keepHome puts back what workspace ws's home held recorded before a removal that stopped
-// nothing, which homeUnanswered replaced while it was asked.
+// nothing, which homeUnanswered replaced while it was asked: never the placeholder itself,
+// which a removal asked before and not answered left, since nothing stopped then either.
 func (c *Computes) keepHome(ctx context.Context, ws workspace.Workspace) {
-	c.setHome(ctx, ws.ID, workspace.Compute{}, ws.HomeUnsettled)
+	kept := ws.HomeUnsettled
+	if kept == nodeapi.HomePending {
+		kept = ""
+	}
+
+	c.setHome(ctx, ws.ID, workspace.Compute{}, kept)
 }
 
 // setHome writes why for workspace id, logging a write that fails: it holds no proof of a

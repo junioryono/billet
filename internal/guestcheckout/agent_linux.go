@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,8 @@ type SystemdAgent struct {
 	// Marker is the file a settle leaves for the agent's start to refuse by, SettledMarker
 	// by default.
 	Marker string
+	// syncDir writes back a directory's filesystem, syncfs unless a test says otherwise.
+	syncDir func(dir string) error
 }
 
 // marker is a's settle marker.
@@ -52,11 +55,18 @@ const pollEvery = 100 * time.Millisecond
 func (a SystemdAgent) End(ctx context.Context) error {
 	// THE MARKER FIRST, so a start queued at boot that runs after this answered never starts
 	// the writer again before the VMM is stopped.
-	if err := os.WriteFile(a.marker(), nil, 0o644); err != nil { //nolint:gosec // G306: root's, read by root's start
+	until := strconv.FormatInt(time.Now().Add(SettledFor).Unix(), 10)
+	if err := os.WriteFile(a.marker(), []byte(until+"\n"), 0o644); err != nil { //nolint:gosec // G306: root's, read by root's start
 		return fmt.Errorf("guestcheckout: leave the settle's marker: %w", err)
 	}
 
+	// NO AGENT RUNNING: the marker still holds a start queued at boot back, and says the
+	// settle ended nothing, so a refused removal starts nothing either.
 	if empty, err := a.ended(); err == nil && empty {
+		if err := os.WriteFile(a.marker(), []byte(until+" "+settledIdle+"\n"), 0o644); err != nil { //nolint:gosec // G306: as above
+			return fmt.Errorf("guestcheckout: leave the settle's marker: %w", err)
+		}
+
 		return nil
 	}
 
@@ -133,6 +143,11 @@ func (a SystemdAgent) Sync(ctx context.Context) error {
 
 	// THE WHOLE OF IT IN THE BOUNDED GOROUTINE, the home's mount check too: a stat of a home
 	// whose cluster stopped answering hangs as a sync would.
+	syncDir := a.syncDir
+	if syncDir == nil {
+		syncDir = syncfs
+	}
+
 	go func() {
 		defer syncing.Unlock()
 
@@ -142,11 +157,11 @@ func (a SystemdAgent) Sync(ctx context.Context) error {
 		errs = append(errs, err)
 
 		if mounted {
-			errs = append(errs, syncfs(a.Home))
+			errs = append(errs, syncDir(a.Home))
 		}
 
 		// THE CHECKOUT IS NOT OPTIONAL: one that cannot be opened is no sync of it.
-		errs = append(errs, syncfs(a.Checkout))
+		errs = append(errs, syncDir(a.Checkout))
 
 		done <- errors.Join(errs...)
 	}()
@@ -201,9 +216,23 @@ func isMountPoint(dir string) (bool, error) {
 // oneshot that remains active (exited) once its processes were ended, which a start takes as
 // done. Its start resumes the conversation it began, once, when the agent ends at once.
 func (a SystemdAgent) Start(ctx context.Context) error {
-	// THE MARKER GONE FIRST, or the start would refuse itself.
+	// NO MARKER, OR ONE SAYING THE SETTLE FOUND NO AGENT, IS NO SETTLE THAT ENDED THE AGENT
+	// (the settle leaves it before its SIGTERM): a healthy agent, or one its owner stopped,
+	// is never restarted for one. The marker goes first otherwise, or the start would refuse
+	// itself.
+	raw, err := os.ReadFile(a.marker())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("guestcheckout: read the settle's marker: %w", err)
+	}
+
 	if err := os.Remove(a.marker()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("guestcheckout: remove the settle's marker: %w", err)
+	}
+
+	if fields := strings.Fields(string(raw)); len(fields) > 1 && fields[1] == settledIdle {
+		return nil
 	}
 
 	//nolint:gosec // G204: systemctl by the absolute path the service was started with, and the unit it names.

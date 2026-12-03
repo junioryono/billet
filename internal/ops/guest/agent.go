@@ -373,6 +373,10 @@ func parseAgentRequest(raw []byte) (agentRequest, error) {
 // unit's own cgroup, which a oneshot unit that remains keeps, never the guest's agent's,
 // which systemd ends with the agent. A session already there is the agent already
 // started, and is left as it is.
+// settledMarker is the settle's marker the start refuses by; a variable so a test names its
+// own.
+var settledMarker = guestcheckout.SettledMarker
+
 func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest agent start", env.Stdout)
 
@@ -406,11 +410,11 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 
 	// NOT WHILE ITS HOME IS SETTLED FOR A STOP (#1316): a start queued at boot that runs after
 	// the settle answered would start the writer again before the VMM is stopped.
-	if _, err := os.Stat(guestcheckout.SettledMarker); err == nil {
-		return errors.New("billet guest agent start: this workspace's home was settled for its VM's stop, so its " +
-			"agent is not started; a refused removal starts it again")
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("billet guest agent start: whether the home was settled for a stop: %w", err)
+	// Past its deadline, no stop is under way for that settle, and the agent starts: a
+	// refused removal whose start again never reached the guest leaves the marker behind.
+	if until, held := guestcheckout.SettledUntil(settledMarker, time.Now()); held {
+		return fmt.Errorf("billet guest agent start: this workspace's home was settled for its VM's stop, so its "+
+			"agent is not started before %s; a refused removal starts it again", until.UTC().Format(time.RFC3339))
 	}
 
 	account, err := agentAccount(c.user)

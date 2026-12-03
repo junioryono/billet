@@ -462,22 +462,28 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 	}
 
 	// ITS OWNER'S HOME NAMED, so its node writes it back before the capture, keeping its
-	// agent (#1316): only to a process that settles one, since an older one refuses a suspend
-	// naming a home. A hint, as a destroy's is: one that cannot be read now goes without.
-	var home *nodeapi.HomeDelivery
+	// agent (#1316): sent only to a process that settles one, since an older one refuses a
+	// suspend naming a home, and recorded as a destroy's is either way. A hint: one that
+	// cannot be read now goes without, and what becomes of it is could-not-tell.
+	home, err := c.namedHome(ctx, cmp, target.Wire)
+	if err != nil {
+		c.log.Warn("a suspend goes without naming its home, which could not be read", "compute", cmp.ID,
+			"error", err)
 
-	if target.Wire >= nodeapi.VersionHomeSettle {
-		named, err := c.namedHome(ctx, cmp, target.Wire)
-		if err != nil {
-			c.log.Warn("a suspend goes without naming its home, which could not be read", "compute", cmp.ID,
-				"error", err)
-		}
+		home = nil
 
-		home = named
+		c.setHome(ctx, ws.ID, cmp, nodeapi.HomeUnanswered)
 	}
 
+	sent := home
+	if target.Wire < nodeapi.VersionHomeSettle {
+		sent = nil
+	}
+
+	c.homeUnanswered(ctx, ws.ID, cmp, sent)
+
 	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, nodeapi.WorkspaceCommand{
-		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Generation: gen.ID, Home: home,
+		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Generation: gen.ID, Home: sent,
 	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
 	if err != nil {
 		return err
@@ -522,7 +528,9 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 		return nil
 	}
 
-	c.recordHome(ctx, ws.ID, cmp, home, target.Wire, res.Workspace)
+	if err := c.recordHome(ctx, ws.ID, cmp, home, target.Wire, res.Workspace); err != nil {
+		return err
+	}
 
 	return c.alloc.MarkComputeGone(ctx, cmp.ID, cmp.Epoch, workspace.ProofTeardownStopped, "")
 }

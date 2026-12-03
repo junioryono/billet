@@ -1181,6 +1181,9 @@ type WorkspaceResult struct {
 const (
 	HomeUnanswered = "unanswered"
 	HomeTooOld     = "too_old"
+	// HomePending is the control plane's own: a stop naming a home asked, whose answer has
+	// not been read. Never a node's.
+	HomePending = "pending"
 )
 
 // HomeUnsettledReasons are the reasons a home is unsettled, provider's closed set.

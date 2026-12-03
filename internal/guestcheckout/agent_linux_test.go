@@ -27,7 +27,9 @@ func fakeSystemctl(t *testing.T, cgroup string, ends bool) (string, string) {
 		end = `[ "$1" = kill ] && printf 'populated 0\nfrozen 0\n' >'` + filepath.Join(cgroup, "cgroup.events") + `'`
 	}
 
-	script := "#!/bin/sh\necho \"$*\" >>'" + calls + "'\n" + end + "\nexit 0\n"
+	// WHETHER A MARKER WAS THERE WHEN IT RAN, beside what it was asked.
+	marked := `[ -e "$BILLET_TEST_MARKER" ] && echo marked >>'` + calls + `'`
+	script := "#!/bin/sh\necho \"$*\" >>'" + calls + "'\n" + marked + "\n" + end + "\nexit 0\n"
 
 	bin := filepath.Join(dir, "systemctl")
 	if err := forkSafeWriteFile(bin, []byte(script), 0o700); err != nil {
@@ -74,13 +76,13 @@ func calledWith(t *testing.T, calls string) string {
 }
 
 // THE AGENT IS ENDED BY SIGTERM TO ITS WHOLE UNIT, once a marker its start refuses by is left,
-// and is ended once nothing in its cgroup, or beneath it, is left.
+// and is ended once nothing in its cgroup, or beneath it, is left. Not parallel: it names
+// the marker to the fake systemctl through the environment.
 func TestTheAgentIsEndedBySignallingItsUnitAndWaitingForItsCgroup(t *testing.T) {
-	t.Parallel()
-
 	root, cgroup := unitCgroup(t, true)
 	systemctl, calls := fakeSystemctl(t, cgroup, true)
 	marker := filepath.Join(t.TempDir(), "agent-settled")
+	t.Setenv("BILLET_TEST_MARKER", marker)
 
 	a := SystemdAgent{Systemctl: systemctl, Unit: agentUnit, CgroupRoot: root, Marker: marker}
 
@@ -88,8 +90,8 @@ func TestTheAgentIsEndedBySignallingItsUnitAndWaitingForItsCgroup(t *testing.T) 
 		t.Fatalf("End: %v", err)
 	}
 
-	if got := calledWith(t, calls); got != "kill --signal=SIGTERM -- "+agentUnit {
-		t.Fatalf("End ran systemctl %q, want SIGTERM to the unit", got)
+	if got := calledWith(t, calls); got != "kill --signal=SIGTERM -- "+agentUnit+"\nmarked" {
+		t.Fatalf("End ran systemctl %q, want SIGTERM to the unit with its marker already left", got)
 	}
 
 	if _, err := os.Stat(marker); err != nil {
@@ -125,6 +127,20 @@ func TestAnAgentThatDoesNotEndIsAnErrorAndOneWithNoProcessIsEnded(t *testing.T) 
 
 	if _, err := os.Stat(calls); !os.IsNotExist(err) {
 		t.Fatalf("an agent with no process had systemd asked (%v)", err)
+	}
+
+	// ITS MARKER SAYS IT ENDED NOTHING, so a refused removal's start again starts nothing.
+	if err := (SystemdAgent{Systemctl: idle, Unit: agentUnit, CgroupRoot: emptyRoot, Marker: marker}).
+		Start(t.Context()); err != nil {
+		t.Fatalf("Start after a settle that ended nothing: %v", err)
+	}
+
+	if _, err := os.Stat(calls); !os.IsNotExist(err) {
+		t.Fatalf("Start after a settle that ended nothing asked systemd (%v)", err)
+	}
+
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("Start after a settle that ended nothing left its marker (%v)", err)
 	}
 
 	if err := (SystemdAgent{Systemctl: idle, Unit: agentUnit, CgroupRoot: t.TempDir(), Marker: marker}).
@@ -178,12 +194,12 @@ func TestTheHomeIsSyncedOnlyWhenItIsAMountAndTheCheckoutAlways(t *testing.T) {
 
 // THE AGENT IS STARTED AGAIN BY RESTARTING ITS UNIT, a oneshot that remains active once its
 // processes ended, so a start would be taken as done; and its settle's marker goes first.
+// Not parallel: it names the marker to the fake systemctl through the environment.
 func TestTheAgentIsStartedAgainByRestartingItsUnit(t *testing.T) {
-	t.Parallel()
-
 	root, cgroup := unitCgroup(t, false)
 	systemctl, calls := fakeSystemctl(t, cgroup, false)
 	marker := filepath.Join(t.TempDir(), "agent-settled")
+	t.Setenv("BILLET_TEST_MARKER", marker)
 
 	if err := os.WriteFile(marker, nil, 0o644); err != nil {
 		t.Fatal(err)
@@ -195,10 +211,57 @@ func TestTheAgentIsStartedAgainByRestartingItsUnit(t *testing.T) {
 	}
 
 	if got := calledWith(t, calls); got != "restart -- "+agentUnit {
-		t.Fatalf("Start ran systemctl %q, want the unit restarted", got)
+		t.Fatalf("Start ran systemctl %q, want the unit restarted with its marker already gone", got)
 	}
 
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("Start left the settle's marker, which its start refuses by (%v)", err)
+	}
+
+	// NO MARKER IS NO SETTLE THAT ENDED THE AGENT: a healthy agent is not restarted.
+	_, untouched := fakeSystemctl(t, cgroup, false)
+	if err := (SystemdAgent{Systemctl: systemctl, Unit: agentUnit, CgroupRoot: root, Marker: marker}).
+		Start(t.Context()); err != nil {
+		t.Fatalf("Start with no marker: %v", err)
+	}
+
+	if _, err := os.Stat(untouched); !os.IsNotExist(err) {
+		t.Fatalf("Start with no marker asked systemd (%v)", err)
+	}
+}
+
+// A MOUNTED HOME IS SYNCED, AND THEN THE CHECKOUT; a home that is no mount is not, and one
+// whose sync fails fails the whole.
+func TestAMountedHomeIsSyncedAndThenTheCheckout(t *testing.T) {
+	t.Parallel()
+
+	checkout := t.TempDir()
+
+	var synced []string
+
+	a := SystemdAgent{Home: "/proc", Checkout: checkout, syncDir: func(dir string) error {
+		synced = append(synced, dir)
+
+		return nil
+	}}
+
+	if err := a.Sync(t.Context()); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	if strings.Join(synced, ",") != "/proc,"+checkout {
+		t.Fatalf("Sync wrote back %q, want the mounted home and then the checkout", synced)
+	}
+
+	failing := SystemdAgent{Home: "/proc", Checkout: checkout, syncDir: func(dir string) error {
+		if dir == "/proc" {
+			return os.ErrDeadlineExceeded
+		}
+
+		return nil
+	}}
+
+	if err := failing.Sync(t.Context()); err == nil {
+		t.Fatal("a home whose sync failed was answered synced")
 	}
 }

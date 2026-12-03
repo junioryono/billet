@@ -69,7 +69,7 @@ func TestAStopRecordsWhatBecameOfItsHomeAndAResumeSaysSo(t *testing.T) {
 
 	// ACCEPTED, IT GOES AHEAD, and its own stop, settled this time, clears the record.
 	wire.mu.Lock()
-	wire.homeUnsettled, wire.homeSettled = "", true
+	wire.homeUnsettled = ""
 	wire.mu.Unlock()
 
 	if err := resume("accepted", true); err != nil {
@@ -165,7 +165,7 @@ func TestASuspendNamesItsHomeAndRecordsItsSync(t *testing.T) {
 	}
 
 	wire.mu.Lock()
-	wire.homeUnsettled, wire.homeSettled = "", true
+	wire.homeUnsettled = ""
 	wire.mu.Unlock()
 
 	removeWorkspace(t, ctl, a, first.ID)

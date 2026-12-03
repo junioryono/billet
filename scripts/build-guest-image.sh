@@ -3737,6 +3737,7 @@ Description=billet: start this workspace's coding agent in tmux
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStopSec=5
 ExecStart=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json
 StandardOutput=journal
 StandardError=journal

@@ -3,9 +3,12 @@ package guestcheckout
 import (
 	"context"
 	"errors"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeAgent is an agent a test scripts: what each of its acts answers, and the order they
@@ -180,5 +183,39 @@ func TestASettlesAnswerIsHeldToItsShape(t *testing.T) {
 		if err := bad.Check(); !errors.Is(err, ErrMalformed) {
 			t.Fatalf("%+v was accepted (%v)", bad, err)
 		}
+	}
+}
+
+// A SETTLE'S MARKER HOLDS UNTIL ITS DEADLINE, and one with none holds SettledFor past its
+// writing; an absent one holds nothing.
+func TestASettlesMarkerHoldsUntilItsDeadline(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	now := time.Now()
+
+	if _, held := SettledUntil(dir+"/absent", now); held {
+		t.Fatal("an absent marker holds")
+	}
+
+	marker := dir + "/agent-settled"
+	if err := os.WriteFile(marker, []byte(strconv.FormatInt(now.Add(time.Minute).Unix(), 10)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, held := SettledUntil(marker, now); !held {
+		t.Fatal("a marker before its deadline does not hold")
+	}
+
+	if _, held := SettledUntil(marker, now.Add(2*time.Minute)); held {
+		t.Fatal("a marker past its deadline holds")
+	}
+
+	if err := os.WriteFile(marker, []byte("not a time"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if until, held := SettledUntil(marker, time.Now()); !held || until.Before(time.Now().Add(SettledFor-time.Minute)) {
+		t.Fatalf("a marker with no deadline holds until %s (%t), want SettledFor past its writing", until, held)
 	}
 }

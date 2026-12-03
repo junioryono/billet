@@ -107,7 +107,9 @@ func (c *Controller) removeSaved(ctx context.Context, ws workspace.Workspace) er
 	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
 	defer cancel()
 
-	c.recordHome(recordCtx, ws.ID, cmp, home, target.Wire, res.Workspace)
+	if err := c.recordHome(recordCtx, ws.ID, cmp, home, target.Wire, res.Workspace); err != nil {
+		return err
+	}
 
 	return c.alloc.DestroySavedStopped(recordCtx, ws.ID, ws.Epoch, cmp.ID, cmp.Epoch)
 }

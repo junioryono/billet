@@ -147,7 +147,9 @@ func (r *Runner) resumeAgent(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		return
 	}
 
-	if err := settler.ResumeAgent(ctx, instance); err != nil {
+	// NOT CANCELLED WITH THE COMMAND: a node stopping mid-removal must not leave the agent the
+	// settle ended stopped. Its own bound is the guest's.
+	if err := settler.ResumeAgent(context.WithoutCancel(ctx), instance); err != nil {
 		r.log.Warn("a refused removal's workspace runs without its coding agent: it could not be started again",
 			"compute", cmd.Compute, "workspace", cmd.Workspace, "error", err)
 

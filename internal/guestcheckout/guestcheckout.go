@@ -41,6 +41,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -524,9 +525,42 @@ type Agent interface {
 }
 
 // SettledMarker is the file a settle leaves while its VMM is being stopped (#1316): the
-// coding agent's start refuses to start while it is there, so a start queued at the
-// guest's boot never runs after a settle answered, and a resume-agent removes it first.
+// coding agent's start refuses to start while it is there and its deadline has not passed,
+// so a start queued at the guest's boot never runs after a settle answered, and a
+// resume-agent removes it first. It holds its deadline, in Unix seconds: past it, no stop
+// is under way for that settle, and the agent may start, by hand or by its unit. A settle
+// that found no agent running writes "idle" after it, so a refused removal starts nothing
+// its settle did not end.
 const SettledMarker = "/run/billet/agent-settled"
+
+// settledIdle follows the deadline in a marker whose settle found no agent running.
+const settledIdle = "idle"
+
+// SettledFor is how long a settle's marker holds: the settle, the freeze's own bound, and a
+// margin for the node's stop.
+const SettledFor = SettleBound + FreezeBound + 30*time.Second
+
+// SettledUntil is the deadline a settle's marker at path holds, and whether one is there
+// and still holds at now: a marker that cannot be read, or holds no deadline, holds until
+// SettledFor past its modification.
+func SettledUntil(path string, now time.Time) (time.Time, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return time.Time{}, false
+	}
+
+	until := info.ModTime().Add(SettledFor)
+
+	if raw, err := os.ReadFile(path); err == nil { //nolint:gosec // G304: the marker's fixed path, root's
+		if fields := strings.Fields(string(raw)); len(fields) > 0 {
+			if secs, err := strconv.ParseInt(fields[0], 10, 64); err == nil {
+				until = time.Unix(secs, 0)
+			}
+		}
+	}
+
+	return until, now.Before(until)
+}
 
 // The bounds of settling the home (#1316), from the request's reading to the answer: the
 // asker's own bound is SettleBound and a little more.
@@ -537,9 +571,11 @@ const (
 	SyncBound = 4 * time.Second
 	// SettleBound is the most a settle takes, its agent's end and its sync.
 	SettleBound = AgentEndBound + SyncBound
-	// AgentStartBound is how long the agent's start again may take: its start answers only
-	// once its session has stayed up for ten seconds.
-	AgentStartBound = 30 * time.Second
+	// AgentStartBound is how long the agent's start again may take: its unit's stop (its
+	// TimeoutStopSec, 5 s), and its start, which answers only once its session has stayed up
+	// for ten seconds, a conversation begun under an id the home holds resumed once, each
+	// start of Claude Code measured at 7 to 9 s on a home (agentStartBound is a minute).
+	AgentStartBound = 2 * time.Minute
 )
 
 // Server answers the requests one checkout is asked: a report at any time, and one

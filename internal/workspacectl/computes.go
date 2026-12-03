@@ -289,8 +289,11 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
-	// WHAT BECAME OF ITS OWNER'S HOME, beside the proof (#1316).
-	c.recordHome(ctx, cmp.WorkspaceID, cmp, home, target.Wire, res.Workspace)
+	// WHAT BECAME OF ITS OWNER'S HOME, before the proof (#1316): a write that fails holds the
+	// proof for a later pass, whose stop finds no VMM and leaves the pending recorded before.
+	if err := c.recordHome(ctx, cmp.WorkspaceID, cmp, home, target.Wire, res.Workspace); err != nil {
+		return err
+	}
 
 	return c.ledger.MarkComputeGone(ctx, cmp.ID, epoch, workspace.ProofTeardownStopped, "")
 }
@@ -368,9 +371,12 @@ func (c *Computes) Presence(ctx context.Context, cmp workspace.Compute) (bool, e
 	c.mu.Unlock()
 
 	// A VMM THAT ENDED BY ITSELF settled nothing (#1316): what its home holds of its guest's
-	// last writes is could-not-tell.
+	// last writes is could-not-tell, recorded before the proof, which waits for a later pass
+	// when the write fails.
 	if cmp.Kind == workspace.KindWorkspace && c.homes != nil {
-		c.setHome(ctx, cmp.WorkspaceID, cmp, nodeapi.HomeUnanswered)
+		if err := c.ledger.SetHomeUnsettled(ctx, cmp.WorkspaceID, nodeapi.HomeUnanswered); err != nil {
+			return false, err
+		}
 	}
 
 	return true, c.ledger.MarkComputeGone(ctx, cmp.ID, cmp.Epoch, workspace.ProofInventoryAbsent, "")
