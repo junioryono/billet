@@ -279,7 +279,13 @@ func applicationFrom(r *ledgerdb.Application) Application {
 // embedOriginsFrom is the embed origins as the ledger keeps them, space-separated: never
 // nil, so an application with none answers an empty list.
 func embedOriginsFrom(stored string) []string {
-	return append([]string{}, strings.Fields(stored)...)
+	origins, err := application.StoredEmbedOrigins(stored)
+	if err != nil {
+		// A ROW BILLET DID NOT WRITE IS READ AS NONE; the viewer's own read refuses it.
+		return []string{}
+	}
+
+	return origins
 }
 
 // Application reads one application by its id, standing or removed.
@@ -497,7 +503,12 @@ func (a *Allocator) SetApplicationQuotas(ctx context.Context, id string, change 
 // SetApplicationEmbedOrigins replaces a standing application's embed origins (#1026)
 // with origins, held to application.ParseEmbedOrigins, and records the change in the
 // same transaction, and answers what they now are. None frames nowhere.
-func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, origins []string, by string,
+//
+// keyID, when not empty, is the application's own key that asked (PUT
+// /api/v1/application/embed-origins): it must still stand in this transaction, so a key
+// revoked while its request waited for the writer changes nothing. An operator's change
+// names none. A list equal to the one kept writes nothing and records nothing.
+func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, origins []string, by, keyID string,
 ) ([]string, error) {
 	switch {
 	case !edgeSessionID.MatchString(id):
@@ -516,6 +527,27 @@ func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, o
 	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
+		// THE KEY THAT ASKED STANDS NOW, in the transaction that writes, before anything else.
+		if keyID != "" {
+			if err := keyStandsTx(ctx, q, keyID, id, a.now()); err != nil {
+				return err
+			}
+		}
+
+		r, err := q.ReadApplication(ctx, id)
+
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrApplicationNotFound
+		case err != nil:
+			return fmt.Errorf("alloc: read application %s: %w", id, err)
+		case r.RemovedAt != "":
+			return fmt.Errorf("%w: %s", ErrApplicationRemoved, id)
+		case r.EmbedOrigins == stored:
+			// NOTHING CHANGES, and nothing is recorded: a retry is not a change.
+			return nil
+		}
+
 		n, err := q.SetApplicationEmbedOrigins(ctx, ledgerdb.SetApplicationEmbedOriginsParams{
 			EmbedOrigins: stored, ApplicationID: id,
 		})
@@ -531,7 +563,7 @@ func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, o
 			detail = "none"
 		}
 
-		return a.recordApplicationEventTx(ctx, q, id, application.EventEmbedOrigins, "", by, detail)
+		return a.recordApplicationEventTx(ctx, q, id, application.EventEmbedOrigins, keyID, by, detail)
 	})
 	if err != nil {
 		return nil, err
@@ -559,7 +591,13 @@ func (a *Allocator) BrowserSessionEmbedOrigins(ctx context.Context, id string) (
 
 		out = []string{}
 		if len(rows) == 1 {
-			out = embedOriginsFrom(rows[0])
+			// A ROW BILLET DID NOT WRITE IS COULD-NOT-TELL, which frames nowhere.
+			origins, err := application.StoredEmbedOrigins(rows[0])
+			if err != nil {
+				return fmt.Errorf("alloc: browser session %s's application's embed origins: %w", id, err)
+			}
+
+			out = origins
 		}
 
 		return nil

@@ -472,21 +472,11 @@
         "description": "EmbedOriginsRequest replaces the application's embed origins whole.",
         "properties": {
           "origins": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": [
-                  "array",
-                  "null"
-                ]
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Origins are https origins written exactly (https://, a host, an optional port other than 443, nothing after it), at most 16; an empty list frames the live view nowhere. Required."
+            "description": "Origins are https origins written exactly (https://, a host, an optional port other than 443, nothing after it), at most 16; an empty list frames the live view nowhere. Required.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [

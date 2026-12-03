@@ -101,9 +101,10 @@ func (s edgeApplications) Application(ctx context.Context, id, keyID string) (ap
 
 // SetEmbedOrigins is the API's write of an application's own embed origins (#1026): an
 // application not found or removed is no application.
-func (s edgeApplications) SetEmbedOrigins(ctx context.Context, id string, origins []string, by string,
+// The key that asked must still stand in the write's transaction.
+func (s edgeApplications) SetEmbedOrigins(ctx context.Context, id, keyID string, origins []string, by string,
 ) ([]string, error) {
-	kept, err := s.a.SetApplicationEmbedOrigins(ctx, id, origins, by)
+	kept, err := s.a.SetApplicationEmbedOrigins(ctx, id, origins, by, keyID)
 	if errors.Is(err, alloc.ErrApplicationNotFound) || errors.Is(err, alloc.ErrApplicationRemoved) {
 		return nil, api.ErrNoApplication
 	}

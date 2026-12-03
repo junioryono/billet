@@ -1,6 +1,7 @@
 package alloc
 
 import (
+	"database/sql"
 	"errors"
 	"slices"
 	"testing"
@@ -26,7 +27,7 @@ func TestAnApplicationsEmbedOriginsAreReplacedWholeAndRecorded(t *testing.T) {
 	*r.now = r.now.Add(time.Second)
 
 	set, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://b.example", "https://A.example:8443"},
-		"operator ops")
+		"operator ops", "")
 	want := []string{"https://a.example:8443", "https://b.example"}
 
 	if err != nil || !slices.Equal(set, want) {
@@ -49,7 +50,7 @@ func TestAnApplicationsEmbedOriginsAreReplacedWholeAndRecorded(t *testing.T) {
 
 	// A REFUSED LIST WRITES NOTHING, and says which origin.
 	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://c.example", "http://d.example"},
-		"operator ops"); !errors.Is(err, ErrEmbedOrigins) {
+		"operator ops", ""); !errors.Is(err, ErrEmbedOrigins) {
 		t.Errorf("a list holding an http origin answered %v, want ErrEmbedOrigins", err)
 	}
 
@@ -60,7 +61,7 @@ func TestAnApplicationsEmbedOriginsAreReplacedWholeAndRecorded(t *testing.T) {
 	// NONE REPLACES THEM ALL, and is recorded as none.
 	*r.now = r.now.Add(time.Second)
 
-	if set, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, nil, "application "+r.app.ID); err != nil ||
+	if set, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, nil, "application "+r.app.ID, ""); err != nil ||
 		len(set) != 0 {
 		t.Fatalf("clearing the embed origins answered %q, %v", set, err)
 	}
@@ -82,7 +83,7 @@ func TestARemovedApplicationsSessionsFrameNowhere(t *testing.T) {
 	r := newViewRig(t)
 	ctx := t.Context()
 
-	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://a.example"}, "operator ops"); err != nil {
+	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://a.example"}, "operator ops", ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -95,12 +96,12 @@ func TestARemovedApplicationsSessionsFrameNowhere(t *testing.T) {
 	}
 
 	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://b.example"},
-		"operator ops"); !errors.Is(err, ErrApplicationRemoved) {
+		"operator ops", ""); !errors.Is(err, ErrApplicationRemoved) {
 		t.Errorf("a removed application's embed origins answered %v, want ErrApplicationRemoved", err)
 	}
 
 	if _, err := r.a.SetApplicationEmbedOrigins(ctx, "0123456789abcdef0123456789abcdef", nil,
-		"operator ops"); !errors.Is(err, ErrApplicationNotFound) {
+		"operator ops", ""); !errors.Is(err, ErrApplicationNotFound) {
 		t.Errorf("an application never registered answered %v, want ErrApplicationNotFound", err)
 	}
 
@@ -108,5 +109,86 @@ func TestARemovedApplicationsSessionsFrameNowhere(t *testing.T) {
 		if got, err := r.a.BrowserSessionEmbedOrigins(ctx, id); err != nil || got == nil || len(got) != 0 {
 			t.Errorf("session %q's embed origins read %#v, %v; want an empty list", id, got, err)
 		}
+	}
+}
+
+// AN APPLICATION'S OWN KEY CHANGES ITS ORIGINS ONLY WHILE IT STANDS, judged in the write's
+// transaction: a key revoked while its request waited changes nothing, and a list equal
+// to the one kept records nothing.
+func TestAnEmbedOriginsWriteIsHeldToItsKeyAndRecordsOnlyAChange(t *testing.T) {
+	r := newViewRig(t)
+	ctx := t.Context()
+
+	*r.now = r.now.Add(time.Second)
+
+	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://a.example"}, "application",
+		r.key.ID); err != nil {
+		t.Fatalf("the application's own standing key: %v", err)
+	}
+
+	events := mustRead[[]ApplicationEvent](t)(r.a.ApplicationEvents(ctx, r.app.ID, 1))
+	if len(events) != 1 || events[0].Kind != application.EventEmbedOrigins || events[0].KeyID != r.key.ID {
+		t.Errorf("the key's change recorded %+v, want its key named", events)
+	}
+
+	before := len(mustRead[[]ApplicationEvent](t)(r.a.ApplicationEvents(ctx, r.app.ID, 100)))
+
+	// THE SAME LIST AGAIN, in another case: nothing written, nothing recorded.
+	*r.now = r.now.Add(time.Second)
+
+	if got, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://A.example"}, "application",
+		r.key.ID); err != nil || !slices.Equal(got, []string{"https://a.example"}) {
+		t.Fatalf("an unchanged list answered %q, %v", got, err)
+	}
+
+	if after := len(mustRead[[]ApplicationEvent](t)(r.a.ApplicationEvents(ctx, r.app.ID, 100))); after != before {
+		t.Errorf("an unchanged list recorded an event: %d events, want %d", after, before)
+	}
+
+	other := newApp2(t, r.a)
+
+	if _, err := r.a.SetApplicationEmbedOrigins(ctx, other.ID, []string{"https://b.example"}, "application",
+		r.key.ID); !errors.Is(err, ErrApplicationNotFound) {
+		t.Errorf("another application's key answered %v, want ErrApplicationNotFound", err)
+	}
+
+	if _, err := r.a.RevokeApplicationKey(ctx, r.key.ID, ApplicationKeyRevoked, "operator ops"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://c.example"}, "application",
+		r.key.ID); !errors.Is(err, ErrApplicationNotFound) {
+		t.Errorf("a revoked key answered %v, want ErrApplicationNotFound", err)
+	}
+
+	if got := mustRead[Application](t)(r.a.Application(ctx, r.app.ID)); !slices.Equal(got.EmbedOrigins,
+		[]string{"https://a.example"}) {
+		t.Errorf("a revoked key wrote %q", got.EmbedOrigins)
+	}
+}
+
+// A ROW BILLET DID NOT WRITE FRAMES NOWHERE: origins kept in any form but the one the
+// parser writes (a newline between them, here) are could-not-tell to the viewer, and none
+// to a reader of the application.
+func TestAStoredRowBilletDidNotWriteFramesNowhere(t *testing.T) {
+	r := newViewRig(t)
+	ctx := t.Context()
+
+	if err := r.a.db.Tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE applications SET embed_origins = $1 WHERE application_id = $2`,
+			"https://a.example\nhttps://b.example", r.app.ID)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := r.a.BrowserSessionEmbedOrigins(ctx, r.session.ID); !errors.Is(err, application.ErrStoredEmbedOrigins) {
+		t.Errorf("the session's origins read %q, %v; want ErrStoredEmbedOrigins", got, err)
+	}
+
+	if got := mustRead[Application](t)(r.a.Application(ctx, r.app.ID)); got.EmbedOrigins == nil ||
+		len(got.EmbedOrigins) != 0 {
+		t.Errorf("the application reads %q, want none", got.EmbedOrigins)
 	}
 }

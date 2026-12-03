@@ -1,6 +1,7 @@
 package application_test
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -41,7 +42,13 @@ func TestAnEmbedOriginIsAnHTTPSOriginWrittenExactly(t *testing.T) {
 		{"https://app.example;", "character other than"},
 		{"https://app.example 'self'", "character other than"},
 		{"https://app.example,https://b.example", "character other than"},
-		{"https://bücher.example", "character other than"},
+		{"https://bücher.example", "not ASCII"},
+		{"https://İ.example", "not ASCII"},
+		{"https://127.1", "IPv4"},
+		{"https://0x7f.0.0.1", "IPv4"},
+		{"https://010.0.0.1", "IPv4"},
+		{"https://1.2.3.256", "IPv4"},
+		{"https://app.123", "IPv4"},
 		{"https://[::1]", "character other than"},
 		{"https://app..example", "empty label"},
 		{"https://-app.example", "hyphen"},
@@ -100,12 +107,40 @@ func TestEmbedOriginsAreBoundedUniqueAndSorted(t *testing.T) {
 	}
 }
 
-// A REFUSAL QUOTES AT MOST AN ORIGIN'S WORTH of what it was given.
-func TestAnEmbedOriginRefusalQuotesBoundedText(t *testing.T) {
+// A REFUSAL NEVER REPEATS WHAT IT WAS GIVEN, which may be a URL carrying a credential: it
+// names the origin by its place in the list.
+func TestAnEmbedOriginRefusalRepeatsNothingItWasGiven(t *testing.T) {
 	t.Parallel()
 
-	_, err := application.ParseEmbedOrigin("https://" + strings.Repeat("x", 10000))
-	if err == nil || len(err.Error()) > 600 {
-		t.Fatalf("a 10 KB origin's refusal is %d bytes (%v), want it bounded", len(err.Error()), err)
+	for _, raw := range []string{"https://user:hunter2@app.example", "https://app.example/?sig=hunter2",
+		"http://hunter2.example", "https://" + strings.Repeat("hunter2", 2000)} {
+		_, err := application.ParseEmbedOrigins([]string{"https://ok.example", raw})
+		if err == nil || strings.Contains(err.Error(), "hunter2") || !strings.Contains(err.Error(), "origin 2 of 2") {
+			t.Errorf("refusing %.40q answered %v; want its place and nothing of it", raw, err)
+		}
+	}
+}
+
+// A STORED LIST IS READ ONLY IN THE ONE FORM BILLET WRITES: any other spelling (another
+// separator, an order, a case, an origin the parser refuses) is a row billet did not write,
+// and grants nothing.
+func TestAStoredListIsReadOnlyInItsOneForm(t *testing.T) {
+	t.Parallel()
+
+	if got, err := application.StoredEmbedOrigins("https://a.example https://b.example:8443"); err != nil ||
+		!slices.Equal(got, []string{"https://a.example", "https://b.example:8443"}) {
+		t.Errorf("the canonical form read %q, %v", got, err)
+	}
+
+	if got, err := application.StoredEmbedOrigins(""); err != nil || got == nil || len(got) != 0 {
+		t.Errorf("an empty row read %#v, %v; want none", got, err)
+	}
+
+	for _, stored := range []string{"https://a.example\nhttps://b.example", "https://a.example\thttps://b.example",
+		"https://a.example  https://b.example", " https://a.example", "https://b.example https://a.example",
+		"https://A.example", "https://a.example https://a.example", "https://*.example", "http://a.example"} {
+		if got, err := application.StoredEmbedOrigins(stored); !errors.Is(err, application.ErrStoredEmbedOrigins) {
+			t.Errorf("stored %q read %q, %v; want ErrStoredEmbedOrigins", stored, got, err)
+		}
 	}
 }

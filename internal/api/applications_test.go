@@ -27,12 +27,12 @@ type fakeApplications struct {
 	setBy   []string
 }
 
-func (f *fakeApplications) SetEmbedOrigins(_ context.Context, id string, origins []string, by string,
+func (f *fakeApplications) SetEmbedOrigins(_ context.Context, id, keyID string, origins []string, by string,
 ) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	f.setBy = append(f.setBy, id+" by "+by)
+	f.setBy = append(f.setBy, id+" key "+keyID+" by "+by)
 	if f.err != nil {
 		return nil, f.err
 	}

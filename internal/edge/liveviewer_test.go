@@ -88,6 +88,11 @@ func TestThePageIsFramedByItsApplicationsOriginsAlone(t *testing.T) {
 	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
 		t.Errorf("the page is served with Cache-Control %q, want the edge's no-store", cc)
 	}
+
+	// A FRAME A CROSS-ORIGIN-ISOLATED PAGE MAY LOAD.
+	if corp := rec.Header().Get("Cross-Origin-Resource-Policy"); corp != "cross-origin" {
+		t.Errorf("the page is served with Cross-Origin-Resource-Policy %q, want cross-origin", corp)
+	}
 }
 
 // WHAT CANNOT BE PROVED FRAMES NOWHERE: a session that does not exist or whose
@@ -99,10 +104,11 @@ func TestAPageWhoseOriginsCannotBeProvedIsFramedNowhere(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		set     func(*viewRig)
-		id      string
-		reads   int
-		instant bool
+		set   func(*viewRig)
+		id    string
+		reads int
+		// within, when set, is how soon the page must answer, its source still reading.
+		within time.Duration
 	}{
 		"no such session":             {set: func(*viewRig) {}, id: viewerSID, reads: 1},
 		"an id of no session's shape": {set: func(*viewRig) {}, id: "s1", reads: 0},
@@ -111,17 +117,20 @@ func TestAPageWhoseOriginsCannotBeProvedIsFramedNowhere(t *testing.T) {
 			vr.views.origins = map[string][]string{viewerSID: {"https://app.example"}}
 			vr.views.originsErr = errors.New("ledger busy")
 		}, id: viewerSID, reads: 1},
+		// A SOURCE THAT IGNORES ITS CONTEXT, and answers whole long after: the page answers
+		// at its bound regardless, and frames nowhere.
 		"a read past its bound": {set: func(vr *viewRig) {
 			vr.views.origins = map[string][]string{viewerSID: {"https://app.example"}}
-			vr.views.originsLate = 300 * time.Millisecond
+			vr.views.originsLate = 2 * time.Second
 			vr.srv.viewerWait = 50 * time.Millisecond
-		}, id: viewerSID, reads: 1},
+		}, id: viewerSID, reads: 1, within: time.Second},
 		"every read slot taken": {set: func(vr *viewRig) {
 			vr.views.origins = map[string][]string{viewerSID: {"https://app.example"}}
+			vr.srv.viewerWait = 50 * time.Millisecond
 			for range viewerReads {
 				vr.srv.viewerReading <- struct{}{}
 			}
-		}, id: viewerSID, reads: 0},
+		}, id: viewerSID, reads: 0, within: time.Second},
 		"an origin the parser refuses": {set: func(vr *viewRig) {
 			vr.views.origins = map[string][]string{viewerSID: {"https://app.example; script-src *"}}
 		}, id: viewerSID, reads: 1},
@@ -137,7 +146,13 @@ func TestAPageWhoseOriginsCannotBeProvedIsFramedNowhere(t *testing.T) {
 			tc.set(vr)
 			vr.views.mu.Unlock()
 
+			began := time.Now()
 			rec := vr.page(t, "/browser/sessions/"+tc.id+"/live")
+
+			if took := time.Since(began); tc.within > 0 && took > tc.within {
+				t.Errorf("the page took %s to answer, its source still reading; want it within %s", took, tc.within)
+			}
+
 			if rec.Code != http.StatusOK || rec.Body.String() != string(liveview.Page) {
 				t.Fatalf("answered %d, %d bytes; want the page", rec.Code, rec.Body.Len())
 			}
@@ -225,8 +240,9 @@ func TestAnEdgeWithoutViewsServesNoPage(t *testing.T) {
 }
 
 // A VIEW'S BUDGET IS HELD BETWEEN FRAMES (#1026): within a second's burst nothing waits;
-// past it each frame waits what it is past by, never longer than the cap, and what a cut
-// wait leaves is carried; a long quiet spell earns no more than the burst.
+// past it each frame waits what it is past by, never longer than the cap, and nothing is
+// owed past the cap, so a large frame holds back none of the small ones after it; a long
+// quiet spell earns no more than the burst.
 func TestAViewsBudgetIsHeldBetweenFrames(t *testing.T) {
 	t.Parallel()
 
@@ -239,10 +255,20 @@ func TestAViewsBudgetIsHeldBetweenFrames(t *testing.T) {
 		}
 	}
 
-	// THE DEBT CARRIED: 500 bytes past the budget and 300 ms waited leaves 200 ms, and
-	// the next frame's own half second is cut to the cap again.
+	// A FRAME AFTER A CUT WAIT is owed its own half second, cut to the cap again.
 	if got := p.after(500, start.Add(300*time.Millisecond)); got != 300*time.Millisecond {
 		t.Errorf("a frame after a cut wait waits %s, want the cap", got)
+	}
+
+	// A FRAME A MINUTE'S WORTH OF THE BUDGET waits the cap and leaves nothing owed past it:
+	// a small frame after it waits its own share.
+	big := start.Add(10 * time.Second)
+	if got := p.after(60_000, big); got != 300*time.Millisecond {
+		t.Errorf("a minute's worth waits %s, want the cap", got)
+	}
+
+	if got := p.after(10, big.Add(300*time.Millisecond)); got != 10*time.Millisecond {
+		t.Errorf("10 bytes after a minute's worth wait %s, want their own 10ms", got)
 	}
 
 	// A QUIET MINUTE EARNS A SECOND'S BURST, no more.
@@ -260,11 +286,10 @@ func TestAViewsBudgetIsHeldBetweenFrames(t *testing.T) {
 	}
 }
 
-// THE BUDGET HOLDS THE ENGINE'S FRAMES BACK, EVERY WAIT WITHIN ITS CAP, AND A VIEW'S END
-// ENDS A WAIT: frames past the budget reach the viewer whole and later, never seconds
-// later per frame however small the budget, and a revocation during a wait closes the
-// view at once with its code.
-func TestTheBudgetHoldsFramesBackAndAnEndEndsTheWait(t *testing.T) {
+// THE BUDGET HOLDS THE ENGINE'S FRAMES BACK, EVERY WAIT WITHIN ITS CAP: frames past the
+// budget reach the viewer whole and each about the cap after the last, never seconds later
+// however small the budget.
+func TestTheBudgetHoldsFramesBackWithinItsCap(t *testing.T) {
 	t.Parallel()
 
 	vr := newViewRig(t, false)
@@ -286,22 +311,45 @@ func TestTheBudgetHoldsFramesBackAndAnEndEndsTheWait(t *testing.T) {
 		}
 	}()
 
-	got := make([]byte, len(sent))
-	began := time.Now()
+	var at []time.Time
 
-	var at []time.Duration
-
-	for range 4 {
-		if _, err := io.ReadFull(s, got); err != nil || !bytes.Equal(got, sent) {
-			t.Fatalf("the viewer read %q (%v)", got, err)
+	for i := range 4 {
+		got, err := readWithin(s, len(sent), 5*time.Second)
+		if err != nil || !bytes.Equal(got, sent) {
+			t.Fatalf("frame %d: the viewer read %q (%v)", i+1, got, err)
 		}
 
-		at = append(at, time.Since(began))
+		at = append(at, time.Now())
 	}
 
-	// ONE BYTE A SECOND: every frame after the burst's waits the cap, and only the cap.
-	if at[3]-at[0] < 3*150*time.Millisecond || at[3] > 5*time.Second {
-		t.Errorf("four frames at one byte a second arrived at %v; want each after the first held about 200ms", at)
+	// ONE BYTE A SECOND: every frame after the first waits the cap, about 200ms, each.
+	for i := 1; i < len(at); i++ {
+		if gap := at[i].Sub(at[i-1]); gap < 150*time.Millisecond || gap > 1500*time.Millisecond {
+			t.Errorf("frame %d came %s after the one before; want about the cap of 200ms", i+1, gap)
+		}
+	}
+}
+
+// readWithin reads n bytes from r, or fails once d has passed.
+func readWithin(r io.Reader, n int, d time.Duration) ([]byte, error) {
+	type read struct {
+		b   []byte
+		err error
+	}
+
+	done := make(chan read, 1)
+
+	go func() {
+		b := make([]byte, n)
+		_, err := io.ReadFull(r, b)
+		done <- read{b, err}
+	}()
+
+	select {
+	case got := <-done:
+		return got.b, got.err
+	case <-time.After(d):
+		return nil, errors.New("nothing read in time")
 	}
 }
 
@@ -312,6 +360,14 @@ func TestAViewsEndEndsItsBudgetsWait(t *testing.T) {
 
 	vr := newViewRig(t, false)
 	vr.srv.views.budget, vr.srv.views.pauseCap = 1, time.Minute
+
+	waiting := make(chan time.Duration, 1)
+	vr.srv.views.waiting = func(d time.Duration) {
+		select {
+		case waiting <- d:
+		default:
+		}
+	}
 
 	s, err := vr.open(t, viewToken)
 	if err != nil {
@@ -329,12 +385,21 @@ func TestAViewsEndEndsItsBudgetsWait(t *testing.T) {
 		}
 	}()
 
-	got := make([]byte, len(sent))
-	if _, err := io.ReadFull(s, got); err != nil {
+	if _, err := readWithin(s, len(sent), 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
 
-	// THE EDGE NOW WAITS UP TO A MINUTE before it reads the second frame.
+	// THE EDGE NOW WAITS, a minute's cap, before it reads the second frame: revoked once
+	// the wait has begun.
+	select {
+	case d := <-waiting:
+		if d < 30*time.Second {
+			t.Fatalf("the budget's wait is %s, want about the minute's cap", d)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the budget's wait never began")
+	}
+
 	ended := time.Now()
 
 	vr.srv.views.held.end("v1")

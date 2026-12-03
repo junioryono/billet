@@ -122,6 +122,8 @@ func TestABrowsersBlockIsRefusedWhatItCannotMean(t *testing.T) {
 			"view_bandwidth 255KiB is not from 256KiB to 64MiB"},
 		"a view's bandwidth past the most": {"max_vcpu: 4", "max_vcpu: 4\nview_bandwidth: 65MiB",
 			"view_bandwidth 65MiB is not from 256KiB to 64MiB"},
+		"a zero view's bandwidth": {"max_vcpu: 4", "max_vcpu: 4\nview_bandwidth: 0",
+			"view_bandwidth 0B is not from"},
 		"a negative view's bandwidth": {"max_vcpu: 4", "max_vcpu: 4\nview_bandwidth: -1",
 			"byte size \"-1\""},
 	} {

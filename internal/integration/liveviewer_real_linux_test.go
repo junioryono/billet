@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -42,8 +43,13 @@ import (
 // and user agent) who taps the remote sign-in form's fields, types an email with the
 // keyboard, pastes a password from the clipboard, corrects a typo with Backspace and
 // submits with Enter, all through the viewer's mirrored field. The site records what it
-// was sent. Then the token is revoked and the view says so (4401), a second token's view
-// ends with its session (4409), and the token opens no other session's view.
+// was sent. A page list carrying markup (put in the engine's stream by the test, since the
+// engine's own list holds no title, #1331) shows as text and runs nothing; a page on an
+// origin the application does not name is refused the frame and given no token. Then the
+// token is revoked and the view says so (4401), and a second token's view ends with its
+// session (4409); each end is visible in the frame. The edge answers 404 to the token
+// offered to another session's view (the source's own refusal; the ledger's is
+// internal/app's, tested there).
 //
 // It runs as root in a disposable container holding Google Chrome, Xvfb and a
 // billet-browser account, as the engine's own real tests do (`BILLET_TEST_CHROME`, the
@@ -107,6 +113,7 @@ func TestRealLiveViewOnAPhone(t *testing.T) {
 
 	edgeLn, edgeOrigin := tlsListener(t)
 	embedLn, embedOrigin := tlsListener(t)
+	strangerLn, strangerOrigin := tlsListener(t)
 
 	life, endLife := context.WithCancel(ctx)
 	t.Cleanup(endLife)
@@ -140,9 +147,11 @@ func TestRealLiveViewOnAPhone(t *testing.T) {
 
 	edgeServer := serveTLS(t, edgeLn, srv.Handler())
 	embedServer := serveTLS(t, embedLn, embedPage(edgeOrigin))
+	strangerServer := serveTLS(t, strangerLn, embedPage(edgeOrigin))
 
 	t.Cleanup(func() {
 		endLife()
+		strangerServer.Close()
 		embedServer.Close()
 		edgeServer.Close()
 
@@ -172,7 +181,7 @@ func TestRealLiveViewOnAPhone(t *testing.T) {
 
 	cmd := exec.CommandContext(ctx, "node", driver.script,
 		"wss"+strings.TrimPrefix(edgeOrigin, "https")+"/api/v1/browser/sessions/"+phoneSession+"/cdp",
-		site.url, embedOrigin+"/embed.html", viewerURL, chrome)
+		site.url, embedOrigin+"/embed.html", viewerURL, chrome, strangerOrigin+"/embed.html", hostileTitle)
 	cmd.Dir = filepath.Dir(driver.script)
 	// THE KEY AND THE TOKENS IN AN ENVIRONMENT BUILT FROM NOTHING, never argv.
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + driver.home, "TMPDIR=" + driver.home,
@@ -235,16 +244,19 @@ func TestRealLiveViewOnAPhone(t *testing.T) {
 		t.Fatalf("the driver: %v\n%s", err, redact(stderr.String(), key.Reveal(), first.Reveal(), second.Reveal()))
 	}
 
-	for _, want := range []string{"site", "framed", "connected", "held", "email", "password", "submitted",
-		"titled", "signed-in", "revoked", "second-open", "session-ended"} {
+	for _, want := range []string{"site", "stranger-refused", "framed", "connected", "held", "drawn", "email",
+		"password", "titled", "submitted", "signed-in", "revoked", "second-open", "session-ended"} {
 		if _, ok := seen[want]; !ok {
 			t.Errorf("the driver never said %q", want)
 		}
 	}
 
-	// WHAT THE SITE WAS SENT is exactly what the person typed, corrected and pasted.
-	if got := site.posted(); got != "person@example.com\x00correct horse battery staple" {
-		t.Errorf("the site was sent %q", got)
+	// WHAT THE SITE WAS SENT is exactly what the person typed, corrected and pasted; a
+	// mismatch says which field, never what it was sent.
+	if email, password, _ := strings.Cut(site.posted(), "\x00"); email != "person@example.com" ||
+		password != "correct horse battery staple" {
+		t.Errorf("the site was sent another email or password (email right: %t, password right: %t)",
+			email == "person@example.com", password == "correct horse battery staple")
 	}
 
 	if strings.Contains(engine.logged(), "correct horse") || strings.Contains(engine.logged(), "person@example") {
@@ -254,6 +266,55 @@ func TestRealLiveViewOnAPhone(t *testing.T) {
 
 // phoneSession is the one session the test's edge reaches.
 const phoneSession = "0123456789abcdef0123456789abcdef"
+
+// hostileTitle is a page title carrying markup, which the viewer must show as text.
+const hostileTitle = `Sign in <img src=x onerror="window.__pwned=1">`
+
+// titledStream is an engine's input stream with one page list of the test's own put in
+// after the engine's first, at a frame's boundary: a page titled with markup, which the
+// engine's own list cannot carry (#1331).
+type titledStream struct {
+	net.Conn
+
+	buf      []byte
+	injected bool
+}
+
+func (s *titledStream) Read(p []byte) (int, error) {
+	for len(s.buf) == 0 {
+		var head [5]byte
+		if _, err := io.ReadFull(s.Conn, head[:]); err != nil {
+			return 0, err
+		}
+
+		body := make([]byte, binary.BigEndian.Uint32(head[1:]))
+		if _, err := io.ReadFull(s.Conn, body); err != nil {
+			return 0, err
+		}
+
+		s.buf = append(head[:], body...)
+
+		if head[0] == 't' && !s.injected {
+			s.injected = true
+
+			pages, err := json.Marshal(map[string]any{"pages": []map[string]any{{"id": "hostile",
+				"url": "https://site.example/", "title": hostileTitle, "watched": true}}})
+			if err != nil {
+				return 0, err
+			}
+
+			extra := make([]byte, 5, 5+len(pages))
+			extra[0] = 't'
+			binary.BigEndian.PutUint32(extra[1:], uint32(len(pages)))
+			s.buf = append(s.buf, append(extra, pages...)...)
+		}
+	}
+
+	n := copy(p, s.buf)
+	s.buf = s.buf[n:]
+
+	return n, nil
+}
 
 // phoneStep is one line the driver prints.
 type phoneStep struct {
@@ -529,7 +590,8 @@ func (p *phoneStreams) OpenView(ctx context.Context, ref edge.ViewRef) (*edge.Vi
 		return nil, refused
 	}
 
-	return &edge.ViewStream{Stream: c, Life: p.life, End: func() {}, Abort: func() { _ = c.Close() }}, nil
+	return &edge.ViewStream{Stream: &titledStream{Conn: c}, Life: p.life, End: func() {},
+		Abort: func() { _ = c.Close() }}, nil
 }
 
 func (p *phoneStreams) Now() time.Time { return time.Now() }
@@ -601,7 +663,9 @@ func (noSessions) EndedSince(context.Context, time.Time, string, int) ([]edge.En
 	return nil, nil
 }
 
-func (noSessions) Standing(context.Context, time.Time, string, int) ([]string, error) { return nil, nil }
+func (noSessions) Standing(context.Context, time.Time, string, int) ([]string, error) {
+	return nil, nil
+}
 
 type noGitHub struct{ edge.GitHub }
 

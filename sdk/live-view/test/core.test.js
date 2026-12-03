@@ -8,6 +8,7 @@ import {
   MAX_INSERT_TEXT,
   MAX_VIEWER_FRAME,
   Mirror,
+  OPEN,
   SENTINEL,
   decodeFrame,
   decodeScreen,
@@ -16,6 +17,8 @@ import {
   keyFromEvent,
   keyPress,
   mirrorFor,
+  openFrom,
+  pinchZoom,
   pointerFrame,
   readJSON,
   sessionFromPath,
@@ -152,6 +155,17 @@ test("a desktop key: a character is typed as text, a shortcut is the key, and pa
   assert.deepEqual(selectAll.map((v) => [v.type, v.key_code, v.modifiers]), [["raw", 65, 2], ["up", 65, 2]]);
 
   assert.equal(keyFromEvent(meta, { key: "v", code: "KeyV", metaKey: true }), null, "paste is the paste event's");
+
+  // ALTGR, as Windows reports it (Control and Alt) or by its own state, types its character.
+  for (const ev of [{ key: "@", code: "KeyQ", ctrlKey: true, altKey: true },
+    { key: "ą", code: "KeyA", ctrlKey: true, altKey: true },
+    { key: "@", code: "Digit0", getModifierState: (m) => m === "AltGraph" }]) {
+    const frames = keyFromEvent(meta, ev).map((f) => body(f));
+    assert.deepEqual(frames.map((f) => [f.kind, f.value.text]), [["x", ev.key]], JSON.stringify(ev));
+  }
+  // A CONTROL-ALT SHORTCUT OF THE KEY'S OWN LETTER stays a shortcut.
+  const shortcut = keyFromEvent(meta, { key: "t", code: "KeyT", ctrlKey: true, altKey: true }).map((f) => body(f));
+  assert.deepEqual(shortcut.map((f) => [f.kind, f.value.type, f.value.modifiers]), [["k", "raw", 3], ["k", "up", 3]]);
   assert.equal(keyFromEvent(meta, { key: "Shift", code: "ShiftLeft" }), null);
   assert.equal(keyFromEvent(meta, { key: "a", isComposing: true }), null, "a composition sends nothing");
   assert.equal(body(keyFromEvent(meta, { key: "Backspace", code: "Backspace" })[0]).value.key_code, 8);
@@ -165,6 +179,12 @@ test("the mirrored field matches the page's field, and nothing that takes no typ
   assert.equal(mirrorFor({ tag: "input", type: "tel", inputmode: "numeric", autocomplete: "one-time-code" }).inputmode,
     "numeric");
   assert.equal(mirrorFor({ tag: "input", type: "date" }).type, "text", "a date is typed as text");
+  // A NUMBER IN A TEXT FIELD WITH A NUMBER KEYBOARD: a native number field cannot hold
+  // the mirror's one character.
+  assert.deepEqual(mirrorFor({ tag: "input", type: "number", inputmode: "", autocomplete: "" }),
+    { element: "input", type: "text", inputmode: "decimal", autocomplete: "",
+      label: "Type into the page's number field" });
+  assert.equal(mirrorFor({ tag: "input", type: "number", inputmode: "numeric" }).inputmode, "numeric");
   assert.equal(mirrorFor({ tag: "textarea" }).element, "textarea");
   assert.equal(mirrorFor({ tag: "contenteditable" }).element, "textarea");
   for (const type of ["checkbox", "radio", "file", "range", "submit", "button", "color", "hidden"]) {
@@ -183,6 +203,45 @@ test("the mirror sends what was typed and keeps nothing; a Backspace on an empty
   // A SELECTION REPLACED WHOLE still sends only what was typed.
   assert.deepEqual(m.input("xyz", false), { send: "xyz", backspace: false, reset: true });
   assert.deepEqual(m.input(SENTINEL, false), { send: null, backspace: false, reset: false });
+  // A ZERO-WIDTH SPACE THE PERSON PASTED IS THEIRS: only the field's own goes.
+  assert.deepEqual(m.input(SENTINEL + "pa" + SENTINEL + "ss", false), { send: "pa​ss", backspace: false,
+    reset: true });
+  // TYPED WITH THE CARET BEFORE THE FIELD'S OWN CHARACTER: it is at the end, and goes.
+  assert.deepEqual(m.input("pasted" + SENTINEL, false), { send: "pasted", backspace: false, reset: true });
+  assert.deepEqual(m.input(SENTINEL + "ends" + SENTINEL, false), { send: "ends​", backspace: false,
+    reset: true });
+});
+
+test("a pinch keeps the point under the fingers' middle where it was", () => {
+  const centre = { x: 200, y: 400 };
+  const start = { scale: 1, x: 0, y: 0 };
+  // FINGERS SPREAD ABOUT A POINT OFF THE CENTRE: that point stays under them.
+  const z = pinchZoom(start, centre, { x: 100, y: 300 }, 100, { x: 100, y: 300 }, 200);
+  assert.equal(z.scale, 2);
+  const under = (zz, q) => ({ x: centre.x + zz.x + zz.scale * (q.x - centre.x), y: centre.y + zz.y + zz.scale * (q.y - centre.y) });
+  assert.deepEqual(under(z, { x: 100, y: 300 }), { x: 100, y: 300 });
+  // A PAN: the same distance, the middle moved, the picture moved with it.
+  const panned = pinchZoom(z, centre, { x: 100, y: 300 }, 200, { x: 130, y: 280 }, 200);
+  assert.equal(panned.scale, 2);
+  assert.deepEqual({ x: panned.x - z.x, y: panned.y - z.y }, { x: 30, y: -20 });
+  // HELD TO ONCE AND FOUR TIMES.
+  assert.equal(pinchZoom(start, centre, centre, 100, centre, 10).scale, 1);
+  assert.equal(pinchZoom(start, centre, centre, 100, centre, 1000).scale, 4);
+});
+
+test("a framed viewer takes one token, from its parent alone", () => {
+  const parent = {};
+  const token = "blv_" + "T".repeat(43);
+  const ev = (over) => ({ source: parent, origin: "https://app.example", data: { type: OPEN, token }, ...over });
+  assert.equal(openFrom(ev({}), parent, false), token);
+  assert.equal(openFrom(ev({ source: {} }), parent, false), null, "a sibling or an opener is not the parent");
+  assert.equal(openFrom(ev({ source: null }), parent, false), null);
+  assert.equal(openFrom(ev({}), parent, true), null, "a second token, once one was taken");
+  assert.equal(openFrom(ev({ origin: "null" }), parent, false), null, "an origin no reply can be addressed to");
+  assert.equal(openFrom(ev({ data: { type: "billet.live-view.other", token } }), parent, false), null);
+  assert.equal(openFrom(ev({ data: { type: OPEN, token: token + "x" } }), parent, false), null);
+  assert.equal(openFrom(ev({ data: "blv" }), parent, false), null);
+  assert.equal(openFrom(null, parent, false), null);
 });
 
 test("a composition sends nothing until it ends, then sends what it composed once", () => {

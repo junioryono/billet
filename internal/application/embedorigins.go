@@ -1,6 +1,7 @@
 package application
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -12,7 +13,8 @@ import (
 // else, in its Content-Security-Policy's frame-ancestors. Each is an https origin
 // written exactly (a scheme, a host and a port other than 443, nothing after it), so
 // what is kept is what a browser is given: no wildcard, no path, and no character a
-// policy would read as anything but a host.
+// policy would read as anything but a host. A refusal never repeats what it was given,
+// which may be a URL carrying a credential: it names the origin by its place.
 
 // MaxEmbedOrigins is how many origins an application may name.
 const MaxEmbedOrigins = 16
@@ -20,6 +22,10 @@ const MaxEmbedOrigins = 16
 // maxEmbedOrigin bounds one origin's text: a scheme, a host of at most 253 bytes and a
 // port.
 const maxEmbedOrigin = len("https://") + 253 + len(":65535")
+
+// ErrStoredEmbedOrigins is a stored list of embed origins that is not the one form
+// ParseEmbedOrigins writes: a row billet did not write, which frames nowhere.
+var ErrStoredEmbedOrigins = errors.New("application: the stored embed origins are not ones billet wrote")
 
 // ParseEmbedOrigins reads the origins an application names, each one as
 // ParseEmbedOrigin reads it, at most MaxEmbedOrigins, none twice; it answers them
@@ -32,10 +38,10 @@ func ParseEmbedOrigins(origins []string) ([]string, error) {
 
 	out := make([]string, 0, len(origins))
 
-	for _, raw := range origins {
+	for i, raw := range origins {
 		o, err := ParseEmbedOrigin(raw)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("application: embed origin %d of %d: %w", i+1, len(origins), err)
 		}
 
 		if slices.Contains(out, o) {
@@ -50,28 +56,57 @@ func ParseEmbedOrigins(origins []string) ([]string, error) {
 	return out, nil
 }
 
-// ParseEmbedOrigin reads one origin: https://, a DNS name or an IPv4 address of
-// letters, digits, hyphens and dots, and an optional port from 1 to 65535 other than
-// 443, with nothing after it. Letters are lower-cased, as a browser compares a host;
-// anything else is refused, never mended.
+// StoredEmbedOrigins reads embed origins as the ledger keeps them, space-separated: only
+// the exact form ParseEmbedOrigins writes, joined by single spaces, is read; anything
+// else is ErrStoredEmbedOrigins, never mended, since a row billet did not write grants
+// nothing. Empty is none.
+func StoredEmbedOrigins(stored string) ([]string, error) {
+	if stored == "" {
+		return []string{}, nil
+	}
+
+	parsed, err := ParseEmbedOrigins(strings.Split(stored, " "))
+	if err != nil || strings.Join(parsed, " ") != stored {
+		return nil, ErrStoredEmbedOrigins
+	}
+
+	return parsed, nil
+}
+
+// errOrigin is why an origin is refused.
+type errOrigin string
+
+func (e errOrigin) Error() string {
+	return "it is not one an application may name: " + string(e)
+}
+
+// ParseEmbedOrigin reads one origin: https://, a DNS name or a dotted-decimal IPv4
+// address of ASCII letters, digits, hyphens and dots, and an optional port from 1 to
+// 65535 other than 443, with nothing after it. ASCII letters are lower-cased, as a
+// browser compares a host; anything else is refused, never mended, and the refusal says
+// why without repeating what it was given.
 func ParseEmbedOrigin(raw string) (string, error) {
-	refuse := func(why string) (string, error) {
-		return "", fmt.Errorf("application: embed origin %s is not one an application may name: %s", quoted(raw), why)
-	}
-
 	if len(raw) > maxEmbedOrigin {
-		return refuse(fmt.Sprintf("it is longer than %d bytes", maxEmbedOrigin))
+		return "", errOrigin(fmt.Sprintf("it is longer than %d bytes", maxEmbedOrigin))
 	}
 
-	rest, ok := strings.CutPrefix(strings.ToLower(raw), "https://")
+	// ASCII BEFORE ANY FOLDING: Unicode's lower case of some letters is an ASCII one
+	// (U+0130 is i), which would name a host the application did not write.
+	for i := range len(raw) {
+		if raw[i] >= 0x80 {
+			return "", errOrigin("it holds a character that is not ASCII (write an internationalised name in punycode)")
+		}
+	}
+
+	rest, ok := strings.CutPrefix(asciiLower(raw), "https://")
 	if !ok {
-		return refuse("an embed origin is https://, a host and an optional port")
+		return "", errOrigin("an embed origin is https://, a host and an optional port")
 	}
 
 	host, port, hasPort := strings.Cut(rest, ":")
 
-	if err := checkHost(host); err != "" {
-		return refuse(err)
+	if why := checkHost(host); why != "" {
+		return "", errOrigin(why)
 	}
 
 	if hasPort {
@@ -79,13 +114,25 @@ func ParseEmbedOrigin(raw string) (string, error) {
 
 		switch {
 		case err != nil || port == "" || port[0] == '0' || n < 1 || n > 65535 || strconv.Itoa(n) != port:
-			return refuse("its port is not a number from 1 to 65535")
+			return "", errOrigin("its port is not a number from 1 to 65535")
 		case n == 443:
-			return refuse("443 is https's own port; leave it out")
+			return "", errOrigin("443 is https's own port; leave it out")
 		}
 	}
 
 	return "https://" + rest, nil
+}
+
+// asciiLower is s with its ASCII capitals lower-cased and nothing else changed.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+
+	return string(b)
 }
 
 // checkHost says why host is not a name an origin may carry, or nothing.
@@ -94,7 +141,9 @@ func checkHost(host string) string {
 		return "its host is empty or longer than 253 bytes"
 	}
 
-	for label := range strings.SplitSeq(host, ".") {
+	labels := strings.Split(host, ".")
+
+	for _, label := range labels {
 		if label == "" || len(label) > 63 {
 			return "its host has an empty label or one longer than 63 bytes"
 		}
@@ -107,20 +156,45 @@ func checkHost(host string) string {
 			c := label[i]
 			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
 				return "its host holds a character other than a letter, a digit, a hyphen or a dot " +
-					"(a wildcard, a path or an internationalised name in Unicode among them; write one in punycode)"
+					"(a wildcard, a path, a user or a query among them)"
 			}
 		}
+	}
+
+	// A HOST ENDING IN A NUMBER IS AN IPv4 ADDRESS TO A BROWSER, which it writes as four
+	// decimal numbers: any other spelling (127.1, 0x7f.0.0.1, 010.0.0.1) names a host the
+	// browser would write otherwise, and so frames nothing as written.
+	if allDigits(labels[len(labels)-1]) && !canonicalIPv4(labels) {
+		return "its host ends in a number, so it is an IPv4 address, which is written as four decimal numbers " +
+			"from 0 to 255 with no leading zero"
 	}
 
 	return ""
 }
 
-// quoted is s quoted, cut to the longest origin first, so a refusal never echoes more
-// than an origin's worth of what it was given.
-func quoted(s string) string {
-	if len(s) > maxEmbedOrigin {
-		s = s[:maxEmbedOrigin] + "..."
+func allDigits(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
 	}
 
-	return strconv.Quote(s)
+	return s != ""
+}
+
+// canonicalIPv4 says labels are four decimal numbers from 0 to 255, none with a leading
+// zero.
+func canonicalIPv4(labels []string) bool {
+	if len(labels) != 4 {
+		return false
+	}
+
+	for _, l := range labels {
+		n, err := strconv.Atoi(l)
+		if !allDigits(l) || err != nil || n > 255 || strconv.Itoa(n) != l {
+			return false
+		}
+	}
+
+	return true
 }

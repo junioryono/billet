@@ -228,9 +228,11 @@ func TestAnInteractiveSessionLivesWhileItsViewerWatches(t *testing.T) {
 
 	// THE VIEWER'S PAGE (#1026), on the edge's own origin and never carrying the token: framed
 	// nowhere until the application names where, then by exactly that, read from the ledger.
-	if minted.ViewerURL != origin+"/browser/sessions/"+sess.ID+"/live" ||
-		strings.Contains(minted.ViewerURL, minted.Token) {
-		t.Fatalf("the mint answered viewer_url %q", minted.ViewerURL)
+	// A URL CARRYING THE TOKEN IS NEVER PRINTED.
+	if want := origin + "/browser/sessions/" + sess.ID + "/live"; strings.Contains(minted.ViewerURL, minted.Token) {
+		t.Fatal("viewer_url carries the live view's token")
+	} else if minted.ViewerURL != want {
+		t.Fatalf("viewer_url is %q, want %q", minted.ViewerURL, want)
 	}
 
 	ancestors := func() (string, string) {

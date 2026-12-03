@@ -223,6 +223,15 @@ export function keyFromEvent(meta, ev) {
   if (typeof ev.key !== "string" || [...ev.key].length !== 1) {
     return null;
   }
+  // ALTGR TYPES A CHARACTER: Windows reports it as Control and Alt together, so a
+  // character with both that is not the key's own letter (@ on AltGr+Q) is text, as it is
+  // with the AltGraph state itself.
+  const altGr = (typeof ev.getModifierState === "function" && ev.getModifierState("AltGraph")) ||
+    (ev.ctrlKey && ev.altKey && !ev.metaKey && !(/^Key[A-Z]$/.test(ev.code || "") &&
+      ev.key.toLowerCase() === ev.code.slice(3).toLowerCase()));
+  if (altGr) {
+    return textFrames(meta, ev.key);
+  }
   if (ev.ctrlKey || ev.metaKey) {
     if (/^Key[A-Z]$/.test(ev.code || "") && (ev.key.toLowerCase() === "v")) {
       return null;
@@ -241,7 +250,7 @@ export function keyFromEvent(meta, ev) {
 // The input types the mirrored field takes as they are: the rest of the page's types
 // are text to type (a date typed as the page reads it), or nothing typed at all (a
 // checkbox, a button, a file).
-const MIRRORED_TYPES = new Set(["text", "password", "email", "tel", "url", "number", "search"]);
+const MIRRORED_TYPES = new Set(["text", "password", "email", "tel", "url", "search"]);
 const TYPED_AS_TEXT = new Set(["date", "datetime-local", "month", "time", "week"]);
 
 // mirrorFor is the native field a viewer shows for the page's focused field (#1026):
@@ -260,7 +269,15 @@ export function mirrorFor(focus) {
     return null;
   }
   let type = focus.type || "text";
-  if (TYPED_AS_TEXT.has(type)) {
+  let mode = inputmode;
+  let label = "";
+  if (type === "number") {
+    // A NUMBER IS TYPED IN A TEXT FIELD WITH A NUMBER KEYBOARD: a native number field
+    // empties any value that is not a number, the mirror's one character among them.
+    type = "text";
+    mode = inputmode || "decimal";
+    label = "Type into the page's number field";
+  } else if (TYPED_AS_TEXT.has(type)) {
     type = "text";
   } else if (!MIRRORED_TYPES.has(type)) {
     return null;
@@ -270,10 +287,10 @@ export function mirrorFor(focus) {
     email: "Type into the page's email field",
     tel: "Type into the page's phone field",
     url: "Type into the page's address field",
-    number: "Type into the page's number field",
     search: "Type into the page's search field",
   };
-  return { element: "input", type, inputmode, autocomplete, label: words[type] || "Type into the page's field" };
+  return { element: "input", type, inputmode: mode, autocomplete,
+    label: label || words[type] || "Type into the page's field" };
 }
 
 // SENTINEL is what the mirrored field holds while a person is not typing: one character
@@ -312,9 +329,47 @@ export class Mirror {
     if (value === "") {
       return { send: null, backspace: true, reset: true };
     }
-    const text = value.split(SENTINEL).join("");
+    // ONLY THE FIELD'S OWN CHARACTER IS DROPPED: what was typed or pasted went in before
+    // it or after it, wherever the caret was, so it is at one end; one pasted is the
+    // person's.
+    let text = value;
+    if (text.startsWith(SENTINEL)) {
+      text = text.slice(SENTINEL.length);
+    } else if (text.endsWith(SENTINEL)) {
+      text = text.slice(0, -SENTINEL.length);
+    }
     return { send: text === "" ? null : text, backspace: false, reset: true };
   }
+}
+
+// pinchZoom is the picture's zoom during a pinch: from start, the zoom when it began,
+// with the picture's untransformed centre, the fingers' middle and their distance then,
+// to their middle and distance now, keeping the point that was under the middle under it.
+// The picture is scaled about its centre, at least once and at most four times.
+export function pinchZoom(start, centre, mid0, dist0, mid, dist) {
+  const scale = Math.max(1, Math.min(4, start.scale * (dist / dist0)));
+  const k = scale / start.scale;
+  return {
+    scale,
+    x: mid.x - centre.x - k * (mid0.x - centre.x - start.x),
+    y: mid.y - centre.y - k * (mid0.y - centre.y - start.y),
+  };
+}
+
+// OPEN is the one message a framed viewer takes its token from.
+export const OPEN = "billet.live-view.open";
+
+// openFrom is the token a framed viewer takes from ev, a message event, or null: only a
+// message from parent (the window that framed it), from an origin a reply can be
+// addressed to, of the one shape, carrying a whole token, and only while nothing was
+// taken yet.
+export function openFrom(ev, parent, taken) {
+  const d = ev && ev.data;
+  if (taken || !ev || ev.source !== parent || ev.origin === "null" || typeof ev.origin !== "string" ||
+      !d || d.type !== OPEN || !validToken(d.token)) {
+    return null;
+  }
+  return d.token;
 }
 
 // How a view ended, in words a person reads, from the close the edge sent (#1022's

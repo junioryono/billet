@@ -2,14 +2,14 @@
 // the one party allowed to give it, and never from its URL.
 //
 // Framed (billet's SDK on an application's page, one of the embed origins the edge's
-// frame-ancestors names), it takes a message whose source is its parent window, and
-// answers that message's origin alone. Not framed (a mobile app's WebView), it defines
-// billetLiveViewOpen, which the app calls by injecting script: a window that merely
-// opened this page cannot call it, being of another origin, so nothing rests on what a
-// WebView reports as a message's source. The token goes into the WebSocket's
-// subprotocols and is dropped.
+// frame-ancestors names), it takes a message whose source is its parent window
+// (core.js's openFrom), and answers that message's origin alone. Not framed (a mobile
+// app's WebView), it defines billetLiveViewOpen, which the app calls by injecting
+// script: a window that merely opened this page cannot call it, being of another origin,
+// so nothing rests on what a WebView reports as a message's source. The token goes into
+// the WebSocket's subprotocols and is dropped.
 
-import { sessionFromPath, validToken, viewSocketURL } from "./core.js";
+import { openFrom, sessionFromPath, validToken, viewSocketURL } from "./core.js";
 import { LiveView } from "./view.js";
 
 const PREFIX = "billet.live-view.";
@@ -35,13 +35,13 @@ function start(token) {
 
 if (framed) {
   window.addEventListener("message", (ev) => {
-    const d = ev.data;
-    if (started || ev.source !== window.parent || !d || d.type !== PREFIX + "open" || ev.origin === "null") {
+    const token = openFrom(ev, window.parent, started);
+    if (token === null) {
       return;
     }
     const origin = ev.origin;
     reply = (msg) => window.parent.postMessage(msg, origin);
-    start(d.token);
+    start(token);
   });
   // READY SAYS NOTHING BUT THAT THE PAGE LOADED, so it may go to whoever framed it.
   window.parent.postMessage({ type: PREFIX + "ready" }, "*");

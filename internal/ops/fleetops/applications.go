@@ -702,7 +702,7 @@ func cmdApplicationsEmbed(ctx context.Context, env cli.Env, args []string) error
 		return err
 	}
 
-	kept, err := a.SetApplicationEmbedOrigins(ctx, ap.ID, origins, operatorBy())
+	kept, err := a.SetApplicationEmbedOrigins(ctx, ap.ID, origins, operatorBy(), "")
 	if err != nil {
 		return err
 	}

@@ -5,6 +5,7 @@
 const PREFIX = "billet.live-view.";
 const TOKEN = /^blv_[A-Za-z0-9_-]{43}$/;
 const VIEWER = /^\/browser\/sessions\/[0-9a-f]{32}\/live$/;
+const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
 
 // viewerURL is viewerUrl when it is a session's viewer page (viewer_url as billet
 // answered it), or null.
@@ -15,8 +16,9 @@ export function viewerURL(viewerUrl) {
   } catch {
     return null;
   }
-  if ((url.protocol !== "https:" && url.protocol !== "http:") || !VIEWER.test(url.pathname) || url.search ||
-      url.hash || url.username || url.password) {
+  // HTTPS, OR PLAIN HTTP ON THIS MACHINE ALONE.
+  const secure = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.includes(url.hostname));
+  if (!secure || !VIEWER.test(url.pathname) || url.search || url.hash || url.username || url.password) {
     return null;
   }
   return url;
@@ -38,14 +40,18 @@ export function isViewer(candidate, viewerUrl) {
 }
 
 // openScript is the script the wrapper injects once the page said it is ready: it hands
-// the page the token through the function only a top-level viewer page defines, and
-// nothing else. The token is held to its own alphabet first, so it is a JSON string
-// and nothing more.
-export function openScript(token) {
-  if (typeof token !== "string" || !TOKEN.test(token)) {
+// the page the token through the function only a top-level viewer page defines, and only
+// when the document it runs in is that viewer page, at viewerUrl's origin and path; an
+// injection that lands in any other document gives it nothing. The token is held to its
+// own alphabet first, so it is a JSON string and nothing more.
+export function openScript(token, viewerUrl) {
+  const url = viewerURL(viewerUrl);
+  if (typeof token !== "string" || !TOKEN.test(token) || !url) {
     return null;
   }
-  return `(function(){if(typeof window.billetLiveViewOpen==="function"){window.billetLiveViewOpen(${JSON.stringify(token)});}})();true;`;
+  const where = JSON.stringify(url.origin + url.pathname);
+  return `(function(){if(window.top===window&&location.origin+location.pathname===${where}&&` +
+    `typeof window.billetLiveViewOpen==="function"){window.billetLiveViewOpen(${JSON.stringify(token)});}})();true;`;
 }
 
 // parseEvent is one of the page's messages as an event: {type, ...} without the

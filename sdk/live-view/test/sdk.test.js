@@ -17,9 +17,12 @@ const TOKEN = "blv_" + "Q".repeat(43);
 // that records its message listeners.
 function loadSDK() {
   const listeners = new Set();
+  const timers = [];
   const win = {
     addEventListener: (type, f) => type === "message" && listeners.add(f),
     removeEventListener: (type, f) => type === "message" && listeners.delete(f),
+    setTimeout: (f, ms) => timers.push({ f, ms, cleared: false }) - 1,
+    clearTimeout: (id) => { if (timers[id]) timers[id].cleared = true; },
   };
   const posted = [];
   const frameWindow = { postMessage: (msg, origin) => posted.push({ msg, origin }) };
@@ -37,8 +40,32 @@ function loadSDK() {
   const context = vm.createContext({ URL });
   vm.runInContext(readFileSync(new URL("../js/sdk.js", import.meta.url), "utf8"), context);
   const deliver = (ev) => [...listeners].forEach((f) => f(ev));
-  return { sdk: context.BilletLiveView, container, posted, frameWindow, deliver, listeners };
+  // fire runs every timer not cleared, as if its time had come.
+  const fire = () => timers.filter((tm) => !tm.cleared).forEach((tm) => tm.f());
+  return { sdk: context.BilletLiveView, container, posted, frameWindow, deliver, listeners, timers, fire };
 }
+
+test("a frame that never says ready ends visibly, and its token is given to nobody", () => {
+  const { sdk, container, posted, frameWindow, deliver, timers, fire } = loadSDK();
+  const events = [];
+  sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN, onEvent: (e) => events.push(e) });
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 20000);
+  fire();
+  assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ type: "ended", why: "unavailable", code: 0 }]);
+  // A READY THAT COMES LATE IS GIVEN NOTHING.
+  deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } });
+  assert.equal(posted.length, 0);
+});
+
+test("a frame that says ready in time is not ended by the deadline", () => {
+  const { sdk, container, frameWindow, deliver, fire } = loadSDK();
+  const events = [];
+  sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN, onEvent: (e) => events.push(e), readyTimeout: 5000 });
+  deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } });
+  fire();
+  assert.deepEqual(events, []);
+});
 
 test("the token goes once to the frame's own origin, and only when the frame says it is ready", () => {
   const { sdk, container, posted, frameWindow, deliver } = loadSDK();
@@ -85,7 +112,12 @@ test("a destroyed view takes its frame and its listener, and gives its token to 
 
 test("mount refuses what is not a viewer page or a token", () => {
   const { sdk, container } = loadSDK();
+  // PLAIN HTTP ONLY ON THIS MACHINE.
+  for (const local of ["localhost:8099", "127.0.0.1", "[::1]:8080"]) {
+    sdk.mount(container, { viewerUrl: `http://${local}/browser/sessions/${SESSION}/live`, token: TOKEN }).destroy();
+  }
   for (const viewerUrl of ["not a url", "javascript:alert(1)", `https://edge.example/browser/sessions/${SESSION}/live?t=1`,
+    `http://edge.example/browser/sessions/${SESSION}/live`, `http://10.0.0.1/browser/sessions/${SESSION}/live`,
     `https://edge.example/browser/sessions/${SESSION}/live#${TOKEN}`, "https://edge.example/elsewhere",
     `https://u:p@edge.example/browser/sessions/${SESSION}/live`]) {
     assert.throws(() => sdk.mount(container, { viewerUrl, token: TOKEN }), /viewerUrl/, viewerUrl);
@@ -97,24 +129,37 @@ test("mount refuses what is not a viewer page or a token", () => {
 });
 
 test("the React Native wrapper hands the token only through the page's own function, as a JSON string", () => {
-  const script = openScript(TOKEN);
+  const script = openScript(TOKEN, VIEWER);
   assert.ok(script.includes(`window.billetLiveViewOpen(${JSON.stringify(TOKEN)})`));
   assert.ok(script.endsWith("true;"), "injectJavaScript's script ends in a value");
   for (const bad of ['blv_"+alert(1)+"', "", undefined, TOKEN + "'"]) {
-    assert.equal(openScript(bad), null, String(bad));
+    assert.equal(openScript(bad, VIEWER), null, String(bad));
   }
+  assert.equal(openScript(TOKEN, "https://edge.example/elsewhere"), null, "no viewer, no script");
 
-  // THE SCRIPT CALLS THE FUNCTION WHEN IT IS THERE, AND NOTHING WHEN IT IS NOT.
+  // THE SCRIPT CALLS THE FUNCTION ONLY IN THE VIEWER'S OWN TOP-LEVEL DOCUMENT.
+  const run = (location, top, fn) => {
+    const window = { billetLiveViewOpen: fn };
+    window.top = top === undefined ? window : top;
+    vm.runInNewContext(script, { window, location });
+  };
+  const viewerAt = { origin: "https://edge.example", pathname: `/browser/sessions/${SESSION}/live` };
   const got = [];
-  vm.runInNewContext(script, { window: { billetLiveViewOpen: (t) => got.push(t) } });
+  run(viewerAt, undefined, (t) => got.push(t));
   assert.deepEqual(got, [TOKEN]);
-  vm.runInNewContext(script, { window: {} });
+  run({ origin: "https://evil.example", pathname: viewerAt.pathname }, undefined, (t) => got.push(t));
+  run({ origin: viewerAt.origin, pathname: "/elsewhere" }, undefined, (t) => got.push(t));
+  run(viewerAt, {}, (t) => got.push(t));
+  assert.deepEqual(got, [TOKEN], "another document, or a framed one, is given nothing");
+  run(viewerAt, undefined, undefined);
 });
 
 test("the React Native wrapper shows the viewer page and nothing else, and reads only the page's events", () => {
   assert.equal(viewerURL(VIEWER).origin, "https://edge.example");
   assert.equal(viewerURL(`${VIEWER}?x=1`), null);
   assert.equal(viewerURL("file:///browser/sessions/" + SESSION + "/live"), null);
+  assert.equal(viewerURL(`http://edge.example/browser/sessions/${SESSION}/live`), null, "plain HTTP across a network");
+  assert.equal(viewerURL(`http://localhost:8099/browser/sessions/${SESSION}/live`).origin, "http://localhost:8099");
 
   assert.ok(isViewer(VIEWER, VIEWER));
   assert.ok(!isViewer("https://evil.example/browser/sessions/" + SESSION + "/live", VIEWER));

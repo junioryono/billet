@@ -13,14 +13,17 @@
 //
 // onEvent is called with {type, ...}: "connected"; "input" with held (whether this
 // viewer holds input); "ended" with why (revoked, session-ended, engine-lost,
-// restarting, closed, lost, unavailable, refused) and code, the close code or 0. Nothing
-// the page shows or a person types is told to it.
+// restarting, closed, ended, lost, unavailable, refused) and code, the close code or 0.
+// A frame that has not said it is ready within readyTimeout milliseconds (default
+// 20000: the page refused to be framed here, or did not load) ends as unavailable, and
+// its token is dropped. Nothing the page shows or a person types is told to it.
 (function (root) {
   "use strict";
 
   var PREFIX = "billet.live-view.";
   var TOKEN = /^blv_[A-Za-z0-9_-]{43}$/;
   var VIEWER = /^\/browser\/sessions\/[0-9a-f]{32}\/live$/;
+  var LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
 
   function mount(container, options) {
     var opts = options || {};
@@ -30,8 +33,10 @@
     } catch (e) {
       throw new Error("BilletLiveView: viewerUrl is not a URL");
     }
-    if ((url.protocol !== "https:" && url.protocol !== "http:") || !VIEWER.test(url.pathname) || url.search ||
-        url.hash || url.username || url.password) {
+    // HTTPS, OR PLAIN HTTP ON THIS MACHINE ALONE: a token is never handed to a page
+    // fetched with no transport security across a network.
+    var secure = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.indexOf(url.hostname) >= 0);
+    if (!secure || !VIEWER.test(url.pathname) || url.search || url.hash || url.username || url.password) {
       throw new Error("BilletLiveView: viewerUrl is not a session's viewer page (viewer_url, as billet answered it)");
     }
     if (typeof opts.token !== "string" || !TOKEN.test(opts.token)) {
@@ -55,6 +60,23 @@
     frame.style.display = "block";
 
     var win = container.ownerDocument.defaultView;
+    var waitReady = typeof opts.readyTimeout === "number" && opts.readyTimeout > 0 ? opts.readyTimeout : 20000;
+    var readyTimer = 0;
+    var ended = false;
+
+    function emit(out) {
+      if (out.type === "ended") {
+        if (ended) {
+          return;
+        }
+        ended = true;
+      }
+      try {
+        onEvent(out);
+      } catch (e) {
+        // The application's handler's error is its own.
+      }
+    }
 
     function onMessage(ev) {
       if (ev.source !== frame.contentWindow || ev.origin !== origin) {
@@ -67,6 +89,7 @@
       var type = d.type.slice(PREFIX.length);
       if (type === "ready") {
         if (token !== null) {
+          win.clearTimeout(readyTimer);
           frame.contentWindow.postMessage({ type: PREFIX + "open", token: token }, origin);
           token = null;
         }
@@ -81,20 +104,25 @@
       } else if (type !== "connected") {
         return;
       }
-      try {
-        onEvent(out);
-      } catch (e) {
-        // The application's handler's error is its own.
-      }
+      emit(out);
     }
 
     win.addEventListener("message", onMessage);
     container.appendChild(frame);
 
+    // A FRAME THAT NEVER SAYS READY ENDS, visibly, and its token goes with it.
+    readyTimer = win.setTimeout(function () {
+      if (token !== null) {
+        token = null;
+        emit({ type: "ended", why: "unavailable", code: 0 });
+      }
+    }, waitReady);
+
     return {
       frame: frame,
       destroy: function () {
         token = null;
+        win.clearTimeout(readyTimer);
         win.removeEventListener("message", onMessage);
         if (frame.parentNode) {
           frame.parentNode.removeChild(frame);

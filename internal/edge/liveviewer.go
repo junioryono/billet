@@ -26,10 +26,12 @@ import (
 // public on the pages that embed it. The page and its scripts are billet's own, run
 // nothing inline, and put what a guest's page says (its titles) in text alone.
 
-// The page's bounds: the reads of the ledger it holds at once and how long one may
-// take.
+// The page's bounds: the reads of the ledger it holds at once, few beside the ledger's
+// own readers so an anonymous page never takes them all from the control plane's other
+// reads, and how long a page waits for one, its slot and its answer together, before it
+// frames nowhere.
 const (
-	viewerReads    = 32
+	viewerReads    = 2
 	viewerReadWait = 2 * time.Second
 )
 
@@ -67,6 +69,9 @@ func (s *Server) viewerPage(w http.ResponseWriter, r *http.Request) {
 
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
+	// A FRAME ANOTHER SITE EMBEDS: a page that isolates itself (COEP require-corp) loads
+	// a frame only of a resource that says it may be.
+	h.Set("Cross-Origin-Resource-Policy", "cross-origin")
 	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' "+
 		s.viewSocketOrigin()+"; img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors "+ancestors)
 	api.WriteBody(w, liveview.Page)
@@ -80,33 +85,58 @@ func (s *Server) viewSocketOrigin() string {
 }
 
 // viewerAncestors is the embed origins session id's page may be framed by: none for
-// an id of no session's shape, a read the edge holds no room for, one that failed or
-// took past its bound, and any origin the parser does not take whole.
+// an id of no session's shape, a read the edge found no room for within its bound, one
+// that failed or did not answer within it, and any origin the parser does not take
+// whole. THE PAGE ANSWERS AT ITS BOUND whatever the source does: the read runs apart,
+// keeping its slot until it returns, so a source that ignores its context holds a slot
+// and never the page.
 func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 	if !viewerSession.MatchString(id) {
 		return nil
 	}
 
+	by := time.Now().Add(s.viewerWait)
+
+	read, cancel := context.WithDeadline(ctx, by)
+	defer cancel()
+
 	select {
 	case s.viewerReading <- struct{}{}:
-		defer func() { <-s.viewerReading }()
-	default:
+	case <-read.Done():
 		return nil
 	}
 
-	read, cancel := context.WithTimeout(ctx, s.viewerWait)
-	defer cancel()
+	type answer struct {
+		origins []string
+		err     error
+	}
 
-	origins, err := s.opts.Views.EmbedOrigins(read, id)
+	answered := make(chan answer, 1)
 
-	// AN ANSWER PAST ITS BOUND FRAMES NOTHING, asked of the time itself.
-	if err != nil || read.Err() != nil {
+	go func() {
+		defer func() { <-s.viewerReading }()
+
+		origins, err := s.opts.Views.EmbedOrigins(read, id)
+		answered <- answer{origins, err}
+	}()
+
+	var got answer
+
+	select {
+	case got = <-answered:
+	case <-read.Done():
+		return nil
+	}
+
+	// AN ANSWER PAST ITS BOUND FRAMES NOTHING, asked of the time itself, since the
+	// context's own timer may not have run yet.
+	if got.err != nil || !time.Now().Before(by) {
 		return nil
 	}
 
 	// A ROW BILLET DID NOT WRITE NAMES NOTHING: every origin is held to the parser again
 	// before it reaches a header, and one it refuses frames nowhere.
-	held, err := application.ParseEmbedOrigins(origins)
+	held, err := application.ParseEmbedOrigins(got.origins)
 	if err != nil {
 		return nil
 	}

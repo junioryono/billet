@@ -4,6 +4,11 @@
 // autocomplete), so the platform's keyboard, paste and password manager work; what is
 // typed is sent with insertText and the field cleared. Two fingers zoom and pan here,
 // never on the page. Nothing typed or shown is logged or stored.
+//
+// EVERY INPUT NAMES THE DOCUMENT IT WAS BEGUN ON: a press, a touch and the mirrored
+// field each take the page and document shown when the person began, so the engine drops
+// what was meant for a document the page has since left, and a change of document ends
+// the mirrored field and whatever it held.
 
 import {
   KIND,
@@ -11,27 +16,39 @@ import {
   SENTINEL,
   SUBPROTOCOL,
   TOKEN_PROTOCOL,
+  buttonName,
   decodeFrame,
   decodeScreen,
+  encodeFrame,
   endedWords,
   keyFromEvent,
   keyPress,
-  buttonName,
   mirrorFor,
+  modifiers,
+  pinchZoom,
   pointerFrame,
   readJSON,
   textFrames,
   toPage,
   touchFrame,
-  encodeFrame,
 } from "./core.js";
 
 // How long after a tap the mirrored field waits for the page to say a field is focused
-// before it lets the keyboard go: the engine reads the focus four times a second.
-const FOCUS_WAIT = 900;
+// before it lets the keyboard go: the engine reads the focus four times a second, and a
+// view's budget may hold a frame back up to a second.
+const FOCUS_WAIT = 2500;
 
-// The zoom a person may pinch to.
-const MAX_ZOOM = 4;
+// How long a view waits for its close after the engine said it ended.
+const ENDED_WAIT = 3000;
+
+// The keys the mirrored field sends as keys, with their modifiers, rather than type.
+const MIRROR_KEYS = ["Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp",
+  "PageDown", "Delete"];
+
+// sameDoc says a and b name the same page and document.
+function sameDoc(a, b) {
+  return !!a && !!b && a.page === b.page && a.doc === b.doc;
+}
 
 // LiveView draws the view into root's elements and speaks to the view's WebSocket.
 // emit tells whoever embeds the page what happened, never what was shown or typed.
@@ -53,14 +70,20 @@ export class LiveView {
     this.mirror = new Mirror();
     this.field = null;
     this.focus = null;
+    // armed is the document a person's own gesture opened the mirrored field for: only
+    // then is it shown, so a page that focuses a password field cannot raise a field the
+    // platform fills by itself.
+    this.armed = null;
     this.focusTimer = 0;
     this.drawing = false;
     this.pending = null;
     this.opened = false;
     this.over = false;
+    this.engineEnded = false;
     this.zoom = { scale: 1, x: 0, y: 0 };
     this.gesture = null;
     this.remoteTouch = null;
+    this.press = null;
     this.say("Connecting…");
   }
 
@@ -130,15 +153,18 @@ export class LiveView {
         this.root.classList.toggle("held", this.held);
         this.emit("input", { held: this.held });
         if (!this.held) {
-          this.hideMirror();
+          this.disarm();
         }
         break;
       }
       case KIND.ended:
-        this.endEngine("session-ended", "The browser session has ended.");
+        // THE ENGINE ENDED THIS VIEW: its browser ended, or another viewer took input from
+        // it. The close that follows says which, if it can.
+        this.engineEnded = true;
+        setTimeout(() => this.finish("ended", "This view has ended.", 0), ENDED_WAIT);
         break;
       case KIND.refused:
-        this.endEngine("refused", "Too many people are watching this session.");
+        this.finish("refused", "Too many people are watching this session.", 0);
         break;
     }
   }
@@ -160,11 +186,16 @@ export class LiveView {
         }
         this.ctx.drawImage(bitmap, 0, 0);
         bitmap.close();
+        if (this.meta && !sameDoc(this.meta, screen.meta)) {
+          this.disarm();
+        }
         this.meta = screen.meta;
         this.root.classList.add("showing");
         this.say(this.held ? "" : "Watching");
       })
-      .catch(() => {})
+      .catch(() => {
+        this.say("A frame of the page could not be shown.");
+      })
       .finally(() => {
         this.drawing = false;
         const next = this.pending;
@@ -207,7 +238,7 @@ export class LiveView {
 
   onFocus(v) {
     this.focus = mirrorFor(v);
-    if (this.focus && this.held) {
+    if (this.focus && this.held && sameDoc(this.armed, this.meta)) {
       clearTimeout(this.focusTimer);
       this.showMirror(this.focus);
     } else if (!this.focus) {
@@ -280,20 +311,34 @@ export class LiveView {
     try {
       f.setSelectionRange(f.value.length, f.value.length);
     } catch {
-      // A field of a type without a selection (email, number) keeps its caret.
+      // A field of a type without a selection (email) keeps its caret.
     }
   }
 
-  // act sends what the mirror said and clears the field.
+  // clearField empties the mirrored field and any composition, whatever it held, its
+  // caret after its one character.
+  clearField() {
+    this.mirror = new Mirror();
+    if (this.field) {
+      this.field.value = SENTINEL;
+      this.caretEnd();
+    }
+  }
+
+  // act sends what the mirror said, to the document the person opened it on, and clears
+  // the field: what was typed for a document no longer shown is dropped.
   act(step) {
-    if (!this.meta) {
+    if (!sameDoc(this.armed, this.meta)) {
+      if (step.reset) {
+        this.clearField();
+      }
       return;
     }
     if (step.backspace) {
-      this.sendAll(keyPress(this.meta, "Backspace"));
+      this.sendAll(keyPress(this.armed, "Backspace"));
     }
     if (step.send) {
-      this.sendAll(textFrames(this.meta, step.send));
+      this.sendAll(textFrames(this.armed, step.send));
     }
     if (step.reset && this.field) {
       this.field.value = SENTINEL;
@@ -301,34 +346,48 @@ export class LiveView {
     }
   }
 
-  // mirrorKey sends the keys a field does not type: Enter, Tab and the arrows.
+  // mirrorKey sends the keys a field does not type: Enter, Tab, the arrows and the like,
+  // with their modifiers.
   mirrorKey(ev) {
-    if (ev.isComposing || !this.meta) {
+    if (ev.isComposing || !sameDoc(this.armed, this.meta)) {
       return;
     }
-    if (ev.key === "Enter" && this.field.dataset.element === "input" ||
-        ["Tab", "ArrowUp", "ArrowDown", "Escape"].includes(ev.key)) {
+    const mods = modifiers(ev);
+    if ((ev.key === "Enter" && this.field.dataset.element === "input") || MIRROR_KEYS.includes(ev.key)) {
       ev.preventDefault();
-      this.sendAll(keyPress(this.meta, ev.key));
+      this.sendAll(keyPress(this.armed, ev.key, mods));
     } else if (ev.key === "Enter") {
       ev.preventDefault();
-      this.sendAll(textFrames(this.meta, "\n"));
+      this.sendAll(textFrames(this.armed, "\n"));
     }
   }
 
+  // hideMirror hides the mirrored field and lets the keyboard go, keeping nothing in it.
   hideMirror() {
     this.root.classList.remove("typing");
     if (this.field && document.activeElement === this.field) {
       this.field.blur();
     }
+    this.clearField();
   }
 
-  // focusMirror is called in a person's gesture: the keyboard comes up now, and goes
-  // again if the page says no field took the focus.
+  // disarm ends the mirrored field's authority: its document left, input lost, or the
+  // view ended. A new gesture opens it again.
+  disarm() {
+    this.armed = null;
+    clearTimeout(this.focusTimer);
+    this.hideMirror();
+    this.press = null;
+    this.remoteTouch = null;
+  }
+
+  // focusMirror is called in a person's gesture: the keyboard comes up now, for the
+  // document shown, and goes again if the page says no field took the focus.
   focusMirror() {
-    if (!this.held) {
+    if (!this.held || !this.meta) {
       return;
     }
+    this.armed = { page: this.meta.page, doc: this.meta.doc };
     const want = this.focus || mirrorFor({ tag: "input", type: "text" });
     const field = this.field || this.makeField(want);
     // SHOWN BEFORE IT IS FOCUSED: a hidden field takes no focus, and the page's word on
@@ -351,6 +410,8 @@ export class LiveView {
     s.addEventListener("pointerdown", (ev) => this.onPointer(ev, "down"));
     s.addEventListener("pointermove", (ev) => this.onPointer(ev, "move"));
     s.addEventListener("pointerup", (ev) => this.onPointer(ev, "up"));
+    s.addEventListener("pointercancel", () => this.releasePress());
+    s.addEventListener("lostpointercapture", () => this.releasePress());
     s.addEventListener("wheel", (ev) => this.onWheel(ev), { passive: false });
     s.addEventListener("contextmenu", (ev) => ev.preventDefault());
     s.addEventListener("touchstart", (ev) => this.onTouch(ev, "start"), { passive: false });
@@ -363,29 +424,53 @@ export class LiveView {
     this.pagesSelect.addEventListener("change", () => {
       this.send(encodeFrame(KIND.select, { id: this.pagesSelect.value }));
     });
-    window.addEventListener("resize", () => this.fit());
-    if (window.visualViewport) {
-      window.visualViewport.addEventListener("resize", () => this.fit());
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(() => this.fit()).observe(this.stage);
+    } else {
+      window.addEventListener("resize", () => this.fit());
     }
   }
 
-  // onPointer carries a mouse or a pen; a finger is onTouch's.
+  // onPointer carries a mouse or a pen; a finger is onTouch's. A press is sent to the
+  // document it began on, its release where the pointer last was on the picture.
   onPointer(ev, type) {
     if (ev.pointerType === "touch" || !this.meta || !this.held) {
       return;
     }
     const at = toPage(this.meta, this.canvas.getBoundingClientRect(), ev.clientX, ev.clientY);
-    if (!at) {
-      return;
-    }
     if (type === "down") {
+      if (!at) {
+        return;
+      }
       this.surface.focus({ preventScroll: true });
       this.surface.setPointerCapture(ev.pointerId);
+      this.press = { target: { page: this.meta.page, doc: this.meta.doc }, at, button: buttonName(ev.button) };
+    }
+    const target = this.press ? this.press.target : this.meta;
+    const point = at || (this.press && this.press.at);
+    if (!point) {
+      return;
+    }
+    if (this.press && at) {
+      this.press.at = at;
     }
     ev.preventDefault();
     const button = type === "move" ? "none" : buttonName(ev.button);
     const clicks = type === "move" ? 0 : Math.max(1, Math.min(3, ev.detail || 1));
-    this.send(pointerFrame(this.meta, type, at, ev, { button, clicks }));
+    this.send(pointerFrame(target, type, point, ev, { button, clicks }));
+    if (type === "up") {
+      this.press = null;
+    }
+  }
+
+  // releasePress lets a press go that the pointer's capture or the platform ended.
+  releasePress() {
+    const press = this.press;
+    if (!press) {
+      return;
+    }
+    this.press = null;
+    this.send(pointerFrame(press.target, "up", press.at, { buttons: 0 }, { button: press.button, clicks: 1 }));
   }
 
   onWheel(ev) {
@@ -402,14 +487,15 @@ export class LiveView {
     this.send(pointerFrame(this.meta, "wheel", at, ev, { dx: clamp(ev.deltaX), dy: clamp(ev.deltaY) }));
   }
 
-  // onTouch sends one finger to the page as touches; a second finger takes the gesture
-  // here, as a zoom and a pan of the picture, and cancels the page's touch.
+  // onTouch sends one finger to the page as touches, to the document the touch began on;
+  // a second finger takes the gesture here, as a zoom and a pan of the picture, and
+  // cancels the page's touch.
   onTouch(ev, type) {
     ev.preventDefault();
     const touches = [...ev.touches];
     if (touches.length >= 2 || this.gesture) {
-      if (this.remoteTouch && this.meta) {
-        this.send(touchFrame(this.meta, "cancel", []));
+      if (this.remoteTouch) {
+        this.send(touchFrame(this.remoteTouch.target, "cancel", []));
         this.remoteTouch = null;
       }
       this.localGesture(touches);
@@ -431,23 +517,29 @@ export class LiveView {
         return;
       }
       if (type === "start") {
-        this.remoteTouch = { at: Date.now(), x: touches[0].clientX, y: touches[0].clientY };
+        this.remoteTouch = { at: Date.now(), x: touches[0].clientX, y: touches[0].clientY,
+          target: { page: this.meta.page, doc: this.meta.doc } };
       }
-      this.send(touchFrame(this.meta, type, points));
+      if (this.remoteTouch) {
+        this.send(touchFrame(this.remoteTouch.target, type, points));
+      }
       return;
     }
     if (this.remoteTouch) {
       const tap = this.remoteTouch;
       this.remoteTouch = null;
-      this.send(touchFrame(this.meta, type, []));
+      this.send(touchFrame(tap.target, type, []));
       const t = ev.changedTouches[0];
       // A TAP IS A PERSON'S GESTURE: the keyboard comes up in it, or never.
-      if (type === "end" && t && Date.now() - tap.at < 600 && Math.hypot(t.clientX - tap.x, t.clientY - tap.y) < 12) {
+      if (type === "end" && t && sameDoc(tap.target, this.meta) && Date.now() - tap.at < 600 &&
+          Math.hypot(t.clientX - tap.x, t.clientY - tap.y) < 12) {
         this.focusMirror();
       }
     }
   }
 
+  // localGesture zooms and pans the picture, keeping the point under the fingers' middle
+  // where it was when the pinch began.
   localGesture(touches) {
     if (touches.length < 2) {
       this.gesture = touches.length === 0 ? null : this.gesture;
@@ -457,12 +549,15 @@ export class LiveView {
     const mid = { x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 };
     const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
     if (!this.gesture) {
-      this.gesture = { dist, mid, start: { ...this.zoom } };
+      const r = this.surface.getBoundingClientRect();
+      // THE SURFACE'S CENTRE UNMOVED: the transform scales about it, so its moved centre
+      // less the translation is where it sits.
+      const centre = { x: r.left + r.width / 2 - this.zoom.x, y: r.top + r.height / 2 - this.zoom.y };
+      this.gesture = { dist, mid, centre, start: { ...this.zoom } };
       return;
     }
     const g = this.gesture;
-    const scale = Math.max(1, Math.min(MAX_ZOOM, g.start.scale * (dist / g.dist)));
-    this.zoom = { scale, x: g.start.x + (mid.x - g.mid.x), y: g.start.y + (mid.y - g.mid.y) };
+    this.zoom = pinchZoom(g.start, g.centre, g.mid, g.dist, mid, dist);
     this.applyZoom();
   }
 
@@ -484,9 +579,10 @@ export class LiveView {
     this.surface.style.transform = `translate(${z.x}px, ${z.y}px) scale(${z.scale})`;
   }
 
-  // onKey is a desktop keyboard on the picture; the mirrored field handles its own.
+  // onKey is a desktop keyboard on the picture alone: the mirrored field, the page list
+  // and the buttons keep their own keys.
   onKey(ev) {
-    if (!this.meta || !this.held || ev.target === this.field || ev.target === this.pagesSelect) {
+    if (!this.meta || !this.held || (ev.target !== this.surface && ev.target !== document.body)) {
       return;
     }
     const frames = keyFromEvent(this.meta, ev);
@@ -496,9 +592,10 @@ export class LiveView {
     }
   }
 
-  // onPaste types what was pasted, as text; the mirrored field's paste is its input's.
+  // onPaste types what was pasted on the picture, as text; the mirrored field's paste is
+  // its input's.
   onPaste(ev) {
-    if (!this.meta || !this.held || ev.target === this.field) {
+    if (!this.meta || !this.held || (ev.target !== this.surface && ev.target !== document.body)) {
       return;
     }
     const text = ev.clipboardData ? ev.clipboardData.getData("text/plain") : "";
@@ -508,24 +605,25 @@ export class LiveView {
     }
   }
 
-  endEngine(why, words) {
-    this.finish(why, words, 0);
-  }
-
+  // end is the view's close: its code says why, and a close with no code of its own after
+  // the engine said it ended is that end.
   end(code) {
+    if (this.engineEnded && ![4401, 4409, 4502, 1001].includes(code)) {
+      this.finish("ended", "This view has ended.", code);
+      return;
+    }
     const { why, words } = endedWords(code, this.opened);
     this.finish(why, words, code);
   }
 
-  // finish shows why the view ended, once, and tells the embedder: the first reason
-  // stands, so the close that follows an engine's own end does not replace it.
+  // finish shows why the view ended, once, and tells the embedder.
   finish(why, words, code) {
     if (this.over) {
       return;
     }
     this.over = true;
     this.held = false;
-    this.hideMirror();
+    this.disarm();
     this.root.classList.remove("held", "typing");
     this.root.classList.add("over");
     this.endedBox.querySelector("p").textContent = words;

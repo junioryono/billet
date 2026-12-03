@@ -179,19 +179,20 @@ func TestLeaseCommandsWhileViewsStream(t *testing.T) {
 	}
 
 	// cycle starts a session and releases it, timing each command from the API's answer
-	// to the ledger's record of it.
+	// (the ledger's record of the request, which the node's long-poll then carries) to the
+	// first read that finds its outcome recorded.
 	cycle := func() (time.Duration, time.Duration) {
-		began := time.Now()
 		id := start()
+		began := time.Now()
 		awaitSession(t, s, id, sessions.StateRunning)
 		running := time.Since(began)
 
-		began = time.Now()
 		if code, body := call(http.MethodPost, "/api/v1/browser/sessions/"+id+"/release", ""); code !=
 			http.StatusAccepted {
 			t.Fatalf("a release answered %d %s", code, body)
 		}
 
+		began = time.Now()
 		awaitSession(t, s, id, sessions.StateReleased)
 
 		return running, time.Since(began)
@@ -221,14 +222,16 @@ func TestLeaseCommandsWhileViewsStream(t *testing.T) {
 		t.Fatalf("the live view's mint answered %d", code)
 	}
 
-	var (
-		carried atomic.Int64
-		readers sync.WaitGroup
-	)
+	var readers sync.WaitGroup
+
+	// EACH VIEWER'S OWN COUNT, and whether its stream ended: one viewer that stops is not
+	// hidden by another that runs.
+	carried := make([]atomic.Int64, views)
+	stopped := make([]atomic.Bool, views)
 
 	streamsBegan := time.Now()
 
-	for range views {
+	for i := range views {
 		viewer, resp, err := websocket.DialOffering(t.Context(), minted.URL,
 			[]string{api.LiveViewSubprotocol, api.LiveViewTokenProtocol + minted.Token}, api.LiveViewSubprotocol, nil,
 			client)
@@ -243,11 +246,13 @@ func TestLeaseCommandsWhileViewsStream(t *testing.T) {
 		t.Cleanup(func() { _ = viewer.Close() })
 
 		readers.Go(func() {
+			defer stopped[i].Store(true)
+
 			buf := make([]byte, 64<<10)
 
 			for {
 				n, err := viewer.Read(buf)
-				carried.Add(int64(n))
+				carried[i].Add(int64(n))
 
 				if err != nil {
 					return
@@ -256,11 +261,30 @@ func TestLeaseCommandsWhileViewsStream(t *testing.T) {
 		})
 	}
 
-	// THE BURST SPENT FIRST: each view may take a second's budget at once, so the rate is
-	// counted from after it.
+	total := func() []int64 {
+		out := make([]int64, views)
+		for i := range carried {
+			out[i] = carried[i].Load()
+		}
+
+		return out
+	}
+
+	// EVERY VIEWER FLOWING, then its burst spent, before anything is timed: the rate is
+	// counted from after each view's second's burst.
+	waitUntil(t, "every viewer to be sent a frame", func() bool {
+		for i := range carried {
+			if carried[i].Load() < int64(frameSize) {
+				return false
+			}
+		}
+
+		return true
+	})
+
 	time.Sleep(2 * time.Second)
 
-	fromBytes, from := carried.Load(), time.Now()
+	fromBytes, from := total(), time.Now()
 
 	measure("with " + strconv.Itoa(views) + " views streaming")
 
@@ -269,18 +293,31 @@ func TestLeaseCommandsWhileViewsStream(t *testing.T) {
 		time.Sleep(left)
 	}
 
-	elapsed := time.Since(from)
-	rate := float64(carried.Load()-fromBytes) / elapsed.Seconds()
+	elapsed, toBytes := time.Since(from), total()
 	budget := float64(config.DefaultViewBandwidth)
 
-	t.Logf("%d views carried %.1f MiB/s in all over %s after their burst, %.2f MiB/s a view against a budget "+
-		"of %.0f MiB/s (%s since they opened)", views, rate/(1<<20), elapsed.Round(time.Millisecond),
-		rate/float64(views)/(1<<20), budget/(1<<20), time.Since(streamsBegan).Round(time.Millisecond))
+	var sum float64
 
-	// HELD TO THE BUDGET, once its burst is spent.
-	if perView := rate / float64(views); perView > budget*1.05 {
-		t.Errorf("a view carried %.2f MiB/s, past its budget of %.0f MiB/s", perView/(1<<20), budget/(1<<20))
+	// EACH VIEW HELD TO ITS BUDGET, and each still flowing at nearly all of it: a view that
+	// stopped, or one starved by another, fails here.
+	for i := range views {
+		rate := float64(toBytes[i]-fromBytes[i]) / elapsed.Seconds()
+		sum += rate
+
+		switch {
+		case stopped[i].Load():
+			t.Errorf("viewer %d's stream ended while it was measured", i+1)
+		case rate > budget*1.05:
+			t.Errorf("viewer %d carried %.2f MiB/s, past its budget of %.0f MiB/s", i+1, rate/(1<<20), budget/(1<<20))
+		case rate < budget*0.8:
+			t.Errorf("viewer %d carried %.2f MiB/s, well short of its budget of %.0f MiB/s", i+1, rate/(1<<20),
+				budget/(1<<20))
+		}
 	}
+
+	t.Logf("%d views carried %.1f MiB/s in all over %s after their burst, %.2f MiB/s a view on average against a "+
+		"budget of %.0f MiB/s (%s since they opened)", views, sum/(1<<20), elapsed.Round(time.Millisecond),
+		sum/float64(views)/(1<<20), budget/(1<<20), time.Since(streamsBegan).Round(time.Millisecond))
 
 	if code, body := call(http.MethodPost, "/api/v1/browser/sessions/"+streamed+"/release", ""); code !=
 		http.StatusAccepted {
@@ -288,7 +325,20 @@ func TestLeaseCommandsWhileViewsStream(t *testing.T) {
 	}
 
 	awaitSession(t, s, streamed, sessions.StateReleased)
-	readers.Wait()
+
+	// THE VIEWERS' STREAMS END WITH THE SESSION, within a bound.
+	joined := make(chan struct{})
+
+	go func() {
+		readers.Wait()
+		close(joined)
+	}()
+
+	select {
+	case <-joined:
+	case <-time.After(30 * time.Second):
+		t.Fatal("a viewer's stream did not end within 30s of its session's release")
+	}
 }
 
 // spread is durations' median, 95th percentile and largest.

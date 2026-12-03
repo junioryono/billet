@@ -45,7 +45,7 @@ func TestAnApplicationSetsItsOwnEmbedOrigins(t *testing.T) {
 	setBy := slices.Clone(apps.setBy)
 	apps.mu.Unlock()
 
-	if len(setBy) != 1 || setBy[0] != wsID(7)+" by application "+wsID(7)+" key "+wsID(8) {
+	if len(setBy) != 1 || setBy[0] != wsID(7)+" key "+wsID(8)+" by application "+wsID(7)+" key "+wsID(8) {
 		t.Errorf("wrote %q; want the grant's application, by its key", setBy)
 	}
 
@@ -84,7 +84,7 @@ func TestAnEmbedOriginsRefusalWritesNothing(t *testing.T) {
 		{`{"origins": ["https://a.example", "https://A.example"]}`, "named twice"},
 		{`{"origins": ["https://a.example:443"]}`, "443"},
 		{`{}`, "origins is required"},
-		{`{"origins": null}`, "origins is required"},
+		{`{"origins": null}`, "names a member"},
 		{`{"origins": "https://a.example"}`, "not the JSON object"},
 		{`{"origins": [], "more": 1}`, "names a member"},
 	} {

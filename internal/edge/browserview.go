@@ -101,6 +101,8 @@ type views struct {
 	// wait for it, viewPauseCap, which a test shortens.
 	budget   int64
 	pauseCap time.Duration
+	// waiting, nil outside a test, is told each budget's wait as it begins.
+	waiting func(time.Duration)
 }
 
 // The live view's bandwidth (#1026): each view's engine frames are held to its budget
@@ -122,9 +124,9 @@ type pace struct {
 
 // after is how long the view waits, from now, before it reads the frame after one of n
 // bytes: none while it is within its budget and the second's burst, and otherwise what
-// it is past it by, at most cap. What a wait cut short by cap leaves is carried to the
-// next frame's, so a run of frames is held to the budget as long as each one is within
-// cap's worth of it; a larger one is carried at one frame every cap.
+// it is past it by, at most cap. What is owed is never more than cap from now: a frame
+// larger than cap's worth of the budget is carried at one frame every cap, and leaves no
+// debt to hold back the small frames after it (the focus, the held, the pages).
 func (p *pace) after(n int64, now time.Time) time.Duration {
 	if p.rate <= 0 {
 		return 0
@@ -136,7 +138,11 @@ func (p *pace) after(n int64, now time.Time) time.Duration {
 
 	p.at = p.at.Add(time.Duration(float64(n) / p.rate * float64(time.Second)))
 
-	return min(max(p.at.Sub(now), 0), p.cap)
+	if ceiling := now.Add(p.cap); p.at.After(ceiling) {
+		p.at = ceiling
+	}
+
+	return max(p.at.Sub(now), 0)
 }
 
 var refuseLiveView = &api.Refusal{Status: http.StatusNotFound, Code: api.CodeNotFound, Message: "no such live view"}
@@ -471,6 +477,10 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 			// viewer's newest frame, so what this wait holds back is dropped there. A view's
 			// end ends the wait.
 			if wait := budget.after(5+n, time.Now()); wait > 0 {
+				if s.views.waiting != nil {
+					s.views.waiting(wait)
+				}
+
 				pause := time.NewTimer(wait)
 
 				select {

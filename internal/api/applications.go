@@ -27,7 +27,7 @@ type Applications interface {
 	// already held to application.ParseEmbedOrigins, recording by, and answers them as
 	// kept: ErrNoApplication for an application that no longer stands, and any other
 	// error could-not-tell.
-	SetEmbedOrigins(ctx context.Context, id string, origins []string, by string) ([]string, error)
+	SetEmbedOrigins(ctx context.Context, id, keyID string, origins []string, by string) ([]string, error)
 }
 
 // ErrNoApplication is an application or a key that does not stand.
@@ -75,7 +75,7 @@ type EmbedOriginsRequest struct {
 	// Origins are https origins written exactly (https://, a host, an optional port
 	// other than 443, nothing after it), at most 16; an empty list frames the live view
 	// nowhere. Required.
-	Origins *[]string `json:"origins"`
+	Origins []string `json:"origins" nullable:"false"`
 }
 
 // EmbedOriginsResponse is the application's embed origins as kept: lower-cased and
@@ -231,7 +231,7 @@ func (a *API) setEmbedOrigins(w http.ResponseWriter, r *http.Request, g *webauth
 		return
 	}
 
-	origins, err := application.ParseEmbedOrigins(*req.Origins)
+	origins, err := application.ParseEmbedOrigins(req.Origins)
 	if err != nil {
 		a.writeRefusal(w, &Refusal{http.StatusBadRequest, CodeBadRequest,
 			strings.TrimPrefix(err.Error(), "application: ")})
@@ -239,7 +239,7 @@ func (a *API) setEmbedOrigins(w http.ResponseWriter, r *http.Request, g *webauth
 		return
 	}
 
-	kept, err := a.applications.SetEmbedOrigins(r.Context(), g.Principal.ApplicationID, origins,
+	kept, err := a.applications.SetEmbedOrigins(r.Context(), g.Principal.ApplicationID, g.Principal.KeyID, origins,
 		"application "+g.Principal.ApplicationID+" key "+g.Principal.KeyID)
 
 	switch {

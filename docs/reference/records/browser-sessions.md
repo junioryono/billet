@@ -67,12 +67,14 @@ Measured on 2026-12-03 on the shared Linux test host, for [ADR-050](../decisions
 | A tap on the password field and a paste from the clipboard | the mirrored field became a `password` input with `current-password`; the remote field read the pasted password, and the mirrored field held nothing of it afterwards |
 | Enter | the remote form submitted; the site was sent exactly the email and the password, and the engine's log held neither |
 | The token revoked | the SDK reported `ended`, `revoked`, 4401, 1.06 s after the revocation (the edge's watch looks every two seconds) |
-| A second token's view, then the session stopped | `ended`, `session-ended`, 4409, 7 ms after |
+| A second token's view, then the session stopped | `ended`, `session-ended`, 4409, 7 ms after; the frame showed each end in its words |
+| The application's page framing on an origin it does not name | the browser refused the frame, the SDK reported `ended`, `unavailable` after its ready deadline, and no token was posted |
+| A page list carrying markup in a title (put in the engine's stream by the test, #1331) | listed as exactly that text, no element made and no script run on the viewer's origin |
 | The token offered to another session's view | 404 |
 
-**What it found.** The first run's tap reached the remote field and the viewer showed its mirrored field, but the field was still hidden at the moment of the tap, so its `focus()` did nothing and no keyboard would have come up; the tap now shows the field before it focuses it. The viewer's policy refuses `eval`, which Playwright's own polling inside a page uses, so the driver polls from outside. And the engine's list of pages never carries a page's title: it shows Chrome's name for the page before its title was read (its address), before and after the title changes, filed under #1022; the viewer shows whatever the list holds as text.
+**What it found.** The first run's tap reached the remote field and the viewer showed its mirrored field, but the field was still hidden at the moment of the tap, so its `focus()` did nothing and no keyboard would have come up; the tap now shows the field before it focuses it. The viewer's policy refuses `eval`, which Playwright's own polling inside a page uses, so the driver polls from outside. And the engine's list of pages never carries a page's title: it shows Chrome's name for the page before its title was read (its address), before and after the title changes (#1331, a follow-up to #1022); the viewer shows whatever the list holds as text.
 
-**Not measured: a real WKWebView.** The React Native wrapper was not run on iOS: opening an Expo Go link on this Mac's simulator always asks a person to tap "Open", which a session cannot do unattended. The wrapper's message protocol and its token hand-off are unit-tested through JavaScript (`sdk/live-view/test`), and the hand-off rests on a function only the page's own origin or the native side can call, not on what a WebView reports as a message's source; the manual run is a follow-up.
+**Not measured: a real WKWebView.** The React Native wrapper was not run on iOS: opening an Expo Go link on this Mac's simulator always asks a person to tap "Open", which a session cannot do unattended. The wrapper's message protocol and its token hand-off are unit-tested through JavaScript (`sdk/live-view/test`), and the hand-off rests on a function only the page's own origin or the native side can call, not on what a WebView reports as a message's source; the manual run is #1330.
 
 ## Lease commands while live views stream (#1026)
 
@@ -80,9 +82,11 @@ Measured on 2026-12-03 on the shared Linux test host under its heavy lock, with 
 
 | Views streaming | Start to running, p50 / p95 / max | Release to released, p50 / p95 / max | Each view after its burst |
 |---|---|---|---|
-| none | 109 / 162 / 162 ms | 107 / 117 / 117 ms | |
-| 8 (32 MiB/s in all) | 111 / 160 / 160 ms | 108 / 111 / 111 ms | 4.00 MiB/s |
+| none | 102 / 151 / 151 ms | 102 / 103 / 103 ms | |
+| 8 (32 MiB/s in all) | 102 / 102 / 102 ms | 102 / 104 / 104 ms | 4.00 MiB/s |
 | none | 110 / 111 / 111 ms | 109 / 114 / 114 ms | |
 | 32 (128 MiB/s in all) | 109 / 157 / 157 ms | 106 / 111 / 111 ms | 4.00 MiB/s |
+
+Each figure runs from the API's answer to a start or a release (the ledger's record of the request, which the node's long-poll carries) to the first read that found its outcome recorded; the 8-view rows are the second run, after the test timed from the answer rather than from the request, and every viewer was held to its budget and to at least 80% of it (each counted on its own).
 
 Lease commands took no longer with views streaming: they travel the long-poll, and views the relay channel, a connection of their own. Each view was held to its 4 MiB a second, its rate counted over ten seconds after its first two, which hold its one-second burst. Not measured here: a real guest's engine and a network between the plane and its node, which a real view's frames cross.
