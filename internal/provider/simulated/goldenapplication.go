@@ -26,6 +26,15 @@ func (p *Provider) recordApplication(name string, app provider.GoldenApplication
 	}
 }
 
+// OnCaptureApplication runs fn with what each application's capture clears as it is
+// admitted, before it is taken: what a test reads there is what was true at the capture.
+func (h *Host) OnCaptureApplication(fn func(cleared []provider.ClearedToken)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.onCaptureApplication = fn
+}
+
 // ScriptOlderBuildGuest makes every application build's guest from now on one whose image
 // predates the claim: it holds, claiming nothing it built.
 func (h *Host) ScriptOlderBuildGuest(older bool) {
@@ -50,8 +59,11 @@ func (p *Provider) buildLocked(instance string) (*record, error) {
 }
 
 // PushBuildToken hands a build's guest its token, recorded by fingerprint and expiry before
-// the guest takes it, only for a build of the token's repository not yet captured.
-func (p *Provider) PushBuildToken(ctx context.Context, instance string, tok agentauth.RepositoryToken) error {
+// the guest takes it, only for a build of the token's repository, by name and id, not yet
+// captured.
+func (p *Provider) PushBuildToken(ctx context.Context, instance string, repositoryID int64,
+	tok agentauth.RepositoryToken,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -71,13 +83,13 @@ func (p *Provider) PushBuildToken(ctx context.Context, instance string, tok agen
 	fingerprint := agentauth.TokenFingerprint(tok.Token.Reveal())
 
 	switch {
-	case !strings.EqualFold(r.application.Repository, tok.Repository):
+	case !strings.EqualFold(r.application.Repository, tok.Repository) || r.application.RepositoryID != repositoryID:
 		return fmt.Errorf("simulated: %s builds %s, so it is given no token for %s", instance,
 			r.application.Repository, tok.Repository)
-	case r.captured:
-		return fmt.Errorf("simulated: %s is being captured, so it is given no build token", instance)
 	case r.buildTokenHeld:
 		return nil
+	case r.captured:
+		return fmt.Errorf("simulated: %s is being captured, so it is given no build token", instance)
 	}
 
 	if !slices.ContainsFunc(r.buildTokens, func(t provider.PushedToken) bool { return t.Fingerprint == fingerprint }) {
@@ -123,14 +135,19 @@ func (p *Provider) GoldenHold(ctx context.Context, instance string) (provider.Go
 	return hold, nil
 }
 
-// errTokenUncleared is a capture that leaves a token the build's guest was pushed uncleared.
-var errTokenUncleared = errors.New("simulated: a token pushed to the build's guest is not among those the " +
-	"capture clears")
+var (
+	// errTokenUncleared is a capture that leaves a token the build's guest was pushed
+	// uncleared.
+	errTokenUncleared = errors.New("simulated: a token pushed to the build's guest is not among those the " +
+		"capture clears")
+	// errTokenLive is a token cleared as expired that this host's clock says is not.
+	errTokenLive = errors.New("simulated: a token the capture clears as expired is not past its expiry here")
+)
 
 // CaptureApplication captures an application's build, refused unless app is the one it was
 // launched with and every token recorded pushed is cleared.
 func (p *Provider) CaptureApplication(ctx context.Context, instance, snapshot, scope string,
-	app provider.GoldenApplication, cleared []string,
+	app provider.GoldenApplication, cleared []provider.ClearedToken,
 ) (provider.SnapshotEvidence, error) {
 	if err := ctx.Err(); err != nil {
 		return provider.SnapshotEvidence{}, err
@@ -143,6 +160,14 @@ func (p *Provider) CaptureApplication(ctx context.Context, instance, snapshot, s
 	builder, ours := provider.LeaseOf(instance)
 	if !ours {
 		return provider.SnapshotEvidence{}, fmt.Errorf("simulated: %s names no lease", instance)
+	}
+
+	p.host.mu.Lock()
+	hook := p.host.onCaptureApplication
+	p.host.mu.Unlock()
+
+	if hook != nil {
+		hook(slices.Clone(cleared))
 	}
 
 	p.host.mu.Lock()
@@ -159,8 +184,13 @@ func (p *Provider) CaptureApplication(ctx context.Context, instance, snapshot, s
 	}
 
 	for _, t := range r.buildTokens {
-		if !slices.Contains(cleared, t.Fingerprint) {
+		at := slices.IndexFunc(cleared, func(c provider.ClearedToken) bool { return c.Fingerprint == t.Fingerprint })
+
+		switch {
+		case at < 0:
 			return provider.SnapshotEvidence{}, errTokenUncleared
+		case !cleared[at].Revoked && p.now().Before(t.ExpiresAt.Add(provider.BuildTokenSkew)):
+			return provider.SnapshotEvidence{}, errTokenLive
 		}
 	}
 

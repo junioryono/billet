@@ -227,6 +227,9 @@ type Provider struct {
 	// secretsDialer reaches a guest's secrets' receiver for a test; nil is the guest's
 	// own vsock (dialReceiver).
 	secretsDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
+	// buildClock is the clock a capture holds a build token cleared as expired to, for a
+	// test; nil is time.Now.
+	buildClock func() time.Time
 	// checkoutDialer reaches a guest's checkout service for a test; nil is the guest's own
 	// vsock (dialCheckout).
 	checkoutDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)

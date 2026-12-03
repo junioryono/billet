@@ -194,6 +194,10 @@ var (
 	// ErrUnfit is a golden build that said it runs what no fork of it could be made
 	// unique from. It is final: it is never captured.
 	ErrUnfit = errors.New("the guest cannot be a golden")
+	// ErrClaimUnanswered is a guest at its hold that ended the connection before a byte of
+	// its claim: a guest whose billet predates the claim answers so, and so does one whose
+	// connection was cut there, which the caller tells apart by asking again.
+	ErrClaimUnanswered = errors.New("the guest's hold answered no claim")
 	// ErrReleasedUnproved is a fork asked to prove itself that was already released,
 	// which this node never did before reading a proof. It is final.
 	ErrReleasedUnproved = errors.New("the fork was released before it proved itself unique")
@@ -344,9 +348,10 @@ func AwaitHeld(stream io.Reader) error {
 
 // AskClaim reads a golden build's guest's "held" from stream and asks which application it
 // built (#518): its commit and its declaration's digest, or claimed false for none. A guest
-// whose billet predates the claim answers nothing and ends the connection, which is
-// claimed false too: it built none. A guest that answers a refusal is refused for good, and
-// anything else unreadable is an error, which the caller asks again.
+// that ends the connection before a byte of its claim is ErrClaimUnanswered: a guest whose
+// billet predates the claim answers so, and so does one whose connection was cut, so the
+// caller asks again before it reads one as having built none. A guest that answers a
+// refusal is refused for good, and anything else unreadable is an error, asked again.
 func AskClaim(stream io.ReadWriter) (string, string, bool, error) {
 	r := bufio.NewReader(stream)
 
@@ -372,7 +377,7 @@ func AskClaim(stream io.ReadWriter) (string, string, bool, error) {
 
 	switch {
 	case errors.Is(err, io.EOF):
-		return "", "", false, nil
+		return "", "", false, ErrClaimUnanswered
 	case err != nil:
 		return "", "", false, fmt.Errorf("guesthold: read the claim: %w", err)
 	case answer == Unclaimed:

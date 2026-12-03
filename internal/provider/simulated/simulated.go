@@ -124,6 +124,9 @@ type Host struct {
 	// olderBuildGuest makes every application build's guest one whose image predates the
 	// claim (ScriptOlderBuildGuest): it holds, and claims nothing it built (#518).
 	olderBuildGuest bool
+	// onCaptureApplication runs as an application's capture is admitted, holding no lock
+	// (OnCaptureApplication), so a test reads what was live at that instant.
+	onCaptureApplication func(cleared []provider.ClearedToken)
 	// homeUnsettled and agentNotRestarted are what its guests answer a settle, a sync and a
 	// start of their agent again (ScriptHomeUnsettled, ScriptAgentNotRestarted), and
 	// homeActs every one asked (#1316).

@@ -308,7 +308,10 @@
       "repository_id": 699083057
     },
     "cleared_tokens": [
-      "Command.workspace.cleared_tokens[0]"
+      {
+        "fingerprint": "Command.workspace.cleared_tokens[0].fingerprint",
+        "revoked": true
+      }
     ],
     "clone": {
       "ref": "Command.workspace.clone.ref"

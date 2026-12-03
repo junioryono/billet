@@ -147,6 +147,9 @@ type Controller struct {
 	deployment string
 	log        *slog.Logger
 	now        func() time.Time
+	// elapsed is how long has passed since a time this process read from now, by its
+	// monotonic clock where it carries one; nil is now's own difference (WithElapsed).
+	elapsed    func(since time.Time) time.Duration
 	notify     Notifier
 	every      time.Duration
 	sweepEvery time.Duration
@@ -243,6 +246,12 @@ func WithPreviewOrigins(origin func(port uint16, workspace string) string) Optio
 
 // WithClock replaces the clock.
 func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now = now } }
+
+// WithElapsed sets how a controller measures time passed since a moment it read, apart from
+// the wall clock WithClock sets: a test's clock stepped one way while time passes another.
+func WithElapsed(elapsed func(since time.Time) time.Duration) Option {
+	return func(c *Controller) { c.elapsed = elapsed }
+}
 
 // WithAbsence sets how often a running compute's host is asked whether its instance
 // exists, and the grace two absences must span to prove it gone.

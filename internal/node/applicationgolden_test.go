@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -34,16 +35,18 @@ type buildHost struct {
 	pushErr error
 	hold    provider.GoldenHold
 	holdErr error
-	cleared []string
+	cleared []provider.ClearedToken
 	app     provider.GoldenApplication
 }
 
-func (h *buildHost) PushBuildToken(_ context.Context, instance string, tok agentauth.RepositoryToken) error {
+func (h *buildHost) PushBuildToken(_ context.Context, instance string, repositoryID int64,
+	tok agentauth.RepositoryToken,
+) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.events = append(h.events, "push "+instance+" "+tok.Repository+" "+tok.Token.Reveal()+" "+
-		tok.Expiration.UTC().Format(time.RFC3339))
+	h.events = append(h.events, "push "+instance+" "+tok.Repository+" "+strconv.FormatInt(repositoryID, 10)+" "+
+		tok.Token.Reveal()+" "+tok.Expiration.UTC().Format(time.RFC3339))
 
 	return h.pushErr
 }
@@ -57,22 +60,22 @@ func (h *buildHost) GoldenHold(_ context.Context, instance string) (provider.Gol
 	return h.hold, h.holdErr
 }
 
-func (h *buildHost) Capture(_ context.Context, instance, _, _ string) (provider.SnapshotEvidence, error) {
+func (h *buildHost) Capture(_ context.Context, instance, snapshot, scope string) (provider.SnapshotEvidence, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.events = append(h.events, "capture "+instance)
+	h.events = append(h.events, "capture "+instance+" "+snapshot+" "+scope)
 
 	return provider.SnapshotEvidence{Builder: instance}, nil
 }
 
-func (h *buildHost) CaptureApplication(_ context.Context, instance, _, _ string, app provider.GoldenApplication,
-	cleared []string,
+func (h *buildHost) CaptureApplication(_ context.Context, instance, snapshot, scope string,
+	app provider.GoldenApplication, cleared []provider.ClearedToken,
 ) (provider.SnapshotEvidence, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.events = append(h.events, "capture-application "+instance)
+	h.events = append(h.events, "capture-application "+instance+" "+snapshot+" "+scope)
 	h.cleared, h.app = cleared, app
 
 	return provider.SnapshotEvidence{Builder: instance}, nil
@@ -217,6 +220,11 @@ func TestAGoldenBuildsHoldIsAnsweredAsItsGuestClaims(t *testing.T) {
 		pushErr error
 		want    nodeapi.GoldenHold
 	}{
+		"not yet, its push refused": {provider.GoldenHold{State: provider.HoldNotYet}, errors.New("refused"),
+			nodeapi.GoldenHold{State: nodeapi.HoldNotYet}},
+		"unfit for its token, its push refused": {provider.GoldenHold{State: provider.HoldUnfit,
+			Reason: guesthold.RefusedToken}, errors.New("refused"),
+			nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitToken}},
 		"held, claiming the application": {provider.GoldenHold{State: provider.HoldHeld, Commit: buildCommit,
 			Digest: buildDigest, TokenHeld: true, Tokens: recorded}, nil, nodeapi.GoldenHold{State: nodeapi.HoldHeld,
 			Commit: buildCommit, Digest: buildDigest, TokenHeld: true, Tokens: wireRecorded}},
@@ -261,7 +269,7 @@ func TestAGoldenBuildsHoldIsAnsweredAsItsGuestClaims(t *testing.T) {
 		}
 
 		instance := provider.InstanceName(cmd.Compute)
-		want := []string{"push " + instance + " acme/web " + buildBearer + " " + buildExpiry.Format(time.RFC3339),
+		want := []string{"push " + instance + " acme/web 7777 " + buildBearer + " " + buildExpiry.Format(time.RFC3339),
 			"hold " + instance}
 
 		if got := host.log(); !slices.Equal(got, want) {
@@ -293,9 +301,7 @@ func TestAGoldenBuildsHoldRefusesWhatIsNotItsOwn(t *testing.T) {
 		"another repository's token": {true, []nodeapi.WorkspaceDelivery{another}, nil, nil, "delivered to a build of", 0},
 		"a workspace's repository token": {true, []nodeapi.WorkspaceDelivery{workspaceToken}, nil, nil,
 			"takes its token alone", 0},
-		"two tokens": {true, []nodeapi.WorkspaceDelivery{aBuildToken(), aBuildToken()}, nil, nil, "two build tokens", 0},
-		"a push the backend refused": {true, []nodeapi.WorkspaceDelivery{aBuildToken()}, errors.New("no"), nil,
-			"its build's token", 1},
+		"two tokens":                     {true, []nodeapi.WorkspaceDelivery{aBuildToken(), aBuildToken()}, nil, nil, "two build tokens", 0},
 		"a hold the backend cannot read": {true, nil, nil, errors.New("could not tell"), "where its guest is", 0},
 	} {
 		r, host := buildRunner(t)
@@ -342,15 +348,18 @@ func TestAnApplicationsBuildIsCapturedOnlyAsOne(t *testing.T) {
 	r, host := buildRunner(t)
 
 	cmd := aBuild()
-	cmd.Application, cmd.ClearedTokens, cmd.Snapshot, cmd.Scope = anApplication(t), []string{fingerprint}, "g1",
-		"acme/web"
+	cmd.Application, cmd.Snapshot, cmd.Scope = anApplication(t), "g1", "acme/web"
+	cmd.ClearedTokens = []nodeapi.ClearedToken{{Fingerprint: fingerprint, Revoked: true},
+		{Fingerprint: agentauth.TokenFingerprint("ghs_another")}}
 
 	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandGoldenCapture, cmd, false)
 	instance := provider.InstanceName(cmd.Compute)
 
-	if !res.OK || !slices.Equal(host.log(), []string{"capture-application " + instance}) ||
-		!slices.Equal(host.cleared, []string{fingerprint}) || host.app.Commit != buildCommit ||
-		host.app.RepositoryID != 7777 {
+	if !res.OK || !slices.Equal(host.log(), []string{"capture-application " + instance + " g1 acme/web"}) ||
+		!slices.Equal(host.cleared, []provider.ClearedToken{{Fingerprint: fingerprint, Revoked: true},
+			{Fingerprint: agentauth.TokenFingerprint("ghs_another")}}) ||
+		host.app != (provider.GoldenApplication{Declaration: cmd.Application.Declaration, Commit: buildCommit,
+			Digest: buildDigest, Repository: "acme/web", RepositoryID: 7777}) {
 		t.Fatalf("an application's capture = %+v (%s): %q, cleared %v, app %+v", res.Workspace, res.Error,
 			host.log(), host.cleared, host.app)
 	}
@@ -359,7 +368,7 @@ func TestAnApplicationsBuildIsCapturedOnlyAsOne(t *testing.T) {
 	plain.Snapshot, plain.Scope = "g2", "acme/web"
 
 	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandGoldenCapture, plain, false); !res.OK ||
-		host.log()[len(host.log())-1] != "capture "+instance {
+		host.log()[len(host.log())-1] != "capture "+instance+" g2 acme/web" {
 		t.Errorf("a plain capture = %+v (%s): %q", res.Workspace, res.Error, host.log())
 	}
 
@@ -368,12 +377,14 @@ func TestAnApplicationsBuildIsCapturedOnlyAsOne(t *testing.T) {
 
 	for name, c := range map[string]struct {
 		app     *nodeapi.GoldenApplication
-		cleared []string
+		cleared []nodeapi.ClearedToken
 		says    string
 	}{
-		"tokens cleared with no application":     {nil, []string{fingerprint}, "names no application"},
-		"a cleared token that is no fingerprint": {anApplication(t), []string{buildBearer}, "no sha256 fingerprint"},
-		"an application no guest could build":    {broken, nil, "digest"},
+		"tokens cleared with no application": {nil, []nodeapi.ClearedToken{{Fingerprint: fingerprint}},
+			"names no application"},
+		"a cleared token that is no fingerprint": {anApplication(t), []nodeapi.ClearedToken{{Fingerprint: buildBearer}},
+			"no sha256 fingerprint"},
+		"an application no guest could build": {broken, nil, "digest"},
 	} {
 		before := len(host.log())
 

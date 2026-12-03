@@ -294,6 +294,19 @@ type GoldenHold struct {
 	Tokens []PushedToken
 }
 
+// ClearedToken is one token a capture clears (#518): by fingerprint, and whether the control
+// plane proved it revoked, or clears it as past its expiry, which the backend holds to its
+// own clock as well (BuildTokenSkew).
+type ClearedToken struct {
+	Fingerprint string
+	Revoked     bool
+}
+
+// BuildTokenSkew is how far past its recorded expiry, on the backend's clock, a build token
+// cleared as expired must be before a capture is taken: GitHub's clock may be this far
+// behind, as the control plane allows for every token it renews.
+const BuildTokenSkew = 5 * time.Minute
+
 // PushedToken is a token a golden build's backend recorded, durably, before it pushed it to
 // the guest (#518): its fingerprint (agentauth.TokenFingerprint) and its expiry as GitHub
 // gave it, never the bearer.
@@ -309,9 +322,9 @@ type PushedToken struct {
 type GoldenBuildHolder interface {
 	// PushBuildToken hands instance's guest the build's token, over its root receiver and
 	// never its metadata, refusing an instance the backend has not recorded as a build of
-	// the token's repository with an application. A receiver not yet listening is
-	// ErrBuildTokenNotYet, which the caller asks again.
-	PushBuildToken(ctx context.Context, instance string, tok agentauth.RepositoryToken) error
+	// the token's repository, by name and by repositoryID, with an application. A receiver
+	// not yet listening is ErrBuildTokenNotYet, which the caller asks again.
+	PushBuildToken(ctx context.Context, instance string, repositoryID int64, tok agentauth.RepositoryToken) error
 	// GoldenHold asks instance's guest once, within a short bound, where it is, and says
 	// every token the backend recorded before it pushed one.
 	GoldenHold(ctx context.Context, instance string) (GoldenHold, error)
@@ -321,7 +334,7 @@ type GoldenBuildHolder interface {
 	// so no token reaches the guest between the judgement and the capture. A build's plain
 	// Capture refuses a build recorded with an application.
 	CaptureApplication(ctx context.Context, instance, snapshot, scope string, app GoldenApplication,
-		cleared []string) (SnapshotEvidence, error)
+		cleared []ClearedToken) (SnapshotEvidence, error)
 }
 
 // MaxBuildTokens bounds the tokens a golden build's backend records pushed to its guest

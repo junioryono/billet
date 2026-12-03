@@ -27,7 +27,7 @@ func TestAnApplicationGoldensBuildIsTakenOnlyOnTheWireThatCarriesIt(t *testing.T
 			Deliveries: nodeapi.WorkspaceDeliveries{{Kind: nodeapi.DeliveryGoldenBuildToken, Repository: "acme/web",
 				Token: &token, ExpiresAt: time.Now().Add(time.Hour)}}}},
 		"a capture clearing tokens": {ID: "c1", Kind: nodeapi.CommandGoldenCapture, Workspace: &nodeapi.WorkspaceCommand{
-			ClearedTokens: []string{"sha256:" + strings.Repeat("c", 64)}}},
+			ClearedTokens: []nodeapi.ClearedToken{{Fingerprint: "sha256:" + strings.Repeat("c", 64)}}}},
 	} {
 		older := &workspaceCompute{}
 

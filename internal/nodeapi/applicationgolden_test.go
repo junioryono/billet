@@ -76,21 +76,25 @@ func TestAHoldsAnswerIsItsClosedVocabulary(t *testing.T) {
 		full[i] = token
 	}
 
+	every := full[:MaxBuildTokens]
+
 	for name, c := range map[string]struct {
 		hold GoldenHold
 		ok   bool
 	}{
-		"held, claiming":           {GoldenHold{State: HoldHeld, Commit: agCommit, Digest: agDigest, Tokens: []PushedToken{token}}, true},
-		"held, claiming none":      {GoldenHold{State: HoldHeld}, true},
-		"not yet":                  {GoldenHold{State: HoldNotYet, TokenHeld: true}, true},
-		"unfit for its claim":      {GoldenHold{State: HoldUnfit, Reason: UnfitClaim}, true},
-		"a state nothing defines":  {GoldenHold{State: "paused"}, false},
-		"held with a reason":       {GoldenHold{State: HoldHeld, Reason: UnfitBuild}, false},
-		"held claiming half":       {GoldenHold{State: HoldHeld, Commit: agCommit}, false},
-		"not yet claiming":         {GoldenHold{State: HoldNotYet, Commit: agCommit, Digest: agDigest}, false},
-		"unfit for no reason":      {GoldenHold{State: HoldUnfit}, false},
-		"unfit for a node's words": {GoldenHold{State: HoldUnfit, Reason: "the guest said so"}, false},
-		"unfit claiming":           {GoldenHold{State: HoldUnfit, Reason: UnfitBuild, Commit: agCommit, Digest: agDigest}, false},
+		"held, claiming":                {GoldenHold{State: HoldHeld, Commit: agCommit, Digest: agDigest, Tokens: []PushedToken{token}}, true},
+		"held, claiming none":           {GoldenHold{State: HoldHeld}, true},
+		"not yet, its token held":       {GoldenHold{State: HoldNotYet, TokenHeld: true, Tokens: []PushedToken{token}}, true},
+		"every token a build is pushed": {GoldenHold{State: HoldNotYet, Tokens: every}, true},
+		"a token held, none recorded":   {GoldenHold{State: HoldNotYet, TokenHeld: true}, false},
+		"unfit for its claim":           {GoldenHold{State: HoldUnfit, Reason: UnfitClaim}, true},
+		"a state nothing defines":       {GoldenHold{State: "paused"}, false},
+		"held with a reason":            {GoldenHold{State: HoldHeld, Reason: UnfitBuild}, false},
+		"held claiming half":            {GoldenHold{State: HoldHeld, Commit: agCommit}, false},
+		"not yet claiming":              {GoldenHold{State: HoldNotYet, Commit: agCommit, Digest: agDigest}, false},
+		"unfit for no reason":           {GoldenHold{State: HoldUnfit}, false},
+		"unfit for a node's words":      {GoldenHold{State: HoldUnfit, Reason: "the guest said so"}, false},
+		"unfit claiming":                {GoldenHold{State: HoldUnfit, Reason: UnfitBuild, Commit: agCommit, Digest: agDigest}, false},
 		"a token that is no fingerprint": {GoldenHold{State: HoldNotYet,
 			Tokens: []PushedToken{{Fingerprint: "ghs_bearer", ExpiresAt: time.Now()}}}, false},
 		"a token with no expiry":     {GoldenHold{State: HoldNotYet, Tokens: []PushedToken{{Fingerprint: agFingerprint}}}, false},
@@ -106,21 +110,26 @@ func TestAHoldsAnswerIsItsClosedVocabulary(t *testing.T) {
 func TestACaptureClearsFingerprintsAlone(t *testing.T) {
 	t.Parallel()
 
-	if err := CheckCleared([]string{agFingerprint}); err != nil {
+	if err := CheckCleared([]ClearedToken{{Fingerprint: agFingerprint, Revoked: true}}); err != nil {
 		t.Errorf("a fingerprint: %v", err)
 	}
 
-	if err := CheckCleared([]string{"ghs_bearer"}); err == nil {
-		t.Error("a bearer was cleared as a fingerprint")
+	if err := CheckCleared([]ClearedToken{{Fingerprint: "ghs_bearer"}}); err == nil ||
+		!strings.Contains(err.Error(), "no sha256 fingerprint") {
+		t.Errorf("a bearer cleared as a fingerprint: %v", err)
 	}
 
-	full := make([]string, MaxBuildTokens+1)
+	full := make([]ClearedToken, MaxBuildTokens+1)
 	for i := range full {
-		full[i] = agFingerprint
+		full[i] = ClearedToken{Fingerprint: agFingerprint}
 	}
 
-	if err := CheckCleared(full); err == nil {
-		t.Error("more than a build's tokens were cleared")
+	if err := CheckCleared(full[:MaxBuildTokens]); err != nil {
+		t.Errorf("every token a build is pushed: %v", err)
+	}
+
+	if err := CheckCleared(full); err == nil || !strings.Contains(err.Error(), "at most") {
+		t.Errorf("more than a build's tokens cleared: %v", err)
 	}
 }
 
@@ -129,14 +138,21 @@ func TestARecordedTokenIsNeverRendered(t *testing.T) {
 	t.Parallel()
 
 	token := PushedToken{Fingerprint: agFingerprint, ExpiresAt: time.Now()}
+	cleared := ClearedToken{Fingerprint: agFingerprint}
 	hold := GoldenHold{State: HoldNotYet, Tokens: []PushedToken{token}}
+	command := WorkspaceCommand{ClearedTokens: []ClearedToken{cleared}}
 
-	var logged bytes.Buffer
+	var text, structured bytes.Buffer
 
-	slog.New(slog.NewTextHandler(&logged, nil)).Info("hold", "hold", hold, "token", token)
+	slog.New(slog.NewTextHandler(&text, nil)).Info("hold", "hold", hold, "token", token, "cleared", cleared,
+		"command", command)
+	slog.New(slog.NewJSONHandler(&structured, nil)).Info("hold", "hold", hold, "token", token, "cleared", cleared,
+		"command", command)
 
 	for name, rendered := range map[string]string{
-		"%v": fmt.Sprintf("%v", token), "%+v": fmt.Sprintf("%+v", hold.Tokens), "a log": logged.String(),
+		"%v": fmt.Sprintf("[%v]", token), "%+v": fmt.Sprintf("%+v", hold.Tokens), "%#v": fmt.Sprintf("%#v", token),
+		"a cleared %#v": fmt.Sprintf("%#v", cleared), "a cleared %+v": fmt.Sprintf("%+v", command.ClearedTokens),
+		"a text log": text.String(), "a JSON log": structured.String(),
 	} {
 		if strings.Contains(rendered, strings.TrimPrefix(agFingerprint, "sha256:")[:16]) {
 			t.Errorf("%s renders the fingerprint: %s", name, rendered)

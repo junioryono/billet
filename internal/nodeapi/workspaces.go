@@ -258,11 +258,12 @@ type WorkspaceCommand struct {
 	// build: absent, a golden of its image alone. A node captures a build its jail records
 	// with an application only from a golden_capture naming the same one.
 	Application *GoldenApplication `json:"application,omitempty"`
-	// ClearedTokens is what an application build's golden_capture clears (#518): the
-	// fingerprint of every token its node reported pushed to the guest, each proved revoked
-	// at GitHub or past its expiry. A node captures such a build only when every token its
-	// jail records is among them. Never logged.
-	ClearedTokens []string `json:"cleared_tokens,omitempty"`
+	// ClearedTokens is what an application build's golden_capture clears (#518): every
+	// token its node reported pushed to the guest, each proved revoked at GitHub or, the
+	// controller says, past its expiry. A node captures such a build only when every token
+	// its jail records is among them, and one cleared by expiry only once it is past that
+	// expiry on the node's own clock too. Never logged.
+	ClearedTokens []ClearedToken `json:"cleared_tokens,omitempty"`
 	// Clone is a workspace's launch asking its guest to clone the workspace's repository
 	// into its checkout at its owner's ref (VersionWorkspaceClone, #1150): only a create's
 	// launch carries it, never a fork's, a resume's or a browser session's.
@@ -1394,8 +1395,28 @@ type PushedToken struct {
 // String keeps a fingerprint out of anything formatted with %v.
 func (PushedToken) String() string { return "[pushed token]" }
 
+// GoString keeps a fingerprint out of anything formatted with %#v.
+func (PushedToken) GoString() string { return "[pushed token]" }
+
 // LogValue keeps a fingerprint out of every log.
 func (PushedToken) LogValue() slog.Value { return slog.StringValue("[pushed token]") }
+
+// ClearedToken is one token a capture clears (#518): by its fingerprint, and whether the
+// controller proved it revoked at GitHub, or clears it as past its expiry, which the node
+// holds to its own clock as well. Never logged.
+type ClearedToken struct {
+	Fingerprint string `json:"fingerprint"`
+	Revoked     bool   `json:"revoked,omitempty"`
+}
+
+// String keeps a fingerprint out of anything formatted with %v.
+func (ClearedToken) String() string { return "[cleared token]" }
+
+// GoString keeps a fingerprint out of anything formatted with %#v.
+func (ClearedToken) GoString() string { return "[cleared token]" }
+
+// LogValue keeps a fingerprint out of every log.
+func (ClearedToken) LogValue() slog.Value { return slog.StringValue("[cleared token]") }
 
 // Check holds a pushed token to a fingerprint's form and an expiry.
 func (t PushedToken) Check() error {
@@ -1407,14 +1428,14 @@ func (t PushedToken) Check() error {
 }
 
 // CheckCleared holds a capture's cleared tokens to their bound and a fingerprint's form.
-func CheckCleared(fingerprints []string) error {
-	if len(fingerprints) > MaxBuildTokens {
-		return fmt.Errorf("a capture clears %d tokens, and a build is pushed at most %d", len(fingerprints),
+func CheckCleared(cleared []ClearedToken) error {
+	if len(cleared) > MaxBuildTokens {
+		return fmt.Errorf("a capture clears %d tokens, and a build is pushed at most %d", len(cleared),
 			MaxBuildTokens)
 	}
 
-	for _, f := range fingerprints {
-		if !goldenDigestRe.MatchString(f) {
+	for _, c := range cleared {
+		if !goldenDigestRe.MatchString(c.Fingerprint) {
 			return errors.New("a capture clears a token by no sha256 fingerprint")
 		}
 	}
@@ -1433,6 +1454,12 @@ func (h GoldenHold) Check() error {
 	if len(h.Tokens) > MaxBuildTokens {
 		return fmt.Errorf("a golden build's hold reports %d tokens pushed, past the %d a build is pushed",
 			len(h.Tokens), MaxBuildTokens)
+	}
+
+	// A GUEST THAT HOLDS A TOKEN NONE WAS RECORDED FOR is a node that cannot say what a
+	// capture must clear.
+	if h.TokenHeld && len(h.Tokens) == 0 {
+		return errors.New("a golden build's hold says its guest holds a token and reports none recorded")
 	}
 
 	for _, t := range h.Tokens {

@@ -338,7 +338,9 @@ Command.workspace.application.repository string
 Command.workspace.application.repository_id int64
 Command.workspace.cleared_tokens tag omitempty
 Command.workspace.cleared_tokens slice
-Command.workspace.cleared_tokens[] string
+Command.workspace.cleared_tokens[].fingerprint string
+Command.workspace.cleared_tokens[].revoked tag omitempty
+Command.workspace.cleared_tokens[].revoked bool
 Command.workspace.clone tag omitempty
 Command.workspace.clone pointer
 Command.workspace.clone.ref string

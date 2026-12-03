@@ -84,7 +84,7 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 // capture is Capture held to what the build's jail records of an application: app and
 // cleared are an application build's (CaptureApplication), nil for a build of an image alone.
 func (p *Provider) capture(ctx context.Context, id, snapshot, scope string, app *provider.GoldenApplication,
-	cleared []string,
+	cleared []provider.ClearedToken,
 ) (provider.SnapshotEvidence, error) {
 	if err := checkSnapshotName(snapshot); err != nil {
 		return provider.SnapshotEvidence{}, err
@@ -154,7 +154,7 @@ func (p *Provider) capture(ctx context.Context, id, snapshot, scope string, app 
 	// AN APPLICATION'S BUILD ONLY BY A CAPTURE THAT NAMES IT AND CLEARS EVERY TOKEN ITS GUEST
 	// WAS PUSHED (#518), judged under the lock a push takes: a control plane that never
 	// proved them ended, a stale one or an older one, captures nothing that may hold one live.
-	if err := admitCapture(id, res, app, cleared); err != nil {
+	if err := admitCapture(id, res, app, cleared, p.buildNow()); err != nil {
 		return provider.SnapshotEvidence{}, err
 	}
 

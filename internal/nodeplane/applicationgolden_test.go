@@ -55,7 +55,7 @@ func TestABuildsTokenAndApplicationAreRefusedWhereTheyDoNotBelong(t *testing.T) 
 		kind       nodeapi.CommandKind
 		app        *nodeapi.GoldenApplication
 		deliveries []nodeapi.WorkspaceDelivery
-		cleared    []string
+		cleared    []nodeapi.ClearedToken
 		says       string
 	}{
 		"a build's token to a workspace's start": {nodeapi.CommandWorkspaceLaunch, nil,
@@ -75,11 +75,11 @@ func TestABuildsTokenAndApplicationAreRefusedWhereTheyDoNotBelong(t *testing.T) 
 			"only a golden build, its poll or its capture"},
 		"an application that is refused": {nodeapi.CommandGoldenBuild, &broken, nil, nil,
 			"application that is refused"},
-		"tokens cleared by a poll": {nodeapi.CommandGoldenHeld, app, nil, []string{fingerprint},
+		"tokens cleared by a poll": {nodeapi.CommandGoldenHeld, app, nil, []nodeapi.ClearedToken{{Fingerprint: fingerprint}},
 			"only an application's capture"},
-		"tokens cleared with no application": {nodeapi.CommandGoldenCapture, nil, nil, []string{fingerprint},
+		"tokens cleared with no application": {nodeapi.CommandGoldenCapture, nil, nil, []nodeapi.ClearedToken{{Fingerprint: fingerprint}},
 			"only an application's capture"},
-		"a bearer cleared as a fingerprint": {nodeapi.CommandGoldenCapture, app, nil, []string{"ghs_bearer"},
+		"a bearer cleared as a fingerprint": {nodeapi.CommandGoldenCapture, app, nil, []nodeapi.ClearedToken{{Fingerprint: "ghs_bearer"}},
 			"clears tokens that are refused"},
 	} {
 		res, _, err := p.WorkspaceCommand(t.Context(), "n1", c.kind, nodeapi.WorkspaceCommand{Compute: "c1",
@@ -124,7 +124,7 @@ func TestAnApplicationsBuildGoesOnlyToAProcessThatBuildsOne(t *testing.T) {
 	poll := nodeapi.WorkspaceCommand{Compute: "c1", Application: app,
 		Deliveries: nodeapi.WorkspaceDeliveries{aBuildToken("acme/web")}}
 	capture := nodeapi.WorkspaceCommand{Compute: "c1", Snapshot: "gold-1", Scope: "acme/web", Application: app,
-		ClearedTokens: []string{"sha256:" + strings.Repeat("c", 64)}}
+		ClearedTokens: []nodeapi.ClearedToken{{Fingerprint: "sha256:" + strings.Repeat("c", 64), Revoked: true}}}
 
 	send := func(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) chan nodeapi.CommandResult {
 		answered := make(chan nodeapi.CommandResult, 1)

@@ -2,6 +2,7 @@ package guesthold
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -14,6 +15,7 @@ func TestAClaimCutShortIsAskedAgain(t *testing.T) {
 	t.Parallel()
 
 	node, guest := net.Pipe()
+	t.Cleanup(func() { _ = node.Close() })
 
 	go func() {
 		defer guest.Close()
@@ -33,7 +35,7 @@ func TestAClaimCutShortIsAskedAgain(t *testing.T) {
 	}()
 
 	_, _, claimed, err := AskClaim(node)
-	if err == nil || claimed {
-		t.Errorf("a claim cut short: AskClaim = %t, %v, want an error the caller asks again", claimed, err)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrClaimUnanswered) || claimed {
+		t.Errorf("a claim cut short: AskClaim = %t, %v, want io.ErrUnexpectedEOF, asked again", claimed, err)
 	}
 }

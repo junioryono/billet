@@ -1083,6 +1083,9 @@ type fakeHold struct {
 	// the reason a build's guest refuses at its hold, answered in place of "held".
 	claim string
 	unfit string
+	// dropClaims is how many asks of the claim, from now, it hangs up on before a byte, as a
+	// connection cut there is.
+	dropClaims int
 }
 
 // restored is a snapshot loaded into instance's VMM: a guest at its hold again, held
@@ -1197,8 +1200,21 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 		r := bufio.NewReader(guest)
 		line, err := guesthold.ReadLine(r)
 
-		// A BUILD'S CLAIM, answered when it has one.
-		if err == nil && line == guesthold.Claim && claim != "" {
+		// A BUILD'S CLAIM, answered when it has one and this ask is not one it drops.
+		if err == nil && line == guesthold.Claim {
+			f.mu.Lock()
+			drop := f.dropClaims > 0
+			if drop {
+				f.dropClaims--
+			}
+			f.mu.Unlock()
+
+			f.record("claim " + instance)
+
+			if drop || claim == "" {
+				return
+			}
+
 			f.record("claimed " + instance)
 
 			if _, err := io.WriteString(guest, guesthold.Claimed+" "+claim+"\n"); err != nil {

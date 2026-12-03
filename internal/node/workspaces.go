@@ -443,11 +443,15 @@ func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 		return err
 	}
 
-	// THE TOKEN FIRST, while the guest waits for it: a receiver not yet listening is asked
-	// again by the next poll, and anything else refuses the poll, its guest's place unread.
+	// THE TOKEN FIRST, while the guest waits for it, and the guest's place read whatever
+	// became of it: a receiver not yet listening is asked again by the next poll, and a push
+	// refused or unanswered is logged and the hold read all the same, so a guest that gave up
+	// waiting is answered unfit rather than never read. Its answer says the token is not held.
 	if tok != nil {
-		if err := holder.PushBuildToken(ctx, name, *tok); err != nil && !errors.Is(err, provider.ErrBuildTokenNotYet) {
-			return fmt.Errorf("hand %s its build's token: %w", name, err)
+		if err := holder.PushBuildToken(ctx, name, app.RepositoryID, *tok); err != nil &&
+			!errors.Is(err, provider.ErrBuildTokenNotYet) {
+			r.log.Warn("a golden build's guest was not handed its token; its hold is read all the same",
+				"instance", name, "error", err)
 		}
 	}
 
@@ -507,7 +511,12 @@ func (r *Runner) captureApplication(ctx context.Context, name string, cmd nodeap
 		return provider.SnapshotEvidence{}, err
 	}
 
-	return holder.CaptureApplication(ctx, name, cmd.Snapshot, cmd.Scope, app, cmd.ClearedTokens)
+	cleared := make([]provider.ClearedToken, 0, len(cmd.ClearedTokens))
+	for _, c := range cmd.ClearedTokens {
+		cleared = append(cleared, provider.ClearedToken{Fingerprint: c.Fingerprint, Revoked: c.Revoked})
+	}
+
+	return holder.CaptureApplication(ctx, name, cmd.Snapshot, cmd.Scope, app, cleared)
 }
 
 // buildTokenOf is the build's token a golden_held carries, refused unless it is one token,

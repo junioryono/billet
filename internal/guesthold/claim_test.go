@@ -86,8 +86,9 @@ func TestAProvedForkClaimsNothing(t *testing.T) {
 	}
 }
 
-// A GUEST WHOSE BILLET PREDATES THE CLAIM answers nothing and ends the connection: it built
-// no application, and that is an answer, not a guest that could not be asked.
+// A GUEST WHOSE BILLET PREDATES THE CLAIM answers nothing and ends the connection before a
+// byte of a claim: ErrClaimUnanswered, which the caller asks again before it reads the guest
+// as having built none, since a connection cut there looks the same.
 func TestAGuestOlderThanTheClaimClaimsNothing(t *testing.T) {
 	t.Parallel()
 
@@ -105,8 +106,8 @@ func TestAGuestOlderThanTheClaimClaimsNothing(t *testing.T) {
 		}
 	}()
 
-	if _, _, claimed, err := AskClaim(node); err != nil || claimed {
-		t.Errorf("an older guest: AskClaim = %t, %v, want unclaimed", claimed, err)
+	if _, _, claimed, err := AskClaim(node); !errors.Is(err, ErrClaimUnanswered) || claimed {
+		t.Errorf("an older guest: AskClaim = %t, %v, want ErrClaimUnanswered", claimed, err)
 	}
 }
 

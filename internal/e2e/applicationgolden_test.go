@@ -10,9 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/goldenspec"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/provider/simulated"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
@@ -123,6 +126,41 @@ func TestAnApplicationsGoldenIsBuiltThroughTheWholeWire(t *testing.T) {
 	gate := &gatedProvider{}
 	access := &buildTokenAccess{}
 
+	// WHAT WAS TRUE AS THE CAPTURE WAS ADMITTED: every token minted already revoked, and the
+	// capture clearing exactly those, each as revoked.
+	var (
+		atCapture sync.Mutex
+		captures  int
+		problems  []string
+	)
+
+	host.OnCaptureApplication(func(cleared []provider.ClearedToken) {
+		minted, revoked := access.tokens()
+
+		atCapture.Lock()
+		defer atCapture.Unlock()
+
+		captures++
+
+		if len(minted) == 0 {
+			problems = append(problems, "captured with no token ever minted")
+		}
+
+		var want []provider.ClearedToken
+
+		for _, bearer := range minted {
+			if !slices.Contains(revoked, bearer) {
+				problems = append(problems, "captured while "+bearer+" was live")
+			}
+
+			want = append(want, provider.ClearedToken{Fingerprint: agentauth.TokenFingerprint(bearer), Revoked: true})
+		}
+
+		if !slices.Equal(cleared, want) {
+			problems = append(problems, "the capture cleared other than every token minted")
+		}
+	})
+
 	s := newStack(t, append(workspaceStackOpts(host, gate), withWriteAccess(access))...)
 	stop := s.run(t)
 	defer stop()
@@ -134,15 +172,11 @@ func TestAnApplicationsGoldenIsBuiltThroughTheWholeWire(t *testing.T) {
 		t.Fatalf("the application's golden is %s (%q), want published", got.State, got.Detail)
 	}
 
-	minted, revoked := access.tokens()
-	if len(minted) == 0 {
-		t.Fatal("no build token was minted, so no guest could have cloned")
-	}
+	atCapture.Lock()
+	defer atCapture.Unlock()
 
-	for _, bearer := range minted {
-		if !slices.Contains(revoked, bearer) {
-			t.Errorf("token %s was minted for the build and never revoked", bearer)
-		}
+	if captures == 0 || len(problems) != 0 {
+		t.Errorf("%d captures admitted: %v", captures, problems)
 	}
 }
 
@@ -177,7 +211,8 @@ func TestEitherLayerAloneRefusesAnApplicationOfItsImageAlone(t *testing.T) {
 	g := applicationBuild(t, s)
 
 	got := awaitGoldenState(t, s, g.ID, workspace.GoldenPublished, workspace.GoldenFailed)
-	if got.State != workspace.GoldenFailed || !strings.Contains(got.Detail, "claim") {
+	if got.State != workspace.GoldenFailed ||
+		!strings.Contains(got.Detail, "refused at its hold: "+nodeapi.UnfitClaim) {
 		t.Fatalf("a golden whose guest claims nothing is %s (%q), want failed for its claim", got.State, got.Detail)
 	}
 
