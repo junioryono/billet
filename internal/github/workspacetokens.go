@@ -420,6 +420,15 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		return RepositoryToken{}, err
 	}
 
+	return w.mint(ctx, proof.RepositoryID, proof.Repository, mintedPermissions)
+}
+
+// mint mints a token for the one repository by its id, named repository, carrying asked
+// and nothing else, and checks GitHub's answer before it is handed out: a token whose
+// answer is anything but what was asked is revoked and refused. The caller has proved
+// whatever entitles the token.
+func (w WorkspaceTokens) mint(ctx context.Context, repositoryID int64, repository string, asked map[string]string,
+) (RepositoryToken, error) {
 	jwt, err := SignAppJWT(w.appID, w.key, w.now())
 	if err != nil {
 		return RepositoryToken{}, err
@@ -432,7 +441,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	body, err := json.Marshal(struct {
 		RepositoryIDs []int64           `json:"repository_ids"`
 		Permissions   map[string]string `json:"permissions"`
-	}{[]int64{proof.RepositoryID}, mintedPermissions})
+	}{[]int64{repositoryID}, asked})
 	if err != nil {
 		return RepositoryToken{}, fmt.Errorf("github: encode the token's scope: %w", err)
 	}
@@ -441,7 +450,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 
 	status, header, answer, exchanged := exchange(ctx, w.client, w.request, http.MethodPost, endpoint, jwt, body)
 	if exchanged != nil && status == 0 {
-		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", proof.Repository, exchanged)
+		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", repository, exchanged)
 	}
 
 	// EVERY TOKEN IN THE ANSWER FIRST, read as the bytes are decoded and whatever the
@@ -481,7 +490,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	// can ask again until it expires: a token refused for its grant may reach more than
 	// was asked.
 	revoke := func() (string, error) {
-		said, left := w.revokeMinted(ctx, status, candidates, complete, proof.Repository)
+		said, left := w.revokeMinted(ctx, status, candidates, complete, repository)
 		if len(left) == 0 {
 			return said, nil
 		}
@@ -495,11 +504,11 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		said, left := revoke()
 		if left != nil {
 			return fmt.Errorf("%w: github: refused GitHub's answer to %s's mint: %s; %s: %w", errNoAnswer,
-				proof.Repository, problem, said, left)
+				repository, problem, said, left)
 		}
 
 		return fmt.Errorf("%w: github: refused GitHub's answer to %s's mint: %s; %s", errNoAnswer,
-			proof.Repository, problem, said)
+			repository, problem, said)
 	}
 	refuse := func(problem string) (RepositoryToken, error) { return RepositoryToken{}, refused(problem) }
 
@@ -515,7 +524,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		// A 201 WHOSE TOKEN NEVER ARRIVED cannot be revoked by anyone: said, never
 		// passed over.
 		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: GitHub answered 201 and the token could "+
-			"not be read, so it could not be revoked and may live out its hour: %w", proof.Repository, exchanged)
+			"not be read, so it could not be revoked and may live out its hour: %w", repository, exchanged)
 	case exchanged != nil:
 		return refuse("the answer broke off")
 	case status != http.StatusCreated && len(answer) > 0 &&
@@ -531,17 +540,17 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		// A 403 THAT DOES NOT SAY WHAT IT IS, no message and no throttle's headers,
 		// is neither a refusal of the App nor a throttle.
 		return RepositoryToken{}, fmt.Errorf("%w: github: mint %s's token: HTTP 403 with no reason given",
-			errNoAnswer, proof.Repository)
+			errNoAnswer, repository)
 	case status != http.StatusCreated:
 		// NOTHING OF A REFUSAL IS QUOTED: a mint's answer could carry a token under
 		// any spelling. Its status still says whether GitHub could answer.
 		// A SUCCESS OR A REDIRECT THAT IS NOT A MINT says nothing either way.
 		if status < http.StatusBadRequest {
 			return RepositoryToken{}, fmt.Errorf("%w: github: mint %s's token: HTTP %d, which is not a mint",
-				errNoAnswer, proof.Repository, status)
+				errNoAnswer, repository, status)
 		}
 
-		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", proof.Repository,
+		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", repository,
 			unshownAPIError(status, header, answer, "the answer to a mint is not shown"))
 	case credentialEcho:
 		return refuse("the answer carried one of the App's credentials, or could not be checked for them")
@@ -553,7 +562,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		return refuse("the answer names one of its fields twice")
 	}
 
-	tok := RepositoryToken{RepositoryID: proof.RepositoryID, Repository: proof.Repository,
+	tok := RepositoryToken{RepositoryID: repositoryID, Repository: repository,
 		token: NewToken(candidates[0], time.Time{}, nil)}
 
 	var out struct {
@@ -576,11 +585,11 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 
 	// FIXED WORDS ONLY: a value from the answer could carry the token it came with.
 	switch {
-	case statesAnotherGrant(out.Selection, out.Permissions, out.Repositories, proof.RepositoryID):
+	case statesAnotherGrant(out.Selection, out.Permissions, out.Repositories, repositoryID, asked):
 		// A GRANT STATED AND OTHER THAN THE ONE ASKED is the installation's configuration,
 		// checked before anything else the answer gets wrong or leaves out, so it is
 		// diagnosed as one and backed off from.
-		return refuseScope("it states a grant other than the one repository and two permissions asked")
+		return refuseScope("it states a grant other than the one repository and the permissions asked")
 	case parseErr != nil || !expires.After(now.Add(RepositoryTokenRenewal)) ||
 		expires.After(now.Add(repositoryTokenLife+repositoryTokenSkew)):
 		// PAST ITS RENEWAL POINT ALREADY is as useless as expired: the loop would
@@ -595,7 +604,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		// AN ANSWER MISSING ITS EVIDENCE is not a grant other than the one asked: refused as
 		// could-not-tell, and asked again soon.
 		return refuse("it does not say all of what it grants")
-	case !strings.EqualFold((*out.Repositories)[0].FullName, proof.Repository):
+	case !strings.EqualFold((*out.Repositories)[0].FullName, repository):
 		// RENAMED SINCE THE PROOF: the grant is still the one repository, and the
 		// workspace's checkout names it otherwise.
 		return refuse("the repository it reaches has been renamed since the proof")
@@ -622,19 +631,19 @@ func validBearer(bearer string) bool {
 }
 
 // statesAnotherGrant reports whether a mint's answer states, in a field it gives, a grant
-// other than the one asked: a selection other than selected, permissions other than the
-// two, or a repository other than the one, none, or more than one. A field it leaves out
+// other than the one asked: a selection other than selected, permissions other than those
+// asked, or a repository other than the one, none, or more than one. A field it leaves out
 // states nothing; a list it gives empty states no repository.
 func statesAnotherGrant(selection *string, permissions map[string]string, repositories *[]struct {
 	ID       *int64 `json:"id"`
 	FullName string `json:"full_name"`
-}, asked int64,
+}, askedID int64, asked map[string]string,
 ) bool {
 	if selection != nil && *selection != "selected" {
 		return true
 	}
 
-	if permissions != nil && !exactlyMinted(permissions) {
+	if permissions != nil && !exactlyAsked(permissions, asked) {
 		return true
 	}
 
@@ -647,7 +656,7 @@ func statesAnotherGrant(selection *string, permissions map[string]string, reposi
 	}
 
 	for _, r := range *repositories {
-		if r.ID != nil && *r.ID != asked {
+		if r.ID != nil && *r.ID != askedID {
 			return true
 		}
 	}
@@ -1051,17 +1060,17 @@ func foldKey(name string) string {
 	return b.String()
 }
 
-// exactlyMinted reports whether a minted token's permissions are what was asked,
+// exactlyAsked reports whether a minted token's permissions are what was asked,
 // with or without `metadata: read`.
-func exactlyMinted(got map[string]string) bool {
-	for name, level := range mintedPermissions {
+func exactlyAsked(got, asked map[string]string) bool {
+	for name, level := range asked {
 		if got[name] != level {
 			return false
 		}
 	}
 
 	for name, level := range got {
-		if _, asked := mintedPermissions[name]; !asked && (name != "metadata" || level != "read") {
+		if _, ok := asked[name]; !ok && (name != "metadata" || level != "read") {
 			return false
 		}
 	}
