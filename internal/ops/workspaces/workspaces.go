@@ -873,12 +873,8 @@ func agentHostsOf(ctx context.Context, a *alloc.Allocator, ws workspace.Workspac
 		return nil
 	}
 
-	g, err := a.Golden(ctx, ws.GoldenID)
-	if err != nil {
-		return []string{fmt.Sprintf("could not tell: golden %s could not be read: %v", ws.GoldenID, err)}
-	}
-
-	// A LIST THAT DOES NOT READ, OR NONE, IS ITS START'S REFUSAL, as the start judges it.
+	// THE LIST BEFORE THE GOLDEN, in the start's order: a list that does not read, or none,
+	// is its start's refusal, whatever its golden says.
 	network, err := workspace.ParseNetwork(ws.Network)
 	if err != nil {
 		return []string{fmt.Sprintf("refused: its next start would be refused: %v", err)}
@@ -893,6 +889,11 @@ func agentHostsOf(ctx context.Context, a *alloc.Allocator, ws workspace.Workspac
 	if err := network.Within(ceiling); err != nil {
 		return []string{fmt.Sprintf("refused: its next start would be refused: its recorded network is wider than "+
 			"server.workspaces.network now: %v", err)}
+	}
+
+	g, err := a.Golden(ctx, ws.GoldenID)
+	if err != nil {
+		return []string{fmt.Sprintf("could not tell: golden %s could not be read: %v", ws.GoldenID, err)}
 	}
 
 	return agentHostLines(g, network, configured.OmitAgentHosts)

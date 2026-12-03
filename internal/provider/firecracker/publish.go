@@ -242,8 +242,9 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 	}
 
 	if !recorded {
-		p.log.Warn("captured a golden from an image billet did not publish, so it records no components and "+
-			"its workspaces are given no coding agent's hosts", "golden", id, "image", shape.Image)
+		p.log.Warn("a golden's capture source is an image billet did not publish, which has no record of its "+
+			"components: the golden records none, and its workspaces are given no coding agent's hosts",
+			"builder", id, "snapshot", snapshot, "image", shape.Image)
 	}
 
 	// THE STORE IS TAKEN BEFORE THE GUEST IS PAUSED, and the wait for it can be

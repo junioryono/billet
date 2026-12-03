@@ -266,7 +266,13 @@ func TestABuildsListTakesANodesWholeBound(t *testing.T) {
 	req := appRequest()
 	req.RepositoryID = netRepoID
 
-	if _, err := admitDeclaration(t.Context(), h.cfg, h.access, req, "v1"); err != nil {
-		t.Errorf("a build listing %d hosts within the ceiling was refused: %v", len(names), err)
+	admitted, err := admitDeclaration(t.Context(), h.cfg, h.access, req, "v1")
+	if err != nil {
+		t.Fatalf("a build listing %d hosts within the ceiling was refused: %v", len(names), err)
+	}
+
+	spec, err := goldenspec.Decode([]byte(admitted.Application))
+	if err != nil || !slices.Equal(spec.Build.Egress, names) {
+		t.Errorf("the build admitted lists %d hosts (%v), want all %d asked", len(spec.Build.Egress), err, len(names))
 	}
 }

@@ -154,10 +154,11 @@ func TestShowReadsTheAgentsHostsAsTheStartDoes(t *testing.T) {
 		t.Errorf("a list the configuration no longer covers is shown as %q", lines)
 	}
 
-	// A LIST THAT DOES NOT READ, OR NONE, IS THE START'S REFUSAL.
+	// A LIST THAT DOES NOT READ, OR NONE, IS THE START'S REFUSAL, judged before its golden is
+	// read, as the start judges it: whatever its golden, one that is not there among them.
 	for _, raw := range []string{"", "not json"} {
 		unread := ws
-		unread.Network = raw
+		unread.Network, unread.GoldenID = raw, "no-such-golden"
 
 		if lines := agentHostsOf(ctx, a, unread, configured); len(lines) != 1 ||
 			!strings.HasPrefix(lines[0], "refused: its next start would be refused: ") {
