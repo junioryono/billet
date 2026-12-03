@@ -534,6 +534,9 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 		Deliveries:   deliveries,
 		Name:         cmd.Name, AgentConversation: cmd.AgentConversation, AgentResume: cmd.AgentResume,
 		Fork: fork,
+		// THE GOLDEN A LAUNCH OR A FORK RESTORES, by its snapshot's name, which is the golden's
+		// id (alloc.RequestGoldenBuild); a resume names none.
+		GoldenID: cmd.Snapshot,
 	}
 
 	if cmd.Clone != nil {
