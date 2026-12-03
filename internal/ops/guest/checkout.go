@@ -23,6 +23,13 @@ const defaultCheckoutLink = "/run/billet/checkout"
 // a checkout mounted from any other is never frozen.
 const defaultCheckoutDevice = "/dev/vdb"
 
+// defaultHomeDir is where a workspace's guest mounts its owner's home, and
+// defaultAgentUnit the unit its coding agent runs in (#1151).
+const (
+	defaultHomeDir   = "/var/lib/billet/home"
+	defaultAgentUnit = "billet-guest-coding-agent.service"
+)
+
 // freezeRecord is where the service keeps a held freeze's deadline, on the guest's tmpfs,
 // which a reboot, which ends every freeze, clears too.
 const freezeRecord = "/run/billet/checkout-freeze"
@@ -45,13 +52,18 @@ func checkoutServe(ctx context.Context, env cli.Env, args []string) error {
 	dir := fs.String("checkout", defaultCheckoutLink, "the workspace's checkout, or the link to it")
 	device := fs.String("device", defaultCheckoutDevice, "the block device the checkout is mounted from")
 	git := fs.String("git", "/usr/bin/git", "git, by an absolute path")
+	home := fs.String("home", defaultHomeDir, "where the owner's home is mounted, synced before the VM is stopped")
+	agentUnit := fs.String("agent-unit", defaultAgentUnit, "the coding agent's unit, ended before the VM is stopped")
+	systemctl := fs.String("systemctl", "/usr/bin/systemctl", "systemctl, by an absolute path")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 
-	if !filepath.IsAbs(*git) {
-		return fmt.Errorf("billet guest checkout serve: --git names git by an absolute path, not %q", *git)
+	for _, flag := range []struct{ name, path string }{{"--git", *git}, {"--systemctl", *systemctl}, {"--home", *home}} {
+		if !filepath.IsAbs(flag.path) {
+			return fmt.Errorf("billet guest checkout serve: %s names an absolute path, not %q", flag.name, flag.path)
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
@@ -82,7 +94,13 @@ func checkoutServe(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("billet guest checkout serve: let go of an earlier freeze: %w", err)
 	}
 
-	if err := guestcheckout.Serve(ctx, listener, &guestcheckout.Server{Checkout: m, Log: log}, log); err != nil {
+	// THE OWNER'S HOME IS SETTLED BEFORE THE VM IS STOPPED (#1316), whatever its backend: the
+	// agent ended, then whatever home is mounted and the checkout synced, so nothing the
+	// guest wrote is lost with it.
+	agent := guestcheckout.SystemdAgent{Systemctl: *systemctl, Unit: *agentUnit, Home: *home, Checkout: *dir}
+
+	if err := guestcheckout.Serve(ctx, listener, &guestcheckout.Server{Checkout: m, Agent: agent, Log: log},
+		log); err != nil {
 		return fmt.Errorf("billet guest checkout serve: %w", err)
 	}
 

@@ -15,6 +15,14 @@
 // FreezeBound passes: the node snapshots the checkout's volume for a fork's view while it
 // holds the connection, so the view is a checkout no write was halfway through (#1150).
 //
+// AND THE OWNER'S HOME IS SETTLED BEFORE THE VM IS STOPPED (#1316). A workspace's VMM is
+// stopped with SIGKILL, so what its guest wrote to the owner's home and never flushed is
+// lost from the home: the coding agent's latest turns among it. "settle" ends the coding
+// agent (SIGTERM to its unit, a bounded wait for it to write its own last state) and then
+// syncs the home and the checkout; "sync" only syncs, for a suspend that keeps the agent
+// running; "resume-agent" starts the agent again, for a removal refused after it was
+// settled. Each is answered Settled, Synced or Restarted, or Unsettled for a closed reason.
+//
 // WHAT THE GUEST SAYS IS ITS GUEST'S CLAIM, labelled so wherever it is shown, bounded,
 // and decides nothing but that guest's own removal: an answer the asker cannot read, or
 // any answer but "saved", refuses the removal it was asked for.
@@ -57,6 +65,15 @@ const (
 	// checkout holds, until the connection ends or FreezeBound passes (#1150): the hold a
 	// view of a checkout is taken under. It asks nothing of git, and is answered Held.
 	RequestHold = "hold"
+	// RequestSettle ends the workspace's coding agent and syncs the owner's home and the
+	// checkout, before the node stops the VM (#1316). It is answered Settled, or Unsettled.
+	RequestSettle = "settle"
+	// RequestSync syncs the owner's home and the checkout and ends nothing, before a
+	// suspend's capture, which keeps the agent running. It is answered Synced, or Unsettled.
+	RequestSync = "sync"
+	// RequestResumeAgent starts the coding agent again, on the conversation it ran, after a
+	// removal settled it and was refused. It is answered Restarted, or Unsettled.
+	RequestResumeAgent = "resume-agent"
 )
 
 // State is what a report says of the checkout.
@@ -72,6 +89,16 @@ const (
 	// Held is a hold's answer: every write to the checkout held, and nothing asked of what
 	// it holds.
 	Held State = "held"
+	// Settled is a settle's answer: the agent ended within its bound, and the home and the
+	// checkout synced after it.
+	Settled State = "settled"
+	// Synced is a sync's answer: the home and the checkout synced.
+	Synced State = "synced"
+	// Restarted is a resume-agent's answer: the agent's unit started again.
+	Restarted State = "restarted"
+	// Unsettled is a settle, sync or resume-agent that could not be done, for a closed
+	// reason: what the home holds of the guest's last writes is could-not-tell.
+	Unsettled State = "unsettled"
 )
 
 // Why a checkout is unread: a closed set, so an asker names one without quoting the
@@ -102,10 +129,22 @@ const (
 	WhyHidden = "hidden"
 )
 
+// Why a home is unsettled: a closed set of its own.
+const (
+	// WhyAgent is a coding agent that did not end, or start again, within its bound.
+	WhyAgent = "agent"
+	// WhySync is a home or a checkout whose sync failed, or did not end within its bound.
+	WhySync = "sync"
+	// WhyNoAgent is a service given no agent to settle.
+	WhyNoAgent = "no_agent"
+)
+
 var whys = map[string]bool{
 	WhyNoCheckout: true, WhyOwner: true, WhyGit: true, WhySubmodules: true, WhyFreeze: true, WhyBusy: true,
 	WhyRequest: true, WhyLayout: true, WhyHidden: true,
 }
+
+var unsettledWhys = map[string]bool{WhyAgent: true, WhySync: true, WhyNoAgent: true}
 
 // The bounds, sized from what was measured on 2026-12-01 on the shared Linux host
 // (git 2.43.0, a loop-mounted ext4 as the checkout, its owner not root): a frozen
@@ -206,9 +245,13 @@ func (r Report) Check() error {
 		if named || !whys[r.Why] {
 			return fmt.Errorf("%w: an unread checkout without one reason of the set", ErrMalformed)
 		}
-	case Held:
-		if named || r.Why != "" {
-			return fmt.Errorf("%w: a held checkout that names something", ErrMalformed)
+	case Held, Settled, Synced, Restarted:
+		if named || r.Why != "" || r.Branch != "" {
+			return fmt.Errorf("%w: a %s answer that names something", ErrMalformed, r.State)
+		}
+	case Unsettled:
+		if named || r.Branch != "" || !unsettledWhys[r.Why] {
+			return fmt.Errorf("%w: an unsettled answer without one reason of its set", ErrMalformed)
 		}
 	default:
 		return fmt.Errorf("%w: a state outside the set", ErrMalformed)
@@ -254,6 +297,9 @@ func Name(s string) string {
 
 // unread is a report of why the checkout could not be read.
 func unread(why string) Report { return Report{State: Unread, Why: why} }
+
+// unsettled is an answer of why the home could not be settled.
+func unsettled(why string) Report { return Report{State: Unsettled, Why: why} }
 
 // Encode is r as one line of the protocol, its newline included. HTML's characters are
 // not escaped, so a name's encoding is bounded by twice its length.
@@ -463,10 +509,39 @@ type Checkout interface {
 	Freeze() (thaw func(), err error)
 }
 
+// Agent is the workspace's coding agent and what its guest keeps of the owner's home, which
+// a node settles before it stops the VM (#1316).
+type Agent interface {
+	// End asks the agent to end and waits, within ctx, until it has.
+	End(ctx context.Context) error
+	// Sync writes back, within ctx, what the guest holds of the owner's home and of the
+	// checkout.
+	Sync(ctx context.Context) error
+	// Start starts the agent again, within ctx, on the conversation it ran.
+	Start(ctx context.Context) error
+}
+
+// The bounds of settling the home (#1316), from the request's reading to the answer: the
+// asker's own bound is SettleBound and a little more.
+const (
+	// AgentEndBound is how long the agent is given to end on its own once asked.
+	AgentEndBound = 4 * time.Second
+	// SyncBound is how long the home's and the checkout's sync may take.
+	SyncBound = 4 * time.Second
+	// SettleBound is the most a settle takes, its agent's end and its sync.
+	SettleBound = AgentEndBound + SyncBound
+	// AgentStartBound is how long the agent's start again may take: its start answers only
+	// once its session has stayed up for ten seconds.
+	AgentStartBound = 30 * time.Second
+)
+
 // Server answers the requests one checkout is asked: a report at any time, and one
 // freeze at a time.
 type Server struct {
 	Checkout Checkout
+	// Agent is what a settle, a sync and a resume-agent act on; nil answers each
+	// Unsettled.
+	Agent Agent
 	// FreezeBound and GitBound default to the package's.
 	FreezeBound time.Duration
 	GitBound    time.Duration
@@ -530,6 +605,12 @@ func (s *Server) Answer(ctx context.Context, stream io.ReadWriter) error {
 		return s.freeze(ctx, stream, r, d, freezeBound, gitBound)
 	case RequestHold:
 		return s.hold(stream, r, d, freezeBound)
+	case RequestSettle:
+		return s.write(stream, d, s.settle(ctx))
+	case RequestSync:
+		return s.write(stream, d, s.sync(ctx))
+	case RequestResumeAgent:
+		return s.write(stream, d, s.resumeAgent(ctx))
 	default:
 		return s.write(stream, d, unread(WhyRequest))
 	}
@@ -732,6 +813,75 @@ func (s *Server) hold(stream io.ReadWriter, r *bufio.Reader, d deadliner, freeze
 		if err != nil {
 			return err
 		}
+	}
+}
+
+// settle ends the agent and syncs the home and the checkout, each within its own bound: the
+// sync follows whatever became of the end, since what was written before it still counts,
+// and the answer is Settled only when both were done.
+func (s *Server) settle(ctx context.Context) Report {
+	if s.Agent == nil {
+		return unsettled(WhyNoAgent)
+	}
+
+	endCtx, cancel := context.WithTimeout(ctx, AgentEndBound)
+	ended := s.Agent.End(endCtx)
+
+	cancel()
+
+	if synced := s.sync(ctx); synced.State != Synced {
+		return synced
+	}
+
+	if ended != nil {
+		s.logf("the coding agent did not end within its bound before its home was synced", ended)
+
+		return unsettled(WhyAgent)
+	}
+
+	return Report{State: Settled}
+}
+
+// sync syncs the home and the checkout within SyncBound.
+func (s *Server) sync(ctx context.Context) Report {
+	if s.Agent == nil {
+		return unsettled(WhyNoAgent)
+	}
+
+	syncCtx, cancel := context.WithTimeout(ctx, SyncBound)
+	defer cancel()
+
+	if err := s.Agent.Sync(syncCtx); err != nil {
+		s.logf("the home and the checkout could not be synced", err)
+
+		return unsettled(WhySync)
+	}
+
+	return Report{State: Synced}
+}
+
+// resumeAgent starts the agent again within AgentStartBound.
+func (s *Server) resumeAgent(ctx context.Context) Report {
+	if s.Agent == nil {
+		return unsettled(WhyNoAgent)
+	}
+
+	startCtx, cancel := context.WithTimeout(ctx, AgentStartBound)
+	defer cancel()
+
+	if err := s.Agent.Start(startCtx); err != nil {
+		s.logf("the coding agent could not be started again", err)
+
+		return unsettled(WhyAgent)
+	}
+
+	return Report{State: Restarted}
+}
+
+// logf tells the service's log what its asker is not told.
+func (s *Server) logf(msg string, err error) {
+	if s.Log != nil {
+		s.Log.Warn(msg, "error", err)
 	}
 }
 
