@@ -971,7 +971,7 @@ func TestAClaimsMarkIsOneWriteReadBackWhenItsAnswerIsLost(t *testing.T) {
 		f.trash[claimID] = claimBuilder
 		f.snaps[claimID] = map[string]string{claimGen: "user"}
 		f.meta[claimID] = map[string]string{claimActiveKey: "active:earlier"}
-		f.metaListFailures = 1
+		f.metaListFailures = claimMarkReads
 
 		c := claimClient(t, f, claimOwner)
 
@@ -991,6 +991,41 @@ func TestAClaimsMarkIsOneWriteReadBackWhenItsAnswerIsLost(t *testing.T) {
 		}
 	})
 
+	// A MARK READ THAT FAILS IS ASKED AGAIN, and a claim it never read, which this process sent no
+	// write for, is marked by the next pass rather than left for a person.
+	for _, failures := range []int{2, 3} {
+		t.Run(fmt.Sprintf("an unmarked entry whose mark read fails %d times", failures), func(t *testing.T) {
+			t.Parallel()
+
+			f := newClaimFake()
+			f.trash[claimID] = claimBuilder
+			f.snaps[claimID] = map[string]string{claimGen: "user"}
+			f.metaListFailures = failures
+
+			c := claimClient(t, f, claimOwner)
+
+			n, err := c.PurgeTrash(t.Context())
+			if failures < claimMarkReads {
+				if err != nil || n != 1 || len(f.pool) != 0 || len(f.trash) != 0 || marks(f) != 1 {
+					t.Fatalf("PurgeTrash = %d, %v, pool %v, trash %v, %d marks, want the read asked again and the "+
+						"entry purged with one mark", n, err, f.pool, f.trash, marks(f))
+				}
+
+				return
+			}
+
+			if err == nil || marks(f) != 0 {
+				t.Fatalf("PurgeTrash = %d, %v, %d marks, want the claim left unwritten in the pool", n, err, marks(f))
+			}
+
+			n, err = c.PurgeTrash(t.Context())
+			if err != nil || n != 1 || len(f.pool) != 0 || len(f.trash) != 0 || marks(f) != 1 {
+				t.Fatalf("the next pass = %d, %v, pool %v, trash %v, %d marks, want the unwritten claim marked and "+
+					"purged", n, err, f.pool, f.trash, marks(f))
+			}
+		})
+	}
+
 	// A TOKEN OF THE ATTEMPT'S OWN: two attempts write two tokens, and one attempt's read-back is not
 	// proved by another's.
 	t.Run("each attempt's own token", func(t *testing.T) {
@@ -1006,38 +1041,46 @@ func TestAClaimsMarkIsOneWriteReadBackWhenItsAnswerIsLost(t *testing.T) {
 			return ""
 		}
 
-		first := newClaimFake()
-		first.trash[claimID] = claimBuilder
-		first.snaps[claimID] = map[string]string{claimGen: "user"}
-		first.markFailures = 1
+		f := newClaimFake()
+		f.trash[claimID] = claimBuilder
+		f.snaps[claimID] = map[string]string{claimGen: "user"}
+		f.markFailures = 1
 
-		if _, err := claimClient(t, first, claimOwner).PurgeTrash(t.Context()); err == nil {
+		c := claimClient(t, f, claimOwner)
+		claim := c.trashClaimName(claimID, claimBuilder)
+
+		if _, err := c.PurgeTrash(t.Context()); err == nil {
 			t.Fatal("a claim whose mark did not land was settled")
 		}
 
-		token := written(first)
+		token := written(f)
 		if !regexp.MustCompile(`^active:[A-Z2-7]{26}$`).MatchString(token) {
 			t.Fatalf("the claim's mark was written as %q, want active: and a random token", token)
 		}
 
-		second := newClaimFake()
-		second.trash[claimID] = claimBuilder
-		second.snaps[claimID] = map[string]string{claimGen: "user"}
-		second.markFailures = 1
-		second.markFailureLeaves = token
+		// THE SAME CLIENT AND HANDLE AGAIN: its claim moved back to the trash unmarked, as a person
+		// would, and the second attempt's failed write leaving the first's token.
+		delete(f.pool, claim)
+		f.trash[claimID] = claimBuilder
+		f.calls = nil
 
-		c := claimClient(t, second, claimOwner)
+		// THE HOUR'S HOLD ON A REFUSED SETTLEMENT let go, so the second attempt is made now.
+		c.trashHeldMu.Lock()
+		c.trashHeld = nil
+		c.trashHeldMu.Unlock()
+		f.markFailures = 1
+		f.markFailureLeaves = token
+
 		if _, err := c.PurgeTrash(t.Context()); err == nil {
 			t.Fatal("an attempt was proved by another attempt's token")
 		}
 
-		if again := written(second); again == token || again == "" {
-			t.Fatalf("two attempts wrote the token %q and %q, want two of their own", token, again)
+		if again := written(f); again == token || again == "" {
+			t.Fatalf("two attempts of one client wrote the token %q and %q, want two of their own", token, again)
 		}
 
-		if _, ok := second.pool[c.trashClaimName(claimID, claimBuilder)]; !ok || second.ran("trash", "mv") {
-			t.Fatalf("an attempt proved by another's token left the pool: pool %v, trash %v", second.pool,
-				second.trash)
+		if _, ok := f.pool[claim]; !ok || f.ran("trash", "mv") {
+			t.Fatalf("an attempt proved by another's token left the pool: pool %v, trash %v", f.pool, f.trash)
 		}
 	})
 }
