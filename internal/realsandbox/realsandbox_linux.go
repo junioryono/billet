@@ -240,6 +240,7 @@ type streams struct {
 
 // outerStreams is this process's standard streams, which runInside gives its inner run.
 func outerStreams() streams {
+	//nolint:forbidigo // a test-side package handing the test process's own streams to the run it starts, as main does
 	return streams{in: os.Stdin, out: os.Stdout, err: os.Stderr}
 }
 
