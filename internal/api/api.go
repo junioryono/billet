@@ -91,7 +91,7 @@ func baseRoutes() []Route {
 			Summary: "The caller's own workspaces, or those shared with them, newest first", Response: WorkspaceList{},
 			Parameters: []Parameter{{Name: "all", Description: "true includes destroyed and failed workspaces"},
 				{Name: "shared", Description: "true lists the workspaces shared with the caller instead of their own"}},
-			Refusals:   []int{http.StatusNotImplemented, http.StatusTooManyRequests}},
+			Refusals: []int{http.StatusNotImplemented, http.StatusTooManyRequests}},
 		{Method: http.MethodPost, Pattern: "/api/v1/workspaces", OperationID: "createWorkspace",
 			Summary: "Record a workspace for the caller; the control plane starts it", Response: WorkspaceResponse{},
 			Status: http.StatusAccepted, Request: CreateWorkspaceRequest{},
@@ -129,7 +129,7 @@ func baseRoutes() []Route {
 			Refusals: []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusConflict,
 				http.StatusNotImplemented, http.StatusTooManyRequests}},
 		{Method: http.MethodDelete, Pattern: "/api/v1/workspaces/{id}/shares", OperationID: "unshareWorkspace",
-			Summary: "Revoke a share of one of the caller's workspaces; what it opened ends at once",
+			Summary:  "Revoke a share of one of the caller's workspaces; what it opened ends at once",
 			Response: ShareResponse{}, PathParameter: "id",
 			Parameters: []Parameter{{Name: "login", Description: "the person the share names, by GitHub login"},
 				{Name: "github_id", Description: "the person the share names, by GitHub's id, which a login " +

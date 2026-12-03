@@ -2,8 +2,8 @@ package alloc
 
 import (
 	"database/sql"
-	"fmt"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"

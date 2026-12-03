@@ -39,13 +39,13 @@ type fakeAttach struct {
 	lostAfterExit bool
 	release       chan struct{}
 	// shared opens each terminal as a collaborator's (#1322).
-	shared bool
-	opened int
-	ended         int
-	aborted       int
-	guest         net.Conn
-	life          context.Context
-	move          context.CancelFunc
+	shared  bool
+	opened  int
+	ended   int
+	aborted int
+	guest   net.Conn
+	life    context.Context
+	move    context.CancelFunc
 }
 
 func (f *fakeAttach) Open(context.Context, *webauth.Grant, string) (*Attachment, *api.Refusal) {
