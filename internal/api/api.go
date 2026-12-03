@@ -265,6 +265,10 @@ func New(jobs Jobs, ws Workspaces, secrets Secrets, apps Applications, now func(
 // call too.
 func (a *API) Workspaces() *WorkspaceOps { return a.workspaces }
 
+// Schedules is the operations on a person's own schedules (#1321), which MCP's tools call
+// too.
+func (a *API) Schedules() *ScheduleOps { return a.schedules }
+
 // refuseTokenJobs is a billet-minted token on a jobs route: it was approved for a
 // person's workspaces, and a job is read by what a person may see, which only a
 // session or an issuer's token carries.

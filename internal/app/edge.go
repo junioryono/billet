@@ -312,7 +312,7 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 	// their anonymous routes never appear on an edge an upgrade reached.
 	if t := e.Tokens; t != nil {
 		opts.Tokens = &edge.TokenOptions{Store: edgeTokens{a: a}, RefreshLifetime: t.Lifetime(),
-			MCP: mcp.Handler(served.Workspaces(), version.Version())}
+			MCP: mcp.Handler(served.Workspaces(), served.Schedules(), version.Version())}
 	}
 
 	if e.Applications != nil {

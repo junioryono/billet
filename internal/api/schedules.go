@@ -595,6 +595,25 @@ func boundedWord(s string) string {
 	return s
 }
 
+// RefusalOf is a schedule operation's error as one refusal, for a caller that answers with
+// one alone (MCP's tools): an owner's quota as 429 naming it, a worded refusal as it is, and
+// anything else could-not-tell.
+func RefusalOf(err error) *Refusal {
+	if err == nil {
+		return nil
+	}
+
+	if exceeded, ok := errors.AsType[*schedule.Exceeded](err); ok {
+		return &Refusal{http.StatusTooManyRequests, CodeQuotaExceeded, exceeded.Error()}
+	}
+
+	if refusal, ok := errors.AsType[*Refusal](err); ok {
+		return refusal
+	}
+
+	return refuseScheduleUnreadable
+}
+
 // The schedule routes' handlers.
 
 func (a *API) scheduleAnswer(w http.ResponseWriter, status int, v any, err error) {

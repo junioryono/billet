@@ -41,24 +41,24 @@ const instructions = "These tools act on your own billet workspaces: long-lived 
 // origin; the SDK's own check is off because it refuses every request on a loopback
 // listener whose Host is not loopback, which is every request through the
 // TLS-terminating proxy on the same host that ADR-035 recommends.
-func Handler(ops *api.WorkspaceOps, version string) http.Handler {
+func Handler(ops *api.WorkspaceOps, schedules *api.ScheduleOps, version string) http.Handler {
 	return sdk.NewStreamableHTTPHandler(func(r *http.Request) *sdk.Server {
 		g, ok := webauth.GrantFrom(r.Context())
 		if !ok {
 			return nil
 		}
 
-		return newServer(ops, g, version)
+		return newServer(ops, schedules, g, version)
 	}, &sdk.StreamableHTTPOptions{Stateless: true, JSONResponse: true, DisableLocalhostProtection: true,
 		MaxRequestBodyBytes: maxBody})
 }
 
 // newServer is one request's server: every tool of the table, acting for g.
-func newServer(ops *api.WorkspaceOps, g *webauth.Grant, version string) *sdk.Server {
+func newServer(ops *api.WorkspaceOps, schedules *api.ScheduleOps, g *webauth.Grant, version string) *sdk.Server {
 	s := sdk.NewServer(&sdk.Implementation{Name: "billet", Title: "billet workspaces", Version: version},
 		&sdk.ServerOptions{Instructions: instructions})
 
-	for _, t := range tools(ops) {
+	for _, t := range append(tools(ops), scheduleTools(schedules)...) {
 		t(s, g)
 	}
 
