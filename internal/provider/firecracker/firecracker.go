@@ -917,6 +917,18 @@ func (p *Provider) start(
 		return nil, errors.Join(err, p.unwindBeforeClone(ctx, j, res))
 	}
 
+	// AN APPLICATION'S BUILD, RECORDED BEFORE ITS GUEST STARTS (#518): only a build recorded
+	// with one is handed its token, and only for that repository.
+	if spec.Workload == provider.WorkloadGoldenBuild && spec.Application != nil {
+		res.Application = &applicationRecord{Repository: spec.Application.Repository,
+			RepositoryID: spec.Application.RepositoryID, Commit: spec.Application.Commit,
+			Digest: spec.Application.Digest}
+
+		if err := p.writeResources(j, res); err != nil {
+			return nil, errors.Join(err, p.unwindBeforeClone(ctx, j, res))
+		}
+	}
+
 	// AND A WORKSPACE'S NETWORK, RECORDED BEFORE ANY OF IT IS MADE, so a teardown after a
 	// crash knows the veth there may be to find.
 	if spec.Workspace != nil {
@@ -1678,14 +1690,27 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 	// predates it finds no registration and stops, and the capture that waits for its
 	// hold says so.
 	if spec.Workload == provider.WorkloadGoldenBuild {
+		billet := map[string]any{
+			"contract":         GuestContract,
+			"runner-name":      spec.Name,
+			"hold-for-capture": "1",
+		}
+
+		// AN APPLICATION'S BUILD IS TOLD WHAT NAMES IT (#518), and nothing it holds: the
+		// guest clones the commit, reads the declaration from it and holds its bytes to the
+		// digest, so the declaration itself never rides the metadata (whose service holds
+		// 51,200 bytes), and its token reaches the guest's root receiver, never this.
+		if a := spec.Application; a != nil {
+			billet["golden-application"] = "1"
+			billet["golden-repository"] = a.Repository
+			billet["golden-commit"] = a.Commit
+			billet["golden-digest"] = a.Digest
+		}
+
 		return map[string]any{
 			"latest": map[string]any{
 				"meta-data": map[string]any{
-					"billet": map[string]any{
-						"contract":         GuestContract,
-						"runner-name":      spec.Name,
-						"hold-for-capture": "1",
-					},
+					"billet": billet,
 				},
 			},
 		}, nil

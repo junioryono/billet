@@ -1078,6 +1078,11 @@ type fakeHold struct {
 	// revision is the barrier's revision a guest's proof names, this billet's when 0: an
 	// older guest's is 1, which runs no receiver of secrets.
 	revision int
+	// claim is what a golden build's guest claims it built, "<commit> <digest>", answered to
+	// "claim"; empty, it hangs up, as a guest whose billet predates the claim does. unfit is
+	// the reason a build's guest refuses at its hold, answered in place of "held".
+	claim string
+	unfit string
 }
 
 // restored is a snapshot loaded into instance's VMM: a guest at its hold again, held
@@ -1160,6 +1165,18 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 			held(instance)
 		}
 
+		f.mu.Lock()
+		unfit, claim := f.unfit, f.claim
+		f.mu.Unlock()
+
+		if unfit != "" {
+			f.record("unfit " + instance)
+
+			_, _ = io.WriteString(guest, guesthold.Unfit+" "+unfit+"\n")
+
+			return
+		}
+
 		// RECORDED BEFORE IT IS ANSWERED, as every other answer of this guest's is: an asker
 		// that reads the answer may return, and its test read the record, before a write
 		// made after the answer is.
@@ -1177,6 +1194,15 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 
 		r := bufio.NewReader(guest)
 		line, err := guesthold.ReadLine(r)
+
+		// A BUILD'S CLAIM, answered when it has one.
+		if err == nil && line == guesthold.Claim && claim != "" {
+			f.record("claimed " + instance)
+
+			_, _ = io.WriteString(guest, guesthold.Claimed+" "+claim+"\n")
+
+			return
+		}
 
 		// THE PROOF, which leaves the guest held, as the real one does.
 		if word, rest, _ := strings.Cut(line, " "); err == nil && word == guesthold.Unique {

@@ -615,6 +615,23 @@ type resources struct {
 	// Unique is what a restored fork proved before it was released (#938), nil for a
 	// guest that booted, and for a fork that never proved it, which is never released.
 	Unique *uniqueRecord `json:"unique,omitempty"`
+	// Application is the application a golden build's guest brings up (#518), recorded
+	// before the guest is started: only a build recorded with one is handed its token, and
+	// only for that repository.
+	Application *applicationRecord `json:"application,omitempty"`
+	// BuildTokenHeld is a golden build's token held by its guest's receiver, recorded once
+	// the receiver answered held, so a poll asked again pushes none twice.
+	BuildTokenHeld bool `json:"build_token_held,omitempty"`
+}
+
+// applicationRecord is the application a golden build's guest was started to bring up, by
+// what names it: the repository by name and GitHub's id, and the commit and the
+// declaration's digest its hold claims.
+type applicationRecord struct {
+	Repository   string `json:"repository"`
+	RepositoryID int64  `json:"repository_id"`
+	Commit       string `json:"commit"`
+	Digest       string `json:"digest"`
 }
 
 // zero reports whether r records nothing: what a struct comparison said before r held a
