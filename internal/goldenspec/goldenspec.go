@@ -682,7 +682,7 @@ func checkLoopbackURL(raw string) error {
 
 	// A PATH AND NOTHING ELSE, its escapes whole: a query or a fragment a client would send or
 	// drop is not the check written.
-	for i := 0; i < len(raw); i++ {
+	for i := range len(raw) {
 		switch {
 		case raw[i] == '?' || raw[i] == '#':
 			return fmt.Errorf("an http health check's URL %q holds a query or a fragment; it is a path alone",
