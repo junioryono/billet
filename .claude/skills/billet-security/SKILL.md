@@ -50,8 +50,8 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A flight-recorder snapshot is the service account's alone, and the recorder removes only names it writes.**
 - **An alert destination's address is a credential: the config names where to read it, and nothing billet writes quotes it or the destination's answer (#537).**
 - **A home's key reaches its node over the wire and one guest's root receiver, which alone render it; a model credential is a secret.**
-- **A repository token reaches one guest's metadata, one repository and an hour, and the guest's helper answers git for https://github.com alone, a clone's too (#512, #1150).**
-- **A workspace's secrets reach one guest's receiver over vsock, never its metadata, a disk or a log, and only beside a token GitHub's proof minted (#1008).**
+- **A repository token reaches one guest's receiver, one repository and an hour, and its helper answers git for https://github.com alone, a clone's too (#512, #1150, #1191).**
+- **A workspace's secrets reach one guest's receiver over vsock, never its metadata, a disk or a log, and only on GitHub's proof of its owner (#1008, #1191).**
 - **An EFS home's credential is minted by the control plane for one owner's access point and an hour, reaches one node's memory and never its guest, and a file system without billet's deny-only policy is refused (#1176, #1177).**
 - **A 1Password service-account token is sealed under its scope's data key, opened only by a sync, and reaches only `op`'s environment (#1008).**
 - **A credential the node wire carries renders redacted everywhere but on the wire, and nothing logs a command whole (#1001).**
@@ -85,7 +85,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A preview is its owner's or a share's, on an origin of its own, and carries none of billet's credentials to its guest (ADR-040).**
 - **A preview's guarantee is where it is served, its stripping defence in depth, and a front end's breach is counted and said, never refused (ADR-045).**
 - **A terminal in a workspace is its owner's or a collaborator's, proved again by GitHub's ids when it opens and at every recheck, and refused before its upgrade (ADR-040).**
-- **A share grants nothing on its own, and its revocation ends what it opened (ADR-050).**
+- **A share grants nothing on its own, and its revocation ends what it opened (ADR-051).**
 - **An application's sign-in is brokered only to the session that started it, and the edge sends no code of its own to itself or a preview (ADR-040).**
 - **A guest's preview URLs are origins alone, and its own.**
 - **The edge's own tokens are hashes, act for a GitHub person by id, and are bound to one resource (#517, ADR-041).**
@@ -93,7 +93,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The device grant is the command line's alone, behind a confirmation naming what asked.**
 - **MCP takes only a token minted for it, and the SDK decides nothing.**
 - **In-flight token grants are held apart from sessions.**
-- **A browser session's CDP is its application's and answers with the edge's own 101; a live view's token is its one credential, and the view ends with it, its key or its session (#1022).**
+- **A session's CDP is its application's, behind the edge's own 101; a live view's token is its one credential, never in a URL; its page is framed by its application's origins (#1022, #1026).**
 - **An application's key is a hash, the API's alone, permits only its scopes and no person's route, and its revocation ends what it is running (#1025, ADR-044).**
 
 ### Root-owned evidence: [references/host-evidence.md](references/host-evidence.md)

@@ -209,6 +209,13 @@ func (c *runnerGroupPolicyClient) exchange(ctx context.Context, method, endpoint
 func exchange(ctx context.Context, client *http.Client, request time.Duration, method, endpoint, bearer string,
 	sent []byte,
 ) (int, http.Header, []byte, error) {
+	return exchangeAccept(ctx, client, request, method, endpoint, bearer, sent, "")
+}
+
+// exchangeAccept is exchange asking for the media type accept, empty for GitHub's JSON.
+func exchangeAccept(ctx context.Context, client *http.Client, request time.Duration, method, endpoint, bearer string,
+	sent []byte, accept string,
+) (int, http.Header, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, request)
 	defer cancel()
 
@@ -223,6 +230,10 @@ func exchange(ctx context.Context, client *http.Client, request time.Duration, m
 	}
 
 	setAPIHeaders(req)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	if len(sent) > 0 {
 		req.Header.Set("Content-Type", "application/json")

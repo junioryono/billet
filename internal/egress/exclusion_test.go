@@ -59,7 +59,7 @@ func TestASecondNodeOnTheTablesIsRefusedNamingTheFirst(t *testing.T) {
 
 	second := aHost(t, f, WithExclusionFile(lock),
 		WithLinkProbe(func(string) (bool, error) { return !ended.Load(), nil }))
-	calls := len(f.allCalls())
+	calls, scripts := len(f.allCalls()), len(f.allScripts())
 
 	second.Prepare(t.Context())
 
@@ -79,18 +79,30 @@ func TestASecondNodeOnTheTablesIsRefusedNamingTheFirst(t *testing.T) {
 	second.Reconcile(t.Context(), map[string]bool{})
 
 	reused := Attachment{Key: "billet-fedcba9876543210", Interface: guestTap, Network: "billet0", Kind: BridgePort}
+	fresh := Attachment{Key: "billet-fedcba9876543210", Interface: "bt-9", Network: "billet0", Kind: BridgePort}
 
-	if err := second.Attach(t.Context(), reused, nil); err != nil {
+	// A NAME THE FIRST'S RULES HOLD IS REFUSED (#1297): a guest on it would run under them.
+	if err := second.Attach(t.Context(), reused, Observe()); !errors.Is(err, ErrNameHeld) {
+		t.Fatalf("an open guest's attach on the first's interface = %v, want the name refused as held", err)
+	}
+
+	if err := second.Attach(t.Context(), fresh, nil); err != nil {
 		t.Fatalf("an open guest's attach on a node that owns nothing = %v, want it to run unwatched", err)
 	}
 
-	if err := second.Attach(t.Context(), reused, listed(t, "example.com")); !errors.Is(err, ErrExclusionHeld) {
+	if err := second.Attach(t.Context(), fresh, listed(t, "example.com")); !errors.Is(err, ErrExclusionHeld) {
 		t.Errorf("a listed guest's attach on a node that owns nothing = %v, want it refused", err)
 	}
 
-	// NOT EVEN A LISTING, from before its first look.
-	if ran := f.allCalls()[calls:]; len(ran) != 0 {
-		t.Fatalf("a node that does not own the tables asked the kernel: %q", ran)
+	// NOTHING BUT A READ OF THE ONE NAME IT WAS GIVEN, from before its first look.
+	for _, call := range f.allCalls()[calls:] {
+		if call != "-j list map bridge billet_egress guests" && call != "-j list map bridge billet_egress ports" {
+			t.Fatalf("a node that does not own the tables asked the kernel more than its name: %q", call)
+		}
+	}
+
+	if len(f.allScripts()) != scripts {
+		t.Fatalf("a node that does not own the tables changed them: %q", f.allScripts()[scripts:])
 	}
 
 	if len(second.foundOnStart) != 0 {
@@ -179,7 +191,7 @@ func TestTablesAnotherNodeLeftAreTakenOnlyOnceItsGuestsHaveEnded(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if holder, err := readHolderAt(lock); err != nil || holder.StateDir != first.stateDir {
+	if holder, err := holderOf(lock); err != nil || holder.StateDir != first.stateDir {
 		t.Fatalf("the record after a refused takeover = %+v, %v, want the first's %s as it stood", holder, err,
 			first.stateDir)
 	}
@@ -213,7 +225,7 @@ func TestTablesAnotherNodeLeftAreTakenOnlyOnceItsGuestsHaveEnded(t *testing.T) {
 		t.Fatalf("another node is not ready once the guest has ended: %v", err)
 	}
 
-	if holder, err := readHolderAt(lock); err != nil || holder.StateDir != other.stateDir {
+	if holder, err := holderOf(lock); err != nil || holder.StateDir != other.stateDir {
 		t.Errorf("the record once taken over = %+v, %v, want %s", holder, err, other.stateDir)
 	}
 }
@@ -298,8 +310,8 @@ func TestANodesFirstStartWithTheExclusionOwnsItsOwnRunningGuests(t *testing.T) {
 	}
 }
 
-// readHolderAt reads the record of the exclusion at path.
-func readHolderAt(path string) (Holder, error) {
+// holderOf reads the record of the exclusion at path.
+func holderOf(path string) (Holder, error) {
 	return readHolderFile(HolderPath(path))
 }
 
@@ -690,7 +702,7 @@ func TestARecordNamingNoDirectoryRefusesATaker(t *testing.T) {
 	var asked atomic.Bool
 
 	e := exclusion{path: lock}
-	if err := e.take("/var/lib/billet/node/egress", func(string) error {
+	if err := e.take("/var/lib/billet/node/egress", func(Holder) error {
 		asked.Store(true)
 
 		return nil
@@ -719,7 +731,7 @@ func TestALookWithNoLockReadsTheRecordBesideIt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	state, err := lookAt(lock)
+	state, err := lookAt(lock, aLook)
 	if err != nil || state.Held || state.Last.StateDir != "/x" {
 		t.Fatalf("a look with no lock = %+v, %v, want free, last held by /x", state, err)
 	}
@@ -729,7 +741,7 @@ func TestALookWithNoLockReadsTheRecordBesideIt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if state, err := lookAt(unreadable); err == nil {
+	if state, err := lookAt(unreadable, aLook); err == nil {
 		t.Fatalf("a look over a record that cannot be read = %+v, want could-not-tell", state)
 	}
 }
@@ -797,7 +809,7 @@ func TestTheRecordNamesTheStateDirectoryAbsolutely(t *testing.T) { //nolint:para
 	lock := filepath.Join(dir, "egress.lock")
 
 	e := exclusion{path: lock}
-	if err := e.take("rel/egress", func(string) error { return nil }); err != nil {
+	if err := e.take("rel/egress", func(Holder) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 
@@ -811,7 +823,7 @@ func TestTheRecordNamesTheStateDirectoryAbsolutely(t *testing.T) { //nolint:para
 	var asked atomic.Bool
 
 	again := exclusion{path: lock}
-	if err := again.take("rel/egress", func(string) error {
+	if err := again.take("rel/egress", func(Holder) error {
 		asked.Store(true)
 
 		return nil
@@ -837,7 +849,7 @@ func TestTheRecordNamesTheStateDirectoryAbsolutely(t *testing.T) { //nolint:para
 	asked.Store(false)
 
 	linked := exclusion{path: lock}
-	if err := linked.take(filepath.Join(dir, "linked"), func(string) error {
+	if err := linked.take(filepath.Join(dir, "linked"), func(Holder) error {
 		asked.Store(true)
 
 		return nil
@@ -903,8 +915,8 @@ func TestAStateDirectoryIsOneByAnyOfItsNames(t *testing.T) {
 		"another node's, not made yet":       {filepath.Join(node, "egress"), filepath.Join(dir, "other", "egress"), false},
 		"another name under the same parent": {filepath.Join(node, "egress"), filepath.Join(node, "egress2"), false},
 	} {
-		if got := SameStateDir(c.a, c.b); got != c.same {
-			t.Errorf("%s: SameStateDir(%s, %s) = %t, want %t", name, c.a, c.b, got, c.same)
+		if got := (Holder{StateDir: c.a}).Names(c.b); got != c.same {
+			t.Errorf("%s: the record of %s names %s = %t, want %t", name, c.a, c.b, got, c.same)
 		}
 	}
 
@@ -912,7 +924,10 @@ func TestAStateDirectoryIsOneByAnyOfItsNames(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !SameStateDir(filepath.Join(node, "egress"), filepath.Join(dir, "alias", "egress")) {
+	if !(Holder{StateDir: filepath.Join(node, "egress")}).Names(filepath.Join(dir, "alias", "egress")) {
 		t.Error("an alias of a directory made is not the same directory")
 	}
 }
+
+// aLook is a look from a process in the initial pid namespace, wherever the test runs.
+var aLook = look{inInitialPIDNamespace: func() (bool, error) { return true, nil }}

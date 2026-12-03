@@ -1,4 +1,4 @@
--- Workspace shares (migration 115, #1322): who a workspace is shared with and at what
+-- Workspace shares (migration 117, #1322): who a workspace is shared with and at what
 -- role, and the audit record of each grant, change and revocation. A share grants
 -- nothing on its own; the control plane proves its grantee again at every use.
 

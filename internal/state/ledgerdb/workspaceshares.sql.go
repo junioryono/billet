@@ -237,7 +237,7 @@ SELECT workspace_id, grant_id, grantee_kind, grantee_id, grantee_login, role, gr
  ORDER BY grantee_kind DESC, granted_at, grantee_id
 `
 
-// Workspace shares (migration 115, #1322): who a workspace is shared with and at what
+// Workspace shares (migration 117, #1322): who a workspace is shared with and at what
 // role, and the audit record of each grant, change and revocation. A share grants
 // nothing on its own; the control plane proves its grantee again at every use.
 // One workspace's shares, the writers share first, then by when they were granted.

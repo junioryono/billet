@@ -384,7 +384,8 @@ server:
   # start_timeout; a request may ask up to max_idle_timeout and max_lifetime. An
   # interactive session, one a person signs in through its live view, idles for
   # interactive_idle_timeout instead, up to max_interactive_idle_timeout. Time only
-  # asks: the session ends when its VMM is proved gone. Each at least 30s.
+  # asks: the session ends when its VMM is proved gone. Each at least 30s. Each live
+  # view's screencast is held to view_bandwidth a second (#1026), from 256KiB to 64MiB.
   # browsers:
   #   golden_images: [chrome@verified]
   #   max_vcpu: 2
@@ -396,6 +397,7 @@ server:
   #   lifetime: 1h
   #   max_lifetime: 24h
   #   start_timeout: 3m
+  #   view_bandwidth: 4MiB
   #
   #   # An application's saved browser state (#1023): a context is kept between its
   #   # sessions, each save sealed on this control plane under the context's own data

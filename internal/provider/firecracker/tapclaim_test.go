@@ -37,7 +37,9 @@ func claimExists(t *testing.T, path string) bool {
 
 // A TEARDOWN DELETES ONLY A DEVICE THE KERNEL SAYS IS BILLET'S. After a launch has
 // made bt-0, the device under that name is swapped for each thing a host could have
-// there, and Destroy is judged on what it deleted and what it kept claimed.
+// there, and Destroy is judged on what it deleted and what it kept claimed. The tap's
+// alias decides first (#1298): this jail's is billet's, another's is not, whatever uid it
+// carries; a tap with none (an older billet's) is judged by its owner.
 func TestDestroyDeletesOnlyADeviceTheKernelSaysIsBillets(t *testing.T) {
 	t.Parallel()
 
@@ -48,18 +50,26 @@ func TestDestroyDeletesOnlyADeviceTheKernelSaysIsBillets(t *testing.T) {
 
 	for _, tc := range []struct {
 		name      string
-		owner     int // -2: no device at all
+		owner     int // -2: no device at all; -3: the tap the launch made, as it made it
+		alias     string
 		deleted   bool
 		keepTap   bool
 		claimGone bool
 	}{
-		{name: "the tap this launch made", owner: ours, deleted: true},
+		{name: "the tap this launch made", owner: -3, deleted: true},
 		{name: "no device", owner: -2},
 		{name: "a device that is not a tap", owner: -1, keepTap: true},
 		{name: "a tap owned outside the jail range", owner: 1000, keepTap: true},
 		{name: "a tap owned by a jail uid no one holds", owner: spare, deleted: true},
 		{name: "a tap owned just past the jail range", owner: ours + 8, keepTap: true},
 		{name: "no claim on the name any more", owner: 1000, claimGone: true},
+		{name: "a tap in the jail range named as another jail's", owner: ours, alias: "billet:billet-other",
+			keepTap: true},
+		{name: "a tap owned outside the range named as this jail's", owner: 1000, alias: "this jail's", deleted: true},
+		{name: "a tap in the range named as this jail's by another deployment", owner: ours,
+			alias: "billet:another-deployment/" + theInstance, keepTap: true},
+		{name: "a tap in the range named by its jail alone", owner: ours, alias: "billet:" + theInstance,
+			keepTap: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -74,9 +84,21 @@ func TestDestroyDeletesOnlyADeviceTheKernelSaysIsBillets(t *testing.T) {
 			}
 
 			h.mu.Lock()
-			delete(h.devices, "bt-0")
-			if tc.owner != -2 {
+			if tc.owner != -3 {
+				delete(h.devices, "bt-0")
+				delete(h.aliases, "bt-0")
+			}
+
+			if tc.owner > -2 {
 				h.devices["bt-0"] = tc.owner
+			}
+
+			switch tc.alias {
+			case "":
+			case "this jail's":
+				h.aliases["bt-0"] = h.p.tapAliasOf(theInstance)
+			default:
+				h.aliases["bt-0"] = tc.alias
 			}
 			h.mu.Unlock()
 
@@ -300,8 +322,13 @@ func TestDestroyDeletesNoTapItCannotJudge(t *testing.T) {
 		h := newHarness(t)
 		h.launch(t)
 
-		// OUTSIDE THE RANGE NOW, so only this jail's own claim can prove the tap.
+		// OUTSIDE THE RANGE NOW, and made by a billet from before the alias, so only this
+		// jail's own claim can prove the tap.
 		h.p.cfg.JailUIDMin = 910000
+
+		h.mu.Lock()
+		delete(h.aliases, "bt-0")
+		h.mu.Unlock()
 
 		claim := filepath.Join(h.p.claimsDir("uids"), "900000")
 		if err := os.Chmod(claim, 0o000); err != nil {

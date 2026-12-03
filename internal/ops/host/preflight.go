@@ -669,10 +669,14 @@ func checkEgress(ctx context.Context, env cli.Env, cfg *config.Config) error {
 		own = app.EgressStateDir(cfg)
 	}
 
-	if last := owned.state.Last.StateDir; owned.stateErr == nil && !owned.state.Held && last != "" &&
-		!egress.SameStateDir(last, own) {
+	if last := owned.state.Last; owned.stateErr == nil && !owned.state.Held && last.StateDir != "" &&
+		!last.Names(own) {
 		owned.lastGuests, owned.lastErr = egress.LastOwnersGuests(last)
 	}
+
+	// THE BOUND A NODE'S START APPLIES TO ITS RECORD, so a state directory too long to name
+	// there fails here and not at the start (#1297).
+	owned.recordErr = egress.CheckHolderRecord(own)
 
 	return errors.Join(capable, judgeEgressOwner(env, cfg, owned))
 }
@@ -689,6 +693,9 @@ type egressOwnership struct {
 	// nobody holds the tables: a flush empties the tables of them, never its records.
 	lastGuests []egress.ForeignRule
 	lastErr    error
+	// recordErr says this node's state directory is one the exclusion's record cannot name,
+	// so its egress host would never take the tables.
+	recordErr error
 }
 
 // judgeEgressOwner says who owns this network namespace's egress tables and which rules
@@ -711,12 +718,12 @@ func judgeEgressOwner(env cli.Env, cfg *config.Config, owned egressOwnership) er
 			owned.stateErr))
 		fmt.Fprintf(env.Stdout, "         who owns this network namespace's egress tables could not be told: %v\n",
 			owned.stateErr)
-	case !owned.state.Held && egress.SameStateDir(owned.state.Last.StateDir, own):
+	case !owned.state.Held && owned.state.Last.Names(own):
 		fmt.Fprintf(env.Stdout, "         no node owns this network namespace's egress tables now, and this one "+
 			"owned them last, so it takes them back whatever runs\n")
 	case !owned.state.Held:
 		fmt.Fprintf(env.Stdout, "         no node owns this network namespace's egress tables now\n")
-	case egress.SameStateDir(owned.state.Holder.StateDir, own):
+	case owned.state.Holder.Names(own):
 		fmt.Fprintf(env.Stdout, "         this node owns this network namespace's egress tables (%s)\n",
 			owned.state.Holder)
 	default:
@@ -728,8 +735,13 @@ func judgeEgressOwner(env cli.Env, cfg *config.Config, owned egressOwnership) er
 
 	// A NODE THAT DOES NOT OWN THE TABLES TAKES THEM ONLY ONCE NO GUEST OF ANOTHER'S HOLDS
 	// AN INTERFACE THERE, and one that does refuses an attach on such an interface.
-	mine := owned.stateErr == nil && ((owned.state.Held && egress.SameStateDir(owned.state.Holder.StateDir, own)) ||
-		(!owned.state.Held && egress.SameStateDir(owned.state.Last.StateDir, own)))
+	mine := owned.stateErr == nil && ((owned.state.Held && owned.state.Holder.Names(own)) ||
+		(!owned.state.Held && owned.state.Last.Names(own)))
+
+	if owned.recordErr != nil {
+		refused = append(refused, owned.recordErr)
+		fmt.Fprintf(env.Stdout, "         this node could not take the egress tables: %v\n", owned.recordErr)
+	}
 
 	if owned.foreignErr != nil {
 		refused = append(refused, fmt.Errorf("which guests' rules this node holds no record of could not be told: %w",
@@ -740,6 +752,24 @@ func judgeEgressOwner(env cli.Env, cfg *config.Config, owned egressOwnership) er
 
 	for _, r := range owned.foreign {
 		switch {
+		case r.RecordErr != nil && !mine:
+			// THIS ONE RULE COULD NOT BE TOLD (#1297): a takeover judges it as another's, by its
+			// device, and an owner refuses an attach on its name and applies lists on every other.
+			fmt.Fprintf(env.Stdout, "         %s carries the rules of %s, whose record here could not be read: %v\n",
+				r.Interface, r.Key, r.RecordErr)
+
+			switch {
+			case r.PresentErr != nil:
+				refused = append(refused, fmt.Errorf("whether a device holds %s, which carries the rules of %s "+
+					"whose record could not be read, could not be told: %w", r.Interface, r.Key,
+					errors.Join(r.PresentErr, r.RecordErr)))
+			case r.Present:
+				refused = append(refused, fmt.Errorf("%w: %s on %s, whose record could not be read: %w",
+					egress.ErrTablesInUse, r.Key, r.Interface, r.RecordErr))
+			}
+		case r.RecordErr != nil:
+			fmt.Fprintf(env.Stdout, "         %s carries the rules of %s, whose record here could not be read, so a "+
+				"launch given that name is refused: %v\n", r.Interface, r.Key, r.RecordErr)
 		case r.PresentErr != nil:
 			// A TAKEOVER'S FAILURE, never an owner's: an owner keeps the name refused and applies
 			// lists on every other.

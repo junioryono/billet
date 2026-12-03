@@ -376,8 +376,8 @@ func TestADeliveryIsRefusedBeforeAnythingIsQueued(t *testing.T) {
 }
 
 // A WORKSPACE'S SECRETS GO ONLY TO A PROCESS THAT TAKES THEM (VersionWorkspaceSecrets,
-// #1008), and a token alone still goes to one a version behind, so a running workspace
-// there keeps its token through a server-first upgrade.
+// #1008); a token goes only to one at the receiver's wire, which is above it
+// (TestATokensDeliveryGoesOnlyToAProcessThatTakesIt).
 func TestASetGoesOnlyToAProcessThatTakesIt(t *testing.T) {
 	t.Parallel()
 
@@ -418,23 +418,17 @@ func TestASetGoesOnlyToAProcessThatTakesIt(t *testing.T) {
 
 	register(nodeapi.VersionWorkspaceSecrets-1, "older")
 
-	// A TOKEN ALONE, to the process a version behind.
-	answered := send(aToken())
+	// A SET, never to it, with a token or alone.
+	answered := send(aSet())
 
-	cmd, took, err := p.Poll(t.Context(), "n1", "older")
-	if err != nil || !took || cmd.Kind != nodeapi.CommandWorkspaceDeliver {
-		t.Fatalf("a token alone was not handed to a process a version behind: %+v, %t, %v", cmd, took, err)
+	if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
+		t.Fatalf("a process below the secrets' wire was handed a set alone: %s, %t, %v", cmd.Kind, took, err)
 	}
 
-	if err := p.Result("n1", "older", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
-		t.Fatalf("result: %v", err)
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") {
+		t.Fatalf("the set alone an older process was not handed answered %+v, want not delivered", res)
 	}
 
-	if res := <-answered; !res.OK {
-		t.Fatalf("the token's deliver answered %+v", res)
-	}
-
-	// A SET, never to it.
 	answered = send(aToken(), aSet())
 
 	if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
@@ -448,7 +442,7 @@ func TestASetGoesOnlyToAProcessThatTakesIt(t *testing.T) {
 	register(nodeapi.VersionWorkspaceSecrets, "current")
 	answered = send(aSet())
 
-	cmd, took, err = p.Poll(t.Context(), "n1", "current")
+	cmd, took, err := p.Poll(t.Context(), "n1", "current")
 	if err != nil || !took || cmd.Workspace == nil || len(cmd.Workspace.Deliveries) != 1 ||
 		cmd.Workspace.Deliveries[0].Secrets == nil ||
 		string(cmd.Workspace.Deliveries[0].Secrets.Entries[0].Value.Reveal()) != "value-delivered" {
@@ -464,9 +458,82 @@ func TestASetGoesOnlyToAProcessThatTakesIt(t *testing.T) {
 	}
 }
 
-// A WORKSPACE'S TOKEN GOES ONLY TO A PROCESS THAT TAKES IT (VersionRepositoryToken,
-// #1001): a deliver is never handed to a process below it, which would refuse it, and
-// is handed, the token whole, to one at it.
+// A WORKSPACE'S START GOES ONLY TO A PROCESS AT THE TOKEN'S RECEIVER'S WIRE, WITH A TOKEN
+// OR WITHOUT (#1191): one started below it without a token could never be given one, and
+// the start is read against the process that takes it, which may have registered lower
+// since its target was read.
+func TestAWorkspacesStartWithoutATokenGoesOnlyToTheReceiversWire(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	register := func(version int, incarnation string) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = version, nodeapi.MinVersion, incarnation
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register at %d: %v", version, err)
+		}
+	}
+
+	send := func() chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceLaunch,
+				nodeapi.WorkspaceCommand{Compute: "c1", Workspace: "w1", Repository: "acme/web", Snapshot: "gold-1",
+					Network: &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}}},
+				WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	register(nodeapi.VersionTokenReceiver-1, "older")
+	answered := send()
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
+		t.Fatalf("a process below the receiver's wire was handed a start without a token: %s, %t, %v", cmd.Kind, took,
+			err)
+	}
+
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") {
+		t.Fatalf("the start an older process was not handed answered %+v, want not delivered", res)
+	}
+
+	register(nodeapi.VersionTokenReceiver, "current")
+	answered = send()
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "current")
+	if err != nil || !took || cmd.Kind != nodeapi.CommandWorkspaceLaunch {
+		t.Fatalf("a process at the receiver's wire polled %+v, %t, %v, want the start", cmd, took, err)
+	}
+
+	if err := p.Result("n1", "current", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the delivered start answered %+v", res)
+	}
+}
+
+// A WORKSPACE'S TOKEN GOES ONLY TO A PROCESS THAT HANDS IT TO ITS GUEST'S RECEIVER
+// (VersionTokenReceiver, #1191, above VersionRepositoryToken, #1001): a deliver is never
+// handed to a process below it, which would merge the token into the guest's metadata,
+// and is handed, the token whole, to one at it.
 func TestATokensDeliveryGoesOnlyToAProcessThatTakesIt(t *testing.T) {
 	t.Parallel()
 
@@ -505,7 +572,7 @@ func TestATokensDeliveryGoesOnlyToAProcessThatTakesIt(t *testing.T) {
 		return answered
 	}
 
-	register(nodeapi.VersionRepositoryToken-1, "older")
+	register(nodeapi.VersionTokenReceiver-1, "older")
 	answered := send()
 
 	if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
@@ -517,7 +584,7 @@ func TestATokensDeliveryGoesOnlyToAProcessThatTakesIt(t *testing.T) {
 		t.Fatalf("the deliver an older process was not handed answered %+v, want not delivered", res)
 	}
 
-	register(nodeapi.VersionRepositoryToken, "current")
+	register(nodeapi.VersionTokenReceiver, "current")
 	answered = send()
 
 	cmd, took, err := p.Poll(t.Context(), "n1", "current")
@@ -552,8 +619,9 @@ func TestAViewGoesOnlyToAProcessThatForks(t *testing.T) {
 
 			node := releasedNode()
 			node.Provider = config.ProviderFirecracker
-			node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionWorkspaceForks, nodeapi.MinVersion,
-				incarnation
+			// AT THE TOKEN'S RECEIVER'S WIRE TOO, which a fork's start needs (#1191).
+			node.Version, node.MinVersion, node.Incarnation = max(nodeapi.VersionWorkspaceForks,
+				nodeapi.VersionTokenReceiver), nodeapi.MinVersion, incarnation
 			node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Forks: forks}
 
 			if _, err := p.Register(t.Context(), node); err != nil {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -95,22 +96,51 @@ var (
 // output. The error carries what it wrote to standard error.
 type runFunc func(ctx context.Context, script string, args ...string) ([]byte, error)
 
-// runNft is the real thing.
+// runNft is the real thing, holding nothing.
 func runNft(ctx context.Context, script string, args ...string) ([]byte, error) {
+	return execNft(ctx, nftBinary(), nil, script, args...)
+}
+
+// execNft runs bin as nft, with script on its standard input; held, when there is one, is
+// a descriptor the child inherits and the caller's to close once the child has started,
+// which execNft does before it waits.
+func execNft(ctx context.Context, bin string, held *os.File, script string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, nftLimit)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, nftBinary(), args...) //nolint:gosec // G204: nft, with arguments this package composes
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Stdin = strings.NewReader(script)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 
-	if err := cmd.Run(); err != nil {
+	if held != nil {
+		cmd.ExtraFiles = []*os.File{held}
+	}
+
+	err := cmd.Start()
+
+	// THE CHILD HAS ITS OWN COPY ONCE STARTED, and this one would otherwise hold the
+	// exclusion past a release.
+	if held != nil {
+		_ = held.Close()
+	}
+
+	if err == nil {
+		err = cmd.Wait()
+	}
+
+	if err != nil {
 		return nil, fmt.Errorf("nft %s: %w: %s", strings.Join(args, " "), err, bounded(stderr.String()))
 	}
 
 	return stdout.Bytes(), nil
+}
+
+// mutates says whether an nft invocation loads a script, the only kind that changes the
+// kernel's tables.
+func mutates(args []string) bool {
+	return slices.Contains(args, "-f") && !slices.Contains(args, "-c")
 }
 
 // nftBinary is nft on PATH, and where the host role's unit runs it from on a
@@ -225,6 +255,9 @@ type binding struct {
 	storageClosed bool
 	// local is every address this host answers on.
 	local []netip.Addr
+	// fresh says the rules are a new guest's, not a running one's put back: its list starts
+	// from nothing, whatever sets an earlier guest of its key left behind.
+	fresh bool
 }
 
 // attachScript installs a guest's rules, in one transaction across the tables: the
@@ -302,6 +335,13 @@ func attachScript(b binding) string {
 		line("add set %s allow_%s { type ipv4_addr; size %d; }", table, b.key, maxAllowed)
 		line("add set %s cidr_%s { type ipv4_addr; flags interval; auto-merge; }", table, b.key)
 
+		// A NEW GUEST'S LIST ADMITS ONLY WHAT IT NAMES: a set an earlier guest of its key left,
+		// by a removal that stopped partway, keeps what that guest's names admitted.
+		if b.fresh {
+			line("flush set %s allow_%s", table, b.key)
+			line("flush set %s cidr_%s", table, b.key)
+		}
+
 		if len(b.prefixes) > 0 {
 			elements := make([]string, 0, len(b.prefixes))
 			for _, p := range b.prefixes {
@@ -313,6 +353,11 @@ func attachScript(b binding) string {
 
 		line("add set %s denied_%s { type ipv4_addr . inet_proto . inet_service; size %d; flags dynamic; counter; }",
 			table, b.key, MaxDenied)
+
+		// AND ITS REPORT ONLY WHAT IT WAS REFUSED.
+		if b.fresh {
+			line("flush set %s denied_%s", table, b.key)
+		}
 		line("add counter %s denied_c_%s", table, b.key)
 		line("add counter %s outside_c_%s", table, b.key)
 		line("add counter %s ipv6_c_%s", table, b.key)
@@ -493,33 +538,78 @@ func closedScript(key, iface string, kind Kind) string {
 	return s.String()
 }
 
-// detachScript removes everything attachScript made for one guest. A MARK NOTHING COULD
-// SAY names no element: nothing is keyed on zero but what nobody marked.
-func detachScript(key, iface string, kind Kind, mark uint32, listed bool) string {
+// dispatch is what the kernel's keyed maps held, when they were read just before a
+// guest's removal, that dispatches to that guest's chains: the interfaces whose guests and
+// ports elements jump to them, the marks whose replies, jobs and owners elements do, and the
+// bridge ports the routed table refuses at the IP layer that no other guest's rules hold.
+type dispatch struct {
+	guests, ports, bridgePorts []string
+	replies, jobs, owners      []uint32
+	// othersMarks are the marks an element of a mark map keys for another guest's chain:
+	// still in use, so neither freed nor forgotten with this guest's.
+	othersMarks []uint32
+}
+
+// marks is every mark an element of d is keyed on.
+func (d dispatch) marks() []uint32 {
+	var out []uint32
+
+	for _, m := range slices.Concat(d.replies, d.jobs, d.owners) {
+		if !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+
+	return out
+}
+
+// detachScript removes everything attachScript made for one guest, given what of it d says
+// the kernel's keyed maps still hold.
+//
+// AN ELEMENT IS DELETED ONLY WHEN IT DISPATCHES TO THIS GUEST (#1296): the kernel deletes a
+// map's element by its key alone, whatever verdict the delete names (measured on kernel 7.0,
+// nft 1.0.9, 2026-12-03: `delete element … { "bt-1" : jump job_b }` deleted an element that
+// jumped to job_a), so a delete by interface or by mark would take another guest's dispatch
+// that holds the key now. Chains, sets and counters are this guest's by name.
+func detachScript(key string, kind Kind, listed bool, d dispatch) string {
 	var s strings.Builder
 
 	table := kind.table()
-	known := validMark(mark)
 
-	fmt.Fprintf(&s, "delete element %s guests { \"%s\" }\n", table, iface)
-	fmt.Fprintf(&s, "delete chain %s job_%s\n", table, key)
-
-	if known {
-		fmt.Fprintf(&s, "delete element %s replies { %#x }\n", table, mark)
+	for _, iface := range d.guests {
+		fmt.Fprintf(&s, "delete element %s guests { \"%s\" }\n", table, iface)
 	}
 
-	fmt.Fprintf(&s, "delete chain %s reply_%s\n", table, key)
+	for _, iface := range d.ports {
+		fmt.Fprintf(&s, "delete element %s ports { \"%s\" }\n", table, iface)
+	}
 
-	if kind == BridgePort {
+	for _, iface := range d.bridgePorts {
 		fmt.Fprintf(&s, "delete element %s bridge_ports { \"%s\" }\n", Routed.table(), iface)
 	}
 
-	if listed {
-		if kind == BridgePort {
-			fmt.Fprintf(&s, "delete element %s ports { \"%s\" }\n", table, iface)
-			fmt.Fprintf(&s, "delete chain %s fwd_%s\n", table, key)
-		}
+	for _, mark := range d.replies {
+		fmt.Fprintf(&s, "delete element %s replies { %#x }\n", table, mark)
+	}
 
+	for _, mark := range d.jobs {
+		fmt.Fprintf(&s, "delete element %s jobs { %#x }\n", natTable, mark)
+	}
+
+	for _, mark := range d.owners {
+		fmt.Fprintf(&s, "delete element %s owners { %#x }\n", natTable, mark)
+	}
+
+	fmt.Fprintf(&s, "delete chain %s job_%s\n", table, key)
+	fmt.Fprintf(&s, "delete chain %s reply_%s\n", table, key)
+
+	// A PORTS ELEMENT IS A LIST'S, so its chain goes with it whatever else says the guest was
+	// open: a flush that stopped partway can leave it beside no deny chain.
+	if kind == BridgePort && (listed || len(d.ports) > 0) {
+		fmt.Fprintf(&s, "delete chain %s fwd_%s\n", table, key)
+	}
+
+	if listed {
 		fmt.Fprintf(&s, "delete chain %s deny_%s\n", table, key)
 
 		for _, set := range []string{"allow", "cidr", "denied"} {
@@ -531,16 +621,7 @@ func detachScript(key, iface string, kind Kind, mark uint32, listed bool) string
 		}
 	}
 
-	if known {
-		fmt.Fprintf(&s, "delete element %s jobs { %#x }\n", natTable, mark)
-	}
-
 	fmt.Fprintf(&s, "delete chain %s dns_%s\n", natTable, key)
-
-	if known {
-		fmt.Fprintf(&s, "delete element %s owners { %#x }\n", natTable, mark)
-	}
-
 	fmt.Fprintf(&s, "delete chain %s own_%s\n", natTable, key)
 
 	return s.String()

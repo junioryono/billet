@@ -77,7 +77,7 @@ type attaches struct {
 }
 
 // attachShareRecheck is the longest a terminal on a share goes without GitHub asked again
-// whether its collaborator, and its owner, may still write (ADR-050).
+// whether its collaborator, and its owner, may still write (ADR-051).
 const attachShareRecheck = 5 * time.Minute
 
 // attachRecheckEvery is how often a terminal is asked again: the deployment's recheck, and

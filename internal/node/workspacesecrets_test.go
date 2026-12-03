@@ -3,9 +3,11 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -22,15 +24,16 @@ func aSet() nodeapi.WorkspaceDelivery {
 }
 
 // secretsHost is a launching host that also hands a running workspace's guest its
-// secrets, answering outcome, and whose launch answers launched.
+// secrets, answering outcome, and whose launch answers launched, and tokenUnsupported.
 type secretsHost struct {
 	*launchingHost
 
-	delivered []guestsecrets.Set
-	names     []string
-	outcome   provider.SecretsOutcome
-	launched  provider.SecretsOutcome
-	err       error
+	delivered        []guestsecrets.Set
+	names            []string
+	outcome          provider.SecretsOutcome
+	launched         provider.SecretsOutcome
+	tokenUnsupported bool
+	err              error
 }
 
 func (h *secretsHost) DeliverWorkspaceSecrets(_ context.Context, instance, ws string, set guestsecrets.Set) (
@@ -50,7 +53,7 @@ func (h *secretsHost) LaunchWorkspace(ctx context.Context, spec provider.Spec, s
 ) (*provider.Instance, error) {
 	inst, err := h.launchingHost.LaunchWorkspace(ctx, spec, snapshot, want)
 	if inst != nil {
-		inst.Secrets = h.launched
+		inst.Secrets, inst.TokenUnsupported = h.launched, h.tokenUnsupported
 	}
 
 	return inst, err
@@ -103,6 +106,28 @@ func TestASetReachesTheBackendWithTheStart(t *testing.T) {
 	}
 }
 
+// A START WHOSE GUEST HOLDS NO TOKEN SAYS SO, AND IS ANSWERED DONE (#1191): its backend
+// went on without one (a fork an earlier billet marked), so the plane is told, never asked
+// to start it again, and a start whose guest holds its token says nothing.
+func TestAStartWhoseGuestHoldsNoTokenSaysSo(t *testing.T) {
+	t.Parallel()
+
+	for _, unsupported := range []bool{true, false} {
+		r, host := secretsRunner(t)
+		host.tokenUnsupported = unsupported
+
+		cmd := aLaunch()
+		cmd.Repository = "acme/web"
+		cmd.Deliveries = []nodeapi.WorkspaceDelivery{aDelivered(), aSet()}
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+		if !res.OK || res.Workspace == nil || res.Workspace.TokenUnsupported != unsupported {
+			t.Errorf("a start whose backend said token-unsupported %t answered %+v (%s)", unsupported, res.Workspace,
+				res.Error)
+		}
+	}
+}
+
 // A DELIVER MAY CARRY A SET ALONE, which the backend hands over without any token, and
 // answers as it said: the identity of a newer set its guest kept, a refusal by name, and
 // a backend that cannot hand one over is refused unasked.
@@ -141,6 +166,65 @@ func TestADeliverHandsASetAloneToTheBackend(t *testing.T) {
 	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, cmd, false); res.OK ||
 		!strings.Contains(res.Error, "could not be told") {
 		t.Errorf("a deliver the backend could not prove = %+v (%s), want its error", res.Workspace, res.Error)
+	}
+}
+
+// tokenSecretsHost is a secrets host that also renews a running workspace's token,
+// answering tokenErr.
+type tokenSecretsHost struct {
+	*secretsHost
+
+	tokenErr error
+	renewals int
+}
+
+func (h *tokenSecretsHost) UpdateRepositoryToken(context.Context, string, string, agentauth.RepositoryToken) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.renewals++
+
+	return h.tokenErr
+}
+
+// A GUEST THAT HOLDS NO TOKEN STILL GETS ITS SECRETS FROM A RENEWAL (#1191): its golden
+// predates the token's receiver, so the deliver is answered done with TokenUnsupported,
+// the secrets handed over; a token that could not be told delivered stops the renewal
+// there, as its error.
+func TestARenewalToAGuestHoldingNoTokenStillHandsOverItsSecrets(t *testing.T) {
+	t.Parallel()
+
+	cmd := nodeapi.WorkspaceCommand{Compute: strings.Repeat("b", workspace.IDLength),
+		Workspace: strings.Repeat("c", workspace.IDLength), Repository: "acme/web",
+		Provider: config.ProviderFirecracker, Deliveries: []nodeapi.WorkspaceDelivery{aDelivered(), aSet()}}
+
+	for name, c := range map[string]struct {
+		tokenErr    error
+		ok          bool
+		unsupported bool
+		handed      int
+	}{
+		"a guest holding no token": {fmt.Errorf("billet-x: %w", provider.ErrRepositoryTokenUnsupported), true, true,
+			1},
+		"a token that could not be told": {errors.New("whether it took its repository token could not be told"), false,
+			false, 0},
+	} {
+		_, base := secretsRunner(t)
+		host := &tokenSecretsHost{secretsHost: base, tokenErr: c.tokenErr}
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, cmd, false)
+		if res.OK != c.ok || res.Workspace == nil || res.Workspace.TokenUnsupported != c.unsupported ||
+			(!c.ok && !strings.Contains(res.Error, c.tokenErr.Error())) {
+			t.Errorf("%s: answered %+v (%s), want OK %t and unsupported %t", name, res.Workspace, res.Error, c.ok,
+				c.unsupported)
+		}
+
+		if host.renewals != 1 || len(host.delivered) != c.handed {
+			t.Errorf("%s: the token was asked %d times and the set handed over %d, want 1 and %d", name,
+				host.renewals, len(host.delivered), c.handed)
+		}
 	}
 }
 

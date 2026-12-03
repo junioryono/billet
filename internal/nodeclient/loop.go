@@ -173,6 +173,13 @@ type LoopOptions struct {
 	// Workspaces is what this node's provider can do with workspaces, nil for
 	// nothing, reported on every registration.
 	Workspaces *nodeapi.WorkspaceCapability
+	// WorkspacesNow reads what the provider can do with workspaces now, asked after each
+	// sweep: what it adds to what was published is registered again (#1302). Nil asks
+	// nothing, and Workspaces is all a registration says.
+	WorkspacesNow func(ctx context.Context) *nodeapi.WorkspaceCapability
+	// workspaces is what every registration of this process says, made by Run from
+	// Workspaces and grown by WorkspacesNow.
+	workspaces *workspaceCapability
 	// MemoryGuard is what this node's memory guard holds its purchases to (#754), and
 	// ReadMemory what reads its host's memory and the launches it has in progress,
 	// false when it cannot tell; both nil for a node that is not guarded.
@@ -319,8 +326,18 @@ func (o LoopOptions) registration() Registration {
 		// omitted it would take the path out of the sweep.
 		CodeBuildJITParameterPath: o.CodeBuildJITParameterPath,
 		CodeBuildRegion:           o.CodeBuildRegion,
-		Workspaces:                o.Workspaces,
+		Workspaces:                o.workspaceCapability(),
 	}
+}
+
+// workspaceCapability is what a registration says of workspaces: what this process has
+// published, or Workspaces where Run made no record of it.
+func (o LoopOptions) workspaceCapability() *nodeapi.WorkspaceCapability {
+	if o.workspaces == nil {
+		return o.Workspaces
+	}
+
+	return o.workspaces.get()
 }
 
 // registrationWithInventory is this node's registration, carrying what it is
@@ -390,6 +407,9 @@ func Run(ctx context.Context, c *Client, compute Compute, opts LoopOptions) erro
 	if opts.Recovered == nil {
 		opts.Recovered = func() error { return nil }
 	}
+
+	// ONE RECORD OF WHAT IS PUBLISHED, shared by every copy of opts below.
+	opts.workspaces = newWorkspaceCapability(opts.Workspaces)
 
 	// STARTED ONCE, AFTER THE FIRST SUCCESSFUL REGISTRATION, and stopped with Run.
 	//
@@ -657,6 +677,11 @@ func register(
 			return fmt.Errorf("this node has been superseded: %w", err)
 		}
 
+		// A NODE THAT CAN NOW DO MORE SAYS SO, by registering again with it (#1302).
+		if errors.Is(err, errCapabilityGained) {
+			continue
+		}
+
 		// RE-REGISTERING IS THE ONLY ANSWER to being unknown, and it is what a node
 		// meets after the control plane restarts. Anything else is retried in
 		// place by serve itself.
@@ -679,6 +704,10 @@ func register(
 		}
 	}
 }
+
+// errCapabilityGained ends serve when a sweep finds this node can do more with
+// workspaces than its registration said: the answer is to register again, which says it.
+var errCapabilityGained = errors.New("nodeclient: this node can do more with workspaces than it registered")
 
 // errControlPlaneLost ends serve when the controller a node is registered with
 // has stopped answering and the node knows another: the answer is to register
@@ -1608,6 +1637,9 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 	// unanswered counts the polls in a row the controller gave no answer to.
 	unanswered := 0
 
+	// gained says a sweep found this node can do more with workspaces than it registered.
+	var gained atomic.Bool
+
 	tend := func() error {
 		custody.Lock()
 		defer custody.Unlock()
@@ -1636,6 +1668,15 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 		if err := tend(); err != nil && ctx.Err() == nil {
 			log.Error("could not advance custody; leases for compute that may already be "+
 				"gone will keep being renewed until this succeeds", "error", err)
+		}
+
+		// ONCE THE SWEEP HAS RUN, which is what readies an egress host whose namespace's
+		// tables another node held (#1302), whether it ran here or in the destroys' line:
+		// what it adds is registered again, after the next poll this process is still
+		// answered by. Not while draining, which takes no work.
+		if !draining && opts.WorkspacesNow != nil && opts.workspaces.awaiting() &&
+			opts.workspaces.gain(opts.WorkspacesNow(ctx)) {
+			gained.Store(true)
 		}
 	}
 
@@ -1714,6 +1755,16 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 		}
 
 		unanswered = 0
+
+		// A GAIN IS REGISTERED AT A POLL THAT CAME BACK EMPTY (#1302): the plane answered this
+		// process, so no other has taken its name since the last, and nothing it handed out is
+		// left unrun; a registration after that is the same as one after the plane restarted.
+		if !ok && gained.Load() {
+			log.Info("this node can now do more with workspaces than it registered; registering again",
+				"workspaces", opts.workspaces.get())
+
+			return errCapabilityGained
+		}
 
 		if !ok {
 			// A LONG POLL IS ALSO THE CUSTODY CLOCK. Whole-host orphan inventory is
@@ -2200,6 +2251,22 @@ func execute(
 			if out.Workspace != nil && negotiated < nodeapi.VersionHomeSettle {
 				out.Workspace.HomeUnsettled, out.Workspace.HomeSettled = "", false
 				out.Workspace.AgentRestarted, out.Workspace.AgentNotRestarted = false, false
+			}
+
+			// A TOKEN ITS GUEST CANNOT HOLD, ONLY ON THE WIRE THAT CARRIES IT (#1191): a plane
+			// below it would refuse the whole answer, so it is answered as the error it is,
+			// which that plane reads as could-not-tell and asks again.
+			if out.Workspace != nil && out.Workspace.TokenUnsupported && negotiated < nodeapi.VersionTokenReceiver {
+				out.Workspace.TokenUnsupported = false
+
+				// AN ERROR IT ALREADY CARRIES IS KEPT, the token's only added beside it.
+				unheld := "the workspace's golden predates the repository token's receiver, so its guest holds no " +
+					"token; create the workspace again from a golden built again"
+				if out.Error != "" {
+					unheld = out.Error + "; and " + unheld
+				}
+
+				out.OK, out.Error = false, unheld
 			}
 
 			return out

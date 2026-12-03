@@ -126,8 +126,8 @@ func (p *Provider) askCloneLocked(ctx context.Context, j jail, res *resources, c
 	return nil
 }
 
-// cloneTokenedLocked records that an asked clone's repository token is in the guest's
-// metadata, before the guest is told its checkout; a record that fails keeps the fork for
+// cloneTokenedLocked records that an asked clone's repository token is held by the guest's
+// receiver, before the guest is told its checkout; a record that fails keeps the fork for
 // the launch to be asked again (errCloneUnasked).
 func (p *Provider) cloneTokenedLocked(j jail, res *resources) error {
 	if !res.CloneAsked || res.CloneTokened {
