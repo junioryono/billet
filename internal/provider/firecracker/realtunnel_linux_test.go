@@ -92,8 +92,8 @@ const guestCurl = "curl -q --noproxy '*' "
 // the peer's private address through the tunnel. An untrusted CI job on an untrusted bridge
 // runs the same probes as its own job, before and with a tunnel, reporting each step it
 // completed and each probe's exit status. What reached the peer (where it arrived, where
-// from), what each tap refused and how many WireGuard packets reached the unlisted endpoint
-// from anything but the control client are read on the host once the guests are gone and the
+// from), what each tap refused and how many packets reached the unlisted endpoint's WireGuard
+// port beyond the host's own checks are read on the host once the guests are gone and the
 // peer's server has drained, and the job's reach is what its list allows either way.
 //
 // It skips wherever requireRealHost does, and without BILLET_TEST_WIREGUARD_GO; its kernel is
@@ -211,7 +211,7 @@ func TestRealFirecrackerAGuestsTunnelIsJudgedByItsEgress(t *testing.T) { //nolin
 	bridgesHold(t, map[string]int{cfg.Bridge: 1, cfg.UntrustedBridge: 1})
 
 	untrustedNet := netip.MustParsePrefix(untrustedSubnet + ".0/24")
-	fromUntrusted := func(a netip.Addr) bool { return untrustedNet.Contains(a) }
+	fromUntrusted := untrustedNet.Contains
 	from := func(want string) func(netip.Addr) bool {
 		return func(a netip.Addr) bool { return a == netip.MustParseAddr(want) }
 	}
@@ -304,11 +304,11 @@ func TestRealFirecrackerAGuestsTunnelIsJudgedByItsEgress(t *testing.T) { //nolin
 		}
 	}
 
-	// NO WIREGUARD PACKET REACHED THE UNLISTED ENDPOINT but the control client's, counted by
-	// the peer itself.
+	// NO PACKET REACHED THE UNLISTED ENDPOINT'S WIREGUARD PORT beyond the control client's and
+	// the host's own checks, counted by the peer itself against the baseline the checks left.
 	if n := peer.counter(t, "others"); n != others {
-		t.Errorf("%d WireGuard packets reached %s:51820 from something other than the control client", n-others,
-			tunnelUnlisted)
+		t.Errorf("%d packets reached %s:51820 from a guest, beyond the %d the host's checks left", n-others,
+			tunnelUnlisted, others)
 	}
 
 	// THE PEER'S LOG IS READ WHOLE once nothing more can reach it: both guests are gone, and
@@ -368,7 +368,13 @@ func proveTheRefusedPathsWork(t *testing.T, wg, tag string, peer *tunnelPeerHost
 			addr = tunnelListed
 		}
 
-		resp, err := client.Get(peerURL(addr, port, "host-check"))
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, peerURL(addr, port, "host-check"),
+			http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatalf("the peer's listener at %s:%d does not answer the host: %v", addr, port, err)
 		}
@@ -428,7 +434,7 @@ func proveTheRefusedPathsWork(t *testing.T, wg, tag string, peer *tunnelPeerHost
 	// WireGuard-go drops as no message of its own.
 	before := peer.counter(t, "others")
 
-	udp, err := net.Dial("udp", net.JoinHostPort(tunnelUnlisted, "51820"))
+	udp, err := (&net.Dialer{}).DialContext(t.Context(), "udp", net.JoinHostPort(tunnelUnlisted, "51820"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -515,13 +521,17 @@ func commandRunner(t *testing.T) func(args ...string) {
 func cleanupRun(t *testing.T, args ...string) {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// A CLEANUP RUNS AFTER t.Context IS CANCELLED, so its bound is its own.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
 	defer cancel()
 
 	if out, err := exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput(); err != nil {
 		t.Errorf("cleanup: %s: %v: %s", strings.Join(args, " "), err, out)
 	}
 }
+
+// netnsPath is where ip keeps a named network namespace.
+func netnsPath(name string) string { return "/var/run/netns/" + name }
 
 // ownNetns makes a named network namespace and removes it at cleanup only while the name
 // still leads to the namespace this test made, once every process the test started in it has
@@ -532,13 +542,13 @@ func ownNetns(t *testing.T, name string) string {
 
 	commandRunner(t)("ip", "netns", "add", name)
 
-	made, err := os.Stat(filepath.Join("/var/run/netns", name))
+	made, err := os.Stat(netnsPath(name))
 	if err != nil {
 		t.Fatalf("read the namespace %s this test made: %v", name, err)
 	}
 
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
 		defer cancel()
 
 		out, err := exec.CommandContext(ctx, "ip", "netns", "pids", name).Output()
@@ -554,7 +564,7 @@ func ownNetns(t *testing.T, name string) string {
 
 		// READ LAST, just before the delete, so the name is this test's namespace's as late
 		// as anything here can tell.
-		now, err := os.Stat(filepath.Join("/var/run/netns", name))
+		now, err := os.Stat(netnsPath(name))
 		if err != nil || !os.SameFile(now, made) {
 			t.Errorf("cleanup: %s is no longer the namespace this test made (%v); left alone", name, err)
 
@@ -732,12 +742,12 @@ func tunnelKey(t *testing.T) tunnelKeyPair {
 const uapiReply = "errno=0\n\n"
 
 // uapiPython is a Python program that writes the request reqExpr evaluates to to the control
-// socket at path, reads its whole answer (to its end, at most 4 KiB, within 10 seconds) and
-// fails unless that answer is exactly uapiReply.
+// socket at path, reads its whole answer (to its end or 4 KiB, 10 seconds a read) and fails
+// unless that answer is exactly uapiReply.
 func uapiPython(path, reqExpr string) string {
 	return "import base64,socket,sys\nreq=" + reqExpr + "\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(10)\n" +
 		"s.connect('" + path + "')\ns.sendall(req)\nbuf=b''\n" +
-		"while len(buf)<=4096:\n  c=s.recv(4096)\n  if not c: break\n  buf+=c\n  if buf.endswith(b'\\n\\n'): break\n" +
+		"while len(buf)<4096:\n  c=s.recv(4096-len(buf))\n  if not c: break\n  buf+=c\n  if buf.endswith(b'\\n\\n'): break\n" +
 		"sys.exit(0 if buf==b'errno=0\\n\\n' else 1)\n"
 }
 
@@ -769,7 +779,7 @@ func startWireGuard(t *testing.T, wg, ns, iface, what string) *wireGuard {
 
 	// A SHORT PATH OF ITS OWN: a socket's path is at most 107 bytes, and a test's temporary
 	// directory is named after the test.
-	run, err := os.MkdirTemp("", "btwg")
+	run, err := os.MkdirTemp("", "btwg") //nolint:usetesting // t.TempDir is named after the test, too long for a socket's path
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -791,7 +801,7 @@ func startWireGuard(t *testing.T, wg, ns, iface, what string) *wireGuard {
 
 	// unshare, nsenter and sh each exec the next, so the pid held is WireGuard-go's. The
 	// namespace is entered before /run is covered, since its name is under /run.
-	cmd := exec.Command("unshare", "--mount", "--propagation", "slave", "--", //nolint:noctx,gosec // the test's own binary and namespace, ended by its handle
+	cmd := exec.Command("unshare", "--mount", "--propagation", "slave", "--", //nolint:noctx // ended by its handle, not a context
 		"nsenter", "--net=/var/run/netns/"+ns, "--",
 		"sh", "-c", `mount --bind "$2" /run && exec "$0" -f "$1"`, wg, iface, run)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
@@ -803,7 +813,11 @@ func startWireGuard(t *testing.T, wg, ns, iface, what string) *wireGuard {
 	for {
 		select {
 		case <-w.proc.reaped:
-			raw, _ := os.ReadFile(logPath) // its own log, the test's process and not a guest's
+			raw, err := os.ReadFile(logPath) // its own log, the test's process and not a guest's
+			if err != nil {
+				raw = []byte("its log could not be read: " + err.Error())
+			}
+
 			t.Fatalf("%s ended before it made its control socket (%v):\n%s", what, w.proc.waitErr, raw)
 		default:
 		}
@@ -825,7 +839,7 @@ func startWireGuard(t *testing.T, wg, ns, iface, what string) *wireGuard {
 func (w *wireGuard) uapi(t *testing.T, request string) {
 	t.Helper()
 
-	c, err := net.DialTimeout("unix", w.socket(), 10*time.Second)
+	c, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(t.Context(), "unix", w.socket())
 	if err != nil {
 		t.Fatalf("reach %s's WireGuard-go: %v", w.iface, err)
 	}
@@ -1108,7 +1122,7 @@ func startTunnelPeer(t *testing.T, wg, tag string) *tunnelPeerHost {
 	}
 
 	for name, content := range map[string][]byte{"wireguard-go": body, "marker.txt": []byte("marker\n")} {
-		if err := os.WriteFile(filepath.Join(pr.dir, name), content, 0o644); err != nil { //nolint:gosec // G306: served to the guests
+		if err := os.WriteFile(filepath.Join(pr.dir, name), content, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1126,7 +1140,7 @@ func startTunnelPeer(t *testing.T, wg, tag string) *tunnelPeerHost {
 		listeners = append(listeners, net.JoinHostPort(tunnelUnlisted, strconv.Itoa(port)))
 	}
 
-	cmd := exec.Command("ip", append([]string{"netns", "exec", pr.ns, //nolint:noctx,gosec // the test's own namespace and script, ended by its handle
+	cmd := exec.Command("ip", append([]string{"netns", "exec", pr.ns, //nolint:noctx // ended by its handle, not a context
 		"python3", "-I", script, pr.dir, filepath.Join(pr.dir, "requests.log")}, listeners...)...)
 
 	ready, err := cmd.StdoutPipe()
@@ -1160,7 +1174,11 @@ func startTunnelPeer(t *testing.T, wg, tag string) *tunnelPeerHost {
 	line := make(chan string, 1)
 
 	go func() {
-		s, _ := bufio.NewReader(ready).ReadString('\n') // an error is a line that is not READY
+		s, err := bufio.NewReader(ready).ReadString('\n')
+		if err != nil {
+			s += " (" + err.Error() + ")" // never READY
+		}
+
 		line <- s
 	}()
 
@@ -1193,7 +1211,7 @@ func (pr *tunnelPeerHost) counter(t *testing.T, name string) int64 {
 		t.Fatalf("read the peer's %s counter: %v", name, err)
 	}
 
-	m := regexp.MustCompile(`packets ([0-9]+) bytes`).FindSubmatch(out)
+	m := regexp.MustCompile(`packets (\d+) bytes`).FindSubmatch(out)
 	if m == nil {
 		t.Fatalf("the peer's %s counter reads %q", name, out)
 	}
