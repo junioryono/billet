@@ -45,11 +45,12 @@ var (
 	ErrOutsideTarget = errors.New("github: the repository is not inside the workspaces App's target")
 	// ErrScopeMismatch is a mint GitHub answered with a token whose grant is not the one
 	// asked: another repository or more than one, a selection other than selected, or
-	// permissions other than the two asked. It is could-not-tell too (Undecided), since
-	// the owner's access was just proved; but it is the installation's configuration, not
-	// a passing fault, so a caller backs off rather than asking again at once (#1001).
+	// permissions other than those asked (a workspace's two, a golden build's one). It is
+	// could-not-tell too (Undecided), since the owner's access was just proved; but it is
+	// the installation's configuration, not a passing fault, so a caller backs off rather
+	// than asking again at once (#1001).
 	ErrScopeMismatch = errors.New("github: GitHub minted a token reaching other than the one repository and " +
-		"two permissions asked (check the workspaces App installation's repository selection)")
+		"the permissions asked (check the workspaces App installation's repository selection)")
 	// ErrNotAdmin is GitHub's answer that the user is not an admin of the
 	// repository: their base role is write, read, none or anything but admin
 	// (maintain is answered as write, and never proves).

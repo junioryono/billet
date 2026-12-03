@@ -1399,6 +1399,11 @@ linters:
             - $gostd
             - gopkg.in/yaml.v3$
             - github.com/junioryono/billet/internal/config$
+          deny:
+            - pkg: "net"
+              desc: "internal/goldenspec is words and rules a ledger writer imports, and reaches no network (#518)."
+            - pkg: "os/exec"
+              desc: "internal/goldenspec is words and rules a ledger writer imports, and runs no program (#518)."
 
         # THE BARRIER A FORK PASSES BEFORE IT IS RELEASED RUNS INSIDE THE GUEST (#938), beside
         # its hold, and answers in the hold's words: the standard library, x/sys/unix for the

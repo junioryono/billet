@@ -23,6 +23,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -120,8 +121,9 @@ type Build struct {
 	WarmUp []string `json:"warm_up,omitempty"`
 	// Timeout bounds the whole build in its guest.
 	Timeout time.Duration `json:"timeout"`
-	// Egress is what the build's guest may reach, in a tier's egress grammar, held to the
-	// configured workspaces' ceiling by the control plane.
+	// Egress is what the build's guest may reach, in a tier's egress grammar. Its grammar is
+	// held here; the control plane holds it to the configured workspaces' ceiling when it
+	// admits the build.
 	Egress []string `json:"egress,omitempty"`
 }
 
@@ -267,10 +269,24 @@ func decodeStrict(node *yaml.Node, v any) error {
 }
 
 // Parse reads a repository's `.billet/golden.yaml` and holds it to every rule. One document,
-// no key the format does not name, at most MaxFile bytes.
+// no key the format does not name, at most MaxFile bytes, and nothing written as an anchor,
+// an alias or a fraction.
 func Parse(raw []byte) (Spec, error) {
 	if len(raw) > MaxFile {
 		return Spec{}, fmt.Errorf("%w: %s is %d bytes, past %d", ErrRefused, Path, len(raw), MaxFile)
+	}
+
+	// THE FILE AS WRITTEN, before anything is decoded from it: an alias expands what the
+	// bound on the file holds to whatever its anchor repeats, so a declaration, which needs
+	// neither, carries none; and a number written as a fraction would be truncated into
+	// an integer field with a meaning nobody wrote.
+	var tree yaml.Node
+	if err := yaml.Unmarshal(raw, &tree); err != nil {
+		return Spec{}, fmt.Errorf("%w: %s does not read: %w", ErrRefused, Path, err)
+	}
+
+	if err := plainTree(&tree); err != nil {
+		return Spec{}, fmt.Errorf("%w: %s: %w", ErrRefused, Path, err)
 	}
 
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
@@ -278,7 +294,7 @@ func Parse(raw []byte) (Spec, error) {
 
 	var f file
 	if err := dec.Decode(&f); err != nil {
-		return Spec{}, fmt.Errorf("%w: %s does not read: %w", ErrRefused, Path, err)
+		return Spec{}, fmt.Errorf("%w: %s does not read: %w", ErrRefused, Path, boundedErr(err))
 	}
 
 	var extra yaml.Node
@@ -322,6 +338,38 @@ func Parse(raw []byte) (Spec, error) {
 	}
 
 	return s, nil
+}
+
+// plainTree refuses an anchor or a fraction anywhere in a parsed document. An alias names an
+// anchor met before it, and YAML refuses one that names none, so refusing every anchor
+// refuses every alias.
+func plainTree(n *yaml.Node) error {
+	switch {
+	case n.Anchor != "":
+		return fmt.Errorf("line %d: an anchor; a declaration names each value where it is used", n.Line)
+	case n.Kind == yaml.ScalarNode && n.Tag == "!!float":
+		return fmt.Errorf("line %d: a fraction, where every number here is a whole one", n.Line)
+	}
+
+	for _, c := range n.Content {
+		if err := plainTree(c); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// boundedErr is err in words no longer than a refusal needs: a decode lists every value of
+// the wrong type, one line each, and a file of thousands says nothing more than its first.
+func boundedErr(err error) error {
+	const limit = 512
+
+	if s := err.Error(); len(s) > limit {
+		return errors.New(s[:limit] + "...")
+	}
+
+	return err
 }
 
 // timeout reads a duration as written, raw empty being def.
@@ -410,7 +458,7 @@ func (s Spec) Check() error {
 		refuse("start.timeout is %s, and is %s to %s", s.Start.Timeout, minTimeout, MaxStartTimeout)
 	}
 
-	errs = append(errs, config.CheckWorkspaceNetwork("build.egress", s.Build.Egress, nil)...)
+	errs = append(errs, config.CheckWorkspaceNetwork("build", s.Build.Egress, nil)...)
 
 	if s.Network != nil {
 		errs = append(errs, config.CheckWorkspaceNetwork("network", s.Network.Egress, s.Network.PreviewPorts)...)
@@ -427,6 +475,13 @@ func (s Spec) Check() error {
 		if err := checkService(name, s.Services[name]); err != nil {
 			errs = append(errs, err)
 		}
+	}
+
+	// A FEW REFUSALS SAY WHAT IS WRONG; a thousand say nothing more and cost what they
+	// quote.
+	const maxReported = 8
+	if len(errs) > maxReported {
+		errs = append(errs[:maxReported:maxReported], fmt.Errorf("and %d more", len(errs)-maxReported))
 	}
 
 	if err := errors.Join(errs...); err != nil {
@@ -448,6 +503,13 @@ func checkService(name string, svc Service) error {
 	}
 
 	h := svc.Health
+
+	// ONLY ITS OWN KIND'S FIELD: a url on a tcp check, or a port on a compose one, is a check
+	// that says two things.
+	if (h.URL != "" && h.Kind != HealthHTTP) || (h.Port != 0 && h.Kind != HealthTCP) ||
+		(h.Code != 0 && h.Kind != HealthExited) {
+		return fmt.Errorf("service %s: a %s health check carries a field of another kind", name, bounded(string(h.Kind)))
+	}
 
 	switch h.Kind {
 	case HealthCompose:
@@ -490,7 +552,9 @@ func checkLoopbackURL(raw string) error {
 	host := hostport
 	if h, port, found := strings.Cut(hostport, ":"); found {
 		host = h
-		if !portRule.MatchString(port) {
+
+		n, err := strconv.Atoi(port)
+		if !portRule.MatchString(port) || err != nil || n > 65535 {
 			return fmt.Errorf("an http health check's port in %q is not one", bounded(raw))
 		}
 	}
@@ -500,8 +564,10 @@ func checkLoopbackURL(raw string) error {
 			bounded(host))
 	}
 
-	if strings.ContainsAny(raw, " \t\r\n\x00\\") {
-		return fmt.Errorf("an http health check's URL %q holds a character no URL does", bounded(raw))
+	for _, r := range raw {
+		if r <= 0x20 || r == 0x7f || r == '\\' || r > 0x7e {
+			return fmt.Errorf("an http health check's URL %q holds a character no URL does", bounded(raw))
+		}
 	}
 
 	return nil
@@ -511,8 +577,8 @@ func checkLoopbackURL(raw string) error {
 // "-", in a plain alphabet.
 func checkPath(p string) error {
 	switch {
-	case p == "" || len(p) > maxPath:
-		return fmt.Errorf("a path is 1 to %d bytes", maxPath)
+	case p == "" || p == "." || len(p) > maxPath:
+		return fmt.Errorf("a path names a file, 1 to %d bytes", maxPath)
 	case !pathRule.MatchString(p):
 		return fmt.Errorf("%q holds a character a path here does not", bounded(p))
 	case strings.HasPrefix(p, "/") || strings.HasPrefix(p, "-"):
@@ -535,14 +601,22 @@ func checkArgv(where string, argv []string) error {
 		return fmt.Errorf("%s has %d arguments, past %d", where, len(argv), maxArgs)
 	}
 
-	if strings.TrimSpace(argv[0]) == "" {
-		return fmt.Errorf("%s names no program", where)
+	if argv[0] == "" || strings.TrimSpace(argv[0]) != argv[0] {
+		return fmt.Errorf("%s names no program, or one padded with space", where)
 	}
+
+	total := 0
 
 	for _, a := range argv {
 		if len(a) > maxArg || strings.ContainsRune(a, 0) {
 			return fmt.Errorf("%s holds an argument past %d bytes or with a NUL", where, maxArg)
 		}
+
+		total += len(a)
+	}
+
+	if total > maxArg*4 {
+		return fmt.Errorf("%s is %d bytes, past %d", where, total, maxArg*4)
 	}
 
 	return nil
@@ -580,14 +654,19 @@ func (s Spec) WarmServices() []string { return s.ofClass(ClassWarm) }
 func (s Spec) CheckoutServices() []string { return s.ofClass(ClassCheckout) }
 
 // Encode is the spec's canonical encoding: what the ledger records and the node and the
-// guest carry, the same bytes for the same spec (map keys in order).
+// guest carry, the same bytes for the same spec (map keys in order, nothing escaped that
+// JSON does not require).
 func (s Spec) Encode() ([]byte, error) {
-	raw, err := json.Marshal(s)
-	if err != nil {
+	var buf bytes.Buffer
+
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+
+	if err := enc.Encode(s); err != nil {
 		return nil, fmt.Errorf("goldenspec: encode the golden's declaration: %w", err)
 	}
 
-	return raw, nil
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 // Decode reads a canonical encoding back and holds it to every rule again: what the ledger
@@ -605,12 +684,20 @@ func Decode(raw []byte) (Spec, error) {
 		return Spec{}, fmt.Errorf("%w: the encoded declaration does not read: %w", ErrRefused, err)
 	}
 
-	if dec.More() {
-		return Spec{}, fmt.Errorf("%w: the encoded declaration holds more than one value", ErrRefused)
-	}
-
 	if err := s.Check(); err != nil {
 		return Spec{}, err
+	}
+
+	// THE CANONICAL BYTES OR NONE: what Encode writes, and nothing a decoder would read the
+	// same while it says something else (a key in another case, a key twice, a field of
+	// another kind, anything after the value).
+	canonical, err := s.Encode()
+	if err != nil {
+		return Spec{}, err
+	}
+
+	if !bytes.Equal(canonical, raw) {
+		return Spec{}, fmt.Errorf("%w: the encoded declaration is not its canonical encoding", ErrRefused)
 	}
 
 	return s, nil

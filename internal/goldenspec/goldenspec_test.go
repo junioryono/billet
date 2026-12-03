@@ -3,6 +3,7 @@ package goldenspec
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ const theApplication = `version: 1
 compose:
   files: [docker-compose.yml, docker-compose.dev-db.yml]
   project: app
+  profiles: [dev]
   env_file: .env.workspace
 build:
   warm_up: [bin/golden-warm-up, --seed]
@@ -47,14 +49,15 @@ func TestADeclarationReadsAsWritten(t *testing.T) {
 
 	switch {
 	case !slices.Equal(s.Compose.Files, []string{"docker-compose.yml", "docker-compose.dev-db.yml"}),
-		s.Compose.Project != "app", s.Compose.EnvFile != ".env.workspace":
+		s.Compose.Project != "app", s.Compose.EnvFile != ".env.workspace", !slices.Equal(s.Compose.Profiles, []string{"dev"}):
 		t.Errorf("compose reads %+v", s.Compose)
 	case !slices.Equal(s.Build.WarmUp, []string{"bin/golden-warm-up", "--seed"}), s.Build.Timeout != 30*time.Minute,
 		!slices.Equal(s.Build.Egress, []string{"registry.npmjs.org", "proxy.golang.org"}):
 		t.Errorf("build reads %+v", s.Build)
 	case !slices.Equal(s.Start.Argv, []string{"bin/stack", "up"}), s.Start.Timeout != 15*time.Minute:
 		t.Errorf("start reads %+v", s.Start)
-	case s.Network == nil || !slices.Equal(s.Network.PreviewPorts, []uint16{3000, 3001, 3002}):
+	case s.Network == nil || !slices.Equal(s.Network.PreviewPorts, []uint16{3000, 3001, 3002}),
+		!slices.Equal(s.Network.Egress, []string{"registry.npmjs.org"}):
 		t.Errorf("network reads %+v", s.Network)
 	}
 
@@ -136,6 +139,31 @@ func TestEveryRuleRefuses(t *testing.T) {
 		"a check word":                     {with("health: compose}", "health: healthy}"), "compose, none"},
 		"an exit code past a byte":         {with("{exited: 0}", "{exited: 300}"), "0 to 255"},
 		"a service name":                   {with("worker: {class", "-worker: {class"), "not a compose service's name"},
+		"a port that names a host":         {with(`http://localhost:3000/healthz`, `http://localhost:1@example.com/`), "port in"},
+		"a port past 65535":                {with(`http://localhost:3000/healthz`, `http://localhost:99999/`), "port in"},
+		"a host that is not loopback's":    {with(`http://localhost:3000/healthz`, `http://localhost@example.com/`), "loopback"},
+		"a URL holding a space":            {with(`/_localstack/health"`, `/_local stack"`), "a character no URL does"},
+		"a URL holding a control":          {with(`/_localstack/health"`, `/\x01"`), "a character no URL does"},
+		"a compose file not clean":         {with("files: [docker-compose.yml,", "files: [./compose.yml,"), "not a clean path"},
+		"a compose file as an option":      {with("files: [docker-compose.yml,", "files: [-f.yml,"), "not a path inside"},
+		"a compose file's alphabet":        {with("files: [docker-compose.yml,", "files: [a$b.yml,"), "holds a character"},
+		"a compose file that is the root":  {with("files: [docker-compose.yml,", "files: [.,"), "a path names a file"},
+		"too many compose files":           {with("files: [docker-compose.yml, docker-compose.dev-db.yml]", "files: [a, b, c, d, e, f, g, h, i]"), "9 files"},
+		"a profile's name":                 {with("profiles: [dev]", "profiles: [-x]"), "not a profile's name"},
+		"too many profiles":                {with("profiles: [dev]", "profiles: ["+strings.Repeat("p,", 16)+"p]"), "17 profiles"},
+		"a start naming nothing":           {with("argv: [bin/stack, up]", `argv: [" "]`), "start.argv names no program"},
+		"a program padded with space":      {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: [" bin/x"]`), "padded"},
+		"too many arguments":               {with("warm_up: [bin/golden-warm-up, --seed]", "warm_up: [x"+strings.Repeat(", a", 64)+"]"), "65 arguments"},
+		"an argument holding a NUL":        {with("warm_up: [bin/golden-warm-up, --seed]", `warm_up: ["a\0b"]`), "NUL"},
+		"a command too long":               {with("warm_up: [bin/golden-warm-up, --seed]", "warm_up: [x"+strings.Repeat(", "+strings.Repeat("a", 4096), 5)+"]"), "past 16384"},
+		"a start timeout too short":        {with("timeout: 15m", "timeout: 10s"), "start.timeout is 10s"},
+		"too many services":                {strings.Split(theApplication, "services:")[0] + "services:\n" + manyServices(65), "65 services"},
+		"a key a health check lacks":       {with("{tcp: 6379}", "{tcp: 6379, foo: 1}"), "foo"},
+		"a negative exit code":             {with("{exited: 0}", "{exited: -1}"), "0 to 255"},
+		"an anchor":                        {with("postgres: {class: warm, health: compose}", "postgres: &p {class: warm, health: compose}"), "an anchor"},
+		"a version as a fraction":          {with("version: 1", "version: 1.0"), "a fraction"},
+		"a port as a fraction":             {with("{tcp: 6379}", "{tcp: 6379.9}"), "a fraction"},
+		"a preview port as a fraction":     {with("preview_ports: [3000, 3001, 3002]", "preview_ports: [3000.5]"), "a fraction"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -145,6 +173,72 @@ func TestEveryRuleRefuses(t *testing.T) {
 				t.Errorf("Parse = %v, want ErrRefused naming %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// manyServices is n checkout services, each named apart.
+func manyServices(n int) string {
+	var b strings.Builder
+
+	for i := range n {
+		fmt.Fprintf(&b, "  s%d: {class: checkout, health: none}\n", i)
+	}
+
+	return b.String()
+}
+
+// A DECLARATION CANNOT MAKE ITS REFUSAL LARGER THAN ITSELF: an anchor repeated through aliases
+// is refused before anything expands it, and a declaration wrong a thousand ways is refused in
+// a few words (measured before: 250 MB of error and 2.8 GB allocated from 64 KiB).
+func TestARefusalIsNoLargerThanItsDeclaration(t *testing.T) {
+	t.Parallel()
+
+	big := strings.Repeat("x", 30<<10)
+
+	var aliased strings.Builder
+	aliased.WriteString(strings.Split(theApplication, "build:")[0] + "build:\n  egress: [&a \"" + big + "\"")
+
+	for aliased.Len() < MaxFile-8 {
+		aliased.WriteString(", *a")
+	}
+
+	aliased.WriteString("]\n")
+
+	var keys strings.Builder
+	keys.WriteString("version: 1\nx: &a \"" + strings.Repeat("y", 20<<10) + "\"\nz:\n")
+
+	for keys.Len() < MaxFile-16 {
+		keys.WriteString("  ? *a\n  : 1\n")
+	}
+
+	var wrong strings.Builder
+	wrong.WriteString(strings.Split(theApplication, "build:")[0] + "build:\n  egress: [")
+
+	for i := range 200 {
+		if i > 0 {
+			wrong.WriteString(", ")
+		}
+
+		fmt.Fprintf(&wrong, "\"%s!\"", strings.Repeat("w", 250))
+	}
+
+	wrong.WriteString("]\nservices:\n" + manyServices(1))
+
+	for name, raw := range map[string]string{
+		"an anchor aliased":         aliased.String(),
+		"a key aliased":             keys.String(),
+		"a list wrong in each item": wrong.String(),
+		"a list of the wrong type":  strings.Replace(theApplication, "preview_ports: [3000, 3001, 3002]", "preview_ports: [a"+strings.Repeat(", a", 15000)+"]", 1),
+	} {
+		if len(raw) > MaxFile {
+			t.Fatalf("%s: the fixture is %d bytes, past the bound it means to stay inside", name, len(raw))
+		}
+
+		_, err := Parse([]byte(raw))
+		if !errors.Is(err, ErrRefused) || len(err.Error()) > 8<<10 {
+			t.Errorf("%s: Parse = ErrRefused %t, %d bytes of error, want a refusal of a few KiB at most", name,
+				errors.Is(err, ErrRefused), len(fmt.Sprint(err)))
+		}
 	}
 }
 
@@ -197,15 +291,55 @@ func TestTheEncodingIsCanonicalAndCheckedWhenRead(t *testing.T) {
 		t.Fatalf("read back and encoded again: %s (%v), want %s", c, err, a)
 	}
 
+	// ONLY THE CANONICAL BYTES: anything a decoder would read the same while it says
+	// something else is refused.
 	for name, raw := range map[string]string{
-		"a refused value": strings.Replace(string(a), `"project":"app"`, `"project":"App!"`, 1),
-		"an unknown key":  strings.Replace(string(a), `{"version":1,`, `{"version":1,"extra":1,`, 1),
-		"two values":      string(a) + string(a),
-		"nothing":         "",
+		"a refused value":         strings.Replace(string(a), `"project":"app"`, `"project":"App!"`, 1),
+		"an unknown key":          strings.Replace(string(a), `{"version":1,`, `{"version":1,"extra":1,`, 1),
+		"two values":              string(a) + string(a),
+		"nothing":                 "",
+		"a key in another case":   strings.Replace(string(a), `{"version":1,`, `{"VERSION":1,`, 1),
+		"a key twice":             strings.Replace(string(a), `{"version":1,`, `{"version":1,"version":1,`, 1),
+		"a space after it":        string(a) + " ",
+		"a field of another kind": strings.Replace(string(a), `"kind":"tcp","port":6379`, `"kind":"tcp","url":"http://example.com/","port":6379`, 1),
+		"past its bound":          string(a) + strings.Repeat(" ", 2*MaxFile),
 	} {
-		if _, err := Decode([]byte(raw)); !errors.Is(err, ErrRefused) {
+		if name == "a field of another kind" && !strings.Contains(string(a), `"kind":"tcp","port":6379`) {
+			t.Fatalf("the encoding holds no tcp port to add a field beside: %s", a)
+		}
+
+		_, err := Decode([]byte(raw))
+		if !errors.Is(err, ErrRefused) {
 			t.Errorf("%s: Decode = %v, want ErrRefused", name, err)
 		}
+
+		if name == "past its bound" && !strings.Contains(err.Error(), "1 to 131072 bytes") {
+			t.Errorf("%s: Decode = %v, want its bound named", name, err)
+		}
+	}
+}
+
+// WHAT PARSES READS BACK, however much of it JSON might escape: two commands at their bound,
+// every byte of them one an HTML-escaping encoder writes six bytes for.
+func TestADeclarationAtItsBoundsReadsBack(t *testing.T) {
+	t.Parallel()
+
+	argv := "[x" + strings.Repeat(", "+strings.Repeat("<", 4000), 4) + "]"
+	raw := strings.Replace(strings.Replace(theApplication, "warm_up: [bin/golden-warm-up, --seed]", "warm_up: "+argv, 1),
+		"argv: [bin/stack, up]", "argv: "+argv, 1)
+
+	s, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	enc, err := s.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Decode(enc); err != nil {
+		t.Errorf("a declaration Parse accepted does not read back (%d bytes encoded): %v", len(enc), err)
 	}
 }
 
@@ -221,12 +355,21 @@ func TestTheFilesDigestIsItsBytes(t *testing.T) {
 	if FileDigest([]byte(theApplication+" ")) == a {
 		t.Error("two files' bytes share a digest")
 	}
+
+	// THE DIGEST IS A CONTRACT BETWEEN VERSIONS: what the plane records, the guest compares.
+	const want = "sha256:09bfcc6a14b83e2192b8673677725c84883ee9cd0c70e45c9ec09daa8f2b2847"
+	if got := FileDigest([]byte("version: 1\n")); got != want {
+		t.Errorf("FileDigest(%q) = %s, want %s", "version: 1\n", got, want)
+	}
 }
 
 func FuzzParse(f *testing.F) {
 	f.Add([]byte(theApplication))
 	f.Add([]byte("version: 1\n"))
 	f.Add([]byte("services:\n  a: {class: warm, health: {http: \"http://127.0.0.1/\"}}\n"))
+	// A WARM-UP WHOSE EVERY BYTE JSON MIGHT ESCAPE: what parses must still read back.
+	f.Add([]byte(strings.Replace(theApplication, "warm_up: [bin/golden-warm-up, --seed]",
+		"warm_up: [x"+strings.Repeat(", "+strings.Repeat("<", 4000), 3)+"]", 1)))
 
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		s, err := Parse(raw)
