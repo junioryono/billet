@@ -529,7 +529,10 @@ problems=$(awk -F'\t' '
 			}
 		}
 	}
-	seen[$1 FS $2]++ { printf "line %d: %s for %s is listed twice\n", NR, $1, $2 }
+	# A REPLACEMENT BY ITS KIND, so two of one step (each naming its own file and digest)
+	# are one action listed twice; two prepares of one step are two actions.
+	{ kind = $1; if (kind ~ /^replace:/) kind = "replace" }
+	seen[kind FS $2]++ { printf "line %d: %s for %s is listed twice\n", NR, kind, $2 }
 	{
 		n = split($3 == "*" ? "guest-x64,guest-arm64,ami-x64,ami-arm64" : $3, targets, ",")
 		for (i = 1; i <= n; i++) {
@@ -586,7 +589,8 @@ while IFS=$'\t' read -r action id targets reason || [ -n "$action" ]; do
 		[ -f "$dir/replacements/$name" ] ||
 			fail "differences.tsv replaces $id with replacements/$name, which is not there"
 		upstream=$(jq -r --arg id "$id" \
-			'.[] | select(.id == $id and .kind == "shell" and (.script // "") != "") | .script' "$plan")
+			'.[] | select(.id == $id and .kind == "shell" and (.script // "") != "" and (.reboots // false) == false) | .script' \
+			"$plan")
 		[ -n "$upstream" ] || fail "differences.tsv replaces $id, which is not a script step of $(basename "$plan")"
 		upstream_path=$(source_path "$upstream") || fail "differences.tsv replaces $id, whose script has no source here"
 		upstream_sum=$(sha256sum "$upstream_path" | cut -d ' ' -f 1) || fail "could not hash $upstream_path"

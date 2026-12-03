@@ -13,7 +13,8 @@ import (
 
 // kotlinFilter is the asset filter a Kotlin installer passes to resolve_github_release_asset_url,
 // as the shell string unescapes it.
-var kotlinFilter = regexp.MustCompile(`resolve_github_release_asset_url "JetBrains/kotlin" "((?:[^"\\]|\\.)*)" "latest"`)
+var kotlinFilter = regexp.MustCompile(
+	`^download_url=\$\(resolve_github_release_asset_url "JetBrains/kotlin" "((?:[^"\\]|\\.)*)" "latest"\)$`)
 
 // resolveKotlin runs upstream's own resolve_github_release_asset_url over the filter script
 // names, with curl answering Kotlin 2.5.0's release as GitHub listed it on 2026-12-03
@@ -27,22 +28,29 @@ func resolveKotlin(t *testing.T, script string) (string, error) {
 		t.Fatal(err)
 	}
 
-	m := kotlinFilter.FindStringSubmatch(string(body))
-	if m == nil {
-		t.Fatalf("%s names no Kotlin asset filter", script)
+	var m []string
+
+	for line := range strings.SplitSeq(string(body), "\n") {
+		if m = kotlinFilter.FindStringSubmatch(line); m != nil {
+			break
+		}
 	}
 
-	filter := strings.ReplaceAll(m[1], `\"`, `"`)
+	if m == nil {
+		t.Fatalf("%s names no Kotlin asset filter on a line of its own", script)
+	}
 
 	fixture, err := filepath.Abs(filepath.Join("testdata", "kotlin-2.5.0-releases.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	// THE SCRIPT'S OWN ASSIGNMENT, run by bash as the script runs it, and the URL it sets
+	// read back: nothing of it is unescaped or rebuilt here.
 	cmd := exec.CommandContext(t.Context(), "bash", "-c",
-		`source "$HELPERS"; curl() { cat "$FIXTURE"; }; resolve_github_release_asset_url "JetBrains/kotlin" "$FILTER" "latest"`)
+		`source "$HELPERS"; curl() { cat "$FIXTURE"; }; eval "$LINE" || exit; printf '%s\n' "$download_url"`)
 	cmd.Env = append(os.Environ(), "HELPERS="+filepath.Join(runnerImagesDir, "upstream", "images", "ubuntu", "scripts",
-		"helpers", "install.sh"), "FIXTURE="+fixture, "FILTER="+filter)
+		"helpers", "install.sh"), "FIXTURE="+fixture, "LINE="+m[0])
 	out, err := cmd.CombinedOutput()
 
 	return strings.TrimSpace(string(out)), err
@@ -152,9 +160,9 @@ func TestAReplacedStepRunsItsReplacement(t *testing.T) {
 		t.Errorf("the replacement was not said:\n%s", output)
 	}
 
-	names := strings.Join(namesRan(t, fx), ",")
-	if !strings.Contains(names, "replacement") || strings.Contains(names, "third.sh") {
-		t.Errorf("ran %s, want the replacement in third.sh's place", names)
+	// EXACTLY THE ONE STEP REPLACED, in its place: the others are upstream's.
+	if names := strings.Join(namesRan(t, fx), ","); names != "first.sh,second.sh,replacement" {
+		t.Errorf("ran %s, want first.sh,second.sh,replacement", names)
 	}
 }
 
@@ -185,6 +193,22 @@ func TestAReplacementThatCannotBeHeldStopsTheBuild(t *testing.T) {
 		"no digest": {func(fx *runnerFixture) {
 			fx.differences = "replace:third.sh\tthird.sh\t*\ta reason\n"
 		}, "without the sha256"},
+		"replaced twice, by two files": {func(fx *runnerFixture) {
+			if err := forkSafeWriteFile(filepath.Join(fx.dir, "replacements", "other.sh"), []byte("#!/bin/sh\n"),
+				0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			fx.differences += strings.Replace(strings.Replace(fx.differences, "\t*\t", "\tguest-x64\t", 1),
+				"replace:third.sh:", "replace:other.sh:", 1)
+		}, "replace for third.sh is listed twice"},
+		"a script step that reboots": {func(fx *runnerFixture) {
+			for i := range fx.plan {
+				if fx.plan[i].ID == "third.sh" {
+					fx.plan[i].Reboots = true
+				}
+			}
+		}, "which is not a script step"},
 	} {
 		fx := replacedFixture(t, "")
 		tc.mutate(&fx)
@@ -196,6 +220,52 @@ func TestAReplacementThatCannotBeHeldStopsTheBuild(t *testing.T) {
 
 		if len(calls) != 0 {
 			t.Errorf("%s: the target was touched before the refusal: %v", name, calls)
+		}
+	}
+}
+
+// EVERY TARGET THAT BUILDS LINUX RUNS THE KOTLIN COPY: the real difference list replaces
+// install-kotlin.sh for each of them, with the copy this tree carries, under the digest of
+// the upstream script it was derived from. A row removed or narrowed to fewer targets would
+// leave a build refusing at the step (#1382).
+func TestEveryLinuxTargetReplacesTheKotlinInstaller(t *testing.T) {
+	t.Parallel()
+
+	differences, err := os.ReadFile(filepath.Join(runnerImagesDir, "differences.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	upstream, err := os.ReadFile(filepath.Join(runnerImagesDir, "upstream", "images", "ubuntu", "scripts", "build",
+		"install-kotlin.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	digest := sha256.Sum256(upstream)
+	want := "replace:install-kotlin.sh:" + hex.EncodeToString(digest[:])
+
+	for _, sc := range runnerImagesScopes {
+		found := 0
+
+		for line := range strings.SplitSeq(string(differences), "\n") {
+			fields := strings.Split(line, "\t")
+			if len(fields) != 4 || fields[1] != "install-kotlin.sh" || !strings.HasPrefix(fields[0], "replace:") {
+				continue
+			}
+
+			applies := fields[2] == "*"
+			for target := range strings.SplitSeq(fields[2], ",") {
+				applies = applies || target == sc.name
+			}
+
+			if applies && fields[0] == want {
+				found++
+			}
+		}
+
+		if found != 1 {
+			t.Errorf("%s replaces install-kotlin.sh %d times with %s, want once", sc.name, found, want)
 		}
 	}
 }
