@@ -27,12 +27,19 @@ type edgeWorkspaces struct {
 	req *workspacectl.Requests
 	// checkout reads what a workspace's checkout holds; nil is could-not-tell.
 	checkout func(ctx context.Context, ws workspace.Workspace) (api.Checkout, error)
+	// proofs is GitHub's recent word on the people workspaces are shared with (#1322),
+	// read on now's clock.
+	proofs grantProofs
+	now    func() time.Time
 	// agent reads what a running workspace's coding agent is doing, as its guest reports it
 	// (#1324); nil is a control plane that serves no node wire to ask through.
 	agent func(ctx context.Context, ws workspace.Workspace) api.AgentState
 }
 
-var _ api.AgentStateReader = (*edgeWorkspaces)(nil)
+var (
+	_ api.AgentStateReader = (*edgeWorkspaces)(nil)
+	_ api.ProofKeeper      = (*edgeWorkspaces)(nil)
+)
 
 // AgentState is what ws's coding agent is doing, as its guest reports it, or why that is
 // unknown: never an error, so a show is never held by a guest.
@@ -70,7 +77,7 @@ func newEdgeWorkspaces(cfg *config.Config, a *alloc.Allocator, steering []worksp
 		return nil, err
 	}
 
-	return &edgeWorkspaces{a: a, req: req}, nil
+	return &edgeWorkspaces{a: a, req: req, now: time.Now}, nil
 }
 
 var _ api.Workspaces = (*edgeWorkspaces)(nil)

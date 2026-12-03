@@ -53,10 +53,12 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 		return goldens(ctx, env, args[1:])
 	case "secrets":
 		return secrets(ctx, env, args[1:])
+	case "unshare":
+		return unshare(ctx, env, args[1:])
 	}
 
 	return fmt.Errorf("unknown workspaces command %q; try ls, show, suspend, resume, destroy, force-gone, "+
-		"forget-store, goldens or secrets", args[0])
+		"forget-store, goldens, secrets or unshare", args[0])
 }
 
 func list(ctx context.Context, env cli.Env, args []string) error {
@@ -127,7 +129,18 @@ func show(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	shares, err := a.WorkspaceShares(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	events, err := a.WorkspaceShareEvents(ctx, id, shareEventsShown)
+	if err != nil {
+		return err
+	}
+
 	printWorkspace(env.Stdout, ws, computes, gens)
+	printShares(env.Stdout, shares, events)
 
 	return nil
 }

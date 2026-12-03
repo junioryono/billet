@@ -2,7 +2,9 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,6 +29,27 @@ func (grantedWriteAccess) ProveNewOwner(context.Context, string, string, string)
 }
 
 func (grantedWriteAccess) ProveOwner(context.Context, string, alloc.ProvedOwner) error { return nil }
+
+// ResolveGrantee names the people the suite shares workspaces with (#1322): hubot (1002)
+// and monalisa (1003), as GitHub would by login; anyone else GitHub knows nobody by.
+func (grantedWriteAccess) ResolveGrantee(_ context.Context, _, login string) (int64, error) {
+	switch strings.ToLower(login) {
+	case "hubot":
+		return 1002, nil
+	case "monalisa":
+		return 1003, nil
+	}
+
+	return 0, fmt.Errorf("%w: GitHub knows no user %s", github.ErrNoWriteAccess, login)
+}
+
+// ProveReader says everyone may read the suite's repository, as they may write it.
+func (grantedWriteAccess) ProveReader(context.Context, string, alloc.ProvedOwner) error { return nil }
+
+// ProveGranteeWriter says everyone may write the suite's repository.
+func (grantedWriteAccess) ProveGranteeWriter(context.Context, string, alloc.ProvedOwner) error {
+	return nil
+}
 
 // minted numbers every token the suite's stacks mint, so a renewal is told from the
 // token it replaced.

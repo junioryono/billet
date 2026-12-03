@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/api"
@@ -45,7 +46,7 @@ func edgeOver(t *testing.T, a *alloc.Allocator, access workspacectl.WriteAccess)
 		t.Fatal(err)
 	}
 
-	return &edgeWorkspaces{a: a, req: req}
+	return &edgeWorkspaces{a: a, req: req, now: time.Now}
 }
 
 // readWorkspace reads a workspace, failing the test on a read error.

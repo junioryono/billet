@@ -107,7 +107,10 @@ type keptApp struct {
 }
 
 // The controller's proof is this; it fails the build if it stops being one.
-var _ workspacectl.WriteAccess = (*WorkspaceAccess)(nil)
+var (
+	_ workspacectl.WriteAccess   = (*WorkspaceAccess)(nil)
+	_ workspacectl.GranteeAccess = (*WorkspaceAccess)(nil)
+)
 
 // NewWorkspaceAccess is the workspaces Apps cfg declares, read when asked.
 func NewWorkspaceAccess(cfg *config.Config) *WorkspaceAccess {
@@ -166,6 +169,49 @@ func (a *WorkspaceAccess) ProveOwner(ctx context.Context, repository string, own
 	_, err = tokens.ProveWriteAccess(ctx, requestFor(repository, owner))
 
 	return err
+}
+
+// ProveReader proves, by GitHub's ids, that a person a workspace is shared with may
+// still read its repository (#1322).
+func (a *WorkspaceAccess) ProveReader(ctx context.Context, repository string, who alloc.ProvedOwner) error {
+	tokens, err := a.tokensFor(repository)
+	if err != nil {
+		return err
+	}
+
+	_, err = tokens.ProveReadAccess(ctx, requestFor(repository, who))
+
+	return err
+}
+
+// ProveGranteeWriter proves, by GitHub's ids, that a person a workspace is shared with may
+// still write its repository, every flag of their role agreeing (#1322).
+func (a *WorkspaceAccess) ProveGranteeWriter(ctx context.Context, repository string, who alloc.ProvedOwner) error {
+	tokens, err := a.tokensFor(repository)
+	if err != nil {
+		return err
+	}
+
+	_, err = tokens.ProveGranteeWrite(ctx, requestFor(repository, who))
+
+	return err
+}
+
+// ResolveGrantee names a person a workspace's owner shares it with, by GitHub's id for
+// the login, read through the App serving the repository. It proves nothing about their
+// access.
+func (a *WorkspaceAccess) ResolveGrantee(ctx context.Context, repository, login string) (int64, error) {
+	tokens, err := a.tokensFor(repository)
+	if err != nil {
+		return 0, err
+	}
+
+	req, err := tokens.ResolveWorkspaceRequest(ctx, repository, login)
+	if err != nil {
+		return 0, err
+	}
+
+	return req.UserID, nil
 }
 
 // ResolveRef names a repository by GitHub's ids, read by its owner/name through the

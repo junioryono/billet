@@ -88,35 +88,55 @@ func baseRoutes() []Route {
 			Response: jobrecord.Record{}, PathParameter: "lease", Withheld: jobrecord.WithheldFromReaders,
 			Refusals: []int{http.StatusNotFound}},
 		{Method: http.MethodGet, Pattern: "/api/v1/workspaces", OperationID: "listWorkspaces",
-			Summary: "The caller's own workspaces, newest first", Response: WorkspaceList{},
-			Parameters: []Parameter{{Name: "all", Description: "true includes destroyed and failed workspaces"}},
-			Refusals:   []int{http.StatusNotImplemented}},
+			Summary: "The caller's own workspaces, or those shared with them, newest first", Response: WorkspaceList{},
+			Parameters: []Parameter{{Name: "all", Description: "true includes destroyed and failed workspaces"},
+				{Name: "shared", Description: "true lists the workspaces shared with the caller instead of their own"}},
+			Refusals: []int{http.StatusNotImplemented, http.StatusTooManyRequests}},
 		{Method: http.MethodPost, Pattern: "/api/v1/workspaces", OperationID: "createWorkspace",
 			Summary: "Record a workspace for the caller; the control plane starts it", Response: WorkspaceResponse{},
 			Status: http.StatusAccepted, Request: CreateWorkspaceRequest{},
 			Refusals: []int{http.StatusConflict, http.StatusNotImplemented}},
 		{Method: http.MethodGet, Pattern: "/api/v1/workspaces/{id}", OperationID: "getWorkspace",
-			Summary: "One of the caller's workspaces", Response: WorkspaceResponse{}, PathParameter: "id",
-			Refusals: []int{http.StatusNotFound, http.StatusNotImplemented}},
+			Summary: "One of the caller's workspaces, or one shared with them", Response: WorkspaceResponse{},
+			PathParameter: "id", Refusals: []int{http.StatusNotFound, http.StatusNotImplemented,
+				http.StatusTooManyRequests}},
 		{Method: http.MethodDelete, Pattern: "/api/v1/workspaces/{id}", OperationID: "removeWorkspace",
 			Summary: "Record a request to destroy one of the caller's workspaces", Response: WorkspaceResponse{},
 			PathParameter: "id", Status: http.StatusAccepted,
 			Parameters: []Parameter{{Name: "discard", Description: "true removes it whatever its checkout holds " +
 				"that is nowhere else; without it, a checkout with such work, or one that cannot be read, refuses"}},
 			Refusals: []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict,
-				http.StatusNotImplemented, http.StatusServiceUnavailable}},
+				http.StatusNotImplemented, http.StatusServiceUnavailable, http.StatusTooManyRequests}},
 		{Method: http.MethodPost, Pattern: "/api/v1/workspaces/{id}/fork", OperationID: "forkWorkspace",
 			Summary: "Record a fork of one of the caller's running workspaces", Response: WorkspaceResponse{},
 			PathParameter: "id", Status: http.StatusAccepted, Request: ForkWorkspaceRequest{},
-			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
+			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented,
+				http.StatusTooManyRequests}},
 		{Method: http.MethodPost, Pattern: "/api/v1/workspaces/{id}/suspend", OperationID: "suspendWorkspace",
 			Summary: "Record a request to suspend one of the caller's workspaces", Response: WorkspaceResponse{},
 			PathParameter: "id", Status: http.StatusAccepted,
-			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
+			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented,
+				http.StatusTooManyRequests}},
 		{Method: http.MethodPost, Pattern: "/api/v1/workspaces/{id}/resume", OperationID: "resumeWorkspace",
 			Summary:  "Record a request to resume one of the caller's suspended workspaces",
 			Response: WorkspaceResponse{}, PathParameter: "id", Status: http.StatusAccepted,
-			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
+			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented,
+				http.StatusTooManyRequests}},
+		{Method: http.MethodPut, Pattern: "/api/v1/workspaces/{id}/shares", OperationID: "shareWorkspace",
+			Summary: "Share one of the caller's workspaces with a person, or with everyone who may write its " +
+				"repository, as viewer or collaborator; a collaborator drives its agent on the caller's sign-in",
+			Response: ShareResponse{}, PathParameter: "id", Request: ShareRequest{},
+			Refusals: []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusConflict,
+				http.StatusNotImplemented, http.StatusTooManyRequests}},
+		{Method: http.MethodDelete, Pattern: "/api/v1/workspaces/{id}/shares", OperationID: "unshareWorkspace",
+			Summary:  "Revoke a share of one of the caller's workspaces; what it opened ends at once",
+			Response: ShareResponse{}, PathParameter: "id",
+			Parameters: []Parameter{{Name: "login", Description: "the person the share names, by GitHub login"},
+				{Name: "github_id", Description: "the person the share names, by GitHub's id, which a login " +
+					"renamed and taken cannot confuse"},
+				{Name: "writers", Description: "true revokes the share with everyone who may write its repository"}},
+			Refusals: []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict,
+				http.StatusNotImplemented}},
 		{Method: http.MethodGet, Pattern: "/api/v1/secrets", OperationID: "listSecrets",
 			Summary: "The workspace secrets the caller may see for a repository: their own in its organisation, " +
 				"and the repository's when GitHub says they are its admin; never a value",
@@ -295,6 +315,8 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/fork", person(on(a.forkWorkspace)))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", person(on(a.requestWorkspace(ops.Suspend))))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/resume", person(on(a.requestWorkspace(ops.Resume))))
+	mux.HandleFunc("PUT /api/v1/workspaces/{id}/shares", person(on(a.shareWorkspace)))
+	mux.HandleFunc("DELETE /api/v1/workspaces/{id}/shares", person(on(a.unshareWorkspace)))
 	mux.HandleFunc("GET /api/v1/secrets", person(on(a.secretRoute(a.listSecrets))))
 	mux.HandleFunc("POST /api/v1/secrets", person(on(a.secretRoute(a.declareSecret))))
 	mux.HandleFunc("GET /api/v1/secrets/{id}", person(on(a.secretRoute(a.getSecret))))

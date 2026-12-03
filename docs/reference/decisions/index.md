@@ -55,6 +55,7 @@ adr-047-browser-sessions
 adr-048-keep-an-assignment
 adr-049-one-egress-owner
 adr-050-embeddable-live-view
+adr-051-sharing-a-workspace
 ```
 
 | Record | Decides |
@@ -109,3 +110,4 @@ adr-050-embeddable-live-view
 | [ADR-048](adr-048-keep-an-assignment.md) | why a GitHub.com assignment billet cannot back yet is kept rather than declined, as a ledger row ended only on GitHub's word, since nothing acquires or gives one back; why one no runner will take buys a runner ahead of the admission order after two minutes, bounded by GitHub's five-minute pickup deadline, the allocator and GitHub's count; and why GHES's offers are not kept |
 | [ADR-049](adr-049-one-egress-owner.md) | why one node owns a network namespace's egress tables, by an exclusion taken before it reads the kernel, rather than each deployment its own tables; why a process that cannot take it touches nothing and says who owns them; why rules another process left come off a name only when no device holds it; and why billet's real Firecracker tests run in a namespace of their own |
 | [ADR-050](adr-050-embeddable-live-view.md) | why an application's end user is shown a session's live view in an anonymous page the edge serves, handed its token by `postMessage` or the React Native wrapper's injected call and never in a URL; why the page's frame-ancestors are its application's embed origins, set by the operator or the application, and `'none'` whenever they cannot be proved; why a phone types through a native field mirroring the remote one; and why each view is held to a bandwidth budget between frames |
+| [ADR-051](adr-051-sharing-a-workspace.md) | how an owner shares a workspace with a person or with its repository's writers, as viewer or collaborator; why a share is proved again through GitHub at every use and revoked at once; why a collaborator is told they drive the agent on the owner's sign-in; and why an application's sign-in is brokered for the owner alone |

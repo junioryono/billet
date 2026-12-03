@@ -70,6 +70,25 @@ type WriteAccess interface {
 	Revoke(ctx context.Context, tok github.RepositoryToken) error
 }
 
+// GranteeAccess is what proves a person a workspace is shared with (#1322), through the
+// same workspaces App a WriteAccess asks: their login named by GitHub's id, and whether
+// they may still read, or write, the repository. A WriteAccess that is not one proves no
+// grantee.
+type GranteeAccess interface {
+	// ResolveGrantee names a login by GitHub's id, read through the App serving
+	// repository. It proves nothing about access; GitHub knowing no such user is
+	// github.ErrNoWriteAccess.
+	ResolveGrantee(ctx context.Context, repository, login string) (int64, error)
+	// ProveReader proves, by ids, that who may read the repository: GitHub's refusal is
+	// github.ErrNoReadAccess, ErrNotCovered or ErrOutsideTarget, anything else
+	// could-not-tell.
+	ProveReader(ctx context.Context, repository string, who alloc.ProvedOwner) error
+	// ProveGranteeWriter proves, by ids, that who may write the repository, held to every
+	// flag of their role: GitHub's refusal is github.ErrNoWriteAccess, ErrNotCovered or
+	// ErrOutsideTarget, a role or flags that disagree could-not-tell.
+	ProveGranteeWriter(ctx context.Context, repository string, who alloc.ProvedOwner) error
+}
+
 // ErrNoWriteProof is a create or a fork asked of a controller that can prove
 // nothing about who may write: no target's workspaces App serves workspaces.
 var ErrNoWriteProof = errors.New("workspacectl: nothing here can prove a workspace's owner may write to its " +
@@ -876,6 +895,54 @@ func (c *Requests) ProveOwner(ctx context.Context, ws workspace.Workspace, what 
 	if err := c.access.ProveOwner(ctx, ws.Repository, proved); err != nil {
 		return fmt.Errorf("%w: %w: %s may not %s %s: %w", alloc.ErrWorkspaceRefused, ErrNotProved, ws.Owner, what,
 			ws.ID, err)
+	}
+
+	return nil
+}
+
+// ResolveGrantee names login, a person ws's owner shares it with, by GitHub's id, read
+// through the workspaces App serving ws's repository (#1322). Nothing names a grantee
+// for a control plane with no App to ask; an error that is not ErrNotProved is
+// could-not-tell.
+func (c *Requests) ResolveGrantee(ctx context.Context, ws workspace.Workspace, login string) (int64, error) {
+	grantees, ok := c.access.(GranteeAccess)
+	if c.access == nil || !ok {
+		return 0, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
+	}
+
+	id, err := grantees.ResolveGrantee(ctx, ws.Repository, login)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w: %s could not be named: %w", alloc.ErrWorkspaceRefused, ErrNotProved, login, err)
+	}
+
+	return id, nil
+}
+
+// ProveGrantee proves person, a GitHub id ws is shared with, still able to read ws's
+// repository, or to write it when write: by ws's recorded ids, as its owner is proved
+// (#1322). ErrNotProved is GitHub's refusal, and any other error could-not-tell.
+func (c *Requests) ProveGrantee(ctx context.Context, ws workspace.Workspace, person int64, write bool) error {
+	grantees, ok := c.access.(GranteeAccess)
+	if c.access == nil || !ok {
+		return fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
+	}
+
+	who := alloc.ProvedOwner{User: person, Organisation: ws.OrganisationID, Repository: ws.RepositoryID}
+	if who.User <= 0 || who.Organisation <= 0 || who.Repository <= 0 {
+		return fmt.Errorf("%w: workspace %s's repository was never recorded by GitHub's ids, so nobody it is "+
+			"shared with can be proved", alloc.ErrWorkspaceRefused, ws.ID)
+	}
+
+	var err error
+	if write {
+		err = grantees.ProveGranteeWriter(ctx, ws.Repository, who)
+	} else {
+		err = grantees.ProveReader(ctx, ws.Repository, who)
+	}
+
+	if err != nil {
+		return fmt.Errorf("%w: %w: GitHub user %d's access to %s: %w", alloc.ErrWorkspaceRefused, ErrNotProved, person,
+			ws.Repository, err)
 	}
 
 	return nil
