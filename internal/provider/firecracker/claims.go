@@ -541,6 +541,13 @@ type resources struct {
 	// CPUs are the host cpus a placement pinned the guest to, in the kernel's
 	// cpu list form; empty for a guest that runs on every cpu.
 	CPUs string `json:"cpus,omitempty"`
+	// RootStore is the store the root disk's clone was made in, recorded before it was
+	// (#1285); empty for a jail from before it was recorded, or a disk that names none.
+	RootStore string `json:"root_store,omitempty"`
+	// RootDiscarded names the lease whose root disk, and what its microVM held of its store, is
+	// let go of: a Destroy of that lease after one whose jail would not go skips all of it. The
+	// lease is named, so a record read through another path is never taken as this one's.
+	RootDiscarded string `json:"root_discarded,omitempty"`
 	// Workspace is a workspace's network, nil for a guest on a bridge. Recorded before
 	// any of it is made; its veth is named after Tap's index, which Tap's claim reserves.
 	Workspace *workspaceRecord `json:"workspace,omitempty"`
@@ -574,8 +581,8 @@ type resources struct {
 	// a launch asked again after a write whose record failed knows a request may be in the
 	// guest's metadata, and withdraws it unless it asks for it again (#1150).
 	CloneRequested bool `json:"clone_requested,omitempty"`
-	// CloneTokened is an asked clone's repository token in the guest's metadata, recorded
-	// once delivered and before the guest is told its checkout: a clone asked but never
+	// CloneTokened is an asked clone's repository token held by the guest's receiver
+	// (#1191), recorded once delivered and before the guest is told its checkout: a clone asked but never
 	// tokened was never read, so a launch carrying no token withdraws it (#1150).
 	CloneTokened bool `json:"clone_tokened,omitempty"`
 	// ForkView is a fork's clone of its source's view (#1150), recorded before it is made,
@@ -640,6 +647,12 @@ func (u *uniqueRecord) receivesSecrets() bool {
 // owner's home.
 func (u *uniqueRecord) receivesHome() bool {
 	return u != nil && guesthold.ReceivesHome(u.Barrier)
+}
+
+// receivesToken reports whether the fork's proof says its guest's receiver holds the
+// workspace's repository token (#1191).
+func (u *uniqueRecord) receivesToken() bool {
+	return u != nil && guesthold.ReceivesToken(u.Barrier)
 }
 
 // proved reports whether u is a whole proof: present, every digest in it as the hold

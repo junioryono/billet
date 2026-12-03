@@ -299,10 +299,6 @@ Command.workspace.agent_conversation tag omitempty
 Command.workspace.agent_conversation string
 Command.workspace.agent_resume tag omitempty
 Command.workspace.agent_resume bool
-Command.workspace.agent_prompt tag omitempty
-Command.workspace.agent_prompt string
-Command.workspace.agent_permission_mode tag omitempty
-Command.workspace.agent_permission_mode string
 Command.workspace.home tag omitempty
 Command.workspace.home pointer
 Command.workspace.home.backend string

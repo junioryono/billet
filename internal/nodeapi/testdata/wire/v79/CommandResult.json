@@ -83,6 +83,7 @@
       "epoch": 2134452322,
       "sequence": 1934863907
     },
+    "token_unsupported": true,
     "checkout_unsaved": true,
     "checkout_unread": true,
     "clone": {

@@ -50,8 +50,8 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A flight-recorder snapshot is the service account's alone, and the recorder removes only names it writes.**
 - **An alert destination's address is a credential: the config names where to read it, and nothing billet writes quotes it or the destination's answer (#537).**
 - **A home's key reaches its node over the wire and one guest's root receiver, which alone render it; a model credential is a secret.**
-- **A repository token reaches one guest's metadata, one repository and an hour, and the guest's helper answers git for https://github.com alone, a clone's too (#512, #1150).**
-- **A workspace's secrets reach one guest's receiver over vsock, never its metadata, a disk or a log, and only beside a token GitHub's proof minted (#1008).**
+- **A repository token reaches one guest's receiver, one repository and an hour, and its helper answers git for https://github.com alone, a clone's too (#512, #1150, #1191).**
+- **A workspace's secrets reach one guest's receiver over vsock, never its metadata, a disk or a log, and only on GitHub's proof of its owner (#1008, #1191).**
 - **An EFS home's credential is minted by the control plane for one owner's access point and an hour, reaches one node's memory and never its guest, and a file system without billet's deny-only policy is refused (#1176, #1177).**
 - **A 1Password service-account token is sealed under its scope's data key, opened only by a sync, and reaches only `op`'s environment (#1008).**
 - **A credential the node wire carries renders redacted everywhere but on the wire, and nothing logs a command whole (#1001).**

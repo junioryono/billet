@@ -1,6 +1,7 @@
 package agentauth
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,17 +12,14 @@ import (
 	"time"
 )
 
-// MetadataRepositoryToken is the key a workspace guest reads its repository token
-// at, under its metadata's latest/meta-data/billet (#512).
-const MetadataRepositoryToken = "repository-token"
-
 // RepositoryToken is the token a workspace's git and its agent push and open a pull
 // request with: an installation token of the target's workspaces App, for one
 // repository, an hour at most (ADR-017, #512).
 //
 // BILLET MINTS IT, NOT THE USER, and only after GitHub says the workspace's owner
-// may write to the repository; the node replaces it in the guest's metadata before
-// it expires, and the guest's credential helper reads it fresh on every call.
+// may write to the repository; the node hands it to the guest's secrets' receiver, and
+// again before it expires, never to the guest's metadata (#1191, ADR-043), and the
+// guest's credential helper reads it fresh on every call.
 type RepositoryToken struct {
 	// Repository is the canonical owner/name the token reaches, the only
 	// repository the helper answers for.
@@ -54,27 +52,36 @@ func (t RepositoryToken) Validate() error {
 	return nil
 }
 
-// repositoryTokenDocument is the token as MMDS carries it, the one shape with the
-// secret in it.
+// repositoryTokenDocument is the token as the guest's receiver holds it, the one shape
+// with the secret in it.
 type repositoryTokenDocument struct {
 	Repository string `json:"repository"`
 	Token      string `json:"token"`
 	Expiration string `json:"expiration"`
 }
 
-// Document is the token as the guest's metadata carries it, secret included: the
+// Document is the token as the guest's secrets' receiver holds it, secret included: the
 // only rendering that writes it, refusing one that is not valid.
 func (t RepositoryToken) Document() (string, error) {
 	if err := t.Validate(); err != nil {
 		return "", err
 	}
 
-	out, err := json.Marshal(repositoryTokenDocument{
+	// NOTHING ESCAPED FOR HTML: encoding/json writes `<`, `>` and `&` as six bytes each, so a
+	// token of 4096 of them would encode past maxDocument, which its own parse holds it to;
+	// unescaped, a token of `"` or `\` at most doubles.
+	var b bytes.Buffer
+
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+
+	if err := enc.Encode(repositoryTokenDocument{
 		Repository: t.Repository, Token: t.Token.Reveal(), Expiration: t.Expiration.UTC().Format(time.RFC3339),
-	})
-	if err != nil {
+	}); err != nil {
 		return "", fmt.Errorf("agentauth: encode a repository token: %w", err)
 	}
+
+	out := bytes.TrimSuffix(b.Bytes(), []byte("\n"))
 
 	return string(out), nil
 }

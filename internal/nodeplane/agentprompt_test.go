@@ -2,6 +2,7 @@ package nodeplane
 
 import (
 	"log/slog"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -65,7 +66,7 @@ func TestAPromptIsHandedOnlyToAProcessAtItsWire(t *testing.T) {
 		t.Fatalf("a process a version behind was handed %s, %t, %v", cmd.Kind, took, err)
 	}
 
-	if res := <-answered; res.OK || !strings.Contains(res.Error, "this command needs 79") {
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "this command needs "+strconv.Itoa(nodeapi.VersionAgentPrompt)) {
 		t.Fatalf("a prompt a process a version behind was not handed answered %+v, want its wire named", res)
 	}
 

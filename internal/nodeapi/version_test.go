@@ -198,9 +198,10 @@ func TestBarrierVersionsAgree(t *testing.T) {
 		t.Errorf("nodeapi.VersionWorkspaceSuspends = %d, alloc.SuspendsWireVersion = %d: a host between the two "+
 			"would be placed a suspend it is never sent", VersionWorkspaceSuspends, alloc.SuspendsWireVersion)
 	}
-	if VersionWorkspaceSecrets != alloc.WorkspaceWireVersion {
-		t.Errorf("nodeapi.VersionWorkspaceSecrets = %d, alloc.WorkspaceWireVersion = %d: a host between the two "+
-			"would be placed a workspace it could never give its secrets", VersionWorkspaceSecrets,
+	if VersionTokenReceiver != alloc.WorkspaceWireVersion || VersionWorkspaceSecrets > alloc.WorkspaceWireVersion {
+		t.Errorf("nodeapi.VersionTokenReceiver = %d, VersionWorkspaceSecrets = %d, alloc.WorkspaceWireVersion = %d: "+
+			"a host below the first would be placed a workspace it could never give its token, and one below the "+
+			"second one it could never give its secrets", VersionTokenReceiver, VersionWorkspaceSecrets,
 			alloc.WorkspaceWireVersion)
 	}
 	if VersionBrowserSessions != alloc.BrowserWireVersion {

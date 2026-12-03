@@ -104,6 +104,8 @@ CommandResult.workspace.secrets_held tag omitempty
 CommandResult.workspace.secrets_held pointer
 CommandResult.workspace.secrets_held.epoch int64
 CommandResult.workspace.secrets_held.sequence int64
+CommandResult.workspace.token_unsupported tag omitempty
+CommandResult.workspace.token_unsupported bool
 CommandResult.workspace.checkout_unsaved tag omitempty
 CommandResult.workspace.checkout_unsaved bool
 CommandResult.workspace.checkout_unread tag omitempty

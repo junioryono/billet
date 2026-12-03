@@ -76,6 +76,8 @@ WorkspaceResult.secrets_held tag omitempty
 WorkspaceResult.secrets_held pointer
 WorkspaceResult.secrets_held.epoch int64
 WorkspaceResult.secrets_held.sequence int64
+WorkspaceResult.token_unsupported tag omitempty
+WorkspaceResult.token_unsupported bool
 WorkspaceResult.checkout_unsaved tag omitempty
 WorkspaceResult.checkout_unsaved bool
 WorkspaceResult.checkout_unread tag omitempty

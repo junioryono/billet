@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -380,6 +381,15 @@ func (v *fakeVMM) bodyPut(path string) (map[string]any, bool) {
 type fakeDisk struct {
 	mu sync.Mutex
 
+	// rootStore is the store a new clone is made in, and rootStoreNow the one a clone is kept in
+	// now, each "ceph:fake/billet-cache" when empty; rootStoreErr fails reading either.
+	rootStore, rootStoreNow string
+	rootStoreErr            error
+	// rootStoreLocal says a clone holds wherever it was recorded, as a thin volume does; and
+	// rootStoreAsked is each name a teardown asked about.
+	rootStoreLocal bool
+	rootStoreAsked []string
+
 	// stamps are the views the store holds, each "volume@view" to the owner it is stamped
 	// with; forkViews are the forks' clones it holds; viewCalls is every view call, in
 	// order; onSnapshot runs as a view's snapshot is taken.
@@ -521,6 +531,38 @@ func (d *fakeDisk) calledStore() []string {
 	defer d.mu.Unlock()
 
 	return append([]string(nil), d.storeCalls...)
+}
+
+func (d *fakeDisk) RootStoreID(context.Context) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.rootStoreErr != nil {
+		return "", d.rootStoreErr
+	}
+
+	return cmp.Or(d.rootStore, "ceph:fake/billet-cache"), nil
+}
+
+func (d *fakeDisk) RootStoreHolds(_ context.Context, name, recorded string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.rootStoreAsked = append(d.rootStoreAsked, name)
+
+	if d.rootStoreErr != nil {
+		return d.rootStoreErr
+	}
+
+	if d.rootStoreLocal {
+		return nil
+	}
+
+	if now := cmp.Or(d.rootStoreNow, d.rootStore, "ceph:fake/billet-cache"); now != recorded {
+		return fmt.Errorf("fake: %s was made in %s, and the store is %s now", name, recorded, now)
+	}
+
+	return nil
 }
 
 func (d *fakeDisk) StoreID(context.Context) (string, error) {
@@ -957,6 +999,10 @@ type recordedRun struct {
 type harness struct {
 	p    *Provider
 	disk *fakeDisk
+	// receiver is every guest's secrets' receiver in a checkout harness, which a
+	// workspace's repository token is pushed to (#1191); receiverOn replaces it with one
+	// that reads what each guest had been told.
+	receiver *fakeReceiver
 
 	mu   sync.Mutex
 	runs []recordedRun

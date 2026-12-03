@@ -1900,10 +1900,11 @@ mount_checkout() {
 #
 # THE KINDS ARE NAMED BY THE HOST, BYTE FOR BYTE (provider.WorkspaceDeliveries'
 # KindsDocument), and compared whole, so nothing here parses what the host wrote. The
-# repository token (#1001) is the one kind: the host merges the token itself into
-# repository-token only once it has recorded the fork proved unique and released, and
-# git reads it fresh through `billet guest repository-token` (configure_git), so
-# receiving it is knowing it comes, on a fork made unique.
+# repository token (#1001) is the one kind: the host pushes the token itself to the
+# secrets' receiver, which holds it in /run/billet/secrets as the runner account's alone,
+# never in the metadata (#1191), only once it has recorded the fork proved unique and
+# released, and git reads it fresh through `billet guest repository-token`
+# (configure_git), so receiving it is knowing it comes, on a fork made unique.
 receive_deliveries() {
 	local deliveries deliveries_read unread=0
 	while :; do
@@ -2364,12 +2365,13 @@ start_browser_engine() {
 # BILLET_GUEST_BROWSER_START_END
 
 # GIT ASKS BILLET FOR GITHUB'S CREDENTIALS IN EVERY WORKSPACE (#1001): the helper answers
-# only for the workspace's own repository, from the token its host keeps in the metadata
-# and replaces before it expires, and answers nothing while there is none, so a token
-# given later by a renewal is used as one given at the start is. useHttpPath, because
-# without the path git asks the helper alike for every github.com repository. A failure
-# is said and passed over: the checkout must still mount, and the owner can set the two
-# keys by hand.
+# only for the workspace's own repository, from the token its host keeps in the secrets'
+# receiver (#1191) and replaces before it expires, and refuses while there is none, so
+# git asks no other helper, and a token given later by a renewal is used as one given at
+# the start is.
+# useHttpPath, because without the path git asks the helper alike for every github.com
+# repository. A failure is said and passed over: the checkout must still mount, and the
+# owner can set the two keys by hand.
 configure_git() {
 	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet}
 	if [ ! -x "$billet" ]; then

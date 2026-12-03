@@ -115,8 +115,6 @@
     "name": "WorkspaceCommand.name",
     "agent_conversation": "WorkspaceCommand.agent_conversation",
     "agent_resume": true,
-    "agent_prompt": "WorkspaceCommand.agent_prompt",
-    "agent_permission_mode": "WorkspaceCommand.agent_permission_mode",
     "home": {
       "backend": "WorkspaceCommand.home.backend",
       "owner": {
@@ -293,8 +291,6 @@
     ],
     "name": "WorkspaceCommand.name",
     "agent_conversation": "WorkspaceCommand.agent_conversation",
-    "agent_prompt": "WorkspaceCommand.agent_prompt",
-    "agent_permission_mode": "WorkspaceCommand.agent_permission_mode",
     "home": {
       "backend": "WorkspaceCommand.home.backend",
       "owner": {
@@ -472,8 +468,6 @@
     ],
     "name": "WorkspaceCommand.name",
     "agent_conversation": "WorkspaceCommand.agent_conversation",
-    "agent_prompt": "WorkspaceCommand.agent_prompt",
-    "agent_permission_mode": "WorkspaceCommand.agent_permission_mode",
     "home": {
       "backend": "WorkspaceCommand.home.backend",
       "owner": {

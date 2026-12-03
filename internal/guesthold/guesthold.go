@@ -99,15 +99,16 @@ const ClockTolerance = time.Second
 // workspace's secrets (ReceivesSecrets); 3, its agent's clone of a new workspace's
 // repository and the service that says what became of it (ClonesCheckout); 4, that
 // receiver mounting its owner's home (ReceivesHome); 5, its checkout service's hold, and
-// its agent's copy of a fork's view (ForksCheckout); 6, its start asking its coding agent a
-// scheduled run's prompt (TakesAgentTask).
-const BarrierRevision = 6
+// its agent's copy of a fork's view (ForksCheckout); 6, that receiver holding the
+// workspace's repository token, and git's helper reading it there (ReceivesToken); 7, its
+// start asking its coding agent a scheduled run's prompt (TakesAgentTask).
+const BarrierRevision = 7
 
 // TaskRevision is the first revision whose guest reads a scheduled run's prompt and
 // permission mode from its metadata and starts its coding agent asked it, through
 // `billet guest agent exec` (#1321). A golden captured before is the same image's billet
 // and start, so it would start its agent asked nothing.
-const TaskRevision = 6
+const TaskRevision = 7
 
 // TakesAgentTask reports whether a fork whose barrier ran revision asks its coding agent a
 // scheduled run's prompt: one that does not is refused such a start before it is released.
@@ -148,6 +149,16 @@ const ForkRevision = 5
 // a view and copies a fork's view when asked: a source that does not is given no view, and
 // a fork that does not is refused, never waited on.
 func ForksCheckout(revision int) bool { return revision >= ForkRevision }
+
+// TokenRevision is the first revision whose receiver holds the workspace's repository
+// token it is handed, and whose git credential helper reads it there, never from the
+// guest's metadata (#1191, ADR-043).
+const TokenRevision = 6
+
+// ReceivesToken reports whether a fork whose barrier ran revision holds its repository
+// token in its receiver: one that does not reads it from its metadata, which no token
+// reaches any more, so its node gives it none.
+func ReceivesToken(revision int) bool { return revision >= TokenRevision }
 
 // MinBarrierRevision is the least a node accepts: a fork whose barrier proves less is
 // refused for good (RefusedUnsupported), and its golden must be captured again.

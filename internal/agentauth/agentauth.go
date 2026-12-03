@@ -6,8 +6,9 @@
 //
 // THE AGENT'S CREDENTIALS ARE ITS USER'S, AND BILLET NEVER HANDLES A SIGN-IN. A
 // subscription user signs in through the agent's own flow, into a home only their
-// workspaces mount, and nothing here reads what the agent wrote there. A home's key
-// reaches its guest only over the guest's root receiver, never its metadata (ADR-043),
+// workspaces mount, and nothing here reads what the agent wrote there. A home's key and
+// the repository token reach the guest only over its root receiver, never its metadata
+// (ADR-043, #1191),
 // and an API key is a workspace secret its owner declares. A Document method is the
 // only one that writes a secret, and every other rendering of every type here
 // redacts it.

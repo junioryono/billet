@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -80,7 +79,7 @@ func TestACreatesCloneIsAskedBeforeItsGuestIsToldItsCheckout(t *testing.T) {
 func TestALaunchWithNoCloneAsksNoneAndSaysSo(t *testing.T) {
 	t.Parallel()
 
-	h, vmm := launchedFork(t)
+	h, vmm, _ := launchedFork(t)
 
 	if i := patchIndex(patched(vmm), checkoutCloneKey); i >= 0 {
 		t.Fatalf("a launch with no clone wrote one at PATCH %d", i)
@@ -132,7 +131,7 @@ func TestACheckoutMarkedWithoutAskingIsNeverAskedLater(t *testing.T) {
 func TestTheCloneNamesTheRepositoryTheHostRecorded(t *testing.T) {
 	t.Parallel()
 
-	h, vmm := launchedFork(t)
+	h, vmm, _ := launchedFork(t)
 	j := h.p.jailFor(theInstance)
 
 	res, err := resourcesOf(j)
@@ -244,7 +243,9 @@ func TestACloneThatCouldNotBeAskedForKeepsItsForkForTheReask(t *testing.T) {
 }
 
 // A GUEST WHOSE PROOF NAMES AN OLDER BARRIER CLONES NOTHING, so it is asked nothing, and
-// its golden is said to predate the clone rather than waited on.
+// its golden is said to predate the clone rather than waited on. Started without a token,
+// since one older than the token's revision is given none and refused a start with one
+// (TestAGoldenOlderThanTheTokensRevisionIsRefusedBeforeItsCheckout).
 func TestAGuestOlderThanTheCloneIsAskedNothingAndSaidToPredateIt(t *testing.T) {
 	t.Parallel()
 
@@ -255,7 +256,10 @@ func TestAGuestOlderThanTheCloneIsAskedNothingAndSaidToPredateIt(t *testing.T) {
 
 	want := publishWorkspaceGolden(t, h)
 
-	vmm, err := launchWorkspace(t, h, aCloneSpec(t, "main"), want)
+	spec := aCheckoutSpec(t)
+	spec.Workspace.Clone = &provider.CheckoutClone{Ref: "main"}
+
+	vmm, err := launchWorkspace(t, h, spec, want)
 	if err != nil {
 		t.Fatalf("a create on an older golden failed: %v", err)
 	}
@@ -404,7 +408,7 @@ func TestACloneWithoutATokenIsNeverAsked(t *testing.T) {
 func TestARequestThatMayHaveBeenWrittenIsWithdrawnByALaunchAskingNone(t *testing.T) {
 	t.Parallel()
 
-	h, vmm := launchedFork(t)
+	h, vmm, _ := launchedFork(t)
 	j := h.p.jailFor(theInstance)
 
 	res, err := resourcesOf(j)
@@ -446,7 +450,7 @@ func TestARequestThatMayHaveBeenWrittenIsWithdrawnByALaunchAskingNone(t *testing
 func TestNoStreamReachesTheClonesStatusService(t *testing.T) {
 	t.Parallel()
 
-	h, _ := launchedFork(t)
+	h, _, _ := launchedFork(t)
 
 	if _, err := h.p.DialGuest(t.Context(), theInstance, guestclone.Port); !errors.Is(err, errCloneStatusPort) {
 		t.Fatalf("DialGuest(%d) = %v, want it refused as the clone's status service", guestclone.Port, err)
@@ -462,20 +466,14 @@ func TestACloneWhoseTokenNeverArrivedIsWithdrawnByATokenlessRetry(t *testing.T) 
 	h, _ := checkoutHarness(t)
 	want := publishWorkspaceGolden(t, h)
 
-	var vmm *fakeVMM
+	h.receiver.answerTokens(refuseTokens)
 
-	h.mu.Lock()
-	h.onJailer = func(id string) {
-		vmm = h.serveVMM(t, id)
-		vmm.mu.Lock()
-		vmm.failMetadataKey = agentauth.MetadataRepositoryToken
-		vmm.mu.Unlock()
-	}
-	h.mu.Unlock()
-
-	if _, err := h.p.LaunchWorkspace(t.Context(), aCloneSpec(t, "main"), "gold-1", want); err == nil {
+	vmm, err := launchWorkspace(t, h, aCloneSpec(t, "main"), want)
+	if err == nil {
 		t.Fatal("a launch whose token could not be delivered succeeded")
 	}
+
+	h.receiver.answerTokens(nil)
 
 	if i := patchIndex(patched(vmm), checkoutCloneKey); i < 0 {
 		t.Fatal("the first launch never asked the clone, so the retry proves nothing")
@@ -484,10 +482,6 @@ func TestACloneWhoseTokenNeverArrivedIsWithdrawnByATokenlessRetry(t *testing.T) 
 	if i := patchIndex(patched(vmm), checkoutBytesKey); i >= 0 {
 		t.Fatal("the guest was told its checkout though its token never arrived")
 	}
-
-	vmm.mu.Lock()
-	vmm.failMetadataKey = ""
-	vmm.mu.Unlock()
 
 	h.mu.Lock()
 	h.onJailer = func(string) { t.Error("a launch asked again started a jailer") }
@@ -560,20 +554,14 @@ func TestAWithdrawalEndedPartwayIsAskedAgain(t *testing.T) {
 	h, _ := checkoutHarness(t)
 	want := publishWorkspaceGolden(t, h)
 
-	var vmm *fakeVMM
+	h.receiver.answerTokens(refuseTokens)
 
-	h.mu.Lock()
-	h.onJailer = func(id string) {
-		vmm = h.serveVMM(t, id)
-		vmm.mu.Lock()
-		vmm.failMetadataKey = agentauth.MetadataRepositoryToken
-		vmm.mu.Unlock()
-	}
-	h.mu.Unlock()
-
-	if _, err := h.p.LaunchWorkspace(t.Context(), aCloneSpec(t, "main"), "gold-1", want); err == nil {
+	vmm, err := launchWorkspace(t, h, aCloneSpec(t, "main"), want)
+	if err == nil {
 		t.Fatal("a launch whose token could not be delivered succeeded")
 	}
+
+	h.receiver.answerTokens(nil)
 
 	h.mu.Lock()
 	h.onJailer = func(string) { t.Error("a launch asked again started a jailer") }
@@ -589,7 +577,6 @@ func TestAWithdrawalEndedPartwayIsAskedAgain(t *testing.T) {
 	})
 
 	vmm.mu.Lock()
-	vmm.failMetadataKey = ""
 	vmm.onPatch = func() {
 		if last := vmm.puts[len(vmm.puts)-1]; namesMetadataKey(last.body, checkoutCloneKey) &&
 			metadataValue(last.body, checkoutCloneKey) == "" {

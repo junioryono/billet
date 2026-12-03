@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/agentguest"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/guestsecrets"
@@ -104,10 +105,25 @@ func secretsServe(ctx context.Context, env cli.Env, args []string) error {
 }
 
 // receiverHandlers are what the receiver does with each exchange: a set applied to
-// store, and a home mounted for its account (#513).
+// store, a home mounted for its account (#513), and a repository token held for it
+// (#1191).
 func receiverHandlers(store *guestsecrets.Store, log *slog.Logger) guestsecrets.Handlers {
 	return guestsecrets.Handlers{Set: store.Apply,
-		Home: mountHome(agentguest.HomeOwner{UID: store.UID, GID: store.GID}, log)}
+		Home:  mountHome(agentguest.HomeOwner{UID: store.UID, GID: store.GID}, log),
+		Token: holdToken(store.HoldToken)}
+}
+
+// holdToken is the receiver's token handler: a document the helper would refuse is
+// refused by the rules, never held, and one it would read is held by hold. Nothing of it
+// is logged or quoted.
+func holdToken(hold func([]byte) guestsecrets.TokenAnswer) func([]byte) guestsecrets.TokenAnswer {
+	return func(document []byte) guestsecrets.TokenAnswer {
+		if _, err := agentauth.ParseRepositoryToken(string(document)); err != nil {
+			return guestsecrets.TokenAnswer{Outcome: guestsecrets.TokenRefused, Reason: guestsecrets.TokenReasonRules}
+		}
+
+		return hold(document)
+	}
 }
 
 // secretsPlace is `billet guest secrets place`, which the agent runs once the checkout

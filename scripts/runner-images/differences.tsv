@@ -4,6 +4,11 @@
 #
 #   skip           the step does not run; the runner says so when it reaches it
 #   prepare:<name> the runner's prepare_<name> runs in the target just before the step
+#   replace:<file>:<sha256>
+#                  replacements/<file>, billet's modified copy of the step's script, runs in
+#                  its place; the sha256 is the upstream script's it was derived from, and the
+#                  build stops once the vendored one no longer hashes to it, so the copy is
+#                  looked at again and dropped when upstream fixes what it changes
 #   retry          a failed attempt runs again, up to three attempts, when it left
 #                  /etc/environment as it found it; the reason says why what the step
 #                  writes may be written twice
@@ -35,3 +40,4 @@ prepare:components-per-deployment	inline:508b7308e973	*	the final suite and the 
 prepare:github-api-credentials	inline:e6b834ecb7c8	guest-x64,guest-arm64	the template resolves releases through GitHub's API with an anonymous curl, 60 calls an hour per address, and a guest builder shares its address with other jobs, so the build was refused at step 60 (#993); with a token given, the template's curl answers api.github.com alone with it, from a tmpfs in the target, removed before the first step run as runner, and no upstream byte changes; an AMI builder has an address of its own and is given none
 retry	Install-PowerShellModules.ps1	*	it downloads from the PowerShell Gallery, which answered the Az step's download truncated on 2026-11-16, and Install-Module -Force and Update-Module install again over what an attempt left; the step writes no environment
 retry	Install-PowerShellAzModules.ps1	*	the PowerShell Gallery answered one of Az's modules truncated (End of Central Directory record could not be found, 2026-11-16, run 43804329434), and Save-Module -Force saves again over what an attempt left; the PSModulePath line it appends to /etc/environment is why a retry runs only after an attempt that failed before writing it
+replace:install-kotlin.sh:ee0e250948d8f7d903c8bfd4cee81500d777953b306ca6e0d5bb6872333bae6d	install-kotlin.sh	*	Kotlin 2.5.0 publishes a GraalVM native-image compiler zip beside the plain one, and the template's asset filter (contains kotlin-compiler, ends with .zip) matches both, so the step refuses and no image builds (#1382, 2026-12-03); billet's copy narrows that one filter to kotlin-compiler-<version>.zip and changes nothing else, its .sha256 check and GitHub's Kotlin tests included

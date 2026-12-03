@@ -2259,6 +2259,22 @@ func execute(
 				out.Workspace.AgentRestarted, out.Workspace.AgentNotRestarted = false, false
 			}
 
+			// A TOKEN ITS GUEST CANNOT HOLD, ONLY ON THE WIRE THAT CARRIES IT (#1191): a plane
+			// below it would refuse the whole answer, so it is answered as the error it is,
+			// which that plane reads as could-not-tell and asks again.
+			if out.Workspace != nil && out.Workspace.TokenUnsupported && negotiated < nodeapi.VersionTokenReceiver {
+				out.Workspace.TokenUnsupported = false
+
+				// AN ERROR IT ALREADY CARRIES IS KEPT, the token's only added beside it.
+				unheld := "the workspace's golden predates the repository token's receiver, so its guest holds no " +
+					"token; create the workspace again from a golden built again"
+				if out.Error != "" {
+					unheld = out.Error + "; and " + unheld
+				}
+
+				out.OK, out.Error = false, unheld
+			}
+
 			return out
 		}
 

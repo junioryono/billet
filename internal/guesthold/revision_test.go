@@ -57,7 +57,7 @@ func TestAProofAnswersItsBarriersRevision(t *testing.T) {
 	}
 }
 
-// A SCHEDULED RUN'S PROMPT IS REVISION 6'S (#1321): a golden captured by a billet before then
+// A SCHEDULED RUN'S PROMPT IS REVISION 7'S (#1321): a golden captured by a billet before then
 // starts its agent asked nothing, so its node refuses the start before the fork is released.
 func TestOnlyAGuestOfTheTaskRevisionTakesAnAgentTask(t *testing.T) {
 	t.Parallel()
@@ -68,7 +68,7 @@ func TestOnlyAGuestOfTheTaskRevisionTakesAnAgentTask(t *testing.T) {
 	}
 
 	for revision, takes := range map[int]bool{MinBarrierRevision: false, HomesRevision: false,
-		ForkRevision: false, 6: true, 7: true} {
+		ForkRevision: false, TokenRevision: false, 7: true, 8: true} {
 		if TakesAgentTask(revision) != takes {
 			t.Errorf("a guest of revision %d takes an agent task: %t, want %t", revision, TakesAgentTask(revision),
 				takes)
@@ -126,6 +126,25 @@ func TestAGuestForksFromTheRevisionThatHoldsAndCopies(t *testing.T) {
 		ForkRevision: true, ForkRevision + 1: true} {
 		if ForksCheckout(revision) != forks {
 			t.Errorf("a guest of revision %d forks: %t, want %t", revision, ForksCheckout(revision), forks)
+		}
+	}
+}
+
+// A REPOSITORY TOKEN IS HELD BY THE RECEIVER FROM REVISION 6 (#1191): a guest of the
+// revision before reads its token from its metadata, which no token reaches any more, so its
+// node gives it none; this billet's guest holds one.
+func TestAGuestHoldsItsTokenFromTheRevisionThatReceivesIt(t *testing.T) {
+	t.Parallel()
+
+	if BarrierRevision < TokenRevision {
+		t.Fatalf("this billet's barrier is revision %d, below the token's %d, which its guest runs", BarrierRevision,
+			TokenRevision)
+	}
+
+	for revision, holds := range map[int]bool{MinBarrierRevision: false, SecretsRevision: false, HomesRevision: false,
+		ForkRevision: false, TokenRevision: true, TokenRevision + 1: true} {
+		if ReceivesToken(revision) != holds {
+			t.Errorf("a guest of revision %d holds its token: %t, want %t", revision, ReceivesToken(revision), holds)
 		}
 	}
 }

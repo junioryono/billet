@@ -190,9 +190,18 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionRepositoryToken)
 	}
 
+	// A TOKEN ONLY TO A PROCESS THAT HANDS IT TO THE GUEST'S ROOT RECEIVER
+	// (VersionTokenReceiver, #1191): an older one would merge it into the guest's metadata,
+	// which every process in the guest reads. AND A WORKSPACE'S START WITH OR WITHOUT ONE,
+	// as placement asks (alloc.WorkspaceWireVersion): one started there without a token
+	// could never be given one, and the start is read against the process that takes it.
+	if body.Deliveries.Has(nodeapi.DeliveryRepositoryToken) || nodeapi.LaunchesWorkspace(kind) {
+		pend.minWire = max(pend.minWire, nodeapi.VersionTokenReceiver)
+	}
+
 	// A SET OF SECRETS ONLY TO A PROCESS THAT TAKES ONE (VersionWorkspaceSecrets, #1008):
-	// an older one refuses the kind. A command without one goes where the token goes, so a
-	// running workspace on a node a version behind keeps its token through an upgrade.
+	// an older one refuses the kind. A command without one, a token or a start goes to a
+	// process at the secrets' wire, so a node a version behind is still sent a removal.
 	if body.Deliveries.Has(nodeapi.DeliveryWorkspaceSecrets) {
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSecrets)
 	}

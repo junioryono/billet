@@ -696,6 +696,7 @@ func (r *Runner) workspaceLaunch(
 
 	if launched != nil {
 		secretsResult(launched.Secrets, out)
+		out.TokenUnsupported = launched.TokenUnsupported
 	}
 
 	if kind != nodeapi.CommandWorkspaceFork {
@@ -1501,6 +1502,10 @@ func (r *Runner) workspaceDeliver(ctx context.Context, cmd nodeapi.WorkspaceComm
 }
 
 // handOver hands a running workspace's guest what deliveries carry, the token first.
+//
+// A GUEST THAT HOLDS NO TOKEN STILL GETS ITS SECRETS (#1191): its golden predates the
+// token's receiver, which asking again never changes, so it is answered as such
+// (TokenUnsupported), and what else the deliver carried is handed over all the same.
 func (r *Runner) handOver(ctx context.Context, name, workspaceID string, deliveries provider.WorkspaceDeliveries,
 	out *nodeapi.WorkspaceResult,
 ) error {
@@ -1510,7 +1515,12 @@ func (r *Runner) handOver(ctx context.Context, name, workspaceID string, deliver
 			return err
 		}
 
-		if err := holder.UpdateRepositoryToken(ctx, name, workspaceID, *deliveries.RepositoryToken); err != nil {
+		err = holder.UpdateRepositoryToken(ctx, name, workspaceID, *deliveries.RepositoryToken)
+
+		switch {
+		case errors.Is(err, provider.ErrRepositoryTokenUnsupported):
+			out.TokenUnsupported = true
+		case err != nil:
 			return err
 		}
 	}

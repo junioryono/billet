@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 79
+	Version = 80
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -852,8 +852,9 @@ const (
 
 	// VersionRepositoryToken is the version from which a workspace's launch, fork and
 	// resume may carry its repository token as a delivery (WorkspaceDelivery of kind
-	// DeliveryRepositoryToken, #1001), which the node merges into the guest's metadata
-	// only once the fork is recorded proved unique and released, and from which the plane
+	// DeliveryRepositoryToken, #1001), which the node hands to the guest's root receiver
+	// (#1191; its metadata before) only once the fork is recorded proved unique and
+	// released, and from which the plane
 	// sends CommandWorkspaceDeliver, the renewal of that token in a running workspace.
 	//
 	// REFUSED, NEVER REPORTED: an older node refuses every delivery when it takes the
@@ -891,11 +892,11 @@ const (
 	//
 	// REFUSED, NEVER REPORTED, and only for a command that carries a set: an older node
 	// refuses the kind when it takes the command, so a command carrying one goes only to a
-	// process at this version, while one without goes where the token goes
-	// (VersionRepositoryToken), so a running workspace on a node a version behind keeps its
-	// token through a server-first upgrade. A workspace is placed only on a host
-	// registered at this version (alloc.WorkspaceWireVersion), so it can always be given
-	// its secrets. MinVersion does not move.
+	// process at this version, while one without goes where the token goes (the
+	// receiver's wire, VersionTokenReceiver, since #1191). A removal, which carries no
+	// token, still goes to a process at this version. A workspace is placed only on a host
+	// at the receiver's wire (alloc.WorkspaceWireVersion), above this one, so it can always
+	// be given its secrets. MinVersion does not move.
 	VersionWorkspaceSecrets = 67
 
 	// VersionBrowserContexts is the version from which a node carries an application's
@@ -1042,6 +1043,23 @@ const (
 	// plane reads the same way. MinVersion does not move.
 	VersionAgentState = 78
 
+	// VersionTokenReceiver is the version from which a node hands a workspace's repository
+	// token to its guest's root receiver and never to its metadata (#1191, ADR-043), so the
+	// plane sends a command carrying a token only to a process at it: an older one would
+	// merge it into the guest's metadata, which every process in the guest reads. A
+	// workspace is placed only on a host registered at it (alloc.WorkspaceWireVersion,
+	// which a test holds equal).
+	//
+	// REFUSED, NEVER REPORTED: a running workspace on a node a version behind goes without
+	// its renewal until that node is upgraded, and every workspace start waits for one at
+	// it, rather than its token reaching the metadata. From it a deliver, a resume, or a
+	// start of a fork an earlier billet marked, whose guest's golden predates the receiver,
+	// is answered done with
+	// WorkspaceResult.TokenUnsupported, which a node leaves out below this version, an older
+	// plane's strict decoder refusing it, and answers as the error it is. MinVersion does
+	// not move.
+	VersionTokenReceiver = 79
+
 	// VersionAgentPrompt is the version from which a workspace's launch may carry what its
 	// agent is asked to do when its conversation begins (WorkspaceCommand.AgentPrompt and
 	// AgentPermissionMode, #1321): a scheduled workspace's run, whose node writes them into
@@ -1052,7 +1070,7 @@ const (
 	// launch carrying one only to a process at this version, a create carrying one is
 	// placed only there, and a node holds a launch carrying one it did not negotiate.
 	// MinVersion does not move.
-	VersionAgentPrompt = 79
+	VersionAgentPrompt = 80
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often
