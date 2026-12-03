@@ -143,6 +143,42 @@ func assertCapturedNothing(t *testing.T, h *harness, vmm *fakeVMM) {
 	}
 }
 
+// A GUEST THAT LEFT ITS HOLD BY THE TIME THE LEASE IS LOCKED IS NEVER PAUSED: the hold
+// asked again under the lock is answered by nothing, and the capture fails with the guest
+// running and nothing published.
+func TestACaptureWhoseGuestLeftItsHoldUnderTheLockIsRefused(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, WithNodeName("ubuntu-01"))
+	_, vmm := h.launchGolden(t)
+
+	// THE FIRST ASK ANSWERED, AND NOTHING LISTENS AFTER IT.
+	h.hold.mu.Lock()
+	h.hold.beforeHeld = func(string) {
+		h.hold.mu.Lock()
+		h.hold.silent = true
+		h.hold.mu.Unlock()
+	}
+	h.hold.mu.Unlock()
+
+	_, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
+	if err == nil || !strings.Contains(err.Error(), "no longer answers at its hold") {
+		t.Fatalf("a capture whose guest left its hold = %v, want it refused for that", err)
+	}
+
+	if events := h.hold.events(); !slices.Equal(events, []string{"held " + theInstance}) {
+		t.Errorf("the hold was asked %v, want it held once", events)
+	}
+
+	if vmm.currentState() != stateRunning {
+		t.Errorf("the guest is %s, want it running, never paused", vmm.currentState())
+	}
+
+	if _, err := os.Lstat(filepath.Join(h.p.snapshotsDir(), "gold-1")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused capture published gold-1: %v", err)
+	}
+}
+
 // A CAPTURE ASKS THE HOLD BEFORE THE PAUSE, AND LABELS THE GOLDEN WITH WHO PUBLISHED
 // IT: the deployment, the node, the snapshot, the scope and the builder.
 func TestACaptureAsksTheHoldAndLabelsItsGolden(t *testing.T) {
