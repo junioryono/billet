@@ -2195,6 +2195,12 @@ func execute(
 				out.Workspace.ForkRefused = ""
 			}
 
+			// WHAT BECAME OF A HOME'S SETTLEMENT ONLY ON THE WIRE THAT CARRIES IT (#1316): a plane
+			// below it would refuse the whole answer, and records the stop as too old to settle.
+			if out.Workspace != nil && negotiated < nodeapi.VersionHomeSettle {
+				out.Workspace.HomeUnsettled, out.Workspace.HomeSettled, out.Workspace.AgentNotRestarted = "", false, false
+			}
+
 			return out
 		}
 
