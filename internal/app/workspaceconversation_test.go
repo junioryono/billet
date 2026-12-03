@@ -658,10 +658,12 @@ func TestATakenResumeRefusedATokenIsSettledByItsHost(t *testing.T) {
 	}{
 		{"at the receiver's wire, its VMM running", nodeapi.Version, true, true, 0, workspace.PhaseLaunching},
 		{"at the receiver's wire, its VMM not there", nodeapi.Version, false, false, 1, workspace.PhaseGone},
-		// BELOW THE RECEIVER'S WIRE, AT ResumeWire AND ABOVE IT: never sent again, still settled.
-		{"at ResumeWire, its VMM not there", workspacectl.ResumeWire, false, false, 1, workspace.PhaseGone},
-		{"below the receiver's wire, its VMM not there", nodeapi.VersionTokenReceiver - 1, false, false, 1,
-			workspace.PhaseGone},
+		// BELOW THE RECEIVER'S WIRE, AT ResumeWire AND ABOVE IT: never sent again, and never asked
+		// what it became, since another machine under the node's name could answer it absent:
+		// held, nothing stopped, until the node is upgraded or it is removed.
+		{"at ResumeWire, its VMM not there", workspacectl.ResumeWire, false, false, 0, workspace.PhaseLaunching},
+		{"below the receiver's wire, its VMM not there", nodeapi.VersionTokenReceiver - 1, false, false, 0,
+			workspace.PhaseLaunching},
 		{"below the receiver's wire, its VMM running", nodeapi.VersionTokenReceiver - 1, true, true, 0,
 			workspace.PhaseLaunching},
 		// AN ANSWER THAT SAYS A VMM NOT FOUND IS RUNNING SAYS NOTHING: held, nothing stopped.
@@ -713,11 +715,11 @@ func TestATakenResumeRefusedATokenIsSettledByItsHost(t *testing.T) {
 
 			passes(t, ctl, 1)
 
-			// SETTLED BY ITS HOST at every wire from ResumeWire: its host was asked, so the refusal
-			// decided something; below ResumeWire the hold comes first, and nothing is asked.
-			if asked := wire.count(nodeapi.CommandWorkspaceFind) > finds; asked != (tc.wire >= workspacectl.ResumeWire) {
-				t.Fatalf("the taken resume's host was asked what it became: %t, want %t", asked,
-					tc.wire >= workspacectl.ResumeWire)
+			// SETTLED BY ITS HOST only at the receiver's wire, where its start would be sent: its
+			// host was asked, so the refusal decided something; below it nothing is asked.
+			want := tc.wire >= nodeapi.VersionTokenReceiver
+			if asked := wire.count(nodeapi.CommandWorkspaceFind) > finds; asked != want {
+				t.Fatalf("the taken resume's host was asked what it became: %t, want %t", asked, want)
 			}
 
 			if got := wire.count(nodeapi.CommandWorkspaceDestroy) - stops; got != tc.stops {
@@ -733,7 +735,7 @@ func TestATakenResumeRefusedATokenIsSettledByItsHost(t *testing.T) {
 			}
 
 			// HELD, ITS HOST IS ASKED AT ITS PACE, never at every pass.
-			if tc.want == workspace.PhaseLaunching && tc.wire >= workspacectl.ResumeWire && tc.found {
+			if tc.want == workspace.PhaseLaunching && tc.wire >= nodeapi.VersionTokenReceiver {
 				finds := wire.count(nodeapi.CommandWorkspaceFind)
 				passes(t, ctl, 3)
 

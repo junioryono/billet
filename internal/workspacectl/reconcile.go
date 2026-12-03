@@ -839,12 +839,13 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
-	// A DISPATCHED RESUMED CREATE WHOSE OWNER GITHUB'S LATEST WORD REFUSED (#1380) is
-	// settled by its host whatever the start's own wire allows: below the receiver's wire
-	// its start is never sent again, and its host can still say what it became.
-	if ws.ConversationResumed && ws.State == workspace.StateCreating && cmp.Phase == workspace.PhaseLaunching &&
-		c.tokensOf(cmp.ID).refused {
-		return c.resumeWithoutClone(ctx, ws, cmp)
+	// A DISPATCHED START NO LONGER REFUSED LEAVES ITS HOLD, which is said again if it is held
+	// again (#1380). Below the receiver's wire a refused one is never asked what it became: a
+	// different machine registered under its node's name could answer it absent, so it is
+	// held, its secrets' removal carried by the renewal, until its node is upgraded or it is
+	// removed.
+	if !c.tokensOf(cmp.ID).refused {
+		delete(c.heldDispatched, cmp.ID)
 	}
 
 	deliveries, ready := c.startToken(ctx, ws, cmp, target)
@@ -1128,16 +1129,21 @@ func (c *Controller) dispatchedStartAnswerLost(ctx context.Context, ws workspace
 
 	// AN OWNER NOTHING CAN EVER PROVE (one never recorded by GitHub's ids) is never sent its
 	// start again, so its start is ended as before #1380, whatever its host says.
-	if c.tokensOf(cmp.ID).refusal == workspace.TokenIDsUnrecorded {
+	if st := c.tokensOf(cmp.ID); st.refused && st.refusal == workspace.TokenIDsUnrecorded {
 		return c.endStart(ctx, cmp, why)
 	}
 
 	// ASKED AT MOST ONCE EACH findEvery while it is held: a VMM that dies while held is
 	// noticed at that pace, and a held one costs its node no question at every pass.
 	now := c.now()
-	if last, held := c.heldDispatched[cmp.ID]; held && now.Sub(last) < c.findEvery {
+
+	held := c.heldDispatched[cmp.ID]
+	if !held.asked.IsZero() && now.Sub(held.asked) < c.findEvery {
 		return nil
 	}
+
+	held.asked = now
+	c.heldDispatched[cmp.ID] = held
 
 	// ONLY A PROCESS AT ResumeWire IS ASKED, read again when it takes the question: one older
 	// is held, as resumeOnlyWhereTold holds it, and never answers what this ends on.
@@ -1159,13 +1165,14 @@ func (c *Controller) dispatchedStartAnswerLost(ctx context.Context, ws workspace
 
 	// HELD, SAID ONCE: nothing ends it on a timer; GitHub proving its owner sends its start
 	// again, and a removal its owner or an operator asks ends it.
-	if _, said := c.heldDispatched[cmp.ID]; !said {
+	if !held.said {
+		held.said = true
+		c.heldDispatched[cmp.ID] = held
+
 		c.log.Warn("a resumed conversation's start is running though its owner was refused since; it is held, its "+
 			"secrets' removal owed and no token given, and sent again once GitHub proves its owner; remove the "+
 			"workspace to end it", "workspace", ws.ID, "compute", cmp.ID)
 	}
-
-	c.heldDispatched[cmp.ID] = now
 
 	return nil
 }

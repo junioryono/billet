@@ -532,6 +532,9 @@ func (c *Controller) proveWithoutToken(ctx context.Context, ws workspace.Workspa
 
 	if st.refused || (st.withdrawOwed && !st.owedFromLedger) {
 		withdrawErr, withdrew = c.withdrawSecrets(ctx, ws, cmp, target, st), true
+
+		// A REMOVAL TAKES TIME: a proof that came due meanwhile is asked, from now.
+		now = c.now()
 	}
 
 	// A SET OWED SINCE A PROOF ITS NODE COULD NOT CARRY is due as soon as the node can carry
@@ -692,9 +695,10 @@ func (c *Controller) tokenUnheld(ctx context.Context, ws workspace.Workspace, cm
 
 	// THE OWNER WAS LAST PROVED WHEN THE TOKEN AT HAND WAS MINTED, an hour before it expires,
 	// never when its node answered; with none at hand, the owner is proved at the next pass.
-	provedAt := time.Time{}
+	// THE MINT'S OWN RECORD FIRST (#1380), the token's expiry only when there is none.
+	provedAt := st.provedAt
 
-	if n := len(st.live); n > 0 && !st.live[n-1].delivered {
+	if n := len(st.live); provedAt.IsZero() && n > 0 && !st.live[n-1].delivered {
 		if minted := st.live[n-1].tok.ExpiresAt().Add(-time.Hour); minted.Before(now) {
 			provedAt = minted
 		}
@@ -1143,6 +1147,15 @@ func (c *Controller) renewTokens(ctx context.Context) error {
 
 	var errs []error
 
+	// A REMOVAL A DISPATCHED START IS OWED IS CARRIED BEFORE ANY GITHUB-PACED RENEWAL (#1380):
+	// it asks GitHub nothing, so no allowance a stalled GitHub spends on running guests'
+	// tokens holds a refused owner's secrets in a guest.
+	for _, cmp := range dispatched {
+		if err := c.carryOwedRemoval(ctx, cmp); err != nil {
+			errs = append(errs, fmt.Errorf("compute %s: %w", cmp.ID, err))
+		}
+	}
+
 	if c.access != nil {
 		// EVERY RUNNING COMPUTE BEFORE ANY DISPATCHED START, each list from a cursor of its
 		// own: a stalled GitHub spends the allowance on running guests' tokens first, and a
@@ -1432,4 +1445,28 @@ func (c *Controller) renewRotation(ctx context.Context, computes []workspace.Com
 	}
 
 	return errs
+}
+
+// carryOwedRemoval sends a dispatched start the removal of its secrets a refusal this
+// process knows of owes it (refused, or owed and not on the ledger's word alone, which waits
+// for GitHub to be asked), at the removal's own pace: a node call, never a GitHub one. A
+// compute this process knows nothing of, or that is no longer its workspace's current one,
+// is left to the renewal.
+func (c *Controller) carryOwedRemoval(ctx context.Context, cmp workspace.Compute) error {
+	st, known := c.tokens[cmp.ID]
+	if !known || !(st.refused || (st.withdrawOwed && !st.owedFromLedger)) {
+		return nil
+	}
+
+	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
+	if !ok || target.Wire < nodeapi.VersionStartOnStore {
+		return nil
+	}
+
+	ws, err := c.alloc.Workspace(ctx, cmp.WorkspaceID)
+	if err != nil || ws.CurrentCompute != cmp.ID {
+		return err
+	}
+
+	return c.withdrawSecrets(ctx, ws, cmp, target, st)
 }

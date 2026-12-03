@@ -562,3 +562,27 @@ func TestARefusalAMintLearnsOwesItsRemoval(t *testing.T) {
 		t.Errorf("a refused mint left the earlier proof's time %s standing", st.provedAt)
 	}
 }
+
+// A GUEST THAT HOLDS NO TOKEN KEEPS THE MINT'S OWN PROOF TIME (#1380): its owner was proved
+// when the token was minted, which the mint recorded, so a token minted at the node's answer's
+// very moment is no reason to prove the owner again at once.
+func TestAGuestThatHoldsNoTokenKeepsItsMintsProofTime(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	c := &Controller{Requests: &Requests{access: &revokingAccess{}}, log: slog.New(slog.DiscardHandler),
+		now: func() time.Time { return now }, tokens: map[string]*computeTokens{}}
+
+	ws := workspace.Workspace{ID: "ws-1", Repository: "acme/web", OwnerID: 1, OrganisationID: 2, RepositoryID: 3}
+	cmp := workspace.Compute{ID: "c1", WorkspaceID: ws.ID}
+	st := c.tokensOf(cmp.ID)
+	st.provedAt = now
+	st.live = []liveToken{{tok: github.NewRepositoryToken("ghs_minted", now.Add(time.Hour), 3, "acme/web")}}
+
+	c.tokenUnheld(t.Context(), ws, cmp, st)
+
+	if !st.provedAt.Equal(now) || !st.tokenUnsupported {
+		t.Errorf("a guest that holds no token left proof time %s (unsupported %t), want the mint's %s",
+			st.provedAt, st.tokenUnsupported, now)
+	}
+}
