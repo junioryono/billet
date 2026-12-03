@@ -245,8 +245,8 @@ func (a *Allocator) UnshareWorkspace(ctx context.Context, req UnshareRequest) (w
 			// A LOGIN RENAMED AND TAKEN can name two people a workspace is shared with:
 			// neither is revoked on a guess, and the owner names one by GitHub's id.
 			ids := make([]string, 0, len(matched))
-			for _, m := range matched {
-				ids = append(ids, strconv.FormatInt(m.GranteeID, 10))
+			for i := range matched {
+				ids = append(ids, strconv.FormatInt(matched[i].GranteeID, 10))
 			}
 
 			return fmt.Errorf("%w: %s names %d people this workspace is shared with (GitHub ids %s); name one "+
@@ -407,7 +407,8 @@ func (a *Allocator) WorkspaceShareEvents(ctx context.Context, id string, limit i
 			return fmt.Errorf("alloc: read workspace %s's share events: %w", id, err)
 		}
 
-		for _, r := range rows {
+		for i := range rows {
+			r := &rows[i]
 			out = append(out, ShareEvent{ID: r.ID, At: r.At, WorkspaceID: r.WorkspaceID, Kind: ShareEventKind(r.Kind),
 				GranteeKind: workspace.GranteeKind(r.GranteeKind), GranteeID: r.GranteeID, GranteeLogin: r.GranteeLogin,
 				Role: workspace.Role(r.Role), ActorID: r.ActorID, Actor: r.Actor})

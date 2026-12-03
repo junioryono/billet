@@ -55,10 +55,10 @@ const (
 // Permits says r lets its grantee do a. Nothing is a yes by default: an unknown role or
 // action permits nothing.
 func (r Role) Permits(a Action) bool {
-	switch {
-	case r == RoleCollaborator:
+	switch r {
+	case RoleCollaborator:
 		return a == ActionView || a == ActionAttach
-	case r == RoleViewer:
+	case RoleViewer:
 		return a == ActionView
 	}
 

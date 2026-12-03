@@ -219,7 +219,7 @@ func abortOf(stream io.ReadWriteCloser) func() {
 // Recheck asks again whether g may still attach to workspace id, its owner proved
 // again: nil while it stands.
 func (e *edgeAttach) Recheck(ctx context.Context, g *webauth.Grant, id string) *api.Refusal {
-	access, refused := e.ops.Attachable(ctx, g, id)
+	access, refused := e.ops.AttachableAgain(ctx, g, id)
 	if refused != nil {
 		return refused
 	}

@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -357,11 +360,11 @@ func TestALateYesNeverOutlivesANewerNo(t *testing.T) {
 	t0 := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
 
 	// THE NO, asked at t0+2s, is heard first; the yes, asked at t0+1s, after it.
-	if p.keep(k, t0.Add(2*time.Second), false) {
+	if p.keep(k, t0.Add(2*time.Second), false, false) {
 		t.Fatal("a no answered as standing")
 	}
 
-	if p.keep(k, t0.Add(time.Second), true) {
+	if p.keep(k, t0.Add(time.Second), true, false) {
 		t.Error("a yes asked before a no it answered after was answered as standing")
 	}
 
@@ -370,7 +373,7 @@ func TestALateYesNeverOutlivesANewerNo(t *testing.T) {
 	}
 
 	// A YES ASKED AFTER IT stands.
-	if !p.keep(k, t0.Add(4*time.Second), true) || !p.fresh(k, t0.Add(5*time.Second)) {
+	if !p.keep(k, t0.Add(4*time.Second), true, false) || !p.fresh(k, t0.Add(5*time.Second)) {
 		t.Error("a yes asked after the no was not kept")
 	}
 }
@@ -479,4 +482,143 @@ func TestACollaboratorIsToldWhenTheOwnerLostWrite(t *testing.T) {
 	if refused != refuseAttachNotProved {
 		t.Errorf("an owner who lost write answered %+v, want their own refusal", refused)
 	}
+}
+
+// gatedAccess answers each proof only once its gate opens, with the answer the test set
+// for that ask, counting each ask.
+type gatedAccess struct {
+	granteeAccess
+
+	mu      sync.Mutex
+	gates   []chan error
+	started chan struct{}
+}
+
+func (g *gatedAccess) ask() error {
+	gate := make(chan error, 1)
+
+	g.mu.Lock()
+	g.asked++
+	g.gates = append(g.gates, gate)
+	g.mu.Unlock()
+
+	g.started <- struct{}{}
+
+	return <-gate
+}
+
+func (g *gatedAccess) ProveReader(context.Context, string, alloc.ProvedOwner) error { return g.ask() }
+
+func (g *gatedAccess) answer(i int, err error) {
+	g.mu.Lock()
+	gate := g.gates[i]
+	g.mu.Unlock()
+
+	gate <- err
+}
+
+// A YES ASKED BEFORE A NO, ANSWERING AFTER IT, ANSWERS NOBODY: not the caller that asked
+// it, and it is not kept; and a caller giving up while its question is asked ends nothing
+// of the question, whose answer is kept for the next.
+func TestAProofsCallersHearGitHubsNewestWord(t *testing.T) {
+	t.Parallel()
+
+	access := &gatedAccess{started: make(chan struct{}, 4)}
+	access.now = time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	_, a, _ := controllerOver(t)
+
+	e := edgeOver(t, a, access)
+
+	var clock sync.Mutex
+	e.now = func() time.Time {
+		clock.Lock()
+		defer clock.Unlock()
+
+		access.now = access.now.Add(time.Millisecond)
+
+		return access.now
+	}
+
+	ws := workspace.Workspace{ID: previewWS, Repository: "acme/api", OwnerID: 1001, OrganisationID: 9919,
+		RepositoryID: 7777}
+
+	// A READ'S QUESTION IS ASKED, and before GitHub answers it, a fresh question is asked
+	// and refused.
+	read := make(chan error, 1)
+	go func() { read <- e.ProveGrantee(t.Context(), ws, 2002, false, api.Ask{Payer: 2002}) }()
+	<-access.started
+
+	fresh := make(chan error, 1)
+	go func() { fresh <- e.ProveGrantee(t.Context(), ws, 2002, false, api.Ask{Fresh: true}) }()
+	<-access.started
+
+	access.answer(1, github.ErrNoReadAccess)
+
+	if err := <-fresh; !errors.Is(err, api.ErrNotProved) {
+		t.Fatalf("the fresh no answered %v", err)
+	}
+
+	// THE READ'S YES ANSWERS AFTER THE NO: its caller is not told yes.
+	access.answer(0, nil)
+
+	if err := <-read; !errors.Is(err, api.ErrNotProved) {
+		t.Errorf("a yes asked before a newer no answered its caller %v", err)
+	}
+
+	// AND IT WAS NOT KEPT: the next read asks again.
+	next := make(chan error, 1)
+	go func() { next <- e.ProveGrantee(t.Context(), ws, 2002, false, api.Ask{Payer: 2002}) }()
+	<-access.started
+
+	access.answer(2, nil)
+
+	if err := <-next; err != nil {
+		t.Fatalf("the read after a late yes answered %v", err)
+	}
+
+	// A CALLER GIVING UP while its question is asked: the question goes on, its yes is kept,
+	// and the next read is answered from it without asking.
+	short, giveUp := context.WithCancel(t.Context())
+	other := workspace.Workspace{ID: previewWS, Repository: "acme/web", OwnerID: 1001, OrganisationID: 9919,
+		RepositoryID: 8888}
+
+	gaveUp := make(chan error, 1)
+	go func() { gaveUp <- e.ProveGrantee(short, other, 2002, false, api.Ask{Payer: 2002}) }()
+	<-access.started
+
+	giveUp()
+
+	if err := <-gaveUp; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the caller that gave up answered %v", err)
+	}
+
+	access.answer(3, nil)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for !access.kept(e, other) && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+
+	asked := access.count()
+	if err := e.ProveGrantee(t.Context(), other, 2002, false, api.Ask{Payer: 2002}); err != nil ||
+		access.count() != asked {
+		t.Errorf("a read after a question its first caller gave up on answered %v after %d more asks", err,
+			access.count()-asked)
+	}
+}
+
+// kept says e holds a yes for person 2002 reading ws.
+func (g *gatedAccess) kept(e *edgeWorkspaces, ws workspace.Workspace) bool {
+	key := grantProofKey{person: 2002, repository: ws.RepositoryID, organisation: ws.OrganisationID,
+		name: strings.ToLower(ws.Repository)}
+
+	return e.proofs.fresh(key, e.now())
+}
+
+// count is how many questions were asked.
+func (g *gatedAccess) count() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return g.asked
 }

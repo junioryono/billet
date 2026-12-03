@@ -298,3 +298,34 @@ func TestARevocationByALoginTwoPeopleHeldRevokesNeither(t *testing.T) {
 		t.Errorf("the revocation by id left %+v, %v", shares, err)
 	}
 }
+
+// A GRANT IS NAMED BY AN ID OF ITS OWN, made when it is granted, kept by a change of role
+// and never by a revocation followed by a grant, whatever the clock says (#1322).
+func TestAGrantKeepsItsIDThroughAChangeOfRoleAndNotARegrant(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, _ := createWorkspace(t, a, g, "granted")
+	ctx := t.Context()
+
+	knownPerson(t, a, 1002, "hubot")
+
+	first, err := a.ShareWorkspace(ctx, shareOf(ws, 1002, "hubot", workspace.RoleViewer))
+	if err != nil || first.GrantID == "" {
+		t.Fatalf("a share = %+v, %v; want a grant id", first, err)
+	}
+
+	changed, err := a.ShareWorkspace(ctx, shareOf(ws, 1002, "hubot", workspace.RoleCollaborator))
+	if err != nil || changed.GrantID != first.GrantID || changed.Role != workspace.RoleCollaborator {
+		t.Errorf("a change of role = %+v, %v; want grant %s kept", changed, err, first.GrantID)
+	}
+
+	if _, err := a.UnshareWorkspace(ctx, UnshareRequest{WorkspaceID: ws.ID, OwnerID: ws.OwnerID, Actor: "octocat",
+		Kind: workspace.GranteePerson, GranteeID: 1002}); err != nil {
+		t.Fatal(err)
+	}
+
+	again, err := a.ShareWorkspace(ctx, shareOf(ws, 1002, "hubot", workspace.RoleCollaborator))
+	if err != nil || again.GrantID == "" || again.GrantID == first.GrantID {
+		t.Errorf("a grant after a revocation = %+v, %v; want a new grant id, not %s", again, err, first.GrantID)
+	}
+}

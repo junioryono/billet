@@ -491,8 +491,10 @@ func (w WorkspaceTokens) proveGrantee(ctx context.Context, req WorkspaceRequest,
 
 	switch {
 	case role.permission == "none":
-		return ReadProof{}, fmt.Errorf("%w: user %d holds no role on repository %d", refusal, req.UserID,
-			req.RepositoryID)
+		// NO ROLE READS NOTHING EITHER, which a write proof says too: a caller keeping
+		// GitHub's word drops what it held of their reading as well as their writing.
+		return ReadProof{}, fmt.Errorf("%w: %w: user %d holds no role on repository %d", refusal, ErrNoReadAccess,
+			req.UserID, req.RepositoryID)
 	case write && role.permission != "admin" && role.permission != "write":
 		return ReadProof{}, fmt.Errorf("%w: user %d does not hold admin or write on repository %d", ErrNoWriteAccess,
 			req.UserID, req.RepositoryID)

@@ -296,10 +296,22 @@ func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (Wo
 // Attachable is a workspace that runs now which the grant's person may attach a
 // terminal to (#511, ADR-040): their own, whose write access the caller proves again, or
 // one shared with them as a collaborator, GitHub asked again now whether they may write
-// its repository (#1322). The same decision every workspace route makes, and the one
-// attach asks.
+// its repository (#1322), the question counted against their budget. The same decision
+// every workspace route makes, and the one attach asks.
 func (o *WorkspaceOps) Attachable(ctx context.Context, g *webauth.Grant, id string) (Access, *Refusal) {
-	a, refused := o.access(ctx, g, id, workspace.ActionAttach, proveFresh)
+	return o.attachable(ctx, g, id, proveFresh)
+}
+
+// AttachableAgain is Attachable asked of a terminal already open, at its recheck: its
+// question is counted against nobody's budget, which the edge's places and its recheck
+// interval bound, so a budget spent by others never ends a terminal.
+func (o *WorkspaceOps) AttachableAgain(ctx context.Context, g *webauth.Grant, id string) (Access, *Refusal) {
+	return o.attachable(ctx, g, id, proveFreshBounded)
+}
+
+func (o *WorkspaceOps) attachable(ctx context.Context, g *webauth.Grant, id string, fresh asking,
+) (Access, *Refusal) {
+	a, refused := o.access(ctx, g, id, workspace.ActionAttach, fresh)
 	if refused != nil {
 		return Access{}, refused
 	}
@@ -634,7 +646,11 @@ func (a *API) listWorkspaces(w http.ResponseWriter, r *http.Request, g *webauth.
 		return
 	}
 
-	list, refused := WorkspaceList{}, (*Refusal)(nil)
+	var (
+		list    WorkspaceList
+		refused *Refusal
+	)
+
 	if shared == "true" {
 		list, refused = a.workspaces.ListShared(r.Context(), g, all == "true")
 	} else {

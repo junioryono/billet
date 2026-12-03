@@ -164,7 +164,8 @@ func (b *backend) Unshare(_ context.Context, id string, _ api.WorkspaceOwner, ki
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	for i, s := range b.shares[id] {
+	for i := range b.shares[id] {
+		s := b.shares[id][i]
 		if s.Kind == kind && (kind == workspace.GranteeWriters || s.GranteeLogin == login) {
 			b.shares[id] = slices.Delete(b.shares[id], i, i+1)
 

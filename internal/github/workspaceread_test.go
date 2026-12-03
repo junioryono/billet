@@ -97,6 +97,16 @@ func TestAReadAnswerThatContradictsItselfIsUndecided(t *testing.T) {
 func TestAGranteesWriteIsProvedOnEveryFlag(t *testing.T) {
 	t.Parallel()
 
+	// NO ROLE AT ALL is a refusal to write that says reading is refused too.
+	none := newWorkspacesFake(t)
+	none.perm = map[string]any{"permission": "none", "user": map[string]any{"id": fakeUserID,
+		"permissions": map[string]any{"pull": false, "push": false}}}
+
+	if _, err := none.tokens(t, OrganizationTarget("acme")).ProveGranteeWrite(t.Context(), adaOnWidgets); !errors.Is(err,
+		ErrNoWriteAccess) || !errors.Is(err, ErrNoReadAccess) {
+		t.Errorf("no role at all: %v, want both ErrNoWriteAccess and ErrNoReadAccess", err)
+	}
+
 	for role, want := range map[string]string{"admin": "yes", "write": "yes", "read": "no"} {
 		f := newWorkspacesFake(t)
 		f.perm = map[string]any{"permission": role, "user": map[string]any{"id": fakeUserID,
@@ -107,7 +117,7 @@ func TestAGranteesWriteIsProvedOnEveryFlag(t *testing.T) {
 		switch {
 		case want == "yes" && err != nil:
 			t.Errorf("role %s: %v", role, err)
-		case want == "no" && (!errors.Is(err, ErrNoWriteAccess) || Undecided(err)):
+		case want == "no" && (!errors.Is(err, ErrNoWriteAccess) || errors.Is(err, ErrNoReadAccess) || Undecided(err)):
 			t.Errorf("role %s: %v, want ErrNoWriteAccess", role, err)
 		}
 	}

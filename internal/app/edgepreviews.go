@@ -173,6 +173,8 @@ func (p *edgePreviews) Target(ctx context.Context, id string, g *webauth.Grant) 
 		a, refused := p.ops.Access(ctx, g, id, workspace.ActionView)
 
 		switch {
+		case api.Unasked(refused):
+			return edge.PreviewTarget{}, edge.ErrUnasked
 		case refused != nil && (refused.Status == http.StatusNotFound || refused.Status == http.StatusForbidden ||
 			refused.Status == http.StatusNotImplemented):
 			return edge.PreviewTarget{}, edge.ErrNoWorkspace
@@ -194,6 +196,41 @@ func (p *edgePreviews) Target(ctx context.Context, id string, g *webauth.Grant) 
 	}
 
 	return t, nil
+}
+
+// Retarget is t's workspace as g's person may still preview it on the very grant t was
+// opened on, its grantee proved again by the API's decision (#1322); the owner's binding
+// is the owner's.
+func (p *edgePreviews) Retarget(ctx context.Context, t edge.PreviewTarget, g *webauth.Grant,
+) (edge.PreviewTarget, error) {
+	if t.Basis == edge.BasisOwner || p.ops == nil {
+		return p.Target(ctx, t.Workspace, g)
+	}
+
+	a, refused := p.ops.AccessOn(ctx, g, t.Workspace, workspace.ActionView, workspace.GranteeKind(t.ShareVia),
+		t.ShareVersion)
+
+	switch {
+	case api.Unasked(refused):
+		return edge.PreviewTarget{}, edge.ErrUnasked
+	case refused != nil && (refused.Status == http.StatusNotFound || refused.Status == http.StatusForbidden ||
+		refused.Status == http.StatusNotImplemented):
+		return edge.PreviewTarget{}, edge.ErrNoWorkspace
+	case refused != nil:
+		return edge.PreviewTarget{}, fmt.Errorf("whether a person may still preview workspace %s could not be told: %s",
+			t.Workspace, refused.Message)
+	}
+
+	ws := a.Workspace
+	out := edge.PreviewTarget{Workspace: ws.ID, Repository: ws.Repository, OwnerID: ws.OwnerID,
+		Compute: ws.CurrentCompute, Ports: p.ports(ws), Person: a.Person, Basis: a.Basis,
+		ShareVia: string(a.Via), ShareVersion: a.Version, ProvedWriter: a.ProvedWriter}
+
+	if ws.State != workspace.StateRunning || ws.CurrentCompute == "" {
+		return out, edge.ErrWorkspaceNotRunning
+	}
+
+	return out, nil
 }
 
 // Bind is ctx ending also once t's compute is no longer the workspace's, it stops
@@ -413,9 +450,15 @@ func (p *edgePreviews) readOpen(ctx context.Context, shares bool,
 
 		var a answer
 
-		a.open, a.err = p.a.OpenWorkspaces(read)
-		if a.err == nil && shares {
+		// THE SHARES FIRST, THEN THE WORKSPACES: a workspace that ended between the two reads
+		// is read as ended, never as one still open whose shares were taken away, which
+		// would tell a terminal its authorisation ended rather than its workspace.
+		if shares {
 			a.shares, a.err = p.a.OpenWorkspaceShares(read)
+		}
+
+		if a.err == nil {
+			a.open, a.err = p.a.OpenWorkspaces(read)
 		}
 
 		// THE SLOT FIRST, so the next tick never finds it taken by a read that answered.

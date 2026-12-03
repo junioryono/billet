@@ -1092,8 +1092,12 @@ func TestACollaboratorsTerminalHoldsTwoPlaces(t *testing.T) {
 		ar.source.shared = shared
 
 		stream, resp, err := ar.dial(nil)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+
 		if err != nil {
-			t.Fatalf("shared %t: the attach: %v (%v)", shared, err, resp)
+			t.Fatalf("shared %t: the attach: %v", shared, err)
 		}
 
 		want := 1
@@ -1118,6 +1122,9 @@ func TestACollaboratorsTerminalHoldsTwoPlaces(t *testing.T) {
 		}
 
 		stream, resp, err := ar.dial(nil)
+		if resp != nil && resp.Body != nil && !shared {
+			_ = resp.Body.Close()
+		}
 
 		switch {
 		case !shared && err != nil:

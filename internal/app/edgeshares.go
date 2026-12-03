@@ -9,12 +9,13 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
-	"golang.org/x/sync/singleflight"
 )
 
 // A workspace's shares as the API's backend keeps and proves them (#1322): the rows are
@@ -26,6 +27,9 @@ import (
 // before it is rechecked (ADR-036's authorization_recheck default). Only a yes is kept;
 // a refusal and could-not-tell are asked again every time.
 const grantProofLife = 5 * time.Minute
+
+// grantProofBound bounds one question of GitHub that several requests share.
+const grantProofBound = 30 * time.Second
 
 // grantProofsHeld bounds the proofs kept at once; past it, those whose every answer is
 // older than grantProofLife are forgotten first, which answer nothing, and only then the
@@ -72,6 +76,14 @@ type grantProofs struct {
 	asking singleflight.Group
 }
 
+// stands says no no was heard for k after asked: a yes asked then is still GitHub's word.
+func (p *grantProofs) stands(k grantProofKey, asked time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return asked.After(p.held[k].no)
+}
+
 // fresh says GitHub said yes for k less than grantProofLife before now, and has not said
 // no since.
 func (p *grantProofs) fresh(k grantProofKey, now time.Time) bool {
@@ -86,8 +98,9 @@ func (p *grantProofs) fresh(k grantProofKey, now time.Time) bool {
 // keep records GitHub's answer for k, asked at asked, and answers whether it stands: a
 // yes only when no no was heard after it was asked, so an older ask that answers late never
 // restores, or answers its own caller with, what a newer refusal took away; a no takes away
-// every yes asked before it, and a no to reading takes away a yes to writing too.
-func (p *grantProofs) keep(k grantProofKey, asked time.Time, yes bool) bool {
+// every yes asked before it, and a no to reading (noRead, which a write proof's refusal of
+// a person with no role says too) takes away a yes to writing and to reading both.
+func (p *grantProofs) keep(k grantProofKey, asked time.Time, yes, noRead bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -128,10 +141,10 @@ func (p *grantProofs) keep(k grantProofKey, asked time.Time, yes bool) bool {
 	}
 
 	keys := []grantProofKey{k}
-	if !k.write {
-		writing := k
-		writing.write = true
-		keys = append(keys, writing)
+	if noRead || !k.write {
+		reading, writing := k, k
+		reading.write, writing.write = false, true
+		keys = []grantProofKey{reading, writing}
 	}
 
 	for _, key := range keys {
@@ -192,6 +205,8 @@ func (e *edgeWorkspaces) ResolveGrantee(ctx context.Context, ws workspace.Worksp
 	switch {
 	case err == nil:
 		return id, nil
+	case errors.Is(err, ErrWorkspacesAppAmbiguous):
+		return 0, err
 	case errors.Is(err, workspacectl.ErrNoWriteProof):
 		return 0, refuseNoGranteeProof
 	case errors.Is(err, github.ErrNotCovered) || errors.Is(err, github.ErrOutsideTarget) ||
@@ -218,7 +233,9 @@ func (e *edgeWorkspaces) ProveGrantee(ctx context.Context, ws workspace.Workspac
 		name: strings.ToLower(ws.Repository), write: write}
 
 	if ask.Fresh {
-		return e.prove(ctx, ws, key, ask.Payer)
+		_, err := e.prove(ctx, ws, key, ask.Payer)
+
+		return err
 	}
 
 	if ws.RepositoryID > 0 && e.proofs.fresh(key, e.now()) {
@@ -228,25 +245,65 @@ func (e *edgeWorkspaces) ProveGrantee(ctx context.Context, ws workspace.Workspac
 	flight := fmt.Sprintf("%d/%d/%d/%s/%t/%d", key.person, key.repository, key.organisation, key.name, key.write,
 		ask.Payer)
 
-	// THE QUESTION OUTLIVES NO ONE ASKING IT: each caller waits only as long as its own
-	// context, and the first caller's bounds GitHub's answer.
+	// THE QUESTION IS NO ONE CALLER'S: it runs on a bound of its own, so the first caller
+	// giving up never answers the others with its cancellation, and each caller waits only
+	// as long as its own context. A panic in it is could-not-tell to everyone waiting, never
+	// a crash of the process, which a goroutine of singleflight's would otherwise be.
 	result := e.proofs.asking.DoChan(flight, func() (any, error) {
-		return nil, e.prove(ctx, ws, key, ask.Payer)
+		return e.shared(ctx, ws, key, ask.Payer)
 	})
 
 	select {
 	case r := <-result:
+		// A YES SHARED WITH THIS CALLER STANDS ONLY WHILE NO NEWER NO WAS HEARD: one may have
+		// been between GitHub's answer and this caller's reading it.
+		asked, ok := r.Val.(time.Time)
+		if r.Err == nil && ok && !asked.IsZero() && !e.proofs.stands(key, asked) {
+			return fmt.Errorf("%w: GitHub refused GitHub user %d after it was asked", api.ErrNotProved, person)
+		}
+
 		return r.Err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-// prove asks GitHub about key, counted against payer (nobody for 0), and keeps its yes or
-// its no.
-func (e *edgeWorkspaces) prove(ctx context.Context, ws workspace.Workspace, key grantProofKey, payer int64) error {
+// shared is the question several callers share: answered from what is kept if it was
+// answered while this caller waited to ask, so nothing is asked or paid for twice; else
+// asked on a bound of its own. A panic in it is could-not-tell to everyone waiting.
+func (e *edgeWorkspaces) shared(ctx context.Context, ws workspace.Workspace, key grantProofKey, payer int64,
+) (any, error) {
+	var (
+		asked time.Time
+		err   error
+	)
+
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				asked, err = time.Time{}, fmt.Errorf("a grantee's proof panicked: %v", r)
+			}
+		}()
+
+		if e.proofs.fresh(key, e.now()) {
+			return
+		}
+
+		asking, cancel := context.WithTimeout(context.WithoutCancel(ctx), grantProofBound)
+		defer cancel()
+
+		asked, err = e.prove(asking, ws, key, payer)
+	}()
+
+	return asked, err
+}
+
+// prove asks GitHub about key, counted against payer (nobody for 0), keeps its yes or its
+// no, and answers when it asked.
+func (e *edgeWorkspaces) prove(ctx context.Context, ws workspace.Workspace, key grantProofKey, payer int64,
+) (time.Time, error) {
 	if payer != 0 && !e.proofs.spend(payer, e.now) {
-		return api.ErrTooManyProofs
+		return time.Time{}, api.ErrTooManyProofs
 	}
 
 	asked := e.now()
@@ -255,18 +312,18 @@ func (e *edgeWorkspaces) prove(ctx context.Context, ws workspace.Workspace, key 
 	err := e.req.ProveGrantee(ctx, ws, person, write)
 
 	switch {
-	case err == nil && e.proofs.keep(key, asked, true):
-		return nil
+	case err == nil && e.proofs.keep(key, asked, true, false):
+		return asked, nil
 	case err == nil:
 		// A NEWER NO WAS HEARD WHILE THIS WAS ASKED: GitHub's latest word stands.
-		return fmt.Errorf("%w: GitHub refused GitHub user %d after it was asked", api.ErrNotProved, person)
+		return asked, fmt.Errorf("%w: GitHub refused GitHub user %d after it was asked", api.ErrNotProved, person)
 	case grantRefused(err):
-		e.proofs.keep(key, asked, false)
+		e.proofs.keep(key, asked, false, errors.Is(err, github.ErrNoReadAccess))
 
-		return fmt.Errorf("%w: %w", api.ErrNotProved, err)
+		return asked, fmt.Errorf("%w: %w", api.ErrNotProved, err)
 	}
 
-	return err
+	return asked, err
 }
 
 // grantRefused says a grantee's proof failed for a reason that is an answer: GitHub's
@@ -274,7 +331,8 @@ func (e *edgeWorkspaces) prove(ctx context.Context, ws workspace.Workspace, key 
 // whose ids were never recorded. Anything else is could-not-tell.
 func grantRefused(err error) bool {
 	switch {
-	case github.Undecided(err):
+	// WHICH APP TO ASK IS THE CONFIGURATION'S AMBIGUITY, which says nothing of the person.
+	case github.Undecided(err), errors.Is(err, ErrWorkspacesAppAmbiguous):
 		return false
 	case errors.Is(err, github.ErrNoWriteAccess), errors.Is(err, github.ErrNoReadAccess),
 		errors.Is(err, github.ErrNotCovered), errors.Is(err, github.ErrOutsideTarget),

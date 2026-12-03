@@ -73,6 +73,8 @@ func (f *fakeWorkspaces) ResolveGrantee(_ context.Context, _ workspace.Workspace
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	f.share().paid = append(f.share().paid, "resolve "+login+" payer owner")
+
 	if id, ok := f.share().logins[login]; ok {
 		return id, nil
 	}
@@ -138,7 +140,8 @@ func (f *fakeWorkspaces) Unshare(_ context.Context, id string, owner api.Workspa
 	s := f.share()
 	s.unshared = append(s.unshared, id+" "+string(kind)+" "+login+" by "+owner.Login)
 
-	for i, sh := range s.shares[id] {
+	for i := range s.shares[id] {
+		sh := s.shares[id][i]
 		if sh.Kind == kind && (kind == workspace.GranteeWriters || (githubID > 0 && sh.GranteeID == githubID) ||
 			(login != "" && strings.EqualFold(sh.GranteeLogin, login))) {
 			s.shares[id] = slices.Delete(s.shares[id], i, i+1)
@@ -504,7 +507,7 @@ func TestAShareIsPaidForByItsOwner(t *testing.T) {
 		t.Fatalf("a share: %d %s", code, body)
 	}
 
-	if want := []string{"write 1001 fresh payer 1001", "read 2002 fresh payer 1001"}; !slices.Equal(ws.sharing.paid,
+	if want := []string{"write 1001 fresh payer 1001", "resolve hubot payer owner", "read 2002 fresh payer 1001"}; !slices.Equal(ws.sharing.paid,
 		want) {
 		t.Errorf("the share's questions were paid as %q, want %q", ws.sharing.paid, want)
 	}

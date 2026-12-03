@@ -73,7 +73,7 @@ func (b *browser) api(p signedIn, method, path, body string) reply {
 
 	if method != http.MethodGet {
 		req.Header.Set("Origin", b.origin)
-		req.Header.Set("X-Billet-CSRF", p.csrf.Value)
+		req.Header.Set("X-Billet-Csrf", p.csrf.Value)
 	}
 
 	req.AddCookie(p.session)
@@ -203,19 +203,17 @@ func TestASharedWorkspaceIsSeenAndAttachedByRoleUntilRevoked(t *testing.T) {
 		if r.URL.Path == "/events" {
 			w.WriteHeader(http.StatusOK)
 
-			for {
-				if _, err := io.WriteString(w, "pong\n"); err != nil {
-					return
-				}
-
-				if err := http.NewResponseController(w).Flush(); err != nil {
-					return
-				}
-
-				<-r.Context().Done()
-
+			if _, err := io.WriteString(w, "pong\n"); err != nil {
 				return
 			}
+
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
+
+			<-r.Context().Done()
+
+			return
 		}
 
 		_, _ = io.WriteString(w, "workspace "+ws.ID+" says "+r.URL.Path) //nolint:errcheck // the browser reads it
@@ -312,8 +310,12 @@ func TestASharedWorkspaceIsSeenAndAttachedByRoleUntilRevoked(t *testing.T) {
 	_ = refused.Body.Close()
 
 	// THE COLLABORATOR ATTACHES.
-	terminal, _, err := websocket.Dial(t.Context(), attachURL, "billet.attach.v1",
+	terminal, upgraded, err := websocket.Dial(t.Context(), attachURL, "billet.attach.v1",
 		http.Header{"Cookie": {monalisa.session.String()}}, dialer)
+	if upgraded != nil && upgraded.Body != nil {
+		_ = upgraded.Body.Close()
+	}
+
 	if err != nil {
 		t.Fatalf("the collaborator's attach: %v", err)
 	}

@@ -119,6 +119,12 @@ func (f *fakeSource) Target(_ context.Context, ws string, g *webauth.Grant) (Pre
 	return t, err
 }
 
+// Retarget answers as Target does, the grant the test's target names: the fake's one
+// workspace stands on whatever grant the test set.
+func (f *fakeSource) Retarget(ctx context.Context, t PreviewTarget, g *webauth.Grant) (PreviewTarget, error) {
+	return f.Target(ctx, t.Workspace, g)
+}
+
 func (f *fakeSource) Bind(ctx context.Context, t PreviewTarget) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
 
