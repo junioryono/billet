@@ -20,8 +20,9 @@ import (
 
 // The frames an exchange begins with.
 const (
-	frameSet  = "set"
-	frameHome = "home"
+	frameSet   = "set"
+	frameHome  = "home"
+	frameToken = "token"
 )
 
 // maxHomeFrame bounds a home's document: a few hundred bytes of a subvolume, its

@@ -231,8 +231,8 @@ func (p *Provider) launchWorkspaceOnce(
 		// THE RESTORE ATTACHES NOTHING: its VMM's slots are the golden's empty
 		// placeholders, and the checkout replaces one below.
 		// NOR IS IT HANDED A CREDENTIAL: it runs before the fork is proved unique, and its
-		// metadata names what is delivered by kind alone (#1001); the token is merged once
-		// the fork is recorded proved and released, below.
+		// metadata names what is delivered by kind alone (#1001); the token is pushed to its
+		// receiver once the fork is recorded proved and released, below (#1191).
 		restore := spec
 		ws := *spec.Workspace
 		ws.Volume = ""
@@ -294,9 +294,12 @@ func (p *Provider) launchWorkspaceOnce(
 		// proved and held at its checkout, it is asked again, never ended and answered as one
 		// that started nothing, which would end the workspace's create over a receiver's
 		// hiccup. NOR ONE WHOSE CLONE COULD NOT BE ASKED FOR (#1150): its checkout is not yet
-		// marked, and it is asked again, as one whose secrets were not answered is.
+		// marked, and it is asked again, as one whose secrets were not answered is. NOR ONE
+		// WHOSE TOKEN WAS NOT ANSWERED (#1191): its checkout is marked by then, and it is asked
+		// again.
 		if errors.Is(err, errNotThisWorkspace) || errors.Is(err, errSecretsUnanswered) ||
-			errors.Is(err, errHomeUnanswered) || errors.Is(err, errCloneUnasked) || errors.Is(err, errViewUnattached) {
+			errors.Is(err, errHomeUnanswered) || errors.Is(err, errCloneUnasked) || errors.Is(err, errViewUnattached) ||
+			errors.Is(err, errTokenUnanswered) {
 			return nil, err
 		}
 
@@ -522,6 +525,14 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 		return errNeverProved
 	}
 
+	// A GUEST WHOSE RECEIVER HOLDS NO TOKEN IS REFUSED ONE BEFORE ANYTHING IS HANDED TO IT
+	// (#1191): its helper reads the token from its metadata, which no token reaches any
+	// more, so it could never clone or push. Refused while its checkout is unmarked, it is
+	// ended, and its golden must be built again.
+	if deliveries.RepositoryToken != nil && !res.Unique.receivesToken() {
+		return fmt.Errorf("firecracker: %s: %w", name, errTokenUnsupported)
+	}
+
 	// ITS NAMESPACE AS ITS RECORD SAYS, OPEN, BEFORE IT IS GIVEN ITS CHECKOUT: a launch
 	// whose open failed after the release, and whose unwind could not end the fork, left
 	// it running held, and the launch asked again finds it so (#1070).
@@ -687,9 +698,9 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 	// THE DELIVERY STAGE'S CREDENTIALS, BEFORE THE GUEST IS TOLD ITS CHECKOUT (#1001): the
 	// fork was checked proved unique and released above, under this hold of the lease's
 	// lock, and its agent touches nothing of the workspace until checkout-bytes, so a token
-	// is in place before anything could ask for it. A merge that fails is could-not-tell:
-	// the checkout is marked, so the fork is left running, and the launch asked again
-	// delivers it again.
+	// is in its receiver before anything could ask for it (#1191). A push that is not
+	// answered is could-not-tell: the checkout is marked, so the fork is left running, and
+	// the launch asked again delivers it again.
 	if tok := deliveries.RepositoryToken; tok != nil {
 		if err := p.repositoryTokenLocked(ctx, j, res, workspaceID, *tok); err != nil {
 			return err

@@ -46,11 +46,11 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Replacing a drive writes its device back before the VMM answers, so a detach flushes first.**
 - **A workspace's checkout replaces cache slot 0 after the restore, and the guest is told only once the slot holds it.**
 - **A workspace's home is pushed to its guest's root receiver, which mounts it, only once its fork is recorded proved unique and released and before `checkout-bytes` (#513).**
-- **A running guest's repository token is replaced through the same merge (#512).**
+- **A running guest's repository token is replaced by a push to its root receiver, never its metadata (#512, #1191).**
 - **A running workspace's secrets are pushed over vsock to the receiver its hold started, before `checkout-bytes`, and never through a relayed stream (#1008).**
 - **A create's clone is asked in the guest's metadata before its checkout is marked, of the repository the jail recorded, and what became of it is read from the guest's own service, never relayed (#1150).**
 - **A view is a snapshot taken under the source guest's hold, proved by time and by the guest's answer after it; a fork is given its own clone of it in slot 1 before its checkout is marked, only for the view's owner by GitHub's ids, and lets go of it once its guest's copy has ended (#1150, `view.go`).**
-- **A workspace's repository token is merged only after its fork is recorded proved unique and released, and before its guest is told its checkout (#1001).**
+- **A workspace's repository token is pushed only after its fork is recorded proved unique and released, and before its guest is told its checkout, and a fork of a golden older than barrier revision 6 is given none (#1001, #1191).**
 - **A browser session is a workspace's restore without a workspace's data (#1022, `browserhost.go`).**
 - **A workspace's removal without discard freezes its checkout through its guest, pauses the VMM while the freeze is proved held, and only then stops it, or resumes it (#1039, `checkout.go`).**
 - **The claims lock is waited for within its caller's context, never past it (#1266).**

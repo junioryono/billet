@@ -43,6 +43,13 @@ type fakeReceiver struct {
 	homeSignalled []bool
 	homeReleased  []bool
 	homeAnswer    func([]byte) guestsecrets.HomeAnswer
+	// tokens are the repository tokens' documents pushed (#1191), with what the guest had
+	// been told and whether it was released at each; tokenAnswer answers them, nil holding
+	// each.
+	tokens         [][]byte
+	tokenSignalled []bool
+	tokenReleased  []bool
+	tokenAnswer    func([]byte) guestsecrets.TokenAnswer
 }
 
 func (f *fakeReceiver) dial(_ context.Context, _ string) (io.ReadWriteCloser, error) {
@@ -109,12 +116,49 @@ func (f *fakeReceiver) dial(_ context.Context, _ string) (io.ReadWriteCloser, er
 			}
 
 			return guestsecrets.HomeAnswer{Outcome: guestsecrets.Mounted}
+		}, Token: func(doc []byte) guestsecrets.TokenAnswer {
+			told, released := state()
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			f.tokens = append(f.tokens, slices.Clone(doc))
+			f.tokenSignalled = append(f.tokenSignalled, told)
+			f.tokenReleased = append(f.tokenReleased, released)
+
+			if f.tokenAnswer != nil {
+				return f.tokenAnswer(doc)
+			}
+
+			return guestsecrets.TokenAnswer{Outcome: guestsecrets.Held}
 		}}); err != nil {
 			return
 		}
 	}()
 
 	return node, nil
+}
+
+// answerTokens makes answer the receiver's answer to every token from now on, nil holding
+// each.
+func (f *fakeReceiver) answerTokens(answer func([]byte) guestsecrets.TokenAnswer) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.tokenAnswer = answer
+}
+
+// heldTokens are the token documents the receiver was handed, in order.
+func (f *fakeReceiver) heldTokens() [][]byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return slices.Clone(f.tokens)
+}
+
+// refuseTokens is a receiver that could not write a token to its store.
+func refuseTokens([]byte) guestsecrets.TokenAnswer {
+	return guestsecrets.TokenAnswer{Outcome: guestsecrets.TokenRefused, Reason: guestsecrets.TokenReasonStore}
 }
 
 // dialled is how many times the receiver was dialled.
@@ -149,7 +193,7 @@ func receiverOn(t *testing.T, h *harness) (*fakeReceiver, func(spec provider.Spe
 	)
 
 	r := &fakeReceiver{vmm: func() *fakeVMM { mu.Lock(); defer mu.Unlock(); return vmm }, hold: h.hold}
-	h.p.secretsDialer = r.dial
+	h.receiver, h.p.secretsDialer = r, r.dial
 
 	launch := func(spec provider.Spec) (*provider.Instance, error) {
 		h.mu.Lock()

@@ -356,14 +356,18 @@ func (s *Store) write(set Set) error {
 	return s.swap(next)
 }
 
-// swap makes next the set held, in one exchange where the filesystem offers one, and
-// overwrites and removes what was held.
+// swap makes next the set held (exchangeDir).
 func (s *Store) swap(next string) error {
-	held := filepath.Join(s.Root, setName)
+	return exchangeDir(next, filepath.Join(s.Root, setName), filepath.Join(s.Root, oldName))
+}
 
+// exchangeDir makes the directory next the one at held, in one exchange where the filesystem
+// offers one, and overwrites and removes what was held; old is where a filesystem without
+// one moves it aside first.
+func exchangeDir(next, held, old string) error {
 	if _, err := os.Lstat(held); errors.Is(err, os.ErrNotExist) {
 		if err := os.Rename(next, held); err != nil {
-			return fmt.Errorf("guestsecrets: hold the set: %w", err)
+			return fmt.Errorf("guestsecrets: hold %s: %w", filepath.Base(held), err)
 		}
 
 		return nil
@@ -372,29 +376,74 @@ func (s *Store) swap(next string) error {
 	// ONE EXCHANGE, which ramfs on the guest's 6.1.155 kernel takes (measured 2026-12-01).
 	err := unix.Renameat2(unix.AT_FDCWD, next, unix.AT_FDCWD, held, unix.RENAME_EXCHANGE)
 	if errors.Is(err, unix.EINVAL) {
-		// NO EXCHANGE ON THIS FILESYSTEM: the held set is moved aside and the next takes its
+		// NO EXCHANGE ON THIS FILESYSTEM: what is held is moved aside and the next takes its
 		// place, so a link reaches nothing for that moment, and never an old value.
-		old := filepath.Join(s.Root, oldName)
 		if err := wipe(old); err != nil {
 			return err
 		}
 
 		if err := os.Rename(held, old); err != nil {
-			return fmt.Errorf("guestsecrets: move the held set aside: %w", err)
+			return fmt.Errorf("guestsecrets: move the held %s aside: %w", filepath.Base(held), err)
 		}
 
 		if err := os.Rename(next, held); err != nil {
-			return fmt.Errorf("guestsecrets: hold the set: %w", err)
+			return fmt.Errorf("guestsecrets: hold %s: %w", filepath.Base(held), err)
 		}
 
 		return wipe(old)
 	}
 
 	if err != nil {
-		return fmt.Errorf("guestsecrets: exchange the held set for the next: %w", err)
+		return fmt.Errorf("guestsecrets: exchange the held %s for the next: %w", filepath.Base(held), err)
 	}
 
 	return wipe(next)
+}
+
+// The names a token being replaced takes beside the one held (tokenDir).
+const (
+	tokenNextName = tokenDir + ".next"
+	tokenOldName  = tokenDir + ".old"
+)
+
+// HoldToken holds a repository token's document in place of the one held, the receiver's
+// answer: written beside it as the workspace user's, read-only, then exchanged with it,
+// and the old one overwritten and removed, as a set is (#1191). The document is the
+// handler's to judge; nothing of it is logged.
+func (s *Store) HoldToken(document []byte) TokenAnswer {
+	unlock, err := s.lock()
+	if err != nil {
+		s.Log.Warn("could not open the secrets' store", "error", err)
+
+		return TokenAnswer{Outcome: TokenRefused, Reason: TokenReasonStore}
+	}
+	defer unlock()
+
+	// NOTHING OF AN EARLIER TOKEN REMAINS BESIDE THE ONE HELD before another is written.
+	if err := s.sweep(); err != nil {
+		s.Log.Warn("could not overwrite what an earlier set or token left", "error", err)
+
+		return TokenAnswer{Outcome: TokenRefused, Reason: TokenReasonStore}
+	}
+
+	next := filepath.Join(s.Root, tokenNextName)
+
+	err = os.Mkdir(next, 0o711)
+	if err == nil {
+		err = s.writeValue(filepath.Join(next, TokenFile), document)
+	}
+
+	if err == nil {
+		err = exchangeDir(next, filepath.Join(s.Root, tokenDir), filepath.Join(s.Root, tokenOldName))
+	}
+
+	if err != nil {
+		s.Log.Warn("could not hold the repository token", "error", err)
+
+		return TokenAnswer{Outcome: TokenRefused, Reason: TokenReasonStore}
+	}
+
+	return TokenAnswer{Outcome: Held}
 }
 
 // writeValue writes a value the workspace user reads and nobody writes.
@@ -561,9 +610,9 @@ const maxWiped = max(workspacesecret.MaxFileValue, workspacesecret.MaxEnvironmen
 // asideName prefixes a set an earlier wipe could not finish, moved aside.
 const asideName = "aside."
 
-// sweep overwrites and removes every set the store holds beside the one held: the next
-// set a failed write left, the old one a move left, and any moved aside by an earlier
-// billet. An error is something that remains.
+// sweep overwrites and removes every set and token the store holds beside the ones held:
+// the next a failed write left, the old one a move left, and any set moved aside by an
+// earlier billet. An error is something that remains.
 func (s *Store) sweep() error {
 	entries, err := os.ReadDir(s.Root)
 	if err != nil {
@@ -573,7 +622,8 @@ func (s *Store) sweep() error {
 	var errs []error
 
 	for _, e := range entries {
-		if name := e.Name(); name == nextName || name == oldName || strings.HasPrefix(name, asideName) {
+		if name := e.Name(); name == nextName || name == oldName || name == tokenNextName || name == tokenOldName ||
+			strings.HasPrefix(name, asideName) {
 			errs = append(errs, wipe(filepath.Join(s.Root, name)))
 		}
 	}

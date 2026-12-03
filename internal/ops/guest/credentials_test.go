@@ -8,8 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,35 +21,6 @@ import (
 	"github.com/junioryono/billet/internal/agentguest"
 	"github.com/junioryono/billet/internal/guestsecrets"
 )
-
-// metadataServing answers as a V2 metadata service holding values under billet/.
-func metadataServing(t *testing.T, values map[string]string) string {
-	t.Helper()
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPut && r.URL.Path == "/latest/api/token" {
-			if _, err := w.Write([]byte("tok")); err != nil {
-				t.Errorf("answer a token: %v", err)
-			}
-
-			return
-		}
-
-		v, ok := values[strings.TrimPrefix(r.URL.Path, "/latest/meta-data/billet/")]
-		if r.Header.Get("X-Metadata-Token") != "tok" || !ok {
-			w.WriteHeader(http.StatusNotFound)
-
-			return
-		}
-
-		if _, err := w.Write([]byte(v)); err != nil {
-			t.Errorf("answer a key: %v", err)
-		}
-	}))
-	t.Cleanup(srv.Close)
-
-	return srv.URL
-}
 
 // A HOME IS UNMOUNTED BY ITS COMMAND, AND MOUNTED BY NOTHING BUT THE RECEIVER: the
 // command that read one from the metadata service is gone (ADR-043).

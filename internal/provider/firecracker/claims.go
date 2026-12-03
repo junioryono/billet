@@ -583,6 +583,12 @@ func (u *uniqueRecord) receivesHome() bool {
 	return u != nil && guesthold.ReceivesHome(u.Barrier)
 }
 
+// receivesToken reports whether the fork's proof says its guest's receiver holds the
+// workspace's repository token (#1191).
+func (u *uniqueRecord) receivesToken() bool {
+	return u != nil && guesthold.ReceivesToken(u.Barrier)
+}
+
 // proved reports whether u is a whole proof: present, every digest in it as the hold
 // writes one.
 func (u *uniqueRecord) proved() bool {

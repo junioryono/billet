@@ -110,3 +110,22 @@ func TestAGuestForksFromTheRevisionThatHoldsAndCopies(t *testing.T) {
 		}
 	}
 }
+
+// A REPOSITORY TOKEN IS HELD BY THE RECEIVER FROM REVISION 6 (#1191): a guest of the
+// revision before reads its token from its metadata, which no token reaches any more, so its
+// node gives it none; this billet's guest holds one.
+func TestAGuestHoldsItsTokenFromTheRevisionThatReceivesIt(t *testing.T) {
+	t.Parallel()
+
+	if BarrierRevision < TokenRevision {
+		t.Fatalf("this billet's barrier is revision %d, below the token's %d, which its guest runs", BarrierRevision,
+			TokenRevision)
+	}
+
+	for revision, holds := range map[int]bool{MinBarrierRevision: false, SecretsRevision: false, HomesRevision: false,
+		ForkRevision: false, TokenRevision: true, TokenRevision + 1: true} {
+		if ReceivesToken(revision) != holds {
+			t.Errorf("a guest of revision %d holds its token: %t, want %t", revision, ReceivesToken(revision), holds)
+		}
+	}
+}

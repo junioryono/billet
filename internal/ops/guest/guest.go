@@ -39,6 +39,7 @@ import (
 	"github.com/junioryono/billet/internal/guestattach"
 	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/guesthold"
+	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/guestunique"
 	"github.com/junioryono/billet/internal/version"
 )
@@ -295,6 +296,10 @@ const (
 var errNoRepositoryToken = errors.New("this guest was given no repository token, so nothing is offered for " +
 	"the repository")
 
+// maxHeldToken bounds the token's document as the helper reads it: what the receiver
+// takes (guestsecrets' frame), and no more.
+const maxHeldToken = 8 << 10
+
 // repositoryToken is `billet guest repository-token`: git's credential helper for
 // the workspace's repository, configured as
 //
@@ -303,14 +308,16 @@ var errNoRepositoryToken = errors.New("this guest was given no repository token,
 // git runs it with `get`, `store` or `erase` and its description of the credential
 // on stdin; only `get` answers, and only for https://github.com and the token's
 // repository. --format token prints the bare token instead, for GH_TOKEN. The token
-// is read fresh from the metadata service on every call, so one its node replaced is
-// the one printed.
-func repositoryToken(ctx context.Context, env cli.Env, args []string) error {
+// is read fresh on every call from where the guest's secrets' receiver holds it, the
+// workspace user's alone (#1191), so one its node replaced is the one printed; never from
+// the guest's metadata, which every process in the guest reads.
+func repositoryToken(_ context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest repository-token", env.Stdout)
 	format := fs.String("format", formatGitCredential, "how to answer: "+formatGitCredential+
 		" (git's credential helper protocol, the operation as the argument) or "+formatToken+
 		" (the bare token on one line)")
-	metadata := fs.String("metadata-url", agentguest.DefaultMMDS, "where the guest's metadata service answers")
+	secretsRoot := fs.String("secrets", guestsecrets.DefaultRoot, "the store the guest's secrets' receiver holds "+
+		"the token in")
 
 	if err := cli.ParseWithArgs(fs, args, 1); err != nil {
 		return err
@@ -346,9 +353,9 @@ func repositoryToken(ctx context.Context, env cli.Env, args []string) error {
 			return err
 		}
 
-		// A REQUEST FOR ANYWHERE ELSE IS ANSWERED WITH NOTHING, before the metadata
-		// service is asked, so git asks its next helper; and one that names no
-		// repository is told how to configure git, without asking it either.
+		// A REQUEST FOR ANYWHERE ELSE IS ANSWERED WITH NOTHING, before the token is
+		// read, so git asks its next helper; and one that names no repository is told how
+		// to configure git, without reading it either.
 		if !req.ForGitHub() {
 			return nil
 		}
@@ -360,10 +367,10 @@ func repositoryToken(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("--format is %s or %s", formatGitCredential, formatToken)
 	}
 
-	doc, err := agentguest.MMDS{Base: *metadata}.Read(ctx, agentauth.MetadataRepositoryToken)
+	tok, err := heldToken(guestsecrets.TokenPath(*secretsRoot))
 
 	switch {
-	case errors.Is(err, agentguest.ErrNotSent):
+	case errors.Is(err, os.ErrNotExist):
 		// A GUEST GIVEN NO TOKEN IS REFUSED, NEVER PASSED ON: git skips a helper that
 		// fails and asks its next one or the terminal, so it is told to quit, and no
 		// other credential answers for this repository (#976, #1001).
@@ -375,11 +382,6 @@ func repositoryToken(ctx context.Context, env cli.Env, args []string) error {
 
 		return errNoRepositoryToken
 	case err != nil:
-		return fmt.Errorf("read this guest's repository token: %w", err)
-	}
-
-	tok, err := agentauth.ParseRepositoryToken(doc)
-	if err != nil {
 		return err
 	}
 
@@ -388,6 +390,64 @@ func repositoryToken(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	return agentguest.AnswerGitCredential(env.Stdout, req, tok, time.Now())
+}
+
+// heldToken reads the token the receiver holds at path: os.ErrNotExist for a guest given
+// none, and otherwise the token or an error that quotes nothing of the file.
+//
+// READ AGAIN ONCE when what it read is not a token: the receiver replaces the token by
+// exchanging its directory and then overwriting the old one, so a read that opened the
+// old file just before the exchange can read its zeros.
+func heldToken(path string) (agentauth.RepositoryToken, error) {
+	var err error
+
+	for range 2 {
+		var raw []byte
+
+		if raw, err = readHeldToken(path); err != nil {
+			return agentauth.RepositoryToken{}, err
+		}
+
+		var tok agentauth.RepositoryToken
+
+		tok, err = agentauth.ParseRepositoryToken(string(raw))
+		clear(raw)
+
+		if err == nil {
+			return tok, nil
+		}
+	}
+
+	return agentauth.RepositoryToken{}, err
+}
+
+// readHeldToken reads the file at path, refusing a link, a FIFO, a device and anything past
+// maxHeldToken: the receiver writes a regular file, and the helper never waits on one that
+// is something else.
+func readHeldToken(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+
+		return nil, errors.New("this guest's repository token could not be opened")
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errors.New("this guest's repository token is not a file its receiver wrote")
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxHeldToken+1))
+	if err != nil || len(raw) > maxHeldToken {
+		clear(raw)
+
+		return nil, errors.New("this guest's repository token could not be read whole")
+	}
+
+	return raw, nil
 }
 
 // attachServe is `billet guest attach-serve`, the terminal server the image's unit starts on a tier
