@@ -204,47 +204,7 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 
 	// A REFUSAL AFTER THIS REMOVES THE STAGING DIRECTORY, and one whose removal failed leaves
 	// it, which reads as an interrupted clone, never as one that never began.
-	refuse := func(reason Reason) Outcome {
-		// A .git IN THE ROOT NOW, which held none when the clone began, is another
-		// repository's: the staging directory stays beside it, marked as a move staged
-		// (a failed git clone empties what it did not make), so no later run reads the
-		// other repository as the clone.
-		// ONLY THE DIRECTORY THIS CLONE MADE IS MARKED OR REMOVED: one of the name that is not
-		// it is left as it is, and read as interrupted.
-		var now unix.Stat_t
-
-		err := unix.Fstatat(root, stagingName, &now, unix.AT_SYMLINK_NOFOLLOW)
-		ours := err == nil && now.Ino == made.Ino && devOf(&now) == devOf(&made)
-
-		if rootHoldsGit(root) {
-			if ours || errors.Is(err, unix.ENOENT) {
-				markStaged(root, int(st.Uid), int(st.Gid))
-			}
-
-			return Outcome{State: Refused, Reason: Interrupted}
-		}
-
-		if !ours {
-			return Outcome{State: Refused, Reason: Interrupted}
-		}
-
-		if err := removeTree(root, stagingName, devOf(&st)); err != nil {
-			return Outcome{State: Refused, Reason: Interrupted}
-		}
-
-		// THE CHECKOUT LEFT AS IT WAS FOUND, WRITTEN BACK, before the refusal is said: a
-		// staging directory a crash brought back would read as interrupted.
-		if err := syncFilesystem(root); err != nil {
-			return Outcome{State: Refused, Reason: Interrupted}
-		}
-
-		// A STEP THE BOUND ENDED is the bound's, whichever step it was.
-		if reason == Failed && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			reason = TimedOut
-		}
-
-		return Outcome{State: Refused, Reason: reason}
-	}
+	refuse := refuser(ctx, root, made, st)
 
 	if err := unix.Fchownat(root, stagingName, int(st.Uid), int(st.Gid), unix.AT_SYMLINK_NOFOLLOW); err != nil &&
 		os.Geteuid() == 0 {
@@ -308,6 +268,54 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 	}
 
 	return outcome
+}
+
+// refuser is how a clone or a fork that made its staging directory, made, in the checkout's
+// root, whose root's own stat is st, refuses: the staging directory removed and the
+// checkout written back as it was found, or the refusal read as interrupted when either
+// cannot be.
+func refuser(ctx context.Context, root int, made, st unix.Stat_t) func(Reason) Outcome {
+	return func(reason Reason) Outcome {
+		// A .git IN THE ROOT NOW, which held none when the clone began, is another
+		// repository's: the staging directory stays beside it, marked as a move staged
+		// (a failed git clone empties what it did not make), so no later run reads the
+		// other repository as the clone.
+		// ONLY THE DIRECTORY THIS CLONE MADE IS MARKED OR REMOVED: one of the name that is not
+		// it is left as it is, and read as interrupted.
+		var now unix.Stat_t
+
+		err := unix.Fstatat(root, stagingName, &now, unix.AT_SYMLINK_NOFOLLOW)
+		ours := err == nil && now.Ino == made.Ino && devOf(&now) == devOf(&made)
+
+		if rootHoldsGit(root) {
+			if ours || errors.Is(err, unix.ENOENT) {
+				markStaged(root, int(st.Uid), int(st.Gid))
+			}
+
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		if !ours {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		if err := removeTree(root, stagingName, devOf(&st)); err != nil {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		// THE CHECKOUT LEFT AS IT WAS FOUND, WRITTEN BACK, before the refusal is said: a
+		// staging directory a crash brought back would read as interrupted.
+		if err := syncFilesystem(root); err != nil {
+			return Outcome{State: Refused, Reason: Interrupted}
+		}
+
+		// A STEP THE BOUND ENDED is the bound's, whichever step it was.
+		if reason == Failed && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			reason = TimedOut
+		}
+
+		return Outcome{State: Refused, Reason: reason}
+	}
 }
 
 // The states a checkout's root is found in before a clone.
@@ -637,6 +645,17 @@ type runner struct {
 	// other command, a checkout's inspection above all, reaches nothing and is asked for no
 	// credential, so no object a repository's own configuration names is fetched for it.
 	online bool
+	// worktree, when set, pins every git this runs to the repository at worktree/.git and
+	// that work tree, so git discovers none (a fork's copy, whose root may itself look like
+	// a bare repository).
+	worktree string
+}
+
+// at is r pinned to the repository whose work tree is dir.
+func (r runner) at(dir string) runner {
+	r.worktree = dir
+
+	return r
 }
 
 // cloned is the outcome of a checkout that holds a repository: its HEAD's commit, or no
@@ -714,6 +733,10 @@ func (r runner) command(ctx context.Context, home string, args ...string) *exec.
 		// and no object fetched lazily for a promisor remote.
 		"GIT_ALLOW_PROTOCOL=" + allowed,
 		"GIT_NO_LAZY_FETCH=1",
+	}
+
+	if r.worktree != "" {
+		cmd.Env = append(cmd.Env, "GIT_DIR="+r.worktree+"/.git", "GIT_WORK_TREE="+r.worktree)
 	}
 
 	cred := &syscall.Credential{Uid: r.uid, Gid: r.gid}
@@ -1154,6 +1177,11 @@ func (r runner) quietOutput(ctx context.Context, dir string, args ...string) (st
 		return "", errors.New("guestclone: git warned")
 	}
 
+	// AN ANSWER PAST THE BOUND IS NO ANSWER: what it left out may be what decides.
+	if stdout.over {
+		return "", errors.New("guestclone: git's answer is past its bound")
+	}
+
 	return strings.TrimSpace(stdout.b.String()), nil
 }
 
@@ -1290,11 +1318,20 @@ func reasonOf(ctx context.Context, stderr []byte) Reason {
 }
 
 // boundedBuffer keeps the first maxStderr bytes written to it and discards the rest.
-type boundedBuffer struct{ b bytes.Buffer }
+type boundedBuffer struct {
+	b bytes.Buffer
+	// over is a write past the bound, whose bytes were discarded.
+	over bool
+}
 
 func (w *boundedBuffer) Write(p []byte) (int, error) {
-	if room := maxStderr - w.b.Len(); room > 0 {
+	room := maxStderr - w.b.Len()
+	if room > 0 {
 		w.b.Write(p[:min(len(p), room)])
+	}
+
+	if len(p) > max(room, 0) {
+		w.over = true
 	}
 
 	return len(p), nil

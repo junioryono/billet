@@ -2189,6 +2189,12 @@ func execute(
 			out := runner.WorkspaceCommand(ctx, cmd.Kind, *cmd.Workspace, draining)
 			out.ID = cmd.ID
 
+			// A REFUSAL ONLY ON THE WIRE THAT CARRIES IT (#1150): a plane below it would refuse
+			// the whole answer, so it reads the refusal as the error it also is, and asks again.
+			if out.Workspace != nil && negotiated < nodeapi.VersionForkRefusals {
+				out.Workspace.ForkRefused = ""
+			}
+
 			return out
 		}
 

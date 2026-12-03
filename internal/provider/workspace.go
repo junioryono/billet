@@ -38,6 +38,10 @@ type WorkspaceSpec struct {
 	Owner        string
 	Organisation string
 	Repository   string
+	// OwnerID is the owner's GitHub id, which a backend that forks records with the VMM
+	// and stamps on every view of its checkout, so a fork is given only a view of its own
+	// owner's (#1150). Zero is none, and no view is taken of a VMM started without one.
+	OwnerID int64
 	// PreviewPorts are the guest's TCP ports a relay may open a connection to, from
 	// inside the workspace's own network namespace (#510), the only way any connection
 	// reaches the guest. Empty admits none.
@@ -60,7 +64,32 @@ type WorkspaceSpec struct {
 	// workspace started before its clone was asked for. No credential: the guest's git
 	// asks its credential helper for the repository's token.
 	Clone *CheckoutClone
+	// Fork is a fork's launch: the view its checkout is copied from and the branch it is
+	// left on, which a backend whose guest copies the view itself puts before the guest
+	// before it is told its checkout (#1150). Nil for anything but a fork.
+	Fork *CheckoutFork
 }
+
+// CheckoutFork is a fork's view and the branch its copy is left on.
+type CheckoutFork struct {
+	View   CheckoutView
+	Branch string
+}
+
+// ErrForkRefused is a view or a fork refused for a reason that will not pass if asked
+// again: a ForkRefused says which.
+var ErrForkRefused = errors.New("the fork cannot be made")
+
+// ForkRefused is a view or a fork refused for good, for Reason, one word of the closed set
+// the node wire carries (nodeapi.ForkRefusal), never anything a guest wrote.
+type ForkRefused struct {
+	Reason string
+}
+
+func (e *ForkRefused) Error() string { return "the fork cannot be made: " + e.Reason }
+
+// Is makes every ForkRefused an ErrForkRefused.
+func (e *ForkRefused) Is(target error) bool { return target == ErrForkRefused }
 
 // CheckoutClone is a create's clone: the ref its owner asked for, empty for the
 // repository's default branch (guestclone.CheckRef's grammar). The repository is the
@@ -442,9 +471,10 @@ type WorkspaceHost interface {
 type WorkspaceForker interface {
 	WorkspaceHost
 
-	// TakeView captures an immutable view of a running workspace's checkout, every
-	// writer quiesced while it is taken, and answers its snapshot.
-	TakeView(ctx context.Context, instance, view string) (string, error)
+	// TakeView captures an immutable view of workspace's checkout in its running instance,
+	// every writer quiesced while it is taken, and answers its snapshot; an instance that is
+	// not workspace's is refused.
+	TakeView(ctx context.Context, instance, workspace, view string) (string, error)
 
 	// ReleaseView drops a view's snapshot, found by its id when from names no
 	// snapshot (a view whose answer was lost). Idempotent.
@@ -454,7 +484,8 @@ type WorkspaceForker interface {
 	// volume, inside microVMs and never through the host's kernel, and leaves the
 	// copy on branch: a fresh branch at the copied HEAD with no push configuration
 	// aimed at the source. Nothing the checkout controls runs before the copy is
-	// published.
+	// published. A copy that will never be made is a ForkRefused; any other error is a
+	// copy not yet known made, asked again.
 	ForkCheckout(ctx context.Context, instance string, from CheckoutView, branch string) error
 }
 

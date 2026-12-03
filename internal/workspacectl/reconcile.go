@@ -868,6 +868,13 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		body.Name = ws.Name
 	}
 
+	// ITS OWNER'S GITHUB ID, which its host records and stamps on every view of its
+	// checkout, so a fork is given only a view of its own owner's (#1150): only to a
+	// process that reads it.
+	if target.Wire >= nodeapi.VersionForkRefusals {
+		body.OwnerID = ws.OwnerID
+	}
+
 	// ITS CONVERSATION (#1037), beside its name, which the node requires with it: begun
 	// under billet's id, or resumed, by a launch or a fork, whose guest starts its agent. A
 	// suspended workspace's resume restores the agent it ran, and is told nothing of it.
@@ -897,6 +904,18 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	res, started, err := c.StartAt(ctx, cmp, kind, body, minWire)
+
+	// A FORK WHOSE COPY ITS HOST REFUSED FOR GOOD is destroyed on a request recorded in its
+	// name, saying why, never asked again (#1150): its compute is stopped on the destroy's
+	// own proof, as any workspace's is.
+	if refused, ok := errors.AsType[*ForkRefused](err); ok && kind == nodeapi.CommandWorkspaceFork {
+		c.log.Warn("a fork's copy was refused for good; the fork is destroyed", "workspace", ws.ID, "compute", cmp.ID,
+			"reason", string(refused.Reason))
+
+		return errors.Join(err, c.alloc.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy,
+			"billet: its checkout could not be copied from its source's: "+string(refused.Reason)))
+	}
+
 	if err != nil || !started {
 		return err
 	}
@@ -1133,9 +1152,18 @@ func (c *Controller) forkView(ctx context.Context, ws workspace.Workspace) (work
 
 	res, _, err := c.Ask(ctx, source.Node, nodeapi.CommandWorkspaceView, nodeapi.WorkspaceCommand{
 		Compute: source.ID, Provider: source.Provider, Workspace: view.WorkspaceID, View: view.ID,
+		Store: view.StoreID,
 	}, nodeplane.WorkspaceDispatch{Provider: source.Provider})
 	if err != nil {
 		return view, false, err
+	}
+
+	// A VIEW ITS SOURCE'S HOST REFUSED FOR GOOD leaves a fork that can never be finished,
+	// which is destroyed on a request recorded in its name, saying why (#1150).
+	if refused, ok := errors.AsType[*ForkRefused](forkRefusal(nodeapi.CommandWorkspaceView, res.Workspace)); ok &&
+		!res.OK {
+		return view, false, c.alloc.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy,
+			"billet: its source's checkout could not be viewed: "+string(refused.Reason))
 	}
 
 	if !res.OK || res.Workspace.ViewSnap == "" {
@@ -1182,7 +1210,7 @@ func (c *Controller) views(ctx context.Context) error {
 		// only on the host's answer.
 
 		res, _, err := c.Ask(ctx, v.Node, nodeapi.CommandWorkspaceReleaseView, nodeapi.WorkspaceCommand{
-			Workspace: v.WorkspaceID, View: v.ID, ViewWorkspace: v.WorkspaceID, ViewSnap: v.Snap,
+			Workspace: v.WorkspaceID, View: v.ID, ViewWorkspace: v.WorkspaceID, ViewSnap: v.Snap, Store: v.StoreID,
 		}, nodeplane.WorkspaceDispatch{})
 		if err != nil || !res.OK {
 			errs = append(errs, fmt.Errorf("release view %s on %s: %w", v.ID, v.Node, resultErr(res, err)))

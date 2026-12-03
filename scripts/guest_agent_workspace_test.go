@@ -156,12 +156,14 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"git config --system --replace-all credential.https://github.com.helper",
 				"git config --system --replace-all credential.https://github.com.useHttpPath",
 				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
-				"fetch checkout-clone", "fetch guest-browser", "fetch guest-attach", "fetch previews"}},
+				"fetch checkout-clone", "fetch checkout-fork", "fetch guest-browser", "fetch guest-attach",
+				"fetch previews"}},
 		{name: "a git that cannot be told", workload: "workspace", billet: true, gitFails: true, bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"git config --system --replace-all credential.https://github.com.helper",
 				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
-				"fetch checkout-clone", "fetch guest-browser", "fetch guest-attach", "fetch previews"}},
+				"fetch checkout-clone", "fetch checkout-fork", "fetch guest-browser", "fetch guest-attach",
+				"fetch previews"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

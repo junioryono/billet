@@ -129,6 +129,83 @@ func ParseRequest(raw []byte) (Request, error) {
 	return r, r.Check()
 }
 
+// ForkRequest is what the node asks a fork's guest (#1150): the branch its copy of the
+// view is left on, a fresh branch at the copied HEAD. The view is the guest's second cache
+// slot, which the host maps.
+type ForkRequest struct {
+	Branch string `json:"branch"`
+}
+
+// CheckBranch refuses a branch a fork could not be left on: one CheckRef refuses, none, a
+// whole commit's name, HEAD, or a name already beginning with refs/, which git would read
+// as another kind of ref than a branch.
+func CheckBranch(branch string) error {
+	switch {
+	case branch == "":
+		return errors.New("guestclone: a fork names the branch it is left on")
+	case IsCommit(branch), branch == "HEAD", strings.HasPrefix(branch, "refs/"):
+		return fmt.Errorf("guestclone: the branch %q is not a branch's short name", bounded(branch))
+	}
+
+	return CheckRef(branch)
+}
+
+// Check refuses a request whose branch CheckBranch refuses.
+func (r ForkRequest) Check() error { return CheckBranch(r.Branch) }
+
+// Encode is r as the metadata carries it, refused when Check refuses it.
+func (r ForkRequest) Encode() (string, error) {
+	if err := r.Check(); err != nil {
+		return "", err
+	}
+
+	var b bytes.Buffer
+
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+
+	if err := enc.Encode(r); err != nil {
+		return "", fmt.Errorf("guestclone: encode the fork's request: %w", err)
+	}
+
+	return strings.TrimSuffix(b.String(), "\n"), nil
+}
+
+// ParseForkRequest reads one fork's request, strictly, as ParseRequest reads a clone's.
+func ParseForkRequest(raw []byte) (ForkRequest, error) {
+	if len(raw) > maxRequest {
+		return ForkRequest{}, fmt.Errorf("guestclone: a request of %d bytes, past the %d one is read to", len(raw),
+			maxRequest)
+	}
+
+	if err := oneOfEachKey(raw, "branch"); err != nil {
+		return ForkRequest{}, err
+	}
+
+	var fields struct {
+		Branch *string `json:"branch"`
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(&fields); err != nil {
+		return ForkRequest{}, errors.New("guestclone: the request is not one JSON object of a fork's fields")
+	}
+
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return ForkRequest{}, errors.New("guestclone: the request is followed by more")
+	}
+
+	if fields.Branch == nil {
+		return ForkRequest{}, errors.New("guestclone: the fork's request names no branch")
+	}
+
+	r := ForkRequest{Branch: *fields.Branch}
+
+	return r, r.Check()
+}
+
 // repositoryGrammar is owner/name in GitHub's characters, each half at most 100.
 var repositoryGrammar = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$`)
 
@@ -233,15 +310,40 @@ const (
 	Failed Reason = "failed"
 )
 
-var reasons = map[Reason]bool{RefNotFound: true, Unreachable: true, Network: true, NotEmpty: true,
-	Interrupted: true, TimedOut: true, Failed: true}
+// The reasons a fork's copy of its source's checkout is refused for (#1150), beside
+// NotEmpty, Interrupted, TimedOut and Failed, which a fork's copy is refused for as a
+// clone is.
+const (
+	// ViewUnreadable is a view the guest could not read: no device, a mount refused, or a
+	// read that failed.
+	ViewUnreadable Reason = "view_unreadable"
+	// ViewNoRepository is a view whose checkout holds no repository at its root.
+	ViewNoRepository Reason = "view_no_repository"
+	// ViewUnsafe is a view holding what a copy refuses: a device file, a tree past the depth
+	// one is copied to, or a repository not plain (a .git that names another's objects,
+	// refs or configuration).
+	ViewUnsafe Reason = "view_unsafe"
+	// ViewIncomplete is a copy whose repository git found objects missing from.
+	ViewIncomplete Reason = "view_incomplete"
+)
 
-// Valid reports whether r is one of the closed set.
+var reasons = map[Reason]bool{RefNotFound: true, Unreachable: true, Network: true, NotEmpty: true,
+	Interrupted: true, TimedOut: true, Failed: true, ViewUnreadable: true, ViewNoRepository: true,
+	ViewUnsafe: true, ViewIncomplete: true}
+
+// Valid reports whether r is one of the closed set, a clone's or a fork's.
 func (r Reason) Valid() bool { return reasons[r] }
 
-// Reasons is the closed set, for a package that spells it again and holds itself to it.
+// Reasons is a clone's closed set, for a package that spells it again and holds itself to
+// it.
 func Reasons() []Reason {
 	return []Reason{RefNotFound, Unreachable, Network, NotEmpty, Interrupted, TimedOut, Failed}
+}
+
+// ForkReasons is a fork's closed set, likewise.
+func ForkReasons() []Reason {
+	return []Reason{ViewUnreadable, ViewNoRepository, ViewUnsafe, ViewIncomplete, NotEmpty, Interrupted, TimedOut,
+		Failed}
 }
 
 // Outcome is what became of a clone. Commit is the commit a cloned checkout holds, the

@@ -519,6 +519,21 @@ type resources struct {
 	// once delivered and before the guest is told its checkout: a clone asked but never
 	// tokened was never read, so a launch carrying no token withdraws it (#1150).
 	CloneTokened bool `json:"clone_tokened,omitempty"`
+	// ForkView is a fork's clone of its source's view (#1150), recorded before it is made,
+	// so a teardown lets go of it; ForkViewDevice is the device the VMM answered a PATCH to
+	// open in the view's slot, recorded only once it did, and cleared once the slot is given
+	// back its placeholder.
+	ForkView       string `json:"fork_view,omitempty"`
+	ForkViewDevice string `json:"fork_view_device,omitempty"`
+	// ForkFrom is the view a fork was given, by its id, recorded with ForkView and kept once
+	// the view is let go of: only an ask about that view is answered. ForkSource is the
+	// view's source workspace's volume, recorded with them: the clone is let go of only
+	// while it is a clone of that view.
+	ForkFrom   string `json:"fork_from,omitempty"`
+	ForkSource string `json:"fork_source,omitempty"`
+	// ForkViewImage is the clone's image id, recorded once it is made: its release holds it
+	// to that id, since the view's snapshot it was cloned from may since have moved.
+	ForkViewImage string `json:"fork_view_image,omitempty"`
 	// Captures are the generations every capture of this golden build named, each one the
 	// clone was proved not to hold and recorded before it was asked for, dropped only when
 	// the store says the name was taken after all (#1267): a `snap create` whose

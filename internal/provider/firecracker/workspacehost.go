@@ -288,7 +288,7 @@ func (p *Provider) launchWorkspaceOnce(
 	}
 
 	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume, spec.Workspace.WorkspaceID,
-		spec.Workspace.Deliveries, clone, &secrets); err != nil {
+		spec.Workspace.Deliveries, clone, spec.Workspace.Fork, spec.Workspace.OwnerID, &secrets); err != nil {
 		// ANOTHER WORKSPACE'S VMM IS NOT THIS LAUNCH'S TO END: it is refused and left as it is.
 		// NOR IS A FORK WHOSE SECRETS OR HOME WERE NOT ANSWERED (#1008, #513): released,
 		// proved and held at its checkout, it is asked again, never ended and answered as one
@@ -296,7 +296,7 @@ func (p *Provider) launchWorkspaceOnce(
 		// hiccup. NOR ONE WHOSE CLONE COULD NOT BE ASKED FOR (#1150): its checkout is not yet
 		// marked, and it is asked again, as one whose secrets were not answered is.
 		if errors.Is(err, errNotThisWorkspace) || errors.Is(err, errSecretsUnanswered) ||
-			errors.Is(err, errHomeUnanswered) || errors.Is(err, errCloneUnasked) {
+			errors.Is(err, errHomeUnanswered) || errors.Is(err, errCloneUnasked) || errors.Is(err, errViewUnattached) {
 			return nil, err
 		}
 
@@ -469,14 +469,16 @@ func (p *Provider) vmmNeverStartedOrExited(j jail) bool {
 //     attachment (CheckoutDevice), unless that record and the slot both already say
 //     so: the device node is renamed into the slot before the PATCH, so a slot that
 //     holds the device proves nothing about what the VMM has open;
-//   - a create's clone asked for (#1150), before the checkout is marked;
+//   - a create's clone asked for, or a fork's view given it (#1150), before the checkout
+//     is marked;
 //   - its deliveries handed over (#1001), the fork proved unique and released;
 //   - and only then the guest told.
 //
 // AN ATTACHED CHECKOUT IS FINISHED WITHOUT THE STORE: a re-asked launch of a fork whose
 // recorded attachment the slot still holds only delivers and tells the guest again.
 func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID string,
-	deliveries provider.WorkspaceDeliveries, clone *provider.CheckoutClone, secrets *provider.SecretsOutcome,
+	deliveries provider.WorkspaceDeliveries, clone *provider.CheckoutClone, fork *provider.CheckoutFork, ownerID int64,
+	secrets *provider.SecretsOutcome,
 ) error {
 	volumes, err := p.workspaceVolumes()
 	if err != nil {
@@ -651,6 +653,15 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 	// launch whose checkout an earlier one already marked without asking leaves it unasked.
 	if err := p.askCloneLocked(ctx, j, &res, clone); err != nil {
 		return err
+	}
+
+	// A FORK'S VIEW LIKEWISE, AND ONLY BEFORE THE MARK: past it the guest may have been told
+	// its checkout and copied its view, which may since have been let go of, so a launch
+	// asked again never gives it one again.
+	if fork != nil && !res.CheckoutMarked {
+		if err := p.attachForkViewLocked(ctx, j, &res, workspaceID, ownerID, *fork); err != nil {
+			return err
+		}
 	}
 
 	// MARKED ON THE VOLUME BEFORE THE GUEST IS TOLD, which is the first moment it may

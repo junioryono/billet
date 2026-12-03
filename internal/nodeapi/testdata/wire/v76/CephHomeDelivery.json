@@ -1,0 +1,10 @@
+{
+  "fsid": "CephHomeDelivery.fsid",
+  "monitors": [
+    "CephHomeDelivery.monitors[0]"
+  ],
+  "fs": "CephHomeDelivery.fs",
+  "path": "CephHomeDelivery.path",
+  "entity": "CephHomeDelivery.entity",
+  "key": "CephHomeDelivery.key"
+}

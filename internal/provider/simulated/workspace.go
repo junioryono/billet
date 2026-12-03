@@ -432,7 +432,18 @@ func (p *Provider) LaunchWorkspace(
 		}
 	}
 
+	p.host.ownerIDs[spec.Workspace.WorkspaceID] = spec.Workspace.OwnerID
+
 	return p.recordLocked(spec, spec.Workspace.WorkspaceID, volume)
+}
+
+// OwnerIDOf is the owner's GitHub id workspace's last VMM here was started with, zero for
+// none.
+func (h *Host) OwnerIDOf(workspace string) int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return h.ownerIDs[workspace]
 }
 
 // cloneOutcomeLocked is what a clone of repository at ref becomes on this host: what
@@ -444,6 +455,24 @@ func (h *Host) cloneOutcomeLocked(repository, ref string) guestclone.Outcome {
 
 	return guestclone.Outcome{State: guestclone.Cloned,
 		Commit: strings.TrimPrefix(digest("commit", strings.ToLower(repository), ref), "sha256:")[:40]}
+}
+
+// ScriptViewRefusal makes every later view refused for good for reason, as a source's
+// host refuses one it cannot take (#1150).
+func (h *Host) ScriptViewRefusal(reason string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.viewRefusal = reason
+}
+
+// ScriptForkRefusal makes every later fork's copy refused for good for reason, as a
+// fork's guest refuses one it cannot make (#1150).
+func (h *Host) ScriptForkRefusal(reason string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.forkRefusal = reason
 }
 
 // ScriptClone makes every later clone of repository at ref become o, as a guest's would:
@@ -598,7 +627,7 @@ func (p *Provider) ResumeWorkspace(
 }
 
 // TakeView copies a running workspace's checkout into a view.
-func (p *Provider) TakeView(ctx context.Context, instance, view string) (string, error) {
+func (p *Provider) TakeView(ctx context.Context, instance, workspace, view string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -607,8 +636,12 @@ func (p *Provider) TakeView(ctx context.Context, instance, view string) (string,
 	defer p.host.mu.Unlock()
 
 	r, ok := p.host.instances[instance]
-	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace {
-		return "", fmt.Errorf("simulated: there is no workspace VMM %s to take a view of", instance)
+	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace || r.workspace != workspace {
+		return "", fmt.Errorf("simulated: there is no VMM %s of workspace %s to take a view of", instance, workspace)
+	}
+
+	if p.host.viewRefusal != "" {
+		return "", &provider.ForkRefused{Reason: p.host.viewRefusal}
 	}
 
 	snap := r.volume + "@view-" + view
@@ -659,6 +692,10 @@ func (p *Provider) ForkCheckout(ctx context.Context, instance string, from provi
 
 	p.host.mu.Lock()
 	defer p.host.mu.Unlock()
+
+	if p.host.forkRefusal != "" {
+		return &provider.ForkRefused{Reason: p.host.forkRefusal}
+	}
 
 	files, ok := p.host.views[from.Snap]
 	if !ok {
