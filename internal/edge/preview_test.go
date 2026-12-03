@@ -81,15 +81,28 @@ type fakeSource struct {
 	onTarget func()
 	// bound is every target a binding was made for.
 	bound []PreviewTarget
+	// shares is each workspace's shares, person to the basis a share gives them, as the
+	// source's proof through GitHub would answer it (#1322).
+	shares map[string]map[int64]string
 }
 
-func (f *fakeSource) Target(_ context.Context, ws string) (PreviewTarget, error) {
+func (f *fakeSource) Target(_ context.Context, ws string, g *webauth.Grant) (PreviewTarget, error) {
 	f.mu.Lock()
 
 	f.reads++
 
 	t, ok := f.targets[ws]
 	err := f.errs[ws]
+
+	// THE BASIS THE GRANT'S PERSON IS AUTHORISED ON: the owner's, or a share's.
+	if id, named := g.Principal.GitHubID(); named && t.Basis == "" {
+		switch basis := f.shares[ws][id]; {
+		case id == t.OwnerID:
+			t.Person, t.Basis = id, BasisOwner
+		case basis != "":
+			t.Person, t.Basis = id, basis
+		}
+	}
 
 	if err == nil && !ok {
 		err = ErrNoWorkspace
@@ -104,6 +117,12 @@ func (f *fakeSource) Target(_ context.Context, ws string) (PreviewTarget, error)
 	}
 
 	return t, err
+}
+
+// Retarget answers as Target does, the grant the test's target names: the fake's one
+// workspace stands on whatever grant the test set.
+func (f *fakeSource) Retarget(ctx context.Context, t PreviewTarget, g *webauth.Grant) (PreviewTarget, error) {
+	return f.Target(ctx, t.Workspace, g)
 }
 
 func (f *fakeSource) Bind(ctx context.Context, t PreviewTarget) (context.Context, context.CancelFunc) {
@@ -559,7 +578,8 @@ func TestOnlyTheOwnersGitHubIDOwnsAPreview(t *testing.T) {
 		Assertion: &AssertionSource{Header: "Cf-Access-Jwt-Assertion"}})
 
 	ours := pr.issuer.Name()
-	target := PreviewTarget{Repository: "acme/api", OwnerID: 1001, Ports: []uint16{3000}}
+	target := PreviewTarget{Repository: "acme/api", OwnerID: 1001, Ports: []uint16{3000}, Person: 1001,
+		Basis: BasisOwner}
 	scope := webauth.NewScope([]string{"acme"}, nil)
 	far := time.Now().Add(time.Hour)
 
@@ -586,6 +606,36 @@ func TestOnlyTheOwnersGitHubIDOwnsAPreview(t *testing.T) {
 		g := webauth.NewGrant(t.Context(), tc.p, scope, far)
 
 		if got := pr.srv.mayPreview(g, target, 3000); got != tc.want {
+			t.Errorf("%s: may preview %t, want %t", name, got, tc.want)
+		}
+	}
+
+	// A SHARE'S PERSON PREVIEWS ON THE BASIS THE SOURCE PROVED FOR THEM, and nobody else
+	// does on it (#1322): not the owner's id, not another, and no basis at all is a no.
+	hubot := webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "hubot", SubjectID: "1002"}
+	octocat := webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "octocat", SubjectID: "1001"}
+
+	for name, tc := range map[string]struct {
+		p     webauth.Principal
+		t     PreviewTarget
+		scope webauth.Scope
+		want  bool
+	}{
+		"a viewer": {hubot, PreviewTarget{Repository: "acme/api", OwnerID: 1001, Ports: []uint16{3000},
+			Person: 1002, Basis: "viewer"}, scope, true},
+		"a viewer who no longer sees the repository": {hubot, PreviewTarget{Repository: "acme/api",
+			OwnerID: 1001, Ports: []uint16{3000}, Person: 1002, Basis: "viewer"},
+			webauth.NewScope(nil, []string{"acme/other"}), false},
+		"another person on a viewer's basis": {octocat, PreviewTarget{Repository: "acme/api", OwnerID: 1001,
+			Ports: []uint16{3000}, Person: 1002, Basis: "viewer"}, scope, false},
+		"no basis": {hubot, PreviewTarget{Repository: "acme/api", OwnerID: 1001, Ports: []uint16{3000},
+			Person: 1002}, scope, false},
+		"the owner's basis for another": {hubot, PreviewTarget{Repository: "acme/api", OwnerID: 1001,
+			Ports: []uint16{3000}, Person: 1002, Basis: BasisOwner}, scope, false},
+	} {
+		g := webauth.NewGrant(t.Context(), tc.p, tc.scope, far)
+
+		if got := pr.srv.mayPreview(g, tc.t, 3000); got != tc.want {
 			t.Errorf("%s: may preview %t, want %t", name, got, tc.want)
 		}
 	}
@@ -2898,5 +2948,234 @@ func TestAMisdirectedRequestIsNotCounted(t *testing.T) {
 	if rec.Code != http.StatusMisdirectedRequest || len(counts.snapshot()) != 0 {
 		t.Errorf("a control plane request on a preview's connection answered %d and counted %v; want 421 and "+
 			"none", rec.Code, counts.snapshot())
+	}
+}
+
+// A PREVIEW OPENED ON A SHARE IS AUTHORISED AGAIN ONCE ITS BINDING IS A MINUTE OLD, however
+// short its requests (#1322): a share GitHub no longer gives its person ends the binding and
+// answers as a preview that does not exist, while an owner's binding is never asked again.
+func TestASharesPreviewIsAuthorisedAgainEveryMinute(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+
+	// THE SIGNED-IN PERSON (1001) IS A VIEWER of a workspace another owns.
+	pr.source.mu.Lock()
+	target := pr.source.targets[aWorkspace]
+	target.OwnerID = 4242
+	pr.source.targets[aWorkspace] = target
+	pr.source.shares = map[string]map[int64]string{aWorkspace: {1001: "viewer"}}
+	pr.source.mu.Unlock()
+
+	preview := pr.openPreview(pr.signIn())
+	host := previewHostOf(3000, aWorkspace)
+	send := func(req *http.Request) { req.AddCookie(preview) }
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK {
+		t.Fatalf("the viewer's preview answered %d", got.Code)
+	}
+
+	reads := pr.source.readCount()
+
+	// WITHIN THE MINUTE, the binding answers without asking.
+	pr.clock.advance(previewShareRecheck / 2)
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK ||
+		pr.source.readCount() != reads {
+		t.Fatalf("a binding half a minute old answered %d after %d reads", got.Code, pr.source.readCount()-reads)
+	}
+
+	// THE SHARE NO LONGER GIVES IT: a minute on, the next request asks and is refused.
+	pr.source.mu.Lock()
+	pr.source.shares = nil
+	pr.source.mu.Unlock()
+
+	pr.clock.advance(previewShareRecheck)
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusNotFound ||
+		pr.source.readCount() == reads {
+		t.Errorf("a share no longer given answered %d after %d reads, want 404 on a read of its own", got.Code,
+			pr.source.readCount()-reads)
+	}
+}
+
+// A SHARE'S RECHECK GITHUB WAS NOT ASKED, FOR ITS BUDGET, IS COULD-NOT-TELL: the binding
+// is served on its last proof until that proof is three minutes old, and refused as
+// could-not-tell after, never as a yes and never as no workspace (#1322).
+func TestASharesPreviewUnaskedForItsBudgetServesUntilItsProofIsStale(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+
+	pr.source.mu.Lock()
+	target := pr.source.targets[aWorkspace]
+	target.OwnerID = 4242
+	pr.source.targets[aWorkspace] = target
+	pr.source.shares = map[string]map[int64]string{aWorkspace: {1001: "viewer"}}
+	pr.source.mu.Unlock()
+
+	preview := pr.openPreview(pr.signIn())
+	host := previewHostOf(3000, aWorkspace)
+	send := func(req *http.Request) { req.AddCookie(preview) }
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK {
+		t.Fatalf("the viewer's preview answered %d", got.Code)
+	}
+
+	pr.source.mu.Lock()
+	pr.source.errs = map[string]error{aWorkspace: ErrUnasked}
+	pr.source.mu.Unlock()
+
+	// A MINUTE AND A HALF ON, the recheck is not asked, and the proof still stands.
+	pr.clock.advance(previewShareRecheck * 3 / 2)
+
+	reads := pr.source.readCount()
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK || pr.source.readCount() == reads {
+		t.Fatalf("an unasked recheck of a fresh proof answered %d after %d reads, want 200 on a recheck", got.Code,
+			pr.source.readCount()-reads)
+	}
+
+	// PAST THREE MINUTES with no recheck answered: could-not-tell.
+	pr.clock.advance(previewShareStale)
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusServiceUnavailable {
+		t.Errorf("an unasked recheck of a stale proof answered %d, want 503", got.Code)
+	}
+}
+
+// A SHARE'S RECHECK THAT COULD NOT TELL LEAVES NOTHING TO SERVE ON: a request that follows
+// it, GitHub then not asked for its budget, is refused as could-not-tell too, however
+// young the proof was, until a recheck answers (#1322).
+func TestASharesPreviewRecheckThatCouldNotTellStalesItsProof(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+
+	pr.source.mu.Lock()
+	target := pr.source.targets[aWorkspace]
+	target.OwnerID = 4242
+	pr.source.targets[aWorkspace] = target
+	pr.source.shares = map[string]map[int64]string{aWorkspace: {1001: "viewer"}}
+	pr.source.mu.Unlock()
+
+	preview := pr.openPreview(pr.signIn())
+	host := previewHostOf(3000, aWorkspace)
+	send := func(req *http.Request) { req.AddCookie(preview) }
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK {
+		t.Fatalf("the viewer's preview answered %d", got.Code)
+	}
+
+	pr.source.mu.Lock()
+	pr.source.errs = map[string]error{aWorkspace: errors.New("GitHub did not answer")}
+	pr.source.mu.Unlock()
+
+	pr.clock.advance(previewShareRecheck)
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a recheck GitHub did not answer: %d, want 503", got.Code)
+	}
+
+	pr.source.mu.Lock()
+	pr.source.errs = map[string]error{aWorkspace: ErrUnasked}
+	pr.source.mu.Unlock()
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusServiceUnavailable {
+		t.Errorf("an unasked recheck after one that could not tell: %d, want 503", got.Code)
+	}
+
+	// A RECHECK THAT ANSWERS serves again.
+	pr.source.mu.Lock()
+	pr.source.errs = nil
+	pr.source.mu.Unlock()
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK {
+		t.Errorf("a recheck that answered: %d, want 200", got.Code)
+	}
+}
+
+// A CLOCK THAT STEPS BACK MAKES A SHARE'S PROOF OLD, NEVER YOUNG: the next request asks
+// again, and a recheck GitHub was not asked for is refused as could-not-tell (#1322).
+func TestASharesPreviewProofIsOldWhenTheClockStepsBack(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+
+	pr.source.mu.Lock()
+	target := pr.source.targets[aWorkspace]
+	target.OwnerID = 4242
+	pr.source.targets[aWorkspace] = target
+	pr.source.shares = map[string]map[int64]string{aWorkspace: {1001: "viewer"}}
+	pr.source.mu.Unlock()
+
+	preview := pr.openPreview(pr.signIn())
+	host := previewHostOf(3000, aWorkspace)
+	send := func(req *http.Request) { req.AddCookie(preview) }
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK {
+		t.Fatalf("the viewer's preview answered %d", got.Code)
+	}
+
+	pr.source.mu.Lock()
+	pr.source.errs = map[string]error{aWorkspace: ErrUnasked}
+	pr.source.mu.Unlock()
+
+	pr.clock.advance(-10 * time.Minute)
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusServiceUnavailable {
+		t.Errorf("a proof from the clock's future, its recheck not asked: %d, want 503", got.Code)
+	}
+}
+
+// A SHARE'S PREVIEW AUTHORISED AGAIN ON ANOTHER GRANT IS ANOTHER BINDING: a share revoked
+// and granted again ends what the first grant opened, and the next request binds afresh;
+// a change of role keeps the binding (#1322).
+func TestASharesPreviewOnAnotherGrantBindsAgain(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+
+	pr.source.mu.Lock()
+	target := pr.source.targets[aWorkspace]
+	target.OwnerID = 4242
+	target.ShareVia, target.ShareVersion = "person", "grant-1"
+	pr.source.targets[aWorkspace] = target
+	pr.source.shares = map[string]map[int64]string{aWorkspace: {1001: "collaborator"}}
+	pr.source.mu.Unlock()
+
+	preview := pr.openPreview(pr.signIn())
+	host := previewHostOf(3000, aWorkspace)
+	send := func(req *http.Request) { req.AddCookie(preview) }
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK {
+		t.Fatalf("the preview answered %d", got.Code)
+	}
+
+	first := len(pr.source.bound)
+
+	// A CHANGE OF ROLE, the same grant: the binding stands.
+	pr.source.mu.Lock()
+	pr.source.shares = map[string]map[int64]string{aWorkspace: {1001: "viewer"}}
+	pr.source.mu.Unlock()
+
+	pr.clock.advance(previewShareRecheck)
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK || len(pr.source.bound) != first {
+		t.Fatalf("a change of role answered %d and bound %d more", got.Code, len(pr.source.bound)-first)
+	}
+
+	// REVOKED AND GRANTED AGAIN: another grant, so the binding ends and the next request
+	// binds again.
+	pr.source.mu.Lock()
+	target.ShareVersion = "grant-2"
+	pr.source.targets[aWorkspace] = target
+	pr.source.mu.Unlock()
+
+	pr.clock.advance(previewShareRecheck)
+
+	if got := pr.at(http.MethodGet, host, "/page", send); got.Code != http.StatusOK || len(pr.source.bound) != first+1 ||
+		pr.source.bound[len(pr.source.bound)-1].ShareVersion != "grant-2" {
+		t.Errorf("another grant answered %d and bound %d more, want one on grant-2", got.Code,
+			len(pr.source.bound)-first)
 	}
 }

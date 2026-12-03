@@ -557,3 +557,43 @@ func TestASignInsStartWarnsOfABreach(t *testing.T) {
 			logs.String())
 	}
 }
+
+// AN APPLICATION'S SIGN-IN IS BROKERED ONLY FOR THE WORKSPACE'S OWNER (#1322): a person it
+// is shared with previews it, and a sign-in started from their preview is refused before
+// any ticket is minted, since the owner's guest steers that preview and would receive
+// their code.
+func TestASignInIsBrokeredOnlyForTheWorkspacesOwner(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+
+	// THE SIGNED-IN PERSON (1001) IS A VIEWER of a workspace another owns.
+	pr.source.mu.Lock()
+	target := pr.source.targets[aWorkspace]
+	target.OwnerID = 4242
+	pr.source.targets[aWorkspace] = target
+	pr.source.shares = map[string]map[int64]string{aWorkspace: {1001: "viewer"}}
+	pr.source.mu.Unlock()
+
+	preview := pr.openPreview(pr.signIn())
+
+	got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/page", func(req *http.Request) {
+		req.AddCookie(preview)
+	})
+	if got.Code != http.StatusOK || got.Body.String() != "guest /page" {
+		t.Fatalf("a viewer's preview answered %d %q, want the guest's page", got.Code, got.Body)
+	}
+
+	start := pr.startSignIn(preview, providerURL(nil), "/auth/callback", nil)
+	if start.Code != http.StatusForbidden || !strings.Contains(start.Body.String(), "only for the workspace's owner") {
+		t.Errorf("a viewer's sign-in started with %d %q, want 403", start.Code, start.Body)
+	}
+
+	pr.srv.previews.mu.Lock()
+	tickets := len(pr.srv.previews.tickets)
+	pr.srv.previews.mu.Unlock()
+
+	if tickets != 0 {
+		t.Errorf("a refused sign-in minted %d tickets", tickets)
+	}
+}

@@ -99,6 +99,12 @@ type WorkspaceResponse struct {
 	CreatedAt    string `json:"created_at"`
 	UpdatedAt    string `json:"updated_at"`
 	DestroyedAt  string `json:"destroyed_at"`
+	// Role is what the asker reaches it as (#1322): owner, or viewer or collaborator for
+	// a person it is shared with.
+	Role string `json:"role"`
+	// Shares is who its owner shares it with, shown to its owner alone; a person it is
+	// shared with sees only their own Role.
+	Shares []WorkspaceShare `json:"shares,omitempty"`
 	// Agent is what its coding agent is doing, AS ITS GUEST REPORTS IT (#1324), read when
 	// one workspace is shown and it runs; absent from a list and for a workspace that does
 	// not run.
@@ -140,9 +146,63 @@ type AgentState struct {
 	At         string `json:"at,omitempty"`
 }
 
-// WorkspaceList is one person's workspaces.
+// WorkspaceList is one person's workspaces: their own, or those shared with them.
 type WorkspaceList struct {
 	Workspaces []WorkspaceResponse `json:"workspaces"`
+}
+
+// The grantees a share names (#1322).
+const (
+	// GranteePerson is one person, by GitHub's id and the login it resolved from.
+	GranteePerson = "person"
+	// GranteeWriters is everyone GitHub says may write the workspace's repository, each
+	// proved when they use it.
+	GranteeWriters = "writers"
+)
+
+// WorkspaceShare is one share of a workspace: whom it names, at what role, and who
+// granted it when.
+type WorkspaceShare struct {
+	// Grantee is person or writers.
+	Grantee string `json:"grantee"`
+	// Login and GitHubID are a person's: the login as it was when the share was made,
+	// and GitHub's id for them, which decides. Empty for the writers.
+	Login    string `json:"login,omitempty"`
+	GitHubID int64  `json:"github_id,omitempty"`
+	// Role is viewer or collaborator.
+	Role      string `json:"role"`
+	GrantedBy string `json:"granted_by"`
+	GrantedAt string `json:"granted_at"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+// ShareRequest is a share asked by a workspace's owner: whom it names, exactly one of a
+// person by login or the writers, and the role it gives.
+type ShareRequest struct {
+	// Login is the person's GitHub login, resolved to GitHub's id once, here.
+	Login string `json:"login,omitempty"`
+	// Writers, true, names everyone GitHub says may write the workspace's repository,
+	// each proved when they use it.
+	Writers bool `json:"writers,omitempty"`
+	// Role is viewer (the workspace and its previews) or collaborator (a terminal
+	// too, which drives its agent on the owner's sign-in).
+	Role string `json:"role"`
+	// AcknowledgeOwnerAccess, true, is the owner's acknowledgement of what a collaborator
+	// reaches (workspace.ShareNotice), which a collaborator share requires; a viewer's
+	// needs none.
+	AcknowledgeOwnerAccess bool `json:"acknowledge_owner_access,omitempty"`
+}
+
+// ShareResponse is a share made, changed or revoked.
+type ShareResponse struct {
+	Workspace string         `json:"workspace"`
+	Share     WorkspaceShare `json:"share"`
+	// Revoked says the share was revoked; a share made or changed is false.
+	Revoked bool `json:"revoked"`
+	// Notice is what a share means for its owner, said at every share made or changed:
+	// a collaborator drives their agent on their sign-in, can read and write their home and
+	// read the workspace's secrets, and what they leave there outlives revoking them.
+	Notice string `json:"notice,omitempty"`
 }
 
 // CreateWorkspaceRequest asks for a workspace.

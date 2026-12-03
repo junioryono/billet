@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -26,7 +27,14 @@ func TestTheViewerAndTheSDKPassTheirOwnTests(t *testing.T) {
 		t.Skip("node is not installed on this development host")
 	}
 
-	cmd := exec.CommandContext(t.Context(), node, "--test", "test/")
+	// THE FILES BY NAME: Node 22, CI's, reads a directory argument as a module to load,
+	// not as a place to find tests (measured on main's run of 2026-12-03).
+	files, err := filepath.Glob(filepath.Join("test", "*.test.js"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no test file under test/: %v", err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), node, append([]string{"--test"}, files...)...)
 	cmd.Env = append(os.Environ(), "NODE_OPTIONS=", "NO_COLOR=1")
 
 	out, err := cmd.CombinedOutput()

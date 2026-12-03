@@ -418,6 +418,16 @@ type ReadOps interface {
 	ReadBrowserViewAdmission(ctx context.Context, viewID string) (ledgerdb.ReadBrowserViewAdmissionRow, error)
 	ListBrowserLiveViewsRevokedSince(ctx context.Context,
 		arg ledgerdb.ListBrowserLiveViewsRevokedSinceParams) ([]ledgerdb.ListBrowserLiveViewsRevokedSinceRow, error)
+	// Workspace shares (migration 117, #1322).
+	ListWorkspaceShares(ctx context.Context, workspaceID string) ([]ledgerdb.WorkspaceShare, error)
+	ListSharesOfOpenWorkspaces(ctx context.Context) ([]ledgerdb.WorkspaceShare, error)
+	ListWorkspacesSharedWith(ctx context.Context, arg ledgerdb.ListWorkspacesSharedWithParams) ([]ledgerdb.Workspace,
+		error)
+	ReadWorkspaceShare(ctx context.Context, arg ledgerdb.ReadWorkspaceShareParams) (ledgerdb.WorkspaceShare, error)
+	CountWorkspaceShares(ctx context.Context, workspaceID string) (int64, error)
+	ListWorkspaceShareEvents(ctx context.Context,
+		arg ledgerdb.ListWorkspaceShareEventsParams) ([]ledgerdb.WorkspaceShareEvent, error)
+	GitHubPersonKnown(ctx context.Context, arg ledgerdb.GitHubPersonKnownParams) (bool, error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -741,6 +751,11 @@ type WriteOps interface {
 		arg ledgerdb.DeleteRevokedBrowserLiveViewsOfSessionParams) (int64, error)
 	DeleteBrowserLiveViewsOfSession(ctx context.Context, sessionID string) (int64, error)
 	RevokeBrowserLiveView(ctx context.Context, arg ledgerdb.RevokeBrowserLiveViewParams) (int64, error)
+	// Workspace shares (migration 117, #1322).
+	InsertWorkspaceShare(ctx context.Context, arg ledgerdb.InsertWorkspaceShareParams) error
+	SetWorkspaceShareRole(ctx context.Context, arg ledgerdb.SetWorkspaceShareRoleParams) (int64, error)
+	DeleteWorkspaceShare(ctx context.Context, arg ledgerdb.DeleteWorkspaceShareParams) (int64, error)
+	InsertWorkspaceShareEvent(ctx context.Context, arg ledgerdb.InsertWorkspaceShareEventParams) error
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed

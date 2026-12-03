@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -49,14 +50,47 @@ type PreviewTarget struct {
 	OwnerID    int64
 	Compute    string
 	Ports      []uint16
+	// Person is whom it was authorised for, by GitHub's id, and Basis on what: owner, or
+	// the role a share gives them (#1322), viewer or collaborator, which every share
+	// lets preview. ShareVia and ShareVersion are the share that gave it, a person's or the
+	// writers', and when it was last granted or changed, which the source holds the binding
+	// to; ProvedWriter says GitHub said they may write its repository. Empty for a binding
+	// that names nobody.
+	Person       int64
+	Basis        string
+	ShareVia     string
+	ShareVersion string
+	ProvedWriter bool
+	// Attach says the binding is a terminal's, held to what a terminal needs; otherwise
+	// what a preview needs.
+	Attach bool
 }
+
+// BasisOwner is the basis a workspace's owner previews it on.
+const BasisOwner = "owner"
+
+// ErrUnasked is a share's person whose question was not asked of GitHub, for their
+// budget: to a person opening a preview, a preview that does not exist, and to a binding
+// already standing could-not-tell, which serves on until its proof is stale.
+var ErrUnasked = errors.New("edge: GitHub was not asked about this person just now")
+
+// ErrAccessRevoked is why a binding ended when the share it was opened under no longer
+// gives its person what it needs, or could not be read (#1322): the context's cause,
+// which a terminal closes as its authorisation ending.
+var ErrAccessRevoked = errors.New("edge: the share this was opened under no longer gives it")
 
 // PreviewSource is where a preview's workspace is read and reached: the ledger and the
 // node's relay channel, in a deployment.
 type PreviewSource interface {
-	// Target is the workspace id names: ErrNoWorkspace, ErrWorkspaceNotRunning, or any
-	// other error for could-not-tell.
-	Target(ctx context.Context, workspace string) (PreviewTarget, error)
+	// Target is the workspace id names as g's person may preview it, its Person and
+	// Basis saying how (#1322): ErrNoWorkspace for one they may not, ErrWorkspaceNotRunning,
+	// ErrUnasked for a person whose question GitHub was not asked, or any other error for
+	// could-not-tell.
+	Target(ctx context.Context, workspace string, g *webauth.Grant) (PreviewTarget, error)
+	// Retarget is t's workspace as g's person may still preview it on the very grant t was
+	// opened on, proved again (#1322): a share's binding authorised again. Its errors are
+	// Target's, ErrNoWorkspace for a grant gone or no longer proved.
+	Retarget(ctx context.Context, t PreviewTarget, g *webauth.Grant) (PreviewTarget, error)
 	// Bind is a context ending with ctx, or once t's compute is no longer the
 	// workspace's, it stops running, or that can no longer be read.
 	Bind(ctx context.Context, t PreviewTarget) (context.Context, context.CancelFunc)
@@ -116,6 +150,18 @@ const (
 	previewAuthorizing = 64
 	// previewSessionPath is where a preview origin redeems its hand-off code.
 	previewSessionPath = "/__billet/preview/session"
+	// previewShareRecheck is how long a binding opened on a share serves requests before
+	// its person is authorised again (#1322): the source's proof through GitHub, which a
+	// recent yes answers, so that a share whose person GitHub no longer lets see the
+	// repository ends even for a preview whose requests are all short.
+	previewShareRecheck = time.Minute
+	// previewShareStale is how old a share's binding's proof may grow, its rechecks failing
+	// to tell or still under way, before its requests are refused as could-not-tell rather
+	// than served; previewRecheckBound bounds one recheck.
+	previewShareStale   = 3 * time.Minute
+	previewRecheckBound = 30 * time.Second
+	// statusUnasked is the status reauthorizePreview answers ErrUnasked with: never written.
+	statusUnasked = -1
 )
 
 // previewAuthority is the one host a binding's transport knows its connections by; its
@@ -138,12 +184,14 @@ type previewCode struct {
 	returnPath string
 	expires    time.Time
 	sessionEnd time.Time
+	// basis is what the hand-off was authorised on, which the session it makes keeps.
+	basis string
 }
 
 // previewSession is a preview origin's session: the parent session it was handed off
 // from, by the hash of its token, which the edge already keeps, and the workspace and
-// port its host names. Basis is why the person may reach it: "owner", the one basis
-// there is until a workspace may be shared.
+// port its host names. Basis is why the person may reach it: owner, or the role a share
+// gives them (#1322), with which they were handed off.
 type previewSession struct {
 	host       string
 	parentHash string
@@ -178,6 +226,20 @@ type previewBinding struct {
 	// binding: once a binding, so a front end covering the preview domain is said
 	// without a line a request.
 	breachWarned atomic.Bool
+	// proved is when the binding's person was last authorised, nil once that is taken away:
+	// a share's binding is authorised again once it is previewShareRecheck old, by the one
+	// request that takes rechecking, the others served meanwhile.
+	proved     atomic.Pointer[time.Time]
+	rechecking atomic.Bool
+}
+
+// sameGrant says t, a share's binding authorised again, stands on the grant b was opened
+// on, on the same compute: a share revoked and granted again, the writers share standing
+// in for a person's, or a move is another binding. A change of role is the same grant, and
+// every share's role lets its person preview.
+func (b *previewBinding) sameGrant(t PreviewTarget) bool {
+	return t.Basis != "" && t.Basis != BasisOwner && t.Person == b.target.Person && t.Compute == b.target.Compute &&
+		t.ShareVia == b.target.ShareVia && t.ShareVersion == b.target.ShareVersion
 }
 
 // previews is the edge's preview state, on its own lock.
@@ -430,7 +492,14 @@ func (s *Server) previewOriginAllowed(r *http.Request, workspace string) bool {
 func (s *Server) recheckWhileOpen(ctx context.Context, cancel context.CancelFunc, ps *previewSession,
 	b *previewBinding, port uint16,
 ) {
-	tick := time.NewTicker(s.opts.Recheck)
+	// A SHARE'S STREAM IS ASKED ABOUT AS OFTEN AS ITS BINDING'S REQUESTS ARE, so an open
+	// one lasts no longer past GitHub's no than a short one does.
+	every := s.opts.Recheck
+	if b.target.Basis != BasisOwner {
+		every = min(every, previewShareRecheck)
+	}
+
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 
 	for {
@@ -441,11 +510,53 @@ func (s *Server) recheckWhileOpen(ctx context.Context, cancel context.CancelFunc
 		}
 
 		// COULD-NOT-TELL ENDS THE STREAM TOO, as it refuses a new request: the parent
-		// session is kept, and the person reconnects once it can be told.
-		if g, _, refused := s.sessionByHash(ctx, ps.parentHash); refused != nil || !s.mayPreview(g, b.target, port) {
+		// session is kept, and the person reconnects once it can be told. A share's stream
+		// reads it within the recheck's bound, so a read that stalls ends the stream rather
+		// than holding it past its proof's.
+		read, readDone := ctx, context.CancelFunc(func() {})
+		if b.target.Basis != BasisOwner {
+			read, readDone = context.WithTimeout(ctx, previewRecheckBound)
+		}
+
+		g, _, refused := s.sessionByHash(read, ps.parentHash)
+		readDone()
+
+		if refused != nil || !s.mayPreview(g, b.target, port) {
 			cancel()
 
 			return
+		}
+
+		// A SHARE IS PROVED AGAIN, through GitHub, as a new request's binding would be: a
+		// person who can no longer see the repository loses what the share opened.
+		// NOT ASKED FOR ITS BUDGET is could-not-tell, which ends the stream only once its
+		// binding's proof is stale.
+		if b.target.Basis != BasisOwner {
+			switch status := s.reauthorizePreview(ctx, g, port, b); {
+			case status == http.StatusOK:
+				// A stream with no request beside it keeps its binding proved by its own
+				// rechecks, so a budget short later counts from the last one that answered.
+				ps.refreshed(b, s.opts.Now())
+			case status == statusUnasked &&
+				proofAge(s.opts.Now(), b) < previewShareStale:
+			case status == statusUnasked:
+				cancel()
+
+				return
+			case status == http.StatusServiceUnavailable:
+				// COULD NOT TELL: nothing serves on the last proof until a recheck answers.
+				b.proved.Store(nil)
+				cancel()
+
+				return
+			default:
+				// A GRANT GONE, OR A WORKSPACE MOVED, ends everything the binding opened, not
+				// only this stream: no other request on it serves from what GitHub refused.
+				ps.dropBinding(b)
+				cancel()
+
+				return
+			}
 		}
 	}
 }
@@ -560,7 +671,8 @@ func (s *Server) previewAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, status := s.authorizePreview(r.Context(), grant, port, workspace); status != http.StatusOK {
+	target, status := s.authorizePreview(r.Context(), grant, port, workspace)
+	if status != http.StatusOK {
 		http.Error(w, previewRefusal(status), status)
 
 		return
@@ -577,7 +689,8 @@ func (s *Server) previewAuthorize(w http.ResponseWriter, r *http.Request) {
 	published = true
 
 	if !s.publishHandOff(code.Hash(), &previewCode{host: host, parentHash: token.Hash(), proof: proof,
-		returnPath: returnPath(q.Get("return")), expires: now.Add(previewCodeLife), sessionEnd: grant.ExpiresAt}) {
+		returnPath: returnPath(q.Get("return")), expires: now.Add(previewCodeLife), sessionEnd: grant.ExpiresAt,
+		basis: target.Basis}) {
 		http.Error(w, "the control plane holds as many preview hand-offs as it may", http.StatusServiceUnavailable)
 
 		return
@@ -672,7 +785,7 @@ func (s *Server) redeemPreview(w http.ResponseWriter, r *http.Request, host stri
 
 	port, workspace, _ := s.opts.Previews.Parse(host)
 	ps := &previewSession{host: host, parentHash: code.parentHash, workspace: workspace, port: port,
-		basis: "owner", expires: code.sessionEnd, slots: make(chan struct{}, previewStreams), lastUsed: now}
+		basis: code.basis, expires: code.sessionEnd, slots: make(chan struct{}, previewStreams), lastUsed: now}
 
 	if !s.holdPreview(token.Hash(), ps) {
 		http.Error(w, "the control plane holds as many previews as it may", http.StatusServiceUnavailable)
@@ -689,10 +802,12 @@ func (s *Server) redeemPreview(w http.ResponseWriter, r *http.Request, host stri
 // does not exist.
 func (s *Server) authorizePreview(ctx context.Context, g *webauth.Grant, port uint16, workspace string,
 ) (PreviewTarget, int) {
-	t, err := s.opts.Previews.Source.Target(ctx, workspace)
+	t, err := s.opts.Previews.Source.Target(ctx, workspace, g)
 
 	switch {
-	case errors.Is(err, ErrNoWorkspace):
+	// A PERSON GITHUB WAS NOT ASKED ABOUT opens nothing, and learns nothing of the
+	// workspace: as one that does not exist.
+	case errors.Is(err, ErrNoWorkspace), errors.Is(err, ErrUnasked):
 		return PreviewTarget{}, http.StatusNotFound
 	case err != nil && !errors.Is(err, ErrWorkspaceNotRunning):
 		s.opts.Log.Warn("a preview's workspace could not be read", "workspace", workspace, "error", err)
@@ -707,10 +822,38 @@ func (s *Server) authorizePreview(ctx context.Context, g *webauth.Grant, port ui
 	return t, http.StatusOK
 }
 
+// reauthorizePreview says g may still preview port of b's workspace on the grant b was
+// opened on, http.StatusOK, or the status a refusal answers with, statusUnasked for a
+// question GitHub was not asked; within previewRecheckBound.
+func (s *Server) reauthorizePreview(ctx context.Context, g *webauth.Grant, port uint16, b *previewBinding) int {
+	ctx, cancel := context.WithTimeout(ctx, previewRecheckBound)
+	defer cancel()
+
+	t, err := s.opts.Previews.Source.Retarget(ctx, b.target, g)
+
+	switch {
+	case errors.Is(err, ErrUnasked):
+		return statusUnasked
+	case errors.Is(err, ErrNoWorkspace):
+		return http.StatusNotFound
+	case err != nil && !errors.Is(err, ErrWorkspaceNotRunning):
+		s.opts.Log.Warn("a preview's workspace could not be read", "workspace", b.target.Workspace, "error", err)
+
+		return http.StatusServiceUnavailable
+	case !s.mayPreview(g, t, port) || !b.sameGrant(t):
+		return http.StatusNotFound
+	case errors.Is(err, ErrWorkspaceNotRunning):
+		return http.StatusConflict
+	}
+
+	return http.StatusOK
+}
+
 // mayPreview says g may reach port of t: its owner, by GitHub's numeric id (a GitHub
-// sign-in's, or the GitHub account an issuer's subject linked), while the grant still sees
+// sign-in's, or the GitHub account an issuer's subject linked), or the person a share
+// gives it to (#1322), whom the source proved through GitHub, while the grant still sees
 // the workspace's repository, on a port the workspace lets a preview reach. Nothing is a
-// yes by default: no owner, no id, no repository or no ports refuse.
+// yes by default: no owner, no id, no basis, no repository or no ports refuse.
 //
 // NEVER A SESSION HELD TO A PROXY'S ASSERTION (#1077): a preview's own requests reach the
 // preview's origin, which the proxy's token is not sent to, so its parent session is read
@@ -728,8 +871,17 @@ func (s *Server) mayPreview(g *webauth.Grant, t PreviewTarget, port uint16) bool
 
 	id, ok := p.GitHubID()
 
-	return ok && t.OwnerID != 0 && id == t.OwnerID && t.Repository != "" && g.Scope().Sees(t.Repository) &&
-		slices.Contains(t.Ports, port)
+	var person bool
+
+	switch t.Basis {
+	case BasisOwner:
+		person = t.OwnerID != 0 && id == t.OwnerID
+	case "":
+	default:
+		person = t.Person > 0 && id == t.Person && id != t.OwnerID
+	}
+
+	return ok && person && t.Repository != "" && g.Scope().Sees(t.Repository) && slices.Contains(t.Ports, port)
 }
 
 // previewRefusal is the words a refused preview is answered with, which quote nothing.
@@ -751,12 +903,35 @@ func previewRefusal(status int) string {
 func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth.Grant, port uint16,
 	workspace string,
 ) (*previewBinding, int) {
+	b, status := s.bindPreviewTries(ctx, ps, g, port, workspace)
+
+	// A SESSION THAT ENDED is said, whatever its last read refused, as its next request would
+	// be told: its cookie is cleared and the person signs in again.
+	if status != http.StatusOK && ps.hasEnded() {
+		return nil, http.StatusUnauthorized
+	}
+
+	return b, status
+}
+
+// bindPreviewTries is bindPreview's reads, before the session is asked whether it ended.
+func (s *Server) bindPreviewTries(ctx context.Context, ps *previewSession, g *webauth.Grant, port uint16,
+	workspace string,
+) (*previewBinding, int) {
 	// THE WORKSPACE IS READ OUTSIDE THE SESSION'S LOCK, so a slow ledger holds no reaper and
 	// no other request of the session; what was read is installed only if the session
 	// still stands and no other binding was installed meanwhile, which may since have
 	// been ended by a move: a read that raced one is made again, never installed stale.
 	for range previewBindTries {
 		b, status, done, generation := ps.current(g, port, s.opts.Now(), s.mayPreview)
+		if done && b != nil && b.target.Basis != BasisOwner {
+			if b, status, again := s.recheckShare(ctx, ps, g, port, b); !again {
+				return b, status
+			}
+
+			continue
+		}
+
 		if done {
 			return b, status
 		}
@@ -772,6 +947,14 @@ func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth
 	}
 
 	return nil, http.StatusServiceUnavailable
+}
+
+// hasEnded says ps ended.
+func (ps *previewSession) hasEnded() bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	return ps.ended
 }
 
 // install makes ps's binding to t, the workspace as read when ps's bindings had reached
@@ -803,6 +986,8 @@ func (s *Server) install(ps *previewSession, t PreviewTarget, port uint16, gener
 	life, cancel := s.opts.Previews.Source.Bind(s.base, bound)
 
 	b := &previewBinding{target: t, life: life, cancel: cancel, conns: make(chan struct{}, previewStreams)}
+	installed := s.opts.Now()
+	b.proved.Store(&installed)
 	b.transport = &http.Transport{
 		DialContext: func(dial context.Context, _, _ string) (net.Conn, error) {
 			return s.dialPreview(dial, b, port)
@@ -818,6 +1003,138 @@ func (s *Server) install(ps *previewSession, t PreviewTarget, port uint16, gener
 	ps.generation++
 
 	return b, http.StatusOK, true
+}
+
+// recheckShare is a share's binding b, served while its proof is younger than
+// previewShareRecheck, authorised again by the one request that takes it once it is
+// older, and refused as could-not-tell once it is previewShareStale without a recheck
+// that answered. again says b ended or was replaced meanwhile, and the request binds anew.
+func (s *Server) recheckShare(ctx context.Context, ps *previewSession, g *webauth.Grant, port uint16,
+	b *previewBinding,
+) (*previewBinding, int, bool) {
+	age := proofAge(s.opts.Now(), b)
+
+	switch {
+	case age < previewShareRecheck:
+		return b, http.StatusOK, false
+	case !b.rechecking.CompareAndSwap(false, true):
+		// ANOTHER REQUEST RECHECKS IT: served meanwhile, unless no recheck has answered
+		// for longer than any should take.
+		switch serve, again := ps.serves(b, s.opts.Now()); {
+		case again:
+			return nil, 0, true
+		case !serve:
+			return nil, http.StatusServiceUnavailable, false
+		}
+
+		return b, http.StatusOK, false
+	}
+
+	// THE FLAG IS LET GO ON EVERY PATH, a panic's included.
+	defer b.rechecking.Store(false)
+
+	status := s.reauthorizePreview(ctx, g, port, b)
+
+	switch {
+	case status == http.StatusOK && ps.refreshed(b, s.opts.Now()):
+		return b, http.StatusOK, false
+	case status == http.StatusOK:
+		// ENDED OR REPLACED MEANWHILE: bound again, or the session's end said.
+		return nil, 0, true
+	case status == statusUnasked:
+		// NOT ASKED, NOT REFUSED: served while GitHub said yes lately, and asked again next
+		// time; a binding that is no longer the session's binds anew.
+		switch serve, again := ps.serves(b, s.opts.Now()); {
+		case again:
+			return nil, 0, true
+		case serve:
+			return b, http.StatusOK, false
+		}
+
+		return nil, http.StatusServiceUnavailable, false
+	case status == http.StatusServiceUnavailable:
+		// A RECHECK THAT COULD NOT TELL leaves nothing to serve on: until one answers, no
+		// request takes the last proof as standing.
+		b.proved.Store(nil)
+
+		return nil, http.StatusServiceUnavailable, false
+	}
+
+	ps.dropBinding(b)
+
+	// THE GRANT IS GONE: the request binds anew, on whatever grant now gives the person
+	// the preview, if any does; a workspace that stopped says so.
+	if status == http.StatusNotFound {
+		return nil, 0, true
+	}
+
+	return nil, status, false
+}
+
+// serves says b may be served on its last proof at now: it is still ps's live binding, ps
+// stands, and the proof is younger than previewShareStale. again says b is no longer ps's
+// live binding (dropped by a stream's refusal, replaced, or ended) or ps ended, so the
+// request authorises again, binding anew or told the session ended, rather than being
+// served on grace or refused as could-not-tell.
+func (ps *previewSession) serves(b *previewBinding, now time.Time) (bool, bool) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	// NO LONGER THE SESSION'S LIVE BINDING, or the session ended: the request authorises
+	// again, which binds anew or says the session's end.
+	if ps.ended || ps.binding != b || b.life.Err() != nil {
+		return false, true
+	}
+
+	return proofAge(now, b) < previewShareStale, false
+}
+
+// proofAge is how long ago b's proof was, at now: the older of the monotonic clock's age,
+// which a wall clock stepped back cannot make young, and the wall clock's, which counts a
+// host's sleep the monotonic clock does not (a wall clock stepped back alone leaves the
+// monotonic age). A clock reading before the proof, or a proof taken away, is as old as a
+// proof can be, never younger than none.
+func proofAge(now time.Time, b *previewBinding) time.Duration {
+	proved := b.proved.Load()
+	if proved == nil {
+		return math.MaxInt64
+	}
+
+	age, wall := now.Sub(*proved), now.Round(0).Sub(proved.Round(0))
+	if age < 0 {
+		return math.MaxInt64
+	}
+
+	return max(age, wall)
+}
+
+// refreshed marks b authorised again at now, and answers true, only while b is still ps's
+// live binding and ps stands; it lets the next request recheck either way.
+func (ps *previewSession) refreshed(b *previewBinding, now time.Time) bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	if ps.ended || ps.binding != b || b.life.Err() != nil {
+		return false
+	}
+
+	b.proved.Store(&now)
+
+	return true
+}
+
+// dropBinding ends b, when it is still ps's binding, and everything it opened: the next
+// request authorises and binds again.
+func (ps *previewSession) dropBinding(b *previewBinding) {
+	ps.mu.Lock()
+
+	if ps.binding == b {
+		ps.binding = nil
+	}
+
+	ps.mu.Unlock()
+
+	b.closeOutside()
 }
 
 // current is the session's live binding, judged for g on port, and true; or false and

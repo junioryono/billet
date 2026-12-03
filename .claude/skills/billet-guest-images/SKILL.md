@@ -17,6 +17,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 
 - **The guest image is GitHub's own build, run on Ubuntu's own base (#250).**
 - **The template drifts from what it downloads, and each drift is carried as a difference until the pin moves.**
+- **A script billet must change is a hashed copy run in its step's place (`replace:`), never an edit of `upstream/`.**
 - **The nspawn driver proves what it stops, three ways, before the workspace is touched.**
 - **The published image leaves out what billet may not redistribute, and carries what completes it (#584).**
 - **The coding agents a workspace runs are components billet's own completer installs, from their vendors' releases at a pinned version and sha256, and every image offers them (#1151).**

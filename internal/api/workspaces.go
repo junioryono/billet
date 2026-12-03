@@ -25,12 +25,15 @@ import (
 // do what (WorkspaceOps), and the HTTP routes here and the MCP tools both call it.
 //
 // A WORKSPACE IS ITS OWNER'S BY GITHUB'S ID FOR THEM, never by a login, which can be
-// renamed and taken. Another person's workspace, an unknown one and one from before
-// owners' ids were recorded answer exactly alike: there is none. What grants new
-// access (a create, a fork, a resume, each of which mints a repository token into a
-// guest) is proved again through the repository's workspaces App by the backend;
-// what reads or stops one's own is ownership alone, so an owner who lost access, or
-// a GitHub that does not answer, never keeps anybody from stopping their workspace.
+// renamed and taken, and its owner may share it (#1322, workspaceshares.go): a person a
+// share names sees it, and a collaborator attaches to it, only once GitHub says again
+// that they may read (or write) its repository. Another person's workspace, an unknown
+// one and one from before owners' ids were recorded answer exactly alike: there is
+// none. What grants new access (a create, a fork, a resume, each of which mints a
+// repository token into a guest) is proved again through the repository's workspaces
+// App by the backend; what reads or stops one's own is ownership alone, so an owner
+// who lost access, or a GitHub that does not answer, never keeps anybody from stopping
+// their workspace.
 
 // ErrNoWorkspace is a workspace the backend has no row for.
 var ErrNoWorkspace = errors.New("api: no such workspace")
@@ -75,7 +78,31 @@ type Workspaces interface {
 	// SetCheckoutBranch records the branch its guest said the checkout is on, empty for
 	// none claimed (#1037).
 	SetCheckoutBranch(ctx context.Context, id, branch string) error
+
+	// Shares is who workspace id is shared with (#1322).
+	Shares(ctx context.Context, id string) ([]workspace.Share, error)
+	// SharedWith is the workspaces a share names person in, by GitHub's id for them,
+	// newest first: the open ones, and the ended ones when asked.
+	SharedWith(ctx context.Context, person int64, ended bool, limit int) ([]workspace.Workspace, error)
+	// ResolveGrantee names login by GitHub's id, through the workspaces App serving ws's
+	// repository: ErrNotProved for a login GitHub knows nobody by, anything else
+	// could-not-tell.
+	ResolveGrantee(ctx context.Context, ws workspace.Workspace, login string) (int64, error)
+	// ProveGrantee proves person, by GitHub's id, able to read ws's repository, or to
+	// write it when write: ErrNotProved is GitHub's refusal, ErrTooManyProofs a question
+	// past ask's payer's budget, anything else could-not-tell. Unless ask is fresh, a proof
+	// GitHub gave recently may answer.
+	ProveGrantee(ctx context.Context, ws workspace.Workspace, person int64, write bool, ask Ask) error
+	// Share records a share its owner asked, its grantee already proved, and answers it.
+	Share(ctx context.Context, call ShareCall) (workspace.Share, error)
+	// Unshare revokes the share of ws naming the person by login or GitHub id, or the
+	// writers share for GranteeWriters, recording owner as who did; ErrNoShare for none.
+	Unshare(ctx context.Context, id string, owner WorkspaceOwner, kind workspace.GranteeKind, login string,
+		githubID int64) (workspace.Share, error)
 }
+
+// ErrNoShare is a share the backend has no row for.
+var ErrNoShare = errors.New("api: the workspace is not shared with that grantee")
 
 // Checkout is the work a workspace's checkout holds that is nowhere else: changes
 // not committed and commits not on the remote, as the guest reports them, and how
@@ -132,6 +159,9 @@ type (
 	WorkspaceList          = apiwire.WorkspaceList
 	CreateWorkspaceRequest = apiwire.CreateWorkspaceRequest
 	ForkWorkspaceRequest   = apiwire.ForkWorkspaceRequest
+	ShareRequest           = apiwire.ShareRequest
+	ShareResponse          = apiwire.ShareResponse
+	WorkspaceShare         = apiwire.WorkspaceShare
 )
 
 // WorkspaceOps decides who may act on which workspace, and acts through the
@@ -194,6 +224,10 @@ func asRefusal(err error) *Refusal {
 		return refuseNoWorkspace
 	}
 
+	if errors.Is(err, ErrNoShare) {
+		return &Refusal{http.StatusNotFound, CodeNotFound, "the workspace is not shared with them"}
+	}
+
 	return &Refusal{http.StatusServiceUnavailable, CodeUnavailable,
 		"the workspace could not be read or recorded just now; try again"}
 }
@@ -245,26 +279,79 @@ func (o *WorkspaceOps) List(ctx context.Context, g *webauth.Grant, ended bool) (
 
 // Get is one of the grant's person's workspaces.
 func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (WorkspaceResponse, *Refusal) {
-	owner, refused := o.owner(g)
+	resp, refused := o.get(ctx, g, id)
+
+	// A REQUEST THAT ENDED WHILE IT WAS READ IS ANSWERED NOTHING OF THE WORKSPACE, whatever
+	// the reads found or refused: its grant may have ended (a revocation, a proxy's token
+	// expiring), and the answer was read for it before. THE GRANT ITSELF IS ASKED, since its
+	// end reaches a request bound to it only on a goroutine of its own, AND BOTH DEADLINES
+	// AGAINST THE CLOCK, since a deadline passes before the timer that says so has run.
+	if settled := settle(ctx, g, refused, time.Now()); settled != nil {
+		return WorkspaceResponse{}, settled
+	}
+
+	return resp, nil
+}
+
+// settle is what a read for g in ctx answers at now, given what its reads refused: a grant
+// that ended first, as unauthenticated; then a refusal the reads already knew, which a
+// request's own end does not make could-not-tell; then a request that ended, unreadable.
+func settle(ctx context.Context, g *webauth.Grant, refused *Refusal, now time.Time) *Refusal {
+	if !g.HoldsAt(now) {
+		return refuseGrantEnded
+	}
+
+	if refused != nil {
+		return refused
+	}
+
+	return afterRead(ctx, g, now)
+}
+
+// get is Get's reads, before the session is asked whether its answer may be said.
+func (o *WorkspaceOps) get(ctx context.Context, g *webauth.Grant, id string) (WorkspaceResponse, *Refusal) {
+	a, refused := o.access(ctx, g, id, workspace.ActionView, proveCached)
 	if refused != nil {
 		return WorkspaceResponse{}, refused
 	}
 
-	ws, refused := o.own(ctx, owner, id)
-	if refused != nil {
-		return WorkspaceResponse{}, refused
+	var shares []workspace.Share
+
+	if a.Owner() {
+		var err error
+		if shares, err = o.ws.Shares(ctx, a.Workspace.ID); err != nil {
+			return WorkspaceResponse{}, refuseUnreadable
+		}
 	}
 
-	resp := workspaceResponse(&ws)
-	resp.Agent = o.agentOf(ctx, ws)
+	resp := o.response(&a, shares)
+	agent := o.agentOf(ctx, a.Workspace)
 
-	// A REQUEST THAT ENDED WHILE ITS GUEST WAS ASKED IS ANSWERED NOTHING OF THE WORKSPACE: its
-	// grant may have ended (a revocation, a proxy's token expiring), and the answer was read
-	// for it before. THE GRANT ITSELF IS ASKED, since its end reaches a request bound to it
-	// only on a goroutine of its own, AND BOTH DEADLINES AGAINST THE CLOCK, since a deadline
-	// passes before the timer that says so has run.
-	if refused := afterRead(ctx, g, time.Now()); refused != nil {
-		return WorkspaceResponse{}, refused
+	// A SHARE REVOKED, OR GRANTED AGAIN, OR GITHUB'S NEWER NO, WHILE ITS GUEST WAS ASKED
+	// answers nothing either: the grant that let this person see it, and GitHub's word on
+	// it, are read again, a yes still kept costing nothing, and the answer is the workspace
+	// and role as that last read found them.
+	var again *Refusal
+
+	if !a.Owner() {
+		// THE SAME QUESTION the person was first let in on: a writer's, for the writers share.
+		var last Access
+		if last, again = o.proved(ctx, a, a.ProvedWriter, proveCached, workspace.ActionView); again == nil {
+			resp = o.response(&last, nil)
+
+			// AN AGENT READ OF ANOTHER COMPUTE, or of a workspace that stopped meanwhile, is
+			// not this answer's.
+			if last.Workspace.State != workspace.StateRunning ||
+				last.Workspace.CurrentCompute != a.Workspace.CurrentCompute {
+				agent = nil
+			}
+		}
+	}
+
+	resp.Agent = agent
+
+	if again != nil {
+		return WorkspaceResponse{}, again
 	}
 
 	return resp, nil
@@ -321,26 +408,34 @@ func (o *WorkspaceOps) agentOf(ctx context.Context, ws workspace.Workspace) *Age
 	return &state
 }
 
-// Attachable is one of the grant's person's workspaces that runs now, which they may
-// attach a terminal to once their write access is proved again (#511, ADR-040): the
-// same decision every workspace route makes, and the one attach asks.
-func (o *WorkspaceOps) Attachable(ctx context.Context, g *webauth.Grant, id string,
-) (workspace.Workspace, *Refusal) {
-	owner, refused := o.owner(g)
+// Attachable is a workspace that runs now which the grant's person may attach a
+// terminal to (#511, ADR-040): their own, whose write access the caller proves again, or
+// one shared with them as a collaborator, GitHub asked again now whether they may write
+// its repository (#1322), the question counted against their budget. The same decision
+// every workspace route makes, and the one attach asks.
+func (o *WorkspaceOps) Attachable(ctx context.Context, g *webauth.Grant, id string) (Access, *Refusal) {
+	return o.attachable(ctx, g, id, proveFresh)
+}
+
+// AttachableAgain is Attachable asked of a terminal already open, at its recheck: its
+// question is counted against nobody's budget, which the edge's places and its recheck
+// interval bound, so a budget spent by others never ends a terminal.
+func (o *WorkspaceOps) AttachableAgain(ctx context.Context, g *webauth.Grant, id string) (Access, *Refusal) {
+	return o.attachable(ctx, g, id, proveFreshBounded)
+}
+
+func (o *WorkspaceOps) attachable(ctx context.Context, g *webauth.Grant, id string, fresh asking,
+) (Access, *Refusal) {
+	a, refused := o.access(ctx, g, id, workspace.ActionAttach, fresh)
 	if refused != nil {
-		return workspace.Workspace{}, refused
+		return Access{}, refused
 	}
 
-	ws, refused := o.own(ctx, owner, id)
-	if refused != nil {
-		return workspace.Workspace{}, refused
+	if ws := a.Workspace; ws.State != workspace.StateRunning || ws.CurrentCompute == "" {
+		return Access{}, refuseNotRunning
 	}
 
-	if ws.State != workspace.StateRunning || ws.CurrentCompute == "" {
-		return workspace.Workspace{}, refuseNotRunning
-	}
-
-	return ws, nil
+	return a, nil
 }
 
 // Create records a workspace for the grant's person.
@@ -389,12 +484,8 @@ func (o *WorkspaceOps) Create(ctx context.Context, g *webauth.Grant, req CreateW
 // Fork records a fork of one of the grant's person's workspaces.
 func (o *WorkspaceOps) Fork(ctx context.Context, g *webauth.Grant, id string, req ForkWorkspaceRequest,
 ) (WorkspaceResponse, *Refusal) {
-	owner, refused := o.owner(g)
+	_, owner, refused := o.owned(ctx, g, id, "fork it")
 	if refused != nil {
-		return WorkspaceResponse{}, refused
-	}
-
-	if _, refused := o.own(ctx, owner, id); refused != nil {
 		return WorkspaceResponse{}, refused
 	}
 
@@ -435,12 +526,7 @@ func (o *WorkspaceOps) Resume(ctx context.Context, g *webauth.Grant, id string) 
 // between this read and the destroy refuses the removal rather than being lost.
 func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, discard bool,
 ) (WorkspaceResponse, *Refusal) {
-	owner, refused := o.owner(g)
-	if refused != nil {
-		return WorkspaceResponse{}, refused
-	}
-
-	ws, refused := o.own(ctx, owner, id)
+	ws, owner, refused := o.owned(ctx, g, id, "remove it")
 	if refused != nil {
 		return WorkspaceResponse{}, refused
 	}
@@ -600,12 +686,8 @@ func named(names []string, more int) string {
 // answers the workspace as it then stands.
 func (o *WorkspaceOps) request(ctx context.Context, g *webauth.Grant, id string, req workspace.Request,
 ) (WorkspaceResponse, *Refusal) {
-	owner, refused := o.owner(g)
+	_, owner, refused := o.owned(ctx, g, id, string(req)+" it")
 	if refused != nil {
-		return WorkspaceResponse{}, refused
-	}
-
-	if _, refused := o.own(ctx, owner, id); refused != nil {
 		return WorkspaceResponse{}, refused
 	}
 
@@ -627,8 +709,9 @@ func (o *WorkspaceOps) request(ctx context.Context, g *webauth.Grant, id string,
 	return workspaceResponse(&ws), nil
 }
 
+// workspaceResponse is ws as its owner is shown it, but for its shares.
 func workspaceResponse(ws *workspace.Workspace) WorkspaceResponse {
-	return WorkspaceResponse{ID: ws.ID, Name: ws.Name, Repository: ws.Repository, Organisation: ws.Organisation,
+	return WorkspaceResponse{Role: workspace.BasisOwner, ID: ws.ID, Name: ws.Name, Repository: ws.Repository, Organisation: ws.Organisation,
 		Owner: ws.Owner, Golden: ws.GoldenID, State: ws.ShownState(), Storage: ws.DestroyProof.Describe(),
 		Request:     string(ws.Request),
 		RequestedBy: ws.RequestedBy, RequestedAt: stamp(ws.RequestedAt), Branch: ws.Branch,
@@ -672,7 +755,24 @@ func (a *API) listWorkspaces(w http.ResponseWriter, r *http.Request, g *webauth.
 		return
 	}
 
-	list, refused := a.workspaces.List(r.Context(), g, all == "true")
+	shared := r.URL.Query().Get("shared")
+	if shared != "" && shared != "true" && shared != "false" {
+		WriteError(w, http.StatusBadRequest, CodeBadRequest, "shared is true or false")
+
+		return
+	}
+
+	var (
+		list    WorkspaceList
+		refused *Refusal
+	)
+
+	if shared == "true" {
+		list, refused = a.workspaces.ListShared(r.Context(), g, all == "true")
+	} else {
+		list, refused = a.workspaces.List(r.Context(), g, all == "true")
+	}
+
 	if refused != nil {
 		a.writeRefusal(w, refused)
 
