@@ -32,6 +32,9 @@ type WorkspacesConfig struct {
 	// workspace start carries its owner's home, and a workspace is placed only on a node
 	// that serves that backend. Absent, no workspace is given a home. See homes.go.
 	Homes *HomesConfig `yaml:"homes,omitempty"`
+	// Schedules is the calendar scheduled workspaces fire on and what one owner's
+	// schedules may hold (#1321); absent, its defaults. See workspaceschedules.go.
+	Schedules *WorkspaceSchedulesConfig `yaml:"schedules,omitempty"`
 }
 
 // DefaultWorkspaceIdleWarning is how long a workspace goes unused before its owner
@@ -152,5 +155,5 @@ func (c *Config) validateWorkspaces() []error {
 		seen[image] = true
 	}
 
-	return errs
+	return append(errs, validateWorkspaceSchedules(w.Schedules)...)
 }
