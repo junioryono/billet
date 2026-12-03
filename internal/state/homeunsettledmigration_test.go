@@ -20,7 +20,21 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 
+	// AT 112, JUST BEFORE THE MIGRATION UNDER TEST: rewindNewest takes back the newest (114),
+	// and this takes back 113 itself, which the open below applies again.
 	rewindNewest(t, db)
+
+	if err := db.Tx(ctx, func(tx *sql.Tx) error {
+		for _, stmt := range undoWorkspaceHomeUnsettled {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}); err != nil {
+		t.Fatalf("rewind to version 112: %v", err)
+	}
 
 	if err := db.Tx(ctx, func(tx *sql.Tx) error {
 		// RESUMES WHOSE LAUNCH ANSWERS WERE LOST: their home only as the resume's.
