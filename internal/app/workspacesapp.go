@@ -283,6 +283,21 @@ func (a *WorkspaceAccess) Revoke(ctx context.Context, tok github.RepositoryToken
 	return github.RevokeRepositoryToken(ctx, GitHubAPIBase, tok)
 }
 
+// MintBuildToken mints a golden build's token (#518): read access to the repository's
+// contents, through the workspaces App serving it, which the controller hands the build's
+// guest and revokes before it is captured.
+func (a *WorkspaceAccess) MintBuildToken(ctx context.Context, repository string) (github.RepositoryToken, error) {
+	tokens, err := a.tokensFor(repository)
+	if err != nil {
+		return github.RepositoryToken{}, err
+	}
+
+	return tokens.MintBuildToken(ctx, repository)
+}
+
+// An application's golden is built with a token only this mints.
+var _ workspacectl.BuildTokens = (*WorkspaceAccess)(nil)
+
 func requestFor(repository string, owner alloc.ProvedOwner) github.WorkspaceRequest {
 	return github.WorkspaceRequest{Repository: repository, RepositoryID: owner.Repository,
 		OrgID: owner.Organisation, UserID: owner.User}

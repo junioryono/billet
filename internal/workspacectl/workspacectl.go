@@ -167,6 +167,9 @@ type Controller struct {
 	// pass reads or writes them, and passes are serial.
 	tokens   map[string]*computeTokens
 	revoking []pendingRevocation
+	// builds is every application build's tokens this process minted, by builder compute
+	// (buildtoken.go). Only the pass reads or writes them.
+	builds map[string]*buildTokens
 	// renewNext is where the next pass's renewals begin, so a pass that ran out of time
 	// leaves none to wait behind the same ones again.
 	renewNext int
@@ -274,6 +277,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
 		tokens:          map[string]*computeTokens{},
+		builds:          map[string]*buildTokens{},
 		homesState:      map[string]*computeHome{},
 		homeProbes:      map[string]homeProbed{},
 		startHomes:      map[string]startHomeMade{},
@@ -980,7 +984,7 @@ func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest
 // with; then the repository's own declaration of its golden (#518), read at ref and held to
 // every rule. It answers the request with that id for alloc.RequestGoldenBuild to record;
 // a declaration that reads is refused once it is checked (ErrApplicationUnbuilt), since no
-// node of this release builds an application's stack, so nothing of one is recorded. An
+// guest of this release brings an application's stack up, so nothing of one is recorded. An
 // operator's command admits before it opens the ledger, so a refused build opens nothing
 // and a GitHub that is slow to answer holds no ledger.
 //
@@ -1064,10 +1068,10 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 }
 
 // ErrApplicationUnbuilt is a golden build whose repository declares an application, which
-// no node of this release builds yet (#518): the declaration is read and checked, and the
-// build refused rather than made of the image alone.
-var ErrApplicationUnbuilt = errors.New("the repository declares an application, and no node of this release builds " +
-	"one yet")
+// no guest of this release brings up yet (#518): the declaration is read and checked, and
+// the build refused rather than made of the image alone.
+var ErrApplicationUnbuilt = errors.New("the repository declares an application, and no guest of this release " +
+	"brings one up yet")
 
 // admitDeclaration reads the repository's declaration at ref and holds it to the
 // configuration: what the build may reach, and the default network it gives.

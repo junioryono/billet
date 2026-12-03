@@ -148,7 +148,10 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, req.VCPU, req.Memory,
 			func(_ nodeRow, c workspaceCaps) bool {
-				return c.builds && c.store != ""
+				// AN APPLICATION ONLY WHERE ONE IS BUILT (#518): a host below the wire would
+				// build the image alone.
+				return c.builds && c.store != "" &&
+					(req.Application == "" || c.wire >= ApplicationGoldenWireVersion)
 			})
 		if err != nil {
 			return err

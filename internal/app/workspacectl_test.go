@@ -88,6 +88,8 @@ type scriptedWire struct {
 	homeSilent    bool
 	// suspendAborts answers every suspend aborted, its VMM running on.
 	suspendAborts bool
+	// hold is what every golden_held answers (#518), nil for an answer that carries none.
+	hold *nodeapi.GoldenHold
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -285,6 +287,13 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 		}
 	case nodeapi.CommandWorkspaceClone:
 		res.Workspace.Clone = w.clone
+	case nodeapi.CommandGoldenHeld:
+		w.mu.Lock()
+		if w.hold != nil {
+			hold := *w.hold
+			res.Workspace.Hold = &hold
+		}
+		w.mu.Unlock()
 	case nodeapi.CommandHomesProbe:
 		res.Workspace.Probes = w.probes
 
