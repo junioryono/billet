@@ -1023,6 +1023,8 @@ type recordedRun struct {
 type harness struct {
 	p    *Provider
 	disk *fakeDisk
+	// cgroups is each jail's cgroup on the fake host, by jail id; none unless a test made one.
+	cgroups map[string]*fakeCgroup
 	// receiver is every guest's secrets' receiver in a checkout harness, which a
 	// workspace's repository token is pushed to (#1191); receiverOn replaces it with one
 	// that reads what each guest had been told.
@@ -1386,6 +1388,65 @@ func (h *harness) tapOwner(tap string) (int, bool, error) {
 }
 
 // tapAlias is the kernel's answer for a device's alias on the fake host.
+// fakeCgroup is a microVM's cgroup on the fake host: populated or not, and, when stuck,
+// one a kill leaves populated, as a process in D-state would.
+type fakeCgroup struct {
+	populated, stuck bool
+	readErr          error
+	kills            int
+}
+
+// cgroupState is the kernel's cgroup.events for a jail on the fake host: absent unless a
+// test made one, as for a VMM no cgroup was made for.
+func (h *harness) cgroupState(j jail) (cgroupState, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	c := h.cgroups[j.id]
+
+	switch {
+	case c == nil:
+		return cgroupAbsent, nil
+	case c.readErr != nil:
+		return 0, c.readErr
+	case c.populated:
+		return cgroupPopulated, nil
+	}
+
+	return cgroupEmpty, nil
+}
+
+// cgroupKill is a write of cgroup.kill on the fake host.
+func (h *harness) cgroupKill(j jail) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	c := h.cgroups[j.id]
+	if c == nil {
+		return errors.New("no such cgroup")
+	}
+
+	c.kills++
+
+	if !c.stuck {
+		c.populated = false
+	}
+
+	return nil
+}
+
+// putCgroup gives a jail a cgroup on the fake host.
+func (h *harness) putCgroup(id string, c *fakeCgroup) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.cgroups == nil {
+		h.cgroups = map[string]*fakeCgroup{}
+	}
+
+	h.cgroups[id] = c
+}
+
 func (h *harness) tapAlias(tap string) (string, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1515,6 +1576,7 @@ func tryHarness(t *testing.T, opts ...Option) (*harness, error) {
 		withRunner(h.record),
 		withTapOwner(h.tapOwner),
 		withTapAlias(h.tapAlias),
+		withCgroups(h.cgroupState, h.cgroupKill),
 		// mknod and chown need root and a real device; what matters for these tests
 		// is that they were CALLED with the right arguments, which the jail
 		// assertions check by the file the fake creates.
@@ -1558,6 +1620,48 @@ func tryHarness(t *testing.T, opts ...Option) (*harness, error) {
 		t.Fatalf("write the stub cgroup mount table: %v", err)
 	}
 	h.p.procMountsPath = mounts
+
+	// AND THE SAME AS THE HOST'S WHOLE HIERARCHY, in the host's cgroup namespace.
+	mountinfo := filepath.Join(t.TempDir(), "mountinfo")
+	if err := os.WriteFile(mountinfo, []byte("47 44 0:30 / "+cgroupBase+" rw,nosuid shared:7 - cgroup2 cgroup2 rw\n"),
+		0o600); err != nil {
+		t.Fatalf("write the stub mountinfo: %v", err)
+	}
+
+	h.p.procMountInfoPath = mountinfo
+	h.p.cgroupNS = func(string) (string, error) { return initCgroupNS, nil }
+	h.p.mountIDFn = func(string) (uint64, error) { return 47, nil }
+
+	// AND A BOOT, which a cgroup billet found is recorded in.
+	bootID := filepath.Join(t.TempDir(), "boot_id")
+	if err := os.WriteFile(bootID, []byte(thisBoot+"\n"), 0o600); err != nil {
+		t.Fatalf("write the stub boot id: %v", err)
+	}
+
+	h.p.bootIDPath = bootID
+	h.p.kernelRelease = func() (string, error) { return "7.0.0-38-generic", nil }
+
+	// A CGROUP'S REMOVAL TAKES THE FAKE ONE TOO, refused while it holds a process, as rmdir is.
+	removeCgroup := h.p.removeCgroupFn
+	h.p.removeCgroupFn = func(j jail) error {
+		h.mu.Lock()
+		if c := h.cgroups[j.id]; c != nil && c.populated {
+			h.mu.Unlock()
+
+			return fmt.Errorf("remove the cgroup of %s: %w", j.id, unix.EBUSY)
+		}
+		h.mu.Unlock()
+
+		if err := removeCgroup(j); err != nil {
+			return err
+		}
+
+		h.mu.Lock()
+		delete(h.cgroups, j.id)
+		h.mu.Unlock()
+
+		return nil
+	}
 
 	// A HOST OF ITS OWN, so a snapshot's compatibility record has something fixed to
 	// match, and a test can stage a host it was not taken on.
@@ -1890,3 +1994,9 @@ func (v *fakeVMM) writeSnapshot(body map[string]any) error {
 // answeringAsAnyone is the VMM client for fake VMMs, which answer as the test's own
 // account rather than a jail uid.
 func answeringAsAnyone(socket string, _ int) *vmmAPI { return newVMMAPI(socket) }
+
+// thisBoot is the harness's boot id; anotherBoot is one from before a reboot.
+const (
+	thisBoot    = "6f1c2f0e-3d4b-4c8e-9a1b-2c3d4e5f6a7b"
+	anotherBoot = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+)

@@ -1106,11 +1106,12 @@ func TestALostStartOnANodeGoneBackBelowTheReceiversWireLosesItsSecretsToARefusal
 	wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver - 1}
 	wire.mu.Unlock()
 
-	// PROVED: nothing is sent to a start not known running.
+	// PROVED, ON THE TOKEN'S CADENCE FROM ITS START'S MINT: nothing is sent to a start not
+	// known running.
 	proofs, _, _ := access.proved()
 	sets := len(wire.setsSent(nodeapi.CommandWorkspaceDeliver))
 
-	clock.advance(time.Minute)
+	clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
 	passes(t, ctl, 1)
 
 	if n, _, _ := access.proved(); n <= proofs {
@@ -1319,8 +1320,9 @@ func lostStartBelowTheReceiversWire(t *testing.T, f secretsFixture) {
 
 	sets := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
 
+	// ON THE TOKEN'S CADENCE FROM ITS START'S MINT, as a running guest's owner is proved.
 	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
-	f.clock.advance(time.Minute)
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
 	passes(t, f.ctl, 1)
 
 	sent := f.wire.setsSent(nodeapi.CommandWorkspaceDeliver)[sets:]
@@ -1395,5 +1397,353 @@ func TestASuccessorOwesALostStartTheRemovalTheLedgerRecords(t *testing.T) {
 	if len(sent) == 0 || sent[len(sent)-1] == nil || len(sent[len(sent)-1].Entries) != 0 {
 		t.Errorf("a successor GitHub did not answer sent a lost start's refused owner %v, want the empty set "+
 			"the ledger owes", sent)
+	}
+}
+
+// lostStart is a create whose start was sent, carrying its set, and whose answer was lost: a
+// dispatched start (#1380).
+func lostStart(t *testing.T, f secretsFixture) {
+	t.Helper()
+
+	f.wire.mu.Lock()
+	f.wire.loseLaunch = true
+	f.wire.mu.Unlock()
+
+	g := publishedGoldenThrough(t, f.ctl, f.a)
+
+	if _, err := f.ctl.Create(t.Context(), workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme",
+		Repository: "acme/web", Name: "dispatched", GoldenID: g.ID, By: "test"}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	passes(t, f.ctl, 1)
+
+	if launched := f.wire.setsSent(nodeapi.CommandWorkspaceLaunch); len(launched) == 0 ||
+		len(launched[len(launched)-1].Entries) != 2 {
+		t.Fatalf("the start carried %v, want its set", launched)
+	}
+}
+
+// emptySetsSince is how many delivers after the first sets carried the empty set; in that
+// window of a refusal, none carries a set that is not empty, or a token.
+func emptySetsSince(t *testing.T, w *scriptedWire, sets int) int {
+	t.Helper()
+
+	n := 0
+
+	for _, s := range w.setsSent(nodeapi.CommandWorkspaceDeliver)[sets:] {
+		switch {
+		case s == nil:
+		case len(s.Entries) == 0:
+			n++
+		default:
+			t.Errorf("a refused owner's guest was handed a set: %s", names(s))
+		}
+	}
+
+	if got := w.tokensSent(nodeapi.CommandWorkspaceDeliver)[sets:]; slices.ContainsFunc(got,
+		func(tok string) bool { return tok != "" }) {
+		t.Errorf("a refused owner's guest was handed a token: %q", got)
+	}
+
+	return n
+}
+
+// A DISPATCHED START'S OWED REMOVAL SURVIVES ITS NODE COMING BACK TO THE RECEIVER'S WIRE
+// (#1380): its owner refused while its node was below 79, the removal not answered, and
+// GitHub unavailable from then on, the removal is still sent at 79, where its start waits on
+// a mint GitHub does not answer.
+func TestADispatchedStartsOwedRemovalSurvivesItsNodesReturn(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	lostStart(t, f)
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver - 1}
+	f.wire.deliverFails = true
+	f.wire.mu.Unlock()
+
+	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 1)
+
+	// GITHUB GOES DOWN, AND A DUE PROOF IS ASKED AND NOT ANSWERED, the removal still failing:
+	// nothing refuses the owner now, and only the debt says the removal is owed.
+	f.access.set(errors.New("github: the installation's token could not be minted: timeout"))
+
+	proofs, _, _ := f.access.proved()
+
+	f.clock.advance(github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 1)
+
+	if n, _, _ := f.access.proved(); n <= proofs {
+		t.Fatal("no proof was asked while GitHub was down, so this stages nothing")
+	}
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver}
+	f.wire.deliverFails = false
+	f.wire.mu.Unlock()
+
+	sets := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+	launches := f.wire.count(nodeapi.CommandWorkspaceLaunch)
+
+	f.clock.advance(10 * time.Minute)
+	passes(t, f.ctl, 2)
+
+	if n := emptySetsSince(t, f.wire, sets); n == 0 {
+		t.Error("a dispatched start's owed removal was not sent once its node came back to the receiver's wire")
+	}
+
+	if got := f.wire.count(nodeapi.CommandWorkspaceLaunch); got != launches {
+		t.Errorf("a start GitHub did not prove was sent again %d times", got-launches)
+	}
+}
+
+// A SUCCESSOR CARRIES A DISPATCHED START'S OWED REMOVAL AT THE RECEIVER'S WIRE (#1380): it
+// reads the refusal from the ledger, GitHub does not answer it, and it sends the removal,
+// though the start waits on a mint.
+func TestASuccessorCarriesADispatchedStartsOwedRemovalAtTheReceiversWire(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	lostStart(t, f)
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver - 1}
+	f.wire.deliverFails = true
+	f.wire.mu.Unlock()
+
+	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 1)
+
+	f.access.set(errors.New("github: the installation's token could not be minted: timeout"))
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver}
+	f.wire.deliverFails = false
+	f.wire.mu.Unlock()
+
+	successor := successorOf(t, f)
+	sets := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	f.clock.advance(time.Minute)
+	passes(t, successor, 2)
+
+	if n := emptySetsSince(t, f.wire, sets); n == 0 {
+		t.Error("a successor GitHub did not answer sent no removal the ledger owes a dispatched start")
+	}
+}
+
+// A CONTROLLER THAT STARTED BETWEEN A START'S HAND-OFF AND ITS OWNER'S REFUSAL REMOVES WHAT
+// THE START CARRIED (#1380): it knows nothing of what was sent, so it assumes a set was, and
+// GitHub's refusal sends the removal by deliver, not only by a start sent again.
+func TestARestartBetweenAHandOffAndARefusalStillRemovesTheSet(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	lostStart(t, f)
+
+	successor := successorOf(t, f)
+
+	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+
+	sets := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	f.clock.advance(time.Minute)
+	passes(t, successor, 2)
+
+	if n := emptySetsSince(t, f.wire, sets); n == 0 {
+		t.Error("a controller that started after a start's hand-off sent no removal on its owner's refusal")
+	}
+}
+
+// A REMOVAL THAT KEEPS FAILING NEVER SKIPS A DUE PROOF (#1380): GitHub proving the owner again
+// is asked all the same, and cancels the removal. A pass runs the renewal twice, and the
+// second finds the failed removal paced and passes over it, so this holds the proof is asked
+// within the pass; that the first sweep asks it is held by reading proveWithoutToken, since a
+// compute the rotation's allowance reaches once a pass has only that sweep.
+func TestARemovalThatKeepsFailingNeverSkipsADueProof(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	_ = runningWorkspace(t, f.ctl, f.a)
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver - 1}
+	f.wire.deliverFails = true
+	f.wire.mu.Unlock()
+
+	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 1)
+
+	f.access.set(nil)
+
+	proofs, _, _ := f.access.proved()
+
+	f.clock.advance(github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 1)
+
+	if n, _, _ := f.access.proved(); n <= proofs {
+		t.Error("a removal that failed kept the due proof of its owner from being asked")
+	}
+}
+
+// A PROOF ON A NODE THAT CANNOT CARRY A SET OWES THE SET (#1380): upgraded to the secrets'
+// wire, the guest is handed it at the next pass, never only at the next proof.
+func TestAProofOnANodeThatCannotCarryASetOwesIt(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	_ = runningWorkspace(t, f.ctl, f.a)
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets - 1}
+	f.wire.mu.Unlock()
+
+	proofs, _, _ := f.access.proved()
+	sets := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 1)
+
+	// PROVED AT 66, AND SENT NOTHING THERE.
+	if n, _, _ := f.access.proved(); n != proofs+1 || len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver)) != sets {
+		t.Fatalf("at a node below the secrets' wire the owner was proved %d times and sent %d sets, want 1 and 0",
+			n-proofs, len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))-sets)
+	}
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets}
+	f.wire.mu.Unlock()
+
+	f.clock.advance(time.Minute)
+	passes(t, f.ctl, 1)
+
+	if got := f.wire.setsSent(nodeapi.CommandWorkspaceDeliver)[sets:]; len(got) != 1 || got[0] == nil ||
+		len(got[0].Entries) != 2 {
+		t.Errorf("a minute after its node could carry a set, a guest proved while it could not was sent %v", got)
+	}
+}
+
+// A DISPATCHED START'S OWNER IS NOT ASKED AGAIN WITHIN ITS START'S MINT'S CADENCE (#1380):
+// the start's mint is the proof the renewal reads. (A start still launching past its token's
+// renewal point, or a successor's first pass, can ask twice in one pass: once in each path.)
+func TestADispatchedStartsOwnerIsNotAskedAgainWithinItsMintsCadence(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+
+	// FROM BEFORE THE START: its own pass's renewal reads the mint as the proof.
+	proofs, _, _ := f.access.proved()
+	attempts, _, _ := f.access.counts()
+
+	lostStart(t, f)
+
+	f.clock.advance(10 * time.Minute)
+	passes(t, f.ctl, 3)
+
+	if n, _, _ := f.access.proved(); n != proofs {
+		t.Errorf("within the cadence of its start's mint, a dispatched start's owner was proved %d more times",
+			n-proofs)
+	}
+
+	if n, _, _ := f.access.counts(); n != attempts+1 {
+		t.Errorf("a dispatched start and its retries asked %d mints within its token's renewal point, want 1",
+			n-attempts)
+	}
+}
+
+// successorOf is a controller over f's ledger, wire, access and secrets that took over.
+func successorOf(t *testing.T, f secretsFixture) *workspacectl.Controller {
+	t.Helper()
+
+	successor, err := workspacectl.New(f.a, f.wire, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}}, ctlDeployment, nil,
+		workspacectl.WithInterval(time.Hour, time.Nanosecond), workspacectl.WithWriteAccess(f.access),
+		workspacectl.WithClock(f.clock.now), workspacectl.WithSecrets(f.sets))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return successor
+}
+
+// A REMOVAL HELD BY A NODE TOO OLD TO CARRY IT IS SENT AS SOON AS THE NODE CAN (#1380), never
+// at the pace that said it was held.
+func TestARemovalHeldByAnOldNodeIsSentOnceItCan(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	_ = runningWorkspace(t, f.ctl, f.a)
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets - 1}
+	f.wire.mu.Unlock()
+
+	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 1)
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets}
+	f.wire.mu.Unlock()
+
+	sets := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	f.clock.advance(time.Minute)
+	passes(t, f.ctl, 1)
+
+	if n := emptySetsSince(t, f.wire, sets); n == 0 {
+		t.Error("a minute after its node could carry it, a removal held by an old node was not sent")
+	}
+}
+
+// A SET DELIVERED BESIDE A TOKEN IS NO LONGER OWED (#1380): a guest proved while its node could
+// carry no set, then handed its set with a renewed token, is not proved again at once when its
+// node goes below the receiver's wire, the cadence counting from that token's mint.
+func TestASetDeliveredBesideATokenIsNoLongerOwed(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	_ = runningWorkspace(t, f.ctl, f.a)
+
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets - 1}
+	f.wire.mu.Unlock()
+
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 1)
+
+	// AT THE RECEIVER'S WIRE: renewed, the set going with the token.
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver}
+	f.wire.mu.Unlock()
+
+	tokens := len(f.wire.tokensSent(nodeapi.CommandWorkspaceDeliver))
+
+	f.clock.advance(time.Minute)
+	passes(t, f.ctl, 1)
+
+	if got := f.wire.tokensSent(nodeapi.CommandWorkspaceDeliver)[tokens:]; len(got) == 0 || got[len(got)-1] == "" {
+		t.Fatalf("at the receiver's wire the guest was handed %q, want its renewed token", got)
+	}
+
+	// BELOW IT AGAIN: no proof within the renewed token's cadence.
+	f.wire.mu.Lock()
+	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver - 1}
+	f.wire.mu.Unlock()
+
+	proofs, _, _ := f.access.proved()
+
+	f.clock.advance(time.Minute)
+	passes(t, f.ctl, 2)
+
+	if n, _, _ := f.access.proved(); n != proofs {
+		t.Errorf("a set delivered beside a token was still owed: the owner was proved %d more times at once",
+			n-proofs)
 	}
 }

@@ -50,10 +50,6 @@ CommandResult.workspace.evidence.fingerprint string
 CommandResult.workspace.evidence.record string
 CommandResult.workspace.evidence.state string
 CommandResult.workspace.evidence.memory string
-CommandResult.workspace.golden_components tag omitempty
-CommandResult.workspace.golden_components pointer
-CommandResult.workspace.golden_components slice
-CommandResult.workspace.golden_components[] string
 CommandResult.workspace.generation tag omitempty
 CommandResult.workspace.generation pointer
 CommandResult.workspace.generation.workspace string

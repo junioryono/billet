@@ -125,6 +125,9 @@ func (c *Controller) secretsDelivered(ctx context.Context, ws workspace.Workspac
 			continue
 		}
 
+		// A SET ANSWERED, WITH A TOKEN OR ALONE, IS NO LONGER OWED (#1380).
+		st.setOwed = false
+
 		switch {
 		case res != nil && res.SecretsNotReceived:
 			// THE GUEST DID NOT TAKE THE SET, its golden older than the receiver or than the
@@ -207,7 +210,10 @@ func (c *Controller) withdrawSecrets(ctx context.Context, ws workspace.Workspace
 		return nil
 	}
 
-	if now := c.now(); now.Before(st.withdrawAt) {
+	// A REMOVAL HELD ONLY BECAUSE ITS NODE COULD NOT CARRY ONE is tried as soon as it can,
+	// never at the pace that said so (#1380).
+	carriable := st.withdrawBlocked && target.Wire >= nodeapi.VersionWorkspaceSecrets
+	if now := c.now(); now.Before(st.withdrawAt) && !carriable {
 		return nil
 	}
 
@@ -216,7 +222,7 @@ func (c *Controller) withdrawSecrets(ctx context.Context, ws workspace.Workspace
 	// removal stays owed, and is said as an error at its pace until the node can carry
 	// it, or the workspace ends.
 	if c.secrets != nil && target.Wire < nodeapi.VersionWorkspaceSecrets {
-		st.withdrawAt = c.now().Add(withdrawBlockedEvery)
+		st.withdrawAt, st.withdrawBlocked = c.now().Add(withdrawBlockedEvery), true
 
 		c.log.Error("a workspace whose owner GitHub refused runs on a node too old to be asked to remove its "+
 			"secrets, which its guest may hold; upgrade the node or stop the workspace", "workspace", ws.ID,
@@ -226,8 +232,18 @@ func (c *Controller) withdrawSecrets(ctx context.Context, ws workspace.Workspace
 		return nil
 	}
 
+	st.withdrawBlocked = false
+
 	d, ready := c.secretsDelivery(ctx, ws, target, st, false)
-	if !ready || d == nil {
+
+	switch {
+	case !ready:
+		// A REMOVAL THAT CANNOT BE MADE NOW is asked again at its own pace, never twice in a
+		// pass (#1380).
+		st.withdrawAt = c.now().Add(st.wait(c.now()))
+
+		return nil
+	case d == nil:
 		return nil
 	}
 

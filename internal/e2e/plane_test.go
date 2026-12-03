@@ -53,6 +53,7 @@ import (
 	"github.com/junioryono/billet/internal/provider/docker"
 	"github.com/junioryono/billet/internal/provider/simulated"
 	"github.com/junioryono/billet/internal/scaleset"
+	"github.com/junioryono/billet/internal/schedulectl"
 	"github.com/junioryono/billet/internal/server"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgertest"
@@ -970,6 +971,11 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 		browserctl.WithAbsence(100*time.Millisecond, time.Second))
 	if sc.now != nil {
 		steering.Browsers = append(steering.Browsers, browserctl.WithClock(sc.now))
+	}
+	// AND FOR THE SCHEDULE CONTROLLER (#1321), at a pace a test can wait out.
+	steering.Schedules = append(steering.Schedules, schedulectl.WithInterval(100*time.Millisecond))
+	if sc.now != nil {
+		steering.Schedules = append(steering.Schedules, schedulectl.WithClock(sc.now))
 	}
 	if sc.strandedAfter > 0 {
 		steering.Server = append(steering.Server, server.WithStrandedAfter(sc.strandedAfter))

@@ -144,6 +144,14 @@ type Client struct {
 	// cacheRemovals counts the cache images this client removed with `rbd rm`, the
 	// event that can free a trash entry a child held.
 	cacheRemovals atomic.Uint64
+	// claimsUnsettled says a purge may have left one of this client's trash claims in the pool
+	// (trashclaim.go): true from the start, so a pass after a crash looks for one, and again
+	// whenever a claim is made, until a pass finds none. claimsReported are claims a pass found
+	// not their entry, said once and then left; claimOwner is what this client claims under, if
+	// it is not its map owner.
+	claimsUnsettled atomic.Bool
+	claimsReported  map[string]bool
+	claimOwner      string
 	// rootPurges counts the root disks this client's purges deleted from the trash: a
 	// reclaimed golden's children are its forks' root disks, which leave that way.
 	rootPurges atomic.Uint64
@@ -315,6 +323,13 @@ func WithMapOwner(owner string) Option {
 	return func(c *Client) { c.owner = strings.TrimSpace(owner) }
 }
 
+// WithClaimOwner names what this client's purge claims trash entries under (trashclaim.go),
+// for a client that maps no writable volumes and so has no map owner: unique to the node and
+// the client, since a client finishes only the claims its own name tags.
+func WithClaimOwner(owner string) Option {
+	return func(c *Client) { c.claimOwner = strings.TrimSpace(owner) }
+}
+
 // WithTimeout bounds one invocation.
 func WithTimeout(d time.Duration) Option {
 	return func(c *Client) {
@@ -385,6 +400,8 @@ func New(cfg config.CephConfig, opts ...Option) (*Client, error) {
 
 		*want.into = bin
 	}
+
+	c.claimsUnsettled.Store(true)
 
 	return c, nil
 }

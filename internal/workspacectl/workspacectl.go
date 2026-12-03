@@ -195,7 +195,11 @@ type Controller struct {
 	// heldResumes are the starts resuming a conversation a host took and that are held,
 	// for a process that cannot be told or a home the deployment no longer gives, each
 	// said once (#1037).
-	heldResumes    map[string]bool
+	heldResumes map[string]bool
+	// heldDispatched is when each held dispatched start's host was last asked what it
+	// became (dispatchedStartAnswerLost), whatever it answered, so it is asked at most once
+	// each findEvery, and whether its hold was said, once a hold (#1380).
+	heldDispatched map[string]heldStart
 	startHomeRetry map[string]startRetry
 	// homeRevokeSpent is the wall-clock time this pass has spent revoking keys owed their
 	// revocation, and homeRevokeRetry when each that failed is asked again (homes.go).
@@ -278,6 +282,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		homeProbes:      map[string]homeProbed{},
 		startHomes:      map[string]startHomeMade{},
 		heldResumes:     map[string]bool{},
+		heldDispatched:  map[string]heldStart{},
 		startHomeRetry:  map[string]startRetry{},
 		homeRevokeRetry: map[string]startRetry{},
 		cloneAsked:      map[string]time.Time{}, cloneUnanswered: map[string]int{},
@@ -1077,10 +1082,10 @@ func (c *Requests) Configured() bool { return c.cfg != nil }
 // shape, its builder placed and charged; the reconciler builds it. It is AdmitGoldenBuild
 // and then the ledger's record of what it admitted, exactly what the operator's command
 // does with the ledger opened between the two, so the harnesses build a golden as it does.
-func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest, ref string) (workspace.Golden,
-	error,
+func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest, read DeclarationRead) (
+	workspace.Golden, error,
 ) {
-	admitted, err := AdmitGoldenBuild(ctx, c.cfg, c.access, req, ref)
+	admitted, err := AdmitGoldenBuild(ctx, c.cfg, c.access, req, read)
 	if err != nil {
 		return workspace.Golden{}, err
 	}
@@ -1095,7 +1100,9 @@ func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest
 // network it covers (#1013), each refused before GitHub is asked; then the repository
 // named by GitHub's id through access, which every workspace restored from it is compared
 // with; then the repository's own declaration of its golden (#518), read at ref and held to
-// every rule. It answers the request with that id for alloc.RequestGoldenBuild to record;
+// every rule, unless read.Plain says the golden is its image alone, whose declaration is not
+// read and which records no network but the request's (a ref is refused with it). It answers
+// the request with that id for alloc.RequestGoldenBuild to record;
 // a declaration that reads is refused once it is checked (ErrApplicationUnbuilt), since no
 // node of this release builds an application's stack, so nothing of one is recorded. An
 // operator's command admits before it opens the ledger, so a refused build opens nothing
@@ -1106,10 +1113,16 @@ func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest
 // egress. A repository without a declaration builds a golden of its image alone, as one
 // always did; a ref names where a declaration is read, so a ref with none there is refused.
 func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access WriteAccess,
-	req alloc.GoldenBuildRequest, ref string,
+	req alloc.GoldenBuildRequest, read DeclarationRead,
 ) (alloc.GoldenBuildRequest, error) {
 	if cfg == nil {
 		return alloc.GoldenBuildRequest{}, ErrNotConfigured
+	}
+
+	// A PLAIN BUILD READS NO DECLARATION, so nothing names where one is read.
+	if read.Plain && read.Ref != "" {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: a plain build reads no declaration, and a ref names "+
+			"where one is read", alloc.ErrWorkspaceRefused)
 	}
 
 	// WHAT THE LEDGER WOULD REFUSE ANYWAY, refused here before GitHub is asked about it: a
@@ -1163,7 +1176,15 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 
 	req.RepositoryID = id
 
-	admitted, err := admitDeclaration(ctx, cfg, access, req, ref)
+	// A PLAIN BUILD IS ITS IMAGE ALONE, on the operator's explicit word: its declaration is
+	// not read, and it records no application and no default network but the request's.
+	if read.Plain {
+		req.Application, req.ApplicationCommit, req.ApplicationDigest = "", "", ""
+
+		return req, nil
+	}
+
+	admitted, err := admitDeclaration(ctx, cfg, access, req, read.Ref)
 	if err != nil {
 		return alloc.GoldenBuildRequest{}, err
 	}
@@ -1173,11 +1194,22 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 	// built of its image alone by a controller that does not know to refuse it, then publish
 	// as though it held the stack it records. Nothing is recorded, so nothing can be.
 	if admitted.Application != "" {
-		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w: %s's %s at %s reads and is within the configuration",
-			alloc.ErrWorkspaceRefused, ErrApplicationUnbuilt, req.Scope, goldenspec.Path, admitted.ApplicationCommit)
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w: %s's %s at %s reads and is within the configuration; "+
+			"a plain build, which reads no declaration, builds the image alone", alloc.ErrWorkspaceRefused,
+			ErrApplicationUnbuilt, req.Scope, goldenspec.Path, admitted.ApplicationCommit)
 	}
 
 	return admitted, nil
+}
+
+// DeclarationRead is how a golden build reads its repository's declaration (#518). The zero
+// value reads it at the default branch.
+type DeclarationRead struct {
+	// Ref is the branch or the tag it is read at, the default branch when empty.
+	Ref string
+	// Plain builds the golden of its image alone, its declaration not read: an operator's
+	// explicit choice, which a ref is refused with.
+	Plain bool
 }
 
 // ErrApplicationUnbuilt is a golden build whose repository declares an application, which
@@ -1496,4 +1528,11 @@ func generationEvidence(e workspace.GenerationEvidence) *nodeapi.GenerationEvide
 		Workspace: e.Workspace, Generation: e.Generation, Source: e.Source, Fingerprint: e.Fingerprint,
 		Record: e.Record, State: e.State, Memory: e.Memory, SystemSnap: e.SystemSnap, VolumeSnap: e.VolumeSnap,
 	}
+}
+
+// heldStart is when a held dispatched start's host was last asked what it became, and
+// whether its hold has been said.
+type heldStart struct {
+	asked time.Time
+	said  bool
 }

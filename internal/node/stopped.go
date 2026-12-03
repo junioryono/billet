@@ -22,8 +22,10 @@ import (
 // the Destroy that normally follows, and only Holding stops counting it once
 // stoppedProved says so. What is left is the next process's Recover to destroy,
 // as it destroys anything nothing is waiting for. `Ended` is the provider's
-// proof, not its silence: firecracker sets it only on a refused connection or an
-// absent socket, docker only for exited and dead, ec2 only for stopped and terminated.
+// proof, not its silence: firecracker sets it only on its VMM's cgroup emptied or
+// gone since a boot, or, for a VMM it made none for, a refused connection or an
+// absent socket with its process proved exited; docker only for exited and dead, ec2
+// only for stopped and terminated.
 func (r *Runner) noteStopped(instances []*provider.Instance) {
 	stopped := make(map[string]bool, len(instances))
 

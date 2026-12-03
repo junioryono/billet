@@ -1,4 +1,4 @@
--- migration 118: golden_components
+-- migration 119: golden_components
 --
 -- WHAT A GOLDEN'S GENERATION CARRIES (#1230). A golden is captured from a microVM that
 -- booted one generation of a guest image, and billet installed some image components

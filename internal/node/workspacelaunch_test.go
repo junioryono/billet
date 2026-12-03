@@ -148,6 +148,9 @@ type suspendingHost struct {
 
 	released bool
 	resumed  int
+	// resumedSecrets and resumedTokenUnsupported are what a resume's instance says.
+	resumedSecrets          provider.SecretsOutcome
+	resumedTokenUnsupported bool
 }
 
 func (h *suspendingHost) TakeView(context.Context, string, string, string) (string, error) {
@@ -175,7 +178,8 @@ func (h *suspendingHost) ResumeWorkspace(_ context.Context, spec provider.Spec, 
 
 	h.resumed++
 
-	return &provider.Instance{ID: spec.Name, Name: spec.Name, Running: true}, nil
+	return &provider.Instance{ID: spec.Name, Name: spec.Name, Running: true, Secrets: h.resumedSecrets,
+		TokenUnsupported: h.resumedTokenUnsupported}, nil
 }
 
 // aLaunch is a workspace's launch command naming its network.
@@ -1079,5 +1083,29 @@ func TestOnlyAForksStartAnswersAForkRefusal(t *testing.T) {
 	res = r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceFork, aFork(), false)
 	if res.OK || res.Workspace == nil || res.Workspace.ForkRefused != "view_gone" {
 		t.Errorf("a fork whose backend refused its view answered %+v, want view_gone", res.Workspace)
+	}
+}
+
+// A FIRST RESUME ANSWERS WHAT BECAME OF ITS TOKEN AND ITS SET, as a launch does (#1380): a
+// guest that holds no token, or runs no receiver, is said, never taken as one that took them.
+func TestAFirstResumeSaysWhatBecameOfItsTokenAndSet(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
+
+	for _, c := range []struct{ unheld, notReceived bool }{{true, false}, {false, true}, {false, false}} {
+		host := &suspendingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{
+			kind: config.ProviderFirecracker, live: map[string]*provider.Instance{}}},
+			resumedTokenUnsupported: c.unheld, resumedSecrets: provider.SecretsOutcome{NotReceived: c.notReceived}}
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false)
+		if !res.OK || host.resumed != 1 || res.Workspace == nil || res.Workspace.TokenUnsupported != c.unheld ||
+			res.Workspace.SecretsNotReceived != c.notReceived {
+			t.Errorf("a first resume whose instance says %+v answered %+v (%s) after %d resumes", c,
+				res.Workspace, res.Error, host.resumed)
+		}
 	}
 }
