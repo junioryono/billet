@@ -268,10 +268,10 @@ export class LiveView {
   // field takes ends at FOCUS_WAIT. So a page can never raise a field, a password's or
   // an address's that the platform would fill, but under the person's own tap on it.
   onFocus(v) {
-    // A REPORT NAMING ITS DOCUMENT ONLY IN PART is no report: an engine names both or
-    // neither.
+    // A REPORT NAMING ITS DOCUMENT ONLY IN PART is no report, whatever it says is focused:
+    // an engine names both or neither.
     const named = focusDocOf(v);
-    if (!named && v && (v.page !== undefined || v.doc !== undefined) && mirrorFor(v)) {
+    if (!named && v && (v.page !== undefined || v.doc !== undefined)) {
       return;
     }
     this.focus = mirrorFor(v);
@@ -413,7 +413,7 @@ export class LiveView {
   // act sends what the mirror said, to the document the person opened it on, and clears
   // the field: what was typed for a document no longer shown is dropped.
   act(step) {
-    if (!this.arm.holds(this.meta)) {
+    if (this.tapLapsed() || !this.arm.holds(this.meta)) {
       if (step.reset) {
         this.clearField();
       }
@@ -431,10 +431,20 @@ export class LiveView {
     }
   }
 
+  // tapLapsed ends a tap whose moment has passed with no field confirmed, its timer late
+  // or not, before anything typed under it is sent.
+  tapLapsed() {
+    if (this.arm.expire(clock()) === "end") {
+      this.endMirror();
+      return true;
+    }
+    return false;
+  }
+
   // mirrorKey sends the keys a field does not type: Enter, Tab, the arrows and the like,
   // with their modifiers.
   mirrorKey(ev) {
-    if (ev.isComposing || !this.arm.holds(this.meta)) {
+    if (ev.isComposing || this.tapLapsed() || !this.arm.holds(this.meta)) {
       return;
     }
     const mods = modifiers(ev);
@@ -521,6 +531,9 @@ export class LiveView {
     s.addEventListener("pointerdown", (ev) => this.onPointer(ev, "down"));
     s.addEventListener("pointermove", (ev) => this.onPointer(ev, "move"));
     s.addEventListener("pointerup", (ev) => this.onPointer(ev, "up"));
+    // THE DOCUMENT GOING (a reload, a navigation) ENDS THE VIEW, said to the embedder before
+    // it goes: what replaces it may never boot or say anything.
+    window.addEventListener("pagehide", () => this.finish("lost", "The view has closed.", 0));
     s.addEventListener("pointercancel", (ev) => this.releasePress(ev.pointerId));
     s.addEventListener("lostpointercapture", (ev) => this.releasePress(ev.pointerId));
     s.addEventListener("wheel", (ev) => this.onWheel(ev), { passive: false });
@@ -585,9 +598,12 @@ export class LiveView {
       }
       const mapped = toPage(this.meta, rect, ev.clientX, ev.clientY, true);
       const button = type === "move" ? "none" : press.button;
-      // A RELEASE WHOSE PLACE CANNOT BE MAPPED counts no click, at the page's corner;
-      // one that can carries its press's count.
+      // A RELEASE WHOSE PLACE CANNOT BE MAPPED counts no click, at the page's corner, and
+      // the next press counts from one; one that can carries its press's count.
       const clicks = type === "move" || !mapped ? 0 : press.clicks;
+      if (type === "up" && !mapped) {
+        this.clicks.reset();
+      }
       this.send(pointerFrame(press.target, type, mapped || { x: 0, y: 0 }, ev, { button, clicks }));
       return;
     }
@@ -661,7 +677,7 @@ export class LiveView {
         return;
       }
       if (type === "start") {
-        this.remoteTouch = { at: Date.now(), x: touches[0].clientX, y: touches[0].clientY,
+        this.remoteTouch = { at: clock(), x: touches[0].clientX, y: touches[0].clientY,
           target: { page: this.meta.page, doc: this.meta.doc } };
       }
       if (this.remoteTouch) {
@@ -675,7 +691,7 @@ export class LiveView {
       this.send(touchFrame(tap.target, type, []));
       const t = ev.changedTouches[0];
       // A TAP IS A PERSON'S GESTURE: the keyboard comes up in it, or never.
-      if (type === "end" && t && sameDoc(tap.target, this.meta) && Date.now() - tap.at < 600 &&
+      if (type === "end" && t && sameDoc(tap.target, this.meta) && clock() - tap.at < 600 &&
           Math.hypot(t.clientX - tap.x, t.clientY - tap.y) < 12) {
         this.focusMirror();
       }

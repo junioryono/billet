@@ -1,8 +1,12 @@
 package edge
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -66,6 +70,20 @@ func (c *viewerCache) get(id string, now time.Time) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	return c.lookupLocked(id, now)
+}
+
+// getNow is get with its keep judged at the moment the cache is held, so an answer that
+// expired while its page waited for the lock is never given.
+func (c *viewerCache) getNow(id string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.lookupLocked(id, time.Now())
+}
+
+// lookupLocked is get's answer, c.mu held.
+func (c *viewerCache) lookupLocked(id string, now time.Time) []string {
 	k, ok := c.kept[id]
 	if !ok || !now.Before(k.until) {
 		delete(c.kept, id)
@@ -114,6 +132,31 @@ func (c *viewerCache) put(id string, origins []string, read, by time.Time) {
 
 // viewerSession is a browser session's id: what the page reads anything for.
 var viewerSession = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// sdkEdgeLine is the line of the SDK the edge writes its own origin into.
+const sdkEdgeLine = `  var EDGE = "";`
+
+// sdkFor is the SDK with origin written into it, as a JSON string, which escapes anything
+// a script element could end at. It refuses, and the edge serves no views, unless origin
+// is exactly an origin (a scheme, a host, nothing else) and the SDK holds its line once:
+// an SDK that names no edge would hand a token to any viewer of the right shape.
+func sdkFor(origin string) ([]byte, error) {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Scheme+"://"+u.Host != origin {
+		return nil, fmt.Errorf("edge: the live view's SDK cannot name the edge: %q is not an origin", origin)
+	}
+
+	if n := bytes.Count(liveview.SDK, []byte(sdkEdgeLine)); n != 1 {
+		return nil, fmt.Errorf("edge: the live view's SDK holds the line its edge is written into %d times, want once", n)
+	}
+
+	quoted, err := json.Marshal(origin)
+	if err != nil {
+		return nil, fmt.Errorf("edge: the live view's SDK: %w", err)
+	}
+
+	return bytes.Replace(liveview.SDK, []byte(sdkEdgeLine), []byte(`  var EDGE = `+string(quoted)+`;`), 1), nil
+}
 
 // viewerAsset is one file the page loads, and how it is served.
 type viewerAsset struct {
@@ -174,11 +217,16 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 		return nil
 	}
 
-	if kept := s.viewerKept.get(id, time.Now()); kept != nil {
+	by := time.Now().Add(s.viewerWait)
+
+	// A KEPT ANSWER, judged under the cache's own lock and within this page's bound.
+	if kept := s.viewerKept.getNow(id); kept != nil {
+		if !time.Now().Before(by) {
+			return nil
+		}
+
 		return kept
 	}
-
-	by := time.Now().Add(s.viewerWait)
 
 	read, cancel := context.WithDeadline(ctx, by)
 	defer cancel()
@@ -214,9 +262,13 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 	}
 
 	// WHAT THE READ BEFORE THIS ONE KEPT, while this page waited for it, answers, still
-	// within this page's bound.
-	if kept := s.viewerKept.get(id, time.Now()); kept != nil && time.Now().Before(by) {
+	// within this page's bound; past it the page frames nowhere and starts no read.
+	if kept := s.viewerKept.getNow(id); kept != nil {
 		<-s.viewerReading
+
+		if !time.Now().Before(by) {
+			return nil
+		}
 
 		return kept
 	}
@@ -271,6 +323,10 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 // viewerFile serves one of the page's files.
 func (s *Server) viewerFile(w http.ResponseWriter, r *http.Request) {
 	asset, ok := viewerAssets[r.PathValue("file")]
+	if ok && asset.crossOrigin {
+		// THE SDK AS THIS EDGE SERVES IT, its own origin written in.
+		asset.body = s.viewerSDK
+	}
 	if !ok {
 		api.WriteError(w, http.StatusNotFound, api.CodeNotFound, "no such file")
 
@@ -281,10 +337,8 @@ func (s *Server) viewerFile(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Type", asset.contentType)
 
 	if asset.crossOrigin {
-		// THE SDK IS LOADED BY AN APPLICATION'S OWN PAGE: it carries nothing of anyone's,
-		// and no credential is sent for it. Loaded by a classic script element from this
-		// address, it hands a token to this edge's viewer alone; a module or a copy has no
-		// script element to read its address from, and is held only to viewer_url's shape.
+		// THE SDK IS LOADED BY AN APPLICATION'S OWN PAGE: it carries nothing of anyone's
+		// but this edge's origin, written into it, and no credential is sent for it.
 		h.Set("Cross-Origin-Resource-Policy", "cross-origin")
 		h.Set("Access-Control-Allow-Origin", "*")
 	}

@@ -316,3 +316,15 @@ test("a token is a whole live view's token, or the page asks the edge nothing", 
   assert.ok(!validToken("blv_" + "A".repeat(42) + ","));
   assert.ok(!validToken(undefined));
 });
+
+// A COMPOSITION THIS MIRROR NEVER SAW BEGIN (one begun for a field since changed) ENDS
+// WITH NOTHING SENT, and the field reset; one it saw begin is sent once at its end.
+test("a composition the mirror never saw begin is dropped at its end", () => {
+  const fresh = new Mirror();
+  assert.deepEqual(fresh.input("日本", true), { send: null, backspace: false, reset: false });
+  assert.deepEqual(fresh.compositionEnd("日本"), { send: null, backspace: false, reset: true });
+
+  const seen = new Mirror();
+  seen.compositionStart();
+  assert.equal(seen.compositionEnd("日本").send, "日本");
+});

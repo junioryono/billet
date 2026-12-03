@@ -13,21 +13,21 @@ const SESSION = "0123456789abcdef0123456789abcdef";
 const VIEWER = `https://edge.example/browser/sessions/${SESSION}/live`;
 const TOKEN = "blv_" + "Q".repeat(43);
 
-// loadSDK runs sdk.js as a page's classic script, in a world of its own with a window
-// that records its message listeners.
-// Script stands for HTMLScriptElement in the SDK's realm: what a page's own script
-// elements are, as a clobbering element of another kind is not.
-class Script {
-  constructor(src) {
-    this.src = src;
+// sdkSource is sdk.js as an edge at edge serves it, its origin written in, or the
+// repository's copy without edge.
+function sdkSource(edge) {
+  const source = readFileSync(new URL("../js/sdk.js", import.meta.url), "utf8");
+  if (edge === undefined) {
+    return source;
   }
+  const line = '  var EDGE = "";';
+  assert.equal(source.split(line).length, 2, "the SDK holds its edge's line once");
+  return source.replace(line, `  var EDGE = ${JSON.stringify(edge)};`);
 }
 
-// loadSDK runs sdk.js in a world of its own: script, when given, is the address of the
-// script element Document's own currentScript names (none, as for a module, when not),
-// and shadow, when given, is what a page's markup put under the name currentScript on
-// the document itself.
-function loadSDK(script, shadow) {
+// loadSDK runs sdk.js in a world of its own, with a window that records its message
+// listeners: as an edge at edge serves it, or the repository's copy without edge.
+function loadSDK(edge) {
   const listeners = new Set();
   const timers = [];
   const win = {
@@ -38,11 +38,9 @@ function loadSDK(script, shadow) {
   };
   const posted = [];
   const frameWindow = { postMessage: (msg, origin) => posted.push({ msg, origin }) };
-  const loadListeners = [];
   const doc = {
     defaultView: win,
     createElement: (tag) => ({ tag, style: {}, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; },
-      addEventListener: (type, f) => type === "load" && loadListeners.push(f),
       contentWindow: frameWindow, parentNode: null }),
   };
   const container = {
@@ -51,24 +49,12 @@ function loadSDK(script, shadow) {
     appendChild(el) { this.children.push(el); el.parentNode = this; },
     removeChild(el) { this.children = this.children.filter((c) => c !== el); el.parentNode = null; },
   };
-  const real = typeof script === "string" ? new Script(script) : null;
-  class Document {
-    get currentScript() {
-      return real;
-    }
-  }
-  const document = new Document();
-  if (shadow !== undefined) {
-    Object.defineProperty(document, "currentScript", { value: shadow });
-  }
-  const context = vm.createContext({ URL, HTMLScriptElement: Script, Document, document });
-  vm.runInContext(readFileSync(new URL("../js/sdk.js", import.meta.url), "utf8"), context);
+  const context = vm.createContext({ URL });
+  vm.runInContext(sdkSource(edge), context);
   const deliver = (ev) => [...listeners].forEach((f) => f(ev));
   // fire runs every timer not cleared, as if its time had come.
   const fire = () => timers.filter((tm) => !tm.cleared).forEach((tm) => tm.f());
-  // load says the frame loaded a document.
-  const load = () => loadListeners.forEach((f) => f());
-  return { sdk: context.BilletLiveView, container, posted, frameWindow, deliver, listeners, timers, fire, load };
+  return { sdk: context.BilletLiveView, container, posted, frameWindow, deliver, listeners, timers, fire, context };
 }
 
 test("a frame that never says ready ends visibly, and its token is given to nobody", () => {
@@ -87,28 +73,25 @@ test("a frame that never says ready ends visibly, and its token is given to nobo
 // LOADED FROM AN EDGE, THE SDK HANDS A TOKEN TO THAT EDGE'S VIEWER ALONE, whatever
 // viewerUrl an embedding page was given; loaded from anywhere else it pins nothing.
 test("an SDK an edge served refuses another origin's viewer", () => {
-  const { sdk, container } = loadSDK("https://edge.example/browser/live-view/sdk.js");
-  assert.throws(() => sdk.mount(container, { viewerUrl: VIEWER.replace("edge.example", "attacker.example"),
-    token: TOKEN }), /not on the billet edge this script was loaded from/);
+  const attacker = VIEWER.replace("edge.example", "attacker.example");
+  const { sdk, container } = loadSDK("https://edge.example");
+  assert.throws(() => sdk.mount(container, { viewerUrl: attacker, token: TOKEN }),
+    /not on the billet edge this script was loaded from/);
   assert.doesNotThrow(() => sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN }));
 
-  const copied = loadSDK("https://app.example/vendor/sdk.js");
+  // THE REPOSITORY'S COPY NAMES NO EDGE, and is held only to viewerUrl's shape.
+  const copied = loadSDK();
   assert.doesNotThrow(() => copied.sdk.mount(copied.container, { viewerUrl: VIEWER, token: TOKEN }));
+});
 
-  // AN ELEMENT A PAGE'S MARKUP PUT UNDER THE NAME (<img name="currentScript">) NEITHER
-  // SWITCHES THE PIN OFF NOR TURNS IT: the document's own script still pins the edge.
-  const attacker = VIEWER.replace("edge.example", "attacker.example");
-  const shadowed = loadSDK("https://edge.example/browser/live-view/sdk.js",
-    new Script("https://attacker.example/browser/live-view/sdk.js"));
-  assert.throws(() => shadowed.sdk.mount(shadowed.container, { viewerUrl: attacker, token: TOKEN }),
-    /not on the billet edge this script was loaded from/, "a shadowed currentScript switched the pin off");
-  assert.doesNotThrow(() => shadowed.sdk.mount(shadowed.container, { viewerUrl: VIEWER, token: TOKEN }),
-    "a shadowed currentScript turned the pin to another origin");
-
-  // A MODULE HAS NO SCRIPT ELEMENT: a name a page put on the document pins nothing.
-  const module = loadSDK(undefined, new Script("https://attacker.example/browser/live-view/sdk.js"));
-  assert.doesNotThrow(() => module.sdk.mount(module.container, { viewerUrl: VIEWER, token: TOKEN }),
-    "a name on the document pinned a module to another origin");
+// A COPY THAT NAMES NO EDGE, LOADED AFTER THE EDGE'S OWN, LEAVES THE EDGE'S IN PLACE: what
+// a page's markup loads later never takes the pin away.
+test("an unpinned copy loaded later does not replace the edge's SDK", () => {
+  const { context } = loadSDK("https://edge.example");
+  const pinned = context.BilletLiveView;
+  vm.runInContext(sdkSource(), context);
+  assert.equal(context.BilletLiveView, pinned, "an unpinned copy replaced the edge's SDK");
+  assert.equal(context.BilletLiveView.edge, "https://edge.example");
 });
 
 // AN ENDING THE SDK GIVES ITSELF TAKES THE FRAME WITH IT: a view the application was told
@@ -125,18 +108,19 @@ test("a view the SDK ended says nothing more and keeps no frame", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ type: "ended", why: "unavailable", code: 0 }]);
 });
 
-// A FRAME THAT LOADS A SECOND DOCUMENT HAS LOST THE FIRST, whether or not the second ever
-// says ready (one that never boots, or that a policy refuses to frame, says nothing).
-test("a second document in the frame ends the view as lost", () => {
-  const { sdk, container, frameWindow, deliver, load } = loadSDK();
+// AN ENDING THE VIEWER REPORTS (its document going says lost before it goes) KEEPS THE
+// FRAME, which shows why, and lets go of the listener: nothing it says afterwards is heard.
+test("an ending the viewer reports keeps its frame and lets go of its listener", () => {
+  const { sdk, container, frameWindow, deliver, listeners } = loadSDK();
   const events = [];
   sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN, onEvent: (e) => events.push(e) });
-  load();
   deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } });
   deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.connected" } });
-  load();
+  deliver({ source: frameWindow, origin: "https://edge.example",
+    data: { type: "billet.live-view.ended", why: "lost", code: 0 } });
+  assert.equal(listeners.size, 0, "the listener stayed after the viewer's ending");
+  assert.equal(container.children.length, 1, "the frame of a viewer-reported ending went");
   assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ type: "connected" }, { type: "ended", why: "lost", code: 0 }]);
-  assert.equal(container.children.length, 0);
 });
 
 // A FRAME THAT LOADS AGAIN AFTER ITS TOKEN WENT holds none: the view has ended, once,

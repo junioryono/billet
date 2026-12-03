@@ -24,6 +24,11 @@ import { isViewer, openScript, parseEvent, viewerURL } from "./protocol";
 // say it connected or ended.
 const READY_WAIT = 20000;
 
+// monotonic is the clock both deadlines are kept on, which a device's clock corrected
+// backwards never stretches.
+const monotonic = () =>
+  globalThis.performance && typeof globalThis.performance.now === "function" ? globalThis.performance.now() : Date.now();
+
 export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
   const webview = useRef(null);
   // READ ONCE, AT MOUNT: a later viewerUrl or token is ignored, not mixed with these. The
@@ -39,6 +44,9 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
   // connectBy is when the page must have said it connected, from the hand-off: an effect
   // run again arms only what is left of it, never a fresh deadline.
   const connectBy = useRef(0);
+  // readyBy is when the page must have said it is ready, from the first mount: an effect
+  // run again arms only what is left of it.
+  const readyBy = useRef(0);
   // OVER once this component ended the view itself: the WebView goes with it, so a view
   // the application was told had ended is not still showing, or still holding input.
   const [over, setOver] = useState(false);
@@ -91,11 +99,14 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
   // the deadline again. The connect deadline is started at the hand-off, so a page that
   // was ready late still has its whole time to connect.
   useEffect(() => {
+    if (readyBy.current === 0) {
+      readyBy.current = monotonic() + READY_WAIT;
+    }
     const timer = setTimeout(() => {
       if (stage.current === "waiting") {
         fail();
       }
-    }, READY_WAIT);
+    }, Math.max(0, readyBy.current - monotonic()));
     // AN EFFECT RUN AGAIN WHILE THE TOKEN IS HANDED (a refresh in development, a hidden
     // screen shown again) arms what is left of the connect deadline, as its cleanup
     // cleared it.
@@ -105,7 +116,7 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
         if (stage.current === "handed") {
           endHere("unavailable");
         }
-      }, Math.max(0, connectBy.current - Date.now()));
+      }, Math.max(0, connectBy.current - monotonic()));
     }
     return () => {
       clearTimeout(timer);
@@ -132,6 +143,11 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       if (stage.current !== "waiting") {
         return;
       }
+      // A READY PAST ITS DEADLINE, its timer late or not, is given nothing.
+      if (monotonic() > readyBy.current) {
+        fail();
+        return;
+      }
       const script = openScript(pending.current, viewer.current);
       if (!script || !webview.current) {
         fail();
@@ -142,7 +158,7 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       // THE CONNECT DEADLINE: an injection that landed in a document reloaded meanwhile
       // reaches no opener, and the view then ends rather than waiting forever.
       clearTimeout(connectTimer.current);
-      connectBy.current = Date.now() + READY_WAIT;
+      connectBy.current = monotonic() + READY_WAIT;
       connectTimer.current = setTimeout(() => {
         if (stage.current === "handed") {
           endHere("unavailable");
@@ -155,6 +171,11 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       return;
     }
     if (ev.type === "connected") {
+      // A CONNECTION PAST ITS DEADLINE, its timer late or not, is an ending.
+      if (stage.current === "handed" && monotonic() > connectBy.current) {
+        endHere("unavailable");
+        return;
+      }
       stage.current = "open";
       clearTimeout(connectTimer.current);
     } else if (ev.type === "ended") {

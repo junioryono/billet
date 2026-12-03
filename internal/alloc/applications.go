@@ -541,15 +541,22 @@ func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, key
 		return nil, fmt.Errorf("%w: %w", ErrEmbedOrigins, err)
 	}
 
-	// AN UNCHANGED LIST TAKES NO WRITER, answered from a read of the row and then of the
-	// key. THE ROW FIRST: a read may see each statement at its own moment (PostgreSQL's
-	// READ COMMITTED), and a key's standing never comes back once revoked, expired or its
-	// application removed, so a key that stands after the row was read stood when it was
-	// read, and the list answered is one the key's standing and the row shared.
+	// AN UNCHANGED LIST TAKES NO WRITER, answered from reads of the key's changes, then the
+	// row, then the key, each of which may see its own moment (PostgreSQL's READ
+	// COMMITTED). THE CHANGES FIRST: a row read after them is at least as new, so a change
+	// another request committed between them makes this list unchanged rather than one
+	// refused past a bound it no longer needs. THE KEY LAST: a revocation or a removal never
+	// comes back, so a key that is not revoked after the row was read was not revoked when
+	// it was; its expiry is judged at one moment, as everywhere.
 	unchanged := false
 
 	err = a.db.View(ctx, func(db querier) error {
 		q := state.ReadQueries(db)
+
+		keyChanges, err := a.keyEmbedChanges(ctx, q, id)
+		if err != nil {
+			return err
+		}
 
 		r, err := q.ReadApplication(ctx, id)
 
@@ -575,11 +582,6 @@ func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, key
 
 		// A KEY PAST ITS BOUND IS REFUSED HERE, without the writer; the transaction asks
 		// again, and its answer is the one that holds.
-		keyChanges, err := a.keyEmbedChanges(ctx, q, id)
-		if err != nil {
-			return err
-		}
-
 		return embedChangesExceeded(keyChanges, a.now())
 	})
 

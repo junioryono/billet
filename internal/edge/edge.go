@@ -308,6 +308,8 @@ type Server struct {
 	views    views
 	// viewerReading is the slots of the viewer page's reads of the ledger (#1026), and
 	// viewerWait each read's bound, viewerReadWait, which a test shortens.
+	// viewerSDK is the SDK as this edge serves it, its own origin written into it.
+	viewerSDK     []byte
 	viewerReading chan struct{}
 	viewerWaiting chan struct{}
 	viewerWait    time.Duration
@@ -374,6 +376,16 @@ func New(base context.Context, o Options) (*Server, error) {
 
 	budget := o.ViewBandwidth
 
+	// THE SDK NAMES THIS EDGE, or the edge serves no views: one that named none would hand
+	// a token to any viewer of the right shape.
+	var sdk []byte
+	if o.Views != nil {
+		var err error
+		if sdk, err = sdkFor(o.Origin); err != nil {
+			return nil, err
+		}
+	}
+
 	return &Server{opts: o, cookies: webauth.Cookies{Secure: o.Secure}, base: base, sealKey: key,
 		heldBatch: heldBatch, settleEvery: 2 * time.Second, touched: map[string]time.Time{}, touching: make(chan struct{}, touchesAtOnce),
 		live: map[string]*live{}, previews: previews{codes: map[string]*previewCode{},
@@ -386,7 +398,7 @@ func New(base context.Context, o Options) (*Server, error) {
 		views: views{byApp: map[string]int{}, slots: make(chan struct{}, viewAll), frameWait: viewWriteWait,
 			admitWait: viewAdmitWait, budget: budget, pauseCap: viewPauseCap},
 		viewerReading: make(chan struct{}, viewerReads), viewerWaiting: make(chan struct{}, viewerWaiters),
-		viewerWait: viewerReadWait}, nil
+		viewerWait: viewerReadWait, viewerSDK: sdk}, nil
 }
 
 // Handler is the edge's routes, each behind the edge's headers and limits.

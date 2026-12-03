@@ -356,6 +356,11 @@ export class Mirror {
 
   // compositionEnd ends one; the value is then read as any input's.
   compositionEnd(value) {
+    // A COMPOSITION THIS MIRROR NEVER SAW BEGIN (one begun for a field since changed) ends
+    // with nothing sent, and the field reset.
+    if (!this.composing) {
+      return { send: null, backspace: false, reset: true };
+    }
     this.composing = false;
     return this.input(value, false);
   }

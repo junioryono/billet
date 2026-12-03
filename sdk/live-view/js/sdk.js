@@ -24,34 +24,14 @@
   var TOKEN = /^blv_[A-Za-z0-9_-]{43}$/;
   var VIEWER = /^\/browser\/sessions\/[0-9a-f]{32}\/live$/;
   var LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
-  // SERVED is the origin of the edge this script was loaded from, when a classic script
-  // element loaded it from an edge's own address for it: a token is then posted to that
-  // edge's viewer alone, whatever viewerUrl an embedding page was given. A module or a
-  // copy has no such element, and is held only to viewerUrl's shape.
-  var SERVED = servedFrom(root);
-
-  function servedFrom(r) {
-    try {
-      // THE DOCUMENT'S OWN currentScript, read through Document's accessor and never the
-      // name on the document, which a page's own markup can shadow (<img
-      // name="currentScript">) to switch the pin off or turn it; and a script element,
-      // nothing else.
-      var accessor = r.Document && Object.getOwnPropertyDescriptor(r.Document.prototype, "currentScript");
-      var s = accessor && typeof accessor.get === "function" && r.document ? accessor.get.call(r.document) : null;
-      if (typeof r.HTMLScriptElement !== "function" || !(s instanceof r.HTMLScriptElement)) {
-        return null;
-      }
-      if (typeof s.src === "string" && s.src) {
-        var u = new URL(s.src);
-        if (u.pathname === "/browser/live-view/sdk.js") {
-          return u.origin;
-        }
-      }
-    } catch (e) {
-      // A script with no address of its own pins nothing.
-    }
-    return null;
-  }
+  // EDGE is the origin of the billet edge that served this file, written into it by the
+  // edge as it serves it (the line below is replaced whole), so however the file is
+  // loaded (a script element, a module, a shadow tree, a bundle of what the edge served)
+  // a token is posted to that edge's viewer alone, whatever viewerUrl an embedding page
+  // was given. A copy of the repository's file names none, and is held only to
+  // viewerUrl's shape.
+  var EDGE = "";
+  var SERVED = EDGE === "" ? null : EDGE;
 
   function mount(container, options) {
     var opts = options || {};
@@ -80,7 +60,13 @@
     var origin = url.origin;
     var token = opts.token;
     var onEvent = typeof opts.onEvent === "function" ? opts.onEvent : function () {};
-    var frame = container.ownerDocument.createElement("iframe");
+    // THE DOCUMENT'S OWN METHODS, read through Document's prototype and never by name on
+    // the document, where a page's markup can put an element of its own (<iframe
+    // name="defaultView">).
+    var doc = container.ownerDocument;
+    var proto = root.Document && root.Document.prototype;
+    var frame = proto && typeof proto.createElement === "function" ? proto.createElement.call(doc, "iframe")
+      : doc.createElement("iframe");
     frame.src = url.href;
     frame.title = typeof opts.title === "string" ? opts.title : "Live view of a browser session";
     frame.referrerPolicy = "no-referrer";
@@ -90,14 +76,14 @@
     frame.style.height = "100%";
     frame.style.display = "block";
 
-    var win = container.ownerDocument.defaultView;
+    var view = proto && Object.getOwnPropertyDescriptor(proto, "defaultView");
+    var win = view && typeof view.get === "function" ? view.get.call(doc) : doc.defaultView;
     var waitReady = typeof opts.readyTimeout === "number" && opts.readyTimeout > 0 ? opts.readyTimeout : 20000;
     var readyTimer = 0;
     var connectTimer = 0;
     var ended = false;
     var handed = false;
     var connected = false;
-    var loads = 0;
 
     function emit(out) {
       if (out.type === "ended") {
@@ -113,17 +99,23 @@
       }
     }
 
-    // finish is an ending the SDK gives itself, once: its token, its timers, its listener
-    // and its frame all go before the application is told, so a view it was told had
-    // ended never connects or holds input afterwards.
-    function finish(why) {
-      if (ended) {
-        return;
-      }
+    // release lets go of everything the view holds but its frame: its token, its timers and
+    // its listener. Every ending does, and so does destroy.
+    function release() {
       token = null;
       win.clearTimeout(readyTimer);
       win.clearTimeout(connectTimer);
       win.removeEventListener("message", onMessage);
+    }
+
+    // finish is an ending the SDK gives itself, once: what the view holds and its frame all
+    // go before the application is told, so a view it was told had ended never connects
+    // or holds input afterwards.
+    function finish(why) {
+      if (ended) {
+        return;
+      }
+      release();
       if (frame.parentNode) {
         frame.parentNode.removeChild(frame);
       }
@@ -174,34 +166,29 @@
         return;
       }
       emit(out);
+      // AN ENDING THE VIEWER REPORTED keeps its frame, which shows why, and lets go of the
+      // rest.
+      if (type === "ended") {
+        release();
+      }
     }
 
     win.addEventListener("message", onMessage);
-    // A FRAME THAT LOADS A SECOND DOCUMENT has lost the first, and its token with it,
-    // whether or not the second says ready: one that never boots, or that its policy
-    // refuses to frame, says nothing at all.
-    frame.addEventListener("load", function () {
-      loads++;
-      if (loads > 1) {
-        finish("lost");
-      }
-    });
-    container.appendChild(frame);
 
-    // A FRAME THAT NEVER SAYS READY ENDS, and its token goes with it.
+    // A FRAME THAT NEVER SAYS READY ENDS, and its token goes with it: armed before the frame
+    // is put in, so nothing that fails after it leaves a frame no deadline ends.
     readyTimer = win.setTimeout(function () {
       if (token !== null) {
         finish("unavailable");
       }
     }, waitReady);
+    container.appendChild(frame);
 
     return {
       frame: frame,
       destroy: function () {
-        token = null;
-        win.clearTimeout(readyTimer);
-        win.clearTimeout(connectTimer);
-        win.removeEventListener("message", onMessage);
+        ended = true;
+        release();
         if (frame.parentNode) {
           frame.parentNode.removeChild(frame);
         }
@@ -209,5 +196,11 @@
     };
   }
 
-  root.BilletLiveView = Object.freeze({ mount: mount, version: 1 });
+  // A COPY THAT NAMES NO EDGE NEVER REPLACES ONE THAT DOES: a page's own script element
+  // for the edge's SDK keeps its pin whatever else a page's markup loads after it.
+  var installed = root.BilletLiveView;
+  if (SERVED === null && installed && typeof installed.edge === "string" && installed.edge !== "") {
+    return;
+  }
+  root.BilletLiveView = Object.freeze({ mount: mount, version: 1, edge: SERVED === null ? "" : SERVED });
 })(typeof globalThis !== "undefined" ? globalThis : this);

@@ -449,17 +449,19 @@ func TestAPageTakesAFreeReadWithEveryPlaceInTheLineTaken(t *testing.T) {
 		vr.srv.viewerWaiting <- struct{}{}
 	}
 
-	t.Cleanup(func() {
-		for range viewerWaiters {
-			<-vr.srv.viewerWaiting
-		}
-	})
-
 	rec := vr.page(t, "/browser/sessions/"+viewerSID+"/live")
 
 	if got := frameAncestors(t, rec); got != "https://app.example" {
 		t.Errorf("frame-ancestors %q with the read free, want the session's origins", got)
 	}
+
+	// THE PAGE TOOK NO PLACE AND KEPT NO READ: the line is as the test filled it, and the
+	// read is free again once its answer is kept (the rig goes with the test).
+	if n := len(vr.srv.viewerWaiting); n != viewerWaiters {
+		t.Errorf("%d places in the line are taken after the page, want the %d the test took", n, viewerWaiters)
+	}
+
+	waitFor(t, func() bool { return len(vr.srv.viewerReading) == 0 })
 }
 
 // THE PAGE'S FILES ARE ITS OWN, BY THEIR NAMES ALONE: each served as what it is, the SDK
@@ -479,7 +481,9 @@ func TestThePagesFilesAreServedByName(t *testing.T) {
 		"view.js":  {liveview.View, "text/javascript; charset=utf-8", "same-origin", ""},
 		"core.js":  {liveview.Core, "text/javascript; charset=utf-8", "same-origin", ""},
 		"live.css": {liveview.Style, "text/css; charset=utf-8", "same-origin", ""},
-		"sdk.js":   {liveview.SDK, "text/javascript; charset=utf-8", "cross-origin", "*"},
+		// THE SDK WITH THIS EDGE'S ORIGIN WRITTEN INTO IT, and nothing else of it changed.
+		"sdk.js": {bytes.Replace(liveview.SDK, []byte(`  var EDGE = "";`),
+			[]byte(`  var EDGE = "`+origin+`";`), 1), "text/javascript; charset=utf-8", "cross-origin", "*"},
 	} {
 		rec := vr.page(t, "/browser/live-view/"+name)
 
@@ -498,6 +502,30 @@ func TestThePagesFilesAreServedByName(t *testing.T) {
 		"/browser/live-view/..%2fembed.go", "/browser/live-view/"} {
 		if rec := vr.page(t, path); rec.Code != http.StatusNotFound {
 			t.Errorf("%s answered %d, want 404", path, rec.Code)
+		}
+	}
+}
+
+// THE SDK'S LINE FOR ITS EDGE IS THERE ONCE, so every edge writes its origin into it; and
+// what is written is a JSON string, which no origin's characters end early.
+func TestTheSDKNamesTheEdgeThatServesIt(t *testing.T) {
+	t.Parallel()
+
+	if n := bytes.Count(liveview.SDK, []byte(sdkEdgeLine)); n != 1 {
+		t.Fatalf("the SDK holds its edge's line %d times, want once", n)
+	}
+
+	got, err := sdkFor("https://edge.example:8443")
+	if err != nil || !bytes.Contains(got, []byte(`  var EDGE = "https://edge.example:8443";`)) ||
+		bytes.Contains(got, []byte(sdkEdgeLine)) {
+		t.Errorf("an edge's origin was not written into the SDK: %v", err)
+	}
+
+	// WHAT IS NOT EXACTLY AN ORIGIN NAMES NO EDGE, and the edge serves no views.
+	for _, bad := range []string{"", "https://edge.example/", "https://edge.example/path", "edge.example",
+		`https://edge.example"</script>`, "ftp://edge.example", "https://user@edge.example"} {
+		if _, err := sdkFor(bad); err == nil {
+			t.Errorf("the SDK was written to name %q", bad)
 		}
 	}
 }
