@@ -303,10 +303,15 @@ export class LiveView {
       // of kind starts it empty, so a composition begun for one field is never sent to
       // the next.
       const changed = this.field.dataset.kind !== kindOf(want);
+      const composing = this.mirror.composing;
       this.shape(this.field, want);
       this.field.dataset.kind = kindOf(want);
       if (changed) {
         this.clearField();
+        // A COMPOSITION BEGUN FOR THE LAST FIELD is dropped to its end and its commit.
+        if (composing) {
+          this.mirror.discard();
+        }
       }
     } else {
       this.makeField(want);
@@ -349,7 +354,15 @@ export class LiveView {
     const live = () => this.field === field;
     field.addEventListener("beforeinput", (ev) => live() && this.beforeInput(ev));
     field.addEventListener("compositionstart", () => live() && this.mirror.compositionStart());
-    field.addEventListener("compositionend", () => live() && this.act(this.mirror.compositionEnd(field.value)));
+    field.addEventListener("compositionend", () => {
+      if (!live()) {
+        return;
+      }
+      this.act(this.mirror.compositionEnd(field.value));
+      // A DISCARDED COMPOSITION'S COMMIT comes in this task or not at all.
+      const mirror = this.mirror;
+      setTimeout(() => mirror.settle(), 0);
+    });
     field.addEventListener("input", (ev) => live() && this.act(this.mirror.input(field.value, ev.isComposing)));
     field.addEventListener("keydown", (ev) => live() && this.mirrorKey(ev));
     field.addEventListener("focus", () => this.caretEnd());
@@ -678,9 +691,13 @@ export class LiveView {
       }
       if (type === "start") {
         this.remoteTouch = { at: clock(), x: touches[0].clientX, y: touches[0].clientY,
-          target: { page: this.meta.page, doc: this.meta.doc } };
+          target: { page: this.meta.page, doc: this.meta.doc }, moved: false };
       }
       if (this.remoteTouch) {
+        // A CONTACT THAT TRAVELLED is a drag, wherever it ends: it never arms the field.
+        if (Math.hypot(touches[0].clientX - this.remoteTouch.x, touches[0].clientY - this.remoteTouch.y) >= 12) {
+          this.remoteTouch.moved = true;
+        }
         this.send(touchFrame(this.remoteTouch.target, type, points));
       }
       return;
@@ -691,7 +708,7 @@ export class LiveView {
       this.send(touchFrame(tap.target, type, []));
       const t = ev.changedTouches[0];
       // A TAP IS A PERSON'S GESTURE: the keyboard comes up in it, or never.
-      if (type === "end" && t && sameDoc(tap.target, this.meta) && clock() - tap.at < 600 &&
+      if (type === "end" && t && !tap.moved && sameDoc(tap.target, this.meta) && clock() - tap.at < 600 &&
           Math.hypot(t.clientX - tap.x, t.clientY - tap.y) < 12) {
         this.focusMirror();
       }

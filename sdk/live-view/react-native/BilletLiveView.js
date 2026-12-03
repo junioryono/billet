@@ -47,6 +47,10 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
   // readyBy is when the page must have said it is ready, from the first mount: an effect
   // run again arms only what is left of it.
   const readyBy = useRef(0);
+  // SET AT THE FIRST RENDER, before the WebView exists to send anything.
+  if (readyBy.current === 0) {
+    readyBy.current = monotonic() + READY_WAIT;
+  }
   // OVER once this component ended the view itself: the WebView goes with it, so a view
   // the application was told had ended is not still showing, or still holding input.
   const [over, setOver] = useState(false);
@@ -99,9 +103,6 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
   // the deadline again. The connect deadline is started at the hand-off, so a page that
   // was ready late still has its whole time to connect.
   useEffect(() => {
-    if (readyBy.current === 0) {
-      readyBy.current = monotonic() + READY_WAIT;
-    }
     const timer = setTimeout(() => {
       if (stage.current === "waiting") {
         fail();

@@ -611,11 +611,21 @@ func (a *Allocator) keyEmbedChanges(ctx context.Context, q state.ReadOps, id str
 	return at, nil
 }
 
-// embedChangesExceeded refuses a key's change once the minute holds the bound's worth,
-// naming when one more would fit: when the oldest of the newest bound's worth leaves it
-// (changes are newest first). Nil admits.
+// embedChangesExceeded refuses a key's change once the minute up to now holds the bound's
+// worth, naming when one more would fit: when the oldest of the newest bound's worth leaves
+// it (changes are newest first). Nil admits. A change read earlier that has left the
+// minute by now counts nothing.
 func embedChangesExceeded(changes []string, now time.Time) error {
-	if len(changes) < application.EmbedOriginChangesPerMinute {
+	since := now.Add(-time.Minute)
+
+	in := 0
+	for _, at := range changes {
+		if parseStamp(at).After(since) {
+			in++
+		}
+	}
+
+	if in < application.EmbedOriginChangesPerMinute {
 		return nil
 	}
 

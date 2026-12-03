@@ -33,6 +33,12 @@
   var EDGE = "";
   var SERVED = EDGE === "" ? null : EDGE;
 
+  // now is the clock deadlines are kept on: monotonic where the page has one.
+  function now() {
+    var perf = root.performance;
+    return perf && typeof perf.now === "function" ? perf.now() : Date.now();
+  }
+
   function mount(container, options) {
     var opts = options || {};
     var url;
@@ -84,6 +90,14 @@
     var ended = false;
     var handed = false;
     var connected = false;
+    // port is the viewer document's own, given with its ready: the token goes on it, and
+    // everything the viewer says after comes on it, whether or not its frame is still in
+    // the page.
+    var port = null;
+    // readyBy and connectBy are the deadlines, on a monotonic clock, checked when a message
+    // comes as well as by their timers, which a busy page may run late.
+    var readyBy = now() + waitReady;
+    var connectBy = 0;
 
     function emit(out) {
       if (out.type === "ended") {
@@ -106,6 +120,14 @@
       win.clearTimeout(readyTimer);
       win.clearTimeout(connectTimer);
       win.removeEventListener("message", onMessage);
+      if (port !== null) {
+        port.onmessage = null;
+        try {
+          port.close();
+        } catch (e) {
+          // A port its document took with it is closed already.
+        }
+      }
     }
 
     // finish is an ending the SDK gives itself, once: what the view holds and its frame all
@@ -122,8 +144,50 @@
       emit({ type: "ended", why: why, code: 0 });
     }
 
+    // onMessage hears the frame say it is ready: from the frame's own window, at the
+    // viewer's origin, with the port of the document that says it.
     function onMessage(ev) {
       if (ended || ev.source !== frame.contentWindow || ev.origin !== origin) {
+        return;
+      }
+      var d = ev.data;
+      if (!d || d.type !== PREFIX + "ready") {
+        return;
+      }
+      if (token !== null) {
+        var p = ev.ports && ev.ports[0];
+        if (!p || typeof p.postMessage !== "function") {
+          return;
+        }
+        // A READY PAST ITS DEADLINE, its timer late or not, is given nothing.
+        if (now() > readyBy) {
+          finish("unavailable");
+          return;
+        }
+        win.clearTimeout(readyTimer);
+        port = p;
+        port.onmessage = onPort;
+        port.postMessage({ type: PREFIX + "open", token: token });
+        token = null;
+        handed = true;
+        // THE CONNECT DEADLINE: a token sent to a document going away would otherwise leave
+        // the view neither connected nor ended.
+        connectBy = now() + waitReady;
+        connectTimer = win.setTimeout(function () {
+          if (!connected) {
+            finish("unavailable");
+          }
+        }, waitReady);
+      } else if (handed) {
+        // A SECOND READY is a frame that loaded again after its token went: it holds none
+        // now, and the view has ended.
+        finish("lost");
+      }
+    }
+
+    // onPort hears what the viewer says once it has its token.
+    function onPort(ev) {
+      if (ended) {
         return;
       }
       var d = ev.data;
@@ -131,46 +195,34 @@
         return;
       }
       var type = d.type.slice(PREFIX.length);
-      if (type === "ready") {
-        if (token !== null) {
-          win.clearTimeout(readyTimer);
-          frame.contentWindow.postMessage({ type: PREFIX + "open", token: token }, origin);
-          token = null;
-          handed = true;
-          // THE CONNECT DEADLINE: a token posted into a document navigating away, or a
-          // frame that loaded again into a page that never says ready, would otherwise
-          // leave the view neither connected nor ended.
-          connectTimer = win.setTimeout(function () {
-            if (!connected) {
-              finish("unavailable");
-            }
-          }, waitReady);
-        } else if (handed) {
-          // A SECOND READY is a frame that loaded again after its token went: it holds
-          // none now, and the view has ended.
-          finish("lost");
-        }
-        return;
-      }
-      if (type === "connected" || type === "ended") {
+      if (type === "connected") {
         win.clearTimeout(connectTimer);
-        connected = connected || type === "connected";
-      }
-      var out = { type: type };
-      if (type === "input") {
-        out.held = d.held === true;
-      } else if (type === "ended") {
-        out.why = typeof d.why === "string" ? d.why : "lost";
-        out.code = typeof d.code === "number" ? d.code : 0;
-      } else if (type !== "connected") {
+        // A CONNECTION PAST ITS DEADLINE, its timer late or not, is an ending.
+        if (!connected && now() > connectBy) {
+          finish("unavailable");
+          return;
+        }
+        connected = true;
+        emit({ type: "connected" });
         return;
       }
-      emit(out);
-      // AN ENDING THE VIEWER REPORTED keeps its frame, which shows why, and lets go of the
-      // rest.
-      if (type === "ended") {
-        release();
+      if (type === "input") {
+        emit({ type: "input", held: d.held === true });
+        return;
       }
+      if (type !== "ended") {
+        return;
+      }
+      win.clearTimeout(connectTimer);
+      var why = typeof d.why === "string" ? d.why : "lost";
+      // A VIEWER WHOSE DOCUMENT IS GOING ("lost") leaves nothing to show: its frame goes
+      // too. Any other ending keeps the frame, which shows why.
+      if (why === "lost") {
+        finish("lost");
+        return;
+      }
+      emit({ type: "ended", why: why, code: typeof d.code === "number" ? d.code : 0 });
+      release();
     }
 
     win.addEventListener("message", onMessage);

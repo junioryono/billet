@@ -17,7 +17,7 @@ import {
   keyFromEvent,
   keyPress,
   mirrorFor,
-  openFrom,
+  openFromPort,
   pinchZoom,
   pointerFrame,
   readJSON,
@@ -255,19 +255,16 @@ test("a pinch keeps the point under the fingers' middle where it was", () => {
   assert.equal(pinchZoom(start, centre, centre, 100, centre, 1000).scale, 4);
 });
 
-test("a framed viewer takes one token, from its parent alone", () => {
+test("a framed viewer takes one token, on its own port alone", () => {
   const parent = {};
   const token = "blv_" + "T".repeat(43);
   const ev = (over) => ({ source: parent, origin: "https://app.example", data: { type: OPEN, token }, ...over });
-  assert.equal(openFrom(ev({}), parent, false), token);
-  assert.equal(openFrom(ev({ source: {} }), parent, false), null, "a sibling or an opener is not the parent");
-  assert.equal(openFrom(ev({ source: null }), parent, false), null);
-  assert.equal(openFrom(ev({}), parent, true), null, "a second token, once one was taken");
-  assert.equal(openFrom(ev({ origin: "null" }), parent, false), null, "an origin no reply can be addressed to");
-  assert.equal(openFrom(ev({ data: { type: "billet.live-view.other", token } }), parent, false), null);
-  assert.equal(openFrom(ev({ data: { type: OPEN, token: token + "x" } }), parent, false), null);
-  assert.equal(openFrom(ev({ data: "blv" }), parent, false), null);
-  assert.equal(openFrom(null, parent, false), null);
+  assert.equal(openFromPort(ev({}), false), token);
+  assert.equal(openFromPort(ev({}), true), null, "a second token, once one was taken");
+  assert.equal(openFromPort(ev({ data: { type: "billet.live-view.other", token } }), false), null);
+  assert.equal(openFromPort(ev({ data: { type: OPEN, token: token + "x" } }), false), null);
+  assert.equal(openFromPort(ev({ data: "blv" }), false), null);
+  assert.equal(openFromPort(null, false), null);
 });
 
 test("a composition sends nothing until it ends, then sends what it composed once", () => {
@@ -327,4 +324,24 @@ test("a composition the mirror never saw begin is dropped at its end", () => {
   const seen = new Mirror();
   seen.compositionStart();
   assert.equal(seen.compositionEnd("日本").send, "日本");
+});
+
+// A COMPOSITION DISCARDED WHEN ITS FIELD CHANGED sends nothing of itself: not its updates,
+// its end, nor the input that commits it after its end (Safari's order); the next input is
+// the person's again, and so is anything after a settle (Chrome's order, no commit after).
+test("a discarded composition sends nothing of itself, to its commit", () => {
+  const safari = new Mirror();
+  safari.compositionStart();
+  safari.discard();
+  assert.equal(safari.input("日", true).send, null, "an update of the discarded composition was sent");
+  assert.equal(safari.compositionEnd("日本").send, null, "the discarded composition's end was sent");
+  assert.equal(safari.input("日本", false).send, null, "the discarded composition's commit was sent");
+  assert.equal(safari.input(SENTINEL + "a", false).send, "a", "the next thing typed was dropped");
+
+  const chrome = new Mirror();
+  chrome.compositionStart();
+  chrome.discard();
+  assert.equal(chrome.compositionEnd("日本").send, null);
+  chrome.settle();
+  assert.equal(chrome.input(SENTINEL + "a", false).send, "a", "typing after a settled discard was dropped");
 });

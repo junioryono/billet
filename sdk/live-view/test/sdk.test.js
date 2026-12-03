@@ -51,10 +51,29 @@ function loadSDK(edge) {
   };
   const context = vm.createContext({ URL });
   vm.runInContext(sdkSource(edge), context);
-  const deliver = (ev) => [...listeners].forEach((f) => f(ev));
+  // ports are the ports each ready came with, the newest last: what the SDK sends on one is
+  // posted, as "port"; what the viewer says after its ready goes on the newest.
+  const ports = [];
+  const newPort = () => ({ onmessage: null, closed: false, close() { this.closed = true; },
+    postMessage(msg) { posted.push({ msg, origin: "port" }); } });
+  // deliver is a message from the frame: a ready comes to the window with a port of its
+  // own; anything else the viewer says comes on its port, if the SDK listens on one.
+  const deliver = (ev) => {
+    if (ev.data && ev.data.type === "billet.live-view.ready") {
+      const port = newPort();
+      ports.push(port);
+      [...listeners].forEach((f) => f({ ...ev, ports: ev.ports || [port] }));
+      return;
+    }
+    const port = ports[ports.length - 1];
+    if (ev.source === frameWindow && ev.origin === "https://edge.example" && port && port.onmessage) {
+      port.onmessage({ data: ev.data });
+    }
+  };
   // fire runs every timer not cleared, as if its time had come.
   const fire = () => timers.filter((tm) => !tm.cleared).forEach((tm) => tm.f());
-  return { sdk: context.BilletLiveView, container, posted, frameWindow, deliver, listeners, timers, fire, context };
+  return { sdk: context.BilletLiveView, container, posted, frameWindow, deliver, listeners, timers, fire, context,
+    ports };
 }
 
 test("a frame that never says ready ends visibly, and its token is given to nobody", () => {
@@ -117,10 +136,35 @@ test("an ending the viewer reports keeps its frame and lets go of its listener",
   deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } });
   deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.connected" } });
   deliver({ source: frameWindow, origin: "https://edge.example",
-    data: { type: "billet.live-view.ended", why: "lost", code: 0 } });
+    data: { type: "billet.live-view.ended", why: "revoked", code: 4401 } });
   assert.equal(listeners.size, 0, "the listener stayed after the viewer's ending");
   assert.equal(container.children.length, 1, "the frame of a viewer-reported ending went");
+  assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ type: "connected" },
+    { type: "ended", why: "revoked", code: 4401 }]);
+});
+
+// A VIEWER WHOSE DOCUMENT IS GOING says lost on its port before it goes, heard whether or
+// not its frame is still in the page, and its frame goes too: nothing is left showing
+// "Connecting" with no token.
+test("a viewer's document going ends the view as lost and takes its frame", () => {
+  const { sdk, container, frameWindow, deliver, ports, listeners } = loadSDK();
+  const events = [];
+  sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN, onEvent: (e) => events.push(e) });
+  deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } });
+  ports[0].onmessage({ data: { type: "billet.live-view.connected" } });
+  ports[0].onmessage({ data: { type: "billet.live-view.ended", why: "lost", code: 0 } });
   assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ type: "connected" }, { type: "ended", why: "lost", code: 0 }]);
+  assert.equal(container.children.length, 0, "the frame of a document that went stayed");
+  assert.equal(listeners.size, 0);
+  assert.ok(ports[0].closed, "the port was not closed");
+});
+
+// A READY WITH NO PORT IS NO VIEWER of this version: it is given nothing.
+test("a ready with no port of its own is given no token", () => {
+  const { sdk, container, frameWindow, deliver, posted } = loadSDK();
+  sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN });
+  deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" }, ports: [] });
+  assert.equal(posted.length, 0);
 });
 
 // A FRAME THAT LOADS AGAIN AFTER ITS TOKEN WENT holds none: the view has ended, once,
@@ -181,7 +225,7 @@ test("the token goes once to the frame's own origin, and only when the frame say
   deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } });
   // ACROSS THE SCRIPT'S OWN REALM, compared as JSON.
   assert.deepEqual(JSON.parse(JSON.stringify(posted)),
-    [{ msg: { type: "billet.live-view.open", token: TOKEN }, origin: "https://edge.example" }]);
+    [{ msg: { type: "billet.live-view.open", token: TOKEN }, origin: "port" }]);
 
   deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.input", held: true } });
   deliver({ source: frameWindow, origin: "https://edge.example",

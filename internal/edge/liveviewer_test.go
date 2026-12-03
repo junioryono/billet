@@ -511,8 +511,13 @@ func TestThePagesFilesAreServedByName(t *testing.T) {
 func TestTheSDKNamesTheEdgeThatServesIt(t *testing.T) {
 	t.Parallel()
 
-	if n := bytes.Count(liveview.SDK, []byte(sdkEdgeLine)); n != 1 {
+	if n := sdkEdgeLines(liveview.SDK); n != 1 {
 		t.Fatalf("the SDK holds its edge's line %d times, want once", n)
+	}
+
+	// A LINE THAT IS ONLY MENTIONED (in a comment) IS NOT THE LINE.
+	if n := sdkEdgeLines([]byte("// " + sdkEdgeLine + "\n")); n != 0 {
+		t.Errorf("a comment naming the line counted %d times", n)
 	}
 
 	got, err := sdkFor("https://edge.example:8443")
@@ -523,7 +528,8 @@ func TestTheSDKNamesTheEdgeThatServesIt(t *testing.T) {
 
 	// WHAT IS NOT EXACTLY AN ORIGIN NAMES NO EDGE, and the edge serves no views.
 	for _, bad := range []string{"", "https://edge.example/", "https://edge.example/path", "edge.example",
-		`https://edge.example"</script>`, "ftp://edge.example", "https://user@edge.example"} {
+		`https://edge.example"</script>`, "ftp://edge.example", "https://user@edge.example", "https://edge.example:",
+		"https://Edge.example"} {
 		if _, err := sdkFor(bad); err == nil {
 			t.Errorf("the SDK was written to name %q", bad)
 		}

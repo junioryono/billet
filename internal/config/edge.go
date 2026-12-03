@@ -539,6 +539,12 @@ func originHostErrors(field, shown string, u *url.URL, ip net.IP) []error {
 
 	port := u.Port()
 	if port == "" {
+		// AN EMPTY PORT (a host ending in a colon) a browser leaves out of its origin.
+		if strings.HasSuffix(u.Host, ":") {
+			errs = append(errs, fmt.Errorf("%s %s ends its host in a colon with no port; leave the colon out",
+				field, shown))
+		}
+
 		return errs
 	}
 

@@ -137,6 +137,8 @@ func TestTheEdgeRefusesWhatItCannotServeSafely(t *testing.T) {
 			"must be an origin alone"},
 		{"the default port", "public_url: https://Billet.Example.com", "public_url: https://billet.example.com:443",
 			"names its scheme's default port"},
+		{"an empty port", "public_url: https://Billet.Example.com", `public_url: "https://billet.example.com:"`,
+			"ends its host in a colon with no port"},
 		{"http's default port", "public_url: https://Billet.Example.com", "public_url: http://localhost:80",
 			"names its scheme's default port"},
 		{"port zero", "public_url: https://Billet.Example.com", "public_url: https://billet.example.com:0",

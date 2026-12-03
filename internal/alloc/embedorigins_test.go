@@ -297,6 +297,28 @@ func TestARefusalPastTheBoundNamesWhenOneMoreFits(t *testing.T) {
 	}
 }
 
+// A CHANGE READ BEFORE IT LEFT THE MINUTE COUNTS NOTHING ONCE IT HAS: the refusal is
+// judged at the moment it is made, not when its changes were read.
+func TestARefusalCountsOnlyChangesStillInTheMinute(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+	changes := []string{ts(now.Add(-5 * time.Second)), ts(now.Add(-10 * time.Second)), ts(now.Add(-20 * time.Second)),
+		ts(now.Add(-30 * time.Second)), ts(now.Add(-40 * time.Second)), ts(now.Add(-61 * time.Second))}
+
+	if err := embedChangesExceeded(changes, now); err != nil {
+		t.Errorf("five changes in the minute and one past it were refused: %v", err)
+	}
+
+	changes[5] = ts(now.Add(-50 * time.Second))
+
+	if exceeded, ok := errors.AsType[*application.Exceeded](embedChangesExceeded(changes, now)); !ok ||
+		exceeded.Which != application.QuotaEmbedOriginChanges {
+		t.Error("six changes in the minute were not refused")
+	}
+}
+
 // countKind is how many of events are of kind.
 func countKind(events []ApplicationEvent, kind string) int {
 	n := 0

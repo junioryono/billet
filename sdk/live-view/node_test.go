@@ -63,6 +63,14 @@ func TestThePageLoadsOnlyItsOwnFiles(t *testing.T) {
 	// no source of the edge's, a style element or a style attribute is inline.
 	lower := strings.ToLower(string(page))
 
+	// THE BOOT SCRIPT IS A MODULE, as its imports need, and the stylesheet a stylesheet.
+	for _, want := range []string{`<script type="module" src="/browser/live-view/boot.js"></script>`,
+		`<link rel="stylesheet" href="/browser/live-view/live.css">`} {
+		if !strings.Contains(string(page), want) {
+			t.Errorf("the page does not carry %s", want)
+		}
+	}
+
 	// EACH ELEMENT BY ITS OWN ATTRIBUTE (a script's src, a link's href), of that name and
 	// not one ending in it (data-src): a source of the edge's own files.
 	for element, attribute := range map[string]string{"<script": "src", "<link": "href"} {

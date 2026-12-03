@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -141,12 +142,16 @@ const sdkEdgeLine = `  var EDGE = "";`
 // is exactly an origin (a scheme, a host, nothing else) and the SDK holds its line once:
 // an SDK that names no edge would hand a token to any viewer of the right shape.
 func sdkFor(origin string) ([]byte, error) {
+	// AS A BROWSER WRITES IT: a scheme, a lower-case host, and a port only where it is
+	// written and not empty, so the SDK's edge is the origin its viewer's URL has.
 	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Scheme+"://"+u.Host != origin {
-		return nil, fmt.Errorf("edge: the live view's SDK cannot name the edge: %q is not an origin", origin)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Scheme+"://"+u.Host != origin ||
+		strings.HasSuffix(u.Host, ":") || u.Host != strings.ToLower(u.Host) {
+		return nil, errors.New("edge: the live view's SDK cannot name the edge: its origin is not one as a browser " +
+			"writes it")
 	}
 
-	if n := bytes.Count(liveview.SDK, []byte(sdkEdgeLine)); n != 1 {
+	if n := sdkEdgeLines(liveview.SDK); n != 1 {
 		return nil, fmt.Errorf("edge: the live view's SDK holds the line its edge is written into %d times, want once", n)
 	}
 
@@ -156,6 +161,19 @@ func sdkFor(origin string) ([]byte, error) {
 	}
 
 	return bytes.Replace(liveview.SDK, []byte(sdkEdgeLine), []byte(`  var EDGE = `+string(quoted)+`;`), 1), nil
+}
+
+// sdkEdgeLines is how many whole lines of sdk are the line its edge is written into.
+func sdkEdgeLines(sdk []byte) int {
+	n := 0
+
+	for line := range bytes.SplitSeq(sdk, []byte("\n")) {
+		if string(line) == sdkEdgeLine {
+			n++
+		}
+	}
+
+	return n
 }
 
 // viewerAsset is one file the page loads, and how it is served.
@@ -262,8 +280,10 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 	}
 
 	// WHAT THE READ BEFORE THIS ONE KEPT, while this page waited for it, answers, still
-	// within this page's bound; past it the page frames nowhere and starts no read.
-	if kept := s.viewerKept.getNow(id); kept != nil {
+	// within this page's bound; past it, kept or not, the page frames nowhere and starts
+	// no read.
+	kept := s.viewerKept.getNow(id)
+	if kept != nil || !time.Now().Before(by) {
 		<-s.viewerReading
 
 		if !time.Now().Before(by) {
@@ -284,6 +304,14 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 	// nowhere and are kept nowhere.
 	go func() {
 		defer func() { <-s.viewerReading }()
+
+		// A READ ITS PAGE NO LONGER WAITS FOR IS NOT STARTED: a source that ignores its
+		// context would hold the one read for nobody.
+		if read.Err() != nil || !time.Now().Before(by) {
+			answered <- nil
+
+			return
+		}
 
 		origins, err := s.opts.Views.EmbedOrigins(read, id)
 		if err != nil || read.Err() != nil || !time.Now().Before(by) {

@@ -352,10 +352,30 @@ export class Mirror {
   // compositionStart begins a composition: nothing is sent until it ends.
   compositionStart() {
     this.composing = true;
+    this.discarding = "";
+  }
+
+  // discard drops the composition under way when the field it was begun for changed: its
+  // updates, its end and the one input that commits it after its end send nothing.
+  discard() {
+    this.discarding = "composing";
+  }
+
+  // settle ends a discard whose composition ended with no commit after it (a browser that
+  // writes nothing more), so the next thing typed is the person's.
+  settle() {
+    if (this.discarding === "ended") {
+      this.discarding = "";
+    }
   }
 
   // compositionEnd ends one; the value is then read as any input's.
   compositionEnd(value) {
+    if (this.discarding) {
+      this.composing = false;
+      this.discarding = "ended";
+      return { send: null, backspace: false, reset: true };
+    }
     // A COMPOSITION THIS MIRROR NEVER SAW BEGIN (one begun for a field since changed) ends
     // with nothing sent, and the field reset.
     if (!this.composing) {
@@ -368,6 +388,14 @@ export class Mirror {
   // input is the field's value after an input event. While a composition runs, the
   // field keeps what the keyboard is composing and nothing is sent.
   input(value, isComposing) {
+    // WHAT A DISCARDED COMPOSITION STILL WRITES is dropped: every input while it runs, and
+    // the one that commits it after its end.
+    if (this.discarding) {
+      if (this.discarding === "ended" && !isComposing) {
+        this.discarding = "";
+      }
+      return { send: null, backspace: false, reset: true };
+    }
     if (this.composing || isComposing) {
       return { send: null, backspace: false, reset: false };
     }
@@ -483,14 +511,12 @@ export function kindOf(want) {
 // OPEN is the one message a framed viewer takes its token from.
 export const OPEN = "billet.live-view.open";
 
-// openFrom is the token a framed viewer takes from ev, a message event, or null: only a
-// message from parent (the window that framed it), from an origin a reply can be
-// addressed to, of the one shape, carrying a whole token, and only while nothing was
-// taken yet.
-export function openFrom(ev, parent, taken) {
+// openFromPort is the token a message on the viewer's own port carries, or null: only
+// the party the port was given to (whoever framed this document when it said ready) can
+// send on it, and only the first token is taken.
+export function openFromPort(ev, taken) {
   const d = ev && ev.data;
-  if (taken || !ev || ev.source !== parent || ev.origin === "null" || typeof ev.origin !== "string" ||
-      !d || d.type !== OPEN || !validToken(d.token)) {
+  if (taken || !d || d.type !== OPEN || !validToken(d.token)) {
     return null;
   }
   return d.token;
