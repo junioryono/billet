@@ -1115,6 +1115,11 @@ func TestANewGuestsListStartsFromNothing(t *testing.T) {
 	if flush < 0 || add < 0 || flush > add {
 		t.Fatalf("a new guest's cidr set was not emptied before its own prefixes went in:\n%s", script)
 	}
+
+	if !strings.Contains(script, "flush set bridge billet_egress denied_"+guestKey) {
+		t.Fatalf("a new guest's denied set was not emptied, so its report could say what another was refused:\n%s",
+			script)
+	}
 }
 
 // A RUNNING GUEST'S LIST PUT BACK KEEPS WHAT ITS SETS HOLD (#1296): what its names admitted stays

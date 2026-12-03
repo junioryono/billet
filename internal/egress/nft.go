@@ -353,6 +353,11 @@ func attachScript(b binding) string {
 
 		line("add set %s denied_%s { type ipv4_addr . inet_proto . inet_service; size %d; flags dynamic; counter; }",
 			table, b.key, MaxDenied)
+
+		// AND ITS REPORT ONLY WHAT IT WAS REFUSED.
+		if b.fresh {
+			line("flush set %s denied_%s", table, b.key)
+		}
 		line("add counter %s denied_c_%s", table, b.key)
 		line("add counter %s outside_c_%s", table, b.key)
 		line("add counter %s ipv6_c_%s", table, b.key)
