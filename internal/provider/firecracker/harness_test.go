@@ -999,6 +999,8 @@ type recordedRun struct {
 type harness struct {
 	p    *Provider
 	disk *fakeDisk
+	// cgroups is each jail's cgroup on the fake host, by jail id; none unless a test made one.
+	cgroups map[string]*fakeCgroup
 	// receiver is every guest's secrets' receiver in a checkout harness, which a
 	// workspace's repository token is pushed to (#1191); receiverOn replaces it with one
 	// that reads what each guest had been told.
@@ -1362,6 +1364,65 @@ func (h *harness) tapOwner(tap string) (int, bool, error) {
 }
 
 // tapAlias is the kernel's answer for a device's alias on the fake host.
+// fakeCgroup is a microVM's cgroup on the fake host: populated or not, and, when stuck,
+// one a kill leaves populated, as a process in D-state would.
+type fakeCgroup struct {
+	populated, stuck bool
+	readErr          error
+	kills            int
+}
+
+// cgroupState is the kernel's cgroup.events for a jail on the fake host: absent unless a
+// test made one, as for a VMM no cgroup was made for.
+func (h *harness) cgroupState(j jail) (cgroupState, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	c := h.cgroups[j.id]
+
+	switch {
+	case c == nil:
+		return cgroupAbsent, nil
+	case c.readErr != nil:
+		return 0, c.readErr
+	case c.populated:
+		return cgroupPopulated, nil
+	}
+
+	return cgroupEmpty, nil
+}
+
+// cgroupKill is a write of cgroup.kill on the fake host.
+func (h *harness) cgroupKill(j jail) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	c := h.cgroups[j.id]
+	if c == nil {
+		return errors.New("no such cgroup")
+	}
+
+	c.kills++
+
+	if !c.stuck {
+		c.populated = false
+	}
+
+	return nil
+}
+
+// putCgroup gives a jail a cgroup on the fake host.
+func (h *harness) putCgroup(id string, c *fakeCgroup) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.cgroups == nil {
+		h.cgroups = map[string]*fakeCgroup{}
+	}
+
+	h.cgroups[id] = c
+}
+
 func (h *harness) tapAlias(tap string) (string, bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1491,6 +1552,7 @@ func tryHarness(t *testing.T, opts ...Option) (*harness, error) {
 		withRunner(h.record),
 		withTapOwner(h.tapOwner),
 		withTapAlias(h.tapAlias),
+		withCgroups(h.cgroupState, h.cgroupKill),
 		// mknod and chown need root and a real device; what matters for these tests
 		// is that they were CALLED with the right arguments, which the jail
 		// assertions check by the file the fake creates.

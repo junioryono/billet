@@ -290,6 +290,10 @@ type Provider struct {
 	// that would not go keeps the claims it names (#1284).
 	removeJailFn   func(jail) error
 	procMountsPath string
+	// cgroupStateFn and cgroupKillFn read and kill a microVM's cgroup, the stop's proof
+	// (#1392); seams, so a test stands in for the kernel's cgroup v2.
+	cgroupStateFn func(jail) (cgroupState, error)
+	cgroupKillFn  func(jail) error
 
 	// bootWait bounds how long Launch waits for a VMM to answer its own API.
 	bootWait time.Duration
@@ -552,6 +556,8 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	}
 	p.removeCgroupFn = p.removeCgroup
 	p.removeJailFn = jail.remove
+	p.cgroupStateFn = p.cgroupStateOf
+	p.cgroupKillFn = p.killCgroup
 	p.runningVMM = func(ctx context.Context, j jail, res resources) (*os.File, error) {
 		return apiPeerExecutable(ctx, j.socket(), res.UID)
 	}
@@ -2501,6 +2507,26 @@ func (p *Provider) discardWith(ctx context.Context, id string, failures []error)
 // observe is a destroy's: a VMM proved gone without billet's signal is counted as a
 // guest that ended first (noteEndedFirst).
 func (p *Provider) stopVMM(ctx context.Context, j jail, observe bool) error {
+	// THE CGROUP IS THE PROOF (#1392), never the pid file or the socket, which are in the
+	// chroot the VMM had and say only what it left there: an escaped VMM that removed both, or
+	// wrote a dead pid, read as gone, and its uid was released while it ran.
+	state, err := p.cgroupStateFn(j)
+	if err != nil {
+		return fmt.Errorf("firecracker: whether the microVM %s still runs could not be told from its cgroup: %w",
+			j.id, err)
+	}
+
+	if state != cgroupAbsent {
+		return p.stopVMMByCgroup(ctx, j, observe, state)
+	}
+
+	// NO CGROUP: a VMM a release from before every launch asked for one started, which the
+	// pid file alone tells of, as it always did.
+	return p.stopVMMByPID(ctx, j, observe)
+}
+
+// stopVMMByPID stops a VMM that has no cgroup by the pid its jail's pid file names.
+func (p *Provider) stopVMMByPID(ctx context.Context, j jail, observe bool) error {
 	pid, err := p.vmmPID(j)
 	if err != nil {
 		return err
