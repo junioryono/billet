@@ -37,7 +37,15 @@ const (
 	QuotaContexts           = "contexts"
 	QuotaConcurrentSessions = "concurrent_sessions"
 	QuotaSessionsPerMinute  = "sessions_per_minute"
+	// QuotaEmbedOriginChanges is the changes an application's own keys may make to its
+	// embed origins in a minute (#1026), EmbedOriginChangesPerMinute: not an operator's
+	// quota but a fixed bound, since each change is an event the ledger keeps.
+	QuotaEmbedOriginChanges = "embed_origin_changes"
 )
+
+// EmbedOriginChangesPerMinute bounds the changes an application's keys make to its
+// embed origins in a minute; an operator's are not counted.
+const EmbedOriginChangesPerMinute = 6
 
 // Validate says the quotas are each at least one and within ceiling.
 func (q Quotas) Validate(ceiling Quotas) error {
@@ -82,6 +90,9 @@ func (e *Exceeded) Error() string {
 	case QuotaSessionsPerMinute:
 		return "the application started " + strconv.Itoa(e.Limit) + " browser sessions in the last minute, its " +
 			"quota; try again after Retry-After"
+	case QuotaEmbedOriginChanges:
+		return "the application changed its embed origins " + strconv.Itoa(e.Limit) + " times in the last minute; " +
+			"try again after Retry-After"
 	}
 
 	return "the application's " + e.Which + " quota refused the request"
@@ -175,4 +186,6 @@ const (
 	EventQuotasChanged = "quotas_changed"
 	EventKeyCreated    = "key_created"
 	EventKeyRevoked    = "key_revoked"
+	// EventEmbedOrigins is its embed origins set (#1026), by its operator or itself.
+	EventEmbedOrigins = "embed_origins"
 )

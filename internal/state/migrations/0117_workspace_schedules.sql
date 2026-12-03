@@ -1,4 +1,4 @@
--- migration 115: workspace_schedules
+-- migration 117: workspace_schedules
 --
 -- SCHEDULED WORKSPACES (#1321). A schedule records its owner's request, made in advance,
 -- to open a workspace of a repository at a ref and start its coding agent on a prompt, at

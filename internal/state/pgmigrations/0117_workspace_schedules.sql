@@ -1,6 +1,6 @@
--- migration 115: workspace schedules
+-- migration 117: workspace schedules
 --
--- The twin of internal/state/migrations/0115_workspace_schedules.sql; the reasoning is there.
+-- The twin of internal/state/migrations/0117_workspace_schedules.sql; the reasoning is there.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.

@@ -448,7 +448,8 @@ linters:
 
         # AN APPLICATION'S WORDS ARE A LEAF (#1025). The ledger writer admits by its
         # quotas, the API answers its refusal and #1022's sessions count against it,
-        # so whatever this imported each would; the standard library only.
+        # and the edge holds a viewer page's embed origins to its parser (#1026), so
+        # whatever this imported each would; the standard library only.
         application:
           list-mode: strict
           files:
@@ -1257,7 +1258,20 @@ linters:
         # gives it over the ledger, and mounts the API: those, and nothing that could
         # schedule, dispatch or open the ledger itself. A terminal it serves (#511) is
         # relay's frames over the one WebSocket package, both leaves: the stream under
-        # them is the assembly's to open.
+        # them is the assembly's to open. The live view's page and scripts it serves
+        # (#1026) are sdk/live-view's embedded files, and the origins it lets frame them
+        # are held to application's parser, a leaf, before they reach a header.
+        # THE LIVE VIEW'S BROWSER SIDE IS FILES (#1026). The edge links the package
+        # for its embedded page and scripts alone, so it imports embed and nothing
+        # else: no ledger, no network, no program the control plane would then link.
+        liveview:
+          list-mode: strict
+          files:
+            - "${config-path}/sdk/live-view/**"
+            - "!$test"
+          allow:
+            - embed$
+
         edge:
           list-mode: strict
           files:
@@ -1267,6 +1281,8 @@ linters:
             - $gostd
             - golang.org/x/sync/singleflight$
             - github.com/junioryono/billet/internal/api$
+            - github.com/junioryono/billet/internal/application$
+            - github.com/junioryono/billet/sdk/live-view$
             - github.com/junioryono/billet/internal/github$
             - github.com/junioryono/billet/internal/oidc$
             - github.com/junioryono/billet/internal/relay$
@@ -1417,6 +1433,24 @@ linters:
           allow:
             - $gostd
             - golang.org/x/sys/unix$
+
+        # AN APPLICATION'S GOLDEN AS ITS REPOSITORY DECLARES IT (#518) is words and rules the
+        # plane, the node and the guest each hold a declaration to: the standard library, the
+        # YAML parser config uses, and config for the egress grammar. It reaches nothing.
+        goldenspec:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/goldenspec/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - gopkg.in/yaml.v3$
+            - github.com/junioryono/billet/internal/config$
+          deny:
+            - pkg: "net"
+              desc: "internal/goldenspec is words and rules a ledger writer imports, and reaches no network (#518)."
+            - pkg: "os/exec"
+              desc: "internal/goldenspec is words and rules a ledger writer imports, and runs no program (#518)."
 
         # THE BARRIER A FORK PASSES BEFORE IT IS RELEASED RUNS INSIDE THE GUEST (#938), beside
         # its hold, and answers in the hold's words: the standard library, x/sys/unix for the

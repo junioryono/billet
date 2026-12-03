@@ -13,14 +13,28 @@ import (
 )
 
 // newestMigration is the version rewindNewest takes back off a ledger.
-const newestMigration = 115
+const newestMigration = 117
 
-// undoWorkspaceSchedules is what migration 115 added, taken back with its record; each
+// undoApplicationEmbedOrigins is what migration 116 added, taken back with its record.
+// undoWorkspaceSchedules is what migration 117 added, taken back with its record; each
 // table's indexes go with it.
 var undoWorkspaceSchedules = []string{
 	`DROP TABLE workspace_tasks`,
 	`DROP TABLE workspace_schedule_runs`,
 	`DROP TABLE workspace_schedules`,
+	`DELETE FROM schema_migrations WHERE version = 117`,
+}
+
+var undoApplicationEmbedOrigins = []string{
+	`ALTER TABLE applications DROP COLUMN embed_origins`,
+	`DELETE FROM schema_migrations WHERE version = 116`,
+}
+
+// undoGoldenApplication is what migration 115 added, taken back with its record.
+var undoGoldenApplication = []string{
+	`ALTER TABLE goldens DROP COLUMN application_digest`,
+	`ALTER TABLE goldens DROP COLUMN application_commit`,
+	`ALTER TABLE goldens DROP COLUMN application`,
 	`DELETE FROM schema_migrations WHERE version = 115`,
 }
 
@@ -354,7 +368,7 @@ func ledgerAt78(t *testing.T) string {
 	rewindNewest(t, db)
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range append(slices.Concat(undoGoldenNetwork, undoWorkspaceHomeUnsettled, undoWorkspaceComputeHomes, undoNodeUpgradeClaims, undoEFSHomeProbes, undoWorkspaceConversation, undoKeptAssignments, undoWorkspaceForks, undoWorkspaceClone, undoBrowserLiveViews, undoEFSHomes, undoWorkspaceRemovalGuard, undoBrowserContexts, undoBrowserSessions, undoWorkspaceSecretsRefusal, undoWorkspaceSecretSources, undoApplications, undoWorkspaceTokenRefusal, undoWorkspaceDestroyProofs, undoWorkspaceSecrets, undoWorkspaceSuspends, undoEdgeGitHubLinks, undoEdgeTokens, undoWorkspaceNetwork, undoSealing, undoNodeMemoryGuard, undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
+		for _, stmt := range append(slices.Concat(undoApplicationEmbedOrigins, undoGoldenApplication, undoGoldenNetwork, undoWorkspaceHomeUnsettled, undoWorkspaceComputeHomes, undoNodeUpgradeClaims, undoEFSHomeProbes, undoWorkspaceConversation, undoKeptAssignments, undoWorkspaceForks, undoWorkspaceClone, undoBrowserLiveViews, undoEFSHomes, undoWorkspaceRemovalGuard, undoBrowserContexts, undoBrowserSessions, undoWorkspaceSecretsRefusal, undoWorkspaceSecretSources, undoApplications, undoWorkspaceTokenRefusal, undoWorkspaceDestroyProofs, undoWorkspaceSecrets, undoWorkspaceSuspends, undoEdgeGitHubLinks, undoEdgeTokens, undoWorkspaceNetwork, undoSealing, undoNodeMemoryGuard, undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
 			`ALTER TABLE pool_orders DROP COLUMN release_contradicted`,
 			`ALTER TABLE pool_orders DROP COLUMN release_reason`,
 			`ALTER TABLE pool_orders DROP COLUMN release_requested_at`,

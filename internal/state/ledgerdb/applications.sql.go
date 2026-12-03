@@ -9,6 +9,61 @@ import (
 	"context"
 )
 
+const applicationKeyEventsSince = `-- name: ApplicationKeyEventsSince :many
+SELECT at
+  FROM application_events
+ WHERE application_id = $1
+   AND kind = $2
+   AND key_id <> ''
+   AND at > CAST($3 AS TEXT)
+   AND at <= CAST($4 AS TEXT)
+ ORDER BY at DESC
+ LIMIT CAST($5 AS BIGINT)
+`
+
+type ApplicationKeyEventsSinceParams struct {
+	ApplicationID string
+	Kind          string
+	Since         string
+	Until         string
+	MaxRows       int64
+}
+
+// When each of one application's events of one kind that a key of its own did after
+// since and no later than until happened, newest first, bounded: a rate's window, read
+// in the transaction that would add to it. An operator's events name no key and are not
+// among them, and an event stamped after until (a clock since stepped back) counts
+// nothing. The window is the index's range (application_id, at), so a write reads the
+// minute's events and never the application's history.
+func (q *Queries) ApplicationKeyEventsSince(ctx context.Context, arg ApplicationKeyEventsSinceParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, applicationKeyEventsSince,
+		arg.ApplicationID,
+		arg.Kind,
+		arg.Since,
+		arg.Until,
+		arg.MaxRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var at string
+		if err := rows.Scan(&at); err != nil {
+			return nil, err
+		}
+		items = append(items, at)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const countStandingApplicationKeys = `-- name: CountStandingApplicationKeys :one
 SELECT CAST(COUNT(*) AS BIGINT) FROM application_keys
  WHERE application_id = $1 AND revoked_at = ''
@@ -317,7 +372,7 @@ func (q *Queries) ListApplicationKeysEndedSince(ctx context.Context, arg ListApp
 
 const listApplications = `-- name: ListApplications :many
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
-       max_sessions_per_minute, created_at, created_by, removed_at, removed_by
+       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins
   FROM applications
  WHERE CASE WHEN removed_at = '' THEN 0 ELSE 1 END > CAST($1 AS BIGINT)
     OR (CASE WHEN removed_at = '' THEN 0 ELSE 1 END = CAST($1 AS BIGINT)
@@ -366,6 +421,7 @@ func (q *Queries) ListApplications(ctx context.Context, arg ListApplicationsPara
 			&i.CreatedBy,
 			&i.RemovedAt,
 			&i.RemovedBy,
+			&i.EmbedOrigins,
 		); err != nil {
 			return nil, err
 		}
@@ -417,7 +473,7 @@ func (q *Queries) ListStandingApplicationKeysNamed(ctx context.Context, prefix s
 
 const readApplication = `-- name: ReadApplication :one
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
-       max_sessions_per_minute, created_at, created_by, removed_at, removed_by
+       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins
   FROM applications
  WHERE application_id = $1
 `
@@ -439,6 +495,7 @@ func (q *Queries) ReadApplication(ctx context.Context, applicationID string) (Ap
 		&i.CreatedBy,
 		&i.RemovedAt,
 		&i.RemovedBy,
+		&i.EmbedOrigins,
 	)
 	return i, err
 }
@@ -616,9 +673,42 @@ func (q *Queries) ReadApplicationKeysByID(ctx context.Context, packed string) ([
 	return items, nil
 }
 
+const readBrowserSessionEmbedOrigins = `-- name: ReadBrowserSessionEmbedOrigins :many
+SELECT a.embed_origins
+  FROM browser_sessions s
+  JOIN applications a ON a.application_id = s.application_id
+ WHERE s.id = $1 AND a.removed_at = ''
+`
+
+// The embed origins of the standing application a browser session is of, which the
+// session's viewer page names as its frame-ancestors: no row for a session that does not
+// exist or whose application was removed.
+func (q *Queries) ReadBrowserSessionEmbedOrigins(ctx context.Context, sessionID string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, readBrowserSessionEmbedOrigins, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var embed_origins string
+		if err := rows.Scan(&embed_origins); err != nil {
+			return nil, err
+		}
+		items = append(items, embed_origins)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const readStandingApplicationNamed = `-- name: ReadStandingApplicationNamed :one
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
-       max_sessions_per_minute, created_at, created_by, removed_at, removed_by
+       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins
   FROM applications
  WHERE name = $1 AND removed_at = ''
 `
@@ -641,6 +731,7 @@ func (q *Queries) ReadStandingApplicationNamed(ctx context.Context, name string)
 		&i.CreatedBy,
 		&i.RemovedAt,
 		&i.RemovedBy,
+		&i.EmbedOrigins,
 	)
 	return i, err
 }
@@ -717,6 +808,27 @@ func (q *Queries) RevokeApplicationKeysOf(ctx context.Context, arg RevokeApplica
 		arg.RevokedBy,
 		arg.ApplicationID,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setApplicationEmbedOrigins = `-- name: SetApplicationEmbedOrigins :execrows
+UPDATE applications
+   SET embed_origins = CAST($1 AS TEXT)
+ WHERE application_id = $2 AND removed_at = ''
+`
+
+type SetApplicationEmbedOriginsParams struct {
+	EmbedOrigins  string
+	ApplicationID string
+}
+
+// Sets a standing application's embed origins (#1026), space-separated and sorted; a
+// removed one keeps what it had, and frames nothing.
+func (q *Queries) SetApplicationEmbedOrigins(ctx context.Context, arg SetApplicationEmbedOriginsParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setApplicationEmbedOrigins, arg.EmbedOrigins, arg.ApplicationID)
 	if err != nil {
 		return 0, err
 	}

@@ -92,6 +92,17 @@
         "additionalProperties": false,
         "description": "ApplicationResponse is the application a key belongs to, and that key: never the key itself, which nothing but its holder has.",
         "properties": {
+          "embed_origins": {
+            "description": "EmbedOrigins are the https origins that may frame the application's sessions' live view (#1026), sorted; empty frames it nowhere.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "embed_origins_unreadable": {
+            "description": "EmbedOriginsUnreadable says the ledger holds a list of embed origins billet did not write: the live view is framed nowhere until they are set again. Absent otherwise.",
+            "type": "boolean"
+          },
           "id": {
             "type": "string"
           },
@@ -124,6 +135,7 @@
           }
         },
         "required": [
+          "embed_origins",
           "id",
           "key",
           "name",
@@ -456,6 +468,39 @@
         ],
         "type": "object"
       },
+      "api.EmbedOriginsRequest": {
+        "additionalProperties": false,
+        "description": "EmbedOriginsRequest replaces the application's embed origins whole.",
+        "properties": {
+          "origins": {
+            "description": "Origins are https origins written exactly (https://, a host, an optional port other than 443, nothing after it), at most 16; an empty list frames the live view nowhere. Required.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "origins"
+        ],
+        "type": "object"
+      },
+      "api.EmbedOriginsResponse": {
+        "additionalProperties": false,
+        "description": "EmbedOriginsResponse is the application's embed origins as kept: lower-cased and sorted.",
+        "properties": {
+          "embed_origins": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "embed_origins"
+        ],
+        "type": "object"
+      },
       "api.ErrorBody": {
         "additionalProperties": false,
         "description": "ErrorBody is what was refused and why. Code is one word a program reads; Message is billet's own words for a person, and never quotes what a request, GitHub or a guest wrote.",
@@ -471,7 +516,7 @@
             "type": "string"
           },
           "quota": {
-            "description": "Quota names the quota that refused a request answered 429 quota_exceeded: contexts, concurrent_sessions or sessions_per_minute. Absent otherwise.",
+            "description": "Quota names the quota that refused a request answered 429 quota_exceeded: contexts, concurrent_sessions, sessions_per_minute or embed_origin_changes. Absent otherwise.",
             "type": "string"
           }
         },
@@ -651,6 +696,10 @@
           "url": {
             "description": "URL is the session's view, a WebSocket. The token goes in its subprotocols, never in the URL: offer Subprotocol and \"billet.token.\" followed by the token.",
             "type": "string"
+          },
+          "viewer_url": {
+            "description": "ViewerURL is the page an end user is shown the view in (#1026, ADR-050): framed by one of the application's embed origins through billet's SDK, or opened in a mobile app's WebView, and handed the token afterwards, never in its URL.",
+            "type": "string"
           }
         },
         "required": [
@@ -692,6 +741,10 @@
           },
           "url": {
             "description": "URL is the session's view, a WebSocket. The token goes in its subprotocols, never in the URL: offer Subprotocol and \"billet.token.\" followed by the token.",
+            "type": "string"
+          },
+          "viewer_url": {
+            "description": "ViewerURL is the page an end user is shown the view in (#1026, ADR-050): framed by one of the application's embed origins through billet's SDK, or opened in a mobile app's WebView, and handed the token afterwards, never in its URL.",
             "type": "string"
           }
         },
@@ -4077,6 +4130,99 @@
           }
         ],
         "summary": "The application whose key the request presented, its quotas, and that key"
+      }
+    },
+    "/api/v1/application/embed-origins": {
+      "put": {
+        "operationId": "setEmbedOrigins",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/api.EmbedOriginsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.EmbedOriginsResponse"
+                }
+              }
+            },
+            "description": "Replace the https origins that may frame the application's sessions' live view"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "applicationKey": []
+          }
+        ],
+        "summary": "Replace the https origins that may frame the application's sessions' live view"
       }
     },
     "/api/v1/browser/contexts": {

@@ -31,6 +31,9 @@ var (
 	// ErrApplicationKeyNotFound is a key never made, or one forgotten past
 	// retention: either way it names nobody.
 	ErrApplicationKeyNotFound = errors.New("alloc: no such application key")
+	// ErrEmbedOrigins is a list of embed origins application.ParseEmbedOrigins refuses;
+	// its error says which and why.
+	ErrEmbedOrigins = errors.New("alloc: the embed origins are not ones an application may name")
 )
 
 // ApplicationKeyEnd is why a key was revoked.
@@ -65,6 +68,11 @@ type Application struct {
 	CreatedBy string
 	RemovedAt time.Time
 	RemovedBy string
+	// EmbedOrigins are the sites that may frame its sessions' live view (#1026), sorted;
+	// none frames nowhere. EmbedOriginsUnreadable says the row holds a list billet did not
+	// write, which frames nowhere and is read as none until it is set again.
+	EmbedOrigins           []string
+	EmbedOriginsUnreadable bool
 }
 
 // Stands says the application was not removed. A removal is for good, so it
@@ -262,12 +270,28 @@ func (a *Allocator) recordApplicationEventTx(ctx context.Context, q state.WriteO
 }
 
 func applicationFrom(r *ledgerdb.Application) Application {
-	return Application{ID: r.ApplicationID, Name: r.Name,
+	return withEmbedOrigins(Application{ID: r.ApplicationID, Name: r.Name,
 		Owner: ApplicationOwner{ID: r.OwnerID, Login: r.OwnerLogin, Type: r.OwnerType},
 		Quotas: application.Quotas{Contexts: int(r.MaxContexts), ConcurrentSessions: int(r.MaxConcurrentSessions),
 			SessionsPerMinute: int(r.MaxSessionsPerMinute)},
 		CreatedAt: parseStamp(r.CreatedAt), CreatedBy: r.CreatedBy, RemovedAt: endedStamp(r.RemovedAt),
-		RemovedBy: r.RemovedBy}
+		RemovedBy: r.RemovedBy}, r.EmbedOrigins)
+}
+
+// withEmbedOrigins is a with the embed origins its row keeps, space-separated: never nil,
+// so an application with none answers an empty list, and a row billet did not write is
+// none and says it is unreadable.
+func withEmbedOrigins(a Application, stored string) Application {
+	origins, err := application.StoredEmbedOrigins(stored)
+	if err != nil {
+		a.EmbedOrigins, a.EmbedOriginsUnreadable = []string{}, true
+
+		return a
+	}
+
+	a.EmbedOrigins = origins
+
+	return a
 }
 
 // Application reads one application by its id, standing or removed.
@@ -480,6 +504,268 @@ func (a *Allocator) SetApplicationQuotas(ctx context.Context, id string, change 
 	})
 
 	return quotas, err
+}
+
+// SetApplicationEmbedOrigins is an operator's replacement of a standing application's
+// embed origins (#1026, `billet applications embed`): held to
+// application.ParseEmbedOrigins, recorded in the same transaction, and answered as they
+// now are. None frames nowhere; a list equal to the one kept writes and records nothing.
+func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, origins []string, by string,
+) ([]string, error) {
+	return a.setEmbedOrigins(ctx, id, origins, by, "")
+}
+
+// SetApplicationEmbedOriginsByKey is the application's own replacement of its embed
+// origins (PUT /api/v1/application/embed-origins), by the key that asked: a key's id,
+// which must still stand in the write's own transaction, so a key revoked while its
+// request waited for the writer changes nothing. An id of no key's shape is refused
+// before anything is read.
+//
+// Its keys' changes are bounded, application.EmbedOriginChangesPerMinute a minute, an
+// *application.Exceeded refusing the next: each is an event the ledger keeps. A list
+// equal to the one kept is answered from a read, without the writer, once the key is
+// seen to stand.
+func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, keyID string, origins []string,
+	by string,
+) ([]string, error) {
+	if !edgeSessionID.MatchString(keyID) {
+		return nil, ErrApplicationNotFound
+	}
+
+	if !edgeSessionID.MatchString(id) {
+		return nil, ErrApplicationNotFound
+	}
+
+	parsed, err := application.ParseEmbedOrigins(origins)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrEmbedOrigins, err)
+	}
+
+	// AN UNCHANGED LIST TAKES NO WRITER, answered from reads of the key's changes, then the
+	// row, then the key, each of which may see its own moment (PostgreSQL's READ
+	// COMMITTED). THE CHANGES FIRST: a row read after them is at least as new, so a change
+	// another request committed between them makes this list unchanged rather than one
+	// refused past a bound it no longer needs. THE KEY LAST: a revocation or a removal never
+	// comes back, so a key that is not revoked after the row was read was not revoked when
+	// it was; its expiry is judged at one moment, as everywhere.
+	unchanged := false
+
+	err = a.db.View(ctx, func(db querier) error {
+		q := state.ReadQueries(db)
+
+		// ONE INSTANT for this read's window and its judgement.
+		now := a.now()
+
+		keyChanges, err := a.keyEmbedChanges(ctx, q, id, now)
+		if err != nil {
+			return err
+		}
+
+		r, err := q.ReadApplication(ctx, id)
+
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrApplicationNotFound
+		case err != nil:
+			return fmt.Errorf("alloc: read application %s: %w", id, err)
+		}
+
+		if err := keyStandsTx(ctx, q, keyID, id, a.now()); err != nil {
+			return err
+		}
+
+		if r.RemovedAt != "" {
+			return fmt.Errorf("%w: %s", ErrApplicationRemoved, id)
+		}
+
+		unchanged = r.EmbedOrigins == strings.Join(parsed, " ")
+		if unchanged {
+			return nil
+		}
+
+		// A KEY PAST ITS BOUND IS REFUSED HERE, without the writer; the transaction asks
+		// again, and its answer is the one that holds.
+		return embedChangesExceeded(keyChanges, now)
+	})
+
+	switch {
+	case err != nil:
+		return nil, err
+	case unchanged:
+		return parsed, nil
+	}
+
+	return a.setEmbedOrigins(ctx, id, origins, by, keyID)
+}
+
+// keyEmbedChanges is when each change an application's keys made to its embed origins
+// in the minute up to now happened, newest first, at most the bound's worth.
+func (a *Allocator) keyEmbedChanges(ctx context.Context, q state.ReadOps, id string, now time.Time,
+) ([]string, error) {
+	at, err := q.ApplicationKeyEventsSince(ctx, ledgerdb.ApplicationKeyEventsSinceParams{
+		ApplicationID: id, Kind: application.EventEmbedOrigins, Since: ts(now.Add(-time.Minute)), Until: ts(now),
+		MaxRows: application.EmbedOriginChangesPerMinute,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("alloc: read application %s's embed origins changes: %w", id, err)
+	}
+
+	return at, nil
+}
+
+// embedChangesExceeded refuses a key's change once the minute up to now holds the bound's
+// worth, naming when one more would fit: when the oldest of the newest bound's worth leaves
+// it (changes are newest first). Nil admits. A change read earlier that has left the
+// minute by now counts nothing.
+func embedChangesExceeded(changes []string, now time.Time) error {
+	since := now.Add(-time.Minute)
+
+	// IN THE MINUTE UP TO NOW, as the read asked for: a change stamped after now (a clock
+	// stepped back since the read) counts nothing, and one whose stamp does not read counts,
+	// since it cannot be shown to have left.
+	in := 0
+	for _, at := range changes {
+		t := parseStamp(at)
+		if t.IsZero() || (t.After(since) && !t.After(now)) {
+			in++
+		}
+	}
+
+	if in < application.EmbedOriginChangesPerMinute {
+		return nil
+	}
+
+	return &application.Exceeded{Which: application.QuotaEmbedOriginChanges,
+		Limit: application.EmbedOriginChangesPerMinute, RetryAfter: retryAfter(changes[len(changes)-1], now)}
+}
+
+// retryAfter is how long until a change counted at oldest leaves the minute's window,
+// from a second to the minute: a stamp that does not read waits the whole minute.
+func retryAfter(oldest string, now time.Time) time.Duration {
+	at := parseStamp(oldest)
+	if at.IsZero() {
+		return time.Minute
+	}
+
+	return min(max(at.Add(time.Minute).Sub(now), time.Second), time.Minute)
+}
+
+// setEmbedOrigins is both: keyID is the key held to standing, or empty for an operator's,
+// which only SetApplicationEmbedOrigins passes.
+func (a *Allocator) setEmbedOrigins(ctx context.Context, id string, origins []string, by, keyID string,
+) ([]string, error) {
+	switch {
+	case !edgeSessionID.MatchString(id):
+		return nil, ErrApplicationNotFound
+	case checkActor(by) != nil:
+		return nil, checkActor(by)
+	}
+
+	parsed, err := application.ParseEmbedOrigins(origins)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrEmbedOrigins, err)
+	}
+
+	stored := strings.Join(parsed, " ")
+
+	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		// THE KEY THAT ASKED STANDS NOW, in the transaction that writes, before anything else.
+		if keyID != "" {
+			if err := keyStandsTx(ctx, q, keyID, id, a.now()); err != nil {
+				return err
+			}
+		}
+
+		// ONE INSTANT for the window read and the judgement of it.
+		now := a.now()
+
+		var keyChanges []string
+		if keyID != "" {
+			var err error
+			if keyChanges, err = a.keyEmbedChanges(ctx, q, id, now); err != nil {
+				return err
+			}
+		}
+
+		r, err := q.ReadApplication(ctx, id)
+
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrApplicationNotFound
+		case err != nil:
+			return fmt.Errorf("alloc: read application %s: %w", id, err)
+		case r.RemovedAt != "":
+			return fmt.Errorf("%w: %s", ErrApplicationRemoved, id)
+		case r.EmbedOrigins == stored:
+			// NOTHING CHANGES, and nothing is recorded: a retry is not a change.
+			return nil
+		}
+
+		// A KEY'S CHANGES ARE BOUNDED, and only its application's keys' are counted: an
+		// operator's are neither counted nor refused. JUDGED ONCE, so the refusal and the
+		// write it stands in for are one answer.
+		if exceeded := embedChangesExceeded(keyChanges, now); exceeded != nil {
+			return exceeded
+		}
+
+		n, err := q.SetApplicationEmbedOrigins(ctx, ledgerdb.SetApplicationEmbedOriginsParams{
+			EmbedOrigins: stored, ApplicationID: id,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: set application %s's embed origins: %w", id, err)
+		}
+		if n == 0 {
+			return standingOrWhy(ctx, q, id)
+		}
+
+		detail := stored
+		if detail == "" {
+			detail = "none"
+		}
+
+		return a.recordApplicationEventTx(ctx, q, id, application.EventEmbedOrigins, keyID, by, detail)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return parsed, nil
+}
+
+// BrowserSessionEmbedOrigins is the embed origins of the standing application browser
+// session id is of, which its viewer page names as its frame-ancestors: none for a
+// session that does not exist or whose application was removed. An error is
+// could-not-tell, which the page answers by framing nowhere.
+func (a *Allocator) BrowserSessionEmbedOrigins(ctx context.Context, id string) ([]string, error) {
+	if !edgeSessionID.MatchString(id) {
+		return []string{}, nil
+	}
+
+	var out []string
+
+	err := a.db.View(ctx, func(q querier) error {
+		rows, err := state.ReadQueries(q).ReadBrowserSessionEmbedOrigins(ctx, id)
+		if err != nil {
+			return fmt.Errorf("alloc: read browser session %s's embed origins: %w", id, err)
+		}
+
+		out = []string{}
+		if len(rows) == 1 {
+			// A ROW BILLET DID NOT WRITE IS COULD-NOT-TELL, which frames nowhere.
+			origins, err := application.StoredEmbedOrigins(rows[0])
+			if err != nil {
+				return fmt.Errorf("alloc: browser session %s's application's embed origins: %w", id, err)
+			}
+
+			out = origins
+		}
+
+		return nil
+	})
+
+	return out, err
 }
 
 // standingOrWhy is why a write that matched no standing row of application id

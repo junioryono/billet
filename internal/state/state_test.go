@@ -1134,6 +1134,7 @@ func TestADatabaseWrittenByAnEarlierBilletUpgrades(t *testing.T) {
 			`DROP TABLE workspace_tasks`,
 			`DROP TABLE workspace_schedule_runs`,
 			`DROP TABLE workspace_schedules`,
+			`ALTER TABLE applications DROP COLUMN embed_origins`,
 			`DROP TABLE workspace_compute_homes`,
 			`ALTER TABLE nodes DROP COLUMN upgrade_claim_epoch`,
 			`ALTER TABLE nodes DROP COLUMN upgrade_claim`,

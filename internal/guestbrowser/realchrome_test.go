@@ -747,6 +747,14 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 		t.Error("the view was sent no JPEG frame")
 	}
 
+	// THE FIELD NAMES THE DOCUMENT ITS FRAMES SHOW.
+	if focus.Page != page || focus.Doc != doc {
+		t.Errorf("the view was told the focus of page %q document %d, while its frames show %q document %d",
+			focus.Page, focus.Doc, page, doc)
+	}
+
+	focus.Page, focus.Doc = "", 0
+
 	if want := (Focus{Tag: "input", Type: "email", InputMode: "email", Autocomplete: "username"}); focus != want {
 		t.Errorf("the view was told the focus %+v, want %+v", focus, want)
 	}
