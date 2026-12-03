@@ -294,6 +294,9 @@ type Provider struct {
 	// (#1392); seams, so a test stands in for the kernel's cgroup v2.
 	cgroupStateFn func(jail) (cgroupState, error)
 	cgroupKillFn  func(jail) error
+	// procSelfCgroupPath is this process's cgroup (/proc/self/cgroup), which proves the
+	// cgroup2 mount the whole hierarchy.
+	procSelfCgroupPath string
 
 	// bootWait bounds how long Launch waits for a VMM to answer its own API.
 	bootWait time.Duration
@@ -571,6 +574,7 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	p.openHandle = openVMMHandle
 	p.removeCgroupAtFn = p.removeCgroupAt
 	p.procMountsPath = defaultProcMountsPath
+	p.procSelfCgroupPath = "/proc/self/cgroup"
 	p.cpuSysfs = cpuSysfs
 	p.createNS = func() (netNamespace, error) {
 		ns, err := workspacenet.Create()
@@ -2372,10 +2376,6 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 		p.detachEgress(ctx, id)
 	}
 
-	if err := p.removeCgroupFn(j); err != nil {
-		failures = append(failures, err)
-	}
-
 	// WHAT IT HELD OF ITS STORE, unless a Destroy before this one let go of it all and could not
 	// then remove the jail: that is done, and asked again of a store configured since, would be
 	// done there by name.
@@ -2395,6 +2395,17 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 	// BUT NOT PAST A JAIL THAT WOULD NOT GO (#1284): it still names its uid and its tap, so
 	// its claims are kept for the Destroy that removes it.
 	if err := p.removeJailFn(j); err != nil {
+		failures = append(failures, err)
+
+		return errors.Join(failures...)
+	}
+
+	// THE CGROUP LAST OF WHAT THE VMM HAD, ONCE ITS JAIL IS GONE (#1392): emptied, it is the
+	// stop's proof, so a teardown retried before the jail went finds it and reads the VMM
+	// gone from it, never from the chroot's pid file, which the VMM could leave malformed.
+	// One that will not go keeps the claims: the lifecycle-only cleanup removes it, or
+	// refuses, after.
+	if err := p.removeCgroupFn(j); err != nil {
 		failures = append(failures, err)
 
 		return errors.Join(failures...)
@@ -2863,10 +2874,6 @@ func (p *Provider) unwind(
 	// AND A WORKSPACE'S NAMESPACE IS LET GO, the VMM that may hold it proved gone.
 	p.workspaces.drop(spec.Name)
 
-	if err := p.removeCgroupFn(j); err != nil {
-		failures = append(failures, err)
-	}
-
 	// THE JAIL STAYS UNTIL THE DISK IS GONE. A correlated Ceph failure can make
 	// both the launch and this cleanup fail; preserving the owner marker and claims
 	// is what turns that from an unattributable RBD orphan into retryable custody.
@@ -2900,6 +2907,17 @@ func (p *Provider) unwind(
 
 	// A JAIL THAT WOULD NOT GO KEEPS ITS CLAIMS (#1284), for the Destroy that removes it.
 	if err := p.removeJailFn(j); err != nil {
+		failures = append(failures, err)
+
+		return errors.Join(failures...)
+	}
+
+	// THE CGROUP LAST OF WHAT THE VMM HAD, ONCE ITS JAIL IS GONE (#1392): emptied, it is the
+	// stop's proof, so a teardown retried before the jail went finds it and reads the VMM
+	// gone from it, never from the chroot's pid file, which the VMM could leave malformed.
+	// One that will not go keeps the claims: the lifecycle-only cleanup removes it, or
+	// refuses, after.
+	if err := p.removeCgroupFn(j); err != nil {
 		failures = append(failures, err)
 
 		return errors.Join(failures...)
@@ -3088,6 +3106,13 @@ func (p *Provider) runState(ctx context.Context, j jail) (bool, bool, error) {
 
 	if err != nil {
 		vmmGone := gone(err)
+
+		// A VMM WHOSE SOCKET NOTHING ANSWERS IS GONE ONLY IF ITS CGROUP SAYS SO (#1392): the
+		// socket and the pid file are in the chroot it had, and a VMM that took them away
+		// still runs. A cgroup that cannot be read is could-not-tell, which is running.
+		if vmmGone && p.cgroupMayHold(j) {
+			return true, false, nil
+		}
 
 		return !vmmGone, vmmGone && p.vmmExited(j), nil
 	}

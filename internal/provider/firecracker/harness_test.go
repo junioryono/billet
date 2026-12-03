@@ -1597,6 +1597,36 @@ func tryHarness(t *testing.T, opts ...Option) (*harness, error) {
 	}
 	h.p.procMountsPath = mounts
 
+	// AND THIS PROCESS'S OWN CGROUP IN IT, which proves the mount the whole hierarchy.
+	if err := os.MkdirAll(filepath.Join(cgroupBase, "node.slice"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	selfCgroup := filepath.Join(t.TempDir(), "cgroup")
+	if err := os.WriteFile(selfCgroup, []byte("0::/node.slice\n"), 0o600); err != nil {
+		t.Fatalf("write the stub cgroup of this process: %v", err)
+	}
+
+	h.p.procSelfCgroupPath = selfCgroup
+
+	// A CGROUP'S REMOVAL TAKES THE FAKE ONE TOO, refused while it holds a process, as rmdir is.
+	removeCgroup := h.p.removeCgroupFn
+	h.p.removeCgroupFn = func(j jail) error {
+		h.mu.Lock()
+		if c := h.cgroups[j.id]; c != nil {
+			if c.populated {
+				h.mu.Unlock()
+
+				return fmt.Errorf("remove the cgroup of %s: %w", j.id, unix.EBUSY)
+			}
+
+			delete(h.cgroups, j.id)
+		}
+		h.mu.Unlock()
+
+		return removeCgroup(j)
+	}
+
 	// A HOST OF ITS OWN, so a snapshot's compatibility record has something fixed to
 	// match, and a test can stage a host it was not taken on.
 	cpuinfo := filepath.Join(t.TempDir(), "cpuinfo")

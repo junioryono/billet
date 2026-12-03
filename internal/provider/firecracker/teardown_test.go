@@ -166,6 +166,7 @@ func TestAMicroVMSurvivesTheBinaryBeingUpgradedUnderIt(t *testing.T) {
 		t.Fatalf("New after the upgrade: %v", err)
 	}
 	upgraded.procMountsPath = h.p.procMountsPath
+	upgraded.procSelfCgroupPath = h.p.procSelfCgroupPath
 
 	if upgraded.execName != "firecracker-v1.17.0" {
 		t.Fatalf("the upgraded provider resolved %q, so this case stages nothing",

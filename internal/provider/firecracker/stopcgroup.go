@@ -36,13 +36,45 @@ func withCgroups(state func(jail) (cgroupState, error), kill func(jail) error) O
 // vmmCgroup is j's cgroup v2 directory, from billet's own record of the jail alone: the
 // hierarchy's mount, the jailer's executable's name and the jail's id, where the jailer
 // made it (removeCgroupAt). Nothing in the chroot names it.
+//
+// THE MOUNT IS PROVED THE WHOLE HIERARCHY by this process's own cgroup in it (/proc/self/cgroup):
+// a view of a subtree, bound there, would answer a VMM's cgroup absent while it runs elsewhere.
 func (p *Provider) vmmCgroup(j jail) (string, error) {
 	root, err := cgroup2Mount(p.procMountsPath)
 	if err != nil {
 		return "", err
 	}
 
+	own, err := selfCgroup(p.procSelfCgroupPath)
+	if err != nil {
+		return "", err
+	}
+
+	if info, err := os.Stat(filepath.Join(root, own)); err != nil || !info.IsDir() {
+		return "", fmt.Errorf("firecracker: the cgroup2 mount %s does not hold this process's own cgroup %s, so "+
+			"it is not the whole hierarchy: %w", root, own, errors.Join(err, errNotTheHierarchy))
+	}
+
 	return filepath.Join(root, j.execName, j.id), nil
+}
+
+// errNotTheHierarchy says a cgroup2 mount is not the whole hierarchy.
+var errNotTheHierarchy = errors.New("not the cgroup2 hierarchy")
+
+// selfCgroup is this process's cgroup v2 path, from path (/proc/self/cgroup): its "0::" line.
+func selfCgroup(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("firecracker: read this process's cgroup: %w", err)
+	}
+
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		if rest, ok := bytes.CutPrefix(line, []byte("0::")); ok && len(rest) > 0 && rest[0] == '/' {
+			return string(rest), nil
+		}
+	}
+
+	return "", errors.New("firecracker: this process has no cgroup v2 path")
 }
 
 // cgroupStateOf reads j's cgroup's cgroup.events. A file that cannot be read, or that says
@@ -157,8 +189,14 @@ func (p *Provider) stopVMMByCgroup(ctx context.Context, j jail, observe bool, st
 			return fmt.Errorf("firecracker: whether the microVM %s was killed could not be told: %w", j.id, err)
 		}
 
-		if state != cgroupPopulated {
+		// ONLY AN EMPTY CGROUP IS THE VMM'S END: one gone since the kill was removed by
+		// something other than this teardown, which says nothing of what it held.
+		switch state {
+		case cgroupEmpty:
 			return nil
+		case cgroupAbsent:
+			return fmt.Errorf("firecracker: the cgroup of the microVM %s was killed and is gone, removed by "+
+				"something else, so whether it was emptied could not be told", j.id)
 		}
 
 		select {
@@ -168,4 +206,12 @@ func (p *Provider) stopVMMByCgroup(ctx context.Context, j jail, observe bool, st
 		case <-ticker.C:
 		}
 	}
+}
+
+// cgroupMayHold says whether j's cgroup holds, or may hold, a process: a cgroup that cannot be
+// read is could-not-tell, which is yes.
+func (p *Provider) cgroupMayHold(j jail) bool {
+	state, err := p.cgroupStateFn(j)
+
+	return err != nil || state == cgroupPopulated
 }

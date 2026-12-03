@@ -148,6 +148,22 @@ func TestTheCgroupIsReadAndKilledAtTheRecordsPath(t *testing.T) {
 
 	h.p.procMountsPath = mounts
 
+	// A MOUNT THAT DOES NOT HOLD THIS PROCESS'S OWN CGROUP IS NOT THE WHOLE HIERARCHY.
+	self := filepath.Join(t.TempDir(), "cgroup")
+	if err := os.WriteFile(self, []byte("0::/node.slice\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h.p.procSelfCgroupPath = self
+
+	if state, err := h.p.cgroupStateOf(j); err == nil || !errors.Is(err, errNotTheHierarchy) {
+		t.Fatalf("a cgroup read through a mount not holding this process's cgroup = %v, %v, want refused", state, err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(hierarchy, "node.slice"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
 	if state, err := h.p.cgroupStateOf(j); err != nil || state != cgroupAbsent {
 		t.Fatalf("a cgroup that is not there = %v, %v, want absent", state, err)
 	}
@@ -184,5 +200,92 @@ func TestTheCgroupIsReadAndKilledAtTheRecordsPath(t *testing.T) {
 
 	if raw, err := os.ReadFile(kill); err != nil || string(raw) != "1" {
 		t.Fatalf("cgroup.kill holds %q, %v, want 1", raw, err)
+	}
+}
+
+// A CGROUP GONE SINCE ITS KILL IS NOT ITS VMM'S END (#1392): something other than the teardown
+// removed it, which says nothing of what it held, so the destroy is held.
+func TestACgroupGoneSinceItsKillHoldsTheDestroy(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	var reads int
+
+	h.p.cgroupStateFn = func(jail) (cgroupState, error) {
+		reads++
+		if reads == 1 {
+			return cgroupPopulated, nil
+		}
+
+		return cgroupAbsent, nil
+	}
+	h.p.cgroupKillFn = func(jail) error { return nil }
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err == nil || !strings.Contains(err.Error(), "removed by") {
+		t.Fatalf("a Destroy whose cgroup went after its kill = %v, want it held", err)
+	}
+
+	if _, err := os.Stat(h.p.jailFor(theInstance).dir()); err != nil {
+		t.Fatalf("the jail went: %v", err)
+	}
+}
+
+// A VMM WHOSE SOCKET NOTHING ANSWERS IS LISTED RUNNING WHILE ITS CGROUP HOLDS IT (#1392): the
+// socket and the pid file are the chroot's, and a VMM that took them away still runs, so it is
+// never read as ended, which a drain would stop waiting for.
+func TestAListReadsAVMMRunningWhileItsCgroupHoldsIt(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	h.putCgroup(theInstance, &fakeCgroup{populated: true})
+
+	j := h.p.jailFor(theInstance)
+	for _, path := range []string{j.pidFile(), j.socket()} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+
+	running, ended, err := h.p.runState(t.Context(), j)
+	if err != nil || !running || ended {
+		t.Fatalf("runState of a VMM its cgroup holds = running %t, ended %t, %v, want running", running, ended, err)
+	}
+}
+
+// A TEARDOWN RETRIED AFTER ITS VMM WAS PROVED GONE READS ITS CGROUP AGAIN, NEVER THE CHROOT
+// (#1392): the emptied cgroup stays until the jail goes, so a pid file the VMM left malformed
+// does not hold every retry.
+func TestARetryAfterAProvedStopReadsTheCgroupNotThePidFile(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	c := &fakeCgroup{populated: true}
+	h.putCgroup(theInstance, c)
+
+	h.disk.mu.Lock()
+	h.disk.discardErr = errors.New("ceph: timed out")
+	h.disk.mu.Unlock()
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err == nil {
+		t.Fatal("a Destroy whose discard failed succeeded")
+	}
+
+	// WHAT A DEAD VMM COULD HAVE LEFT: a pid file that is no pid.
+	if err := os.WriteFile(h.p.jailFor(theInstance).pidFile(), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h.disk.mu.Lock()
+	h.disk.discardErr = nil
+	h.disk.mu.Unlock()
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("the retry, its VMM proved gone by its cgroup: %v", err)
 	}
 }
