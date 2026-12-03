@@ -254,9 +254,15 @@ type WorkspaceCommand struct {
 	// a credential (HomeDelivery.CheckNamed). On a destroy or a removal without discard only.
 	Home *HomeDelivery `json:"home,omitempty"`
 	// Application is the application a golden_build brings up in its guest
-	// (VersionApplicationGolden, #518), and golden_held's of the same build: absent, a
-	// golden of its image alone.
+	// (VersionApplicationGolden, #518), and golden_held's and golden_capture's of the same
+	// build: absent, a golden of its image alone. A node captures a build its jail records
+	// with an application only from a golden_capture naming the same one.
 	Application *GoldenApplication `json:"application,omitempty"`
+	// ClearedTokens is what an application build's golden_capture clears (#518): the
+	// fingerprint of every token its node reported pushed to the guest, each proved revoked
+	// at GitHub or past its expiry. A node captures such a build only when every token its
+	// jail records is among them. Never logged.
+	ClearedTokens []string `json:"cleared_tokens,omitempty"`
 	// Clone is a workspace's launch asking its guest to clone the workspace's repository
 	// into its checkout at its owner's ref (VersionWorkspaceClone, #1150): only a create's
 	// launch carries it, never a fork's, a resume's or a browser session's.
@@ -1367,10 +1373,74 @@ type GoldenHold struct {
 	// TokenHeld says the build's guest holds the token this command carried, or one before
 	// it: the node pushed it and its receiver answered held.
 	TokenHeld bool `json:"token_held,omitempty"`
+	// Tokens is every token the build's jail recorded before it was pushed to the guest,
+	// whether or not the guest took it: what a capture must clear.
+	Tokens []PushedToken `json:"tokens,omitempty"`
+}
+
+// MaxBuildTokens bounds the tokens a golden build's jail records pushed to its guest, and so
+// what golden_held reports and golden_capture clears: a build is handed one, and another
+// only when one expired untaken.
+const MaxBuildTokens = 8
+
+// PushedToken is a token a golden build's node recorded before it pushed it to the guest
+// (#518): its fingerprint (agentauth.TokenFingerprint, never the bearer) and its expiry as
+// GitHub gave it. Neither is ever logged.
+type PushedToken struct {
+	Fingerprint string    `json:"fingerprint"`
+	ExpiresAt   time.Time `json:"expires_at"`
+}
+
+// String keeps a fingerprint out of anything formatted with %v.
+func (PushedToken) String() string { return "[pushed token]" }
+
+// LogValue keeps a fingerprint out of every log.
+func (PushedToken) LogValue() slog.Value { return slog.StringValue("[pushed token]") }
+
+// Check holds a pushed token to a fingerprint's form and an expiry.
+func (t PushedToken) Check() error {
+	if !goldenDigestRe.MatchString(t.Fingerprint) || t.ExpiresAt.IsZero() {
+		return errors.New("a pushed token names no sha256 fingerprint and expiry")
+	}
+
+	return nil
+}
+
+// CheckCleared holds a capture's cleared tokens to their bound and a fingerprint's form.
+func CheckCleared(fingerprints []string) error {
+	if len(fingerprints) > MaxBuildTokens {
+		return fmt.Errorf("a capture clears %d tokens, and a build is pushed at most %d", len(fingerprints),
+			MaxBuildTokens)
+	}
+
+	for _, f := range fingerprints {
+		if !goldenDigestRe.MatchString(f) {
+			return errors.New("a capture clears a token by no sha256 fingerprint")
+		}
+	}
+
+	return nil
+}
+
+// LogValue says where a build's guest is and how many tokens its node recorded, never which.
+func (h GoldenHold) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("state", h.State), slog.String("reason", h.Reason),
+		slog.Bool("token_held", h.TokenHeld), slog.Int("tokens", len(h.Tokens)))
 }
 
 // Check holds an answer to its closed vocabulary.
 func (h GoldenHold) Check() error {
+	if len(h.Tokens) > MaxBuildTokens {
+		return fmt.Errorf("a golden build's hold reports %d tokens pushed, past the %d a build is pushed",
+			len(h.Tokens), MaxBuildTokens)
+	}
+
+	for _, t := range h.Tokens {
+		if err := t.Check(); err != nil {
+			return err
+		}
+	}
+
 	switch h.State {
 	case HoldHeld:
 		if h.Reason != "" {

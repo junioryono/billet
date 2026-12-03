@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
 )
@@ -288,6 +289,17 @@ type GoldenHold struct {
 	Digest string
 	// TokenHeld says the guest's receiver holds the build's token, pushed by this host.
 	TokenHeld bool
+	// Tokens is every token the backend recorded before it pushed one to the guest, taken or
+	// not: what a capture of the build must clear.
+	Tokens []PushedToken
+}
+
+// PushedToken is a token a golden build's backend recorded, durably, before it pushed it to
+// the guest (#518): its fingerprint (agentauth.TokenFingerprint) and its expiry as GitHub
+// gave it, never the bearer.
+type PushedToken struct {
+	Fingerprint string
+	ExpiresAt   time.Time
 }
 
 // GoldenBuildHolder hands an application's golden build its token and asks where its guest
@@ -300,9 +312,22 @@ type GoldenBuildHolder interface {
 	// the token's repository with an application. A receiver not yet listening is
 	// ErrBuildTokenNotYet, which the caller asks again.
 	PushBuildToken(ctx context.Context, instance string, tok agentauth.RepositoryToken) error
-	// GoldenHold asks instance's guest once, within a short bound, where it is.
+	// GoldenHold asks instance's guest once, within a short bound, where it is, and says
+	// every token the backend recorded before it pushed one.
 	GoldenHold(ctx context.Context, instance string) (GoldenHold, error)
+	// CaptureApplication is Capture for a build recorded with an application: refused unless
+	// app is the one the build was recorded with and every token the backend recorded
+	// pushed to its guest is among cleared, judged under the same lock that records a push,
+	// so no token reaches the guest between the judgement and the capture. A build's plain
+	// Capture refuses a build recorded with an application.
+	CaptureApplication(ctx context.Context, instance, snapshot, scope string, app GoldenApplication,
+		cleared []string) (SnapshotEvidence, error)
 }
+
+// MaxBuildTokens bounds the tokens a golden build's backend records pushed to its guest
+// (nodeapi.MaxBuildTokens, held equal by the node's tests): a build is handed one, and
+// another only when one expired untaken.
+const MaxBuildTokens = 8
 
 // ErrBuildTokenNotYet is a build's token its guest's receiver cannot take yet: the guest is
 // still booting, or its build has not started the receiver.

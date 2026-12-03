@@ -622,6 +622,16 @@ type resources struct {
 	// BuildTokenHeld is a golden build's token held by its guest's receiver, recorded once
 	// the receiver answered held, so a poll asked again pushes none twice.
 	BuildTokenHeld bool `json:"build_token_held,omitempty"`
+	// BuildTokens is every token recorded, by fingerprint and expiry, before a byte of it was
+	// written to the build's guest: what a capture must be told is cleared. This file is
+	// root's alone and outside the jail's root, and neither value is ever logged.
+	BuildTokens []pushedToken `json:"build_tokens,omitempty"`
+}
+
+// pushedToken is a build token as its jail records it before it is pushed (#518).
+type pushedToken struct {
+	Fingerprint string    `json:"fingerprint"`
+	ExpiresAt   time.Time `json:"expires_at"`
 }
 
 // applicationRecord is the application a golden build's guest was started to bring up, by
