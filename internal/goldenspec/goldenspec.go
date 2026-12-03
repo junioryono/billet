@@ -294,6 +294,13 @@ func Parse(raw []byte) (Spec, error) {
 		return Spec{}, fmt.Errorf("%w: %s is not UTF-8", ErrRefused, Path)
 	}
 
+	// EVERY LINE BREAK THE PARSER KNOWS IS A LINE FEED, so the scan below sees every line it
+	// will: a carriage return alone, a next-line, a line or a paragraph separator each break a
+	// line for it, and a declaration needs none of them written raw (a quoted escape writes one).
+	if bytes.ContainsAny(raw, "\u0085\u2028\u2029") || loneCR(raw) {
+		return Spec{}, fmt.Errorf("%w: %s breaks a line other than with a line feed", ErrRefused, Path)
+	}
+
 	for line := range bytes.Lines(raw) {
 		if bytes.HasPrefix(bytes.TrimPrefix(line, []byte("\ufeff")), []byte("%")) {
 			return Spec{}, fmt.Errorf("%w: %s holds a directive (a line beginning %%), which a declaration "+
@@ -399,6 +406,17 @@ func Parse(raw []byte) (Spec, error) {
 
 // maxEncoded bounds a declaration's canonical encoding, which Parse holds what it accepts to.
 const maxEncoded = 2 * MaxFile
+
+// loneCR reports a carriage return not followed by a line feed.
+func loneCR(raw []byte) bool {
+	for i, c := range raw {
+		if c == '\r' && (i+1 == len(raw) || raw[i+1] != '\n') {
+			return true
+		}
+	}
+
+	return false
+}
 
 // plainTags are the only tags a declaration's values carry: a string, a whole number, a
 // boolean, a mapping and a list. A null is refused by name: in a list the decoder drops it,
@@ -520,9 +538,11 @@ func (s Spec) Check() error {
 		refuse("compose.files names %d files, past %d", n, maxComposeFiles)
 	}
 
-	for _, f := range s.Compose.Files {
+	for i, f := range s.Compose.Files {
 		if err := checkPath(f); err != nil {
 			refuse("compose.files: %v", err)
+		} else if slices.Contains(s.Compose.Files[:i], f) {
+			refuse("compose.files names %q twice", f)
 		}
 	}
 
@@ -535,9 +555,11 @@ func (s Spec) Check() error {
 		refuse("compose.profiles names %d profiles, past %d", len(s.Compose.Profiles), maxProfiles)
 	}
 
-	for _, p := range s.Compose.Profiles {
+	for i, p := range s.Compose.Profiles {
 		if !profileRule.MatchString(p) {
 			refuse("compose.profiles: %q is not a profile's name", bounded(p))
+		} else if slices.Contains(s.Compose.Profiles[:i], p) {
+			refuse("compose.profiles names %q twice", p)
 		}
 	}
 
@@ -652,6 +674,11 @@ func checkService(name string, svc Service) error {
 // checkLoopbackURL holds an HTTP health check to the guest's own loopback: http, a loopback
 // host, an optional port, a path, nothing else.
 func checkLoopbackURL(raw string) error {
+	// A USER AND A PASSWORD ARE REFUSED BEFORE ANYTHING QUOTES THE URL, whose words they are.
+	if strings.Contains(raw, "@") {
+		return errors.New("an http health check's URL names a user, which a check on the guest's loopback has none of")
+	}
+
 	rest, ok := strings.CutPrefix(raw, "http://")
 	if !ok || len(raw) > 512 {
 		return fmt.Errorf("an http health check is an http:// URL on the guest's loopback, not %q", bounded(raw))

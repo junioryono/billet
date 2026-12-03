@@ -657,6 +657,8 @@ func TestAGoldenReadThatCannotTellSaysSo(t *testing.T) {
 		"refs linking anything":         {"main", func(g *goldenRepo) { g.link = `<https://x/?page=2>; rel=next` }},
 		"other bytes of its size":       {"main", contents(`{"type":"file","path":".billet/golden.yaml","encoding":"base64","content":"dmVyc2lvbjogMgo=","size":11}`)},
 		"a tree entry holding a NUL":    {"main", trees(`{"sha":"` + theCommit + `","tree":[{"path":".billet\u0000","mode":"040000","type":"tree","sha":"` + treeOf(".billet") + `"}],"truncated":false}`)},
+		"a tree entry that climbs":      {"main", trees(`{"sha":"` + theCommit + `","tree":[{"path":"..","mode":"040000","type":"tree","sha":"` + treeOf(".billet") + `"}],"truncated":false}`)},
+		"a tree entry that stays":       {"main", trees(`{"sha":"` + theCommit + `","tree":[{"path":".","mode":"040000","type":"tree","sha":"` + treeOf(".billet") + `"}],"truncated":false}`)},
 		"refs that are no list":         {"main", refs(`{}`)},
 		"refs that are null":            {"main", refs(`null`)},
 		"a ref twice":                   {"main", refs(twice)},
