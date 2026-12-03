@@ -241,7 +241,8 @@ func TestTheToolsSayWhatTheyDo(t *testing.T) {
 	}
 	readOnly := map[string]bool{"list_workspaces": true, "get_workspace": true, "list_schedules": true,
 		"get_schedule": true, "list_schedule_runs": true, "get_schedule_run": true}
-	destructives := map[string]bool{"remove_workspace": true, "delete_schedule": true}
+	destructives := map[string]bool{"remove_workspace": true, "delete_schedule": true, "create_schedule": true,
+		"update_schedule": true}
 
 	for _, name := range []string{"list_workspaces", "get_workspace", "create_workspace", "fork_workspace",
 		"suspend_workspace", "resume_workspace", "remove_workspace", "list_schedules", "get_schedule",
@@ -405,5 +406,36 @@ func TestRemovePassesDiscardOn(t *testing.T) {
 	if res := call(t, me, "remove_workspace", map[string]any{"id": mine, "discard": true}); res.IsError ||
 		len(b.removed) != 1 {
 		t.Errorf("a discarding removal: %+v, removed %v", res, b.removed)
+	}
+}
+
+// A SCHEDULE'S EVERY-PERMISSION MODE IS NEVER SET THROUGH MCP (#1321): a tool call may be an
+// agent's own, so create_schedule and update_schedule refuse bypassPermissions before they act,
+// and pass any other mode on to the schedule's own rules.
+func TestMCPNeverSetsAScheduleToBypassPermissions(t *testing.T) {
+	t.Parallel()
+
+	srv := edge(t, Handler(api.NewWorkspaceOps(newBackend()), api.NewScheduleOps(nil, time.Now), "test"),
+		grants{"me": token(t, "1001")})
+	cs := session(t, srv, "me", "", nil)
+
+	for name, c := range map[string]struct {
+		tool    string
+		args    map[string]any
+		refused bool
+	}{
+		"a new schedule": {"create_schedule", map[string]any{"name": "nightly", "repository": "acme/web",
+			"rule": map[string]any{"interval": 1, "unit": "day", "at": "9:00AM"}, "prompt": "Fix it.", "permission_mode": "bypassPermissions"}, true},
+		"a changed schedule": {"update_schedule", map[string]any{"id": strings.Repeat("a", 32),
+			"edit": map[string]any{"permission_mode": "bypassPermissions"}}, true},
+		"another mode": {"create_schedule", map[string]any{"name": "nightly", "repository": "acme/web",
+			"rule": map[string]any{"interval": 1, "unit": "day", "at": "9:00AM"}, "prompt": "Fix it.", "permission_mode": "acceptEdits"}, false},
+	} {
+		res := call(t, cs, c.tool, c.args)
+
+		if got := strings.Contains(textOf(res), "never through MCP"); !res.IsError || got != c.refused {
+			t.Errorf("%s: %s answered %q (error %t), want refused for its mode %t", name, c.tool, textOf(res),
+				res.IsError, c.refused)
+		}
 	}
 }

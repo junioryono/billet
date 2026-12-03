@@ -27,6 +27,14 @@ var (
 	// ErrOwnerCap is a workspace refused because its owner holds as many open workspaces as
 	// server.workspaces allows one owner: a scheduled run refused for it names the cap.
 	ErrOwnerCap = errors.New("the owner holds the most open workspaces allowed")
+	// ErrScheduleStopped is a firing run whose schedule was deleted or paused since: it
+	// starts nothing.
+	ErrScheduleStopped = errors.New("the run's schedule was deleted or paused")
+	// ErrScheduleChanged is a start whose proof was made from an earlier revision of its
+	// schedule: proved again from the edit, never started from two.
+	ErrScheduleChanged = errors.New("the schedule changed since its run was proved")
+	// ErrStartWindowPassed is a run past the deadline it may start by.
+	ErrStartWindowPassed = errors.New("the run's start window has passed")
 )
 
 // ScheduleRequest is a new schedule, its owner proved able to write to Repository by
@@ -230,7 +238,8 @@ func (a *Allocator) FireSlot(ctx context.Context, id string, f Firing) (schedule
 			run = newRun(&s, slot, false, now)
 			run.State, run.Outcome, run.EndedAt = schedule.RunEnded, schedule.OutcomeMissed, now
 
-			if err := nextSlotAfter(&s, now.Add(-f.Grace)); err != nil {
+			// THE FIRST SLOT NOT YET PAST ITS GRACE, one exactly at its grace among them.
+			if err := nextSlotAfter(&s, now.Add(-f.Grace-time.Nanosecond)); err != nil {
 				return err
 			}
 		} else {
@@ -388,6 +397,12 @@ type ScheduledStart struct {
 	MaxPerOwner int
 	MinWire     int
 	CreatedBy   string
+	// ScheduleEpoch is the revision of the schedule the proof was made from: an edit since
+	// refuses the start (ErrScheduleChanged), which is proved again from the edit.
+	ScheduleEpoch int64
+	// Deadline is when the run may no longer start: a start past it is refused
+	// (ErrStartWindowPassed), however long its proof or the writer took.
+	Deadline time.Time
 }
 
 // StartRun creates run id's workspace in one transaction, fenced on the epoch the caller
@@ -426,6 +441,20 @@ func (a *Allocator) StartRun(ctx context.Context, id string, epoch int64, st Sch
 			return err
 		}
 
+		now := a.now()
+
+		switch {
+		case s.Deleted():
+			return fmt.Errorf("%w: %w: schedule %s was deleted", ErrScheduleRefused, ErrScheduleStopped, s.Name)
+		case s.Paused():
+			return fmt.Errorf("%w: %w: schedule %s was paused", ErrScheduleRefused, ErrScheduleStopped, s.Name)
+		case s.Epoch != st.ScheduleEpoch:
+			return fmt.Errorf("%w: schedule %s is at revision %d, not the %d proved", ErrScheduleChanged, s.Name,
+				s.Epoch, st.ScheduleEpoch)
+		case st.Deadline.IsZero() || now.After(st.Deadline):
+			return fmt.Errorf("%w: run %s", ErrStartWindowPassed, id)
+		}
+
 		// THE OWNER PROVED AGAIN IS THE SCHEDULE'S, by GitHub's ids.
 		if st.Owner.User != s.OwnerID || st.Owner.Organisation != s.OrganisationID ||
 			st.Owner.Repository != s.RepositoryID {
@@ -455,13 +484,13 @@ func (a *Allocator) StartRun(ctx context.Context, id string, epoch int64, st Sch
 
 		if err := q.InsertWorkspaceTask(ctx, ledgerdb.InsertWorkspaceTaskParams{
 			WorkspaceID: ws.ID, Prompt: s.Prompt, PermissionMode: string(s.PermissionMode),
-			CreatedAt: ts(a.now()),
+			CreatedAt: ts(now),
 		}); err != nil {
 			return fmt.Errorf("alloc: record workspace %s's task: %w", ws.Name, err)
 		}
 
 		run.State, run.WorkspaceID, run.WorkspaceName, run.Renamed = schedule.RunStarting, ws.ID, ws.Name, renamed
-		run.Conversation = ws.Conversation
+		run.Conversation, run.LaunchedAt, run.StartBy = ws.Conversation, now, now.Add(schedule.StartWindow)
 
 		return setRunTx(ctx, q, &run)
 	})
@@ -535,7 +564,8 @@ func (a *Allocator) MoveRun(ctx context.Context, id string, epoch int64, edit fu
 		case !slices.Contains(runMoves[before.State], r.State):
 			return fmt.Errorf("%w: run %s cannot move from %s to %s", ErrScheduleRefused, id, before.State, r.State)
 		case r.ID != before.ID || r.ScheduleID != before.ScheduleID || !r.Slot.Equal(before.Slot) ||
-			(before.WorkspaceID != "" && r.WorkspaceID != before.WorkspaceID):
+			(before.WorkspaceID != "" && r.WorkspaceID != before.WorkspaceID) ||
+			(before.ComputeID != "" && r.ComputeID != before.ComputeID) || (r.Admitted && !before.Admitted):
 			return fmt.Errorf("%w: what names run %s does not change", ErrScheduleRefused, id)
 		case before.Outcome != "" && r.Outcome != before.Outcome:
 			return fmt.Errorf("%w: run %s ended %s, and an outcome is written once", ErrScheduleRefused, id,
@@ -868,8 +898,10 @@ func insertRunTx(ctx context.Context, q state.WriteOps, r *schedule.Run) error {
 func setRunTx(ctx context.Context, q state.WriteOps, r *schedule.Run) error {
 	rows, err := q.SetWorkspaceScheduleRun(ctx, ledgerdb.SetWorkspaceScheduleRunParams{
 		ID: r.ID, Epoch: r.Epoch, State: string(r.State), Outcome: string(r.Outcome), Reason: string(r.Reason),
-		WorkspaceID: r.WorkspaceID, WorkspaceName: r.WorkspaceName, Renamed: boolInt(r.Renamed),
-		Conversation: r.Conversation, StartedAt: stampOrEmpty(r.StartedAt), EndedAt: stampOrEmpty(r.EndedAt),
+		Admitted: boolInt(r.Admitted), StartBy: ts(r.StartBy), WorkspaceID: r.WorkspaceID, ComputeID: r.ComputeID,
+		WorkspaceName: r.WorkspaceName, Renamed: boolInt(r.Renamed), Conversation: r.Conversation,
+		LaunchedAt: stampOrEmpty(r.LaunchedAt), StartedAt: stampOrEmpty(r.StartedAt),
+		EndedAt:    stampOrEmpty(r.EndedAt),
 		AgentState: r.AgentState, AgentEvent: r.AgentEvent, AgentAt: stampOrEmpty(r.AgentAt),
 		AgentSeenAt: stampOrEmpty(r.AgentSeenAt), Branch: r.Branch, BranchPushed: r.BranchPushed,
 		PrNumber: int64(r.PRNumber), PrUrl: r.PRURL, Removal: string(r.Removal),
@@ -977,8 +1009,9 @@ func runFrom(r *ledgerdb.WorkspaceScheduleRun) (schedule.Run, error) {
 		Admitted: r.Admitted == 1, State: schedule.RunState(r.State), Outcome: schedule.Outcome(r.Outcome),
 		Reason: schedule.Reason(r.Reason), Epoch: r.Epoch, TimeLimit: time.Duration(r.TimeLimitS) * time.Second,
 		End: schedule.EndPolicy(r.EndPolicy), KeepHours: int(r.KeepHours), StartBy: p.at("start bound", r.StartBy),
-		WorkspaceID: r.WorkspaceID, WorkspaceName: r.WorkspaceName, Renamed: r.Renamed == 1,
-		Conversation: r.Conversation, StartedAt: p.at("start", r.StartedAt), EndedAt: p.at("end", r.EndedAt),
+		WorkspaceID: r.WorkspaceID, ComputeID: r.ComputeID, WorkspaceName: r.WorkspaceName,
+		Renamed: r.Renamed == 1, Conversation: r.Conversation, LaunchedAt: p.at("launch", r.LaunchedAt),
+		StartedAt: p.at("start", r.StartedAt), EndedAt: p.at("end", r.EndedAt),
 		AgentState: r.AgentState, AgentEvent: r.AgentEvent, AgentAt: p.at("agent's time", r.AgentAt),
 		AgentSeenAt: p.at("agent's read", r.AgentSeenAt), Branch: r.Branch, BranchPushed: r.BranchPushed,
 		PRNumber: int(r.PrNumber), PRURL: r.PrUrl, Removal: schedule.Removal(r.Removal),

@@ -2062,12 +2062,17 @@ start_agent() {
 	fi
 	# WHAT A SCHEDULED RUN'S AGENT IS ASKED (#1321), only where its conversation begins:
 	# optional keys, absent for every workspace a person opened, asked again after a fresh
-	# token when the read gets no answer, as the conversation is.
-	local prompt="" prompt_read=3 mode="" mode_read=3
+	# token when the read gets no answer, as the conversation is. The prompt is read into a
+	# file and from it whole, since a command substitution drops its trailing newlines.
+	local prompt="$request.prompt" prompt_read=3 mode="" mode_read=3
+	if ! : >"$prompt"; then
+		log "the coding agent's prompt could not be written, so it does not start"
+		return 0
+	fi
 	if [ -n "$conversation" ] && [ "$resume" = false ]; then
 		while :; do
 			prompt_read=0
-			prompt=$(fetch agent-prompt 2>/dev/null) || prompt_read=$?
+			fetch agent-prompt >"$prompt" 2>/dev/null || prompt_read=$?
 			if [ "$prompt_read" -eq 0 ] || [ "$prompt_read" -eq 3 ]; then
 				break
 			fi
@@ -2084,14 +2089,15 @@ start_agent() {
 			sleep 5
 		done
 	fi
-	if [ "$prompt_read" -ne 0 ]; then
-		prompt=
+	if [ "$prompt_read" -ne 0 ] && ! : >"$prompt"; then
+		log "the coding agent's prompt could not be written, so it does not start"
+		return 0
 	fi
 	if [ "$mode_read" -ne 0 ]; then
 		mode=
 	fi
 	if ! jq -n --arg checkout "$workspace_checkout" --arg name "$name" --arg conversation "$conversation" \
-		--argjson home "$home" --argjson resume "$resume" --arg prompt "$prompt" --arg mode "$mode" \
+		--argjson home "$home" --argjson resume "$resume" --rawfile prompt "$prompt" --arg mode "$mode" \
 		'{checkout: $checkout, name: $name} + (if $conversation == "" then {} else {conversation: $conversation} end) +
 			(if $resume then {resume: true} else {} end) + (if $home then {home: true} else {} end) +
 			(if $prompt == "" then {} else {prompt: $prompt} end) +
@@ -2101,7 +2107,11 @@ start_agent() {
 			log "what was written of the coding agent's start could not be removed"
 		fi
 		log "the coding agent's start could not be written, so it does not start"
+		rm -f "$prompt"
 		return 0
+	fi
+	if ! rm -f "$prompt"; then
+		log "the coding agent's prompt could not be removed after its start was written"
 	fi
 	if systemctl restart --no-block billet-guest-coding-agent.service 2>/dev/null; then
 		log "starting the coding agent"

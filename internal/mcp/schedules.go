@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"net/http"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -32,6 +33,19 @@ func answer[Out any](out Out, err error) (Out, *api.Refusal) {
 	return out, api.RefusalOf(err)
 }
 
+// refuseBypass refuses the mode that lets an unattended agent do anything, asked through MCP:
+// a tool call may be an agent's own, reading what someone else wrote, so a schedule that
+// runs one with every permission is set only by its owner's own command line or API call.
+func refuseBypass(mode string) *api.Refusal {
+	if mode != api.PermissionBypass {
+		return nil
+	}
+
+	return &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden,
+		Message: "a schedule's bypassPermissions mode is set only from billet ws schedule or the API, never " +
+			"through MCP"}
+}
+
 // scheduleTools is the table of the schedule tools, over ops: a person's own schedules, each
 // opening a workspace of a repository and starting its coding agent on a prompt at each slot
 // of its rule (#1321).
@@ -54,17 +68,29 @@ func scheduleTools(ops *api.ScheduleOps) []tool {
 			"at each slot of its rule (every 1 to 12 days, weeks or months, at a half hour in the deployment's " +
 			"timezone) a workspace of it is opened and its coding agent, Claude Code, asked the prompt in the " +
 			"permission mode named; the default mode waits for an approval nobody gives an unattended run. The " +
-			"run ends when its agent finishes or its time limit passes, and its workspace by the end policy.",
-			Annotations: &sdk.ToolAnnotations{Title: "Create a schedule", DestructiveHint: boolPtr(false),
+			"run ends when its agent finishes or its time limit passes, and its workspace by the end policy. " +
+			"bypassPermissions is set only from billet ws schedule or the API, never here.",
+			Annotations: &sdk.ToolAnnotations{Title: "Create a schedule", DestructiveHint: boolPtr(true),
 				OpenWorldHint: boolPtr(false)}},
 			func(ctx context.Context, g *webauth.Grant, in api.ScheduleRequest) (api.ScheduleResponse, *api.Refusal) {
+				if r := refuseBypass(in.PermissionMode); r != nil {
+					return api.ScheduleResponse{}, r
+				}
+
 				return answer(ops.Create(ctx, g, in))
 			}),
 		add(sdk.Tool{Name: "update_schedule", Description: "Change, pause or resume one of your schedules; a " +
-			"changed rule counts its intervals from now.",
-			Annotations: &sdk.ToolAnnotations{Title: "Change a schedule", DestructiveHint: boolPtr(false),
+			"changed rule counts its intervals from now. bypassPermissions is set only from billet ws schedule or " +
+			"the API, never here.",
+			Annotations: &sdk.ToolAnnotations{Title: "Change a schedule", DestructiveHint: boolPtr(true),
 				OpenWorldHint: boolPtr(false)}},
 			func(ctx context.Context, g *webauth.Grant, in scheduleEditArgs) (api.ScheduleResponse, *api.Refusal) {
+				if in.Edit.PermissionMode != nil {
+					if r := refuseBypass(*in.Edit.PermissionMode); r != nil {
+						return api.ScheduleResponse{}, r
+					}
+				}
+
 				return answer(ops.Edit(ctx, g, in.ID, in.Edit))
 			}),
 		add(sdk.Tool{Name: "run_schedule_now", Description: "Fire one of your schedules now; the run is recorded " +
@@ -77,7 +103,7 @@ func scheduleTools(ops *api.ScheduleOps) []tool {
 		add(sdk.Tool{Name: "delete_schedule", Description: "Delete one of your schedules: it fires nothing " +
 			"again, and its runs' history is kept.",
 			Annotations: &sdk.ToolAnnotations{Title: "Delete a schedule", DestructiveHint: boolPtr(true),
-				IdempotentHint: true, OpenWorldHint: boolPtr(false)}},
+				OpenWorldHint: boolPtr(false)}},
 			func(ctx context.Context, g *webauth.Grant, in scheduleIDArgs) (api.ScheduleResponse, *api.Refusal) {
 				return answer(ops.Delete(ctx, g, in.ID))
 			}),

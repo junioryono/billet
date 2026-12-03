@@ -73,6 +73,13 @@ const (
 	ReasonStartTimeout      Reason = "start_timeout"
 	ReasonWorkspaceFailed   Reason = "workspace_failed"
 	ReasonAgentNotStarted   Reason = "agent_not_started"
+	// ReasonScheduleDeleted and ReasonSchedulePaused end a run fired before its schedule
+	// was deleted or paused, which then starts nothing.
+	ReasonScheduleDeleted Reason = "schedule_deleted"
+	ReasonSchedulePaused  Reason = "schedule_paused"
+	// ReasonGoldenNetwork is a golden whose default network the deployment's no longer
+	// allows.
+	ReasonGoldenNetwork Reason = "golden_network"
 )
 
 // EndPolicy is what becomes of a run's workspace when the run ends.
@@ -141,7 +148,8 @@ var closed = struct {
 		OutcomeMissed, OutcomeEndedEarly},
 	reasons: []Reason{ReasonOverlap, ReasonConcurrentRuns, ReasonRunsPerDay, ReasonNoHome, ReasonNoWriteAccess,
 		ReasonGitHubUnanswered, ReasonNoCapacity, ReasonNoGolden, ReasonWorkspaceCap, ReasonStartWindowPassed,
-		ReasonStartTimeout, ReasonWorkspaceFailed, ReasonAgentNotStarted},
+		ReasonStartTimeout, ReasonWorkspaceFailed, ReasonAgentNotStarted, ReasonScheduleDeleted,
+		ReasonSchedulePaused, ReasonGoldenNetwork},
 	policies: []EndPolicy{EndDestroy, EndKeepHours, EndKeep},
 	modes:    []PermissionMode{PermissionDefault, PermissionAcceptEdits, PermissionBypass},
 	agents:   []Agent{AgentClaudeCode},
@@ -171,10 +179,11 @@ const (
 	MaxTimeLimit = 24 * time.Hour
 	// MaxKeepHours bounds EndKeepHours: a week.
 	MaxKeepHours = 7 * 24
-	// StartWindow is how long after its slot a run may take to be proved running.
+	// StartWindow is how long after its workspace is created a run may take to be proved
+	// running.
 	StartWindow = 30 * time.Minute
-	// AgentStartWindow is how long a running workspace's agent may take to record that it
-	// took the prompt.
+	// AgentStartWindow is how long after its workspace was proved running a run's agent may
+	// take to record that it took the prompt.
 	AgentStartWindow = 10 * time.Minute
 )
 

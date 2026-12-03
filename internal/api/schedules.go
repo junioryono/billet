@@ -57,6 +57,10 @@ type Schedules interface {
 	Timezone() string
 }
 
+// PermissionBypass is the permission mode that lets an unattended agent do anything, which
+// MCP never sets (#1321).
+const PermissionBypass = string(schedule.PermissionBypass)
+
 // ScheduleOps decides who may act on which schedule, and acts through the backend: a schedule
 // is its owner's by GitHub's id, and another's is answered as one that does not exist.
 type ScheduleOps struct {

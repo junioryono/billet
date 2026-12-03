@@ -2,7 +2,6 @@ package guest
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	iofs "io/fs"
@@ -22,19 +21,22 @@ import (
 func agentExec(env cli.Env, args []string, exec func(argv0 string, argv, envv []string) error,
 	roots func(iofs.FileInfo) bool,
 ) error {
-	fs := flag.NewFlagSet("billet guest agent exec", flag.ContinueOnError)
-	fs.SetOutput(env.Stderr)
+	fs := cli.NewFlagSet("billet guest agent exec", env.Stdout)
 
 	path := fs.String("prompt", defaultAgentPrompt, "the prompt its start left, root's")
 
 	// THE COMMAND IS EVERYTHING AFTER THE FIRST "--", never read as this command's flags.
 	i := slices.Index(args, "--")
-	if i < 0 || i == len(args)-1 {
-		return errors.New("name the agent's command after --")
+	if i < 0 {
+		i = len(args)
 	}
 
 	if err := cli.Parse(fs, args[:i]); err != nil {
 		return err
+	}
+
+	if i >= len(args)-1 {
+		return errors.New("name the agent's command after --")
 	}
 
 	command := args[i+1:]

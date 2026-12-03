@@ -53,16 +53,23 @@ type Run struct {
 	End       EndPolicy
 	KeepHours int
 	// StartBy is when a run not yet running is failed.
-	StartBy       time.Time
-	WorkspaceID   string
+	StartBy     time.Time
+	WorkspaceID string
+	// ComputeID is the compute its workspace was proved running on: a workspace later
+	// running on another (its owner suspended and resumed it) is its owner's, not the run's.
+	ComputeID     string
 	WorkspaceName string
 	// Renamed says WorkspaceName carries a suffix, the first being taken.
 	Renamed      bool
 	Conversation string
-	StartedAt    time.Time
-	EndedAt      time.Time
-	// AgentState, AgentEvent and AgentAt are the agent's state as its guest last reported
-	// it, and AgentSeenAt when that was read: the guest's word.
+	// LaunchedAt is when its workspace was created, its time limit counted from it;
+	// StartedAt when the workspace was proved running.
+	LaunchedAt time.Time
+	StartedAt  time.Time
+	EndedAt    time.Time
+	// AgentState, AgentEvent and AgentAt are what its agent last recorded doing (working,
+	// waiting or finished) as its guest reported it, and AgentSeenAt when that was read:
+	// the guest's word, never cleared by a later read that recorded nothing.
 	AgentState  string
 	AgentEvent  string
 	AgentAt     time.Time
@@ -86,6 +93,11 @@ const (
 	NotPushed = "not_pushed"
 	Unknown   = "unknown"
 )
+
+// TookPrompt says r's agent was ever seen recording that it did something: the guest's
+// record is the attempt that runs now, in a workspace made for this run alone, so any of it
+// is this run's.
+func (r Run) TookPrompt() bool { return r.AgentState != "" }
 
 // Open says r still has something to do.
 func (r Run) Open() bool { return r.State != RunEnded }

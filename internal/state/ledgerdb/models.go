@@ -581,9 +581,11 @@ type WorkspaceScheduleRun struct {
 	KeepHours     int64
 	StartBy       string
 	WorkspaceID   string
+	ComputeID     string
 	WorkspaceName string
 	Renamed       int64
 	Conversation  string
+	LaunchedAt    string
 	StartedAt     string
 	EndedAt       string
 	AgentState    string

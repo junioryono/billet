@@ -1,5 +1,5 @@
 -- Workspace schedules, their runs, and the task a create asks its workspace's agent to do
--- (migration 115, #1321). Every time is alloc's fixed-width UTC timestamp, so text order
+-- (migration 117, #1321). Every time is alloc's fixed-width UTC timestamp, so text order
 -- is time order.
 
 -- name: InsertWorkspaceSchedule :exec
@@ -67,16 +67,16 @@ VALUES (@id, @schedule_id, @owner_id, @slot, @manual, @admitted, @state, @outcom
 
 -- name: ReadWorkspaceScheduleRun :one
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
-       time_limit_s, end_policy, keep_hours, start_by, workspace_id, workspace_name, renamed,
-       conversation, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
+       time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
+       renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
   FROM workspace_schedule_runs WHERE id = @id;
 
 -- name: ListWorkspaceScheduleRuns :many
 -- One schedule's runs, newest first.
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
-       time_limit_s, end_policy, keep_hours, start_by, workspace_id, workspace_name, renamed,
-       conversation, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
+       time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
+       renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
   FROM workspace_schedule_runs
  WHERE schedule_id = @schedule_id
@@ -86,8 +86,8 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
 -- name: ListOpenWorkspaceScheduleRuns :many
 -- Every run not yet ended, oldest first: what the controller carries one step.
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
-       time_limit_s, end_policy, keep_hours, start_by, workspace_id, workspace_name, renamed,
-       conversation, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
+       time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
+       renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
   FROM workspace_schedule_runs
  WHERE state <> 'ended'
@@ -96,8 +96,8 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
 -- name: ListDueWorkspaceScheduleRemovals :many
 -- Every ended run whose kept workspace's removal has come and is not yet asked.
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
-       time_limit_s, end_policy, keep_hours, start_by, workspace_id, workspace_name, renamed,
-       conversation, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
+       time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
+       renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
   FROM workspace_schedule_runs
  WHERE remove_after <> '' AND remove_after <= @now AND removal = ''
@@ -106,8 +106,8 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
 -- name: ListAskedWorkspaceScheduleRemovals :many
 -- Every run whose workspace's removal was asked and whose end is not yet known.
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
-       time_limit_s, end_policy, keep_hours, start_by, workspace_id, workspace_name, renamed,
-       conversation, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
+       time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
+       renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
   FROM workspace_schedule_runs
  WHERE removal = 'requested'
@@ -132,7 +132,9 @@ SELECT created_at FROM workspace_schedule_runs
 -- name: SetWorkspaceScheduleRun :execrows
 -- Write a run's mutable facts, fenced on its epoch.
 UPDATE workspace_schedule_runs
-   SET state = @state, outcome = @outcome, reason = @reason, workspace_id = @workspace_id,
+   SET state = @state, outcome = @outcome, reason = @reason, admitted = @admitted,
+       start_by = @start_by, workspace_id = @workspace_id, compute_id = @compute_id,
+       launched_at = @launched_at,
        workspace_name = @workspace_name, renamed = @renamed, conversation = @conversation,
        started_at = @started_at, ended_at = @ended_at, agent_state = @agent_state,
        agent_event = @agent_event, agent_at = @agent_at, agent_seen_at = @agent_seen_at,

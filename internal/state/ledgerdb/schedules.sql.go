@@ -132,7 +132,7 @@ type InsertWorkspaceScheduleParams struct {
 }
 
 // Workspace schedules, their runs, and the task a create asks its workspace's agent to do
-// (migration 115, #1321). Every time is alloc's fixed-width UTC timestamp, so text order
+// (migration 117, #1321). Every time is alloc's fixed-width UTC timestamp, so text order
 // is time order.
 func (q *Queries) InsertWorkspaceSchedule(ctx context.Context, arg InsertWorkspaceScheduleParams) error {
 	_, err := q.db.ExecContext(ctx, insertWorkspaceSchedule,
@@ -273,8 +273,8 @@ func (q *Queries) ListAdmittedRunStartsOfOwner(ctx context.Context, arg ListAdmi
 
 const listAskedWorkspaceScheduleRemovals = `-- name: ListAskedWorkspaceScheduleRemovals :many
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
-       time_limit_s, end_policy, keep_hours, start_by, workspace_id, workspace_name, renamed,
-       conversation, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
+       time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
+       renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
   FROM workspace_schedule_runs
  WHERE removal = 'requested'
@@ -307,9 +307,11 @@ func (q *Queries) ListAskedWorkspaceScheduleRemovals(ctx context.Context) ([]Wor
 			&i.KeepHours,
 			&i.StartBy,
 			&i.WorkspaceID,
+			&i.ComputeID,
 			&i.WorkspaceName,
 			&i.Renamed,
 			&i.Conversation,
+			&i.LaunchedAt,
 			&i.StartedAt,
 			&i.EndedAt,
 			&i.AgentState,
@@ -340,8 +342,8 @@ func (q *Queries) ListAskedWorkspaceScheduleRemovals(ctx context.Context) ([]Wor
 
 const listDueWorkspaceScheduleRemovals = `-- name: ListDueWorkspaceScheduleRemovals :many
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
-       time_limit_s, end_policy, keep_hours, start_by, workspace_id, workspace_name, renamed,
-       conversation, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
+       time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
+       renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
   FROM workspace_schedule_runs
  WHERE remove_after <> '' AND remove_after <= $1 AND removal = ''
@@ -374,9 +376,11 @@ func (q *Queries) ListDueWorkspaceScheduleRemovals(ctx context.Context, now stri
 			&i.KeepHours,
 			&i.StartBy,
 			&i.WorkspaceID,
+			&i.ComputeID,
 			&i.WorkspaceName,
 			&i.Renamed,
 			&i.Conversation,
+			&i.LaunchedAt,
 			&i.StartedAt,
 			&i.EndedAt,
 			&i.AgentState,
@@ -479,8 +483,8 @@ func (q *Queries) ListDueWorkspaceSchedules(ctx context.Context, arg ListDueWork
 
 const listOpenWorkspaceScheduleRuns = `-- name: ListOpenWorkspaceScheduleRuns :many
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
-       time_limit_s, end_policy, keep_hours, start_by, workspace_id, workspace_name, renamed,
-       conversation, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
+       time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
+       renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
   FROM workspace_schedule_runs
  WHERE state <> 'ended'
@@ -513,9 +517,11 @@ func (q *Queries) ListOpenWorkspaceScheduleRuns(ctx context.Context) ([]Workspac
 			&i.KeepHours,
 			&i.StartBy,
 			&i.WorkspaceID,
+			&i.ComputeID,
 			&i.WorkspaceName,
 			&i.Renamed,
 			&i.Conversation,
+			&i.LaunchedAt,
 			&i.StartedAt,
 			&i.EndedAt,
 			&i.AgentState,
@@ -546,8 +552,8 @@ func (q *Queries) ListOpenWorkspaceScheduleRuns(ctx context.Context) ([]Workspac
 
 const listWorkspaceScheduleRuns = `-- name: ListWorkspaceScheduleRuns :many
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
-       time_limit_s, end_policy, keep_hours, start_by, workspace_id, workspace_name, renamed,
-       conversation, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
+       time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
+       renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
   FROM workspace_schedule_runs
  WHERE schedule_id = $1
@@ -586,9 +592,11 @@ func (q *Queries) ListWorkspaceScheduleRuns(ctx context.Context, arg ListWorkspa
 			&i.KeepHours,
 			&i.StartBy,
 			&i.WorkspaceID,
+			&i.ComputeID,
 			&i.WorkspaceName,
 			&i.Renamed,
 			&i.Conversation,
+			&i.LaunchedAt,
 			&i.StartedAt,
 			&i.EndedAt,
 			&i.AgentState,
@@ -739,8 +747,8 @@ func (q *Queries) ReadWorkspaceSchedule(ctx context.Context, id string) (Workspa
 
 const readWorkspaceScheduleRun = `-- name: ReadWorkspaceScheduleRun :one
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
-       time_limit_s, end_policy, keep_hours, start_by, workspace_id, workspace_name, renamed,
-       conversation, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
+       time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
+       renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, created_at
   FROM workspace_schedule_runs WHERE id = $1
 `
@@ -764,9 +772,11 @@ func (q *Queries) ReadWorkspaceScheduleRun(ctx context.Context, id string) (Work
 		&i.KeepHours,
 		&i.StartBy,
 		&i.WorkspaceID,
+		&i.ComputeID,
 		&i.WorkspaceName,
 		&i.Renamed,
 		&i.Conversation,
+		&i.LaunchedAt,
 		&i.StartedAt,
 		&i.EndedAt,
 		&i.AgentState,
@@ -870,21 +880,27 @@ func (q *Queries) SetWorkspaceSchedule(ctx context.Context, arg SetWorkspaceSche
 
 const setWorkspaceScheduleRun = `-- name: SetWorkspaceScheduleRun :execrows
 UPDATE workspace_schedule_runs
-   SET state = $1, outcome = $2, reason = $3, workspace_id = $4,
-       workspace_name = $5, renamed = $6, conversation = $7,
-       started_at = $8, ended_at = $9, agent_state = $10,
-       agent_event = $11, agent_at = $12, agent_seen_at = $13,
-       branch = $14, branch_pushed = $15, pr_number = $16, pr_url = $17,
-       removal = $18, remove_after = $19, removal_detail = $20,
+   SET state = $1, outcome = $2, reason = $3, admitted = $4,
+       start_by = $5, workspace_id = $6, compute_id = $7,
+       launched_at = $8,
+       workspace_name = $9, renamed = $10, conversation = $11,
+       started_at = $12, ended_at = $13, agent_state = $14,
+       agent_event = $15, agent_at = $16, agent_seen_at = $17,
+       branch = $18, branch_pushed = $19, pr_number = $20, pr_url = $21,
+       removal = $22, remove_after = $23, removal_detail = $24,
        epoch = epoch + 1
- WHERE id = $21 AND epoch = $22
+ WHERE id = $25 AND epoch = $26
 `
 
 type SetWorkspaceScheduleRunParams struct {
 	State         string
 	Outcome       string
 	Reason        string
+	Admitted      int64
+	StartBy       string
 	WorkspaceID   string
+	ComputeID     string
+	LaunchedAt    string
 	WorkspaceName string
 	Renamed       int64
 	Conversation  string
@@ -911,7 +927,11 @@ func (q *Queries) SetWorkspaceScheduleRun(ctx context.Context, arg SetWorkspaceS
 		arg.State,
 		arg.Outcome,
 		arg.Reason,
+		arg.Admitted,
+		arg.StartBy,
 		arg.WorkspaceID,
+		arg.ComputeID,
+		arg.LaunchedAt,
 		arg.WorkspaceName,
 		arg.Renamed,
 		arg.Conversation,

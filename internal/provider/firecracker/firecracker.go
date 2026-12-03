@@ -1707,8 +1707,9 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 		}
 
 		// WHAT A SCHEDULED RUN'S AGENT IS ASKED (#1321), only where it begins its
-		// conversation. Optional keys: an image older than this reads neither and starts its
-		// agent asked nothing, which its node's wire refuses before it is placed there.
+		// conversation. Optional keys: a golden older than this reads neither and would start
+		// its agent asked nothing, which refuseUntakenTask refuses before the fork is
+		// released, by the revision its proof says.
 		if spec.Workspace.AgentPrompt != "" && spec.Workspace.AgentConversation != "" && !spec.Workspace.AgentResume {
 			billet["agent-prompt"] = spec.Workspace.AgentPrompt
 
@@ -1983,6 +1984,10 @@ func (p *Provider) startAndRestore(ctx context.Context, j jail, spec provider.Sp
 
 	if !recorded.Unique.proved() {
 		return nil, fmt.Errorf("firecracker: %s's record holds no whole proof that it is unique", j.id)
+	}
+
+	if err := refuseUntakenTask(spec, recorded.Unique); err != nil {
+		return nil, fmt.Errorf("firecracker: %s: %w", j.id, err)
 	}
 
 	recorded.Released = true

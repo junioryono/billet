@@ -144,6 +144,10 @@ func TestTheWorkspaceAgentStartsTheCodingAgentOnlyWhereItCan(t *testing.T) {
 			prompt: "Fix it \"now\"\n\t-- please", mode: "acceptEdits", calls: withTask,
 			request: `{"checkout":"/work/acme/web","name":"feature-x","conversation":"` + conversation +
 				`","home":true,"prompt":"Fix it \"now\"\n\t-- please","permission_mode":"acceptEdits"}`},
+		{name: "a task ending in a block, its newlines kept", home: "1", name_: "feature-x", conv: conversation,
+			prompt: "Apply this:\n```\nx\n```\n\n", calls: withTask,
+			request: `{"checkout":"/work/acme/web","name":"feature-x","conversation":"` + conversation +
+				`","home":true,"prompt":"Apply this:\n` + "```" + `\nx\n` + "```" + `\n\n"}`},
 		{name: "a resumed conversation", home: "1", name_: "feature-x", conv: conversation, resume: "1",
 			calls: resumed,
 			request: `{"checkout":"/work/acme/web","name":"feature-x","conversation":"` + conversation +

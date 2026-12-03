@@ -132,7 +132,8 @@ func newHarness(t *testing.T, end schedule.EndPolicy, keepHours int) *harness {
 	epoch, err := a.RegisterNode(ctx, alloc.NodeRegistration{
 		Name: host, Provider: config.ProviderFirecracker, VCPU: 8, Memory: 16 * config.GiB, WireMin: 12,
 		WireMax: nodeapi.Version, WireVersion: nodeapi.Version, RunsWorkspaces: true, BuildsGoldens: true,
-		GoldenStore: store,
+		SuspendsWorkspaces: true,
+		GoldenStore:        store,
 	})
 	if err != nil {
 		t.Fatalf("RegisterNode: %v", err)
@@ -385,19 +386,24 @@ func TestCouldNotTellHoldsARunUntilItsGrace(t *testing.T) {
 			h.pass(t)
 
 			run := h.only(t)
-			if run.State != c.state || run.Reason != c.reason || run.WorkspaceID != "" {
-				t.Errorf("the run is %s/%s with workspace %q, want %s/%s and none made", run.State, run.Reason,
-					run.WorkspaceID, c.state, c.reason)
+			if run.State != c.state || run.Reason != c.reason || run.WorkspaceID != "" ||
+				run.Admitted != (c.state != schedule.RunEnded) {
+				t.Errorf("the run is %s/%s with workspace %q, admitted %t, want %s/%s, none made, counted only "+
+					"while it may start", run.State, run.Reason, run.WorkspaceID, run.Admitted, c.state, c.reason)
 			}
 		})
 	}
 }
 
-// A RUN ENDS ONLY ON ITS OWN AGENT'S FINISHED, STAMPED AFTER IT BEGAN: one from before ends
-// nothing; an agent never seen taking its prompt fails it after its window; its time limit
-// times it out.
+// A RUN ENDS ON ITS OWN AGENT'S FINISHED, whenever its guest stamped it: the workspace was
+// made for this run, so its guest's record is the run's, and no time of the guest's is
+// ordered against the plane's. An unread agent decides nothing; an agent never seen doing
+// anything fails the run after its window; one seen working is never failed for it; its time
+// limit times it out, and a workspace its policy keeps is suspended, which stops its agent.
 func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 	t.Parallel()
+
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
 
 	for name, c := range map[string]struct {
 		agent   Agent
@@ -405,12 +411,14 @@ func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 		outcome schedule.Outcome
 		reason  schedule.Reason
 	}{
-		"a finished from before the run": {Agent{Read: true, State: "finished", At: time.Date(2026, 12, 3, 8, 0, 0, 0,
-			time.UTC)}, 5 * time.Minute, "", ""},
+		"a finished its guest stamped before the plane saw it running": {Agent{Read: true, State: "finished",
+			At: slot.Add(30 * time.Second)}, 2 * time.Minute, schedule.OutcomeFinished, ""},
+		"an unread finished": {Agent{State: "finished", At: slot.Add(3 * time.Minute)}, 5 * time.Minute, "", ""},
 		"an agent never seen": {Agent{Read: true, State: "none"}, 11 * time.Minute, schedule.OutcomeFailed,
 			schedule.ReasonAgentNotStarted},
-		"an unread agent": {Agent{}, 5 * time.Minute, "", ""},
-		"working past its limit": {Agent{Read: true, State: "working", At: time.Date(2026, 12, 3, 9, 3, 0, 0, time.UTC)},
+		"working, stamped before the plane saw it running, past the agent's window": {Agent{Read: true,
+			State: "working", At: slot.Add(30 * time.Second)}, 15 * time.Minute, "", ""},
+		"working past its limit": {Agent{Read: true, State: "working", At: slot.Add(3 * time.Minute)},
 			61 * time.Minute, schedule.OutcomeTimedOut, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -418,10 +426,9 @@ func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 
 			h := newHarness(t, schedule.EndKeep, 0)
 
-			slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
 			h.clock.set(slot)
 			h.pass(t)
-			h.running(t, h.only(t))
+			ws := h.running(t, h.only(t))
 
 			h.clock.set(slot.Add(time.Minute))
 			h.pass(t)
@@ -440,7 +447,160 @@ func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 			if c.outcome != "" && (run.State != schedule.RunEnded || run.Removal != "") {
 				t.Errorf("a kept run is %s with removal %q, want ended and nothing asked", run.State, run.Removal)
 			}
+
+			after, err := h.a.Workspace(t.Context(), ws.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			suspended := after.Request == workspace.RequestSuspend && after.RequestedBy == "schedule:"+h.s.ID
+			if suspended != (c.outcome == schedule.OutcomeTimedOut) {
+				t.Errorf("the kept workspace asks %q by %q; want its suspend only when its time limit ended the run",
+					after.Request, after.RequestedBy)
+			}
 		})
+	}
+}
+
+// A LATER READ THAT RECORDED NOTHING NEVER CLEARS WHAT WAS SEEN: an agent seen working is not
+// failed as never started because its guest later answered none.
+func TestALaterEmptyReadNeverClearsAnAgentSeenWorking(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndKeep, 0)
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	h.clock.set(slot)
+	h.pass(t)
+	h.running(t, h.only(t))
+
+	h.clock.set(slot.Add(time.Minute))
+	h.pass(t)
+
+	h.agents.set(Agent{Read: true, State: "working", Event: "UserPromptSubmit", At: slot.Add(2 * time.Minute)})
+	h.clock.set(slot.Add(2 * time.Minute))
+	h.pass(t)
+
+	h.agents.set(Agent{Read: true, State: "none"})
+	h.clock.set(slot.Add(13 * time.Minute))
+	h.pass(t)
+	h.pass(t)
+
+	run := h.only(t)
+	if run.State != schedule.RunRunning || run.AgentState != "working" || run.AgentEvent != "UserPromptSubmit" {
+		t.Errorf("after a later empty read the run is %s with agent %q/%q, want running, its working kept",
+			run.State, run.AgentState, run.AgentEvent)
+	}
+}
+
+// A RUN NOT PROVED RUNNING BY ITS START BOUND FAILS, AND ITS WORKSPACE IS NEVER REMOVED WITHOUT
+// ITS GUARD: one whose start was never proved may have run its agent, so its guarded removal
+// is asked once it runs, and nothing is asked before.
+func TestAStartTimeoutNeverRemovesWithoutTheGuard(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndDestroy, 0)
+	ctx := t.Context()
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	h.clock.set(slot)
+	h.pass(t)
+
+	run := h.only(t)
+
+	h.clock.set(run.StartBy.Add(time.Second))
+	h.pass(t)
+
+	run = h.only(t)
+	if run.State != schedule.RunEnded || run.Reason != schedule.ReasonStartTimeout || run.Removal != "" ||
+		run.RemoveAfter.IsZero() {
+		t.Fatalf("past its start bound the run is %+v, want ended start_timeout, its removal due and not asked", run)
+	}
+
+	before, err := h.a.Workspace(ctx, run.WorkspaceID)
+	if err != nil || before.Request != workspace.RequestNone {
+		t.Fatalf("a workspace whose start was never proved asks %q (%v), want nothing", before.Request, err)
+	}
+
+	h.running(t, run)
+	h.clock.set(run.StartBy.Add(time.Minute))
+	h.pass(t)
+
+	after, err := h.a.Workspace(ctx, run.WorkspaceID)
+	if err != nil || !after.GuardedRemoval() || after.RequestedBy != "schedule:"+h.s.ID {
+		t.Errorf("once running the workspace asks %q guarded %t by %q (%v), want its schedule's guarded removal",
+			after.Request, after.RequestGuarded, after.RequestedBy, err)
+	}
+
+	if run = h.only(t); run.Removal != schedule.RemovalRequested {
+		t.Errorf("the run's removal is %q, want asked", run.Removal)
+	}
+}
+
+// A RUN FIRED BEFORE ITS SCHEDULE WAS DELETED STARTS NOTHING, and a run that started nothing
+// gives back the day's run its quotas counted.
+func TestARunOfADeletedScheduleStartsNothing(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndDestroy, 0)
+	ctx := t.Context()
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	h.access.set(errors.New("github: timeout"))
+	h.clock.set(slot)
+	h.pass(t)
+
+	if run := h.only(t); run.State != schedule.RunFiring || !run.Admitted {
+		t.Fatalf("an unproved run is %+v, want held firing and admitted", run)
+	}
+
+	s, err := h.a.Schedule(ctx, h.s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.a.EditSchedule(ctx, s.ID, s.Epoch, func(s *schedule.Schedule) error {
+		s.DeletedAt = slot.Add(time.Minute)
+
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.access.set(nil)
+	h.clock.set(slot.Add(2 * time.Minute))
+	h.pass(t)
+
+	run := h.only(t)
+	if run.State != schedule.RunEnded || run.Reason != schedule.ReasonScheduleDeleted || run.WorkspaceID != "" ||
+		run.Admitted {
+		t.Errorf("a run of a deleted schedule is %+v, want ended schedule_deleted, no workspace, not counted", run)
+	}
+}
+
+// WHAT IS ITS OWNER'S ACT: a workspace suspended, removed, or resumed onto another compute is
+// no longer the run's to carry.
+func TestWhatIsItsOwnersAct(t *testing.T) {
+	t.Parallel()
+
+	run := schedule.Run{ComputeID: "c1"}
+
+	for state, want := range map[workspace.State]bool{
+		workspace.StateRunning: false, workspace.StateCreating: false, workspace.StateResuming: false,
+		workspace.StateSuspending: true, workspace.StateSuspended: true, workspace.StateDestroying: true,
+		workspace.StateDestroyed: true,
+	} {
+		if got := ownersAct(run, workspace.Workspace{State: state, CurrentCompute: "c1"}); got != want {
+			t.Errorf("a workspace %s on the run's compute is its owner's act: %t, want %t", state, got, want)
+		}
+	}
+
+	if !ownersAct(run, workspace.Workspace{State: workspace.StateRunning, CurrentCompute: "c2"}) {
+		t.Errorf("a workspace running on another compute is not its owner's act, want it to be")
+	}
+
+	if ownersAct(schedule.Run{}, workspace.Workspace{State: workspace.StateRunning, CurrentCompute: "c2"}) {
+		t.Errorf("a run never seen running counts its workspace's compute as another's")
 	}
 }
 
@@ -474,5 +634,11 @@ func TestAKeptWorkspacesRemovalIsAskedOnceItsHoursHavePassed(t *testing.T) {
 
 	if run = h.only(t); run.Removal != schedule.RemovalRequested {
 		t.Errorf("past its hours the kept workspace's removal is %q, want asked", run.Removal)
+	}
+
+	after, err := h.a.Workspace(t.Context(), run.WorkspaceID)
+	if err != nil || !after.GuardedRemoval() || after.RequestedBy != "schedule:"+h.s.ID {
+		t.Errorf("the kept workspace asks %q guarded %t by %q (%v), want its schedule's guarded removal",
+			after.Request, after.RequestGuarded, after.RequestedBy, err)
 	}
 }

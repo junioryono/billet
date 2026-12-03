@@ -869,6 +869,14 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return c.resumeWithoutClone(ctx, ws, cmp)
 	}
 
+	// NOR IS A SCHEDULED RUN'S AGENT ASKED ITS PROMPT BESIDE NOTHING OF ITS REPOSITORY
+	// (#1321): one whose owner GitHub refused a token now would work, unattended, on a
+	// checkout that holds nothing, so its start is ended, saying why.
+	if task.Prompt != "" && !proved {
+		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s is a scheduled run's, and GitHub gave its owner no "+
+			"token for its repository, so its agent would be asked its prompt beside no checkout", ws.ID))
+	}
+
 	secrets, ready := c.secretsDelivery(ctx, ws, target, c.tokensOf(cmp.ID), proved)
 	if !ready {
 		return nil
@@ -947,9 +955,15 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	// ITS TASK BESIDE THE CONVERSATION ITS LAUNCH BEGINS (#1321), and only to a process at the
 	// wire that carries it, read again at its dispatch.
-	if task.Prompt != "" && body.AgentConversation != "" && !body.AgentResume {
+	switch {
+	case task.Prompt != "" && body.AgentConversation != "" && !body.AgentResume:
 		body.AgentPrompt, body.AgentPermissionMode = task.Prompt, task.Mode
 		minWire = max(minWire, nodeapi.VersionAgentPrompt)
+	case task.Prompt != "":
+		// A TASK NO CONVERSATION BEGINS BESIDE is never dropped: its agent would start asked
+		// nothing.
+		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s's task has no conversation its launch begins to "+
+			"ask it in", ws.ID))
 	}
 
 	res, started, err := c.StartAt(ctx, cmp, kind, body, minWire)

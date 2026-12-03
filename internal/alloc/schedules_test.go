@@ -1,6 +1,7 @@
 package alloc
 
 import (
+	"database/sql"
 	"errors"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/schedule"
+	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/workspace"
 )
 
@@ -103,19 +105,30 @@ func TestASlotFiresOnceHoweverOftenItIsAsked(t *testing.T) {
 	clock.set(slot.Add(time.Minute))
 
 	var (
-		wg    sync.WaitGroup
-		fires atomic.Int32
+		wg     sync.WaitGroup
+		fires  atomic.Int32
+		failed atomic.Int32
 	)
 
 	for range 16 {
 		wg.Go(func() {
-			if _, fired, err := a.FireSlot(t.Context(), s.ID, f); err == nil && fired {
+			_, fired, err := a.FireSlot(t.Context(), s.ID, f)
+
+			switch {
+			case err != nil:
+				failed.Add(1)
+			case fired:
 				fires.Add(1)
 			}
 		})
 	}
 
 	wg.Wait()
+
+	// EVERY CALLER IS ANSWERED, fired or not yet due: none of the fifteen may fail.
+	if failed.Load() != 0 {
+		t.Errorf("%d of sixteen firings failed, want each answered", failed.Load())
+	}
 
 	runs := runsOf(t, a, s)
 	if fires.Load() != 1 || len(runs) != 1 || runs[0].State != schedule.RunFiring || !runs[0].Slot.Equal(slot) ||
@@ -126,6 +139,58 @@ func TestASlotFiresOnceHoweverOftenItIsAsked(t *testing.T) {
 	after, err := a.Schedule(t.Context(), s.ID)
 	if err != nil || !after.NextSlot.Equal(slot.Add(24*time.Hour)) {
 		t.Errorf("the schedule's next slot is %v (%v), want the next day's", after.NextSlot, err)
+	}
+}
+
+// THE LEDGER REFUSES A SECOND RUN OF ONE SCHEDULED SLOT, whatever a check before it missed;
+// a manual run of the same moment is its own.
+func TestTheLedgerRefusesASecondRunOfOneSlot(t *testing.T) {
+	t.Parallel()
+
+	a, clock, g, s := scheduled(t)
+	f := homed(t, a, g)
+
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	clock.set(slot)
+
+	if _, _, err := a.FireSlot(t.Context(), s.ID, f); err != nil {
+		t.Fatal(err)
+	}
+
+	insert := func(manual bool) error {
+		return a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+			run := newRun(&s, slot, manual, slot)
+
+			return insertRunTx(t.Context(), state.WriteQueries(tx), &run)
+		})
+	}
+
+	if err := insert(false); err == nil {
+		t.Errorf("a second scheduled run of one slot was recorded, want the ledger's refusal")
+	}
+
+	if err := insert(true); err != nil {
+		t.Errorf("a manual run at the slot's moment was refused: %v", err)
+	}
+}
+
+// A SLOT EXACTLY AT ITS GRACE STILL FIRES WHEN A MISSED STRETCH IS CAUGHT UP.
+func TestASlotExactlyAtItsGraceFiresAfterAMissedStretch(t *testing.T) {
+	t.Parallel()
+
+	a, clock, g, s := scheduled(t)
+	f := homed(t, a, g)
+
+	clock.set(time.Date(2026, 12, 5, 9, 15, 0, 0, time.UTC))
+
+	if missed, _, err := a.FireSlot(t.Context(), s.ID, f); err != nil || missed.Outcome != schedule.OutcomeMissed {
+		t.Fatalf("the missed stretch: %+v, %v", missed, err)
+	}
+
+	run, fired, err := a.FireSlot(t.Context(), s.ID, f)
+	if err != nil || !fired || run.State != schedule.RunFiring ||
+		!run.Slot.Equal(time.Date(2026, 12, 5, 9, 0, 0, 0, time.UTC)) {
+		t.Errorf("the slot exactly at its grace: %+v (%t, %v), want it firing", run, fired, err)
 	}
 }
 
@@ -183,27 +248,71 @@ func TestASlotWhileARunIsOpenIsSkipped(t *testing.T) {
 func TestARunIsRefusedByQuotasOrAHomeNeverProved(t *testing.T) {
 	t.Parallel()
 
+	day := schedule.Quotas{Schedules: 3, ConcurrentRuns: 2, RunsPerDay: 1}
+
 	for name, c := range map[string]struct {
 		homes, proved bool
-		quotas        schedule.Quotas
-		want          schedule.Reason
+		// earlier is an admitted run of the owner's, ended, this long before the slot.
+		earlier time.Duration
+		quotas  schedule.Quotas
+		want    schedule.Reason
 	}{
-		"no homes in the deployment": {false, true, quotas(), schedule.ReasonNoHome},
-		"no home ever proved":        {true, false, quotas(), schedule.ReasonNoHome},
-		"the day's quota":            {true, true, schedule.Quotas{Schedules: 3, ConcurrentRuns: 2}, schedule.ReasonRunsPerDay},
-		"admitted":                   {true, true, quotas(), ""},
+		"no homes in the deployment":            {false, true, 0, quotas(), schedule.ReasonNoHome},
+		"no home ever proved":                   {true, false, 0, quotas(), schedule.ReasonNoHome},
+		"the day's quota, a run this day":       {true, true, 3 * time.Hour, day, schedule.ReasonRunsPerDay},
+		"the day's quota, a run the day before": {true, true, 25 * time.Hour, day, ""},
+		"admitted":                              {true, true, 0, quotas(), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			a, clock, g, s := scheduled(t)
+			slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
 
 			f := Firing{Grace: 15 * time.Minute, Quotas: c.quotas, Homes: c.homes}
 			if c.proved {
 				homed(t, a, g)
+			} else {
+				// A WORKSPACE OF THE OWNER'S THAT NEVER PROVED A HOME, and one that did under
+				// another organisation's id: neither is a sign-in here.
+				for _, w := range []CreateRequest{
+					{OrganisationID: 9919, Name: "never-signed-in"},
+					{OrganisationID: 4242, Name: "signed-in-elsewhere"},
+				} {
+					ws, _, err := a.CreateWorkspace(t.Context(), CreateRequest{Owner: "octocat", OwnerID: 583231,
+						Organisation: "acme", OrganisationID: w.OrganisationID, RepositoryID: 7777,
+						Repository: "acme/test", Name: w.Name, GoldenID: g.ID, CreatedBy: "test"})
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					if w.OrganisationID != 9919 {
+						if err := a.SetConversationHome(t.Context(), ws.ID, "cephfs"); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
 			}
 
-			clock.set(time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC))
+			if c.earlier > 0 {
+				clock.set(slot.Add(-c.earlier))
+
+				earlier, err := a.RunNow(t.Context(), s.ID, Firing{Grace: 15 * time.Minute,
+					Quotas: quotas(), Homes: true})
+				if err != nil || !earlier.Admitted {
+					t.Fatalf("the earlier run: %+v, %v", earlier, err)
+				}
+
+				if _, err := a.MoveRun(t.Context(), earlier.ID, earlier.Epoch, func(r *schedule.Run) error {
+					r.State, r.Outcome = schedule.RunEnded, schedule.OutcomeFinished
+
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			clock.set(slot)
 
 			run, _, err := a.FireSlot(t.Context(), s.ID, f)
 			if err != nil {
@@ -241,13 +350,29 @@ func TestTheConcurrencyQuotaCountsEveryScheduleOfTheOwners(t *testing.T) {
 
 	clock.set(time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC))
 
-	if run, _, err := a.FireSlot(t.Context(), s.ID, f); err != nil || run.State != schedule.RunFiring {
-		t.Fatalf("the first schedule's run: %+v, %v", run, err)
+	first, _, err := a.FireSlot(t.Context(), s.ID, f)
+	if err != nil || first.State != schedule.RunFiring {
+		t.Fatalf("the first schedule's run: %+v, %v", first, err)
 	}
 
 	run, _, err := a.FireSlot(t.Context(), other.ID, f)
 	if err != nil || run.Reason != schedule.ReasonConcurrentRuns {
 		t.Errorf("a second schedule's run past the concurrency quota: %+v, %v", run, err)
+	}
+
+	// AN ENDED RUN HOLDS NO CONCURRENCY: the owner's next run is admitted.
+	if _, err := a.MoveRun(t.Context(), first.ID, first.Epoch, func(r *schedule.Run) error {
+		r.State, r.Outcome = schedule.RunEnded, schedule.OutcomeFinished
+
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clock.set(time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC))
+
+	if again, _, err := a.FireSlot(t.Context(), s.ID, f); err != nil || again.State != schedule.RunFiring {
+		t.Errorf("a run after the owner's last ended: %+v, %v; want it firing", again, err)
 	}
 }
 
@@ -313,17 +438,49 @@ func TestARunStartsOneWorkspaceNamedForItsSlot(t *testing.T) {
 
 	proved := ProvedOwner{User: 583231, Organisation: 9919, Repository: 7777}
 
-	// ANOTHER'S PROOF STARTS NOTHING.
-	if _, _, err := a.StartRun(t.Context(), run.ID, run.Epoch, ScheduledStart{
-		Owner: ProvedOwner{User: 1, Organisation: 9919, Repository: 7777}, GoldenID: g.ID, CreatedBy: "schedule",
-	}); !errors.Is(err, ErrScheduleRefused) {
-		t.Errorf("a start proved for another owner answered %v, want refused", err)
+	fired, err := a.Schedule(t.Context(), s.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	started, ws, err := a.StartRun(t.Context(), run.ID, run.Epoch, ScheduledStart{Owner: proved, GoldenID: g.ID,
-		CreatedBy: "schedule:" + s.ID})
+	deadline := run.Slot.Add(15 * time.Minute)
+	start := func(owner ProvedOwner, revision int64, deadline time.Time) ScheduledStart {
+		return ScheduledStart{Owner: owner, GoldenID: g.ID, CreatedBy: "schedule:" + s.ID, ScheduleEpoch: revision,
+			Deadline: deadline}
+	}
+
+	// ANOTHER'S PROOF STARTS NOTHING, by any of the three ids; nor a proof of an earlier
+	// revision of the schedule, nor one past its deadline.
+	for name, c := range map[string]struct {
+		st   ScheduledStart
+		want error
+	}{
+		"another owner": {start(ProvedOwner{User: 1, Organisation: 9919, Repository: 7777}, fired.Epoch, deadline),
+			ErrScheduleRefused},
+		"another organisation": {start(ProvedOwner{User: 583231, Organisation: 1, Repository: 7777}, fired.Epoch,
+			deadline), ErrScheduleRefused},
+		"another repository": {start(ProvedOwner{User: 583231, Organisation: 9919, Repository: 1}, fired.Epoch,
+			deadline), ErrScheduleRefused},
+		"an earlier revision": {start(proved, fired.Epoch-1, deadline), ErrScheduleChanged},
+		"past its deadline":   {start(proved, fired.Epoch, run.Slot.Add(-time.Second)), ErrStartWindowPassed},
+		"no deadline":         {start(proved, fired.Epoch, time.Time{}), ErrStartWindowPassed},
+	} {
+		if _, _, err := a.StartRun(t.Context(), run.ID, run.Epoch, c.st); !errors.Is(err, c.want) {
+			t.Errorf("%s: StartRun answered %v, want %v", name, err, c.want)
+		}
+	}
+
+	clock.set(run.Slot.Add(time.Minute))
+
+	started, ws, err := a.StartRun(t.Context(), run.ID, run.Epoch, start(proved, fired.Epoch, deadline))
 	if err != nil {
 		t.Fatalf("StartRun: %v", err)
+	}
+
+	if !started.LaunchedAt.Equal(run.Slot.Add(time.Minute)) ||
+		!started.StartBy.Equal(run.Slot.Add(time.Minute).Add(schedule.StartWindow)) {
+		t.Errorf("the run launched at %v, to be running by %v; want now and its window from now",
+			started.LaunchedAt, started.StartBy)
 	}
 
 	if ws.Name != "nightly-20261203-0900-2" || !started.Renamed || started.WorkspaceID != ws.ID ||
@@ -338,8 +495,8 @@ func TestARunStartsOneWorkspaceNamedForItsSlot(t *testing.T) {
 	}
 
 	// THE SAME START AGAIN, AT THE EPOCH IT READ, IS FENCED AND MAKES NO WORKSPACE.
-	if _, _, err := a.StartRun(t.Context(), run.ID, run.Epoch, ScheduledStart{Owner: proved, GoldenID: g.ID,
-		CreatedBy: "schedule"}); !errors.Is(err, ErrFenced) {
+	if _, _, err := a.StartRun(t.Context(), run.ID, run.Epoch, start(proved, fired.Epoch,
+		deadline)); !errors.Is(err, ErrFenced) {
 		t.Errorf("a second start of one run answered %v, want fenced", err)
 	}
 
@@ -362,6 +519,51 @@ func TestARunStartsOneWorkspaceNamedForItsSlot(t *testing.T) {
 
 	if made != 2 {
 		t.Errorf("%d workspaces bear the slot's name, want the one held before and the one start's", made)
+	}
+}
+
+// A RUN WHOSE SCHEDULE WAS DELETED OR PAUSED AFTER IT FIRED STARTS NOTHING.
+func TestARunOfAStoppedScheduleStartsNothing(t *testing.T) {
+	t.Parallel()
+
+	for name, stop := range map[string]func(s *schedule.Schedule){
+		"deleted": func(s *schedule.Schedule) { s.DeletedAt = s.CreatedAt },
+		"paused":  func(s *schedule.Schedule) { s.PausedAt = s.CreatedAt },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			a, clock, g, s := scheduled(t)
+			f := homed(t, a, g)
+
+			clock.set(time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC))
+
+			run, _, err := a.FireSlot(t.Context(), s.ID, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			fired, err := a.Schedule(t.Context(), s.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			stopped, err := a.EditSchedule(t.Context(), s.ID, fired.Epoch, func(s *schedule.Schedule) error {
+				stop(s)
+
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, _, err = a.StartRun(t.Context(), run.ID, run.Epoch, ScheduledStart{
+				Owner: ProvedOwner{User: 583231, Organisation: 9919, Repository: 7777}, GoldenID: g.ID,
+				CreatedBy: "schedule", ScheduleEpoch: stopped.Epoch, Deadline: run.Slot.Add(time.Hour)})
+			if !errors.Is(err, ErrScheduleStopped) {
+				t.Errorf("a run of a %s schedule started: %v", name, err)
+			}
+		})
 	}
 }
 
