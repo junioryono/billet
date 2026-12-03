@@ -6,6 +6,7 @@ import (
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // WorkspacesWireVersion is the oldest wire a node runs workspaces and golden builds
@@ -44,6 +45,27 @@ const WorkspaceRecoveryWireVersion = 64
 // (nodeapi.VersionWorkspacePublic, mirrored and held equal by the same test, #1320): an
 // older node would apply its empty list as a list of nothing.
 const PublicWireVersion = 81
+
+// egressWire is the oldest wire a workspace with network is placed, resumed or suspended on for
+// its egress: PublicWireVersion for a full one, which no older node applies (#1320).
+func egressWire(network workspace.Network) int {
+	if network.Level.Effective() == config.EgressFull {
+		return PublicWireVersion
+	}
+
+	return 0
+}
+
+// recordedEgressWire is egressWire for a network as the ledger records it; one that does not
+// read asks nothing more, since everything that starts it refuses it.
+func recordedEgressWire(raw string) int {
+	n, err := workspace.ParseNetwork(raw)
+	if err != nil {
+		return 0
+	}
+
+	return egressWire(n)
+}
 
 // BrowserWireVersion is the oldest wire a browser session's VMM is placed on, and a node
 // may register at on a host holding one: the first that runs a browser session and

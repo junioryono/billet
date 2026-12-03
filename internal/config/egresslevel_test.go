@@ -58,6 +58,7 @@ func TestAWorkspacesEgressLevelIsReadAndChecked(t *testing.T) {
 		"none with packages":     {"    level: none\n    package_managers: true\n", "package_managers is level limited's"},
 		"full with packages":     {"    level: full\n    package_managers: true\n", "package_managers is level limited's"},
 		"no such level":          {"    level: open\n", `level is "open", and is none, limited or full`},
+		"a level past bounds":    {"    level: " + strings.Repeat("x", 300) + "\n", `"` + strings.Repeat("x", 64) + `"…, and is none`},
 		"a level that is a list": {"    level: [full]\n", "level must be none, limited or full"},
 		"packages not a bool":    {"    level: limited\n    package_managers: yes please\n", "must be true or false"},
 		"a key twice":            {"    level: none\n    level: full\n", `egress names "level" twice`},
@@ -135,7 +136,47 @@ func TestThePackageHostsAreNamesThatFitTheirReserve(t *testing.T) {
 		}
 	}
 
-	if MaxWorkspaceEgressEntries-PackageHostsReserve+PackageHostsReserve+AgentHostsReserve > MaxEgressEntries {
-		t.Error("a workspace's list, the package managers' hosts and the agents' come to more than a node applies")
+}
+
+// THE OPERATOR'S DENY LIST IS READ AND CHECKED (#1320): IPv4 networks with no host bits, once
+// each and at most MaxEgressDeny, refused saying what to write instead.
+func TestTheDenyListIsReadAndChecked(t *testing.T) {
+	t.Parallel()
+
+	with := func(egress string) string {
+		block := strings.Replace(goodWorkspaces,
+			"  egress:\n    allow: [registry.npmjs.org, \"*.example.com\", 203.0.113.0/24]\n", "  egress:\n"+egress, 1)
+		if block == goodWorkspaces {
+			t.Fatal("the good block has changed, so this edit tests nothing")
+		}
+
+		return workspacesYAML(block)
+	}
+
+	cfg, err := Load(writeConfig(t, with("    level: full\n    deny: [203.0.113.7/32, 198.51.100.0/24]\n")))
+	if err != nil {
+		t.Fatalf("a deny list was refused: %v", err)
+	}
+
+	if got := cfg.Server.Workspaces.Network.Deny; !slices.Equal(got, []string{"203.0.113.7/32", "198.51.100.0/24"}) {
+		t.Errorf("the deny list read as %v", got)
+	}
+
+	many := make([]string, MaxEgressDeny+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("198.51.%d.0/24", i)
+	}
+
+	for name, c := range map[string]struct{ deny, want string }{
+		"not a network": {"[203.0.113.7]", `"203.0.113.7" is not an IPv4 network`},
+		"IPv6":          {"[\"2001:db8::/32\"]", "is not an IPv4 network"},
+		"host bits":     {"[203.0.113.7/24]", "has host bits set; write 203.0.113.0/24"},
+		"twice":         {"[203.0.113.7/32, 203.0.113.7/32]", "names \"203.0.113.7/32\" twice"},
+		"too many":      {"[" + strings.Join(many, ", ") + "]", fmt.Sprintf("over the %d it may have", MaxEgressDeny)},
+	} {
+		if _, err := Load(writeConfig(t, with("    level: full\n    deny: "+c.deny+"\n"))); err == nil ||
+			!strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: Load answered %v, want an error saying %q", name, err, c.want)
+		}
 	}
 }

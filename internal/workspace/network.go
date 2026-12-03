@@ -50,7 +50,11 @@ func (n Network) checkRecorded() error {
 // the package managers' hosts where ceiling adds none, an entry no entry of ceiling covers
 // (under a full ceiling every one is), or a preview port ceiling does not name.
 func (n Network) Within(ceiling Network) error {
-	if !n.Level.Within(ceiling.Level) {
+	// A LIMITED LIST OF NOTHING, WITH NO PACKAGE MANAGERS, REACHES WHAT NONE DOES: within a none
+	// ceiling, as a network written before levels with an empty list is.
+	reachesNothing := n.Level.Effective() == config.EgressLimited && len(n.Allow) == 0 && !n.PackageManagers
+
+	if !n.Level.Within(ceiling.Level) && !(reachesNothing && ceiling.Level.Valid()) {
 		return fmt.Errorf("level %s reaches further than server.workspaces.network.egress's level %s",
 			n.Level.Effective(), ceiling.Level.Effective())
 	}
@@ -270,4 +274,18 @@ func (n Network) Effective(components []config.ImageComponent, omit []config.Ima
 	}
 
 	return out, allowances, nil
+}
+
+// Configured is server.workspaces.network as a workspace's network is held to it: its list,
+// its preview ports, its level and whether it adds the package managers' hosts (#1320). The
+// one reading of it, the controller's and billet workspaces show's.
+func Configured(c *config.WorkspaceNetwork) Network {
+	level, packages := c.EgressShape()
+
+	var allow []string
+	if c.Egress != nil {
+		allow = c.Egress.Allow
+	}
+
+	return Network{Allow: allow, PreviewPorts: c.PreviewPorts, Level: level, PackageManagers: packages}
 }

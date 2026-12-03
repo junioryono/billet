@@ -531,6 +531,24 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 		policy = egress.Public()
 	}
 
+	// THE OPERATOR'S DENY LIST, at every level: one that does not read starts nothing.
+	if len(cmd.Network.Deny) > 0 {
+		deny := make([]netip.Prefix, 0, len(cmd.Network.Deny))
+
+		for _, raw := range cmd.Network.Deny {
+			p, err := netip.ParsePrefix(raw)
+			if err != nil {
+				return provider.Spec{}, fmt.Errorf("the workspace's deny list's %q is not a network", raw)
+			}
+
+			deny = append(deny, p)
+		}
+
+		if policy, err = policy.WithDeny(deny); err != nil {
+			return provider.Spec{}, fmt.Errorf("the workspace's deny list: %w", err)
+		}
+	}
+
 	if home.Guest.Kind != "" {
 		guest := home.Guest
 		deliveries.Home = &guest

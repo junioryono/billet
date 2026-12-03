@@ -75,6 +75,9 @@ WorkspaceCommand.network.previews[].port uint16
 WorkspaceCommand.network.previews[].url string
 WorkspaceCommand.network.public tag omitempty
 WorkspaceCommand.network.public bool
+WorkspaceCommand.network.deny tag omitempty
+WorkspaceCommand.network.deny slice
+WorkspaceCommand.network.deny[] string
 WorkspaceCommand.deliveries tag omitempty
 WorkspaceCommand.deliveries slice
 WorkspaceCommand.deliveries[].kind string

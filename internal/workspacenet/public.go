@@ -6,15 +6,59 @@ import (
 	"slices"
 )
 
-// specialRanges are the IPv4 ranges IANA's special-purpose registry sets aside, which are
-// no public destination (https://www.iana.org/assignments/iana-ipv4-special-registry,
-// read 2026-12-03): "this network", loopback, IETF protocol assignments, the three
-// documentation networks, benchmarking, multicast, and the reserved range with the
-// limited broadcast address in it. The internal ranges (internalRanges) are refused
-// apart, at every level.
+// specialRanges are the IPv4 ranges IANA's special-purpose registry marks not globally
+// reachable, which are no public destination
+// (https://www.iana.org/assignments/iana-ipv4-special-registry, read 2026-12-03): "this
+// network", loopback, IETF protocol assignments, the three documentation networks,
+// benchmarking, and the reserved range with the limited broadcast address in it; and
+// multicast (224.0.0.0/4), which is no unicast destination. A block the registry marks
+// globally reachable (AS112's, AMT's, the deprecated 6to4 relay's) is public. The internal
+// ranges (internalRanges) are refused apart, at every level.
 var specialRanges = []string{
 	"0.0.0.0/8", "127.0.0.0/8", "192.0.0.0/24", "192.0.2.0/24", "198.18.0.0/15", "198.51.100.0/24",
 	"203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+}
+
+// RefusedRanges is what every workspace is refused whatever its level or its list (#1320): the
+// internal ranges, the networks the host is on (onLink: its interfaces' and the routes it reaches
+// directly, so a LAN the host is on is refused even where its addresses are public), and the
+// operator's own deny list (server.workspaces.network.egress.deny); as prefixes none of which
+// another covers, so an nft set takes them as written.
+func RefusedRanges(onLink, deny []netip.Prefix) ([]netip.Prefix, error) {
+	all := make([]netip.Prefix, 0, len(internalRanges)+len(onLink)+len(deny))
+
+	for _, raw := range internalRanges {
+		all = append(all, netip.MustParsePrefix(raw))
+	}
+
+	for _, p := range slices.Concat(onLink, deny) {
+		if !p.IsValid() || !p.Addr().Is4() {
+			return nil, fmt.Errorf("workspacenet: %s is not an IPv4 network", p)
+		}
+
+		all = append(all, p.Masked())
+	}
+
+	// WIDEST FIRST, so a prefix another holds is dropped for it: two prefixes are nested or apart.
+	slices.SortFunc(all, func(a, b netip.Prefix) int {
+		if a.Bits() != b.Bits() {
+			return a.Bits() - b.Bits()
+		}
+
+		return a.Addr().Compare(b.Addr())
+	})
+
+	var out []netip.Prefix
+
+	for _, p := range all {
+		if !slices.ContainsFunc(out, func(k netip.Prefix) bool { return k.Contains(p.Addr()) && k.Bits() <= p.Bits() }) {
+			out = append(out, p)
+		}
+	}
+
+	slices.SortFunc(out, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+
+	return out, nil
 }
 
 // PublicRanges is every public IPv4 destination a workspace whose egress is full may reach

@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
+	"slices"
 )
 
 // EgressLevel is how far a workspace reaches (#1320), as a workspace's network names it and
@@ -104,7 +106,8 @@ func checkEgressLevel(where string, level EgressLevel, packages bool, allow []st
 
 	switch {
 	case !level.Valid():
-		errs = append(errs, fmt.Errorf("%s.egress.level is %q, and is none, limited or full", where, level))
+		errs = append(errs, fmt.Errorf("%s.egress.level is %s, and is none, limited or full", where,
+			boundedQuote(string(level))))
 	case level.Effective() != EgressLimited && len(allow) > 0:
 		errs = append(errs, fmt.Errorf("%s.egress.allow lists %d entries, and level %s takes no list: use level "+
 			"limited for a list, or no allow", where, len(allow), level))
@@ -132,6 +135,47 @@ func packagesReserveClause(packages bool) string {
 	}
 
 	return ""
+}
+
+// MaxEgressDeny bounds server.workspaces.network.egress.deny (egress.MaxDeny holds the same).
+const MaxEgressDeny = 64
+
+// CheckEgressDeny refuses a deny list a node could not apply: more than MaxEgressDeny entries,
+// an entry that is not an IPv4 network written with no host bits, or one named twice.
+func CheckEgressDeny(where string, deny []string) []error {
+	if len(deny) > MaxEgressDeny {
+		return []error{fmt.Errorf("%s.egress.deny has %d networks, over the %d it may have", where, len(deny),
+			MaxEgressDeny)}
+	}
+
+	var errs []error
+
+	for i, raw := range deny {
+		p, err := netip.ParsePrefix(raw)
+
+		switch {
+		case err != nil || !p.Addr().Is4():
+			errs = append(errs, fmt.Errorf("%s.egress.deny's %s is not an IPv4 network such as 203.0.113.7/32",
+				where, boundedQuote(raw)))
+		case p.Masked() != p:
+			errs = append(errs, fmt.Errorf("%s.egress.deny's %s has host bits set; write %s", where, boundedQuote(raw),
+				p.Masked()))
+		case slices.Contains(deny[:i], raw):
+			errs = append(errs, fmt.Errorf("%s.egress.deny names %s twice", where, boundedQuote(raw)))
+		}
+	}
+
+	return errs
+}
+
+// boundedQuote is raw quoted, cut short past 64 bytes: a refusal's words stay as short as the
+// thing they name, whoever wrote it.
+func boundedQuote(raw string) string {
+	if len(raw) > 64 {
+		return fmt.Sprintf("%q…", raw[:64])
+	}
+
+	return fmt.Sprintf("%q", raw)
 }
 
 // errNoEgressLevel is a level written as something that is no string.

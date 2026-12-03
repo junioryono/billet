@@ -266,6 +266,7 @@ func aHost(t *testing.T, f *fakeNft, opts ...Option) *Host {
 	h := NewHost(stateDir, slog.Default(), append(opts, WithRunner(f.run),
 		WithGateway(func(string) (netip.Prefix, error) { return netip.MustParsePrefix("127.0.0.1/8"), nil }),
 		WithLocalAddresses(func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix("10.9.0.5/24")}, nil }),
+		WithLinkRoutes(func() ([]netip.Prefix, error) { return nil, nil }),
 		WithConnectionForget(func(mark uint32) error {
 			f.mu.Lock()
 			defer f.mu.Unlock()

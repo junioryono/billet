@@ -207,6 +207,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -534,6 +537,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -860,6 +866,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -1186,6 +1195,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -1512,6 +1524,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -1838,6 +1853,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -2165,6 +2183,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -2491,6 +2512,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -2817,6 +2841,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -3143,6 +3170,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -3469,6 +3499,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -3795,6 +3828,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -4122,6 +4158,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -4449,6 +4488,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -4776,6 +4818,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -5102,6 +5147,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -5429,6 +5477,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -5755,6 +5806,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -6082,6 +6136,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -6409,6 +6466,9 @@
             "port": 7462,
             "url": "Command.workspace.network.previews[0].url"
           }
+        ],
+        "deny": [
+          "Command.workspace.network.deny[0]"
         ]
       },
       "deliveries": [
@@ -6737,7 +6797,10 @@
             "url": "Command.workspace.network.previews[0].url"
           }
         ],
-        "public": true
+        "public": true,
+        "deny": [
+          "Command.workspace.network.deny[0]"
+        ]
       },
       "deliveries": [
         {

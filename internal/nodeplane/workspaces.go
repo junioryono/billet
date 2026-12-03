@@ -272,6 +272,13 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceClone)
 	}
 
+	// A FULL EGRESS OR A DENY LIST ONLY TO A PROCESS THAT APPLIES THEM (VersionWorkspacePublic,
+	// #1320): an older one would start a full workspace as a list of nothing, and drop a deny
+	// list leniently.
+	if body.Network != nil && (body.Network.Public || len(body.Network.Deny) > 0) {
+		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspacePublic)
+	}
+
 	if fence.MinWire > pend.minWire {
 		pend.minWire = fence.MinWire
 	}

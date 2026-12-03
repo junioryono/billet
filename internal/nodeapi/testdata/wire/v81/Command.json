@@ -213,7 +213,10 @@
           "url": "Command.workspace.network.previews[0].url"
         }
       ],
-      "public": true
+      "public": true,
+      "deny": [
+        "Command.workspace.network.deny[0]"
+      ]
     },
     "deliveries": [
       {

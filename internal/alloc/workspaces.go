@@ -302,7 +302,8 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return c.runs && n.wire >= max(WorkspaceWireVersion, req.MinWire) && n.provider == golden.Provider &&
+				return c.runs && n.wire >= max(WorkspaceWireVersion, req.MinWire, egressWire(req.Network)) &&
+					n.provider == golden.Provider &&
 					c.store == golden.StoreID && matching[n.name] && (golden.Shared || present[n.name]) &&
 					(req.ForkedFrom == "" || c.forks)
 			})
@@ -468,14 +469,11 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 		}
 
 		// THE VIEW IS TAKEN ON THE SOURCE'S HOST, so only one that takes views is asked:
-		// refused before the fork or its view is recorded (#1070). A FULL FORK RUNS THERE TOO,
-		// so only where every public destination is applied (#1320).
-		forkWire := int64(WorkspaceRecoveryWireVersion)
-		if network.Level.Effective() == config.EgressFull {
-			forkWire = max(forkWire, int64(PublicWireVersion))
-		}
-
-		if err := hostForks(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout", forkWire); err != nil {
+		// refused before the fork or its view is recorded (#1070). The fork itself is placed
+		// on whichever host can run it, a full one's only where every public destination is
+		// applied (createWorkspaceTx, from its network).
+		if err := hostForks(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout",
+			WorkspaceRecoveryWireVersion); err != nil {
 			return err
 		}
 
@@ -595,7 +593,8 @@ func (a *Allocator) requestWorkspace(ctx context.Context, id string, req workspa
 					return err
 				}
 
-				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", WorkspaceWireVersion); err != nil {
+				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace",
+					int64(max(WorkspaceWireVersion, recordedEgressWire(ws.Network)))); err != nil {
 					return err
 				}
 			}
@@ -1175,8 +1174,10 @@ func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (w
 		}
 
 		// AND AGAIN WHERE THE GENERATION WOULD BE MADE, in its transaction: a host that
-		// registered since the request saying it no longer suspends is asked nothing.
-		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", WorkspaceWireVersion); err != nil {
+		// registered since the request saying it no longer suspends is asked nothing; nor is one
+		// that could not resume it, a full workspace's below PublicWireVersion (#1320).
+		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace",
+			int64(max(WorkspaceWireVersion, recordedEgressWire(ws.Network)))); err != nil {
 			return err
 		}
 
@@ -1360,7 +1361,8 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return matches && c.runs && c.suspends && n.wire >= WorkspaceWireVersion && n.name == gen.Node &&
+				return matches && c.runs && c.suspends && n.wire >= max(WorkspaceWireVersion,
+					recordedEgressWire(ws.Network)) && n.name == gen.Node &&
 					n.provider == golden.Provider && c.store == gen.StoreID
 			})
 		if err != nil {

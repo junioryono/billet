@@ -799,16 +799,19 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, refused))
 	}
 
-	// A FULL WORKSPACE'S LIST IS EVERY PUBLIC DESTINATION (#1320), which only a process at
-	// VersionWorkspacePublic applies: it is never placed below it, and a start whose host's
-	// process is older now waits for one that is.
+	// A FULL WORKSPACE'S LIST IS EVERY PUBLIC DESTINATION, AND THE OPERATOR'S DENY LIST IS
+	// EVERY WORKSPACE'S (#1320), which only a process at VersionWorkspacePublic applies: a
+	// full one is never placed below it, and a start whose host's process is older now waits
+	// for one that is, as one carrying a deny list does.
 	full := network.Level.Effective() == config.EgressFull
+	deny := c.denied()
+	needsPublicWire := c.egressWire(network) > 0
 
 	body := nodeapi.WorkspaceCommand{
 		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
 		Repository: ws.Repository, Store: cmp.StoreID,
 		Network: &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts,
-			Previews: c.previewURLs(ws.ID, network.PreviewPorts), Public: full},
+			Previews: c.previewURLs(ws.ID, network.PreviewPorts), Public: full, Deny: slices.Clone(deny)},
 	}
 
 	var kind nodeapi.CommandKind
@@ -879,8 +882,8 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
-	if full && target.Wire < nodeapi.VersionWorkspacePublic {
-		c.log.Warn("a full workspace's start waits for its host's node to apply every public destination",
+	if needsPublicWire && target.Wire < nodeapi.VersionWorkspacePublic {
+		c.log.Warn("a workspace's start waits for its host's node to apply a full egress or the deny list",
 			"workspace", ws.ID, "node", cmp.Node, "wire", target.Wire)
 
 		return nil
@@ -979,7 +982,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		minWire = ResumeWire
 	}
 
-	if full {
+	if needsPublicWire {
 		minWire = max(minWire, nodeapi.VersionWorkspacePublic)
 	}
 

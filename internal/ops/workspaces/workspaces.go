@@ -147,6 +147,7 @@ func show(ctx context.Context, env cli.Env, args []string) error {
 
 	printWorkspace(env.Stdout, ws, computes, gens)
 	printAgentHosts(env.Stdout, agentHostsOf(ctx, a, ws, workspacesNetworkOf(cfg)))
+	printDenied(env.Stdout, workspacesNetworkOf(cfg))
 	printShares(env.Stdout, shares, events)
 
 	return nil
@@ -920,6 +921,16 @@ func goldenComponents(c workspace.GoldenComponents) string {
 	return strings.Join(names, ",")
 }
 
+// printDenied says the operator's deny list every workspace's start refuses (#1320), by the
+// configuration file read.
+func printDenied(out io.Writer, configured *config.WorkspaceNetwork) {
+	if configured == nil || len(configured.Deny) == 0 {
+		return
+	}
+
+	fmt.Fprintf(out, "  denied (by this configuration file, at every level): %s\n", strings.Join(configured.Deny, ", "))
+}
+
 // workspacesNetworkOf is cfg's server.workspaces.network, nil where it configures none.
 func workspacesNetworkOf(cfg *config.Config) *config.WorkspaceNetwork {
 	if cfg.Server == nil || cfg.Server.Workspaces == nil {
@@ -953,8 +964,7 @@ func agentHostsOf(ctx context.Context, a *alloc.Allocator, ws workspace.Workspac
 		return []string{"refused: its next start would be refused: server.workspaces.network names no egress list"}
 	}
 
-	ceiling := workspace.Network{Allow: configured.Egress.Allow, PreviewPorts: configured.PreviewPorts}
-	if err := network.Within(ceiling); err != nil {
+	if err := network.Within(workspace.Configured(configured)); err != nil {
 		return []string{fmt.Sprintf("refused: its next start would be refused: its recorded network is wider than "+
 			"server.workspaces.network now: %v", err)}
 	}

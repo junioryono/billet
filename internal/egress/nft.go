@@ -250,6 +250,10 @@ type binding struct {
 	// public says prefixes are every public destination (#1320), derived from the host's own
 	// networks, so its set is written whole at every install, never added to.
 	public bool
+	// refuse is what a workspace (Routed) is refused whatever its list or level (#1320): the
+	// internal ranges, the host's own networks and the operator's deny list
+	// (workspacenet.RefusedRanges).
+	refuse []netip.Prefix
 	// storage is the storage network the guest reaches on Ceph's ports, marked for
 	// the role's guard; nil for none.
 	storage []netip.Prefix
@@ -439,11 +443,25 @@ func attachScript(b binding) string {
 
 		rule("job", "ip daddr %s goto deny_%s", b.gateway.Masked(), b.key)
 
-		// A WORKSPACE REACHES NO INTERNAL RANGE, whatever its list names: the host's own
-		// rules drop it as the guard does a bridge guest's, and refusing it here as well
-		// resets the connect at once and records it as this workspace's refusal.
+		// A WORKSPACE REACHES NO INTERNAL RANGE, NO NETWORK THE HOST IS ON AND NOTHING THE
+		// OPERATOR DENIES, whatever its list names or its level (#1320): the host's own rules drop
+		// the internal ranges as the guard does a bridge guest's, and refusing all of them here
+		// resets the connect at once and records it as this workspace's refusal. A name the guest
+		// resolves to one of them is refused here too, after its list admitted the address.
 		if b.kind == Routed {
-			rule("job", "ip daddr { %s } goto deny_%s", strings.Join(workspacenet.InternalRanges(), ", "), b.key)
+			refuse := b.refuse
+			if len(refuse) == 0 {
+				for _, raw := range workspacenet.InternalRanges() {
+					refuse = append(refuse, netip.MustParsePrefix(raw))
+				}
+			}
+
+			nets := make([]string, 0, len(refuse))
+			for _, p := range refuse {
+				nets = append(nets, p.String())
+			}
+
+			rule("job", "ip daddr { %s } goto deny_%s", strings.Join(nets, ", "), b.key)
 		}
 
 		rule("job", "ip daddr @allow_%s accept", b.key)

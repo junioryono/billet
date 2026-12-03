@@ -4,6 +4,7 @@ import (
 	"math/rand/v2"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -49,6 +50,10 @@ func TestPublicRangesAreEveryAddressButTheExcluded(t *testing.T) {
 		"198.51.100.7", "203.0.113.9", "224.0.0.251", "239.255.255.250", "240.0.0.1", "255.255.255.255",
 		// THE HOST'S OWN NETWORKS, public addresses or not.
 		"203.0.114.1", "203.0.115.254", "45.12.7.129", "45.12.7.191",
+		// AND EACH RANGE'S FAR EDGE, so a range narrowed is caught.
+		"0.255.255.255", "127.255.255.255", "10.255.255.255", "192.168.255.255", "169.254.255.255",
+		"172.31.255.255", "100.127.255.255", "192.0.0.255", "192.0.2.255", "198.51.100.255", "203.0.113.255",
+		"198.19.255.255", "239.255.255.255", "255.255.255.255",
 	}
 	for _, raw := range excluded {
 		if n := in(netip.MustParseAddr(raw)); n != 0 {
@@ -87,7 +92,46 @@ func TestPublicRangesAreEveryAddressButTheExcluded(t *testing.T) {
 		}
 	}
 
-	if _, err := PublicRanges([]netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}); err == nil {
-		t.Error("an IPv6 on-link network was taken")
+	if _, err := PublicRanges([]netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}); err == nil ||
+		!strings.Contains(err.Error(), "is not an IPv4 network") {
+		t.Errorf("an IPv6 on-link network answered %v, want refused", err)
+	}
+}
+
+// WHAT EVERY WORKSPACE IS REFUSED IS THE INTERNAL RANGES, THE HOST'S NETWORKS AND THE DENY LIST
+// (#1320), none covering another so an nft set takes them as written: a network inside an
+// internal range or another is folded into it, and each is refused exactly.
+func TestEveryWorkspaceIsRefusedTheInternalRangesTheHostsNetworksAndTheDenyList(t *testing.T) {
+	t.Parallel()
+
+	got, err := RefusedRanges(
+		[]netip.Prefix{netip.MustParsePrefix("45.12.7.130/26"), netip.MustParsePrefix("10.9.0.5/24"),
+			netip.MustParsePrefix("45.12.7.128/27")},
+		[]netip.Prefix{netip.MustParsePrefix("203.0.113.7/32"), netip.MustParsePrefix("192.168.1.0/24")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("45.12.7.128/26"),
+		netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("172.16.0.0/12"), netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("203.0.113.7/32"),
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("the refused ranges are %v, want %v", got, want)
+	}
+
+	for i, p := range got {
+		for _, q := range got[i+1:] {
+			if p.Overlaps(q) {
+				t.Errorf("refused ranges %s and %s overlap", p, q)
+			}
+		}
+	}
+
+	if _, err := RefusedRanges(nil, []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}); err == nil ||
+		!strings.Contains(err.Error(), "is not an IPv4 network") {
+		t.Errorf("an IPv6 deny entry answered %v, want refused", err)
 	}
 }

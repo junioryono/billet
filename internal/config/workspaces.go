@@ -107,6 +107,7 @@ func (c *Config) validateWorkspaces() []error {
 		level, packages := w.Network.EgressShape()
 		errs = append(errs, CheckWorkspaceEgress("server.workspaces.network", level, packages,
 			w.Network.Egress.Allow, w.Network.PreviewPorts)...)
+		errs = append(errs, CheckEgressDeny("server.workspaces.network", w.Network.Deny)...)
 		errs = append(errs, CheckOmitAgentHosts("server.workspaces.network", w.Network.OmitAgentHosts)...)
 	}
 

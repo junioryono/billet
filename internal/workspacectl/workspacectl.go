@@ -421,18 +421,28 @@ func configuredHome(h *config.HomesConfig) string {
 // nothing of its repository.
 const ResumeWire = max(nodeapi.VersionHomes, nodeapi.VersionWorkspaceClone)
 
-// resumeWire is the oldest node wire a create may be placed on for what it resumes:
-// nothing beyond the usual for a create that resumes no conversation.
-// publicWire is the oldest wire a workspace with network is placed on for its egress: a full
-// one only where every public destination is applied (#1320).
-func publicWire(network workspace.Network) int {
-	if network.Level.Effective() == config.EgressFull {
+// egressWire is the oldest node wire a start of a workspace with network is placed on and
+// dispatched at for its egress (#1320): a full one's, or any while the configuration denies
+// networks, only where every public destination and a deny list are applied.
+func (c *Requests) egressWire(network workspace.Network) int {
+	if network.Level.Effective() == config.EgressFull || len(c.denied()) > 0 {
 		return alloc.PublicWireVersion
 	}
 
 	return 0
 }
 
+// denied is server.workspaces.network.egress.deny, none for a controller with no network.
+func (c *Requests) denied() []string {
+	if c.cfg == nil || c.cfg.Network == nil {
+		return nil
+	}
+
+	return c.cfg.Network.Deny
+}
+
+// resumeWire is the oldest node wire a create may be placed on for what it resumes:
+// nothing beyond the usual for a create that resumes no conversation.
 func resumeWire(resume string) int {
 	if resume == "" {
 		return 0
@@ -584,10 +594,7 @@ func configuredNetworkOf(cfg *config.WorkspacesConfig) (workspace.Network, error
 			"workspace's egress is always one")
 	}
 
-	level, packages := cfg.Network.EgressShape()
-
-	return workspace.Network{Allow: cfg.Network.Egress.Allow, PreviewPorts: cfg.Network.PreviewPorts,
-		Level: level, PackageManagers: packages}, nil
+	return workspace.Configured(cfg.Network), nil
 }
 
 // withinConfigured refuses a recorded network wider than the configured one is now: a
@@ -837,7 +844,7 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
 		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner, Network: network, Ref: req.Ref,
 		Conversation: req.Resume, ConversationResumed: req.Resume != "",
-		MinWire:    max(resumeWire(req.Resume), publicWire(network)),
+		MinWire:    max(resumeWire(req.Resume), c.egressWire(network)),
 		ResumeHome: req.resumeHome,
 	})
 
@@ -1155,7 +1162,8 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 	// caller still holds changes it between the two.
 	if req.Network != nil {
 		req.Network = &workspace.Network{Allow: slices.Clone(req.Network.Allow),
-			PreviewPorts: slices.Clone(req.Network.PreviewPorts)}
+			PreviewPorts: slices.Clone(req.Network.PreviewPorts), Level: req.Network.Level,
+			PackageManagers: req.Network.PackageManagers}
 	}
 
 	if err := checkWithin(cfg, req.Network); err != nil {

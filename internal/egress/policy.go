@@ -26,6 +26,45 @@ type Policy struct {
 	// storage is the site storage network a guest carrying a credential home may
 	// reach on Ceph's ports (#513), nil for none.
 	storage []netip.Prefix
+	// deny is the operator's own list of IPv4 networks no workspace reaches, whatever its
+	// level or its list (#1320, server.workspaces.network.egress.deny), nil for none.
+	deny []netip.Prefix
+}
+
+// MaxDeny bounds a workspace's deny list (config.MaxEgressDeny holds the same bound).
+const MaxDeny = 64
+
+// WithDeny is this listed policy refusing prefixes as well, whatever its list says: the
+// operator's deny list (#1320). Listed only: an open guest is judged by nothing.
+func (p *Policy) WithDeny(prefixes []netip.Prefix) (*Policy, error) {
+	if !p.Listed() {
+		return nil, errors.New("egress: a deny list is a listed guest's")
+	}
+
+	if len(prefixes) > MaxDeny {
+		return nil, fmt.Errorf("egress: a deny list of %d networks, over the %d one may have", len(prefixes), MaxDeny)
+	}
+
+	for _, pr := range prefixes {
+		if !pr.IsValid() || !pr.Addr().Is4() || pr != pr.Masked() {
+			return nil, fmt.Errorf("egress: %s is not an IPv4 network", pr)
+		}
+	}
+
+	q := *p
+	q.deny = slices.Clone(prefixes)
+	slices.SortFunc(q.deny, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+
+	return &q, nil
+}
+
+// Deny is the operator's deny list this policy refuses, nil for none.
+func (p *Policy) Deny() []netip.Prefix {
+	if p == nil {
+		return nil
+	}
+
+	return slices.Clone(p.deny)
 }
 
 // Observe is the policy of a guest that may go anywhere and whose names are

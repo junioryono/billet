@@ -205,7 +205,7 @@ func TestAPublicWorkspacesListFollowsTheHostsNetworks(t *testing.T) {
 	}
 
 	// ITS RULES HELD AS WRITTEN, so a sweep judges only whether the host's networks moved.
-	local, err := locals.read()
+	local, err := h.networks()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,5 +327,247 @@ func TestAPublicGuestsResolverAnswersEveryNameAndAdmitsNothing(t *testing.T) {
 
 	if rec := f.rec.freeze(counts{}); !slices.Equal(rec.Names[anAddr], []string{"anything.example"}) {
 		t.Errorf("the name answered was not recorded: %+v", rec.Names)
+	}
+}
+
+// refusedRanges is the prefixes a workspace's script refuses whatever its list, failing when it
+// refuses none.
+func refusedRanges(t *testing.T, script, key string) []netip.Prefix {
+	t.Helper()
+
+	for _, line := range strings.Split(script, "\n") {
+		body, ok := strings.CutPrefix(line, "add rule inet billet_egress_routed job_"+key+" ip daddr { ")
+		if !ok || !strings.HasSuffix(body, " } goto deny_"+key) {
+			continue
+		}
+
+		var out []netip.Prefix
+
+		for _, raw := range strings.Split(strings.TrimSuffix(body, " } goto deny_"+key), ", ") {
+			if p, err := netip.ParsePrefix(raw); err == nil {
+				out = append(out, p)
+			}
+		}
+
+		if len(out) > 1 {
+			return out
+		}
+	}
+
+	t.Fatalf("the script refuses no ranges of %s:\n%s", key, script)
+
+	return nil
+}
+
+// A WORKSPACE IS REFUSED THE HOST'S NETWORKS AND THE OPERATOR'S DENY LIST AT EVERY LEVEL (#1320):
+// a limited one whose list names the host's public LAN and a denied address is refused both
+// before its list is read, the networks its interfaces and its link routes are on and the deny
+// list among the internal ranges; and its file keeps the deny list, as schema 3.
+func TestAWorkspaceIsRefusedTheHostsNetworksAndTheDenyListAtEveryLevel(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := aHost(t, f)
+	h.routes = func() ([]netip.Prefix, error) {
+		return []netip.Prefix{netip.MustParsePrefix("203.0.114.0/24")}, nil
+	}
+	h.locals = func() ([]netip.Prefix, error) {
+		return []netip.Prefix{netip.MustParsePrefix("45.12.7.130/26"), netip.MustParsePrefix("10.9.0.5/24")}, nil
+	}
+	h.Prepare(t.Context())
+
+	p, err := listed(t, "45.12.7.0/24", "203.0.113.0/24", "example.com").WithDeny(
+		[]netip.Prefix{netip.MustParsePrefix("203.0.113.7/32")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.Attach(t.Context(), aWorkspace(), p); err != nil {
+		t.Fatal(err)
+	}
+
+	script := scriptWith(t, f, "add chain inet billet_egress_routed job_"+guestKey)
+	refused := refusedRanges(t, script, guestKey)
+
+	for _, want := range []string{"45.12.7.128/26", "203.0.114.0/24", "203.0.113.7/32", "10.0.0.0/8", "169.254.0.0/16"} {
+		if !slices.Contains(refused, netip.MustParsePrefix(want)) {
+			t.Errorf("a workspace's refusal %v does not hold %s", refused, want)
+		}
+	}
+
+	// BEFORE ITS LIST IS READ.
+	deny := strings.Index(script, "ip daddr { 10.0.0.0/8")
+	if deny < 0 || deny > strings.Index(script, "ip daddr @allow_"+guestKey+" accept") ||
+		deny > strings.Index(script, "ip daddr @cidr_"+guestKey+" accept") {
+		t.Errorf("the refusal does not come before the list:\n%s", script)
+	}
+
+	file, err := h.readFile(guestKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if file.Schema != publicSchema || file.Public || !slices.Equal(file.Deny, []string{"203.0.113.7/32"}) {
+		t.Errorf("the workspace's file is schema %d, public %v, deny %v; want schema %d with its deny list",
+			file.Schema, file.Public, file.Deny, publicSchema)
+	}
+
+	back, err := policyOf(file)
+	if err != nil || !slices.Equal(back.Deny(), []netip.Prefix{netip.MustParsePrefix("203.0.113.7/32")}) {
+		t.Errorf("the file reads back with deny %v (%v)", back.Deny(), err)
+	}
+
+	// A BRIDGE GUEST HAS NO DENY LIST: the host's guard judges it.
+	if err := h.Attach(t.Context(), aGuest(), p); err == nil || !strings.Contains(err.Error(), "a deny list is a "+
+		"workspace's") {
+		t.Errorf("a bridge guest given a deny list answered %v, want refused", err)
+	}
+}
+
+// A WORKSPACE'S REFUSAL FOLLOWS THE HOST'S NETWORKS, a list's as a public guest's (#1320): a
+// network the host reaches by a new link route is refused at the next sweep; a rewrite that fails
+// is tried again at the one after, never taken for done.
+func TestAWorkspacesRefusalFollowsTheHostsNetworks(t *testing.T) {
+	t.Parallel()
+
+	var routes []netip.Prefix
+
+	var mu sync.Mutex
+
+	f := newFakeNft()
+	h := aHost(t, f)
+	h.routes = func() ([]netip.Prefix, error) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		return slices.Clone(routes), nil
+	}
+	h.Prepare(t.Context())
+
+	if err := h.Attach(t.Context(), aWorkspace(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	local, err := h.networks()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listing := workspaceListing(h.live[guestKey].binding(local))
+
+	f.mu.Lock()
+	f.tableListing = listing
+	f.mu.Unlock()
+
+	mu.Lock()
+	routes = []netip.Prefix{netip.MustParsePrefix("203.0.114.0/24")}
+	mu.Unlock()
+
+	// THE FIRST REWRITE FAILS: nothing is taken for written.
+	f.mu.Lock()
+	failed := 0
+	f.refuse = func(script string, _ []string) error {
+		if strings.Contains(script, "203.0.114.0/24") && failed == 0 {
+			failed++
+
+			return errors.New("nft is busy")
+		}
+
+		return nil
+	}
+	f.mu.Unlock()
+
+	before := len(f.allScripts())
+	h.verify(t.Context())
+
+	f.mu.Lock()
+	tried := failed
+	f.mu.Unlock()
+
+	if tried != 1 || len(f.allScripts()) != before {
+		t.Fatalf("a sweep after the host reached a new network tried %d rewrites", tried)
+	}
+
+	h.verify(t.Context())
+
+	scripts := f.allScripts()
+	if len(scripts) == before {
+		t.Fatal("the sweep after a failed rewrite wrote nothing")
+	}
+	if last := scripts[len(scripts)-1]; !slices.Contains(refusedRanges(t, last, guestKey), netip.MustParsePrefix("203.0.114.0/24")) {
+		t.Errorf("after a failed rewrite the next sweep wrote:\n%s", last)
+	}
+
+	// WRITTEN, the same networks write nothing more.
+	settled := len(f.allScripts())
+	h.verify(t.Context())
+
+	if n := len(f.allScripts()); n != settled {
+		t.Errorf("a sweep with the host's networks unchanged wrote %d scripts", n-settled)
+	}
+}
+
+// A PUBLIC GUEST A PROCESS CANNOT SERVE IS CLOSED WHOLE (#1320): its rules reach every public
+// address by its literal one, and a process that cannot write them again when the host's
+// networks change must not leave them standing.
+func TestAPublicGuestThatCannotBeServedIsClosedWhole(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	f.routedGuests = `{"nftables":[{"map":{"elem":[["bw-7",{"jump":{"target":"job_` + guestKey + `"}}]]}}]}`
+	f.jobs = `{"nftables":[{"map":{"elem":[[2984706057,{"jump":{"target":"dns_` + guestKey + `"}}]]}}]}`
+
+	h := aHost(t, f)
+	keepFile(t, h, aWorkspace(), Public())
+	h.locals = func() ([]netip.Prefix, error) { return nil, errors.New("no addresses") }
+	h.Prepare(t.Context())
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add rule inet billet_egress_routed job_"+guestKey+" drop") {
+		t.Errorf("a public guest no process could serve was not closed whole:\n%s", strings.Join(f.allScripts(), "\n"))
+	}
+}
+
+// A PUBLIC POLICY IS A WORKSPACE'S ON EVERY PATH THAT WRITES ONE, an adoption's install among them.
+func TestEveryInstallRefusesAPublicBridgeGuest(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	a := &attached{Attachment: aGuest(), listed: true, policy: Public(), fwd: &forwarder{}}
+
+	if err := h.install(t.Context(), a, a.binding(hostNets{})); err == nil ||
+		!strings.Contains(err.Error(), "only a workspace's egress is every public destination") {
+		t.Errorf("an install of a public bridge guest answered %v, want refused", err)
+	}
+}
+
+// A FULL WORKSPACE WITH A CREDENTIAL HOME REACHES ITS STORAGE AS A LIST DOES (#1320): its file
+// keeps both, and reads back as both.
+func TestAPublicWorkspaceKeepsItsStorage(t *testing.T) {
+	t.Parallel()
+
+	storage := []netip.Prefix{netip.MustParsePrefix("10.70.0.0/24")}
+
+	p, err := Public().WithStorage(storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFakeNft()
+	h := aHost(t, f)
+	keepFile(t, h, aWorkspace(), p)
+
+	file, err := h.readFile(guestKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	back, err := policyOf(file)
+	if err != nil || !back.IsPublic() || !slices.Equal(back.Storage(), storage) {
+		t.Errorf("a public workspace with storage read back as public %v, storage %v (%v)", back.IsPublic(),
+			back.Storage(), err)
 	}
 }

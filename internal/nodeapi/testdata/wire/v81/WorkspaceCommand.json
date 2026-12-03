@@ -58,7 +58,10 @@
         "url": "WorkspaceCommand.network.previews[0].url"
       }
     ],
-    "public": true
+    "public": true,
+    "deny": [
+      "WorkspaceCommand.network.deny[0]"
+    ]
   },
   "deliveries": [
     {

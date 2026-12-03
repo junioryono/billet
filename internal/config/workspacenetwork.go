@@ -34,6 +34,10 @@ type WorkspaceNetwork struct {
 	// package manager's hosts: a block written before levels were means what it meant.
 	Level           EgressLevel `yaml:"-"`
 	PackageManagers *bool       `yaml:"-"`
+	// Deny is egress.deny (#1320): IPv4 networks no workspace reaches whatever its level or
+	// list, at most MaxEgressDeny, never a request's or a golden's to change. A node behind
+	// NAT lists its own public address and its router's here.
+	Deny []string `yaml:"-"`
 }
 
 // EgressShape is the egress's level and whether the package managers' hosts are added: as
@@ -236,6 +240,11 @@ func (n *WorkspaceNetwork) decodeEgress(value *yaml.Node) error {
 			}
 
 			n.Level = EgressLevel(level)
+		case "deny":
+			if err := val.Decode(&n.Deny); err != nil {
+				return fmt.Errorf("line %d: server.workspaces.network.egress.deny must be a list of IPv4 networks: "+
+					"%w", key.Line, err)
+			}
 		case "package_managers":
 			var on bool
 			if err := val.Decode(&on); err != nil {
@@ -246,7 +255,7 @@ func (n *WorkspaceNetwork) decodeEgress(value *yaml.Node) error {
 			n.PackageManagers = &on
 		default:
 			return fmt.Errorf("line %d: server.workspaces.network.egress has no key %q (allow, level, "+
-				"package_managers)", key.Line, key.Value)
+				"package_managers, deny)", key.Line, key.Value)
 		}
 	}
 

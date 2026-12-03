@@ -12,6 +12,9 @@
         "url": "WorkspaceNetwork.previews[0].url"
       }
     ],
-    "public": true
+    "public": true,
+    "deny": [
+      "WorkspaceNetwork.deny[0]"
+    ]
   }
 }

@@ -23,17 +23,20 @@ func TestALevelIsHeldToItsCeiling(t *testing.T) {
 		n, ceiling Network
 		want       string
 	}{
-		"none under limited":            {Network{Level: config.EgressNone, Allow: []string{}}, limited, ""},
-		"limited under full":            {Network{Level: config.EgressLimited, Allow: []string{"any.org"}}, full, ""},
-		"packages under full":           {Network{Level: config.EgressLimited, PackageManagers: true}, full, ""},
-		"full under full":               {Network{Level: config.EgressFull}, full, ""},
-		"a legacy list under limited":   {Network{Allow: []string{"a.example.com"}}, limited, ""},
-		"full under limited":            {Network{Level: config.EgressFull}, limited, "reaches further than"},
-		"full under a legacy list":      {Network{Level: config.EgressFull}, legacy, "reaches further than"},
-		"limited under none":            {Network{Level: config.EgressLimited}, Network{Level: config.EgressNone}, "reaches further than"},
-		"packages under a legacy list":  {Network{Level: config.EgressLimited, PackageManagers: true}, legacy, "package_managers"},
-		"an entry a limited list lacks": {Network{Allow: []string{"other.org"}}, limited, "reaches what"},
-		"a port full does not name":     {Network{Level: config.EgressNone, PreviewPorts: []uint16{8080}}, full, "preview port 8080"},
+		"none under limited":                          {Network{Level: config.EgressNone, Allow: []string{}}, limited, ""},
+		"limited under full":                          {Network{Level: config.EgressLimited, Allow: []string{"any.org"}}, full, ""},
+		"packages under full":                         {Network{Level: config.EgressLimited, PackageManagers: true}, full, ""},
+		"full under full":                             {Network{Level: config.EgressFull}, full, ""},
+		"a legacy list under limited":                 {Network{Allow: []string{"a.example.com"}}, limited, ""},
+		"full under limited":                          {Network{Level: config.EgressFull}, limited, "reaches further than"},
+		"full under a legacy list":                    {Network{Level: config.EgressFull}, legacy, "reaches further than"},
+		"a limited list under none":                   {Network{Level: config.EgressLimited, Allow: []string{"a.example.com"}}, Network{Level: config.EgressNone}, "reaches further than"},
+		"packages under none":                         {Network{Level: config.EgressLimited, PackageManagers: true}, Network{Level: config.EgressNone}, "reaches further than"},
+		"an empty limited under none":                 {Network{Level: config.EgressLimited, Allow: []string{}}, Network{Level: config.EgressNone}, ""},
+		"an empty list from before levels under none": {Network{Allow: []string{}}, Network{Level: config.EgressNone}, ""},
+		"packages under a legacy list":                {Network{Level: config.EgressLimited, PackageManagers: true}, legacy, "package_managers"},
+		"an entry a limited list lacks":               {Network{Allow: []string{"other.org"}}, limited, "reaches what"},
+		"a port full does not name":                   {Network{Level: config.EgressNone, PreviewPorts: []uint16{8080}}, full, "preview port 8080"},
 	} {
 		err := c.n.Within(c.ceiling)
 
@@ -123,13 +126,32 @@ func TestALevelIsRecordedOnlyWhereItIsNamed(t *testing.T) {
 		}
 	}
 
-	for _, raw := range []string{
-		`{"allow":["a.example.com"],"preview_ports":[],"level":"full"}`,
-		`{"allow":[],"preview_ports":[],"level":"none","package_managers":true}`,
-		`{"allow":[],"preview_ports":[],"level":"open"}`,
+	for raw, want := range map[string]string{
+		`{"allow":["a.example.com"],"preview_ports":[],"level":"full"}`:          "level full takes no list",
+		`{"allow":[],"preview_ports":[],"level":"none","package_managers":true}`: "package_managers is level limited's",
+		`{"allow":[],"preview_ports":[],"level":"open"}`:                         `level is "open"`,
 	} {
-		if n, err := ParseNetwork(raw); err == nil {
-			t.Errorf("%s read as %+v, want refused", raw, n)
+		if n, err := ParseNetwork(raw); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s read as %+v (%v), want refused saying %q", raw, n, err, want)
 		}
+	}
+}
+
+// THE CONFIGURATION'S NETWORK IS READ ONE WAY (#1320): its list, its ports, its level and whether
+// it adds the package managers' hosts, as the controller and show both hold a workspace to it.
+func TestTheConfiguredNetworkIsReadOneWay(t *testing.T) {
+	t.Parallel()
+
+	on := true
+	got := Configured(&config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"a.example.com"}},
+		PreviewPorts: []uint16{3000}, Level: config.EgressFull, PackageManagers: &on})
+
+	if got.Level != config.EgressFull || !got.PackageManagers || !slices.Equal(got.Allow, []string{"a.example.com"}) ||
+		!slices.Equal(got.PreviewPorts, []uint16{3000}) {
+		t.Errorf("the configured network read as %+v", got)
+	}
+
+	if got := Configured(&config.WorkspaceNetwork{Egress: &config.TierEgress{}, Level: config.EgressLimited}); !got.PackageManagers {
+		t.Errorf("a configured level of limited alone read as %+v, want the package managers' hosts added", got)
 	}
 }
