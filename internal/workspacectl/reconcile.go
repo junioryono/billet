@@ -50,6 +50,15 @@ func (c *Controller) goldens(ctx context.Context) error {
 // build starts a golden's builder, captures it once it runs, and records the
 // evidence only from the node process that took the builder's launch.
 func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
+	// A GOLDEN THAT DECLARES AN APPLICATION IS NEVER BUILT AS ONE THAT DOES NOT: no node
+	// of this release brings an application's stack up in a build's guest yet (#518), and a
+	// golden published of its image alone would read as built from the declaration it
+	// records. It fails, saying so, and its builder is stopped on proof.
+	if g.Application != "" {
+		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
+			"it declares an application (.billet/golden.yaml), and no node of this release builds one yet (#518)")
+	}
+
 	b, err := c.alloc.WorkspaceCompute(ctx, g.BuilderCompute)
 	if err != nil {
 		return err
