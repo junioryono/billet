@@ -1,0 +1,10 @@
+WorkspaceNetwork.allow slice
+WorkspaceNetwork.allow[] string
+WorkspaceNetwork.preview_ports slice
+WorkspaceNetwork.preview_ports[] uint16
+WorkspaceNetwork.previews tag omitempty
+WorkspaceNetwork.previews slice
+WorkspaceNetwork.previews[].port uint16
+WorkspaceNetwork.previews[].url string
+WorkspaceNetwork.public tag omitempty
+WorkspaceNetwork.public bool

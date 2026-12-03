@@ -593,3 +593,61 @@ func TestADeclaredNetworkKeepsRoomForItsAgentsHosts(t *testing.T) {
 		t.Errorf("an encoding with a declared network of %d entries no longer decodes: %v", len(names), err)
 	}
 }
+
+// A DECLARED DEFAULT NETWORK NAMES ITS LEVEL (#1320): read as written, a level of limited alone
+// adding the package managers' hosts, encoded only where it is named and read back as itself;
+// and a level a workspace's egress cannot mean is refused.
+func TestADeclaredNetworkNamesItsLevel(t *testing.T) {
+	t.Parallel()
+
+	with := func(network string) string {
+		raw := strings.Replace(theApplication, "  egress: [registry.npmjs.org]\n", network, 1)
+		if raw == theApplication {
+			t.Fatal("the declaration has changed, so this edit tests nothing")
+		}
+
+		return raw
+	}
+
+	for name, c := range map[string]struct {
+		network  string
+		level    config.EgressLevel
+		packages bool
+		encoded  string
+	}{
+		"full":            {"  level: full\n", config.EgressFull, false, `"level":"full"`},
+		"limited, a list": {"  level: limited\n  egress: [a.example.com]\n", config.EgressLimited, true, `"level":"limited","package_managers":true`},
+		"no level":        {"  egress: [a.example.com]\n", "", false, `"egress":["a.example.com"],"preview_ports":[3000,3001,3002]}`},
+	} {
+		s, err := Parse([]byte(with(c.network)))
+		if err != nil {
+			t.Errorf("%s: refused: %v", name, err)
+
+			continue
+		}
+
+		if s.Network.Level != c.level || s.Network.PackageManagers != c.packages {
+			t.Errorf("%s: read as level %q, packages %v", name, s.Network.Level, s.Network.PackageManagers)
+		}
+
+		enc, err := s.Encode()
+		if err != nil || !strings.Contains(string(enc), c.encoded) {
+			t.Errorf("%s: encoded as %s (%v), want it to hold %s", name, enc, err, c.encoded)
+		}
+
+		if back, err := Decode(enc); err != nil || back.Network.Level != c.level ||
+			back.Network.PackageManagers != c.packages {
+			t.Errorf("%s: read back as %+v (%v)", name, back.Network, err)
+		}
+	}
+
+	for name, c := range map[string]struct{ network, want string }{
+		"full with a list":   {"  level: full\n  egress: [a.example.com]\n", "level full takes no list"},
+		"none with packages": {"  level: none\n  package_managers: true\n", "package_managers is level limited's"},
+		"no such level":      {"  level: open\n", `level is "open"`},
+	} {
+		if _, err := Parse([]byte(with(c.network))); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: answered %v, want refused saying %q", name, err, c.want)
+		}
+	}
+}

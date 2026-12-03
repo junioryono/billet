@@ -40,6 +40,11 @@ const WorkspaceWireVersion = 79
 // and a start of one there, never sent or with its answer lost, waits.
 const WorkspaceRecoveryWireVersion = 64
 
+// PublicWireVersion is the oldest wire a workspace whose egress is full is placed on
+// (nodeapi.VersionWorkspacePublic, mirrored and held equal by the same test, #1320): an
+// older node would apply its empty list as a list of nothing.
+const PublicWireVersion = 81
+
 // BrowserWireVersion is the oldest wire a browser session's VMM is placed on, and a node
 // may register at on a host holding one: the first that runs a browser session and
 // recovers its VMM as one (nodeapi.VersionBrowserSessions, mirrored and held equal by

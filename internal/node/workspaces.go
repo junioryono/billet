@@ -520,6 +520,17 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 		return provider.Spec{}, fmt.Errorf("the workspace's egress list: %w", err)
 	}
 
+	// FULL IS EVERY PUBLIC DESTINATION AND NOTHING ELSE (#1320): a list beside it says
+	// something the plane did not mean, and starts nothing.
+	if cmd.Network.Public {
+		if len(cmd.Network.Allow) > 0 {
+			return provider.Spec{}, errors.New("the workspace's egress is every public destination and names a list " +
+				"as well")
+		}
+
+		policy = egress.Public()
+	}
+
 	if home.Guest.Kind != "" {
 		guest := home.Guest
 		deliveries.Home = &guest

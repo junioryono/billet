@@ -468,9 +468,14 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 		}
 
 		// THE VIEW IS TAKEN ON THE SOURCE'S HOST, so only one that takes views is asked:
-		// refused before the fork or its view is recorded (#1070).
-		if err := hostForks(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout",
-			WorkspaceRecoveryWireVersion); err != nil {
+		// refused before the fork or its view is recorded (#1070). A FULL FORK RUNS THERE TOO,
+		// so only where every public destination is applied (#1320).
+		forkWire := int64(WorkspaceRecoveryWireVersion)
+		if network.Level.Effective() == config.EgressFull {
+			forkWire = max(forkWire, int64(PublicWireVersion))
+		}
+
+		if err := hostForks(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout", forkWire); err != nil {
 			return err
 		}
 

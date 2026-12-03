@@ -423,6 +423,16 @@ const ResumeWire = max(nodeapi.VersionHomes, nodeapi.VersionWorkspaceClone)
 
 // resumeWire is the oldest node wire a create may be placed on for what it resumes:
 // nothing beyond the usual for a create that resumes no conversation.
+// publicWire is the oldest wire a workspace with network is placed on for its egress: a full
+// one only where every public destination is applied (#1320).
+func publicWire(network workspace.Network) int {
+	if network.Level.Effective() == config.EgressFull {
+		return alloc.PublicWireVersion
+	}
+
+	return 0
+}
+
 func resumeWire(resume string) int {
 	if resume == "" {
 		return 0
@@ -574,7 +584,10 @@ func configuredNetworkOf(cfg *config.WorkspacesConfig) (workspace.Network, error
 			"workspace's egress is always one")
 	}
 
-	return workspace.Network{Allow: cfg.Network.Egress.Allow, PreviewPorts: cfg.Network.PreviewPorts}, nil
+	level, packages := cfg.Network.EgressShape()
+
+	return workspace.Network{Allow: cfg.Network.Egress.Allow, PreviewPorts: cfg.Network.PreviewPorts,
+		Level: level, PackageManagers: packages}, nil
 }
 
 // withinConfigured refuses a recorded network wider than the configured one is now: a
@@ -823,7 +836,8 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		Owner: req.Owner, Organisation: req.Organisation, OwnerID: proved.User, OrganisationID: proved.Organisation,
 		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
 		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner, Network: network, Ref: req.Ref,
-		Conversation: req.Resume, ConversationResumed: req.Resume != "", MinWire: resumeWire(req.Resume),
+		Conversation: req.Resume, ConversationResumed: req.Resume != "",
+		MinWire:    max(resumeWire(req.Resume), publicWire(network)),
 		ResumeHome: req.resumeHome,
 	})
 
@@ -1239,7 +1253,8 @@ func admitDeclaration(ctx context.Context, cfg *config.WorkspacesConfig, access 
 	// recorded within the application either way, and nothing recorded goes unchecked.
 	if spec.Network != nil {
 		declared := &workspace.Network{Allow: slices.Clone(spec.Network.Egress),
-			PreviewPorts: slices.Clone(spec.Network.PreviewPorts)}
+			PreviewPorts: slices.Clone(spec.Network.PreviewPorts), Level: spec.Network.Level,
+			PackageManagers: spec.Network.PackageManagers}
 
 		if err := checkWithin(cfg, declared); err != nil {
 			return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's network, the golden's default: %w",

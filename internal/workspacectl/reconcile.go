@@ -799,11 +799,16 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, refused))
 	}
 
+	// A FULL WORKSPACE'S LIST IS EVERY PUBLIC DESTINATION (#1320), which only a process at
+	// VersionWorkspacePublic applies: it is never placed below it, and a start whose host's
+	// process is older now waits for one that is.
+	full := network.Level.Effective() == config.EgressFull
+
 	body := nodeapi.WorkspaceCommand{
 		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
 		Repository: ws.Repository, Store: cmp.StoreID,
 		Network: &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts,
-			Previews: c.previewURLs(ws.ID, network.PreviewPorts)},
+			Previews: c.previewURLs(ws.ID, network.PreviewPorts), Public: full},
 	}
 
 	var kind nodeapi.CommandKind
@@ -871,6 +876,13 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// went older since the check above holds the start for the next pass to judge, before
 	// anything is minted for it.
 	if ws.ConversationResumed && ws.State == workspace.StateCreating && target.Wire < ResumeWire {
+		return nil
+	}
+
+	if full && target.Wire < nodeapi.VersionWorkspacePublic {
+		c.log.Warn("a full workspace's start waits for its host's node to apply every public destination",
+			"workspace", ws.ID, "node", cmp.Node, "wire", target.Wire)
+
 		return nil
 	}
 
@@ -965,6 +977,10 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	minWire := 0
 	if ws.ConversationResumed && ws.State == workspace.StateCreating {
 		minWire = ResumeWire
+	}
+
+	if full {
+		minWire = max(minWire, nodeapi.VersionWorkspacePublic)
 	}
 
 	res, started, err := c.StartAt(ctx, cmp, kind, body, minWire)

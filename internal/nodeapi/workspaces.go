@@ -1057,6 +1057,9 @@ type WorkspaceNetwork struct {
 	Allow        []string     `json:"allow"`
 	PreviewPorts []uint16     `json:"preview_ports"`
 	Previews     []PreviewURL `json:"previews,omitempty"`
+	// Public, from VersionWorkspacePublic, is a workspace whose egress is full (#1320):
+	// every public destination, with Allow empty. Never sent below it.
+	Public bool `json:"public,omitempty"`
 }
 
 // PreviewURL is one preview port's URL.

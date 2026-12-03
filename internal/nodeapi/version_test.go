@@ -208,6 +208,12 @@ func TestBarrierVersionsAgree(t *testing.T) {
 		t.Errorf("nodeapi.VersionBrowserSessions = %d, alloc.BrowserWireVersion = %d: a host between the two "+
 			"would be placed a browser session it is never sent", VersionBrowserSessions, alloc.BrowserWireVersion)
 	}
+	if VersionWorkspacePublic != alloc.PublicWireVersion {
+		t.Errorf("nodeapi.VersionWorkspacePublic = %d, alloc.PublicWireVersion = %d: a full workspace would be "+
+			"placed on a node that applies its empty list as a list of nothing", VersionWorkspacePublic,
+			alloc.PublicWireVersion)
+	}
+
 	if VersionBrowserContexts != alloc.ContextWireVersion {
 		t.Errorf("nodeapi.VersionBrowserContexts = %d, alloc.ContextWireVersion = %d: a host between the two "+
 			"would be placed a context's session whose profile it is never sent", VersionBrowserContexts,

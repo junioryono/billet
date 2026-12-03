@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 80
+	Version = 81
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1070,6 +1070,18 @@ const (
 	// as one that records no components, which adds no agent's hosts. MinVersion does not
 	// move.
 	VersionGoldenComponents = 80
+
+	// VersionWorkspacePublic is the version from which a node applies a workspace's full
+	// egress (WorkspaceNetwork.Public, #1320): every public destination, as a listed policy
+	// whose list is every public IPv4 range but the internal ones, IANA's special-purpose
+	// ones and the host's own networks.
+	//
+	// REFUSED BELOW IT, never sent: an older node would read a full workspace's empty list as
+	// a list of nothing and start it reaching only GitHub, so a full workspace is placed only
+	// on a host registered at it (alloc.PublicWireVersion, which a test holds equal), and its
+	// start waits on a process below it. A node at it refuses a public network naming a
+	// list. MinVersion does not move.
+	VersionWorkspacePublic = 81
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often
