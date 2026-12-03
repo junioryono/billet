@@ -235,7 +235,15 @@ func (c *Controller) withdrawSecrets(ctx context.Context, ws workspace.Workspace
 	st.withdrawBlocked = false
 
 	d, ready := c.secretsDelivery(ctx, ws, target, st, false)
-	if !ready || d == nil {
+
+	switch {
+	case !ready:
+		// A REMOVAL THAT CANNOT BE MADE NOW is asked again at its own pace, never twice in a
+		// pass (#1380).
+		st.withdrawAt = c.now().Add(st.wait(c.now()))
+
+		return nil
+	case d == nil:
 		return nil
 	}
 

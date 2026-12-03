@@ -722,6 +722,19 @@ func TestATakenResumeRefusedATokenIsSettledByItsHost(t *testing.T) {
 				t.Fatalf("the taken resume's host was asked what it became: %t, want %t", asked, want)
 			}
 
+			// ASKED ONLY OF A PROCESS AT THE RECEIVER'S WIRE when it takes the question: one that
+			// went older since the pass read it is never asked what a refused start became.
+			if want {
+				wire.mu.Lock()
+				floor := wire.floors[nodeapi.CommandWorkspaceFind]
+				wire.mu.Unlock()
+
+				if floor != nodeapi.VersionTokenReceiver {
+					t.Errorf("the question of what a refused start became was dispatched at floor %d, want %d", floor,
+						nodeapi.VersionTokenReceiver)
+				}
+			}
+
 			if got := wire.count(nodeapi.CommandWorkspaceDestroy) - stops; got != tc.stops {
 				t.Fatalf("the taken resume was stopped %d times, want %d", got, tc.stops)
 			}

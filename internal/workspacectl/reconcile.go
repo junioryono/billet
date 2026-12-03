@@ -1129,7 +1129,7 @@ func (c *Controller) dispatchedStartAnswerLost(ctx context.Context, ws workspace
 
 	// AN OWNER NOTHING CAN EVER PROVE (one never recorded by GitHub's ids) is never sent its
 	// start again, so its start is ended as before #1380, whatever its host says.
-	if st := c.tokensOf(cmp.ID); st.refused && st.refusal == workspace.TokenIDsUnrecorded {
+	if st := c.tokensOf(cmp.ID); !hasIDs(ws) || (st.refused && st.refusal == workspace.TokenIDsUnrecorded) {
 		return c.endStart(ctx, cmp, why)
 	}
 
@@ -1145,11 +1145,13 @@ func (c *Controller) dispatchedStartAnswerLost(ctx context.Context, ws workspace
 	held.asked = now
 	c.heldDispatched[cmp.ID] = held
 
-	// ONLY A PROCESS AT ResumeWire IS ASKED, read again when it takes the question: one older
-	// is held, as resumeOnlyWhereTold holds it, and never answers what this ends on.
+	// ONLY A PROCESS AT THE RECEIVER'S WIRE IS ASKED, read again when it takes the question:
+	// one older is never asked what a refused start became, since another machine under its
+	// node's name could answer it absent; it is held (compute), and so is one that went older
+	// between the pass's read and this question.
 	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider},
-		nodeplane.WorkspaceDispatch{MinWire: ResumeWire})
+		nodeplane.WorkspaceDispatch{MinWire: max(ResumeWire, nodeapi.VersionTokenReceiver)})
 	if err != nil || !res.OK {
 		return resultErr(res, err)
 	}

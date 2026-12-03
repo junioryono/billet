@@ -1604,10 +1604,17 @@ func TestAProofOnANodeThatCannotCarryASetOwesIt(t *testing.T) {
 	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets - 1}
 	f.wire.mu.Unlock()
 
+	proofs, _, _ := f.access.proved()
+	sets := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
 	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
 	passes(t, f.ctl, 1)
 
-	sets := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+	// PROVED AT 66, AND SENT NOTHING THERE.
+	if n, _, _ := f.access.proved(); n != proofs+1 || len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver)) != sets {
+		t.Fatalf("at a node below the secrets' wire the owner was proved %d times and sent %d sets, want 1 and 0",
+			n-proofs, len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))-sets)
+	}
 
 	f.wire.mu.Lock()
 	f.wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceSecrets}

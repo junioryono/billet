@@ -1113,10 +1113,7 @@ func (c *Controller) renewTokens(ctx context.Context) error {
 
 	now := c.now()
 
-	// RUNNING COMPUTES FIRST in the rotation's order, dispatched starts after them, so a
-	// stalled GitHub spends a pass's allowance on running guests' tokens before on starts
-	// whose answers were lost.
-	var running, dispatched []workspace.Compute
+	var running []workspace.Compute
 
 	for idx := range open {
 		cmp := &open[idx]
@@ -1134,12 +1131,12 @@ func (c *Controller) renewTokens(ctx context.Context) error {
 		case cmp.Phase == workspace.PhaseLaunching:
 			// A DISPATCHED START (#1380): its start was sent, so its guest may hold what the
 			// start carried, whatever became of the answer, and whatever its node speaks now.
-			// Its owner is proved in this rotation, on its allowance, and a removal it is owed is
-			// sent from here, never from whether its start can be sent again. Every launching
-			// compute is taken, a controller that started since included: one that knows
-			// nothing of what was sent assumes a set was, so it can owe one removal too many,
-			// never one too few.
-			dispatched = append(dispatched, *cmp)
+			// Its owner is proved in this rotation, on the same allowance as a running one's,
+			// and a removal it is owed is sent from here, never from whether its start can be
+			// sent again. Every launching compute is taken, a controller that started since
+			// included: one that knows nothing of what was sent assumes a set was, so it can
+			// owe one removal too many, never one too few.
+			running = append(running, *cmp)
 		}
 	}
 
@@ -1147,21 +1144,8 @@ func (c *Controller) renewTokens(ctx context.Context) error {
 
 	var errs []error
 
-	// A REMOVAL A DISPATCHED START IS OWED IS CARRIED BEFORE ANY GITHUB-PACED RENEWAL (#1380):
-	// it asks GitHub nothing, so no allowance a stalled GitHub spends on running guests'
-	// tokens holds a refused owner's secrets in a guest.
-	for _, cmp := range dispatched {
-		if err := c.carryOwedRemoval(ctx, cmp); err != nil {
-			errs = append(errs, fmt.Errorf("compute %s: %w", cmp.ID, err))
-		}
-	}
-
 	if c.access != nil {
-		// EVERY RUNNING COMPUTE BEFORE ANY DISPATCHED START, each list from a cursor of its
-		// own: a stalled GitHub spends the allowance on running guests' tokens first, and a
-		// dispatched start never takes a running one's turn on the next pass.
-		errs = append(errs, c.renewRotation(ctx, running, &c.renewNext)...)
-		errs = append(errs, c.renewRotation(ctx, dispatched, &c.dispatchedNext)...)
+		errs = append(errs, c.renewRotation(ctx, running)...)
 	}
 
 	c.revokeQueued(ctx)
@@ -1415,21 +1399,20 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	return nil
 }
 
-// renewRotation renews computes from *next, as far as the pass's one allowance, shared by
-// both of its sweeps and both lists, reaches: what it does not reach is taken first on the
-// next pass.
-func (c *Controller) renewRotation(ctx context.Context, computes []workspace.Compute, next *int) []error {
+// renewRotation renews computes from renewNext, as far as the pass's one allowance, shared
+// by both of its sweeps, reaches: what it does not reach is taken first on the next pass.
+func (c *Controller) renewRotation(ctx context.Context, computes []workspace.Compute) []error {
 	if len(computes) == 0 {
 		return nil
 	}
 
 	var errs []error
 
-	first := *next % len(computes)
+	first := c.renewNext % len(computes)
 
 	for i := range computes {
 		if c.renewSpent > tokenRenewBudget {
-			*next = (first + i) % len(computes)
+			c.renewNext = (first + i) % len(computes)
 
 			break
 		}
@@ -1445,28 +1428,4 @@ func (c *Controller) renewRotation(ctx context.Context, computes []workspace.Com
 	}
 
 	return errs
-}
-
-// carryOwedRemoval sends a dispatched start the removal of its secrets a refusal this
-// process knows of owes it (refused, or owed and not on the ledger's word alone, which waits
-// for GitHub to be asked), at the removal's own pace: a node call, never a GitHub one. A
-// compute this process knows nothing of, or that is no longer its workspace's current one,
-// is left to the renewal.
-func (c *Controller) carryOwedRemoval(ctx context.Context, cmp workspace.Compute) error {
-	st, known := c.tokens[cmp.ID]
-	if !known || !(st.refused || (st.withdrawOwed && !st.owedFromLedger)) {
-		return nil
-	}
-
-	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
-	if !ok || target.Wire < nodeapi.VersionStartOnStore {
-		return nil
-	}
-
-	ws, err := c.alloc.Workspace(ctx, cmp.WorkspaceID)
-	if err != nil || ws.CurrentCompute != cmp.ID {
-		return err
-	}
-
-	return c.withdrawSecrets(ctx, ws, cmp, target, st)
 }

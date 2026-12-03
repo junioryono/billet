@@ -144,10 +144,8 @@ type Controller struct {
 	tokens   map[string]*computeTokens
 	revoking []pendingRevocation
 	// renewNext is where the next pass's renewals begin, so a pass that ran out of time
-	// leaves none to wait behind the same ones again, and dispatchedNext the same for the
-	// dispatched starts, swept after every running compute (#1380).
-	renewNext      int
-	dispatchedNext int
+	// leaves none to wait behind the same ones again.
+	renewNext int
 	// startMints is the wall-clock time this pass has spent minting starts' tokens, and
 	// revokesLeft how many revocations it may still ask: each is the pass's whole
 	// allowance, so neither a backlog of starts nor two sweeps of the queue take the time
