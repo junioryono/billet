@@ -284,6 +284,18 @@ func TestASharedWorkspaceIsSeenAndAttachedByRoleUntilRevoked(t *testing.T) {
 		t.Fatalf("the viewer's read: %d %s", got.StatusCode, got.Body)
 	}
 
+	// AND LISTS IT AMONG WHAT IS SHARED WITH THEM, over the real proof cache: each row held
+	// to the very proof its pass kept.
+	for _, p := range []signedIn{hubot, monalisa} {
+		listed := b.api(p, http.MethodGet, "/api/v1/workspaces?shared=true", "")
+
+		var list apiwire.WorkspaceList
+		if err := json.Unmarshal(listed.Body, &list); err != nil || listed.StatusCode != http.StatusOK ||
+			len(list.Workspaces) != 1 || list.Workspaces[0].ID != ws.ID {
+			t.Fatalf("a grantee's shared list: %d %s", listed.StatusCode, listed.Body)
+		}
+	}
+
 	for _, p := range []signedIn{hubot, monalisa} {
 		if got := b.api(p, http.MethodGet, "/api/v1/workspaces/"+other.ID, ""); got.StatusCode != http.StatusNotFound {
 			t.Errorf("the owner's other workspace answered a grantee %d", got.StatusCode)
