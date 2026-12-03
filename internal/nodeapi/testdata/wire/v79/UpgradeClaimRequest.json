@@ -1,0 +1,11 @@
+{
+  "state": "UpgradeClaimRequest.state",
+  "kind": "UpgradeClaimRequest.kind",
+  "dir": "UpgradeClaimRequest.dir",
+  "step": "UpgradeClaimRequest.step",
+  "failure": "UpgradeClaimRequest.failure",
+  "rollout_id": "UpgradeClaimRequest.rollout_id",
+  "from_version": "UpgradeClaimRequest.from_version",
+  "to_version": "UpgradeClaimRequest.to_version",
+  "reason": "UpgradeClaimRequest.reason"
+}

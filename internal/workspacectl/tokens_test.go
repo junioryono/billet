@@ -177,7 +177,7 @@ func TestAPassPastItsStartAllowanceMintsNoMoreStarts(t *testing.T) {
 
 	ws := workspace.Workspace{ID: "ws-1", Repository: "acme/web", OwnerID: 1, OrganisationID: 2, RepositoryID: 3}
 	cmp := workspace.Compute{ID: "c1", WorkspaceID: ws.ID}
-	target := nodeplane.WorkspaceTarget{Wire: nodeapi.VersionRepositoryToken}
+	target := nodeplane.WorkspaceTarget{Wire: nodeapi.VersionTokenReceiver}
 
 	c.startMints = tokenStartBudget
 
@@ -233,7 +233,7 @@ func TestAPassesStartAllowanceIsSpentByTheMintsItWaitsOn(t *testing.T) {
 		c := &Controller{Requests: &Requests{access: access}, log: slog.New(slog.DiscardHandler),
 			now: func() time.Time { return now }, tokens: map[string]*computeTokens{}}
 
-		target := nodeplane.WorkspaceTarget{Wire: nodeapi.VersionRepositoryToken}
+		target := nodeplane.WorkspaceTarget{Wire: nodeapi.VersionTokenReceiver}
 		start := func(i int) {
 			ws := workspace.Workspace{ID: fmt.Sprintf("ws-%d", i), Repository: "acme/web", OwnerID: 1,
 				OrganisationID: 2, RepositoryID: 3}
@@ -300,7 +300,7 @@ func TestAStartBelowTheTokensWireWaitsWithOrWithoutIDs(t *testing.T) {
 	c := &Controller{Requests: &Requests{access: access}, log: slog.New(slog.DiscardHandler),
 		now: func() time.Time { return now }, tokens: map[string]*computeTokens{}}
 
-	below := nodeplane.WorkspaceTarget{Wire: nodeapi.VersionRepositoryToken - 1}
+	below := nodeplane.WorkspaceTarget{Wire: nodeapi.VersionTokenReceiver - 1}
 
 	for name, ws := range map[string]workspace.Workspace{
 		"ids recorded":   {ID: "ws-1", Repository: "acme/web", OwnerID: 1, OrganisationID: 2, RepositoryID: 3},
@@ -496,5 +496,29 @@ func TestAGuardedRemovalKeepsAHomeRenewed(t *testing.T) {
 		if got := aboutToStop(tc.ws); got != tc.want {
 			t.Errorf("%s: aboutToStop = %v, want %v", name, got, tc.want)
 		}
+	}
+}
+
+// A START ASKED AGAIN FOR A VMM ITS NODE SAID HOLDS NO TOKEN IS STILL ASKED A MINT (#1191):
+// the mint is what proves its owner, and its secrets ride that proof; a start that went ahead
+// without one would carry the empty set to a guest whose owner nobody refused.
+func TestAStartAskedAgainForAGuestHoldingNoTokenIsStillMinted(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	access := &mintingAccess{}
+	c := &Controller{Requests: &Requests{access: access}, log: slog.New(slog.DiscardHandler),
+		now: func() time.Time { return now }, tokens: map[string]*computeTokens{}}
+
+	ws := workspace.Workspace{ID: "ws-1", Repository: "acme/web", OwnerID: 1, OrganisationID: 2, RepositoryID: 3}
+	cmp := workspace.Compute{ID: "c1", WorkspaceID: ws.ID}
+	c.tokensOf(cmp.ID).tokenUnsupported = true
+
+	// GITHUB DOES NOT ANSWER THE MINT: the start waits, never goes ahead unproved.
+	if deliveries, ready := c.startToken(t.Context(), ws, cmp,
+		nodeplane.WorkspaceTarget{Wire: nodeapi.VersionTokenReceiver}); ready || len(deliveries) != 0 ||
+		access.mints != 1 {
+		t.Errorf("a start asked again for a guest holding no token = %d deliveries, ready %t, %d mints; want one "+
+			"mint asked, and the start waiting on it", len(deliveries), ready, access.mints)
 	}
 }

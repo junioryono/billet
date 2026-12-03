@@ -200,6 +200,10 @@ func checkoutHarnessOn(t *testing.T) (*harness, *workspaceHost, *heldDisks, *fak
 		return theCheckoutBytes, nil
 	}
 
+	// A RECEIVER IN EVERY GUEST, which a workspace's repository token reaches (#1191).
+	h.receiver = &fakeReceiver{hold: h.hold}
+	h.p.secretsDialer = h.receiver.dial
+
 	return h, w, held, ns
 }
 

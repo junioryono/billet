@@ -49,12 +49,18 @@ const focusExpression = `(() => {
 })()`
 
 // Focus is the focused field as a viewer is told it: every string one of its vocabulary
-// or empty. An empty Tag is nothing editable focused.
+// or empty. An empty Tag is nothing editable focused. Page and Doc name the page and the
+// document the field is in (#1026), as a screencast frame's meta names them, so a viewer
+// never takes one document's field for another's: a viewer's own frames are drawn on its
+// own time, and a report can come before the frame of its document. Absent from an engine
+// before them, and from nothing focused.
 type Focus struct {
 	Tag          string `json:"tag"`
 	Type         string `json:"type"`
 	InputMode    string `json:"inputmode"`
 	Autocomplete string `json:"autocomplete"`
+	Page         string `json:"page,omitempty"`
+	Doc          uint64 `json:"doc,omitempty"`
 }
 
 var (

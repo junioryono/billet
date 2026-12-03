@@ -39,6 +39,7 @@ jobs:
           - { package: ./internal/guestreport, fuzz: FuzzDecode }
           - { package: ./internal/guestreport, fuzz: FuzzDecodeHeadAgreesWithDecode }
           - { package: ./internal/joblog, fuzz: FuzzDecode }
+          - { package: ./internal/goldenspec, fuzz: FuzzParse }
           - { package: ./internal/guestagent, fuzz: FuzzStepLine }
           - { package: ./internal/guestagent, fuzz: FuzzPIDStat }
           - { package: ./internal/guestagent, fuzz: FuzzJUnitParse }

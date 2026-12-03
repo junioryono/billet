@@ -42,6 +42,7 @@ type ownerResolver func(ctx context.Context, cfg *config.Config, login string) (
 const applicationsUsage = "usage: billet applications list [--json] | create --name <name> --owner <login> " +
 	"[--contexts N] [--concurrent-sessions N] [--sessions-per-minute N] | show <application> [--json] | " +
 	"quota <application> [--contexts N] [--concurrent-sessions N] [--sessions-per-minute N] | " +
+	"embed <application> (--origin <https origin> ... | --none) | " +
 	"remove <application> | keys create <application> --scopes <scopes> [--label <text>] [--expires-in <duration>] " +
 	"[--json] | keys list <application> [--json] | keys revoke <key id or prefix> | keys revoke --stdin"
 
@@ -79,13 +80,15 @@ func runApplications(ctx context.Context, env cli.Env, args []string, resolve ow
 		return cmdApplicationsShow(ctx, env, args[1:])
 	case "quota":
 		return cmdApplicationsQuota(ctx, env, args[1:])
+	case "embed":
+		return cmdApplicationsEmbed(ctx, env, args[1:])
 	case "remove":
 		return cmdApplicationsRemove(ctx, env, args[1:])
 	case "keys":
 		return cmdApplicationKeys(ctx, env, args[1:])
 	}
 
-	return fmt.Errorf("unknown applications command %q; try list, create, show, quota, remove or keys", args[0])
+	return fmt.Errorf("unknown applications command %q; try list, create, show, quota, embed, remove or keys", args[0])
 }
 
 // operatorBy is who an operator's write names.
@@ -186,12 +189,17 @@ type applicationJSON struct {
 	CreatedBy          string `json:"created_by"`
 	RemovedAt          string `json:"removed_at,omitempty"`
 	RemovedBy          string `json:"removed_by,omitempty"`
+	// EmbedOrigins are the sites that may frame its sessions' live view (#1026), and
+	// EmbedOriginsUnreadable says the ledger holds a list billet did not write.
+	EmbedOrigins           []string `json:"embed_origins"`
+	EmbedOriginsUnreadable bool     `json:"embed_origins_unreadable,omitempty"`
 }
 
 func applicationOut(a *alloc.Application) applicationJSON {
 	out := applicationJSON{ID: a.ID, Name: a.Name, OwnerLogin: a.Owner.Login, OwnerID: a.Owner.ID,
 		OwnerType: a.Owner.Type, Contexts: a.Quotas.Contexts, ConcurrentSessions: a.Quotas.ConcurrentSessions,
-		SessionsPerMinute: a.Quotas.SessionsPerMinute, CreatedAt: appStamp(a.CreatedAt), CreatedBy: a.CreatedBy}
+		SessionsPerMinute: a.Quotas.SessionsPerMinute, CreatedAt: appStamp(a.CreatedAt), CreatedBy: a.CreatedBy,
+		EmbedOrigins: append([]string{}, a.EmbedOrigins...), EmbedOriginsUnreadable: a.EmbedOriginsUnreadable}
 	if !a.Stands() {
 		out.RemovedAt, out.RemovedBy = appStamp(a.RemovedAt), a.RemovedBy
 	}
@@ -540,6 +548,13 @@ func cmdApplicationsShow(ctx context.Context, env cli.Env, args []string) error 
 	fmt.Fprintf(env.Stdout, "  owner:  %s, GitHub %s %d\n", strconv.Quote(ap.Owner.Login), ap.Owner.Type, ap.Owner.ID)
 	fmt.Fprintf(env.Stdout, "  quotas: %d contexts, %d sessions at once, %d sessions a minute\n",
 		ap.Quotas.Contexts, ap.Quotas.ConcurrentSessions, ap.Quotas.SessionsPerMinute)
+	embeds := embedWords(ap.EmbedOrigins)
+	if ap.EmbedOriginsUnreadable {
+		embeds = "unreadable: the ledger holds a list billet did not write, so nowhere frames the live view; " +
+			"set it again with `billet applications embed`"
+	}
+
+	fmt.Fprintf(env.Stdout, "  embeds: %s\n", embeds)
 	fmt.Fprintf(env.Stdout, "  made:   %s by %s\n\n", appStamp(ap.CreatedAt), strconv.Quote(ap.CreatedBy))
 	printKeys(env, keys, now)
 
@@ -627,6 +642,82 @@ func cmdApplicationsQuota(ctx context.Context, env cli.Env, args []string) error
 				strings.TrimPrefix(kept.name, "--"), kept.quota, kept.ceil)
 		}
 	}
+
+	return nil
+}
+
+// embedWords is an application's embed origins as an operator reads them.
+func embedWords(origins []string) string {
+	if len(origins) == 0 {
+		return "nowhere (no site may frame its sessions' live view)"
+	}
+
+	return strings.Join(origins, " ")
+}
+
+// originFlags is the repeated --origin flag of `applications embed`.
+type originFlags []string
+
+func (o *originFlags) String() string {
+	return strings.Join(*o, " ")
+}
+
+func (o *originFlags) Set(s string) error {
+	*o = append(*o, s)
+
+	return nil
+}
+
+// cmdApplicationsEmbed replaces an application's embed origins (#1026, ADR-050): the
+// https origins whose pages may frame its sessions' live view, named whole each time,
+// or none.
+func cmdApplicationsEmbed(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet applications embed", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+
+	var origins originFlags
+
+	fs.Var(&origins, "origin", "an https origin that may frame the application's sessions' live view "+
+		"(https://, a host and an optional port, nothing after it); repeat it for each, the whole list every time")
+	none := fs.Bool("none", false, "let no site frame the application's sessions' live view")
+
+	named, err := cli.ParseWithName(fs, args)
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case *none && len(origins) > 0:
+		return errors.New("billet applications embed: give --origin for each origin, or --none, not both")
+	case !*none && len(origins) == 0:
+		return errors.New("billet applications embed: give --origin for each origin that may frame the live view " +
+			"(the whole list, which replaces what the application has), or --none for none")
+	}
+
+	// REFUSED BEFORE THE LEDGER IS OPENED: the same parser the write holds them to.
+	if _, err := application.ParseEmbedOrigins(origins); err != nil {
+		return fmt.Errorf("billet applications embed: %w", err)
+	}
+
+	_, a, closeDB, err := openApplications(ctx, env, *cfgPath, forWriting)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	ap, err := applicationNamed(ctx, a, named)
+	if err != nil {
+		return err
+	}
+
+	kept, err := a.SetApplicationEmbedOrigins(ctx, ap.ID, origins, operatorBy())
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(env.Stdout, "Application %s's sessions' live view may now be framed by: %s. A new page load sees "+
+		"this within 30 seconds; a view already open stays open, and is ended by revoking its token.\n",
+		strconv.Quote(ap.Name), embedWords(kept))
 
 	return nil
 }

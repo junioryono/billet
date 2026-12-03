@@ -200,6 +200,11 @@ type cdpLedgerFake struct {
 	onKey    func(read int)
 }
 
+// BrowserSessionEmbedOrigins answers the one session's application as embedded nowhere.
+func (l *cdpLedgerFake) BrowserSessionEmbedOrigins(context.Context, string) ([]string, error) {
+	return []string{}, nil
+}
+
 func (l *cdpLedgerFake) BrowserLiveViewByHash(_ context.Context, hash string) (browser.LiveView, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

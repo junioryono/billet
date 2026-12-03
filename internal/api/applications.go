@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/application"
@@ -22,6 +23,11 @@ type Applications interface {
 	// ErrNoApplication for an application removed, a key revoked or expired, or
 	// either never made, and any other error could-not-tell.
 	Application(ctx context.Context, id, keyID string) (ApplicationView, error)
+	// SetEmbedOrigins replaces application id's embed origins (#1026) with origins,
+	// already held to application.ParseEmbedOrigins, recording by, and answers them as
+	// kept: ErrNoApplication for an application that no longer stands, and any other
+	// error could-not-tell.
+	SetEmbedOrigins(ctx context.Context, id, keyID string, origins []string, by string) ([]string, error)
 }
 
 // ErrNoApplication is an application or a key that does not stand.
@@ -43,6 +49,10 @@ type ApplicationView struct {
 	KeyCreated time.Time
 	// KeyExpires is zero for a key made with no expiry.
 	KeyExpires time.Time
+	// EmbedOrigins are the sites that may frame its sessions' live view (#1026), and
+	// EmbedOriginsUnreadable says the ledger holds a list billet did not write.
+	EmbedOrigins           []string
+	EmbedOriginsUnreadable bool
 }
 
 // ApplicationResponse is the application a key belongs to, and that key: never
@@ -57,6 +67,26 @@ type ApplicationResponse struct {
 	Quotas ApplicationQuotas `json:"quotas"`
 	// Key is the key this request presented.
 	Key ApplicationKeyResponse `json:"key"`
+	// EmbedOrigins are the https origins that may frame the application's sessions'
+	// live view (#1026), sorted; empty frames it nowhere.
+	EmbedOrigins []string `json:"embed_origins" nullable:"false"`
+	// EmbedOriginsUnreadable says the ledger holds a list of embed origins billet did not
+	// write: the live view is framed nowhere until they are set again. Absent otherwise.
+	EmbedOriginsUnreadable bool `json:"embed_origins_unreadable,omitempty"`
+}
+
+// EmbedOriginsRequest replaces the application's embed origins whole.
+type EmbedOriginsRequest struct {
+	// Origins are https origins written exactly (https://, a host, an optional port
+	// other than 443, nothing after it), at most 16; an empty list frames the live view
+	// nowhere. Required.
+	Origins []string `json:"origins" nullable:"false"`
+}
+
+// EmbedOriginsResponse is the application's embed origins as kept: lower-cased and
+// sorted.
+type EmbedOriginsResponse struct {
+	EmbedOrigins []string `json:"embed_origins" nullable:"false"`
 }
 
 // ApplicationOwner is a GitHub account.
@@ -168,5 +198,83 @@ func (a *API) application(w http.ResponseWriter, r *http.Request, g *webauth.Gra
 		out.Key.ExpiresAt = v.KeyExpires.UTC().Format(time.RFC3339)
 	}
 
+	out.EmbedOrigins, out.EmbedOriginsUnreadable = v.EmbedOrigins, v.EmbedOriginsUnreadable
+	if out.EmbedOrigins == nil {
+		out.EmbedOrigins = []string{}
+	}
+
 	WriteJSON(w, http.StatusOK, out)
+}
+
+// setEmbedOrigins serves PUT /api/v1/application/embed-origins: an application's key
+// carrying browser:embed replaces its own application's embed origins (#1026, ADR-050),
+// each held to application.ParseEmbedOrigins before anything is written.
+func (a *API) setEmbedOrigins(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+	if a.applications == nil {
+		a.writeRefusal(w, refuseApplicationsNotOffered)
+
+		return
+	}
+
+	if refused := RequireApplication(g, webauth.ScopeBrowserEmbed); refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	// A KEY WITH NO ID IS NO KEY: the write is held to the key that asked, and an empty id
+	// would ask it to hold to none.
+	if g.Principal.KeyID == "" {
+		a.writeRefusal(w, refuseNotAnApplication)
+
+		return
+	}
+
+	var req EmbedOriginsRequest
+	if refused := readBody(r, &req); refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	if req.Origins == nil {
+		a.writeRefusal(w, &Refusal{http.StatusBadRequest, CodeBadRequest,
+			"origins is required: the whole list of https origins, or an empty one to frame the live view nowhere"})
+
+		return
+	}
+
+	origins, err := application.ParseEmbedOrigins(req.Origins)
+	if err != nil {
+		a.writeRefusal(w, &Refusal{http.StatusBadRequest, CodeBadRequest,
+			strings.TrimPrefix(err.Error(), "application: ")})
+
+		return
+	}
+
+	kept, err := a.applications.SetEmbedOrigins(r.Context(), g.Principal.ApplicationID, g.Principal.KeyID, origins,
+		"application "+g.Principal.ApplicationID+" key "+g.Principal.KeyID)
+
+	if exceeded, ok := errors.AsType[*application.Exceeded](err); ok {
+		WriteQuotaRefusal(w, exceeded)
+
+		return
+	}
+
+	switch {
+	case errors.Is(err, ErrNoApplication):
+		a.writeRefusal(w, refuseApplicationGone)
+
+		return
+	case err != nil:
+		a.writeRefusal(w, refuseApplicationUnreadable)
+
+		return
+	}
+
+	if kept == nil {
+		kept = []string{}
+	}
+
+	WriteJSON(w, http.StatusOK, EmbedOriginsResponse{EmbedOrigins: kept})
 }

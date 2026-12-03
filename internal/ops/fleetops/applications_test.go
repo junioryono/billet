@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -550,4 +551,83 @@ func ledgerOfName(t *testing.T, cfg, name string) string {
 	}
 
 	return ap.ID
+}
+
+// AN OPERATOR NAMES THE SITES THAT MAY FRAME AN APPLICATION'S LIVE VIEW (#1026): the
+// whole list each time, held to the parser before the ledger is opened, or --none;
+// `show` reads them and the change it recorded.
+func TestAnOperatorNamesTheSitesThatMayFrameTheLiveView(t *testing.T) {
+	cfg := writeJobsConfig(t, t.TempDir())
+	apps(t, cfg, "", "create", "--name", "backend", "--owner", "acme")
+
+	out, _ := apps(t, cfg, "", "embed", "backend", "--origin", "https://B.example", "--origin",
+		"https://a.example:8443")
+	if !strings.Contains(out, "https://a.example:8443 https://b.example") {
+		t.Errorf("embed printed %q", out)
+	}
+
+	shown, _ := apps(t, cfg, "", "show", "backend", "--json")
+
+	var got struct {
+		applicationJSON
+		Events []struct{ Kind, Actor, Detail string } `json:"events"`
+	}
+	if err := json.Unmarshal([]byte(shown), &got); err != nil {
+		t.Fatalf("show --json: %v\n%s", err, shown)
+	}
+
+	if strings.Join(got.EmbedOrigins, " ") != "https://a.example:8443 https://b.example" || len(got.Events) == 0 ||
+		got.Events[0].Kind != "embed_origins" || got.Events[0].Detail != "https://a.example:8443 https://b.example" ||
+		!strings.HasPrefix(got.Events[0].Actor, "operator ") {
+		t.Errorf("show reads %+v", got)
+	}
+
+	if text, _ := apps(t, cfg, "", "show", "backend"); !strings.Contains(text,
+		"embeds: https://a.example:8443 https://b.example") {
+		t.Errorf("show printed %q", text)
+	}
+
+	for _, c := range []struct {
+		args []string
+		why  string
+	}{
+		{[]string{"embed", "backend", "--origin", "http://c.example"}, "https://"},
+		{[]string{"embed", "backend", "--origin", "https://*.c.example"}, "character other than"},
+		{[]string{"embed", "backend"}, "--none for none"},
+		{[]string{"embed", "backend", "--none", "--origin", "https://c.example"}, "not both"},
+		{[]string{"embed", "nobody", "--none"}, "nobody"},
+	} {
+		if err := appsErr(t, cfg, "", c.args...); err == nil || !strings.Contains(err.Error(), c.why) {
+			t.Errorf("%q answered %v; want a refusal saying %q", c.args, err, c.why)
+		}
+	}
+
+	// AN ORIGIN IS REFUSED BEFORE ANY CONFIGURATION OR LEDGER IS READ: with none there to
+	// read, the refusal is still the origin's.
+	absent := filepath.Join(t.TempDir(), "absent.yaml")
+	for _, c := range []struct {
+		origin, why string
+	}{
+		{"http://c.example", "https://"},
+		{"https://*.c.example", "character other than"},
+	} {
+		if err := appsErr(t, absent, "", "embed", "backend", "--origin", c.origin); err == nil ||
+			!strings.Contains(err.Error(), c.why) {
+			t.Errorf("origin %q with no configuration answered %v; want the origin's refusal, %q", c.origin, err, c.why)
+		}
+	}
+
+	if shown, _ := apps(t, cfg, "", "show", "backend"); !strings.Contains(shown,
+		"embeds: https://a.example:8443 https://b.example") {
+		t.Errorf("a refused change wrote: %q", shown)
+	}
+
+	out, _ = apps(t, cfg, "", "embed", "backend", "--none")
+	if !strings.Contains(out, "nowhere") {
+		t.Errorf("embed --none printed %q", out)
+	}
+
+	if text, _ := apps(t, cfg, "", "show", "backend"); !strings.Contains(text, "embeds: nowhere") {
+		t.Errorf("show after --none printed %q", text)
+	}
 }

@@ -296,6 +296,8 @@ type cdpLedger interface {
 	) ([]alloc.EndedBrowserLiveView, error)
 	ApplicationKey(ctx context.Context, id string) (alloc.ApplicationKey, error)
 	BrowserViewAdmission(ctx context.Context, id string) (alloc.BrowserViewAdmission, error)
+	// The embed origins a session's viewer page may be framed by (#1026).
+	BrowserSessionEmbedOrigins(ctx context.Context, id string) ([]string, error)
 }
 
 var _ cdpLedger = (*alloc.Allocator)(nil)
@@ -475,6 +477,12 @@ func (e *edgeBrowserCDP) ViewsRevokedSince(ctx context.Context, since time.Time,
 	}
 
 	return out, nil
+}
+
+// EmbedOrigins is the embed origins of session id's application, which its viewer page
+// names as its frame-ancestors (#1026).
+func (e *edgeBrowserCDP) EmbedOrigins(ctx context.Context, id string) ([]string, error) {
+	return e.a.BrowserSessionEmbedOrigins(ctx, id)
 }
 
 // ViewsStanding says, of each token in ids, whether a view it opened may stay open: not

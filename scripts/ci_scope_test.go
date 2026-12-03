@@ -445,6 +445,11 @@ func TestCIScopeMapsEachPathToItsFamilies(t *testing.T) {
 		// Application code: every family that builds or drives billet, plus
 		// postgres's raw-SQL walk for non-test Go and replay for its packages.
 		{"internal/server/listener.go", families(append([]string{"postgres", "replay"}, application...)...)},
+		// The live view's page and SDK (#1026): Go the edge embeds, and the JavaScript
+		// beside it, which the suite runs.
+		{"sdk/live-view/embed.go", families(append([]string{"postgres", "replay"}, application...)...)},
+		{"sdk/live-view/viewer/core.js", families(append([]string{"replay"}, application...)...)},
+		{"sdk/live-view/react-native/BilletLiveView.js", families(append([]string{"replay"}, application...)...)},
 		{"internal/server/listener_test.go", families(append([]string{"replay"}, application...)...)},
 		{"internal/provider/docker/docker.go", families(append([]string{"postgres", "replay"}, application...)...)},
 		{"internal/provider/provider.go", families(append([]string{"postgres", "replay"}, application...)...)},
