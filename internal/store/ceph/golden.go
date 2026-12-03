@@ -349,7 +349,7 @@ func (c *Client) noneElsewhereHolds(ctx context.Context, name, generation string
 				err, why)
 		}
 
-		return fmt.Errorf("ceph: %s may still hold %s, so whether it is gone could not be told (%w)", where,
+		return fmt.Errorf("ceph: %s and may still hold %s, so whether it is gone could not be told (%w)", where,
 			generation, why)
 	}
 
@@ -360,11 +360,11 @@ func (c *Client) noneElsewhereHolds(ctx context.Context, name, generation string
 		}
 
 		if ownName && slices.Contains(images, name) {
-			return held(clone+" in the pool", nil)
+			return held(clone+" is in the pool", nil)
 		}
 
 		if carried, err := c.claimCarries(ctx, images, name, generation); carried || err != nil {
-			return held("a claim of "+clone+" in the pool", err)
+			return held("a claim of "+clone+" is in the pool", err)
 		}
 
 		trashed, err := c.trashEntries(ctx)
@@ -373,26 +373,25 @@ func (c *Client) noneElsewhereHolds(ctx context.Context, name, generation string
 		}
 
 		if inTrash, err := c.trashMayHold(ctx, trashed, name, generation); inTrash || err != nil {
-			return held(fmt.Sprintf("%s in the trash (listing %d)", clone, round+1), err)
+			return held(fmt.Sprintf("%s is in the trash (listing %d)", clone, round+1), err)
 		}
 	}
 
 	return nil
 }
 
-// trashMayHold reports whether the trash may hold generation of the clone name: under its own
-// name, or as a purge's claim of it whose encoded id is its row's and whose listing by id lists
+// trashMayHold reports whether the trash may hold generation of the clone name: an entry under
+// its own name, or a purge's claim of it whose encoded id is its row's, whose listing by id lists
 // the generation or a snapshot of another namespace (#1282). A claim's name under another id is
-// another image, and holds nothing of this clone's.
+// another image, and an entry carrying only other snapshots of the user namespace holds nothing
+// of this generation, so neither keeps a teardown for ever.
 func (c *Client) trashMayHold(ctx context.Context, entries []cacheTrashImage, name, generation string) (bool, error) {
 	for _, e := range entries {
-		if e.Name == name {
-			return true, nil
-		}
-
-		_, claimed, of, ok := parseTrashClaim(e.Name)
-		if !ok || of != name || claimed != e.ID {
-			continue
+		if e.Name != name {
+			_, claimed, of, ok := parseTrashClaim(e.Name)
+			if !ok || of != name || claimed != e.ID {
+				continue
+			}
 		}
 
 		snaps, err := c.claimSnapshots(ctx, "-p", c.cfg.CachePool, "--image-id", e.ID)

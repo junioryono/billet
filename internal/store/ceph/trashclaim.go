@@ -278,12 +278,13 @@ func (c *Client) settleCarriedGenerations(ctx context.Context, name, id string) 
 		return false, fmt.Errorf("ceph: claim %s (%s/%s) from the trash: %w", name, pool, id, err)
 	}
 
-	// MARKED BEFORE ANYTHING ELSE, ONCE, with a bound of its own after the restore's. A mark that
-	// fails stays in the pool, never the trash, and is not asked again: it may land late, after
-	// a later unmark, and a marked claim a person restores from the trash would be taken for this
-	// client's. In the pool, recovery finishes it if it is marked and says it if it is not.
-	if _, err := c.rbdCmd(pair, false, noBlocklist("image-meta", "set", handle, claimActiveKey,
-		"active")...); err != nil {
+	// MARKED BEFORE ANYTHING ELSE, ONE WRITE, with a bound of its own after the restore's. A write
+	// that answered an error is never sent again: it may land late, after a later unmark, and a
+	// marked claim a person restores from the trash would be taken for this client's. It is read
+	// back instead, which cannot land late: a mark that shows is the one write's, proved.
+	// Otherwise the claim stays in the pool, where recovery finishes it if it is marked and says
+	// it if it is not.
+	if err := c.markClaim(pair, handle); err != nil {
 		return false, fmt.Errorf("ceph: mark the claim %s, which stays in the pool: %w", handle, err)
 	}
 
@@ -371,6 +372,23 @@ func (c *Client) finishTrashClaim(ctx context.Context, claim, id string) error {
 	}
 
 	return c.returnToTrash(ctx, handle)
+}
+
+// markClaim sets a claim's active mark with one write and, if it answered an error, reads it
+// back: nil only once the mark is proved. (An rbd killed at its bound answers no exit status
+// either, so a write that never started cannot be told from one that may still land, and
+// neither is sent again.)
+func (c *Client) markClaim(ctx context.Context, handle string) error {
+	_, err := c.rbdCmd(ctx, false, noBlocklist("image-meta", "set", handle, claimActiveKey, "active")...)
+	if err == nil {
+		return nil
+	}
+
+	if marked, readErr := c.claimMarked(ctx, handle); readErr == nil && marked {
+		return nil
+	}
+
+	return err
 }
 
 // returnToTrash takes a claim's active mark off and moves it to the trash under its claim's name.
