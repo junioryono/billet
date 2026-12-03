@@ -26,7 +26,7 @@ const WorkspacesWireVersion = 52
 // a checkout in a store the ledger does not name, let a fork reach the network before its
 // proof, or release it unproved. A golden build boots, and is placed from
 // WorkspacesWireVersion.
-const WorkspaceWireVersion = 77
+const WorkspaceWireVersion = 78
 
 // WorkspaceRecoveryWireVersion is the oldest wire a node may register at on a host
 // holding a workspace's VMM: the first that recovers one as the ledger says, its

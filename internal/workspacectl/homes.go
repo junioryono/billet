@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/workspace"
@@ -73,6 +74,122 @@ var ErrHomeRefused = errors.New("workspacectl: the workspace cannot be given its
 // WithHomes gives every workspace's start its owner's home. Without it no workspace is
 // given one.
 func WithHomes(h Homes) Option { return func(c *Controller) { c.homes = h } }
+
+// recordHome records on workspace id what became of its owner's home when cmp's VMM was
+// proved stopped or suspended (#1316): cleared on its guest's word that it settled; its
+// node's reason, held to the closed set, when it did not; and with no answer, too old below
+// VersionHomeSettle or unanswered at it, when a home was owed (named, or the workspace's own
+// record keeps its conversation in one), nothing otherwise. Its write's error is returned,
+// so the caller holds the stop's proof for a later pass rather than release the compute
+// beside a record that does not say what became of the home.
+func (c *Computes) recordHome(ctx context.Context, id string, cmp workspace.Compute, home *nodeapi.HomeDelivery,
+	wire int, res *nodeapi.WorkspaceResult,
+) error {
+	if cmp.Kind != workspace.KindWorkspace || id == "" || res == nil {
+		return nil
+	}
+
+	// AN ANSWER IS RECORDED THOUGH NO HOME WAS NAMED: the node settles from its own record of
+	// one, which a deployment that no longer names homes still holds.
+	answered := wire >= nodeapi.VersionHomeSettle && (res.HomeSettled || res.HomeUnsettled != "")
+
+	var why string
+
+	switch {
+	case answered && res.HomeSettled:
+		why = ""
+	case answered:
+		why = res.HomeUnsettled
+		if !nodeapi.HomeUnsettledReasons[why] {
+			why = nodeapi.HomeUnanswered
+		}
+	default:
+		// NO ANSWER OF A HOME: whether one was owed is the home named, or the workspace's own
+		// record of the home its conversation is kept in, never this configuration or this
+		// wire, which can change between a launch and its stop.
+		if home == nil {
+			owed, err := c.homeOwed(ctx, id)
+			if err != nil || !owed {
+				return err
+			}
+		}
+
+		why = nodeapi.HomeUnanswered
+		if wire < nodeapi.VersionHomeSettle {
+			why = nodeapi.HomeTooOld
+		}
+	}
+
+	if why != "" {
+		c.log.Warn("a workspace's VMM was stopped without its guest settling its owner's home; what the home holds of "+
+			"its last writes is could-not-tell", "workspace", id, "compute", cmp.ID, "node", cmp.Node, "reason", why)
+	}
+
+	return c.ledger.SetHomeUnsettled(ctx, id, why)
+}
+
+// homeOwed is whether workspace id keeps its conversation in its owner's home, by its own
+// record: a workspace no longer there owes nothing.
+func (c *Computes) homeOwed(ctx context.Context, id string) (bool, error) {
+	ws, err := c.ledger.Workspace(ctx, id)
+	if errors.Is(err, alloc.ErrWorkspaceNotFound) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+
+	// A RESUME'S HOME TOO: a launch whose answer was lost writes it without proving it kept.
+	return ws.ConversationHome != "" || ws.ResumeHome != "", nil
+}
+
+// endedUnsettled records the home of cmp's workspace unanswered before cmp is proved gone
+// by its VMM's own end (#1316): nothing settled it.
+func (c *Computes) endedUnsettled(ctx context.Context, cmp workspace.Compute) error {
+	if cmp.Kind != workspace.KindWorkspace || cmp.WorkspaceID == "" {
+		return nil
+	}
+
+	if c.homes == nil {
+		owed, err := c.homeOwed(ctx, cmp.WorkspaceID)
+		if err != nil || !owed {
+			return err
+		}
+	}
+
+	return c.ledger.SetHomeUnsettled(ctx, cmp.WorkspaceID, nodeapi.HomeUnanswered)
+}
+
+// homeUnanswered records workspace id's home pending before a stop of cmp that names it is
+// asked (#1316), so an answer lost after the VMM stopped leaves could-not-tell, never what
+// was recorded before: what the node answers replaces it.
+func (c *Computes) homeUnanswered(ctx context.Context, id string, cmp workspace.Compute, home *nodeapi.HomeDelivery) {
+	if cmp.Kind != workspace.KindWorkspace || home == nil || id == "" {
+		return
+	}
+
+	c.setHome(ctx, id, cmp, nodeapi.HomePending)
+}
+
+// keepHome puts back what workspace ws's home held recorded before a removal that stopped
+// nothing, which homeUnanswered replaced while it was asked: never the placeholder itself,
+// which a removal asked before and not answered left, since nothing stopped then either.
+func (c *Computes) keepHome(ctx context.Context, ws workspace.Workspace) {
+	kept := ws.HomeUnsettled
+	if kept == nodeapi.HomePending {
+		kept = ""
+	}
+
+	c.setHome(ctx, ws.ID, workspace.Compute{}, kept)
+}
+
+// setHome writes why for workspace id, logging a write that fails: it holds no proof of a
+// stop, and nothing asked again could record it later.
+func (c *Computes) setHome(ctx context.Context, id string, cmp workspace.Compute, why string) {
+	if err := c.ledger.SetHomeUnsettled(ctx, id, why); err != nil {
+		c.log.Warn("what became of a workspace's home at its stop could not be recorded", "workspace", id,
+			"compute", cmp.ID, "reason", why, "error", err)
+	}
+}
 
 // namedHome is the home a destroy of cmp names, nil for none: only a workspace's VMM on a
 // deployment with homes, to a process at the homes' wire. A HINT: the node lets go of what

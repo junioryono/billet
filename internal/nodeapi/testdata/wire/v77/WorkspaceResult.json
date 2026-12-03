@@ -61,7 +61,6 @@
     "epoch": 156173310,
     "sequence": 922784951
   },
-  "token_unsupported": true,
   "checkout_unsaved": true,
   "checkout_unread": true,
   "clone": {
@@ -77,5 +76,9 @@
       "outcome": "WorkspaceResult.probes[0].outcome"
     }
   ],
-  "fork_refused": "WorkspaceResult.fork_refused"
+  "fork_refused": "WorkspaceResult.fork_refused",
+  "home_unsettled": "WorkspaceResult.home_unsettled",
+  "home_settled": true,
+  "agent_restarted": true,
+  "agent_not_restarted": true
 }

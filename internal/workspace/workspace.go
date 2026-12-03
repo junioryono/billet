@@ -309,6 +309,32 @@ type Workspace struct {
 	// conversation needs, its source's proof, which its start is held to.
 	ConversationHome string
 	ResumeHome       string
+	// HomeUnsettled is why the last stop of a VMM of it did not settle its owner's home
+	// (#1316), one of the node's closed set, empty when it did or nothing was asked: what
+	// the home holds of its guest's last writes, its agent's conversation among them, is
+	// then could-not-tell, and a resume of that conversation says so.
+	HomeUnsettled string
+}
+
+// DescribeHomeUnsettled is why a workspace's last stop did not settle its owner's home, in
+// words for its owner, or "" when it did (#1316).
+func DescribeHomeUnsettled(why string) string {
+	switch why {
+	case "":
+		return ""
+	case "too_old":
+		return "it was stopped by a node or an image too old to settle a home"
+	case "agent":
+		return "its coding agent did not end in time"
+	case "sync":
+		return "its home could not be written back"
+	case "no_agent":
+		return "its guest had no agent to settle"
+	case "pending":
+		return "what its stop did was never answered"
+	default:
+		return "its guest did not answer"
+	}
 }
 
 // HoldsConversation reports whether the workspace may still have an agent on its
@@ -334,11 +360,30 @@ const (
 	// RemovalNotRunning is a workspace that was not running when its removal was carried
 	// out, so its guest could not be asked.
 	RemovalNotRunning RemovalRefusal = "not_running"
+	// RemovalUnsavedAgentRestarted and RemovalUnreadAgentRestarted are those refusals of a
+	// workspace whose coding agent was ended to settle its home for the removal, and started
+	// again on its conversation once the removal was refused (#1316).
+	RemovalUnsavedAgentRestarted RemovalRefusal = "unsaved_agent_restarted"
+	RemovalUnreadAgentRestarted  RemovalRefusal = "unread_agent_restarted"
+	// RemovalUnsavedAgentStopped and RemovalUnreadAgentStopped are those whose agent could
+	// not be started again: the workspace runs without it.
+	RemovalUnsavedAgentStopped RemovalRefusal = "unsaved_agent_stopped"
+	RemovalUnreadAgentStopped  RemovalRefusal = "unread_agent_stopped"
 )
+
+// agentStartHint is how the owner starts a workspace's coding agent again by hand.
+const agentStartHint = "start it again from the workspace's terminal with " +
+	"`sudo systemctl restart billet-guest-coding-agent` once a minute has passed since its removal was refused"
 
 // Valid reports whether r is one of the reasons.
 func (r RemovalRefusal) Valid() bool {
-	return r == RemovalUnsaved || r == RemovalUnread || r == RemovalNotRunning
+	switch r {
+	case RemovalUnsaved, RemovalUnread, RemovalNotRunning, RemovalUnsavedAgentRestarted, RemovalUnreadAgentRestarted,
+		RemovalUnsavedAgentStopped, RemovalUnreadAgentStopped:
+		return true
+	default:
+		return false
+	}
 }
 
 // Describe is how a refusal is shown to the owner and an operator, or "" for none.
@@ -353,6 +398,18 @@ func (r RemovalRefusal) Describe() string {
 	case RemovalNotRunning:
 		return "removal refused: the workspace was not running when its removal was carried out, so its " +
 			"checkout could not be read; resume it, or remove it with discard"
+	case RemovalUnsavedAgentRestarted:
+		return RemovalUnsaved.Describe() + "; its coding agent, ended for the removal, was started again on its " +
+			"conversation"
+	case RemovalUnreadAgentRestarted:
+		return RemovalUnread.Describe() + "; its coding agent, ended for the removal, was started again on its " +
+			"conversation"
+	case RemovalUnsavedAgentStopped:
+		return RemovalUnsaved.Describe() + "; its coding agent, ended for the removal, could not be started again, " +
+			"so it is stopped: " + agentStartHint
+	case RemovalUnreadAgentStopped:
+		return RemovalUnread.Describe() + "; its coding agent, ended for the removal, could not be started again, " +
+			"so it is stopped: " + agentStartHint
 	}
 
 	return ""
@@ -571,7 +628,12 @@ type Golden struct {
 	State          GoldenState
 	// Shared says the golden was made fetchable through its store; until it is, only
 	// a host holding a copy restores it.
-	Shared      bool
+	Shared bool
+	// Network is the default network of every workspace created from it that names none
+	// of its own (#1013), as the ledger records it (ParseNetwork reads it): written once,
+	// when the build is asked for, and never changed. Empty declares none, and such a
+	// golden's workspaces take server.workspaces.network.
+	Network     string
 	RequestedBy string
 	CreatedAt   string
 	PublishedAt string

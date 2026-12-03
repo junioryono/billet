@@ -404,8 +404,9 @@ func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 	}
 
 	switch {
-	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy && kind != nodeapi.CommandWorkspaceDestroySaved:
-		return "names a home, and only a destroy or a removal does"
+	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy && kind != nodeapi.CommandWorkspaceDestroySaved &&
+		kind != nodeapi.CommandWorkspaceSuspend:
+		return "names a home, and only a destroy, a removal or a suspend does"
 	case body.Home != nil:
 		if err := body.Home.CheckNamed(); err != nil {
 			return fmt.Sprintf("names a home that is refused: %v", err)

@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 77
+	Version = 78
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1019,6 +1019,19 @@ const (
 	// this version, which the plane asks again. MinVersion does not move.
 	VersionForkRefusals = 76
 
+	// VersionHomeSettle is the version from which a node, before it stops a workspace's VMM
+	// that has a home, asks its guest to settle the home (end the coding agent, then write
+	// the home back), syncs it before a suspend, and answers what became of it
+	// (WorkspaceResult.HomeUnsettled, a closed set; AgentNotRestarted): a VMM is stopped with
+	// no warning its guest sees, and what it had not written back was lost from the home
+	// (#1316).
+	//
+	// REPORTED, NEVER REFUSED: an older node settles nothing and answers nothing of it, which
+	// the control plane records as a stop too old to settle; an older plane's strict decoder
+	// would refuse the answer, so the node leaves it out below this version. MinVersion does
+	// not move.
+	VersionHomeSettle = 77
+
 	// VersionTokenReceiver is the version from which a node hands a workspace's repository
 	// token to its guest's root receiver and never to its metadata (#1191, ADR-043), so the
 	// plane sends a command carrying a token only to a process at it: an older one would
@@ -1027,10 +1040,13 @@ const (
 	// which a test holds equal).
 	//
 	// REFUSED, NEVER REPORTED: a running workspace on a node a version behind goes without
-	// its renewal until that node is upgraded, and a start there waits, rather than its
-	// token reaching the metadata. The wire's encoding does not change. MinVersion does not
-	// move.
-	VersionTokenReceiver = 77
+	// its renewal until that node is upgraded, and every workspace start waits for one at
+	// it, rather than its token reaching the metadata. From it a deliver or a resume whose
+	// guest's golden predates the receiver is answered done with
+	// WorkspaceResult.TokenUnsupported, which a node leaves out below this version, an older
+	// plane's strict decoder refusing it, and answers as the error it is. MinVersion does
+	// not move.
+	VersionTokenReceiver = 78
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often
