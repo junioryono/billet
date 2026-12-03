@@ -4,6 +4,7 @@ package egress
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -112,7 +113,8 @@ func TestRealEgressGivesAPublicWorkspaceEveryPublicDestination(t *testing.T) { /
 	next := realHost(t, dir)
 	next.Reconcile(t.Context(), map[string]bool{a.Key: true})
 
-	if g := next.live[a.Key]; g == nil || !g.policy.IsPublic() || len(g.policy.Deny()) != 1 {
+	if g := next.live[a.Key]; g == nil || !g.policy.IsPublic() ||
+		!slices.Equal(g.policy.Deny(), []netip.Prefix{netip.PrefixFrom(denied, 32)}) {
 		t.Fatal("the next process did not take the public workspace back as public with its deny list")
 	}
 

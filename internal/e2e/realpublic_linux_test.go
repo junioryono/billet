@@ -311,7 +311,9 @@ func TestRealFirecrackerLimitedWorkspaceRunsEachPackageManager(t *testing.T) {
 		{"python", `curl -fsS -o /dev/null https://www.python.org/ftp/python/`},
 		{"go downloads", `curl -fsSL -o /dev/null 'https://go.dev/dl/?mode=json'`},
 		{"rust", `curl -fsS -o /dev/null https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256`},
-		{"apt", `sudo -n apt-get update`},
+		// --error-on=any: apt-get update otherwise exits 0 after a download failed, keeping the
+		// indexes it had.
+		{"apt", `sudo -n apt-get update --error-on=any`},
 	} {
 		// THE PROGRAM THE LINE RUNS, past a scratch directory and sudo.
 		program := strings.Fields(strings.TrimPrefix(strings.TrimPrefix(tool.line, "cd $(mktemp -d) && "), "sudo -n "))[0]

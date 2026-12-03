@@ -1,6 +1,8 @@
 package workspaces
 
 import (
+	"bytes"
+	"os"
 	"strings"
 	"testing"
 
@@ -76,5 +78,47 @@ func TestANetworkIsShownByItsLevel(t *testing.T) {
 		lines[1] != "codex: omitted by server.workspaces.network.omit_agent_hosts, and reached anyway through its "+
 			"full egress" {
 		t.Errorf("a full workspace's agents are shown as %q", lines)
+	}
+}
+
+// SHOW SAYS WHAT THE CONFIGURATION FILE DENIES EVERY WORKSPACE (#1320), read from the file as
+// show reads it, and nothing where it denies nothing.
+func TestShowSaysWhatTheConfigurationDenies(t *testing.T) {
+	t.Parallel()
+
+	cfgPath, _ := goldenHost(t)
+
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	denied := strings.Replace(string(raw), "        allow: [registry.npmjs.org]\n",
+		"        allow: [registry.npmjs.org]\n        deny: [203.0.113.7/32, 198.51.100.0/24]\n", 1)
+	if denied == string(raw) {
+		t.Fatal("the configuration has changed, so this edit tests nothing")
+	}
+
+	if err := os.WriteFile(cfgPath, []byte(denied), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("a configuration with a deny list: %v", err)
+	}
+
+	var out bytes.Buffer
+	printDenied(&out, workspacesNetworkOf(cfg))
+
+	if want := "  denied (by this configuration file, at every level): 203.0.113.7/32, 198.51.100.0/24\n"; out.String() != want {
+		t.Errorf("show said %q, want %q", out.String(), want)
+	}
+
+	out.Reset()
+	printDenied(&out, &config.WorkspaceNetwork{Egress: &config.TierEgress{}})
+
+	if out.Len() != 0 {
+		t.Errorf("a configuration denying nothing showed %q", out.String())
 	}
 }

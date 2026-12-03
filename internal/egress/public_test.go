@@ -285,19 +285,53 @@ func TestAPublicGuestsRecordIsReadStrictly(t *testing.T) {
 		t.Fatalf("a public guest's record was refused: %v", err)
 	}
 
-	for name, mutate := range map[string]func(*attachmentFile){
-		"public on schema 2":    func(f *attachmentFile) { f.Schema = recordSchema },
-		"schema 3, not public":  func(f *attachmentFile) { f.Public = false },
-		"public with a list":    func(f *attachmentFile) { f.Allow = []string{"example.com"} },
-		"public and not listed": func(f *attachmentFile) { f.Listed = false },
-		"public on a bridge":    func(f *attachmentFile) { f.Kind = BridgePort },
+	many := make([]string, MaxDeny+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("198.51.%d.0/24", i)
+	}
+
+	for name, c := range map[string]struct {
+		mutate func(*attachmentFile)
+		want   string
+	}{
+		"public on schema 2":      {func(f *attachmentFile) { f.Schema = recordSchema }, "is schema 2, public true"},
+		"schema 3, not public":    {func(f *attachmentFile) { f.Public = false }, "is schema 3, public false"},
+		"public with a list":      {func(f *attachmentFile) { f.Allow = []string{"example.com"} }, "is public and names a list"},
+		"public and not listed":   {func(f *attachmentFile) { f.Listed = false }, "is public and names a list"},
+		"public on a bridge":      {func(f *attachmentFile) { f.Kind = BridgePort }, "is public and names a list"},
+		"a deny list on a bridge": {func(f *attachmentFile) { f.Kind, f.Public, f.Deny = BridgePort, false, []string{"203.0.113.7/32"} }, "names a deny list and is not"},
+		"a deny list unlisted":    {func(f *attachmentFile) { f.Listed, f.Public, f.Deny = false, false, []string{"203.0.113.7/32"} }, "names a deny list and is not"},
+		"a deny list too long":    {func(f *attachmentFile) { f.Deny = many }, fmt.Sprintf("names more than %d", MaxDeny)},
 	} {
 		bad := good
-		mutate(&bad)
+		c.mutate(&bad)
 
-		if _, err := parseRecord(encode(bad), guestKey); err == nil {
-			t.Errorf("%s: the record was read", name)
+		if _, err := parseRecord(encode(bad), guestKey); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: the record answered %v, want refused saying %q", name, err, c.want)
 		}
+	}
+
+	// A FIELD SCHEMA 3 DOES NOT HAVE is a record this cannot read as it says, and a deny entry
+	// that does not parse reads as no policy.
+	unknown := strings.Replace(string(encode(good)), `"public":true`, `"public":true,"denny":["203.0.113.7/32"]`, 1)
+	if unknown == string(encode(good)) {
+		t.Fatal("the record has changed, so this edit tests nothing")
+	}
+
+	if _, err := parseRecord([]byte(unknown), guestKey); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Errorf("a schema 3 record with a field it does not have answered %v, want refused", err)
+	}
+
+	unparsed := good
+	unparsed.Deny = []string{"203.0.113.7"}
+
+	file, err := parseRecord(encode(unparsed), guestKey)
+	if err != nil {
+		t.Fatalf("a record with a deny entry that does not parse was refused before its policy: %v", err)
+	}
+
+	if _, err := policyOf(file); err == nil || !strings.Contains(err.Error(), "203.0.113.7") {
+		t.Errorf("a deny entry that does not parse answered %v, want refused", err)
 	}
 }
 
@@ -529,7 +563,9 @@ func TestAPublicGuestThatCannotBeServedIsClosedWhole(t *testing.T) {
 	}
 }
 
-// A PUBLIC POLICY IS A WORKSPACE'S ON EVERY PATH THAT WRITES ONE, an adoption's install among them.
+// A PUBLIC POLICY IS A WORKSPACE'S AT INSTALL, which every path that writes rules goes through; an
+// adoption's own refusal of a workspace's record found on a bridge is
+// TestAWorkspacesRecordFoundOnABridgeIsNotInstalledThere's.
 func TestEveryInstallRefusesAPublicBridgeGuest(t *testing.T) {
 	t.Parallel()
 

@@ -799,13 +799,15 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, refused))
 	}
 
-	// A FULL WORKSPACE'S LIST IS EVERY PUBLIC DESTINATION, AND THE OPERATOR'S DENY LIST IS
-	// EVERY WORKSPACE'S (#1320), which only a process at VersionWorkspacePublic applies: a
-	// full one is never placed below it, and a start whose host's process is older now waits
-	// for one that is, as one carrying a deny list does.
+	// A FULL WORKSPACE'S LIST IS EVERY PUBLIC DESTINATION, AND THE HOST'S NETWORKS AND THE
+	// OPERATOR'S DENY LIST ARE REFUSED TO EVERY WORKSPACE (#1320), which only a process at
+	// VersionWorkspacePublic does, so none is placed below it (alloc.WorkspaceWireVersion). A
+	// start whose host's process went older since waits for one that is not when it carries
+	// what an older one would misread: a full level, started as a list of nothing, or a deny
+	// list, dropped leniently.
 	full := network.Level.Effective() == config.EgressFull
 	deny := c.denied()
-	needsPublicWire := c.egressWire(network) > 0
+	needsPublicWire := full || len(deny) > 0
 
 	body := nodeapi.WorkspaceCommand{
 		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
@@ -975,8 +977,9 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		body.Clone, noClone = cloneFor(ws, target, proved)
 	}
 
-	// A RESUMED CREATE GOES ONLY TO A PROCESS AT ResumeWire, read again at its dispatch: one
-	// that registered older since the check above takes nothing.
+	// A RESUMED CREATE GOES ONLY TO A PROCESS AT ResumeWire, and a full or denied start only to
+	// one at VersionWorkspacePublic, read again at its dispatch: one that registered older since
+	// the checks above takes nothing.
 	minWire := 0
 	if ws.ConversationResumed && ws.State == workspace.StateCreating {
 		minWire = ResumeWire

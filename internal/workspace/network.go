@@ -50,11 +50,11 @@ func (n Network) checkRecorded() error {
 // the package managers' hosts where ceiling adds none, an entry no entry of ceiling covers
 // (under a full ceiling every one is), or a preview port ceiling does not name.
 func (n Network) Within(ceiling Network) error {
-	// A LIMITED LIST OF NOTHING, WITH NO PACKAGE MANAGERS, REACHES WHAT NONE DOES: within a none
-	// ceiling, as a network written before levels with an empty list is.
-	reachesNothing := n.Level.Effective() == config.EgressLimited && len(n.Allow) == 0 && !n.PackageManagers
+	// A NETWORK WRITTEN BEFORE LEVELS WITH AN EMPTY LIST REACHES WHAT NONE DOES, and stays within
+	// a none ceiling; one that names its level is held to it as named.
+	legacyNothing := n.Level == "" && len(n.Allow) == 0 && !n.PackageManagers
 
-	if !n.Level.Within(ceiling.Level) && !(reachesNothing && ceiling.Level.Valid()) {
+	if !n.Level.Within(ceiling.Level) && (!legacyNothing || !ceiling.Level.Valid()) {
 		return fmt.Errorf("level %s reaches further than server.workspaces.network.egress's level %s",
 			n.Level.Effective(), ceiling.Level.Effective())
 	}

@@ -183,7 +183,8 @@ func TestShowReadsTheAgentsHostsAsTheStartDoes(t *testing.T) {
 	}
 
 	if lines := agentHostsOf(ctx, a, full, configured); len(lines) != 1 ||
-		!strings.Contains(lines[0], "its recorded network is wider than server.workspaces.network now") {
+		!strings.Contains(lines[0], "its recorded network is wider than server.workspaces.network now") ||
+		!strings.Contains(lines[0], "level full reaches further than") {
 		t.Errorf("a full workspace under a limited configuration is shown as %q", lines)
 	}
 }

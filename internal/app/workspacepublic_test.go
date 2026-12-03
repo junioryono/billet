@@ -33,6 +33,9 @@ func TestAFullWorkspaceIsPlacedAndStartedOnlyWhereItIsApplied(t *testing.T) {
 	}
 
 	// THE ONLY HOST IS REGISTERED BELOW IT: nothing is placed.
+	registerAt(t, a, wire, nodeapi.VersionWorkspacePublic-1)
+	passes(t, ctl, 2)
+
 	if ws, err := create("early"); !errors.Is(err, alloc.ErrNoCapacity) {
 		t.Fatalf("a full workspace on a host below wire %d answered %+v (%v), want no capacity",
 			nodeapi.VersionWorkspacePublic, ws, err)

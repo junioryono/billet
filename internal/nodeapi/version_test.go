@@ -198,20 +198,17 @@ func TestBarrierVersionsAgree(t *testing.T) {
 		t.Errorf("nodeapi.VersionWorkspaceSuspends = %d, alloc.SuspendsWireVersion = %d: a host between the two "+
 			"would be placed a suspend it is never sent", VersionWorkspaceSuspends, alloc.SuspendsWireVersion)
 	}
-	if VersionTokenReceiver != alloc.WorkspaceWireVersion || VersionWorkspaceSecrets > alloc.WorkspaceWireVersion {
-		t.Errorf("nodeapi.VersionTokenReceiver = %d, VersionWorkspaceSecrets = %d, alloc.WorkspaceWireVersion = %d: "+
-			"a host below the first would be placed a workspace it could never give its token, and one below the "+
-			"second one it could never give its secrets", VersionTokenReceiver, VersionWorkspaceSecrets,
-			alloc.WorkspaceWireVersion)
+	if VersionWorkspacePublic != alloc.WorkspaceWireVersion || VersionTokenReceiver > alloc.WorkspaceWireVersion ||
+		VersionWorkspaceSecrets > alloc.WorkspaceWireVersion {
+		t.Errorf("nodeapi.VersionWorkspacePublic = %d, VersionTokenReceiver = %d, VersionWorkspaceSecrets = %d, "+
+			"alloc.WorkspaceWireVersion = %d: a host below the first would be placed a workspace that reaches its "+
+			"host's networks, one below the second a workspace it could never give its token, and one below the "+
+			"third one it could never give its secrets", VersionWorkspacePublic, VersionTokenReceiver,
+			VersionWorkspaceSecrets, alloc.WorkspaceWireVersion)
 	}
 	if VersionBrowserSessions != alloc.BrowserWireVersion {
 		t.Errorf("nodeapi.VersionBrowserSessions = %d, alloc.BrowserWireVersion = %d: a host between the two "+
 			"would be placed a browser session it is never sent", VersionBrowserSessions, alloc.BrowserWireVersion)
-	}
-	if VersionWorkspacePublic != alloc.PublicWireVersion {
-		t.Errorf("nodeapi.VersionWorkspacePublic = %d, alloc.PublicWireVersion = %d: a full workspace would be "+
-			"placed on a node that applies its empty list as a list of nothing", VersionWorkspacePublic,
-			alloc.PublicWireVersion)
 	}
 
 	if VersionBrowserContexts != alloc.ContextWireVersion {

@@ -421,17 +421,6 @@ func configuredHome(h *config.HomesConfig) string {
 // nothing of its repository.
 const ResumeWire = max(nodeapi.VersionHomes, nodeapi.VersionWorkspaceClone)
 
-// egressWire is the oldest node wire a start of a workspace with network is placed on and
-// dispatched at for its egress (#1320): a full one's, or any while the configuration denies
-// networks, only where every public destination and a deny list are applied.
-func (c *Requests) egressWire(network workspace.Network) int {
-	if network.Level.Effective() == config.EgressFull || len(c.denied()) > 0 {
-		return alloc.PublicWireVersion
-	}
-
-	return 0
-}
-
 // denied is server.workspaces.network.egress.deny, none for a controller with no network.
 func (c *Requests) denied() []string {
 	if c.cfg == nil || c.cfg.Network == nil {
@@ -844,7 +833,7 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
 		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner, Network: network, Ref: req.Ref,
 		Conversation: req.Resume, ConversationResumed: req.Resume != "",
-		MinWire:    max(resumeWire(req.Resume), c.egressWire(network)),
+		MinWire:    resumeWire(req.Resume),
 		ResumeHome: req.resumeHome,
 	})
 

@@ -1,6 +1,7 @@
 package nodeplane
 
 import (
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -70,9 +71,31 @@ func TestAFullEgressOrADenyListGoesOnlyToAProcessThatAppliesIt(t *testing.T) {
 				cmd.Kind, took, err)
 		}
 
-		if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") {
-			t.Fatalf("%s: the launch an older process was not handed answered %+v, want not delivered", name, res)
+		if res := <-answered; res.OK || !strings.Contains(res.Error, fmt.Sprintf("this command needs %d",
+			nodeapi.VersionWorkspacePublic)) {
+			t.Fatalf("%s: the launch an older process was not handed answered %+v, want it refused for its wire",
+				name, res)
 		}
+	}
+
+	// THE CONTROL: a launch carrying neither goes to the older process, so the refusals above are
+	// the fields' doing.
+	plain := launches["denied"]
+	plain.Network = &nodeapi.WorkspaceNetwork{Allow: []string{"a.example.com"}, PreviewPorts: []uint16{}}
+	answered := send(plain)
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "older")
+	if err != nil || !took || cmd.Workspace == nil {
+		t.Fatalf("a plain launch was not handed to a process below wire %d: %+v, %t, %v",
+			nodeapi.VersionWorkspacePublic, cmd, took, err)
+	}
+
+	if err := p.Result("n1", "older", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the plain launch answered %+v", res)
 	}
 
 	register(nodeapi.VersionWorkspacePublic, "current")

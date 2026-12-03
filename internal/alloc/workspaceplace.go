@@ -6,7 +6,6 @@ import (
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/state"
-	"github.com/junioryono/billet/internal/workspace"
 )
 
 // WorkspacesWireVersion is the oldest wire a node runs workspaces and golden builds
@@ -14,20 +13,24 @@ import (
 // because nodeapi imports this package. A test holds the two equal.
 const WorkspacesWireVersion = 52
 
-// WorkspaceWireVersion is the oldest wire a workspace's VMM is placed on: the first
-// whose node hands its repository token to the guest's root receiver, never its
-// metadata (nodeapi.VersionTokenReceiver, #1191, mirrored for the same reason and held
-// equal by the same test), above the first that takes the workspace's secrets (67,
+// WorkspaceWireVersion is the oldest wire a workspace's VMM is placed on, forked, suspended
+// and resumed: the first whose node refuses every workspace, whatever its level, the networks
+// its host is on and the operator's deny list, and applies a full one's every public
+// destination (nodeapi.VersionWorkspacePublic, #1320, mirrored for the same reason and held
+// equal by the same test), above the first that hands its repository token to the guest's
+// root receiver, never its metadata (80, #1191), the first that takes the workspace's secrets (67,
 // #1008), the first that takes its repository token, at its start and renewed (65), the
 // first that never answers a start refused for its store as one that started nothing
 // (64), claims its checkout only in the store it names (62), holds a fork's network
 // (61), proves it (59) and carries its network (58). An older node would start a
-// workspace whose token would reach its guest's metadata, or that could never be given
+// workspace that reaches its host's LAN where the LAN's addresses are public, drop its
+// deny list, or start a full one reaching nothing; one whose token would reach its guest's
+// metadata, or that could never be given
 // its secrets or a token, fail a create whose checkout an earlier attempt attached, claim
 // a checkout in a store the ledger does not name, let a fork reach the network before its
 // proof, or release it unproved. A golden build boots, and is placed from
 // WorkspacesWireVersion.
-const WorkspaceWireVersion = 79
+const WorkspaceWireVersion = 81
 
 // WorkspaceRecoveryWireVersion is the oldest wire a node may register at on a host
 // holding a workspace's VMM: the first that recovers one as the ledger says, its
@@ -40,32 +43,6 @@ const WorkspaceWireVersion = 79
 // running there goes without its renewal, so it has none once its token's hour is out,
 // and a start of one there, never sent or with its answer lost, waits.
 const WorkspaceRecoveryWireVersion = 64
-
-// PublicWireVersion is the oldest wire a workspace whose egress is full is placed on
-// (nodeapi.VersionWorkspacePublic, mirrored and held equal by the same test, #1320): an
-// older node would apply its empty list as a list of nothing.
-const PublicWireVersion = 81
-
-// egressWire is the oldest wire a workspace with network is placed, resumed or suspended on for
-// its egress: PublicWireVersion for a full one, which no older node applies (#1320).
-func egressWire(network workspace.Network) int {
-	if network.Level.Effective() == config.EgressFull {
-		return PublicWireVersion
-	}
-
-	return 0
-}
-
-// recordedEgressWire is egressWire for a network as the ledger records it; one that does not
-// read asks nothing more, since everything that starts it refuses it.
-func recordedEgressWire(raw string) int {
-	n, err := workspace.ParseNetwork(raw)
-	if err != nil {
-		return 0
-	}
-
-	return egressWire(n)
-}
 
 // BrowserWireVersion is the oldest wire a browser session's VMM is placed on, and a node
 // may register at on a host holding one: the first that runs a browser session and

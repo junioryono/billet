@@ -45,10 +45,18 @@ func (p *Policy) WithDeny(prefixes []netip.Prefix) (*Policy, error) {
 		return nil, fmt.Errorf("egress: a deny list of %d networks, over the %d one may have", len(prefixes), MaxDeny)
 	}
 
-	for _, pr := range prefixes {
+	for i, pr := range prefixes {
 		if !pr.IsValid() || !pr.Addr().Is4() || pr != pr.Masked() {
 			return nil, fmt.Errorf("egress: %s is not an IPv4 network", pr)
 		}
+
+		if slices.Contains(prefixes[:i], pr) {
+			return nil, fmt.Errorf("egress: a deny list names %s twice", pr)
+		}
+	}
+
+	if err := denyCoversStorage(prefixes, p.storage); err != nil {
+		return nil, err
 	}
 
 	q := *p
@@ -56,6 +64,23 @@ func (p *Policy) WithDeny(prefixes []netip.Prefix) (*Policy, error) {
 	slices.SortFunc(q.deny, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
 
 	return &q, nil
+}
+
+// denyCoversStorage refuses a deny list that shares an address with a storage network: the
+// storage network is reached on Ceph's ports before any refusal, so a deny list covering it
+// would say a network is refused that a workspace with a home still reaches. Such a start is
+// refused, naming both, rather than run reaching what its operator denied.
+func denyCoversStorage(deny, storage []netip.Prefix) error {
+	for _, d := range deny {
+		for _, s := range storage {
+			if d.Overlaps(s) {
+				return fmt.Errorf("egress: the deny list's %s covers %s, the storage network a workspace's home is "+
+					"reached on; take it off the deny list or keep the home's storage elsewhere", d, s)
+			}
+		}
+	}
+
+	return nil
 }
 
 // Deny is the operator's deny list this policy refuses, nil for none.
@@ -167,6 +192,10 @@ func (p *Policy) WithStorage(prefixes []netip.Prefix) (*Policy, error) {
 	}
 
 	slices.SortFunc(keep, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+
+	if err := denyCoversStorage(p.deny, keep); err != nil {
+		return nil, err
+	}
 
 	q := *p
 	q.storage = keep

@@ -302,7 +302,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return c.runs && n.wire >= max(WorkspaceWireVersion, req.MinWire, egressWire(req.Network)) &&
+				return c.runs && n.wire >= max(WorkspaceWireVersion, req.MinWire) &&
 					n.provider == golden.Provider &&
 					c.store == golden.StoreID && matching[n.name] && (golden.Shared || present[n.name]) &&
 					(req.ForkedFrom == "" || c.forks)
@@ -594,7 +594,7 @@ func (a *Allocator) requestWorkspace(ctx context.Context, id string, req workspa
 				}
 
 				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace",
-					int64(max(WorkspaceWireVersion, recordedEgressWire(ws.Network)))); err != nil {
+					WorkspaceWireVersion); err != nil {
 					return err
 				}
 			}
@@ -1175,9 +1175,8 @@ func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (w
 
 		// AND AGAIN WHERE THE GENERATION WOULD BE MADE, in its transaction: a host that
 		// registered since the request saying it no longer suspends is asked nothing; nor is one
-		// that could not resume it, a full workspace's below PublicWireVersion (#1320).
-		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace",
-			int64(max(WorkspaceWireVersion, recordedEgressWire(ws.Network)))); err != nil {
+		// that could not resume it, below WorkspaceWireVersion (#1320).
+		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", WorkspaceWireVersion); err != nil {
 			return err
 		}
 
@@ -1361,8 +1360,7 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return matches && c.runs && c.suspends && n.wire >= max(WorkspaceWireVersion,
-					recordedEgressWire(ws.Network)) && n.name == gen.Node &&
+				return matches && c.runs && c.suspends && n.wire >= WorkspaceWireVersion && n.name == gen.Node &&
 					n.provider == golden.Provider && c.store == gen.StoreID
 			})
 		if err != nil {

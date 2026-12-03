@@ -262,6 +262,11 @@ type binding struct {
 	storageClosed bool
 	// local is every address this host answers on, with its network.
 	local []netip.Prefix
+	// err says a workspace's refusal or a public guest's list could not be made from the host's
+	// networks: rules written from what is left would refuse less, so none are.
+	err error
+	// from is the host's networks the binding was made from.
+	from hostNets
 	// fresh says the rules are a new guest's, not a running one's put back: its list starts
 	// from nothing, whatever sets an earlier guest of its key left behind.
 	fresh bool
@@ -449,6 +454,8 @@ func attachScript(b binding) string {
 		// resets the connect at once and records it as this workspace's refusal. A name the guest
 		// resolves to one of them is refused here too, after its list admitted the address.
 		if b.kind == Routed {
+			// A BINDING WITH NO REFUSAL IS A PROBE'S: install refuses a workspace's that came to
+			// none (binding.err), so the internal ranges stand in only for rules nothing runs.
 			refuse := b.refuse
 			if len(refuse) == 0 {
 				for _, raw := range workspacenet.InternalRanges() {

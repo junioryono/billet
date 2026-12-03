@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -115,8 +116,13 @@ type attached struct {
 	// (binding.derived), which a sweep compares with the host's networks as they are now
 	// (#1320). Read and written under the lifecycle lock.
 	applied string
-	// closeWhole says a quarantine closes it whole, not only its DNS: a public guest a
-	// process cannot serve (#1320).
+	// nets are the host's networks its rules were last written from, and netsKnown whether they
+	// were: what a sweep or a reinstall writes them from when the host's networks cannot be read
+	// now, which refuses what was refused before. Under the lifecycle lock.
+	nets      hostNets
+	netsKnown bool
+	// closeWhole says a quarantine closes it whole, not only its DNS: a workspace a process
+	// cannot serve, whose refusal of the host's networks no process would follow (#1320).
 	closeWhole bool
 
 	// fwd and rec are nil for rules found with no way to serve them.
@@ -1044,6 +1050,23 @@ func (h *Host) restoreFrom(ctx context.Context, file attachmentFile) bool {
 	}
 
 	if err != nil {
+		// A LISTED GUEST IS CLOSED, NEVER LEFT OPEN: its drop needs nothing that failed.
+		if attachment.Interface != "" && file.Listed {
+			if _, closeErr := h.nft(ctx, baseScript()+closedScript(file.Key, attachment.Interface, attachment.Kind),
+				"-f", "-"); closeErr != nil {
+				h.log.Error("could not put a running guest's network rules back, nor close it, so a listed one "+
+					"runs open; this is tried again at the next recovery", "guest", file.Key, "error",
+					errors.Join(err, closeErr))
+
+				return false
+			}
+
+			h.log.Error("could not put a running guest's network rules back, so it is closed until they are; this "+
+				"is tried again at the next recovery", "guest", file.Key, "error", err)
+
+			return false
+		}
+
 		h.log.Error("could not put a running guest's network rules back, so a listed one runs open and an open "+
 			"routed one resolves nothing; this is tried again at the next recovery", "guest", file.Key, "error", err)
 
@@ -1113,32 +1136,47 @@ func (h *Host) verify(ctx context.Context) {
 	}
 
 	held, err := h.readRules(ctx)
-	if err == nil {
-		var local hostNets
-		if local, err = h.networks(); err == nil {
-			for _, a := range guests {
-				switch {
-				case a.fwd == nil:
-					if !held.keepsOff(a.Key, a.Interface, a.Kind, a.mark) {
-						h.closeOff(ctx, a)
-					}
-				case !held.enforces(a.binding(local)):
-					h.reinstall(ctx, a)
-				case a.listed && a.Kind == Routed && a.binding(local).derived() != a.applied:
-					// THE HOST'S NETWORKS CHANGED since a workspace's rules were written: written
-					// again, so a network it joined is refused, and never inside a public range.
-					h.rewrite(ctx, a, local)
-				case a.storageOff:
-					h.reopenStorage(ctx, a, local)
-				}
-			}
+	if err != nil {
+		h.log.Warn("could not read this node's firewall rules, so whether its guests' lists are in force "+
+			"is not known; this is asked again at the next sweep", "error", err)
 
-			return
-		}
+		return
 	}
 
-	h.log.Warn("could not read this node's firewall rules, so whether its guests' lists are in force "+
-		"is not known; this is asked again at the next sweep", "error", err)
+	// THE HOST'S NETWORKS, which only a rewrite and a storage network given back need now: one
+	// that cannot be read stops those, never the repair of rules a flush took, which is written
+	// from the networks they were written from.
+	local, netsErr := h.networks()
+	if netsErr != nil {
+		h.log.Warn("could not read this host's networks, so whether a workspace's refusal still covers them is "+
+			"not known; rules that are gone are put back as they were, and this is asked again at the next sweep",
+			"error", netsErr)
+	}
+
+	for _, a := range guests {
+		was := local
+		if netsErr != nil {
+			was = a.nets
+		}
+
+		switch {
+		case a.fwd == nil:
+			if !held.keepsOff(a.Key, a.Interface, a.Kind, a.mark) {
+				h.closeOff(ctx, a)
+			}
+		case netsErr != nil && !a.netsKnown:
+		case !held.enforces(a.binding(was)):
+			h.reinstall(ctx, a)
+		case netsErr != nil:
+		case a.listed && a.Kind == Routed && a.binding(local).derived() != a.applied:
+			// THE HOST'S NETWORKS CHANGED since a workspace's rules were written, or nft could not
+			// say they were: written again, so a network it joined is refused, and never inside a
+			// public range.
+			h.rewrite(ctx, a, local)
+		case a.storageOff:
+			h.reopenStorage(ctx, a, local)
+		}
+	}
 }
 
 // reopenStorage gives a running guest whose rules refuse its storage network the
@@ -1167,27 +1205,24 @@ func (h *Host) reopenStorage(ctx context.Context, a *attached, local hostNets) {
 // binding is what a served guest's rules are made from, local as read now. A workspace's
 // refusal is the internal ranges, the host's own networks and its deny list; a public guest's
 // prefixes are every public destination but the host's own networks. Ranges that cannot be made
-// leave a workspace refusing the internal ranges alone and a public guest reaching nothing but
-// what every guest does: an attach reads them first, and refuses.
+// are the binding's err, which install refuses, since rules written without them would refuse
+// less than they must.
 func (a *attached) binding(local hostNets) binding {
 	b := binding{
 		key: a.Key, iface: a.Interface, kind: a.Kind, gateway: a.gateway, mark: a.mark, port: a.fwd.port,
 		listed: a.listed, prefixes: a.policy.prefixes, storage: a.policy.Storage(), storageClosed: a.storageOff,
-		local: local.addrs, public: a.policy.IsPublic(),
+		local: local.addrs, public: a.policy.IsPublic(), from: local,
 	}
 
 	if a.Kind == Routed && b.listed {
-		if refuse, err := workspacenet.RefusedRanges(local.onLink(), a.policy.Deny()); err == nil {
-			b.refuse = refuse
+		b.refuse, b.err = workspacenet.RefusedRanges(local.onLink(), a.policy.Deny())
+		if b.err == nil && len(b.refuse) == 0 {
+			b.err = errors.New("egress: a workspace's refusal came to nothing")
 		}
 	}
 
-	if b.public {
-		b.prefixes = nil
-
-		if ranges, err := workspacenet.PublicRanges(local.onLink()); err == nil {
-			b.prefixes = ranges
-		}
+	if b.public && b.err == nil {
+		b.prefixes, b.err = workspacenet.PublicRanges(local.onLink())
 	}
 
 	return b
@@ -1199,19 +1234,33 @@ func (b binding) derived() string {
 	return fmt.Sprint(b.refuse, b.public, b.prefixes)
 }
 
-// install writes a guest's rules from b, and remembers what of them the host's networks decided.
-// A PUBLIC GUEST IS A WORKSPACE'S ALONE, on every path that writes one, an adoption's among them.
+// install writes a guest's rules from b, and remembers what of them the host's networks decided
+// and the networks it read. A PUBLIC GUEST AND A DENY LIST ARE A WORKSPACE'S ALONE, on every path
+// that writes one, an adoption's among them.
 func (h *Host) install(ctx context.Context, a *attached, b binding) error {
 	if b.public && b.kind != Routed {
 		return fmt.Errorf("egress: %s is a %s guest, and only a workspace's egress is every public destination",
 			b.key, b.kind)
 	}
 
+	if len(a.policy.Deny()) > 0 && b.kind != Routed {
+		return fmt.Errorf("egress: %s is a %s guest, and a deny list is a workspace's", b.key, b.kind)
+	}
+
+	if b.err != nil {
+		return b.err
+	}
+
+	// WHAT IS IN FORCE IS UNKNOWN UNTIL NFT SAYS IT COMMITTED: nft can fail after the kernel took
+	// the script, so a failure leaves nothing a sweep may take for written.
+	a.applied = ""
+
 	if _, err := h.nft(ctx, baseScript()+attachScript(b), "-f", "-"); err != nil {
 		return err
 	}
 
 	a.applied = b.derived()
+	a.nets, a.netsKnown = b.from, true
 
 	return nil
 }
@@ -1422,8 +1471,13 @@ func (h *Host) reinstall(ctx context.Context, a *attached) {
 	}
 
 	// READ NOW: a guest on the other bridge reaches the node's cache across the host, on an
-	// address that may have changed since it was launched.
+	// address that may have changed since it was launched. Networks that cannot be read now are
+	// the ones its rules were written from, which refuse what they refused.
 	local, err := h.networks()
+	if err != nil && a.netsKnown {
+		local, err = a.nets, nil
+	}
+
 	if err == nil {
 		err = h.install(ctx, a, a.binding(local))
 	}
@@ -2589,11 +2643,18 @@ func (h *Host) quarantine(ctx context.Context, a *attached) {
 	script := baseScript()
 
 	if !validMark(a.mark) || a.closeWhole {
-		script += closedScript(a.Key, a.Interface, a.Kind)
-
+		// A MARK THAT CANNOT BE TAKEN STILL CLOSES THE GUEST: its drop needs none, and goes in on
+		// its own rather than leave the rules it had in force.
 		if !h.ensureMark(a) {
+			if _, err := h.nft(ctx, script+closedScript(a.Key, a.Interface, a.Kind), "-f", "-"); err != nil {
+				h.log.Error("could not close a guest this process cannot serve, so the rules it had stay in force",
+					"guest", a.Key, "error", err)
+			}
+
 			return
 		}
+
+		script += closedScript(a.Key, a.Interface, a.Kind)
 	}
 
 	if _, err := h.nft(ctx, script+quarantineScript(a.Key, a.mark), "-f", "-"); err != nil {
@@ -2816,8 +2877,11 @@ func (h *Host) reconcileOne(ctx context.Context, a *attached, running bool) {
 		own, ownErr := h.recordOf(a.Key)
 
 		if h.takeFound(a) {
+			// A WORKSPACE WHOSE RECORD IS GONE MAY BE A PUBLIC ONE, whose rules reach every public
+			// address: closed whole.
 			h.mu.Lock()
 			a.listed, a.rec, a.unproved = true, newRecorder(true, true), ownErr != nil || !own
+			a.closeWhole = a.Kind == Routed
 			h.live[a.Key] = a
 
 			for _, iface := range a.interfaces() {
@@ -2890,11 +2954,12 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 			"guest", a.Key, "error", err)
 
 		// ITS REPORT SAYS WHAT ITS FILE DOES, open or listed, and that it is not the whole story.
-		// A PUBLIC GUEST IS CLOSED WHOLE: its rules reach every public address by its literal
-		// one, and a process that cannot serve it cannot write them again when the host's
-		// networks change.
+		// A LISTED WORKSPACE, AND A PUBLIC GUEST, IS CLOSED WHOLE: its rules refuse the host's
+		// networks as they were and a public one reaches every public address by its literal
+		// one, and a process that cannot serve it cannot write them again when they change.
 		h.mu.Lock()
-		a.listed, a.judged, a.closeWhole = file.Listed, true, file.Public
+		a.listed, a.judged = file.Listed, true
+		a.closeWhole = file.Public || (file.Listed && a.Kind == Routed)
 		if a.rec == nil {
 			a.rec = newRecorder(file.Listed, true)
 		}
@@ -2922,6 +2987,16 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 	// name its rules hold stays booked as theirs.
 	also := slices.DeleteFunc(a.interfaces(), func(iface string) bool { return iface == attachment.Interface })
 	attachment.Kind = a.Kind
+
+	// A PUBLIC POLICY AND A DENY LIST ARE A WORKSPACE'S, judged on the kind the kernel dispatches
+	// on before anything is written: its record stays as it was, which a reader on a routed
+	// dispatch still reads.
+	if attachment.Kind != Routed && (p.IsPublic() || len(p.Deny()) > 0) {
+		fail("serve", fmt.Errorf("egress: %s is recorded as a workspace and dispatched as a %s guest, and its "+
+			"public policy or deny list is a workspace's", a.Key, attachment.Kind))
+
+		return
+	}
 
 	gateway, err := h.gatewayOf(attachment)
 	if err != nil {
@@ -3203,6 +3278,18 @@ func parseRecord(data []byte, key string) (attachmentFile, error) {
 	if file.Schema == 1 && (file.Gateway != "" || file.Upstream != "") {
 		return attachmentFile{}, fmt.Errorf("egress: the policy file of %s is schema 1 and names a gateway or "+
 			"upstream", key)
+	}
+
+	// SCHEMA 3 IS READ STRICTLY: it is this billet's alone, so a field it does not have is a
+	// file this cannot read as it says.
+	if file.Schema == publicSchema {
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+
+		var strict attachmentFile
+		if err := dec.Decode(&strict); err != nil {
+			return attachmentFile{}, fmt.Errorf("egress: read the policy of %s: %w", key, err)
+		}
 	}
 
 	if (file.Schema == publicSchema) != (file.Public || len(file.Deny) > 0) {

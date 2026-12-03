@@ -135,7 +135,6 @@ func TestThePackageHostsAreNamesThatFitTheirReserve(t *testing.T) {
 			t.Errorf("package host %q is one every list reaches already", h)
 		}
 	}
-
 }
 
 // THE OPERATOR'S DENY LIST IS READ AND CHECKED (#1320): IPv4 networks with no host bits, once
@@ -165,6 +164,10 @@ func TestTheDenyListIsReadAndChecked(t *testing.T) {
 	many := make([]string, MaxEgressDeny+1)
 	for i := range many {
 		many[i] = fmt.Sprintf("198.51.%d.0/24", i)
+	}
+
+	if _, err := Load(writeConfig(t, with("    level: full\n    deny: ["+strings.Join(many[:MaxEgressDeny], ", ")+"]\n"))); err != nil {
+		t.Errorf("a deny list of exactly %d was refused: %v", MaxEgressDeny, err)
 	}
 
 	for name, c := range map[string]struct{ deny, want string }{
