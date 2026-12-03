@@ -1,0 +1,170 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// settlingProvider is a backend that reads a checkout and settles a home: SettleHome,
+// SyncHome and ResumeAgent answer what a test sets, and each records itself, before the
+// stop it comes before.
+type settlingProvider struct {
+	*checkoutProvider
+
+	settleErr, startErr error
+
+	mu   sync.Mutex
+	acts []string
+}
+
+func (p *settlingProvider) note(act string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.acts = append(p.acts, act)
+}
+
+func (p *settlingProvider) SettleHome(context.Context, string) error {
+	p.note("settle")
+
+	return p.settleErr
+}
+
+func (p *settlingProvider) SyncHome(context.Context, string) error {
+	p.note("sync")
+
+	return p.settleErr
+}
+
+func (p *settlingProvider) ResumeAgent(context.Context, string) error {
+	p.note("resume-agent")
+
+	return p.startErr
+}
+
+func (p *settlingProvider) DestroySaved(ctx context.Context, instance string) (provider.Teardown, error) {
+	p.note("destroy-saved")
+
+	return p.checkoutProvider.DestroySaved(ctx, instance)
+}
+
+func (p *settlingProvider) Destroy(ctx context.Context, id string) (provider.Teardown, error) {
+	p.note("destroy")
+
+	return p.checkoutProvider.Destroy(ctx, id)
+}
+
+func (p *settlingProvider) done() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return strings.Join(p.acts, ",")
+}
+
+// settlingRunner is a runner over a settling backend, whose homes are let go of by a
+// recorder, for one workspace's VMM.
+func settlingRunner(t *testing.T, p *settlingProvider, compute string) *Runner {
+	t.Helper()
+
+	a, host := newAllocatorWithHost(t)
+	ledger := workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}
+	records := filepath.Join(t.TempDir(), "homes")
+
+	return New(ledger, host, &fakeJIT{setID: 7}, p, nil,
+		WithHomes(map[string]HomeAttacher{config.HomesCephFS: &recordingHomes{records: records}}, records))
+}
+
+// A WORKSPACE'S HOME IS SETTLED BEFORE ITS VMM IS STOPPED, AND SAID SO (#1316): a destroy
+// naming its home asks the guest to settle it, then destroys, and answers settled on the
+// guest's word or unsettled by its reason; one naming no home asks nothing; a removal
+// settles before its freeze, and one then refused starts the agent again, or says it could
+// not.
+func TestAWorkspacesHomeIsSettledBeforeItsVMMIsStopped(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		kind              nodeapi.CommandKind
+		home              bool
+		settleErr         error
+		startErr          error
+		saved             error
+		acts              string
+		settled           bool
+		unsettled         string
+		agentNotRestarted bool
+	}{
+		"a destroy, settled": {kind: nodeapi.CommandWorkspaceDestroy, home: true, acts: "settle,destroy",
+			settled: true},
+		"a destroy, unsettled": {kind: nodeapi.CommandWorkspaceDestroy, home: true,
+			settleErr: &provider.HomeUnsettled{Why: provider.UnsettledSync}, acts: "settle,destroy",
+			unsettled: provider.UnsettledSync},
+		"a destroy naming no home": {kind: nodeapi.CommandWorkspaceDestroy, acts: "destroy"},
+		"a removal carried out": {kind: nodeapi.CommandWorkspaceDestroySaved, home: true,
+			acts: "settle,destroy-saved", settled: true},
+		"a removal refused, its agent started again": {kind: nodeapi.CommandWorkspaceDestroySaved, home: true,
+			saved: provider.ErrCheckoutUnsaved, acts: "settle,destroy-saved,resume-agent"},
+		"a removal refused, its agent not started again": {kind: nodeapi.CommandWorkspaceDestroySaved, home: true,
+			saved: provider.ErrCheckoutUnread, startErr: errors.New("failed"),
+			acts: "settle,destroy-saved,resume-agent", agentNotRestarted: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			fake, compute := aWorkspaceVMM()
+			p := &settlingProvider{checkoutProvider: &checkoutProvider{fakeProvider: fake, saved: tc.saved},
+				settleErr: tc.settleErr, startErr: tc.startErr}
+			r := settlingRunner(t, p, compute)
+
+			cmd := nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderDocker}
+			if tc.home {
+				cmd.Home = aNamedHome()
+			}
+
+			res := r.WorkspaceCommand(t.Context(), tc.kind, cmd, false)
+			if !res.OK {
+				t.Fatalf("answered %s", res.Error)
+			}
+
+			if got := p.done(); got != tc.acts {
+				t.Fatalf("asked the backend %q, want %q", got, tc.acts)
+			}
+
+			if res.Workspace.HomeSettled != tc.settled || res.Workspace.HomeUnsettled != tc.unsettled ||
+				res.Workspace.AgentNotRestarted != tc.agentNotRestarted {
+				t.Fatalf("answered settled %v unsettled %q agent not restarted %v, want %v %q %v",
+					res.Workspace.HomeSettled, res.Workspace.HomeUnsettled, res.Workspace.AgentNotRestarted,
+					tc.settled, tc.unsettled, tc.agentNotRestarted)
+			}
+		})
+	}
+}
+
+// A BACKEND THAT CANNOT SETTLE A HOME IS TOO OLD TO: its stop goes ahead, and says so.
+func TestABackendThatCannotSettleAHomeIsTooOld(t *testing.T) {
+	t.Parallel()
+
+	fake, compute := aWorkspaceVMM()
+	cp := &checkoutProvider{fakeProvider: fake}
+
+	a, host := newAllocatorWithHost(t)
+	ledger := workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}
+	records := filepath.Join(t.TempDir(), "homes")
+	r := New(ledger, host, &fakeJIT{setID: 7}, cp, nil,
+		WithHomes(map[string]HomeAttacher{config.HomesCephFS: &recordingHomes{records: records}}, records))
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDestroy,
+		nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderDocker, Home: aNamedHome()}, false)
+	if !res.OK || !res.Workspace.Stopped || res.Workspace.HomeUnsettled != provider.UnsettledTooOld {
+		t.Fatalf("a destroy on a backend that settles nothing answered %+v (%s), want stopped and too old",
+			res.Workspace, res.Error)
+	}
+}
