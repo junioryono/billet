@@ -128,6 +128,10 @@ type computeTokens struct {
 	// receiver, so no token is minted for it again.
 	provedAt         time.Time
 	tokenUnsupported bool
+	// setOwed says GitHub proved the owner while the compute's node could carry no set (below
+	// the secrets' wire), so the set its guest is owed was never sent: it is proved and sent
+	// as soon as the node can carry one, never only at the next proof (#1380).
+	setOwed bool
 }
 
 // pendingRevocation is a token GitHub has not confirmed revoked, asked again at
@@ -436,6 +440,10 @@ func (c *Controller) mint(ctx context.Context, ws workspace.Workspace, cmp works
 		st.live = append(st.live, liveToken{tok: tok})
 		st.retryAt, st.failures = time.Time{}, 0
 
+		// THE MINT PROVED THE OWNER NOW: a dispatched start's renewal, which reads the same
+		// record, asks GitHub again only on the token's cadence from here (#1380).
+		st.provedAt = now
+
 		// GITHUB'S LATEST WORD IS NOW A PROOF: no refused owner's removal is owed or sent from
 		// here, whether or not this token reaches the guest (#1008), and the ledger's
 		// refusal is cleared at the proof, not at the token's delivery, so a successor
@@ -506,20 +514,24 @@ func (c *Controller) proveWithoutToken(ctx context.Context, ws workspace.Workspa
 	}
 
 	// A REFUSAL KNOWN: its removal is carried on, at its own pace, and asked at most once a
-	// pass, whatever the proof below says.
+	// pass, whatever the proof below says. ONE THAT FAILS NEVER SKIPS A DUE PROOF (#1380): the
+	// proof is asked all the same, a fresh one cancelling the debt and an unanswered one
+	// keeping it, and the removal's failure is answered beside whatever the proof brings.
 	withdrew := false
 
-	if st.refused || (st.withdrawOwed && !st.owedFromLedger) {
-		if err := c.withdrawSecrets(ctx, ws, cmp, target, st); err != nil {
-			return err
-		}
+	var withdrawErr error
 
-		withdrew = true
+	if st.refused || (st.withdrawOwed && !st.owedFromLedger) {
+		withdrawErr, withdrew = c.withdrawSecrets(ctx, ws, cmp, target, st), true
 	}
 
-	if now.Before(st.retryAt) ||
-		(!st.provedAt.IsZero() && now.Before(st.provedAt.Add(time.Hour-github.RepositoryTokenRenewal))) {
-		return nil
+	// A SET OWED SINCE A PROOF ITS NODE COULD NOT CARRY is due as soon as the node can carry
+	// it, whatever the cadence says.
+	setDue := deliver && st.setOwed && target.Wire >= nodeapi.VersionWorkspaceSecrets
+
+	if now.Before(st.retryAt) || (!setDue && !st.provedAt.IsZero() &&
+		now.Before(st.provedAt.Add(time.Hour-github.RepositoryTokenRenewal))) {
+		return withdrawErr
 	}
 
 	proveCtx, cancel := context.WithTimeout(ctx, tokenMintBound)
@@ -540,7 +552,14 @@ func (c *Controller) proveWithoutToken(ctx context.Context, ws workspace.Workspa
 		if !deliver {
 			st.failures = 0
 
-			return nil
+			return withdrawErr
+		}
+
+		// A NODE THAT CAN CARRY NO SET is owed it: sent once it can (setDue above).
+		if c.secrets != nil && target.Wire < nodeapi.VersionWorkspaceSecrets {
+			st.setOwed, st.failures = true, 0
+
+			return withdrawErr
 		}
 
 		// THE SECRETS RIDE THE PROOF (#1008), as they ride a token's: GitHub proved the owner
@@ -556,12 +575,12 @@ func (c *Controller) proveWithoutToken(ctx context.Context, ws workspace.Workspa
 			st.failures++
 			st.provedAt, st.retryAt = time.Time{}, after.Add(st.wait(after))
 
-			return err
+			return errors.Join(withdrawErr, err)
 		}
 
-		st.failures = 0
+		st.failures, st.setOwed = 0, false
 
-		return nil
+		return withdrawErr
 	case why != "":
 		c.log.Warn("GitHub refused the owner of a workspace that is given no repository token; its secrets are "+
 			"removed", "workspace", ws.ID, "compute", cmp.ID, "repository", ws.Repository,
@@ -573,7 +592,7 @@ func (c *Controller) proveWithoutToken(ctx context.Context, ws workspace.Workspa
 		c.recordRefusal(ctx, ws, why)
 
 		if withdrew {
-			return nil
+			return withdrawErr
 		}
 
 		return c.withdrawSecrets(ctx, ws, cmp, target, st)
@@ -597,7 +616,7 @@ func (c *Controller) proveWithoutToken(ctx context.Context, ws workspace.Workspa
 			return c.withdrawSecrets(ctx, ws, cmp, target, st)
 		}
 
-		return nil
+		return withdrawErr
 	}
 }
 
@@ -1089,14 +1108,14 @@ func (c *Controller) renewTokens(ctx context.Context) error {
 		case cmp.Phase == workspace.PhaseRunning:
 			running = append(running, *cmp)
 		case cmp.Phase == workspace.PhaseLaunching:
-			// A START WHOSE ANSWER WAS LOST, ITS NODE BELOW THE RECEIVER'S WIRE SINCE (#1191):
-			// it is sent no start again there, and its guest may hold what the start carried,
-			// so its owner is proved in this rotation, on its allowance, whatever becomes of
-			// its start.
-			if t, ok := c.wire.WorkspaceTargetOf(cmp.Node); ok && t.Wire < nodeapi.VersionTokenReceiver &&
-				t.Wire >= nodeapi.VersionStartOnStore {
-				running = append(running, *cmp)
-			}
+			// A DISPATCHED START (#1380): its start was sent, so its guest may hold what the
+			// start carried, whatever became of the answer, and whatever its node speaks now.
+			// Its owner is proved in this rotation, on its allowance, and a removal it is owed is
+			// sent from here, never from whether its start can be sent again. Every launching
+			// compute is taken, a controller that started since included: one that knows
+			// nothing of what was sent assumes a set was, so it can owe one removal too many,
+			// never one too few.
+			running = append(running, *cmp)
 		}
 	}
 
@@ -1132,8 +1151,8 @@ func (c *Controller) renewTokens(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// renewToken is renewTokens for one running workspace compute, or one whose start may have
-// reached a node below the token's receiver's wire.
+// renewToken is renewTokens for one running workspace compute, or one whose start was sent
+// (a dispatched start, #1380).
 func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) error {
 	ws, err := c.alloc.Workspace(ctx, cmp.WorkspaceID)
 	if err != nil {
@@ -1197,11 +1216,12 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		}
 	}
 
-	// A START NOT KNOWN RUNNING IS PROVED HERE ONLY BELOW THE RECEIVER'S WIRE, and handed
-	// nothing but a removal: at the wire its start is asked again, minting.
+	// A DISPATCHED START NOT KNOWN RUNNING (#1380) is proved here at any wire, on the token's
+	// cadence counted from its start's mint, and handed nothing but a removal: its start,
+	// asked again, is what hands it a token and a set.
 	launching := ws.State != workspace.StateRunning
-	if launching && target.Wire >= nodeapi.VersionTokenReceiver {
-		return nil
+	if launching {
+		return c.proveWithoutToken(ctx, ws, cmp, target, st, false)
 	}
 
 	// A RUNNING GUEST ON A NODE BELOW THE RECEIVER'S WIRE IS MINTED AND HANDED NO TOKEN until
@@ -1211,7 +1231,7 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	// for as long as it runs. Its owner is still proved on the token's cadence, without a
 	// token, so one GitHub refuses keeps no secrets there (proveWithoutToken).
 	if target.Wire < nodeapi.VersionTokenReceiver || st.tokenUnsupported {
-		return c.proveWithoutToken(ctx, ws, cmp, target, st, !launching)
+		return c.proveWithoutToken(ctx, ws, cmp, target, st, true)
 	}
 
 	// AN OWNER GITHUB'S LATEST WORD REFUSED KEEPS NO SECRETS (#1008): removed until its

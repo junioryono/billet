@@ -1089,8 +1089,50 @@ func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Works
 // stopped once one was, through a process resumeOnlyWhereTold has just read at
 // ResumeWire, which can let go of what it was given.
 func (c *Controller) resumeWithoutClone(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute) error {
-	return c.endStart(ctx, cmp, fmt.Errorf("workspace %s resumes a conversation, and GitHub gave its owner no "+
-		"token for its repository, so its checkout could not be cloned for the conversation to go on in", ws.ID))
+	why := fmt.Errorf("workspace %s resumes a conversation, and GitHub gave its owner no token for its "+
+		"repository, so its checkout could not be cloned for the conversation to go on in", ws.ID)
+
+	// A START ALREADY SENT IS NEVER ENDED ON A REFUSAL (#1380): its guest may have cloned its
+	// checkout and started its agent before the answer was lost, and the refusal says
+	// nothing of that. Its owner's access is taken by the removal of its secrets and the
+	// revocation of its token (renewTokens); what the start became is its host's to say.
+	if cmp.Phase == workspace.PhaseLaunching {
+		return c.dispatchedStartAnswerLost(ctx, ws, cmp, why)
+	}
+
+	return c.endStart(ctx, cmp, why)
+}
+
+// dispatchedStartAnswerLost settles a create whose start was sent, its answer lost, that
+// must not be sent again (a resumed conversation its owner GitHub refused), by what its
+// host says now: a VMM executing is a start that ran, recorded running; one found stopped,
+// or none, is ended as endStart ends it.
+func (c *Controller) dispatchedStartAnswerLost(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
+	why error,
+) error {
+	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
+		return nil
+	}
+
+	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
+		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})
+	if err != nil || !res.OK {
+		return resultErr(res, err)
+	}
+
+	if !res.Workspace.Found || !res.Workspace.Running {
+		return c.endStart(ctx, cmp, why)
+	}
+
+	c.log.Warn("a resumed conversation's start ran though its owner was refused since; it goes on running, its "+
+		"secrets removed and given no token until GitHub proves its owner again", "workspace", ws.ID,
+		"compute", cmp.ID)
+
+	if _, err := c.alloc.MarkComputeRunning(ctx, cmp.ID, cmp.Epoch); err != nil {
+		return err
+	}
+
+	return c.alloc.FinishStart(ctx, ws.ID, ws.Epoch, cmp.ID)
 }
 
 // endStart ends a start that must not go ahead (a workspace whose recorded network the
