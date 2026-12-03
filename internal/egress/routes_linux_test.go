@@ -35,7 +35,7 @@ func routeMessage(kind uint16, flags uint16, family, dstLen, table, routeType ui
 	binary.NativeEndian.PutUint16(h[4:6], kind)
 	binary.NativeEndian.PutUint16(h[6:8], flags)
 
-	return append(h, body...)
+	return slices.Concat(h, body)
 }
 
 func route(dst string, dstLen uint8, table uint8, attrs ...[]byte) []byte {
@@ -69,7 +69,7 @@ func hop(attrs ...[]byte) []byte {
 	h := make([]byte, 8)
 	binary.NativeEndian.PutUint16(h[0:2], uint16(8+len(body)))
 
-	return append(h, body...)
+	return slices.Concat(h, body)
 }
 
 // THE NETWORKS A HOST REACHES DIRECTLY ARE ITS UNICAST ROUTES WITH NO GATEWAY, IN EVERY TABLE
