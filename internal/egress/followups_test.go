@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -46,7 +47,6 @@ func TestARemovalTakesOnlyWhatDispatchesToItsGuest(t *testing.T) {
 
 	f.mu.Lock()
 	f.guests = guestsMap(guestTap, "job_"+other)
-	f.ports = guestsMap(guestTap, "fwd_"+other)
 	f.bridgePorts = `{"nftables":[{"set":{"elem":["` + guestTap + `"]}}]}`
 	f.jobs = fmt.Sprintf(`{"nftables":[{"map":{"elem":[[%d,{"jump":{"target":"dns_%s"}}]]}}]}`, 0xb1e70042, guestKey)
 	f.mu.Unlock()
@@ -375,9 +375,20 @@ func TestAStateDirectoryTooLongForTheRecordIsRefused(t *testing.T) {
 	}
 
 	// EVERY COMPONENT ONE A FILESYSTEM ACCEPTS, so nothing but the record's bound refuses it.
-	long := "/" + strings.Repeat("d/", maxHolderRecord/2)
-	if err := CheckHolderRecord(long); err == nil {
-		t.Fatal("a state directory too long for the record was accepted")
+	// THE SHORTEST THAT THE WIDEST IDENTITY CANNOT NAME, which the holder's own record still can:
+	// the bound is the identity's, the wider of the two.
+	long := "/d"
+	for len(holderIDRecord(math.MaxInt32, long, dirID{dev: math.MaxUint64, ino: math.MaxUint64, known: true})) <=
+		maxHolderRecord {
+		long += "/d"
+	}
+
+	if len(holderRecord(math.MaxInt32, long)) > maxHolderRecord {
+		t.Fatalf("the holder's record cannot name %d bytes either, so this proves nothing", len(long))
+	}
+
+	if err := CheckHolderRecord(long); err == nil || !strings.Contains(err.Error(), "too long to name") {
+		t.Fatalf("a state directory too long for the identity's record = %v, want it too long to name", err)
 	}
 
 	e := exclusion{path: filepath.Join(t.TempDir(), "egress.lock")}
@@ -477,8 +488,18 @@ func TestADetachThatCannotReadItsStateDirectoryRemovesNothingFound(t *testing.T)
 	f := newFakeNft()
 	aFoundGuest(f, 0xb1e70009)
 
-	h := aHost(t, f)
+	// ITS DEVICE THERE AT THE START, so the rules stay found, and GONE BY THE DETACH, so the
+	// record that cannot be read is all that refuses.
+	var gone atomic.Bool
+
+	h := aHost(t, f, WithLinkProbe(func(string) (bool, error) { return !gone.Load(), nil }))
 	h.Prepare(t.Context())
+
+	if h.foundOnStart[guestKey] == nil {
+		t.Fatal("the rules were not found, so this proves nothing")
+	}
+
+	gone.Store(true)
 
 	before := len(deletesIn(f))
 
@@ -590,6 +611,8 @@ func TestAMarkAnotherGuestStillUsesIsKept(t *testing.T) {
 	f.mu.Unlock()
 
 	h.Detach(t.Context(), guestKey)
+
+	scriptWith(t, f, fmt.Sprintf("delete element ip billet_egress_nat jobs { %#x }", mark))
 
 	if slices.Contains(f.forgotten, mark) {
 		t.Error("a mark another guest's element keys had its connections forgotten")
@@ -737,6 +760,10 @@ func TestAnOwnerPassesOverANameItCouldNotClear(t *testing.T) {
 		t.Fatalf("a name whose found rules have this node's file was held: %v", err)
 	}
 
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory whatever its mode, so the half that cannot judge is not run")
+	}
+
 	if err := os.Chmod(h.stateDir, 0o000); err != nil {
 		t.Fatal(err)
 	}
@@ -747,10 +774,8 @@ func TestAnOwnerPassesOverANameItCouldNotClear(t *testing.T) {
 		}
 	})
 
-	if os.Geteuid() != 0 {
-		if err := h.NameFree(t.Context(), guestTap, BridgePort); !errors.Is(err, ErrNameHeld) {
-			t.Fatalf("a name whose found rules this owner could not judge = %v, want it held", err)
-		}
+	if err := h.NameFree(t.Context(), guestTap, BridgePort); !errors.Is(err, ErrNameHeld) {
+		t.Fatalf("a name whose found rules this owner could not judge = %v, want it held", err)
 	}
 }
 
@@ -820,6 +845,8 @@ func TestAMarkTheOtherFamilysRepliesKeyIsKept(t *testing.T) {
 			f.mu.Unlock()
 
 			h.Detach(t.Context(), guestKey)
+
+			scriptWith(t, f, fmt.Sprintf("delete element ip billet_egress_nat jobs { %#x }", mark))
 
 			if slices.Contains(f.forgotten, mark) {
 				t.Error("a mark the other family's replies key had its connections forgotten")
@@ -1021,33 +1048,50 @@ func TestAnAdoptedGuestKeepsEveryNameItsRulesHold(t *testing.T) {
 func TestFoundRulesOnTwoNamesKeepTheOtherWhileItsDeviceIsThere(t *testing.T) {
 	t.Parallel()
 
-	f := newFakeNft()
-	aFoundGuest(f, 0xb1e70009)
-	f.guests = guestsMap(guestTap, "job_"+guestKey, "bt-2", "job_"+guestKey)
+	// WHICHEVER NAME nft LISTS FIRST, the guest runs on the one its file records.
+	for _, order := range [][]string{{guestTap, "bt-2"}, {"bt-2", guestTap}} {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			t.Parallel()
 
-	var gone atomic.Bool
+			f := newFakeNft()
+			aFoundGuest(f, 0xb1e70009)
+			f.guests = guestsMap(order[0], "job_"+guestKey, order[1], "job_"+guestKey)
 
-	h := aHost(t, f, WithLinkProbe(func(iface string) (bool, error) { return iface != guestTap || !gone.Load(), nil }))
-	keepFile(t, h, aGuest(), listed(t, "example.com"))
-	h.Prepare(t.Context())
+			var gone atomic.Bool
 
-	other := Attachment{Key: "billet-fedcba9876543210", Interface: "bt-2", Network: "billet0", Kind: BridgePort,
-		Made: true}
-	if err := h.Attach(t.Context(), other, Observe()); !errors.Is(err, ErrForeignRules) {
-		t.Fatalf("an attach on a name found rules also hold, their device there = %v, want it refused", err)
+			h := aHost(t, f, WithLinkProbe(func(iface string) (bool, error) {
+				return iface != guestTap || !gone.Load(), nil
+			}))
+			keepFile(t, h, aGuest(), listed(t, "example.com"))
+			h.Prepare(t.Context())
+
+			if err := h.NameFree(t.Context(), "bt-2", BridgePort); !errors.Is(err, ErrNameHeld) {
+				t.Fatalf("the owner offered a name found rules also hold, their device there: %v", err)
+			}
+
+			other := Attachment{Key: "billet-fedcba9876543210", Interface: "bt-2", Network: "billet0",
+				Kind: BridgePort, Made: true}
+			if err := h.Attach(t.Context(), other, Observe()); !errors.Is(err, ErrForeignRules) {
+				t.Fatalf("an attach on a name found rules also hold, their device there = %v, want it refused", err)
+			}
+
+			if got := deletesIn(f); len(got) != 0 {
+				t.Fatalf("found rules were taken off while the device they run on was there: %q", got)
+			}
+
+			if _, err := h.readFile(guestKey); err != nil {
+				t.Fatalf("the running guest's file went: %v", err)
+			}
+
+			gone.Store(true)
+
+			if err := h.Attach(t.Context(), other, Observe()); err != nil {
+				t.Fatalf("an attach once the device had gone: %v", err)
+			}
+
+			scriptWith(t, f, "delete chain bridge billet_egress job_"+guestKey)
+		})
 	}
-
-	if got := deletesIn(f); len(got) != 0 {
-		t.Fatalf("found rules were taken off while the device they run on was there: %q", got)
-	}
-
-	gone.Store(true)
-
-	if err := h.Attach(t.Context(), other, Observe()); err != nil {
-		t.Fatalf("an attach once the device had gone: %v", err)
-	}
-
-	scriptWith(t, f, "delete chain bridge billet_egress job_"+guestKey)
 }
 
 // A NEW GUEST'S LIST ADMITS ONLY WHAT IT NAMES (#1296): sets an earlier guest of its key left
@@ -1058,13 +1102,63 @@ func TestANewGuestsListStartsFromNothing(t *testing.T) {
 	f := newFakeNft()
 	h := preparedHost(t, f)
 
-	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com", "10.9.0.0/16")); err != nil {
 		t.Fatal(err)
 	}
 
 	script := scriptWith(t, f, "flush set bridge billet_egress allow_"+guestKey)
-	if !strings.Contains(script, "flush set bridge billet_egress cidr_"+guestKey) {
-		t.Fatalf("a new guest's cidr set was not emptied:\n%s", script)
+
+	// EMPTIED BEFORE ITS OWN PREFIXES GO IN, which it keeps.
+	flush := strings.Index(script, "flush set bridge billet_egress cidr_"+guestKey)
+	add := strings.Index(script, "add element bridge billet_egress cidr_"+guestKey)
+
+	if flush < 0 || add < 0 || flush > add {
+		t.Fatalf("a new guest's cidr set was not emptied before its own prefixes went in:\n%s", script)
+	}
+}
+
+// A RUNNING GUEST'S LIST PUT BACK KEEPS WHAT ITS SETS HOLD (#1296): what its names admitted stays
+// admitted; only a new guest's starts from nothing.
+func TestARunningGuestsListPutBackKeepsItsSets(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := aHost(t, f)
+	keepFile(t, h, aGuest(), listed(t, "example.com"))
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	script := scriptWith(t, f, "add chain bridge billet_egress job_"+guestKey)
+	if strings.Contains(script, "flush set") {
+		t.Fatalf("a running guest's list put back was emptied:\n%s", script)
+	}
+}
+
+// A GUEST ADOPTED WHOSE OWN NAME'S DISPATCH A FLUSH TOOK RUNS ON THE NAME ITS FILE RECORDS
+// (#1296): its dispatch there is put back, and the name left dispatching it stays booked as
+// its rules', never the one it is served on.
+func TestAnAdoptedGuestRunsOnTheNameItsFileRecords(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+	f.guests = guestsMap("bt-2", "job_"+guestKey)
+
+	h := aHost(t, f)
+	keepFile(t, h, aGuest(), listed(t, "example.com"))
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	a := h.live[guestKey]
+	if a == nil || a.Interface != guestTap || !slices.Contains(a.also, "bt-2") {
+		t.Fatalf("the adopted guest = %+v, want it on %s, with bt-2 kept", a, guestTap)
+	}
+
+	scriptWith(t, f, fmt.Sprintf(`add element bridge billet_egress guests { %q : jump job_%s }`, guestTap, guestKey))
+
+	file, err := h.readFile(guestKey)
+	if err != nil || file.Interface != guestTap {
+		t.Fatalf("the adopted guest's file = %+v, %v, want it still naming %s", file, err, guestTap)
 	}
 }
 
@@ -1105,4 +1199,57 @@ func TestUnknownRulesTakeAListsObjectsWithThemWhateverIsReported(t *testing.T) {
 	h.Detach(t.Context(), guestKey)
 
 	scriptWith(t, f, "delete set bridge billet_egress allow_"+guestKey)
+}
+
+// A DETACH LIFTS ITS OWN PORT'S REFUSAL AT THE IP LAYER (#1296): a name no other guest's rules
+// dispatch is not refused for ever once its guest has gone.
+func TestADetachLiftsItsOwnPortsRefusal(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	f.mu.Lock()
+	f.guests = guestsMap(guestTap, "job_"+guestKey)
+	f.ports = guestsMap(guestTap, "fwd_"+guestKey)
+	f.bridgePorts = `{"nftables":[{"set":{"elem":["` + guestTap + `"]}}]}`
+	f.mu.Unlock()
+
+	h.Detach(t.Context(), guestKey)
+
+	scriptWith(t, f, `delete element inet billet_egress_routed bridge_ports { "`+guestTap+`" }`)
+}
+
+// THE EXCLUSION'S LAST HOLDER IS KNOWN BY ITS DIRECTORY'S IDENTITY (#1297): a record naming this
+// node's path with another inode is a directory since made again, so it is not this node's to
+// take as its own, and the last owner's records it names cannot be read from the path: the
+// take is refused as could-not-tell.
+func TestATakeKnowsItsLastHolderByItsDirectorysIdentity(t *testing.T) {
+	t.Parallel()
+
+	h := aHost(t, newFakeNft(), WithLinkProbe(func(string) (bool, error) { return false, nil }))
+
+	if err := os.MkdirAll(h.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	id, err := dirIdentity(h.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	another := dirID{dev: id.dev, ino: id.ino + 1, known: true}
+	if err := os.WriteFile(HolderIDPath(h.owner.path), []byte(holderIDRecord(1, h.stateDir, another)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h.Prepare(t.Context())
+
+	if h.Owns() {
+		t.Fatal("a node took the tables as its own on a record naming its path with another directory's identity")
+	}
 }

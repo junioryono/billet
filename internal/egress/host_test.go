@@ -2646,16 +2646,6 @@ func TestAnAdoptionKeepsItsMarkInTheFile(t *testing.T) {
 	}
 }
 
-// A MARK NOTHING CAN SAY NAMES NO ELEMENT: nothing is keyed on zero, and asking for it would fail the
-// removal's transaction every time.
-func TestRemovingAGuestWithNoMarkNamesNoMark(t *testing.T) {
-	t.Parallel()
-
-	if s := detachScript(guestKey, BridgePort, true, dispatch{}); strings.Contains(s, "0x0") {
-		t.Fatalf("a removal names no mark:\n%s", s)
-	}
-}
-
 // A REPORT SAYS A JOB RAN OPEN AS SOON AS THAT IS FOUND, whether or not the rules could be put back.
 func TestARepairThatFailsStillSaysTheJobRanOpen(t *testing.T) {
 	t.Parallel()

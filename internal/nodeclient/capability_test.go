@@ -57,3 +57,45 @@ func TestAPublishedWorkspaceCapabilityOnlyGrows(t *testing.T) {
 		t.Fatal("a caller changed the published capability through what it was handed")
 	}
 }
+
+// EACH THING A NODE CAN COME TO DO IS A GAIN ON ITS OWN (#1302), and a node awaits its host's
+// readiness until running workspaces and browser sessions are both published.
+func TestEachWorkspaceCapabilityIsAGainOnItsOwn(t *testing.T) {
+	t.Parallel()
+
+	for name, now := range map[string]*nodeapi.WorkspaceCapability{
+		"runs":     {Store: "ceph:s/p", Runs: true},
+		"builds":   {Store: "ceph:s/p", Builds: true},
+		"suspends": {Store: "ceph:s/p", Suspends: true},
+		"forks":    {Store: "ceph:s/p", Forks: true},
+		"browsers": {Store: "ceph:s/p", Browsers: true},
+		"a home":   {Store: "ceph:s/p", Homes: []nodeapi.HomeBackend{{Kind: "cephfs"}}},
+	} {
+		w := newWorkspaceCapability(&nodeapi.WorkspaceCapability{Store: "ceph:s/p"})
+		if !w.gain(now) {
+			t.Errorf("a reading that adds %s was not taken as a gain", name)
+		}
+	}
+
+	// ONE THAT SUSPENDS FORKS TOO, and says so by Suspends alone.
+	w := newWorkspaceCapability(&nodeapi.WorkspaceCapability{Store: "ceph:s/p", Forks: true})
+	w.gain(&nodeapi.WorkspaceCapability{Store: "ceph:s/p", Suspends: true})
+
+	if got := w.get(); !got.Suspends || got.Forks {
+		t.Errorf("a node that came to suspend = %+v, want Suspends alone", got)
+	}
+
+	for name, c := range map[string]struct {
+		published *nodeapi.WorkspaceCapability
+		awaiting  bool
+	}{
+		"nothing":       {nil, true},
+		"runs alone":    {&nodeapi.WorkspaceCapability{Runs: true}, true},
+		"browsers only": {&nodeapi.WorkspaceCapability{Browsers: true}, true},
+		"both":          {&nodeapi.WorkspaceCapability{Runs: true, Browsers: true}, false},
+	} {
+		if got := newWorkspaceCapability(c.published).awaiting(); got != c.awaiting {
+			t.Errorf("a node that published %s awaits %t, want %t", name, got, c.awaiting)
+		}
+	}
+}

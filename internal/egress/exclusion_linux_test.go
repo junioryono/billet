@@ -4,6 +4,7 @@ package egress
 
 import (
 	"errors"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -223,8 +224,9 @@ func TestALookTakesNothingAndRefusesALockTakenWhileItLooks(t *testing.T) {
 				t.Fatalf("a taker could not take the exclusion while a look was paused inside it: %v", tookErr)
 			}
 
-			if err == nil {
-				t.Fatalf("a look over a lock taken while it looked = %+v, want could-not-tell", state)
+			want := map[bool]string{true: "was taken while it was looked at", false: "was made while it was looked at"}[made]
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("a look over a lock taken while it looked = %+v, %v, want could-not-tell: %s", state, err, want)
 			}
 		})
 	}
@@ -249,8 +251,8 @@ func TestALookFromAnotherPIDNamespaceCannotTellAFreeLock(t *testing.T) {
 	}}
 
 	state, err := lookAt(lock, inner)
-	if err == nil {
-		t.Fatalf("a look at a free lock from another pid namespace = %+v, want could-not-tell", state)
+	if err == nil || !strings.Contains(err.Error(), "reads as free, and this process is not in the") {
+		t.Fatalf("a look at a free lock from another pid namespace = %+v, %v, want could-not-tell", state, err)
 	}
 
 	if !asked {
@@ -260,5 +262,25 @@ func TestALookFromAnotherPIDNamespaceCannotTellAFreeLock(t *testing.T) {
 	// AND FROM THE INITIAL ONE, THE SAME LOCK IS FREE.
 	if state, err := lookAt(lock, aLook); err != nil || state.Held {
 		t.Fatalf("a look at a free lock from the initial pid namespace = %+v, %v, want free", state, err)
+	}
+}
+
+// A HOST HOLDING NO EXCLUSION RUNS NO nft THAT CHANGES THE TABLES (#1297): its own runner
+// refuses before anything starts, whatever asks it.
+func TestAHostHoldingNoExclusionRunsNoMutatingNft(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+
+	h := NewHost(filepath.Join(dir, "egress"), slog.Default(), WithExclusionFile(filepath.Join(dir, "egress.lock")))
+	h.nftBin = "/bin/sh"
+
+	if _, err := h.run(t.Context(), ": > "+marker+"\n", "-f", "-"); !errors.Is(err, ErrNotReady) {
+		t.Fatalf("a mutating nft run by a host holding no exclusion = %v, want ErrNotReady", err)
+	}
+
+	if _, err := os.Stat(marker); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the refused nft ran anyway: %v", err)
 	}
 }

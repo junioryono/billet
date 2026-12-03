@@ -1507,38 +1507,53 @@ func (h *Host) clearName(ctx context.Context, a Attachment) error {
 
 // heldBeside answers which guest's rules hold iface beside another interface of theirs, a
 // stale second name of their key, when taking them off for iface could take a running
-// guest's rules with them, or nil for none: one this node serves, whatever its devices; or
-// one found, unless no device holds, or may hold, any other name they dispatch. A guest of
-// key itself is not asked, its own rules being what an attach replaces.
+// guest's rules with them, or nil for none. A guest of key itself is not asked, its own rules
+// being what an attach replaces.
+//
+// THE NAME A GUEST RUNS ON IS PROVED, never the order nft lists names in: a guest this process
+// serves runs on the one it was attached or adopted on, and its rules hold any other name
+// beside it, whatever the devices. Rules this process never served run on the name their
+// file records; with no readable file naming iface, they hold iface beside another name
+// while any other name they dispatch holds a device, or may.
 func (h *Host) heldBeside(key, iface string) *attached {
 	h.mu.Lock()
 
-	var found []*attached
+	var unserved []*attached
 
-	for _, l := range h.live {
-		if l.Key != key && l.Interface != iface && slices.Contains(l.also, iface) {
-			h.mu.Unlock()
-
-			return l
+	candidates := slices.Concat(slices.Collect(maps.Values(h.live)), slices.Collect(maps.Values(h.foundOnStart)))
+	for _, x := range candidates {
+		names := x.interfaces()
+		if x.removalOnly || x.Key == key || len(names) < 2 || !slices.Contains(names, iface) {
+			continue
 		}
-	}
 
-	for _, f := range h.foundOnStart {
-		if !f.removalOnly && f.Key != key && f.Interface != iface && slices.Contains(f.also, iface) {
-			found = append(found, f)
+		if x.policy != nil {
+			if x.Interface != iface {
+				h.mu.Unlock()
+
+				return x
+			}
+
+			continue
 		}
+
+		unserved = append(unserved, x)
 	}
 
 	h.mu.Unlock()
 
-	for _, f := range found {
-		for _, other := range f.interfaces() {
+	for _, x := range unserved {
+		if file, err := h.readFile(x.Key); err == nil && file.Interface == iface {
+			continue
+		}
+
+		for _, other := range x.interfaces() {
 			if other == iface {
 				continue
 			}
 
 			if present, err := h.linkPresent(other); err != nil || present {
-				return f
+				return x
 			}
 		}
 	}
@@ -2722,16 +2737,11 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 		return
 	}
 
-	// THE KIND THE KERNEL DISPATCHES ON, and the interface the file names when the kernel
-	// dispatches it, else the one it does: the guest runs where it was launched, and every
-	// other name its rules hold stays booked as theirs.
-	primary := a.Interface
-	if slices.Contains(a.interfaces(), attachment.Interface) {
-		primary = attachment.Interface
-	}
-
-	also := slices.DeleteFunc(a.interfaces(), func(iface string) bool { return iface == primary })
-	attachment.Interface, attachment.Kind = primary, a.Kind
+	// THE KIND THE KERNEL DISPATCHES ON, AND THE INTERFACE THE FILE RECORDS, which is where the
+	// guest was launched: its dispatch there is put back if a flush took it, and every other
+	// name its rules hold stays booked as theirs.
+	also := slices.DeleteFunc(a.interfaces(), func(iface string) bool { return iface == attachment.Interface })
+	attachment.Kind = a.Kind
 
 	gateway, err := h.gatewayOf(attachment)
 	if err != nil {

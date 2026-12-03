@@ -99,8 +99,10 @@ func (p *Provider) settleRename(ctx context.Context, pending, tap, jailID string
 
 	// RENAMED ONLY WHEN THE NAME CARRIES THIS JAIL'S ALIAS AND THE PENDING ONE HOLDS NOTHING: a
 	// stale tap of this jail's under the name says nothing of where the one just made went.
-	if alias, present, err := p.tapAlias(tap); err == nil && present && alias == ours {
-		if _, pendingPresent, err := p.tapAlias(pending); err == nil && !pendingPresent {
+	tapAlias, tapPresent, tapErr := p.tapAlias(tap)
+	if tapErr == nil && tapPresent && tapAlias == ours {
+		if pendingAlias, pendingPresent, err := p.tapAlias(pending); err == nil &&
+			(!pendingPresent || pendingAlias != ours) {
 			return nil
 		}
 	}
@@ -116,6 +118,13 @@ func (p *Provider) settleRename(ctx context.Context, pending, tap, jailID string
 		}
 
 		return p.deleteTap(ctx, pending)
+	}
+
+	// A STALE TAP OF THIS JAIL'S UNDER THE NAME IS NOT SOMEBODY ELSE'S: the unwind removes it
+	// by its alias, rather than leave a device that keeps its name out of the pool.
+	if isDeviceExists(renameErr) && tapErr == nil && tapPresent && tapAlias == ours {
+		return fmt.Errorf("firecracker: %s is a stale device of this jail's: %w", tap,
+			joinCleanup(renameErr, cleanup()))
 	}
 
 	if isDeviceExists(renameErr) {

@@ -200,6 +200,11 @@ func TestATapThatCouldNotBeNamedIsDeletedAtOnce(t *testing.T) {
 	h := newHarness(t)
 	h.refuse = func(bin string, args []string) error {
 		if bin == ipBinary && slices.Contains(args, "alias") {
+			// AND THE UNWIND CANNOT JUDGE IT, so only the launch's own delete can take it.
+			h.mu.Lock()
+			h.ownerErr = errors.New("whose the device is could not be read")
+			h.mu.Unlock()
+
 			return errors.New("RTNETLINK answers: Operation not permitted")
 		}
 
@@ -453,12 +458,12 @@ func TestTheRunnerThatHoldsHandsTheChildTheLock(t *testing.T) {
 
 	// CLOSE-ON-EXEC FROM ITS MAKING, so no other test's child inherits it: ExtraFiles hands it
 	// to the one child it is for.
-	syscall.ForkLock.RLock()
+	syscall.ForkLock.Lock()
 	fd, err := syscall.Dup(int(held.Fd()))
 	if err == nil {
 		syscall.CloseOnExec(fd)
 	}
-	syscall.ForkLock.RUnlock()
+	syscall.ForkLock.Unlock()
 
 	if err != nil {
 		t.Fatal(err)
@@ -524,7 +529,8 @@ func waitForFile(t *testing.T, path string) {
 
 // A RENAME REFUSED ONTO A NAME THIS JAIL'S STALE TAP HOLDS IS NOT MADE (#1298): the alias under
 // the name says nothing of where the tap just made went, so it counts as made only once the
-// pending name holds nothing; and this launch's own device goes when it fails.
+// pending name is not this jail's; and both of this jail's devices go when it fails, the
+// stale one by its alias, rather than keep its name out of the pool.
 func TestARenameRefusedOntoAStaleTapOfThisJailIsNotMade(t *testing.T) {
 	t.Parallel()
 
@@ -554,13 +560,17 @@ func TestARenameRefusedOntoAStaleTapOfThisJailIsNotMade(t *testing.T) {
 		return nil
 	}
 
-	if _, err := h.p.Launch(t.Context(), aSpec()); !errors.Is(err, errTapTaken) {
-		t.Fatalf("a launch whose rename onto a stale tap of its jail was refused = %v, want errTapTaken: the "+
-			"rename never happened", err)
+	if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || errors.Is(err, errTapTaken) {
+		t.Fatalf("a launch whose rename onto a stale tap of its jail was refused = %v, want a failure that is "+
+			"not a name taken: the rename never happened, and the name is this jail's", err)
 	}
 
 	if h.hasDevice(config.TapPendingPrefix + "0") {
 		t.Fatal("this launch's own device under its pending name was left")
+	}
+
+	if h.hasDevice("bt-0") {
+		t.Fatal("the stale tap of this jail's, proved by its alias, was left keeping its name out of the pool")
 	}
 }
 
@@ -608,5 +618,25 @@ func TestAPendingTapThatWouldNotGoAtARenameIsUnwound(t *testing.T) {
 
 	if !h.hasDevice("bt-0") {
 		t.Fatal("the device another deployment holds under the name was deleted")
+	}
+}
+
+// A PENDING NAME ANOTHER DEVICE HOLDS IS A NAME TAKEN (#1308, #1298): the kernel answers the
+// tap's making with a collision (isTapTaken), and the device holding it is left alone.
+func TestAPendingNameAnotherDeviceHoldsIsANameTaken(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	h.mu.Lock()
+	h.devices[config.TapPendingPrefix+"0"] = 900000
+	h.mu.Unlock()
+
+	if _, err := h.p.Launch(t.Context(), aSpec()); !errors.Is(err, errTapTaken) {
+		t.Fatalf("a launch whose pending name another device holds = %v, want errTapTaken", err)
+	}
+
+	if !h.hasDevice(config.TapPendingPrefix + "0") {
+		t.Fatal("the device another holds under the pending name was deleted")
 	}
 }
