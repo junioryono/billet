@@ -390,14 +390,23 @@ func (c *Client) finishTrashClaim(ctx context.Context, claim, id string) error {
 // it answered an error and proved only by that token. (An rbd killed at its bound answers no exit
 // status either, so a write that never started cannot be told from one that may still land, and
 // neither is sent again.)
+//
+// NOTHING IS WRITTEN UNTIL THE MARK IS READ: a claim carrying one a read could not show would be
+// finished by recovery under it while this attempt's write is still on its way, and that write
+// could land after its unmark.
 func (c *Client) markClaim(ctx context.Context, handle string) error {
-	if mark, err := c.claimMark(ctx, handle); err == nil && isClaimMark(mark) {
+	mark, err := c.claimMark(ctx, handle)
+	if err != nil {
+		return err
+	}
+
+	if isClaimMark(mark) {
 		return nil
 	}
 
 	token := claimActivePrefix + ":" + rand.Text()
 
-	_, err := c.rbdCmd(ctx, false, noBlocklist("image-meta", "set", handle, claimActiveKey, token)...)
+	_, err = c.rbdCmd(ctx, false, noBlocklist("image-meta", "set", handle, claimActiveKey, token)...)
 	if err == nil {
 		return nil
 	}
