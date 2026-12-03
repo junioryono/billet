@@ -30,12 +30,6 @@ func (c *Controller) goldens(ctx context.Context) error {
 		case workspace.GoldenBuilding:
 			err = c.build(ctx, *g)
 		case workspace.GoldenPublishing:
-			if g.Application != "" {
-				err = c.alloc.FailGolden(ctx, g.ID, workspace.GoldenPublishing, unbuiltApplication)
-
-				break
-			}
-
 			err = c.publish(ctx, *g)
 		case workspace.GoldenRetired:
 			if err = c.alloc.BeginGoldenRemoval(ctx, g.ID); errors.Is(err, alloc.ErrWorkspaceRefused) {
@@ -152,6 +146,11 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 // publish shares a golden through its store, stops its builder, and publishes it
 // once the builder is proved gone: the VMM a golden came from never runs again.
 func (c *Controller) publish(ctx context.Context, g workspace.Golden) error {
+	// NOR PUBLISHED, captured of its image alone by a release that did not know to refuse it.
+	if g.Application != "" {
+		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenPublishing, unbuiltApplication)
+	}
+
 	b, err := c.alloc.WorkspaceCompute(ctx, g.BuilderCompute)
 	if err != nil {
 		return err

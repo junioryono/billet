@@ -1063,7 +1063,7 @@ func admitDeclaration(ctx context.Context, cfg *config.WorkspacesConfig, access 
 
 	encoded, err := spec.Encode()
 	if err != nil {
-		return alloc.GoldenBuildRequest{}, err
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
 	}
 
 	req.Application, req.ApplicationCommit = string(encoded), file.Commit
