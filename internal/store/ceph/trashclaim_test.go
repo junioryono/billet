@@ -40,6 +40,12 @@ type claimFake struct {
 	markLostAnswers int
 	// markFailures makes that many `image-meta set` calls answer an error without landing.
 	markFailures int
+	// markKilled answers a mark that fails, or lands and loses its answer, as execRunner does an rbd
+	// killed at its bound: no exit status, the deadline.
+	markKilled bool
+	// markFailureLeaves is a mark's value a failed `image-meta set` leaves on the image: another
+	// write's, landing meanwhile.
+	markFailureLeaves string
 	// snapsUnread is a pool name, or an id, whose `snap ls` cannot be read.
 	snapsUnread string
 }
@@ -105,10 +111,22 @@ func (f *claimFake) run(_ context.Context, _ string, args []string) ([]byte, err
 				f.meta[id] = map[string]string{}
 			}
 
+			failed := func() error {
+				if f.markKilled {
+					return fmt.Errorf("rbd did not answer: %w", context.DeadlineExceeded)
+				}
+
+				return exitError(110, "rbd: setting metadata failed: (110) Connection timed out")
+			}
+
 			if f.markFailures > 0 {
 				f.markFailures--
 
-				return nil, exitError(110, "rbd: setting metadata failed: (110) Connection timed out")
+				if f.markFailureLeaves != "" {
+					f.meta[id][args[len(args)-2]] = f.markFailureLeaves
+				}
+
+				return nil, failed()
 			}
 
 			f.meta[id][args[len(args)-2]] = args[len(args)-1]
@@ -116,7 +134,7 @@ func (f *claimFake) run(_ context.Context, _ string, args []string) ([]byte, err
 			if f.markLostAnswers > 0 {
 				f.markLostAnswers--
 
-				return nil, exitError(110, "rbd: setting metadata failed: (110) Connection timed out")
+				return nil, failed()
 			}
 
 			return nil, nil
@@ -789,12 +807,20 @@ func roundTripWhileAbsenceIsRead(t *testing.T, relaunched bool) {
 		claim      string
 	)
 
+	var listings []string
+
 	run := func(ctx context.Context, bin string, args []string) ([]byte, error) {
 		if slices.Contains(args, "trash") && slices.Contains(args, "list") {
+			listings = append(listings, "trash")
+
 			trashLists++
 			if trashLists == 2 {
 				f.trash[claimID] = claim
 			}
+		}
+
+		if args[len(args)-1] == "ls" && !slices.Contains(args, "snap") {
+			listings = append(listings, "pool")
 		}
 
 		return f.run(ctx, bin, args)
@@ -808,19 +834,22 @@ func roundTripWhileAbsenceIsRead(t *testing.T, relaunched bool) {
 
 	claim = c.trashClaimName(claimID, claimBuilder)
 
-	if err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen); err == nil {
-		t.Fatal("a generation whose clone's claim came back into the trash while its absence was read was proved gone")
+	err = c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen)
+	if err == nil || !strings.Contains(err.Error(), "is in the trash (listing 2)") {
+		t.Fatalf("RemoveRootGeneration = %v, want the claim that came back into the trash while its absence was "+
+			"read caught on the second trash listing", err)
 	}
 
-	if trashLists != 2 {
-		t.Fatalf("the trash was listed %d times, want the absence proof's two listings", trashLists)
+	if want := []string{"pool", "trash", "pool", "trash"}; !slices.Equal(listings, want) {
+		t.Fatalf("the absence proof listed %v, want %v", listings, want)
 	}
 }
 
-// A CLAIM'S MARK IS ONE WRITE, NEVER SENT AGAIN (#1282): one that answered an error may land late,
-// after a later unmark, and a marked claim a person restores from the trash would be taken for this
-// client's. It is read back instead: a mark that shows is proved and the claim settles; one that
-// does not leaves the claim in the pool, never the trash, for a person.
+// A CLAIM'S MARK IS AT MOST ONE WRITE, NEVER SENT AGAIN (#1282): one that answered an error, an exit
+// status or a deadline, may land late, after a later unmark, and a marked claim a person restores from
+// the trash would be taken for this client's. It is read back instead, and proves only its own token:
+// a mark that shows it settles the claim; another's, or none, leaves the claim in the pool, never the
+// trash. A mark the image already carries is not written over, so nothing is left to land.
 func TestAClaimsMarkIsOneWriteReadBackWhenItsAnswerIsLost(t *testing.T) {
 	t.Parallel()
 
@@ -835,54 +864,90 @@ func TestAClaimsMarkIsOneWriteReadBackWhenItsAnswerIsLost(t *testing.T) {
 		return n
 	}
 
-	t.Run("a write that landed", func(t *testing.T) {
+	for _, killed := range []bool{false, true} {
+		answer := map[bool]string{false: "an exit status", true: "a killed rbd"}[killed]
+
+		t.Run("a write that landed, answered by "+answer, func(t *testing.T) {
+			t.Parallel()
+
+			f := newClaimFake()
+			f.trash[claimID] = claimBuilder
+			f.snaps[claimID] = map[string]string{claimGen: "user"}
+			f.markLostAnswers = 1
+			f.markKilled = killed
+
+			n, err := claimClient(t, f, claimOwner).PurgeTrash(t.Context())
+			if err != nil || n != 1 || len(f.pool) != 0 || len(f.trash) != 0 {
+				t.Fatalf("PurgeTrash with a lost answer whose mark landed = %d, %v, pool %v, trash %v, want it "+
+					"read back and the entry purged", n, err, f.pool, f.trash)
+			}
+
+			if got := marks(f); got != 1 {
+				t.Fatalf("the claim's mark was sent %d times, want once", got)
+			}
+		})
+
+		for leaves, why := range map[string]string{"": "nothing", "active:another": "another write's mark"} {
+			t.Run("a write that did not land, answered by "+answer+", leaving "+why, func(t *testing.T) {
+				t.Parallel()
+
+				f := newClaimFake()
+				f.trash[claimID] = claimBuilder
+				f.snaps[claimID] = map[string]string{claimGen: "user"}
+				f.markFailures = 1
+				f.markKilled = killed
+				f.markFailureLeaves = leaves
+
+				c := claimClient(t, f, claimOwner)
+
+				if _, err := c.PurgeTrash(t.Context()); err == nil {
+					t.Fatal("a claim whose mark was not proved was settled")
+				}
+
+				if _, ok := f.pool[c.trashClaimName(claimID, claimBuilder)]; !ok || f.ran("trash", "mv") ||
+					len(f.snaps[claimID]) != 1 {
+					t.Fatalf("a claim whose mark was not proved left the pool or lost its generation: pool %v, "+
+						"trash %v, snapshots %v", f.pool, f.trash, f.snaps[claimID])
+				}
+
+				if got := marks(f); got != 1 {
+					t.Fatalf("the claim's mark was sent %d times, want once", got)
+				}
+
+				if leaves != "" {
+					return
+				}
+
+				// UNMARKED IN THE POOL: recovery says it for a person and touches nothing of it.
+				if _, err := c.PurgeTrash(t.Context()); !errors.Is(err, errClaimForAPerson) {
+					t.Fatalf("the next pass = %v, want the unmarked claim said for a person", err)
+				}
+
+				if _, ok := f.pool[c.trashClaimName(claimID, claimBuilder)]; !ok || len(f.snaps[claimID]) != 1 ||
+					marks(f) != 1 {
+					t.Fatalf("an unmarked claim was acted on: pool %v, snapshots %v, %d marks", f.pool,
+						f.snaps[claimID], marks(f))
+				}
+			})
+		}
+	}
+
+	t.Run("a mark the entry carried into the trash", func(t *testing.T) {
 		t.Parallel()
 
 		f := newClaimFake()
 		f.trash[claimID] = claimBuilder
 		f.snaps[claimID] = map[string]string{claimGen: "user"}
-		f.markLostAnswers = 1
+		f.meta[claimID] = map[string]string{claimActiveKey: "active:earlier"}
 
 		n, err := claimClient(t, f, claimOwner).PurgeTrash(t.Context())
 		if err != nil || n != 1 || len(f.pool) != 0 || len(f.trash) != 0 {
-			t.Fatalf("PurgeTrash with a lost answer whose mark landed = %d, %v, pool %v, trash %v, want it read "+
-				"back and the entry purged", n, err, f.pool, f.trash)
+			t.Fatalf("PurgeTrash = %d, %v, pool %v, trash %v, want the claim settled under the mark it carried",
+				n, err, f.pool, f.trash)
 		}
 
-		if got := marks(f); got != 1 {
-			t.Fatalf("the claim's mark was sent %d times, want once", got)
-		}
-	})
-
-	t.Run("a write that did not land", func(t *testing.T) {
-		t.Parallel()
-
-		f := newClaimFake()
-		f.trash[claimID] = claimBuilder
-		f.snaps[claimID] = map[string]string{claimGen: "user"}
-		f.markFailures = 1
-
-		c := claimClient(t, f, claimOwner)
-
-		if _, err := c.PurgeTrash(t.Context()); err == nil {
-			t.Fatal("a claim whose mark was not proved was settled")
-		}
-
-		if _, ok := f.pool[c.trashClaimName(claimID, claimBuilder)]; !ok || f.ran("trash", "mv") {
-			t.Fatalf("a claim whose mark was not proved left the pool: pool %v, trash %v", f.pool, f.trash)
-		}
-
-		if got := marks(f); got != 1 {
-			t.Fatalf("the claim's mark was sent %d times, want once", got)
-		}
-
-		// UNMARKED IN THE POOL: recovery says it for a person and touches nothing of it.
-		if _, err := c.PurgeTrash(t.Context()); err != nil {
-			t.Logf("the next pass said: %v", err)
-		}
-
-		if _, ok := f.pool[c.trashClaimName(claimID, claimBuilder)]; !ok || len(f.snaps[claimID]) != 1 {
-			t.Fatalf("an unmarked claim was acted on: pool %v, snapshots %v", f.pool, f.snaps[claimID])
+		if got := marks(f); got != 0 {
+			t.Fatalf("a mark the claim already carried was written over %d times", got)
 		}
 	})
 }
@@ -1103,52 +1168,67 @@ func TestAClonesOwnListingProvesItsGenerationGone(t *testing.T) {
 	}
 }
 
-// WHAT THE TRASH MAY HOLD, BY ITS ENTRY'S LISTING BY ID (#1282): a claim of the clone carrying a
-// snapshot a child renamed into another namespace may carry the generation, and one whose listing
-// cannot be read could; the old clone under its own name carrying only an unrelated snapshot of the
-// user namespace does not, and holds no relaunch's teardown for ever.
+// WHAT THE TRASH MAY HOLD, BY ITS ENTRY'S LISTING BY ID (#1282), on both of the absence proof's paths: an
+// entry of the clone, under its own name or as a claim of it, carrying the generation or a snapshot a
+// child renamed into another namespace may carry the generation, and one whose listing cannot be read
+// could; one carrying only an unrelated snapshot of the user namespace does not, and holds no teardown
+// for ever.
 func TestTheTrashHoldsByItsEntrysListing(t *testing.T) {
 	t.Parallel()
 
-	for name, tc := range map[string]struct {
+	type entryCase struct {
 		claimed bool
 		snaps   map[string]string
 		unread  bool
 		held    bool
-	}{
-		"a claim carrying another namespace":           {claimed: true, snaps: map[string]string{"x": "trash"}, held: true},
-		"a claim whose listing cannot be read":         {claimed: true, snaps: map[string]string{}, unread: true, held: true},
-		"the old clone carrying an unrelated snapshot": {snaps: map[string]string{"before-upgrade": "user"}},
-		"the old clone carrying the generation":        {snaps: map[string]string{claimGen: "user"}, held: true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+	}
 
-			f := newClaimFake()
-			c := claimClient(t, f, claimOwner)
+	cases := map[string]entryCase{}
 
-			f.pool[claimBuilder] = "relaunched"
-			f.snaps["relaunched"] = map[string]string{}
-			f.trash[claimID] = claimBuilder
+	for _, claimed := range []bool{false, true} {
+		entry := map[bool]string{false: "the old clone", true: "a claim"}[claimed]
+		cases[entry+" carrying another namespace"] = entryCase{claimed, map[string]string{"x": "trash"}, false, true}
+		cases[entry+" whose listing cannot be read"] = entryCase{claimed, map[string]string{}, true, true}
+		cases[entry+" carrying an unrelated snapshot"] = entryCase{claimed,
+			map[string]string{"before-upgrade": "user"}, false, false}
+		cases[entry+" carrying the generation"] = entryCase{claimed, map[string]string{claimGen: "user"}, false, true}
+	}
 
-			if tc.claimed {
-				f.trash[claimID] = c.trashClaimName(claimID, claimBuilder)
-			}
+	for name, tc := range cases {
+		for _, relaunched := range []bool{true, false} {
+			path := map[bool]string{true: "beside a clone made again", false: "with the clone gone"}[relaunched]
 
-			f.snaps[claimID] = tc.snaps
+			t.Run(name+" "+path, func(t *testing.T) {
+				t.Parallel()
 
-			if tc.unread {
-				f.snapsUnread = claimID
-			}
+				f := newClaimFake()
+				c := claimClient(t, f, claimOwner)
 
-			err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen)
-			if tc.held && (err == nil || !strings.Contains(err.Error(), "is in the trash")) {
-				t.Fatalf("RemoveRootGeneration = %v, want it held by the entry in the trash", err)
-			}
+				if relaunched {
+					f.pool[claimBuilder] = "relaunched"
+					f.snaps["relaunched"] = map[string]string{}
+				}
 
-			if !tc.held && err != nil {
-				t.Fatalf("RemoveRootGeneration = %v, want the generation proved absent", err)
-			}
-		})
+				f.trash[claimID] = claimBuilder
+				if tc.claimed {
+					f.trash[claimID] = c.trashClaimName(claimID, claimBuilder)
+				}
+
+				f.snaps[claimID] = tc.snaps
+
+				if tc.unread {
+					f.snapsUnread = claimID
+				}
+
+				err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen)
+				if tc.held && (err == nil || !strings.Contains(err.Error(), "is in the trash")) {
+					t.Fatalf("RemoveRootGeneration = %v, want it held by the entry in the trash", err)
+				}
+
+				if !tc.held && err != nil {
+					t.Fatalf("RemoveRootGeneration = %v, want the generation proved absent", err)
+				}
+			})
+		}
 	}
 }

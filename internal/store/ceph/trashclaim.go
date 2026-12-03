@@ -2,6 +2,7 @@ package ceph
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -45,8 +46,17 @@ import (
 // trashClaimPrefix begins every name a purge restores a trash entry under.
 const trashClaimPrefix = "billet-trashclaim-"
 
-// claimActiveKey is the image metadata a claim carries while its client works on it.
+// claimActiveKey is the image metadata a claim carries while its client works on it, its value
+// claimActivePrefix and the token of the one write that set it.
 const claimActiveKey = "billet.trash-claim"
+
+// claimActivePrefix begins every value of a claim's mark.
+const claimActivePrefix = "active"
+
+// isClaimMark reports whether value marks a claim active, whichever write set it.
+func isClaimMark(value string) bool {
+	return value == claimActivePrefix || strings.HasPrefix(value, claimActivePrefix+":")
+}
 
 // claimer is the identity a client claims trash entries under: its claim owner, else its map
 // owner, else none, and then it claims nothing.
@@ -278,12 +288,13 @@ func (c *Client) settleCarriedGenerations(ctx context.Context, name, id string) 
 		return false, fmt.Errorf("ceph: claim %s (%s/%s) from the trash: %w", name, pool, id, err)
 	}
 
-	// MARKED BEFORE ANYTHING ELSE, ONE WRITE, with a bound of its own after the restore's. A write
-	// that answered an error is never sent again: it may land late, after a later unmark, and a
-	// marked claim a person restores from the trash would be taken for this client's. It is read
-	// back instead, which cannot land late: a mark that shows is the one write's, proved.
-	// Otherwise the claim stays in the pool, where recovery finishes it if it is marked and says
-	// it if it is not.
+	// MARKED BEFORE ANYTHING ELSE, AT MOST ONE WRITE, with a bound of its own after the restore's.
+	// A write that answered an error is never sent again: it may land late, after a later unmark,
+	// and a marked claim a person restores from the trash would be taken for this client's. It is
+	// read back instead, which cannot land late, and proves only its own token. A mark the image
+	// already carries is not written over, so nothing of this attempt is left to land. Otherwise
+	// the claim stays in the pool, where recovery finishes it if it is marked and says it if it
+	// is not.
 	if err := c.markClaim(pair, handle); err != nil {
 		return false, fmt.Errorf("ceph: mark the claim %s, which stays in the pool: %w", handle, err)
 	}
@@ -374,21 +385,29 @@ func (c *Client) finishTrashClaim(ctx context.Context, claim, id string) error {
 	return c.returnToTrash(ctx, handle)
 }
 
-// markClaim sets a claim's active mark with one write and, if it answered an error, reads it
-// back: nil only once the mark is proved. (An rbd killed at its bound answers no exit status
-// either, so a write that never started cannot be told from one that may still land, and
+// markClaim proves a claim marked active: a mark it already carries, which a claim of it carried
+// into the trash and which has landed, or one write of a token of this attempt's own, read back if
+// it answered an error and proved only by that token. (An rbd killed at its bound answers no exit
+// status either, so a write that never started cannot be told from one that may still land, and
 // neither is sent again.)
 func (c *Client) markClaim(ctx context.Context, handle string) error {
-	_, err := c.rbdCmd(ctx, false, noBlocklist("image-meta", "set", handle, claimActiveKey, "active")...)
+	if mark, err := c.claimMark(ctx, handle); err == nil && isClaimMark(mark) {
+		return nil
+	}
+
+	token := claimActivePrefix + ":" + rand.Text()
+
+	_, err := c.rbdCmd(ctx, false, noBlocklist("image-meta", "set", handle, claimActiveKey, token)...)
 	if err == nil {
 		return nil
 	}
 
-	if marked, readErr := c.claimMarked(ctx, handle); readErr == nil && marked {
+	mark, readErr := c.claimMark(ctx, handle)
+	if readErr == nil && mark == token {
 		return nil
 	}
 
-	return err
+	return errors.Join(err, readErr)
 }
 
 // returnToTrash takes a claim's active mark off and moves it to the trash under its claim's name.
@@ -413,22 +432,29 @@ func (c *Client) returnToTrash(ctx context.Context, handle string) error {
 
 // claimMarked reads whether a claim carries its active mark, from its metadata's whole listing.
 func (c *Client) claimMarked(ctx context.Context, handle string) (bool, error) {
+	mark, err := c.claimMark(ctx, handle)
+
+	return err == nil && isClaimMark(mark), err
+}
+
+// claimMark reads the value of a claim's mark: empty when it carries none.
+func (c *Client) claimMark(ctx context.Context, handle string) (string, error) {
 	out, err := c.rbdCmd(ctx, true, "image-meta", "list", handle)
 	if err != nil {
-		return false, fmt.Errorf("ceph: read the metadata of the claim %s: %w", handle, err)
+		return "", fmt.Errorf("ceph: read the metadata of the claim %s: %w", handle, err)
 	}
 
 	// AN ANSWER OF NOTHING, as an image with no metadata may give, is no mark.
 	if len(trimSpace(out)) == 0 {
-		return false, nil
+		return "", nil
 	}
 
 	var meta map[string]string
 	if err := json.Unmarshal(trimSpace(out), &meta); err != nil || meta == nil {
-		return false, fmt.Errorf("ceph: %s did not answer with the json metadata of the claim %s", c.bin, handle)
+		return "", fmt.Errorf("ceph: %s did not answer with the json metadata of the claim %s", c.bin, handle)
 	}
 
-	return meta[claimActiveKey] == "active", nil
+	return meta[claimActiveKey], nil
 }
 
 // finishOwnTrashClaims finishes the marked claims this client's purge left in the pool, as a crash
