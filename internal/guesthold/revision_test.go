@@ -129,3 +129,19 @@ func TestAGuestHoldsItsTokenFromTheRevisionThatReceivesIt(t *testing.T) {
 		}
 	}
 }
+
+// A GUEST IS SUSPENDED ONLY WHEN ITS BARRIER SAYS ITS CHECKOUT SERVICE SUSPENDS (#514): a
+// golden captured before is refused, its golden to be built again, and this billet's is not.
+func TestOnlyAGuestWhoseBarrierSaysSoIsSuspended(t *testing.T) {
+	t.Parallel()
+
+	if BarrierRevision < SuspendRevision {
+		t.Fatalf("this billet's barrier is revision %d, below the suspension's %d, which its guest serves",
+			BarrierRevision, SuspendRevision)
+	}
+
+	if Suspends(TokenRevision) || Suspends(MinBarrierRevision) || !Suspends(SuspendRevision) {
+		t.Fatalf("Suspends(%d, %d, %d) = %t, %t, %t; want false, false, true", TokenRevision, MinBarrierRevision,
+			SuspendRevision, Suspends(TokenRevision), Suspends(MinBarrierRevision), Suspends(SuspendRevision))
+	}
+}

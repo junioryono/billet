@@ -99,8 +99,12 @@ func checkoutServe(ctx context.Context, env cli.Env, args []string) error {
 	// guest wrote is lost with it.
 	agent := guestcheckout.SystemdAgent{Systemctl: *systemctl, Unit: *agentUnit, Home: *home, Checkout: *dir}
 
-	if err := guestcheckout.Serve(ctx, listener, &guestcheckout.Server{Checkout: m, Agent: agent, Log: log},
-		log); err != nil {
+	// A SUSPENSION'S BARRIER (#514) freezes this guest's applications, unmounts the same
+	// home, and sets its clock on the way back.
+	workloads := suspendWorkloads{home: *home}
+
+	if err := guestcheckout.Serve(ctx, listener,
+		&guestcheckout.Server{Checkout: m, Agent: agent, Workloads: workloads, Log: log}, log); err != nil {
 		return fmt.Errorf("billet guest checkout serve: %w", err)
 	}
 

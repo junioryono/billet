@@ -75,6 +75,17 @@ const (
 	// RequestResumeAgent starts the coding agent again, on the conversation it ran, after a
 	// removal settled it and was refused. It is answered Restarted, or Unsettled.
 	RequestResumeAgent = "resume-agent"
+	// RequestSuspend prepares the guest for its suspension's capture (#514, ADR-017): the
+	// coding agent ends, every application is frozen behind the barrier, the home and the
+	// checkout are synced and the home is unmounted. It is answered Suspended, or Unsettled
+	// with what was done of it undone but the agent's end and the home's unmount, which the
+	// node's wake puts back.
+	RequestSuspend = "suspend"
+	// RequestWake, followed by the node's time in Unix nanoseconds, releases a suspension
+	// restored, or one whose suspend was aborted, once the node has pushed the home back:
+	// the clock is set to the node's when it is off, the agent starts, and the applications
+	// are thawed last. It is answered Woken, or Unsettled with the applications still held.
+	RequestWake = "wake"
 )
 
 // State is what a report says of the checkout.
@@ -97,6 +108,12 @@ const (
 	Synced State = "synced"
 	// Restarted is a resume-agent's answer: the agent's unit started again.
 	Restarted State = "restarted"
+	// Suspended is a suspend's answer: the agent ended, the applications frozen, the home
+	// and the checkout synced and the home unmounted.
+	Suspended State = "suspended"
+	// Woken is a wake's answer: the clock the node's, the agent started and the
+	// applications thawed.
+	Woken State = "woken"
 	// Unsettled is a settle, sync or resume-agent that could not be done, for a closed
 	// reason: what the home holds of the guest's last writes is could-not-tell.
 	Unsettled State = "unsettled"
@@ -138,6 +155,13 @@ const (
 	WhySync = "sync"
 	// WhyNoAgent is a service given no agent to settle.
 	WhyNoAgent = "no_agent"
+	// WhyApps is a suspend whose applications could not all be proved frozen, or a wake
+	// whose could not be thawed.
+	WhyApps = "apps"
+	// WhyHome is a suspend whose home could not be unmounted: something still holds it.
+	WhyHome = "home"
+	// WhyClock is a wake whose clock could not be set to the node's.
+	WhyClock = "clock"
 )
 
 var whys = map[string]bool{
@@ -145,7 +169,8 @@ var whys = map[string]bool{
 	WhyRequest: true, WhyLayout: true, WhyHidden: true,
 }
 
-var unsettledWhys = map[string]bool{WhyAgent: true, WhySync: true, WhyNoAgent: true}
+var unsettledWhys = map[string]bool{WhyAgent: true, WhySync: true, WhyNoAgent: true, WhyApps: true, WhyHome: true,
+	WhyClock: true}
 
 // The bounds, sized from what was measured on 2026-12-01 on the shared Linux host
 // (git 2.43.0, a loop-mounted ext4 as the checkout, its owner not root): a frozen
@@ -177,8 +202,8 @@ const (
 	// maxAnswer bounds an answer's line: every name at its longest with JSON's escapes
 	// around it, well past what MaxNamed and MaxName allow.
 	maxAnswer = 64 << 10
-	// maxRequest bounds a request's line.
-	maxRequest = 16
+	// maxRequest bounds a request's line: a wake's and its node's time the longest.
+	maxRequest = 40
 )
 
 // Report is what the guest's checkout holds that is nowhere else, as the guest says.
@@ -246,7 +271,7 @@ func (r Report) Check() error {
 		if named || !whys[r.Why] {
 			return fmt.Errorf("%w: an unread checkout without one reason of the set", ErrMalformed)
 		}
-	case Held, Settled, Synced, Restarted:
+	case Held, Settled, Synced, Restarted, Suspended, Woken:
 		if named || r.Why != "" || r.Branch != "" {
 			return fmt.Errorf("%w: a %s answer that names something", ErrMalformed, r.State)
 		}
@@ -593,6 +618,9 @@ type Server struct {
 	// Agent is what a settle, a sync and a resume-agent act on; nil answers each
 	// Unsettled.
 	Agent Agent
+	// Workloads is what a suspend and a wake freeze, thaw, unmount and set the clock
+	// through; nil answers each Unsettled.
+	Workloads Workloads
 	// FreezeBound and GitBound default to the package's.
 	FreezeBound time.Duration
 	GitBound    time.Duration
@@ -662,9 +690,21 @@ func (s *Server) Answer(ctx context.Context, stream io.ReadWriter) error {
 		return s.write(stream, d, s.sync(ctx))
 	case RequestResumeAgent:
 		return s.write(stream, d, s.resumeAgent(ctx))
-	default:
-		return s.write(stream, d, unread(WhyRequest))
+	case RequestSuspend:
+		return s.write(stream, d, s.suspend(ctx))
 	}
+
+	// A WAKE CARRIES THE NODE'S TIME, and nothing else: anything after it is no wake.
+	if at, ok := strings.CutPrefix(string(line), RequestWake+" "); ok {
+		nanos, err := strconv.ParseInt(at, 10, 64)
+		if err != nil || nanos <= 0 || strconv.FormatInt(nanos, 10) != at {
+			return s.write(stream, d, unread(WhyRequest))
+		}
+
+		return s.write(stream, d, s.wake(ctx, time.Unix(0, nanos)))
+	}
+
+	return s.write(stream, d, unread(WhyRequest))
 }
 
 // freeze answers a freeze, and holds it until the connection ends or its bound passes.
