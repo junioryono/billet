@@ -100,6 +100,7 @@ func TestAWorkspacesHomeIsSettledBeforeItsVMMIsStopped(t *testing.T) {
 		acts              string
 		settled           bool
 		unsettled         string
+		agentRestarted    bool
 		agentNotRestarted bool
 	}{
 		"a destroy, settled": {kind: nodeapi.CommandWorkspaceDestroy, home: true, acts: "settle,destroy",
@@ -111,7 +112,14 @@ func TestAWorkspacesHomeIsSettledBeforeItsVMMIsStopped(t *testing.T) {
 		"a removal carried out": {kind: nodeapi.CommandWorkspaceDestroySaved, home: true,
 			acts: "settle,destroy-saved", settled: true},
 		"a removal refused, its agent started again": {kind: nodeapi.CommandWorkspaceDestroySaved, home: true,
-			saved: provider.ErrCheckoutUnsaved, acts: "settle,destroy-saved,resume-agent"},
+			saved: provider.ErrCheckoutUnsaved, acts: "settle,destroy-saved,resume-agent", agentRestarted: true},
+		"a removal failing could-not-tell, its agent started again": {kind: nodeapi.CommandWorkspaceDestroySaved,
+			home: true, saved: errors.New("the VMM's pid could not be proved"), acts: "settle,destroy-saved,resume-agent",
+			agentRestarted: true},
+		"a removal refused by a guest too old to settle, whose agent was never ended": {
+			kind: nodeapi.CommandWorkspaceDestroySaved, home: true,
+			settleErr: &provider.HomeUnsettled{Why: provider.UnsettledTooOld}, saved: provider.ErrCheckoutUnread,
+			acts: "settle,destroy-saved"},
 		"a removal refused, its agent not started again": {kind: nodeapi.CommandWorkspaceDestroySaved, home: true,
 			saved: provider.ErrCheckoutUnread, startErr: errors.New("failed"),
 			acts: "settle,destroy-saved,resume-agent", agentNotRestarted: true},
@@ -130,7 +138,7 @@ func TestAWorkspacesHomeIsSettledBeforeItsVMMIsStopped(t *testing.T) {
 			}
 
 			res := r.WorkspaceCommand(t.Context(), tc.kind, cmd, false)
-			if !res.OK {
+			if !res.OK && tc.saved == nil {
 				t.Fatalf("answered %s", res.Error)
 			}
 
@@ -139,10 +147,10 @@ func TestAWorkspacesHomeIsSettledBeforeItsVMMIsStopped(t *testing.T) {
 			}
 
 			if res.Workspace.HomeSettled != tc.settled || res.Workspace.HomeUnsettled != tc.unsettled ||
-				res.Workspace.AgentNotRestarted != tc.agentNotRestarted {
-				t.Fatalf("answered settled %v unsettled %q agent not restarted %v, want %v %q %v",
-					res.Workspace.HomeSettled, res.Workspace.HomeUnsettled, res.Workspace.AgentNotRestarted,
-					tc.settled, tc.unsettled, tc.agentNotRestarted)
+				res.Workspace.AgentRestarted != tc.agentRestarted || res.Workspace.AgentNotRestarted != tc.agentNotRestarted {
+				t.Fatalf("answered settled %v unsettled %q agent restarted %v not restarted %v, want %v %q %v %v",
+					res.Workspace.HomeSettled, res.Workspace.HomeUnsettled, res.Workspace.AgentRestarted,
+					res.Workspace.AgentNotRestarted, tc.settled, tc.unsettled, tc.agentRestarted, tc.agentNotRestarted)
 			}
 		})
 	}

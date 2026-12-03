@@ -44,6 +44,7 @@ type SystemdAgent struct {
 	Systemctl, Unit string
 	Home, Checkout  string
 	CgroupRoot      string
+	Marker          string
 }
 
 var _ Agent = SystemdAgent{}

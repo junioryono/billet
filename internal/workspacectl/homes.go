@@ -109,6 +109,29 @@ func (c *Computes) recordHome(ctx context.Context, id string, cmp workspace.Comp
 			"its last writes is could-not-tell", "workspace", id, "compute", cmp.ID, "node", cmp.Node, "reason", why)
 	}
 
+	c.setHome(ctx, id, cmp, why)
+}
+
+// homeUnanswered records workspace id's home unanswered before a stop of cmp that names it
+// is asked (#1316), so an answer lost after the VMM stopped leaves could-not-tell, never what
+// was recorded before: what the node answers replaces it.
+func (c *Computes) homeUnanswered(ctx context.Context, id string, cmp workspace.Compute, home *nodeapi.HomeDelivery) {
+	if cmp.Kind != workspace.KindWorkspace || home == nil || id == "" {
+		return
+	}
+
+	c.setHome(ctx, id, cmp, nodeapi.HomeUnanswered)
+}
+
+// keepHome puts back what workspace ws's home held recorded before a removal that stopped
+// nothing, which homeUnanswered replaced while it was asked.
+func (c *Computes) keepHome(ctx context.Context, ws workspace.Workspace) {
+	c.setHome(ctx, ws.ID, workspace.Compute{}, ws.HomeUnsettled)
+}
+
+// setHome writes why for workspace id, logging a write that fails: it holds no proof of a
+// stop, and nothing asked again could record it later.
+func (c *Computes) setHome(ctx context.Context, id string, cmp workspace.Compute, why string) {
 	if err := c.ledger.SetHomeUnsettled(ctx, id, why); err != nil {
 		c.log.Warn("what became of a workspace's home at its stop could not be recorded", "workspace", id,
 			"compute", cmp.ID, "reason", why, "error", err)

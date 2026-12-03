@@ -17,8 +17,8 @@ func destroysNamingAHome(w *scriptedWire) int {
 
 	n := 0
 
-	for _, c := range w.asked {
-		if c.Kind == nodeapi.CommandWorkspaceDestroy && c.Workspace != nil && c.Workspace.Home != nil {
+	for i := range w.asked {
+		if c := &w.asked[i]; c.Kind == nodeapi.CommandWorkspaceDestroy && c.Workspace != nil && c.Workspace.Home != nil {
 			n++
 		}
 	}

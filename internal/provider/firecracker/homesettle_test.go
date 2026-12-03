@@ -50,14 +50,22 @@ func settleGuest(agent guestcheckout.Agent, old bool) func(context.Context, stri
 
 			if old {
 				line := make([]byte, 64)
-				_, _ = guest.Read(line)
-				_, _ = guest.Write([]byte(`{"state":"unread","why":"request"}` + "\n"))
+				if _, err := guest.Read(line); err != nil {
+					return
+				}
+
+				if _, err := guest.Write([]byte(`{"state":"unread","why":"request"}` + "\n")); err != nil {
+					return
+				}
 
 				return
 			}
 
-			_ = (&guestcheckout.Server{Checkout: &fakeCheckoutGuest{}, Agent: agent}).Answer(
-				context.Background(), guest)
+			// ITS ERROR IS THE ASKER'S CLOSE: what is asserted is what the asker read.
+			if err := (&guestcheckout.Server{Checkout: &fakeCheckoutGuest{}, Agent: agent}).Answer(
+				context.Background(), guest); err != nil {
+				return
+			}
 		}()
 
 		return node, nil

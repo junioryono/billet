@@ -1168,8 +1168,11 @@ type WorkspaceResult struct {
 	// for a suspend) on this command: neither it nor HomeUnsettled is a command that asked
 	// nothing of a guest (no home, or no VMM left to ask), which changes nothing recorded.
 	HomeSettled bool `json:"home_settled,omitempty"`
-	// AgentNotRestarted, from VersionHomeSettle, is a removal refused after its guest was
-	// settled whose coding agent could not be started again: the workspace runs without it.
+	// AgentRestarted and AgentNotRestarted, from VersionHomeSettle, are a removal refused, or
+	// not carried out, after its guest's settle may have ended its coding agent: started
+	// again, or not, so the workspace runs without it. Neither is a removal whose agent was
+	// never ended (no home, no backend or guest that settles one).
+	AgentRestarted    bool `json:"agent_restarted,omitempty"`
 	AgentNotRestarted bool `json:"agent_not_restarted,omitempty"`
 }
 

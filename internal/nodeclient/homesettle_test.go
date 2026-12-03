@@ -16,7 +16,7 @@ func (*settlingCompute) WorkspaceCommand(context.Context, nodeapi.CommandKind, n
 	bool,
 ) nodeapi.CommandResult {
 	return nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{Stopped: true,
-		HomeUnsettled: "agent", AgentNotRestarted: true}}
+		HomeUnsettled: "agent", HomeSettled: true, AgentRestarted: true, AgentNotRestarted: true}}
 }
 
 // WHAT BECAME OF A HOME'S SETTLEMENT IS SAID ONLY ON THE WIRE THAT CARRIES IT (#1316): a
@@ -30,13 +30,14 @@ func TestAHomesSettlementIsSaidOnlyOnTheWireThatCarriesIt(t *testing.T) {
 
 	older := execute(t.Context(), &settlingCompute{}, cmd, false, nodeapi.VersionHomeSettle-1)
 	if older.Workspace == nil || !older.Workspace.Stopped || older.Workspace.HomeUnsettled != "" ||
-		older.Workspace.AgentNotRestarted {
+		older.Workspace.HomeSettled || older.Workspace.AgentRestarted || older.Workspace.AgentNotRestarted {
 		t.Errorf("on wire %d the answer is %+v, want it stopped and saying nothing of the home",
 			nodeapi.VersionHomeSettle-1, older.Workspace)
 	}
 
 	current := execute(t.Context(), &settlingCompute{}, cmd, false, nodeapi.VersionHomeSettle)
-	if current.Workspace == nil || current.Workspace.HomeUnsettled != "agent" || !current.Workspace.AgentNotRestarted {
+	if current.Workspace == nil || current.Workspace.HomeUnsettled != "agent" || !current.Workspace.HomeSettled ||
+		!current.Workspace.AgentRestarted || !current.Workspace.AgentNotRestarted {
 		t.Errorf("on wire %d the answer is %+v, want its home unsettled for the agent and the agent not restarted",
 			nodeapi.VersionHomeSettle, current.Workspace)
 	}

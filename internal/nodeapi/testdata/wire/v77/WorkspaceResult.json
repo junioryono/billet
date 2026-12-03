@@ -79,5 +79,6 @@
   "fork_refused": "WorkspaceResult.fork_refused",
   "home_unsettled": "WorkspaceResult.home_unsettled",
   "home_settled": true,
+  "agent_restarted": true,
   "agent_not_restarted": true
 }

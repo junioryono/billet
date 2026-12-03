@@ -68,11 +68,18 @@ func (p *Provider) askHome(ctx context.Context, instance, request string, want g
 	if err != nil {
 		return unanswered(err)
 	}
-	defer stream.Close() //nolint:errcheck // one request a connection, answered or not
+	defer func() { _ = stream.Close() }()
 
-	if d, ok := stream.(interface{ SetDeadline(t time.Time) error }); ok {
-		if err := d.SetDeadline(time.Now().Add(bound)); err != nil {
-			return unanswered(fmt.Errorf("firecracker: %s: bound its answer: %w", instance, err))
+	// ONE BOUND, THE ASK'S, from before the dial: a slow dial gives the guest no second one,
+	// and the caller's end closes the stream whatever it waits on.
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+	defer stop()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		if d, ok := stream.(interface{ SetDeadline(t time.Time) error }); ok {
+			if err := d.SetDeadline(deadline); err != nil {
+				return unanswered(fmt.Errorf("firecracker: %s: bound its answer: %w", instance, err))
+			}
 		}
 	}
 

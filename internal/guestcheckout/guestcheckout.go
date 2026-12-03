@@ -523,6 +523,11 @@ type Agent interface {
 	Start(ctx context.Context) error
 }
 
+// SettledMarker is the file a settle leaves while its VMM is being stopped (#1316): the
+// coding agent's start refuses to start while it is there, so a start queued at the
+// guest's boot never runs after a settle answered, and a resume-agent removes it first.
+const SettledMarker = "/run/billet/agent-settled"
+
 // The bounds of settling the home (#1316), from the request's reading to the answer: the
 // asker's own bound is SettleBound and a little more.
 const (

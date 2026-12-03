@@ -960,8 +960,12 @@ func (r *Runner) detachHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 func (r *Runner) settleHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, instance string, sync bool,
 	out *nodeapi.WorkspaceResult,
 ) {
+	// A COMMAND NAMING NO HOME IS SETTLED STILL when this node recorded one for the compute,
+	// or cannot tell: the plane sends no name when it could not read it.
 	if homeHint(cmd) == nil {
-		return
+		if _, found, err := r.readHomeRecord(cmd.Compute); err == nil && !found {
+			return
+		}
 	}
 
 	settler, ok := r.provider.(provider.HomeSettler)
@@ -1200,8 +1204,9 @@ func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provi
 	case !carries && len(cmd.Deliveries) > 0:
 		return out, nil, fmt.Errorf("the command carries %d deliveries, and only a workspace's start or a deliver "+
 			"carries any", len(cmd.Deliveries))
-	case cmd.Home != nil && kind != nodeapi.CommandWorkspaceDestroy && kind != nodeapi.CommandWorkspaceDestroySaved:
-		return out, nil, fmt.Errorf("the %s names a home to let go of, which only a workspace's destroy or removal "+
+	case cmd.Home != nil && kind != nodeapi.CommandWorkspaceDestroy && kind != nodeapi.CommandWorkspaceDestroySaved &&
+		kind != nodeapi.CommandWorkspaceSuspend:
+		return out, nil, fmt.Errorf("the %s names a home, which only a workspace's destroy, removal or suspend "+
 			"does", kind)
 	}
 

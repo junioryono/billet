@@ -462,13 +462,18 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 	}
 
 	// ITS OWNER'S HOME NAMED, so its node writes it back before the capture, keeping its
-	// agent (#1316). A hint, as a destroy's is: one that cannot be read now goes without.
-	home, err := c.namedHome(ctx, cmp, target.Wire)
-	if err != nil {
-		c.log.Warn("a suspend goes without naming its home, which could not be read", "compute", cmp.ID,
-			"error", err)
+	// agent (#1316): only to a process that settles one, since an older one refuses a suspend
+	// naming a home. A hint, as a destroy's is: one that cannot be read now goes without.
+	var home *nodeapi.HomeDelivery
 
-		home = nil
+	if target.Wire >= nodeapi.VersionHomeSettle {
+		named, err := c.namedHome(ctx, cmp, target.Wire)
+		if err != nil {
+			c.log.Warn("a suspend goes without naming its home, which could not be read", "compute", cmp.ID,
+				"error", err)
+		}
+
+		home = named
 	}
 
 	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, nodeapi.WorkspaceCommand{

@@ -26,6 +26,7 @@ import (
 	"github.com/junioryono/billet/internal/agentguest"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/guestcheckout"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/regularfile"
 )
@@ -401,6 +402,15 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 
 	if err := c.check(); err != nil {
 		return err
+	}
+
+	// NOT WHILE ITS HOME IS SETTLED FOR A STOP (#1316): a start queued at boot that runs after
+	// the settle answered would start the writer again before the VMM is stopped.
+	if _, err := os.Stat(guestcheckout.SettledMarker); err == nil {
+		return errors.New("billet guest agent start: this workspace's home was settled for its VM's stop, so its " +
+			"agent is not started; a refused removal starts it again")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("billet guest agent start: whether the home was settled for a stop: %w", err)
 	}
 
 	account, err := agentAccount(c.user)

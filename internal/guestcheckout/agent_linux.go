@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -27,6 +28,18 @@ type SystemdAgent struct {
 	// CgroupRoot is where the unit's cgroup is found, /sys/fs/cgroup/system.slice by
 	// default.
 	CgroupRoot string
+	// Marker is the file a settle leaves for the agent's start to refuse by, SettledMarker
+	// by default.
+	Marker string
+}
+
+// marker is a's settle marker.
+func (a SystemdAgent) marker() string {
+	if a.Marker == "" {
+		return SettledMarker
+	}
+
+	return a.Marker
 }
 
 var _ Agent = SystemdAgent{}
@@ -37,12 +50,19 @@ const pollEvery = 100 * time.Millisecond
 // End sends SIGTERM to every process in the agent's unit, and waits until none is left.
 // A unit with no process is already ended.
 func (a SystemdAgent) End(ctx context.Context) error {
+	// THE MARKER FIRST, so a start queued at boot that runs after this answered never starts
+	// the writer again before the VMM is stopped.
+	if err := os.WriteFile(a.marker(), nil, 0o644); err != nil { //nolint:gosec // G306: root's, read by root's start
+		return fmt.Errorf("guestcheckout: leave the settle's marker: %w", err)
+	}
+
 	if empty, err := a.ended(); err == nil && empty {
 		return nil
 	}
 
 	// THE WHOLE CGROUP, the tmux server and every agent it holds: each is told to end, and
 	// writes its own last state as it does.
+	//nolint:gosec // G204: systemctl by the absolute path the service was started with, and the unit it names.
 	if out, err := exec.CommandContext(ctx, a.Systemctl, "kill", "--signal=SIGTERM", "--", a.Unit).
 		CombinedOutput(); err != nil {
 		if empty, readErr := a.ended(); readErr == nil && empty {
@@ -51,6 +71,9 @@ func (a SystemdAgent) End(ctx context.Context) error {
 
 		return fmt.Errorf("guestcheckout: ask the coding agent to end: %w (%d bytes said)", err, len(out))
 	}
+
+	tick := time.NewTicker(pollEvery)
+	defer tick.Stop()
 
 	for {
 		empty, err := a.ended()
@@ -65,54 +88,65 @@ func (a SystemdAgent) End(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("guestcheckout: the coding agent did not end: %w", ctx.Err())
-		case <-time.After(pollEvery):
+		case <-tick.C:
 		}
 	}
 }
 
-// ended says whether the agent's unit holds no process: its cgroup gone, or empty.
+// ended says whether the agent's unit holds no process, in its cgroup or any beneath it:
+// cgroup.events' populated, which counts descendants, is 0, or the unit has no cgroup.
 func (a SystemdAgent) ended() (bool, error) {
 	root := a.CgroupRoot
 	if root == "" {
 		root = "/sys/fs/cgroup/system.slice"
 	}
 
-	procs, err := os.ReadFile(filepath.Join(root, a.Unit, "cgroup.procs"))
+	events, err := os.ReadFile(filepath.Join(root, a.Unit, "cgroup.events"))
 	if errors.Is(err, os.ErrNotExist) {
 		return true, nil
 	}
 
 	if err != nil {
-		return false, fmt.Errorf("guestcheckout: read the coding agent's processes: %w", err)
+		return false, fmt.Errorf("guestcheckout: read the coding agent's cgroup: %w", err)
 	}
 
-	return strings.TrimSpace(string(procs)) == "", nil
+	for line := range strings.SplitSeq(string(events), "\n") {
+		if value, ok := strings.CutPrefix(line, "populated "); ok {
+			return strings.TrimSpace(value) == "0", nil
+		}
+	}
+
+	return false, errors.New("guestcheckout: the coding agent's cgroup does not say whether it is populated")
 }
 
 // Sync syncs the home's filesystem, when the home is mounted, and the checkout's, each with
 // syncfs, within ctx: a sync that does not end in time is could-not-tell, and is left to
 // end on its own.
 func (a SystemdAgent) Sync(ctx context.Context) error {
-	var dirs []string
-
-	if mounted, err := isMountPoint(a.Home); err != nil {
-		return err
-	} else if mounted {
-		dirs = append(dirs, a.Home)
-	}
-
-	if a.Checkout != "" {
-		dirs = append(dirs, a.Checkout)
+	// ONE SYNC AT A TIME: one that a cluster which stopped answering holds in the kernel is
+	// never joined by another, so the service's connections are not spent on it.
+	if !syncing.TryLock() {
+		return errors.New("guestcheckout: an earlier sync of the home has not returned")
 	}
 
 	done := make(chan error, 1)
 
+	// THE WHOLE OF IT IN THE BOUNDED GOROUTINE, the home's mount check too: a stat of a home
+	// whose cluster stopped answering hangs as a sync would.
 	go func() {
-		var errs []error
+		defer syncing.Unlock()
 
-		for _, dir := range dirs {
-			errs = append(errs, syncfs(dir))
+		errs := make([]error, 0, 3)
+
+		mounted, err := isMountPoint(a.Home)
+		errs = append(errs, err)
+
+		if mounted {
+			errs = append(errs, syncfs(a.Home))
 		}
+
+		// THE CHECKOUT IS NOT OPTIONAL: one that cannot be opened is no sync of it.
+		errs = append(errs, syncfs(a.Checkout))
 
 		done <- errors.Join(errs...)
 	}()
@@ -125,17 +159,17 @@ func (a SystemdAgent) Sync(ctx context.Context) error {
 	}
 }
 
+// syncing is held while a sync runs, which a cluster that stopped answering may hold for
+// good: the service keeps one, never more.
+var syncing sync.Mutex
+
 // syncfs writes back everything held of dir's filesystem.
 func syncfs(dir string) error {
 	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if errors.Is(err, unix.ENOENT) {
-		return nil
-	}
-
 	if err != nil {
 		return fmt.Errorf("guestcheckout: open %s to sync it: %w", dir, err)
 	}
-	defer unix.Close(fd) //nolint:errcheck // read-only, synced already
+	defer func() { _ = unix.Close(fd) }()
 
 	if err := unix.Syncfs(fd); err != nil {
 		return fmt.Errorf("guestcheckout: sync %s: %w", dir, err)
@@ -163,9 +197,17 @@ func isMountPoint(dir string) (bool, error) {
 	return st.Dev != parent.Dev, nil
 }
 
-// Start starts the agent's unit again, within ctx.
+// Start starts the agent's unit again, within ctx: RESTART, NOT START, since the unit is a
+// oneshot that remains active (exited) once its processes were ended, which a start takes as
+// done. Its start resumes the conversation it began, once, when the agent ends at once.
 func (a SystemdAgent) Start(ctx context.Context) error {
-	if out, err := exec.CommandContext(ctx, a.Systemctl, "start", "--", a.Unit).CombinedOutput(); err != nil {
+	// THE MARKER GONE FIRST, or the start would refuse itself.
+	if err := os.Remove(a.marker()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("guestcheckout: remove the settle's marker: %w", err)
+	}
+
+	//nolint:gosec // G204: systemctl by the absolute path the service was started with, and the unit it names.
+	if out, err := exec.CommandContext(ctx, a.Systemctl, "restart", "--", a.Unit).CombinedOutput(); err != nil {
 		return fmt.Errorf("guestcheckout: start the coding agent: %w (%d bytes said)", err, len(out))
 	}
 

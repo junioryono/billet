@@ -460,7 +460,8 @@ func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
 	for _, holder := range []*workspace.Workspace{latest, kept} {
 		if holder.HomeUnsettled != "" && !req.AcceptUnsettled {
 			return fmt.Errorf("%w: %w (workspace %s: %s); resume it accepting what your home holds "+
-				"(--accept-unsettled) to go on from there", alloc.ErrWorkspaceRefused, ErrConversationUnsettled,
+				"(--accept-unsettled, or accept_unsettled) to go on from there", alloc.ErrWorkspaceRefused,
+				ErrConversationUnsettled,
 				holder.Name, workspace.DescribeHomeUnsettled(holder.HomeUnsettled))
 		}
 	}

@@ -2198,7 +2198,8 @@ func execute(
 			// WHAT BECAME OF A HOME'S SETTLEMENT ONLY ON THE WIRE THAT CARRIES IT (#1316): a plane
 			// below it would refuse the whole answer, and records the stop as too old to settle.
 			if out.Workspace != nil && negotiated < nodeapi.VersionHomeSettle {
-				out.Workspace.HomeUnsettled, out.Workspace.HomeSettled, out.Workspace.AgentNotRestarted = "", false, false
+				out.Workspace.HomeUnsettled, out.Workspace.HomeSettled = "", false
+				out.Workspace.AgentRestarted, out.Workspace.AgentNotRestarted = false, false
 			}
 
 			return out

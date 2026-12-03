@@ -111,12 +111,32 @@ func (s *savedStops) has(compute string) bool {
 	return ok
 }
 
+// agentMayHaveEnded says whether the settle out answers may have ended the guest's coding
+// agent: one settled, or unsettled where its agent was asked to end (its end, its sync, or
+// a guest that did not answer); never one too old to be asked, or with no agent.
+func agentMayHaveEnded(out *nodeapi.WorkspaceResult) bool {
+	switch {
+	case out.HomeSettled:
+		return true
+	case out.HomeUnsettled == provider.UnsettledAgent, out.HomeUnsettled == provider.UnsettledSync,
+		out.HomeUnsettled == provider.UnsettledUnanswered:
+		return true
+	default:
+		return false
+	}
+}
+
 // resumeAgent starts again the coding agent a settle ended, once the removal it was ended
 // for is refused, and says so in out when it could not: the workspace runs on without it.
 func (r *Runner) resumeAgent(ctx context.Context, cmd nodeapi.WorkspaceCommand, instance string,
 	out *nodeapi.WorkspaceResult,
 ) {
-	if !out.HomeSettled && out.HomeUnsettled == "" {
+	ended := agentMayHaveEnded(out)
+
+	// THE REFUSED REMOVAL STOPPED NOTHING: what the settle said is not a stop's.
+	out.HomeSettled, out.HomeUnsettled = false, ""
+
+	if !ended {
 		return
 	}
 
@@ -132,10 +152,11 @@ func (r *Runner) resumeAgent(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 			"compute", cmd.Compute, "workspace", cmd.Workspace, "error", err)
 
 		out.AgentNotRestarted = true
+
+		return
 	}
 
-	// THE REFUSED REMOVAL STOPPED NOTHING: what the settle said is not a stop's.
-	out.HomeSettled, out.HomeUnsettled = false, ""
+	out.AgentRestarted = true
 }
 
 // workspaceDestroySaved stops a running workspace's VMM only once its guest, every write
@@ -204,7 +225,9 @@ func (r *Runner) workspaceDestroySaved(ctx context.Context, cmd nodeapi.Workspac
 
 	teardown, err := keeper.DestroySaved(ctx, name)
 
-	if errors.Is(err, provider.ErrCheckoutUnsaved) || errors.Is(err, provider.ErrCheckoutUnread) {
+	// A VMM NOT PROVED STOPPED BY AN ERROR runs on: the agent the settle may have ended is
+	// started again, whatever refused or failed the removal.
+	if err != nil && teardown != provider.TeardownStopped {
 		r.resumeAgent(ctx, cmd, name, out)
 	}
 

@@ -248,6 +248,11 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 			"error", err)
 
 		home = nil
+
+		// AND WHAT BECOMES OF IT IS COULD-NOT-TELL (#1316): nothing recorded answers for it.
+		if cmp.Kind == workspace.KindWorkspace {
+			c.setHome(ctx, cmp.WorkspaceID, cmp, nodeapi.HomeUnanswered)
+		}
 	}
 
 	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT, AND
@@ -265,6 +270,9 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 		// the instance to the session its restore recorded.
 		dispatch.MinWire = nodeapi.VersionBrowserSessions
 	}
+
+	// COULD-NOT-TELL UNTIL ITS NODE SAYS (#1316), as a removal's is.
+	c.homeUnanswered(ctx, cmp.WorkspaceID, cmp, home)
 
 	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroy,
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider, Home: home}, dispatch)
@@ -358,6 +366,12 @@ func (c *Computes) Presence(ctx context.Context, cmp workspace.Compute) (bool, e
 	delete(c.absentSince, cmp.ID)
 	delete(c.lastFind, cmp.ID)
 	c.mu.Unlock()
+
+	// A VMM THAT ENDED BY ITSELF settled nothing (#1316): what its home holds of its guest's
+	// last writes is could-not-tell.
+	if cmp.Kind == workspace.KindWorkspace && c.homes != nil {
+		c.setHome(ctx, cmp.WorkspaceID, cmp, nodeapi.HomeUnanswered)
+	}
 
 	return true, c.ledger.MarkComputeGone(ctx, cmp.ID, cmp.Epoch, workspace.ProofInventoryAbsent, "")
 }
