@@ -50,13 +50,35 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
     }
   }, [tell]);
 
-  // THE DEADLINE, cancelled by the effect's cleanup alone: a cleanup that React replays
-  // (Strict Mode) leaves the token where it is, and the effect's next run starts the
-  // deadline again.
+  // A WEBVIEW WHOSE PAGE DIED after the hand-off ends the view, once; before it, as fail.
+  const lost = useCallback(() => {
+    pending.current = null;
+    if (stage.current === "waiting") {
+      fail();
+      return;
+    }
+    if (stage.current === "handed" || stage.current === "open") {
+      stage.current = "ended";
+      tell({ type: "ended", why: "lost", code: 0 });
+    }
+  }, [fail, tell]);
+
+  // THE DEADLINE runs until the page says it connected or ended, not only until the token
+  // is injected: an injection that landed in a document reloaded meanwhile reaches no
+  // opener, and the view then ends rather than waiting forever. It is cancelled by the
+  // effect's cleanup alone: a cleanup that React replays (Strict Mode) leaves the token
+  // where it is, and the effect's next run starts the deadline again.
   useEffect(() => {
-    const timer = setTimeout(fail, READY_WAIT);
+    const timer = setTimeout(() => {
+      if (stage.current === "waiting") {
+        fail();
+      } else if (stage.current === "handed") {
+        stage.current = "ended";
+        tell({ type: "ended", why: "unavailable", code: 0 });
+      }
+    }, READY_WAIT);
     return () => clearTimeout(timer);
-  }, [fail]);
+  }, [fail, tell]);
 
   const onMessage = useCallback((e) => {
     const { data, url: from } = e.nativeEvent;
@@ -69,6 +91,12 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       return;
     }
     if (ev.type === "ready") {
+      // A SECOND READY is a page that reloaded after its token went: it holds none now.
+      if (stage.current === "handed" || stage.current === "open") {
+        stage.current = "ended";
+        tell({ type: "ended", why: "lost", code: 0 });
+        return;
+      }
       if (stage.current !== "waiting") {
         return;
       }
@@ -81,6 +109,14 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       stage.current = "handed";
       webview.current.injectJavaScript(script);
       return;
+    }
+    if (stage.current === "ended") {
+      return;
+    }
+    if (ev.type === "connected") {
+      stage.current = "open";
+    } else if (ev.type === "ended") {
+      stage.current = "ended";
     }
     tell(ev);
   }, [tell, fail]);
@@ -98,6 +134,8 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       onMessage={onMessage}
       onError={fail}
       onHttpError={fail}
+      onContentProcessDidTerminate={lost}
+      onRenderProcessGone={lost}
       javaScriptEnabled
       domStorageEnabled={false}
       incognito

@@ -61,6 +61,27 @@ test("a waiting tap no field takes ends at its time, and not before; a confirmed
   assert.equal(a.expire(99999), "");
 });
 
+test("a tap on a field the page already has in focus is confirmed at once and never expires", () => {
+  const a = new Arm(1000);
+  // AN AUTOFOCUSED FIELD: the page sends no report for the tap, since its focus is unchanged.
+  a.tap(doc, 1000, password);
+  assert.equal(a.expire(3500), "");
+  assert.equal(a.holds(doc), true);
+  // A TAP THAT MOVES THE FOCUS to another kind is still answered within the tap's time.
+  a.tap(doc, 10000, email);
+  assert.equal(a.focus(password, doc, 10300), "show");
+  assert.equal(a.expire(12500), "");
+  // AND THE FOCUS THEN LEAVING EVERY FIELD ends it.
+  assert.equal(a.focus("", doc, 13000), "end");
+});
+
+test("a waiting arm past its time is over even before its timer runs", () => {
+  const a = new Arm(1000);
+  a.tap(doc, 0);
+  assert.equal(a.focus(email, doc, 60000), "end");
+  assert.equal(a.holds(doc), false);
+});
+
 test("another document is never under a tap on this one", () => {
   const a = new Arm(1000);
   a.tap(doc, 0);

@@ -164,16 +164,22 @@ func TestRealLiveViewOnAPhone(t *testing.T) {
 	viewerURL := edgeOrigin + api.ViewerPath(phoneSession)
 
 	// THE TOKEN OPENS NO OTHER SESSION'S VIEW.
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}} //nolint:gosec // the test's own certificate
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
 	other := "wss" + strings.TrimPrefix(edgeOrigin, "https") + "/api/v1/browser/sessions/" +
 		strings.Repeat("f", 32) + "/view"
 
-	if s, resp, err := websocket.DialOffering(ctx, other, []string{api.LiveViewSubprotocol,
-		api.LiveViewTokenProtocol + first.Reveal()}, api.LiveViewSubprotocol, nil, client); err == nil {
+	s, resp, err := websocket.DialOffering(ctx, other, []string{api.LiveViewSubprotocol,
+		api.LiveViewTokenProtocol + first.Reveal()}, api.LiveViewSubprotocol, nil, client)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+
+	switch {
+	case err == nil:
 		_ = s.Close()
 
 		t.Fatal("the token opened another session's view")
-	} else if resp == nil || resp.StatusCode != http.StatusNotFound {
+	case resp == nil || resp.StatusCode != http.StatusNotFound:
 		t.Errorf("another session's view answered %v, want 404", resp)
 	}
 
@@ -315,7 +321,8 @@ func (s *titledStream) Read(p []byte) (int, error) {
 			framed := make([]byte, 5, 5+len(pages))
 			framed[0] = 't'
 			binary.BigEndian.PutUint32(framed[1:], uint32(len(pages)))
-			s.buf = append(framed, pages...)
+			framed = append(framed, pages...)
+			s.buf = framed
 		}
 	}
 
@@ -458,7 +465,7 @@ func startSignInSite(t *testing.T) *signInSite {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /signin", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, `<!doctype html><html><head><meta name="viewport" content="width=device-width">`+
+		writePage(w, `<!doctype html><html><head><meta name="viewport" content="width=device-width">`+
 			`<title>Sign in &lt;img src=x onerror=parent.__pwned=1&gt;</title></head><body>`+
 			`<form method="post" action="/signin">`+
 			`<input id="email" name="email" type="email" autocomplete="username" style="font-size:20px;margin:40px 10px;width:300px">`+
@@ -477,7 +484,7 @@ func startSignInSite(t *testing.T) *signInSite {
 		s.mu.Unlock()
 
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, "<!doctype html><title>Signed in</title><h1 id=done>Signed in as "+
+		writePage(w, "<!doctype html><title>Signed in</title><h1 id=done>Signed in as "+
 			html.EscapeString(r.PostForm.Get("email"))+"</h1>")
 	})
 
@@ -487,6 +494,14 @@ func startSignInSite(t *testing.T) *signInSite {
 	s.url = ts.URL + "/signin"
 
 	return s
+}
+
+// writePage writes a page's body; a write that fails is a browser that has gone, which
+// the driver's own step then says.
+func writePage(w io.Writer, body string) {
+	if _, err := io.WriteString(w, body); err != nil {
+		return
+	}
 }
 
 // tlsListener is a loopback listener and the https origin it is reached on.
@@ -542,7 +557,7 @@ func embedPage(edgeOrigin string) http.Handler {
 type phoneStreams struct {
 	ports   map[int]string
 	session string
-	life    context.Context //nolint:containedctx // the session's running, which every stream ends with
+	life    context.Context
 	embed   string
 	tokens  map[string]string
 

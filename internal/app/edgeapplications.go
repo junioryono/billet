@@ -105,7 +105,7 @@ func (s edgeApplications) Application(ctx context.Context, id, keyID string) (ap
 // The key that asked must still stand in the write's transaction.
 func (s edgeApplications) SetEmbedOrigins(ctx context.Context, id, keyID string, origins []string, by string,
 ) ([]string, error) {
-	kept, err := s.a.SetApplicationEmbedOrigins(ctx, id, origins, by, keyID)
+	kept, err := s.a.SetApplicationEmbedOriginsByKey(ctx, id, keyID, origins, by)
 	if errors.Is(err, alloc.ErrApplicationNotFound) || errors.Is(err, alloc.ErrApplicationRemoved) {
 		return nil, api.ErrNoApplication
 	}

@@ -52,6 +52,15 @@ function sameDoc(a, b) {
   return !!a && !!b && a.page === b.page && a.doc === b.doc;
 }
 
+// focusDocOf is the page and document a focus report names, or null for one that names
+// none (nothing focused, or an engine before it named them).
+function focusDocOf(v) {
+  if (!v || typeof v.page !== "string" || v.page === "" || !Number.isSafeInteger(v.doc) || v.doc <= 0) {
+    return null;
+  }
+  return { page: v.page, doc: v.doc };
+}
+
 
 
 // LiveView draws the view into root's elements and speaks to the view's WebSocket.
@@ -74,6 +83,7 @@ export class LiveView {
     this.mirror = new Mirror();
     this.field = null;
     this.focus = null;
+    this.focusDoc = null;
     // arm is the mirrored field's authority, a person's own tap on one document: only
     // under it is a field shown, so a page that focuses a password field cannot raise a
     // field the platform fills by itself.
@@ -252,10 +262,13 @@ export class LiveView {
   // an address's that the platform would fill, but under the person's own tap on it.
   onFocus(v) {
     this.focus = mirrorFor(v);
+    // THE DOCUMENT THE FIELD IS IN, as the engine names it; an engine before it names
+    // none, and its report is taken for the document shown.
+    this.focusDoc = focusDocOf(v);
     if (!this.held) {
       return;
     }
-    switch (this.arm.focus(kindOf(this.focus), this.meta, Date.now())) {
+    switch (this.arm.focus(kindOf(this.focus), this.focusDoc || this.meta, Date.now())) {
       case "show":
         clearTimeout(this.focusTimer);
         this.showMirror(this.focus);
@@ -439,12 +452,16 @@ export class LiveView {
     if (!this.held || !this.meta) {
       return;
     }
-    this.arm.tap(this.meta, Date.now());
-    const want = this.focus || mirrorFor({ tag: "input", type: "text" });
+    // THE PAGE'S FIELD COUNTS ONLY ON THE DOCUMENT SHOWN: a field another document named
+    // (the last one's, or the next one's before its frame) makes a plain field until the
+    // document shown names one.
+    const current = this.focus && (!this.focusDoc || sameDoc(this.focusDoc, this.meta)) ? this.focus : null;
+    this.arm.tap(this.meta, Date.now(), kindOf(current));
+    const want = current || mirrorFor({ tag: "input", type: "text" });
     const field = this.field || this.makeField(want);
     // SHOWN BEFORE IT IS FOCUSED: a hidden field takes no focus, and the page's word on
     // which field it focused comes only after the tap that must raise the keyboard.
-    if (!this.focus) {
+    if (!current) {
       this.mirrorWrap.querySelector("label").textContent = want.label;
     }
     this.root.classList.add("typing");
@@ -496,6 +513,11 @@ export class LiveView {
     const rect = this.canvas.getBoundingClientRect();
     const press = this.press;
     if (type === "down") {
+      // ONE PRESS AT A TIME, as the remote page has one mouse: a second pointer's press
+      // while one is held sends nothing, so the first's release still finds its press.
+      if (press && !press.dropped) {
+        return;
+      }
       const at = toPage(this.meta, rect, ev.clientX, ev.clientY);
       if (!at) {
         return;
@@ -517,9 +539,11 @@ export class LiveView {
       if (press.dropped) {
         return;
       }
-      const at = toPage(this.meta, rect, ev.clientX, ev.clientY, true) || { x: 0, y: 0 };
+      const mapped = toPage(this.meta, rect, ev.clientX, ev.clientY, true);
       const button = type === "move" ? "none" : press.button;
-      this.send(pointerFrame(press.target, type, at, ev, { button, clicks: type === "move" ? 0 : 1 }));
+      // A RELEASE WHOSE PLACE CANNOT BE MAPPED counts no click, at the page's corner.
+      const clicks = type === "move" || !mapped ? 0 : 1;
+      this.send(pointerFrame(press.target, type, mapped || { x: 0, y: 0 }, ev, { button, clicks }));
       return;
     }
     // A HOVER: no button held, on the picture, to the document shown.

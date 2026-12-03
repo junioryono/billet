@@ -28,7 +28,7 @@ func TestAnApplicationsEmbedOriginsAreReplacedWholeAndRecorded(t *testing.T) {
 	*r.now = r.now.Add(time.Second)
 
 	set, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://b.example", "https://A.example:8443"},
-		"operator ops", ByOperator)
+		"operator ops")
 	want := []string{"https://a.example:8443", "https://b.example"}
 
 	if err != nil || !slices.Equal(set, want) {
@@ -51,7 +51,7 @@ func TestAnApplicationsEmbedOriginsAreReplacedWholeAndRecorded(t *testing.T) {
 
 	// A REFUSED LIST WRITES NOTHING, and says which origin.
 	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://c.example", "http://d.example"},
-		"operator ops", ByOperator); !errors.Is(err, ErrEmbedOrigins) {
+		"operator ops"); !errors.Is(err, ErrEmbedOrigins) {
 		t.Errorf("a list holding an http origin answered %v, want ErrEmbedOrigins", err)
 	}
 
@@ -62,7 +62,7 @@ func TestAnApplicationsEmbedOriginsAreReplacedWholeAndRecorded(t *testing.T) {
 	// NONE REPLACES THEM ALL, and is recorded as none.
 	*r.now = r.now.Add(time.Second)
 
-	if set, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, nil, "application "+r.app.ID, ByOperator); err != nil ||
+	if set, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, nil, "application "+r.app.ID); err != nil ||
 		len(set) != 0 {
 		t.Fatalf("clearing the embed origins answered %q, %v", set, err)
 	}
@@ -84,7 +84,7 @@ func TestARemovedApplicationsSessionsFrameNowhere(t *testing.T) {
 	r := newViewRig(t)
 	ctx := t.Context()
 
-	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://a.example"}, "operator ops", ByOperator); err != nil {
+	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://a.example"}, "operator ops"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -97,12 +97,12 @@ func TestARemovedApplicationsSessionsFrameNowhere(t *testing.T) {
 	}
 
 	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://b.example"},
-		"operator ops", ByOperator); !errors.Is(err, ErrApplicationRemoved) {
+		"operator ops"); !errors.Is(err, ErrApplicationRemoved) {
 		t.Errorf("a removed application's embed origins answered %v, want ErrApplicationRemoved", err)
 	}
 
 	if _, err := r.a.SetApplicationEmbedOrigins(ctx, "0123456789abcdef0123456789abcdef", nil,
-		"operator ops", ByOperator); !errors.Is(err, ErrApplicationNotFound) {
+		"operator ops"); !errors.Is(err, ErrApplicationNotFound) {
 		t.Errorf("an application never registered answered %v, want ErrApplicationNotFound", err)
 	}
 
@@ -122,8 +122,7 @@ func TestAnEmbedOriginsWriteIsHeldToItsKeyAndRecordsOnlyAChange(t *testing.T) {
 
 	*r.now = r.now.Add(time.Second)
 
-	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://a.example"}, "application",
-		r.key.ID); err != nil {
+	if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://a.example"}, "application"); err != nil {
 		t.Fatalf("the application's own standing key: %v", err)
 	}
 
@@ -137,8 +136,7 @@ func TestAnEmbedOriginsWriteIsHeldToItsKeyAndRecordsOnlyAChange(t *testing.T) {
 	// THE SAME LIST AGAIN, in another case: nothing written, nothing recorded.
 	*r.now = r.now.Add(time.Second)
 
-	if got, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://A.example"}, "application",
-		r.key.ID); err != nil || !slices.Equal(got, []string{"https://a.example"}) {
+	if got, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://A.example"}, "application"); err != nil || !slices.Equal(got, []string{"https://a.example"}) {
 		t.Fatalf("an unchanged list answered %q, %v", got, err)
 	}
 
@@ -148,8 +146,7 @@ func TestAnEmbedOriginsWriteIsHeldToItsKeyAndRecordsOnlyAChange(t *testing.T) {
 
 	other := newApp2(t, r.a)
 
-	if _, err := r.a.SetApplicationEmbedOrigins(ctx, other.ID, []string{"https://b.example"}, "application",
-		r.key.ID); !errors.Is(err, ErrApplicationNotFound) {
+	if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, other.ID, r.key.ID, []string{"https://b.example"}, "application"); !errors.Is(err, ErrApplicationNotFound) {
 		t.Errorf("another application's key answered %v, want ErrApplicationNotFound", err)
 	}
 
@@ -157,8 +154,7 @@ func TestAnEmbedOriginsWriteIsHeldToItsKeyAndRecordsOnlyAChange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://c.example"}, "application",
-		r.key.ID); !errors.Is(err, ErrApplicationNotFound) {
+	if _, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://c.example"}, "application"); !errors.Is(err, ErrApplicationNotFound) {
 		t.Errorf("a revoked key answered %v, want ErrApplicationNotFound", err)
 	}
 
@@ -195,8 +191,7 @@ func TestAStoredRowBilletDidNotWriteFramesNowhere(t *testing.T) {
 	}
 
 	// AND IT IS SET AGAIN OVER THE DAMAGED ROW, which then reads.
-	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://a.example"}, "operator ops",
-		ByOperator); err != nil {
+	if _, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://a.example"}, "operator ops"); err != nil {
 		t.Fatalf("setting origins over a damaged row: %v", err)
 	}
 
@@ -221,10 +216,15 @@ func TestAKeyRevokedWhileItsWriteWaitsChangesNothing(t *testing.T) {
 
 	letGo := func() { releaseOnce.Do(func() { close(release) }) }
 
-	// THE REVOKER LET GO HOWEVER THE TEST ENDS, so no worker outlives it.
-	t.Cleanup(letGo)
+	var workers sync.WaitGroup
 
-	go func() {
+	// THE REVOKER LET GO, AND BOTH WORKERS JOINED, HOWEVER THE TEST ENDS: no worker outlives it.
+	t.Cleanup(func() {
+		letGo()
+		workers.Wait()
+	})
+
+	workers.Go(func() {
 		revoked <- r.a.db.Tx(ctx, func(tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, `UPDATE application_keys SET revoked_at = $1, revoked_reason = 'revoked', `+
 				`revoked_by = 'operator ops' WHERE key_id = $2`, ts(*r.now), r.key.ID); err != nil {
@@ -236,7 +236,7 @@ func TestAKeyRevokedWhileItsWriteWaitsChangesNothing(t *testing.T) {
 
 			return nil
 		})
-	}()
+	})
 
 	select {
 	case <-holding:
@@ -246,10 +246,10 @@ func TestAKeyRevokedWhileItsWriteWaitsChangesNothing(t *testing.T) {
 
 	wrote := make(chan error, 1)
 
-	go func() {
-		_, err := r.a.SetApplicationEmbedOrigins(ctx, r.app.ID, []string{"https://a.example"}, "application", r.key.ID)
+	workers.Go(func() {
+		_, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://a.example"}, "application")
 		wrote <- err
-	}()
+	})
 
 	// THE WRITE IS GIVEN TIME TO REACH THE WRITER AND WAIT THERE; a write that checked its
 	// key before it began would have found it standing. The wait only makes such a write
@@ -277,17 +277,20 @@ func TestAKeyRevokedWhileItsWriteWaitsChangesNothing(t *testing.T) {
 	}
 }
 
-// NO ZERO VALUE IS AN OPERATOR'S AUTHORITY: a change naming no key, and not ByOperator,
-// is refused before anything is written.
-func TestAnEmbedOriginsChangeNamingNoKeyIsRefused(t *testing.T) {
+// AN APPLICATION'S CHANGE IS ALWAYS A KEY'S: an id of no key's shape (none, or a word an
+// operator's change might once have used) is refused before anything is written, and no
+// value of it is an operator's authority.
+func TestAnEmbedOriginsChangeByNoKeyIsRefused(t *testing.T) {
 	r := newViewRig(t)
 
-	if _, err := r.a.SetApplicationEmbedOrigins(t.Context(), r.app.ID, []string{"https://a.example"}, "somebody",
-		""); err == nil {
-		t.Fatal("a change naming no key was taken")
+	for _, keyID := range []string{"", "operator", "0123456789ABCDEF0123456789ABCDEF"} {
+		if _, err := r.a.SetApplicationEmbedOriginsByKey(t.Context(), r.app.ID, keyID, []string{"https://a.example"},
+			"somebody"); !errors.Is(err, ErrApplicationNotFound) {
+			t.Errorf("a change by key %q answered %v, want ErrApplicationNotFound", keyID, err)
+		}
 	}
 
 	if got := mustRead[Application](t)(r.a.Application(t.Context(), r.app.ID)); len(got.EmbedOrigins) != 0 {
-		t.Errorf("a change naming no key wrote %q", got.EmbedOrigins)
+		t.Errorf("a change by no key wrote %q", got.EmbedOrigins)
 	}
 }

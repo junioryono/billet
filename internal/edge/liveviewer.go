@@ -77,11 +77,17 @@ func (c *viewerCache) get(id string, now time.Time) []string {
 }
 
 // put keeps origins for id until viewerKeep after read, when the read that found them
-// began: a change committed while it ran reaches a page within viewerKeep of the change.
-// At its bound the entries past their keep go first, and then any one, never the rest.
-func (c *viewerCache) put(id string, origins []string, read, now time.Time) {
+// began, unless the read's page's bound has passed by the time the cache is held: a
+// change committed while it ran reaches a page within viewerKeep of the change. At its
+// bound the entries past their keep go first, and then any one, never the rest.
+func (c *viewerCache) put(id string, origins []string, read, by time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	now := time.Now()
+	if !now.Before(by) {
+		return
+	}
 
 	if c.kept == nil {
 		c.kept = map[string]viewerEntry{}
@@ -172,10 +178,10 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 		return kept
 	}
 
-	// A PLACE IN THE LINE, or nothing at once.
+	// A PLACE IN THE LINE, or nothing at once. The place is given back once the page holds
+	// the read, so the line is all waiting pages and the read is apart from it.
 	select {
 	case s.viewerWaiting <- struct{}{}:
-		defer func() { <-s.viewerWaiting }()
 	default:
 		return nil
 	}
@@ -187,8 +193,26 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 
 	select {
 	case s.viewerReading <- struct{}{}:
+		<-s.viewerWaiting
 	case <-read.Done():
+		<-s.viewerWaiting
+
 		return nil
+	}
+
+	// A READ TAKEN PAST ITS BOUND STARTS NOTHING, asked of the time itself: the read and
+	// the bound may have been ready together.
+	if read.Err() != nil || !time.Now().Before(by) {
+		<-s.viewerReading
+
+		return nil
+	}
+
+	// WHAT THE READ BEFORE THIS ONE KEPT, while this page waited for it, answers.
+	if kept := s.viewerKept.get(id, time.Now()); kept != nil {
+		<-s.viewerReading
+
+		return kept
 	}
 
 	began := time.Now()
@@ -217,8 +241,10 @@ func (s *Server) viewerAncestors(ctx context.Context, id string) []string {
 			return
 		}
 
+		// KEPT ONLY WHILE ITS PAGE STILL WAITS: a page that has framed nowhere by its bound
+		// keeps nothing for others, the bound asked again under the cache's own lock.
 		if len(held) > 0 {
-			s.viewerKept.put(id, held, began, time.Now())
+			s.viewerKept.put(id, held, began, by)
 		}
 
 		answered <- held

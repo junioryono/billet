@@ -181,7 +181,10 @@ test("a desktop key: a character is typed as text, a shortcut is the key, and pa
   assert.equal(keyFromEvent(meta, { key: "м", code: "KeyV", ctrlKey: true }), null);
   // WORKMAN'S v SITS ON KeyB: still paste; and the letter on KeyV keeps its shortcut.
   assert.equal(keyFromEvent(meta, { key: "v", code: "KeyB", ctrlKey: true }), null);
-  assert.equal(body(keyFromEvent(meta, { key: "c", code: "KeyV", ctrlKey: true })[0]).value.key, "c");
+  // ITS VIRTUAL KEY IS C's, down and up, as a page's shortcut reads keyCode.
+  const dvorakC = keyFromEvent(meta, { key: "c", code: "KeyV", ctrlKey: true }).map((f) => body(f).value);
+  assert.deepEqual(dvorakC.map((v) => [v.type, v.key, v.code, v.key_code]), [["raw", "c", "KeyV", 67],
+    ["up", "c", "KeyV", 67]]);
   const ctrlAltV = keyFromEvent(meta, { key: "v", code: "KeyV", ctrlKey: true, altKey: true,
     getModifierState: () => false }).map((f) => body(f).value);
   assert.deepEqual(ctrlAltV.map((v) => [v.type, v.key_code, v.modifiers]), [["raw", 86, 3], ["up", 86, 3]]);

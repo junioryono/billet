@@ -253,8 +253,9 @@ func TestTheKeepCountsFromTheReadAndEvictsOneAtItsBound(t *testing.T) {
 
 	var c viewerCache
 
-	began := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
-	c.put("a", []string{"https://a.example"}, began, began.Add(1900*time.Millisecond))
+	// A READ BEGUN 1.9 S AGO, its page still waiting: kept for the keep from its start.
+	began := time.Now().Add(-1900 * time.Millisecond)
+	c.put("a", []string{"https://a.example"}, began, time.Now().Add(time.Second))
 
 	if got := c.get("a", began.Add(viewerKeep-time.Millisecond)); len(got) != 1 {
 		t.Errorf("kept origins read %q just inside the keep from the read's start", got)
@@ -264,16 +265,26 @@ func TestTheKeepCountsFromTheReadAndEvictsOneAtItsBound(t *testing.T) {
 		t.Errorf("origins read %q at the keep's end from the read's start, after its 1.9 s", got)
 	}
 
+	// A READ WHOSE PAGE'S BOUND HAS PASSED keeps nothing.
+	c.put("late", []string{"https://late.example"}, began, time.Now().Add(-time.Millisecond))
+
+	if got := c.get("late", time.Now()); got != nil {
+		t.Errorf("a read past its page's bound was kept: %q", got)
+	}
+
 	// AT THE BOUND: an expired entry goes first, and the warm ones stay.
 	var d viewerCache
 
-	d.put("old", []string{"https://old.example"}, began.Add(-time.Hour), began)
+	now := time.Now()
+	later := now.Add(time.Hour)
+
+	d.put("old", []string{"https://old.example"}, now.Add(-time.Hour), later)
 
 	for i := range viewerKeepMost - 1 {
-		d.put(fmt.Sprintf("warm-%d", i), []string{"https://w.example"}, began, began)
+		d.put(fmt.Sprintf("warm-%d", i), []string{"https://w.example"}, now, later)
 	}
 
-	d.put("new", []string{"https://new.example"}, began, began)
+	d.put("new", []string{"https://new.example"}, now, later)
 
 	if len(d.kept) != viewerKeepMost {
 		t.Fatalf("the cache holds %d entries, want its bound of %d", len(d.kept), viewerKeepMost)
@@ -283,7 +294,7 @@ func TestTheKeepCountsFromTheReadAndEvictsOneAtItsBound(t *testing.T) {
 		t.Error("the expired entry stayed while a warm one could have gone")
 	}
 
-	if d.get("warm-0", began) == nil || d.get("new", began) == nil {
+	if d.get("warm-0", now) == nil || d.get("new", now) == nil {
 		t.Error("a warm entry, or the new one, went at the bound")
 	}
 }
@@ -576,7 +587,11 @@ func TestTheBudgetHoldsFramesBackWithinItsCap(t *testing.T) {
 			}
 		}
 
-		if next >= 0 && waits.reads[next].Sub(waits.began[i]) < d-10*time.Millisecond {
+		// THE LAST WAIT MAY HAVE NO READ AFTER IT (no fifth frame); every other must.
+		switch {
+		case next < 0 && i < len(waits.d)-1:
+			t.Errorf("after wait %d the engine was never read again", i+1)
+		case next >= 0 && waits.reads[next].Sub(waits.began[i]) < d-10*time.Millisecond:
 			t.Errorf("after wait %d the engine was read %s later, before the wait's %s ran out", i+1,
 				waits.reads[next].Sub(waits.began[i]), d)
 		}

@@ -248,7 +248,10 @@ export function keyFromEvent(meta, ev) {
     if (!ev.altKey && (ev.key.toLowerCase() === "v" || (ev.code === "KeyV" && !/^[a-z]$/i.test(ev.key)))) {
       return null;
     }
-    const keyCode = /^Key[A-Z]$/.test(ev.code || "") ? ev.code.charCodeAt(3) : 0;
+    // THE VIRTUAL KEY OF THE LETTER THE LAYOUT TYPES, as a page's shortcut reads keyCode
+    // (Dvorak's c sits on KeyV and is c); a key that types no Latin letter goes by its place.
+    const keyCode = /^[a-z]$/i.test(ev.key) ? ev.key.toUpperCase().charCodeAt(0)
+      : /^Key[A-Z]$/.test(ev.code || "") ? ev.code.charCodeAt(3) : 0;
     if (keyCode === 0 || ev.key.length > MAX_KEY_TEXT) {
       return null;
     }
@@ -382,9 +385,13 @@ export class Arm {
     this.state = null;
   }
 
-  // tap arms it for doc ({page, doc}) at now.
-  tap(doc, now) {
-    this.state = { page: doc.page, doc: doc.doc, at: now, phase: "waiting", kind: "" };
+  // tap arms it for doc ({page, doc}) at now. current is the kind of the field the page
+  // already has in focus, or "": the page reports its focus only when it changes, so a
+  // tap on a field already focused (an autofocused one, or the field tapped again) brings
+  // no report, and is confirmed for that field at once; a tap that moves the focus is
+  // still answered within the tap's own time.
+  tap(doc, now, current = "") {
+    this.state = { page: doc.page, doc: doc.doc, at: now, phase: current ? "confirmed" : "waiting", kind: current };
   }
 
   // holds says it is armed for doc.
@@ -398,6 +405,11 @@ export class Arm {
     const s = this.state;
     if (!s || !this.holds(doc)) {
       return "";
+    }
+    // A WAITING ARM PAST ITS TIME is over, whether or not its timer has run yet.
+    if (s.phase === "waiting" && now - s.at >= this.wait) {
+      this.state = null;
+      return "end";
     }
     if (kind === "") {
       if (s.phase === "confirmed") {

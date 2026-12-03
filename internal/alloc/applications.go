@@ -36,10 +36,6 @@ var (
 	ErrEmbedOrigins = errors.New("alloc: the embed origins are not ones an application may name")
 )
 
-// ByOperator is the key an operator's change of embed origins names: none, and no key id
-// a key could have.
-const ByOperator = "operator"
-
 // ApplicationKeyEnd is why a key was revoked.
 type ApplicationKeyEnd string
 
@@ -510,16 +506,33 @@ func (a *Allocator) SetApplicationQuotas(ctx context.Context, id string, change 
 	return quotas, err
 }
 
-// SetApplicationEmbedOrigins replaces a standing application's embed origins (#1026)
-// with origins, held to application.ParseEmbedOrigins, and records the change in the
-// same transaction, and answers what they now are. None frames nowhere.
-//
-// keyID is the application's own key that asked (PUT /api/v1/application/embed-origins):
-// it must still stand in this transaction, so a key revoked while its request waited for
-// the writer changes nothing. An operator's change names ByOperator instead, and an empty
-// keyID is refused: no zero value is an operator's authority. A list equal to the one
-// kept writes nothing and records nothing.
-func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, origins []string, by, keyID string,
+// SetApplicationEmbedOrigins is an operator's replacement of a standing application's
+// embed origins (#1026, `billet applications embed`): held to
+// application.ParseEmbedOrigins, recorded in the same transaction, and answered as they
+// now are. None frames nowhere; a list equal to the one kept writes and records nothing.
+func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, origins []string, by string,
+) ([]string, error) {
+	return a.setEmbedOrigins(ctx, id, origins, by, "")
+}
+
+// SetApplicationEmbedOriginsByKey is the application's own replacement of its embed
+// origins (PUT /api/v1/application/embed-origins), by the key that asked: a key's id,
+// which must still stand in the write's own transaction, so a key revoked while its
+// request waited for the writer changes nothing. An id of no key's shape is refused
+// before anything is read.
+func (a *Allocator) SetApplicationEmbedOriginsByKey(ctx context.Context, id, keyID string, origins []string,
+	by string,
+) ([]string, error) {
+	if !edgeSessionID.MatchString(keyID) {
+		return nil, ErrApplicationNotFound
+	}
+
+	return a.setEmbedOrigins(ctx, id, origins, by, keyID)
+}
+
+// setEmbedOrigins is both: keyID is the key held to standing, or empty for an operator's,
+// which only SetApplicationEmbedOrigins passes.
+func (a *Allocator) setEmbedOrigins(ctx context.Context, id string, origins []string, by, keyID string,
 ) ([]string, error) {
 	switch {
 	case !edgeSessionID.MatchString(id):
@@ -535,20 +548,11 @@ func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, o
 
 	stored := strings.Join(parsed, " ")
 
-	if keyID == "" {
-		return nil, errors.New("alloc: an embed origins change names the key that asked, or ByOperator")
-	}
-
-	recordKey := keyID
-	if keyID == ByOperator {
-		recordKey = ""
-	}
-
 	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
 		// THE KEY THAT ASKED STANDS NOW, in the transaction that writes, before anything else.
-		if keyID != ByOperator {
+		if keyID != "" {
 			if err := keyStandsTx(ctx, q, keyID, id, a.now()); err != nil {
 				return err
 			}
@@ -583,7 +587,7 @@ func (a *Allocator) SetApplicationEmbedOrigins(ctx context.Context, id string, o
 			detail = "none"
 		}
 
-		return a.recordApplicationEventTx(ctx, q, id, application.EventEmbedOrigins, recordKey, by, detail)
+		return a.recordApplicationEventTx(ctx, q, id, application.EventEmbedOrigins, keyID, by, detail)
 	})
 	if err != nil {
 		return nil, err
