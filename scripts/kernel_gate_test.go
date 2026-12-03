@@ -133,9 +133,13 @@ func TestTheKernelGateRefusesAGuestKernelWithoutTUN(t *testing.T) {
 		"x86_64":  readGoodKernelConfig(t),
 		"aarch64": readFile(t, "guest-kernel-aarch64.config"),
 	} {
-		if out, err := runKernelGate(t, writeKernelConfig(t, good), append(passingChecker(t), lists...)); err != nil {
-			t.Fatalf("the committed %s config does not pass the gate (%v):\n%s", name, err, out)
-		}
+		t.Run(name+"/committed", func(t *testing.T) {
+			t.Parallel()
+
+			if out, err := runKernelGate(t, writeKernelConfig(t, good), append(passingChecker(t), lists...)); err != nil {
+				t.Fatalf("the committed %s config does not pass the gate (%v):\n%s", name, err, out)
+			}
+		})
 
 		for _, option := range []string{"TUN", "DEVTMPFS", "DEVTMPFS_MOUNT"} {
 			line := "\nCONFIG_" + option + "=y\n"
@@ -143,22 +147,31 @@ func TestTheKernelGateRefusesAGuestKernelWithoutTUN(t *testing.T) {
 				t.Fatalf("the committed %s config does not build %s in", name, option)
 			}
 
-			for what, replacement := range map[string]string{
-				"absent from the config":  "",
-				"CONFIG_" + option + "=m": "CONFIG_" + option + "=m\n",
+			for form, what := range map[string]string{
+				"absent": "absent from the config",
+				"module": "CONFIG_" + option + "=m",
 			} {
-				config := writeKernelConfig(t, strings.Replace(good, line, "\n"+replacement, 1))
+				t.Run(name+"/"+option+"/"+form, func(t *testing.T) {
+					t.Parallel()
 
-				out, err := runKernelGate(t, config, append(passingChecker(t), lists...))
-				if err == nil {
-					t.Errorf("a %s kernel with CONFIG_%s %s was passed:\n%s", name, option, what, out)
-				}
+					replacement := ""
+					if form == "module" {
+						replacement = what + "\n"
+					}
 
-				if !strings.Contains(out, "these options are required and are not built in:\n") ||
-					!strings.Contains(out, "\n  CONFIG_"+option+": "+what+"\n") {
-					t.Errorf("the required list did not refuse a %s kernel with CONFIG_%s %s by name:\n%s",
-						name, option, what, out)
-				}
+					config := writeKernelConfig(t, strings.Replace(good, line, "\n"+replacement, 1))
+
+					out, err := runKernelGate(t, config, append(passingChecker(t), lists...))
+					if err == nil {
+						t.Errorf("a %s kernel with CONFIG_%s %s was passed:\n%s", name, option, what, out)
+					}
+
+					if !strings.Contains(out, "these options are required and are not built in:\n") ||
+						!strings.Contains(out, "\n  CONFIG_"+option+": "+what+"\n") {
+						t.Errorf("the required list did not refuse a %s kernel with CONFIG_%s %s by name:\n%s",
+							name, option, what, out)
+					}
+				})
 			}
 		}
 	}
