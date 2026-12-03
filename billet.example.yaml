@@ -344,6 +344,10 @@ server:
   #     egress:
   #       allow: [registry.npmjs.org, "*.pypi.org"]
   #     preview_ports: [3000]
+  #     # THE CODING AGENTS' VENDOR HOSTS (#1230): billet adds the hosts of every coding
+  #     # agent a workspace's golden carries (claude-code, codex) to its egress, outside
+  #     # the allow list above; name an agent here and none of its hosts is added.
+  #     # omit_agent_hosts: [codex]
   #     # EACH OWNER'S CREDENTIAL HOME (#513): the agent's configuration directory,
   #     # shared by every workspace of its owner and outside every golden and fork.
   #     # Set, a workspace starts only with its owner's home, and is placed only on a

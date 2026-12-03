@@ -140,6 +140,7 @@ func show(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	printWorkspace(env.Stdout, ws, computes, gens)
+	printAgentHosts(env.Stdout, agentHostsOf(ctx, a, ws, *cfgPath))
 	printShares(env.Stdout, shares, events)
 
 	return nil
@@ -409,12 +410,12 @@ func listGoldens(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	w := tabwriter.NewWriter(env.Stdout, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(w, "GOLDEN\tSCOPE\tIMAGE\tVCPU\tMEMORY\tNODE\tSTATE\tPREVIEWS\tPUBLISHED")
+	fmt.Fprintln(w, "GOLDEN\tSCOPE\tIMAGE\tVCPU\tMEMORY\tNODE\tSTATE\tPREVIEWS\tCOMPONENTS\tPUBLISHED")
 
 	for idx := range list {
 		g := &list[idx]
-		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n", g.ID, g.Scope, g.Image, g.VCPU, g.Memory, g.Node,
-			g.State, goldenPreviews(g.Network), dash(g.PublishedAt))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", g.ID, g.Scope, g.Image, g.VCPU, g.Memory, g.Node,
+			g.State, goldenPreviews(g.Network), goldenComponents(g.Components), dash(g.PublishedAt))
 	}
 
 	return w.Flush()
@@ -820,4 +821,91 @@ func dash(s string) string {
 	}
 
 	return s
+}
+
+// goldenComponents is a golden's components as the goldens list shows them: "-" for none
+// recorded, "none" for a generation billet installed nothing into.
+func goldenComponents(components *[]config.ImageComponent) string {
+	switch {
+	case components == nil:
+		return "-"
+	case len(*components) == 0:
+		return "none"
+	}
+
+	names := make([]string, 0, len(*components))
+	for _, c := range *components {
+		names = append(names, string(c))
+	}
+
+	return strings.Join(names, ",")
+}
+
+// agentHostsOf is the lines `show` says of the coding agents' hosts a workspace's starts add
+// to its egress (#1230), read from its golden and the configuration as a start reads them.
+func agentHostsOf(ctx context.Context, a *alloc.Allocator, ws workspace.Workspace, cfgPath string) []string {
+	if ws.GoldenID == "" {
+		return nil
+	}
+
+	g, err := a.Golden(ctx, ws.GoldenID)
+	if err != nil {
+		return []string{fmt.Sprintf("could not tell: golden %s could not be read: %v", ws.GoldenID, err)}
+	}
+
+	if g.Components == nil {
+		return agentHostLines(g, nil)
+	}
+
+	var omit []config.ImageComponent
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return []string{fmt.Sprintf("could not tell: the configuration could not be read: %v", err)}
+	}
+
+	if cfg.Server.Workspaces != nil && cfg.Server.Workspaces.Network != nil {
+		omit = cfg.Server.Workspaces.Network.OmitAgentHosts
+	}
+
+	return agentHostLines(g, omit)
+}
+
+// agentHostLines is what a golden's starts add for its coding agents, as `show` says it.
+func agentHostLines(g workspace.Golden, omit []config.ImageComponent) []string {
+	if g.Components == nil {
+		return []string{fmt.Sprintf("none: golden %s records no components (captured before billet recorded "+
+			"them, or its node could not tell); build it again for its agents' hosts", g.ID)}
+	}
+
+	_, allowances, err := workspace.Network{}.Effective(g.Components, omit)
+	if err != nil {
+		return []string{fmt.Sprintf("could not tell: %v", err)}
+	}
+
+	if len(allowances) == 0 {
+		return []string{"none: its golden carries no coding agent"}
+	}
+
+	lines := make([]string, 0, len(allowances))
+
+	for _, al := range allowances {
+		if al.Omitted {
+			lines = append(lines, fmt.Sprintf("%s: omitted by server.workspaces.network.omit_agent_hosts", al.Component))
+
+			continue
+		}
+
+		lines = append(lines, fmt.Sprintf("%s: %s (added outside server.workspaces.network.egress)", al.Component,
+			strings.Join(al.Hosts, ", ")))
+	}
+
+	return lines
+}
+
+// printAgentHosts writes agentHostsOf's lines.
+func printAgentHosts(out io.Writer, lines []string) {
+	for _, line := range lines {
+		fmt.Fprintf(out, "  agent hosts: %s\n", line)
+	}
 }
