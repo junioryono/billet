@@ -962,6 +962,26 @@ func TestAClaimsMarkIsOneWriteReadBackWhenItsAnswerIsLost(t *testing.T) {
 		})
 	}
 
+	// A CARRIED MARK FOUND AFTER A READ THAT FAILED is the one taken: the read that succeeded is the one
+	// whose value is judged, and nothing is written over it.
+	for _, failures := range []int{1, 2} {
+		t.Run(fmt.Sprintf("a carried mark read after %d failures", failures), func(t *testing.T) {
+			t.Parallel()
+
+			f := newClaimFake()
+			f.trash[claimID] = claimBuilder
+			f.snaps[claimID] = map[string]string{claimGen: "user"}
+			f.meta[claimID] = map[string]string{claimActiveKey: "active:earlier"}
+			f.metaListFailures = failures
+
+			n, err := claimClient(t, f, claimOwner).PurgeTrash(t.Context())
+			if err != nil || n != 1 || len(f.pool) != 0 || len(f.trash) != 0 || marks(f) != 0 {
+				t.Fatalf("PurgeTrash = %d, %v, pool %v, trash %v, %d marks, want the carried mark taken and the "+
+					"entry purged with none written", n, err, f.pool, f.trash, marks(f))
+			}
+		})
+	}
+
 	// NOTHING WRITTEN UNTIL THE MARK IS READ: a mark the claim carries, which a read could not show,
 	// is finished by recovery with no write of this client's on its way.
 	t.Run("a mark that cannot be read", func(t *testing.T) {
@@ -992,8 +1012,9 @@ func TestAClaimsMarkIsOneWriteReadBackWhenItsAnswerIsLost(t *testing.T) {
 	})
 
 	// A MARK READ THAT FAILS IS ASKED AGAIN, three times, since a read cannot land late; a claim it
-	// never reads is written nothing and stays unmarked in the pool, said for a person, since no
-	// pass can tell whether a write of this process's is on its way to it.
+	// never reads is written nothing and keeps whatever mark it carries, so an unmarked one stays in
+	// the pool, said for a person, since no pass can tell whether a write of this process's is on its
+	// way to it.
 	for failures, settles := range map[int]bool{2: true, 3: false} {
 		t.Run(fmt.Sprintf("an unmarked entry whose mark read fails %d times", failures), func(t *testing.T) {
 			t.Parallel()
@@ -1028,8 +1049,10 @@ func TestAClaimsMarkIsOneWriteReadBackWhenItsAnswerIsLost(t *testing.T) {
 		})
 	}
 
-	// A TOKEN OF THE ATTEMPT'S OWN: two attempts write two tokens, and one attempt's read-back is not
-	// proved by another's.
+	// A TOKEN OF THE ATTEMPT'S OWN: two attempts of one process on one claim write two tokens, and one
+	// attempt's read-back is not proved by another's, so a token is fresh within a process, not only
+	// between processes. (The second attempt is staged by hand: the claim moved back to the trash, as a
+	// person would, and the hour's hold on its refused settlement let go.)
 	t.Run("each attempt's own token", func(t *testing.T) {
 		t.Parallel()
 

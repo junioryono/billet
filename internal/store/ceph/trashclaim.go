@@ -40,8 +40,9 @@ import (
 // finds it there (trashMayHold, claimCarries). A positive refusal (another namespace, a name outside the grammar,
 // a child) returns it untouched and is reported; an answer that cannot be read leaves it in the
 // pool, marked, for this client's next pass to finish (finishOwnTrashClaims), as it finishes one
-// a crash left; a claim of this client's in the pool with no mark (a person's restore, or a
-// return cut short between the unmark and the move) is said once and left for a person.
+// a crash left; a claim of this client's in the pool with no mark (a person's restore, a return
+// cut short between the unmark and the move, or a claim whose mark could not be read or proved at
+// its restore) is said once and left for a person.
 
 // trashClaimPrefix begins every name a purge restores a trash entry under.
 const trashClaimPrefix = "billet-trashclaim-"
@@ -394,7 +395,8 @@ func (c *Client) finishTrashClaim(ctx context.Context, claim, id string) error {
 // NOTHING IS WRITTEN UNTIL THE MARK IS READ: a claim carrying one a read could not show would be
 // finished by recovery under it while this attempt's write is still on its way, and that write
 // could land after its unmark. The read is asked up to claimMarkReads times, since a read cannot
-// land late; a claim it never reads stays unmarked in the pool, for a person.
+// land late; a claim it never reads is written nothing and keeps whatever mark it carries, so
+// recovery finishes it if it is marked and leaves it for a person if it is not.
 func (c *Client) markClaim(ctx context.Context, handle string) error {
 	var (
 		mark string
@@ -558,8 +560,9 @@ func (c *Client) finishMarkedClaim(ctx context.Context, handle, name, id string)
 	}
 
 	if !marked {
-		return fmt.Errorf("ceph: %s is in the pool with no active mark (a person's restore, or a return cut "+
-			"short), so it is %w", handle, errClaimForAPerson)
+		return fmt.Errorf("ceph: %s is in the pool with no active mark (a person's restore, a return cut "+
+			"short, or a mark that could not be read or proved at its restore), so it is %w", handle,
+			errClaimForAPerson)
 	}
 
 	return c.finishTrashClaim(ctx, name, id)
