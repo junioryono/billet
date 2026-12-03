@@ -30,6 +30,16 @@ func mountIDOf(path string) (uint64, error) {
 	return st.Mnt_id, nil
 }
 
+// kernelRelease is the running kernel's release (uname -r).
+func kernelRelease() (string, error) {
+	var u unix.Utsname
+	if err := unix.Uname(&u); err != nil {
+		return "", err
+	}
+
+	return unix.ByteSliceToString(u.Release[:]), nil
+}
+
 // renameNoReplace renames within held directories, refusing a target that exists.
 func renameNoReplace(fromDir int, from string, toDir int, to string) error {
 	return unix.Renameat2(fromDir, from, toDir, to, unix.RENAME_NOREPLACE)

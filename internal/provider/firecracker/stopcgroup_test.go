@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // A VMM IS STOPPED THROUGH ITS CGROUP, WHATEVER ITS CHROOT SAYS (#1392): one that removed its
@@ -289,7 +291,7 @@ func TestTheCgroupIsReadAndKilledAtTheRecordsPath(t *testing.T) {
 		t.Fatalf("a populated cgroup = %v, %v", state, err)
 	}
 
-	if err := h.p.killCgroup(j); err == nil || !strings.Contains(err.Error(), "does not offer") {
+	if err := h.p.killCgroup(j); err == nil || !strings.Contains(err.Error(), "before 5.14") {
 		t.Fatalf("a kill with no cgroup.kill = %v, want refused for the kernel", err)
 	}
 
@@ -465,13 +467,13 @@ func TestAnEmptiedCgroupIsTheVMMsEndToTheGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if h.p.vmmNeverStartedOrExited(j) {
+	if h.p.vmmEnded(j, h.p.cgroupKnown(j)) {
 		t.Fatal("a malformed pid file with no cgroup was read as the VMM's end, so this proves nothing")
 	}
 
 	h.putCgroup(theInstance, &fakeCgroup{})
 
-	if !h.p.vmmNeverStartedOrExited(j) {
+	if !h.p.vmmEnded(j, h.p.cgroupKnown(j)) {
 		t.Fatal("an emptied cgroup was not read as its VMM's end")
 	}
 }
@@ -520,8 +522,11 @@ func TestACgroupGoneSinceABootIsItsVMMsEnd(t *testing.T) {
 	for name, tc := range map[string]struct {
 		recorded string
 		link     bool
+		empty    bool
 		released bool
 	}{
+		"a newline alone":                {recorded: ""},
+		"nothing":                        {empty: true},
 		"an earlier boot":                {recorded: anotherBoot, released: true},
 		"this boot":                      {recorded: thisBoot},
 		"no boot it names":               {recorded: "x"},
@@ -549,6 +554,10 @@ func TestACgroupGoneSinceABootIsItsVMMsEnd(t *testing.T) {
 				if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), mark); err != nil {
 					t.Fatal(err)
 				}
+			} else if tc.empty {
+				if err := os.WriteFile(mark, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
 			} else if err := os.WriteFile(mark, []byte(tc.recorded+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -571,7 +580,7 @@ func TestACgroupGoneSinceABootIsItsVMMsEnd(t *testing.T) {
 				t.Errorf("runState = running %t, ended %t, %v, want ended %t", running, ended, err, tc.released)
 			}
 
-			if h.p.vmmNeverStartedOrExited(j) != tc.released {
+			if h.p.vmmEnded(j, h.p.cgroupKnown(j)) != tc.released {
 				t.Errorf("the guard read the VMM's end as %t, want %t", !tc.released, tc.released)
 			}
 
@@ -592,9 +601,10 @@ func TestACgroupGoneSinceABootIsItsVMMsEnd(t *testing.T) {
 	}
 }
 
-// A BOOT THAT CANNOT BE NAMED KILLS NOTHING (#1392): the record a retry needs could not be
-// written, so the cgroup is left as it is and the destroy held.
-func TestAStopThatCannotRecordItsCgroupKillsNothing(t *testing.T) {
+// A STOP THAT CANNOT RECORD ITS CGROUP STILL KILLS IT, AND HOLDS THE RELEASE (#1392): the
+// cgroup refuses its removal while it holds a process, so a kill without a record releases
+// nothing, and a VMM that made the record impossible (a full filesystem) is not left running.
+func TestAStopThatCannotRecordItsCgroupKillsItAndHolds(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
@@ -617,8 +627,9 @@ func TestAStopThatCannotRecordItsCgroupKillsNothing(t *testing.T) {
 	discarded := len(h.disk.discarded)
 	h.disk.mu.Unlock()
 
-	if kills != 0 || discarded != 0 {
-		t.Fatalf("the cgroup was killed %d times and the disk discarded %d times, want neither", kills, discarded)
+	if kills != 1 || discarded != 0 {
+		t.Fatalf("the cgroup was killed %d times and the disk discarded %d times, want killed once and no discard",
+			kills, discarded)
 	}
 }
 
@@ -644,7 +655,7 @@ func TestTheGuardRefusesWhileTheCgroupMayHoldTheVMM(t *testing.T) {
 				}
 			}
 
-			if !h.p.vmmNeverStartedOrExited(j) {
+			if !h.p.vmmEnded(j, h.p.cgroupKnown(j)) {
 				t.Fatal("with no cgroup the guard did not read the VMM as never started, so this proves nothing")
 			}
 
@@ -882,8 +893,12 @@ func TestTheGuardKeepsWhatItsCgroupFirstSaid(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := h.p.notExecuting(t.Context(), j, res); err == nil {
-		t.Fatalf("the guard passed a VMM its cgroup held when first read (%d reads)", reads)
+	if err := h.p.notExecuting(t.Context(), j, res); err == nil || !strings.Contains(err.Error(), "did not answer") {
+		t.Fatalf("the guard = %v for a VMM its cgroup held when first read, want refused for its socket", err)
+	}
+
+	if reads != 1 {
+		t.Fatalf("the guard read the cgroup %d times, want once", reads)
 	}
 }
 
@@ -917,9 +932,27 @@ func TestACgroupsRemovalRefusesADirectoryMountedOver(t *testing.T) {
 	}
 }
 
-// NOTHING IS STARTED WITHOUT A BOOT TO RECORD, OR A KERNEL THAT KILLS A CGROUP WHOLE (#1392).
+// NOTHING IS STARTED WITHOUT A BOOT TO RECORD, OR A KERNEL THAT KILLS A CGROUP WHOLE (#1392),
+// and nothing is claimed or cloned for it.
 func TestALaunchIsRefusedWithoutWhatItsStopNeeds(t *testing.T) {
 	t.Parallel()
+
+	nothingTaken := func(t *testing.T, h *harness) {
+		t.Helper()
+
+		entries, err := os.ReadDir(h.p.claimsDir("uids"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+
+		h.disk.mu.Lock()
+		cloned := len(h.disk.cloned)
+		h.disk.mu.Unlock()
+
+		if len(entries) != 0 || cloned != 0 {
+			t.Fatalf("a refused launch left %d uid claims and cloned %d root disks", len(entries), cloned)
+		}
+	}
 
 	t.Run("no boot id", func(t *testing.T) {
 		t.Parallel()
@@ -930,6 +963,21 @@ func TestALaunchIsRefusedWithoutWhatItsStopNeeds(t *testing.T) {
 		if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || !strings.Contains(err.Error(), "boot") {
 			t.Fatalf("a launch with no boot id to record = %v, want refused", err)
 		}
+
+		nothingTaken(t, h)
+	})
+
+	t.Run("a kernel before 5.14", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.p.kernelRelease = func() (string, error) { return "5.10.240", nil }
+
+		if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || !strings.Contains(err.Error(), "5.14") {
+			t.Fatalf("a launch on a kernel with no cgroup.kill = %v, want refused", err)
+		}
+
+		nothingTaken(t, h)
 	})
 
 	t.Run("no cgroup.kill", func(t *testing.T) {
@@ -943,5 +991,90 @@ func TestALaunchIsRefusedWithoutWhatItsStopNeeds(t *testing.T) {
 		if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || !strings.Contains(err.Error(), "cgroup.kill") {
 			t.Fatalf("a launch on a kernel with no cgroup.kill = %v, want refused", err)
 		}
+
+		nothingTaken(t, h)
 	})
+}
+
+// A RECORD OF ANOTHER BOOT WHILE THE CGROUP IS THERE IS A CONTRADICTION, AND HOLDS THE RELEASE
+// (#1392): the VMM the cgroup holds was started in this boot, by the launch that made the
+// claim. It is still killed, which releases nothing.
+func TestARecordOfAnotherBootBesideALiveCgroupHoldsTheRelease(t *testing.T) {
+	t.Parallel()
+
+	for _, file := range []string{pendingCgroupFile, hadCgroupFile} {
+		t.Run(file, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.launch(t)
+
+			j := h.p.jailFor(theInstance)
+			if err := os.WriteFile(filepath.Join(j.dir(), file), []byte(anotherBoot+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			h.putCgroup(theInstance, &fakeCgroup{populated: true})
+
+			if _, err := h.p.Destroy(t.Context(), theInstance); err == nil || !strings.Contains(err.Error(), "another boot") {
+				t.Fatalf("Destroy = %v, want held for the contradiction", err)
+			}
+
+			h.disk.mu.Lock()
+			discarded := len(h.disk.discarded)
+			h.disk.mu.Unlock()
+
+			if discarded != 0 {
+				t.Fatalf("the root disk was discarded %d times beside a contradictory record", discarded)
+			}
+		})
+	}
+}
+
+// A JAIL'S CLAIM RECORDS ITS BOOT, AND A STOP PUBLISHES THAT FILE BY A RENAME (#1392): never a
+// new file, which needs an inode a VMM could have used up on the jail's filesystem, and never
+// a write that could leave it torn.
+func TestAStopPublishesTheBootItsClaimRecorded(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+	pending, mark := filepath.Join(j.dir(), pendingCgroupFile), filepath.Join(j.dir(), hadCgroupFile)
+
+	var before unix.Stat_t
+	if err := unix.Lstat(pending, &before); err != nil {
+		t.Fatalf("the claim recorded no boot: %v", err)
+	}
+
+	if boot, err := readJailBoot(pending); err != nil || boot != thisBoot {
+		t.Fatalf("the claim's boot = %q, %v, want this boot's", boot, err)
+	}
+
+	if marked, _, err := h.p.cgroupMark(j); err != nil || marked {
+		t.Fatalf("a claimed jail = marked %t, %v, want no cgroup found", marked, err)
+	}
+
+	if err := h.p.markCgroup(j); err != nil {
+		t.Fatal(err)
+	}
+
+	var after unix.Stat_t
+	if err := unix.Lstat(mark, &after); err != nil || after.Ino != before.Ino {
+		t.Fatalf("the cgroup record is inode %d, %v, want the claim's %d", after.Ino, err, before.Ino)
+	}
+
+	if _, err := os.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the claim's record is still there after its publication: %v", err)
+	}
+
+	if marked, sameBoot, err := h.p.cgroupMark(j); err != nil || !marked || !sameBoot {
+		t.Fatalf("the published cgroup record = marked %t, this boot %t, %v", marked, sameBoot, err)
+	}
+
+	// A SECOND STOP IN THE SAME BOOT FINDS IT PUBLISHED.
+	if err := h.p.markCgroup(j); err != nil {
+		t.Fatalf("a second stop's record: %v", err)
+	}
 }

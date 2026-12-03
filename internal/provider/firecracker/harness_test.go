@@ -1615,6 +1615,7 @@ func tryHarness(t *testing.T, opts ...Option) (*harness, error) {
 	}
 
 	h.p.bootIDPath = bootID
+	h.p.kernelRelease = func() (string, error) { return "7.0.0-38-generic", nil }
 
 	// A CGROUP'S REMOVAL TAKES THE FAKE ONE TOO, refused while it holds a process, as rmdir is.
 	removeCgroup := h.p.removeCgroupFn

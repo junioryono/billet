@@ -301,6 +301,7 @@ type Provider struct {
 	cgroupNS          func(path string) (string, error)
 	mountIDFn         func(path string) (uint64, error)
 	bootIDPath        string
+	kernelRelease     func() (string, error)
 
 	// bootWait bounds how long Launch waits for a VMM to answer its own API.
 	bootWait time.Duration
@@ -582,6 +583,7 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	p.cgroupNS = os.Readlink
 	p.mountIDFn = mountIDOf
 	p.bootIDPath = "/proc/sys/kernel/random/boot_id"
+	p.kernelRelease = kernelRelease
 	p.cpuSysfs = cpuSysfs
 	p.createNS = func() (netNamespace, error) {
 		ns, err := workspacenet.Create()

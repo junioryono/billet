@@ -1096,10 +1096,14 @@ func syncTestDirectory(path string) error {
 }
 
 func ownerDurabilityOperations(j jail) []string {
+	// AND THE BOOT THE CLAIM IS MADE IN, synced with its directory before the chroot's
+	// ancestors (#1392).
 	operations := []string{
 		"file:" + filepath.Base(j.ownerFile()),
 		"dir:" + j.dir(),
 		"dir:" + filepath.Dir(j.dir()),
+		"file:" + pendingCgroupFile,
+		"dir:" + j.dir(),
 	}
 
 	for current := j.base; ; current = filepath.Dir(current) {

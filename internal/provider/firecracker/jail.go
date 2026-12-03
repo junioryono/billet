@@ -237,9 +237,9 @@ func (p *Provider) claim(j jail) error {
 
 	claimErr := p.writeOwner(j)
 	if claimErr == nil {
-		// THE RECORD OF A CGROUP FOUND, MADE EMPTY BEFORE ANY VMM EXISTS (#1392), so its stop
-		// only writes into it and needs no inode a VMM could have used up on this filesystem.
-		claimErr = os.WriteFile(filepath.Join(j.dir(), hadCgroupFile), nil, 0o600)
+		// THE BOOT THE CLAIM IS MADE IN, WHOLE AND SYNCED BEFORE ANY VMM EXISTS (#1392), which
+		// a stop that finds the VMM's cgroup publishes by a rename (markCgroup).
+		claimErr = p.writeCgroupPending(j)
 	}
 	if claimErr == nil {
 		claimErr = p.syncDirectoryAncestors(execDir)

@@ -21,6 +21,12 @@ func mountIDOf(string) (uint64, error) {
 	return 0, errors.ErrUnsupported
 }
 
+// kernelRelease is the running kernel's release, which only a Linux kernel billet runs
+// microVMs on has.
+func kernelRelease() (string, error) {
+	return "", errors.ErrUnsupported
+}
+
 // renameNoReplace renames within held directories, refusing a target that exists.
 func renameNoReplace(fromDir int, from string, toDir int, to string) error {
 	return unix.RenameatxNp(fromDir, from, toDir, to, unix.RENAME_EXCL)
