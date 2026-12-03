@@ -151,35 +151,46 @@ func aList(t *testing.T) *egress.Policy {
 	return p
 }
 
-// THERE IS NO MOMENT AT WHICH THE GUEST'S INTERFACE IS ON THE BRIDGE WITHOUT ITS RULES.
-// They go in before the tap exists, on its name, which is why a launch that attached
-// after the tap, or after the guest booted, is the mutation this holds against.
-func TestAGuestsRulesAreInBeforeItsTapOrItsVMMExist(t *testing.T) {
+// THE TAP IS MADE, DOWN AND ON NO BRIDGE, BEFORE ITS RULES, AND BRIDGED ONLY AFTER (#1308):
+// a name another's live device holds is refused before any rule goes on it, and there is
+// still no moment at which the guest's interface is on the bridge, or its VMM runs,
+// without its rules. The mutations this holds against: rules before the tap, a bridge
+// before the rules, a VMM before the rules, and a tap not named as its jail's.
+func TestATapIsMadeBeforeItsRulesAndBridgedOnlyAfter(t *testing.T) {
 	t.Parallel()
 
 	k := &egressKernel{}
 	h, _ := egressHarness(t, k)
 
 	var (
-		sawRules       bool
-		rulesBeforeTap bool
-		rulesBeforeVMM bool
-		tap            string
+		sawRules          bool
+		rulesBeforeTap    bool
+		rulesBeforeBridge bool
+		rulesBeforeUp     bool
+		rulesBeforeVMM    bool
+		aliasBeforeRules  bool
+		tap               string
 	)
 
 	k.onScript = func(script string) {
-		if strings.Contains(script, "add chain bridge billet_egress job_"+theInstance) {
+		if strings.Contains(script, "add chain bridge billet_egress job_"+theInstance) && !sawRules {
 			sawRules = true
+			aliasBeforeRules = h.aliasOf(tap) == "billet:"+theInstance
 		}
 	}
 
 	h.refuse = func(_ string, args []string) error {
-		if slices.Contains(args, "tuntap") {
+		switch {
+		case slices.Contains(args, "tuntap"):
 			rulesBeforeTap = sawRules
 
 			if i := slices.Index(args, "dev"); i >= 0 {
 				tap = args[i+1]
 			}
+		case slices.Contains(args, "master"):
+			rulesBeforeBridge = sawRules
+		case slices.Contains(args, "up") && slices.Contains(args, tap):
+			rulesBeforeUp = sawRules
 		}
 
 		return nil
@@ -197,8 +208,17 @@ func TestAGuestsRulesAreInBeforeItsTapOrItsVMMExist(t *testing.T) {
 		t.Errorf("the gateway was read from %q, want the guest's bridge %q", k.networks, want)
 	}
 
-	if !rulesBeforeTap {
-		t.Fatal("the tap existed before the guest's rules")
+	if rulesBeforeTap {
+		t.Error("the guest's rules went on its name before its tap was made")
+	}
+
+	if !aliasBeforeRules {
+		t.Error("the tap was not named as its jail's before its rules went on")
+	}
+
+	if !rulesBeforeBridge || !rulesBeforeUp {
+		t.Fatalf("the tap was bridged (%t) or raised (%t) before the guest's rules", !rulesBeforeBridge,
+			!rulesBeforeUp)
 	}
 
 	if !rulesBeforeVMM {
@@ -206,8 +226,9 @@ func TestAGuestsRulesAreInBeforeItsTapOrItsVMMExist(t *testing.T) {
 	}
 }
 
-// A LIST THAT CANNOT BE APPLIED REFUSES THE LAUNCH, NEVER RUNS THE JOB OPEN: no tap, no
-// VMM, and nothing left behind.
+// A LIST THAT CANNOT BE APPLIED REFUSES THE LAUNCH, NEVER RUNS THE JOB OPEN: the tap made
+// for it is never bridged, no VMM starts, and nothing is left behind, its tap and its name
+// among them.
 func TestAListThatCannotBeInstalledRefusesTheLaunch(t *testing.T) {
 	t.Parallel()
 
@@ -229,13 +250,21 @@ func TestAListThatCannotBeInstalledRefusesTheLaunch(t *testing.T) {
 	}
 
 	for _, run := range h.commands() {
-		if run.bin == ipBinary && slices.Contains(run.args, "tuntap") {
-			t.Fatal("a tap was made for a guest that cannot have its rules")
+		if run.bin == ipBinary && slices.Contains(run.args, "master") {
+			t.Fatal("a tap was bridged for a guest that cannot have its rules")
 		}
 
 		if strings.Contains(run.bin, "jailer") {
 			t.Fatal("a VMM was started for a guest that cannot have its rules")
 		}
+	}
+
+	if h.hasDevice(tapPrefix + "0") {
+		t.Error("a refused launch left the tap it made")
+	}
+
+	if _, err := os.Stat(filepath.Join(h.p.claimsDir("taps"), tapPrefix+"0")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused launch kept the name of the tap it deleted: %v", err)
 	}
 
 	if _, err := os.Stat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {

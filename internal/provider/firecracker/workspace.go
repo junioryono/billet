@@ -649,7 +649,7 @@ func (p *Provider) hostNamespace() (netNamespace, error) {
 }
 
 // makeTap is the guest's tap in its workspace's namespace, handed to its jail's uid, as
-// addTap makes one on a bridge.
+// createTap makes one on a bridge.
 func makeTap(inside func(bin string, args ...string) error, tap string, uid int) error {
 	return inside(ipBinary, "tuntap", "add", "dev", tap, "mode", "tap", "user", strconv.Itoa(uid))
 }
@@ -673,9 +673,11 @@ func (p *Provider) attachWorkspaceEgress(ctx context.Context, spec provider.Spec
 		return fmt.Errorf("firecracker: find the resolver on %s for %s: %w", p.cfg.Bridge, spec.Name, err)
 	}
 
+	// MADE BY THIS LAUNCH: its veth was renamed onto its name, which the kernel refuses where
+	// any device holds it (#1308).
 	return p.egress.Attach(ctx, egress.Attachment{
 		Key: spec.Name, Interface: n.link.Host, Network: n.link.Host, Kind: egress.Routed,
-		Gateway: n.link.HostAddr, Upstream: netip.AddrPortFrom(upstream.Addr(), 53),
+		Gateway: n.link.HostAddr, Upstream: netip.AddrPortFrom(upstream.Addr(), 53), Made: true,
 	}, spec.Egress)
 }
 

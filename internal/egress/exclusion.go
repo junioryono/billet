@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -44,13 +45,62 @@ type exclusion struct {
 
 	mu   sync.Mutex
 	held *os.File
+
+	// handed is held as nft's children are handed it (dupHeld), under fdMu alone: take holds
+	// mu while mayTakeOver runs nft.
+	fdMu   sync.Mutex
+	handed *os.File
 }
 
 // Holder is who a network namespace's egress exclusion names: the pid and the egress
-// state directory its holder wrote, as it wrote them.
+// state directory its holder wrote, as it wrote them, and that directory's device and
+// inode as its holder saw them (#1297), when the record carries them.
 type Holder struct {
 	PID      int
 	StateDir string
+	id       dirID
+}
+
+// Seen says whether the directory this process sees at the record's path is the one its
+// holder named, as far as the record says: a record that carries no identity is read by
+// its path; could-not-tell is an error.
+func (h Holder) Seen() error {
+	if !h.id.known {
+		return nil
+	}
+
+	id, err := dirIdentity(h.StateDir)
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		// NOT THERE IS NOT ANOTHER DIRECTORY: a holder that is gone left nothing at its path.
+		return nil
+	case err != nil:
+		return err
+	case id.dev != h.id.dev || id.ino != h.id.ino:
+		return fmt.Errorf("%s is not the directory its holder named there (device %d, inode %d)", h.StateDir,
+			h.id.dev, h.id.ino)
+	}
+
+	return nil
+}
+
+// Names says whether this record names the egress state directory dir, as a node that
+// would take the exclusion sees it: by the device and inode the record carries, which two
+// nodes seeing different directories at one path do not share; and by its path, or one
+// directory under two names, for a record that carries none. Could-not-tell is no.
+func (h Holder) Names(dir string) bool {
+	if h.StateDir == "" {
+		return false
+	}
+
+	if h.id.known {
+		id, err := dirIdentity(dir)
+
+		return err == nil && id.dev == h.id.dev && id.ino == h.id.ino
+	}
+
+	return h.StateDir == dir || sameDir(h.StateDir, dir)
 }
 
 func (h Holder) String() string {
@@ -90,7 +140,11 @@ var ErrTablesInUse = errors.New("this network namespace's egress tables still ca
 // the lock is held and before the record is written, says nothing of that node's still
 // runs; otherwise it is let go again with its record as it stood, so that node's next
 // process takes it back (ADR-049).
-func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) error) error {
+//
+// THE LOCK AND ITS RECORD ARE OPENED RELATIVE TO THEIR DIRECTORY, once it is proved this
+// user's or root's and writable by nobody else (#1297): one that someone else could write
+// to could have its names replaced between a check and a use.
+func (e *exclusion) take(stateDir string, mayTakeOver func(previous Holder) error) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -105,22 +159,33 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) erro
 		return fmt.Errorf("egress: name the state directory absolutely: %w", err)
 	}
 
-	// NO RECORD THE READER WOULD REFUSE: one it cannot read is could-not-tell.
-	record := fmt.Sprintf("pid=%d state_dir=%s\n", os.Getpid(), strconv.Quote(stateDir))
-	if len(record) > maxHolderRecord {
-		return fmt.Errorf("egress: the state directory %s is too long to name in the exclusion's record", stateDir)
+	if err := CheckHolderRecord(stateDir); err != nil {
+		return err
 	}
+
+	// NAMED BY ITS IDENTITY AS WELL AS ITS PATH, where it exists (a node's prepare makes it
+	// first): two nodes that see different directories at one path are told apart (#1297).
+	id, err := dirIdentity(stateDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("egress: read the identity of %s: %w", stateDir, err)
+	}
+
+	record := holderRecord(os.Getpid(), stateDir, id)
 
 	path, err := e.lockPath()
 	if err != nil {
 		return fmt.Errorf("egress: find this network namespace's exclusion: %w", err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-		return fmt.Errorf("egress: create the directory of %s: %w", path, err)
+	dir, err := openLockDir(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("egress: place %s: %w", path, err)
 	}
+	defer dir.Close()
 
-	f, err := openLock(path)
+	name, holderName := filepath.Base(path), filepath.Base(HolderPath(path))
+
+	f, err := openLockAt(dir, name)
 	if err != nil {
 		return err
 	}
@@ -130,7 +195,7 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) erro
 			return errors.Join(fmt.Errorf("egress: take %s: %w", path, err), f.Close())
 		}
 
-		holder, readErr := readHolderFile(HolderPath(path))
+		holder, readErr := readHolderAt(dir, holderName)
 		pid, locked, lockErr := lockedByAnyone(f)
 
 		_ = f.Close()
@@ -152,19 +217,19 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) erro
 
 	// THE NAME STILL NAMES WHAT WAS LOCKED: a file unlinked under its holder and made again
 	// would otherwise give the namespace a second owner.
-	if err := sameFile(f, path); err != nil {
+	if err := sameFileAt(f, dir, name); err != nil {
 		return errors.Join(fmt.Errorf("egress: take %s: %w", path, err), f.Close())
 	}
 
 	// NO RECORD ONLY WHEN THERE IS NONE: one that cannot be read is could-not-tell, since
 	// it may name an owner whose guests still run.
-	prev, err := readHolderFile(HolderPath(path))
+	prev, err := readHolderAt(dir, holderName)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return errors.Join(fmt.Errorf("egress: read who held %s last: %w", path, err), f.Close())
 	}
 
-	if prev.StateDir != stateDir && !sameDir(prev.StateDir, stateDir) {
-		if err := mayTakeOver(prev.StateDir); err != nil {
+	if !prev.Names(stateDir) {
+		if err := mayTakeOver(prev); err != nil {
 			return errors.Join(err, f.Close())
 		}
 	}
@@ -172,8 +237,9 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) erro
 	// THE HOLDER'S OWN RECORD, written only once the lock is held, so what a refused process
 	// reads is the holder's; and installed whole, by a rename beside the lock, so a process
 	// that dies while writing it leaves its predecessor's record, never an empty one that
-	// would let another node take tables whose last owner's guests still run.
-	if _, err := (durablefile.Installer{}).Install(filepath.Dir(path), filepath.Base(HolderPath(path)), 0o600,
+	// would let another node take tables whose last owner's guests still run. INTO THE
+	// DIRECTORY HELD OPEN, by its descriptor's name where the platform has one.
+	if _, err := (durablefile.Installer{}).Install(dirName(dir), holderName, 0o600,
 		func(w io.Writer) error {
 			_, err := io.WriteString(w, record)
 
@@ -183,6 +249,10 @@ func (e *exclusion) take(stateDir string, mayTakeOver func(previous string) erro
 	}
 
 	e.held = f
+
+	e.fdMu.Lock()
+	e.handed = f
+	e.fdMu.Unlock()
 
 	return nil
 }
@@ -195,10 +265,15 @@ func (e *exclusion) holds() bool {
 	return e.held != nil
 }
 
-// release lets the exclusion go. The record stays: the next holder writes its own.
+// release lets the exclusion go. The record stays: the next holder writes its own. A
+// child an nft run was handed the lock to keeps it until that child exits (dupHeld).
 func (e *exclusion) release() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+
+	e.fdMu.Lock()
+	e.handed = nil
+	e.fdMu.Unlock()
 
 	if e.held != nil {
 		_ = e.held.Close()
@@ -206,9 +281,173 @@ func (e *exclusion) release() {
 	}
 }
 
-// SameStateDir says whether two paths name one state directory: equal, or one directory by
-// two names (a link or a bind mount of itself), as take judges a record its own.
-func SameStateDir(a, b string) bool { return a == b || sameDir(a, b) }
+// dupHeld is a descriptor of the held lock for a child to inherit, nil when none is held:
+// a flock belongs to the open file, so the kernel keeps the exclusion until every
+// descriptor of it has closed, and a mutating nft a killed owner had started cannot commit
+// after a successor has taken the tables (#1297). The caller closes it once the child has
+// started. Under a lock of its own, never mu, which take holds while mayTakeOver runs nft.
+func (e *exclusion) dupHeld() (*os.File, error) {
+	e.fdMu.Lock()
+	defer e.fdMu.Unlock()
+
+	if e.handed == nil {
+		return nil, nil //nolint:nilnil // nothing held is not an error
+	}
+
+	fd, err := dupCloexec(int(e.handed.Fd()))
+	if err != nil {
+		return nil, fmt.Errorf("egress: hand the exclusion to nft: %w", err)
+	}
+
+	return os.NewFile(uintptr(fd), e.handed.Name()), nil
+}
+
+// CheckHolderRecord answers nil when a node whose egress state directory is stateDir can
+// name it in the exclusion's record, which a reader refuses past maxHolderRecord bytes: the
+// one rule a node's start and `billet check` both apply.
+func CheckHolderRecord(stateDir string) error {
+	abs, err := filepath.Abs(stateDir)
+	if err != nil {
+		return fmt.Errorf("egress: name the state directory absolutely: %w", err)
+	}
+
+	// THE WIDEST A RECORD OF IT CAN BE: the largest pid and device and inode numbers.
+	if len(holderRecord(math.MaxInt32, abs, dirID{dev: math.MaxUint64, ino: math.MaxUint64, known: true})) >
+		maxHolderRecord {
+		return fmt.Errorf("egress: the state directory %s is too long to name in the exclusion's record", abs)
+	}
+
+	return nil
+}
+
+// dirID is a directory's identity: its device and inode, when known.
+type dirID struct {
+	dev, ino uint64
+	known    bool
+}
+
+// dirIdentity reads path's identity, following a link at it as every reader of the path
+// does.
+func dirIdentity(path string) (dirID, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return dirID{}, err
+	}
+
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return dirID{}, errors.New("its stat carries no device and inode")
+	}
+
+	return dirID{dev: uint64(st.Dev), ino: st.Ino, known: true}, nil //nolint:unconvert // Dev's width differs by platform
+}
+
+// holderRecord is the one line a holder writes: its pid, its state directory quoted, and
+// that directory's identity when it is known.
+func holderRecord(pid int, stateDir string, id dirID) string {
+	if !id.known {
+		return fmt.Sprintf("pid=%d state_dir=%s\n", pid, strconv.Quote(stateDir))
+	}
+
+	return fmt.Sprintf("pid=%d state_dir=%s dev=%d ino=%d\n", pid, strconv.Quote(stateDir), id.dev, id.ino)
+}
+
+// openLockDir opens the exclusion's directory, made if missing, refusing a link at its
+// name and one anybody but this user or root owns or can write to.
+func openLockDir(dir string) (*os.File, error) {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return nil, fmt.Errorf("egress: create %s: %w", dir, err)
+	}
+
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("egress: open %s: %w", dir, err)
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("egress: stat %s: %w", dir, err), f.Close())
+	}
+
+	st, ok := info.Sys().(*syscall.Stat_t)
+
+	switch {
+	case !ok:
+		return nil, errors.Join(fmt.Errorf("egress: %s's stat carries no owner", dir), f.Close())
+	case st.Uid != 0 && int(st.Uid) != os.Geteuid():
+		return nil, errors.Join(fmt.Errorf("egress: %s is owned by uid %d, neither root nor this user, so its "+
+			"names could be replaced under the lock", dir, st.Uid), f.Close())
+	case info.Mode().Perm()&0o022 != 0:
+		return nil, errors.Join(fmt.Errorf("egress: %s is writable by others (%s), so its names could be "+
+			"replaced under the lock", dir, info.Mode().Perm()), f.Close())
+	}
+
+	return f, nil
+}
+
+// openLockAt opens the lock file in dir for writing without following a link at its name,
+// and only a regular file.
+func openLockAt(dir *os.File, name string) (*os.File, error) {
+	fd, err := openatCloexec(dir, name, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("egress: open %s: %w", filepath.Join(dir.Name(), name), err)
+	}
+
+	f := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name))
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("egress: stat %s: %w", f.Name(), err), f.Close())
+	}
+
+	if !info.Mode().IsRegular() {
+		return nil, errors.Join(fmt.Errorf("egress: %s is not a regular file", f.Name()), f.Close())
+	}
+
+	return f, nil
+}
+
+// sameFileAt says whether name in dir still names f's file.
+func sameFileAt(f *os.File, dir *os.File, name string) error {
+	held, err := f.Stat()
+	if err != nil {
+		return err
+	}
+
+	id, err := regularfile.OpenIdentityAt(dir, name)
+	if err != nil {
+		return fmt.Errorf("the lock's name could not be read again: %w", err)
+	}
+	defer id.Close()
+
+	named, err := id.Stat()
+	if err != nil {
+		return fmt.Errorf("the lock's name could not be read again: %w", err)
+	}
+
+	if !os.SameFile(held, named) {
+		return errors.New("the lock's name was replaced while it was taken")
+	}
+
+	return nil
+}
+
+// readHolderAt reads the holder's record name in dir; a record that is not there is
+// fs.ErrNotExist, as no holder has written one.
+func readHolderAt(dir *os.File, name string) (Holder, error) {
+	f, _, err := regularfile.OpenAt(dir, name)
+	if err != nil {
+		return Holder{}, err
+	}
+	defer f.Close()
+
+	raw, err := regularfile.ReadAllLimited(f, f.Name(), maxHolderRecord)
+	if err != nil {
+		return Holder{}, err
+	}
+
+	return parseHolder(raw)
+}
 
 // sameDir says whether two paths name one directory, as a state directory moved to a link
 // or a bind mount of itself does; could-not-tell is no.
@@ -227,45 +466,6 @@ func sameDir(a, b string) bool {
 	default:
 		return false
 	}
-}
-
-// sameFile says whether path still names f's file.
-func sameFile(f *os.File, path string) error {
-	held, err := f.Stat()
-	if err != nil {
-		return err
-	}
-
-	named, err := os.Lstat(path)
-	if err != nil {
-		return fmt.Errorf("the lock's name could not be read again: %w", err)
-	}
-
-	if !os.SameFile(held, named) {
-		return errors.New("the lock's name was replaced while it was taken")
-	}
-
-	return nil
-}
-
-// openLock opens the lock file for writing without following a link at its name, and
-// only a regular file.
-func openLock(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("egress: open %s: %w", path, err)
-	}
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, errors.Join(fmt.Errorf("egress: stat %s: %w", path, err), f.Close())
-	}
-
-	if !info.Mode().IsRegular() {
-		return nil, errors.Join(fmt.Errorf("egress: %s is not a regular file", path), f.Close())
-	}
-
-	return f, nil
 }
 
 // HolderPath is the record of who holds, or last held, the exclusion at lock: a file
@@ -314,7 +514,12 @@ func parseHolder(raw []byte) (Holder, error) {
 		return Holder{}, errors.New("the record does not name a state directory")
 	}
 
-	dir, err := strconv.Unquote(rawDir)
+	quoted, err := strconv.QuotedPrefix(rawDir)
+	if err != nil {
+		return Holder{}, errors.New("the record's state directory is not quoted")
+	}
+
+	dir, err := strconv.Unquote(quoted)
 	if err != nil {
 		return Holder{}, errors.New("the record's state directory is not quoted")
 	}
@@ -323,7 +528,24 @@ func parseHolder(raw []byte) (Holder, error) {
 		return Holder{}, errors.New("the record names no absolute state directory")
 	}
 
-	return Holder{PID: pid, StateDir: dir}, nil
+	holder := Holder{PID: pid, StateDir: dir}
+
+	// THE DIRECTORY'S IDENTITY, which a record from before it does not carry (#1297): both
+	// numbers or neither, and nothing after them.
+	rest := rawDir[len(quoted):]
+	if rest == "" {
+		return holder, nil
+	}
+
+	var dev, ino uint64
+	if n, err := fmt.Sscanf(rest, " dev=%d ino=%d", &dev, &ino); err != nil || n != 2 ||
+		rest != fmt.Sprintf(" dev=%d ino=%d", dev, ino) {
+		return Holder{}, errors.New("the record's state directory is followed by something other than its identity")
+	}
+
+	holder.id = dirID{dev: dev, ino: ino, known: true}
+
+	return holder, nil
 }
 
 // ExclusionState is what a look at a namespace's exclusion found, changing nothing.
@@ -346,7 +568,18 @@ func LookAtExclusion() (ExclusionState, error) {
 		return ExclusionState{}, err
 	}
 
-	return lookAt(path)
+	return lookAt(path, look{inInitialPIDNamespace: inInitialPIDNamespace})
+}
+
+// look is what lookAt asks of its process, and a pause a test steps into between its two
+// reads of a free lock.
+type look struct {
+	// inInitialPIDNamespace says whether the kernel's table of locks shows this process
+	// every holder.
+	inInitialPIDNamespace func() (bool, error)
+	// between runs after the first read of a lock found free or missing and before the
+	// second; nil in production.
+	between func()
 }
 
 // lookAt is LookAtExclusion for the lock at path, opened only as a regular file, so
@@ -355,7 +588,19 @@ func LookAtExclusion() (ExclusionState, error) {
 // THE RECORD IS THE HOLDER'S ONLY WHEN IT NAMES THE PID THE KERNEL SAYS HOLDS THE LOCK: a
 // holder that has just taken it has not yet written its own, and its predecessor's would
 // otherwise be read as the owner's.
-func lookAt(path string) (ExclusionState, error) {
+//
+// A LOCK THE TABLE SHOWS FREE IS FREE ONLY TO A PROCESS IN THE INITIAL PID NAMESPACE: the
+// kernel lists a lock only where its holder's pid can be named (Linux 4.20 and later), so
+// in any other a holder outside it reads as nobody (measured on kernel 7.0, 2026-12-03:
+// a held flock is absent from /proc/locks read from `unshare -p -f --mount-proc`). There
+// it is could-not-tell (#1297).
+func lookAt(path string, l look) (ExclusionState, error) {
+	pause := func() {
+		if l.between != nil {
+			l.between()
+		}
+	}
+
 	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if errors.Is(err, fs.ErrNotExist) {
 		// NOBODY HOLDS WHAT IS NOT THERE, but a record beside it still names who last did,
@@ -368,6 +613,8 @@ func lookAt(path string) (ExclusionState, error) {
 		case err != nil:
 			return ExclusionState{}, fmt.Errorf("egress: read who held %s last: %w", path, err)
 		}
+
+		pause()
 
 		// STILL NOT THERE ONCE THE RECORD IS READ, or the record may be a new holder's.
 		switch _, err := os.Lstat(path); {
@@ -391,6 +638,17 @@ func lookAt(path string) (ExclusionState, error) {
 	}
 
 	if !held {
+		initial, err := l.inInitialPIDNamespace()
+
+		switch {
+		case err != nil:
+			return ExclusionState{}, fmt.Errorf("egress: whether the kernel's locks show every holder of %s "+
+				"could not be told: %w", path, err)
+		case !initial:
+			return ExclusionState{}, fmt.Errorf("egress: %s reads as free, and this process is not in the "+
+				"initial pid namespace, whose locks alone the kernel shows it all of", path)
+		}
+
 		last, err := readHolderFile(HolderPath(path))
 
 		switch {
@@ -399,6 +657,8 @@ func lookAt(path string) (ExclusionState, error) {
 		case err != nil:
 			return ExclusionState{}, fmt.Errorf("egress: read who held %s last: %w", path, err)
 		}
+
+		pause()
 
 		// STILL FREE ONCE THE RECORD IS READ, or the record may be a new holder's.
 		_, heldNow, err := lockedByAnyone(f)
@@ -425,4 +685,20 @@ func lookAt(path string) (ExclusionState, error) {
 	}
 
 	return ExclusionState{Held: true, Holder: holder}, nil
+}
+
+// dupCloexec duplicates fd close-on-exec, under the fork lock, so no child started
+// meanwhile inherits it by accident.
+func dupCloexec(fd int) (int, error) {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+
+	dup, err := syscall.Dup(fd)
+	if err != nil {
+		return -1, err
+	}
+
+	syscall.CloseOnExec(dup)
+
+	return dup, nil
 }

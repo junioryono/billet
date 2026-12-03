@@ -180,6 +180,9 @@ type Provider struct {
 	// tapOwner reports the uid that owns a tap, and whether the device exists. A
 	// seam because it reads /sys, and because what a teardown deletes depends on it.
 	tapOwner func(tap string) (int, bool, error)
+	// tapAlias reports a tap's alias, empty for none, and whether the device exists: what
+	// proves a tap this deployment's (#1298). A seam for the same reasons.
+	tapAlias func(tap string) (string, bool, error)
 	// cpuinfoPath and hostKernel are where this host's compatibility record comes
 	// from (hostCompatibility). Seams, because a test has to stage a host a
 	// snapshot was not taken on.
@@ -392,6 +395,15 @@ func withTapOwner(f func(tap string) (int, bool, error)) Option {
 	}
 }
 
+// withTapAlias replaces the kernel's answer to what a network device's alias is.
+func withTapAlias(f func(tap string) (string, bool, error)) Option {
+	return func(p *Provider) {
+		if f != nil {
+			p.tapAlias = f
+		}
+	}
+}
+
 // withHostAddrs replaces reading every address on this host, which New judges a
 // workspace range against.
 func withHostAddrs(f func() (map[string][]netip.Prefix, error)) Option {
@@ -500,6 +512,7 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 		syncDir:      syncDirectory,
 		pidOwner:     pidIsVMM,
 		tapOwner:     sysTapOwner,
+		tapAlias:     sysTapAlias,
 		cpuinfoPath:  "/proc/cpuinfo",
 		hostKernel:   unameKernel,
 		goarch:       runtime.GOARCH,
@@ -1054,14 +1067,19 @@ func (p *Provider) launch(
 		return inst, nil
 	}
 
-	// BEFORE THE TAP EXISTS, because the rules match its name and need no device:
-	// there is no moment at which the guest's interface is on the bridge without
-	// them, and a failure here refuses the launch with nothing started.
+	// THE TAP FIRST, DOWN AND ON NO BRIDGE, THEN ITS RULES, THEN THE BRIDGE (#1308): a name
+	// another's live device holds is refused before any rule goes on it, nothing reaches
+	// the guest's interface before its rules are in force, and a failure in between
+	// leaves a device the unwind deletes on its alias's proof.
+	if err := p.createTap(ctx, res.Tap, res.UID, j.id); err != nil {
+		return nil, err
+	}
+
 	if err := p.attachEgress(ctx, spec, res.Tap); err != nil {
 		return nil, err
 	}
 
-	if err := p.addTap(ctx, res.Tap, p.bridgeFor(spec.Trust), res.UID); err != nil {
+	if err := p.plugTap(ctx, res.Tap, p.bridgeFor(spec.Trust)); err != nil {
 		return nil, err
 	}
 
@@ -2708,8 +2726,8 @@ func (p *Provider) unwind(
 	// billet's to delete, so the name must stay out of the pool rather than be handed
 	// to a launch that would fail on it too.
 	//
-	// AND NOT A DEVICE THIS LAUNCH NEVER MADE. A failure before addTap finds no
-	// device under the name, or one the kernel says is not billet's, and removeTap
+	// AND NOT A DEVICE THIS LAUNCH NEVER MADE. A failure before createTap finds no
+	// device under the name, or one whose alias says it is not this jail's, and removeTap
 	// deletes neither; a retained jail's later Destroy asks the kernel again.
 	keep := resources{Tap: res.Tap}
 

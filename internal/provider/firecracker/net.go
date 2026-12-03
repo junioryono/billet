@@ -11,13 +11,15 @@ import (
 
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 // maxIfName is the kernel's IFNAMSIZ limit, less the terminator. Every device name
 // billet allocates has to fit inside it.
 const maxIfName = 15
 
-// addTap creates the host end of a guest's network and attaches it to a bridge.
+// createTap makes the host end of a guest's network, down and on no bridge, under the
+// name its claim took, owned by the jail's uid and named by its alias as this jail's.
 //
 // THE VMM CANNOT CREATE ONE ITSELF. It is jailed and unprivileged by the time it
 // opens the device, so the tap has to exist first — measured, firecracker answers a
@@ -27,14 +29,16 @@ const maxIfName = 15
 // `user` HANDS IT TO THE JAILED ACCOUNT. Without it the device belongs to root and
 // the dropped VMM cannot open it, which produces the identical error from the
 // opposite cause.
-func (p *Provider) addTap(ctx context.Context, tap, bridge string, uid int) error {
-	if bridge == "" {
-		// Unreachable via Launch — Accepts refuses untrusted work with no bridge and
-		// config validation requires the trusted one — so this is the guard that
-		// keeps that true rather than a case that happens.
-		return fmt.Errorf("firecracker: %s has no bridge to attach to", tap)
-	}
-
+//
+// MADE BEFORE THE GUEST'S POLICY, AND EXCLUSIVELY (#1308): `ip tuntap add` refuses a name
+// any device holds, so a launch never puts its rules on a name another's live device holds,
+// and a made tap proves no other guest's device held it (egress.Attachment.Made). Nothing
+// reaches it until plugTap puts it on the bridge, after its rules are in force.
+//
+// ITS ALIAS IS THIS JAIL'S (#1298), set before anything can need it removed: what proves a
+// tap this deployment's to delete, since another deployment's jail uids may overlap this
+// one's range.
+func (p *Provider) createTap(ctx context.Context, tap string, uid int, jailID string) error {
 	if _, err := p.run(ctx, ipBinary, []string{
 		"tuntap", "add", "dev", tap, "mode", "tap", "user", strconv.Itoa(uid),
 	}); err != nil {
@@ -45,7 +49,7 @@ func (p *Provider) addTap(ctx context.Context, tap, bridge string, uid int) erro
 		// billet holds the name, or a claim outlived the device it named. Either
 		// way the launch that loses must not unwind it: deleting the device would
 		// cut the network out from under whatever is using it.
-		if isDeviceExists(err) {
+		if isTapTaken(err) {
 			return fmt.Errorf("%w: %s is already a device on this host, so it is not billet's "+
 				"to use", errTapTaken, tap)
 		}
@@ -53,16 +57,34 @@ func (p *Provider) addTap(ctx context.Context, tap, bridge string, uid int) erro
 		return fmt.Errorf("firecracker: create the network device %s: %w", tap, err)
 	}
 
+	if _, err := p.run(ctx, ipBinary, []string{
+		"link", "set", "dev", tap, "alias", workspacenet.LinkAlias(jailID),
+	}); err != nil {
+		// THE DEVICE THIS CALL JUST MADE, deleted at once: nothing else can hold its name
+		// while it exists, and nothing reaches it yet.
+		return fmt.Errorf("firecracker: name the network device %s as %s's: %w", tap, jailID,
+			joinCleanup(err, p.deleteTap(ctx, tap)))
+	}
+
+	return nil
+}
+
+// plugTap puts a guest's tap on its bridge and raises it, once its policy is on its name.
+// A failure leaves the device for the unwind, which deletes it on its alias's proof.
+func (p *Provider) plugTap(ctx context.Context, tap, bridge string) error {
+	if bridge == "" {
+		// Unreachable via Launch — Accepts refuses untrusted work with no bridge and
+		// config validation requires the trusted one — so this is the guard that
+		// keeps that true rather than a case that happens.
+		return fmt.Errorf("firecracker: %s has no bridge to attach to", tap)
+	}
+
 	for _, args := range [][]string{
 		{"link", "set", "dev", tap, "master", bridge},
 		{"link", "set", "dev", tap, "up"},
 	} {
 		if _, err := p.run(ctx, ipBinary, args); err != nil {
-			// UNWOUND HERE rather than left to the caller. A tap attached to nothing
-			// is invisible to the guest and to the bridge, and it survives every
-			// sweep because nothing enumerates network devices looking for orphans.
-			return fmt.Errorf("firecracker: attach %s to bridge %s: %w",
-				tap, bridge, joinCleanup(err, p.deleteTap(ctx, tap)))
+			return fmt.Errorf("firecracker: attach %s to bridge %s: %w", tap, bridge, err)
 		}
 	}
 
@@ -135,8 +157,9 @@ func (p *Provider) ownedElsewhere() error {
 	return errors.New("its egress host does not hold this network namespace's exclusion")
 }
 
-// attachEgress puts a guest's policy on its tap's name. A spec with no policy still
-// asks, because the name may be carrying a dead guest's rules.
+// attachEgress puts a guest's policy on its tap's name, the tap made already, by this
+// launch, exclusively (createTap). A spec with no policy still asks, because the name may be
+// carrying a dead guest's rules.
 func (p *Provider) attachEgress(ctx context.Context, spec provider.Spec, tap string) error {
 	if p.egress == nil {
 		if spec.Egress.Listed() {
@@ -149,19 +172,12 @@ func (p *Provider) attachEgress(ctx context.Context, spec provider.Spec, tap str
 
 	bridge := p.bridgeFor(spec.Trust)
 
-	err := p.egress.Attach(ctx, egress.Attachment{
-		Key: spec.Name, Interface: tap, Network: bridge, Kind: egress.BridgePort,
+	// MADE BY THIS LAUNCH, so rules an earlier process left on the name carry nothing and
+	// come off; a refusal is for rules this node may not change (a non-owner's, #1297), and
+	// the unwind deletes the tap this launch made, which its alias proves.
+	return p.egress.Attach(ctx, egress.Attachment{
+		Key: spec.Name, Interface: tap, Network: bridge, Kind: egress.BridgePort, Made: true,
 	}, spec.Egress)
-
-	// A NAME ANOTHER PROCESS'S RULES HOLD, perhaps with its running guest's device on it:
-	// the unwind leaves the device and keeps the name out of the pool, as for a collision,
-	// whatever uid the device carries, since another deployment's jails may share this
-	// node's range (#1197).
-	if errors.Is(err, egress.ErrForeignRules) {
-		return fmt.Errorf("%w: %w", errTapTaken, err)
-	}
-
-	return err
 }
 
 // detachEgress removes a guest's rules once it is proved gone, on a context its
@@ -176,6 +192,31 @@ func (p *Provider) detachEgress(ctx context.Context, name string) {
 func (p *Provider) forgetEgress(name string) {
 	if p.egress != nil {
 		p.egress.Forget(name)
+	}
+}
+
+// nameFree says whether a tap's name may be handed to a launch as far as the egress tables
+// go: always without an egress host, or where this node's owns them; elsewhere only once a
+// read of that one name finds no rule dispatching it (egress.Host.NameFree). An error is
+// could-not-tell.
+func (p *Provider) nameFree(ctx context.Context, tap string) (bool, error) {
+	if p.egress == nil {
+		return true, nil
+	}
+
+	err := p.egress.NameFree(ctx, tap, egress.BridgePort)
+
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, egress.ErrNameHeld):
+		p.log.Warn("passed over a network device name another node's egress rules hold", "device", tap,
+			"error", err)
+
+		return false, nil
+	default:
+		return false, fmt.Errorf("firecracker: could not tell whether %s carries another node's egress rules: %w",
+			tap, err)
 	}
 }
 
@@ -242,6 +283,50 @@ func isDeviceExists(err error) bool {
 	msg := strings.ToLower(err.Error())
 
 	return strings.Contains(msg, "file exists") || strings.Contains(msg, "already exists")
+}
+
+// isTapTaken reports whether `ip tuntap add` refused because a device holds the name.
+//
+// THE TUN DRIVER'S ioctl ANSWERS EBUSY, NOT EEXIST: measured on kernel 7.0 with iproute2
+// 6.1.0 (2026-12-03), `ip tuntap add` over a persistent tap nobody holds open, over one a
+// process holds, and over a device that is not a tap each exits 1 with `ioctl(TUNSETIFF):
+// Device or resource busy`. Matched as that pair, so a busy device elsewhere is not a
+// collision.
+func isTapTaken(err error) bool {
+	msg := strings.ToLower(err.Error())
+
+	return isDeviceExists(err) ||
+		(strings.Contains(msg, "tunsetiff") && strings.Contains(msg, "device or resource busy"))
+}
+
+// sysTapAlias reads the alias the kernel keeps on a tap, and whether the device exists:
+// empty for one never given one. A device gone between the two reads is absent.
+func sysTapAlias(tap string) (string, bool, error) {
+	return sysTapAliasIn(sysNetDir, tap)
+}
+
+// sysTapAliasIn is sysTapAlias against a device directory of the caller's choosing.
+func sysTapAliasIn(root, tap string) (string, bool, error) {
+	if _, err := tapIndex(tap); err != nil {
+		return "", false, fmt.Errorf("%s: %w", bounded(tap), err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(root, tap, "ifalias"))
+
+	switch {
+	case err == nil:
+		return strings.TrimSpace(string(raw)), true, nil
+	case errors.Is(err, os.ErrNotExist):
+		if _, statErr := os.Lstat(filepath.Join(root, tap)); statErr == nil {
+			return "", true, nil
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return "", false, statErr
+		}
+
+		return "", false, nil
+	default:
+		return "", false, err
+	}
 }
 
 // isNoSuchDevice reports whether an `ip` failure was "there was nothing there".

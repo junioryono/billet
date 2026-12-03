@@ -86,3 +86,30 @@ func flockHeld(table io.Reader, dev, ino uint64) (int, bool, error) {
 func devMajor(dev uint64) uint64 { return ((dev >> 8) & 0xfff) | ((dev >> 32) &^ 0xfff) }
 
 func devMinor(dev uint64) uint64 { return (dev & 0xff) | ((dev >> 12) &^ 0xff) }
+
+// initialPIDNamespaceInode is the kernel's fixed inode for the initial pid namespace,
+// PROC_PID_INIT_INO (include/linux/proc_ns.h): 4026531836 on kernel 7.0, read on the
+// shared Linux host on 2026-12-03.
+const initialPIDNamespaceInode = 0xEFFFFFFC
+
+// inInitialPIDNamespace says whether this process is in the initial pid namespace, the
+// one whose reading of /proc/locks shows every holder.
+func inInitialPIDNamespace() (bool, error) {
+	var st syscall.Stat_t
+	if err := syscall.Stat("/proc/self/ns/pid", &st); err != nil {
+		return false, fmt.Errorf("egress: read this process's pid namespace: %w", err)
+	}
+
+	return st.Ino == initialPIDNamespaceInode, nil
+}
+
+// openatCloexec opens name relative to the directory dir holds open, close-on-exec.
+func openatCloexec(dir *os.File, name string, flags int, mode uint32) (int, error) {
+	return syscall.Openat(int(dir.Fd()), name, flags|syscall.O_CLOEXEC, mode)
+}
+
+// dirName is a name for the directory dir holds open that reaches that directory and no
+// other, whatever is done to its path: the descriptor's own entry under /proc.
+func dirName(dir *os.File) string {
+	return fmt.Sprintf("/proc/self/fd/%d", dir.Fd())
+}

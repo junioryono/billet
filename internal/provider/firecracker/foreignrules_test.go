@@ -6,21 +6,24 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/egress"
 )
 
-// A LAUNCH REFUSED FOR ANOTHER PROCESS'S RULES LEAVES THEIR DEVICE (#1197): the egress host
-// refuses the name while a device holds it, before the tap is made, and the unwind treats
-// that as a collision, so it does not delete the device, even one whose uid is this node's
-// first jail uid, as another deployment's jail on the same default range has.
-func TestALaunchRefusedForAnotherProcesssRulesLeavesTheirDevice(t *testing.T) {
-	t.Parallel()
+// foreignGuest is a guest of another process's whose rules the tables hold on bt-0.
+const foreignGuest = "billet-fedcba9876543210"
 
-	k := &egressKernel{guests: `{"nftables":[{"map":{"elem":[["bt-0",{"jump":{"target":"job_billet-` +
-		`fedcba9876543210"}}]]}}]}`}
+// ownerOfForeignRules is an egress host that owns tables holding foreignGuest's rules on
+// bt-0, with present answering whether a device holds a name, and the kernel it runs on.
+func ownerOfForeignRules(t *testing.T, present func(string) (bool, error)) (*egress.Host, *egressKernel) {
+	t.Helper()
+
+	k := &egressKernel{guests: `{"nftables":[{"map":{"elem":[["bt-0",{"jump":{"target":"job_` + foreignGuest +
+		`"}}]]}}]}`}
 
 	dir := t.TempDir()
 	stateDir, lock := filepath.Join(dir, "egress"), filepath.Join(dir, "egress.lock")
@@ -32,8 +35,7 @@ func TestALaunchRefusedForAnotherProcesssRulesLeavesTheirDevice(t *testing.T) {
 	}
 
 	host := egress.NewHost(stateDir, slog.Default(), egress.WithRunner(k.run), egress.WithExclusionFile(lock),
-		egress.WithLinkProbe(func(iface string) (bool, error) { return iface == "bt-0", nil }),
-		egress.WithConnectionForget(func(uint32) error { return nil }),
+		egress.WithLinkProbe(present), egress.WithConnectionForget(func(uint32) error { return nil }),
 		egress.WithGateway(func(string) (netip.Prefix, error) { return netip.MustParsePrefix("127.0.0.1/8"), nil }))
 	t.Cleanup(host.Close)
 	host.Prepare(t.Context())
@@ -42,17 +44,179 @@ func TestALaunchRefusedForAnotherProcesssRulesLeavesTheirDevice(t *testing.T) {
 		t.Fatalf("not ready: %v", err)
 	}
 
+	return host, k
+}
+
+// A NAME ANOTHER'S LIVE DEVICE HOLDS IS REFUSED BEFORE ANY RULE GOES ON IT, AND THE NEXT
+// LAUNCH TAKES THE NEXT NAME (#1308): the tap is made first, exclusively, so the device and
+// the rules on its name are left as they are, even when the device's uid is this node's
+// first jail uid, as another deployment's on the same default range has; and the name stays
+// claimed while the device is there, so the next launch draws bt-1 rather than meet it
+// again.
+func TestALaunchOnANameAnotherDeviceHoldsTouchesNothingAndTheNextTakesTheNextName(t *testing.T) {
+	t.Parallel()
+
+	host, k := ownerOfForeignRules(t, func(iface string) (bool, error) { return iface == "bt-0", nil })
+
 	h := newHarness(t, WithEgress(host))
 	h.putDevice("bt-0", 900000)
 
+	before := len(k.all())
+
 	_, err := h.p.Launch(t.Context(), aSpec())
-	if !errors.Is(err, errTapTaken) || !errors.Is(err, egress.ErrForeignRules) {
-		t.Fatalf("Launch = %v, want the name refused as taken for another's rules", err)
+	if !errors.Is(err, errTapTaken) {
+		t.Fatalf("Launch = %v, want the name refused as taken", err)
 	}
 
 	assertNoTapDeleted(t, h)
 
 	if !h.hasDevice("bt-0") {
-		t.Error("a launch refused for another's rules removed the device holding them")
+		t.Error("a launch refused for another's device removed it")
+	}
+
+	for _, script := range k.all()[before:] {
+		if strings.Contains(script, "bt-0") {
+			t.Fatalf("a launch refused for another's device changed the rules on its name:\n%s", script)
+		}
+	}
+
+	if !claimExists(t, filepath.Join(h.p.claimsDir("taps"), "bt-0")) {
+		t.Fatal("the name another's device holds went back to the pool")
+	}
+
+	// THE NEXT LAUNCH, its jail gone, takes the next name.
+	other := aSpec()
+	other.Name = "billet-00000000000000000000000000000001"
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Launch(t.Context(), other); err != nil {
+		t.Fatalf("the next launch: %v", err)
+	}
+
+	res, err := resourcesOf(h.p.jailFor(other.Name))
+	if err != nil || res.Tap != "bt-1" {
+		t.Fatalf("the next launch's tap = %q (%v), want bt-1", res.Tap, err)
+	}
+}
+
+// RULES ANOTHER PROCESS LEFT ON A NAME COME OFF ONCE THIS LAUNCH HAS MADE ITS TAP UNDER IT
+// (#1308): a made tap proves no other device held the name, which is the one permission to
+// clear them at an attach, whatever a listing of devices said a moment before.
+func TestRulesOnANameThisLaunchMadeItsTapUnderComeOff(t *testing.T) {
+	t.Parallel()
+
+	host, k := ownerOfForeignRules(t, func(string) (bool, error) { return true, nil })
+
+	h := newHarness(t, WithEgress(host))
+	launchListed(t, h, nil)
+
+	for _, want := range []string{
+		`delete element bridge billet_egress guests { "bt-0" }`, "delete chain bridge billet_egress job_" + foreignGuest,
+	} {
+		if !k.holds(want) {
+			t.Errorf("the rules another process left on the made tap's name did not come off: no %q in %q", want,
+				k.all())
+		}
+	}
+
+	if !slices.ContainsFunc(k.all(), func(s string) bool { return strings.Contains(s, "job_"+theInstance) }) {
+		t.Error("the launch's own rules did not go on")
+	}
+}
+
+// A NODE THAT DOES NOT OWN THE EGRESS TABLES PASSES OVER A NAME THEY CARRY RULES FOR
+// (#1297): its launch would be refused there, and the next would draw the name again until
+// the tables' owner swept them, so the claim moves on to the next name, and the passed-over
+// one goes back to the pool.
+func TestANonOwnerPassesOverANameAnotherNodesRulesHold(t *testing.T) {
+	t.Parallel()
+
+	k := &egressKernel{guests: `{"nftables":[{"map":{"elem":[["bt-0",{"jump":{"target":"job_` + foreignGuest +
+		`"}}]]}}]}`}
+
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "egress.lock")
+
+	owner := egress.NewHost(filepath.Join(dir, "owner"), slog.Default(), egress.WithRunner(k.run),
+		egress.WithExclusionFile(lock), egress.WithLinkProbe(func(string) (bool, error) { return false, nil }),
+		egress.WithGateway(func(string) (netip.Prefix, error) { return netip.MustParsePrefix("127.0.0.1/8"), nil }))
+	t.Cleanup(owner.Close)
+	owner.Prepare(t.Context())
+
+	if err := owner.Ready(); err != nil {
+		t.Fatalf("the owner is not ready: %v", err)
+	}
+
+	host := egress.NewHost(filepath.Join(dir, "node"), slog.Default(), egress.WithRunner(k.run),
+		egress.WithExclusionFile(lock), egress.WithLinkProbe(func(string) (bool, error) { return false, nil }))
+	t.Cleanup(host.Close)
+	host.Prepare(t.Context())
+
+	if host.Owns() {
+		t.Fatal("a second node owns the tables")
+	}
+
+	h := newHarness(t, WithEgress(host))
+	h.launch(t)
+
+	res, err := resourcesOf(h.p.jailFor(theInstance))
+	if err != nil || res.Tap != "bt-1" {
+		t.Fatalf("the launch's tap = %q (%v), want bt-1, passing over the name another node's rules hold", res.Tap,
+			err)
+	}
+
+	if claimExists(t, filepath.Join(h.p.claimsDir("taps"), "bt-0")) {
+		t.Error("the passed-over name was kept claimed")
+	}
+}
+
+// A TAP THAT COULD NOT BE NAMED AS ITS JAIL'S IS DELETED AT ONCE (#1298): nothing but this
+// launch can hold its name while it exists, so the device it just made goes, and the
+// launch fails before any rule or bridge touches it.
+func TestATapThatCouldNotBeNamedIsDeletedAtOnce(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.refuse = func(bin string, args []string) error {
+		if bin == ipBinary && slices.Contains(args, "alias") {
+			return errors.New("RTNETLINK answers: Operation not permitted")
+		}
+
+		return nil
+	}
+
+	if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || !strings.Contains(err.Error(), "name the network device") {
+		t.Fatalf("Launch = %v, want the naming refused", err)
+	}
+
+	if h.hasDevice("bt-0") {
+		t.Error("the tap that could not be named was left")
+	}
+
+	for _, run := range h.commands() {
+		if run.bin == ipBinary && slices.Contains(run.args, "master") {
+			t.Fatal("a tap that could not be named was bridged")
+		}
+	}
+}
+
+// WHAT THE KERNEL ANSWERS FOR A TAKEN TAP NAME IS A COLLISION (measured on kernel 7.0 with
+// iproute2 6.1.0, 2026-12-03), and a busy device elsewhere is not.
+func TestATakenTapNameIsReadAsTheKernelWordsIt(t *testing.T) {
+	t.Parallel()
+
+	for msg, taken := range map[string]bool{
+		"ioctl(TUNSETIFF): Device or resource busy":    true,
+		"RTNETLINK answers: File exists":               true,
+		"RTNETLINK answers: Device or resource busy":   false,
+		"ioctl(TUNSETIFF): Operation not permitted":    false,
+		"open /dev/net/tun: No such file or directory": false,
+	} {
+		if got := isTapTaken(errors.New(msg)); got != taken {
+			t.Errorf("isTapTaken(%q) = %t, want %t", msg, got, taken)
+		}
 	}
 }

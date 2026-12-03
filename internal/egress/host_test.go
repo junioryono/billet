@@ -55,7 +55,10 @@ type fakeNft struct {
 	// owners and replies answer listings of those maps, with none empty.
 	owners, replies string
 	jobs            string
-	denyHeld        bool
+	// ports answers a listing of the bridge's ports map, and bridgePorts of the routed
+	// table's bridge_ports set, each empty when unset.
+	ports, bridgePorts string
+	denyHeld           bool
 	// tableListing answers a listing of a whole table; with none, it cannot be read.
 	tableListing func(call string) string
 	// setListing replaces the denied set's listing.
@@ -196,6 +199,10 @@ func (f *fakeNft) run(_ context.Context, script string, args ...string) ([]byte,
 		return []byte(f.owners), nil
 	case strings.Contains(call, "list map bridge billet_egress replies") && f.replies != "":
 		return []byte(f.replies), nil
+	case strings.Contains(call, "list map bridge billet_egress ports") && f.ports != "":
+		return []byte(f.ports), nil
+	case strings.Contains(call, "list set inet billet_egress_routed bridge_ports"):
+		return []byte(cmp.Or(f.bridgePorts, `{"nftables":[{"set":{"elem":[]}}]}`)), nil
 	case strings.Contains(call, "list map"):
 		return []byte(anEmptyMap), nil
 	case strings.Contains(call, "list chain") && strings.Contains(call, "deny_"):
@@ -449,8 +456,8 @@ func TestEveryGuestsPortIsTurnedAwayAtTheIPLayer(t *testing.T) {
 			t.Errorf("listed %v: the attach does not name the port:\n%s", listedGuest, s)
 		}
 
-		if s := detachScript("k", "bt-1", BridgePort, markBase|1, listedGuest); !strings.Contains(s,
-			"delete element inet billet_egress_routed "+element) {
+		if s := detachScript("k", BridgePort, listedGuest, dispatch{guests: []string{"bt-1"},
+			bridgePorts: []string{"bt-1"}}); !strings.Contains(s, "delete element inet billet_egress_routed "+element) {
 			t.Errorf("listed %v: the detach leaves the name refused for the next guest:\n%s", listedGuest, s)
 		}
 	}
@@ -1063,6 +1070,11 @@ func TestDetachKeepsWhatTheRulesCountedForOneReader(t *testing.T) {
 		t.Fatal("a guest still attached had a record to take")
 	}
 
+	// THE KERNEL'S MAPS DISPATCH THE GUEST'S INTERFACE TO IT, as its attach left them.
+	f.mu.Lock()
+	f.guests = fmt.Sprintf(`{"nftables":[{"map":{"elem":[[%q,{"jump":{"target":"job_%s"}}]]}}]}`, guestTap, guestKey)
+	f.mu.Unlock()
+
 	h.Detach(t.Context(), guestKey)
 
 	script := scriptWith(t, f, "delete chain bridge billet_egress job_"+guestKey)
@@ -1643,6 +1655,7 @@ func TestAGuestWhoseAdoptionFailedIsStillReported(t *testing.T) {
 	f := newFakeNft()
 	f.denyHeld = true
 	aFoundGuest(f, 0xb1e70009)
+	f.ports = fmt.Sprintf(`{"nftables":[{"map":{"elem":[[%q,{"jump":{"target":"fwd_%s"}}]]}}]}`, guestTap, guestKey)
 
 	h := aHost(t, f)
 	keepFile(t, h, aGuest(), listed(t, "example.com"))
@@ -2624,7 +2637,7 @@ func TestAnAdoptionKeepsItsMarkInTheFile(t *testing.T) {
 func TestRemovingAGuestWithNoMarkNamesNoMark(t *testing.T) {
 	t.Parallel()
 
-	if s := detachScript(guestKey, guestTap, BridgePort, 0, true); strings.Contains(s, "0x0") {
+	if s := detachScript(guestKey, BridgePort, true, dispatch{}); strings.Contains(s, "0x0") {
 		t.Fatalf("a removal names no mark:\n%s", s)
 	}
 }
