@@ -111,20 +111,24 @@ const (
 	RemovalUnread Removal = "unread"
 )
 
-// Suspension is what became of a timed-out run's workspace's suspend, which ends its agent
-// and keeps what it did: a closed set.
+// Suspension is what became of the suspend that stops the agent of a run billet ended
+// before its agent finished, whose workspace stays: a closed set. A suspend stops the
+// workspace's VM, and its agent with it, keeping everything it did until its owner resumes
+// it. Due and requested stay open until the workspace proves it moot.
 type Suspension string
 
 // The suspensions.
 const (
-	// SuspensionDue is a suspend the run's end recorded, not yet taken by the ledger.
+	// SuspensionDue is a stop the run's end recorded, not yet taken by the ledger.
 	SuspensionDue Suspension = "due"
-	// SuspensionRequested is a suspend the ledger took.
+	// SuspensionRequested is a suspend the ledger took, not yet carried out.
 	SuspensionRequested Suspension = "requested"
-	// SuspensionRefused is a suspend the ledger refused for good: its host suspends nothing.
+	// SuspensionDone is a workspace no longer running on the run's compute, whoever
+	// stopped it: its agent no longer runs there.
+	SuspensionDone Suspension = "done"
+	// SuspensionRefused is a suspend the workspace's host, in contact, said it cannot carry
+	// out: its agent runs on in its owner's hands.
 	SuspensionRefused Suspension = "refused"
-	// SuspensionUnread is a suspend due on a workspace no longer the run's to stop.
-	SuspensionUnread Suspension = "unread"
 )
 
 // PermissionMode is how the agent asks for a tool's permission on an unattended run.

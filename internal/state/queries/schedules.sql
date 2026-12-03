@@ -107,16 +107,16 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
  WHERE remove_after <> '' AND remove_after <= @now AND removal = ''
  ORDER BY remove_after, id;
 
--- name: ListDueWorkspaceScheduleSuspensions :many
--- Every ended run whose workspace's suspend is due and not yet asked: a run its time limit
--- ended, whose workspace stays.
+-- name: ListOpenWorkspaceScheduleSuspensions :many
+-- Every ended run whose workspace's suspend is due or asked and not yet proved moot by the
+-- workspace: a run billet ended before its agent finished, whose workspace stays.
 SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
        time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
        renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
        branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
        created_at
   FROM workspace_schedule_runs
- WHERE suspension = 'due'
+ WHERE suspension IN ('due', 'requested')
  ORDER BY created_at, id;
 
 -- name: ListAskedWorkspaceScheduleRemovals :many
@@ -177,6 +177,11 @@ SELECT CAST(COUNT(*) AS BIGINT) FROM workspaces
 -- name: InsertWorkspaceTask :exec
 INSERT INTO workspace_tasks (workspace_id, prompt, permission_mode, created_at)
 VALUES (@workspace_id, @prompt, @permission_mode, @created_at);
+
+-- name: DeleteWorkspaceTask :exec
+-- Drop a workspace's task: its run ended before the workspace ran, so a launch sent after
+-- asks nothing.
+DELETE FROM workspace_tasks WHERE workspace_id = @workspace_id;
 
 -- name: ReadWorkspaceTask :one
 SELECT workspace_id, prompt, permission_mode, created_at

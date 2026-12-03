@@ -526,6 +526,40 @@ func TestARunStartsOneWorkspaceNamedForItsSlot(t *testing.T) {
 	}
 }
 
+// A RUN ASKED NOW IS JUDGED BY ITS CALLER'S GUARD ON THE SCHEDULE AS ITS OWN TRANSACTION READS
+// IT: a refusal records no run, and a guard that admits records one.
+func TestARunAskedNowIsJudgedByItsGuardInItsOwnTransaction(t *testing.T) {
+	t.Parallel()
+
+	a, clock, g, s := scheduled(t)
+	f := homed(t, a, g)
+	clock.set(time.Date(2026, 12, 3, 9, 30, 0, 0, time.UTC))
+
+	refused := errors.New("refused by the caller")
+	seen := ""
+
+	f.Guard = func(s schedule.Schedule) error {
+		seen = string(s.PermissionMode)
+
+		return refused
+	}
+
+	if _, err := a.RunNow(t.Context(), s.ID, f); !errors.Is(err, refused) || seen != string(s.PermissionMode) {
+		t.Errorf("a guarded run answered %v having seen mode %q, want the guard's refusal of the schedule's mode", err,
+			seen)
+	}
+
+	if runs := runsOf(t, a, s); len(runs) != 0 {
+		t.Errorf("a refused run recorded %d runs, want none", len(runs))
+	}
+
+	f.Guard = func(schedule.Schedule) error { return nil }
+
+	if run, err := a.RunNow(t.Context(), s.ID, f); err != nil || run.State != schedule.RunFiring {
+		t.Errorf("an admitted run: %+v, %v", run, err)
+	}
+}
+
 // A RUN WHOSE SCHEDULE WAS DELETED OR PAUSED AFTER IT FIRED STARTS NOTHING.
 func TestARunOfAStoppedScheduleStartsNothing(t *testing.T) {
 	t.Parallel()

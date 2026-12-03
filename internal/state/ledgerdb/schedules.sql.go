@@ -88,6 +88,17 @@ func (q *Queries) CountWorkspaceSchedulesOfOwner(ctx context.Context, ownerID in
 	return column_1, err
 }
 
+const deleteWorkspaceTask = `-- name: DeleteWorkspaceTask :exec
+DELETE FROM workspace_tasks WHERE workspace_id = $1
+`
+
+// Drop a workspace's task: its run ended before the workspace ran, so a launch sent after
+// asks nothing.
+func (q *Queries) DeleteWorkspaceTask(ctx context.Context, workspaceID string) error {
+	_, err := q.db.ExecContext(ctx, deleteWorkspaceTask, workspaceID)
+	return err
+}
+
 const insertWorkspaceSchedule = `-- name: InsertWorkspaceSchedule :exec
 
 INSERT INTO workspace_schedules
@@ -413,78 +424,6 @@ func (q *Queries) ListDueWorkspaceScheduleRemovals(ctx context.Context, now stri
 	return items, nil
 }
 
-const listDueWorkspaceScheduleSuspensions = `-- name: ListDueWorkspaceScheduleSuspensions :many
-SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
-       time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
-       renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
-       branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
-       created_at
-  FROM workspace_schedule_runs
- WHERE suspension = 'due'
- ORDER BY created_at, id
-`
-
-// Every ended run whose workspace's suspend is due and not yet asked: a run its time limit
-// ended, whose workspace stays.
-func (q *Queries) ListDueWorkspaceScheduleSuspensions(ctx context.Context) ([]WorkspaceScheduleRun, error) {
-	rows, err := q.db.QueryContext(ctx, listDueWorkspaceScheduleSuspensions)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []WorkspaceScheduleRun
-	for rows.Next() {
-		var i WorkspaceScheduleRun
-		if err := rows.Scan(
-			&i.ID,
-			&i.ScheduleID,
-			&i.OwnerID,
-			&i.Slot,
-			&i.Manual,
-			&i.Admitted,
-			&i.State,
-			&i.Outcome,
-			&i.Reason,
-			&i.Epoch,
-			&i.TimeLimitS,
-			&i.EndPolicy,
-			&i.KeepHours,
-			&i.StartBy,
-			&i.WorkspaceID,
-			&i.ComputeID,
-			&i.WorkspaceName,
-			&i.Renamed,
-			&i.Conversation,
-			&i.LaunchedAt,
-			&i.StartedAt,
-			&i.EndedAt,
-			&i.AgentState,
-			&i.AgentEvent,
-			&i.AgentAt,
-			&i.AgentSeenAt,
-			&i.Branch,
-			&i.BranchPushed,
-			&i.PrNumber,
-			&i.PrUrl,
-			&i.Removal,
-			&i.RemoveAfter,
-			&i.RemovalDetail,
-			&i.Suspension,
-			&i.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listDueWorkspaceSchedules = `-- name: ListDueWorkspaceSchedules :many
 SELECT id, owner, organisation, owner_id, organisation_id, repository, repository_id, name, ref,
        golden_id, prompt, agent, permission_mode, time_limit_s, end_policy, keep_hours,
@@ -571,6 +510,78 @@ SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason
 // Every run not yet ended, oldest first: what the controller carries one step.
 func (q *Queries) ListOpenWorkspaceScheduleRuns(ctx context.Context) ([]WorkspaceScheduleRun, error) {
 	rows, err := q.db.QueryContext(ctx, listOpenWorkspaceScheduleRuns)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []WorkspaceScheduleRun
+	for rows.Next() {
+		var i WorkspaceScheduleRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.ScheduleID,
+			&i.OwnerID,
+			&i.Slot,
+			&i.Manual,
+			&i.Admitted,
+			&i.State,
+			&i.Outcome,
+			&i.Reason,
+			&i.Epoch,
+			&i.TimeLimitS,
+			&i.EndPolicy,
+			&i.KeepHours,
+			&i.StartBy,
+			&i.WorkspaceID,
+			&i.ComputeID,
+			&i.WorkspaceName,
+			&i.Renamed,
+			&i.Conversation,
+			&i.LaunchedAt,
+			&i.StartedAt,
+			&i.EndedAt,
+			&i.AgentState,
+			&i.AgentEvent,
+			&i.AgentAt,
+			&i.AgentSeenAt,
+			&i.Branch,
+			&i.BranchPushed,
+			&i.PrNumber,
+			&i.PrUrl,
+			&i.Removal,
+			&i.RemoveAfter,
+			&i.RemovalDetail,
+			&i.Suspension,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOpenWorkspaceScheduleSuspensions = `-- name: ListOpenWorkspaceScheduleSuspensions :many
+SELECT id, schedule_id, owner_id, slot, manual, admitted, state, outcome, reason, epoch,
+       time_limit_s, end_policy, keep_hours, start_by, workspace_id, compute_id, workspace_name,
+       renamed, conversation, launched_at, started_at, ended_at, agent_state, agent_event, agent_at, agent_seen_at,
+       branch, branch_pushed, pr_number, pr_url, removal, remove_after, removal_detail, suspension,
+       created_at
+  FROM workspace_schedule_runs
+ WHERE suspension IN ('due', 'requested')
+ ORDER BY created_at, id
+`
+
+// Every ended run whose workspace's suspend is due or asked and not yet proved moot by the
+// workspace: a run billet ended before its agent finished, whose workspace stays.
+func (q *Queries) ListOpenWorkspaceScheduleSuspensions(ctx context.Context) ([]WorkspaceScheduleRun, error) {
+	rows, err := q.db.QueryContext(ctx, listOpenWorkspaceScheduleSuspensions)
 	if err != nil {
 		return nil, err
 	}

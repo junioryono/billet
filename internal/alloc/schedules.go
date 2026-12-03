@@ -199,6 +199,9 @@ type Firing struct {
 	// Homes says the deployment gives workspaces their owners' homes, where a run's agent
 	// is signed in; without them no run is started.
 	Homes bool
+	// Guard, when set, refuses a run its owner asks now of the schedule as this transaction
+	// reads it: what a caller allows only of some schedules is judged where it is recorded.
+	Guard func(s schedule.Schedule) error
 }
 
 // FireSlot fires schedule id's due slot, once, in one transaction: a slot older than the
@@ -285,6 +288,12 @@ func (a *Allocator) RunNow(ctx context.Context, id string, f Firing) (schedule.R
 
 		if s.Deleted() {
 			return fmt.Errorf("%w: schedule %s is deleted", ErrScheduleRefused, s.Name)
+		}
+
+		if f.Guard != nil {
+			if err := f.Guard(s); err != nil {
+				return err
+			}
 		}
 
 		now := a.now()
@@ -583,6 +592,15 @@ func (a *Allocator) MoveRun(ctx context.Context, id string, epoch int64, edit fu
 			r.EndedAt = a.now()
 		}
 
+		// A RUN ENDED BEFORE ITS WORKSPACE RAN TAKES ITS TASK WITH IT, in the same write: a
+		// launch its workspace is sent after asks its agent nothing, with no run to bound it.
+		if (before.State == schedule.RunFiring || before.State == schedule.RunStarting) &&
+			(r.State == schedule.RunEnding || r.State == schedule.RunEnded) && r.WorkspaceID != "" {
+			if err := q.DeleteWorkspaceTask(ctx, r.WorkspaceID); err != nil {
+				return fmt.Errorf("alloc: drop run %s's task: %w", id, err)
+			}
+		}
+
 		if err := setRunTx(ctx, q, &r); err != nil {
 			return err
 		}
@@ -697,11 +715,11 @@ func (a *Allocator) AskedScheduleRemovals(ctx context.Context) ([]schedule.Run, 
 	})
 }
 
-// DueScheduleSuspensions are the ended runs whose workspace's suspend is due and not yet
-// asked.
-func (a *Allocator) DueScheduleSuspensions(ctx context.Context) ([]schedule.Run, error) {
+// OpenScheduleSuspensions are the ended runs whose workspace's suspend is due or asked, not
+// yet proved moot.
+func (a *Allocator) OpenScheduleSuspensions(ctx context.Context) ([]schedule.Run, error) {
 	return a.listRuns(ctx, func(q state.ReadOps) ([]ledgerdb.WorkspaceScheduleRun, error) {
-		return q.ListDueWorkspaceScheduleSuspensions(ctx)
+		return q.ListOpenWorkspaceScheduleSuspensions(ctx)
 	})
 }
 

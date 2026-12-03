@@ -33,6 +33,10 @@ var (
 	// ErrWorkspaceRefused means a request the workspace's state does not allow, or
 	// one that names what it may not.
 	ErrWorkspaceRefused = errors.New("alloc: the workspace refuses that request")
+	// ErrHostCannot is a request refused because the workspace's host, in contact, said it
+	// cannot carry it out, or speaks a wire below the one it needs: asking again changes
+	// nothing until the host does. It is always wrapped beside ErrWorkspaceRefused.
+	ErrHostCannot = errors.New("alloc: the workspace's host cannot carry that out")
 	// ErrRemovalUnread is a removal without discard of a workspace whose checkout cannot be
 	// read now, because it is not running (#1039): could-not-tell, wrapped in
 	// ErrWorkspaceRefused.

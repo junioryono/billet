@@ -46,23 +46,11 @@ func refuseBypass(mode string) *api.Refusal {
 			"through MCP"}
 }
 
-// refuseBypassSchedule refuses, through MCP, to fire a schedule in bypassPermissions: what it
-// asks was set by its owner's own hand, and is fired at its slots or by that hand alone.
-func refuseBypassSchedule(ctx context.Context, ops *api.ScheduleOps, g *webauth.Grant, id string) *api.Refusal {
-	s, err := ops.Get(ctx, g, id)
-	if err != nil {
-		return api.RefusalOf(err)
-	}
-
-	return refuseBypass(s.PermissionMode)
-}
-
-// refuseBypassEdit refuses, through MCP, an edit that leaves a schedule in bypassPermissions
-// with anything else of it changed: what such a schedule asks is set only by its owner's own
-// hand. Pausing it, or moving it to another mode, is never refused.
-func refuseBypassEdit(ctx context.Context, ops *api.ScheduleOps, g *webauth.Grant, id string,
-	edit api.ScheduleEdit,
-) *api.Refusal {
+// bypassGuard refuses, through MCP, any act on a schedule in bypassPermissions but to pause
+// it or move it to another mode, judged as the schedule stands in the act's own transaction:
+// what such a schedule asks is set, and fired, only by its owner's own hand. Firing one is
+// judged as an edit that changes nothing, which is refused.
+func bypassGuard(mode string, edit api.ScheduleEdit) *api.Refusal {
 	if edit.PermissionMode != nil {
 		return refuseBypass(*edit.PermissionMode)
 	}
@@ -71,7 +59,7 @@ func refuseBypassEdit(ctx context.Context, ops *api.ScheduleOps, g *webauth.Gran
 		return nil
 	}
 
-	return refuseBypassSchedule(ctx, ops, g, id)
+	return refuseBypass(mode)
 }
 
 // scheduleTools is the table of the schedule tools, over ops: a person's own schedules, each
@@ -113,22 +101,20 @@ func scheduleTools(ops *api.ScheduleOps) []tool {
 			Annotations: &sdk.ToolAnnotations{Title: "Change a schedule", DestructiveHint: boolPtr(true),
 				OpenWorldHint: boolPtr(false)}},
 			func(ctx context.Context, g *webauth.Grant, in scheduleEditArgs) (api.ScheduleResponse, *api.Refusal) {
-				if r := refuseBypassEdit(ctx, ops, g, in.ID, in.Edit); r != nil {
-					return api.ScheduleResponse{}, r
+				if in.Edit.PermissionMode != nil {
+					if r := refuseBypass(*in.Edit.PermissionMode); r != nil {
+						return api.ScheduleResponse{}, r
+					}
 				}
 
-				return answer(ops.Edit(ctx, g, in.ID, in.Edit))
+				return answer(ops.EditGuarded(ctx, g, in.ID, in.Edit, bypassGuard))
 			}),
 		add(sdk.Tool{Name: "run_schedule_now", Description: "Fire one of your schedules now; the run is recorded " +
 			"whatever your quotas say, and list_schedule_runs says what became of it.",
 			Annotations: &sdk.ToolAnnotations{Title: "Run a schedule now", DestructiveHint: boolPtr(false),
 				OpenWorldHint: boolPtr(false)}},
 			func(ctx context.Context, g *webauth.Grant, in scheduleIDArgs) (api.RunResponse, *api.Refusal) {
-				if r := refuseBypassSchedule(ctx, ops, g, in.ID); r != nil {
-					return api.RunResponse{}, r
-				}
-
-				return answer(ops.RunNow(ctx, g, in.ID))
+				return answer(ops.RunNowGuarded(ctx, g, in.ID, bypassGuard))
 			}),
 		add(sdk.Tool{Name: "delete_schedule", Description: "Delete one of your schedules: it fires nothing " +
 			"again, and its runs' history is kept.",

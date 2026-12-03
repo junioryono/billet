@@ -116,8 +116,11 @@ func (e *edgeSchedules) Edit(ctx context.Context, id string, epoch int64,
 }
 
 // RunNow fires the schedule now, judged as the controller judges a slot.
-func (e *edgeSchedules) RunNow(ctx context.Context, id string) (schedule.Run, error) {
-	return e.a.RunNow(ctx, id, alloc.Firing{Grace: e.settings.Grace, Quotas: e.quotas(), Homes: e.homes})
+func (e *edgeSchedules) RunNow(ctx context.Context, id string, guard func(schedule.Schedule) error) (schedule.Run,
+	error,
+) {
+	return e.a.RunNow(ctx, id, alloc.Firing{Grace: e.settings.Grace, Quotas: e.quotas(), Homes: e.homes,
+		Guard: guard})
 }
 
 func (e *edgeSchedules) Runs(ctx context.Context, scheduleID string, limit int) ([]schedule.Run, error) {

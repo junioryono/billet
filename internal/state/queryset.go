@@ -409,7 +409,7 @@ type ReadOps interface {
 	ListOpenWorkspaceScheduleRuns(ctx context.Context) ([]ledgerdb.WorkspaceScheduleRun, error)
 	ListDueWorkspaceScheduleRemovals(ctx context.Context, now string) ([]ledgerdb.WorkspaceScheduleRun, error)
 	ListAskedWorkspaceScheduleRemovals(ctx context.Context) ([]ledgerdb.WorkspaceScheduleRun, error)
-	ListDueWorkspaceScheduleSuspensions(ctx context.Context) ([]ledgerdb.WorkspaceScheduleRun, error)
+	ListOpenWorkspaceScheduleSuspensions(ctx context.Context) ([]ledgerdb.WorkspaceScheduleRun, error)
 	CountOpenRunsOfSchedule(ctx context.Context, scheduleID string) (int64, error)
 	CountOpenAdmittedRunsOfOwner(ctx context.Context, ownerID int64) (int64, error)
 	ListAdmittedRunStartsOfOwner(ctx context.Context, arg ledgerdb.ListAdmittedRunStartsOfOwnerParams) ([]string,
@@ -743,6 +743,7 @@ type WriteOps interface {
 	InsertWorkspaceScheduleRun(ctx context.Context, arg ledgerdb.InsertWorkspaceScheduleRunParams) error
 	SetWorkspaceScheduleRun(ctx context.Context, arg ledgerdb.SetWorkspaceScheduleRunParams) (int64, error)
 	InsertWorkspaceTask(ctx context.Context, arg ledgerdb.InsertWorkspaceTaskParams) error
+	DeleteWorkspaceTask(ctx context.Context, workspaceID string) error
 	RecordBrowserSessionActivity(ctx context.Context, arg ledgerdb.RecordBrowserSessionActivityParams) (int64, error)
 	RecordNodeBrowserCapability(ctx context.Context, arg ledgerdb.RecordNodeBrowserCapabilityParams) error
 	InsertBrowserContext(ctx context.Context, arg ledgerdb.InsertBrowserContextParams) error

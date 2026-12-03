@@ -112,7 +112,19 @@ func (f *fakeSchedules) Edit(_ context.Context, id string, _ int64, edit func(*s
 	return s, nil
 }
 
-func (f *fakeSchedules) RunNow(_ context.Context, id string) (schedule.Run, error) {
+func (f *fakeSchedules) RunNow(_ context.Context, id string, guard func(schedule.Schedule) error) (schedule.Run,
+	error,
+) {
+	if guard != nil {
+		f.mu.Lock()
+		s := f.rows[id]
+		f.mu.Unlock()
+
+		if err := guard(s); err != nil {
+			return schedule.Run{}, err
+		}
+	}
+
 	return schedule.Run{ID: scheduleID(6), ScheduleID: id, Manual: true, State: schedule.RunFiring, Slot: now,
 		CreatedAt: now}, nil
 }

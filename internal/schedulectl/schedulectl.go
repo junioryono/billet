@@ -172,13 +172,15 @@ func (c *Controller) Run(ctx context.Context) {
 // Pass fires every due slot, carries every open run one step, and asks and observes every
 // run's workspace's removal and suspend. A run's own trouble is logged and stops no other.
 func (c *Controller) Pass(ctx context.Context) error {
+	var troubles []error
+
 	if _, err := c.fireDue(ctx); err != nil {
-		return err
+		troubles = append(troubles, err)
 	}
 
 	runs, err := c.alloc.OpenScheduleRuns(ctx)
 	if err != nil {
-		return fmt.Errorf("schedulectl: read the open runs: %w", err)
+		troubles = append(troubles, fmt.Errorf("schedulectl: read the open runs: %w", err))
 	}
 
 	fired := c.now()
@@ -192,10 +194,10 @@ func (c *Controller) Pass(ctx context.Context) error {
 		if c.now().Sub(fired) >= fireEvery {
 			more, err := c.fireDue(ctx)
 			if err != nil {
-				return err
+				troubles = append(troubles, err)
 			}
 
-			runs, fired = append(runs, more...), c.now()
+			runs, fired = append(runs[:i:i], append(more, runs[i:]...)...), c.now()
 		}
 
 		if err := c.carry(ctx, runs[i]); err != nil && !errors.Is(err, alloc.ErrFenced) {
@@ -210,10 +212,14 @@ func (c *Controller) Pass(ctx context.Context) error {
 	}
 
 	if err := c.carryRemovals(ctx); err != nil {
-		return err
+		troubles = append(troubles, err)
 	}
 
-	return c.carrySuspensions(ctx)
+	if err := c.carrySuspensions(ctx); err != nil {
+		troubles = append(troubles, err)
+	}
+
+	return errors.Join(troubles...)
 }
 
 // firing is what a slot is fired by now.
@@ -514,8 +520,7 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 
 	late := now.Sub(run.StartedAt) > schedule.AgentStartWindow && !run.TookPrompt()
 
-	// AN AGENT JUDGED NEVER STARTED IS READ AGAIN NOW, whatever was read a moment ago.
-	if !late && !c.readDue(run.ID, now) {
+	if !c.readDue(run.ID, now) {
 		return nil
 	}
 
@@ -542,10 +547,11 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 		return err
 	}
 
-	// AN AGENT ITS GUEST ANSWERED HAD DONE NOTHING by the end of its window has not started;
-	// one nothing answered for is held, its time limit still counting. Both times are the
-	// plane's, never the guest's clock against the plane's.
-	if late && agent.Read {
+	// AN AGENT ITS GUEST ANSWERED HAD RECORDED NOTHING (none) by the end of its window has not
+	// started; one nothing answered for, or whose record its guest could not read (unknown),
+	// is held, its time limit still counting. Both times are the plane's, never the guest's
+	// clock against the plane's.
+	if late && agent.Read && agent.State == agentNone {
 		return c.end(ctx, run, schedule.OutcomeFailed, schedule.ReasonAgentNotStarted)
 	}
 
@@ -554,6 +560,7 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 
 // What a guest's agent recorded doing, as #1324's read names it.
 const (
+	agentNone     = "none"
 	agentWorking  = "working"
 	agentWaiting  = "waiting"
 	agentFinished = "finished"
@@ -574,8 +581,8 @@ func (c *Controller) readDue(id string, now time.Time) bool {
 
 // ending records what a run left (its branch, its guest's claim, and its pull request,
 // GitHub's word) and what its end asks of its workspace, in one write before anything is
-// asked: its removal due by its policy, and, for a run its time limit ended whose workspace
-// stays, its suspend, which ends its agent and keeps what it did. carryRemovals and
+// asked: its removal due by its policy, and, for a run billet ended before its agent finished whose workspace
+// stays, its suspend, which stops its agent and keeps what it did. carryRemovals and
 // carrySuspensions carry them out, so an error or a failover between the two loses neither.
 func (c *Controller) ending(ctx context.Context, run schedule.Run) error {
 	s, err := c.alloc.Schedule(ctx, run.ScheduleID)
@@ -622,9 +629,9 @@ func (c *Controller) ending(ctx context.Context, run schedule.Run) error {
 			r.RemoveAfter = now.Add(time.Duration(r.KeepHours) * time.Hour)
 		}
 
-		// A RUN ITS TIME LIMIT ENDED STOPS ITS AGENT: a workspace its policy keeps is
-		// suspended; one it removes is suspended only if its removal is refused.
-		if running && r.Outcome == schedule.OutcomeTimedOut && r.End != schedule.EndDestroy {
+		// A RUN BILLET ENDED BEFORE ITS AGENT FINISHED STOPS ITS AGENT: a workspace its policy
+		// keeps is suspended; one it removes is suspended only if its removal is refused.
+		if running && stopsItsAgent(r.Outcome) && r.End != schedule.EndDestroy {
 			r.Suspension = schedule.SuspensionDue
 		}
 
@@ -658,14 +665,12 @@ func (c *Controller) carryRemovals(ctx context.Context) error {
 	return nil
 }
 
-// removalWait bounds how long a due removal waits on a workspace still being created.
-const removalWait = schedule.StartWindow
-
 // carryRemoval asks one due removal, once. A removal this schedule already asked, or one the
 // workspace already refused, is recorded as it stands, never asked again over the refusal; a
 // workspace no longer the run's, or no longer running, is recorded unread and left to its
-// owner; one still being created waits, at most removalWait past the run's start bound; a
-// request the ledger refuses now is asked again next pass.
+// owner; one still being created, or carrying a request of its owner's, waits, since an ended
+// run holds no quota and waiting costs a read; a request the ledger refuses now is asked
+// again next pass.
 func (c *Controller) carryRemoval(ctx context.Context, run schedule.Run) {
 	ws, err := c.alloc.Workspace(ctx, run.WorkspaceID)
 	if err != nil && !errors.Is(err, alloc.ErrWorkspaceNotFound) {
@@ -690,7 +695,7 @@ func (c *Controller) carryRemoval(ctx context.Context, run schedule.Run) {
 		removal, detail = schedule.RemovalRefused, string(ws.RemovalRefusal)
 	case ownersAct(run, ws):
 		removal = schedule.RemovalUnread
-	case ws.State == workspace.StateCreating && !c.now().After(run.StartBy.Add(removalWait)):
+	case ws.State == workspace.StateCreating, ws.State == workspace.StateRunning && ws.Request != workspace.RequestNone:
 		return
 	case ws.State != workspace.StateRunning:
 		removal = schedule.RemovalUnread
@@ -740,7 +745,7 @@ func (c *Controller) recordRemoval(ctx context.Context, run schedule.Run, remova
 	if _, err := c.alloc.MoveRun(ctx, run.ID, run.Epoch, func(r *schedule.Run) error {
 		r.Removal, r.RemovalDetail = removal, detail
 
-		if removal == schedule.RemovalRefused && r.Outcome == schedule.OutcomeTimedOut && r.Suspension == "" {
+		if removal == schedule.RemovalRefused && stopsItsAgent(r.Outcome) && r.Suspension == "" {
 			r.Suspension = schedule.SuspensionDue
 		}
 
@@ -750,18 +755,24 @@ func (c *Controller) recordRemoval(ctx context.Context, run schedule.Run, remova
 	}
 }
 
-// carrySuspensions asks every due suspend, once the ledger can take it: a workspace no longer
-// running on the run's compute is its owner's and is recorded unread, one still resuming
-// waits, a host that suspends nothing refuses it for good, and anything else is asked again
-// next pass.
+// stopsItsAgent says a run that ended so may have left its agent running: every end billet
+// made before the agent finished.
+func stopsItsAgent(o schedule.Outcome) bool {
+	return o == schedule.OutcomeTimedOut || o == schedule.OutcomeFailed
+}
+
+// carrySuspensions carries every open suspend, deciding from the workspace alone: one no
+// longer running on the run's compute is done, whoever stopped it; one running with a request
+// outstanding waits; one running with none is asked, again if a suspend asked before was
+// aborted; and only its host, in contact, saying it cannot suspend refuses it for good.
 func (c *Controller) carrySuspensions(ctx context.Context) error {
-	due, err := c.alloc.DueScheduleSuspensions(ctx)
+	open, err := c.alloc.OpenScheduleSuspensions(ctx)
 	if err != nil {
-		return fmt.Errorf("schedulectl: read the due suspends: %w", err)
+		return fmt.Errorf("schedulectl: read the open suspends: %w", err)
 	}
 
-	for i := range due {
-		run := due[i]
+	for i := range open {
+		run := open[i]
 
 		ws, err := c.alloc.Workspace(ctx, run.WorkspaceID)
 		if err != nil && !errors.Is(err, alloc.ErrWorkspaceNotFound) {
@@ -770,37 +781,34 @@ func (c *Controller) carrySuspensions(ctx context.Context) error {
 			continue
 		}
 
-		by := "schedule:" + run.ScheduleID
-
 		var suspension schedule.Suspension
 
 		switch {
-		case errors.Is(err, alloc.ErrWorkspaceNotFound), ownersAct(run, ws) && !(ws.Request == workspace.RequestSuspend &&
-			ws.RequestedBy == by):
-			suspension = schedule.SuspensionUnread
-		case ws.Request == workspace.RequestSuspend && ws.RequestedBy == by:
-			suspension = schedule.SuspensionRequested
-		case ws.State == workspace.StateResuming:
+		case errors.Is(err, alloc.ErrWorkspaceNotFound), ws.State != workspace.StateRunning, ownersAct(run, ws):
+			suspension = schedule.SuspensionDone
+		case ws.Request != workspace.RequestNone:
 			continue
-		case ws.State != workspace.StateRunning:
-			suspension = schedule.SuspensionUnread
 		default:
-			err := c.removals.Request(ctx, ws.ID, workspace.RequestSuspend, by)
+			err := c.removals.Request(ctx, ws.ID, workspace.RequestSuspend, "schedule:"+run.ScheduleID)
 
 			switch {
 			case err == nil:
 				suspension = schedule.SuspensionRequested
-			case errors.Is(err, alloc.ErrWorkspaceRefused):
-				c.log.Warn("a timed-out run's workspace's suspend was refused; its agent runs on in its owner's hands",
-					"run", run.ID, "error", err)
+			case errors.Is(err, alloc.ErrHostCannot):
+				c.log.Warn("an ended run's workspace's suspend was refused by its host; its agent runs on in its "+
+					"owner's hands", "run", run.ID, "error", err)
 
 				suspension = schedule.SuspensionRefused
 			default:
-				c.log.Info("a timed-out run's workspace's suspend was not asked now; asked again next pass", "run",
+				c.log.Info("an ended run's workspace's suspend was not asked now; asked again next pass", "run",
 					run.ID, "error", err)
 
 				continue
 			}
+		}
+
+		if suspension == run.Suspension {
+			continue
 		}
 
 		if _, err := c.alloc.MoveRun(ctx, run.ID, run.Epoch, func(r *schedule.Run) error {

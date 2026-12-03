@@ -50,7 +50,9 @@ type Schedules interface {
 	Schedule(ctx context.Context, id string) (schedule.Schedule, error)
 	SchedulesOf(ctx context.Context, ownerID int64, includeDeleted bool) ([]schedule.Schedule, error)
 	Edit(ctx context.Context, id string, epoch int64, edit func(*schedule.Schedule) error) (schedule.Schedule, error)
-	RunNow(ctx context.Context, id string) (schedule.Run, error)
+	// RunNow fires the schedule now, refused by guard, when set, as the schedule stands in
+	// the firing's own transaction.
+	RunNow(ctx context.Context, id string, guard func(schedule.Schedule) error) (schedule.Run, error)
 	Runs(ctx context.Context, scheduleID string, limit int) ([]schedule.Run, error)
 	Run(ctx context.Context, id string) (schedule.Run, error)
 	// Timezone is the zone every schedule is read in, the deployment's.
@@ -219,6 +221,18 @@ func (o *ScheduleOps) Create(ctx context.Context, g *webauth.Grant, req Schedule
 func (o *ScheduleOps) Edit(ctx context.Context, g *webauth.Grant, id string, edit ScheduleEdit) (ScheduleResponse,
 	error,
 ) {
+	return o.EditGuarded(ctx, g, id, edit, nil)
+}
+
+// ScheduleGuard refuses an act on a schedule, judged on the schedule as the act's own
+// transaction reads it: what a caller allows only of some schedules (MCP, of one in
+// bypassPermissions) is never judged on an earlier read.
+type ScheduleGuard func(mode string, edit ScheduleEdit) *Refusal
+
+// EditGuarded is Edit, refused by guard as the schedule stands in the edit's transaction.
+func (o *ScheduleOps) EditGuarded(ctx context.Context, g *webauth.Grant, id string, edit ScheduleEdit,
+	guard ScheduleGuard,
+) (ScheduleResponse, error) {
 	owner, refused := o.owner(g)
 	if refused != nil {
 		return ScheduleResponse{}, refused
@@ -232,6 +246,12 @@ func (o *ScheduleOps) Edit(ctx context.Context, g *webauth.Grant, id string, edi
 	now := o.now()
 
 	after, err := o.s.Edit(ctx, s.ID, s.Epoch, func(s *schedule.Schedule) error {
+		if guard != nil {
+			if r := guard(string(s.PermissionMode), edit); r != nil {
+				return r
+			}
+		}
+
 		return applyEdit(s, edit, now)
 	})
 	if err != nil {
@@ -270,6 +290,14 @@ func (o *ScheduleOps) Delete(ctx context.Context, g *webauth.Grant, id string) (
 
 // RunNow fires one of the caller's schedules now, recorded whatever its owner's quotas say.
 func (o *ScheduleOps) RunNow(ctx context.Context, g *webauth.Grant, id string) (RunResponse, error) {
+	return o.RunNowGuarded(ctx, g, id, nil)
+}
+
+// RunNowGuarded is RunNow, refused by guard as the schedule stands in the firing's
+// transaction.
+func (o *ScheduleOps) RunNowGuarded(ctx context.Context, g *webauth.Grant, id string, guard ScheduleGuard) (
+	RunResponse, error,
+) {
 	owner, refused := o.owner(g)
 	if refused != nil {
 		return RunResponse{}, refused
@@ -280,7 +308,20 @@ func (o *ScheduleOps) RunNow(ctx context.Context, g *webauth.Grant, id string) (
 		return RunResponse{}, err
 	}
 
-	run, err := o.s.RunNow(ctx, s.ID)
+	var check func(schedule.Schedule) error
+	if guard != nil {
+		check = func(s schedule.Schedule) error {
+			// NEVER A TYPED NIL: a nil *Refusal as an error is not nil.
+			r := guard(string(s.PermissionMode), ScheduleEdit{})
+			if r == nil {
+				return nil
+			}
+
+			return r
+		}
+	}
+
+	run, err := o.s.RunNow(ctx, s.ID, check)
 	if err != nil {
 		return RunResponse{}, scheduleRefusal(err)
 	}
