@@ -57,8 +57,11 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		// own binary in the guest, which git is told to ask; gitFails is a git config
 		// that exits 1.
 		unique, billet, gitFails bool
-		want                     []string
-		exit                     int
+		// describes is a host that names the workspace whole (#518), which the guest writes
+		// once its checkout is mounted; every other case names none of it.
+		describes bool
+		want      []string
+		exit      int
 	}{
 		{name: "a job's guest", want: []string{"fetch workload", "after"}},
 		{name: "another workload", workload: "job", want: []string{"fetch workload", "after"}},
@@ -159,6 +162,13 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden",
 				"fetch checkout-clone", "fetch checkout-fork", "fetch guest-browser", "fetch guest-attach",
 				"fetch previews"}},
+		// WHICH WORKSPACE IT IS (#518), written once the checkout is mounted, of the directory
+		// mount_checkout mounted under its root.
+		{name: "a workspace that says which it is", workload: "workspace", describes: true, bytes: size,
+			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
+				"fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden",
+				"fetch previews"}},
 		{name: "a git that cannot be told", workload: "workspace", billet: true, gitFails: true, bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"git config --system --replace-all credential.https://github.com.helper",
@@ -218,6 +228,10 @@ fetch() {
 	checkout-bytes) value=$BYTES ;;
 	deliveries) value=$DELIVERIES ;;
 	checkout-dir) value=$CHECKOUT_DIR ;;
+	workspace) value=$WS_ID ;;
+	repository) value=$WS_REPOSITORY ;;
+	workspace-name) value=$WS_NAME ;;
+	golden) value=$WS_GOLDEN ;;
 	*) return 3 ;;
 	esac
 	if [ "$value" = "?" ]; then
@@ -292,9 +306,19 @@ echo after >>"$CALLS"
 				t.Fatal(err)
 			}
 
-			for _, name := range []string{"previews.json", "previews.env"} {
+			// AND ANOTHER WORKSPACE'S DESCRIPTION OF ITSELF (#518), whole and half written.
+			for _, name := range []string{"previews.json", "previews.env", "workspace.json", "workspace.env",
+				".workspace.json.tmp", ".workspace.env.tmp"} {
 				if err := os.WriteFile(filepath.Join(previewsDir, name), []byte("theirs"), 0o644); err != nil {
 					t.Fatal(err)
+				}
+			}
+
+			describe := map[string]string{"WS_ID": "", "WS_REPOSITORY": "", "WS_NAME": "", "WS_GOLDEN": ""}
+			if tc.describes {
+				describe = map[string]string{
+					"WS_ID": "fedcba9876543210fedcba9876543210", "WS_REPOSITORY": "acme/web", "WS_NAME": "feature-x",
+					"WS_GOLDEN": "0123456789abcdef0123456789abcdef",
 				}
 			}
 
@@ -320,6 +344,10 @@ echo after >>"$CALLS"
 				"GUEST_BILLET_PATH="+guestBillet, "BILLET_UNIQUE_MARK="+uniqueMark,
 				"GIT="+map[bool]string{false: "0", true: "1"}[tc.gitFails], "GIT_VALUES="+filepath.Join(dir, "git-values"))
 
+			for k, v := range describe {
+				cmd.Env = append(cmd.Env, k+"="+v)
+			}
+
 			out, err := cmd.CombinedOutput()
 
 			exit := 0
@@ -340,9 +368,23 @@ echo after >>"$CALLS"
 
 			// GONE WHATEVER THE GUEST TURNED OUT TO RUN, a branch that failed and a guest that is
 			// no workspace's included: they are removed before the first read of the metadata.
-			for _, name := range []string{"previews.json", "previews.env"} {
+			for _, name := range []string{"previews.json", "previews.env", ".workspace.json.tmp", ".workspace.env.tmp"} {
 				if _, err := os.Stat(filepath.Join(previewsDir, name)); !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("the agent left another workspace's %s (%v)", name, err)
+				}
+			}
+
+			// THIS WORKSPACE'S DESCRIPTION, AND ONLY WHERE ITS HOST NAMED IT WHOLE; never the one
+			// another workspace left.
+			for _, name := range []string{"workspace.json", "workspace.env"} {
+				got, err := os.ReadFile(filepath.Join(previewsDir, name))
+
+				switch {
+				case !tc.describes && !errors.Is(err, os.ErrNotExist):
+					t.Errorf("the agent left %s holding %q (%v)", name, got, err)
+				case tc.describes && (err != nil || !strings.Contains(string(got), "fedcba9876543210fedcba9876543210") ||
+					!strings.Contains(string(got), "/work/acme/web")):
+					t.Errorf("the agent wrote %s as %q (%v), want this workspace's", name, got, err)
 				}
 			}
 

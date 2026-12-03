@@ -8,7 +8,8 @@ import (
 )
 
 // A WORKSPACE'S START NAMES THE GOLDEN IT RESTORES (#518), from the snapshot its command
-// names, which is the golden's id; a resume, which names no snapshot, names no golden.
+// names, which is the golden's id; a resume, which names no snapshot, names no golden, and
+// nor does a snapshot that is no id.
 func TestAWorkspaceStartNamesTheGoldenItRestores(t *testing.T) {
 	t.Parallel()
 
@@ -36,5 +37,16 @@ func TestAWorkspaceStartNamesTheGoldenItRestores(t *testing.T) {
 
 	if spec.Workspace.GoldenID != "" {
 		t.Errorf("a start naming no snapshot names golden %q", spec.Workspace.GoldenID)
+	}
+
+	// A SNAPSHOT THAT IS NO GOLDEN'S ID NAMES NO GOLDEN, rather than one its guest refuses.
+	cmd.Snapshot = "gold-1"
+
+	if spec, err = workspaceSpec("billet-x", cmd, provider.WorkspaceDeliveries{}, HomeAttachment{}, nil); err != nil {
+		t.Fatalf("workspaceSpec: %v", err)
+	}
+
+	if spec.Workspace.GoldenID != "" {
+		t.Errorf("a start naming snapshot gold-1 names golden %q", spec.Workspace.GoldenID)
 	}
 }

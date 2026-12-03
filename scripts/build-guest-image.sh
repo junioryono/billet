@@ -2345,6 +2345,13 @@ configure_git() {
 # which its application must never read as its own, and a guest that turns out to be no
 # workspace's keeps none (BILLET_GUEST_WORKSPACE_PREVIEWS writes them).
 rm -f "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.json" "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.env"
+# NOR WHICH WORKSPACE IT IS BUT THIS ONE'S, for the same reason and as early
+# (BILLET_GUEST_WORKSPACE_DESCRIPTOR writes them), and one that cannot be removed ends
+# nothing here: that block refuses to write over anything left at its names.
+if ! rm -f "${BILLET_DESCRIPTOR_DIR:-/run/billet}/workspace.json" "${BILLET_DESCRIPTOR_DIR:-/run/billet}/workspace.env" \
+	"${BILLET_DESCRIPTOR_DIR:-/run/billet}/.workspace.json.tmp" "${BILLET_DESCRIPTOR_DIR:-/run/billet}/.workspace.env.tmp"; then
+	log "an earlier workspace's description of itself could not be removed"
+fi
 workload_unread=0
 while :; do
 	workload_read=0
@@ -2392,44 +2399,43 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	fi
 	# BILLET_GUEST_WORKSPACE_DESCRIPTOR_BEGIN
 	# WHICH WORKSPACE THIS IS (#518), where the workspace's own scripts read it and tell
-	# that they run in a billet workspace: workspace.json, {"workspace", "name",
-	# "repository", "checkout", "golden"}, and workspace.env, a BILLET_WORKSPACE_ID,
+	# that they run in a billet workspace: workspace.env, a BILLET_WORKSPACE_ID,
 	# BILLET_WORKSPACE_NAME, BILLET_REPOSITORY, BILLET_CHECKOUT and BILLET_GOLDEN_ID line
-	# each, a name or a golden the host names none of left out of both. Written afresh at
-	# every start from this guest's own metadata, and removed first: a fork restored from
-	# another workspace's snapshot holds that workspace's files in /run until this runs.
-	# Only once the checkout is mounted, and only naming the directory it was mounted at,
-	# so a guest that says it is a workspace has its checkout where it says. Every value is
-	# held to the host's grammar, and one outside it writes neither file. A read that got
-	# no answer is asked again after a fresh token, as the previews' is.
+	# each, then workspace.json, {"workspace", "name", "repository", "checkout", "golden"},
+	# last, so its presence says both are there; a name or a golden the host names none of
+	# is left out of both. Written from this guest's own metadata once its checkout is
+	# mounted, and only naming the directory it was mounted at, so a guest that says it is
+	# a workspace has its checkout where it says; what an earlier workspace left was removed
+	# before the first read of the metadata. Every value is held to the host's grammar, and
+	# one outside it, or anything left at either name, writes neither. A read that got no
+	# answer is asked again after a fresh token, in this shell, so the token it mints is the
+	# one every later read uses.
 	descriptor_dir=${BILLET_DESCRIPTOR_DIR:-/run/billet}
-	rm -f "$descriptor_dir/workspace.json" "$descriptor_dir/workspace.env" \
-		"$descriptor_dir/.workspace.json.tmp" "$descriptor_dir/.workspace.env.tmp"
+	descriptor_value=
 	descriptor_read() {
-		local got value
+		local got
 		while :; do
 			got=0
-			value=$(fetch "$1" 2>/dev/null) || got=$?
+			descriptor_value=$(fetch "$1" 2>/dev/null) || got=$?
 			if [ "$got" -eq 0 ] || [ "$got" -eq 3 ]; then
 				break
 			fi
 			remint
 			sleep 5
 		done
-		if [ "$got" -ne 0 ]; then
-			return 3
-		fi
-		printf '%s' "$value"
+		[ "$got" -eq 0 ]
 	}
 	descriptor_ok=1
-	descriptor_workspace=$(descriptor_read workspace) || descriptor_ok=0
-	descriptor_repository=$(descriptor_read repository) || descriptor_ok=0
-	descriptor_checkout=$(descriptor_read checkout-dir) || descriptor_ok=0
-	descriptor_name=$(descriptor_read workspace-name) || descriptor_name=
-	descriptor_golden=$(descriptor_read golden) || descriptor_golden=
+	descriptor_workspace= descriptor_repository= descriptor_checkout= descriptor_name= descriptor_golden=
+	if descriptor_read workspace; then descriptor_workspace=$descriptor_value; else descriptor_ok=0; fi
+	if descriptor_read repository; then descriptor_repository=$descriptor_value; else descriptor_ok=0; fi
+	if descriptor_read checkout-dir; then descriptor_checkout=$descriptor_value; else descriptor_ok=0; fi
+	if descriptor_read workspace-name; then descriptor_name=$descriptor_value; fi
+	if descriptor_read golden; then descriptor_golden=$descriptor_value; fi
 	# THE HOST'S GRAMMAR FOR EACH: an id is 32 lower-case hex digits, a name a DNS label,
 	# a repository owner/name in GitHub's characters, and the checkout the directory
-	# mount_checkout mounted, /work/<owner>/<name> by workspace.CheckoutDir's rule.
+	# mount_checkout mounted, /work/<owner>/<name> by workspace.CheckoutDir's rule; and
+	# nothing at any name this writes, which a rename would move a file into.
 	if [ "$descriptor_ok" -eq 1 ] &&
 		[[ "$descriptor_workspace" =~ ^[0-9a-f]{32}$ ]] &&
 		[[ "$descriptor_repository" =~ ^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$ ]] &&
@@ -2437,35 +2443,41 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		[[ "$descriptor_checkout/" != */./* && "$descriptor_checkout/" != */../* ]] &&
 		[ -n "$workspace_checkout" ] && [ "$checkout_root$descriptor_checkout" = "$workspace_checkout" ] &&
 		{ [ -z "$descriptor_name" ] || [[ "$descriptor_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; } &&
-		{ [ -z "$descriptor_golden" ] || [[ "$descriptor_golden" =~ ^[0-9a-f]{32}$ ]]; }; then
+		{ [ -z "$descriptor_golden" ] || [[ "$descriptor_golden" =~ ^[0-9a-f]{32}$ ]]; } &&
+		[ ! -e "$descriptor_dir/workspace.json" ] && [ ! -L "$descriptor_dir/workspace.json" ] &&
+		[ ! -e "$descriptor_dir/workspace.env" ] && [ ! -L "$descriptor_dir/workspace.env" ] &&
+		[ ! -e "$descriptor_dir/.workspace.json.tmp" ] && [ ! -L "$descriptor_dir/.workspace.json.tmp" ] &&
+		[ ! -e "$descriptor_dir/.workspace.env.tmp" ] && [ ! -L "$descriptor_dir/.workspace.env.tmp" ]; then
+		# THE ENVIRONMENT WHOLE, then written in one write whose status is the verdict.
+		descriptor_env="BILLET_WORKSPACE_ID=$descriptor_workspace"$'\n'
+		if [ -n "$descriptor_name" ]; then
+			descriptor_env+="BILLET_WORKSPACE_NAME=$descriptor_name"$'\n'
+		fi
+		descriptor_env+="BILLET_REPOSITORY=$descriptor_repository"$'\n'
+		descriptor_env+="BILLET_CHECKOUT=$descriptor_checkout"$'\n'
+		if [ -n "$descriptor_golden" ]; then
+			descriptor_env+="BILLET_GOLDEN_ID=$descriptor_golden"$'\n'
+		fi
 		if mkdir -p "$descriptor_dir" &&
+			printf '%s' "$descriptor_env" >"$descriptor_dir/.workspace.env.tmp" &&
 			jq -n -c --arg workspace "$descriptor_workspace" --arg name "$descriptor_name" \
 				--arg repository "$descriptor_repository" --arg checkout "$descriptor_checkout" \
 				--arg golden "$descriptor_golden" \
 				'{workspace: $workspace, name: $name, repository: $repository, checkout: $checkout, golden: $golden}
 					| with_entries(select(.value != ""))' >"$descriptor_dir/.workspace.json.tmp" &&
-			{
-				printf 'BILLET_WORKSPACE_ID=%s\n' "$descriptor_workspace"
-				if [ -n "$descriptor_name" ]; then
-					printf 'BILLET_WORKSPACE_NAME=%s\n' "$descriptor_name"
-				fi
-				printf 'BILLET_REPOSITORY=%s\n' "$descriptor_repository"
-				printf 'BILLET_CHECKOUT=%s\n' "$descriptor_checkout"
-				if [ -n "$descriptor_golden" ]; then
-					printf 'BILLET_GOLDEN_ID=%s\n' "$descriptor_golden"
-				fi
-			} >"$descriptor_dir/.workspace.env.tmp" &&
-			chmod 0644 "$descriptor_dir/.workspace.json.tmp" "$descriptor_dir/.workspace.env.tmp" &&
-			mv -f "$descriptor_dir/.workspace.json.tmp" "$descriptor_dir/workspace.json" &&
-			mv -f "$descriptor_dir/.workspace.env.tmp" "$descriptor_dir/workspace.env"; then
+			chmod 0644 "$descriptor_dir/.workspace.env.tmp" "$descriptor_dir/.workspace.json.tmp" &&
+			mv -f "$descriptor_dir/.workspace.env.tmp" "$descriptor_dir/workspace.env" &&
+			mv -f "$descriptor_dir/.workspace.json.tmp" "$descriptor_dir/workspace.json"; then
 			log "wrote which workspace this is"
 		else
-			rm -f "$descriptor_dir/.workspace.json.tmp" "$descriptor_dir/.workspace.env.tmp" \
-				"$descriptor_dir/workspace.json" "$descriptor_dir/workspace.env"
+			if ! rm -f "$descriptor_dir/.workspace.json.tmp" "$descriptor_dir/.workspace.env.tmp" \
+				"$descriptor_dir/workspace.json" "$descriptor_dir/workspace.env"; then
+				log "what was written of which workspace this is could not be removed"
+			fi
 			log "which workspace this is was not written"
 		fi
 	else
-		log "the host named this workspace in a form the guest does not take, so which workspace this is was not written"
+		log "which workspace this is was not written: the host named it in a form the guest does not take, or something is at its names"
 	fi
 	# BILLET_GUEST_WORKSPACE_DESCRIPTOR_END
 	clone_checkout

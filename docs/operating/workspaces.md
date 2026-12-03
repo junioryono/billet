@@ -80,7 +80,11 @@ A workspace is its owner's by GitHub's id for them, so another person's is answe
 
 ## What a workspace's own scripts can read
 
-Every workspace's guest says which workspace it is, so an application's scripts can tell they run in a billet workspace and find their checkout without guessing. Once its checkout is mounted, at every start, the guest agent writes `/run/billet/workspace.json`, `{"workspace": "<id>", "name": "<name>", "repository": "<owner>/<name>", "checkout": "/work/<owner>/<name>", "golden": "<id>"}`, and `/run/billet/workspace.env`, a `BILLET_WORKSPACE_ID`, `BILLET_WORKSPACE_NAME`, `BILLET_REPOSITORY`, `BILLET_CHECKOUT` and `BILLET_GOLDEN_ID` line each. Both are written from the guest's own metadata and removed first, so a fork never shows another workspace's, and both are root's and readable by everyone. A name or a golden the host names none of is left out of both: a resume restores the workspace's own suspension, not a golden. A value the guest does not take, or a checkout other than the one it mounted, writes neither. A guest image from before this release writes neither; treat their absence as "not known", never as "not a workspace". Each preview's URL is written beside them ([the edge](edge.md)).
+Every workspace's guest says which workspace it is, so an application's scripts can tell they run in a billet workspace and find their checkout without guessing. When a workspace starts from its golden or as a fork, once its checkout is mounted, the guest agent writes:
+- `/run/billet/workspace.env`, a `BILLET_WORKSPACE_ID`, `BILLET_WORKSPACE_NAME`, `BILLET_REPOSITORY`, `BILLET_CHECKOUT` and `BILLET_GOLDEN_ID` line each;
+- then `/run/billet/workspace.json`, `{"workspace": "<id>", "name": "<name>", "repository": "<owner>/<name>", "checkout": "/work/<owner>/<name>", "golden": "<id>"}`, last, so its presence says both are there.
+
+Both are written from the guest's own metadata, root's and readable by everyone, and what an earlier workspace left in `/run` is removed before the guest reads anything. A name or a golden the host names none of is left out of both. A value the guest does not take, a checkout other than the one it mounted, or anything already at either name writes neither. A guest image from before this release writes neither; treat their absence as "not known", never as "not a workspace". Each preview's URL is written beside them ([the edge](edge.md)).
 
 ## Goldens
 
