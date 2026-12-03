@@ -1,0 +1,323 @@
+package guestagentstate
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// AN ANSWER IS FROM CLOSED SETS, AND A TIME ONLY BESIDE A RECORD: every shape the service
+// writes passes, and every other is refused without quoting it.
+func TestCheckAcceptsOnlyWhatTheServiceWrites(t *testing.T) {
+	t.Parallel()
+
+	good := []Answer{
+		{Session: SessionUp, State: StateNone},
+		{Session: SessionDown, State: StateUnknown},
+		{Session: SessionUnknown, State: StateNone},
+		{Session: SessionUp, State: StateWorking, Event: EventUserPromptSubmit, At: "2026-12-02T09:00:00Z"},
+		{Session: SessionUp, State: StateWaiting, Event: EventNotification},
+		{Session: SessionDown, State: StateFinished, Event: EventStop, At: "2026-12-02T09:30:00Z"},
+		{Session: SessionUp, State: StateFinished, Event: EventOther},
+	}
+	for _, a := range good {
+		if err := a.Check(); err != nil {
+			t.Errorf("Check(%+v) = %v, want nil", a, err)
+		}
+	}
+
+	bad := []Answer{
+		{Session: "", State: StateNone},
+		{Session: "running", State: StateNone},
+		{Session: SessionUp, State: ""},
+		{Session: SessionUp, State: "idle"},
+		{Session: SessionUp, State: StateWorking, Event: "PreToolUse"},
+		{Session: SessionUp, State: StateNone, Event: EventStop},
+		{Session: SessionUp, State: StateUnknown, At: "2026-12-02T09:00:00Z"},
+		{Session: SessionUp, State: StateWorking, At: "2026-12-02T09:00:00.5Z"},
+		{Session: SessionUp, State: StateWorking, At: "2026-12-02T09:00:00+01:00"},
+		{Session: SessionUp, State: StateWorking, At: "yesterday"},
+	}
+	for _, a := range bad {
+		if err := a.Check(); !errors.Is(err, ErrMalformed) {
+			t.Errorf("Check(%+v) = %v, want ErrMalformed", a, err)
+		}
+	}
+}
+
+// A LINE IS READ STRICTLY: a member it does not have, one twice, one in another case, a
+// null, a second value, an answer Check refuses or a line past its bound is malformed.
+func TestReadAnswerIsStrict(t *testing.T) {
+	t.Parallel()
+
+	ok := `{"session":"up","state":"finished","event":"Stop","at":"2026-12-02T09:30:00Z"}` + "\n"
+
+	got, err := ReadAnswer(strings.NewReader(ok))
+	if err != nil {
+		t.Fatalf("ReadAnswer(a good line) = %v", err)
+	}
+
+	want := Answer{Session: SessionUp, State: StateFinished, Event: EventStop, At: "2026-12-02T09:30:00Z"}
+	if got != want {
+		t.Fatalf("ReadAnswer = %+v, want %+v", got, want)
+	}
+
+	if !got.Time().Equal(time.Date(2026, 12, 2, 9, 30, 0, 0, time.UTC)) {
+		t.Errorf("Time() = %v", got.Time())
+	}
+
+	for name, line := range map[string]string{
+		"unknown member": `{"session":"up","state":"none","message":"hi"}`,
+		"twice":          `{"session":"up","session":"down","state":"none"}`,
+		"another case":   `{"Session":"up","state":"none"}`,
+		"null":           `{"session":"up","state":"none","event":null}`,
+		"second value":   `{"session":"up","state":"none"}{}`,
+		"not an object":  `["up"]`,
+		"refused":        `{"session":"up","state":"none","event":"Stop"}`,
+		"a second line":  `{"session":"up","state":"none"}` + "\n" + `{"session":"down","state":"none"}`,
+		"missing state":  `{"session":"up"}`,
+		// A VALID ANSWER PADDED PAST THE BOUND: only the bound refuses it.
+		"past its bound": `{"session":"up","state":"none"}` + strings.Repeat(" ", maxLine),
+	} {
+		_, err := ReadAnswer(strings.NewReader(line + "\n"))
+		if !errors.Is(err, ErrMalformed) {
+			t.Errorf("%s: ReadAnswer = %v, want ErrMalformed", name, err)
+		}
+	}
+
+	// A LINE THAT NEVER ENDS is the stream's error, never an answer.
+	if _, err := ReadAnswer(strings.NewReader(`{"session":"up","state":"none"}`)); !errors.Is(err, io.EOF) {
+		t.Errorf("ReadAnswer(a line with no end) = %v, want the stream's end", err)
+	}
+}
+
+// THE EXCHANGE: the asker writes "state" and reads the service's one line; any other
+// request is answered with nothing, which the asker reads as could-not-tell.
+func TestTheExchangeAnswersStateAndNothingElse(t *testing.T) {
+	t.Parallel()
+
+	want := Answer{Session: SessionUp, State: StateWorking, Event: EventUserPromptSubmit, At: "2026-12-02T09:00:00Z"}
+
+	asker, service := net.Pipe()
+
+	served := make(chan error, 1)
+
+	go func() {
+		defer service.Close()
+
+		served <- Reply(t.Context(), service, func(context.Context) Answer { return want })
+	}()
+
+	if err := asker.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Ask(asker); err != nil {
+		t.Fatalf("Ask = %v", err)
+	}
+
+	got, err := ReadAnswer(asker)
+	if err != nil {
+		t.Fatalf("ReadAnswer = %v", err)
+	}
+
+	if got != want {
+		t.Errorf("answered %+v, want %+v", got, want)
+	}
+
+	if err := <-served; err != nil {
+		t.Errorf("Reply = %v", err)
+	}
+
+	asker, service = net.Pipe()
+
+	go func() {
+		defer service.Close()
+
+		served <- Reply(t.Context(), service, func(context.Context) Answer {
+			t.Error("a request that is not state was answered")
+
+			return want
+		})
+	}()
+
+	if err := asker.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.WriteString(asker, "freeze\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	// NOTHING AT ALL IS WRITTEN: the asker reads the end of the stream and no byte.
+	if got, err := io.ReadAll(asker); err != nil || len(got) != 0 {
+		t.Errorf("a request that is not state was answered %q (%v)", got, err)
+	}
+
+	if err := <-served; err == nil {
+		t.Error("Reply answered a request that is not state without an error")
+	}
+}
+
+// AN ANSWER THE SERVICE WOULD NOT WRITE IS NEVER WRITTEN: a read that made one ends the
+// exchange with nothing on the line.
+func TestReplyWritesNothingCheckRefuses(t *testing.T) {
+	t.Parallel()
+
+	asker, service := net.Pipe()
+
+	served := make(chan error, 1)
+
+	go func() {
+		defer service.Close()
+
+		served <- Reply(t.Context(), service, func(context.Context) Answer { return Answer{Session: "maybe"} })
+	}()
+
+	if err := asker.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Ask(asker); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := io.ReadAll(asker); err != nil || len(got) != 0 {
+		t.Errorf("an answer Check refuses reached the asker as %q (%v)", got, err)
+	}
+
+	if err := <-served; !errors.Is(err, ErrMalformed) {
+		t.Errorf("Reply = %v, want ErrMalformed", err)
+	}
+}
+
+// writeRecord writes a record into a fresh directory and answers its path.
+func writeRecord(t *testing.T, body string) string {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return path
+}
+
+// THE RECORD IS READ INTO THE CLOSED SETS ALONE, and anything this cannot read is
+// unknown, never a state the agent did not record.
+func TestReadRecordSaysOnlyWhatItCanRead(t *testing.T) {
+	t.Parallel()
+
+	type read struct {
+		state     State
+		event, at string
+	}
+
+	cases := map[string]struct {
+		body string
+		want read
+	}{
+		"working": {`{"state":"working","event":"UserPromptSubmit","at":"2026-12-02T09:00:00.123456789Z"}` + "\n",
+			read{StateWorking, EventUserPromptSubmit, "2026-12-02T09:00:00Z"}},
+		"finished in another zone": {`{"state":"finished","event":"Stop","at":"2026-12-02T10:00:00+01:00"}`,
+			read{StateFinished, EventStop, "2026-12-02T09:00:00Z"}},
+		"a message is never answered": {`{"state":"waiting","event":"Notification","message":"needs you",` +
+			`"at":"2026-12-02T09:00:00Z"}`, read{StateWaiting, EventNotification, "2026-12-02T09:00:00Z"}},
+		"an event outside the set": {`{"state":"working","event":"PreToolUse","at":"2026-12-02T09:00:00Z"}`,
+			read{StateWorking, EventOther, "2026-12-02T09:00:00Z"}},
+		"no time":                    {`{"state":"working"}`, read{StateWorking, "", ""}},
+		"a time that does not parse": {`{"state":"working","at":"soon"}`, read{StateWorking, "", ""}},
+		"a state outside the set":    {`{"state":"idle","at":"2026-12-02T09:00:00Z"}`, read{StateUnknown, "", ""}},
+		"an unknown member":          {`{"state":"working","pid":7}`, read{StateUnknown, "", ""}},
+		"a second object after it":   {`{"state":"working"}{"state":"finished"}`, read{StateUnknown, "", ""}},
+		"bytes after it":             {`{"state":"finished"}garbage`, read{StateUnknown, "", ""}},
+		"a member twice":             {`{"state":"working","state":"finished"}`, read{StateUnknown, "", ""}},
+		"a member in another case":   {`{"State":"finished"}`, read{StateUnknown, "", ""}},
+		"a null member":              {`{"state":"finished","event":null}`, read{StateUnknown, "", ""}},
+		"bytes that are not UTF-8": {`{"state":"finished","message":"` + "\xff\xfe" + `"}`,
+			read{StateUnknown, "", ""}},
+		"a year past 9999 in UTC": {`{"state":"finished","event":"Stop","at":"9999-12-31T23:59:59-01:00"}`,
+			read{StateFinished, EventStop, ""}},
+		"a year before 0 in UTC": {`{"state":"finished","at":"0000-01-01T00:00:00+01:00"}`,
+			read{StateFinished, "", ""}},
+		"not JSON": {`working`, read{StateUnknown, "", ""}},
+		"past its bound": {`{"state":"working","message":"` + strings.Repeat("x", MaxRecord) + `"}`,
+			read{StateUnknown, "", ""}},
+	}
+
+	for name, c := range cases {
+		rec := ReadRecord(writeRecord(t, c.body))
+		if got := (read{rec.State, rec.Event, rec.At}); got != c.want {
+			t.Errorf("%s: ReadRecord = %+v, want %+v", name, got, c.want)
+		}
+
+		// WHATEVER IT READ IS AN ANSWER Check TAKES.
+		if err := (Answer{Session: SessionUp, State: rec.State, Event: rec.Event, At: rec.At}).Check(); err != nil {
+			t.Errorf("%s: the record read makes an answer Check refuses: %v", name, err)
+		}
+	}
+
+	if rec := ReadRecord(filepath.Join(t.TempDir(), "state.json")); rec.State != StateNone {
+		t.Errorf("no record: ReadRecord = %s, want %s", rec.State, StateNone)
+	}
+
+	// ITS ATTEMPT IS READ BESIDE IT, which the service answers it only for.
+	attempt := strings.Repeat("ab", 16)
+	if rec := ReadRecord(writeRecord(t, `{"state":"finished","attempt":"`+attempt+`"}`)); rec.Attempt != attempt ||
+		rec.State != StateFinished {
+		t.Errorf("a record's attempt read as %+v", rec)
+	}
+}
+
+// NO LINK IS FOLLOWED AND NO FIFO WAITED ON: the record's directory is the agent's
+// account's, and either in the record's place is unknown, read at once.
+func TestReadRecordFollowsNoLinkAndWaitsOnNoFIFO(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	target := filepath.Join(dir, "elsewhere.json")
+	if err := os.WriteFile(target, []byte(`{"state":"finished"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if rec := ReadRecord(link); rec.State != StateUnknown {
+		t.Errorf("a link in the record's place: ReadRecord = %s, want %s", rec.State, StateUnknown)
+	}
+
+	fifo := filepath.Join(dir, "fifo.json")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan State, 1)
+
+	go func() {
+		done <- ReadRecord(fifo).State
+	}()
+
+	select {
+	case state := <-done:
+		if state != StateUnknown {
+			t.Errorf("a FIFO in the record's place: ReadRecord = %s, want %s", state, StateUnknown)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ReadRecord waited on a FIFO")
+	}
+
+	if rec := ReadRecord(dir); rec.State != StateUnknown {
+		t.Errorf("a directory in the record's place: ReadRecord = %s, want %s", rec.State, StateUnknown)
+	}
+}

@@ -511,6 +511,13 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 		// WHAT IT CAN DO WITH WORKSPACES, read from the provider it built: a backend
 		// that runs none says nothing, and is placed none (ADR-017).
 		Workspaces: WorkspaceCapabilityWithHomes(NodeWorkspaceCapability(ctx, n.provider, slog.Default()), homes),
+		// AND READ AGAIN AFTER EACH SWEEP (#1302), which is what readies an egress host whose
+		// network namespace's tables another node held at the start: what it adds is
+		// registered. Quietly, since the loop says when it grows.
+		WorkspacesNow: func(ctx context.Context) *nodeapi.WorkspaceCapability {
+			return WorkspaceCapabilityWithHomes(NodeWorkspaceCapability(ctx, n.provider,
+				slog.New(slog.DiscardHandler)), homes)
+		},
 
 		Registered: func() {
 			if cacheService != nil {

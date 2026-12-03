@@ -32,6 +32,7 @@
 package firecracker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -158,12 +159,15 @@ type Provider struct {
 	execPath string
 	execName string
 
-	run      runner
-	lookPath func(string) (string, error)
-	mknod    mknodFunc
-	chown    chownFunc
-	chownOne chownFunc
-	apiFor   func(socket string) *vmmAPI
+	run runner
+	// runHolding is run with a descriptor the child inherits and is closed once it has
+	// started: the egress exclusion, for an nft that changes the host's tables.
+	runHolding func(ctx context.Context, bin string, args []string, held *os.File) ([]byte, error)
+	lookPath   func(string) (string, error)
+	mknod      mknodFunc
+	chown      chownFunc
+	chownOne   chownFunc
+	apiFor     func(socket string) *vmmAPI
 	// apiAs is apiFor for a VMM that must answer as a given uid (newVMMAPIAs). A
 	// seam because the fake VMMs in tests answer as the test's own account.
 	apiAs func(socket string, uid int) *vmmAPI
@@ -180,6 +184,9 @@ type Provider struct {
 	// tapOwner reports the uid that owns a tap, and whether the device exists. A
 	// seam because it reads /sys, and because what a teardown deletes depends on it.
 	tapOwner func(tap string) (int, bool, error)
+	// tapAlias reports a tap's alias, empty for none, and whether the device exists: what
+	// proves a tap this deployment's (#1298). A seam for the same reasons.
+	tapAlias func(tap string) (string, bool, error)
 	// cpuinfoPath and hostKernel are where this host's compatibility record comes
 	// from (hostCompatibility). Seams, because a test has to stage a host a
 	// snapshot was not taken on.
@@ -354,6 +361,13 @@ func withRunner(r runner) Option {
 	return func(p *Provider) {
 		if r != nil {
 			p.run = r
+			p.runHolding = func(ctx context.Context, bin string, args []string, held *os.File) ([]byte, error) {
+				if held != nil {
+					_ = held.Close()
+				}
+
+				return r(ctx, bin, args)
+			}
 		}
 	}
 }
@@ -388,6 +402,15 @@ func withTapOwner(f func(tap string) (int, bool, error)) Option {
 	return func(p *Provider) {
 		if f != nil {
 			p.tapOwner = f
+		}
+	}
+}
+
+// withTapAlias replaces the kernel's answer to what a network device's alias is.
+func withTapAlias(f func(tap string) (string, bool, error)) Option {
+	return func(p *Provider) {
+		if f != nil {
+			p.tapAlias = f
 		}
 	}
 }
@@ -490,6 +513,7 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 		cfg:          cfg,
 		disk:         disk,
 		run:          execRunner,
+		runHolding:   execRunnerHolding,
 		lookPath:     exec.LookPath,
 		mknod:        mknodBlock,
 		chown:        chownTree,
@@ -500,6 +524,7 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 		syncDir:      syncDirectory,
 		pidOwner:     pidIsVMM,
 		tapOwner:     sysTapOwner,
+		tapAlias:     sysTapAlias,
 		cpuinfoPath:  "/proc/cpuinfo",
 		hostKernel:   unameKernel,
 		goarch:       runtime.GOARCH,
@@ -1054,14 +1079,19 @@ func (p *Provider) launch(
 		return inst, nil
 	}
 
-	// BEFORE THE TAP EXISTS, because the rules match its name and need no device:
-	// there is no moment at which the guest's interface is on the bridge without
-	// them, and a failure here refuses the launch with nothing started.
+	// THE TAP FIRST, DOWN AND ON NO BRIDGE, THEN ITS RULES, THEN THE BRIDGE (#1308): a name
+	// another's live device holds is refused before any rule goes on it, nothing reaches
+	// the guest's interface before its rules are in force, and a failure in between
+	// leaves a device the unwind deletes on its alias's proof.
+	if err := p.createTap(ctx, res.Tap, res.UID, j.id); err != nil {
+		return nil, err
+	}
+
 	if err := p.attachEgress(ctx, spec, res.Tap); err != nil {
 		return nil, err
 	}
 
-	if err := p.addTap(ctx, res.Tap, p.bridgeFor(spec.Trust), res.UID); err != nil {
+	if err := p.plugTap(ctx, res.Tap, p.bridgeFor(spec.Trust)); err != nil {
 		return nil, err
 	}
 
@@ -2194,9 +2224,8 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 
 	if !found {
 		// NO JAIL, BUT NOT NECESSARILY NOTHING. Claims outlive the jail they
-		// named, and a root clone is addressed independently by lease id.
-		p.detachEgress(ctx, id)
-
+		// named, and a root clone is addressed independently by lease id. Its rules come
+		// off there, once what it held is gone (cleanupLifecycleOnly).
 		err := p.cleanupLifecycleOnly(ctx, id)
 
 		// NO JAIL IS NO VMM TO KEEP A NAMESPACE FOR: one this process still holds is let
@@ -2251,11 +2280,6 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 		stopped()
 	}
 
-	// AFTER THE PROOF, since rules taken off a guest that may still run would leave it
-	// open, AND UNDER THE LEASE'S LOCK, since a launch of this name after it is released
-	// has rules of its own that this must not take.
-	p.detachEgress(ctx, id)
-
 	res, err := resourcesOf(j)
 	if err != nil {
 		p.workspaces.drop(id)
@@ -2293,6 +2317,15 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 	}
 
 	keep = keepEither(keep, linkKeep)
+
+	// ITS RULES COME OFF ONCE ITS INTERFACES ARE PROVED GONE, OR NOT ITS OWN: AFTER THE VMM'S
+	// PROOF, since rules taken off a guest that may still run would leave it open; AFTER ITS TAP
+	// AND ITS VETH, since a device that would not go stays on its bridge, and keeps its rules
+	// for the Destroy that removes it; AND UNDER THE LEASE'S LOCK, since a launch of this name
+	// after it is released has rules of its own that this must not take.
+	if len(failures) == 0 {
+		p.detachEgress(ctx, id)
+	}
 
 	if err := p.removeCgroupFn(j); err != nil {
 		failures = append(failures, err)
@@ -2715,8 +2748,8 @@ func (p *Provider) unwind(
 	// billet's to delete, so the name must stay out of the pool rather than be handed
 	// to a launch that would fail on it too.
 	//
-	// AND NOT A DEVICE THIS LAUNCH NEVER MADE. A failure before addTap finds no
-	// device under the name, or one the kernel says is not billet's, and removeTap
+	// AND NOT A DEVICE THIS LAUNCH NEVER MADE. A failure before createTap finds no
+	// device under the name, or one whose alias says it is not this jail's, and removeTap
 	// deletes neither; a retained jail's later Destroy asks the kernel again.
 	keep := resources{Tap: res.Tap}
 
@@ -2989,6 +3022,37 @@ func execRunner(ctx context.Context, bin string, args []string) ([]byte, error) 
 	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && len(exitErr.Stderr) > 0 {
 		return nil, fmt.Errorf("%s: %w: %s", filepath.Base(bin), err,
 			bounded(lastLine(string(exitErr.Stderr))))
+	}
+
+	return nil, fmt.Errorf("%s: %w", filepath.Base(bin), err)
+}
+
+// execRunnerHolding is execRunner with held, a descriptor the child inherits, closed here
+// once the child has started (or could not be): the egress exclusion an nft that changes
+// the host's tables holds for as long as it runs (#1297).
+func execRunnerHolding(ctx context.Context, bin string, args []string, held *os.File) ([]byte, error) {
+	// #nosec G204 -- as execRunner's.
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.WaitDelay = waitDelay
+	cmd.ExtraFiles = []*os.File{held}
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+	err := cmd.Start()
+
+	_ = held.Close()
+
+	if err == nil {
+		err = cmd.Wait()
+	}
+
+	if err == nil {
+		return stdout.Bytes(), nil
+	}
+
+	if stderr.Len() > 0 {
+		return nil, fmt.Errorf("%s: %w: %s", filepath.Base(bin), err, bounded(lastLine(stderr.String())))
 	}
 
 	return nil, fmt.Errorf("%s: %w", filepath.Base(bin), err)

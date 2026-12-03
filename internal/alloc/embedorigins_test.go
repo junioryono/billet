@@ -352,7 +352,7 @@ func TestAChangeWhoseStampDoesNotReadCounts(t *testing.T) {
 
 	_, err := r.a.SetApplicationEmbedOriginsByKey(ctx, r.app.ID, r.key.ID, []string{"https://next.example"},
 		"application")
-	if _, ok := errors.AsType[*application.Exceeded](err); !ok {
+	if exceeded, ok := errors.AsType[*application.Exceeded](err); !ok || exceeded.Which != application.QuotaEmbedOriginChanges {
 		t.Errorf("five changes and one with a damaged stamp answered %v, want the bound's refusal", err)
 	}
 }
