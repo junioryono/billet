@@ -291,6 +291,11 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 		}
 	}
 
+	// A PERSON'S OWN SCHEDULES (#1321) where workspaces run and an App can prove an owner.
+	if schedules := newEdgeSchedules(cfg, a); schedules != nil {
+		apiOpts = append(apiOpts, api.WithSchedules(schedules))
+	}
+
 	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, newEdgeSecrets(cfg, a), apps,
 		time.Now, apiOpts...)
 	if err != nil {

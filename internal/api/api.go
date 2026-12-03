@@ -117,6 +117,37 @@ func baseRoutes() []Route {
 			Summary:  "Record a request to resume one of the caller's suspended workspaces",
 			Response: WorkspaceResponse{}, PathParameter: "id", Status: http.StatusAccepted,
 			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
+		{Method: http.MethodGet, Pattern: "/api/v1/schedules", OperationID: "listSchedules",
+			Summary: "The caller's own schedules, by name", Response: ScheduleList{},
+			Parameters: []Parameter{{Name: "all", Description: "true includes deleted schedules"}},
+			Refusals:   []int{http.StatusBadRequest, http.StatusNotImplemented, http.StatusServiceUnavailable}},
+		{Method: http.MethodPost, Pattern: "/api/v1/schedules", OperationID: "createSchedule",
+			Summary: "Record a schedule of the caller's, which opens a workspace and starts its agent on a " +
+				"prompt at each slot", Response: ScheduleResponse{}, Status: http.StatusCreated,
+			Request: ScheduleRequest{}, Refusals: []int{http.StatusBadRequest, http.StatusForbidden,
+				http.StatusNotImplemented, http.StatusTooManyRequests, http.StatusServiceUnavailable}},
+		{Method: http.MethodGet, Pattern: "/api/v1/schedules/{id}", OperationID: "getSchedule",
+			Summary: "One of the caller's schedules", Response: ScheduleResponse{}, PathParameter: "id",
+			Refusals: []int{http.StatusNotFound, http.StatusNotImplemented, http.StatusServiceUnavailable}},
+		{Method: http.MethodPatch, Pattern: "/api/v1/schedules/{id}", OperationID: "editSchedule",
+			Summary: "Change, pause or resume one of the caller's schedules", Response: ScheduleResponse{},
+			PathParameter: "id", Request: ScheduleEdit{}, Refusals: []int{http.StatusBadRequest,
+				http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented, http.StatusServiceUnavailable}},
+		{Method: http.MethodDelete, Pattern: "/api/v1/schedules/{id}", OperationID: "deleteSchedule",
+			Summary: "Delete one of the caller's schedules; its runs' history is kept", Response: ScheduleResponse{},
+			PathParameter: "id", Refusals: []int{http.StatusNotFound, http.StatusConflict,
+				http.StatusNotImplemented, http.StatusServiceUnavailable}},
+		{Method: http.MethodPost, Pattern: "/api/v1/schedules/{id}/run", OperationID: "runScheduleNow",
+			Summary:  "Fire one of the caller's schedules now; the run is recorded whatever its quotas say",
+			Response: RunResponse{}, PathParameter: "id", Status: http.StatusAccepted,
+			Refusals: []int{http.StatusBadRequest, http.StatusNotFound, http.StatusNotImplemented,
+				http.StatusServiceUnavailable}},
+		{Method: http.MethodGet, Pattern: "/api/v1/schedules/{id}/runs", OperationID: "listScheduleRuns",
+			Summary: "One of the caller's schedules' runs, newest first", Response: RunList{}, PathParameter: "id",
+			Refusals: []int{http.StatusNotFound, http.StatusNotImplemented, http.StatusServiceUnavailable}},
+		{Method: http.MethodGet, Pattern: "/api/v1/schedules/{id}/runs/{run}", OperationID: "getScheduleRun",
+			Summary: "One run of one of the caller's schedules", Response: RunResponse{}, PathParameter: "id",
+			Refusals: []int{http.StatusNotFound, http.StatusNotImplemented, http.StatusServiceUnavailable}},
 		{Method: http.MethodGet, Pattern: "/api/v1/secrets", OperationID: "listSecrets",
 			Summary: "The workspace secrets the caller may see for a repository: their own in its organisation, " +
 				"and the repository's when GitHub says they are its admin; never a value",
@@ -165,6 +196,7 @@ func Routes() []Route { return append(append(baseRoutes(), browserRoutes()...), 
 type API struct {
 	jobs         Jobs
 	workspaces   *WorkspaceOps
+	schedules    *ScheduleOps
 	secrets      *SecretOps
 	applications Applications
 	// browsers is an application's browser sessions, nil where none run, and cdpOrigin
@@ -188,6 +220,11 @@ func WithBrowsers(b Browsers, origin string) Option {
 		a.browsers = b
 		a.cdpOrigin = strings.Replace(strings.Replace(origin, "https://", "wss://", 1), "http://", "ws://", 1)
 	}
+}
+
+// WithSchedules serves a person's own schedules from s (#1321).
+func WithSchedules(s Schedules) Option {
+	return func(a *API) { a.schedules = NewScheduleOps(s, a.now) }
 }
 
 // WithContexts serves an application's browser contexts from c.
@@ -216,7 +253,7 @@ func New(jobs Jobs, ws Workspaces, secrets Secrets, apps Applications, now func(
 	}
 
 	a := &API{jobs: jobs, workspaces: NewWorkspaceOps(ws), secrets: NewSecretOps(secrets, now), applications: apps,
-		now: now, cursors: aead}
+		now: now, cursors: aead, schedules: NewScheduleOps(nil, now)}
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -286,6 +323,14 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/fork", person(on(a.forkWorkspace)))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", person(on(a.requestWorkspace(ops.Suspend))))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/resume", person(on(a.requestWorkspace(ops.Resume))))
+	mux.HandleFunc("GET /api/v1/schedules", person(on(a.listSchedules)))
+	mux.HandleFunc("POST /api/v1/schedules", person(on(a.createSchedule)))
+	mux.HandleFunc("GET /api/v1/schedules/{id}", person(on(a.getSchedule)))
+	mux.HandleFunc("PATCH /api/v1/schedules/{id}", person(on(a.editSchedule)))
+	mux.HandleFunc("DELETE /api/v1/schedules/{id}", person(on(a.deleteSchedule)))
+	mux.HandleFunc("POST /api/v1/schedules/{id}/run", person(on(a.runScheduleNow)))
+	mux.HandleFunc("GET /api/v1/schedules/{id}/runs", person(on(a.listScheduleRuns)))
+	mux.HandleFunc("GET /api/v1/schedules/{id}/runs/{run}", person(on(a.getScheduleRun)))
 	mux.HandleFunc("GET /api/v1/secrets", person(on(a.secretRoute(a.listSecrets))))
 	mux.HandleFunc("POST /api/v1/secrets", person(on(a.secretRoute(a.declareSecret))))
 	mux.HandleFunc("GET /api/v1/secrets/{id}", person(on(a.secretRoute(a.getSecret))))

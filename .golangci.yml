@@ -1233,6 +1233,7 @@ linters:
             - github.com/junioryono/billet/internal/browser$
             - github.com/junioryono/billet/internal/guestclone$
             - github.com/junioryono/billet/internal/jobrecord$
+            - github.com/junioryono/billet/internal/schedule$
             - github.com/junioryono/billet/internal/webauth$
             - github.com/junioryono/billet/internal/workspace$
             - github.com/junioryono/billet/internal/workspacesecret$
