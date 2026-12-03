@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/provider"
@@ -32,7 +33,61 @@ func anApplicationBuild() provider.Spec {
 	spec.Application = &provider.GoldenApplication{Declaration: `{"version":1,"marker":"DECLARATION-MARKER"}`,
 		Commit: appCommit, Digest: appDigest, Repository: "acme/widgets", RepositoryID: appRepoID}
 
+	// ITS BUILD'S NETWORK, listed: GitHub's runner endpoints and what its declaration names.
+	policy, err := egress.Compile([]string{"registry.npmjs.org"})
+	if err != nil {
+		panic(err)
+	}
+
+	spec.Egress = policy
+
 	return spec
+}
+
+// appHarness is a harness that can apply a list, as an application's build needs.
+func appHarness(t *testing.T) *harness {
+	t.Helper()
+
+	h, _ := egressHarness(t, &egressKernel{})
+
+	return h
+}
+
+// AN APPLICATION'S BUILD RUNS ONLY ON A LISTED NETWORK, AND ONLY IT CARRIES ONE (#518): one
+// with no list, or an open one, is refused before anything is made, and a golden of its image
+// alone carries none, as before.
+func TestAnApplicationsBuildRunsOnlyListed(t *testing.T) {
+	t.Parallel()
+
+	open := anApplicationBuild()
+	open.Egress = egress.Observe()
+
+	unlisted := anApplicationBuild()
+	unlisted.Egress = nil
+
+	plain := aGoldenBuild()
+	plain.Egress = anApplicationBuild().Egress
+
+	for name, c := range map[string]struct {
+		spec provider.Spec
+		says string
+	}{
+		"an application's build with no network": {unlisted, "runs only on a listed network"},
+		"an application's build on an open one":  {open, "runs only on a listed network"},
+		"a golden of its image alone, listed":    {plain, "a network policy"},
+	} {
+		if err := checkGoldenBuild(c.spec); err == nil || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: checkGoldenBuild = %v, want it refused saying %q", name, err, c.says)
+		}
+	}
+
+	if err := checkGoldenBuild(anApplicationBuild()); err != nil {
+		t.Errorf("an application's build on its listed network: %v", err)
+	}
+
+	if err := checkGoldenBuild(aGoldenBuild()); err != nil {
+		t.Errorf("a golden of its image alone on none: %v", err)
+	}
 }
 
 func theApplication() provider.GoldenApplication { return *anApplicationBuild().Application }
@@ -61,19 +116,24 @@ func buildRecord(t *testing.T, h *harness) resources {
 func TestAnApplicationsBuildIsToldWhatNamesIt(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t)
+	k := &egressKernel{}
+	h, _ := egressHarness(t, k)
 
 	var (
-		vmm      *fakeVMM
-		atJailer *applicationRecord
+		vmm            *fakeVMM
+		atJailer       *applicationRecord
+		listedAtJailer bool
 	)
 
 	h.mu.Lock()
 	h.onJailer = func(id string) {
-		// WHAT THE JAIL RECORDS AS THE JAILER STARTS THE VMM, before any guest runs.
+		// WHAT THE JAIL RECORDS AS THE JAILER STARTS THE VMM, before any guest runs, and the
+		// list already bound to the build's tap.
 		if res, err := resourcesOf(h.p.jailFor(theInstance)); err == nil {
 			atJailer = res.Application
 		}
+
+		listedAtJailer = k.holds(": jump job_" + theInstance)
 
 		vmm = h.serveVMM(t, id)
 	}
@@ -81,6 +141,10 @@ func TestAnApplicationsBuildIsToldWhatNamesIt(t *testing.T) {
 
 	if _, err := h.p.Launch(t.Context(), anApplicationBuild()); err != nil {
 		t.Fatalf("Launch: %v", err)
+	}
+
+	if !listedAtJailer {
+		t.Errorf("the build's VMM was started before its list was bound to its tap: %q", k.all())
 	}
 
 	want := applicationRecord{Repository: "acme/widgets", RepositoryID: appRepoID, Commit: appCommit, Digest: appDigest}
@@ -114,7 +178,7 @@ func TestAnApplicationsBuildIsToldWhatNamesIt(t *testing.T) {
 func TestABuildsTokenIsRecordedBeforeItReachesItsGuest(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t)
+	h := appHarness(t)
 	h.launchSpec(t, anApplicationBuild())
 
 	receiver := &fakeReceiver{}
@@ -189,7 +253,7 @@ func TestABuildsTokenReachesOnlyItsOwnBuild(t *testing.T) {
 		}
 	}
 
-	h := newHarness(t)
+	h := appHarness(t)
 	h.launchSpec(t, anApplicationBuild())
 
 	receiver := &fakeReceiver{}
@@ -236,7 +300,7 @@ func TestABuildsTokenReachesOnlyItsOwnBuild(t *testing.T) {
 			res.Captures, res.BuildTokenHeld = []string{"g20261203090000"}, true
 		}, ""},
 	} {
-		full := newHarness(t)
+		full := appHarness(t)
 		full.launchSpec(t, anApplicationBuild())
 
 		r := &fakeReceiver{}
@@ -279,7 +343,7 @@ func TestABuildsTokenReachesOnlyItsOwnBuild(t *testing.T) {
 func TestAWorkspacesDeliveriesNeverReachABuild(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t)
+	h := appHarness(t)
 	h.launchSpec(t, anApplicationBuild())
 
 	receiver := &fakeReceiver{}
@@ -329,7 +393,7 @@ func TestABuildsHoldIsAnsweredAsItsGuestSays(t *testing.T) {
 		"unfit for its token": {func(f *fakeHold) { f.unfit = guesthold.RefusedToken },
 			provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedToken}, 0},
 	} {
-		h := newHarness(t)
+		h := appHarness(t)
 		h.launchSpec(t, anApplicationBuild())
 		c.set(h.hold)
 
@@ -352,7 +416,7 @@ func TestABuildsHoldIsAnsweredAsItsGuestSays(t *testing.T) {
 	}
 
 	// A CLAIM THAT IS NONE is could-not-tell, never a place.
-	garbled := newHarness(t)
+	garbled := appHarness(t)
 	garbled.launchSpec(t, anApplicationBuild())
 	garbled.hold.claim = "main " + appDigest
 
@@ -362,7 +426,7 @@ func TestABuildsHoldIsAnsweredAsItsGuestSays(t *testing.T) {
 	}
 
 	// THE TOKEN HELD, AND RECORDED, as the jail records them.
-	h := newHarness(t)
+	h := appHarness(t)
 	h.launchSpec(t, anApplicationBuild())
 	h.hold.claim = appCommit + " " + appDigest
 	h.p.secretsDialer = (&fakeReceiver{}).dial
@@ -405,7 +469,7 @@ func TestABuildsHoldIsAnsweredAsItsGuestSays(t *testing.T) {
 func TestAnApplicationsBuildIsCapturedOnlyClearingItsTokens(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t)
+	h := appHarness(t)
 	_, vmm := h.launchSpec(t, anApplicationBuild())
 	h.hold.claim = appCommit + " " + appDigest
 	h.p.secretsDialer = (&fakeReceiver{}).dial
