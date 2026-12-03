@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net/url"
 	"path"
 	"regexp"
 	"slices"
@@ -194,9 +193,10 @@ type fileStart struct {
 }
 
 type fileService struct {
-	Class       Class      `yaml:"class"`
-	Health      fileHealth `yaml:"health"`
-	KeepProcess bool       `yaml:"keep_process"`
+	Class  Class      `yaml:"class"`
+	Health fileHealth `yaml:"health"`
+	// KeepProcess is read as written: the decoder would take the string "on" for true.
+	KeepProcess yaml.Node `yaml:"keep_process"`
 }
 
 type fileNetwork struct {
@@ -294,6 +294,10 @@ func Parse(raw []byte) (Spec, error) {
 		return Spec{}, fmt.Errorf("%w: %s does not read: %w", ErrRefused, Path, boundedErr(err))
 	}
 
+	if tree.Kind != yaml.DocumentNode || len(tree.Content) == 0 {
+		return Spec{}, fmt.Errorf("%w: %s is empty", ErrRefused, Path)
+	}
+
 	if err := plainTree(&tree); err != nil {
 		return Spec{}, fmt.Errorf("%w: %s: %w", ErrRefused, Path, err)
 	}
@@ -336,7 +340,22 @@ func Parse(raw []byte) (Spec, error) {
 				"{http: url}, {tcp: port} or {exited: code})", ErrRefused, bounded(name))
 		}
 
-		s.Services[name] = Service{Class: svc.Class, Health: svc.Health.Health, KeepProcess: svc.KeepProcess}
+		keep := false
+
+		if k := svc.KeepProcess; k.Kind != 0 {
+			switch {
+			case k.Kind != yaml.ScalarNode || k.Tag != "!!bool" || (k.Value != "true" && k.Value != "false"):
+				return Spec{}, fmt.Errorf("%w: service %q: keep_process is true or false, written so",
+					ErrRefused, bounded(name))
+			case svc.Class != ClassWarm:
+				return Spec{}, fmt.Errorf("%w: service %q: keep_process is a warm service's, and a checkout "+
+					"service is started in every workspace", ErrRefused, bounded(name))
+			}
+
+			keep = k.Value == "true"
+		}
+
+		s.Services[name] = Service{Class: svc.Class, Health: svc.Health.Health, KeepProcess: keep}
 	}
 
 	if f.Network != nil {
@@ -645,12 +664,22 @@ func checkLoopbackURL(raw string) error {
 		}
 	}
 
-	if _, err := url.ParseRequestURI(raw); err != nil {
-		return fmt.Errorf("an http health check's URL %q is not one a request can be made to", bounded(raw))
+	// A PATH AND NOTHING ELSE, its escapes whole: a query or a fragment a client would send or
+	// drop is not the check written.
+	for i := 0; i < len(raw); i++ {
+		switch {
+		case raw[i] == '?' || raw[i] == '#':
+			return fmt.Errorf("an http health check's URL %q holds a query or a fragment; it is a path alone",
+				bounded(raw))
+		case raw[i] == '%' && (i+2 >= len(raw) || !isHex(raw[i+1]) || !isHex(raw[i+2])):
+			return fmt.Errorf("an http health check's URL %q holds an escape that is not one", bounded(raw))
+		}
 	}
 
 	return nil
 }
+
+func isHex(c byte) bool { return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F' }
 
 // checkPath holds a path to one inside the repository: relative, clean, no "..", no leading
 // "-", in a plain alphabet.
@@ -677,7 +706,8 @@ func isControl(r rune) bool {
 }
 
 // checkArgv holds a command to what a guest can run as written: empty, or at most maxArgs
-// arguments of at most maxArg bytes, none holding a NUL, the first not empty.
+// arguments of at most maxArg bytes and maxArg*4 in all, none holding a control character
+// but a tab or a line feed, nor a line or paragraph separator, the first not empty or padded.
 func checkArgv(where string, argv []string) error {
 	if len(argv) == 0 {
 		return nil

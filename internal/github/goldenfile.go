@@ -125,19 +125,19 @@ func (w WorkspaceTokens) ReadGoldenFile(ctx context.Context, repository, ref, pa
 
 	// THE TREES FIRST: they say whether the path is there, as what, and at what size, each
 	// an answer of its own, before any content is read.
-	entry, err := w.locate(ctx, tok, base, file.Commit, path)
+	entry, there, err := w.locate(ctx, tok, base, file.Commit, path)
 	if err != nil {
 		return GoldenFile{}, err
 	}
 
-	if entry == nil {
+	if !there {
 		return file, nil
 	}
 
 	switch {
-	case entry.Type != "blob" || (entry.Mode != "100644" && entry.Mode != "100755"):
-		return GoldenFile{}, fmt.Errorf("%w: %s at %s is not a regular file (mode %s), and a clone would hold "+
-			"what it is", ErrFileRefused, boundedText(path), file.Commit, boundedText(entry.Mode))
+	case !entry.regular():
+		return GoldenFile{}, fmt.Errorf("%w: %s at %s is not a regular file, and a clone would hold what it is",
+			ErrFileRefused, boundedText(path), file.Commit)
 	case entry.Size == nil:
 		return GoldenFile{}, fmt.Errorf("%w: github: %s at %s was listed without its size", errNoAnswer,
 			boundedText(path), file.Commit)
@@ -162,6 +162,7 @@ func (w WorkspaceTokens) ReadGoldenFile(ctx context.Context, repository, ref, pa
 	var doc struct {
 		Type     string  `json:"type"`
 		Path     string  `json:"path"`
+		SHA      string  `json:"sha"`
 		Encoding string  `json:"encoding"`
 		Content  *string `json:"content"`
 		Size     *int64  `json:"size"`
@@ -171,7 +172,8 @@ func (w WorkspaceTokens) ReadGoldenFile(ctx context.Context, repository, ref, pa
 	// file under the target's path, and a clone holds the link; an answer without its size or
 	// its content is not an empty file.
 	if err := json.Unmarshal(body, &doc); err != nil || doc.Type != "file" || doc.Path != path ||
-		doc.Encoding != "base64" || doc.Content == nil || doc.Size == nil || *doc.Size != *entry.Size {
+		doc.Encoding != "base64" || doc.Content == nil || doc.Size == nil || *doc.Size != *entry.Size ||
+		doc.SHA != entry.SHA {
 		return GoldenFile{}, fmt.Errorf("%w: %s at %s is not a file GitHub answered whole", errNoAnswer,
 			boundedText(path), file.Commit)
 	}
@@ -286,13 +288,16 @@ func (w WorkspaceTokens) exactRef(ctx context.Context, tok RepositoryToken, base
 			return "", fmt.Errorf("%w: github: %s listed an entry it was not asked for", errNoAnswer, operation)
 		}
 
+		if r.Object == nil || !commitSHA.MatchString(r.Object.SHA) || !knownObject[r.Object.Type] {
+			return "", fmt.Errorf("%w: github: %s listed a ref without what it names", errNoAnswer, operation)
+		}
+
 		if r.Ref != "refs/"+name {
 			continue
 		}
 
-		if found != nil || r.Object == nil {
-			return "", fmt.Errorf("%w: github: %s was answered twice, or without what it names", errNoAnswer,
-				operation)
+		if found != nil {
+			return "", fmt.Errorf("%w: github: %s was answered twice", errNoAnswer, operation)
 		}
 
 		found = r.Object
@@ -305,19 +310,20 @@ func (w WorkspaceTokens) exactRef(ctx context.Context, tok RepositoryToken, base
 	return w.peel(ctx, tok, base, *found)
 }
 
+// knownObject is every kind of object git has.
+var knownObject = map[string]bool{"commit": true, "tag": true, "tree": true, "blob": true}
+
 // gitObject is what a ref or a tag names.
 type gitObject struct {
 	SHA  string `json:"sha"`
 	Type string `json:"type"`
 }
 
-// peel is the commit obj is or, for an annotated tag, names: a tag of a tag, or of anything
-// but a commit, is could-not-tell.
+// peel is the commit obj is or, for an annotated tag, names. obj is one exactRef held to a
+// whole name and a kind git has. A ref or a tag naming anything but a commit, a tag of a tag
+// included, is ErrRefRefused, a fact of the repository; a tag not answered whole is
+// could-not-tell.
 func (w WorkspaceTokens) peel(ctx context.Context, tok RepositoryToken, base string, obj gitObject) (string, error) {
-	if !commitSHA.MatchString(obj.SHA) {
-		return "", fmt.Errorf("%w: github: a ref named no whole object", errNoAnswer)
-	}
-
 	switch obj.Type {
 	case "commit":
 		return obj.SHA, nil
@@ -343,7 +349,7 @@ func (w WorkspaceTokens) peel(ctx context.Context, tok RepositoryToken, base str
 	}
 
 	if err := json.Unmarshal(body, &tag); err != nil || tag.SHA != obj.SHA || tag.Object == nil ||
-		!commitSHA.MatchString(tag.Object.SHA) {
+		!commitSHA.MatchString(tag.Object.SHA) || !knownObject[tag.Object.Type] {
 		return "", fmt.Errorf("%w: github: %s was not answered whole", errNoAnswer, operation)
 	}
 
@@ -364,13 +370,27 @@ type treeEntry struct {
 	Size *int64 `json:"size,omitempty"`
 }
 
-// locate is the entry commit's trees hold at path, or nil once they prove it holds none: the
-// same token reading the same repository, so a tree read is the repository answering, and a
-// tree that lacks a part of the path is the proof. A part before the last that is there but
-// is no directory (a link a clone would follow, a submodule), and anything GitHub does not
-// answer plainly, are could-not-tell.
-func (w WorkspaceTokens) locate(ctx context.Context, tok RepositoryToken, base, commit, path string) (*treeEntry,
-	error,
+// regular is a regular file, executable or not.
+func (e treeEntry) regular() bool {
+	return e.Type == "blob" && (e.Mode == "100644" || e.Mode == "100755")
+}
+
+// directory is a directory.
+func (e treeEntry) directory() bool { return e.Type == "tree" && e.Mode == "040000" }
+
+// known is a kind of entry git has: a directory, a regular file, a link or a submodule.
+func (e treeEntry) known() bool {
+	return e.regular() || e.directory() || (e.Type == "blob" && e.Mode == "120000") ||
+		(e.Type == "commit" && e.Mode == "160000")
+}
+
+// locate is the entry commit's trees hold at path, and whether they hold one: the same token
+// reading the same repository, so a tree read is the repository answering, and a tree that
+// lacks a part of the path, or holds a regular file where a directory would be, is the proof
+// there is none. A part before the last that is a link a clone would follow or a submodule is
+// ErrFileRefused; anything GitHub does not answer plainly is could-not-tell.
+func (w WorkspaceTokens) locate(ctx context.Context, tok RepositoryToken, base, commit, path string) (treeEntry,
+	bool, error,
 ) {
 	tree := commit
 	parts := strings.Split(path, "/")
@@ -378,42 +398,29 @@ func (w WorkspaceTokens) locate(ctx context.Context, tok RepositoryToken, base, 
 	for i, part := range parts {
 		entries, err := w.readTree(ctx, tok, base, tree)
 		if err != nil {
-			return nil, err
+			return treeEntry{}, false, err
 		}
 
-		var found *treeEntry
-
-		for j := range entries {
-			if entries[j].Path != part {
-				continue
-			}
-
-			if found != nil {
-				return nil, fmt.Errorf("%w: github: a tree at %s names %s twice", errNoAnswer, commit,
-					boundedText(part))
-			}
-
-			found = &entries[j]
-		}
+		j := slices.IndexFunc(entries, func(e treeEntry) bool { return e.Path == part })
 
 		switch {
-		case found == nil:
-			return nil, nil
+		case j < 0:
+			return treeEntry{}, false, nil
 		case i == len(parts)-1:
-			return found, nil
-		case found.Type == "tree" && found.Mode == "040000":
-		case found.Type == "blob" && (found.Mode == "100644" || found.Mode == "100755"):
+			return entries[j], true, nil
+		case entries[j].directory():
+		case entries[j].regular():
 			// A CLONE HOLDS NOTHING UNDER A REGULAR FILE.
-			return nil, nil
+			return treeEntry{}, false, nil
 		default:
-			return nil, fmt.Errorf("%w: %s at %s is a link or a submodule (mode %s), and a golden's declaration "+
-				"is read at its own path", ErrFileRefused, boundedText(part), commit, boundedText(found.Mode))
+			return treeEntry{}, false, fmt.Errorf("%w: %s at %s is a link or a submodule, and a golden's "+
+				"declaration is read at its own path", ErrFileRefused, boundedText(part), commit)
 		}
 
-		tree = found.SHA
+		tree = entries[j].SHA
 	}
 
-	return nil, nil
+	return treeEntry{}, false, fmt.Errorf("%w: github: %s names no file", errNoAnswer, boundedText(path))
 }
 
 // readTree is one git tree's entries, whole.
@@ -442,11 +449,17 @@ func (w WorkspaceTokens) readTree(ctx context.Context, tok RepositoryToken, base
 
 	// THE SHA ASKED IS THE SHA ANSWERED, a commit's included: asked for a commit's tree, GitHub
 	// answers with the commit's sha, not its tree's (measured 2026-12-03 on two repositories).
-	// AN ENTRY THAT DOES NOT NAME ITSELF WHOLE proves nothing absent.
+	// AN ENTRY THAT DOES NOT NAME ITSELF WHOLE proves nothing absent: one part of a path, named
+	// once in its tree, of a kind git has, by a whole object name.
+	seen := make(map[string]bool, len(*doc.Tree))
+
 	for _, e := range *doc.Tree {
-		if e.Path == "" || e.Mode == "" || e.Type == "" || !commitSHA.MatchString(e.SHA) {
+		if e.Path == "" || e.Path == "." || e.Path == ".." || strings.Contains(e.Path, "/") || seen[e.Path] ||
+			!e.known() || !commitSHA.MatchString(e.SHA) {
 			return nil, fmt.Errorf("%w: github: %s listed an entry that is not one", errNoAnswer, operation)
 		}
+
+		seen[e.Path] = true
 	}
 
 	return *doc.Tree, nil
