@@ -38,6 +38,12 @@ type GoldenBuildRequest struct {
 	// Memory is the guest's memory; a restore runs at exactly this shape.
 	Memory      config.ByteSize
 	RequestedBy string
+	// Network is the default network of every workspace created from a repository's
+	// golden without naming its own (#1013): recorded with the golden and never changed,
+	// so a create reads it outside its own transaction. The caller held it to the
+	// configured one; nil declares none. A browser golden names none: its sessions take
+	// no workspace's network.
+	Network *workspace.Network
 }
 
 // RequestGoldenBuild places and charges a golden-build compute and records the
@@ -78,6 +84,11 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 		}
 
 		req.Scope = workspace.BrowserScope(req.Image)
+
+		if req.Network != nil {
+			return workspace.Golden{}, workspace.Compute{}, fmt.Errorf("%w: a browser golden declares no "+
+				"workspace's network", ErrWorkspaceRefused)
+		}
 	default:
 		return workspace.Golden{}, workspace.Compute{}, fmt.Errorf("%w: a golden of kind %q, which billet does "+
 			"not build", ErrWorkspaceRefused, req.Kind)
@@ -86,6 +97,20 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 	if strings.TrimSpace(req.RequestedBy) == "" {
 		return workspace.Golden{}, workspace.Compute{}, fmt.Errorf("%w: a golden build names who asked for it",
 			ErrWorkspaceRefused)
+	}
+
+	var network string
+
+	if req.Network != nil {
+		if err := req.Network.Check(); err != nil {
+			return workspace.Golden{}, workspace.Compute{}, fmt.Errorf("%w: the golden's network: %w",
+				ErrWorkspaceRefused, err)
+		}
+
+		var err error
+		if network, err = req.Network.Encode(); err != nil {
+			return workspace.Golden{}, workspace.Compute{}, err
+		}
 	}
 
 	var golden workspace.Golden
@@ -148,13 +173,14 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 			Memory:   req.Memory,
 			Provider: provider, BuilderCompute: computeID, Node: node, StoreID: chosen.store,
 			Snapshot: goldenID, State: workspace.GoldenBuilding, RequestedBy: req.RequestedBy, CreatedAt: now,
+			Network: network,
 		}
 
 		if err := q.InsertGolden(ctx, ledgerdb.InsertGoldenParams{
 			ID: golden.ID, Scope: golden.Scope, Image: golden.Image, Vcpu: int64(golden.VCPU),
 			Memory: int64(golden.Memory), Provider: string(golden.Provider), BuilderCompute: computeID,
 			Node: node, StoreID: golden.StoreID, Snapshot: golden.Snapshot, RequestedBy: golden.RequestedBy,
-			CreatedAt: now, RepositoryID: golden.RepositoryID, Kind: string(golden.Kind),
+			CreatedAt: now, RepositoryID: golden.RepositoryID, Kind: string(golden.Kind), Network: golden.Network,
 		}); err != nil {
 			return fmt.Errorf("alloc: record golden of %s: %w", req.Scope, err)
 		}
@@ -624,7 +650,7 @@ func goldenFrom(r ledgerdb.Golden) workspace.Golden {
 		Provider: config.ProviderKind(r.Provider), BuilderCompute: r.BuilderCompute, Node: r.Node,
 		StoreID: r.StoreID, Snapshot: r.Snapshot, State: workspace.GoldenState(r.State), Shared: r.Shared == 1,
 		RequestedBy: r.RequestedBy, CreatedAt: r.CreatedAt, PublishedAt: r.PublishedAt,
-		RetiredAt: r.RetiredAt, RemovedAt: r.RemovedAt, Detail: r.Detail,
+		RetiredAt: r.RetiredAt, RemovedAt: r.RemovedAt, Detail: r.Detail, Network: r.Network,
 		Evidence: workspace.GoldenEvidence{
 			Deployment: r.Deployment, Builder: r.BuilderCompute, Scope: r.Scope, Disk: r.Disk,
 			Fingerprint: r.Fingerprint, Record: r.RecordDigest, State: r.StateDigest, Memory: r.MemoryDigest,

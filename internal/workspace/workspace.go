@@ -617,7 +617,12 @@ type Golden struct {
 	State          GoldenState
 	// Shared says the golden was made fetchable through its store; until it is, only
 	// a host holding a copy restores it.
-	Shared      bool
+	Shared bool
+	// Network is the default network of every workspace created from it that names none
+	// of its own (#1013), as the ledger records it (ParseNetwork reads it): written once,
+	// when the build is asked for, and never changed. Empty declares none, and such a
+	// golden's workspaces take server.workspaces.network.
+	Network     string
 	RequestedBy string
 	CreatedAt   string
 	PublishedAt string

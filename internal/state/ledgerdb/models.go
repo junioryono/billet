@@ -202,6 +202,7 @@ type Golden struct {
 	Detail         string
 	RepositoryID   int64
 	Kind           string
+	Network        string
 }
 
 type GoldenCopy struct {

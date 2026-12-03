@@ -1,4 +1,4 @@
--- migration 114: application embed origins
+-- migration 115: application embed origins
 --
 -- THE SITES THAT MAY FRAME AN APPLICATION'S LIVE VIEW (#1026, ADR-050). The edge serves
 -- a browser session's viewer page to anyone, since its one credential is the token a
