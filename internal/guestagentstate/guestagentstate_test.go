@@ -253,19 +253,26 @@ func TestReadRecordSaysOnlyWhatItCanRead(t *testing.T) {
 	}
 
 	for name, c := range cases {
-		state, event, at := ReadRecord(writeRecord(t, c.body))
-		if got := (read{state, event, at}); got != c.want {
+		rec := ReadRecord(writeRecord(t, c.body))
+		if got := (read{rec.State, rec.Event, rec.At}); got != c.want {
 			t.Errorf("%s: ReadRecord = %+v, want %+v", name, got, c.want)
 		}
 
 		// WHATEVER IT READ IS AN ANSWER Check TAKES.
-		if err := (Answer{Session: SessionUp, State: state, Event: event, At: at}).Check(); err != nil {
+		if err := (Answer{Session: SessionUp, State: rec.State, Event: rec.Event, At: rec.At}).Check(); err != nil {
 			t.Errorf("%s: the record read makes an answer Check refuses: %v", name, err)
 		}
 	}
 
-	if state, _, _ := ReadRecord(filepath.Join(t.TempDir(), "state.json")); state != StateNone {
-		t.Errorf("no record: ReadRecord = %s, want %s", state, StateNone)
+	if rec := ReadRecord(filepath.Join(t.TempDir(), "state.json")); rec.State != StateNone {
+		t.Errorf("no record: ReadRecord = %s, want %s", rec.State, StateNone)
+	}
+
+	// ITS ATTEMPT IS READ BESIDE IT, which the service answers it only for.
+	attempt := strings.Repeat("ab", 16)
+	if rec := ReadRecord(writeRecord(t, `{"state":"finished","attempt":"`+attempt+`"}`)); rec.Attempt != attempt ||
+		rec.State != StateFinished {
+		t.Errorf("a record's attempt read as %+v", rec)
 	}
 }
 
@@ -286,8 +293,8 @@ func TestReadRecordFollowsNoLinkAndWaitsOnNoFIFO(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if state, _, _ := ReadRecord(link); state != StateUnknown {
-		t.Errorf("a link in the record's place: ReadRecord = %s, want %s", state, StateUnknown)
+	if rec := ReadRecord(link); rec.State != StateUnknown {
+		t.Errorf("a link in the record's place: ReadRecord = %s, want %s", rec.State, StateUnknown)
 	}
 
 	fifo := filepath.Join(dir, "fifo.json")
@@ -298,8 +305,7 @@ func TestReadRecordFollowsNoLinkAndWaitsOnNoFIFO(t *testing.T) {
 	done := make(chan State, 1)
 
 	go func() {
-		state, _, _ := ReadRecord(fifo)
-		done <- state
+		done <- ReadRecord(fifo).State
 	}()
 
 	select {
@@ -311,7 +317,7 @@ func TestReadRecordFollowsNoLinkAndWaitsOnNoFIFO(t *testing.T) {
 		t.Fatal("ReadRecord waited on a FIFO")
 	}
 
-	if state, _, _ := ReadRecord(dir); state != StateUnknown {
-		t.Errorf("a directory in the record's place: ReadRecord = %s, want %s", state, StateUnknown)
+	if rec := ReadRecord(dir); rec.State != StateUnknown {
+		t.Errorf("a directory in the record's place: ReadRecord = %s, want %s", rec.State, StateUnknown)
 	}
 }

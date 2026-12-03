@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -146,8 +147,10 @@ func (p *stallingProvider) DialGuest(context.Context, string, int) (io.ReadWrite
 // slowStream is a guest's connection whose write succeeds only after took, as one that
 // finishes exactly as its deadline passes would.
 type slowStream struct {
-	took   time.Duration
-	closed bool
+	took time.Duration
+	// closed is set by whichever close comes first, the deadline's own goroutine's or the
+	// write's refusal: atomic, since nothing orders the two.
+	closed atomic.Bool
 }
 
 func (s *slowStream) Read([]byte) (int, error) { return 0, io.EOF }
@@ -159,7 +162,7 @@ func (s *slowStream) Write(p []byte) (int, error) {
 }
 
 func (s *slowStream) Close() error {
-	s.closed = true
+	s.closed.Store(true)
 
 	return nil
 }
@@ -176,13 +179,13 @@ func TestAnAgentStateRequestWrittenAtItsDeadlineIsRefused(t *testing.T) {
 			t.Error("a write that finished at its deadline was accepted")
 		}
 
-		if !s.closed {
+		if !s.closed.Load() {
 			t.Error("the stream of a write past its deadline was left open")
 		}
 
 		on := &slowStream{took: agentAskBound - time.Millisecond}
-		if err := askAgentState(t.Context(), on); err != nil || on.closed {
-			t.Errorf("a write in time was refused (%v) or closed (%t)", err, on.closed)
+		if err := askAgentState(t.Context(), on); err != nil || on.closed.Load() {
+			t.Errorf("a write in time was refused (%v) or closed (%t)", err, on.closed.Load())
 		}
 	})
 }

@@ -19,11 +19,22 @@ type record struct {
 	Event   string `json:"event"`
 	Message string `json:"message"`
 	Session string `json:"session"`
+	Attempt string `json:"attempt"`
 	At      string `json:"at"`
 }
 
 // recordMembers are the record's members, as the hooks' writer spells them.
-var recordMembers = map[string]bool{"state": true, "event": true, "message": true, "session": true, "at": true}
+var recordMembers = map[string]bool{"state": true, "event": true, "message": true, "session": true,
+	"attempt": true, "at": true}
+
+// Record is the hooks' record in an answer's words, and the attempt of the agent's start it
+// was made under, which the service answers it only for.
+type Record struct {
+	State   State
+	Event   string
+	At      string
+	Attempt string
+}
 
 // ReadRecord is what the hooks' record at path says, in an answer's words: StateNone when
 // there is no record, StateUnknown when there is one this cannot read (not a regular file
@@ -33,24 +44,24 @@ var recordMembers = map[string]bool{"state": true, "event": true, "message": tru
 // THROUGH THE ONE OPEN THAT OPENS NO DEVICE AND WAITS ON NO FIFO (regularfile), with no
 // link followed at the record's name: its directory is the agent's account's, which could
 // put any of those in its place, and root reads it.
-func ReadRecord(path string) (State, string, string) {
+func ReadRecord(path string) Record {
 	raw, err := readRegular(path)
 
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return StateNone, "", ""
+		return Record{State: StateNone}
 	case err != nil:
-		return StateUnknown, "", ""
+		return Record{State: StateUnknown}
 	}
 
 	r, ok := decodeRecord(raw)
 	if !ok {
-		return StateUnknown, "", ""
+		return Record{State: StateUnknown}
 	}
 
 	state := State(r.State)
 	if state != StateWorking && state != StateWaiting && state != StateFinished {
-		return StateUnknown, "", ""
+		return Record{State: StateUnknown}
 	}
 
 	event := r.Event
@@ -68,7 +79,7 @@ func ReadRecord(path string) (State, string, string) {
 		}
 	}
 
-	return state, event, at
+	return Record{State: state, Event: event, At: at, Attempt: r.Attempt}
 }
 
 // decodeRecord is raw as exactly one record: one object naming only a record's members,

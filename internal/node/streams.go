@@ -203,8 +203,13 @@ func askAgentState(ctx context.Context, stream io.ReadWriteCloser) error {
 	if stopped := stop(); !stopped || ctx.Err() != nil || !time.Now().Before(deadline) {
 		_ = stream.Close()
 
-		return fmt.Errorf("the request was written as the open ended: %w", errors.Join(context.Cause(ctx),
-			context.DeadlineExceeded))
+		// THE OPEN'S OWN REASON when it ended, and the deadline's when only the clock says so.
+		why := context.Cause(ctx)
+		if why == nil {
+			why = context.DeadlineExceeded
+		}
+
+		return fmt.Errorf("the request was written as the open ended: %w", why)
 	}
 
 	return nil

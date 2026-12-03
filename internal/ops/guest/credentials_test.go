@@ -589,7 +589,7 @@ func TestTheAgentsStartScattersItsPIDFirst(t *testing.T) {
 	body, _, _ = strings.Cut(body, "\n}\n")
 
 	scatter, start := strings.Index(body, "scatterPID(scatterCtx, procSysKernel)"),
-		strings.Index(body, "startAgentSession(ctx, c, account, environment)")
+		strings.Index(body, "startAgentSession(ctx, c, account, environment, attempt)")
 	if scatter < 0 || start < 0 || scatter > start {
 		t.Errorf("agentStart does not scatter its pid before it starts the agent (at %d, start at %d)", scatter, start)
 	}
@@ -620,14 +620,13 @@ func TestAReportRecordsTheGuestsWordAndNeverFails(t *testing.T) {
 	env.Stdin = strings.NewReader(`{"hook_event_name":"Notification","message":"needs you\n` + long +
 		`","session_id":"0f6c2b8e-3a4d-4c1e-9b7a-2d5e8f1a6c3b"}`)
 
-	// THE START REQUEST, root's alone in a guest, which names the agent's conversation.
-	started := func(_ string, c *agentStartConfig) error {
-		c.conversation = "0f6c2b8e-3a4d-4c1e-9b7a-2d5e8f1a6c3b"
-
-		return nil
+	// THE ATTEMPT ITS START GAVE THE AGENT'S ENVIRONMENT, and the conversation it named.
+	env.Getenv = func(k string) string {
+		return map[string]string{envAgentAttempt: strings.Repeat("ab", 16),
+			envAgentConversation: "0f6c2b8e-3a4d-4c1e-9b7a-2d5e8f1a6c3b"}[k]
 	}
 
-	if err := report(env, []string{"waiting", "--state", dir}, started); err != nil {
+	if err := Run(t.Context(), env, []string{"agent", "report", "waiting", "--state", dir}); err != nil {
 		t.Fatalf("report: %v", err)
 	}
 

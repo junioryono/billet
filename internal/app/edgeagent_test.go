@@ -167,18 +167,17 @@ func (p *blockingPlane) OpenNodeStream(context.Context, string, nodeapi.StreamOp
 		return nil, fmt.Errorf("x: %w", nodeplane.ErrNoNode)
 	}
 
-	near, far := net.Pipe()
-
-	go func() {
-		defer far.Close()
-
-		if _, err := io.WriteString(far, p.answer); err != nil {
-			return
-		}
-	}()
-
-	return near, nil
+	// AN ANSWER ALREADY THERE, readable however the read closes the stream: the read finds a
+	// good answer every time, so only the deadline's own check can make it nobody's.
+	return preloaded{strings.NewReader(p.answer)}, nil
 }
+
+// preloaded is a stream whose whole answer is waiting, which a close does not take away.
+type preloaded struct{ *strings.Reader }
+
+func (preloaded) Write(p []byte) (int, error) { return len(p), nil }
+
+func (preloaded) Close() error { return nil }
 
 func (p *blockingPlane) opened() int {
 	p.mu.Lock()
