@@ -81,7 +81,11 @@ func parseTrashClaim(name string) (string, string, string, bool) {
 	}
 
 	tag, rest, ok := strings.Cut(rest, "-")
-	if !ok || len(tag) != 16 {
+	if !ok || len(tag) != 16 || strings.ToLower(tag) != tag {
+		return "", "", "", false
+	}
+
+	if _, err := hex.DecodeString(tag); err != nil {
 		return "", "", "", false
 	}
 
@@ -116,6 +120,29 @@ func claimedIn(names []string, original string) bool {
 
 		return ok && of == original
 	})
+}
+
+// claimCarries reports whether any purge's claim of the clone name in the pool listing images
+// carries generation, by each claim's own listing: a claim that no longer carries it (one a
+// return cut short left, unmarked) holds nothing of it. A listing that cannot be read is
+// could-not-tell.
+func (c *Client) claimCarries(ctx context.Context, images []string, name, generation string) (bool, error) {
+	for _, image := range images {
+		if _, _, of, ok := parseTrashClaim(image); !ok || of != name {
+			continue
+		}
+
+		snaps, err := c.claimSnapshots(ctx, c.cfg.CachePool+"/"+image)
+		if err != nil {
+			return false, err
+		}
+
+		if slices.ContainsFunc(snaps, func(s claimSnapshot) bool { return s.Name == generation }) {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 // checkTrashEntryID refuses an id that could be read as something other than one trash entry.
@@ -199,6 +226,15 @@ func (c *Client) settleCarriedGenerations(ctx context.Context, name, id string) 
 		return false, err
 	}
 
+	// A RETURNED CLAIM'S NAME ENCODES THE ENTRY IT WAS: listed for another id, it is another
+	// image under that name, a person's.
+	if checkBuilderClone(name) != nil {
+		if _, claimed, _, _ := parseTrashClaim(name); claimed != id {
+			return false, fmt.Errorf("ceph: %s is listed for the trash entry %s, not the one its name says, so it "+
+				"is %w", bounded(name), bounded(id), errNotACapture)
+		}
+	}
+
 	pool := c.cfg.CachePool
 
 	snaps, err := c.claimSnapshots(ctx, "-p", pool, "--image-id", id)
@@ -228,7 +264,12 @@ func (c *Client) settleCarriedGenerations(ctx context.Context, name, id string) 
 	// this one learns.
 	c.claimsUnsettled.Store(true)
 
-	err = c.rbdCmdWithin(ctx, PurgeTimeout, "trash", "restore", "-p", pool, "--image-id", id, "--image", claim)
+	// THE RESTORE AND ITS MARK AS ONE PAIR, on a context of their own: a pass that ends between
+	// them would leave a claim with no mark, which recovery leaves for a person.
+	pair, cancel := context.WithTimeout(context.WithoutCancel(ctx), PurgeTimeout)
+	defer cancel()
+
+	err = c.rbdCmdWithin(pair, PurgeTimeout, "trash", "restore", "-p", pool, "--image-id", id, "--image", claim)
 
 	switch {
 	case exitedWith(err, enoent):
@@ -238,11 +279,11 @@ func (c *Client) settleCarriedGenerations(ctx context.Context, name, id string) 
 		return false, fmt.Errorf("ceph: claim %s (%s/%s) from the trash: %w", name, pool, id, err)
 	}
 
-	// MARKED BEFORE ANYTHING ELSE, or returned at once: a claim with no mark is one recovery
-	// leaves for a person.
-	if _, err := c.rbdCmd(ctx, false, "image-meta", "set", handle, claimActiveKey, "active"); err != nil {
-		return false, errors.Join(fmt.Errorf("ceph: mark the claim %s: %w", handle, err),
-			c.rbdCmdWithin(ctx, PurgeTimeout, noBlocklist("trash", "mv", handle)...))
+	// MARKED BEFORE ANYTHING ELSE. A mark that fails stays in the pool, never the trash: it may
+	// have landed, and a marked claim a person restores from the trash would be taken for this
+	// client's. In the pool, recovery finishes it if it is marked and says it if it is not.
+	if _, err := c.rbdCmd(pair, false, noBlocklist("image-meta", "set", handle, claimActiveKey, "active")...); err != nil {
+		return false, fmt.Errorf("ceph: mark the claim %s, which stays in the pool: %w", handle, err)
 	}
 
 	if err := c.finishTrashClaim(ctx, claim, id); err != nil {
@@ -333,13 +374,21 @@ func (c *Client) finishTrashClaim(ctx context.Context, claim, id string) error {
 
 // returnToTrash takes a claim's active mark off and moves it to the trash under its claim's name.
 // THE MARK FIRST, so nothing a person restores from the trash carries it.
+//
+// AS ONE PAIR, on a context of its own, and a move that fails marks it again: an unmarked claim in
+// the pool is one recovery leaves for a person.
 func (c *Client) returnToTrash(ctx context.Context, handle string) error {
-	if _, err := c.rbdCmd(ctx, false, "image-meta", "remove", handle, claimActiveKey); err != nil {
+	pair, cancel := context.WithTimeout(context.WithoutCancel(ctx), PurgeTimeout)
+	defer cancel()
+
+	if _, err := c.rbdCmd(pair, false, noBlocklist("image-meta", "remove", handle, claimActiveKey)...); err != nil {
 		return fmt.Errorf("ceph: unmark the claim %s: %w", handle, err)
 	}
 
-	if err := c.rbdCmdWithin(ctx, PurgeTimeout, noBlocklist("trash", "mv", handle)...); err != nil {
-		return fmt.Errorf("ceph: move the claim %s back to the trash: %w", handle, err)
+	if err := c.rbdCmdWithin(pair, PurgeTimeout, noBlocklist("trash", "mv", handle)...); err != nil {
+		_, markErr := c.rbdCmd(pair, false, noBlocklist("image-meta", "set", handle, claimActiveKey, "active")...)
+
+		return errors.Join(fmt.Errorf("ceph: move the claim %s back to the trash: %w", handle, err), markErr)
 	}
 
 	return nil
@@ -381,11 +430,16 @@ func (c *Client) finishOwnTrashClaims(ctx context.Context) []error {
 	var (
 		failures []error
 		left     bool
+		reported = map[string]bool{}
 	)
+
+	// A NAME SAID BEFORE AND NO LONGER IN THE POOL IS FORGOTTEN, so a later claim under it is
+	// said again if it must be.
+	defer func() { c.claimsReported = reported }()
 
 	for _, name := range names {
 		id, _, ok := c.ownTrashClaim(name)
-		if !ok || c.claimsReported[name] {
+		if !ok {
 			continue
 		}
 
@@ -403,12 +457,14 @@ func (c *Client) finishOwnTrashClaims(ctx context.Context) []error {
 
 		left = true
 
+		// SAID ONCE: a claim left for a person is asked about every pass, and reported only
+		// the first time.
 		if errors.Is(err, errClaimForAPerson) {
-			if c.claimsReported == nil {
-				c.claimsReported = map[string]bool{}
-			}
+			reported[name] = true
 
-			c.claimsReported[name] = true
+			if c.claimsReported[name] {
+				continue
+			}
 		}
 
 		failures = append(failures, err)

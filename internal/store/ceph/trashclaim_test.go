@@ -36,6 +36,8 @@ type claimFake struct {
 	meta map[string]map[string]string
 	// infoUnread answers that many `info` calls with something that is not json.
 	infoUnread int
+	// markLostAnswers makes that many `image-meta set` calls land and then answer an error.
+	markLostAnswers int
 }
 
 func newClaimFake() *claimFake {
@@ -100,6 +102,12 @@ func (f *claimFake) run(_ context.Context, _ string, args []string) ([]byte, err
 			}
 
 			f.meta[id][args[len(args)-2]] = args[len(args)-1]
+
+			if f.markLostAnswers > 0 {
+				f.markLostAnswers--
+
+				return nil, exitError(110, "rbd: setting metadata failed: (110) Connection timed out")
+			}
 
 			return nil, nil
 		case "remove":
@@ -321,6 +329,14 @@ func TestABuildersCloneCarryingItsGenerationIsPurged(t *testing.T) {
 		t.Fatalf("left in the trash %v and the pool %v", f.trash, f.pool)
 	}
 
+	// ITS MARK SET AND TAKEN OFF WITHOUT BLOCKLISTING A LOCK'S HOLDER, which would fence every
+	// mapped disk on the host.
+	for _, verb := range []string{"set", "remove"} {
+		if !f.ran("--rbd_blocklist_on_break_lock", "false", "image-meta", verb) {
+			t.Fatalf("the claim's mark was %sed without --rbd_blocklist_on_break_lock false: %q", verb, f.calls)
+		}
+	}
+
 	if !f.ran("trash", "restore") || !f.ran("snap", "rm", "billet-cache/"+c.trashClaimName(claimID, claimBuilder)+"@"+claimGen) {
 		t.Fatalf("the entry was not claimed and its generation removed by name: %q", f.calls)
 	}
@@ -475,15 +491,13 @@ func TestAClaimThatIsNotItsEntryIsLeft(t *testing.T) {
 		t.Fatalf("a claim that is not its entry left the pool: %v", f.pool)
 	}
 
-	// SAID ONCE: the next pass does not ask about it again.
-	f.calls = nil
-
+	// SAID ONCE: the next pass asks again, and says nothing of it.
 	if _, err := c.PurgeTrash(t.Context()); err != nil {
 		t.Fatalf("the next pass = %v, want the claim said once and left", err)
 	}
 
-	if f.ran("info") {
-		t.Fatalf("the next pass asked about a claim already said: %q", f.calls)
+	if _, ok := f.pool[claim]; !ok || f.ran("snap", "rm") {
+		t.Fatalf("the next pass changed a claim that is not its entry: pool %v, calls %q", f.pool, f.calls)
 	}
 }
 
@@ -760,5 +774,122 @@ func TestAClaimThatRoundTripsWhileAbsenceIsReadIsCaught(t *testing.T) {
 
 	if trashLists != 2 {
 		t.Fatalf("the trash was listed %d times, want the absence proof's two listings", trashLists)
+	}
+}
+
+// A MARK THAT LANDED AND LOST ITS ANSWER STAYS IN THE POOL, NEVER THE TRASH (#1282): a marked claim
+// a person restores from the trash would be taken for this client's. The next pass finishes it.
+func TestAMarkWhoseAnswerIsLostStaysInThePool(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	f.trash[claimID] = claimBuilder
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.markLostAnswers = 1
+
+	c := claimClient(t, f, claimOwner)
+
+	if _, err := c.PurgeTrash(t.Context()); err == nil {
+		t.Fatal("a claim whose mark lost its answer was settled")
+	}
+
+	if _, ok := f.pool[c.trashClaimName(claimID, claimBuilder)]; !ok || f.ran("trash", "mv") {
+		t.Fatalf("a claim whose mark lost its answer left the pool: pool %v, trash %v", f.pool, f.trash)
+	}
+
+	n, err := c.PurgeTrash(t.Context())
+	if err != nil || n != 1 || len(f.pool) != 0 || len(f.trash) != 0 {
+		t.Fatalf("the next pass = %d, %v, pool %v, trash %v, want the marked claim finished and purged", n, err,
+			f.pool, f.trash)
+	}
+}
+
+// A RETURNED CLAIM LISTED FOR ANOTHER ID IS NOT SETTLED (#1282): its name encodes the entry it was,
+// so under another id it is another image, a person's.
+func TestAClaimListedForAnotherIDIsNotSettled(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	c := claimClient(t, f, claimOwner)
+
+	f.trash["ffffffffffffff"] = c.trashClaimName(claimID, claimBuilder)
+	f.snaps["ffffffffffffff"] = map[string]string{claimGen: "user"}
+
+	if _, err := c.PurgeTrash(t.Context()); err == nil {
+		t.Fatal("a claim listed for another id was settled without a word")
+	}
+
+	if f.ran("trash", "restore") || f.ran("snap", "rm") {
+		t.Fatalf("a claim listed for another id was claimed: %q", f.calls)
+	}
+}
+
+// A SETTLEMENT REFUSED BY A PASS IS NOT ASKED AGAIN AT THE NEXT REMOVAL (#1282), through the purge
+// that sets the hold.
+func TestAPurgeHoldsARefusedSettlementByTheHour(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	f.trash[claimID] = claimBuilder
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.children[claimID+"@"+claimGen] = 1
+
+	c := claimClient(t, f, claimOwner)
+
+	if _, err := c.PurgeTrash(t.Context()); err == nil {
+		t.Fatal("a settlement a child refused was not reported")
+	}
+
+	c.cacheRemovals.Add(1)
+	f.calls = nil
+
+	if _, err := c.PurgeTrash(t.Context()); err != nil {
+		t.Fatalf("the next pass = %v, want the entry held", err)
+	}
+
+	if f.ran("trash", "restore") || f.ran("trash", "rm") {
+		t.Fatalf("a refused settlement was asked again at the next removal: %q", f.calls)
+	}
+}
+
+// A MARKED CLAIM WHOSE info RECOVERY CANNOT READ IS FINISHED BY A LATER PASS (#1282): could-not-tell
+// in recovery is asked again, not said once and left.
+func TestRecoveryAsksAgainAfterAnUnreadInfo(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	c := claimClient(t, f, claimOwner)
+
+	f.pool[c.trashClaimName(claimID, claimBuilder)] = claimID
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.meta[claimID] = map[string]string{claimActiveKey: "active"}
+	f.infoUnread = 2
+
+	// SAID EVERY PASS IT CANNOT BE READ: could-not-tell is never one said once and then silent.
+	for attempt := range 2 {
+		if _, err := c.PurgeTrash(t.Context()); err == nil {
+			t.Fatalf("pass %d finished, or said nothing of, a claim whose info it could not read", attempt)
+		}
+	}
+
+	n, err := c.PurgeTrash(t.Context())
+	if err != nil || n != 1 || len(f.pool) != 0 {
+		t.Fatalf("the next pass = %d, %v, pool %v, want the claim finished and purged", n, err, f.pool)
+	}
+}
+
+// A CLAIM IN THE POOL THAT NO LONGER CARRIES THE GENERATION DOES NOT HOLD ITS ABSENCE (#1282): one a
+// return cut short left, unmarked, would otherwise keep the builder's teardown for ever.
+func TestAClaimNotCarryingTheGenerationDoesNotHoldItsAbsence(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	c := claimClient(t, f, claimOwner)
+
+	f.pool[c.trashClaimName(claimID, claimBuilder)] = claimID
+	f.snaps[claimID] = map[string]string{}
+
+	if err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen); err != nil {
+		t.Fatalf("RemoveRootGeneration beside a claim that carries no generation = %v, want it proved absent", err)
 	}
 }

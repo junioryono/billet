@@ -329,8 +329,9 @@ func (c *Client) generationProvedAbsent(ctx context.Context, name, generation st
 			"%w, and the pool's %w", clone, generation, removal, err, listErr)
 	}
 
-	// AND NO PURGE'S CLAIM OF IT (#1282): one in the pool still carries what it carried.
-	if slices.Contains(images, name) || claimedIn(images, name) {
+	// AND NO PURGE'S CLAIM OF IT CARRYING THE GENERATION (#1282).
+	if held, claimErr := c.claimCarries(ctx, images, name, generation); slices.Contains(images, name) || held ||
+		claimErr != nil {
 		return fmt.Errorf("ceph: %s is in the pool and its snapshots could not be listed, so whether %s is gone "+
 			"could not be told: %w", clone, generation, err)
 	}
@@ -360,7 +361,8 @@ func (c *Client) generationProvedAbsent(ctx context.Context, name, generation st
 			generation, listErr)
 	}
 
-	if slices.Contains(again, name) || claimedIn(again, name) {
+	if held, claimErr := c.claimCarries(ctx, again, name, generation); slices.Contains(again, name) || held ||
+		claimErr != nil {
 		return fmt.Errorf("ceph: %s came back into the pool while its absence was read, so whether %s is gone "+
 			"could not be told: %w", clone, generation, err)
 	}

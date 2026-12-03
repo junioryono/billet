@@ -27,9 +27,11 @@ import (
 //     claim's name and unmarked, its generation still the user namespace's (`snap rm` would have
 //     moved it to the trash namespace rather than refuse, measured 2026-12-03).
 //
-// BESIDE A LIVE NODE: the images are named `claimtest-<hex>`, which no node's purge takes (it
-// takes `billet-` names only), so only this test acts on them; the purge's own name check is the
-// unit tests'.
+// BESIDE A LIVE NODE: a builder's clone must be named `billet-<lease>` to be settled, a name every
+// node's purge takes, so the reference node's own purge is a third racer here: before the claim
+// its `trash rm` is refused with 39 as this test's is, and after the claim it may delete the
+// settled entry first, which is counted gone on the trash's listing. The child is `claimtest-`,
+// which no purge takes.
 //
 // Opt-in, as root: BILLET_REAL_CEPH_CAPTURE=1, with BILLET_CEPH_RBD, BILLET_CEPH_IMAGE_POOL,
 // BILLET_CEPH_CACHE_POOL and BILLET_CEPH_USER, as TestARealCapturesGenerationIsRemovedByItsExactName.
@@ -60,18 +62,12 @@ func TestARealTrashedClonesGenerationIsSettledByAClaim(t *testing.T) {
 
 	gen := c.NameGeneration(time.Now())
 
-	// made creates an image of this test's own, registers its removal at once by the id it is
-	// given, and answers its name, its handle and that id.
+	// made creates a builder's clone of this test's own, a fresh lease's, registers its removal
+	// at once by the id it is given, and answers its name, its handle and that id.
 	made := func(t *testing.T) (string, string, string) {
 		t.Helper()
 
-		suffix := make([]byte, 16)
-		if _, err := rand.Read(suffix); err != nil {
-			t.Fatal(err)
-		}
-
-		name := "claimtest-" + hex.EncodeToString(suffix)
-		image := cfg.CachePool + "/" + name
+		name, image := realBuilderClone(t, cfg.CachePool)
 
 		must("create", image, "--size", "64M", "--image-feature", "layering,exclusive-lock,object-map,fast-diff")
 
@@ -101,15 +97,20 @@ func TestARealTrashedClonesGenerationIsSettledByAClaim(t *testing.T) {
 		// BACK IN THE TRASH UNDER ITS CLAIM'S NAME, CARRYING NOTHING, AND IN THE POOL UNDER NO NAME.
 		claim := c.trashClaimName(id, name)
 
+		// OR ALREADY GONE, deleted by the live node's purge as soon as it carried nothing.
 		entries := realTrashEntries(t.Context(), t, bin, cfg)
-		if !slices.Contains(entries, cacheTrashImage{ID: id, Name: claim}) {
-			t.Fatalf("the settled entry %s is not in the trash under %s: %v", id, claim, entries)
+		listed := slices.ContainsFunc(entries, func(e cacheTrashImage) bool { return e.ID == id })
+
+		if listed && !slices.Contains(entries, cacheTrashImage{ID: id, Name: claim}) {
+			t.Fatalf("the settled entry %s is in the trash, not under %s: %v", id, claim, entries)
 		}
 
-		var left []claimSnapshot
-		if err := json.Unmarshal([]byte(must("--format", "json", "snap", "ls", "--all", "-p", cfg.CachePool,
-			"--image-id", id)), &left); err != nil || len(left) != 0 {
-			t.Fatalf("the settled entry carries %+v (%v), want nothing", left, err)
+		if listed {
+			var left []claimSnapshot
+			if err := json.Unmarshal([]byte(must("--format", "json", "snap", "ls", "--all", "-p", cfg.CachePool,
+				"--image-id", id)), &left); err != nil || len(left) != 0 {
+				t.Fatalf("the settled entry carries %+v (%v), want nothing", left, err)
+			}
 		}
 
 		pool := must("--format", "json", "ls", cfg.CachePool)
@@ -117,7 +118,14 @@ func TestARealTrashedClonesGenerationIsSettledByAClaim(t *testing.T) {
 			t.Fatal("the settled entry is still in the pool")
 		}
 
-		must("trash", "rm", cfg.CachePool+"/"+id)
+		// DELETED BY ITS ID, by this test or, first, by the live node's purge: gone either way, on
+		// the trash's listing.
+		_, rmErr := realRBD(t.Context(), bin, cfg.User, "trash", "rm", cfg.CachePool+"/"+id)
+		if slices.ContainsFunc(realTrashEntries(t.Context(), t, bin, cfg), func(e cacheTrashImage) bool {
+			return e.ID == id
+		}) {
+			t.Fatalf("the settled entry %s is still in the trash after its trash rm (%v)", id, rmErr)
+		}
 	})
 
 	t.Run("a generation a child reads", func(t *testing.T) {
