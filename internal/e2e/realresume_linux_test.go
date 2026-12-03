@@ -575,26 +575,29 @@ func signOutFrom(t *testing.T, ctx context.Context, p provider.Provider, first, 
 	return false
 }
 
-// guestDiagnosis is what a failed run keeps of a guest with an agent (#1037): the agent's
-// version, its tmux sessions, whether its pane is alive and what runs in it, the runner's
-// processes by name and how many agents run, its unit's state fields, the settle's marker,
-// and the names of the agent's debug logs. Never the pane's text, any process's command
-// line, a journal line (whose identifier anything in the unit may claim) or a debug log's
-// contents, any of which may show a sign-in's URL or code or a credential. Each section is
-// bounded in time and size on its own, so one that stalls (a listing on the home's
-// filesystem) loses nothing printed before it. The guest's word.
+// guestDiagnosis is what a failed run keeps of a guest with an agent (#1037), as counts,
+// numbers and fixed words alone, never text the guest wrote: the agent's version number,
+// whether its tmux session is there, its pane's pid and whether it is dead with what status,
+// how many runner processes and agents run, its unit's state fields, the settle marker's
+// deadline and word, and how many debug logs it keeps. Each command's own output beyond that,
+// its errors included, is reduced to its exit status in the guest, since a name, a message or
+// a listing there may show a sign-in's URL or code or a credential. Each line is bounded in
+// time on its own, so one that stalls (a listing on the home's filesystem) loses nothing
+// before it.
 const guestDiagnosis = "" +
-	"diag() { echo \"== $1\"; shift; timeout 20 \"$@\" </dev/null 2>&1 | head -c 4000; }; " +
-	"diag 'claude --version' sudo -u runner /usr/local/bin/claude --version; " +
-	"diag 'tmux ls' sudo -u runner tmux -S /run/billet/agent/tmux.sock ls; " +
-	"diag 'the agent pane, its state' sudo -u runner tmux -S /run/billet/agent/tmux.sock list-panes -t " + agentPane +
-	" -F '#{pane_id} pid=#{pane_pid} dead=#{pane_dead} status=#{pane_dead_status} command=#{pane_current_command}'; " +
-	"diag 'the runner processes, by name' pgrep -l -u runner; " +
-	"diag 'the agents running, counted' pgrep -c -u runner -x claude; " +
-	"diag 'the agent unit' sudo systemctl show billet-guest-coding-agent.service " +
-	"-p ActiveState -p SubState -p Result -p ExecMainStatus -p ExecMainExitTimestamp; " +
-	"diag 'the settle marker' sudo cat /run/billet/agent-settled; " +
-	"diag 'the agent debug logs, named' sudo ls -la --time-style=+%T /var/lib/billet/home/claude/debug"
+	"diag() { label=$1; shift; out=$(timeout 20 \"$@\" </dev/null 2>/dev/null); st=$?; " +
+	"printf '== %s: %s (status %s)\\n' \"$label\" \"$(printf '%s' \"$out\" | tr -cd '0-9a-z=. \\n' | " +
+	"tr '\\n' ' ' | head -c 300)\" \"$st\"; }; " +
+	"diag 'claude version' sh -c '/usr/local/bin/claude --version | grep -oE \"^[0-9][0-9.]*\"'; " +
+	"diag 'agent session there' sudo -u runner tmux -S /run/billet/agent/tmux.sock has-session -t =billet-agent; " +
+	"diag 'agent pane pid dead status' sudo -u runner tmux -S /run/billet/agent/tmux.sock list-panes -t " +
+	agentPane + " -F 'pid=#{pane_pid} dead=#{pane_dead} status=#{pane_dead_status}'; " +
+	"diag 'runner processes' pgrep -c -u runner; " +
+	"diag 'agents running' pgrep -c -u runner -x claude; " +
+	"diag 'agent unit' sh -c 'systemctl show billet-guest-coding-agent.service -p ActiveState -p SubState " +
+	"-p Result -p ExecMainStatus | tr \"[:upper:]\" \"[:lower:]\"'; " +
+	"diag 'settle marker' sh -c 'sudo cat /run/billet/agent-settled | grep -oE \"^[0-9]+( (idle|owed))?$\"'; " +
+	"diag 'debug logs kept' sh -c 'sudo ls /var/lib/billet/home/claude/debug | wc -l'"
 
 const (
 	// agentTmux is the agent's own tmux server, as its account.
