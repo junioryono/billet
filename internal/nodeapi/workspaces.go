@@ -1487,7 +1487,9 @@ func (h GoldenHold) Check() error {
 			return errors.New("an unfit golden build names no reason of the closed set")
 		}
 	default:
-		return fmt.Errorf("a golden build's hold answered %q, which nothing defines", boundedKind(h.State))
+		// NOTHING OF IT IS QUOTED: a poll that carried the build's token is answered with
+		// this, so a state a node got wrong may be anything it held.
+		return errors.New("a golden build's hold answered a state nothing defines")
 	}
 
 	return nil

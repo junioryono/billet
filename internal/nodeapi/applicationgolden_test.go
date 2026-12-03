@@ -106,6 +106,19 @@ func TestAHoldsAnswerIsItsClosedVocabulary(t *testing.T) {
 	}
 }
 
+// A HOLD'S REFUSAL QUOTES NOTHING IT CARRIED (#518): the answer to a poll that carried the
+// build's token, so a state a node got wrong may be the bearer itself.
+func TestAHoldsRefusalQuotesNothing(t *testing.T) {
+	t.Parallel()
+
+	const bearer = "ghs_BEARER-IN-A-STATE"
+
+	err := GoldenHold{State: bearer}.Check()
+	if err == nil || strings.Contains(err.Error(), "BEARER") {
+		t.Errorf("a hold whose state is a bearer: Check = %v, want it refused quoting nothing", err)
+	}
+}
+
 // A CAPTURE CLEARS AT MOST A BUILD'S TOKENS, EACH BY A FINGERPRINT.
 func TestACaptureClearsFingerprintsAlone(t *testing.T) {
 	t.Parallel()
