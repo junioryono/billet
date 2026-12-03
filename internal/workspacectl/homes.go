@@ -74,6 +74,47 @@ var ErrHomeRefused = errors.New("workspacectl: the workspace cannot be given its
 // given one.
 func WithHomes(h Homes) Option { return func(c *Controller) { c.homes = h } }
 
+// recordHome records on workspace id what became of its owner's home when cmp's VMM was
+// proved stopped or suspended (#1316): nothing for a compute that is not a workspace's, or
+// whose stop named no home; too old for a node that settles none; cleared on its guest's
+// word that it settled; its node's reason, held to the closed set, when it did not; and
+// nothing changed when nothing was asked of a guest (no VMM left). A write that fails is
+// logged and nothing more: asked again, the stop finds no VMM to ask, so it could not be
+// recorded later either, and it holds no proof of a stop.
+func (c *Computes) recordHome(ctx context.Context, id string, cmp workspace.Compute, home *nodeapi.HomeDelivery,
+	wire int, res *nodeapi.WorkspaceResult,
+) {
+	if cmp.Kind != workspace.KindWorkspace || home == nil || id == "" || res == nil {
+		return
+	}
+
+	var why string
+
+	switch {
+	case wire < nodeapi.VersionHomeSettle:
+		why = nodeapi.HomeTooOld
+	case res.HomeSettled:
+		why = ""
+	case res.HomeUnsettled != "":
+		why = res.HomeUnsettled
+		if !nodeapi.HomeUnsettledReasons[why] {
+			why = nodeapi.HomeUnanswered
+		}
+	default:
+		return
+	}
+
+	if why != "" {
+		c.log.Warn("a workspace's VMM was stopped without its guest settling its owner's home; what the home holds of "+
+			"its last writes is could-not-tell", "workspace", id, "compute", cmp.ID, "node", cmp.Node, "reason", why)
+	}
+
+	if err := c.ledger.SetHomeUnsettled(ctx, id, why); err != nil {
+		c.log.Warn("what became of a workspace's home at its stop could not be recorded", "workspace", id,
+			"compute", cmp.ID, "reason", why, "error", err)
+	}
+}
+
 // namedHome is the home a destroy of cmp names, nil for none: only a workspace's VMM on a
 // deployment with homes, to a process at the homes' wire. A HINT: the node lets go of what
 // its own record says it attached, whatever the destroy names, so a destroy is never held

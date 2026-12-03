@@ -74,7 +74,7 @@ func (b *backend) Get(ctx context.Context, id string) (workspace.Workspace, erro
 	return workspace.Workspace{}, api.ErrNoWorkspace
 }
 
-func (b *backend) Create(_ context.Context, o api.WorkspaceOwner, repo, name, _, ref, resume string,
+func (b *backend) Create(_ context.Context, o api.WorkspaceOwner, repo, name, _, ref, resume string, _ bool,
 ) (workspace.Workspace, error) {
 	return workspace.Workspace{ID: strings.Repeat("c", 32), OwnerID: o.ID, Owner: o.Login, Repository: repo, Name: name,
 		State: workspace.StateCreating, Ref: ref, Clone: workspace.ClonePending, Conversation: resume,

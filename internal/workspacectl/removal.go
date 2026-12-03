@@ -77,11 +77,15 @@ func (c *Controller) removeSaved(ctx context.Context, ws workspace.Workspace) er
 		return fmt.Errorf("remove workspace %s on %s: %s", ws.ID, cmp.Node, res.Error)
 	}
 
+	// A NODE THAT SETTLED THE HOME FOR THE REMOVAL ended the agent, and on a refusal started
+	// it again, or says it could not (#1316): the refusal says which.
+	settled := home != nil && target.Wire >= nodeapi.VersionHomeSettle
+
 	switch {
 	case res.Workspace.CheckoutUnsaved:
-		return refuse(workspace.RemovalUnsaved)
+		return refuse(agentRefusal(workspace.RemovalUnsaved, settled, res.Workspace.AgentNotRestarted))
 	case res.Workspace.CheckoutUnread:
-		return refuse(workspace.RemovalUnread)
+		return refuse(agentRefusal(workspace.RemovalUnread, settled, res.Workspace.AgentNotRestarted))
 	case !res.Workspace.Stopped:
 		// A STOP REQUESTED IS NOT A STOP PROVED: asked again, which finds the VMM and
 		// freezes its checkout afresh, or finds it gone on this node's own stop.
@@ -93,5 +97,24 @@ func (c *Controller) removeSaved(ctx context.Context, ws workspace.Workspace) er
 	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
 	defer cancel()
 
+	c.recordHome(recordCtx, ws.ID, cmp, home, target.Wire, res.Workspace)
+
 	return c.alloc.DestroySavedStopped(recordCtx, ws.ID, ws.Epoch, cmp.ID, cmp.Epoch)
+}
+
+// agentRefusal is refused as its node answered it for a removal whose home was settled: its
+// coding agent started again, or left stopped (#1316).
+func agentRefusal(refused workspace.RemovalRefusal, settled, notRestarted bool) workspace.RemovalRefusal {
+	switch {
+	case !settled:
+		return refused
+	case refused == workspace.RemovalUnsaved && notRestarted:
+		return workspace.RemovalUnsavedAgentStopped
+	case refused == workspace.RemovalUnsaved:
+		return workspace.RemovalUnsavedAgentRestarted
+	case notRestarted:
+		return workspace.RemovalUnreadAgentStopped
+	default:
+		return workspace.RemovalUnreadAgentRestarted
+	}
 }

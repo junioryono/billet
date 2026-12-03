@@ -281,6 +281,9 @@ func (c *Computes) Stop(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
+	// WHAT BECAME OF ITS OWNER'S HOME, beside the proof (#1316).
+	c.recordHome(ctx, cmp.WorkspaceID, cmp, home, target.Wire, res.Workspace)
+
 	return c.ledger.MarkComputeGone(ctx, cmp.ID, epoch, workspace.ProofTeardownStopped, "")
 }
 

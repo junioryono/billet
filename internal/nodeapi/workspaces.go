@@ -1173,9 +1173,16 @@ type WorkspaceResult struct {
 	AgentNotRestarted bool `json:"agent_not_restarted,omitempty"`
 }
 
+// The reasons a home is unsettled that the control plane names itself: a guest that could
+// not be asked or did not answer, and a node or an image too old to settle one.
+const (
+	HomeUnanswered = "unanswered"
+	HomeTooOld     = "too_old"
+)
+
 // HomeUnsettledReasons are the reasons a home is unsettled, provider's closed set.
 var HomeUnsettledReasons = map[string]bool{
-	"agent": true, "sync": true, "no_agent": true, "unanswered": true, "too_old": true,
+	"agent": true, "sync": true, "no_agent": true, HomeUnanswered: true, HomeTooOld: true,
 }
 
 // ForkRefusal is why a host refused a view of a workspace's checkout or a fork's copy of
