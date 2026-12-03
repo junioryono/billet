@@ -241,8 +241,10 @@ func TestARunningWorkspacesNFSHomeIsServedByItsNewTunnel(t *testing.T) {
 	staleListener := stale.homeListener
 	stale.homeMu.Unlock()
 
-	if staleListener == nil {
-		t.Fatal("the held handle records no home listener, so this proves nothing")
+	// LIVE BEFORE THE DROP, the one the tunnel carries: a listener already closed would make
+	// its closed state below prove nothing.
+	if staleListener == nil || !renewed.Carrying(staleListener) {
+		t.Fatal("the held handle records no live home listener the tunnel carries, so this proves nothing")
 	}
 
 	h.p.openNS = func(int) (netNamespace, error) { return &fakeNS{path: "/proc/99/ns/net"}, nil }
@@ -612,9 +614,10 @@ func TestANamespaceAdmitsItsHomeOnlyOnceReleased(t *testing.T) {
 	}
 }
 
-// assertListenerClosed fails t unless ln, a TCP listener, is closed by its own state: its
-// deadline and its Accept each answer net.ErrClosed. A listener still open answers Accept
-// with the deadline's timeout instead, so the check never waits longer than it.
+// assertListenerClosed fails t unless ln, a TCP listener, is closed now, by its own state:
+// setting a closed listener's deadline answers net.ErrClosed at once, before any wait, so a
+// close that lands later fails it, and its Accept answers the same. An open one's deadline is
+// set, and its Accept would answer the deadline's timeout or a connection.
 func assertListenerClosed(t *testing.T, ln net.Listener, what string) {
 	t.Helper()
 
@@ -623,8 +626,12 @@ func assertListenerClosed(t *testing.T, ln net.Listener, what string) {
 		t.Fatalf("%s is a %T, not the TCP listener this check reads", what, ln)
 	}
 
-	if err := tcp.SetDeadline(time.Now().Add(200 * time.Millisecond)); err != nil && !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("%s: set its deadline: %v", what, err)
+	// CLOSED NOW, not within the deadline: a close the call under test left for later
+	// would otherwise land during Accept's wait and answer the same.
+	if err := tcp.SetDeadline(time.Now().Add(200 * time.Millisecond)); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("%s is not closed: setting its deadline answered %v", what, err)
+
+		return
 	}
 
 	c, err := tcp.Accept()
