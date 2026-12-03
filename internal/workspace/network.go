@@ -104,3 +104,57 @@ func ParseNetwork(raw string) (Network, error) {
 
 	return network, nil
 }
+
+// AgentAllowance is what billet added to a workspace's egress for one coding agent its
+// golden carries (#1230), or that it omitted it.
+type AgentAllowance struct {
+	Component config.ImageComponent
+	Hosts     []string
+	// Omitted says server.workspaces.network.omit_agent_hosts names it, so none was added.
+	Omitted bool
+}
+
+// Effective is n with the hosts of every coding agent components carries added (#1230),
+// outside the configured ceiling, except those omit names: what a workspace's node is asked
+// to apply. components nil is a golden that records none, and adds nothing. A host already
+// listed is not listed again; a union past MaxEgressEntries is refused in words. The
+// allowances say what was added, and what was omitted, for each agent carried.
+func (n Network) Effective(components *[]config.ImageComponent, omit []config.ImageComponent) (Network,
+	[]AgentAllowance, error,
+) {
+	out := Network{Allow: slices.Clone(n.Allow), PreviewPorts: n.PreviewPorts}
+	if components == nil {
+		return out, nil, nil
+	}
+
+	var allowances []AgentAllowance
+
+	for _, c := range config.AgentComponents() {
+		if !slices.Contains(*components, c) {
+			continue
+		}
+
+		if slices.Contains(omit, c) {
+			allowances = append(allowances, AgentAllowance{Component: c, Omitted: true})
+
+			continue
+		}
+
+		hosts := config.AgentHosts(c)
+		allowances = append(allowances, AgentAllowance{Component: c, Hosts: hosts})
+
+		for _, h := range hosts {
+			if !slices.Contains(out.Allow, h) {
+				out.Allow = append(out.Allow, h)
+			}
+		}
+	}
+
+	if len(out.Allow) > config.MaxEgressEntries {
+		return Network{}, nil, fmt.Errorf("the workspace's egress and its golden's coding agents' hosts come to %d "+
+			"entries, over the %d a workspace may have; narrow the egress or omit an agent's hosts "+
+			"(server.workspaces.network.omit_agent_hosts)", len(out.Allow), config.MaxEgressEntries)
+	}
+
+	return out, allowances, nil
+}

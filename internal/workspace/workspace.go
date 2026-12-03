@@ -623,6 +623,11 @@ type Golden struct {
 	// when the build is asked for, and never changed. Empty declares none, and such a
 	// golden's workspaces take server.workspaces.network.
 	Network string
+	// Components are the image components billet installed into the generation the golden
+	// was captured from (#1230), as its node read them from the store at the capture: nil
+	// for a golden captured before they were recorded, or whose node could not tell, which
+	// adds no coding agent's hosts to its workspaces' egress.
+	Components *[]config.ImageComponent
 	// Application is the application the golden was built from (#518): the canonical
 	// encoding of its repository's .billet/golden.yaml (goldenspec), read at
 	// ApplicationCommit, whose file's digest as read is ApplicationDigest. Written once,
