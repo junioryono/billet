@@ -17,9 +17,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// settledIdle follows the deadline in a marker whose settle found no agent running.
-const settledIdle = "idle"
-
 // SystemdAgent is the workspace's coding agent as its guest runs it: a systemd unit whose
 // cgroup holds the agent's tmux server and everything it started, and the owner's home and
 // the checkout it writes to (#1316).
