@@ -42,14 +42,19 @@ func TestACaptureVisibleButNotDurableKeepsItsDisk(t *testing.T) {
 				}))
 			h.launchGolden(t)
 
+			h.disk.mu.Lock()
+			h.disk.components = []string{"codex"}
+			h.disk.mu.Unlock()
+
 			evidence, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
 			if !errors.Is(err, errPublishedNotDurable) || !errors.Is(err, failing) {
 				t.Fatalf("Capture = %v, want the sync's failure reported as not durable", err)
 			}
 
 			// A VISIBLE SNAPSHOT'S EVIDENCE COMES WITH THE ERROR, because a restore can
-			// already find it.
-			if want := h.capturedEvidence(t); restoreEvidence(evidence) != want || !carriesNothing(evidence) {
+			// already find it, and with it what its generation carries (#1230), which the
+			// plane records once with that evidence.
+			if want := h.capturedEvidence(t); restoreEvidence(evidence) != want || !carries(evidence, "codex") {
 				t.Errorf("Capture answered the evidence %+v with the error, want %+v", evidence, want)
 			}
 

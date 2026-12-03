@@ -73,26 +73,53 @@ func (d cephRootDisk) GoldenNameFree(ctx context.Context, golden string) error {
 }
 
 // GenerationComponents are the components billet installed into ref (image@generation),
-// sorted: none for a generation that records none (#1230).
-func (d cephRootDisk) GenerationComponents(ctx context.Context, ref string) ([]string, error) {
-	image, generation, ok := strings.Cut(ref, "@")
+// sorted (#1230): none for a generation that records none, which is an image that left
+// nothing out; and recorded false for a ref naming no generation billet published, an image
+// pinned to a snapshot of its own, which has no record to read and is never a capture refused.
+func (d cephRootDisk) GenerationComponents(ctx context.Context, ref string) ([]string, bool, error) {
+	image, generation, ok := billetGeneration(ref)
 	if !ok {
-		return nil, fmt.Errorf("the guest's image %q names no generation", ref)
+		return nil, false, nil
 	}
 
 	record, found, err := d.Components(ctx, image, generation)
-	if err != nil || !found {
-		return []string{}, err
+	if err != nil {
+		return nil, false, err
 	}
 
+	return installedComponents(record, found), true, nil
+}
+
+// billetGeneration splits ref into its image and a generation billet published, or answers
+// false for a ref naming none.
+func billetGeneration(ref string) (string, string, bool) {
+	image, generation, ok := strings.Cut(ref, "@")
+	if !ok {
+		return "", "", false
+	}
+
+	if _, published := ceph.ParseGeneration(generation); !published {
+		return "", "", false
+	}
+
+	return image, generation, true
+}
+
+// installedComponents are the components a generation's record says this deployment
+// installed, sorted; none where it records none, an image that left nothing out. INSTALLED,
+// NEVER LEFT OUT: a component the image left out and this deployment did not accept is one
+// its guest does not carry.
+func installedComponents(record ceph.GenerationComponents, found bool) []string {
 	names := make([]string, 0, len(record.Installed))
-	for name := range record.Installed {
-		names = append(names, name)
+	if found {
+		for name := range record.Installed {
+			names = append(names, name)
+		}
 	}
 
 	slices.Sort(names)
 
-	return names, nil
+	return names
 }
 
 // GoldenDisks lists the cache pool's goldens.

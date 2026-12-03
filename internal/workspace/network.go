@@ -23,9 +23,19 @@ type Network struct {
 // egress is always a list.
 var ErrNoNetwork = errors.New("the workspace records no network")
 
-// Check refuses a network a node could not apply.
+// Check refuses a network admitted now as a workspace's that its node could not apply
+// with its coding agents' hosts (config.CheckWorkspaceNetwork).
 func (n Network) Check() error {
 	return errors.Join(config.CheckWorkspaceNetwork("the workspace's network", n.Allow, n.PreviewPorts)...)
+}
+
+// checkRecorded is Check for a network the ledger recorded, held to the
+// config.MaxEgressEntries an earlier billet admitted it within, so a workspace recorded
+// before room was kept for its coding agents' hosts still reads; whether its start fits
+// them is Effective's to say.
+func (n Network) checkRecorded() error {
+	return errors.Join(config.CheckWorkspaceNetworkWithin("the workspace's network", n.Allow, n.PreviewPorts,
+		config.MaxEgressEntries)...)
 }
 
 // Within refuses a network that reaches anything ceiling does not: an entry no entry
@@ -98,7 +108,7 @@ func ParseNetwork(raw string) (Network, error) {
 	}
 
 	network := Network{Allow: *n.Allow, PreviewPorts: *n.PreviewPorts}
-	if err := network.Check(); err != nil {
+	if err := network.checkRecorded(); err != nil {
 		return Network{}, err
 	}
 
@@ -109,25 +119,26 @@ func ParseNetwork(raw string) (Network, error) {
 // golden carries (#1230), or that it omitted it.
 type AgentAllowance struct {
 	Component config.ImageComponent
-	Hosts     []string
+	// Hosts are every host the agent is given; Covered those of them the workspace's own
+	// list already reached, which were not added again.
+	Hosts   []string
+	Covered []string
 	// Omitted says server.workspaces.network.omit_agent_hosts names it, so none was added.
 	Omitted bool
 }
 
 // Effective is n with the hosts of every coding agent components carries added (#1230),
 // outside the configured ceiling, except those omit names: what a workspace's node is asked
-// to apply. components nil is a golden that records none, and adds nothing. A host an entry
+// to apply. components is what GoldenComponents.Read answers, and a golden that records none
+// adds nothing; a record that does not read is the caller's could-not-tell. A host an entry
 // already listed reaches (the same name in any case, or a wildcard above it) is not listed
 // again; a union past MaxEgressEntries, which a list within MaxWorkspaceEgressEntries never
 // reaches, is refused in words. The allowances say what each agent carried is given, all of
 // its hosts whether listed already or not, or that it was omitted.
-func (n Network) Effective(components *[]config.ImageComponent, omit []config.ImageComponent) (Network,
+func (n Network) Effective(components []config.ImageComponent, omit []config.ImageComponent) (Network,
 	[]AgentAllowance, error,
 ) {
 	out := Network{Allow: slices.Clone(n.Allow), PreviewPorts: n.PreviewPorts}
-	if components == nil {
-		return out, nil, nil
-	}
 
 	var listed []config.EgressEntry
 
@@ -140,7 +151,7 @@ func (n Network) Effective(components *[]config.ImageComponent, omit []config.Im
 	var allowances []AgentAllowance
 
 	for _, c := range config.AgentComponents() {
-		if !slices.Contains(*components, c) {
+		if !slices.Contains(components, c) {
 			continue
 		}
 
@@ -151,7 +162,7 @@ func (n Network) Effective(components *[]config.ImageComponent, omit []config.Im
 		}
 
 		hosts := config.AgentHosts(c)
-		allowances = append(allowances, AgentAllowance{Component: c, Hosts: hosts})
+		allowance := AgentAllowance{Component: c, Hosts: hosts}
 
 		for _, h := range hosts {
 			e, err := config.ParseEgressEntry(h)
@@ -159,11 +170,17 @@ func (n Network) Effective(components *[]config.ImageComponent, omit []config.Im
 				return Network{}, nil, fmt.Errorf("coding agent %s's host %q is no egress entry: %w", c, h, err)
 			}
 
-			if !slices.ContainsFunc(listed, func(l config.EgressEntry) bool { return l.Covers(e) }) {
-				out.Allow = append(out.Allow, h)
-				listed = append(listed, e)
+			if slices.ContainsFunc(listed, func(l config.EgressEntry) bool { return l.Covers(e) }) {
+				allowance.Covered = append(allowance.Covered, h)
+
+				continue
 			}
+
+			out.Allow = append(out.Allow, h)
+			listed = append(listed, e)
 		}
+
+		allowances = append(allowances, allowance)
 	}
 
 	if len(out.Allow) > config.MaxEgressEntries {

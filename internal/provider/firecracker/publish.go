@@ -233,8 +233,9 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 
 	// WHAT BILLET INSTALLED INTO THE GENERATION THE BUILDER BOOTED (#1230), BEFORE THE PAUSE:
 	// the plane adds its coding agents' hosts to its workspaces' egress. A read that fails
-	// fails the capture, asked again, rather than a golden recorded as carrying nothing.
-	components, err := goldens.GenerationComponents(ctx, shape.Image)
+	// fails the capture, asked again, rather than a golden recorded as carrying nothing; a
+	// ref naming no generation billet published records none.
+	components, recorded, err := goldens.GenerationComponents(ctx, shape.Image)
 	if err != nil {
 		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: capture %s: read what its generation "+
 			"carries: %w", id, err)
@@ -308,7 +309,9 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 		// so only a publication that never reached its name is withdrawn.
 		if errors.Is(err, errPublishedNotDurable) {
 			ev := published.evidence(digest)
-			ev.Components = &components
+			if recorded {
+				ev.Components = &components
+			}
 
 			return ev, err
 		}
@@ -324,7 +327,9 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 	}
 
 	ev := published.evidence(digest)
-	ev.Components = &components
+	if recorded {
+		ev.Components = &components
+	}
 
 	return ev, nil
 }

@@ -15,6 +15,17 @@ func TestEveryAgentHostIsAnEgressEntry(t *testing.T) {
 		t.Errorf("the agents billet adds hosts for are %v, want claude-code and codex", got)
 	}
 
+	// THE LISTS AS CITED, mcp-proxy.anthropic.com left out on purpose.
+	if got := AgentHosts(ComponentClaudeCode); !slices.Equal(got, []string{"api.anthropic.com", "claude.ai",
+		"claude.com", "platform.claude.com"}) {
+		t.Errorf("claude-code's hosts are %v", got)
+	}
+
+	if got := AgentHosts(ComponentCodex); !slices.Equal(got, []string{"api.openai.com", "chatgpt.com",
+		"auth.openai.com"}) {
+		t.Errorf("codex's hosts are %v", got)
+	}
+
 	for _, c := range AgentComponents() {
 		hosts := AgentHosts(c)
 		if len(hosts) == 0 {
@@ -80,9 +91,8 @@ func TestTheReserveHoldsEveryAgentsHosts(t *testing.T) {
 		total += len(AgentHosts(c))
 	}
 
-	if total > AgentHostsReserve || MaxWorkspaceEgressEntries+AgentHostsReserve != MaxEgressEntries {
-		t.Errorf("the agents name %d hosts and %d are kept for them, of %d with %d a workspace's own", total,
-			AgentHostsReserve, MaxEgressEntries, MaxWorkspaceEgressEntries)
+	if total > AgentHostsReserve {
+		t.Errorf("the agents name %d hosts and %d are kept for them", total, AgentHostsReserve)
 	}
 }
 

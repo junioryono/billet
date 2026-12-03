@@ -333,4 +333,17 @@ func TestACaptureNamesWhatItsGenerationCarries(t *testing.T) {
 	if state := vmm.currentState(); state == statePaused {
 		t.Error("a capture that could not read what its generation carries paused the guest")
 	}
+
+	// A REF NAMING NO GENERATION BILLET PUBLISHED: captured, and none recorded, never refused.
+	h3 := newHarness(t)
+	h3.launchGolden(t)
+
+	h3.disk.mu.Lock()
+	h3.disk.componentsUnrecorded = true
+	h3.disk.mu.Unlock()
+
+	if ev, err := h3.p.Capture(t.Context(), theInstance, "gold-1", theScope); err != nil || ev.Components != nil {
+		t.Errorf("a capture of a generation billet did not publish answered components %v (%v), want none "+
+			"recorded", ev.Components, err)
+	}
 }

@@ -524,7 +524,8 @@ func TestAStartAskedAgainForAGuestHoldingNoTokenIsStillMinted(t *testing.T) {
 }
 
 // A CAPTURE'S COMPONENTS ARE RECORDED AS THIS BILLET KNOWS THEM (#1230): a node that named none
-// records none, and a name this build does not know is left out, never refusing the record.
+// records none, and so does one naming any name this build does not know, never the list read
+// past it and never refusing the golden's record.
 func TestACapturesComponentsAreThoseThisBilletKnows(t *testing.T) {
 	t.Parallel()
 

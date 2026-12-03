@@ -2,7 +2,11 @@ package app
 
 import (
 	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/alloc"
@@ -25,6 +29,34 @@ func agentsCtl(t *testing.T, omit []config.ImageComponent) (*workspacectl.Contro
 			OmitAgentHosts: omit}})
 
 	return ctl, a, wire, db
+}
+
+// setColumn writes raw into one row's column, as a damaged ledger or an earlier billet would
+// have left it.
+func setColumn(t *testing.T, db *state.DB, table, column, id, raw string) {
+	t.Helper()
+
+	ctx := t.Context()
+	if err := db.Tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE `+table+` SET `+column+` = '`+raw+`' WHERE id = '`+id+`'`)
+
+		return err
+	}); err != nil {
+		t.Fatalf("set %s.%s: %v", table, column, err)
+	}
+}
+
+// componentsOf is what g records of its components, failing the test on a record that does
+// not read.
+func componentsOf(t *testing.T, g workspace.Golden) ([]config.ImageComponent, bool) {
+	t.Helper()
+
+	list, recorded, err := g.Components.Read()
+	if err != nil {
+		t.Fatalf("golden %s's components: %v", g.ID, err)
+	}
+
+	return list, recorded
 }
 
 // capturedGolden builds a golden through ctl, the capture's answer naming captured of its
@@ -127,20 +159,22 @@ func TestAWorkspaceReachesItsGoldensCodingAgentsVendors(t *testing.T) {
 
 	ctl, a, wire, _ := agentsCtl(t, nil)
 
-	g := capturedGolden(t, ctl, a, wire, &claude, nodeapi.Version)
-	if g.Components == nil || !slices.Equal(*g.Components, []config.ImageComponent{config.ComponentClaudeCode}) {
-		t.Fatalf("the golden recorded components %v, want what its capture named", g.Components)
+	// AT THE WIRE THAT CARRIES THEM, the lowest that does.
+	g := capturedGolden(t, ctl, a, wire, &claude, nodeapi.VersionGoldenComponents)
+	if list, recorded := componentsOf(t, g); !recorded ||
+		!slices.Equal(list, []config.ImageComponent{config.ComponentClaudeCode}) {
+		t.Fatalf("the golden recorded components %v (%v), want what its capture named", list, recorded)
 	}
 
 	_, allow := startedFrom(t, ctl, a, wire, g)
-	for _, h := range config.AgentHosts(config.ComponentClaudeCode) {
-		if !slices.Contains(allow, h) {
-			t.Errorf("a workspace whose golden carries claude-code was launched without %s: %v", h, allow)
-		}
+	if want := []string{"registry.npmjs.org", "api.anthropic.com", "claude.ai", "claude.com",
+		"platform.claude.com"}; !slices.Equal(allow, want) {
+		t.Errorf("a workspace whose golden carries claude-code was launched with %v, want %v", allow, want)
 	}
 
-	if !slices.Contains(allow, "registry.npmjs.org") || slices.Contains(allow, "api.openai.com") {
-		t.Errorf("the launch's egress is %v, want the recorded list and claude-code's hosts alone", allow)
+	// LEFT OUT ON PURPOSE: the connectors' relay, which Claude Code runs without.
+	if slices.Contains(allow, "mcp-proxy.anthropic.com") {
+		t.Errorf("the launch's egress %v carries mcp-proxy.anthropic.com", allow)
 	}
 
 	// OMITTED.
@@ -153,9 +187,8 @@ func TestAWorkspaceReachesItsGoldensCodingAgentsVendors(t *testing.T) {
 	ctl, a, wire, _ = agentsCtl(t, nil)
 
 	older := capturedGolden(t, ctl, a, wire, &claude, nodeapi.VersionGoldenComponents-1)
-	if older.Components != nil {
-		t.Errorf("a capture by a node below wire %d recorded components %v", nodeapi.VersionGoldenComponents,
-			*older.Components)
+	if list, recorded := componentsOf(t, older); recorded {
+		t.Errorf("a capture by a node below wire %d recorded components %v", nodeapi.VersionGoldenComponents, list)
 	}
 
 	if _, none := startedFrom(t, ctl, a, wire, older); !slices.Equal(none, []string{"registry.npmjs.org"}) {
@@ -166,14 +199,125 @@ func TestAWorkspaceReachesItsGoldensCodingAgentsVendors(t *testing.T) {
 	ctl, a, wire, _ = agentsCtl(t, nil)
 
 	unknown := []string{"claude-code", "gemini"}
-	if g := capturedGolden(t, ctl, a, wire, &unknown, nodeapi.Version); g.Components != nil {
-		t.Errorf("a capture naming a component this billet does not know recorded %v", *g.Components)
+	if list, recorded := componentsOf(t, capturedGolden(t, ctl, a, wire, &unknown, nodeapi.Version)); recorded {
+		t.Errorf("a capture naming a component this billet does not know recorded %v", list)
+	}
+}
+
+// A CREATE WHOSE GOLDEN'S RECORD OF ITS COMPONENTS DOES NOT READ WAITS, never ended (#1230):
+// what its golden carries cannot be told, so it is neither launched without its agent's hosts
+// nor refused for good, and once the record reads it is launched with them.
+func TestACreateWaitsWhileWhatItsGoldenCarriesCannotBeTold(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	claude := []string{"claude-code"}
+
+	ctl, a, wire, db := agentsCtl(t, nil)
+	g := capturedGolden(t, ctl, a, wire, &claude, nodeapi.Version)
+
+	ws, err := ctl.Create(ctx, workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "waits", GoldenID: g.ID, By: "test",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	setColumn(t, db, "goldens", "components", g.ID, "not json")
+	passes(t, ctl, 3)
+
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != 0 {
+		t.Fatalf("a create whose golden's components cannot be read was launched %d times", n)
+	}
+
+	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateCreating {
+		t.Fatalf("a create whose golden's components cannot be read is %s (%v), want still creating", got.State, err)
+	}
+
+	setColumn(t, db, "goldens", "components", g.ID, `["claude-code"]`)
+	passes(t, ctl, 3)
+
+	if launch := lastStart(t, wire, nodeapi.CommandWorkspaceLaunch); launch.Network == nil ||
+		!slices.Contains(launch.Network.Allow, "api.anthropic.com") {
+		t.Errorf("the create, once its golden's record read, was launched with %+v", launch.Network)
+	}
+}
+
+// A RESUME WHOSE LIST AN EARLIER BILLET RECORDED PAST A WORKSPACE'S BOUND WAITS, ITS GENERATION
+// UNCLAIMED, WHILE ITS GOLDEN'S AGENTS' HOSTS WOULD TAKE IT PAST A NODE'S (#1230): the list
+// still reads, and the same generation resumes once the operator omits the agent.
+func TestAResumeTooLongForItsAgentsHostsWaitsUntilOneIsOmitted(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	claude := []string{"claude-code"}
+	cfg := &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"*.example.com"}}}}
+
+	ctl, a, wire, db, _ := controllerOnLedger(t, cfg)
+	g := capturedGolden(t, ctl, a, wire, &claude, nodeapi.Version)
+	ws, _ := startedFrom(t, ctl, a, wire, g)
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
+		t.Fatalf("request a suspend: %v", err)
+	}
+
+	passes(t, ctl, 3)
+
+	// AS AN EARLIER BILLET RECORDED IT: a node's whole bound, which reads, and with
+	// claude-code's four hosts is past it.
+	legacy := workspace.Network{PreviewPorts: []uint16{}}
+	for i := range config.MaxEgressEntries {
+		legacy.Allow = append(legacy.Allow, fmt.Sprintf("h%d.example.com", i))
+	}
+
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	setColumn(t, db, "workspaces", "network", ws.ID, string(raw))
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestResume, "test"); err != nil {
+		t.Fatalf("request a resume: %v", err)
+	}
+
+	passes(t, ctl, 3)
+
+	gens, err := a.Generations(ctx, ws.ID)
+	if err != nil || len(gens) != 1 || gens[0].State != workspace.GenerationEligible {
+		t.Fatalf("the generation is %+v (%v), want one, still eligible", gens, err)
+	}
+
+	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateSuspended {
+		t.Fatalf("a resume its agents' hosts would take past the bound left the workspace %s (%v), want "+
+			"suspended", got.State, err)
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceResume); n != 0 {
+		t.Fatalf("a resume its agents' hosts would take past the bound was sent %d times", n)
+	}
+
+	cfg.Network.OmitAgentHosts = []config.ImageComponent{config.ComponentClaudeCode}
+	passes(t, ctl, 3)
+
+	resume := lastStart(t, wire, nodeapi.CommandWorkspaceResume)
+	if resume.GenerationEvidence == nil || resume.GenerationEvidence.Generation != gens[0].Evidence.Generation {
+		t.Errorf("the resume carried generation %+v, want the one that waited (%s)", resume.GenerationEvidence,
+			gens[0].Evidence.Generation)
+	}
+
+	if resume.Network == nil || len(resume.Network.Allow) != config.MaxEgressEntries ||
+		slices.Contains(resume.Network.Allow, "api.anthropic.com") {
+		t.Errorf("the resume carried a network of %d entries, want the recorded %d and no omitted agent's",
+			len(resume.Network.Allow), config.MaxEgressEntries)
 	}
 }
 
 // A RESUME IS GIVEN ITS GOLDEN'S AGENTS' HOSTS TOO, AND WAITS, ITS GENERATION UNCLAIMED, WHILE
 // WHAT ITS GOLDEN CARRIES CANNOT BE TOLD (#1230): its golden is judged before the generation is
-// claimed, which spends it, so a resume that could not be started is never begun.
+// claimed, which spends it, so a resume that could not be started is never begun. The golden
+// itself still reads, so nothing but that judgement holds the claim.
 func TestAResumeIsGivenItsGoldensAgentsHostsAndWaitsWhileThoseCannotBeTold(t *testing.T) {
 	t.Parallel()
 
@@ -198,17 +342,7 @@ func TestAResumeIsGivenItsGoldensAgentsHostsAndWaitsWhileThoseCannotBeTold(t *te
 		t.Fatalf("the workspace is %s (%v) after a suspend, want suspended", got.State, err)
 	}
 
-	setComponents := func(raw string) {
-		t.Helper()
-
-		if err := db.Tx(ctx, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, `UPDATE goldens SET components = '`+raw+`' WHERE id = '`+g.ID+`'`)
-
-			return err
-		}); err != nil {
-			t.Fatalf("set the golden's components: %v", err)
-		}
-	}
+	setComponents := func(raw string) { setColumn(t, db, "goldens", "components", g.ID, raw) }
 
 	setComponents("not json")
 
@@ -239,5 +373,74 @@ func TestAResumeIsGivenItsGoldensAgentsHostsAndWaitsWhileThoseCannotBeTold(t *te
 	if resume.Network == nil || !slices.Contains(resume.Network.Allow, "api.anthropic.com") ||
 		!slices.Contains(resume.Network.Allow, "registry.npmjs.org") {
 		t.Errorf("the resume carried %+v, want the recorded list and claude-code's hosts", resume.Network)
+	}
+}
+
+// A CREATE OR A FORK WHOSE LIST, WITH ITS GOLDEN'S AGENTS' HOSTS, IS PAST A NODE'S BOUND IS
+// REFUSED BEFORE ANYTHING IS CHARGED (#1230): only a list an earlier billet recorded can be, a
+// golden's declared default or a fork's source's, and such a workspace is never admitted to be
+// ended at its start.
+func TestACreateOrForkTooLongForItsAgentsHostsIsRefused(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	claude := []string{"claude-code"}
+	cfg := &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"*.example.com"}}}}
+
+	ctl, a, wire, db, _ := controllerOnLedger(t, cfg)
+	g := capturedGolden(t, ctl, a, wire, &claude, nodeapi.Version)
+	source, _ := startedFrom(t, ctl, a, wire, g)
+
+	legacy := workspace.Network{PreviewPorts: []uint16{}}
+	for i := range config.MaxEgressEntries {
+		legacy.Allow = append(legacy.Allow, fmt.Sprintf("h%d.example.com", i))
+	}
+
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := a.OpenWorkspaces(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A FORK OF A WORKSPACE AN EARLIER BILLET RECORDED WITH A NODE'S WHOLE BOUND.
+	setColumn(t, db, "workspaces", "network", source.ID, string(raw))
+
+	if _, err := ctl.Fork(ctx, source.ID, "longer", "", "test"); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
+		!strings.Contains(err.Error(), "omit_agent_hosts") {
+		t.Errorf("a fork its agents' hosts would take past the bound = %v, want refused naming omit_agent_hosts", err)
+	}
+
+	// A CREATE TAKING A GOLDEN'S DEFAULT AN EARLIER BILLET RECORDED AT A NODE'S WHOLE BOUND.
+	setColumn(t, db, "goldens", "network", g.ID, string(raw))
+
+	if _, err := ctl.Create(ctx, workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "longer", GoldenID: g.ID, By: "test",
+	}); !errors.Is(err, alloc.ErrWorkspaceRefused) || !strings.Contains(err.Error(), "omit_agent_hosts") {
+		t.Errorf("a create its agents' hosts would take past the bound = %v, want refused naming omit_agent_hosts", err)
+	}
+
+	if after, err := a.OpenWorkspaces(ctx); err != nil || len(after) != len(before) {
+		t.Errorf("a refused create or fork recorded %d workspaces, from %d (%v)", len(after), len(before), err)
+	}
+
+	// OMITTED, THE SAME FORK FITS: its source's list is read at the bound it was recorded
+	// within. A create's is a list admitted now, and is held to a workspace's own bound
+	// whatever is omitted.
+	cfg.Network.OmitAgentHosts = []config.ImageComponent{config.ComponentClaudeCode}
+
+	if _, err := ctl.Fork(ctx, source.ID, "fits", "", "test"); err != nil {
+		t.Errorf("a fork whose golden's agent is omitted was refused: %v", err)
+	}
+
+	if _, err := ctl.Create(ctx, workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "still", GoldenID: g.ID, By: "test",
+	}); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
+		!strings.Contains(err.Error(), fmt.Sprintf("over the %d a workspace may have", config.MaxWorkspaceEgressEntries)) {
+		t.Errorf("a create admitting a list past a workspace's bound = %v, want refused", err)
 	}
 }

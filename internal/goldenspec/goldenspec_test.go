@@ -452,7 +452,13 @@ func TestADeclarationAtItsBoundsReadsBack(t *testing.T) {
 	argv := "[x" + strings.Repeat(", "+quotes, 4) + "]"
 
 	list := func(prefix string) string {
-		names := make([]string, config.MaxWorkspaceEgressEntries)
+		n := config.MaxWorkspaceEgressEntries
+		if prefix == "b" {
+			// A BUILD IS GIVEN NO CODING AGENT'S HOSTS, so its list takes a node's whole bound.
+			n = config.MaxEgressEntries
+		}
+
+		names := make([]string, n)
 		for i := range names {
 			names[i] = fmt.Sprintf("%s%03d-%s.example.com", prefix, i, strings.Repeat("e", 40))
 		}
@@ -547,4 +553,43 @@ func FuzzParse(f *testing.F) {
 			t.Fatalf("read back, it encodes as %s, want %s", again, enc)
 		}
 	})
+}
+
+// A DECLARED DEFAULT NETWORK KEEPS ROOM FOR ITS WORKSPACES' CODING AGENTS' HOSTS (#1230): Parse
+// refuses one past a workspace's own bound, which a build's list, given none of them, is not
+// held to; and an encoding an earlier billet wrote with one at a node's bound still decodes.
+func TestADeclaredNetworkKeepsRoomForItsAgentsHosts(t *testing.T) {
+	t.Parallel()
+
+	names := make([]string, config.MaxWorkspaceEgressEntries+1)
+	for i := range names {
+		names[i] = fmt.Sprintf("n%03d.example.com", i)
+	}
+
+	raw := strings.Replace(theApplication, "egress: [registry.npmjs.org]\n",
+		"egress: ["+strings.Join(names, ", ")+"]\n", 1)
+	if raw == theApplication {
+		t.Fatal("the declaration has changed, so this edit tests nothing")
+	}
+
+	if _, err := Parse([]byte(raw)); !errors.Is(err, ErrRefused) ||
+		!strings.Contains(err.Error(), fmt.Sprintf("over the %d a workspace may have", config.MaxWorkspaceEgressEntries)) {
+		t.Fatalf("a declared network of %d entries answered %v, want refused", len(names), err)
+	}
+
+	s, err := Parse([]byte(theApplication))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s.Network.Egress = names
+
+	enc, err := s.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Decode(enc); err != nil {
+		t.Errorf("an encoding with a declared network of %d entries no longer decodes: %v", len(names), err)
+	}
 }

@@ -16,6 +16,12 @@ package config
 //     chatgpt.com and auth.openai.com. OpenAI documents wildcards; these three names are
 //     narrowed from them and are not yet measured against a running Codex (a follow-up).
 //
+// THEY REACH MORE THAN THEIR NAMES. The egress admits the addresses a name resolves to and
+// never reads the TLS server name, which is the guest's to write (ADR-028), so a workspace
+// given claude.ai, claude.com or chatgpt.com reaches whatever else those addresses serve, if
+// they are shared (not measured), by naming it itself; and the API hosts serve any account,
+// the guest's own as well as its owner's. omit_agent_hosts is the operator's answer.
+//
 // Left out on purpose: mcp-proxy.anthropic.com, which relays claude.ai's remote MCP
 // connectors and which the agent starts and works without; each vendor's telemetry,
 // documentation, changelog and updater hosts, which the agent runs without; and the

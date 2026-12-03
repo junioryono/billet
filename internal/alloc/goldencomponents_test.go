@@ -8,11 +8,13 @@ import (
 	"testing"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // A GOLDEN'S COMPONENTS ARE RECORDED WITH ITS EVIDENCE, ONCE (#1230): sorted and once each,
-// read back as written; none recorded reads as nil; an unknown name refuses the record; and a
-// repeat with the same evidence changes nothing, components included.
+// read back as written; none recorded reads as none; an unknown name refuses the record and
+// writes nothing; a repeat with the same evidence changes nothing, components included; and a
+// record that does not read is its golden's could-not-tell alone.
 func TestAGoldensComponentsAreRecordedWithItsEvidenceOnce(t *testing.T) {
 	ctx := t.Context()
 
@@ -48,19 +50,27 @@ func TestAGoldensComponentsAreRecordedWithItsEvidenceOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if back.Components == nil || !slices.Equal(*back.Components,
+	if list, recorded, err := back.Components.Read(); err != nil || !recorded || !slices.Equal(list,
 		[]config.ImageComponent{config.ComponentClaudeCode, config.ComponentCodex}) {
-		t.Errorf("the golden's components read back as %v", back.Components)
+		t.Errorf("the golden's components read back as %v (%v, %v)", list, recorded, err)
 	}
 
 	// A REPEAT WITH THE SAME EVIDENCE CHANGES NOTHING, other components or none.
-	if err := a.RecordGoldenEvidenceWith(ctx, bID, epoch, wsHolder, wsDeployment, evidenceFor(g, bID),
-		nil); err != nil {
-		t.Fatalf("a repeat: %v", err)
-	}
+	other := []config.ImageComponent{config.ComponentFirefox}
+	for _, repeat := range []*[]config.ImageComponent{nil, &other} {
+		if err := a.RecordGoldenEvidenceWith(ctx, bID, epoch, wsHolder, wsDeployment, evidenceFor(g, bID),
+			repeat); err != nil {
+			t.Fatalf("a repeat: %v", err)
+		}
 
-	if again, err := a.Golden(ctx, gID); err != nil || again.Components == nil || len(*again.Components) != 2 {
-		t.Errorf("a repeat changed the components to %v (%v)", again.Components, err)
+		again, err := a.Golden(ctx, gID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if list, recorded, err := again.Components.Read(); err != nil || !recorded || len(list) != 2 {
+			t.Errorf("a repeat changed the components to %v (%v, %v)", list, recorded, err)
+		}
 	}
 
 	// NONE RECORDED: nil, which adds no agent's hosts.
@@ -73,8 +83,11 @@ func TestAGoldensComponentsAreRecordedWithItsEvidenceOnce(t *testing.T) {
 		t.Fatalf("RecordGoldenEvidence: %v", err)
 	}
 
-	if back, err := a.Golden(ctx, gID); err != nil || back.Components != nil {
-		t.Errorf("a golden recorded with no components read back as %v (%v), want nil", back.Components, err)
+	if back, err := a.Golden(ctx, gID); err != nil {
+		t.Fatal(err)
+	} else if list, recorded, err := back.Components.Read(); err != nil || recorded {
+		t.Errorf("a golden recorded with no components read back as %v (%v, %v), want none recorded", list,
+			recorded, err)
 	}
 
 	// AN UNKNOWN NAME: refused, nothing written.
@@ -89,9 +102,16 @@ func TestAGoldensComponentsAreRecordedWithItsEvidenceOnce(t *testing.T) {
 		t.Errorf("an unknown component answered %v, want ErrEvidenceRefused", err)
 	}
 
-	// A RECORD THAT DOES NOT READ, JSON's null among them: an error, never none and never an
-	// empty list, from a read of the golden and from every list that holds it.
-	for _, raw := range []string{"not json", "null", `{"claude-code":1}`} {
+	if back, err := a.Golden(ctx, gID); err != nil || back.Evidence.Record != "" {
+		t.Errorf("a refused record left the golden's evidence %+v (%v), want none written", back.Evidence, err)
+	} else if list, recorded, err := back.Components.Read(); err != nil || recorded {
+		t.Errorf("a refused record left the golden's components %v (%v, %v), want none", list, recorded, err)
+	}
+
+	// A RECORD THAT DOES NOT READ, JSON's null as the list or an element of it among them:
+	// that golden's could-not-tell, never none, never an empty list and never a list read past
+	// what it could not; and only its own, so every read and list of goldens still answers.
+	for _, raw := range []string{"not json", "null", `{"claude-code":1}`, `[null]`, `[null,"codex"]`, `[""]`} {
 		if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `UPDATE goldens SET components = '`+raw+`' WHERE id = '`+gID+`'`)
 
@@ -100,16 +120,28 @@ func TestAGoldensComponentsAreRecordedWithItsEvidenceOnce(t *testing.T) {
 			t.Fatalf("damage the golden's components: %v", err)
 		}
 
-		if back, err := a.Golden(ctx, gID); err == nil || !strings.Contains(err.Error(), "does not read") {
-			t.Errorf("a components record %q read as %v (%v), want an error", raw, back.Components, err)
+		back, err := a.Golden(ctx, gID)
+		if err != nil {
+			t.Fatalf("a components record %q made the golden unreadable: %v", raw, err)
 		}
 
-		if list, err := a.Goldens(ctx, true, 100); err == nil {
-			t.Errorf("a components record %q listed as %d goldens, want an error", raw, len(list))
+		if list, _, err := back.Components.Read(); err == nil || !strings.Contains(err.Error(), "does not read") {
+			t.Errorf("a components record %q read as %v (%v), want could-not-tell", raw, list, err)
 		}
 
-		if list, err := a.UnsettledGoldens(ctx); err == nil {
-			t.Errorf("a components record %q listed as %d unsettled goldens, want an error", raw, len(list))
+		listed, err := a.Goldens(ctx, true, 100)
+		if err != nil || len(listed) != 3 {
+			t.Errorf("a components record %q listed %d goldens (%v), want all three", raw, len(listed), err)
 		}
+
+		if unsettled, err := a.UnsettledGoldens(ctx); err != nil || len(unsettled) == 0 {
+			t.Errorf("a components record %q listed %d unsettled goldens (%v)", raw, len(unsettled), err)
+		}
+	}
+
+	// ITS BUILDER IS STILL RELEASED ON PROOF it is gone: nothing of the golden's lifecycle
+	// reads its components.
+	if err := a.MarkComputeGone(ctx, bID, epoch, workspace.ProofTeardownStopped, ""); err != nil {
+		t.Errorf("the builder of a golden whose components do not read was not released: %v", err)
 	}
 }

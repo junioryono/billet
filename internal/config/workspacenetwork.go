@@ -90,20 +90,34 @@ func (n *WorkspaceNetwork) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
-// CheckWorkspaceNetwork refuses an allowlist or preview ports a workspace's node could
-// not apply: an entry ParseEgressEntry refuses, more than MaxWorkspaceEgressEntries
-// entries (the rest of a node's MaxEgressEntries kept for its coding agents' hosts), an
-// entry twice, or a preview port that is zero, repeated or past MaxPreviewPorts. where
-// names the block in each error.
+// CheckWorkspaceNetwork refuses an allowlist or preview ports admitted now as a
+// workspace's (the configuration's, a request's, a golden's declared default) that its
+// node could not apply with its coding agents' hosts: CheckWorkspaceNetworkWithin at
+// MaxWorkspaceEgressEntries, the rest of a node's MaxEgressEntries kept for those hosts.
 func CheckWorkspaceNetwork(where string, allow []string, ports []uint16) []error {
+	return CheckWorkspaceNetworkWithin(where, allow, ports, MaxWorkspaceEgressEntries)
+}
+
+// CheckWorkspaceNetworkWithin refuses an allowlist or preview ports a workspace's node
+// could not apply: an entry ParseEgressEntry refuses, more than bound entries, an entry
+// twice, or a preview port that is zero, repeated or past MaxPreviewPorts. where names the
+// block in each error. A list read back from the ledger, or one no coding agent's hosts are
+// added to (a golden's build), is held to MaxEgressEntries, the bound an earlier billet
+// admitted it within.
+func CheckWorkspaceNetworkWithin(where string, allow []string, ports []uint16, bound int) []error {
 	var errs []error
 
 	// PAST ITS BOUND A LIST IS REFUSED WHOLE, and none of its entries read or quoted: a
 	// refusal's words stay as short as the bound they name.
-	if len(allow) > MaxWorkspaceEgressEntries {
-		return []error{fmt.Errorf("%s.egress.allow has %d entries, over the %d a workspace may have (%d of "+
-			"the %d its node applies are kept for its coding agents' hosts)", where, len(allow),
-			MaxWorkspaceEgressEntries, AgentHostsReserve, MaxEgressEntries)}
+	if len(allow) > bound {
+		why := ""
+		if bound < MaxEgressEntries {
+			why = fmt.Sprintf(" (%d of the %d its node applies are kept for its coding agents' hosts)",
+				MaxEgressEntries-bound, MaxEgressEntries)
+		}
+
+		return []error{fmt.Errorf("%s.egress.allow has %d entries, over the %d a workspace may have%s", where,
+			len(allow), bound, why)}
 	}
 
 	if len(ports) > MaxPreviewPorts {

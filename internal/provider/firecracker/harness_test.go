@@ -382,10 +382,12 @@ type fakeDisk struct {
 	mu sync.Mutex
 
 	// components is what each generation carries (#1230), none when unset; componentsErr
-	// fails reading it, and componentsAsked is each ref asked.
-	components      []string
-	componentsErr   error
-	componentsAsked []string
+	// fails reading it, componentsUnrecorded answers a ref naming no generation billet
+	// published, and componentsAsked is each ref asked.
+	components           []string
+	componentsErr        error
+	componentsUnrecorded bool
+	componentsAsked      []string
 
 	// rootStore is the store a new clone is made in, and rootStoreNow the one a clone is kept in
 	// now, each "ceph:fake/billet-cache" when empty; rootStoreErr fails reading either.
@@ -720,17 +722,20 @@ func (d *fakeDisk) GoldenSourceLive(context.Context, string) error {
 	return d.sourceErr
 }
 
-func (d *fakeDisk) GenerationComponents(_ context.Context, ref string) ([]string, error) {
+func (d *fakeDisk) GenerationComponents(_ context.Context, ref string) ([]string, bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	d.componentsAsked = append(d.componentsAsked, ref)
 
-	if d.componentsErr != nil {
-		return nil, d.componentsErr
+	switch {
+	case d.componentsErr != nil:
+		return nil, false, d.componentsErr
+	case d.componentsUnrecorded:
+		return nil, false, nil
 	}
 
-	return append([]string{}, d.components...), nil
+	return append([]string{}, d.components...), true, nil
 }
 
 func (d *fakeDisk) GoldenNameFree(context.Context, string) error {

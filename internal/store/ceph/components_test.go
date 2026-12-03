@@ -103,10 +103,11 @@ func TestAComponentsRecordIsRefusedUnlessItReadsBackAsItself(t *testing.T) {
 // reads as an image that left nothing out.
 func TestAComponentsRecordThatDoesNotParseIsAnError(t *testing.T) {
 	for name, value := range map[string]string{
-		"not json":      "left out: codeql",
-		"unknown field": `{"left_out":["codeql"],"installed":{},"pinned":true}`,
-		"invalid":       `{"left_out":[],"installed":{}}`,
-		"trailing":      `{"left_out":["codeql"],"installed":{}} {"left_out":[]}`,
+		"not json":       "left out: codeql",
+		"unknown field":  `{"left_out":["codeql"],"installed":{},"pinned":true}`,
+		"invalid":        `{"left_out":[],"installed":{}}`,
+		"trailing":       `{"left_out":["codeql"],"installed":{}} {"left_out":[]}`,
+		"a vertical tab": "{\"left_out\":[\"codeql\"],\"installed\":{}}\v",
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := componentsClient(t, func(context.Context, string, []string) ([]byte, error) {

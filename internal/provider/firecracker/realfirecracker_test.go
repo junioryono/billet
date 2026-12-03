@@ -612,8 +612,8 @@ var _ GoldenRootDisk = rbdDisk{}
 func (d rbdDisk) GoldenNameFree(context.Context, string) error { return nil }
 
 // GenerationComponents answers that a real test's generations carry nothing billet installed.
-func (d rbdDisk) GenerationComponents(context.Context, string) ([]string, error) {
-	return []string{}, nil
+func (d rbdDisk) GenerationComponents(context.Context, string) ([]string, bool, error) {
+	return []string{}, true, nil
 }
 
 // GoldenSourceLive answers that every clone's generation is live: nothing reaps the

@@ -705,3 +705,8 @@ func restoreEvidence(e provider.SnapshotEvidence) provider.SnapshotEvidence {
 func carriesNothing(e provider.SnapshotEvidence) bool {
 	return e.Components != nil && len(*e.Components) == 0
 }
+
+// carries reports whether e names exactly names of components.
+func carries(e provider.SnapshotEvidence, names ...string) bool {
+	return e.Components != nil && slices.Equal(*e.Components, names)
+}

@@ -600,9 +600,10 @@ func (c *Requests) withinConfigured(raw string) (workspace.Network, error) {
 }
 
 // startNetwork is the network a start of ws applies, or the refusal that ends it (refused),
-// or an error for a read that could not tell (err), which ends nothing. The workspace's own
+// or an error for a read that could not tell (err), which ends nothing: a golden that cannot
+// be read, or whose record of its components does not read, among them. The workspace's own
 // network, only while the configuration still allows it: one recorded with none (a row from
-// before migration 89) is never started, its egress would be no list. And the hosts of every
+// before migration 91) is never started, its egress would be no list. And the hosts of every
 // coding agent its golden carries (#1230), outside the configured ceiling, unless the
 // operator omits them: added at every start from the golden's record, never recorded on the
 // workspace, so omitting an agent reaches every VMM started after.
@@ -621,12 +622,35 @@ func (c *Controller) startNetwork(ctx context.Context, ws workspace.Workspace) (
 		return workspace.Network{}, nil, err
 	}
 
-	network, _, err = network.Effective(golden.Components, c.omitAgentHosts())
+	components, _, err := golden.Components.Read()
+	if err != nil {
+		return workspace.Network{}, nil, fmt.Errorf("what golden %s carries cannot be told: %w", golden.ID, err)
+	}
+
+	network, _, err = network.Effective(components, c.omitAgentHosts())
 	if err != nil {
 		return workspace.Network{}, err, nil
 	}
 
 	return network, nil, nil
+}
+
+// agentsFit refuses network as a workspace of golden's, before anything is charged, when its
+// list and the hosts of the coding agents golden carries come to more than a node applies
+// (#1230): only a list an earlier billet recorded past config.MaxWorkspaceEgressEntries can,
+// and such a create or fork is refused rather than ended at its start. A golden whose record
+// of its components does not read is could-not-tell, and refuses as that.
+func (c *Requests) agentsFit(network workspace.Network, golden workspace.Golden) error {
+	components, _, err := golden.Components.Read()
+	if err != nil {
+		return fmt.Errorf("what golden %s carries cannot be told: %w", golden.ID, err)
+	}
+
+	if _, _, err := network.Effective(components, c.omitAgentHosts()); err != nil {
+		return fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
+	return nil
 }
 
 // checkRequested refuses a network a request names that a node could not apply or the
@@ -784,6 +808,10 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		return workspace.Workspace{}, err
 	}
 
+	if err := c.agentsFit(network, golden); err != nil {
+		return workspace.Workspace{}, err
+	}
+
 	ws, _, err := c.alloc.CreateWorkspace(ctx, alloc.CreateRequest{
 		Owner: req.Owner, Organisation: req.Organisation, OwnerID: proved.User, OrganisationID: proved.Organisation,
 		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
@@ -823,9 +851,21 @@ func (c *Requests) Fork(ctx context.Context, sourceID, name, branch, by string) 
 	}
 
 	// A FORK REACHES WHAT ITS SOURCE DOES, and only while the configuration still allows
-	// it: refused before GitHub is asked.
-	if _, err := c.withinConfigured(source.Network); err != nil {
+	// it, with its golden's coding agents' hosts: refused before GitHub is asked.
+	network, err := c.withinConfigured(source.Network)
+	if err != nil {
 		return workspace.Workspace{}, fmt.Errorf("%w: a fork of %s: %w", alloc.ErrWorkspaceRefused, source.ID, err)
+	}
+
+	if source.GoldenID != "" {
+		golden, err := c.alloc.Golden(ctx, source.GoldenID)
+		if err != nil {
+			return workspace.Workspace{}, err
+		}
+
+		if err := c.agentsFit(network, golden); err != nil {
+			return workspace.Workspace{}, fmt.Errorf("a fork of %s: %w", source.ID, err)
+		}
 	}
 
 	proved := alloc.ProvedOwner{User: source.OwnerID, Organisation: source.OrganisationID,
