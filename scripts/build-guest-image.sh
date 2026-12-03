@@ -2065,7 +2065,9 @@ start_agent() {
 		'{checkout: $checkout, name: $name} + (if $conversation == "" then {} else {conversation: $conversation} end) +
 			(if $resume then {resume: true} else {} end) + (if $home then {home: true} else {} end)' >"$request.tmp" ||
 		! chmod 0644 "$request.tmp" || ! mv -f "$request.tmp" "$request"; then
-		rm -f "$request.tmp"
+		if ! rm -f "$request.tmp"; then
+			log "what was written of the coding agent's start could not be removed"
+		fi
 		log "the coding agent's start could not be written, so it does not start"
 		return 0
 	fi
@@ -2344,7 +2346,7 @@ configure_git() {
 # fork restored from another workspace's snapshot holds that workspace's in /run, which
 # its application must never read as its own, and a guest that turns out to be no
 # workspace's keeps none (BILLET_GUEST_WORKSPACE_PREVIEWS writes them). One that cannot
-# be removed ends nothing here, and that block writes over it or says it could not.
+# be removed ends nothing here, and that block then writes nothing over it.
 if ! rm -f "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.json" "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.env" \
 	"${BILLET_PREVIEWS_DIR:-/run/billet}/.previews.json.tmp" "${BILLET_PREVIEWS_DIR:-/run/billet}/.previews.env.tmp"; then
 	log "an earlier workspace's preview URLs could not be removed"

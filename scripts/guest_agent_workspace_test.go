@@ -264,7 +264,8 @@ fetch() {
 	# by then, but for what no removal takes.
 	if [ "$1" = workload ] && [ ! -e "$FIRST_READ" ]; then
 		: >"$FIRST_READ"
-		for name in workspace.json workspace.env .workspace.json.tmp .workspace.env.tmp; do
+		for name in workspace.json workspace.env .workspace.json.tmp .workspace.env.tmp previews.json \
+			.previews.json.tmp .previews.env.tmp; do
 			if [ -e "$BILLET_DESCRIPTOR_DIR/$name" ] || [ -L "$BILLET_DESCRIPTOR_DIR/$name" ]; then
 				echo "$name" >>"$FIRST_READ"
 			fi
@@ -355,8 +356,8 @@ echo after >>"$CALLS"
 			}
 
 			// AND ANOTHER WORKSPACE'S DESCRIPTION OF ITSELF (#518), whole and half written.
-			for _, name := range []string{"previews.json", "previews.env", "workspace.json", "workspace.env",
-				".workspace.json.tmp", ".workspace.env.tmp"} {
+			for _, name := range []string{"previews.json", "previews.env", ".previews.json.tmp", ".previews.env.tmp",
+				"workspace.json", "workspace.env", ".workspace.json.tmp", ".workspace.env.tmp"} {
 				if (name == "workspace.json" || name == "previews.env") && tc.staleDir {
 					if err := os.MkdirAll(filepath.Join(previewsDir, name, "held"), 0o755); err != nil {
 						t.Fatal(err)
@@ -430,7 +431,8 @@ echo after >>"$CALLS"
 
 			// GONE WHATEVER THE GUEST TURNED OUT TO RUN, a branch that failed and a guest that is
 			// no workspace's included: they are removed before the first read of the metadata.
-			for _, name := range []string{"previews.json", "previews.env", ".workspace.json.tmp", ".workspace.env.tmp"} {
+			for _, name := range []string{"previews.json", "previews.env", ".previews.json.tmp", ".previews.env.tmp",
+				".workspace.json.tmp", ".workspace.env.tmp"} {
 				if name == "previews.env" && tc.staleDir {
 					continue
 				}
@@ -1099,6 +1101,9 @@ func TestTheWorkspaceAgentWritesItsOwnPreviewURLs(t *testing.T) {
 		wantJSON  string
 		wantEnv   string
 		wantCalls []string
+		// envMoveFails is a rename of previews.env into place that fails once previews.json
+		// is in place, which takes both back.
+		envMoveFails bool
 	}{
 		{name: "its own", value: ours, wantJSON: ours,
 			wantEnv: "BILLET_PREVIEW_URL_3000=https://p3000-ours.previews.example\n" +
@@ -1130,6 +1135,8 @@ func TestTheWorkspaceAgentWritesItsOwnPreviewURLs(t *testing.T) {
 			wantCalls: []string{"fetch previews"}},
 		{name: "a port past range", value: `[{"port":3000,"url":"https://a.example:70000"}]`,
 			wantCalls: []string{"fetch previews"}},
+		{name: "an environment that cannot be put in place", value: ours, envMoveFails: true,
+			wantCalls: []string{"fetch previews", "previews.json in place"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1156,6 +1163,16 @@ remint() {
 	: >"$REMINTED"
 }
 sleep() { :; }
+mv() {
+	local dest=${!#}
+	if [ "$ENV_MOVE_FAILS" = 1 ] && [[ "$dest" == */previews.env ]]; then
+		if [ -e "${dest%/*}/previews.json" ]; then
+			echo "previews.json in place" >>"$CALLS"
+		fi
+		return 1
+	fi
+	command mv "$@"
+}
 fetch() {
 	echo "fetch $1" >>"$CALLS"
 	[ "$1" = previews ] || return 3
@@ -1175,7 +1192,7 @@ echo after >>"$CALLS"
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "VALUE="+tc.value, "REMINTED="+filepath.Join(dir, "reminted"),
-				"BILLET_PREVIEWS_DIR="+run)
+				"BILLET_PREVIEWS_DIR="+run, "ENV_MOVE_FAILS="+map[bool]string{false: "0", true: "1"}[tc.envMoveFails])
 
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed the workspace's branch: %v\n%s", err, out)

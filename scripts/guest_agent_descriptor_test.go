@@ -66,8 +66,9 @@ func TestTheWorkspaceAgentSaysWhichWorkspaceItIs(t *testing.T) {
 		// left is what is already at the block's names (a removal that failed): "dir" for a
 		// directory at workspace.env, "file" for a file at workspace.json, "dangling" for a
 		// link at workspace.env to nothing, "dangling-json" for one at workspace.json, "tmp"
-		// for a file at .workspace.env.tmp and "tmplink" for a link at .workspace.json.tmp, which a
-		// redirection would follow.
+		// for a file at .workspace.env.tmp, "jsontmp" for one at .workspace.json.tmp, and
+		// "tmplink" and "envtmplink" for a link at .workspace.json.tmp or .workspace.env.tmp,
+		// which a redirection would follow.
 		left string
 		// unclean is an earlier removal of what another workspace left that failed.
 		unclean bool
@@ -103,14 +104,17 @@ func TestTheWorkspaceAgentSaysWhichWorkspaceItIs(t *testing.T) {
 		{name: "a line break in the name", meta: with("workspace-name", "a\nBILLET_X=1"), mounted: mounted},
 		{name: "a name that is no label", meta: with("workspace-name", "-x"), mounted: mounted},
 		{name: "an upper-case name", meta: with("workspace-name", "Feature-x"), mounted: mounted},
-		{name: "a repository with a space", meta: with("repository", "acme/a b"), mounted: mounted},
+		// THE GRAMMAR ALONE DECIDES THESE: the checkout is the one the repository names.
+		{name: "a repository with a space", meta: map[string]string{"workspace": id, "repository": "acme/a b",
+			"checkout-dir": "/work/acme/a b"}, mounted: "/work/acme/a b"},
 		{name: "a repository not the checkout's", meta: with("repository", "Acme/Other"), mounted: mounted},
 		// THE DOT HALVES ALONE DECIDE THESE: the repository is the one the checkout is named for.
 		{name: "a checkout that climbs", meta: map[string]string{"workspace": id, "repository": "../etc",
 			"checkout-dir": "/work/../etc"}, mounted: "/work/../etc"},
 		{name: "a checkout with a dot half", meta: map[string]string{"workspace": id, "repository": "./widgets",
 			"checkout-dir": "/work/./widgets"}, mounted: "/work/./widgets"},
-		{name: "a checkout of one segment", meta: with("checkout-dir", "/work/acme"), mounted: "/work/acme"},
+		{name: "a checkout of one segment", meta: map[string]string{"workspace": id, "repository": "acme",
+			"checkout-dir": "/work/acme"}, mounted: "/work/acme"},
 		{name: "a golden that is no id", meta: with("golden", "gold-1"), mounted: mounted},
 		{name: "an upper-case golden", meta: with("golden", strings.ToUpper(golden)), mounted: mounted},
 		{name: "a golden and a line", meta: with("golden", golden+"\nBILLET_X=1"), mounted: mounted},
@@ -119,6 +123,8 @@ func TestTheWorkspaceAgentSaysWhichWorkspaceItIs(t *testing.T) {
 		{name: "a link to nothing where its environment goes", meta: good, mounted: mounted, left: "dangling"},
 		{name: "a link to nothing where its description goes", meta: good, mounted: mounted, left: "dangling-json"},
 		{name: "a temporary file left", meta: good, mounted: mounted, left: "tmp"},
+		{name: "a temporary description left", meta: good, mounted: mounted, left: "jsontmp"},
+		{name: "a link where its temporary environment goes", meta: good, mounted: mounted, left: "envtmplink"},
 		{name: "a link where its temporary description goes", meta: good, mounted: mounted, left: "tmplink"},
 		{name: "an environment that cannot be written", meta: good, mounted: mounted, printfFails: true},
 		{name: "an earlier one not removed", meta: good, mounted: mounted, unclean: true},
@@ -164,8 +170,13 @@ func TestTheWorkspaceAgentSaysWhichWorkspaceItIs(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(run, ".workspace.env.tmp"), []byte("theirs"), 0o644); err != nil {
 					t.Fatal(err)
 				}
-			case "tmplink":
-				if err := os.Symlink(filepath.Join(dir, "elsewhere"), filepath.Join(run, ".workspace.json.tmp")); err != nil {
+			case "jsontmp":
+				if err := os.WriteFile(filepath.Join(run, ".workspace.json.tmp"), []byte("theirs"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			case "tmplink", "envtmplink":
+				name := map[string]string{"tmplink": ".workspace.json.tmp", "envtmplink": ".workspace.env.tmp"}[tc.left]
+				if err := os.Symlink(filepath.Join(dir, "elsewhere"), filepath.Join(run, name)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -321,14 +332,33 @@ func checkWritten(t *testing.T, run string, wantJSON map[string]string, wantEnv,
 		if _, err := os.Lstat(other); !os.IsNotExist(err) {
 			t.Errorf("%s was written beside a link at %s (%v)", filepath.Base(other), filepath.Base(link), err)
 		}
-	case left == "tmplink":
-		if _, err := os.Lstat(filepath.Join(filepath.Dir(filepath.Dir(run)), "elsewhere")); !os.IsNotExist(err) {
-			t.Errorf("something was written where the link at .workspace.json.tmp points (%v)", err)
+	case left == "tmplink" || left == "envtmplink":
+		name := map[string]string{"tmplink": ".workspace.json.tmp", "envtmplink": ".workspace.env.tmp"}[left]
+		elsewhere := filepath.Join(filepath.Dir(filepath.Dir(run)), "elsewhere")
+
+		if _, err := os.Lstat(elsewhere); !os.IsNotExist(err) {
+			t.Errorf("something was written where the link at %s points (%v)", name, err)
+		}
+
+		if target, err := os.Readlink(filepath.Join(run, name)); err != nil || target != elsewhere {
+			t.Errorf("the link at %s now points at %q (%v), want it left as it was", name, target, err)
 		}
 
 		for _, p := range []string{jsonPath, envPath} {
 			if _, err := os.Lstat(p); !os.IsNotExist(err) {
-				t.Errorf("%s was written beside a link at .workspace.json.tmp (%v)", filepath.Base(p), err)
+				t.Errorf("%s was written beside a link at %s (%v)", filepath.Base(p), name, err)
+			}
+		}
+	case left == "tmp" || left == "jsontmp":
+		name := map[string]string{"tmp": ".workspace.env.tmp", "jsontmp": ".workspace.json.tmp"}[left]
+
+		if got, err := os.ReadFile(filepath.Join(run, name)); err != nil || string(got) != "theirs" {
+			t.Errorf("what was at %s became %q (%v), want it left as it was", name, got, err)
+		}
+
+		for _, p := range []string{jsonPath, envPath} {
+			if _, err := os.Lstat(p); !os.IsNotExist(err) {
+				t.Errorf("%s was written beside what was at %s (%v)", filepath.Base(p), name, err)
 			}
 		}
 	case wantJSON == nil:
@@ -380,7 +410,9 @@ func checkWritten(t *testing.T, run string, wantJSON map[string]string, wantEnv,
 	for _, e := range entries {
 		// WHAT WAS LEFT BEFORE THE BLOCK RAN is the earlier removal's to report, not this
 		// block's to remove.
-		if (left == "tmp" && e.Name() == ".workspace.env.tmp") || (left == "tmplink" && e.Name() == ".workspace.json.tmp") {
+		if (left == "tmp" && e.Name() == ".workspace.env.tmp") || (left == "jsontmp" && e.Name() == ".workspace.json.tmp") ||
+			(left == "tmplink" && e.Name() == ".workspace.json.tmp") ||
+			(left == "envtmplink" && e.Name() == ".workspace.env.tmp") {
 			continue
 		}
 
