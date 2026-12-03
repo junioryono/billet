@@ -619,26 +619,26 @@ const (
 
 // diagnosisLine is one line guestDiagnosis prints: its label, its value and the command's
 // status.
-var diagnosisLine = regexp.MustCompile(`^== ([a-z ]+): (.*) \(status ([0-9]+)\)$`)
+var diagnosisLine = regexp.MustCompile(`^== ([a-z ]+): (.*) \(status (\d+)\)$`)
 
 // diagnosisValues is each label guestDiagnosis prints and the one grammar its value may have
 // (counts, numbers and fixed words, empty when its command failed): a line under another label,
 // or with another value, is not logged.
 var diagnosisValues = map[string]*regexp.Regexp{
-	"claude version":             regexp.MustCompile(`^([0-9]+(\.[0-9]+)*)?$`),
+	"claude version":             regexp.MustCompile(`^(\d+(\.\d+)*)?$`),
 	"agent session there":        regexp.MustCompile(`^$`),
-	"agent pane pid dead status": regexp.MustCompile(`^(pid=[0-9]+ dead=[01] status=[0-9]*( |$))*$`),
-	"runner processes":           regexp.MustCompile(`^[0-9]*$`),
-	"agents running":             regexp.MustCompile(`^[0-9]*$`),
+	"agent pane pid dead status": regexp.MustCompile(`^(pid=\d+ dead=[01] status=\d*( |$))*$`),
+	"runner processes":           regexp.MustCompile(`^\d*$`),
+	"agents running":             regexp.MustCompile(`^\d*$`),
 	"agent unit":                 regexp.MustCompile(`^((` + unitFields + `)( |$))*$`),
-	"settle marker":              regexp.MustCompile(`^([0-9]+( (idle|owed))?)?$`),
-	"debug logs kept":            regexp.MustCompile(`^[0-9]*$`),
+	"settle marker":              regexp.MustCompile(`^(\d+( (idle|owed))?)?$`),
+	"debug logs kept":            regexp.MustCompile(`^\d*$`),
 }
 
 // unitFields is each field of the agent's unit guestDiagnosis keeps and the values systemd
 // gives it, lower-cased and with their hyphens removed as the diagnosis prints them: an exit
 // status in digits, and each state from systemd's own fixed set for a service.
-const unitFields = `execmainstatus=[0-9]+` +
+const unitFields = `execmainstatus=\d+` +
 	`|result=(success|exitcode|signal|coredump|timeout|resources|startlimithit|oomkill|protocol|watchdog|` +
 	`corelimithit|unset)` +
 	`|activestate=(active|inactive|failed|activating|deactivating|reloading|maintenance|refreshing)` +
