@@ -986,7 +986,7 @@ func (s *Server) recheckShare(ctx context.Context, ps *previewSession, g *webaut
 	case !b.rechecking.CompareAndSwap(false, true):
 		// ANOTHER REQUEST RECHECKS IT: served meanwhile, unless no recheck has answered
 		// for longer than any should take.
-		if age >= previewShareStale {
+		if !ps.serves(b, s.opts.Now()) {
 			return nil, http.StatusServiceUnavailable, false
 		}
 
@@ -1004,7 +1004,7 @@ func (s *Server) recheckShare(ctx context.Context, ps *previewSession, g *webaut
 	case status == http.StatusOK:
 		// ENDED OR REPLACED MEANWHILE: bound again, or the session's end said.
 		return nil, 0, true
-	case status == statusUnasked && s.opts.Now().Sub(time.Unix(0, b.proved.Load())) < previewShareStale:
+	case status == statusUnasked && ps.serves(b, s.opts.Now()):
 		// NOT ASKED, NOT REFUSED: GitHub said yes lately, and is asked again next time.
 		return b, http.StatusOK, false
 	case status == http.StatusServiceUnavailable:
@@ -1026,6 +1026,17 @@ func (s *Server) recheckShare(ctx context.Context, ps *previewSession, g *webaut
 	}
 
 	return nil, status, false
+}
+
+// serves says b may be served on its last proof at now: it is still ps's live binding, ps
+// stands, and the proof is younger than previewShareStale. A binding a stream's refusal
+// dropped meanwhile is not served on grace.
+func (ps *previewSession) serves(b *previewBinding, now time.Time) bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	return !ps.ended && ps.binding == b && b.life.Err() == nil &&
+		now.Sub(time.Unix(0, b.proved.Load())) < previewShareStale
 }
 
 // refreshed marks b authorised again at now, and answers true, only while b is still ps's

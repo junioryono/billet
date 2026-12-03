@@ -405,10 +405,13 @@ func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended b
 			refusedIn[repo] = true
 
 			continue
-		case refused == refuseGrantGone, !ended && a.Workspace.State.Terminal():
+		case refused == refuseGrantGone:
 			continue
 		case refused != nil:
 			return WorkspaceList{}, refused
+		case !ended && a.Workspace.State.Terminal():
+			// ENDED WHILE GITHUB WAS ASKED: not in a list of open ones.
+			continue
 		}
 
 		out.Workspaces = append(out.Workspaces, o.response(&a, nil))

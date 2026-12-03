@@ -282,6 +282,115 @@ func TestAnOwnersTerminalOnAnAmbiguousAppCouldNotTell(t *testing.T) {
 	}
 }
 
+// A REFUSAL THAT SAYS NOTHING CAN READ THE REPOSITORY TAKES AWAY READING TOO, and GitHub
+// knowing no such person takes away everything kept of them, on every repository.
+func TestARefusalOfCoverageOrOfThePersonTakesAwayTheirReading(t *testing.T) {
+	t.Parallel()
+
+	api0 := workspace.Workspace{ID: previewWS, Repository: "acme/api", OwnerID: 1001, OrganisationID: 9919,
+		RepositoryID: 7777}
+	web := workspace.Workspace{ID: previewWS, Repository: "acme/web", OwnerID: 1001, OrganisationID: 9919,
+		RepositoryID: 8888}
+	reading := func(ws workspace.Workspace) grantProofKey {
+		return grantProofKey{person: 2002, repository: ws.RepositoryID, organisation: ws.OrganisationID,
+			name: strings.ToLower(ws.Repository)}
+	}
+
+	for name, tc := range map[string]struct {
+		refusal      error
+		apiGone, web bool
+	}{
+		"a repository no App reaches": {fmt.Errorf("%w: %w", workspacectl.ErrNotProved, github.ErrNotCovered),
+			true, false},
+		"a repository outside the target": {fmt.Errorf("%w: %w", workspacectl.ErrNotProved,
+			github.ErrOutsideTarget), true, false},
+		"no such person": {fmt.Errorf("%w: %w: %w", workspacectl.ErrNotProved, github.ErrNoWriteAccess,
+			github.ErrNoSuchPerson), true, true},
+		"an archived repository": {fmt.Errorf("%w: %w", workspacectl.ErrNotProved, github.ErrNoWriteAccess),
+			false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			_, a, _ := controllerOver(t)
+			access := &granteeAccess{}
+			e := edgeOver(t, a, access)
+
+			for _, ws := range []workspace.Workspace{api0, web} {
+				if err := e.ProveGrantee(t.Context(), ws, 2002, false, api.Ask{Fresh: true}); err != nil {
+					t.Fatalf("the read of %s: %v", ws.Repository, err)
+				}
+			}
+
+			access.err = tc.refusal
+			if err := e.ProveGrantee(t.Context(), api0, 2002, true, api.Ask{Fresh: true}); !errors.Is(err,
+				api.ErrNotProved) {
+				t.Fatalf("the refused write: %v", err)
+			}
+
+			if kept := e.proofs.fresh(reading(api0), e.now()); kept == tc.apiGone {
+				t.Errorf("the read of acme/api kept %t after the refusal, want %t", kept, !tc.apiGone)
+			}
+
+			if kept := e.proofs.fresh(reading(web), e.now()); kept == tc.web {
+				t.Errorf("the read of acme/web kept %t after the refusal, want %t", kept, !tc.web)
+			}
+		})
+	}
+}
+
+// A BINDING NAMING A BASIS BILLET DOES NOT KNOW HOLDS NOTHING, whatever grant it names: the
+// grant's role, not a name, says what it gives.
+func TestABindingNamingAnUnknownBasisEndsWhateverGrantItNames(t *testing.T) {
+	t.Parallel()
+
+	for _, basis := range []string{"", "admin"} {
+		synctest.Test(t, func(t *testing.T) {
+			ledger := &previewLedgerFake{ws: aRunningPreviewWorkspace(), found: true,
+				shares: map[string][]workspace.Share{previewWS: hubotShare(workspace.RoleCollaborator)}}
+			p := newEdgePreviews(ledger, &previewStreamsFake{}, previewsConfigured(3000), discard())
+
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+
+			go p.Run(ctx)
+
+			life, cancel := p.Bind(t.Context(), edge.PreviewTarget{Workspace: previewWS, Compute: previewCompute,
+				Ports: []uint16{3000}, Person: 2002, Basis: basis, ShareVia: string(workspace.GranteePerson),
+				ShareVersion: "g1"})
+			defer cancel()
+
+			time.Sleep(previewBindEvery + time.Second)
+			synctest.Wait()
+
+			if !errors.Is(context.Cause(life), edge.ErrAccessRevoked) {
+				t.Errorf("a binding of basis %q on a standing grant ended with %v, want ErrAccessRevoked", basis,
+					context.Cause(life))
+			}
+		})
+	}
+}
+
+// A YES TAKEN BY A CALLER THAT WAITED STANDS ONLY WITHIN ITS LIFE, as well as before any newer
+// no.
+func TestAYesStandsForAWaiterOnlyWithinItsLife(t *testing.T) {
+	t.Parallel()
+
+	var p grantProofs
+
+	key := grantProofKey{person: 2002, repository: 7777, organisation: 9919, name: "acme/api"}
+	t0 := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	p.keep(key, t0, true, false)
+
+	if !p.standsFresh(key, t0, t0.Add(grantProofLife-time.Second)) {
+		t.Error("a yes within its life does not stand")
+	}
+
+	if p.standsFresh(key, t0, t0.Add(grantProofLife)) {
+		t.Error("a yes past its life stands")
+	}
+}
+
 // AN OWNER'S BINDING READS NO SHARES, and a share's binding ends with every other when the
 // shares cannot be read.
 func TestSharesAreReadOnlyForAShareBinding(t *testing.T) {

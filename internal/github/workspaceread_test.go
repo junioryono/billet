@@ -113,8 +113,9 @@ func TestAGranteesWriteIsProvedOnEveryFlag(t *testing.T) {
 	org.user["type"] = "Organization"
 
 	if _, err := org.tokens(t, OrganizationTarget("acme")).ProveGranteeWrite(t.Context(), adaOnWidgets); !errors.Is(err,
-		ErrNoWriteAccess) || !errors.Is(err, ErrNoReadAccess) || Undecided(err) {
-		t.Errorf("an account that is not a person: %v, want both ErrNoWriteAccess and ErrNoReadAccess", err)
+		ErrNoWriteAccess) || !errors.Is(err, ErrNoReadAccess) || !errors.Is(err, ErrNoSuchPerson) || Undecided(err) {
+		t.Errorf("an account that is not a person: %v, want ErrNoWriteAccess, ErrNoReadAccess and ErrNoSuchPerson",
+			err)
 	}
 
 	for role, want := range map[string]string{"admin": "yes", "write": "yes", "read": "no"} {

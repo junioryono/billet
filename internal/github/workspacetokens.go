@@ -57,6 +57,11 @@ var (
 	// ErrNoReadAccess is GitHub's answer that the user may not read the repository:
 	// their base role is none, or GitHub knows no such person (#1322).
 	ErrNoReadAccess = errors.New("github: the user may not read the repository")
+	// ErrNoSuchPerson is GitHub's answer that no person holds the id: no such user, or an
+	// account that is not a person. It says nothing of one repository, and a caller keeping
+	// GitHub's word drops all it held of that person. It travels beside ErrNoWriteAccess or
+	// ErrNoReadAccess, whichever proof asked.
+	ErrNoSuchPerson = errors.New("github: no person holds that id")
 )
 
 // RepositoryTokenRenewal is how long before its expiry a repository token is
@@ -1326,7 +1331,7 @@ func (w WorkspaceTokens) login(ctx context.Context, userID int64) (string, error
 	switch status {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		return "", fmt.Errorf("%w: GitHub knows no user %d", ErrNoWriteAccess, userID)
+		return "", fmt.Errorf("%w: %w: GitHub knows no user %d", ErrNoWriteAccess, ErrNoSuchPerson, userID)
 	default:
 		return "", notAnswered(fmt.Sprintf("read user %d", userID), status, body)
 	}
@@ -1343,7 +1348,7 @@ func (w WorkspaceTokens) login(ctx context.Context, userID int64) (string, error
 	// A WORKSPACE BELONGS TO A PERSON: an organisation or a bot holds no write
 	// access of its own to prove.
 	if user.Type != "User" {
-		return "", fmt.Errorf("%w: account %d is not a user", ErrNoWriteAccess, userID)
+		return "", fmt.Errorf("%w: %w: account %d is not a user", ErrNoWriteAccess, ErrNoSuchPerson, userID)
 	}
 
 	return user.Login, nil

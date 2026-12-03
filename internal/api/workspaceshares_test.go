@@ -38,8 +38,12 @@ type sharing struct {
 	// during runs once, under the backend's lock, while a proof is asked, as GitHub
 	// answering slowly lets the ledger move.
 	during func(f *fakeWorkspaces)
-	// next answers the proofs asked, in turn, before readers and writers do.
-	next []error
+	// next answers the proofs asked of acme/api, in turn, before readers and writers do;
+	// repoAnswers answers another repository's; endsWhileAsked is a workspace that ends
+	// while its proof is asked.
+	next           []error
+	repoAnswers    map[string]error
+	endsWhileAsked string
 }
 
 func (f *fakeWorkspaces) share() *sharing {
@@ -88,7 +92,7 @@ func (f *fakeWorkspaces) ResolveGrantee(_ context.Context, _ workspace.Workspace
 	return 0, api.ErrNotProved
 }
 
-func (f *fakeWorkspaces) ProveGrantee(_ context.Context, _ workspace.Workspace, person int64, write bool,
+func (f *fakeWorkspaces) ProveGrantee(_ context.Context, ws workspace.Workspace, person int64, write bool,
 	ask api.Ask,
 ) error {
 	fresh := ask.Fresh
@@ -112,6 +116,16 @@ func (f *fakeWorkspaces) ProveGrantee(_ context.Context, _ workspace.Workspace, 
 	if during := s.during; during != nil {
 		s.during = nil
 		during(f)
+	}
+
+	if ws.ID == s.endsWhileAsked && ws.ID != "" {
+		row := f.rows[ws.ID]
+		row.State = workspace.StateDestroyed
+		f.rows[ws.ID] = row
+	}
+
+	if err, ok := s.repoAnswers[ws.Repository]; ok {
+		return err
 	}
 
 	if len(s.next) > 0 {
@@ -580,13 +594,28 @@ func TestASharedListKeepsNoRowOfARepositoryRefusedLater(t *testing.T) {
 	ws.sharing.shares[wsID(4)] = []workspace.Share{{WorkspaceID: wsID(4), Kind: workspace.GranteePerson,
 		GranteeID: 2002, GranteeLogin: "hubot", Role: workspace.RoleViewer, GrantedBy: "octocat"}}
 	ws.sharing.next = []error{nil, api.ErrNotProved}
+
+	// ANOTHER REPOSITORY'S ROW, PROVED, STANDS; one that ENDS while GitHub is asked leaves an
+	// open list.
+	ws.rows[wsID(5)] = workspace.Workspace{ID: wsID(5), OwnerID: 1001, Owner: "octocat", Repository: "acme/web",
+		RepositoryID: 9, Name: "web", State: workspace.StateRunning}
+	ws.sharing.shares[wsID(5)] = []workspace.Share{{WorkspaceID: wsID(5), Kind: workspace.GranteePerson,
+		GranteeID: 2002, GranteeLogin: "hubot", Role: workspace.RoleViewer, GrantedBy: "octocat"}}
+	ws.rows[wsID(6)] = workspace.Workspace{ID: wsID(6), OwnerID: 1001, Owner: "octocat", Repository: "acme/ops",
+		RepositoryID: 10, Name: "ops", State: workspace.StateRunning}
+	ws.sharing.shares[wsID(6)] = []workspace.Share{{WorkspaceID: wsID(6), Kind: workspace.GranteePerson,
+		GranteeID: 2002, GranteeLogin: "hubot", Role: workspace.RoleViewer, GrantedBy: "octocat"}}
+	ws.sharing.repoAnswers = map[string]error{"acme/web": nil, "acme/ops": nil}
+	ws.sharing.endsWhileAsked = wsID(6)
 	a := workspacesAPI(t, ws)
 
 	code, body := send(t, a, hubot(t), http.MethodGet, "/api/v1/workspaces", "/api/v1/workspaces?shared=true", "")
 
 	var list api.WorkspaceList
-	if err := json.Unmarshal(body, &list); err != nil || code != http.StatusOK || len(list.Workspaces) != 0 {
-		t.Errorf("a list whose repository GitHub refused at its second row: %d %s, want 200 and none", code, body)
+	if err := json.Unmarshal(body, &list); err != nil || code != http.StatusOK || len(list.Workspaces) != 1 ||
+		list.Workspaces[0].ID != wsID(5) {
+		t.Errorf("a list whose acme/api GitHub refused at its second row and whose acme/ops ended: %d %s, want "+
+			"only acme/web's", code, body)
 	}
 }
 

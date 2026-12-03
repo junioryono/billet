@@ -171,6 +171,29 @@ func (p *grantProofs) keep(k grantProofKey, asked time.Time, yes, noRead bool) b
 	return false
 }
 
+// forget records a no for person at asked against every proof kept of them, so no yes asked
+// before it answers again, on any repository.
+func (p *grantProofs) forget(person int64, asked time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	for key, held := range p.held {
+		if key.person == person && asked.After(held.no) {
+			held.no = asked
+			p.held[key] = held
+		}
+	}
+}
+
+// standsFresh says a yes for k asked at asked still answers at now: no no heard since, and
+// younger than grantProofLife.
+func (p *grantProofs) standsFresh(k grantProofKey, asked, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return asked.After(p.held[k].no) && now.Sub(asked) < grantProofLife && !now.Before(asked)
+}
+
 // spend counts one question of payer's against the hour's budget, and says whether it
 // fits. The clock is read under the lock, and the hour only moves forward.
 func (p *grantProofs) spend(payer int64, now func() time.Time) bool {
@@ -283,6 +306,9 @@ func (e *edgeWorkspaces) ProveGrantee(ctx context.Context, ws workspace.Workspac
 			return fmt.Errorf("a grantee's proof for GitHub user %d answered yes at no time", person)
 		case !e.proofs.stands(key, asked):
 			return fmt.Errorf("%w: GitHub refused GitHub user %d after it was asked", api.ErrNotProved, person)
+		case !e.proofs.standsFresh(key, asked, e.now()):
+			// OUTLIVED WHILE THIS CALLER WAITED: asked again rather than taken past its life.
+			return fmt.Errorf("a grantee's proof for GitHub user %d outlived its life while it was shared", person)
 		}
 
 		return nil
@@ -343,7 +369,16 @@ func (e *edgeWorkspaces) prove(ctx context.Context, ws workspace.Workspace, key 
 		// A NEWER NO WAS HEARD WHILE THIS WAS ASKED: GitHub's latest word stands.
 		return asked, fmt.Errorf("%w: GitHub refused GitHub user %d after it was asked", api.ErrNotProved, person)
 	case grantRefused(err):
-		e.proofs.keep(key, asked, false, errors.Is(err, github.ErrNoReadAccess))
+		// A REFUSAL THAT SAYS NOTHING CAN READ the repository (no role, no App reaching it, a
+		// repository outside the target) takes away reading too; GitHub knowing no such
+		// person takes away everything kept of them, on every repository.
+		e.proofs.keep(key, asked, false, errors.Is(err, github.ErrNoReadAccess) ||
+			errors.Is(err, github.ErrNotCovered) || errors.Is(err, github.ErrOutsideTarget) ||
+			errors.Is(err, ErrNoWorkspacesApp))
+
+		if errors.Is(err, github.ErrNoSuchPerson) {
+			e.proofs.forget(key.person, asked)
+		}
 
 		return asked, fmt.Errorf("%w: %w", api.ErrNotProved, err)
 	}

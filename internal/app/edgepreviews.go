@@ -242,10 +242,15 @@ func (p *edgePreviews) Bind(ctx context.Context, t edge.PreviewTarget) (context.
 		access: api.Access{Person: t.Person, Basis: t.Basis, Via: workspace.GranteeKind(t.ShareVia),
 			Version: t.ShareVersion, ProvedWriter: t.ProvedWriter}, attach: t.Attach}
 
-	// A BINDING THAT NAMES NO BASIS is judged as a share's that gives nothing, so the next
-	// pass ends it: only a target saying it is the owner's is exempt from the shares.
-	if b.access.Basis == "" {
-		b.access.Basis = "unknown"
+	// A BINDING THAT NAMES NO BASIS BILLET KNOWS is judged as a share's that gives nothing,
+	// whatever grant it names, so the next pass ends it: only a target saying it is the
+	// owner's is exempt from the shares, and only a role's names a grant.
+	switch workspace.Role(b.access.Basis) {
+	case workspace.RoleViewer, workspace.RoleCollaborator:
+	default:
+		if !b.access.Owner() {
+			b.access.Basis, b.access.Via, b.access.Version = "unknown", "", ""
+		}
 	}
 
 	p.mu.Lock()
