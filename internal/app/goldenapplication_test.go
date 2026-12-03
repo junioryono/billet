@@ -145,12 +145,22 @@ func newAppBuild(t *testing.T, hostWire int) *appBuild {
 func newAppBuildWith(t *testing.T, hostWire int, opts ...workspacectl.Option) *appBuild {
 	t.Helper()
 
+	return newAppBuildOver(t, hostWire, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}}, opts...)
+}
+
+// newAppBuildOver is newAppBuildWith under a configuration the test keeps, and may change.
+func newAppBuildOver(
+	t *testing.T, hostWire int, cfg *config.WorkspacesConfig, opts ...workspacectl.Option,
+) *appBuild {
+	t.Helper()
+
 	events := &[]string{}
 	offset := &atomic.Int64{}
 	clock := func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
 	access := &buildAccess{events: events, now: clock}
 
-	ctl, a, wire := controllerOver(t, append([]workspacectl.Option{workspacectl.WithWriteAccess(access),
+	ctl, a, wire := controllerWith(t, cfg, append([]workspacectl.Option{workspacectl.WithWriteAccess(access),
 		workspacectl.WithClock(clock)}, opts...)...)
 
 	// THE HOST REGISTERED AGAIN AT THE WIRE THE TEST NAMES, the ledger's and the wire's word.

@@ -126,6 +126,19 @@ func TestALaunchWithoutWhatItNeedsIsRefused(t *testing.T) {
 	}{
 		"no name":          {func(s *provider.Spec) { s.Name = "" }, "name"},
 		"a network policy": {func(s *provider.Spec) { s.Egress = egress.Observe() }, "network policy"},
+		"a listed policy on a plain golden build": {func(s *provider.Spec) {
+			s.Workload = provider.WorkloadGoldenBuild
+			s.Egress = listed(t)
+		}, "network policy"},
+		"an application's build with no policy": {func(s *provider.Spec) {
+			s.Workload = provider.WorkloadGoldenBuild
+			s.Application = &provider.GoldenApplication{}
+		}, "listed network"},
+		"an application's build watched, not listed": {func(s *provider.Spec) {
+			s.Workload = provider.WorkloadGoldenBuild
+			s.Application = &provider.GoldenApplication{}
+			s.Egress = egress.Observe()
+		}, "listed network"},
 		"a workspace":      {func(s *provider.Spec) { s.Workspace = &provider.WorkspaceSpec{} }, "through LaunchWorkspace"},
 		"no registration":  {func(s *provider.Spec) { s.JITConfig = "" }, "JIT config"},
 		"no command":       {func(s *provider.Spec) { s.Command = nil }, "RunFor"},
@@ -539,4 +552,16 @@ func TestTheRegistrationIsNeverRetained(t *testing.T) {
 			t.Errorf("%s renders the registration:\n%s", name, rendered)
 		}
 	}
+}
+
+// listed is a listed network policy, as an application's build carries one.
+func listed(t *testing.T) *egress.Policy {
+	t.Helper()
+
+	p, err := egress.Compile([]string{"registry.npmjs.org"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return p
 }

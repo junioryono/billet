@@ -116,19 +116,24 @@ func buildRecord(t *testing.T, h *harness) resources {
 func TestAnApplicationsBuildIsToldWhatNamesIt(t *testing.T) {
 	t.Parallel()
 
-	h := appHarness(t)
+	k := &egressKernel{}
+	h, _ := egressHarness(t, k)
 
 	var (
-		vmm      *fakeVMM
-		atJailer *applicationRecord
+		vmm            *fakeVMM
+		atJailer       *applicationRecord
+		listedAtJailer bool
 	)
 
 	h.mu.Lock()
 	h.onJailer = func(id string) {
-		// WHAT THE JAIL RECORDS AS THE JAILER STARTS THE VMM, before any guest runs.
+		// WHAT THE JAIL RECORDS AS THE JAILER STARTS THE VMM, before any guest runs, and the
+		// list already bound to the build's tap.
 		if res, err := resourcesOf(h.p.jailFor(theInstance)); err == nil {
 			atJailer = res.Application
 		}
+
+		listedAtJailer = k.holds(": jump job_" + theInstance)
 
 		vmm = h.serveVMM(t, id)
 	}
@@ -136,6 +141,10 @@ func TestAnApplicationsBuildIsToldWhatNamesIt(t *testing.T) {
 
 	if _, err := h.p.Launch(t.Context(), anApplicationBuild()); err != nil {
 		t.Fatalf("Launch: %v", err)
+	}
+
+	if !listedAtJailer {
+		t.Errorf("the build's VMM was started before its list was bound to its tap: %q", k.all())
 	}
 
 	want := applicationRecord{Repository: "acme/widgets", RepositoryID: appRepoID, Commit: appCommit, Digest: appDigest}
