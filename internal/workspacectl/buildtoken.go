@@ -20,8 +20,8 @@ const (
 	// heldAskBound bounds one golden_held: a poll waiting in the queue of a node busy with
 	// another build's capture, or of one that stopped polling, costs a pass this long and
 	// never the pass, whose renewals of running workspaces' tokens wait behind it. Above
-	// what a node spends on one: its push's 4 s and two asks of the claim, each a 5 s dial
-	// and the hold's 10 s exchange.
+	// what a node spends on one: its push's 4 s and its hold's 30 s (two asks of the claim,
+	// each a 5 s dial and the hold's 10 s exchange), each counting its wait for the lease.
 	heldAskBound = 35 * time.Second
 	// buildMintsMax bounds the tokens this process mints for one build, for liveness only: a
 	// guest that takes none of them refuses at its hold for its token.

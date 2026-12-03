@@ -51,6 +51,10 @@ func (p *Provider) PushBuildToken(ctx context.Context, id string, repositoryID i
 
 	fingerprint := agentauth.TokenFingerprint(tok.Token.Reveal())
 
+	// THE PUSH'S BOUND COUNTS ITS WAIT FOR THE LEASE'S LOCK, which a capture may hold.
+	ctx, cancel := context.WithTimeout(ctx, buildPushBound)
+	defer cancel()
+
 	return p.withOwnJail(ctx, id, func(j jail) error {
 		res, err := resourcesOf(j)
 		if err != nil {
@@ -76,9 +80,6 @@ func (p *Provider) PushBuildToken(ctx context.Context, id string, repositoryID i
 			return fmt.Errorf("firecracker: %s was pushed %d build tokens, all a build is pushed", j.id,
 				len(res.BuildTokens))
 		}
-
-		ctx, cancel := context.WithTimeout(ctx, buildPushBound)
-		defer cancel()
 
 		stream, err := p.dialBuildReceiver(ctx, j, res)
 		if err != nil {
@@ -141,6 +142,10 @@ func (p *Provider) dialBuildReceiver(ctx context.Context, j jail, res resources)
 // could-not-tell: a guest a failed capture left paused answers nothing, and so is never
 // captured again here.
 func (p *Provider) GoldenHold(ctx context.Context, id string) (provider.GoldenHold, error) {
+	// ONE BUDGET FOR THE LEASE'S LOCK AND BOTH ASKS, so the poll's bound is never outrun.
+	ctx, cancel := context.WithTimeout(ctx, 2*claimAttempt)
+	defer cancel()
+
 	var res resources
 
 	if err := p.withOwnJail(ctx, id, func(j jail) error {
