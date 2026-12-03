@@ -498,7 +498,7 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// ended as well as the first: its hooks record only under it, and the state service
 	// answers only a record of the attempt that runs now.
 	if err := startAndWatch(c, func(c agentStartConfig) error {
-		attempt, err := beginAttempt(c)
+		attempt, err := beginAttempt(ctx, c)
 		if err != nil {
 			return err
 		}
@@ -594,7 +594,13 @@ var attemptRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // record an earlier attempt left is gone. A late hook of an earlier attempt, a Claude Code
 // the owner runs in the terminal, and one the agent runs itself under another session each
 // record under another identity, or none, and are never answered as this one.
-func beginAttempt(c agentStartConfig) (agentAttempt, error) {
+func beginAttempt(ctx context.Context, c agentStartConfig) (agentAttempt, error) {
+	// NOTHING OF A START PAST ITS BOUND: an expired start neither clears the records nor
+	// replaces the identity that runs now.
+	if err := ctx.Err(); err != nil {
+		return agentAttempt{}, fmt.Errorf("begin the agent's attempt: %w", err)
+	}
+
 	if err := clearRecords(c.state); err != nil {
 		return agentAttempt{}, err
 	}
@@ -605,6 +611,10 @@ func beginAttempt(c agentStartConfig) (agentAttempt, error) {
 	}
 
 	a := agentAttempt{id: fmt.Sprintf("%x", raw), conversation: c.conversation}
+
+	if err := ctx.Err(); err != nil {
+		return agentAttempt{}, fmt.Errorf("begin the agent's attempt: %w", err)
+	}
 
 	// ROOT'S ALONE, in /run/billet, which only root may write: the account the agent runs as
 	// cannot name the attempt the service answers for.
@@ -663,10 +673,23 @@ func lockAgentStart(ctx context.Context, attempt string) (func(), error) {
 	}
 }
 
-// within says path lies within dir, by whole components, once each's parent is resolved as
-// the kernel resolves it: dir's parent and path's parent exist, which the start made.
+// within says path lies within dir, by whole components, once each is resolved as the
+// kernel resolves it: dir's parent and path's parent exist, which the start made.
 func within(path, dir string) (bool, error) {
+	// THE WHOLE PATH WHERE IT EXISTS, a link at its end included (the start's MkdirAll and
+	// Chown follow one), and its parent's resolution beside its name where it does not.
 	resolve := func(p string) (string, error) {
+		p = filepath.Clean(p)
+
+		whole, err := filepath.EvalSymlinks(p)
+
+		switch {
+		case err == nil:
+			return whole, nil
+		case !errors.Is(err, iofs.ErrNotExist):
+			return "", err
+		}
+
 		parent, err := filepath.EvalSymlinks(filepath.Dir(p))
 		if err != nil {
 			return "", err

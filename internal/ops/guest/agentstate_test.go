@@ -68,7 +68,7 @@ func served(t *testing.T) agentServeConfig {
 func started(t *testing.T, c agentServeConfig) agentAttempt {
 	t.Helper()
 
-	a, err := beginAttempt(agentStartConfig{state: c.state, attempt: c.attempt, conversation: conversation})
+	a, err := beginAttempt(t.Context(), agentStartConfig{state: c.state, attempt: c.attempt, conversation: conversation})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +283,7 @@ func TestAnAttemptBeginsFromNoRecordAndAnIdentityOfItsOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := beginAttempt(agentStartConfig{state: stuck.state, attempt: stuck.attempt}); err == nil {
+	if _, err := beginAttempt(t.Context(), agentStartConfig{state: stuck.state, attempt: stuck.attempt}); err == nil {
 		t.Error("an attempt began beside a record that could not be removed")
 	}
 }
@@ -313,7 +313,7 @@ func TestEveryAttemptOfAStartBeginsItsOwnAttemptFirst(t *testing.T) {
 
 	attempt, _, _ = strings.Cut(attempt, "}, func(c agentStartConfig) (bool, error) {")
 
-	begun, started := strings.Index(attempt, "beginAttempt(c)"),
+	begun, started := strings.Index(attempt, "beginAttempt(ctx, c)"),
 		strings.Index(attempt, "startAgentSession(ctx, c, account, environment, attempt)")
 	if begun < 0 || started < 0 || begun > started {
 		t.Errorf("the start function begins the attempt at %d, want before the session's start (%d)", begun, started)
@@ -511,7 +511,7 @@ func TestAReadThatSpansANewAttemptAnswersNothingOfTheOldOne(t *testing.T) {
 				if reads == 1 {
 					// THE NEW ATTEMPT, WORKING, AND THE OLD ONE'S LATE HOOK, while the old one's
 					// session is read; the session reads down from now on.
-					current, err := beginAttempt(agentStartConfig{state: c.state, attempt: c.attempt,
+					current, err := beginAttempt(t.Context(), agentStartConfig{state: c.state, attempt: c.attempt,
 						conversation: conversation})
 					if err != nil {
 						t.Error(err)

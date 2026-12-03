@@ -188,6 +188,7 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 		stuck        bool
 		attemptStuck bool
 		empty        bool
+		unlisted     bool
 		started      bool
 	}{
 		{name: "a guest with billet", started: true},
@@ -195,6 +196,7 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 		{name: "a service that does not start", startFails: true, started: true},
 		{name: "an earlier record that cannot be removed", stuck: true},
 		{name: "an earlier attempt that cannot be removed", attemptStuck: true},
+		{name: "a directory that cannot be listed", unlisted: true},
 		{name: "nothing earlier at all", empty: true, started: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -234,6 +236,17 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 			}
 
 			switch {
+			case tc.unlisted:
+				// A DIRECTORY ITS READER CANNOT LIST, whose glob would say nothing is there.
+				if os.Geteuid() == 0 {
+					t.Skip("root lists any directory")
+				}
+
+				if err := os.Chmod(agentDir, 0o300); err != nil {
+					t.Fatal(err)
+				}
+
+				t.Cleanup(func() { _ = os.Chmod(agentDir, 0o755) })
 			case tc.empty:
 			case tc.stuck:
 				// A NON-EMPTY DIRECTORY IN THE RECORD'S PLACE, which nothing here can remove.
@@ -288,7 +301,7 @@ echo after >>"$CALLS"
 				}
 			}
 
-			cleared := !tc.noBillet && !tc.stuck && !tc.attemptStuck && !tc.empty
+			cleared := !tc.noBillet && !tc.stuck && !tc.attemptStuck && !tc.empty && !tc.unlisted
 			for _, f := range []string{record, attempt, scoped} {
 				if _, err := os.Lstat(f); cleared && !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("the snapshot's %s is still there: %v", filepath.Base(f), err)

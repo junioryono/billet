@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -67,6 +68,14 @@ func TestAStartsLockIsWaitedForWithinItsBound(t *testing.T) {
 	waiting := asked(t.Context(), attempt)
 
 	time.Sleep(2 * agentLockPoll)
+
+	// NOT GIVEN WHILE ITS HOLDER HOLDS IT, whenever the waiter first asked.
+	select {
+	case r := <-waiting:
+		t.Fatalf("a waiter was given the lock while its holder held it: %v", r.err)
+	default:
+	}
+
 	release()
 
 	select {
@@ -100,18 +109,57 @@ func TestAnAttemptWithinTheStateIsJudgedByResolvedComponents(t *testing.T) {
 	}
 
 	for name, c := range map[string]struct {
-		attempt string
-		inside  bool
+		attempt, state string
+		inside         bool
 	}{
-		"a sibling":              {filepath.Join(root, "agent-attempt"), false},
-		"a child":                {filepath.Join(state, "attempt"), true},
-		"a child named ..x":      {filepath.Join(state, "..attempt"), true},
-		"the directory itself":   {state, true},
-		"through a link's alias": {filepath.Join(alias, "attempt"), true},
+		"a sibling":              {filepath.Join(root, "agent-attempt"), state, false},
+		"a child":                {filepath.Join(state, "attempt"), state, true},
+		"a child named ..x":      {filepath.Join(state, "..attempt"), state, true},
+		"the directory itself":   {state, state, true},
+		"through a link's alias": {filepath.Join(alias, "attempt"), state, true},
+		// --state ITSELF A LINK, which the start's MkdirAll and Chown follow to its target.
+		"under a linked state's target": {filepath.Join(state, "attempt"), alias, true},
+		"a state with a trailing slash": {filepath.Join(state, "attempt"), state + "/", true},
+		"a sibling of a linked state":   {filepath.Join(root, "agent-attempt"), alias, false},
 	} {
-		inside, err := within(c.attempt, state)
+		inside, err := within(c.attempt, c.state)
 		if err != nil || inside != c.inside {
 			t.Errorf("%s: within = %t, %v, want %t", name, inside, err, c.inside)
 		}
+	}
+}
+
+// A START PAST ITS BOUND BEGINS NO ATTEMPT: the records and the identity that runs now stay
+// as they were.
+func TestAnExpiredStartBeginsNoAttempt(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	c := agentStartConfig{state: filepath.Join(dir, "agent"), attempt: filepath.Join(dir, "agent-attempt")}
+
+	if err := os.Mkdir(c.state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	record := filepath.Join(c.state, recordName(strings.Repeat("ab", 16)))
+	for _, f := range []string{record, c.attempt} {
+		if err := os.WriteFile(f, []byte(strings.Repeat("ab", 16)+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := beginAttempt(ctx, c); !errors.Is(err, context.Canceled) {
+		t.Errorf("an expired start's attempt answered %v, want its context's end", err)
+	}
+
+	if _, err := os.Stat(record); err != nil {
+		t.Errorf("an expired start cleared the records: %v", err)
+	}
+
+	if raw, err := os.ReadFile(c.attempt); err != nil || string(raw) != strings.Repeat("ab", 16)+"\n" {
+		t.Errorf("an expired start replaced the identity that runs now: %q, %v", raw, err)
 	}
 }

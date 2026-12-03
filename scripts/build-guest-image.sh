@@ -2514,10 +2514,16 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	# the agent's start judges one): no argument list a full directory could overflow, and no
 	# file of the account's that is not a record. Each rm's own status is the verdict: find's
 	# -delete answers 0 on macOS for what it could not remove.
+	# A DIRECTORY THAT CANNOT BE LISTED IS NOT AN EMPTY ONE: a glob says neither, so ls is
+	# asked first. The digits spelled out, in the C locale, so a range takes nothing Go's
+	# rule would not.
 	clear_agent_records() {
-		local record
+		local record LC_ALL=C
+		if [ -e "$agent_dir" ] && ! ls -A -- "$agent_dir" >/dev/null 2>&1; then
+			return 1
+		fi
 		for record in "$agent_dir"/state.json "$agent_dir"/state.*.json; do
-			[[ ${record##*/} =~ ^state(\.[0-9a-f]{32})?\.json$ ]] || continue
+			[[ ${record##*/} =~ ^state(\.[0123456789abcdef]{32})?\.json$ ]] || continue
 			rm -f -- "$record" || return 1
 		done
 	}
