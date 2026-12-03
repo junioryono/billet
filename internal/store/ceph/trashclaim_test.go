@@ -1,0 +1,426 @@
+package ceph
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// claimFake is rbd as the reference node's Ceph 20.2.0 answered the trash claim's commands
+// (measured 2026-12-03): a trash entry carrying a snapshot refused by `trash rm` with 39; a
+// restore by id that succeeds once (a second exits 2, onto a name the pool holds exits 17) and
+// keeps the id, as a move back does; and `snap rm` of a snapshot a child reads moving it to the
+// trash namespace with exit 0.
+type claimFake struct {
+	calls    [][]string
+	trash    map[string]string            // id -> name
+	pool     map[string]string            // name -> id
+	snaps    map[string]map[string]string // id -> snapshot -> namespace
+	children map[string]int               // id@snapshot -> children
+	// taken are trash ids another restore takes first.
+	taken map[string]bool
+	// infoID overrides the id `rbd info` answers for a name.
+	infoID map[string]string
+}
+
+func newClaimFake() *claimFake {
+	return &claimFake{
+		trash: map[string]string{}, pool: map[string]string{}, snaps: map[string]map[string]string{},
+		children: map[string]int{}, taken: map[string]bool{}, infoID: map[string]string{},
+	}
+}
+
+func exitError(code int, message string) error {
+	return fmt.Errorf("exit status %d: %w", code, cacheExitError{code: code, message: message})
+}
+
+// claimFakeName is the name a pool handle or a trash spec names, after its pool.
+func claimFakeName(handle string) string {
+	_, name, _ := strings.Cut(handle, "/")
+
+	return name
+}
+
+func (f *claimFake) run(_ context.Context, _ string, args []string) ([]byte, error) {
+	f.calls = append(f.calls, slices.Clone(args))
+
+	switch {
+	case slices.Contains(args, "trash"):
+		return f.trashVerb(args[slices.Index(args, "trash")+1:])
+	case slices.Contains(args, "snap"):
+		return f.snapVerb(args[slices.Index(args, "snap")+1:])
+	case slices.Contains(args, "children"):
+		spec := args[len(args)-1]
+		name, snap, _ := strings.Cut(claimFakeName(spec), "@")
+
+		entries := make([]map[string]string, f.children[f.pool[name]+"@"+snap])
+		for i := range entries {
+			entries[i] = map[string]string{"image": "child"}
+		}
+
+		return json.Marshal(entries)
+	case slices.Contains(args, "info"):
+		name := claimFakeName(args[len(args)-1])
+		id, ok := f.pool[name]
+		if !ok {
+			return nil, exitError(2, "rbd: error opening image: (2) No such file or directory")
+		}
+		if over, ok := f.infoID[name]; ok {
+			id = over
+		}
+
+		return json.Marshal(map[string]string{"name": name, "id": id})
+	case slices.Contains(args, "ls"):
+		names := []string{}
+		for name := range f.pool {
+			names = append(names, name)
+		}
+
+		slices.Sort(names)
+
+		return json.Marshal(names)
+	}
+
+	return nil, fmt.Errorf("claimFake does not understand %v", args)
+}
+
+func (f *claimFake) trashVerb(args []string) ([]byte, error) {
+	switch args[0] {
+	case "list":
+		type entry struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+
+		entries := []entry{}
+		for id, name := range f.trash {
+			entries = append(entries, entry{ID: id, Name: name})
+		}
+
+		slices.SortFunc(entries, func(a, b entry) int { return strings.Compare(a.ID, b.ID) })
+
+		return json.Marshal(entries)
+	case "rm":
+		id := claimFakeName(args[len(args)-1])
+		if _, ok := f.trash[id]; !ok {
+			return nil, exitError(2, "Removing image: 0% complete...failed.")
+		}
+		if len(f.snaps[id]) != 0 {
+			return nil, exitError(39, "rbd: image has snapshots - these must be deleted with 'rbd snap purge' "+
+				"before the image can be removed.")
+		}
+
+		delete(f.trash, id)
+
+		return nil, nil
+	case "restore":
+		id := args[slices.Index(args, "--image-id")+1]
+		name := args[slices.Index(args, "--image")+1]
+
+		if _, ok := f.trash[id]; !ok || f.taken[id] {
+			delete(f.trash, id)
+
+			return nil, exitError(2, "rbd: error: image does not exist in trash")
+		}
+		if _, ok := f.pool[name]; ok {
+			return nil, exitError(17, "rbd: error: an image with the same name already exists")
+		}
+
+		delete(f.trash, id)
+		f.pool[name] = id
+
+		return nil, nil
+	case "mv":
+		name := claimFakeName(args[len(args)-1])
+		id, ok := f.pool[name]
+		if !ok {
+			return nil, exitError(2, "rbd: error opening image: (2) No such file or directory")
+		}
+
+		delete(f.pool, name)
+		f.trash[id] = name
+
+		return nil, nil
+	}
+
+	return nil, fmt.Errorf("claimFake does not understand trash %v", args)
+}
+
+func (f *claimFake) snapVerb(args []string) ([]byte, error) {
+	switch args[0] {
+	case "ls":
+		var id string
+		if i := slices.Index(args, "--image-id"); i >= 0 {
+			id = args[i+1]
+			if _, ok := f.trash[id]; !ok {
+				return nil, exitError(2, "rbd: (2) No such file or directory")
+			}
+		} else {
+			var ok bool
+			if id, ok = f.pool[claimFakeName(args[len(args)-1])]; !ok {
+				return nil, exitError(2, "rbd: (2) No such file or directory")
+			}
+		}
+
+		type entry struct {
+			Name      string            `json:"name"`
+			Namespace map[string]string `json:"namespace"`
+		}
+
+		entries := []entry{}
+		for snap, ns := range f.snaps[id] {
+			entries = append(entries, entry{Name: snap, Namespace: map[string]string{"type": ns}})
+		}
+
+		slices.SortFunc(entries, func(a, b entry) int { return strings.Compare(a.Name, b.Name) })
+
+		return json.Marshal(entries)
+	case "rm":
+		name, snap, _ := strings.Cut(claimFakeName(args[len(args)-1]), "@")
+		id := f.pool[name]
+
+		if _, ok := f.snaps[id][snap]; !ok {
+			return nil, exitError(2, "rbd: failed to remove snapshot: (2) No such file or directory")
+		}
+
+		// A SNAPSHOT A CHILD READS GOES TO THE TRASH NAMESPACE, AND rm EXITS 0.
+		if f.children[id+"@"+snap] > 0 {
+			delete(f.snaps[id], snap)
+			f.snaps[id]["trashed-"+snap] = "trash"
+
+			return nil, nil
+		}
+
+		delete(f.snaps[id], snap)
+
+		return nil, nil
+	}
+
+	return nil, fmt.Errorf("claimFake does not understand snap %v", args)
+}
+
+// ran reports whether any call named verb at its start, after the client's own arguments.
+func (f *claimFake) ran(words ...string) bool {
+	for _, call := range f.calls {
+		if i := slices.Index(call, words[0]); i >= 0 && len(call) >= i+len(words) &&
+			slices.Equal(call[i:i+len(words)], words) {
+			return true
+		}
+	}
+
+	return false
+}
+
+const (
+	claimOwner   = "deployment-a/node-1"
+	claimBuilder = "billet-0123456789abcdef0123456789abcdef"
+	claimID      = "8f0924ddd5597c"
+	claimGen     = "g20261203170000"
+)
+
+func claimClient(t *testing.T, f *claimFake, owner string) *Client {
+	t.Helper()
+
+	opts := []Option{WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(f.run)}
+	if owner != "" {
+		opts = append(opts, WithMapOwner(owner))
+	}
+
+	c, err := New(valid(), opts...)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	return c
+}
+
+// A BUILDER'S CLONE IN THE TRASH CARRYING ITS CAPTURE GENERATION IS SETTLED AND DELETED (#1282):
+// claimed by a restore under this node's name, its generation removed by name, moved back, and
+// deleted by the id the restore and the move kept.
+func TestABuildersCloneCarryingItsGenerationIsPurged(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	f.trash[claimID] = claimBuilder
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+
+	c := claimClient(t, f, claimOwner)
+
+	n, err := c.PurgeTrash(t.Context())
+	if err != nil || n != 1 {
+		t.Fatalf("PurgeTrash = %d, %v, want the entry purged", n, err)
+	}
+
+	if len(f.trash) != 0 || len(f.pool) != 0 {
+		t.Fatalf("left in the trash %v and the pool %v", f.trash, f.pool)
+	}
+
+	if !f.ran("trash", "restore") || !f.ran("snap", "rm", "billet-cache/"+c.trashClaimName(claimID)+"@"+claimGen) {
+		t.Fatalf("the entry was not claimed and its generation removed by name: %q", f.calls)
+	}
+}
+
+// WHAT IS NOT A CAPTURE'S GENERATION OF THE USER NAMESPACE IS LEFT FOR A PERSON, unclaimed and
+// reported (#1282).
+func TestAnEntryCarryingAnythingElseIsLeftForAPerson(t *testing.T) {
+	t.Parallel()
+
+	for name, snaps := range map[string]map[string]string{
+		"a snapshot outside the grammar":     {"before-upgrade": "user"},
+		"a generation in another namespace":  {claimGen: "trash"},
+		"a generation beside something else": {claimGen: "user", "mine": "user"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newClaimFake()
+			f.trash[claimID] = claimBuilder
+			f.snaps[claimID] = snaps
+
+			c := claimClient(t, f, claimOwner)
+
+			if n, err := c.PurgeTrash(t.Context()); err == nil || n != 0 {
+				t.Fatalf("PurgeTrash = %d, %v, want the entry left and reported", n, err)
+			}
+
+			if f.ran("trash", "restore") || f.trash[claimID] != claimBuilder {
+				t.Fatalf("the entry was claimed or moved: %v, calls %q", f.trash, f.calls)
+			}
+		})
+	}
+}
+
+// A GENERATION A CHILD READS PUTS THE CLAIM BACK UNTOUCHED (#1282): `snap rm` would move the
+// snapshot to the trash namespace rather than refuse, so nothing is removed.
+func TestAGenerationAChildReadsPutsTheClaimBack(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	f.trash[claimID] = claimBuilder
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.children[claimID+"@"+claimGen] = 1
+
+	c := claimClient(t, f, claimOwner)
+
+	if n, err := c.PurgeTrash(t.Context()); err == nil || n != 0 {
+		t.Fatalf("PurgeTrash = %d, %v, want the claim put back and reported", n, err)
+	}
+
+	if f.ran("snap", "rm") {
+		t.Fatalf("a snapshot a child reads was removed: %q", f.calls)
+	}
+
+	if f.trash[claimID] != c.trashClaimName(claimID) || f.snaps[claimID][claimGen] != "user" || len(f.pool) != 0 {
+		t.Fatalf("the claim was not put back untouched: trash %v, snapshots %v, pool %v", f.trash, f.snaps[claimID],
+			f.pool)
+	}
+}
+
+// AN ENTRY ANOTHER RESTORE TAKES FIRST IS LEFT TO IT (#1282): a person's, or another node's purge.
+func TestAnEntryAnotherRestoreTookIsLeft(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	f.trash[claimID] = claimBuilder
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.taken[claimID] = true
+
+	c := claimClient(t, f, claimOwner)
+
+	if _, err := c.PurgeTrash(t.Context()); err != nil {
+		t.Fatalf("PurgeTrash = %v, want an entry another took left without a failure", err)
+	}
+
+	if f.ran("snap", "rm") || f.ran("info") {
+		t.Fatalf("this purge acted on an entry another restore took: %q", f.calls)
+	}
+}
+
+// A NODE THAT NAMES NO OWNER CLAIMS NOTHING (#1282): its claims could not be told from another's.
+func TestANodeWithNoOwnerClaimsNothing(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	f.trash[claimID] = claimBuilder
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+
+	c := claimClient(t, f, "")
+
+	if _, err := c.PurgeTrash(t.Context()); err != nil {
+		t.Fatalf("PurgeTrash = %v, want the entry held as before", err)
+	}
+
+	if f.ran("trash", "restore") || f.trash[claimID] != claimBuilder {
+		t.Fatalf("a node with no owner claimed the entry: %q", f.calls)
+	}
+}
+
+// A CLAIM A CRASH LEFT IN THE POOL IS FINISHED BY THIS NODE'S NEXT PASS, AND ANOTHER NODE'S IS NOT
+// (#1282).
+func TestAClaimACrashLeftIsFinishedOnlyByItsOwnNode(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	c := claimClient(t, f, claimOwner)
+
+	other := claimClient(t, newClaimFake(), "deployment-a/node-2").trashClaimName("8f0a42a02d588e")
+
+	f.pool[c.trashClaimName(claimID)] = claimID
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.pool[other] = "8f0a42a02d588e"
+	f.snaps["8f0a42a02d588e"] = map[string]string{claimGen: "user"}
+
+	n, err := c.PurgeTrash(t.Context())
+	if err != nil || n != 1 {
+		t.Fatalf("PurgeTrash = %d, %v, want this node's claim finished and purged", n, err)
+	}
+
+	if _, ok := f.pool[other]; !ok || len(f.snaps["8f0a42a02d588e"]) != 1 {
+		t.Fatalf("another node's claim was touched: pool %v, snapshots %v", f.pool, f.snaps)
+	}
+}
+
+// A CLAIM THAT IS NOT THE ENTRY IT NAMES IS LEFT FOR A PERSON (#1282): its generations are not
+// removed.
+func TestAClaimThatIsNotItsEntryIsLeft(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	c := claimClient(t, f, claimOwner)
+
+	claim := c.trashClaimName(claimID)
+	f.pool[claim] = claimID
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.infoID[claim] = "ffffffffffffff"
+
+	if _, err := c.PurgeTrash(t.Context()); err == nil {
+		t.Fatal("PurgeTrash finished a claim that is not the entry it names")
+	}
+
+	if f.ran("snap", "rm") {
+		t.Fatalf("a claim that is not its entry had a generation removed: %q", f.calls)
+	}
+}
+
+// A DELETION ANSWERED BY ENOENT'S WORDS IS COUNTED ONLY ON THE TRASH'S LISTING (#1282): rbd prints
+// `(2) No such file or directory` for a keyring it cannot find too.
+func TestAnENOENTsWordsAreProvedByTheListing(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheFake()
+	c := cacheClient(t, f)
+
+	f.trash["id-stuck"] = "billet-stuck"
+	f.trashFailures = map[string]error{
+		"billet-cache/id-stuck": errors.New("rbd: unable to find a keyring: (2) No such file or directory"),
+	}
+
+	n, err := c.PurgeTrash(t.Context())
+	if err == nil || n != 0 {
+		t.Fatalf("PurgeTrash = %d, %v, want an entry the trash still lists reported, not counted", n, err)
+	}
+}

@@ -144,6 +144,10 @@ type Client struct {
 	// cacheRemovals counts the cache images this client removed with `rbd rm`, the
 	// event that can free a trash entry a child held.
 	cacheRemovals atomic.Uint64
+	// claimsUnsettled says a purge may have left one of this node's trash claims in the pool
+	// (trashclaim.go): true from the start, so a pass after a crash looks for one, and again
+	// whenever a claim is made, until a pass finds none.
+	claimsUnsettled atomic.Bool
 	// rootPurges counts the root disks this client's purges deleted from the trash: a
 	// reclaimed golden's children are its forks' root disks, which leave that way.
 	rootPurges atomic.Uint64
@@ -385,6 +389,8 @@ func New(cfg config.CephConfig, opts ...Option) (*Client, error) {
 
 		*want.into = bin
 	}
+
+	c.claimsUnsettled.Store(true)
 
 	return c, nil
 }
