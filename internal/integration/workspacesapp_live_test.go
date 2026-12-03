@@ -3,14 +3,11 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +19,7 @@ import (
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/guestsecrets"
 )
 
 // WHAT A WORKSPACE'S REPOSITORY TOKEN REACHES, AND WHO IS REFUSED ONE, MEASURED
@@ -373,8 +371,8 @@ func helperAnswer(t *testing.T, helper, repository string) string {
 
 // bareTokenHelper is a credential helper that offers the token for any path, so a
 // push it serves is refused, if at all, by GitHub's scope for the token itself. It
-// asks billet's own helper, through the run's metadata service, for the bare token,
-// so the token is written to no file and outlives no killed run.
+// asks billet's own helper, through the token the run holds where a guest's receiver
+// would, for the bare token, so the token is written to no file of the helper's own.
 func bareTokenHelper(t *testing.T, helper string) string {
 	t.Helper()
 
@@ -455,9 +453,8 @@ func verdict(err error) string {
 	}
 }
 
-// guestHelper builds billet and serves the token as the guest's metadata does, to a
-// caller presenting a session value only the helper is told, and answers the
-// credential helper git is to be configured with.
+// guestHelper builds billet and holds the token where the guest's secrets' receiver
+// holds it (#1191), and answers the credential helper git is to be configured with.
 func guestHelper(t *testing.T, tok github.RepositoryToken) string {
 	t.Helper()
 
@@ -468,38 +465,26 @@ func guestHelper(t *testing.T, tok github.RepositoryToken) string {
 		t.Fatalf("build billet: %v\n%s", err, out)
 	}
 
-	// AS THE NODE HANDS IT THE GUEST: the guest's document, from the token minted.
+	// AS THE NODE HANDS IT THE GUEST: the guest's document, from the token minted, at the
+	// path its receiver writes it, the reader's at 0400 in a directory others pass through.
 	doc, err := agentauth.RepositoryToken{Repository: tok.Repository, Token: agentauth.Secret(tok.Bearer()),
 		Expiration: tok.ExpiresAt()}.Document()
 	if err != nil {
 		t.Fatalf("the token's document: %v", err)
 	}
 
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
+	secrets := t.TempDir()
+	path := guestsecrets.TokenPath(secrets)
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o711); err != nil {
 		t.Fatal(err)
 	}
 
-	session := hex.EncodeToString(raw[:])
+	if err := os.WriteFile(path, []byte(doc), 0o400); err != nil {
+		t.Fatal(err)
+	}
 
-	mmds := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPut && r.URL.Path == "/latest/api/token" &&
-			r.Header.Get("X-Metadata-Token-Ttl-Seconds") != "":
-			if _, err := io.WriteString(w, session); err != nil {
-				t.Errorf("answer a session: %v", err)
-			}
-		case r.URL.Path == "/latest/meta-data/billet/repository-token" && r.Header.Get("X-Metadata-Token") == session:
-			if _, err := io.WriteString(w, doc); err != nil {
-				t.Errorf("answer the token's document: %v", err)
-			}
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(mmds.Close)
-
-	return "!" + bin + " guest repository-token --metadata-url " + mmds.URL
+	return "!" + bin + " guest repository-token --secrets " + secrets
 }
 
 // commitToPush is a repository holding one commit.

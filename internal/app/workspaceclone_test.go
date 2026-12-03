@@ -46,7 +46,7 @@ func cloneControllerWithAccess(t *testing.T) (*workspacectl.Controller, *alloc.A
 	ctl, a, wire, access, clock := tokenController(t)
 
 	wire.mu.Lock()
-	wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceClone}
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver}
 	wire.mu.Unlock()
 
 	return ctl, a, wire, access, clock
@@ -195,34 +195,54 @@ func TestAClonesAnswerIsRecordedOnlyWhole(t *testing.T) {
 	}
 }
 
-// A HOST BELOW THE CLONE'S WIRE STARTS THE CREATE WITHOUT ONE, AND IS NEVER ASKED: its
-// workspace says its host predates the clone.
-func TestACreateOnAHostBelowTheClonesWireSaysItsHostPredatesIt(t *testing.T) {
+// A HOST BELOW THE TOKEN'S RECEIVER'S WIRE IS STARTED NOTHING (#1191): a create's clone
+// rides its repository token, which such a host would merge into its guest's metadata, so
+// the start waits, its clone pending, and nothing is minted or asked of the host. The
+// clone's own wire (VersionWorkspaceClone) is below the receiver's, so no host that takes a
+// token predates the clone.
+func TestACreateOnAHostBelowTheReceiversWireWaitsItsClonePending(t *testing.T) {
 	t.Parallel()
 
-	ctl, a, wire, _, clock := tokenController(t)
+	ctl, a, wire, access, clock := cloneControllerWithAccess(t)
 
 	wire.mu.Lock()
-	wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceClone - 1}
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver - 1}
 	wire.mu.Unlock()
 
-	ws := runningWorkspace(t, ctl, a)
-
-	for _, sent := range wire.clonesSent() {
-		if sent != nil {
-			t.Fatalf("a launch to a host below the clone's wire carried %+v", sent)
-		}
+	ws, err := ctl.Create(t.Context(), workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "waiting", By: "test",
+		GoldenID: publishedGoldenFor(t, ctl, a), Ref: "main",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
 	}
+
+	minted := func() int {
+		access.mu.Lock()
+		defer access.mu.Unlock()
+
+		return access.minted
+	}
+
+	before := minted()
 
 	clock.advance(time.Minute)
-	passes(t, ctl, 2)
+	passes(t, ctl, 3)
 
-	if state, why := cloneOf(t, a, ws.ID); state != workspace.CloneRefused || why != workspace.CloneHostPredates {
-		t.Errorf("the clone is %q/%q, want refused/host_predates", state, why)
+	if got := wire.count(nodeapi.CommandWorkspaceLaunch); got != 0 {
+		t.Errorf("a host below the receiver's wire was sent %d starts", got)
 	}
 
-	if got := wire.count(nodeapi.CommandWorkspaceClone); got != 0 {
-		t.Errorf("a host below the clone's wire was asked %d times what became of a clone", got)
+	if got := minted(); got != before {
+		t.Errorf("%d tokens minted for a start a host below the receiver's wire cannot take", got-before)
+	}
+
+	if got, err := a.Workspace(t.Context(), ws.ID); err != nil || got.State != workspace.StateCreating {
+		t.Errorf("the workspace is %s (%v), want it still creating", got.State, err)
+	}
+
+	if state, why := cloneOf(t, a, ws.ID); state != workspace.ClonePending {
+		t.Errorf("the clone is %q/%q, want it pending", state, why)
 	}
 }
 
@@ -251,7 +271,8 @@ func TestACreateStartedWithoutATokenClonesNothingAndSaysWhy(t *testing.T) {
 }
 
 // A START ASKED AGAIN OF AN OLDER HOST NEVER SETTLES A CLONE AN EARLIER ATTEMPT MAY HAVE
-// ASKED FOR: only a compute no host was ever asked to start is said to predate it.
+// ASKED FOR: one below the token's receiver's wire is asked nothing until it is upgraded
+// (#1191), the clone left pending, and asked again once it is.
 func TestAStartAskedAgainOfAnOlderHostLeavesItsClonePending(t *testing.T) {
 	t.Parallel()
 
@@ -275,10 +296,10 @@ func TestAStartAskedAgainOfAnOlderHostLeavesItsClonePending(t *testing.T) {
 		t.Fatalf("the first start carried no clone: %v", sent)
 	}
 
-	// THE HOST'S PROCESS IS NOW OLDER, and the start whose answer was lost is asked again.
+	// THE HOST'S PROCESS IS NOW OLDER, and the start whose answer was lost waits for it.
 	wire.mu.Lock()
 	wire.loseLaunch = false
-	wire.wires = map[string]int{ctlNode: nodeapi.VersionWorkspaceClone - 1}
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver - 1}
 	wire.mu.Unlock()
 
 	launched, asked := len(wire.clonesSent()), wire.count(nodeapi.CommandWorkspaceClone)
@@ -286,14 +307,8 @@ func TestAStartAskedAgainOfAnOlderHostLeavesItsClonePending(t *testing.T) {
 	clock.advance(time.Minute)
 	passes(t, ctl, 3)
 
-	// THE RETRY HAPPENED, without a clone, and the workspace runs.
-	sent := wire.clonesSent()
-	if len(sent) <= launched || sent[len(sent)-1] != nil {
-		t.Fatalf("the start was not asked again of the older host without a clone: %v", sent)
-	}
-
-	if got, err := a.Workspace(t.Context(), ws.ID); err != nil || got.State != workspace.StateRunning {
-		t.Fatalf("the workspace is %s (%v) after its start was asked again, want running", got.State, err)
+	if sent := wire.clonesSent(); len(sent) != launched {
+		t.Fatalf("the start was asked again of a host below the receiver's wire: %v", sent[launched:])
 	}
 
 	if state, why := cloneOf(t, a, ws.ID); state != workspace.ClonePending {
@@ -302,6 +317,22 @@ func TestAStartAskedAgainOfAnOlderHostLeavesItsClonePending(t *testing.T) {
 
 	if got := wire.count(nodeapi.CommandWorkspaceClone); got != asked {
 		t.Errorf("the older host was asked %d times what became of a clone", got-asked)
+	}
+
+	// UPGRADED, THE START IS ASKED AGAIN, ITS CLONE WITH IT, and the workspace runs.
+	wire.mu.Lock()
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver}
+	wire.mu.Unlock()
+
+	clock.advance(time.Minute)
+	passes(t, ctl, 3)
+
+	if sent := wire.clonesSent(); len(sent) <= launched || sent[len(sent)-1] == nil {
+		t.Fatalf("the start was not asked again of the upgraded host with its clone: %v", sent[launched:])
+	}
+
+	if got, err := a.Workspace(t.Context(), ws.ID); err != nil || got.State != workspace.StateRunning {
+		t.Fatalf("the workspace is %s (%v) after its start was asked again, want running", got.State, err)
 	}
 }
 
