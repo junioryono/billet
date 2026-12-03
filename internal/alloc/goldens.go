@@ -776,8 +776,9 @@ func encodeComponents(components *[]config.ImageComponent) (sql.NullString, erro
 }
 
 // decodeComponents reads a value encodeComponents wrote, or refuses one that is not a JSON
-// list of names: JSON's null, as the list or as an element, and an empty name among them,
-// never read as none, as an empty list or as a list read past what it could not.
+// list of names: JSON's null, as the list or as an element, and anything outside a name's
+// grammar among them, never read as none, as an empty list or as a list read past what it
+// could not.
 func decodeComponents(raw string) ([]config.ImageComponent, error) {
 	unread := errors.New("its record of the components it carries does not read")
 
@@ -788,7 +789,7 @@ func decodeComponents(raw string) ([]config.ImageComponent, error) {
 
 	out := make([]config.ImageComponent, 0, len(names))
 	for _, n := range names {
-		if n == nil || *n == "" {
+		if n == nil || !componentName.MatchString(*n) {
 			return nil, unread
 		}
 
@@ -797,3 +798,7 @@ func decodeComponents(raw string) ([]config.ImageComponent, error) {
 
 	return out, nil
 }
+
+// componentName is the grammar of a component's name, as a generation's record holds it: a
+// name a newer billet knows and this one does not still reads, and adds nothing.
+var componentName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)

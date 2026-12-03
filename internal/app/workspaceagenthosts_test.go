@@ -376,11 +376,12 @@ func TestAResumeIsGivenItsGoldensAgentsHostsAndWaitsWhileThoseCannotBeTold(t *te
 	}
 }
 
-// A CREATE OR A FORK WHOSE LIST, WITH ITS GOLDEN'S AGENTS' HOSTS, IS PAST A NODE'S BOUND IS
-// REFUSED BEFORE ANYTHING IS CHARGED (#1230): only a list an earlier billet recorded can be, a
-// golden's declared default or a fork's source's, and such a workspace is never admitted to be
-// ended at its start.
-func TestACreateOrForkTooLongForItsAgentsHostsIsRefused(t *testing.T) {
+// A LIST AN EARLIER BILLET RECORDED PAST A WORKSPACE'S BOUND IS NEVER A NEW WORKSPACE'S (#1230):
+// a fork of a workspace with one, or a create taking a golden's default with one, is refused
+// before anything is charged, whatever is omitted, since an omission lifted before its start
+// would end it; and a create or fork whose golden's record of its components does not read is
+// refused as could-not-tell, nothing charged, rather than charged to wait.
+func TestALegacyListIsNeverANewWorkspaces(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
@@ -392,6 +393,33 @@ func TestACreateOrForkTooLongForItsAgentsHostsIsRefused(t *testing.T) {
 	g := capturedGolden(t, ctl, a, wire, &claude, nodeapi.Version)
 	source, _ := startedFrom(t, ctl, a, wire, g)
 
+	before, err := a.OpenWorkspaces(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	createFrom := func(name string) error {
+		_, err := ctl.Create(ctx, workspacectl.CreateRequest{
+			Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: name, GoldenID: g.ID, By: "test",
+		})
+
+		return err
+	}
+
+	// WHAT ITS GOLDEN CARRIES CANNOT BE TOLD: could-not-tell, never a refusal and never charged.
+	setColumn(t, db, "goldens", "components", g.ID, "not json")
+
+	for what, err := range map[string]error{
+		"fork":   func() error { _, err := ctl.Fork(ctx, source.ID, "untold", "", "test"); return err }(),
+		"create": createFrom("untold"),
+	} {
+		if err == nil || errors.Is(err, alloc.ErrWorkspaceRefused) || !strings.Contains(err.Error(), "cannot be told") {
+			t.Errorf("a %s whose golden's components cannot be read = %v, want could-not-tell", what, err)
+		}
+	}
+
+	setColumn(t, db, "goldens", "components", g.ID, `["claude-code"]`)
+
 	legacy := workspace.Network{PreviewPorts: []uint16{}}
 	for i := range config.MaxEgressEntries {
 		legacy.Allow = append(legacy.Allow, fmt.Sprintf("h%d.example.com", i))
@@ -402,45 +430,26 @@ func TestACreateOrForkTooLongForItsAgentsHostsIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	before, err := a.OpenWorkspaces(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// A FORK OF A WORKSPACE AN EARLIER BILLET RECORDED WITH A NODE'S WHOLE BOUND.
 	setColumn(t, db, "workspaces", "network", source.ID, string(raw))
-
-	if _, err := ctl.Fork(ctx, source.ID, "longer", "", "test"); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
-		!strings.Contains(err.Error(), "omit_agent_hosts") {
-		t.Errorf("a fork its agents' hosts would take past the bound = %v, want refused naming omit_agent_hosts", err)
-	}
-
-	// A CREATE TAKING A GOLDEN'S DEFAULT AN EARLIER BILLET RECORDED AT A NODE'S WHOLE BOUND.
 	setColumn(t, db, "goldens", "network", g.ID, string(raw))
 
-	if _, err := ctl.Create(ctx, workspacectl.CreateRequest{
-		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "longer", GoldenID: g.ID, By: "test",
-	}); !errors.Is(err, alloc.ErrWorkspaceRefused) || !strings.Contains(err.Error(), "omit_agent_hosts") {
-		t.Errorf("a create its agents' hosts would take past the bound = %v, want refused naming omit_agent_hosts", err)
+	for _, omit := range [][]config.ImageComponent{nil, {config.ComponentClaudeCode}} {
+		cfg.Network.OmitAgentHosts = omit
+
+		if _, err := ctl.Fork(ctx, source.ID, "longer", "", "test"); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
+			!strings.Contains(err.Error(), "whose network an earlier billet recorded") {
+			t.Errorf("omitting %v, a fork of a workspace recorded past a workspace's bound = %v, want refused", omit,
+				err)
+		}
+
+		if err := createFrom("longer"); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
+			!strings.Contains(err.Error(), "build the golden again") {
+			t.Errorf("omitting %v, a create taking a default recorded past a workspace's bound = %v, want refused "+
+				"saying to build the golden again", omit, err)
+		}
 	}
 
 	if after, err := a.OpenWorkspaces(ctx); err != nil || len(after) != len(before) {
-		t.Errorf("a refused create or fork recorded %d workspaces, from %d (%v)", len(after), len(before), err)
-	}
-
-	// OMITTED, THE SAME FORK FITS: its source's list is read at the bound it was recorded
-	// within. A create's is a list admitted now, and is held to a workspace's own bound
-	// whatever is omitted.
-	cfg.Network.OmitAgentHosts = []config.ImageComponent{config.ComponentClaudeCode}
-
-	if _, err := ctl.Fork(ctx, source.ID, "fits", "", "test"); err != nil {
-		t.Errorf("a fork whose golden's agent is omitted was refused: %v", err)
-	}
-
-	if _, err := ctl.Create(ctx, workspacectl.CreateRequest{
-		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "still", GoldenID: g.ID, By: "test",
-	}); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
-		!strings.Contains(err.Error(), fmt.Sprintf("over the %d a workspace may have", config.MaxWorkspaceEgressEntries)) {
-		t.Errorf("a create admitting a list past a workspace's bound = %v, want refused", err)
+		t.Errorf("refused creates and forks recorded %d workspaces, from %d (%v)", len(after), len(before), err)
 	}
 }

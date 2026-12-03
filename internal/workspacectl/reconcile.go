@@ -425,8 +425,8 @@ func (c *Controller) workspaces(ctx context.Context) error {
 			}
 
 			if refused != nil {
-				c.log.Warn("a workspace's resume waits: its network is not one the configuration allows now",
-					"workspace", ws.ID, "error", refused)
+				c.log.Warn("a workspace's resume waits: its start would be refused now", "workspace", ws.ID,
+					"error", refused)
 
 				break
 			}

@@ -707,6 +707,13 @@ func (c *Requests) resolveNetwork(requested *workspace.Network, golden workspace
 		return workspace.Network{}, fmt.Errorf("golden %s's default network: %w", golden.ID, err)
 	}
 
+	// A DEFAULT AN EARLIER BILLET RECORDED PAST A WORKSPACE'S BOUND reads, and is never a new
+	// workspace's list: room is kept in that for its coding agents' hosts (#1230).
+	if err := declared.Check(); err != nil {
+		return workspace.Network{}, fmt.Errorf("%w: golden %s's default network, recorded by an earlier billet: %w; "+
+			"build the golden again", alloc.ErrWorkspaceRefused, golden.ID, err)
+	}
+
 	if err := declared.Within(configured); err != nil {
 		return workspace.Network{}, fmt.Errorf("%w: golden %s: %w; an operator rebuilds it with a network within "+
 			"server.workspaces.network", ErrGoldenNetworkWider, golden.ID, err)
@@ -851,10 +858,18 @@ func (c *Requests) Fork(ctx context.Context, sourceID, name, branch, by string) 
 	}
 
 	// A FORK REACHES WHAT ITS SOURCE DOES, and only while the configuration still allows
-	// it, with its golden's coding agents' hosts: refused before GitHub is asked.
+	// it, with its golden's coding agents' hosts: refused before GitHub is asked. ITS LIST IS
+	// ADMITTED NOW, so it keeps room for those hosts (#1230): a source an earlier billet
+	// recorded past a workspace's bound is not forked, whatever is omitted, since an omission
+	// lifted before the fork starts would end it.
 	network, err := c.withinConfigured(source.Network)
 	if err != nil {
 		return workspace.Workspace{}, fmt.Errorf("%w: a fork of %s: %w", alloc.ErrWorkspaceRefused, source.ID, err)
+	}
+
+	if err := network.Check(); err != nil {
+		return workspace.Workspace{}, fmt.Errorf("%w: a fork of %s, whose network an earlier billet recorded: %w",
+			alloc.ErrWorkspaceRefused, source.ID, err)
 	}
 
 	if source.GoldenID != "" {
@@ -1208,8 +1223,14 @@ func admitDeclaration(ctx context.Context, cfg *config.WorkspacesConfig, access 
 			goldenspec.Path, file.Commit, err)
 	}
 
-	// WHAT THE BUILD MAY REACH, within what any workspace may.
-	if err := checkWithin(cfg, &workspace.Network{Allow: slices.Clone(spec.Build.Egress)}); err != nil {
+	// WHAT THE BUILD MAY REACH, within what any workspace may. Parse held it to a node's
+	// bound, not a workspace's: a build is given no coding agent's hosts (#1230).
+	configured, err := configuredNetworkOf(cfg)
+	if err != nil {
+		return alloc.GoldenBuildRequest{}, err
+	}
+
+	if err := (workspace.Network{Allow: slices.Clone(spec.Build.Egress)}).Within(configured); err != nil {
 		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's build.egress: %w", alloc.ErrWorkspaceRefused,
 			req.Scope, err)
 	}

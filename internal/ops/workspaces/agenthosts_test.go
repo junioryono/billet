@@ -154,6 +154,17 @@ func TestShowReadsTheAgentsHostsAsTheStartDoes(t *testing.T) {
 		t.Errorf("a list the configuration no longer covers is shown as %q", lines)
 	}
 
+	// A LIST THAT DOES NOT READ, OR NONE, IS THE START'S REFUSAL.
+	for _, raw := range []string{"", "not json"} {
+		unread := ws
+		unread.Network = raw
+
+		if lines := agentHostsOf(ctx, a, unread, configured); len(lines) != 1 ||
+			!strings.HasPrefix(lines[0], "refused: its next start would be refused: ") {
+			t.Errorf("a recorded network %q is shown as %q, want the start's refusal", raw, lines)
+		}
+	}
+
 	if lines := agentHostsOf(ctx, a, ws, nil); len(lines) != 1 ||
 		lines[0] != "refused: its next start would be refused: server.workspaces.network names no egress list" {
 		t.Errorf("a configuration with no workspaces' network is shown as %q", lines)

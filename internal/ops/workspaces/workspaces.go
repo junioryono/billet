@@ -863,8 +863,9 @@ func workspacesNetworkOf(cfg *config.Config) *config.WorkspaceNetwork {
 
 // agentHostsOf is the lines `show` says of the coding agents' hosts a workspace's next start
 // adds to its egress (#1230), from its golden, its recorded network and the configuration
-// read now (configured), judged as that start judges them; a VMM running now was given what
-// its own start judged.
+// file read now (configured), judged as that start judges them: a controller judges by the
+// configuration it was started with, and a VMM running now was given what its own start
+// judged.
 func agentHostsOf(ctx context.Context, a *alloc.Allocator, ws workspace.Workspace,
 	configured *config.WorkspaceNetwork,
 ) []string {
@@ -877,9 +878,10 @@ func agentHostsOf(ctx context.Context, a *alloc.Allocator, ws workspace.Workspac
 		return []string{fmt.Sprintf("could not tell: golden %s could not be read: %v", ws.GoldenID, err)}
 	}
 
+	// A LIST THAT DOES NOT READ, OR NONE, IS ITS START'S REFUSAL, as the start judges it.
 	network, err := workspace.ParseNetwork(ws.Network)
 	if err != nil {
-		return []string{fmt.Sprintf("could not tell: %v", err)}
+		return []string{fmt.Sprintf("refused: its next start would be refused: %v", err)}
 	}
 
 	// ITS LIST ONLY WHILE THE CONFIGURATION STILL COVERS IT, as its start judges it.
@@ -950,9 +952,9 @@ func agentHostLines(g workspace.Golden, network workspace.Network, omit []config
 	return lines
 }
 
-// printAgentHosts writes agentHostsOf's lines.
+// printAgentHosts writes agentHostsOf's lines, said to be by the configuration file read.
 func printAgentHosts(out io.Writer, lines []string) {
 	for _, line := range lines {
-		fmt.Fprintf(out, "  agent hosts: %s\n", line)
+		fmt.Fprintf(out, "  agent hosts (by this configuration file): %s\n", line)
 	}
 }

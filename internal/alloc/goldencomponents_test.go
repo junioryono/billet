@@ -111,7 +111,8 @@ func TestAGoldensComponentsAreRecordedWithItsEvidenceOnce(t *testing.T) {
 	// A RECORD THAT DOES NOT READ, JSON's null as the list or an element of it among them:
 	// that golden's could-not-tell, never none, never an empty list and never a list read past
 	// what it could not; and only its own, so every read and list of goldens still answers.
-	for _, raw := range []string{"not json", "null", `{"claude-code":1}`, `[null]`, `[null,"codex"]`, `[""]`} {
+	for _, raw := range []string{"not json", "null", `{"claude-code":1}`, `[null]`, `[null,"codex"]`, `[""]`,
+		`[" "]`, `["codex"," "]`, `["Codex"]`} {
 		if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `UPDATE goldens SET components = '`+raw+`' WHERE id = '`+gID+`'`)
 
@@ -143,5 +144,16 @@ func TestAGoldensComponentsAreRecordedWithItsEvidenceOnce(t *testing.T) {
 	// reads its components.
 	if err := a.MarkComputeGone(ctx, bID, epoch, workspace.ProofTeardownStopped, ""); err != nil {
 		t.Errorf("the builder of a golden whose components do not read was not released: %v", err)
+	}
+}
+
+// A NAME A NEWER BILLET KNOWS AND THIS ONE DOES NOT STILL READS (#1230), in the components'
+// grammar, and adds no agent's hosts: only a record outside the grammar is could-not-tell.
+func TestAComponentNameThisBilletDoesNotKnowStillReads(t *testing.T) {
+	t.Parallel()
+
+	got, err := decodeComponents(`["claude-code","gemini-cli"]`)
+	if err != nil || !slices.Equal(got, []config.ImageComponent{config.ComponentClaudeCode, "gemini-cli"}) {
+		t.Errorf("a record naming one component this billet does not know read as %v (%v)", got, err)
 	}
 }

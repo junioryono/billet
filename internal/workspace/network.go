@@ -140,13 +140,17 @@ func (n Network) Effective(components []config.ImageComponent, omit []config.Ima
 ) {
 	out := Network{Allow: slices.Clone(n.Allow), PreviewPorts: n.PreviewPorts}
 
-	var listed []config.EgressEntry
+	// OWN is what the workspace's list reaches, which says what was covered; LISTED is that
+	// and what this adds, which says what is not listed twice.
+	var own []config.EgressEntry
 
 	for _, raw := range out.Allow {
 		if e, err := config.ParseEgressEntry(raw); err == nil {
-			listed = append(listed, e)
+			own = append(own, e)
 		}
 	}
+
+	listed := slices.Clone(own)
 
 	var allowances []AgentAllowance
 
@@ -170,14 +174,18 @@ func (n Network) Effective(components []config.ImageComponent, omit []config.Ima
 				return Network{}, nil, fmt.Errorf("coding agent %s's host %q is no egress entry: %w", c, h, err)
 			}
 
-			if slices.ContainsFunc(listed, func(l config.EgressEntry) bool { return l.Covers(e) }) {
+			covers := func(l config.EgressEntry) bool { return l.Covers(e) }
+
+			if slices.ContainsFunc(own, covers) {
 				allowance.Covered = append(allowance.Covered, h)
 
 				continue
 			}
 
-			out.Allow = append(out.Allow, h)
-			listed = append(listed, e)
+			if !slices.ContainsFunc(listed, covers) {
+				out.Allow = append(out.Allow, h)
+				listed = append(listed, e)
+			}
 		}
 
 		allowances = append(allowances, allowance)

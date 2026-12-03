@@ -87,7 +87,12 @@ func (d cephRootDisk) GenerationComponents(ctx context.Context, ref string) ([]s
 		return nil, false, err
 	}
 
-	return installedComponents(record, found), true, nil
+	names, err := installedComponents(record, found)
+	if err != nil {
+		return nil, false, fmt.Errorf("the %s record of %s: %w", ceph.ComponentsKey, ref, err)
+	}
+
+	return names, true, nil
 }
 
 // billetGeneration splits ref into its image and a generation billet published, or answers
@@ -108,18 +113,21 @@ func billetGeneration(ref string) (string, string, bool) {
 // installedComponents are the components a generation's record says this deployment
 // installed, sorted; none where it records none, an image that left nothing out. INSTALLED,
 // NEVER LEFT OUT: a component the image left out and this deployment did not accept is one
-// its guest does not carry.
-func installedComponents(record ceph.GenerationComponents, found bool) []string {
+// its guest does not carry. A record with no installed set at all is not one billet wrote,
+// which always writes one, empty or not: could-not-tell, never a generation carrying nothing.
+func installedComponents(record ceph.GenerationComponents, found bool) ([]string, error) {
+	if found && record.Installed == nil {
+		return nil, errors.New("names no installed set")
+	}
+
 	names := make([]string, 0, len(record.Installed))
-	if found {
-		for name := range record.Installed {
-			names = append(names, name)
-		}
+	for name := range record.Installed {
+		names = append(names, name)
 	}
 
 	slices.Sort(names)
 
-	return names
+	return names, nil
 }
 
 // GoldenDisks lists the cache pool's goldens.

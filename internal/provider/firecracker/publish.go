@@ -241,6 +241,11 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 			"carries: %w", id, err)
 	}
 
+	if !recorded {
+		p.log.Warn("captured a golden from an image billet did not publish, so it records no components and "+
+			"its workspaces are given no coding agent's hosts", "golden", id, "image", shape.Image)
+	}
+
 	// THE STORE IS TAKEN BEFORE THE GUEST IS PAUSED, and the wait for it can be
 	// abandoned: a capture queued behind another's multi-GiB copy holds this lease's
 	// lock while it waits, and a guest paused for that long has stopped for nothing.

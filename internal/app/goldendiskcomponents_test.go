@@ -2,6 +2,7 @@ package app
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/store/ceph"
@@ -18,17 +19,24 @@ func TestAGenerationCarriesWhatBilletInstalledIntoIt(t *testing.T) {
 		LeftOut:   []string{"codex", "claude-code", "codeql"},
 		Installed: map[string]string{"codex": "0.9", "claude-code": "1.0"},
 	}
-	if got := installedComponents(record, true); !slices.Equal(got, []string{"claude-code", "codex"}) {
-		t.Errorf("a generation installing claude-code and codex of three left out carries %v", got)
+	if got, err := installedComponents(record, true); err != nil || !slices.Equal(got, []string{"claude-code", "codex"}) {
+		t.Errorf("a generation installing claude-code and codex of three left out carries %v (%v)", got, err)
 	}
 
 	leftOnly := ceph.GenerationComponents{LeftOut: []string{"claude-code"}, Installed: map[string]string{}}
-	if got := installedComponents(leftOnly, true); got == nil || len(got) != 0 {
-		t.Errorf("a generation that left claude-code out and installed nothing carries %v, want an empty list", got)
+	if got, err := installedComponents(leftOnly, true); err != nil || got == nil || len(got) != 0 {
+		t.Errorf("a generation that left claude-code out and installed nothing carries %v (%v), want an empty list",
+			got, err)
 	}
 
-	if got := installedComponents(ceph.GenerationComponents{}, false); got == nil || len(got) != 0 {
-		t.Errorf("a generation that records nothing carries %v, want an empty list", got)
+	if got, err := installedComponents(ceph.GenerationComponents{}, false); err != nil || got == nil || len(got) != 0 {
+		t.Errorf("a generation that records nothing carries %v (%v), want an empty list", got, err)
+	}
+
+	// A RECORD WITH NO INSTALLED SET IS NOT ONE BILLET WROTE: could-not-tell, never nothing installed.
+	noSet := ceph.GenerationComponents{LeftOut: []string{"codex"}}
+	if got, err := installedComponents(noSet, true); err == nil || !strings.Contains(err.Error(), "no installed set") {
+		t.Errorf("a record with no installed set answered %v (%v), want an error", got, err)
 	}
 
 	for ref, want := range map[string]bool{
