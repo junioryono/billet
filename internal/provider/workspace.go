@@ -587,6 +587,72 @@ type CheckoutKeeper interface {
 	FinishSaved(ctx context.Context, instance string) error
 }
 
+// HomeSettler is a backend that asks a running workspace's guest to settle its owner's home
+// before its VMM is stopped (#1316): the VMM is stopped with no warning its guest sees, so
+// what the guest wrote to the home and never wrote back is lost from it, the coding agent's
+// conversation among it.
+//
+// AN OPTIONAL CAPABILITY WHOSE ABSENCE IS COULD-NOT-TELL: a backend without it settles
+// nothing, and every stop on it leaves what the home holds of its guest's last writes
+// unknown, which is recorded, never taken as settled.
+type HomeSettler interface {
+	// SettleHome asks instance's guest to end its coding agent and then write back its
+	// owner's home and its checkout: nil only on the guest's word that both were done. A
+	// *HomeUnsettled names why not.
+	SettleHome(ctx context.Context, instance string) error
+	// SyncHome asks instance's guest to write back its owner's home and its checkout and to
+	// end nothing, before a suspend that keeps the agent: nil only on the guest's word.
+	SyncHome(ctx context.Context, instance string) error
+	// ResumeAgent asks instance's guest to start its coding agent again on the conversation
+	// it ran, after a settle whose removal was refused: nil only on the guest's word.
+	ResumeAgent(ctx context.Context, instance string) error
+}
+
+// Why a home is unsettled: a closed set, so a caller names one without quoting the guest.
+const (
+	// UnsettledAgent is a coding agent that did not end, or start again, within its bound.
+	UnsettledAgent = "agent"
+	// UnsettledSync is a home or a checkout whose write-back failed or did not end in time.
+	UnsettledSync = "sync"
+	// UnsettledNoAgent is a guest whose service has no agent to settle.
+	UnsettledNoAgent = "no_agent"
+	// UnsettledUnanswered is a guest that could not be asked, or did not answer one of the
+	// words above.
+	UnsettledUnanswered = "unanswered"
+	// UnsettledTooOld is a guest, or a backend, too old to be asked.
+	UnsettledTooOld = "too_old"
+)
+
+// HomeUnsettled is a home its guest did not settle, for a reason of the set.
+type HomeUnsettled struct {
+	Why string
+	Err error
+}
+
+func (e *HomeUnsettled) Error() string {
+	if e.Err != nil {
+		return "provider: the workspace's home was not settled (" + e.Why + "): " + e.Err.Error()
+	}
+
+	return "provider: the workspace's home was not settled (" + e.Why + ")"
+}
+
+func (e *HomeUnsettled) Unwrap() error { return e.Err }
+
+// UnsettledWhy is why err left a home unsettled: its reason when it is a *HomeUnsettled,
+// "" for nil, and unanswered for anything else.
+func UnsettledWhy(err error) string {
+	if err == nil {
+		return ""
+	}
+
+	if u, ok := errors.AsType[*HomeUnsettled](err); ok {
+		return u.Why
+	}
+
+	return UnsettledUnanswered
+}
+
 // WorkspaceKeeper is a backend that serves what a running workspace's namespace
 // needs from the node process (its guest's DHCP), and is given what List found after
 // a restart so it can serve again what an earlier process did.

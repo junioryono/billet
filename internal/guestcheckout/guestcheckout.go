@@ -426,7 +426,9 @@ func readLine(r io.ByteReader, limit int) ([]byte, error) {
 // READ A BYTE AT A TIME, never ahead: whatever the guest writes after its answer stays on
 // the connection, where StillHeld finds it, rather than in a buffer nothing reads.
 func Ask(stream io.ReadWriter, request string) (Report, error) {
-	if request != RequestReport && request != RequestFreeze && request != RequestHold {
+	switch request {
+	case RequestReport, RequestFreeze, RequestHold, RequestSettle, RequestSync, RequestResumeAgent:
+	default:
 		return Report{}, fmt.Errorf("guestcheckout: %q is not a request", request)
 	}
 
