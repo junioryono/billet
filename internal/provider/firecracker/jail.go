@@ -637,6 +637,24 @@ func (j jail) remove() error {
 		return fmt.Errorf("firecracker: remove the jail at %s (%s): %w", j.dir(), filepath.Base(path), err)
 	}
 
+	// THE JAIL ITSELF, NEVER WHAT A LINK AT ITS PATH NAMES: every removal below resolves
+	// through it.
+	switch info, err := os.Lstat(j.dir()); {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return fail(j.dir(), err)
+	case !info.IsDir():
+		return fail(j.dir(), errors.New("it is not a directory"))
+	}
+
+	// THE VMM'S SOCKET BEFORE ITS PID FILE: one with no pid file beside it is a VMM that could
+	// not be told gone (vmmPID), which a removal that stopped between the two would leave for
+	// every later Destroy.
+	if err := os.Remove(j.socket()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fail(j.socket(), err)
+	}
+
 	if err := os.RemoveAll(j.root()); err != nil {
 		return fail(j.root(), err)
 	}

@@ -342,6 +342,13 @@ func (p *Provider) recordCaptureGeneration(ctx context.Context, goldens GoldenRo
 			"golden build's captures may; launch the golden build again", j.id, len(res.Captures))
 	}
 
+	// ONLY WHERE THE CLONE WAS MADE (#1285), as a teardown removes them.
+	if len(res.Captures) > 0 {
+		if err := p.rootStoreHolds(ctx, j.id, res); err != nil {
+			return "", fmt.Errorf("firecracker: capture %s: %w", j.id, err)
+		}
+	}
+
 	if err := removeGenerations(ctx, goldens, j.id, res.Captures); err != nil {
 		return "", fmt.Errorf("firecracker: capture %s: %w", j.id, err)
 	}
@@ -412,10 +419,10 @@ func (p *Provider) removeCaptureGenerations(ctx context.Context, j jail, res res
 	return removeGenerations(ctx, disk, j.id, res.Captures)
 }
 
-// rootStoreHolds answers nil when the root disk clone of the jail id is kept where its
-// record says it was made (#1285): in this node's own keeping, or the store its record
-// names. Another store, or one that cannot be read, keeps the jail for a person to decide;
-// a jail whose record names none is judged as it was before stores were recorded.
+// rootStoreHolds answers nil when a teardown of the jail id's root disk acts where its
+// record says the disk was made (#1285). Elsewhere, or where that cannot be told, keeps the
+// jail for a person to decide; a jail whose record names none is judged as it was before
+// stores were recorded.
 func (p *Provider) rootStoreHolds(ctx context.Context, id string, res resources) error {
 	if res.RootStore == "" {
 		return nil
@@ -423,22 +430,28 @@ func (p *Provider) rootStoreHolds(ctx context.Context, id string, res resources)
 
 	stores, ok := p.disk.(RootStores)
 	if !ok {
-		return fmt.Errorf("firecracker: %s's root disk was made in %s, and this node's root disk cannot say which "+
-			"store it is kept in now, so it is kept for a person to decide", id, res.RootStore)
+		return fmt.Errorf("firecracker: %s's root disk was made in %s, and this node's root disk cannot say where "+
+			"it is kept now, so its jail is kept for a person to decide", id, res.RootStore)
 	}
 
-	now, err := stores.RootStoreOf(ctx, id)
-	if err != nil {
-		return fmt.Errorf("firecracker: which store %s's root disk is kept in could not be told, so it is kept: %w",
-			id, err)
-	}
-
-	if now != "" && now != res.RootStore {
-		return fmt.Errorf("firecracker: %s's root disk was made in %s, and this node's store is %s now: it is not "+
-			"discarded there, and its jail is kept for a person to decide", id, res.RootStore, now)
+	if err := stores.RootStoreHolds(ctx, id, res.RootStore); err != nil {
+		return fmt.Errorf("firecracker: %s's root disk was made in %s, and is not let go of here; its jail is kept "+
+			"for a person to decide: %w", id, res.RootStore, err)
 	}
 
 	return nil
+}
+
+// forgetRootStore takes the store out of j's record once its root disk is discarded: what is
+// gone is gone wherever a node is configured now.
+func (p *Provider) forgetRootStore(j jail, res *resources) error {
+	if res.RootStore == "" {
+		return nil
+	}
+
+	res.RootStore = ""
+
+	return p.writeResources(j, *res)
 }
 
 // removeGenerations removes each of generations from the root disk clone name.

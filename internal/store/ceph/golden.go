@@ -1203,26 +1203,41 @@ func (c *Client) StoreID(ctx context.Context) (string, error) {
 // another cluster or pool never discards a clone there in its stead.
 func (c *Client) RootStoreID(ctx context.Context) (string, error) {
 	c.rootStoreMu.Lock()
-	defer c.rootStoreMu.Unlock()
+	id := c.rootStore
+	c.rootStoreMu.Unlock()
 
-	if c.rootStore != "" {
-		return c.rootStore, nil
+	if id != "" {
+		return id, nil
 	}
 
+	// ASKED OUTSIDE THE LOCK, which waits on no context: a cluster slow to answer holds up
+	// only the callers asking it, each within its own.
 	id, err := c.StoreID(ctx)
 	if err != nil {
 		return "", err
 	}
 
+	c.rootStoreMu.Lock()
 	c.rootStore = id
+	c.rootStoreMu.Unlock()
 
 	return id, nil
 }
 
-// RootStoreOf names the store the root disk clone name is kept in: this node's, every clone
-// of which is in its store.
-func (c *Client) RootStoreOf(ctx context.Context, _ string) (string, error) {
-	return c.RootStoreID(ctx)
+// RootStoreHolds answers nil when the store a teardown of name acts on is recorded, the one
+// it was made in: the cluster is asked now, not the answer a launch was given, since a
+// configuration replaced under a running process sends every command to the cluster it names.
+func (c *Client) RootStoreHolds(ctx context.Context, name, recorded string) error {
+	now, err := c.StoreID(ctx)
+	if err != nil {
+		return err
+	}
+
+	if now != recorded {
+		return fmt.Errorf("ceph: %s was made in %s, and this node's store is %s", name, recorded, now)
+	}
+
+	return nil
 }
 
 // isFSID reports whether s has a cluster fsid's shape: a lowercase UUID.

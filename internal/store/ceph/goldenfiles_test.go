@@ -1149,9 +1149,11 @@ func TestASharedFileThatCannotBeOpenedWithoutItsDiskIsLeft(t *testing.T) {
 	}
 }
 
-// A ROOT DISK'S STORE IS READ ONCE IT IS HAD (#1285): every launch records it, and a client
-// names one cluster and pool for as long as it runs; one that could not be read is asked again.
-func TestARootDisksStoreIsReadOnce(t *testing.T) {
+// A ROOT DISK'S STORE IS READ ONCE IT IS HAD, FOR A LAUNCH'S RECORD, AND ASKED AGAIN AT EVERY
+// TEARDOWN (#1285): a configuration replaced under a running process sends every command to the
+// cluster it names, so a teardown asks the cluster, not the answer a launch was given. One that
+// could not be read is asked again.
+func TestARootDisksStoreIsReadOnceAndAskedAtEveryTeardown(t *testing.T) {
 	t.Parallel()
 
 	f := newGoldenFake()
@@ -1164,14 +1166,28 @@ func TestARootDisksStoreIsReadOnce(t *testing.T) {
 
 	f.answer["fsid"] = answering("56ce464e-972e-11f1-8000-7cc255e29d6d\n", nil)
 
+	const id = "ceph:56ce464e-972e-11f1-8000-7cc255e29d6d/billet-cache"
+
 	for range 3 {
-		id, err := c.RootStoreOf(t.Context(), "billet-0123456789abcdef")
-		if err != nil || id != "ceph:56ce464e-972e-11f1-8000-7cc255e29d6d/billet-cache" {
-			t.Fatalf("RootStoreOf = %q, %v", id, err)
+		if got, err := c.RootStoreID(t.Context()); err != nil || got != id {
+			t.Fatalf("RootStoreID = %q, %v", got, err)
 		}
 	}
 
 	if got := len(f.bins); got != 2 {
-		t.Fatalf("ceph was asked %d times, want once for the failure and once for the answer", got)
+		t.Fatalf("ceph was asked %d times for a launch's record, want once for the failure and once for the "+
+			"answer", got)
+	}
+
+	// THE CLUSTER ANSWERS ANOTHER NOW: a teardown sees it.
+	f.answer["fsid"] = answering("11111111-972e-11f1-8000-7cc255e29d6d\n", nil)
+
+	if err := c.RootStoreHolds(t.Context(), "billet-0123456789abcdef", id); err == nil {
+		t.Fatal("a teardown held in a store the cluster no longer is")
+	}
+
+	if err := c.RootStoreHolds(t.Context(), "billet-0123456789abcdef",
+		"ceph:11111111-972e-11f1-8000-7cc255e29d6d/billet-cache"); err != nil {
+		t.Fatalf("a teardown in the store the cluster is did not hold: %v", err)
 	}
 }

@@ -385,8 +385,10 @@ type fakeDisk struct {
 	// now, each "ceph:fake/billet-cache" when empty; rootStoreErr fails reading either.
 	rootStore, rootStoreNow string
 	rootStoreErr            error
-	// rootStoreLocal says a clone is kept in this node's own keeping, as a thin volume is.
+	// rootStoreLocal says a clone holds wherever it was recorded, as a thin volume does; and
+	// rootStoreAsked is each name a teardown asked about.
 	rootStoreLocal bool
+	rootStoreAsked []string
 
 	// stamps are the views the store holds, each "volume@view" to the owner it is stamped
 	// with; forkViews are the forks' clones it holds; viewCalls is every view call, in
@@ -542,19 +544,25 @@ func (d *fakeDisk) RootStoreID(context.Context) (string, error) {
 	return cmp.Or(d.rootStore, "ceph:fake/billet-cache"), nil
 }
 
-func (d *fakeDisk) RootStoreOf(context.Context, string) (string, error) {
+func (d *fakeDisk) RootStoreHolds(_ context.Context, name, recorded string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	d.rootStoreAsked = append(d.rootStoreAsked, name)
+
 	if d.rootStoreErr != nil {
-		return "", d.rootStoreErr
+		return d.rootStoreErr
 	}
 
 	if d.rootStoreLocal {
-		return "", nil
+		return nil
 	}
 
-	return cmp.Or(d.rootStoreNow, d.rootStore, "ceph:fake/billet-cache"), nil
+	if now := cmp.Or(d.rootStoreNow, d.rootStore, "ceph:fake/billet-cache"); now != recorded {
+		return fmt.Errorf("fake: %s was made in %s, and the store is %s now", name, recorded, now)
+	}
+
+	return nil
 }
 
 func (d *fakeDisk) StoreID(context.Context) (string, error) {

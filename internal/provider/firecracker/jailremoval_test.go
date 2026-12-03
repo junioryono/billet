@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -77,10 +78,21 @@ func TestAnUnwindWhoseJailWouldNotGoKeepsItsClaims(t *testing.T) {
 		return nil
 	}
 
-	h.p.removeJailFn = func(jail) error { return errors.New("firecracker: remove the jail: device or resource busy") }
+	var asked atomic.Int32
 
-	if _, err := h.p.Launch(t.Context(), aSpec()); err == nil {
-		t.Fatal("a launch whose tap could not be bridged succeeded")
+	h.p.removeJailFn = func(jail) error {
+		asked.Add(1)
+
+		return errors.New("firecracker: remove the jail: device or resource busy")
+	}
+
+	if _, err := h.p.Launch(t.Context(), aSpec()); err == nil ||
+		!strings.Contains(err.Error(), "device or resource busy") {
+		t.Fatalf("a launch whose tap could not be bridged and whose jail would not go = %v", err)
+	}
+
+	if asked.Load() == 0 {
+		t.Fatal("the unwind never reached the jail's removal, so this proves nothing")
 	}
 
 	res, err := resourcesOf(h.p.jailFor(theInstance))
@@ -154,5 +166,135 @@ func TestAJailsRemovalLeavesItsOwnershipUntilLast(t *testing.T) {
 
 	if _, err := os.Stat(j.dir()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the jail is still there: %v", err)
+	}
+}
+
+// AND PAST THE CHROOT, WHAT SAYS WHOSE IT IS STILL GOES LAST (#1284): every other entry beside
+// it first, then the resources record, then the owner marker.
+func TestAJailsRemovalBesideTheChrootLeavesItsOwnershipUntilLast(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root removes a directory whatever its mode")
+	}
+
+	j := jail{base: t.TempDir(), execName: "firecracker", id: theInstance}
+
+	if err := os.MkdirAll(j.root(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	stuck := filepath.Join(j.dir(), "billet-stuck")
+	if err := os.MkdirAll(stuck, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(stuck, "held"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{j.ownerFile(), j.resourceFile()} {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.Chmod(stuck, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(stuck, 0o700); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("give the directory its mode back: %v", err)
+		}
+	})
+
+	if err := j.remove(); err == nil {
+		t.Fatal("a removal that could not empty an entry beside the chroot succeeded")
+	}
+
+	for _, path := range []string{j.ownerFile(), j.resourceFile()} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("%s went before the removal stopped: %v", filepath.Base(path), err)
+		}
+	}
+}
+
+// A LINK AT THE JAIL'S OWN PATH IS REFUSED, NEVER FOLLOWED (#1284): every removal resolves
+// through it, so what it names would be emptied.
+func TestALinkAtAJailsPathIsNotFollowed(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	target := filepath.Join(base, "elsewhere")
+
+	if err := os.MkdirAll(filepath.Join(target, "root"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(target, "billet-owner"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	j := jail{base: base, execName: "firecracker", id: theInstance}
+	if err := os.MkdirAll(filepath.Dir(j.dir()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(target, j.dir()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := j.remove(); err == nil {
+		t.Fatal("a removal through a link at the jail's path succeeded")
+	}
+
+	for _, path := range []string{filepath.Join(target, "root"), filepath.Join(target, "billet-owner")} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("what the link names lost %s: %v", filepath.Base(path), err)
+		}
+	}
+}
+
+// THE VMM'S SOCKET GOES BEFORE ITS PID FILE (#1284): one left with no pid file beside it is a
+// VMM no later Destroy can tell gone.
+func TestAJailsRemovalTakesTheSocketBeforeThePidFile(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root removes a directory whatever its mode")
+	}
+
+	j := jail{base: t.TempDir(), execName: "firecracker", id: theInstance}
+
+	if err := os.MkdirAll(filepath.Dir(j.socket()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{j.socket(), j.pidFile()} {
+		if err := os.WriteFile(path, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// THE SOCKET CANNOT GO, so the removal stops there; a removal that took the chroot in
+	// whatever order would take the pid file and leave the socket.
+	run := filepath.Dir(j.socket())
+	if err := os.Chmod(run, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(run, 0o700); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("give the directory its mode back: %v", err)
+		}
+	})
+
+	if err := j.remove(); err == nil {
+		t.Fatal("a removal that could not take the socket succeeded")
+	}
+
+	if _, err := os.Stat(j.pidFile()); err != nil {
+		t.Errorf("the pid file went while the socket stayed, which no later Destroy can tell gone: %v", err)
 	}
 }

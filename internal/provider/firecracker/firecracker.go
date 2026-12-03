@@ -75,17 +75,6 @@ type Instance = provider.Instance
 // package declares the two operations it needs and the wiring hands it something
 // that performs them; internal/store/ceph satisfies this today by having the
 // methods, with no adapter and no shared type.
-// RootStores is a root disk that names the store its clones are kept in (#1285): a jail
-// records the store its clone was made in, and a teardown never discards it, or removes a
-// capture's generation from it, against another store a node was configured with since.
-type RootStores interface {
-	// RootStoreID names the store a new clone is made in.
-	RootStoreID(ctx context.Context) (string, error)
-	// RootStoreOf names the store the root disk clone name is kept in now: "" for one this
-	// node keeps itself, which no store's configuration moves.
-	RootStoreOf(ctx context.Context, name string) (string, error)
-}
-
 type RootDisk interface {
 	// ResolveGeneration turns a tier's image reference into one exact generation.
 	//
@@ -126,6 +115,19 @@ type RootDisk interface {
 	// direction makes one of them unsubstitutable. The store knows what its own
 	// errors mean; this package only needs to ask.
 	GenerationGone(err error) bool
+}
+
+// RootStores is a root disk that names where its clones are made (#1285): a jail records it
+// before its clone, and a teardown acts on the clone, its capture's generations, its
+// checkout or its fork's view only where the disk says that record still holds, never in a
+// store, or on a disk, a node was configured with since.
+type RootStores interface {
+	// RootStoreID names where a new clone is made: never empty.
+	RootStoreID(ctx context.Context) (string, error)
+	// RootStoreHolds answers nil when a teardown of the clone name, recorded as made in
+	// recorded, acts where it was made; an error when it would act elsewhere, or that could
+	// not be told.
+	RootStoreHolds(ctx context.Context, name, recorded string) error
 }
 
 // Provider launches one Firecracker microVM per job.
@@ -968,6 +970,10 @@ func (p *Provider) start(
 	// judge.
 	if stores, ok := p.disk.(RootStores); ok {
 		id, err := stores.RootStoreID(ctx)
+		if err == nil && id == "" {
+			err = errors.New("the disk named none")
+		}
+
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("firecracker: name the store %s's root disk is made in: %w",
 				spec.Name, err), p.unwindBeforeClone(ctx, j, res))
@@ -2364,6 +2370,16 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 		failures = append(failures, err)
 	}
 
+	// ONLY WHERE THE ROOT DISK WAS MADE (#1285), before anything of the store is let go of: a
+	// node configured since with another cluster, pool or root disk would discard a clone,
+	// or forget a fork's view, there, find it absent, and let the jail go while the clone
+	// stays with nothing naming it. One it cannot tell keeps the jail too.
+	if err := p.rootStoreHolds(ctx, j.id, res); err != nil {
+		failures = append(failures, err)
+
+		return errors.Join(failures...)
+	}
+
 	// A WORKSPACE'S CHECKOUT IS LET GO OF, never discarded: the VMM that had it open is
 	// proved gone, and the volume is the workspace's until DiscardWorkspace. A mapping
 	// that would not go keeps the jail, which names it, for a later Destroy to retry.
@@ -2376,15 +2392,6 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 	// A FORK'S VIEW TOO (#1150), which only the VMM proved gone read: its clone is removed,
 	// and one that would not go keeps the jail, which names it, for a later Destroy.
 	if err := p.releaseForkView(ctx, j, &res); err != nil {
-		failures = append(failures, err)
-
-		return errors.Join(failures...)
-	}
-
-	// ONLY IN THE STORE THE CLONE WAS MADE IN (#1285): a node configured since with another
-	// cluster or pool would discard a clone there, find it absent, and let the jail go while
-	// the clone stays, with nothing naming it. One it cannot tell keeps the jail too.
-	if err := p.rootStoreHolds(ctx, j.id, res); err != nil {
 		failures = append(failures, err)
 
 		return errors.Join(failures...)
@@ -2407,6 +2414,14 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 	if err := p.disk.DiscardRoot(ctx, id); err != nil {
 		failures = append(failures,
 			fmt.Errorf("firecracker: discard the root disk of %s: %w", id, err))
+
+		return errors.Join(failures...)
+	}
+
+	// THE DISK IS GONE, so nothing is left for a store to be asked about: a jail that then
+	// would not go is not kept for a person by a store configured before its retry.
+	if err := p.forgetRootStore(j, &res); err != nil {
+		failures = append(failures, err)
 
 		return errors.Join(failures...)
 	}
@@ -2845,6 +2860,12 @@ func (p *Provider) unwind(
 	if err := p.disk.DiscardRoot(ctx, spec.Name); err != nil {
 		failures = append(failures, fmt.Errorf("firecracker: discard the root disk of %s after a "+
 			"failed launch: %w", spec.Name, err))
+
+		return errors.Join(failures...)
+	}
+
+	if err := p.forgetRootStore(j, &res); err != nil {
+		failures = append(failures, err)
 
 		return errors.Join(failures...)
 	}
