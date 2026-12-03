@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -213,7 +214,14 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 			out, status, err := sh.runErr(guestDiagnosis)
 			closeShell()
 
-			t.Logf("diagnosis of %s, kept before its teardown (%s, %v):\n%s", instance, status, err, out)
+			// A READ THAT DID NOT END is said as such: its error quotes the terminal it read.
+			if err != nil {
+				t.Logf("diagnosis of %s: its terminal's answer did not end (status %q)", instance, status)
+
+				continue
+			}
+
+			t.Logf("diagnosis of %s, kept before its teardown:\n%s", instance, diagnosisLines(out))
 		}
 	})
 
@@ -608,3 +616,31 @@ const (
 	// guest and 3.6 on its host), while has-session, list-panes and attach take it either way.
 	agentPane = "'=billet-agent:'"
 )
+
+// diagnosisLine is one line guestDiagnosis prints: its label, a value of counts, numbers and
+// fixed words, and the command's status.
+var diagnosisLine = regexp.MustCompile(`^== [a-z ]+: [0-9a-z=. ]* \(status [0-9]+\)$`)
+
+// diagnosisLines is what of out is guestDiagnosis's own lines, each checked here as well,
+// and how many others there were, never their text: the terminal around them is the
+// guest's.
+func diagnosisLines(out string) string {
+	var kept []string
+
+	others := 0
+
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+
+		if diagnosisLine.MatchString(line) {
+			kept = append(kept, line)
+		} else {
+			others++
+		}
+	}
+
+	return strings.Join(kept, "\n") + "\n(" + strconv.Itoa(others) + " other lines of the terminal not shown)"
+}
