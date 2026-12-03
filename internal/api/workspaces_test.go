@@ -116,6 +116,7 @@ func (f *fakeWorkspaces) Get(_ context.Context, id string) (workspace.Workspace,
 }
 
 func (f *fakeWorkspaces) Create(_ context.Context, o api.WorkspaceOwner, repo, name, golden, ref, resume string,
+	acceptUnsettled bool,
 ) (workspace.Workspace, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -128,6 +129,9 @@ func (f *fakeWorkspaces) Create(_ context.Context, o api.WorkspaceOwner, repo, n
 	}
 	if resume != "" {
 		created += " resume=" + resume
+	}
+	if acceptUnsettled {
+		created += " accept-unsettled"
 	}
 	f.created = append(f.created, created)
 	ws := workspace.Workspace{ID: wsID(9), OwnerID: o.ID, Owner: o.Login, Repository: repo, Name: name, Ref: ref,

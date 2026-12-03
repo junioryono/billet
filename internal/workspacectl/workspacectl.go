@@ -296,6 +296,11 @@ type CreateRequest struct {
 	// newest of their workspaces that held it; Repository, when given, must be the same.
 	Resume string
 
+	// AcceptUnsettled resumes a conversation whose last holder was stopped without its
+	// owner's home settled (#1316), whose latest turns may be missing from it: the person
+	// accepts what the home holds.
+	AcceptUnsettled bool
+
 	// resumeHome is the home the resumed conversation is kept in, which the create needs.
 	resumeHome string
 
@@ -314,6 +319,12 @@ var ErrConversationUnknown = errors.New("none of your workspaces held that conve
 // owner's proved it kept in their home: one kept on a workspace's own disk ended with it.
 var ErrConversationNotKept = errors.New("this conversation was never proved kept in your home, " +
 	"so it may have been on its workspace's own disk, which ended with it")
+
+// ErrConversationUnsettled is a create that resumes a conversation whose workspace was
+// stopped without its owner's home settled (#1316): the home may lack its latest turns, which
+// its guest had not written back when its VMM was stopped.
+var ErrConversationUnsettled = errors.New("this conversation's latest turns may not have reached your home: " +
+	"its workspace was stopped before its home was written back")
 
 // ErrConversationElsewhere is a create that resumes a conversation kept in a home the
 // deployment no longer gives its workspaces: another home holds no such conversation.
@@ -441,6 +452,18 @@ func (c *Requests) resumeFrom(ctx context.Context, req *CreateRequest) error {
 		return fmt.Errorf("%w: %w (it is kept in a %s home, and this deployment gives its workspaces %s)",
 			alloc.ErrWorkspaceRefused, ErrConversationElsewhere, homeKind(kept.ConversationHome),
 			homesGiven(homesOf(c.cfg)))
+	}
+
+	// THE HOME MAY LACK ITS LATEST TURNS (#1316): a holder stopped without its home settled,
+	// the newest or the one that kept it (a newest that never ran its agent asked nothing of
+	// its guest when it stopped), is resumed only on its owner's word.
+	for _, holder := range []*workspace.Workspace{latest, kept} {
+		if holder.HomeUnsettled != "" && !req.AcceptUnsettled {
+			return fmt.Errorf("%w: %w (workspace %s: %s); resume it accepting what your home holds "+
+				"(--accept-unsettled, or accept_unsettled) to go on from there", alloc.ErrWorkspaceRefused,
+				ErrConversationUnsettled,
+				holder.Name, workspace.DescribeHomeUnsettled(holder.HomeUnsettled))
+		}
 	}
 
 	newest := kept
