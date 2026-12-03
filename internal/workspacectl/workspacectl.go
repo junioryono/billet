@@ -69,6 +69,9 @@ type WriteAccess interface {
 	Mint(ctx context.Context, ws workspace.Workspace) (github.RepositoryToken, error)
 	// Revoke ends a repository token at GitHub.
 	Revoke(ctx context.Context, tok github.RepositoryToken) error
+	// MintBuildToken mints a golden build's token (#518): read access to one repository's
+	// contents, for the hour a token lasts, which proves nobody's access.
+	MintBuildToken(ctx context.Context, repository string) (github.RepositoryToken, error)
 	// ReadGoldenFile reads the repository's golden declaration (#518) at ref, a branch or a
 	// tag by name or empty for the default branch, with a token minted for the read and
 	// revoked after it: found, proved absent, or a refusal; anything else could-not-tell.

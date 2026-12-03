@@ -88,8 +88,10 @@ type scriptedWire struct {
 	homeSilent    bool
 	// suspendAborts answers every suspend aborted, its VMM running on.
 	suspendAborts bool
-	// hold is what every golden_held answers (#518), nil for an answer that carries none.
-	hold *nodeapi.GoldenHold
+	// hold is what every golden_held answers (#518), nil for an answer that carries none,
+	// and heldHangs answers none until its asker gives up.
+	hold      *nodeapi.GoldenHold
+	heldHangs bool
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -136,7 +138,7 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 		Wire: wire, Provider: config.ProviderFirecracker, Homes: slices.Clone(w.homes)}, true
 }
 
-func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nodeapi.CommandKind,
+func (w *scriptedWire) WorkspaceCommand(ctx context.Context, node string, kind nodeapi.CommandKind,
 	body nodeapi.WorkspaceCommand, dispatch nodeplane.WorkspaceDispatch,
 ) (nodeapi.CommandResult, string, error) {
 	w.mu.Lock()
@@ -161,6 +163,16 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 
 	if onAsk != nil {
 		onAsk(kind)
+	}
+
+	w.mu.Lock()
+	hangs := w.heldHangs && kind == nodeapi.CommandGoldenHeld
+	w.mu.Unlock()
+
+	if hangs {
+		<-ctx.Done()
+
+		return nodeapi.CommandResult{}, "", ctx.Err()
 	}
 
 	if dispatch.MinWire > speaks {

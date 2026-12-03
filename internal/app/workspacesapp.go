@@ -295,9 +295,6 @@ func (a *WorkspaceAccess) MintBuildToken(ctx context.Context, repository string)
 	return tokens.MintBuildToken(ctx, repository)
 }
 
-// An application's golden is built with a token only this mints.
-var _ workspacectl.BuildTokens = (*WorkspaceAccess)(nil)
-
 func requestFor(repository string, owner alloc.ProvedOwner) github.WorkspaceRequest {
 	return github.WorkspaceRequest{Repository: repository, RepositoryID: owner.Repository,
 		OrgID: owner.Organisation, UserID: owner.User}

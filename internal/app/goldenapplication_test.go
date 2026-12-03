@@ -89,12 +89,11 @@ type appBuild struct {
 func newAppBuild(t *testing.T, hostWire int) *appBuild {
 	t.Helper()
 
-	return newAppBuildWith(t, hostWire, nil)
+	return newAppBuildWith(t, hostWire)
 }
 
-// newAppBuildWith is newAppBuild whose controller asks writes, when given, in place of the
-// access that mints build tokens.
-func newAppBuildWith(t *testing.T, hostWire int, writes workspacectl.WriteAccess) *appBuild {
+// newAppBuildWith is newAppBuild whose controller is also given opts, after its own.
+func newAppBuildWith(t *testing.T, hostWire int, opts ...workspacectl.Option) *appBuild {
 	t.Helper()
 
 	events := &[]string{}
@@ -102,12 +101,8 @@ func newAppBuildWith(t *testing.T, hostWire int, writes workspacectl.WriteAccess
 	offset := &atomic.Int64{}
 	clock := func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
 
-	var asks workspacectl.WriteAccess = access
-	if writes != nil {
-		asks = writes
-	}
-
-	ctl, a, wire := controllerOver(t, workspacectl.WithWriteAccess(asks), workspacectl.WithClock(clock))
+	ctl, a, wire := controllerOver(t, append([]workspacectl.Option{workspacectl.WithWriteAccess(access),
+		workspacectl.WithClock(clock)}, opts...)...)
 
 	// THE HOST REGISTERED AGAIN AT THE WIRE THE TEST NAMES, the ledger's and the wire's word.
 	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
@@ -349,7 +344,7 @@ func TestABuildsTokenIsMintedOnceAndOnlyWithinItsWindow(t *testing.T) {
 	t.Parallel()
 
 	h := newAppBuild(t, nodeapi.Version)
-	h.request(t)
+	g, _ := h.request(t)
 	h.pass(t)
 	h.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
 	h.pass(t)
@@ -358,7 +353,11 @@ func TestABuildsTokenIsMintedOnceAndOnlyWithinItsWindow(t *testing.T) {
 		t.Fatalf("the first poll carried %+v", poll)
 	}
 
-	// EXPIRED, IT IS CARRIED NO LONGER, and none replaces it.
+	if got := h.golden(t, g.ID); got.State != workspace.GoldenBuilding {
+		t.Fatalf("a guest handed its token is %s (%q)", got.State, got.Detail)
+	}
+
+	// EXPIRED, IT IS CARRIED NO LONGER, none replaces it, and a guest still without one fails.
 	h.offset.Store(int64(time.Hour + time.Minute))
 	h.pass(t)
 
@@ -370,9 +369,13 @@ func TestABuildsTokenIsMintedOnceAndOnlyWithinItsWindow(t *testing.T) {
 		t.Errorf("minted %d tokens, want one: %v", slicesCount(log, "mint "), log)
 	}
 
+	if got := h.golden(t, g.ID); got.State != workspace.GoldenFailed || !strings.Contains(got.Detail, "none can be handed") {
+		t.Errorf("a guest whose token expired untaken: the golden is %s (%q)", got.State, got.Detail)
+	}
+
 	// PAST THE WINDOW BEFORE ITS FIRST POLL, it is minted none at all.
 	late := newAppBuild(t, nodeapi.Version)
-	late.request(t)
+	lg, _ := late.request(t)
 	late.pass(t)
 	late.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
 	late.offset.Store(int64(15*time.Minute + time.Second))
@@ -384,6 +387,55 @@ func TestABuildsTokenIsMintedOnceAndOnlyWithinItsWindow(t *testing.T) {
 
 	if log := late.access.log(); slicesCount(log, "mint ") != 0 {
 		t.Errorf("a token was minted past the window: %v", log)
+	}
+
+	if got := late.golden(t, lg.ID); got.State != workspace.GoldenFailed {
+		t.Errorf("a guest past its window with no token: the golden is %s (%q)", got.State, got.Detail)
+	}
+}
+
+// A BUILD ANOTHER PROCESS LAUNCHED WHOSE GUEST HOLDS NO TOKEN FAILS: this process can hand it
+// none, and the guest would only wait out its own bound.
+func TestABuildAnotherProcessLaunchedWithoutItsTokenFails(t *testing.T) {
+	t.Parallel()
+
+	h := newAppBuild(t, nodeapi.Version)
+	g, b := h.request(t)
+
+	epoch, err := h.a.MarkComputeLaunching(t.Context(), b.ID, b.Epoch, "inc-1")
+	if err == nil {
+		_, err = h.a.MarkComputeRunning(t.Context(), b.ID, epoch)
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ITS TOKEN HELD, as its node's jail says, it waits for its hold.
+	h.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet, TokenHeld: true})
+	h.pass(t)
+
+	if got := h.golden(t, g.ID); got.State != workspace.GoldenBuilding {
+		t.Fatalf("a guest holding its token is %s (%q)", got.State, got.Detail)
+	}
+
+	h2 := newAppBuild(t, nodeapi.Version)
+	g2, b2 := h2.request(t)
+
+	epoch, err = h2.a.MarkComputeLaunching(t.Context(), b2.ID, b2.Epoch, "inc-1")
+	if err == nil {
+		_, err = h2.a.MarkComputeRunning(t.Context(), b2.ID, epoch)
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h2.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldNotYet})
+	h2.pass(t)
+
+	if got := h2.golden(t, g2.ID); got.State != workspace.GoldenFailed || !strings.Contains(got.Detail, "none can be handed") {
+		t.Errorf("a guest with no token nothing can hand: the golden is %s (%q)", got.State, got.Detail)
 	}
 }
 
@@ -397,6 +449,39 @@ func slicesCount(log []string, prefix string) int {
 	}
 
 	return n
+}
+
+// A POLL OF A BUILD'S HOLD IS BOUNDED: a host that never answers costs a pass a few seconds,
+// never the pass.
+func TestAPollOfABuildsHoldIsBounded(t *testing.T) {
+	t.Parallel()
+
+	h := newAppBuild(t, nodeapi.Version)
+	h.request(t)
+	h.pass(t)
+
+	h.wire.mu.Lock()
+	h.wire.heldHangs = true
+	h.wire.mu.Unlock()
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		h.pass(t)
+	}()
+
+	// A FAILURE GUARD, never a condition: an unbounded poll holds the pass until this.
+	select {
+	case <-done:
+	case <-time.After(time.Minute):
+		t.Fatal("a pass whose poll the host never answered did not end")
+	}
+
+	if h.wire.count(nodeapi.CommandGoldenCapture) != 0 {
+		t.Error("a build whose hold never answered was captured")
+	}
 }
 
 // A BUILD ANOTHER CONTROLLER PROCESS LAUNCHED IS HANDED NO TOKEN BY THIS ONE, AND IS CAPTURED
@@ -459,7 +544,7 @@ func TestAnApplicationsBuildIsRefusedWhereItCannotBeBuilt(t *testing.T) {
 			below.wire.count(nodeapi.CommandGoldenBuild))
 	}
 
-	unminted := newAppBuildWith(t, nodeapi.Version, grantedAccess{})
+	unminted := newAppBuildWith(t, nodeapi.Version, workspacectl.WithWriteAccess(nil))
 	g, _ = unminted.request(t)
 
 	unminted.pass(t)

@@ -12,13 +12,6 @@ import (
 	"github.com/junioryono/billet/internal/workspace"
 )
 
-// BuildTokens mints a golden build's token (#518): read access to one repository's
-// contents, for the hour a token lasts. A WriteAccess that is not one builds no
-// application's golden.
-type BuildTokens interface {
-	MintBuildToken(ctx context.Context, repository string) (github.RepositoryToken, error)
-}
-
 const (
 	// buildTokenWindow is how long after a build's launch was handed to its node a token is
 	// minted for it: a guest that has not taken one by then refuses at its hold for its
@@ -27,6 +20,10 @@ const (
 	buildTokenWindow = 15 * time.Minute
 	// buildTokenLife is how long GitHub accepts an installation token after it is minted.
 	buildTokenLife = time.Hour
+	// heldAskBound bounds one golden_held: a poll waiting in the queue of a node busy with
+	// another build's capture, or of one that stopped polling, costs a pass this long and
+	// never the pass, whose renewals of running workspaces' tokens wait behind it.
+	heldAskBound = 8 * time.Second
 )
 
 // buildTokens is what this process minted for one golden build, by builder compute.
@@ -60,7 +57,7 @@ func buildTokenDelivery(tok github.RepositoryToken) nodeapi.WorkspaceDelivery {
 // refused, failing the golden, where nothing mints its token or its host's process could
 // not build one, and otherwise recorded as this process's before it is sent.
 func (c *Controller) launchApplicationBuild(ctx context.Context, g workspace.Golden, b workspace.Compute) error {
-	if _, ok := c.access.(BuildTokens); c.access == nil || !ok {
+	if c.access == nil {
 		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
 			"it declares an application, and nothing here mints the token its build clones with")
 	}
@@ -157,7 +154,10 @@ func (c *Controller) askHeld(ctx context.Context, g workspace.Golden, b workspac
 		}
 	}
 
-	res, _, err := c.Ask(ctx, b.Node, nodeapi.CommandGoldenHeld, nodeapi.WorkspaceCommand{
+	askCtx, cancel := context.WithTimeout(ctx, heldAskBound)
+	defer cancel()
+
+	res, _, err := c.Ask(askCtx, b.Node, nodeapi.CommandGoldenHeld, nodeapi.WorkspaceCommand{
 		Compute: b.ID, Provider: b.Provider, Application: applicationOf(g), Deliveries: deliveries,
 	}, nodeplane.WorkspaceDispatch{Incarnation: b.HolderIncarnation, Provider: b.Provider,
 		MinWire: nodeapi.VersionApplicationGolden})
@@ -195,6 +195,17 @@ func (c *Controller) askHeld(ctx context.Context, g workspace.Golden, b workspac
 
 		return false, c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
 			"its guest refused at its hold: "+hold.Reason)
+	case nodeapi.HoldNotYet:
+		// A GUEST WAITING FOR A TOKEN NOTHING HERE CAN HAND IT any longer (another process
+		// launched the build, or its window or its token ran out) fails here, rather than
+		// waiting out its own bound.
+		if !st.tokenHeld && len(deliveries) == 0 {
+			return false, c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
+				"its guest holds no token to clone with, and none can be handed it: another controller process "+
+					"launched it, or its token's window has passed")
+		}
+
+		return false, nil
 	default:
 		return false, nil
 	}
@@ -213,15 +224,14 @@ func (c *Controller) buildToken(ctx context.Context, g workspace.Golden, b works
 		return tok, c.now().Before(tok.ExpiresAt()), nil
 	}
 
-	minter, ok := c.access.(BuildTokens)
 	launched, unread := time.Parse(time.RFC3339Nano, b.LaunchedAt)
 	inWindow := unread == nil && c.now().Before(launched.Add(buildTokenWindow))
 
-	if !ok || !inWindow {
+	if c.access == nil || !inWindow {
 		return github.RepositoryToken{}, false, nil
 	}
 
-	tok, err := minter.MintBuildToken(ctx, g.Scope)
+	tok, err := c.access.MintBuildToken(ctx, g.Scope)
 	if err != nil {
 		return github.RepositoryToken{}, false, fmt.Errorf("mint builder %s's token: %w", b.ID, err)
 	}
