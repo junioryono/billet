@@ -354,6 +354,57 @@ func TestAGoldensNetworkOutsideTheConfigurationIsRefusedBeforeGitHub(t *testing.
 	}
 }
 
+// A BUILD THE LEDGER WOULD REFUSE IS REFUSED BEFORE GITHUB IS ASKED: a scope GitHub could not
+// name, nobody asking, or a golden that is no repository's.
+func TestABuildTheLedgerWouldRefuseIsRefusedBeforeGitHub(t *testing.T) {
+	t.Parallel()
+
+	for name, req := range map[string]alloc.GoldenBuildRequest{
+		"a scope GitHub could not name": {Scope: "acme/web?", RequestedBy: "test"},
+		"nobody asking":                 {Scope: netRepository, RequestedBy: " "},
+		"a browser golden":              {Kind: workspace.GoldenBrowser, Scope: netRepository, RequestedBy: "test"},
+	} {
+		h := newNetworkHarness(t, ceiling)
+		req.Image, req.VCPU, req.Memory = netImage, 2, 4*config.GiB
+
+		if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req); !errors.Is(err, alloc.ErrWorkspaceRefused) {
+			t.Errorf("%s: AdmitGoldenBuild = %v, want ErrWorkspaceRefused", name, err)
+		}
+
+		if n := h.access.resolved.Load(); n != 0 {
+			t.Errorf("%s: GitHub was asked %d times", name, n)
+		}
+	}
+}
+
+// THE NETWORK ADMITTED IS THE ONE RECORDED: nothing the caller still holds changes it after
+// the admission judged it.
+func TestTheAdmittedNetworkIsTheOneRecorded(t *testing.T) {
+	t.Parallel()
+
+	h := newNetworkHarness(t, ceiling)
+	asked := &workspace.Network{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000}}
+
+	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, alloc.GoldenBuildRequest{
+		Scope: netRepository, Image: netImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test", Network: asked,
+	})
+	if err != nil {
+		t.Fatalf("AdmitGoldenBuild: %v", err)
+	}
+
+	asked.PreviewPorts[0], asked.Allow[0] = 8080, "evil.example.org"
+
+	g, _, err := h.a.RequestGoldenBuild(t.Context(), admitted)
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	got, err := workspace.ParseNetwork(g.Network)
+	if err != nil || got.PreviewPorts[0] != 3000 || got.Allow[0] != "registry.npmjs.org" {
+		t.Fatalf("the recorded network is %+v (%v), want the one admitted", got, err)
+	}
+}
+
 // A CREATE'S OWN NETWORK OUTSIDE THE CONFIGURATION IS STILL REFUSED BEFORE GITHUB IS ASKED,
 // whatever its golden declares.
 func TestARequestsNetworkOutsideTheConfigurationIsRefusedBeforeGitHub(t *testing.T) {

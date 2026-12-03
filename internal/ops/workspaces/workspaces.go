@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -426,6 +427,9 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 		"create naming its own replaces whole, and either alone records the other half empty")
 	fs.Var(&ports, "preview-port", "a port every workspace created from the golden serves previews on by default "+
 		"(repeatable); see --egress")
+	empty := fs.Bool("empty-network", false, "the golden's default network is no destination beyond GitHub's "+
+		"runner endpoints and no preview port, rather than server.workspaces.network; not with --egress or "+
+		"--preview-port")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
@@ -439,6 +443,15 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	// A BROWSER GOLDEN IS NO REPOSITORY'S, refused before anything is read.
 	if *browser && *scope != "" {
 		return errors.New("--scope names a repository, and a browser golden is no repository's")
+	}
+
+	if *empty && (egress.set || ports.set) {
+		return errors.New("--empty-network names a network of nothing, and --egress or --preview-port names " +
+			"something in it")
+	}
+
+	if *empty {
+		egress.set, ports.set = true, true
 	}
 
 	if *browser && (egress.set || ports.set) {
@@ -751,9 +764,20 @@ func cancelGolden(ctx context.Context, env cli.Env, args []string) error {
 func oneID(fs *flag.FlagSet, args []string, usage string) (string, error) {
 	// WHICHEVER SIDE OF THE FLAGS THE ID IS WRITTEN ON: Go's flag package stops at the first
 	// positional, so `--config FILE <id>` would otherwise leave the id refused as unexpected.
-	id, err := cli.ParseWithName(fs, args)
-	if err != nil {
-		return "", fmt.Errorf("usage: %s: %w", usage, err)
+	// After "--" nothing is a flag, so there the id is the one argument left.
+	var id string
+
+	if slices.Contains(args, "--") {
+		if err := cli.ParseWithArgs(fs, args, 1); err != nil {
+			return "", fmt.Errorf("usage: %s: %w", usage, err)
+		}
+
+		id = fs.Arg(0)
+	} else {
+		var err error
+		if id, err = cli.ParseWithName(fs, args); err != nil {
+			return "", fmt.Errorf("usage: %s: %w", usage, err)
+		}
 	}
 
 	if err := workspace.CheckID(id); err != nil {

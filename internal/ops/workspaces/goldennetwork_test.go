@@ -96,6 +96,7 @@ func TestOneIDIsTakenEitherSideOfTheFlags(t *testing.T) {
 	for _, args := range [][]string{
 		{id, "--config", "/etc/billet/billet.yaml"},
 		{"--config", "/etc/billet/billet.yaml", id},
+		{"--config", "/etc/billet/billet.yaml", "--", id},
 	} {
 		fs := cli.NewFlagSet("test", &bytes.Buffer{})
 		cfg := cli.AddConfigFlag(fs)
@@ -106,7 +107,8 @@ func TestOneIDIsTakenEitherSideOfTheFlags(t *testing.T) {
 		}
 	}
 
-	for _, args := range [][]string{{}, {"not-an-id"}, {id, "another"}} {
+	// AFTER "--" NOTHING IS A FLAG: a --config there is an argument too many, never a config.
+	for _, args := range [][]string{{}, {"not-an-id"}, {id, "another"}, {"--", id, "--config", "/elsewhere.yaml"}} {
 		fs := cli.NewFlagSet("test", &bytes.Buffer{})
 		cli.AddConfigFlag(fs)
 

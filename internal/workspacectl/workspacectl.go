@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -888,6 +889,22 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 		return alloc.GoldenBuildRequest{}, ErrNotConfigured
 	}
 
+	// WHAT THE LEDGER WOULD REFUSE ANYWAY, refused here before GitHub is asked about it: a
+	// repository's golden, of a repository GitHub could name, asked by somebody.
+	if req.Kind != workspace.GoldenRepository {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: a workspace's golden is a repository's, not a %q golden",
+			alloc.ErrWorkspaceRefused, req.Kind)
+	}
+
+	if err := config.CheckRepository(req.Scope); err != nil {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: the golden's scope: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
+	if strings.TrimSpace(req.RequestedBy) == "" {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: a golden build names who asked for it",
+			alloc.ErrWorkspaceRefused)
+	}
+
 	if !cfg.AllowsGoldenImage(req.Image) {
 		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: image %q is not in server.workspaces.golden_images",
 			alloc.ErrWorkspaceRefused, req.Image)
@@ -895,6 +912,13 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 
 	if err := cfg.FitsGoldenShape(req.VCPU, req.Memory); err != nil {
 		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
+	// THE NETWORK THE ADMISSION JUDGED IS THE ONE RECORDED: a copy of its own, so nothing the
+	// caller still holds changes it between the two.
+	if req.Network != nil {
+		req.Network = &workspace.Network{Allow: slices.Clone(req.Network.Allow),
+			PreviewPorts: slices.Clone(req.Network.PreviewPorts)}
 	}
 
 	if err := checkWithin(cfg, req.Network); err != nil {
