@@ -329,7 +329,14 @@ export class LiveView {
     if (!this.held) {
       return;
     }
-    const field = this.field || this.makeField(this.focus || mirrorFor({ tag: "input", type: "text" }));
+    const want = this.focus || mirrorFor({ tag: "input", type: "text" });
+    const field = this.field || this.makeField(want);
+    // SHOWN BEFORE IT IS FOCUSED: a hidden field takes no focus, and the page's word on
+    // which field it focused comes only after the tap that must raise the keyboard.
+    if (!this.focus) {
+      this.mirrorWrap.querySelector("label").textContent = want.label;
+    }
+    this.root.classList.add("typing");
     field.focus({ preventScroll: true });
     clearTimeout(this.focusTimer);
     this.focusTimer = setTimeout(() => {

@@ -44,7 +44,7 @@ func TestTheViewerAndTheSDKPassTheirOwnTests(t *testing.T) {
 
 // EVERY FILE THE EDGE SERVES IS EMBEDDED WHOLE, and the page loads exactly what is
 // embedded, from where the edge serves it.
-func TestThePageLoadsWhatIsEmbedded(t *testing.T) {
+func TestThePageLoadsOnlyItsOwnFiles(t *testing.T) {
 	t.Parallel()
 
 	page, err := os.ReadFile("viewer/live.html")
@@ -60,5 +60,28 @@ func TestThePageLoadsWhatIsEmbedded(t *testing.T) {
 
 	if strings.Contains(string(page), "<script>") || strings.Contains(string(page), "style=") {
 		t.Error("the page carries an inline script or style, which its policy refuses")
+	}
+}
+
+// THE VIEWER WRITES NO MARKUP: what a guest's page says of itself (its titles and
+// addresses) reaches the control plane's origin as text alone, so no script of the viewer
+// parses a string as HTML, evaluates one, or stores or logs anything.
+func TestTheViewerWritesNoMarkupAndKeepsNothing(t *testing.T) {
+	t.Parallel()
+
+	for _, file := range []string{"viewer/boot.js", "viewer/view.js", "viewer/core.js", "js/sdk.js",
+		"react-native/protocol.js", "react-native/BilletLiveView.js"} {
+		body, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, banned := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
+			"eval(", "new Function", "setAttribute(\"style\"", "localStorage", "sessionStorage", "indexedDB",
+			"document.cookie", "console."} {
+			if strings.Contains(string(body), banned) {
+				t.Errorf("%s uses %s", file, banned)
+			}
+		}
 	}
 }

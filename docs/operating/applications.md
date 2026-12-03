@@ -45,6 +45,7 @@ A key that also reaches sessions of [browser contexts](#browser-contexts) (start
 | Scope | Lets the application |
 |---|---|
 | `browser:contexts` | create, read and delete its saved browser state, and, beside each scope a session's route needs, reach a session of a context: start one from a context, release one that persists, drive one over CDP, or mint its live view (#1023) |
+| `browser:embed` | set the sites that may frame its sessions' live view, its [embed origins](#embedding-the-live-view) (#1026) |
 | `browser:sessions` | start, read and release its browser sessions (#1022) |
 | `browser:live-view` | mint the short-lived live view a session's end user is shown (#1026) |
 | `events:read` | read its events (#1028) |
@@ -103,11 +104,11 @@ An open connection is the session's activity: its idle timeout does not run whil
 
 ### A session's live view
 
-An application hands its end user one session's live view with a short-lived token, minted by a key carrying `browser:live-view`. This is the view's backend; the page and SDKs a person sees it through are [#1026](https://github.com/billet-dev/billet/issues/1026)'s.
+An application hands its end user one session's live view with a short-lived token, minted by a key carrying `browser:live-view`, and shows it in the viewer page the edge serves ([Embedding the live view](#embedding-the-live-view)); a program of its own may also open the view's WebSocket and speak its frames itself.
 
 | Route | What |
 |---|---|
-| `POST /api/v1/browser/sessions/<id>/live-view` | mint a token: `mode` is `view` (the session's frames alone) or `input` (its frames, and the pointer, keys and text of the viewer holding input), and `ttl_s` how long it may open views for, 30 to 3600 seconds (absent, ten minutes). Answers `201` with `token`, shown once (billet keeps only its hash), `url`, the view's WebSocket, and `subprotocol`. A session whose release was asked, or that ended, answers `409`, and so does one holding 16 tokens that may still open a view (a token of a key since revoked does not count), or 256 tokens in all; a session of a context answers `403` to a key without `browser:contexts` |
+| `POST /api/v1/browser/sessions/<id>/live-view` | mint a token: `mode` is `view` (the session's frames alone) or `input` (its frames, and the pointer, keys and text of the viewer holding input), and `ttl_s` how long it may open views for, 30 to 3600 seconds (absent, ten minutes). Answers `201` with `token`, shown once (billet keeps only its hash), `url`, the view's WebSocket, `viewer_url`, the page an end user is shown it in, and `subprotocol`. A session whose release was asked, or that ended, answers `409`, and so does one holding 16 tokens that may still open a view (a token of a key since revoked does not count), or 256 tokens in all; a session of a context answers `403` to a key without `browser:contexts` |
 | `DELETE /api/v1/browser/live-views/<id>` | revoke a token; the views it opened end |
 | `GET /api/v1/browser/sessions/<id>/view` | the view itself, a WebSocket the end user's viewer opens with the token: no key, and a request carrying an `Authorization` is refused. A view past its application's 64 opens nothing, so it takes input from no viewer already holding it |
 
@@ -116,6 +117,57 @@ The token never goes in the URL, where a log could keep it: the viewer offers tw
 The view's messages are the engine's live-view frames, one a message ([ADR-042](../reference/decisions/adr-042-browser-engine.md) defines them): a kind byte, a four-byte big-endian length, and the payload. The viewer is sent the session's screencast, its focused field, its pages and whether it holds input; a token of `input` also carries what the viewer sends (choosing the page, the pointer, touch, keys and text), each message exactly one frame of at most 64 KiB, and a token of `view` carries nothing the viewer sends. A viewer is a browser on the application's own site, so the edge accepts any `Origin`: the token, sent explicitly, is what authorises it. Every refusal of the token itself (never minted, another session's, expired, revoked, or minted by a key that no longer stands) answers `404`, alike. A view ends with close code `4401` when its token is revoked or the key that minted it no longer stands, `4409` when the session stops running, `4502` when the browser's engine does not finish a frame within ten seconds of its first byte, and `1001` when the control plane stops; an application holds at most 64 open at once, and the edge 512.
 
 An interactive session (`interactive` at its start) idles for `server.browsers.interactive_idle_timeout` rather than `idle_timeout`, and an open view, as an open CDP connection, is its activity: its idle timeout runs only once the viewer leaves.
+
+Each view's screencast is held to `server.browsers.view_bandwidth` a second (default 4 MiB, from 256 KiB to 64 MiB): the edge waits between frames for each frame's share of it, a second's burst allowed and no single wait longer than a second, and the browser's engine drops the frames that wait holds back, keeping only the newest. A frame larger than a second of the budget is carried at one a second.
+
+### Embedding the live view
+
+The live view is shown to an end user in a page billet's edge serves, `viewer_url` (`https://<edge>/browser/sessions/<id>/live`). It draws the session's screen, and for a token of `input` sends the person's pointer, touch, keys and text back; it says when the view ends and why. The page carries no credential: the token is handed to it after it loads, never in its URL, where a log or a browser's history would keep it. [ADR-050](../reference/decisions/adr-050-embeddable-live-view.md) records why it works this way.
+
+**Embed origins.** A browser frames the page only for the sites its application names, each an https origin written exactly (`https://`, a host and an optional port other than 443, nothing after it), at most sixteen; with none, it is framed nowhere, and it still opens in a mobile app's WebView. The operator sets them, replacing the whole list each time:
+
+```console
+$ billet applications embed backend --origin https://app.example.com --origin https://staging.example.com:8443
+Application "backend"'s sessions' live view may now be framed by: https://app.example.com https://staging.example.com:8443.
+$ billet applications embed backend --none
+```
+
+and so may the application, with a key carrying `browser:embed`: `PUT /api/v1/application/embed-origins` with `{"origins": [...]}`, answered `200` with the list as kept (lower-cased and sorted), `400` naming an origin it refuses. `GET /api/v1/application` shows them as `embed_origins`, and `billet applications show` with each change. Whenever the edge cannot tell which origins a session's application names (the session does not exist, its application was removed, the ledger did not answer within two seconds), the page is framed nowhere.
+
+**On a web page**, the application's backend mints a token and gives its page `viewer_url` and the token; the page loads billet's SDK from the edge and mounts the view:
+
+```html
+<script src="https://billet.example.com/browser/live-view/sdk.js"></script>
+<div id="live" style="width: 100%; height: 640px"></div>
+<script>
+  const view = BilletLiveView.mount(document.getElementById("live"), {
+    viewerUrl: session.viewer_url,
+    token: session.token,
+    onEvent: (e) => {
+      // e.type is "connected", "input" (e.held: this viewer holds input) or "ended"
+      // (e.why: revoked, session-ended, engine-lost, restarting, closed, lost,
+      // unavailable or refused; e.code: the WebSocket's close code, or 0).
+    },
+  });
+  // view.destroy() removes the frame.
+</script>
+```
+
+The SDK makes an iframe of the viewer, waits for it to say it is ready, posts it the token addressed to the viewer's origin alone, and drops it. The page that mounts it must be one of the embed origins.
+
+**In a React Native app**, copy `sdk/live-view/react-native/` (`BilletLiveView.js` and `protocol.js`) into the app; its peer dependencies are `react` and `react-native-webview`:
+
+```js
+import BilletLiveView from "./billet/BilletLiveView";
+
+<BilletLiveView viewerUrl={session.viewer_url} token={session.token} onEvent={(e) => {}} style={{ flex: 1 }} />;
+```
+
+The WebView shows the viewer page and nothing else, keeps no cookie, cache or storage, and hands the page its token by calling the page's own function with injected script once the page has loaded.
+
+**What the person does.** With a mouse, the screen is clicked, scrolled and typed into directly, and a paste types what was pasted. On a phone, one finger taps and scrolls the remote page; two fingers zoom and pan the picture without touching the page. When the remote page focuses a field, the viewer shows a real field of the same kind (a password field for a password, an email keyboard for an email, the page's own `autocomplete`), and a tap brings up the phone's keyboard: what is typed or pasted goes to the remote field and this field empties again, so nothing typed stays on the phone. A phone's password AutoFill offers the credentials saved for billet's domain, not the remote site's, so a saved password is picked from the password manager by hand or pasted. The view keeps and logs nothing it shows or is typed into it, and there is no recording.
+
+**When it ends.** The page says why, and the SDK's `ended` event carries it: the token revoked or its key ended (`revoked`, 4401), the session stopped (`session-ended`, 4409), the browser's engine lost (`engine-lost`, 4502), the control plane restarting (`restarting`, 1001), too many viewers (`refused`), or a view that never opened, such as a token already expired (`unavailable`). A view does not reconnect: the application mints a new token and mounts it again.
 
 ## Browser contexts
 

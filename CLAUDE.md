@@ -74,6 +74,7 @@ Never hard-wrap prose at a column. Every paragraph in a `.md` or `.txt` file, a 
 | `deploy/` | The systemd units, launchd plists, packaged config template and package scripts. |
 | `ansible_collections/junioryono/billet` | The `host` and `development_host` roles and their scenario tests. |
 | `terraform/modules` | The AWS infrastructure modules. |
+| `sdk/live-view` | The browser side of a session's live view (#1026, ADR-050): the viewer page the edge serves and embeds from here (`viewer/`), the JavaScript SDK an application's page frames it with (`js/sdk.js`, also served by the edge), and a React Native wrapper an application copies (`react-native/`); plain JavaScript with no dependencies and no build step, tested by `node --test` through `node_test.go`. |
 | `actions/` | The published Actions: `stickydisk`, `setup-docker-builder`, `stop-docker-builder`, `build-push-action`, and `converge-fleet`, which runs the collection from its own checkout. |
 | `scripts/` | Guest image and kernel builds, the AMI builds (`ami/`, and `windows/`, the PowerShell a Windows AMI's build runs), release tooling, `install.sh`, rehearsals, repository gates, and the Go tests that execute those scripts. |
 | `tools/lint` | billet's own analyzers (`forksafe`, `parallelshared`, `rawsql`), a nested module so `go/analysis` never ships in the binary. |

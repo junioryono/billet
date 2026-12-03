@@ -54,6 +54,7 @@ adr-046-browser-contexts
 adr-047-browser-sessions
 adr-048-keep-an-assignment
 adr-049-one-egress-owner
+adr-050-embeddable-live-view
 ```
 
 | Record | Decides |
@@ -107,3 +108,4 @@ adr-049-one-egress-owner
 | [ADR-047](adr-047-browser-sessions.md) | why an application's browser session is a workspace compute of its own kind rather than a lease, released only on its VMM's proof while every timeout only asks; why a session is ephemeral, a context being the seam; why its start learns the guest's own fields, explicitly; why it is reached only through the edge; and why a live view is a token bound to one session and mode, carried in the WebSocket's subprotocols and kept as a hash |
 | [ADR-048](adr-048-keep-an-assignment.md) | why a GitHub.com assignment billet cannot back yet is kept rather than declined, as a ledger row ended only on GitHub's word, since nothing acquires or gives one back; why one no runner will take buys a runner ahead of the admission order after two minutes, bounded by GitHub's five-minute pickup deadline, the allocator and GitHub's count; and why GHES's offers are not kept |
 | [ADR-049](adr-049-one-egress-owner.md) | why one node owns a network namespace's egress tables, by an exclusion taken before it reads the kernel, rather than each deployment its own tables; why a process that cannot take it touches nothing and says who owns them; why rules another process left come off a name only when no device holds it; and why billet's real Firecracker tests run in a namespace of their own |
+| [ADR-050](adr-050-embeddable-live-view.md) | why an application's end user is shown a session's live view in an anonymous page the edge serves, handed its token by `postMessage` or the React Native wrapper's injected call and never in a URL; why the page's frame-ancestors are its application's embed origins, set by the operator or the application, and `'none'` whenever they cannot be proved; why a phone types through a native field mirroring the remote one; and why each view is held to a bandwidth budget between frames |

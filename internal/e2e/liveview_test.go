@@ -159,7 +159,8 @@ func TestAnInteractiveSessionLivesWhileItsViewerWatches(t *testing.T) {
 	key := webauth.ApplicationKeyPrefix + strings.Repeat("K", 43)
 	if _, err := s.alloc.CreateApplicationKey(t.Context(), alloc.NewApplicationKey{ApplicationID: app.ID,
 		Hash: webauth.HashOf(key), Prefix: key[:12], Label: "e2e",
-		Scopes: []string{webauth.ScopeBrowserLiveView, webauth.ScopeBrowserSessions}, By: "operator e2e"}); err != nil {
+		Scopes: []string{webauth.ScopeBrowserEmbed, webauth.ScopeBrowserLiveView, webauth.ScopeBrowserSessions},
+		By:     "operator e2e"}); err != nil {
 		t.Fatalf("CreateApplicationKey: %v", err)
 	}
 
@@ -223,6 +224,51 @@ func TestAnInteractiveSessionLivesWhileItsViewerWatches(t *testing.T) {
 	// THE BODY HOLDS THE TOKEN, and is never printed.
 	if err := json.Unmarshal(body, &minted); err != nil || minted.Token == "" {
 		t.Fatal("the live view's mint answered no token")
+	}
+
+	// THE VIEWER'S PAGE (#1026), on the edge's own origin and never carrying the token: framed
+	// nowhere until the application names where, then by exactly that, read from the ledger.
+	if minted.ViewerURL != origin+"/browser/sessions/"+sess.ID+"/live" ||
+		strings.Contains(minted.ViewerURL, minted.Token) {
+		t.Fatalf("the mint answered viewer_url %q", minted.ViewerURL)
+	}
+
+	ancestors := func() (string, string) {
+		t.Helper()
+
+		resp, err := client.Get(minted.ViewerURL) //nolint:noctx // the client's own timeout bounds it
+		if err != nil {
+			t.Fatalf("the viewer's page: %v", err)
+		}
+		defer resp.Body.Close()
+
+		page, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(string(page), "/browser/live-view/boot.js") {
+			t.Fatalf("the viewer's page answered %d (%v)", resp.StatusCode, err)
+		}
+
+		for d := range strings.SplitSeq(resp.Header.Get("Content-Security-Policy"), ";") {
+			if v, ok := strings.CutPrefix(strings.TrimSpace(d), "frame-ancestors "); ok {
+				return v, resp.Header.Get("X-Frame-Options")
+			}
+		}
+
+		t.Fatalf("the viewer's page names no frame-ancestors: %q", resp.Header.Get("Content-Security-Policy"))
+
+		return "", ""
+	}
+
+	if got, xfo := ancestors(); got != "'none'" || xfo != "DENY" {
+		t.Errorf("an application with no embed origins: frame-ancestors %q, X-Frame-Options %q", got, xfo)
+	}
+
+	if code, body := call(http.MethodPut, "/api/v1/application/embed-origins",
+		`{"origins": ["https://app.example"]}`); code != http.StatusOK {
+		t.Fatalf("the application's embed origins answered %d %s", code, body)
+	}
+
+	if got, xfo := ancestors(); got != "https://app.example" || xfo != "" {
+		t.Errorf("an application embedding at https://app.example: frame-ancestors %q, X-Frame-Options %q", got, xfo)
 	}
 
 	viewer, resp, err := websocket.DialOffering(t.Context(), "wss://"+addr+"/api/v1/browser/sessions/"+sess.ID+"/view",
