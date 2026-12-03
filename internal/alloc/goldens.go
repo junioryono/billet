@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgerdb"
 	"github.com/junioryono/billet/internal/workspace"
@@ -44,6 +46,13 @@ type GoldenBuildRequest struct {
 	// configured one; nil declares none. A browser golden names none: its sessions take
 	// no workspace's network.
 	Network *workspace.Network
+	// Application is the canonical encoding of the repository's .billet/golden.yaml the
+	// golden is built from (#518, goldenspec), read at ApplicationCommit, a whole commit,
+	// whose file's digest as read is ApplicationDigest; empty builds a golden of the
+	// image alone. A browser golden names none.
+	Application       string
+	ApplicationCommit string
+	ApplicationDigest string
 }
 
 // RequestGoldenBuild places and charges a golden-build compute and records the
@@ -89,6 +98,11 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 			return workspace.Golden{}, workspace.Compute{}, fmt.Errorf("%w: a browser golden declares no "+
 				"workspace's network", ErrWorkspaceRefused)
 		}
+
+		if req.Application != "" || req.ApplicationCommit != "" || req.ApplicationDigest != "" {
+			return workspace.Golden{}, workspace.Compute{}, fmt.Errorf("%w: a browser golden is built from no "+
+				"application", ErrWorkspaceRefused)
+		}
 	default:
 		return workspace.Golden{}, workspace.Compute{}, fmt.Errorf("%w: a golden of kind %q, which billet does "+
 			"not build", ErrWorkspaceRefused, req.Kind)
@@ -97,6 +111,10 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 	if strings.TrimSpace(req.RequestedBy) == "" {
 		return workspace.Golden{}, workspace.Compute{}, fmt.Errorf("%w: a golden build names who asked for it",
 			ErrWorkspaceRefused)
+	}
+
+	if err := checkApplication(req); err != nil {
+		return workspace.Golden{}, workspace.Compute{}, err
 	}
 
 	var network string
@@ -173,7 +191,8 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 			Memory:   req.Memory,
 			Provider: provider, BuilderCompute: computeID, Node: node, StoreID: chosen.store,
 			Snapshot: goldenID, State: workspace.GoldenBuilding, RequestedBy: req.RequestedBy, CreatedAt: now,
-			Network: network,
+			Network: network, Application: req.Application, ApplicationCommit: req.ApplicationCommit,
+			ApplicationDigest: req.ApplicationDigest,
 		}
 
 		if err := q.InsertGolden(ctx, ledgerdb.InsertGoldenParams{
@@ -181,6 +200,8 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 			Memory: int64(golden.Memory), Provider: string(golden.Provider), BuilderCompute: computeID,
 			Node: node, StoreID: golden.StoreID, Snapshot: golden.Snapshot, RequestedBy: golden.RequestedBy,
 			CreatedAt: now, RepositoryID: golden.RepositoryID, Kind: string(golden.Kind), Network: golden.Network,
+			Application: golden.Application, ApplicationCommit: golden.ApplicationCommit,
+			ApplicationDigest: golden.ApplicationDigest,
 		}); err != nil {
 			return fmt.Errorf("alloc: record golden of %s: %w", req.Scope, err)
 		}
@@ -198,6 +219,37 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 	}
 
 	return golden, compute, nil
+}
+
+// commitRule is a whole commit, as GitHub names one.
+var commitRule = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// digestRule is a file's digest as goldenspec.FileDigest writes it.
+var digestRule = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// checkApplication refuses an application a golden could not be built from: one the rules
+// refuse, or one without the whole commit and the file's digest it was read with; none at
+// all is a golden of its image alone.
+func checkApplication(req GoldenBuildRequest) error {
+	if req.Application == "" && req.ApplicationCommit == "" && req.ApplicationDigest == "" {
+		return nil
+	}
+
+	if _, err := goldenspec.Decode([]byte(req.Application)); err != nil {
+		return fmt.Errorf("%w: the golden's application: %w", ErrWorkspaceRefused, err)
+	}
+
+	if !commitRule.MatchString(req.ApplicationCommit) {
+		return fmt.Errorf("%w: a golden's application is read at a whole commit, 40 lower-case hexadecimal "+
+			"digits", ErrWorkspaceRefused)
+	}
+
+	if !digestRule.MatchString(req.ApplicationDigest) {
+		return fmt.Errorf("%w: a golden's application names its file's digest, sha256:<64 hexadecimal digits>",
+			ErrWorkspaceRefused)
+	}
+
+	return nil
 }
 
 // RecordGoldenEvidence records what a golden build's capture published, from the
@@ -651,6 +703,7 @@ func goldenFrom(r ledgerdb.Golden) workspace.Golden {
 		StoreID: r.StoreID, Snapshot: r.Snapshot, State: workspace.GoldenState(r.State), Shared: r.Shared == 1,
 		RequestedBy: r.RequestedBy, CreatedAt: r.CreatedAt, PublishedAt: r.PublishedAt,
 		RetiredAt: r.RetiredAt, RemovedAt: r.RemovedAt, Detail: r.Detail, Network: r.Network,
+		Application: r.Application, ApplicationCommit: r.ApplicationCommit, ApplicationDigest: r.ApplicationDigest,
 		Evidence: workspace.GoldenEvidence{
 			Deployment: r.Deployment, Builder: r.BuilderCompute, Scope: r.Scope, Disk: r.Disk,
 			Fingerprint: r.Fingerprint, Record: r.RecordDigest, State: r.StateDigest, Memory: r.MemoryDigest,
