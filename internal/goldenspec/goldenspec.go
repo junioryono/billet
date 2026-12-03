@@ -1,0 +1,651 @@
+// Package goldenspec is an application's golden as its repository declares it (#518):
+// `.billet/golden.yaml`, which names the application's own Docker Compose files, classes
+// each compose service warm (started in the golden and kept running in every workspace
+// forked from it) or checkout (started from each workspace's own checkout after its
+// restore), says how each is judged healthy, and how the stack is warmed up, started and
+// networked.
+//
+// THE WORDS AND THE RULES, NOTHING ELSE: the control plane parses the file it read through
+// the workspaces App at a pinned commit and records the canonical encoding; the node carries
+// that encoding to the build's guest; the guest reads it back and acts on it. Each holds it
+// to the same rules here. A leaf: the standard library, the YAML parser config already uses,
+// and config for the egress grammar a network is held to.
+package goldenspec
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/junioryono/billet/internal/config"
+)
+
+// Path is where a repository declares its golden.
+const Path = ".billet/golden.yaml"
+
+// MaxFile bounds the file: a declaration, never a payload.
+const MaxFile = 64 << 10
+
+// Version is the one version of the format this billet reads.
+const Version = 1
+
+// The bounds a declaration is held to.
+const (
+	maxComposeFiles = 8
+	maxProfiles     = 16
+	maxServices     = 64
+	maxArgs         = 64
+	maxArg          = 4096
+	maxPath         = 256
+
+	// DefaultBuildTimeout and MaxBuildTimeout bound a golden build's whole run in its
+	// guest: the clone, the pulls, the stack's start, the warm-up and the health checks.
+	DefaultBuildTimeout = 20 * time.Minute
+	MaxBuildTimeout     = 60 * time.Minute
+	minTimeout          = time.Minute
+
+	// DefaultStartTimeout and MaxStartTimeout bound a workspace's start of its checkout
+	// services after its restore, the health checks included.
+	DefaultStartTimeout = 10 * time.Minute
+	MaxStartTimeout     = 30 * time.Minute
+)
+
+// Class is what becomes of a compose service across a golden's capture.
+type Class string
+
+const (
+	// ClassWarm is a service started in the golden, healthy before its capture, and kept
+	// running in every workspace forked from it: checkout-independent (a database, a
+	// cache, a queue), its state on named volumes, never bind-mounting the checkout.
+	ClassWarm Class = "warm"
+	// ClassCheckout is a service started from each workspace's own checkout after its
+	// restore. In the golden it is built and may run for the warm-up, and is removed
+	// before the capture.
+	ClassCheckout Class = "checkout"
+)
+
+// HealthKind is how a service is judged healthy.
+type HealthKind string
+
+const (
+	// HealthCompose is the service's own compose healthcheck reporting healthy.
+	HealthCompose HealthKind = "compose"
+	// HealthHTTP is an HTTP GET on the guest's loopback answering 2xx or 3xx.
+	HealthHTTP HealthKind = "http"
+	// HealthTCP is a TCP connection on the guest's loopback accepted.
+	HealthTCP HealthKind = "tcp"
+	// HealthExited is a one-shot that exited with its code.
+	HealthExited HealthKind = "exited"
+	// HealthNone judges nothing: allowed only for a checkout service.
+	HealthNone HealthKind = "none"
+)
+
+// Health is how one service is judged healthy.
+type Health struct {
+	Kind HealthKind `json:"kind"`
+	URL  string     `json:"url,omitempty"`
+	Port uint16     `json:"port,omitempty"`
+	Code int        `json:"code,omitempty"`
+}
+
+// Service is one compose service as the file classes it.
+type Service struct {
+	Class  Class  `json:"class"`
+	Health Health `json:"health"`
+}
+
+// Compose names the application's own compose files and project.
+type Compose struct {
+	Files    []string `json:"files"`
+	Project  string   `json:"project"`
+	Profiles []string `json:"profiles,omitempty"`
+	EnvFile  string   `json:"env_file,omitempty"`
+}
+
+// Build is how the golden's build warms the stack.
+type Build struct {
+	// WarmUp is run in the checkout, as the workspace account, once every warm service is
+	// healthy: migrations, seeding, caches. Empty runs nothing.
+	WarmUp []string `json:"warm_up,omitempty"`
+	// Timeout bounds the whole build in its guest.
+	Timeout time.Duration `json:"timeout"`
+	// Egress is what the build's guest may reach, in a tier's egress grammar, held to the
+	// configured workspaces' ceiling by the control plane.
+	Egress []string `json:"egress,omitempty"`
+}
+
+// Start is how a workspace starts its checkout services after its restore.
+type Start struct {
+	// Argv is run in the checkout, as the workspace account, once the checkout, its
+	// secrets and its preview URLs are in place; empty starts the checkout services with
+	// compose.
+	Argv []string `json:"argv,omitempty"`
+	// Timeout bounds the start and the health checks after it.
+	Timeout time.Duration `json:"timeout"`
+}
+
+// Network is the default network of every workspace created from the golden (#1013): what
+// its guest may reach and the preview ports it serves.
+type Network struct {
+	Egress       []string `json:"egress"`
+	PreviewPorts []uint16 `json:"preview_ports"`
+}
+
+// Spec is a repository's golden as declared.
+type Spec struct {
+	Version  int                `json:"version"`
+	Compose  Compose            `json:"compose"`
+	Build    Build              `json:"build"`
+	Start    Start              `json:"start"`
+	Services map[string]Service `json:"services"`
+	Network  *Network           `json:"network,omitempty"`
+}
+
+// ErrRefused is a declaration the rules refuse; the error it wraps says which rule.
+var ErrRefused = errors.New("goldenspec: the golden's declaration is refused")
+
+// The file as written: durations and health checks in their YAML spellings.
+type file struct {
+	Version  int                    `yaml:"version"`
+	Compose  fileCompose            `yaml:"compose"`
+	Build    fileBuild              `yaml:"build"`
+	Start    fileStart              `yaml:"start"`
+	Services map[string]fileService `yaml:"services"`
+	Network  *fileNetwork           `yaml:"network"`
+}
+
+type fileCompose struct {
+	Files    []string `yaml:"files"`
+	Project  string   `yaml:"project"`
+	Profiles []string `yaml:"profiles"`
+	EnvFile  string   `yaml:"env_file"`
+}
+
+type fileBuild struct {
+	WarmUp  []string `yaml:"warm_up"`
+	Timeout string   `yaml:"timeout"`
+	Egress  []string `yaml:"egress"`
+}
+
+type fileStart struct {
+	Argv    []string `yaml:"argv"`
+	Timeout string   `yaml:"timeout"`
+}
+
+type fileService struct {
+	Class  Class      `yaml:"class"`
+	Health fileHealth `yaml:"health"`
+}
+
+type fileNetwork struct {
+	Egress       []string `yaml:"egress"`
+	PreviewPorts []uint16 `yaml:"preview_ports"`
+}
+
+// fileHealth is a health check as written: `compose` or `none`, or one of {http: url},
+// {tcp: port} or {exited: code}.
+type fileHealth struct {
+	Health
+	set bool
+}
+
+func (h *fileHealth) UnmarshalYAML(node *yaml.Node) error {
+	h.set = true
+
+	switch node.Kind {
+	case yaml.ScalarNode:
+		switch HealthKind(node.Value) {
+		case HealthCompose, HealthNone:
+			h.Kind = HealthKind(node.Value)
+
+			return nil
+		}
+
+		return fmt.Errorf("line %d: a health check is compose, none, or one of {http: url}, {tcp: port} or "+
+			"{exited: code}, not %q", node.Line, bounded(node.Value))
+	case yaml.MappingNode:
+		var m struct {
+			HTTP   *string `yaml:"http"`
+			TCP    *uint16 `yaml:"tcp"`
+			Exited *int    `yaml:"exited"`
+		}
+
+		dec := yaml.Node{Kind: yaml.MappingNode, Content: node.Content, Line: node.Line}
+		if err := decodeStrict(&dec, &m); err != nil {
+			return fmt.Errorf("line %d: a health check: %w", node.Line, err)
+		}
+
+		set := 0
+
+		if m.HTTP != nil {
+			h.Kind, h.URL = HealthHTTP, *m.HTTP
+			set++
+		}
+
+		if m.TCP != nil {
+			h.Kind, h.Port = HealthTCP, *m.TCP
+			set++
+		}
+
+		if m.Exited != nil {
+			h.Kind, h.Code = HealthExited, *m.Exited
+			set++
+		}
+
+		if set != 1 {
+			return fmt.Errorf("line %d: a health check names exactly one of http, tcp or exited", node.Line)
+		}
+
+		return nil
+	}
+
+	return fmt.Errorf("line %d: a health check is a word or a map of one key", node.Line)
+}
+
+// decodeStrict decodes a node refusing a key the target does not name.
+func decodeStrict(node *yaml.Node, v any) error {
+	raw, err := yaml.Marshal(node)
+	if err != nil {
+		return err
+	}
+
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+
+	return dec.Decode(v)
+}
+
+// Parse reads a repository's `.billet/golden.yaml` and holds it to every rule. One document,
+// no key the format does not name, at most MaxFile bytes.
+func Parse(raw []byte) (Spec, error) {
+	if len(raw) > MaxFile {
+		return Spec{}, fmt.Errorf("%w: %s is %d bytes, past %d", ErrRefused, Path, len(raw), MaxFile)
+	}
+
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+
+	var f file
+	if err := dec.Decode(&f); err != nil {
+		return Spec{}, fmt.Errorf("%w: %s does not read: %w", ErrRefused, Path, err)
+	}
+
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return Spec{}, fmt.Errorf("%w: %s holds more than one document", ErrRefused, Path)
+	}
+
+	s := Spec{
+		Version: f.Version,
+		Compose: Compose{Files: f.Compose.Files, Project: f.Compose.Project, Profiles: f.Compose.Profiles,
+			EnvFile: f.Compose.EnvFile},
+		Build:    Build{WarmUp: f.Build.WarmUp, Egress: f.Build.Egress},
+		Start:    Start{Argv: f.Start.Argv},
+		Services: make(map[string]Service, len(f.Services)),
+	}
+
+	var err error
+	if s.Build.Timeout, err = timeout("build.timeout", f.Build.Timeout, DefaultBuildTimeout); err != nil {
+		return Spec{}, err
+	}
+
+	if s.Start.Timeout, err = timeout("start.timeout", f.Start.Timeout, DefaultStartTimeout); err != nil {
+		return Spec{}, err
+	}
+
+	for name, svc := range f.Services {
+		if !svc.Health.set {
+			return Spec{}, fmt.Errorf("%w: service %q names no health check (compose, none, or one of "+
+				"{http: url}, {tcp: port} or {exited: code})", ErrRefused, bounded(name))
+		}
+
+		s.Services[name] = Service{Class: svc.Class, Health: svc.Health.Health}
+	}
+
+	if f.Network != nil {
+		s.Network = &Network{Egress: nonNil(f.Network.Egress), PreviewPorts: nonNilPorts(f.Network.PreviewPorts)}
+	}
+
+	if err := s.Check(); err != nil {
+		return Spec{}, err
+	}
+
+	return s, nil
+}
+
+// timeout reads a duration as written, raw empty being def.
+func timeout(where, raw string, def time.Duration) (time.Duration, error) {
+	if raw == "" {
+		return def, nil
+	}
+
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s %q is not a duration such as 20m", ErrRefused, where, bounded(raw))
+	}
+
+	return d, nil
+}
+
+// Rules each value is held to.
+var (
+	projectRule = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	serviceRule = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
+	profileRule = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
+	pathRule    = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+	portRule    = regexp.MustCompile(`^[1-9]\d{0,4}$`)
+)
+
+// Check holds a spec to every rule: what Parse refuses, and what a canonical encoding read
+// back must still pass.
+func (s Spec) Check() error {
+	var errs []error
+
+	refuse := func(format string, args ...any) {
+		errs = append(errs, fmt.Errorf(format, args...))
+	}
+
+	if s.Version != Version {
+		refuse("version is %d, and this billet reads version %d", s.Version, Version)
+	}
+
+	switch n := len(s.Compose.Files); {
+	case n == 0:
+		refuse("compose.files names no compose file")
+	case n > maxComposeFiles:
+		refuse("compose.files names %d files, past %d", n, maxComposeFiles)
+	}
+
+	for _, f := range s.Compose.Files {
+		if err := checkPath(f); err != nil {
+			refuse("compose.files: %v", err)
+		}
+	}
+
+	if !projectRule.MatchString(s.Compose.Project) {
+		refuse("compose.project %q is not a compose project name: lower-case letters, digits, '-' and '_', "+
+			"beginning with a letter or digit, at most 63", bounded(s.Compose.Project))
+	}
+
+	if len(s.Compose.Profiles) > maxProfiles {
+		refuse("compose.profiles names %d profiles, past %d", len(s.Compose.Profiles), maxProfiles)
+	}
+
+	for _, p := range s.Compose.Profiles {
+		if !profileRule.MatchString(p) {
+			refuse("compose.profiles: %q is not a profile's name", bounded(p))
+		}
+	}
+
+	if s.Compose.EnvFile != "" {
+		if err := checkPath(s.Compose.EnvFile); err != nil {
+			refuse("compose.env_file: %v", err)
+		}
+	}
+
+	if err := checkArgv("build.warm_up", s.Build.WarmUp); err != nil {
+		errs = append(errs, err)
+	}
+
+	if err := checkArgv("start.argv", s.Start.Argv); err != nil {
+		errs = append(errs, err)
+	}
+
+	if s.Build.Timeout < minTimeout || s.Build.Timeout > MaxBuildTimeout {
+		refuse("build.timeout is %s, and is %s to %s", s.Build.Timeout, minTimeout, MaxBuildTimeout)
+	}
+
+	if s.Start.Timeout < minTimeout || s.Start.Timeout > MaxStartTimeout {
+		refuse("start.timeout is %s, and is %s to %s", s.Start.Timeout, minTimeout, MaxStartTimeout)
+	}
+
+	errs = append(errs, config.CheckWorkspaceNetwork("build.egress", s.Build.Egress, nil)...)
+
+	if s.Network != nil {
+		errs = append(errs, config.CheckWorkspaceNetwork("network", s.Network.Egress, s.Network.PreviewPorts)...)
+	}
+
+	switch n := len(s.Services); {
+	case n == 0:
+		refuse("services classes no service; every service of the compose project is named, warm or checkout")
+	case n > maxServices:
+		refuse("services names %d services, past %d", n, maxServices)
+	}
+
+	for _, name := range s.ServiceNames() {
+		if err := checkService(name, s.Services[name]); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("%w: %w", ErrRefused, err)
+	}
+
+	return nil
+}
+
+func checkService(name string, svc Service) error {
+	if !serviceRule.MatchString(name) {
+		return fmt.Errorf("services: %q is not a compose service's name", bounded(name))
+	}
+
+	switch svc.Class {
+	case ClassWarm, ClassCheckout:
+	default:
+		return fmt.Errorf("service %s: class %q is warm or checkout", name, bounded(string(svc.Class)))
+	}
+
+	h := svc.Health
+
+	switch h.Kind {
+	case HealthCompose:
+	case HealthNone, HealthExited:
+		// A WARM SERVICE STAYS RUNNING IN EVERY FORK: one judged by nothing, or one that
+		// exits, is no warm service.
+		if svc.Class == ClassWarm {
+			return fmt.Errorf("service %s: a warm service is judged healthy while it runs, by compose, http or "+
+				"tcp, never %s", name, h.Kind)
+		}
+
+		if h.Kind == HealthExited && (h.Code < 0 || h.Code > 255) {
+			return fmt.Errorf("service %s: an exit code is 0 to 255, not %d", name, h.Code)
+		}
+	case HealthHTTP:
+		if err := checkLoopbackURL(h.URL); err != nil {
+			return fmt.Errorf("service %s: %w", name, err)
+		}
+	case HealthTCP:
+		if h.Port == 0 {
+			return fmt.Errorf("service %s: a tcp health check names a port, 1 to 65535", name)
+		}
+	default:
+		return fmt.Errorf("service %s: health %q is compose, http, tcp, exited or none", name, bounded(string(h.Kind)))
+	}
+
+	return nil
+}
+
+// checkLoopbackURL holds an HTTP health check to the guest's own loopback: http, a loopback
+// host, an optional port, a path, nothing else.
+func checkLoopbackURL(raw string) error {
+	rest, ok := strings.CutPrefix(raw, "http://")
+	if !ok || len(raw) > 512 {
+		return fmt.Errorf("an http health check is an http:// URL on the guest's loopback, not %q", bounded(raw))
+	}
+
+	hostport, _, _ := strings.Cut(rest, "/")
+
+	host := hostport
+	if h, port, found := strings.Cut(hostport, ":"); found {
+		host = h
+		if !portRule.MatchString(port) {
+			return fmt.Errorf("an http health check's port in %q is not one", bounded(raw))
+		}
+	}
+
+	if host != "127.0.0.1" && host != "localhost" {
+		return fmt.Errorf("an http health check reaches the guest's loopback (127.0.0.1 or localhost), not %q",
+			bounded(host))
+	}
+
+	if strings.ContainsAny(raw, " \t\r\n\x00\\") {
+		return fmt.Errorf("an http health check's URL %q holds a character no URL does", bounded(raw))
+	}
+
+	return nil
+}
+
+// checkPath holds a path to one inside the repository: relative, clean, no "..", no leading
+// "-", in a plain alphabet.
+func checkPath(p string) error {
+	switch {
+	case p == "" || len(p) > maxPath:
+		return fmt.Errorf("a path is 1 to %d bytes", maxPath)
+	case !pathRule.MatchString(p):
+		return fmt.Errorf("%q holds a character a path here does not", bounded(p))
+	case strings.HasPrefix(p, "/") || strings.HasPrefix(p, "-"):
+		return fmt.Errorf("%q is not a path inside the repository", bounded(p))
+	case path.Clean(p) != p || slices.Contains(strings.Split(p, "/"), ".."):
+		return fmt.Errorf("%q is not a clean path inside the repository", bounded(p))
+	}
+
+	return nil
+}
+
+// checkArgv holds a command to what a guest can run as written: empty, or at most maxArgs
+// arguments of at most maxArg bytes, none holding a NUL, the first not empty.
+func checkArgv(where string, argv []string) error {
+	if len(argv) == 0 {
+		return nil
+	}
+
+	if len(argv) > maxArgs {
+		return fmt.Errorf("%s has %d arguments, past %d", where, len(argv), maxArgs)
+	}
+
+	if strings.TrimSpace(argv[0]) == "" {
+		return fmt.Errorf("%s names no program", where)
+	}
+
+	for _, a := range argv {
+		if len(a) > maxArg || strings.ContainsRune(a, 0) {
+			return fmt.Errorf("%s holds an argument past %d bytes or with a NUL", where, maxArg)
+		}
+	}
+
+	return nil
+}
+
+// ServiceNames is every service the file classes, in order.
+func (s Spec) ServiceNames() []string {
+	names := make([]string, 0, len(s.Services))
+	for name := range s.Services {
+		names = append(names, name)
+	}
+
+	slices.Sort(names)
+
+	return names
+}
+
+// Services of one class, in order.
+func (s Spec) ofClass(c Class) []string {
+	var out []string
+
+	for _, name := range s.ServiceNames() {
+		if s.Services[name].Class == c {
+			out = append(out, name)
+		}
+	}
+
+	return out
+}
+
+// WarmServices is every warm service, in order.
+func (s Spec) WarmServices() []string { return s.ofClass(ClassWarm) }
+
+// CheckoutServices is every checkout service, in order.
+func (s Spec) CheckoutServices() []string { return s.ofClass(ClassCheckout) }
+
+// Encode is the spec's canonical encoding: what the ledger records and the node and the
+// guest carry, the same bytes for the same spec (map keys in order).
+func (s Spec) Encode() ([]byte, error) {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return nil, fmt.Errorf("goldenspec: encode the golden's declaration: %w", err)
+	}
+
+	return raw, nil
+}
+
+// Decode reads a canonical encoding back and holds it to every rule again: what the ledger
+// recorded, or what a node or a guest was handed, is never trusted to have been checked.
+func Decode(raw []byte) (Spec, error) {
+	if len(raw) == 0 || len(raw) > 2*MaxFile {
+		return Spec{}, fmt.Errorf("%w: an encoded declaration is 1 to %d bytes", ErrRefused, 2*MaxFile)
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+
+	var s Spec
+	if err := dec.Decode(&s); err != nil {
+		return Spec{}, fmt.Errorf("%w: the encoded declaration does not read: %w", ErrRefused, err)
+	}
+
+	if dec.More() {
+		return Spec{}, fmt.Errorf("%w: the encoded declaration holds more than one value", ErrRefused)
+	}
+
+	if err := s.Check(); err != nil {
+		return Spec{}, err
+	}
+
+	return s, nil
+}
+
+// FileDigest is the digest of the file's bytes as read, which the build's guest compares
+// with the file it clones: the plane admitted that file, and no other.
+func FileDigest(raw []byte) string {
+	sum := sha256.Sum256(raw)
+
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+
+	return s
+}
+
+func nonNilPorts(p []uint16) []uint16 {
+	if p == nil {
+		return []uint16{}
+	}
+
+	return p
+}
+
+// bounded keeps a value quoted in an error short.
+func bounded(s string) string {
+	const limit = 64
+	if len(s) <= limit {
+		return s
+	}
+
+	return s[:limit] + "..."
+}
