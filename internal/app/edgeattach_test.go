@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -29,9 +30,34 @@ type attachWorkspaces struct {
 	api.Workspaces
 
 	ws workspace.Workspace
+	// shares is the workspace's shares (#1322); grantees, those GitHub says may write
+	// its repository; proofs, every grantee proof asked, when not nil.
+	shares  []workspace.Share
+	writers map[int64]bool
+	proofs  *[]string
 }
 
 func (w attachWorkspaces) Get(context.Context, string) (workspace.Workspace, error) { return w.ws, nil }
+
+func (w attachWorkspaces) Shares(context.Context, string) ([]workspace.Share, error) {
+	return slices.Clone(w.shares), nil
+}
+
+func (w attachWorkspaces) ProveGrantee(_ context.Context, _ workspace.Workspace, person int64, write bool,
+	ask api.Ask,
+) error {
+	fresh := ask.Fresh
+
+	if w.proofs != nil {
+		*w.proofs = append(*w.proofs, fmt.Sprintf("%d write=%t fresh=%t payer=%d", person, write, fresh, ask.Payer))
+	}
+
+	if w.writers[person] {
+		return nil
+	}
+
+	return api.ErrNotProved
+}
 
 // attachProver answers a proof with err.
 type attachProver struct{ err error }
@@ -257,7 +283,7 @@ func TestAMoveWhileATerminalOpensRefusesIt(t *testing.T) {
 		defer bindings.mu.Unlock()
 
 		for b := range bindings.bound {
-			b.cancel()
+			b.cancel(nil)
 		}
 	}
 

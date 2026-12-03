@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/api"
@@ -20,6 +21,10 @@ import (
 type refusingAccess struct{ err error }
 
 func (r refusingAccess) ResolveRepository(context.Context, string) (int64, error) { return 0, r.err }
+
+func (r refusingAccess) ReadGoldenFile(context.Context, string, string) (github.GoldenFile, error) {
+	return github.GoldenFile{}, r.err
+}
 
 func (r refusingAccess) ProveNewOwner(context.Context, string, string, string) (alloc.ProvedOwner, error) {
 	return alloc.ProvedOwner{}, r.err
@@ -45,7 +50,7 @@ func edgeOver(t *testing.T, a *alloc.Allocator, access workspacectl.WriteAccess)
 		t.Fatal(err)
 	}
 
-	return &edgeWorkspaces{a: a, req: req}
+	return &edgeWorkspaces{a: a, req: req, now: time.Now}
 }
 
 // readWorkspace reads a workspace, failing the test on a read error.

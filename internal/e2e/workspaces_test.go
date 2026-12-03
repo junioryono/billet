@@ -126,7 +126,7 @@ func buildGolden(t *testing.T, s *stack) workspace.Golden {
 	g, err := ctl.BuildGolden(t.Context(), alloc.GoldenBuildRequest{
 		Scope: "acme/test", Image: workspaceImage, VCPU: workspaceVCPU, Memory: workspaceMemory,
 		RequestedBy: "e2e",
-	})
+	}, "")
 	if err != nil {
 		t.Fatalf("BuildGolden: %v", err)
 	}

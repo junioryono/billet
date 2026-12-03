@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -38,12 +39,14 @@ type fakeAttach struct {
 	// lost, and gives up the guest's Exit it already holds only once release is closed.
 	lostAfterExit bool
 	release       chan struct{}
-	opened        int
-	ended         int
-	aborted       int
-	guest         net.Conn
-	life          context.Context
-	move          context.CancelFunc
+	// shared opens each terminal as a collaborator's (#1322).
+	shared  bool
+	opened  int
+	ended   int
+	aborted int
+	guest   net.Conn
+	life    context.Context
+	move    context.CancelFunc
 }
 
 func (f *fakeAttach) Open(context.Context, *webauth.Grant, string) (*Attachment, *api.Refusal) {
@@ -76,7 +79,7 @@ func (f *fakeAttach) Open(context.Context, *webauth.Grant, string) (*Attachment,
 		move()
 	}
 
-	return &Attachment{Stream: near, Life: life, End: func() {
+	return &Attachment{Stream: near, Life: life, Shared: f.shared, End: func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 
@@ -1076,5 +1079,99 @@ func TestAProxysTokenThatExpiresAsATerminalOpensRefusesIt(t *testing.T) {
 
 	if opened, _ := ar.source.counts(); opened != 1 || ar.source.abortedCount() != 1 {
 		t.Errorf("%d terminals opened, %d aborted, want one of each", opened, ar.source.abortedCount())
+	}
+}
+
+// A COLLABORATOR'S TERMINAL HOLDS TWO OF EVERY PERSON'S PLACES WHILE IT IS OPEN, AND AN
+// OWNER'S ONE (#1322); with one place left, an owner attaches and a collaborator is refused
+// with 503, their terminal aborted.
+func TestACollaboratorsTerminalHoldsTwoPlaces(t *testing.T) {
+	t.Parallel()
+
+	for _, shared := range []bool{false, true} {
+		ar := newAttachRig(t, time.Hour)
+		ar.source.shared = shared
+
+		stream, resp, err := ar.dial(nil)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+
+		if err != nil {
+			t.Fatalf("shared %t: the attach: %v", shared, err)
+		}
+
+		want := 1
+		if shared {
+			want = 2
+		}
+
+		// THE PLACES ARE COUNTED BEFORE THE UPGRADE, so the dial's answer follows them.
+		if got := len(ar.srv.attaches.slots); got != want {
+			t.Errorf("shared %t: an open terminal holds %d places, want %d", shared, got, want)
+		}
+
+		// BOTH COME BACK when the terminal ends; the deadline only bounds a failure.
+		_ = stream.Close()
+
+		deadline := time.Now().Add(10 * time.Second)
+		for len(ar.srv.attaches.slots) != 0 && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+
+		if got := len(ar.srv.attaches.slots); got != 0 {
+			t.Errorf("shared %t: an ended terminal still holds %d places", shared, got)
+		}
+	}
+
+	for _, shared := range []bool{false, true} {
+		ar := newAttachRig(t, time.Hour)
+		ar.source.shared = shared
+
+		for range attachAll - 1 {
+			ar.srv.attaches.slots <- struct{}{}
+		}
+
+		stream, resp, err := ar.dial(nil)
+		if resp != nil && resp.Body != nil && !shared {
+			_ = resp.Body.Close()
+		}
+
+		switch {
+		case !shared && err != nil:
+			t.Errorf("an owner's attach with one place left: %v", err)
+		case shared && err == nil:
+			t.Error("a collaborator's attach with one place left was upgraded")
+		case shared:
+			if status, _ := attachRefusal(t, resp); status != http.StatusServiceUnavailable ||
+				ar.source.abortedCount() != 1 {
+				t.Errorf("a collaborator's attach with one place left: %d, aborted %d", status,
+					ar.source.abortedCount())
+			}
+		}
+
+		if stream != nil {
+			_ = stream.Close()
+		}
+	}
+}
+
+// A TERMINAL ON A SHARE IS ASKED AGAIN AT LEAST EVERY FIVE MINUTES, whatever the deployment's
+// recheck; an owner's terminal keeps the deployment's.
+func TestATerminalOnAShareIsAskedAgainAtLeastEveryFiveMinutes(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		recheck time.Duration
+		shared  bool
+		want    time.Duration
+	}{
+		{12 * time.Hour, true, 5 * time.Minute},
+		{12 * time.Hour, false, 12 * time.Hour},
+		{time.Minute, true, time.Minute},
+	} {
+		if got := attachRecheckEvery(tc.recheck, tc.shared); got != tc.want {
+			t.Errorf("a recheck of %s, shared %t, is every %s, want %s", tc.recheck, tc.shared, got, tc.want)
+		}
 	}
 }

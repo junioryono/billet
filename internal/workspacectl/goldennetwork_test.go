@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgertest"
@@ -34,12 +36,40 @@ type countingAccess struct {
 
 	resolved atomic.Int64
 	proved   atomic.Int64
+	read     atomic.Int64
+
+	// golden is what the repository's declaration reads as; goldenErr, when set, is
+	// answered instead. Its zero value is a repository proved to hold none.
+	mu        sync.Mutex
+	golden    github.GoldenFile
+	goldenErr error
+	refs      []string
 }
 
 func (a *countingAccess) ResolveRepository(context.Context, string) (int64, error) {
 	a.resolved.Add(1)
 
 	return netRepoID, nil
+}
+
+func (a *countingAccess) ReadGoldenFile(_ context.Context, _, ref string) (github.GoldenFile, error) {
+	a.read.Add(1)
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	a.refs = append(a.refs, ref)
+
+	if a.goldenErr != nil {
+		return github.GoldenFile{}, a.goldenErr
+	}
+
+	file := a.golden
+	if file.RepositoryID == 0 {
+		file.RepositoryID = netRepoID
+	}
+
+	return file, nil
 }
 
 func (a *countingAccess) ProveNewOwner(context.Context, string, string, string) (alloc.ProvedOwner, error) {
@@ -110,7 +140,7 @@ func (h *networkHarness) publish(t *testing.T, network *workspace.Network) works
 	g, err := h.req.BuildGolden(ctx, alloc.GoldenBuildRequest{
 		Scope: netRepository, Image: netImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
 		Network: network,
-	})
+	}, "")
 	if err != nil {
 		t.Fatalf("BuildGolden: %v", err)
 	}
@@ -333,7 +363,7 @@ func TestAGoldensNetworkOutsideTheConfigurationIsRefusedBeforeGitHub(t *testing.
 			_, err := h.req.BuildGolden(t.Context(), alloc.GoldenBuildRequest{
 				Scope: netRepository, Image: netImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
 				Network: &network,
-			})
+			}, "")
 			if !errors.Is(err, alloc.ErrWorkspaceRefused) {
 				t.Fatalf("BuildGolden answered %v, want ErrWorkspaceRefused", err)
 			}
@@ -367,7 +397,7 @@ func TestABuildTheLedgerWouldRefuseIsRefusedBeforeGitHub(t *testing.T) {
 		h := newNetworkHarness(t, ceiling)
 		req.Image, req.VCPU, req.Memory = netImage, 2, 4*config.GiB
 
-		if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req); !errors.Is(err, alloc.ErrWorkspaceRefused) {
+		if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, ""); !errors.Is(err, alloc.ErrWorkspaceRefused) {
 			t.Errorf("%s: AdmitGoldenBuild = %v, want ErrWorkspaceRefused", name, err)
 		}
 
@@ -385,7 +415,7 @@ func TestABuildWithNoWorkspacesAppIsRefused(t *testing.T) {
 
 	_, err := AdmitGoldenBuild(t.Context(), h.cfg, nil, alloc.GoldenBuildRequest{
 		Scope: netRepository, Image: netImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
-	})
+	}, "")
 	if !errors.Is(err, alloc.ErrWorkspaceRefused) || !errors.Is(err, ErrNoWriteProof) {
 		t.Fatalf("AdmitGoldenBuild with no workspaces App = %v, want ErrWorkspaceRefused and ErrNoWriteProof", err)
 	}
@@ -401,7 +431,7 @@ func TestTheAdmittedNetworkIsTheOneRecorded(t *testing.T) {
 
 	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, alloc.GoldenBuildRequest{
 		Scope: netRepository, Image: netImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test", Network: asked,
-	})
+	}, "")
 	if err != nil {
 		t.Fatalf("AdmitGoldenBuild: %v", err)
 	}

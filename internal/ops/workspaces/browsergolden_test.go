@@ -53,3 +53,19 @@ func TestTheBuildCommandTakesABrowserGolden(t *testing.T) {
 		t.Errorf("--browser with --scope = %v, want it refused as no repository's", err)
 	}
 }
+
+// --ref NAMES WHERE A REPOSITORY DECLARES ITS GOLDEN (#518), and a browser golden is no
+// repository's: refused before any configuration is read.
+func TestABrowserGoldenTakesNoRef(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+
+	err := buildGolden(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, []string{
+		"--browser", "--ref", "main", "--image", "chrome@verified", "--vcpu", "2", "--memory", "4GiB",
+		"--config", "/nonexistent/billet.yaml",
+	})
+	if err == nil || !strings.Contains(err.Error(), "--ref names where a repository declares") {
+		t.Errorf("--browser with --ref = %v, want it refused", err)
+	}
+}
