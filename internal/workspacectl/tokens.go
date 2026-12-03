@@ -875,9 +875,9 @@ func (c *Controller) revokeUndelivered(ctx context.Context) {
 		st.live = kept
 	}
 
-	// AND EVERY GOLDEN BUILD'S ITS GUEST DOES NOT HOLD (#518): one it holds is its clone's,
-	// which a successor waits out whatever is done with it here.
-	c.revokeUnheldBuildTokens()
+	// A GOLDEN BUILD'S TOKENS ARE LEFT TO THEIR HOUR (#518): a poll that carried one may have
+	// handed it to a guest still cloning with it, whatever its node last said, and a
+	// successor waits out every token the build's node recorded whether or not it is revoked.
 
 	c.drainRevocations(ctx)
 }

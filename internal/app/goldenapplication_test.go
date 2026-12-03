@@ -423,14 +423,19 @@ func TestAnotherProcesssTokenIsWaitedOutBeforeCapture(t *testing.T) {
 	h.holdAnswers(held(foreign))
 	h.pass(t)
 
-	h.offset.Store(int64(30*time.Minute + 5*time.Minute - time.Minute))
-	h.pass(t)
+	// SHORT OF ITS EXPIRY, and then past it but short of a whole token's life since it was
+	// first seen: still waiting.
+	for _, at := range []time.Duration{30*time.Minute + 5*time.Minute - time.Minute, 40 * time.Minute,
+		time.Hour + 10*time.Minute - time.Minute} {
+		h.offset.Store(int64(at))
+		h.pass(t)
 
-	if n := h.wire.count(nodeapi.CommandGoldenCapture); n != 0 {
-		t.Fatalf("captured %d times while a token another process pushed could be live", n)
+		if n := h.wire.count(nodeapi.CommandGoldenCapture); n != 0 {
+			t.Fatalf("captured %d times %v on while a token another process pushed could be live", n, at)
+		}
 	}
 
-	h.offset.Store(int64(30*time.Minute + 5*time.Minute + time.Minute))
+	h.offset.Store(int64(time.Hour + 10*time.Minute + time.Minute))
 	h.pass(t)
 
 	capture := h.lastAsked(nodeapi.CommandGoldenCapture)
@@ -726,65 +731,53 @@ func TestATokenOfAnotherRepositoryIsNeverCarried(t *testing.T) {
 	}
 }
 
-// A STOPPING CONTROLLER REVOKES EVERY BUILD TOKEN NO GUEST HOLDS, and leaves one a guest holds
-// to its clone: a successor waits out what its node recorded either way.
-func TestAStoppingControllerRevokesItsBuildsUnheldTokens(t *testing.T) {
+// A STOPPING CONTROLLER LEAVES ITS BUILDS' TOKENS TO THEIR HOUR: a poll that carried one may
+// have handed it to a guest still cloning with it, whatever its node last said, and a
+// successor waits out every token the node recorded whether or not it is revoked.
+func TestAStoppingControllerLeavesItsBuildsTokens(t *testing.T) {
 	t.Parallel()
 
-	for name, c := range map[string]struct {
-		holdsIt bool
-		revoked bool
-	}{
-		"its guest holding none": {false, true},
-		"its guest holding it":   {true, false},
-	} {
-		h := newAppBuild(t, nodeapi.Version)
-		h.request(t)
+	h := newAppBuild(t, nodeapi.Version)
+	h.request(t)
 
-		// THE FIRST PASSES launch the build, hear it, and poll it with its token, before the
-		// loop runs, so no two passes overlap.
-		h.launchAndHear(t)
-		h.pass(t)
+	// THE FIRST PASSES launch the build, hear it, and poll it with its token, before the loop
+	// runs, so no two passes overlap.
+	h.launchAndHear(t)
+	h.pass(t)
 
-		if log := h.access.log(); indexOf(log, "mint ghs_build-1") < 0 || countPrefix(log, "revoke ") != 0 {
-			t.Fatalf("%s: before the controller ran: %v", name, log)
+	if log := h.access.log(); indexOf(log, "mint ghs_build-1") < 0 || h.carried() != "ghs_build-1" {
+		t.Fatalf("before the controller ran: %v", log)
+	}
+
+	polls := h.wire.count(nodeapi.CommandGoldenHeld)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		h.ctl.Run(ctx)
+	}()
+
+	// ITS LOOP'S FIRST PASS polls once more, and then it is stopped.
+	deadline := time.After(time.Minute)
+
+	for h.wire.count(nodeapi.CommandGoldenHeld) <= polls {
+		select {
+		case <-time.After(10 * time.Millisecond):
+		case <-done:
+			t.Fatal("the controller stopped before its loop polled the build")
+		case <-deadline:
+			cancel()
+			t.Fatal("the controller's loop never polled the build")
 		}
+	}
 
-		if c.holdsIt {
-			h.holdAnswers(notYet(h.access.pushed(t, "ghs_build-1")))
-		}
+	cancel()
+	<-done
 
-		polls := h.wire.count(nodeapi.CommandGoldenHeld)
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan struct{})
-
-		go func() {
-			defer close(done)
-
-			h.ctl.Run(ctx)
-		}()
-
-		// ITS LOOP'S FIRST PASS polls once more, and then it is stopped.
-		deadline := time.After(time.Minute)
-
-		for h.wire.count(nodeapi.CommandGoldenHeld) <= polls {
-			select {
-			case <-time.After(10 * time.Millisecond):
-			case <-done:
-				t.Fatalf("%s: the controller stopped before its loop polled the build", name)
-			case <-deadline:
-				cancel()
-				t.Fatalf("%s: the controller's loop never polled the build", name)
-			}
-		}
-
-		cancel()
-		<-done
-
-		if got := indexOf(h.access.log(), "revoke ghs_build-1") >= 0; got != c.revoked {
-			t.Errorf("%s: a stopped controller revoked its build's token %t, want %t: %v", name, got, c.revoked,
-				h.access.log())
-		}
+	if log := h.access.log(); countPrefix(log, "revoke ") != 0 {
+		t.Errorf("a stopped controller revoked a token a guest may be cloning with: %v", log)
 	}
 }
 
@@ -813,5 +806,69 @@ func TestAnApplicationsBuildIsRefusedWhereItCannotBeBuilt(t *testing.T) {
 		!strings.Contains(got.Detail, "nothing here mints") || unminted.wire.count(nodeapi.CommandGoldenBuild) != 0 {
 		t.Errorf("nothing to mint its token: the golden is %s (%q), %d launches", got.State, got.Detail,
 			unminted.wire.count(nodeapi.CommandGoldenBuild))
+	}
+}
+
+// A TOKEN IS TIMED FROM WHEN THIS PROCESS FIRST SAW IT, whatever its guest's place then: one its
+// node reported while the guest was still building is waited out from that poll, not from the
+// one that found the guest held.
+func TestATokenIsTimedFromWhenItWasFirstSeen(t *testing.T) {
+	t.Parallel()
+
+	h := newAppBuild(t, nodeapi.Version)
+	_, b := h.request(t)
+
+	epoch, err := h.a.MarkComputeLaunching(t.Context(), b.ID, b.Epoch, "inc-1")
+	if err == nil {
+		_, err = h.a.MarkComputeRunning(t.Context(), b.ID, epoch)
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	foreign := nodeapi.PushedToken{Fingerprint: agentauth.TokenFingerprint("ghs_another-process"),
+		ExpiresAt: time.Now().Add(30 * time.Minute)}
+
+	h.holdAnswers(notYet(foreign))
+	h.pass(t)
+
+	h.offset.Store(int64(time.Hour + 10*time.Minute + time.Minute))
+	h.holdAnswers(held(foreign))
+	h.pass(t)
+
+	if n := h.wire.count(nodeapi.CommandGoldenCapture); n == 0 {
+		t.Error("a token first seen a whole token's life ago, and past its expiry, still held the capture")
+	}
+}
+
+// A REVOCATION GITHUB NEVER CONFIRMS HOLDS THE CAPTURE ONLY UNTIL ITS TOKEN COULD BE LIVE NO
+// LONGER: the build is then captured, its token cleared as expired, never as revoked.
+func TestARevocationNeverConfirmedIsWaitedOut(t *testing.T) {
+	t.Parallel()
+
+	h := newAppBuild(t, nodeapi.Version)
+	h.request(t)
+	h.launchAndHear(t)
+	h.pass(t)
+
+	recorded := h.access.pushed(t, "ghs_build-1")
+
+	h.access.failRevokes(true)
+	h.holdAnswers(held(recorded))
+
+	if err := h.passErr(t); err == nil || !strings.Contains(err.Error(), "revoke a golden build's token") {
+		t.Fatalf("a pass whose revocation failed reported %v", err)
+	}
+
+	h.offset.Store(int64(time.Hour + 10*time.Minute + time.Minute))
+	h.pass(t)
+
+	capture := h.lastAsked(nodeapi.CommandGoldenCapture)
+	if capture == nil || !slices.Equal(capture.ClearedTokens, []nodeapi.ClearedToken{{
+		Fingerprint: recorded.Fingerprint,
+	}}) {
+		t.Errorf("once its token could be live no longer, the capture asked %+v, want it cleared as expired",
+			capture)
 	}
 }

@@ -18,11 +18,14 @@ func TestAClockSteppedClearsNoTokenEarly(t *testing.T) {
 
 	for name, c := range map[string]struct {
 		wall, passed time.Duration
-		captured     bool
+		// before steps the wall before the token is first seen.
+		before   bool
+		captured bool
 	}{
-		"the wall stepped forward":     {2 * time.Hour, time.Minute, false},
-		"time passed, the wall behind": {0, 2 * time.Hour, false},
-		"both past its expiry":         {2 * time.Hour, 2 * time.Hour, true},
+		"the wall stepped forward":                      {2 * time.Hour, time.Minute, false, false},
+		"the wall stepped before it was first seen":     {2 * time.Hour, time.Minute, true, false},
+		"time passed, the wall behind":                  {0, 2 * time.Hour, false, false},
+		"both past its expiry and a whole token's life": {2 * time.Hour, 2 * time.Hour, false, true},
 	} {
 		elapsed := &atomic.Int64{}
 		h := newAppBuildWith(t, nodeapi.Version, workspacectl.WithElapsed(func(time.Time) time.Duration {
@@ -41,6 +44,10 @@ func TestAClockSteppedClearsNoTokenEarly(t *testing.T) {
 
 		foreign := nodeapi.PushedToken{Fingerprint: agentauth.TokenFingerprint("ghs_another-process"),
 			ExpiresAt: time.Now().Add(30 * time.Minute)}
+
+		if c.before {
+			h.offset.Store(int64(c.wall))
+		}
 
 		h.holdAnswers(held(foreign))
 		h.pass(t)

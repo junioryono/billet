@@ -124,7 +124,8 @@ func aBuild() nodeapi.WorkspaceCommand {
 		Memory: cmd.Memory}
 }
 
-var buildExpiry = time.Date(2026, 12, 3, 18, 0, 0, 0, time.UTC)
+// buildExpiry is an hour on, as a token GitHub just minted expires.
+var buildExpiry = time.Now().Add(time.Hour).Truncate(time.Second).UTC()
 
 func aBuildToken() nodeapi.WorkspaceDelivery {
 	return nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryGoldenBuildToken, Repository: "acme/web",
@@ -287,6 +288,10 @@ func TestAGoldenBuildsHoldRefusesWhatIsNotItsOwn(t *testing.T) {
 	another.Repository = "acme/other"
 	workspaceToken := aBuildToken()
 	workspaceToken.Kind = nodeapi.DeliveryRepositoryToken
+	expired := aBuildToken()
+	expired.ExpiresAt = time.Now().Add(-time.Minute)
+	farOff := aBuildToken()
+	farOff.ExpiresAt = time.Now().Add(3 * time.Hour)
 
 	for name, c := range map[string]struct {
 		app        bool
@@ -301,7 +306,10 @@ func TestAGoldenBuildsHoldRefusesWhatIsNotItsOwn(t *testing.T) {
 		"another repository's token": {true, []nodeapi.WorkspaceDelivery{another}, nil, nil, "delivered to a build of", 0},
 		"a workspace's repository token": {true, []nodeapi.WorkspaceDelivery{workspaceToken}, nil, nil,
 			"takes its token alone", 0},
-		"two tokens":                     {true, []nodeapi.WorkspaceDelivery{aBuildToken(), aBuildToken()}, nil, nil, "two build tokens", 0},
+		"two tokens":              {true, []nodeapi.WorkspaceDelivery{aBuildToken(), aBuildToken()}, nil, nil, "two build tokens", 0},
+		"a token already expired": {true, []nodeapi.WorkspaceDelivery{expired}, nil, nil, "expires already", 0},
+		"a token expiring past any GitHub mints": {true, []nodeapi.WorkspaceDelivery{farOff}, nil, nil,
+			"later than any token", 0},
 		"a hold the backend cannot read": {true, nil, nil, errors.New("could not tell"), "where its guest is", 0},
 	} {
 		r, host := buildRunner(t)

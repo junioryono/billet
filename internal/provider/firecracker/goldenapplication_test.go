@@ -378,7 +378,8 @@ func TestABuildsHoldIsAnsweredAsItsGuestSays(t *testing.T) {
 		t.Errorf("GoldenHold after the token was held = %+v, %v", got, err)
 	}
 
-	// A CAPTURE BEGUN IS ANSWERED FROM THE RECORD, its guest never asked, as one paused is not.
+	// A CAPTURE BEGUN IS ASKED LIKE ANY OTHER, never answered from the record: a guest a
+	// failed capture left paused answers nothing, and is never captured again here.
 	h.hold.mu.Lock()
 	h.hold.silent = true
 	h.hold.mu.Unlock()
@@ -390,10 +391,8 @@ func TestABuildsHoldIsAnsweredAsItsGuestSays(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got, err := h.p.GoldenHold(t.Context(), theInstance); err != nil || !same(got, provider.GoldenHold{
-		State: provider.HoldHeld, Commit: appCommit, Digest: appDigest, TokenHeld: true, Tokens: want,
-	}) {
-		t.Errorf("GoldenHold once a capture began = %+v, %v", got, err)
+	if got, err := h.p.GoldenHold(t.Context(), theInstance); err != nil || got.State != provider.HoldNotYet {
+		t.Errorf("GoldenHold of a silent guest once a capture began = %+v, %v, want not yet", got, err)
 	}
 }
 
@@ -481,6 +480,40 @@ func TestAnApplicationsBuildIsCapturedOnlyClearingItsTokens(t *testing.T) {
 			t.Fatalf("%s paused the guest", name)
 		}
 	}
+
+	// A GUEST THAT CLAIMS ANOTHER BUILD AT THE CAPTURE'S OWN RECHECK is never paused, whatever
+	// the control plane read before.
+	h.hold.mu.Lock()
+	h.hold.claim = strings.Repeat("f", 40) + " " + appDigest
+	h.hold.mu.Unlock()
+
+	asks := func() int {
+		n := 0
+
+		for _, e := range h.hold.events() {
+			if e == "claim "+theInstance {
+				n++
+			}
+		}
+
+		return n
+	}
+
+	before := asks()
+
+	if _, err := h.p.CaptureApplication(t.Context(), theInstance, "gold-1", theScope, theApplication(),
+		revoked); !errors.Is(err, errClaimMismatch) || paused(vmm) {
+		t.Fatalf("a guest claiming another build at the recheck: %v, paused %t", err, paused(vmm))
+	}
+
+	// FOR GOOD: the guest is asked once, never again until the recheck's bound runs out.
+	if n := asks() - before; n != 1 {
+		t.Errorf("a guest claiming another build was asked %d times, want once", n)
+	}
+
+	h.hold.mu.Lock()
+	h.hold.claim = appCommit + " " + appDigest
+	h.hold.mu.Unlock()
 
 	// PAST ITS EXPIRY BUT WITHIN THE SKEW HERE, a token cleared as expired is still live.
 	now = buildTokenExpiry.Add(time.Minute)

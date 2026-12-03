@@ -137,21 +137,14 @@ func (p *Provider) dialBuildReceiver(ctx context.Context, j jail, res resources)
 // GoldenHold asks a golden build's guest where it is (#518): at its hold and claiming what
 // it built, not yet listening there, or unfit for a reason of the hold's closed set; with
 // every token its jail recorded. Anything else is an error, which the caller reads as
-// could-not-tell.
-//
-// A BUILD WHOSE CAPTURE BEGAN is answered from its record, never asked: its guest may be
-// paused, and answers nothing, and a capture was begun only once a control plane had read
-// its hold claiming the application its jail records and cleared every token recorded.
+// could-not-tell: a guest a failed capture left paused answers nothing, and so is never
+// captured again here.
 func (p *Provider) GoldenHold(ctx context.Context, id string) (provider.GoldenHold, error) {
-	var (
-		res      resources
-		captured bool
-	)
+	var res resources
 
 	if err := p.withOwnJail(ctx, id, func(j jail) error {
 		var err error
 		res, err = resourcesOf(j)
-		captured = err == nil && len(res.Captures) > 0 && res.Application != nil
 
 		return err
 	}); err != nil {
@@ -161,11 +154,6 @@ func (p *Provider) GoldenHold(ctx context.Context, id string) (provider.GoldenHo
 	tokens := make([]provider.PushedToken, 0, len(res.BuildTokens))
 	for _, t := range res.BuildTokens {
 		tokens = append(tokens, provider.PushedToken{Fingerprint: t.Fingerprint, ExpiresAt: t.ExpiresAt})
-	}
-
-	if captured {
-		return provider.GoldenHold{State: provider.HoldHeld, Commit: res.Application.Commit,
-			Digest: res.Application.Digest, TokenHeld: res.BuildTokenHeld, Tokens: tokens}, nil
 	}
 
 	hold, err := p.askClaim(ctx, id)
@@ -189,7 +177,9 @@ func (p *Provider) askClaim(ctx context.Context, id string) (provider.GoldenHold
 	)
 
 	for range 2 {
-		err = p.askOnce(ctx, id, claimExchange, func(stream io.Reader) error {
+		// EACH ASK BOUNDED WHOLE, its dial included.
+		attempt, cancel := context.WithTimeout(ctx, claimExchange)
+		err = p.askOnce(attempt, id, claimExchange, func(stream io.Reader) error {
 			rw, ok := stream.(io.ReadWriter)
 			if !ok {
 				return errors.New("firecracker: the hold's stream cannot be written")
@@ -200,6 +190,9 @@ func (p *Provider) askClaim(ctx context.Context, id string) (provider.GoldenHold
 
 			return err
 		})
+
+		cancel()
+
 		if !errors.Is(err, guesthold.ErrClaimUnanswered) {
 			break
 		}
@@ -218,6 +211,33 @@ func (p *Provider) askClaim(ctx context.Context, id string) (provider.GoldenHold
 		return provider.GoldenHold{State: provider.HoldUnfit, Reason: refusal.Reason}, nil
 	default:
 		return provider.GoldenHold{}, fmt.Errorf("firecracker: ask %s's hold: %w", id, err)
+	}
+}
+
+// errClaimMismatch is a guest at its hold claiming another build than the one its capture
+// names, or none: unfit to be captured as that application's golden, for good.
+var errClaimMismatch = fmt.Errorf("%w: the guest at its hold claims no build of the application the capture names",
+	guesthold.ErrUnfit)
+
+// claimsApplication is the hold's exchange a capture of an application's build rechecks with
+// under the lease's lock: held, claiming exactly the application the capture names.
+func claimsApplication(app provider.GoldenApplication) func(io.Reader) error {
+	return func(stream io.Reader) error {
+		rw, ok := stream.(io.ReadWriter)
+		if !ok {
+			return errors.New("firecracker: the hold's stream cannot be written")
+		}
+
+		commit, digest, claimed, err := guesthold.AskClaim(rw)
+
+		switch {
+		case err != nil:
+			return err
+		case !claimed || commit != app.Commit || digest != app.Digest:
+			return errClaimMismatch
+		}
+
+		return nil
 	}
 }
 

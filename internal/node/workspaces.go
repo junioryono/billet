@@ -438,7 +438,7 @@ func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 		app = &a
 	}
 
-	tok, err := buildTokenOf(cmd, app)
+	tok, err := buildTokenOf(cmd, app, r.now())
 	if err != nil {
 		return err
 	}
@@ -521,7 +521,14 @@ func (r *Runner) captureApplication(ctx context.Context, name string, cmd nodeap
 
 // buildTokenOf is the build's token a golden_held carries, refused unless it is one token,
 // for the application's repository, and whole.
-func buildTokenOf(cmd nodeapi.WorkspaceCommand, app *provider.GoldenApplication) (*agentauth.RepositoryToken, error) {
+// maxBuildTokenLife is the furthest a build token's expiry may lie ahead: what GitHub mints
+// an installation token for, and the skew either clock may be off by. The expiry a token
+// arrives with is the one every capture clears it by, so one outside it is refused.
+const maxBuildTokenLife = time.Hour + 10*time.Minute
+
+func buildTokenOf(cmd nodeapi.WorkspaceCommand, app *provider.GoldenApplication, now time.Time) (
+	*agentauth.RepositoryToken, error,
+) {
 	var tok *agentauth.RepositoryToken
 
 	for _, d := range cmd.Deliveries {
@@ -546,6 +553,11 @@ func buildTokenOf(cmd nodeapi.WorkspaceCommand, app *provider.GoldenApplication)
 			Expiration: d.ExpiresAt}
 		if err := t.Validate(); err != nil {
 			return nil, fmt.Errorf("a delivery to the golden build is refused: %w", err)
+		}
+
+		// AN EXPIRY A TOKEN COULD HAVE: what it is cleared by at the capture.
+		if !t.Expiration.After(now) || t.Expiration.After(now.Add(maxBuildTokenLife)) {
+			return nil, errors.New("a golden build's token expires already, or later than any token GitHub mints")
 		}
 
 		tok = &t

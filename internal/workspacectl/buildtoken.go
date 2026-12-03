@@ -25,6 +25,11 @@ const (
 	// buildTokenMargin is how long a build's token must still live to be carried: what a
 	// poll may wait in its node's queue and its guest's clone may take after it.
 	buildTokenMargin = 20 * time.Minute
+	// buildTokenLifeMax is the longest a token GitHub mints may live (github's mint refuses
+	// one past it): a token not proved revoked is cleared only once this, and tokenSkew,
+	// has passed on the monotonic clock since this process first saw it, whatever either
+	// wall clock says of its expiry.
+	buildTokenLifeMax = time.Hour + 5*time.Minute
 )
 
 // buildTokens is what this process minted for one golden build, by builder compute, and
@@ -42,10 +47,10 @@ type buildTokens struct {
 	// its last answer, that the guest holds a token: a process carries none before it has
 	// heard, so a restart mints nothing for a guest that already holds one.
 	heard, tokenHeld bool
-	// seen is when this process first saw each token its node recorded and it did not mint,
-	// on a clock that carries its monotonic reading: such a token is cleared only once it is
-	// past its expiry by the wall and that long has passed since it was first seen, so a
-	// clock stepped forward clears nothing early.
+	// seen is when this process first saw each token its node recorded, on a clock that
+	// carries its monotonic reading: one not proved revoked is cleared only once it is past
+	// its expiry by the wall and buildTokenLifeMax has passed since it was first seen, so a
+	// clock stepped forward, before or after, clears nothing early.
 	seen map[string]time.Time
 }
 
@@ -116,9 +121,9 @@ func (c *Controller) heldAndCleared(ctx context.Context, g workspace.Golden, b w
 		return false, nil, err
 	}
 
-	if err := c.revokeBuildTokens(ctx, st); err != nil {
-		return false, nil, err
-	}
+	// A REVOCATION GITHUB DID NOT CONFIRM leaves its token to be cleared as any other not
+	// proved revoked, once it is past its expiry, rather than holding the build for ever.
+	revokeErr := c.revokeBuildTokens(ctx, st)
 
 	now := c.now()
 	cleared := make([]nodeapi.ClearedToken, 0, len(hold.Tokens))
@@ -137,9 +142,10 @@ func (c *Controller) heldAndCleared(ctx context.Context, g workspace.Golden, b w
 			st.seen[t.Fingerprint] = first
 		}
 
-		// PAST ITS EXPIRY BY THE WALL, AND BY THE TIME THAT HAS PASSED SINCE IT WAS FIRST SEEN:
-		// a clock stepped forward clears nothing early. The node holds it to its own clock too.
-		if now.Before(t.ExpiresAt.Add(tokenSkew)) || c.since(first) < t.ExpiresAt.Sub(first)+tokenSkew {
+		// PAST ITS EXPIRY BY THE WALL, AND PAST ANY TOKEN'S LIFE BY THE TIME THAT HAS PASSED
+		// SINCE IT WAS FIRST SEEN: a clock stepped forward clears nothing early, before this
+		// process first saw the token or after. The node holds it to its own clock too.
+		if now.Before(t.ExpiresAt.Add(tokenSkew)) || c.since(first) < buildTokenLifeMax+tokenSkew {
 			waiting = true
 
 			continue
@@ -149,12 +155,11 @@ func (c *Controller) heldAndCleared(ctx context.Context, g workspace.Golden, b w
 	}
 
 	if waiting {
-		// NEVER A FINGERPRINT: a token this process cannot prove ended, which another minted,
-		// is waited out, as GitHub gave its expiry.
+		// NEVER A FINGERPRINT: a token this process cannot prove ended is waited out.
 		c.log.Info("an application's build holds a token this controller cannot prove revoked; its capture "+
 			"waits for the token's expiry", "golden", g.ID, "builder", b.ID)
 
-		return false, nil, nil
+		return false, nil, revokeErr
 	}
 
 	return true, cleared, nil
@@ -207,6 +212,13 @@ func (c *Controller) askHeld(ctx context.Context, g workspace.Golden, b workspac
 	}
 
 	st.heard, st.tokenHeld = true, hold.TokenHeld
+
+	// EVERY TOKEN ITS NODE RECORDED, FIRST SEEN NOW if not before, whatever the guest's place.
+	for _, t := range hold.Tokens {
+		if _, ok := st.seen[t.Fingerprint]; !ok {
+			st.seen[t.Fingerprint] = c.now()
+		}
+	}
 
 	switch hold.State {
 	case nodeapi.HoldHeld:
@@ -312,19 +324,6 @@ func (c *Controller) since(first time.Time) time.Duration {
 	}
 
 	return c.now().Sub(first)
-}
-
-// revokeUnheldBuildTokens hands the revocation queue the tokens of every build whose guest
-// its node last said holds none, as a stopping controller does: one a guest may be cloning
-// with is left to its hour, which a successor waits out whether or not it was revoked.
-func (c *Controller) revokeUnheldBuildTokens() {
-	for id, st := range c.builds {
-		if !st.tokenHeld {
-			c.queueBuildTokens(st)
-		}
-
-		delete(c.builds, id)
-	}
 }
 
 // queueBuildTokens hands the revocation queue every token minted for a build and not proved

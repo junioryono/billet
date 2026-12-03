@@ -185,8 +185,15 @@ func (p *Provider) capture(ctx context.Context, id, snapshot, scope string, app 
 	}
 
 	// STILL AT ITS HOLD, now that the lease is locked: asked once more, briefly, so a
-	// guest that left it since (it never does but on a release) is never paused.
-	if err := p.askHold(ctx, id, holdRecheck, holdExchange, guesthold.AwaitHeld); err != nil {
+	// guest that left it since (it never does but on a release) is never paused. AN
+	// APPLICATION'S BUILD CLAIMING THE APPLICATION THE CAPTURE NAMES (#518), asked by this
+	// host itself, never taken on the control plane's word.
+	recheck := guesthold.AwaitHeld
+	if app != nil {
+		recheck = claimsApplication(*app)
+	}
+
+	if err := p.askHold(ctx, id, holdRecheck, holdExchange, recheck); err != nil {
 		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: %w: %s no longer answers at its hold: %w",
 			errNeverHeld, id, err)
 	}
