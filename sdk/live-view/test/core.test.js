@@ -1,0 +1,233 @@
+// The viewer's words, unit by unit (#1026): run by `node --test` from node_test.go.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  KIND,
+  MAX_INSERT_TEXT,
+  MAX_VIEWER_FRAME,
+  Mirror,
+  SENTINEL,
+  decodeFrame,
+  decodeScreen,
+  encodeFrame,
+  endedWords,
+  keyFromEvent,
+  keyPress,
+  mirrorFor,
+  pointerFrame,
+  readJSON,
+  sessionFromPath,
+  textFrames,
+  toPage,
+  touchFrame,
+  validToken,
+  viewSocketURL,
+} from "../viewer/core.js";
+
+const meta = { page: "T1", doc: 7, width: 400, height: 800 };
+
+function body(frame) {
+  const f = decodeFrame(frame);
+  assert.ok(f, "a frame the viewer made decodes");
+  return { kind: f.kind, value: readJSON(f.payload) };
+}
+
+function screenPayload(metaJSON, jpeg) {
+  const m = new TextEncoder().encode(metaJSON);
+  const out = new Uint8Array(4 + m.length + jpeg.length);
+  new DataView(out.buffer).setUint32(0, m.length, false);
+  out.set(m, 4);
+  out.set(jpeg, 4 + m.length);
+  return out;
+}
+
+test("a frame is a kind, a big-endian length and exactly its payload", () => {
+  const f = encodeFrame(KIND.text, { page: "T1", doc: 7, text: "hé" });
+  assert.equal(String.fromCharCode(f[0]), "x");
+  assert.equal(new DataView(f.buffer).getUint32(1, false), f.length - 5);
+  assert.deepEqual(body(f).value, { page: "T1", doc: 7, text: "hé" });
+
+  // ONE FRAME A MESSAGE: a short, long or truncated one is dropped.
+  assert.equal(decodeFrame(new Uint8Array([0x66, 0, 0, 0])), null);
+  const long = new Uint8Array([...f, 0]);
+  assert.equal(decodeFrame(long), null);
+  assert.equal(decodeFrame(f.subarray(0, f.length - 1)), null);
+
+  // PAST THE ENGINE'S BOUND, nothing is made, since the edge and the engine drop it.
+  assert.equal(encodeFrame(KIND.text, { text: "a".repeat(MAX_VIEWER_FRAME) }), null);
+});
+
+test("a screencast frame's meta names its page and document, and anything else is dropped", () => {
+  const jpeg = new Uint8Array([0xff, 0xd8, 1, 2]);
+  const s = decodeScreen(screenPayload(JSON.stringify({ ...meta, offset_top: 0 }), jpeg));
+  assert.equal(s.meta.page, "T1");
+  assert.equal(s.meta.doc, 7);
+  assert.deepEqual([...s.jpeg], [...jpeg]);
+
+  for (const bad of [
+    JSON.stringify({ doc: 7, width: 1, height: 1 }),
+    JSON.stringify({ page: "T1", doc: 0, width: 1, height: 1 }),
+    JSON.stringify({ page: "T1", doc: 1.5, width: 1, height: 1 }),
+    JSON.stringify({ page: "T1", doc: 1, width: 0, height: 1 }),
+    "{not json",
+  ]) {
+    assert.equal(decodeScreen(screenPayload(bad, jpeg)), null, bad);
+  }
+
+  const lying = screenPayload(JSON.stringify(meta), jpeg);
+  new DataView(lying.buffer).setUint32(0, lying.length, false);
+  assert.equal(decodeScreen(lying), null, "a meta length past the payload");
+});
+
+test("a point on the picture is the page's point in its CSS pixels, at any zoom", () => {
+  const rect = { left: 10, top: 20, width: 200, height: 400 };
+  assert.deepEqual(toPage(meta, rect, 10, 20), { x: 0, y: 0 });
+  assert.deepEqual(toPage(meta, rect, 110, 220), { x: 200, y: 400 });
+  assert.deepEqual(toPage(meta, rect, 210, 420), { x: 400, y: 800 });
+
+  // ZOOMED: the picture drawn twice as large maps the same point to the same place.
+  const zoomed = { left: -90, top: -180, width: 400, height: 800 };
+  assert.deepEqual(toPage(meta, zoomed, 110, 220), { x: 200, y: 400 });
+
+  assert.equal(toPage(meta, rect, 9, 20), null, "left of the picture");
+  assert.equal(toPage(meta, rect, 10, 421), null, "below it");
+  assert.equal(toPage(null, rect, 50, 50), null, "no frame yet");
+});
+
+test("pointer and touch frames name the page and document the frame showed, within the engine's bounds", () => {
+  const p = body(pointerFrame(meta, "down", { x: 5, y: 6 }, { buttons: 99, shiftKey: true, ctrlKey: true },
+    { button: "left", clicks: 9 }));
+  assert.equal(p.kind, "p");
+  assert.deepEqual(p.value, { page: "T1", doc: 7, type: "down", x: 5, y: 6, button: "left", buttons: 31, clicks: 3,
+    dx: 0, dy: 0, modifiers: 10 });
+
+  const start = body(touchFrame(meta, "start", [{ x: 1, y: 2, id: 3 }]));
+  assert.deepEqual(start.value, { page: "T1", doc: 7, type: "start", points: [{ x: 1, y: 2, id: 3 }], modifiers: 0 });
+
+  // AN END AND A CANCEL CARRY NO POINT, as the engine requires.
+  assert.deepEqual(body(touchFrame(meta, "end", [{ x: 1, y: 2, id: 3 }])).value.points, []);
+  assert.deepEqual(body(touchFrame(meta, "cancel", [{ x: 1, y: 2, id: 3 }])).value.points, []);
+
+  const eleven = Array.from({ length: 11 }, (_, i) => ({ x: i, y: i, id: i }));
+  assert.equal(body(touchFrame(meta, "move", eleven)).value.points.length, 10);
+});
+
+test("text is inserted in frames of at most the engine's bound, never splitting a character", () => {
+  const long = "a".repeat(MAX_INSERT_TEXT - 1) + "😀" + "b".repeat(10);
+  const frames = textFrames(meta, long).map((f) => body(f).value);
+  // FULL FRAMES: the first holds every byte that fits before the emoji, which does not.
+  assert.equal(frames.length, 2);
+  assert.equal(frames[0].text, "a".repeat(MAX_INSERT_TEXT - 1));
+  assert.equal(frames.map((v) => v.text).join(""), long);
+  for (const v of frames) {
+    assert.ok(new TextEncoder().encode(v.text).length <= MAX_INSERT_TEXT);
+    assert.ok(!/[\ud800-\udbff]$/.test(v.text), "no frame ends in half a surrogate pair");
+    assert.equal(v.page, "T1");
+    assert.equal(v.doc, 7);
+  }
+  assert.deepEqual(textFrames(meta, ""), []);
+});
+
+test("a named key is pressed and let go; Enter carries its text so a form submits", () => {
+  const [down, up] = keyPress(meta, "Enter").map((f) => body(f).value);
+  assert.deepEqual(down, { page: "T1", doc: 7, key: "Enter", code: "Enter", key_code: 13, location: 0, modifiers: 0,
+    type: "down", text: "\r" });
+  assert.equal(up.type, "up");
+
+  const [bs] = keyPress(meta, "Backspace").map((f) => body(f).value);
+  assert.equal(bs.type, "raw");
+  assert.equal(bs.key_code, 8);
+  assert.equal(bs.text, undefined);
+
+  assert.equal(keyPress(meta, "F13"), null);
+});
+
+test("a desktop key: a character is typed as text, a shortcut is the key, and paste is the paste event's", () => {
+  const typed = keyFromEvent(meta, { key: "é", code: "KeyE" }).map((f) => body(f));
+  assert.deepEqual(typed.map((f) => [f.kind, f.value.text]), [["x", "é"]]);
+
+  const selectAll = keyFromEvent(meta, { key: "a", code: "KeyA", ctrlKey: true }).map((f) => body(f).value);
+  assert.deepEqual(selectAll.map((v) => [v.type, v.key_code, v.modifiers]), [["raw", 65, 2], ["up", 65, 2]]);
+
+  assert.equal(keyFromEvent(meta, { key: "v", code: "KeyV", metaKey: true }), null, "paste is the paste event's");
+  assert.equal(keyFromEvent(meta, { key: "Shift", code: "ShiftLeft" }), null);
+  assert.equal(keyFromEvent(meta, { key: "a", isComposing: true }), null, "a composition sends nothing");
+  assert.equal(body(keyFromEvent(meta, { key: "Backspace", code: "Backspace" })[0]).value.key_code, 8);
+});
+
+test("the mirrored field matches the page's field, and nothing that takes no typing", () => {
+  assert.deepEqual(mirrorFor({ tag: "input", type: "password", inputmode: "", autocomplete: "current-password" }),
+    { element: "input", type: "password", inputmode: "", autocomplete: "current-password",
+      label: "Type the page's password" });
+  assert.equal(mirrorFor({ tag: "input", type: "email", inputmode: "email", autocomplete: "username" }).type, "email");
+  assert.equal(mirrorFor({ tag: "input", type: "tel", inputmode: "numeric", autocomplete: "one-time-code" }).inputmode,
+    "numeric");
+  assert.equal(mirrorFor({ tag: "input", type: "date" }).type, "text", "a date is typed as text");
+  assert.equal(mirrorFor({ tag: "textarea" }).element, "textarea");
+  assert.equal(mirrorFor({ tag: "contenteditable" }).element, "textarea");
+  for (const type of ["checkbox", "radio", "file", "range", "submit", "button", "color", "hidden"]) {
+    assert.equal(mirrorFor({ tag: "input", type }), null, type);
+  }
+  assert.equal(mirrorFor({}), null, "nothing editable focused");
+  assert.equal(mirrorFor(null), null);
+});
+
+test("the mirror sends what was typed and keeps nothing; a Backspace on an empty field is sent", () => {
+  const m = new Mirror();
+  assert.deepEqual(m.input(SENTINEL + "a", false), { send: "a", backspace: false, reset: true });
+  assert.deepEqual(m.input(SENTINEL + "pasted text", false), { send: "pasted text", backspace: false, reset: true });
+  // THE SENTINEL TAKEN BY A BACKSPACE IS A BACKSPACE.
+  assert.deepEqual(m.input("", false), { send: null, backspace: true, reset: true });
+  // A SELECTION REPLACED WHOLE still sends only what was typed.
+  assert.deepEqual(m.input("xyz", false), { send: "xyz", backspace: false, reset: true });
+  assert.deepEqual(m.input(SENTINEL, false), { send: null, backspace: false, reset: false });
+});
+
+test("a composition sends nothing until it ends, then sends what it composed once", () => {
+  const m = new Mirror();
+  m.compositionStart();
+  assert.deepEqual(m.input(SENTINEL + "ni", true), { send: null, backspace: false, reset: false });
+  assert.deepEqual(m.input(SENTINEL + "nih", false), { send: null, backspace: false, reset: false },
+    "an input event inside the composition, its isComposing unset, still waits");
+  assert.deepEqual(m.compositionEnd(SENTINEL + "你好"), { send: "你好", backspace: false, reset: true });
+  // AND AFTER IT, typing is sent again.
+  assert.deepEqual(m.input(SENTINEL + "!", false), { send: "!", backspace: false, reset: true });
+  // A REPLACEMENT (an autocorrect or a suggestion taken) sends the field's text whole.
+  assert.deepEqual(m.input(SENTINEL + "Hello ", false), { send: "Hello ", backspace: false, reset: true });
+});
+
+test("a view's end is said in a person's words, by its close code", () => {
+  assert.equal(endedWords(4401, true).why, "revoked");
+  assert.equal(endedWords(4409, true).why, "session-ended");
+  assert.equal(endedWords(4502, true).why, "engine-lost");
+  assert.equal(endedWords(1001, true).why, "restarting");
+  assert.equal(endedWords(1000, true).why, "closed");
+  assert.equal(endedWords(1006, true).why, "lost");
+  assert.equal(endedWords(1006, false).why, "unavailable", "a refusal before the upgrade is a view never opened");
+  for (const code of [4401, 4409, 4502, 1001, 1000, 1006]) {
+    assert.ok(endedWords(code, true).words.length > 0);
+  }
+});
+
+test("the page's path names its session, and the view is a WebSocket on its own origin", () => {
+  const id = "0123456789abcdef0123456789abcdef";
+  assert.equal(sessionFromPath(`/browser/sessions/${id}/live`), id);
+  for (const p of [`/browser/sessions/${id}/live/`, `/browser/sessions/${id.toUpperCase()}/live`,
+    `/browser/sessions/${id}x/live`, "/browser/sessions//live"]) {
+    assert.equal(sessionFromPath(p), null, p);
+  }
+  assert.equal(viewSocketURL({ protocol: "https:", host: "edge.example" }, id),
+    `wss://edge.example/api/v1/browser/sessions/${id}/view`);
+  assert.equal(viewSocketURL({ protocol: "http:", host: "localhost:8080" }, id),
+    `ws://localhost:8080/api/v1/browser/sessions/${id}/view`);
+});
+
+test("a token is a whole live view's token, or the page asks the edge nothing", () => {
+  assert.ok(validToken("blv_" + "A".repeat(43)));
+  assert.ok(!validToken("blv_" + "A".repeat(42)));
+  assert.ok(!validToken("bak_" + "A".repeat(43)));
+  assert.ok(!validToken("blv_" + "A".repeat(42) + ","));
+  assert.ok(!validToken(undefined));
+});

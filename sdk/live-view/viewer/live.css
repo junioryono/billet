@@ -1,0 +1,144 @@
+/* The live view's page (#1026): the screen fills what the embedding frame gives it,
+   with a slim bar under it and, while a field is focused, the native field a phone's
+   keyboard types into. */
+
+:root {
+  color-scheme: light dark;
+  --bar: #1f2328;
+  --bar-text: #f6f8fa;
+  --accent: #2f81f7;
+}
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #0d1117;
+  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior: none;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+#stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  touch-action: none;
+}
+
+#surface {
+  outline: none;
+  transform-origin: center center;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+#screen {
+  display: block;
+  background: #fff;
+  visibility: hidden;
+}
+
+.showing #screen {
+  visibility: visible;
+}
+
+#bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 8px calc(4px + env(safe-area-inset-bottom, 0px));
+  background: var(--bar);
+  color: var(--bar-text);
+}
+
+#status {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+#pages, #keyboard {
+  display: none;
+  max-width: 45%;
+  font: inherit;
+}
+
+.held.tabs #pages {
+  display: block;
+}
+
+.held.typing #keyboard {
+  display: block;
+  background: var(--accent);
+  color: #fff;
+  border: 0;
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+
+#mirror {
+  display: none;
+  padding: 6px 8px;
+  background: var(--bar);
+  color: var(--bar-text);
+}
+
+.held.typing #mirror {
+  display: block;
+}
+
+#mirror label {
+  display: block;
+  font-size: 12px;
+  opacity: 0.8;
+  margin-bottom: 4px;
+}
+
+#mirror input, #mirror textarea {
+  box-sizing: border-box;
+  width: 100%;
+  /* SIXTEEN PIXELS AT LEAST, or iOS zooms the page when the field takes focus. */
+  font-size: 16px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid #57606a;
+}
+
+#mirror textarea {
+  height: 44px;
+  resize: none;
+}
+
+#ended {
+  display: none;
+  position: fixed;
+  inset: 0;
+  align-items: center;
+  justify-content: center;
+  background: rgba(13, 17, 23, 0.86);
+  color: #f6f8fa;
+  text-align: center;
+  padding: 24px;
+}
+
+.over #ended {
+  display: flex;
+}
+
+#ended p {
+  max-width: 32em;
+  font-size: 16px;
+}

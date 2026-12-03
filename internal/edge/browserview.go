@@ -47,6 +47,11 @@ type ViewSource interface {
 	ViewsStanding(ctx context.Context, ids []string, now time.Time) (map[string]bool, error)
 	// Now is the clock a token's and a key's times are judged against.
 	Now() time.Time
+	// EmbedOrigins is the embed origins of session id's application, which its viewer
+	// page names as its frame-ancestors (#1026): none for a session that does not exist
+	// or whose application was removed, and an error could-not-tell, which frames
+	// nowhere.
+	EmbedOrigins(ctx context.Context, id string) ([]string, error)
 }
 
 // ViewRef is what a live view's token opens: its session, its application and the key
@@ -92,6 +97,46 @@ type views struct {
 	held inflight
 	// frameWait is viewWriteWait and admitWait viewAdmitWait, which a test shortens.
 	frameWait, admitWait time.Duration
+	// budget is each view's bandwidth, in bytes a second, and pauseCap the longest one
+	// wait for it, viewPauseCap, which a test shortens.
+	budget   int64
+	pauseCap time.Duration
+}
+
+// The live view's bandwidth (#1026): each view's engine frames are held to its budget
+// (Options.ViewBandwidth) a second, a second's worth taken at once, and no single wait
+// for it is longer than viewPauseCap, well inside the engine's own ten seconds for a
+// write to a viewer, which ends one whose write is held that long.
+const (
+	viewPauseCap = time.Second
+	viewBurst    = time.Second
+)
+
+// pace is one view's place against its budget: when the frames it has carried would
+// have finished at the budget's rate.
+type pace struct {
+	rate float64
+	cap  time.Duration
+	at   time.Time
+}
+
+// after is how long the view waits, from now, before it reads the frame after one of n
+// bytes: none while it is within its budget and the second's burst, and otherwise what
+// it is past it by, at most cap. What a wait cut short by cap leaves is carried to the
+// next frame's, so a run of frames is held to the budget as long as each one is within
+// cap's worth of it; a larger one is carried at one frame every cap.
+func (p *pace) after(n int64, now time.Time) time.Duration {
+	if p.rate <= 0 {
+		return 0
+	}
+
+	if floor := now.Add(-viewBurst); p.at.Before(floor) {
+		p.at = floor
+	}
+
+	p.at = p.at.Add(time.Duration(float64(n) / p.rate * float64(time.Second)))
+
+	return min(max(p.at.Sub(now), 0), p.cap)
 }
 
 var refuseLiveView = &api.Refusal{Status: http.StatusNotFound, Code: api.CodeNotFound, Message: "no such live view"}
@@ -346,6 +391,8 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 
 	var wg sync.WaitGroup
 
+	budget := pace{rate: float64(s.views.budget), cap: s.views.pauseCap}
+
 	// broke says the engine's stream failed: mid-frame, a frame past its bound, or between
 	// frames other than by its end. It is read before the view's own reset, which a read
 	// it interrupts would otherwise count.
@@ -396,11 +443,10 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 			engine := &gatedReader{r: st.Stream, may: may}
 
 			err := may()
+			var n int64
+
 			if err == nil {
-				var (
-					head []byte
-					n    int64
-				)
+				var head []byte
 
 				head, n, err = readEngineHead(first, engine)
 				if err == nil {
@@ -419,6 +465,21 @@ func (s *Server) relayView(req context.Context, conn *websocket.Conn, g *webauth
 				}
 
 				return
+			}
+
+			// THE BUDGET, BETWEEN FRAMES AND NEVER INSIDE ONE: the engine keeps only each
+			// viewer's newest frame, so what this wait holds back is dropped there. A view's
+			// end ends the wait.
+			if wait := budget.after(5+n, time.Now()); wait > 0 {
+				pause := time.NewTimer(wait)
+
+				select {
+				case <-pause.C:
+				case <-authority.Done():
+					pause.Stop()
+
+					return
+				}
 			}
 		}
 	})

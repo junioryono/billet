@@ -1,0 +1,357 @@
+// The live view's words (#1026, ADR-050): the frames the engine and a viewer exchange
+// (ADR-042: a kind byte, a four-byte big-endian length and the payload), where a point
+// on the screen is on the page, which field the page has in focus and how a person
+// types into it, and why a view ended. Nothing here touches the page or the network,
+// so every rule is a unit test; view.js is what draws and listens.
+//
+// Nothing a person types or a page shows is logged or kept: what is typed is sent as
+// one frame and forgotten.
+
+export const SUBPROTOCOL = "billet.live-view.v1";
+export const TOKEN_PROTOCOL = "billet.token.";
+export const TOKEN_PREFIX = "blv_";
+
+// The frame kinds: from the engine, then from a viewer holding input.
+export const KIND = Object.freeze({
+  frame: "f",
+  focus: "c",
+  pages: "t",
+  input: "i",
+  ended: "e",
+  refused: "r",
+  select: "s",
+  pointer: "p",
+  touch: "o",
+  key: "k",
+  text: "x",
+});
+
+// The engine's bounds a viewer is held to: a viewer's frame, the text one insert carries,
+// a key's own words, the touch points at once, and a frame's meta.
+export const MAX_VIEWER_FRAME = 64 << 10;
+export const MAX_INSERT_TEXT = 8192;
+export const MAX_KEY_TEXT = 32;
+export const MAX_TOUCH_POINTS = 10;
+export const MAX_FRAME_META = 4096;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+// encodeFrame is one frame of kind carrying value as JSON, or null when it would pass
+// the engine's bound, which the engine would drop.
+export function encodeFrame(kind, value) {
+  const body = encoder.encode(JSON.stringify(value));
+  if (body.length > MAX_VIEWER_FRAME) {
+    return null;
+  }
+  const out = new Uint8Array(5 + body.length);
+  out[0] = kind.charCodeAt(0);
+  new DataView(out.buffer).setUint32(1, body.length, false);
+  out.set(body, 5);
+  return out;
+}
+
+// decodeFrame reads one message as exactly one frame: its kind and payload, or null for
+// anything else, which a viewer drops.
+export function decodeFrame(message) {
+  const bytes = message instanceof Uint8Array ? message : new Uint8Array(message);
+  if (bytes.length < 5) {
+    return null;
+  }
+  const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(1, false);
+  if (length !== bytes.length - 5) {
+    return null;
+  }
+  return { kind: String.fromCharCode(bytes[0]), payload: bytes.subarray(5) };
+}
+
+// readJSON is a payload's JSON, or null for one that is not UTF-8 JSON.
+export function readJSON(payload) {
+  try {
+    return JSON.parse(decoder.decode(payload));
+  } catch {
+    return null;
+  }
+}
+
+// decodeScreen splits a screencast frame's payload into its meta and its JPEG, or null.
+// The meta names the page and document a person's input must name back, and the page's
+// size in CSS pixels the picture maps onto.
+export function decodeScreen(payload) {
+  if (payload.length < 4) {
+    return null;
+  }
+  const n = new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0, false);
+  if (n > MAX_FRAME_META || 4 + n > payload.length) {
+    return null;
+  }
+  const meta = readJSON(payload.subarray(4, 4 + n));
+  if (!meta || typeof meta.page !== "string" || !Number.isSafeInteger(meta.doc) || meta.doc <= 0 ||
+      !(meta.width > 0) || !(meta.height > 0)) {
+    return null;
+  }
+  return { meta, jpeg: payload.subarray(4 + n) };
+}
+
+// toPage is where a point on the screen, in client pixels, falls on the page the frame
+// shows, in the page's CSS pixels, given where the picture is drawn (rect, as
+// getBoundingClientRect answers it, after any zoom); null outside it.
+export function toPage(meta, rect, clientX, clientY) {
+  if (!meta || !(rect.width > 0) || !(rect.height > 0)) {
+    return null;
+  }
+  const fx = (clientX - rect.left) / rect.width;
+  const fy = (clientY - rect.top) / rect.height;
+  if (!(fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1)) {
+    return null;
+  }
+  return { x: round2(fx * meta.width), y: round2(fy * meta.height) };
+}
+
+function round2(v) {
+  return Math.round(v * 100) / 100;
+}
+
+// The modifier bits the engine takes, as CDP's Input domain counts them.
+export function modifiers(ev) {
+  return (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0);
+}
+
+// The pointer's buttons, as the engine names them.
+const BUTTONS = ["left", "middle", "right", "back", "forward"];
+
+export function buttonName(button) {
+  return BUTTONS[button] || "none";
+}
+
+// pointerFrame is a mouse event on the page and document the frame showed.
+export function pointerFrame(meta, type, at, ev, extra = {}) {
+  return encodeFrame(KIND.pointer, {
+    page: meta.page,
+    doc: meta.doc,
+    type,
+    x: at.x,
+    y: at.y,
+    button: extra.button ?? "none",
+    buttons: Math.max(0, Math.min(31, ev.buttons | 0)),
+    clicks: Math.max(0, Math.min(3, extra.clicks | 0)),
+    dx: extra.dx ?? 0,
+    dy: extra.dy ?? 0,
+    modifiers: modifiers(ev),
+  });
+}
+
+// touchFrame is a touch on the page and document the frame showed: its points for a
+// start or a move, none for an end or a cancel.
+export function touchFrame(meta, type, points) {
+  const ending = type === "end" || type === "cancel";
+  return encodeFrame(KIND.touch, {
+    page: meta.page,
+    doc: meta.doc,
+    type,
+    points: ending ? [] : points.slice(0, MAX_TOUCH_POINTS),
+    modifiers: 0,
+  });
+}
+
+// textFrames is text to insert into the page's focused field, as one frame each at most
+// MAX_INSERT_TEXT bytes, split on a character boundary.
+export function textFrames(meta, text) {
+  const out = [];
+  let chunk = "";
+  let bytes = 0;
+  // BY CODE POINT, so no frame ends between a surrogate pair's halves, which would send
+  // text that is not UTF-8.
+  for (const ch of text) {
+    const n = encoder.encode(ch).length;
+    if (bytes + n > MAX_INSERT_TEXT) {
+      out.push(encodeFrame(KIND.text, { page: meta.page, doc: meta.doc, text: chunk }));
+      chunk = "";
+      bytes = 0;
+    }
+    chunk += ch;
+    bytes += n;
+  }
+  if (chunk !== "") {
+    out.push(encodeFrame(KIND.text, { page: meta.page, doc: meta.doc, text: chunk }));
+  }
+  return out;
+}
+
+// The keys a viewer sends as keys rather than text: what they are to CDP. Enter carries
+// its text, so a form submits as it does from a keyboard.
+const KEYS = Object.freeze({
+  Backspace: { code: "Backspace", keyCode: 8 },
+  Tab: { code: "Tab", keyCode: 9 },
+  Enter: { code: "Enter", keyCode: 13, text: "\r" },
+  Escape: { code: "Escape", keyCode: 27 },
+  PageUp: { code: "PageUp", keyCode: 33 },
+  PageDown: { code: "PageDown", keyCode: 34 },
+  End: { code: "End", keyCode: 35 },
+  Home: { code: "Home", keyCode: 36 },
+  ArrowLeft: { code: "ArrowLeft", keyCode: 37 },
+  ArrowUp: { code: "ArrowUp", keyCode: 38 },
+  ArrowRight: { code: "ArrowRight", keyCode: 39 },
+  ArrowDown: { code: "ArrowDown", keyCode: 40 },
+  Delete: { code: "Delete", keyCode: 46 },
+});
+
+// keyPress is a named key pressed and let go, as two frames, or null for a key the
+// viewer does not send as a key.
+export function keyPress(meta, key, mods = 0) {
+  const k = KEYS[key];
+  if (!k) {
+    return null;
+  }
+  const base = { page: meta.page, doc: meta.doc, key, code: k.code, key_code: k.keyCode, location: 0, modifiers: mods };
+  const down = k.text && mods === 0 ? { ...base, type: "down", text: k.text } : { ...base, type: "raw" };
+  return [encodeFrame(KIND.key, down), encodeFrame(KIND.key, { ...base, type: "up" })];
+}
+
+// keyFromEvent is a desktop keyboard's key as the frames it becomes: a named key as a
+// key; a character typed with Control or Meta (a shortcut, select-all or copy) as the
+// key itself, by its code; and a plain character as text, which is what insertText
+// types. null is a key nothing is sent for, and paste is the paste event's, not a key's.
+export function keyFromEvent(meta, ev) {
+  if (ev.isComposing) {
+    return null;
+  }
+  const mods = modifiers(ev);
+  if (KEYS[ev.key]) {
+    return keyPress(meta, ev.key, mods);
+  }
+  if (typeof ev.key !== "string" || [...ev.key].length !== 1) {
+    return null;
+  }
+  if (ev.ctrlKey || ev.metaKey) {
+    if (/^Key[A-Z]$/.test(ev.code || "") && (ev.key.toLowerCase() === "v")) {
+      return null;
+    }
+    const keyCode = /^Key[A-Z]$/.test(ev.code || "") ? ev.code.charCodeAt(3) : 0;
+    if (keyCode === 0 || ev.key.length > MAX_KEY_TEXT) {
+      return null;
+    }
+    const base = { page: meta.page, doc: meta.doc, key: ev.key, code: ev.code, key_code: keyCode, location: 0,
+      modifiers: mods };
+    return [encodeFrame(KIND.key, { ...base, type: "raw" }), encodeFrame(KIND.key, { ...base, type: "up" })];
+  }
+  return textFrames(meta, ev.key);
+}
+
+// The input types the mirrored field takes as they are: the rest of the page's types
+// are text to type (a date typed as the page reads it), or nothing typed at all (a
+// checkbox, a button, a file).
+const MIRRORED_TYPES = new Set(["text", "password", "email", "tel", "url", "number", "search"]);
+const TYPED_AS_TEXT = new Set(["date", "datetime-local", "month", "time", "week"]);
+
+// mirrorFor is the native field a viewer shows for the page's focused field (#1026):
+// its element and type, inputmode and autocomplete (each already held by the engine to
+// a closed vocabulary), and the words that label it; null when nothing typed is focused.
+export function mirrorFor(focus) {
+  if (!focus || typeof focus.tag !== "string") {
+    return null;
+  }
+  const inputmode = typeof focus.inputmode === "string" ? focus.inputmode : "";
+  const autocomplete = typeof focus.autocomplete === "string" ? focus.autocomplete : "";
+  if (focus.tag === "textarea" || focus.tag === "contenteditable") {
+    return { element: "textarea", type: "", inputmode, autocomplete, label: "Type into the page's text area" };
+  }
+  if (focus.tag !== "input") {
+    return null;
+  }
+  let type = focus.type || "text";
+  if (TYPED_AS_TEXT.has(type)) {
+    type = "text";
+  } else if (!MIRRORED_TYPES.has(type)) {
+    return null;
+  }
+  const words = {
+    password: "Type the page's password",
+    email: "Type into the page's email field",
+    tel: "Type into the page's phone field",
+    url: "Type into the page's address field",
+    number: "Type into the page's number field",
+    search: "Type into the page's search field",
+  };
+  return { element: "input", type, inputmode, autocomplete, label: words[type] || "Type into the page's field" };
+}
+
+// SENTINEL is what the mirrored field holds while a person is not typing: one character
+// a Backspace can take, since a phone's keyboard sends nothing for a Backspace in an
+// empty field.
+export const SENTINEL = "​";
+
+// Mirror is the mirrored field's state machine: it is given the field's value after
+// each input event and whether an IME composition is under way, and says what to send
+// (text, or a Backspace) and what the field holds afterwards. Nothing typed stays in it.
+export class Mirror {
+  constructor() {
+    this.composing = false;
+  }
+
+  // compositionStart begins a composition: nothing is sent until it ends.
+  compositionStart() {
+    this.composing = true;
+  }
+
+  // compositionEnd ends one; the value is then read as any input's.
+  compositionEnd(value) {
+    this.composing = false;
+    return this.input(value, false);
+  }
+
+  // input is the field's value after an input event. While a composition runs, the
+  // field keeps what the keyboard is composing and nothing is sent.
+  input(value, isComposing) {
+    if (this.composing || isComposing) {
+      return { send: null, backspace: false, reset: false };
+    }
+    if (value === SENTINEL) {
+      return { send: null, backspace: false, reset: false };
+    }
+    if (value === "") {
+      return { send: null, backspace: true, reset: true };
+    }
+    const text = value.split(SENTINEL).join("");
+    return { send: text === "" ? null : text, backspace: false, reset: true };
+  }
+}
+
+// How a view ended, in words a person reads, from the close the edge sent (#1022's
+// codes) or none.
+export function endedWords(code, opened) {
+  switch (code) {
+    case 4401:
+      return { why: "revoked", words: "This view's access has ended." };
+    case 4409:
+      return { why: "session-ended", words: "The browser session has ended." };
+    case 4502:
+      return { why: "engine-lost", words: "The connection to the browser was lost." };
+    case 1001:
+      return { why: "restarting", words: "The service is restarting. Try again in a moment." };
+    case 1000:
+      return { why: "closed", words: "The view has closed." };
+    default:
+      return opened
+        ? { why: "lost", words: "The connection was lost." }
+        : { why: "unavailable", words: "This view could not be opened. Its link may have expired or been used up." };
+  }
+}
+
+// sessionFromPath is the session a viewer page's path names, or null.
+export function sessionFromPath(path) {
+  const m = /^\/browser\/sessions\/([0-9a-f]{32})\/live$/.exec(path);
+  return m ? m[1] : null;
+}
+
+// viewSocketURL is the session's view, a WebSocket on the page's own origin.
+export function viewSocketURL(location, session) {
+  const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+  return `${scheme}//${location.host}/api/v1/browser/sessions/${session}/view`;
+}
+
+// validToken says token is a whole live-view token: its prefix and 43 characters of
+// the URL-safe alphabet, which the edge alone judges.
+export function validToken(token) {
+  return typeof token === "string" && /^blv_[A-Za-z0-9_-]{43}$/.test(token);
+}

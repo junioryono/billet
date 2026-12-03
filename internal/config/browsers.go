@@ -42,6 +42,27 @@ type BrowsersConfig struct {
 	// Contexts keeps an application's saved browser state between its sessions (#1023).
 	// Absent, a session that names a context is refused.
 	Contexts *BrowserContextsConfig `yaml:"contexts,omitempty"`
+	// ViewBandwidth is each live view's budget a second (#1026): the screencast frames
+	// the edge carries to one viewer, held between frames, the engine dropping what it
+	// holds back. Absent, DefaultViewBandwidth; from MinViewBandwidth to MaxViewBandwidth.
+	ViewBandwidth ByteSize `yaml:"view_bandwidth,omitempty"`
+}
+
+// A live view's bandwidth (#1026): the default, and the least and most it may be. Less
+// than the least starves a view of a page that changes; more than the most is no budget.
+const (
+	DefaultViewBandwidth = 4 * MiB
+	MinViewBandwidth     = 256 * KiB
+	MaxViewBandwidth     = 64 * MiB
+)
+
+// EffectiveViewBandwidth is each live view's budget in force, in bytes a second.
+func (b *BrowsersConfig) EffectiveViewBandwidth() ByteSize {
+	if b == nil || b.ViewBandwidth == 0 {
+		return DefaultViewBandwidth
+	}
+
+	return b.ViewBandwidth
 }
 
 // The browser sessions' timeouts when server.browsers names none.
@@ -224,6 +245,11 @@ func (c *Config) validateBrowsers() []error {
 
 	if b.MaxMemory < 0 {
 		errs = append(errs, fmt.Errorf("server.browsers.max_memory must not be negative, got %s", b.MaxMemory))
+	}
+
+	if v := b.ViewBandwidth; v != 0 && (v < MinViewBandwidth || v > MaxViewBandwidth) {
+		errs = append(errs, fmt.Errorf("server.browsers.view_bandwidth %s is not from %s to %s a second", v,
+			MinViewBandwidth, MaxViewBandwidth))
 	}
 
 	seen := make(map[string]bool, len(b.GoldenImages))

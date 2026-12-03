@@ -1,0 +1,64 @@
+package liveview_test
+
+import (
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+// THE VIEWER'S AND THE SDK'S OWN TESTS (#1026), plain JavaScript run by node's test
+// runner: the frames, the mapping of a point onto the page, the mirrored field, the
+// token's hand-off. They skip on a development host without node, and fail in CI
+// without it, whose test runner has it (measured on main's run of 2026-12-03, where the
+// container hook's node tests ran).
+func TestTheViewerAndTheSDKPassTheirOwnTests(t *testing.T) {
+	t.Parallel()
+
+	node, err := exec.LookPath("node")
+	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("node is not installed on this CI runner, and the live view's JavaScript is tested by it")
+		}
+
+		t.Skip("node is not installed on this development host")
+	}
+
+	cmd := exec.CommandContext(t.Context(), node, "--test", "test/")
+	cmd.Env = append(os.Environ(), "NODE_OPTIONS=", "NO_COLOR=1")
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node --test: %v\n%s", err, out)
+	}
+
+	// A RUN THAT FOUND NO TEST PASSES TOO: it must have run them.
+	if !strings.Contains(string(out), "# pass ") && !strings.Contains(string(out), "ℹ pass ") {
+		t.Fatalf("node --test ran no test:\n%s", out)
+	}
+
+	if strings.Contains(string(out), "pass 0") {
+		t.Fatalf("node --test passed no test:\n%s", out)
+	}
+}
+
+// EVERY FILE THE EDGE SERVES IS EMBEDDED WHOLE, and the page loads exactly what is
+// embedded, from where the edge serves it.
+func TestThePageLoadsWhatIsEmbedded(t *testing.T) {
+	t.Parallel()
+
+	page, err := os.ReadFile("viewer/live.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, want := range []string{`src="/browser/live-view/boot.js"`, `href="/browser/live-view/live.css"`} {
+		if !strings.Contains(string(page), want) {
+			t.Errorf("the page does not load %s", want)
+		}
+	}
+
+	if strings.Contains(string(page), "<script>") || strings.Contains(string(page), "style=") {
+		t.Error("the page carries an inline script or style, which its policy refuses")
+	}
+}

@@ -54,6 +54,29 @@ type fakeViews struct {
 	// bytes the reads before it took; consumed counts them.
 	readEntered func(consumed int)
 	consumed    int
+	// origins are each session's embed origins, originsErr what their read answers in
+	// their place, originsLate how long that read takes, whatever its context says, and
+	// originsAsked counts the reads.
+	origins      map[string][]string
+	originsErr   error
+	originsLate  time.Duration
+	originsAsked int
+}
+
+func (f *fakeViews) EmbedOrigins(_ context.Context, id string) ([]string, error) {
+	f.mu.Lock()
+	f.originsAsked++
+	late, err, origins := f.originsLate, f.originsErr, f.origins[id]
+	f.mu.Unlock()
+
+	// AN ANSWER THAT COMES LATE, AND WHOLE: the edge must refuse it by the time itself.
+	time.Sleep(late)
+
+	if err != nil {
+		return nil, err
+	}
+
+	return append([]string{}, origins...), nil
 }
 
 func (f *fakeViews) Now() time.Time {
@@ -230,7 +253,7 @@ func newViewRigIn(t *testing.T, base context.Context, input bool) *viewRig {
 	srv, err := New(base, Options{Origin: origin, Secure: true, Lifetime: 12 * time.Hour,
 		Recheck: 5 * time.Minute, Served: webauth.NewScope([]string{"acme"}, nil), Store: r.store, GitHub: r.gh,
 		API: r.api, Schema: []byte(`{}`), Now: r.clock.Now, Log: slog.New(slog.DiscardHandler),
-		Applications: &ApplicationOptions{Store: r.keys}, Views: views})
+		Applications: &ApplicationOptions{Store: r.keys}, Views: views, ViewBandwidth: 4 << 20})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

@@ -1,0 +1,372 @@
+package edge
+
+import (
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/websocket"
+	liveview "github.com/junioryono/billet/sdk/live-view"
+)
+
+// viewerSID is a session id of a session's shape, which the page reads origins for.
+const viewerSID = "0123456789abcdef0123456789abcdef"
+
+// page serves GET path on vr's edge and answers the recorder.
+func (vr *viewRig) page(t *testing.T, path string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody)
+	rec := httptest.NewRecorder()
+	vr.h.ServeHTTP(rec, req)
+
+	return rec
+}
+
+// frameAncestors is a page's policy's frame-ancestors directive's sources.
+func frameAncestors(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+
+	for d := range strings.SplitSeq(rec.Header().Get("Content-Security-Policy"), ";") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(d), "frame-ancestors "); ok {
+			return v
+		}
+	}
+
+	t.Fatalf("the page's policy names no frame-ancestors: %q", rec.Header().Get("Content-Security-Policy"))
+
+	return ""
+}
+
+// THE PAGE MAY BE FRAMED BY ITS SESSION'S APPLICATION'S EMBED ORIGINS AND NOTHING ELSE
+// (#1026, ADR-050): the same bytes for every session, its policy naming the origins
+// the ledger keeps, X-Frame-Options dropped only then, and every script and style its
+// own.
+func TestThePageIsFramedByItsApplicationsOriginsAlone(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, true)
+	vr.views.mu.Lock()
+	vr.views.origins = map[string][]string{viewerSID: {"https://app.example", "https://b.example:8443"}}
+	vr.views.mu.Unlock()
+
+	rec := vr.page(t, "/browser/sessions/"+viewerSID+"/live")
+	if rec.Code != http.StatusOK || rec.Body.String() != string(liveview.Page) {
+		t.Fatalf("the page answered %d, %d bytes; want the embedded page", rec.Code, rec.Body.Len())
+	}
+
+	if got := frameAncestors(t, rec); got != "https://app.example https://b.example:8443" {
+		t.Errorf("frame-ancestors %q, want the application's origins", got)
+	}
+
+	if xfo := rec.Header().Values("X-Frame-Options"); len(xfo) != 0 {
+		t.Errorf("a page its application embeds carries X-Frame-Options %q, which refuses every frame", xfo)
+	}
+
+	csp := rec.Header().Get("Content-Security-Policy")
+	for _, want := range []string{"default-src 'none'", "script-src 'self'", "style-src 'self'",
+		"connect-src 'self' wss://billet.example.com", "img-src 'none'", "base-uri 'none'", "form-action 'none'"} {
+		if !strings.Contains(csp, want+";") {
+			t.Errorf("the page's policy %q lacks %q", csp, want)
+		}
+	}
+
+	if strings.Contains(csp, "unsafe") {
+		t.Errorf("the page's policy allows something unsafe: %q", csp)
+	}
+
+	if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Errorf("the page is served as %q", ct)
+	}
+
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("the page is served with Cache-Control %q, want the edge's no-store", cc)
+	}
+}
+
+// WHAT CANNOT BE PROVED FRAMES NOWHERE: a session that does not exist or whose
+// application names none, an id of no session's shape (never read), a read that failed
+// or took past its bound, a full set of reads, and an origin the ledger holds that the
+// parser does not take; each answers the same page with frame-ancestors 'none' and
+// X-Frame-Options kept.
+func TestAPageWhoseOriginsCannotBeProvedIsFramedNowhere(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		set     func(*viewRig)
+		id      string
+		reads   int
+		instant bool
+	}{
+		"no such session":             {set: func(*viewRig) {}, id: viewerSID, reads: 1},
+		"an id of no session's shape": {set: func(*viewRig) {}, id: "s1", reads: 0},
+		"an upper-case id":            {set: func(*viewRig) {}, id: strings.ToUpper("abcdef") + viewerSID[6:], reads: 0},
+		"a read that failed": {set: func(vr *viewRig) {
+			vr.views.origins = map[string][]string{viewerSID: {"https://app.example"}}
+			vr.views.originsErr = errors.New("ledger busy")
+		}, id: viewerSID, reads: 1},
+		"a read past its bound": {set: func(vr *viewRig) {
+			vr.views.origins = map[string][]string{viewerSID: {"https://app.example"}}
+			vr.views.originsLate = 300 * time.Millisecond
+			vr.srv.viewerWait = 50 * time.Millisecond
+		}, id: viewerSID, reads: 1},
+		"every read slot taken": {set: func(vr *viewRig) {
+			vr.views.origins = map[string][]string{viewerSID: {"https://app.example"}}
+			for range viewerReads {
+				vr.srv.viewerReading <- struct{}{}
+			}
+		}, id: viewerSID, reads: 0},
+		"an origin the parser refuses": {set: func(vr *viewRig) {
+			vr.views.origins = map[string][]string{viewerSID: {"https://app.example; script-src *"}}
+		}, id: viewerSID, reads: 1},
+		"a wildcard the ledger holds": {set: func(vr *viewRig) {
+			vr.views.origins = map[string][]string{viewerSID: {"https://*.example"}}
+		}, id: viewerSID, reads: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			vr := newViewRig(t, true)
+			vr.views.mu.Lock()
+			tc.set(vr)
+			vr.views.mu.Unlock()
+
+			rec := vr.page(t, "/browser/sessions/"+tc.id+"/live")
+			if rec.Code != http.StatusOK || rec.Body.String() != string(liveview.Page) {
+				t.Fatalf("answered %d, %d bytes; want the page", rec.Code, rec.Body.Len())
+			}
+
+			if got := frameAncestors(t, rec); got != "'none'" {
+				t.Errorf("frame-ancestors %q, want 'none'", got)
+			}
+
+			if xfo := rec.Header().Get("X-Frame-Options"); xfo != "DENY" {
+				t.Errorf("X-Frame-Options %q, want DENY", xfo)
+			}
+
+			vr.views.mu.Lock()
+			asked := vr.views.originsAsked
+			vr.views.mu.Unlock()
+
+			if asked != tc.reads {
+				t.Errorf("the ledger was read %d times, want %d", asked, tc.reads)
+			}
+		})
+	}
+}
+
+// THE PAGE'S FILES ARE ITS OWN, BY THEIR NAMES ALONE: each served as what it is, the SDK
+// alone readable by another site's page, and any other name refused.
+func TestThePagesFilesAreServedByName(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, false)
+
+	for name, want := range map[string]struct {
+		body        []byte
+		contentType string
+		corp        string
+		acao        string
+	}{
+		"boot.js":  {liveview.Boot, "text/javascript; charset=utf-8", "same-origin", ""},
+		"view.js":  {liveview.View, "text/javascript; charset=utf-8", "same-origin", ""},
+		"core.js":  {liveview.Core, "text/javascript; charset=utf-8", "same-origin", ""},
+		"live.css": {liveview.Style, "text/css; charset=utf-8", "same-origin", ""},
+		"sdk.js":   {liveview.SDK, "text/javascript; charset=utf-8", "cross-origin", "*"},
+	} {
+		rec := vr.page(t, "/browser/live-view/"+name)
+
+		if rec.Code != http.StatusOK || rec.Body.String() != string(want.body) || len(want.body) == 0 {
+			t.Errorf("%s answered %d, %d bytes; want its embedded %d", name, rec.Code, rec.Body.Len(), len(want.body))
+		}
+
+		h := rec.Header()
+		if h.Get("Content-Type") != want.contentType || h.Get("Cross-Origin-Resource-Policy") != want.corp ||
+			h.Get("Access-Control-Allow-Origin") != want.acao || h.Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s is served with %v", name, h)
+		}
+	}
+
+	for _, path := range []string{"/browser/live-view/live.html", "/browser/live-view/embed.go",
+		"/browser/live-view/..%2fembed.go", "/browser/live-view/"} {
+		if rec := vr.page(t, path); rec.Code != http.StatusNotFound {
+			t.Errorf("%s answered %d, want 404", path, rec.Code)
+		}
+	}
+}
+
+// AN EDGE THAT SERVES NO VIEWS SERVES NO PAGE.
+func TestAnEdgeWithoutViewsServesNoPage(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+
+	for _, path := range []string{"/browser/sessions/" + viewerSID + "/live", "/browser/live-view/sdk.js"} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody)
+		rec := httptest.NewRecorder()
+		r.h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s answered %d on an edge serving no views", path, rec.Code)
+		}
+	}
+
+	if _, err := New(t.Context(), Options{Origin: origin, Secure: true, Lifetime: time.Hour, Recheck: time.Minute,
+		Store: r.store, GitHub: r.gh, API: r.api, Now: time.Now, Log: slog.New(slog.DiscardHandler),
+		Views: newFakeViews(t.Context(), false)}); err == nil {
+		t.Error("an edge serving views with no bandwidth was built")
+	}
+}
+
+// A VIEW'S BUDGET IS HELD BETWEEN FRAMES (#1026): within a second's burst nothing waits;
+// past it each frame waits what it is past by, never longer than the cap, and what a cut
+// wait leaves is carried; a long quiet spell earns no more than the burst.
+func TestAViewsBudgetIsHeldBetweenFrames(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	p := pace{rate: 1000, cap: 300 * time.Millisecond}
+
+	for i, want := range []time.Duration{0, 0, 300 * time.Millisecond} {
+		if got := p.after(500, start); got != want {
+			t.Errorf("frame %d of 500 bytes at 1000 a second waits %s, want %s", i+1, got, want)
+		}
+	}
+
+	// THE DEBT CARRIED: 500 bytes past the budget and 300 ms waited leaves 200 ms, and
+	// the next frame's own half second is cut to the cap again.
+	if got := p.after(500, start.Add(300*time.Millisecond)); got != 300*time.Millisecond {
+		t.Errorf("a frame after a cut wait waits %s, want the cap", got)
+	}
+
+	// A QUIET MINUTE EARNS A SECOND'S BURST, no more.
+	later := start.Add(time.Minute)
+	if got := p.after(1000, later); got != 0 {
+		t.Errorf("a second's worth after a quiet minute waits %s", got)
+	}
+
+	if got := p.after(100, later); got != 100*time.Millisecond {
+		t.Errorf("past the burst, 100 bytes wait %s, want 100ms", got)
+	}
+
+	if got := (&pace{}).after(1<<30, start); got != 0 {
+		t.Errorf("no budget waits %s", got)
+	}
+}
+
+// THE BUDGET HOLDS THE ENGINE'S FRAMES BACK, EVERY WAIT WITHIN ITS CAP, AND A VIEW'S END
+// ENDS A WAIT: frames past the budget reach the viewer whole and later, never seconds
+// later per frame however small the budget, and a revocation during a wait closes the
+// view at once with its code.
+func TestTheBudgetHoldsFramesBackAndAnEndEndsTheWait(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, false)
+	vr.srv.views.budget, vr.srv.views.pauseCap = 1, 200*time.Millisecond
+
+	s, err := vr.open(t, viewToken)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	engine := vr.engineEnd(t)
+	sent := frame('f', strings.Repeat("j", 100))
+
+	go func() {
+		for range 4 {
+			if _, err := engine.Write(sent); err != nil {
+				return
+			}
+		}
+	}()
+
+	got := make([]byte, len(sent))
+	began := time.Now()
+
+	var at []time.Duration
+
+	for range 4 {
+		if _, err := io.ReadFull(s, got); err != nil || string(got) != string(sent) {
+			t.Fatalf("the viewer read %q (%v)", got, err)
+		}
+
+		at = append(at, time.Since(began))
+	}
+
+	// ONE BYTE A SECOND: every frame after the burst's waits the cap, and only the cap.
+	if at[3]-at[0] < 3*150*time.Millisecond || at[3] > 5*time.Second {
+		t.Errorf("four frames at one byte a second arrived at %v; want each after the first held about 200ms", at)
+	}
+
+}
+
+// A VIEW'S END ENDS ITS BUDGET'S WAIT: a revocation while the edge holds the engine's
+// next frame back closes the view at once with its code.
+func TestAViewsEndEndsItsBudgetsWait(t *testing.T) {
+	t.Parallel()
+
+	vr := newViewRig(t, false)
+	vr.srv.views.budget, vr.srv.views.pauseCap = 1, time.Minute
+
+	s, err := vr.open(t, viewToken)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	engine := vr.engineEnd(t)
+	sent := frame('f', strings.Repeat("j", 100))
+
+	go func() {
+		for range 2 {
+			if _, err := engine.Write(sent); err != nil {
+				return
+			}
+		}
+	}()
+
+	got := make([]byte, len(sent))
+	if _, err := io.ReadFull(s, got); err != nil {
+		t.Fatal(err)
+	}
+
+	// THE EDGE NOW WAITS UP TO A MINUTE before it reads the second frame.
+	ended := time.Now()
+
+	vr.srv.views.held.end("v1")
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := io.ReadAll(s)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if code := websocket.CloseCode(err); code != websocket.CloseAuthorisationEnded {
+			t.Errorf("the view closed with %d (%v), want %d", code, err, websocket.CloseAuthorisationEnded)
+		}
+
+		if took := time.Since(ended); took > 5*time.Second {
+			t.Errorf("the view took %s to end after its revocation", took)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a view revoked during its budget's wait never ended")
+	}
+
+	// AND THE VIEW LETS EVERYTHING GO, its wait among it: its stream ended and its place
+	// given back well within the minute its wait could have taken.
+	waitFor(t, func() bool {
+		_, ended, _, _ := vr.views.counts()
+
+		vr.srv.views.mu.Lock()
+		defer vr.srv.views.mu.Unlock()
+
+		return ended == 1 && vr.srv.views.byApp[appID] == 0
+	})
+}

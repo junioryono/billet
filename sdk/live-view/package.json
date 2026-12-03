@@ -1,0 +1,7 @@
+{
+  "name": "@billet/live-view",
+  "private": true,
+  "description": "billet's embeddable live view: the viewer page the edge serves, its JavaScript SDK and a React Native wrapper (#1026).",
+  "license": "Apache-2.0",
+  "type": "module"
+}

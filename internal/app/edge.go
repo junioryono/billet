@@ -152,6 +152,7 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 
 		opts.Browsers = cdp
 		opts.Views = cdp
+		opts.ViewBandwidth = int64(cfg.Server.Browsers.EffectiveViewBandwidth())
 	}
 
 	if e.Previews != nil {

@@ -74,6 +74,26 @@ func TestAnEmptyBrowsersBlockHasTheDefaults(t *testing.T) {
 	if none.AllowsGoldenImage("chrome@verified") || none.FitsGoldenShape(1, GiB) == nil {
 		t.Error("an absent block allows a golden")
 	}
+
+	if got := cfg.Server.Browsers.EffectiveViewBandwidth(); got != 4*MiB {
+		t.Errorf("an empty block's view bandwidth is %s, want 4MiB", got)
+	}
+}
+
+// A VIEW'S BANDWIDTH IS TAKEN AT EITHER BOUND, AS WRITTEN (#1026).
+func TestAViewsBandwidthIsTakenWithinItsBounds(t *testing.T) {
+	t.Parallel()
+
+	for raw, want := range map[string]ByteSize{"256KiB": 256 * KiB, "64MiB": 64 * MiB, "1MiB": MiB} {
+		cfg, err := Load(writeConfig(t, browsersYAML(goodBrowsers+"view_bandwidth: "+raw+"\n")))
+		if err != nil {
+			t.Fatalf("view_bandwidth %s was refused: %v", raw, err)
+		}
+
+		if got := cfg.Server.Browsers.EffectiveViewBandwidth(); got != want {
+			t.Errorf("view_bandwidth %s is in force as %s", raw, got)
+		}
+	}
 }
 
 // WHAT A BLOCK CANNOT MEAN IS REFUSED, each by name.
@@ -98,6 +118,12 @@ func TestABrowsersBlockIsRefusedWhatItCannotMean(t *testing.T) {
 		"an image too long for its scope": {"[chrome@verified]", "[" + strings.Repeat("i", MaxBrowserImage+1) + "]",
 			"could not be recorded"},
 		"a stray key": {"max_vcpu: 4", "max_vcpu: 4\nmax_sessions: 9", `field max_sessions not found`},
+		"a view's bandwidth under the least": {"max_vcpu: 4", "max_vcpu: 4\nview_bandwidth: 255KiB",
+			"view_bandwidth 255KiB is not from 256KiB to 64MiB"},
+		"a view's bandwidth past the most": {"max_vcpu: 4", "max_vcpu: 4\nview_bandwidth: 65MiB",
+			"view_bandwidth 65MiB is not from 256KiB to 64MiB"},
+		"a negative view's bandwidth": {"max_vcpu: 4", "max_vcpu: 4\nview_bandwidth: -1",
+			"byte size \"-1\""},
 	} {
 		block := strings.Replace(goodBrowsers, tc.from, tc.to, 1)
 		if block == goodBrowsers {
