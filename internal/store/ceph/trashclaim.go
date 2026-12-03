@@ -278,10 +278,6 @@ func (c *Client) settleCarriedGenerations(ctx context.Context, name, id string) 
 	// them would leave a claim with no mark, which recovery leaves for a person.
 	pair := context.WithoutCancel(ctx)
 
-	// UNWRITTEN FROM BEFORE THE RESTORE, so one that answered an error and landed is marked by a
-	// later pass rather than left for a person.
-	c.setUnwritten(handle, true)
-
 	err = c.rbdCmdWithin(pair, PurgeTimeout, "trash", "restore", "-p", pool, "--image-id", id, "--image", claim)
 
 	switch {
@@ -398,7 +394,7 @@ func (c *Client) finishTrashClaim(ctx context.Context, claim, id string) error {
 // NOTHING IS WRITTEN UNTIL THE MARK IS READ: a claim carrying one a read could not show would be
 // finished by recovery under it while this attempt's write is still on its way, and that write
 // could land after its unmark. The read is asked up to claimMarkReads times, since a read cannot
-// land late; a claim it never reads stays unwritten, and a later pass marks it.
+// land late; a claim it never reads stays unmarked in the pool, for a person.
 func (c *Client) markClaim(ctx context.Context, handle string) error {
 	var (
 		mark string
@@ -416,15 +412,10 @@ func (c *Client) markClaim(ctx context.Context, handle string) error {
 	}
 
 	if isClaimMark(mark) {
-		c.setUnwritten(handle, false)
-
 		return nil
 	}
 
 	token := claimActivePrefix + ":" + rand.Text()
-
-	// SENT: from here a write of this process's may be on its way to the claim.
-	c.setUnwritten(handle, false)
 
 	_, err = c.rbdCmd(ctx, false, noBlocklist("image-meta", "set", handle, claimActiveKey, token)...)
 	if err == nil {
@@ -441,32 +432,6 @@ func (c *Client) markClaim(ctx context.Context, handle string) error {
 
 // claimMarkReads is how many times a claim's mark is read before it is marked.
 const claimMarkReads = 3
-
-// setUnwritten records whether handle is a claim this process restored and sent no mark write for.
-func (c *Client) setUnwritten(handle string, unwritten bool) {
-	c.claimsUnwrittenMu.Lock()
-	defer c.claimsUnwrittenMu.Unlock()
-
-	if !unwritten {
-		delete(c.claimsUnwritten, handle)
-
-		return
-	}
-
-	if c.claimsUnwritten == nil {
-		c.claimsUnwritten = map[string]bool{}
-	}
-
-	c.claimsUnwritten[handle] = true
-}
-
-// unwritten reports whether handle is a claim this process restored and sent no mark write for.
-func (c *Client) unwritten(handle string) bool {
-	c.claimsUnwrittenMu.Lock()
-	defer c.claimsUnwrittenMu.Unlock()
-
-	return c.claimsUnwritten[handle]
-}
 
 // returnToTrash takes a claim's active mark off and moves it to the trash under its claim's name.
 // THE MARK FIRST, so nothing a person restores from the trash carries it.
@@ -590,16 +555,6 @@ func (c *Client) finishMarkedClaim(ctx context.Context, handle, name, id string)
 	marked, err := c.claimMarked(ctx, handle)
 	if err != nil {
 		return err
-	}
-
-	// ONE THIS PROCESS RESTORED AND SENT NO WRITE FOR is marked now, as its restore would have:
-	// nothing of this process's is on its way to it.
-	if !marked && c.unwritten(handle) {
-		if err := c.markClaim(context.WithoutCancel(ctx), handle); err != nil {
-			return fmt.Errorf("ceph: mark the claim %s, which stays in the pool: %w", handle, err)
-		}
-
-		marked = true
 	}
 
 	if !marked {

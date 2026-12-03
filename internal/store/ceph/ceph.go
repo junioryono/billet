@@ -152,11 +152,6 @@ type Client struct {
 	claimsUnsettled atomic.Bool
 	claimsReported  map[string]bool
 	claimOwner      string
-	// claimsUnwritten are the claims, by handle, this process restored and sent no mark write
-	// for: the one strand a later pass may mark again, since nothing of this process's is on its
-	// way to it.
-	claimsUnwrittenMu sync.Mutex
-	claimsUnwritten   map[string]bool
 	// rootPurges counts the root disks this client's purges deleted from the trash: a
 	// reclaimed golden's children are its forks' root disks, which leave that way.
 	rootPurges atomic.Uint64

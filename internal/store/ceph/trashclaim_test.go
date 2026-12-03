@@ -991,9 +991,10 @@ func TestAClaimsMarkIsOneWriteReadBackWhenItsAnswerIsLost(t *testing.T) {
 		}
 	})
 
-	// A MARK READ THAT FAILS IS ASKED AGAIN, and a claim it never read, which this process sent no
-	// write for, is marked by the next pass rather than left for a person.
-	for _, failures := range []int{2, 3} {
+	// A MARK READ THAT FAILS IS ASKED AGAIN, three times, since a read cannot land late; a claim it
+	// never reads is written nothing and stays unmarked in the pool, said for a person, since no
+	// pass can tell whether a write of this process's is on its way to it.
+	for failures, settles := range map[int]bool{2: true, 3: false} {
 		t.Run(fmt.Sprintf("an unmarked entry whose mark read fails %d times", failures), func(t *testing.T) {
 			t.Parallel()
 
@@ -1005,7 +1006,7 @@ func TestAClaimsMarkIsOneWriteReadBackWhenItsAnswerIsLost(t *testing.T) {
 			c := claimClient(t, f, claimOwner)
 
 			n, err := c.PurgeTrash(t.Context())
-			if failures < claimMarkReads {
+			if settles {
 				if err != nil || n != 1 || len(f.pool) != 0 || len(f.trash) != 0 || marks(f) != 1 {
 					t.Fatalf("PurgeTrash = %d, %v, pool %v, trash %v, %d marks, want the read asked again and the "+
 						"entry purged with one mark", n, err, f.pool, f.trash, marks(f))
@@ -1014,14 +1015,15 @@ func TestAClaimsMarkIsOneWriteReadBackWhenItsAnswerIsLost(t *testing.T) {
 				return
 			}
 
-			if err == nil || marks(f) != 0 {
-				t.Fatalf("PurgeTrash = %d, %v, %d marks, want the claim left unwritten in the pool", n, err, marks(f))
+			if _, ok := f.pool[c.trashClaimName(claimID, claimBuilder)]; err == nil || !ok || marks(f) != 0 {
+				t.Fatalf("PurgeTrash = %d, %v, pool %v, %d marks, want the claim left in the pool with none written",
+					n, err, f.pool, marks(f))
 			}
 
-			n, err = c.PurgeTrash(t.Context())
-			if err != nil || n != 1 || len(f.pool) != 0 || len(f.trash) != 0 || marks(f) != 1 {
-				t.Fatalf("the next pass = %d, %v, pool %v, trash %v, %d marks, want the unwritten claim marked and "+
-					"purged", n, err, f.pool, f.trash, marks(f))
+			if _, err := c.PurgeTrash(t.Context()); !errors.Is(err, errClaimForAPerson) || marks(f) != 0 ||
+				len(f.snaps[claimID]) != 1 {
+				t.Fatalf("the next pass = %v, %d marks, snapshots %v, want the unmarked claim said for a person "+
+					"and untouched", err, marks(f), f.snaps[claimID])
 			}
 		})
 	}
