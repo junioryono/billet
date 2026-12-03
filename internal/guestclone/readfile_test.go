@@ -10,8 +10,9 @@ import (
 )
 
 // A FILE IS READ AS ITS COMMIT STORES IT (#518): the blob, never the work tree's copy that
-// the repository's attributes rewrote, and never what a link names; a path the commit
-// holds no regular file at is ErrNoFile, and a file past the bound is refused.
+// the repository's attributes rewrote or a replace ref stands in for, and never what a link
+// names; a path the commit holds no regular file at is ErrNoFile, and a file past the bound
+// is refused.
 func TestAFileIsReadAsItsCommitStoresIt(t *testing.T) {
 	t.Parallel()
 
@@ -56,6 +57,13 @@ func TestAFileIsReadAsItsCommitStoresIt(t *testing.T) {
 	// THE WORK TREE REWRITTEN AFTER THE COMMIT: what a checkout's attributes or its owner may
 	// leave there is not what the commit holds.
 	write(".billet/golden.yaml", []byte("version: 1\r\nlines: crlf\r\n"))
+
+	// AND A REPLACE REF FOR THE FILE'S BLOB, which git would otherwise show in its place.
+	write("replacement", []byte("version: 1\nreplaced: true\n"))
+
+	blob := gitIn(t, dir, "rev-parse", commit+":.billet/golden.yaml")
+	replacement := gitIn(t, dir, "hash-object", "-w", "replacement")
+	gitIn(t, dir, "replace", blob, replacement)
 
 	opts := Options{Git: gitPath}
 

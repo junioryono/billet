@@ -48,7 +48,10 @@ func ReadFile(ctx context.Context, checkout, commit, name string, opts Options) 
 	ctx, cancel := context.WithTimeout(ctx, opts.bound())
 	defer cancel()
 
-	entry, err := r.quietOutput(ctx, checkout, "ls-tree", "-z", "--full-tree", commit, "--", name)
+	// NO REPLACE OBJECT AND NO ATTRIBUTE: what the commit stores, whatever refs/replace or the
+	// repository's .gitattributes would have git show in its place.
+	entry, err := r.quietOutput(ctx, checkout, "--no-replace-objects", "ls-tree", "-z", "--full-tree", commit,
+		"--", name)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +78,7 @@ func ReadFile(ctx context.Context, checkout, commit, name string, opts Options) 
 		return nil, errors.New("guestclone: git's listing names no whole object")
 	}
 
-	return r.rawOutput(ctx, checkout, "cat-file", "blob", fields[2])
+	return r.rawOutput(ctx, checkout, "--no-replace-objects", "cat-file", "blob", fields[2])
 }
 
 // rawOutput runs git with args in dir and answers its standard output as written, an error
