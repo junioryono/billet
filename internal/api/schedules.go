@@ -419,7 +419,7 @@ func runResponse(r *schedule.Run) RunResponse {
 		StartedAt: stampOrNone(r.StartedAt), EndedAt: stampOrNone(r.EndedAt), AgentState: r.AgentState,
 		Branch: r.Branch, BranchPushed: r.BranchPushed, PRNumber: r.PRNumber, PRURL: r.PRURL,
 		Removal: string(r.Removal), RemovalDetail: r.RemovalDetail, RemoveAfter: stampOrNone(r.RemoveAfter),
-		CreatedAt: stampAt(r.CreatedAt),
+		Suspension: string(r.Suspension), CreatedAt: stampAt(r.CreatedAt),
 	}
 
 	if r.WorkspaceName != "" {

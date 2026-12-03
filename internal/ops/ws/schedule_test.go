@@ -81,7 +81,11 @@ func TestAScheduleIsShownAsTheEditorReadsIt(t *testing.T) {
 
 	runs := []apiwire.RunResponse{{Slot: "2026-12-03T09:00:00Z", State: "ended", Outcome: "finished",
 		WorkspaceName: "nightly-20261203-0900", PRURL: "https://github.com/acme/test/pull/42",
-		SessionTitle: "nightly-20261203-0900", SessionURL: "https://claude.ai/code"}}
+		SessionTitle: "nightly-20261203-0900", SessionURL: "https://claude.ai/code"},
+		{Slot: "2026-12-02T09:00:00Z", State: "ended", Outcome: "timed_out", WorkspaceName: "nightly-20261202-0900",
+			Suspension: "done"},
+		{Slot: "2026-12-01T09:00:00Z", State: "ended", Outcome: "timed_out", WorkspaceName: "nightly-20261201-0900",
+			Suspension: "refused"}}
 
 	if err := printSchedule(&out, &s, runs); err != nil {
 		t.Fatal(err)
@@ -90,9 +94,18 @@ func TestAScheduleIsShownAsTheEditorReadsIt(t *testing.T) {
 	for _, want := range []string{"Every 1 day on weekdays at 9:00 AM", "Approximately in 14 hours",
 		"deployment's timezone (UTC)", "keep 4h, then remove", "note:        waits for approval",
 		"Then open a PR.", "https://github.com/acme/test/pull/42",
-		`"nightly-20261203-0900" at https://claude.ai/code`} {
+		`"nightly-20261203-0900" at https://claude.ai/code`,
+		// THE WORKSPACES ITS RUNS SUSPENDED ARE LISTED, each counted against the cap.
+		"suspended:   nightly-20261202-0900 (each counts against your workspace cap",
+		"nightly-20261202-0900 (suspended, counts against your cap)",
+		"nightly-20261201-0900 (not suspended: its host cannot)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the schedule is shown without %q:\n%s", want, out.String())
 		}
+	}
+
+	if strings.Contains(out.String(), "suspended:   nightly-20261203") ||
+		strings.Contains(out.String(), "suspended:   nightly-20261202-0900, nightly-20261201") {
+		t.Errorf("a workspace its run did not suspend is listed as suspended:\n%s", out.String())
 	}
 }

@@ -1281,6 +1281,10 @@
             "description": "State is firing, starting, running, ending or ended; Outcome and Reason how it ended, each from a closed set.",
             "type": "string"
           },
+          "suspension": {
+            "description": "Suspension is what became of the suspend that stops the agent of a run billet ended before its agent finished, whose workspace stays (due, requested, done or refused): a workspace its run suspended stays, counted against its owner's workspace cap, until they resume or remove it.",
+            "type": "string"
+          },
           "workspace_id": {
             "description": "WorkspaceID and WorkspaceName are the run's workspace, Renamed its name suffixed past one taken.",
             "type": "string"

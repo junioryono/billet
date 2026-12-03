@@ -345,6 +345,13 @@ func printSchedule(w io.Writer, s *apiwire.ScheduleResponse, runs []apiwire.RunR
 
 	lines = append(lines, "prompt:      "+strings.ReplaceAll(s.Prompt, "\n", "\n             "))
 
+	// THE WORKSPACES ITS RUNS SUSPENDED, which stay, each counted against the owner's cap,
+	// until they resume or remove it.
+	if held := suspendedBy(runs); len(held) > 0 {
+		lines = append(lines, "suspended:   "+strings.Join(held, ", ")+" (each counts against your workspace cap "+
+			"until you resume or remove it)")
+	}
+
 	for _, l := range lines {
 		if _, err := fmt.Fprintln(w, l); err != nil {
 			return err
@@ -386,11 +393,32 @@ func printRuns(w io.Writer, runs []apiwire.RunResponse) error {
 			session = strconv.Quote(r.SessionTitle) + " at " + r.SessionURL
 		}
 
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Slot, r.State, outcome, orDash(r.WorkspaceName), pr,
-			session)
+		workspace := orDash(r.WorkspaceName)
+
+		switch r.Suspension {
+		case "requested", "done":
+			workspace += " (suspended, counts against your cap)"
+		case "refused":
+			workspace += " (not suspended: its host cannot)"
+		}
+
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Slot, r.State, outcome, workspace, pr, session)
 	}
 
 	return tw.Flush()
+}
+
+// suspendedBy is the workspaces runs suspended to stop their agents, as each run recorded it.
+func suspendedBy(runs []apiwire.RunResponse) []string {
+	var held []string
+
+	for i := range runs {
+		if (runs[i].Suspension == "requested" || runs[i].Suspension == "done") && runs[i].WorkspaceName != "" {
+			held = append(held, runs[i].WorkspaceName)
+		}
+	}
+
+	return held
 }
 
 // oneSchedule is the one schedule args name, by its id or its name, after its flags.

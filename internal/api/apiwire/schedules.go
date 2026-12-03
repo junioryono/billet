@@ -121,7 +121,12 @@ type RunResponse struct {
 	Removal       string `json:"removal,omitempty"`
 	RemovalDetail string `json:"removal_detail,omitempty"`
 	RemoveAfter   string `json:"remove_after,omitempty"`
-	CreatedAt     string `json:"created_at"`
+	// Suspension is what became of the suspend that stops the agent of a run billet ended
+	// before its agent finished, whose workspace stays (due, requested, done or refused): a
+	// workspace its run suspended stays, counted against its owner's workspace cap, until
+	// they resume or remove it.
+	Suspension string `json:"suspension,omitempty"`
+	CreatedAt  string `json:"created_at"`
 }
 
 // RunList is one schedule's runs, newest first.
