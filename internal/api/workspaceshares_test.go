@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -611,6 +612,50 @@ func TestAGranteeSeesNoneOfTheOwnersOwn(t *testing.T) {
 	code, got, body = getAs(t, a, person(t, ""), wsID(1))
 	if code != http.StatusOK || got.Conversation == "" || !got.ConversationInHome || got.RequestedBy != "octocat" {
 		t.Errorf("the owner's read hides their own: %d %s", code, body)
+	}
+}
+
+// EVERY FIELD OF A WORKSPACE'S ANSWER IS EITHER SHOWN TO A GRANTEE OR THE OWNER'S ALONE,
+// by name: a field added later fails here until it is placed on one side.
+func TestEveryAnswerFieldIsPlacedForAGrantee(t *testing.T) {
+	t.Parallel()
+
+	shown := map[string]bool{"ID": true, "Name": true, "Repository": true, "Organisation": true, "Owner": true,
+		"Golden": true, "State": true, "Storage": true, "Request": true, "RequestedAt": true, "Branch": true,
+		"Recovery": true, "RemovalGuarded": true, "Ref": true, "Clone": true, "CheckoutBranch": true,
+		"IdleWarnedAt": true, "CreatedAt": true, "UpdatedAt": true, "DestroyedAt": true, "Role": true}
+	hidden := map[string]bool{"RequestedBy": true, "ForkedFrom": true, "TokenRefusal": true,
+		"SecretsRefusal": true, "RemovalRefusal": true, "CloneRefusal": true, "Conversation": true,
+		"ConversationResumed": true, "ConversationInHome": true, "HomeUnsettled": true, "Shares": true}
+
+	var full api.WorkspaceResponse
+	v := reflect.ValueOf(&full).Elem()
+	for i := range v.NumField() {
+		switch f := v.Field(i); f.Kind() {
+		case reflect.String:
+			f.SetString("x")
+		case reflect.Bool:
+			f.SetBool(true)
+		case reflect.Slice:
+			f.Set(reflect.MakeSlice(f.Type(), 1, 1))
+		default:
+			t.Fatalf("field %s is a %s this test cannot fill", v.Type().Field(i).Name, f.Kind())
+		}
+	}
+
+	got := reflect.ValueOf(api.GranteeResponse(&full))
+	for i := range v.NumField() {
+		name := v.Type().Field(i).Name
+		isShown := !got.Field(i).IsZero()
+
+		switch {
+		case !shown[name] && !hidden[name]:
+			t.Errorf("field %s is placed neither shown to a grantee nor hidden from one", name)
+		case shown[name] && !isShown:
+			t.Errorf("field %s is meant for a grantee and is not shown", name)
+		case hidden[name] && isShown:
+			t.Errorf("field %s is the owner's alone and is shown to a grantee", name)
+		}
 	}
 }
 

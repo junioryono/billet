@@ -157,7 +157,8 @@ func (a *Allocator) ShareWorkspace(ctx context.Context, req ShareRequest) (works
 					if shares[i].GranteeKind == string(workspace.GranteePerson) &&
 						strings.EqualFold(shares[i].GranteeLogin, req.GranteeLogin) {
 						return fmt.Errorf("%w: workspace %s is shared with GitHub user %d, recorded as %s, and %s "+
-							"is now GitHub user %d; revoke the share by its GitHub id first", ErrShareRefused, ws.ID,
+							"is now GitHub user %d; share again with the one recorded under their login now, or "+
+							"revoke that share by its GitHub id, first", ErrShareRefused, ws.ID,
 							shares[i].GranteeID, shares[i].GranteeLogin, req.GranteeLogin, req.GranteeID)
 					}
 				}
