@@ -548,8 +548,7 @@ func checkWithin(cfg *config.WorkspacesConfig, requested *workspace.Network) err
 // ErrGoldenNetworkWider is a create taking its golden's default network once the
 // configured one no longer covers it: a narrowed configuration reaches every workspace
 // created after it, and a default is never narrowed in silence.
-var ErrGoldenNetworkWider = errors.New("the golden's default network is wider than server.workspaces.network " +
-	"now; an operator rebuilds the golden with a network within it")
+var ErrGoldenNetworkWider = errors.New("the golden's default network is wider than server.workspaces.network now")
 
 // resolveNetwork is the network a workspace is recorded with (#1013): the request's,
 // checked by checkRequested, which replaces the golden's whole; else the golden's
@@ -576,7 +575,8 @@ func (c *Requests) resolveNetwork(requested *workspace.Network, golden workspace
 	}
 
 	if err := declared.Within(configured); err != nil {
-		return workspace.Network{}, fmt.Errorf("%w: golden %s: %w", ErrGoldenNetworkWider, golden.ID, err)
+		return workspace.Network{}, fmt.Errorf("%w: golden %s: %w; an operator rebuilds it with a network within "+
+			"server.workspaces.network", ErrGoldenNetworkWider, golden.ID, err)
 	}
 
 	return declared, nil
@@ -863,7 +863,8 @@ func (c *Requests) Configured() bool { return c.cfg != nil }
 
 // BuildGolden records a golden build of an allowed image within the configured
 // shape, its builder placed and charged; the reconciler builds it. It is AdmitGoldenBuild
-// and then the ledger's record of what it admitted, the one path a golden build takes.
+// and then the ledger's record of what it admitted, exactly what the operator's command
+// does with the ledger opened between the two, so the harnesses build a golden as it does.
 func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest) (workspace.Golden, error) {
 	admitted, err := AdmitGoldenBuild(ctx, c.cfg, c.access, req)
 	if err != nil {

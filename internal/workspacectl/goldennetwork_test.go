@@ -377,6 +377,20 @@ func TestABuildTheLedgerWouldRefuseIsRefusedBeforeGitHub(t *testing.T) {
 	}
 }
 
+// A BUILD NOTHING CAN NAME THE REPOSITORY OF IS REFUSED: no target's workspaces App to ask.
+func TestABuildWithNoWorkspacesAppIsRefused(t *testing.T) {
+	t.Parallel()
+
+	h := newNetworkHarness(t, ceiling)
+
+	_, err := AdmitGoldenBuild(t.Context(), h.cfg, nil, alloc.GoldenBuildRequest{
+		Scope: netRepository, Image: netImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+	})
+	if !errors.Is(err, alloc.ErrWorkspaceRefused) || !errors.Is(err, ErrNoWriteProof) {
+		t.Fatalf("AdmitGoldenBuild with no workspaces App = %v, want ErrWorkspaceRefused and ErrNoWriteProof", err)
+	}
+}
+
 // THE NETWORK ADMITTED IS THE ONE RECORDED: nothing the caller still holds changes it after
 // the admission judged it.
 func TestTheAdmittedNetworkIsTheOneRecorded(t *testing.T) {

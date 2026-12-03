@@ -72,16 +72,22 @@ func TestTheNetworkFlagsRepeatAndSayWhetherTheyWereGiven(t *testing.T) {
 func TestTheBuildsNetworkIsWhatItsFlagsName(t *testing.T) {
 	t.Parallel()
 
-	if got := buildNetwork(egressFlag{}, portsFlag{}); got != nil {
+	if got := buildNetwork(egressFlag{}, portsFlag{}, false); got != nil {
 		t.Errorf("no flags name network %+v, want none", got)
 	}
 
-	egressOnly := buildNetwork(egressFlag{values: []string{"registry.npmjs.org"}, set: true}, portsFlag{})
+	// A NETWORK OF NOTHING IS ONE, recorded with both its halves empty, never none.
+	if got := buildNetwork(egressFlag{}, portsFlag{}, true); got == nil || len(got.Allow) != 0 ||
+		len(got.PreviewPorts) != 0 {
+		t.Errorf("--empty-network names network %+v, want an empty one", got)
+	}
+
+	egressOnly := buildNetwork(egressFlag{values: []string{"registry.npmjs.org"}, set: true}, portsFlag{}, false)
 	if egressOnly == nil || len(egressOnly.Allow) != 1 || len(egressOnly.PreviewPorts) != 0 {
 		t.Errorf("--egress alone names network %+v, want its egress and no ports", egressOnly)
 	}
 
-	portsOnly := buildNetwork(egressFlag{}, portsFlag{values: []uint16{3000}, set: true})
+	portsOnly := buildNetwork(egressFlag{}, portsFlag{values: []uint16{3000}, set: true}, false)
 	if portsOnly == nil || len(portsOnly.Allow) != 0 || len(portsOnly.PreviewPorts) != 1 {
 		t.Errorf("--preview-port alone names network %+v, want its port and no egress", portsOnly)
 	}

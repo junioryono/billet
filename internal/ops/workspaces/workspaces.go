@@ -450,10 +450,6 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 			"something in it")
 	}
 
-	if *empty {
-		egress.set, ports.set = true, true
-	}
-
 	if *browser && (egress.set || ports.set) {
 		return errors.New("--egress and --preview-port name a workspace's network, and a browser golden's " +
 			"sessions take none")
@@ -480,7 +476,7 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	// holds none.
 	admitted, err := workspacectl.AdmitGoldenBuild(ctx, block, app.NewWorkspaceAccess(cfg), alloc.GoldenBuildRequest{
 		Scope: *scope, Image: *image, VCPU: *vcpu, Memory: mem, RequestedBy: operatorName(*by),
-		Network: buildNetwork(egress, ports),
+		Network: buildNetwork(egress, ports, *empty),
 	})
 	if err != nil {
 		return err
@@ -616,10 +612,10 @@ func portList(ports []uint16) string {
 	return strings.Join(out, ",")
 }
 
-// buildNetwork is the default network the build's flags name: nil when neither was given,
-// and either alone the other half empty.
-func buildNetwork(egress egressFlag, ports portsFlag) *workspace.Network {
-	if !egress.set && !ports.set {
+// buildNetwork is the default network the build's flags name: nil when none was given,
+// either alone the other half empty, and empty a network of nothing, never none.
+func buildNetwork(egress egressFlag, ports portsFlag, empty bool) *workspace.Network {
+	if !egress.set && !ports.set && !empty {
 		return nil
 	}
 
