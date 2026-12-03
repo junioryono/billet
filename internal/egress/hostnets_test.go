@@ -3,6 +3,8 @@ package egress
 import (
 	"errors"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -53,6 +55,16 @@ func TestAWorkspaceIsAttachedOnlyOnceItsHostsNetworksAreKnown(t *testing.T) {
 		if slices.ContainsFunc(f.allScripts(), func(s string) bool { return strings.Contains(s, "job_"+guestKey) }) {
 			t.Errorf("%s: a workspace whose host's networks are unknown was given rules", name)
 		}
+	}
+
+	// A BRIDGE GUEST NEEDS NONE OF ITS ROUTES: one this node cannot read stops no listed job.
+	f := newFakeNft()
+	h := aHost(t, f)
+	h.routes = func() ([]netip.Prefix, error) { return nil, errors.New("netlink is busy") }
+	h.Prepare(t.Context())
+
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Errorf("a listed bridge guest was refused for routes it does not need: %v", err)
 	}
 }
 
@@ -201,6 +213,209 @@ func TestAWorkspacesRecordFoundOnABridgeIsNotInstalledThere(t *testing.T) {
 		if strings.Contains(s, "add rule bridge billet_egress job_"+guestKey+" ip daddr @cidr_"+guestKey) {
 			t.Errorf("a workspace's list was installed on a bridge guest's chain:\n%s", s)
 		}
+	}
+
+	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add element inet billet_egress_routed guests "+
+		"{ \"bw-7\" : jump job_"+guestKey+" }") {
+		t.Errorf("the interface the workspace's record names was not closed:\n%s", strings.Join(f.allScripts(), "\n"))
+	}
+}
+
+// SO IS ONE WITH NO DENY LIST: a limited workspace's record found on a bridge's dispatch is never
+// served as a bridge guest, whose rules carry none of a workspace's refusal.
+func TestALimitedWorkspacesRecordFoundOnABridgeIsNotServedThere(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+
+	h := aHost(t, f)
+	keepFile(t, h, aWorkspace(), listed(t, "example.com"))
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if file, err := h.readFile(guestKey); err != nil || file.Kind != Routed {
+		t.Errorf("a limited workspace's record found on a bridge reads as %+v (%v), want it as it was", file, err)
+	}
+
+	for _, s := range f.allScripts() {
+		if strings.Contains(s, "ip daddr @allow_"+guestKey+" accept") && strings.Contains(s, "bridge billet_egress") {
+			t.Errorf("a limited workspace was served as a bridge guest:\n%s", s)
+		}
+	}
+}
+
+// AN UNCERTAIN WRITE KEEPS EVERY NETWORK EITHER SET OF RULES REFUSED (#1320): nft may have taken a
+// rewrite for a network the host joined, so a repair made while the networks cannot be read
+// refuses that network too.
+func TestAnUncertainWriteKeepsEveryNetworkEitherRefused(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu     sync.Mutex
+		routes []netip.Prefix
+		failed bool
+	)
+
+	f := newFakeNft()
+	h := aHost(t, f)
+	h.routes = func() ([]netip.Prefix, error) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if failed {
+			return nil, errors.New("netlink is busy")
+		}
+
+		return slices.Clone(routes), nil
+	}
+	h.Prepare(t.Context())
+
+	if err := h.Attach(t.Context(), aWorkspace(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	local, err := h.networks()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.mu.Lock()
+	f.tableListing = workspaceListing(h.live[guestKey].binding(local))
+	f.refuse = func(script string, _ []string) error {
+		if strings.Contains(script, "203.0.114.0/24") {
+			return errors.New("nft: exit status 1")
+		}
+
+		return nil
+	}
+	f.mu.Unlock()
+
+	mu.Lock()
+	routes = []netip.Prefix{netip.MustParsePrefix("203.0.114.0/24")}
+	mu.Unlock()
+
+	h.verify(t.Context())
+
+	// A FLUSH, WITH THE NETWORKS UNREAD.
+	f.mu.Lock()
+	f.refuse = nil
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+	f.mu.Unlock()
+
+	mu.Lock()
+	failed = true
+	mu.Unlock()
+
+	before := len(f.allScripts())
+	h.verify(t.Context())
+
+	scripts := f.allScripts()
+	if len(scripts) == before {
+		t.Fatal("rules a flush took were not put back")
+	}
+
+	if last := scripts[len(scripts)-1]; !slices.Contains(refusedRanges(t, last, guestKey),
+		netip.MustParsePrefix("203.0.114.0/24")) {
+		t.Errorf("a repair after an uncertain write does not refuse the network it may have written:\n%s", last)
+	}
+}
+
+// A REPAIR IS WRITTEN FROM THE SWEEP'S OWN READ, never a second one that may fail and fall back to
+// networks older than what the sweep saw (#1320).
+func TestARepairIsWrittenFromTheSweepsOwnRead(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu    sync.Mutex
+		reads int
+		armed bool
+	)
+
+	f := newFakeNft()
+	h := aHost(t, f)
+	h.routes = func() ([]netip.Prefix, error) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if !armed {
+			return nil, nil
+		}
+
+		reads++
+		if reads > 1 {
+			return nil, errors.New("netlink is busy")
+		}
+
+		return []netip.Prefix{netip.MustParsePrefix("203.0.114.0/24")}, nil
+	}
+	h.Prepare(t.Context())
+
+	if err := h.Attach(t.Context(), aWorkspace(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	f.mu.Lock()
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+	f.mu.Unlock()
+
+	mu.Lock()
+	armed = true
+	mu.Unlock()
+
+	before := len(f.allScripts())
+	h.verify(t.Context())
+
+	scripts := f.allScripts()
+	if len(scripts) == before {
+		t.Fatal("rules a flush took were not put back")
+	}
+
+	if last := scripts[len(scripts)-1]; !slices.Contains(refusedRanges(t, last, guestKey),
+		netip.MustParsePrefix("203.0.114.0/24")) {
+		t.Errorf("a repair does not refuse the network the sweep read:\n%s", last)
+	}
+}
+
+// A LISTED GUEST WHOSE RECORD'S POLICY NO LONGER READS IS CLOSED BY WHAT ITS RECORD NAMES OF IT,
+// AND BOOKED (#1320): its drop needs only its key, interface and kind, and comes off once it has
+// gone.
+func TestAListedGuestWhosePolicyNoLongerReadsIsClosedAndBooked(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := aHost(t, f)
+
+	// A DENY LIST COVERING ITS STORAGE NETWORK, which this billet refuses to make.
+	raw := `{"schema":3,"key":"` + guestKey + `","interface":"bw-7","kind":"routed","network":"bw-7",` +
+		`"listed":true,"allow":["example.com"],"storage":["10.70.1.0/24"],"mark":0,"gateway":"127.0.0.1/30",` +
+		`"upstream":"127.0.0.1:5353","deny":["10.70.0.0/16"]}`
+	if err := os.MkdirAll(h.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(h.stateDir, guestKey+recordSuffix), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.readFile(guestKey); err != nil {
+		t.Fatalf("the record does not read, so this tests the wrong refusal: %v", err)
+	}
+
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add rule inet billet_egress_routed job_"+guestKey+
+		" drop") {
+		t.Errorf("a listed workspace whose policy no longer reads was not closed:\n%s", strings.Join(f.allScripts(), "\n"))
+	}
+
+	h.mu.Lock()
+	_, booked := h.orphanMarks[guestKey]
+	h.mu.Unlock()
+
+	if !booked {
+		t.Error("the drop is on nobody's books, so nothing takes it off once the guest has gone")
 	}
 }
 
@@ -365,8 +580,35 @@ func TestARewriteWhoseRefusalCannotBeMadeWritesNothing(t *testing.T) {
 	h.verify(t.Context())
 
 	for _, s := range f.allScripts()[before:] {
-		if strings.Contains(s, "job_"+guestKey) && !strings.Contains(s, "203.0.113.7/32") {
-			t.Errorf("a rewrite whose refusal could not be made wrote rules without the deny list:\n%s", s)
+		if strings.Contains(s, "job_"+guestKey) {
+			t.Errorf("a rewrite whose refusal could not be made changed the workspace's rules:\n%s", s)
 		}
+	}
+}
+
+// A WORKSPACE WHOSE RECORD CANNOT BE READ AND WHOSE DENY CHAIN IS GONE IS CLOSED WHOLE (#1320):
+// nothing says it was not a public one.
+func TestAWorkspaceWhoseRecordCannotBeReadIsClosedWhole(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	f.routedGuests = `{"nftables":[{"map":{"elem":[["bw-7",{"jump":{"target":"job_` + guestKey + `"}}]]}}]}`
+	f.jobs = `{"nftables":[{"map":{"elem":[[2984706057,{"jump":{"target":"dns_` + guestKey + `"}}]]}}]}`
+
+	h := aHost(t, f)
+	if err := os.MkdirAll(h.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(h.stateDir, guestKey+recordSuffix), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add rule inet billet_egress_routed job_"+guestKey+
+		" drop") {
+		t.Errorf("a workspace whose record cannot be read was not closed whole:\n%s", strings.Join(f.allScripts(), "\n"))
 	}
 }

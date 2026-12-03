@@ -84,6 +84,10 @@ func (k Kind) table() string {
 	return bridgeTable
 }
 
+// closeLostBound bounds the drop of a guest that lost its rules, which runs past its caller's
+// cancellation.
+const closeLostBound = 15 * time.Second
+
 // keyRe and ifaceRe keep what is rendered into a script to what is safe there:
 // the key is an instance's name and the interface a device billet allocated, but
 // the rule is the shape, never that the caller is careful.

@@ -516,9 +516,12 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 
 	c.homeUnanswered(ctx, ws.ID, cmp, sent)
 
+	// ONLY TO A PROCESS AT THE WORKSPACES' WIRE, read again at its dispatch: one gone older since
+	// the suspend began would stop the VMM into a generation no host it may run on resumes, so the
+	// suspend waits, the workspace running, until the process is one at it.
 	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, nodeapi.WorkspaceCommand{
 		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Generation: gen.ID, Home: sent,
-	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
+	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: alloc.WorkspaceWireVersion})
 	if err != nil {
 		return err
 	}

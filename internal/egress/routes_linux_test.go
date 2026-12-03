@@ -144,9 +144,27 @@ func TestARouteDumpThatCannotBeReadWholeIsCouldNotTell(t *testing.T) {
 
 			return m
 		}(), "refused"},
+		"an end with an error": {append(slices.Clone(link), doneWith(-4)...), "ended its list"},
+		"an overrun":           {append(slices.Clone(link), routeMessage(syscall.NLMSG_OVERRUN, 0, 0, 0, 0, 0)...), "overran"},
+		"past its end":         {slices.Concat(link, done(), route("10.9.0.0", 16, 254)), "past its end"},
+		"a gateway of no width": {append(route("10.9.0.0", 16, 254, routeAttr(syscall.RTA_GATEWAY, nil)), done()...),
+			"gateway is not an IPv4 address"},
+		"a via that does not read": {append(route("10.9.0.0", 16, 254, routeAttr(rtaVia, []byte{2, 0, 1})), done()...),
+			"via does not read"},
+		"a bad hop after a direct one": {append(route("10.9.0.0", 16, 254, routeAttr(syscall.RTA_MULTIPATH,
+			append(hop(), hop(routeAttr(syscall.RTA_GATEWAY, []byte{1, 2}))...))), done()...),
+			"gateway is not an IPv4 address"},
 	} {
 		if got, err := parseRouteDump(c.dump); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: read as %v (%v), want refused saying %q", name, got, err, c.want)
 		}
 	}
+}
+
+// doneWith is a dump's end carrying status.
+func doneWith(status int32) []byte {
+	h := done()
+	binary.NativeEndian.PutUint32(h[syscall.NLMSG_HDRLEN:], uint32(status))
+
+	return h
 }

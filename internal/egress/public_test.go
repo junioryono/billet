@@ -318,8 +318,24 @@ func TestAPublicGuestsRecordIsReadStrictly(t *testing.T) {
 		t.Fatal("the record has changed, so this edit tests nothing")
 	}
 
-	if _, err := parseRecord([]byte(unknown), guestKey); err == nil || !strings.Contains(err.Error(), "unknown field") {
+	if _, err := parseRecord([]byte(unknown), guestKey); err == nil || !strings.Contains(err.Error(),
+		"a field \"denny\" it does not have") {
 		t.Errorf("a schema 3 record with a field it does not have answered %v, want refused", err)
+	}
+
+	// TWICE, OR SPELLED IN ANOTHER CASE: encoding/json takes the last of two, and any case.
+	for name, edit := range map[string]string{
+		"twice":        `"public":true,"listed":true`,
+		"another case": `"Public":true`,
+	} {
+		bad := strings.Replace(string(encode(good)), `"public":true`, edit, 1)
+		if bad == string(encode(good)) {
+			t.Fatalf("%s: the record has changed, so this edit tests nothing", name)
+		}
+
+		if _, err := parseRecord([]byte(bad), guestKey); err == nil {
+			t.Errorf("%s: a schema 3 record was read", name)
+		}
 	}
 
 	unparsed := good
