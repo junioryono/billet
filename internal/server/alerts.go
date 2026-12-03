@@ -1006,7 +1006,12 @@ func (s *Server) deliverAlertsOnce(ctx context.Context, name string, sender *ale
 				s.log.Warn("could not record a failed alert notice; trying again", "destination", name, "error", err)
 			}
 		default:
-			ended := now.Add(time.Since(began))
+			elapsed := time.Since
+			if s.alertElapsed != nil {
+				elapsed = s.alertElapsed
+			}
+
+			ended := now.Add(elapsed(began))
 			if err := s.alloc.RetryAlertNotice(ctx, notice.ID, ended.Add(first<<notice.Attempts),
 				alertFailureText(err)); err != nil {
 				s.log.Warn("could not record a failed try of an alert notice; trying again", "destination", name,

@@ -1581,6 +1581,13 @@ func TestADeliveryIsBoundedAndSpaced(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// EACH PASS TAKES TWO SECONDS, on the test's word rather than the runner's: a try's
+	// wait is counted from when it ended, two seconds after the pass's clock, so every
+	// instant below is exact however loaded the runner is.
+	const pass = 2 * time.Second
+
+	r.s.alertElapsed = func(time.Time) time.Duration { return pass }
+
 	wait := alertRetryFirst
 	for try := int32(1); try <= alertMaxAttempts; try++ {
 		r.s.deliverAlertsOnce(t.Context(), "hook", dest, r.now)
@@ -1588,16 +1595,20 @@ func TestADeliveryIsBoundedAndSpaced(t *testing.T) {
 			t.Fatalf("after try %d: %d requests", try, got)
 		}
 
-		// NOT AGAIN UNTIL ITS WAIT HAS PASSED.
-		if try < alertMaxAttempts {
-			r.s.deliverAlertsOnce(t.Context(), "hook", dest, r.now.Add(wait-time.Second))
-			if got := tries.Load(); got != try {
-				t.Errorf("after try %d a second request came inside its wait of %s", try, wait)
-			}
+		if try == alertMaxAttempts {
+			break
 		}
 
-		// A SECOND PAST THE WAIT, which is counted from when the try ended.
-		r.now = r.now.Add(wait + time.Second)
+		// DUE A WAIT AFTER THE TRY ENDED, to the nanosecond: not an instant before it, and
+		// at it, the next try.
+		due := r.now.Add(pass + wait)
+
+		r.s.deliverAlertsOnce(t.Context(), "hook", dest, due.Add(-time.Nanosecond))
+		if got := tries.Load(); got != try {
+			t.Fatalf("after try %d a request came a nanosecond inside its wait of %s after the try ended", try, wait)
+		}
+
+		r.now = due
 		wait *= 2
 	}
 
