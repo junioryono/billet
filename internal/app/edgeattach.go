@@ -52,6 +52,8 @@ var (
 		Message: "this workspace's owner was never recorded by GitHub's ids, so it has no terminal"}
 	refuseAttachNotProved = &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden,
 		Message: "GitHub no longer lets you write to this workspace's repository"}
+	refuseAttachOwnerNotProved = &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden,
+		Message: "GitHub no longer lets this workspace's owner write to its repository, so it gives nobody a terminal"}
 	refuseAttachUnproved = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
 		Message: "GitHub could not be asked just now; try again"}
 	refuseAttachUnread = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
@@ -95,7 +97,7 @@ func (e *edgeAttach) Open(ctx context.Context, g *webauth.Grant, id string) (*ed
 		return nil, refuseAttachNoWire
 	}
 
-	if refused := e.prove(ctx, ws); refused != nil {
+	if refused := e.prove(ctx, ws, !access.Owner()); refused != nil {
 		return nil, refused
 	}
 
@@ -223,7 +225,7 @@ func (e *edgeAttach) Recheck(ctx context.Context, g *webauth.Grant, id string) *
 
 	ws := access.Workspace
 
-	if refused := e.prove(ctx, ws); refused != nil {
+	if refused := e.prove(ctx, ws, !access.Owner()); refused != nil {
 		return refused
 	}
 
@@ -236,8 +238,9 @@ func (e *edgeAttach) Recheck(ctx context.Context, g *webauth.Grant, id string) *
 
 // prove asks GitHub, by ws's recorded ids, whether its owner may still write to it, and
 // words its answer as a create's is (workspaceRefusal): GitHub's no, or no App that
-// reaches the repository, is forbidden; GitHub not answering is could-not-tell.
-func (e *edgeAttach) prove(ctx context.Context, ws workspace.Workspace) *api.Refusal {
+// reaches the repository, is forbidden; GitHub not answering is could-not-tell. shared
+// says a collaborator asked (#1322), who is told it is the owner GitHub refused.
+func (e *edgeAttach) prove(ctx context.Context, ws workspace.Workspace, shared bool) *api.Refusal {
 	err := e.prover.ProveOwner(ctx, ws, "attach to")
 
 	switch {
@@ -245,6 +248,8 @@ func (e *edgeAttach) prove(ctx context.Context, ws workspace.Workspace) *api.Ref
 		return nil
 	case errors.Is(err, workspacectl.ErrNoWriteProof):
 		return refuseAttachNoProof
+	case errors.Is(err, workspacectl.ErrNotProved) && errors.Is(err, github.ErrNoWriteAccess) && shared:
+		return refuseAttachOwnerNotProved
 	case errors.Is(err, workspacectl.ErrNotProved) && errors.Is(err, github.ErrNoWriteAccess):
 		return refuseAttachNotProved
 	case errors.Is(err, workspacectl.ErrNotProved) && (errors.Is(err, github.ErrNotCovered) ||

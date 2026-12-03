@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/webauth"
 	"github.com/junioryono/billet/internal/workspace"
+	"github.com/junioryono/billet/internal/workspacectl"
 )
 
 // hubotGrant is GitHub user 2002's session grant, which sees acme.
@@ -284,4 +286,25 @@ func (g *granteeAccess) ProveReader(context.Context, string, alloc.ProvedOwner) 
 
 func (g *granteeAccess) ResolveGrantee(context.Context, string, string) (int64, error) {
 	return 2002, g.err
+}
+
+// A COLLABORATOR'S TERMINAL NEEDS THE OWNER'S PROOF TOO, and is told it is the owner GitHub
+// refused: a terminal reaches what the owner's credentials reach.
+func TestACollaboratorIsToldWhenTheOwnerLostWrite(t *testing.T) {
+	t.Parallel()
+
+	a, _ := anAttach(attachProver{err: fmt.Errorf("%w: %w", workspacectl.ErrNotProved, github.ErrNoWriteAccess)},
+		&attachStreams{})
+	a.ops = api.NewWorkspaceOps(attachWorkspaces{ws: aRunningPreviewWorkspace(),
+		shares: hubotShare(workspace.RoleCollaborator), writers: map[int64]bool{2002: true}})
+
+	_, refused := a.Open(t.Context(), hubotGrant(t), previewWS)
+	if refused != refuseAttachOwnerNotProved {
+		t.Errorf("a collaborator whose owner lost write answered %+v, want the owner's refusal", refused)
+	}
+
+	_, refused = a.Open(t.Context(), theOwner(t), previewWS)
+	if refused != refuseAttachNotProved {
+		t.Errorf("an owner who lost write answered %+v, want their own refusal", refused)
+	}
 }
