@@ -619,8 +619,8 @@ func TestABootThatCannotBeReadKillsNothing(t *testing.T) {
 
 	h.p.bootIDPath = filepath.Join(t.TempDir(), "missing")
 
-	if _, err := h.p.Destroy(t.Context(), theInstance); err == nil {
-		t.Fatal("a Destroy that could not record its cgroup succeeded")
+	if _, err := h.p.Destroy(t.Context(), theInstance); !errors.Is(err, errBootUnknown) {
+		t.Fatalf("Destroy with this boot's id unread = %v, want held for it", err)
 	}
 
 	h.mu.Lock()
@@ -842,6 +842,17 @@ func TestAnEmptyCgroupIsRecordedForARetryAfterABoot(t *testing.T) {
 		t.Fatal("a Destroy whose discard failed succeeded")
 	}
 
+	// PUBLISHED BY THE STOP THAT FOUND IT EMPTIED, so the retry below reads the published record,
+	// not the claim's pending one.
+	j := h.p.jailFor(theInstance)
+	if marked, sameBoot, err := h.p.cgroupMark(j); err != nil || !marked || !sameBoot {
+		t.Fatalf("the emptied cgroup's record = marked %t, this boot %t, %v, want published", marked, sameBoot, err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(j.dir(), pendingCgroupFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the claim's pending record is still there: %v", err)
+	}
+
 	// THE BOOT: the cgroup gone, another boot id, and a pid file that says nothing usable.
 	h.mu.Lock()
 	delete(h.cgroups, theInstance)
@@ -964,8 +975,25 @@ func TestALaunchIsRefusedWithoutWhatItsStopNeeds(t *testing.T) {
 	t.Run("no boot id", func(t *testing.T) {
 		t.Parallel()
 
-		h := newHarness(t)
+		var owners int
+
+		h := newHarness(t, withDurability(
+			func(f *os.File) error {
+				if filepath.Base(f.Name()) == "billet-owner" {
+					owners++
+				}
+
+				return f.Sync()
+			},
+			syncTestDirectory,
+		))
 		h.p.bootIDPath = filepath.Join(t.TempDir(), "missing")
+
+		t.Cleanup(func() {
+			if owners != 0 {
+				t.Errorf("a launch refused before its claim wrote %d owner markers", owners)
+			}
+		})
 
 		if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || !strings.Contains(err.Error(), "boot") {
 			t.Fatalf("a launch with no boot id to record = %v, want refused", err)
@@ -1021,6 +1049,12 @@ func TestARecordOfAnotherBootBesideALiveCgroupKillsNothing(t *testing.T) {
 			h.launch(t)
 
 			j := h.p.jailFor(theInstance)
+			for _, file := range []string{hadCgroupFile, pendingCgroupFile} {
+				if err := os.Remove(filepath.Join(j.dir(), file)); err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+			}
+
 			for file, boot := range records {
 				if err := os.WriteFile(filepath.Join(j.dir(), file), []byte(boot+"\n"), 0o600); err != nil {
 					t.Fatal(err)
@@ -1307,8 +1341,28 @@ func TestARecordOfAnotherBootBesideAnEmptiedCgroupHolds(t *testing.T) {
 func TestAClaimCutShortBeforeItsRecordHoldsNothing(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t)
+	var visibleUnsynced bool
+
+	h := newHarness(t, withDurability(
+		func(f *os.File) error {
+			// THE STAGED RECORD IS SYNCED WHILE ITS NAME IS STILL ITS OWN.
+			switch filepath.Base(f.Name()) {
+			case pendingCgroupFile + ".new":
+				_, err := os.Lstat(filepath.Join(filepath.Dir(f.Name()), pendingCgroupFile))
+				visibleUnsynced = visibleUnsynced || !errors.Is(err, os.ErrNotExist)
+			case pendingCgroupFile:
+				visibleUnsynced = true
+			}
+
+			return f.Sync()
+		},
+		syncTestDirectory,
+	))
 	h.launch(t)
+
+	if visibleUnsynced {
+		t.Fatal("the claim's record was in place before it was synced")
+	}
 
 	j := h.p.jailFor(theInstance)
 	pending := filepath.Join(j.dir(), pendingCgroupFile)
@@ -1333,5 +1387,95 @@ func TestAClaimCutShortBeforeItsRecordHoldsNothing(t *testing.T) {
 
 	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
 		t.Fatalf("Destroy of a jail whose claim was cut short: %v", err)
+	}
+}
+
+// A CGROUP THAT IS THERE BUT NOT PROVED THIS JAIL'S IS NEITHER KILLED NOR RELEASED (#1392): a
+// record that is not a regular file, a claim cut short (which started no VMM), or this boot's id
+// unread beside an emptied cgroup rule nothing out.
+func TestACgroupNotProvedThisJailsIsNeitherKilledNorReleased(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		setup     func(t *testing.T, h *harness, j jail)
+		populated bool
+	}{
+		"a record that is not a regular file": {populated: true, setup: func(t *testing.T, _ *harness, j jail) {
+			t.Helper()
+
+			if err := os.Remove(filepath.Join(j.dir(), pendingCgroupFile)); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Mkdir(filepath.Join(j.dir(), hadCgroupFile), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"a claim cut short": {populated: true, setup: func(t *testing.T, _ *harness, j jail) {
+			t.Helper()
+
+			pending := filepath.Join(j.dir(), pendingCgroupFile)
+			if err := os.Rename(pending, pending+".new"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"this boot's id unread beside an emptied cgroup": {setup: func(t *testing.T, h *harness, _ jail) {
+			t.Helper()
+
+			h.p.bootIDPath = filepath.Join(t.TempDir(), "missing")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.launch(t)
+
+			j := h.p.jailFor(theInstance)
+			tc.setup(t, h, j)
+
+			c := &fakeCgroup{populated: tc.populated}
+			h.putCgroup(theInstance, c)
+
+			if _, err := h.p.Destroy(t.Context(), theInstance); !errors.Is(err, errCgroupUnproved) {
+				t.Fatalf("Destroy = %v, want held for a cgroup not proved this jail's", err)
+			}
+
+			h.mu.Lock()
+			kills := c.kills
+			h.mu.Unlock()
+
+			h.disk.mu.Lock()
+			discarded := len(h.disk.discarded)
+			h.disk.mu.Unlock()
+
+			if kills != 0 || discarded != 0 {
+				t.Fatalf("the cgroup was killed %d times and the disk discarded %d times, want neither", kills, discarded)
+			}
+		})
+	}
+}
+
+// BOTH RECORDS BESIDE A CGROUP THAT IS NOT THERE ARE COULD-NOT-TELL (#1392): no rename leaves
+// them, so neither is believed.
+func TestBothCgroupRecordsBesideNoCgroupHold(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	j := h.p.jailFor(theInstance)
+	if err := os.WriteFile(filepath.Join(j.dir(), hadCgroupFile), []byte(anotherBoot+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{j.pidFile(), j.socket()} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); !errors.Is(err, errBootContradiction) {
+		t.Fatalf("Destroy beside both records = %v, want held", err)
 	}
 }

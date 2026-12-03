@@ -534,6 +534,20 @@ func TestADirectoryUnderTheSocketsNameGoesBeforeThePidFile(t *testing.T) {
 func TestAJailsRemovalTakesTheCgroupRecordsBeforeItsOwnership(t *testing.T) {
 	t.Parallel()
 
+	for _, record := range []string{hadCgroupFile, pendingCgroupFile} {
+		t.Run(record, func(t *testing.T) {
+			t.Parallel()
+
+			removalKeepsOwnershipPast(t, record)
+		})
+	}
+}
+
+// removalKeepsOwnershipPast removes a jail whose record will not go and requires its ownership
+// still there, and the removal's refusal to name that record.
+func removalKeepsOwnershipPast(t *testing.T, record string) {
+	t.Helper()
+
 	j := jail{base: t.TempDir(), execName: "firecracker", id: theInstance}
 
 	if err := os.MkdirAll(j.root(), 0o700); err != nil {
@@ -547,12 +561,12 @@ func TestAJailsRemovalTakesTheCgroupRecordsBeforeItsOwnership(t *testing.T) {
 	}
 
 	// A RECORD THAT WILL NOT GO: a directory, not empty, under its name.
-	if err := os.MkdirAll(filepath.Join(j.dir(), hadCgroupFile, "held"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(j.dir(), record, "held"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := j.remove(); err == nil {
-		t.Fatal("a removal whose cgroup record would not go succeeded")
+	if err := j.remove(); err == nil || !strings.Contains(err.Error(), record) {
+		t.Fatalf("a removal whose cgroup record would not go = %v, want refused naming it", err)
 	}
 
 	for _, path := range []string{j.ownerFile(), j.resourceFile()} {

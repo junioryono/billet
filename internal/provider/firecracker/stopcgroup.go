@@ -303,102 +303,131 @@ func (p *Provider) writeCgroupPending(j jail) error {
 	return nil
 }
 
-// cgroupMark reads j's hadCgroupFile: whether billet found j's VMM's cgroup, and if it did,
-// whether that was in this boot. None is no cgroup found; one that cannot be read, is not a
-// regular file, or holds anything but a boot id is could-not-tell.
+// cgroupMark reads j's records for a cgroup that is not there: whether billet found its VMM's
+// cgroup, or claimed the jail, in a boot, and whether that was this boot. Neither record is no
+// cgroup found, which needs no boot read; one that cannot be read, is not a regular file, or
+// holds anything but a boot id, and both at once (which no rename leaves), are could-not-tell.
 //
 // WITH NONE PUBLISHED, THE CLAIM'S PENDING RECORD SPEAKS FOR AN EARLIER BOOT: the launch that
 // claims a jail is the one that starts its VMM, so a jail claimed in an earlier boot had its
 // VMM in that boot, and it went with it, as one recorded there did. One claimed in this boot
 // with no cgroup found is no cgroup found.
 func (p *Provider) cgroupMark(j jail) (bool, bool, error) {
+	recorded, finalErr := readJailBoot(filepath.Join(j.dir(), hadCgroupFile))
+	claimed, pendingErr := readJailBoot(filepath.Join(j.dir(), pendingCgroupFile))
+
+	for _, err := range []error{finalErr, pendingErr} {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, false, fmt.Errorf("firecracker: read whether the microVM %s had a cgroup: %w", j.id, err)
+		}
+	}
+
+	final, pending := finalErr == nil, pendingErr == nil
+
+	switch {
+	case !final && !pending:
+		return false, false, nil
+	case final && pending:
+		return false, false, fmt.Errorf("firecracker: the microVM %s has both cgroup records: %w", j.id,
+			errBootContradiction)
+	}
+
 	now, err := p.bootID()
 	if err != nil {
 		return false, false, err
 	}
 
-	recorded, err := readJailBoot(filepath.Join(j.dir(), hadCgroupFile))
-	if err == nil {
+	if final {
 		return true, recorded == now, nil
 	}
 
-	if !errors.Is(err, os.ErrNotExist) {
-		return false, false, fmt.Errorf("firecracker: read whether the microVM %s had a cgroup: %w", j.id, err)
-	}
-
-	claimed, err := readJailBoot(filepath.Join(j.dir(), pendingCgroupFile))
-
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return false, false, nil
-	case err != nil:
-		return false, false, fmt.Errorf("firecracker: read the boot the microVM %s was claimed in: %w", j.id, err)
-	case claimed == now:
+	if claimed == now {
 		return false, false, nil
 	}
 
 	return true, false, nil
 }
 
+// errCgroupUnproved is a cgroup that is there but not proved this jail's VMM's: its records,
+// or this boot's id, could not be read, or they say another boot, or a claim cut short started
+// no VMM. Nothing in it is this teardown's to kill, and its release holds.
+var errCgroupUnproved = errors.New("the cgroup is not proved this jail's microVM's")
+
 // errBootUnknown is this boot's id unread: whether a record beside a cgroup is a contradiction
 // could not be told.
 var errBootUnknown = errors.New("this boot's id could not be read")
 
 // errBootContradiction is a record of another boot beside a cgroup that is there: the cgroup is
-// not this jail's VMM's, whose launch made the claim in the boot it ran in, so nothing in it is
-// this teardown's to kill.
+// not this jail's VMM's, whose launch made the claim in the boot it ran in; another jail of the
+// same id under another chroot base resolves to the same cgroup.
 var errBootContradiction = errors.New("its cgroup is there and its jail was claimed or recorded in another boot")
 
-// markCgroup records in j's directory that billet found its VMM's cgroup in this boot, durably,
-// before anything is killed:
-//   - already recorded in this boot, it is synced again, since a publication whose directory
-//     sync failed is visible and not yet durable;
-//   - otherwise the claim's pending record, of this boot, is renamed into place;
-//   - a jail from before the claim made one gets a record installed whole.
-//
-// A record or a pending one of another boot, while the cgroup is there, is a contradiction:
-// the VMM the cgroup holds was started in this boot, by the launch that made the claim.
-func (p *Provider) markCgroup(j jail) error {
-	boot, err := p.bootID()
-	if err != nil {
-		return fmt.Errorf("firecracker: record that the microVM %s has a cgroup: %w", j.id, err)
+// checkCgroupRecords proves j's records name this boot beside a cgroup that is there, and says
+// which there is: published, pending, or neither (a jail from before the claim made one).
+// Anything else is errCgroupUnproved.
+func (p *Provider) checkCgroupRecords(j jail) (string, bool, bool, error) {
+	unproved := func(err error) (string, bool, bool, error) {
+		return "", false, false, fmt.Errorf("firecracker: the microVM %s: %w", j.id,
+			errors.Join(errCgroupUnproved, err))
 	}
 
-	final, pending := filepath.Join(j.dir(), hadCgroupFile), filepath.Join(j.dir(), pendingCgroupFile)
+	boot, err := p.bootID()
+	if err != nil {
+		return unproved(err)
+	}
 
-	recorded, err := readJailBoot(final)
+	recorded, finalErr := readJailBoot(filepath.Join(j.dir(), hadCgroupFile))
+	claimed, pendingErr := readJailBoot(filepath.Join(j.dir(), pendingCgroupFile))
+	_, stagedErr := os.Lstat(filepath.Join(j.dir(), pendingCgroupFile+".new"))
+
+	for _, err := range []error{finalErr, pendingErr, stagedErr} {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return unproved(fmt.Errorf("read its cgroup records: %w", err))
+		}
+	}
+
+	final, pending, staged := finalErr == nil, pendingErr == nil, stagedErr == nil
 
 	switch {
-	case err == nil && recorded == boot:
-		// A PENDING RECORD BESIDE A PUBLISHED ONE IS NOT A STATE A RENAME LEAVES.
-		if _, err := os.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("firecracker: the microVM %s's cgroup records are both there, or could not be "+
-				"told apart: %w", j.id, errors.Join(err, errBootContradiction))
+	case final && pending, final && recorded != boot, pending && claimed != boot:
+		return unproved(errBootContradiction)
+	case staged && !final && !pending:
+		// A CLAIM CUT SHORT before its record was in place started no VMM, so the cgroup is
+		// not one this jail's launch made.
+		return unproved(fmt.Errorf("its claim was cut short: %w", errBootContradiction))
+	}
+
+	return boot, final, pending, nil
+}
+
+// markCgroup records in j's directory that billet found its VMM's cgroup in this boot, durably,
+// before anything is killed, once checkCgroupRecords proves the cgroup this jail's:
+//   - already recorded in this boot, it is synced again, since a publication whose directory
+//     sync failed is visible and not yet durable;
+//   - otherwise the claim's pending record is renamed into place;
+//   - a jail from before the claim made one gets a record installed whole.
+//
+// An error wrapping errCgroupUnproved is a cgroup not proved this jail's; any other is a record
+// that could not be published, of a cgroup that is.
+func (p *Provider) markCgroup(j jail) error {
+	boot, final, pending, err := p.checkCgroupRecords(j)
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case final:
+	case pending:
+		if err := os.Rename(filepath.Join(j.dir(), pendingCgroupFile), filepath.Join(j.dir(), hadCgroupFile)); err != nil {
+			return fmt.Errorf("firecracker: record that the microVM %s has a cgroup: %w", j.id, err)
 		}
-	case err == nil:
-		return fmt.Errorf("firecracker: the microVM %s: %w", j.id, errBootContradiction)
-	case !errors.Is(err, os.ErrNotExist):
-		return fmt.Errorf("firecracker: read whether the microVM %s had a cgroup: %w", j.id, err)
 	default:
-		claimed, err := readJailBoot(pending)
+		if _, err := (durablefile.Installer{}).Install(j.dir(), hadCgroupFile, 0o600, func(w io.Writer) error {
+			_, err := io.WriteString(w, boot+"\n")
 
-		switch {
-		case err == nil && claimed == boot:
-			if err := os.Rename(pending, final); err != nil {
-				return fmt.Errorf("firecracker: record that the microVM %s has a cgroup: %w", j.id, err)
-			}
-		case err == nil:
-			return fmt.Errorf("firecracker: the microVM %s: %w", j.id, errBootContradiction)
-		case !errors.Is(err, os.ErrNotExist):
-			return fmt.Errorf("firecracker: read the boot the microVM %s was claimed in: %w", j.id, err)
-		default:
-			if _, err := (durablefile.Installer{}).Install(j.dir(), hadCgroupFile, 0o600, func(w io.Writer) error {
-				_, err := io.WriteString(w, boot+"\n")
-
-				return err
-			}); err != nil {
-				return fmt.Errorf("firecracker: record that the microVM %s has a cgroup: %w", j.id, err)
-			}
+			return err
+		}); err != nil {
+			return fmt.Errorf("firecracker: record that the microVM %s has a cgroup: %w", j.id, err)
 		}
 	}
 
@@ -524,8 +553,9 @@ func (p *Provider) stopVMMByCgroup(ctx context.Context, j jail, observe bool, st
 		// takes the cgroup, does not fall back to a pid file the VMM left. The VMM is proved
 		// gone in this boot already, so a record that cannot be made (a filesystem the VMM
 		// filled) is only said, never a hold, which would keep the jail that holds the room for
-		// ever; the claim's own record still speaks for its boot. A contradiction holds.
-		if err := p.markCgroup(j); errors.Is(err, errBootContradiction) {
+		// ever; the claim's own record still speaks for its boot. A cgroup not proved this
+		// jail's holds.
+		if err := p.markCgroup(j); errors.Is(err, errCgroupUnproved) {
 			return err
 		} else if err != nil {
 			p.log.Warn("could not record that this microVM's cgroup was found emptied; a teardown retried "+
@@ -552,9 +582,10 @@ func (p *Provider) stopVMMByCgroup(ctx context.Context, j jail, observe bool, st
 	// EXCEPT A CONTRADICTION, which says the cgroup is not this jail's VMM's: another jail of the
 	// same id under another chroot base resolves to the same cgroup, so nothing is killed.
 	//
-	// AND A BOOT THAT CANNOT BE READ, which rules no contradiction out.
+	// AND ONE NOT PROVED THIS JAIL'S AT ALL: records or a boot that cannot be read rule no
+	// contradiction out.
 	markErr := p.markCgroup(j)
-	if errors.Is(markErr, errBootContradiction) || errors.Is(markErr, errBootUnknown) {
+	if errors.Is(markErr, errCgroupUnproved) {
 		return markErr
 	}
 
