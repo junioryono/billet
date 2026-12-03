@@ -1285,9 +1285,16 @@ func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provi
 			home = &req
 
 			continue
+		case nodeapi.DeliveryGoldenBuildToken:
+			// A GOLDEN BUILD'S TOKEN IS NEVER A WORKSPACE'S (#518): it reaches only the build's
+			// guest, through golden_held, and is revoked before that guest is captured.
+			return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("the %s delivers a golden build's token, which "+
+				"only a golden build's hold is given", kind)
+		case nodeapi.DeliveryRepositoryToken:
+		default:
+			return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("a delivery of kind %q, which no workspace takes",
+				d.Kind)
 		}
-
-		// Check admits only the kinds defined, so this is the repository token.
 		if out.RepositoryToken != nil {
 			return provider.WorkspaceDeliveries{}, nil, errors.New("the command delivers two repository tokens")
 		}
