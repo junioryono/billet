@@ -2345,7 +2345,8 @@ configure_git() {
 # its application must never read as its own, and a guest that turns out to be no
 # workspace's keeps none (BILLET_GUEST_WORKSPACE_PREVIEWS writes them). One that cannot
 # be removed ends nothing here, and that block writes over it or says it could not.
-if ! rm -f "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.json" "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.env"; then
+if ! rm -f "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.json" "${BILLET_PREVIEWS_DIR:-/run/billet}/previews.env" \
+	"${BILLET_PREVIEWS_DIR:-/run/billet}/.previews.json.tmp" "${BILLET_PREVIEWS_DIR:-/run/billet}/.previews.env.tmp"; then
 	log "an earlier workspace's preview URLs could not be removed"
 fi
 # NOR WHICH WORKSPACE IT IS BUT THIS ONE'S, for the same reason and as early
@@ -2438,6 +2439,11 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if descriptor_read checkout-dir; then descriptor_checkout=$descriptor_value; else descriptor_ok=0; fi
 	if descriptor_read workspace-name; then descriptor_name=$descriptor_value; fi
 	if descriptor_read golden; then descriptor_golden=$descriptor_value; fi
+	# THE REPOSITORY'S CHECKOUT, lower-cased in ASCII as the host does (strings.ToLower over
+	# GitHub's characters), whatever the shell's locale; none when that cannot be told.
+	if ! descriptor_lower=$(printf '%s' "$descriptor_repository" | LC_ALL=C tr 'A-Z' 'a-z'); then
+		descriptor_lower=
+	fi
 	# THE HOST'S GRAMMAR FOR EACH: an id is 32 lower-case hex digits, a name a DNS label,
 	# a repository owner/name in GitHub's characters, and the checkout the directory
 	# mount_checkout mounted, /work/<owner>/<name> by workspace.CheckoutDir's rule, which is
@@ -2449,7 +2455,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		[[ "$descriptor_checkout" =~ ^/work/[a-z0-9._-]{1,100}/[a-z0-9._-]{1,100}$ ]] &&
 		[[ "$descriptor_checkout/" != */./* && "$descriptor_checkout/" != */../* ]] &&
 		[ -n "$workspace_checkout" ] && [ "$checkout_root$descriptor_checkout" = "$workspace_checkout" ] &&
-		[ "/work/${descriptor_repository,,}" = "$descriptor_checkout" ] &&
+		[ -n "$descriptor_lower" ] && [ "/work/$descriptor_lower" = "$descriptor_checkout" ] &&
 		{ [ -z "$descriptor_name" ] || [[ "$descriptor_name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; } &&
 		{ [ -z "$descriptor_golden" ] || [[ "$descriptor_golden" =~ ^[0-9a-f]{32}$ ]]; } &&
 		[ ! -e "$descriptor_dir/workspace.json" ] && [ ! -L "$descriptor_dir/workspace.json" ] &&
@@ -2566,15 +2572,22 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		remint
 		sleep 5
 	done
-	if ! rm -f "$previews_dir/previews.json" "$previews_dir/previews.env"; then
+	if ! rm -f "$previews_dir/previews.json" "$previews_dir/previews.env" "$previews_dir/.previews.json.tmp" \
+		"$previews_dir/.previews.env.tmp"; then
 		log "an earlier workspace's preview URLs could not be removed"
 	fi
 	if [ "$previews_read" -eq 0 ]; then
 		# ONE VALUE, judged whole and written from: jq's status is its last value's, so a
 		# second value could pass a first that failed. Anchored with \A and \z, since jq's
 		# $ also matches before a final line break. The node holds a URL to the same
-		# expression (provider.previewOriginGrammar).
-		if jq -e -s '
+		# expression (provider.previewOriginGrammar). NOTHING AT ANY NAME THIS WRITES, which
+		# a rename would move a file into and a redirection would follow: what could not be
+		# removed above is written over by nothing.
+		if [ ! -e "$previews_dir/previews.json" ] && [ ! -L "$previews_dir/previews.json" ] &&
+			[ ! -e "$previews_dir/previews.env" ] && [ ! -L "$previews_dir/previews.env" ] &&
+			[ ! -e "$previews_dir/.previews.json.tmp" ] && [ ! -L "$previews_dir/.previews.json.tmp" ] &&
+			[ ! -e "$previews_dir/.previews.env.tmp" ] && [ ! -L "$previews_dir/.previews.env.tmp" ] &&
+			jq -e -s '
 			length == 1 and (.[0] |
 				type == "array" and length <= 64 and
 				all(.[]; type == "object" and keys == ["port", "url"] and
@@ -2592,8 +2605,10 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 			mv -f "$previews_dir/.previews.env.tmp" "$previews_dir/previews.env"; then
 			log "wrote the workspace's preview URLs"
 		else
-			rm -f "$previews_dir/.previews.json.tmp" "$previews_dir/.previews.env.tmp" \
-				"$previews_dir/previews.json" "$previews_dir/previews.env"
+			if ! rm -f "$previews_dir/.previews.json.tmp" "$previews_dir/.previews.env.tmp" \
+				"$previews_dir/previews.json" "$previews_dir/previews.env"; then
+				log "what was written of the preview URLs could not be removed"
+			fi
 			log "the workspace's preview URLs were not written"
 		fi
 	fi

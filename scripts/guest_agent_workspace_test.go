@@ -60,10 +60,12 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		// describes is a host that names the workspace whole (#518), which the guest writes
 		// once its checkout is mounted; every other case names none of it. staleDir is a
 		// directory an earlier workspace left at workspace.json and at previews.env, which no
-		// removal takes.
-		describes, staleDir bool
-		want                []string
-		exit                int
+		// removal takes. rmFailsOnce is a removal of an earlier description that removes it
+		// and still fails. previews is what the metadata says for previews, "" for none.
+		describes, staleDir, rmFailsOnce bool
+		previews                         string
+		want                             []string
+		exit                             int
 	}{
 		{name: "a job's guest", want: []string{"fetch workload", "after"}},
 		{name: "another workload", workload: "job", want: []string{"fetch workload", "after"}},
@@ -179,6 +181,23 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
 				"fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden",
 				"fetch previews"}},
+		{name: "a workspace whose earlier description was removed by a removal that failed", workload: "workspace",
+			describes: true, rmFailsOnce: true, bytes: size, sectors: "67108864", fs: "ext4",
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid",
+				"mount /dev/vdb", "chown runner:runner", "fetch workspace", "fetch repository", "fetch checkout-dir",
+				"fetch workspace-name", "fetch golden", "fetch previews"}},
+		// PREVIEWS OVER WHAT CANNOT BE REMOVED are written nowhere, whatever the host says, and
+		// the branch goes on.
+		{name: "previews beside what cannot be removed", workload: "workspace", describes: true, staleDir: true,
+			previews: `[{"port":3000,"url":"https://p3000.previews.example"}]`, bytes: size, sectors: "67108864",
+			fs: "ext4", want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir",
+				"fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch workspace",
+				"fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden", "fetch previews"}},
+		{name: "previews no guest takes beside what cannot be removed", workload: "workspace", staleDir: true,
+			previews: `not a list`, bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload",
+				"fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
+				"chown runner:runner", "fetch workspace", "fetch repository", "fetch checkout-dir",
+				"fetch workspace-name", "fetch golden", "fetch previews"}},
 		{name: "a git that cannot be told", workload: "workspace", billet: true, gitFails: true, bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"git config --system --replace-all credential.https://github.com.helper",
@@ -223,6 +242,14 @@ remint() {
 	: >"` + filepath.Join(dir, "reminted") + `"
 }
 sleep() { command sleep 0.1; }
+rm() {
+	if [ "$RM_FAILS_ONCE" = 1 ] && [[ "$*" == *workspace.json* ]] && [ ! -e "$RM_FAILED" ]; then
+		: >"$RM_FAILED"
+		command rm "$@"
+		return 1
+	fi
+	command rm "$@"
+}
 checkout_dev=/dev/vdb
 checkout_size="` + sectors + `"
 checkout_root="` + filepath.Join(dir, "root") + `"
@@ -252,6 +279,7 @@ fetch() {
 	repository) value=$WS_REPOSITORY ;;
 	workspace-name) value=$WS_NAME ;;
 	golden) value=$WS_GOLDEN ;;
+	previews) value=$PREVIEWS ;;
 	*) return 3 ;;
 	esac
 	if [ "$value" = "?" ]; then
@@ -378,7 +406,9 @@ echo after >>"$CALLS"
 				cmd.Env = append(cmd.Env, k+"="+v)
 			}
 
-			cmd.Env = append(cmd.Env, "FIRST_READ="+firstRead)
+			cmd.Env = append(cmd.Env, "FIRST_READ="+firstRead, "PREVIEWS="+tc.previews,
+				"RM_FAILS_ONCE="+map[bool]string{false: "0", true: "1"}[tc.rmFailsOnce],
+				"RM_FAILED="+filepath.Join(dir, "rm-failed"))
 
 			out, err := cmd.CombinedOutput()
 
@@ -420,6 +450,14 @@ echo after >>"$CALLS"
 
 			// WHAT NO REMOVAL TAKES IS LEFT AS IT WAS, and nothing of this workspace's written beside it.
 			if tc.staleDir {
+				if entries, err := os.ReadDir(filepath.Join(previewsDir, "previews.env")); err != nil || len(entries) != 1 {
+					t.Errorf("the directory at previews.env became %v (%v)", entries, err)
+				}
+
+				if _, err := os.Lstat(filepath.Join(previewsDir, "previews.json")); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("previews.json was written beside what could not be removed (%v)", err)
+				}
+
 				if entries, err := os.ReadDir(filepath.Join(previewsDir, "workspace.json")); err != nil || len(entries) != 1 {
 					t.Errorf("the directory at workspace.json became %v (%v)", entries, err)
 				}
@@ -438,10 +476,12 @@ echo after >>"$CALLS"
 
 				got, err := os.ReadFile(filepath.Join(previewsDir, name))
 
+				written := tc.describes && !tc.rmFailsOnce
+
 				switch {
-				case !tc.describes && !errors.Is(err, os.ErrNotExist):
+				case !written && !errors.Is(err, os.ErrNotExist):
 					t.Errorf("the agent left %s holding %q (%v)", name, got, err)
-				case tc.describes && (err != nil || !strings.Contains(string(got), "fedcba9876543210fedcba9876543210") ||
+				case written && (err != nil || !strings.Contains(string(got), "fedcba9876543210fedcba9876543210") ||
 					!strings.Contains(string(got), "/work/acme/web")):
 					t.Errorf("the agent wrote %s as %q (%v), want this workspace's", name, got, err)
 				}
