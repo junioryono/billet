@@ -63,9 +63,10 @@ var (
 // mountHome is the receiver's handler of a home (#513): the document parsed strictly,
 // the home mounted at agentauth.HomeMount with the agents' directories in it, given to
 // owner, and the document kept in held, from which an aborted suspend mounts it again
-// (#514). A home whose document could not be kept is refused, since a suspend would
-// unmount what nothing could mount back. Its answers are the guest's own word; nothing of
-// the document is logged.
+// (#514). KEPT BEFORE IT IS MOUNTED, so a home this guest mounted always has its document,
+// whatever stops the receiver between the two; a home whose document could not be kept is
+// refused before anything is mounted, since a suspend would unmount what nothing could
+// mount back. Its answers are the guest's own word; nothing of the document is logged.
 func mountHome(owner agentguest.HomeOwner, held heldHome, log *slog.Logger) func([]byte) guestsecrets.HomeAnswer {
 	return func(document []byte) guestsecrets.HomeAnswer {
 		home, err := agentauth.ParseGuestHome(document)
@@ -75,14 +76,14 @@ func mountHome(owner agentguest.HomeOwner, held heldHome, log *slog.Logger) func
 			return guestsecrets.HomeAnswer{Outcome: guestsecrets.HomeRefused, Reason: guestsecrets.HomeReasonRules}
 		}
 
-		if err := agentguest.MountHome(home, agentauth.HomeMount, owner); err != nil {
-			log.Warn("the owner's home could not be mounted", "home", home, "error", err)
+		if err := held.hold(document); err != nil {
+			log.Warn("the owner's home's document could not be kept for a suspend, so it is not mounted", "error", err)
 
 			return guestsecrets.HomeAnswer{Outcome: guestsecrets.HomeRefused, Reason: guestsecrets.HomeReasonMount}
 		}
 
-		if err := held.hold(document); err != nil {
-			log.Warn("the owner's home was mounted and its document could not be kept for a suspend", "error", err)
+		if err := agentguest.MountHome(home, agentauth.HomeMount, owner); err != nil {
+			log.Warn("the owner's home could not be mounted", "home", home, "error", err)
 
 			return guestsecrets.HomeAnswer{Outcome: guestsecrets.HomeRefused, Reason: guestsecrets.HomeReasonMount}
 		}

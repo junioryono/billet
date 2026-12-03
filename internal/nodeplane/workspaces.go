@@ -406,6 +406,15 @@ func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 		return "resumes its agent's conversation and names none"
 	}
 
+	// A GENERATION'S KEY RIDES A SUSPEND OR A RESUME ALONE (#514), whose floor is the wire
+	// that seals: on any other command it would reach a process that may not know it.
+	// A suspend or a resume without one is the node's to refuse, which it does before it asks
+	// its backend anything.
+	if (body.GenerationKey != nil || body.GenerationKeyID != "") && kind != nodeapi.CommandWorkspaceSuspend &&
+		kind != nodeapi.CommandWorkspaceResume {
+		return "carries a workspace's generation key, and only a suspend or a resume does"
+	}
+
 	switch {
 	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy && kind != nodeapi.CommandWorkspaceDestroySaved &&
 		kind != nodeapi.CommandWorkspaceSuspend:

@@ -1594,6 +1594,8 @@ func (p *Plane) register(
 		capability := negotiatedWorkspaces(req.Workspaces, negotiated)
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = capability.Runs, capability.Builds, capability.Store
 		reg.SuspendsWorkspaces, reg.ForksWorkspaces = capability.Suspends, capability.Forks
+		reg.SaidSuspends = capability.Runs && req.Workspaces != nil && req.Workspaces.Suspends &&
+			negotiated >= nodeapi.VersionWorkspaceSuspends
 		reg.RunsBrowsers = capability.Browsers
 
 		// A WORKSPACE NEVER RUNS WITHOUT ITS OWNER'S HOME (#513): on a deployment whose

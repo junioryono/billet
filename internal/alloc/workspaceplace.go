@@ -2,6 +2,8 @@ package alloc
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/junioryono/billet/internal/config"
@@ -60,12 +62,17 @@ const ContextWireVersion = 68
 // written in the clear (#514).
 const SuspendsWireVersion = 80
 
+// SaidSuspendsWireVersion is the oldest wire at which a node's saying it suspends meant it
+// forks too (nodeapi.VersionWorkspaceSuspends, mirrored and held equal by the wire's
+// tests): below the sealed wire such a node suspends nothing, and still forks.
+const SaidSuspendsWireVersion = 60
+
 // forksWorkspaces is whether reg's node forks a workspace: it runs workspaces and says it
-// suspends one at the suspending wire, or forks one at the forking wire (a backend that
-// suspends forks too).
+// suspends one at the wire that meant forking too, or forks one at the forking wire (a
+// backend that suspends forks too).
 func forksWorkspaces(reg NodeRegistration) bool {
-	return reg.RunsWorkspaces && ((reg.SuspendsWorkspaces && reg.WireVersion >= SuspendsWireVersion) ||
-		(reg.ForksWorkspaces && reg.WireVersion >= ForksWireVersion))
+	return reg.RunsWorkspaces && (((reg.SuspendsWorkspaces || reg.SaidSuspends) &&
+		reg.WireVersion >= SaidSuspendsWireVersion) || (reg.ForksWorkspaces && reg.WireVersion >= ForksWireVersion))
 }
 
 // ForksWireVersion is the oldest wire a registration says it forks at apart from
@@ -101,6 +108,24 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 	}
 
 	return out, nil
+}
+
+// suspensionSealable refuses a suspend on a deployment with no sealing key (#514): its
+// generation is sealed under a key wrapped under one, and nothing is written in the clear,
+// so a suspend recorded without one could never be carried out. Read in the caller's
+// transaction; a sealing key once made is never without a current one.
+func suspensionSealable(ctx context.Context, tx querier) error {
+	_, err := state.ReadQueries(tx).CurrentSealingKey(ctx)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("%w: this deployment has no sealing key to seal a suspension under; make one with "+
+			"billet sealing key init", ErrWorkspaceRefused)
+	case err != nil:
+		return fmt.Errorf("alloc: read the current sealing key: %w", err)
+	}
+
+	return nil
 }
 
 // hostSuspends refuses unless node is a host in contact that said it suspends a

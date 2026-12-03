@@ -2,6 +2,7 @@ package alloc
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/sealing"
@@ -85,9 +86,34 @@ func TestADestroyedWorkspacesGenerationKeyIsShreddedWithIt(t *testing.T) {
 		t.Errorf("another workspace's generation key went with it: %v", err)
 	}
 
+	// NO OTHER MOVE DESTROYS ONE, so nothing destroys a workspace and keeps its key.
+	if err := a.MoveWorkspace(t.Context(), WorkspaceChange{ID: kept.ID, Epoch: wsOf(t, a, kept.ID).Epoch,
+		To: workspace.StateDestroyed}); !errors.Is(err, ErrBadTransition) {
+		t.Errorf("a plain move to destroyed answered %v, want ErrBadTransition", err)
+	}
+
 	destroy(t, never, neverCompute)
 
 	if got := shreds(t, never.ID); got != 0 {
 		t.Errorf("a workspace never suspended recorded %d shreds", got)
+	}
+}
+
+// A SUSPEND IS REFUSED ON A DEPLOYMENT WITH NO SEALING KEY (#514), at its request: it could
+// never be carried out, since nothing is written in the clear; and is taken once a key is
+// made.
+func TestASuspendIsRefusedWhereNothingCanSealIt(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	ws, _ := runningWorkspace(t, a, publishedGolden(t, a, epoch), "unsealed")
+
+	if err := a.RequestWorkspace(t.Context(), ws.ID, workspace.RequestSuspend, "test"); !errors.Is(err,
+		ErrWorkspaceRefused) || !strings.Contains(err.Error(), "no sealing key") {
+		t.Fatalf("a suspend on a deployment with no sealing key answered %v, want refused naming the key", err)
+	}
+
+	keyed(t, a)
+
+	if err := a.RequestWorkspace(t.Context(), ws.ID, workspace.RequestSuspend, "test"); err != nil {
+		t.Fatalf("a suspend once a sealing key is made answered %v", err)
 	}
 }

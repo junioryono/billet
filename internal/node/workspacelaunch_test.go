@@ -634,7 +634,7 @@ func TestABackendThatDoesNotSuspendIsAskedNothingOfIt(t *testing.T) {
 func TestAResumeAskedAgainIsStartedOnlyOnceReleased(t *testing.T) {
 	t.Parallel()
 
-	cmd := aLaunch()
+	cmd := withGenerationKey(aLaunch())
 	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
 	name := provider.InstanceName(cmd.Compute)
 
@@ -643,7 +643,7 @@ func TestAResumeAskedAgainIsStartedOnlyOnceReleased(t *testing.T) {
 		host := &suspendingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{
 			kind: config.ProviderFirecracker, live: live}}, released: released}
 		a, node := newAllocatorWithHost(t)
-		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil, WithGenerationSealers(fakeGenerationSealers))
 
 		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false)
 		if res.OK != released {
@@ -684,7 +684,7 @@ func (h *renewingSuspender) UpdateRepositoryToken(_ context.Context, instance, w
 func TestAResumeAskedAgainHandsOverItsToken(t *testing.T) {
 	t.Parallel()
 
-	cmd := aLaunch()
+	cmd := withGenerationKey(aLaunch())
 	cmd.Repository = "acme/web"
 	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
 	cmd.Deliveries = []nodeapi.WorkspaceDelivery{aDelivered()}
@@ -699,7 +699,7 @@ func TestAResumeAskedAgainHandsOverItsToken(t *testing.T) {
 
 	plain := running()
 	a, node := newAllocatorWithHost(t)
-	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, plain, nil)
+	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, plain, nil, WithGenerationSealers(fakeGenerationSealers))
 
 	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false); res.OK ||
 		!strings.Contains(res.Error, "cannot renew") {
@@ -709,7 +709,7 @@ func TestAResumeAskedAgainHandsOverItsToken(t *testing.T) {
 
 	renewing := &renewingSuspender{suspendingHost: running()}
 	a, node = newAllocatorWithHost(t)
-	r = New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, renewing, nil)
+	r = New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, renewing, nil, WithGenerationSealers(fakeGenerationSealers))
 
 	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false); !res.OK {
 		t.Fatalf("a resume found running = %+v (%s)", res.Workspace, res.Error)

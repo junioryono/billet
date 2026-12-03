@@ -194,6 +194,12 @@ func TestBarrierVersionsAgree(t *testing.T) {
 			"would be recorded forking at a wire that never says it", VersionWorkspaceForks, alloc.ForksWireVersion)
 	}
 
+	if VersionWorkspaceSuspends != alloc.SaidSuspendsWireVersion {
+		t.Errorf("nodeapi.VersionWorkspaceSuspends = %d, alloc.SaidSuspendsWireVersion = %d: a host saying it "+
+			"suspends between the two would be recorded forking as the plane does not say", VersionWorkspaceSuspends,
+			alloc.SaidSuspendsWireVersion)
+	}
+
 	if VersionSealedSuspends != alloc.SuspendsWireVersion {
 		t.Errorf("nodeapi.VersionSealedSuspends = %d, alloc.SuspendsWireVersion = %d: a host between the two "+
 			"would be placed a suspend it is never sent sealed", VersionSealedSuspends, alloc.SuspendsWireVersion)

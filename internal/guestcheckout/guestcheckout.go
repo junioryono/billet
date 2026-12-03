@@ -564,9 +564,6 @@ type Agent interface {
 // its settle did not end.
 const SettledMarker = "/run/billet/agent-settled"
 
-// settledIdle follows the deadline in a marker whose settle found no agent running.
-const settledIdle = "idle"
-
 // SettledFor is how long a settle's marker holds: the settle, the freeze's own bound, and a
 // margin for the node's stop.
 const SettledFor = SettleBound + FreezeBound + 30*time.Second
@@ -634,8 +631,14 @@ type Server struct {
 	Thawed func()
 	// Log, when set, is told what the service cannot say to its asker.
 	Log *slog.Logger
+	// Clock is the guest's clock a wake reads; nil is the system's.
+	Clock func() time.Time
 
 	freezing sync.Mutex
+	// barrier is held by one suspend, wake or unsuspend at a time, from its first step to its
+	// answer: a wake asked while a suspend that outlived its caller still runs waits for it,
+	// rather than release what it is still holding.
+	barrier sync.Mutex
 }
 
 // requestBound is how long a connection may take to say what it asks.

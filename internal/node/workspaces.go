@@ -759,6 +759,16 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		return err
 	}
 
+	// ITS GENERATION OPENED ONLY UNDER ITS KEY (#514), checked before anything is attached,
+	// claimed or handed over for it, a resume asked again included. A PLAIN ERROR, never
+	// nothing-started: a plane that sends a resume without its key is one a version behind,
+	// which would end a nothing-started resume for good; asked again, it waits until it is
+	// upgraded, and a VMM a resume started stays as it is.
+	sealer, err := r.generationSealer(cmd)
+	if err != nil {
+		return err
+	}
+
 	// A RESUME ASKED AGAIN IS STARTED ONLY ONCE ITS FORK WAS RELEASED, never because its
 	// VMM runs: a restored fork runs before it is proved unique, and one that is never
 	// proved is never released (#938).
@@ -789,15 +799,6 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		out.NothingStarted = true
 
 		return errors.New("a resume names the generation it runs, and the command names none")
-	}
-
-	// ITS GENERATION OPENED ONLY UNDER ITS KEY (#514), checked before anything is attached
-	// or claimed for it.
-	sealer, err := r.generationSealer(cmd)
-	if err != nil {
-		out.NothingStarted = true
-
-		return err
 	}
 
 	if r.power != nil {

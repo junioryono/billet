@@ -406,6 +406,16 @@ func controllerOnLedger(
 	return ctl, a, wire, db, dir
 }
 
+// sealable gives a's ledger a sealing key, as a deployment that suspends has (#514): a
+// suspend is refused on a ledger with none.
+func sealable(t *testing.T, a *alloc.Allocator) {
+	t.Helper()
+
+	if _, _, _, err := MintSealingKey(t.Context(), a, t.TempDir(), kmsDeployment, "test"); err != nil {
+		t.Fatalf("MintSealingKey: %v", err)
+	}
+}
+
 // THE RECLAIM SWEEP REMOVES ONLY WHAT THIS DEPLOYMENT OWNS AND ITS LEDGER NAMES NO
 // BUILDER OF: a family another deployment owns, or whose owner cannot be read, is
 // left alone, and so is one a golden in the ledger still names.
@@ -624,6 +634,8 @@ func TestAResumeWhoseAnswerWasLostIsNeverSentAgain(t *testing.T) {
 			ctl, a, wire := controllerOver(t)
 			ws := runningWorkspace(t, ctl, a)
 
+			sealable(t, a)
+
 			if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
 				t.Fatalf("request a suspend: %v", err)
 			}
@@ -755,6 +767,8 @@ func TestARefusedSuspendOnAStoppedVMMIsReleased(t *testing.T) {
 	ws := runningWorkspace(t, ctl, a)
 
 	wire.badSuspend = true
+
+	sealable(t, a)
 
 	if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
 		t.Fatalf("request a suspend: %v", err)
@@ -1036,6 +1050,8 @@ func TestAResumeTheConfigurationNoLongerAllowsWaitsWithItsGenerationEligible(t *
 		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com"}}}}
 	ctl, a, wire := controllerWith(t, cfg)
 	ws := runningWorkspace(t, ctl, a)
+
+	sealable(t, a)
 
 	if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
 		t.Fatalf("request a suspend: %v", err)

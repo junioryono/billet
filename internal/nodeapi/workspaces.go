@@ -117,9 +117,10 @@ type WorkspaceCapability struct {
 	Store string `json:"store,omitempty"`
 	// Suspends says its provider suspends and resumes a workspace, takes a view of its
 	// checkout and forks one, the readiness a resume needs among it
-	// (provider.WorkspaceSuspender), from VersionWorkspaceSuspends (#1070). Absent, a
-	// suspend of a workspace on it is refused before anything is recorded, and below
-	// VersionWorkspaceForks a view or a fork too.
+	// (provider.WorkspaceSuspender), sent from VersionWorkspaceSuspends (#1070). It counts
+	// for suspending only from VersionSealedSuspends (#514), and for forking from
+	// VersionWorkspaceSuspends. Absent, a suspend of a workspace on it is refused before
+	// anything is recorded, and below VersionWorkspaceForks a view or a fork too.
 	Suspends bool `json:"suspends,omitempty"`
 	// Forks says its provider takes a view of a workspace's checkout and forks one
 	// (provider.WorkspaceForker), from VersionWorkspaceForks (#1150); a provider that

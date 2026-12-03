@@ -10,7 +10,7 @@ type AppsFreezer struct {
 }
 
 // Freeze refuses: only a Linux guest is suspended.
-func (AppsFreezer) Freeze(context.Context) error { return errNotLinux }
+func (*AppsFreezer) Freeze(context.Context) error { return errNotLinux }
 
 // Thaw refuses: only a Linux guest is suspended.
-func (AppsFreezer) Thaw(context.Context) error { return errNotLinux }
+func (*AppsFreezer) Thaw(context.Context) error { return errNotLinux }

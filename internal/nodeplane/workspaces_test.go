@@ -211,18 +211,23 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 
 // WHAT ONLY A NODE THAT SUSPENDS DOES GOES ONLY TO A PROCESS AT THE WIRE THAT SAYS IT
 // (VersionWorkspaceSuspends, #1070): one at the restore barrier's wire is not handed it.
+// AND A SUSPEND OR A RESUME ONLY TO ONE THAT SEALS ITS GENERATION (VersionSealedSuspends,
+// #514): one a version below would ignore its key and write the generation in the clear.
 func TestWhatOnlyASuspendingNodeDoesGoesOnlyToAProcessThatSaysIt(t *testing.T) {
 	t.Parallel()
 
-	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume,
-		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView} {
+	for kind, floor := range map[nodeapi.CommandKind]int{
+		nodeapi.CommandWorkspaceSuspend: nodeapi.VersionSealedSuspends, nodeapi.CommandWorkspaceResume: nodeapi.VersionSealedSuspends,
+		nodeapi.CommandWorkspaceFork: nodeapi.VersionWorkspaceSuspends, nodeapi.CommandWorkspaceView: nodeapi.VersionWorkspaceSuspends,
+		nodeapi.CommandWorkspaceReleaseView: nodeapi.VersionWorkspaceSuspends,
+	} {
 		p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
 			WithCommandTimeout(5*time.Second))
 		p.SetPollWindowForTest(50 * time.Millisecond)
 
 		node := releasedNode()
 		node.Provider = config.ProviderFirecracker
-		node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionWorkspaceSuspends-1, nodeapi.MinVersion, "older"
+		node.Version, node.MinVersion, node.Incarnation = floor-1, nodeapi.MinVersion, "older"
 
 		if _, err := p.Register(t.Context(), node); err != nil {
 			t.Fatalf("register: %v", err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -48,10 +49,14 @@ func (f *fakeWorkloads) SetClock(t time.Time) error {
 	return f.clockErr
 }
 
+// guestNow is the guest's clock in a wake's test: the node's time a wake carries is set
+// apart from it by exactly what a case says, whatever the machine running it is doing.
+var guestNow = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
 // A SUSPEND ENDS THE AGENT, FREEZES THE APPLICATIONS, SYNCS AND UNMOUNTS THE HOME, in that
 // order, and is Suspended only once all four were done (#514, ADR-017). A refusal after the
-// freeze thaws what it froze, so the workspace runs on; the agent's end and the home's
-// unmount are the node's wake to put back.
+// freeze and before the unmount thaws what it froze, so the workspace runs on; the agent's
+// end, and a failed unmount's held applications, are the node's unsuspend to put back.
 func TestASuspendFreezesBehindTheAgentAndUnmountsTheHomeLast(t *testing.T) {
 	t.Parallel()
 
@@ -71,10 +76,12 @@ func TestASuspendFreezesBehindTheAgentAndUnmountsTheHomeLast(t *testing.T) {
 			Report{State: Unsettled, Why: WhyApps}, "end,freeze,thaw"},
 		{"the sync failed", &fakeAgent{syncErr: failed}, fakeWorkloads{},
 			Report{State: Unsettled, Why: WhySync}, "end,freeze,sync,thaw"},
+		// AN UNMOUNT THAT FAILED MAY HAVE DETACHED THE HOME, so nothing is thawed onto the bare
+		// directory: the node's unsuspend mounts it again first.
 		{"the home is held", &fakeAgent{}, fakeWorkloads{unmountErr: failed},
-			Report{State: Unsettled, Why: WhyHome}, "end,freeze,sync,unmount,thaw"},
-		{"a refusal's thaw failed", &fakeAgent{}, fakeWorkloads{unmountErr: failed, thawErr: failed},
-			Report{State: Unsettled, Why: WhyApps}, "end,freeze,sync,unmount,thaw"},
+			Report{State: Unsettled, Why: WhyHome}, "end,freeze,sync,unmount"},
+		{"a refusal's thaw failed", &fakeAgent{syncErr: failed}, fakeWorkloads{thawErr: failed},
+			Report{State: Unsettled, Why: WhyApps}, "end,freeze,sync,thaw"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -114,6 +121,10 @@ func TestAWakeReleasesTheApplicationsOnlyOnceTheClockAndTheAgentAreBack(t *testi
 	}{
 		{"the clock right", &fakeAgent{}, fakeWorkloads{}, 0, Report{State: Woken}, "start,thaw"},
 		{"the clock off", &fakeAgent{}, fakeWorkloads{}, time.Hour, Report{State: Woken}, "clock,start,thaw"},
+		{"the guest's clock ahead", &fakeAgent{}, fakeWorkloads{}, -time.Hour, Report{State: Woken},
+			"clock,start,thaw"},
+		{"the clock within its tolerance", &fakeAgent{}, fakeWorkloads{}, WakeClockTolerance, Report{State: Woken},
+			"start,thaw"},
 		{"the clock not set", &fakeAgent{}, fakeWorkloads{clockErr: failed}, time.Hour,
 			Report{State: Unsettled, Why: WhyClock}, "clock"},
 		{"the agent did not start", &fakeAgent{startErr: failed}, fakeWorkloads{}, 0,
@@ -129,9 +140,9 @@ func TestAWakeReleasesTheApplicationsOnlyOnceTheClockAndTheAgentAreBack(t *testi
 			w.log = tc.agent
 
 			conn, _ := serve(t, t.Context(), &Server{Checkout: &fakeCheckout{report: Report{State: Saved}},
-				Agent: tc.agent, Workloads: &w})
+				Agent: tc.agent, Workloads: &w, Clock: func() time.Time { return guestNow }})
 
-			at := time.Now().Add(tc.offBy)
+			at := guestNow.Add(tc.offBy)
 			if got := ask(t, conn, RequestWake+" "+strconv.FormatInt(at.UnixNano(), 10)); got.State != tc.want.State ||
 				got.Why != tc.want.Why {
 				t.Fatalf("a wake answered %+v, want %+v", got, tc.want)
@@ -141,7 +152,7 @@ func TestAWakeReleasesTheApplicationsOnlyOnceTheClockAndTheAgentAreBack(t *testi
 				t.Fatalf("a wake asked %q, want %q", got, tc.acts)
 			}
 
-			if tc.offBy != 0 && !w.clock.Equal(time.Unix(0, at.UnixNano())) {
+			if strings.HasPrefix(tc.acts, "clock") && !w.clock.Equal(time.Unix(0, at.UnixNano())) {
 				t.Errorf("the clock was set to %s, want the node's %s", w.clock, at)
 			}
 		})
@@ -180,9 +191,9 @@ func TestAnUnsuspendMountsTheHomeBeforeTheAgentAndAWakeNever(t *testing.T) {
 			w.log = agent
 
 			conn, _ := serve(t, t.Context(), &Server{Checkout: &fakeCheckout{report: Report{State: Saved}},
-				Agent: agent, Workloads: &w})
+				Agent: agent, Workloads: &w, Clock: func() time.Time { return guestNow }})
 
-			at := time.Now().Add(tc.offBy)
+			at := guestNow.Add(tc.offBy)
 			if got := ask(t, conn, tc.request+" "+strconv.FormatInt(at.UnixNano(), 10)); got.State != tc.want.State ||
 				got.Why != tc.want.Why {
 				t.Fatalf("%s answered %+v, want %+v", tc.request, got, tc.want)
@@ -224,13 +235,16 @@ func TestAGuestWithNoWorkloadsSuspendsNothing(t *testing.T) {
 
 	agent := &fakeAgent{}
 
-	conn, _ := serve(t, t.Context(), &Server{Checkout: &fakeCheckout{report: Report{State: Saved}}, Agent: agent})
+	for _, line := range []string{RequestSuspend, RequestWake + " 1764763200000000000",
+		RequestUnsuspend + " 1764763200000000000"} {
+		conn, _ := serve(t, t.Context(), &Server{Checkout: &fakeCheckout{report: Report{State: Saved}}, Agent: agent})
 
-	if got := ask(t, conn, RequestSuspend); got.State != Unsettled || got.Why != WhyNoAgent {
-		t.Fatalf("a suspend with no workloads answered %+v", got)
+		if got := ask(t, conn, line); got.State != Unsettled || got.Why != WhyNoAgent {
+			t.Fatalf("%q with no workloads answered %+v", line, got)
+		}
 	}
 
 	if got := agent.acts(); got != "" {
-		t.Fatalf("a suspend with no workloads asked %q", got)
+		t.Fatalf("a guest with no workloads was asked %q", got)
 	}
 }

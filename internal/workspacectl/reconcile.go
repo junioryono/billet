@@ -438,13 +438,16 @@ func (c *Controller) workspaces(ctx context.Context) error {
 func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error {
 	var gen workspace.Generation
 
+	// begun is a generation this pass began, which no node was ever asked to write.
+	begun := false
+
 	if ws.State == workspace.StateRunning {
 		g, err := c.alloc.BeginSuspend(ctx, ws.ID, ws.Epoch)
 		if err != nil {
 			return err
 		}
 
-		gen = g
+		gen, begun = g, true
 	} else {
 		gens, err := c.alloc.Generations(ctx, ws.ID)
 		if err != nil {
@@ -498,9 +501,11 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 	err = c.withGenerationKey(ctx, ws.ID, true, &keyed)
 
 	switch {
-	case errors.Is(err, ErrNoSealingKey):
-		// NEVER ASKED, SO NOTHING STOPPED: a workspace with no generation key was never sent
-		// a suspend, which carries one, so the suspend is undone and the workspace runs on.
+	case errors.Is(err, ErrNoSealingKey) && begun:
+		// NEVER ASKED, SO NOTHING STOPPED: a generation this pass began was never sent to a
+		// node, so the suspend is undone and the workspace runs on. ONE BEGUN BEFORE may have
+		// been sent by an earlier billet, which sent none with a key, and waits below for a
+		// sealing key and its node's answer.
 		current, cerr := c.alloc.Workspace(ctx, ws.ID)
 		if cerr != nil {
 			return cerr
@@ -543,6 +548,9 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 	if err != nil {
 		return err
 	}
+
+	// WHAT THE NODE SAID IS RECORDED AND LOGGED BELOW, and never with the key it was sent.
+	res.Error = scrubbedCommand(res.Error, body)
 
 	if res.Workspace.Aborted {
 		// AN ABORTED SUSPEND STOPPED NOTHING: what its home held before is what it holds.
@@ -844,19 +852,6 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		body.Image, body.VCPU, body.Memory = g.Image, g.VCPU, g.Memory
 		body.GenerationEvidence = generationEvidence(gen.Evidence)
 
-		// A RESUME WAITS FOR ITS KEY, holding its generation, as it waits for its home: it
-		// runs at most once, and a key that cannot be had now may be had next pass. ONE
-		// THAT HAS NONE NEVER OPENS, and its start is ended.
-		switch err := c.withGenerationKey(ctx, ws.ID, false, &body); {
-		case errors.Is(err, ErrNoGenerationKey):
-			return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be resumed: %w", ws.ID, err))
-		case err != nil:
-			c.log.Warn("a resume waits: its workspace's generation key cannot be had", "workspace", ws.ID,
-				"compute", cmp.ID, "error", err)
-
-			return nil
-		}
-
 	case workspace.StateCreating:
 		g, err := c.alloc.Golden(ctx, ws.GoldenID)
 		if err != nil {
@@ -908,9 +903,24 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	// A RESUME ONLY TO A PROCESS THAT OPENS A SEALED GENERATION (#514): one registered lower
-	// since placement waits, its generation held, and nothing is minted for it.
-	if kind == nodeapi.CommandWorkspaceResume && target.Wire < nodeapi.VersionSealedSuspends {
-		return nil
+	// since placement waits, its generation held, and nothing is unwrapped or minted for it.
+	if kind == nodeapi.CommandWorkspaceResume {
+		if target.Wire < nodeapi.VersionSealedSuspends {
+			return nil
+		}
+
+		// A RESUME WAITS FOR ITS KEY, holding its generation, as it waits for its home: it
+		// runs at most once, and a key that cannot be had now may be had next pass. ONE
+		// THAT HAS NONE NEVER OPENS, and its start is ended.
+		switch err := c.withGenerationKey(ctx, ws.ID, false, &body); {
+		case errors.Is(err, ErrNoGenerationKey):
+			return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be resumed: %w", ws.ID, err))
+		case err != nil:
+			c.log.Warn("a resume waits: its workspace's generation key cannot be had", "workspace", ws.ID,
+				"compute", cmp.ID, "error", err)
+
+			return nil
+		}
 	}
 
 	deliveries, ready := c.startToken(ctx, ws, cmp, target)

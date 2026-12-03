@@ -797,9 +797,10 @@ const (
 	//
 	// REFUSED BY ITS ABSENCE, NEVER GUESSED: a capability from a pairing below it says
 	// nothing of suspending, so the plane drops the field and the node is taken to
-	// suspend nothing, and a suspend, a fork or a resume is placed on no such host
-	// (alloc). An older plane refuses a registration naming the field (strict decoding),
-	// so a fleet upgrades its server first. MinVersion does not move.
+	// suspend nothing, and a fork is placed on no such host (alloc); a suspend or a resume
+	// needs VersionSealedSuspends besides (#514). An older plane refuses a registration
+	// naming the field (strict decoding), so a fleet upgrades its server first. MinVersion
+	// does not move.
 	VersionWorkspaceSuspends = 60
 
 	// VersionHeldNetwork is the version from which a node holds a workspace's fork inside

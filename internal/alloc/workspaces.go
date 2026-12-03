@@ -586,6 +586,10 @@ func (a *Allocator) requestWorkspace(ctx context.Context, id string, req workspa
 				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", WorkspaceWireVersion); err != nil {
 					return err
 				}
+
+				if err := suspensionSealable(ctx, tx); err != nil {
+					return err
+				}
 			}
 		case workspace.RequestResume:
 			allowed = ws.State == workspace.StateSuspended
@@ -669,6 +673,14 @@ type WorkspaceChange struct {
 // MoveWorkspace moves a workspace, fenced on the epoch it was read at, along the
 // written state machine.
 func (a *Allocator) MoveWorkspace(ctx context.Context, ch WorkspaceChange) error {
+	// DESTROYED ONLY BY FinishDestroy, which records how its storage was settled and shreds
+	// its generations' key in the same transaction (#514): a move there that did neither
+	// would leave a key opening every suspension it made.
+	if ch.To == workspace.StateDestroyed {
+		return fmt.Errorf("%w: workspace %s is destroyed only once its storage is settled (FinishDestroy)",
+			ErrBadTransition, ch.ID)
+	}
+
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
 		return a.moveWorkspaceTx(ctx, state.WriteQueries(tx), ch)
 	})
@@ -1165,6 +1177,10 @@ func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (w
 		// AND AGAIN WHERE THE GENERATION WOULD BE MADE, in its transaction: a host that
 		// registered since the request saying it no longer suspends is asked nothing.
 		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", WorkspaceWireVersion); err != nil {
+			return err
+		}
+
+		if err := suspensionSealable(ctx, tx); err != nil {
 			return err
 		}
 

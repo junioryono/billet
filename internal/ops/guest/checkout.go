@@ -111,8 +111,8 @@ func checkoutServe(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("billet guest checkout serve: %w", err)
 	}
 
-	workloads := suspendWorkloads{home: *home, owner: agentguest.HomeOwner{UID: owner.uid, GID: owner.gid},
-		held: heldHome{dir: defaultHeldHome}}
+	workloads := newSuspendWorkloads(*home, agentguest.HomeOwner{UID: owner.uid, GID: owner.gid},
+		heldHome{dir: defaultHeldHome})
 
 	if err := guestcheckout.Serve(ctx, listener,
 		&guestcheckout.Server{Checkout: m, Agent: agent, Workloads: workloads, Log: log}, log); err != nil {

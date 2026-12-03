@@ -425,6 +425,7 @@ func TestNothingIsSuspendedForkedOrResumedOnAHostThatCannot(t *testing.T) {
 	ctx := t.Context()
 
 	a, epoch := newWorkspaceAllocator(t)
+	keyed(t, a) // a deployment that suspends has a sealing key (#514)
 	g := publishedGolden(t, a, epoch)
 	ws, _ := runningWorkspace(t, a, g, "plain")
 
@@ -615,6 +616,7 @@ func TestAResumeChecksItsHostBeforeClaimingItsGeneration(t *testing.T) {
 	ctx := t.Context()
 
 	a, epoch := newWorkspaceAllocator(t)
+	keyed(t, a) // a deployment that suspends has a sealing key (#514)
 	g := publishedGolden(t, a, epoch)
 	ws, c := runningWorkspace(t, a, g, "moved")
 
@@ -793,6 +795,7 @@ func TestAGenerationRunsAtMostOnce(t *testing.T) {
 	ctx := t.Context()
 
 	a, epoch := newWorkspaceAllocator(t)
+	keyed(t, a) // a deployment that suspends has a sealing key (#514)
 	g := publishedGolden(t, a, epoch)
 	ws, c := runningWorkspace(t, a, g, "suspended")
 
@@ -970,6 +973,7 @@ func TestOnlyAFittingRequestIsRecorded(t *testing.T) {
 	ctx := t.Context()
 
 	a, epoch := newWorkspaceAllocator(t)
+	keyed(t, a) // a deployment that suspends has a sealing key (#514)
 	g := publishedGolden(t, a, epoch)
 	ws, _ := runningWorkspace(t, a, g, "requests")
 
@@ -1070,6 +1074,7 @@ func TestAGenerationThatRanIsNeverClaimedAgain(t *testing.T) {
 	ctx := t.Context()
 
 	a, epoch := newWorkspaceAllocator(t)
+	keyed(t, a) // a deployment that suspends has a sealing key (#514)
 	g := publishedGolden(t, a, epoch)
 	ws, c := runningWorkspace(t, a, g, "claimed-once")
 
@@ -1412,6 +1417,7 @@ func TestASuspendAskedAgainIsTheSameActOnlyWhileCarriedOut(t *testing.T) {
 	ctx := t.Context()
 
 	a, epoch := newWorkspaceAllocator(t)
+	keyed(t, a) // a deployment that suspends has a sealing key (#514)
 	g := publishedGolden(t, a, epoch)
 	ws, _ := runningWorkspace(t, a, g, "suspending")
 
@@ -1867,6 +1873,7 @@ func TestAHostThatForksAndDoesNotSuspendIsGivenForksOnly(t *testing.T) {
 	ctx := t.Context()
 
 	a, epoch := newWorkspaceAllocator(t)
+	keyed(t, a) // a deployment that suspends has a sealing key (#514)
 	g := publishedGolden(t, a, epoch)
 	source, _ := runningWorkspace(t, a, g, "source")
 
@@ -1913,7 +1920,8 @@ func TestAHostForksOnlyWhereTheWireCouldSayIt(t *testing.T) {
 		"forking":                            {true, true, false, ForksWireVersion, true},
 		"forking below the forking wire":     {true, true, false, ForksWireVersion - 1, false},
 		"suspending":                         {true, false, true, SuspendsWireVersion, true},
-		"suspending below the suspends wire": {true, false, true, SuspendsWireVersion - 1, false},
+		"suspending below the suspends wire": {true, false, true, SuspendsWireVersion - 1, true},
+		"suspending below the wire it meant": {true, false, true, SaidSuspendsWireVersion - 1, false},
 		"neither":                            {true, false, false, ForksWireVersion, false},
 		"running no workspace":               {false, true, false, ForksWireVersion, false},
 	} {
@@ -1921,7 +1929,7 @@ func TestAHostForksOnlyWhereTheWireCouldSayIt(t *testing.T) {
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
 		reg.WireMax, reg.WireVersion = c.wire, c.wire
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = c.runs, true, wsStore
-		reg.ForksWorkspaces, reg.SuspendsWorkspaces = c.forks, c.suspends
+		reg.ForksWorkspaces, reg.SuspendsWorkspaces, reg.SaidSuspends = c.forks, c.suspends, c.suspends
 
 		if _, err := a.RegisterNode(ctx, reg); err != nil {
 			t.Fatalf("%s: RegisterNode: %v", name, err)

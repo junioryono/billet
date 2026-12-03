@@ -15,6 +15,7 @@ import (
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/sealing"
+	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
 )
 
@@ -104,7 +105,11 @@ func (s generationSealer) String() string {
 
 func (s generationSealer) GoString() string { return s.String() }
 
-func (s generationSealer) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, s.String()) }
+func (s generationSealer) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, s.String()); err != nil {
+		return
+	}
+}
 
 func (s generationSealer) LogValue() slog.Value { return slog.StringValue(s.String()) }
 
@@ -135,8 +140,18 @@ func (k generationKeys) GenerationKey(ctx context.Context, workspaceID string, c
 		err error
 	)
 
-	// A RESUME NEVER MAKES ONE: a key made now would open nothing its suspend sealed.
+	// A RESUME NEVER MAKES ONE: a key made now would open nothing its suspend sealed. NOR
+	// IS ONE MADE FOR A WORKSPACE BEING DESTROYED, whose key its destruction shreds.
 	if create {
+		ws, rerr := k.a.Workspace(ctx, workspaceID)
+		if rerr != nil {
+			return "", nil, fmt.Errorf("read the workspace before making its generation key: %w", rerr)
+		}
+
+		if ws.State == workspace.StateDestroying || ws.State.Terminal() {
+			return "", nil, fmt.Errorf("workspace %s is %s, and no generation key is made for it", workspaceID, ws.State)
+		}
+
 		dk, err = DataKeyFor(ctx, k.a, ring, sealing.DomainWorkspaceGenerations, workspaceID)
 	} else {
 		dk, err = k.a.ExistingDataKey(ctx, string(sealing.DomainWorkspaceGenerations), workspaceID)

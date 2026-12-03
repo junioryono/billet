@@ -440,11 +440,10 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 		return err
 	}
 
-	runnerOpts = append(runnerOpts, node.WithHomes(homes, NodeHomeRecords(cfg)))
-
-	// A GENERATION SEALED UNDER ITS WORKSPACE'S KEY, which its command carries (#514), bound
-	// to this deployment as the plane's ring binds what it seals.
-	runnerOpts = append(runnerOpts, node.WithGenerationSealers(NodeGenerationSealers(n.deployment)))
+	// AND A GENERATION SEALED UNDER ITS WORKSPACE'S KEY, which its command carries (#514),
+	// bound to this deployment as the plane's ring binds what it seals.
+	runnerOpts = append(runnerOpts, node.WithHomes(homes, NodeHomeRecords(cfg)),
+		node.WithGenerationSealers(NodeGenerationSealers(n.deployment)))
 	if powerCtl != nil {
 		runnerOpts = append(runnerOpts, node.WithPower(powerCtl))
 	}

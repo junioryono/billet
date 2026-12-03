@@ -39,9 +39,9 @@ const (
 	FreezeAppsBound = 10 * time.Second
 	// UnmountBound is how long the home's unmount may take.
 	UnmountBound = 5 * time.Second
-	// SuspendBound is the most a suspend takes: its agent's end, the freeze, the sync and
-	// the unmount.
-	SuspendBound = AgentEndBound + FreezeAppsBound + SyncBound + UnmountBound
+	// SuspendBound is the most a suspend takes: its agent's end, the freeze, the sync, the
+	// unmount, and a refusal's thaw.
+	SuspendBound = AgentEndBound + FreezeAppsBound + SyncBound + UnmountBound + FreezeAppsBound
 	// WakeBound is the most a wake takes: an unsuspend's remount, its agent's start and the
 	// thaw.
 	WakeBound = UnmountBound + AgentStartBound + FreezeAppsBound
@@ -56,6 +56,9 @@ func (s *Server) suspend(ctx context.Context) Report {
 	if s.Agent == nil || s.Workloads == nil {
 		return unsettled(WhyNoAgent)
 	}
+
+	s.barrier.Lock()
+	defer s.barrier.Unlock()
 
 	endCtx, cancel := context.WithTimeout(ctx, AgentEndBound)
 	ended := s.Agent.End(endCtx)
@@ -88,10 +91,14 @@ func (s *Server) suspend(ctx context.Context) Report {
 
 	cancel()
 
+	// AN UNMOUNT THAT FAILED MAY HAVE DETACHED THE HOME FIRST, so the applications stay held:
+	// thawed, they would run on the bare directory beneath it. The node's unsuspend mounts it
+	// again and only then thaws them.
 	if unmounted != nil {
-		s.logf("the owner's home could not be unmounted before a suspend", unmounted)
+		s.logf("the owner's home could not be unmounted before a suspend; the applications are held until an "+
+			"unsuspend", unmounted)
 
-		return s.thawRefusing(ctx, WhyHome)
+		return unsettled(WhyHome)
 	}
 
 	return Report{State: Suspended}
@@ -122,7 +129,10 @@ func (s *Server) wake(ctx context.Context, at time.Time, remount bool) Report {
 		return unsettled(WhyNoAgent)
 	}
 
-	if off := time.Since(at); off > WakeClockTolerance || off < -WakeClockTolerance {
+	s.barrier.Lock()
+	defer s.barrier.Unlock()
+
+	if off := s.now().Sub(at); off > WakeClockTolerance || off < -WakeClockTolerance {
 		if err := s.Workloads.SetClock(at); err != nil {
 			s.logf("the clock could not be set to the node's before a wake", err)
 
@@ -165,4 +175,13 @@ func (s *Server) wake(ctx context.Context, at time.Time, remount bool) Report {
 	}
 
 	return Report{State: Woken}
+}
+
+// now is the guest's clock.
+func (s *Server) now() time.Time {
+	if s.Clock != nil {
+		return s.Clock()
+	}
+
+	return time.Now()
 }

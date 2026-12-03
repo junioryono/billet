@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -267,19 +268,23 @@ func (h *settlingSuspender) SuspendWorkspace(_ context.Context, req provider.Sus
 
 // A SUSPEND'S HOME IS SETTLED BY ITS GUEST'S OWN BARRIER (#514, #1316): the node asks the
 // backend's suspend alone, never a sync or a settle before it, and the home is answered
-// settled only by a suspend that answered; an aborted one stopped nothing, and what its
-// home holds is what it held.
+// settled only by a suspend that answered, of a compute that had one; an aborted one
+// stopped nothing, says so, and what its home holds is what it held. The sealer the backend
+// is handed is made from the command's own workspace, key id and key.
 func TestASuspendSettlesItsHomeOnlyThroughItsBarrier(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
 		suspendErr error
+		home       bool
 		ok         bool
+		aborted    bool
 		settled    bool
 	}{
-		"suspended": {ok: true, settled: true},
-		"aborted":   {suspendErr: provider.ErrSuspendAborted},
-		"unknown":   {suspendErr: errors.New("could not tell")},
+		"suspended":          {home: true, ok: true, settled: true},
+		"suspended, no home": {ok: true},
+		"aborted":            {suspendErr: provider.ErrSuspendAborted, home: true, aborted: true},
+		"could not be told":  {suspendErr: errors.New("could not tell"), home: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -289,20 +294,31 @@ func TestASuspendSettlesItsHomeOnlyThroughItsBarrier(t *testing.T) {
 			host := &settlingSuspender{suspendingHost: &suspendingHost{launchingHost: &launchingHost{fakeProvider: fake}},
 				suspendErr: tc.suspendErr}
 
+			var made []string
+
+			sealers := func(workspaceID, keyID string, key *nodeapi.Credential) (provider.GenerationSealer, error) {
+				made = append(made, workspaceID, keyID, key.Reveal())
+
+				return passSealer{}, nil
+			}
+
 			a, node := newAllocatorWithHost(t)
 			ledger := workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}
 			records := filepath.Join(t.TempDir(), "homes")
 			r := New(ledger, node, &fakeJIT{setID: 7}, host, nil,
 				WithHomes(map[string]HomeAttacher{config.HomesCephFS: &recordingHomes{records: records}}, records),
-				WithGenerationSealers(fakeGenerationSealers))
+				WithGenerationSealers(sealers))
 
 			cmd := withGenerationKey(nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker,
-				Workspace: strings.Repeat("b", workspace.IDLength), Generation: strings.Repeat("d", workspace.IDLength),
-				Home: aNamedHome()})
+				Workspace: strings.Repeat("b", workspace.IDLength), Generation: strings.Repeat("d", workspace.IDLength)})
+			if tc.home {
+				cmd.Home = aNamedHome()
+			}
 
 			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceSuspend, cmd, false)
-			if res.OK != tc.ok {
-				t.Fatalf("the suspend answered OK %v (%s), want %v", res.OK, res.Error, tc.ok)
+			if res.OK != tc.ok || res.Workspace.Aborted != tc.aborted {
+				t.Fatalf("the suspend answered OK %v aborted %v (%s), want %v and %v", res.OK, res.Workspace.Aborted,
+					res.Error, tc.ok, tc.aborted)
 			}
 
 			host.mu.Lock()
@@ -311,6 +327,11 @@ func TestASuspendSettlesItsHomeOnlyThroughItsBarrier(t *testing.T) {
 
 			if acts != "suspend" {
 				t.Fatalf("a suspend asked the backend %q, want the suspend alone", acts)
+			}
+
+			if want := []string{cmd.Workspace, cmd.GenerationKeyID, cmd.GenerationKey.Reveal()}; !slices.Equal(made,
+				want) {
+				t.Fatalf("the sealer was made for %d values other than the command's workspace, key id and key", len(made))
 			}
 
 			if res.Workspace.HomeSettled != tc.settled || res.Workspace.HomeUnsettled != "" {
@@ -322,62 +343,95 @@ func TestASuspendSettlesItsHomeOnlyThroughItsBarrier(t *testing.T) {
 }
 
 // A SUSPEND OR A RESUME WITHOUT ITS KEY, OR ON A NODE THAT SEALS NOTHING, ASKS NOTHING OF
-// THE BACKEND (#514): its generation would be written, or read, in the clear.
+// THE BACKEND (#514): its generation would be written, or read, in the clear. Neither is
+// answered aborted or nothing-started: a plane that sent one without a key is a version
+// behind, and asks again until it is upgraded. AND A KEY ON ANY OTHER COMMAND IS REFUSED.
 func TestNoGenerationIsSuspendedOrResumedWithoutItsKey(t *testing.T) {
 	t.Parallel()
 
-	for name, tc := range map[string]struct {
-		sealers GenerationSealers
-		keyed   bool
-		want    string
-	}{
-		"no key on the command":  {fakeGenerationSealers, false, "carries no key"},
-		"a node sealing nothing": {nil, true, "seals no workspace's generation"},
-		"a key the sealers refuse": {func(string, string, *nodeapi.Credential) (provider.GenerationSealer, error) {
-			return nil, errors.New("refused " + strings.Repeat("k", 8))
-		}, true, "does not make a sealer"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume} {
+		for name, tc := range map[string]struct {
+			sealers GenerationSealers
+			keyed   bool
+			want    string
+		}{
+			"no key on the command":  {fakeGenerationSealers, false, "carries no key"},
+			"a node sealing nothing": {nil, true, "seals no workspace's generation"},
+			"a key the sealers refuse": {func(string, string, *nodeapi.Credential) (provider.GenerationSealer, error) {
+				return nil, errors.New("refused " + strings.Repeat("k", 8))
+			}, true, "does not make a sealer"},
+		} {
+			t.Run(string(kind)+"/"+name, func(t *testing.T) {
+				t.Parallel()
 
-			fake, compute := aWorkspaceVMM()
-			fake.kind = config.ProviderFirecracker
-			host := &settlingSuspender{suspendingHost: &suspendingHost{launchingHost: &launchingHost{fakeProvider: fake}}}
+				fake, compute := aWorkspaceVMM()
+				fake.kind = config.ProviderFirecracker
+				host := &settlingSuspender{suspendingHost: &suspendingHost{launchingHost: &launchingHost{
+					fakeProvider: fake}}}
 
-			a, node := newAllocatorWithHost(t)
-			ledger := workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}
+				a, node := newAllocatorWithHost(t)
+				ledger := workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}
 
-			var opts []Option
-			if tc.sealers != nil {
-				opts = append(opts, WithGenerationSealers(tc.sealers))
-			}
+				var opts []Option
+				if tc.sealers != nil {
+					opts = append(opts, WithGenerationSealers(tc.sealers))
+				}
 
-			r := New(ledger, node, &fakeJIT{setID: 7}, host, nil, opts...)
+				r := New(ledger, node, &fakeJIT{setID: 7}, host, nil, opts...)
 
-			cmd := nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker,
-				Workspace: strings.Repeat("b", workspace.IDLength), Generation: strings.Repeat("d", workspace.IDLength)}
-			if tc.keyed {
-				cmd = withGenerationKey(cmd)
-			}
+				cmd := nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker,
+					Workspace: strings.Repeat("b", workspace.IDLength), Generation: strings.Repeat("d", workspace.IDLength)}
+				if kind == nodeapi.CommandWorkspaceResume {
+					cmd = aLaunch()
+					cmd.Compute = compute
+					cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
+				}
 
-			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceSuspend, cmd, false)
-			if res.OK || !strings.Contains(res.Error, tc.want) {
-				t.Fatalf("the suspend answered OK %v (%s), want refused saying %q", res.OK, res.Error, tc.want)
-			}
+				if tc.keyed {
+					cmd = withGenerationKey(cmd)
+				}
 
-			// THE KEY IS NEVER QUOTED, by the refusal or by what the sealers said.
-			if strings.Contains(res.Error, string(*withGenerationKey(cmd).GenerationKey)) ||
-				strings.Contains(res.Error, strings.Repeat("k", 8)) {
-				t.Fatalf("the refusal quoted the key or the sealers' word: %s", res.Error)
-			}
+				res := r.WorkspaceCommand(t.Context(), kind, cmd, false)
+				if res.OK || !strings.Contains(res.Error, tc.want) {
+					t.Fatalf("the %s answered OK %v (%s), want refused saying %q", kind, res.OK, res.Error, tc.want)
+				}
 
-			host.mu.Lock()
-			acts := strings.Join(host.acts, ",")
-			host.mu.Unlock()
+				if res.Workspace.Aborted || res.Workspace.NothingStarted || res.Workspace.NotAttempted {
+					t.Fatalf("the %s without its key answered %+v, want a plain refusal asked again", kind, res.Workspace)
+				}
 
-			if acts != "" {
-				t.Fatalf("a suspend without its key asked the backend %q", acts)
-			}
-		})
+				// THE KEY IS NEVER QUOTED, by the refusal or by what the sealers said.
+				if strings.Contains(res.Error, withGenerationKey(cmd).GenerationKey.Reveal()) ||
+					strings.Contains(res.Error, strings.Repeat("k", 8)) {
+					t.Fatalf("the refusal quoted the key or the sealers' word: %s", res.Error)
+				}
+
+				host.mu.Lock()
+				acts, resumed := strings.Join(host.acts, ","), host.resumed
+				host.mu.Unlock()
+
+				if acts != "" || resumed != 0 {
+					t.Fatalf("a %s without its key asked the backend %q and resumed %d", kind, acts, resumed)
+				}
+			})
+		}
+	}
+
+	// A KEY ON ANY OTHER COMMAND is not what it says, and is refused before it is read.
+	fake, compute := aWorkspaceVMM()
+	fake.kind = config.ProviderFirecracker
+	host := &settlingSuspender{suspendingHost: &suspendingHost{launchingHost: &launchingHost{fakeProvider: fake}}}
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{compute: workspace.KindWorkspace}}, node,
+		&fakeJIT{setID: 7}, host, nil, WithGenerationSealers(fakeGenerationSealers))
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceDestroy, nodeapi.CommandWorkspaceFind,
+		nodeapi.CommandWorkspaceLaunch} {
+		cmd := withGenerationKey(nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderFirecracker})
+
+		if res := r.WorkspaceCommand(t.Context(), kind, cmd, false); res.OK ||
+			!strings.Contains(res.Error, "only a suspend or a resume does") {
+			t.Errorf("a %s carrying a generation key answered OK %v (%s), want refused", kind, res.OK, res.Error)
+		}
 	}
 }

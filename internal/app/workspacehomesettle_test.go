@@ -131,6 +131,8 @@ func TestASuspendNamesItsHomeAndRecordsItsSync(t *testing.T) {
 	wire.homeUnsettled = "sync"
 	wire.mu.Unlock()
 
+	sealable(t, a)
+
 	if err := ctl.Request(ctx, first.ID, workspace.RequestSuspend, "octocat"); err != nil {
 		t.Fatalf("request a suspend: %v", err)
 	}
@@ -236,6 +238,8 @@ func TestAnAbortedSuspendKeepsWhatItsHomeHeld(t *testing.T) {
 	wire.mu.Lock()
 	wire.suspendAborts = true
 	wire.mu.Unlock()
+
+	sealable(t, a)
 
 	if err := ctl.Request(ctx, first.ID, workspace.RequestSuspend, "octocat"); err != nil {
 		t.Fatalf("request a suspend: %v", err)

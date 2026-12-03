@@ -53,7 +53,7 @@ func (k *steeredGenerationKeys) set(suspendErr, resumeErr error) {
 
 // settleTo runs passes until ws is in want, or six have run.
 func settleTo(t *testing.T, ctl *workspacectl.Controller, id string, a interface {
-	Workspace(context.Context, string) (workspace.Workspace, error)
+	Workspace(ctx context.Context, id string) (workspace.Workspace, error)
 }, want workspace.State,
 ) workspace.Workspace {
 	t.Helper()
@@ -105,6 +105,8 @@ func TestASuspendThatCannotBeSealedIsNeverSent(t *testing.T) {
 			wire.wires = map[string]int{ctlNode: tc.wire}
 			wire.mu.Unlock()
 
+			sealable(t, a)
+
 			if err := ctl.Request(t.Context(), ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
 				t.Fatalf("request a suspend: %v", err)
 			}
@@ -150,19 +152,26 @@ func TestAResumeIsSentOnlyItsSuspendsKey(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		keyErr error
-		sent   bool
+		// wire is what the node speaks when the resume is asked, the newest where zero.
+		wire  int
+		sent  bool
+		ended bool
 	}{
-		"its key":              {sent: true},
-		"no key":               {keyErr: workspacectl.ErrNoGenerationKey},
-		"a key service silent": {keyErr: context.DeadlineExceeded},
+		"its key":               {sent: true},
+		"no key":                {keyErr: workspacectl.ErrNoGenerationKey, ended: true},
+		"a key service silent":  {keyErr: context.DeadlineExceeded},
+		"a node below the wire": {wire: nodeapi.VersionSealedSuspends - 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			keys := &steeredGenerationKeys{}
-			ctl, a, wire, _, _ := controllerOnLedger(t, &config.WorkspacesConfig{GoldenImages: []string{"img"}, Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}},
+			ctl, a, wire, _, _ := controllerOnLedger(t, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}},
 				workspacectl.WithGenerationKeys(keys))
 			ws := runningWorkspace(t, ctl, a)
+
+			sealable(t, a)
 
 			if err := ctl.Request(t.Context(), ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
 				t.Fatalf("request a suspend: %v", err)
@@ -173,6 +182,12 @@ func TestAResumeIsSentOnlyItsSuspendsKey(t *testing.T) {
 			}
 
 			keys.set(nil, tc.keyErr)
+
+			if tc.wire != 0 {
+				wire.mu.Lock()
+				wire.wires = map[string]int{ctlNode: tc.wire}
+				wire.mu.Unlock()
+			}
 
 			if err := ctl.Request(t.Context(), ws.ID, workspace.RequestResume, "octocat"); err != nil {
 				t.Fatalf("request a resume: %v", err)
@@ -185,31 +200,74 @@ func TestAResumeIsSentOnlyItsSuspendsKey(t *testing.T) {
 				t.Fatalf("a resume was sent %v, want %v (asked %v)", sent, tc.sent, wire.kinds())
 			}
 
+			// SENT WITH THE SUSPEND'S OWN KEY, asked for without making one.
+			if sent {
+				if got := lastStart(t, wire, nodeapi.CommandWorkspaceResume); got.GenerationKey == nil ||
+					got.GenerationKeyID != "dk-fixed" {
+					t.Fatal("the resume was sent without the workspace's generation key")
+				}
+			}
+
 			keys.mu.Lock()
-			creates := keys.creates
+			creates, opens := keys.creates, keys.opens
 			keys.mu.Unlock()
 
 			if creates != 1 {
 				t.Fatalf("the key was asked to be made %d times, want once, by the suspend alone", creates)
 			}
 
-			computes, err := a.WorkspaceComputesOf(t.Context(), ws.ID)
-			if err != nil {
-				t.Fatalf("read the computes: %v", err)
+			// A RESUME HELD FOR ITS NODE'S WIRE UNWRAPS NOTHING.
+			if (opens > 0) != (tc.wire == 0) {
+				t.Fatalf("the resume's key was asked for %d times, want only for a node at the wire", opens)
 			}
 
-			ended := false
-
-			for _, c := range computes {
-				if c.GenerationID != "" && c.Phase == workspace.PhaseRefused && strings.Contains(c.Detail, "no generation key") {
-					ended = true
-				}
+			if got := resumeEnded(t, a, ws.ID); got != tc.ended {
+				t.Fatalf("the resume's start was ended %v, want %v", got, tc.ended)
 			}
 
-			if ended != (tc.keyErr == workspacectl.ErrNoGenerationKey) {
-				t.Fatalf("the resume's start was ended %v, want only when the workspace has no key (%+v)", ended,
-					computes)
+			if tc.ended {
+				return
+			}
+
+			// ONE HELD IS NEVER ENDED: it waits, its generation unspent, and goes once it can.
+			if got, err := a.Workspace(t.Context(), ws.ID); err != nil || got.State != workspace.StateResuming &&
+				!tc.sent {
+				t.Fatalf("a held resume's workspace is %s (%v), want resuming", got.State, err)
+			}
+
+			keys.set(nil, nil)
+
+			wire.mu.Lock()
+			wire.wires = nil
+			wire.mu.Unlock()
+
+			passes(t, ctl, 2)
+
+			if !slices.Contains(wire.kinds(), nodeapi.CommandWorkspaceResume) {
+				t.Fatalf("a held resume was never sent once it could be (asked %v)", wire.kinds())
 			}
 		})
 	}
+}
+
+// resumeEnded is whether a start of ws's generation was ended for having no key.
+func resumeEnded(t *testing.T, a interface {
+	WorkspaceComputesOf(ctx context.Context, id string) ([]workspace.Compute, error)
+}, id string,
+) bool {
+	t.Helper()
+
+	computes, err := a.WorkspaceComputesOf(t.Context(), id)
+	if err != nil {
+		t.Fatalf("read the computes: %v", err)
+	}
+
+	for i := range computes {
+		if c := &computes[i]; c.GenerationID != "" && c.Phase == workspace.PhaseRefused &&
+			strings.Contains(c.Detail, "no generation key") {
+			return true
+		}
+	}
+
+	return false
 }
