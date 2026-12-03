@@ -892,11 +892,11 @@ const (
 	//
 	// REFUSED, NEVER REPORTED, and only for a command that carries a set: an older node
 	// refuses the kind when it takes the command, so a command carrying one goes only to a
-	// process at this version, while one without goes where the token goes
-	// (VersionRepositoryToken), so a running workspace on a node a version behind keeps its
-	// token through a server-first upgrade. A workspace is placed only on a host
-	// registered at this version (alloc.WorkspaceWireVersion), so it can always be given
-	// its secrets. MinVersion does not move.
+	// process at this version, while one without goes where the token goes (the
+	// receiver's wire, VersionTokenReceiver, since #1191). A removal, which carries no
+	// token, still goes to a process at this version. A workspace is placed only on a host
+	// at the receiver's wire (alloc.WorkspaceWireVersion), above this one, so it can always
+	// be given its secrets. MinVersion does not move.
 	VersionWorkspaceSecrets = 67
 
 	// VersionBrowserContexts is the version from which a node carries an application's

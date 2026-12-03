@@ -515,8 +515,8 @@ type resources struct {
 	// a launch asked again after a write whose record failed knows a request may be in the
 	// guest's metadata, and withdraws it unless it asks for it again (#1150).
 	CloneRequested bool `json:"clone_requested,omitempty"`
-	// CloneTokened is an asked clone's repository token in the guest's metadata, recorded
-	// once delivered and before the guest is told its checkout: a clone asked but never
+	// CloneTokened is an asked clone's repository token held by the guest's receiver
+	// (#1191), recorded once delivered and before the guest is told its checkout: a clone asked but never
 	// tokened was never read, so a launch carrying no token withdraws it (#1150).
 	CloneTokened bool `json:"clone_tokened,omitempty"`
 	// ForkView is a fork's clone of its source's view (#1150), recorded before it is made,

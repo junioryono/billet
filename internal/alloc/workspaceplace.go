@@ -33,7 +33,7 @@ const WorkspaceWireVersion = 79
 // checkout in the store it names, its fork's network held until its proof, and a start
 // refused for its store never answered as one that started nothing
 // (nodeapi.VersionStartOnStore, mirrored and held equal by the same test). It is below
-// WorkspaceWireVersion on purpose: a node a version short of the token's wire recovers a
+// WorkspaceWireVersion on purpose: a node below the token's receiver's wire recovers a
 // running workspace correctly, and refusing it would stop every such node a server-first
 // upgrade meets. What it cannot do until it is upgraded is take a token: a workspace
 // running there goes without its renewal, so it has none once its token's hour is out,

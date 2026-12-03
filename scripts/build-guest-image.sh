@@ -2324,8 +2324,9 @@ start_browser_engine() {
 
 # GIT ASKS BILLET FOR GITHUB'S CREDENTIALS IN EVERY WORKSPACE (#1001): the helper answers
 # only for the workspace's own repository, from the token its host keeps in the secrets'
-# receiver (#1191) and replaces before it expires, and answers nothing while there is
-# none, so a token given later by a renewal is used as one given at the start is.
+# receiver (#1191) and replaces before it expires, and refuses while there is none, so
+# git asks no other helper, and a token given later by a renewal is used as one given at
+# the start is.
 # useHttpPath, because without the path git asks the helper alike for every github.com
 # repository. A failure is said and passed over: the checkout must still mount, and the
 # owner can set the two keys by hand.
