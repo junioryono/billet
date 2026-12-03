@@ -421,23 +421,29 @@ func (o *WorkspaceOps) response(a *Access, shares []workspace.Share) WorkspaceRe
 	r := workspaceResponse(&a.Workspace)
 	r.Role = a.Basis
 
-	// WHAT IS THE OWNER'S OWN is not a share's to see: a fork's source is another
-	// workspace, the conversation and the home are the owner's sign-in, and what GitHub or
-	// the guest refused the owner, or who asked a request, is said to the owner alone.
 	if !a.Owner() {
-		r.ForkedFrom = ""
-		r.Conversation, r.ConversationResumed, r.ConversationInHome, r.HomeUnsettled = "", false, false, ""
-		r.TokenRefusal, r.SecretsRefusal, r.RemovalRefusal, r.RequestedBy = "", "", "", ""
+		return granteeResponse(&r)
 	}
 
-	if a.Owner() {
-		r.Shares = make([]apiwire.WorkspaceShare, 0, len(shares))
-		for i := range shares {
-			r.Shares = append(r.Shares, shareResponse(&shares[i]))
-		}
+	r.Shares = make([]apiwire.WorkspaceShare, 0, len(shares))
+	for i := range shares {
+		r.Shares = append(r.Shares, shareResponse(&shares[i]))
 	}
 
 	return r
+}
+
+// granteeResponse is what of the owner's answer r a person a share names is shown, field by
+// field, so a field added later is the owner's alone until it is named here. Not shown:
+// a fork's source, which is another workspace; the conversation and the home, which are the
+// owner's sign-in; who asked a request; and what GitHub or the guest refused the owner.
+func granteeResponse(r *WorkspaceResponse) WorkspaceResponse {
+	return WorkspaceResponse{ID: r.ID, Name: r.Name, Repository: r.Repository, Organisation: r.Organisation,
+		Owner: r.Owner, Golden: r.Golden, State: r.State, Storage: r.Storage, Request: r.Request,
+		RequestedAt: r.RequestedAt, Branch: r.Branch, Recovery: r.Recovery, RemovalGuarded: r.RemovalGuarded,
+		Ref: r.Ref, Clone: r.Clone, CloneRefusal: r.CloneRefusal, CheckoutBranch: r.CheckoutBranch,
+		IdleWarnedAt: r.IdleWarnedAt, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, DestroyedAt: r.DestroyedAt,
+		Role: r.Role}
 }
 
 func shareResponse(s *workspace.Share) apiwire.WorkspaceShare {
