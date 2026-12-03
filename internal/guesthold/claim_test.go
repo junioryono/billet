@@ -100,7 +100,9 @@ func TestAGuestOlderThanTheClaimClaimsNothing(t *testing.T) {
 			return
 		}
 
-		_, _ = bufio.NewReader(guest).ReadString('\n')
+		if _, err := bufio.NewReader(guest).ReadString('\n'); err != nil {
+			return
+		}
 	}()
 
 	if _, _, claimed, err := AskClaim(node); err != nil || claimed {
@@ -131,7 +133,9 @@ func TestAClaimIsReadWholeOrRefused(t *testing.T) {
 				return
 			}
 
-			_, _ = io.WriteString(guest, answer+"\n")
+			if _, err := io.WriteString(guest, answer+"\n"); err != nil {
+				return
+			}
 		}()
 
 		if _, _, claimed, err := AskClaim(node); !errors.Is(err, ErrNotHeld) || claimed ||

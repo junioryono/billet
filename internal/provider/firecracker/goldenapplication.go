@@ -138,7 +138,7 @@ func (p *Provider) GoldenHold(ctx context.Context, id string) (provider.GoldenHo
 		return err
 	})
 
-	var refusal *guesthold.RefusalError
+	refusal, refused := errors.AsType[*guesthold.RefusalError](err)
 
 	switch {
 	case err == nil && claimed:
@@ -147,7 +147,7 @@ func (p *Provider) GoldenHold(ctx context.Context, id string) (provider.GoldenHo
 		return provider.GoldenHold{State: provider.HoldHeld, TokenHeld: tokenHeld}, nil
 	case errors.Is(err, provider.ErrNoGuestListener):
 		return provider.GoldenHold{State: provider.HoldNotYet, TokenHeld: tokenHeld}, nil
-	case errors.Is(err, guesthold.ErrUnfit) && errors.As(err, &refusal):
+	case errors.Is(err, guesthold.ErrUnfit) && refused:
 		return provider.GoldenHold{State: provider.HoldUnfit, Reason: refusal.Reason, TokenHeld: tokenHeld}, nil
 	default:
 		return provider.GoldenHold{}, fmt.Errorf("firecracker: ask %s's hold: %w", id, err)

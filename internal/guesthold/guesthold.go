@@ -340,7 +340,7 @@ func AwaitHeld(stream io.Reader) error {
 // whose billet predates the claim answers nothing and ends the connection, which is
 // claimed false too: it built none. A guest that answers a refusal is refused for good, and
 // anything else unreadable is an error, which the caller asks again.
-func AskClaim(stream io.ReadWriter) (commit, digest string, claimed bool, err error) {
+func AskClaim(stream io.ReadWriter) (string, string, bool, error) {
 	r := bufio.NewReader(stream)
 
 	first, err := ReadLine(r)
@@ -373,7 +373,7 @@ func AskClaim(stream io.ReadWriter) (commit, digest string, claimed bool, err er
 	}
 
 	word, rest, _ := strings.Cut(answer, " ")
-	commit, digest, _ = strings.Cut(rest, " ")
+	commit, digest, _ := strings.Cut(rest, " ")
 
 	if word != Claimed || !isCommit(commit) || !isFileDigest(digest) {
 		// NEVER QUOTED: the line is the guest's.
@@ -395,7 +395,7 @@ func isFileDigest(s string) bool {
 
 func lowerHex(s string) bool {
 	for i := range len(s) {
-		if !('0' <= s[i] && s[i] <= '9' || 'a' <= s[i] && s[i] <= 'f') {
+		if (s[i] < '0' || s[i] > '9') && (s[i] < 'a' || s[i] > 'f') {
 			return false
 		}
 	}

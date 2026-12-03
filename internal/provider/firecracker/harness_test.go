@@ -1172,7 +1172,9 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 		if unfit != "" {
 			f.record("unfit " + instance)
 
-			_, _ = io.WriteString(guest, guesthold.Unfit+" "+unfit+"\n")
+			if _, err := io.WriteString(guest, guesthold.Unfit+" "+unfit+"\n"); err != nil {
+				f.record("unanswered " + instance)
+			}
 
 			return
 		}
@@ -1199,7 +1201,9 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 		if err == nil && line == guesthold.Claim && claim != "" {
 			f.record("claimed " + instance)
 
-			_, _ = io.WriteString(guest, guesthold.Claimed+" "+claim+"\n")
+			if _, err := io.WriteString(guest, guesthold.Claimed+" "+claim+"\n"); err != nil {
+				f.record("unanswered " + instance)
+			}
 
 			return
 		}
