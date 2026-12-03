@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/alloc"
@@ -912,7 +913,7 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 
 	// ITS OWNER'S HOME SETTLED FIRST (#1316): the VMM is stopped with no warning its guest
 	// sees, so the guest ends its agent and writes the home back before it is.
-	r.settleHome(ctx, cmd, inst.ID, false, out)
+	asked := r.settleHome(ctx, cmd, inst.ID, false, out)
 
 	teardown, err := r.provider.Destroy(ctx, inst.ID)
 	if err != nil {
@@ -920,6 +921,9 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 	}
 
 	out.Stopped = teardown == provider.TeardownStopped
+	if out.Stopped {
+		r.settleOutlived(asked, out)
+	}
 
 	// A BROWSER SESSION'S START IS FORGOTTEN WITH ITS VMM: a launch of a new one under
 	// this compute is a new start. Its profiles go with it (#1023).
@@ -959,12 +963,12 @@ func (r *Runner) detachHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 // naming no home asks nothing.
 func (r *Runner) settleHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, instance string, sync bool,
 	out *nodeapi.WorkspaceResult,
-) {
+) time.Time {
 	// A COMMAND NAMING NO HOME IS SETTLED STILL when this node recorded one for the compute,
 	// or cannot tell: the plane sends no name when it could not read it.
 	if homeHint(cmd) == nil {
 		if _, found, err := r.readHomeRecord(cmd.Compute); err == nil && !found {
-			return
+			return time.Time{}
 		}
 	}
 
@@ -972,8 +976,10 @@ func (r *Runner) settleHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, i
 	if !ok {
 		out.HomeUnsettled = provider.UnsettledTooOld
 
-		return
+		return time.Time{}
 	}
+
+	asked := time.Now()
 
 	var err error
 	if sync {
@@ -989,10 +995,29 @@ func (r *Runner) settleHome(ctx context.Context, cmd nodeapi.WorkspaceCommand, i
 
 		out.HomeUnsettled = why
 
-		return
+		return asked
 	}
 
 	out.HomeSettled = true
+
+	return asked
+}
+
+// settleOutlived answers a settle asked at asked as could-not-tell once the stop it came
+// before is proved later than its hold (#1316): the guest's hold on its agent may have lapsed
+// first, and a start queued at its boot run and written to the home before the kill.
+func (r *Runner) settleOutlived(asked time.Time, out *nodeapi.WorkspaceResult) {
+	holds := r.settleHolds
+	if holds == 0 {
+		holds = provider.SettleHolds
+	}
+
+	if out.HomeSettled && !asked.IsZero() && time.Since(asked) >= holds {
+		r.log.Warn("a workspace's VMM was stopped after its settle's hold; what its home holds of its last writes "+
+			"is could-not-tell", "held", holds, "since", time.Since(asked))
+
+		out.HomeSettled, out.HomeUnsettled = false, provider.UnsettledUnanswered
+	}
 }
 
 // homeNotAttached answers a start whose home could not be attached: what the attach

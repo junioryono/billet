@@ -8,9 +8,11 @@
 -- it. home_unsettled is why the last stop of a VMM of this workspace was not settled (one
 -- of a closed set: agent, sync, no_agent, unanswered, too_old), and empty when it was, or
 -- when nothing was asked. A resume of the conversation this workspace held is refused
--- while it is set, unless its owner accepts what may be missing. A workspace already
--- stopped when this applies, whose conversation is kept in a home, was stopped by a billet
--- that settled nothing, so it is too old.
+-- while it is set, unless its owner accepts what may be missing. A workspace whose
+-- conversation is kept in a home and that holds no charged VMM when this applies (destroyed,
+-- failed, suspended, needing recovery, or destroying past its stop) had its last VMM stopped
+-- by a billet that settled nothing, so it is too old; one whose VMM still runs is settled at
+-- its next stop.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.
@@ -20,5 +22,5 @@ ALTER TABLE workspaces ADD COLUMN home_unsettled TEXT NOT NULL DEFAULT ''
 -- +billet:end
 
 -- +billet:statement
-UPDATE workspaces SET home_unsettled = 'too_old' WHERE conversation_home <> '' AND state IN ('destroyed', 'failed')
+UPDATE workspaces SET home_unsettled = 'too_old' WHERE conversation_home <> '' AND NOT EXISTS (SELECT 1 FROM workspace_computes c WHERE c.workspace_id = workspaces.id AND c.phase NOT IN ('gone', 'refused'))
 -- +billet:end

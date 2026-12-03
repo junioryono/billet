@@ -194,28 +194,58 @@ func TestASettlesMarkerHoldsUntilItsDeadline(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
 
-	if _, held := SettledUntil(dir+"/absent", now); held {
-		t.Fatal("an absent marker holds")
+	if _, held, err := SettledUntil(dir+"/absent", now); held || err != nil {
+		t.Fatalf("an absent marker holds %t (%v)", held, err)
 	}
 
 	marker := dir + "/agent-settled"
-	if err := os.WriteFile(marker, []byte(strconv.FormatInt(now.Add(time.Minute).Unix(), 10)+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(marker, []byte(strconv.FormatInt(now.Add(time.Minute).Unix(), 10)+" idle\n"),
+		0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, held := SettledUntil(marker, now); !held {
-		t.Fatal("a marker before its deadline does not hold")
+	if _, held, err := SettledUntil(marker, now); !held || err != nil {
+		t.Fatalf("a marker before its deadline does not hold (%v)", err)
 	}
 
-	if _, held := SettledUntil(marker, now.Add(2*time.Minute)); held {
+	if _, held, _ := SettledUntil(marker, now.Add(2*time.Minute)); held {
 		t.Fatal("a marker past its deadline holds")
 	}
 
+	// NO DEADLINE: SettledFor past its writing, to the second.
 	if err := os.WriteFile(marker, []byte("not a time"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	if until, held := SettledUntil(marker, time.Now()); !held || until.Before(time.Now().Add(SettledFor-time.Minute)) {
-		t.Fatalf("a marker with no deadline holds until %s (%t), want SettledFor past its writing", until, held)
+	written := time.Unix(now.Unix()-3600, 0)
+	if err := os.Chtimes(marker, written, written); err != nil {
+		t.Fatal(err)
+	}
+
+	if until, _, err := SettledUntil(marker, now); err != nil || !until.Equal(written.Add(SettledFor)) {
+		t.Fatalf("a marker with no deadline holds until %s (%v), want %s", until, err, written.Add(SettledFor))
+	}
+
+	// A MARKER THAT CANNOT BE LOOKED UP is an error, never absent.
+	loop := dir + "/loop"
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, held, err := SettledUntil(loop, now); err == nil || held {
+		t.Fatalf("a marker that cannot be looked up held %t (%v), want an error", held, err)
+	}
+}
+
+// A START THAT STARTED NOTHING, since no settle ended the agent, is answered as no agent, so
+// its node says neither that it started the agent nor that it left it stopped.
+func TestAResumeThatStartedNothingSaysNoAgent(t *testing.T) {
+	t.Parallel()
+
+	agent := &fakeAgent{startErr: ErrNotEnded}
+	conn, _ := serve(t, t.Context(), &Server{Checkout: &fakeCheckout{report: Report{State: Saved}}, Agent: agent})
+
+	if got := ask(t, conn, RequestResumeAgent); got.State != Unsettled || got.Why != WhyNoAgent {
+		t.Fatalf("a resume that started nothing answered %+v, want unsettled for no agent", got)
 	}
 }

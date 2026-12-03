@@ -412,7 +412,12 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// the settle answered would start the writer again before the VMM is stopped.
 	// Past its deadline, no stop is under way for that settle, and the agent starts: a
 	// refused removal whose start again never reached the guest leaves the marker behind.
-	if until, held := guestcheckout.SettledUntil(settledMarker, time.Now()); held {
+	until, held, err := guestcheckout.SettledUntil(settledMarker, time.Now())
+	if err != nil {
+		return fmt.Errorf("billet guest agent start: whether the home was settled for a stop: %w", err)
+	}
+
+	if held {
 		return fmt.Errorf("billet guest agent start: this workspace's home was settled for its VM's stop, so its "+
 			"agent is not started before %s; a refused removal starts it again", until.UTC().Format(time.RFC3339))
 	}

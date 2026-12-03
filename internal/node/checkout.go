@@ -149,7 +149,14 @@ func (r *Runner) resumeAgent(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 
 	// NOT CANCELLED WITH THE COMMAND: a node stopping mid-removal must not leave the agent the
 	// settle ended stopped. Its own bound is the guest's.
-	if err := settler.ResumeAgent(context.WithoutCancel(ctx), instance); err != nil {
+	err := settler.ResumeAgent(context.WithoutCancel(ctx), instance)
+
+	// NOTHING THE SETTLE ENDED (its guest says so): nothing was started, nor left stopped.
+	if provider.UnsettledWhy(err) == provider.UnsettledNoAgent {
+		return
+	}
+
+	if err != nil {
 		r.log.Warn("a refused removal's workspace runs without its coding agent: it could not be started again",
 			"compute", cmd.Compute, "workspace", cmd.Workspace, "error", err)
 
@@ -223,9 +230,12 @@ func (r *Runner) workspaceDestroySaved(ctx context.Context, cmd nodeapi.Workspac
 	// ITS OWNER'S HOME SETTLED BEFORE THE FREEZE (#1316), which must reach the kill within
 	// its bound: the agent ended, the home written back. A removal then refused starts the
 	// agent again.
-	r.settleHome(ctx, cmd, name, false, out)
+	asked := r.settleHome(ctx, cmd, name, false, out)
 
 	teardown, err := keeper.DestroySaved(ctx, name)
+	if teardown == provider.TeardownStopped {
+		r.settleOutlived(asked, out)
+	}
 
 	// A VMM NOT PROVED STOPPED BY AN ERROR runs on: the agent the settle may have ended is
 	// started again, whatever refused or failed the removal.

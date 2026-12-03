@@ -23,9 +23,14 @@ func (c *Controller) removeSaved(ctx context.Context, ws workspace.Workspace) er
 	// A REFUSAL IS RECORDED THOUGH THE PASS WAS CANCELLED: the node's answer is the
 	// owner's to read, and a pass ended after it would otherwise lose it, the removal asked
 	// again with the guest frozen again. The claim and the epoch fence it.
+	//
+	// AND WHAT ITS HOME HELD BEFORE IS WHAT IT HOLDS, nothing having stopped (#1316): never an
+	// earlier ask's placeholder.
 	refuse := func(why workspace.RemovalRefusal) error {
 		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
 		defer cancel()
+
+		c.keepHome(recordCtx, ws)
 
 		return c.alloc.RefuseRemoval(recordCtx, ws.ID, ws.Epoch, why)
 	}
@@ -89,12 +94,8 @@ func (c *Controller) removeSaved(ctx context.Context, ws workspace.Workspace) er
 	// again (#1316), and what its home held before is what it holds, nothing having stopped.
 	switch {
 	case res.Workspace.CheckoutUnsaved:
-		c.keepHome(ctx, ws)
-
 		return refuse(agentRefusal(workspace.RemovalUnsaved, res.Workspace))
 	case res.Workspace.CheckoutUnread:
-		c.keepHome(ctx, ws)
-
 		return refuse(agentRefusal(workspace.RemovalUnread, res.Workspace))
 	case !res.Workspace.Stopped:
 		// A STOP REQUESTED IS NOT A STOP PROVED: asked again, which finds the VMM and

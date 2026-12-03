@@ -174,3 +174,82 @@ func TestASuspendNamesItsHomeAndRecordsItsSync(t *testing.T) {
 		t.Fatalf("a stop settled on its guest's word left the record %q, want it cleared", got)
 	}
 }
+
+// WHETHER A STOP OWED ITS HOME AN ANSWER IS THE WORKSPACE'S OWN RECORD (#1316), never the wire
+// or the configuration at its stop: a workspace whose conversation is kept in a home, stopped
+// by a node that could not name it (below VersionHomes) or say what became of it, is recorded
+// so. (One whose conversation is kept nowhere is not: TestAConversationNeverKeptInAHomeIsNotResumed.)
+func TestAStopOwesItsHomeAnAnswerByTheWorkspacesRecord(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		wire   int
+		silent bool
+		want   string
+	}{
+		"a node that cannot name a home":       {wire: nodeapi.VersionHomes - 1, want: nodeapi.HomeTooOld},
+		"a node too old to settle":             {wire: nodeapi.VersionHomeSettle - 1, want: nodeapi.HomeTooOld},
+		"a current node that said nothing":     {wire: nodeapi.Version, silent: true, want: nodeapi.HomeUnanswered},
+		"a current node that settled the home": {wire: nodeapi.Version},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctl, a, wire := conversationController(t, &renamedAccess{})
+
+			first := createdWorkspace(t, ctl, a, "first")
+			passes(t, ctl, 2)
+
+			if row := workspaceRow(t, a, first.ID); row.ConversationHome == "" {
+				t.Fatal("the workspace recorded its conversation kept in no home")
+			}
+
+			wire.mu.Lock()
+			wire.wires = map[string]int{ctlNode: tc.wire}
+			wire.homeSilent = tc.silent
+			wire.mu.Unlock()
+
+			removeWorkspace(t, ctl, a, first.ID)
+
+			if got := workspaceRow(t, a, first.ID).HomeUnsettled; got != tc.want {
+				t.Fatalf("the stop recorded %q of its home, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// AN ABORTED SUSPEND STOPPED NOTHING (#1316): what its workspace's home held recorded before
+// it was asked is what it holds, never the placeholder it was asked under.
+func TestAnAbortedSuspendKeepsWhatItsHomeHeld(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire := conversationController(t, &renamedAccess{})
+	ctx := t.Context()
+
+	first := createdWorkspace(t, ctl, a, "first")
+	passes(t, ctl, 2)
+
+	if err := a.SetHomeUnsettled(ctx, first.ID, nodeapi.HomeTooOld); err != nil {
+		t.Fatal(err)
+	}
+
+	wire.mu.Lock()
+	wire.suspendAborts = true
+	wire.mu.Unlock()
+
+	if err := ctl.Request(ctx, first.ID, workspace.RequestSuspend, "octocat"); err != nil {
+		t.Fatalf("request a suspend: %v", err)
+	}
+
+	passes(t, ctl, 3)
+
+	if wire.count(nodeapi.CommandWorkspaceSuspend) == 0 {
+		t.Fatal("the suspend was never asked")
+	}
+
+	row := workspaceRow(t, a, first.ID)
+	if row.State != workspace.StateRunning || row.HomeUnsettled != nodeapi.HomeTooOld {
+		t.Fatalf("an aborted suspend left a %s workspace whose home is recorded %q, want a running one recorded "+
+			"too_old as before", row.State, row.HomeUnsettled)
+	}
+}

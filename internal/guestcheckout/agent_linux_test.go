@@ -4,6 +4,7 @@ package guestcheckout
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -131,8 +132,8 @@ func TestAnAgentThatDoesNotEndIsAnErrorAndOneWithNoProcessIsEnded(t *testing.T) 
 
 	// ITS MARKER SAYS IT ENDED NOTHING, so a refused removal's start again starts nothing.
 	if err := (SystemdAgent{Systemctl: idle, Unit: agentUnit, CgroupRoot: emptyRoot, Marker: marker}).
-		Start(t.Context()); err != nil {
-		t.Fatalf("Start after a settle that ended nothing: %v", err)
+		Start(t.Context()); !errors.Is(err, ErrNotEnded) {
+		t.Fatalf("Start after a settle that ended nothing: %v, want ErrNotEnded", err)
 	}
 
 	if _, err := os.Stat(calls); !os.IsNotExist(err) {
@@ -164,9 +165,10 @@ func TestAnAgentThatDoesNotEndIsAnErrorAndOneWithNoProcessIsEnded(t *testing.T) 
 
 // THE CHECKOUT IS SYNCED AND MUST BE THERE; A HOME THAT IS NO MOUNT IS NOT SYNCED: a home not
 // mounted is the guest's own disk, nothing of the owner's.
+//
+// Not parallel: every Sync shares the package's one-sync gate, which a parallel one would
+// hold.
 func TestTheHomeIsSyncedOnlyWhenItIsAMountAndTheCheckoutAlways(t *testing.T) {
-	t.Parallel()
-
 	dir := t.TempDir()
 	home := filepath.Join(dir, "home")
 
@@ -219,10 +221,10 @@ func TestTheAgentIsStartedAgainByRestartingItsUnit(t *testing.T) {
 	}
 
 	// NO MARKER IS NO SETTLE THAT ENDED THE AGENT: a healthy agent is not restarted.
-	_, untouched := fakeSystemctl(t, cgroup, false)
-	if err := (SystemdAgent{Systemctl: systemctl, Unit: agentUnit, CgroupRoot: root, Marker: marker}).
-		Start(t.Context()); err != nil {
-		t.Fatalf("Start with no marker: %v", err)
+	fresh, untouched := fakeSystemctl(t, cgroup, false)
+	if err := (SystemdAgent{Systemctl: fresh, Unit: agentUnit, CgroupRoot: root, Marker: marker}).
+		Start(t.Context()); !errors.Is(err, ErrNotEnded) {
+		t.Fatalf("Start with no marker: %v, want ErrNotEnded", err)
 	}
 
 	if _, err := os.Stat(untouched); !os.IsNotExist(err) {
@@ -230,11 +232,37 @@ func TestTheAgentIsStartedAgainByRestartingItsUnit(t *testing.T) {
 	}
 }
 
+// A SETTLE WHOSE AGENT AN EARLIER SETTLE ENDED, AND WHOSE START AGAIN NEVER CAME, KEEPS WHAT IT
+// IS OWED: its marker still says the agent was ended, so a refused removal starts it again.
+func TestASettleKeepsAnEarlierSettlesUnkeptStart(t *testing.T) {
+	root, cgroup := unitCgroup(t, false)
+	systemctl, calls := fakeSystemctl(t, cgroup, false)
+	marker := filepath.Join(t.TempDir(), "agent-settled")
+	t.Setenv("BILLET_TEST_MARKER", marker)
+
+	if err := os.WriteFile(marker, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := SystemdAgent{Systemctl: systemctl, Unit: agentUnit, CgroupRoot: root, Marker: marker}
+	if err := a.End(t.Context()); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+
+	if err := a.Start(t.Context()); err != nil {
+		t.Fatalf("Start after an earlier settle's unkept start: %v", err)
+	}
+
+	if got := calledWith(t, calls); got != "restart -- "+agentUnit {
+		t.Fatalf("Start ran systemctl %q, want the unit restarted", got)
+	}
+}
+
 // A MOUNTED HOME IS SYNCED, AND THEN THE CHECKOUT; a home that is no mount is not, and one
 // whose sync fails fails the whole.
+//
+// Not parallel: every Sync shares the package's one-sync gate.
 func TestAMountedHomeIsSyncedAndThenTheCheckout(t *testing.T) {
-	t.Parallel()
-
 	checkout := t.TempDir()
 
 	var synced []string
@@ -261,7 +289,7 @@ func TestAMountedHomeIsSyncedAndThenTheCheckout(t *testing.T) {
 		return nil
 	}}
 
-	if err := failing.Sync(t.Context()); err == nil {
-		t.Fatal("a home whose sync failed was answered synced")
+	if err := failing.Sync(t.Context()); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("a home whose sync failed answered %v, want its failure", err)
 	}
 }

@@ -47,7 +47,21 @@ func TestAnAgentStartRefusesWhileItsHomeIsSettledForAStop(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := start(); err != nil && strings.Contains(err.Error(), "settled for its VM's stop") {
-		t.Fatalf("a start after the settle's deadline was refused for it: %v", err)
+	if err := start(); err == nil || strings.Contains(err.Error(), "settled for its VM's stop") ||
+		!strings.Contains(err.Error(), "nobody-billet-test") {
+		t.Fatalf("a start after the settle's deadline answered %v, want it to go on to its account", err)
+	}
+
+	// A MARKER THAT CANNOT BE LOOKED UP refuses, never taken as absent.
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(marker, marker); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := start(); err == nil || !strings.Contains(err.Error(), "whether the home was settled") {
+		t.Fatalf("a start whose marker could not be looked up answered %v, want it refused", err)
 	}
 }

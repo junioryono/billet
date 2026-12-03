@@ -490,6 +490,9 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 	}
 
 	if res.Workspace.Aborted {
+		// AN ABORTED SUSPEND STOPPED NOTHING: what its home held before is what it holds.
+		c.keepHome(ctx, ws)
+
 		current, err := c.alloc.Workspace(ctx, ws.ID)
 		if err != nil {
 			return err

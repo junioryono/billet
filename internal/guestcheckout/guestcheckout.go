@@ -543,15 +543,20 @@ const SettledFor = SettleBound + FreezeBound + 30*time.Second
 // SettledUntil is the deadline a settle's marker at path holds, and whether one is there
 // and still holds at now: a marker that cannot be read, or holds no deadline, holds until
 // SettledFor past its modification.
-func SettledUntil(path string, now time.Time) (time.Time, bool) {
+//
+// A marker that is absent holds nothing; one that cannot be looked up is an error, which a
+// start refuses by, could-not-tell never being taken as absent.
+func SettledUntil(path string, now time.Time) (time.Time, bool, error) {
 	info, err := os.Stat(path)
-	if err != nil {
-		return time.Time{}, false
+	if errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, false, nil
+	} else if err != nil {
+		return time.Time{}, false, fmt.Errorf("guestcheckout: look up the settle's marker: %w", err)
 	}
 
 	until := info.ModTime().Add(SettledFor)
 
-	if raw, err := os.ReadFile(path); err == nil { //nolint:gosec // G304: the marker's fixed path, root's
+	if raw, err := os.ReadFile(path); err == nil {
 		if fields := strings.Fields(string(raw)); len(fields) > 0 {
 			if secs, err := strconv.ParseInt(fields[0], 10, 64); err == nil {
 				until = time.Unix(secs, 0)
@@ -559,8 +564,11 @@ func SettledUntil(path string, now time.Time) (time.Time, bool) {
 		}
 	}
 
-	return until, now.Before(until)
+	return until, now.Before(until), nil
 }
+
+// ErrNotEnded is an agent's Start that started nothing, since no settle ended it.
+var ErrNotEnded = errors.New("guestcheckout: no settle ended the coding agent")
 
 // The bounds of settling the home (#1316), from the request's reading to the answer: the
 // asker's own bound is SettleBound and a little more.
@@ -912,7 +920,10 @@ func (s *Server) resumeAgent(ctx context.Context) Report {
 	startCtx, cancel := context.WithTimeout(ctx, AgentStartBound)
 	defer cancel()
 
-	if err := s.Agent.Start(startCtx); err != nil {
+	if err := s.Agent.Start(startCtx); errors.Is(err, ErrNotEnded) {
+		// NOTHING ENDED, NOTHING STARTED: its node says neither.
+		return unsettled(WhyNoAgent)
+	} else if err != nil {
 		s.logf("the coding agent could not be started again", err)
 
 		return unsettled(WhyAgent)

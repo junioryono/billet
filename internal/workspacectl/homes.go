@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/workspace"
@@ -84,27 +85,39 @@ func WithHomes(h Homes) Option { return func(c *Controller) { c.homes = h } }
 func (c *Computes) recordHome(ctx context.Context, id string, cmp workspace.Compute, home *nodeapi.HomeDelivery,
 	wire int, res *nodeapi.WorkspaceResult,
 ) error {
-	// AN ANSWER IS RECORDED THOUGH NO HOME WAS NAMED: the node settles from its own record of
-	// one, which a deployment that no longer names homes still holds.
-	answered := res != nil && (res.HomeSettled || res.HomeUnsettled != "")
-	if cmp.Kind != workspace.KindWorkspace || id == "" || res == nil || (home == nil && !answered) {
+	if cmp.Kind != workspace.KindWorkspace || id == "" || res == nil {
 		return nil
 	}
+
+	// AN ANSWER IS RECORDED THOUGH NO HOME WAS NAMED: the node settles from its own record of
+	// one, which a deployment that no longer names homes still holds.
+	answered := wire >= nodeapi.VersionHomeSettle && (res.HomeSettled || res.HomeUnsettled != "")
 
 	var why string
 
 	switch {
-	case wire < nodeapi.VersionHomeSettle:
-		why = nodeapi.HomeTooOld
-	case res.HomeSettled:
+	case answered && res.HomeSettled:
 		why = ""
-	case res.HomeUnsettled != "":
+	case answered:
 		why = res.HomeUnsettled
 		if !nodeapi.HomeUnsettledReasons[why] {
 			why = nodeapi.HomeUnanswered
 		}
 	default:
-		return nil
+		// NO ANSWER OF A HOME: whether one was owed is the home named, or the workspace's own
+		// record of the home its conversation is kept in, never this configuration or this
+		// wire, which can change between a launch and its stop.
+		if home == nil {
+			owed, err := c.homeOwed(ctx, id)
+			if err != nil || !owed {
+				return err
+			}
+		}
+
+		why = nodeapi.HomeUnanswered
+		if wire < nodeapi.VersionHomeSettle {
+			why = nodeapi.HomeTooOld
+		}
 	}
 
 	if why != "" {
@@ -113,6 +126,36 @@ func (c *Computes) recordHome(ctx context.Context, id string, cmp workspace.Comp
 	}
 
 	return c.ledger.SetHomeUnsettled(ctx, id, why)
+}
+
+// homeOwed is whether workspace id keeps its conversation in its owner's home, by its own
+// record: a workspace no longer there owes nothing.
+func (c *Computes) homeOwed(ctx context.Context, id string) (bool, error) {
+	ws, err := c.ledger.Workspace(ctx, id)
+	if errors.Is(err, alloc.ErrWorkspaceNotFound) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+
+	return ws.ConversationHome != "", nil
+}
+
+// endedUnsettled records the home of cmp's workspace unanswered before cmp is proved gone
+// by its VMM's own end (#1316): nothing settled it.
+func (c *Computes) endedUnsettled(ctx context.Context, cmp workspace.Compute) error {
+	if cmp.Kind != workspace.KindWorkspace || cmp.WorkspaceID == "" {
+		return nil
+	}
+
+	if c.homes == nil {
+		owed, err := c.homeOwed(ctx, cmp.WorkspaceID)
+		if err != nil || !owed {
+			return err
+		}
+	}
+
+	return c.ledger.SetHomeUnsettled(ctx, cmp.WorkspaceID, nodeapi.HomeUnanswered)
 }
 
 // homeUnanswered records workspace id's home pending before a stop of cmp that names it is

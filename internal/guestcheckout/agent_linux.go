@@ -55,14 +55,22 @@ const pollEvery = 100 * time.Millisecond
 func (a SystemdAgent) End(ctx context.Context) error {
 	// THE MARKER FIRST, so a start queued at boot that runs after this answered never starts
 	// the writer again before the VMM is stopped.
+	prior, _ := os.ReadFile(a.marker()) //nolint:gosec // G304: the marker's fixed path, root's
+
 	until := strconv.FormatInt(time.Now().Add(SettledFor).Unix(), 10)
 	if err := os.WriteFile(a.marker(), []byte(until+"\n"), 0o644); err != nil { //nolint:gosec // G306: root's, read by root's start
 		return fmt.Errorf("guestcheckout: leave the settle's marker: %w", err)
 	}
 
 	// NO AGENT RUNNING: the marker still holds a start queued at boot back, and says the
-	// settle ended nothing, so a refused removal starts nothing either.
+	// settle ended nothing, so a refused removal starts nothing either; unless an earlier
+	// settle's start again never came, whose marker said it ended the agent, which is still
+	// owed its start.
 	if empty, err := a.ended(); err == nil && empty {
+		if a.endedBefore(prior) {
+			return nil
+		}
+
 		if err := os.WriteFile(a.marker(), []byte(until+" "+settledIdle+"\n"), 0o644); err != nil { //nolint:gosec // G306: as above
 			return fmt.Errorf("guestcheckout: leave the settle's marker: %w", err)
 		}
@@ -222,7 +230,7 @@ func (a SystemdAgent) Start(ctx context.Context) error {
 	// itself.
 	raw, err := os.ReadFile(a.marker())
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return ErrNotEnded
 	} else if err != nil {
 		return fmt.Errorf("guestcheckout: read the settle's marker: %w", err)
 	}
@@ -231,8 +239,8 @@ func (a SystemdAgent) Start(ctx context.Context) error {
 		return fmt.Errorf("guestcheckout: remove the settle's marker: %w", err)
 	}
 
-	if fields := strings.Fields(string(raw)); len(fields) > 1 && fields[1] == settledIdle {
-		return nil
+	if !a.endedBefore(raw) {
+		return ErrNotEnded
 	}
 
 	//nolint:gosec // G204: systemctl by the absolute path the service was started with, and the unit it names.
@@ -241,4 +249,12 @@ func (a SystemdAgent) Start(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// endedBefore is whether a marker's bytes say its settle ended the agent: there, and not
+// idle.
+func (SystemdAgent) endedBefore(raw []byte) bool {
+	fields := strings.Fields(string(raw))
+
+	return len(fields) > 0 && (len(fields) < 2 || fields[1] != settledIdle)
 }

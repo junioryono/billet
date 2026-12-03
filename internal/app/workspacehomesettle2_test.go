@@ -17,7 +17,7 @@ func TestAStopAnsweredWithNothingOfItsHomeIsUnanswered(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct{ unsettled, want string }{
-		"nothing said":             {"", nodeapi.HomePending},
+		"nothing said":             {"", nodeapi.HomeUnanswered},
 		"a reason outside the set": {"lost", nodeapi.HomeUnanswered},
 	} {
 		unsettled := tc.unsettled

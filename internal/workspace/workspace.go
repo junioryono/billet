@@ -373,7 +373,7 @@ const (
 
 // agentStartHint is how the owner starts a workspace's coding agent again by hand.
 const agentStartHint = "start it again from the workspace's terminal with " +
-	"`sudo systemctl restart billet-guest-coding-agent`"
+	"`sudo systemctl restart billet-guest-coding-agent` once a minute has passed since its removal was refused"
 
 // Valid reports whether r is one of the reasons.
 func (r RemovalRefusal) Valid() bool {

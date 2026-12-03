@@ -5,10 +5,10 @@ import (
 	"testing"
 )
 
-// MIGRATION 113 MARKS A WORKSPACE STOPPED BEFORE IT, WHOSE CONVERSATION IS KEPT IN A HOME, TOO
-// OLD (#1316): a billet before it stopped every VMM without settling the home, so a resume of
-// that conversation says so; a workspace still open, or one whose conversation was never
-// kept in a home, is left as it was.
+// MIGRATION 113 MARKS A WORKSPACE WHOSE LAST VMM WAS STOPPED BEFORE IT, AND WHOSE CONVERSATION
+// IS KEPT IN A HOME, TOO OLD (#1316): a billet before it stopped every VMM without settling the
+// home, so a resume of that conversation says so, whatever state the workspace is in; one
+// whose VMM still runs, or whose conversation was never kept in a home, is left as it was.
 func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 	t.Parallel()
 
@@ -26,6 +26,10 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 		for _, row := range []struct{ id, state, home string }{
 			{"stopped-kept", "destroyed", "cephfs"},
 			{"failed-kept", "failed", "efs:us-west-2/fs-0123456789abcdef0"},
+			{"suspended-kept", "suspended", "cephfs"},
+			{"recovery-kept", "needs_recovery", "cephfs"},
+			{"destroying-kept", "destroying", "cephfs"},
+			{"recovery-still-charged", "needs_recovery", "cephfs"},
 			{"running-kept", "running", "cephfs"},
 			{"stopped-on-its-disk", "destroyed", ""},
 		} {
@@ -33,6 +37,22 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 				`golden_id, volume, state, created_at, updated_at, conversation_home) VALUES (?, 'octocat', 'acme', `+
 				`'acme/web', ?, 'g', 'v', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', ?)`,
 				row.id, row.id, row.state, row.home); err != nil {
+				return err
+			}
+		}
+
+		// EACH VMM: gone or refused for those stopped, charged for those still running.
+		for _, cmp := range []struct{ id, workspace, phase string }{
+			{"c-stopped", "stopped-kept", "gone"},
+			{"c-recovery", "recovery-kept", "gone"},
+			{"c-destroying", "destroying-kept", "refused"},
+			{"c-charged", "recovery-still-charged", "running"},
+			{"c-running-old", "running-kept", "gone"},
+			{"c-running", "running-kept", "running"},
+		} {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_computes (id, kind, node, provider, vcpu, memory, `+
+				`phase, created_at, workspace_id) VALUES (?, 'workspace', 'n1', 'firecracker', 2, 4096, ?, `+
+				`'2026-12-01T00:00:00Z', ?)`, cmp.id, cmp.phase, cmp.workspace); err != nil {
 				return err
 			}
 		}
@@ -53,7 +73,8 @@ func TestMigration113MarksTheStoppedHoldersOfAHomeTooOld(t *testing.T) {
 
 	t.Cleanup(func() { _ = db.Close() })
 
-	want := map[string]string{"stopped-kept": "too_old", "failed-kept": "too_old", "running-kept": "",
+	want := map[string]string{"stopped-kept": "too_old", "failed-kept": "too_old", "suspended-kept": "too_old",
+		"recovery-kept": "too_old", "destroying-kept": "too_old", "recovery-still-charged": "", "running-kept": "",
 		"stopped-on-its-disk": ""}
 
 	if err := db.View(ctx, func(tx Querier) error {

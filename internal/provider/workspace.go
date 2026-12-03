@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
@@ -607,6 +608,12 @@ type HomeSettler interface {
 	// it ran, after a settle whose removal was refused: nil only on the guest's word.
 	ResumeAgent(ctx context.Context, instance string) error
 }
+
+// SettleHolds is how long a settle holds, from before it is asked: a stop proved within it
+// killed the VMM before the guest's own hold on its agent lapsed (guestcheckout.SettledFor,
+// counted from the agent's end, which is later), so the agent wrote nothing after its home
+// was written back. A stop proved later is answered as one whose settle could not be told.
+const SettleHolds = 45 * time.Second
 
 // Why a home is unsettled: a closed set, so a caller names one without quoting the guest.
 const (

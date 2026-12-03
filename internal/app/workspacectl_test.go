@@ -79,6 +79,8 @@ type scriptedWire struct {
 	// otherwise; and homeSilent answers nothing of it, as a node that asked nothing.
 	homeUnsettled string
 	homeSilent    bool
+	// suspendAborts answers every suspend aborted, its VMM running on.
+	suspendAborts bool
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -224,6 +226,12 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	case nodeapi.CommandWorkspaceFind:
 		res.Workspace.Found, res.Workspace.Running = w.found, w.running
 	case nodeapi.CommandWorkspaceSuspend:
+		if w.suspendAborts {
+			res.Workspace.Aborted = true
+
+			return nodeapi.CommandResult{Error: "the capture was undone", Workspace: res.Workspace}, incarnation, nil
+		}
+
 		res.Workspace.Stopped = true
 		if body.Home != nil {
 			res.Workspace.HomeSettled, res.Workspace.HomeUnsettled = !w.homeSilent && w.homeUnsettled == "", w.homeUnsettled

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -21,6 +22,8 @@ type settlingProvider struct {
 	*checkoutProvider
 
 	settleErr, startErr error
+	// afterSaved runs once DestroySaved has answered.
+	afterSaved func()
 
 	mu   sync.Mutex
 	acts []string
@@ -45,8 +48,13 @@ func (p *settlingProvider) SyncHome(context.Context, string) error {
 	return p.settleErr
 }
 
-func (p *settlingProvider) ResumeAgent(context.Context, string) error {
+func (p *settlingProvider) ResumeAgent(ctx context.Context, _ string) error {
 	p.note("resume-agent")
+
+	// A START AGAIN ASKED UNDER THE COMMAND'S CANCELLATION never reaches its guest.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	return p.startErr
 }
@@ -54,7 +62,12 @@ func (p *settlingProvider) ResumeAgent(context.Context, string) error {
 func (p *settlingProvider) DestroySaved(ctx context.Context, instance string) (provider.Teardown, error) {
 	p.note("destroy-saved")
 
-	return p.checkoutProvider.DestroySaved(ctx, instance)
+	teardown, err := p.checkoutProvider.DestroySaved(ctx, instance)
+	if p.afterSaved != nil {
+		p.afterSaved()
+	}
+
+	return teardown, err
 }
 
 func (p *settlingProvider) Destroy(ctx context.Context, id string) (provider.Teardown, error) {
@@ -102,6 +115,8 @@ func TestAWorkspacesHomeIsSettledBeforeItsVMMIsStopped(t *testing.T) {
 		unsettled         string
 		agentRestarted    bool
 		agentNotRestarted bool
+		// outlived proves every stop after its settle's hold.
+		outlived bool
 	}{
 		"a destroy, settled": {kind: nodeapi.CommandWorkspaceDestroy, home: true, acts: "settle,destroy",
 			settled: true},
@@ -123,6 +138,13 @@ func TestAWorkspacesHomeIsSettledBeforeItsVMMIsStopped(t *testing.T) {
 		"a removal refused, its agent not started again": {kind: nodeapi.CommandWorkspaceDestroySaved, home: true,
 			saved: provider.ErrCheckoutUnread, startErr: errors.New("failed"),
 			acts: "settle,destroy-saved,resume-agent", agentNotRestarted: true},
+		"a removal refused, its settle having ended nothing": {kind: nodeapi.CommandWorkspaceDestroySaved, home: true,
+			saved: provider.ErrCheckoutUnsaved, startErr: &provider.HomeUnsettled{Why: provider.UnsettledNoAgent},
+			acts: "settle,destroy-saved,resume-agent"},
+		"a destroy proved after its settle's hold": {kind: nodeapi.CommandWorkspaceDestroy, home: true,
+			outlived: true, acts: "settle,destroy", unsettled: provider.UnsettledUnanswered},
+		"a removal proved after its settle's hold": {kind: nodeapi.CommandWorkspaceDestroySaved, home: true,
+			outlived: true, acts: "settle,destroy-saved", unsettled: provider.UnsettledUnanswered},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -131,13 +153,22 @@ func TestAWorkspacesHomeIsSettledBeforeItsVMMIsStopped(t *testing.T) {
 			p := &settlingProvider{checkoutProvider: &checkoutProvider{fakeProvider: fake, saved: tc.saved},
 				settleErr: tc.settleErr, startErr: tc.startErr}
 			r := settlingRunner(t, p, compute)
+			if tc.outlived {
+				r.settleHolds = time.Nanosecond
+			}
 
 			cmd := nodeapi.WorkspaceCommand{Compute: compute, Provider: config.ProviderDocker}
 			if tc.home {
 				cmd.Home = aNamedHome()
 			}
 
-			res := r.WorkspaceCommand(t.Context(), tc.kind, cmd, false)
+			// THE COMMAND CANCELLED ONCE ITS REMOVAL IS ANSWERED: the start again still goes.
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			p.afterSaved = cancel
+
+			res := r.WorkspaceCommand(ctx, tc.kind, cmd, false)
 			if !res.OK && tc.saved == nil {
 				t.Fatalf("answered %s", res.Error)
 			}
