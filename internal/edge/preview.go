@@ -894,6 +894,21 @@ func previewRefusal(status int) string {
 func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth.Grant, port uint16,
 	workspace string,
 ) (*previewBinding, int) {
+	b, status := s.bindPreviewTries(ctx, ps, g, port, workspace)
+
+	// A SESSION THAT ENDED is said, whatever its last read refused, as its next request would
+	// be told: its cookie is cleared and the person signs in again.
+	if status != http.StatusOK && ps.hasEnded() {
+		return nil, http.StatusUnauthorized
+	}
+
+	return b, status
+}
+
+// bindPreviewTries is bindPreview's reads, before the session is asked whether it ended.
+func (s *Server) bindPreviewTries(ctx context.Context, ps *previewSession, g *webauth.Grant, port uint16,
+	workspace string,
+) (*previewBinding, int) {
 	// THE WORKSPACE IS READ OUTSIDE THE SESSION'S LOCK, so a slow ledger holds no reaper and
 	// no other request of the session; what was read is installed only if the session
 	// still stands and no other binding was installed meanwhile, which may since have
@@ -902,10 +917,6 @@ func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth
 		b, status, done, generation := ps.current(g, port, s.opts.Now(), s.mayPreview)
 		if done && b != nil && b.target.Basis != BasisOwner {
 			if b, status, again := s.recheckShare(ctx, ps, g, port, b); !again {
-				if status == http.StatusServiceUnavailable && ps.hasEnded() {
-					return nil, http.StatusUnauthorized
-				}
-
 				return b, status
 			}
 
@@ -924,11 +935,6 @@ func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth
 		if b, status, installed := s.install(ps, t, port, generation); installed {
 			return b, status
 		}
-	}
-
-	// A SESSION THAT ENDED is said, as its next request would be told.
-	if ps.hasEnded() {
-		return nil, http.StatusUnauthorized
 	}
 
 	return nil, http.StatusServiceUnavailable
@@ -1076,8 +1082,9 @@ func (ps *previewSession) serves(b *previewBinding, now time.Time) (bool, bool) 
 
 // proofAge is how long ago b's proof was, at now: the older of the monotonic clock's age,
 // which a wall clock stepped back cannot make young, and the wall clock's, which counts a
-// host's sleep the monotonic clock does not. A clock reading before the proof, or a proof
-// taken away, is as old as a proof can be, never younger than none.
+// host's sleep the monotonic clock does not (a wall clock stepped back alone leaves the
+// monotonic age). A clock reading before the proof, or a proof taken away, is as old as a
+// proof can be, never younger than none.
 func proofAge(now time.Time, b *previewBinding) time.Duration {
 	proved := b.proved.Load()
 	if proved == nil {
@@ -1085,7 +1092,7 @@ func proofAge(now time.Time, b *previewBinding) time.Duration {
 	}
 
 	age, wall := now.Sub(*proved), now.Round(0).Sub(proved.Round(0))
-	if age < 0 || wall < 0 {
+	if age < 0 {
 		return math.MaxInt64
 	}
 

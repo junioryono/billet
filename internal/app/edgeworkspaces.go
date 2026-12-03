@@ -36,7 +36,10 @@ type edgeWorkspaces struct {
 	agent func(ctx context.Context, ws workspace.Workspace) api.AgentState
 }
 
-var _ api.AgentStateReader = (*edgeWorkspaces)(nil)
+var (
+	_ api.AgentStateReader = (*edgeWorkspaces)(nil)
+	_ api.ProofKeeper      = (*edgeWorkspaces)(nil)
+)
 
 // AgentState is what ws's coding agent is doing, as its guest reports it, or why that is
 // unknown: never an error, so a show is never held by a guest.

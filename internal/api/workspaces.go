@@ -286,11 +286,26 @@ func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (Wo
 	// expiring), and the answer was read for it before. THE GRANT ITSELF IS ASKED, since its
 	// end reaches a request bound to it only on a goroutine of its own, AND BOTH DEADLINES
 	// AGAINST THE CLOCK, since a deadline passes before the timer that says so has run.
-	if ended := afterRead(ctx, g, time.Now()); ended != nil {
-		return WorkspaceResponse{}, ended
+	if settled := settle(ctx, g, refused, time.Now()); settled != nil {
+		return WorkspaceResponse{}, settled
 	}
 
-	return resp, refused
+	return resp, nil
+}
+
+// settle is what a read for g in ctx answers at now, given what its reads refused: a grant
+// that ended first, as unauthenticated; then a refusal the reads already knew, which a
+// request's own end does not make could-not-tell; then a request that ended, unreadable.
+func settle(ctx context.Context, g *webauth.Grant, refused *Refusal, now time.Time) *Refusal {
+	if !g.HoldsAt(now) {
+		return refuseGrantEnded
+	}
+
+	if refused != nil {
+		return refused
+	}
+
+	return afterRead(ctx, g, now)
 }
 
 // get is Get's reads, before the session is asked whether its answer may be said.

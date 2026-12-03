@@ -359,11 +359,18 @@ func (o *WorkspaceOps) ListShared(ctx context.Context, g *webauth.Grant, ended b
 	list, refused := o.listShared(ctx, g, ended)
 
 	// A REQUEST WHOSE SESSION ENDED WHILE IT WAS LISTED is answered nothing of it, as a show is.
-	if gone := afterRead(ctx, g, time.Now()); gone != nil {
-		return WorkspaceList{}, gone
+	if settled := settle(ctx, g, refused, time.Now()); settled != nil {
+		return WorkspaceList{}, settled
 	}
 
-	return list, refused
+	return list, nil
+}
+
+// ProofKeeper is a backend that says, asking GitHub nothing, whether GitHub's yes to person
+// seeing ws (writing it, with write) is still kept and stands: what a shared list holds its
+// rows to once every row was proved, so a refusal another request heard meanwhile answers it.
+type ProofKeeper interface {
+	ProofKept(ws workspace.Workspace, person int64, write bool) bool
 }
 
 // listShared is ListShared's reads, before the session is asked whether its answer may be
@@ -452,15 +459,31 @@ func (o *WorkspaceOps) listShared(ctx context.Context, g *webauth.Grant, ended b
 	// last pass, a kept yes costing nothing, is what the list answers on; each pass that
 	// hears a refusal leaves a row fewer, so there are at most as many passes as rows. Each
 	// row is shown as its last proof read it.
-	for pass := 0; pass <= len(proved); pass++ {
+	keeper, keeps := o.ws.(ProofKeeper)
+	settledRows := false
+
+	// AT MOST twice a pass a row, and one more: each pass that hears a refusal leaves a row
+	// fewer, and a sweep the kept proofs failed is followed by a pass that proves each row anew.
+	for pass := 0; pass <= 2*len(proved)+1 && !settledRows; pass++ {
 		var (
 			next    []Access
 			refused bool
 		)
 
 		for i := range rows {
+			repo := repository{id: rows[i].Workspace.RepositoryID, organisation: rows[i].Workspace.OrganisationID,
+				name: strings.ToLower(rows[i].Workspace.Repository)}
+			if refusedIn[repo] {
+				// GITHUB'S NO for this repository answers its other rows, without asking again.
+				refused = true
+
+				continue
+			}
+
 			switch again, refusal := o.provedOr429(ctx, rows[i], false, proveCached, workspace.ActionView); {
-			case refusal == refuseNoWorkspace, refusal == refuseGrantGone:
+			case refusal == refuseNoWorkspace:
+				refusedIn[repo], refused = true, true
+			case refusal == refuseGrantGone:
 				refused = true
 			case refusal != nil:
 				return WorkspaceList{}, refusal
@@ -472,9 +495,13 @@ func (o *WorkspaceOps) listShared(ctx context.Context, g *webauth.Grant, ended b
 
 		rows = next
 
-		if !refused {
-			break
-		}
+		// A PASS THAT HEARD NO REFUSAL is held, in one sweep that asks GitHub nothing, to what
+		// is kept: a refusal another request heard while it passed sends the list round again.
+		settledRows = len(rows) == 0 || !refused && (!keeps || keptAll(keeper, rows))
+	}
+
+	if !settledRows {
+		return WorkspaceList{}, refuseGranteeUnproved
 	}
 
 	out.Workspaces = make([]WorkspaceResponse, 0, len(rows))
@@ -483,6 +510,17 @@ func (o *WorkspaceOps) listShared(ctx context.Context, g *webauth.Grant, ended b
 	}
 
 	return out, nil
+}
+
+// keptAll says every row's yes is still kept and stands.
+func keptAll(keeper ProofKeeper, rows []Access) bool {
+	for i := range rows {
+		if !keeper.ProofKept(rows[i].Workspace, rows[i].Person, rows[i].ProvedWriter) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // response is ws as a's person is shown it: their role, and to its owner its shares.

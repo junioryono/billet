@@ -643,12 +643,17 @@ func TestAShowProvesAgainOnTheSameQuestionAndAsksTheSessionLast(t *testing.T) {
 		t.Errorf("a show whose second proof found the budget spent: %d %s, want 404", code, body)
 	}
 
+	// A SESSION THAT ENDED WHILE ITS PROOF WAS ASKED, the proof refusing: told the session
+	// ended, never the refusal.
 	ended := hubot(t)
 	ws.sharing.during = func(*fakeWorkspaces) { ended.End() }
+	ws.sharing.next = []error{api.ErrNotProved}
 
 	if code, _, body := getAs(t, a, ended, wsID(1)); code != http.StatusUnauthorized {
 		t.Errorf("a show whose session ended while it was read: %d %s, want 401", code, body)
 	}
+
+	ws.sharing.next = nil
 
 	ws.sharing.shares[wsID(1)] = []workspace.Share{{WorkspaceID: wsID(1), Kind: workspace.GranteePerson,
 		GranteeID: 2002, GranteeLogin: "hubot", Role: workspace.RoleViewer}}
@@ -658,6 +663,58 @@ func TestAShowProvesAgainOnTheSameQuestionAndAsksTheSessionLast(t *testing.T) {
 	if code, body := send(t, a, listed, http.MethodGet, "/api/v1/workspaces", "/api/v1/workspaces?shared=true",
 		""); code != http.StatusUnauthorized {
 		t.Errorf("a list whose session ended while it was read: %d %s, want 401", code, body)
+	}
+}
+
+// A SHARED LIST ALWAYS PROVES ITS ROWS AGAIN: a list whose first look refused nothing still
+// answers on its last proof, which GitHub may since have refused.
+func TestASharedListAlwaysProvesItsRowsAgain(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend(workspace.RoleViewer)
+	ws.sharing.next = []error{nil, api.ErrNotProved}
+	a := workspacesAPI(t, ws)
+
+	code, body := send(t, a, hubot(t), http.MethodGet, "/api/v1/workspaces", "/api/v1/workspaces?shared=true", "")
+
+	var list api.WorkspaceList
+	if err := json.Unmarshal(body, &list); err != nil || code != http.StatusOK || len(list.Workspaces) != 0 {
+		t.Errorf("a list GitHub refused on its second look: %d %s, want 200 and none", code, body)
+	}
+}
+
+// keepingBackend is a backend whose kept proofs are the test's to say.
+type keepingBackend struct {
+	*fakeWorkspaces
+
+	kept []bool
+}
+
+func (k *keepingBackend) ProofKept(workspace.Workspace, int64, bool) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	answer := k.kept[0]
+	k.kept = k.kept[1:]
+
+	return answer
+}
+
+// A SHARED LIST IS HELD TO WHAT IS KEPT ONCE EVERY ROW WAS PROVED: a yes another request's
+// refusal took away while the list passed sends it round again, and GitHub's answer then
+// decides the row.
+func TestASharedListIsHeldToWhatIsKept(t *testing.T) {
+	t.Parallel()
+
+	ws := sharedBackend(workspace.RoleViewer)
+	ws.sharing.next = []error{nil, nil, api.ErrNotProved}
+	a := workspacesAPI(t, &keepingBackend{fakeWorkspaces: ws, kept: []bool{false, true}})
+
+	code, body := send(t, a, hubot(t), http.MethodGet, "/api/v1/workspaces", "/api/v1/workspaces?shared=true", "")
+
+	var list api.WorkspaceList
+	if err := json.Unmarshal(body, &list); err != nil || code != http.StatusOK || len(list.Workspaces) != 0 {
+		t.Errorf("a list whose row's yes was taken away while it passed: %d %s, want 200 and none", code, body)
 	}
 }
 

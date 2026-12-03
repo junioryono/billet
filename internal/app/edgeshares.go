@@ -118,8 +118,7 @@ func (p *grantProofs) freshSince(k grantProofKey, now time.Time) (time.Time, boo
 	defer p.mu.Unlock()
 
 	at, ok := p.held[k]
-	if !ok || at.yes.IsZero() || p.supersededLocked(k, at.yes) || now.Sub(at.yes) >= grantProofLife ||
-		now.Before(at.yes) {
+	if !ok || at.yes.IsZero() || p.supersededLocked(k, at.yes) || !young(now, at.yes) {
 		return time.Time{}, false
 	}
 
@@ -192,6 +191,24 @@ func (p *grantProofs) keep(k grantProofKey, asked time.Time, yes, noRead bool) b
 	return false
 }
 
+// young says a yes asked at asked is within its life at now, by the older of the monotonic
+// clock's age, which a wall clock stepped back cannot make young, and the wall clock's, which
+// counts a host's sleep the monotonic clock does not; a clock reading before it is not.
+func young(now, asked time.Time) bool {
+	age, wall := now.Sub(asked), now.Round(0).Sub(asked.Round(0))
+
+	return age >= 0 && max(age, wall) < grantProofLife
+}
+
+// ProofKept says GitHub's yes to person seeing ws, or writing it with write, is still kept
+// and stands, asking GitHub nothing.
+func (e *edgeWorkspaces) ProofKept(ws workspace.Workspace, person int64, write bool) bool {
+	key := grantProofKey{person: person, repository: ws.RepositoryID, organisation: ws.OrganisationID,
+		name: strings.ToLower(ws.Repository), write: write}
+
+	return e.proofs.fresh(key, e.now())
+}
+
 // forget records that GitHub said at asked no person holds person's id, so no yes asked
 // before it answers again, on any repository, kept already or answering later.
 func (p *grantProofs) forget(person int64, asked time.Time) {
@@ -238,7 +255,7 @@ func (p *grantProofs) judge(k grantProofKey, asked, now time.Time) (bool, bool) 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	return p.supersededLocked(k, asked), now.Sub(asked) < grantProofLife && !now.Before(asked)
+	return p.supersededLocked(k, asked), young(now, asked)
 }
 
 // spend counts one question of payer's against the hour's budget, and says whether it
@@ -296,8 +313,11 @@ func (e *edgeWorkspaces) ResolveGrantee(ctx context.Context, ws workspace.Worksp
 		return 0, refuseNoGranteeProof
 	case errors.Is(err, github.ErrNotCovered) || errors.Is(err, github.ErrOutsideTarget) ||
 		errors.Is(err, ErrNoWorkspacesApp):
-		// NOTHING HERE REACHES THE REPOSITORY, which is everyone's answer, not the owner's.
-		if ws.RepositoryID > 0 {
+		// NO APP HERE SERVES THE REPOSITORY'S TARGET, which is everyone's answer, not the
+		// owner's. A lookup by name answering it is not covered or outside the target may be
+		// of another repository the name now names, so only the proofs by id decide that.
+		if ws.RepositoryID > 0 && errors.Is(err, ErrNoWorkspacesApp) &&
+			!errors.Is(err, ErrWorkspacesAppAmbiguous) {
 			e.proofs.unreachable(grantProofKey{repository: ws.RepositoryID, organisation: ws.OrganisationID,
 				name: strings.ToLower(ws.Repository)}, asked)
 		}

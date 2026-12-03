@@ -352,7 +352,9 @@ func TestARefusalOfCoverageOrOfThePersonTakesAwayTheirReading(t *testing.T) {
 	}
 }
 
-// AN OWNER NAMING A LOGIN TOLD NOTHING REACHES THE REPOSITORY tells everyone's proofs of it.
+// AN OWNER NAMING A LOGIN TOLD NO APP HERE SERVES THE REPOSITORY tells everyone's proofs of
+// it; a lookup by name told only that the repository is not covered may be of another
+// repository the name now names, and leaves them to the proofs by id.
 func TestAGranteesLookupToldNothingReachesTheRepositoryTakesAwayEveryonesProofs(t *testing.T) {
 	t.Parallel()
 
@@ -366,7 +368,7 @@ func TestAGranteesLookupToldNothingReachesTheRepositoryTakesAwayEveryonesProofs(
 		t.Fatalf("a read of acme/api: %v", err)
 	}
 
-	access.err = fmt.Errorf("%w: %w", workspacectl.ErrNotProved, github.ErrNotCovered)
+	access.err = fmt.Errorf("%w: %w", workspacectl.ErrNotProved, ErrNoWorkspacesApp)
 	if _, err := e.ResolveGrantee(t.Context(), ws, "hubot"); err == nil {
 		t.Fatal("a lookup told nothing reaches the repository answered an id")
 	}
