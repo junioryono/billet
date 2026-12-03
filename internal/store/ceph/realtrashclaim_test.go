@@ -4,7 +4,10 @@ package ceph
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -14,19 +17,19 @@ import (
 	"github.com/junioryono/billet/internal/config"
 )
 
-// A BUILDER'S CLONE IN THE TRASH CARRYING ITS CAPTURE GENERATION, ON A REAL CLUSTER (#1282),
-// through the client billet runs, on images this test makes and their own trash ids only:
+// A CLONE IN THE TRASH CARRYING A CAPTURE GENERATION, ON A REAL CLUSTER (#1282), through the client
+// billet runs, on images this test makes and their own trash ids only:
 //
-//   - one carrying a generation and nothing else is claimed by a restore under this node's
-//     name, its generation removed, and moved back to the trash under the same id, from which
-//     `trash rm` deletes it;
-//   - one whose generation a clone-v2 child reads is put back in the trash untouched, its
-//     generation still in the user namespace (`snap rm` would have moved it to the trash
-//     namespace rather than refuse, measured 2026-12-03).
+//   - one carrying a generation and nothing else is claimed by a restore under this client's
+//     name, its generation removed, renamed back and moved back to the trash under the same id,
+//     from which `trash rm` deletes it;
+//   - one whose generation a clone-v2 child reads is put back in the trash untouched, under the
+//     name it had, its generation still the user namespace's (`snap rm` would have moved it to
+//     the trash namespace rather than refuse, measured 2026-12-03).
 //
-// MEASURED BESIDE A LIVE NODE: the reference node's own purge deletes every `billet-*` entry it
-// can, so an entry this test settled may be gone before its own `trash rm`. That is counted as
-// the entry gone, on the trash's listing.
+// BESIDE A LIVE NODE: the images are named `claimtest-<hex>`, which no node's purge takes (it
+// takes `billet-` names only), so only this test acts on them; the purge's own name check is the
+// unit tests'.
 //
 // Opt-in, as root: BILLET_REAL_CEPH_CAPTURE=1, with BILLET_CEPH_RBD, BILLET_CEPH_IMAGE_POOL,
 // BILLET_CEPH_CACHE_POOL and BILLET_CEPH_USER, as TestARealCapturesGenerationIsRemovedByItsExactName.
@@ -50,80 +53,97 @@ func TestARealTrashedClonesGenerationIsSettledByAClaim(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 
-	c, err := New(cfg, WithBinary(bin), WithMapOwner("billet-real-test/"+t.Name()))
+	c, err := New(cfg, WithBinary(bin), WithClaimOwner("billet-real-test/"+t.Name()))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 
 	gen := c.NameGeneration(time.Now())
 
-	t.Run("a generation alone", func(t *testing.T) {
-		name, image := realBuilderClone(t, cfg.CachePool)
+	// made creates an image of this test's own, registers its removal at once by the id it is
+	// given, and answers its name, its handle and that id.
+	made := func(t *testing.T) (string, string, string) {
+		t.Helper()
+
+		suffix := make([]byte, 16)
+		if _, err := rand.Read(suffix); err != nil {
+			t.Fatal(err)
+		}
+
+		name := "claimtest-" + hex.EncodeToString(suffix)
+		image := cfg.CachePool + "/" + name
 
 		must("create", image, "--size", "64M", "--image-feature", "layering,exclusive-lock,object-map,fast-diff")
+
+		var info struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(must("--format", "json", "info", image)), &info); err != nil || info.ID == "" {
+			t.Fatalf("read %s's id: %v", image, err)
+		}
+
+		t.Cleanup(func() { realRemoveByID(t, bin, cfg, info.ID, name, c.trashClaimName(info.ID, name)) })
+
+		return name, image, info.ID
+	}
+
+	t.Run("a generation alone", func(t *testing.T) {
+		name, image, id := made(t)
+
 		must("--rbd_blocklist_on_break_lock", "false", "snap", "create", image+"@"+gen)
 		must("--rbd_blocklist_on_break_lock", "false", "trash", "mv", image)
-
-		id := realTrashID(t, must("--format", "json", "trash", "ls", cfg.CachePool), name)
-		t.Cleanup(func() { realRemoveByID(t, bin, cfg, id, name, c.trashClaimName(id)) })
 
 		settled, err := c.settleCarriedGenerations(t.Context(), name, id)
 		if err != nil || !settled {
 			t.Fatalf("settleCarriedGenerations = %t, %v, want settled", settled, err)
 		}
 
-		_, err = realRBD(t.Context(), bin, cfg.User, "trash", "rm", cfg.CachePool+"/"+id)
-		if listed := realTrashIDs(t, bin, cfg); slices.Contains(listed, id) {
-			t.Fatalf("the settled entry %s is still in the trash after its trash rm (%v)", id, err)
+		// BACK IN THE TRASH UNDER ITS NAME, CARRYING NOTHING, AND IN THE POOL UNDER NO NAME.
+		entries := realTrashEntries(t.Context(), t, bin, cfg)
+		if !slices.Contains(entries, cacheTrashImage{ID: id, Name: name}) {
+			t.Fatalf("the settled entry %s is not in the trash under %s: %v", id, name, entries)
 		}
+
+		pool := must("--format", "json", "ls", cfg.CachePool)
+		if strings.Contains(pool, `"`+name+`"`) || strings.Contains(pool, c.trashClaimName(id, name)) {
+			t.Fatal("the settled entry is still in the pool")
+		}
+
+		must("trash", "rm", cfg.CachePool+"/"+id)
 	})
 
 	t.Run("a generation a child reads", func(t *testing.T) {
-		name, image := realBuilderClone(t, cfg.CachePool)
-		childName, child := realBuilderClone(t, cfg.CachePool)
+		name, image, id := made(t)
+		childName, child, _ := made(t)
 
-		must("create", image, "--size", "64M", "--image-feature", "layering,exclusive-lock,object-map,fast-diff")
+		must("--rbd_blocklist_on_break_lock", "false", "rm", child)
 		must("--rbd_blocklist_on_break_lock", "false", "snap", "create", image+"@"+gen)
 		must("clone", "--rbd-default-clone-format", "2", image+"@"+gen, child)
 
-		// THE CHILD GOES FIRST, since its parent's generation cannot go while it reads it: once
-		// here, and once more from the parent's own cleanup, which runs before this one.
-		var childGone bool
-
-		removeChild := func() {
-			if childGone {
-				return
-			}
-
+		// THE CHILD GOES BEFORE ITS PARENT: this runs ahead of the parent's own cleanup.
+		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 3*time.Minute)
 			defer cancel()
 
-			if out, err := realRBD(ctx, bin, cfg.User, "--rbd_blocklist_on_break_lock", "false", "rm", child); err != nil {
+			if out, err := realRBD(ctx, bin, cfg.User, "--rbd_blocklist_on_break_lock", "false", "rm", child); err != nil &&
+				!strings.Contains(err.Error(), "No such file") {
 				t.Errorf("cleanup: remove the child %s: %v: %s", childName, err, out)
-
-				return
 			}
-
-			childGone = true
-		}
-		t.Cleanup(removeChild)
+		})
 
 		must("--rbd_blocklist_on_break_lock", "false", "trash", "mv", image)
 
-		id := realTrashID(t, must("--format", "json", "trash", "ls", cfg.CachePool), name)
-		t.Cleanup(func() {
-			removeChild()
-			realRemoveByID(t, bin, cfg, id, name, c.trashClaimName(id))
-		})
-
 		settled, err := c.settleCarriedGenerations(t.Context(), name, id)
-		if err == nil || settled {
-			t.Fatalf("settleCarriedGenerations of a generation a child reads = %t, %v, want refused", settled, err)
+		if !errors.Is(err, errNotACapture) || !strings.Contains(err.Error(), "children") || settled {
+			t.Fatalf("settleCarriedGenerations of a generation a child reads = %t, %v, want refused for it", settled,
+				err)
 		}
 
-		// PUT BACK UNTOUCHED: in the trash, its generation still the user namespace's.
-		if !slices.Contains(realTrashIDs(t, bin, cfg), id) {
-			t.Fatalf("the entry %s is not back in the trash", id)
+		// PUT BACK UNTOUCHED: in the trash under its name, its generation still the user
+		// namespace's.
+		if entries := realTrashEntries(t.Context(), t, bin, cfg); !slices.Contains(entries,
+			cacheTrashImage{ID: id, Name: name}) {
+			t.Fatalf("the entry %s is not back in the trash under %s: %v", id, name, entries)
 		}
 
 		var snaps []claimSnapshot
@@ -138,31 +158,26 @@ func TestARealTrashedClonesGenerationIsSettledByAClaim(t *testing.T) {
 	})
 }
 
-// realTrashIDs lists the cache pool's trash ids, read whole.
-func realTrashIDs(t *testing.T, bin string, cfg config.CephConfig) []string {
+// realTrashEntries lists the cache pool's trash, read whole.
+func realTrashEntries(ctx context.Context, t *testing.T, bin string, cfg config.CephConfig) []cacheTrashImage {
 	t.Helper()
 
-	out, err := realRBD(t.Context(), bin, cfg.User, "--format", "json", "trash", "ls", cfg.CachePool)
+	out, err := realRBD(ctx, bin, cfg.User, "--format", "json", "trash", "ls", cfg.CachePool)
 	if err != nil {
 		t.Fatalf("list the trash: %v", err)
 	}
 
-	var entries []struct{ ID, Name string }
+	var entries []cacheTrashImage
 	if err := json.Unmarshal(out, &entries); err != nil || entries == nil {
 		t.Fatalf("read the trash: %v", err)
 	}
 
-	ids := make([]string, 0, len(entries))
-	for _, e := range entries {
-		ids = append(ids, e.ID)
-	}
-
-	return ids
+	return entries
 }
 
-// realRemoveByID removes this test's image by its trash id, wherever it is: restored by that id
-// if the trash holds it under one of this test's names, then its snapshots and itself by name.
-// Nothing else is touched.
+// realRemoveByID removes this test's image, the one with the given id, wherever it is: restored
+// by that id if the trash holds it under one of the names given, then removed by a name only
+// while that name is still the image of that id. Nothing else is touched.
 func realRemoveByID(t *testing.T, bin string, cfg config.CephConfig, id string, names ...string) {
 	t.Helper()
 
@@ -171,30 +186,38 @@ func realRemoveByID(t *testing.T, bin string, cfg config.CephConfig, id string, 
 
 	rbd := func(args ...string) ([]byte, error) { return realRBD(ctx, bin, cfg.User, args...) }
 
-	if out, err := rbd("--format", "json", "trash", "ls", cfg.CachePool); err == nil {
-		var entries []struct{ ID, Name string }
-		if json.Unmarshal(out, &entries) == nil {
-			for _, e := range entries {
-				if e.ID == id && slices.Contains(names, e.Name) {
-					if out, err := rbd("trash", "restore", "-p", cfg.CachePool, "--image-id", id); err != nil {
-						t.Errorf("cleanup: restore %s: %v: %s", id, err, out)
-					}
-				}
+	for _, e := range realTrashEntries(ctx, t, bin, cfg) {
+		if e.ID == id && slices.Contains(names, e.Name) {
+			if out, err := rbd("trash", "restore", "-p", cfg.CachePool, "--image-id", id); err != nil {
+				t.Errorf("cleanup: restore %s: %v: %s", id, err, out)
 			}
 		}
 	}
 
 	for _, name := range names {
 		image := cfg.CachePool + "/" + name
+
+		// ONLY THE IMAGE OF THIS ID, under whichever name it has.
+		out, err := rbd("--format", "json", "info", image)
+		if err != nil {
+			continue
+		}
+
+		var info struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(out, &info) != nil || info.ID != id {
+			continue
+		}
+
 		for _, args := range [][]string{{"snap", "purge", image}, {"rm", image}} {
-			if _, err := rbd(append([]string{"--rbd_blocklist_on_break_lock", "false"}, args...)...); err != nil &&
-				!strings.Contains(err.Error(), "No such file") {
-				t.Logf("cleanup: rbd %v: %v", args, err)
+			if _, err := rbd(append([]string{"--rbd_blocklist_on_break_lock", "false"}, args...)...); err != nil {
+				t.Errorf("cleanup: rbd %v: %v", args, err)
 			}
 		}
 	}
 
-	if slices.Contains(realTrashIDs(t, bin, cfg), id) {
+	if slices.ContainsFunc(realTrashEntries(ctx, t, bin, cfg), func(e cacheTrashImage) bool { return e.ID == id }) {
 		t.Errorf("cleanup: the trash still holds %s", id)
 	}
 }

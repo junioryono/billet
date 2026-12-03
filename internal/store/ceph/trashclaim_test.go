@@ -25,12 +25,19 @@ type claimFake struct {
 	taken map[string]bool
 	// infoID overrides the id `rbd info` answers for a name.
 	infoID map[string]string
+	// trashedChildren are children in the trash, which `children` lists only with --all.
+	trashedChildren map[string]int
+	// childrenErrs answers that many `children` calls with an error first.
+	childrenErrs int
+	// snapRmErr answers every `snap rm` with it, removing nothing.
+	snapRmErr error
 }
 
 func newClaimFake() *claimFake {
 	return &claimFake{
 		trash: map[string]string{}, pool: map[string]string{}, snaps: map[string]map[string]string{},
 		children: map[string]int{}, taken: map[string]bool{}, infoID: map[string]string{},
+		trashedChildren: map[string]int{},
 	}
 }
 
@@ -54,15 +61,40 @@ func (f *claimFake) run(_ context.Context, _ string, args []string) ([]byte, err
 	case slices.Contains(args, "snap"):
 		return f.snapVerb(args[slices.Index(args, "snap")+1:])
 	case slices.Contains(args, "children"):
+		if f.childrenErrs > 0 {
+			f.childrenErrs--
+
+			return nil, exitError(110, "rbd: listing children failed: (110) Connection timed out")
+		}
+
 		spec := args[len(args)-1]
 		name, snap, _ := strings.Cut(claimFakeName(spec), "@")
 
-		entries := make([]map[string]string, f.children[f.pool[name]+"@"+snap])
+		count := f.children[f.pool[name]+"@"+snap]
+		if slices.Contains(args, "--all") {
+			count += f.trashedChildren[f.pool[name]+"@"+snap]
+		}
+
+		entries := make([]map[string]string, count)
 		for i := range entries {
 			entries[i] = map[string]string{"image": "child"}
 		}
 
 		return json.Marshal(entries)
+	case slices.Contains(args, "rename"):
+		from, to := claimFakeName(args[len(args)-2]), claimFakeName(args[len(args)-1])
+		id, ok := f.pool[from]
+		if !ok {
+			return nil, exitError(2, "rbd: rename error: (2) No such file or directory")
+		}
+		if _, ok := f.pool[to]; ok {
+			return nil, exitError(17, "rbd: rename error: (17) File exists")
+		}
+
+		delete(f.pool, from)
+		f.pool[to] = id
+
+		return nil, nil
 	case slices.Contains(args, "info"):
 		name := claimFakeName(args[len(args)-1])
 		id, ok := f.pool[name]
@@ -180,6 +212,10 @@ func (f *claimFake) snapVerb(args []string) ([]byte, error) {
 
 		return json.Marshal(entries)
 	case "rm":
+		if f.snapRmErr != nil {
+			return nil, f.snapRmErr
+		}
+
 		name, snap, _ := strings.Cut(claimFakeName(args[len(args)-1]), "@")
 		id := f.pool[name]
 
@@ -259,7 +295,7 @@ func TestABuildersCloneCarryingItsGenerationIsPurged(t *testing.T) {
 		t.Fatalf("left in the trash %v and the pool %v", f.trash, f.pool)
 	}
 
-	if !f.ran("trash", "restore") || !f.ran("snap", "rm", "billet-cache/"+c.trashClaimName(claimID)+"@"+claimGen) {
+	if !f.ran("trash", "restore") || !f.ran("snap", "rm", "billet-cache/"+c.trashClaimName(claimID, claimBuilder)+"@"+claimGen) {
 		t.Fatalf("the entry was not claimed and its generation removed by name: %q", f.calls)
 	}
 }
@@ -314,7 +350,7 @@ func TestAGenerationAChildReadsPutsTheClaimBack(t *testing.T) {
 		t.Fatalf("a snapshot a child reads was removed: %q", f.calls)
 	}
 
-	if f.trash[claimID] != c.trashClaimName(claimID) || f.snaps[claimID][claimGen] != "user" || len(f.pool) != 0 {
+	if f.trash[claimID] != claimBuilder || f.snaps[claimID][claimGen] != "user" || len(f.pool) != 0 {
 		t.Fatalf("the claim was not put back untouched: trash %v, snapshots %v, pool %v", f.trash, f.snaps[claimID],
 			f.pool)
 	}
@@ -367,9 +403,9 @@ func TestAClaimACrashLeftIsFinishedOnlyByItsOwnNode(t *testing.T) {
 	f := newClaimFake()
 	c := claimClient(t, f, claimOwner)
 
-	other := claimClient(t, newClaimFake(), "deployment-a/node-2").trashClaimName("8f0a42a02d588e")
+	other := claimClient(t, newClaimFake(), "deployment-a/node-2").trashClaimName("8f0a42a02d588e", claimBuilder)
 
-	f.pool[c.trashClaimName(claimID)] = claimID
+	f.pool[c.trashClaimName(claimID, claimBuilder)] = claimID
 	f.snaps[claimID] = map[string]string{claimGen: "user"}
 	f.pool[other] = "8f0a42a02d588e"
 	f.snaps["8f0a42a02d588e"] = map[string]string{claimGen: "user"}
@@ -392,7 +428,7 @@ func TestAClaimThatIsNotItsEntryIsLeft(t *testing.T) {
 	f := newClaimFake()
 	c := claimClient(t, f, claimOwner)
 
-	claim := c.trashClaimName(claimID)
+	claim := c.trashClaimName(claimID, claimBuilder)
 	f.pool[claim] = claimID
 	f.snaps[claimID] = map[string]string{claimGen: "user"}
 	f.infoID[claim] = "ffffffffffffff"
@@ -401,8 +437,23 @@ func TestAClaimThatIsNotItsEntryIsLeft(t *testing.T) {
 		t.Fatal("PurgeTrash finished a claim that is not the entry it names")
 	}
 
-	if f.ran("snap", "rm") {
-		t.Fatalf("a claim that is not its entry had a generation removed: %q", f.calls)
+	if f.ran("snap", "rm") || f.ran("trash", "mv") || f.ran("rename") {
+		t.Fatalf("a claim that is not its entry was changed or moved: %q", f.calls)
+	}
+
+	if _, ok := f.pool[claim]; !ok {
+		t.Fatalf("a claim that is not its entry left the pool: %v", f.pool)
+	}
+
+	// SAID ONCE: the next pass does not ask about it again.
+	f.calls = nil
+
+	if _, err := c.PurgeTrash(t.Context()); err != nil {
+		t.Fatalf("the next pass = %v, want the claim said once and left", err)
+	}
+
+	if f.ran("info") {
+		t.Fatalf("the next pass asked about a claim already said: %q", f.calls)
 	}
 }
 
@@ -422,5 +473,136 @@ func TestAnENOENTsWordsAreProvedByTheListing(t *testing.T) {
 	n, err := c.PurgeTrash(t.Context())
 	if err == nil || n != 0 {
 		t.Fatalf("PurgeTrash = %d, %v, want an entry the trash still lists reported, not counted", n, err)
+	}
+
+	if f.trashLists != 2 {
+		t.Fatalf("listed the trash %d times, want the pass's listing and the proof's", f.trashLists)
+	}
+}
+
+// A CHILD IN THE TRASH, WHICH ONLY --all LISTS, REFUSES THE CLAIM TOO (#1282).
+func TestATrashedChildRefusesTheClaim(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	f.trash[claimID] = claimBuilder
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.trashedChildren[claimID+"@"+claimGen] = 1
+
+	c := claimClient(t, f, claimOwner)
+
+	if n, err := c.PurgeTrash(t.Context()); err == nil || n != 0 {
+		t.Fatalf("PurgeTrash = %d, %v, want the claim put back and reported", n, err)
+	}
+
+	if f.ran("snap", "rm") {
+		t.Fatalf("a snapshot a trashed child reads was removed: %q", f.calls)
+	}
+}
+
+// AN ANSWER THAT CANNOT BE READ LEAVES THE CLAIM IN THE POOL, AND THE NEXT PASS FINISHES IT
+// (#1282): could-not-tell is not a refusal, which would return it untouched.
+func TestAClaimNotReadIsFinishedByTheNextPass(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	f.trash[claimID] = claimBuilder
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.childrenErrs = 1
+
+	c := claimClient(t, f, claimOwner)
+
+	if _, err := c.PurgeTrash(t.Context()); err == nil {
+		t.Fatal("a claim whose children could not be read was settled")
+	}
+
+	if _, ok := f.pool[c.trashClaimName(claimID, claimBuilder)]; !ok {
+		t.Fatalf("a claim not read left the pool: pool %v, trash %v", f.pool, f.trash)
+	}
+
+	n, err := c.PurgeTrash(t.Context())
+	if err != nil || n != 1 || len(f.pool) != 0 || len(f.trash) != 0 {
+		t.Fatalf("the next pass = %d, %v, pool %v, trash %v, want the claim finished and purged", n, err, f.pool,
+			f.trash)
+	}
+}
+
+// A CLAIM OF A NAME THE POOL HOLDS AGAIN GOES BACK TO THE TRASH UNDER ITS CLAIM'S NAME, AND SAYS
+// SO (#1282): a relaunch of the lease made the name again.
+func TestAClaimWhoseNameIsTakenAgainSaysSo(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	f.trash[claimID] = claimBuilder
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.pool[claimBuilder] = "relaunched"
+
+	c := claimClient(t, f, claimOwner)
+
+	if _, err := c.PurgeTrash(t.Context()); err == nil || !strings.Contains(err.Error(), "in the pool again") {
+		t.Fatalf("PurgeTrash = %v, want the taken name said", err)
+	}
+
+	if f.pool[claimBuilder] != "relaunched" || f.trash[claimID] == "" {
+		t.Fatalf("the relaunched image or the entry moved: pool %v, trash %v", f.pool, f.trash)
+	}
+}
+
+// A ROOT DISK A PURGE HAS CLAIMED IS NOT PROVED GONE (#1282): the claim in the pool still carries
+// what it carried, so a generation's absence is could-not-tell while it is there.
+func TestAClaimedRootDiskIsNotProvedGone(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	c := claimClient(t, f, claimOwner)
+
+	f.pool[c.trashClaimName(claimID, claimBuilder)] = claimID
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+
+	if err := c.RemoveRootGeneration(t.Context(), claimBuilder, claimGen); err == nil {
+		t.Fatal("a generation of a root disk a purge has claimed was proved gone")
+	}
+}
+
+// AN ENTRY NO LONGER LISTED UNDER THE NAME THE PURGE WAS REFUSED FOR IS NOT CLAIMED (#1282): one a
+// person restored and trashed again under another name is theirs.
+func TestAnEntryRenamedSinceItsRefusalIsNotClaimed(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	f.trash[claimID] = "kept-by-a-person"
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+
+	c := claimClient(t, f, claimOwner)
+
+	settled, err := c.settleCarriedGenerations(t.Context(), claimBuilder, claimID)
+	if err != nil || settled {
+		t.Fatalf("settleCarriedGenerations of an entry listed under another name = %t, %v, want neither", settled, err)
+	}
+
+	if f.ran("trash", "restore") {
+		t.Fatalf("an entry listed under another name was claimed: %q", f.calls)
+	}
+}
+
+// A SNAPSHOT'S REMOVAL IS JUDGED BY rbd'S EXIT STATUS, NOT ITS WORDS (#1282): `(2) No such file or
+// directory` is also what a keyring rbd cannot find prints, and a removal that may not have run
+// leaves the claim in the pool for the next pass.
+func TestASnapshotsRemovalIsJudgedByItsExitStatus(t *testing.T) {
+	t.Parallel()
+
+	f := newClaimFake()
+	f.trash[claimID] = claimBuilder
+	f.snaps[claimID] = map[string]string{claimGen: "user"}
+	f.snapRmErr = exitError(1, "rbd: unable to find a keyring: (2) No such file or directory")
+
+	c := claimClient(t, f, claimOwner)
+
+	if _, err := c.PurgeTrash(t.Context()); err == nil {
+		t.Fatal("a claim whose removal failed was settled")
+	}
+
+	if _, ok := f.pool[c.trashClaimName(claimID, claimBuilder)]; !ok {
+		t.Fatalf("a claim whose removal may not have run left the pool: pool %v, trash %v", f.pool, f.trash)
 	}
 }
