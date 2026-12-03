@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"golang.org/x/term"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
@@ -209,7 +211,15 @@ func runInside(signalled context.Context, t *testing.T, s Sandbox) {
 	cmd := command(ctx, "ip", args...)
 	cmd.Env = append(os.Environ(), EnvName+"="+s.Name, EnvBridge+"="+s.Bridge, EnvRBD+"="+s.RBD,
 		EnvChrootBase+"="+s.ChrootBase, fmt.Sprintf("%s=%d", EnvJailUIDMin, s.JailUIDMin))
-	cmd.Stdout, cmd.Stderr = t.Output(), t.Output()
+	std := outerStreams()
+	wireStreams(cmd, std, t.Output())
+
+	// THE TERMINAL IS PUT BACK AS IT WAS, whatever became of the inner run: one killed at its
+	// deadline, or by a signal to this run alone, never ran the restore of a terminal it made
+	// raw, and the person is left at a shell that echoes nothing.
+	if restore := keepTerminal(t, std.in); restore != nil {
+		defer restore()
+	}
 
 	// A PROCESS THE INNER RUN LEFT HOLDING ITS OUTPUT does not hold this run past its end.
 	cmd.WaitDelay = 10 * time.Second
@@ -221,6 +231,63 @@ func runInside(signalled context.Context, t *testing.T, s Sandbox) {
 	}
 
 	t.Logf("realsandbox: %s ended inside %s, as its own output above says", t.Name(), s.Name)
+}
+
+// streams are the outer run's own standard streams.
+type streams struct {
+	in, out, err *os.File
+}
+
+// outerStreams is this process's standard streams, which runInside gives its inner run.
+func outerStreams() streams {
+	//nolint:forbidigo // a test-side package handing the test process's own streams to the run it starts, as main does
+	return streams{in: os.Stdin, out: os.Stdout, err: os.Stderr}
+}
+
+// keepTerminal reads in's settings when it is a terminal, and answers what sets them
+// back; nil for anything else.
+func keepTerminal(t *testing.T, in *os.File) func() {
+	t.Helper()
+
+	if !isTerminal(in) {
+		return nil
+	}
+
+	state, err := term.GetState(int(in.Fd()))
+	if err != nil {
+		t.Fatalf("realsandbox: read the terminal's settings: %v", err)
+	}
+
+	return func() {
+		if err := term.Restore(int(in.Fd()), state); err != nil {
+			t.Errorf("realsandbox: put the terminal's settings back: %v", err)
+		}
+	}
+}
+
+// wireStreams gives the inner run the outer run's standard input, always: a real test that
+// holds a terminal for a person (a sign-in, a confirmation) reads what they type from it,
+// and an inner run given none reads /dev/null (as `go test` gives the test binary none: a
+// held terminal is the binary's, built with `go test -c` and run on a terminal). When that
+// input is a terminal, the inner
+// run writes to the outer run's own terminal too, so a held terminal is raw, sized and
+// drawn as it changes rather than a line at a time; otherwise it writes to output, the
+// test's.
+func wireStreams(cmd *exec.Cmd, std streams, output io.Writer) {
+	cmd.Stdin = std.in
+
+	if isTerminal(std.in) {
+		cmd.Stdout, cmd.Stderr = std.out, std.err
+
+		return
+	}
+
+	cmd.Stdout, cmd.Stderr = output, output
+}
+
+// isTerminal says whether f is a terminal.
+func isTerminal(f *os.File) bool {
+	return f != nil && term.IsTerminal(int(f.Fd()))
 }
 
 // sandboxNet is the names and addresses a sandbox's network is made of.
