@@ -1424,21 +1424,26 @@ func lostStart(t *testing.T, f secretsFixture) {
 	}
 }
 
-// emptySetsSince is how many delivers since the first sets carried the empty set, no token.
+// emptySetsSince is how many delivers after the first sets carried the empty set; in that
+// window of a refusal, none carries a set that is not empty, or a token.
 func emptySetsSince(t *testing.T, w *scriptedWire, sets int) int {
 	t.Helper()
 
 	n := 0
 
 	for _, s := range w.setsSent(nodeapi.CommandWorkspaceDeliver)[sets:] {
-		if s != nil && len(s.Entries) == 0 {
+		switch {
+		case s == nil:
+		case len(s.Entries) == 0:
 			n++
+		default:
+			t.Errorf("a refused owner's guest was handed a set: %s", names(s))
 		}
 	}
 
-	if got := w.tokensSent(nodeapi.CommandWorkspaceDeliver); slices.ContainsFunc(got,
+	if got := w.tokensSent(nodeapi.CommandWorkspaceDeliver)[sets:]; slices.ContainsFunc(got,
 		func(tok string) bool { return tok != "" }) {
-		t.Errorf("a removal carried a token: %q", got)
+		t.Errorf("a refused owner's guest was handed a token: %q", got)
 	}
 
 	return n
@@ -1627,6 +1632,7 @@ func TestADispatchedStartsOwnerIsNotAskedAgainWithinItsMintsCadence(t *testing.T
 
 	// FROM BEFORE THE START: its own pass's renewal reads the mint as the proof.
 	proofs, _, _ := f.access.proved()
+	attempts, _, _ := f.access.counts()
 
 	lostStart(t, f)
 
@@ -1636,6 +1642,11 @@ func TestADispatchedStartsOwnerIsNotAskedAgainWithinItsMintsCadence(t *testing.T
 	if n, _, _ := f.access.proved(); n != proofs {
 		t.Errorf("within the cadence of its start's mint, a dispatched start's owner was proved %d more times",
 			n-proofs)
+	}
+
+	if n, _, _ := f.access.counts(); n != attempts+1 {
+		t.Errorf("a dispatched start and its retries asked %d mints within its token's renewal point, want 1",
+			n-attempts)
 	}
 }
 

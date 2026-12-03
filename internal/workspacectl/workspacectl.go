@@ -144,8 +144,10 @@ type Controller struct {
 	tokens   map[string]*computeTokens
 	revoking []pendingRevocation
 	// renewNext is where the next pass's renewals begin, so a pass that ran out of time
-	// leaves none to wait behind the same ones again.
-	renewNext int
+	// leaves none to wait behind the same ones again, and dispatchedNext the same for the
+	// dispatched starts, swept after every running compute (#1380).
+	renewNext      int
+	dispatchedNext int
 	// startMints is the wall-clock time this pass has spent minting starts' tokens, and
 	// revokesLeft how many revocations it may still ask: each is the pass's whole
 	// allowance, so neither a backlog of starts nor two sweeps of the queue take the time
@@ -171,7 +173,11 @@ type Controller struct {
 	// heldResumes are the starts resuming a conversation a host took and that are held,
 	// for a process that cannot be told or a home the deployment no longer gives, each
 	// said once (#1037).
-	heldResumes    map[string]bool
+	heldResumes map[string]bool
+	// heldDispatched is when each held dispatched start's host was last asked what it
+	// became (dispatchedStartAnswerLost), so it is asked at most once each findEvery and
+	// said once (#1380).
+	heldDispatched map[string]time.Time
 	startHomeRetry map[string]startRetry
 	// homeRevokeSpent is the wall-clock time this pass has spent revoking keys owed their
 	// revocation, and homeRevokeRetry when each that failed is asked again (homes.go).
@@ -254,6 +260,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		homeProbes:      map[string]homeProbed{},
 		startHomes:      map[string]startHomeMade{},
 		heldResumes:     map[string]bool{},
+		heldDispatched:  map[string]time.Time{},
 		startHomeRetry:  map[string]startRetry{},
 		homeRevokeRetry: map[string]startRetry{},
 		cloneAsked:      map[string]time.Time{}, cloneUnanswered: map[string]int{},

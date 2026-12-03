@@ -546,6 +546,9 @@ func TestARefusalAMintLearnsOwesItsRemoval(t *testing.T) {
 	cmp := workspace.Compute{ID: "c1", WorkspaceID: ws.ID}
 	st := c.tokensOf(cmp.ID)
 
+	// AN EARLIER PROOF THE REFUSAL ENDS: its cadence must not hold the next proof back.
+	st.provedAt = now.Add(-time.Minute)
+
 	if _, outcome := c.mint(t.Context(), ws, cmp, st); outcome != mintRefused {
 		t.Fatalf("a refused mint answered %v, want refused", outcome)
 	}
@@ -553,5 +556,9 @@ func TestARefusalAMintLearnsOwesItsRemoval(t *testing.T) {
 	if !st.refused || !st.withdrawOwed || st.owedFromLedger {
 		t.Errorf("a refused mint left refused %t, withdrawOwed %t, owedFromLedger %t; want the removal owed on "+
 			"this process's own word", st.refused, st.withdrawOwed, st.owedFromLedger)
+	}
+
+	if !st.provedAt.IsZero() {
+		t.Errorf("a refused mint left the earlier proof's time %s standing", st.provedAt)
 	}
 }
