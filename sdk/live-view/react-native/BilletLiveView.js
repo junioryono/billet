@@ -180,6 +180,12 @@ export default function BilletLiveView({ viewerUrl, token, onEvent, style }) {
       stage.current = "open";
       clearTimeout(connectTimer.current);
     } else if (ev.type === "ended") {
+      // A DOCUMENT GOING (a reload) ends the view and takes the WebView with it, so the
+      // page that replaces it is never left waiting for a token.
+      if (ev.departed) {
+        endHere("lost");
+        return;
+      }
       stage.current = "ended";
       clearTimeout(connectTimer.current);
     }

@@ -525,6 +525,9 @@ func originHostErrors(field, shown string, u *url.URL, ip net.IP) []error {
 
 	host := u.Hostname()
 	switch {
+	case strings.IndexFunc(host, func(r rune) bool { return r > 0x7e }) >= 0:
+		errs = append(errs, fmt.Errorf("%s %s names a host outside ASCII, which a browser writes in another form "+
+			"(punycode); write that form", field, shown))
 	case strings.Contains(host, "%"):
 		errs = append(errs, fmt.Errorf("%s %s names an address with a zone, which no browser origin carries", field,
 			shown))

@@ -23,7 +23,9 @@
   var PREFIX = "billet.live-view.";
   var TOKEN = /^blv_[A-Za-z0-9_-]{43}$/;
   var VIEWER = /^\/browser\/sessions\/[0-9a-f]{32}\/live$/;
-  var LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
+  // LOOPBACK is a host on this machine alone, as billet's configuration takes one for
+  // plain http: localhost, any 127.0.0.0/8 address, or [::1].
+  var LOOPBACK = /^(localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|\[::1\])$/;
   // EDGE is the origin of the billet edge that served this file, written into it by the
   // edge as it serves it (the line below is replaced whole), so however the file is
   // loaded (a script element, a module, a shadow tree, a bundle of what the edge served)
@@ -49,7 +51,7 @@
     }
     // HTTPS, OR PLAIN HTTP ON THIS MACHINE ALONE: a token is never handed to a page
     // fetched with no transport security across a network.
-    var secure = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.indexOf(url.hostname) >= 0);
+    var secure = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.test(url.hostname));
     if (!secure || !VIEWER.test(url.pathname) || url.search || url.hash || url.username || url.password) {
       throw new Error("BilletLiveView: viewerUrl is not a session's viewer page (viewer_url, as billet answered it)");
     }
@@ -122,6 +124,9 @@
       win.removeEventListener("message", onMessage);
       if (port !== null) {
         port.onmessage = null;
+        if (typeof port.removeEventListener === "function") {
+          port.removeEventListener("close", onPortClosed);
+        }
         try {
           port.close();
         } catch (e) {
@@ -167,6 +172,9 @@
         win.clearTimeout(readyTimer);
         port = p;
         port.onmessage = onPort;
+        if (typeof port.addEventListener === "function") {
+          port.addEventListener("close", onPortClosed);
+        }
         port.postMessage({ type: PREFIX + "open", token: token });
         token = null;
         handed = true;
@@ -215,14 +223,21 @@
       }
       win.clearTimeout(connectTimer);
       var why = typeof d.why === "string" ? d.why : "lost";
-      // A VIEWER WHOSE DOCUMENT IS GOING ("lost") leaves nothing to show: its frame goes
-      // too. Any other ending keeps the frame, which shows why.
-      if (why === "lost") {
+      // A VIEWER WHOSE DOCUMENT IS GOING (departed) leaves nothing to show: its frame goes
+      // too. Any other ending (a connection lost among them) keeps the frame, which shows
+      // why, and its code.
+      if (d.departed === true) {
         finish("lost");
         return;
       }
       emit({ type: "ended", why: why, code: typeof d.code === "number" ? d.code : 0 });
       release();
+    }
+
+    // onPortClosed is the viewer's document gone without a word (its renderer died): where
+    // a browser says so, the view has ended.
+    function onPortClosed() {
+      finish("lost");
     }
 
     win.addEventListener("message", onMessage);

@@ -146,7 +146,7 @@ func sdkFor(origin string) ([]byte, error) {
 	// written and not empty, so the SDK's edge is the origin its viewer's URL has.
 	u, err := url.Parse(origin)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Scheme+"://"+u.Host != origin ||
-		strings.HasSuffix(u.Host, ":") || u.Host != strings.ToLower(u.Host) {
+		strings.HasSuffix(u.Host, ":") || u.Host != strings.ToLower(u.Host) || !ascii(u.Host) {
 		return nil, errors.New("edge: the live view's SDK cannot name the edge: its origin is not one as a browser " +
 			"writes it")
 	}
@@ -160,7 +160,27 @@ func sdkFor(origin string) ([]byte, error) {
 		return nil, fmt.Errorf("edge: the live view's SDK: %w", err)
 	}
 
-	return bytes.Replace(liveview.SDK, []byte(sdkEdgeLine), []byte(`  var EDGE = `+string(quoted)+`;`), 1), nil
+	// THE LINE ITSELF IS REPLACED, never the same words elsewhere (in a comment).
+	lines := bytes.Split(liveview.SDK, []byte("\n"))
+	for i, line := range lines {
+		if string(line) == sdkEdgeLine {
+			lines[i] = []byte(`  var EDGE = ` + string(quoted) + `;`)
+		}
+	}
+
+	return bytes.Join(lines, []byte("\n")), nil
+}
+
+// ascii says s is printable ASCII alone: a browser writes a host otherwise (an
+// internationalised name) in another form than the one given.
+func ascii(s string) bool {
+	for i := range len(s) {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+
+	return true
 }
 
 // sdkEdgeLines is how many whole lines of sdk are the line its edge is written into.

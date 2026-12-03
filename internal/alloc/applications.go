@@ -618,9 +618,13 @@ func (a *Allocator) keyEmbedChanges(ctx context.Context, q state.ReadOps, id str
 func embedChangesExceeded(changes []string, now time.Time) error {
 	since := now.Add(-time.Minute)
 
+	// IN THE MINUTE UP TO NOW, as the read asked for: a change stamped after now (a clock
+	// stepped back since the read) counts nothing, and one whose stamp does not read counts,
+	// since it cannot be shown to have left.
 	in := 0
 	for _, at := range changes {
-		if parseStamp(at).After(since) {
+		t := parseStamp(at)
+		if t.IsZero() || (t.After(since) && !t.After(now)) {
 			in++
 		}
 	}
@@ -692,11 +696,13 @@ func (a *Allocator) setEmbedOrigins(ctx context.Context, id string, origins []st
 		case r.EmbedOrigins == stored:
 			// NOTHING CHANGES, and nothing is recorded: a retry is not a change.
 			return nil
-		case embedChangesExceeded(keyChanges, a.now()) != nil:
-			// A KEY'S CHANGES ARE BOUNDED, and only its application's keys' are counted:
-			// an operator's are neither counted nor refused. The next is admitted a minute
-			// after the oldest in the window.
-			return embedChangesExceeded(keyChanges, a.now())
+		}
+
+		// A KEY'S CHANGES ARE BOUNDED, and only its application's keys' are counted: an
+		// operator's are neither counted nor refused. JUDGED ONCE, so the refusal and the
+		// write it stands in for are one answer.
+		if exceeded := embedChangesExceeded(keyChanges, a.now()); exceeded != nil {
+			return exceeded
 		}
 
 		n, err := q.SetApplicationEmbedOrigins(ctx, ledgerdb.SetApplicationEmbedOriginsParams{

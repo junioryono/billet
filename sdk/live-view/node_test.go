@@ -61,12 +61,14 @@ func TestThePageLoadsOnlyItsOwnFiles(t *testing.T) {
 
 	// EVERY SCRIPT AND STYLESHEET IS ONE OF ITS FILES: a script element of any type with
 	// no source of the edge's, a style element or a style attribute is inline.
-	lower := strings.ToLower(string(page))
+	// WHAT A COMMENT HOLDS IS NO ELEMENT: the checks below read the page without them.
+	lower := strings.ToLower(regexp.MustCompile(`(?s)<!--.*?-->`).ReplaceAllString(string(page), ""))
 
-	// THE BOOT SCRIPT IS A MODULE, as its imports need, and the stylesheet a stylesheet.
+	// THE BOOT SCRIPT IS A MODULE, as its imports need, and the stylesheet a stylesheet,
+	// each outside any comment.
 	for _, want := range []string{`<script type="module" src="/browser/live-view/boot.js"></script>`,
 		`<link rel="stylesheet" href="/browser/live-view/live.css">`} {
-		if !strings.Contains(string(page), want) {
+		if !strings.Contains(lower, want) {
 			t.Errorf("the page does not carry %s", want)
 		}
 	}

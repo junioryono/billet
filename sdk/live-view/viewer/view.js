@@ -303,13 +303,14 @@ export class LiveView {
       // of kind starts it empty, so a composition begun for one field is never sent to
       // the next.
       const changed = this.field.dataset.kind !== kindOf(want);
-      const composing = this.mirror.composing;
+      // A COMPOSITION BEGUN FOR AN EARLIER FIELD, or one already being dropped, is dropped
+      // to its end and its commit, however many times the field changes meanwhile.
+      const dropping = this.mirror.composing || !!this.mirror.discarding;
       this.shape(this.field, want);
       this.field.dataset.kind = kindOf(want);
       if (changed) {
         this.clearField();
-        // A COMPOSITION BEGUN FOR THE LAST FIELD is dropped to its end and its commit.
-        if (composing) {
+        if (dropping) {
           this.mirror.discard();
         }
       }
@@ -359,9 +360,10 @@ export class LiveView {
         return;
       }
       this.act(this.mirror.compositionEnd(field.value));
-      // A DISCARDED COMPOSITION'S COMMIT comes in this task or not at all.
+      // A DISCARDED COMPOSITION'S COMMIT, if a browser writes one, comes before the person
+      // types again: the discard ends at their next key, or a second after its end at most.
       const mirror = this.mirror;
-      setTimeout(() => mirror.settle(), 0);
+      setTimeout(() => mirror.settle(), 1000);
     });
     field.addEventListener("input", (ev) => live() && this.act(this.mirror.input(field.value, ev.isComposing)));
     field.addEventListener("keydown", (ev) => live() && this.mirrorKey(ev));
@@ -393,7 +395,12 @@ export class LiveView {
   // clearField empties the mirrored field and any composition, whatever it held, its
   // caret after its one character.
   clearField() {
+    // A COMPOSITION BEING DROPPED stays dropped through the field's emptying.
+    const discarding = this.mirror.discarding;
     this.mirror = new Mirror();
+    if (discarding) {
+      this.mirror.discarding = discarding;
+    }
     if (this.field) {
       this.field.value = SENTINEL;
       this.caretEnd();
@@ -405,6 +412,11 @@ export class LiveView {
   // by its clipboard's text (a zero-width space in a password among it), a Backspace as a
   // Backspace. An edit it cannot stop, or one inside a composition, is the input event's.
   beforeInput(ev) {
+    // A DISCARDED COMPOSITION'S COMMIT is dropped here too, not sent as typed text.
+    if (this.mirror.discarding && !ev.isComposing && ev.cancelable) {
+      ev.preventDefault();
+      return;
+    }
     if (!ev.cancelable || ev.isComposing || this.mirror.composing) {
       return;
     }
@@ -457,6 +469,11 @@ export class LiveView {
   // mirrorKey sends the keys a field does not type: Enter, Tab, the arrows and the like,
   // with their modifiers.
   mirrorKey(ev) {
+    // THE PERSON'S OWN KEY, outside a composition, ends a discarded composition's wait for
+    // its commit: what they type now is theirs.
+    if (!ev.isComposing) {
+      this.mirror.settle();
+    }
     if (ev.isComposing || this.tapLapsed() || !this.arm.holds(this.meta)) {
       return;
     }
@@ -546,7 +563,7 @@ export class LiveView {
     s.addEventListener("pointerup", (ev) => this.onPointer(ev, "up"));
     // THE DOCUMENT GOING (a reload, a navigation) ENDS THE VIEW, said to the embedder before
     // it goes: what replaces it may never boot or say anything.
-    window.addEventListener("pagehide", () => this.finish("lost", "The view has closed.", 0));
+    window.addEventListener("pagehide", () => this.finish("lost", "The view has closed.", 0, true));
     s.addEventListener("pointercancel", (ev) => this.releasePress(ev.pointerId));
     s.addEventListener("lostpointercapture", (ev) => this.releasePress(ev.pointerId));
     s.addEventListener("wheel", (ev) => this.onWheel(ev), { passive: false });
@@ -679,6 +696,12 @@ export class LiveView {
     }
     const rect = this.canvas.getBoundingClientRect();
     if (type === "start" || type === "move") {
+      // A CONTACT THAT TRAVELLED is a drag, wherever it ends and whether or not it left the
+      // picture on the way: it never arms the field.
+      if (this.remoteTouch && touches[0] &&
+          Math.hypot(touches[0].clientX - this.remoteTouch.x, touches[0].clientY - this.remoteTouch.y) >= 12) {
+        this.remoteTouch.moved = true;
+      }
       const points = [];
       for (const t of touches) {
         const at = toPage(this.meta, rect, t.clientX, t.clientY);
@@ -694,10 +717,6 @@ export class LiveView {
           target: { page: this.meta.page, doc: this.meta.doc }, moved: false };
       }
       if (this.remoteTouch) {
-        // A CONTACT THAT TRAVELLED is a drag, wherever it ends: it never arms the field.
-        if (Math.hypot(touches[0].clientX - this.remoteTouch.x, touches[0].clientY - this.remoteTouch.y) >= 12) {
-          this.remoteTouch.moved = true;
-        }
         this.send(touchFrame(this.remoteTouch.target, type, points));
       }
       return;
@@ -794,7 +813,9 @@ export class LiveView {
   }
 
   // finish shows why the view ended, once, and tells the embedder.
-  finish(why, words, code) {
+  // departed says the page itself is going (its pagehide), which an embedder takes away
+  // with it; a view that ended any other way is left showing why.
+  finish(why, words, code, departed = false) {
     if (this.over) {
       return;
     }
@@ -806,7 +827,7 @@ export class LiveView {
     this.root.classList.add("over");
     this.endedBox.querySelector("p").textContent = words;
     this.say("");
-    this.emit("ended", { why, code });
+    this.emit("ended", departed ? { why, code, departed: true } : { why, code });
     if (this.ws && this.ws.readyState <= WebSocket.OPEN) {
       try {
         this.ws.close(1000);

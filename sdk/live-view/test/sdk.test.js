@@ -54,7 +54,9 @@ function loadSDK(edge) {
   // ports are the ports each ready came with, the newest last: what the SDK sends on one is
   // posted, as "port"; what the viewer says after its ready goes on the newest.
   const ports = [];
-  const newPort = () => ({ onmessage: null, closed: false, close() { this.closed = true; },
+  const newPort = () => ({ onmessage: null, closed: false, closeListener: null, close() { this.closed = true; },
+    addEventListener(type, f) { if (type === "close") this.closeListener = f; },
+    removeEventListener(type, f) { if (type === "close" && this.closeListener === f) this.closeListener = null; },
     postMessage(msg) { posted.push({ msg, origin: "port" }); } });
   // deliver is a message from the frame: a ready comes to the window with a port of its
   // own; anything else the viewer says comes on its port, if the SDK listens on one.
@@ -152,11 +154,38 @@ test("a viewer's document going ends the view as lost and takes its frame", () =
   sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN, onEvent: (e) => events.push(e) });
   deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } });
   ports[0].onmessage({ data: { type: "billet.live-view.connected" } });
-  ports[0].onmessage({ data: { type: "billet.live-view.ended", why: "lost", code: 0 } });
+  ports[0].onmessage({ data: { type: "billet.live-view.ended", why: "lost", code: 0, departed: true } });
   assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ type: "connected" }, { type: "ended", why: "lost", code: 0 }]);
   assert.equal(container.children.length, 0, "the frame of a document that went stayed");
   assert.equal(listeners.size, 0);
   assert.ok(ports[0].closed, "the port was not closed");
+});
+
+// A CONNECTION LOST, THE DOCUMENT STILL THERE, keeps its frame showing why, and its code.
+test("a connection lost keeps its frame and its code", () => {
+  const { sdk, container, frameWindow, deliver, ports } = loadSDK();
+  const events = [];
+  sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN, onEvent: (e) => events.push(e) });
+  deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } });
+  ports[0].onmessage({ data: { type: "billet.live-view.connected" } });
+  ports[0].onmessage({ data: { type: "billet.live-view.ended", why: "lost", code: 1006 } });
+  assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ type: "connected" },
+    { type: "ended", why: "lost", code: 1006 }]);
+  assert.equal(container.children.length, 1, "the frame showing a lost connection went");
+});
+
+// A VIEWER'S PORT CLOSED WITHOUT A WORD (its renderer died) ends the view, where a browser
+// says so.
+test("a viewer's port closing ends the view as lost", () => {
+  const { sdk, container, frameWindow, deliver, ports } = loadSDK();
+  const events = [];
+  sdk.mount(container, { viewerUrl: VIEWER, token: TOKEN, onEvent: (e) => events.push(e) });
+  deliver({ source: frameWindow, origin: "https://edge.example", data: { type: "billet.live-view.ready" } });
+  ports[0].onmessage({ data: { type: "billet.live-view.connected" } });
+  assert.equal(typeof ports[0].closeListener, "function", "nothing listens for the port's close");
+  ports[0].closeListener();
+  assert.deepEqual(JSON.parse(JSON.stringify(events)), [{ type: "connected" }, { type: "ended", why: "lost", code: 0 }]);
+  assert.equal(container.children.length, 0);
 });
 
 // A READY WITH NO PORT IS NO VIEWER of this version: it is given nothing.
@@ -249,11 +278,12 @@ test("a destroyed view takes its frame and its listener, and gives its token to 
 test("mount refuses what is not a viewer page or a token", () => {
   const { sdk, container } = loadSDK();
   // PLAIN HTTP ONLY ON THIS MACHINE.
-  for (const local of ["localhost:8099", "127.0.0.1", "[::1]:8080"]) {
+  for (const local of ["localhost:8099", "127.0.0.1", "127.0.0.2:7718", "[::1]:8080"]) {
     sdk.mount(container, { viewerUrl: `http://${local}/browser/sessions/${SESSION}/live`, token: TOKEN }).destroy();
   }
   for (const viewerUrl of ["not a url", "javascript:alert(1)", `https://edge.example/browser/sessions/${SESSION}/live?t=1`,
     `http://edge.example/browser/sessions/${SESSION}/live`, `http://10.0.0.1/browser/sessions/${SESSION}/live`,
+    `http://127.0.0.1.example.com/browser/sessions/${SESSION}/live`,
     `https://edge.example/browser/sessions/${SESSION}/live#${TOKEN}`, "https://edge.example/elsewhere",
     `https://u:p@edge.example/browser/sessions/${SESSION}/live`]) {
     assert.throws(() => sdk.mount(container, { viewerUrl, token: TOKEN }), /viewerUrl/, viewerUrl);
@@ -307,6 +337,9 @@ test("the React Native wrapper shows the viewer page and nothing else, and reads
     { type: "input", held: false });
   assert.deepEqual(parseEvent(JSON.stringify({ type: "billet.live-view.ended", why: "session-ended", code: 4409 })),
     { type: "ended", why: "session-ended", code: 4409 });
+  // A DOCUMENT GOING IS SAID AS ITSELF, so the wrapper takes its WebView away.
+  assert.deepEqual(parseEvent(JSON.stringify({ type: "billet.live-view.ended", why: "lost", code: 0, departed: true })),
+    { type: "ended", why: "lost", code: 0, departed: true });
   assert.equal(parseEvent(JSON.stringify({ type: "billet.live-view.open", token: TOKEN })), null);
   assert.equal(parseEvent("not json"), null);
   assert.equal(parseEvent(JSON.stringify({ type: "other" })), null);

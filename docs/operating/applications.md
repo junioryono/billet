@@ -149,7 +149,7 @@ and so may the application, with a key carrying `browser:embed`: `PUT /api/v1/ap
       // unavailable or refused; e.code: the WebSocket's close code, or 0).
     },
   });
-  // view.destroy() removes the frame.
+  // view.destroy() removes the frame, and gives no ending: the page asked for it.
 </script>
 ```
 

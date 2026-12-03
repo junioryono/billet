@@ -521,15 +521,14 @@ func TestTheSDKNamesTheEdgeThatServesIt(t *testing.T) {
 	}
 
 	got, err := sdkFor("https://edge.example:8443")
-	if err != nil || !bytes.Contains(got, []byte(`  var EDGE = "https://edge.example:8443";`)) ||
-		bytes.Contains(got, []byte(sdkEdgeLine)) {
+	if err != nil || !bytes.Contains(got, []byte(`  var EDGE = "https://edge.example:8443";`)) || sdkEdgeLines(got) != 0 {
 		t.Errorf("an edge's origin was not written into the SDK: %v", err)
 	}
 
 	// WHAT IS NOT EXACTLY AN ORIGIN NAMES NO EDGE, and the edge serves no views.
 	for _, bad := range []string{"", "https://edge.example/", "https://edge.example/path", "edge.example",
 		`https://edge.example"</script>`, "ftp://edge.example", "https://user@edge.example", "https://edge.example:",
-		"https://Edge.example"} {
+		"https://Edge.example", "https://bücher.example"} {
 		if _, err := sdkFor(bad); err == nil {
 			t.Errorf("the SDK was written to name %q", bad)
 		}

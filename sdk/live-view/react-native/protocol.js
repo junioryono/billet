@@ -5,7 +5,9 @@
 const PREFIX = "billet.live-view.";
 const TOKEN = /^blv_[A-Za-z0-9_-]{43}$/;
 const VIEWER = /^\/browser\/sessions\/[0-9a-f]{32}\/live$/;
-const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
+// LOOPBACK is a host on this machine alone, as billet's configuration takes one for plain
+// http: localhost, any 127.0.0.0/8 address, or [::1].
+const LOOPBACK = /^(localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|\[::1\])$/;
 
 // viewerURL is viewerUrl when it is a session's viewer page (viewer_url as billet
 // answered it), or null.
@@ -17,7 +19,7 @@ export function viewerURL(viewerUrl) {
     return null;
   }
   // HTTPS, OR PLAIN HTTP ON THIS MACHINE ALONE.
-  const secure = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.includes(url.hostname));
+  const secure = url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.test(url.hostname));
   if (!secure || !VIEWER.test(url.pathname) || url.search || url.hash || url.username || url.password) {
     return null;
   }
@@ -74,7 +76,10 @@ export function parseEvent(data) {
     case "input":
       return { type, held: d.held === true };
     case "ended":
-      return { type, why: typeof d.why === "string" ? d.why : "lost", code: typeof d.code === "number" ? d.code : 0 };
+      return d.departed === true
+        ? { type, why: typeof d.why === "string" ? d.why : "lost", code: typeof d.code === "number" ? d.code : 0,
+          departed: true }
+        : { type, why: typeof d.why === "string" ? d.why : "lost", code: typeof d.code === "number" ? d.code : 0 };
     default:
       return null;
   }
