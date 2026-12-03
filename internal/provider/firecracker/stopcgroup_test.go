@@ -1065,7 +1065,8 @@ func TestARecordOfAnotherBootBesideALiveCgroupKillsNothing(t *testing.T) {
 			c := &fakeCgroup{populated: true}
 			h.putCgroup(theInstance, c)
 
-			if _, err := h.p.Destroy(t.Context(), theInstance); !errors.Is(err, errCgroupUnproved) {
+			if _, err := h.p.Destroy(t.Context(), theInstance); !errors.Is(err, errCgroupUnproved) ||
+				!errors.Is(err, errBootContradiction) {
 				t.Fatalf("Destroy = %v, want held for the contradiction", err)
 			}
 
@@ -1342,11 +1343,17 @@ func TestARecordOfAnotherBootBesideAnEmptiedCgroupHolds(t *testing.T) {
 func TestAClaimCutShortBeforeItsRecordHoldsNothing(t *testing.T) {
 	t.Parallel()
 
-	var visibleUnsynced, stagedSynced, placedSynced bool
+	var visibleUnsynced, stagedSynced, placedSynced, latched, placedAtClaim bool
 
 	h := newHarness(t, withDurability(
 		func(f *os.File) error {
 			// THE STAGED RECORD IS SYNCED WHILE ITS NAME IS STILL ITS OWN.
+			// THE RESOURCES ARE THE NEXT RECORD, AND SYNC THE SAME DIRECTORY: whether the claim
+			// synced it is latched before they are.
+			if strings.HasPrefix(filepath.Base(f.Name()), ".resources-") && !latched {
+				latched, placedAtClaim = true, placedSynced
+			}
+
 			switch filepath.Base(f.Name()) {
 			case pendingCgroupFile + ".new":
 				// SYNCED WHOLE: the boot is written before the sync, not after.
@@ -1371,9 +1378,9 @@ func TestAClaimCutShortBeforeItsRecordHoldsNothing(t *testing.T) {
 	))
 	h.launch(t)
 
-	if visibleUnsynced || !stagedSynced || !placedSynced {
+	if visibleUnsynced || !stagedSynced || !latched || !placedAtClaim {
 		t.Fatalf("the claim's record: in place before it was synced %t, synced while staged %t, its directory "+
-			"synced once in place %t", visibleUnsynced, stagedSynced, placedSynced)
+			"synced once in place by the claim %t (latched %t)", visibleUnsynced, stagedSynced, placedAtClaim, latched)
 	}
 
 	j := h.p.jailFor(theInstance)
@@ -1470,7 +1477,19 @@ func TestACgroupNotProvedThisJailsIsNeitherKilledNorReleased(t *testing.T) {
 
 				listed := make([]string, 0, len(entries))
 				for _, e := range entries {
-					listed = append(listed, e.Name())
+					entry := e.Name()
+
+					// AND WHAT EACH REGULAR RECORD HOLDS.
+					if e.Type().IsRegular() && strings.HasPrefix(entry, hadCgroupFile) {
+						raw, err := os.ReadFile(filepath.Join(j.dir(), entry))
+						if err != nil {
+							t.Fatal(err)
+						}
+
+						entry += "=" + string(raw)
+					}
+
+					listed = append(listed, entry)
 				}
 
 				return listed
@@ -1604,6 +1623,51 @@ func TestALaunchIsRefusedBesideACgroupAlreadyAtItsPath(t *testing.T) {
 			if kills != 0 {
 				t.Fatalf("a refused launch killed the cgroup %d times", kills)
 			}
+
+			for _, path := range []string{h.p.lifecycleFile(theInstance), h.p.lifecycleExecFile(theInstance)} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("a refused launch kept its reservation %s: %v", path, err)
+				}
+			}
 		})
+	}
+}
+
+// A RELAUNCH OF AN ID WHOSE CGROUP WOULD NOT GO IS NOT REFUSED FOR IT (#1392): the lifecycle's
+// reservation removes it first, or refuses the relaunch with its record kept.
+func TestARelaunchRemovesItsOwnCgroupBeforeTheClaimsCheck(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launch(t)
+
+	h.putCgroup(theInstance, &fakeCgroup{})
+
+	removeCgroup := h.p.removeCgroupFn
+
+	var refused atomic.Bool
+
+	h.p.removeCgroupFn = func(j jail) error {
+		if refused.CompareAndSwap(false, true) {
+			return errors.New("firecracker: remove the cgroup: device or resource busy")
+		}
+
+		return removeCgroup(j)
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err == nil {
+		t.Fatal("a Destroy whose cgroup would not go succeeded")
+	}
+
+	h.mu.Lock()
+	_, stays := h.cgroups[theInstance]
+	h.mu.Unlock()
+
+	if !stays {
+		t.Fatal("the cgroup went with its refused removal, so this proves nothing")
+	}
+
+	if _, err := h.p.Launch(t.Context(), aSpec()); err != nil {
+		t.Fatalf("a relaunch of the id whose cgroup would not go: %v", err)
 	}
 }

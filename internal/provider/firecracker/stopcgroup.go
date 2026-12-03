@@ -255,6 +255,13 @@ const pendingCgroupFile = "billet-cgroup-boot"
 // never a record that is not there, whatever errno it carries.
 func readJailBoot(path string) (string, error) {
 	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
+	if errors.Is(err, os.ErrNotExist) {
+		// AND THE NAME AGREES: an ENOENT from anything but the lookup is no absence.
+		if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+			return "", fmt.Errorf("%w %s: %s", errRecordUnread, path, errors.Join(err, statErr).Error())
+		}
+	}
+
 	if err != nil {
 		return "", err
 	}

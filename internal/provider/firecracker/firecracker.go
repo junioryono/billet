@@ -925,10 +925,14 @@ func (p *Provider) start(
 	// that cgroup as its own VMM's, and it is another jail's of the same id (another chroot
 	// base, or a probe a verifier left). A relaunch of the id had its own removed by the
 	// lifecycle's reservation. A cgroup that cannot be read is could-not-tell.
-	if state, err := p.cgroupStateFn(j); err != nil || state != cgroupAbsent {
-		return nil, errors.Join(fmt.Errorf("firecracker: %s is not started: a cgroup is at its path already, or "+
-			"could not be read, so its stop could not tell its microVM from another (%w)", spec.Name, err),
-			p.releaseLifecycle(spec.Name))
+	if state, err := p.cgroupStateFn(j); err != nil {
+		return nil, errors.Join(fmt.Errorf("firecracker: %s is not started: whether a cgroup is at its path "+
+			"already could not be told: %w", spec.Name, err), p.releaseLifecycle(spec.Name))
+	} else if state != cgroupAbsent {
+		return nil, errors.Join(fmt.Errorf("firecracker: %s is not started: a cgroup is at its path already "+
+			"(another jail's of the same id, under another chroot base or left by a verifier), so its stop could "+
+			"not tell its microVM from that one; once nothing runs in it, remove the cgroup, or the jail that "+
+			"made it", spec.Name), p.releaseLifecycle(spec.Name))
 	}
 
 	if err := p.claim(j); err != nil {
