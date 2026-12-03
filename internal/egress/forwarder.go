@@ -338,7 +338,9 @@ func (f *forwarder) answer(ctx context.Context, query []byte, ask exchange) []by
 		return resp
 	}
 
-	if f.policy.Listed() {
+	// A PUBLIC GUEST ADMITS NOTHING: every public address is on its list already, and its
+	// bounded set would fill and fail its queries.
+	if f.policy.Listed() && !f.policy.IsPublic() {
 		var v4 []netip.Addr
 
 		for _, addr := range got.addrs {

@@ -247,14 +247,17 @@ type binding struct {
 	port     uint16
 	listed   bool
 	prefixes []netip.Prefix
+	// public says prefixes are every public destination (#1320), derived from the host's own
+	// networks, so its set is written whole at every install, never added to.
+	public bool
 	// storage is the storage network the guest reaches on Ceph's ports, marked for
 	// the role's guard; nil for none.
 	storage []netip.Prefix
 	// storageClosed refuses the storage network on Ceph's ports instead of marking
 	// it, for a guest whose guard no longer proves it.
 	storageClosed bool
-	// local is every address this host answers on.
-	local []netip.Addr
+	// local is every address this host answers on, with its network.
+	local []netip.Prefix
 	// fresh says the rules are a new guest's, not a running one's put back: its list starts
 	// from nothing, whatever sets an earlier guest of its key left behind.
 	fresh bool
@@ -336,9 +339,14 @@ func attachScript(b binding) string {
 		line("add set %s cidr_%s { type ipv4_addr; flags interval; auto-merge; }", table, b.key)
 
 		// A NEW GUEST'S LIST ADMITS ONLY WHAT IT NAMES: a set an earlier guest of its key left,
-		// by a removal that stopped partway, keeps what that guest's names admitted.
+		// by a removal that stopped partway, keeps what that guest's names admitted. A PUBLIC
+		// GUEST'S IS WRITTEN WHOLE EVERY TIME, from the host's networks as they are now: a
+		// network the host joined since must not stay inside a public range it was not in.
 		if b.fresh {
 			line("flush set %s allow_%s", table, b.key)
+		}
+
+		if b.fresh || b.public {
 			line("flush set %s cidr_%s", table, b.key)
 		}
 
@@ -481,9 +489,9 @@ func attachScript(b binding) string {
 func otherAddresses(b binding) []string {
 	out := make([]string, 0, len(b.local))
 
-	for _, addr := range b.local {
-		if addr != b.gateway.Addr() {
-			out = append(out, addr.String())
+	for _, p := range b.local {
+		if p.Addr() != b.gateway.Addr() {
+			out = append(out, p.Addr().String())
 		}
 	}
 

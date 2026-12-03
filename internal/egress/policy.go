@@ -10,9 +10,13 @@ import (
 	"github.com/junioryono/billet/internal/config"
 )
 
-// Policy is what one guest may do: open, only watched, or listed.
+// Policy is what one guest may do: open, only watched, or listed; and a listed one may be
+// public, every public destination.
 type Policy struct {
 	listed bool
+	// public is a workspace's full egress (#1320): listed, and admitting every public
+	// destination (workspacenet.PublicRanges) rather than a list.
+	public bool
 	// allow is the operator's entries as written, without the built-in ones, so a
 	// restart compiles what the launch compiled under this binary's built-ins.
 	allow    []string
@@ -53,13 +57,25 @@ func Compile(allow []string) (*Policy, error) {
 	return p, nil
 }
 
+// Public is the policy of a workspace whose egress is full (#1320): LISTED, so its rules are
+// put back after a restart or a flush, it reaches its credential home's storage as a list
+// does, and every internal range, the host and its other guests stay refused by the rules
+// every workspace has; and admitting every public destination (workspacenet.PublicRanges,
+// read from the host's own networks at every install) rather than a list. Its resolver
+// answers every name and records it, and outside resolvers stay refused.
+func Public() *Policy { return &Policy{listed: true, public: true, exact: map[string]struct{}{}} }
+
 // Listed reports whether the guest is restricted.
 func (p *Policy) Listed() bool { return p != nil && p.listed }
 
+// IsPublic reports whether the guest's list is every public destination.
+func (p *Policy) IsPublic() bool { return p != nil && p.public }
+
 // AllowsName reports whether a listed guest may resolve name, which is lower
-// case with no terminal dot (see readQuestion). An open guest may resolve any.
+// case with no terminal dot (see readQuestion). An open guest may resolve any, and so
+// may a public one.
 func (p *Policy) AllowsName(name string) bool {
-	if !p.Listed() {
+	if !p.Listed() || p.public {
 		return true
 	}
 

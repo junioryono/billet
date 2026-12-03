@@ -171,7 +171,7 @@ func TestAGuestsStorageRuleIsMarkedBeforeTheHostIsJudged(t *testing.T) {
 		key: guestKey, iface: guestTap, kind: BridgePort, gateway: netip.MustParsePrefix("172.20.0.1/24"),
 		mark: 0xb1e70007, port: 42751, listed: true, storage: []netip.Prefix{netip.MustParsePrefix("10.20.0.0/24"),
 			netip.MustParsePrefix("10.21.0.0/24")},
-		local: []netip.Addr{netip.MustParseAddr("172.20.0.1"), netip.MustParseAddr("10.20.0.5")},
+		local: []netip.Prefix{netip.MustParsePrefix("172.20.0.1/24"), netip.MustParsePrefix("10.20.0.5/24")},
 	}
 	s := attachScript(b)
 
@@ -1220,7 +1220,7 @@ func TestTheUnmarkedDropExemptsOnlyTheNodesOwnGuestNetworks(t *testing.T) {
 
 					return netip.MustParsePrefix(addr), nil
 				}),
-				WithLocalAddresses(func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("10.9.0.5")}, nil }),
+				WithLocalAddresses(func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix("10.9.0.5/24")}, nil }),
 				WithConnectionForget(func(uint32) error { return nil }),
 				WithGuestBridges(slices.Sorted(maps.Keys(c.bridges))...))
 			t.Cleanup(h.Close)
