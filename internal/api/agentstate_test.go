@@ -121,32 +121,35 @@ func (e *endingWorkspaces) AgentState(context.Context, workspace.Workspace) api.
 }
 
 // WHATEVER ENDS WHILE THE GUEST IS ASKED, THE SHOW ANSWERS NOTHING OF THE WORKSPACE: the
-// grant ended with the request still live (the grant's own check), or the request ended with
-// the grant still live (the request's). Each deadline by the clock is
-// TestStillAuthorisedJudgesEachDeadlineByTheClock's.
+// grant ended with the request still live is refused as unauthenticated (a retry would be
+// refused too), and the request ended with the grant still live as unreadable. Each deadline
+// by the clock is TestStillAuthorisedJudgesEachDeadlineByTheClock's.
 func TestWhatEndsDuringTheAgentsReadIsShownNothing(t *testing.T) {
 	t.Parallel()
 
-	for name, c := range map[string]func(t *testing.T) (context.Context, *webauth.Grant, func()){
-		"the grant ended": func(t *testing.T) (context.Context, *webauth.Grant, func()) {
+	for name, c := range map[string]struct {
+		begin func(t *testing.T) (context.Context, *webauth.Grant, func())
+		want  int
+	}{
+		"the grant ended": {func(t *testing.T) (context.Context, *webauth.Grant, func()) {
 			t.Helper()
 
 			g := person(t, "")
 
 			return t.Context(), g, g.End
-		},
-		"the request ended": func(t *testing.T) (context.Context, *webauth.Grant, func()) {
+		}, http.StatusUnauthorized},
+		"the request ended": {func(t *testing.T) (context.Context, *webauth.Grant, func()) {
 			t.Helper()
 
 			ctx, cancel := context.WithCancel(t.Context())
 
 			return ctx, person(t, ""), cancel
-		},
+		}, http.StatusServiceUnavailable},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			ctx, g, end := c(t)
+			ctx, g, end := c.begin(t)
 			a := workspacesAPI(t, &endingWorkspaces{fakeWorkspaces: backend(), end: end})
 
 			got, refused := a.Workspaces().Get(ctx, g, wsID(1))
@@ -154,8 +157,8 @@ func TestWhatEndsDuringTheAgentsReadIsShownNothing(t *testing.T) {
 				t.Fatalf("shown %+v (%v)", got, refused)
 			}
 
-			if refused.Status != http.StatusServiceUnavailable {
-				t.Errorf("refused %d, want 503", refused.Status)
+			if refused.Status != c.want {
+				t.Errorf("refused %d, want %d", refused.Status, c.want)
 			}
 		})
 	}

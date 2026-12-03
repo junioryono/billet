@@ -498,7 +498,7 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// ended as well as the first: its hooks record only under it, and the state service
 	// answers only a record of the attempt that runs now.
 	if err := startAndWatch(c, func(c agentStartConfig) error {
-		attempt, err := beginAttempt(ctx, c)
+		attempt, err := beginAttempt(ctx, c, env.Stderr)
 		if err != nil {
 			return err
 		}
@@ -590,19 +590,16 @@ type agentAttempt struct {
 var attemptRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // beginAttempt makes an attempt of c's start: a fresh identity, recorded root's alone at
-// c.attempt for the state service, which answers only the record made under it, once every
-// record an earlier attempt left is gone. A late hook of an earlier attempt, a Claude Code
+// c.attempt for the state service, which answers only the record made under it; then every
+// record an earlier attempt left is removed, as housekeeping only, so one that cannot be is
+// said on warn and stops nothing. A late hook of an earlier attempt, a Claude Code
 // the owner runs in the terminal, and one the agent runs itself under another session each
 // record under another identity, or none, and are never answered as this one.
-func beginAttempt(ctx context.Context, c agentStartConfig) (agentAttempt, error) {
+func beginAttempt(ctx context.Context, c agentStartConfig, warn io.Writer) (agentAttempt, error) {
 	// NOTHING OF A START PAST ITS BOUND: an expired start neither clears the records nor
 	// replaces the identity that runs now.
 	if err := ctx.Err(); err != nil {
 		return agentAttempt{}, fmt.Errorf("begin the agent's attempt: %w", err)
-	}
-
-	if err := clearRecords(c.state); err != nil {
-		return agentAttempt{}, err
 	}
 
 	raw := make([]byte, 16)
@@ -625,6 +622,14 @@ func beginAttempt(ctx context.Context, c agentStartConfig) (agentAttempt, error)
 			return err
 		}); err != nil {
 		return agentAttempt{}, fmt.Errorf("record the agent's attempt: %w", err)
+	}
+
+	// AFTER THE IDENTITY IS THE NEW ONE, never before: a read between the two would find the
+	// old attempt standing without its record. A record left behind is no attempt's now, and
+	// one the account made impossible to remove must not keep its agent from starting.
+	if err := clearRecords(c.state); err != nil {
+		_, _ = fmt.Fprintf(warn, "an earlier attempt's records were not all removed, which the agent's state "+
+			"never answers: %v\n", err)
 	}
 
 	return a, nil
@@ -1274,7 +1279,14 @@ func writeAgentState(dir, state string, attempt agentAttempt, stdin io.Reader, n
 		}
 	}
 
-	if attempt.conversation != "" && record.Session != attempt.conversation {
+	switch {
+	case attempt.conversation == "" || record.Session == "":
+		// WHOSE HOOK THIS IS CANNOT BE TOLD: no conversation to judge it by (an older plane
+		// names none, and the attempt reaches every Claude Code the agent runs), or an input
+		// that could not be read. It takes the record to unknown, never a state another
+		// session's hook may have left, and never its own claim.
+		record = agentState{State: string(guestagentstate.StateUnknown), Attempt: attempt.id, At: now.UTC()}
+	case record.Session != attempt.conversation:
 		return errOtherSession
 	}
 

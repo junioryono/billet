@@ -155,6 +155,8 @@ var (
 	refuseNoWorkspace = &Refusal{http.StatusNotFound, CodeNotFound, "no such workspace"}
 	refuseUnreadable  = &Refusal{http.StatusServiceUnavailable, CodeUnavailable,
 		"the workspace could not be read just now; try again"}
+	refuseGrantEnded = &Refusal{http.StatusUnauthorized, CodeUnauthenticated,
+		"this request's sign-in ended while it was answered; sign in again"}
 )
 
 // owner is the person a grant acts for, or why it may not act on workspaces at all.
@@ -260,7 +262,14 @@ func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (Wo
 	// for it before. THE GRANT ITSELF IS ASKED, since its end reaches a request bound to it
 	// only on a goroutine of its own, AND BOTH DEADLINES AGAINST THE CLOCK, since a deadline
 	// passes before the timer that says so has run.
-	if !stillAuthorised(ctx, g, time.Now()) {
+	// A GRANT THAT ENDED IS REFUSED AS ONE, never asked to try again: a retry would only be
+	// refused then.
+	now := time.Now()
+	if !g.HoldsAt(now) {
+		return WorkspaceResponse{}, refuseGrantEnded
+	}
+
+	if !stillAuthorised(ctx, g, now) {
 		return WorkspaceResponse{}, refuseUnreadable
 	}
 

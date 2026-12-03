@@ -2,6 +2,7 @@ package guest
 
 import (
 	"errors"
+	"io"
 	iofs "io/fs"
 	"os"
 	"os/exec"
@@ -68,7 +69,8 @@ func served(t *testing.T) agentServeConfig {
 func started(t *testing.T, c agentServeConfig) agentAttempt {
 	t.Helper()
 
-	a, err := beginAttempt(t.Context(), agentStartConfig{state: c.state, attempt: c.attempt, conversation: conversation})
+	a, err := beginAttempt(t.Context(), agentStartConfig{state: c.state, attempt: c.attempt, conversation: conversation},
+		io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,30 +178,36 @@ func TestOnlyTheAttemptThatRunsNowIsAnswered(t *testing.T) {
 // A HOOK RECORDS ONLY UNDER A STARTED ATTEMPT AND FOR ITS CONVERSATION'S SESSION: one with
 // no attempt in its environment (a Claude Code its start did not begin, the owner's in the
 // terminal among them), one of another session, or one naming none records nothing, and
-// what was recorded before stays as it was. An attempt naming no conversation records any
-// session of its own.
+// what was recorded before stays as it was. A hook whose session cannot be told (an attempt
+// naming no conversation, or an input naming no session) takes the record to unknown.
 func TestAHookRecordsOnlyUnderAStartedAttempt(t *testing.T) {
 	t.Parallel()
 
 	other := "11111111-2222-4333-8444-555555555555"
 	id := strings.Repeat("ab", 16)
 
+	const (
+		recorded = iota
+		kept
+		unknown
+	)
+
 	for name, c := range map[string]struct {
-		env      map[string]string
-		session  string
-		recorded bool
+		env     map[string]string
+		session string
+		want    int
 	}{
 		"the agent's own": {map[string]string{envAgentAttempt: id, envAgentConversation: conversation},
-			conversation, true},
+			conversation, recorded},
 		"another session of its attempt": {map[string]string{envAgentAttempt: id, envAgentConversation: conversation},
-			other, false},
+			other, kept},
 		"one naming no session": {map[string]string{envAgentAttempt: id, envAgentConversation: conversation}, "",
-			false},
-		"no attempt (the terminal's)": {map[string]string{envAgentConversation: conversation}, conversation, false},
-		"no environment at all":       {nil, conversation, false},
+			unknown},
+		"no attempt (the terminal's)": {map[string]string{envAgentConversation: conversation}, conversation, kept},
+		"no environment at all":       {nil, conversation, kept},
 		"an attempt that is not one": {map[string]string{envAgentAttempt: "x", envAgentConversation: conversation},
-			conversation, false},
-		"an attempt naming no conversation": {map[string]string{envAgentAttempt: id}, other, true},
+			conversation, kept},
+		"an attempt naming no conversation": {map[string]string{envAgentAttempt: id}, conversation, unknown},
 	} {
 		dir := t.TempDir()
 
@@ -221,12 +229,14 @@ func TestAHookRecordsOnlyUnderAStartedAttempt(t *testing.T) {
 		rec := guestagentstate.ReadRecord(filepath.Join(dir, recordName(id)))
 
 		switch {
-		case c.recorded && rec.State != guestagentstate.StateFinished:
+		case c.want == recorded && rec.State != guestagentstate.StateFinished:
 			t.Errorf("%s: not recorded (%s; %s)", name, rec.State, stderr)
-		case !c.recorded && (rec.State != guestagentstate.StateWorking || rec.Attempt != id):
+		case c.want == kept && (rec.State != guestagentstate.StateWorking || rec.Attempt != id):
 			t.Errorf("%s: recorded over what was there (%+v)", name, rec)
-		case !c.recorded && stderr.Len() == 0:
+		case c.want == kept && stderr.Len() == 0:
 			t.Errorf("%s: said nothing of recording nothing", name)
+		case c.want == unknown && rec.State != guestagentstate.StateUnknown:
+			t.Errorf("%s: a hook whose session cannot be told left %+v, want unknown", name, rec)
 		}
 	}
 }
@@ -283,8 +293,21 @@ func TestAnAttemptBeginsFromNoRecordAndAnIdentityOfItsOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := beginAttempt(t.Context(), agentStartConfig{state: stuck.state, attempt: stuck.attempt}); err == nil {
-		t.Error("an attempt began beside a record that could not be removed")
+	// A RECORD THAT CANNOT BE REMOVED KEEPS NO AGENT FROM STARTING: the attempt begins, its
+	// identity the new one, and the leftover is said.
+	var warned strings.Builder
+
+	again, err := beginAttempt(t.Context(), agentStartConfig{state: stuck.state, attempt: stuck.attempt}, &warned)
+	if err != nil {
+		t.Fatalf("an attempt beside a record that could not be removed did not begin: %v", err)
+	}
+
+	if recorded, err := readAttempt(stuck.attempt, stuck.rootOnly); err != nil || recorded != again.id {
+		t.Errorf("the attempt recorded beside a stuck record is %q (%v), want %q", recorded, err, again.id)
+	}
+
+	if !strings.Contains(warned.String(), "were not all removed") {
+		t.Errorf("a record that could not be removed was not said: %q", warned.String())
 	}
 }
 
@@ -313,7 +336,7 @@ func TestEveryAttemptOfAStartBeginsItsOwnAttemptFirst(t *testing.T) {
 
 	attempt, _, _ = strings.Cut(attempt, "}, func(c agentStartConfig) (bool, error) {")
 
-	begun, started := strings.Index(attempt, "beginAttempt(ctx, c)"),
+	begun, started := strings.Index(attempt, "beginAttempt(ctx, c, env.Stderr)"),
 		strings.Index(attempt, "startAgentSession(ctx, c, account, environment, attempt)")
 	if begun < 0 || started < 0 || begun > started {
 		t.Errorf("the start function begins the attempt at %d, want before the session's start (%d)", begun, started)
@@ -512,7 +535,7 @@ func TestAReadThatSpansANewAttemptAnswersNothingOfTheOldOne(t *testing.T) {
 					// THE NEW ATTEMPT, WORKING, AND THE OLD ONE'S LATE HOOK, while the old one's
 					// session is read; the session reads down from now on.
 					current, err := beginAttempt(t.Context(), agentStartConfig{state: c.state, attempt: c.attempt,
-						conversation: conversation})
+						conversation: conversation}, io.Discard)
 					if err != nil {
 						t.Error(err)
 					}

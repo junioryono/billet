@@ -3,6 +3,7 @@ package guest
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,7 +152,7 @@ func TestAnExpiredStartBeginsNoAttempt(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if _, err := beginAttempt(ctx, c); !errors.Is(err, context.Canceled) {
+	if _, err := beginAttempt(ctx, c, io.Discard); !errors.Is(err, context.Canceled) {
 		t.Errorf("an expired start's attempt answered %v, want its context's end", err)
 	}
 

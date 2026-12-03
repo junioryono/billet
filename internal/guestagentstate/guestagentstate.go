@@ -33,10 +33,6 @@ import (
 // a process of the account acting alone, not the account become root.
 const Port = 1011
 
-// DefaultRecord is where the agent's hooks record its state (`billet guest agent
-// report`), in the agent's own state directory, which is its account's alone.
-const DefaultRecord = "/run/billet/agent/state.json"
-
 // RequestState is the one request the service answers.
 const RequestState = "state"
 
