@@ -46,6 +46,10 @@ type GoldenRootDisk interface {
 	// provider.ErrGoldenRetired for a name a reclaim retired; PublishRoot refuses the
 	// same, and this asks before a guest is paused.
 	GoldenNameFree(ctx context.Context, golden string) error
+	// GenerationComponents are the names of the image components billet installed into
+	// the generation ref (image@generation), sorted (#1230): none for a generation billet
+	// installed nothing into, and an error for one it could not read.
+	GenerationComponents(ctx context.Context, ref string) ([]string, error)
 	// GoldenSourceLive answers nil when the root disk name is still a clone of a live
 	// generation of its image; PublishRoot refuses the same, and this asks before a
 	// guest is paused.

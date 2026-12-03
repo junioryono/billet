@@ -530,6 +530,35 @@ func (c *Requests) configuredNetwork() (workspace.Network, error) {
 	return configuredNetworkOf(c.cfg)
 }
 
+// omitAgentHosts are the coding agents whose hosts the configuration says billet does not
+// add to a workspace's egress (#1230): none for a controller with no network configured.
+func (c *Requests) omitAgentHosts() []config.ImageComponent {
+	if c.cfg == nil || c.cfg.Network == nil {
+		return nil
+	}
+
+	return c.cfg.Network.OmitAgentHosts
+}
+
+// knownComponents are the components a capture's node named that this billet knows (#1230):
+// nil for a node that named none, and a name a newer build installed and this one does not
+// know left out, so it adds nothing rather than refusing the golden's record.
+func knownComponents(names *[]string) *[]config.ImageComponent {
+	if names == nil {
+		return nil
+	}
+
+	known := []config.ImageComponent{}
+
+	for _, n := range *names {
+		if config.IsImageComponent(n) {
+			known = append(known, config.ImageComponent(n))
+		}
+	}
+
+	return &known
+}
+
 // configuredNetworkOf is cfg's network as a workspace's. A controller with no
 // configuration only settles what is outstanding, and starts nothing.
 func configuredNetworkOf(cfg *config.WorkspacesConfig) (workspace.Network, error) {

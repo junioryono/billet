@@ -381,6 +381,12 @@ func (v *fakeVMM) bodyPut(path string) (map[string]any, bool) {
 type fakeDisk struct {
 	mu sync.Mutex
 
+	// components is what each generation carries (#1230), none when unset; componentsErr
+	// fails reading it, and componentsAsked is each ref asked.
+	components      []string
+	componentsErr   error
+	componentsAsked []string
+
 	// rootStore is the store a new clone is made in, and rootStoreNow the one a clone is kept in
 	// now, each "ceph:fake/billet-cache" when empty; rootStoreErr fails reading either.
 	rootStore, rootStoreNow string
@@ -712,6 +718,19 @@ func (d *fakeDisk) GoldenSourceLive(context.Context, string) error {
 	defer d.mu.Unlock()
 
 	return d.sourceErr
+}
+
+func (d *fakeDisk) GenerationComponents(_ context.Context, ref string) ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.componentsAsked = append(d.componentsAsked, ref)
+
+	if d.componentsErr != nil {
+		return nil, d.componentsErr
+	}
+
+	return append([]string{}, d.components...), nil
 }
 
 func (d *fakeDisk) GoldenNameFree(context.Context, string) error {

@@ -522,3 +522,24 @@ func TestAStartAskedAgainForAGuestHoldingNoTokenIsStillMinted(t *testing.T) {
 			"mint asked, and the start waiting on it", len(deliveries), ready, access.mints)
 	}
 }
+
+// A CAPTURE'S COMPONENTS ARE RECORDED AS THIS BILLET KNOWS THEM (#1230): a node that named none
+// records none, and a name this build does not know is left out, never refusing the record.
+func TestACapturesComponentsAreThoseThisBilletKnows(t *testing.T) {
+	t.Parallel()
+
+	if got := knownComponents(nil); got != nil {
+		t.Errorf("a capture that named none recorded %v", got)
+	}
+
+	named := []string{"codex", "gemini", "claude-code"}
+	if got := knownComponents(&named); got == nil ||
+		!slices.Equal(*got, []config.ImageComponent{config.ComponentCodex, config.ComponentClaudeCode}) {
+		t.Errorf("a capture naming %v recorded %v", named, got)
+	}
+
+	empty := []string{}
+	if got := knownComponents(&empty); got == nil || len(*got) != 0 {
+		t.Errorf("a capture naming nothing recorded %v, want an empty list, not none", got)
+	}
+}

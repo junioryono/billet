@@ -129,10 +129,10 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 
 	ev := *res.Workspace.Evidence
 
-	err = c.alloc.RecordGoldenEvidence(ctx, b.ID, b.Epoch, incarnation, c.deployment, workspace.GoldenEvidence{
+	err = c.alloc.RecordGoldenEvidenceWith(ctx, b.ID, b.Epoch, incarnation, c.deployment, workspace.GoldenEvidence{
 		Deployment: ev.Deployment, Builder: ev.Builder, Scope: ev.Scope, Disk: ev.Disk,
 		Fingerprint: ev.Fingerprint, Record: ev.Record, State: ev.State, Memory: ev.Memory,
-	})
+	}, knownComponents(res.Workspace.GoldenComponents))
 	if errors.Is(err, alloc.ErrEvidenceRefused) {
 		c.log.Error("refused a golden's evidence; the build fails and its builder is stopped",
 			"golden", g.ID, "builder", b.ID, "node", b.Node, "error", err)
@@ -781,6 +781,20 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	network, err := c.withinConfigured(ws.Network)
 	if err != nil {
 		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, err))
+	}
+
+	// AND THE HOSTS OF EVERY CODING AGENT ITS GOLDEN CARRIES (#1230), outside the configured
+	// ceiling, unless the operator omits them: added at every start from the golden's record,
+	// never recorded on the workspace, so omitting an agent reaches every VMM started after.
+	if ws.GoldenID != "" {
+		golden, err := c.alloc.Golden(ctx, ws.GoldenID)
+		if err != nil {
+			return err
+		}
+
+		if network, _, err = network.Effective(golden.Components, c.omitAgentHosts()); err != nil {
+			return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, err))
+		}
 	}
 
 	body := nodeapi.WorkspaceCommand{

@@ -2269,6 +2269,13 @@ func execute(
 				out.OK, out.Error = false, unheld
 			}
 
+			// WHAT A GOLDEN'S GENERATION CARRIES, ONLY ON THE WIRE THAT CARRIES IT (#1230): a plane
+			// below it would refuse the whole answer, and records the golden as carrying nothing
+			// it was told.
+			if out.Workspace != nil && negotiated < nodeapi.VersionGoldenComponents {
+				out.Workspace.GoldenComponents = nil
+			}
+
 			return out
 		}
 

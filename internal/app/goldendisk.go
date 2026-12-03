@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/provider/firecracker"
@@ -68,6 +70,29 @@ func (d cephRootDisk) PublishRoot(ctx context.Context, name, golden, generation 
 // answered as the provider's ErrGoldenRetired.
 func (d cephRootDisk) GoldenNameFree(ctx context.Context, golden string) error {
 	return reclaimRefusal(d.Client.GoldenNameFree(ctx, golden))
+}
+
+// GenerationComponents are the components billet installed into ref (image@generation),
+// sorted: none for a generation that records none (#1230).
+func (d cephRootDisk) GenerationComponents(ctx context.Context, ref string) ([]string, error) {
+	image, generation, ok := strings.Cut(ref, "@")
+	if !ok {
+		return nil, fmt.Errorf("the guest's image %q names no generation", ref)
+	}
+
+	record, found, err := d.Components(ctx, image, generation)
+	if err != nil || !found {
+		return []string{}, err
+	}
+
+	names := make([]string, 0, len(record.Installed))
+	for name := range record.Installed {
+		names = append(names, name)
+	}
+
+	slices.Sort(names)
+
+	return names, nil
 }
 
 // GoldenDisks lists the cache pool's goldens.
