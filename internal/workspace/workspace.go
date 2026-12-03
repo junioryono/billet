@@ -420,6 +420,10 @@ func (r TokenRefusal) Valid() bool {
 	}
 }
 
+// Refuses reports whether r is GitHub refusing the owner, or nothing able to prove them:
+// what owes the removal of the guest's secrets. TokenGoldenPredates refuses no one.
+func (r TokenRefusal) Refuses() bool { return r.Valid() && r != TokenGoldenPredates }
+
 // Describe is how a refusal is shown to the owner and an operator, or "" for none.
 func (r TokenRefusal) Describe() string {
 	switch r {

@@ -2200,8 +2200,15 @@ func execute(
 			// which that plane reads as could-not-tell and asks again.
 			if out.Workspace != nil && out.Workspace.TokenUnsupported && negotiated < nodeapi.VersionTokenReceiver {
 				out.Workspace.TokenUnsupported = false
-				out.OK, out.Error = false, "the workspace's golden predates the repository token's receiver, so its "+
-					"guest holds no token; build the golden again"
+
+				// AN ERROR IT ALREADY CARRIES IS KEPT, the token's only added beside it.
+				unheld := "the workspace's golden predates the repository token's receiver, so its guest holds no " +
+					"token; build the golden again"
+				if out.Error != "" {
+					unheld = out.Error + "; and " + unheld
+				}
+
+				out.OK, out.Error = false, unheld
 			}
 
 			return out

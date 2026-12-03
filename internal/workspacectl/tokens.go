@@ -518,20 +518,28 @@ func (c *Controller) proveWithoutToken(ctx context.Context, ws workspace.Workspa
 
 	cancel()
 
+	// ASKED AT now, ANSWERED AT done: the proof is as old as the asking, and a wait counts
+	// from the answer, so a slow GitHub never spends its own backoff.
+	done := c.now()
+
 	switch why := refusalOf(err); {
 	case err == nil:
 		st.provedAt, st.retryAt, st.failures = now, time.Time{}, 0
 		c.proved(ctx, ws, st)
 
-		return nil
+		// THE SECRETS RIDE THE PROOF (#1008), as they ride a token's: GitHub proved the owner
+		// just now, so the set its guest holds is replaced by the current one, alone, a change
+		// to a secret reaching it on the token's cadence, and a guest once cleared for a
+		// refusal given its set again.
+		return c.deliverSecretsAlone(ctx, ws, cmp, target, st)
 	case why != "":
 		c.log.Warn("GitHub refused the owner of a workspace that is given no repository token; its secrets are "+
 			"removed", "workspace", ws.ID, "compute", cmp.ID, "repository", ws.Repository,
 			"reason", why.Describe(), "proved_again_in", tokenRefusedRetry)
 
-		c.revokeAll(st, now)
+		c.revokeAll(st, done)
 		st.refused, st.refusal, st.known = true, why, true
-		st.provedAt, st.retryAt, st.failures = time.Time{}, now.Add(tokenRefusedRetry), 0
+		st.provedAt, st.retryAt, st.failures = time.Time{}, done.Add(tokenRefusedRetry), 0
 		c.recordRefusal(ctx, ws, why)
 
 		if withdrew {
@@ -541,7 +549,11 @@ func (c *Controller) proveWithoutToken(ctx context.Context, ws workspace.Workspa
 		return c.withdrawSecrets(ctx, ws, cmp, target, st)
 	default:
 		st.failures++
-		st.retryAt = now.Add(st.wait(now))
+		wait := st.wait(done)
+		st.retryAt = done.Add(wait)
+
+		c.log.Warn("could not prove the owner of a workspace that is given no repository token; it is asked again",
+			"workspace", ws.ID, "compute", cmp.ID, "repository", ws.Repository, "asked_again_in", wait, "error", err)
 
 		// GITHUB DID NOT ANSWER: a removal the ledger's record owes is sent now, since
 		// nothing has proved the owner since that refusal.
@@ -553,6 +565,40 @@ func (c *Controller) proveWithoutToken(ctx context.Context, ws workspace.Workspa
 
 		return nil
 	}
+}
+
+// deliverSecretsAlone hands a running workspace's guest its current set of secrets with no
+// token, its owner proved by GitHub just now (proveWithoutToken): a node below the secrets'
+// wire, or a controller with no secrets, is sent nothing. A deliver not answered is
+// could-not-tell, the guest keeping what it holds, and the next proof sends again.
+func (c *Controller) deliverSecretsAlone(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
+	target nodeplane.WorkspaceTarget, st *computeTokens,
+) error {
+	// UNDER THE CLAIM, ITS COMPUTE STILL RUNNING, before anything is read for it: a set is
+	// handed only to a running guest by the controller that proved its owner.
+	if err := c.alloc.ConfirmComputeRunning(ctx, cmp.ID, cmp.Epoch); err != nil {
+		return fmt.Errorf("deliver %s's secrets: %w", ws.ID, err)
+	}
+
+	d, ready := c.secretsDelivery(ctx, ws, target, st, true)
+	if !ready || d == nil {
+		return nil
+	}
+
+	deliveries := nodeapi.WorkspaceDeliveries{*d}
+
+	res, err := c.deliver(ctx, ws, cmp, deliveries)
+	if err == nil && !res.OK {
+		err = errors.New(scrubbed(res.Error, deliveries))
+	}
+
+	if err != nil {
+		return fmt.Errorf("deliver %s's secrets to its guest, which is given no repository token: %w", ws.ID, err)
+	}
+
+	c.secretsDelivered(ctx, ws, cmp, st, deliveries, res.Workspace)
+
+	return nil
 }
 
 // proved is GitHub's word that ws's owner may write: no removal is owed, and the
@@ -582,7 +628,15 @@ func (c *Controller) tokenUnheld(ctx context.Context, ws workspace.Workspace, cm
 ) {
 	now := c.now()
 
+	// THE OWNER WAS LAST PROVED WHEN THE TOKEN AT HAND WAS MINTED, an hour before it expires,
+	// never when its node answered; with none at hand, the owner is proved at the next pass.
+	provedAt := time.Time{}
+
 	if n := len(st.live); n > 0 && !st.live[n-1].delivered {
+		if minted := st.live[n-1].tok.ExpiresAt().Add(-time.Hour); minted.Before(now) {
+			provedAt = minted
+		}
+
 		c.queueRevocation(st.live[n-1].tok, now)
 		st.dropNewest()
 	}
@@ -593,7 +647,7 @@ func (c *Controller) tokenUnheld(ctx context.Context, ws workspace.Workspace, cm
 			"golden", ws.GoldenID)
 	}
 
-	st.tokenUnsupported, st.provedAt = true, now
+	st.tokenUnsupported, st.provedAt = true, provedAt
 	st.refused, st.refusal, st.known = false, workspace.TokenGoldenPredates, true
 	c.recordRefusal(ctx, ws, st.refusal)
 }
@@ -846,6 +900,13 @@ func (c *Controller) startToken(ctx context.Context, ws workspace.Workspace, cmp
 	}
 
 	st := c.tokensOf(cmp.ID)
+
+	// A VMM ITS NODE SAID HOLDS NO TOKEN (#1191), asked to start again (a resume whose answer
+	// was lost), is minted none: it goes ahead without one, as before.
+	if st.tokenUnsupported {
+		return nil, true
+	}
+
 	now := c.now()
 	st.prune(now)
 
@@ -1073,7 +1134,7 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	// a removal of its secrets, on the secrets' own wire (secretsDelivery). Its token waits
 	// for the receiver's wire, below.
 	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
-	if !ok || target.Wire < nodeapi.VersionRepositoryToken {
+	if !ok || target.Wire < nodeapi.VersionStartOnStore {
 		return nil
 	}
 
@@ -1083,8 +1144,14 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	if !st.seeded {
 		st.seeded = true
 
-		if ws.TokenRefusal != "" && !st.known {
+		// ONLY A REFUSAL OF THE OWNER OWES A REMOVAL; a golden older than the token's
+		// receiver refuses no one, and is what this compute is (#1191).
+		if ws.TokenRefusal.Refuses() && !st.known {
 			st.withdrawOwed, st.owedFromLedger = true, true
+		}
+
+		if ws.TokenRefusal == workspace.TokenGoldenPredates {
+			st.tokenUnsupported = true
 		}
 	}
 
@@ -1178,6 +1245,12 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	res, err := c.deliver(ctx, ws, cmp, deliveries)
 	if err == nil && !res.OK {
 		err = errors.New(scrubbed(res.Error, deliveries))
+
+		// A TOKEN ITS GUEST CANNOT HOLD IS SAID WHATEVER BECAME OF THE SET (#1191): the token is
+		// revoked and never minted for this VMM again, and the set is sent on the next proof.
+		if res.Workspace != nil && res.Workspace.TokenUnsupported {
+			c.tokenUnheld(ctx, ws, cmp, st)
+		}
 	}
 
 	if err != nil {

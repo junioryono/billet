@@ -192,10 +192,6 @@ func (s *Store) lock() (func(), error) {
 		return nil, err
 	}
 
-	if rootMade != nil {
-		rootMade(s.Root)
-	}
-
 	held, err := lockFile(filepath.Join(s.Root, lockName), false)
 
 	mount()
@@ -203,9 +199,9 @@ func (s *Store) lock() (func(), error) {
 	return held, err
 }
 
-// rootMade, when a test sets it, runs once a store's root is made, its outer lock still
-// held: the seam a test proves that lock is held across the making by.
-var rootMade func(root string)
+// rootMaking, when a test sets it, runs as a store's root is about to be made, before any
+// directory or mount: the seam a test proves the outer lock is held across the making by.
+var rootMaking func(root string)
 
 // mountLockName is the lock beside root its making is taken under.
 func mountLockName(root string) string { return "." + filepath.Base(root) + ".lock" }
@@ -234,6 +230,10 @@ func lockFile(path string, parent bool) (func(), error) {
 // root makes the store's directory, root's and 0711, and mounts a ramfs on it when
 // Ramfs says so, refusing one that is anything else.
 func (s *Store) root() error {
+	if rootMaking != nil {
+		rootMaking(s.Root)
+	}
+
 	if err := os.MkdirAll(filepath.Dir(s.Root), 0o755); err != nil {
 		return fmt.Errorf("guestsecrets: make the store's parent: %w", err)
 	}

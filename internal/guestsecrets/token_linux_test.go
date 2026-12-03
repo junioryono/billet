@@ -192,6 +192,29 @@ func TestATokensDirectoryIsPassableUnderAnyUmask(t *testing.T) {
 	}
 }
 
+// A VALUE'S FILE IS 0400 WHATEVER THE RECEIVER'S UMASK, its owner's read included, which a
+// umask may take: the receiver is root, which reads its own records whatever their mode,
+// so the store whole is not run under such a umask here, where the test is not root. Not
+// parallel: the umask is the process's.
+func TestAValuesFileIsReadableByItsOwnerUnderAnyUmask(t *testing.T) {
+	s, _ := testStore(t)
+
+	dir := t.TempDir()
+
+	old := unix.Umask(0o477)
+	err := s.writeValue(filepath.Join(dir, "v"), []byte("a value"))
+	unix.Umask(old)
+
+	if err != nil {
+		t.Fatalf("writeValue under umask 477: %v", err)
+	}
+
+	info, err := os.Lstat(filepath.Join(dir, "v"))
+	if err != nil || info.Mode().Perm() != 0o400 {
+		t.Errorf("under umask 477 a value's file is %v, %v; want 0400", info.Mode(), err)
+	}
+}
+
 // THE STORE'S ROOT IS MADE UNDER A LOCK OUTSIDE IT, in its parent, which two processes
 // finding no ramfs at once both take before either mounts one: held, as the root is made,
 // against another descriptor's try. Not parallel: rootMade is the package's.
@@ -201,7 +224,7 @@ func TestTheStoresRootIsMadeUnderALockOutsideIt(t *testing.T) {
 
 	var tried, held int
 
-	rootMade = func(root string) {
+	rootMaking = func(root string) {
 		if root != s.Root {
 			return
 		}
@@ -222,7 +245,7 @@ func TestTheStoresRootIsMadeUnderALockOutsideIt(t *testing.T) {
 			_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
 		}
 	}
-	t.Cleanup(func() { rootMade = nil })
+	t.Cleanup(func() { rootMaking = nil })
 
 	if a := s.HoldToken([]byte(tokenDocument)); a.Outcome != Held {
 		t.Fatalf("answered %+v", a)
