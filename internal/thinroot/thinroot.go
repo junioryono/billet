@@ -299,11 +299,12 @@ func (d *Disk) LostWrites(ctx context.Context) ([]string, error) {
 	}
 
 	// AN OWED MARK IS MADE FIRST, whatever the pool says or whether it can be read: the
-	// loss it records was seen.
-	if d.markOwed.Load() {
-		if err := d.markIfLosing(reg, thinpool.Status{}); err != nil {
-			return nil, err
-		}
+	// loss it records was seen. One that cannot be made still answers the guests marked
+	// before, whose stop is owed already.
+	if err := d.payOwed(reg); err != nil {
+		lost, marksErr := durableMarks(reg, markedVolumes(reg))
+
+		return lost, errors.Join(err, marksErr)
 	}
 
 	// A STATUS THAT CANNOT BE READ MARKS NOTHING NEW, and hides nothing already
@@ -409,8 +410,8 @@ func (d *Disk) beforeFreeing(ctx context.Context, pool *thinpool.Pool, reg *thin
 // pool that got blocks back reads healthy, and its guests' lost writes would go
 // unmarked. Owed only in this process; a node that restarts reads the pool afresh.
 func (d *Disk) markIfLosing(reg *thinpool.Registry, status thinpool.Status) error {
-	if !status.OutOfSpace && !status.ReadOnly && !status.Failed && !d.markOwed.Load() {
-		return nil
+	if !status.OutOfSpace && !status.ReadOnly && !status.Failed {
+		return d.payOwed(reg)
 	}
 
 	marked, err := reg.MarkLostWrites()
@@ -426,6 +427,28 @@ func (d *Disk) markIfLosing(reg *thinpool.Registry, status thinpool.Status) erro
 		d.log.Error("the root pool ran out of space or failed, so every guest on it may have lost writes and "+
 			"will be stopped", "marked", marked, "out_of_space", status.OutOfSpace, "read_only", status.ReadOnly,
 			"failed", status.Failed)
+	}
+
+	return nil
+}
+
+// payOwed makes a lost-write mark that failed (markOwed), if one is owed, marking every
+// recorded volume; one that fails again stays owed, as errUnmarked.
+func (d *Disk) payOwed(reg *thinpool.Registry) error {
+	if !d.markOwed.Load() {
+		return nil
+	}
+
+	marked, err := reg.MarkLostWrites()
+	if err != nil {
+		return errors.Join(errUnmarked, err)
+	}
+
+	d.markOwed.Store(false)
+
+	if marked > 0 {
+		d.log.Error("a lost-write mark owed from an earlier reading of the root pool was made, so every guest on "+
+			"it will be stopped", "marked", marked)
 	}
 
 	return nil

@@ -311,6 +311,20 @@ func TestTheRootPoolCheckCountsTheVolumesWaitingOnThePool(t *testing.T) {
 
 	newRegistryVolumes(t, filepath.Join(linkParent, "state"), "billet-root-e")
 
+	// A PATH THROUGH A REAL DIRECTORY AND BACK BY .. IS ITS PARENT: not made yet, it
+	// prints nothing.
+	plain := t.TempDir()
+	if err := os.Mkdir(filepath.Join(plain, "staging"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	plainCfg := &config.Config{Node: &config.NodeConfig{StateDir: plain + "/staging/../state",
+		Firecracker: &config.FirecrackerConfig{}}}
+	if out, err := checkPool(t, plainCfg, true, &fakeRootPool{}); err != nil || strings.Contains(out, "cannot be told") {
+		t.Errorf("a node without its pool whose state directory is not made yet, spelled through a directory "+
+			"and back, answered %v and printed %q", err, out)
+	}
+
 	for _, stateDir := range []string{dangling, filepath.Join(dangling, "state"), dangling + "/../state",
 		resolving + "/../state"} {
 		danglingCfg := &config.Config{Node: &config.NodeConfig{StateDir: stateDir,

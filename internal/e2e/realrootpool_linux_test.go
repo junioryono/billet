@@ -315,8 +315,24 @@ func TestRealRootPoolKeepsRootDisksLocalAndFallsBackToCeph(t *testing.T) {
 
 	t.Cleanup(func() {
 		ctx := context.WithoutCancel(t.Context())
-		if _, err := disk.PurgeTrash(ctx); err != nil {
-			t.Logf("cleanup: purge: %v", err)
+
+		// UNTIL THE POOL HOLDS NOTHING, before its devices go: a teardown's discard runs a
+		// purge of its own, which a purge asked meanwhile leaves the volumes to.
+		for deadline := time.Now().Add(5 * time.Minute); ; {
+			if _, err := disk.PurgeTrash(ctx); err != nil {
+				t.Logf("cleanup: purge: %v", err)
+			}
+
+			reg, err := thinpool.OpenRegistry(env.stateDir)
+			if err != nil || len(reg.Volumes()) == 0 || time.Now().After(deadline) {
+				if err == nil && len(reg.Volumes()) != 0 {
+					t.Logf("cleanup: the registry still holds %v", reg.Volumes())
+				}
+
+				break
+			}
+
+			time.Sleep(2 * time.Second)
 		}
 
 		if _, err := disk.Reclaim(ctx); err != nil {
@@ -407,20 +423,32 @@ func TestRealRootPoolKeepsRootDisksLocalAndFallsBackToCeph(t *testing.T) {
 		t.Fatalf("Destroy %s: %v", unproved, err)
 	}
 
-	if _, err := disk.PurgeTrash(t.Context()); err != nil {
-		t.Fatalf("the disk's purge: %v", err)
+	// THE PURGE, UNTIL THE POOL HOLDS NOTHING: a teardown's discard starts a purge of its
+	// own, and one asked for while it runs returns at once and leaves the volumes to it.
+	for deadline := time.Now().Add(5 * time.Minute); ; {
+		if _, err := disk.PurgeTrash(t.Context()); err != nil {
+			t.Fatalf("the disk's purge: %v", err)
+		}
+
+		reg, err := thinpool.OpenRegistry(env.stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if len(reg.Volumes()) == 0 && !mapped(t, onPool) {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("the registry still holds %v, and %s mapped %v, five minutes after the teardowns",
+				reg.Volumes(), onPool, mapped(t, onPool))
+		}
+
+		time.Sleep(2 * time.Second)
 	}
 
 	if _, err := degraded.PurgeTrash(t.Context()); err != nil {
 		t.Logf("the degraded disk's purge answered %v (its pool is absent, as it should be)", err)
-	}
-
-	if mapped(t, onPool) {
-		t.Errorf("%s's thin volume is still a device after its purge", onPool)
-	}
-
-	if reg, err := thinpool.OpenRegistry(env.stateDir); err != nil || len(reg.Volumes()) != 0 {
-		t.Errorf("the registry still holds volumes after the purge: %v", err)
 	}
 
 	for _, name := range []string{inCeph, unproved} {

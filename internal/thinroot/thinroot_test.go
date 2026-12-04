@@ -221,6 +221,8 @@ type fakeHost struct {
 	// onRemove runs as a device is removed, onDelete as an id is deleted.
 	onRemove func(name string)
 	onDelete func(id uint32)
+	// onStatus runs as the pool's status is read, under the host's lock.
+	onStatus func()
 	// status, when set, is what `dmsetup status` of the pool answers; statuses, when
 	// set, is what each read answers in turn, the last repeated.
 	status   string
@@ -305,6 +307,10 @@ func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, e
 
 		return []byte("fc:0\n"), nil
 	case bin == "dmsetup" && args[0] == "status":
+		if h.onStatus != nil {
+			h.onStatus()
+		}
+
 		if len(h.statuses) > 0 {
 			status := h.statuses[0]
 			if len(h.statuses) > 1 {
@@ -2944,13 +2950,74 @@ func TestTheLostWritePollMakesAnOwedMarkOfAPoolItCannotRead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// UNREADABLE NOW: the fake answers an empty status, which does not parse.
+	// UNREADABLE NOW: the fake answers a status that does not parse; and as it is read,
+	// the registry on disk must already hold the mark, made before the pool was asked.
+	var markedFirst bool
+
 	h.host.mu.Lock()
 	h.host.status = "0 2097152 thin-pool"
+	h.host.onStatus = func() {
+		if reg, err := thinpool.OpenRegistry(h.dir); err == nil {
+			v, ok := reg.Lookup(nameA)
+			markedFirst = ok && v.LostWrites
+		}
+	}
 	h.host.mu.Unlock()
 
 	lost, err := h.disk.LostWrites(t.Context())
-	if err != nil || !slices.Contains(lost, nameA) {
-		t.Errorf("the poll after the registry came back answered %v, %v; want %s", lost, err, nameA)
+	if err != nil || !slices.Contains(lost, nameA) || !markedFirst {
+		t.Errorf("the poll after the registry came back answered %v, %v (marked on disk before the pool was "+
+			"read: %v); want %s", lost, err, markedFirst, nameA)
+	}
+}
+
+// AN OWED MARK THAT CANNOT BE MADE STILL ANSWERS THE GUESTS MARKED BEFORE: their stop
+// is owed already, and the poll's error hides none of them.
+func TestAnOwedMarkThatFailsStillAnswersTheMarksMadeBefore(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root writes a directory its mode refuses")
+	}
+
+	h := newHarness(t)
+
+	if _, err := h.disk.CloneRootRecording(t.Context(), generation, nameA, 0, h.recorder(nameA)); err != nil {
+		t.Fatal(err)
+	}
+
+	// nameA MARKED, durably, by a pool read out of space.
+	h.host.status = "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown " +
+		"error_if_no_space - 1024"
+
+	if _, err := h.disk.LostWrites(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// THEN A MARK THAT FAILS, owed, with the registry unwritable and the pool healthy.
+	h.host.mu.Lock()
+	h.host.status = "0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024"
+	h.host.mu.Unlock()
+
+	// AN UNMARKED GUEST, so the owed mark has something to write.
+	if _, err := h.disk.CloneRootRecording(t.Context(), generation, nameB, 0, h.recorder(nameB)); err != nil {
+		t.Fatal(err)
+	}
+
+	h.disk.markOwed.Store(true)
+
+	if err := os.Chmod(h.dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(h.dir, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+
+	lost, err := h.disk.LostWrites(t.Context())
+	if !errors.Is(err, errUnmarked) || !slices.Contains(lost, nameA) {
+		t.Errorf("a poll whose owed mark failed answered %v, %v; want %s with the failure", lost, err, nameA)
 	}
 }
