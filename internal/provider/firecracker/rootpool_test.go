@@ -3,6 +3,7 @@ package firecracker
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -187,26 +188,30 @@ func TestNextInterruptionNamesTheMarkedGuests(t *testing.T) {
 }
 
 // waitingDisk is a root disk whose pool's read waits, as a read waiting on its lock does, until the
-// test lets it go.
+// test lets it go; entered is closed once a read has begun.
 type waitingDisk struct {
 	RootDisk
-	release chan struct{}
+	entered, release chan struct{}
+	once             *sync.Once
 }
 
 func (d waitingDisk) LostWrites(context.Context) ([]string, error) {
+	d.once.Do(func() { close(d.entered) })
 	<-d.release
 
 	return nil, errors.New("the pool's lock was let go")
 }
 
-// AN OWED END IS NAMED BEFORE A POOL'S READ IS WAITED ON (#1450): one waiting minutes on its lock would
-// otherwise let the job finish first.
+// AN END OWED WHILE A POOL'S READ WAITS IS NAMED AT THE NEXT POLL (#1450): one waiting minutes on its
+// lock would otherwise let the job finish first.
 func TestAnOwedEndIsNotHeldBehindAPoolsRead(t *testing.T) {
-	t.Parallel()
+	poll := poolFullPoll
+	poolFullPoll = 10 * time.Millisecond
+	t.Cleanup(func() { poolFullPoll = poll })
 
 	list := func(context.Context) ([]*Instance, error) { return []*Instance{{ID: "ia", Name: "billet-a"}}, nil }
 
-	disk := waitingDisk{release: make(chan struct{})}
+	disk := waitingDisk{entered: make(chan struct{}), release: make(chan struct{}), once: &sync.Once{}}
 	t.Cleanup(func() { close(disk.release) })
 
 	type answer struct {
@@ -217,8 +222,14 @@ func TestAnOwedEndIsNotHeldBehindAPoolsRead(t *testing.T) {
 	got := make(chan answer, 1)
 
 	go func() {
+		// OWED ONLY ONCE THE POOL'S READ HAS BEGUN.
 		n, err := (&Provider{disk: disk, listForStops: list, endingForStops: func() []string {
-			return []string{"billet-a"}
+			select {
+			case <-disk.entered:
+				return []string{"billet-a"}
+			default:
+				return nil
+			}
 		}}).NextInterruption(t.Context())
 		got <- answer{n, err}
 	}()

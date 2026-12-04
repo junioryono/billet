@@ -222,6 +222,7 @@ func TestAClosedGuestIsProvedByItsVerdicts(t *testing.T) {
 			return ok && s["name"] == "bridge_ports"
 		}), true, false},
 		{"its port's cut-off", drop(mapNamed("ports")), true, false},
+		{"the table's declaration", drop(func(_ string, e map[string]any) bool { return e["table"] != nil }), true, true},
 		{"the forward hook's dispatch", drop(func(_ string, e map[string]any) bool { return ruleChain(e) == "forward" }),
 			true, false},
 		{"the forward hook", drop(chainNamed("forward")), true, false},
@@ -604,7 +605,22 @@ func TestAFailedAdoptionEndsAJobOnlyWhenItsRulesHadGone(t *testing.T) {
 				f.ports = `{"nftables":[{"map":{"elem":[["` + guestTap + `",{"jump":{"target":"fwd_` + guestKey +
 					`"}}]]}}]}`
 			}
-			closedTables(t, f, guestTap)
+
+			// ITS BRIDGE TABLE AS FOUND: its element, a job chain of its list's, and its deny chain if held.
+			bridge := `{"table":{"family":"bridge","name":"billet_egress"}},` +
+				`{"map":{"name":"guests","elem":[["` + c.dispatched + `",{"jump":{"target":"job_` + guestKey + `"}}]]}},` +
+				`{"rule":{"chain":"job_` + guestKey + `"}},{"rule":{"chain":"job_` + guestKey + `"}}`
+			if c.denyHeld {
+				bridge += `,{"rule":{"chain":"deny_` + guestKey + `"}}`
+			}
+
+			f.tableListing = func(call string) string {
+				if strings.Contains(call, "bridge billet_egress") {
+					return `{"nftables":[` + bridge + `]}`
+				}
+
+				return `{"nftables":[]}`
+			}
 
 			h := aHost(t, f)
 			keepFile(t, h, aGuest(), listed(t, "example.com"))
@@ -1068,7 +1084,7 @@ func TestAPortsCutOffIsAListsEvidence(t *testing.T) {
 	f := newFakeNft()
 	aFoundGuest(f, 0xb1e70009)
 	f.ports = `{"nftables":[{"map":{"elem":[["` + guestTap + `",{"jump":{"target":"fwd_` + guestKey + `"}}]]}}]}`
-	closedTables(t, f, guestTap)
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
 
 	h := aHost(t, f)
 	h.Prepare(t.Context())
@@ -1559,5 +1575,205 @@ func TestAFlaggedTableIsNoListInForce(t *testing.T) {
 
 	if !written {
 		t.Fatal("a guest whose table carries flags was taken for one whose list is in force")
+	}
+}
+
+// A RECORD THAT DOES NOT NAME WHETHER IT IS A LIST IS NO RECORD BILLET WROTE: read as open it would hand
+// a list's rules back, so it is unreadable, and its guest lost (#1450).
+func TestARecordThatDoesNotNameItsListIsUnreadable(t *testing.T) {
+	t.Parallel()
+
+	for _, data := range []string{
+		`{"schema":1,"key":"` + guestKey + `","interface":"` + guestTap + `","kind":"bridge-port","network":"billet0"}`,
+		`{"schema":1,"key":"` + guestKey + `","interface":"` + guestTap + `","kind":"bridge-port","network":"billet0",` +
+			`"listed":null}`,
+	} {
+		if _, err := parseRecord([]byte(data), guestKey); err == nil {
+			t.Errorf("%s read as a record", data)
+		}
+	}
+
+	if _, err := parseRecord([]byte(`{"schema":1,"key":"`+guestKey+`","interface":"`+guestTap+
+		`","kind":"bridge-port","network":"billet0","listed":false}`), guestKey); err != nil {
+		t.Errorf("an open guest's record did not read: %v", err)
+	}
+}
+
+// A LOST CI JOB OPEN AGAIN, ITS DROP'S DISPATCH GONE, IS OWED ITS END, though it was lost with its list's
+// rules in force: what it did once open cannot pass for a run under its list (#1450).
+func TestALostJobOpenAgainIsOwedItsEnd(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	f.denyHeld = true
+	aFoundGuest(f, 0xb1e70009)
+	closedTables(t, f, guestTap)
+
+	h := aHost(t, f)
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if got := h.Ending(); len(got) != 0 {
+		t.Fatalf("Ending() = %v with its list's rules in force", got)
+	}
+
+	f.mu.Lock()
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+	f.mu.Unlock()
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if got := h.Ending(); !slices.Equal(got, []string{guestKey}) {
+		t.Fatalf("Ending() = %v once its drop had gone", got)
+	}
+}
+
+// A FOUND JOB WHOSE OWN CHAIN WAS EMPTIED IS OWED ITS END, though its element and its deny chain stand:
+// an empty job chain falls through to accept (#1450).
+func TestAFoundJobWithAnEmptiedChainIsOwedItsEnd(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	f.denyHeld = true
+	aFoundGuest(f, 0xb1e70009)
+	f.tableListing = func(call string) string {
+		if strings.Contains(call, "bridge billet_egress") {
+			return `{"nftables":[{"table":{"family":"bridge","name":"billet_egress"}},` +
+				`{"map":{"name":"guests","elem":[["` + guestTap + `",{"jump":{"target":"job_` + guestKey + `"}}]]}},` +
+				`{"rule":{"chain":"deny_` + guestKey + `"}}]}`
+		}
+
+		return `{"nftables":[]}`
+	}
+
+	h := aHost(t, f)
+	keepFile(t, h, aGuest(), listed(t, "example.com"))
+	h.Prepare(t.Context())
+	failInstalls(f)
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if got := h.Ending(); !slices.Equal(got, []string{guestKey}) {
+		t.Fatalf("Ending() = %v for a job whose own chain was emptied", got)
+	}
+}
+
+// A CLOSE nft REFUSED IS NO CLOSE: the job's own rules stood, and the next failed repair owes no end for
+// a drop that never went in (#1450).
+func TestARefusedCloseOwesNoEnd(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	mark := h.live[guestKey].mark
+
+	f.mu.Lock()
+	f.tableListing = func(call string) string {
+		if strings.Contains(call, "ip billet_egress_nat") {
+			return `{"nftables":[]}`
+		}
+
+		return anEnforcingListing(call, mark)
+	}
+	f.refuse = func(script string, _ []string) error {
+		if strings.Contains(script, "redirect to :") || strings.Contains(script, "job_"+guestKey+" drop") {
+			return errors.New("Error: Could not process rule: Operation not permitted")
+		}
+
+		return nil
+	}
+	f.mu.Unlock()
+
+	for range 2 {
+		h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+	}
+
+	if a := h.live[guestKey]; a == nil || a.closedByUs {
+		t.Fatalf("a close nft refused reads as written: %+v", a)
+	}
+
+	if got := h.Ending(); len(got) != 0 {
+		t.Fatalf("Ending() = %v for a job whose own rules stood", got)
+	}
+}
+
+// ONLY THE EMPTY FILE AN OWED END IS KEPT IN NAMES A JOB: anything else at its name names none (#1450).
+func TestOnlyAnOwedEndsOwnFileNamesAJob(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	if err := os.WriteFile(filepath.Join(h.stateDir, "billet-full"+endSuffix), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Mkdir(filepath.Join(h.stateDir, "billet-dir"+endSuffix), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(h.stateDir, "billet-owed"+endSuffix), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := h.Ending(); !slices.Equal(got, []string{"billet-owed"}) {
+		t.Fatalf("Ending() = %v, want only the empty file's guest", got)
+	}
+}
+
+// A TABLE THE DROP DOES NOT NEED NEVER KEEPS IT OUT: a nat table nft refuses leaves a lost guest closed
+// all the same (#1450).
+func TestADropNeedsOnlyItsOwnTables(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+	keepFile(t, h, aGuest(), listed(t, "example.com"))
+
+	f.mu.Lock()
+	f.refuse = func(script string, _ []string) error {
+		if strings.Contains(script, "add table ip billet_egress_nat") {
+			return errors.New("Error: Could not process rule: Operation not permitted")
+		}
+
+		return nil
+	}
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+	f.mu.Unlock()
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if closesWritten(f, bridgeTable, guestTap) == 0 {
+		t.Fatal("a nat table nft refused kept a lost guest's drop out")
+	}
+}
+
+// A JOB FOUND UNDER THE DROP THIS NODE WRITES WAS CLOSED, NOT OPEN: a failed adoption owes it no end for
+// that (#1450).
+func TestAJobFoundClosedIsNotOwedItsEnd(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+	closedTables(t, f, guestTap)
+
+	h := aHost(t, f)
+	keepFile(t, h, aGuest(), listed(t, "example.com"))
+	h.Prepare(t.Context())
+	failInstalls(f)
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if a := h.live[guestKey]; a == nil || !a.lost {
+		t.Fatalf("not lost: %+v", a)
+	}
+
+	if got := h.Ending(); len(got) != 0 {
+		t.Fatalf("Ending() = %v for a job found closed", got)
 	}
 }

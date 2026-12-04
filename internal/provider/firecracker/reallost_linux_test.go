@@ -132,7 +132,7 @@ func TestRealFirecrackerALostListedJobIsClosedAndNamedForItsEnd(t *testing.T) { 
 		}
 	}
 
-	if !slices.Equal(rules, []string{"ether type arp accept", "drop"}) {
+	if !slices.Equal(rules, []string{"drop"}) {
 		t.Fatalf("its chain is not closed: %q", rules)
 	}
 

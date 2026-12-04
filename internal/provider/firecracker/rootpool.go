@@ -65,15 +65,22 @@ func (p *Provider) NextInterruption(ctx context.Context) (*provider.Interruption
 		list = p.List
 	}
 
+	// A POOL'S READ RUNS BESIDE THE POLL, one at a time: it can wait minutes on its lock, and an end
+	// owed meanwhile is named at the next poll, never after it. Its channel holds its one answer, so a
+	// read still going when this returns leaves nothing behind it.
+	type poolRead struct {
+		lost []string
+		err  error
+	}
+
+	var reading chan poolRead
+
 	for {
 		var (
 			lost, ending []string
 			poolErr      error
 		)
 
-		// AN OWED END FIRST, from memory and a directory: a pool's read can wait minutes on its lock,
-		// and one that cannot be read keeps no other stop back, its error answered only once
-		// nothing else is owed.
 		if endings != nil {
 			ending = endings()
 		}
@@ -89,8 +96,28 @@ func (p *Provider) NextInterruption(ctx context.Context) (*provider.Interruption
 			}
 		}
 
-		if watches {
-			lost, poolErr = watcher.LostWrites(ctx)
+		if watches && reading == nil {
+			reading = make(chan poolRead, 1)
+
+			go func(answer chan<- poolRead) {
+				l, err := watcher.LostWrites(ctx)
+				answer <- poolRead{l, err}
+			}(reading)
+		}
+
+		timer := time.NewTimer(poolFullPoll)
+
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return nil, ctx.Err()
+		case r := <-reading:
+			timer.Stop()
+
+			reading, lost, poolErr = nil, r.lost, r.err
+		case <-timer.C:
+			continue
 		}
 
 		if len(lost) > 0 {
@@ -108,13 +135,14 @@ func (p *Provider) NextInterruption(ctx context.Context) (*provider.Interruption
 			return nil, poolErr
 		}
 
-		timer := time.NewTimer(poolFullPoll)
+		// A POOL READ WITH NOTHING OWED WAITS ITS POLL before the next, as it always has.
+		wait := time.NewTimer(poolFullPoll)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
+			wait.Stop()
 
 			return nil, ctx.Err()
-		case <-timer.C:
+		case <-wait.C:
 		}
 	}
 }

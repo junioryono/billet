@@ -202,6 +202,11 @@ func absent(err error) bool {
 // for IPv6 to nothing at all. Every frame of a guest's that is meant for the host arrives
 // on the bridge's device instead, so anything arriving on the port is refused.
 func baseScript() string {
+	return baseBridge() + baseRouted() + baseNat()
+}
+
+// baseBridge is baseScript's bridge table: a bridge port's dispatch, its cut-off and its replies.
+func baseBridge() string {
 	return `add table bridge billet_egress
 add map bridge billet_egress guests { type ifname : verdict; }
 add chain bridge billet_egress prerouting { type filter hook prerouting priority -200; policy accept; }
@@ -216,7 +221,13 @@ add map bridge billet_egress replies { type mark : verdict; }
 add chain bridge billet_egress output { type filter hook output priority 0; policy accept; }
 flush chain bridge billet_egress output
 add rule bridge billet_egress output ct mark vmap @replies
-add table inet billet_egress_routed
+`
+}
+
+// baseRouted is baseScript's routed table: a workspace's dispatch and replies, and a bridge port's
+// refusal at the IP layer.
+func baseRouted() string {
+	return `add table inet billet_egress_routed
 add map inet billet_egress_routed guests { type ifname : verdict; }
 add chain inet billet_egress_routed prerouting { type filter hook prerouting priority -200; policy accept; }
 flush chain inet billet_egress_routed prerouting
@@ -229,7 +240,12 @@ add set inet billet_egress_routed bridge_ports { type ifname; }
 add chain inet billet_egress_routed port_l3 { type filter hook prerouting priority raw; policy accept; }
 flush chain inet billet_egress_routed port_l3
 add rule inet billet_egress_routed port_l3 iifname @bridge_ports drop
-add table ip billet_egress_nat
+`
+}
+
+// baseNat is baseScript's nat table: every guest's DNS redirect and its owner.
+func baseNat() string {
+	return `add table ip billet_egress_nat
 add map ip billet_egress_nat jobs { type mark : verdict; }
 add chain ip billet_egress_nat prerouting { type nat hook prerouting priority dstnat - 1; policy accept; }
 flush chain ip billet_egress_nat prerouting
@@ -550,52 +566,49 @@ func quarantineScript(key string, mark uint32) string {
 	return s.String()
 }
 
-// closedScript gives a guest nothing but ARP, for one whose rules this process cannot serve
-// (#1450): it needs no mark, no policy and none of the host's networks, so nothing a restore
-// lacked stops it, and heldRules.closes proves it by its verdicts. A BRIDGE PORT IS CUT OFF FROM
-// ITS BRIDGE'S OTHER PORTS TOO, both ways, as a list's is: its ARP would otherwise carry what it
-// liked to a peer's MAC, and a peer's frames would reach it.
+// closedScript gives a guest nothing, for one whose rules this process cannot serve (#1450): it
+// needs no mark, no policy and none of the host's networks, so nothing a restore lacked stops it,
+// and heldRules.closes proves it by its verdicts. A BRIDGE PORT IS CUT OFF FROM ITS BRIDGE'S OTHER
+// PORTS TOO, both ways, as a list's is, and refused at the IP layer. Written as closedParts, each a
+// transaction of its own with only the tables it needs, so no refusal of one takes another with it.
 func closedScript(key, iface string, kind Kind) string {
-	return closedIngress(key, iface, kind) + closedCutOff(key, iface, kind)
+	return strings.Join(closedParts(key, iface, kind), "")
 }
 
-// closedIngress is closedScript's drop of everything a guest sends.
-func closedIngress(key, iface string, kind Kind) string {
-	var s strings.Builder
+// closedParts are closedScript's transactions: the drop of everything the guest sends (with a bridge
+// port's refusal at the IP layer), then a bridge port's cut-off from its peers, each with the base
+// tables it needs and no other.
+func closedParts(key, iface string, kind Kind) []string {
+	var drop strings.Builder
 
 	table := kind.table()
-
-	fmt.Fprintf(&s, "add chain %s job_%s\n", table, key)
-	fmt.Fprintf(&s, "flush chain %s job_%s\n", table, key)
 
 	if kind == BridgePort {
-		fmt.Fprintf(&s, "add rule %s job_%s ether type arp accept\n", table, key)
+		drop.WriteString(baseBridge() + baseRouted())
+	} else {
+		drop.WriteString(baseRouted())
 	}
 
-	fmt.Fprintf(&s, "add rule %s job_%s drop\n", table, key)
-	fmt.Fprintf(&s, "add element %s guests { \"%s\" : jump job_%s }\n", table, iface, key)
+	fmt.Fprintf(&drop, "add chain %s job_%s\n", table, key)
+	fmt.Fprintf(&drop, "flush chain %s job_%s\n", table, key)
+	fmt.Fprintf(&drop, "add rule %s job_%s drop\n", table, key)
+	fmt.Fprintf(&drop, "add element %s guests { \"%s\" : jump job_%s }\n", table, iface, key)
 
-	return s.String()
-}
-
-// closedCutOff is closedScript's cut-off of a bridge port from its peers, and its refusal at the IP
-// layer; nothing for a routed guest.
-func closedCutOff(key, iface string, kind Kind) string {
 	if kind != BridgePort {
-		return ""
+		return []string{drop.String()}
 	}
 
-	var s strings.Builder
+	fmt.Fprintf(&drop, "add element %s bridge_ports { \"%s\" }\n", Routed.table(), iface)
 
-	table := kind.table()
+	var cut strings.Builder
 
-	fmt.Fprintf(&s, "add chain %s fwd_%s\n", table, key)
-	fmt.Fprintf(&s, "flush chain %s fwd_%s\n", table, key)
-	fmt.Fprintf(&s, "add rule %s fwd_%s drop\n", table, key)
-	fmt.Fprintf(&s, "add element %s ports { \"%s\" : jump fwd_%s }\n", table, iface, key)
-	fmt.Fprintf(&s, "add element %s bridge_ports { \"%s\" }\n", Routed.table(), iface)
+	cut.WriteString(baseBridge())
+	fmt.Fprintf(&cut, "add chain %s fwd_%s\n", table, key)
+	fmt.Fprintf(&cut, "flush chain %s fwd_%s\n", table, key)
+	fmt.Fprintf(&cut, "add rule %s fwd_%s drop\n", table, key)
+	fmt.Fprintf(&cut, "add element %s ports { \"%s\" : jump fwd_%s }\n", table, iface, key)
 
-	return s.String()
+	return []string{drop.String(), cut.String()}
 }
 
 // dispatch is what the kernel's keyed maps held, when they were read just before a
@@ -811,8 +824,10 @@ type ruleTable struct {
 	rules map[string]int
 	// exprs is each chain's rules' statements, in the chain's order, as nft listed them.
 	exprs map[string][]json.RawMessage
-	// hooks is the hook each base chain is on.
-	hooks map[string]string
+	// hooks is the hook each base chain is on, and types its type.
+	hooks, types map[string]string
+	// declared says the listing held the table itself: a listing without it proves nothing of it.
+	declared bool
 	// maps is each verdict map, element by the raw JSON of its key to the chain it jumps to.
 	maps map[string]map[string]string
 	// sets is each set's elements, by their raw JSON.
@@ -826,7 +841,7 @@ type ruleTable struct {
 // parseRuleTable reads a listing of one table. A table that is not there holds nothing.
 func parseRuleTable(out []byte) (ruleTable, error) {
 	t := ruleTable{
-		rules: map[string]int{}, exprs: map[string][]json.RawMessage{}, hooks: map[string]string{},
+		rules: map[string]int{}, exprs: map[string][]json.RawMessage{}, hooks: map[string]string{}, types: map[string]string{},
 		maps: map[string]map[string]string{}, sets: map[string][]string{},
 	}
 
@@ -859,9 +874,8 @@ func parseRuleTable(out []byte) (ruleTable, error) {
 				return t, fmt.Errorf("egress: a chain in nft's listing: %w", err)
 			}
 
-			// A FILTER CHAIN ON ITS HOOK, the only kind whose verdict here is the guest's.
-			if c.Hook != "" && c.Type == "filter" {
-				t.hooks[c.Name] = c.Hook
+			if c.Hook != "" {
+				t.hooks[c.Name], t.types[c.Name] = c.Hook, c.Type
 			}
 		}
 
@@ -870,6 +884,8 @@ func parseRuleTable(out []byte) (ruleTable, error) {
 			if err := json.Unmarshal(raw, &tbl); err != nil {
 				return t, fmt.Errorf("egress: a table in nft's listing: %w", err)
 			}
+
+			t.declared = true
 
 			if _, ok := tbl["flags"]; ok {
 				t.flagged = true
@@ -945,8 +961,9 @@ func (h heldRules) enforces(b binding) bool {
 	guests, nat := h.of(b.kind.table()), h.nat
 	name, number := fmt.Sprintf("%q", b.iface), strconv.FormatUint(uint64(b.mark), 10)
 
-	// A TABLE WITH FLAGS ENFORCES NOTHING THAT CAN BE TOLD: a dormant one runs no hook (#1450).
-	if guests.flagged || nat.flagged || (b.kind == BridgePort && h.routed.flagged) {
+	// A TABLE WITH FLAGS ENFORCES NOTHING THAT CAN BE TOLD: a dormant one runs no hook (#1450). NOR
+	// DOES A BASE CHAIN OFF ITS HOOK.
+	if guests.flagged || nat.flagged || (b.kind == BridgePort && h.routed.flagged) || !h.baseHooked(b.kind) {
 		return false
 	}
 
@@ -967,15 +984,8 @@ var (
 	exprDispatch = []any{vmapOf("iifname", "@guests")}
 	exprPortsIn  = []any{vmapOf("iifname", "@ports")}
 	exprPortsOut = []any{vmapOf("oifname", "@ports")}
-	exprARP      = []any{
-		map[string]any{"match": map[string]any{
-			"op": "==", "left": map[string]any{"payload": map[string]any{"protocol": "ether", "field": "type"}},
-			"right": "arp",
-		}},
-		map[string]any{"accept": nil},
-	}
-	exprDrop   = []any{map[string]any{"drop": nil}}
-	exprPortL3 = []any{
+	exprDrop     = []any{map[string]any{"drop": nil}}
+	exprPortL3   = []any{
 		map[string]any{"match": map[string]any{
 			"op": "==", "left": map[string]any{"meta": map[string]any{"key": "iifname"}}, "right": "@bridge_ports",
 		}},
@@ -986,6 +996,11 @@ var (
 // vmapOf is a verdict map's dispatch on a packet's interface, as nft lists one.
 func vmapOf(key, data string) map[string]any {
 	return map[string]any{"vmap": map[string]any{"key": map[string]any{"meta": map[string]any{"key": key}}, "data": data}}
+}
+
+// hookedAs answers whether chain is a base chain of type kind on hook.
+func (t ruleTable) hookedAs(chain, kind, hook string) bool {
+	return t.hooks[chain] == hook && t.types[chain] == kind
 }
 
 // chainIs answers whether a chain's rules are exactly want, in order, statement by statement.
@@ -1016,24 +1031,41 @@ func (h heldRules) closes(key, iface string, kind Kind) bool {
 	guests := h.of(kind.table())
 	name := fmt.Sprintf("%q", iface)
 
-	chain := []any{exprDrop}
-	if kind == BridgePort {
-		chain = []any{exprARP, exprDrop}
-	}
-
-	held := !guests.flagged && guests.hooks["prerouting"] == "prerouting" &&
+	held := guests.declared && !guests.flagged && guests.hookedAs("prerouting", "filter", "prerouting") &&
 		guests.chainIs("prerouting", exprDispatch) &&
-		guests.maps["guests"][name] == "job_"+key && guests.chainIs("job_"+key, chain...)
+		guests.maps["guests"][name] == "job_"+key && guests.chainIs("job_"+key, exprDrop)
 
 	if kind != BridgePort {
 		return held
 	}
 
-	cutOff := guests.hooks["forward"] == "forward" && guests.chainIs("forward", exprPortsIn, exprPortsOut) &&
+	cutOff := guests.hookedAs("forward", "filter", "forward") && guests.chainIs("forward", exprPortsIn, exprPortsOut) &&
 		guests.maps["ports"][name] == "fwd_"+key && guests.chainIs("fwd_"+key, exprDrop)
 
-	return held && cutOff && !h.routed.flagged && h.routed.hooks["port_l3"] == "prerouting" &&
-		h.routed.chainIs("port_l3", exprPortL3) && slices.Contains(h.routed.sets["bridge_ports"], name)
+	return held && cutOff && h.routed.declared && !h.routed.flagged &&
+		h.routed.hookedAs("port_l3", "filter", "prerouting") && h.routed.chainIs("port_l3", exprPortL3) &&
+		slices.Contains(h.routed.sets["bridge_ports"], name)
+}
+
+// closedShape says whether key's job chain in kind's table is a drop alone, closedScript's shape,
+// whatever else of its dispatch stands: only this node closes a guest that way.
+func (h heldRules) closedShape(key string, kind Kind) bool {
+	return h.of(kind.table()).chainIs("job_"+key, exprDrop)
+}
+
+// baseHooked says whether the base chains a guest of kind is dispatched by run where baseScript puts
+// them: an ordinary chain of the same name holding the same rules sees no traffic.
+func (h heldRules) baseHooked(kind Kind) bool {
+	routed := h.routed.hookedAs("prerouting", "filter", "prerouting") && h.routed.hookedAs("output", "filter", "output")
+	nat := h.nat.hookedAs("prerouting", "nat", "prerouting") && h.nat.hookedAs("own", "filter", "prerouting")
+
+	if kind != BridgePort {
+		return routed && nat
+	}
+
+	return routed && nat && h.routed.hookedAs("port_l3", "filter", "prerouting") &&
+		h.bridge.hookedAs("prerouting", "filter", "prerouting") && h.bridge.hookedAs("forward", "filter", "forward") &&
+		h.bridge.hookedAs("output", "filter", "output")
 }
 
 // ownPath answers whether these tables hold what one served guest's own enforcement rests on, as
@@ -1062,14 +1094,15 @@ func (h heldRules) ownPath(b binding) bool {
 		}
 	}
 
-	path := !guests.flagged && guests.maps["guests"][name] == "job_"+b.key
+	path := !guests.flagged && guests.hookedAs("prerouting", "filter", "prerouting") &&
+		guests.maps["guests"][name] == "job_"+b.key
 	if b.kind == BridgePort {
 		path = path && !h.routed.flagged && h.routed.rules["port_l3"] == want[routedTable+" port_l3"] &&
 			slices.Contains(h.routed.sets["bridge_ports"], name)
 	}
 
 	if b.kind == BridgePort && b.listed {
-		path = path && guests.maps["ports"][name] == "fwd_"+b.key
+		path = path && guests.hookedAs("forward", "filter", "forward") && guests.maps["ports"][name] == "fwd_"+b.key
 	}
 
 	return path

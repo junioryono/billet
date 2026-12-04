@@ -115,7 +115,7 @@
      "family": "bridge",
      "table": "billet_egress",
      "name": "fwd_k1",
-     "handle": 14
+     "handle": 13
     }
    },
    {
@@ -206,31 +206,6 @@
      "handle": 12,
      "expr": [
       {
-       "match": {
-        "op": "==",
-        "left": {
-         "payload": {
-          "protocol": "ether",
-          "field": "type"
-         }
-        },
-        "right": "arp"
-       }
-      },
-      {
-       "accept": null
-      }
-     ]
-    }
-   },
-   {
-    "rule": {
-     "family": "bridge",
-     "table": "billet_egress",
-     "chain": "job_k1",
-     "handle": 13,
-     "expr": [
-      {
        "drop": null
       }
      ]
@@ -241,7 +216,7 @@
      "family": "bridge",
      "table": "billet_egress",
      "chain": "fwd_k1",
-     "handle": 15,
+     "handle": 14,
      "expr": [
       {
        "drop": null

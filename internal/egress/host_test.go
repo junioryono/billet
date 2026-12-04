@@ -1737,7 +1737,7 @@ func TestAListNobodyCanReadIsClosedWhole(t *testing.T) {
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
 	script := scriptWith(t, f, "flush chain bridge billet_egress job_"+guestKey+"\nadd rule bridge billet_egress job_"+
-		guestKey+" ether type arp accept\nadd rule bridge billet_egress job_"+guestKey+" drop")
+		guestKey+" drop")
 	if strings.Contains(script, "redirect") {
 		t.Fatalf("a guest nothing can serve was given a resolver:\n%s", script)
 	}
@@ -1976,6 +1976,25 @@ func TestRulesThatCouldNotBeReadAreLeftAlone(t *testing.T) {
 	}
 }
 
+// baseChains is what nft lists of the base chains baseScript makes in the table call names: each on
+// its hook, of its type, which is what runs it.
+func baseChains(call string) []string {
+	base := func(name, kind, hook string) string {
+		return `{"chain":{"name":"` + name + `","type":"` + kind + `","hook":"` + hook + `"}}`
+	}
+
+	switch {
+	case strings.Contains(call, "inet billet_egress_routed"):
+		return []string{base("prerouting", "filter", "prerouting"), base("output", "filter", "output"),
+			base("port_l3", "filter", "prerouting")}
+	case strings.Contains(call, "ip billet_egress_nat"):
+		return []string{base("prerouting", "nat", "prerouting"), base("own", "filter", "prerouting")}
+	}
+
+	return []string{base("prerouting", "filter", "prerouting"), base("forward", "filter", "forward"),
+		base("output", "filter", "output")}
+}
+
 // guestRules is what a listed guest's rules are rendered from, on this file's fake host.
 func guestRules(mark uint32) binding {
 	return binding{
@@ -2010,6 +2029,8 @@ func enforcingEntries(call string, mark uint32) []string {
 			verdict("replies", number, "reply_"+guestKey),
 		}
 	}
+
+	entries = append(entries, baseChains(call)...)
 
 	for chain, n := range workspacenet.ScriptRules(baseScript() + attachScript(guestRules(mark))) {
 		if name, ours := strings.CutPrefix(chain, table); ours {
@@ -2071,6 +2092,8 @@ func TestEveryPartOfAListsEnforcementIsLookedFor(t *testing.T) {
 		`"chain":"job_` + guestKey, `"chain":"deny_` + guestKey, `"chain":"fwd_` + guestKey, `"chain":"reply_` + guestKey,
 		`"chain":"dns_` + guestKey, `"chain":"own_` + guestKey, `"name":"guests"`, `"name":"ports"`, `"name":"replies"`,
 		`"name":"jobs"`, `"name":"owners"`, `"name":"bridge_ports"`,
+		// A BASE CHAIN OFF ITS HOOK, OR OF ANOTHER TYPE, RUNS NOTHING (#1450).
+		`"hook":"prerouting"`, `"hook":"forward"`, `"hook":"output"`, `"type":"nat"`,
 	} {
 		if holds(func(entries []string) []string {
 			return slices.DeleteFunc(entries, func(e string) bool { return strings.Contains(e, part) })
@@ -2348,6 +2371,7 @@ func TestAGuestWithAnUnreadableListIsClosedOffWhenItsRulesGo(t *testing.T) {
 
 	// THE SECOND SWEEP'S, after its rules went: the first wrote one when it was lost.
 	before := closesWritten(f, bridgeTable, guestTap)
+	secondSweep := len(f.allScripts())
 
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
@@ -2355,8 +2379,8 @@ func TestAGuestWithAnUnreadableListIsClosedOffWhenItsRulesGo(t *testing.T) {
 		t.Fatal("a lost guest whose drop went was not closed again")
 	}
 
-	// THE DROP AND ITS CUT-OFF, EACH IN A TRANSACTION OF ITS OWN.
-	all := strings.Join(f.allScripts(), "\n")
+	// THE DROP AND ITS CUT-OFF, EACH IN A TRANSACTION OF ITS OWN, BOTH OF THE SECOND SWEEP.
+	all := strings.Join(f.allScripts()[secondSweep:], "\n")
 	for _, want := range []string{
 		"add rule bridge billet_egress job_" + guestKey + " drop",
 		`add element bridge billet_egress guests { "` + guestTap + `" : jump job_` + guestKey + ` }`,
