@@ -567,9 +567,20 @@ func TestALostGuestThatHasGoneLeavesNothingBehind(t *testing.T) {
 		t.Fatalf("not lost: %+v", a)
 	}
 
+	// ONLY WHAT COMES AFTER IT WAS LOST: the failed restore before it took off what it wrote.
+	before := len(f.allScripts())
+
 	h.Reconcile(t.Context(), map[string]bool{})
 
-	scriptWith(t, f, "delete chain bridge billet_egress job_"+guestKey)
+	removed := false
+
+	for _, s := range f.allScripts()[before:] {
+		removed = removed || strings.Contains(s, "delete chain bridge billet_egress job_"+guestKey)
+	}
+
+	if !removed {
+		t.Fatal("the rules of a lost guest that has gone were not taken off")
+	}
 
 	if a := h.live[guestKey]; a != nil {
 		t.Fatalf("a lost guest that has gone is still booked: %+v", a)
@@ -626,5 +637,105 @@ func TestALostGuestIsClosedAndRemovedInEveryTableItIsIn(t *testing.T) {
 		if _, held := h.byIface[iface]; held {
 			t.Errorf("%s is still booked", iface)
 		}
+	}
+}
+
+// A LOST GUEST'S DROP IS WRITTEN AGAIN WHEN THE TABLES CANNOT BE LISTED: it needs nothing read, and
+// what it has cannot be proved.
+func TestALostGuestIsClosedAgainWhenNothingCanBeRead(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+	keepFile(t, h, aGuest(), listed(t, "example.com"))
+	failInstalls(f)
+	closedTables(t, f, guestKey, guestTap)
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if n := closesWritten(f, bridgeTable, guestKey, guestTap); n != 1 {
+		t.Fatalf("closed %d times", n)
+	}
+
+	f.mu.Lock()
+	f.tableListing = nil
+	f.mu.Unlock()
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if n := closesWritten(f, bridgeTable, guestKey, guestTap); n != 2 {
+		t.Fatalf("a drop the tables could not prove was written %d times, want again", n)
+	}
+}
+
+// AN INTERFACE ANOTHER GUEST HOLDS IS NEVER CLOSED FOR A LOST ONE: its element would take that guest's
+// dispatch, which is that guest's.
+func TestALostGuestIsNeverClosedOnAnotherGuestsInterface(t *testing.T) {
+	t.Parallel()
+
+	const veth = "bw-3"
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+
+	h := aHost(t, f)
+	keepFile(t, h, Attachment{Key: guestKey, Interface: veth, Network: veth, Kind: Routed,
+		Gateway: netip.MustParsePrefix("10.236.0.1/30"), Upstream: netip.MustParseAddrPort("10.9.0.1:53")},
+		listed(t, "example.com"))
+	h.Prepare(t.Context())
+
+	h.mu.Lock()
+	h.byIface[veth] = "billet-other"
+	h.mu.Unlock()
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if a := h.live[guestKey]; a == nil || !a.lost {
+		t.Fatalf("not lost: %+v", a)
+	}
+
+	if closesWritten(f, bridgeTable, guestKey, guestTap) == 0 {
+		t.Fatal("not closed on its own dispatch")
+	}
+
+	for _, s := range f.allScripts() {
+		if strings.Contains(s, `guests { "`+veth+`" : jump job_`+guestKey) {
+			t.Fatalf("closed on another guest's interface:\n%s", s)
+		}
+	}
+
+	if h.byIface[veth] != "billet-other" {
+		t.Fatalf("another guest's interface is booked to %q", h.byIface[veth])
+	}
+}
+
+// A WORKSPACE WHOSE RULES CANNOT GO BACK IS LOST, CLOSED, AND NEVER ENDED (#1450): only a CI job's end
+// is owed for rules that went.
+func TestALostWorkspaceIsNeverEnded(t *testing.T) {
+	t.Parallel()
+
+	const veth = "bw-3"
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+	keepFile(t, h, Attachment{Key: guestKey, Interface: veth, Network: veth, Kind: Routed,
+		Gateway: netip.MustParsePrefix("10.236.0.1/30"), Upstream: netip.MustParseAddrPort("10.9.0.1:53")},
+		listed(t, "example.com"))
+	failInstalls(f)
+	closedTables(t, f, guestKey, veth)
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if a := h.live[guestKey]; a == nil || !a.lost || a.Kind != Routed {
+		t.Fatalf("a workspace whose rules could not go back is not lost: %+v", a)
+	}
+
+	if closesWritten(f, routedTable, guestKey, veth) != 1 {
+		t.Fatal("the workspace was not closed")
+	}
+
+	if got := h.Ending(); len(got) != 0 {
+		t.Fatalf("Ending() = %v for a workspace", got)
 	}
 }

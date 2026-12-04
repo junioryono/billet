@@ -25,8 +25,9 @@ import (
 // DisruptionRootPoolFull IS ONE (ADR-033): the node stopped the job because its root
 // disk's pool ran out of space, which no job's own disk can do alone (a launch whose
 // root disk is larger than the pool's free data is refused). SO IS
-// DisruptionEgressUnrestored (#1450): the node's rules for the job's allowlist had gone,
-// taken by something other than the job, and the node could not put them back.
+// DisruptionEgressUnrestored (#1450, ADR-029's amendment of 2026-12-04): the node's rules for
+// the job's allowlist had gone, taken by something other than the job, and the node could not
+// put them back.
 var RerunCauses = [...]Disruption{
 	DisruptionReclaimed, DisruptionGuestAbsent, DisruptionRootPoolFull, DisruptionEgressUnrestored,
 }
