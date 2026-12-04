@@ -121,6 +121,14 @@ type Barrier struct {
 	quietErr error
 	// goldenName is the hostname the golden had, which the fork's must replace everywhere.
 	goldenName string
+	// stackPath is where an application's build recorded its warm stack, which this
+	// barrier carries across a fork (CarryStack); empty for any other golden's.
+	stackPath string
+	// probe asks a warm service's declared check (CarryStack).
+	probe Prober
+	// captured is each kept warm container's init as its golden was captured (KeepWarm),
+	// nil while none was recorded.
+	captured map[string]heldInit
 
 	log      func() ([]Record, error)
 	now      func() time.Time
@@ -234,7 +242,7 @@ func (b *Barrier) Unfit(ctx context.Context) string {
 		return guesthold.RefusedReseed
 	}
 
-	if _, why := b.judge(ctx); why != "" {
+	if _, _, why := b.judge(ctx); why != "" {
 		return why
 	}
 
@@ -255,20 +263,31 @@ func (b *Barrier) Unfit(ctx context.Context) string {
 	return ""
 }
 
-// judge answers what runs in the guest, or refuses one running a unit the barrier does
-// not know, or whose units it could not list.
-func (b *Barrier) judge(ctx context.Context) ([]string, string) {
+// judge answers what runs in the guest, and the warm stack it carries, or refuses one
+// running a unit the barrier does not know, or whose units or stack it could not read.
+func (b *Barrier) judge(ctx context.Context) ([]string, *warmStack, string) {
+	stack, err := b.readStack()
+
+	switch {
+	case errors.Is(err, errNoStack):
+		stack = nil
+	case err != nil:
+		b.logger.Warn("could not read the warm stack this golden carries", "error", err)
+
+		return nil, nil, guesthold.RefusedServices
+	}
+
 	names, err := b.running(ctx)
 	if err != nil {
 		b.logger.Warn("could not list what runs in the guest", "error", err)
 
-		return nil, guesthold.RefusedServices
+		return nil, nil, guesthold.RefusedServices
 	}
 
-	if unknown := unknownServices(names); len(unknown) > 0 {
+	if unknown := unknownServices(names, stack); len(unknown) > 0 {
 		b.logger.Warn("the guest runs services the barrier does not know", "services", unknown)
 
-		return nil, guesthold.RefusedServices
+		return nil, nil, guesthold.RefusedServices
 	}
 
 	// AN EMPTY VIEW IS NOT AN EMPTY GUEST: a hierarchy that does not show systemd and the
@@ -276,10 +295,20 @@ func (b *Barrier) judge(ctx context.Context) ([]string, string) {
 	if !slices.Contains(names, systemdScope) || !slices.Contains(names, agentPath) {
 		b.logger.Warn("the cgroup hierarchy shows neither systemd nor the agent, so what runs cannot be told")
 
-		return nil, guesthold.RefusedServices
+		return nil, nil, guesthold.RefusedServices
 	}
 
-	return names, ""
+	// EVERY WARM CONTAINER RUNNING: one recorded and gone is a warm service the fork would
+	// not have.
+	for _, c := range stack.containers() {
+		if !slices.Contains(names, c.scope) {
+			b.logger.Warn("a warm service of the golden's is not running", "service", c.service)
+
+			return nil, nil, guesthold.RefusedServices
+		}
+	}
+
+	return names, stack, ""
 }
 
 // Prove makes this fork unique against its node's time, host, read at received on this
@@ -300,9 +329,19 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 		return guesthold.Identity{}, guesthold.RefusedReseed
 	}
 
-	names, why := b.judge(ctx)
+	names, stack, why := b.judge(ctx)
 	if why != "" {
 		return guesthold.Identity{}, why
+	}
+
+	// THE WARM CONTAINERS ARE THE ONES RECORDED, by what dockerd says of each, before anything
+	// of the fork's is made.
+	if stack != nil {
+		if err := b.stackLabels(ctx, stack); err != nil {
+			b.logger.Warn("the warm stack is not the one its build recorded", "error", err)
+
+			return guesthold.Identity{}, guesthold.RefusedServices
+		}
 	}
 
 	if b.heldDeviceKey() {
@@ -332,7 +371,8 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 	// step fires every timer that came due, and a unit it starts must find nothing of the
 	// golden's left to ask, no bus, no systemd and no service. What starts outside the
 	// units started again before the second mark is refused (sweep, newcomers).
-	if err := b.restart(ctx, names); err != nil {
+	kept, err := b.restart(ctx, names, stack, mark)
+	if err != nil {
 		b.logger.Warn("a service did not come back on the fork's identity", "error", err)
 
 		return guesthold.Identity{}, guesthold.RefusedServices
@@ -340,8 +380,11 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 
 	// EVERY UNIT STARTED AGAIN SEES THE FILES THE BARRIER MADE, as systemd now holds them:
 	// one with a root, bound paths or mounts of its own could read an identity kept
-	// apart from the one proved (none in the reference image, measured 2026-12-01).
-	if err := b.noOwnFiles(ctx, names); err != nil {
+	// apart from the one proved (none in the reference image, measured 2026-12-01). A
+	// warm container is left out on purpose: it sees its image's root by design, and what
+	// forks of one golden share of it (its hostname, its addresses, its data's own ids) is
+	// each VM's alone (ADR-017, measured 2026-12-03).
+	if err := b.noOwnFiles(ctx, slices.DeleteFunc(slices.Clone(names), stack.scope)); err != nil {
 		b.logger.Warn("a service started again may see an identity the barrier did not make", "error", err)
 
 		return guesthold.Identity{}, guesthold.RefusedIdentity
@@ -358,7 +401,7 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 		return guesthold.Identity{}, guesthold.RefusedClock
 	}
 
-	if err := b.sweep(ctx, mark, settled, names); err != nil {
+	if err := b.sweep(ctx, mark, settled, names, kept); err != nil {
 		b.logger.Warn("a process the golden started is still running", "error", err)
 
 		return guesthold.Identity{}, guesthold.RefusedServices
@@ -410,6 +453,17 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 		return guesthold.Identity{}, guesthold.RefusedServices
 	}
 
+	// THE WARM STACK AS THE FORK IS RELEASED WITH IT, the last thing before the marker, from
+	// one look at dockerd: every warm container running and healthy still, and containerd
+	// running nothing but its main process and their shims.
+	if stack != nil {
+		if err := b.warmFinal(ctx, stack, mark); err != nil {
+			b.logger.Warn("the warm stack is not the fork's as it would be released", "error", err)
+
+			return guesthold.Identity{}, guesthold.RefusedServices
+		}
+	}
+
 	if err := ctx.Err(); err != nil {
 		b.logger.Warn("the barrier ran past its bound", "error", err)
 
@@ -444,11 +498,11 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 // unknownServices is what runs that the barrier does not know: every service is started
 // again by it, so it knows each by whether it may be (internal), and refuses one it has
 // not been measured against.
-func unknownServices(paths []string) []string {
+func unknownServices(paths []string, stack *warmStack) []string {
 	var unknown []string
 
 	for _, p := range paths {
-		if !knownPath(p) {
+		if !stack.known(p) {
 			unknown = append(unknown, p)
 		}
 	}
@@ -1677,28 +1731,33 @@ func digest(s string) string {
 // restart starts again every running service but the agent, on the fork's identity and
 // clock, and refuses unless each is running again, or for one ended, gone: the bus
 // first, so the rest start again on the fork's own bus, then systemd
-// re-executed, then the rest.
-func (b *Barrier) restart(ctx context.Context, paths []string) error {
+// re-executed, then the rest, then the engine's units (containerd, then dockerd), then
+// the warm stack's containers through dockerd. It answers what of the warm stack the
+// sweep is to leave.
+func (b *Barrier) restart(ctx context.Context, paths []string, stack *warmStack, mark uint64) (warm, error) {
 	order := slices.Clone(paths)
-	slices.SortStableFunc(order, func(x, y string) int { return rank(filepath.Base(x)) - rank(filepath.Base(y)) })
+	slices.SortStableFunc(order, func(x, y string) int { return rank(x, stack) - rank(y, stack) })
 
 	for _, p := range order {
 		name := filepath.Base(p)
 
-		switch p {
-		case agentPath:
+		switch {
+		case p == agentPath:
 			continue
-		case systemdScope:
+		case p == systemdScope:
 			if err := b.reexec(ctx); err != nil {
-				return err
+				return warm{}, err
 			}
 
+			continue
+		case stack.scope(p):
+			// A WARM CONTAINER COMES BACK THROUGH DOCKERD, below.
 			continue
 		}
 
 		if ended[name] {
 			if err := b.end(ctx, p); err != nil {
-				return err
+				return warm{}, err
 			}
 
 			continue
@@ -1707,21 +1766,35 @@ func (b *Barrier) restart(ctx context.Context, paths []string) error {
 		// THE WHOLE UNIT KILLED BEFORE IT STARTS AGAIN: a restart signals only the main
 		// process where the unit says so (cron's and containerd's KillMode=process), and
 		// what is left can fork children that start after any mark and hold what it held.
-		// A cgroup's kill takes every process in it at once, children among them.
-		if err := b.killUnit(ctx, p); err != nil {
-			return err
+		// A cgroup's kill takes every process in it at once, children among them. But for
+		// containerd under a warm stack: its children are the containers' shims, which its
+		// cgroup's kill would end with every container; it is restarted by its main process,
+		// and the sweep ends every shim of the golden's that is not a kept container's.
+		if stack == nil || p != containerdService {
+			if err := b.killUnit(ctx, p); err != nil {
+				return warm{}, err
+			}
 		}
 
 		if err := b.run(ctx, "systemctl", "restart", name); err != nil {
-			return fmt.Errorf("restart %s: %w", name, err)
+			return warm{}, fmt.Errorf("restart %s: %w", name, err)
 		}
 
 		if err := b.run(ctx, "systemctl", "is-active", "--quiet", name); err != nil {
-			return fmt.Errorf("%s is not running after its restart: %w", name, err)
+			return warm{}, fmt.Errorf("%s is not running after its restart: %w", name, err)
 		}
 	}
 
-	return b.endWhatCame(ctx, paths)
+	var kept warm
+
+	if stack != nil {
+		var err error
+		if kept, err = b.warmUp(ctx, stack, mark); err != nil {
+			return warm{}, err
+		}
+	}
+
+	return kept, b.endWhatCame(ctx, paths)
 }
 
 // cameRounds is how many times the barrier ends what came while the services started
@@ -2203,6 +2276,7 @@ const kernelThread = 0x00200000
 type proc struct {
 	start uint64
 	flags uint64
+	ppid  int
 }
 
 // statOf is process pid's start and flags, and whether it is there to say: a process
@@ -2218,8 +2292,8 @@ func (b *Barrier) statOf(pid int) (proc, bool, error) {
 	}
 
 	// THE NAME IS THE PROCESS'S OWN, between the first '(' and the last ')', and may hold
-	// either: the flags are the 9th field and the start the 22nd, the 7th and the 20th
-	// after it.
+	// either: the parent is the 4th field, the flags the 9th and the start the 22nd, the
+	// 2nd, the 7th and the 20th after it.
 	end := bytes.LastIndexByte(raw, ')')
 	if end < 0 {
 		return proc{}, false, fmt.Errorf("process %d's stat has no name", pid)
@@ -2232,12 +2306,13 @@ func (b *Barrier) statOf(pid int) (proc, bool, error) {
 
 	flags, ferr := strconv.ParseUint(fields[6], 10, 64)
 	start, serr := strconv.ParseUint(fields[19], 10, 64)
+	ppid, perr := strconv.Atoi(fields[1])
 
-	if err := errors.Join(ferr, serr); err != nil {
+	if err := errors.Join(ferr, serr, perr); err != nil {
 		return proc{}, false, fmt.Errorf("process %d's stat: %w", pid, err)
 	}
 
-	return proc{start: start, flags: flags}, true, nil
+	return proc{start: start, flags: flags, ppid: ppid}, true, nil
 }
 
 // userProcesses is every process in a cgroup's own cgroup.procs that is not a thread of
@@ -2373,7 +2448,7 @@ func unitOf(group string) string {
 // the barrier started again it does not know, and is refused, not killed. A unit
 // started while the barrier ran, by a timer the clock's step fired among them, holds
 // only processes started after the mark, which are the fork's.
-func (b *Barrier) sweep(ctx context.Context, mark, settled uint64, restarted []string) error {
+func (b *Barrier) sweep(ctx context.Context, mark, settled uint64, restarted []string, kept warm) error {
 	begun := time.Now()
 
 	for waited := time.Duration(0); ; waited += sweepPoll {
@@ -2388,6 +2463,8 @@ func (b *Barrier) sweep(ctx context.Context, mark, settled uint64, restarted []s
 			unit := unitOf(s.group)
 
 			switch {
+			case kept.keptScopes[unit], s.group == containerdService && kept.keptShims[s.pid]:
+				// A WARM CONTAINER WHOSE SERVICE KEEPS ITS PROCESS, and that process's shim.
 			case unit != "" && slices.Contains(restarted, unit) && s.start > mark:
 				// STARTED AGAIN BY THE BARRIER, on the fork's identity.
 			case unit != "" && slices.Contains(restarted, unit):
@@ -2513,13 +2590,19 @@ func (b *Barrier) stillActive(ctx context.Context, paths []string) error {
 	return nil
 }
 
-// rank orders the restarts: the bus, then systemd, then the rest.
-func rank(name string) int {
-	switch name {
-	case busService:
+// rank orders the restarts by a unit's path: the bus, then systemd, then the rest, then,
+// under a warm stack, containerd and dockerd, which start again on everything else of the
+// fork's and keep its containers.
+func rank(p string, stack *warmStack) int {
+	switch {
+	case p == "system.slice/"+busService:
 		return 0
-	case systemdScope:
+	case p == systemdScope:
 		return 1
+	case stack != nil && p == containerdService:
+		return 3
+	case stack != nil && p == dockerService:
+		return 4
 	default:
 		return 2
 	}
