@@ -423,8 +423,8 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 		// A STOP A SETTLE MADE is the session's alone once the settle lets go: a refused removal's
 		// start that took the marker starts it again a moment later. Seen while the settle held,
 		// or named by the settle, so a supervisor that looked late, or a successor, knows it too.
-		if how == guestagentstate.ExitStopped && (s.settled == attempt ||
-			state == unitActive && s.stoppedBySettle(attempt)) {
+		if how == guestagentstate.ExitStopped && state == unitActive &&
+			(s.settled == attempt || s.stoppedBySettle(attempt)) {
 			s.leave(attempt, "the agent's session was stopped by a settle for its VM's stop")
 
 			return

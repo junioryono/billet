@@ -621,3 +621,15 @@ func agentStartBody(t *testing.T) string {
 
 	return bodyOf(t, "agent.go", "func agentStart(") + bodyOf(t, "agent.go", "func startAdmitted(")
 }
+
+// A SETTLE'S RESTART HAS ITS WAIT FOR AN EXIT STILL BEING RECORDED BESIDE ITS START'S OWN BOUND
+// (#1463): the wait never spends what the start would have had.
+func TestASettlesRestartWaitsBesideItsStartsBound(t *testing.T) {
+	t.Parallel()
+
+	body := agentStartBody(t)
+	if !strings.Contains(body, "if early.Settle {\n\t\tbound += agentEndWait") ||
+		!strings.Contains(body, "context.WithTimeout(ctx, bound)") {
+		t.Error("a settle's restart spends its exit's wait out of its start's own bound")
+	}
+}

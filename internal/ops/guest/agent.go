@@ -509,8 +509,10 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 
 	// A RESTART ITS ASKER NO LONGER OWNS (#1391) starts nothing: judged before anything else, and
 	// again under the start's lock.
+	var early agentRestart
+
 	if *restart != "" {
-		if _, _, err := restartOf(c, *restart, startRoots); err != nil {
+		if _, early, err = restartOf(c, *restart, startRoots); err != nil {
 			return err
 		}
 	}
@@ -532,7 +534,14 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	// ONE BOUND FOR THE WHOLE START, the wait for another's lock and every attempt alike.
-	ctx, cancel := context.WithTimeout(ctx, agentStartBound)
+	// A SETTLE'S RESTART HAS ITS WAIT FOR AN EXIT STILL BEING RECORDED BESIDE IT (#1463), so that
+	// wait never spends what its start would have had.
+	bound := agentStartBound
+	if early.Settle {
+		bound += agentEndWait
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 
 	// ONE START AT A TIME, from the running check through every attempt: two would each
