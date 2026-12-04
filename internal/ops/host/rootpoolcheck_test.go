@@ -276,17 +276,21 @@ func TestTheRootPoolCheckCountsTheVolumesWaitingOnThePool(t *testing.T) {
 		}
 	}
 
-	// A STATE DIRECTORY THAT IS A LINK TO NOTHING is could not tell, with its pool or not.
+	// A STATE DIRECTORY THAT IS A LINK TO NOTHING, or a path through one, is could not
+	// tell, with its pool or not.
 	dangling := filepath.Join(t.TempDir(), "dangling")
 	if err := os.Symlink(filepath.Join(t.TempDir(), "gone"), dangling); err != nil {
 		t.Fatal(err)
 	}
 
-	danglingCfg := &config.Config{Node: &config.NodeConfig{StateDir: dangling, Firecracker: &config.FirecrackerConfig{}}}
-	if out, err := checkPool(t, danglingCfg, true, &fakeRootPool{}); err != nil ||
-		!strings.Contains(out, "cannot be told") {
-		t.Errorf("a node without its pool whose state directory is a dangling link answered %v and printed %q",
-			err, out)
+	for _, stateDir := range []string{dangling, filepath.Join(dangling, "state")} {
+		danglingCfg := &config.Config{Node: &config.NodeConfig{StateDir: stateDir,
+			Firecracker: &config.FirecrackerConfig{}}}
+		if out, err := checkPool(t, danglingCfg, true, &fakeRootPool{}); err != nil ||
+			!strings.Contains(out, "cannot be told") {
+			t.Errorf("a node without its pool whose state directory %s is through a dangling link answered %v "+
+				"and printed %q", stateDir, err, out)
+		}
 	}
 
 	if err := os.WriteFile(filepath.Join(dir, "thin-volumes.json"), []byte("{"), 0o600); err != nil {

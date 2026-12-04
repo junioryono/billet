@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/junioryono/billet/internal/cli"
@@ -160,9 +161,13 @@ func reportWaitingDiscards(ctx context.Context, env cli.Env, stateDir string, co
 	waiting, live, err := thinroot.Waiting(ctx, stateDir)
 
 	// A NODE WITHOUT A POOL WHOSE STATE DIRECTORY IS NOT MADE YET recorded nothing there:
-	// only the directory's own entry positively absent, never a link to nothing.
+	// only the directory's own entry positively absent in a parent that resolves, never
+	// a link to nothing or a path through one.
 	if !configured && errors.Is(err, fs.ErrNotExist) {
-		if _, lstatErr := os.Lstat(stateDir); errors.Is(lstatErr, fs.ErrNotExist) {
+		_, lstatErr := os.Lstat(stateDir)
+		parent, parentErr := os.Stat(filepath.Dir(stateDir))
+
+		if errors.Is(lstatErr, fs.ErrNotExist) && parentErr == nil && parent.IsDir() {
 			return
 		}
 	}

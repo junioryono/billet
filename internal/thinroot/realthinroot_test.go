@@ -212,8 +212,11 @@ func TestARealThinRoot(t *testing.T) {
 		}
 	}
 
-	// A DISCARD MARKS; THE PURGE REMOVES (#707): the volumes, their blocks discarded,
-	// then the origin no volume reads.
+	// A DISCARD MARKS; THE PURGE REMOVES (#707): the purges the discards started joined,
+	// then the disk's own, which removes what they left: the volumes, their blocks
+	// discarded, then the origin no volume reads.
+	disk.passes.Wait()
+
 	if _, err := disk.PurgeTrash(ctx); err != nil {
 		t.Fatalf("the disk's PurgeTrash: %v", err)
 	}

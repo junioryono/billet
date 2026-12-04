@@ -120,8 +120,15 @@ const (
 	trimYield = 50 * time.Millisecond
 )
 
-// removeBound bounds one discarded volume's removal: its device's and its id's.
-const removeBound = 2 * time.Minute
+// removeBound bounds one discarded volume's removal: its device's and its id's;
+// paceObserveBound the pool's status read while a chunk waits for quiet IO, past
+// which it is a status that cannot be read; and purgeLockPoll how often a purge asks
+// again for the lock another process holds.
+const (
+	removeBound      = 2 * time.Minute
+	paceObserveBound = 15 * time.Second
+	purgeLockPoll    = time.Second
+)
 
 // purgeLockFile is held by the one process purging the pool's volumes, apart from the
 // volumes' lock so a launch still takes that between two chunks; a node has two
@@ -454,7 +461,7 @@ func (d *Disk) RemoveRootGeneration(ctx context.Context, name, generation string
 func (d *Disk) PurgeTrash(ctx context.Context) (int, error) {
 	reopenErr := d.reopenIfDue(ctx)
 
-	removed, removeErr := d.purgeVolumes(ctx)
+	removed, removeErr := d.purgeVolumes(ctx, true)
 
 	purged, err := d.store.PurgeTrash(ctx)
 
@@ -479,7 +486,7 @@ func (d *Disk) kickPurge(ctx context.Context) {
 	go func() {
 		defer d.passes.Done()
 
-		if _, err := d.purgeVolumes(context.WithoutCancel(ctx)); err != nil {
+		if _, err := d.purgeVolumes(context.WithoutCancel(ctx), false); err != nil {
 			d.log.Warn("could not remove the discarded root disks from the pool; the next purge retries",
 				"error", err)
 		}
@@ -549,7 +556,11 @@ func (d *Disk) reopenIfDue(ctx context.Context) error {
 // ONE PASS AT A TIME: a purge asked for while this process's pass runs returns at once
 // and makes that pass go round again, and a pass another process holds the purge lock
 // for leaves the volumes to it.
-func (d *Disk) purgeVolumes(ctx context.Context) (int, error) {
+//
+// A SWEEP'S PASS ENDS: one that finds more asked for when it is done (handOff) hands
+// that round to a purge of its own rather than going round itself, so a stream of
+// discards never keeps the sweep from the store's trash.
+func (d *Disk) purgeVolumes(ctx context.Context, handOff bool) (int, error) {
 	d.passMu.Lock()
 	if d.passRunning {
 		d.passAgain = true
@@ -577,19 +588,30 @@ func (d *Disk) purgeVolumes(ctx context.Context) (int, error) {
 		d.passMu.Lock()
 		again := d.passAgain && ctx.Err() == nil
 		d.passAgain = false
-		d.passRunning = again
+
+		if again && !handOff {
+			d.passMu.Unlock()
+
+			continue
+		}
+
+		d.passRunning = false
 		d.passMu.Unlock()
 
-		if !again {
-			return removed, errors.Join(failures...)
+		if again {
+			d.kickPurge(ctx)
 		}
+
+		return removed, errors.Join(failures...)
 	}
 }
 
-// purgePass is one pass of purgeVolumes, under the purge lock.
+// purgePass is one pass of purgeVolumes, under the purge lock, which it waits for: a
+// pass another process holds it for may have read the registry before this process's
+// discard, so leaving the volumes to it could leave this one's until the next sweep.
 func (d *Disk) purgePass(ctx context.Context) (int, error) {
-	release, held, err := d.tryPurgeLock()
-	if err != nil || !held {
+	release, err := d.purgeLock(ctx)
+	if err != nil {
 		return 0, err
 	}
 	defer release()
@@ -667,19 +689,18 @@ func (d *Disk) discardedOnPool(ctx context.Context) (*thinpool.Pool, []thinpool.
 // and stops no removal: it costs the drive's wear, never a guest's data.
 func (d *Disk) trim(ctx context.Context, pool *thinpool.Pool, v thinpool.Volume, budget *time.Duration) {
 	for offset := int64(0); ; {
-		// STILL A VOLUME TO TRIM BEFORE ANY OF THE PASS'S YIELD IS SPENT ON IT: one another
-		// process purged, a launch replaced or a reboot unmapped costs no wait.
-		eligible, err := d.stillDiscarded(ctx, pool, v)
+		// STILL A VOLUME TO TRIM BEFORE ANY OF THE PASS'S YIELD IS SPENT ON IT, at every
+		// poll: one another process purged, a launch replaced or a reboot unmapped costs
+		// no wait. A pool the judgement saw lose writes stops the pass.
+		eligible, err := d.paceChunk(ctx, pool, v, budget)
 		if err != nil || !eligible {
 			if err != nil {
-				d.log.Warn("could not tell whether a removed root disk's blocks are still to discard",
+				d.log.Warn("could not judge whether a removed root disk's blocks may be discarded",
 					"volume", v.Name, "error", err)
 			}
 
 			return
 		}
-
-		d.waitForQuietIO(ctx, pool, budget)
 
 		next, done, err := d.trimChunk(ctx, pool, v, offset)
 		if err != nil {
@@ -714,35 +735,87 @@ const (
 	trimYieldMax      = 10 * time.Minute
 )
 
-// waitForQuietIO holds a chunk while the host is starved for IO, up to trimQuietMax
-// and while budget lasts, spending it.
+// paceChunk answers whether v's next chunk is still to trim, once the host is quiet
+// enough for it: while the host is starved for IO it waits trimQuietPoll at a time, up
+// to trimQuietMax and while budget lasts, spending it, judging v and the pool again
+// before each wait.
 //
 // NEVER WHILE THE POOL IS SHORT OF ROOM: a pool read past its fill limit or out of
 // space has guests that may run out of blocks to write, and the chunk is what gives
 // them some back. A pool that cannot be read paces as ever; the chunk judges it again
 // before its blocks go.
-func (d *Disk) waitForQuietIO(ctx context.Context, pool *thinpool.Pool, budget *time.Duration) {
-	if d.ioPressure == nil || d.pause == nil {
-		return
-	}
-
-	for waited := time.Duration(0); waited < trimQuietMax && *budget >= trimQuietPoll; waited += trimQuietPoll {
-		full, known := d.ioPressure()
-		if !known || full < trimPressureLimit {
-			return
+func (d *Disk) paceChunk(ctx context.Context, pool *thinpool.Pool, v thinpool.Volume, budget *time.Duration) (bool, error) {
+	for waited := time.Duration(0); ; waited += trimQuietPoll {
+		eligible, status, read, err := d.judgeChunk(ctx, pool, v)
+		if err != nil || !eligible {
+			return eligible, err
 		}
 
-		if status, err := pool.Observe(ctx); err == nil &&
-			(status.OutOfSpace || status.DataFill() >= d.fillLimit || status.MetadataFill() >= d.fillLimit) {
-			return
+		if d.ioPressure == nil || d.pause == nil || waited >= trimQuietMax || *budget < trimQuietPoll {
+			return true, nil
+		}
+
+		if full, known := d.ioPressure(); !known || full < trimPressureLimit {
+			return true, nil
+		}
+
+		if read && (status.OutOfSpace || status.DataFill() >= d.fillLimit || status.MetadataFill() >= d.fillLimit) {
+			return true, nil
 		}
 
 		*budget -= trimQuietPoll
 
 		if !d.pause(ctx, trimQuietPoll) {
-			return
+			return true, nil
 		}
 	}
+}
+
+// judgeChunk answers, under the lock, whether the registry still names v discarded on
+// pool and its device is still the pool's volume of v's id; and the pool's status, if
+// it could be read within paceObserveBound, having marked its guests first if it
+// says they lost writes. A mark that fails is an error, and nothing is freed.
+func (d *Disk) judgeChunk(
+	ctx context.Context, pool *thinpool.Pool, v thinpool.Volume,
+) (bool, thinpool.Status, bool, error) {
+	unlock, err := d.lock(ctx)
+	if err != nil {
+		return false, thinpool.Status{}, false, err
+	}
+	defer unlock()
+
+	reg, err := thinpool.OpenRegistry(d.dir)
+	if err != nil {
+		return false, thinpool.Status{}, false, err
+	}
+
+	if now, ok := reg.Lookup(v.Name); !ok || !now.Discarded || now.ID != v.ID || d.pool != pool {
+		return false, thinpool.Status{}, false, nil
+	}
+
+	held, err := func() (bool, error) {
+		ctx, cancel := context.WithTimeout(ctx, trimBound)
+		defer cancel()
+
+		return pool.Holds(ctx, v.ID, v.Name)
+	}()
+	if err != nil || !held {
+		return false, thinpool.Status{}, false, err
+	}
+
+	observeCtx, cancel := context.WithTimeout(ctx, paceObserveBound)
+	defer cancel()
+
+	status, err := pool.Observe(observeCtx)
+	if err != nil {
+		return true, thinpool.Status{}, false, nil
+	}
+
+	if err := d.markIfLosing(reg, status); err != nil {
+		return false, thinpool.Status{}, false, err
+	}
+
+	return true, status, true, nil
 }
 
 // pauseFor waits d or until ctx ends, and answers whether it waited the whole time.
@@ -774,60 +847,49 @@ func yield(ctx context.Context) bool {
 	}
 }
 
-// trimChunk is one chunk of trim, under the lock.
-// stillDiscarded answers, under the lock, whether the registry still names v discarded
-// on pool and its device is still the pool's volume of v's id.
-func (d *Disk) stillDiscarded(ctx context.Context, pool *thinpool.Pool, v thinpool.Volume) (bool, error) {
-	unlock, err := d.lock(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer unlock()
+// purgeLock takes the purge lock, polling every purgeLockPoll while another process
+// holds it, until ctx ends. The file is made only where nothing is, and opened only
+// as a regular file, never through a link, a FIFO or a device.
+func (d *Disk) purgeLock(ctx context.Context) (func(), error) {
+	path := filepath.Join(d.dir, purgeLockFile)
 
-	reg, err := thinpool.OpenRegistry(d.dir)
-	if err != nil {
-		return false, err
-	}
-
-	if now, ok := reg.Lookup(v.Name); !ok || !now.Discarded || now.ID != v.ID || d.pool != pool {
-		return false, nil
+	made, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	switch {
+	case err == nil:
+		if err := made.Close(); err != nil {
+			return nil, fmt.Errorf("thinroot: make the purge lock: %w", err)
+		}
+	case !errors.Is(err, fs.ErrExist):
+		return nil, fmt.Errorf("thinroot: make the purge lock: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, trimBound)
-	defer cancel()
-
-	return pool.Holds(ctx, v.ID, v.Name)
-}
-
-// tryPurgeLock takes the purge lock if no other process holds it, answering its
-// release and whether it was taken.
-func (d *Disk) tryPurgeLock() (func(), bool, error) {
-	f, err := os.OpenFile(filepath.Join(d.dir, purgeLockFile), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if err != nil {
-		return nil, false, fmt.Errorf("thinroot: open the purge lock: %w", err)
+		return nil, fmt.Errorf("thinroot: open the purge lock: %w", err)
 	}
 
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if !errors.Is(err, syscall.EINTR) {
-			break
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() {
+				if err := f.Close(); err != nil {
+					d.log.Warn("could not close the purge lock", "error", err)
+				}
+			}, nil
 		}
-	}
 
-	switch {
-	case err == nil:
-		return func() {
-			if err := f.Close(); err != nil {
-				d.log.Warn("could not close the purge lock", "error", err)
-			}
-		}, true, nil
-	case errors.Is(err, syscall.EWOULDBLOCK):
-		return nil, false, f.Close()
-	default:
-		return nil, false, errors.Join(fmt.Errorf("thinroot: lock the purge: %w", err), f.Close())
+		if !errors.Is(err, syscall.EINTR) && !errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errors.Join(fmt.Errorf("thinroot: lock the purge: %w", err), f.Close())
+		}
+
+		if errors.Is(err, syscall.EWOULDBLOCK) && !pauseFor(ctx, purgeLockPoll) {
+			return nil, errors.Join(fmt.Errorf("thinroot: gave up waiting for the purge lock: %w", context.Cause(ctx)),
+				f.Close())
+		}
 	}
 }
 
+// trimChunk is one chunk of trim, under the lock.
 func (d *Disk) trimChunk(
 	ctx context.Context, pool *thinpool.Pool, v thinpool.Volume, offset int64,
 ) (int64, bool, error) {

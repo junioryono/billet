@@ -226,3 +226,60 @@ func TestAFailedRootPoolHasNoFill(t *testing.T) {
 		t.Errorf("a failed pool did not say so: %v", snap[familyRootPoolState])
 	}
 }
+
+// THE PRODUCTION PROOF READS THE NODE'S REGISTRY AND A RECORDED VOLUME'S TABLE: a pool
+// holding a recorded volume is proved, one whose device is another id is not, and a
+// registry that cannot be read is could not tell.
+func TestARecordedVolumeProvesTheRootPool(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	reg, err := thinpool.OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reg.RecordOrigin("billet-origin", "ubuntu-2404-x64@g1"); err != nil {
+		t.Fatal(err)
+	}
+
+	volume, err := reg.Reserve("billet-0123456789abcdef0123456789abcdef", "billet-origin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := func(tableID uint32) recordedPool {
+		run := func(_ context.Context, bin string, args ...string) ([]byte, error) {
+			switch {
+			case bin == "dmsetup" && args[0] == "table" && args[1] == volume.Name:
+				return fmt.Appendf(nil, "0 2048 thin 252:0 %d\n", tableID), nil
+			case bin == "dmsetup" && args[0] == "info":
+				return []byte("252:0\n"), nil
+			}
+
+			return nil, fmt.Errorf("the fake runner does not answer %s %v", bin, args)
+		}
+
+		p, err := thinpool.New(thinpool.PoolName, "/dev/disk/by-partlabel/billet-thin-meta",
+			"/dev/disk/by-partlabel/billet-thin-data", run)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return recordedPool{Pool: p, dir: dir}
+	}
+
+	if held, err := pool(volume.ID).HoldsARecordedVolume(t.Context()); err != nil || !held {
+		t.Errorf("the pool under a recorded volume answered %v, %v", held, err)
+	}
+
+	if held, err := pool(volume.ID + 1).HoldsARecordedVolume(t.Context()); held || err == nil {
+		t.Errorf("a pool whose device is another id answered %v, %v", held, err)
+	}
+
+	unreadable := recordedPool{Pool: pool(volume.ID).Pool, dir: filepath.Join(dir, "missing")}
+	if held, err := unreadable.HoldsARecordedVolume(t.Context()); held || err == nil {
+		t.Errorf("a registry that cannot be read answered %v, %v", held, err)
+	}
+}
