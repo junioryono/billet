@@ -185,5 +185,32 @@ func TestNextInterruptionNamesTheMarkedGuests(t *testing.T) {
 	}
 }
 
+// waitingDisk is a root disk whose pool's read waits for its caller, as a read waiting on its lock.
+type waitingDisk struct{ RootDisk }
+
+func (waitingDisk) LostWrites(ctx context.Context) ([]string, error) {
+	<-ctx.Done()
+
+	return nil, ctx.Err()
+}
+
+// AN OWED END IS NAMED BEFORE A POOL'S READ IS WAITED ON (#1450): one waiting minutes on its lock would
+// otherwise let the job finish first.
+func TestAnOwedEndIsNotHeldBehindAPoolsRead(t *testing.T) {
+	t.Parallel()
+
+	list := func(context.Context) ([]*Instance, error) { return []*Instance{{ID: "ia", Name: "billet-a"}}, nil }
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	n, err := (&Provider{disk: waitingDisk{}, listForStops: list, endingForStops: func() []string {
+		return []string{"billet-a"}
+	}}).NextInterruption(ctx)
+	if err != nil || n == nil || n.InstanceID != "ia" {
+		t.Fatalf("an owed end behind a waiting pool was answered %+v, %v", n, err)
+	}
+}
+
 // noWatcherDisk is a root disk without a pool.
 type noWatcherDisk struct{ RootDisk }

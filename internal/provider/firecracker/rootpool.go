@@ -71,17 +71,29 @@ func (p *Provider) NextInterruption(ctx context.Context) (*provider.Interruption
 			poolErr      error
 		)
 
-		// A POOL THAT CANNOT BE READ KEEPS NO OTHER STOP BACK: its error is answered only once nothing
-		// else is owed.
-		if watches {
-			lost, poolErr = watcher.LostWrites(ctx)
-		}
-
+		// AN OWED END FIRST, from memory and a directory: a pool's read can wait minutes on its lock,
+		// and one that cannot be read keeps no other stop back, its error answered only once
+		// nothing else is owed.
 		if endings != nil {
 			ending = endings()
 		}
 
-		if len(lost)+len(ending) > 0 {
+		if len(ending) > 0 {
+			instances, err := list(ctx)
+			if err != nil {
+				return nil, err
+			}
+
+			if notice := p.poolStops.next(instances, nil, ending, time.Now()); notice != nil {
+				return notice, nil
+			}
+		}
+
+		if watches {
+			lost, poolErr = watcher.LostWrites(ctx)
+		}
+
+		if len(lost) > 0 {
 			instances, err := list(ctx)
 			if err != nil {
 				return nil, err

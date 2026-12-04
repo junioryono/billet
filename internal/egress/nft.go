@@ -556,6 +556,11 @@ func quarantineScript(key string, mark uint32) string {
 // ITS BRIDGE'S OTHER PORTS TOO, both ways, as a list's is: its ARP would otherwise carry what it
 // liked to a peer's MAC, and a peer's frames would reach it.
 func closedScript(key, iface string, kind Kind) string {
+	return closedIngress(key, iface, kind) + closedCutOff(key, iface, kind)
+}
+
+// closedIngress is closedScript's drop of everything a guest sends.
+func closedIngress(key, iface string, kind Kind) string {
 	var s strings.Builder
 
 	table := kind.table()
@@ -570,13 +575,25 @@ func closedScript(key, iface string, kind Kind) string {
 	fmt.Fprintf(&s, "add rule %s job_%s drop\n", table, key)
 	fmt.Fprintf(&s, "add element %s guests { \"%s\" : jump job_%s }\n", table, iface, key)
 
-	if kind == BridgePort {
-		fmt.Fprintf(&s, "add chain %s fwd_%s\n", table, key)
-		fmt.Fprintf(&s, "flush chain %s fwd_%s\n", table, key)
-		fmt.Fprintf(&s, "add rule %s fwd_%s drop\n", table, key)
-		fmt.Fprintf(&s, "add element %s ports { \"%s\" : jump fwd_%s }\n", table, iface, key)
-		fmt.Fprintf(&s, "add element %s bridge_ports { \"%s\" }\n", Routed.table(), iface)
+	return s.String()
+}
+
+// closedCutOff is closedScript's cut-off of a bridge port from its peers, and its refusal at the IP
+// layer; nothing for a routed guest.
+func closedCutOff(key, iface string, kind Kind) string {
+	if kind != BridgePort {
+		return ""
 	}
+
+	var s strings.Builder
+
+	table := kind.table()
+
+	fmt.Fprintf(&s, "add chain %s fwd_%s\n", table, key)
+	fmt.Fprintf(&s, "flush chain %s fwd_%s\n", table, key)
+	fmt.Fprintf(&s, "add rule %s fwd_%s drop\n", table, key)
+	fmt.Fprintf(&s, "add element %s ports { \"%s\" : jump fwd_%s }\n", table, iface, key)
+	fmt.Fprintf(&s, "add element %s bridge_ports { \"%s\" }\n", Routed.table(), iface)
 
 	return s.String()
 }
@@ -928,6 +945,11 @@ func (h heldRules) enforces(b binding) bool {
 	guests, nat := h.of(b.kind.table()), h.nat
 	name, number := fmt.Sprintf("%q", b.iface), strconv.FormatUint(uint64(b.mark), 10)
 
+	// A TABLE WITH FLAGS ENFORCES NOTHING THAT CAN BE TOLD: a dormant one runs no hook (#1450).
+	if guests.flagged || nat.flagged || (b.kind == BridgePort && h.routed.flagged) {
+		return false
+	}
+
 	own := guests.maps["guests"][name] == "job_"+b.key && guests.maps["replies"][number] == "reply_"+b.key &&
 		nat.maps["jobs"][number] == "dns_"+b.key && nat.maps["owners"][number] == "own_"+b.key
 
@@ -1041,11 +1063,26 @@ func (h heldRules) ownPath(b binding) bool {
 	}
 
 	path := !guests.flagged && guests.maps["guests"][name] == "job_"+b.key
+	if b.kind == BridgePort {
+		path = path && !h.routed.flagged && h.routed.rules["port_l3"] == want[routedTable+" port_l3"] &&
+			slices.Contains(h.routed.sets["bridge_ports"], name)
+	}
+
 	if b.kind == BridgePort && b.listed {
 		path = path && guests.maps["ports"][name] == "fwd_"+b.key
 	}
 
 	return path
+}
+
+// ownGone says whether a served guest's own rules had gone, as these tables hold them: the drop this
+// process wrote, when it closed the guest, or the path it last wrote otherwise.
+func (h heldRules) ownGone(a *attached) bool {
+	if a.closedByUs {
+		return !h.closes(a.Key, a.Interface, a.Kind)
+	}
+
+	return !h.ownPath(a.installed)
 }
 
 // mapElement is one element of a verdict map: a key and the chain it jumps to.

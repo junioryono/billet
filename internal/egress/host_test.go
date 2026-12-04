@@ -2347,23 +2347,25 @@ func TestAGuestWithAnUnreadableListIsClosedOffWhenItsRulesGo(t *testing.T) {
 	f.mu.Unlock()
 
 	// THE SECOND SWEEP'S, after its rules went: the first wrote one when it was lost.
-	before := closesWritten(f, bridgeTable, guestKey, guestTap)
+	before := closesWritten(f, bridgeTable, guestTap)
 
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	if closesWritten(f, bridgeTable, guestKey, guestTap) <= before {
+	if closesWritten(f, bridgeTable, guestTap) <= before {
 		t.Fatal("a lost guest whose drop went was not closed again")
 	}
 
-	script := scriptWith(t, f, "add rule bridge billet_egress job_"+guestKey+" drop")
+	// THE DROP AND ITS CUT-OFF, EACH IN A TRANSACTION OF ITS OWN.
+	all := strings.Join(f.allScripts(), "\n")
 	for _, want := range []string{
+		"add rule bridge billet_egress job_" + guestKey + " drop",
 		`add element bridge billet_egress guests { "` + guestTap + `" : jump job_` + guestKey + ` }`,
 		"add rule bridge billet_egress fwd_" + guestKey + " drop",
 		`add element bridge billet_egress ports { "` + guestTap + `" : jump fwd_` + guestKey + ` }`,
 		`add element inet billet_egress_routed bridge_ports { "` + guestTap + `" }`, "add table bridge billet_egress",
 	} {
-		if !strings.Contains(script, want) {
-			t.Errorf("closed off without %q:\n%s", want, script)
+		if !strings.Contains(all, want) {
+			t.Errorf("closed off without %q:\n%s", want, all)
 		}
 	}
 }
