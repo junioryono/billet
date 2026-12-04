@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/junioryono/billet/internal/cli"
@@ -52,9 +53,14 @@ const publishedNS = "dep1/site-a"
 // A PUBLICATION IS WAITED FOR, AND THE ANSWER IS THREE-VALUED: every architecture
 // published is success; a miss to the end is "not published"; an answer that was not an
 // answer, last, is "could not tell", never a miss. The keys asked are the image store's
-// for each guest's own name of its architecture.
+// for each guest's own name of its architecture. In a bubble, so a wait of 50 ms is the
+// wait's own and never a loaded machine's.
 func TestTheWarmImageRunsWaitForTheColdRunsPublication(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testTheWarmImageRunsWaitForTheColdRunsPublication)
+}
+
+func testTheWarmImageRunsWaitForTheColdRunsPublication(t *testing.T) {
 	x64, arm := publishedNS+"/docker-images/amd64", publishedNS+"/docker-images/arm64"
 	broken := errors.New("s3: connection reset")
 	for name, c := range map[string]struct {
@@ -112,9 +118,13 @@ func TestTheWarmImageRunsWaitForTheColdRunsPublication(t *testing.T) {
 }
 
 // THE NOTES SAY A MISS APART FROM A STORE THAT COULD NOT BE ASKED, with the error, and say
-// nothing of an architecture already published.
+// nothing of an architecture already published. In a bubble, as the wait above.
 func TestTheWaitsNotesSayWhatEachArchitectureLastAnswered(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testTheWaitsNotesSayWhatEachArchitectureLastAnswered)
+}
+
+func testTheWaitsNotesSayWhatEachArchitectureLastAnswered(t *testing.T) {
 	x64, arm := publishedNS+"/docker-images/amd64", publishedNS+"/docker-images/arm64"
 	broken := errors.New("s3: connection reset")
 	for name, c := range map[string]struct {
@@ -137,9 +147,9 @@ func TestTheWaitsNotesSayWhatEachArchitectureLastAnswered(t *testing.T) {
 		f := &fakeCurrent{answers: c.answers}
 		var out bytes.Buffer
 		if err := waitPublished(t.Context(), &out, f.current, publishedNS,
-			// A SECOND, not 50 ms: the deadline is checked before a note, so a first pass
-			// slowed past the deadline (the race suite, coverage) would print none.
-			[]config.Arch{config.ArchX64, config.ArchARM64}, time.Second, time.Millisecond,
+			// LONGER THAN THE FIRST NOTE: the deadline is checked before a note, so a wait
+			// shorter than it would print none.
+			[]config.Arch{config.ArchX64, config.ArchARM64}, 50*time.Millisecond, time.Millisecond,
 			time.Millisecond); err == nil {
 			t.Errorf("%s: the wait passed with an architecture never published", name)
 		}
