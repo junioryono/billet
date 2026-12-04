@@ -195,8 +195,12 @@ func errorsJoin(first, second error) error {
 }
 
 // matrixEnv names what TestRealSandboxCarriesItsOutcome's inner run does: pass, fail, skip,
-// hang, or subtests.
-const matrixEnv = "BILLET_TEST_SANDBOX_MATRIX"
+// hang, or subtests; ackEnv names the file the driver makes once it has looked at what the
+// hang named.
+const (
+	matrixEnv = "BILLET_TEST_SANDBOX_MATRIX"
+	ackEnv    = "BILLET_TEST_SANDBOX_ACK"
+)
 
 // A SANDBOX CARRIES ITS TEST'S OUTCOME OUT (#1299), by hand, as root on a host whose machine
 // namespace it may build in: the inner run does what BILLET_TEST_SANDBOX_MATRIX says, and the
@@ -238,6 +242,16 @@ func TestRealSandboxCarriesItsOutcome(t *testing.T) {
 		}
 
 		t.Logf("named %s, hanging inside %s, as asked", named, s.Name)
+
+		// HELD WHILE THE DRIVER LOOKS: it says when it has, by a file it names.
+		if ack := os.Getenv(ackEnv); ack != "" {
+			for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+				if _, err := os.Stat(ack); err == nil {
+					break
+				}
+			}
+		}
+
 		time.Sleep(time.Hour)
 	case "norecord":
 		// A CLEAN EXIT THAT RUNS NO CLEANUP, so nothing is recorded.
@@ -292,13 +306,20 @@ func TestRealSandboxCarriesEachOutcomeOut(t *testing.T) {
 			args = append(args, "-test.skip", tc.skip)
 		}
 
-		cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
-		cmd.Env = append(os.Environ(), matrixEnv+"="+tc.what, "BILLET_TEST_SANDBOX_DRIVE=")
+		ack := filepath.Join(t.TempDir(), "looked")
 
-		out, seenOnHost, err := runWatchingForNames(cmd)
+		cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
+		cmd.Env = append(os.Environ(), matrixEnv+"="+tc.what, "BILLET_TEST_SANDBOX_DRIVE=", ackEnv+"="+ack)
+
+		out, looked, seenOnHost, err := runWatchingForNames(cmd, ack)
 		if len(seenOnHost) > 0 {
 			t.Errorf("%s: a namespace its run named inside was on the host's %s while it ran: %v", tc.what, netnsRun,
 				seenOnHost)
+		}
+
+		// THE HANG LOOKED AT WHILE IT HELD WHAT IT NAMED, not only after.
+		if tc.what == "hang" && looked == 0 {
+			t.Errorf("%s: the driver never saw the hang name its namespace, so never looked while it was held", tc.what)
 		}
 
 		if (err == nil) != tc.clean {
@@ -388,41 +409,90 @@ func TestAnUplinkIsWaitedOutByItsOwnIndex(t *testing.T) {
 	if uplinkListed("413: bsu12000@if3: <UP>\n", "bsu1200", "") {
 		t.Error("a link whose name only begins with the uplink's was taken for it")
 	}
+
+	// RENAMED, it is still that link.
+	if !uplinkListed("412: renamed@if3: <UP>\n", "bsu1200", "412") {
+		t.Error("the uplink renamed was taken for gone")
+	}
 }
 
-// runWatchingForNames runs cmd to its end, its output and standard error as one, and answers
-// that output, each namespace a "named <ns>," line said its run made inside that was on the
-// host's /run/netns at the moment it was said, while the run was still alive, and how it ended.
-func runWatchingForNames(cmd *exec.Cmd) ([]byte, []string, error) {
+// runWatchingForNames runs cmd to its end, its output and standard error as one, read to their
+// end whatever a line's length, and answers that output; how many "named <ns>," lines it looked
+// at while the run held what it named, making ack after each look so the run goes on; each such
+// namespace that was on the host's /run/netns as it looked; and how the run ended.
+func runWatchingForNames(cmd *exec.Cmd, ack string) ([]byte, int, []string, error) {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, nil, err
 	}
 
 	cmd.Stderr = cmd.Stdout
 
 	if err := cmd.Start(); err != nil {
-		return nil, nil, err
+		return nil, 0, nil, err
 	}
 
 	var (
-		out  bytes.Buffer
-		seen []string
+		out    bytes.Buffer
+		seen   []string
+		looked int
 	)
 
 	named := regexp.MustCompile(`named (rs-hang-[0-9a-f]{6}),`)
-	scanner := bufio.NewScanner(stdout)
+	reader := bufio.NewReader(stdout)
 
-	for scanner.Scan() {
-		line := scanner.Text()
-		out.WriteString(line + "\n")
+	for {
+		line, readErr := reader.ReadString('\n')
+		out.WriteString(line)
 
 		if m := named.FindStringSubmatch(line); m != nil {
+			looked++
+
 			if _, err := os.Lstat(filepath.Join(netnsRun, m[1])); !errors.Is(err, os.ErrNotExist) {
 				seen = append(seen, m[1])
 			}
+
+			if err := os.WriteFile(ack, nil, 0o600); err != nil {
+				seen = append(seen, "(the acknowledgement could not be made: "+err.Error()+")")
+			}
+		}
+
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				out.WriteString("\n(reading the run's output: " + readErr.Error() + ")\n")
+			}
+
+			break
 		}
 	}
 
-	return out.Bytes(), seen, cmd.Wait()
+	return out.Bytes(), looked, seen, cmd.Wait()
+}
+
+// A RUN THAT DID NOT START THROUGH THE SANDBOX'S SETUP IS REFUSED before its test's body: in a
+// sandbox built here, with the right namespace, pin, environment and outcome file, but started
+// with `ip netns exec` alone, its /run/netns is the host's, and verified says so. Opt-in, as
+// root, with the driver: BILLET_TEST_SANDBOX_DRIVE=1.
+func TestRealSandboxRefusesARunWithoutItsSetup(t *testing.T) {
+	if os.Getenv("BILLET_TEST_SANDBOX_DRIVE") != "1" {
+		t.Skip("set BILLET_TEST_SANDBOX_DRIVE=1, as root, to see a run without the sandbox's setup refused")
+	}
+
+	if os.Geteuid() != 0 {
+		t.Skip("not root")
+	}
+
+	s := Build(t)
+
+	cmd := exec.CommandContext(t.Context(), "ip", "netns", "exec", s.Name, os.Args[0], "-test.run",
+		"^TestRealSandboxCarriesItsOutcome$", "-test.v", "-test.count", "1")
+	cmd.Env = append(os.Environ(), matrixEnv+"=pass", "BILLET_TEST_SANDBOX_DRIVE=", EnvName+"="+s.Name,
+		EnvBridge+"="+s.Bridge, EnvRBD+"="+s.RBD, EnvChrootBase+"="+s.ChrootBase,
+		fmt.Sprintf("%s=%d", EnvJailUIDMin, s.JailUIDMin), EnvResult+"="+filepath.Join(t.TempDir(), "outcome"))
+
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "is not "+s.Name+"'s own staging mount") ||
+		strings.Contains(string(out), "passing inside") {
+		t.Fatalf("a run without the sandbox's setup ended %v, want it refused before its body:\n%s", err, out)
+	}
 }

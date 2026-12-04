@@ -5,7 +5,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -134,30 +133,82 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 }
 
 // enterValues names each place file takes realsandbox.Enter, or a function that enters, as a
-// value rather than calling it. A way in also names (a hook variable) is the designed value: its
-// own uses, and a function assigned to it, are not findings, and that function is held to the
-// entry's shape like any other.
+// value rather than calling it, and each import of realsandbox under another name, whose Enter
+// the walk would not know. A hook also names is the designed value, and only its designed uses
+// pass: its declaration, an assignment to it of a function that enters (anything else is named),
+// a comparison of it with nil, and a call of it.
 func enterValues(fset *token.FileSet, file *ast.File, enters map[string]bool, also []string) []string {
-	called := map[ast.Node]bool{}
+	var found []string
+
+	say := func(n ast.Node, what string) {
+		found = append(found, fmt.Sprintf("%s: %s", fset.Position(n.Pos()), what))
+	}
+
+	for _, imp := range file.Imports {
+		if strings.Trim(imp.Path.Value, `"`) == "github.com/junioryono/billet/internal/realsandbox" && imp.Name != nil &&
+			imp.Name.Name != "realsandbox" {
+			say(imp, "imports realsandbox as "+imp.Name.Name+", whose Enter the walk does not know")
+		}
+	}
+
+	hook := func(e ast.Expr) bool {
+		switch e := e.(type) {
+		case *ast.Ident:
+			return slices.Contains(also, e.Name)
+		case *ast.SelectorExpr:
+			_, onAPackage := e.X.(*ast.Ident)
+
+			return onAPackage && slices.Contains(also, e.Sel.Name)
+		}
+
+		return false
+	}
+
+	isNil := func(e ast.Expr) bool {
+		id, ok := e.(*ast.Ident)
+
+		return ok && id.Name == "nil"
+	}
+
+	designed := map[ast.Node]bool{}
 
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.CallExpr:
-			called[n.Fun] = true
+			designed[n.Fun] = true
+		case *ast.FuncDecl:
+			designed[n.Name] = true
+		case *ast.ValueSpec:
+			for _, id := range n.Names {
+				designed[id] = true
+			}
 		case *ast.AssignStmt:
-			// A FUNCTION ASSIGNED TO A HOOK is the hook's, as its declaration is.
 			for i, lhs := range n.Lhs {
-				target := ""
-
-				switch l := lhs.(type) {
-				case *ast.Ident:
-					target = l.Name
-				case *ast.SelectorExpr:
-					target = l.Sel.Name
+				if !hook(lhs) {
+					continue
 				}
 
-				if slices.Contains(also, target) && i < len(n.Rhs) {
-					called[n.Rhs[i]] = true
+				designed[lhs] = true
+
+				if i >= len(n.Rhs) {
+					continue
+				}
+
+				// WHAT A HOOK IS GIVEN MUST ENTER, or a test that calls it goes on beside the node.
+				if id, ok := n.Rhs[i].(*ast.Ident); ok && enters[id.Name] && !slices.Contains(also, id.Name) {
+					designed[id] = true
+				} else {
+					say(n.Rhs[i], "assigns to a hook something not known to enter")
+				}
+			}
+		case *ast.BinaryExpr:
+			if n.Op == token.EQL || n.Op == token.NEQ {
+				if isNil(n.Y) && hook(n.X) {
+					designed[n.X] = true
+				}
+
+				if isNil(n.X) && hook(n.Y) {
+					designed[n.Y] = true
 				}
 			}
 		}
@@ -165,61 +216,37 @@ func enterValues(fset *token.FileSet, file *ast.File, enters map[string]bool, al
 		return true
 	})
 
-	for _, name := range also {
-		enters = maps.Clone(enters)
-		delete(enters, name)
-	}
+	var visit func(ast.Node) bool
 
-	var found []string
-
-	ast.Inspect(file, func(n ast.Node) bool {
-		var name string
-
+	visit = func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.SelectorExpr:
-			if pkg, ok := n.X.(*ast.Ident); ok && pkg.Name+"."+n.Sel.Name == "realsandbox.Enter" && !called[n] {
-				found = append(found, fmt.Sprintf("%s: takes realsandbox.Enter as a value, which the walk does not "+
-					"follow", fset.Position(n.Pos())))
+			// A DESIGNED USE (a call's function, a hook's own use) passes for its selected name, and
+			// what it selects from is still visited: a method of a value built from a way in.
+			if designed[n] {
+				ast.Inspect(n.X, visit)
+
+				return false
 			}
 
-			return false
-		case *ast.FuncDecl:
-			// ITS OWN NAME is no use of it.
-			if n.Body != nil {
-				ast.Inspect(n.Body, func(m ast.Node) bool {
-					if id, ok := m.(*ast.Ident); ok && enters[id.Name] && !called[id] {
-						found = append(found, fmt.Sprintf("%s: takes %s as a value, which the walk does not follow",
-							fset.Position(id.Pos()), id.Name))
-					}
+			if pkg, ok := n.X.(*ast.Ident); ok && pkg.Name+"."+n.Sel.Name == "realsandbox.Enter" {
+				say(n, "takes realsandbox.Enter as a value, which the walk does not follow")
 
-					if sel, ok := m.(*ast.SelectorExpr); ok {
-						if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name+"."+sel.Sel.Name == "realsandbox.Enter" &&
-							!called[sel] {
-							found = append(found, fmt.Sprintf("%s: takes realsandbox.Enter as a value, which the walk "+
-								"does not follow", fset.Position(sel.Pos())))
-						}
-
-						return false
-					}
-
-					return true
-				})
+				return false
 			}
 
-			return false
+			// A HOOK'S COPY is named by its selected name, below, as a bare one is.
+			return true
 		case *ast.Ident:
-			if enters[n.Name] && !called[n] {
-				name = n.Name
+			if enters[n.Name] && !designed[n] {
+				say(n, "takes "+n.Name+" as a value, which the walk does not follow")
 			}
-		}
-
-		if name != "" {
-			found = append(found, fmt.Sprintf("%s: takes %s as a value, which the walk does not follow",
-				fset.Position(n.Pos()), name))
 		}
 
 		return true
-	})
+	}
+
+	ast.Inspect(file, visit)
 
 	return found
 }

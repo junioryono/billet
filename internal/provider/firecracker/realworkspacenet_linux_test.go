@@ -556,7 +556,7 @@ func newRealWorkspaceNet(t *testing.T) (*realWorkspaceNet, bool) {
 		egress.GuardRuleComment)
 
 	// ITS RULE ALONE TAKEN AWAY, by the handle the kernel echoed: the table and chain are the
-	// sandbox's own, a held one's guard among them, and stay.
+	// sandbox's own, and stay.
 	cmd := exec.CommandContext(t.Context(), "nft", "-e", "-a", "-f", "-")
 	cmd.Stdin = strings.NewReader(guard)
 

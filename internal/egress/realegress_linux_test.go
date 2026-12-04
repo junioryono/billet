@@ -95,7 +95,7 @@ func requireRealHost(t *testing.T) string {
 // takes away what it added alone when the test ends: each rule by the handle the kernel echoed,
 // one for every rule the script names, then each chain and set the script made that was not
 // there before, in that order, since a rule holds what it names. The table, and whatever it held,
-// may be the sandbox's own, a held one's guard among them, and stays.
+// is the sandbox's own and stays.
 func addGuardRules(t *testing.T, script string) {
 	t.Helper()
 
@@ -114,9 +114,16 @@ func addGuardRules(t *testing.T, script string) {
 		case len(f) > 4 && (f[0] == "add" || f[0] == "insert") && f[1] == "rule":
 			rules++
 		case len(f) > 4 && f[0] == "add" && (f[1] == "set" || f[1] == "chain") && f[2] == "inet" && f[3] == "billet_guard":
+			if strings.ContainsAny(f[4], `"'`) {
+				t.Fatalf("the guard's script names %s %s quoted, which its listing would not match: %s", f[1], f[4], line)
+			}
+
 			if !held[f[1]+" "+f[4]] {
 				made = append(made, []string{f[1], f[4]})
 			}
+		case len(f) > 1 && (f[0] == "add" || f[0] == "create" || f[0] == "insert") && f[1] != "table":
+			// A KIND THIS DOES NOT TAKE AWAY (a map, an element, a flowtable) would be left.
+			t.Fatalf("the guard's script adds a %s, which this does not take away: %s", f[1], line)
 		}
 	}
 

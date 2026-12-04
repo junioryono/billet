@@ -73,9 +73,11 @@ func TestHoldASandbox(t *testing.T) {
 	s := Build(t)
 
 	// FOR A COMMAND OF ONE'S OWN, never a test that enters: one of those builds a sandbox of its
-	// own, and refuses this one, whose guard it would drop and replace.
+	// own, and refuses this one, whose guard it would drop and replace. Started through the
+	// sandbox's setup, so a namespace it names goes with it.
 	fmt.Printf("%s=%s\n%s=%s\n%s=%s\n%s=%s\n%s=%d\n", EnvName, s.Name, EnvBridge, s.Bridge, EnvRBD, s.RBD,
 		EnvChrootBase, s.ChrootBase, EnvJailUIDMin, s.JailUIDMin)
+	fmt.Printf("run a command as: ip netns exec %s sh -c '%s' sh %s <command>\n", s.Name, innerSetup, s.Name)
 
 	ctx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -363,6 +365,25 @@ func takesAWayIn(t *testing.T) {
 	_, _ = e(t)
 }
 
+var RealSandbox func(t *testing.T) (Sandbox, bool)
+
+func copiesTheHook(t *testing.T) {
+	run := RealSandbox
+	_, _ = run(t)
+}
+func copiesTheHookThroughItsPackage(t *testing.T) {
+	run := hooks.RealSandbox
+	_, _ = run(t)
+}
+func notEntering(t *testing.T) (Sandbox, bool) { return Sandbox{}, true }
+func init()                                    { RealSandbox = notEntering }
+
+type wrapper struct{}
+
+func wrap(f any) wrapper          { return wrapper{} }
+func (wrapper) run(t *testing.T) {}
+func nestsAWayIn(t *testing.T)    { wrap(requireHost).run(t) }
+
 func TestRealGotoOverTheEntry(t *testing.T) {
 	if os.Getenv("X") != "" {
 		goto body
@@ -406,6 +427,11 @@ func TestRealMethodBefore(t *testing.T) {
 
 	dir := t.TempDir()
 	if err := os.WriteFile(dir+"/x_test.go", []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	aliased := "package x\n\nimport rs \"github.com/junioryono/billet/internal/realsandbox\"\n\nvar _ = rs.Sandbox{}\n"
+	if err := os.WriteFile(dir+"/y_test.go", []byte(aliased), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -465,7 +491,8 @@ func TestRealMethodBefore(t *testing.T) {
 	for name, why := range named {
 		for _, kind := range []string{"package-level declaration enters", "the method enter enters",
 			"the method enterThroughAHelper enters", "the method setup enters", "takes realsandbox.Enter as a value",
-			"takes requireHost as a value"} {
+			"takes requireHost as a value", "takes RealSandbox as a value", "assigns to a hook something not known",
+			"imports realsandbox as rs"} {
 			if strings.Contains(why, kind) {
 				counts[kind]++
 
@@ -476,7 +503,8 @@ func TestRealMethodBefore(t *testing.T) {
 
 	for kind, want := range map[string]int{
 		"package-level declaration enters": 2, "the method enter enters": 1, "the method enterThroughAHelper enters": 1,
-		"the method setup enters": 1, "takes realsandbox.Enter as a value": 1, "takes requireHost as a value": 1,
+		"the method setup enters": 1, "takes realsandbox.Enter as a value": 1, "takes requireHost as a value": 2,
+		"takes RealSandbox as a value": 2, "assigns to a hook something not known": 1, "imports realsandbox as rs": 1,
 	} {
 		if counts[kind] != want {
 			t.Errorf("Unsandboxed named %q %d times, want %d", kind, counts[kind], want)

@@ -201,6 +201,21 @@ func recordOutcome(t *testing.T) {
 			"runs only in a sandbox its own outer run built, never in a held one", EnvResult)
 	}
 
+	// A FILE YET TO BE WRITTEN IN A DIRECTORY ROOT ALONE MAY WRITE IN, as the outer run's own
+	// temporary directory is: never /dev/null, nor a path a held sandbox's command carries.
+	var dir syscall.Stat_t
+
+	if !filepath.IsAbs(path) || syscall.Stat(filepath.Dir(path), &dir) != nil ||
+		dir.Mode&syscall.S_IFMT != syscall.S_IFDIR || dir.Uid != 0 || dir.Mode&0o077 != 0 {
+		t.Fatalf("realsandbox: %s=%q is not a file in a directory of root's alone, as only Enter's outer run names",
+			EnvResult, path)
+	}
+
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) { //nolint:gosec // G703: refused unless in a root-only directory, above
+		t.Fatalf("realsandbox: %s=%q is already there, or that could not be told (%v), so it is not this run's",
+			EnvResult, path, err)
+	}
+
 	t.Cleanup(func() {
 		outcome := resultPass
 
@@ -352,20 +367,6 @@ func carriedOutcome(t *testing.T, s Sandbox, result string) string {
 
 	return outcome
 }
-
-// innerSetup is the shell a sandbox's runs start in, its name first: cgroup2 mounted again,
-// which the jailer needs and `ip netns exec`'s fresh sysfs hides, and a /run/netns of its own:
-// a tmpfs on the sandbox's staging directory (stageDir) holding a bind of the sandbox's pin,
-// bound recursively over /run/netns, so the pin is there and no other run's name is, then the
-// command. verified refuses a run whose /run/netns is still the host's.
-const innerSetup = `mount -t cgroup2 cgroup2 /sys/fs/cgroup && n=$1 && shift && s=` + stagePrefix + `$n &&
-mount -t tmpfs -o mode=0755 realsandbox-netns "$s" && : > "$s/$n" &&
-mount --bind "/run/netns/$n" "$s/$n" && mount --rbind "$s" /run/netns && exec "$@"`
-
-// stagePrefix is where each sandbox's staging directory is, named for it: made by its build,
-// mounted over only in its runs' own mount namespaces, removed by its teardown; apart from the
-// package's own /run/billet.
-const stagePrefix = "/run/billet-selftest/"
 
 // streams are the outer run's own standard streams.
 type streams struct {
@@ -1078,16 +1079,24 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 	}
 }
 
-// uplinkListed says listing, `ip -o link show`, has the uplink: by its index and name where its
-// index is known, by its name alone otherwise.
+// uplinkListed says listing, `ip -o link show`, has the uplink: by its index alone where it is
+// known, whatever the link is called now, and by its name otherwise.
 func uplinkListed(listing, uplink, index string) bool {
 	for _, line := range strings.Split(listing, "\n") {
 		idx, rest, ok := strings.Cut(line, ": ")
-		if !ok || (!strings.HasPrefix(rest, uplink+"@") && !strings.HasPrefix(rest, uplink+":")) {
+		if !ok {
 			continue
 		}
 
-		if index == "" || idx == index {
+		if index != "" {
+			if idx == index {
+				return true
+			}
+
+			continue
+		}
+
+		if strings.HasPrefix(rest, uplink+"@") || strings.HasPrefix(rest, uplink+":") {
 			return true
 		}
 	}

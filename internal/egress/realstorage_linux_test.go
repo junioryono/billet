@@ -142,8 +142,9 @@ func TestRealTheRolesRenderedGuardIsProved(t *testing.T) { //nolint:paralleltest
 		return
 	}
 
-	// THE SANDBOX'S OWN GUARD GOES FIRST: the role's rendering is loaded whole, and its chains
-	// would meet the minimal one's.
+	// THE SANDBOX'S OWN GUARD GOES FIRST, once this run is proved inside the sandbox its test
+	// entered: the role's rendering is loaded whole, and its chains would meet the minimal one's.
+	requireRealHost(t)
 	takeAway("nft", "delete", "table", "inet", "billet_guard")
 
 	storage := []netip.Prefix{netip.MustParsePrefix(os.Getenv("BILLET_TEST_ROLE_GUARD_STORAGE"))}
