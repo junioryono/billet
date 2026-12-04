@@ -32,13 +32,17 @@ type SystemdAgent struct {
 	// Marker is the file a settle leaves for the agent's start to refuse by, SettledMarker
 	// by default.
 	Marker string
+	// AttemptEnded says whether the attempt of the agent's start that runs now recorded its
+	// agent's end (#1463): a settle that finds it so found no agent, whatever the agent left
+	// running in its unit's cgroup. Nil reads the cgroup alone.
+	AttemptEnded func() (bool, error)
+	// Restart starts the agent again for a settle that ended it (#1463): its unit's reload
+	// where it is active, nothing where a stop of it stands (ErrNotEnded), and could-not-tell
+	// anywhere else. Required by Start.
+	Restart func(ctx context.Context) error
 	// syncDir writes back a directory's filesystem, syncfs unless a test says otherwise.
 	syncDir func(dir string) error
 }
-
-// settledIdle follows the deadline in a marker whose settle found no agent running: the
-// settle's own word, which only it writes and reads.
-const settledIdle = "idle"
 
 // marker is a's settle marker.
 func (a SystemdAgent) marker() string {
@@ -75,14 +79,22 @@ func (a SystemdAgent) End(ctx context.Context) error {
 	// sees a marker this settle would take back: it still holds a start queued at boot back,
 	// and says the settle ended nothing, so a refused removal starts nothing either; unless an
 	// earlier settle's start again never came, whose marker said it ended the agent, which is
-	// still owed its start.
+	// still owed its start. AN AGENT WHOSE END ITS ATTEMPT RECORDED is none (#1463), whatever it
+	// left running in its unit's cgroup: an owner's /exit is never undone by a refused removal.
+	// A record that cannot be read may be an agent that runs, so its start is owed.
 	empty, emptyErr := a.ended()
 	none := emptyErr == nil && empty
+
+	if !none && a.AttemptEnded != nil {
+		if recorded, err := a.AttemptEnded(); err == nil && recorded {
+			none = true
+		}
+	}
 
 	until := strconv.FormatInt(time.Now().Add(SettledFor).Unix(), 10)
 	mine := until + "\n"
 
-	if none && !a.endedBefore(prior) {
+	if none && !endedBefore(prior) {
 		mine = until + " " + settledIdle + "\n"
 	}
 
@@ -93,7 +105,9 @@ func (a SystemdAgent) End(ctx context.Context) error {
 		return fmt.Errorf("guestcheckout: leave the settle's marker: %w", err)
 	}
 
-	if none {
+	// WHATEVER IS LEFT IN THE CGROUP IS ENDED, an agent's or what an ended agent left running,
+	// so nothing writes to the home or the checkout past their sync.
+	if emptyErr == nil && empty {
 		return nil
 	}
 
@@ -239,10 +253,13 @@ func isMountPoint(dir string) (bool, error) {
 	return st.Dev != parent.Dev, nil
 }
 
-// Start starts the agent's unit again, within ctx: RESTART, NOT START, since the unit is a
-// oneshot that remains active (exited) once its processes were ended, which a start takes as
-// done. Its start resumes the conversation it began, once, when the agent ends at once.
+// Start starts the agent again, within ctx, through a.Restart, once a settle ended it: never a
+// stop of its unit undone, which a restart of the unit would be (#1463).
 func (a SystemdAgent) Start(ctx context.Context) error {
+	if a.Restart == nil {
+		return errors.New("guestcheckout: no way to start the coding agent again was given")
+	}
+
 	// NO MARKER, OR ONE SAYING THE SETTLE FOUND NO AGENT, IS NO SETTLE THAT ENDED THE AGENT
 	// (the settle leaves it before its SIGTERM): a healthy agent, or one its owner stopped,
 	// is never restarted for one. The marker goes first otherwise, or the start would refuse
@@ -254,30 +271,27 @@ func (a SystemdAgent) Start(ctx context.Context) error {
 		return err
 	}
 
-	if !a.endedBefore(raw) {
+	if !endedBefore(raw) {
 		return ErrNotEnded
 	}
 
-	//nolint:gosec // G204: systemctl by the absolute path the service was started with, and the unit it names.
-	if out, err := exec.CommandContext(ctx, a.Systemctl, "restart", "--", a.Unit).CombinedOutput(); err != nil {
-		// STILL OWED, holding nothing back: a later settle that finds no agent keeps it, and
-		// its refused removal starts the agent again.
-		if markErr := MarkStartOwed(a.marker(), time.Now()); markErr != nil {
-			err = errors.Join(err, markErr)
-		}
+	err = a.Restart(ctx)
 
-		return fmt.Errorf("guestcheckout: start the coding agent: %w (%d bytes said)", err, len(out))
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrNotEnded):
+		// A STOP OF ITS UNIT STANDS: nothing started, and nothing owed to undo it later.
+		return err
 	}
 
-	return nil
-}
+	// STILL OWED, holding nothing back: a later settle that finds no agent keeps it, and its
+	// refused removal starts the agent again.
+	if markErr := MarkStartOwed(a.marker(), time.Now()); markErr != nil {
+		err = errors.Join(err, markErr)
+	}
 
-// endedBefore is whether a marker's bytes say its settle ended the agent: there, and not
-// idle.
-func (SystemdAgent) endedBefore(raw []byte) bool {
-	fields := strings.Fields(string(raw))
-
-	return len(fields) > 0 && (len(fields) < 2 || fields[1] != settledIdle)
+	return fmt.Errorf("guestcheckout: start the coding agent: %w", err)
 }
 
 // takeMarker reads the settle's marker and removes it, under its lock.

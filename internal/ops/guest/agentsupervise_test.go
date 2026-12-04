@@ -445,6 +445,11 @@ func TestAnEndUnderASettleIsTheSettles(t *testing.T) {
 		// THE SETTLE'S OWN TERMINATE is the session's alone, whose refused removal's start follows.
 		"the settle's own terminate": {marker: "4102444800\n", exit: agentExit{Code: 143, Stopped: true},
 			phase: phaseRunning},
+		// A STOP UNDER A SETTLE THAT FOUND THE AGENT ENDED was no stop of the settle's (#1463).
+		"a stop under a settle that found it ended": {marker: "4102444800 idle\n",
+			exit: agentExit{Code: 143, Stopped: true}, phase: phaseExited},
+		"an exit under a settle that ended it": {marker: "4102444800\n", exit: agentExit{},
+			phase: phaseExited},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -515,6 +520,74 @@ func TestALapsedSettleHoldsNothing(t *testing.T) {
 		if got := sv.reloaded(); len(got) != 1 {
 			t.Errorf("once the settle's marker lapsed the agent was started again %d times, want once", len(got))
 		}
+	})
+}
+
+// A RESTART A SETTLE HELD BACK IS ASKED AGAIN ONCE THE SETTLE LETS GO, CHARGED NOTHING MORE
+// (#1463): a settle that came after the supervisor's check and before its reload's start holds
+// the start back, which says so in the restart, and owes the settle nothing.
+func TestARestartASettleHeldBackIsAskedAgainUncharged(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sv := newSupervised(t)
+		recovered := sv.start
+
+		// THE SETTLE COMES AS THE RELOAD'S START RUNS: it holds the start back.
+		sv.start = func() error {
+			if err := os.WriteFile(sv.s.marker, []byte("4102444800 idle\n"), 0o644); err != nil {
+				return err
+			}
+
+			r, err := readRestart(sv.s.restartFile, sv.c.rootOnly)
+			if err != nil {
+				return err
+			}
+
+			r.Held = true
+
+			if err := writeRootRecord(sv.s.restartFile, r); err != nil {
+				return err
+			}
+
+			return errors.New("held back by a settle")
+		}
+
+		sv.ended(t, &agentExit{Code: 1})
+		sv.ticks(t.Context(), 4)
+
+		if got := sv.reloaded(); len(got) != 1 {
+			t.Fatalf("the restart was asked %d times before the settle, want once", len(got))
+		}
+
+		sv.ticks(t.Context(), 40)
+
+		if got := sv.reloaded(); len(got) != 1 || sv.s.restarts != 1 {
+			t.Errorf("under the settle the agent was reloaded %d times with %d counted, want once, the first",
+				len(got), sv.s.restarts)
+		}
+
+		if r, err := sv.record(t); err != nil || r.Phase != phaseRestarting || r.Restarts != 1 {
+			t.Errorf("under the settle the record is %+v (%v), want the restart still pending", r, err)
+		}
+
+		if raw, err := os.ReadFile(sv.s.marker); err != nil || string(raw) != "4102444800 idle\n" {
+			t.Errorf("the settle's marker is %q (%v), want it as the settle wrote it", raw, err)
+		}
+
+		sv.start = recovered
+		if err := os.Remove(sv.s.marker); err != nil {
+			t.Fatal(err)
+		}
+
+		sv.ticks(t.Context(), 3)
+
+		if got := sv.reloaded(); len(got) != 2 || sv.s.restarts != 1 {
+			t.Errorf("once the settle let go the agent was reloaded %d times with %d counted, want twice, one "+
+				"counted", len(got), sv.s.restarts)
+		}
+
+		sv.leftAlone(t, 1)
 	})
 }
 
@@ -1273,7 +1346,7 @@ func TestARestartsStartActsOnlyOnTheAttemptItsSupervisorJudged(t *testing.T) {
 	begin := agentStartConfig{attempt: c.attempt, conversation: conversation, prompt: "Fix the flaky test.",
 		permissionMode: "acceptEdits"}
 
-	if _, err := restartOf(begin, restartFile, yes); err == nil {
+	if _, _, err := restartOf(begin, restartFile, yes); err == nil {
 		t.Error("a restart nobody asked was taken")
 	}
 
@@ -1281,38 +1354,56 @@ func TestARestartsStartActsOnlyOnTheAttemptItsSupervisorJudged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := restartOf(begin, restartFile, yes)
+	got, _, err := restartOf(begin, restartFile, yes)
 	if err != nil || !got.resume || !got.beganHere || got.prompt != "" ||
 		got.permissionMode != "acceptEdits" || got.conversation != conversation {
 		t.Errorf("a restart of a begun conversation is %+v (%v), want its resume, begun here, its mode and no "+
 			"prompt", got, err)
 	}
 
-	resumed, err := restartOf(agentStartConfig{attempt: c.attempt, conversation: conversation, resume: true},
+	resumed, _, err := restartOf(agentStartConfig{attempt: c.attempt, conversation: conversation, resume: true},
 		restartFile, yes)
 	if err != nil || !resumed.resume || resumed.beganHere {
 		t.Errorf("a restart of a resumed conversation is %+v (%v), want its resume, not begun here", resumed, err)
 	}
 
-	if _, err := restartOf(agentStartConfig{attempt: c.attempt}, restartFile, yes); err == nil {
+	if _, _, err := restartOf(agentStartConfig{attempt: c.attempt}, restartFile, yes); err == nil {
 		t.Error("a start that named no conversation was started again")
 	}
 
-	if _, err := restartOf(begin, restartFile, func(os.FileInfo) bool { return false }); err == nil {
+	if _, _, err := restartOf(begin, restartFile, func(os.FileInfo) bool { return false }); err == nil {
 		t.Error("a restart not root's alone was taken")
+	}
+
+	// A SETTLE'S RESTART (#1463) of a start that named no conversation starts as its request says,
+	// its own conversation as before, never asked a prompt; one that named one is resumed.
+	if err := writeRootRecord(restartFile, agentRestart{Attempt: a.id, Settle: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	if fresh, _, err := restartOf(agentStartConfig{attempt: c.attempt, prompt: "Ask again."}, restartFile,
+		yes); err != nil || fresh.resume || fresh.beganHere || fresh.prompt != "" {
+		t.Errorf("a settle's restart of a start that named no conversation is %+v (%v), want it as its request "+
+			"said, with no prompt", fresh, err)
+	}
+
+	if settled, _, err := restartOf(begin, restartFile, yes); err != nil || !settled.resume ||
+		!settled.beganHere || settled.prompt != "" {
+		t.Errorf("a settle's restart of a begun conversation is %+v (%v), want its resume", settled, err)
 	}
 
 	// ANOTHER START MEANWHILE: its attempt is the one recorded, and nothing undoes it.
 	started(t, c)
 
-	if replaced, err := restartOf(begin, restartFile, yes); err == nil {
+	if replaced, _, err := restartOf(begin, restartFile, yes); err == nil {
 		t.Errorf("a restart of an attempt another start replaced was taken: %+v", replaced)
 	}
 
 	// THE START TAKES IT UNDER ITS OWN LOCK, before it asks whether a session runs.
 	body := bodyOf(t, "agent.go", "func agentStart(")
 	lock, restart, running := strings.Index(body, "lockAgentStart(ctx, c.attempt)"),
-		strings.Index(body, "c, err = restartOf(c, *restart, rootOnly)"), strings.Index(body, "agentRunning(ctx, c, account")
+		strings.Index(body, "c, _, err = restartOf(c, *restart, rootOnly)"), strings.Index(body,
+			"agentRunning(ctx, c, account")
 
 	// AND BEFORE THE SETTLE'S MARKER IS READ, so a restart it no longer owns owes a settle nothing.
 	if early, hold := strings.Index(body, "restartOf(c, *restart, rootOnly)"), strings.Index(body,

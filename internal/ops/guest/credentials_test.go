@@ -673,20 +673,24 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 		ends    []*agentExit
 		asked   []bool
 		wantErr bool
+		// handed is a start that answers done on a crash its command recorded, for the supervisor
+		// to start again (#1463).
+		handed bool
 	}{
 		// #1391: A SUPERVISOR'S RESUME OF A CONVERSATION THIS GUEST BEGAN that ends at once with
 		// Claude Code's refusal is one it never kept, begun once under its id; never one its owner
 		// asked to resume, never one that ended otherwise, and never after an end its owner chose.
 		"a restart's resume that ends, begun here": {conversation: id, resume: true, beganHere: true,
 			up: []bool{false, true}, asked: []bool{true, false}},
+		// #1463: A CRASH RECORDED AS THE START ENDS IS THE SUPERVISOR'S, its unit left active.
 		"a restart's resume that ends twice": {conversation: id, resume: true, beganHere: true,
-			up: []bool{false, false}, asked: []bool{true, false}, wantErr: true},
+			up: []bool{false, false}, asked: []bool{true, false}, handed: true},
 		"a restart's resume that stays up": {conversation: id, resume: true, beganHere: true, up: []bool{true},
 			asked: []bool{true}},
 		"a restart's resume its owner exited": {conversation: id, resume: true, beganHere: true, up: []bool{false},
 			ends: []*agentExit{{}}, asked: []bool{true}, wantErr: true},
 		"a restart's resume that crashed otherwise": {conversation: id, resume: true, beganHere: true,
-			up: []bool{false}, ends: []*agentExit{{Signal: 11}}, asked: []bool{true}, wantErr: true},
+			up: []bool{false}, ends: []*agentExit{{Signal: 11}}, asked: []bool{true}, handed: true},
 		"a restart's resume that recorded nothing": {conversation: id, resume: true, beganHere: true,
 			up: []bool{false}, ends: []*agentExit{nil}, asked: []bool{true}, wantErr: true},
 		"a begin its owner exited at once": {conversation: id, up: []bool{false}, ends: []*agentExit{{}},
@@ -698,15 +702,22 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 			ends: []*agentExit{nil}, asked: []bool{false}, wantErr: true},
 		"a begin that stays up":      {conversation: id, up: []bool{true}, asked: []bool{false}},
 		"a begin that ends, resumed": {conversation: id, up: []bool{false, true}, asked: []bool{false, true}},
-		"a begin that ends twice":    {conversation: id, up: []bool{false, false}, asked: []bool{false, true}, wantErr: true},
-		"a resume that ends":         {conversation: id, resume: true, up: []bool{false}, asked: []bool{true}, wantErr: true},
-		"no conversation that ends":  {up: []bool{false}, asked: []bool{false}, wantErr: true},
-		"a resume that stays up":     {conversation: id, resume: true, up: []bool{true}, asked: []bool{true}},
+		"a begin that ends twice":    {conversation: id, up: []bool{false, false}, asked: []bool{false, true}, handed: true},
+		"a resume that ends":         {conversation: id, resume: true, up: []bool{false}, asked: []bool{true}, handed: true},
+		"a begin that crashed, then ended recording nothing": {conversation: id, up: []bool{false, false},
+			ends: []*agentExit{{Signal: 11}, nil}, asked: []bool{false, true}, wantErr: true},
+		"a begin that crashed, then its owner exited": {conversation: id, up: []bool{false, false},
+			ends: []*agentExit{{Signal: 11}, {}}, asked: []bool{false, true}, wantErr: true},
+		"no conversation that ends": {up: []bool{false}, asked: []bool{false}, wantErr: true},
+		"a resume that stays up":    {conversation: id, resume: true, up: []bool{true}, asked: []bool{true}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			var asked []bool
+			var (
+				asked []bool
+				said  strings.Builder
+			)
 
 			watches := 0
 
@@ -749,10 +760,15 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 					}
 
 					return *c.ends[i], nil
-				}, io.Discard)
+				}, &said)
 
 			if (err != nil) != c.wantErr {
 				t.Errorf("the start answered %v, want an error %v", err, c.wantErr)
+			}
+
+			if got := strings.Contains(said.String(), "its supervisor starts it again"); got != c.handed {
+				t.Errorf("the start handed its crash to the supervisor %t, want %t; it said %q", got, c.handed,
+					said.String())
 			}
 
 			if !slices.Equal(asked, c.asked) {

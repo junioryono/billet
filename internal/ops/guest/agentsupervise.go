@@ -181,13 +181,18 @@ func writeRootRecord(path string, v any) error {
 	return err
 }
 
-// agentRestart is the restart the supervisor asks of the agent's unit's reload: of the
-// attempt it judged, which the reload's start acts on only while it is still the one recorded.
+// agentRestart is the restart asked of the agent's unit's reload: of the attempt its asker
+// judged, which the reload's start acts on only while it is still the one recorded. Settle is a
+// refused removal's start again (#1463), which starts as its request says where it names no
+// conversation, as the unit's restart did; the supervisor's starts only a resume. Held is the
+// start's word that a settle held it back, so its asker asks again once the settle lets go.
 type agentRestart struct {
 	Attempt string `json:"attempt"`
+	Settle  bool   `json:"settle"`
+	Held    bool   `json:"held"`
 }
 
-var restartMembers = map[string]bool{"attempt": true}
+var restartMembers = map[string]bool{"attempt": true, "settle": true, "held": true}
 
 // readRestart is the restart at path, as readSupervision reads its record.
 func readRestart(path string, rootOnly func(iofs.FileInfo) bool) (agentRestart, error) {
@@ -391,8 +396,12 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 		return
 	}
 
-	if s.settling() {
-		s.settled = attempt
+	// THE SETTLE'S END ONLY WHERE IT ENDED AN AGENT (#1463): one that found the agent already
+	// ended (idle) made no stop of it.
+	if held, endedAgent, err := guestcheckout.SettleOf(s.marker, time.Now()); err != nil || held {
+		if err == nil && endedAgent {
+			s.settled = attempt
+		}
 
 		return
 	}
@@ -482,9 +491,16 @@ func (s *agentSupervisor) carry(ctx context.Context, attempt string) {
 		s.seen, s.up, s.upSince = attempt, true, time.Time{}
 
 		return
+	case p.asked && s.heldBack(p.attempt):
+		// HELD BACK BY A SETTLE that came after its check (#1463): the same restart, asked again
+		// once the settle lets go, and charged nothing more.
+		p.asked = false
+		s.say("the agent's restart was held back by a settle for its VM's stop; asked again once it lets go")
+
+		return
 	case p.asked:
-		// ITS RELOAD BEGAN NO ATTEMPT (held back by a settle, refused, or refused by systemd): one
-		// more end of the same agent, judged again at the next step.
+		// ITS RELOAD BEGAN NO ATTEMPT (refused, or refused by systemd): one more end of the same
+		// agent, judged again at the next step.
 		s.pending = nil
 		s.seen, s.up, s.upSince, s.judged = attempt, true, time.Time{}, ""
 
@@ -554,9 +570,16 @@ func backOff(n int) time.Duration { return restartBackOff << (n - 1) }
 // among them, which starts nothing) and that start is the settle's to give, and a marker past its
 // deadline is no settle's. An end is judged once it is gone.
 func (s *agentSupervisor) settling() bool {
-	_, held, err := guestcheckout.SettledUntil(s.marker, time.Now())
+	held, _, err := guestcheckout.SettleOf(s.marker, time.Now())
 
 	return err != nil || held
+}
+
+// heldBack says the start the supervisor's restart of attempt asked said a settle held it back.
+func (s *agentSupervisor) heldBack(attempt string) bool {
+	r, err := readRestart(s.restartFile, s.c.rootOnly)
+
+	return err == nil && r.Attempt == attempt && r.Held && !r.Settle
 }
 
 // conversation is the conversation the agent's start names.

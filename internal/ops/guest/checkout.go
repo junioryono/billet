@@ -97,7 +97,11 @@ func checkoutServe(ctx context.Context, env cli.Env, args []string) error {
 	// THE OWNER'S HOME IS SETTLED BEFORE THE VM IS STOPPED (#1316), whatever its backend: the
 	// agent ended, then whatever home is mounted and the checkout synced, so nothing the
 	// guest wrote is lost with it.
-	agent := guestcheckout.SystemdAgent{Systemctl: *systemctl, Unit: *agentUnit, Home: *home, Checkout: *dir}
+	// BY ITS ATTEMPT (#1463): a settle finds no agent where the attempt that runs recorded its
+	// agent's end, and starts it again only by its unit's reload, never over a stop.
+	settle := newAgentSettle(*systemctl, *agentUnit)
+	agent := guestcheckout.SystemdAgent{Systemctl: *systemctl, Unit: *agentUnit, Home: *home, Checkout: *dir,
+		AttemptEnded: settle.attemptEnded, Restart: settle.startAgain}
 
 	if err := guestcheckout.Serve(ctx, listener, &guestcheckout.Server{Checkout: m, Agent: agent, Log: log},
 		log); err != nil {

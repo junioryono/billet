@@ -538,11 +538,12 @@ const SettledMarker = "/run/billet/agent-settled"
 const SettledFor = SettleBound + FreezeBound + 30*time.Second
 
 // SettledUntil is the deadline a settle's marker at path holds, and whether one is there
-// and still holds at now: a marker that cannot be read, or holds no deadline, holds until
-// SettledFor past its modification.
+// and still holds at now: a marker that holds no deadline holds until SettledFor past its
+// modification.
 //
-// A marker that is absent holds nothing; one that cannot be looked up is an error, which a
-// start refuses by, could-not-tell never being taken as absent.
+// A marker that is absent holds nothing; one that cannot be looked up or read (a directory
+// at its path among them) is an error, which a start refuses by and the supervisor waits on,
+// could-not-tell never being taken as absent nor as lapsed (#1463).
 func SettledUntil(path string, now time.Time) (time.Time, bool, error) {
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -553,11 +554,14 @@ func SettledUntil(path string, now time.Time) (time.Time, bool, error) {
 
 	until := info.ModTime().Add(SettledFor)
 
-	if raw, err := os.ReadFile(path); err == nil {
-		if fields := strings.Fields(string(raw)); len(fields) > 0 {
-			if secs, err := strconv.ParseInt(fields[0], 10, 64); err == nil {
-				until = time.Unix(secs, 0)
-			}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("guestcheckout: read the settle's marker: %w", err)
+	}
+
+	if fields := strings.Fields(string(raw)); len(fields) > 0 {
+		if secs, err := strconv.ParseInt(fields[0], 10, 64); err == nil {
+			until = time.Unix(secs, 0)
 		}
 	}
 
