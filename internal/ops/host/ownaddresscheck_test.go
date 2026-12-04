@@ -51,7 +51,7 @@ func TestTheCheckCountsAndNeverNamesANodesOwnAddress(t *testing.T) {
 		namesAnswer bool
 	}{
 		{"two held, the answer among them", stagedOwn{recorded: two, answer: netip.MustParseAddr("203.0.113.7")}, false, false,
-			[]string{"2 in the node's record, refused to every workspace, the newest learned 2026-12-04T12:00:00Z", "more than one is held",
+			[]string{"2 in the node's record, the newest learned 2026-12-04T12:00:00Z", "more than one is held",
 				"which the record holds"}, true, false},
 		{"one held, a new answer", stagedOwn{recorded: two[:1], answer: netip.MustParseAddr("203.0.113.99")}, false, false,
 			[]string{"1 in the node's record", "its record does not hold; the node adds it when its own probe answers it"}, true, false},
@@ -79,6 +79,12 @@ func TestTheCheckCountsAndNeverNamesANodesOwnAddress(t *testing.T) {
 				if !strings.Contains(said, want) {
 					t.Errorf("the check does not say %q:\n%s", want, said)
 				}
+			}
+
+			// WHAT THE RECORD HOLDS, never a claim of what the running node refuses, which it may have
+			// aged out since the record was last written.
+			if strings.Contains(said, "refused to every workspace") {
+				t.Errorf("the check claims what the running node refuses:\n%s", said)
 			}
 
 			if !tc.show && (strings.Contains(said, "203.0.113") || strings.Contains(said, "198.51.100")) {

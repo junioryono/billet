@@ -49,8 +49,8 @@ func reportOwnAddressFrom(ctx context.Context, env cli.Env, own ownAddressSource
 			"egress is full until its probe answers one public IPv4 address (the running node may hold one not " +
 			"yet written)"})
 	default:
-		line := fmt.Sprintf("%d in the node's record, refused to every workspace, the newest learned %s",
-			len(recorded), recorded[0].LastSeen.UTC().Format(time.RFC3339))
+		line := fmt.Sprintf("%d in the node's record, the newest learned %s", len(recorded),
+			recorded[0].LastSeen.UTC().Format(time.RFC3339))
 		if len(recorded) > 1 {
 			line += "; more than one is held (several uplinks, or an address that changed within a week)"
 		}

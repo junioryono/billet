@@ -3,6 +3,7 @@
 package egress
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -58,7 +59,7 @@ func TestRealEgressRefusesAFullWorkspaceItsNodesRealAddress(t *testing.T) { //no
 
 		if lookErr == nil {
 			conn, dialErr := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(t.Context(), "tcp4",
-				net.JoinHostPort(u.Hostname(), "443"))
+				net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), "443")))
 			if conn != nil {
 				_ = conn.Close()
 			}

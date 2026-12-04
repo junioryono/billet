@@ -511,13 +511,16 @@ func TestAnswersWhileTheClockIsBehindKeepTheirOrder(t *testing.T) {
 		o.Learn(t.Context())
 	}
 
-	last := netip.AddrFrom4([4]byte{203, 0, 113, byte(250 - MaxOwnAddresses)})
+	// THE LAST EIGHT ANSWERED, newest first.
+	var want []netip.Addr
+	for i := MaxOwnAddresses; i >= 1; i-- {
+		want = append(want, netip.AddrFrom4([4]byte{203, 0, 113, byte(250 - i)}))
+	}
 
 	for name, holder := range map[string]*OwnAddresses{"this process": o,
 		"the next": ownAt(t, path, p, slog.New(slog.DiscardHandler))} {
-		held := holder.Held()
-		if len(held) != MaxOwnAddresses || held[0] != last {
-			t.Fatalf("%s holds %v, want the last answer first of %d", name, held, MaxOwnAddresses)
+		if held := holder.Held(); !slices.Equal(held, want) {
+			t.Fatalf("%s holds %v, want %v", name, held, want)
 		}
 	}
 }
@@ -541,9 +544,22 @@ func TestARecordReadLateAgesOutNothingLearnedMeanwhile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	p := newProbeServer(t, says("203.0.113.7"))
+	// THREE ANSWERS meanwhile, a minute apart from 12:01, straddling a record written at 12:02.
+	ahead = `{"schema":1,"addresses":[{"address":"203.0.113.1","last_seen":"2026-12-04T12:02:00Z"}]}`
+
+	p := newProbeServer(t, says("203.0.113.21"))
 	o := ownAt(t, path, p, slog.New(slog.DiscardHandler))
-	o.Learn(t.Context())
+
+	// AT F-1s, F AND F+1ns, F the record's time: lifting each by its place alone would put the
+	// second after the third.
+	f := time.Date(2026, 12, 4, 12, 2, 0, 0, time.UTC)
+	for i, answer := range []string{"203.0.113.21", "203.0.113.22", "203.0.113.23"} {
+		at := []time.Time{f.Add(-time.Second), f, f.Add(time.Nanosecond)}[i]
+		o.now = func() time.Time { return at }
+
+		p.answer(says(answer))
+		o.Learn(t.Context())
+	}
 
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -553,8 +569,11 @@ func TestARecordReadLateAgesOutNothingLearnedMeanwhile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if held := o.Held(); len(held) != 2 || held[0] != netip.MustParseAddr("203.0.113.7") {
-		t.Fatalf("once the record read it holds %v, want what was answered meanwhile first, beside it", held)
+	want := []netip.Addr{netip.MustParseAddr("203.0.113.23"), netip.MustParseAddr("203.0.113.22"),
+		netip.MustParseAddr("203.0.113.21"), netip.MustParseAddr("203.0.113.1")}
+	if held := o.Held(); !slices.Equal(held, want) {
+		t.Fatalf("once the record read it holds %v, want what was answered meanwhile first, in its order: %v", held,
+			want)
 	}
 }
 

@@ -208,14 +208,19 @@ func newestOf(seen []seenAddress) time.Time {
 	return newest
 }
 
-// after is seen with every time no earlier than just after floor, in the order seen holds them.
+// after is seen with every time after floor, their order kept: walked from the oldest, each is
+// moved to just after the one before it (floor for the first) when it is not already later.
 func after(seen []seenAddress, floor time.Time) []seenAddress {
 	out := slices.Clone(seen)
 
+	slices.SortStableFunc(out, func(x, y seenAddress) int { return x.last.Compare(y.last) })
+
 	for i := range out {
 		if !out[i].last.After(floor) {
-			out[i].last = floor.Add(time.Duration(len(out)-i) * time.Nanosecond)
+			out[i].last = floor.Add(time.Nanosecond)
 		}
+
+		floor = out[i].last
 	}
 
 	return out

@@ -213,6 +213,12 @@ func TestAStartIsDeliveredOnTheTakingProcesssOwnAnswer(t *testing.T) {
 	register("n1-3", nodeapi.OwnAddressUnlearned)
 	held(answered, "n1-3", "the process registered again saying less after the start was queued")
 
+	// A NAMELESS YES AFTER A NAMED ONE vouches for nothing either: the process is held until it says
+	// yes again itself.
+	register("n1-5", nodeapi.OwnAddressRefused)
+	register("", nodeapi.OwnAddressRefused)
+	held(send(), "n1-5", "a nameless registration said yes after the named process did")
+
 	// A NAMELESS ONE MAY SAY LESS: the yes it follows is taken back.
 	register("n1-4", nodeapi.OwnAddressRefused)
 	register("", nodeapi.OwnAddressUnlearned)
