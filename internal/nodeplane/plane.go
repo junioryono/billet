@@ -171,6 +171,9 @@ type Plane struct {
 	sshAttach *nodeapi.SSHAttachSpec
 	// homes is the deployment's credential homes backend (WithHomes), "" for none.
 	homes string
+	// requireOwnAddress holds a workspace's start to a process that said it refuses its own
+	// public address (WithOwnAddressRequired, #1437).
+	requireOwnAddress bool
 	// logIndexID names the index of job logs this control plane holds, empty for none.
 	logIndexID string
 	// streams are the connections nodes below VersionRelayChannel dial back on command.
@@ -295,6 +298,10 @@ type node struct {
 	// forks is whether this registration said it forks a workspace (or suspends one, which
 	// forks too): a view, a release or a fork goes only to a process that said it.
 	forks bool
+	// ownAddress is what its newest registration said of refusing its own public address
+	// (#1437), as negotiatedWorkspaces reads it: under the deployment's requirement a
+	// workspace's start goes only to a process that said yes.
+	ownAddress string
 	// homes are the homes backends this registration listed, none below VersionHomes:
 	// a home and its credential go only to a process that said it attaches its backend.
 	homes []string
@@ -450,6 +457,10 @@ type pending struct {
 	// checked again at delivery: an older replacement of a host that forks and does not
 	// suspend would be asked of a backend that never said it can.
 	needsForks bool
+	// needsOwnAddress holds a workspace's start, a fork's or a resume's, to a process that said
+	// it refuses its own public address (#1437, WithOwnAddressRequired), checked at delivery:
+	// placement read the process that was registered then, and a replacement may say less.
+	needsOwnAddress bool
 	// expectedIncarnation fences a bound destroy to the process that adopted its
 	// lease. A replacement sharing the node name must never take that command.
 	expectedIncarnation string
@@ -1024,6 +1035,14 @@ func WithMacOSLimits(limit func(node string) int) Option {
 // attached. Empty gives no workspace a home and places them as before.
 func WithHomes(backend string) Option {
 	return func(p *Plane) { p.homes = backend }
+}
+
+// WithOwnAddressRequired delivers a workspace's start, a fork's or a resume's, only to a process
+// whose registration said it refuses its own public address
+// (server.workspaces.network.egress.require_own_address, #1437), as placement chose its host:
+// a process that replaced the one placement read, and says less, is answered not attempted.
+func WithOwnAddressRequired(require bool) Option {
+	return func(p *Plane) { p.requireOwnAddress = require }
 }
 
 // tierFor reports a tier from the catalogue.
@@ -1755,6 +1774,7 @@ func (p *Plane) register(
 	// WHETHER IT FORKS, said by every registration, named or not: a capability, not a
 	// credential, and the one placement read from the same registration.
 	n.forks = negotiatedWorkspaces(req.Workspaces, negotiated).Forks
+	n.ownAddress = negotiatedWorkspaces(req.Workspaces, negotiated).OwnAddress
 
 	if req.Incarnation != "" || negotiated < nodeapi.VersionHomes {
 		n.homes = nil
@@ -2967,6 +2987,17 @@ func (p *Plane) takeLocked(n *node, incarnation string, holding []string) (nodea
 				ID: pend.cmd.ID,
 				Error: fmt.Sprintf("node %q now reports launching %v, and this command needs %s; "+
 					"it was not delivered", n.name, n.architectures, pend.arch),
+			})
+
+			continue
+		}
+
+		if pend.needsOwnAddress && n.ownAddress != nodeapi.OwnAddressRefused {
+			p.answerLocked(pend, nodeapi.CommandResult{
+				ID: pend.cmd.ID,
+				Error: fmt.Sprintf("node %q's process has not said it refuses its own public address, which this "+
+					"deployment requires of a workspace's host; it was not delivered", n.name),
+				Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
 			})
 
 			continue

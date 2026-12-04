@@ -243,6 +243,13 @@ func (n *WorkspaceNetwork) decodeEgress(value *yaml.Node) error {
 					"%w", key.Line, err)
 			}
 		case "require_own_address":
+			// A BLANK OR NULL VALUE IS REFUSED, never read as false: the YAML decoder leaves a bool
+			// as it was for one, and a template that rendered nothing would place freely.
+			if val.Kind != yaml.ScalarNode || val.Tag == "!!null" {
+				return fmt.Errorf("line %d: server.workspaces.network.egress.require_own_address must be true or "+
+					"false", key.Line)
+			}
+
 			if err := val.Decode(&n.RequireOwnAddress); err != nil {
 				return fmt.Errorf("line %d: server.workspaces.network.egress.require_own_address must be true or "+
 					"false: %w", key.Line, err)

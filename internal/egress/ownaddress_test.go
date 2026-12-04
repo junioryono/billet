@@ -204,6 +204,16 @@ func TestAProbeTakesNoProxyAndNoPlainHTTP(t *testing.T) {
 		t.Fatalf("with a proxy in the environment the probe answered %v, %v", addr, err)
 	}
 
+	// A LOOPBACK PROBE IS NEVER PROXIED WHATEVER THE TRANSPORT SAYS, so the client billet builds is
+	// held to naming no proxy and following no redirect.
+	if tr, ok := ownAddressClient().Transport.(*http.Transport); !ok || tr.Proxy != nil || !tr.DisableKeepAlives {
+		t.Fatal("the probe's client takes a proxy or keeps its connection")
+	}
+
+	if err := ownAddressClient().CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("the probe's client follows a redirect: %v", err)
+	}
+
 	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "203.0.113.7")
 	}))
@@ -312,8 +322,8 @@ func TestOwnAddressesAreKeptByTheNewest(t *testing.T) {
 		many = append(many, at(netip.AddrFrom4([4]byte{203, 0, 113, byte(10 + i)}).String(), time.Duration(i)*time.Hour))
 	}
 
-	got = mergeSeen(nil, many)
-	if len(got) != MaxOwnAddresses || got[0].addr != netip.MustParseAddr("203.0.113.10") ||
+	got, fits := within(mergeSeen(nil, many))
+	if fits || len(got) != MaxOwnAddresses || got[0].addr != netip.MustParseAddr("203.0.113.10") ||
 		got[MaxOwnAddresses-1].addr != netip.MustParseAddr("203.0.113.17") {
 		t.Errorf("twelve seen: kept %v, want the newest %d", addrsOf(got), MaxOwnAddresses)
 	}
@@ -370,25 +380,34 @@ func TestAnUnreadableOwnAddressRecordIsNotWrittenOver(t *testing.T) {
 	}
 
 	for name, body := range map[string]string{
-		"another schema": `{"schema":2,"addresses":[]}`,
-		"an unknown key": `{"schema":1,"addresses":[],"extra":1}`,
-		"IPv6":           `{"schema":1,"addresses":[{"address":"2001:db8::1","last_seen":"2026-12-04T00:00:00Z"}]}`,
-		"no time":        `{"schema":1,"addresses":[{"address":"203.0.113.9"}]}`,
-		"two documents":  `{"schema":1,"addresses":[]}{}`,
+		"another schema":          `{"schema":2,"addresses":[]}`,
+		"an unknown key":          `{"schema":1,"addresses":[],"extra":1}`,
+		"IPv6":                    `{"schema":1,"addresses":[{"address":"2001:db8::1","last_seen":"2026-12-04T00:00:00Z"}]}`,
+		"no time":                 `{"schema":1,"addresses":[{"address":"203.0.113.9"}]}`,
+		"two documents":           `{"schema":1,"addresses":[]}{}`,
+		"a stray close":           `{"schema":1,"addresses":[]}]`,
+		"a private address":       `{"schema":1,"addresses":[{"address":"10.1.2.3","last_seen":"2026-12-04T00:00:00Z"}]}`,
+		"the unspecified address": `{"schema":1,"addresses":[{"address":"0.0.0.0","last_seen":"2026-12-04T00:00:00Z"}]}`,
 		"too many": `{"schema":1,"addresses":[` + strings.TrimSuffix(strings.Repeat(
 			`{"address":"203.0.113.9","last_seen":"2026-12-04T00:00:00Z"},`, MaxOwnAddresses+1), ",") + `]}`,
 	} {
-		bad := filepath.Join(t.TempDir(), "own.json")
-		if err := os.WriteFile(bad, []byte(body), 0o600); err != nil {
+		bad := ownAt(t, filepath.Join(t.TempDir(), "own.json"), p, slog.New(slog.DiscardHandler))
+		if err := os.WriteFile(bad.path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
-		if _, err := readOwnAddresses(bad); err == nil {
+		if _, err := bad.read(); err == nil {
 			t.Errorf("%s: the record was read", name)
+		}
+
+		// AND THE NODE DOES NOT SAY IT REFUSES ITS OWN ADDRESS FROM IT.
+		if held := bad.Held(); len(held) != 0 {
+			t.Errorf("%s: the node holds %v from it", name, held)
 		}
 	}
 
-	if seen, err := readOwnAddresses(filepath.Join(t.TempDir(), "absent.json")); err != nil || seen != nil {
+	if seen, err := ownAt(t, filepath.Join(t.TempDir(), "absent.json"), p, slog.New(slog.DiscardHandler)).read(); err != nil ||
+		seen != nil {
 		t.Errorf("an absent record read as %v, %v; want none", seen, err)
 	}
 }
@@ -411,7 +430,39 @@ func TestANodeThatLearnsNoAddressAsksNothing(t *testing.T) {
 
 	none.Learn(t.Context())
 
-	if none.Configured() || none.Held() != nil || none.prefixes() == nil && len(none.prefixes()) != 0 {
+	if none.Configured() || none.Held() != nil || len(none.prefixes()) != 0 || none.Refuses() {
 		t.Fatal("a nil node's own addresses are not none")
+	}
+}
+
+// WHAT COULD NOT BE WRITTEN IS WRITTEN AT THE NEXT LEARN, whatever the probe answers then (#1437):
+// a node whose disk refused it once, and whose probe has failed since, keeps what it learned for
+// its next process.
+func TestAnOwnAddressThatCouldNotBeKeptIsKeptOnceItCanBe(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.WriteFile(dir, []byte("a file where the directory goes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p := newProbeServer(t, says("203.0.113.7"))
+	o := ownAt(t, filepath.Join(dir, "own-addresses.json"), p, slog.New(slog.DiscardHandler))
+	o.Learn(t.Context())
+
+	if _, err := os.Stat(o.path); err == nil {
+		t.Fatal("the record was written where its directory is a file")
+	}
+
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	p.answer(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+	o.Learn(t.Context())
+
+	next := ownAt(t, o.path, p, slog.New(slog.DiscardHandler))
+	if held := next.Held(); !slices.Equal(held, []netip.Addr{netip.MustParseAddr("203.0.113.7")}) {
+		t.Fatalf("the next process holds %v, want what was learned before the disk could keep it", held)
 	}
 }

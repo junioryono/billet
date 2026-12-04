@@ -79,10 +79,11 @@ func (w *workspaceCapability) gain(now *nodeapi.WorkspaceCapability) bool {
 	merged.Forks = merged.Forks || now.Forks
 	merged.Browsers = merged.Browsers || now.Browsers
 
-	// AN OWN ADDRESS ONCE LEARNED IS HELD (#1437): the node keeps it, and refuses it, so a
-	// later reading that learns none yet says less than is true.
-	if now.OwnAddress == nodeapi.OwnAddressRefused {
-		merged.OwnAddress = nodeapi.OwnAddressRefused
+	// THE OWN ADDRESS ONLY GROWS (#1437), none said < unlearned < refused: one learned is
+	// kept and refused, so a later reading that has learned none says less than is true; and a
+	// node that said nothing because it ran no workspace yet says what it can now.
+	if ownAddressRank(now.OwnAddress) > ownAddressRank(merged.OwnAddress) {
+		merged.OwnAddress = now.OwnAddress
 	}
 
 	for _, home := range now.Homes {
@@ -105,6 +106,18 @@ func (w *workspaceCapability) gain(now *nodeapi.WorkspaceCapability) bool {
 	w.published = &merged
 
 	return gained
+}
+
+// ownAddressRank orders what a capability says of its own address: nothing, unlearned, refused.
+func ownAddressRank(said string) int {
+	switch said {
+	case nodeapi.OwnAddressRefused:
+		return 2
+	case nodeapi.OwnAddressUnlearned:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func cloneCapability(c *nodeapi.WorkspaceCapability) *nodeapi.WorkspaceCapability {

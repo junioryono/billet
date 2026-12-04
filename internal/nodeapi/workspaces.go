@@ -14,7 +14,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/workspacesecret"
@@ -150,10 +149,11 @@ type WorkspaceCapability struct {
 	OwnAddress string `json:"own_address,omitempty"`
 }
 
-// What a capability's OwnAddress says (#1437), spelled as the ledger records them.
+// What a capability's OwnAddress says (#1437), spelled as the ledger records them
+// (alloc.OwnAddressYes and alloc.OwnAddressCouldNotTell, which a test holds equal).
 const (
-	OwnAddressRefused   = alloc.OwnAddressYes
-	OwnAddressUnlearned = alloc.OwnAddressCouldNotTell
+	OwnAddressRefused   = "yes"
+	OwnAddressUnlearned = "could-not-tell"
 )
 
 // HomeBackend is one credential homes backend a node attaches.

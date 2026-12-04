@@ -2,6 +2,7 @@ package nodeplane
 
 import (
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,6 +52,85 @@ func TestANodesOwnAddressIsReadOnlyAtTheWireThatSaysIt(t *testing.T) {
 
 			if got.OwnAddress != tc.want || !got.RunsWorkspaces {
 				t.Errorf("recorded own address %q (runs %v), want %q", got.OwnAddress, got.RunsWorkspaces, tc.want)
+			}
+		})
+	}
+}
+
+// UNDER THE REQUIREMENT A WORKSPACE'S START GOES ONLY TO A PROCESS THAT SAID IT REFUSES ITS OWN
+// ADDRESS, judged when it is taken (#1437): placement read the process registered then, and one
+// that replaced it saying less, or too old to say, is answered not attempted. A deployment that
+// requires nothing delivers it as before.
+func TestAWorkspaceStartGoesOnlyToAProcessThatRefusesItsOwnAddress(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		required  bool
+		version   int
+		said      string
+		delivered bool
+	}{
+		{"refused", true, nodeapi.VersionOwnAddress, nodeapi.OwnAddressRefused, true},
+		{"unlearned", true, nodeapi.VersionOwnAddress, nodeapi.OwnAddressUnlearned, false},
+		{"learns none", true, nodeapi.VersionOwnAddress, "", false},
+		{"too old to say", true, nodeapi.VersionOwnAddress - 1, nodeapi.OwnAddressRefused, false},
+		{"nothing required", false, nodeapi.VersionOwnAddress, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+				WithCommandTimeout(5*time.Second), WithOwnAddressRequired(tc.required))
+			p.SetPollWindowForTest(50 * time.Millisecond)
+
+			node := releasedNode()
+			node.Provider = config.ProviderFirecracker
+			node.Version, node.MinVersion, node.Incarnation = tc.version, nodeapi.MinVersion, "n1-1"
+			node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, OwnAddress: tc.said}
+
+			if _, err := p.Register(t.Context(), node); err != nil {
+				t.Fatalf("register: %v", err)
+			}
+
+			launch := nodeapi.WorkspaceCommand{Compute: "c1", Workspace: "w1", Repository: "acme/web",
+				Snapshot: "gold-1", Network: &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}}}
+
+			answered := make(chan nodeapi.CommandResult, 1)
+
+			go func() {
+				res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceLaunch, launch,
+					WorkspaceDispatch{})
+				if err != nil {
+					res.Error = err.Error()
+				}
+
+				answered <- res
+			}()
+
+			waitForQueued(t, p, "n1")
+
+			cmd, took, err := p.Poll(t.Context(), "n1", "n1-1")
+			if err != nil || took != tc.delivered {
+				t.Fatalf("the process polled %s, %t, %v; want delivered %t", cmd.Kind, took, err, tc.delivered)
+			}
+
+			if tc.delivered {
+				if err := p.Result("n1", "n1-1", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+					t.Fatalf("result: %v", err)
+				}
+
+				if res := <-answered; !res.OK {
+					t.Fatalf("the delivered start answered %+v", res)
+				}
+
+				return
+			}
+
+			res := <-answered
+			if res.OK || res.Workspace == nil || !res.Workspace.NotAttempted ||
+				!strings.Contains(res.Error, "has not said it refuses its own public address") {
+				t.Fatalf("a start held from the process answered %+v, want it not attempted and why", res)
 			}
 		})
 	}

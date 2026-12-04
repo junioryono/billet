@@ -68,11 +68,16 @@ func reportOwnAddressFrom(ctx context.Context, env cli.Env, own ownAddressSource
 		return
 	}
 
+	readErr := err
+
 	answer, err := own.Ask(ctx)
 
 	switch {
 	case err != nil:
 		printFinding(env, label, []string{fmt.Sprintf("its probe did not answer: %v", err)})
+	case readErr != nil:
+		printFinding(env, label, []string{"its probe answers one public address; whether the node holds it could " +
+			"not be told"})
 	case slices.ContainsFunc(recorded, func(r egress.OwnAddressSeen) bool { return r.Address == answer }):
 		printFinding(env, label, []string{"its probe answers one public address, which is held"})
 	default:

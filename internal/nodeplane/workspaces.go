@@ -263,6 +263,10 @@ func (p *Plane) WorkspaceCommand(
 		pend.needsForks = true
 	}
 
+	// A WORKSPACE'S START ONLY TO A PROCESS THAT SAID IT REFUSES ITS OWN ADDRESS, where the
+	// deployment requires it (#1437): placement read the process registered then.
+	pend.needsOwnAddress = p.requireOwnAddress && nodeapi.LaunchesWorkspace(kind)
+
 	// A BROWSER SESSION ONLY TO A PROCESS THAT KNOWS ONE (VersionBrowserSessions, #1022):
 	// an older one would ignore its Browser and start nothing it could answer for.
 	if kind == nodeapi.CommandBrowserLaunch {

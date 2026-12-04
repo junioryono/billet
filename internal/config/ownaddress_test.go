@@ -131,9 +131,13 @@ func TestRequireOwnAddressIsRead(t *testing.T) {
 		t.Fatalf("absent read as %v, %v", cfg.Server.Workspaces.Network.RequireOwnAddress, err)
 	}
 
-	if got := loadErr(t, with("    level: full\n    require_own_address: sometimes\n")); !strings.Contains(got,
-		"require_own_address must be true or false") {
-		t.Errorf("a value that is not a bool was refused with %q", got)
+	// A BLANK OR NULL VALUE IS REFUSED, never read as false: a template that rendered nothing
+	// would otherwise place freely.
+	for _, value := range []string{"sometimes", "", "null", "~", "[true]"} {
+		if got := loadErr(t, with("    level: full\n    require_own_address: "+value+"\n")); !strings.Contains(got,
+			"require_own_address must be true or false") {
+			t.Errorf("require_own_address: %q was refused with %q", value, got)
+		}
 	}
 
 	if got := loadErr(t, with("    level: full\n    require_own_address: true\n    require_own_address: false\n")); !strings.Contains(got,

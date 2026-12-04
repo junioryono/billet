@@ -264,13 +264,6 @@ func (p *Provider) workspaceRecordFor(res resources, network goldenNetwork, spec
 	return rec, nil
 }
 
-// ensureHostRules puts the host's rules around every workspace in place and proves them in
-// force, refusing if it cannot.
-//
-// APPLIED EVERY TIME, NEVER ONLY WHEN THE COUNT IS SHORT: the proof counts rules and does
-// not read them, so a masquerade still naming a range the node was configured with before
-// counts as whole. The script flushes each chain and adds its rules in one transaction,
-// so applying it again leaves no moment without them.
 // guestNetworks are the subnets of this node's bridges, where its other guests are, which
 // no packet from a workspace enters. A bridge whose address cannot be read is
 // could-not-tell, and refuses the host's rules rather than leave its guests out.
@@ -294,7 +287,26 @@ func (p *Provider) guestNetworks() ([]netip.Prefix, error) {
 	return nets, nil
 }
 
+// ensureHostRules puts the host's rules around every workspace in place and proves them in
+// force, refusing if it cannot.
+//
+// APPLIED EVERY TIME, NEVER ONLY WHEN THE COUNT IS SHORT: the proof counts rules and does
+// not read them, so a masquerade still naming a range the node was configured with before
+// counts as whole. The script flushes each chain and adds its rules in one transaction,
+// so applying it again leaves no moment without them.
+//
+// ITS ERROR NAMES NO OWN ADDRESS (#1437): the script refuses the node's own public addresses,
+// nft quotes a line it refuses, and the error reaches a log and a launch's answer.
 func (p *Provider) ensureHostRules(ctx context.Context) error {
+	err := p.writeHostRules(ctx)
+	if err != nil && p.egress != nil {
+		err = p.egress.ScrubOwnAddress(err)
+	}
+
+	return err
+}
+
+func (p *Provider) writeHostRules(ctx context.Context) error {
 	// THE NAMESPACE'S, so only while this node holds its exclusion (#1197): every caller,
 	// a launch's and a recovery's, is refused rather than rewrite another node's.
 	if err := p.ownedElsewhere(); err != nil {

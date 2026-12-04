@@ -306,8 +306,12 @@ func WithOwnAddresses(own *OwnAddresses) Option {
 // OwnAddress says whether this host learns its node's own public address (#1437), and whether
 // it holds one every workspace is refused.
 func (h *Host) OwnAddress() (learns, refuses bool) {
-	return h.own.Configured(), len(h.own.Held()) > 0
+	return h.own.Configured(), h.own.Refuses()
 }
+
+// ScrubOwnAddress is err with every own address this host holds written as words that name
+// none (#1437), for an error from rules that refuse them which another package ran.
+func (h *Host) ScrubOwnAddress(err error) error { return h.own.scrub(err) }
 
 // WithGateway replaces reading a device's address, for a test with no such device.
 func WithGateway(addrOf func(iface string) (netip.Prefix, error)) Option {
@@ -836,7 +840,12 @@ func (h *Host) nft(ctx context.Context, script string, args ...string) ([]byte, 
 	h.nftMu.Lock()
 	defer h.nftMu.Unlock()
 
-	return h.run(ctx, script, args...)
+	out, err := h.run(ctx, script, args...)
+	if err != nil {
+		err = h.own.scrub(err)
+	}
+
+	return out, err
 }
 
 // findExisting reads who holds which interface and mark, from the kernel. A map that is
@@ -1298,7 +1307,12 @@ func (h *Host) verify(ctx context.Context) {
 			// gone or not known written, is closed until the networks can be read, and a CI job whose
 			// own rules had gone is owed its end (#1450); rules proved in force stay, and so does a job
 			// whose own path is whole, whatever else of the tables is not.
-			if a.listed && (a.applied == "" || !held.enforces(a.installed)) {
+			//
+			// AND A WORKSPACE WHOSE RULES DO NOT REFUSE AN OWN ADDRESS THIS NODE HOLDS (#1437), learned
+			// at a sweep that could not read the rest: its own address is known, and what it was
+			// written from is not enough.
+			if a.listed && (a.applied == "" || !held.enforces(a.installed) ||
+				(a.Kind == Routed && !refusesEach(a.installed.refuse, local.own))) {
 				h.closeLive(ctx, a, netsErr, held.ownGone(a))
 			}
 		case !held.enforces(a.binding(local)):
@@ -1361,6 +1375,18 @@ func (a *attached) binding(local hostNets) binding {
 	}
 
 	return b
+}
+
+// refusesEach says whether refuse covers every one of own: a workspace's refusal written before
+// this node learned an address does not.
+func refusesEach(refuse, own []netip.Prefix) bool {
+	for _, o := range own {
+		if !slices.ContainsFunc(refuse, func(r netip.Prefix) bool { return r.Bits() <= o.Bits() && r.Contains(o.Addr()) }) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // derived is what a workspace's rules hold that the host's networks decide: its refusal and, for
@@ -2521,6 +2547,15 @@ func (h *Host) attach(ctx context.Context, a Attachment, p *Policy, reserved uin
 		return fmt.Errorf("egress: %s is a %s guest, and a deny list is a workspace's", a.Key, a.Kind)
 	}
 
+	// A NODE THAT LEARNS ITS OWN ADDRESS AND HAS LEARNED NONE starts no routed guest that reaches
+	// every public address (#1437), a full workspace or a browser session's open egress: the
+	// router's own address would be among them. A guest already running is restored, and
+	// refused the address once one is learned; a listed guest that is not public starts.
+	if reserved == 0 && a.Kind == Routed && (p.IsPublic() || !p.Listed()) && h.own.Configured() &&
+		!h.own.Refuses() {
+		return ErrOwnAddressUnlearned
+	}
+
 	// A WORKSPACE'S RANGES ARE MADE BEFORE ANYTHING IS INSTALLED: ones that cannot be are
 	// could-not-tell, and refuse the attach rather than leave its LAN or deny list unrefused.
 	if p.Listed() {
@@ -2539,12 +2574,6 @@ func (h *Host) attach(ctx context.Context, a Attachment, p *Policy, reserved uin
 				return err
 			}
 
-			// A NODE THAT LEARNS ITS OWN ADDRESS AND HAS LEARNED NONE starts no full workspace
-			// (#1437): every public address would be reached, the router's own among them. A
-			// guest already running is restored, and refused the address once one is learned.
-			if reserved == 0 && h.own.Configured() && len(local.own) == 0 {
-				return ErrOwnAddressUnlearned
-			}
 		}
 	}
 
