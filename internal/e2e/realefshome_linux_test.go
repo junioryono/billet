@@ -448,11 +448,11 @@ func uptime(t *testing.T, sh *homeShell) float64 {
 //     first process's loop is stopped and its tunnel closed, as its end would close it; its
 //     provider is an object in this test's process, which nothing has to end, and the
 //     guest is read through the replacement's from the replacement's registration on;
-//  4. `billet guest home unmount`, the step a suspension's barrier takes once the coding
-//     agent is ended, unmounts the home and leaves no nfs4 mount in any of the guest's
-//     mount namespaces, and what was written before it is there when the home is mounted
-//     again. Firecracker suspends no workspace yet (#514), so the steps are run as the
-//     barrier would run them, by root in the guest;
+//  4. `billet guest home unmount`, the step a suspension's barrier is to take (#514), with the
+//     coding agent's unit stopped by hand first, unmounts the home and leaves no nfs4 mount
+//     in any of the guest's mount namespaces, and what was written before it is there when
+//     the home is mounted again. Firecracker suspends no workspace yet, and a suspend's
+//     settle today keeps the agent running, so both steps are run by root in the guest;
 //  5. how long a guest's mount(2) blocks, on a client of its own, when the tunnel cannot
 //     reach a mount target, and that a start then does not run, well past a start's own
 //     time, and recovers.
@@ -783,9 +783,8 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 
 	sh = openHomeShell(t, replacement, provider.InstanceName(a.CurrentCompute))
 
-	// 4. THE BARRIER'S UNMOUNT, once the agent is ended as the settle ends it
-	// (guestcheckout's SystemdAgent): the unmount is no lazy one, and refuses while
-	// anything holds the home open.
+	// 4. THE HOME'S UNMOUNT, with the coding agent's unit stopped by hand first: the unmount is
+	// no lazy one, and refuses while anything holds the home open.
 	before := nonce(t)
 
 	if _, status := sh.run(t, "echo "+before+" > "+run+"/before-unmount"); status != "0" {
