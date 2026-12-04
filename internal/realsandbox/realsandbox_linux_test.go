@@ -184,3 +184,50 @@ func errorsJoin(first, second error) error {
 
 	return second
 }
+
+// matrixEnv names what TestRealSandboxCarriesItsOutcome's inner run does: pass, fail, skip,
+// hang, or subtests.
+const matrixEnv = "BILLET_TEST_SANDBOX_MATRIX"
+
+// A SANDBOX CARRIES ITS TEST'S OUTCOME OUT (#1299), by hand, as root on a host whose machine
+// namespace it may build in: the inner run does what BILLET_TEST_SANDBOX_MATRIX says, and the
+// outer run is read for it. pass passes outside, fail fails, skip skips, hang (run with a
+// -test.timeout that leaves the inner run two minutes or so) fails with nothing recorded and
+// its sandbox still taken down, and subtests (run with -test.run naming one of a, b) runs only
+// the subtest the outer run selected. The inner run also proves Inside agrees with Enter.
+func TestRealSandboxCarriesItsOutcome(t *testing.T) {
+	what := os.Getenv(matrixEnv)
+	if what == "" {
+		t.Skipf("set %s, as root, to see a sandbox carry its test's outcome out", matrixEnv)
+	}
+
+	if os.Geteuid() != 0 {
+		t.Skip("not root")
+	}
+
+	s, ok := Enter(t)
+	if !ok {
+		return
+	}
+
+	if in := Inside(t); in != s {
+		t.Fatalf("Inside answers %+v inside %+v", in, s)
+	}
+
+	switch what {
+	case "pass":
+		t.Logf("passing inside %s, as asked", s.Name)
+	case "fail":
+		t.Fatalf("failing inside %s, as asked", s.Name)
+	case "skip":
+		t.Skipf("skipping inside %s, as asked", s.Name)
+	case "hang":
+		time.Sleep(time.Hour)
+	case "subtests":
+		for _, name := range []string{"a", "b"} {
+			t.Run(name, func(t *testing.T) { t.Logf("subtest %s ran inside %s", name, s.Name) })
+		}
+	default:
+		t.Fatalf("%s=%q is none of pass, fail, skip, hang or subtests", matrixEnv, what)
+	}
+}

@@ -25,8 +25,10 @@ import (
 //     runs a command, writes, makes or removes a file, or makes a system call other than a
 //     read, directly or through the package's own functions.
 //
-// A test of tests, so it reads files and never builds them.
-func Unsandboxed(dir, prefix string) ([]string, error) {
+// also names what enters besides Enter and the package's own functions that call it: a
+// variable an external test file sets to one (a package realsandbox imports cannot import it
+// in its own tests). A test of tests, so it reads files and never builds them.
+func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 	paths, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
 	if err != nil {
 		return nil, err
@@ -58,7 +60,11 @@ func Unsandboxed(dir, prefix string) ([]string, error) {
 		calls[name] = calledIn(fn.Body)
 	}
 
-	enters := closure(calls, func(c string) bool { return c == "realsandbox.Enter" })
+	enters := closure(calls, func(c string) bool { return c == "realsandbox.Enter" || slices.Contains(also, c) })
+	for _, name := range also {
+		enters[name] = true
+	}
+
 	changes := closure(calls, changesTheHost)
 
 	var found []string
@@ -137,6 +143,14 @@ func badEntry(fset *token.FileSet, fn *ast.FuncDecl, enters, changes map[string]
 	// THE FIRST STATEMENT OF ITS OWN BODY THAT ENTERS: fn enters, so one does.
 	at := slices.IndexFunc(stmts, func(s ast.Stmt) bool { return entering(s) })
 
+	// `if x, ok := enter(t); !ok { return }`, the same shape on one statement.
+	if branch, isIf := stmts[at].(*ast.IfStmt); isIf && branch.Init != nil {
+		if ok := enteredOK(branch.Init, enters); ok != "" && returnsUnless(&ast.IfStmt{Cond: branch.Cond,
+			Body: branch.Body, Else: branch.Else}, ok) && !entering(branch.Body) && !entering(branch.Cond) {
+			return afterEntry(stmts, at, entering, changes, line)
+		}
+	}
+
 	ok := enteredOK(stmts[at], enters)
 	if ok == "" {
 		if !directCall(stmts[at]) {
@@ -151,6 +165,14 @@ func badEntry(fset *token.FileSet, fn *ast.FuncDecl, enters, changes map[string]
 		return fmt.Sprintf("does not return at once when %s is false after it enters", ok)
 	}
 
+	return afterEntry(stmts, at+1, entering, changes, line)
+}
+
+// afterEntry is why a body whose entry is stmts up to at, well formed, still does not hold: a
+// statement after it that enters again, or one before the entry that changes the host.
+func afterEntry(stmts []ast.Stmt, at int, entering func(ast.Node) bool, changes map[string]bool,
+	line func(ast.Node) int,
+) string {
 	for _, s := range stmts[at+1:] {
 		if entering(s) {
 			return fmt.Sprintf("enters again at line %d", line(s))
@@ -158,6 +180,10 @@ func badEntry(fset *token.FileSet, fn *ast.FuncDecl, enters, changes map[string]
 	}
 
 	for _, s := range stmts[:at] {
+		if entering(s) {
+			continue
+		}
+
 		for _, c := range calledIn(s) {
 			if changesTheHost(c) || changes[c] {
 				return fmt.Sprintf("changes the host before it enters: %s at line %d", c, line(s))

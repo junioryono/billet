@@ -29,12 +29,12 @@ import (
 // THE REAL THING, short of a real guest: the kernel's nftables, a bridge, and a guest
 // in a network namespace of its own, on each kind of interface.
 //
-// IT CHANGES THE FIREWALL AND THE DEVICES OF THE NAMESPACE IT RUNS IN, so it runs only
-// when asked, and only in one that is thrown away afterwards:
+// IT CHANGES THE FIREWALL AND THE DEVICES OF THE NAMESPACE IT RUNS IN, so it runs only when
+// asked, as root in the machine's own network namespace, and each test then runs itself in a
+// sandbox of its own (internal/realsandbox), whose namespace, and every name made in it, go
+// when it ends:
 //
-//	docker run --rm --privileged -v "$PWD":/src -w /src golang \
-//	  sh -c 'apt-get install -y nftables iproute2; BILLET_TEST_EGRESS_NETNS=1 \
-//	  go test -run TestRealEgress ./internal/egress'
+//	sudo BILLET_TEST_EGRESS_NETNS=1 go test -run TestRealEgress ./internal/egress
 const realEgressEnv = "BILLET_TEST_EGRESS_NETNS"
 
 var (
@@ -44,23 +44,19 @@ var (
 	realOutside  = netip.MustParseAddr("8.8.8.8")
 )
 
-func requireRealHost(t *testing.T) {
+// enterRealHost skips unless asked, as root, with nft and ip; and there runs the test in a
+// sandbox of its own (#1299), answering its tag, and false in the outer run, whose caller
+// returns at once: its test has run inside, and passed, failed or skipped there.
+func enterRealHost(t *testing.T) (string, bool) {
 	t.Helper()
 
 	if os.Getenv(realEgressEnv) == "" {
-		t.Skipf("set %s=1, in a network namespace that is thrown away, to run this", realEgressEnv)
+		t.Skipf("set %s=1, as root in the machine's own network namespace, to run this in a sandbox of its own",
+			realEgressEnv)
 	}
 
 	if os.Geteuid() != 0 {
 		t.Skip("not root: this creates devices, namespaces and firewall tables")
-	}
-
-	// NEVER THE MACHINE'S OWN NAMESPACE: these drop the egress tables a node's guests
-	// depend on, before any exclusion is taken.
-	same, err := sameNamespaceFile("/proc/thread-self/ns/net", "/proc/1/ns/net")
-	if err != nil || same {
-		t.Fatalf("%s is set, and this runs in the machine's own network namespace or could not tell (%v): run it "+
-			"in one that is thrown away", realEgressEnv, err)
 	}
 
 	for _, bin := range []string{"nft", "ip"} {
@@ -68,6 +64,31 @@ func requireRealHost(t *testing.T) {
 			t.Skipf("%s is not installed: %v", bin, err)
 		}
 	}
+
+	if RealSandbox == nil {
+		t.Fatal("RealSandbox is not set, so this test cannot enter a sandbox")
+	}
+
+	// EVERYTHING ABOVE SKIPS BEFORE ANY SANDBOX IS MADE.
+	tag, ok := RealSandbox(t)
+	if !ok {
+		return "", false
+	}
+
+	return tag, true
+}
+
+// requireRealHost proves this run is inside the sandbox its test entered, and answers its
+// tag: what drops the namespace's tables, or makes its devices and namespaces, acts there
+// alone, never in a namespace a node's guests depend on.
+func requireRealHost(t *testing.T) string {
+	t.Helper()
+
+	if InRealSandbox == nil {
+		t.Fatal("InRealSandbox is not set, so whether this runs in a sandbox could not be told")
+	}
+
+	return InRealSandbox(t)
 }
 
 func sh(t *testing.T, args ...string) {
@@ -121,11 +142,14 @@ func inNamespace(t *testing.T, name string, fn func()) {
 // realNetwork is a guest, an interface billet filters it on, and an internet beyond
 // the host with listeners on it.
 type realNetwork struct {
-	t        *testing.T
-	guestNS  string
-	netNS    string
-	iface    string
-	network  string
+	t       *testing.T
+	guestNS string
+	netNS   string
+	iface   string
+	network string
+	// wan is the internet's end of the uplink, in netNS; tag is what this network's names
+	// carry, the sandbox's tag and its kind's letter.
+	wan, tag string
 	gateway  netip.Addr
 	upstream *realUpstream
 	// other is an address of the host's that is not the guest's gateway, with a
@@ -246,23 +270,24 @@ func newRealNetwork(t *testing.T, kind Kind) *realNetwork {
 // gatewayResolver says so: a workspace's veth, which holds no resolver of its own.
 func newRealNetworkWith(t *testing.T, kind Kind, gatewayResolver bool) *realNetwork {
 	t.Helper()
-	requireRealHost(t)
 
-	tag := "b"
+	// EVERY NAME CARRIES THE SANDBOX'S TAG, so two runs in sandboxes of their own never share
+	// one in the host's /run/netns, and each fits a link's fifteen characters.
+	tag := requireRealHost(t) + "b"
 	subnet := "172.31.91"
 	six := "fd00:54b"
 
 	if kind == Routed {
-		tag, subnet, six = "r", "172.31.92", "fd00:54c"
+		tag, subnet, six = strings.TrimSuffix(tag, "b")+"r", "172.31.92", "fd00:54c"
 	}
 
 	n := &realNetwork{
-		t: t, guestNS: "egress-guest-" + tag, netNS: "egress-net-" + tag, iface: "egresstap" + tag,
-		network: "egressbr" + tag, gateway: netip.MustParseAddr(subnet + ".1"), upstream: &realUpstream{},
+		t: t, guestNS: "egress-guest-" + tag, netNS: "egress-net-" + tag, iface: "et" + tag, network: "eb" + tag,
+		wan: "ew" + tag, tag: tag, gateway: netip.MustParseAddr(subnet + ".1"), upstream: &realUpstream{},
 		outside6: netip.MustParseAddr(six + ":2::1"), guestAddr: netip.MustParseAddr(subnet + ".2"),
 	}
 
-	uplink, wan := "egressup"+tag, "egresswan"+tag
+	uplink, wan := "eu"+tag, n.wan
 
 	// A THROWN-AWAY NAMESPACE STARTS WITH IT DOWN, and a resolver reaches its upstream on the
 	// gateway's address over it, so every name would time out as if the rules had dropped it.
@@ -277,9 +302,6 @@ func newRealNetworkWith(t *testing.T, kind Kind, gatewayResolver bool) *realNetw
 		}
 	}
 
-	// BEFORE AS WELL: a named namespace is a file under /run/netns, which unshare -n does not
-	// hide, so a run that was killed leaves it to refuse the next.
-	clearOut()
 	t.Cleanup(clearOut)
 
 	sh(t, "ip", "netns", "add", n.guestNS)
@@ -569,21 +591,6 @@ func (n *realNetwork) mustBeRefused(addr netip.Addr, port uint16) {
 	}
 }
 
-// sameNamespaceFile says whether two namespace files name one namespace.
-func sameNamespaceFile(a, b string) (bool, error) {
-	ia, err := os.Stat(a)
-	if err != nil {
-		return false, err
-	}
-
-	ib, err := os.Stat(b)
-	if err != nil {
-		return false, err
-	}
-
-	return os.SameFile(ia, ib), nil
-}
-
 func realHost(t *testing.T, dir string) *Host {
 	t.Helper()
 
@@ -626,6 +633,10 @@ func realAttachment(n *realNetwork, kind Kind) Attachment {
 // interface, with the controls that make them mean something: every refused
 // destination is reachable before and after, so it is the rules that refused it.
 func TestRealEgress(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	for _, kind := range []Kind{BridgePort, Routed} {
 		t.Run(string(kind), func(t *testing.T) {
 			dropTables(t)
@@ -790,6 +801,10 @@ func (n *realNetwork) connect6() error {
 // up the same rules and what they already admitted. Between the two the guest resolves
 // nothing, and an address nothing admitted stays refused.
 func TestRealEgressSurvivesTheNodeProcess(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -842,6 +857,10 @@ func TestRealEgressSurvivesTheNodeProcess(t *testing.T) { //nolint:paralleltest 
 // AN OPEN GUEST IS WATCHED AND NEVER STOPPED, AND A STOP HANDS IT BACK: its DNS answers
 // from the host's resolver once the node's is gone.
 func TestRealEgressWatchesAnOpenGuestAndHandsItBack(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -890,6 +909,10 @@ func TestRealEgressWatchesAnOpenGuestAndHandsItBack(t *testing.T) { //nolint:par
 // translation whatever became of the rule that made it, so the guest's next query from the
 // same port would otherwise reach a port nothing is bound to.
 func TestRealEgressMovesAHeldSocketToTheNextResolver(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -988,14 +1011,13 @@ type aPeer struct {
 func (n *realNetwork) addPeer() aPeer {
 	n.t.Helper()
 
-	p := aPeer{ns: "egress-peer", iface: "egresstapp", addr: netip.MustParseAddr("172.31.91.3")}
+	p := aPeer{ns: "egress-peer-" + n.tag, iface: "ep" + n.tag, addr: netip.MustParseAddr("172.31.91.3")}
 
 	clearOut := func() {
 		takeAway("ip", "netns", "del", p.ns)
 		takeAway("ip", "link", "del", p.iface)
 	}
 
-	clearOut()
 	n.t.Cleanup(clearOut)
 
 	sh(n.t, "ip", "netns", "add", p.ns)
@@ -1210,6 +1232,10 @@ func (w *frameWatch) staysAway(t *testing.T, marker string) {
 // source address and port, and any source address at all. Every refusal has its control, before
 // the list: the same bytes, arriving.
 func TestRealEgressHoldsAgainstForgedFrames(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -1299,7 +1325,7 @@ func TestRealEgressHoldsAgainstForgedFrames(t *testing.T) { //nolint:paralleltes
 
 	// AN ADDRESS OFF THE SUBNET ALTOGETHER: a query is no way to have the host send its bytes
 	// wherever it said.
-	atUplink := watchFrames(t, n.netNS, "egresswanb")
+	atUplink := watchFrames(t, n.netNS, n.wan)
 
 	sendFrame(t, n.guestNS, ipv4Frame(bridge.HardwareAddr, guestMAC,
 		netip.MustParseAddrPort("192.0.2.2:41003"), gateway, aQuery(t, "reflected.attacker.test.", dnsmessage.TypeA)))
@@ -1335,6 +1361,10 @@ func TestRealEgressHoldsAgainstForgedFrames(t *testing.T) { //nolint:paralleltes
 // stands between it and a socket on the gateway is the host's rp_filter, and the role sets none. The
 // control shows it arrive with no rules at all: the rule is what closes it, at either setting.
 func TestRealEgressTurnsAwayAFrameTheBridgeDoesNotFilter(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	linkLocal := net.HardwareAddr{0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e}
 
 	for _, tc := range []struct {
@@ -1408,6 +1438,10 @@ func TestRealEgressTurnsAwayAFrameTheBridgeDoesNotFilter(t *testing.T) { //nolin
 // is first shown to have opened the guest, then to close again. The first check, of rules that hold,
 // must not read as the job having run open.
 func TestRealEgressPutsBackRulesThatNoLongerHold(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	for _, tc := range []struct {
 		name string
 		take [][]string
@@ -1503,6 +1537,10 @@ func TestRealEgressPutsBackRulesThatNoLongerHold(t *testing.T) { //nolint:parall
 // process, an answer from its resolver, the list refused, what was admitted admitted, and its tap
 // free for a different guest with nothing of this one's left behind.
 func TestRealEgressRepairsWhatIsLeftOfAGuestsRules(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	for _, tc := range []struct {
 		name string
 		take [][]string
@@ -1593,6 +1631,10 @@ func TestRealEgressRepairsWhatIsLeftOfAGuestsRules(t *testing.T) { //nolint:para
 // since the tracker keeps what the rules did not. The file names its connections, which go before the
 // guest's rules come back, so the same socket reaches the new resolver.
 func TestRealEgressMovesAHeldSocketAcrossAFlushAndARestart(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -1633,6 +1675,10 @@ func TestRealEgressMovesAHeldSocketAcrossAFlushAndARestart(t *testing.T) { //nol
 
 // A GUEST NOTHING HERE CAN SERVE ASKS NOBODY: its redirect named a port this process does not hold.
 func TestRealEgressSendsAnUnservableGuestsDNSNowhere(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -1689,6 +1735,10 @@ func TestRealEgressSendsAnUnservableGuestsDNSNowhere(t *testing.T) { //nolint:pa
 // neighbour's connection, whose redirect was chosen when it was made: without the rule it would
 // reach the neighbour's resolver under the neighbour's policy, or dnsmasq itself.
 func TestRealEgressKeepsAGuestOutOfItsNeighboursConnection(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	for _, tc := range []struct {
 		name    string
 		watched bool
@@ -1790,6 +1840,10 @@ func TestRealEgressKeepsAGuestOutOfItsNeighboursConnection(t *testing.T) { //nol
 // guest's policy, and in that guest's record. The guest's own off-list name, on the same connection,
 // is the control that the record would show it.
 func TestRealEgressKeepsAnUnwatchedNeighbourOutOfAGuestsConnection(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -1852,6 +1906,10 @@ func TestRealEgressKeepsAnUnwatchedNeighbourOutOfAGuestsConnection(t *testing.T)
 // else off the list is. Without the rule the forward hook's drop would still stop it, and the guest
 // would sit in its timeout.
 func TestRealEgressRefusesAPeerAPrefixWouldAdmit(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -1880,6 +1938,10 @@ func TestRealEgressRefusesAPeerAPrefixWouldAdmit(t *testing.T) { //nolint:parall
 // THE LIST STANDS ON ITS OWN WHEN THE NODE'S RULES ARE RENDERED FOR A KERNEL: overlapping
 // prefixes, which are an error to nft without auto-merge, and an empty list.
 func TestRealEgressTakesOverlappingPrefixes(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -1919,6 +1981,10 @@ func TestRealEgressTakesOverlappingPrefixes(t *testing.T) { //nolint:paralleltes
 // back from its file's gateway and upstream. The upstream is off the gateway, so nothing
 // but that resolver can answer there, which the control in between proves.
 func TestRealEgressGivesAHandedOverRoutedGuestItsResolverBack(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetworkWith(t, Routed, false)

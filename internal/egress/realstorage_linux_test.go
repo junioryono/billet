@@ -28,6 +28,10 @@ import (
 // what this proves beyond the rendering, as the DNS redirect's mark was proved to
 // reach nat on 2026-11-04.
 func TestRealEgressReachesTheStorageNetworkOnlyByTheMark(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -134,12 +138,18 @@ func (n *realNetwork) mustBeDropped(addr netip.Addr, port uint16) {
 // this namespace, BILLET_TEST_ROLE_GUARD_STORAGE its public_network and
 // BILLET_TEST_ROLE_GUARD_GUEST one of its guest networks.
 func TestRealTheRolesRenderedGuardIsProved(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
-	requireRealHost(t)
-
 	path := os.Getenv("BILLET_TEST_ROLE_GUARD")
 	if path == "" {
 		t.Skip("set BILLET_TEST_ROLE_GUARD to network.nft.j2 rendered with a homes block to run this")
 	}
+
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
+	// THE SANDBOX'S OWN GUARD GOES FIRST: the role's rendering is loaded whole, and its chains
+	// would meet the minimal one's.
+	takeAway("nft", "delete", "table", "inet", "billet_guard")
 
 	storage := []netip.Prefix{netip.MustParsePrefix(os.Getenv("BILLET_TEST_ROLE_GUARD_STORAGE"))}
 	guest := netip.MustParsePrefix(os.Getenv("BILLET_TEST_ROLE_GUARD_GUEST"))

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -110,10 +112,35 @@ func Enter(t *testing.T) (Sandbox, bool) {
 	return outerRun, false
 }
 
-// inside is the sandbox named name, read from the environment the outer run gave, once
+// Inside answers the sandbox this run is inside, proved as Enter's inner run proves it, and
+// fails t anywhere else: for a helper that acts only inside a sandbox its test entered, such
+// as one that drops the namespace's tables. It never builds one.
+func Inside(t *testing.T) Sandbox {
+	t.Helper()
+
+	name := os.Getenv(EnvName)
+	if name == "" {
+		t.Fatalf("realsandbox: %s is not set, so this run is not inside a sandbox its test entered", EnvName)
+	}
+
+	return verified(t, name)
+}
+
+// inside is the sandbox named name, verified, whose test's outcome is recorded for the outer
+// run when it ends.
+func inside(t *testing.T, name string) Sandbox {
+	t.Helper()
+
+	s := verified(t, name)
+	recordOutcome(t)
+
+	return s
+}
+
+// verified is the sandbox named name, read from the environment the outer run gave, once
 // this process proves its network namespace is that one, by the device and inode of the
 // namespace `ip netns add` pinned under its name.
-func inside(t *testing.T, name string) Sandbox {
+func verified(t *testing.T, name string) Sandbox {
 	t.Helper()
 
 	if !sandboxName.MatchString(name) {
@@ -145,8 +172,6 @@ func inside(t *testing.T, name string) Sandbox {
 			t.Fatalf("realsandbox: %s=%q, and %s's is %q", env, got, name, want)
 		}
 	}
-
-	recordOutcome(t)
 
 	return s
 }
@@ -388,6 +413,9 @@ type made struct {
 	// nsFile holds it open, so its inode is never another namespace's while teardown runs.
 	ns     syscall.Stat_t
 	nsFile *os.File
+	// mapLog is where the sandbox's rbd records each map, read by teardown to unmap what an
+	// inner run left mapped.
+	mapLog string
 }
 
 // Build makes a sandbox for t, removed by name when t ends, whatever made it end. Each
@@ -454,7 +482,10 @@ func build(setup context.Context, t *testing.T) Sandbox {
 		inside:  fmt.Sprintf("198.19.%d.%d", raw[0], raw[1]&0xfc|2),
 		subnet:  fmt.Sprintf("10.250.%d", raw[2])}
 
-	var m made
+	// THE MAP LOG'S DIRECTORY BEFORE THE TEARDOWN: a test's temporary directory is removed by a
+	// cleanup registered when it is first made, and cleanups run last-registered first, so
+	// one made after would be gone when the teardown reads it.
+	m := made{mapLog: filepath.Join(t.TempDir(), "rbd-maps.log")}
 
 	// THE TEARDOWN IS NOT THE SETUP'S: it runs whatever ended the setup, on bounds of its own.
 	t.Cleanup(func() { teardown(t, s, n, &m) }) //nolint:contextcheck // its own bounded contexts, after the setup's
@@ -590,7 +621,7 @@ func build(setup context.Context, t *testing.T) Sandbox {
 
 	m.dnsmasq = dnsmasq
 
-	s.RBD = rbdThroughTheHost(t)
+	s.RBD = rbdThroughTheHost(t, m.mapLog)
 
 	waitForResolver(setup, t, s, n)
 
@@ -598,10 +629,11 @@ func build(setup context.Context, t *testing.T) Sandbox {
 }
 
 // rbdThroughTheHost writes an rbd that runs the host's in the host's network and mount
-// namespaces, so it maps where udev answers and resolves as the host does; none where the
-// host has no rbd. Written under ForkLock, since an executable written while another
-// goroutine forks can be held open by that child and refuse to exec.
-func rbdThroughTheHost(t *testing.T) string {
+// namespaces, so it maps where udev answers and resolves as the host does, and records each
+// map in mapLog (rbdWrapper); none where the host has no rbd. Written under ForkLock, since
+// an executable written while another goroutine forks can be held open by that child and
+// refuse to exec.
+func rbdThroughTheHost(t *testing.T, mapLog string) string {
 	t.Helper()
 
 	hostRBD, err := exec.LookPath("rbd")
@@ -611,12 +643,14 @@ func rbdThroughTheHost(t *testing.T) string {
 		return ""
 	}
 
-	if !plainPath.MatchString(hostRBD) {
-		t.Fatalf("realsandbox: the host's rbd at %q cannot be written into a script as it is", hostRBD)
+	for _, p := range []string{hostRBD, mapLog} {
+		if !plainPath.MatchString(p) {
+			t.Fatalf("realsandbox: %q cannot be written into a script as it is", p)
+		}
 	}
 
 	path := filepath.Join(t.TempDir(), "rbd")
-	script := "#!/bin/sh\nexec nsenter --net=/proc/1/ns/net --mount=/proc/1/ns/mnt -- " + hostRBD + " \"$@\"\n"
+	script := rbdWrapper([]string{"nsenter", "--net=/proc/1/ns/net", "--mount=/proc/1/ns/mnt", "--"}, hostRBD, mapLog)
 
 	syscall.ForkLock.Lock()
 	err = os.WriteFile(path, []byte(script), 0o755) //nolint:gosec // G306: an executable the inner run execs
@@ -828,6 +862,13 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 		cancel()
 	}
 
+	// AND NOTHING LEFT MAPPED that the inner run mapped and never unmapped (its binary's timeout
+	// runs no cleanup): only devices its rbd recorded, each proved still to map that image just
+	// before it is unmapped, never forced.
+	if m.mapLog != "" {
+		undoMaps(t, m.mapLog)
+	}
+
 	// THE NAME STILL PINS WHAT WAS MADE, or nothing under it is this sandbox's to remove.
 	if m.netns {
 		var now syscall.Stat_t
@@ -951,6 +992,86 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 			strings.Contains(string(out), n.table) {
 			t.Errorf("realsandbox: the table %s is still there, or could not be told (%v)", n.table, err)
 		}
+	}
+}
+
+// undoMaps unmaps what the map log at path records and the host still maps (mapsToUndo),
+// each proved again against a fresh listing just before its unmap, and says what it leaves.
+func undoMaps(t *testing.T, path string) {
+	t.Helper()
+
+	raw, err := os.ReadFile(path) //nolint:gosec // G304: the log in this run's own temporary directory
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+
+	if err != nil {
+		t.Errorf("realsandbox: read the sandbox's map log %s, so what it mapped is left: %v", path, err)
+
+		return
+	}
+
+	hostRBD, err := exec.LookPath("rbd")
+	if err != nil {
+		t.Errorf("realsandbox: the sandbox recorded maps and this host has no rbd to undo them with: %v", err)
+
+		return
+	}
+
+	list := func() ([]mappedDevice, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 15*time.Second)
+		defer cancel()
+
+		out, err := command(ctx, hostRBD, "device", "list", "--format", "json").Output()
+		if err != nil {
+			return nil, err
+		}
+
+		var devices []mappedDevice
+		if err := json.Unmarshal(out, &devices); err != nil {
+			return nil, fmt.Errorf("rbd did not list json: %w", err)
+		}
+
+		return devices, nil
+	}
+
+	devices, err := list()
+	if err != nil {
+		t.Errorf("realsandbox: list this host's rbd mappings, so what the sandbox mapped is left: %v", err)
+
+		return
+	}
+
+	undo, left := mapsToUndo(string(raw), devices)
+	for _, l := range left {
+		t.Errorf("realsandbox: %s", l)
+	}
+
+	for _, device := range undo {
+		// PROVED AGAIN JUST BEFORE ITS UNMAP: still recorded, still mapping that image.
+		now, err := list()
+		if err != nil {
+			t.Errorf("realsandbox: list this host's rbd mappings again, so %s is left: %v", device, err)
+
+			continue
+		}
+
+		if still, _ := mapsToUndo(string(raw), now); !slices.Contains(still, device) {
+			continue
+		}
+
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+		out, err := command(ctx, hostRBD, "device", "unmap", device).CombinedOutput()
+
+		cancel()
+
+		if err != nil {
+			t.Errorf("realsandbox: unmap %s, which the sandbox's run left mapped: %v: %s", device, err, out)
+
+			continue
+		}
+
+		t.Logf("realsandbox: unmapped %s, which the sandbox's run left mapped", device)
 	}
 }
 

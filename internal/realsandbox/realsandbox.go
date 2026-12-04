@@ -63,6 +63,12 @@ type Sandbox struct {
 	JailUIDMin, JailUIDCount int
 }
 
+// Tag is the six hex digits the sandbox's names carry, for a test to name what it makes
+// inside it apart from another sandbox's.
+func (s Sandbox) Tag() string {
+	return strings.TrimPrefix(s.Name, "billet-selftest-")
+}
+
 // outerRun is what Enter answers in the outer run, whose caller must return at once. A
 // caller that went on anyway is held up at its first use: every value is one no host or
 // config accepts, and none is a zero a config would default to production's (a bridge too

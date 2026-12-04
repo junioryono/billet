@@ -175,6 +175,27 @@ func TestRealSyscallBefore(t *testing.T) {
 		return
 	}
 }
+func TestRealOneStatement(t *testing.T) {
+	if _, ok := requireHost(t); !ok {
+		return
+	}
+}
+func TestRealOneStatementWithAnElse(t *testing.T) {
+	if _, ok := requireHost(t); !ok {
+		return
+	} else {
+		t.Log("inside")
+	}
+}
+func TestRealThroughAHook(t *testing.T) {
+	_, ok := RealSandbox(t)
+	if !ok {
+		return
+	}
+}
+func TestRealHookNoReturn(t *testing.T) {
+	RealSandbox(t)
+}
 func TestRealReadsBefore(t *testing.T) {
 	var st syscall.Stat_t
 	_ = syscall.Stat("/dev/kvm", &st)
@@ -194,7 +215,7 @@ func TestRealReadsBefore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := Unsandboxed(dir, "TestReal")
+	got, err := Unsandboxed(dir, "TestReal", "RealSandbox")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,16 +227,18 @@ func TestRealReadsBefore(t *testing.T) {
 	}
 
 	for name, want := range map[string]string{
-		"TestRealBeside":              "reaches no realsandbox.Enter",
-		"TestRealNoReturn":            "does not return at once",
-		"TestRealIgnoresTheBoolean":   "other than as `x, ok := enter(t)`",
-		"TestRealBareCall":            "other than as `x, ok := enter(t)`",
-		"TestRealOnABranch":           "enters inside a branch, a loop or a closure",
-		"TestRealWithAnElse":          "does not return at once",
-		"TestRealSetupBefore":         "changes the host before it enters: os.MkdirAll",
-		"TestRealSetupThroughAHelper": "changes the host before it enters: makeSomething",
-		"TestRealEntersTwice":         "enters again",
-		"TestRealSyscallBefore":       "changes the host before it enters: syscall.Mount",
+		"TestRealBeside":                 "reaches no realsandbox.Enter",
+		"TestRealNoReturn":               "does not return at once",
+		"TestRealIgnoresTheBoolean":      "other than as `x, ok := enter(t)`",
+		"TestRealBareCall":               "other than as `x, ok := enter(t)`",
+		"TestRealOnABranch":              "enters inside a branch, a loop or a closure",
+		"TestRealWithAnElse":             "does not return at once",
+		"TestRealSetupBefore":            "changes the host before it enters: os.MkdirAll",
+		"TestRealSetupThroughAHelper":    "changes the host before it enters: makeSomething",
+		"TestRealEntersTwice":            "enters again",
+		"TestRealSyscallBefore":          "changes the host before it enters: syscall.Mount",
+		"TestRealOneStatementWithAnElse": "enters inside a branch, a loop or a closure",
+		"TestRealHookNoReturn":           "other than as `x, ok := enter(t)`",
 	} {
 		if why, ok := named[name]; !ok || !strings.Contains(why, want) {
 			t.Errorf("Unsandboxed says of %s %q, want it named with %q", name, why, want)
