@@ -244,10 +244,13 @@ func (p *Plane) WorkspaceCommand(
 
 	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
 	// (VersionWorkspaceSuspends, #1070): one placed there and taken by an older
-	// replacement would be asked of a backend that never said it can.
+	// replacement would be asked of a backend that never said it can. A SUSPEND OR A RESUME
+	// ONLY TO ONE THAT SEALS ITS GENERATION (VersionSealedSuspends, #514): an older one
+	// would ignore the key the command carries and write its generation in the clear.
 	switch kind {
-	case nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume, nodeapi.CommandWorkspaceFork,
-		nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView:
+	case nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume:
+		pend.minWire = max(pend.minWire, nodeapi.VersionSealedSuspends)
+	case nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView:
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSuspends)
 	}
 
@@ -428,6 +431,15 @@ func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 		return err.Error()
 	}
 
+	// A GENERATION'S KEY RIDES A SUSPEND OR A RESUME ALONE (#514), whose floor is the wire
+	// that seals: on any other command it would reach a process that may not know it.
+	// A suspend or a resume without one is the node's to refuse, which it does before it asks
+	// its backend anything.
+	if (body.GenerationKey != nil || body.GenerationKeyID != "") && kind != nodeapi.CommandWorkspaceSuspend &&
+		kind != nodeapi.CommandWorkspaceResume {
+		return "carries a workspace's generation key, and only a suspend or a resume does"
+	}
+
 	switch {
 	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy && kind != nodeapi.CommandWorkspaceDestroySaved &&
 		kind != nodeapi.CommandWorkspaceSuspend:
@@ -565,11 +577,9 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 
 	out := *capability
 
-	// SUSPENDING ONLY AT THE WIRE THAT SAYS IT (VersionWorkspaceSuspends): below it, a
-	// node is taken to suspend nothing.
-	if negotiated < nodeapi.VersionWorkspaceSuspends {
-		out.Suspends = false
-	}
+	// SUSPENDING AS THE WIRE THAT SAYS IT MEANT IT (VersionWorkspaceSuspends), for what it
+	// implies of forking below; a suspend itself is placed only from the sealed one below.
+	suspends := out.Suspends && negotiated >= nodeapi.VersionWorkspaceSuspends
 
 	// BROWSER SESSIONS ONLY AT THE WIRE THAT CARRIES THEM (VersionBrowserSessions): below
 	// it, a node is taken to run none.
@@ -584,7 +594,11 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 		out.Forks = false
 	}
 
-	out.Forks = out.Runs && (out.Forks || out.Suspends)
+	out.Forks = out.Runs && (out.Forks || suspends)
+
+	// SUSPENDING ONLY AT THE WIRE THAT SEALS WHAT IT CAPTURES (VersionSealedSuspends, #514):
+	// below it, a node is taken to suspend nothing, so no generation is written in the clear.
+	out.Suspends = suspends && negotiated >= nodeapi.VersionSealedSuspends
 
 	// HOMES ONLY AT THE WIRE THAT CARRIES THEM (VersionHomes): below it, a node is taken to
 	// attach none, and is never sent one.

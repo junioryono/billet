@@ -66,7 +66,17 @@ func TestAGoldenRecordsTheApplicationItIsBuiltFrom(t *testing.T) {
 	}
 
 	// ONLY ON A HOST THAT BUILDS AN APPLICATION: one below its wire would build the image
-	// alone, so the build waits for a host rather than being placed there.
+	// alone, so the build waits for a host rather than being placed there. The workspace
+	// host registers again just below it, since it registers at the sealed suspends' wire.
+	below := testRegistration(wsHost, config.ProviderFirecracker)
+	below.VCPU, below.Memory = 8, 16*config.GiB
+	below.WireMax, below.WireVersion = ApplicationGoldenWireVersion-1, ApplicationGoldenWireVersion-1
+	below.RunsWorkspaces, below.BuildsGoldens, below.GoldenStore = true, true, wsStore
+
+	if _, err := a.RegisterNode(ctx, below); err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
 	if _, _, err := a.RequestGoldenBuild(ctx, repo()); !errors.Is(err, ErrNoCapacity) {
 		t.Fatalf("an application's build on a host below its wire: %v, want ErrNoCapacity", err)
 	}

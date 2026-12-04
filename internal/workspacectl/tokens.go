@@ -348,6 +348,19 @@ func scrubbed(text string, deliveries nodeapi.WorkspaceDeliveries) string {
 	return redactAll(text, values)
 }
 
+// scrubbedCommand is text with every credential body carried taken out: its deliveries' and
+// its generation key (#514), which a node that echoed it would put, still opening every
+// suspension of the workspace, into the log and the ledger.
+func scrubbedCommand(text string, body nodeapi.WorkspaceCommand) string {
+	text = scrubbed(text, body.Deliveries)
+
+	if k := body.GenerationKey; k != nil && len(k.Reveal()) >= minScrubbed {
+		text = redactAll(text, []string{k.Reveal()})
+	}
+
+	return text
+}
+
 // redactAll replaces every byte of text any of values covers where it occurs, every
 // occurrence found in the text as it came, so values that hold or overlap one another
 // are redacted whole.

@@ -37,9 +37,11 @@ func newWorkspaceController(cfg *config.Config, a *alloc.Allocator, plane *nodep
 		opts = append(opts, workspacectl.WithWriteAccess(NewWorkspaceAccess(cfg)))
 	}
 
-	// EACH WORKSPACE'S SECRETS, BESIDE ITS TOKEN (#1008): opened here, where the sealing
-	// ring is, and never written anywhere in the clear.
-	opts = append(opts, workspacectl.WithSecrets(newWorkspaceSecretSets(cfg, deployment, a)))
+	// EACH WORKSPACE'S SECRETS, BESIDE ITS TOKEN (#1008), AND ITS GENERATION KEY (#514):
+	// opened, made and unwrapped here, where the sealing ring is, never written anywhere in
+	// the clear, and a generation key carried to a node on a suspend or a resume alone.
+	opts = append(opts, workspacectl.WithSecrets(newWorkspaceSecretSets(cfg, deployment, a)),
+		workspacectl.WithGenerationKeys(generationKeys{cfg: cfg, deployment: deployment, a: a}))
 
 	// EACH WORKSPACE'S OWNER'S HOME (#513), on the deployment's backend, provisioned by the
 	// control plane alone: an EFS home's access point and an hour's credential (#1176,

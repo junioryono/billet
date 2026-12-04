@@ -123,9 +123,10 @@ type WorkspaceCapability struct {
 	Store string `json:"store,omitempty"`
 	// Suspends says its provider suspends and resumes a workspace, takes a view of its
 	// checkout and forks one, the readiness a resume needs among it
-	// (provider.WorkspaceSuspender), from VersionWorkspaceSuspends (#1070). Absent, a
-	// suspend of a workspace on it is refused before anything is recorded, and below
-	// VersionWorkspaceForks a view or a fork too.
+	// (provider.WorkspaceSuspender), sent from VersionWorkspaceSuspends (#1070). It counts
+	// for suspending only from VersionSealedSuspends (#514), and for forking from
+	// VersionWorkspaceSuspends. Absent, a suspend of a workspace on it is refused before
+	// anything is recorded, and below VersionWorkspaceForks a view or a fork too.
 	Suspends bool `json:"suspends,omitempty"`
 	// Forks says its provider takes a view of a workspace's checkout and forks one
 	// (provider.WorkspaceForker), from VersionWorkspaceForks (#1150); a provider that
@@ -214,6 +215,13 @@ type WorkspaceCommand struct {
 	// Generation names a suspension to write, and GenerationEvidence one to resume.
 	Generation         string              `json:"generation,omitempty"`
 	GenerationEvidence *GenerationEvidence `json:"generation_evidence,omitempty"`
+	// GenerationKey, from VersionSealedSuspends, is the workspace's data key a suspend
+	// seals its generation's memory and state under and a resume opens them with (#514),
+	// base64, and GenerationKeyID the id the ledger knows it by, which the seal binds. Sent
+	// on a suspend and a resume alone, a Credential held by pointer, so it renders redacted
+	// everywhere but on the wire; a node keeps it only for the command.
+	GenerationKey   *Credential `json:"generation_key,omitempty"`
+	GenerationKeyID string      `json:"generation_key_id,omitempty"`
 	// View, ViewWorkspace and ViewSnap name a fork's source view, and Branch the
 	// branch the fork is left on.
 	View          string `json:"view,omitempty"`

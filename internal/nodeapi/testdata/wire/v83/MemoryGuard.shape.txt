@@ -1,0 +1,2 @@
+MemoryGuard.min_available_bytes int64
+MemoryGuard.max_full_pressure float64
