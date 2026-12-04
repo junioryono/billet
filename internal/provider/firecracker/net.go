@@ -227,6 +227,18 @@ func WithEgress(host *egress.Host) Option {
 // EgressHost is the handle WithEgress gave, nil without one.
 func (p *Provider) EgressHost() *egress.Host { return p.egress }
 
+// OwnAddress says whether this node learns its own public address and whether it holds one
+// it refuses to every workspace (#1437): its egress host's, and neither without one.
+func (p *Provider) OwnAddress() (bool, bool) {
+	if p.egress == nil {
+		return false, false
+	}
+
+	return p.egress.OwnAddress()
+}
+
+var _ provider.OwnAddressRefuser = (*Provider)(nil)
+
 // EgressReady is nil when a guest with an allowlist can be launched now, and
 // otherwise why not.
 func (p *Provider) EgressReady() error {

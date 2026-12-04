@@ -19,6 +19,22 @@ var specialRanges = []string{
 	"203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
 }
 
+// IsPublic says whether a is a public IPv4 address: IPv4, not mapped from IPv6, and in
+// neither an internal range nor a special-purpose one. A node's own address is one (#1437).
+func IsPublic(a netip.Addr) bool {
+	if !a.Is4() {
+		return false
+	}
+
+	for _, raw := range slices.Concat(internalRanges, specialRanges) {
+		if netip.MustParsePrefix(raw).Contains(a) {
+			return false
+		}
+	}
+
+	return true
+}
+
 // RefusedRanges is what every workspace is refused whatever its level or its list (#1320): the
 // internal ranges, the networks the host is on (onLink: its interfaces' and the routes it reaches
 // directly, so a LAN the host is on is refused even where its addresses are public), and the

@@ -162,6 +162,13 @@ func NewAllocator(cfg *config.Config, db *state.DB) (*alloc.Allocator, error) {
 	return alloc.New(db, allocatorLimits(cfg), cfg.Tiers)
 }
 
+// ownAddressRequired says whether cfg places a workspace only on a node that refuses its own
+// public address (server.workspaces.network.egress.require_own_address, #1437).
+func ownAddressRequired(cfg *config.Config) bool {
+	return cfg != nil && cfg.Server != nil && cfg.Server.Workspaces != nil &&
+		cfg.Server.Workspaces.Network != nil && cfg.Server.Workspaces.Network.RequireOwnAddress
+}
+
 // allocatorLimits is what a deployment's configuration lets the allocator
 // charge: the ceilings, the per-host policies and each target's share.
 func allocatorLimits(cfg *config.Config) alloc.Limits {

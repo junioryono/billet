@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"testing"
 
+	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/provider/simulated"
 )
@@ -115,6 +116,44 @@ func TestANodeSaysItRunsBrowserSessionsOnlyWhenItsHostIsReady(t *testing.T) {
 		c := NodeWorkspaceCapability(t.Context(), tc.backend, log)
 		if c == nil || !c.Runs || c.Browsers != tc.want {
 			t.Errorf("%s says %+v, want it to run workspaces and browsers %t", name, c, tc.want)
+		}
+	}
+}
+
+// refusingHost is hostOnly whose node learns its own address, and has learned one when held.
+type refusingHost struct {
+	hostOnly
+
+	learns, held bool
+}
+
+func (r refusingHost) OwnAddress() (bool, bool) { return r.learns, r.held }
+
+// A NODE SAYS IT REFUSES ITS OWN ADDRESS ONLY WHEN ITS PROVIDER HOLDS ONE (#1437), that it has
+// learned none while it learns one and holds none, and nothing at all when it learns none, so
+// its registration reaches an older plane as before.
+func TestANodeSaysItRefusesItsOwnAddressOnlyWhenItHoldsOne(t *testing.T) {
+	t.Parallel()
+
+	log := slog.New(slog.DiscardHandler)
+
+	p, err := simulated.New("deployment-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, tc := range map[string]struct {
+		backend provider.Provider
+		want    string
+	}{
+		"one held":           {refusingHost{hostOnly: hostOnly{p}, learns: true, held: true}, nodeapi.OwnAddressRefused},
+		"learns, none held":  {refusingHost{hostOnly: hostOnly{p}, learns: true}, nodeapi.OwnAddressUnlearned},
+		"learns none":        {refusingHost{hostOnly: hostOnly{p}}, ""},
+		"no such capability": {hostOnly{p}, ""},
+	} {
+		c := NodeWorkspaceCapability(t.Context(), tc.backend, log)
+		if c == nil || !c.Runs || c.OwnAddress != tc.want {
+			t.Errorf("%s says %+v, want it to run workspaces and say %q of its own address", name, c, tc.want)
 		}
 	}
 }

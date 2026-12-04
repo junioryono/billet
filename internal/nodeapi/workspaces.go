@@ -143,7 +143,18 @@ type WorkspaceCapability struct {
 	// #1154) is a field of its own beside the kind. Absent, it attaches none, and a
 	// deployment whose workspaces have homes places none on it.
 	Homes []HomeBackend `json:"homes,omitempty"`
+	// OwnAddress says whether its node refuses its own public address to every workspace,
+	// from VersionOwnAddress (#1437): OwnAddressRefused once it learned one, or
+	// OwnAddressUnlearned while it learns one and has learned none. Absent, it learns none.
+	OwnAddress string `json:"own_address,omitempty"`
 }
+
+// What a capability's OwnAddress says (#1437), spelled as the ledger records them
+// (alloc.OwnAddressYes and alloc.OwnAddressCouldNotTell, which a test holds equal).
+const (
+	OwnAddressRefused   = "yes"
+	OwnAddressUnlearned = "could-not-tell"
+)
 
 // HomeBackend is one credential homes backend a node attaches.
 type HomeBackend struct {
