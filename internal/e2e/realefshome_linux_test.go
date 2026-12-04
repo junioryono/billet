@@ -173,6 +173,13 @@ func (h *fixedEFSHomes) Named(context.Context, workspace.Workspace) (nodeapi.Hom
 // Probe is none: the node's reach is what this run measures, through its guest.
 func (*fixedEFSHomes) Probe(context.Context) (*nodeapi.HomeProbe, error) { return nil, nil }
 
+// receiverOptions are the options the guest's receiver mounts an NFS home with (#1262's
+// issue names them), its gateway's address among them, since the guest has no mount
+// helper to resolve it.
+func receiverOptions(gateway string) string {
+	return "vers=4.1,proto=tcp,port=2049,hard,timeo=600,retrans=2,rsize=1048576,wsize=1048576,addr=" + gateway
+}
+
 // nonce is a value this run writes and reads back.
 func nonce(t *testing.T) string {
 	t.Helper()
@@ -186,14 +193,19 @@ func nonce(t *testing.T) string {
 //  1. a workspace restored from a golden built from this billet's guest image mounts its
 //     home with its kernel's NFS 4.1 client at its gateway, through the listener its node
 //     makes inside the workspace's namespace;
+//
 //  2. the receiver makes claude/ and codex/ 0700 under the uid the access point forces,
 //     and the runner account, whose uid is another, makes, reads and stats files there;
-//  3. a suspension's barrier unmounts the home, what was written before it is there after
-//     the resume, and `billet guest home unmount` leaves no nfs4 mount in any of the
-//     guest's mount namespaces;
+//
+//  3. `billet guest home unmount`, the step a suspension's barrier takes, drains the home
+//     and leaves no nfs4 mount in any of the guest's mount namespaces, and what was written
+//     before it is there when the home is mounted again. Firecracker suspends no workspace
+//     yet (#514), so the step is run as the barrier would run it, by root in the guest;
+//
 //  4. a node restarted under a running guest: a writer on the home stalls while no
 //     process carries its tunnel, the control plane's renewal on the replacement's
 //     registration makes the tunnel again, and the writer finishes without an error;
+//
 //  5. how long a guest's mount(2) blocks when the tunnel cannot reach a mount target.
 //
 // The deliveries are minted outside the run (internal/app's TestLiveEFSHomesForAGuest);
@@ -379,7 +391,8 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 		t.Fatalf("the guest's home is %q, want an nfs4 mount of %s:/", mount, gateway)
 	}
 
-	for _, want := range []string{"vers=4.1", "hard", "proto=tcp", "port=2049", "addr=" + gateway, "timeo=600",
+	// PORT 2049 IS THE DEFAULT, which /proc/mounts leaves out: the connection below names it.
+	for _, want := range []string{"vers=4.1", "hard", "proto=tcp", "addr=" + gateway, "timeo=600",
 		"retrans=2", "rsize=1048576", "wsize=1048576"} {
 		if !strings.Contains(","+fields[2]+",", ","+want+",") {
 			t.Errorf("the guest's home is not mounted %s: %s", want, fields[2])
@@ -425,55 +438,22 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 	t.Logf("MEASURED: the runner (uid %s) made, read, stated and removed a file in a 0700 directory owned by uid %s, "+
 		"the file made as uid %s", runnerUID, uid, uid)
 
-	// 3. A SUSPENSION'S BARRIER UNMOUNTS THE HOME, and what was written before it is there
-	// after the resume.
+	// 3. THE BARRIER'S UNMOUNT: what was written before it is there when the home is mounted
+	// again, and no nfs4 mount is left in any of the guest's mount namespaces, judged there.
 	before := nonce(t)
 
-	if _, status := sh.run(t, "echo "+before+" > "+home+"/claude/before-suspend && sync"); status != "0" {
-		t.Fatalf("write before the suspend (%s)", status)
+	if _, status := sh.run(t, "echo "+before+" > "+home+"/claude/before-unmount"); status != "0" {
+		t.Fatalf("write before the unmount (%s)", status)
 	}
 
-	if err := ctl.Request(t.Context(), a.ID, workspace.RequestSuspend, "octocat"); err != nil {
-		t.Fatalf("suspend efs-a: %v", err)
-	}
-
-	waitUntilWithin(t, 5*time.Minute, "workspace efs-a to suspend", func() bool {
-		return workspaceIn(t, s, a.ID).State == workspace.StateSuspended
-	})
-
-	if got := workspaceIn(t, s, a.ID); got.HomeUnsettled != "" {
-		t.Fatalf("the suspension did not settle the home: %s", workspace.DescribeHomeUnsettled(got.HomeUnsettled))
-	}
-
-	if err := ctl.Resume(t.Context(), a.ID, "octocat"); err != nil {
-		t.Fatalf("resume efs-a: %v", err)
-	}
-
-	waitUntilWithin(t, 5*time.Minute, "workspace efs-a to resume", func() bool {
-		return workspaceIn(t, s, a.ID).State == workspace.StateRunning
-	})
-
-	a = workspaceIn(t, s, a.ID)
-	computes = append(computes, a.CurrentCompute)
-	sh = openHomeShell(t, s.provider, provider.InstanceName(a.CurrentCompute))
-
-	if out, status := sh.run(t, "cat "+home+"/claude/before-suspend"); status != "0" || out != before {
-		t.Fatalf("after the resume the home holds %q (%s), want %q, written before the suspend", out, status, before)
-	}
-
-	t.Log("MEASURED: the suspension settled the home, and what was written before it was there after the resume")
-
-	// 4. A NODE RESTARTED UNDER A RUNNING GUEST.
-	current = restartNodeUnderAWriter(t, s, env, sh, a, gateway, fixed, firstHomes, efsNode, deployment)
-
-	// 3, AGAIN: `billet guest home unmount` by hand, and no nfs4 mount left in any of the
-	// guest's mount namespaces, judged in the guest.
-	sh = openHomeShell(t, current, provider.InstanceName(a.CurrentCompute))
+	started := time.Now()
 
 	if out, status := sh.run(t, "sudo billet guest home unmount && echo unmounted"); status != "0" ||
 		!strings.HasSuffix(out, "unmounted") {
 		t.Fatalf("billet guest home unmount (%s): %s", status, out)
 	}
+
+	took := time.Since(started)
 
 	left, status := sh.run(t, "sudo sh -c 'cat /proc/[0-9]*/mountinfo 2>/dev/null' | "+
 		"awk '{for (i = 7; i <= NF; i++) if ($i == \"-\") {print $(i+1); break}}' | grep -c '^nfs4$'")
@@ -482,7 +462,17 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 			left, status)
 	}
 
-	t.Log("MEASURED: billet guest home unmount left no nfs4 mount in any of the guest's mount namespaces")
+	// MOUNTED AGAIN WITH THE RECEIVER'S OPTIONS, through the same tunnel.
+	if out, status := sh.run(t, "sudo mount -t nfs4 -o "+receiverOptions(gateway)+" "+gateway+":/ "+home+" && cat "+home+
+		"/claude/before-unmount"); status != "0" || out != before {
+		t.Fatalf("the home mounted again holds %q (%s), want %q, written before the unmount", out, status, before)
+	}
+
+	t.Logf("MEASURED: billet guest home unmount took %s and left no nfs4 mount in any of the guest's mount "+
+		"namespaces; what was written before it was there when the home was mounted again", took.Round(time.Millisecond))
+
+	// 4. A NODE RESTARTED UNDER A RUNNING GUEST.
+	current = restartNodeUnderAWriter(t, s, env, sh, a, gateway, fixed, firstHomes, efsNode, deployment)
 
 	// 5. HOW LONG A GUEST'S MOUNT BLOCKS when the tunnel reaches no mount target.
 	mountBlocksWhileUnreachable(t, s, env, current, create, homes)
@@ -661,8 +651,7 @@ func mountBlocksWhileUnreachable(t *testing.T, s *stack, env realWorkspaceHost, 
 
 	// THE GUEST'S OWN mount(2), with the receiver's options, bounded at two minutes.
 	out, status := sh.run(t, "sudo mkdir -p /mnt/efs-probe && s=$(date +%s.%N); sudo timeout 120 mount -t nfs4 -o "+
-		"vers=4.1,proto=tcp,port=2049,hard,timeo=600,retrans=2,rsize=1048576,wsize=1048576 "+gateway+":/ "+
-		"/mnt/efs-probe; r=$?; e=$(date +%s.%N); sudo umount /mnt/efs-probe 2>/dev/null; "+
+		receiverOptions(gateway)+" "+gateway+":/ /mnt/efs-probe; r=$?; e=$(date +%s.%N); sudo umount /mnt/efs-probe 2>/dev/null; "+
 		"awk -v s=$s -v e=$e -v r=$r 'BEGIN {printf \"%d %.1f\", r, e - s}'")
 	fields := strings.Fields(out)
 
