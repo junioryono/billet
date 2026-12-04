@@ -462,6 +462,23 @@ func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 			State: "working", At: slot.Add(30 * time.Second)}, 15 * time.Minute, "", ""},
 		"working past its limit": {Agent{Read: true, State: "working", At: slot.Add(3 * time.Minute)},
 			61 * time.Minute, schedule.OutcomeTimedOut, ""},
+		// #1391: AN AGENT ITS GUEST'S SUPERVISOR IS STARTING AGAIN is held, its new attempt's none
+		// never read as an agent that did not start; ONE THAT EXITED FOR GOOD ends the run, failed
+		// unless it recorded finished, its own /exit too.
+		"restarting past its window": {Agent{Read: true, Session: "restarting", State: "none"}, 15 * time.Minute,
+			"", ""},
+		// THE ENDED AGENT HAD FINISHED THE RUN before it ended: done, as any finished.
+		"restarting, finished": {Agent{Read: true, Session: "restarting", State: "finished",
+			At: slot.Add(30 * time.Second)}, 2 * time.Minute, schedule.OutcomeFinished, ""},
+		"exited, never seen": {Agent{Read: true, Session: "exited", State: "none"}, 2 * time.Minute,
+			schedule.OutcomeFailed, schedule.ReasonAgentExited},
+		"exited working": {Agent{Read: true, Session: "exited", State: "working", At: slot.Add(30 * time.Second)},
+			2 * time.Minute, schedule.OutcomeFailed, schedule.ReasonAgentExited},
+		"exited finished": {Agent{Read: true, Session: "exited", State: "finished", At: slot.Add(30 * time.Second)},
+			2 * time.Minute, schedule.OutcomeFinished, ""},
+		"an unread exit": {Agent{Session: "exited", State: "none"}, 2 * time.Minute, "", ""},
+		"exited, its record unread": {Agent{Read: true, Session: "exited", State: "unknown"}, 15 * time.Minute,
+			"", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -505,6 +522,57 @@ func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 					after.RequestedBy, run.Suspension)
 			}
 		})
+	}
+}
+
+// AN AGENT SEEN RESTARTING IS NEVER FAILED AS ONE THAT DID NOT START (#1391): the empty record of
+// the attempt its supervisor started again says nothing of whether it began the run, past the
+// start window too.
+func TestARestartedAgentIsNeverFailedAsNotStarted(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndKeep, 0)
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	h.clock.set(slot)
+	h.pass(t)
+	h.running(t, h.only(t))
+
+	h.clock.set(slot.Add(time.Minute))
+	h.pass(t)
+
+	h.agents.set(Agent{Read: true, Session: "restarting", State: "none"})
+	h.clock.set(slot.Add(2 * time.Minute))
+	h.pass(t)
+
+	h.agents.set(Agent{Read: true, Session: "up", State: "none"})
+	h.clock.set(slot.Add(13 * time.Minute))
+	h.pass(t)
+	h.pass(t)
+
+	if run := h.only(t); run.State != schedule.RunRunning || run.Outcome != "" {
+		t.Errorf("a run whose agent was seen restarting is %s/%s once its new attempt read none past the window, "+
+			"want running", run.State, run.Outcome)
+	}
+
+	// A RESTART THE CONTROLLER NEVER SAW WAITING, said by the count beside the new attempt.
+	g := newHarness(t, schedule.EndKeep, 0)
+
+	g.clock.set(slot)
+	g.pass(t)
+	g.running(t, g.only(t))
+
+	g.clock.set(slot.Add(time.Minute))
+	g.pass(t)
+
+	g.agents.set(Agent{Read: true, Session: "up", State: "none", Restarts: 1})
+	g.clock.set(slot.Add(13 * time.Minute))
+	g.pass(t)
+	g.pass(t)
+
+	if run := g.only(t); run.State != schedule.RunRunning || run.Outcome != "" {
+		t.Errorf("a run whose agent was started again between reads is %s/%s past the window, want running",
+			run.State, run.Outcome)
 	}
 }
 

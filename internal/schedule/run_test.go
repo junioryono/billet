@@ -142,7 +142,7 @@ func TestARunsEndIsOneAScheduleMayName(t *testing.T) {
 	}
 
 	for _, known := range []bool{PermissionDefault.Known(), PermissionAcceptEdits.Known(), PermissionBypass.Known(),
-		AgentClaudeCode.Known(), OutcomeFinished.Known(), ReasonNoHome.Known()} {
+		AgentClaudeCode.Known(), OutcomeFinished.Known(), ReasonNoHome.Known(), ReasonAgentExited.Known()} {
 		if !known {
 			t.Error("a member of a closed set is not known")
 		}

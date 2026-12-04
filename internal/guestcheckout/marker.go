@@ -80,14 +80,15 @@ func MarkStartOwed(path string, until time.Time) error {
 // so a refused removal starts the agent; past its deadline, removed, since this start gives
 // whatever it owed and an agent its owner later stops is not restarted for it; absent,
 // nothing. A marker that cannot be looked up is an error.
-func HoldStart(path string, now time.Time) (time.Time, bool, error) {
+func HoldStart(path string, now func() time.Time) (time.Time, bool, error) {
 	unlock, err := lockMarker(path)
 	if err != nil {
 		return time.Time{}, false, err
 	}
 	defer unlock()
 
-	until, held, err := SettledUntil(path, now)
+	// JUDGED AT A TIME READ UNDER THE LOCK, never one read before a wait for it.
+	until, held, err := SettledUntil(path, now())
 	if err != nil {
 		return time.Time{}, false, err
 	}

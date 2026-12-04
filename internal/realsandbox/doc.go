@@ -14,7 +14,8 @@
 //     as far as a node's egress host needs it), and a bridge,
 //     bst<tag>, answered by a dnsmasq of the sandbox's own that writes its leases where a
 //     node reads a bridge's (config.DHCPLeaseDir);
-//   - an uplink, a veth bsu<tag> to the host's namespace (no billet alias, never bw-*),
+//   - an uplink, a veth bsu<its /30> to the host's namespace (no billet alias, never bw-*), whose
+//     exclusive add reserves its range host-wide,
 //     masqueraded there by a table of the sandbox's own, ip billet_selftest_<tag>, and in
 //     the sandbox by one inside it, so a guest reaches the internet as one on a node's
 //     bridge does, and the test's own process resolves through the sandbox's dnsmasq
@@ -33,6 +34,12 @@
 //   - a teardown that ends every process in its namespace, or jailed under its chroot base
 //     (the jailer's --chroot-base-dir, or a VMM's --id naming a jail there), each through a
 //     pidfd judged again, before it removes what it made, by name, and only what it made.
+//
+// The host must forward the uplink's traffic (its forward hook accepts it), as a node's host
+// role makes it; Docker's default FORWARD policy of DROP leaves a sandbox with no internet, and
+// its build refuses. A package's TestMain and init run in the outer run before any test,
+// outside what Unsandboxed reads, so they do only what may run beside a node (e2e's pulls an
+// image), never what changes its network.
 //
 // Everything is named with its tag and removed by that name when the outer test ends,
 // whether the inner run passed, failed or was killed. Nothing here imports billet's
