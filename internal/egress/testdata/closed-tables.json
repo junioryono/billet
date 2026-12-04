@@ -1,0 +1,410 @@
+{
+ "measured": "2026-12-04, nftables v1.0.9 on kernel 7.0.0-1018-aws: baseScript, then closedScript for k1 on tap1 (bridge, its forwarding cut off) and k2 on veth1 (routed), listed with nft -j list table",
+ "bridge billet_egress": {
+  "nftables": [
+   {
+    "metainfo": {
+     "version": "1.0.9",
+     "release_name": "Old Doc Yak #3",
+     "json_schema_version": 1
+    }
+   },
+   {
+    "table": {
+     "family": "bridge",
+     "name": "billet_egress",
+     "handle": 1
+    }
+   },
+   {
+    "map": {
+     "family": "bridge",
+     "name": "guests",
+     "table": "billet_egress",
+     "type": "ifname",
+     "handle": 1,
+     "map": "verdict",
+     "elem": [
+      [
+       "tap1",
+       {
+        "jump": {
+         "target": "job_k1"
+        }
+       }
+      ]
+     ]
+    }
+   },
+   {
+    "map": {
+     "family": "bridge",
+     "name": "ports",
+     "table": "billet_egress",
+     "type": "ifname",
+     "handle": 4,
+     "map": "verdict",
+     "elem": [
+      [
+       "tap1",
+       {
+        "jump": {
+         "target": "fwd_k1"
+        }
+       }
+      ]
+     ]
+    }
+   },
+   {
+    "map": {
+     "family": "bridge",
+     "name": "replies",
+     "table": "billet_egress",
+     "type": "mark",
+     "handle": 8,
+     "map": "verdict"
+    }
+   },
+   {
+    "chain": {
+     "family": "bridge",
+     "table": "billet_egress",
+     "name": "prerouting",
+     "handle": 2,
+     "type": "filter",
+     "hook": "prerouting",
+     "prio": -200,
+     "policy": "accept"
+    }
+   },
+   {
+    "chain": {
+     "family": "bridge",
+     "table": "billet_egress",
+     "name": "forward",
+     "handle": 5,
+     "type": "filter",
+     "hook": "forward",
+     "prio": 0,
+     "policy": "accept"
+    }
+   },
+   {
+    "chain": {
+     "family": "bridge",
+     "table": "billet_egress",
+     "name": "output",
+     "handle": 9,
+     "type": "filter",
+     "hook": "output",
+     "prio": 0,
+     "policy": "accept"
+    }
+   },
+   {
+    "chain": {
+     "family": "bridge",
+     "table": "billet_egress",
+     "name": "job_k1",
+     "handle": 11
+    }
+   },
+   {
+    "chain": {
+     "family": "bridge",
+     "table": "billet_egress",
+     "name": "fwd_k1",
+     "handle": 13
+    }
+   },
+   {
+    "rule": {
+     "family": "bridge",
+     "table": "billet_egress",
+     "chain": "prerouting",
+     "handle": 3,
+     "expr": [
+      {
+       "vmap": {
+        "key": {
+         "meta": {
+          "key": "iifname"
+         }
+        },
+        "data": "@guests"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "rule": {
+     "family": "bridge",
+     "table": "billet_egress",
+     "chain": "forward",
+     "handle": 6,
+     "expr": [
+      {
+       "vmap": {
+        "key": {
+         "meta": {
+          "key": "iifname"
+         }
+        },
+        "data": "@ports"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "rule": {
+     "family": "bridge",
+     "table": "billet_egress",
+     "chain": "forward",
+     "handle": 7,
+     "expr": [
+      {
+       "vmap": {
+        "key": {
+         "meta": {
+          "key": "oifname"
+         }
+        },
+        "data": "@ports"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "rule": {
+     "family": "bridge",
+     "table": "billet_egress",
+     "chain": "output",
+     "handle": 10,
+     "expr": [
+      {
+       "vmap": {
+        "key": {
+         "ct": {
+          "key": "mark"
+         }
+        },
+        "data": "@replies"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "rule": {
+     "family": "bridge",
+     "table": "billet_egress",
+     "chain": "job_k1",
+     "handle": 12,
+     "expr": [
+      {
+       "drop": null
+      }
+     ]
+    }
+   },
+   {
+    "rule": {
+     "family": "bridge",
+     "table": "billet_egress",
+     "chain": "fwd_k1",
+     "handle": 14,
+     "expr": [
+      {
+       "drop": null
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "inet billet_egress_routed": {
+  "nftables": [
+   {
+    "metainfo": {
+     "version": "1.0.9",
+     "release_name": "Old Doc Yak #3",
+     "json_schema_version": 1
+    }
+   },
+   {
+    "table": {
+     "family": "inet",
+     "name": "billet_egress_routed",
+     "handle": 2
+    }
+   },
+   {
+    "map": {
+     "family": "inet",
+     "name": "guests",
+     "table": "billet_egress_routed",
+     "type": "ifname",
+     "handle": 1,
+     "map": "verdict",
+     "elem": [
+      [
+       "veth1",
+       {
+        "jump": {
+         "target": "job_k2"
+        }
+       }
+      ]
+     ]
+    }
+   },
+   {
+    "map": {
+     "family": "inet",
+     "name": "replies",
+     "table": "billet_egress_routed",
+     "type": "mark",
+     "handle": 4,
+     "map": "verdict"
+    }
+   },
+   {
+    "set": {
+     "family": "inet",
+     "name": "bridge_ports",
+     "table": "billet_egress_routed",
+     "type": "ifname",
+     "handle": 7,
+     "elem": [
+      "tap1"
+     ]
+    }
+   },
+   {
+    "chain": {
+     "family": "inet",
+     "table": "billet_egress_routed",
+     "name": "prerouting",
+     "handle": 2,
+     "type": "filter",
+     "hook": "prerouting",
+     "prio": -200,
+     "policy": "accept"
+    }
+   },
+   {
+    "chain": {
+     "family": "inet",
+     "table": "billet_egress_routed",
+     "name": "output",
+     "handle": 5,
+     "type": "filter",
+     "hook": "output",
+     "prio": 0,
+     "policy": "accept"
+    }
+   },
+   {
+    "chain": {
+     "family": "inet",
+     "table": "billet_egress_routed",
+     "name": "port_l3",
+     "handle": 8,
+     "type": "filter",
+     "hook": "prerouting",
+     "prio": -300,
+     "policy": "accept"
+    }
+   },
+   {
+    "chain": {
+     "family": "inet",
+     "table": "billet_egress_routed",
+     "name": "job_k2",
+     "handle": 10
+    }
+   },
+   {
+    "rule": {
+     "family": "inet",
+     "table": "billet_egress_routed",
+     "chain": "prerouting",
+     "handle": 3,
+     "expr": [
+      {
+       "vmap": {
+        "key": {
+         "meta": {
+          "key": "iifname"
+         }
+        },
+        "data": "@guests"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "rule": {
+     "family": "inet",
+     "table": "billet_egress_routed",
+     "chain": "output",
+     "handle": 6,
+     "expr": [
+      {
+       "vmap": {
+        "key": {
+         "ct": {
+          "key": "mark"
+         }
+        },
+        "data": "@replies"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "rule": {
+     "family": "inet",
+     "table": "billet_egress_routed",
+     "chain": "port_l3",
+     "handle": 9,
+     "expr": [
+      {
+       "match": {
+        "op": "==",
+        "left": {
+         "meta": {
+          "key": "iifname"
+         }
+        },
+        "right": "@bridge_ports"
+       }
+      },
+      {
+       "drop": null
+      }
+     ]
+    }
+   },
+   {
+    "rule": {
+     "family": "inet",
+     "table": "billet_egress_routed",
+     "chain": "job_k2",
+     "handle": 11,
+     "expr": [
+      {
+       "drop": null
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

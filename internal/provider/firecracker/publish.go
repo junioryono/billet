@@ -290,6 +290,24 @@ func (p *Provider) capture(ctx context.Context, id, snapshot, scope string, app 
 		return provider.SnapshotEvidence{}, err
 	}
 
+	// AN APPLICATION'S CLAIM ASKED AGAIN, IMMEDIATELY BEFORE THE PAUSE (#518): its hold
+	// records what its warm stack keeps as it answers, in the memory every fork resumes,
+	// and the wait for the store above may have been long; asked now, that record is what
+	// the snapshot holds, and a guest that no longer claims the build is never paused.
+	if app != nil {
+		if err := p.askHold(ctx, id, holdRecheck, holdExchange, claimsApplication(*app)); err != nil {
+			err = fmt.Errorf("firecracker: %w: %s no longer answers at its hold: %w", errNeverHeld, id, err)
+
+			// NOTHING CREATED, SO NOTHING RECORDED: the generation this attempt named is
+			// forgotten, so a guest that recovers is not left past its attempts.
+			if forgetErr := p.forgetCaptureGeneration(j, res, generation); forgetErr != nil {
+				return provider.SnapshotEvidence{}, errors.Join(err, forgetErr)
+			}
+
+			return provider.SnapshotEvidence{}, err
+		}
+	}
+
 	// EVERY CONNECTION CHECKED FOR WHOSE VMM ANSWERS (newVMMAPIAs): this guest has
 	// run, so the socket's name is no longer evidence of where it leads.
 	if err := capture(ctx, p.apiAs(j.socket(), res.UID),

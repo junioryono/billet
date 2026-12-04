@@ -59,6 +59,9 @@
       - kmod
       - nftables
       - openssl
+      # smartctl, which reads each NVMe drive's health log for the health alert,
+      # the node's drive metrics and `billet check` (junioryono/billet#707).
+      - smartmontools
       - util-linux
     state: present
     update_cache: true

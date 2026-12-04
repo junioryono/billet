@@ -81,6 +81,15 @@ A node with `node.ceph` also reads its kernel's RBD mappings at every scrape, wi
 | `billet_node_root_pool_fill_ratio{part}` | how full this node's root pool is, as a fraction, of its `data` and its `metadata` ([ADR-033](../reference/decisions/adr-033-root-disks-on-a-local-thin-pool.md)); the node refuses new launches past `node.firecracker.root_pool.fill_limit_percent`. Absent on a node without a root pool, and absent with `billet_scrape_up{source="rootpool"}` 0 when the pool's status cannot be read |
 | `billet_node_root_pool_state{state}` | 1 while this node's root pool is `out_of_space` (its guests' writes fail), `read_only` (its metadata may not hold a change), `needs_check` (it asks for `thin_check`) or `failed` (the kernel failed it; the fill ratio is then absent, since a failed pool reports no counters), 0 otherwise; read with `dmsetup status --noflush`, which commits nothing, and absent when the pool's status cannot be read |
 
+Every node also reads each NVMe drive of its host through smartctl, from the drive's own health log, at most once a minute (#707): a node's root pool is a consumer drive replaced on its wear, and no Ceph list names it. `smartctl` comes from the host role's `smartmontools` and needs the node's root. A host with no NVMe controller (a Mac) reports none of these, and a host whose controllers cannot be listed reports none, with `billet_scrape_up{source="drivewear"}` 0. Each drive is labelled as Ceph names a device, its model with spaces made underscores and its serial, so a drive here and in `ceph device ls` is one name.
+
+| Metric | What it is |
+|---|---|
+| `billet_node_drive_readable{drive}` | 1 for each NVMe drive whose health log smartctl read whole, 0 for one it could not (smartctl missing, a device it could not open, or an answer that is not its whole JSON); a controller whose identity could not be read is labelled by its kernel name (`nvme0`); the families below are absent for a drive at 0, and a drive two controllers reach is one drive, read if either read it |
+| `billet_node_drive_wear_ratio{drive}` | how much of its rated endurance the drive says it has used, its health log's percentage used over 100; it may pass 1, and `billet check` calls a drive due for replacement at 0.8, the default at which the host role's health alert mails (`billet_ceph_wear_alert_percent`) |
+| `billet_node_drive_written_bytes{drive}` | the bytes the host has written to the drive, from its health log's data units of 512,000 bytes |
+| `billet_node_drive_critical_warning{drive}` | the drive's critical warning bits, 0 for none; bit 1 (0x02) is its temperature, which passes, and any other bit is the drive saying it is failing, which fails `billet check` on a root pool's drive |
+
 A node with `node.cache` whose store stands between a job and its start says whether its jobs are skipping it, read from the breaker at every scrape. It is absent on a node with no cache service.
 
 | Metric | What it is |

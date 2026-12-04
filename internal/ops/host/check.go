@@ -515,6 +515,13 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		printNodeReport := func() {
 			printNodeCache(env, cacheLines)
 			printFinding(env, "mirrors", mirrorLines)
+
+			// THE HOST'S DRIVES, WITH THE REPORT EVERY PATH PRINTS: a node whose identity,
+			// cluster or VMM cannot be reached is when its root pool's drive matters most,
+			// and every return below carries this failure with the cache's (#707).
+			if cfg.Node.Provider.RunsOnHost() {
+				cacheFailure = errors.Join(cacheFailure, checkDriveWear(ctx, env, cfg, isRoot(), hostDriveWearOps))
+			}
 		}
 
 		var bundle *wirecert.Bundle

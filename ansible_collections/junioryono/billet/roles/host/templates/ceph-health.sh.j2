@@ -24,12 +24,30 @@ first_word() {
 }
 
 # BOUNDED: a client that cannot reach a monitor waits rather than refusing, and a
-# check that never returns reports nothing. ceph's own connect timeout bounds it;
-# a failure or the bound is an answer that is not a health report.
+# check that never returns reports nothing. ceph's own connect timeout bounds it, and
+# timeout bounds what follows the connection, killing what ignores its TERM, since
+# the unit has no start timeout and its timer waits for it (as it bounds every mail);
+# a failure or the bound is an answer that is not a health report. Its answer goes to a
+# file of its own, never a command substitution, which would wait for whatever the
+# killed client left holding its output, and is read only up to a size a health
+# report has, a larger one being no health report. A SIGNAL ENDS THE RUN, here as
+# below: a trap that only cleaned up would return to the script, which would go on to
+# mail.
 status=""
-if ! detail=$(ceph --connect-timeout 60 health detail 2>&1); then
+health_out=$(mktemp "${state_dir}/.health.XXXXXXXX")
+trap 'rm -f "${health_out}"' EXIT
+trap 'rm -f "${health_out}"; exit 1' HUP INT TERM
+if ! timeout -k 10 120 ceph --connect-timeout 60 health detail >"${health_out}" 2>&1; then
     status=ERROR
 fi
+# READ ONCE, BOUNDED: a writer left holding the file cannot grow what is read, and an
+# answer past the bound, or one that cannot be read, is no health report.
+if ! detail=$(head -c 1048577 "${health_out}") || [ "$(printf '%s' "${detail}" | wc -c)" -gt 1048576 ]; then
+    status=ERROR
+    detail="ceph health detail answered more than 1 MiB, or nothing readable"
+fi
+rm -f "${health_out}"
+trap - EXIT HUP INT TERM
 status=${status:-$(first_word "${detail}")}
 # An answer that is not a health status, an empty one included, is no answer.
 case "${status}" in
@@ -121,104 +139,323 @@ fi
 # Rename replaces a planted ceph.last symlink instead of opening its target;
 # -T keeps a symlink to a directory from receiving the file inside it.
 state_tmp=$(mktemp "${state_dir}/.ceph.last.XXXXXXXX")
-trap 'rm -f "${state_tmp}"' EXIT HUP INT TERM
+trap 'rm -f "${state_tmp}"' EXIT
+trap 'rm -f "${state_tmp}"; exit 1' HUP INT TERM
 if [ -n "${record}" ]; then
     printf '%s\n%s\n' "${marker}" "${record}" >"${state_tmp}"
 else
     printf '%s\n' "${marker}" >"${state_tmp}"
 fi
 
-if [ -n "${new}" ]; then
-    printf '%s\n' "${detail}" | mail -r {{ billet_alert_from | quote }} -s "billet Ceph health on $(hostname): ${status}:${new}" {{ billet_alert_email | quote }}
+# A HEALTH MAIL THAT FAILED leaves the state unpublished, so the next run mails it
+# again, and fails this run only once the drives below are read too: an alert path
+# that refused one mail is no reason to send none.
+health_failed=""
+if [ -n "${new}" ] && ! printf '%s\n' "${detail}" | timeout -k 10 120 mail -r {{ billet_alert_from | quote }} -s "billet Ceph health on $(hostname): ${status}:${new}" {{ billet_alert_email | quote }}; then
+    health_failed=yes
+    rm -f "${state_tmp}"
+else
+    mv -fT -- "${state_tmp}" "${state_file}"
 fi
-
-mv -fT -- "${state_tmp}" "${state_file}"
 trap - EXIT HUP INT TERM
 
-# A WORN DRIVE IS MAILED ONCE, APART FROM CEPH'S HEALTH. `ceph device ls` reports
-# each OSD drive's wear (an NVMe drive's percentage used), but Ceph warns only from
-# a predicted life expectancy, which its local predictor gives no NVMe drive: on
-# the reference node on 2026-11-28 both OSD drives read 42% and 45% worn at about
-# 8 TB written a day each, with no life expectancy and no warning
-# (junioryono/billet#949). The drives past the threshold are kept in a state of
-# their own, so a worn drive never holds a health check as seen through the
-# recovery that should clear it. A drive is mailed when it first passes the
-# threshold; the state clears only on a list that names none past it; and a list
-# that cannot be read is no evidence either way and leaves the state as it was.
+# A WORN DRIVE IS MAILED ONCE, APART FROM CEPH'S HEALTH. Two readings name drives:
+# smartctl on every NVMe controller of this host, whether or not Ceph answers and
+# whether or not the drive is an OSD (junioryono/billet#707: a node's root pool is a
+# consumable drive that is no OSD), and `ceph device ls`, each OSD drive's wear
+# across the cluster when Ceph answers. Ceph warns only from a predicted life
+# expectancy, which its local predictor gives no NVMe drive: on the reference node
+# on 2026-11-28 both OSD drives read 42% and 45% worn at about 8 TB written a day
+# each, with no life expectancy and no warning (junioryono/billet#949). The drives
+# past the threshold are kept in a state of their own, so a worn drive never holds a
+# health check as seen through the recovery that should clear it. A drive is mailed
+# when it first passes the threshold; the state clears only on a COMPLETE reading
+# (Ceph's list and every local drive read) that names none, and a reading with
+# anything unread is no evidence of absence, so it adds what it names and clears
+# nothing. A local drive saying it is failing is mailed once more, as
+# <drive>:critical, which is dropped as soon as that drive is read without the
+# warning, so its next warning is mailed again whatever else is worn.
 wear_alert={{ billet_ceph_wear_alert_percent | int }}
 wear_file=${state_dir}/wear.last
-wear_marker='# billet OSD drives mailed as worn since none was'
-if [ "${status}" != ERROR ] && [ "${wear_alert}" -gt 0 ] &&
-    devices=$(ceph --connect-timeout 60 device ls --format json 2>/dev/null) &&
-    worn=$(printf '%s' "${devices}" | python3 -c '
+wear_marker='# billet drives mailed as worn since none was'
+nvme_class=/sys/class/nvme
+wear_failed=""
+wear_mail_failed=""
+if [ "${wear_alert}" -gt 0 ]; then
+    # EVERYTHING BELOW IS PRIVATE: the readings and the staged state name drives by
+    # their serials, and the state is published with the mode it was made with.
+    umask 077
+    wear_dir=$(mktemp -d "${state_dir}/.wear.XXXXXXXX")
+    # A SIGNAL ENDS THE RUN: a trap that only cleaned up would return to the script,
+    # which would mail without the state it then could not publish.
+    trap 'rm -rf "${wear_dir}"' EXIT
+    trap 'rm -rf "${wear_dir}"; exit 1' HUP INT TERM
+    # THIS HOST'S DRIVES FIRST, so a cluster that does not answer cannot keep them
+    # unread. Every controller the kernel lists, by its own name (nvme<number>), each
+    # answer and smartctl's exit status kept apart; a class that is there and cannot
+    # be listed is a reading with something unread. A smartctl the kernel holds in an
+    # uninterruptible wait outlives even timeout's kill, whose last signal goes to its
+    # own process group, timeout included; so each runs holding its controller's lock,
+    # which it keeps while the kernel keeps it, and a later run that finds the lock
+    # held reads that drive as unread (flock -n exits 1) rather than starting another.
+    # flock -F becomes smartctl rather than forking it, so timeout's signals reach
+    # smartctl itself, never only a wrapper that dies and leaves it running. MEASURED with smartmontools 7.5 on
+    # Ubuntu 26.04 (2026-12-04): a drive it reads exits 0 with
+    # nvme_smart_health_information_log in its JSON, a virtual one (EBS) included,
+    # whose log reads all zeros; a device it cannot open exits 2 with no log.
+    if [ -d "${nvme_class}" ] && ! ls -1 -- "${nvme_class}" >/dev/null 2>&1; then
+        : >"${wear_dir}/local.unlisted"
+    fi
+    for controller in "${nvme_class}"/nvme*; do
+        name=${controller##*/}
+        case "${name#nvme}" in
+        '' | *[!0-9]*) continue ;;
+        esac
+        smart_status=0
+        timeout -k 10 60 flock -n -F "${state_dir}/.smartctl.${name}.lock" smartctl --json=c -a "/dev/${name}" >"${wear_dir}/local.${name}" 2>/dev/null || smart_status=$?
+        printf '%s\n' "${smart_status}" >"${wear_dir}/local.${name}.status"
+    done
+    # CEPH'S LIST ONLY FROM A CLUSTER THAT ANSWERED, and bounded whole: `device ls`
+    # is a manager's command, which --connect-timeout (the monitor's) does not bound.
+    # Its absence is a list not read. Each bound kills what ignores its TERM, since the
+    # unit has no start timeout and its timer waits for it.
+    if [ "${status}" = ERROR ] || ! timeout -k 10 120 ceph --connect-timeout 60 device ls --format json >"${wear_dir}/ceph" 2>/dev/null; then
+        rm -f "${wear_dir}/ceph"
+    fi
+    # complete is yes for a reading of everything and no for one with something
+    # unread; a judge that could not judge publishes nothing and fails the run.
+    complete=""
+    if python3 -c '
 import json
 import math
+import os
 import re
 import sys
 
-# One line per drive past the limit: its identifier, a tab, and what to say,
-# neither able to hold a tab or a line break. Exit 3 for a list that cannot be
-# read; a device that cannot be read is skipped alone, and one whose location
-# cannot be read is still named.
+# Writes, in the reading directory: now, the identifiers past the limit or
+# reporting they are failing, one a line; healthy, the local drives read without a
+# warning; body, the whole mail of what is in now. Exit 0 for a reading of
+# everything, 4 for one with something unread.
 limit = float(sys.argv[1]) / 100
+where_dir = sys.argv[2]
+complete = True
+drives = {}
+read = set()
+UNREAD = (OSError, ValueError, KeyError, TypeError, ArithmeticError, RecursionError)
+# The critical warning bit a drive sets above or below its temperature threshold:
+# the drive is hot, not failing, and is not mailed as failing.
+TEMPERATURE = 0x02
+
+
+def safe_id(text):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", text)
+
+
+# Printable ASCII alone, so nothing a list holds can end a line, forge one, or fail
+# to be written.
+def safe(text):
+    return re.sub(r"[^\x20-\x7e]", "?", text)
+
+
+def note(devid, wear, where, warning=0):
+    drive = drives.setdefault(devid, {"wear": None, "where": [], "warning": 0})
+    if wear is not None and (drive["wear"] is None or wear > drive["wear"]):
+        drive["wear"] = wear
+    if where not in drive["where"]:
+        drive["where"].append(where)
+    drive["warning"] |= warning
+
+
+# AN INTEGER IS READ ONLY AS LONG AS A FIELD CAN BE, so one too long for Python to
+# convert is one field unread, never a list or an answer refused whole.
+def bounded_int(text):
+    return int(text) if len(text.lstrip("-")) <= 20 else float("nan")
+
+
+def wear_of(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def byte(value):
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 255:
+        raise ValueError("not a byte of a health log")
+    return value
+
+
+def read_bounded(path, limit):
+    with open(path, "rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("too large")
+    return data
+
+
+# Each local controller, named as Ceph names a device (model and serial, spaces
+# made underscores), so an OSD drive both readings name is one drive. smartctl
+# exit status bits 0 and 1 are a command or a device it could not use, and its
+# answer is then no reading. The status the shell saw must be the one smartctl
+# wrote into its answer, or the answer is not the whole of one: timeout gives 124,
+# a missing smartctl 127, and a killed one a signal.
+for entry in sorted(os.listdir(where_dir)):
+    if not entry.startswith("local.") or entry.endswith(".status"):
+        continue
+    controller = entry[len("local."):]
+    try:
+        status = int(read_bounded(os.path.join(where_dir, entry + ".status"), 64))
+        if status & 3:
+            raise ValueError("smartctl could not read it")
+        answer = json.loads(read_bounded(os.path.join(where_dir, entry), 1 << 20), parse_int=bounded_int)
+        written = answer["smartctl"]["exit_status"]
+        if isinstance(written, bool) or written != status:
+            raise ValueError("not the whole answer of smartctl")
+        log = answer["nvme_smart_health_information_log"]
+        used = byte(log["percentage_used"])
+        warning = byte(log["critical_warning"])
+        byte(log["available_spare"])
+        model = answer["model_name"]
+        serial = answer["serial_number"]
+        if not isinstance(model, str) or not isinstance(serial, str) or not model.strip() or not serial.strip():
+            raise ValueError("no identity")
+    except UNREAD:
+        complete = False
+        continue
+    devid = safe_id(re.sub(r"\s+", "_", model.strip()) + "_" + serial.strip())
+    read.add(devid)
+    note(devid, used / 100, "local /dev/" + safe_id(controller), warning)
+
+# Ceph names each OSD drive of the cluster; a list that is absent or not one is a
+# reading with something unread, and a device that cannot be read is skipped alone.
 try:
-    devices = json.loads(sys.stdin.read())
-except ValueError:
-    sys.exit(3)
-if not isinstance(devices, list):
-    sys.exit(3)
+    devices = json.loads(read_bounded(os.path.join(where_dir, "ceph"), 32 << 20), parse_int=bounded_int)
+    if not isinstance(devices, list):
+        raise ValueError("not a list")
+except UNREAD:
+    complete = False
+    devices = []
 for device in devices:
     if not isinstance(device, dict):
         continue
-    wear = device.get("wear_level")
-    if isinstance(wear, bool) or not isinstance(wear, (int, float)):
+    wear = wear_of(device.get("wear_level"))
+    if wear is None:
         continue
-    try:
-        wear = float(wear)
-    except OverflowError:
-        continue
-    if not math.isfinite(wear) or wear < limit:
-        continue
-    devid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(device.get("devid") or "unnamed"))
+    devid = safe_id(str(device.get("devid") or "unnamed"))
     try:
         where = ",".join("%s:%s" % (l["host"], l["dev"]) for l in device["location"])
     except (KeyError, TypeError):
         where = "an unreadable location"
-    where = re.sub(r"[\x00-\x1f\x7f]", " ", where)
-    print("%s\t%s on %s is %.0f%% worn" % (devid, devid, where, wear * 100))
-' "${wear_alert}"); then
-    # THE IDENTIFIERS ARE SPLIT AS WORDS BELOW, so nothing in them may glob, and a
-    # state line that is not one is not read back.
-    set -f
-    wear_seen=""
-    if test -f "${wear_file}" && ! test -L "${wear_file}"; then
-        wear_seen=$(sed -n '2,$ { /^[A-Za-z0-9_.-]\{1,\}$/p; }' "${wear_file}")
-    fi
-    wear_now=$(printf '%s\n' "${worn}" | cut -f1 | sed '/^$/d')
-    # IDENTIFIERS ARE [A-Za-z0-9_.-] ALONE, so membership is a word test with no
-    # command whose failure could read as "not seen".
-    wear_new=""
-    for id in ${wear_now}; do
-        case " $(printf '%s ' ${wear_seen}) " in
-        *" ${id} "*) ;;
-        *) wear_new="${wear_new} ${id}" ;;
-        esac
-    done
+    note(devid, wear, safe(where))
 
-    wear_tmp=$(mktemp "${state_dir}/.wear.last.XXXXXXXX")
-    trap 'rm -f "${wear_tmp}"' EXIT HUP INT TERM
-    # EVERY DRIVE ALREADY MAILED STAYS until a list names none past the threshold,
-    # so one that drops out of a reading and comes back is not mailed again.
-    printf '%s\n' "${wear_marker}" >"${wear_tmp}"
-    if [ -n "${wear_now}" ]; then
-        printf '%s\n' ${wear_seen} ${wear_now} | sort -u >>"${wear_tmp}"
+now = []
+body = ["Drives at or past %s%% of their rated endurance, or reporting they are failing:" % sys.argv[1]]
+for devid in sorted(drives):
+    drive = drives[devid]
+    where = " and ".join(drive["where"])
+    if drive["wear"] is not None and drive["wear"] >= limit:
+        now.append(devid)
+        body.append("%s on %s is %.0f%% worn" % (devid, where, drive["wear"] * 100))
+    if drive["warning"] & ~TEMPERATURE:
+        now.append(devid + ":critical")
+        body.append("%s on %s reports it is failing (critical warning 0x%02x)" % (devid, where, drive["warning"]))
+healthy = sorted(d for d in read if not drives[d]["warning"] & ~TEMPERATURE)
+for name, lines in (("now", now), ("healthy", healthy), ("body", body)):
+    with open(os.path.join(where_dir, name), "w", encoding="ascii", errors="replace") as f:
+        f.write("".join(line + "\n" for line in lines))
+sys.exit(0 if complete else 4)
+' "${wear_alert}" "${wear_dir}"; then
+        complete=yes
+    elif [ $? -eq 4 ]; then
+        complete=no
+    else
+        wear_failed=yes
     fi
 
-    if [ -n "${wear_new}" ]; then
-        printf 'OSD drives at or past %s%% of their rated endurance:\n%s\n' "${wear_alert}" "$(printf '%s\n' "${worn}" | cut -f2-)" |
-            mail -r {{ billet_alert_from | quote }} -s "billet Ceph drive wear on $(hostname):${wear_new}" {{ billet_alert_email | quote }}
-    fi
+    if [ -n "${complete}" ]; then
+        # THE IDENTIFIERS ARE SPLIT AS WORDS BELOW, so nothing in them may glob, and a
+        # state line that is not one is not read back.
+        set -f
+        wear_seen=""
+        if test -f "${wear_file}" && ! test -L "${wear_file}"; then
+            wear_seen=$(sed -n '2,$ { /^[A-Za-z0-9_.-]\{1,\}\(:critical\)\{0,1\}$/p; }' "${wear_file}")
+        fi
+        wear_now=$(cat "${wear_dir}/now")
+        wear_healthy=$(cat "${wear_dir}/healthy")
+        # IDENTIFIERS ARE [A-Za-z0-9_.-] ALONE, a warning's with :critical after, so
+        # membership is a word test with no command whose failure could read as "not
+        # seen".
+        wear_new=""
+        for id in ${wear_now}; do
+            case " $(printf '%s ' ${wear_seen}) " in
+            *" ${id} "*) ;;
+            *) wear_new="${wear_new} ${id}" ;;
+            esac
+        done
 
-    mv -fT -- "${wear_tmp}" "${wear_file}"
+        # EVERY DRIVE ALREADY MAILED STAYS until a complete reading names none, so one
+        # that drops out of a reading and comes back is not mailed again, and one a
+        # reading could not see is not forgotten; a warning goes as soon as its drive
+        # is read without one.
+        wear_keep=""
+        for id in ${wear_seen} ${wear_now}; do
+            case "${id}" in
+            *:critical)
+                case " $(printf '%s ' ${wear_healthy}) " in
+                *" ${id%:critical} "*) continue ;;
+                esac
+                ;;
+            esac
+            wear_keep="${wear_keep} ${id}"
+        done
+
+        # STAGED IN THE PRIVATE DIRECTORY, on the state's own filesystem, so a run
+        # that ends anywhere before the rename leaves the published state as it was.
+        wear_tmp=${wear_dir}/wear.last
+        printf '%s\n' "${wear_marker}" >"${wear_tmp}"
+        if [ -n "${wear_keep}" ] && { [ -n "${wear_now}" ] || [ "${complete}" = no ]; }; then
+            printf '%s\n' ${wear_keep} | sort -u >>"${wear_tmp}"
+        fi
+
+        # THE WHOLE MAIL IS THE JUDGE'S FILE, read by mail itself: a body that could not
+        # be read fails the redirection, and the run, before anything is sent.
+        # A SUBJECT AN ARGUMENT CAN HOLD: the identifiers while they are few, a count when
+        # they are many, since a subject too long to pass would fail every run's mail.
+        if [ -n "${wear_new}" ]; then
+            wear_subject=${wear_new}
+            if [ "$(printf '%s' "${wear_new}" | wc -c)" -gt 400 ]; then
+                wear_subject=" $(printf '%s\n' ${wear_new} | sed 's/:critical$//' | sort -u | wc -l | tr -d ' ') drives"
+            fi
+            if ! timeout -k 10 120 mail -r {{ billet_alert_from | quote }} -s "billet drive wear on $(hostname):${wear_subject}" {{ billet_alert_email | quote }} <"${wear_dir}/body"; then
+                # A WEAR MAIL THAT FAILED leaves its state unpublished, so the next run
+                # mails it again, and fails the run with the rest.
+                wear_mail_failed=yes
+            fi
+        fi
+
+        if [ -z "${wear_mail_failed}" ]; then
+            mv -fT -- "${wear_tmp}" "${wear_file}"
+        fi
+        set +f
+    fi
+    rm -rf "${wear_dir}"
     trap - EXIT HUP INT TERM
+fi
+
+# A JUDGE THAT COULD NOT JUDGE, OR A MAIL THAT FAILED, FAILS THE RUN, once everything
+# else was done, so the unit says so rather than reading as a healthy hour.
+if [ -n "${wear_failed}" ]; then
+    echo "billet-ceph-health: the drive wear could not be judged" >&2
+fi
+if [ -n "${health_failed}" ]; then
+    echo "billet-ceph-health: the health mail could not be sent; the next run sends it again" >&2
+fi
+if [ -n "${wear_mail_failed}" ]; then
+    echo "billet-ceph-health: the drive wear mail could not be sent; the next run sends it again" >&2
+fi
+if [ -n "${wear_failed}${health_failed}${wear_mail_failed}" ]; then
+    exit 1
 fi

@@ -22,7 +22,8 @@ SELECT lease_id, tier, COALESCE(repo, '') AS repo,
        disruption, result_at, rerun_attempt
   FROM job_history
  WHERE disruption != ''
-   AND disruption IN (CAST(@cause_one AS TEXT), CAST(@cause_two AS TEXT), CAST(@cause_three AS TEXT))
+   AND disruption IN (CAST(@cause_one AS TEXT), CAST(@cause_two AS TEXT), CAST(@cause_three AS TEXT),
+                      CAST(@cause_four AS TEXT))
    AND started_at IS NOT NULL
    AND result != '' AND result != @succeeded
    AND result_at >= @since
@@ -77,7 +78,8 @@ SELECT lease_id, tier, COALESCE(repo, '') AS repo,
  WHERE (github_run_id = @run_id OR (github_run_id = 0 AND run_id = @run_id))
    AND COALESCE(repo, '') = CAST(@repo AS TEXT)
    AND disruption != ''
-   AND disruption IN (CAST(@cause_one AS TEXT), CAST(@cause_two AS TEXT), CAST(@cause_three AS TEXT))
+   AND disruption IN (CAST(@cause_one AS TEXT), CAST(@cause_two AS TEXT), CAST(@cause_three AS TEXT),
+                      CAST(@cause_four AS TEXT))
    AND started_at IS NOT NULL
    AND result != '' AND result != @succeeded
    AND rerun_decision = ''

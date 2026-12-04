@@ -1103,7 +1103,7 @@ func TestADisruptionTokenBilletDoesNotKnowIsRefused(t *testing.T) {
 
 	for _, token := range []Disruption{
 		DisruptionNodeForgotten, DisruptionGuestAbsent, DisruptionReclaimed,
-		DisruptionHeldPastLimit, DisruptionRootPoolFull,
+		DisruptionHeldPastLimit, DisruptionRootPoolFull, DisruptionEgressUnrestored,
 	} {
 		if !token.Valid() {
 			t.Errorf("Disruption(%q).Valid() = false, want true", token)
