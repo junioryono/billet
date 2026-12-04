@@ -2,7 +2,6 @@ package e2e
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,7 +17,6 @@ import (
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/provider/simulated"
 	"github.com/junioryono/billet/internal/workspace"
-	"github.com/junioryono/billet/internal/workspacectl"
 )
 
 const (
@@ -192,18 +190,6 @@ func TestEitherLayerAloneRefusesAnApplicationOfItsImageAlone(t *testing.T) {
 	s := newStack(t, append(workspaceStackOpts(host, gate), withWriteAccess(access))...)
 	stop := s.run(t)
 	defer stop()
-
-	// ADMISSION ALONE.
-	_, err := s.scheduler.Workspaces().BuildGolden(t.Context(), alloc.GoldenBuildRequest{
-		Scope: "acme/test", Image: workspaceImage, VCPU: workspaceVCPU, Memory: workspaceMemory, RequestedBy: "e2e",
-	}, workspacectl.DeclarationRead{})
-	if !errors.Is(err, workspacectl.ErrApplicationUnbuilt) {
-		t.Fatalf("admission of a declaration that reads: %v, want ErrApplicationUnbuilt", err)
-	}
-
-	if goldens, err := s.alloc.Goldens(t.Context(), true, 0); err != nil || len(goldens) != 0 {
-		t.Fatalf("admission's refusal recorded %d goldens (%v)", len(goldens), err)
-	}
 
 	// THE HOLD ALONE, admission bypassed.
 	host.ScriptOlderBuildGuest(true)

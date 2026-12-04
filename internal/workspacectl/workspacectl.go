@@ -1187,11 +1187,10 @@ func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest
 // with; then the repository's own declaration of its golden (#518), read at ref and held to
 // every rule, unless read.Plain says the golden is its image alone, whose declaration is not
 // read and which records no network but the request's (a ref is refused with it). It answers
-// the request with that id for alloc.RequestGoldenBuild to record;
-// a declaration that reads is refused once it is checked (ErrApplicationUnbuilt), since no
-// guest of this release brings an application's stack up, so nothing of one is recorded. An
-// operator's command admits before it opens the ledger, so a refused build opens nothing
-// and a GitHub that is slow to answer holds no ledger.
+// the request with that id, and the application its declaration describes, for
+// alloc.RequestGoldenBuild to record. An operator's command admits before it opens the
+// ledger, so a refused build opens nothing and a GitHub that is slow to answer holds no
+// ledger.
 //
 // THE DECLARATION'S NETWORK IS THE GOLDEN'S DEFAULT unless the request names its own, which
 // replaces it whole; either is held to server.workspaces.network, and so is the build's own
@@ -1270,22 +1269,7 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 		return req, nil
 	}
 
-	admitted, err := admitDeclaration(ctx, cfg, access, req, read.Ref)
-	if err != nil {
-		return alloc.GoldenBuildRequest{}, err
-	}
-
-	// A DECLARATION IS READ AND HELD TO EVERY RULE, AND NOT YET RECORDED: no node of this
-	// release builds an application's stack (#518), and a golden recorded with one could be
-	// built of its image alone by a controller that does not know to refuse it, then publish
-	// as though it held the stack it records. Nothing is recorded, so nothing can be.
-	if admitted.Application != "" {
-		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w: %s's %s at %s reads and is within the configuration; "+
-			"a plain build, which reads no declaration, builds the image alone", alloc.ErrWorkspaceRefused,
-			ErrApplicationUnbuilt, req.Scope, goldenspec.Path, admitted.ApplicationCommit)
-	}
-
-	return admitted, nil
+	return admitDeclaration(ctx, cfg, access, req, read.Ref)
 }
 
 // DeclarationRead is how a golden build reads its repository's declaration (#518). The zero
@@ -1297,12 +1281,6 @@ type DeclarationRead struct {
 	// explicit choice, which a ref is refused with.
 	Plain bool
 }
-
-// ErrApplicationUnbuilt is a golden build whose repository declares an application, which
-// no guest of this release brings up yet (#518): the declaration is read and checked, and
-// the build refused rather than made of the image alone.
-var ErrApplicationUnbuilt = errors.New("the repository declares an application, and no guest of this release " +
-	"brings one up yet")
 
 // admitDeclaration reads the repository's declaration at ref and holds it to the
 // configuration: what the build may reach, and the default network it gives.
