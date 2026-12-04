@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/junioryono/billet/internal/ops/host"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
@@ -39,7 +40,7 @@ func TestEC2CostStatesItsBoundAndSource(t *testing.T) {
 }
 
 func TestRemoteFleetCostStatesItsDeploymentBoundAndScope(t *testing.T) {
-	db, err := state.Open(t.Context(), t.TempDir())
+	db, err := state.Open(t.Context(), ledgertest.Dir(t))
 	if err != nil {
 		t.Fatalf("state.Open: %v", err)
 	}
@@ -90,7 +91,7 @@ func TestRemoteFleetCostStatesItsDeploymentBoundAndScope(t *testing.T) {
 // own coverage is asserted one layer down, and a helper test would stay green with the
 // call deleted from cmdStatus.
 func TestRemoteFleetCostCoversACodeBuildOnlyDeployment(t *testing.T) {
-	db, err := state.Open(t.Context(), t.TempDir())
+	db, err := state.Open(t.Context(), ledgertest.Dir(t))
 	if err != nil {
 		t.Fatalf("state.Open: %v", err)
 	}
@@ -135,7 +136,7 @@ func TestRemoteFleetCostCoversACodeBuildOnlyDeployment(t *testing.T) {
 }
 
 func TestRemoteFleetCostLeavesStatusUsableForARetiredLegacyNode(t *testing.T) {
-	db, err := state.Open(t.Context(), t.TempDir())
+	db, err := state.Open(t.Context(), ledgertest.Dir(t))
 	if err != nil {
 		t.Fatalf("state.Open: %v", err)
 	}
