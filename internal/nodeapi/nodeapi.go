@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 84
+	Version = 85
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1128,6 +1128,20 @@ const (
 	// rollback of the node chose. A node at it refuses a public network naming a list.
 	// MinVersion does not move.
 	VersionWorkspacePublic = 84
+
+	// VersionOwnAddress is the version from which a registration says whether its node
+	// refuses its own public address to every workspace (WorkspaceCapability.OwnAddress,
+	// #1437): it learned one through node.egress.own_address and refuses it, it learns
+	// none, or it learns one and has learned none yet. The answer alone: no address and no
+	// probe URL crosses the wire.
+	//
+	// REPORTED, NEVER REFUSED: below it the plane records the answer unknown, which a
+	// deployment with server.workspaces.network.egress.require_own_address places no
+	// workspace on, and every other deployment places as before. A node that learns its
+	// address sends the field before any version is negotiated, which an older plane's
+	// strict decoder refuses, so such a node is upgraded after its plane; one that learns
+	// none omits it. MinVersion does not move.
+	VersionOwnAddress = 85
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

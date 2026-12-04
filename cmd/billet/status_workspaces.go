@@ -111,3 +111,72 @@ func workspaceStatusLines(open []workspace.Workspace, computes []workspace.Compu
 
 	return lines
 }
+
+// printOwnAddresses says whether each host that runs workspaces refuses its own public address
+// to every one (#1437), as its newest registration said: never the address, which no node
+// sends. Under require_own_address it names every host that is placed no workspace, and why.
+//
+// IT NEVER FAILS THE COMMAND, for the reason printController does not.
+func printOwnAddresses(ctx context.Context, env cli.Env, a *alloc.Allocator, cfg *config.Config) {
+	hosts, err := a.WorkspaceHostOwnAddresses(ctx)
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "own addr  unavailable: %v\n", err)
+
+		return
+	}
+
+	required := cfg != nil && cfg.Server != nil && cfg.Server.Workspaces != nil &&
+		cfg.Server.Workspaces.Network != nil && cfg.Server.Workspaces.Network.RequireOwnAddress
+
+	for _, line := range ownAddressLines(hosts, required) {
+		fmt.Fprintln(env.Stdout, line)
+	}
+}
+
+// ownAddressLines renders what each workspace host said of its own address: nothing when no
+// host refuses one and none is required.
+func ownAddressLines(hosts map[string]string, required bool) []string {
+	refusing := 0
+
+	names := make([]string, 0, len(hosts))
+	for n, said := range hosts {
+		names = append(names, n)
+
+		if said == alloc.OwnAddressYes {
+			refusing++
+		}
+	}
+
+	if refusing == 0 && !required {
+		return nil
+	}
+
+	sort.Strings(names)
+
+	head := fmt.Sprintf("own addr  %d of %d workspace host(s) refuse their own public address to every workspace",
+		refusing, len(hosts))
+	if required {
+		head += "; require_own_address places a workspace on no other"
+	}
+
+	lines := []string{head}
+
+	for _, n := range names {
+		var why string
+
+		switch hosts[n] {
+		case alloc.OwnAddressYes:
+			continue
+		case alloc.OwnAddressNo:
+			why = "learns none (no node.egress.own_address)"
+		case alloc.OwnAddressCouldNotTell:
+			why = "learns one and has learned none yet"
+		default:
+			why = "too old to say"
+		}
+
+		lines = append(lines, fmt.Sprintf("          %-24s %s", n, why))
+	}
+
+	return lines
+}

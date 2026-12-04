@@ -601,7 +601,7 @@ func TestAFirecrackerNodeAssemblesItsNetworkPolicy(t *testing.T) {
 // THE STORAGE PROOF KNOWS THE NODE'S GUEST NETWORKS FROM ITS BRIDGES: both of them, the
 // untrusted one when it is set, and none on a node with no Firecracker block; and the
 // egress host the provider is given is told them, which a unit test of guestBridges
-// alone would not show.
+// alone would not show, and its own addresses (#1437).
 func TestTheEgressHostIsToldTheNodesGuestBridges(t *testing.T) {
 	t.Parallel()
 
@@ -630,7 +630,8 @@ func TestTheEgressHostIsToldTheNodesGuestBridges(t *testing.T) {
 	end := strings.Index(body[max(start, 0):], "\n}\n")
 
 	if start < 0 || end < 0 || !strings.Contains(body[start:start+end],
-		"egress.NewHost(EgressStateDir(cfg), slog.Default(),\n\t\t\tegress.WithGuestBridges(guestBridges(cfg)...))") {
+		"egress.NewHost(EgressStateDir(cfg), slog.Default(),\n\t\t\tegress.WithGuestBridges(guestBridges(cfg)...), "+
+			"egress.WithOwnAddresses(OwnAddresses(cfg))))") {
 		t.Fatal("FirecrackerOptions does not give its egress host the node's guest bridges")
 	}
 }

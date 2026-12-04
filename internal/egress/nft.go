@@ -136,7 +136,7 @@ func execNft(ctx context.Context, bin string, held *os.File, script string, args
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("nft %s: %w: %s", strings.Join(args, " "), err, bounded(stderr.String()))
+		return nil, fmt.Errorf("nft %s: %w: %s", strings.Join(args, " "), err, errorLines(stderr.String()))
 	}
 
 	return stdout.Bytes(), nil
@@ -156,6 +156,25 @@ func nftBinary() string {
 	}
 
 	return "/usr/sbin/nft"
+}
+
+// errorLines is what nft wrote of its error, bounded: each line naming one, never a line of the
+// script it quotes beneath, nor the marks under that, which can name what a guest is refused, its
+// node's own address among it (#1437), as a public guest's list can by the address it leaves out.
+func errorLines(s string) string {
+	var keep []string
+
+	for line := range strings.SplitSeq(s, "\n") {
+		if strings.Contains(line, "Error: ") || strings.HasPrefix(line, "nft: ") {
+			keep = append(keep, line)
+		}
+	}
+
+	if len(keep) == 0 && strings.TrimSpace(s) != "" {
+		return "(nft named no error)"
+	}
+
+	return bounded(strings.Join(keep, "\n"))
 }
 
 func bounded(s string) string {

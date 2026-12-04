@@ -263,6 +263,10 @@ func (p *Plane) WorkspaceCommand(
 		pend.needsForks = true
 	}
 
+	// A WORKSPACE'S START ONLY TO A PROCESS THAT SAID IT REFUSES ITS OWN ADDRESS, where the
+	// deployment requires it (#1437): placement read the process registered then.
+	pend.needsOwnAddress = p.requireOwnAddress && nodeapi.LaunchesWorkspace(kind)
+
 	// A BROWSER SESSION ONLY TO A PROCESS THAT KNOWS ONE (VersionBrowserSessions, #1022):
 	// an older one would ignore its Browser and start nothing it could answer for.
 	if kind == nodeapi.CommandBrowserLaunch {
@@ -578,6 +582,17 @@ func (h *handler) openWorkspaceComputes(w http.ResponseWriter, r *http.Request) 
 // negotiatedWorkspaces is the workspace capability a registration may carry at the
 // version it negotiated: none below VersionWorkspaces, so a pairing that negotiated
 // lower is placed no workspace, whatever it sent.
+// ownAddressSaid is what req says of its node's own address, as negotiated: A REGISTRATION NAMING
+// NO PROCESS NEVER SAYS YES (#1437). It keeps the name's process, and can vouch for nothing that
+// process enforces, so its yes is recorded as could-not-tell, for placement and delivery alike.
+func ownAddressSaid(req nodeapi.RegisterRequest, negotiated nodeapi.WorkspaceCapability) string {
+	if req.Incarnation == "" && negotiated.OwnAddress == nodeapi.OwnAddressRefused {
+		return nodeapi.OwnAddressUnlearned
+	}
+
+	return negotiated.OwnAddress
+}
+
 func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated int) nodeapi.WorkspaceCapability {
 	if capability == nil || negotiated < nodeapi.VersionWorkspaces {
 		return nodeapi.WorkspaceCapability{}
@@ -607,6 +622,18 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 	// SUSPENDING ONLY AT THE WIRE THAT SEALS WHAT IT CAPTURES (VersionSealedSuspends, #514):
 	// below it, a node is taken to suspend nothing, so no generation is written in the clear.
 	out.Suspends = suspends && negotiated >= nodeapi.VersionSealedSuspends
+
+	// THE OWN ADDRESS ONLY AT THE WIRE THAT SAYS IT (VersionOwnAddress, #1437): below it, the
+	// answer is unknown. At it, absent is a node that learns none, and anything but the two
+	// words it sends is one that could not tell.
+	switch {
+	case negotiated < nodeapi.VersionOwnAddress:
+		out.OwnAddress = ""
+	case out.OwnAddress == "":
+		out.OwnAddress = alloc.OwnAddressNo
+	case out.OwnAddress != nodeapi.OwnAddressRefused:
+		out.OwnAddress = nodeapi.OwnAddressUnlearned
+	}
 
 	// HOMES ONLY AT THE WIRE THAT CARRIES THEM (VersionHomes): below it, a node is taken to
 	// attach none, and is never sent one.

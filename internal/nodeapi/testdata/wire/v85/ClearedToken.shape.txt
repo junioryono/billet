@@ -1,0 +1,3 @@
+ClearedToken.fingerprint string
+ClearedToken.revoked tag omitempty
+ClearedToken.revoked bool

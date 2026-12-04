@@ -135,3 +135,42 @@ func TestEveryWorkspaceIsRefusedTheInternalRangesTheHostsNetworksAndTheDenyList(
 		t.Errorf("an IPv6 deny entry answered %v, want refused", err)
 	}
 }
+
+// A PUBLIC ADDRESS IS ONE IN A PUBLIC RANGE, and no other (#1437): IsPublic and PublicRanges
+// agree on every address, and an IPv6 or IPv4-mapped one is never public.
+func TestIsPublicAgreesWithThePublicRanges(t *testing.T) {
+	t.Parallel()
+
+	public, err := PublicRanges(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inPublic := func(a netip.Addr) bool {
+		return slices.ContainsFunc(public, func(p netip.Prefix) bool { return p.Contains(a) })
+	}
+
+	r := rand.New(rand.NewPCG(1437, 1437))
+
+	for range 200000 {
+		var b [4]byte
+		for i := range b {
+			b[i] = byte(r.UintN(256))
+		}
+
+		a := netip.AddrFrom4(b)
+		if IsPublic(a) != inPublic(a) {
+			t.Fatalf("IsPublic(%s) = %v, and the public ranges say %v", a, IsPublic(a), inPublic(a))
+		}
+	}
+
+	for raw, want := range map[string]bool{
+		"1.1.1.1": true, "8.8.8.8": true, "203.0.113.7": false, "10.0.0.1": false, "100.64.0.1": false,
+		"192.168.1.1": false, "169.254.169.254": false, "127.0.0.1": false, "224.0.0.1": false,
+		"255.255.255.255": false, "0.0.0.0": false, "::ffff:1.1.1.1": false, "2606:4700::1111": false,
+	} {
+		if got := IsPublic(netip.MustParseAddr(raw)); got != want {
+			t.Errorf("IsPublic(%s) = %v, want %v", raw, got, want)
+		}
+	}
+}

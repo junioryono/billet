@@ -1,0 +1,21 @@
+-- migration 120: node_own_address
+--
+-- WHETHER A NODE REFUSES ITS OWN PUBLIC ADDRESS TO EVERY WORKSPACE (#1437). A node with
+-- node.egress.own_address asks a probe for the public IPv4 address its connections leave
+-- from and refuses every address it learned to every workspace, so a full workspace on a
+-- node behind a router that hairpins NAT never reaches the router's own address after its
+-- provider changes it. A control plane with server.workspaces.network.egress.
+-- require_own_address places a workspace only on a node whose registration said yes.
+--
+-- own_address is what the node's newest registration said: 'yes' (it learned an address
+-- and refuses it), 'no' (it learns none), or 'could-not-tell' (it learns one and has
+-- learned none yet). '' is unknown: a node too old to say, or one not registered since
+-- this migration, which is never placed a workspace that requires it. It carries no
+-- address: the node's address never reaches the ledger.
+--
+-- Everything between the markers below is PUBLISHED BYTES; the prose is not.
+-- Reformat one tab and every ledger that applied this migration refuses to open.
+
+-- +billet:statement
+ALTER TABLE nodes ADD COLUMN own_address TEXT NOT NULL DEFAULT '' CHECK (own_address IN ('', 'yes', 'no', 'could-not-tell'))
+-- +billet:end

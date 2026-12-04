@@ -17,9 +17,11 @@ import (
 	"github.com/junioryono/billet/internal/workspacenet"
 )
 
-// cidrElements is the prefixes a script adds to key's cidr set, failing when it adds none.
-func cidrElements(t *testing.T, script, key string) []netip.Prefix {
+// cidrElements is the prefixes a script adds to the guest's cidr set, failing when it adds none.
+func cidrElements(t *testing.T, script string) []netip.Prefix {
 	t.Helper()
+
+	key := guestKey
 
 	marker := "add element inet billet_egress_routed cidr_" + key + " { "
 
@@ -142,7 +144,7 @@ func TestAPublicWorkspaceReachesEveryPublicDestinationAndNothingElse(t *testing.
 	}
 
 	script := scriptWith(t, f, "add chain inet billet_egress_routed job_"+guestKey)
-	cidr := cidrElements(t, script, guestKey)
+	cidr := cidrElements(t, script)
 
 	for _, reached := range []string{"1.1.1.1", "8.8.8.8", "140.82.112.3", "45.12.7.127", "45.12.7.192"} {
 		if !covered(cidr, reached) {
@@ -220,7 +222,7 @@ func TestAPublicWorkspacesListFollowsTheHostsNetworks(t *testing.T) {
 
 	before := len(f.allScripts())
 
-	if first := cidrElements(t, scriptWith(t, f, "add chain inet billet_egress_routed job_"+guestKey), guestKey); !covered(first, "45.12.7.140") {
+	if first := cidrElements(t, scriptWith(t, f, "add chain inet billet_egress_routed job_"+guestKey)); !covered(first, "45.12.7.140") {
 		t.Fatal("a public workspace's first list does not reach 45.12.7.140")
 	}
 
@@ -239,7 +241,7 @@ func TestAPublicWorkspacesListFollowsTheHostsNetworks(t *testing.T) {
 		t.Fatal("a sweep after the host joined a network wrote nothing")
 	}
 
-	if now := cidrElements(t, scripts[len(scripts)-1], guestKey); covered(now, "45.12.7.140") ||
+	if now := cidrElements(t, scripts[len(scripts)-1]); covered(now, "45.12.7.140") ||
 		!covered(now, "8.8.8.8") || !strings.Contains(scripts[len(scripts)-1], "flush set inet billet_egress_routed cidr_"+guestKey) {
 		t.Errorf("after the host joined 45.12.7.128/26 the public list was written as %v", now)
 	}
