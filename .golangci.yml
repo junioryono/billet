@@ -751,6 +751,7 @@ linters:
           allow:
             - $gostd
             - github.com/junioryono/billet/internal/durablefile$
+            - github.com/junioryono/billet/internal/regularfile$
 
         # A Firecracker node's root disks as thin volumes over Ceph origins (ADR-033):
         # the thin pool and the Ceph store's origin calls, composed below the
@@ -762,6 +763,9 @@ linters:
           allow:
             - $gostd
             - github.com/junioryono/billet/internal/config$
+            - github.com/junioryono/billet/internal/durablefile$
+            - github.com/junioryono/billet/internal/psi$
+            - github.com/junioryono/billet/internal/regularfile$
             - github.com/junioryono/billet/internal/store/ceph$
             - github.com/junioryono/billet/internal/thinpool$
 

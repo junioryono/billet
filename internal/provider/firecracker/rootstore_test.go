@@ -8,7 +8,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/junioryono/billet/internal/config"
 )
 
 // noClaims fails t if any uid or tap claim is left.
@@ -92,6 +95,83 @@ func TestALaunchRecordsTheStoreItsRootDiskIsMadeIn(t *testing.T) {
 type emptyStoreDisk struct{ *fakeDisk }
 
 func (emptyStoreDisk) RootStoreID(context.Context) (string, error) { return "", nil }
+
+// storeRecordingDisk is a root disk that makes its clone in store, recording it through the
+// launch's callback first (#707); recordedAt is the jail's record when the clone was
+// asked, and recordedDiscards each discard by the jail's record.
+type storeRecordingDisk struct {
+	*fakeDisk
+	store string
+
+	mu               sync.Mutex
+	recordedAt       string
+	recordedDiscards []string
+	jail             func() string
+}
+
+func (d *storeRecordingDisk) CloneRootRecording(
+	ctx context.Context, image, name string, capacity config.ByteSize, record func(string) error,
+) (string, error) {
+	if err := record(d.store); err != nil {
+		return "", err
+	}
+
+	d.mu.Lock()
+	d.recordedAt = d.jail()
+	d.mu.Unlock()
+
+	return d.CloneRoot(ctx, image, name, capacity)
+}
+
+func (d *storeRecordingDisk) DiscardRootRecorded(ctx context.Context, name, recorded string) error {
+	d.mu.Lock()
+	d.recordedDiscards = append(d.recordedDiscards, name+"@"+recorded)
+	d.mu.Unlock()
+
+	return d.DiscardRoot(ctx, name)
+}
+
+// A ROOT DISK MADE ELSEWHERE THAN ITS DISK FIRST NAMED IS RECORDED WHERE IT IS MADE
+// BEFORE IT IS (#707), so a teardown by a node configured since, or by an older
+// binary, discards it there; and a teardown discards by the jail's record.
+func TestALaunchRecordsWhereItsRootDiskIsMadeBeforeIt(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.disk.rootStore, h.disk.rootStoreNow = "thin", "ceph:bbbb/billet-cache"
+	disk := &storeRecordingDisk{fakeDisk: h.disk, store: "ceph:bbbb/billet-cache"}
+	disk.jail = func() string {
+		res, err := resourcesOf(h.p.jailFor(theInstance))
+		if err != nil {
+			return "unreadable: " + err.Error()
+		}
+
+		return res.RootStore
+	}
+	h.p.disk = disk
+
+	h.launch(t)
+
+	disk.mu.Lock()
+	recordedAt := disk.recordedAt
+	disk.mu.Unlock()
+
+	if recordedAt != "ceph:bbbb/billet-cache" {
+		t.Fatalf("when the clone was asked the jail recorded %q, want the store it is made in", recordedAt)
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatal(err)
+	}
+
+	disk.mu.Lock()
+	discards := slices.Clone(disk.recordedDiscards)
+	disk.mu.Unlock()
+
+	if !slices.Equal(discards, []string{theInstance + "@ceph:bbbb/billet-cache"}) {
+		t.Errorf("the teardown discarded %v, want by the jail's record", discards)
+	}
+}
 
 // A ROOT DISK MADE IN ANOTHER STORE IS NOT LET GO OF IN THIS ONE (#1285): a node configured
 // since with another cluster or pool keeps the jail, which names the clone, its capture's
@@ -570,5 +650,88 @@ func TestALinkUnderOneExecutablesDirectoryDoesNotHideTheJail(t *testing.T) {
 	j, found, err := h.p.findJail(theInstance)
 	if err != nil || !found || j.execName != h.p.execName {
 		t.Fatalf("findJail = %+v, %t, %v, want the real jail under %s", j, found, err, h.p.execName)
+	}
+}
+
+// retryingDisk records a store on its first try only, whose generation is gone, and
+// sees what the jail on disk records when its retry is asked.
+type retryingDisk struct {
+	*fakeDisk
+	jail func() string
+
+	mu        sync.Mutex
+	tries     int
+	atRetry   string
+	discarded []string
+}
+
+func (d *retryingDisk) CloneRootRecording(
+	ctx context.Context, image, name string, capacity config.ByteSize, record func(string) error,
+) (string, error) {
+	d.mu.Lock()
+	d.tries++
+	try := d.tries
+	d.mu.Unlock()
+
+	if try == 1 {
+		if err := record("ceph:aaaa/billet-cache"); err != nil {
+			return "", err
+		}
+	} else {
+		d.mu.Lock()
+		d.atRetry = d.jail()
+		d.mu.Unlock()
+	}
+
+	return d.CloneRoot(ctx, image, name, capacity)
+}
+
+func (d *retryingDisk) DiscardRootRecorded(ctx context.Context, name, recorded string) error {
+	d.mu.Lock()
+	d.discarded = append(d.discarded, name+"@"+recorded)
+	d.mu.Unlock()
+
+	return d.DiscardRoot(ctx, name)
+}
+
+// A LAUNCH WHOSE FIRST TRY RECORDED A STORE AND FOUND ITS GENERATION GONE UNDOES THE
+// RECORD BEFORE IT RETRIES (#707): what that try may have left in the store is
+// discarded there, and the jail on disk records its first store again when the retry
+// is asked, so a retry made on the pool is never recorded in the store.
+func TestALaunchUndoesAStoreRecordBeforeItRetries(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.disk.rootStore, h.disk.rootStoreNow = "thin", "ceph:aaaa/billet-cache"
+	h.disk.cloneGone = 1
+	h.disk.resolvedAfter = "ubuntu-2404-x64@g2"
+
+	disk := &retryingDisk{fakeDisk: h.disk}
+	disk.jail = func() string {
+		res, err := resourcesOf(h.p.jailFor(theInstance))
+		if err != nil {
+			return "unreadable: " + err.Error()
+		}
+
+		return res.RootStore
+	}
+	h.p.disk = disk
+
+	spec := aSpec()
+	spec.Image = "ubuntu-2404-x64@verified"
+	h.launchSpec(t, spec)
+
+	disk.mu.Lock()
+	tries, atRetry, discarded := disk.tries, disk.atRetry, slices.Clone(disk.discarded)
+	disk.mu.Unlock()
+
+	if tries != 2 || atRetry != "thin" ||
+		!slices.Equal(discarded, []string{theInstance + "@ceph:aaaa/billet-cache"}) {
+		t.Errorf("after %d tries the jail recorded %q at the retry, and the store was discarded as %v", tries,
+			atRetry, discarded)
+	}
+
+	if res, err := resourcesOf(h.p.jailFor(theInstance)); err != nil || res.RootStore != "thin" {
+		t.Errorf("the launched jail records %q (%v), want the pool", res.RootStore, err)
 	}
 }
