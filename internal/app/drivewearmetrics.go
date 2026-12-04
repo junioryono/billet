@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,7 +31,8 @@ var driveWearFamilies = []metrics.Family{
 		Help: "Each NVMe drive's critical warning bits from its health log, 0 for none. Absent for a drive that " +
 			"cannot be read."},
 	{Name: familyDriveReadable, Labels: []string{"drive"},
-		Help: "1 for each NVMe drive of this host whose health log smartctl read whole, 0 for one it could not."},
+		Help: "1 for each NVMe drive of this host whose health log smartctl read whole, 0 for one it could not; " +
+			"a controller whose identity could not be read is labelled by its kernel name (nvme0)."},
 }
 
 // driveWearTTL is how long a reading of the drives answers a scrape: a drive's wear
@@ -71,40 +75,82 @@ func driveWearSnapshot(
 				return nil, err
 			}
 
+			// A READING THE SCRAPE'S DEADLINE CUT SHORT is none: its drives read as
+			// unreadable for the deadline's sake, not their own, and would be kept so for
+			// a minute.
+			if err := ctx.Err(); err != nil {
+				return nil, fmt.Errorf("the drives were read past the scrape's deadline: %w", err)
+			}
+
 			drives, at, held = fresh, now(), true
 		}
 
 		snap := metrics.Snapshot{}
-		labelled := map[string]bool{}
 
-		for i := range drives {
-			d := &drives[i]
+		for _, d := range byDrive(drives) {
+			label := []string{d.label}
 
-			// A DRIVE THE KERNEL DID NOT NAME has nothing to be labelled by, and one
-			// named twice (two paths to one drive) is reported once.
-			if d.ID == "" || labelled[d.ID] {
-				continue
-			}
-
-			labelled[d.ID] = true
-
-			label := []string{d.ID}
-
-			if d.Err != nil {
+			if !d.read {
 				snap[familyDriveReadable] = append(snap[familyDriveReadable], metrics.Sample{Labels: label, Value: 0})
 
 				continue
 			}
 
 			snap[familyDriveReadable] = append(snap[familyDriveReadable], metrics.Sample{Labels: label, Value: 1})
-			snap[familyDriveWear] = append(snap[familyDriveWear],
-				metrics.Sample{Labels: label, Value: float64(d.PercentageUsed) / 100})
-			snap[familyDriveWritten] = append(snap[familyDriveWritten],
-				metrics.Sample{Labels: label, Value: d.WrittenBytes})
-			snap[familyDriveWarning] = append(snap[familyDriveWarning],
-				metrics.Sample{Labels: label, Value: float64(d.CriticalWarning)})
+			snap[familyDriveWear] = append(snap[familyDriveWear], metrics.Sample{Labels: label, Value: d.wear})
+			snap[familyDriveWritten] = append(snap[familyDriveWritten], metrics.Sample{Labels: label, Value: d.written})
+			snap[familyDriveWarning] = append(snap[familyDriveWarning], metrics.Sample{Labels: label, Value: d.warning})
 		}
 
 		return snap, nil
 	}
+}
+
+// driveSample is one drive as its gauges report it.
+type driveSample struct {
+	label                  string
+	read                   bool
+	wear, written, warning float64
+}
+
+// byDrive is the reading one sample a drive, sorted by label: a drive two controllers
+// reach (two paths to one drive) is read if either read it, at the worst wear and
+// with every warning bit either saw, so an unreadable path never hides a readable one
+// saying it is failing; a controller whose identity could not be read is labelled by
+// its own name, a bounded set, so it is still said to be unreadable.
+func byDrive(drives []drivewear.Drive) []driveSample {
+	samples := map[string]*driveSample{}
+
+	for i := range drives {
+		d := &drives[i]
+
+		label := d.ID
+		if label == "" {
+			label = d.Controller
+		}
+
+		s, ok := samples[label]
+		if !ok {
+			s = &driveSample{label: label}
+			samples[label] = s
+		}
+
+		if d.Err != nil {
+			continue
+		}
+
+		s.read = true
+		s.wear = max(s.wear, float64(d.PercentageUsed)/100)
+		s.written = max(s.written, d.WrittenBytes)
+		s.warning = float64(uint8(s.warning) | uint8(d.CriticalWarning))
+	}
+
+	sorted := make([]driveSample, 0, len(samples))
+	for _, s := range samples {
+		sorted = append(sorted, *s)
+	}
+
+	slices.SortFunc(sorted, func(a, b driveSample) int { return strings.Compare(a.label, b.label) })
+
+	return sorted
 }

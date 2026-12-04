@@ -648,10 +648,7 @@ func checkFirecrackerHost(ctx context.Context, env cli.Env, cfg *config.Config, 
 		return err
 	}
 
-	// THE DRIVES ARE SAID WHATEVER THE POOL'S CHECK FOUND: a pool that failed is when
-	// its drive's health matters most.
-	return errors.Join(checkRootPool(ctx, env, cfg, thinpool.Exec, isRoot(), hostRootPoolOps),
-		checkDriveWear(ctx, env, cfg, isRoot(), hostDriveWearOps))
+	return checkRootPool(ctx, env, cfg, thinpool.Exec, isRoot(), hostRootPoolOps)
 }
 
 // checkEgress says whether this host can enforce a tier's allowlist and record the
