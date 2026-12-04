@@ -125,12 +125,13 @@ func (s *warmServices) UnmarshalJSON(raw []byte) error {
 }
 
 // keysOnce refuses a JSON object that names a key twice, which a decoder reads as its last,
-// or a key not spelled exactly as one of names, which a decoder matches whatever its case.
+// or, given names, a key not spelled exactly as one of them, which a decoder matches
+// whatever its case.
 func keysOnce(raw []byte, names ...string) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 
 	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
-		return errors.New("a warm service's record is not an object")
+		return errors.New("a warm stack's record is not an object")
 	}
 
 	seen := map[string]bool{}
@@ -142,8 +143,8 @@ func keysOnce(raw []byte, names ...string) error {
 		}
 
 		name, ok := key.(string)
-		if !ok || seen[name] || !slices.Contains(names, name) {
-			return errors.New("a warm service's record names a field twice, or one it has not")
+		if !ok || seen[name] || (len(names) > 0 && !slices.Contains(names, name)) {
+			return errors.New("a warm stack's record names a key twice, or one it has not")
 		}
 
 		seen[name] = true
@@ -327,11 +328,20 @@ func (b *Barrier) readStack() (*warmStack, error) {
 		return nil, errors.New("the warm stack's record is past its bound")
 	}
 
-	dec := json.NewDecoder(bytes.NewReader([]byte(raw)))
-	dec.DisallowUnknownFields()
+	// EVERY KEY ONCE AND AS ITS BUILD SPELLS IT, the services' names among them: a decoder
+	// matches a field whatever its case, and keeps the last of two.
+	var top struct {
+		Project  string          `json:"project"`
+		Services json.RawMessage `json:"services"`
+	}
 
-	var s warmStack
-	if err := dec.Decode(&s); err != nil || !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
+	if keysOnce([]byte(raw), "project", "services") != nil || strictJSON([]byte(raw), &top) != nil {
+		return nil, errors.New("the warm stack's record is not one record")
+	}
+
+	s := warmStack{Project: top.Project}
+
+	if keysOnce(top.Services) != nil || json.Unmarshal(top.Services, &s.Services) != nil {
 		return nil, errors.New("the warm stack's record is not one record")
 	}
 
@@ -422,8 +432,12 @@ func (b *Barrier) stackLabels(ctx context.Context, s *warmStack) error {
 }
 
 // KeepBound bounds what an application's build's claim waits for its kept warm containers
-// to be read (KeepWarm), well within the exchange's bound on its node.
-const KeepBound = 3 * time.Second
+// to be read (KeepWarm), well within the exchange's bound on its node; keepPoll is how
+// often a read that failed is made again within it.
+const (
+	KeepBound = 3 * time.Second
+	keepPoll  = 250 * time.Millisecond
+)
 
 // KeepWarm records each kept warm container's init, by its pid and its start, as an
 // application's golden is about to be captured (#518): asked as its build's guest answers
@@ -454,27 +468,55 @@ func (b *Barrier) KeepWarm(ctx context.Context) error {
 		}
 	}
 
-	captured := map[string]heldInit{}
+	// READ AGAIN WITHIN ITS BOUND, its own whatever its caller's: a claim refused fails its
+	// build for good, so one dockerd was slow to answer is asked again, and only one that
+	// never reads whole is refused.
+	ctx, cancel := context.WithTimeout(ctx, KeepBound)
+	defer cancel()
 
-	if len(kept) > 0 {
-		answers, err := b.inspect(ctx, kept)
-		if err != nil {
+	for {
+		captured, err := b.keptInits(ctx, kept)
+		if err == nil {
+			b.captured = captured
+
+			return nil
+		}
+
+		if ctx.Err() != nil {
 			return err
 		}
 
-		for i, c := range kept {
-			init, ok, err := b.statOf(answers[i].pid)
-			if !answers[i].running || err != nil || !ok {
-				return fmt.Errorf("the kept warm container of %s has no process to keep", c.service)
-			}
+		b.sleep(keepPoll)
 
-			captured[c.id] = heldInit{pid: answers[i].pid, start: init.start}
+		if ctx.Err() != nil {
+			return err
 		}
 	}
+}
 
-	b.captured = captured
+// keptInits reads each kept container's init, by its pid and its start, once.
+func (b *Barrier) keptInits(ctx context.Context, kept []warmContainer) (map[string]heldInit, error) {
+	captured := map[string]heldInit{}
 
-	return nil
+	if len(kept) == 0 {
+		return captured, nil
+	}
+
+	answers, err := b.inspect(ctx, kept)
+	if err != nil {
+		return nil, err
+	}
+
+	for i, c := range kept {
+		init, ok, err := b.statOf(answers[i].pid)
+		if !answers[i].running || err != nil || !ok {
+			return nil, fmt.Errorf("the kept warm container of %s has no process to keep", c.service)
+		}
+
+		captured[c.id] = heldInit{pid: answers[i].pid, start: init.start}
+	}
+
+	return captured, nil
 }
 
 // inspected is what the barrier reads of a container from dockerd.

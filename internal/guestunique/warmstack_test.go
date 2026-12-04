@@ -563,6 +563,12 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 			`"],"health":{"kind":"http","url":""}}}}`,
 		"a service's field unknown": `{"project":"app","services":{"db":{"containers":["` + dbID + `"]` + compose +
 			`,"extra":1}}}`,
+		"a service named twice": `{"project":"app","services":{"db":{"containers":["` + dbID + `"]` + compose +
+			`},"db":{"containers":["` + dbID + `"]` + compose + `,"keep_process":true}}}`,
+		"the project in another case": `{"Project":"app","services":{"db":{"containers":["` + dbID + `"]` +
+			compose + `}}}`,
+		"the services in another case": `{"project":"app","Services":{"db":{"containers":["` + dbID + `"]` +
+			compose + `}}}`,
 		"a check's field in another case": `{"project":"app","services":{"db":{"containers":["` + dbID +
 			`"],"health":{"kind":"tcp","Kind":"compose"}}}}`,
 		"a service's field in another case": `{"project":"app","services":{"db":{"Containers":["` + dbID + `"]` +
@@ -931,6 +937,13 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsProved(t *testing.T) {
 	// A KEPT CONTAINER dockerd PAUSED, which it reports running: frozen is not running.
 	paused := newWarmGuest(t)
 	paused.b.CarryStack(stackAt, paused.probe)
+
+	// CAPTURED RUNNING, AND PAUSED SINCE: the refusal is the pause's, not a capture's.
+	if err := paused.b.KeepWarm(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	paused.uncaptured = true
 	paused.containers[cacheID].paused = true
 	paused.containers[cacheID].running = false
 
@@ -972,6 +985,30 @@ func TestWhatAGoldenKeepsIsRecordedAsItIsClaimed(t *testing.T) {
 		"its process gone": func(c *warmContainerAt) { c.pid = 9999 },
 		"not running":      func(c *warmContainerAt) { c.running = false },
 	} {
+		// A READ DOCKERD WAS SLOW TO ANSWER is made again within the bound: the claim it decides
+		// fails its build for good.
+		slow := newWarmGuest(t)
+		slow.b.CarryStack(stackAt, slow.probe)
+
+		slowAsks := 0
+		slowOutput := slow.b.output
+		slow.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
+			if name == "docker" && args[0] == "inspect" {
+				slowAsks++
+
+				if slowAsks == 1 {
+					return "", errors.New("dockerd did not answer")
+				}
+			}
+
+			return slowOutput(ctx, bound, name, args...)
+		}
+
+		if err := slow.b.KeepWarm(t.Context()); err != nil || slowAsks != 2 || len(slow.b.captured) != 1 {
+			t.Errorf("a read dockerd was slow to answer: KeepWarm = %v after %d asks recording %+v, want it recorded "+
+				"after 2", err, slowAsks, slow.b.captured)
+		}
+
 		gone := newWarmGuest(t)
 		gone.b.CarryStack(stackAt, gone.probe)
 
