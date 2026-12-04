@@ -7,6 +7,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 )
 
 // `billet status` REPORTS A RUNNING LEASE WHOSE NODE PROCESS WAS REPLACED.
@@ -16,7 +17,7 @@ import (
 // other line: without this section the slot it takes is visible and nothing
 // says why.
 func TestStatusReportsARunningLeaseWhoseHolderWasReplaced(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := ledgertest.Dir(t)
 	cfgPath := writeCAConfig(t, stateDir)
 	ctx := t.Context()
 

@@ -51,13 +51,6 @@
       "key": ""
     }
   },
-  "application": {
-    "declaration": "",
-    "commit": "",
-    "digest": "",
-    "repository": "",
-    "repository_id": 0
-  },
   "clone": {
     "ref": ""
   },

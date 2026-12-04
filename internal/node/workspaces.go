@@ -634,6 +634,12 @@ func (r *Runner) goldenCapture(ctx context.Context, cmd nodeapi.WorkspaceCommand
 	if err == nil || errors.Is(err, provider.ErrGoldenNotDurable) {
 		wire := wireSnapshotEvidence(ev)
 		out.Evidence = &wire
+
+		// WHAT THE GENERATION CARRIES, beside its evidence (#1230).
+		if ev.Components != nil {
+			components := append([]string{}, *ev.Components...)
+			out.GoldenComponents = &components
+		}
 	}
 
 	if err != nil {
@@ -793,6 +799,7 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 		PreviewPorts: slices.Clone(cmd.Network.PreviewPorts),
 		Deliveries:   deliveries,
 		Name:         cmd.Name, AgentConversation: cmd.AgentConversation, AgentResume: cmd.AgentResume,
+		AgentPrompt: cmd.AgentPrompt, AgentPermissionMode: cmd.AgentPermissionMode,
 		Fork: fork,
 	}
 
@@ -1060,11 +1067,18 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		return err
 	}
 
-	if _, err := host.ResumeWorkspace(ctx, spec,
-		providerGenerationEvidence(*cmd.GenerationEvidence)); err != nil {
+	resumed, err := host.ResumeWorkspace(ctx, spec, providerGenerationEvidence(*cmd.GenerationEvidence))
+	if err != nil {
 		out.NothingStarted = r.nothingStarted(ctx, name)
 
 		return fmt.Errorf("resume workspace %s: %w", cmd.Workspace, err)
+	}
+
+	// WHAT BECAME OF ITS TOKEN AND ITS SET, as a launch answers it (#1380): a guest that
+	// holds no token is said, never taken as one that took it.
+	if resumed != nil {
+		secretsResult(resumed.Secrets, out)
+		out.TokenUnsupported = resumed.TokenUnsupported
 	}
 
 	return nil
@@ -1695,6 +1709,17 @@ func (r *Runner) checkStart(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceComma
 
 	if cmd.AgentResume && cmd.AgentConversation == "" {
 		return errors.New("the command resumes a conversation it does not name")
+	}
+
+	// WHAT A SCHEDULED RUN'S AGENT IS ASKED, ONLY ON A CREATE'S LAUNCH THAT BEGINS ITS
+	// CONVERSATION (#1321): a fork's or a resume's agent was asked nothing.
+	if (cmd.AgentPrompt != "" || cmd.AgentPermissionMode != "") && kind != nodeapi.CommandWorkspaceLaunch {
+		return fmt.Errorf("the %s names an agent's prompt, which only a workspace's launch does", kind)
+	}
+
+	if err := nodeapi.CheckAgentTask(cmd.AgentConversation, cmd.AgentResume, cmd.AgentPrompt,
+		cmd.AgentPermissionMode); err != nil {
+		return err
 	}
 
 	if home != nil {

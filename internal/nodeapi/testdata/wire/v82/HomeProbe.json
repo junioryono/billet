@@ -1,0 +1,16 @@
+{
+  "efs": {
+    "file_system": "HomeProbe.efs.file_system",
+    "region": "HomeProbe.efs.region",
+    "access_point": "HomeProbe.efs.access_point",
+    "access_point_arn": "HomeProbe.efs.access_point_arn",
+    "mount_targets": [
+      "HomeProbe.efs.mount_targets[0]"
+    ],
+    "uid": 1985244572,
+    "access_key_id": "HomeProbe.efs.access_key_id",
+    "secret_access_key": "HomeProbe.efs.secret_access_key",
+    "session_token": "HomeProbe.efs.session_token",
+    "expires_at": "2044-03-05T08:55:32Z"
+  }
+}

@@ -42,7 +42,7 @@ type ownerStack struct {
 	host *simulated.Host
 }
 
-func newOwnerStack(t *testing.T) *ownerStack {
+func newOwnerStack(t *testing.T, extra ...stackOpt) *ownerStack {
 	t.Helper()
 
 	gh := newSignInGitHub(t, "acme/test")
@@ -78,8 +78,8 @@ func newOwnerStack(t *testing.T) *ownerStack {
 				Tokens: &config.EdgeTokensConfig{}}
 		}))
 
-	return &ownerStack{stack: newStack(t, opts...), gh: gh, origin: origin, certPath: certPath, pool: pool,
-		host: host}
+	return &ownerStack{stack: newStack(t, append(opts, extra...)...), gh: gh, origin: origin, certPath: certPath,
+		pool: pool, host: host}
 }
 
 func (o *ownerStack) browser(t *testing.T) *browser {

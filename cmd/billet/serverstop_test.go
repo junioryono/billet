@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -424,13 +425,15 @@ func TestAControlPlaneFencedDuringStartupExitsNonZero(t *testing.T) {
 
 // A PROBE THAT CANNOT SAY IT IS READY SAYS WHAT ITS OPEN MIGRATED. A probe
 // opens the candidate's ledger the way a control plane does, and on a ledger
-// nothing has migrated the open creates the schema; the probe's failure is its
-// verdict, and it still has to say what it left behind.
+// behind the binary the open migrates it; the probe's failure is its verdict, and
+// it still has to say what it left behind. (One migration behind, not empty: the
+// whole set from empty missed the production startup budget under the race gate,
+// #1440.)
 func TestAProbeThatCannotReportReadinessSaysWhatItsOpenMigrated(t *testing.T) {
 	t.Parallel()
 
 	cfg := stopTestConfig(t)
-	cfg.Server.IdentityDir = t.TempDir()
+	cfg.Server.IdentityDir = ledgertest.DirOneBehind(t)
 
 	socket := filepath.Join(t.TempDir(), "no-such-notify.sock")
 	env := cli.Env{Stdout: io.Discard, Stderr: io.Discard, Getenv: func(name string) string {
@@ -453,15 +456,17 @@ func TestAProbeThatCannotReportReadinessSaysWhatItsOpenMigrated(t *testing.T) {
 	}
 
 	moved, ok := errors.AsType[*state.SchemaMoved](err)
-	if !ok || moved.From != 0 || moved.To != state.LatestSchemaVersion() {
+	if !ok || moved.Unknown || moved.From != state.LatestSchemaVersion()-1 || moved.To != state.LatestSchemaVersion() {
 		t.Errorf("a probe that could not report readiness does not say what its open migrated: %v", err)
 	}
 }
 
 // A FAILURE BETWEEN THE OPEN AND THE CLAIM SAYS WHAT THE OPEN MIGRATED. The
-// metrics endpoint is bound between the two, and on a ledger nothing has
-// migrated yet the open has just created the whole schema: a process that then
-// cannot bind its port has left that behind, and the exit has to say so.
+// metrics endpoint is bound between the two, and on a ledger behind the binary
+// the open has just migrated it: a process that then cannot bind its port has
+// left that behind, and the exit has to say so. (One migration behind, not
+// empty: the whole set from empty missed the production startup budget under
+// the race gate, #1440.)
 func TestAFailureBeforeTheClaimSaysWhatTheOpenMigrated(t *testing.T) {
 	t.Parallel()
 
@@ -473,7 +478,7 @@ func TestAFailureBeforeTheClaimSaysWhatTheOpenMigrated(t *testing.T) {
 	t.Cleanup(func() { _ = taken.Close() })
 
 	cfg := stopTestConfig(t)
-	cfg.Server.IdentityDir = t.TempDir()
+	cfg.Server.IdentityDir = ledgertest.DirOneBehind(t)
 	cfg.Server.Metrics = &config.MetricsConfig{Listen: taken.Addr().String()}
 
 	run := stopTestRun(t, t.Context(), cfg, stopHooks{})
@@ -481,8 +486,13 @@ func TestAFailureBeforeTheClaimSaysWhatTheOpenMigrated(t *testing.T) {
 		t.Fatal("a control plane whose metrics port was taken started")
 	}
 
+	// THE BIND'S OWN FAILURE, not an open that failed before it was asked.
+	if !errors.Is(run.exit, syscall.EADDRINUSE) {
+		t.Errorf("a control plane whose metrics port was taken ended for another reason: %v", run.exit)
+	}
+
 	moved, ok := errors.AsType[*state.SchemaMoved](run.exit)
-	if !ok || moved.From != 0 || moved.To != state.LatestSchemaVersion() {
+	if !ok || moved.Unknown || moved.From != state.LatestSchemaVersion()-1 || moved.To != state.LatestSchemaVersion() {
 		t.Errorf("a failure between the open and the claim does not say what the open migrated: %v", run.exit)
 	}
 }

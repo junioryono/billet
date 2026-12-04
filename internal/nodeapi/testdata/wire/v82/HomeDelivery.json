@@ -1,0 +1,31 @@
+{
+  "backend": "HomeDelivery.backend",
+  "owner": {
+    "org": 1020653401,
+    "user": 802271001
+  },
+  "efs": {
+    "file_system": "HomeDelivery.efs.file_system",
+    "region": "HomeDelivery.efs.region",
+    "access_point": "HomeDelivery.efs.access_point",
+    "access_point_arn": "HomeDelivery.efs.access_point_arn",
+    "mount_targets": [
+      "HomeDelivery.efs.mount_targets[0]"
+    ],
+    "uid": 1982182754,
+    "access_key_id": "HomeDelivery.efs.access_key_id",
+    "secret_access_key": "HomeDelivery.efs.secret_access_key",
+    "session_token": "HomeDelivery.efs.session_token",
+    "expires_at": "2050-03-29T06:50:58Z"
+  },
+  "ceph": {
+    "fsid": "HomeDelivery.ceph.fsid",
+    "monitors": [
+      "HomeDelivery.ceph.monitors[0]"
+    ],
+    "fs": "HomeDelivery.ceph.fs",
+    "path": "HomeDelivery.ceph.path",
+    "entity": "HomeDelivery.ceph.entity",
+    "key": "HomeDelivery.ceph.key"
+  }
+}

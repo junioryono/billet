@@ -26,21 +26,6 @@ CommandResult.log.lines[].at_ms int64
 CommandResult.log.lines[].text string
 CommandResult.workspace tag omitempty
 CommandResult.workspace pointer
-CommandResult.workspace.hold tag omitempty
-CommandResult.workspace.hold pointer
-CommandResult.workspace.hold.state string
-CommandResult.workspace.hold.reason tag omitempty
-CommandResult.workspace.hold.reason string
-CommandResult.workspace.hold.commit tag omitempty
-CommandResult.workspace.hold.commit string
-CommandResult.workspace.hold.digest tag omitempty
-CommandResult.workspace.hold.digest string
-CommandResult.workspace.hold.token_held tag omitempty
-CommandResult.workspace.hold.token_held bool
-CommandResult.workspace.hold.tokens tag omitempty
-CommandResult.workspace.hold.tokens slice
-CommandResult.workspace.hold.tokens[].fingerprint string
-CommandResult.workspace.hold.tokens[].expires_at time
 CommandResult.workspace.stopped tag omitempty
 CommandResult.workspace.stopped bool
 CommandResult.workspace.nothing_started tag omitempty

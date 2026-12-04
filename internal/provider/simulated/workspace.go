@@ -359,6 +359,7 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 		r.previewURLs = slices.Clone(spec.Workspace.PreviewURLs)
 		r.repository = spec.Workspace.Repository
 		r.conversation, r.resume = spec.Workspace.AgentConversation, spec.Workspace.AgentResume
+		r.prompt, r.permissionMode = spec.Workspace.AgentPrompt, spec.Workspace.AgentPermissionMode
 
 		if tok := deliveredToken(spec); tok != nil {
 			p.host.installLocked(r, tok, tokenByStart)
@@ -959,6 +960,21 @@ func (h *Host) AgentStart(workspace string) (string, bool, bool) {
 	}
 
 	return "", false, false
+}
+
+// AgentTask is what the running VMM of workspace asked its agent when its conversation
+// began, and how it asks for permissions (#1321); found is whether one runs.
+func (h *Host) AgentTask(workspace string) (string, string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	for _, r := range h.instances {
+		if r.workload == provider.WorkloadWorkspace && r.workspace == workspace {
+			return r.prompt, r.permissionMode, true
+		}
+	}
+
+	return "", "", false
 }
 
 // PreviewURLs is what the guest of the running VMM of workspace was told its preview

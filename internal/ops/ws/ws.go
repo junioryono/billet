@@ -31,7 +31,7 @@ import (
 // Run is `billet ws`.
 func Run(ctx context.Context, env cli.Env, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: billet ws login|logout|ls|show|new|fork|suspend|resume|rm|attach|share|unshare; " +
+		return errors.New("usage: billet ws login|logout|ls|show|new|fork|suspend|resume|rm|attach|share|unshare|schedule; " +
 			"`billet ws <command> -h` says more")
 	}
 
@@ -60,10 +60,12 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 		return share(ctx, env, args[1:])
 	case "unshare":
 		return unshare(ctx, env, args[1:])
+	case "schedule", "schedules":
+		return schedule(ctx, env, args[1:])
 	}
 
 	return fmt.Errorf("unknown ws command %q; try login, logout, ls, show, new, fork, suspend, resume, rm, attach, "+
-		"share or unshare", args[0])
+		"share, unshare or schedule", args[0])
 }
 
 // common is the flags every command after login takes.

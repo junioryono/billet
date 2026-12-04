@@ -23,6 +23,7 @@ import (
 	"github.com/junioryono/billet/internal/provider/firecracker"
 	"github.com/junioryono/billet/internal/releasesource"
 	"github.com/junioryono/billet/internal/rollout"
+	"github.com/junioryono/billet/internal/schedulectl"
 	"github.com/junioryono/billet/internal/server"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/supervise"
@@ -96,6 +97,8 @@ type Steering struct {
 	Workspaces []workspacectl.Option
 	// Browsers are options for the browser session controller (#1022).
 	Browsers []browserctl.Option
+	// Schedules are options for the schedule controller (#1321).
+	Schedules []schedulectl.Option
 }
 
 // ControlPlane is a control plane opened and not yet this deployment's
@@ -770,6 +773,19 @@ func (c *Controller) Schedule(
 		}
 
 		c.loops.Background("browser sessions", browsers.Run)
+	}
+
+	// AND THE SCHEDULES (#1321), on a loop of their own: only the controller fires a slot
+	// and carries a run, since two would each fire it; a dry run fires none, and a control
+	// plane that runs no workspaces has no schedule to fire.
+	if workspaces != nil && cp.cfg.Server != nil && cp.cfg.Server.Workspaces != nil {
+		schedules, err := newScheduleController(cp.cfg, cp.allocator, wire.nodes, workspaces.Requests,
+			cp.steering.Schedules...)
+		if err != nil {
+			return nil, err
+		}
+
+		c.loops.Background("schedules", schedules.Run)
 	}
 
 	// THE REMOTE PLANE DRIVES ALL COMPUTE, and it is the only thing that can. A

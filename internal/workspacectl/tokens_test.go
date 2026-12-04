@@ -522,3 +522,95 @@ func TestAStartAskedAgainForAGuestHoldingNoTokenIsStillMinted(t *testing.T) {
 			"mint asked, and the start waiting on it", len(deliveries), ready, access.mints)
 	}
 }
+
+// A CAPTURE'S COMPONENTS ARE RECORDED AS THIS BILLET KNOWS THEM (#1230): a node that named none
+// records none, and so does one naming any name this build does not know, never the list read
+// past it and never refusing the golden's record.
+func TestACapturesComponentsAreThoseThisBilletKnows(t *testing.T) {
+	t.Parallel()
+
+	if got := knownComponents(nil); got != nil {
+		t.Errorf("a capture that named none recorded %v", got)
+	}
+
+	named := []string{"codex", "claude-code"}
+	if got := knownComponents(&named); got == nil ||
+		!slices.Equal(*got, []config.ImageComponent{config.ComponentCodex, config.ComponentClaudeCode}) {
+		t.Errorf("a capture naming %v recorded %v", named, got)
+	}
+
+	// ONE NAME THIS BILLET DOES NOT KNOW: none recorded, never the list read past it.
+	unknown := []string{"codex", "gemini", "claude-code"}
+	if got := knownComponents(&unknown); got != nil {
+		t.Errorf("a capture naming %v recorded %v, want none", unknown, *got)
+	}
+
+	empty := []string{}
+	if got := knownComponents(&empty); got == nil || len(*got) != 0 {
+		t.Errorf("a capture naming nothing recorded %v, want an empty list, not none", got)
+	}
+}
+
+// refusingMints answers every mint with GitHub's refusal of the owner.
+type refusingMints struct{ revokingAccess }
+
+func (*refusingMints) Mint(context.Context, workspace.Workspace) (github.RepositoryToken, error) {
+	return github.RepositoryToken{}, fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess)
+}
+
+// A REFUSAL A MINT LEARNS OWES ITS REMOVAL FROM THEN ON (#1380): a start's mint refused while
+// no renewal reaches its compute records the debt itself, so a later answer GitHub does not
+// give, which clears the refusal, leaves the removal owed.
+func TestARefusalAMintLearnsOwesItsRemoval(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	c := &Controller{Requests: &Requests{access: &refusingMints{}}, log: slog.New(slog.DiscardHandler),
+		now: func() time.Time { return now }, tokens: map[string]*computeTokens{}}
+
+	// THE LEDGER ALREADY SAYS SO, so recording it writes nothing.
+	ws := workspace.Workspace{ID: "ws-1", Repository: "acme/web", OwnerID: 1, OrganisationID: 2, RepositoryID: 3,
+		TokenRefusal: workspace.TokenNoWriteAccess}
+	cmp := workspace.Compute{ID: "c1", WorkspaceID: ws.ID}
+	st := c.tokensOf(cmp.ID)
+
+	// AN EARLIER PROOF THE REFUSAL ENDS: its cadence must not hold the next proof back.
+	st.provedAt = now.Add(-time.Minute)
+
+	if _, outcome := c.mint(t.Context(), ws, cmp, st); outcome != mintRefused {
+		t.Fatalf("a refused mint answered %v, want refused", outcome)
+	}
+
+	if !st.refused || !st.withdrawOwed || st.owedFromLedger {
+		t.Errorf("a refused mint left refused %t, withdrawOwed %t, owedFromLedger %t; want the removal owed on "+
+			"this process's own word", st.refused, st.withdrawOwed, st.owedFromLedger)
+	}
+
+	if !st.provedAt.IsZero() {
+		t.Errorf("a refused mint left the earlier proof's time %s standing", st.provedAt)
+	}
+}
+
+// A GUEST THAT HOLDS NO TOKEN KEEPS THE MINT'S OWN PROOF TIME (#1380): its owner was proved
+// when the token was minted, which the mint recorded, so a token minted at the node's answer's
+// very moment is no reason to prove the owner again at once.
+func TestAGuestThatHoldsNoTokenKeepsItsMintsProofTime(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	c := &Controller{Requests: &Requests{access: &revokingAccess{}}, log: slog.New(slog.DiscardHandler),
+		now: func() time.Time { return now }, tokens: map[string]*computeTokens{}}
+
+	ws := workspace.Workspace{ID: "ws-1", Repository: "acme/web", OwnerID: 1, OrganisationID: 2, RepositoryID: 3}
+	cmp := workspace.Compute{ID: "c1", WorkspaceID: ws.ID}
+	st := c.tokensOf(cmp.ID)
+	st.provedAt = now
+	st.live = []liveToken{{tok: github.NewRepositoryToken("ghs_minted", now.Add(time.Hour), 3, "acme/web")}}
+
+	c.tokenUnheld(t.Context(), ws, cmp, st)
+
+	if !st.provedAt.Equal(now) || !st.tokenUnsupported {
+		t.Errorf("a guest that holds no token left proof time %s (unsupported %t), want the mint's %s",
+			st.provedAt, st.tokenUnsupported, now)
+	}
+}

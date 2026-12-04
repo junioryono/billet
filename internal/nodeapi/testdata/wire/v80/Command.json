@@ -269,6 +269,8 @@
     "name": "Command.workspace.name",
     "agent_conversation": "Command.workspace.agent_conversation",
     "agent_resume": true,
+    "agent_prompt": "Command.workspace.agent_prompt",
+    "agent_permission_mode": "Command.workspace.agent_permission_mode",
     "home": {
       "backend": "Command.workspace.home.backend",
       "owner": {
@@ -300,19 +302,6 @@
         "key": "Command.workspace.home.ceph.key"
       }
     },
-    "application": {
-      "declaration": "Command.workspace.application.declaration",
-      "commit": "Command.workspace.application.commit",
-      "digest": "Command.workspace.application.digest",
-      "repository": "Command.workspace.application.repository",
-      "repository_id": 699083057
-    },
-    "cleared_tokens": [
-      {
-        "fingerprint": "Command.workspace.cleared_tokens[0].fingerprint",
-        "revoked": true
-      }
-    ],
     "clone": {
       "ref": "Command.workspace.clone.ref"
     },

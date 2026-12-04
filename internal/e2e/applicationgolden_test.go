@@ -196,7 +196,7 @@ func TestEitherLayerAloneRefusesAnApplicationOfItsImageAlone(t *testing.T) {
 	// ADMISSION ALONE.
 	_, err := s.scheduler.Workspaces().BuildGolden(t.Context(), alloc.GoldenBuildRequest{
 		Scope: "acme/test", Image: workspaceImage, VCPU: workspaceVCPU, Memory: workspaceMemory, RequestedBy: "e2e",
-	}, "")
+	}, workspacectl.DeclarationRead{})
 	if !errors.Is(err, workspacectl.ErrApplicationUnbuilt) {
 		t.Fatalf("admission of a declaration that reads: %v, want ErrApplicationUnbuilt", err)
 	}

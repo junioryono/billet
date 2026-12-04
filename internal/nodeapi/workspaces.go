@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/goldenspec"
@@ -249,6 +250,14 @@ type WorkspaceCommand struct {
 	Name              string `json:"name,omitempty"`
 	AgentConversation string `json:"agent_conversation,omitempty"`
 	AgentResume       bool   `json:"agent_resume,omitempty"`
+	// AgentPrompt is what a scheduled workspace's agent is asked to do when its
+	// conversation begins (VersionAgentPrompt, #1321), and AgentPermissionMode how it asks
+	// for a tool's permission, empty for Claude Code's own default. Only a create's launch
+	// carries them, beside a conversation it begins, never a resume's: a conversation is
+	// asked once (CheckAgentTask). The prompt is the owner's words, never a credential, and
+	// never logged whole.
+	AgentPrompt         string `json:"agent_prompt,omitempty"`
+	AgentPermissionMode string `json:"agent_permission_mode,omitempty"`
 	// Home is the home a destroy's or a removal's node lets go of once the VMM is proved
 	// gone, from VersionHomes: its backend, its owner and, for EFS, its access point, never
 	// a credential (HomeDelivery.CheckNamed). On a destroy or a removal without discard only.
@@ -1157,8 +1166,12 @@ type WorkspaceResult struct {
 	Found   bool `json:"found,omitempty"`
 	Running bool `json:"running,omitempty"`
 	// Evidence is a capture's, and Generation a suspend's.
-	Evidence   *SnapshotEvidence   `json:"evidence,omitempty"`
-	Generation *GenerationEvidence `json:"generation,omitempty"`
+	Evidence *SnapshotEvidence `json:"evidence,omitempty"`
+	// GoldenComponents, from VersionGoldenComponents, is a capture's: the image components
+	// billet installed into the generation the golden's builder booted, as the node read them
+	// from the store (#1230). nil says nothing (a node that could not tell, or an older one).
+	GoldenComponents *[]string           `json:"golden_components,omitempty"`
+	Generation       *GenerationEvidence `json:"generation,omitempty"`
 	// ViewSnap is a view's snapshot.
 	ViewSnap string `json:"view_snap,omitempty"`
 	// Fingerprint is a host's for the image asked.
@@ -1490,6 +1503,41 @@ func (h GoldenHold) Check() error {
 		// NOTHING OF IT IS QUOTED: a poll that carried the build's token is answered with
 		// this, so a state a node got wrong may be anything it held.
 		return errors.New("a golden build's hold answered a state nothing defines")
+	}
+
+	return nil
+}
+
+// MaxAgentPrompt bounds a scheduled workspace's prompt on the wire (#1321): it rides the
+// launch into the guest's metadata beside every other key.
+const MaxAgentPrompt = 8 << 10
+
+// The permission modes a launch may name for its agent, Claude Code's own words; empty is
+// Claude Code's default, which a launch never names.
+const (
+	AgentAcceptEdits = "acceptEdits"
+	AgentBypass      = "bypassPermissions"
+)
+
+// CheckAgentTask says a command's prompt and permission mode are ones a launch may carry:
+// a prompt within MaxAgentPrompt, UTF-8, without a NUL; a mode of the closed set, named only
+// beside a prompt; and either only beside a conversation the launch begins, never resumes.
+// Its words quote neither.
+func CheckAgentTask(conversation string, resume bool, prompt, mode string) error {
+	switch {
+	case prompt == "" && mode == "":
+		return nil
+	case prompt == "":
+		return errors.New("nodeapi: an agent's permission mode is named only beside its prompt")
+	case conversation == "" || resume:
+		return errors.New("nodeapi: an agent's prompt begins a conversation the launch names, never a resumed one")
+	case len(prompt) > MaxAgentPrompt:
+		return fmt.Errorf("nodeapi: an agent's prompt is at most %d bytes, and this one is %d", MaxAgentPrompt,
+			len(prompt))
+	case !utf8.ValidString(prompt) || strings.ContainsRune(prompt, 0):
+		return errors.New("nodeapi: an agent's prompt is UTF-8 with no NUL")
+	case mode != "" && mode != AgentAcceptEdits && mode != AgentBypass:
+		return errors.New("nodeapi: an agent's permission mode is acceptEdits or bypassPermissions, or none")
 	}
 
 	return nil

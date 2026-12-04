@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -56,6 +57,19 @@ func (r *renamedAccess) Mint(ctx context.Context, ws workspace.Workspace) (githu
 	}
 
 	return r.grantedAccess.Mint(ctx, ws)
+}
+
+// ProveOwner refuses as a mint does while refuse is set: a proof without a token is GitHub's
+// same word (#1380).
+func (r *renamedAccess) ProveOwner(context.Context, string, alloc.ProvedOwner) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.refuse {
+		return fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess)
+	}
+
+	return nil
 }
 
 func (r *renamedAccess) minted(id string) int {
@@ -625,20 +639,36 @@ func TestAPlacedResumeWaitsForItsHostsProcess(t *testing.T) {
 	}
 }
 
-// A TAKEN RESUME GITHUB THEN REFUSES A TOKEN IS STOPPED, ONLY THROUGH A PROCESS THAT CAN BE
-// TOLD (#1037): its launch's answer lost, its token due again and refused, it is stopped
-// through a process at ResumeWire, which can let go of what it was given, and never sent
-// again; at a process older than that, the hold comes first and nothing is stopped.
-func TestATakenResumeRefusedATokenIsStoppedOnlyWhereItCanBe(t *testing.T) {
+// A TAKEN RESUME GITHUB THEN REFUSES A TOKEN IS SETTLED BY ITS HOST, NEVER ENDED ON THE
+// REFUSAL ALONE (#1037, #1380): its launch's answer lost, its token due again and refused, it
+// is not sent again now; through a process at ResumeWire its host is asked what the start
+// became, a VMM executing held launching (its guest may have cloned its checkout and started
+// its agent, or be held short of its checkout, which a VMM executing does not tell apart) and
+// one not there stopped; at a process older than that, the hold comes first and nothing is
+// stopped.
+func TestATakenResumeRefusedATokenIsSettledByItsHost(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name  string
-		wire  int
-		stops int
+		name           string
+		wire           int
+		found, running bool
+		stops          int
+		want           workspace.Phase
 	}{
-		{"at ResumeWire", nodeapi.Version, 1},
-		{"older", nodeapi.VersionWorkspaceClone - 1, 0},
+		{"at the receiver's wire, its VMM running", nodeapi.Version, true, true, 0, workspace.PhaseLaunching},
+		{"at the receiver's wire, its VMM not there", nodeapi.Version, false, false, 1, workspace.PhaseGone},
+		// BELOW THE RECEIVER'S WIRE, AT ResumeWire AND ABOVE IT: never sent again, and never asked
+		// what it became, since another machine under the node's name could answer it absent:
+		// held, nothing stopped, until the node is upgraded or it is removed.
+		{"at ResumeWire, its VMM not there", workspacectl.ResumeWire, false, false, 0, workspace.PhaseLaunching},
+		{"below the receiver's wire, its VMM not there", nodeapi.VersionTokenReceiver - 1, false, false, 0,
+			workspace.PhaseLaunching},
+		{"below the receiver's wire, its VMM running", nodeapi.VersionTokenReceiver - 1, true, true, 0,
+			workspace.PhaseLaunching},
+		// AN ANSWER THAT SAYS A VMM NOT FOUND IS RUNNING SAYS NOTHING: held, nothing stopped.
+		{"a contradictory answer", nodeapi.Version, false, true, 0, workspace.PhaseLaunching},
+		{"older", nodeapi.VersionWorkspaceClone - 1, true, true, 0, workspace.PhaseLaunching},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -668,25 +698,41 @@ func TestATakenResumeRefusedATokenIsStoppedOnlyWhereItCanBe(t *testing.T) {
 				t.Fatalf("the taken resume's compute is %s (%v), want launching", got.Phase, err)
 			}
 
-			minted := access.minted(taken.ID)
-
 			access.mu.Lock()
 			access.refuse = true
 			access.mu.Unlock()
 
 			wire.mu.Lock()
 			wire.wires = map[string]int{ctlNode: tc.wire}
+			wire.found, wire.running = tc.found, tc.running
 			wire.mu.Unlock()
 
 			access.clock.advance(2 * time.Hour)
 
 			stops := wire.count(nodeapi.CommandWorkspaceDestroy)
+			finds := wire.count(nodeapi.CommandWorkspaceFind)
 			launches := wire.count(nodeapi.CommandWorkspaceLaunch)
 
 			passes(t, ctl, 1)
 
-			if tc.stops > 0 && access.minted(taken.ID) == minted {
-				t.Fatal("the taken resume's token was never asked for again, so its refusal decided nothing")
+			// SETTLED BY ITS HOST only at the receiver's wire, where its start would be sent: its
+			// host was asked, so the refusal decided something; below it nothing is asked.
+			want := tc.wire >= nodeapi.VersionTokenReceiver
+			if asked := wire.count(nodeapi.CommandWorkspaceFind) > finds; asked != want {
+				t.Fatalf("the taken resume's host was asked what it became: %t, want %t", asked, want)
+			}
+
+			// ASKED ONLY OF A PROCESS AT THE RECEIVER'S WIRE when it takes the question: one that
+			// went older since the pass read it is never asked what a refused start became.
+			if want {
+				wire.mu.Lock()
+				floor := wire.floors[nodeapi.CommandWorkspaceFind]
+				wire.mu.Unlock()
+
+				if floor != nodeapi.VersionTokenReceiver {
+					t.Errorf("the question of what a refused start became was dispatched at floor %d, want %d", floor,
+						nodeapi.VersionTokenReceiver)
+				}
 			}
 
 			if got := wire.count(nodeapi.CommandWorkspaceDestroy) - stops; got != tc.stops {
@@ -695,6 +741,20 @@ func TestATakenResumeRefusedATokenIsStoppedOnlyWhereItCanBe(t *testing.T) {
 
 			if got := wire.count(nodeapi.CommandWorkspaceLaunch); got != launches {
 				t.Fatalf("the taken resume was sent again (%d launches)", got-launches)
+			}
+
+			if got, err := a.WorkspaceCompute(ctx, taken.CurrentCompute); err != nil || got.Phase != tc.want {
+				t.Fatalf("the taken resume's compute is %s (%v), want %s", got.Phase, err, tc.want)
+			}
+
+			// HELD, ITS HOST IS ASKED AT ITS PACE, never at every pass.
+			if tc.want == workspace.PhaseLaunching && tc.wire >= nodeapi.VersionTokenReceiver {
+				finds := wire.count(nodeapi.CommandWorkspaceFind)
+				passes(t, ctl, 3)
+
+				if got := wire.count(nodeapi.CommandWorkspaceFind) - finds; got != 0 {
+					t.Errorf("a held start's host was asked %d more times within its pace", got)
+				}
 			}
 		})
 	}
