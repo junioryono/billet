@@ -1698,18 +1698,18 @@ if [ "$hold_read" -eq 0 ] && [ "$hold" = 1 ]; then
 	# AN APPLICATION'S BUILD BUILDS BEFORE IT HOLDS (#518), and holds whatever became of it:
 	# `billet guest golden build` removes any earlier record and records this attempt's
 	# outcome, which the hold answers from, so a build that failed, or recorded nothing, is
-	# answered unfit and never captured. A key that could not be read is no plain build: the
-	# build is run with nothing to build, which records it unfit, and the guest holds as an
-	# application's rather than claiming the image alone.
+	# answered unfit and never captured. Only an absent key is a plain build: one that could
+	# not be read, or reads anything but 1, is run with nothing to build, which records it
+	# unfit, and the guest holds as an application's rather than claiming the image alone.
 	hold_args=()
 	app_read=0
 	app=$(fetch golden-application) || app_read=$?
-	if [ "$app_read" -ne 3 ] && { [ "$app_read" -ne 0 ] || [ "$app" = 1 ]; }; then
+	if [ "$app_read" -ne 3 ]; then
 		hold_args=(--application)
 		golden_read=0
 		golden_repository='' golden_commit='' golden_digest='' golden_timeout=''
-		if [ "$app_read" -ne 0 ]; then
-			golden_read=$app_read
+		if [ "$app_read" -ne 0 ] || [ "$app" != 1 ]; then
+			golden_read=1
 			log "could not read whether this golden build brings an application up, so it records itself unfit"
 		else
 			golden_repository=$(fetch golden-repository) || golden_read=$?

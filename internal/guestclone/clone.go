@@ -133,6 +133,10 @@ func Clone(ctx context.Context, req Request, checkout string, opts Options) Outc
 	switch state, err := checkoutState(root); {
 	case err != nil:
 		return Outcome{State: Refused, Reason: Failed}
+	case state == holdsRepository && r.opts.NoCheckout:
+		// A GOLDEN'S BUILD CLONES INTO NOTHING, and never runs git against a repository it
+		// did not make while its token may be held.
+		return Outcome{State: Refused, Reason: NotEmpty}
 	case state == holdsRepository:
 		// A STAGED .git LEFT BEHIND is a move that never reached its end, whatever .git the
 		// root now holds: both halves stay, read as interrupted.

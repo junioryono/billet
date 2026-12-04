@@ -132,8 +132,8 @@ func TestACloneAskedNoCheckoutWritesNoWorkTree(t *testing.T) {
 	symbolic := exec.CommandContext(t.Context(), "git", "-c", "safe.directory=*", "symbolic-ref", "-q", "HEAD")
 	symbolic.Dir = dir
 
-	if err := symbolic.Run(); err == nil {
-		t.Error("HEAD names a branch, want it detached at the commit")
+	if err := symbolic.Run(); exitCode(err) != 1 {
+		t.Errorf("git symbolic-ref HEAD answered %v, want 1: HEAD detached at the commit", err)
 	}
 
 	if _, err := ReadFile(t.Context(), dir, repo.feature, "FEATURE", Options{Git: opts.Git}); err != nil {
@@ -141,6 +141,12 @@ func TestACloneAskedNoCheckoutWritesNoWorkTree(t *testing.T) {
 	}
 
 	noTokenLeft(t, dir, s)
+
+	// A REPOSITORY ALREADY THERE IS NEVER REUSED, nor git run against it.
+	if got := Clone(t.Context(), Request{Repository: "acme/api", Ref: repo.feature}, dir, opts); got !=
+		(Outcome{State: Refused, Reason: NotEmpty}) {
+		t.Errorf("a repository already there, asked no checkout: Clone = %+v, want refused as not empty", got)
+	}
 
 	if got := Clone(t.Context(), Request{Repository: "acme/api", Ref: "feature"}, checkout(t), opts); got !=
 		(Outcome{State: Refused, Reason: Failed}) {
