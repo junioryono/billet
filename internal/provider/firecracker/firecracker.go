@@ -3508,8 +3508,8 @@ func (p *Provider) cloneResolved(
 		}
 
 		if unrecord != nil {
-			if err := unrecord(); err != nil {
-				return "", err
+			if undoErr := unrecord(); undoErr != nil {
+				return "", errors.Join(err, undoErr)
 			}
 		}
 

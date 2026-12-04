@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -23,9 +24,8 @@ type fakeHost struct {
 	// each read of a count answers first, in turn.
 	open    map[string]string
 	openSeq []string
-	// statAnswer, when set, is what `stat` says a /dev/mapper node names; fc:0 (252:0)
-	// otherwise, which the fake's `dmsetup info` answers for every name.
-	statAnswer string
+	// discardErr fails every discard.
+	discardErr error
 }
 
 // healthyStatus is a pool in read-write mode.
@@ -114,17 +114,18 @@ func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, e
 		return nil, nil
 	case bin == "dmsetup" && args[0] == "message":
 		return nil, nil
-	case bin == "blkdiscard":
-		return nil, nil
-	case bin == "stat":
-		if h.statAnswer != "" {
-			return []byte(h.statAnswer + "\n"), nil
-		}
-
-		return []byte("fc:0\n"), nil
 	}
 
 	return nil, errors.New("unexpected command")
+}
+
+// discard is the host's BLKDISCARD, recorded among the commands as blkdiscard would be,
+// with the device number it was asked to require of the descriptor it opens.
+func (h *fakeHost) discard(_ context.Context, path, want string, offset, length int64) error {
+	h.calls = append(h.calls, []string{"blkdiscard", "--offset", strconv.FormatInt(offset, 10), "--length",
+		strconv.FormatInt(length, 10), path, "want", want})
+
+	return h.discardErr
 }
 
 func (h *fakeHost) commands() string {
@@ -178,7 +179,7 @@ func testPool(t *testing.T, h *fakeHost) *Pool {
 		t.Fatal(err)
 	}
 
-	return p
+	return p.WithDiscarder(h.discard)
 }
 
 func TestNewRefusesWhatItCannotUseSafely(t *testing.T) {
@@ -984,23 +985,12 @@ func TestADiscardWaitsOutAMomentaryOpen(t *testing.T) {
 	}
 }
 
-// A /DEV/MAPPER NODE THAT NAMES ANOTHER DEVICE IS NEVER DISCARDED, nor one whose number
-// cannot be read: blkdiscard opens the path, not the device the checks read.
-func TestADiscardNeedsItsNodeToNameTheDeviceChecked(t *testing.T) {
+// THE DISCARD IS ASKED OF THE DEVICE ITS NAME HAS NOW, by number, read after every
+// other check and after the caller's judgement; a number that cannot be read discards
+// nothing, and a refusing judgement discards nothing.
+func TestADiscardIsAskedOfTheDeviceItsNameHasNow(t *testing.T) {
 	t.Parallel()
 
-	for name, answer := range map[string]string{"another device": "fc:7", "an unreadable number": "zz"} {
-		h := newFakeHost()
-		h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd3"
-		h.statAnswer = answer
-
-		if _, _, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0, nil); err == nil ||
-			strings.Contains(h.commands(), "blkdiscard") {
-			t.Errorf("a node naming %s was discarded (%v):\n%s", name, err, h.commands())
-		}
-	}
-
-	// THE CALLER'S LAST JUDGEMENT RUNS AFTER EVERY CHECK, and refusing discards nothing.
 	h := newFakeHost()
 	h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd3"
 
@@ -1009,8 +999,138 @@ func TestADiscardNeedsItsNodeToNameTheDeviceChecked(t *testing.T) {
 	if _, _, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0, func() error {
 		before = h.commands()
 
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	after := strings.TrimPrefix(h.commands(), before)
+	if !strings.Contains(before, "-o open billet-root-a") ||
+		!strings.Contains(after, "dmsetup info -c --noheadings -o major,minor billet-root-a\nblkdiscard --offset 0 "+
+			"--length 1048576 /dev/mapper/billet-root-a want 252:0") {
+		t.Errorf("the judgement ran after\n%s\nand before\n%s", before, after)
+	}
+
+	h = newFakeHost()
+	h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd3"
+
+	if _, _, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0, func() error {
 		return errors.New("the pool cannot be read")
-	}); err == nil || strings.Contains(h.commands(), "blkdiscard") || !strings.Contains(before, "stat -L") {
-		t.Errorf("a refusing judgement answered %v after\n%s", err, before)
+	}); err == nil || strings.Contains(h.commands(), "blkdiscard") {
+		t.Errorf("a refusing judgement answered %v:\n%s", err, h.commands())
+	}
+
+	h = newFakeHost()
+	h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd3"
+	h.discardErr = errors.New("thinpool: /dev/mapper/billet-root-a opened device 252:9, not 252:0")
+
+	if _, done, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0, nil); err == nil || done {
+		t.Errorf("a discard its device refused answered %v, %v", done, err)
+	}
+}
+
+// AN ORIGIN'S STORE IS KEPT IN A FILE OF ITS OWN, so a node binary from before it that
+// rewrites the registry whole drops none; a store of an origin no longer recorded is
+// dropped at the next write.
+func TestAnOriginsStoreOutlivesAnOlderWriter(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	r, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.RecordOriginIn("origin-1", "ubuntu@g1", "ceph:aaaa/billet-cache"); err != nil {
+		t.Fatal(err)
+	}
+
+	volumes, err := os.ReadFile(filepath.Join(dir, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Contains(string(volumes), "ceph:") {
+		t.Errorf("the registry carries the store:\n%s", volumes)
+	}
+
+	// AN OLDER NODE'S REWRITE, as it decoded the registry.
+	if err := os.WriteFile(filepath.Join(dir, registryFile), volumes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	again, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if origins := again.Origins(); len(origins) != 1 || origins[0].Store != "ceph:aaaa/billet-cache" {
+		t.Fatalf("after a rewrite the origins are %+v", origins)
+	}
+
+	if err := again.ForgetOrigin("origin-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := again.RecordOriginIn("origin-2", "ubuntu@g2", "ceph:aaaa/billet-cache"); err != nil {
+		t.Fatal(err)
+	}
+
+	stores, err := os.ReadFile(filepath.Join(dir, originStoresFile))
+	if err != nil || strings.Contains(string(stores), "origin-1") {
+		t.Errorf("the forgotten origin's store stayed: %s, %v", stores, err)
+	}
+
+	// A RECORD THAT CANNOT BE READ IS AN ERROR, never none; and so is a registry that
+	// is a link.
+	if err := os.WriteFile(filepath.Join(dir, originStoresFile), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := OpenRegistry(dir); err == nil {
+		t.Error("a record of origins' stores with none was read")
+	}
+
+	linked := t.TempDir()
+	if err := os.Symlink(filepath.Join(dir, registryFile), filepath.Join(linked, registryFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := OpenRegistry(linked); err == nil {
+		t.Error("a registry that is a link was read")
+	}
+}
+
+// A JUDGED REMOVAL RUNS ITS JUDGEMENT ONCE THE DEVICE IS GONE AND RIGHT BEFORE THE ID IS
+// DELETED; a judgement that refuses deletes nothing.
+func TestARemovalsJudgementComesRightBeforeTheID(t *testing.T) {
+	t.Parallel()
+
+	h := newFakeHost()
+	h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd3"
+
+	var at string
+
+	if err := testPool(t, h).RemoveVolumeJudged(t.Context(), 7, "billet-root-a", func() error {
+		at = h.commands()
+
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.HasSuffix(at, "dmsetup remove --retry billet-root-a") ||
+		!strings.Contains(strings.TrimPrefix(h.commands(), at), "delete 7") {
+		t.Errorf("the judgement ran after\n%s", at)
+	}
+
+	h = newFakeHost()
+	h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd3"
+
+	if err := testPool(t, h).RemoveVolumeJudged(t.Context(), 7, "billet-root-a", func() error {
+		return errors.New("the pool cannot be read")
+	}); err == nil || strings.Contains(h.commands(), "delete 7") {
+		t.Errorf("a refusing judgement answered %v:\n%s", err, h.commands())
 	}
 }

@@ -652,3 +652,86 @@ func TestALinkUnderOneExecutablesDirectoryDoesNotHideTheJail(t *testing.T) {
 		t.Fatalf("findJail = %+v, %t, %v, want the real jail under %s", j, found, err, h.p.execName)
 	}
 }
+
+// retryingDisk records a store on its first try only, whose generation is gone, and
+// sees what the jail on disk records when its retry is asked.
+type retryingDisk struct {
+	*fakeDisk
+	jail func() string
+
+	mu        sync.Mutex
+	tries     int
+	atRetry   string
+	discarded []string
+}
+
+func (d *retryingDisk) CloneRootRecording(
+	ctx context.Context, image, name string, capacity config.ByteSize, record func(string) error,
+) (string, error) {
+	d.mu.Lock()
+	d.tries++
+	try := d.tries
+	d.mu.Unlock()
+
+	if try == 1 {
+		if err := record("ceph:aaaa/billet-cache"); err != nil {
+			return "", err
+		}
+	} else {
+		d.mu.Lock()
+		d.atRetry = d.jail()
+		d.mu.Unlock()
+	}
+
+	return d.CloneRoot(ctx, image, name, capacity)
+}
+
+func (d *retryingDisk) DiscardRootRecorded(ctx context.Context, name, recorded string) error {
+	d.mu.Lock()
+	d.discarded = append(d.discarded, name+"@"+recorded)
+	d.mu.Unlock()
+
+	return d.DiscardRoot(ctx, name)
+}
+
+// A LAUNCH WHOSE FIRST TRY RECORDED A STORE AND FOUND ITS GENERATION GONE UNDOES THE
+// RECORD BEFORE IT RETRIES (#707): what that try may have left in the store is
+// discarded there, and the jail on disk records its first store again when the retry
+// is asked, so a retry made on the pool is never recorded in the store.
+func TestALaunchUndoesAStoreRecordBeforeItRetries(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.disk.rootStore, h.disk.rootStoreNow = "thin", "ceph:aaaa/billet-cache"
+	h.disk.cloneGone = 1
+	h.disk.resolvedAfter = "ubuntu-2404-x64@g2"
+
+	disk := &retryingDisk{fakeDisk: h.disk}
+	disk.jail = func() string {
+		res, err := resourcesOf(h.p.jailFor(theInstance))
+		if err != nil {
+			return "unreadable: " + err.Error()
+		}
+
+		return res.RootStore
+	}
+	h.p.disk = disk
+
+	spec := aSpec()
+	spec.Image = "ubuntu-2404-x64@verified"
+	h.launchSpec(t, spec)
+
+	disk.mu.Lock()
+	tries, atRetry, discarded := disk.tries, disk.atRetry, slices.Clone(disk.discarded)
+	disk.mu.Unlock()
+
+	if tries != 2 || atRetry != "thin" ||
+		!slices.Equal(discarded, []string{theInstance + "@ceph:aaaa/billet-cache"}) {
+		t.Errorf("after %d tries the jail recorded %q at the retry, and the store was discarded as %v", tries,
+			atRetry, discarded)
+	}
+
+	if res, err := resourcesOf(h.p.jailFor(theInstance)); err != nil || res.RootStore != "thin" {
+		t.Errorf("the launched jail records %q (%v), want the pool", res.RootStore, err)
+	}
+}

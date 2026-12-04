@@ -163,9 +163,9 @@ func reportWaitingDiscards(ctx context.Context, env cli.Env, stateDir string, co
 	}
 
 	switch {
-	case configured && waiting > 0:
-		fmt.Fprintf(env.Stdout, "rootpool %d discarded root disk(s) wait for the node's purge to remove them "+
-			"from the pool\n", waiting)
+	case configured:
+		fmt.Fprintf(env.Stdout, "rootpool %d root disk(s) recorded on the pool, %d of them discarded and waiting "+
+			"for the node's purge\n", waiting+live, waiting)
 	case !configured && waiting+live > 0:
 		fmt.Fprintf(env.Stdout, "rootpool WARNING: %d root disk(s), %d of them discarded, are recorded on a "+
 			"root pool this node no longer configures; nothing removes them, and their origins stay in the "+

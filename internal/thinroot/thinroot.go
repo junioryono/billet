@@ -171,24 +171,41 @@ func newDisk(log *slog.Logger, store Store, dir, prefix string, fillLimitPercent
 // of space, read-only or asking for a check: the guests already running need its room.
 var ErrPoolFull = errors.New("thinroot: the root pool is too full for another root disk")
 
+// errUnreadable is a launch whose pool's fill could not be read.
+var errUnreadable = errors.New("thinroot: how full the root pool is cannot be told")
+
+// errOriginElsewhere is a launch whose generation's origin was made in a store that is
+// not the node's now.
+var errOriginElsewhere = errors.New("thinroot: the generation's origin is in another store")
+
 // errPoolAbsent is a launch on a disk whose pool could not be proved or activated.
 var errPoolAbsent = errors.New("thinroot: the root pool could not be proved and activated at the node's start")
 
 // roomForAnother refuses a launch the pool has no room for, or whose room cannot be
 // told.
-func (d *Disk) roomForAnother(ctx context.Context) error { return d.roomFor(ctx, 0) }
+func (d *Disk) roomForAnother(ctx context.Context, reg *thinpool.Registry) error {
+	return d.roomFor(ctx, reg, 0)
+}
 
 // roomFor refuses a launch the pool has no room for, or whose room cannot be told,
 // and a volume of sectors larger than the pool's free data, which written in full
 // would fill the pool alone; all from one reading of the pool's status.
-func (d *Disk) roomFor(ctx context.Context, sectors int64) error {
+//
+// A READING THAT SAYS THE POOL'S GUESTS LOST WRITES MARKS THEM, durably, before the
+// launch goes elsewhere: the pool may have room again by the next reading. A mark that
+// cannot be written fails the launch.
+func (d *Disk) roomFor(ctx context.Context, reg *thinpool.Registry, sectors int64) error {
 	if d.pool == nil {
 		return errPoolAbsent
 	}
 
 	status, err := d.pool.Observe(ctx)
 	if err != nil {
-		return fmt.Errorf("thinroot: how full the root pool is cannot be told, so nothing is launched on it: %w", err)
+		return fmt.Errorf("%w, so nothing is launched on it: %w", errUnreadable, err)
+	}
+
+	if err := d.markIfLosing(reg, status); err != nil {
+		return err
 	}
 
 	// A FAILED POOL REPORTS NO COUNTERS: its fill is unknown, not full.
@@ -294,18 +311,24 @@ func (d *Disk) observe(ctx context.Context, reg *thinpool.Registry) (thinpool.St
 // holdsAVolume says whether the pool of the configured name holds a volume reg
 // records and has not discarded, by the volume's own table.
 func (d *Disk) holdsAVolume(ctx context.Context, reg *thinpool.Registry) (bool, error) {
+	var failures []error
+
 	for _, v := range reg.Volumes() {
 		if v.Discarded {
 			continue
 		}
 
 		held, err := d.named.Holds(ctx, v.ID, v.Name)
-		if err != nil || held {
-			return held, err
+		if held {
+			return true, nil
+		}
+
+		if err != nil {
+			failures = append(failures, err)
 		}
 	}
 
-	return false, nil
+	return false, errors.Join(failures...)
 }
 
 // beforeFreeing reads pool's status and marks every volume as having lost writes if it
@@ -481,6 +504,10 @@ func (d *Disk) purgeVolumes(ctx context.Context) (int, error) {
 	for _, v := range discarded {
 		d.trim(ctx, pool, v)
 
+		if !yield(ctx) {
+			return removed, errors.Join(append(failures, ctx.Err())...)
+		}
+
 		done, err := d.removeDiscarded(ctx, pool, v)
 		if err != nil {
 			failures = append(failures, err)
@@ -490,6 +517,10 @@ func (d *Disk) purgeVolumes(ctx context.Context) (int, error) {
 
 		if done {
 			removed++
+		}
+
+		if !yield(ctx) {
+			return removed, errors.Join(append(failures, ctx.Err())...)
 		}
 	}
 
@@ -546,17 +577,25 @@ func (d *Disk) trim(ctx context.Context, pool *thinpool.Pool, v thinpool.Volume)
 
 		offset = next
 
-		// ROOM FOR ANOTHER PROCESS between two chunks: the other polls the lock file
-		// every 20 ms, and a lock taken again at once would keep it waiting for the
-		// whole volume.
-		timer := time.NewTimer(trimYield)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-
+		if !yield(ctx) {
 			return
-		case <-timer.C:
 		}
+	}
+}
+
+// yield leaves the volumes' lock free for trimYield, answering false once ctx ends: the
+// purge takes it again for every chunk and removal, and another process polls the lock
+// file every 20 ms, so a lock taken again at once would keep it waiting for the whole
+// backlog.
+func yield(ctx context.Context) bool {
+	timer := time.NewTimer(trimYield)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -608,11 +647,9 @@ func (d *Disk) removeDiscarded(ctx context.Context, pool *thinpool.Pool, v thinp
 		return false, nil
 	}
 
-	if err := d.beforeFreeing(ctx, pool, reg); err != nil {
-		return false, err
-	}
-
-	if err := pool.RemoveVolume(ctx, v.ID, v.Name); err != nil {
+	// THE POOL JUDGED RIGHT BEFORE THE ID, which holds the volume's blocks, goes.
+	judge := func() error { return d.beforeFreeing(ctx, pool, reg) }
+	if err := pool.RemoveVolumeJudged(ctx, v.ID, v.Name, judge); err != nil {
 		return false, err
 	}
 
@@ -657,7 +694,19 @@ func (d *Disk) CloneRootRecording(
 		return "", fmt.Errorf("thinroot: root disk %s cannot have a negative capacity, got %s", name, capacity)
 	}
 
-	device, reason, err := d.cloneOnPool(ctx, generation, name, capacity)
+	// THE STORE NAMED ONCE, WITH NO LOCK HELD: a store slow to answer holds up no
+	// volume's clone or discard. A launch whose store cannot be named is made nowhere:
+	// its origin is the store's, and so is any clone it would fall back to.
+	store, err := d.store.StoreID(ctx)
+	if err == nil && store == "" {
+		err = errors.New("the store named none")
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("thinroot: the store %s's root disk is made from cannot be named: %w", name, err)
+	}
+
+	device, reason, err := d.cloneOnPool(ctx, generation, name, capacity, store)
 	if reason == "" {
 		return device, err
 	}
@@ -669,7 +718,7 @@ func (d *Disk) CloneRootRecording(
 	d.log.Warn("the root pool cannot take a root disk, so it is made in the site's store", "name", name,
 		"reason", reason, "error", err)
 
-	return d.cloneInStore(ctx, generation, name, capacity, reason, record)
+	return d.cloneInStore(ctx, generation, name, capacity, reason, store, record)
 }
 
 // The reasons a launch is made in the store, as its record names them.
@@ -677,18 +726,26 @@ const (
 	FallbackUnavailable = "unavailable"
 	FallbackFull        = "full"
 	FallbackUnreadable  = "unreadable"
+	FallbackOrigin      = "origin"
 )
 
-// fallbackReason is the reason a launch the pool refused with err is made in the
-// store.
-func fallbackReason(err error) string {
+// reasonFor is the reason a launch the pool refused with err is made in the store, or
+// none for an error that is the launch's failure: a mark of lost writes that could
+// not be written, an origin that could not be made.
+func reasonFor(err error) string {
 	switch {
+	case err == nil:
+		return ""
 	case errors.Is(err, errPoolAbsent):
 		return FallbackUnavailable
 	case errors.Is(err, ErrPoolFull):
 		return FallbackFull
-	default:
+	case errors.Is(err, errOriginElsewhere):
+		return FallbackOrigin
+	case errors.Is(err, errUnreadable):
 		return FallbackUnreadable
+	default:
+		return ""
 	}
 }
 
@@ -696,21 +753,9 @@ func fallbackReason(err error) string {
 // first, and records the launch made there once the clone is; an origin the pool's
 // attempt left unread is released.
 func (d *Disk) cloneInStore(
-	ctx context.Context, generation, name string, capacity config.ByteSize, reason string,
+	ctx context.Context, generation, name string, capacity config.ByteSize, reason, store string,
 	record func(store string) error,
 ) (string, error) {
-	// ASKED WITH NO LOCK HELD: a store slow to answer holds up no volume's clone or
-	// discard.
-	store, err := d.store.StoreID(ctx)
-	if err == nil && store == "" {
-		err = errors.New("the store named none")
-	}
-
-	if err != nil {
-		return "", fmt.Errorf("thinroot: the store %s would be made in cannot be named, so it is not made: %w", name,
-			err)
-	}
-
 	if err := record(store); err != nil {
 		return "", fmt.Errorf("thinroot: record that %s is made in %s, before it is: %w", name, store, err)
 	}
@@ -749,7 +794,7 @@ func (d *Disk) cloneInStore(
 // with nothing of the launch's left on the pool; an error with no reason is a launch
 // that failed.
 func (d *Disk) cloneOnPool(
-	ctx context.Context, generation, name string, capacity config.ByteSize,
+	ctx context.Context, generation, name string, capacity config.ByteSize, store string,
 ) (string, string, error) {
 	unlock, err := d.lock(ctx)
 	if err != nil {
@@ -769,7 +814,18 @@ func (d *Disk) cloneOnPool(
 	// pool cannot remove it, the launch is refused rather than made in the store: the
 	// record would stay live beside it, and the pool's marks of lost writes would name
 	// the launch's guest though its disk is in the store.
-	if stale, ok := reg.Lookup(name); ok {
+	stale, hadStale := reg.Lookup(name)
+	if !hadStale {
+		// THE ABSENCE MADE DURABLE FIRST: a process that died between a Forget's
+		// rename and its directory's flush left a removal a power loss could undo,
+		// and a clone made in the store beside a record of its name would be taken
+		// for the volume by a teardown that finds the record.
+		if err := reg.Sync(); err != nil {
+			return "", "", err
+		}
+	}
+
+	if hadStale {
 		if d.pool == nil {
 			return "", "", fmt.Errorf("thinroot: %s's record from an earlier launch waits on the pool, which cannot "+
 				"be used now: %w", name, errPoolAbsent)
@@ -781,13 +837,13 @@ func (d *Disk) cloneOnPool(
 		}
 	}
 
-	if err := d.roomForAnother(ctx); err != nil {
-		return "", fallbackReason(err), err
+	if err := d.roomForAnother(ctx, reg); err != nil {
+		return "", reasonFor(err), err
 	}
 
-	origin, err := d.originFor(ctx, reg, generation)
+	origin, err := d.originFor(ctx, reg, generation, store)
 	if err != nil {
-		return "", "", err
+		return "", reasonFor(err), err
 	}
 
 	held, err := d.store.MapOrigin(ctx, generation, origin)
@@ -806,8 +862,8 @@ func (d *Disk) cloneOnPool(
 	// ASKED AGAIN AFTER THE ORIGIN, which can take an rbd clone and a map: the
 	// guests already running go on writing meanwhile. And the volume must fit in the
 	// room left, so no job's own disk can fill the pool alone (ADR-029's amendment).
-	if err := d.roomFor(ctx, sectors); err != nil {
-		return "", fallbackReason(err), err
+	if err := d.roomFor(ctx, reg, sectors); err != nil {
+		return "", reasonFor(err), err
 	}
 
 	volume, err := reg.Reserve(name, origin)
@@ -821,7 +877,7 @@ func (d *Disk) cloneOnPool(
 	// root disk, since the guest's first writes would fail.
 	var room error
 	if err == nil {
-		room = d.roomFor(ctx, sectors)
+		room = d.roomFor(ctx, reg, sectors)
 	}
 
 	// THE EPISODE OF LAUNCHES IN THE STORE ENDS WITH THIS ONE, or the launch fails: a
@@ -844,21 +900,34 @@ func (d *Disk) cloneOnPool(
 			return "", "", err
 		}
 
-		return "", fallbackReason(room), room
+		return "", reasonFor(room), room
+	}
+
+	// THE ORIGIN THE REMOVED RECORD READ, which no volume may read now.
+	if hadStale && stale.Origin != origin {
+		if err := d.releaseIfUnread(ctx, reg, stale.Origin); err != nil {
+			d.log.Warn("could not release an origin no volume reads", "origin", stale.Origin, "error", err)
+		}
 	}
 
 	return "/dev/mapper/" + name, "", nil
 }
 
 // originFor is the recorded origin of generation, made and recorded if there is none.
-func (d *Disk) originFor(ctx context.Context, reg *thinpool.Registry, generation string) (string, error) {
+//
+// AN ORIGIN RECORDED IN ANOTHER STORE is kept for its own release there, and the
+// registry holds one origin a generation, so a launch of that generation is made in
+// the store (errOriginElsewhere) until the origin is released.
+func (d *Disk) originFor(ctx context.Context, reg *thinpool.Registry, generation, store string) (string, error) {
 	if origin, ok := reg.OriginFor(generation); ok {
-		return origin, nil
-	}
+		for _, o := range reg.Origins() {
+			if o.Name == origin && o.Store != "" && o.Store != store {
+				return "", fmt.Errorf("%w: %s's origin %s was made in %s, and this node's store is %s",
+					errOriginElsewhere, generation, origin, o.Store, store)
+			}
+		}
 
-	store, err := d.store.StoreID(ctx)
-	if err != nil {
-		return "", fmt.Errorf("thinroot: the store an origin would be made in cannot be named: %w", err)
+		return origin, nil
 	}
 
 	origin, err := d.store.CreateOrigin(ctx, d.prefix, generation)
@@ -993,11 +1062,10 @@ func (d *Disk) discardRoot(ctx context.Context, name, recorded string) error {
 // removeVolume removes a recorded volume from the pool, its guests judged first, and
 // then its record.
 func (d *Disk) removeVolume(ctx context.Context, reg *thinpool.Registry, volume thinpool.Volume) error {
-	if err := d.beforeFreeing(ctx, d.pool, reg); err != nil {
-		return err
-	}
-
-	if err := d.pool.RemoveVolume(ctx, volume.ID, volume.Name); err != nil {
+	pool := d.pool
+	if err := pool.RemoveVolumeJudged(ctx, volume.ID, volume.Name, func() error {
+		return d.beforeFreeing(ctx, pool, reg)
+	}); err != nil {
 		return err
 	}
 
@@ -1131,7 +1199,13 @@ func Waiting(ctx context.Context, dir string) (int, int, error) {
 		return 0, 0, fmt.Errorf("thinroot: the state directory %q is not absolute", dir)
 	}
 
-	f, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	// NO FILE MADE: a node that never ran with a pool has no lock and no registry, a
+	// proved none; a registry with no lock beside it is read without one.
+	f, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return countVolumes(dir)
+	}
+
 	if err != nil {
 		return 0, 0, fmt.Errorf("thinroot: open the volume lock: %w", err)
 	}
@@ -1156,6 +1230,11 @@ func Waiting(ctx context.Context, dir string) (int, int, error) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
+	return countVolumes(dir)
+}
+
+// countVolumes counts the volumes the registry under dir holds, discarded and not.
+func countVolumes(dir string) (int, int, error) {
 	reg, err := thinpool.OpenRegistry(dir)
 	if err != nil {
 		return 0, 0, err
@@ -1202,7 +1281,8 @@ func ReadFallback(dir string) (Fallback, bool, error) {
 
 	var f Fallback
 	if err := json.Unmarshal(data, &f); err != nil || f.Count < 1 || f.Since.IsZero() || f.Last.Before(f.Since) ||
-		(f.Reason != FallbackUnavailable && f.Reason != FallbackFull && f.Reason != FallbackUnreadable) {
+		(f.Reason != FallbackUnavailable && f.Reason != FallbackFull && f.Reason != FallbackUnreadable &&
+			f.Reason != FallbackOrigin) {
 		return Fallback{}, false, fmt.Errorf("thinroot: the record of root disks made in the store is not one")
 	}
 
@@ -1257,7 +1337,13 @@ func (d *Disk) endFallback() error {
 		return err
 	}
 
-	return (durablefile.Installer{}).SyncDirectory(d.dir)
+	// GONE, so the launch stands: a flush that fails could bring the record back on a
+	// power loss, which says launches went to the store that did, never that none did.
+	if err := (durablefile.Installer{}).SyncDirectory(d.dir); err != nil {
+		d.log.Warn("could not flush the end of the record of root disks made in the store", "error", err)
+	}
+
+	return nil
 }
 
 // lock takes this process's mutex and then the lock file, waiting at most lockWait

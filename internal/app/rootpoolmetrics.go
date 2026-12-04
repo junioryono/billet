@@ -119,7 +119,8 @@ var rootDiskFallbackFamilies = []metrics.Family{
 		Help: "How many root disks this node has made in the site's store because its root pool could not take " +
 			"them, since the last one the pool took, by the last reason given: unavailable (the pool could not be " +
 			"proved and activated), full (past its fill limit, out of space, read-only, asking for a check, " +
-			"failed, or with less free data than the root disk) or unreadable (its fill could not be read). " +
+			"failed, or with less free data than the root disk), unreadable (its fill could not be read) or origin " +
+			"(the generation's origin was made in a store the node no longer uses). " +
 			"Absent while the pool takes every launch."},
 	{Name: familyRootDiskFallbackSince,
 		Help: "When the first of those root disks was made, in Unix seconds. Absent while the pool takes every launch."},

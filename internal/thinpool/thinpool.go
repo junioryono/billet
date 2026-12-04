@@ -36,7 +36,20 @@ type Pool struct {
 	// Metadata and Data are the pool's devices.
 	Metadata, Data string
 
-	run Runner
+	run     Runner
+	discard Discarder
+}
+
+// Discarder discards length bytes from offset of the block device at path once the
+// device it opens is want (major:minor), through that open descriptor.
+type Discarder func(ctx context.Context, path, want string, offset, length int64) error
+
+// WithDiscarder answers the pool with its blocks discarded through d rather than the
+// host's BLKDISCARD; a test stands the host in with it, as with the Runner.
+func (p *Pool) WithDiscarder(d Discarder) *Pool {
+	p.discard = d
+
+	return p
 }
 
 // New returns the pool named name over metadata and data, run through run.
@@ -52,7 +65,7 @@ func New(name, metadata, data string, run Runner) (*Pool, error) {
 		return nil, errors.New("thinpool: no runner")
 	}
 
-	return &Pool{Name: name, Metadata: metadata, Data: data, run: run}, nil
+	return &Pool{Name: name, Metadata: metadata, Data: data, run: run, discard: discardBlocks}, nil
 }
 
 // validName is a device-mapper name of billet's: lower-case letters, digits and
@@ -308,6 +321,13 @@ func (p *Pool) ownedLength(ctx context.Context, id uint32, name string) (bool, i
 // forgets the volume only on proof it is gone. It is idempotent: a device already
 // gone and an id already deleted are each done.
 func (p *Pool) RemoveVolume(ctx context.Context, id uint32, name string) error {
+	return p.RemoveVolumeJudged(ctx, id, name, nil)
+}
+
+// RemoveVolumeJudged is RemoveVolume, with before run once the device is gone and right
+// before the id, which holds the volume's blocks, is deleted: a caller that must judge
+// the pool before blocks return to it judges it then; its error deletes nothing.
+func (p *Pool) RemoveVolumeJudged(ctx context.Context, id uint32, name string, before func() error) error {
 	if !validName(name) || name == p.Name {
 		return fmt.Errorf("thinpool: %q is not a volume name billet makes", name)
 	}
@@ -323,6 +343,12 @@ func (p *Pool) RemoveVolume(ctx context.Context, id uint32, name string) error {
 	if present {
 		if _, err := p.run(ctx, "dmsetup", "remove", "--retry", name); err != nil && !noSuchDevice(err) {
 			return fmt.Errorf("thinpool: remove the device %s: %w", name, err)
+		}
+	}
+
+	if before != nil {
+		if err := before(); err != nil {
+			return err
 		}
 	}
 
@@ -354,10 +380,12 @@ const DiscardChunk int64 = 4 << 30
 // reads 0 closed and 1 held by one reader, and a 4 MiB range discard freed exactly
 // 4 MiB of a loop device's backing file.
 //
-// THE DEVICE DISCARDED IS THE ONE PROVED: blkdiscard opens /dev/mapper/<name> by path,
-// so the node it resolves is required to be the device the table and the count were
-// read of, by number. before, when given, runs last, right before the discard, for a
-// caller that must judge the pool as it is then; its error discards nothing.
+// THE DEVICE DISCARDED IS THE ONE PROVED: the discard opens /dev/mapper/<name> and
+// requires the descriptor it holds to be the device of that name by number, read
+// under the caller's lock, and discards through it (BLKDISCARD), never by a path
+// reopened later. before, when given, runs after every other check and right before
+// the discard, for a caller that must judge the pool as it is then; its error
+// discards nothing.
 func (p *Pool) DiscardFrom(
 	ctx context.Context, id uint32, name string, offset int64, before func() error,
 ) (int64, bool, error) {
@@ -383,53 +411,31 @@ func (p *Pool) DiscardFrom(
 		return offset, false, err
 	}
 
-	if err := p.nodeIs(ctx, name); err != nil {
-		return offset, false, err
-	}
-
 	if before != nil {
 		if err := before(); err != nil {
 			return offset, false, err
 		}
 	}
 
+	// THE DEVICE BY THE NUMBER ITS NAME HAS NOW, read last; the discard reaches it
+	// through the descriptor it opens, which it requires to be that device, so a path
+	// that names another by then discards nothing.
+	want, err := p.run(ctx, "dmsetup", "info", "-c", "--noheadings", "-o", "major,minor", name)
+	if err != nil {
+		return offset, false, fmt.Errorf("thinpool: read the device number of %s: %w", name, err)
+	}
+
+	discard := p.discard
+	if discard == nil {
+		discard = discardBlocks
+	}
+
 	length := min(DiscardChunk, size-offset)
-	if _, err := p.run(ctx, "blkdiscard", "--offset", strconv.FormatInt(offset, 10), "--length",
-		strconv.FormatInt(length, 10), "/dev/mapper/"+name); err != nil {
+	if err := discard(ctx, "/dev/mapper/"+name, strings.TrimSpace(string(want)), offset, length); err != nil {
 		return offset, false, fmt.Errorf("thinpool: discard the blocks of %s: %w", name, err)
 	}
 
 	return offset + length, offset+length >= size, nil
-}
-
-// nodeIs answers nil when /dev/mapper/<name> resolves to the device-mapper device of
-// that name, by its number: `stat -L -c %t:%T` prints it in hex (fc:1 for 252:1,
-// coreutils 9.4, 2026-12-04).
-func (p *Pool) nodeIs(ctx context.Context, name string) error {
-	want, err := p.run(ctx, "dmsetup", "info", "-c", "--noheadings", "-o", "major,minor", name)
-	if err != nil {
-		return fmt.Errorf("thinpool: read the device number of %s: %w", name, err)
-	}
-
-	out, err := p.run(ctx, "stat", "-L", "-c", "%t:%T", "/dev/mapper/"+name)
-	if err != nil {
-		return fmt.Errorf("thinpool: read the device /dev/mapper/%s names: %w", name, err)
-	}
-
-	major, minor, ok := strings.Cut(strings.TrimSpace(string(out)), ":")
-	maj, majErr := strconv.ParseUint(major, 16, 32)
-	minr, minErr := strconv.ParseUint(minor, 16, 32)
-
-	if !ok || majErr != nil || minErr != nil {
-		return fmt.Errorf("thinpool: /dev/mapper/%s names a device billet cannot read the number of", name)
-	}
-
-	if got := fmt.Sprintf("%d:%d", maj, minr); got != strings.TrimSpace(string(want)) {
-		return fmt.Errorf("thinpool: /dev/mapper/%s names device %s, not %s, so it is not discarded", name, got,
-			strings.TrimSpace(string(want)))
-	}
-
-	return nil
 }
 
 // Holds answers whether the device name is thin id of this pool, by its table and the

@@ -203,7 +203,7 @@ func TestTheRootPoolCheckSaysTheRootDisksMadeInTheStore(t *testing.T) {
 
 	empty := &config.Config{Node: &config.NodeConfig{StateDir: t.TempDir(), Firecracker: pooledConfig.Node.Firecracker}}
 	if out, err := checkPool(t, empty, true, &fakeRootPool{active: true, status: healthyPool}); err != nil ||
-		strings.Contains(out, "site's store") || strings.Contains(out, "wait") {
+		strings.Contains(out, "site's store") || !strings.Contains(out, "rootpool 0 root disk(s) recorded on the pool") {
 		t.Errorf("a node with no record answered %v and printed %q", err, out)
 	}
 }
@@ -239,7 +239,7 @@ func TestTheRootPoolCheckCountsTheVolumesWaitingOnThePool(t *testing.T) {
 	}
 
 	if out, err := checkPool(t, cfg, true, &fakeRootPool{active: true, status: healthyPool}); err != nil ||
-		!strings.Contains(out, "rootpool 2 discarded root disk(s) wait") {
+		!strings.Contains(out, "rootpool 3 root disk(s) recorded on the pool, 2 of them discarded") {
 		t.Errorf("two volumes waiting answered %v and printed %q", err, out)
 	}
 
