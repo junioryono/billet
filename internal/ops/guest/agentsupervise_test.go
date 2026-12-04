@@ -533,8 +533,9 @@ func TestARestartASettleHeldBackIsAskedAgainUncharged(t *testing.T) {
 	t.Parallel()
 
 	for name, c := range map[string]struct {
-		// answers is the start answering its request held; settles a settle's marker left holding.
-		answers, settles bool
+		// answers is the start answering its request held, garbles it answering what cannot be read;
+		// settles a settle's marker left holding.
+		answers, garbles, settles bool
 		// reloads is how many reloads the supervisor asks over the case, charged how many restarts.
 		reloads, charged int
 	}{
@@ -542,6 +543,8 @@ func TestARestartASettleHeldBackIsAskedAgainUncharged(t *testing.T) {
 		"a settle that holds, its start unanswered":   {settles: true, reloads: 2, charged: 1},
 		"both":                      {answers: true, settles: true, reloads: 2, charged: 1},
 		"neither, a reload refused": {reloads: 2, charged: 2},
+		// AN ANSWER THAT CANNOT BE READ may say it was held: charged nothing.
+		"an answer that cannot be read": {garbles: true, reloads: 2, charged: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -553,6 +556,12 @@ func TestARestartASettleHeldBackIsAskedAgainUncharged(t *testing.T) {
 				sv.start = func() error {
 					if c.settles {
 						if err := os.WriteFile(sv.s.marker, []byte("4102444800 idle\n"), 0o644); err != nil {
+							return err
+						}
+					}
+
+					if c.garbles {
+						if err := os.WriteFile(heldPath(sv.s.restartFile), []byte("{"), 0o644); err != nil {
 							return err
 						}
 					}
