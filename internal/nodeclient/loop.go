@@ -2231,6 +2231,18 @@ func execute(
 			// never sends one, and its answer would carry what that plane cannot read.
 			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
 				cmd.Kind, nodeapi.VersionHomesProbe, negotiated)
+		case (cmd.Kind == nodeapi.CommandGoldenHeld || cmd.Workspace.Application != nil ||
+			len(cmd.Workspace.ClearedTokens) > 0 || cmd.Workspace.Deliveries.Has(nodeapi.DeliveryGoldenBuildToken)) &&
+			negotiated < nodeapi.VersionApplicationGolden:
+			// AN APPLICATION'S BUILD ONLY ON THE WIRE THAT CARRIES IT (#518): a plane below it
+			// never sends one, and one that did would have its application built as an image
+			// alone, which a golden recording one must never be.
+			res.Error = fmt.Sprintf("command %q carries an application golden's build, which needs protocol %d, "+
+				"and this registration negotiated %d", cmd.Kind, nodeapi.VersionApplicationGolden, negotiated)
+
+			if cmd.Kind == nodeapi.CommandGoldenBuild {
+				res.Workspace = &nodeapi.WorkspaceResult{NotAttempted: true}
+			}
 		case cmd.Kind == nodeapi.CommandBrowserLaunch && negotiated < nodeapi.VersionBrowserSessions:
 			// A BROWSER SESSION ONLY ON THE WIRE THAT CARRIES IT (#1022): a plane below it
 			// never sends one, and its answer would carry what that plane cannot read.
@@ -2273,6 +2285,13 @@ func execute(
 				}
 
 				out.OK, out.Error = false, unheld
+			}
+
+			// WHAT A GOLDEN'S GENERATION CARRIES, ONLY ON THE WIRE THAT CARRIES IT (#1230): a plane
+			// below it would refuse the whole answer, and records the golden as carrying nothing
+			// it was told.
+			if out.Workspace != nil && negotiated < nodeapi.VersionGoldenComponents {
+				out.Workspace.GoldenComponents = nil
 			}
 
 			return out

@@ -948,6 +948,8 @@ func TestASuspendedWorkspacesResumeCarriesNoConversation(t *testing.T) {
 	ws := createdWorkspace(t, ctl, a, "suspended")
 	passes(t, ctl, 2)
 
+	sealable(t, a)
+
 	if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
 		t.Fatalf("request a suspend: %v", err)
 	}

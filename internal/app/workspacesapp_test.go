@@ -63,6 +63,10 @@ func (grantedAccess) Mint(_ context.Context, ws workspace.Workspace) (github.Rep
 
 func (grantedAccess) Revoke(context.Context, github.RepositoryToken) error { return nil }
 
+func (grantedAccess) MintBuildToken(_ context.Context, repository string) (github.RepositoryToken, error) {
+	return github.NewRepositoryToken("ghs_granted-build", time.Now().Add(time.Hour), 7777, repository), nil
+}
+
 // writeTestKey writes an App key the validating reader accepts.
 func writeTestKey(t *testing.T) string {
 	t.Helper()
@@ -556,6 +560,10 @@ func (r *recordingAccess) Mint(ctx context.Context, ws workspace.Workspace) (git
 }
 
 func (r *recordingAccess) Revoke(context.Context, github.RepositoryToken) error { return nil }
+
+func (r *recordingAccess) MintBuildToken(ctx context.Context, repository string) (github.RepositoryToken, error) {
+	return grantedAccess{}.MintBuildToken(ctx, repository)
+}
 
 // A CREATE AND A FORK ARE EACH PROVED BEFORE ANYTHING IS RECORDED: the create by the
 // logins it names, which the workspace then records as ids, and the fork by those

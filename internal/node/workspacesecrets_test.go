@@ -251,7 +251,7 @@ func (h *secretsSuspender) DeliverWorkspaceSecrets(context.Context, string, stri
 func TestAResumeAskedAgainHandsOverItsSet(t *testing.T) {
 	t.Parallel()
 
-	cmd := aLaunch()
+	cmd := withGenerationKey(aLaunch())
 	cmd.Repository = "acme/web"
 	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
 	cmd.Deliveries = []nodeapi.WorkspaceDelivery{aSet()}
@@ -262,7 +262,7 @@ func TestAResumeAskedAgainHandsOverItsSet(t *testing.T) {
 			name: {ID: name, Name: name, Running: true},
 		}}}, released: true}}
 	a, node := newAllocatorWithHost(t)
-	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil, WithGenerationSealers(fakeGenerationSealers))
 
 	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false); !res.OK {
 		t.Fatalf("a resume found running = %+v (%s)", res.Workspace, res.Error)

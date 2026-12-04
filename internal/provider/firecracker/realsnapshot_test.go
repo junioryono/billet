@@ -131,7 +131,7 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 		Deployment: selftestDeployment, Builder: env.lease, Scope: theScope, Disk: record.Disk,
 		Fingerprint: record.fingerprint(), Record: recordDigest(raw), State: state, Memory: memory,
 	}
-	if evidence != want || record.evidence(recordDigest(raw)) != want {
+	if restoreEvidence(evidence) != want || evidence.Components == nil || record.evidence(recordDigest(raw)) != want {
 		t.Fatalf("Capture answered %+v and recorded %+v, want %+v", evidence,
 			record.evidence(recordDigest(raw)), want)
 	}

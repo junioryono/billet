@@ -131,9 +131,10 @@ func homesController(t *testing.T, renew time.Duration) (*workspacectl.Controlle
 		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}},
 		workspacectl.WithClock(clock.now), workspacectl.WithHomes(homes))
 
-	// THE NODE SPEAKS THE HOMES' WIRE AND SAYS IT ATTACHES EFS HOMES.
+	// THE NODE SPEAKS THE HOMES' WIRE, AND THE ONE A SEALED SUSPEND IS SENT AT, AND SAYS IT
+	// ATTACHES EFS HOMES.
 	wire.mu.Lock()
-	wire.wires = map[string]int{ctlNode: nodeapi.VersionTokenReceiver}
+	wire.wires = map[string]int{ctlNode: nodeapi.VersionSealedSuspends}
 	wire.homes = []string{config.HomesEFS}
 	wire.mu.Unlock()
 
@@ -517,6 +518,8 @@ func TestAResumeWhoseHomeIsRefusedWaitsAndKeepsItsGeneration(t *testing.T) {
 
 	ctl, wire, homes, clock, a := homesController(t, 30*time.Minute)
 	ws := runningWorkspace(t, ctl, a)
+
+	sealable(t, a)
 
 	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestSuspend, "test"); err != nil {
 		t.Fatalf("request a suspend: %v", err)

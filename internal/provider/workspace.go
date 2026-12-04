@@ -508,9 +508,35 @@ type WorkspaceForker interface {
 	ForkCheckout(ctx context.Context, instance string, from CheckoutView, branch string) error
 }
 
+// SuspendRequest is one suspend of a running workspace.
+type SuspendRequest struct {
+	// Instance is the workspace's VMM, and Generation the id its capture is recorded under.
+	Instance, Generation string
+	// Sealer seals the generation's memory and state as they are written (#514).
+	Sealer GenerationSealer
+}
+
+// GenerationSealer seals and opens one field (GenerationMemory, GenerationState) of a
+// workspace's generation under the workspace's data key, bound to the generation and the
+// field, so one generation's file never opens as another's. It holds the key for one
+// command, and is the one way a backend reaches it.
+type GenerationSealer interface {
+	// Seal answers a writer that seals what is written to it into dst; its Close ends the
+	// sealed stream, and a stream not closed is not whole.
+	Seal(generation, field string, dst io.Writer) (io.WriteCloser, error)
+	// Open answers a reader of what src sealed, which errors on any part that is not.
+	Open(generation, field string, src io.Reader) (io.Reader, error)
+}
+
+// The fields of a generation a backend seals.
+const (
+	GenerationMemory = "memory"
+	GenerationState  = "state"
+)
+
 // WorkspaceSuspender is a WorkspaceForker that also suspends and resumes a workspace:
 // what a node says it can do with its `suspends` capability
-// (nodeapi.VersionWorkspaceSuspends), computed from this interface and nothing else, so
+// (nodeapi.VersionSealedSuspends), computed from this interface and nothing else, so
 // a backend without it is never sent one and a workspace on it can never be stranded by
 // a suspend it cannot do (#1070). A backend that suspends forks too.
 //
@@ -522,18 +548,21 @@ type WorkspaceSuspender interface {
 	WorkspaceForker
 
 	// SuspendWorkspace captures one generation of a running workspace behind the
-	// guest's barrier, records it durably, and only then stops the VMM, keeping
-	// its disks. It answers the generation's evidence and how far the stop got;
-	// ErrSuspendAborted is a failure that was undone, and any other error is
+	// guest's barrier, its memory and state sealed through req.Sealer, records it
+	// durably, and only then stops the VMM, keeping its disks. It answers the
+	// generation's evidence and how far the stop got; ErrSuspendAborted is a failure
+	// that was undone, its guest released with the home it had, and any other error is
 	// could-not-tell.
-	SuspendWorkspace(ctx context.Context, instance, generation string) (GenerationEvidence, Teardown, error)
+	SuspendWorkspace(ctx context.Context, req SuspendRequest) (GenerationEvidence, Teardown, error)
 
-	// ResumeWorkspace runs the generation want names in a new VMM for spec, refusing
-	// before anything is claimed when the generation is not that one, and refusing,
-	// durably and across a restart of the node, a generation it has ever begun to load:
-	// a generation runs at most once (ADR-017), and the control plane never sends a
-	// resume twice but a node must not rely on that alone.
-	ResumeWorkspace(ctx context.Context, spec Spec, want GenerationEvidence) (*Instance, error)
+	// ResumeWorkspace runs the generation want names in a new VMM for spec, its memory
+	// and state opened through sealer, refusing before anything is claimed when the
+	// generation is not that one, and refusing, durably and across a restart of the
+	// node, a generation it has ever begun to load: a generation runs at most once
+	// (ADR-017), and the control plane never sends a resume twice but a node must not
+	// rely on that alone.
+	ResumeWorkspace(ctx context.Context, spec Spec, want GenerationEvidence, sealer GenerationSealer) (*Instance,
+		error)
 
 	// RestoredReleased reports whether instance, a VMM this backend restored for a
 	// resume, was proved unique and released from its hold: false while it is still

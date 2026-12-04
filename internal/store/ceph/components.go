@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"slices"
 	"strings"
@@ -304,11 +305,16 @@ func (c *Client) Components(ctx context.Context, image, generation string,
 	// UNKNOWN FIELDS REFUSED. A newer billet's record that this one half-read
 	// would be judged on the half it understood.
 	var components GenerationComponents
-	dec := json.NewDecoder(bytes.NewReader([]byte(strings.TrimSpace(string(out)))))
+	dec := json.NewDecoder(bytes.NewReader(out))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&components); err != nil {
 		return GenerationComponents{}, false, fmt.Errorf("ceph: the %s record of %s@%s does not "+
 			"parse: %w", ComponentsKey, image, generation, err)
+	}
+	// ONE RECORD AND NOTHING AFTER IT: a record followed by anything is not one billet wrote.
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return GenerationComponents{}, false, fmt.Errorf("ceph: the %s record of %s@%s has "+
+			"something after it", ComponentsKey, image, generation)
 	}
 	if err := components.validate(); err != nil {
 		return GenerationComponents{}, false, fmt.Errorf("ceph: the %s record of %s@%s: %w",

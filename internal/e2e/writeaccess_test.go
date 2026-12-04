@@ -67,6 +67,11 @@ func (grantedWriteAccess) Mint(_ context.Context, ws workspace.Workspace) (githu
 
 func (grantedWriteAccess) Revoke(context.Context, github.RepositoryToken) error { return nil }
 
+func (grantedWriteAccess) MintBuildToken(_ context.Context, repository string) (github.RepositoryToken, error) {
+	return github.NewRepositoryToken("ghs_e2e-build-"+strconv.FormatInt(minted.Add(1), 10), time.Now().Add(time.Hour),
+		7777, repository), nil
+}
+
 // renewingWriteAccess grants as grantedWriteAccess does, minting tokens whose renewal
 // point is moments away, so a renewal falls due within a test; and it records what it
 // revoked.

@@ -244,10 +244,13 @@ func (p *Plane) WorkspaceCommand(
 
 	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
 	// (VersionWorkspaceSuspends, #1070): one placed there and taken by an older
-	// replacement would be asked of a backend that never said it can.
+	// replacement would be asked of a backend that never said it can. A SUSPEND OR A RESUME
+	// ONLY TO ONE THAT SEALS ITS GENERATION (VersionSealedSuspends, #514): an older one
+	// would ignore the key the command carries and write its generation in the clear.
 	switch kind {
-	case nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume, nodeapi.CommandWorkspaceFork,
-		nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView:
+	case nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume:
+		pend.minWire = max(pend.minWire, nodeapi.VersionSealedSuspends)
+	case nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView:
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSuspends)
 	}
 
@@ -277,6 +280,14 @@ func (p *Plane) WorkspaceCommand(
 	// without its clone, and answer as if it had been asked for none.
 	if body.Clone != nil || kind == nodeapi.CommandWorkspaceClone {
 		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceClone)
+	}
+
+	// AN APPLICATION'S BUILD, ITS POLL AND ITS TOKEN ONLY TO A PROCESS THAT KNOWS THEM
+	// (VersionApplicationGolden, #518): an older one would build the image alone, which a
+	// golden recording an application must never be.
+	if body.Application != nil || kind == nodeapi.CommandGoldenHeld ||
+		body.Deliveries.Has(nodeapi.DeliveryGoldenBuildToken) {
+		pend.minWire = max(pend.minWire, nodeapi.VersionApplicationGolden)
 	}
 
 	if fence.MinWire > pend.minWire {
@@ -420,6 +431,15 @@ func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 		return err.Error()
 	}
 
+	// A GENERATION'S KEY RIDES A SUSPEND OR A RESUME ALONE (#514), whose floor is the wire
+	// that seals: on any other command it would reach a process that may not know it.
+	// A suspend or a resume without one is the node's to refuse, which it does before it asks
+	// its backend anything.
+	if (body.GenerationKey != nil || body.GenerationKeyID != "") && kind != nodeapi.CommandWorkspaceSuspend &&
+		kind != nodeapi.CommandWorkspaceResume {
+		return "carries a workspace's generation key, and only a suspend or a resume does"
+	}
+
 	switch {
 	case body.Home != nil && kind != nodeapi.CommandWorkspaceDestroy && kind != nodeapi.CommandWorkspaceDestroySaved &&
 		kind != nodeapi.CommandWorkspaceSuspend:
@@ -435,14 +455,36 @@ func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 
 func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
 	deliveries := body.Deliveries
-	carries := nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver
+	carries := nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver ||
+		kind == nodeapi.CommandGoldenHeld
 
 	switch {
 	case kind == nodeapi.CommandWorkspaceDeliver && len(deliveries) == 0:
 		return "delivers nothing"
 	case !carries && len(deliveries) > 0:
-		return fmt.Sprintf("carries %d deliveries, and only a workspace's start or a deliver carries any",
-			len(deliveries))
+		return fmt.Sprintf("carries %d deliveries, and only a workspace's start, a deliver or a golden build's poll "+
+			"carries any", len(deliveries))
+	}
+
+	// AN APPLICATION ONLY ON ITS BUILD, ITS BUILD'S POLLS AND ITS CAPTURE (#518), whole, and
+	// every poll names the one it asks about: the token it carries is held to its repository.
+	// Tokens are cleared only by an application's capture.
+	switch {
+	case body.Application != nil && kind != nodeapi.CommandGoldenBuild && kind != nodeapi.CommandGoldenHeld &&
+		kind != nodeapi.CommandGoldenCapture:
+		return "names an application, and only a golden build, its poll or its capture does"
+	case len(body.ClearedTokens) > 0 && (kind != nodeapi.CommandGoldenCapture || body.Application == nil):
+		return "clears tokens, and only an application's capture does"
+	case body.Application != nil:
+		if err := body.Application.Check(); err != nil {
+			return fmt.Sprintf("names an application that is refused: %v", err)
+		}
+
+		if err := nodeapi.CheckCleared(body.ClearedTokens); err != nil {
+			return fmt.Sprintf("clears tokens that are refused: %v", err)
+		}
+	case kind == nodeapi.CommandGoldenHeld:
+		return "names no application, and a golden build's poll asks about one"
 	}
 
 	kinds := make(map[string]bool, len(deliveries))
@@ -462,6 +504,16 @@ func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 
 		if d.Kind == nodeapi.DeliveryRepositoryToken && !strings.EqualFold(d.Repository, body.Repository) {
 			return fmt.Sprintf("carries a token for %s to a workspace of %s", d.Repository, body.Repository)
+		}
+
+		// A BUILD'S TOKEN ON A BUILD'S POLL ALONE, and a poll carries nothing else: a workspace's
+		// guest is never handed a build's token, nor a build's guest a workspace's delivery.
+		switch {
+		case (d.Kind == nodeapi.DeliveryGoldenBuildToken) != (kind == nodeapi.CommandGoldenHeld):
+			return fmt.Sprintf("carries a delivery of kind %s, and a golden build's token rides its poll alone", d.Kind)
+		case d.Kind == nodeapi.DeliveryGoldenBuildToken && !strings.EqualFold(d.Repository, body.Application.Repository):
+			return fmt.Sprintf("carries a build's token for %s to a build of %s", d.Repository,
+				body.Application.Repository)
 		}
 	}
 
@@ -525,11 +577,9 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 
 	out := *capability
 
-	// SUSPENDING ONLY AT THE WIRE THAT SAYS IT (VersionWorkspaceSuspends): below it, a
-	// node is taken to suspend nothing.
-	if negotiated < nodeapi.VersionWorkspaceSuspends {
-		out.Suspends = false
-	}
+	// SUSPENDING AS THE WIRE THAT SAYS IT MEANT IT (VersionWorkspaceSuspends), for what it
+	// implies of forking below; a suspend itself is placed only from the sealed one below.
+	suspends := out.Suspends && negotiated >= nodeapi.VersionWorkspaceSuspends
 
 	// BROWSER SESSIONS ONLY AT THE WIRE THAT CARRIES THEM (VersionBrowserSessions): below
 	// it, a node is taken to run none.
@@ -544,7 +594,11 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 		out.Forks = false
 	}
 
-	out.Forks = out.Runs && (out.Forks || out.Suspends)
+	out.Forks = out.Runs && (out.Forks || suspends)
+
+	// SUSPENDING ONLY AT THE WIRE THAT SEALS WHAT IT CAPTURES (VersionSealedSuspends, #514):
+	// below it, a node is taken to suspend nothing, so no generation is written in the clear.
+	out.Suspends = suspends && negotiated >= nodeapi.VersionSealedSuspends
 
 	// HOMES ONLY AT THE WIRE THAT CARRIES THEM (VersionHomes): below it, a node is taken to
 	// attach none, and is never sent one.

@@ -23,9 +23,15 @@ func (c *Controller) goldens(ctx context.Context) error {
 
 	var errs []error
 
+	building := map[string]bool{}
+
 	for idx := range goldens {
 		g := &goldens[idx]
 		var err error
+
+		if g.State == workspace.GoldenBuilding {
+			building[g.BuilderCompute] = true
+		}
 
 		switch g.State {
 		case workspace.GoldenBuilding:
@@ -45,26 +51,15 @@ func (c *Controller) goldens(ctx context.Context) error {
 		}
 	}
 
+	// A BUILD THAT ENDED, failed or captured, has its tokens revoked and is forgotten.
+	c.settleBuildTokens(building)
+
 	return errors.Join(errs...)
 }
-
-// unbuiltApplication is why a golden that declares an application fails: a release whose
-// admission records none may still have recorded one, and it is never built or published
-// of its image alone.
-const unbuiltApplication = "it declares an application (.billet/golden.yaml), and no node of this release builds " +
-	"one yet (#518)"
 
 // build starts a golden's builder, captures it once it runs, and records the
 // evidence only from the node process that took the builder's launch.
 func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
-	// A GOLDEN THAT DECLARES AN APPLICATION IS NEVER BUILT AS ONE THAT DOES NOT: no node
-	// of this release brings an application's stack up in a build's guest yet (#518), and a
-	// golden published of its image alone would read as built from the declaration it
-	// records. It fails, saying so, and its builder is stopped on proof.
-	if g.Application != "" {
-		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding, unbuiltApplication)
-	}
-
 	b, err := c.alloc.WorkspaceCompute(ctx, g.BuilderCompute)
 	if err != nil {
 		return err
@@ -82,16 +77,10 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 				"the node process its launch was handed to was replaced before the launch was answered")
 		}
 
-		_, err := c.Launch(ctx, b, nodeapi.CommandGoldenBuild,
-			nodeapi.WorkspaceCommand{Image: g.Image, VCPU: g.VCPU, Memory: g.Memory})
-
-		return err
+		return c.launchBuild(ctx, g, b)
 
 	case workspace.PhasePlaced:
-		_, err := c.Launch(ctx, b, nodeapi.CommandGoldenBuild,
-			nodeapi.WorkspaceCommand{Image: g.Image, VCPU: g.VCPU, Memory: g.Memory})
-
-		return err
+		return c.launchBuild(ctx, g, b)
 
 	case workspace.PhaseRunning:
 	default:
@@ -115,9 +104,23 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 			"the node process that started its builder was replaced before it was captured")
 	}
 
-	res, incarnation, err := c.Ask(ctx, b.Node, nodeapi.CommandGoldenCapture, nodeapi.WorkspaceCommand{
-		Compute: b.ID, Provider: b.Provider, Snapshot: g.Snapshot, Scope: g.Scope,
-	}, nodeplane.WorkspaceDispatch{Incarnation: b.HolderIncarnation, Provider: b.Provider})
+	capture := nodeapi.WorkspaceCommand{Compute: b.ID, Provider: b.Provider, Snapshot: g.Snapshot, Scope: g.Scope}
+	dispatch := nodeplane.WorkspaceDispatch{Incarnation: b.HolderIncarnation, Provider: b.Provider}
+
+	// AN APPLICATION'S BUILD IS CAPTURED ONLY AT ITS HOLD, claiming the application it was
+	// admitted for, and only clearing every token its node recorded pushed to the guest, each
+	// proved revoked or past its expiry (#518); its node takes no capture that does not.
+	if g.Application != "" {
+		ready, cleared, err := c.heldAndCleared(ctx, g, b)
+		if err != nil || !ready {
+			return err
+		}
+
+		capture.Application, capture.ClearedTokens = applicationOf(g), cleared
+		dispatch.MinWire = nodeapi.VersionApplicationGolden
+	}
+
+	res, incarnation, err := c.Ask(ctx, b.Node, nodeapi.CommandGoldenCapture, capture, dispatch)
 	if err != nil {
 		return err
 	}
@@ -130,10 +133,17 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 
 	ev := *res.Workspace.Evidence
 
-	err = c.alloc.RecordGoldenEvidence(ctx, b.ID, b.Epoch, incarnation, c.deployment, workspace.GoldenEvidence{
+	// ITS COMPONENTS ONLY FROM A PROCESS WHOSE PAIRING CARRIES THEM (#1230): one below
+	// VersionGoldenComponents never says them, so whatever its answer holds is not its word.
+	var components *[]string
+	if target.Wire >= nodeapi.VersionGoldenComponents {
+		components = res.Workspace.GoldenComponents
+	}
+
+	err = c.alloc.RecordGoldenEvidenceWith(ctx, b.ID, b.Epoch, incarnation, c.deployment, workspace.GoldenEvidence{
 		Deployment: ev.Deployment, Builder: ev.Builder, Scope: ev.Scope, Disk: ev.Disk,
 		Fingerprint: ev.Fingerprint, Record: ev.Record, State: ev.State, Memory: ev.Memory,
-	})
+	}, knownComponents(components))
 	if errors.Is(err, alloc.ErrEvidenceRefused) {
 		c.log.Error("refused a golden's evidence; the build fails and its builder is stopped",
 			"golden", g.ID, "builder", b.ID, "node", b.Node, "error", err)
@@ -144,14 +154,22 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 	return err
 }
 
+// launchBuild asks a golden build's host to start it: an application's through its own
+// launch, which brings its stack up in the guest.
+func (c *Controller) launchBuild(ctx context.Context, g workspace.Golden, b workspace.Compute) error {
+	if g.Application != "" {
+		return c.launchApplicationBuild(ctx, g, b)
+	}
+
+	_, err := c.Launch(ctx, b, nodeapi.CommandGoldenBuild,
+		nodeapi.WorkspaceCommand{Image: g.Image, VCPU: g.VCPU, Memory: g.Memory})
+
+	return err
+}
+
 // publish shares a golden through its store, stops its builder, and publishes it
 // once the builder is proved gone: the VMM a golden came from never runs again.
 func (c *Controller) publish(ctx context.Context, g workspace.Golden) error {
-	// NOR PUBLISHED, captured of its image alone by a release that did not know to refuse it.
-	if g.Application != "" {
-		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenPublishing, unbuiltApplication)
-	}
-
 	b, err := c.alloc.WorkspaceCompute(ctx, g.BuilderCompute)
 	if err != nil {
 		return err
@@ -409,10 +427,18 @@ func (c *Controller) workspaces(ctx context.Context) error {
 		case ws.State == workspace.StateSuspended && ws.Request == workspace.RequestResume:
 			// BEFORE THE GENERATION IS CLAIMED, which spends it: a resume the configuration
 			// would refuse waits, its suspension still eligible, until the configuration
-			// covers it again or the request is withdrawn.
-			if _, cerr := c.withinConfigured(ws.Network); cerr != nil {
-				c.log.Warn("a workspace's resume waits: its network is not one the configuration allows now",
-					"workspace", ws.ID, "error", cerr)
+			// covers it again or the request is withdrawn. Its golden's coding agents' hosts
+			// are judged with it, as its start will judge them.
+			_, refused, rerr := c.startNetwork(ctx, *ws)
+			if rerr != nil {
+				err = rerr
+
+				break
+			}
+
+			if refused != nil {
+				c.log.Warn("a workspace's resume waits: its start would be refused now", "workspace", ws.ID,
+					"error", refused)
 
 				break
 			}
@@ -439,13 +465,16 @@ func (c *Controller) workspaces(ctx context.Context) error {
 func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error {
 	var gen workspace.Generation
 
+	// begun is a generation this pass began, which no node was ever asked to write.
+	begun := false
+
 	if ws.State == workspace.StateRunning {
 		g, err := c.alloc.BeginSuspend(ctx, ws.ID, ws.Epoch)
 		if err != nil {
 			return err
 		}
 
-		gen = g
+		gen, begun = g, true
 	} else {
 		gens, err := c.alloc.Generations(ctx, ws.ID)
 		if err != nil {
@@ -481,6 +510,51 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 		return nil
 	}
 
+	// ONLY TO A PROCESS THAT SEALS WHAT IT CAPTURES (#514): placement asked for one at the
+	// wire, and a node registered lower since waits, since an earlier ask may have reached
+	// it and only "never asked" would let the suspend be undone here.
+	if target.Wire < nodeapi.VersionSealedSuspends {
+		// ONE THIS PASS BEGAN WAS NEVER ASKED, and is undone, the workspace running on.
+		if begun {
+			current, err := c.alloc.Workspace(ctx, ws.ID)
+			if err != nil {
+				return err
+			}
+
+			return c.alloc.AbortSuspend(ctx, ws.ID, current.Epoch, gen.ID, true,
+				fmt.Sprintf("its node speaks wire %d, below the %d a sealed suspend is sent at", target.Wire,
+					nodeapi.VersionSealedSuspends))
+		}
+
+		c.log.Warn("a suspend waits: its node no longer speaks the wire a sealed suspend is sent at",
+			"workspace", ws.ID, "compute", cmp.ID, "node", cmp.Node, "wire", target.Wire)
+
+		return nil
+	}
+
+	// ITS KEY ON THE COMMAND ALONE (#514), made outside any transaction, before anything is
+	// recorded of the suspend's home: a key that cannot be had now is a suspend asked again
+	// next pass, with the same generation.
+	var keyed nodeapi.WorkspaceCommand
+
+	err = c.withGenerationKey(ctx, ws.ID, true, &keyed)
+
+	switch {
+	case errors.Is(err, ErrNoSealingKey) && begun:
+		// NEVER ASKED, SO NOTHING STOPPED: a generation this pass began was never sent to a
+		// node, so the suspend is undone and the workspace runs on. ONE BEGUN BEFORE may have
+		// been sent by an earlier billet, which sent none with a key, and waits below for a
+		// sealing key and its node's answer.
+		current, cerr := c.alloc.Workspace(ctx, ws.ID)
+		if cerr != nil {
+			return cerr
+		}
+
+		return c.alloc.AbortSuspend(ctx, ws.ID, current.Epoch, gen.ID, true, err.Error())
+	case err != nil:
+		return fmt.Errorf("suspend of workspace %s waits for its generation key: %w", ws.ID, err)
+	}
+
 	// ITS OWNER'S HOME NAMED, so its node writes it back before the capture, keeping its
 	// agent (#1316): sent only to a process that settles one, since an older one refuses a
 	// suspend naming a home, and recorded as a destroy's is either way. A hint: one that
@@ -502,12 +576,20 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 
 	c.homeUnanswered(ctx, ws.ID, cmp, sent)
 
-	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, nodeapi.WorkspaceCommand{
+	body := nodeapi.WorkspaceCommand{
 		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Generation: gen.ID, Home: sent,
-	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
+	}
+
+	body.GenerationKeyID, body.GenerationKey = keyed.GenerationKeyID, keyed.GenerationKey
+
+	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, body,
+		nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
 	if err != nil {
 		return err
 	}
+
+	// WHAT THE NODE SAID IS RECORDED AND LOGGED BELOW, and never with the key it was sent.
+	res.Error = scrubbedCommand(res.Error, body)
 
 	if res.Workspace.Aborted {
 		// AN ABORTED SUSPEND STOPPED NOTHING: what its home held before is what it holds.
@@ -530,10 +612,21 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 	ev := *res.Workspace.Generation
 
 	if gen.State == workspace.GenerationWriting {
-		if err := c.alloc.CompleteGeneration(ctx, gen.ID, workspace.GenerationEvidence{
+		evidence := workspace.GenerationEvidence{
 			Workspace: ev.Workspace, Generation: ev.Generation, Source: ev.Source, Fingerprint: ev.Fingerprint,
 			Record: ev.Record, State: ev.State, Memory: ev.Memory, SystemSnap: ev.SystemSnap, VolumeSnap: ev.VolumeSnap,
-		}); err != nil {
+		}
+
+		// EVIDENCE CARRYING THE KEY IT WAS SENT IS NEVER RECORDED (#514): refused as any
+		// evidence the ledger refuses, and quoted nowhere.
+		var err error
+		if echoesKey(evidence, body.GenerationKey) {
+			err = fmt.Errorf("%w: the node's evidence carries the generation key it was sent", alloc.ErrEvidenceRefused)
+		} else {
+			err = c.alloc.CompleteGeneration(ctx, gen.ID, evidence)
+		}
+
+		if err != nil {
 			// EVIDENCE THE LEDGER REFUSES IS NO GENERATION, and a VMM the node proved
 			// stopped is still gone: it is released on that proof, which leaves the
 			// generation unwritten and the workspace needing recovery, rather than held
@@ -776,12 +869,13 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return err
 	}
 
-	// THE WORKSPACE'S OWN NETWORK, on every VMM it runs in, and only while the
-	// configuration still allows it. One recorded with none (a row from before migration
-	// 89) is never started: its egress would be no list.
-	network, err := c.withinConfigured(ws.Network)
+	network, refused, err := c.startNetwork(ctx, ws)
 	if err != nil {
-		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, err))
+		return err
+	}
+
+	if refused != nil {
+		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, refused))
 	}
 
 	body := nodeapi.WorkspaceCommand{
@@ -857,6 +951,27 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// anything is minted for it.
 	if ws.ConversationResumed && ws.State == workspace.StateCreating && target.Wire < ResumeWire {
 		return nil
+	}
+
+	// A RESUME ONLY TO A PROCESS THAT OPENS A SEALED GENERATION (#514): one registered lower
+	// since placement waits, its generation held, and nothing is unwrapped or minted for it.
+	if kind == nodeapi.CommandWorkspaceResume {
+		if target.Wire < nodeapi.VersionSealedSuspends {
+			return nil
+		}
+
+		// A RESUME WAITS FOR ITS KEY, holding its generation, as it waits for its home: it
+		// runs at most once, and a key that cannot be had now may be had next pass. ONE
+		// THAT HAS NONE NEVER OPENS, and its start is ended.
+		switch err := c.withGenerationKey(ctx, ws.ID, false, &body); {
+		case errors.Is(err, ErrNoGenerationKey):
+			return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be resumed: %w", ws.ID, err))
+		case err != nil:
+			c.log.Warn("a resume waits: its workspace's generation key cannot be had", "workspace", ws.ID,
+				"compute", cmp.ID, "error", err)
+
+			return nil
+		}
 	}
 
 	// A CREATE ASKED A TASK STARTS ONLY WHERE ITS AGENT IS TOLD IT (#1321): read on every

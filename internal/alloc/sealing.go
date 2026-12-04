@@ -11,6 +11,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgerdb"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // Sealing (#1024): the registry of the key-encryption keys held outside the ledger,
@@ -647,6 +648,20 @@ func (a *Allocator) RecordDataKey(ctx context.Context, p DataKey) (DataKey, erro
 		if current.ID != p.KeyID {
 			return fmt.Errorf("%w: key %s is current now, not %s, which %s %s's data key was wrapped under",
 				ErrSealingKeyMoved, current.ID, p.KeyID, p.Domain, p.Owner)
+		}
+
+		// A WORKSPACE'S GENERATIONS' KEY ONLY FOR ONE NOT BEING DESTROYED (#514), judged in this
+		// transaction: FinishDestroy shreds what it has, and a key recorded after would outlive it.
+		if p.Domain == workspaceGenerationsDomain {
+			ws, err := readWorkspaceTx(ctx, q, p.Owner)
+			if err != nil {
+				return err
+			}
+
+			if ws.State == workspace.StateDestroying || ws.State.Terminal() {
+				return fmt.Errorf("%w: workspace %s is %s, and no generation key is made for it", ErrSealingKeyRefused,
+					ws.ID, ws.State)
+			}
 		}
 
 		if err := q.InsertSealingDataKey(ctx, ledgerdb.InsertSealingDataKeyParams{

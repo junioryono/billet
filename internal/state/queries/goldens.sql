@@ -14,14 +14,14 @@ VALUES (@id, @scope, @image, @vcpu, @memory, @provider, @builder_compute, @node,
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
        requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind,
-       network, application, application_commit, application_digest
+       network, application, application_commit, application_digest, components
   FROM goldens WHERE id = @id;
 
 -- name: ListGoldens :many
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
        requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind,
-       network, application, application_commit, application_digest
+       network, application, application_commit, application_digest, components
   FROM goldens
  WHERE (CAST(@include_removed AS BIGINT) = 1 OR state NOT IN ('removed', 'failed'))
  ORDER BY created_at DESC, id
@@ -33,7 +33,7 @@ SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
        requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind,
-       network, application, application_commit, application_digest
+       network, application, application_commit, application_digest, components
   FROM goldens
  WHERE state = 'published'
  ORDER BY created_at, id;
@@ -43,7 +43,7 @@ SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
        requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind,
-       network, application, application_commit, application_digest
+       network, application, application_commit, application_digest, components
   FROM goldens
  WHERE state IN ('building', 'publishing', 'retired', 'removing')
  ORDER BY created_at, id;
@@ -52,10 +52,12 @@ SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id
 -- What the golden-build compute's node reported its capture published. Only while
 -- the golden is building: evidence is written once, and never over a record a
 -- restore may already have carried.
+-- components is the generation's installed components as its node read them (#1230),
+-- NULL for a node that could not tell, written with the evidence and never after.
 UPDATE goldens
    SET deployment = @deployment, disk = @disk, fingerprint = @fingerprint,
        record_digest = @record_digest, state_digest = @state_digest,
-       memory_digest = @memory_digest, state = 'publishing'
+       memory_digest = @memory_digest, components = @components, state = 'publishing'
  WHERE id = @id AND state = 'building';
 
 -- name: SetGoldenState :execrows

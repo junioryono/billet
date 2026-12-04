@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/workspacesecret"
 )
 
@@ -89,6 +90,10 @@ const (
 	// every mount target under billet's check access point's mount-only credential
 	// (VersionHomesProbe, #1184), and touches no workspace.
 	CommandHomesProbe CommandKind = "homes_probe"
+	// CommandGoldenHeld asks a golden build's node, once and briefly, whether its guest is
+	// at its hold, and hands an application build's guest its token (VersionApplicationGolden,
+	// #518). It captures nothing.
+	CommandGoldenHeld CommandKind = "golden_held"
 )
 
 // IsWorkspaceCommand reports whether a kind is one of the workspace or golden
@@ -100,7 +105,7 @@ func IsWorkspaceCommand(k CommandKind) bool {
 		CommandGoldenBuild, CommandGoldenCapture, CommandGoldenShare, CommandGoldenFetch,
 		CommandGoldenRemove, CommandGoldenDisks, CommandGoldenReclaim, CommandNodeFingerprint,
 		CommandWorkspaceFind, CommandWorkspaceDeliver, CommandBrowserLaunch, CommandBrowserSave,
-		CommandWorkspaceDestroySaved, CommandWorkspaceClone, CommandHomesProbe:
+		CommandWorkspaceDestroySaved, CommandWorkspaceClone, CommandHomesProbe, CommandGoldenHeld:
 		return true
 	default:
 		return false
@@ -118,9 +123,10 @@ type WorkspaceCapability struct {
 	Store string `json:"store,omitempty"`
 	// Suspends says its provider suspends and resumes a workspace, takes a view of its
 	// checkout and forks one, the readiness a resume needs among it
-	// (provider.WorkspaceSuspender), from VersionWorkspaceSuspends (#1070). Absent, a
-	// suspend of a workspace on it is refused before anything is recorded, and below
-	// VersionWorkspaceForks a view or a fork too.
+	// (provider.WorkspaceSuspender), sent from VersionWorkspaceSuspends (#1070). It counts
+	// for suspending only from VersionSealedSuspends (#514), and for forking from
+	// VersionWorkspaceSuspends. Absent, a suspend of a workspace on it is refused before
+	// anything is recorded, and below VersionWorkspaceForks a view or a fork too.
 	Suspends bool `json:"suspends,omitempty"`
 	// Forks says its provider takes a view of a workspace's checkout and forks one
 	// (provider.WorkspaceForker), from VersionWorkspaceForks (#1150); a provider that
@@ -209,6 +215,13 @@ type WorkspaceCommand struct {
 	// Generation names a suspension to write, and GenerationEvidence one to resume.
 	Generation         string              `json:"generation,omitempty"`
 	GenerationEvidence *GenerationEvidence `json:"generation_evidence,omitempty"`
+	// GenerationKey, from VersionSealedSuspends, is the workspace's data key a suspend
+	// seals its generation's memory and state under and a resume opens them with (#514),
+	// base64, and GenerationKeyID the id the ledger knows it by, which the seal binds. Sent
+	// on a suspend and a resume alone, a Credential held by pointer, so it renders redacted
+	// everywhere but on the wire; a node keeps it only for the command.
+	GenerationKey   *Credential `json:"generation_key,omitempty"`
+	GenerationKeyID string      `json:"generation_key_id,omitempty"`
 	// View, ViewWorkspace and ViewSnap name a fork's source view, and Branch the
 	// branch the fork is left on.
 	View          string `json:"view,omitempty"`
@@ -257,6 +270,17 @@ type WorkspaceCommand struct {
 	// gone, from VersionHomes: its backend, its owner and, for EFS, its access point, never
 	// a credential (HomeDelivery.CheckNamed). On a destroy or a removal without discard only.
 	Home *HomeDelivery `json:"home,omitempty"`
+	// Application is the application a golden_build brings up in its guest
+	// (VersionApplicationGolden, #518), and golden_held's and golden_capture's of the same
+	// build: absent, a golden of its image alone. A node captures a build its jail records
+	// with an application only from a golden_capture naming the same one.
+	Application *GoldenApplication `json:"application,omitempty"`
+	// ClearedTokens is what an application build's golden_capture clears (#518): every
+	// token its node reported pushed to the guest, each proved revoked at GitHub or, the
+	// controller says, past its expiry. A node captures such a build only when every token
+	// its jail records is among them, and one cleared by expiry only once it is past that
+	// expiry on the node's own clock too. Never logged.
+	ClearedTokens []ClearedToken `json:"cleared_tokens,omitempty"`
 	// Clone is a workspace's launch asking its guest to clone the workspace's repository
 	// into its checkout at its owner's ref (VersionWorkspaceClone, #1150): only a create's
 	// launch carries it, never a fork's, a resume's or a browser session's.
@@ -483,6 +507,14 @@ func (c WorkspaceCommand) LogValue() slog.Value {
 // installation token of its target's workspaces App for its one repository, which the
 // guest's credential helper hands git. Repository, Token and ExpiresAt carry it.
 const DeliveryRepositoryToken = "repository-token"
+
+// DeliveryGoldenBuildToken is a golden build's token (#518): an installation token of the
+// repository's workspaces App for its contents, read, and nothing else, which the build's
+// guest clones the commit its golden was admitted at with. It is handed to the guest's root
+// receiver, never its metadata, only with golden_held for a build that carries an
+// application, and revoked, proved at GitHub, before the guest is captured. Repository,
+// Token and ExpiresAt carry it, as a repository token's do.
+const DeliveryGoldenBuildToken = "golden-build-token"
 
 // DeliveryWorkspaceSecrets is a workspace's secrets (#1008, ADR-043): the set its
 // controller resolved for it, which the node pushes to the guest's receiver over vsock
@@ -950,6 +982,22 @@ func (d WorkspaceDelivery) Check() error {
 		}
 
 		return nil
+	case DeliveryGoldenBuildToken:
+		switch {
+		case d.Repository == "":
+			return errors.New("a golden build's token names no repository")
+		case d.Token == nil || *d.Token == "" || len(*d.Token) > maxDeliveredToken:
+			return errors.New("a golden build's token carries no token, or one longer than GitHub mints")
+		case !printableToken(string(*d.Token)):
+			return errors.New("a golden build's token has a space, a control character or a byte outside " +
+				"ASCII, which git could not be given")
+		case d.ExpiresAt.IsZero():
+			return errors.New("a golden build's token does not say when it expires")
+		case d.Secrets != nil || d.Home != nil:
+			return errors.New("a golden build's token carries another kind's fields")
+		}
+
+		return nil
 	case DeliveryWorkspaceSecrets:
 		switch {
 		case d.Secrets == nil:
@@ -1100,6 +1148,8 @@ type GoldenDisk struct {
 // an outcome read out of prose is how a reworded error releases capacity a VMM is
 // still using.
 type WorkspaceResult struct {
+	// Hold is golden_held's answer (VersionApplicationGolden, #518).
+	Hold *GoldenHold `json:"hold,omitempty"`
 	// Stopped says a destroy or a suspend proved the VMM gone (provider.TeardownStopped),
 	// or a failed workspace start proved it left no instance while its checkout may hold
 	// a guest's writes (provider.WorkspaceHost.CheckoutMayHoldData, #976).
@@ -1124,8 +1174,12 @@ type WorkspaceResult struct {
 	Found   bool `json:"found,omitempty"`
 	Running bool `json:"running,omitempty"`
 	// Evidence is a capture's, and Generation a suspend's.
-	Evidence   *SnapshotEvidence   `json:"evidence,omitempty"`
-	Generation *GenerationEvidence `json:"generation,omitempty"`
+	Evidence *SnapshotEvidence `json:"evidence,omitempty"`
+	// GoldenComponents, from VersionGoldenComponents, is a capture's: the image components
+	// billet installed into the generation the golden's builder booted, as the node read them
+	// from the store (#1230). nil says nothing (a node that could not tell, or an older one).
+	GoldenComponents *[]string           `json:"golden_components,omitempty"`
+	Generation       *GenerationEvidence `json:"generation,omitempty"`
 	// ViewSnap is a view's snapshot.
 	ViewSnap string `json:"view_snap,omitempty"`
 	// Fingerprint is a host's for the image asked.
@@ -1253,6 +1307,213 @@ type OpenWorkspaceComputesResponse struct {
 type OpenWorkspaceCompute struct {
 	ID   string `json:"id"`
 	Kind string `json:"kind"`
+}
+
+// GoldenApplication is the application a golden is built from (#518), as golden_build
+// carries it: the declaration's canonical encoding as the control plane recorded it, the
+// commit it was read at and the file's digest, which the build's guest compares with the
+// file it clones, and the repository by its name and GitHub's id.
+type GoldenApplication struct {
+	Declaration  string `json:"declaration"`
+	Commit       string `json:"commit"`
+	Digest       string `json:"digest"`
+	Repository   string `json:"repository"`
+	RepositoryID int64  `json:"repository_id"`
+}
+
+var (
+	goldenCommitRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	goldenDigestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+)
+
+// Check holds an application to what a build of it needs: a declaration the guest's rules
+// read back (goldenspec.Decode), a whole commit, the file's digest, and the repository.
+func (a GoldenApplication) Check() error {
+	switch {
+	case !goldenCommitRe.MatchString(a.Commit):
+		return errors.New("a golden's application names no whole commit")
+	case !goldenDigestRe.MatchString(a.Digest):
+		return errors.New("a golden's application names no sha256 digest of its declaration")
+	case a.Repository == "" || len(a.Repository) > 200 || a.RepositoryID <= 0:
+		return errors.New("a golden's application names no repository")
+	}
+
+	if _, err := goldenspec.Decode([]byte(a.Declaration)); err != nil {
+		return fmt.Errorf("a golden's application: %w", err)
+	}
+
+	return nil
+}
+
+// The states a golden build's guest is answered in by golden_held.
+const (
+	// HoldHeld is a guest at its hold, its build ended well: for an application, claiming
+	// the commit and the declaration it built, which the node held equal to the command's.
+	HoldHeld = "held"
+	// HoldNotYet is a guest not at its hold yet: booting, or still building.
+	HoldNotYet = "not_yet"
+	// HoldUnfit is a guest at its hold that can never be a golden, for Reason.
+	HoldUnfit = "unfit"
+)
+
+// Why a build's guest is unfit, a closed set: the hold's own reasons, and the build's.
+const (
+	// UnfitBuild is an application's build that failed: its clone, its images or its
+	// stack did not come up.
+	UnfitBuild = "build"
+	// UnfitUnclassified is a compose service the declaration does not class.
+	UnfitUnclassified = "unclassified"
+	// UnfitUnhealthy is a service not healthy within the build's timeout.
+	UnfitUnhealthy = "unhealthy"
+	// UnfitTimedOut is a build past its timeout.
+	UnfitTimedOut = "timed_out"
+	// UnfitToken is a build whose token never reached its guest within its bound, or
+	// whose receiver was still running at the hold.
+	UnfitToken = "token"
+	// UnfitWarm is a warm service that runs as no fork may: privileged, in the host's
+	// namespaces, with added capabilities or devices, or mounting what is no named volume.
+	UnfitWarm = "warm"
+	// UnfitClaim is a guest whose hold claimed no application, or another than the one the
+	// command names: an image older than the application build, or a build of another.
+	UnfitClaim = "claim"
+	// UnfitGuest is a guest the hold refused for a reason of its own (guesthold's).
+	UnfitGuest = "guest"
+)
+
+var unfitReasons = map[string]bool{
+	UnfitBuild: true, UnfitUnclassified: true, UnfitUnhealthy: true, UnfitTimedOut: true, UnfitToken: true,
+	UnfitWarm: true, UnfitClaim: true, UnfitGuest: true,
+}
+
+// GoldenHold is what golden_held answers: where the build's guest is, and for an
+// application held, the commit and the declaration's digest it claims.
+type GoldenHold struct {
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+	Commit string `json:"commit,omitempty"`
+	Digest string `json:"digest,omitempty"`
+	// TokenHeld says the build's guest holds the token this command carried, or one before
+	// it: the node pushed it and its receiver answered held.
+	TokenHeld bool `json:"token_held,omitempty"`
+	// Tokens is every token the build's jail recorded before it was pushed to the guest,
+	// whether or not the guest took it: what a capture must clear.
+	Tokens []PushedToken `json:"tokens,omitempty"`
+}
+
+// MaxBuildTokens bounds the tokens a golden build's jail records pushed to its guest, and so
+// what golden_held reports and golden_capture clears: a build is handed one, and another
+// only when one expired untaken.
+const MaxBuildTokens = 8
+
+// PushedToken is a token a golden build's node recorded before it pushed it to the guest
+// (#518): its fingerprint (agentauth.TokenFingerprint, never the bearer) and its expiry as
+// GitHub gave it. Neither is ever logged.
+type PushedToken struct {
+	Fingerprint string    `json:"fingerprint"`
+	ExpiresAt   time.Time `json:"expires_at"`
+}
+
+// String keeps a fingerprint out of anything formatted with %v.
+func (PushedToken) String() string { return "[pushed token]" }
+
+// GoString keeps a fingerprint out of anything formatted with %#v.
+func (PushedToken) GoString() string { return "[pushed token]" }
+
+// LogValue keeps a fingerprint out of every log.
+func (PushedToken) LogValue() slog.Value { return slog.StringValue("[pushed token]") }
+
+// ClearedToken is one token a capture clears (#518): by its fingerprint, and whether the
+// controller proved it revoked at GitHub, or clears it as past its expiry, which the node
+// holds to its own clock as well. Never logged.
+type ClearedToken struct {
+	Fingerprint string `json:"fingerprint"`
+	Revoked     bool   `json:"revoked,omitempty"`
+}
+
+// String keeps a fingerprint out of anything formatted with %v.
+func (ClearedToken) String() string { return "[cleared token]" }
+
+// GoString keeps a fingerprint out of anything formatted with %#v.
+func (ClearedToken) GoString() string { return "[cleared token]" }
+
+// LogValue keeps a fingerprint out of every log.
+func (ClearedToken) LogValue() slog.Value { return slog.StringValue("[cleared token]") }
+
+// Check holds a pushed token to a fingerprint's form and an expiry.
+func (t PushedToken) Check() error {
+	if !goldenDigestRe.MatchString(t.Fingerprint) || t.ExpiresAt.IsZero() {
+		return errors.New("a pushed token names no sha256 fingerprint and expiry")
+	}
+
+	return nil
+}
+
+// CheckCleared holds a capture's cleared tokens to their bound and a fingerprint's form.
+func CheckCleared(cleared []ClearedToken) error {
+	if len(cleared) > MaxBuildTokens {
+		return fmt.Errorf("a capture clears %d tokens, and a build is pushed at most %d", len(cleared),
+			MaxBuildTokens)
+	}
+
+	for _, c := range cleared {
+		if !goldenDigestRe.MatchString(c.Fingerprint) {
+			return errors.New("a capture clears a token by no sha256 fingerprint")
+		}
+	}
+
+	return nil
+}
+
+// LogValue says where a build's guest is and how many tokens its node recorded, never which.
+func (h GoldenHold) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("state", h.State), slog.String("reason", h.Reason),
+		slog.Bool("token_held", h.TokenHeld), slog.Int("tokens", len(h.Tokens)))
+}
+
+// Check holds an answer to its closed vocabulary.
+func (h GoldenHold) Check() error {
+	if len(h.Tokens) > MaxBuildTokens {
+		return fmt.Errorf("a golden build's hold reports %d tokens pushed, past the %d a build is pushed",
+			len(h.Tokens), MaxBuildTokens)
+	}
+
+	// A GUEST THAT HOLDS A TOKEN NONE WAS RECORDED FOR is a node that cannot say what a
+	// capture must clear.
+	if h.TokenHeld && len(h.Tokens) == 0 {
+		return errors.New("a golden build's hold says its guest holds a token and reports none recorded")
+	}
+
+	for _, t := range h.Tokens {
+		if err := t.Check(); err != nil {
+			return err
+		}
+	}
+
+	switch h.State {
+	case HoldHeld:
+		if h.Reason != "" {
+			return errors.New("a held golden build names a reason")
+		}
+
+		if (h.Commit != "" || h.Digest != "") &&
+			(!goldenCommitRe.MatchString(h.Commit) || !goldenDigestRe.MatchString(h.Digest)) {
+			return errors.New("a held golden build claims no whole commit and digest")
+		}
+	case HoldNotYet:
+		if h.Reason != "" || h.Commit != "" || h.Digest != "" {
+			return errors.New("a golden build not yet held claims what only a held one does")
+		}
+	case HoldUnfit:
+		if !unfitReasons[h.Reason] || h.Commit != "" || h.Digest != "" {
+			return errors.New("an unfit golden build names no reason of the closed set")
+		}
+	default:
+		// NOTHING OF IT IS QUOTED: a poll that carried the build's token is answered with
+		// this, so a state a node got wrong may be anything it held.
+		return errors.New("a golden build's hold answered a state nothing defines")
+	}
+
+	return nil
 }
 
 // MaxAgentPrompt bounds a scheduled workspace's prompt on the wire (#1321): it rides the
