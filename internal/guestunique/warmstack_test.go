@@ -553,8 +553,8 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 		case "docker restart --timeout 10 " + dbID:
 			probing.put(t, containerdService, 998, 1, probing.now(t)+1, false)
 		case "systemctl show --property=MainPID --value containerd.service":
-			// GONE ONCE LOOKED AT: an exec that ends in a moment.
-			if mains++; mains == 1 {
+			// GONE BY THE SECOND LOOK: an exec that ends in a moment, after the first saw it.
+			if mains++; mains == 2 {
 				probing.drop(t, containerdService, 998)
 			}
 		}
