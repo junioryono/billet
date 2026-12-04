@@ -258,7 +258,8 @@ func liveRestore(path string) error {
 			dec.UseNumber()
 
 			var read map[string]any
-			if err := dec.Decode(&read); err != nil || read == nil || dec.More() {
+			if err := dec.Decode(&read); err != nil || read == nil ||
+				!errors.Is(dec.Decode(&struct{}{}), io.EOF) {
 				return errors.New("dockerd's configuration is not one JSON object, so it is not changed")
 			}
 
@@ -322,6 +323,10 @@ type inspected struct {
 		ExitCode int    `json:"ExitCode"`
 		Health   *struct {
 			Status string `json:"Status"`
+			Log    []struct {
+				Start    time.Time `json:"Start"`
+				ExitCode int       `json:"ExitCode"`
+			} `json:"Log"`
 		} `json:"Health"`
 	} `json:"State"`
 	Config struct {
@@ -341,6 +346,9 @@ type inspected struct {
 		DeviceRequests    []json.RawMessage `json:"DeviceRequests"`
 		DeviceCgroupRules []string          `json:"DeviceCgroupRules"`
 		SecurityOpt       []string          `json:"SecurityOpt"`
+		Tmpfs             map[string]string `json:"Tmpfs"`
+		MaskedPaths       []string          `json:"MaskedPaths"`
+		ReadonlyPaths     []string          `json:"ReadonlyPaths"`
 	} `json:"HostConfig"`
 	Mounts []struct {
 		Type   string `json:"Type"`
@@ -408,14 +416,25 @@ func (d *dockerCLI) Containers(ctx context.Context) ([]guestgolden.Container, er
 			State:   c.State.Status, ExitCode: c.State.ExitCode, Privileged: hc.Privileged,
 			HostPID: hc.PidMode == "host", HostIPC: hc.IpcMode == "host", HostNetwork: hc.NetworkMode == "host",
 			HostUTS: hc.UTSMode == "host", HostUserns: hc.UsernsMode == "host", HostCgroupns: hc.CgroupnsMode == "host",
-			CapAdd:       hc.CapAdd,
-			Devices:      len(hc.Devices) + len(hc.DeviceRequests) + len(hc.DeviceCgroupRules),
-			Unconfined:   unconfined(hc.SecurityOpt),
+			CapAdd:  hc.CapAdd,
+			Devices: len(hc.Devices) + len(hc.DeviceRequests) + len(hc.DeviceCgroupRules),
+			// /proc's and /sys's masks gone is systempaths=unconfined, which compose writes
+			// there and not in SecurityOpt.
+			Unconfined:   unconfined(hc.SecurityOpt) || len(hc.MaskedPaths) == 0 || len(hc.ReadonlyPaths) == 0,
 			CgroupParent: hc.CgroupParent,
 		}
 
-		if c.State.Health != nil {
-			out.Health = c.State.Health.Status
+		if h := c.State.Health; h != nil {
+			out.Health = h.Status
+
+			// THE LAST PROBE, if it passed: docker keeps the newest last.
+			if n := len(h.Log); n > 0 && h.Log[n-1].ExitCode == 0 {
+				out.HealthAt = h.Log[n-1].Start
+			}
+		}
+
+		for range hc.Tmpfs {
+			out.Mounts = append(out.Mounts, guestgolden.Mount{Type: "tmpfs"})
 		}
 
 		for _, m := range c.Mounts {
@@ -490,8 +509,10 @@ func systemctlRun(ctx context.Context, name string, args ...string) ([]byte, err
 //
 // MEASURED on the shared host's systemd 255 (the guest's), 2026-12-04: --uid gives the
 // account its supplementary groups (docker's) and its home; --wait answers the command's
-// own exit status; and a child it started under setsid is gone with the unit, which ends
-// inactive.
+// own exit status, and a nonzero one for a command its own SIGTERM ended; a child it started
+// under setsid is gone with the unit, which ends inactive; and without
+// --expand-environment=no systemd substitutes $NAME and ${NAME} in the command's arguments
+// before it runs, which the declaration's words must never be.
 func warmUp(ctx context.Context, run commandRun, argv []string, checkout, account string, env []string) error {
 	suffix := make([]byte, 6)
 	if _, err := rand.Read(suffix); err != nil {
@@ -500,7 +521,7 @@ func warmUp(ctx context.Context, run commandRun, argv []string, checkout, accoun
 
 	unit := "billet-golden-warm-up-" + hex.EncodeToString(suffix) + ".service"
 
-	args := []string{"--unit=" + unit, "--wait", "--collect", "--quiet", "--service-type=exec",
+	args := []string{"--unit=" + unit, "--wait", "--collect", "--quiet", "--service-type=exec", "--expand-environment=no",
 		"--uid=" + account, "--working-directory=" + checkout, "--property=KillMode=control-group",
 		"--property=TimeoutStopSec=10s", "--setenv=PATH=" + stackPath}
 

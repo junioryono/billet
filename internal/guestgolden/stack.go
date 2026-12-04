@@ -36,6 +36,9 @@ type Container struct {
 	State    string
 	ExitCode int
 	Health   string
+	// HealthAt is when the last probe of its own healthcheck began, zero for one that never
+	// probed or whose last probe failed.
+	HealthAt time.Time
 	// OneOff is a container `docker compose run` made, never a service's own.
 	OneOff bool
 	// Privileged, the host namespaces it shares, the capabilities added, the devices it is
@@ -109,6 +112,16 @@ type StackSteps struct {
 	Record func(StackRecord) error
 	// Poll is how often the build looks at its stack while it waits; zero is stackPoll.
 	Poll time.Duration
+	// Now is the clock a health check's freshness is read on; nil is time.Now.
+	Now func() time.Time
+}
+
+func (s StackSteps) now() time.Time {
+	if s.Now == nil {
+		return time.Now()
+	}
+
+	return s.Now()
 }
 
 func (s StackSteps) poll() time.Duration {
@@ -177,7 +190,7 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 		return failed(ctx)
 	}
 
-	if why := awaitHealthy(ctx, spec, spec.ServiceNames(), d, s); why != "" {
+	if why := awaitHealthySince(ctx, spec, spec.ServiceNames(), time.Time{}, d, s); why != "" {
 		return why
 	}
 
@@ -187,18 +200,21 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 		}
 
 		// STILL HEALTHY AFTER IT: a warm-up that broke a warm service leaves no golden.
-		if why := awaitHealthy(ctx, spec, spec.WarmServices(), d, s); why != "" {
+		if why := awaitHealthySince(ctx, spec, spec.WarmServices(), time.Time{}, d, s); why != "" {
 			return why
 		}
 	}
+
+	removed := s.now()
 
 	if why := removeCheckoutServices(ctx, spec, d, s); why != "" {
 		return why
 	}
 
-	// AND THE WARM SERVICES HEALTHY STILL, without the checkout's: what the golden carries is
-	// judged as it will be carried.
-	if why := awaitHealthy(ctx, spec, spec.WarmServices(), d, s); why != "" {
+	// AND THE WARM SERVICES HEALTHY STILL, without the checkout's, by a probe begun since they
+	// went: docker's own status says what its last probe found, which may predate them. What
+	// the golden carries is judged as it will be carried.
+	if why := awaitHealthySince(ctx, spec, spec.WarmServices(), removed, d, s); why != "" {
 		return why
 	}
 
@@ -240,14 +256,16 @@ func failed(ctx context.Context) string {
 	return guesthold.RefusedBuild
 }
 
-// awaitHealthy waits for every service named to be healthy as the declaration judges it,
+// awaitHealthySince waits for every service named to be healthy as the declaration judges it,
 // within the build's bound: unfit as unhealthy for a one-shot that exited otherwise, or a
 // service gone, and as timed out for one never healthy before the bound.
-func awaitHealthy(ctx context.Context, spec goldenspec.Spec, names []string, d Docker, s StackSteps) string {
+func awaitHealthySince(ctx context.Context, spec goldenspec.Spec, names []string, since time.Time, d Docker,
+	s StackSteps,
+) string {
 	for {
 		containers, err := d.Containers(ctx)
 		if err == nil {
-			healthy, why := judgeHealth(ctx, spec, names, containers, s)
+			healthy, why := judgeHealth(ctx, spec, names, since, containers, s)
 			if why != "" {
 				return why
 			}
@@ -270,8 +288,8 @@ func awaitHealthy(ctx context.Context, spec goldenspec.Spec, names []string, d D
 }
 
 // judgeHealth reports whether every service named is healthy now, or why one never will be.
-func judgeHealth(ctx context.Context, spec goldenspec.Spec, names []string, containers []Container,
-	s StackSteps,
+func judgeHealth(ctx context.Context, spec goldenspec.Spec, names []string, since time.Time,
+	containers []Container, s StackSteps,
 ) (bool, string) {
 	all := true
 
@@ -310,7 +328,7 @@ func judgeHealth(ctx context.Context, spec goldenspec.Spec, names []string, cont
 				switch {
 				case c.State != "running" && c.State != "created" && c.State != "restarting":
 					return false, guesthold.RefusedUnhealthy
-				case c.Health != "healthy":
+				case c.Health != "healthy" || (!since.IsZero() && !c.HealthAt.After(since)):
 					all = false
 				}
 			}

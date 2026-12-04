@@ -37,12 +37,12 @@ const realCompose = `services:
     image: nginx:alpine
     pull_policy: never
     privileged: true
+    security_opt: [systempaths=unconfined]
     pid: host
     ipc: host
     uts: host
     cap_add: [SYS_PTRACE]
     device_cgroup_rules: ["c 1:3 r"]
-    security_opt: [seccomp=unconfined]
     volumes: [bound:/data]
     tmpfs: [/scratch]
 volumes:
@@ -164,6 +164,16 @@ func TestTheDockerAdapterReadsARealDockerd(t *testing.T) {
 	bound := slices.IndexFunc(given.Mounts, func(m guestgolden.Mount) bool { return m.Type == "volume" })
 	if bound < 0 || given.Mounts[bound].Driver != "local" || given.Mounts[bound].Options == 0 {
 		t.Errorf("the volume binding a path reads %+v, want the local driver with its options", given.Mounts)
+	}
+
+	// A SERVICE'S tmpfs, which compose writes into HostConfig and not always its mounts.
+	if !slices.ContainsFunc(given.Mounts, func(m guestgolden.Mount) bool { return m.Type == "tmpfs" }) {
+		t.Errorf("the container's tmpfs was not read: %+v", given.Mounts)
+	}
+
+	// AND THE WARM SERVICE'S OWN PROBE, timed: a healthy service names when its last probe began.
+	if db.HealthAt.IsZero() || time.Since(db.HealthAt) > time.Minute {
+		t.Errorf("the warm service's last probe began at %v, want a moment ago", db.HealthAt)
 	}
 
 	if once.ExitCode != 0 {

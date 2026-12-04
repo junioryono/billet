@@ -49,6 +49,9 @@ type fakeDocker struct {
 	stuck       bool
 	alsoRemoves []string
 	afterRemove func([]Container)
+	// staleHealth leaves every healthy container's last probe where it was before the first
+	// look, as a healthcheck that has not run since would.
+	staleHealth bool
 }
 
 func (d *fakeDocker) record(e string) {
@@ -85,7 +88,15 @@ func (d *fakeDocker) Containers(context.Context) ([]Container, error) {
 		return nil, d.listErr
 	}
 
-	return slices.Clone(d.held), nil
+	// EACH LOOK FINDS A HEALTHY CONTAINER PROBED JUST NOW, unless its probes stopped.
+	out := slices.Clone(d.held)
+	for i := range out {
+		if out[i].Health == "healthy" && !d.staleHealth {
+			out[i].HealthAt = time.Now()
+		}
+	}
+
+	return out, nil
 }
 
 func (d *fakeDocker) Remove(_ context.Context, services []string) error {
@@ -265,6 +276,9 @@ func TestWhatAGoldenMayNotCarryRefusesIt(t *testing.T) {
 		"dockerd unread at the last look": {func(g *stackGuest) {
 			g.docker.listErr, g.docker.listErrFrom = errors.New("dockerd"), 5
 		}, guesthold.RefusedBuild},
+		"a warm service healthy only by a probe from before the checkout's went": {func(g *stackGuest) {
+			g.docker.staleHealth = true
+		}, guesthold.RefusedTimedOut},
 		"a warm service unhealthy once the checkout's are gone": {func(g *stackGuest) {
 			g.docker.afterRemove = func(held []Container) {
 				for i := range held {

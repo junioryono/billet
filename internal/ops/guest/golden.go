@@ -79,7 +79,14 @@ func goldenBuild(ctx context.Context, env cli.Env, args []string) error {
 	} else {
 		steps := goldenSteps(store, log)
 		steps.Stack = stackSteps(req.Repository, req.Commit)
+		started := time.Now()
 		result = guestgolden.Build(ctx, req, checkout, steps)
+
+		// BUILT ONLY WITHIN ITS BOUND, as it is recorded.
+		if result.State == guestgolden.Built && time.Since(started) > req.Timeout {
+			result = guestgolden.Outcome{State: guestgolden.Failed, Reason: guesthold.RefusedTimedOut,
+				Commit: result.Commit, Digest: result.Digest}
+		}
 	}
 
 	if err := guestgolden.WriteOutcome(*outcome, result); err != nil {

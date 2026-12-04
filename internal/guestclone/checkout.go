@@ -118,7 +118,8 @@ func EmptyCheckout(checkout string) error {
 }
 
 // openPathNoFollow opens the absolute, clean path dir as a directory, one component at a time
-// from the root, following no link at any of them, and answers the device of its parent.
+// from the root, following no link and crossing no mount at any of them (openUnder: a bind
+// mount of the same filesystem included), and answers the device of its parent.
 func openPathNoFollow(dir string) (int, uint64, error) {
 	rel, ok := strings.CutPrefix(dir, "/")
 	if !ok || rel == "" || filepath.Clean(dir) != dir {
@@ -139,7 +140,7 @@ func openPathNoFollow(dir string) (int, uint64, error) {
 			return -1, 0, err
 		}
 
-		next, err := openDir(fd, name)
+		next, err := openUnder(fd, name)
 		_ = unix.Close(fd)
 
 		if err != nil {
