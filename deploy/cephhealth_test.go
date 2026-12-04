@@ -28,6 +28,7 @@ func cephHealthScript(t *testing.T, stateDir string) string {
 		"{{ billet_alert_email | quote }}":           "to@example.com",
 		"{{ billet_ceph_wear_alert_percent | int }}": "80",
 		"state_dir=/var/lib/billet/health":           "state_dir='" + stateDir + "'",
+		"nvme_class=/sys/class/nvme":                 "nvme_class='" + filepath.Join(stateDir, "no-nvme") + "'",
 		cephHealthSingleCopyPools:                    "'billet-cache'",
 	} {
 		if !strings.Contains(script, from) {
@@ -37,9 +38,11 @@ func cephHealthScript(t *testing.T, stateDir string) string {
 		script = strings.ReplaceAll(script, from, to)
 	}
 
-	// A DEVICE LIST IS UNREADABLE HERE, which adds nothing to a health episode;
-	// tests/ceph-wear-alert.yml runs the wear check itself.
+	// A DEVICE LIST IS UNREADABLE HERE, and the host has no NVMe controller, which
+	// adds nothing to a health episode; tests/ceph-wear-alert.yml runs the wear check
+	// itself. timeout runs the stubs, so the host's own ceph is never asked.
 	stubs := `ceph() { case " $* " in *" device "*) return 1 ;; esac; cat "$HEALTH"; [ ! -e "$HEALTH.fail" ]; }
+timeout() { if [ "$1" = -k ]; then shift 2; fi; shift; "$@"; }
 mail() { while [ $# -gt 0 ]; do if [ "$1" = -s ]; then printf '%s\n' "$2" >>"$MAILED"; fi; shift; done; cat >/dev/null; }
 hostname() { printf 'node-1\n'; }
 `
@@ -257,5 +260,42 @@ func TestTheCephHealthAlertReadsTheOldStateAsSeen(t *testing.T) {
 				t.Fatalf("a new problem after the carried state mailed %q (%v)", body, err)
 			}
 		})
+	}
+}
+
+// AN ANSWER LARGER THAN A HEALTH REPORT IS NONE: past 1 MiB it is read no further and
+// mailed as unreadable, never held whole in the shell.
+func TestTheCephHealthAlertReadsNoAnswerPastItsBound(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS != "linux" {
+		t.Skip("the script uses GNU mv -T, as the hosts it is installed on do")
+	}
+
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "state")
+	healthFile := filepath.Join(dir, "health")
+	mailed := filepath.Join(dir, "mailed")
+
+	huge := healthNearfull + strings.Repeat("    osd.0 is near full\n", 1<<20/23+1)
+	if err := os.WriteFile(healthFile, []byte(huge), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", cephHealthScript(t, stateDir))
+	cmd.Env = append(os.Environ(), "HEALTH="+healthFile, "MAILED="+mailed)
+
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+
+	subjects, err := os.ReadFile(mailed)
+	if err != nil || !strings.Contains(string(subjects), "CEPH_UNREADABLE") || strings.Contains(string(subjects), "NEARFULL") {
+		t.Fatalf("an answer past the bound mailed %q (%v)", subjects, err)
+	}
+
+	if state, err := os.ReadFile(filepath.Join(stateDir, "ceph.last")); err != nil ||
+		string(state) != stateMarker+"CEPH_UNREADABLE\n" {
+		t.Fatalf("the state is %q (%v)", state, err)
 	}
 }
