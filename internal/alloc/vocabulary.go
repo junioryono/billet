@@ -76,35 +76,40 @@ const (
 	// RootPoolFullReason marks a job its node stopped because the pool its root disk
 	// was on ran out of space (ADR-033). An older plane reads it as an external
 	// party's reason, a reclaim, which is a re-run cause too.
-	RootPoolFullReason      = lease.RootPoolFullReason
-	UsageCPU                = lease.UsageCPU
-	UsageMemory             = lease.UsageMemory
-	UsageOOM                = lease.UsageOOM
-	UsageIO                 = lease.UsageIO
-	UsageNet                = lease.UsageNet
-	UsageThreads            = lease.UsageThreads
-	UsagePressure           = lease.UsagePressure
-	UsageEnergy             = lease.UsageEnergy
-	EnergyRAPL              = lease.EnergyRAPL
-	EnergyRAPLUnsplit       = lease.EnergyRAPLUnsplit
-	EnergyProcess           = lease.EnergyProcess
-	EnergyMeter             = lease.EnergyMeter
-	UsageSourceHost         = lease.UsageSourceHost
-	UsageSeriesCodec        = lease.UsageSeriesCodec
-	UsageSeriesCodecClocked = lease.UsageSeriesCodecClocked
-	UsageSeriesCodecGaps    = lease.UsageSeriesCodecGaps
-	MaxUsageSeriesBytes     = lease.MaxUsageSeriesBytes
-	MaxJobDestinations      = lease.MaxJobDestinations
-	MaxDestinationOpenings  = lease.MaxDestinationOpenings
-	SlowReplyMillis         = lease.SlowReplyMillis
-	GuestReportCodec        = lease.GuestReportCodec
-	MaxEgressRefusedNames   = lease.MaxEgressRefusedNames
-	MaxEgressDenied         = lease.MaxEgressDenied
-	MaxEgressNamedAddrs     = lease.MaxEgressNamedAddrs
-	MaxEgressNamesPerAddr   = lease.MaxEgressNamesPerAddr
-	MaxGuestReportBytes     = lease.MaxGuestReportBytes
-	TestResultsCodec        = lease.TestResultsCodec
-	MaxTestResultsBytes     = lease.MaxTestResultsBytes
+	RootPoolFullReason = lease.RootPoolFullReason
+	// DisruptionEgressUnrestored and EgressUnrestoredReason mark a job its node stopped
+	// because its allowlist's rules had gone and could not be put back (#1450). An older
+	// plane reads the reason as an external party's, a reclaim, which is a re-run cause too.
+	DisruptionEgressUnrestored = lease.DisruptionEgressUnrestored
+	EgressUnrestoredReason     = lease.EgressUnrestoredReason
+	UsageCPU                   = lease.UsageCPU
+	UsageMemory                = lease.UsageMemory
+	UsageOOM                   = lease.UsageOOM
+	UsageIO                    = lease.UsageIO
+	UsageNet                   = lease.UsageNet
+	UsageThreads               = lease.UsageThreads
+	UsagePressure              = lease.UsagePressure
+	UsageEnergy                = lease.UsageEnergy
+	EnergyRAPL                 = lease.EnergyRAPL
+	EnergyRAPLUnsplit          = lease.EnergyRAPLUnsplit
+	EnergyProcess              = lease.EnergyProcess
+	EnergyMeter                = lease.EnergyMeter
+	UsageSourceHost            = lease.UsageSourceHost
+	UsageSeriesCodec           = lease.UsageSeriesCodec
+	UsageSeriesCodecClocked    = lease.UsageSeriesCodecClocked
+	UsageSeriesCodecGaps       = lease.UsageSeriesCodecGaps
+	MaxUsageSeriesBytes        = lease.MaxUsageSeriesBytes
+	MaxJobDestinations         = lease.MaxJobDestinations
+	MaxDestinationOpenings     = lease.MaxDestinationOpenings
+	SlowReplyMillis            = lease.SlowReplyMillis
+	GuestReportCodec           = lease.GuestReportCodec
+	MaxEgressRefusedNames      = lease.MaxEgressRefusedNames
+	MaxEgressDenied            = lease.MaxEgressDenied
+	MaxEgressNamedAddrs        = lease.MaxEgressNamedAddrs
+	MaxEgressNamesPerAddr      = lease.MaxEgressNamesPerAddr
+	MaxGuestReportBytes        = lease.MaxGuestReportBytes
+	TestResultsCodec           = lease.TestResultsCodec
+	MaxTestResultsBytes        = lease.MaxTestResultsBytes
 )
 
 // ErrLeaseNotFound means the lease does not exist, or is already terminal.
