@@ -513,8 +513,9 @@ func systemctlRun(ctx context.Context, name string, args ...string) ([]byte, err
 // --expand-environment=no systemd substitutes $NAME and ${NAME} in the command's arguments
 // before it runs, which the declaration's words must never be.
 func warmUp(ctx context.Context, run commandRun, argv []string, checkout, account string, env []string) error {
-	// A PROGRAM, never an assignment env would take its first word for and answer at once.
-	if len(argv) == 0 || argv[0] == "" || strings.Contains(argv[0], "=") {
+	// A PROGRAM, never an assignment or an option env would take its first word for and
+	// answer at once.
+	if len(argv) == 0 || argv[0] == "" || strings.Contains(argv[0], "=") || strings.HasPrefix(argv[0], "-") {
 		return errors.New("the warm-up names no program to run")
 	}
 

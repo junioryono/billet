@@ -388,7 +388,7 @@ func TestTheBuildsDockerdKeepsItsContainers(t *testing.T) {
 func TestAWarmUpNamesAProgram(t *testing.T) {
 	t.Parallel()
 
-	for _, argv := range [][]string{nil, {""}, {"STAGE=seed"}, {"STAGE=seed", "make"}} {
+	for _, argv := range [][]string{nil, {""}, {"STAGE=seed"}, {"STAGE=seed", "make"}, {"-"}, {"-i", "make"}} {
 		ran := false
 		run := func(context.Context, string, ...string) ([]byte, error) { ran = true; return nil, nil }
 

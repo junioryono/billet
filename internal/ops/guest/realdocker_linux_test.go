@@ -67,10 +67,6 @@ func TestTheDockerAdapterReadsARealDockerd(t *testing.T) {
 		t.Skip("no docker here")
 	}
 
-	if err := exec.CommandContext(t.Context(), bin, "image", "inspect", "nginx:alpine").Run(); err != nil {
-		t.Skip("no dockerd here answering with nginx:alpine")
-	}
-
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte(realCompose), 0o600); err != nil {
 		t.Fatal(err)
@@ -85,11 +81,19 @@ func TestTheDockerAdapterReadsARealDockerd(t *testing.T) {
 	d := &dockerCLI{bin: bin, compose: goldenspec.Compose{Files: []string{"compose.yaml"}, Project: project},
 		checkout: dir}
 
+	// THE DAEMON THE ADAPTER REACHES, asked and torn down through it: its environment is built
+	// from nothing, so a DOCKER_HOST or a context of the caller's names no other daemon.
+	if _, err := d.run(t.Context(), "image", "inspect", "nginx:alpine"); err != nil {
+		t.Skip("no dockerd here answering with nginx:alpine")
+	}
+
 	t.Cleanup(func() {
-		down := exec.CommandContext(context.WithoutCancel(t.Context()), bin, "compose", "--project-name", project,
-			"--project-directory", dir, "--file", filepath.Join(dir, "compose.yaml"), "down", "--volumes",
-			"--remove-orphans")
-		_ = down.Run() //nolint:errcheck // teardown of the test's own project
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+		defer cancel()
+
+		if _, err := d.run(ctx, d.composeArgs("down", "--volumes", "--remove-orphans")...); err != nil {
+			t.Errorf("the test's own project was not torn down: %v", err)
+		}
 	})
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
