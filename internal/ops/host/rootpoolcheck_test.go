@@ -283,7 +283,9 @@ func TestTheRootPoolCheckCountsTheVolumesWaitingOnThePool(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, stateDir := range []string{dangling, filepath.Join(dangling, "state")} {
+	// SPELLED THROUGH THE LINK AND BACK, as a configuration may be: filepath.Join would
+	// clean the case away.
+	for _, stateDir := range []string{dangling, filepath.Join(dangling, "state"), dangling + "/../state"} {
 		danglingCfg := &config.Config{Node: &config.NodeConfig{StateDir: stateDir,
 			Firecracker: &config.FirecrackerConfig{}}}
 		if out, err := checkPool(t, danglingCfg, true, &fakeRootPool{}); err != nil ||

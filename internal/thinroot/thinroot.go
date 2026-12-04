@@ -87,8 +87,10 @@ type Disk struct {
 	// path; false starts none, as a test that drives the purge itself wants. One pass
 	// runs at a time in this process (passRunning, under passMu), and one asked for
 	// while it runs makes it go round again (passAgain). passes counts the purges a
-	// discard started that have not returned.
+	// discard started that have not returned. purgeBusy, when set, is told each time
+	// the purge lock is found held by another process.
 	autoPurge   bool
+	purgeBusy   func()
 	passMu      sync.Mutex
 	passRunning bool
 	passAgain   bool
@@ -118,6 +120,15 @@ const (
 const (
 	trimBound = 2 * time.Minute
 	trimYield = 50 * time.Millisecond
+)
+
+// errUnmarked is a pool seen losing writes whose guests could not be marked: nothing
+// is freed on it, and the purge's pass ends, since a pool that gets blocks back goes
+// back to writing and would no longer say so. errPurgeBusy is the purge lock held by
+// another process, to a purge that does not wait for it.
+var (
+	errUnmarked  = errors.New("thinroot: the root pool's guests could not be marked as having lost writes")
+	errPurgeBusy = errors.New("thinroot: another process holds the purge")
 )
 
 // removeBound bounds one discarded volume's removal: its device's and its id's;
@@ -387,7 +398,7 @@ func (d *Disk) markIfLosing(reg *thinpool.Registry, status thinpool.Status) erro
 
 	marked, err := reg.MarkLostWrites()
 	if err != nil {
-		return err
+		return errors.Join(errUnmarked, err)
 	}
 
 	if marked > 0 {
@@ -578,15 +589,18 @@ func (d *Disk) purgeVolumes(ctx context.Context, handOff bool) (int, error) {
 	)
 
 	for {
-		n, err := d.purgePass(ctx)
+		// A SWEEP DOES NOT WAIT FOR ANOTHER PROCESS'S PURGE: it hands the volumes to a
+		// purge of its own, which does, and goes on to the store's trash.
+		n, err := d.purgePass(ctx, !handOff)
 		removed += n
 
-		if err != nil {
+		busy := errors.Is(err, errPurgeBusy)
+		if err != nil && !busy {
 			failures = append(failures, err)
 		}
 
 		d.passMu.Lock()
-		again := d.passAgain && ctx.Err() == nil
+		again := (d.passAgain || busy) && ctx.Err() == nil
 		d.passAgain = false
 
 		if again && !handOff {
@@ -609,8 +623,11 @@ func (d *Disk) purgeVolumes(ctx context.Context, handOff bool) (int, error) {
 // purgePass is one pass of purgeVolumes, under the purge lock, which it waits for: a
 // pass another process holds it for may have read the registry before this process's
 // discard, so leaving the volumes to it could leave this one's until the next sweep.
-func (d *Disk) purgePass(ctx context.Context) (int, error) {
-	release, err := d.purgeLock(ctx)
+//
+// A POOL WHOSE GUESTS COULD NOT BE MARKED ENDS THE PASS, before anything more of it
+// is freed.
+func (d *Disk) purgePass(ctx context.Context, wait bool) (int, error) {
+	release, err := d.purgeLock(ctx, wait)
 	if err != nil {
 		return 0, err
 	}
@@ -628,13 +645,19 @@ func (d *Disk) purgePass(ctx context.Context) (int, error) {
 	)
 
 	for _, v := range discarded {
-		d.trim(ctx, pool, v, &budget)
+		if err := d.trim(ctx, pool, v, &budget); err != nil {
+			return removed, errors.Join(append(failures, err)...)
+		}
 
 		if !yield(ctx) {
 			return removed, errors.Join(append(failures, ctx.Err())...)
 		}
 
 		done, err := d.removeDiscarded(ctx, pool, v)
+		if errors.Is(err, errUnmarked) {
+			return removed, errors.Join(append(failures, err)...)
+		}
+
 		if err != nil {
 			failures = append(failures, err)
 
@@ -686,38 +709,47 @@ func (d *Disk) discardedOnPool(ctx context.Context) (*thinpool.Pool, []thinpool.
 // lock and only while the registry still names that volume discarded on that pool: a
 // launch of its name, which removes the record and makes a new volume under the same
 // name, waits for one chunk at most and is never trimmed. A trim that fails is said
-// and stops no removal: it costs the drive's wear, never a guest's data.
-func (d *Disk) trim(ctx context.Context, pool *thinpool.Pool, v thinpool.Volume, budget *time.Duration) {
+// and stops no removal: it costs the drive's wear, never a guest's data. Only a pool
+// whose guests could not be marked is answered, as errUnmarked.
+func (d *Disk) trim(ctx context.Context, pool *thinpool.Pool, v thinpool.Volume, budget *time.Duration) error {
 	for offset := int64(0); ; {
 		// STILL A VOLUME TO TRIM BEFORE ANY OF THE PASS'S YIELD IS SPENT ON IT, at every
 		// poll: one another process purged, a launch replaced or a reboot unmapped costs
 		// no wait. A pool the judgement saw lose writes stops the pass.
 		eligible, err := d.paceChunk(ctx, pool, v, budget)
+		if errors.Is(err, errUnmarked) {
+			return err
+		}
+
 		if err != nil || !eligible {
 			if err != nil {
 				d.log.Warn("could not judge whether a removed root disk's blocks may be discarded",
 					"volume", v.Name, "error", err)
 			}
 
-			return
+			return nil
 		}
 
 		next, done, err := d.trimChunk(ctx, pool, v, offset)
+		if errors.Is(err, errUnmarked) {
+			return err
+		}
+
 		if err != nil {
 			d.log.Warn("could not discard a removed root disk's blocks; the pool frees them without telling its drive",
 				"volume", v.Name, "error", err)
 
-			return
+			return nil
 		}
 
 		if done {
-			return
+			return nil
 		}
 
 		offset = next
 
 		if !yield(ctx) {
-			return
+			return nil
 		}
 	}
 }
@@ -848,9 +880,10 @@ func yield(ctx context.Context) bool {
 }
 
 // purgeLock takes the purge lock, polling every purgeLockPoll while another process
-// holds it, until ctx ends. The file is made only where nothing is, and opened only
-// as a regular file, never through a link, a FIFO or a device.
-func (d *Disk) purgeLock(ctx context.Context) (func(), error) {
+// holds it, until ctx ends; or, unless wait, answers errPurgeBusy at once. The file is
+// made only where nothing is, and opened only as a regular file, never through a
+// link, a FIFO or a device.
+func (d *Disk) purgeLock(ctx context.Context, wait bool) (func(), error) {
 	path := filepath.Join(d.dir, purgeLockFile)
 
 	made, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
@@ -882,9 +915,19 @@ func (d *Disk) purgeLock(ctx context.Context) (func(), error) {
 			return nil, errors.Join(fmt.Errorf("thinroot: lock the purge: %w", err), f.Close())
 		}
 
-		if errors.Is(err, syscall.EWOULDBLOCK) && !pauseFor(ctx, purgeLockPoll) {
-			return nil, errors.Join(fmt.Errorf("thinroot: gave up waiting for the purge lock: %w", context.Cause(ctx)),
-				f.Close())
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			if d.purgeBusy != nil {
+				d.purgeBusy()
+			}
+
+			if !wait {
+				return nil, errors.Join(errPurgeBusy, f.Close())
+			}
+
+			if !pauseFor(ctx, purgeLockPoll) {
+				return nil, errors.Join(fmt.Errorf("thinroot: gave up waiting for the purge lock: %w",
+					context.Cause(ctx)), f.Close())
+			}
 		}
 	}
 }
