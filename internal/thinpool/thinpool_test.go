@@ -19,8 +19,10 @@ type fakeHost struct {
 	size    string
 	// status is what `dmsetup status` of the pool answers.
 	status string
-	// open is each device's open count, "0" when unset.
-	open map[string]string
+	// open is each device's open count, "0" when unset; openSeq, when set, is what
+	// each read of a count answers first, in turn.
+	open    map[string]string
+	openSeq []string
 }
 
 // healthyStatus is a pool in read-write mode.
@@ -78,6 +80,17 @@ func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, e
 
 		return nil, nil
 	case bin == "dmsetup" && args[0] == "info" && args[len(args)-2] == "open":
+		if err := h.fail["dmsetup info open"]; err != nil {
+			return nil, err
+		}
+
+		if len(h.openSeq) > 0 {
+			count := h.openSeq[0]
+			h.openSeq = h.openSeq[1:]
+
+			return []byte(count + "\n"), nil
+		}
+
 		if count, ok := h.open[args[len(args)-1]]; ok {
 			return []byte(count + "\n"), nil
 		}
@@ -237,8 +250,16 @@ func TestActivateLoadsAnExistingPoolAndRefusesABlankDevice(t *testing.T) {
 			withHeader(t, poolHeader())
 			withDeviceNumbers(t)
 
-			if err := testPool(t, h).Activate(t.Context()); err == nil {
+			err := testPool(t, h).Activate(t.Context())
+			if err == nil {
 				t.Fatalf("an active pool %s was accepted", name)
+			}
+
+			// ONLY A POOL OVER OTHER DEVICES IS ANOTHER'S, which a degraded node never
+			// takes the word of; one loaded wrongly over this pool's devices is this one.
+			if other := strings.Contains(table, "8:1") || strings.Contains(table, "259:6 259:5"); other !=
+				errors.Is(err, ErrOtherDevices) {
+				t.Errorf("an active pool %s answered %v", name, err)
 			}
 		})
 	}
@@ -770,7 +791,7 @@ func TestDiscardingAVolumesBlocksNeedsItsTable(t *testing.T) {
 
 	h = newFakeHost()
 	h.devices["billet-root-a"] = volume
-	h.fail["dmsetup info"] = errors.New("device-mapper: info ioctl failed: Permission denied")
+	h.fail["dmsetup info open"] = errors.New("device-mapper: info ioctl failed: Permission denied")
 
 	if _, _, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0); err == nil ||
 		strings.Contains(h.commands(), "blkdiscard") {
@@ -875,5 +896,81 @@ func TestTheRegistryMarksADiscardDurably(t *testing.T) {
 
 	if _, err := OpenRegistry(dir); err == nil {
 		t.Error("a record of discards with no ids was read as none")
+	}
+}
+
+// A RECORD OF DISCARDS THE REGISTRY COULD NOT HAVE HANDED OUT IS REFUSED: one with no
+// registry beside it, or naming an id past the registry's next, as a registry restored
+// from before it would leave, would mark the next volume given that id.
+func TestTheRecordOfDiscardsIsRefusedWhereTheRegistryDidNotHandItsIDsOut(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(dir, discardedFile), []byte(`{"ids":[1]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := OpenRegistry(dir); err == nil {
+		t.Error("discards with no registry beside them were read")
+	}
+
+	if err := os.Remove(filepath.Join(dir, discardedFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	r := newRegistryWith(t, dir, "billet-root-a")
+
+	if err := r.MarkDiscarded("billet-root-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := OpenRegistry(dir); err != nil {
+		t.Fatalf("a registry with its own discard was refused: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, discardedFile), []byte(`{"ids":[1,2]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := OpenRegistry(dir); err == nil || !strings.Contains(err.Error(), "has not handed out") {
+		t.Errorf("a discard of an id not handed out answered %v", err)
+	}
+}
+
+// newRegistryWith is a registry under dir holding one volume per name over one origin.
+func newRegistryWith(t *testing.T, dir string, names ...string) *Registry {
+	t.Helper()
+
+	r, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.RecordOrigin("o", "g"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range names {
+		if _, err := r.Reserve(name, "o"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return r
+}
+
+// AN OPEN COUNT THAT READS 1 FOR A MOMENT, AS UDEV'S PROBE AFTER EACH CLOSE MAKES IT,
+// IS WAITED OUT: the chunk is discarded once it reads 0.
+func TestADiscardWaitsOutAMomentaryOpen(t *testing.T) {
+	t.Parallel()
+
+	h := newFakeHost()
+	h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd3"
+	h.openSeq = []string{"1", "1", "0"}
+
+	if _, done, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0); err != nil || !done ||
+		!strings.Contains(h.commands(), "blkdiscard") {
+		t.Errorf("a momentary open answered %v, %v:\n%s", done, err, h.commands())
 	}
 }

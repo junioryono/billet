@@ -200,8 +200,9 @@ func TestTheRootPoolCheckSaysTheRootDisksMadeInTheStore(t *testing.T) {
 	}
 }
 
-// THE DISCARDED VOLUMES WAITING ON THE POOL ARE COUNTED, and a registry that cannot be
-// read is said so, never as none.
+// THE DISCARDED VOLUMES WAITING ON THE POOL ARE COUNTED, and warned on when the node no
+// longer configures the pool, which alone removes them; a registry that cannot be read
+// is said so, never as none.
 func TestTheRootPoolCheckCountsTheVolumesWaitingOnThePool(t *testing.T) {
 	t.Parallel()
 
@@ -232,6 +233,15 @@ func TestTheRootPoolCheckCountsTheVolumesWaitingOnThePool(t *testing.T) {
 	if out, err := checkPool(t, cfg, true, &fakeRootPool{active: true, status: healthyPool}); err != nil ||
 		!strings.Contains(out, "rootpool 2 discarded root disk(s) wait") {
 		t.Errorf("two volumes waiting answered %v and printed %q", err, out)
+	}
+
+	unpooled := &config.Config{Node: &config.NodeConfig{StateDir: dir, Firecracker: &config.FirecrackerConfig{}}}
+	f := &fakeRootPool{}
+
+	if out, err := checkPool(t, unpooled, true, f); err != nil || len(f.asked) != 0 ||
+		!strings.Contains(out, "WARNING: 2 discarded root disk(s) wait on a root pool this node no longer configures") {
+		t.Errorf("a node without its pool, with two volumes waiting, answered %v, asked %v and printed %q", err,
+			f.asked, out)
 	}
 
 	if err := os.WriteFile(filepath.Join(dir, "thin-volumes.json"), []byte("{"), 0o600); err != nil {

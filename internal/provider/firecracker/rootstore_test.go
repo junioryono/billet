@@ -8,7 +8,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/junioryono/billet/internal/config"
 )
 
 // noClaims fails t if any uid or tap claim is left.
@@ -93,77 +96,80 @@ type emptyStoreDisk struct{ *fakeDisk }
 
 func (emptyStoreDisk) RootStoreID(context.Context) (string, error) { return "", nil }
 
-// madeElsewhereDisk is a root disk that, once a clone is made, names another store
-// for it, as a node's pool that could not take a launch does (#707).
-type madeElsewhereDisk struct {
+// storeRecordingDisk is a root disk that makes its clone in store, recording it through the
+// launch's callback first (#707); recordedAt is the jail's record when the clone was
+// asked, and recordedDiscards each discard by the jail's record.
+type storeRecordingDisk struct {
 	*fakeDisk
-	of    string
-	ofErr error
+	store string
+
+	mu               sync.Mutex
+	recordedAt       string
+	recordedDiscards []string
+	jail             func() string
 }
 
-func (d madeElsewhereDisk) RootStoreOf(context.Context, string) (string, error) { return d.of, d.ofErr }
-
-// A ROOT DISK MADE ELSEWHERE THAN ITS DISK FIRST NAMED IS RECORDED WHERE IT WAS MADE
-// (#707), once it is made, so a teardown by a node configured since discards it there;
-// a disk that cannot say, or names nothing, fails the launch, whose unwind discards
-// the clone and leaves no jail.
-func TestALaunchRecordsWhereItsRootDiskWasMadeOnceMade(t *testing.T) {
-	t.Parallel()
-
-	for name, tc := range map[string]struct {
-		of    string
-		ofErr error
-		want  string
-	}{
-		"made in the store":  {of: "ceph:bbbb/billet-cache", want: "ceph:bbbb/billet-cache"},
-		"made where it said": {of: "thin", want: "thin"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			h := newHarness(t)
-			h.disk.rootStore = "thin"
-			h.p.disk = madeElsewhereDisk{fakeDisk: h.disk, of: tc.of, ofErr: tc.ofErr}
-
-			h.launch(t)
-
-			res, err := resourcesOf(h.p.jailFor(theInstance))
-			if err != nil || res.RootStore != tc.want {
-				t.Fatalf("the jail records its root disk made in %q (%v), want %q", res.RootStore, err, tc.want)
-			}
-		})
+func (d *storeRecordingDisk) CloneRootRecording(
+	ctx context.Context, image, name string, capacity config.ByteSize, record func(string) error,
+) (string, error) {
+	if err := record(d.store); err != nil {
+		return "", err
 	}
 
-	for name, tc := range map[string]struct {
-		of    string
-		ofErr error
-	}{
-		"cannot say":    {ofErr: errors.New("ceph: timed out")},
-		"names nothing": {},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+	d.mu.Lock()
+	d.recordedAt = d.jail()
+	d.mu.Unlock()
 
-			h := newHarness(t)
-			h.disk.rootStore = "thin"
-			h.p.disk = madeElsewhereDisk{fakeDisk: h.disk, of: tc.of, ofErr: tc.ofErr}
+	return d.CloneRoot(ctx, image, name, capacity)
+}
 
-			if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || !strings.Contains(err.Error(), "root disk") {
-				t.Fatalf("a launch whose disk %s answered %v", name, err)
-			}
+func (d *storeRecordingDisk) DiscardRootRecorded(ctx context.Context, name, recorded string) error {
+	d.mu.Lock()
+	d.recordedDiscards = append(d.recordedDiscards, name+"@"+recorded)
+	d.mu.Unlock()
 
-			h.disk.mu.Lock()
-			discarded := slices.Clone(h.disk.discarded)
-			h.disk.mu.Unlock()
+	return d.DiscardRoot(ctx, name)
+}
 
-			if !slices.Contains(discarded, theInstance) {
-				t.Errorf("the launch's clone was not discarded: %v", discarded)
-			}
+// A ROOT DISK MADE ELSEWHERE THAN ITS DISK FIRST NAMED IS RECORDED WHERE IT IS MADE
+// BEFORE IT IS (#707), so a teardown by a node configured since, or by an older
+// binary, discards it there; and a teardown discards by the jail's record.
+func TestALaunchRecordsWhereItsRootDiskIsMadeBeforeIt(t *testing.T) {
+	t.Parallel()
 
-			if _, err := os.Stat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("the failed launch's jail was left: %v", err)
-			}
-		})
+	h := newHarness(t)
+	h.disk.rootStore, h.disk.rootStoreNow = "thin", "ceph:bbbb/billet-cache"
+	disk := &storeRecordingDisk{fakeDisk: h.disk, store: "ceph:bbbb/billet-cache"}
+	disk.jail = func() string {
+		res, err := resourcesOf(h.p.jailFor(theInstance))
+		if err != nil {
+			return "unreadable: " + err.Error()
+		}
+
+		return res.RootStore
+	}
+	h.p.disk = disk
+
+	h.launch(t)
+
+	disk.mu.Lock()
+	recordedAt := disk.recordedAt
+	disk.mu.Unlock()
+
+	if recordedAt != "ceph:bbbb/billet-cache" {
+		t.Fatalf("when the clone was asked the jail recorded %q, want the store it is made in", recordedAt)
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatal(err)
+	}
+
+	disk.mu.Lock()
+	discards := slices.Clone(disk.recordedDiscards)
+	disk.mu.Unlock()
+
+	if !slices.Equal(discards, []string{theInstance + "@ceph:bbbb/billet-cache"}) {
+		t.Errorf("the teardown discarded %v, want by the jail's record", discards)
 	}
 }
 

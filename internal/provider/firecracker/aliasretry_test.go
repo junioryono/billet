@@ -62,7 +62,7 @@ func TestCloneResolvedReResolvesWhenTheGenerationVanishesUnderAnAlias(t *testing
 
 	spec := provider.Spec{Name: "probe", Image: "ubuntu-2404-x64@g20260815033431"}
 
-	device, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@verified", &spec)
+	device, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@verified", &spec, nil)
 	if err != nil {
 		t.Fatalf("a generation deleted under an alias failed instead of resolving to the "+
 			"next: %v", err)
@@ -92,7 +92,7 @@ func TestCloneResolvedDoesNotReResolveAPinnedGeneration(t *testing.T) {
 
 	spec := provider.Spec{Name: "probe", Image: "ubuntu-2404-x64@g20260815033431"}
 
-	if _, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@g20260815033431", &spec); err == nil {
+	if _, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@g20260815033431", &spec, nil); err == nil {
 		t.Fatal("a pinned generation that vanished was silently replaced with another")
 	}
 }
@@ -114,7 +114,7 @@ func TestCloneResolvedGivesUpRatherThanLooping(t *testing.T) {
 
 	spec := provider.Spec{Name: "probe", Image: "ubuntu-2404-x64@g1"}
 
-	if _, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@verified", &spec); err == nil {
+	if _, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@verified", &spec, nil); err == nil {
 		t.Fatal("a generation that vanished on every attempt never gave up")
 	}
 }

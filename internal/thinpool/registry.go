@@ -105,6 +105,13 @@ func OpenRegistry(dir string) (*Registry, error) {
 	data, err := os.ReadFile(filepath.Join(dir, registryFile))
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
+		// MARKS WITH NO REGISTRY are of ids it handed out, and a registry started
+		// again would hand them out again, marked.
+		if len(r.discarded) > 0 {
+			return nil, fmt.Errorf("thinpool: %s marks discarded volumes and there is no volume registry beside it",
+				filepath.Join(dir, discardedFile))
+		}
+
 		return r, nil
 	case err != nil:
 		return nil, fmt.Errorf("thinpool: read the volume registry: %w", err)
@@ -127,6 +134,15 @@ func OpenRegistry(dir string) (*Registry, error) {
 	r.state = registryState{NextID: *file.NextID, Volumes: *file.Volumes, Origins: *file.Origins}
 	if err := r.state.check(); err != nil {
 		return nil, fmt.Errorf("thinpool: the volume registry %s: %w", filepath.Join(dir, registryFile), err)
+	}
+
+	// A MARK OF AN ID THE REGISTRY HAS NOT HANDED OUT is one from a registry restored
+	// from before it, which would mark the next volume given that id.
+	for id := range r.discarded {
+		if id >= r.state.NextID {
+			return nil, fmt.Errorf("thinpool: %s marks thin id %d, which the volume registry has not handed out "+
+				"(next %d)", filepath.Join(dir, discardedFile), id, r.state.NextID)
+		}
 	}
 
 	return r, nil

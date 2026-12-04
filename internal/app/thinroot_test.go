@@ -15,9 +15,10 @@ import (
 // each by its methods, so the provider imports neither and this package, which wires
 // them, is where it is proved.
 var (
-	_ firecracker.RootDisk     = (*thinroot.Disk)(nil)
-	_ firecracker.RootStoreOfs = (*thinroot.Disk)(nil)
-	_ thinroot.Store           = (*ceph.Client)(nil)
+	_ firecracker.RootDisk              = (*thinroot.Disk)(nil)
+	_ firecracker.RecordingRootDisk     = (*thinroot.Disk)(nil)
+	_ firecracker.RecordedRootDiscarder = (*thinroot.Disk)(nil)
+	_ thinroot.Store                    = (*ceph.Client)(nil)
 )
 
 // clonesOnly is a store whose clones and origin listing are all a degraded disk asks
@@ -70,9 +71,16 @@ func TestARootPoolOnADriveNotProvedItsOwnIsNeverActivated(t *testing.T) {
 	}
 
 	const name = "billet-0123456789abcdef0123456789abcdef"
-	if device, err := disk.CloneRoot(t.Context(), "ubuntu-2404-x64@g1", name, 0); err != nil || device != "/dev/rbd0" ||
-		len(store.cloned) != 1 {
-		t.Errorf("a launch on a node without its pool answered %q, %v; the store made %v", device, err, store.cloned)
+	var recorded string
+
+	device, err := disk.CloneRootRecording(t.Context(), "ubuntu-2404-x64@g1", name, 0, func(store string) error {
+		recorded = store
+
+		return nil
+	})
+	if err != nil || device != "/dev/rbd0" || len(store.cloned) != 1 || recorded != "ceph:fsid/billet-cache" {
+		t.Errorf("a launch on a node without its pool answered %q, %v; the store made %v, recorded as %q", device, err,
+			store.cloned, recorded)
 	}
 
 	if f, ok, err := thinroot.ReadFallback(cfg.Node.StateDir); err != nil || !ok || f.Reason != thinroot.FallbackUnavailable {

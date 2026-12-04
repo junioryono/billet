@@ -130,12 +130,20 @@ type RootStores interface {
 	RootStoreHolds(ctx context.Context, name, recorded string) error
 }
 
-// RootStoreOfs is a root disk that can make a clone somewhere other than its
-// RootStoreID said, a node's pool that could not take a launch making it in the site's
-// store (#707), and names where it made one.
-type RootStoreOfs interface {
-	// RootStoreOf names where the clone name was made: never empty.
-	RootStoreOf(ctx context.Context, name string) (string, error)
+// RecordingRootDisk is a root disk that can make a launch's clone somewhere other than
+// its RootStoreID named, a node's pool making it in the site's store when it cannot
+// take it (#707). It calls record with that store's id before it asks for the clone,
+// and makes nothing when record fails, so the jail names where the clone is before it
+// exists.
+type RecordingRootDisk interface {
+	CloneRootRecording(ctx context.Context, image, name string, capacity config.ByteSize,
+		record func(store string) error) (string, error)
+}
+
+// RecordedRootDiscarder is a root disk whose discard acts on where the jail recorded
+// the disk was made, proving that store is still this node's before it discards there.
+type RecordedRootDiscarder interface {
+	DiscardRootRecorded(ctx context.Context, name, recorded string) error
 }
 
 // Provider launches one Firecracker microVM per job.
@@ -1057,7 +1065,18 @@ func (p *Provider) start(
 	if snapshot != "" {
 		device, err = goldens.CloneGolden(ctx, golden.Disk, spec.Name)
 	} else {
-		device, err = p.cloneResolved(ctx, requested, &spec)
+		device, err = p.cloneResolved(ctx, requested, &spec, func(store string) error {
+			was := res.RootStore
+			res.RootStore = store
+
+			if err := p.writeResources(j, res); err != nil {
+				res.RootStore = was
+
+				return err
+			}
+
+			return nil
+		})
 	}
 
 	if err != nil {
@@ -1071,10 +1090,6 @@ func (p *Provider) start(
 		return nil, errors.Join(
 			fmt.Errorf("firecracker: root disk for %s: %w", spec.Name, err),
 			p.unwind(ctx, j, spec, res, err))
-	}
-
-	if err := p.recordWhereMade(ctx, j, &res, spec.Name); err != nil {
-		return nil, errors.Join(err, p.unwind(ctx, j, spec, res, err))
 	}
 
 	// THE FILESYSTEM, NOT ONLY ITS DEVICE. RBD resize makes blocks addressable by
@@ -2565,13 +2580,23 @@ func (p *Provider) releaseStorage(ctx context.Context, j jail, id string, res *r
 	// discard fails, retaining it makes List report the lease and gives a later
 	// Destroy something to find and retry. Removing it first turns the clone into
 	// pool space no inventory can attribute.
-	if err := p.disk.DiscardRoot(ctx, id); err != nil {
+	if err := p.discardRootOf(ctx, id, res.RootStore); err != nil {
 		return fmt.Errorf("firecracker: discard the root disk of %s: %w", id, err)
 	}
 
 	p.markRootDiscarded(j, res)
 
 	return nil
+}
+
+// discardRootOf discards the root disk id where its jail recorded it made, through a
+// disk that acts on that record, and otherwise as the disk discards any.
+func (p *Provider) discardRootOf(ctx context.Context, id, recorded string) error {
+	if discarder, ok := p.disk.(RecordedRootDiscarder); ok && recorded != "" {
+		return discarder.DiscardRootRecorded(ctx, id, recorded)
+	}
+
+	return p.disk.DiscardRoot(ctx, id)
 }
 
 // discardWith releases the root disk and reports it alongside whatever else failed.
@@ -3000,7 +3025,7 @@ func (p *Provider) unwind(
 		return errors.Join(failures...)
 	}
 
-	if err := p.disk.DiscardRoot(ctx, spec.Name); err != nil {
+	if err := p.discardRootOf(ctx, spec.Name, res.RootStore); err != nil {
 		failures = append(failures, fmt.Errorf("firecracker: discard the root disk of %s after a "+
 			"failed launch: %w", spec.Name, err))
 
@@ -3407,42 +3432,6 @@ const VerifiedAlias = "verified"
 // failure should be reported rather than retried into a loop nobody bounded.
 const aliasResolveAttempts = 3
 
-// recordWhereMade records in the jail the store its root disk was made in, once the
-// disk says it made it elsewhere than it first named (#707): a teardown by a node
-// configured since without its pool then discards it there, where that node would
-// otherwise keep the jail for a person. One that cannot be asked or rewritten fails
-// the launch, whose unwind the disk routes to the store it recorded for the clone.
-func (p *Provider) recordWhereMade(ctx context.Context, j jail, res *resources, name string) error {
-	of, ok := p.disk.(RootStoreOfs)
-	if !ok || res.RootStore == "" {
-		return nil
-	}
-
-	id, err := of.RootStoreOf(ctx, name)
-	if err != nil {
-		return fmt.Errorf("firecracker: name where the root disk of %s was made: %w", name, err)
-	}
-
-	if id == "" {
-		return fmt.Errorf("firecracker: the root disk of %s was named as made nowhere", name)
-	}
-
-	if id == res.RootStore {
-		return nil
-	}
-
-	was := res.RootStore
-	res.RootStore = id
-
-	if err := p.writeResources(j, *res); err != nil {
-		res.RootStore = was
-
-		return fmt.Errorf("firecracker: record where the root disk of %s was made: %w", name, err)
-	}
-
-	return nil
-}
-
 // cloneResolved clones the resolved generation, re-resolving if it vanishes.
 //
 // THE WINDOW THIS CLOSES. `@verified` is resolved, then cloned; a reap landing
@@ -3458,13 +3447,24 @@ func (p *Provider) recordWhereMade(ctx context.Context, j jail, res *resources, 
 // A REFERENCE THAT NAMED A GENERATION IS NOT RETRIED. It asked for one exact
 // thing, and answering with a different one is precisely what naming a generation
 // exists to prevent.
+//
+// RECORD IS GIVEN TO A DISK THAT CAN MAKE THE CLONE ELSEWHERE (RecordingRootDisk), which
+// calls it with the store before a clone there; nil makes none elsewhere.
 func (p *Provider) cloneResolved(
 	ctx context.Context,
 	requested string,
 	spec *provider.Spec,
+	record func(store string) error,
 ) (string, error) {
+	clone := p.disk.CloneRoot
+	if recording, ok := p.disk.(RecordingRootDisk); ok && record != nil {
+		clone = func(ctx context.Context, image, name string, capacity config.ByteSize) (string, error) {
+			return recording.CloneRootRecording(ctx, image, name, capacity, record)
+		}
+	}
+
 	for attempt := 1; ; attempt++ {
-		device, err := p.disk.CloneRoot(ctx, spec.Image, spec.Name, spec.Disk)
+		device, err := clone(ctx, spec.Image, spec.Name, spec.Disk)
 		if err == nil {
 			return device, nil
 		}

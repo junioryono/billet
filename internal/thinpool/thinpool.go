@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Runner runs a host command and returns its standard output. An error carries
@@ -97,6 +98,10 @@ func (p *Pool) Active(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+// ErrOtherDevices is an active pool of the name proved to be over devices other than
+// this pool's: positively another pool, never one whose devices could not be read.
+var ErrOtherDevices = errors.New("thinpool: the pool of this name is over other devices")
+
 // isOurs refuses an active pool of the name that is not over this pool's devices
 // or not loaded as billet loads one: an active table names its devices by
 // major:minor, and a pool another tool or an older load made with
@@ -115,7 +120,8 @@ func (p *Pool) isOurs(fields []string) error {
 		}
 
 		if fields[3+i] != want {
-			return fmt.Errorf("thinpool: %s is active over %s, not over %s (%s)", p.Name, fields[3+i], device, want)
+			return fmt.Errorf("thinpool: %s is active over %s, not over %s (%s): %w", p.Name, fields[3+i], device,
+				want, ErrOtherDevices)
 		}
 	}
 
@@ -366,14 +372,8 @@ func (p *Pool) DiscardFrom(ctx context.Context, id uint32, name string, offset i
 		return size, true, nil
 	}
 
-	out, err := p.run(ctx, "dmsetup", "info", "-c", "--noheadings", "-o", "open", name)
-	if err != nil {
-		return offset, false, fmt.Errorf("thinpool: read whether %s is open: %w", name, err)
-	}
-
-	if open := strings.TrimSpace(string(out)); open != "0" {
-		return offset, false, fmt.Errorf("thinpool: %s is held open (%q), so none of its blocks is discarded", name,
-			open)
+	if err := p.closed(ctx, name); err != nil {
+		return offset, false, err
 	}
 
 	length := min(DiscardChunk, size-offset)
@@ -383,6 +383,47 @@ func (p *Pool) DiscardFrom(ctx context.Context, id uint32, name string, offset i
 	}
 
 	return offset + length, offset+length >= size, nil
+}
+
+// openSettle is how long closed waits for a device's open count to read 0, and
+// openPoll how often it reads it: udev's watch probes a device-mapper device each time
+// a writer closes it, so the count read at once after a blkdiscard read 1 in 51 of 100
+// tries and 0 in 20 of 20 tries 200 ms later (kernel 7.0, 2026-12-04).
+var (
+	openSettle = 2 * time.Second
+	openPoll   = 100 * time.Millisecond
+)
+
+// closed answers nil once the device name's open count reads 0 within openSettle, and
+// an error while it reads anything else or cannot be read: a VMM that still holds the
+// disk keeps every block.
+func (p *Pool) closed(ctx context.Context, name string) error {
+	deadline := time.Now().Add(openSettle)
+
+	for {
+		out, err := p.run(ctx, "dmsetup", "info", "-c", "--noheadings", "-o", "open", name)
+		if err != nil {
+			return fmt.Errorf("thinpool: read whether %s is open: %w", name, err)
+		}
+
+		open := strings.TrimSpace(string(out))
+		if open == "0" {
+			return nil
+		}
+
+		if time.Now().After(deadline) {
+			return fmt.Errorf("thinpool: %s is held open (%q), so none of its blocks is discarded", name, open)
+		}
+
+		timer := time.NewTimer(openPoll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return fmt.Errorf("thinpool: read whether %s is open: %w", name, ctx.Err())
+		case <-timer.C:
+		}
+	}
 }
 
 // deleteID deletes thin id from the pool; an id the pool does not have is done.
