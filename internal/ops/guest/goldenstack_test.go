@@ -127,6 +127,10 @@ func TestAHealthCheckReachesTheGuestsLoopbackAlone(t *testing.T) {
 		"http://127.0.0.1:" + port + "/moved": true,
 		"http://127.0.0.1:" + port + "/fails": false,
 		"http://127.0.0.1:1/ok":               false,
+		// HELD TO THE DECLARATION'S GRAMMAR, whoever asks: a host off the loopback, or a
+		// query, is never asked of it, though the loopback would answer it.
+		"http://example.com:" + port + "/ok":   false,
+		"http://127.0.0.1:" + port + "/ok?x=1": false,
 	} {
 		if got := probeLoopback(t.Context(), goldenspec.Health{Kind: goldenspec.HealthHTTP, URL: url}); got != want {
 			t.Errorf("probe of %s = %t, want %t", url, got, want)

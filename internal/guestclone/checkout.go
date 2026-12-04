@@ -59,9 +59,24 @@ func CheckoutCommit(ctx context.Context, checkout, commit string, opts Options) 
 // there, root's or a link, is removed as itself. checkout is reopened from the root one
 // component at a time, following no link at any of them, and a checkout that is a mount of
 // its own (another filesystem than its parent's) is refused: what the repository's code may
-// have left at /work or over the checkout is never what is emptied.
+// have left at /work or over the checkout is never what is emptied. A mount anywhere on the
+// path is refused with it (EXDEV on Linux), so a checkout is emptied only on the filesystem
+// its root is: a build guest's /work/<repo>, on its root disk.
 func EmptyCheckout(checkout string) error {
-	root, parentDev, err := openPathNoFollow(checkout)
+	rel, ok := strings.CutPrefix(checkout, "/")
+	if !ok || rel == "" || filepath.Clean(checkout) != checkout {
+		return errors.New("guestclone: a checkout is an absolute, clean path")
+	}
+
+	return emptyBeneath("/", rel)
+}
+
+// emptyBeneath is EmptyCheckout of the checkout at rel beneath base, a clean relative path
+// walked one component at a time from base as it is, which is opened following no link of
+// its own: "/" for a guest's checkout, and a test's own directory, which a host may reach
+// only through a mount, for a test.
+func emptyBeneath(base, rel string) error {
+	root, parentDev, err := openPathNoFollow(base, rel)
 	if err != nil {
 		return err
 	}
@@ -117,16 +132,17 @@ func EmptyCheckout(checkout string) error {
 	return nil
 }
 
-// openPathNoFollow opens the absolute, clean path dir as a directory, one component at a time
-// from the root, following no link and crossing no mount at any of them (openUnder: a bind
-// mount of the same filesystem included), and answers the device of its parent.
-func openPathNoFollow(dir string) (int, uint64, error) {
-	rel, ok := strings.CutPrefix(dir, "/")
-	if !ok || rel == "" || filepath.Clean(dir) != dir {
+// openPathNoFollow opens the clean relative path rel beneath base as a directory, one
+// component at a time from base, following no link and crossing no mount at any of them
+// (openUnder: a bind mount of the same filesystem included), and answers the device of its
+// parent.
+func openPathNoFollow(base, rel string) (int, uint64, error) {
+	if rel == "" || rel == "." || filepath.IsAbs(rel) || filepath.Clean(rel) != rel ||
+		rel == ".." || strings.HasPrefix(rel, "../") {
 		return -1, 0, errors.New("guestclone: a checkout is an absolute, clean path")
 	}
 
-	fd, err := openDir(unix.AT_FDCWD, "/")
+	fd, err := openDir(unix.AT_FDCWD, base)
 	if err != nil {
 		return -1, 0, err
 	}

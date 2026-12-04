@@ -24,8 +24,13 @@ import (
 //
 // DisruptionRootPoolFull IS ONE (ADR-033): the node stopped the job because its root
 // disk's pool ran out of space, which no job's own disk can do alone (a launch whose
-// root disk is larger than the pool's free data is refused).
-var RerunCauses = [...]Disruption{DisruptionReclaimed, DisruptionGuestAbsent, DisruptionRootPoolFull}
+// root disk is larger than the pool's free data is refused). SO IS
+// DisruptionEgressUnrestored (#1450, ADR-029's amendment of 2026-12-04): the node's rules for
+// the job's allowlist had gone, taken by something other than the job, and the node could not
+// put them back.
+var RerunCauses = [...]Disruption{
+	DisruptionReclaimed, DisruptionGuestAbsent, DisruptionRootPoolFull, DisruptionEgressUnrestored,
+}
 
 // RerunDecision is what became of a job's chance of a re-run. Closed in Go, for
 // the reason a Disruption is, and rendered verbatim where it is not recognised.
@@ -132,6 +137,7 @@ func (a *Allocator) RunRerunCandidates(ctx context.Context, repository string, r
 	err := a.db.View(ctx, func(q querier) error {
 		rows, err := state.ReadQueries(q).ListRerunCandidatesOfRun(ctx, ledgerdb.ListRerunCandidatesOfRunParams{
 			RunID: runID, Repo: repository, CauseOne: string(RerunCauses[0]), CauseTwo: string(RerunCauses[1]), CauseThree: string(RerunCauses[2]),
+			CauseFour: string(RerunCauses[3]),
 			Succeeded: ResultSucceeded, BeforeResult: after.resultAt, BeforeLease: after.leaseID,
 			MaxRows: int64(limit),
 		})
@@ -193,6 +199,7 @@ func (a *Allocator) RerunCandidates(ctx context.Context, since time.Time, after 
 	err := a.db.View(ctx, func(q querier) error {
 		rows, err := state.ReadQueries(q).ListRerunCandidates(ctx, ledgerdb.ListRerunCandidatesParams{
 			CauseOne: string(RerunCauses[0]), CauseTwo: string(RerunCauses[1]), CauseThree: string(RerunCauses[2]),
+			CauseFour: string(RerunCauses[3]),
 			Succeeded: ResultSucceeded, Since: ts(since.UTC()),
 			BeforeResult: after.resultAt, BeforeLease: after.leaseID, MaxRows: int64(limit),
 		})

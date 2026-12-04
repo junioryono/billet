@@ -148,6 +148,8 @@ func explainDisruption(d alloc.Disruption, detail string) string {
 		return "billet destroyed it under the node's configured custody limit"
 	case alloc.DisruptionRootPoolFull:
 		return "its node stopped it because the pool its root disk was on ran out of space"
+	case alloc.DisruptionEgressUnrestored:
+		return "its node stopped it because its network rules could not be restored"
 	}
 
 	return strconv.Quote(string(d))
