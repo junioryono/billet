@@ -231,6 +231,54 @@ func TestTheRealPool(t *testing.T) {
 		t.Error("a write to a volume changed the origin")
 	}
 
+	// THE PURGE'S TRIM ON A REAL THIN VOLUME (#707): DiscardFrom through BLKDISCARD on
+	// the volume's descriptor gives its blocks back to the pool and passes the discard
+	// down to the data device, which a thin id's delete does not; then the judged
+	// removal judges once its device is gone and before its id goes.
+	usedBefore, err := pool.Status(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	discardsBefore := discardSectors(t, data)
+
+	for offset, done := int64(0), false; !done; {
+		next, finished, err := pool.DiscardFrom(t.Context(), 1, vols[0], offset, nil)
+		if err != nil {
+			t.Fatalf("DiscardFrom %s at %d: %v", vols[0], offset, err)
+		}
+
+		offset, done = next, finished
+	}
+
+	usedAfter, err := pool.Status(t.Context())
+	if err != nil || usedAfter.DataUsed >= usedBefore.DataUsed {
+		t.Errorf("a trim of a volume holding written blocks left the pool's data at %d of %d (%v)",
+			usedAfter.DataUsed, usedBefore.DataUsed, err)
+	}
+
+	if passed := discardSectors(t, data) - discardsBefore; passed < (1<<20)/512 {
+		t.Errorf("the trim passed %d sectors of discard down to the data device, want at least the MiB written", passed)
+	}
+
+	if got := readAt(t, "/dev/mapper/"+vols[0], 0, 1<<20); !bytes.Equal(got, want) {
+		t.Error("a trimmed volume does not read its origin again where its writes were")
+	}
+
+	judged := false
+
+	if err := pool.RemoveVolumeJudged(t.Context(), 1, vols[0], func() error {
+		if _, err := os.Stat("/dev/mapper/" + vols[0]); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the judgement ran while the device was still there: %v", err)
+		}
+
+		judged = true
+
+		return nil
+	}); err != nil || !judged {
+		t.Fatalf("RemoveVolumeJudged %s: %v (judged %v)", vols[0], err, judged)
+	}
+
 	for i, v := range vols {
 		for range 2 {
 			if err := pool.RemoveVolume(t.Context(), uint32(i+1), v); err != nil {
@@ -475,8 +523,11 @@ func TestARealDiscardReachesOnlyTheDeviceProved(t *testing.T) {
 		t.Errorf("a discard asked of another device number answered %v", err)
 	}
 
-	if err := discardBlocks(t.Context(), backing, want, 8<<20, 4<<20); err == nil {
-		t.Error("a discard of a regular file was answered")
+	// A REGULAR FILE'S st_rdev READS 0:0, so asked with 0:0 only the type check
+	// refuses it.
+	if err := discardBlocks(t.Context(), backing, "0:0", 8<<20, 4<<20); err == nil ||
+		!strings.Contains(err.Error(), "opened no block device") {
+		t.Errorf("a discard of a regular file answered %v", err)
 	}
 
 	if got := used(); got != before {

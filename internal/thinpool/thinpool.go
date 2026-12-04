@@ -368,17 +368,21 @@ const DiscardChunk int64 = 4 << 30
 // offset, so the pool passes the blocks it frees down to its drive, and answers where
 // the next call goes on from and whether the volume is done: discarded to its end, or
 // gone. A delete passes none (measured on kernel 7.0, 2026-12-04: a thin id's delete
-// returned its 4 GiB to the pool and sent the data device no discard, where blkdiscard
+// returned its 4 GiB to the pool and sent the data device no discard, where a discard
 // of the volume took 179 ms and sent 4 GiB of them), and a consumer drive full of
 // blocks nothing trimmed writes more for each it is given (#707).
 //
 // ONLY ON PROOF, FOR EACH CALL: the device's table proves it thin id of this pool,
 // and its open count is 0, so a guest a teardown wrongly believed gone, whose VMM
-// still holds its disk, keeps every block (blkdiscard's O_EXCL does not conflict
-// with a VMM's plain open). A count that cannot be read discards nothing. Measured on
-// kernel 7.0 with dmsetup 1.02.185 and util-linux 2.39.3 on 2026-12-04: the count
-// reads 0 closed and 1 held by one reader, and a 4 MiB range discard freed exactly
-// 4 MiB of a loop device's backing file.
+// still holds its disk, keeps every block (the discard's own plain open does not
+// conflict with a VMM's). A count that cannot be read discards nothing. Measured on
+// kernel 7.0 with dmsetup 1.02.185 on 2026-12-04: the count reads 0 closed and 1 held
+// by one reader.
+//
+// THE NAME IS BILLET'S: a device-mapper name of billet's prefix is made, removed or
+// renamed only by billet, under the volumes' lock the caller holds, so the number the
+// name has after the checks is the device they read; the descriptor's number makes a
+// discard of any other device impossible whatever the path names.
 //
 // THE DEVICE DISCARDED IS THE ONE PROVED: the discard opens /dev/mapper/<name> and
 // requires the descriptor it holds to be the device of that name by number, read

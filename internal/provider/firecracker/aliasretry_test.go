@@ -185,7 +185,8 @@ func TestARetryUndoesTheStoreAnEarlierTryRecorded(t *testing.T) {
 			_, err := p.cloneResolved(t.Context(), "ubuntu-2404-x64@verified", &spec, record, unrecord)
 
 			if undoErr != nil {
-				if err == nil || disk.tries != 1 {
+				// BOTH CAUSES SAID: the generation that went, and the undo that failed.
+				if !errors.Is(err, errGenerationGone) || !errors.Is(err, undoErr) || disk.tries != 1 {
 					t.Errorf("an undo that failed answered %v after %d tries", err, disk.tries)
 				}
 

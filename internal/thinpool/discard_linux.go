@@ -22,7 +22,9 @@ func discardBlocks(ctx context.Context, path, want string, offset, length int64)
 		return err
 	}
 
-	f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_CLOEXEC, 0)
+	// NONBLOCKING, so no FIFO at the path holds the volumes' lock; the type is
+	// checked on the descriptor after.
+	f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return fmt.Errorf("thinpool: open %s to discard its blocks: %w", path, err)
 	}

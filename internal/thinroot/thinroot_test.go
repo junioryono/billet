@@ -1978,40 +1978,6 @@ func TestARemovalJudgesThePoolAgain(t *testing.T) {
 	}
 }
 
-// AN ORIGIN IS RELEASED ONLY IN THE STORE IT WAS MADE IN: one a node configured since
-// with another store would find absent there is kept.
-func TestAnOriginIsReleasedOnlyInItsStore(t *testing.T) {
-	t.Parallel()
-
-	h := newHarness(t)
-
-	if _, err := h.disk.CloneRootRecording(t.Context(), generation, nameA, 0, h.recorder(nameA)); err != nil {
-		t.Fatal(err)
-	}
-
-	origins := h.registry().Origins()
-	if len(origins) != 1 || origins[0].Store != "ceph:fake/billet-cache" {
-		t.Fatalf("the origin is recorded as %+v", origins)
-	}
-
-	if err := h.disk.DiscardRoot(t.Context(), nameA); err != nil {
-		t.Fatal(err)
-	}
-
-	h.store.mu.Lock()
-	h.store.storeIDOverride = "ceph:other/billet-cache"
-	h.store.mu.Unlock()
-
-	if _, err := h.disk.PurgeTrash(t.Context()); err != nil {
-		t.Logf("the purge answered %v", err)
-	}
-
-	if len(h.store.released) != 0 || len(h.registry().Origins()) != 1 {
-		t.Errorf("an origin made in another store was released (%v) or forgotten (%v)", h.store.released,
-			h.registry().Origins())
-	}
-}
-
 // A CLOCK STEPPED BACK NEVER MAKES THE RECORD OF LAUNCHES IN THE STORE ONE ITS READER
 // REFUSES.
 func TestTheFallbackRecordSurvivesAClockSteppedBack(t *testing.T) {
@@ -2157,36 +2123,6 @@ func TestALaunchThatReadsThePoolFullMarksItsGuests(t *testing.T) {
 	}
 }
 
-// A GENERATION WHOSE ORIGIN WAS MADE IN ANOTHER STORE IS LAUNCHED IN THE STORE, never
-// failed: the origin is kept for its release there, and the registry holds one origin
-// a generation.
-func TestAnOriginInAnotherStoreSendsItsLaunchesToTheStore(t *testing.T) {
-	t.Parallel()
-
-	h := newHarness(t)
-
-	if _, err := h.disk.CloneRootRecording(t.Context(), generation, nameA, 0, h.recorder(nameA)); err != nil {
-		t.Fatal(err)
-	}
-
-	h.store.mu.Lock()
-	h.store.storeIDOverride = "ceph:other/billet-cache"
-	h.store.mu.Unlock()
-
-	device, err := h.disk.CloneRootRecording(t.Context(), generation, nameB, 0, h.recorder(nameB))
-	if err != nil || device != "/dev/rbd-clone-"+nameB {
-		t.Fatalf("a launch whose origin is in another store answered %q, %v", device, err)
-	}
-
-	if f, ok, err := ReadFallback(h.dir); err != nil || !ok || f.Reason != FallbackOrigin {
-		t.Errorf("the record reads %+v, %v, %v; want a launch for its origin", f, ok, err)
-	}
-
-	if h.store.recorded[nameB] != "ceph:other/billet-cache" {
-		t.Errorf("the launch recorded %v", h.store.recorded)
-	}
-}
-
 // A LAUNCH THAT REMOVES A RECORD OF ITS NAME READING ANOTHER GENERATION LETS GO OF THAT
 // GENERATION'S ORIGIN, which no volume reads any more.
 func TestARelaunchReleasesTheOriginItsOldRecordRead(t *testing.T) {
@@ -2286,5 +2222,10 @@ func TestWaitingMakesNothing(t *testing.T) {
 
 	if _, _, err := Waiting(t.Context(), "relative"); err == nil {
 		t.Error("a state directory that is not absolute was read")
+	}
+
+	// A STATE DIRECTORY THAT CANNOT BE READ IS COULD NOT TELL, never none.
+	if _, _, err := Waiting(t.Context(), filepath.Join(dir, "missing")); err == nil {
+		t.Error("a state directory that does not exist was read as holding nothing")
 	}
 }

@@ -17,9 +17,8 @@ import (
 // registryFile is the registry's name under its directory, and discardedFile the
 // record of its volumes' discards beside it.
 const (
-	registryFile     = "thin-volumes.json"
-	discardedFile    = "thin-discarded.json"
-	originStoresFile = "thin-origin-stores.json"
+	registryFile  = "thin-volumes.json"
+	discardedFile = "thin-discarded.json"
 )
 
 // Volume is one thin volume the node made: its device name, its thin id, and the
@@ -60,16 +59,6 @@ type discardedState struct {
 type Origin struct {
 	Name       string `json:"name"`
 	Generation string `json:"generation"`
-	// Store is the store the origin was made in, by its id: a node configured since
-	// with another releases it there only. Empty for one recorded before stores were.
-	// KEPT IN A FILE OF ITS OWN (originStoresFile), as the discards are, so a node
-	// binary from before it that rewrites this file whole drops none.
-	Store string `json:"-"`
-}
-
-// originStoresState is the record of the stores origins were made in, by origin name.
-type originStoresState struct {
-	Stores *map[string]string `json:"stores"`
 }
 
 // maxThinID is the largest thin id dm-thin accepts: a device id is 24 bits.
@@ -105,21 +94,15 @@ type Registry struct {
 	mu        sync.Mutex
 	state     registryState
 	discarded map[uint32]bool
-	// stores is the store each origin was made in, by name.
-	stores map[string]string
 }
 
 // OpenRegistry reads the registry under dir, or starts an empty one if it has
 // never been written. A file that cannot be read or parsed is an error: an empty
 // registry over a pool with volumes in it would reclaim nothing and reuse ids.
 func OpenRegistry(dir string) (*Registry, error) {
-	r := &Registry{dir: dir, state: registryState{NextID: 1}, discarded: map[uint32]bool{}, stores: map[string]string{}}
+	r := &Registry{dir: dir, state: registryState{NextID: 1}, discarded: map[uint32]bool{}}
 
 	if err := r.readDiscarded(); err != nil {
-		return nil, err
-	}
-
-	if err := r.readOriginStores(); err != nil {
 		return nil, err
 	}
 
@@ -203,65 +186,6 @@ func (r *Registry) readDiscarded() error {
 	return nil
 }
 
-// readOriginStores reads the record of the stores origins were made in: none written is
-// none, and one that cannot be read is an error, never none.
-func (r *Registry) readOriginStores() error {
-	data, err := regularfile.ReadFile(filepath.Join(r.dir, originStoresFile), recordLimit,
-		regularfile.Options{NoFollow: true})
-
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return nil
-	case err != nil:
-		return fmt.Errorf("thinpool: read the record of origins' stores: %w", err)
-	}
-
-	var file originStoresState
-	if err := json.Unmarshal(data, &file); err != nil || file.Stores == nil {
-		return fmt.Errorf("thinpool: the record of origins' stores %s is not readable", filepath.Join(r.dir,
-			originStoresFile))
-	}
-
-	for name, store := range *file.Stores {
-		if name == "" || store == "" {
-			return fmt.Errorf("thinpool: the record of origins' stores names %q in %q", name, store)
-		}
-
-		r.stores[name] = store
-	}
-
-	return nil
-}
-
-// writeOriginStores installs the stores of the origins recorded, and of name, durably;
-// a store of an origin no longer recorded is dropped. The caller holds r.mu.
-func (r *Registry) writeOriginStores(name, store string) (map[string]string, error) {
-	next := map[string]string{}
-
-	for _, o := range r.state.Origins {
-		if s := r.stores[o.Name]; s != "" {
-			next[o.Name] = s
-		}
-	}
-
-	next[name] = store
-
-	data, err := json.MarshalIndent(originStoresState{Stores: &next}, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("thinpool: encode the record of origins' stores: %w", err)
-	}
-
-	if _, err := (durablefile.Installer{}).Install(r.dir, originStoresFile, 0o600, func(w io.Writer) error {
-		_, err := w.Write(append(data, '\n'))
-
-		return err
-	}); err != nil {
-		return nil, fmt.Errorf("thinpool: write the record of origins' stores: %w", err)
-	}
-
-	return next, nil
-}
-
 // check refuses a state billet would not have written: an id at or past the next,
 // a name or generation recorded twice, or a volume over an origin not recorded.
 func (s registryState) check() error {
@@ -297,15 +221,10 @@ func (s registryState) check() error {
 	return nil
 }
 
-// RecordOrigin records an origin of generation, after it is made, in no store named.
+// RecordOrigin records an origin of generation, after it is made. Recording one
+// already recorded is done; a generation recorded under another name, or a name
+// under another generation, is refused.
 func (r *Registry) RecordOrigin(name, generation string) error {
-	return r.RecordOriginIn(name, generation, "")
-}
-
-// RecordOriginIn records an origin of generation made in store, after it is made.
-// Recording one already recorded is done; a generation recorded under another name,
-// or a name under another generation, is refused.
-func (r *Registry) RecordOriginIn(name, generation, store string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -317,18 +236,6 @@ func (r *Registry) RecordOriginIn(name, generation, store string) error {
 			return fmt.Errorf("thinpool: origin %s of %s is already recorded as %s of %s", name, generation,
 				o.Name, o.Generation)
 		}
-	}
-
-	// THE STORE FIRST: a crash before the origin is recorded leaves a store of an
-	// origin not recorded, dropped at the next write; the other order would leave an
-	// origin recorded in no store, released wherever the node is configured.
-	if store != "" {
-		stores, err := r.writeOriginStores(name, store)
-		if err != nil {
-			return err
-		}
-
-		r.stores = stores
 	}
 
 	next := r.state
@@ -513,10 +420,6 @@ func (r *Registry) Origins() []Origin {
 	defer r.mu.Unlock()
 
 	out := append([]Origin(nil), r.state.Origins...)
-	for i := range out {
-		out[i].Store = r.stores[out[i].Name]
-	}
-
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 
 	return out

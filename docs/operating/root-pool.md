@@ -37,7 +37,6 @@ A launch is made as an RBD clone in the cache pool instead, as on a node without
 - the pool is out of space, read-only, asking for a check, or failed;
 - the pool's fill cannot be read;
 - the root disk is larger than the pool's free data;
-- the generation's origin was made in a store this node no longer uses, which keeps it for its release there;
 - the pool could not be proved and activated at the node's start (the node tries both again at the first sweep at least five minutes after its last try, so within about ten minutes, and never makes a pool).
 
 The node keeps its capacity, and that job's writes go to the OSDs. Before each such clone the node writes the cluster and pool it is made in into the launch's jail, so its teardown discards it there, and a node configured since with another cluster keeps the jail for a person rather than discard anything elsewhere. Each launch made there is counted in `<node.state_dir>/root-pool-fallback.json` once its clone is made, and a launch the node cannot count fails; the next launch on the pool clears the count. `billet check` warns on the record, and the node's metrics report it as `billet_node_root_disk_fallbacks{reason}` and `billet_node_root_disk_fallback_since_seconds`. Any other failure on the pool still fails the launch.

@@ -100,7 +100,13 @@ func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, e
 
 		return []byte("0\n"), nil
 	case bin == "dmsetup" && args[0] == "info":
-		return []byte("252:0\n"), nil
+		// THE POOL IS 252:0 AND EVERY VOLUME 252:7, so a number read of the wrong one
+		// shows.
+		if args[len(args)-1] == "billet-roots" {
+			return []byte("252:0\n"), nil
+		}
+
+		return []byte("252:7\n"), nil
 	case bin == "dmsetup" && args[0] == "status":
 		return []byte(h.status + "\n"), nil
 	case bin == "dmsetup" && args[0] == "remove":
@@ -1007,7 +1013,7 @@ func TestADiscardIsAskedOfTheDeviceItsNameHasNow(t *testing.T) {
 	after := strings.TrimPrefix(h.commands(), before)
 	if !strings.Contains(before, "-o open billet-root-a") ||
 		!strings.Contains(after, "dmsetup info -c --noheadings -o major,minor billet-root-a\nblkdiscard --offset 0 "+
-			"--length 1048576 /dev/mapper/billet-root-a want 252:0") {
+			"--length 1048576 /dev/mapper/billet-root-a want 252:7") {
 		t.Errorf("the judgement ran after\n%s\nand before\n%s", before, after)
 	}
 
@@ -1026,79 +1032,6 @@ func TestADiscardIsAskedOfTheDeviceItsNameHasNow(t *testing.T) {
 
 	if _, done, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0, nil); err == nil || done {
 		t.Errorf("a discard its device refused answered %v, %v", done, err)
-	}
-}
-
-// AN ORIGIN'S STORE IS KEPT IN A FILE OF ITS OWN, so a node binary from before it that
-// rewrites the registry whole drops none; a store of an origin no longer recorded is
-// dropped at the next write.
-func TestAnOriginsStoreOutlivesAnOlderWriter(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-
-	r, err := OpenRegistry(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := r.RecordOriginIn("origin-1", "ubuntu@g1", "ceph:aaaa/billet-cache"); err != nil {
-		t.Fatal(err)
-	}
-
-	volumes, err := os.ReadFile(filepath.Join(dir, registryFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if strings.Contains(string(volumes), "ceph:") {
-		t.Errorf("the registry carries the store:\n%s", volumes)
-	}
-
-	// AN OLDER NODE'S REWRITE, as it decoded the registry.
-	if err := os.WriteFile(filepath.Join(dir, registryFile), volumes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	again, err := OpenRegistry(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if origins := again.Origins(); len(origins) != 1 || origins[0].Store != "ceph:aaaa/billet-cache" {
-		t.Fatalf("after a rewrite the origins are %+v", origins)
-	}
-
-	if err := again.ForgetOrigin("origin-1"); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := again.RecordOriginIn("origin-2", "ubuntu@g2", "ceph:aaaa/billet-cache"); err != nil {
-		t.Fatal(err)
-	}
-
-	stores, err := os.ReadFile(filepath.Join(dir, originStoresFile))
-	if err != nil || strings.Contains(string(stores), "origin-1") {
-		t.Errorf("the forgotten origin's store stayed: %s, %v", stores, err)
-	}
-
-	// A RECORD THAT CANNOT BE READ IS AN ERROR, never none; and so is a registry that
-	// is a link.
-	if err := os.WriteFile(filepath.Join(dir, originStoresFile), []byte("{}"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := OpenRegistry(dir); err == nil {
-		t.Error("a record of origins' stores with none was read")
-	}
-
-	linked := t.TempDir()
-	if err := os.Symlink(filepath.Join(dir, registryFile), filepath.Join(linked, registryFile)); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := OpenRegistry(linked); err == nil {
-		t.Error("a registry that is a link was read")
 	}
 }
 

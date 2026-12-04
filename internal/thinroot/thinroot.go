@@ -94,8 +94,10 @@ const (
 	reopenBound = 2 * time.Minute
 )
 
-// trimBound bounds the discard of one chunk of a volume's blocks, and trimYield is
-// how long the purge leaves the lock free between two chunks.
+// trimBound bounds the checks before a chunk's discard, and trimYield is how long the
+// purge leaves the lock free between two chunks. The BLKDISCARD ioctl itself is not
+// interrupted by a context: a drive that stalls it holds the volumes' lock until the
+// kernel answers (#1502).
 const (
 	trimBound = 2 * time.Minute
 	trimYield = 50 * time.Millisecond
@@ -173,10 +175,6 @@ var ErrPoolFull = errors.New("thinroot: the root pool is too full for another ro
 
 // errUnreadable is a launch whose pool's fill could not be read.
 var errUnreadable = errors.New("thinroot: how full the root pool is cannot be told")
-
-// errOriginElsewhere is a launch whose generation's origin was made in a store that is
-// not the node's now.
-var errOriginElsewhere = errors.New("thinroot: the generation's origin is in another store")
 
 // errPoolAbsent is a launch on a disk whose pool could not be proved or activated.
 var errPoolAbsent = errors.New("thinroot: the root pool could not be proved and activated at the node's start")
@@ -694,19 +692,7 @@ func (d *Disk) CloneRootRecording(
 		return "", fmt.Errorf("thinroot: root disk %s cannot have a negative capacity, got %s", name, capacity)
 	}
 
-	// THE STORE NAMED ONCE, WITH NO LOCK HELD: a store slow to answer holds up no
-	// volume's clone or discard. A launch whose store cannot be named is made nowhere:
-	// its origin is the store's, and so is any clone it would fall back to.
-	store, err := d.store.StoreID(ctx)
-	if err == nil && store == "" {
-		err = errors.New("the store named none")
-	}
-
-	if err != nil {
-		return "", fmt.Errorf("thinroot: the store %s's root disk is made from cannot be named: %w", name, err)
-	}
-
-	device, reason, err := d.cloneOnPool(ctx, generation, name, capacity, store)
+	device, reason, err := d.cloneOnPool(ctx, generation, name, capacity)
 	if reason == "" {
 		return device, err
 	}
@@ -718,7 +704,7 @@ func (d *Disk) CloneRootRecording(
 	d.log.Warn("the root pool cannot take a root disk, so it is made in the site's store", "name", name,
 		"reason", reason, "error", err)
 
-	return d.cloneInStore(ctx, generation, name, capacity, reason, store, record)
+	return d.cloneInStore(ctx, generation, name, capacity, reason, record)
 }
 
 // The reasons a launch is made in the store, as its record names them.
@@ -726,7 +712,6 @@ const (
 	FallbackUnavailable = "unavailable"
 	FallbackFull        = "full"
 	FallbackUnreadable  = "unreadable"
-	FallbackOrigin      = "origin"
 )
 
 // reasonFor is the reason a launch the pool refused with err is made in the store, or
@@ -740,8 +725,6 @@ func reasonFor(err error) string {
 		return FallbackUnavailable
 	case errors.Is(err, ErrPoolFull):
 		return FallbackFull
-	case errors.Is(err, errOriginElsewhere):
-		return FallbackOrigin
 	case errors.Is(err, errUnreadable):
 		return FallbackUnreadable
 	default:
@@ -753,9 +736,22 @@ func reasonFor(err error) string {
 // first, and records the launch made there once the clone is; an origin the pool's
 // attempt left unread is released.
 func (d *Disk) cloneInStore(
-	ctx context.Context, generation, name string, capacity config.ByteSize, reason, store string,
+	ctx context.Context, generation, name string, capacity config.ByteSize, reason string,
 	record func(store string) error,
 ) (string, error) {
+	// ASKED WITH NO LOCK HELD, RIGHT BEFORE THE RECORD: a store slow to answer holds up
+	// no volume's clone or discard, and the store recorded is the one the clone is
+	// asked of next.
+	store, err := d.store.StoreID(ctx)
+	if err == nil && store == "" {
+		err = errors.New("the store named none")
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("thinroot: the store %s would be made in cannot be named, so it is not made: %w", name,
+			err)
+	}
+
 	if err := record(store); err != nil {
 		return "", fmt.Errorf("thinroot: record that %s is made in %s, before it is: %w", name, store, err)
 	}
@@ -794,7 +790,7 @@ func (d *Disk) cloneInStore(
 // with nothing of the launch's left on the pool; an error with no reason is a launch
 // that failed.
 func (d *Disk) cloneOnPool(
-	ctx context.Context, generation, name string, capacity config.ByteSize, store string,
+	ctx context.Context, generation, name string, capacity config.ByteSize,
 ) (string, string, error) {
 	unlock, err := d.lock(ctx)
 	if err != nil {
@@ -841,7 +837,7 @@ func (d *Disk) cloneOnPool(
 		return "", reasonFor(err), err
 	}
 
-	origin, err := d.originFor(ctx, reg, generation, store)
+	origin, err := d.originFor(ctx, reg, generation)
 	if err != nil {
 		return "", reasonFor(err), err
 	}
@@ -914,19 +910,8 @@ func (d *Disk) cloneOnPool(
 }
 
 // originFor is the recorded origin of generation, made and recorded if there is none.
-//
-// AN ORIGIN RECORDED IN ANOTHER STORE is kept for its own release there, and the
-// registry holds one origin a generation, so a launch of that generation is made in
-// the store (errOriginElsewhere) until the origin is released.
-func (d *Disk) originFor(ctx context.Context, reg *thinpool.Registry, generation, store string) (string, error) {
+func (d *Disk) originFor(ctx context.Context, reg *thinpool.Registry, generation string) (string, error) {
 	if origin, ok := reg.OriginFor(generation); ok {
-		for _, o := range reg.Origins() {
-			if o.Name == origin && o.Store != "" && o.Store != store {
-				return "", fmt.Errorf("%w: %s's origin %s was made in %s, and this node's store is %s",
-					errOriginElsewhere, generation, origin, o.Store, store)
-			}
-		}
-
 		return origin, nil
 	}
 
@@ -935,7 +920,7 @@ func (d *Disk) originFor(ctx context.Context, reg *thinpool.Registry, generation
 		return "", err
 	}
 
-	if err := reg.RecordOriginIn(origin, generation, store); err != nil {
+	if err := reg.RecordOrigin(origin, generation); err != nil {
 		// AN ORIGIN NOTHING RECORDS is released now if it can be, and by Reclaim if
 		// not, which lists the prefix.
 		if releaseErr := d.store.ReleaseOrigin(context.WithoutCancel(ctx), origin); releaseErr != nil {
@@ -1080,24 +1065,6 @@ func (d *Disk) releaseIfUnread(ctx context.Context, reg *thinpool.Registry, orig
 		}
 	}
 
-	// ONLY IN THE STORE IT WAS MADE IN: a node configured since with another would find
-	// it absent there and forget the one it pins.
-	for _, o := range reg.Origins() {
-		if o.Name != origin || o.Store == "" {
-			continue
-		}
-
-		now, err := d.store.StoreID(ctx)
-		if err != nil {
-			return err
-		}
-
-		if now != o.Store {
-			return fmt.Errorf("thinroot: origin %s was made in %s, and this node's store is %s, so it is kept", origin,
-				o.Store, now)
-		}
-	}
-
 	if err := d.store.ReleaseOrigin(ctx, origin); err != nil {
 		return err
 	}
@@ -1199,9 +1166,20 @@ func Waiting(ctx context.Context, dir string) (int, int, error) {
 		return 0, 0, fmt.Errorf("thinroot: the state directory %q is not absolute", dir)
 	}
 
+	// A STATE DIRECTORY THAT CANNOT BE READ IS COULD NOT TELL, never a node holding
+	// nothing: every record under it would read as absent too.
+	info, err := os.Stat(dir)
+	if err != nil {
+		return 0, 0, fmt.Errorf("thinroot: the state directory %s cannot be read: %w", dir, err)
+	}
+
+	if !info.IsDir() {
+		return 0, 0, fmt.Errorf("thinroot: the state directory %s is not a directory", dir)
+	}
+
 	// NO FILE MADE: a node that never ran with a pool has no lock and no registry, a
 	// proved none; a registry with no lock beside it is read without one.
-	f, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return countVolumes(dir)
 	}
@@ -1281,8 +1259,7 @@ func ReadFallback(dir string) (Fallback, bool, error) {
 
 	var f Fallback
 	if err := json.Unmarshal(data, &f); err != nil || f.Count < 1 || f.Since.IsZero() || f.Last.Before(f.Since) ||
-		(f.Reason != FallbackUnavailable && f.Reason != FallbackFull && f.Reason != FallbackUnreadable &&
-			f.Reason != FallbackOrigin) {
+		(f.Reason != FallbackUnavailable && f.Reason != FallbackFull && f.Reason != FallbackUnreadable) {
 		return Fallback{}, false, fmt.Errorf("thinroot: the record of root disks made in the store is not one")
 	}
 
