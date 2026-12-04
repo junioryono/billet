@@ -1774,7 +1774,12 @@ func (p *Plane) register(
 	// WHETHER IT FORKS, said by every registration, named or not: a capability, not a
 	// credential, and the one placement read from the same registration.
 	n.forks = negotiatedWorkspaces(req.Workspaces, negotiated).Forks
-	n.ownAddress = negotiatedWorkspaces(req.Workspaces, negotiated).OwnAddress
+	// WHETHER IT REFUSES ITS OWN ADDRESS, said by a named process for itself: one that names none
+	// keeps the name's process, so it may say less of it and never more (#1437).
+	if said := negotiatedWorkspaces(req.Workspaces, negotiated).OwnAddress; req.Incarnation != "" ||
+		said != nodeapi.OwnAddressRefused {
+		n.ownAddress = said
+	}
 
 	if req.Incarnation != "" || negotiated < nodeapi.VersionHomes {
 		n.homes = nil

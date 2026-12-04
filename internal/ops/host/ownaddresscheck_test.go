@@ -54,7 +54,7 @@ func TestTheCheckCountsAndNeverNamesANodesOwnAddress(t *testing.T) {
 			[]string{"2 refused to every workspace, the newest learned 2026-12-04T12:00:00Z", "more than one is held",
 				"which is held"}, true, false},
 		{"one held, a new answer", stagedOwn{recorded: two[:1], answer: netip.MustParseAddr("203.0.113.99")}, false, false,
-			[]string{"1 refused to every workspace", "not held yet; the node refuses it from its next sweep"}, true, false},
+			[]string{"1 refused to every workspace", "its record does not hold; the node adds it when its own probe answers it"}, true, false},
 		{"none learned", stagedOwn{askErr: egress.ErrOwnAddressUnknown}, false, false,
 			[]string{"NONE LEARNED", "starts no workspace whose egress is full", "its probe did not answer"}, true, false},
 		{"an unreadable record", stagedOwn{readErr: errors.New("the record is not one this billet writes"),
@@ -89,7 +89,7 @@ func TestTheCheckCountsAndNeverNamesANodesOwnAddress(t *testing.T) {
 				t.Errorf("the probe was asked %d times, want asked %v", own.asked, tc.asked)
 			}
 
-			if tc.own.readErr != nil && strings.Contains(said, "held yet") {
+			if tc.own.readErr != nil && strings.Contains(said, "does not hold") {
 				t.Errorf("with its record unread the check says the answer is not held:\n%s", said)
 			}
 

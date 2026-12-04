@@ -135,3 +135,75 @@ func TestAWorkspaceStartGoesOnlyToAProcessThatRefusesItsOwnAddress(t *testing.T)
 		})
 	}
 }
+
+// THE ANSWER A START IS DELIVERED ON IS THE TAKING PROCESS'S OWN, read when it is taken (#1437): a
+// registration naming no process cannot lend its yes to the one that runs, and a process that
+// registered again saying less after the start was queued is not handed it.
+func TestAStartIsDeliveredOnTheTakingProcesssOwnAnswer(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second), WithOwnAddressRequired(true))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	register := func(incarnation, said string) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionOwnAddress, nodeapi.MinVersion, incarnation
+		node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, OwnAddress: said}
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register %q: %v", incarnation, err)
+		}
+	}
+
+	send := func() chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceLaunch,
+				nodeapi.WorkspaceCommand{Compute: "c1", Workspace: "w1", Repository: "acme/web", Snapshot: "gold-1",
+					Network: &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}}},
+				WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	held := func(answered chan nodeapi.CommandResult, incarnation, why string) {
+		t.Helper()
+
+		if cmd, took, err := p.Poll(t.Context(), "n1", incarnation); err != nil || took {
+			t.Fatalf("%s: the process was handed %s, %t, %v", why, cmd.Kind, took, err)
+		}
+
+		if res := <-answered; res.OK || res.Workspace == nil || !res.Workspace.NotAttempted {
+			t.Fatalf("%s: the start answered %+v, want it not attempted", why, res)
+		}
+	}
+
+	// A NAMELESS YES LENDS NOTHING to the named process that could not tell.
+	register("n1-1", nodeapi.OwnAddressUnlearned)
+	register("", nodeapi.OwnAddressRefused)
+	held(send(), "n1-1", "a nameless registration said yes")
+
+	// A YES WHEN QUEUED, A NEW PROCESS SAYING LESS WHEN TAKEN: held.
+	register("n1-2", nodeapi.OwnAddressRefused)
+	answered := send()
+	register("n1-3", nodeapi.OwnAddressUnlearned)
+	held(answered, "n1-3", "the process registered again saying less after the start was queued")
+
+	// A NAMELESS ONE MAY SAY LESS: the yes it follows is taken back.
+	register("n1-4", nodeapi.OwnAddressRefused)
+	register("", nodeapi.OwnAddressUnlearned)
+	held(send(), "n1-4", "a nameless registration said less")
+}

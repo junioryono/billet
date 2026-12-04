@@ -335,8 +335,8 @@ func TestOwnAddressesAreKeptByTheNewest(t *testing.T) {
 		many = append(many, at(netip.AddrFrom4([4]byte{203, 0, 113, byte(10 + i)}).String(), time.Duration(i)*time.Hour))
 	}
 
-	got, fits := within(mergeSeen(nil, many))
-	if fits || len(got) != MaxOwnAddresses || got[0].addr != netip.MustParseAddr("203.0.113.10") ||
+	got = mergeSeen(nil, many)
+	if len(got) != MaxOwnAddresses || got[0].addr != netip.MustParseAddr("203.0.113.10") ||
 		got[MaxOwnAddresses-1].addr != netip.MustParseAddr("203.0.113.17") {
 		t.Errorf("twelve seen: kept %v, want the newest %d", addrsOf(got), MaxOwnAddresses)
 	}
@@ -448,9 +448,10 @@ func TestANodeThatLearnsNoAddressAsksNothing(t *testing.T) {
 	}
 }
 
-// A CLOCK THAT STEPPED BACK NEVER DROPS THE ADDRESS JUST ANSWERED (#1437): a record written while
-// the clock ran a month ahead is held no newer than the answer, and both are refused.
-func TestAClockThatSteppedBackKeepsTheAddressJustAnswered(t *testing.T) {
+// A CLOCK THAT STEPPED BACK NEVER DROPS THE ADDRESS JUST ANSWERED, NOR ONE IT RECORDED (#1437):
+// a record written while the clock ran a month ahead is kept, the answer is seen no older than it,
+// and when the clock returns and the same answer comes again, nothing ages out early.
+func TestAClockThatSteppedBackKeepsWhatItLearned(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "own-addresses.json")
@@ -460,37 +461,57 @@ func TestAClockThatSteppedBackKeepsTheAddressJustAnswered(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	o := ownAt(t, path, newProbeServer(t, says("203.0.113.7")), slog.New(slog.DiscardHandler))
+	p := newProbeServer(t, says("203.0.113.7"))
+	o := ownAt(t, path, p, slog.New(slog.DiscardHandler))
 	o.Learn(t.Context())
 
-	if held := o.Held(); !slices.Contains(held, netip.MustParseAddr("203.0.113.7")) ||
-		!slices.Contains(held, netip.MustParseAddr("203.0.113.9")) {
-		t.Fatalf("after the clock stepped back a month it holds %v, want the answer and what was recorded", held)
+	both := func(when string) {
+		t.Helper()
+
+		if held := o.Held(); !slices.Contains(held, netip.MustParseAddr("203.0.113.7")) ||
+			!slices.Contains(held, netip.MustParseAddr("203.0.113.9")) {
+			t.Fatalf("%s it holds %v, want the answer and what was recorded", when, held)
+		}
+	}
+
+	both("after the clock stepped back a month")
+
+	// THE CLOCK RETURNS to the month the record was written in, and the same answer comes again.
+	o.now = func() time.Time { return time.Date(2027, 1, 4, 12, 5, 0, 0, time.UTC) }
+	o.Learn(t.Context())
+	both("after the clock returned")
+
+	next := ownAt(t, path, p, slog.New(slog.DiscardHandler))
+	if held := next.Held(); len(held) != 2 {
+		t.Fatalf("the next process holds %v, want both", held)
 	}
 }
 
 // WHAT COULD NOT BE WRITTEN IS WRITTEN AT THE NEXT LEARN, whatever the probe answers then (#1437):
-// a node whose disk refused it once, and whose probe has failed since, keeps what it learned for
-// its next process.
+// a node whose disk refused the write once, and whose probe has failed since, keeps what it
+// learned for its next process.
 func TestAnOwnAddressThatCouldNotBeKeptIsKeptOnceItCanBe(t *testing.T) {
 	t.Parallel()
 
-	dir := filepath.Join(t.TempDir(), "state")
-	if err := os.WriteFile(dir, []byte("a file where the directory goes"), 0o600); err != nil {
-		t.Fatal(err)
+	p := newProbeServer(t, says("203.0.113.7"))
+	o := ownAt(t, filepath.Join(t.TempDir(), "own-addresses.json"), p, slog.New(slog.DiscardHandler))
+
+	refused := true
+	o.files.Rename = func(from, to string) error {
+		if refused {
+			return errors.New("the disk refused the rename")
+		}
+
+		return os.Rename(from, to)
 	}
 
-	p := newProbeServer(t, says("203.0.113.7"))
-	o := ownAt(t, filepath.Join(dir, "own-addresses.json"), p, slog.New(slog.DiscardHandler))
 	o.Learn(t.Context())
 
 	if _, err := os.Stat(o.path); err == nil {
-		t.Fatal("the record was written where its directory is a file")
+		t.Fatal("the record was written though its rename was refused")
 	}
 
-	if err := os.Remove(dir); err != nil {
-		t.Fatal(err)
-	}
+	refused = false
 
 	p.answer(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
 	o.Learn(t.Context())

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -297,56 +298,6 @@ func TestAnOpenRoutedGuestWaitsForItsNodesOwnAddressAndARestoreDoesNot(t *testin
 	scriptWith(t, f2, "add chain inet billet_egress_routed job_"+guestKey)
 }
 
-// PAST THE BOUND NO ADDRESS IS GIVEN UP FOR A NEW ANSWER (#1437): a probe that answers new
-// addresses can never push the real one out, and while an answer does not fit the node cannot
-// tell, so it starts no full workspace; an answer it holds makes it sure again.
-func TestANewAnswerPastTheBoundGivesNothingUp(t *testing.T) {
-	t.Parallel()
-
-	p := newProbeServer(t, says("203.0.113.200"))
-
-	f := newFakeNft()
-	h := aHost(t, f)
-	h.locals = func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix("10.9.0.5/24")}, nil }
-	h.own = ownAt(t, filepath.Join(t.TempDir(), "own.json"), p, slog.New(slog.DiscardHandler))
-	h.Prepare(t.Context())
-
-	var held []string
-	for i := range MaxOwnAddresses {
-		held = append(held, netip.AddrFrom4([4]byte{203, 0, 113, byte(10 + i)}).String())
-	}
-
-	h.own.loaded = true
-	h.own.hold(held...)
-
-	if learns, refuses := h.OwnAddress(); !learns || !refuses {
-		t.Fatalf("a node holding %d says learns %v, refuses %v", MaxOwnAddresses, learns, refuses)
-	}
-
-	h.own.Learn(t.Context())
-
-	got := h.own.Held()
-	if len(got) != MaxOwnAddresses || slices.Contains(got, netip.MustParseAddr("203.0.113.200")) ||
-		!slices.Contains(got, netip.MustParseAddr("203.0.113.10")) {
-		t.Fatalf("after a new answer past the bound it holds %v, want the %d it held", got, MaxOwnAddresses)
-	}
-
-	if _, refuses := h.OwnAddress(); refuses {
-		t.Fatal("a node whose newest answer it could not hold says it refuses its own address")
-	}
-
-	if err := h.Attach(t.Context(), aWorkspace(), Public()); !errors.Is(err, ErrOwnAddressUnlearned) {
-		t.Fatalf("a full workspace on a node whose answer did not fit answered %v", err)
-	}
-
-	p.answer(says("203.0.113.12"))
-	h.own.Learn(t.Context())
-
-	if _, refuses := h.OwnAddress(); !refuses {
-		t.Fatal("a node answered an address it holds does not say it refuses its own address again")
-	}
-}
-
 // A SWEEP THAT LEARNS AN ADDRESS AND CANNOT READ THE HOST'S ROUTES CLOSES A WORKSPACE ITS RULES DO
 // NOT REFUSE (#1437): the address is known, and what the rules were written from is not enough;
 // one whose rules already refuse every address held is left as it is.
@@ -447,6 +398,14 @@ func TestAnNftErrorNamesNoOwnAddress(t *testing.T) {
 
 	if !strings.Contains(err.Error(), ownAddressWords) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("the error is %v, want the address written as %q and what it wrapped kept", err, ownAddressWords)
+	}
+
+	// TWO CAUSES JOINED ARE EACH STILL MATCHED, and nothing unwraps to the words scrubbed.
+	joined := h.ScrubOwnAddress(errors.Join(fmt.Errorf("one 203.0.113.7: %w", context.Canceled),
+		fmt.Errorf("two: %w", os.ErrNotExist)))
+	if !errors.Is(joined, context.Canceled) || !errors.Is(joined, os.ErrNotExist) || errors.Unwrap(joined) != nil ||
+		strings.Contains(joined.Error(), "203.0.113.7") {
+		t.Fatalf("a joined error scrubbed is %v, want both causes matched and nothing unwrapped", joined)
 	}
 
 	if got := h.ScrubOwnAddress(errors.New("nothing of it")); got.Error() != "nothing of it" {

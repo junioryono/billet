@@ -165,7 +165,7 @@ func errorLines(s string) string {
 	var keep []string
 
 	for line := range strings.SplitSeq(s, "\n") {
-		if strings.Contains(line, "rror") {
+		if strings.Contains(line, "Error: ") || strings.HasPrefix(line, "nft: ") {
 			keep = append(keep, line)
 		}
 	}

@@ -59,8 +59,10 @@ var ErrOwnAddressUnlearned = errors.New("egress: this node learns its own public
 //
 // THE PROBE'S ANSWER CAN ONLY ADD AN ADDRESS TO REFUSE, never open one: a probe that lies
 // refuses some public address to workspaces, and one that answers nothing keeps what was
-// learned. Nothing it answered is logged above debug or quoted: on a node at home it is the
-// owner's home address.
+// learned. It is trusted to name the address in use, as it must be to learn one at all: one that
+// lies about it, by answering the old address after a change or others enough to age the real
+// one out, leaves that address unrefused. Nothing it answered is logged above debug or quoted:
+// on a node at home it is the owner's home address.
 type OwnAddresses struct {
 	path  string
 	probe string
@@ -85,28 +87,10 @@ type OwnAddresses struct {
 	// unsaved says what is held has not been written since it changed: written again at every
 	// Learn, whatever the probe answers, until it is.
 	unsaved bool
-	// full says the probe answered an address there was no room for: MaxOwnAddresses seen within
-	// a week are held, and none is given up for a new answer, since a probe that lies could
-	// otherwise push the real one out in eight sweeps. Until an answer is one held, or room is
-	// made by age, the node says it cannot tell (Refuses), so it starts no guest reaching every
-	// public address and is placed no workspace that requires it.
-	full bool
 }
 
-// Refuses says whether this node refuses its own address now: it holds at least one, and its
-// probe's newest answer is among what it holds (or it has answered none since it had room).
-func (o *OwnAddresses) Refuses() bool {
-	if !o.Configured() {
-		return false
-	}
-
-	held := o.Held()
-
-	o.mu.Lock()
-	defer o.mu.Unlock()
-
-	return len(held) > 0 && !o.full
-}
+// Refuses says whether this node refuses its own address: it learns one and holds at least one.
+func (o *OwnAddresses) Refuses() bool { return len(o.Held()) > 0 }
 
 type seenAddress struct {
 	addr netip.Addr
@@ -206,8 +190,7 @@ func (o *OwnAddresses) loadLocked() {
 	}
 
 	o.loaded, o.unread = true, ""
-	merged, fits := within(mergeSeen(o.seen, recorded))
-	o.seen, o.full = merged, o.full || !fits
+	o.seen = mergeSeen(o.seen, recorded)
 }
 
 // read reads o's record: none when it is not there. HELD TO WHAT THE WRITER WRITES AND THE PROBE
@@ -232,7 +215,7 @@ func (o *OwnAddresses) read() ([]seenAddress, error) {
 	}
 
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) || rec.Schema != ownAddressSchema ||
-		len(rec.Addresses) > MaxOwnAddresses {
+		rec.Addresses == nil || len(rec.Addresses) > MaxOwnAddresses {
 		return nil, errors.New("egress: the own-address record is not one this billet writes")
 	}
 
@@ -252,8 +235,7 @@ func (o *OwnAddresses) read() ([]seenAddress, error) {
 }
 
 // mergeSeen is a and b together, each address once at the later of its times, newest first,
-// and only those seen within OwnAddressKeep of the newest, however many: whether they fit is
-// the caller's (within).
+// and only those seen within OwnAddressKeep of the newest, at most MaxOwnAddresses.
 func mergeSeen(a, b []seenAddress) []seenAddress {
 	byAddr := map[netip.Addr]time.Time{}
 
@@ -283,31 +265,27 @@ func mergeSeen(a, b []seenAddress) []seenAddress {
 		out = slices.DeleteFunc(out, func(s seenAddress) bool { return newest.Sub(s.last) > OwnAddressKeep })
 	}
 
-	return out
-}
-
-// within is seen at most MaxOwnAddresses, the newest, and whether all of it fit.
-func within(seen []seenAddress) ([]seenAddress, bool) {
-	if len(seen) > MaxOwnAddresses {
-		return seen[:MaxOwnAddresses], false
+	if len(out) > MaxOwnAddresses {
+		out = out[:MaxOwnAddresses]
 	}
 
-	return seen, true
+	return out
 }
 
 // ownAddressWords stands for an own address in an error.
 const ownAddressWords = "[this node's own address]"
 
 // scrubbedError is an error whose words named an own address, with each written as
-// ownAddressWords; it unwraps to the innermost error the original wrapped, never the original
-// nor any wrapper between, whose words are the ones scrubbed.
+// ownAddressWords. It matches what the original matches (errors.Is, errors.As) and unwraps to
+// nothing, so no chain reaches the original's words.
 type scrubbedError struct {
-	msg   string
-	cause error
+	msg  string
+	orig error
 }
 
-func (e *scrubbedError) Error() string { return e.msg }
-func (e *scrubbedError) Unwrap() error { return e.cause }
+func (e *scrubbedError) Error() string        { return e.msg }
+func (e *scrubbedError) Is(target error) bool { return errors.Is(e.orig, target) }
+func (e *scrubbedError) As(target any) bool   { return errors.As(e.orig, target) }
 
 // scrub is err with every address this node holds as its own written as ownAddressWords: nft
 // quotes a script's line it refuses, and a workspace's rules name the address (#1437), which
@@ -329,12 +307,7 @@ func (o *OwnAddresses) scrub(err error) error {
 		return err
 	}
 
-	cause := errors.Unwrap(err)
-	for inner := cause; inner != nil; inner = errors.Unwrap(inner) {
-		cause = inner
-	}
-
-	return &scrubbedError{msg: scrubbed, cause: cause}
+	return &scrubbedError{msg: scrubbed, orig: err}
 }
 
 // OwnAddressSeen is one address a node refuses as its own, and when its probe last answered it.
@@ -394,23 +367,12 @@ func (o *OwnAddresses) Learn(ctx context.Context) {
 			"stay refused to workspaces; it is asked again at the next sweep", "error", err)
 	}
 
-	now := o.now().UTC()
-
 	o.mu.Lock()
 	o.loadLocked()
 
 	if err == nil {
-		// NONE IS GIVEN UP FOR A NEW ANSWER: past the bound the answer is not taken, and the node
-		// cannot tell until one fits (full).
-		if kept, fits := within(mergeSeen(notAfter(o.seen, now), []seenAddress{{addr: addr, last: now}})); fits {
-			o.seen, o.full, o.unsaved = kept, false, true
-		} else {
-			o.full = true
-			o.log.Error("this node's own-address probe answered an address it has no room for: it holds the most it "+
-				"keeps, each seen within a week, so it gives none of them up, says it cannot tell whether it "+
-				"refuses its own address, and starts no workspace whose egress is full until one it holds is "+
-				"answered again or one ages out", "held", len(o.seen))
-		}
+		o.seen = mergeSeen(o.seen, []seenAddress{{addr: addr, last: answeredAt(o.seen, o.now().UTC())}})
+		o.unsaved = true
 	}
 
 	loaded, unsaved, held := o.loaded, o.unsaved, len(o.seen)
@@ -436,9 +398,7 @@ func (o *OwnAddresses) Learn(ctx context.Context) {
 
 	o.mu.Lock()
 
-	merged, fits := within(mergeSeen(notAfter(o.seen, now), notAfter(recorded, now)))
-	o.seen = merged
-	o.full = o.full || !fits
+	o.seen = mergeSeen(o.seen, recorded)
 	keep := slices.Clone(o.seen)
 	o.mu.Unlock()
 
@@ -454,18 +414,18 @@ func (o *OwnAddresses) Learn(ctx context.Context) {
 	o.mu.Unlock()
 }
 
-// notAfter is seen with no time after now: NO ADDRESS IS NEWER THAN THE ONE JUST ANSWERED, and a
-// clock that stepped back would otherwise keep a recorded time ahead of it and judge the address in
-// use a week older than that.
-func notAfter(seen []seenAddress, now time.Time) []seenAddress {
-	out := slices.Clone(seen)
-	for i := range out {
-		if out[i].last.After(now) {
-			out[i].last = now
+// answeredAt is when an answer is seen: now, or the newest time held when the clock is behind it.
+// NO ADDRESS IS NEWER THAN THE ONE JUST ANSWERED, and a clock that stepped back would otherwise
+// judge the address in use a week older than one it recorded; times recorded are never rewritten,
+// so the clock's return ages nothing out early.
+func answeredAt(seen []seenAddress, now time.Time) time.Time {
+	for _, s := range seen {
+		if s.last.After(now) {
+			now = s.last
 		}
 	}
 
-	return out
+	return now
 }
 
 // write installs keep as the record, whole.

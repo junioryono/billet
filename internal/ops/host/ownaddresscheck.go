@@ -81,8 +81,8 @@ func reportOwnAddressFrom(ctx context.Context, env cli.Env, own ownAddressSource
 	case slices.ContainsFunc(recorded, func(r egress.OwnAddressSeen) bool { return r.Address == answer }):
 		printFinding(env, label, []string{"its probe answers one public address, which is held"})
 	default:
-		printFinding(env, label, []string{"its probe answers a public address that is not held yet; the node " +
-			"refuses it from its next sweep"})
+		printFinding(env, label, []string{"its probe answers a public address its record does not hold; the node " +
+			"adds it when its own probe answers it at a sweep"})
 	}
 
 	if show && err == nil {
