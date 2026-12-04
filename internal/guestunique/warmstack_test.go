@@ -50,10 +50,8 @@ type aWarmGuest struct {
 	// replace it would.
 	keepShim bool
 	events   []string
-	// mainPid is containerd's main process; afterWarm is what each container's health turns
-	// to once the barrier has waited for it, for a look after.
-	mainPid   int
-	afterWarm map[string]string
+	// mainPid is containerd's main process.
+	mainPid int
 }
 
 // procWith is a process's /proc stat with its parent and its start.
