@@ -533,9 +533,6 @@ type Agent interface {
 // its settle did not end.
 const SettledMarker = "/run/billet/agent-settled"
 
-// settledIdle follows the deadline in a marker whose settle found no agent running.
-const settledIdle = "idle"
-
 // SettledFor is how long a settle's marker holds: the settle, the freeze's own bound, and a
 // margin for the node's stop.
 const SettledFor = SettleBound + FreezeBound + 30*time.Second

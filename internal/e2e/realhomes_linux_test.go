@@ -625,10 +625,12 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		}
 
 		// CLAUDE ITSELF, under Remote Control by the workspace's name: not merely something
-		// long-lived in the pane with the same environment.
+		// long-lived in the pane with the same environment. THE PANE RUNS BILLET'S EXEC (#1391),
+		// which records how the agent ended, and the agent is its one child.
 		// EXACT ARGUMENTS, one a line: home-a2, the owner's other workspace, is not home-a.
-		out, status := shells["home-a"].run(t, "pid=$("+session+" list-panes -t =billet-agent -F '#{pane_pid}'); "+
-			"sudo readlink /proc/$pid/exe; sudo cat /proc/$pid/cmdline | tr '\\0' '\\n'")
+		out, status := shells["home-a"].run(t, "pane=$("+session+" list-panes -t =billet-agent -F '#{pane_pid}'); "+
+			"[ \"$(sudo readlink /proc/$pane/exe)\" = /usr/libexec/billet/billet ] && pid=$(pgrep -o -P \"$pane\") && "+
+			"sudo readlink /proc/$pid/exe && sudo cat /proc/$pid/cmdline | tr '\\0' '\\n'")
 		lines := strings.Split(strings.TrimSpace(out), "\n")
 
 		named := false

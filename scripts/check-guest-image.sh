@@ -1607,6 +1607,48 @@ else
 fi
 # BILLET_GUEST_AGENT_STATE_GATE_END
 
+# BILLET_GUEST_AGENT_SUPERVISE_GATE_BEGIN
+# THE CODING AGENT'S SUPERVISOR (#1391): a unit of its own, root's, which only a workspace's
+# agent starts, so no target wants or requires it; a guest without it leaves an agent that
+# crashes ended, as before it. A search for what enables it that fails is no proof that
+# nothing does. The unit is read once, so a read that fails is no unit, and every test after it
+# is of what was read: a grep that could not read the file never says a directive is absent.
+# Root's alone, so no account of its own: one could neither keep the supervisor's record nor
+# restart the agent's unit; started again whenever it ends, by its one Restart= line; and the
+# coding agent's unit's reload is the restart it asks, of the attempt it names, its one
+# ExecReload= line, so no later empty one clears it.
+GUEST_AGENT_SUPERVISE_UNIT="$MNT/etc/systemd/system/billet-guest-agent-supervise.service"
+GUEST_CODING_AGENT_UNIT="$MNT/etc/systemd/system/billet-guest-coding-agent.service"
+guest_agent_supervise_searched=0
+if guest_agent_supervise_enabled=$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" \( -path '*.wants/*' -o \
+	-path '*.requires/*' \) -name 'billet-guest-agent-supervise.service'); then
+	guest_agent_supervise_searched=1
+fi
+guest_agent_supervise_read=0
+if [ -f "$GUEST_AGENT_SUPERVISE_UNIT" ] && [ ! -L "$GUEST_AGENT_SUPERVISE_UNIT" ] &&
+	guest_agent_supervise_text=$(cat -- "$GUEST_AGENT_SUPERVISE_UNIT") &&
+	[ -f "$GUEST_CODING_AGENT_UNIT" ] && [ ! -L "$GUEST_CODING_AGENT_UNIT" ] &&
+	guest_coding_agent_text=$(cat -- "$GUEST_CODING_AGENT_UNIT"); then
+	guest_agent_supervise_read=1
+else
+	guest_agent_supervise_text= guest_coding_agent_text=
+fi
+if [ "$guest_agent_supervise_read" = 1 ] &&
+	[ "$(grep -c '^[[:space:]]*ExecStart[[:space:]]*=' <<<"$guest_agent_supervise_text")" = 1 ] &&
+	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest agent supervise' <<<"$guest_agent_supervise_text" &&
+	[ "$(grep -c '^[[:space:]]*Restart[[:space:]]*=' <<<"$guest_agent_supervise_text")" = 1 ] &&
+	grep -Fxq 'Restart=always' <<<"$guest_agent_supervise_text" &&
+	[ "$(grep -c '^[[:space:]]*ExecReload[[:space:]]*=' <<<"$guest_coding_agent_text")" = 1 ] &&
+	grep -Fxq 'ExecReload=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json --restart /run/billet/agent-restart' <<<"$guest_coding_agent_text" &&
+	! grep -Eq '^[[:space:]]*(\[Install\]|(User|Group|DynamicUser)[[:space:]]*=)' <<<"$guest_agent_supervise_text" &&
+	[ "$guest_agent_supervise_searched" = 1 ] && [ -z "$guest_agent_supervise_enabled" ]; then
+	pass "a workspace's coding agent has a supervisor of its own, root's, which only its agent starts"
+else
+	fail "no billet-guest-agent-supervise.service of its own running billet guest agent supervise, enabled
+        nowhere; a workspace's coding agent that crashes would never be started again"
+fi
+# BILLET_GUEST_AGENT_SUPERVISE_GATE_END
+
 # THE SECRETS' RECEIVER (#1008, ADR-043): a unit of its own, root's, which only a fork's
 # hold starts and waits for, so it is wanted by no target; a guest without it proves a
 # barrier revision that says it receives secrets, and every fork of its golden is refused.

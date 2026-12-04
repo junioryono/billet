@@ -97,6 +97,15 @@ func TestAnAgentsStateIsReadFromItsGuestThroughItsNode(t *testing.T) {
 				State: "finished", Event: "Stop", At: "2026-12-02T09:30:00Z"}},
 		"malformed": {ws: running, plane: &agentPlane{answer: `{"session":"up","state":"done"}` + "\n"}, opens: 1,
 			want: unknownAgent(apiwire.AgentWhyUnreadable)},
+		// #1391: AN AGENT ITS GUEST'S SUPERVISOR IS STARTING AGAIN, how it ended and its count.
+		"restarting": {ws: running, plane: &agentPlane{answer: `{"session":"restarting","state":"none",` +
+			`"exit":"crashed","restarts":3}` + "\n"}, opens: 1,
+			want: api.AgentState{Read: apiwire.AgentRead, ReportedBy: apiwire.AgentReportedByGuest,
+				Session: "restarting", State: "none", Exit: "crashed", Restarts: 3}},
+		"exited": {ws: running, plane: &agentPlane{answer: `{"session":"exited","state":"finished","event":"Stop",` +
+			`"at":"2026-12-02T09:30:00Z","exit":"deliberate"}` + "\n"}, opens: 1,
+			want: api.AgentState{Read: apiwire.AgentRead, ReportedBy: apiwire.AgentReportedByGuest,
+				Session: "exited", State: "finished", Event: "Stop", At: "2026-12-02T09:30:00Z", Exit: "deliberate"}},
 		"silent": {ws: running, plane: &agentPlane{silent: true}, opens: 1,
 			want: unknownAgent(apiwire.AgentWhyUnreachable)},
 		"an older node": {ws: running, plane: &agentPlane{err: fmt.Errorf("x: %w", nodeplane.ErrChannelTooOld)},

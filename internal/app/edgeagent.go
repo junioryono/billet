@@ -269,7 +269,8 @@ func (r *agentReader) readOnce(ctx context.Context, compute string) api.AgentSta
 	}
 
 	return api.AgentState{Read: apiwire.AgentRead, ReportedBy: apiwire.AgentReportedByGuest,
-		Session: string(answer.Session), State: string(answer.State), Event: answer.Event, At: answer.At}
+		Session: string(answer.Session), State: string(answer.State), Event: answer.Event, At: answer.At,
+		Exit: answer.Exit, Restarts: answer.Restarts}
 }
 
 // agentStreamWhy is a relay open's refusal in the read's closed words.

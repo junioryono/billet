@@ -45,6 +45,12 @@ func TestTheAgentsCommandsUseTheirCheckedPieces(t *testing.T) {
 			"returns, before its attempts (within %d, lock %d, attempts %d)", inside, lock, attempts)
 	}
 
+	// THE END A FALLBACK IS CHOSEN ON IS ONE ITS COMMAND HAD TIME TO RECORD (#1391): the start waits
+	// for it rather than reading once as its pane closes.
+	if !strings.Contains(start, "return awaitAgentExit(ctx, c.state, attempt, agentEndWait)") {
+		t.Errorf("agentStart reads an attempt's end without waiting for it to be recorded:\n%s", start)
+	}
+
 	// TMUX IS RUN IN THE START'S ENVIRONMENT ALONE: the attempt rides the agent's command.
 	session := bodyOf(t, "agent.go", "func startAgentSession(")
 	if !strings.Contains(session, "cmd.Env = environment\n") || strings.Contains(session, "envAgentAttempt") {
@@ -56,5 +62,22 @@ func TestTheAgentsCommandsUseTheirCheckedPieces(t *testing.T) {
 	if !strings.Contains(serve, "agentServeConfig{isCgroup2: isCgroup2, readEvents: readCgroupEvents, "+
 		"rootOnly: rootOnly}") {
 		t.Errorf("agentServe does not judge with isCgroup2, readCgroupEvents and rootOnly:\n%s", serve)
+	}
+
+	// THE SUPERVISOR JUDGES WITH THE SAME, and asks systemd itself (#1391).
+	supervise := bodyOf(t, "agentsupervise.go", "func agentSupervise(")
+	if !strings.Contains(supervise, "agentServeConfig{isCgroup2: isCgroup2, readEvents: readCgroupEvents, "+
+		"rootOnly: rootOnly}") || !strings.Contains(supervise, "s.unitState, s.reload = unit.state, unit.reload") ||
+		!strings.Contains(supervise, "s.run(ctx)") {
+		t.Errorf("agentSupervise does not judge with the kernel's, the filesystem's and systemd's answers:\n%s",
+			supervise)
+	}
+
+	// THE EXEC THE PANE RUNS IS THE ONE THAT RECORDS HOW ITS AGENT ENDED, on this process's own
+	// streams, so the agent keeps its terminal.
+	dispatch := bodyOf(t, "agent.go", "func agent(")
+	if !strings.Contains(dispatch, "agentExec(ctx, env, args[1:], runAgent(env), rootOnly)") ||
+		!strings.Contains(dispatch, "agentSupervise(ctx, env, args[1:])") {
+		t.Errorf("billet guest agent does not run its exec as the wrapper, or has no supervise:\n%s", dispatch)
 	}
 }

@@ -73,6 +73,9 @@ const (
 	ReasonStartTimeout      Reason = "start_timeout"
 	ReasonWorkspaceFailed   Reason = "workspace_failed"
 	ReasonAgentNotStarted   Reason = "agent_not_started"
+	// ReasonAgentExited is a run whose agent exited for good before it finished (#1391): by
+	// its own choice, its stop, or a crash its guest's supervisor stopped restarting.
+	ReasonAgentExited Reason = "agent_exited"
 	// ReasonScheduleDeleted and ReasonSchedulePaused end a run fired before its schedule
 	// was deleted or paused, which then starts nothing.
 	ReasonScheduleDeleted Reason = "schedule_deleted"
@@ -168,7 +171,7 @@ var closed = struct {
 		OutcomeMissed, OutcomeEndedEarly},
 	reasons: []Reason{ReasonOverlap, ReasonConcurrentRuns, ReasonRunsPerDay, ReasonNoHome, ReasonNoWriteAccess,
 		ReasonGitHubUnanswered, ReasonNoCapacity, ReasonNoGolden, ReasonWorkspaceCap, ReasonStartWindowPassed,
-		ReasonStartTimeout, ReasonWorkspaceFailed, ReasonAgentNotStarted, ReasonScheduleDeleted,
+		ReasonStartTimeout, ReasonWorkspaceFailed, ReasonAgentNotStarted, ReasonAgentExited, ReasonScheduleDeleted,
 		ReasonSchedulePaused, ReasonGoldenNetwork},
 	policies: []EndPolicy{EndDestroy, EndKeepHours, EndKeep},
 	modes:    []PermissionMode{PermissionDefault, PermissionAcceptEdits, PermissionBypass},

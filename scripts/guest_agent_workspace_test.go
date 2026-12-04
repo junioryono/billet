@@ -224,6 +224,8 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"cmp":       "echo \"cmp $*\" >>\"$CALLS\"\nexit \"$CMP\"\n",
 				"chown":     "echo \"chown $1\" >>\"$CALLS\"\necho \"$2\" >>\"$CHOWNED_AT\"\nexit \"$CHOWN\"\n",
 				"git":       "echo \"git $1 $2 $3 $4\" >>\"$CALLS\"\necho \"$5\" >>\"$GIT_VALUES\"\nexit \"$GIT\"\n",
+				// NEVER THE HOST'S UNITS: what the branch starts is its own tests' to judge.
+				"systemctl": "exit 0\n",
 			} {
 				if err := forkSafeWriteFile(filepath.Join(bin, name), []byte("#!/bin/bash\n"+body), 0o755); err != nil {
 					t.Fatal(err)
@@ -395,6 +397,12 @@ echo after >>"$CALLS"
 				"BILLET_AGENT_CLAUDE="+filepath.Join(dir, "no-claude"), "BILLET_AGENT_REQUEST="+request,
 				"BILLET_PREVIEWS_DIR="+filepath.Join(dir, "run", "billet"),
 				"BILLET_DESCRIPTOR_DIR="+filepath.Join(dir, "run", "billet"),
+				// NEVER THE HOST'S AGENT RECORDS: the agent's state and its supervisor's, in the test's
+				// own directory, which the branch clears before it starts either.
+				"BILLET_AGENT_DIR="+filepath.Join(dir, "run", "billet", "agent"),
+				"BILLET_AGENT_ATTEMPT_FILE="+filepath.Join(dir, "run", "billet", "agent-attempt"),
+				"BILLET_AGENT_SUPERVISION_FILE="+filepath.Join(dir, "run", "billet", "agent-supervision"),
+				"BILLET_AGENT_RESTART_FILE="+filepath.Join(dir, "run", "billet", "agent-restart"),
 				"WORKLOAD="+tc.workload, "BYTES="+tc.bytes, "BLKID="+map[int]string{0: "0", 2: "2", 8: "8"}[tc.blkid],
 				"FS="+tc.fs, "WITHIN="+within, "DELIVERIES="+tc.deliveries, "CHECKOUT_DIR="+checkoutDir,
 				"MOUNTED_AT="+filepath.Join(dir, "mounted-at"), "CHOWNED_AT="+filepath.Join(dir, "chowned-at"),
