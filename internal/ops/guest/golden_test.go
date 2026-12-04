@@ -6,12 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/guestgolden"
 	"github.com/junioryono/billet/internal/guesthold"
+	"github.com/junioryono/billet/internal/guestsecrets"
 )
 
 const (
@@ -211,5 +213,29 @@ func TestAnApplicationsHoldIsItsBuildsRecordFirst(t *testing.T) {
 
 	if commit, digest := unrecorded.Claim(); commit != "" || digest != "" {
 		t.Errorf("unrecorded beside a built record: Claim = %q %q, want nothing", commit, digest)
+	}
+}
+
+// A BUILD'S TOKEN IS HELD ONCE ITS OWN RECEIVER TOOK ONE (#518): a refusal leaves it not held,
+// and only a token the receiver held marks it.
+func TestABuildsTokenIsHeldOnceItsReceiverTookOne(t *testing.T) {
+	t.Parallel()
+
+	var taken atomic.Bool
+
+	refuse := tookToken(func([]byte) guestsecrets.TokenAnswer {
+		return guestsecrets.TokenAnswer{Outcome: guestsecrets.TokenRefused, Reason: guestsecrets.TokenReasonRules}
+	}, &taken)
+
+	if refuse(nil); taken.Load() {
+		t.Error("a token the receiver refused marked the build's token held")
+	}
+
+	hold := tookToken(func([]byte) guestsecrets.TokenAnswer {
+		return guestsecrets.TokenAnswer{Outcome: guestsecrets.Held}
+	}, &taken)
+
+	if hold(nil); !taken.Load() {
+		t.Error("a token the receiver held left the build's token not held")
 	}
 }

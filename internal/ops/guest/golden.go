@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -168,6 +169,10 @@ func makeCheckout(base, dir string, uid, gid int) error {
 // goldenSteps are the build's steps in its guest: a receiver of its own taking a token and
 // nothing else, the guest's credential helper's clone, and git's own read of the commit.
 func goldenSteps(store *guestsecrets.Store, log *slog.Logger) guestgolden.Steps {
+	// HELD ONCE THIS BUILD'S RECEIVER TOOK A TOKEN, never because a file is there: one an
+	// earlier attempt left is not this attempt's.
+	var taken atomic.Bool
+
 	return guestgolden.Steps{
 		Receive: func(ctx context.Context) (func() error, error) {
 			listener, err := guestsecrets.Listen()
@@ -183,7 +188,7 @@ func goldenSteps(store *guestsecrets.Store, log *slog.Logger) guestgolden.Steps 
 				Set: func(guestsecrets.Set) guestsecrets.Answer {
 					return guestsecrets.Answer{Outcome: guestsecrets.Refused, Reason: guestsecrets.ReasonStore}
 				},
-				Token: holdToken(store.HoldToken),
+				Token: tookToken(holdToken(store.HoldToken), &taken),
 			}
 
 			go func() { done <- guestsecrets.Serve(serving, listener, handlers, log) }()
@@ -196,18 +201,7 @@ func goldenSteps(store *guestsecrets.Store, log *slog.Logger) guestgolden.Steps 
 				return <-done
 			}, nil
 		},
-		TokenHeld: func() (bool, error) {
-			_, err := os.Lstat(guestsecrets.TokenPath(store.Root))
-
-			switch {
-			case err == nil:
-				return true, nil
-			case errors.Is(err, os.ErrNotExist):
-				return false, nil
-			default:
-				return false, err
-			}
-		},
+		TokenHeld: func() (bool, error) { return taken.Load(), nil },
 		Clone: func(ctx context.Context, req guestclone.Request, dir string) guestclone.Outcome {
 			return guestclone.Clone(ctx, req, dir, guestclone.Options{NoCheckout: true})
 		},
@@ -215,6 +209,18 @@ func goldenSteps(store *guestsecrets.Store, log *slog.Logger) guestgolden.Steps 
 			return guestclone.ReadFile(ctx, dir, commit, name, guestclone.Options{})
 		},
 		Drop: store.Drop,
+	}
+}
+
+// tookToken is hold, recording in taken that it held a token.
+func tookToken(hold func([]byte) guestsecrets.TokenAnswer, taken *atomic.Bool) func([]byte) guestsecrets.TokenAnswer {
+	return func(document []byte) guestsecrets.TokenAnswer {
+		answer := hold(document)
+		if answer.Outcome == guestsecrets.Held {
+			taken.Store(true)
+		}
+
+		return answer
 	}
 }
 

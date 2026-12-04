@@ -1731,7 +1731,7 @@ if [ "$hold_read" -eq 0 ] && [ "$hold" = 1 ]; then
 		fi
 	fi
 	log "holding for a capture; nothing of a lease is read until this guest is released"
-	if ! "${GUEST_BILLET:-/usr/libexec/billet/billet}" guest hold "${hold_args[@]}"; then
+	if ! "${GUEST_BILLET:-/usr/libexec/billet/billet}" guest hold ${hold_args[@]+"${hold_args[@]}"}; then
 		log "the hold ended without a release, so this guest runs nothing"
 		exit 1
 	fi

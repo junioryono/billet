@@ -1758,9 +1758,9 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 			billet["golden-repository"] = a.Repository
 			billet["golden-commit"] = a.Commit
 			billet["golden-digest"] = a.Digest
-			// ITS BUILD.TIMEOUT, in whole seconds, which bounds the build and its wait for its
-			// token before the guest has read the declaration that says it.
-			billet["golden-build-timeout"] = strconv.FormatInt(int64(a.BuildTimeout/time.Second), 10)
+			// ITS BUILD.TIMEOUT, in whole seconds rounded up, which bounds the build and its wait
+			// for its token before the guest has read the declaration that says it.
+			billet["golden-build-timeout"] = strconv.FormatInt(int64((a.BuildTimeout+time.Second-1)/time.Second), 10)
 		}
 
 		return map[string]any{

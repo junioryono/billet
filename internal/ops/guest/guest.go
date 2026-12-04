@@ -134,6 +134,11 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	if *unrecorded && !*application {
+		return errors.New("billet guest hold: --unrecorded says an application's build recorded nothing, " +
+			"and is given only with --application")
+	}
+
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 

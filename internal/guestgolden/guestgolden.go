@@ -221,7 +221,11 @@ func Build(ctx context.Context, req Request, checkout string, steps Steps) Outco
 	commit := strings.ToLower(cloned.Commit)
 
 	raw, err := steps.ReadFile(ctx, checkout, commit, goldenspec.Path)
-	if err != nil {
+
+	switch {
+	case ctx.Err() != nil:
+		return Outcome{State: Failed, Reason: guesthold.RefusedTimedOut}
+	case err != nil:
 		return Outcome{State: Failed, Reason: guesthold.RefusedBuild}
 	}
 
