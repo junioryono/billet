@@ -262,7 +262,11 @@ func (b *Barrier) Unfit(ctx context.Context) string {
 // running a unit the barrier does not know, or whose units or stack it could not read.
 func (b *Barrier) judge(ctx context.Context) ([]string, *warmStack, string) {
 	stack, err := b.readStack()
-	if err != nil {
+
+	switch {
+	case errors.Is(err, errNoStack):
+		stack = nil
+	case err != nil:
 		b.logger.Warn("could not read the warm stack this golden carries", "error", err)
 
 		return nil, nil, guesthold.RefusedServices

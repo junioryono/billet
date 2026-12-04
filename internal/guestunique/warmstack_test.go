@@ -196,6 +196,8 @@ func (g *aWarmGuest) inspect(ids []string) string {
 
 // restart is dockerd's: each container's init and shim replaced by new ones, started now.
 func (g *aWarmGuest) restart(t *testing.T, ids []string) {
+	t.Helper()
+
 	g.wmu.Lock()
 	defer g.wmu.Unlock()
 
@@ -397,7 +399,7 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 
 	g := newWarmGuest(t)
 
-	if s, err := g.b.readStack(); s != nil || err != nil {
+	if s, err := g.b.readStack(); s != nil || !errors.Is(err, errNoStack) {
 		t.Errorf("a barrier never told of a stack read %+v, %v, want none", s, err)
 	}
 
@@ -415,8 +417,8 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if s, err := g.b.readStack(); err == nil {
-			t.Errorf("%s: readStack = %+v, want an error", name, s)
+		if s, err := g.b.readStack(); err == nil || errors.Is(err, errNoStack) {
+			t.Errorf("%s: readStack = %+v, %v, want an error that is not no stack", name, s, err)
 		}
 	}
 
@@ -424,7 +426,7 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if s, err := g.b.readStack(); s != nil || err != nil {
+	if s, err := g.b.readStack(); s != nil || !errors.Is(err, errNoStack) {
 		t.Errorf("no record: readStack = %+v, %v, want none", s, err)
 	}
 }

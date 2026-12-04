@@ -101,17 +101,21 @@ func (s *warmStack) known(p string) bool {
 // barrier never told reads none, and judges a guest running Docker as it always has.
 func (b *Barrier) CarryStack(path string) { b.stackPath = path }
 
-// readStack is the warm stack this barrier carries: none unless it was told to carry one
-// and its build recorded one. A record that is there and cannot be read whole is an error,
-// never no stack.
+// errNoStack is a barrier that carries no warm stack: never told to, or told of one its
+// build never recorded.
+var errNoStack = errors.New("guestunique: no warm stack")
+
+// readStack is the warm stack this barrier carries, errNoStack unless it was told to carry
+// one and its build recorded one. A record that is there and cannot be read whole is
+// another error, never no stack.
 func (b *Barrier) readStack() (*warmStack, error) {
 	if b.stackPath == "" {
-		return nil, nil
+		return nil, errNoStack
 	}
 
 	raw, err := readRegular(b.path(b.stackPath))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil, errNoStack
 	}
 
 	if err != nil {
@@ -185,10 +189,12 @@ type inspected struct {
 // inspect asks dockerd for each container, in order: one line each, its fields separated
 // by a tab, which no id, label value of compose's, state or number holds.
 func (b *Barrier) inspect(ctx context.Context, cs []warmContainer) ([]inspected, error) {
-	args := []string{"inspect", "--type", "container", "--format",
-		`{{.Id}}	{{index .Config.Labels "com.docker.compose.project"}}	` +
-			`{{index .Config.Labels "com.docker.compose.service"}}	{{.State.Running}}	{{.State.Pid}}	` +
-			`{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}`}
+	args := make([]string, 0, 4+len(cs))
+	args = append(args, "inspect", "--type", "container", "--format",
+		`{{.Id}}	{{index .Config.Labels "com.docker.compose.project"}}	`+
+			`{{index .Config.Labels "com.docker.compose.service"}}	{{.State.Running}}	{{.State.Pid}}	`+
+			`{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}`)
+
 	for _, c := range cs {
 		args = append(args, c.id)
 	}
@@ -301,7 +307,8 @@ func (b *Barrier) warmUp(ctx context.Context, s *warmStack, mark uint64) (warm, 
 }
 
 // warmReady reports whether every warm container runs on the fork, noting each one's last
-// state in last.
+// state in last. A look the bound ended notes nothing: what is named is the last look
+// that saw.
 func (b *Barrier) warmReady(ctx context.Context, cs []warmContainer, mark uint64, last map[string]string) (bool, error) {
 	answers, err := b.inspect(ctx, cs)
 	if err != nil {
@@ -309,22 +316,29 @@ func (b *Barrier) warmReady(ctx context.Context, cs []warmContainer, mark uint64
 	}
 
 	ready := true
+	seen := map[string]string{}
+
+	defer func() {
+		if ctx.Err() == nil {
+			maps.Copy(last, seen)
+		}
+	}()
 
 	for i, c := range cs {
 		a := answers[i]
 
 		switch {
 		case !a.running:
-			last[c.service] = "not running"
+			seen[c.service] = "not running"
 			ready = false
 		case a.health != "none" && a.health != "healthy":
-			last[c.service] = a.health
+			seen[c.service] = a.health
 			ready = false
 		case c.keep:
-			last[c.service] = a.health
+			seen[c.service] = a.health
 		default:
-			fresh, why := b.startedSince(c, a.pid, mark)
-			last[c.service] = why
+			fresh, why := b.startedSince(ctx, c, a.pid, mark)
+			seen[c.service] = why
 
 			if !fresh {
 				ready = false
@@ -338,7 +352,7 @@ func (b *Barrier) warmReady(ctx context.Context, cs []warmContainer, mark uint64
 // startedSince reports whether every process of a restarted container's scope, and the
 // shim of its init, started after mark, dated by the guest's own /proc and never its wall
 // clock, which the barrier steps.
-func (b *Barrier) startedSince(c warmContainer, pid int, mark uint64) (bool, string) {
+func (b *Barrier) startedSince(ctx context.Context, c warmContainer, pid int, mark uint64) (bool, string) {
 	init, ok, err := b.statOf(pid)
 	if err != nil || !ok {
 		return false, "its process cannot be read"
@@ -349,7 +363,7 @@ func (b *Barrier) startedSince(c warmContainer, pid int, mark uint64) (bool, str
 		return false, "its shim is the golden's"
 	}
 
-	procs, err := b.userProcesses(context.Background(), b.path(filepath.Join(cgroupRoot, c.scope)))
+	procs, err := b.userProcesses(ctx, b.path(filepath.Join(cgroupRoot, c.scope)))
 	if err != nil || len(procs) == 0 {
 		return false, "its scope's processes cannot be read"
 	}
