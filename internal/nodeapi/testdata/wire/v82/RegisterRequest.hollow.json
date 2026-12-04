@@ -1,0 +1,16 @@
+{
+  "version": 0,
+  "min_version": 0,
+  "release": "",
+  "node": "",
+  "provider": "",
+  "memory_guard": {
+    "min_available_bytes": 0,
+    "max_full_pressure": 0
+  },
+  "vcpu": 0,
+  "memory": 0,
+  "workspaces": {},
+  "deployment": "",
+  "incarnation": ""
+}

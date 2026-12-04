@@ -38,6 +38,10 @@ func (r refusingAccess) Mint(context.Context, workspace.Workspace) (github.Repos
 
 func (r refusingAccess) Revoke(context.Context, github.RepositoryToken) error { return nil }
 
+func (r refusingAccess) MintBuildToken(context.Context, string) (github.RepositoryToken, error) {
+	return github.RepositoryToken{}, r.err
+}
+
 // edgeOver is the edge's workspaces over the same ledger a controller runs, proving
 // owners with access.
 func edgeOver(t *testing.T, a *alloc.Allocator, access workspacectl.WriteAccess) *edgeWorkspaces {

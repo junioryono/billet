@@ -1,0 +1,364 @@
+package workspacectl
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/goldenspec"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+const (
+	// heldAskBound bounds one golden_held: a poll waiting in the queue of a node busy with
+	// another build's capture, or of one that stopped polling, costs a pass this long and
+	// never the pass, whose renewals of running workspaces' tokens wait behind it. Above
+	// what a node spends on one: its push's 4 s and its hold's 30 s (two asks of the claim,
+	// each a 5 s dial and the hold's 10 s exchange), each counting its wait for the lease.
+	heldAskBound = 35 * time.Second
+	// buildMintsMax bounds the tokens this process mints for one build, for liveness only: a
+	// guest that takes none of them refuses at its hold for its token.
+	buildMintsMax = 3
+	// buildTokenMargin is how long a build's token must still live to be carried: what a
+	// poll may wait in its node's queue and its guest's clone may take after it.
+	buildTokenMargin = 20 * time.Minute
+	// buildTokenLifeMax is the longest a token GitHub mints may live (github's mint refuses
+	// one past it): a token not proved revoked is cleared only once this, and tokenSkew,
+	// has passed on the monotonic clock since this process first saw it, whatever either
+	// wall clock says of its expiry.
+	buildTokenLifeMax = time.Hour + 5*time.Minute
+)
+
+// buildTokens is what this process minted for one golden build, by builder compute, and
+// which of them GitHub proved ended, by fingerprint (agentauth.TokenFingerprint).
+//
+// NOT WHAT DECIDES A CAPTURE. The build's node records every token before it is pushed to
+// the guest, whichever control plane minted it, and a capture is asked, and taken, only
+// clearing every one it records: revoked here with proof, or past its expiry as GitHub gave
+// it. What this process forgets, by a restart or a failover, costs a wait, never a token
+// live in a golden.
+type buildTokens struct {
+	minted  []github.RepositoryToken
+	revoked map[string]bool
+	// heard is the node having answered this process at all, and tokenHeld its word, at
+	// its last answer, that the guest holds a token: a process carries none before it has
+	// heard, so a restart mints nothing for a guest that already holds one.
+	heard, tokenHeld bool
+	// seen is when this process first saw each token its node recorded, on a clock that
+	// carries its monotonic reading: one not proved revoked is cleared only once it is past
+	// its expiry by the wall and buildTokenLifeMax has passed since it was first seen, so a
+	// clock stepped forward, before or after, clears nothing early.
+	seen map[string]time.Time
+}
+
+// applicationOf is a golden's recorded application as the node wire carries it.
+func applicationOf(g workspace.Golden) *nodeapi.GoldenApplication {
+	return &nodeapi.GoldenApplication{Declaration: g.Application, Commit: g.ApplicationCommit,
+		Digest: g.ApplicationDigest, Repository: g.Scope, RepositoryID: g.RepositoryID}
+}
+
+// buildTokenDelivery is a build's token as golden_held carries it.
+func buildTokenDelivery(tok github.RepositoryToken) nodeapi.WorkspaceDelivery {
+	return nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryGoldenBuildToken, Repository: tok.Repository,
+		Token: nodeapi.NewCredential(tok.Bearer()), ExpiresAt: tok.ExpiresAt()}
+}
+
+// launchApplicationBuild is the launch of a golden build that brings its application up:
+// refused, failing the golden, where nothing mints its token or its host's process could
+// not build one.
+func (c *Controller) launchApplicationBuild(ctx context.Context, g workspace.Golden, b workspace.Compute) error {
+	if c.access == nil {
+		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
+			"it declares an application, and nothing here mints the token its build clones with")
+	}
+
+	// ITS BUILD'S NETWORK WITHIN THE CEILING NOW, as every workspace's is held at each start:
+	// a ceiling narrowed since its admission fails the build rather than run it wider.
+	if err := buildEgressWithin(c.cfg, g); err != nil {
+		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding, err.Error())
+	}
+
+	if target, ok := c.wire.WorkspaceTargetOf(b.Node); ok && target.Wire < nodeapi.VersionApplicationGolden {
+		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding, fmt.Sprintf("its host's node process "+
+			"speaks wire %d, below the %d an application's build needs", target.Wire,
+			nodeapi.VersionApplicationGolden))
+	}
+
+	_, _, err := c.StartAt(ctx, b, nodeapi.CommandGoldenBuild, nodeapi.WorkspaceCommand{
+		Image: g.Image, VCPU: g.VCPU, Memory: g.Memory, Application: applicationOf(g),
+	}, nodeapi.VersionApplicationGolden)
+
+	return err
+}
+
+// buildEgressWithin refuses a golden whose declaration's build.egress the configured
+// workspaces' network does not cover now.
+func buildEgressWithin(cfg *config.WorkspacesConfig, g workspace.Golden) error {
+	spec, err := goldenspec.Decode([]byte(g.Application))
+	if err != nil {
+		return fmt.Errorf("its recorded application cannot be read: %w", err)
+	}
+
+	if err := checkWithin(cfg, &workspace.Network{Allow: slices.Clone(spec.Build.Egress)}); err != nil {
+		return fmt.Errorf("its build.egress is no longer within server.workspaces.network: %w", err)
+	}
+
+	return nil
+}
+
+// errRepositoryMoved is a build's token minted for a repository other than the one its
+// golden was admitted for: the name now names another.
+var errRepositoryMoved = errors.New("the repository its golden was admitted for is not the one its name names now")
+
+// heldAndCleared carries an application's build from its launch to its capture (#518): its
+// guest is asked where it is, handed a token while it holds none, and, once it is at its
+// hold claiming the application it was admitted for, every token this process minted for
+// it is revoked, each proved ended at GitHub. It answers the fingerprints a capture clears:
+// every token the build's node recorded pushed, each revoked here or past its expiry. A
+// guest unfit fails the golden. Nothing here is capture.
+//
+// A CAPTURE IS NEVER ASKED WHILE A TOKEN THE GUEST MAY HOLD MAY BE LIVE, and the node takes
+// none that does not clear every token it recorded. The guest removes its token before
+// anything of the repository runs, but its bytes may outlive that in the guest's memory,
+// and so in the golden every fork restores.
+//
+// AN EXPIRY IS GITHUB'S, as recorded with the token at its push, read on this clock with
+// tokenSkew to spare: GitHub's clock may be that far behind, as every token's renewal here
+// allows.
+func (c *Controller) heldAndCleared(ctx context.Context, g workspace.Golden, b workspace.Compute) (
+	bool, []nodeapi.ClearedToken, error,
+) {
+	st := c.builds[b.ID]
+	if st == nil {
+		st = &buildTokens{revoked: map[string]bool{}, seen: map[string]time.Time{}}
+		c.builds[b.ID] = st
+	}
+
+	hold, err := c.askHeld(ctx, g, b, st)
+	if err != nil || hold.State != nodeapi.HoldHeld {
+		return false, nil, err
+	}
+
+	// A REVOCATION GITHUB DID NOT CONFIRM leaves its token to be cleared as any other not
+	// proved revoked, once it is past its expiry, rather than holding the build for ever.
+	revokeErr := c.revokeBuildTokens(ctx, st)
+
+	now := c.now()
+	cleared := make([]nodeapi.ClearedToken, 0, len(hold.Tokens))
+	waiting := false
+
+	for _, t := range hold.Tokens {
+		if st.revoked[t.Fingerprint] {
+			cleared = append(cleared, nodeapi.ClearedToken{Fingerprint: t.Fingerprint, Revoked: true})
+
+			continue
+		}
+
+		first, ok := st.seen[t.Fingerprint]
+		if !ok {
+			first = now
+			st.seen[t.Fingerprint] = first
+		}
+
+		// PAST ITS EXPIRY BY THE WALL, AND PAST ANY TOKEN'S LIFE BY THE TIME THAT HAS PASSED
+		// SINCE IT WAS FIRST SEEN: a clock stepped forward clears nothing early, before this
+		// process first saw the token or after. The node holds it to its own clock too.
+		if now.Before(t.ExpiresAt.Add(tokenSkew)) || c.since(first) < buildTokenLifeMax+tokenSkew {
+			waiting = true
+
+			continue
+		}
+
+		cleared = append(cleared, nodeapi.ClearedToken{Fingerprint: t.Fingerprint})
+	}
+
+	if waiting {
+		// NEVER A FINGERPRINT: a token this process cannot prove ended is waited out.
+		c.log.Info("an application's build holds a token this controller cannot prove revoked; its capture "+
+			"waits for the token's expiry", "golden", g.ID, "builder", b.ID)
+
+		return false, nil, revokeErr
+	}
+
+	return true, cleared, nil
+}
+
+// askHeld asks a build's node where its guest is, carrying a token while the guest holds
+// none, and answers its hold only once the guest is held claiming the application it was
+// admitted for; anything else that proves it is not is the golden failed.
+func (c *Controller) askHeld(ctx context.Context, g workspace.Golden, b workspace.Compute, st *buildTokens) (
+	nodeapi.GoldenHold, error,
+) {
+	var deliveries nodeapi.WorkspaceDeliveries
+
+	// A TOKEN ONLY ONCE THE NODE HAS SAID ITS GUEST HOLDS NONE; a mint that fails is logged
+	// and the guest's place read all the same, so a guest that gave up waiting is read.
+	if st.heard && !st.tokenHeld {
+		tok, carried, err := c.buildToken(ctx, g, b, st)
+
+		switch {
+		case errors.Is(err, errRepositoryMoved):
+			return nodeapi.GoldenHold{}, c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding, err.Error())
+		case err != nil:
+			c.log.Warn("could not mint a golden build's token; its hold is read without one", "golden", g.ID,
+				"builder", b.ID, "error", err)
+		case carried:
+			deliveries = nodeapi.WorkspaceDeliveries{buildTokenDelivery(tok)}
+		}
+	}
+
+	askCtx, cancel := context.WithTimeout(ctx, heldAskBound)
+	defer cancel()
+
+	res, _, err := c.Ask(askCtx, b.Node, nodeapi.CommandGoldenHeld, nodeapi.WorkspaceCommand{
+		Compute: b.ID, Provider: b.Provider, Application: applicationOf(g), Deliveries: deliveries,
+	}, nodeplane.WorkspaceDispatch{Incarnation: b.HolderIncarnation, Provider: b.Provider,
+		MinWire: nodeapi.VersionApplicationGolden})
+	if err != nil {
+		return nodeapi.GoldenHold{}, err
+	}
+
+	// WHAT THE NODE SAID IS NEVER QUOTED WITH THE TOKEN THE POLL CARRIED.
+	if !res.OK || res.Workspace.Hold == nil {
+		return nodeapi.GoldenHold{}, fmt.Errorf("%s did not say where builder %s's guest is: %s", b.Node, b.ID,
+			scrubbed(res.Error, deliveries))
+	}
+
+	hold := *res.Workspace.Hold
+	if err := hold.Check(); err != nil {
+		return nodeapi.GoldenHold{}, fmt.Errorf("%s's answer of where builder %s's guest is: %w", b.Node, b.ID, err)
+	}
+
+	st.heard, st.tokenHeld = true, hold.TokenHeld
+
+	// EVERY TOKEN ITS NODE RECORDED, FIRST SEEN NOW if not before, whatever the guest's place.
+	for _, t := range hold.Tokens {
+		if _, ok := st.seen[t.Fingerprint]; !ok {
+			st.seen[t.Fingerprint] = c.now()
+		}
+	}
+
+	switch hold.State {
+	case nodeapi.HoldHeld:
+		// HELD CLAIMING THE APPLICATION IT WAS ADMITTED FOR, or it built none of it.
+		if hold.Commit != g.ApplicationCommit || hold.Digest != g.ApplicationDigest {
+			return nodeapi.GoldenHold{}, c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
+				"its guest is at its hold claiming no build of the application it was admitted for")
+		}
+	case nodeapi.HoldUnfit:
+		c.log.Warn("an application's build is unfit at its hold; the golden fails and its builder is stopped",
+			"golden", g.ID, "builder", b.ID, "reason", hold.Reason)
+
+		return nodeapi.GoldenHold{}, c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
+			"its guest refused at its hold: "+hold.Reason)
+	}
+
+	return hold, nil
+}
+
+// buildToken is the token a build's poll carries, and whether it carries one: the newest
+// this process minted for it while it has buildTokenMargin left to live, or one minted now
+// while fewer than buildMintsMax were, each held to the golden's repository by GitHub's id.
+func (c *Controller) buildToken(ctx context.Context, g workspace.Golden, b workspace.Compute, st *buildTokens) (
+	github.RepositoryToken, bool, error,
+) {
+	if n := len(st.minted); n > 0 && c.now().Add(buildTokenMargin).Before(st.minted[n-1].ExpiresAt()) {
+		return st.minted[n-1], true, nil
+	}
+
+	if c.access == nil || len(st.minted) >= buildMintsMax {
+		return github.RepositoryToken{}, false, nil
+	}
+
+	tok, err := c.access.MintBuildToken(ctx, g.Scope)
+
+	// WHAT A REFUSED ANSWER CARRIED AND GITHUB DID NOT CONFIRM REVOKED is asked again until it
+	// expires: it was never handed to anyone, and may reach more than was asked.
+	if left, ok := errors.AsType[*github.UnrevokedTokens](err); ok {
+		for _, unrevoked := range left.Tokens {
+			c.queueRevocation(unrevoked, c.now())
+		}
+	}
+
+	if err != nil {
+		return github.RepositoryToken{}, false, fmt.Errorf("mint builder %s's token: %w", b.ID, err)
+	}
+
+	// ANOTHER REPOSITORY'S IS NEVER DELIVERABLE: revoked, and the golden fails.
+	if tok.RepositoryID != g.RepositoryID {
+		c.queueRevocation(tok, c.now())
+
+		return github.RepositoryToken{}, false, fmt.Errorf("%w: %s is GitHub's repository %d, and the golden was "+
+			"admitted for %d", errRepositoryMoved, g.Scope, tok.RepositoryID, g.RepositoryID)
+	}
+
+	st.minted = append(st.minted, tok)
+
+	return tok, true, nil
+}
+
+// revokeBuildTokens revokes every token this process minted for a build that GitHub has not
+// yet proved ended, failing on the first it cannot prove.
+func (c *Controller) revokeBuildTokens(ctx context.Context, st *buildTokens) error {
+	for _, tok := range st.minted {
+		fingerprint := agentauth.TokenFingerprint(tok.Bearer())
+		if st.revoked[fingerprint] {
+			continue
+		}
+
+		revokeCtx, cancel := context.WithTimeout(ctx, tokenRevokeBound)
+		err := c.access.Revoke(revokeCtx, tok)
+
+		cancel()
+
+		if err != nil {
+			return fmt.Errorf("revoke a golden build's token: %w", err)
+		}
+
+		st.revoked[fingerprint] = true
+	}
+
+	return nil
+}
+
+// settleBuildTokens forgets the builds no golden is building any longer, every token minted
+// for one and not proved revoked handed to the revocation queue, which asks again until it
+// expires.
+func (c *Controller) settleBuildTokens(building map[string]bool) {
+	for id, st := range c.builds {
+		if building[id] {
+			continue
+		}
+
+		c.queueBuildTokens(st)
+		delete(c.builds, id)
+	}
+}
+
+// since is how long has passed since first, by the monotonic clock its reading carries.
+func (c *Controller) since(first time.Time) time.Duration {
+	if c.elapsed != nil {
+		return c.elapsed(first)
+	}
+
+	return c.now().Sub(first)
+}
+
+// queueBuildTokens hands the revocation queue every token minted for a build and not proved
+// revoked.
+func (c *Controller) queueBuildTokens(st *buildTokens) {
+	now := c.now()
+
+	for _, tok := range st.minted {
+		if !st.revoked[agentauth.TokenFingerprint(tok.Bearer())] {
+			c.queueRevocation(tok, now)
+		}
+	}
+}

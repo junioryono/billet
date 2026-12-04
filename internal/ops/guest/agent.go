@@ -17,6 +17,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -104,6 +105,8 @@ func agent(ctx context.Context, env cli.Env, args []string) error {
 			return agentReport(env, args[1:])
 		case "serve":
 			return agentServe(ctx, env, args[1:])
+		case "exec":
+			return agentExec(env, args[1:], syscall.Exec, rootOnly)
 		}
 	}
 
@@ -114,7 +117,23 @@ func agent(ctx context.Context, env cli.Env, args []string) error {
 type agentStartConfig struct {
 	checkout, name, conversation, user, claude, tmux, secrets, state, attempt string
 	home, resume                                                              bool
+	// prompt and permissionMode are what a scheduled run's agent is asked where its
+	// conversation begins, and how it asks for permissions (#1321); promptFile is where the
+	// start leaves the prompt, root's, for the agent's own command to read; billet is this
+	// binary, which reads it.
+	prompt, permissionMode, promptFile, billet string
 }
+
+// defaultAgentPrompt is where a start leaves its scheduled run's prompt, root's, for the
+// agent's command to read: never in tmux's command, which its server must carry whole.
+const defaultAgentPrompt = "/run/billet/agent-prompt"
+
+// maxAgentPrompt bounds a scheduled run's prompt, as the wire bounds it.
+const maxAgentPrompt = 8 << 10
+
+// The permission modes a scheduled run may name, Claude Code's own words; none is its
+// default, and is never passed.
+var agentPermissionModes = []string{"acceptEdits", "bypassPermissions"}
 
 // defaultAgentAttempt is where the agent's start records the attempt that runs now, root's
 // alone, which the state service answers for.
@@ -133,6 +152,12 @@ func (c agentStartConfig) check() error {
 		return errors.New("--conversation is a conversation's id, a lower-case UUID")
 	case c.resume && c.conversation == "":
 		return errors.New("--resume resumes the conversation --conversation names, and none is named")
+	case c.prompt != "" && (c.conversation == "" || c.resume):
+		return errors.New("a prompt begins the conversation the start names, never a resumed one")
+	case len(c.prompt) > maxAgentPrompt || !utf8.ValidString(c.prompt) || strings.ContainsRune(c.prompt, 0):
+		return fmt.Errorf("a prompt is UTF-8 of at most %d bytes with no NUL", maxAgentPrompt)
+	case c.permissionMode != "" && (c.prompt == "" || !slices.Contains(agentPermissionModes, c.permissionMode)):
+		return errors.New("a permission mode is acceptEdits or bypassPermissions, beside a prompt")
 	}
 
 	if st, err := os.Stat(c.checkout); err != nil || !st.IsDir() {
@@ -318,7 +343,26 @@ func (c agentStartConfig) argv() []string {
 		argv = append(argv, "--session-id", c.conversation)
 	}
 
+	// A SCHEDULED RUN'S MODE ON EVERY ATTEMPT, a resume of its begin among them, so an
+	// unattended run never waits for an approval nobody gives (#1321). Its default is
+	// passed as nothing: Claude Code names no mode "default" (2.1.335's --help, 2026-12-03).
+	if c.permissionMode != "" {
+		argv = append(argv, "--permission-mode", c.permissionMode)
+	}
+
 	return argv
+}
+
+// command is the agent's command line for this attempt: Claude Code's, or, where a
+// scheduled run's conversation begins, this binary's exec of it with the prompt read from
+// promptFile (#1321), so tmux's command stays small and no shell quotes the prompt. A
+// resume carries none: its conversation was asked when it began.
+func (c agentStartConfig) command() []string {
+	if c.prompt == "" || c.resume {
+		return c.argv()
+	}
+
+	return append([]string{c.billet, "guest", "agent", "exec", "--prompt", c.promptFile, "--"}, c.argv()...)
 }
 
 // agentRequest is what the guest's agent asks a start for, written by root to a file of
@@ -330,10 +374,13 @@ type agentRequest struct {
 	Conversation string `json:"conversation,omitempty"`
 	Resume       bool   `json:"resume,omitempty"`
 	Home         bool   `json:"home,omitempty"`
+	// Prompt and PermissionMode are a scheduled run's task (#1321), the owner's words.
+	Prompt         string `json:"prompt,omitempty"`
+	PermissionMode string `json:"permission_mode,omitempty"`
 }
 
-// maxAgentRequest bounds a request's file.
-const maxAgentRequest = 8 << 10
+// maxAgentRequest bounds a request's file: a prompt as JSON writes it, and the rest.
+const maxAgentRequest = 32 << 10
 
 // readAgentRequest reads a start's request into c, refusing a file that is not root's
 // alone or not one request.
@@ -361,6 +408,7 @@ func readAgentRequest(path string, c *agentStartConfig) error {
 	}
 
 	c.checkout, c.name, c.conversation, c.resume, c.home = req.Checkout, req.Name, req.Conversation, req.Resume, req.Home
+	c.prompt, c.permissionMode = req.Prompt, req.PermissionMode
 
 	return nil
 }
@@ -412,14 +460,24 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	fs.StringVar(&c.secrets, "secrets", guestsecrets.DefaultRoot, "the store of the workspace's secrets")
 	fs.StringVar(&c.state, "state", defaultAgentState, "where the agent's hooks record its state, and its tmux socket")
 	fs.StringVar(&c.attempt, "attempt", defaultAgentAttempt, "where the attempt that runs now is recorded, root's")
+	fs.StringVar(&c.promptFile, "prompt-file", defaultAgentPrompt,
+		"where a scheduled run's prompt is left for the agent's command, root's")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 
-	if !filepath.IsAbs(c.attempt) {
-		return errors.New("--attempt is an absolute path")
+	if !filepath.IsAbs(c.attempt) || !filepath.IsAbs(c.promptFile) {
+		return errors.New("--attempt and --prompt-file are absolute paths")
 	}
+
+	// THIS BINARY, which reads a scheduled run's prompt for the agent's command (#1321).
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("find this binary, which starts a scheduled run's agent: %w", err)
+	}
+
+	c.billet = exe
 
 	if *request != "" {
 		if err := readAgentRequest(*request, &c); err != nil {
@@ -523,6 +581,19 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 			"another workspace's: %v\n", err)
 	} else {
 		_, _ = fmt.Fprintf(env.Stdout, "scattered the agent's pid by %s\n", how)
+	}
+
+	// A SCHEDULED RUN'S PROMPT, LEFT ROOT'S FOR THE AGENT'S OWN COMMAND TO READ (#1321): in
+	// /run/billet, which only root writes, installed whole, read by the begin's command alone.
+	if c.prompt != "" && !c.resume {
+		if _, err := (durablefile.Installer{}).Install(filepath.Dir(c.promptFile), filepath.Base(c.promptFile),
+			0o644, func(w io.Writer) error {
+				_, err := io.WriteString(w, c.prompt)
+
+				return err
+			}); err != nil {
+			return fmt.Errorf("leave the scheduled run's prompt for the agent: %w", err)
+		}
 	}
 
 	// EVERY ATTEMPT AN IDENTITY OF ITS OWN, the resume startAndWatch makes of a begin that
@@ -814,7 +885,7 @@ const (
 func sessionArgs(c agentStartConfig, account agentUser, attempt agentAttempt) []string {
 	return append([]string{"-c", agentPrelude, "billet-agent", c.codexShared(), c.codexHome(account), c.tmux,
 		"-S", c.socket(), "new-session", "-d", "-s", agentSession, "-c", c.checkout, "--"},
-		attempt.command(c.argv())...)
+		attempt.command(c.command())...)
 }
 
 func startAgentSession(ctx context.Context, c agentStartConfig, account agentUser, environment []string,

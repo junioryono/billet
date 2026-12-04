@@ -250,6 +250,18 @@ func (a *WorkspaceAccess) ProveAdmin(ctx context.Context, ref github.RepositoryR
 	return err
 }
 
+// BranchState reads what GitHub says of a branch of a repository by its id, through the
+// workspaces App serving it (#1321).
+func (a *WorkspaceAccess) BranchState(ctx context.Context, repository string, repositoryID int64, branch string,
+) (github.BranchState, error) {
+	tokens, err := a.tokensFor(repository)
+	if err != nil {
+		return github.BranchState{}, err
+	}
+
+	return tokens.BranchState(ctx, repository, repositoryID, branch)
+}
+
 // ProveWriter proves the user by GitHub's id may write to the repository ref names.
 func (a *WorkspaceAccess) ProveWriter(ctx context.Context, ref github.RepositoryRef, userID int64) error {
 	tokens, err := a.tokensFor(ref.FullName)
@@ -281,6 +293,18 @@ func (a *WorkspaceAccess) Mint(ctx context.Context, ws workspace.Workspace) (git
 // revocation, so a target removed or a key lost since does not keep it alive.
 func (a *WorkspaceAccess) Revoke(ctx context.Context, tok github.RepositoryToken) error {
 	return github.RevokeRepositoryToken(ctx, GitHubAPIBase, tok)
+}
+
+// MintBuildToken mints a golden build's token (#518): read access to the repository's
+// contents, through the workspaces App serving it, which the controller hands the build's
+// guest and revokes before it is captured.
+func (a *WorkspaceAccess) MintBuildToken(ctx context.Context, repository string) (github.RepositoryToken, error) {
+	tokens, err := a.tokensFor(repository)
+	if err != nil {
+		return github.RepositoryToken{}, err
+	}
+
+	return tokens.MintBuildToken(ctx, repository)
 }
 
 func requestFor(repository string, owner alloc.ProvedOwner) github.WorkspaceRequest {

@@ -69,6 +69,9 @@ type WriteAccess interface {
 	Mint(ctx context.Context, ws workspace.Workspace) (github.RepositoryToken, error)
 	// Revoke ends a repository token at GitHub.
 	Revoke(ctx context.Context, tok github.RepositoryToken) error
+	// MintBuildToken mints a golden build's token (#518): read access to one repository's
+	// contents, for the hour a token lasts, which proves nobody's access.
+	MintBuildToken(ctx context.Context, repository string) (github.RepositoryToken, error)
 	// ReadGoldenFile reads the repository's golden declaration (#518) at ref, a branch or a
 	// tag by name or empty for the default branch, with a token minted for the read and
 	// revoked after it: found, proved absent, or a refusal; anything else could-not-tell.
@@ -144,6 +147,9 @@ type Controller struct {
 	deployment string
 	log        *slog.Logger
 	now        func() time.Time
+	// elapsed is how long has passed since a time this process read from now, by its
+	// monotonic clock where it carries one; nil is now's own difference (WithElapsed).
+	elapsed    func(since time.Time) time.Duration
 	notify     Notifier
 	every      time.Duration
 	sweepEvery time.Duration
@@ -171,6 +177,9 @@ type Controller struct {
 	// pass reads or writes them, and passes are serial.
 	tokens   map[string]*computeTokens
 	revoking []pendingRevocation
+	// builds is every application build's tokens this process minted, by builder compute
+	// (buildtoken.go). Only the pass reads or writes them.
+	builds map[string]*buildTokens
 	// renewNext is where the next pass's renewals begin, so a pass that ran out of time
 	// leaves none to wait behind the same ones again.
 	renewNext int
@@ -199,7 +208,11 @@ type Controller struct {
 	// heldResumes are the starts resuming a conversation a host took and that are held,
 	// for a process that cannot be told or a home the deployment no longer gives, each
 	// said once (#1037).
-	heldResumes    map[string]bool
+	heldResumes map[string]bool
+	// heldDispatched is when each held dispatched start's host was last asked what it
+	// became (dispatchedStartAnswerLost), whatever it answered, so it is asked at most once
+	// each findEvery, and whether its hold was said, once a hold (#1380).
+	heldDispatched map[string]heldStart
 	startHomeRetry map[string]startRetry
 	// homeRevokeSpent is the wall-clock time this pass has spent revoking keys owed their
 	// revocation, and homeRevokeRetry when each that failed is asked again (homes.go).
@@ -242,6 +255,12 @@ func WithPreviewOrigins(origin func(port uint16, workspace string) string) Optio
 // WithClock replaces the clock.
 func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now = now } }
 
+// WithElapsed sets how a controller measures time passed since a moment it read, apart from
+// the wall clock WithClock sets: a test's clock stepped one way while time passes another.
+func WithElapsed(elapsed func(since time.Time) time.Duration) Option {
+	return func(c *Controller) { c.elapsed = elapsed }
+}
+
 // WithAbsence sets how often a running compute's host is asked whether its instance
 // exists, and the grace two absences must span to prove it gone.
 func WithAbsence(every, grace time.Duration) Option {
@@ -278,10 +297,12 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
 		tokens:          map[string]*computeTokens{},
+		builds:          map[string]*buildTokens{},
 		homesState:      map[string]*computeHome{},
 		homeProbes:      map[string]homeProbed{},
 		startHomes:      map[string]startHomeMade{},
 		heldResumes:     map[string]bool{},
+		heldDispatched:  map[string]heldStart{},
 		startHomeRetry:  map[string]startRetry{},
 		homeRevokeRetry: map[string]startRetry{},
 		cloneAsked:      map[string]time.Time{}, cloneUnanswered: map[string]int{},
@@ -534,6 +555,38 @@ func (c *Requests) configuredNetwork() (workspace.Network, error) {
 	return configuredNetworkOf(c.cfg)
 }
 
+// omitAgentHosts are the coding agents whose hosts the configuration says billet does not
+// add to a workspace's egress (#1230): none for a controller with no network configured.
+func (c *Requests) omitAgentHosts() []config.ImageComponent {
+	if c.cfg == nil || c.cfg.Network == nil {
+		return nil
+	}
+
+	return c.cfg.Network.OmitAgentHosts
+}
+
+// knownComponents are the components a capture's node named, as this billet records them
+// (#1230): nil, none recorded, for a node that named none or one that named any this billet
+// does not know, since a list read past a name is not the list the node meant; the golden
+// is recorded either way, and adds no agent's hosts.
+func knownComponents(names *[]string) *[]config.ImageComponent {
+	if names == nil {
+		return nil
+	}
+
+	known := make([]config.ImageComponent, 0, len(*names))
+
+	for _, n := range *names {
+		if !config.IsImageComponent(n) {
+			return nil
+		}
+
+		known = append(known, config.ImageComponent(n))
+	}
+
+	return &known
+}
+
 // configuredNetworkOf is cfg's network as a workspace's. A controller with no
 // configuration only settles what is outstanding, and starts nothing.
 func configuredNetworkOf(cfg *config.WorkspacesConfig) (workspace.Network, error) {
@@ -569,6 +622,60 @@ func (c *Requests) withinConfigured(raw string) (workspace.Network, error) {
 	}
 
 	return recorded, nil
+}
+
+// startNetwork is the network a start of ws applies, or the refusal that ends it (refused),
+// or an error for a read that could not tell (err), which ends nothing: a golden that cannot
+// be read, or whose record of its components does not read, among them. The workspace's own
+// network, only while the configuration still allows it: one recorded with none (a row from
+// before migration 91) is never started, its egress would be no list. And the hosts of every
+// coding agent its golden carries (#1230), outside the configured ceiling, unless the
+// operator omits them: added at every start from the golden's record, never recorded on the
+// workspace, so omitting an agent reaches every VMM started after.
+func (c *Controller) startNetwork(ctx context.Context, ws workspace.Workspace) (workspace.Network, error, error) {
+	network, err := c.withinConfigured(ws.Network)
+	if err != nil {
+		return workspace.Network{}, err, nil
+	}
+
+	if ws.GoldenID == "" {
+		return network, nil, nil
+	}
+
+	golden, err := c.alloc.Golden(ctx, ws.GoldenID)
+	if err != nil {
+		return workspace.Network{}, nil, err
+	}
+
+	components, _, err := golden.Components.Read()
+	if err != nil {
+		return workspace.Network{}, nil, fmt.Errorf("what golden %s carries cannot be told: %w", golden.ID, err)
+	}
+
+	network, _, err = network.Effective(components, c.omitAgentHosts())
+	if err != nil {
+		return workspace.Network{}, err, nil
+	}
+
+	return network, nil, nil
+}
+
+// agentsFit refuses network as a workspace of golden's, before anything is charged, when its
+// list and the hosts of the coding agents golden carries come to more than a node applies
+// (#1230): only a list an earlier billet recorded past config.MaxWorkspaceEgressEntries can,
+// and such a create or fork is refused rather than ended at its start. A golden whose record
+// of its components does not read is could-not-tell, and refuses as that.
+func (c *Requests) agentsFit(network workspace.Network, golden workspace.Golden) error {
+	components, _, err := golden.Components.Read()
+	if err != nil {
+		return fmt.Errorf("what golden %s carries cannot be told: %w", golden.ID, err)
+	}
+
+	if _, _, err := network.Effective(components, c.omitAgentHosts()); err != nil {
+		return fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
+	return nil
 }
 
 // checkRequested refuses a network a request names that a node could not apply or the
@@ -623,6 +730,13 @@ func (c *Requests) resolveNetwork(requested *workspace.Network, golden workspace
 	declared, err := workspace.ParseNetwork(golden.Network)
 	if err != nil {
 		return workspace.Network{}, fmt.Errorf("golden %s's default network: %w", golden.ID, err)
+	}
+
+	// A DEFAULT AN EARLIER BILLET RECORDED PAST A WORKSPACE'S BOUND reads, and is never a new
+	// workspace's list: room is kept in that for its coding agents' hosts (#1230).
+	if err := declared.Check(); err != nil {
+		return workspace.Network{}, fmt.Errorf("%w: golden %s's default network, recorded by an earlier billet: %w; "+
+			"build the golden again", alloc.ErrWorkspaceRefused, golden.ID, err)
 	}
 
 	if err := declared.Within(configured); err != nil {
@@ -726,6 +840,10 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 		return workspace.Workspace{}, err
 	}
 
+	if err := c.agentsFit(network, golden); err != nil {
+		return workspace.Workspace{}, err
+	}
+
 	ws, _, err := c.alloc.CreateWorkspace(ctx, alloc.CreateRequest{
 		Owner: req.Owner, Organisation: req.Organisation, OwnerID: proved.User, OrganisationID: proved.Organisation,
 		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
@@ -765,9 +883,29 @@ func (c *Requests) Fork(ctx context.Context, sourceID, name, branch, by string) 
 	}
 
 	// A FORK REACHES WHAT ITS SOURCE DOES, and only while the configuration still allows
-	// it: refused before GitHub is asked.
-	if _, err := c.withinConfigured(source.Network); err != nil {
+	// it, with its golden's coding agents' hosts: refused before GitHub is asked. ITS LIST IS
+	// ADMITTED NOW, so it keeps room for those hosts (#1230): a source an earlier billet
+	// recorded past a workspace's bound is not forked, whatever is omitted, since an omission
+	// lifted before the fork starts would end it.
+	network, err := c.withinConfigured(source.Network)
+	if err != nil {
 		return workspace.Workspace{}, fmt.Errorf("%w: a fork of %s: %w", alloc.ErrWorkspaceRefused, source.ID, err)
+	}
+
+	if err := network.Check(); err != nil {
+		return workspace.Workspace{}, fmt.Errorf("%w: a fork of %s, whose network an earlier billet recorded: %w",
+			alloc.ErrWorkspaceRefused, source.ID, err)
+	}
+
+	if source.GoldenID != "" {
+		golden, err := c.alloc.Golden(ctx, source.GoldenID)
+		if err != nil {
+			return workspace.Workspace{}, err
+		}
+
+		if err := c.agentsFit(network, golden); err != nil {
+			return workspace.Workspace{}, fmt.Errorf("a fork of %s: %w", source.ID, err)
+		}
 	}
 
 	proved := alloc.ProvedOwner{User: source.OwnerID, Organisation: source.OrganisationID,
@@ -964,10 +1102,10 @@ func (c *Requests) Configured() bool { return c.cfg != nil }
 // shape, its builder placed and charged; the reconciler builds it. It is AdmitGoldenBuild
 // and then the ledger's record of what it admitted, exactly what the operator's command
 // does with the ledger opened between the two, so the harnesses build a golden as it does.
-func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest, ref string) (workspace.Golden,
-	error,
+func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest, read DeclarationRead) (
+	workspace.Golden, error,
 ) {
-	admitted, err := AdmitGoldenBuild(ctx, c.cfg, c.access, req, ref)
+	admitted, err := AdmitGoldenBuild(ctx, c.cfg, c.access, req, read)
 	if err != nil {
 		return workspace.Golden{}, err
 	}
@@ -982,9 +1120,11 @@ func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest
 // network it covers (#1013), each refused before GitHub is asked; then the repository
 // named by GitHub's id through access, which every workspace restored from it is compared
 // with; then the repository's own declaration of its golden (#518), read at ref and held to
-// every rule. It answers the request with that id for alloc.RequestGoldenBuild to record;
+// every rule, unless read.Plain says the golden is its image alone, whose declaration is not
+// read and which records no network but the request's (a ref is refused with it). It answers
+// the request with that id for alloc.RequestGoldenBuild to record;
 // a declaration that reads is refused once it is checked (ErrApplicationUnbuilt), since no
-// node of this release builds an application's stack, so nothing of one is recorded. An
+// guest of this release brings an application's stack up, so nothing of one is recorded. An
 // operator's command admits before it opens the ledger, so a refused build opens nothing
 // and a GitHub that is slow to answer holds no ledger.
 //
@@ -993,10 +1133,16 @@ func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest
 // egress. A repository without a declaration builds a golden of its image alone, as one
 // always did; a ref names where a declaration is read, so a ref with none there is refused.
 func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access WriteAccess,
-	req alloc.GoldenBuildRequest, ref string,
+	req alloc.GoldenBuildRequest, read DeclarationRead,
 ) (alloc.GoldenBuildRequest, error) {
 	if cfg == nil {
 		return alloc.GoldenBuildRequest{}, ErrNotConfigured
+	}
+
+	// A PLAIN BUILD READS NO DECLARATION, so nothing names where one is read.
+	if read.Plain && read.Ref != "" {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: a plain build reads no declaration, and a ref names "+
+			"where one is read", alloc.ErrWorkspaceRefused)
 	}
 
 	// WHAT THE LEDGER WOULD REFUSE ANYWAY, refused here before GitHub is asked about it: a
@@ -1050,7 +1196,15 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 
 	req.RepositoryID = id
 
-	admitted, err := admitDeclaration(ctx, cfg, access, req, ref)
+	// A PLAIN BUILD IS ITS IMAGE ALONE, on the operator's explicit word: its declaration is
+	// not read, and it records no application and no default network but the request's.
+	if read.Plain {
+		req.Application, req.ApplicationCommit, req.ApplicationDigest = "", "", ""
+
+		return req, nil
+	}
+
+	admitted, err := admitDeclaration(ctx, cfg, access, req, read.Ref)
 	if err != nil {
 		return alloc.GoldenBuildRequest{}, err
 	}
@@ -1060,18 +1214,29 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 	// built of its image alone by a controller that does not know to refuse it, then publish
 	// as though it held the stack it records. Nothing is recorded, so nothing can be.
 	if admitted.Application != "" {
-		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w: %s's %s at %s reads and is within the configuration",
-			alloc.ErrWorkspaceRefused, ErrApplicationUnbuilt, req.Scope, goldenspec.Path, admitted.ApplicationCommit)
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w: %s's %s at %s reads and is within the configuration; "+
+			"a plain build, which reads no declaration, builds the image alone", alloc.ErrWorkspaceRefused,
+			ErrApplicationUnbuilt, req.Scope, goldenspec.Path, admitted.ApplicationCommit)
 	}
 
 	return admitted, nil
 }
 
+// DeclarationRead is how a golden build reads its repository's declaration (#518). The zero
+// value reads it at the default branch.
+type DeclarationRead struct {
+	// Ref is the branch or the tag it is read at, the default branch when empty.
+	Ref string
+	// Plain builds the golden of its image alone, its declaration not read: an operator's
+	// explicit choice, which a ref is refused with.
+	Plain bool
+}
+
 // ErrApplicationUnbuilt is a golden build whose repository declares an application, which
-// no node of this release builds yet (#518): the declaration is read and checked, and the
-// build refused rather than made of the image alone.
-var ErrApplicationUnbuilt = errors.New("the repository declares an application, and no node of this release builds " +
-	"one yet")
+// no guest of this release brings up yet (#518): the declaration is read and checked, and
+// the build refused rather than made of the image alone.
+var ErrApplicationUnbuilt = errors.New("the repository declares an application, and no guest of this release " +
+	"brings one up yet")
 
 // admitDeclaration reads the repository's declaration at ref and holds it to the
 // configuration: what the build may reach, and the default network it gives.
@@ -1110,8 +1275,14 @@ func admitDeclaration(ctx context.Context, cfg *config.WorkspacesConfig, access 
 			goldenspec.Path, file.Commit, err)
 	}
 
-	// WHAT THE BUILD MAY REACH, within what any workspace may.
-	if err := checkWithin(cfg, &workspace.Network{Allow: slices.Clone(spec.Build.Egress)}); err != nil {
+	// WHAT THE BUILD MAY REACH, within what any workspace may. Parse held it to a node's
+	// bound, not a workspace's: a build is given no coding agent's hosts (#1230).
+	configured, err := configuredNetworkOf(cfg)
+	if err != nil {
+		return alloc.GoldenBuildRequest{}, err
+	}
+
+	if err := (workspace.Network{Allow: slices.Clone(spec.Build.Egress)}).Within(configured); err != nil {
 		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's build.egress: %w", alloc.ErrWorkspaceRefused,
 			req.Scope, err)
 	}
@@ -1377,4 +1548,11 @@ func generationEvidence(e workspace.GenerationEvidence) *nodeapi.GenerationEvide
 		Workspace: e.Workspace, Generation: e.Generation, Source: e.Source, Fingerprint: e.Fingerprint,
 		Record: e.Record, State: e.State, Memory: e.Memory, SystemSnap: e.SystemSnap, VolumeSnap: e.VolumeSnap,
 	}
+}
+
+// heldStart is when a held dispatched start's host was last asked what it became, and
+// whether its hold has been said.
+type heldStart struct {
+	asked time.Time
+	said  bool
 }

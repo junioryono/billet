@@ -305,6 +305,11 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 		}
 	}
 
+	// A PERSON'S OWN SCHEDULES (#1321) where workspaces run and an App can prove an owner.
+	if schedules := newEdgeSchedules(cfg, a, workspaces.req); schedules != nil {
+		apiOpts = append(apiOpts, api.WithSchedules(schedules))
+	}
+
 	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, newEdgeSecrets(cfg, a), apps,
 		time.Now, apiOpts...)
 	if err != nil {
@@ -321,7 +326,7 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 	// their anonymous routes never appear on an edge an upgrade reached.
 	if t := e.Tokens; t != nil {
 		opts.Tokens = &edge.TokenOptions{Store: edgeTokens{a: a}, RefreshLifetime: t.Lifetime(),
-			MCP: mcp.Handler(served.Workspaces(), version.Version())}
+			MCP: mcp.Handler(served.Workspaces(), served.Schedules(), version.Version())}
 	}
 
 	if e.Applications != nil {

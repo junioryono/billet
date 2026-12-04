@@ -237,6 +237,11 @@ func (p *Provider) claim(j jail) error {
 
 	claimErr := p.writeOwner(j)
 	if claimErr == nil {
+		// THE BOOT THE CLAIM IS MADE IN, WHOLE AND SYNCED BEFORE ANY VMM EXISTS (#1392), which
+		// a stop that finds the VMM's cgroup publishes by a rename (markCgroup).
+		claimErr = p.writeCgroupPending(j)
+	}
+	if claimErr == nil {
 		claimErr = p.syncDirectoryAncestors(execDir)
 	}
 	if claimErr != nil {
@@ -749,7 +754,12 @@ func (j jail) remove() error {
 		return fail(j.dir(), err)
 	}
 
-	last := map[string]bool{filepath.Base(j.resourceFile()): true, filepath.Base(j.ownerFile()): true}
+	// AND THE CGROUP'S RECORDS, kept with the ownership through every removal that can fail, so a
+	// retry finds them and needs no inode to make one again (#1392).
+	last := map[string]bool{
+		filepath.Base(j.resourceFile()): true, filepath.Base(j.ownerFile()): true,
+		hadCgroupFile: true, pendingCgroupFile: true,
+	}
 
 	for _, e := range entries {
 		if last[e.Name()] {
@@ -761,7 +771,13 @@ func (j jail) remove() error {
 		}
 	}
 
-	for _, path := range []string{j.resourceFile(), j.ownerFile(), j.dir()} {
+	// THE CGROUP'S RECORDS BEFORE WHAT SAYS WHOSE THE JAIL IS, which goes last (#1284): with the
+	// chroot gone, the cgroup is emptied until it is removed after the jail, so a retry reads
+	// its VMM's end from it whatever the records say.
+	for _, path := range []string{
+		filepath.Join(j.dir(), hadCgroupFile), filepath.Join(j.dir(), pendingCgroupFile),
+		j.resourceFile(), j.ownerFile(), j.dir(),
+	} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fail(path, err)
 		}

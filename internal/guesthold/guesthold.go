@@ -53,6 +53,12 @@ const (
 	Unfit     = "unfit"
 	// Clock asks a fork that proved itself for its clock, and answers with it.
 	Clock = "clock"
+	// Claim asks a golden build's guest at its hold which application it built (#518):
+	// "claimed" and its commit and declaration's digest, or "unclaimed". A guest whose
+	// billet predates it answers nothing and ends the connection, which is unclaimed too.
+	Claim     = "claim"
+	Claimed   = "claimed"
+	Unclaimed = "unclaimed"
 )
 
 // Why a guest is not unique, or cannot be a golden: a closed set, so a node names one
@@ -73,12 +79,25 @@ const (
 	// RefusedUnsettled: the guest's boot could not be proved finished, so what it runs
 	// cannot be judged.
 	RefusedUnsettled = "unsettled"
+	// The build of an application's golden (#518), which a golden build's guest says
+	// before its hold: its clone, its images or its stack failed (RefusedBuild); a compose
+	// service the declaration does not class (RefusedUnclassified); a service not healthy
+	// in time (RefusedUnhealthy); the build past its timeout (RefusedTimedOut); its token
+	// never received, or its receiver still running (RefusedToken); a warm service that
+	// runs as no fork may (RefusedWarm).
+	RefusedBuild        = "build"
+	RefusedUnclassified = "unclassified"
+	RefusedUnhealthy    = "unhealthy"
+	RefusedTimedOut     = "timed-out"
+	RefusedToken        = "token"
+	RefusedWarm         = "warm"
 )
 
 // refusals is the closed set a node reads.
 var refusals = map[string]bool{
 	RefusedReseed: true, RefusedClock: true, RefusedIdentity: true, RefusedServices: true,
-	RefusedUnsupported: true, RefusedUnsettled: true,
+	RefusedUnsupported: true, RefusedUnsettled: true, RefusedBuild: true, RefusedUnclassified: true,
+	RefusedUnhealthy: true, RefusedTimedOut: true, RefusedToken: true, RefusedWarm: true,
 }
 
 // maxLine bounds a line either end reads: the other end is not trusted to stop. A
@@ -101,8 +120,19 @@ const ClockTolerance = time.Second
 // receiver mounting its owner's home (ReceivesHome); 5, its checkout service's hold, and
 // its agent's copy of a fork's view (ForksCheckout); 6, that receiver holding the
 // workspace's repository token, and git's helper reading it there (ReceivesToken); 7, its
+// start asking its coding agent a scheduled run's prompt (TakesAgentTask); 8, its
 // checkout service's suspend and wake, the barrier of a suspension (Suspends, #514).
-const BarrierRevision = 7
+const BarrierRevision = 8
+
+// TaskRevision is the first revision whose guest reads a scheduled run's prompt and
+// permission mode from its metadata and starts its coding agent asked it, through
+// `billet guest agent exec` (#1321). A golden captured before is the same image's billet
+// and start, so it would start its agent asked nothing.
+const TaskRevision = 7
+
+// TakesAgentTask reports whether a fork whose barrier ran revision asks its coding agent a
+// scheduled run's prompt: one that does not is refused such a start before it is released.
+func TakesAgentTask(revision int) bool { return revision >= TaskRevision }
 
 // SecretsRevision is the first revision whose guest starts the receiver of a workspace's
 // secrets at the end of its barrier, before it answers its proof (#1008).
@@ -153,7 +183,7 @@ func ReceivesToken(revision int) bool { return revision >= TokenRevision }
 // SuspendRevision is the first revision whose checkout service prepares its guest for a
 // suspension's capture and releases it once restored (`suspend`, `wake`; #514): its agent
 // ended and started again, its applications frozen and thawed, its home unmounted.
-const SuspendRevision = 7
+const SuspendRevision = 8
 
 // Suspends reports whether a guest whose barrier ran revision can be suspended: one that
 // cannot is refused a suspend in words, its golden to be built again.
@@ -185,6 +215,10 @@ var (
 	// ErrUnfit is a golden build that said it runs what no fork of it could be made
 	// unique from. It is final: it is never captured.
 	ErrUnfit = errors.New("the guest cannot be a golden")
+	// ErrClaimUnanswered is a guest at its hold that ended the connection before a byte of
+	// its claim: a guest whose billet predates the claim answers so, and so does one whose
+	// connection was cut there, which the caller tells apart by asking again.
+	ErrClaimUnanswered = errors.New("the guest's hold answered no claim")
 	// ErrReleasedUnproved is a fork asked to prove itself that was already released,
 	// which this node never did before reading a proof. It is final.
 	ErrReleasedUnproved = errors.New("the fork was released before it proved itself unique")
@@ -263,6 +297,13 @@ func ReadLine(r *bufio.Reader) (string, error) {
 
 	for len(line) <= maxLine {
 		b, err := r.ReadByte()
+
+		// A LINE CUT SHORT IS NOT A STREAM THAT ENDED: only one that ended before any byte of
+		// it is io.EOF, which an asker may read as a guest that said nothing.
+		if errors.Is(err, io.EOF) && len(line) > 0 {
+			return "", io.ErrUnexpectedEOF
+		}
+
 		if err != nil {
 			return "", err
 		}
@@ -324,6 +365,75 @@ func AwaitHeld(stream io.Reader) error {
 	}
 
 	return nil
+}
+
+// AskClaim reads a golden build's guest's "held" from stream and asks which application it
+// built (#518): its commit and its declaration's digest, or claimed false for none. A guest
+// that ends the connection before a byte of its claim is ErrClaimUnanswered: a guest whose
+// billet predates the claim answers so, and so does one whose connection was cut, so the
+// caller asks again before it reads one as having built none. A guest that answers a
+// refusal is refused for good, and anything else unreadable is an error, asked again.
+func AskClaim(stream io.ReadWriter) (string, string, bool, error) {
+	r := bufio.NewReader(stream)
+
+	first, err := ReadLine(r)
+	if err != nil {
+		return "", "", false, fmt.Errorf("guesthold: read %q: %w", Held, err)
+	}
+
+	if err := refusalIn(first); err != nil {
+		return "", "", false, err
+	}
+
+	if first != Held {
+		// NEVER QUOTED: the line is the guest's.
+		return "", "", false, fmt.Errorf("%w: expected %q", ErrNotHeld, Held)
+	}
+
+	if _, err := io.WriteString(stream, Claim+"\n"); err != nil {
+		return "", "", false, fmt.Errorf("guesthold: write %q: %w", Claim, err)
+	}
+
+	answer, err := ReadLine(r)
+
+	switch {
+	case errors.Is(err, io.EOF):
+		return "", "", false, ErrClaimUnanswered
+	case err != nil:
+		return "", "", false, fmt.Errorf("guesthold: read the claim: %w", err)
+	case answer == Unclaimed:
+		return "", "", false, nil
+	}
+
+	word, rest, _ := strings.Cut(answer, " ")
+	commit, digest, _ := strings.Cut(rest, " ")
+
+	if word != Claimed || !isCommit(commit) || !isFileDigest(digest) {
+		// NEVER QUOTED: the line is the guest's.
+		return "", "", false, fmt.Errorf("%w: the claim is not one", ErrNotHeld)
+	}
+
+	return commit, digest, true, nil
+}
+
+// isCommit is a whole commit's name as git writes one.
+func isCommit(s string) bool { return len(s) == 40 && lowerHex(s) }
+
+// isFileDigest is a declaration's digest: sha256 and 64 lowercase hexadecimal digits.
+func isFileDigest(s string) bool {
+	hex, ok := strings.CutPrefix(s, "sha256:")
+
+	return ok && len(hex) == 64 && lowerHex(hex)
+}
+
+func lowerHex(s string) bool {
+	for i := range len(s) {
+		if (s[i] < '0' || s[i] > '9') && (s[i] < 'a' || s[i] > 'f') {
+			return false
+		}
+	}
+
+	return true
 }
 
 // ProveUnique asks a fork held at its hold to make itself unique against now, the
@@ -572,6 +682,9 @@ type Fork struct {
 	// Stopping reports whether the guest's hold is ending: a release then is refused, so
 	// nothing starts in a guest that is stopping. Nil never stops.
 	Stopping func() bool
+	// Claim answers the application a golden build's guest built (#518): its commit and
+	// its declaration's digest, or two empties for none. Nil claims none.
+	Claim func() (commit, digest string)
 
 	mu      sync.Mutex
 	asked   bool
@@ -683,6 +796,22 @@ func Answer(stream io.ReadWriter, fork *Fork) (bool, error) {
 
 		if _, err := io.WriteString(stream, Clock+" "+strconv.FormatInt(time.Now().UnixNano(), 10)+"\n"); err != nil {
 			return false, fmt.Errorf("guesthold: write %q: %w", Clock, err)
+		}
+
+		return false, nil
+	case got == Claim:
+		// THE BUILD'S CLAIM, which only a golden build's guest makes, and only before it is
+		// proved: a fork's application is its golden's, judged at the golden's capture.
+		answer := Unclaimed
+
+		if fork.Claim != nil && !fork.proven() {
+			if commit, digest := fork.Claim(); isCommit(commit) && isFileDigest(digest) {
+				answer = Claimed + " " + commit + " " + digest
+			}
+		}
+
+		if _, err := io.WriteString(stream, answer+"\n"); err != nil {
+			return false, fmt.Errorf("guesthold: write %q: %w", answer, err)
 		}
 
 		return false, nil

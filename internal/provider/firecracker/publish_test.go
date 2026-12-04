@@ -119,7 +119,7 @@ func TestACaptureIsPublishedAsReadOnlyCopiesARestoreAccepts(t *testing.T) {
 
 	// THE RECORD'S DIGEST IS OF THE BYTES PUBLISHED, which is the claim a restore's
 	// check of them rests on.
-	if want := host.evidence(recordDigest(published)); evidence != want {
+	if want := host.evidence(recordDigest(published)); restoreEvidence(evidence) != want || !carriesNothing(evidence) {
 		t.Errorf("Capture answered the evidence %+v, want %+v", evidence, want)
 	}
 

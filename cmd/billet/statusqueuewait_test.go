@@ -9,13 +9,14 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 )
 
 // STATUS PRINTS EACH TIER'S LAST HOUR OF QUEUE WAIT FROM THE LEDGER. Driven
 // through cmdStatus over a job the real allocator started, so the line cannot
 // stay right while the command stops reading the waits.
 func TestStatusPrintsTheLastHoursQueueWait(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := ledgertest.Dir(t)
 	path := writeCAConfig(t, stateDir)
 	cfg, err := config.Load(path)
 	if err != nil {

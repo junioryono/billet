@@ -33,6 +33,10 @@ var (
 	// ErrWorkspaceRefused means a request the workspace's state does not allow, or
 	// one that names what it may not.
 	ErrWorkspaceRefused = errors.New("alloc: the workspace refuses that request")
+	// ErrHostCannot is a request refused because the workspace's host, in contact, said it
+	// cannot carry it out, or speaks a wire below the one it needs: asking again changes
+	// nothing until the host does. It is always wrapped beside ErrWorkspaceRefused.
+	ErrHostCannot = errors.New("alloc: the workspace's host cannot carry that out")
 	// ErrRemovalUnread is a removal without discard of a workspace whose checkout cannot be
 	// read now, because it is not running (#1039): could-not-tell, wrapped in
 	// ErrWorkspaceRefused.
@@ -262,8 +266,8 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			}
 
 			if int(open) >= req.MaxPerOwner {
-				return fmt.Errorf("%w: %s already has %d open workspaces in %s, the most server.workspaces "+
-					"allows one owner", ErrWorkspaceRefused, req.Owner, open, req.Organisation)
+				return fmt.Errorf("%w: %w: %s already has %d open workspaces in %s, the most server.workspaces "+
+					"allows one owner", ErrWorkspaceRefused, ErrOwnerCap, req.Owner, open, req.Organisation)
 			}
 		}
 
@@ -449,10 +453,17 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 		}
 
 		// A FORK REACHES WHAT ITS SOURCE DOES, AND NO MORE: its network is the source's,
-		// and a source recorded with none has nothing a fork could be given.
+		// and a source recorded with none has nothing a fork could be given. ITS LIST IS
+		// ADMITTED NOW, so it keeps room for its coding agents' hosts (#1230): a source an
+		// earlier billet recorded past a workspace's bound is read, and never forked.
 		network, err := workspace.ParseNetwork(source.Network)
 		if err != nil {
 			return fmt.Errorf("%w: workspace %s: %w", ErrWorkspaceRefused, source.ID, err)
+		}
+
+		if err := network.Check(); err != nil {
+			return fmt.Errorf("%w: a fork of workspace %s, whose network an earlier billet recorded: %w",
+				ErrWorkspaceRefused, source.ID, err)
 		}
 
 		srcCompute, err := readComputeTx(ctx, q, source.CurrentCompute)

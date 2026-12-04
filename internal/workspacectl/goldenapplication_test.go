@@ -92,7 +92,7 @@ func TestADeclarationGivesItsGoldenWhatItDeclares(t *testing.T) {
 	}
 }
 
-// A DECLARATION THAT READS IS NOT YET RECORDED: no node of this release builds an
+// A DECLARATION THAT READS IS NOT YET RECORDED: no guest of this release brings up an
 // application's stack, so the build is refused once the declaration is checked, and nothing
 // is recorded for a controller that does not know to refuse it to build of its image alone.
 func TestADeclaredApplicationIsRefusedOnceChecked(t *testing.T) {
@@ -101,12 +101,12 @@ func TestADeclaredApplicationIsRefusedOnceChecked(t *testing.T) {
 	h := newNetworkHarness(t, ceiling)
 	h.declares(appDeclaration)
 
-	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), "v1"); !errors.Is(err,
+	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), DeclarationRead{Ref: "v1"}); !errors.Is(err,
 		alloc.ErrWorkspaceRefused) || !errors.Is(err, ErrApplicationUnbuilt) {
 		t.Errorf("AdmitGoldenBuild = %v, want ErrApplicationUnbuilt", err)
 	}
 
-	if _, err := h.req.BuildGolden(t.Context(), appRequest(), "v1"); !errors.Is(err, ErrApplicationUnbuilt) {
+	if _, err := h.req.BuildGolden(t.Context(), appRequest(), DeclarationRead{Ref: "v1"}); !errors.Is(err, ErrApplicationUnbuilt) {
 		t.Errorf("BuildGolden = %v, want ErrApplicationUnbuilt", err)
 	}
 
@@ -125,7 +125,7 @@ func TestARequestsOwnApplicationIsNeverKept(t *testing.T) {
 	req := appRequest()
 	req.Application, req.ApplicationCommit, req.ApplicationDigest = "{}", appCommit, "sha256:"+strings.Repeat("a", 64)
 
-	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, "")
+	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, DeclarationRead{})
 	if err != nil {
 		t.Fatalf("AdmitGoldenBuild: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestADeclarationIsHeldToTheConfiguration(t *testing.T) {
 		h := newNetworkHarness(t, ceiling)
 		h.declares(c.declaration)
 
-		_, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), "")
+		_, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), DeclarationRead{})
 		if !errors.Is(err, alloc.ErrWorkspaceRefused) || !strings.Contains(fmt.Sprint(err), c.want) {
 			t.Errorf("%s: AdmitGoldenBuild = %v, want ErrWorkspaceRefused naming %q", name, err, c.want)
 		}
@@ -196,7 +196,7 @@ func TestADeclarationIsHeldToTheConfiguration(t *testing.T) {
 	req := appRequest()
 	req.Network = &workspace.Network{Allow: []string{"registry.npmjs.org"}}
 
-	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, ""); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
+	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, DeclarationRead{}); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
 		errors.Is(err, ErrApplicationUnbuilt) || !strings.Contains(err.Error(), "build.egress") {
 		t.Errorf("a build reaching past the ceiling beside a request's network = %v, want it refused for its egress", err)
 	}
@@ -205,7 +205,7 @@ func TestADeclarationIsHeldToTheConfiguration(t *testing.T) {
 	h = newNetworkHarness(t, ceiling)
 	h.declares(strings.Replace(appDeclaration, "preview_ports: [3000]", "preview_ports: [8080]", 1))
 
-	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, ""); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
+	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, DeclarationRead{}); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
 		errors.Is(err, ErrApplicationUnbuilt) || !strings.Contains(err.Error(), "the golden's default") {
 		t.Errorf("a declared network past the ceiling beside a request's network = %v", err)
 	}
@@ -219,12 +219,12 @@ func TestADeclarationThatIsNotThereIsAnswered(t *testing.T) {
 
 	h := newNetworkHarness(t, ceiling)
 
-	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), "")
+	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), DeclarationRead{})
 	if err != nil || admitted.Application != "" || admitted.ApplicationCommit != "" || admitted.Network != nil {
 		t.Errorf("a repository with no declaration admitted %+v, %v, want a golden of its image alone", admitted, err)
 	}
 
-	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), "v1"); !errors.Is(err,
+	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), DeclarationRead{Ref: "v1"}); !errors.Is(err,
 		alloc.ErrWorkspaceRefused) || !strings.Contains(err.Error(), "a ref names where") {
 		t.Errorf("a ref with no declaration = %v, want it refused", err)
 	}
@@ -234,7 +234,7 @@ func TestADeclarationThatIsNotThereIsAnswered(t *testing.T) {
 	h = newNetworkHarness(t, ceiling)
 	h.access.goldenErr = couldNotTell
 
-	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), ""); !errors.Is(err,
+	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), DeclarationRead{}); !errors.Is(err,
 		alloc.ErrWorkspaceRefused) || !errors.Is(err, couldNotTell) {
 		t.Errorf("a read GitHub could not answer = %v, want it refused, carrying GitHub's answer", err)
 	}
@@ -243,8 +243,36 @@ func TestADeclarationThatIsNotThereIsAnswered(t *testing.T) {
 	h.declares(appDeclaration)
 	h.access.golden.RepositoryID = netRepoID + 1
 
-	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), ""); !errors.Is(err,
+	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), DeclarationRead{}); !errors.Is(err,
 		alloc.ErrWorkspaceRefused) || !strings.Contains(err.Error(), "ask again") {
 		t.Errorf("a declaration read from another repository = %v, want it refused", err)
+	}
+}
+
+// A BUILD'S LIST IS GIVEN NO CODING AGENT'S HOSTS, so it is admitted to a node's whole bound
+// within the ceiling (#1230), never held to a workspace's.
+func TestABuildsListTakesANodesWholeBound(t *testing.T) {
+	t.Parallel()
+
+	names := make([]string, config.MaxEgressEntries)
+	for i := range names {
+		names[i] = fmt.Sprintf("b%03d.example.com", i)
+	}
+
+	h := newNetworkHarness(t, ceiling)
+	h.declares(strings.Replace(appDeclaration, "  egress: [registry.npmjs.org]\n",
+		"  egress: ["+strings.Join(names, ", ")+"]\n", 1))
+
+	req := appRequest()
+	req.RepositoryID = netRepoID
+
+	admitted, err := admitDeclaration(t.Context(), h.cfg, h.access, req, "v1")
+	if err != nil {
+		t.Fatalf("a build listing %d hosts within the ceiling was refused: %v", len(names), err)
+	}
+
+	spec, err := goldenspec.Decode([]byte(admitted.Application))
+	if err != nil || !slices.Equal(spec.Build.Egress, names) {
+		t.Errorf("the build admitted lists %d hosts (%v), want all %d asked", len(spec.Build.Egress), err, len(names))
 	}
 }

@@ -676,8 +676,13 @@ func TestAnythingButTheWordIsRefusedUnquoted(t *testing.T) {
 		t.Error("ReadLine accepted a line longer than any line of the protocol")
 	}
 
-	if err := AwaitHeld(strings.NewReader("hel")); !errors.Is(err, io.EOF) {
-		t.Errorf("AwaitHeld of a cut line = %v, want EOF", err)
+	// A LINE CUT SHORT is not a stream that ended before it (#518).
+	if err := AwaitHeld(strings.NewReader("hel")); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("AwaitHeld of a cut line = %v, want ErrUnexpectedEOF", err)
+	}
+
+	if err := AwaitHeld(strings.NewReader("")); !errors.Is(err, io.EOF) {
+		t.Errorf("AwaitHeld of a stream that ended = %v, want EOF", err)
 	}
 }
 

@@ -396,6 +396,27 @@ type ReadOps interface {
 	CountOpenBrowserSessionsOfApplication(ctx context.Context, applicationID string) (int64, error)
 	ListBrowserSessionStartsSince(ctx context.Context, arg ledgerdb.ListBrowserSessionStartsSinceParams) ([]string,
 		error)
+	// Workspace schedules, their runs and a create's task (migration 115, #1321).
+	ReadWorkspaceSchedule(ctx context.Context, id string) (ledgerdb.WorkspaceSchedule, error)
+	ListWorkspaceSchedulesOfOwner(ctx context.Context,
+		arg ledgerdb.ListWorkspaceSchedulesOfOwnerParams) ([]ledgerdb.WorkspaceSchedule, error)
+	CountWorkspaceSchedulesOfOwner(ctx context.Context, ownerID int64) (int64, error)
+	ListDueWorkspaceSchedules(ctx context.Context,
+		arg ledgerdb.ListDueWorkspaceSchedulesParams) ([]ledgerdb.WorkspaceSchedule, error)
+	ReadWorkspaceScheduleRun(ctx context.Context, id string) (ledgerdb.WorkspaceScheduleRun, error)
+	ListWorkspaceScheduleRuns(ctx context.Context,
+		arg ledgerdb.ListWorkspaceScheduleRunsParams) ([]ledgerdb.WorkspaceScheduleRun, error)
+	ListOpenWorkspaceScheduleRuns(ctx context.Context) ([]ledgerdb.WorkspaceScheduleRun, error)
+	ListDueWorkspaceScheduleRemovals(ctx context.Context, now string) ([]ledgerdb.WorkspaceScheduleRun, error)
+	ListAskedWorkspaceScheduleRemovals(ctx context.Context) ([]ledgerdb.WorkspaceScheduleRun, error)
+	ListOpenWorkspaceScheduleSuspensions(ctx context.Context) ([]ledgerdb.WorkspaceScheduleRun, error)
+	CountOpenRunsOfSchedule(ctx context.Context, scheduleID string) (int64, error)
+	CountOpenAdmittedRunsOfOwner(ctx context.Context, ownerID int64) (int64, error)
+	ListAdmittedRunStartsOfOwner(ctx context.Context, arg ledgerdb.ListAdmittedRunStartsOfOwnerParams) ([]string,
+		error)
+	CountProvedHomesOfOwner(ctx context.Context, arg ledgerdb.CountProvedHomesOfOwnerParams) (int64, error)
+	CountOpenWorkspacesNamed(ctx context.Context, arg ledgerdb.CountOpenWorkspacesNamedParams) (int64, error)
+	ReadWorkspaceTask(ctx context.Context, workspaceID string) (ledgerdb.WorkspaceTask, error)
 	// Browser contexts (migration 102, #1023).
 	ReadBrowserContext(ctx context.Context, id string) (ledgerdb.BrowserContext, error)
 	ReadBrowserContextByExternalID(ctx context.Context,
@@ -727,6 +748,13 @@ type WriteOps interface {
 	CreateApplicationEvent(ctx context.Context, arg ledgerdb.CreateApplicationEventParams) error
 	InsertBrowserSession(ctx context.Context, arg ledgerdb.InsertBrowserSessionParams) error
 	SetBrowserSession(ctx context.Context, arg ledgerdb.SetBrowserSessionParams) (int64, error)
+	InsertWorkspaceSchedule(ctx context.Context, arg ledgerdb.InsertWorkspaceScheduleParams) error
+	SetWorkspaceSchedule(ctx context.Context, arg ledgerdb.SetWorkspaceScheduleParams) (int64, error)
+	InsertWorkspaceScheduleRun(ctx context.Context, arg ledgerdb.InsertWorkspaceScheduleRunParams) error
+	SetWorkspaceScheduleRun(ctx context.Context, arg ledgerdb.SetWorkspaceScheduleRunParams) (int64, error)
+	InsertWorkspaceTask(ctx context.Context, arg ledgerdb.InsertWorkspaceTaskParams) error
+	DeleteWorkspaceTask(ctx context.Context, workspaceID string) error
+	FenceWorkspaceComputeUnsent(ctx context.Context, id string) (int64, error)
 	RecordBrowserSessionActivity(ctx context.Context, arg ledgerdb.RecordBrowserSessionActivityParams) (int64, error)
 	RecordNodeBrowserCapability(ctx context.Context, arg ledgerdb.RecordNodeBrowserCapabilityParams) error
 	InsertBrowserContext(ctx context.Context, arg ledgerdb.InsertBrowserContextParams) error

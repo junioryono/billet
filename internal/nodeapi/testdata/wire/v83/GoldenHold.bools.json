@@ -1,0 +1,15 @@
+{
+  "GoldenHold.token_held": {
+    "state": "GoldenHold.state",
+    "reason": "GoldenHold.reason",
+    "commit": "GoldenHold.commit",
+    "digest": "GoldenHold.digest",
+    "token_held": true,
+    "tokens": [
+      {
+        "fingerprint": "GoldenHold.tokens[0].fingerprint",
+        "expires_at": "2051-11-12T04:09:55Z"
+      }
+    ]
+  }
+}

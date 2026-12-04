@@ -20,7 +20,6 @@
     "system_snap": "",
     "volume_snap": ""
   },
-  "generation_key": "",
   "network": {
     "allow": [],
     "preview_ports": []

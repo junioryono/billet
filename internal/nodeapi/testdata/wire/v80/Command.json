@@ -189,8 +189,6 @@
       "system_snap": "Command.workspace.generation_evidence.system_snap",
       "volume_snap": "Command.workspace.generation_evidence.volume_snap"
     },
-    "generation_key": "Command.workspace.generation_key",
-    "generation_key_id": "Command.workspace.generation_key_id",
     "view": "Command.workspace.view",
     "view_workspace": "Command.workspace.view_workspace",
     "view_snap": "Command.workspace.view_snap",
@@ -271,6 +269,8 @@
     "name": "Command.workspace.name",
     "agent_conversation": "Command.workspace.agent_conversation",
     "agent_resume": true,
+    "agent_prompt": "Command.workspace.agent_prompt",
+    "agent_permission_mode": "Command.workspace.agent_permission_mode",
     "home": {
       "backend": "Command.workspace.home.backend",
       "owner": {
