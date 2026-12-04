@@ -35,6 +35,7 @@ import (
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/agentguest"
 	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/guestagent"
 	"github.com/junioryono/billet/internal/guestattach"
 	"github.com/junioryono/billet/internal/guestbrowser"
@@ -153,9 +154,12 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 	} else {
 		// AN APPLICATION'S GOLDEN CARRIES ITS WARM STACK across a fork (#518): its barrier,
 		// in the golden's memory and so in every fork's, reads what its build recorded, and
-		// admits that and nothing else of Docker's.
+		// admits that and nothing else of Docker's, asking each warm service's declared check
+		// again through the probe its build asked.
 		if *application {
-			barrier.CarryStack(guestgolden.StackPath)
+			barrier.CarryStack(guestgolden.StackPath, func(ctx context.Context, p guestunique.Probe) bool {
+				return probeLoopback(ctx, goldenspec.Health{Kind: goldenspec.HealthKind(p.Kind), URL: p.URL, Port: p.Port})
+			})
 		}
 
 		// JUDGED ONCE BOOTED: nothing is answered until the boot has finished, so a

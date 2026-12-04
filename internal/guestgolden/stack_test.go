@@ -205,8 +205,9 @@ func TestABuildLeavesTheGoldenItsWarmStack(t *testing.T) {
 	}
 
 	if g.record == nil || g.record.Project != "app" || len(g.record.Services) != 1 ||
-		!slices.Equal(g.record.Services["db"].Containers, []string{id(1)}) {
-		t.Errorf("the warm stack recorded is %+v, want db by its one container", g.record)
+		!slices.Equal(g.record.Services["db"].Containers, []string{id(1)}) ||
+		g.record.Services["db"].Health != (goldenspec.Health{Kind: goldenspec.HealthCompose}) {
+		t.Errorf("the warm stack recorded is %+v, want db by its one container and its declared check", g.record)
 	}
 }
 
@@ -338,7 +339,9 @@ func TestAStackRecordIsWrittenWhole(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "lib", "golden-stack.json")
 
-	good := StackRecord{Project: "app", Services: map[string]StackService{"db": {Containers: []string{id(1)}}}}
+	compose := goldenspec.Health{Kind: goldenspec.HealthCompose}
+	good := StackRecord{Project: "app", Services: map[string]StackService{"db": {Containers: []string{id(1)},
+		Health: compose}}}
 	if err := WriteStack(path, good); err != nil {
 		t.Fatalf("WriteStack: %v", err)
 	}
@@ -350,7 +353,15 @@ func TestAStackRecordIsWrittenWhole(t *testing.T) {
 	for name, r := range map[string]StackRecord{
 		"no project":        {Services: good.Services},
 		"a service unnamed": {Project: "app", Services: map[string]StackService{"db": {}}},
-		"a short id":        {Project: "app", Services: map[string]StackService{"db": {Containers: []string{"abc"}}}},
+		"a short id": {Project: "app", Services: map[string]StackService{"db": {Containers: []string{"abc"},
+			Health: compose}}},
+		"no check": {Project: "app", Services: map[string]StackService{"db": {Containers: []string{id(1)}}}},
+		"a check no fork asks": {Project: "app", Services: map[string]StackService{"db": {Containers: []string{id(1)},
+			Health: goldenspec.Health{Kind: goldenspec.HealthExited}}}},
+		"an http check with no url": {Project: "app", Services: map[string]StackService{"db": {Containers: []string{id(1)},
+			Health: goldenspec.Health{Kind: goldenspec.HealthHTTP}}}},
+		"a tcp check with no port": {Project: "app", Services: map[string]StackService{"db": {Containers: []string{id(1)},
+			Health: goldenspec.Health{Kind: goldenspec.HealthTCP}}}},
 	} {
 		if err := WriteStack(path, r); err == nil {
 			t.Errorf("%s: WriteStack wrote it", name)

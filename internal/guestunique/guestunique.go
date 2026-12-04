@@ -124,6 +124,8 @@ type Barrier struct {
 	// stackPath is where an application's build recorded its warm stack, which this
 	// barrier carries across a fork (CarryStack); empty for any other golden's.
 	stackPath string
+	// probe asks a warm service's declared check (CarryStack).
+	probe Prober
 
 	log      func() ([]Record, error)
 	now      func() time.Time

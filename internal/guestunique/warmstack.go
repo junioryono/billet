@@ -23,8 +23,9 @@ import (
 // and recorded. The barrier admits them only when its hold is an application's
 // (CarryStack) and the record names their exact ids; restarts each container's process
 // through dockerd unless its service keeps it; and refuses a fork with any warm container
-// not running, not the one recorded, or not healthy by its own check within the barrier's
-// bound. Anything else of Docker's still refuses, as it always has.
+// not running, not the one recorded, or not healthy within the barrier's bound, by its own
+// check where dockerd holds one and by the check its service declared, asked again of the
+// fork's loopback. Anything else of Docker's still refuses, as it always has.
 //
 // MEASURED (shared host, docker 29.9, 2026-12-04; ubuntu-01's guest, docker 28.0.4 and
 // containerd 2.4.2, 2026-12-03): a container's processes are in
@@ -58,14 +59,52 @@ type warmStack struct {
 }
 
 type warmServices struct {
-	Containers  []string `json:"containers"`
-	KeepProcess bool     `json:"keep_process,omitempty"`
+	Containers  []string   `json:"containers"`
+	Health      warmHealth `json:"health"`
+	KeepProcess bool       `json:"keep_process,omitempty"`
 }
 
+// warmHealth is a warm service's declared check, as its build recorded it.
+type warmHealth struct {
+	Kind string `json:"kind"`
+	URL  string `json:"url,omitempty"`
+	Port uint16 `json:"port,omitempty"`
+	Code int    `json:"code,omitempty"`
+}
+
+// The kinds of check a warm service is judged by in a fork: compose's, which dockerd runs
+// as the container's own, and an http or a tcp check of the guest's loopback, which the
+// barrier asks.
+const (
+	healthCompose = "compose"
+	healthHTTP    = "http"
+	healthTCP     = "tcp"
+)
+
+// asked reports whether h is a check the barrier asks itself, and whole: an http check by
+// its URL or a tcp check by its port.
+func (h warmHealth) asked() bool {
+	return (h.Kind == healthHTTP && h.URL != "" && h.Port == 0 && h.Code == 0) ||
+		(h.Kind == healthTCP && h.URL == "" && h.Port != 0 && h.Code == 0)
+}
+
+// Probe is a warm service's declared check of the guest's loopback, which a fork's barrier
+// asks again before the fork is released: an http check by its URL, or a tcp check by its
+// port. A Prober answers whether it passed once, asked now.
+type Probe struct {
+	Kind string
+	URL  string
+	Port uint16
+}
+
+// A Prober asks one Probe once and answers whether it passed.
+type Prober func(ctx context.Context, p Probe) bool
+
 // warmContainer is one container of the stack, by its id, the service it is, its scope's
-// path, and whether its process is kept.
+// path, the check its service declared, and whether its process is kept.
 type warmContainer struct {
 	id, service, scope string
+	health             warmHealth
 	keep               bool
 }
 
@@ -80,7 +119,7 @@ func (s *warmStack) containers() []warmContainer {
 	for _, service := range slices.Sorted(maps.Keys(s.Services)) {
 		for _, id := range s.Services[service].Containers {
 			out = append(out, warmContainer{id: id, service: service, scope: scopeOf(id),
-				keep: s.Services[service].KeepProcess})
+				health: s.Services[service].Health, keep: s.Services[service].KeepProcess})
 		}
 	}
 
@@ -102,9 +141,12 @@ func (s *warmStack) known(p string) bool {
 }
 
 // CarryStack makes this barrier an application's golden's (#518): it reads the warm stack
-// its build recorded at path, and admits that stack and nothing else of Docker's. A
-// barrier never told reads none, and judges a guest running Docker as it always has.
-func (b *Barrier) CarryStack(path string) { b.stackPath = path }
+// its build recorded at path, admits that stack and nothing else of Docker's, and asks a
+// warm service's declared http or tcp check through probe. A barrier never told reads
+// none, and judges a guest running Docker as it always has.
+func (b *Barrier) CarryStack(path string, probe Prober) {
+	b.stackPath, b.probe = path, probe
+}
 
 // errNoStack is a barrier that carries no warm stack: never told to.
 var errNoStack = errors.New("guestunique: no warm stack")
@@ -144,6 +186,13 @@ func (b *Barrier) readStack() (*warmStack, error) {
 	for name, service := range s.Services {
 		if name == "" || len(service.Containers) == 0 {
 			return nil, errors.New("the warm stack's record names a service with no container")
+		}
+
+		// A CHECK THE FORK CAN ASK AGAIN, and a barrier able to ask it: a warm service the
+		// barrier cannot judge healthy is never released as one.
+		compose := service.Health == warmHealth{Kind: healthCompose}
+		if !compose && (!service.Health.asked() || b.probe == nil) {
+			return nil, fmt.Errorf("the warm stack's record names %s by no check this barrier can ask", name)
 		}
 	}
 
@@ -357,6 +406,7 @@ func (b *Barrier) warmReady(ctx context.Context, cs []warmContainer, mark uint64
 
 	ready := true
 	seen := map[string]string{}
+	probed := map[string]bool{}
 
 	defer func() {
 		if ctx.Err() == nil {
@@ -365,28 +415,55 @@ func (b *Barrier) warmReady(ctx context.Context, cs []warmContainer, mark uint64
 	}()
 
 	for i, c := range cs {
-		a := answers[i]
+		state, ok := b.warmState(ctx, c, answers[i], mark, probed)
+		seen[c.id] = state
 
-		switch {
-		case !a.running:
-			seen[c.id] = "not running"
+		if !ok {
 			ready = false
-		case a.health != "none" && a.health != "healthy":
-			seen[c.id] = a.health
-			ready = false
-		case c.keep:
-			seen[c.id] = a.health
-		default:
-			fresh, why := b.startedSince(ctx, c, a.pid, mark)
-			seen[c.id] = why
-
-			if !fresh {
-				ready = false
-			}
 		}
 	}
 
 	return ready, answers, nil
+}
+
+// warmState judges one warm container from what dockerd answered of it: running; healthy
+// where dockerd holds a check of its own, and holding one where its service declared
+// compose's; a restarted one's processes and shim the fork's; and its service's declared
+// http or tcp check passing, asked now, once a look for every container of the service.
+// It answers the state it names the container by, and whether it is ready.
+func (b *Barrier) warmState(ctx context.Context, c warmContainer, a inspected, mark uint64,
+	probed map[string]bool,
+) (string, bool) {
+	switch {
+	case !a.running:
+		return "not running", false
+	case a.health != "none" && a.health != "healthy":
+		return a.health, false
+	case c.health.Kind == healthCompose && a.health != "healthy":
+		return "no check of its own", false
+	}
+
+	state := "running"
+
+	if !c.keep {
+		if fresh, why := b.startedSince(ctx, c, a.pid, mark); !fresh {
+			return why, false
+		}
+	}
+
+	if c.health.asked() {
+		passed, asked := probed[c.service]
+		if !asked {
+			passed = b.probe != nil && b.probe(ctx, Probe{Kind: c.health.Kind, URL: c.health.URL, Port: c.health.Port})
+			probed[c.service] = passed
+		}
+
+		if !passed {
+			return "its " + c.health.Kind + " check failing", false
+		}
+	}
+
+	return state, true
 }
 
 // startedSince reports whether every process of a restarted container's scope, and the
@@ -449,8 +526,9 @@ const (
 )
 
 // warmFinal refuses unless the warm stack is the fork's as it is released, from one look at
-// dockerd: every warm container running, healthy where it has a check of its own, a
-// restarted one's every process and shim dated after mark; and containerd's unit, every
+// dockerd: every warm container running, healthy by its own check and by its service's
+// declared one, a restarted one's every process and shim dated after mark; and
+// containerd's unit, every
 // cgroup below it included, holding nothing but its main process and those containers'
 // shims. A process there that is neither is waited for to leave, within accountBound, since
 // a shim runs a healthcheck's exec in its own cgroup; one still there is refused, never

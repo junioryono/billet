@@ -54,6 +54,21 @@ type aWarmGuest struct {
 	events   []string
 	// mainPid is containerd's main process.
 	mainPid int
+	// tcpDown fails the cache's declared tcp check from the probe numbered tcpDownFrom on,
+	// counted from one, and probes is every check the barrier asked.
+	tcpDown     bool
+	tcpDownFrom int
+	probes      []Probe
+}
+
+// probe is the guest's loopback as the barrier asks a declared check of it.
+func (g *aWarmGuest) probe(_ context.Context, p Probe) bool {
+	g.wmu.Lock()
+	defer g.wmu.Unlock()
+
+	g.probes = append(g.probes, p)
+
+	return p == (Probe{Kind: "tcp", Port: 6379}) && (!g.tcpDown || len(g.probes) < g.tcpDownFrom)
 }
 
 // procWith is a process's /proc stat with its parent and its start.
@@ -142,8 +157,8 @@ func newWarmGuest(t *testing.T) *aWarmGuest {
 		cacheID: {project: "app", service: "cache", running: true, pid: 521, health: "none"},
 	}
 
-	record := `{"project":"app","services":{"db":{"containers":["` + dbID + `"]},` +
-		`"cache":{"containers":["` + cacheID + `"],"keep_process":true}}}`
+	record := `{"project":"app","services":{"db":{"containers":["` + dbID + `"],"health":{"kind":"compose"}},` +
+		`"cache":{"containers":["` + cacheID + `"],"health":{"kind":"tcp","port":6379},"keep_process":true}}}`
 	if err := errors.Join(os.MkdirAll(filepath.Dir(g.b.path(stackAt)), 0o700),
 		os.WriteFile(g.b.path(stackAt), []byte(record), 0o600)); err != nil {
 		t.Fatal(err)
@@ -282,15 +297,16 @@ func TestABarrierNotToldOfAStackRefusesDocker(t *testing.T) {
 	for name, setup := range map[string]func(*aWarmGuest){
 		"never told, its record on disk": func(*aWarmGuest) {},
 		"told of a record naming other containers": func(g *aWarmGuest) {
-			g.b.CarryStack(stackAt)
+			g.b.CarryStack(stackAt, g.probe)
 
-			record := `{"project":"app","services":{"db":{"containers":["` + strings.Repeat("3", 64) + `"]}}}`
+			record := `{"project":"app","services":{"db":{"containers":["` + strings.Repeat("3", 64) + `"],` +
+				`"health":{"kind":"compose"}}}}`
 			if err := os.WriteFile(g.b.path(stackAt), []byte(record), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		},
 		"told of a record that cannot be read": func(g *aWarmGuest) {
-			g.b.CarryStack(stackAt)
+			g.b.CarryStack(stackAt, g.probe)
 
 			if err := os.WriteFile(g.b.path(stackAt), []byte(`{"project":"app"`), 0o600); err != nil {
 				t.Fatal(err)
@@ -321,7 +337,7 @@ func TestAWarmStackIsCarriedAcrossAFork(t *testing.T) {
 	t.Parallel()
 
 	g := newWarmGuest(t)
-	g.b.CarryStack(stackAt)
+	g.b.CarryStack(stackAt, g.probe)
 
 	if why := g.b.Unfit(t.Context()); why != "" {
 		t.Fatalf("Unfit = %q, want an application's golden fit", why)
@@ -366,12 +382,14 @@ func TestAWarmServiceThatDoesNotComeBackIsNamed(t *testing.T) {
 		mutate func(*aWarmGuest)
 		says   string
 	}{
-		"never healthy":            {func(g *aWarmGuest) { g.healthAfter = "starting" }, "db (starting)"},
-		"its golden process lives": {func(g *aWarmGuest) { g.golden = true }, "db (a process of the golden's still runs in it)"},
-		"its shim the golden's":    {func(g *aWarmGuest) { g.keepShim = true }, "db (its shim is the golden's)"},
+		"never healthy":              {func(g *aWarmGuest) { g.healthAfter = "starting" }, "db (starting)"},
+		"its golden process lives":   {func(g *aWarmGuest) { g.golden = true }, "db (a process of the golden's still runs in it)"},
+		"its shim the golden's":      {func(g *aWarmGuest) { g.keepShim = true }, "db (its shim is the golden's)"},
+		"its declared check failing": {func(g *aWarmGuest) { g.tcpDown = true }, "cache (its tcp check failing)"},
+		"compose's with no check":    {func(g *aWarmGuest) { g.healthAfter = "none" }, "db (no check of its own)"},
 	} {
 		g := newWarmGuest(t)
-		g.b.CarryStack(stackAt)
+		g.b.CarryStack(stackAt, g.probe)
 		c.mutate(g)
 
 		stack, err := g.b.readStack()
@@ -403,7 +421,7 @@ func TestAWarmStackNotTheOneRecordedIsRefused(t *testing.T) {
 		"not running":       func(c *warmContainerAt) { c.running = false },
 	} {
 		g := newWarmGuest(t)
-		g.b.CarryStack(stackAt)
+		g.b.CarryStack(stackAt, g.probe)
 		mutate(g.containers[dbID])
 
 		if why := g.prove(t); why != guesthold.RefusedServices {
@@ -416,7 +434,7 @@ func TestAWarmStackNotTheOneRecordedIsRefused(t *testing.T) {
 	// AND A RECORDED CONTAINER WHOSE SCOPE RUNS NOTHING is a warm service the fork would not
 	// have.
 	g := newWarmGuest(t)
-	g.b.CarryStack(stackAt)
+	g.b.CarryStack(stackAt, g.probe)
 
 	running := g.b.running
 	g.b.running = func(ctx context.Context) ([]string, error) {
@@ -441,18 +459,37 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 		t.Errorf("a barrier never told of a stack read %+v, %v, want none", s, err)
 	}
 
-	g.b.CarryStack(stackAt)
+	g.b.CarryStack(stackAt, g.probe)
+
+	const compose = `,"health":{"kind":"compose"}`
+
+	if s, err := g.b.readStack(); err != nil || len(s.containers()) != 2 {
+		t.Fatalf("the warm guest's own record: readStack = %+v, %v, want its two containers", s, err)
+	}
 
 	for name, record := range map[string]string{
 		"cut short":           `{"project":"app"`,
 		"a field unknown":     `{"project":"app","services":{},"more":1}`,
-		"no project":          `{"services":{"db":{"containers":["` + dbID + `"]}}}`,
-		"a short id":          `{"project":"app","services":{"db":{"containers":["abc"]}}}`,
+		"no project":          `{"services":{"db":{"containers":["` + dbID + `"]` + compose + `}}}`,
+		"a short id":          `{"project":"app","services":{"db":{"containers":["abc"]` + compose + `}}}`,
 		"two records":         `{"project":"app","services":{}}{"project":"app","services":{}}`,
 		"a service with none": `{"project":"app","services":{"db":{"containers":[]}}}`,
-		"a container twice":   `{"project":"app","services":{"db":{"containers":["` + dbID + `","` + dbID + `"]}}}`,
-		"a stray brace":       `{"project":"app","services":{}}}`,
-		"an id not lowered":   `{"project":"app","services":{"db":{"containers":["` + strings.Repeat("A", 64) + `"]}}}`,
+		"a container twice": `{"project":"app","services":{"db":{"containers":["` + dbID + `","` + dbID + `"]` +
+			compose + `}}}`,
+		"a stray brace": `{"project":"app","services":{}}}`,
+		"an id not lowered": `{"project":"app","services":{"db":{"containers":["` + strings.Repeat("A", 64) + `"]` +
+			compose + `}}}`,
+		"a service with no check": `{"project":"app","services":{"db":{"containers":["` + dbID + `"]}}}`,
+		"a check no fork asks": `{"project":"app","services":{"db":{"containers":["` + dbID + `"],` +
+			`"health":{"kind":"exited"}}}}`,
+		"an http check with no url": `{"project":"app","services":{"db":{"containers":["` + dbID + `"],` +
+			`"health":{"kind":"http"}}}}`,
+		"a tcp check with no port": `{"project":"app","services":{"db":{"containers":["` + dbID + `"],` +
+			`"health":{"kind":"tcp"}}}}`,
+		"compose's check with a port": `{"project":"app","services":{"db":{"containers":["` + dbID + `"],` +
+			`"health":{"kind":"compose","port":1}}}}`,
+		"a check with a field unknown": `{"project":"app","services":{"db":{"containers":["` + dbID + `"],` +
+			`"health":{"kind":"compose","every":1}}}}`,
 	} {
 		if err := os.WriteFile(g.b.path(stackAt), []byte(record), 0o600); err != nil {
 			t.Fatal(err)
@@ -465,6 +502,25 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 
 	if err := os.Remove(g.b.path(stackAt)); err != nil {
 		t.Fatal(err)
+	}
+
+	// A DECLARED CHECK AND NO WAY TO ASK IT: told of a stack with no prober, a record whose
+	// warm service is judged by an http or tcp check is refused, and one judged by compose's
+	// own alone is read.
+	unasked := newWarmGuest(t)
+	unasked.b.CarryStack(stackAt, nil)
+
+	if s, err := unasked.b.readStack(); err == nil || errors.Is(err, errNoStack) {
+		t.Errorf("a tcp check and no prober: readStack = %+v, %v, want an error that is not no stack", s, err)
+	}
+
+	composeOnly := `{"project":"app","services":{"db":{"containers":["` + dbID + `"]` + compose + `}}}`
+	if err := os.WriteFile(unasked.b.path(stackAt), []byte(composeOnly), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if s, err := unasked.b.readStack(); err != nil || len(s.containers()) != 1 {
+		t.Errorf("compose's check alone and no prober: readStack = %+v, %v, want it read", s, err)
 	}
 
 	// TOLD TO CARRY ONE AND NONE THERE is no stack that may be judged as none.
@@ -484,7 +540,7 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 	// and unhealthy from it holds the release.
 	looked := func(turn int) (int, string) {
 		g := newWarmGuest(t)
-		g.b.CarryStack(stackAt)
+		g.b.CarryStack(stackAt, g.probe)
 
 		looks := 0
 		output := g.b.output
@@ -514,11 +570,30 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 		t.Errorf("a warm container unhealthy by the last look: Prove = %q, want refused for its services", why)
 	}
 
+	// THE DECLARED CHECK IS ASKED AGAIN BY THE LAST LOOK: a cache whose tcp check passes
+	// until the last time it is asked holds the release.
+	asked := newWarmGuest(t)
+	asked.b.CarryStack(stackAt, asked.probe)
+
+	if why := asked.prove(t); why != "" || len(asked.probes) < 2 {
+		t.Fatalf("a fork that passes: Prove = %q after %d probes, want it passed after at least 2", why,
+			len(asked.probes))
+	}
+
+	failing := newWarmGuest(t)
+	failing.b.CarryStack(stackAt, failing.probe)
+	failing.tcpDown, failing.tcpDownFrom = true, len(asked.probes)
+
+	if why := failing.prove(t); why != guesthold.RefusedServices || len(failing.probes) != len(asked.probes) {
+		t.Errorf("a declared check failing by the last look: Prove = %q after %d probes, want refused after %d",
+			why, len(failing.probes), len(asked.probes))
+	}
+
 	// A PROCESS IN containerd's UNIT THAT IS NONE OF THESE: dated after the mark, so the sweep
 	// does not end it, a child of a process that is neither containerd's main nor a shim (one
 	// the golden left, forking after the mark).
 	stray := newWarmGuest(t)
-	stray.b.CarryStack(stackAt)
+	stray.b.CarryStack(stackAt, stray.probe)
 
 	strayOutput := stray.b.output
 	stray.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
@@ -541,7 +616,7 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 	// AND A HEALTHCHECK'S EXEC, which a shim runs in containerd's unit for a moment: a child of
 	// a warm container's shim, started since, is the fork's.
 	probing := newWarmGuest(t)
-	probing.b.CarryStack(stackAt)
+	probing.b.CarryStack(stackAt, probing.probe)
 
 	mains := 0
 	probingOutput := probing.b.output
@@ -570,7 +645,7 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 
 	// IN A CGROUP BELOW containerd's, which a look at its own alone would miss.
 	nested := newWarmGuest(t)
-	nested.b.CarryStack(stackAt)
+	nested.b.CarryStack(stackAt, nested.probe)
 
 	nestedOutput := nested.b.output
 	nested.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
@@ -589,7 +664,7 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 	// A HELPER LISTED AND GONE BY ITS READ, which forked first: its child, which that listing
 	// never named, is in the unit's next listing and holds the release.
 	forked := newWarmGuest(t)
-	forked.b.CarryStack(stackAt)
+	forked.b.CarryStack(stackAt, forked.probe)
 
 	forkedMains := 0
 	forkedOutput := forked.b.output
@@ -624,10 +699,17 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 		t.Errorf("a helper gone by its read, its child left: Prove = %q, want refused for its services", why)
 	}
 
+	// REFUSED FOR THE CHILD, which only the looks after the first could see: one refusal at
+	// the first look, the helper's, would never have looked again.
+	if forkedMains < 3 {
+		t.Errorf("containerd's unit was looked at %d times, want it looked at again while the child stayed",
+			forkedMains)
+	}
+
 	// A CGROUP BELOW containerd's GONE WHILE IT IS WALKED: the look is not clean, and the next
 	// one, which finds it gone, is.
 	transient := newWarmGuest(t)
-	transient.b.CarryStack(stackAt)
+	transient.b.CarryStack(stackAt, transient.probe)
 
 	transientMains := 0
 	below := transient.b.path(cgroupRoot + "/" + containerdService + "/transient")
@@ -667,7 +749,7 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 
 	// A KEPT CONTAINER dockerd PAUSED, which it reports running: frozen is not running.
 	paused := newWarmGuest(t)
-	paused.b.CarryStack(stackAt)
+	paused.b.CarryStack(stackAt, paused.probe)
 	paused.containers[cacheID].paused = true
 	paused.containers[cacheID].running = false
 
