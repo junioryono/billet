@@ -59,10 +59,26 @@
       - kmod
       - nftables
       - openssl
+      # smartctl, which reads each NVMe drive's health log for the health alert,
+      # the node's drive metrics and `billet check` (junioryono/billet#707).
+      - smartmontools
       - util-linux
     state: present
     update_cache: true
   become: true
+
+# ONE MAILER OF A WORN DRIVE: the health alert (ceph-health.sh.j2). The package
+# enables smartd, which would mail root about the same drives, a second alert path
+# nobody owns, so it is kept stopped and disabled (junioryono/billet#707). Measured on
+# Ubuntu 26.04 with smartmontools 7.5 (2026-12-04): the unit is
+# smartmontools.service, smartd.service an alias its disable removes.
+- name: Keep smartd off, so the health alert is the one mailer of a worn drive
+  ansible.builtin.systemd_service:
+    name: smartmontools.service
+    enabled: false
+    state: stopped
+  become: true
+  when: not ansible_check_mode
 
 - name: Inspect the installed billet configuration
   ansible.builtin.stat:

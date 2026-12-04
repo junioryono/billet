@@ -1,0 +1,182 @@
+{
+ "device": {
+  "info_name": "/dev/nvme0n1",
+  "name": "/dev/nvme0n1",
+  "protocol": "NVMe",
+  "type": "nvme"
+ },
+ "firmware_version": "4B2QJXD7",
+ "json_format_version": [
+  1,
+  0
+ ],
+ "local_time": {
+  "asctime": "Fri Dec  4 00:07:14 2026 UTC",
+  "time_t": 1796342834
+ },
+ "logical_block_size": 512,
+ "model_name": "Samsung SSD 990 PRO 4TB",
+ "nvme_controller_id": 1,
+ "nvme_ieee_oui_identifier": 9528,
+ "nvme_namespaces": [
+  {
+   "capacity": {
+    "blocks": 7814037168,
+    "bytes": 4000787030016
+   },
+   "eui64": {
+    "ext_id": 314633736910,
+    "oui": 9528
+   },
+   "formatted_lba_size": 512,
+   "id": 1,
+   "size": {
+    "blocks": 7814037168,
+    "bytes": 4000787030016
+   },
+   "utilization": {
+    "blocks": 7814029320,
+    "bytes": 4000783011840
+   }
+  }
+ ],
+ "nvme_number_of_namespaces": 1,
+ "nvme_pci_vendor": {
+  "id": 5197,
+  "subsystem_id": 5197
+ },
+ "nvme_smart_health_information_add_log_error": "nvme returned an error: sudo: exit status: 1",
+ "nvme_smart_health_information_add_log_error_code": -22,
+ "nvme_smart_health_information_log": {
+  "available_spare": 100,
+  "available_spare_threshold": 10,
+  "controller_busy_time": 52676,
+  "critical_comp_time": 0,
+  "critical_warning": 0,
+  "data_units_read": 571137066,
+  "data_units_written": 1590055095,
+  "host_reads": 6786518423,
+  "host_writes": 14603557785,
+  "media_errors": 0,
+  "num_err_log_entries": 0,
+  "percentage_used": 44,
+  "power_cycles": 21,
+  "power_on_hours": 7069,
+  "temperature": 34,
+  "temperature_sensors": [
+   34,
+   57
+  ],
+  "unsafe_shutdowns": 19,
+  "warning_temp_time": 0
+ },
+ "nvme_total_capacity": 4000787030016,
+ "nvme_unallocated_capacity": 0,
+ "nvme_vendor": "samsung",
+ "nvme_version": {
+  "string": "2.0",
+  "value": 131072
+ },
+ "power_cycle_count": 21,
+ "power_on_time": {
+  "hours": 7069
+ },
+ "serial_number": "S7KGNU0X940607E",
+ "smart_status": {
+  "nvme": {
+   "value": 0
+  },
+  "passed": true
+ },
+ "smartctl": {
+  "argv": [
+   "smartctl",
+   "-x",
+   "--json=o",
+   "/dev/nvme0n1"
+  ],
+  "build_info": "(local build)",
+  "exit_status": 0,
+  "output": [
+   "smartctl 7.2 2020-12-30 r5155 [x86_64-linux-7.0.0-38-generic] (local build)",
+   "Copyright (C) 2002-20, Bruce Allen, Christian Franke, www.smartmontools.org",
+   "",
+   "=== START OF INFORMATION SECTION ===",
+   "Model Number:                       Samsung SSD 990 PRO 4TB",
+   "Serial Number:                      S7KGNU0X940607E",
+   "Firmware Version:                   4B2QJXD7",
+   "PCI Vendor/Subsystem ID:            0x144d",
+   "IEEE OUI Identifier:                0x002538",
+   "Total NVM Capacity:                 4,000,787,030,016 [4.00 TB]",
+   "Unallocated NVM Capacity:           0",
+   "Controller ID:                      1",
+   "NVMe Version:                       2.0",
+   "Number of Namespaces:               1",
+   "Namespace 1 Size/Capacity:          4,000,787,030,016 [4.00 TB]",
+   "Namespace 1 Utilization:            4,000,783,011,840 [4.00 TB]",
+   "Namespace 1 Formatted LBA Size:     512",
+   "Namespace 1 IEEE EUI-64:            002538 4941a1d2ce",
+   "Local Time is:                      Fri Dec  4 00:07:14 2026 UTC",
+   "Firmware Updates (0x16):            3 Slots, no Reset required",
+   "Optional Admin Commands (0x0017):   Security Format Frmw_DL Self_Test",
+   "Optional NVM Commands (0x0055):     Comp DS_Mngmt Sav/Sel_Feat Timestmp",
+   "Log Page Attributes (0x2f):         S/H_per_NS Cmd_Eff_Lg Ext_Get_Lg Telmtry_Lg *Other*",
+   "Maximum Data Transfer Size:         512 Pages",
+   "Warning  Comp. Temp. Threshold:     82 Celsius",
+   "Critical Comp. Temp. Threshold:     85 Celsius",
+   "",
+   "Supported Power States",
+   "St Op     Max   Active     Idle   RL RT WL WT  Ent_Lat  Ex_Lat",
+   " 0 +     9.39W       -        -    0  0  0  0        0       0",
+   " 1 +     9.39W       -        -    1  1  1  1        0       0",
+   " 2 +     9.39W       -        -    2  2  2  2        0       0",
+   " 3 -   0.0400W       -        -    3  3  3  3     4200    2700",
+   " 4 -   0.0050W       -        -    4  4  4  4      500   21800",
+   "",
+   "Supported LBA Sizes (NSID 0x1)",
+   "Id Fmt  Data  Metadt  Rel_Perf",
+   " 0 +     512       0         0",
+   "",
+   "=== START OF SMART DATA SECTION ===",
+   "SMART overall-health self-assessment test result: PASSED",
+   "",
+   "SMART/Health Information (NVMe Log 0x02)",
+   "Critical Warning:                   0x00",
+   "Temperature:                        34 Celsius",
+   "Available Spare:                    100%",
+   "Available Spare Threshold:          10%",
+   "Percentage Used:                    44%",
+   "Data Units Read:                    571,137,066 [292 TB]",
+   "Data Units Written:                 1,590,055,095 [814 TB]",
+   "Host Read Commands:                 6,786,518,423",
+   "Host Write Commands:                14,603,557,785",
+   "Controller Busy Time:               52,676",
+   "Power Cycles:                       21",
+   "Power On Hours:                     7,069",
+   "Unsafe Shutdowns:                   19",
+   "Media and Data Integrity Errors:    0",
+   "Error Information Log Entries:      0",
+   "Warning  Comp. Temperature Time:    0",
+   "Critical Comp. Temperature Time:    0",
+   "Temperature Sensor 1:               34 Celsius",
+   "Temperature Sensor 2:               57 Celsius",
+   "",
+   "Error Information (NVMe Log 0x01, 16 of 64 entries)",
+   "No Errors Logged",
+   ""
+  ],
+  "platform_info": "x86_64-linux-7.0.0-38-generic",
+  "svn_revision": "5155",
+  "version": [
+   7,
+   2
+  ]
+ },
+ "temperature": {
+  "current": 34
+ },
+ "user_capacity": {
+  "blocks": 7814037168,
+  "bytes": 4000787030016
+ }
+}

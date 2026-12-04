@@ -154,8 +154,9 @@ func TestTheRootPoolCheckRefusesWhatTheStartRefuses(t *testing.T) {
 	}
 }
 
-// THE FIRECRACKER CHECK RUNS THE ROOT POOL'S, ON THE HOST, as its last statement:
-// asserted on the source, since the host check needs a Firecracker installation.
+// THE FIRECRACKER CHECK RUNS THE ROOT POOL'S AND THE DRIVES', ON THE HOST, in its last
+// statement: asserted on the source, since the host check needs a Firecracker
+// installation.
 func TestTheFirecrackerCheckRunsTheRootPoolCheck(t *testing.T) {
 	t.Parallel()
 
@@ -175,15 +176,29 @@ func TestTheFirecrackerCheckRunsTheRootPoolCheck(t *testing.T) {
 			t.Fatal("checkFirecrackerHost does not end in a return of one value")
 		}
 
-		call, ok := last.Results[0].(*ast.CallExpr)
-		if !ok {
-			t.Fatal("checkFirecrackerHost's last return is no call")
-		}
+		// EACH CHECK IS CALLED IN THE RETURN, WITH THE HOST'S OPS as its last argument.
+		want := map[string]string{"checkRootPool": "hostRootPoolOps", "checkDriveWear": "hostDriveWearOps"}
+		found := map[string]bool{}
 
-		name, isIdent := call.Fun.(*ast.Ident)
-		ops, opsIdent := call.Args[len(call.Args)-1].(*ast.Ident)
-		if !isIdent || !opsIdent || name.Name != "checkRootPool" || ops.Name != "hostRootPoolOps" {
-			t.Errorf("checkFirecrackerHost's last return is not checkRootPool(..., hostRootPoolOps)")
+		ast.Inspect(last.Results[0], func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) == 0 {
+				return true
+			}
+
+			name, isIdent := call.Fun.(*ast.Ident)
+			ops, opsIdent := call.Args[len(call.Args)-1].(*ast.Ident)
+			if isIdent && opsIdent && want[name.Name] != "" && want[name.Name] == ops.Name {
+				found[name.Name] = true
+			}
+
+			return true
+		})
+
+		for check, ops := range want {
+			if !found[check] {
+				t.Errorf("checkFirecrackerHost's last return does not call %s(..., %s)", check, ops)
+			}
 		}
 
 		return

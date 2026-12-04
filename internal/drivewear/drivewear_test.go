@@ -1,0 +1,379 @@
+package drivewear
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// The serials of the drives the measured answers were read from.
+const (
+	samsungSerial = "S7KGNU0X940607E"
+	ebsSerial     = "vol098d801fd14f75f26"
+)
+
+// fakeSysfs stands a sysfs tree in with the controllers given, each with its model,
+// serial and namespaces, and answers its root. sysfsRoot is a package variable, so
+// no test that calls this runs in parallel.
+func fakeSysfs(t *testing.T, controllers map[string][3]string) string {
+	t.Helper()
+
+	root := t.TempDir()
+
+	for name, c := range controllers {
+		dir := filepath.Join(root, "class", "nvme", name)
+		if err := os.MkdirAll(filepath.Join(dir, c[2]), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		for field, value := range map[string]string{"model": c[0], "serial": c[1]} {
+			// THE KERNEL PADS BOTH WITH SPACES, as it does on the reference node.
+			if err := os.WriteFile(filepath.Join(dir, field), []byte(value+"        \n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	old := sysfsRoot
+	sysfsRoot = root
+
+	t.Cleanup(func() { sysfsRoot = old })
+
+	return root
+}
+
+// answers is a Runner answering each controller from a fixture with a status, and
+// recording what it was asked.
+type answers struct {
+	by    map[string]reply
+	mu    sync.Mutex
+	asked []string
+}
+
+type reply struct {
+	file   string
+	status int
+	err    error
+}
+
+func (a *answers) run(t *testing.T) Runner {
+	t.Helper()
+
+	return func(_ context.Context, bin string, args ...string) ([]byte, int, error) {
+		a.mu.Lock()
+		a.asked = append(a.asked, bin+" "+strings.Join(args, " "))
+		a.mu.Unlock()
+
+		r, ok := a.by[args[len(args)-1]]
+		if !ok {
+			t.Errorf("asked about %v", args)
+
+			return nil, 0, errors.New("unexpected")
+		}
+
+		if r.err != nil {
+			return nil, 0, r.err
+		}
+
+		b, err := os.ReadFile(filepath.Join("testdata", r.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return b, r.status, nil
+	}
+}
+
+// THE MEASURED ANSWERS READ AS THE DRIVES GAVE THEM: the reference node's OSD drive,
+// as Ceph kept smartctl 7.2's answer at 00:07 UTC on 2026-12-04 (44%), and as the
+// host's own smartctl 7.5 answered at 06:17 (45%); and an EBS volume, smartctl 7.5's
+// on the shared host, whose health log is all zeros and is still a reading.
+func TestTheMeasuredAnswersReadAsTheDrivesGaveThem(t *testing.T) {
+	fakeSysfs(t, map[string][3]string{
+		"nvme0": {"Samsung SSD 990 PRO 4TB", samsungSerial, "nvme0n1"},
+		"nvme1": {"Amazon Elastic Block Store", ebsSerial, "nvme1n1"},
+		"nvme2": {"Samsung SSD 990 PRO 4TB", samsungSerial, "nvme2n1"},
+	})
+
+	a := &answers{by: map[string]reply{
+		"/dev/nvme0": {file: "990pro-smartctl-7.2.json"},
+		"/dev/nvme1": {file: "ebs-smartctl-7.5.json"},
+		"/dev/nvme2": {file: "990pro-smartctl-7.5.json"},
+	}}
+
+	drives, err := Read(t.Context(), a.run(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(drives) != 3 {
+		t.Fatalf("read %d drives, want 3: %+v", len(drives), drives)
+	}
+
+	samsung, ebs, host := drives[0], drives[1], drives[2]
+
+	if host.Err != nil || host.ID != "Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E" || host.PercentageUsed != 45 ||
+		host.AvailableSpare != 100 || host.Failing || host.WrittenBytes < 8e14 {
+		t.Errorf("the OSD drive, read by the host's smartctl, read %+v", host)
+	}
+
+	if samsung.Err != nil || samsung.ID != "Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E" ||
+		samsung.PercentageUsed != 44 || samsung.AvailableSpare != 100 || samsung.CriticalWarning != 0 ||
+		samsung.WrittenBytes != 1590055095*512000 || samsung.Failing ||
+		len(samsung.Disks) != 1 || samsung.Disks[0] != "nvme0n1" {
+		t.Errorf("the OSD drive read %+v", samsung)
+	}
+
+	if ebs.Err != nil || ebs.ID != "Amazon_Elastic_Block_Store_"+ebsSerial || ebs.PercentageUsed != 0 ||
+		ebs.WrittenBytes != 0 || ebs.Failing {
+		t.Errorf("the EBS volume read %+v", ebs)
+	}
+
+	for _, asked := range a.asked {
+		if !strings.HasPrefix(asked, "smartctl --json=c -a /dev/nvme") {
+			t.Errorf("smartctl was asked %q", asked)
+		}
+	}
+}
+
+// THE ID IS CEPH'S DEVID, so the alert's state and Ceph's list name one drive once.
+func TestTheIDIsCephsDevid(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ model, serial, want string }{
+		{"Samsung SSD 990 PRO 4TB", "S7KGNU0X940607E", "Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E"},
+		{"  Odd   Model ", " SER ", "Odd_Model_SER"},
+		{"Model/With*Glob", "S\nX", "Model_With_Glob_S_X"},
+	} {
+		if got := ID(tc.model, tc.serial); got != tc.want {
+			t.Errorf("ID(%q, %q) = %q, want %q", tc.model, tc.serial, got, tc.want)
+		}
+	}
+}
+
+// COULD NOT TELL IS NEVER A READING OF ZERO: each way smartctl's answer can fail to
+// be the drive's whole health log leaves the drive unread, with its identity, and
+// reads the others.
+func TestAnAnswerThatIsNotTheDrivesWholeLogIsNoReading(t *testing.T) {
+	samsung := readFixture(t, "990pro-smartctl-7.2.json")
+
+	for _, tc := range []struct {
+		name   string
+		body   string
+		status int
+		err    error
+		reason string
+	}{
+		{name: "smartctl could not open it", body: readFixture(t, "absent-smartctl-7.5.json"), status: 2,
+			reason: "could not use"},
+		{name: "a command line it refused", body: samsung, status: 1, reason: "could not use"},
+		{name: "it did not run", err: errors.New("exec: \"smartctl\": executable file not found in $PATH"),
+			reason: "could not read"},
+		{name: "not JSON", body: "smartctl 7.5\n", reason: "not its JSON"},
+		{name: "an exit status its answer does not record", body: samsung, status: 4,
+			reason: "does not record the status"},
+		{name: "another drive's answer", body: strings.Replace(samsung, samsungSerial, "OTHER", 1),
+			reason: "names another drive"},
+		{name: "no health log", body: strings.Replace(samsung, `"nvme_smart_health_information_log"`, `"x"`, 1),
+			reason: "no whole health log"},
+		{name: "no percentage used", body: strings.Replace(samsung, `"percentage_used"`, `"x"`, 1),
+			reason: "no whole health log"},
+		{name: "a percentage that is no number", body: strings.Replace(samsung, `"percentage_used": 44`,
+			`"percentage_used": true`, 1), reason: "not its JSON"},
+		{name: "a negative wear", body: strings.Replace(samsung, `"percentage_used": 44`,
+			`"percentage_used": -1`, 1), reason: "no drive reports"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeSysfs(t, map[string][3]string{
+				"nvme0": {"Samsung SSD 990 PRO 4TB", samsungSerial, "nvme0n1"},
+			})
+
+			run := func(context.Context, string, ...string) ([]byte, int, error) {
+				return []byte(tc.body), tc.status, tc.err
+			}
+
+			drives, err := Read(t.Context(), run)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			d := drives[0]
+			if d.Err == nil || !strings.Contains(d.Err.Error(), tc.reason) {
+				t.Fatalf("the drive read %+v, want an error saying %q", d, tc.reason)
+			}
+
+			if d.ID != "Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E" || d.PercentageUsed != 0 || d.Failing {
+				t.Errorf("an unread drive carries %+v", d)
+			}
+
+			// NOTHING SMARTCTL WROTE IS QUOTED.
+			if strings.Contains(d.Err.Error(), "Smartctl open device") || strings.Contains(d.Err.Error(), "OTHER") {
+				t.Errorf("the error quotes smartctl: %v", d.Err)
+			}
+		})
+	}
+}
+
+// A DRIVE THAT SAYS IT IS FAILING IS READ AS FAILING, by its critical warning or by
+// smartctl's status bit 3, and its wear is still read.
+func TestADriveSayingItIsFailingIsReadAsFailing(t *testing.T) {
+	samsung := readFixture(t, "990pro-smartctl-7.2.json")
+
+	for _, tc := range []struct {
+		name   string
+		body   string
+		status int
+	}{
+		{"a critical warning", strings.Replace(samsung, `"critical_warning": 0`, `"critical_warning": 4`, 1), 0},
+		{"status bit 3", strings.Replace(samsung, `"exit_status": 0`, `"exit_status": 8`, 1), 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeSysfs(t, map[string][3]string{"nvme0": {"Samsung SSD 990 PRO 4TB", samsungSerial, "nvme0n1"}})
+
+			drives, err := Read(t.Context(), func(context.Context, string, ...string) ([]byte, int, error) {
+				return []byte(tc.body), tc.status, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if d := drives[0]; d.Err != nil || !d.Failing || d.PercentageUsed != 44 {
+				t.Errorf("the drive read %+v", d)
+			}
+		})
+	}
+}
+
+// A HOST WITH NO NVME CLASS HAS NO DRIVES, which is not a reading that failed; a
+// class it cannot list is.
+func TestNoNVMeClassIsNoDrives(t *testing.T) {
+	root := fakeSysfs(t, nil)
+
+	drives, err := Read(t.Context(), func(context.Context, string, ...string) ([]byte, int, error) {
+		t.Error("smartctl was run on a host with no NVMe controller")
+
+		return nil, 0, nil
+	})
+	if err != nil || drives != nil {
+		t.Fatalf("a host with no NVMe class read %v, %v", drives, err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(root, "class"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(root, "class", "nvme"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Read(t.Context(), nil); err == nil {
+		t.Fatal("a class that cannot be listed read as no drives")
+	}
+}
+
+// ONLY THE KERNEL'S CONTROLLER NAMES ARE READ: nvme-fabrics and the like are not
+// drives, and a controller with no identity is unread without asking smartctl.
+func TestOnlyControllersAreRead(t *testing.T) {
+	root := fakeSysfs(t, map[string][3]string{
+		"nvme0": {"Samsung SSD 990 PRO 4TB", samsungSerial, "nvme0n1"},
+	})
+
+	for _, dir := range []string{"nvme-fabrics", "nvme-subsystem", "nvme1"} {
+		if err := os.MkdirAll(filepath.Join(root, "class", "nvme", dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	a := &answers{by: map[string]reply{"/dev/nvme0": {file: "990pro-smartctl-7.2.json"}}}
+
+	drives, err := Read(t.Context(), a.run(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(drives) != 2 || drives[0].Controller != "nvme0" || drives[1].Controller != "nvme1" ||
+		drives[0].Err != nil || drives[1].Err == nil {
+		t.Fatalf("read %+v", drives)
+	}
+
+	if len(a.asked) != 1 {
+		t.Errorf("smartctl was asked %v", a.asked)
+	}
+}
+
+// DRIVEOF FINDS THE CONTROLLER OF A DISK OR A PARTITION BY WHERE THE KERNEL PLACES
+// IT, and refuses anything that is not under one.
+func TestDriveOfFindsTheController(t *testing.T) {
+	root := fakeSysfs(t, nil)
+
+	devices := filepath.Join(root, "devices", "pci0000:80", "0000:82:00.0", "nvme", "nvme1", "nvme1n1")
+	part := filepath.Join(devices, "nvme1n1p2")
+	dm := filepath.Join(root, "devices", "virtual", "block", "dm-0")
+
+	for _, dir := range []string{part, dm, filepath.Join(root, "class", "block")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(part, "partition"), []byte("2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, target := range map[string]string{"nvme1n1": devices, "nvme1n1p2": part, "dm-0": dm} {
+		if err := os.Symlink(target, filepath.Join(root, "class", "block", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for name, want := range map[string]string{"nvme1n1": "nvme1", "nvme1n1p2": "nvme1"} {
+		if got, err := DriveOf(name); err != nil || got != want {
+			t.Errorf("DriveOf(%s) = %q, %v; want %q", name, got, err, want)
+		}
+	}
+
+	for _, name := range []string{"dm-0", "sda"} {
+		if got, err := DriveOf(name); err == nil {
+			t.Errorf("DriveOf(%s) = %q, want an error", name, got)
+		}
+	}
+}
+
+// EXEC ANSWERS THE STATUS A COMMAND EXITED WITH AND WHAT IT WROTE, and refuses one
+// that wrote more than an answer may be.
+func TestExecAnswersTheStatusAndTheOutput(t *testing.T) {
+	t.Parallel()
+
+	out, status, err := Exec(t.Context(), "sh", "-c", "printf answer; exit 4")
+	if err != nil || status != 4 || string(out) != "answer" {
+		t.Errorf("Exec answered %q, %d, %v", out, status, err)
+	}
+
+	if _, _, err := Exec(t.Context(), "sh", "-c", "head -c 1048577 /dev/zero"); err == nil ||
+		!strings.Contains(err.Error(), "wrote more than 1048576 bytes") {
+		t.Errorf("an answer past the bound answered %v", err)
+	}
+
+	if _, _, err := Exec(t.Context(), "sh", "-c", "kill -9 $$"); err == nil {
+		t.Error("a command killed by a signal answered a status")
+	}
+
+	if _, _, err := Exec(t.Context(), "/nonexistent/smartctl"); err == nil {
+		t.Error("a command that could not start answered a status")
+	}
+}
+
+func readFixture(t *testing.T, name string) string {
+	t.Helper()
+
+	b, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return string(b)
+}
