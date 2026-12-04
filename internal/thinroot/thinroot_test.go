@@ -25,6 +25,7 @@ const (
 	generation = "ubuntu-2404-x64@g1"
 	nameA      = "billet-0123456789abcdef0123456789abcdef"
 	nameB      = "billet-fedcba9876543210fedcba9876543210"
+	nameC      = "billet-5555aaaa5555aaaa5555aaaa5555aaaa"
 )
 
 // fakeStore is the site's Ceph store as a Disk sees it.
@@ -2504,8 +2505,12 @@ func TestASweepGoesOnPastAnotherProcesssPurge(t *testing.T) {
 
 	h.disk.autoPurge = true
 
+	var sweep sync.WaitGroup
+
+	// IN ORDER: the peer's lock released, the sweep joined, then the purges it started.
 	t.Cleanup(func() {
 		_ = other.Close()
+		sweep.Wait()
 		h.disk.passes.Wait()
 	})
 
@@ -2514,10 +2519,10 @@ func TestASweepGoesOnPastAnotherProcesssPurge(t *testing.T) {
 
 	swept := make(chan error, 1)
 
-	go func() {
+	sweep.Go(func() {
 		_, err := h.disk.PurgeTrash(t.Context())
 		swept <- err
-	}()
+	})
 
 	select {
 	case err := <-swept:
@@ -2559,61 +2564,118 @@ func holdPurgeLock(t *testing.T, dir string) *os.File {
 	return f
 }
 
-// A POOL WHOSE GUESTS COULD NOT BE MARKED ENDS THE PASS: seen out of space by the
-// pacing read with its registry unwritable, nothing of it is freed, even once it reads
-// healthy again, and the purge says so.
-func TestAPoolWhoseGuestsCouldNotBeMarkedEndsThePass(t *testing.T) {
+// A POOL WHOSE GUESTS COULD NOT BE MARKED ENDS THE PURGE wherever the pool is seen losing
+// writes (the pacing read, a chunk's own judgement, a removal's right before its id
+// goes): the volume behind it is neither trimmed nor removed, even once the pool reads
+// healthy again; and the mark is owed, so the next purge makes it before it frees
+// anything.
+func TestAPoolWhoseGuestsCouldNotBeMarkedEndsThePurge(t *testing.T) {
 	t.Parallel()
 
 	if os.Geteuid() == 0 {
 		t.Skip("root writes a directory its mode refuses")
 	}
 
-	h := newHarness(t)
+	const (
+		healthy = "0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024"
+		full    = "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown " +
+			"error_if_no_space - 1024"
+	)
 
-	for _, name := range []string{nameA, nameB} {
-		if _, err := h.disk.CloneRootRecording(t.Context(), generation, name, 0, h.recorder(name)); err != nil {
-			t.Fatal(err)
-		}
-	}
+	for name, losing := range map[string]func(h *harness){
+		"at the pacing read": func(h *harness) { h.host.statuses = []string{full, healthy} },
+		"at a chunk":         func(h *harness) { h.host.statuses = []string{healthy, full, healthy} },
+		"at a removal": func(h *harness) {
+			h.host.status = healthy
+			h.host.onRemove = func(string) { h.host.status = full; h.host.onRemove = nil }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	// THE LOCK FILES MADE FIRST, so only the mark finds the directory unwritable.
-	if _, err := h.disk.PurgeTrash(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+			h := newHarness(t)
 
-	if err := h.disk.DiscardRoot(t.Context(), nameA); err != nil {
-		t.Fatal(err)
-	}
+			// DISCARDED: nameA, then nameB behind it; LIVE: nameC, between them by name.
+			for _, n := range []string{nameA, nameB, nameC} {
+				if _, err := h.disk.CloneRootRecording(t.Context(), generation, n, 0, h.recorder(n)); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	volume, _ := h.registry().Lookup(nameA)
+			// THE LOCK FILES MADE FIRST, so only the mark finds the directory unwritable.
+			if _, err := h.disk.PurgeTrash(t.Context()); err != nil {
+				t.Fatal(err)
+			}
 
-	h.host.statuses = []string{
-		"0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024",
-		"0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024",
-	}
+			for _, n := range []string{nameA, nameB} {
+				if err := h.disk.DiscardRoot(t.Context(), n); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	if err := os.Chmod(h.dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
+			second, _ := h.registry().Lookup(nameB)
 
-	t.Cleanup(func() {
-		if err := os.Chmod(h.dir, 0o700); err != nil {
-			t.Error(err)
-		}
-	})
+			losing(h)
 
-	removed, err := h.disk.purgeVolumes(t.Context(), false)
-	if !errors.Is(err, errUnmarked) || removed != 0 {
-		t.Errorf("the purge of a pool whose guests could not be marked removed %d and answered %v", removed, err)
-	}
+			if err := os.Chmod(h.dir, 0o500); err != nil {
+				t.Fatal(err)
+			}
 
-	h.host.mu.Lock()
-	defer h.host.mu.Unlock()
+			restored := false
 
-	if _, mapped := h.host.devices[nameA]; !mapped || !h.host.ids[volume.ID] || len(h.host.trims) != 0 {
-		t.Errorf("the pass freed on a pool whose guests could not be marked: device %v, id %v, trims %v", mapped,
-			h.host.ids[volume.ID], h.host.trims)
+			t.Cleanup(func() {
+				if !restored {
+					if err := os.Chmod(h.dir, 0o700); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+
+			removed, err := h.disk.purgeVolumes(t.Context(), false)
+			if !errors.Is(err, errUnmarked) || removed != 0 {
+				t.Fatalf("the purge of a pool whose guests could not be marked removed %d and answered %v", removed,
+					err)
+			}
+
+			h.host.mu.Lock()
+			trims := slices.Clone(h.host.trims)
+			_, secondMapped := h.host.devices[nameB]
+			secondID := h.host.ids[second.ID]
+			h.host.mu.Unlock()
+
+			for _, trim := range trims {
+				if strings.HasPrefix(trim, nameB+" ") {
+					t.Errorf("the volume behind the one whose judgement failed was trimmed: %v", trims)
+				}
+			}
+
+			if !secondMapped || !secondID {
+				t.Errorf("the volume behind the one whose judgement failed was removed: device %v, id %v",
+					secondMapped, secondID)
+			}
+
+			// OWED: with the directory writable and the pool healthy, the next purge marks
+			// the live guest before it frees anything.
+			if err := os.Chmod(h.dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			restored = true
+
+			h.host.mu.Lock()
+			h.host.statuses = nil
+			h.host.status = healthy
+			h.host.onRemove = nil
+			h.host.mu.Unlock()
+
+			if _, err := h.disk.purgeVolumes(t.Context(), false); err != nil {
+				t.Fatal(err)
+			}
+
+			if v, ok := h.registry().Lookup(nameC); !ok || !v.LostWrites {
+				t.Errorf("the live guest was not marked by the purge that owed it: %+v", v)
+			}
+		})
 	}
 }
 
@@ -2761,8 +2823,12 @@ func TestATrimYieldsToAHostStarvedForIO(t *testing.T) {
 			}
 
 			removed, err := h.disk.PurgeTrash(t.Context())
-			if err != nil || (!tc.gone && removed != 1) {
+			if err != nil || removed != 1 {
 				t.Fatalf("the purge removed %d, %v", removed, err)
+			}
+
+			if _, recorded := h.registry().Lookup(nameA); recorded {
+				t.Error("the purge left the volume recorded")
 			}
 
 			if tc.outOfSpace {
@@ -2784,8 +2850,13 @@ func TestATrimYieldsToAHostStarvedForIO(t *testing.T) {
 
 			chunks := time.Duration(len(h.host.trims))
 			if tc.gone {
-				if chunks != 0 || waited != 0 {
-					t.Errorf("a volume with no device waited %s and was trimmed %d times", waited, chunks)
+				h.host.mu.Lock()
+				ids := len(h.host.ids)
+				h.host.mu.Unlock()
+
+				if chunks != 0 || waited != 0 || ids != 0 {
+					t.Errorf("a volume with no device waited %s, was trimmed %d times and left %d ids", waited, chunks,
+						ids)
 				}
 
 				return

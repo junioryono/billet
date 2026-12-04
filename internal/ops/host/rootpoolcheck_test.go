@@ -263,16 +263,19 @@ func TestTheRootPoolCheckCountsTheVolumesWaitingOnThePool(t *testing.T) {
 		t.Errorf("a node without its pool, with one live record, answered %v and printed %q", err, out)
 	}
 
-	// ONE WHOSE STATE DIRECTORY IS NOT MADE YET PRINTS NOTHING; with its pool it is
-	// could not tell.
-	unmade := filepath.Join(t.TempDir(), "not-yet")
-	for _, rp := range []*config.RootPoolConfig{nil, pooledConfig.Node.Firecracker.RootPool} {
-		cfg := &config.Config{Node: &config.NodeConfig{StateDir: unmade,
-			Firecracker: &config.FirecrackerConfig{RootPool: rp}}}
+	// ONE WHOSE STATE DIRECTORY IS NOT MADE YET PRINTS NOTHING, spelled with a doubled
+	// separator too; with its pool it is could not tell.
+	unmadeParent := t.TempDir()
+	for _, unmade := range []string{filepath.Join(unmadeParent, "not-yet"), unmadeParent + "//not-yet"} {
+		for _, rp := range []*config.RootPoolConfig{nil, pooledConfig.Node.Firecracker.RootPool} {
+			cfg := &config.Config{Node: &config.NodeConfig{StateDir: unmade,
+				Firecracker: &config.FirecrackerConfig{RootPool: rp}}}
 
-		out, err := checkPool(t, cfg, true, &fakeRootPool{active: true, status: healthyPool})
-		if said := strings.Contains(out, "cannot be told"); err != nil || said != (rp != nil) {
-			t.Errorf("a node with pool %v and no state directory answered %v and printed %q", rp != nil, err, out)
+			out, err := checkPool(t, cfg, true, &fakeRootPool{active: true, status: healthyPool})
+			if said := strings.Contains(out, "cannot be told"); err != nil || said != (rp != nil) {
+				t.Errorf("a node with pool %v and no state directory %s answered %v and printed %q", rp != nil,
+					unmade, err, out)
+			}
 		}
 	}
 

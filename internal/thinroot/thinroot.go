@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -88,9 +89,11 @@ type Disk struct {
 	// runs at a time in this process (passRunning, under passMu), and one asked for
 	// while it runs makes it go round again (passAgain). passes counts the purges a
 	// discard started that have not returned. purgeBusy, when set, is told each time
-	// the purge lock is found held by another process.
+	// the purge lock is found held by another process. markOwed is a lost-write mark that
+	// failed and has not been made since (markIfLosing).
 	autoPurge   bool
 	purgeBusy   func()
+	markOwed    atomic.Bool
 	passMu      sync.Mutex
 	passRunning bool
 	passAgain   bool
@@ -391,15 +394,23 @@ func (d *Disk) beforeFreeing(ctx context.Context, pool *thinpool.Pool, reg *thin
 
 // markIfLosing marks every volume as having lost writes, durably, while status is out
 // of space, read-only or failed; the caller holds the lock.
+//
+// A MARK THAT FAILED IS OWED until one succeeds, whatever the pool says meanwhile: a
+// pool that got blocks back reads healthy, and its guests' lost writes would go
+// unmarked. Owed only in this process; a node that restarts reads the pool afresh.
 func (d *Disk) markIfLosing(reg *thinpool.Registry, status thinpool.Status) error {
-	if !status.OutOfSpace && !status.ReadOnly && !status.Failed {
+	if !status.OutOfSpace && !status.ReadOnly && !status.Failed && !d.markOwed.Load() {
 		return nil
 	}
 
 	marked, err := reg.MarkLostWrites()
 	if err != nil {
+		d.markOwed.Store(true)
+
 		return errors.Join(errUnmarked, err)
 	}
+
+	d.markOwed.Store(false)
 
 	if marked > 0 {
 		d.log.Error("the root pool ran out of space or failed, so every guest on it may have lost writes and "+
@@ -599,8 +610,12 @@ func (d *Disk) purgeVolumes(ctx context.Context, handOff bool) (int, error) {
 			failures = append(failures, err)
 		}
 
+		// A POOL WHOSE GUESTS COULD NOT BE MARKED ENDS THE PURGE, with no round after it:
+		// the next purge marks them first (markOwed).
+		unmarked := errors.Is(err, errUnmarked)
+
 		d.passMu.Lock()
-		again := (d.passAgain || busy) && ctx.Err() == nil
+		again := (d.passAgain || busy) && ctx.Err() == nil && !unmarked
 		d.passAgain = false
 
 		if again && !handOff {

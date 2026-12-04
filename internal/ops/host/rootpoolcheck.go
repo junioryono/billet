@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/cli"
@@ -163,12 +163,17 @@ func reportWaitingDiscards(ctx context.Context, env cli.Env, stateDir string, co
 	// A NODE WITHOUT A POOL WHOSE STATE DIRECTORY IS NOT MADE YET recorded nothing there:
 	// only the directory's own entry positively absent in a parent that resolves, never
 	// a link to nothing or a path through one.
-	// A PATH SPELLED WITH . OR .. IS NOT ITS CLEANED PARENT, so it is never read as one.
-	if !configured && errors.Is(err, fs.ErrNotExist) && filepath.Clean(stateDir) == stateDir {
-		_, lstatErr := os.Lstat(stateDir)
-		parent, parentErr := os.Stat(filepath.Dir(stateDir))
+	// THE PARENT AS SPELLED, never cleaned: a path through a link and back by .. is not
+	// its cleaned parent, and its final entry is a name, not . or ..
+	if !configured && errors.Is(err, fs.ErrNotExist) {
+		cut := strings.LastIndexByte(stateDir, '/')
+		parentPath, base := stateDir[:cut+1], stateDir[cut+1:]
 
-		if errors.Is(lstatErr, fs.ErrNotExist) && parentErr == nil && parent.IsDir() {
+		_, lstatErr := os.Lstat(stateDir)
+		parent, parentErr := os.Stat(parentPath)
+
+		if cut >= 0 && base != "" && base != "." && base != ".." && errors.Is(lstatErr, fs.ErrNotExist) &&
+			parentErr == nil && parent.IsDir() {
 			return
 		}
 	}
