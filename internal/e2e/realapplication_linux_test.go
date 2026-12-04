@@ -100,7 +100,7 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 		t.Fatalf("the repository's declaration: %v", err)
 	}
 
-	if len(spec.Network.PreviewPorts) == 0 {
+	if spec.Network == nil || len(spec.Network.PreviewPorts) == 0 {
 		t.Fatal("the repository's declaration names no preview port")
 	}
 
@@ -138,9 +138,13 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 		}
 	})
 
-	// A FAILED BUILDER KEPT FOR ITS LOG, when BILLET_TEST_KEEP_FAILED_BUILDER asks: its
-	// destroy waits ten minutes, so its root disk can be read where it is mapped.
-	var keepBuilder atomic.Value
+	// A FAILED BUILDER KEPT FOR ITS LOG, when BILLET_TEST_KEEP_FAILED_BUILDER asks: the
+	// destroy of a builder whose golden the ledger says failed waits ten minutes, so its root
+	// disk can be read where it is mapped; a golden that publishes is never held up.
+	var (
+		keepBuilder atomic.Value
+		failed      atomic.Pointer[func() bool]
+	)
 
 	build := func(t *testing.T, deployment string) provider.Provider {
 		t.Helper()
@@ -148,7 +152,7 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 		current = env.build(t, deployment)
 
 		if fc, ok := current.(*firecracker.Provider); ok && os.Getenv("BILLET_TEST_KEEP_FAILED_BUILDER") != "" {
-			current = keptBuilder{Provider: fc, t: t, keep: &keepBuilder}
+			current = keptBuilder{Provider: fc, t: t, keep: &keepBuilder, failed: &failed}
 		}
 
 		return current
@@ -195,6 +199,13 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 		}))
 	stop := s.run(t)
 	defer stop()
+
+	goldenFailed := func() bool {
+		got, err := s.alloc.Golden(context.WithoutCancel(t.Context()), golden.ID)
+
+		return err == nil && got.State == workspace.GoldenFailed
+	}
+	failed.Store(&goldenFailed)
 
 	ctl := s.scheduler.Workspaces()
 
@@ -322,12 +333,15 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 type keptBuilder struct {
 	*firecracker.Provider
 
-	t    *testing.T
-	keep *atomic.Value
+	t      *testing.T
+	keep   *atomic.Value
+	failed *atomic.Pointer[func() bool]
 }
 
 func (k keptBuilder) Destroy(ctx context.Context, id string) (provider.Teardown, error) {
-	if name, _ := k.keep.Load().(string); name != "" && name == id {
+	failed := k.failed.Load()
+
+	if name, _ := k.keep.Load().(string); name != "" && name == id && failed != nil && (*failed)() {
 		k.t.Logf("KEEPING builder %s ten minutes before its destroy", id)
 
 		select {

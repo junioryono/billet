@@ -83,11 +83,11 @@ func resolveCheckout(link string) (string, error) {
 	return dir, nil
 }
 
-// UpServices starts the named services, none they depend on and nothing built: in a
-// workspace, what they depend on is the golden's warm stack, and their images are the
-// golden's.
+// UpServices starts the named services, none they depend on, nothing built and nothing
+// pulled: in a workspace, what they depend on is the golden's warm stack, and their images
+// are the golden's bytes, whatever pull policy the checkout's compose file names.
 func (d *dockerCLI) UpServices(ctx context.Context, services []string) error {
-	_, err := d.run(ctx, d.composeArgs(append([]string{"up", "--detach", "--no-deps", "--no-build", "--quiet-pull"},
+	_, err := d.run(ctx, d.composeArgs(append([]string{"up", "--detach", "--no-deps", "--no-build", "--pull", "never"},
 		services...)...)...)
 
 	return err

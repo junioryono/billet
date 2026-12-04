@@ -25,9 +25,6 @@ const SpecPath = "/var/lib/billet/golden-application.json"
 // word, which shows and decides nothing.
 const StatusPath = "/run/billet/stack.json"
 
-// maxSpecRecord bounds the recorded declaration as it is read.
-const maxSpecRecord = 64 << 10
-
 // The states a workspace's stack is said to be in, and a service in it.
 const (
 	StackHealthy   = "healthy"
@@ -114,64 +111,82 @@ func (s StartSteps) start(ctx context.Context, spec goldenspec.Spec, checkout st
 		err = d.UpServices(ctx, services)
 	}
 
-	if err != nil {
-		status := s.look(ctx, spec, d)
-		status.State = StackFailed
+	// THE LAST LOOK THAT SAW, which a deadline's status names: what the stack was when the
+	// start's own bound ran out, never a look made past it.
+	last := StackStatus{}
 
-		return status
+	if err != nil {
+		if ctx.Err() != nil {
+			last.State = StackTimedOut
+
+			return last
+		}
+
+		if containers, err := d.Containers(ctx); err == nil {
+			last = s.statusOf(ctx, spec, containers)
+		}
+
+		last.State = StackFailed
+
+		return last
 	}
 
-	probe := StackSteps{Probe: s.Probe, Poll: s.Poll}
-
 	for {
-		containers, err := d.Containers(ctx)
-		if err == nil {
-			healthy, why := judgeHealth(ctx, spec, spec.ServiceNames(), time.Time{}, containers, probe)
+		if containers, err := d.Containers(ctx); err == nil {
+			// ONE OBSERVATION decides both the stack's state and each service's: every check is
+			// asked once, so the two never disagree.
+			status := s.statusOf(ctx, spec, containers)
+
+			if ctx.Err() == nil {
+				last = status
+			}
 
 			switch {
-			case why != "":
-				status := s.statusOf(ctx, spec, containers)
-				status.State = StackUnhealthy
-
+			case status.State != "":
 				return status
-			case healthy:
-				status := s.statusOf(ctx, spec, containers)
+			case ctx.Err() == nil && everyHealthy(status):
 				status.State = StackHealthy
 
 				return status
 			}
 		}
 
-		pause := time.NewTimer(probe.poll())
+		pause := time.NewTimer(s.poll())
 
 		select {
 		case <-ctx.Done():
 			pause.Stop()
 
-			status := s.look(context.WithoutCancel(ctx), spec, d)
-			status.State = StackTimedOut
+			last.State = StackTimedOut
 
-			return status
+			return last
 		case <-pause.C:
 		}
 	}
 }
 
-// look is the stack's status from one look at dockerd, bounded of its own.
-func (s StartSteps) look(ctx context.Context, spec goldenspec.Spec, d StartDocker) StackStatus {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	containers, err := d.Containers(ctx)
-	if err != nil {
-		return StackStatus{}
+// everyHealthy reports whether every declared service is healthy in status.
+func everyHealthy(status StackStatus) bool {
+	for _, state := range status.Services {
+		if state != StackHealthy {
+			return false
+		}
 	}
 
-	return s.statusOf(ctx, spec, containers)
+	return true
 }
 
-// statusOf is each declared service's state, as the declaration judges it, and every
-// container of the project no service declares.
+func (s StartSteps) poll() time.Duration {
+	if s.Poll > 0 {
+		return s.Poll
+	}
+
+	return stackPoll
+}
+
+// statusOf is each declared service's state, as the declaration judges it from containers
+// and one ask of each check, and every container of the project no service declares; its
+// State is unhealthy when a service is one that will never be healthy, else empty.
 func (s StartSteps) statusOf(ctx context.Context, spec goldenspec.Spec, containers []Container) StackStatus {
 	status := StackStatus{Services: map[string]string{}}
 	probe := StackSteps{Probe: s.Probe}
@@ -182,6 +197,7 @@ func (s StartSteps) statusOf(ctx context.Context, spec goldenspec.Spec, containe
 		switch {
 		case why != "":
 			status.Services[name] = StackUnhealthy
+			status.State = StackUnhealthy
 		case healthy:
 			status.Services[name] = StackHealthy
 		default:
@@ -240,12 +256,12 @@ func ReadSpec(path string) (goldenspec.Spec, error) {
 		return goldenspec.Spec{}, errors.New("guestgolden: the golden's declaration is not a file root alone may write")
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(f, maxSpecRecord+1))
+	raw, err := io.ReadAll(io.LimitReader(f, goldenspec.MaxEncoded+1))
 	if err != nil {
 		return goldenspec.Spec{}, fmt.Errorf("guestgolden: read the golden's declaration: %w", err)
 	}
 
-	if len(raw) > maxSpecRecord {
+	if len(raw) > goldenspec.MaxEncoded {
 		return goldenspec.Spec{}, errors.New("guestgolden: the golden's declaration is past its bound")
 	}
 

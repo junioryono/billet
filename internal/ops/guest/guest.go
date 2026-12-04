@@ -222,6 +222,14 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 				return errors.New("this guest has no barrier to record its warm stack")
 			}
 
+			// THE DECLARATION ITS WORKSPACES START FROM, recorded whole, or nothing is claimed:
+			// a claim says every workspace restored from this guest starts its stack.
+			if _, err := guestgolden.ReadSpec(guestgolden.SpecPath); err != nil {
+				log.Warn("the golden's declaration is not recorded, so nothing is claimed", "error", err)
+
+				return err
+			}
+
 			keep, cancel := context.WithTimeout(ctx, guestunique.KeepBound)
 			defer cancel()
 
