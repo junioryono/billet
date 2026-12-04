@@ -290,7 +290,11 @@ func TestHomeFieldsOnTheWrongCommandAreRefusedUnqueued(t *testing.T) {
 		kind nodeapi.CommandKind
 		body nodeapi.WorkspaceCommand
 	}{
-		"a home on a launch":       {nodeapi.CommandWorkspaceLaunch, nodeapi.WorkspaceCommand{Home: named}},
+		"a home on a launch": {nodeapi.CommandWorkspaceLaunch, nodeapi.WorkspaceCommand{Home: named}},
+		"a generation key on a launch": {nodeapi.CommandWorkspaceLaunch,
+			nodeapi.WorkspaceCommand{GenerationKey: nodeapi.NewCredential("a2V5"), GenerationKeyID: "dk"}},
+		"a generation key's id on a destroy": {nodeapi.CommandWorkspaceDestroy,
+			nodeapi.WorkspaceCommand{GenerationKeyID: "dk"}},
 		"a home on a deliver":      {nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{Home: named}},
 		"a credential on destroy":  {nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Home: &withKeys}},
 		"a name on a destroy":      {nodeapi.CommandWorkspaceDestroy, nodeapi.WorkspaceCommand{Name: "w"}},
@@ -304,6 +308,14 @@ func TestHomeFieldsOnTheWrongCommandAreRefusedUnqueued(t *testing.T) {
 	} {
 		if why := refusedHomeFields(tc.kind, tc.body); why == "" {
 			t.Errorf("%s was accepted", name)
+		}
+	}
+
+	// A GENERATION KEY RIDES A SUSPEND OR A RESUME (#514).
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume} {
+		if why := refusedHomeFields(kind, nodeapi.WorkspaceCommand{GenerationKey: nodeapi.NewCredential("a2V5"),
+			GenerationKeyID: "dk"}); why != "" {
+			t.Errorf("a %s carrying its generation key was refused: %s", kind, why)
 		}
 	}
 

@@ -101,7 +101,7 @@ func TestAScheduleIsShownAsTheEditorReadsIt(t *testing.T) {
 		"stopped:     nightly-20261202-0900 (no longer running their runs' agents",
 		"nightly-20261202-0900 (no longer running the run's agent; if suspended, counts against your cap)",
 		"nightly-20261130-0900 (suspend asked)",
-		"nightly-20261201-0900 (not suspended yet: its host cannot now)"} {
+		"nightly-20261201-0900 (not suspended yet: it cannot be suspended now)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the schedule is shown without %q:\n%s", want, out.String())
 		}

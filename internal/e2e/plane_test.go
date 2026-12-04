@@ -1080,6 +1080,14 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 
 	scheduler := c.schedule(t, app.ScheduleOptions{Hurry: hurry, NodeRunner: nodeRunner})
 
+	// A SEALING KEY, as an operator's `billet sealing key create` makes one: a workspace's
+	// generation is sealed under its own data key, wrapped under it, and a deployment with
+	// none suspends nothing (#514). Idempotent, so a stack restarted over the same directory,
+	// or a test that mints its own, keeps the one it has.
+	if _, _, _, err := app.MintSealingKey(t.Context(), a, dir, c.ctl.Deployment(), "e2e"); err != nil {
+		t.Fatalf("MintSealingKey: %v", err)
+	}
+
 	var secondPlane *plane
 	if sc.second != nil {
 		secondPlane = sc.second.plane
@@ -1218,6 +1226,9 @@ func startNodeLoop(t *testing.T, log *slog.Logger, addr string, np nodeProcess) 
 	if len(np.homes) > 0 {
 		runnerOpts = append(runnerOpts, node.WithHomes(np.homes, np.homeRecords))
 	}
+
+	// A GENERATION SEALED UNDER ITS WORKSPACE'S KEY, as `billet node` seals one (#514).
+	runnerOpts = append(runnerOpts, node.WithGenerationSealers(app.NodeGenerationSealers(np.deployment)))
 
 	runner := app.NewNodeRunner(nc, np.host, np.provider, log, runnerOpts...)
 

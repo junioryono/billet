@@ -22,11 +22,15 @@ const (
 	DomainWorkspaceSecrets Domain = "workspace-secrets"
 	// DomainBrowserContexts is one browser context (#1023).
 	DomainBrowserContexts Domain = "browser-contexts"
+	// DomainWorkspaceGenerations is a workspace's suspensions' memory and state (#514),
+	// sealed on its node under the workspace's data key, the workspace its owner: one key
+	// a workspace, shredded with it, so a destroyed workspace's generations never open.
+	DomainWorkspaceGenerations Domain = "workspace-generations"
 )
 
 // Valid reports whether d is a domain billet seals for.
 func (d Domain) Valid() bool {
-	return d == DomainWorkspaceSecrets || d == DomainBrowserContexts
+	return d == DomainWorkspaceSecrets || d == DomainBrowserContexts || d == DomainWorkspaceGenerations
 }
 
 // maxOwner bounds an owner's name within its domain.

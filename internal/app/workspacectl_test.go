@@ -48,6 +48,8 @@ type scriptedWire struct {
 	launchStopped bool
 	// badSuspend answers every suspend stopped, with evidence naming another generation.
 	badSuspend bool
+	// echoKey answers every suspend stopped, its evidence's record the key it was sent.
+	echoKey bool
 	// shareFails and fetchFails answer every share and every fetch with a failure.
 	shareFails, fetchFails bool
 	// deliverFails answers every deliver as one whose answer cannot be told, saying, with
@@ -292,6 +294,10 @@ func (w *scriptedWire) WorkspaceCommand(ctx context.Context, node string, kind n
 			Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
 			SystemSnap: "system@" + body.Generation, VolumeSnap: "volume@" + body.Generation,
 		}
+
+		if w.echoKey && body.GenerationKey != nil {
+			res.Workspace.Generation.Record = "sha256:" + body.GenerationKey.Reveal()
+		}
 	case nodeapi.CommandGoldenCapture:
 		if w.captures {
 			res.Workspace.Evidence = &nodeapi.SnapshotEvidence{
@@ -430,7 +436,7 @@ func controllerOnLedger(
 
 	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
 		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
-		WireMin: nodeapi.MinVersion, WireMax: alloc.WorkspaceWireVersion, WireVersion: alloc.WorkspaceWireVersion,
+		WireMin: nodeapi.MinVersion, WireMax: alloc.SuspendsWireVersion, WireVersion: alloc.SuspendsWireVersion,
 		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore, SuspendsWorkspaces: true,
 	})
 	if err != nil {
@@ -443,12 +449,22 @@ func controllerOnLedger(
 	wire := &scriptedWire{epoch: epoch, incarnation: "inc-1", found: true, running: true}
 
 	ctl, err := workspacectl.New(a, wire, cfg, ctlDeployment, nil, append([]workspacectl.Option{workspacectl.WithInterval(time.Hour, time.Nanosecond),
-		workspacectl.WithWriteAccess(grantedAccess{})}, opts...)...)
+		workspacectl.WithWriteAccess(grantedAccess{}), workspacectl.WithGenerationKeys(fixedGenerationKeys{})}, opts...)...)
 	if err != nil {
 		t.Fatalf("workspacectl.New: %v", err)
 	}
 
 	return ctl, a, wire, db, dir
+}
+
+// sealable gives a's ledger a sealing key, as a deployment that suspends has (#514): a
+// suspend is refused on a ledger with none.
+func sealable(t *testing.T, a *alloc.Allocator) {
+	t.Helper()
+
+	if _, _, _, err := MintSealingKey(t.Context(), a, t.TempDir(), kmsDeployment, "test"); err != nil {
+		t.Fatalf("MintSealingKey: %v", err)
+	}
 }
 
 // THE RECLAIM SWEEP REMOVES ONLY WHAT THIS DEPLOYMENT OWNS AND ITS LEDGER NAMES NO
@@ -669,6 +685,8 @@ func TestAResumeWhoseAnswerWasLostIsNeverSentAgain(t *testing.T) {
 			ctl, a, wire := controllerOver(t)
 			ws := runningWorkspace(t, ctl, a)
 
+			sealable(t, a)
+
 			if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
 				t.Fatalf("request a suspend: %v", err)
 			}
@@ -800,6 +818,8 @@ func TestARefusedSuspendOnAStoppedVMMIsReleased(t *testing.T) {
 	ws := runningWorkspace(t, ctl, a)
 
 	wire.badSuspend = true
+
+	sealable(t, a)
 
 	if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
 		t.Fatalf("request a suspend: %v", err)
@@ -1081,6 +1101,8 @@ func TestAResumeTheConfigurationNoLongerAllowsWaitsWithItsGenerationEligible(t *
 		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com"}}}}
 	ctl, a, wire := controllerWith(t, cfg)
 	ws := runningWorkspace(t, ctl, a)
+
+	sealable(t, a)
 
 	if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
 		t.Fatalf("request a suspend: %v", err)
