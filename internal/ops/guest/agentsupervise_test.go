@@ -426,22 +426,23 @@ func TestAnEndSomethingElseCausedIsNotRestarted(t *testing.T) {
 	}
 }
 
-// AN END UNDER A SETTLE IS THE SETTLE'S: never restarted here; and one that ended unexpectedly
-// as the settle came, which a settle that found no agent marked idle, is handed to the settle,
-// so a refused removal starts it. One the settle ended itself leaves its marker as it is.
+// AN END UNDER A SETTLE IS THE SETTLE'S WHILE ITS MARKER HOLDS: nothing is decided of it, nothing
+// written to the marker or the record, and nothing started; once a refused removal's start has
+// taken the marker (an idle one starts nothing), the end is judged as any other: a crash started
+// again, the settle's own terminate a stop.
 func TestAnEndUnderASettleIsTheSettles(t *testing.T) {
 	t.Parallel()
 
 	for name, c := range map[string]struct {
-		marker, end string
-		exit        agentExit
-		charged     int
+		marker  string
+		exit    agentExit
+		reloads int
+		phase   string
 	}{
-		// A CRASH HANDED ON IS CHARGED AS A RESTART, so a crash loop under settles still ends.
-		"a crash the settle found ended": {marker: "4102444800 idle\n", end: "4102444800 owed\n",
-			exit: agentExit{Code: 1}, charged: 1},
-		"the settle's own terminate": {marker: "4102444800\n", end: "4102444800\n",
-			exit: agentExit{Code: 143, Stopped: true}},
+		"a crash the settle found ended": {marker: "4102444800 idle\n", exit: agentExit{Code: 1}, reloads: 1,
+			phase: phaseRunning},
+		"the settle's own terminate": {marker: "4102444800\n", exit: agentExit{Code: 143, Stopped: true},
+			phase: phaseExited},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -456,23 +457,81 @@ func TestAnEndUnderASettleIsTheSettles(t *testing.T) {
 				sv.ended(t, &c.exit)
 				sv.ticks(t.Context(), 40)
 
-				if got := sv.reloaded(); len(got) != 0 {
-					t.Errorf("the agent was started again %d times under a settle", len(got))
+				if got := sv.reloaded(); len(got) != 0 || sv.s.restarts != 0 {
+					t.Errorf("under a settle the agent was started again %d times, %d counted", len(got), sv.s.restarts)
 				}
 
-				sv.leftAlone(t, c.charged)
+				if r, err := sv.record(t); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("under a settle the supervisor recorded %+v (%v), want nothing", r, err)
+				}
 
-				if raw, err := os.ReadFile(sv.s.marker); err != nil || string(raw) != c.end {
-					t.Errorf("the settle's marker is %q (%v), want %q", raw, err, c.end)
+				if raw, err := os.ReadFile(sv.s.marker); err != nil || string(raw) != c.marker {
+					t.Errorf("the settle's marker is %q (%v), want it as the settle wrote it", raw, err)
+				}
+
+				// A REFUSED REMOVAL'S START TAKES THE MARKER.
+				if err := os.Remove(sv.s.marker); err != nil {
+					t.Fatal(err)
+				}
+
+				sv.ticks(t.Context(), 4)
+
+				if got := sv.reloaded(); len(got) != c.reloads {
+					t.Errorf("once the settle let go the agent was started again %d times, want %d", len(got), c.reloads)
+				}
+
+				if r, err := sv.record(t); err != nil || r.Phase != c.phase {
+					t.Errorf("once the settle let go the record is %+v (%v), want %s", r, err, c.phase)
 				}
 			})
 		})
 	}
 }
 
+// A RESTART WAITS OUT A SETTLE THAT CAME WHILE IT WAITED: nothing is reloaded, and nothing written
+// to the marker, while it holds, and the restart is asked once it is gone.
+func TestARestartWaitsOutASettle(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sv := newSupervised(t)
+		sv.ended(t, &agentExit{Code: 1})
+		sv.s.step(t.Context())
+
+		if err := os.WriteFile(sv.s.marker, []byte("4102444800 idle\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		sv.ticks(t.Context(), 40)
+
+		if got := sv.reloaded(); len(got) != 0 {
+			t.Fatalf("a restart was asked under a settle: %v", got)
+		}
+
+		if r, err := sv.record(t); err != nil || r.Phase != phaseRestarting || r.Restarts != 1 {
+			t.Errorf("under the settle the record is %+v (%v), want the restart still pending", r, err)
+		}
+
+		if raw, err := os.ReadFile(sv.s.marker); err != nil || string(raw) != "4102444800 idle\n" {
+			t.Errorf("the settle's marker is %q (%v), want it as the settle wrote it", raw, err)
+		}
+
+		if err := os.Remove(sv.s.marker); err != nil {
+			t.Fatal(err)
+		}
+
+		sv.ticks(t.Context(), 3)
+
+		if got := sv.reloaded(); len(got) != 1 || sv.s.restarts != 1 {
+			t.Errorf("once the settle let go the agent was reloaded %d times with %d counted, want once, the first",
+				len(got), sv.s.restarts)
+		}
+	})
+}
+
 // AN END ITS COMMAND RECORDED AS ITS OWNER'S AFTER IT WAS FIRST LOOKED FOR is still its owner's:
-// it is read again once the session is seen down, so an /exit is never taken for a crash, nor
-// handed to a settle that found no agent.
+// it is read again once the session is seen down, so an /exit is never taken for a crash, under a
+// settle that found no agent or once it lets go.
 func TestAnExitRecordedAsTheSessionEndsIsTheOwners(t *testing.T) {
 	t.Parallel()
 
@@ -503,6 +562,18 @@ func TestAnExitRecordedAsTheSessionEndsIsTheOwners(t *testing.T) {
 
 		if raw, err := os.ReadFile(sv.s.marker); err != nil || string(raw) != "4102444800 idle\n" {
 			t.Errorf("the settle's marker is %q (%v), want it left idle", raw, err)
+		}
+
+		// ONCE THE SETTLE LETS GO, the owner's exit is said.
+		if err := os.Remove(sv.s.marker); err != nil {
+			t.Fatal(err)
+		}
+
+		sv.ticks(t.Context(), 3)
+
+		if r, err := sv.record(t); err != nil || r.Phase != phaseExited || r.Exit != guestagentstate.ExitDeliberate ||
+			len(sv.reloaded()) != 0 {
+			t.Errorf("once the settle let go the record is %+v (%v), want exited, deliberate, nothing started", r, err)
 		}
 	})
 }
@@ -770,16 +841,8 @@ func TestWhatComesWhileARestartWaitsDecides(t *testing.T) {
 
 	for name, c := range map[string]struct {
 		during func(t *testing.T, sv *supervised)
-		owed   bool
 		record string
 	}{
-		"a settle": {during: func(t *testing.T, sv *supervised) {
-			t.Helper()
-
-			if err := os.WriteFile(sv.s.marker, []byte("4102444800 idle\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}, owed: true},
 		"another start": {during: func(t *testing.T, sv *supervised) {
 			t.Helper()
 			started(t, sv.c)
@@ -822,14 +885,6 @@ func TestWhatComesWhileARestartWaitsDecides(t *testing.T) {
 					t.Errorf("the record is %+v, want the new attempt's", r)
 				}
 
-				raw, err := os.ReadFile(sv.s.marker)
-				if err != nil && !errors.Is(err, os.ErrNotExist) {
-					t.Fatal(err)
-				}
-
-				if owed := strings.Contains(string(raw), "owed"); owed != c.owed {
-					t.Errorf("the settle's marker is %q, want its start owed %t", raw, c.owed)
-				}
 			})
 		})
 	}

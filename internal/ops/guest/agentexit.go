@@ -45,7 +45,10 @@ func exitName(attempt string) string { return "exit." + attempt + ".json" }
 // terminate (a unit's stop, a settle's kill), a hang-up (its tmux pane or server closed) and
 // an interrupt. MEASURED on Claude Code 2.1.331, 2026-12-04: it catches a terminate and a
 // hang-up and exits 143 and 129, 128 and the signal's number, rather than dying of them, and
-// exits 0 on an interrupt, /exit, and a double Ctrl-C or Ctrl-D.
+// exits 0 on an interrupt, /exit, and a double Ctrl-C or Ctrl-D. And this command, running it in a
+// tmux 3.4 pane as a workspace's does, recorded code 0 for /exit, 143 and stopped for a terminate
+// to the pane's process group (passed on once, by the group), 0 and stopped for `tmux kill-server`,
+// and signal 9 for a SIGKILL of the agent, its terminal drawn whole (measured the same day).
 var stopSignals = map[syscall.Signal]bool{syscall.SIGTERM: true, syscall.SIGHUP: true, syscall.SIGINT: true,
 	syscall.SIGQUIT: true}
 

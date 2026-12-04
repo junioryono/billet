@@ -140,8 +140,9 @@ const (
 // alone, Exit says how the agent ended (deliberate: it exited by its own choice, its owner's
 // /exit among them; stopped: it was told to stop; crashed; unknown); Restarts is how many
 // times in a row its supervisor has started it again, at most 5, after which it is left
-// exited, beside any session once it is one or more. Only a read the guest answered says any
-// of them.
+// exited, beside any session once it is one or more. Beside restarting, the state is none, or
+// the finished of the agent that ended, never of the one started again. Only a read the guest
+// answered says any of them.
 type AgentState struct {
 	Read       string `json:"read"`
 	Why        string `json:"why,omitempty"`

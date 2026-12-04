@@ -72,8 +72,8 @@ func TestAMarkerLockHeldPastItsBoundIsAnError(t *testing.T) {
 	}
 }
 
-// A MARKER IS JUDGED AT A TIME READ UNDER ITS LOCK, by the settle's start and its supervisor
-// alike: never one read before a wait for the lock, by which the marker may have lapsed.
+// A MARKER IS JUDGED AT A TIME READ UNDER ITS LOCK by the agent's start: never one read before a
+// wait for the lock, by which the marker may have lapsed.
 func TestAMarkerIsJudgedAtATimeReadUnderItsLock(t *testing.T) {
 	t.Parallel()
 
@@ -99,57 +99,11 @@ func TestAMarkerIsJudgedAtATimeReadUnderItsLock(t *testing.T) {
 		return time.Now()
 	}
 
-	if _, err := MarkHeldStartOwed(marker, locked); err != nil {
-		t.Fatal(err)
-	}
-
 	if _, _, err := HoldStart(marker, locked); err != nil {
 		t.Fatal(err)
 	}
 
-	if reads != 2 {
-		t.Errorf("the clock was read %d times, want once by each", reads)
-	}
-}
-
-// A HELD MARKER IS MADE OWED, AND ONE A REFUSED REMOVAL HAS ALREADY TAKEN IS NEVER MADE AGAIN
-// (#1391): it would hold that very start back.
-func TestAMarkerIsMadeOwedOnlyWhileItHolds(t *testing.T) {
-	t.Parallel()
-
-	marker := filepath.Join(t.TempDir(), "agent-settled")
-	now := func() time.Time { return time.Unix(1_800_000_000, 0) }
-
-	if held, err := MarkHeldStartOwed(marker, now); err != nil || held {
-		t.Errorf("an absent marker answered held %t (%v)", held, err)
-	}
-
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("an absent marker was made: %v", err)
-	}
-
-	if err := os.WriteFile(marker, []byte("1800000060 idle\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	if held, err := MarkHeldStartOwed(marker, now); err != nil || !held {
-		t.Errorf("a held marker answered held %t (%v)", held, err)
-	}
-
-	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "1800000060 owed\n" {
-		t.Errorf("a held marker is %q (%v), want its start owed under its deadline", raw, err)
-	}
-
-	// LAPSED, it is no settle's any more, and is left as it is.
-	if err := os.WriteFile(marker, []byte("1799999990 idle\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	if held, err := MarkHeldStartOwed(marker, now); err != nil || held {
-		t.Errorf("a lapsed marker answered held %t (%v)", held, err)
-	}
-
-	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "1799999990 idle\n" {
-		t.Errorf("a lapsed marker became %q (%v)", raw, err)
+	if reads != 1 {
+		t.Errorf("the clock was read %d times, want once", reads)
 	}
 }

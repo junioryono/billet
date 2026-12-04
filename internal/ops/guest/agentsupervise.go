@@ -379,34 +379,26 @@ func (s *agentSupervisor) endOf(attempt string) (string, bool) {
 	return end.how(), true
 }
 
-// judge decides what becomes of attempt, whose agent ended how: nothing, under a settle or with
-// its unit stopped; exited, by its own choice, its stop, a start that named no conversation, or
-// a crash past the limit; handed to a settle that holds; or a restart, recorded before anything
-// waits on it. Whatever it cannot tell is judged again at the next step, and charges nothing.
+// judge decides what becomes of attempt, whose agent ended: nothing yet, while a settle holds;
+// nothing, with its unit stopped; exited, by its own choice, its stop, a start that named no
+// conversation, or a crash past the limit; or a restart, recorded before anything waits on it. Whatever it cannot tell is judged again at the next step, and charges nothing.
 func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 	// ITS END READ NOW, once its session was seen down: its command writes its record before it
 	// exits, so a read before that could have missed an end its owner chose.
 	how, read := s.endOf(attempt)
-	if !read {
+	if !read || s.settling() {
 		return
 	}
 
-	// ITS UNIT AS SYSTEMD HAS IT, before anything is handed on: a unit stopped by a person is
-	// never started again, by this or by a settle, and one systemd is moving is asked again.
+	// ITS UNIT AS SYSTEMD HAS IT: a unit stopped by a person is never started again, and one
+	// systemd is moving is asked again.
 	state, err := s.unitState(ctx)
 	if err != nil || transitional[state] {
 		return
 	}
 
-	// UNDER A SETTLE for its VM's stop, which ended it or found it ended: never a crash to start
-	// again here.
-	_, held, err := guestcheckout.SettledUntil(s.marker, time.Now())
-	if err != nil {
-		return
-	}
-
 	if how != guestagentstate.ExitCrashed && how != guestagentstate.ExitUnknown {
-		s.chose(attempt, how, held)
+		s.exited(attempt, how, "it ended by its own choice or its stop")
 
 		return
 	}
@@ -430,31 +422,6 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 		s.exited(attempt, how, fmt.Sprintf("it ended %d times in a row", s.restarts+1))
 
 		return
-	}
-
-	// A CRASH THIS WOULD START AGAIN, AS A SETTLE CAME: the settle's to start, so a refused
-	// removal does; marked under the marker's own lock, and only while it still holds. CHARGED AS A
-	// RESTART, recorded before it is handed on, so a crash loop under settles still ends.
-	if held {
-		s.restarts++
-		if err := s.record(attempt, phaseRunning, "", time.Time{}); err != nil {
-			s.restarts--
-
-			return
-		}
-
-		switch owed, err := s.owe(); {
-		case err != nil || !owed:
-			s.restarts--
-
-			if err != nil {
-				return
-			}
-		default:
-			s.leave(attempt, "the agent ended as a settle came; a refused removal starts it again")
-
-			return
-		}
 	}
 
 	// RECORDED BEFORE ANYTHING WAITS ON IT, or not decided at all: the state service answers
@@ -510,16 +477,18 @@ func (s *agentSupervisor) carry(ctx context.Context, attempt string) {
 		return
 	}
 
-	// ITS END READ AGAIN, FIRST: one its command recorded as its own choice meanwhile is decided as
-	// judge decides one, whatever its unit's state.
+	// WAITED OUT WHILE A SETTLE HOLDS: what becomes of the agent is its settle's, a refused
+	// removal's start or its VM's stop, until its marker is gone.
+	if s.settling() {
+		return
+	}
+
+	// ITS END READ AGAIN: one its command recorded as its own choice meanwhile is no crash.
 	switch how, read := s.endOf(attempt); {
 	case !read:
 		return
 	case how != guestagentstate.ExitCrashed && how != guestagentstate.ExitUnknown:
-		_, held, err := guestcheckout.SettledUntil(s.marker, time.Now())
-		if err == nil {
-			s.chose(attempt, how, held)
-		}
+		s.exited(attempt, how, "it ended by its own choice or its stop")
 
 		return
 	}
@@ -530,17 +499,6 @@ func (s *agentSupervisor) carry(ctx context.Context, attempt string) {
 		return
 	case state != unitActive:
 		s.leave(attempt, "the agent's unit is "+state+" as the agent was to start again")
-
-		return
-	}
-
-	// A SETTLE THAT CAME WHILE IT WAITED found no agent: it is handed the start, so a refused
-	// removal gives it.
-	switch owed, err := s.owe(); {
-	case err != nil:
-		return
-	case owed:
-		s.leave(attempt, "a settle came as the agent was to start again; a refused removal starts it")
 
 		return
 	}
@@ -559,18 +517,6 @@ func (s *agentSupervisor) carry(ctx context.Context, attempt string) {
 	}
 }
 
-// chose decides attempt, whose agent ended how by its own choice or its stop: exited, but under
-// a settle, which ended it for its VM's stop, the session's alone.
-func (s *agentSupervisor) chose(attempt, how string, settled bool) {
-	if settled {
-		s.leave(attempt, "the agent's session ended under a settle for its VM's stop")
-
-		return
-	}
-
-	s.exited(attempt, how, "it ended by its own choice or its stop")
-}
-
 // leave lets attempt go to whatever else decides it, saying why: recorded running, its count
 // kept, so the state service answers the session alone and a successor counts on; and judged,
 // only once that is recorded.
@@ -586,10 +532,15 @@ func (s *agentSupervisor) leave(attempt, why string) {
 // backOff is the wait before the nth restart in a row: 2, 4, 8, 16 and 32 seconds.
 func backOff(n int) time.Duration { return restartBackOff << (n - 1) }
 
-// owe hands the agent's start to a settle whose marker holds, under its lock and judged at the
-// time read under it, answering whether one held.
-func (s *agentSupervisor) owe() (bool, error) {
-	return guestcheckout.MarkHeldStartOwed(s.marker, time.Now)
+// settling says a settle's marker holds, or could not be read: while it does, nothing is decided
+// of an agent that ended and nothing is written to the marker. The settle ended the agent or found
+// it ended, and its VM is being stopped; a refused removal's start takes the marker (an idle one
+// among them, which starts nothing) and that start is the settle's to give, and a marker past its
+// deadline is no settle's. An end is judged once it is gone.
+func (s *agentSupervisor) settling() bool {
+	_, held, err := guestcheckout.SettledUntil(s.marker, time.Now())
+
+	return err != nil || held
 }
 
 // conversation is the conversation the agent's start names.
