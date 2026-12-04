@@ -116,14 +116,14 @@ func HoldStart(path string, now func() time.Time, owe bool) (time.Time, bool, er
 // lock (#1463): whether it holds, and whether its settle ended an agent (a marker that says
 // anything but idle), so an end seen while it holds is that settle's only when it did. A marker
 // that cannot be read is an error.
-func SettleOf(path string, now time.Time) (held, endedAgent bool, err error) {
+func SettleOf(path string, now time.Time) (bool, bool, error) {
 	unlock, err := lockMarker(path)
 	if err != nil {
 		return false, false, err
 	}
 	defer unlock()
 
-	_, held, err = SettledUntil(path, now)
+	_, held, err := SettledUntil(path, now)
 	if err != nil || !held {
 		return held, false, err
 	}

@@ -256,10 +256,6 @@ func isMountPoint(dir string) (bool, error) {
 // Start starts the agent again, within ctx, through a.Restart, once a settle ended it: never a
 // stop of its unit undone, which a restart of the unit would be (#1463).
 func (a SystemdAgent) Start(ctx context.Context) error {
-	if a.Restart == nil {
-		return errors.New("guestcheckout: no way to start the coding agent again was given")
-	}
-
 	// NO MARKER, OR ONE SAYING THE SETTLE FOUND NO AGENT, IS NO SETTLE THAT ENDED THE AGENT
 	// (the settle leaves it before its SIGTERM): a healthy agent, or one its owner stopped,
 	// is never restarted for one. The marker goes first otherwise, or the start would refuse
@@ -273,6 +269,16 @@ func (a SystemdAgent) Start(ctx context.Context) error {
 
 	if !endedBefore(raw) {
 		return ErrNotEnded
+	}
+
+	// NONE GIVEN STARTS NOTHING, never the unit's restart over a stop: still owed.
+	if a.Restart == nil {
+		err := errors.New("guestcheckout: no way to start the coding agent again was given")
+		if markErr := MarkStartOwed(a.marker(), time.Now()); markErr != nil {
+			err = errors.Join(err, markErr)
+		}
+
+		return err
 	}
 
 	err = a.Restart(ctx)
