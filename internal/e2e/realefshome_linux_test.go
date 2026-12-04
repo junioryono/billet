@@ -504,7 +504,7 @@ func restartNodeUnderAWriter(t *testing.T, s *stack, env realWorkspaceHost, sh *
 	progress := func(sh *homeShell) int {
 		t.Helper()
 
-		out, status := sh.run(t, "wc -l < /tmp/w.progress 2>/dev/null || echo 0")
+		out, status := sh.run(t, "cat /tmp/w.progress 2>/dev/null | wc -l")
 		n, err := strconv.Atoi(strings.TrimSpace(out))
 		if status != "0" || err != nil {
 			t.Fatalf("read the writer's progress (%s): %q", status, out)
