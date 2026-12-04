@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -838,6 +840,56 @@ func TestAGoldenReadRevokesItsTokenWhenCancelled(t *testing.T) {
 	if revoked := g.revoked(); len(revoked) != 1 || revoked[0] != mintedTok+"_build" {
 		t.Errorf("a cancelled read revoked %v, want the build token", revoked)
 	}
+
+	// AND ONE WHOSE ANSWER WAS TAKEN WHOLE BEFORE ITS CALLER GAVE UP, which a client may do
+	// before it sees the cancellation: still no answer, and its token still revoked.
+	g, w = newGoldenRepo(t)
+
+	taken, cancelTaken := context.WithCancel(t.Context())
+	defer cancelTaken()
+
+	w.client = &http.Client{Transport: takeThenCancel{next: w.client.Transport, cancel: cancelTaken}}
+
+	if got, err := w.ReadGoldenFile(taken, "acme/widgets", "main", ".billet/golden.yaml"); !errors.Is(err,
+		context.Canceled) || got.Found {
+		t.Errorf("a read whose caller gave up after its answer came: %+v, %v, want the caller's cancellation", got, err)
+	}
+
+	if revoked := g.revoked(); len(revoked) != 1 || revoked[0] != mintedTok+"_build" {
+		t.Errorf("a read cancelled after its answer revoked %v, want the build token", revoked)
+	}
+}
+
+// takeThenCancel reads a contents answer whole, then cancels its caller, then hands the
+// answer on: a client that took GitHub's answer before it saw the cancellation.
+type takeThenCancel struct {
+	next   http.RoundTripper
+	cancel context.CancelFunc
+}
+
+func (c takeThenCancel) RoundTrip(r *http.Request) (*http.Response, error) {
+	next := c.next
+	if next == nil {
+		next = http.DefaultTransport
+	}
+
+	resp, err := next.RoundTrip(r)
+	if err != nil || !strings.Contains(r.URL.Path, "/contents/") {
+		return resp, err
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if err != nil {
+		return nil, err
+	}
+
+	c.cancel()
+
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+
+	return resp, nil
 }
 
 // wholeFile is the contents API's answer for an 11-byte declaration, whole, with extra
