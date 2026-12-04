@@ -41,8 +41,9 @@ type fakeDocker struct {
 	listErr     error
 	listErrFrom int
 	lists       int
-	// stuck leaves Remove's containers where they are.
-	stuck bool
+	// stuck leaves Remove's containers where they are; alsoRemoves is what else Remove takes.
+	stuck       bool
+	alsoRemoves []string
 }
 
 func (d *fakeDocker) record(e string) {
@@ -88,7 +89,8 @@ func (d *fakeDocker) Remove(_ context.Context, services []string) error {
 	defer d.mu.Unlock()
 
 	if !d.stuck {
-		d.held = slices.DeleteFunc(d.held, func(c Container) bool { return slices.Contains(services, c.Service) })
+		gone := append(slices.Clone(services), d.alsoRemoves...)
+		d.held = slices.DeleteFunc(d.held, func(c Container) bool { return slices.Contains(gone, c.Service) })
 	}
 
 	return nil
@@ -225,6 +227,12 @@ func TestWhatAGoldenMayNotCarryRefusesIt(t *testing.T) {
 		"a stack never healthy": {func(g *stackGuest) {
 			g.probe = false
 		}, guesthold.RefusedTimedOut},
+		"a warm service whose own healthcheck never passes": {warm(func(c *Container) {
+			c.Health = "starting"
+		}), guesthold.RefusedTimedOut},
+		"a warm service gone by the last look": {func(g *stackGuest) {
+			g.docker.alsoRemoves = []string{"db"}
+		}, guesthold.RefusedUnhealthy},
 		"dockerd unread at the last look": {func(g *stackGuest) {
 			g.docker.listErr, g.docker.listErrFrom = errors.New("dockerd"), 4
 		}, guesthold.RefusedBuild},

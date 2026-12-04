@@ -3,6 +3,7 @@ package guest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -140,15 +142,47 @@ func TestACommandTheStackRunsEndsAtItsBound(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
 
+	dir := t.TempDir()
 	started := time.Now()
 
-	_, err := runBounded(ctx, t.TempDir(), nil, nil, "/bin/sh", "-c", `trap "" TERM; (sleep 300) & sleep 300`)
+	_, err := runBounded(ctx, dir, nil, nil, "/bin/sh", "-c",
+		`trap "" TERM; sleep 300 & echo $! >grandchild; wait`)
 	if err == nil {
 		t.Fatal("a command past its bound answered no error")
 	}
 
-	if took := time.Since(started); took > 10*time.Second {
+	// AT ONCE, NOT AFTER THE WAIT'S OWN DELAY, which would end it without its group.
+	if took := time.Since(started); took > 3*time.Second {
 		t.Errorf("a command past its bound held the build %s", took)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, "grandchild"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// AND ITS GROUP WITH IT: the child it started is gone too.
+	gone := false
+
+	for range 20 {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			gone = true
+
+			break
+		}
+
+		time.Sleep(100 * time.Millisecond) //nolint:forbidigo // the kernel reaps the group on its own clock
+	}
+
+	if !gone {
+		_ = syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck // the test's own leftover
+
+		t.Error("a command past its bound left the child it started running")
 	}
 
 	if out, err := runBounded(t.Context(), t.TempDir(), nil, nil, "/bin/sh", "-c", "printf answered"); err != nil ||
