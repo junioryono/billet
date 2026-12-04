@@ -49,7 +49,7 @@
       flock() {
           printf '%s\n' "$*" >>"${LOCAL}/flocks"
           if [ -e "${LOCAL}/locked" ]; then return 1; fi
-          shift 2
+          shift 3
           "$@"
       }
       # EVERY BOUND IS RECORDED, so the driver can hold each to its kill.
@@ -83,7 +83,7 @@
                   return 1
               fi
               ;;
-          "billet drive wear"*) if [ -e "${LOCAL}/wearmailfail" ]; then cat >/dev/null; return 1; fi ;;
+          "billet drive wear"*) if [ -e "${LOCAL}/wearmailfail" ]; then cat >/dev/null; return 75; fi ;;
           esac
           printf '%s\n' "${subject}" >>"${MAILLOG}"
           cat >>"${MAILLOG}.body"
@@ -291,7 +291,7 @@
       if [ ! -s "${LOCAL}/timeouts" ] || grep -v '^-k 10 ' "${LOCAL}/timeouts"; then
           echo 'a bound above has no kill, or nothing was bounded' >&2; exit 1
       fi
-      for bounded in "-k 10 60 flock -n ${root}/at80/.smartctl.nvme0.lock smartctl --json=c -a /dev/nvme0" \
+      for bounded in "-k 10 60 flock -n -F ${root}/at80/.smartctl.nvme0.lock smartctl --json=c -a /dev/nvme0" \
           '-k 10 120 ceph --connect-timeout 60 device ls --format json' \
           '-k 10 120 ceph --connect-timeout 60 health detail'; do
           if ! grep -qxF -- "${bounded}" "${LOCAL}/timeouts"; then echo "nothing ran as timeout ${bounded}" >&2; exit 1; fi
@@ -345,10 +345,12 @@
       smart nvme1 LOCALFIVE 93 0
       touch "${LOCAL}/wearmailfail"
       run_status=0
-      sh "${root}/at80.sh" 2>/dev/null || run_status=$?
+      sh "${root}/at80.sh" 2>"${root}/wearmail.err" || run_status=$?
       rm -f "${LOCAL}/wearmailfail"
-      if [ "${run_status}" != 1 ] || [ "$(wears)" != 15 ] || ! cmp -s "${root}/wear.last.before" "${root}/at80/wear.last"; then
-          echo "a failed wear mail exited ${run_status} with $(wears) [$(worn_state)]" >&2; exit 1
+      # THE RUN FAILS AS ITSELF, once done, never with the mail's own status mid-run.
+      if [ "${run_status}" != 1 ] || [ "$(wears)" != 15 ] || ! cmp -s "${root}/wear.last.before" "${root}/at80/wear.last" ||
+          ! grep -q 'the drive wear mail could not be sent' "${root}/wearmail.err"; then
+          echo "a failed wear mail exited ${run_status} with $(wears) [$(worn_state)]: $(cat "${root}/wearmail.err")" >&2; exit 1
       fi
       step "so the next run sends the wear mail that failed" at80 "${ok}" "${worn}" 16 6 "Samsung_SSD_990_PRO_4TB_LOCALFIVE ${local_id} ${osd_id} "
       # MANY DRIVES AT ONCE, one of them worn and failing, are counted once each.

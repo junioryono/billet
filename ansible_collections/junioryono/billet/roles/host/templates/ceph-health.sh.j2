@@ -40,11 +40,11 @@ trap 'rm -f "${health_out}"; exit 1' HUP INT TERM
 if ! timeout -k 10 120 ceph --connect-timeout 60 health detail >"${health_out}" 2>&1; then
     status=ERROR
 fi
-if [ "$(wc -c <"${health_out}")" -gt 1048576 ]; then
+# READ ONCE, BOUNDED: a writer left holding the file cannot grow what is read, and an
+# answer past the bound, or one that cannot be read, is no health report.
+if ! detail=$(head -c 1048577 "${health_out}") || [ "$(printf '%s' "${detail}" | wc -c)" -gt 1048576 ]; then
     status=ERROR
-    detail="ceph health detail answered more than 1 MiB"
-else
-    detail=$(cat "${health_out}")
+    detail="ceph health detail answered more than 1 MiB, or nothing readable"
 fi
 rm -f "${health_out}"
 trap - EXIT HUP INT TERM
@@ -197,7 +197,9 @@ if [ "${wear_alert}" -gt 0 ]; then
     # uninterruptible wait outlives even timeout's kill, whose last signal goes to its
     # own process group, timeout included; so each runs holding its controller's lock,
     # which it keeps while the kernel keeps it, and a later run that finds the lock
-    # held reads that drive as unread (flock -n exits 1) rather than starting another. MEASURED with smartmontools 7.5 on
+    # held reads that drive as unread (flock -n exits 1) rather than starting another.
+    # flock -F becomes smartctl rather than forking it, so timeout's signals reach
+    # smartctl itself, never only a wrapper that dies and leaves it running. MEASURED with smartmontools 7.5 on
     # Ubuntu 26.04 (2026-12-04): a drive it reads exits 0 with
     # nvme_smart_health_information_log in its JSON, a virtual one (EBS) included,
     # whose log reads all zeros; a device it cannot open exits 2 with no log.
@@ -210,7 +212,7 @@ if [ "${wear_alert}" -gt 0 ]; then
         '' | *[!0-9]*) continue ;;
         esac
         smart_status=0
-        timeout -k 10 60 flock -n "${state_dir}/.smartctl.${name}.lock" smartctl --json=c -a "/dev/${name}" >"${wear_dir}/local.${name}" 2>/dev/null || smart_status=$?
+        timeout -k 10 60 flock -n -F "${state_dir}/.smartctl.${name}.lock" smartctl --json=c -a "/dev/${name}" >"${wear_dir}/local.${name}" 2>/dev/null || smart_status=$?
         printf '%s\n' "${smart_status}" >"${wear_dir}/local.${name}.status"
     done
     # CEPH'S LIST ONLY FROM A CLUSTER THAT ANSWERED, and bounded whole: `device ls`

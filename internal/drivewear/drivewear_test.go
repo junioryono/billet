@@ -482,8 +482,17 @@ func TestARunTheKernelWillNotLetGoHoldsItsCommand(t *testing.T) {
 
 	// THE PROCESS RUNS UNTIL THE TEST RELEASES IT, so every assertion while it is held
 	// is made while it is held, however slowly anything runs.
-	script := `while [ ! -e "$1" ]; do sleep 0.05; done; : >"$2"`
+	// Bounded in itself too, at about ten seconds: a regression that waits for its reap
+	// fails the test rather than hanging it, and leaves no process behind.
+	script := `n=0; while [ ! -e "$1" ] && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n+1)); done; : >"$2"`
 	args := []string{"-c", script, "sh", release, marker}
+
+	// RELEASED HOWEVER THE TEST ENDS, so no process it made outlives it.
+	t.Cleanup(func() {
+		if err := os.WriteFile(release, nil, 0o600); err != nil {
+			t.Error(err)
+		}
+	})
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
@@ -501,7 +510,12 @@ func TestARunTheKernelWillNotLetGoHoldsItsCommand(t *testing.T) {
 		t.Errorf("the run was given up on after %s", took)
 	}
 
-	if _, _, err := execWith(t.Context(), nil, "sh", args...); err == nil ||
+	// ITS OWN DEADLINE, so a run started beside the first (the regression) ends rather
+	// than waiting for a release that comes only after it.
+	beside, cancelBeside := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelBeside()
+
+	if _, _, err := execWith(beside, nil, "sh", args...); err == nil ||
 		!strings.Contains(err.Error(), "earlier run has not ended") {
 		t.Fatalf("a run asked for while the first is held answered %v", err)
 	}
