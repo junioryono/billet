@@ -315,6 +315,17 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 		return got.State == workspace.GoldenPublished
 	})
 
+	// THE NODE'S FINGERPRINT FOR THE GOLDEN, which placement asks before a workspace is
+	// placed on it.
+	waitUntilWithin(t, time.Minute, "the node's fingerprint", func() bool {
+		known, err := s.alloc.NodeFingerprints(t.Context(), golden.Image)
+		if err != nil {
+			t.Fatalf("read fingerprints: %v", err)
+		}
+
+		return known[s.node] == golden.Evidence.Fingerprint
+	})
+
 	create := func(name string) (workspace.Workspace, time.Time) {
 		t.Helper()
 
