@@ -18,12 +18,15 @@ import (
 //     chain of the package's own functions;
 //   - a function (of any name) that enters, through Enter or a function that does, other
 //     than in the one shape that holds: a statement of the function's own body,
-//     `x, ok := enter(t)`, followed at once by `if !ok { ...; return ... }`, so the outer
-//     run, whose test the inner run has already run, returns rather than going on beside the
-//     node; and with no other call that enters anywhere in it;
-//   - a function that, before that statement, changes the host: it calls something that
-//     runs a command, writes, makes or removes a file, or makes a system call other than a
-//     read, directly or through the package's own functions.
+//     `x, ok := enter(t)`, followed at once by `if !ok { return ... }` (or the two on one
+//     `if` statement), the branch one return of no call whose last value, where the function
+//     answers one, is false, so the outer run, whose test the inner run has already run,
+//     returns rather than going on beside the node; and with no other call that enters
+//     anywhere in it;
+//   - a function that, before that statement, calls anything not known to leave the host
+//     alone: only the test's own skips, logs and temporary directory, reads of the
+//     environment, a file's status and an executable's path, pure packages' functions, a
+//     configuration's normalisation, and the package's own functions that call no more.
 //
 // also names what enters besides Enter and the package's own functions that call it: a
 // variable an external test file sets to one (a package realsandbox imports cannot import it
@@ -35,10 +38,11 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 	}
 
 	funcs := map[string]*ast.FuncDecl{}
+	pkgs := map[string]bool{}
 	fset := token.NewFileSet()
 
 	for _, path := range paths {
-		src, err := os.ReadFile(path) //nolint:gosec // G304: a test file of the package under test
+		src, err := os.ReadFile(path)
 		if err != nil {
 			return nil, err
 		}
@@ -46,6 +50,10 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 		file, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
 		if err != nil {
 			return nil, err
+		}
+
+		for _, imp := range file.Imports {
+			pkgs[importName(imp)] = true
 		}
 
 		for _, decl := range file.Decls {
@@ -65,14 +73,14 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 		enters[name] = true
 	}
 
-	changes := closure(calls, changesTheHost)
+	quiet := quietFuncs(calls, enters, pkgs)
 
 	var found []string
 
 	for name, fn := range funcs {
 		switch {
 		case enters[name]:
-			if why := badEntry(fset, fn, enters, changes); why != "" {
+			if why := badEntry(fset, fn, enters, quiet, pkgs); why != "" {
 				found = append(found, name+": "+why)
 			}
 		case strings.HasPrefix(name, prefix):
@@ -83,6 +91,17 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 	slices.Sort(found)
 
 	return found, nil
+}
+
+// importName is the name a file calls an import by.
+func importName(imp *ast.ImportSpec) string {
+	if imp.Name != nil {
+		return imp.Name.Name
+	}
+
+	path := strings.Trim(imp.Path.Value, `"`)
+
+	return path[strings.LastIndex(path, "/")+1:]
 }
 
 // calledIn is every call's function in node, as written, closures' included.
@@ -118,8 +137,31 @@ func closure(calls map[string][]string, base func(string) bool) map[string]bool 
 	return in
 }
 
+// quietFuncs is every function of calls that enters nothing and calls only what leaves the
+// host alone (quietCall) or another of these: every function, less each found to call
+// anything else, to a fixed point.
+func quietFuncs(calls map[string][]string, enters, pkgs map[string]bool) map[string]bool {
+	quiet := map[string]bool{}
+
+	for name := range calls {
+		quiet[name] = !enters[name]
+	}
+
+	for changed := true; changed; {
+		changed = false
+
+		for name, called := range calls {
+			if quiet[name] && slices.ContainsFunc(called, func(c string) bool { return !quietCall(c, pkgs) && !quiet[c] }) {
+				quiet[name], changed = false, true
+			}
+		}
+	}
+
+	return quiet
+}
+
 // badEntry is why fn, which enters, does not enter in the one shape that holds, or "".
-func badEntry(fset *token.FileSet, fn *ast.FuncDecl, enters, changes map[string]bool) string {
+func badEntry(fset *token.FileSet, fn *ast.FuncDecl, enters, quiet, pkgs map[string]bool) string {
 	line := func(n ast.Node) int { return fset.Position(n.Pos()).Line }
 
 	entering := func(n ast.Node) bool {
@@ -140,58 +182,68 @@ func badEntry(fset *token.FileSet, fn *ast.FuncDecl, enters, changes map[string]
 
 	stmts := fn.Body.List
 
-	// THE FIRST STATEMENT OF ITS OWN BODY THAT ENTERS: fn enters, so one does.
+	// THE FIRST STATEMENT OF ITS OWN BODY THAT ENTERS; none where fn is only named like a way in.
 	at := slices.IndexFunc(stmts, func(s ast.Stmt) bool { return entering(s) })
+	if at < 0 {
+		return "is named as a way in, and enters in no statement of its own body"
+	}
+
+	var next int
 
 	// `if x, ok := enter(t); !ok { return }`, the same shape on one statement.
-	if branch, isIf := stmts[at].(*ast.IfStmt); isIf && branch.Init != nil {
-		if ok := enteredOK(branch.Init, enters); ok != "" && returnsUnless(&ast.IfStmt{Cond: branch.Cond,
-			Body: branch.Body, Else: branch.Else}, ok) && !entering(branch.Body) && !entering(branch.Cond) {
-			return afterEntry(stmts, at, entering, changes, line)
-		}
-	}
-
-	ok := enteredOK(stmts[at], enters)
-	if ok == "" {
-		if !directCall(stmts[at]) {
-			return fmt.Sprintf("enters inside a branch, a loop or a closure at line %d, not as a statement of its "+
-				"own body", line(stmts[at]))
+	if branch, isIf := stmts[at].(*ast.IfStmt); isIf && branch.Init != nil && enteredOK(branch.Init, enters) != "" {
+		ok := enteredOK(branch.Init, enters)
+		if branch.Else != nil || !returnsUnless(fn, branch.Cond, branch.Body, ok) {
+			return fmt.Sprintf("does not return false at once when %s is false after it enters, at line %d", ok,
+				line(stmts[at]))
 		}
 
-		return fmt.Sprintf("enters at line %d other than as `x, ok := enter(t)`", line(stmts[at]))
+		next = at
+	} else {
+		ok := enteredOK(stmts[at], enters)
+		if ok == "" {
+			if !directCall(stmts[at]) {
+				return fmt.Sprintf("enters inside a branch, a loop or a closure at line %d, not as a statement of "+
+					"its own body", line(stmts[at]))
+			}
+
+			return fmt.Sprintf("enters at line %d other than as `x, ok := enter(t)`", line(stmts[at]))
+		}
+
+		branch, isIf := stmts[at+1].(*ast.IfStmt)
+		if at+1 >= len(stmts) || !isIf || branch.Init != nil || branch.Else != nil ||
+			!returnsUnless(fn, branch.Cond, branch.Body, ok) {
+			return fmt.Sprintf("does not return false at once when %s is false after it enters", ok)
+		}
+
+		next = at + 1
 	}
 
-	if at+1 >= len(stmts) || !returnsUnless(stmts[at+1], ok) {
-		return fmt.Sprintf("does not return at once when %s is false after it enters", ok)
-	}
-
-	return afterEntry(stmts, at+1, entering, changes, line)
-}
-
-// afterEntry is why a body whose entry is stmts up to at, well formed, still does not hold: a
-// statement after it that enters again, or one before the entry that changes the host.
-func afterEntry(stmts []ast.Stmt, at int, entering func(ast.Node) bool, changes map[string]bool,
-	line func(ast.Node) int,
-) string {
-	for _, s := range stmts[at+1:] {
+	for _, s := range stmts[next+1:] {
 		if entering(s) {
 			return fmt.Sprintf("enters again at line %d", line(s))
 		}
 	}
 
 	for _, s := range stmts[:at] {
-		if entering(s) {
-			continue
-		}
-
 		for _, c := range calledIn(s) {
-			if changesTheHost(c) || changes[c] {
-				return fmt.Sprintf("changes the host before it enters: %s at line %d", c, line(s))
+			if !quietCall(c, pkgs) && !quiet[c] {
+				return fmt.Sprintf("calls %s at line %d before it enters, which is not known to leave the host alone",
+					displayed(c), line(s))
 			}
 		}
 	}
 
 	return ""
+}
+
+// displayed is a call's function as a finding names it.
+func displayed(c string) string {
+	if c == "" {
+		return "a function value"
+	}
+
+	return c
 }
 
 // enteredOK is the name the boolean of an entering statement is given, `x, ok := enter(t)`
@@ -240,14 +292,11 @@ func isCallExpr(e ast.Expr) bool {
 	return isCall
 }
 
-// returnsUnless says s is `if !ok { ...; return ... }`, with no else.
-func returnsUnless(s ast.Stmt, ok string) bool {
-	branch, isIf := s.(*ast.IfStmt)
-	if !isIf || branch.Init != nil || branch.Else != nil || len(branch.Body.List) == 0 {
-		return false
-	}
-
-	not, isUnary := branch.Cond.(*ast.UnaryExpr)
+// returnsUnless says cond is `!ok` and body is one return of no call, whose last value is
+// false where fn answers a bool last; a function answering values but no bool last refuses,
+// since its caller has nothing to return on.
+func returnsUnless(fn *ast.FuncDecl, cond ast.Expr, body *ast.BlockStmt, ok string) bool {
+	not, isUnary := cond.(*ast.UnaryExpr)
 	if !isUnary || not.Op != token.NOT {
 		return false
 	}
@@ -256,42 +305,54 @@ func returnsUnless(s ast.Stmt, ok string) bool {
 		return false
 	}
 
-	_, returns := branch.Body.List[len(branch.Body.List)-1].(*ast.ReturnStmt)
+	if len(body.List) != 1 {
+		return false
+	}
 
-	return returns
+	ret, isReturn := body.List[0].(*ast.ReturnStmt)
+	if !isReturn || slices.ContainsFunc(ret.Results, func(e ast.Expr) bool { return len(calledIn(e)) > 0 }) {
+		return false
+	}
+
+	results := fn.Type.Results
+	if results == nil || len(results.List) == 0 {
+		return len(ret.Results) == 0
+	}
+
+	last, isIdent := results.List[len(results.List)-1].Type.(*ast.Ident)
+	if !isIdent || last.Name != "bool" || len(ret.Results) == 0 {
+		return false
+	}
+
+	value, isIdent := ret.Results[len(ret.Results)-1].(*ast.Ident)
+
+	return isIdent && value.Name == "false"
 }
 
-// changesTheHost says a call's function, as written, changes the host it runs on: runs a
-// command, writes, makes, moves or removes a file or its mode, or makes a system call other
-// than a read. Calls the test's own temporary directory makes are not the host's.
-func changesTheHost(c string) bool {
-	switch c {
-	case "exec.Command", "exec.CommandContext", "os.WriteFile", "os.Mkdir", "os.MkdirAll", "os.MkdirTemp",
-		"os.CreateTemp", "os.Create", "os.OpenFile", "os.Remove", "os.RemoveAll", "os.Rename", "os.Symlink",
-		"os.Link", "os.Chmod", "os.Chown", "os.Lchown", "os.Chtimes", "os.Truncate":
-		return true
+// quietCall says a call's function, as written, is known to leave the host alone: the test's
+// own skips, logs and temporary directory, reads of the environment, a file's status and an
+// executable's path, pure packages' functions, a builtin, or a configuration's normalisation.
+// pkgs are the names the package's files import by, which tell a package's function from a
+// method.
+func quietCall(c string, pkgs map[string]bool) bool {
+	pkg, name, dotted := strings.Cut(c, ".")
+
+	switch {
+	case !dotted:
+		return slices.Contains([]string{"len", "cap", "append", "make", "new", "copy", "min", "max", "string", "int",
+			"int64", "uint64", "byte", "rune", "bool", "float64"}, c)
+	case pkgs[pkg]:
+		return slices.Contains([]string{"strings", "fmt", "strconv", "filepath", "path", "errors", "slices", "maps",
+			"netip", "regexp", "bytes", "sort", "unicode", "math", "config"}, pkg) ||
+			slices.Contains([]string{"os.Getenv", "os.LookupEnv", "os.Stat", "os.Lstat", "os.Geteuid", "os.Getuid",
+				"os.Getpid", "exec.LookPath", "user.Lookup"}, c)
+	case pkg == "t" || pkg == "tb":
+		return slices.Contains([]string{"Helper", "Skip", "Skipf", "SkipNow", "Log", "Logf", "Fatal", "Fatalf",
+			"Error", "Errorf", "Name", "TempDir", "Context", "Setenv", "Deadline", "Failed", "Skipped"}, name)
 	}
 
-	pkg, name, ok := strings.Cut(c, ".")
-	if !ok || (pkg != "syscall" && pkg != "unix") {
-		return false
-	}
-
-	for _, read := range []string{"Stat", "Lstat", "Fstat", "Statfs", "Fstatfs", "Statx", "Get", "Uname", "Access",
-		"Faccessat", "Readlink", "Sysinfo"} {
-		if strings.HasPrefix(name, read) {
-			return false
-		}
-	}
-
-	// A TYPE'S CONVERSION is written as a call too (syscall.Signal(9)), and is no system call.
-	switch name {
-	case "Signal", "WaitStatus", "Errno":
-		return false
-	}
-
-	return name != "" && name[0] >= 'A' && name[0] <= 'Z'
-
+	// A METHOD OF A VALUE: only a configuration's normalisation is known to touch nothing.
+	return name == "Normalize"
 }
 
 // callee is a call's function as written: a name, or a package's name and a name.

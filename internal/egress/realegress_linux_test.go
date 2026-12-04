@@ -47,7 +47,7 @@ var (
 // enterRealHost skips unless asked, as root, with nft and ip; and there runs the test in a
 // sandbox of its own (#1299), answering its tag, and false in the outer run, whose caller
 // returns at once: its test has run inside, and passed, failed or skipped there.
-func enterRealHost(t *testing.T) (string, bool) {
+func enterRealHost(t *testing.T) (string, bool) { //nolint:unparam // the tag keeps the shape realsandbox.Unsandboxed holds a way in to
 	t.Helper()
 
 	if os.Getenv(realEgressEnv) == "" {
@@ -293,24 +293,27 @@ func newRealNetworkWith(t *testing.T, kind Kind, gatewayResolver bool) *realNetw
 	// gateway's address over it, so every name would time out as if the rules had dropped it.
 	sh(t, "ip", "link", "set", "lo", "up")
 
-	clearOut := func() {
-		for _, args := range [][]string{
-			{"ip", "netns", "del", n.guestNS}, {"ip", "netns", "del", n.netNS},
-			{"ip", "link", "del", n.network}, {"ip", "link", "del", n.iface}, {"ip", "link", "del", uplink},
-		} {
-			takeAway(args...)
+	// EACH NAME TAKEN AWAY ONLY ONCE THIS RUN HAS MADE IT: an add refused because the name is
+	// held fails here, and leaves what holds it alone.
+	made := func(args ...string) {
+		t.Helper()
+		sh(t, args...)
+
+		gone := []string{"ip", "netns", "del", args[len(args)-1]}
+		if args[1] == "link" {
+			gone = []string{"ip", "link", "del", args[3]}
 		}
+
+		t.Cleanup(func() { takeAway(gone...) })
 	}
 
-	t.Cleanup(clearOut)
-
-	sh(t, "ip", "netns", "add", n.guestNS)
-	sh(t, "ip", "netns", "add", n.netNS)
-	sh(t, "ip", "link", "add", n.iface, "type", "veth", "peer", "name", "eth0", "netns", n.guestNS)
+	made("ip", "netns", "add", n.guestNS)
+	made("ip", "netns", "add", n.netNS)
+	made("ip", "link", "add", n.iface, "type", "veth", "peer", "name", "eth0", "netns", n.guestNS)
 	sh(t, "ip", "link", "set", n.iface, "up")
 
 	if kind == BridgePort {
-		sh(t, "ip", "link", "add", n.network, "type", "bridge")
+		made("ip", "link", "add", n.network, "type", "bridge")
 		sh(t, "ip", "addr", "add", n.gateway.String()+"/24", "dev", n.network)
 		sh(t, "ip", "link", "set", n.network, "up")
 		sh(t, "ip", "link", "set", n.iface, "master", n.network)
@@ -329,7 +332,7 @@ func newRealNetworkWith(t *testing.T, kind Kind, gatewayResolver bool) *realNetw
 	// locally where the guard would judge it.
 	wide := map[Kind]string{BridgePort: "192.0.2", Routed: "192.0.3"}[kind]
 
-	sh(t, "ip", "link", "add", uplink, "type", "veth", "peer", "name", wan, "netns", n.netNS)
+	made("ip", "link", "add", uplink, "type", "veth", "peer", "name", wan, "netns", n.netNS)
 	sh(t, "ip", "addr", "add", wide+".1/24", "dev", uplink)
 	sh(t, "ip", "link", "set", uplink, "up")
 	sh(t, "ip", "-n", n.netNS, "addr", "add", wide+".2/24", "dev", wan)
@@ -1013,15 +1016,12 @@ func (n *realNetwork) addPeer() aPeer {
 
 	p := aPeer{ns: "egress-peer-" + n.tag, iface: "ep" + n.tag, addr: netip.MustParseAddr("172.31.91.3")}
 
-	clearOut := func() {
-		takeAway("ip", "netns", "del", p.ns)
-		takeAway("ip", "link", "del", p.iface)
-	}
-
-	n.t.Cleanup(clearOut)
-
+	// EACH NAME TAKEN AWAY ONLY ONCE THIS RUN HAS MADE IT.
 	sh(n.t, "ip", "netns", "add", p.ns)
+	n.t.Cleanup(func() { takeAway("ip", "netns", "del", p.ns) })
+
 	sh(n.t, "ip", "link", "add", p.iface, "type", "veth", "peer", "name", "eth0", "netns", p.ns)
+	n.t.Cleanup(func() { takeAway("ip", "link", "del", p.iface) })
 	sh(n.t, "ip", "link", "set", p.iface, "master", n.network)
 	sh(n.t, "ip", "link", "set", p.iface, "up")
 	sh(n.t, "ip", "-n", p.ns, "addr", "add", p.addr.String()+"/24", "dev", "eth0")

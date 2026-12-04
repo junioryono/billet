@@ -4,10 +4,12 @@ package realsandbox
 
 import (
 	"debug/elf"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"syscall"
 	"testing"
@@ -223,11 +225,80 @@ func TestRealSandboxCarriesItsOutcome(t *testing.T) {
 		t.Skipf("skipping inside %s, as asked", s.Name)
 	case "hang":
 		time.Sleep(time.Hour)
+	case "norecord":
+		// A CLEAN EXIT THAT RUNS NO CLEANUP, so nothing is recorded.
+		os.Exit(0)
 	case "subtests":
 		for _, name := range []string{"a", "b"} {
 			t.Run(name, func(t *testing.T) { t.Logf("subtest %s ran inside %s", name, s.Name) })
 		}
 	default:
-		t.Fatalf("%s=%q is none of pass, fail, skip, hang or subtests", matrixEnv, what)
+		t.Fatalf("%s=%q is none of pass, fail, skip, hang, norecord or subtests", matrixEnv, what)
+	}
+}
+
+// EACH OUTCOME IS CARRIED OUT, AND EACH SANDBOX TAKEN DOWN, driven: TestRealSandboxCarriesItsOutcome
+// run as its own process for each case, as root, and its outer result read from the line the
+// outer run writes at its start, the subtests that ran, and the namespace it named gone after.
+// Opt-in, as root: BILLET_TEST_SANDBOX_DRIVE=1. About five minutes, the hang's three of them.
+func TestRealSandboxCarriesEachOutcomeOut(t *testing.T) {
+	if os.Getenv("BILLET_TEST_SANDBOX_DRIVE") != "1" {
+		t.Skip("set BILLET_TEST_SANDBOX_DRIVE=1, as root, to drive a sandbox through each outcome")
+	}
+
+	if os.Geteuid() != 0 {
+		t.Skip("not root")
+	}
+
+	const test = "TestRealSandboxCarriesItsOutcome"
+
+	named := regexp.MustCompile(`running ` + test + ` inside (billet-selftest-[0-9a-f]{6})`)
+
+	for _, tc := range []struct {
+		what, run, timeout string
+		clean              bool
+		want, refuse       []string
+	}{
+		{"pass", "^" + test + "$", "10m", true, []string{`(?m)^--- PASS: ` + test + ` `, "passing inside"}, nil},
+		{"fail", "^" + test + "$", "10m", false, []string{`(?m)^--- FAIL: ` + test + ` `, "failing inside"}, nil},
+		{"skip", "^" + test + "$", "10m", true, []string{`(?m)^--- SKIP: ` + test + ` `, "skipping inside"},
+			[]string{`(?m)^--- PASS: ` + test + ` `}},
+		{"subtests", test + "/b", "10m", true, []string{`(?m)^--- PASS: ` + test + ` `, "subtest b ran inside"},
+			[]string{"subtest a ran inside"}},
+		{"norecord", "^" + test + "$", "10m", false, []string{`(?m)^--- FAIL: ` + test + ` `, "recorded no outcome"}, nil},
+		{"hang", "^" + test + "$", "6m", false, []string{`(?m)^--- FAIL: ` + test + ` `}, nil},
+	} {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run", tc.run, "-test.v", "-test.timeout",
+			tc.timeout)
+		cmd.Env = append(os.Environ(), matrixEnv+"="+tc.what, "BILLET_TEST_SANDBOX_DRIVE=")
+
+		out, err := cmd.CombinedOutput()
+		if (err == nil) != tc.clean {
+			t.Errorf("%s: the outer run ended %v, want a clean exit %v:\n%s", tc.what, err, tc.clean, out)
+		}
+
+		for _, want := range tc.want {
+			if !regexp.MustCompile(want).Match(out) {
+				t.Errorf("%s: the outer run's output has no %q:\n%s", tc.what, want, out)
+			}
+		}
+
+		for _, refuse := range tc.refuse {
+			if regexp.MustCompile(refuse).Match(out) {
+				t.Errorf("%s: the outer run's output has %q:\n%s", tc.what, refuse, out)
+			}
+		}
+
+		match := named.FindSubmatch(out)
+		if match == nil {
+			t.Errorf("%s: the outer run named no sandbox it ran in:\n%s", tc.what, out)
+
+			continue
+		}
+
+		if _, err := os.Lstat(filepath.Join(netnsRun, string(match[1]))); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: the sandbox %s is still named after its run, or that could not be told: %v", tc.what,
+				match[1], err)
+		}
 	}
 }

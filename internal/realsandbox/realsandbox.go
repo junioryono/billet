@@ -1,6 +1,8 @@
 package realsandbox
 
 import (
+	"errors"
+	"fmt"
 	"net/netip"
 	"regexp"
 	"strings"
@@ -143,67 +145,102 @@ func runPattern(name string) string {
 }
 
 // innerPattern is the inner run's -test.run: exactly the test named name, and below its
-// levels whatever levels the outer run's own pattern, outer, gave, so a run that selected
-// one subtest runs that one inside too.
+// levels whatever the outer run's own pattern, outer, selected there, so a run that selected
+// one subtest runs that one inside too. Each alternative of outer that matches the test's own
+// levels gives its levels past them; one that matches and gives none selects every subtest.
 func innerPattern(name, outer string) string {
-	pattern := runPattern(name)
+	anchored := runPattern(name)
+	names := strings.Split(name, "/")
 
-	levels := splitLevels(outer)
-	if depth := strings.Count(name, "/") + 1; len(levels) > depth {
-		pattern += "/" + strings.Join(levels[depth:], "/")
+	var suffixes []string
+
+	for _, alt := range splitTop(outer, '|') {
+		levels := splitTop(alt, '/')
+
+		matches := true
+
+		for i := 0; matches && i < len(levels) && i < len(names); i++ {
+			re, err := regexp.Compile(levels[i])
+			matches = err == nil && re.MatchString(names[i])
+		}
+
+		switch {
+		case !matches:
+			continue
+		case len(levels) <= len(names):
+			return anchored
+		default:
+			suffixes = append(suffixes, anchored+"/"+strings.Join(levels[len(names):], "/"))
+		}
 	}
 
-	return pattern
+	if len(suffixes) == 0 {
+		return anchored
+	}
+
+	return strings.Join(suffixes, "|")
 }
 
-// splitLevels splits a -test.run pattern into its levels as the testing package's own
-// splitter does (testing/match.go): at each slash outside brackets and parentheses, a
-// backslash taking the byte after it. A pattern with a bar at its top level is an
-// alternation of whole patterns, whose levels are not one list, so it gives none: the inner
-// run then runs every subtest of the test, as it did before levels were carried.
-func splitLevels(pattern string) []string {
+// readOutcome is the outcome an inner run recorded, from its record and the error its read
+// gave: resultPass or resultSkip, and an error for anything else (none recorded, a failure,
+// or something this package never writes).
+func readOutcome(raw []byte, readErr error) (string, error) {
+	if readErr != nil {
+		return "", fmt.Errorf("recorded no outcome (%w), so it is not known to have run", readErr)
+	}
+
+	switch outcome := string(raw); outcome {
+	case resultPass, resultSkip:
+		return outcome, nil
+	case resultFail:
+		return "", errors.New("recorded a failure")
+	default:
+		return "", fmt.Errorf("recorded %q, no outcome this package writes", outcome)
+	}
+}
+
+// splitTop splits a -test.run pattern at each sep outside brackets and parentheses, a
+// backslash taking the byte after it, as the testing package's own splitter does
+// (testing/match.go): at '|' into its alternatives, and an alternative at '/' into its levels.
+// An empty pattern has none.
+func splitTop(pattern string, sep byte) []string {
 	if pattern == "" {
 		return nil
 	}
 
-	var levels []string
+	var parts []string
 
 	brackets, parens := 0, 0
 
 	for i := 0; i < len(pattern); {
-		switch pattern[i] {
-		case '[':
+		switch c := pattern[i]; {
+		case c == '[':
 			brackets++
-		case ']':
-			if brackets--; brackets < 0 {
+		case c == ']':
+			brackets--
+			if brackets < 0 {
 				brackets = 0
 			}
-		case '(':
+		case c == '(':
 			if brackets == 0 {
 				parens++
 			}
-		case ')':
+		case c == ')':
 			if brackets == 0 {
 				parens--
 			}
-		case '\\':
+		case c == '\\':
 			i++
-		case '/':
-			if brackets == 0 && parens == 0 {
-				levels = append(levels, pattern[:i])
-				pattern = pattern[i+1:]
-				i = 0
+		case c == sep && brackets == 0 && parens == 0:
+			parts = append(parts, pattern[:i])
+			pattern = pattern[i+1:]
+			i = 0
 
-				continue
-			}
-		case '|':
-			if brackets == 0 && parens == 0 {
-				return nil
-			}
+			continue
 		}
 
 		i++
 	}
 
-	return append(levels, pattern)
+	return append(parts, pattern)
 }

@@ -294,8 +294,9 @@ func requireRealHost(t *testing.T) (realHost, bool) {
 		t.Skip("not root: the jailer chroots, mknods a device node and attaches a tap")
 	}
 
-	if err := checkKVM(); err != nil {
-		t.Skipf("no usable /dev/kvm: %v", err)
+	// ITS STATUS BEFORE THE SANDBOX, which a read alone tells; whether it opens, inside it.
+	if _, err := os.Stat("/dev/kvm"); err != nil {
+		t.Skipf("no /dev/kvm: %v", err)
 	}
 
 	image := os.Getenv("BILLET_TEST_GOLDEN_IMAGE")
@@ -323,6 +324,10 @@ func requireRealHost(t *testing.T) (realHost, bool) {
 	sandbox, ok := realsandbox.Enter(t)
 	if !ok {
 		return realHost{}, false
+	}
+
+	if err := checkKVM(); err != nil {
+		t.Skipf("no usable /dev/kvm: %v", err)
 	}
 
 	cfg.Bridge, cfg.ChrootBase = sandbox.Bridge, sandbox.ChrootBase

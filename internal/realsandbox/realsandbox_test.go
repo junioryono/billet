@@ -72,8 +72,9 @@ func TestHoldASandbox(t *testing.T) {
 
 	s := Build(t)
 
-	fmt.Printf("%s=%s\n%s=%s\n%s=%s\n%s=%s\n%s=%d\n", EnvName, s.Name, EnvBridge, s.Bridge, EnvRBD, s.RBD,
-		EnvChrootBase, s.ChrootBase, EnvJailUIDMin, s.JailUIDMin)
+	// A COMMAND RUN BY HAND HAS NO OUTER RUN TO CARRY ITS OUTCOME, so it records it nowhere.
+	fmt.Printf("%s=%s\n%s=%s\n%s=%s\n%s=%s\n%s=%d\n%s=/dev/null\n", EnvName, s.Name, EnvBridge, s.Bridge, EnvRBD,
+		s.RBD, EnvChrootBase, s.ChrootBase, EnvJailUIDMin, s.JailUIDMin, EnvResult)
 
 	ctx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -90,6 +91,15 @@ func TestUnsandboxedNamesEveryRealTestThatCouldRunBesideANode(t *testing.T) {
 	t.Parallel()
 
 	src := `package x
+
+import (
+	"os"
+	"os/exec"
+	"syscall"
+	"testing"
+
+	"github.com/junioryono/billet/internal/realsandbox"
+)
 
 func requireHost(t *testing.T) (Sandbox, bool) {
 	if os.Geteuid() != 0 {
@@ -197,12 +207,81 @@ func TestRealHookNoReturn(t *testing.T) {
 	RealSandbox(t)
 }
 func TestRealReadsBefore(t *testing.T) {
-	var st syscall.Stat_t
-	_ = syscall.Stat("/dev/kvm", &st)
-	_, _ = os.Stat("/dev/kvm")
-	_ = syscall.Signal(9)
+	if _, err := os.Stat("/dev/kvm"); err != nil {
+		t.Skipf("no kvm: %v", err)
+	}
+	if _, err := exec.LookPath("nft"); err != nil {
+		t.Skip("no nft")
+	}
 	dir := t.TempDir()
 	_ = dir
+	if skipUnlessSet(t) {
+		return
+	}
+	_, ok := requireHost(t)
+	if !ok {
+		return
+	}
+}
+func skipUnlessSet(t *testing.T) bool {
+	t.Helper()
+	return os.Getenv("X") == ""
+}
+func requireTrue(t *testing.T) (Sandbox, bool) {
+	s, ok := realsandbox.Enter(t)
+	if !ok {
+		return s, true
+	}
+	return s, true
+}
+func TestRealHelperReturnsTrue(t *testing.T) {
+	_, ok := requireTrue(t)
+	if !ok {
+		return
+	}
+}
+func requireDrops(t *testing.T) (Sandbox, bool) {
+	s, ok := realsandbox.Enter(t)
+	if !ok {
+		dropTables(t)
+		return s, false
+	}
+	return s, true
+}
+func dropTables(t *testing.T) {}
+func TestRealHelperDrops(t *testing.T) {
+	_, ok := requireDrops(t)
+	if !ok {
+		return
+	}
+}
+func requireCallInReturn(t *testing.T) (Sandbox, bool) {
+	s, ok := realsandbox.Enter(t)
+	if !ok {
+		return s, dropped(t)
+	}
+	return s, true
+}
+func dropped(t *testing.T) bool { return false }
+func TestRealHelperCallsInItsReturn(t *testing.T) {
+	_, ok := requireCallInReturn(t)
+	if !ok {
+		return
+	}
+}
+func requireNoBool(t *testing.T) Sandbox {
+	s, ok := realsandbox.Enter(t)
+	if !ok {
+		return s
+	}
+	return s
+}
+func TestRealHelperWithNoBool(t *testing.T) {
+	_ = requireNoBool(t)
+}
+func TestRealMethodBefore(t *testing.T) {
+	h := NewHost()
+	h.Prepare(t.Context())
 	_, ok := requireHost(t)
 	if !ok {
 		return
@@ -228,17 +307,23 @@ func TestRealReadsBefore(t *testing.T) {
 
 	for name, want := range map[string]string{
 		"TestRealBeside":                 "reaches no realsandbox.Enter",
-		"TestRealNoReturn":               "does not return at once",
+		"TestRealNoReturn":               "does not return false at once",
 		"TestRealIgnoresTheBoolean":      "other than as `x, ok := enter(t)`",
 		"TestRealBareCall":               "other than as `x, ok := enter(t)`",
 		"TestRealOnABranch":              "enters inside a branch, a loop or a closure",
-		"TestRealWithAnElse":             "does not return at once",
-		"TestRealSetupBefore":            "changes the host before it enters: os.MkdirAll",
-		"TestRealSetupThroughAHelper":    "changes the host before it enters: makeSomething",
+		"TestRealWithAnElse":             "does not return false at once",
+		"TestRealSetupBefore":            "calls os.MkdirAll at line",
+		"TestRealSetupThroughAHelper":    "calls makeSomething at line",
 		"TestRealEntersTwice":            "enters again",
-		"TestRealSyscallBefore":          "changes the host before it enters: syscall.Mount",
-		"TestRealOneStatementWithAnElse": "enters inside a branch, a loop or a closure",
+		"TestRealSyscallBefore":          "calls syscall.Mount at line",
+		"TestRealOneStatementWithAnElse": "does not return false at once",
 		"TestRealHookNoReturn":           "other than as `x, ok := enter(t)`",
+		"requireTrue":                    "does not return false at once",
+		"requireDrops":                   "does not return false at once",
+		"requireCallInReturn":            "does not return false at once",
+		"requireNoBool":                  "does not return false at once",
+		"TestRealMethodBefore":           "calls NewHost at line",
+		"TestRealHelperWithNoBool":       "other than as `x, ok := enter(t)`",
 	} {
 		if why, ok := named[name]; !ok || !strings.Contains(why, want) {
 			t.Errorf("Unsandboxed says of %s %q, want it named with %q", name, why, want)
@@ -256,7 +341,8 @@ func TestRealReadsBefore(t *testing.T) {
 
 // THE INNER RUN SELECTS WHAT THE OUTER RUN SELECTED below the test it runs: the outer run's
 // own -test.run levels past the test's are carried, split as the testing package splits
-// them, and an alternation carries none.
+// them, from each alternative that matches the test, and an alternative selecting the whole
+// test selects every subtest.
 func TestTheInnerRunCarriesTheOuterRunsSubtests(t *testing.T) {
 	t.Parallel()
 
@@ -269,7 +355,11 @@ func TestTheInnerRunCarriesTheOuterRunsSubtests(t *testing.T) {
 		{"TestRealA", "TestRealA/x[/]y", "^TestRealA$/x[/]y"},
 		{"TestRealA", "TestRealA/(a/b)", "^TestRealA$/(a/b)"},
 		{"TestRealA", `TestRealA/a\/b`, `^TestRealA$/a\/b`},
-		{"TestRealA", "TestRealA/a|TestRealB/b", "^TestRealA$"},
+		{"TestRealA", "TestRealA/a|TestRealB/b", "^TestRealA$/a"},
+		{"TestRealA", "TestRealA/a|TestRealA/b", "^TestRealA$/a|^TestRealA$/b"},
+		{"TestRealA", "TestRealA|TestRealA/x", "^TestRealA$"},
+		{"TestRealA", "TestRealB/x|TestRealA", "^TestRealA$"},
+		{"TestRealA", "Test(RealA|X)/y", "^TestRealA$/y"},
 		{"TestRealA/sub", "TestRealA/sub/leaf", "^TestRealA$/^sub$/leaf"},
 	} {
 		if got := innerPattern(tc.name, tc.outer); got != tc.want {
@@ -314,6 +404,31 @@ broadcast 172.31.47.255 dev enp39s0 table local proto kernel scope link src 172.
 		got := overlappingRoute(host+tc.extra, "198.19.7.5")
 		if (got != "") != tc.want {
 			t.Errorf("%s: overlappingRoute = %q, want a refusal %v", name, got, tc.want)
+		}
+	}
+}
+
+// AN OUTCOME IS CARRIED OUT ONLY AS RECORDED: a pass or a skip, and anything else, none recorded,
+// a failure or something this package never writes, is refused.
+func TestAnOutcomeIsCarriedOutOnlyAsRecorded(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		raw   string
+		err   error
+		want  string
+		fails bool
+	}{
+		{raw: resultPass, want: resultPass},
+		{raw: resultSkip, want: resultSkip},
+		{raw: resultFail, fails: true},
+		{raw: "passed", fails: true},
+		{raw: "", fails: true},
+		{err: os.ErrNotExist, fails: true},
+	} {
+		got, err := readOutcome([]byte(tc.raw), tc.err)
+		if (err != nil) != tc.fails || got != tc.want {
+			t.Errorf("readOutcome(%q, %v) = %q, %v, want %q and a refusal %v", tc.raw, tc.err, got, err, tc.want, tc.fails)
 		}
 	}
 }

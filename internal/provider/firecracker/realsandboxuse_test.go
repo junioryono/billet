@@ -17,8 +17,6 @@ func TestEveryRealTestRunsInASandbox(t *testing.T) {
 
 	// Each makes no Firecracker guest on a node's bridge, and says why here.
 	apart := []string{
-		// A namespace of its own, made and thrown away, and no guest.
-		"TestRealWorkspaceNetworks",
 		// Instances as transient services or containers with set CPUs, no microVM.
 		"TestRealVirtualizationCost",
 	}
