@@ -449,8 +449,10 @@ func outerStreams() streams {
 // orphaned group is answered EIO), and a run started by `timeout` without --foreground is in
 // such a group, as is one a person put in the background meanwhile. The write-back after the
 // inner run stopped the outer run there, past its own timeout, with its sandbox never taken
-// down (measured 2026-12-04). There, the terminal is the foreground job's to restore. A move
-// to the background between the second asking and the write is not closed.
+// down (measured 2026-12-04). There, the terminal is the foreground job's to restore. A
+// terminal that was this run's controlling one when its settings were read and is no longer
+// may be another session's by then, and is left too. A move to the background between the
+// second asking and the write is not closed.
 func keepTerminal(t *testing.T, in *os.File) func() {
 	t.Helper()
 
@@ -458,7 +460,8 @@ func keepTerminal(t *testing.T, in *os.File) func() {
 		return nil
 	}
 
-	if inTheBackground(int(in.Fd())) {
+	kept := jobOf(int(in.Fd()))
+	if kept.background {
 		t.Logf("realsandbox: this run is not in its terminal's foreground, so the terminal's " +
 			"settings are left to the foreground job")
 
@@ -471,7 +474,7 @@ func keepTerminal(t *testing.T, in *os.File) func() {
 	}
 
 	return func() {
-		if inTheBackground(int(in.Fd())) {
+		if now := jobOf(int(in.Fd())); now.background || kept.controlling && !now.controlling {
 			t.Logf("realsandbox: this run is no longer in its terminal's foreground, so the " +
 				"terminal's settings are left to the foreground job")
 
@@ -504,22 +507,33 @@ func wireStreams(cmd *exec.Cmd, std streams, output io.Writer) {
 	cmd.Stdout, cmd.Stderr = output, output
 }
 
-// inTheBackground says whether fd, a terminal, is this process's controlling terminal with
-// another group in its foreground: what a write of its settings would be stopped for. A
-// terminal that is not the controlling one (ENOTTY) holds no job control over this process.
-// Could-not-tell answers yes, so nothing is written, and so does a foreground group the
-// kernel names as none of this PID namespace's (0).
-func inTheBackground(fd int) bool {
+// terminalJob is a terminal as job control sees this process: whether it is this process's
+// controlling terminal, and whether another group is in its foreground, which is what a write
+// of its settings would be stopped for.
+type terminalJob struct {
+	controlling, background bool
+}
+
+// jobOf reads fd, a terminal, as job control sees this process.
+func jobOf(fd int) terminalJob {
 	foreground, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP)
 
+	return judgeJob(foreground, err, unix.Getpgrp())
+}
+
+// judgeJob is jobOf's answer from what TIOCGPGRP said and this process's group. A terminal
+// that is not the controlling one (ENOTTY) holds no job control over this process.
+// Could-not-tell is the background, so nothing is written, and so is a foreground group the
+// kernel names as none of this PID namespace's (0).
+func judgeJob(foreground int, err error, own int) terminalJob {
 	switch {
 	case errors.Is(err, unix.ENOTTY):
-		return false
+		return terminalJob{}
 	case err != nil, foreground <= 0:
-		return true
+		return terminalJob{controlling: true, background: true}
 	}
 
-	return foreground != unix.Getpgrp()
+	return terminalJob{controlling: true, background: foreground != own}
 }
 
 // isTerminal says whether f is a terminal.
