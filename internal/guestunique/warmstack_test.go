@@ -563,6 +563,10 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 			`"],"health":{"kind":"http","url":""}}}}`,
 		"a service's field unknown": `{"project":"app","services":{"db":{"containers":["` + dbID + `"]` + compose +
 			`,"extra":1}}}`,
+		"a check's field in another case": `{"project":"app","services":{"db":{"containers":["` + dbID +
+			`"],"health":{"kind":"tcp","Kind":"compose"}}}}`,
+		"a service's field in another case": `{"project":"app","services":{"db":{"Containers":["` + dbID + `"]` +
+			compose + `}}}`,
 		"a check's field named twice, the first null": `{"project":"app","services":{"db":{"containers":["` +
 			dbID + `"],"health":{"kind":null,"kind":"compose"}}}}`,
 		"a check's field written null": `{"project":"app","services":{"db":{"containers":["` + dbID +

@@ -1114,6 +1114,8 @@ type fakeHold struct {
 	// claim, while any is left.
 	dropClaims int
 	nextClaims []string
+	// onClaim runs as a claim is asked, before it is answered.
+	onClaim func(instance string)
 }
 
 // restored is a snapshot loaded into instance's VMM: a guest at its hold again, held
@@ -1239,7 +1241,13 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 			if len(f.nextClaims) > 0 {
 				claim, f.nextClaims = f.nextClaims[0], f.nextClaims[1:]
 			}
+
+			onClaim := f.onClaim
 			f.mu.Unlock()
+
+			if onClaim != nil {
+				onClaim(instance)
+			}
 
 			f.record("claim " + instance)
 

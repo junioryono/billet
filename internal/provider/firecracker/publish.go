@@ -296,8 +296,15 @@ func (p *Provider) capture(ctx context.Context, id, snapshot, scope string, app 
 	// the snapshot holds, and a guest that no longer claims the build is never paused.
 	if app != nil {
 		if err := p.askHold(ctx, id, holdRecheck, holdExchange, claimsApplication(*app)); err != nil {
-			return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: %w: %s no longer answers at its hold: %w",
-				errNeverHeld, id, err)
+			err = fmt.Errorf("firecracker: %w: %s no longer answers at its hold: %w", errNeverHeld, id, err)
+
+			// NOTHING CREATED, SO NOTHING RECORDED: the generation this attempt named is
+			// forgotten, so a guest that recovers is not left past its attempts.
+			if forgetErr := p.forgetCaptureGeneration(j, res, generation); forgetErr != nil {
+				return provider.SnapshotEvidence{}, errors.Join(err, forgetErr)
+			}
+
+			return provider.SnapshotEvidence{}, err
 		}
 	}
 

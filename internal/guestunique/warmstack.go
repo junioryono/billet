@@ -89,6 +89,12 @@ func (s *warmServices) UnmarshalJSON(raw []byte) error {
 		KeepProcess bool            `json:"keep_process,omitempty"`
 	}
 
+	// EACH KEY ONCE AND AS ITS WRITER SPELLS IT: a decoder matches a field's name whatever
+	// its case, and keeps the last of two.
+	if err := keysOnce(raw, "containers", "health", "keep_process"); err != nil {
+		return err
+	}
+
 	if err := strictJSON(raw, &read); err != nil {
 		return err
 	}
@@ -98,8 +104,7 @@ func (s *warmServices) UnmarshalJSON(raw []byte) error {
 		return err
 	}
 
-	// EACH KEY ONCE, before a map keeps the last of two.
-	if err := keysOnce(read.Health); err != nil {
+	if err := keysOnce(read.Health, "kind", "url", "port", "code"); err != nil {
 		return err
 	}
 
@@ -119,12 +124,13 @@ func (s *warmServices) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
-// keysOnce refuses a JSON object that names a key twice, which a decoder reads as its last.
-func keysOnce(raw []byte) error {
+// keysOnce refuses a JSON object that names a key twice, which a decoder reads as its last,
+// or a key not spelled exactly as one of names, which a decoder matches whatever its case.
+func keysOnce(raw []byte, names ...string) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 
 	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
-		return errors.New("a warm service's check is not an object")
+		return errors.New("a warm service's record is not an object")
 	}
 
 	seen := map[string]bool{}
@@ -136,8 +142,8 @@ func keysOnce(raw []byte) error {
 		}
 
 		name, ok := key.(string)
-		if !ok || seen[name] {
-			return errors.New("a warm service's check names a field twice")
+		if !ok || seen[name] || !slices.Contains(names, name) {
+			return errors.New("a warm service's record names a field twice, or one it has not")
 		}
 
 		seen[name] = true
