@@ -339,8 +339,21 @@ func TestRealRootPoolKeepsRootDisksLocalAndFallsBackToCeph(t *testing.T) {
 		t.Errorf("%s, launched on the pool, has an image in the cache pool", onPool)
 	}
 
-	if grew := writeSectors(t, env.data) - written; grew <= 0 {
-		t.Errorf("the pool's data device took no writes for %s's launch", onPool)
+	// THE GUEST'S OWN WRITES, once it has booted: a launch answers about 100 ms after
+	// its VMM starts (measured on the reference node, 2026-12-04), before the guest
+	// has written anything, and what it writes reaches the data device once the host
+	// writes its pages back, which sync asks for.
+	deadline := time.Now().Add(90 * time.Second)
+	for writeSectors(t, env.data) <= written {
+		if time.Now().After(deadline) {
+			t.Fatalf("the pool's data device took no writes in the 90 s after %s's launch", onPool)
+		}
+
+		if _, err := hostRun(t.Context(), "sync"); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(2 * time.Second)
 	}
 
 	// A POOL SHORT OF ROOM FOR ANOTHER VOLUME OF THE GENERATION: a filler thin volume
