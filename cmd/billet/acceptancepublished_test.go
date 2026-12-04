@@ -147,9 +147,9 @@ func testTheWaitsNotesSayWhatEachArchitectureLastAnswered(t *testing.T) {
 		f := &fakeCurrent{answers: c.answers}
 		var out bytes.Buffer
 		if err := waitPublished(t.Context(), &out, f.current, publishedNS,
-			// A SECOND: the deadline is checked before a note, so a wait shorter than the
-			// first note's would print none.
-			[]config.Arch{config.ArchX64, config.ArchARM64}, time.Second, time.Millisecond,
+			// LONGER THAN THE FIRST NOTE: the deadline is checked before a note, so a wait
+			// shorter than it would print none.
+			[]config.Arch{config.ArchX64, config.ArchARM64}, 50*time.Millisecond, time.Millisecond,
 			time.Millisecond); err == nil {
 			t.Errorf("%s: the wait passed with an architecture never published", name)
 		}
