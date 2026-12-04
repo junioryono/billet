@@ -1339,8 +1339,9 @@ func (c agentServeConfig) answerOnce() (guestagentstate.Answer, bool) {
 	case sup.Phase == phaseRestarting && session != guestagentstate.SessionUnknown:
 		// THE ENDED AGENT'S FINISHED ALONE, as the ended agent's, while it is the attempt recorded:
 		// a run it finished before it ended is done. Never what else it last did, which a restarted
-		// one does not; and the attempt its restart begins clears every record, so the new attempt
-		// is never credited with the old finished.
+		// one does not. The new attempt is never credited with it: its record is read by its own
+		// name and held to its own attempt, and this record is honoured only for the attempt it
+		// names.
 		answer = guestagentstate.Answer{Session: guestagentstate.SessionRestarting, State: guestagentstate.StateNone,
 			Exit: sup.Exit, Restarts: sup.Restarts}
 

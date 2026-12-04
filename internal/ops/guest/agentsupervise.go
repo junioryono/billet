@@ -222,11 +222,11 @@ type agentSupervisor struct {
 	// judged before, so a record that could not be read never resets the count.
 	loaded bool
 	// seen is the attempt last read, up whether its session was seen up (or a start of the
-	// supervisor's own said it was), upSince since when without a break, and judged the attempt
-	// whose end was decided.
-	seen, judged string
-	up           bool
-	upSince      time.Time
+	// supervisor's own said it was), upSince since when without a break, judged the attempt
+	// whose end was decided, and settled one whose end was first seen while a settle held.
+	seen, judged, settled string
+	up                    bool
+	upSince               time.Time
 	// restarts is how many times in a row the supervisor has started the agent again, and
 	// pending the restart it is waiting to ask, or asked.
 	restarts int
@@ -381,12 +381,19 @@ func (s *agentSupervisor) endOf(attempt string) (string, bool) {
 
 // judge decides what becomes of attempt, whose agent ended: nothing yet, while a settle holds;
 // nothing, with its unit stopped; exited, by its own choice, its stop, a start that named no
-// conversation, or a crash past the limit; or a restart, recorded before anything waits on it. Whatever it cannot tell is judged again at the next step, and charges nothing.
+// conversation, or a crash past the limit; or a restart, recorded before anything waits on it.
+// Whatever it cannot tell is judged again at the next step, and charges nothing.
 func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 	// ITS END READ NOW, once its session was seen down: its command writes its record before it
 	// exits, so a read before that could have missed an end its owner chose.
 	how, read := s.endOf(attempt)
-	if !read || s.settling() {
+	if !read {
+		return
+	}
+
+	if s.settling() {
+		s.settled = attempt
+
 		return
 	}
 
@@ -398,6 +405,14 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 	}
 
 	if how != guestagentstate.ExitCrashed && how != guestagentstate.ExitUnknown {
+		// A STOP A SETTLE MADE is the session's alone once the settle lets go: a refused removal's
+		// start that took the marker starts it again a moment later.
+		if s.settled == attempt && how == guestagentstate.ExitStopped {
+			s.leave(attempt, "the agent's session was stopped by a settle for its VM's stop")
+
+			return
+		}
+
 		s.exited(attempt, how, "it ended by its own choice or its stop")
 
 		return
@@ -425,7 +440,8 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 	}
 
 	// RECORDED BEFORE ANYTHING WAITS ON IT, or not decided at all: the state service answers
-	// restarting, never the ended agent's record, from the moment a restart is pending.
+	// restarting, with no record of the ended agent's but its finished, from the moment a restart
+	// is pending.
 	p := &pendingRestart{attempt: attempt, how: how, due: time.Now().Add(backOff(s.restarts + 1))}
 
 	s.restarts++
@@ -444,9 +460,9 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 var transitional = map[string]bool{"activating": true, "deactivating": true, "reloading": true, "refreshing": true}
 
 // carry carries the pending restart on at a step that read attempt: taken up as the start that
-// runs once another attempt runs (its own or someone else's), let go of once a stop or a settle
-// decides or its agent's end turns out to be its own choice, and asked of the unit's reload,
-// once, when it is due. Whatever it cannot tell is asked again at the next step, and charges
+// runs once another attempt runs (its own or someone else's), held while a settle holds, let go
+// of once a stop decides or its agent's end turns out to be its own choice, and asked of the
+// unit's reload, once, when it is due. Whatever it cannot tell is asked again at the next step, and charges
 // nothing.
 func (s *agentSupervisor) carry(ctx context.Context, attempt string) {
 	p := s.pending

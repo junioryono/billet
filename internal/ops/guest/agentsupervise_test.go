@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -441,8 +442,9 @@ func TestAnEndUnderASettleIsTheSettles(t *testing.T) {
 	}{
 		"a crash the settle found ended": {marker: "4102444800 idle\n", exit: agentExit{Code: 1}, reloads: 1,
 			phase: phaseRunning},
+		// THE SETTLE'S OWN TERMINATE is the session's alone, whose refused removal's start follows.
 		"the settle's own terminate": {marker: "4102444800\n", exit: agentExit{Code: 143, Stopped: true},
-			phase: phaseExited},
+			phase: phaseRunning},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -486,6 +488,34 @@ func TestAnEndUnderASettleIsTheSettles(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A SETTLE'S MARKER PAST ITS DEADLINE IS NO SETTLE'S: an end it held is judged once it lapses, so no
+// agent is held dead past it.
+func TestALapsedSettleHoldsNothing(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sv := newSupervised(t)
+
+		deadline := time.Now().Add(20 * time.Second).Unix()
+		if err := os.WriteFile(sv.s.marker, []byte(strconv.FormatInt(deadline, 10)+" idle\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		sv.ended(t, &agentExit{Code: 1})
+		sv.ticks(t.Context(), 10)
+
+		if got := sv.reloaded(); len(got) != 0 {
+			t.Fatalf("a restart was asked under a settle that held: %v", got)
+		}
+
+		sv.ticks(t.Context(), 20)
+
+		if got := sv.reloaded(); len(got) != 1 {
+			t.Errorf("once the settle's marker lapsed the agent was started again %d times, want once", len(got))
+		}
+	})
 }
 
 // A RESTART WAITS OUT A SETTLE THAT CAME WHILE IT WAITED: nothing is reloaded, and nothing written
@@ -1144,9 +1174,15 @@ func TestANewAttemptIsNeverCreditedWithTheOldFinished(t *testing.T) {
 		t.Fatalf("while the ended attempt is recorded the service answered %+v, want its finished, restarting", got)
 	}
 
-	// THE RESTART'S ATTEMPT, its start under way, the supervisor's record still the ended one's.
+	// THE RESTART'S ATTEMPT, its start under way, the supervisor's record still the ended one's;
+	// and the ended attempt's record left behind, as a clear that could not remove it leaves it.
 	started(t, s)
 	withEvents(t, s, "populated 1\n")
+
+	if err := writeAgentState(s.state, "finished", ended, hook("Stop", conversation),
+		time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
 
 	got := agentAnswer(s)(t.Context())
 	if got != (guestagentstate.Answer{Session: guestagentstate.SessionUp, State: guestagentstate.StateNone,
@@ -1302,7 +1338,7 @@ func TestTheSupervisorReadsTheSettlesMarker(t *testing.T) {
 }
 
 // THE SERVICE ANSWERS WHAT THE SUPERVISOR DECIDED OF THE ATTEMPT THAT RUNS NOW (#1391):
-// restarting, never with the ended agent's record, so a run is never ended on its finished;
+// restarting, with none of the ended agent's record but its finished;
 // exited, its last record kept; and nothing of another attempt's. A record it cannot read may
 // say the agent's record is an ended agent's, so neither is told.
 func TestTheServiceAnswersWhatTheSupervisorDecided(t *testing.T) {

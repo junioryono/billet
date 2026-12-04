@@ -332,6 +332,20 @@ func TestAStartWaitsForAnEndBeingRecorded(t *testing.T) {
 		os.ErrNotExist) || time.Since(from) < 500*time.Millisecond {
 		t.Errorf("an end never recorded answered %v after %v, want none once the wait passed", err, time.Since(from))
 	}
+
+	// A WAIT ITS START'S BOUND ENDED IS COULD-NOT-TELL, never an end that is not there.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := awaitAgentExit(ctx, dir, strings.Repeat("cd", 16), time.Hour); err == nil || errors.Is(err,
+		os.ErrNotExist) {
+		t.Errorf("a cancelled wait answered %v, want could-not-tell", err)
+	}
+
+	// PAST THE EXEC'S OWN GRACE, so a stop it holds is recorded before the start gives up on it.
+	if agentEndWait <= stopGrace {
+		t.Errorf("the start waits %v for an end, within the exec's grace of %v", agentEndWait, stopGrace)
+	}
 }
 
 // A STOP THAT CAME BEFORE THE AGENT RAN STARTS NO AGENT: a settle's terminate to the whole
