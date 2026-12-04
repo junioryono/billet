@@ -435,6 +435,27 @@ func TestANodeThatLearnsNoAddressAsksNothing(t *testing.T) {
 	}
 }
 
+// A CLOCK THAT STEPPED BACK NEVER DROPS THE ADDRESS JUST ANSWERED (#1437): a record written while
+// the clock ran a month ahead is held no newer than the answer, and both are refused.
+func TestAClockThatSteppedBackKeepsTheAddressJustAnswered(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "own-addresses.json")
+	ahead := `{"schema":1,"addresses":[{"address":"203.0.113.9","last_seen":"2027-01-04T12:00:00Z"}]}`
+
+	if err := os.WriteFile(path, []byte(ahead), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	o := ownAt(t, path, newProbeServer(t, says("203.0.113.7")), slog.New(slog.DiscardHandler))
+	o.Learn(t.Context())
+
+	if held := o.Held(); !slices.Contains(held, netip.MustParseAddr("203.0.113.7")) ||
+		!slices.Contains(held, netip.MustParseAddr("203.0.113.9")) {
+		t.Fatalf("after the clock stepped back a month it holds %v, want the answer and what was recorded", held)
+	}
+}
+
 // WHAT COULD NOT BE WRITTEN IS WRITTEN AT THE NEXT LEARN, whatever the probe answers then (#1437):
 // a node whose disk refused it once, and whose probe has failed since, keeps what it learned for
 // its next process.
