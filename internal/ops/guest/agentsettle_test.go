@@ -535,6 +535,8 @@ func TestAnExitChosenAsTheRestartWaitedStands(t *testing.T) {
 }
 
 func testAnExitChosenAsTheRestartWaitedStands(t *testing.T) {
+	t.Helper()
+
 	c := served(t)
 	a := started(t, c)
 

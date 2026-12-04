@@ -616,7 +616,6 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 // startAdmitted is the start the settle's marker let go on, under the start's lock: the account
 // and its directory, the running check, and every attempt.
 func startAdmitted(ctx context.Context, env cli.Env, c agentStartConfig, ticket agentRestart, restarting bool) error {
-
 	account, err := agentAccount(c.user)
 	if err != nil {
 		return err

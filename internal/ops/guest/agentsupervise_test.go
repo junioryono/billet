@@ -621,7 +621,7 @@ func TestARestartASettleHeldBackIsAskedAgainUncharged(t *testing.T) {
 
 				sv.ticks(t.Context(), 1)
 
-				if got := sv.reloaded(); len(got) != 1 && !(len(got) == 2 && !c.settles) {
+				if got := sv.reloaded(); len(got) != 1 && (len(got) != 2 || c.settles) {
 					t.Fatalf("the restart was asked %d times before the settle", len(got))
 				}
 
