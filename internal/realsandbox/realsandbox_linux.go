@@ -284,8 +284,14 @@ func runInside(signalled context.Context, t *testing.T, s Sandbox) string {
 	t.Helper()
 
 	// THE OUTCOME'S FILE, in a directory made before the inner run starts, so its removal is a
-	// cleanup that runs after this run has read it.
-	result := filepath.Join(t.TempDir(), "outcome")
+	// cleanup that runs after this run has read it, and root's alone, as the inner run requires:
+	// a test's temporary directory is made 0755 inside a parent of 0700.
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("realsandbox: make the outcome's directory %s root's alone: %v", dir, err)
+	}
+
+	result := filepath.Join(dir, "outcome")
 
 	outer := ""
 	if f := flag.Lookup("test.run"); f != nil {
