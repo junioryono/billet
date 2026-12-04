@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -98,6 +99,16 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 		calls[name] = calledIn(fn.Body)
 	}
 
+	// A HOOK CALLED THROUGH ITS PACKAGE (egress.RealSandbox(t), from an external test file) is the
+	// hook: each such spelling is a way in too.
+	for _, file := range files {
+		for _, c := range calledIn(file) {
+			if _, name, dotted := strings.Cut(c, "."); dotted && slices.Contains(also, name) && !slices.Contains(also, c) {
+				also = append(also, c)
+			}
+		}
+	}
+
 	enters := closure(calls, func(c string) bool { return c == "realsandbox.Enter" || slices.Contains(also, c) })
 	for _, name := range also {
 		enters[name] = true
@@ -145,7 +156,8 @@ func enterValues(fset *token.FileSet, file *ast.File, enters map[string]bool, al
 	}
 
 	for _, imp := range file.Imports {
-		if strings.Trim(imp.Path.Value, `"`) == "github.com/junioryono/billet/internal/realsandbox" && imp.Name != nil &&
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err == nil && path == "github.com/junioryono/billet/internal/realsandbox" && imp.Name != nil &&
 			imp.Name.Name != "realsandbox" {
 			say(imp, "imports realsandbox as "+imp.Name.Name+", whose Enter the walk does not know")
 		}
@@ -172,6 +184,31 @@ func enterValues(fset *token.FileSet, file *ast.File, enters map[string]bool, al
 
 	designed := map[ast.Node]bool{}
 
+	// WHAT A HOOK IS GIVEN MUST ENTER, or a test that calls it goes on beside the node: a function
+	// that enters, by its name; anything else (a tuple's share is a call's, an index's or an
+	// assertion's, never a name) is named.
+	given := func(target, value ast.Expr) {
+		if id, ok := value.(*ast.Ident); ok && enters[id.Name] && !slices.Contains(also, id.Name) {
+			designed[id] = true
+
+			return
+		}
+
+		say(target, "assigns to a hook something not known to enter")
+	}
+
+	topLevel := map[*ast.ValueSpec]bool{}
+
+	for _, decl := range file.Decls {
+		if gen, ok := decl.(*ast.GenDecl); ok {
+			for _, spec := range gen.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok {
+					topLevel[vs] = true
+				}
+			}
+		}
+	}
+
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.CallExpr:
@@ -179,8 +216,22 @@ func enterValues(fset *token.FileSet, file *ast.File, enters map[string]bool, al
 		case *ast.FuncDecl:
 			designed[n.Name] = true
 		case *ast.ValueSpec:
-			for _, id := range n.Names {
-				designed[id] = true
+			for i, id := range n.Names {
+				switch {
+				case slices.Contains(also, id.Name) && topLevel[n]:
+					// A HOOK'S DECLARATION, with no value or one that enters.
+					designed[id] = true
+
+					if i < len(n.Values) || len(n.Values) == 1 && len(n.Names) > 1 {
+						value := n.Values[min(i, len(n.Values)-1)]
+						given(id, value)
+					}
+				case slices.Contains(also, id.Name) || enters[id.Name]:
+					// A NAME DECLARED AGAIN INSIDE A FUNCTION shadows the way in its callers mean.
+					designed[id] = true
+
+					say(id, "declares "+id.Name+" again, shadowing a way in")
+				}
 			}
 		case *ast.AssignStmt:
 			for i, lhs := range n.Lhs {
@@ -190,15 +241,10 @@ func enterValues(fset *token.FileSet, file *ast.File, enters map[string]bool, al
 
 				designed[lhs] = true
 
-				if i >= len(n.Rhs) {
-					continue
-				}
-
-				// WHAT A HOOK IS GIVEN MUST ENTER, or a test that calls it goes on beside the node.
-				if id, ok := n.Rhs[i].(*ast.Ident); ok && enters[id.Name] && !slices.Contains(also, id.Name) {
-					designed[id] = true
+				if len(n.Rhs) == len(n.Lhs) {
+					given(lhs, n.Rhs[i])
 				} else {
-					say(n.Rhs[i], "assigns to a hook something not known to enter")
+					given(lhs, n.Rhs[0])
 				}
 			}
 		case *ast.BinaryExpr:

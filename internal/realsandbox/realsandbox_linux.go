@@ -202,21 +202,36 @@ func recordOutcome(t *testing.T) {
 	}
 
 	// A FILE YET TO BE WRITTEN IN A DIRECTORY ROOT ALONE MAY WRITE IN, as the outer run's own
-	// temporary directory is: never /dev/null, nor a path a held sandbox's command carries.
-	var dir syscall.Stat_t
+	// temporary directory is: never /dev/null, a file already there, or a directory another may
+	// write in. (A root operator who names such a directory of their own on purpose is not
+	// refused; this keeps out mistakes, not root.) The directory is held open from here, and the
+	// file made in it, exclusively and following no link, so nothing renamed meanwhile takes the
+	// write.
+	dirFD, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 
-	if !filepath.IsAbs(path) || syscall.Stat(filepath.Dir(path), &dir) != nil ||
-		dir.Mode&syscall.S_IFMT != syscall.S_IFDIR || dir.Uid != 0 || dir.Mode&0o077 != 0 {
-		t.Fatalf("realsandbox: %s=%q is not a file in a directory of root's alone, as only Enter's outer run names",
-			EnvResult, path)
+	var dir unix.Stat_t
+
+	if err != nil || !filepath.IsAbs(path) || unix.Fstat(dirFD, &dir) != nil || dir.Uid != 0 || dir.Mode&0o077 != 0 {
+		if err == nil {
+			_ = unix.Close(dirFD)
+		}
+
+		t.Fatalf("realsandbox: %s=%q is not a file in a directory of root's alone, as only Enter's outer run names "+
+			"(%v)", EnvResult, path, err)
 	}
 
-	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) { //nolint:gosec // G703: refused unless in a root-only directory, above
+	leaf := filepath.Base(path)
+
+	if err := unix.Fstatat(dirFD, leaf, &dir, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
+		_ = unix.Close(dirFD)
+
 		t.Fatalf("realsandbox: %s=%q is already there, or that could not be told (%v), so it is not this run's",
 			EnvResult, path, err)
 	}
 
 	t.Cleanup(func() {
+		defer unix.Close(dirFD)
+
 		outcome := resultPass
 
 		switch {
@@ -226,7 +241,19 @@ func recordOutcome(t *testing.T) {
 			outcome = resultSkip
 		}
 
-		if err := os.WriteFile(path, []byte(outcome), 0o600); err != nil { //nolint:gosec // G703: the file the outer run named for this
+		fd, err := unix.Openat(dirFD, leaf, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+		if err != nil {
+			t.Errorf("realsandbox: record this run's outcome in %s: %v", path, err)
+
+			return
+		}
+
+		f := os.NewFile(uintptr(fd), path)
+		if _, err := f.WriteString(outcome); err != nil {
+			t.Errorf("realsandbox: record this run's outcome in %s: %v", path, err)
+		}
+
+		if err := f.Close(); err != nil {
 			t.Errorf("realsandbox: record this run's outcome in %s: %v", path, err)
 		}
 	})

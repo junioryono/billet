@@ -223,6 +223,8 @@ func TestRealSandboxCarriesItsOutcome(t *testing.T) {
 		return
 	}
 
+	t.Logf("entered %s", s.Name)
+
 	if in := Inside(t); in != s {
 		t.Fatalf("Inside answers %+v inside %+v", in, s)
 	}
@@ -243,10 +245,13 @@ func TestRealSandboxCarriesItsOutcome(t *testing.T) {
 
 		t.Logf("named %s, hanging inside %s, as asked", named, s.Name)
 
-		// HELD WHILE THE DRIVER LOOKS: it says when it has, by a file it names.
+		// HELD WHILE THE DRIVER LOOKS: it says when it has, by a file it names, and this says it saw
+		// that, so the driver knows it looked while the namespace was held.
 		if ack := os.Getenv(ackEnv); ack != "" {
 			for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 				if _, err := os.Stat(ack); err == nil {
+					t.Logf("acknowledged inside %s", s.Name)
+
 					break
 				}
 			}
@@ -299,7 +304,8 @@ func TestRealSandboxCarriesEachOutcomeOut(t *testing.T) {
 		{"norecord", "^" + test + "$", "", "10m", false, []string{`(?m)^--- FAIL: ` + test + ` `, "recorded no outcome"}, nil},
 		// THE HANG REACHED, AND ENDED BY THE INNER RUN'S OWN TIMEOUT, not a start that failed.
 		{"hang", "^" + test + "$", "", "6m", false,
-			[]string{`(?m)^--- FAIL: ` + test + ` `, "named rs-hang-", "hanging inside", "panic: test timed out"}, nil},
+			[]string{`(?m)^--- FAIL: ` + test + ` `, "named rs-hang-", "hanging inside", "acknowledged inside",
+				"panic: test timed out"}, nil},
 	} {
 		args := []string{"-test.run", tc.run, "-test.v", "-test.timeout", tc.timeout}
 		if tc.skip != "" {
@@ -486,13 +492,20 @@ func TestRealSandboxRefusesARunWithoutItsSetup(t *testing.T) {
 
 	cmd := exec.CommandContext(t.Context(), "ip", "netns", "exec", s.Name, os.Args[0], "-test.run",
 		"^TestRealSandboxCarriesItsOutcome$", "-test.v", "-test.count", "1")
+	// EVERYTHING BUT THE SETUP AS ENTER'S OUTER RUN GIVES IT, its outcome's directory root's alone.
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
 	cmd.Env = append(os.Environ(), matrixEnv+"=pass", "BILLET_TEST_SANDBOX_DRIVE=", EnvName+"="+s.Name,
 		EnvBridge+"="+s.Bridge, EnvRBD+"="+s.RBD, EnvChrootBase+"="+s.ChrootBase,
-		fmt.Sprintf("%s=%d", EnvJailUIDMin, s.JailUIDMin), EnvResult+"="+filepath.Join(t.TempDir(), "outcome"))
+		fmt.Sprintf("%s=%d", EnvJailUIDMin, s.JailUIDMin), EnvResult+"="+filepath.Join(dir, "outcome"))
 
+	// REFUSED BY ENTER ITSELF, before its caller's body: nothing logged after the entry.
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "is not "+s.Name+"'s own staging mount") ||
-		strings.Contains(string(out), "passing inside") {
+		strings.Contains(string(out), "entered "+s.Name) || strings.Contains(string(out), "passing inside") {
 		t.Fatalf("a run without the sandbox's setup ended %v, want it refused before its body:\n%s", err, out)
 	}
 }
