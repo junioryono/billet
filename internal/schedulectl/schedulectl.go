@@ -45,6 +45,8 @@ type Agent struct {
 	Read                  bool
 	Session, State, Event string
 	At                    time.Time
+	// Restarts is how many times in a row its guest's supervisor has started it again (#1391).
+	Restarts int
 }
 
 // AgentStates read a running workspace's agent, bounded, never an error.
@@ -231,8 +233,9 @@ func (c *Controller) Pass(ctx context.Context) error {
 		}
 	}
 
+	// ONLY OVER RUNS PROVED OPEN: a read that failed proves none closed.
 	for id := range c.restarted {
-		if !open[id] {
+		if err == nil && !open[id] {
 			delete(c.restarted, id)
 		}
 	}
@@ -561,9 +564,12 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 
 	// AN AGENT ITS SUPERVISOR IS STARTING AGAIN holds the run: its new attempt has recorded
 	// nothing yet, which is never an agent that did not start.
-	if agent.Read && agent.Session == agentSessionRestarting {
+	// AN AGENT STARTED AGAIN, as its guest says whenever it is asked, never only while it waits.
+	if agent.Read && (agent.Session == agentSessionRestarting || agent.Restarts > 0) {
 		c.restarted[run.ID] = true
+	}
 
+	if agent.Read && agent.Session == agentSessionRestarting {
 		return nil
 	}
 

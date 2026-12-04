@@ -27,7 +27,10 @@ func TestAScheduledRunIsGivenItsAgentsSession(t *testing.T) {
 		want schedulectl.Agent
 	}{
 		"restarting": {read: apiwire.AgentState{Read: apiwire.AgentRead, Session: "restarting", State: "none",
-			Exit: "crashed", Restarts: 2}, want: schedulectl.Agent{Read: true, Session: "restarting", State: "none"}},
+			Exit: "crashed", Restarts: 2},
+			want: schedulectl.Agent{Read: true, Session: "restarting", State: "none", Restarts: 2}},
+		"up again": {read: apiwire.AgentState{Read: apiwire.AgentRead, Session: "up", State: "none", Restarts: 1},
+			want: schedulectl.Agent{Read: true, Session: "up", State: "none", Restarts: 1}},
 		"exited": {read: apiwire.AgentState{Read: apiwire.AgentRead, Session: "exited", State: "finished",
 			Event: "Stop", At: at, Exit: "deliberate"},
 			want: schedulectl.Agent{Read: true, Session: "exited", State: "finished", Event: "Stop", At: when}},

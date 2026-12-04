@@ -1615,7 +1615,8 @@ fi
 # is of what was read: a grep that could not read the file never says a directive is absent.
 # Root's alone, so no account of its own: one could neither keep the supervisor's record nor
 # restart the agent's unit; started again whenever it ends, by its one Restart= line; and the
-# coding agent's unit's reload is the restart it asks, of the attempt it names.
+# coding agent's unit's reload is the restart it asks, of the attempt it names, its one
+# ExecReload= line, so no later empty one clears it.
 GUEST_AGENT_SUPERVISE_UNIT="$MNT/etc/systemd/system/billet-guest-agent-supervise.service"
 GUEST_CODING_AGENT_UNIT="$MNT/etc/systemd/system/billet-guest-coding-agent.service"
 guest_agent_supervise_searched=0
@@ -1634,8 +1635,9 @@ else
 fi
 if [ "$guest_agent_supervise_read" = 1 ] &&
 	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest agent supervise' <<<"$guest_agent_supervise_text" &&
-	[ "$(grep -c '^Restart=' <<<"$guest_agent_supervise_text")" = 1 ] &&
+	[ "$(grep -c '^[[:space:]]*Restart[[:space:]]*=' <<<"$guest_agent_supervise_text")" = 1 ] &&
 	grep -Fxq 'Restart=always' <<<"$guest_agent_supervise_text" &&
+	[ "$(grep -c '^[[:space:]]*ExecReload[[:space:]]*=' <<<"$guest_coding_agent_text")" = 1 ] &&
 	grep -Fxq 'ExecReload=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json --restart /run/billet/agent-restart' <<<"$guest_coding_agent_text" &&
 	! grep -Eq '^(\[Install\]|User=|Group=|DynamicUser=)' <<<"$guest_agent_supervise_text" &&
 	[ "$guest_agent_supervise_searched" = 1 ] && [ -z "$guest_agent_supervise_enabled" ]; then

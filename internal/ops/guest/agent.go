@@ -518,7 +518,7 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// refused removal whose start again never reached the guest leaves the marker behind.
 	// HELD, THE START IT REFUSES IS OWED, so a refused removal starts the agent; LAPSED, IT IS
 	// THIS START'S TO CLEAR. One reading under the marker's lock.
-	until, held, err := guestcheckout.HoldStart(settledMarker, time.Now())
+	until, held, err := guestcheckout.HoldStart(settledMarker, time.Now)
 	if err != nil {
 		return fmt.Errorf("billet guest agent start: whether the home was settled for a stop: %w", err)
 	}
@@ -1296,6 +1296,10 @@ func (c agentServeConfig) answerOnce() (guestagentstate.Answer, bool) {
 	case supErr != nil && !errors.Is(supErr, iofs.ErrNotExist):
 		answer = untold
 	case supErr != nil || sup.Attempt != attempt:
+	case sup.Phase == phaseRunning:
+		// AN AGENT STARTED AGAIN IS SAID TO BE SO, whenever it is asked: a scheduled run that never
+		// saw it restarting is never failed as one whose agent did not start.
+		answer.Restarts = sup.Restarts
 	case sup.Phase == phaseRestarting && session != guestagentstate.SessionUnknown:
 		// NEVER THE ENDED AGENT'S RECORD: what it last did is not what a restarted one does, and
 		// a run is never ended on its finished.

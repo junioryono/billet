@@ -34,6 +34,8 @@ func TestAShowSaysWhatItsAgentIsDoingAsItsGuestsWord(t *testing.T) {
 			Exit: "crashed", Restarts: 2},
 			says: []string{"ended unexpectedly", "is being started again on its conversation (restart 2 of 5)",
 				"as its guest reports it"}, not: []string{"not started again"}},
+		"up again": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "up", State: "working", Restarts: 2},
+			says: []string{"its session is up (started again 2 times in a row after it ended unexpectedly)"}},
 		"exited by its owner": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "exited",
 			State: "finished", Exit: "deliberate"},
 			says: []string{"exited by its own choice", "is not started again", "systemctl restart " +

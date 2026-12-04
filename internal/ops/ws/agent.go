@@ -64,6 +64,11 @@ func agentWhyWords(why string) string {
 func agentSessionWords(a apiwire.AgentState) string {
 	switch a.Session {
 	case "up":
+		if a.Restarts > 0 {
+			return "its session is up (started again " + strconv.Itoa(a.Restarts) + " times in a row after it " +
+				"ended unexpectedly)"
+		}
+
 		return "its session is up"
 	case "down":
 		return "no session of it is running"

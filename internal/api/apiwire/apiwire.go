@@ -138,9 +138,10 @@ const (
 // (none, working, waiting, finished, unknown) with the hook's event (UserPromptSubmit,
 // Notification, Stop, other) and when, by the guest's clock. Beside restarting and exited
 // alone, Exit says how the agent ended (deliberate: it exited by its own choice, its owner's
-// /exit among them; stopped: it was told to stop; crashed; unknown) and Restarts how many
+// /exit among them; stopped: it was told to stop; crashed; unknown); Restarts is how many
 // times in a row its supervisor has started it again, at most 5, after which it is left
-// exited. Only a read the guest answered says any of them.
+// exited, beside any session once it is one or more. Only a read the guest answered says any
+// of them.
 type AgentState struct {
 	Read       string `json:"read"`
 	Why        string `json:"why,omitempty"`

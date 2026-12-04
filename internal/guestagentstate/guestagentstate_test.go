@@ -26,7 +26,10 @@ func TestCheckAcceptsOnlyWhatTheServiceWrites(t *testing.T) {
 		{Session: SessionUp, State: StateWaiting, Event: EventNotification},
 		{Session: SessionDown, State: StateFinished, Event: EventStop, At: "2026-12-02T09:30:00Z"},
 		{Session: SessionUp, State: StateFinished, Event: EventOther},
-		// #1391: an agent its supervisor saw end, how it ended beside it.
+		// #1391: an agent its supervisor saw end, how it ended beside it; and one it started again,
+		// so counted whatever its session.
+		{Session: SessionDown, State: StateNone, Restarts: 1},
+		{Session: SessionUp, State: StateWorking, Event: EventUserPromptSubmit, Restarts: 2},
 		{Session: SessionRestarting, State: StateNone, Exit: ExitCrashed, Restarts: 1},
 		{Session: SessionRestarting, State: StateNone, Exit: ExitUnknown, Restarts: MaxRestarts},
 		{Session: SessionExited, State: StateFinished, Event: EventStop, Exit: ExitDeliberate},
@@ -51,7 +54,6 @@ func TestCheckAcceptsOnlyWhatTheServiceWrites(t *testing.T) {
 		{Session: SessionUp, State: StateWorking, At: "2026-12-02T09:00:00+01:00"},
 		{Session: SessionUp, State: StateWorking, At: "yesterday"},
 		{Session: SessionUp, State: StateNone, Exit: ExitCrashed},
-		{Session: SessionDown, State: StateNone, Restarts: 1},
 		{Session: SessionExited, State: StateNone},
 		{Session: SessionExited, State: StateNone, Exit: "eaten"},
 		{Session: SessionRestarting, State: StateNone, Exit: ExitDeliberate, Restarts: 1},

@@ -137,8 +137,10 @@ type Answer struct {
 	At string `json:"at,omitempty"`
 	// Exit is how the agent ended, beside SessionRestarting and SessionExited alone (#1391),
 	// and Restarts how many times in a row its supervisor has started it again, at most
-	// MaxRestarts. NEITHER IS WRITTEN BESIDE ANY OTHER SESSION, so a plane that predates them
-	// reads every other answer.
+	// MaxRestarts: beside a restart or an exit, and beside any other session only once it is
+	// one or more, so an agent started again is said to be so whenever it is asked. NEITHER IS
+	// WRITTEN OTHERWISE, so a plane that predates them reads every answer of an agent never
+	// started again.
 	Exit     string `json:"exit,omitempty"`
 	Restarts int    `json:"restarts,omitempty"`
 }
@@ -148,11 +150,10 @@ var ErrMalformed = errors.New("guestagentstate: the guest's answer is not an age
 
 // Check refuses an answer this package would not write: a session or a state outside its
 // set, an event outside its set, a time that is not RFC 3339 in UTC to the second, or an
-// event or a time without a record, or an exit or a count of restarts beside a session that
-// did not end, an ended session whose exit is outside its set, a count outside 0 to
-// MaxRestarts, or a restart that is not one: of an agent that did not end unexpectedly, with a
-// record of its hooks (never the ended agent's), or counted as none. Its words quote nothing
-// of the answer.
+// event or a time without a record, an exit beside a session that did not end, an ended
+// session whose exit is outside its set, a count outside 0 to MaxRestarts, or a restart that is
+// not one: of an agent that did not end unexpectedly, with a record of its hooks (never the
+// ended agent's), or counted as none. Its words quote nothing of the answer.
 func (a Answer) Check() error {
 	switch {
 	case !sessions[a.Session]:
@@ -164,8 +165,8 @@ func (a Answer) Check() error {
 	}
 
 	switch ended := a.Session == SessionRestarting || a.Session == SessionExited; {
-	case !ended && (a.Exit != "" || a.Restarts != 0):
-		return fmt.Errorf("%w: an exit or restarts beside a session that did not end", ErrMalformed)
+	case !ended && a.Exit != "":
+		return fmt.Errorf("%w: an exit beside a session that did not end", ErrMalformed)
 	case ended && !exits[a.Exit]:
 		return fmt.Errorf("%w: an ended session without an exit in the set", ErrMalformed)
 	case a.Restarts < 0 || a.Restarts > MaxRestarts:
@@ -223,8 +224,9 @@ var answerMembers = map[string]bool{"session": true, "state": true, "event": tru
 	"restarts": true}
 
 // decode reads one answer's line strictly: one JSON object naming only an answer's
-// members, each once, exactly as spelled and none null, that Check accepts, and an exit or a
-// count of restarts named only beside a session that ended, even empty.
+// members, each once, exactly as spelled and none null, that Check accepts, an exit named only
+// beside a session that ended, even empty, and a count of restarts named only once it is one or
+// more.
 func decode(line []byte) (Answer, error) {
 	named, ok := exactMembers(line)
 	if !ok {
@@ -247,9 +249,12 @@ func decode(line []byte) (Answer, error) {
 		return Answer{}, err
 	}
 
-	if ended := a.Session == SessionRestarting || a.Session == SessionExited; !ended && (named["exit"] ||
-		named["restarts"]) {
-		return Answer{}, fmt.Errorf("%w: an exit or restarts beside a session that did not end", ErrMalformed)
+	// NAMED ONLY WHERE IT SAYS SOMETHING: an exit beside a session that ended, and a count once it
+	// is one or more.
+	if ended := a.Session == SessionRestarting || a.Session == SessionExited; !ended && named["exit"] ||
+		named["restarts"] && a.Restarts == 0 {
+		return Answer{}, fmt.Errorf("%w: an exit beside a session that did not end, or restarts of none",
+			ErrMalformed)
 	}
 
 	return a, nil

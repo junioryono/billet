@@ -94,9 +94,15 @@ func TestTheImageGateRefusesASupervisorItCannotVouchFor(t *testing.T) {
 			links, map[string]string{"billet-guest-coding-agent.service": agent})
 	}
 
-	// A CODING AGENT'S UNIT WHOSE RELOAD IS NO RESTART its supervisor could ask.
-	if got := gate(good, nil, strings.Replace(codingAgent, " --restart /run/billet/agent-restart", "", 1)); got != "FAIL" {
-		t.Errorf("the image gate answers %q for a coding agent's unit with no restart, want FAIL", got)
+	// A CODING AGENT'S UNIT WHOSE RELOAD IS NO RESTART its supervisor could ask, or whose reload a
+	// later empty line clears.
+	for name, agent := range map[string]string{
+		"no restart": strings.Replace(codingAgent, " --restart /run/billet/agent-restart", "", 1),
+		"cleared":    codingAgent + "ExecReload=\n",
+	} {
+		if got := gate(good, nil, agent); got != "FAIL" {
+			t.Errorf("the image gate answers %q for a coding agent's unit whose reload is %s, want FAIL", got, name)
+		}
 	}
 
 	for name, tc := range map[string]struct {
@@ -107,6 +113,7 @@ func TestTheImageGateRefusesASupervisorItCannotVouchFor(t *testing.T) {
 		"another command":       {unit: strings.Replace(good, "agent supervise", "agent serve", 1)},
 		"not always started":    {unit: strings.Replace(good, "Restart=always", "Restart=no", 1)},
 		"always, then not":      {unit: good + "Restart=no\n"},
+		"always, then indented": {unit: good + "  Restart=no\n"},
 		"an account of its own": {unit: good + "User=runner\n"},
 		"a group of its own":    {unit: good + "Group=runner\n"},
 		"a dynamic account":     {unit: good + "DynamicUser=yes\n"},

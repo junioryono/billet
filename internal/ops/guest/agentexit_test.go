@@ -196,29 +196,48 @@ func TestAStopIsPassedOnOnlyAfterItsGrace(t *testing.T) {
 func TestEachStopIsPassedOn(t *testing.T) {
 	t.Parallel()
 
-	ready := filepath.Join(t.TempDir(), "ready")
-	stop := make(chan os.Signal, 1)
+	dir := t.TempDir()
+	ready, took := filepath.Join(dir, "ready"), filepath.Join(dir, "took")
+	stop := make(chan os.Signal, 2)
 	done := make(chan childEnd, 1)
 
 	go func() {
-		// ENDS AT ITS SECOND TERMINATE, having taken the first.
+		// ENDS AT ITS SECOND TERMINATE, having said it took the first; never past a minute.
 		e, err := runAgentChild(t.Context(), []string{"/bin/sh", "-c",
-			`n=0; trap 'n=$((n+1)); [ "$n" -ge 2 ] && exit 7' TERM; : >"$0"; while :; do sleep 0.05; done`, ready},
+			`n=0; trap 'n=$((n+1)); : >"$1"; [ "$n" -ge 2 ] && exit 7' TERM; echo $$ >"$0"; i=0; ` +
+				`while [ "$i" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done`, ready, took},
 			nil, nil, nil, nil, stop, 0)
 		done <- childEnd{e, err}
 	}()
 
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(ready); err == nil {
-			break
+	waitFor := func(path string) {
+		t.Helper()
+
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if raw, err := os.ReadFile(path); err == nil && (path != ready || strings.HasSuffix(string(raw), "\n")) {
+				return
+			}
+
+			time.Sleep(10 * time.Millisecond)
 		}
 
-		time.Sleep(10 * time.Millisecond)
+		t.Fatalf("the child never wrote %s", filepath.Base(path))
+	}
+
+	waitFor(ready)
+
+	raw, err := os.ReadFile(ready)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
+		t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 	}
 
 	stop <- syscall.SIGTERM
-	time.Sleep(300 * time.Millisecond)
+	waitFor(took)
 	stop <- syscall.SIGTERM
 
 	timer := time.NewTimer(10 * time.Second)
@@ -231,6 +250,45 @@ func TestEachStopIsPassedOn(t *testing.T) {
 		}
 	case <-timer.C:
 		t.Fatal("a second stop was never passed on")
+	}
+}
+
+// A TERMINATE THE COMMAND LINE TOOK BEFORE THE EXEC TOOK ITS OWN, which ended its context, is
+// passed on to the agent at once: the agent may never have been sent it.
+func TestACancelledCommandLineStopsItsAgentAtOnce(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	pidfile := filepath.Join(t.TempDir(), "pid")
+	done := make(chan childEnd, 1)
+
+	go func() {
+		e, err := runAgentChild(ctx, []string{"/bin/sh", "-c", `echo $$ >"$0"; exec sleep 30`, pidfile}, nil, nil, nil,
+			nil, make(chan os.Signal, 1), time.Hour)
+		done <- childEnd{e, err}
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(pidfile); err == nil && strings.HasSuffix(string(raw), "\n") {
+			break
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case got := <-done:
+		if got.err != nil || got.exit != (agentExit{Signal: int(syscall.SIGTERM), Stopped: true}) {
+			t.Errorf("the child ended %+v (%v), want ended by a terminate passed on at once", got.exit, got.err)
+		}
+	case <-timer.C:
+		t.Fatal("a cancelled command line's agent was left running past its stop")
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // THE MARKER'S LOCK HOLDS EVERY OTHER READER AND WRITER BACK (#1316): the agent's start does
@@ -23,7 +25,7 @@ func TestTheMarkersLockHoldsTheAgentsStartBack(t *testing.T) {
 	read := make(chan error, 1)
 
 	go func() {
-		_, _, err := HoldStart(marker, time.Now())
+		_, _, err := HoldStart(marker, time.Now)
 		read <- err
 	}()
 
@@ -61,12 +63,45 @@ func TestAMarkerLockHeldPastItsBoundIsAnError(t *testing.T) {
 
 	began := time.Now()
 
-	if _, _, err := HoldStart(marker, time.Now()); err == nil {
+	if _, _, err := HoldStart(marker, time.Now); err == nil {
 		t.Fatal("the agent's start read the marker while another held its lock")
 	}
 
 	if waited := time.Since(began); waited < markerLockBound || waited > markerLockBound+5*time.Second {
 		t.Fatalf("the agent's start waited %s for the lock, want its bound, %s", waited, markerLockBound)
+	}
+}
+
+// A MARKER IS JUDGED AT A TIME READ UNDER ITS LOCK, by the settle's start and its supervisor
+// alike: never one read before a wait for the lock, by which the marker may have lapsed.
+func TestAMarkerIsJudgedAtATimeReadUnderItsLock(t *testing.T) {
+	t.Parallel()
+
+	marker := filepath.Join(t.TempDir(), "agent-settled")
+	if err := os.WriteFile(marker, []byte("4102444800 idle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	locked := func() time.Time {
+		f, err := os.OpenFile(marker+".lock", os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
+			t.Error("the time was read with the marker's lock not held")
+		}
+
+		return time.Now()
+	}
+
+	if _, err := MarkHeldStartOwed(marker, locked); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := HoldStart(marker, locked); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -241,8 +241,21 @@ func runAgentChild(ctx context.Context, argv, envv []string, stdin io.Reader, st
 		forward = timer.C
 	}
 
+	// THE COMMAND LINE'S CONTEXT ENDS ON A TERMINATE IT TOOK BEFORE THIS COMMAND TOOK ITS OWN,
+	// which the agent may never have been sent: passed on at once, once.
+	cancelled := ctx.Done()
+
 	for {
 		select {
+		case <-cancelled:
+			cancelled = nil
+			e.Stopped = true
+
+			if pending == nil {
+				pending = syscall.SIGTERM
+				timer = time.NewTimer(0)
+				forward = timer.C
+			}
 		case sig := <-stop:
 			e.Stopped = true
 

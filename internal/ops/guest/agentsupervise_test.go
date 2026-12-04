@@ -143,15 +143,15 @@ func (sv *supervised) attempt(t *testing.T) string {
 	return now
 }
 
-// leftAlone asserts the supervisor's record answers the session alone (none, or running) with
-// count restarts.
+// leftAlone asserts the supervisor recorded the attempt that runs as the session's alone, its
+// count of restarts kept.
 func (sv *supervised) leftAlone(t *testing.T, count int) {
 	t.Helper()
 
-	switch r, err := sv.record(t); {
-	case errors.Is(err, os.ErrNotExist) && count == 0:
-	case err != nil || r.Phase != phaseRunning || r.Restarts != count:
-		t.Errorf("the supervisor's record is %+v (%v), want the session's alone, %d restarts counted", r, err, count)
+	if r, err := sv.record(t); err != nil || r.Phase != phaseRunning || r.Restarts != count ||
+		r.Attempt != sv.attempt(t) {
+		t.Errorf("the supervisor's record is %+v (%v), want the session's alone for %s, %d restarts counted", r, err,
+			sv.attempt(t), count)
 	}
 }
 
@@ -401,10 +401,6 @@ func TestAnEndSomethingElseCausedIsNotRestarted(t *testing.T) {
 	for name, change := range map[string]func(t *testing.T, sv *supervised){
 		"its unit stopped": func(_ *testing.T, sv *supervised) { sv.state = "inactive" },
 		"its unit failed":  func(_ *testing.T, sv *supervised) { sv.state = "failed" },
-		"another start meanwhile": func(t *testing.T, sv *supervised) {
-			t.Helper()
-			started(t, sv.c)
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -470,6 +466,72 @@ func TestAnEndUnderASettleIsTheSettles(t *testing.T) {
 			})
 		})
 	}
+}
+
+// AN END ITS COMMAND RECORDED AS ITS OWNER'S AFTER IT WAS FIRST LOOKED FOR is still its owner's:
+// it is read again once the session is seen down, so an /exit is never taken for a crash, nor
+// handed to a settle that found no agent.
+func TestAnExitRecordedAsTheSessionEndsIsTheOwners(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sv := newSupervised(t)
+
+		if err := os.WriteFile(sv.s.marker, []byte("4102444800 idle\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		a := sv.ended(t, nil)
+
+		// THE RECORD LANDS AS THE SESSION IS READ, after the step looked for it.
+		read := sv.s.c.readEvents
+		sv.s.c.readEvents = func(unit string, limit int) ([]byte, error) {
+			if err := writeAgentExit(sv.c.state, agentExit{Attempt: a.id}); err != nil {
+				t.Fatal(err)
+			}
+
+			return read(unit, limit)
+		}
+
+		sv.ticks(t.Context(), 10)
+
+		if got := sv.reloaded(); len(got) != 0 {
+			t.Errorf("an agent its owner exited was started again: %v", got)
+		}
+
+		if raw, err := os.ReadFile(sv.s.marker); err != nil || string(raw) != "4102444800 idle\n" {
+			t.Errorf("the settle's marker is %q (%v), want it left idle", raw, err)
+		}
+	})
+}
+
+// AN ATTEMPT TAKEN UP AFTER A PENDING RESTART IS JUDGED even when it recorded nothing and was never
+// seen up: a successor that lost whether it asked the reload still judges a start whose session
+// never ran.
+func TestAnAttemptTakenUpAfterARestartIsJudged(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sv := newSupervised(t)
+		a := started(t, sv.c)
+		withEvents(t, sv.c, "populated 0\n")
+
+		if err := writeRootRecord(sv.c.supervision, agentSupervision{Attempt: strings.Repeat("0", 32),
+			Phase: phaseRestarting, Exit: guestagentstate.ExitCrashed, Restarts: 1,
+			Due: time.Now().Add(time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+
+		sv.ticks(t.Context(), 10)
+
+		if got := sv.reloaded(); len(got) != 1 {
+			t.Fatalf("a start whose session never ran was reloaded %d times, want once", len(got))
+		}
+
+		if r, err := readRestart(sv.s.restartFile, sv.c.rootOnly); err != nil || r.Attempt != a.id {
+			t.Errorf("the restart asked is %+v (%v), want of the attempt taken up", r, err)
+		}
+	})
 }
 
 // A UNIT SYSTEMD IS MOVING IS ASKED AGAIN, never judged while it moves: once it is active the
@@ -661,6 +723,22 @@ func TestARestartIsAskedOnce(t *testing.T) {
 		}
 	})
 
+	// A RELOAD THAT ANSWERED AND BEGAN NO ATTEMPT is one more end, backed off as every other: never
+	// asked again at the next step.
+	synctest.Test(t, func(t *testing.T) {
+		sv := newSupervised(t)
+		sv.ended(t, &agentExit{Code: 1})
+		sv.start = func() error { return nil }
+
+		sv.ticks(t.Context(), 30)
+
+		got := sv.reloaded()
+		if len(got) < 2 || got[1].Sub(got[0]) < restartBackOff<<1 {
+			t.Errorf("a reload that began no attempt was asked again at %v, want the second only after %v", got,
+				restartBackOff<<1)
+		}
+	})
+
 	synctest.Test(t, func(t *testing.T) {
 		sv := newSupervised(t)
 		a := sv.ended(t, nil)
@@ -703,6 +781,7 @@ func TestWhatComesWhileARestartWaitsDecides(t *testing.T) {
 		"another start": {during: func(t *testing.T, sv *supervised) {
 			t.Helper()
 			started(t, sv.c)
+			withEvents(t, sv.c, "populated 1\n")
 		}, record: phaseRunning},
 		"its unit stopped": {during: func(_ *testing.T, sv *supervised) {
 			sv.mu.Lock()
@@ -778,9 +857,38 @@ func TestRestartsStopCountingOnlyOnceAnAttemptStaysUp(t *testing.T) {
 		}
 	})
 
-	// A RESET THAT CANNOT BE RECORDED KEEPS THE COUNT, so a successor never counts from nothing.
+	// A STRETCH IT COULD NOT SEE BREAKS THE TEN MINUTES: an end record it could not read for a moment
+	// starts the stretch again.
 	synctest.Test(t, func(t *testing.T) {
 		sv := newSupervised(t)
+		sv.ended(t, &agentExit{Code: 1})
+		sv.ticks(t.Context(), 4)
+
+		sv.ticks(t.Context(), int((agentStable-time.Minute)/superviseEvery))
+
+		unreadable := filepath.Join(sv.c.state, exitName(sv.attempt(t)))
+		if err := os.Mkdir(unreadable, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		sv.ticks(t.Context(), 2)
+
+		if err := os.Remove(unreadable); err != nil {
+			t.Fatal(err)
+		}
+
+		sv.ticks(t.Context(), int(2*time.Minute/superviseEvery))
+
+		if r, err := sv.record(t); err != nil || r.Restarts != 1 {
+			t.Errorf("ten minutes broken by a read it could not make cleared the count: %+v (%v)", r, err)
+		}
+	})
+
+	// A RESET THAT CANNOT BE RECORDED KEEPS THE COUNT, whatever it is, so a successor never counts
+	// from nothing.
+	synctest.Test(t, func(t *testing.T) {
+		sv := newSupervised(t)
+		sv.s.restarts = 3
 		sv.ended(t, &agentExit{Code: 1})
 		sv.ticks(t.Context(), 4)
 
@@ -794,8 +902,8 @@ func TestRestartsStopCountingOnlyOnceAnAttemptStaysUp(t *testing.T) {
 
 		sv.ticks(t.Context(), int(agentStable/superviseEvery)+2)
 
-		if sv.s.restarts != 1 {
-			t.Errorf("a reset that could not be recorded left %d restarts counted, want the one kept", sv.s.restarts)
+		if sv.s.restarts != 4 {
+			t.Errorf("a reset that could not be recorded left %d restarts counted, want the four kept", sv.s.restarts)
 		}
 	})
 }
@@ -815,9 +923,11 @@ func TestASuccessorTakesUpItsPredecessorsRecord(t *testing.T) {
 				a := started(t, sv.c)
 				withEvents(t, sv.c, "populated 0\n")
 
+				// ANOTHER ATTEMPT THAT RUNS, whose own session is up.
 				id := a.id
 				if other {
 					id = strings.Repeat("0", 32)
+					withEvents(t, sv.c, "populated 1\n")
 				}
 
 				due := time.Now().Add(5 * time.Second)
@@ -1102,6 +1212,7 @@ func TestTheServiceAnswersWhatTheSupervisorDecided(t *testing.T) {
 		phase, exit string
 		other       bool
 		broken      bool
+		again       int
 		want        guestagentstate.Answer
 	}{
 		"restarting": {events: "populated 0\n", phase: phaseRestarting, exit: guestagentstate.ExitCrashed,
@@ -1112,6 +1223,8 @@ func TestTheServiceAnswersWhatTheSupervisorDecided(t *testing.T) {
 		"exited": {events: "populated 0\n", phase: phaseExited, exit: guestagentstate.ExitDeliberate,
 			want: with(guestagentstate.SessionExited, guestagentstate.ExitDeliberate, 2)},
 		"running": {events: "populated 1\n", phase: phaseRunning, want: with(guestagentstate.SessionUp, "", 0)},
+		"running again": {events: "populated 1\n", phase: phaseRunning, again: 2,
+			want: with(guestagentstate.SessionUp, "", 2)},
 		"another attempt's": {events: "populated 0\n", phase: phaseExited, exit: guestagentstate.ExitCrashed,
 			other: true, want: with(guestagentstate.SessionDown, "", 0)},
 		"unreadable": {events: "populated 0\n", broken: true, want: untold},
@@ -1135,6 +1248,10 @@ func TestTheServiceAnswersWhatTheSupervisorDecided(t *testing.T) {
 
 			if c.phase != phaseRunning {
 				restarts = 2
+			}
+
+			if c.again > 0 {
+				restarts = c.again
 			}
 
 			if c.phase == phaseRestarting {

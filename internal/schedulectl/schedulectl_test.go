@@ -551,6 +551,26 @@ func TestARestartedAgentIsNeverFailedAsNotStarted(t *testing.T) {
 		t.Errorf("a run whose agent was seen restarting is %s/%s once its new attempt read none past the window, "+
 			"want running", run.State, run.Outcome)
 	}
+
+	// A RESTART THE CONTROLLER NEVER SAW WAITING, said by the count beside the new attempt.
+	g := newHarness(t, schedule.EndKeep, 0)
+
+	g.clock.set(slot)
+	g.pass(t)
+	g.running(t, g.only(t))
+
+	g.clock.set(slot.Add(time.Minute))
+	g.pass(t)
+
+	g.agents.set(Agent{Read: true, Session: "up", State: "none", Restarts: 1})
+	g.clock.set(slot.Add(13 * time.Minute))
+	g.pass(t)
+	g.pass(t)
+
+	if run := g.only(t); run.State != schedule.RunRunning || run.Outcome != "" {
+		t.Errorf("a run whose agent was started again between reads is %s/%s past the window, want running",
+			run.State, run.Outcome)
+	}
 }
 
 // A LATER READ THAT RECORDED NOTHING NEVER CLEARS WHAT WAS SEEN: an agent seen working is not
