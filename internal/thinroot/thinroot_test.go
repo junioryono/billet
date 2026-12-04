@@ -400,8 +400,10 @@ func (h *harness) newDisk() *Disk {
 		h.t.Fatal(err)
 	}
 
-	// THE TESTS DRIVE THE PURGE THEMSELVES, so a kick starts no worker.
+	// THE TESTS DRIVE THE PURGE THEMSELVES, so a kick starts no worker; and the host's
+	// IO pressure paces none of them.
 	disk.kicks = nil
+	disk.ioPressure = nil
 
 	return disk
 }
@@ -423,6 +425,7 @@ func (h *harness) degraded(t *testing.T, reopen func(context.Context) (*thinpool
 	}
 
 	disk.kicks = nil
+	disk.ioPressure = nil
 
 	return disk
 }
@@ -2301,5 +2304,70 @@ func TestThePoolsVolumesArePurgedBeforeTheStoresTrash(t *testing.T) {
 
 	if waited {
 		t.Error("the store's trash was purged while the pool's discarded volume waited behind it")
+	}
+}
+
+// A TRIM YIELDS TO A HOST STARVED FOR IO (#394): while the pressure reads past the
+// limit, each chunk waits a poll at a time, at most trimQuietMax, then trims anyway;
+// a whole pass waits at most trimYieldMax; and a pressure that cannot be read waits
+// for nothing.
+func TestATrimYieldsToAHostStarvedForIO(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		pressure float64
+		known    bool
+		capacity config.ByteSize
+		capped   bool
+	}{
+		"busy, a volume":            {pressure: 40, known: true},
+		"busy, a pass past its cap": {pressure: 40, known: true, capacity: config.ByteSize(40 * thinpool.DiscardChunk), capped: true},
+		"quiet":                     {pressure: 2, known: true},
+		"pressure unreadable":       {pressure: 99},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+
+			if _, err := h.disk.CloneRootRecording(t.Context(), generation, nameA, tc.capacity, h.recorder(nameA)); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := h.disk.DiscardRoot(t.Context(), nameA); err != nil {
+				t.Fatal(err)
+			}
+
+			var waited time.Duration
+
+			h.disk.ioPressure = func() (float64, bool) { return tc.pressure, tc.known }
+			h.disk.pause = func(_ context.Context, d time.Duration) bool {
+				waited += d
+
+				return true
+			}
+
+			if removed, err := h.disk.PurgeTrash(t.Context()); err != nil || removed != 1 {
+				t.Fatalf("the purge removed %d, %v", removed, err)
+			}
+
+			chunks := time.Duration(len(h.host.trims))
+			if chunks == 0 {
+				t.Fatal("the purge trimmed nothing")
+			}
+
+			want := time.Duration(0)
+			if tc.known && tc.pressure >= trimPressureLimit {
+				want = min(chunks*trimQuietMax, trimYieldMax)
+			}
+
+			if tc.capped != (chunks*trimQuietMax > trimYieldMax) {
+				t.Fatalf("%d chunks do not test the pass's cap as the case says", chunks)
+			}
+
+			if waited != want {
+				t.Errorf("the purge waited %s over %d chunks, want %s", waited, chunks, want)
+			}
+		})
 	}
 }

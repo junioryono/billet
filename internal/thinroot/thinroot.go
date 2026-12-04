@@ -20,6 +20,7 @@ import (
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/psi"
 	"github.com/junioryono/billet/internal/regularfile"
 	"github.com/junioryono/billet/internal/store/ceph"
 	"github.com/junioryono/billet/internal/thinpool"
@@ -86,6 +87,11 @@ type Disk struct {
 	// as a test that drives the purge itself wants.
 	kicks      chan struct{}
 	workerOnce sync.Once
+
+	// ioPressure reads the host's IO `full avg10`, false when it cannot be read; nil
+	// paces nothing. pause waits d or until ctx ends, answering whether it waited.
+	ioPressure func() (float64, bool)
+	pause      func(ctx context.Context, d time.Duration) bool
 
 	// mu serialises this process's calls; the lock file serialises processes, of
 	// which a node can have two during a handover.
@@ -172,7 +178,8 @@ func newDisk(log *slog.Logger, store Store, dir, prefix string, fillLimitPercent
 	}
 
 	return &Disk{log: log, store: store, dir: dir, prefix: prefix, fillLimit: float64(fillLimitPercent) / 100,
-		kicks: make(chan struct{}, 1)}, nil
+		kicks: make(chan struct{}, 1), ioPressure: func() (float64, bool) { return psi.ReadFull(psi.IOPath) },
+		pause: pauseFor}, nil
 }
 
 // ErrPoolFull is a launch the pool cannot take because it is past its fill limit, out
@@ -539,10 +546,11 @@ func (d *Disk) purgeVolumes(ctx context.Context) (int, error) {
 	var (
 		removed  int
 		failures []error
+		budget   = trimYieldMax
 	)
 
 	for _, v := range discarded {
-		d.trim(ctx, pool, v)
+		d.trim(ctx, pool, v, &budget)
 
 		if !yield(ctx) {
 			return removed, errors.Join(append(failures, ctx.Err())...)
@@ -601,8 +609,10 @@ func (d *Disk) discardedOnPool(ctx context.Context) (*thinpool.Pool, []thinpool.
 // launch of its name, which removes the record and makes a new volume under the same
 // name, waits for one chunk at most and is never trimmed. A trim that fails is said
 // and stops no removal: it costs the drive's wear, never a guest's data.
-func (d *Disk) trim(ctx context.Context, pool *thinpool.Pool, v thinpool.Volume) {
+func (d *Disk) trim(ctx context.Context, pool *thinpool.Pool, v thinpool.Volume, budget *time.Duration) {
 	for offset := int64(0); ; {
+		d.waitForQuietIO(ctx, budget)
+
 		next, done, err := d.trimChunk(ctx, pool, v, offset)
 		if err != nil {
 			d.log.Warn("could not discard a removed root disk's blocks; the pool frees them without telling its drive",
@@ -620,6 +630,53 @@ func (d *Disk) trim(ctx context.Context, pool *thinpool.Pool, v thinpool.Volume)
 		if !yield(ctx) {
 			return
 		}
+	}
+}
+
+// The trim yields to the jobs on its host as the store's purge does (#394): before each
+// chunk, with no lock held, it reads how starved the host is for IO and, while that is
+// past trimPressureLimit, waits trimQuietPoll at a time, for at most trimQuietMax, then
+// trims anyway; a whole pass yields for at most trimYieldMax, so a host that is always
+// busy still gets its blocks back. `full avg10` counts every guest's IO on the host,
+// those on the pool's drive among them. A pressure that cannot be read paces nothing.
+const (
+	trimPressureLimit = 10.0
+	trimQuietPoll     = 15 * time.Second
+	trimQuietMax      = 2 * time.Minute
+	trimYieldMax      = 10 * time.Minute
+)
+
+// waitForQuietIO holds a chunk while the host is starved for IO, up to trimQuietMax
+// and while budget lasts, spending it.
+func (d *Disk) waitForQuietIO(ctx context.Context, budget *time.Duration) {
+	if d.ioPressure == nil || d.pause == nil {
+		return
+	}
+
+	for waited := time.Duration(0); waited < trimQuietMax && *budget >= trimQuietPoll; waited += trimQuietPoll {
+		full, known := d.ioPressure()
+		if !known || full < trimPressureLimit {
+			return
+		}
+
+		*budget -= trimQuietPoll
+
+		if !d.pause(ctx, trimQuietPoll) {
+			return
+		}
+	}
+}
+
+// pauseFor waits d or until ctx ends, and answers whether it waited the whole time.
+func pauseFor(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
