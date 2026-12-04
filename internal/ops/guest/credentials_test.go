@@ -154,7 +154,7 @@ func installedAgent(t *testing.T) string {
 	t.Helper()
 
 	claude := filepath.Join(t.TempDir(), "claude")
-	if err := forkSafeWriteFile(claude, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	if err := forkSafeWriteFile(claude, []byte("#!/bin/sh\n")); err != nil {
 		t.Fatal(err)
 	}
 

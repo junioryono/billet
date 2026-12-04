@@ -61,13 +61,11 @@ func stackSteps(repository, commit string) guestgolden.StackSteps {
 	}
 }
 
-// runBounded runs name with args in dir, as cred when it is given and root otherwise, in an
+// runBounded runs name with args in dir, as this process (root, in the guest), in an
 // environment of env alone, in a process group of its own that ctx's end kills whole, and
 // answers its standard output (to maxStackOutput). Its standard error is read by nothing:
 // what the repository's stack writes is never quoted.
-func runBounded(ctx context.Context, dir string, cred *syscall.Credential, env []string, name string,
-	args ...string,
-) ([]byte, error) {
+func runBounded(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	cmd.Env = append([]string{"PATH=" + stackPath, "LC_ALL=C"}, env...)
@@ -77,7 +75,7 @@ func runBounded(ctx context.Context, dir string, cred *syscall.Credential, env [
 	var stdout limitedBuffer
 
 	cmd.Stdout = &stdout
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred, Setpgid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return nil
@@ -155,7 +153,7 @@ func (d *dockerCLI) run(ctx context.Context, args ...string) ([]byte, error) {
 
 	home := self.HomeDir
 
-	return runBounded(ctx, d.checkout, nil, []string{"HOME=" + home}, d.bin, args...)
+	return runBounded(ctx, d.checkout, []string{"HOME=" + home}, d.bin, args...)
 }
 
 // composeArgs is `docker compose` for the declared project: its files and env file beneath
@@ -187,7 +185,7 @@ func (d *dockerCLI) Start(ctx context.Context) error {
 			return err
 		}
 
-		if _, err := runBounded(ctx, "/", nil, nil, d.systemctlBin(), "start", "docker.service"); err != nil {
+		if _, err := runBounded(ctx, "/", nil, d.systemctlBin(), "start", "docker.service"); err != nil {
 			return err
 		}
 	}
@@ -206,7 +204,7 @@ func (d *dockerCLI) Start(ctx context.Context) error {
 			return errors.New("dockerd runs without live-restore, so a fork's restart of it would end every warm container")
 		}
 
-		if _, err := runBounded(ctx, "/", nil, nil, d.systemctlBin(), "restart", "docker.service"); err != nil {
+		if _, err := runBounded(ctx, "/", nil, d.systemctlBin(), "restart", "docker.service"); err != nil {
 			return err
 		}
 	}
@@ -455,7 +453,7 @@ func (d *dockerCLI) volumes(ctx context.Context, all []inspected) (map[string]vo
 	}
 
 	if len(names) == 0 {
-		return nil, nil
+		return map[string]volumeInspected{}, nil
 	}
 
 	raw, err := d.run(ctx, append([]string{"volume", "inspect"}, names...)...)
@@ -481,7 +479,7 @@ type commandRun func(ctx context.Context, name string, args ...string) ([]byte, 
 
 // systemctlRun is commandRun in the guest.
 func systemctlRun(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return runBounded(ctx, "/", nil, nil, name, args...)
+	return runBounded(ctx, "/", nil, name, args...)
 }
 
 // warmUp runs argv in checkout as account (its groups, docker's among them, its home and its

@@ -488,7 +488,7 @@ func TestTheAgentsIdentityIsItsCommandsAlone(t *testing.T) {
 	// TMUX'S STAND-IN, which records the environment it was run in and its arguments.
 	tmux := filepath.Join(dir, "tmux")
 	if err := forkSafeWriteFile(tmux, []byte("#!/bin/sh\n{ env; echo ARGS; for a in \"$@\"; do echo \"$a\"; done; } >\""+
-		seen+"\"\n"), 0o755); err != nil {
+		seen+"\"\n")); err != nil {
 		t.Fatal(err)
 	}
 

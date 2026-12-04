@@ -170,7 +170,7 @@ func TestACommandTheStackRunsEndsAtItsBound(t *testing.T) {
 	dir := t.TempDir()
 	started := time.Now()
 
-	_, err := runBounded(ctx, dir, nil, nil, "/bin/sh", "-c",
+	_, err := runBounded(ctx, dir, nil, "/bin/sh", "-c",
 		`trap "" TERM; sleep 300 & echo $! >grandchild; wait`)
 	if err == nil {
 		t.Fatal("a command past its bound answered no error")
@@ -210,12 +210,12 @@ func TestACommandTheStackRunsEndsAtItsBound(t *testing.T) {
 		t.Error("a command past its bound left the child it started running")
 	}
 
-	if out, err := runBounded(t.Context(), t.TempDir(), nil, nil, "/bin/sh", "-c", "printf answered"); err != nil ||
+	if out, err := runBounded(t.Context(), t.TempDir(), nil, "/bin/sh", "-c", "printf answered"); err != nil ||
 		string(out) != "answered" {
 		t.Errorf("a command within its bound answered %q, %v", out, err)
 	}
 
-	if _, err := runBounded(t.Context(), t.TempDir(), nil, nil, "/bin/sh", "-c",
+	if _, err := runBounded(t.Context(), t.TempDir(), nil, "/bin/sh", "-c",
 		`printf 'STDERR-MARKER' >&2; printf 'STDOUT-MARKER'; exit 3`); err == nil ||
 		strings.Contains(err.Error(), "MARKER") {
 		t.Errorf("a command that failed answered %v, want an error quoting nothing it wrote", err)
@@ -339,11 +339,11 @@ func TestTheBuildsDockerdKeepsItsContainers(t *testing.T) {
 			"line=$(sed -n \"${n}p\" '" + answers + "'); [ -n \"$line\" ] || line=$(tail -n1 '" + answers + "')\n" +
 			"printf '%s\\n' \"$line\"\n"
 
-		if err := forkSafeWriteFile(docker, []byte(script), 0o755); err != nil {
+		if err := forkSafeWriteFile(docker, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 
-		if err := forkSafeWriteFile(systemctl, []byte("#!/bin/sh\necho \"$1\" >>'"+log+"'\n"), 0o755); err != nil {
+		if err := forkSafeWriteFile(systemctl, []byte("#!/bin/sh\necho \"$1\" >>'"+log+"'\n")); err != nil {
 			t.Fatal(err)
 		}
 
@@ -369,7 +369,7 @@ func TestTheBuildsDockerdKeepsItsContainers(t *testing.T) {
 	dir := t.TempDir()
 	docker := filepath.Join(dir, "docker")
 
-	if err := forkSafeWriteFile(docker, []byte("#!/bin/sh\necho false\n"), 0o755); err != nil {
+	if err := forkSafeWriteFile(docker, []byte("#!/bin/sh\necho false\n")); err != nil {
 		t.Fatal(err)
 	}
 
