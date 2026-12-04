@@ -1097,7 +1097,8 @@ func (h heldRules) ownPath(b binding) bool {
 	path := !guests.flagged && guests.hookedAs("prerouting", "filter", "prerouting") &&
 		guests.maps["guests"][name] == "job_"+b.key
 	if b.kind == BridgePort {
-		path = path && !h.routed.flagged && h.routed.rules["port_l3"] == want[routedTable+" port_l3"] &&
+		path = path && !h.routed.flagged && h.routed.hookedAs("port_l3", "filter", "prerouting") &&
+			h.routed.rules["port_l3"] == want[routedTable+" port_l3"] &&
 			slices.Contains(h.routed.sets["bridge_ports"], name)
 	}
 
@@ -1112,10 +1113,34 @@ func (h heldRules) ownPath(b binding) bool {
 // process wrote, when it closed the guest, or the path it last wrote otherwise.
 func (h heldRules) ownGone(a *attached) bool {
 	if a.closedByUs {
-		return !h.closes(a.Key, a.Interface, a.Kind)
+		return !h.ingressClosed(a.Key, a.Interface, a.Kind)
 	}
 
 	return !h.ownPath(a.installed)
+}
+
+// ingressOpen says whether what key's guest sends on iface falls through to the base chain's accept:
+// its table not there or flagged, its prerouting hook gone or not dispatching, iface's element not
+// jumping to its job chain, or that chain empty. A chain holding its list's rules, or this node's drop,
+// holds; so whether a closed guest ran open is this, never whether its drop was written yet.
+func (h heldRules) ingressOpen(key, iface string, kind Kind) bool {
+	guests := h.of(kind.table())
+
+	return !guests.declared || guests.flagged || !guests.hookedAs("prerouting", "filter", "prerouting") ||
+		guests.rules["prerouting"] == 0 || guests.maps["guests"][fmt.Sprintf("%q", iface)] != "job_"+key ||
+		guests.rules["job_"+key] == 0
+}
+
+// ingressClosed says whether everything key's guest sends on iface reaches closedScript's drop: its
+// table declared, with no flags, its prerouting hook dispatching by interface, iface's element
+// jumping to its job chain, and that chain a drop alone. What it was cut off from is not asked: a
+// guest that sends nothing reaches nothing, so this is what says whether a closed guest ran open.
+func (h heldRules) ingressClosed(key, iface string, kind Kind) bool {
+	guests := h.of(kind.table())
+
+	return guests.declared && !guests.flagged && guests.hookedAs("prerouting", "filter", "prerouting") &&
+		guests.chainIs("prerouting", exprDispatch) &&
+		guests.maps["guests"][fmt.Sprintf("%q", iface)] == "job_"+key && guests.chainIs("job_"+key, exprDrop)
 }
 
 // mapElement is one element of a verdict map: a key and the chain it jumps to.

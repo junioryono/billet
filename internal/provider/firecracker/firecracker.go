@@ -144,6 +144,11 @@ type Provider struct {
 	poolStops      poolStops
 	listForStops   func(ctx context.Context) ([]*Instance, error)
 	endingForStops func() []string
+	// findForStops finds an owed key's instance, nil meaning Find; only a test sets it. poolReading
+	// is the pool's one read in flight, under poolMu.
+	findForStops func(ctx context.Context, name string) (*Instance, bool, error)
+	poolMu       sync.Mutex
+	poolReading  chan poolAnswer
 
 	// lifecycleGate stands in front of the host-wide flock inside this process: a
 	// launch or teardown takes one unit and List takes all of them. Its waiters are

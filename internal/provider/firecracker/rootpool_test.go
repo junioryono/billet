@@ -3,7 +3,9 @@ package firecracker
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,7 +98,7 @@ func TestNextInterruptionNamesAGuestOwedAnEndWithNoPool(t *testing.T) {
 
 	var asks int
 
-	p := &Provider{disk: noWatcherDisk{}, listForStops: list, endingForStops: func() []string {
+	p := &Provider{disk: noWatcherDisk{}, listForStops: list, findForStops: finder(list), endingForStops: func() []string {
 		asks++
 		if asks < 3 {
 			return nil
@@ -118,7 +120,7 @@ func TestNextInterruptionNamesAGuestOwedAnEndWithNoPool(t *testing.T) {
 	for _, disk := range []*markedDisk{{}, {err: errors.New("dmsetup: timed out")}} {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 
-		n, err := (&Provider{disk: disk, listForStops: list, endingForStops: func() []string {
+		n, err := (&Provider{disk: disk, listForStops: list, findForStops: finder(list), endingForStops: func() []string {
 			return []string{"billet-a"}
 		}}).NextInterruption(ctx)
 
@@ -135,11 +137,11 @@ type markedDisk struct {
 	RootDisk
 	lost []string
 	err  error
-	asks int
+	asks atomic.Int32
 }
 
 func (d *markedDisk) LostWrites(context.Context) ([]string, error) {
-	d.asks++
+	d.asks.Add(1)
 
 	return d.lost, d.err
 }
@@ -164,8 +166,8 @@ func TestNextInterruptionNamesTheMarkedGuests(t *testing.T) {
 
 	clean := &markedDisk{}
 	if n, err := (&Provider{disk: clean, listForStops: list}).NextInterruption(ctx); n != nil ||
-		!errors.Is(err, context.DeadlineExceeded) || clean.asks < 2 {
-		t.Errorf("a pool with nothing marked answered %+v, %v after %d asks", n, err, clean.asks)
+		!errors.Is(err, context.DeadlineExceeded) || clean.asks.Load() < 2 {
+		t.Errorf("a pool with nothing marked answered %+v, %v after %d asks", n, err, clean.asks.Load())
 	}
 
 	ctx, cancel = context.WithTimeout(t.Context(), 30*time.Millisecond)
@@ -223,7 +225,7 @@ func TestAnOwedEndIsNotHeldBehindAPoolsRead(t *testing.T) {
 
 	go func() {
 		// OWED ONLY ONCE THE POOL'S READ HAS BEGUN.
-		n, err := (&Provider{disk: disk, listForStops: list, endingForStops: func() []string {
+		n, err := (&Provider{disk: disk, listForStops: list, findForStops: finder(list), endingForStops: func() []string {
 			select {
 			case <-disk.entered:
 				return []string{"billet-a"}
@@ -243,6 +245,112 @@ func TestAnOwedEndIsNotHeldBehindAPoolsRead(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("an owed end waited behind a pool's read")
 	}
+}
+
+// finder is Find over what list answers, as the provider's own Find answers one name.
+func finder(list func(context.Context) ([]*Instance, error)) func(context.Context, string) (*Instance, bool, error) {
+	return func(ctx context.Context, name string) (*Instance, bool, error) {
+		instances, err := list(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+
+		for _, inst := range instances {
+			if inst.Name == name {
+				return inst, true, nil
+			}
+		}
+
+		return nil, false, nil
+	}
+}
+
+// AN OWED END IS FOUND BY ITS OWN NAME, AND ONE THAT CANNOT BE FOUND KEEPS NO OTHER BACK (#1450): the
+// provider's List takes every jail, and one that cannot be read would hold every stop.
+func TestAnOwedEndIsFoundByItsName(t *testing.T) {
+	t.Parallel()
+
+	find := func(_ context.Context, name string) (*Instance, bool, error) {
+		if name == "billet-a" {
+			return nil, false, errors.New("its jail cannot be read")
+		}
+
+		return &Instance{ID: "i" + strings.TrimPrefix(name, "billet-"), Name: name}, true, nil
+	}
+
+	p := &Provider{disk: noWatcherDisk{}, findForStops: find, endingForStops: func() []string {
+		return []string{"billet-a", "billet-b"}
+	}, listForStops: func(context.Context) ([]*Instance, error) {
+		return nil, errors.New("a jail nothing owes an end cannot be read")
+	}}
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	n, err := p.NextInterruption(ctx)
+	if err != nil || n == nil || n.InstanceID != "ib" {
+		t.Fatalf("answered %+v, %v, want the owed end that could be found", n, err)
+	}
+}
+
+// ONE POOL READ AT A TIME, ACROSS CALLS (#1450): a read a call left waiting on its lock is the next
+// call's, never begun again beside it.
+func TestAPoolReadIsNeverBegunBesideOneInFlight(t *testing.T) {
+	poll := poolFullPoll
+	poolFullPoll = 10 * time.Millisecond
+	t.Cleanup(func() { poolFullPoll = poll })
+
+	var reads atomic.Int32
+
+	release := make(chan struct{})
+	disk := countingDisk{reads: &reads, release: release}
+
+	// OWED AT EVERY CALL'S SECOND POLL ONLY, so each call reaches the pool's read before it answers.
+	var polls atomic.Int32
+
+	p := &Provider{disk: disk, findForStops: func(_ context.Context, name string) (*Instance, bool, error) {
+		return &Instance{ID: "i-" + name, Name: name}, true, nil
+	}, endingForStops: func() []string {
+		if polls.Add(1)%2 == 1 {
+			return nil
+		}
+
+		return []string{"billet-a"}
+	}}
+
+	for range 3 {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+
+		n, err := p.NextInterruption(ctx)
+
+		cancel()
+
+		if err != nil || n == nil {
+			t.Fatalf("answered %+v, %v", n, err)
+		}
+
+		p.poolStops = poolStops{}
+	}
+
+	close(release)
+
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("the pool was read %d times while one read was in flight", got)
+	}
+}
+
+// countingDisk is a root disk whose pool's reads are counted and wait until released.
+type countingDisk struct {
+	RootDisk
+	reads   *atomic.Int32
+	release chan struct{}
+}
+
+func (d countingDisk) LostWrites(context.Context) ([]string, error) {
+	d.reads.Add(1)
+	<-d.release
+
+	return nil, nil
 }
 
 // noWatcherDisk is a root disk without a pool.

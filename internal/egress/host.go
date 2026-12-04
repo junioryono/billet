@@ -120,8 +120,12 @@ type attached struct {
 	// (#1320). Read and written under the lifecycle lock.
 	applied string
 	// closedByUs says its rules are a drop this process wrote (closeLive), which a reinstall
-	// replaces without reporting them as removed by something else. Under the lifecycle lock.
-	closedByUs bool
+	// replaces without reporting them as removed by something else; closing says this process owes
+	// it that drop, written or not, until its rules are written again. Under the lifecycle lock.
+	closedByUs, closing bool
+	// recorded is the interface and table its record names, for a lost guest whose record was read:
+	// whether its job ran open is judged there alone, never on an alias's evidence.
+	recorded *closeTarget
 	// installed is the binding its rules were last written from, which only says what the rules
 	// in force should count while the host's networks cannot be read; nothing is written from
 	// it. Under the lifecycle lock.
@@ -1207,7 +1211,7 @@ func (h *Host) verify(ctx context.Context) {
 			switch {
 			case a.lost:
 				h.closeLost(ctx, a)
-			case a.closedByUs && a.listed:
+			case (a.closedByUs || a.closing) && a.listed:
 				h.closeLive(ctx, a, err, false)
 			}
 		}
@@ -1256,9 +1260,12 @@ func (h *Host) verify(ctx context.Context) {
 
 			// A CI JOB OPEN AGAIN, ITS DROP'S DISPATCH GONE, is owed its end: it was a list, and what
 			// it did meanwhile cannot pass for a run under it.
-			if a.Kind == BridgePort && !a.unknown && slices.ContainsFunc(a.closeOn, func(t closeTarget) bool {
-				return t.kind == BridgePort && held.bridge.maps["guests"][fmt.Sprintf("%q", t.iface)] != "job_"+a.Key
-			}) {
+			job := closeTarget{a.Interface, a.Kind}
+			if a.recorded != nil {
+				job = *a.recorded
+			}
+
+			if job.kind == BridgePort && !a.unknown && held.ingressOpen(a.Key, job.iface, job.kind) {
 				h.oweEnd(a)
 			}
 
@@ -1366,7 +1373,7 @@ func (h *Host) install(ctx context.Context, a *attached, b binding) error {
 		return err
 	}
 
-	a.applied, a.installed, a.closedByUs = b.derived(), b, false
+	a.applied, a.installed, a.closedByUs, a.closing = b.derived(), b, false, false
 
 	return nil
 }
@@ -1378,7 +1385,7 @@ func (h *Host) install(ctx context.Context, a *attached, b binding) error {
 // HAD GONE (gone) IS OWED ITS END (#1450): they could not be put back, and its report is not the
 // whole job's.
 func (h *Host) closeLive(ctx context.Context, a *attached, why error, gone bool) {
-	a.applied = ""
+	a.applied, a.closing = "", true
 
 	if gone {
 		a.rec.incomplete()
@@ -1388,16 +1395,18 @@ func (h *Host) closeLive(ctx context.Context, a *attached, why error, gone bool)
 		}
 	}
 
-	// CLOSED BY THIS PROCESS ONLY ONCE ITS DROP WENT IN: one nft refused leaves its rules as they
-	// were, which the next sweep judges as they are.
-	if err := h.writeClosed(ctx, a.Key, a.Interface, a.Kind); err != nil {
+	// CLOSED BY THIS PROCESS ONLY ONCE THE DROP OF WHAT IT SENDS WENT IN: one nft refused leaves its
+	// rules as they were, which the next sweep judges as they are.
+	dropped, err := h.writeClosed(ctx, a.Key, a.Interface, a.Kind)
+	a.closedByUs = a.closedByUs || dropped
+
+	if err != nil {
 		h.log.Error("a running guest's rules are not proved in force and could not be written, nor could it be "+
-			"closed; this is tried again at the next sweep", "guest", a.Key, "error", errors.Join(why, err))
+			"wholly closed; this is tried again at the next sweep", "guest", a.Key, "dropped", dropped,
+			"error", errors.Join(why, err))
 
 		return
 	}
-
-	a.closedByUs = true
 
 	h.log.Error("a running guest's rules are not proved in force and could not be written, so it is closed "+
 		"until they can be; this is tried again at the next sweep", "guest", a.Key, "error", why)
@@ -1501,6 +1510,10 @@ func (h *Host) lose(ctx context.Context, a *attached, l loss) {
 	}
 
 	a.also = also
+	if l.file != nil {
+		a.recorded = &closeTarget{l.file.Interface, l.file.Kind}
+	}
+
 	a.lost, a.closeOn, a.fwd, a.policy = true, targets, nil, nil
 	a.listed, a.judged, a.removalOnly = true, true, false
 	a.unproved, a.unknown = a.unproved || l.unproved, a.unknown || l.unknown
@@ -1535,7 +1548,7 @@ func (h *Host) closeLost(ctx context.Context, a *attached) {
 	// EACH INTERFACE IN TRANSACTIONS OF ITS OWN: one the kernel refuses (an element another chain
 	// holds) never keeps the rest open.
 	for _, t := range targets {
-		if err := h.writeClosed(ctx, a.Key, t.iface, t.kind); err != nil {
+		if _, err := h.writeClosed(ctx, a.Key, t.iface, t.kind); err != nil {
 			h.log.Error("could not close a running guest this process cannot serve; this is tried again at the "+
 				"next sweep", "guest", a.Key, "interface", t.iface, "error", err)
 		}
@@ -1544,21 +1557,24 @@ func (h *Host) closeLost(ctx context.Context, a *attached) {
 
 // writeClosed writes closedScript's transactions for key on iface, each bounded on its own and past
 // a caller's cancellation: the drop first, then a bridge port's cut-off, so a refusal of the cut-off
-// never takes the drop with it, and a slow one never leaves the rest no time. An error is any part's.
-func (h *Host) writeClosed(ctx context.Context, key, iface string, kind Kind) error {
+// never takes the drop with it, and a slow one never leaves the rest no time. It answers whether the
+// drop itself went in, and any part's error.
+func (h *Host) writeClosed(ctx context.Context, key, iface string, kind Kind) (bool, error) {
 	parts := closedParts(key, iface, kind)
 	errs := make([]error, 0, len(parts))
+	dropped := false
 
-	for _, part := range parts {
+	for i, part := range parts {
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeLostBound)
 		_, err := h.nft(closeCtx, part, "-f", "-")
 
 		cancel()
 
+		dropped = dropped || (i == 0 && err == nil)
 		errs = append(errs, err)
 	}
 
-	return errors.Join(errs...)
+	return dropped, errors.Join(errs...)
 }
 
 // endSuffix names the file that says a guest's job is owed its end (#1450), beside its record:
@@ -1657,7 +1673,8 @@ func (h *Host) keepEnds(running map[string]bool) {
 		kept := a.endKept
 		h.mu.Unlock()
 
-		if !kept {
+		// AND ONE KEPT THAT HAS GONE SINCE: a restart would forget it.
+		if marked, err := h.endMarked(a.Key); !kept || (err == nil && !marked) {
 			h.oweEnd(a)
 		}
 	}
@@ -3365,7 +3382,7 @@ func (h *Host) reconcileOne(ctx context.Context, a *attached, running bool) {
 			h.lose(ctx, a, loss{file: &file, unknown: true,
 				why: errors.New("egress: its record names no list and no bridge guest's interface")})
 		}
-	case h.hasDenyChain(ctx, a) || h.hasPorts(ctx, a):
+	case h.anyDenyChain(ctx, a) || h.hasPorts(ctx, a):
 		// RULES WITH NO RECORD OF THEIR POLICY, which nothing can serve: lost, closed whole, a
 		// workspace's because it may be a public one, and a list's because nothing can say what
 		// it may resolve (a deny chain, or a port cut off, is only ever a list's). Its rules were a
@@ -3444,10 +3461,11 @@ func (h *Host) recordedPathGone(ctx context.Context, key, iface string) bool {
 	}
 
 	if held.closedShape(key, BridgePort) {
-		return false
+		return !held.ingressClosed(key, iface, BridgePort)
 	}
 
-	return bridge.rules["job_"+key] == 0 || bridge.rules["deny_"+key] == 0
+	return bridge.rules["job_"+key] == 0 || bridge.rules["deny_"+key] == 0 ||
+		!bridge.hookedAs("prerouting", "filter", "prerouting")
 }
 
 // ingressOf says whether iface's element in kind's table jumps to key's job chain. A listing that
@@ -3500,6 +3518,22 @@ func (h *Host) heldByAnother(key, iface string) error {
 	}
 
 	return nil
+}
+
+// anyDenyChain is hasDenyChain in every table a scan found the guest dispatched in, not only its
+// first: a stale element in the other table names that table first.
+func (h *Host) anyDenyChain(ctx context.Context, a *attached) bool {
+	if h.hasDenyChain(ctx, a) {
+		return true
+	}
+
+	for _, t := range a.dispatches {
+		if t.kind != a.Kind && h.hasDenyChain(ctx, &attached{Attachment: Attachment{Key: a.Key, Kind: t.kind}}) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // hasPorts says whether a's key holds a bridge port's cut-off, which only a listed guest has. A
@@ -3752,6 +3786,16 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) erro
 
 	guest.fwd.serve(ctx)
 	h.forgetFlows(guest)
+
+	// A WORKSPACE SERVED ON A NAME IT WAS CLOSED ON AS A BRIDGE PORT is no bridge port: that refusal at
+	// the IP layer would drop everything it sends.
+	if attachment.Kind == Routed && slices.Contains(elsewhere, closeTarget{attachment.Interface, BridgePort}) {
+		if err := h.removeEachOf(ctx, fmt.Sprintf("delete element %s bridge_ports { %q }\n", Routed.table(),
+			attachment.Interface)); err != nil {
+			h.log.Error("a workspace served on a name it was closed on as a bridge port is still refused as one",
+				"guest", a.Key, "error", err)
+		}
+	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -4011,9 +4055,18 @@ func parseRecord(data []byte, key string) (attachmentFile, error) {
 
 	// EVERY SCHEMA NAMES WHAT BILLET ALWAYS WRITES (#1450): a record whose listed field, kind or
 	// interface is missing would read as an open guest of no kind, which hands a closed guest's rules
-	// back, so it is a file this cannot read as it says.
+	// back, so it is a file this cannot read as it says. And an open record names nothing only a list
+	// has, a kind billet has and an interface a rule can name.
 	if err := namesFields(data, "listed", "kind", "interface", "key", "schema"); err != nil {
 		return attachmentFile{}, fmt.Errorf("egress: read the policy of %s: %w", key, err)
+	}
+
+	if !file.Listed && (len(file.Allow) > 0 || len(file.Storage) > 0) {
+		return attachmentFile{}, fmt.Errorf("egress: the policy file of %s is open and names a list", key)
+	}
+
+	if (file.Kind != BridgePort && file.Kind != Routed) || !ifaceRe.MatchString(file.Interface) {
+		return attachmentFile{}, fmt.Errorf("egress: the policy file of %s names no kind or interface billet writes", key)
 	}
 
 	return file, nil

@@ -65,45 +65,20 @@ func (p *Provider) NextInterruption(ctx context.Context) (*provider.Interruption
 		list = p.List
 	}
 
-	// A POOL'S READ RUNS BESIDE THE POLL, one at a time: it can wait minutes on its lock, and an end
-	// owed meanwhile is named at the next poll, never after it. Its channel holds its one answer, so a
-	// read still going when this returns leaves nothing behind it.
-	type poolRead struct {
-		lost []string
-		err  error
-	}
-
-	var reading chan poolRead
-
 	for {
 		var (
-			lost, ending []string
-			poolErr      error
+			lost    []string
+			poolErr error
 		)
 
-		if endings != nil {
-			ending = endings()
+		if notice := p.owedEnd(ctx, endings); notice != nil {
+			return notice, nil
 		}
 
-		if len(ending) > 0 {
-			instances, err := list(ctx)
-			if err != nil {
-				return nil, err
-			}
-
-			if notice := p.poolStops.next(instances, nil, ending, time.Now()); notice != nil {
-				return notice, nil
-			}
-		}
-
-		if watches && reading == nil {
-			reading = make(chan poolRead, 1)
-
-			go func(answer chan<- poolRead) {
-				l, err := watcher.LostWrites(ctx)
-				answer <- poolRead{l, err}
-			}(reading)
-		}
+		// A POOL'S READ RUNS BESIDE THE POLL, ONE AT A TIME, THE PROVIDER'S: it can wait minutes on
+		// its lock, and an end owed meanwhile is named at the next poll, never after it; a read still
+		// going when this returns is taken up by the next call, never begun again beside it.
+		reading := p.poolRead(ctx, watcher, watches)
 
 		timer := time.NewTimer(poolFullPoll)
 
@@ -114,10 +89,16 @@ func (p *Provider) NextInterruption(ctx context.Context) (*provider.Interruption
 			return nil, ctx.Err()
 		case r := <-reading:
 			timer.Stop()
+			p.poolReadDone()
 
-			reading, lost, poolErr = nil, r.lost, r.err
+			lost, poolErr = r.lost, r.err
 		case <-timer.C:
 			continue
+		}
+
+		// AN END OWED WHILE IT WAS READ IS NAMED BEFORE ANYTHING IT SAYS.
+		if notice := p.owedEnd(ctx, endings); notice != nil {
+			return notice, nil
 		}
 
 		if len(lost) > 0 {
@@ -126,7 +107,7 @@ func (p *Provider) NextInterruption(ctx context.Context) (*provider.Interruption
 				return nil, err
 			}
 
-			if notice := p.poolStops.next(instances, lost, ending, time.Now()); notice != nil {
+			if notice := p.poolStops.next(instances, lost, nil, time.Now()); notice != nil {
 				return notice, nil
 			}
 		}
@@ -145,6 +126,76 @@ func (p *Provider) NextInterruption(ctx context.Context) (*provider.Interruption
 		case <-wait.C:
 		}
 	}
+}
+
+// poolAnswer is one read of a pool: what it says lost writes, or why it could not be read.
+type poolAnswer struct {
+	lost []string
+	err  error
+}
+
+// poolRead is the channel the pool's one read in flight answers on, begun when none is: a read a
+// call left going is the next call's to take up.
+func (p *Provider) poolRead(ctx context.Context, watcher spaceWatcher, watches bool) <-chan poolAnswer {
+	if !watches {
+		return nil
+	}
+
+	p.poolMu.Lock()
+	defer p.poolMu.Unlock()
+
+	if p.poolReading == nil {
+		answer := make(chan poolAnswer, 1)
+		p.poolReading = answer
+
+		go func() {
+			l, err := watcher.LostWrites(ctx)
+			answer <- poolAnswer{l, err}
+		}()
+	}
+
+	return p.poolReading
+}
+
+// poolReadDone says the read in flight has been taken up.
+func (p *Provider) poolReadDone() {
+	p.poolMu.Lock()
+	defer p.poolMu.Unlock()
+
+	p.poolReading = nil
+}
+
+// owedEnd is a notice for the first guest egress owes an end that this provider finds, by its own
+// Find, never the whole List: one jail that cannot be read keeps no other's stop back.
+func (p *Provider) owedEnd(ctx context.Context, endings func() []string) *provider.InterruptionNotice {
+	if endings == nil {
+		return nil
+	}
+
+	find := p.findForStops
+	if find == nil {
+		find = p.Find
+	}
+
+	// READ ONCE: what is owed is one answer, the one its instances were found for.
+	owed := endings()
+
+	var instances []*Instance
+
+	for _, key := range owed {
+		inst, ok, err := find(ctx, key)
+		if err != nil || !ok {
+			continue
+		}
+
+		instances = append(instances, inst)
+	}
+
+	if len(instances) == 0 {
+		return nil
+	}
+
+	return p.poolStops.next(instances, nil, owed, time.Now())
 }
 
 // next is a notice for the first listed guest owed a stop, by its root disk's name (lost) or

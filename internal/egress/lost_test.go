@@ -614,6 +614,8 @@ func TestAFailedAdoptionEndsAJobOnlyWhenItsRulesHadGone(t *testing.T) {
 				bridge += `,{"rule":{"chain":"deny_` + guestKey + `"}}`
 			}
 
+			bridge += "," + strings.Join(baseChains("bridge billet_egress"), ",") + `,{"rule":{"chain":"prerouting"}}`
+
 			f.tableListing = func(call string) string {
 				if strings.Contains(call, "bridge billet_egress") {
 					return `{"nftables":[` + bridge + `]}`
@@ -1364,8 +1366,41 @@ func TestAClosedJobIsEndedOnlyWhenItsDropGoes(t *testing.T) {
 		t.Fatalf("Ending() = %v after the first sweep", got)
 	}
 
-	// ITS DROP IN FORCE: still no end owed.
+	// ITS DROP IN FORCE, ITS CUT-OFF NOT: it sends nothing, so still no end owed.
 	closedTables(t, f, guestTap)
+
+	f.mu.Lock()
+	closed := f.tableListing
+	f.tableListing = func(call string) string {
+		listing := closed(call)
+		if !strings.Contains(call, "bridge billet_egress") {
+			return listing
+		}
+
+		var doc struct {
+			Nftables []map[string]any `json:"nftables"`
+		}
+		if err := json.Unmarshal([]byte(listing), &doc); err != nil {
+			t.Error(err)
+
+			return listing
+		}
+
+		doc.Nftables = slices.DeleteFunc(doc.Nftables, func(e map[string]any) bool {
+			m, ok := e["map"].(map[string]any)
+
+			return ok && m["name"] == "ports"
+		})
+
+		out, err := json.Marshal(doc)
+		if err != nil {
+			t.Error(err)
+		}
+
+		return string(out)
+	}
+	f.mu.Unlock()
+
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
 	if got := h.Ending(); len(got) != 0 {
@@ -1775,5 +1810,121 @@ func TestAJobFoundClosedIsNotOwedItsEnd(t *testing.T) {
 
 	if got := h.Ending(); len(got) != 0 {
 		t.Fatalf("Ending() = %v for a job found closed", got)
+	}
+}
+
+// AN OPEN RECORD THAT NAMES A LIST, OR NO KIND OR INTERFACE BILLET WRITES, IS NO RECORD (#1450): read as
+// open it would serve a list's guest open.
+func TestAnOpenRecordNamingAListIsUnreadable(t *testing.T) {
+	t.Parallel()
+
+	for _, data := range []string{
+		`{"schema":2,"key":"` + guestKey + `","interface":"bw-3","kind":"routed","network":"bw-3","listed":false,` +
+			`"allow":["example.com"],"gateway":"10.236.0.1/30","upstream":"10.9.0.1:53"}`,
+		`{"schema":1,"key":"` + guestKey + `","interface":"bt-7","kind":"other","network":"billet0","listed":false}`,
+		`{"schema":1,"key":"` + guestKey + `","interface":"bt 7","kind":"bridge-port","network":"billet0","listed":false}`,
+	} {
+		if _, err := parseRecord([]byte(data), guestKey); err == nil {
+			t.Errorf("%s read as a record", data)
+		}
+	}
+}
+
+// A SERVED GUEST WHOSE CLOSE nft REFUSED IS CLOSED AGAIN WHEN NOTHING CAN BE LISTED: the close is owed
+// whether or not it went in (#1450).
+func TestARefusedServedCloseIsTriedAgainWhenNothingCanBeRead(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	f.mu.Lock()
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+	f.refuse = func(script string, _ []string) error {
+		if strings.Contains(script, "redirect to :") || strings.Contains(script, "job_"+guestKey+" drop") {
+			return errors.New("Error: Could not process rule: Operation not permitted")
+		}
+
+		return nil
+	}
+	f.mu.Unlock()
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if a := h.live[guestKey]; a == nil || a.closedByUs || !a.closing {
+		t.Fatalf("a close nft refused is not owed: %+v", a)
+	}
+
+	f.mu.Lock()
+	f.tableListing = nil
+	f.refuse = nil
+	f.mu.Unlock()
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if closesWritten(f, bridgeTable, guestTap) == 0 {
+		t.Fatal("an owed close was not tried again when nothing could be read")
+	}
+}
+
+// A KEPT OWED END WHOSE FILE HAS GONE IS WRITTEN AGAIN: a restart would forget it (#1450).
+func TestAnOwedEndsFileIsKept(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	a := &attached{Attachment: aGuest()}
+	h.oweEnd(a)
+
+	h.mu.Lock()
+	h.live[guestKey] = a
+	h.mu.Unlock()
+
+	path := filepath.Join(h.stateDir, guestKey+endSuffix)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	h.lifecycle.Lock()
+	h.keepEnds(map[string]bool{guestKey: true})
+	h.lifecycle.Unlock()
+
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("an owed end's file that went was not written again: %v", err)
+	}
+}
+
+// A GUEST WITH NO RECORD WHOSE DENY CHAIN IS IN THE OTHER TABLE IS A LIST'S, its stale element in the
+// first table notwithstanding: lost, never removed on its device's word (#1450).
+func TestADenyChainInTheOtherTableIsAListsEvidence(t *testing.T) {
+	t.Parallel()
+
+	const veth = "bw-3"
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+	f.routedGuests = `{"nftables":[{"map":{"elem":[["` + veth + `",{"jump":{"target":"job_` + guestKey + `"}}]]}}]}`
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+	f.refuse = func(_ string, args []string) error {
+		// THE BRIDGE TABLE HOLDS NO DENY CHAIN; THE ROUTED ONE DOES.
+		if strings.Contains(strings.Join(args, " "), "chain bridge billet_egress deny_") {
+			return errors.New("Error: No such file or directory")
+		}
+
+		return nil
+	}
+	f.denyHeld = true
+
+	h := aHost(t, f)
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if a := h.live[guestKey]; a == nil || !a.lost {
+		t.Fatalf("a guest whose deny chain is in the other table was not kept closed: %+v", a)
 	}
 }
