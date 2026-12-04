@@ -534,8 +534,9 @@ func TestARestartASettleHeldBackIsAskedAgainUncharged(t *testing.T) {
 
 	for name, c := range map[string]struct {
 		// answers is the start answering its request held, garbles it answering what cannot be read;
-		// settles a settle's marker left holding.
-		answers, garbles, settles bool
+		// settles a settle's marker left holding, signals a settle's note that it signalled the unit;
+		// stale an answer left from an earlier request.
+		answers, garbles, settles, signals, stale bool
 		// reloads is how many reloads the supervisor asks over the case, charged how many restarts.
 		reloads, charged int
 	}{
@@ -545,6 +546,10 @@ func TestARestartASettleHeldBackIsAskedAgainUncharged(t *testing.T) {
 		"neither, a reload refused": {reloads: 2, charged: 2},
 		// AN ANSWER THAT CANNOT BE READ may say it was held: charged nothing.
 		"an answer that cannot be read": {garbles: true, reloads: 2, charged: 1},
+		// A SETTLE THAT SIGNALLED THE UNIT AS THE START RAN may have ended it before it could answer.
+		"a settle that signalled as it ran": {signals: true, reloads: 2, charged: 1},
+		// AN ANSWER LEFT FROM AN EARLIER REQUEST never stands for this one, whatever it says.
+		"an answer left from before": {stale: true, reloads: 2, charged: 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -553,7 +558,19 @@ func TestARestartASettleHeldBackIsAskedAgainUncharged(t *testing.T) {
 				sv := newSupervised(t)
 				recovered := sv.start
 
+				if c.stale {
+					if err := os.WriteFile(heldPath(sv.s.restartFile), []byte("{"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+
 				sv.start = func() error {
+					if c.signals {
+						if err := writeRootRecord(sv.s.settleNote, agentSettleEnded{At: time.Now().UTC()}); err != nil {
+							return err
+						}
+					}
+
 					if c.settles {
 						if err := os.WriteFile(sv.s.marker, []byte("4102444800 idle\n"), 0o644); err != nil {
 							return err
@@ -637,12 +654,12 @@ func TestAStopASettleNamedIsTheSettlesHoweverLateItIsSeen(t *testing.T) {
 				a := sv.ended(t, nil)
 
 				if named {
-					if err := writeRootRecord(sv.s.settleNote, agentSettleEnded{Attempt: a.id}); err != nil {
+					if err := writeRootRecord(sv.s.settleNote, agentSettleEnded{At: time.Now().UTC()}); err != nil {
 						t.Fatal(err)
 					}
 				}
 
-				end := agentExit{Attempt: a.id, Code: 143, Stopped: true}
+				end := agentExit{Attempt: a.id, Code: 143, Stopped: true, At: time.Now().UTC()}
 				if err := writeAgentExit(sv.c.state, end); err != nil {
 					t.Fatal(err)
 				}

@@ -618,9 +618,16 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// grace.
 	running, err := agentRunning(ctx, c, account, environment)
 	if ticket.Settle {
-		running, err = settleWaits(ctx, running, err, func() (bool, error) {
+		running, err = settleWaits(ctx, running, err, func(ctx context.Context) (bool, error) {
 			return agentRunning(ctx, c, account, environment)
 		})
+
+		// AN EXIT ITS OWNER CHOSE AS IT WAITED stands: its session gone, its end is recorded.
+		if err == nil && !running && ticket.Attempt != "" {
+			if err := ownerChose(c.state, ticket.Attempt); err != nil {
+				return err
+			}
+		}
 	}
 
 	if err != nil || running {
@@ -680,6 +687,16 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	}, func(attempt string) (agentExit, error) {
 		return awaitAgentExit(ctx, c.state, attempt, agentEndWait)
 	}, env.Stderr); err != nil {
+		// A START A SETTLE ENDED AS IT RAN (#1463) answers done, its unit active: the settle took it
+		// for an agent starting and owes its start, which a refused removal's reload gives, and a
+		// failed unit never could be given.
+		if endedBySettle(ctx, settledMarker) {
+			_, _ = fmt.Fprintf(env.Stdout, "this start was ended by a settle for its VM's stop (%v); a refused "+
+				"removal starts the agent\n", err)
+
+			return nil
+		}
+
 		return err
 	}
 
@@ -954,6 +971,9 @@ func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) 
 
 	switch {
 	case r.Attempt == "" && errors.Is(err, os.ErrNotExist):
+		// A START A SETTLE HELD BACK BEFORE IT RECORDED ANY: started as its request says, a
+		// scheduled run's prompt and all, which it was never asked.
+		return c, r, nil
 	case err != nil || now != r.Attempt:
 		return c, r, errors.New("the attempt the restart would start again is no longer the one recorded, so " +
 			"nothing is started")
@@ -1038,7 +1058,7 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (string, err
 
 	switch {
 	case err != nil || alive || c.conversation == "" || untold || !crashed:
-	case !c.resume:
+	case !c.resume && e.Code == 1 && e.Signal == 0:
 		c.resume = true
 		_, _ = fmt.Fprintf(stderr, "the agent ended as it began conversation %s; resuming it instead\n", c.conversation)
 
@@ -1070,23 +1090,58 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (string, err
 	return nil
 }
 
+// endedBySettle says a start whose ctx ended was ended by a settle that holds its marker at marker:
+// the settle took it for an agent starting, and owes its start.
+func endedBySettle(ctx context.Context, marker string) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+
+	held, _, err := guestcheckout.SettleOf(marker, time.Now())
+
+	return err == nil && held
+}
+
+// ownerChose refuses a settle's restart of attempt whose agent its owner exited, as its command
+// recorded in state, or whose end cannot be read, which may say so.
+func ownerChose(state, attempt string) error {
+	end, err := readAgentExit(state, attempt)
+
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil || end.how() == guestagentstate.ExitDeliberate:
+		return errors.New("the agent's owner exited it as its settle's restart waited, or how it ended could " +
+			"not be read, so it is not started again")
+	}
+
+	return nil
+}
+
 // settleWaits asks running again, every agentWatchEvery, while it answers a session that runs,
 // for at most agentEndWait and within ctx, from what was first answered: a settle's restart waits
 // out the session its settle ended, past the agent's command's own grace.
-func settleWaits(ctx context.Context, running bool, err error, ask func() (bool, error)) (bool, error) {
-	deadline := time.Now().Add(agentEndWait)
+func settleWaits(ctx context.Context, running bool, err error, ask func(context.Context) (bool, error)) (bool,
+	error,
+) {
+	// ITS BOUND HOLDS EVERY QUESTION ASKED IN IT, never one begun just before it ends.
+	ctx, cancel := context.WithTimeout(ctx, agentEndWait)
+	defer cancel()
 
 	tick := time.NewTicker(agentWatchEvery)
 	defer tick.Stop()
 
-	for err == nil && running && time.Now().Before(deadline) {
+	for err == nil && running {
 		select {
 		case <-ctx.Done():
-			return running, fmt.Errorf("wait for the agent's session to end: %w", ctx.Err())
+			return running, nil
 		case <-tick.C:
 		}
 
-		running, err = ask()
+		running, err = ask(ctx)
+		if err != nil && ctx.Err() != nil {
+			return true, nil
+		}
 	}
 
 	return running, err

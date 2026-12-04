@@ -1638,8 +1638,9 @@ guest_agent_unit_says() {
 # $1 beside its own file, in every directory systemd loads a unit from (the administrator's,
 # its control and attached ones, the runtime's and its generators', the local and the
 # vendor's): a drop-in directory of its own, of each of its name's prefixes at a dash
-# (billet-.service.d and on), or of every service (service.d), and any link to it, an alias
-# whose own drop-ins would apply to it. One that is there is printed, and so is a directory
+# (billet-.service.d and on), or of every service (service.d), any link to it, an alias whose own
+# drop-ins would apply to it, and a unit of its name anywhere but /etc/systemd/system, which the
+# gate reads, and which one of a higher priority would shadow. One that is there is printed, and so is a directory
 # that could not be searched; nothing printed is none there.
 guest_unit_dropins() {
 	local name=$1 prefix="" dir d i links
@@ -1668,6 +1669,11 @@ guest_unit_dropins() {
 				echo "/$dir/$d"
 			fi
 		done
+		# A UNIT OF THE SAME NAME ANYWHERE BUT THE ONE READ, which one of a higher priority would
+		# shadow.
+		if [ "$dir" != etc/systemd/system ] && { [ -e "$MNT/$dir/$name" ] || [ -L "$MNT/$dir/$name" ]; }; then
+			echo "/$dir/$name"
+		fi
 		if [ -d "$MNT/$dir" ]; then
 			if ! links=$(find "$MNT/$dir" -type l -lname "*$name" -print); then
 				echo "/$dir (not searched)"

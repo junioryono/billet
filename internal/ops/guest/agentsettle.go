@@ -118,26 +118,35 @@ func agentStarting(attempt string) (bool, error) {
 	}
 }
 
-// ending names the attempt recorded now as the one a settle ends, before the settle signals it.
+// ending records when a settle ends a running agent, before it signals the agent's unit: what it
+// ended may be an attempt a start records as it is signalled, so the time is what is named.
 func (s agentSettle) ending() error {
-	attempt, err := readAttempt(s.attempt, s.rootOnly)
-	if err != nil {
-		return err
-	}
-
-	return writeRootRecord(s.note, agentSettleEnded{Attempt: attempt})
+	return writeRootRecord(s.note, agentSettleEnded{At: time.Now().UTC()})
 }
 
-// agentSettleEnded is the attempt a settle ended.
+// agentSettleEnded is when a settle signalled the agent's unit.
 type agentSettleEnded struct {
-	Attempt string `json:"attempt"`
+	At time.Time `json:"at"`
 }
 
-// endedBySettle says a settle named attempt as one it ended.
-func endedBySettle(note, attempt string, roots func(iofs.FileInfo) bool) bool {
+// settledAt is when a settle last signalled the agent's unit, and false where none is recorded or
+// its record cannot be read.
+func settledAt(note string, roots func(iofs.FileInfo) bool) (time.Time, bool) {
 	var r agentSettleEnded
 
-	return readRootRecord(note, roots, map[string]bool{"attempt": true}, &r) == nil && r.Attempt == attempt
+	if err := readRootRecord(note, roots, map[string]bool{"at": true}, &r); err != nil || r.At.IsZero() {
+		return time.Time{}, false
+	}
+
+	return r.At, true
+}
+
+// bySettle says something at at came of a settle that signalled the agent's unit, as its note
+// records: at or after its signal, and within the settle's hold.
+func bySettle(note string, at time.Time, roots func(iofs.FileInfo) bool) bool {
+	signalled, ok := settledAt(note, roots)
+
+	return ok && !at.Before(signalled) && at.Sub(signalled) < guestcheckout.SettledFor
 }
 
 // startAgain starts the agent a settle ended again, by its unit's state (#1463):
@@ -199,11 +208,22 @@ func (s agentSettle) startAgain(ctx context.Context) error {
 		return err
 	}
 
-	// AN AGENT THAT ENDED AS IT STARTED is not started: its start answered for a crash it handed
-	// to the supervisor.
-	if _, end, err := s.recordedEnd(); err != nil || end != nil {
+	// STARTED ONLY ON A NEW ATTEMPT THAT RUNS: one that ended as it started is not started, its
+	// start having handed a crash to the supervisor, or its owner exiting it; anything unread is
+	// could-not-tell, and stays owed.
+	now, end, err := s.recordedEnd()
+
+	switch {
+	case err != nil:
+		return fmt.Errorf("read the attempt the agent's restart began: %w", err)
+	case now == "" || now == attempt:
+		return errors.New("the agent's restart answered with no new attempt recorded, so whether it started " +
+			"could not be told")
+	case chose(end):
+		return fmt.Errorf("the agent's owner exited it as it started again: %w", guestcheckout.ErrNotEnded)
+	case end != nil:
 		return fmt.Errorf("the agent ended as it started again, and its supervisor starts it: %w",
-			errors.Join(err, guestcheckout.ErrHandedOver))
+			guestcheckout.ErrHandedOver)
 	}
 
 	return nil
@@ -213,14 +233,16 @@ func (s agentSettle) startAgain(ctx context.Context) error {
 // agentWatchEvery for at most unitSettleBound and within ctx: a state it is still moving through
 // past that is answered as it is.
 func (s agentSettle) settledState(ctx context.Context) (string, error) {
-	deadline := time.Now().Add(unitSettleBound)
+	// ITS BOUND HOLDS EVERY QUESTION ASKED IN IT, never one begun just before it ends.
+	ctx, cancel := context.WithTimeout(ctx, unitSettleBound)
+	defer cancel()
 
 	tick := time.NewTicker(agentWatchEvery)
 	defer tick.Stop()
 
 	for {
 		state, err := s.unitState(ctx)
-		if err != nil || !transitional[state] || !time.Now().Before(deadline) {
+		if err != nil || !transitional[state] {
 			return state, err
 		}
 

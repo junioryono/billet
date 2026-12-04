@@ -686,8 +686,8 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 			up: []bool{false, false}, asked: []bool{true, false}, wantErr: true},
 		// #1463: A CRASH BY A SIGNAL AS THE START ENDS IS THE SUPERVISOR'S, its unit left active; an
 		// exit status of the agent's own is said, as it ends the agent every time.
-		"a begin that crashed twice by a signal": {conversation: id, up: []bool{false, false},
-			ends: []*agentExit{{Signal: 11}, {Signal: 11}}, asked: []bool{false, true}, handed: true},
+		"a begin that crashed by a signal": {conversation: id, up: []bool{false},
+			ends: []*agentExit{{Signal: 11}}, asked: []bool{false}, handed: true},
 		"a restart's resume that stays up": {conversation: id, resume: true, beganHere: true, up: []bool{true},
 			asked: []bool{true}},
 		"a restart's resume its owner exited": {conversation: id, resume: true, beganHere: true, up: []bool{false},
@@ -707,10 +707,12 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 		"a begin that ends, resumed": {conversation: id, up: []bool{false, true}, asked: []bool{false, true}},
 		"a begin that ends twice":    {conversation: id, up: []bool{false, false}, asked: []bool{false, true}, wantErr: true},
 		"a resume that ends":         {conversation: id, resume: true, up: []bool{false}, asked: []bool{true}, wantErr: true},
-		"a begin that crashed, then ended recording nothing": {conversation: id, up: []bool{false, false},
-			ends: []*agentExit{{Signal: 11}, nil}, asked: []bool{false, true}, wantErr: true},
-		"a begin that crashed, then its owner exited": {conversation: id, up: []bool{false, false},
-			ends: []*agentExit{{Signal: 11}, {}}, asked: []bool{false, true}, wantErr: true},
+		// NEVER A FALLBACK OVER A CRASH BY A SIGNAL, whose resume could replace its evidence with a
+		// refusal and leave nothing for the supervisor to restart.
+		"a begin that crashed by a signal, not resumed": {conversation: id, up: []bool{false, false},
+			ends: []*agentExit{{Signal: 11}, {Code: 1}}, asked: []bool{false}, handed: true},
+		"a begin that exited 2, not resumed": {conversation: id, up: []bool{false, false},
+			ends: []*agentExit{{Code: 2}}, asked: []bool{false}, wantErr: true},
 		"no conversation that ends": {up: []bool{false}, asked: []bool{false}, wantErr: true},
 		"a resume that stays up":    {conversation: id, resume: true, up: []bool{true}, asked: []bool{true}},
 	} {

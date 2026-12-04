@@ -14,6 +14,9 @@ import (
 	"github.com/junioryono/billet/internal/guestcheckout"
 )
 
+// silent is a reload's start that records nothing.
+var silent = &agentExit{Code: -1}
+
 // settled is an agentSettle over a served agent, its unit in the states states answers in turn
 // (the last repeated), its reloads counted, each answering reloadErr after doing what onReload
 // does.
@@ -103,6 +106,12 @@ func TestASettlesStartAgainIsByItsUnitsState(t *testing.T) {
 			onReload: exited, reloadErr: errors.New("the start failed"), notEnded: true, reloads: 1},
 		"a reload that failed": {states: []string{unitActive, unitActive}, begun: true,
 			reloadErr: errors.New("the start failed"), reloads: 1},
+		// AN EXIT ITS OWNER CHOSE AS SOON AS IT STARTED AGAIN is the owner's, never a handover.
+		"exited once it started again": {states: []string{unitActive}, begun: true, onReload: exited,
+			notEnded: true, reloads: 1},
+		// A RELOAD THAT ANSWERED WITH NO NEW ATTEMPT is no start anybody saw.
+		"a reload that recorded no attempt": {states: []string{unitActive}, begun: true, onReload: silent,
+			reloads: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -147,7 +156,14 @@ func settleCase(t *testing.T, states []string, begun bool, end0, onReload *agent
 				}
 			}
 
-			if c.onReload != nil {
+			switch c.onReload {
+			case silent:
+			case nil:
+				// THE RELOAD'S START RECORDS ITS ATTEMPT, as the real one does, where it is not refused.
+				if c.reloadErr == nil {
+					st.onReload = func() { started(t, st.c) }
+				}
+			default:
 				st.onReload = func() {
 					a := started(t, st.c)
 					end := *c.onReload
@@ -300,25 +316,33 @@ func TestARestartHeldBackBySettleSaysSo(t *testing.T) {
 func TestASettleNamesTheAttemptItEnds(t *testing.T) {
 	t.Parallel()
 
-	st := newSettled(t, unitActive)
-	a := started(t, st.c)
+	synctest.Test(t, func(t *testing.T) {
+		st := newSettled(t, unitActive)
 
-	if err := st.s.ending(); err != nil {
-		t.Fatal(err)
-	}
+		if err := st.s.ending(); err != nil {
+			t.Fatal(err)
+		}
 
-	if !endedBySettle(st.s.note, a.id, st.c.rootOnly) {
-		t.Error("the attempt the settle ended is not named")
-	}
+		signalled := time.Now()
 
-	later := started(t, st.c)
-	if endedBySettle(st.s.note, later.id, st.c.rootOnly) {
-		t.Error("an attempt after the one the settle ended is named")
-	}
+		for name, c := range map[string]struct {
+			at   time.Time
+			came bool
+		}{
+			"as it signalled":           {at: signalled, came: true},
+			"within its hold":           {at: signalled.Add(guestcheckout.SettledFor / 2), came: true},
+			"before it signalled":       {at: signalled.Add(-time.Second)},
+			"long after, past its hold": {at: signalled.Add(guestcheckout.SettledFor)},
+		} {
+			if got := bySettle(st.s.note, c.at, st.c.rootOnly); got != c.came {
+				t.Errorf("%s: came of the settle %t, want %t", name, got, c.came)
+			}
+		}
 
-	if endedBySettle(st.s.note, a.id, func(os.FileInfo) bool { return false }) {
-		t.Error("a name not root's alone was read")
-	}
+		if bySettle(st.s.note, signalled, func(os.FileInfo) bool { return false }) {
+			t.Error("a note not root's alone was read")
+		}
+	})
 }
 
 // A SETTLE'S RESTART NEVER UNDOES ITS OWNER'S EXIT, and may name no attempt only where none is
@@ -337,8 +361,14 @@ func TestASettlesRestartNeverUndoesAnExit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, _, err := restartOf(cfg, ticket, c.rootOnly); err != nil {
-		t.Errorf("a settle's restart of a start that recorded no attempt: %v", err)
+	// AS ITS REQUEST SAYS, a scheduled run's prompt and all, which it was never asked.
+	begin := cfg
+	begin.prompt, begin.permissionMode = "Fix the flaky test.", "acceptEdits"
+
+	if got, _, err := restartOf(begin, ticket, c.rootOnly); err != nil || got.resume || got.beganHere ||
+		got.prompt != begin.prompt || got.permissionMode != begin.permissionMode {
+		t.Errorf("a settle's restart of a start that recorded no attempt is %+v (%v), want its request as it was",
+			got, err)
 	}
 
 	if err := writeRootRecord(ticket, agentRestart{Request: request}); err != nil {
@@ -407,14 +437,14 @@ func TestASettlesRestartWaitsOutAnEndingSession(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		asks := 0
-		ending := func() (bool, error) { asks++; return asks < 4, nil }
+		ending := func(context.Context) (bool, error) { asks++; return asks < 4, nil }
 
 		if running, err := settleWaits(t.Context(), true, nil, ending); err != nil || running {
 			t.Errorf("a session that ends within the bound answered running %t (%v), want ended", running, err)
 		}
 
 		began := time.Now()
-		stays := func() (bool, error) { return true, nil }
+		stays := func(context.Context) (bool, error) { return true, nil }
 
 		if running, err := settleWaits(t.Context(), true, nil, stays); err != nil || !running ||
 			time.Since(began) < agentEndWait {
@@ -431,4 +461,108 @@ func TestASettlesRestartWaitsOutAnEndingSession(t *testing.T) {
 	if !strings.Contains(body, "if ticket.Settle {\n\t\trunning, err = settleWaits(") {
 		t.Error("a settle's restart does not wait out the session its settle ended")
 	}
+}
+
+// A START A SETTLE ENDED AS IT RAN IS ANSWERED DONE, never one whose own bound or caller ended it
+// with no settle holding (#1463).
+func TestAStartASettleEndedIsTheSettles(t *testing.T) {
+	t.Parallel()
+
+	marker := filepath.Join(t.TempDir(), "agent-settled")
+
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if endedBySettle(t.Context(), marker) || endedBySettle(ended, marker) {
+		t.Error("a start with no settle holding was taken as one a settle ended")
+	}
+
+	if err := os.WriteFile(marker, []byte("4102444800\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if endedBySettle(t.Context(), marker) {
+		t.Error("a start still running was taken as one a settle ended")
+	}
+
+	if !endedBySettle(ended, marker) {
+		t.Error("a start a settle ended was not taken as the settle's")
+	}
+
+	body := bodyOf(t, "agent.go", "func agentStart(")
+	if !strings.Contains(body, "if endedBySettle(ctx, settledMarker) {") {
+		t.Error("the start never asks whether a settle ended it")
+	}
+}
+
+// AN EXIT ITS OWNER CHOSE AS A SETTLE'S RESTART WAITED STANDS (#1463), and an end that cannot be
+// read may be one.
+func TestAnExitChosenAsTheRestartWaitedStands(t *testing.T) {
+	t.Parallel()
+
+	c := served(t)
+	a := started(t, c)
+
+	if err := ownerChose(c.state, a.id); err != nil {
+		t.Errorf("no end recorded: %v, want the restart to go on", err)
+	}
+
+	for name, c2 := range map[string]struct {
+		end   []byte
+		stand bool
+	}{
+		"its settle's stop": {end: mustJSON(t, agentExit{Attempt: a.id, Code: 143, Stopped: true})},
+		"its owner's exit":  {end: mustJSON(t, agentExit{Attempt: a.id}), stand: true},
+		"an end unread":     {end: []byte("{"), stand: true},
+	} {
+		if err := os.WriteFile(filepath.Join(c.state, "exit."+a.id+".json"), c2.end, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := ownerChose(c.state, a.id); (err != nil) != c2.stand {
+			t.Errorf("%s: %v, want it to stand %t", name, err, c2.stand)
+		}
+	}
+
+	body := bodyOf(t, "agent.go", "func agentStart(")
+	if wait, chose := strings.Index(body, "running, err = settleWaits("),
+		strings.Index(body, "ownerChose(c.state, ticket.Attempt)"); wait < 0 || chose < wait {
+		t.Errorf("the restart reads its owner's exit at %d, before its wait at %d", chose, wait)
+	}
+}
+
+// EACH WAIT'S BOUND HOLDS ITS QUESTIONS (#1463): one asked as the bound nears ends with it.
+func TestAWaitsBoundHoldsItsQuestions(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		blocks := func(ctx context.Context) (bool, error) {
+			<-ctx.Done()
+
+			return false, ctx.Err()
+		}
+
+		began := time.Now()
+		if running, err := settleWaits(t.Context(), true, nil, blocks); err != nil || !running ||
+			time.Since(began) > agentEndWait {
+			t.Errorf("a session asked as the bound neared answered running %t (%v) after %v, want running within %v",
+				running, err, time.Since(began), agentEndWait)
+		}
+
+		st := newSettled(t, unitActive)
+		st.s.unitState = func(ctx context.Context) (string, error) {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(time.Second):
+				return "activating", nil
+			}
+		}
+
+		began = time.Now()
+		if _, err := st.s.settledState(t.Context()); err == nil || time.Since(began) > unitSettleBound {
+			t.Errorf("a unit moving past the bound answered %v after %v, want could-not-tell within %v", err,
+				time.Since(began), unitSettleBound)
+		}
+	})
 }

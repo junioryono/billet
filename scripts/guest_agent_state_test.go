@@ -236,6 +236,8 @@ func TestTheImageGateRefusesAnAgentStateServiceItCannotVouchFor(t *testing.T) {
 		"a control drop-in": {unit: good, others: map[string]string{
 			"/etc/systemd/system.control/billet-guest-agent-state.service.d/user.conf": "[Service]\nUser=runner\n"}},
 		"an alias": {unit: good, links: []string{"alias:billet-guest-agent-shadow.service"}},
+		"a unit that shadows it": {unit: good, others: map[string]string{
+			"/run/systemd/transient/billet-guest-agent-state.service": "[Service]\nExecStart=/bin/true\n"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
