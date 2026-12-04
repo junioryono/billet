@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/junioryono/billet/internal/guestcheckout"
 )
@@ -358,4 +360,37 @@ func mustJSON(t *testing.T, v any) []byte {
 	}
 
 	return raw
+}
+
+// A SETTLE'S RESTART WAITS OUT THE SESSION ITS SETTLE ENDED (#1463), for at most its bound: a
+// session still ending is no agent that runs, and one still running past the bound is.
+func TestASettlesRestartWaitsOutAnEndingSession(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		asks := 0
+		ending := func() (bool, error) { asks++; return asks < 4, nil }
+
+		if running, err := settleWaits(t.Context(), true, nil, agentEndWait, ending); err != nil || running {
+			t.Errorf("a session that ends within the bound answered running %t (%v), want ended", running, err)
+		}
+
+		began := time.Now()
+		stays := func() (bool, error) { return true, nil }
+
+		if running, err := settleWaits(t.Context(), true, nil, agentEndWait, stays); err != nil || !running ||
+			time.Since(began) < agentEndWait {
+			t.Errorf("a session that stays answered running %t (%v) after %v, want running once %v passed",
+				running, err, time.Since(began), agentEndWait)
+		}
+
+		if running, err := settleWaits(t.Context(), false, nil, agentEndWait, stays); err != nil || running {
+			t.Errorf("no session answered running %t (%v), want none, never asked again", running, err)
+		}
+	})
+
+	body := bodyOf(t, "agent.go", "func agentStart(")
+	if !strings.Contains(body, "if ticket.Settle {\n\t\trunning, err = settleWaits(") {
+		t.Error("a settle's restart does not wait out the session its settle ended")
+	}
 }

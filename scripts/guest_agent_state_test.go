@@ -150,6 +150,15 @@ func runUnitGate(t *testing.T, marker, name, unit string, links []string, others
 	}
 
 	for _, link := range links {
+		// AN ALIAS: a link of another name to the unit, whose own drop-ins systemd applies to it.
+		if alias, ok := strings.CutPrefix(link, "alias:"); ok {
+			if err := os.Symlink(name, filepath.Join(system, alias)); err != nil {
+				t.Fatal(err)
+			}
+
+			continue
+		}
+
 		if link == "no-lib" {
 			if err := os.RemoveAll(filepath.Join(mnt, "usr", "lib", "systemd")); err != nil {
 				t.Fatal(err)
@@ -220,6 +229,13 @@ func TestTheImageGateRefusesAnAgentStateServiceItCannotVouchFor(t *testing.T) {
 			"/usr/lib/systemd/system/billet-guest-.service.d/user.conf": "[Service]\nUser=runner\n"}},
 		"every service's drop-in": {unit: good, others: map[string]string{
 			"service.d/user.conf": "[Service]\nUser=runner\n"}},
+		// A CR ENDS A LINE FOR SYSTEMD, which then reads what follows it in a comment as a setting.
+		"a CR in a comment": {unit: strings.Replace(good, "[Service]\n",
+			"[Service]\n# a note\rExecStartPre=/bin/true\n", 1)},
+		"a section left open": {unit: good + "[Install\n"},
+		"a control drop-in": {unit: good, others: map[string]string{
+			"/etc/systemd/system.control/billet-guest-agent-state.service.d/user.conf": "[Service]\nUser=runner\n"}},
+		"an alias": {unit: good, links: []string{"alias:billet-guest-agent-shadow.service"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

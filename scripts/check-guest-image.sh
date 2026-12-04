@@ -1589,12 +1589,17 @@ fi
 # settings the build writes, each in its section, once, and nothing else, so a setting moved
 # into another section, cleared by a later empty one, or joined by one that changes what runs
 # or as whom (an ExecStartPre, a User) fails; comments are skipped, a key is read with space
-# about its =, and a line continued onto the next fails, since this reading does not join it.
-# Each wanted setting is "[Section]/Key=Value", "=*" taking any value; the verdict is the
-# function's status, and a unit that cannot be read fails.
+# about its =, and a line continued onto the next fails, since this reading does not join it;
+# so does a CR or a NUL, either of which ends a line for systemd and not for this reading, and
+# a section but [Unit] and [Service], whole. Each wanted setting is "[Section]/Key=Value",
+# "=*" taking any value; the verdict is the function's status, and a unit that cannot be read
+# fails.
 guest_agent_unit_says() {
-	local unit=$1 verdict
+	local unit=$1 verdict size bare
 	shift
+	if ! size=$(wc -c <"$unit") || ! bare=$(tr -d '\r\000' <"$unit" | wc -c) || [ "$size" != "$bare" ]; then
+		return 1
+	fi
 	if ! verdict=$(GUEST_UNIT_WANTED=$(printf '%s\n' "$@") awk '
 		BEGIN { n = split(ENVIRON["GUEST_UNIT_WANTED"], list, "\n"); for (i = 1; i <= n; i++) if (list[i] != "") want[list[i]] = 1 }
 		/^[[:space:]]*([#;]|$)/ { next }
@@ -1603,6 +1608,7 @@ guest_agent_unit_says() {
 			section = $0
 			sub(/^[[:space:]]+/, "", section)
 			sub(/[[:space:]]+$/, "", section)
+			if (section != "[Unit]" && section != "[Service]") bad = "a section " section
 			next
 		}
 		!/=/ { bad = "a line that sets nothing"; next }
@@ -1628,25 +1634,37 @@ guest_agent_unit_says() {
 	[ "$verdict" = ok ]
 }
 
-# guest_unit_dropins prints every drop-in directory systemd would apply to the unit named $1
-# in the image at $MNT, from every directory a unit is loaded from: its own, each of its
-# names' prefixes at a dash (billet-.service.d and on), and every service's (service.d). One
-# that is there, or a link, is printed; nothing printed is none there.
+# guest_unit_dropins prints everything in the image at $MNT that could change the unit named
+# $1 beside its own file, in every directory systemd loads a unit from (the administrator's,
+# its control and attached ones, the runtime's and its generators', the local and the
+# vendor's): a drop-in directory of its own, of each of its name's prefixes at a dash
+# (billet-.service.d and on), or of every service (service.d), and any link to it, an alias
+# whose own drop-ins would apply to it. One that is there is printed, and so is a directory
+# that could not be searched; nothing printed is none there.
 guest_unit_dropins() {
-	local name=$1 prefix="" dir d i
+	local name=$1 prefix="" dir d i links
 	local -a names=(service.d "$1.d") parts
 	IFS=- read -ra parts <<<"${name%.service}"
 	for ((i = 0; i < ${#parts[@]} - 1; i++)); do
 		prefix+="${parts[i]}-"
 		names+=("$prefix.service.d")
 	done
-	for dir in etc/systemd/system run/systemd/system usr/local/lib/systemd/system usr/lib/systemd/system \
-		lib/systemd/system; do
+	for dir in etc/systemd/system.control run/systemd/system.control run/systemd/transient \
+		run/systemd/generator.early etc/systemd/system etc/systemd/system.attached run/systemd/system \
+		run/systemd/system.attached run/systemd/generator usr/local/lib/systemd/system usr/lib/systemd/system \
+		lib/systemd/system run/systemd/generator.late; do
 		for d in "${names[@]}"; do
 			if [ -e "$MNT/$dir/$d" ] || [ -L "$MNT/$dir/$d" ]; then
 				echo "/$dir/$d"
 			fi
 		done
+		if [ -d "$MNT/$dir" ]; then
+			if ! links=$(find "$MNT/$dir" -type l -lname "*$name" -print); then
+				echo "/$dir (not searched)"
+			elif [ -n "$links" ]; then
+				echo "$links"
+			fi
+		fi
 	done
 }
 # BILLET_GUEST_AGENT_UNIT_READER_END

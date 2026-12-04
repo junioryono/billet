@@ -609,7 +609,18 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("hold %s to 0700: %w", c.state, err)
 	}
 
-	if running, err := agentRunning(ctx, c, account, environment); err != nil || running {
+	// A SETTLE'S RESTART WAITS OUT THE AGENT ITS SETTLE ENDED (#1463), whose end its own bound may
+	// not have seen: a session still ending is no agent that runs, and a restart that gave up on it
+	// would leave it ended with nothing to start it again. Bounded, past the agent's command's own
+	// grace.
+	running, err := agentRunning(ctx, c, account, environment)
+	if ticket.Settle {
+		running, err = settleWaits(ctx, running, err, agentEndWait, func() (bool, error) {
+			return agentRunning(ctx, c, account, environment)
+		})
+	}
+
+	if err != nil || running {
 		if running {
 			_, _ = fmt.Fprintln(env.Stdout, "the agent's session is already running")
 
@@ -1004,6 +1015,11 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (string, err
 	// ONLY AFTER A RECORDED CRASH: an end not recorded yet may be a stop its command still waits on.
 	crashed := recorded && e.how() == guestagentstate.ExitCrashed
 
+	// A CRASH BY A SIGNAL ALONE IS HANDED TO THE SUPERVISOR (#1463): an exit status of the agent's
+	// own as it starts (Claude Code's refusal of a conversation it does not keep, one that cannot
+	// sign in) ends it every time, and is said, never answered started.
+	signalled := func() bool { return crashed && e.Signal != 0 }
+
 	again := func() {
 		if attempt, err = start(c); err == nil {
 			alive, err = staysUp(c)
@@ -1037,7 +1053,7 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (string, err
 	switch {
 	case err != nil:
 		return err
-	case !alive && crashed && c.conversation != "":
+	case !alive && signalled() && c.conversation != "":
 		// A CRASH ITS COMMAND RECORDED IS THE SUPERVISOR'S (#1463): the start answers done, so its
 		// unit stays active for the reload the supervisor restarts it by, backed off and counted.
 		_, _ = fmt.Fprintf(stderr, "the agent crashed as it started on conversation %s; its supervisor starts it "+
@@ -1049,6 +1065,30 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (string, err
 	}
 
 	return nil
+}
+
+// settleWaits asks running again, every agentWatchEvery, while it answers a session that runs,
+// for at most wait and within ctx, from what was first answered: a settle's restart waits out the
+// session its settle ended.
+func settleWaits(ctx context.Context, running bool, err error, wait time.Duration,
+	ask func() (bool, error),
+) (bool, error) {
+	deadline := time.Now().Add(wait)
+
+	tick := time.NewTicker(agentWatchEvery)
+	defer tick.Stop()
+
+	for err == nil && running && time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return running, fmt.Errorf("wait for the agent's session to end: %w", ctx.Err())
+		case <-tick.C:
+		}
+
+		running, err = ask()
+	}
+
+	return running, err
 }
 
 // agentWatch is how long a started agent must stay up to be reported started, and how
