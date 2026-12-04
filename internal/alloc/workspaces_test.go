@@ -1503,8 +1503,9 @@ func TestANodeThatDoesNotHoldAForksNetworkIsRefusedWhereOneRuns(t *testing.T) {
 }
 
 // A SUSPEND IS ASKED ONLY OF A HOST AT THE WIRE A SEALED SUSPEND AND ITS RESUME ARE SENT
-// AT (#1070, #514): a host at the workspace wire alone is recorded as suspending nothing,
-// since a generation it made would be written in the clear.
+// AT (#1070, #514), AND AT THE WORKSPACES' (#1320): a host below the sealed suspend's wire is
+// recorded as suspending nothing, since a generation it made would be written in the clear,
+// and one at it but below the workspaces' wire is not asked, since its resume could not run.
 func TestASuspendIsAskedOnlyWhereItsResumeCanRun(t *testing.T) {
 	ctx := t.Context()
 
@@ -1513,9 +1514,11 @@ func TestASuspendIsAskedOnlyWhereItsResumeCanRun(t *testing.T) {
 	for name, c := range map[string]struct {
 		wire int
 		ok   bool
+		want string
 	}{
-		"at the sealed suspend's wire":    {SuspendsWireVersion, true},
-		"at the workspace wire, below it": {WorkspaceWireVersion, false},
+		"at both wires": {WorkspaceWireVersion, true, ""},
+		"at the sealed suspend's wire, below the workspaces'": {SuspendsWireVersion, false, "below the 84 it needs"},
+		"below the sealed suspend's wire":                     {SuspendsWireVersion - 1, false, "does not suspend"},
 	} {
 		reg := testRegistration(wsHost, config.ProviderFirecracker)
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
@@ -1528,14 +1531,14 @@ func TestASuspendIsAskedOnlyWhereItsResumeCanRun(t *testing.T) {
 		}
 
 		err := a.db.View(ctx, func(tx querier) error {
-			return hostSuspends(ctx, tx, wsHost, "suspend a workspace", WorkspaceWireVersion)
+			return hostSuspends(ctx, tx, wsHost, "suspend a workspace", max(SuspendsWireVersion, WorkspaceWireVersion))
 		})
 
 		switch {
 		case c.ok && err != nil:
 			t.Errorf("%s: refused: %v", name, err)
-		case !c.ok && (!errors.Is(err, ErrWorkspaceRefused) || !strings.Contains(err.Error(), "does not suspend")):
-			t.Errorf("%s: answered %v, want a refusal saying the host does not suspend", name, err)
+		case !c.ok && (!errors.Is(err, ErrWorkspaceRefused) || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: answered %v, want a refusal saying %q", name, err, c.want)
 		}
 	}
 }

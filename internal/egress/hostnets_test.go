@@ -443,10 +443,10 @@ func TestAWorkspaceIsClosedOrLeftWhileTheHostsNetworksCannotBeRead(t *testing.T)
 		// addressesRead keeps the host's addresses answering, its routes alone unread.
 		addressesRead bool
 	}{
-		"rules gone":                      {gone: true, closed: true},
-		"an uncertain write":              {uncertain: true, closed: true},
-		"rules in force":                  {},
-		"rules gone, the routes unread":   {gone: true, closed: true, addressesRead: true},
+		"rules gone":                        {gone: true, closed: true},
+		"an uncertain write":                {uncertain: true, closed: true},
+		"rules in force":                    {},
+		"rules gone, the routes unread":     {gone: true, closed: true, addressesRead: true},
 		"rules in force, the routes unread": {addressesRead: true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -629,5 +629,74 @@ func TestEveryInstallRefusesADenyListOnABridgeGuest(t *testing.T) {
 
 	if n := len(f.allScripts()) - before; n != 0 {
 		t.Errorf("a refused install wrote %d scripts", n)
+	}
+}
+
+// A DROP THIS PROCESS WROTE IS PUT BACK AS IT WAS MEANT (#1320), never reported as rules something
+// else removed: the workspace was closed, not open, meanwhile, so its job's record stays whole.
+func TestAWorkspaceThisProcessClosedIsNotReportedAsRunOpen(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu     sync.Mutex
+		failed bool
+	)
+
+	f := newFakeNft()
+	h := aHost(t, f)
+	h.routes = func() ([]netip.Prefix, error) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if failed {
+			return nil, errors.New("netlink is busy")
+		}
+
+		return nil, nil
+	}
+	h.Prepare(t.Context())
+
+	if err := h.Attach(t.Context(), aWorkspace(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	local, err := h.networks()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.mu.Lock()
+	f.tableListing = workspaceListing(h.live[guestKey].binding(local))
+	f.mu.Unlock()
+
+	h.live[guestKey].applied = ""
+
+	mu.Lock()
+	failed = true
+	mu.Unlock()
+
+	h.verify(t.Context())
+
+	if !h.live[guestKey].closedByUs {
+		t.Fatal("the workspace was not closed while its networks could not be read")
+	}
+
+	// THE NETWORKS READ AGAIN; the drop does not count as its rules.
+	f.mu.Lock()
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+	f.mu.Unlock()
+
+	mu.Lock()
+	failed = false
+	mu.Unlock()
+
+	h.verify(t.Context())
+
+	if h.live[guestKey].closedByUs {
+		t.Error("rules written over a drop this process wrote left it marked closed")
+	}
+
+	if h.live[guestKey].rec.rec.Incomplete {
+		t.Error("a workspace this process closed is reported as having run open")
 	}
 }

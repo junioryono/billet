@@ -1048,8 +1048,8 @@ const (
 	// token to its guest's root receiver and never to its metadata (#1191, ADR-043), so the
 	// plane sends a command carrying a token only to a process at it: an older one would
 	// merge it into the guest's metadata, which every process in the guest reads. A
-	// workspace is placed only on a host registered at it (alloc.WorkspaceWireVersion,
-	// which a test holds equal).
+	// workspace is placed only on a host registered at or above it (alloc.WorkspaceWireVersion,
+	// which a test holds no lower).
 	//
 	// REFUSED, NEVER REPORTED: a running workspace on a node a version behind goes without
 	// its renewal until that node is upgraded, and every workspace start waits for one at
