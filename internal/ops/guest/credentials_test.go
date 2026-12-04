@@ -663,13 +663,21 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 	const id = "0f6c2b8e-3a4d-4c1e-9b7a-2d5e8f1a6c3b"
 
 	for name, c := range map[string]struct {
-		conversation string
-		resume       bool
+		conversation      string
+		resume, beganHere bool
 		// up answers each watch in turn.
 		up      []bool
 		asked   []bool
 		wantErr bool
 	}{
+		// #1391: A SUPERVISOR'S RESUME OF A CONVERSATION THIS GUEST BEGAN that ends at once is one
+		// Claude Code never kept, begun once under its id; never one its owner asked to resume.
+		"a restart's resume that ends, begun here": {conversation: id, resume: true, beganHere: true,
+			up: []bool{false, true}, asked: []bool{true, false}},
+		"a restart's resume that ends twice": {conversation: id, resume: true, beganHere: true,
+			up: []bool{false, false}, asked: []bool{true, false}, wantErr: true},
+		"a restart's resume that stays up": {conversation: id, resume: true, beganHere: true, up: []bool{true},
+			asked: []bool{true}},
 		"a begin that stays up":      {conversation: id, up: []bool{true}, asked: []bool{false}},
 		"a begin that ends, resumed": {conversation: id, up: []bool{false, true}, asked: []bool{false, true}},
 		"a begin that ends twice":    {conversation: id, up: []bool{false, false}, asked: []bool{false, true}, wantErr: true},
@@ -685,16 +693,22 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 			watches := 0
 
 			want := agentStartConfig{checkout: "/work/acme/web", name: "feature-x", conversation: c.conversation,
-				resume: c.resume}
+				resume: c.resume, beganHere: c.beganHere, permissionMode: "acceptEdits"}
 
 			err := startAndWatch(want,
 				func(cfg agentStartConfig) error {
 					asked = append(asked, cfg.resume)
 
-					// THE SAME START, ITS MODE ALONE CHANGED: never another conversation.
+					// THE SAME START, ITS MODE ALONE CHANGED: never another conversation, and its
+					// permission mode on every attempt.
 					if got := cfg; got.checkout != want.checkout || got.name != want.name ||
-						got.conversation != want.conversation {
+						got.conversation != want.conversation || got.permissionMode != want.permissionMode {
 						t.Errorf("the agent was asked %+v, want %+v but for its mode", got, want)
+					}
+
+					// A BEGIN FROM A RESTART'S RESUME IS NEVER ASKED ITS PROMPT, nor a resume again.
+					if !cfg.resume && cfg.beganHere {
+						t.Errorf("a begin still says it is a resume of a conversation begun here: %+v", cfg)
 					}
 
 					return nil

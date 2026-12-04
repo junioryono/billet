@@ -76,16 +76,25 @@ func TestTheAgentStateServiceShipsAsAUnitOnlyTheWorkspaceStarts(t *testing.T) {
 func runAgentStateGate(t *testing.T, unit string, links []string) string {
 	t.Helper()
 
+	return runUnitGate(t, "BILLET_GUEST_AGENT_STATE_GATE", "billet-guest-agent-state.service", unit, links)
+}
+
+// runUnitGate executes check-guest-image.sh's block between marker's BEGIN and END against an
+// image root holding unit ("" for none) as name and, for each of links, an enabling link, and
+// answers what it said. A link named "no-lib" removes usr/lib/systemd, so the search fails.
+func runUnitGate(t *testing.T, marker, name, unit string, links []string) string {
+	t.Helper()
+
 	raw, err := os.ReadFile("check-guest-image.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	_, rest, found := strings.Cut(string(raw), "# BILLET_GUEST_AGENT_STATE_GATE_BEGIN\n")
-	block, _, ended := strings.Cut(rest, "# BILLET_GUEST_AGENT_STATE_GATE_END")
+	_, rest, found := strings.Cut(string(raw), "# "+marker+"_BEGIN\n")
+	block, _, ended := strings.Cut(rest, "# "+marker+"_END")
 
 	if !found || !ended {
-		t.Fatal("check-guest-image.sh no longer marks the agent's state service's gate")
+		t.Fatalf("check-guest-image.sh no longer marks %s's gate", name)
 	}
 
 	mnt := t.TempDir()
@@ -98,8 +107,7 @@ func runAgentStateGate(t *testing.T, unit string, links []string) string {
 	}
 
 	if unit != "" {
-		if err := os.WriteFile(filepath.Join(system, "billet-guest-agent-state.service"), []byte(unit),
-			0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(system, name), []byte(unit), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -118,8 +126,7 @@ func runAgentStateGate(t *testing.T, unit string, links []string) string {
 			t.Fatal(err)
 		}
 
-		if err := os.Symlink("../billet-guest-agent-state.service",
-			filepath.Join(dir, "billet-guest-agent-state.service")); err != nil {
+		if err := os.Symlink("../"+name, filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -182,20 +189,22 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name         string
-		noBillet     bool
-		startFails   bool
-		stuck        bool
-		attemptStuck bool
-		empty        bool
-		unlisted     bool
-		started      bool
+		name             string
+		noBillet         bool
+		startFails       bool
+		stuck            bool
+		attemptStuck     bool
+		supervisionStuck bool
+		empty            bool
+		unlisted         bool
+		started          bool
 	}{
 		{name: "a guest with billet", started: true},
 		{name: "no billet in the guest", noBillet: true},
 		{name: "a service that does not start", startFails: true, started: true},
 		{name: "an earlier record that cannot be removed", stuck: true},
 		{name: "an earlier attempt that cannot be removed", attemptStuck: true},
+		{name: "an earlier supervision that cannot be removed", supervisionStuck: true},
 		{name: "a directory that cannot be listed", unlisted: true},
 		{name: "nothing earlier at all", empty: true, started: true},
 	} {
@@ -217,7 +226,9 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 			agentDir := filepath.Join(dir, "agent")
 			record := filepath.Join(agentDir, "state.json")
 			attempt := filepath.Join(dir, "agent-attempt")
+			supervision := filepath.Join(dir, "agent-supervision")
 			scoped := filepath.Join(agentDir, "state."+strings.Repeat("ab", 16)+".json")
+			exited := filepath.Join(agentDir, "exit."+strings.Repeat("ab", 16)+".json")
 			kept := filepath.Join(dir, "kept.json")
 
 			// A FILE OF THE ACCOUNT'S THAT IS NO RECORD, which survives every case.
@@ -228,7 +239,7 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 			}
 
 			if !tc.empty {
-				for _, f := range []string{kept, attempt, scoped, stray} {
+				for _, f := range []string{kept, attempt, supervision, scoped, exited, stray} {
 					if err := os.WriteFile(f, []byte(`{"state":"finished"}`), 0o600); err != nil {
 						t.Fatal(err)
 					}
@@ -267,6 +278,16 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 				if err := os.MkdirAll(filepath.Join(attempt, "x"), 0o755); err != nil {
 					t.Fatal(err)
 				}
+			case tc.supervisionStuck:
+				// AND ONE IN THE SUPERVISOR'S RECORD'S, which would answer a fork's agent as its
+				// source's restarting or exited.
+				if err := os.Remove(supervision); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.MkdirAll(filepath.Join(supervision, "x"), 0o755); err != nil {
+					t.Fatal(err)
+				}
 			default:
 				if err := os.Symlink(kept, record); err != nil {
 					t.Fatal(err)
@@ -285,7 +306,8 @@ echo after >>"$CALLS"
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "GUEST_BILLET="+billet, "BILLET_AGENT_DIR="+agentDir,
-				"BILLET_AGENT_ATTEMPT_FILE="+attempt, "START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
+				"BILLET_AGENT_ATTEMPT_FILE="+attempt, "BILLET_AGENT_SUPERVISION_FILE="+supervision,
+				"START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
 
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed the workspace's branch: %v\n%s", err, out)
@@ -306,8 +328,9 @@ echo after >>"$CALLS"
 				}
 			}
 
-			cleared := !tc.noBillet && !tc.stuck && !tc.attemptStuck && !tc.empty && !tc.unlisted
-			for _, f := range []string{record, attempt, scoped} {
+			cleared := !tc.noBillet && !tc.stuck && !tc.attemptStuck && !tc.supervisionStuck && !tc.empty &&
+				!tc.unlisted
+			for _, f := range []string{record, attempt, supervision, scoped, exited} {
 				if _, err := os.Lstat(f); cleared && !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("the snapshot's %s is still there: %v", filepath.Base(f), err)
 				}
@@ -325,7 +348,9 @@ echo after >>"$CALLS"
 
 			want := []string{"after"}
 			if tc.started {
-				want = []string{"systemctl start --no-block billet-guest-agent-state.service", "after"}
+				// THE SUPERVISOR AFTER THE SERVICE, each whether or not the other started.
+				want = []string{"systemctl start --no-block billet-guest-agent-state.service",
+					"systemctl start --no-block billet-guest-agent-supervise.service", "after"}
 			}
 
 			if got := strings.Split(strings.TrimSpace(string(raw)), "\n"); !slices.Equal(got, want) {

@@ -446,6 +446,18 @@ func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 			State: "working", At: slot.Add(30 * time.Second)}, 15 * time.Minute, "", ""},
 		"working past its limit": {Agent{Read: true, State: "working", At: slot.Add(3 * time.Minute)},
 			61 * time.Minute, schedule.OutcomeTimedOut, ""},
+		// #1391: AN AGENT ITS GUEST'S SUPERVISOR IS STARTING AGAIN is held, its new attempt's none
+		// never read as an agent that did not start; ONE THAT EXITED FOR GOOD ends the run, failed
+		// unless it recorded finished, its own /exit too.
+		"restarting past its window": {Agent{Read: true, Session: "restarting", State: "none"}, 15 * time.Minute,
+			"", ""},
+		"exited, never seen": {Agent{Read: true, Session: "exited", State: "none"}, 2 * time.Minute,
+			schedule.OutcomeFailed, schedule.ReasonAgentExited},
+		"exited working": {Agent{Read: true, Session: "exited", State: "working", At: slot.Add(30 * time.Second)},
+			2 * time.Minute, schedule.OutcomeFailed, schedule.ReasonAgentExited},
+		"exited finished": {Agent{Read: true, Session: "exited", State: "finished", At: slot.Add(30 * time.Second)},
+			2 * time.Minute, schedule.OutcomeFinished, ""},
+		"an unread exit": {Agent{Session: "exited", State: "none"}, 2 * time.Minute, "", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

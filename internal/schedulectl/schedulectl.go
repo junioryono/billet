@@ -39,11 +39,12 @@ type Removals interface {
 }
 
 // Agent is what a workspace's agent is doing, as its guest reports it: Read false is a read
-// nothing answered, which decides nothing.
+// nothing answered, which decides nothing. Session is whether its session is up (#1324),
+// restarting or exited (#1391).
 type Agent struct {
-	Read         bool
-	State, Event string
-	At           time.Time
+	Read                  bool
+	Session, State, Event string
+	At                    time.Time
 }
 
 // AgentStates read a running workspace's agent, bounded, never an error.
@@ -541,15 +542,24 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 	c.reads[run.ID] = now
 	agent := c.agents.AgentState(ctx, ws)
 
+	// AN AGENT THAT EXITED FOR GOOD (#1391), as its guest's supervisor says: by its own
+	// choice, its stop, or a crash past its restarts. Nothing will finish this run, which ends
+	// failed unless its agent recorded it finished; a deliberate exit too, since the guest's
+	// word buys no kinder outcome than a run that did not finish.
+	exited := agent.Read && agent.Session == agentSessionExited
+
 	if agent.Read && recorded(agent.State) {
 		// ONLY WHAT ITS AGENT RECORDED DOING IS KEPT: a later read that recorded nothing never
 		// clears what was seen. The guest's finished ends this run, in the same write that
-		// records it.
+		// records it, and so does its exit.
 		_, err := c.alloc.MoveRun(ctx, run.ID, run.Epoch, func(r *schedule.Run) error {
 			r.AgentState, r.AgentEvent, r.AgentAt, r.AgentSeenAt = agent.State, agent.Event, agent.At, now
 
-			if agent.State == agentFinished {
+			switch {
+			case agent.State == agentFinished:
 				r.State, r.Outcome = schedule.RunEnding, schedule.OutcomeFinished
+			case exited:
+				r.State, r.Outcome, r.Reason = schedule.RunEnding, schedule.OutcomeFailed, schedule.ReasonAgentExited
 			}
 
 			return nil
@@ -561,16 +571,28 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 		return err
 	}
 
+	if exited {
+		return c.end(ctx, run, schedule.OutcomeFailed, schedule.ReasonAgentExited)
+	}
+
 	// AN AGENT ITS GUEST ANSWERED HAD RECORDED NOTHING (none) by the end of its window has not
 	// started; one nothing answered for, or whose record its guest could not read (unknown),
-	// is held, its time limit still counting. Both times are the plane's, never the guest's
-	// clock against the plane's.
-	if late && agent.Read && agent.State == agentNone {
+	// is held, its time limit still counting, and so is one its supervisor is starting again,
+	// whose new attempt has recorded nothing yet (#1391). Both times are the plane's, never the
+	// guest's clock against the plane's.
+	if late && agent.Read && agent.State == agentNone && agent.Session != agentSessionRestarting {
 		return c.end(ctx, run, schedule.OutcomeFailed, schedule.ReasonAgentNotStarted)
 	}
 
 	return nil
 }
+
+// What a guest's agent's session is, as #1324's read names it, beside up, down and unknown:
+// started again after an unexpected end, or exited for good (#1391).
+const (
+	agentSessionRestarting = "restarting"
+	agentSessionExited     = "exited"
+)
 
 // What a guest's agent recorded doing, as #1324's read names it.
 const (

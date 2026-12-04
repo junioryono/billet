@@ -29,6 +29,20 @@ func TestAShowSaysWhatItsAgentIsDoingAsItsGuestsWord(t *testing.T) {
 			says: []string{"unknown:", "upgrades the node"}, not: []string{"not running", "as its guest reports it"}},
 		"words outside the sets": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "up\nforged: yes",
 			State: "idle"}, says: []string{`"up\nforged: yes"`, `"idle"`}, not: []string{"\nforged"}},
+		// #1391: AN AGENT ITS SUPERVISOR SAW END, how it ended and what becomes of it.
+		"restarting": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "restarting", State: "none",
+			Exit: "crashed", Restarts: 2},
+			says: []string{"ended unexpectedly", "is being started again on its conversation (restart 2 of 5)",
+				"as its guest reports it"}, not: []string{"not started again"}},
+		"exited by its owner": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "exited",
+			State: "finished", Exit: "deliberate"},
+			says: []string{"exited by its own choice", "is not started again", "systemctl restart " +
+				"billet-guest-coding-agent", "finished responding"}, not: []string{"times in a row"}},
+		"exited past its limit": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "exited", State: "none",
+			Exit: "unknown", Restarts: 5},
+			says: []string{"could not tell", "is not started again (it was started again 5 times in a row)"}},
+		"an exit outside the set": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "exited",
+			State: "none", Exit: "eaten\nforged"}, says: []string{`"eaten\nforged"`}, not: []string{"\nforged"}},
 	} {
 		got := describeAgent(c.agent)
 

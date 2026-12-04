@@ -57,4 +57,21 @@ func TestTheAgentsCommandsUseTheirCheckedPieces(t *testing.T) {
 		"rootOnly: rootOnly}") {
 		t.Errorf("agentServe does not judge with isCgroup2, readCgroupEvents and rootOnly:\n%s", serve)
 	}
+
+	// THE SUPERVISOR JUDGES WITH THE SAME, and asks systemd itself (#1391).
+	supervise := bodyOf(t, "agentsupervise.go", "func agentSupervise(")
+	if !strings.Contains(supervise, "agentServeConfig{isCgroup2: isCgroup2, readEvents: readCgroupEvents, "+
+		"rootOnly: rootOnly}") || !strings.Contains(supervise, "s.unitState, s.restart = unit.state, unit.restart") ||
+		!strings.Contains(supervise, "s.run(ctx)") {
+		t.Errorf("agentSupervise does not judge with the kernel's, the filesystem's and systemd's answers:\n%s",
+			supervise)
+	}
+
+	// THE EXEC THE PANE RUNS IS THE ONE THAT RECORDS HOW ITS AGENT ENDED, on this process's own
+	// streams, so the agent keeps its terminal.
+	dispatch := bodyOf(t, "agent.go", "func agent(")
+	if !strings.Contains(dispatch, "agentExec(env, args[1:], runAgent(env), rootOnly)") ||
+		!strings.Contains(dispatch, "agentSupervise(ctx, env, args[1:])") {
+		t.Errorf("billet guest agent does not run its exec as the wrapper, or has no supervise:\n%s", dispatch)
+	}
 }
