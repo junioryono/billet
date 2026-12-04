@@ -258,16 +258,19 @@ func leadTerminal(where string) int {
 
 		return 0
 	case <-time.After(10 * time.Second):
-		stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid))
 		state := "unread"
 
-		if i := bytes.LastIndexByte(stat, ')'); i >= 0 && i+2 < len(stat) {
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid))
+		if i := bytes.LastIndexByte(stat, ')'); err == nil && i >= 0 && i+2 < len(stat) {
 			state = string(stat[i+2])
 		}
 
 		fmt.Printf("LEADER: the keeper did not return within 10s; its state is %s\n", state)
 
-		_ = cmd.Process.Kill()
+		if err := cmd.Process.Kill(); err != nil {
+			fmt.Printf("LEADER: end the keeper: %v\n", err)
+		}
+
 		<-done
 
 		return 3
