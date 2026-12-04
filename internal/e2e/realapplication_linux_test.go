@@ -109,7 +109,9 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 	access := &publicApplicationAccess{repository: repository, commit: head, declaration: declaration}
 
 	var (
-		current  provider.Provider
+		current provider.Provider
+		// base is the provider unwrapped, which cleanup destroys through, past any hold.
+		base     provider.Provider
 		computes []string
 		volumes  []string
 		golden   workspace.Golden
@@ -120,8 +122,8 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 		defer cancel()
 
 		for _, compute := range computes {
-			if current != nil {
-				if _, err := current.Destroy(ctx, provider.InstanceName(compute)); err != nil {
+			if base != nil {
+				if _, err := base.Destroy(ctx, provider.InstanceName(compute)); err != nil {
 					t.Logf("cleanup: destroy a workspace's VMM: %v", err)
 				}
 			}
@@ -151,6 +153,7 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 		t.Helper()
 
 		current = env.build(t, deployment)
+		base = current
 
 		if fc, ok := current.(*firecracker.Provider); ok && os.Getenv("BILLET_TEST_KEEP_FAILED_BUILDER") != "" {
 			current = keptBuilder{Provider: fc, t: t, keep: &keepBuilder, failed: &failed}
@@ -201,13 +204,6 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 	stop := s.run(t)
 	defer stop()
 
-	goldenFailed := func() bool {
-		got, err := s.alloc.Golden(context.WithoutCancel(t.Context()), golden.ID)
-
-		return err == nil && got.State == workspace.GoldenFailed
-	}
-	failed.Store(&goldenFailed)
-
 	ctl := s.scheduler.Workspaces()
 
 	// THE GOLDEN, BUILT FROM THE DECLARATION.
@@ -222,6 +218,17 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 
 	golden = g
 	keepBuilder.Store(provider.InstanceName(g.BuilderCompute))
+
+	// THE BUILDER DESTROYED AT CLEANUP whatever became of the build, its id read once here.
+	computes = append(computes, g.BuilderCompute)
+
+	goldenID := g.ID
+	goldenFailed := func() bool {
+		got, err := s.alloc.Golden(context.WithoutCancel(t.Context()), goldenID)
+
+		return err == nil && got.State == workspace.GoldenFailed
+	}
+	failed.Store(&goldenFailed)
 
 	if g.Application == "" || g.ApplicationCommit != head {
 		t.Fatalf("the golden records the application %q at %q, want the declaration at %s", g.Application,
@@ -354,6 +361,14 @@ func stackIDs(t *testing.T, client *http.Client, previewOrigin string, preview *
 	var ids map[string]string
 	if got.StatusCode != http.StatusOK || json.Unmarshal(got.Body, &ids) != nil {
 		t.Fatalf("the application's ids answered %d: %q", got.StatusCode, got.Body)
+	}
+
+	// EVERY ONE SAID, so two that are missing are never read as the same.
+	for _, key := range []string{"postgres_system_identifier", "postgres_address", "valkey_run_id", "valkey_address",
+		"api_hostname"} {
+		if ids[key] == "" {
+			t.Fatalf("the application's ids say nothing of %s: %q", key, got.Body)
+		}
 	}
 
 	return ids

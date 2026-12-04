@@ -126,6 +126,13 @@ func (s StartSteps) start(ctx context.Context, spec goldenspec.Spec, checkout st
 			last = s.statusOf(ctx, spec, containers)
 		}
 
+		// A LOOK THAT RAN PAST THE START'S BOUND says the bound, as one that began past it does.
+		if ctx.Err() != nil {
+			last.State = StackTimedOut
+
+			return last
+		}
+
 		last.State = StackFailed
 
 		return last
@@ -137,14 +144,20 @@ func (s StartSteps) start(ctx context.Context, spec goldenspec.Spec, checkout st
 			// asked once, so the two never disagree.
 			status := s.statusOf(ctx, spec, containers)
 
-			if ctx.Err() == nil {
-				last = status
+			// A LOOK THAT RAN PAST THE START'S BOUND decides nothing: the bound is what is
+			// said, with the last look made within it.
+			if ctx.Err() != nil {
+				last.State = StackTimedOut
+
+				return last
 			}
+
+			last = status
 
 			switch {
 			case status.State != "":
 				return status
-			case ctx.Err() == nil && everyHealthy(status):
+			case everyHealthy(status):
 				status.State = StackHealthy
 
 				return status
