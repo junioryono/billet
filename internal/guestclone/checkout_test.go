@@ -55,14 +55,10 @@ func TestABuildsCommitIsCheckedOutAndItsCheckoutEmptied(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// THE PATH AS IT IS, no link on it: a temporary directory's may run through one (macOS's
-	// /var), which EmptyCheckout refuses to follow.
-	resolved, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := EmptyCheckout(resolved); err != nil {
+	// BENEATH THE TEST'S OWN DIRECTORY, the walk EmptyCheckout makes from the root: a host may
+	// reach a temporary directory only through a mount (a runner's), which the walk from the
+	// root refuses, as a guest's checkout reached through one must be.
+	if err := emptyBeneath(filepath.Dir(dir), filepath.Base(dir)); err != nil {
 		t.Fatalf("EmptyCheckout: %v", err)
 	}
 
@@ -102,7 +98,7 @@ func TestACheckoutReachedThroughALinkIsNeverEmptied(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := EmptyCheckout(filepath.Join(base, "work", "checkout")); err == nil {
+	if err := emptyBeneath(base, filepath.Join("work", "checkout")); err == nil {
 		t.Error("a checkout reached through a link was emptied")
 	}
 
@@ -113,6 +109,12 @@ func TestACheckoutReachedThroughALinkIsNeverEmptied(t *testing.T) {
 	for _, dir := range []string{"relative/checkout", "/", filepath.Join(base, "x", "..", "y")} {
 		if err := EmptyCheckout(dir); err == nil {
 			t.Errorf("EmptyCheckout(%q) emptied it", dir)
+		}
+	}
+
+	for _, rel := range []string{"", ".", "..", "../elsewhere", "/elsewhere", "x/../elsewhere"} {
+		if err := emptyBeneath(base, rel); err == nil {
+			t.Errorf("emptyBeneath(%q) emptied it", rel)
 		}
 	}
 }
