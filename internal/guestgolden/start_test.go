@@ -34,14 +34,14 @@ func (d *startDocker) Containers(context.Context) ([]Container, error) {
 }
 
 // aStartedStack is the stack declaration's containers as a workspace holds them once its
-// checkout services are up: db warm and healthy, migrate exited 0 and api running, with
-// what the probe answers its http check.
-func aStartedStack(migrateExit int, apiState string) func() []Container {
+// checkout services are up: db warm and healthy, migrate exited as given and api running,
+// its http check answered by the probe.
+func aStartedStack(migrateExit int) func() []Container {
 	return func() []Container {
 		return []Container{
 			{ID: id(1), Project: "app", Service: "db", State: "running", Health: "healthy"},
 			{ID: id(2), Project: "app", Service: "migrate", State: "exited", ExitCode: migrateExit},
-			{ID: id(3), Project: "app", Service: "api", State: apiState},
+			{ID: id(3), Project: "app", Service: "api", State: "running"},
 		}
 	}
 }
@@ -67,7 +67,7 @@ func TestAWorkspacesStackIsStartedAndSaid(t *testing.T) {
 
 	var written []StackStatus
 
-	d := &startDocker{containers: aStartedStack(0, "running")}
+	d := &startDocker{containers: aStartedStack(0)}
 
 	got := Start(t.Context(), spec, theCheckout, startSteps(d, true, &written))
 	if got.State != StackHealthy || got.Services["api"] != StackHealthy || got.Services["db"] != StackHealthy ||
@@ -89,11 +89,11 @@ func TestAWorkspacesStackIsStartedAndSaid(t *testing.T) {
 		state  string
 		names  map[string]string
 	}{
-		"an up that fails": {&startDocker{upErr: errors.New("compose failed"), containers: aStartedStack(0, "running")},
+		"an up that fails": {&startDocker{upErr: errors.New("compose failed"), containers: aStartedStack(0)},
 			true, StackFailed, map[string]string{"db": StackHealthy}},
-		"a one-shot that failed": {&startDocker{containers: aStartedStack(1, "running")}, true, StackUnhealthy,
+		"a one-shot that failed": {&startDocker{containers: aStartedStack(1)}, true, StackUnhealthy,
 			map[string]string{"migrate": StackUnhealthy, "db": StackHealthy}},
-		"an api never healthy": {&startDocker{containers: aStartedStack(0, "running")}, false, StackTimedOut,
+		"an api never healthy": {&startDocker{containers: aStartedStack(0)}, false, StackTimedOut,
 			map[string]string{"api": StackStarting, "db": StackHealthy}},
 	} {
 		var written []StackStatus
@@ -115,7 +115,7 @@ func TestAWorkspacesStackIsStartedAndSaid(t *testing.T) {
 
 	// A CONTAINER OF THE PROJECT NO SERVICE DECLARES is named.
 	stray := &startDocker{containers: func() []Container {
-		return append(aStartedStack(0, "running")(), Container{ID: id(4), Project: "app", Service: "debug",
+		return append(aStartedStack(0)(), Container{ID: id(4), Project: "app", Service: "debug",
 			State: "running"})
 	}}
 

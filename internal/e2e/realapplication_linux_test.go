@@ -379,7 +379,7 @@ func fetchQuiet(client *http.Client, target string, cookies ...*http.Cookie) int
 		return 0
 	}
 
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, resp.Body) //nolint:errcheck // drained to reuse the connection; its status was read
 	_ = resp.Body.Close()
 
 	return resp.StatusCode
@@ -406,7 +406,7 @@ func signInToApplication(t *testing.T, client *http.Client, previewOrigin string
 		t.Fatalf("sign in to the application: %v", err)
 	}
 
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, resp.Body) //nolint:errcheck // drained to reuse the connection; its status was read
 	_ = resp.Body.Close()
 
 	var app *http.Cookie
