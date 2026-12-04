@@ -419,6 +419,17 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 		return guesthold.Identity{}, guesthold.RefusedServices
 	}
 
+	// THE WARM STACK AS THE FORK IS RELEASED WITH IT, after the clock's step and the sweep:
+	// every warm container running and healthy still, and containerd running nothing but its
+	// main process and their shims.
+	if stack != nil {
+		if err := errors.Join(b.warmStill(ctx, stack, mark), b.containerdAccounted(ctx, stack)); err != nil {
+			b.logger.Warn("the warm stack is not the fork's as it would be released", "error", err)
+
+			return guesthold.Identity{}, guesthold.RefusedServices
+		}
+	}
+
 	// THE IDENTITY AS IT NOW IS, after every service started again: what is recorded is
 	// what the fork holds, and each part of it proved again where it is kept.
 	now, err := b.identity()

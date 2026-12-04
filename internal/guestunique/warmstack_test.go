@@ -50,6 +50,10 @@ type aWarmGuest struct {
 	// replace it would.
 	keepShim bool
 	events   []string
+	// mainPid is containerd's main process; afterWarm is what each container's health turns
+	// to once the barrier has waited for it, for a look after.
+	mainPid   int
+	afterWarm map[string]string
 }
 
 // procWith is a process's /proc stat with its parent and its start.
@@ -126,7 +130,9 @@ func newWarmGuest(t *testing.T) *aWarmGuest {
 	// THE GOLDEN'S: containerd's two shims, one a container each, and each container's init
 	// in its scope, all started long before any mark.
 	g.cgroup(t, dockerService)
-	g.put(t, containerdService, 510, 1, 60, true)
+	g.put(t, containerdService, 500, 1, 50, true)
+	g.mainPid = 500
+	g.put(t, containerdService, 510, 1, 60, false)
 	g.put(t, containerdService, 511, 1, 60, false)
 	g.put(t, scopeOf(dbID), 520, 510, 70, true)
 	g.put(t, scopeOf(cacheID), 521, 511, 70, true)
@@ -156,7 +162,12 @@ func newWarmGuest(t *testing.T) *aWarmGuest {
 
 		switch {
 		case name == "docker" && args[0] == "inspect":
-			return g.inspect(args[5:]), nil
+			return g.inspect(args[3:]), nil
+		case line == "systemctl show --property=MainPID --value containerd.service":
+			g.wmu.Lock()
+			defer g.wmu.Unlock()
+
+			return strconv.Itoa(g.mainPid) + "\n", nil
 		case name == "docker" && args[0] == "restart":
 			g.restart(t, args[3:])
 
@@ -164,9 +175,16 @@ func newWarmGuest(t *testing.T) *aWarmGuest {
 		case line == "systemctl restart containerd.service":
 			g.wmu.Lock()
 			g.events = append(g.events, "restart containerd")
+			now := g.now(t) + 1
+			old := g.mainPid
+			g.mainPid = g.nextPid
+			g.nextPid++
 			g.wmu.Unlock()
 
 			// ITS MAIN PROCESS ALONE, as KillMode=process restarts it: its shims stay.
+			g.drop(t, containerdService, old)
+			g.put(t, containerdService, g.mainPid, 1, now, false)
+
 			return "", nil
 		case line == "systemctl restart docker.service":
 			g.wmu.Lock()
@@ -180,18 +198,28 @@ func newWarmGuest(t *testing.T) *aWarmGuest {
 	return g
 }
 
+// inspect is dockerd's JSON for each container, as the real one writes it: no Health in
+// the state of a container with no check of its own.
 func (g *aWarmGuest) inspect(ids []string) string {
 	g.wmu.Lock()
 	defer g.wmu.Unlock()
 
-	var lines []string
+	var objects []string
 
 	for _, id := range ids {
 		c := g.containers[id]
-		lines = append(lines, fmt.Sprintf("%s\t%s\t%s\t%t\t%d\t%s", id, c.project, c.service, c.running, c.pid, c.health))
+
+		health := ""
+		if c.health != "none" {
+			health = fmt.Sprintf(`,"Health":{"Status":%q}`, c.health)
+		}
+
+		objects = append(objects, fmt.Sprintf(`{"Id":%q,"Config":{"Labels":{"com.docker.compose.project":%q,`+
+			`"com.docker.compose.service":%q}},"State":{"Running":%t,"Pid":%d%s}}`, id, c.project, c.service,
+			c.running, c.pid, health))
 	}
 
-	return strings.Join(lines, "\n") + "\n"
+	return "[" + strings.Join(objects, ",") + "]\n"
 }
 
 // restart is dockerd's: each container's init and shim replaced by new ones, started now.
@@ -406,12 +434,13 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 	g.b.CarryStack(stackAt)
 
 	for name, record := range map[string]string{
-		"cut short":         `{"project":"app"`,
-		"a field unknown":   `{"project":"app","services":{},"more":1}`,
-		"no project":        `{"services":{"db":{"containers":["` + dbID + `"]}}}`,
-		"a short id":        `{"project":"app","services":{"db":{"containers":["abc"]}}}`,
-		"two records":       `{"project":"app","services":{}}{"project":"app","services":{}}`,
-		"an id not lowered": `{"project":"app","services":{"db":{"containers":["` + strings.Repeat("A", 64) + `"]}}}`,
+		"cut short":           `{"project":"app"`,
+		"a field unknown":     `{"project":"app","services":{},"more":1}`,
+		"no project":          `{"services":{"db":{"containers":["` + dbID + `"]}}}`,
+		"a short id":          `{"project":"app","services":{"db":{"containers":["abc"]}}}`,
+		"two records":         `{"project":"app","services":{}}{"project":"app","services":{}}`,
+		"a service with none": `{"project":"app","services":{"db":{"containers":[]}}}`,
+		"an id not lowered":   `{"project":"app","services":{"db":{"containers":["` + strings.Repeat("A", 64) + `"]}}}`,
 	} {
 		if err := os.WriteFile(g.b.path(stackAt), []byte(record), 0o600); err != nil {
 			t.Fatal(err)
@@ -426,7 +455,61 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if s, err := g.b.readStack(); s != nil || !errors.Is(err, errNoStack) {
-		t.Errorf("no record: readStack = %+v, %v, want none", s, err)
+	// TOLD TO CARRY ONE AND NONE THERE is no stack that may be judged as none.
+	if s, err := g.b.readStack(); err == nil || errors.Is(err, errNoStack) {
+		t.Errorf("told of a stack with no record: readStack = %+v, %v, want an error that is not no stack", s, err)
+	}
+}
+
+// A WARM STACK IS LOOKED AT AGAIN AS THE FORK IS RELEASED (#518): a container that turned
+// unhealthy after the barrier's wait, and a process in containerd's unit that is neither its
+// main process nor a warm container's shim, each hold the release.
+func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
+	t.Parallel()
+
+	g := newWarmGuest(t)
+	g.b.CarryStack(stackAt)
+
+	// UNHEALTHY BY THE LOOK AFTER THE WAIT: the db reads healthy once, then not.
+	looks := 0
+	output := g.b.output
+	g.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
+		if name == "docker" && args[0] == "inspect" {
+			g.wmu.Lock()
+			looks++
+			if looks > 2 {
+				g.containers[dbID].health = "unhealthy"
+			}
+			g.wmu.Unlock()
+		}
+
+		return output(ctx, bound, name, args...)
+	}
+
+	if why := g.prove(t); why != guesthold.RefusedServices {
+		t.Errorf("a warm container unhealthy by the last look: Prove = %q, want refused for its services", why)
+	}
+
+	// A PROCESS IN containerd's UNIT THAT IS NEITHER: left there, dated after the mark, so the
+	// sweep does not end it.
+	stray := newWarmGuest(t)
+	stray.b.CarryStack(stackAt)
+
+	strayOutput := stray.b.output
+	stray.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
+		out, err := strayOutput(ctx, bound, name, args...)
+		if strings.Join(append([]string{name}, args...), " ") == "systemctl restart containerd.service" {
+			stray.put(t, containerdService, 999, stray.mainPid, stray.now(t)+1, false)
+		}
+
+		return out, err
+	}
+
+	if why := stray.prove(t); why != guesthold.RefusedServices {
+		t.Errorf("a stray process in containerd's unit: Prove = %q, want refused for its services", why)
+	}
+
+	if slices.Contains(stray.killed, 999) {
+		t.Error("the stray was killed, not refused")
 	}
 }

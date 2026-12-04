@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -101,23 +100,21 @@ func (s *warmStack) known(p string) bool {
 // barrier never told reads none, and judges a guest running Docker as it always has.
 func (b *Barrier) CarryStack(path string) { b.stackPath = path }
 
-// errNoStack is a barrier that carries no warm stack: never told to, or told of one its
-// build never recorded.
+// errNoStack is a barrier that carries no warm stack: never told to.
 var errNoStack = errors.New("guestunique: no warm stack")
 
 // readStack is the warm stack this barrier carries, errNoStack unless it was told to carry
-// one and its build recorded one. A record that is there and cannot be read whole is
-// another error, never no stack.
+// one. A record it was told of that is not there, or cannot be read whole, is another error,
+// never no stack.
 func (b *Barrier) readStack() (*warmStack, error) {
 	if b.stackPath == "" {
 		return nil, errNoStack
 	}
 
+	// TOLD TO CARRY ONE, ITS RECORD IS THERE: every application's build that is built writes
+	// one, a stack of no warm service among them, so one missing is no stack that may be
+	// judged as no stack.
 	raw, err := readRegular(b.path(b.stackPath))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, errNoStack
-	}
-
 	if err != nil {
 		return nil, fmt.Errorf("read the warm stack: %w", err)
 	}
@@ -136,6 +133,12 @@ func (b *Barrier) readStack() (*warmStack, error) {
 
 	if s.Project == "" || s.Services == nil {
 		return nil, errors.New("the warm stack's record names no project")
+	}
+
+	for name, service := range s.Services {
+		if name == "" || len(service.Containers) == 0 {
+			return nil, errors.New("the warm stack's record names a service with no container")
+		}
 	}
 
 	for _, c := range s.containers() {
@@ -186,14 +189,12 @@ type inspected struct {
 	health               string
 }
 
-// inspect asks dockerd for each container, in order: one line each, its fields separated
-// by a tab, which no id, label value of compose's, state or number holds.
+// inspect asks dockerd for each container, in order, read from its JSON: a template
+// fails on a field a container does not have (State.Health, for one with no check of its
+// own, measured on the shared host's docker 29.9, 2026-12-04).
 func (b *Barrier) inspect(ctx context.Context, cs []warmContainer) ([]inspected, error) {
-	args := make([]string, 0, 4+len(cs))
-	args = append(args, "inspect", "--type", "container", "--format",
-		`{{.Id}}	{{index .Config.Labels "com.docker.compose.project"}}	`+
-			`{{index .Config.Labels "com.docker.compose.service"}}	{{.State.Running}}	{{.State.Pid}}	`+
-			`{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}`)
+	args := make([]string, 0, 3+len(cs))
+	args = append(args, "inspect", "--type", "container")
 
 	for _, c := range cs {
 		args = append(args, c.id)
@@ -204,26 +205,40 @@ func (b *Barrier) inspect(ctx context.Context, cs []warmContainer) ([]inspected,
 		return nil, fmt.Errorf("ask dockerd for the warm containers: %w", err)
 	}
 
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) != len(cs) {
+	var read []struct {
+		ID     string `json:"Id"`
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+		State struct {
+			Running bool `json:"Running"`
+			Pid     int  `json:"Pid"`
+			Health  *struct {
+				Status string `json:"Status"`
+			} `json:"Health"`
+		} `json:"State"`
+	}
+
+	if err := json.Unmarshal([]byte(out), &read); err != nil || len(read) != len(cs) {
 		return nil, errors.New("dockerd did not answer for every warm container")
 	}
 
 	answers := make([]inspected, len(cs))
 
-	for i, line := range lines {
-		f := strings.Split(line, "\t")
-		if len(f) != 6 || f[0] != cs[i].id {
+	for i := range read {
+		r := &read[i]
+		if r.ID != cs[i].id {
 			return nil, errors.New("dockerd's answer for a warm container is not whole")
 		}
 
-		pid, err := strconv.Atoi(f[4])
-		if err != nil {
-			return nil, errors.New("dockerd's answer for a warm container names no process")
+		health := "none"
+		if r.State.Health != nil {
+			health = r.State.Health.Status
 		}
 
-		answers[i] = inspected{id: f[0], project: f[1], service: f[2], running: f[3] == "true", pid: pid,
-			health: f[5]}
+		answers[i] = inspected{id: r.ID, project: r.Config.Labels["com.docker.compose.project"],
+			service: r.Config.Labels["com.docker.compose.service"], running: r.State.Running, pid: r.State.Pid,
+			health: health}
 	}
 
 	return answers, nil
@@ -265,9 +280,13 @@ func (b *Barrier) warmUp(ctx context.Context, s *warmStack, mark uint64) (warm, 
 
 	last := map[string]string{}
 
+	var answers []inspected
+
 	for {
-		ready, err := b.warmReady(ctx, cs, mark, last)
+		ready, seen, err := b.warmReady(ctx, cs, mark, last)
 		if err == nil && ready {
+			answers = seen
+
 			break
 		}
 
@@ -282,13 +301,9 @@ func (b *Barrier) warmUp(ctx context.Context, s *warmStack, mark uint64) (warm, 
 		b.sleep(warmPoll)
 	}
 
-	// WHAT THE SWEEP LEAVES of a kept container: its scope, and its shim, found as the
-	// parent of its init, never by what its arguments say.
-	answers, err := b.inspect(ctx, cs)
-	if err != nil {
-		return kept, err
-	}
-
+	// WHAT THE SWEEP LEAVES of a kept container, from the look that found every one ready:
+	// its scope, and its shim, found as the parent of its init, never by what its arguments
+	// say.
 	for i, c := range cs {
 		if !c.keep {
 			continue
@@ -306,13 +321,15 @@ func (b *Barrier) warmUp(ctx context.Context, s *warmStack, mark uint64) (warm, 
 	return kept, nil
 }
 
-// warmReady reports whether every warm container runs on the fork, noting each one's last
-// state in last. A look the bound ended notes nothing: what is named is the last look
-// that saw.
-func (b *Barrier) warmReady(ctx context.Context, cs []warmContainer, mark uint64, last map[string]string) (bool, error) {
+// warmReady reports whether every warm container runs on the fork, with what it saw of
+// each, noting each one's last state in last, by container. A look the bound ended notes
+// nothing: what is named is the last look that saw.
+func (b *Barrier) warmReady(ctx context.Context, cs []warmContainer, mark uint64,
+	last map[string]string,
+) (bool, []inspected, error) {
 	answers, err := b.inspect(ctx, cs)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 
 	ready := true
@@ -329,16 +346,16 @@ func (b *Barrier) warmReady(ctx context.Context, cs []warmContainer, mark uint64
 
 		switch {
 		case !a.running:
-			seen[c.service] = "not running"
+			seen[c.id] = "not running"
 			ready = false
 		case a.health != "none" && a.health != "healthy":
-			seen[c.service] = a.health
+			seen[c.id] = a.health
 			ready = false
 		case c.keep:
-			seen[c.service] = a.health
+			seen[c.id] = a.health
 		default:
 			fresh, why := b.startedSince(ctx, c, a.pid, mark)
-			seen[c.service] = why
+			seen[c.id] = why
 
 			if !fresh {
 				ready = false
@@ -346,7 +363,7 @@ func (b *Barrier) warmReady(ctx context.Context, cs []warmContainer, mark uint64
 		}
 	}
 
-	return ready, nil
+	return ready, answers, nil
 }
 
 // startedSince reports whether every process of a restarted container's scope, and the
@@ -383,7 +400,7 @@ func warmTimeout(cs []warmContainer, last map[string]string) error {
 	var named []string
 
 	for _, c := range cs {
-		if state := last[c.service]; state != "healthy" && state != "running" && state != "none" {
+		if state := last[c.id]; state != "healthy" && state != "running" && state != "none" {
 			named = append(named, c.service+" ("+cmp.Or(state, "never seen")+")")
 		}
 	}
@@ -397,4 +414,74 @@ func warmTimeout(cs []warmContainer, last map[string]string) error {
 
 	return fmt.Errorf("the warm services did not come back within the barrier's bound: %s",
 		strings.Join(slices.Compact(named), ", "))
+}
+
+// warmStill refuses unless every warm container runs on the fork still, as the last thing
+// before the marker: running, healthy where it has a check of its own, a restarted one's
+// every process and shim dated after mark. One look, never a wait: it was waited for.
+func (b *Barrier) warmStill(ctx context.Context, s *warmStack, mark uint64) error {
+	cs := s.containers()
+	if len(cs) == 0 {
+		return nil
+	}
+
+	last := map[string]string{}
+
+	ready, _, err := b.warmReady(ctx, cs, mark, last)
+	if err != nil {
+		return err
+	}
+
+	if !ready {
+		return warmTimeout(cs, last)
+	}
+
+	return nil
+}
+
+// containerdAccounted refuses unless every process in containerd's unit is its main process
+// or the shim of a warm container's init: its restart by its main process left its children
+// running, and one that is neither is the golden's, whatever it has forked since.
+func (b *Barrier) containerdAccounted(ctx context.Context, s *warmStack) error {
+	shown, err := b.output(ctx, commandBound, "systemctl", "show", "--property=MainPID", "--value", "containerd.service")
+	if err != nil {
+		return fmt.Errorf("ask containerd's main process: %w", err)
+	}
+
+	main, err := strconv.Atoi(strings.TrimSpace(shown))
+	if err != nil || main <= 0 {
+		return errors.New("containerd's main process cannot be told")
+	}
+
+	allowed := map[int]bool{main: true}
+
+	if cs := s.containers(); len(cs) > 0 {
+		answers, err := b.inspect(ctx, cs)
+		if err != nil {
+			return err
+		}
+
+		for _, a := range answers {
+			init, ok, err := b.statOf(a.pid)
+			if err != nil || !ok {
+				return errors.New("a warm container's process cannot be read")
+			}
+
+			allowed[init.ppid] = true
+		}
+	}
+
+	procs, err := b.userProcesses(ctx, b.path(filepath.Join(cgroupRoot, containerdService)))
+	if err != nil {
+		return fmt.Errorf("read containerd's processes: %w", err)
+	}
+
+	for _, p := range procs {
+		if !allowed[p.pid] {
+			return fmt.Errorf("containerd's unit runs process %d, which is neither its main process nor a warm "+
+				"container's shim", p.pid)
+		}
+	}
+
+	return nil
 }
