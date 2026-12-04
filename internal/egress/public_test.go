@@ -326,6 +326,7 @@ func TestAPublicGuestsRecordIsReadStrictly(t *testing.T) {
 	// TWICE, OR SPELLED IN ANOTHER CASE: encoding/json takes the last of two, and any case.
 	for name, edit := range map[string]string{
 		"twice":        `"public":true,"listed":true`,
+		"a null":       `"public":true,"deny":null`,
 		"another case": `"Public":true`,
 	} {
 		bad := strings.Replace(string(encode(good)), `"public":true`, edit, 1)

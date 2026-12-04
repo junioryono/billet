@@ -22,7 +22,12 @@ import (
 func TestRealEgressGivesAPublicWorkspaceEveryPublicDestination(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
 	dropTables(t)
 
-	n := newRealNetwork(t, Routed)
+	// THE UPSTREAM OFF THE GATEWAY, so only the node's resolver answers there, which the control
+	// before the rules proves.
+	n := newRealNetworkWith(t, Routed, false)
+
+	upstream := netip.MustParseAddrPort("127.0.0.1:5353")
+	n.upstream.serveOn(t, upstream)
 
 	public := netip.MustParseAddr("1.1.1.1")
 	internal := netip.MustParseAddr("10.200.0.1")
@@ -51,6 +56,10 @@ func TestRealEgressGivesAPublicWorkspaceEveryPublicDestination(t *testing.T) { /
 
 	n.mustConnect(realOutside, 53)
 
+	if rcode, err := n.resolve("udp4", n.gateway, "control.test."); err == nil {
+		t.Fatalf("control: something answered on the gateway before there was a resolver: %v", rcode)
+	}
+
 	// A FEW TRIES, as the list's test takes them: neighbour discovery on fresh links can lose the
 	// first.
 	var sixErr error
@@ -68,6 +77,7 @@ func TestRealEgressGivesAPublicWorkspaceEveryPublicDestination(t *testing.T) { /
 	dir := t.TempDir()
 	h := realHost(t, dir)
 	a := realAttachment(n, Routed)
+	a.Upstream = upstream
 
 	p, err := Public().WithDeny([]netip.Prefix{netip.PrefixFrom(denied, 32)})
 	if err != nil {

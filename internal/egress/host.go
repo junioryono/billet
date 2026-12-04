@@ -1168,8 +1168,10 @@ func (h *Host) verify(ctx context.Context) {
 	}
 
 	for _, a := range guests {
+		// ONLY A WORKSPACE'S LIST NEEDS THE ROUTES: an open routed guest's rules, a browser
+		// session's, are its DNS alone.
 		netsErr := addrsErr
-		if a.Kind == Routed && netsErr == nil {
+		if a.listed && a.Kind == Routed && netsErr == nil {
 			netsErr = routesErr
 		}
 
@@ -2998,7 +3000,7 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 		// one, and a process that cannot serve it cannot write them again when they change.
 		h.mu.Lock()
 		a.listed, a.judged = file.Listed, true
-		a.closeWhole = file.Public || (file.Listed && a.Kind == Routed)
+		a.closeWhole = file.Public || (file.Listed && (a.Kind == Routed || file.Kind == Routed))
 		if a.rec == nil {
 			a.rec = newRecorder(file.Listed, true)
 		}
@@ -3386,6 +3388,12 @@ func exactKeys(data []byte, v any) error {
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
 			return err
+		}
+
+		// NULL IS NEVER WRITTEN, every field being left out when empty: one that says null says
+		// nothing billet wrote, a deny list's erasure among what it could mean.
+		if string(value) == "null" {
+			return fmt.Errorf("egress: a record names %q as null", name)
 		}
 	}
 

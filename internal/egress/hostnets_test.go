@@ -163,8 +163,8 @@ func TestAWorkspacesRecordFoundOnABridgeIsNotInstalledThere(t *testing.T) {
 		}
 	}
 
-	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add rule ip billet_egress_nat dns_"+guestKey+" drop") {
-		t.Errorf("the dispatch found for a workspace's record was not quarantined:\n%s", strings.Join(f.allScripts(), "\n"))
+	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add rule bridge billet_egress job_"+guestKey+" drop") {
+		t.Errorf("the dispatch found for a workspace's record was not closed whole:\n%s", strings.Join(f.allScripts(), "\n"))
 	}
 }
 
@@ -191,8 +191,8 @@ func TestALimitedWorkspacesRecordFoundOnABridgeIsNotServedThere(t *testing.T) {
 		}
 	}
 
-	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add rule ip billet_egress_nat dns_"+guestKey+" drop") {
-		t.Errorf("the dispatch found for a workspace's record was not quarantined:\n%s", strings.Join(f.allScripts(), "\n"))
+	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add rule bridge billet_egress job_"+guestKey+" drop") {
+		t.Errorf("the dispatch found for a workspace's record was not closed whole:\n%s", strings.Join(f.allScripts(), "\n"))
 	}
 }
 
@@ -462,6 +462,18 @@ func TestAWorkspaceIsClosedOrLeftWhileTheHostsNetworksCannotBeRead(t *testing.T)
 
 				return nil, nil
 			}
+			// AN ADDRESS OF THE HOST'S OWN, which writes a rule of the workspace's: unread later, so
+			// only the binding its rules were written from says what they should count.
+			h.locals = func() ([]netip.Prefix, error) {
+				mu.Lock()
+				defer mu.Unlock()
+
+				if failed {
+					return nil, errors.New("no addresses")
+				}
+
+				return []netip.Prefix{netip.MustParsePrefix("45.12.7.130/26")}, nil
+			}
 			h.Prepare(t.Context())
 
 			if err := h.Attach(t.Context(), aWorkspace(), listed(t, "example.com")); err != nil {
@@ -559,5 +571,35 @@ func TestALiveWorkspaceWhoseRulesCannotBeWrittenIsClosed(t *testing.T) {
 		return strings.Contains(s, "ip daddr @allow_"+guestKey+" accept")
 	}) {
 		t.Errorf("a closed workspace's rules were not written again once they could be:\n%s", strings.Join(after, "\n"))
+	}
+}
+
+// AN OPEN ROUTED GUEST'S RULES ARE PUT BACK THOUGH THE HOST'S ROUTES CANNOT BE READ (#1320): a
+// browser session's rules are its DNS alone, which needs none of them.
+func TestAnOpenRoutedGuestsRulesArePutBackWithoutTheHostsRoutes(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := aHost(t, f)
+	h.Prepare(t.Context())
+
+	if err := h.Attach(t.Context(), aWorkspace(), Observe()); err != nil {
+		t.Fatal(err)
+	}
+
+	f.mu.Lock()
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+	f.mu.Unlock()
+
+	h.routes = func() ([]netip.Prefix, error) { return nil, errors.New("netlink is busy") }
+
+	before := len(f.allScripts())
+	h.verify(t.Context())
+
+	if after := f.allScripts()[before:]; !slices.ContainsFunc(after, func(s string) bool {
+		return strings.Contains(s, "add chain inet billet_egress_routed job_"+guestKey)
+	}) {
+		t.Errorf("an open routed guest's rules were not put back while the routes could not be read:\n%s",
+			strings.Join(after, "\n"))
 	}
 }

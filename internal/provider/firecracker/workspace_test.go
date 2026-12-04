@@ -2978,3 +2978,74 @@ func TestTheHostRulesRefuseTheHostsNetworks(t *testing.T) {
 		t.Errorf("the host's rules do not refuse its networks beside the internal ranges:\n%s", script)
 	}
 }
+
+// NETWORKS THAT CANNOT BE READ NEVER WRITE THE HOST'S RULES FROM A GUESS (#1320): rules in force
+// stay as they are, rules that are gone come back without the host's networks, and either way the
+// caller is refused.
+func TestTheHostRulesWithTheHostsNetworksUnread(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu     sync.Mutex
+		failed bool
+	)
+
+	h, w, _ := workspaceHarness(t, egress.WithLinkRoutes(func() ([]netip.Prefix, error) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if failed {
+			return nil, errors.New("netlink is busy")
+		}
+
+		return []netip.Prefix{netip.MustParsePrefix("203.0.114.0/24")}, nil
+	}))
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	mu.Lock()
+	failed = true
+	mu.Unlock()
+
+	w.mu.Lock()
+	applied := w.hostApplied
+	w.mu.Unlock()
+
+	// IN FORCE: left as they are.
+	if err := h.p.ensureHostRules(t.Context()); err == nil || !strings.Contains(err.Error(), "which networks this host is on") {
+		t.Errorf("the host's rules with its networks unread answered %v, want refused", err)
+	}
+
+	w.mu.Lock()
+	again := w.hostApplied
+	w.mu.Unlock()
+
+	if again != applied {
+		t.Errorf("host rules in force were written again from networks that could not be read")
+	}
+
+	// GONE: back, without the host's networks.
+	w.mu.Lock()
+	w.host = workspacenet.RuleCounts{}
+	w.mu.Unlock()
+
+	if err := h.p.ensureHostRules(t.Context()); err == nil {
+		t.Error("the host's rules with its networks unread were taken for written")
+	}
+
+	w.mu.Lock()
+	script, after := w.hostScript, w.hostApplied
+	w.mu.Unlock()
+
+	if after != applied+1 {
+		t.Fatalf("host rules that were gone were not put back (applied %d, then %d)", applied, after)
+	}
+
+	if strings.Contains(script, "203.0.114.0/24") || !strings.Contains(script, "ip daddr { 10.0.0.0/8, 100.64.0.0/10, "+
+		"169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } counter drop") {
+		t.Errorf("host rules put back with the networks unread hold:\n%s", script)
+	}
+}
