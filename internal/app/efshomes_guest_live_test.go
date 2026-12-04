@@ -27,18 +27,19 @@ type GuestEFSHomes struct {
 	Deliveries []nodeapi.HomeDelivery `json:"deliveries"`
 }
 
-// guestEFSOwner is the owner the e2e suite proves "octocat" as (internal/e2e's
-// ownersWriteAccess), whose home the guest mounts.
-var guestEFSOwner = agentauth.Owner{Org: 9919, User: 1001}
+// guestEFSOrg is the organisation the e2e suite's owners are proved in.
+const guestEFSOrg = 9919
 
 // TestLiveEFSHomesForAGuest prepares internal/e2e's real EFS home test (#1262) against a
-// real file system with a mount target: it writes billet's deny-only policy, makes the
-// owner's home with EFSHomes and mints it twice, as a workspace's start and then its
-// renewal do, which proves the file system, its policy, its access point and its mount
-// target first. It writes both deliveries, credentials among them, to the file
-// BILLET_LIVE_EFS_EXPORT names, made 0600 and new, for its caller to hand to that test and
-// remove: never to its output, which a test log keeps. It removes nothing: its caller made
-// the file system and removes it, its access points included, by id.
+// real file system with a mount target: it writes billet's deny-only policy, makes the home
+// of an owner made for this run alone (so the home is new) with EFSHomes and mints it
+// twice, as a workspace's start and then its renewal do, which proves the file system, its
+// policy, its access point and its mount target first. It writes both deliveries,
+// credentials among them, to the file BILLET_LIVE_EFS_EXPORT names, made 0600 and new and
+// its runner's, for its caller to hand to that test as root's alone and remove: never to
+// its output, which a test log keeps; a file it could not write whole is removed. It
+// removes nothing else: its caller made the file system and removes it, its access points
+// and the homes' directories included, by id.
 //
 //	BILLET_LIVE_EFS_GUEST_MINT=1 BILLET_LIVE_EFS_REGION=us-west-2 \
 //	BILLET_LIVE_EFS_FS=fs-... BILLET_LIVE_EFS_ROLE=arn:aws:iam::...:role/... \
@@ -90,8 +91,10 @@ func TestLiveEFSHomesForAGuest(t *testing.T) {
 
 	h.efs, h.sts = efs, awssts.New(region, "", creds, nil)
 
-	ws := workspace.Workspace{ID: strings.Repeat("cd", 16), OrganisationID: guestEFSOwner.Org,
-		OwnerID: guestEFSOwner.User}
+	// AN OWNER OF THIS RUN'S OWN, so the home it reaches holds nothing of an earlier run.
+	owner := agentauth.Owner{Org: guestEFSOrg, User: 2000000 + time.Now().Unix()%1000000}
+
+	ws := workspace.Workspace{ID: strings.Repeat("cd", 16), OrganisationID: owner.Org, OwnerID: owner.User}
 
 	var out GuestEFSHomes
 
@@ -132,6 +135,11 @@ func TestLiveEFSHomesForAGuest(t *testing.T) {
 	_, werr := f.Write(body)
 
 	if err := errors.Join(werr, f.Close()); err != nil {
+		// NOTHING PARTIAL IS LEFT: what was written holds credentials.
+		if rerr := os.Remove(exportPath); rerr != nil {
+			t.Errorf("remove the export file written in part: %v", rerr)
+		}
+
 		t.Fatalf("write the export file: %v", err)
 	}
 }

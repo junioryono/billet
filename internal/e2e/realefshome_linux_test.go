@@ -10,8 +10,11 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -25,6 +28,7 @@ import (
 	"github.com/junioryono/billet/internal/node"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/regularfile"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
 )
@@ -37,14 +41,32 @@ type realEFSHomes struct {
 	clientRole     string
 }
 
-// efsOwner is the owner the suite proves "octocat" as (ownersWriteAccess), the one the
-// deliveries were minted for.
-var efsOwner = nodeapi.HomeOwner{Org: 9919, User: 1001}
+// owner is whose home the deliveries are: an owner the mint made for its run alone, so the
+// home it reaches is new.
+func (h realEFSHomes) owner() nodeapi.HomeOwner { return h.start.Owner }
+
+// targets are every mount target either delivery names.
+func (h realEFSHomes) targets() []string {
+	var all []string
+
+	for _, d := range []nodeapi.HomeDelivery{h.start, h.renewal} {
+		for _, a := range d.EFS.MountTargets {
+			if !slices.Contains(all, a) {
+				all = append(all, a)
+			}
+		}
+	}
+
+	return all
+}
+
+// maxDeliveries bounds the deliveries file: two deliveries are a few KiB.
+const maxDeliveries = 64 << 10
 
 // requireRealEFSHomes skips without the deliveries file, and refuses one that is not
-// root's alone, that names another owner, or whose credentials lapse within
+// root's alone, that names two owners or two homes, or whose credentials lapse within
 // BILLET_TEST_EFS_WITHIN (40 minutes when unset): a run that outlived them would fail for
-// that and prove nothing.
+// that and prove nothing. The file is checked and read through one descriptor.
 func requireRealEFSHomes(t *testing.T) realEFSHomes {
 	t.Helper()
 
@@ -65,18 +87,19 @@ func requireRealEFSHomes(t *testing.T) realEFSHomes {
 		within = d
 	}
 
-	// ROOT'S ALONE, since it holds working credentials.
-	fi, err := os.Lstat(path)
+	// ROOT'S ALONE, since it holds working credentials, judged on the descriptor read.
+	f, fi, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if err != nil {
-		t.Fatalf("read the deliveries file: %v", err)
+		t.Fatalf("open the deliveries file: %v", err)
 	}
+	defer f.Close()
 
 	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o077 != 0 || st.Uid != 0 {
-		t.Fatalf("the deliveries file is not a regular file root's alone (mode %v)", fi.Mode())
+	if !ok || fi.Mode().Perm()&0o077 != 0 || st.Uid != 0 {
+		t.Fatalf("the deliveries file is not root's alone (mode %v)", fi.Mode())
 	}
 
-	raw, err := os.ReadFile(path)
+	raw, err := regularfile.ReadAllLimited(f, path, maxDeliveries)
 	if err != nil {
 		t.Fatalf("read the deliveries file: %v", err)
 	}
@@ -102,9 +125,8 @@ func requireRealEFSHomes(t *testing.T) realEFSHomes {
 		switch {
 		case d.Backend != config.HomesEFS || e == nil:
 			t.Fatalf("delivery %d is not an EFS home's", i+1)
-		case d.Owner != efsOwner:
-			t.Fatalf("delivery %d is owner %d/%d's, want %d/%d's", i+1, d.Owner.Org, d.Owner.User, efsOwner.Org,
-				efsOwner.User)
+		case d.Owner != homes.start.Owner || d.Owner.Org == 0 || d.Owner.User == 0:
+			t.Fatal("the two deliveries are not one owner's")
 		case e.FileSystem != homes.start.EFS.FileSystem || e.AccessPoint != homes.start.EFS.AccessPoint ||
 			e.UID != homes.start.EFS.UID:
 			t.Fatal("the two deliveries are not one owner's home")
@@ -123,10 +145,20 @@ func requireRealEFSHomes(t *testing.T) realEFSHomes {
 	return homes
 }
 
+// efsWriteAccess proves "octocat" as the owner the deliveries were minted for.
+type efsWriteAccess struct {
+	grantedWriteAccess
+	owner nodeapi.HomeOwner
+}
+
+func (w efsWriteAccess) ProveNewOwner(context.Context, string, string, string) (alloc.ProvedOwner, error) {
+	return alloc.ProvedOwner{User: w.owner.User, Organisation: w.owner.Org, Repository: 7777}, nil
+}
+
 // fixedEFSHomes is the control plane's homes for this run: it hands the deliveries minted
-// outside it, the start's until renewing is set and the renewal's after, and counts each.
-// Everything after the plane's delivery is billet's own: the wire, the node's tunnel, the
-// namespace's listener and rules, the guest's mount and its receiver.
+// outside it, the start's until renewing is set and the renewal's after, and counts the
+// renewal's. Everything after the plane's delivery is billet's own: the wire, the node's
+// tunnel, the namespace's listener and rules, the guest's mount and its receiver.
 type fixedEFSHomes struct {
 	homes            realEFSHomes
 	renewing         atomic.Bool
@@ -140,20 +172,26 @@ func (*fixedEFSHomes) Backend() string { return config.HomesEFS }
 func (h *fixedEFSHomes) Home(_ context.Context, ws workspace.Workspace, _ workspace.Compute) (nodeapi.HomeDelivery,
 	error,
 ) {
-	if ws.OrganisationID != efsOwner.Org || ws.OwnerID != efsOwner.User {
+	if o := h.homes.owner(); ws.OrganisationID != o.Org || ws.OwnerID != o.User {
 		return nodeapi.HomeDelivery{}, fmt.Errorf("%w: only owner %d/%d's home was minted for this run",
-			workspacectl.ErrHomeRefused, efsOwner.Org, efsOwner.User)
+			workspacectl.ErrHomeRefused, o.Org, o.User)
 	}
 
+	d := h.homes.start
 	if h.renewing.Load() {
 		h.renewals.Add(1)
 
-		return h.homes.renewal, nil
+		d = h.homes.renewal
+	} else {
+		h.starts.Add(1)
 	}
 
-	h.starts.Add(1)
+	// A DELIVERY OF ITS OWN to each caller, as production mints one per call.
+	e := *d.EFS
+	e.MountTargets = slices.Clone(e.MountTargets)
+	d.EFS = &e
 
-	return h.homes.start, nil
+	return d, nil
 }
 
 func (*fixedEFSHomes) RenewAfter() time.Duration { return efshome.RenewAfter }
@@ -173,11 +211,90 @@ func (h *fixedEFSHomes) Named(context.Context, workspace.Workspace) (nodeapi.Hom
 // Probe is none: the node's reach is what this run measures, through its guest.
 func (*fixedEFSHomes) Probe(context.Context) (*nodeapi.HomeProbe, error) { return nil, nil }
 
+// observedEFSNode is a node's own EFS attacher, which it forwards everything to, recording
+// each renewal it carried: the compute, and whether it was the renewal's credential (the
+// comparison is made here; no credential is kept or shown).
+type observedEFSNode struct {
+	attacher node.HomeAttacher
+	want     string
+
+	mu       sync.Mutex
+	renewals []observedRenewal
+}
+
+// observedRenewal is one renewal the node carried.
+type observedRenewal struct {
+	compute    string
+	renewalKey bool
+	err        error
+}
+
+var (
+	_ node.HomeAttacher = (*observedEFSNode)(nil)
+	_ node.HomeRenewer  = (*observedEFSNode)(nil)
+	_ node.HomeProber   = (*observedEFSNode)(nil)
+)
+
+func (o *observedEFSNode) Attach(ctx context.Context, compute string, req agentauth.HomeRequest) (node.HomeAttachment,
+	error,
+) {
+	return o.attacher.Attach(ctx, compute, req)
+}
+
+func (o *observedEFSNode) Detach(ctx context.Context, compute string, req agentauth.HomeRequest) error {
+	return o.attacher.Detach(ctx, compute, req)
+}
+
+func (o *observedEFSNode) Where(ctx context.Context) (string, error) { return o.attacher.Where(ctx) }
+
+func (o *observedEFSNode) Renew(ctx context.Context, compute string, req agentauth.HomeRequest) (node.HomeAttachment,
+	error,
+) {
+	renewer, ok := o.attacher.(node.HomeRenewer)
+	if !ok {
+		return node.HomeAttachment{}, fmt.Errorf("the node's EFS attacher renews nothing")
+	}
+
+	got, err := renewer.Renew(ctx, compute, req)
+
+	o.mu.Lock()
+	o.renewals = append(o.renewals, observedRenewal{compute: compute,
+		renewalKey: req.EFS != nil && req.EFS.AccessKeyID == o.want, err: err})
+	o.mu.Unlock()
+
+	return got, err
+}
+
+func (o *observedEFSNode) Probe(ctx context.Context, home agentauth.EFSHome) ([]nodeapi.HomeProbeTarget, error) {
+	prober, ok := o.attacher.(node.HomeProber)
+	if !ok {
+		return nil, fmt.Errorf("the node's EFS attacher probes nothing")
+	}
+
+	return prober.Probe(ctx, home)
+}
+
+// renewed answers whether the node carried a renewal of compute under the renewal's
+// credential that its attacher accepted.
+func (o *observedEFSNode) renewed(compute string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	for _, r := range o.renewals {
+		if r.compute == compute && r.renewalKey && r.err == nil {
+			return true
+		}
+	}
+
+	return false
+}
+
 // receiverOptions are the options the guest's receiver mounts an NFS home with (#1262's
 // issue names them), its gateway's address among them, since the guest has no mount
 // helper to resolve it.
-func receiverOptions(gateway string) string {
-	return "vers=4.1,proto=tcp,port=2049,hard,timeo=600,retrans=2,rsize=1048576,wsize=1048576,addr=" + gateway
+func receiverOptions(gateway netip.Addr) string {
+	return "vers=4.1,proto=tcp,port=2049,hard,timeo=600,retrans=2,rsize=1048576,wsize=1048576,addr=" +
+		gateway.String()
 }
 
 // nonce is a value this run writes and reads back.
@@ -187,38 +304,116 @@ func nonce(t *testing.T) string {
 	return strings.ToLower(rand.Text())[:12]
 }
 
+// gatewayOf is a guest's IPv4 default gateway, as the guest reports it.
+func gatewayOf(t *testing.T, sh *homeShell) netip.Addr {
+	t.Helper()
+
+	out, status := sh.run(t, "ip -4 route show default | awk '{print $3; exit}'")
+
+	gateway, err := netip.ParseAddr(out)
+	if status != "0" || err != nil || !gateway.Is4() {
+		t.Fatalf("the guest's gateway is %q (%s), not an IPv4 address", out, status)
+	}
+
+	return gateway
+}
+
+// portAnswer is how a connection from the guest to its gateway's port 2049 ends, within 5
+// seconds: "open", "refused" or "timeout".
+func portAnswer(t *testing.T, sh *homeShell, gateway netip.Addr) string {
+	t.Helper()
+
+	out, _ := sh.run(t, "timeout 5 bash -c '</dev/tcp/"+gateway.String()+"/2049' 2>/dev/null; echo $?")
+
+	switch out {
+	case "0":
+		return "open"
+	case "1":
+		return "refused"
+	case "124":
+		return "timeout"
+	}
+
+	t.Fatalf("the guest's connection to %s:2049 ended %q", gateway, out)
+
+	return ""
+}
+
+// nfs4Mounts is how many nfs4 mounts every mount namespace in the guest holds, judged in the
+// guest from every process's mountinfo; a mountinfo that is there and unreadable, or no
+// mountinfo read at all, fails the test.
+func nfs4Mounts(t *testing.T, sh *homeShell) int {
+	t.Helper()
+
+	out, status := sh.run(t, "sudo sh -c 'for f in /proc/[0-9]*/mountinfo; do cat \"$f\" 2>/dev/null || "+
+		"{ [ -e \"$f\" ] && echo UNREADABLE; }; done' | awk '/^UNREADABLE$/ {u++; next} {n++; "+
+		"for (i = 7; i <= NF; i++) if ($i == \"-\") {if ($(i+1) == \"nfs4\") c++; break}} "+
+		"END {printf \"%d %d %d\", n, c, u}'")
+	fields := strings.Fields(out)
+
+	if status != "0" || len(fields) != 3 || fields[0] == "0" || fields[2] != "0" {
+		t.Fatalf("read every mount namespace in the guest (%s): %q, want lines read, nfs4 mounts and none "+
+			"unreadable", status, out)
+	}
+
+	n, err := strconv.Atoi(fields[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return n
+}
+
+// uptime is the guest's monotonic clock, in seconds.
+func uptime(t *testing.T, sh *homeShell) float64 {
+	t.Helper()
+
+	out, status := sh.run(t, "cut -d' ' -f1 /proc/uptime")
+
+	v, err := strconv.ParseFloat(out, 64)
+	if status != "0" || err != nil {
+		t.Fatalf("read the guest's uptime (%s): %q", status, out)
+	}
+
+	return v
+}
+
 // A GUEST MOUNTS ITS OWNER'S EFS HOME THROUGH ITS NODE'S TUNNEL (#1262), on a real
 // Firecracker host, against a real file system, through the control plane:
 //
 //  1. a workspace restored from a golden built from this billet's guest image mounts its
 //     home with its kernel's NFS 4.1 client at its gateway, through the listener its node
 //     makes inside the workspace's namespace;
-//
-//  2. the receiver makes claude/ and codex/ 0700 under the uid the access point forces,
-//     and the runner account, whose uid is another, makes, reads and stats files there;
-//
-//  3. `billet guest home unmount`, the step a suspension's barrier takes once the coding
-//     agent is ended, drains the home and leaves no nfs4 mount in any of the guest's mount
-//     namespaces, and what was written before it is there when the home is mounted again.
-//     Firecracker suspends no workspace yet (#514), so the steps are run as the barrier
-//     would run them, by root in the guest;
-//
-//  4. a node restarted under a running guest: a writer on the home stalls while no
-//     process carries its tunnel, the control plane's renewal on the replacement's
-//     registration makes the tunnel again, and the writer finishes without an error;
-//
-//  5. how long a guest's mount(2) blocks when the tunnel cannot reach a mount target.
+//  2. the receiver makes claude/ and codex/ 0700 under the uid the access point forces, in a
+//     home new to this run, and the runner account, whose uid is another, makes, reads and
+//     stats files there;
+//  3. a node restarted under a running guest, on the receiver's own mount: a writer on the
+//     home stalls while no process carries its tunnel, the control plane's renewal on the
+//     replacement's registration reaches that process's attacher with the renewal's
+//     credential and makes the tunnel again, and the writer finishes without an error. The
+//     first process's loop is stopped and its tunnel closed, as its end would close it; its
+//     provider is an object in this test's process, which nothing has to end, and the
+//     guest is read through the replacement's from the replacement's registration on;
+//  4. `billet guest home unmount`, the step a suspension's barrier takes once the coding
+//     agent is ended, unmounts the home and leaves no nfs4 mount in any of the guest's
+//     mount namespaces, and what was written before it is there when the home is mounted
+//     again. Firecracker suspends no workspace yet (#514), so the steps are run as the
+//     barrier would run them, by root in the guest;
+//  5. how long a guest's mount(2) blocks, on a client of its own, when the tunnel cannot
+//     reach a mount target, and that a start then does not run, well past a start's own
+//     time, and recovers.
 //
 // The deliveries are minted outside the run (internal/app's TestLiveEFSHomesForAGuest);
 // everything after the control plane's delivery is billet's own. It skips wherever
 // requireRealWorkspaceHost and requireRealEFSHomes do. Its golden's image must carry this
 // billet's agent and receiver; every image, volume and jail it makes is named for it and
-// removed.
+// removed, and one it could not prove removed fails it.
 func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 	env := requireRealWorkspaceHost(t)
 	homes := requireRealEFSHomes(t)
 
 	var (
+		currentMu  sync.Mutex
 		current    provider.Provider
 		computes   []string
 		volumes    []string
@@ -227,20 +422,46 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 		firstHomes map[string]node.HomeAttacher
 	)
 
+	setCurrent := func(p provider.Provider) {
+		currentMu.Lock()
+		current = p
+		currentMu.Unlock()
+	}
+
 	fixed := &fixedEFSHomes{homes: homes}
 
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)
 		defer cancel()
 
+		currentMu.Lock()
+		p := current
+		currentMu.Unlock()
+
+		gone := true
+
 		for _, c := range computes {
-			if current != nil {
-				if _, err := current.Destroy(ctx, provider.InstanceName(c)); err != nil {
-					t.Logf("cleanup: destroy %s: %v", c, err)
-				}
+			if p == nil {
+				continue
+			}
+
+			if _, err := p.Destroy(ctx, provider.InstanceName(c)); err != nil {
+				t.Errorf("cleanup: destroy %s: %v", c, err)
+			}
+
+			if _, found, err := p.Find(ctx, provider.InstanceName(c)); err != nil || found {
+				t.Errorf("cleanup: %s is not proved gone (found %v, %v); its storage is left", c, found, err)
+
+				gone = false
+
+				continue
 			}
 
 			env.purgeTrashed(t, ctx, provider.InstanceName(c))
+		}
+
+		if !gone {
+			return
 		}
 
 		for _, v := range volumes {
@@ -273,12 +494,14 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 		t.Helper()
 
 		deployment = d
-		current = env.build(t, d)
+		p := env.build(t, d)
+		setCurrent(p)
 
-		return current
+		return p
 	}
 
-	s := newStack(t, overTheWire, withBackend(config.ProviderFirecracker, build), withWriteAccess(ownersWriteAccess{}),
+	s := newStack(t, overTheWire, withBackend(config.ProviderFirecracker, build),
+		withWriteAccess(efsWriteAccess{owner: homes.owner()}),
 		withNodeHomes(func(t *testing.T, _ string) map[string]node.HomeAttacher {
 			t.Helper()
 
@@ -339,10 +562,8 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 		return known[s.node] == golden.Evidence.Fingerprint
 	})
 
-	create := func(name string) (workspace.Workspace, time.Time) {
+	create := func(name string) workspace.Workspace {
 		t.Helper()
-
-		asked := time.Now()
 
 		ws, err := ctl.Create(t.Context(), workspacectl.CreateRequest{
 			Owner: "octocat", Organisation: "acme", Repository: "acme/test", Name: name, GoldenID: golden.ID,
@@ -354,21 +575,23 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 
 		computes, volumes = append(computes, ws.CurrentCompute), append(volumes, ws.Volume)
 
-		return ws, asked
+		return ws
 	}
 
 	uid := strconv.FormatInt(homes.start.EFS.UID, 10)
 	home := agentauth.HomeMount
 
 	// 1. THE MOUNT, through the namespace's listener at the guest's gateway.
-	a, asked := create("efs-a")
+	asked := time.Now()
+	a := create("efs-a")
 
 	waitUntilWithin(t, 5*time.Minute, "workspace efs-a to run", func() bool {
 		return workspaceIn(t, s, a.ID).State == workspace.StateRunning
 	})
 
-	t.Logf("MEASURED: efs-a ran %s after its create, its home mounted before its agent started",
-		time.Since(asked).Round(time.Second))
+	startTook := time.Since(asked)
+
+	t.Logf("MEASURED: efs-a was running %s after its create", startTook.Round(time.Second))
 
 	a = workspaceIn(t, s, a.ID)
 	sh := openHomeShell(t, s.provider, provider.InstanceName(a.CurrentCompute))
@@ -377,10 +600,7 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 		t.Fatalf("the guest's terminal is %q's, want runner's, whose probes these are", out)
 	}
 
-	gateway, status := sh.run(t, "ip -4 route show default | awk '{print $3; exit}'")
-	if status != "0" || netip.MustParseAddr(gateway) == (netip.Addr{}) {
-		t.Fatalf("the guest's gateway: %q (%s)", gateway, status)
-	}
+	gateway := gatewayOf(t, sh)
 
 	mount, status := sh.run(t, "awk -v m="+home+" '$2==m {print $1, $3, $4}' /proc/mounts")
 	if status != "0" {
@@ -388,13 +608,13 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 	}
 
 	fields := strings.Fields(mount)
-	if len(fields) != 3 || fields[0] != gateway+":/" || fields[1] != "nfs4" {
+	if len(fields) != 3 || fields[0] != gateway.String()+":/" || fields[1] != "nfs4" {
 		t.Fatalf("the guest's home is %q, want an nfs4 mount of %s:/", mount, gateway)
 	}
 
 	// PORT 2049 IS THE DEFAULT, which /proc/mounts leaves out: the connection below names it.
-	for _, want := range []string{"vers=4.1", "hard", "proto=tcp", "addr=" + gateway, "timeo=600",
-		"retrans=2", "rsize=1048576", "wsize=1048576"} {
+	for _, want := range []string{"nosuid", "nodev", "vers=4.1", "hard", "proto=tcp", "addr=" + gateway.String(),
+		"timeo=600", "retrans=2", "rsize=1048576", "wsize=1048576"} {
 		if !strings.Contains(","+fields[2]+",", ","+want+",") {
 			t.Errorf("the guest's home is not mounted %s: %s", want, fields[2])
 		}
@@ -414,7 +634,11 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 
 	t.Logf("MEASURED: the guest mounts %s at %s with %s, from %s", fields[0], home, fields[2], strings.Fields(conn))
 
-	// 2. THE RECEIVER'S DIRECTORIES, AND THE RUNNER ACCOUNT IN THEM.
+	// 2. THE RECEIVER'S DIRECTORIES IN A HOME NEW TO THIS RUN, AND THE RUNNER ACCOUNT IN THEM.
+	if out, status := sh.run(t, "sudo ls -A "+home+" | tr '\\n' ' '"); status != "0" || out != "claude codex" {
+		t.Fatalf("the owner's home holds %q (%s), want the receiver's claude and codex alone", out, status)
+	}
+
 	for _, dir := range []string{"claude", "codex"} {
 		out, status := sh.run(t, "stat -c '%u %g %a %F' "+home+"/"+dir)
 		if status != "0" || out != uid+" "+uid+" 700 directory" {
@@ -427,11 +651,12 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 		t.Fatalf("the runner's uid is the access point's, so the question below asks nothing")
 	}
 
+	// EVERY WRITE OF THIS RUN in a directory of its own, removed while the home is mounted.
+	run := home + "/claude/e2e-" + nonce(t)
 	probe := nonce(t)
-	dir := home + "/claude/e2e-" + probe
 
-	out, status := sh.run(t, "[ -w "+home+"/claude ] && mkdir "+dir+" && echo "+probe+" > "+dir+"/f && cat "+dir+
-		"/f && stat -c '%u %s' "+dir+"/f && ls "+dir+" && rm "+dir+"/f && rmdir "+dir+" && echo done")
+	out, status := sh.run(t, "[ -w "+home+"/claude ] && mkdir "+run+" && echo "+probe+" > "+run+"/f && cat "+run+
+		"/f && stat -c '%u %s' "+run+"/f && ls "+run+" && rm "+run+"/f && echo done")
 	if want := probe + "\n" + uid + " 13\nf\ndone"; status != "0" || out != want {
 		t.Fatalf("the runner (uid %s) in the home owned by uid %s: %q (%s), want %q", runnerUID, uid, out, status, want)
 	}
@@ -439,19 +664,24 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 	t.Logf("MEASURED: the runner (uid %s) made, read, stated and removed a file in a 0700 directory owned by uid %s, "+
 		"the file made as uid %s", runnerUID, uid, uid)
 
-	// 3. THE BARRIER'S UNMOUNT: what was written before it is there when the home is mounted
-	// again, and no nfs4 mount is left in any of the guest's mount namespaces, judged there.
+	// 3. A NODE RESTARTED UNDER A RUNNING GUEST, on the receiver's own mount.
+	replacement := restartNodeUnderAWriter(t, s, env, sh, a, gateway, run, fixed, firstHomes, efsNode, deployment,
+		setCurrent)
+
+	sh = openHomeShell(t, replacement, provider.InstanceName(a.CurrentCompute))
+
+	// 4. THE BARRIER'S UNMOUNT, once the agent is ended as the settle ends it
+	// (guestcheckout's SystemdAgent): the unmount is no lazy one, and refuses while
+	// anything holds the home open.
 	before := nonce(t)
 
-	if _, status := sh.run(t, "echo "+before+" > "+home+"/claude/before-unmount"); status != "0" {
+	if _, status := sh.run(t, "echo "+before+" > "+run+"/before-unmount"); status != "0" {
 		t.Fatalf("write before the unmount (%s)", status)
 	}
 
-	// THE AGENT ENDED FIRST, as the settle ends it (guestcheckout's SystemdAgent): the unmount
-	// is no lazy one, and refuses while anything holds the home open.
-	if out, status := sh.run(t, "sudo systemctl stop billet-guest-coding-agent.service && "+
-		"systemctl is-active billet-guest-coding-agent.service || true"); status != "0" || out == "active" {
-		t.Fatalf("end the coding agent before the unmount (%s): %q", status, out)
+	if out, _ := sh.run(t, "sudo systemctl stop billet-guest-coding-agent.service; echo $?; "+
+		"systemctl is-active billet-guest-coding-agent.service"); out != "0\ninactive" {
+		t.Fatalf("end the coding agent before the unmount: %q, want the stop's 0 and inactive", out)
 	}
 
 	started := time.Now()
@@ -463,49 +693,67 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 
 	took := time.Since(started)
 
-	left, status := sh.run(t, "sudo sh -c 'cat /proc/[0-9]*/mountinfo 2>/dev/null' | "+
-		"awk '{for (i = 7; i <= NF; i++) if ($i == \"-\") {print $(i+1); break}}' | grep -c '^nfs4$'")
-	if left != "0" {
-		t.Fatalf("after billet guest home unmount, %s nfs4 mounts are left in the guest's mount namespaces (%s)",
-			left, status)
+	if left := nfs4Mounts(t, sh); left != 0 {
+		t.Fatalf("after billet guest home unmount, %d nfs4 mounts are left in the guest's mount namespaces", left)
 	}
 
 	// MOUNTED AGAIN WITH THE RECEIVER'S OPTIONS, through the same tunnel.
-	if out, status := sh.run(t, "sudo mount -t nfs4 -o "+receiverOptions(gateway)+" "+gateway+":/ "+home+" && cat "+home+
-		"/claude/before-unmount"); status != "0" || out != before {
+	if out, status := sh.run(t, "sudo mount -t nfs4 -o "+receiverOptions(gateway)+" "+gateway.String()+":/ "+home+
+		" && cat "+run+"/before-unmount"); status != "0" || out != before {
 		t.Fatalf("the home mounted again holds %q (%s), want %q, written before the unmount", out, status, before)
 	}
 
-	t.Logf("MEASURED: billet guest home unmount took %s and left no nfs4 mount in any of the guest's mount "+
-		"namespaces; what was written before it was there when the home was mounted again", took.Round(time.Millisecond))
+	t.Logf("MEASURED: with the coding agent ended, billet guest home unmount took %s and left no nfs4 mount in any of "+
+		"the guest's mount namespaces; what was written before it was there when the home was mounted again",
+		took.Round(time.Millisecond))
 
-	// 4. A NODE RESTARTED UNDER A RUNNING GUEST.
-	current = restartNodeUnderAWriter(t, s, env, sh, a, gateway, fixed, firstHomes, efsNode, deployment)
+	// THE RUN'S DIRECTORY, removed while the home is mounted.
+	if _, status := sh.run(t, "rm -rf "+run); status != "0" {
+		t.Errorf("remove the run's directory %s (%s)", run, status)
+	}
+
+	shA := sh
 
 	// 5. HOW LONG A GUEST'S MOUNT BLOCKS when the tunnel reaches no mount target.
-	mountBlocksWhileUnreachable(t, s, env, current, openHomeShell(t, current, provider.InstanceName(a.CurrentCompute)),
-		gateway, create, homes)
+	mountBlocksWhileUnreachable(t, s, env, replacement, shA, gateway, create, fixed, homes, startTook)
 }
 
-// restartNodeUnderAWriter is item 4: a runner writer on a's home, the node process ended
-// under it (its tunnel closed as its process's end closes it), a replacement started
-// under the same name over a provider and homes of its own, and the writer's progress read
-// from the guest's own disk, never through the home it waits on. It answers the
-// replacement's provider.
+// stopWithin calls stop, and fails the test unless it returns within d.
+func stopWithin(t *testing.T, what string, d time.Duration, stop func()) {
+	t.Helper()
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		stop()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatalf("%s did not stop within %s", what, d)
+	}
+}
+
+// restartNodeUnderAWriter restarts a's node under a writer on its home: the node process
+// ends (its tunnel closed as its process's end closes it), a replacement starts under the
+// same name over a provider and homes of its own, and the writer's progress is read from
+// the guest's own disk on the guest's monotonic clock, never through the home it waits on.
+// It answers the replacement's provider.
 func restartNodeUnderAWriter(t *testing.T, s *stack, env realWorkspaceHost, sh *homeShell, a workspace.Workspace,
-	gateway string, fixed *fixedEFSHomes, firstHomes map[string]node.HomeAttacher,
-	efsNode func(t *testing.T) map[string]node.HomeAttacher, deployment string,
+	gateway netip.Addr, run string, fixed *fixedEFSHomes, firstHomes map[string]node.HomeAttacher,
+	efsNode func(t *testing.T) map[string]node.HomeAttacher, deployment string, setCurrent func(provider.Provider),
 ) provider.Provider {
 	t.Helper()
 
-	home := agentauth.HomeMount
-
-	// THE WRITER, as runner: a line on the home, synced, then its time on the guest's own
-	// disk; an error to its own file. 400 lines, half a second apart.
+	// THE WRITER, as runner: a line on the home, synced, then the guest's uptime on the
+	// guest's own disk; an error to its own file. 400 lines, half a second apart.
 	writer := "rm -f /tmp/w.progress /tmp/w.err /tmp/w.done; nohup sh -c 'i=0; while [ $i -lt 400 ]; do " +
-		"if echo $i >> " + home + "/claude/writer.log && sync -f " + home + "/claude/writer.log; then " +
-		"date +%s.%N >> /tmp/w.progress; else echo $i $? >> /tmp/w.err; fi; i=$((i+1)); sleep 0.5; done; " +
-		"touch /tmp/w.done' >/dev/null 2>&1 &"
+		"if echo $i >> " + run + "/writer.log && sync -f " + run + "/writer.log; then " +
+		"cut -d\" \" -f1 /proc/uptime >> /tmp/w.progress; else echo $i $? >> /tmp/w.err; fi; i=$((i+1)); " +
+		"sleep 0.5; done; touch /tmp/w.done' >/dev/null 2>&1 &"
 	if _, status := sh.run(t, writer); status != "0" {
 		t.Fatalf("start the writer (%s)", status)
 	}
@@ -514,6 +762,7 @@ func restartNodeUnderAWriter(t *testing.T, s *stack, env realWorkspaceHost, sh *
 		t.Helper()
 
 		out, status := sh.run(t, "cat /tmp/w.progress 2>/dev/null | wc -l")
+
 		n, err := strconv.Atoi(strings.TrimSpace(out))
 		if status != "0" || err != nil {
 			t.Fatalf("read the writer's progress (%s): %q", status, out)
@@ -524,61 +773,61 @@ func restartNodeUnderAWriter(t *testing.T, s *stack, env realWorkspaceHost, sh *
 
 	waitUntilWithin(t, time.Minute, "the writer to write through the home", func() bool { return progress(sh) >= 10 })
 
-	// THE RENEWAL'S DELIVERY FROM HERE ON, so the replacement's tunnel is told by its
-	// credential.
-	fixed.renewing.Store(true)
+	if got := portAnswer(t, sh, gateway); got != "open" {
+		t.Fatalf("while the node runs, the gateway's port 2049 is %s, want open", got)
+	}
 
 	// THE NODE PROCESS ENDS, AND ITS TUNNEL WITH IT, as its process's end would close it.
-	s.stopNode()
+	stoppedAt := uptime(t, sh)
+
+	stopWithin(t, "the first node process", 2*time.Minute, s.stopNode)
 
 	if err := firstHomes[config.HomesEFS].Detach(context.WithoutCancel(t.Context()), a.CurrentCompute,
 		agentauth.HomeRequest{}); err != nil {
 		t.Fatalf("close the ended process's tunnel: %v", err)
 	}
 
-	stoppedAt := time.Now()
+	// THE RENEWAL'S DELIVERY ONLY FROM HERE, so nothing the first process was given is
+	// taken for the renewal.
+	fixed.renewing.Store(true)
 
-	// NOTHING LISTENS at the gateway now, and the writer stalls.
-	if out, status := sh.run(t, "timeout 5 bash -c '</dev/tcp/"+gateway+"/2049' 2>/dev/null && echo open || echo closed"); out !=
-		"closed" {
-		t.Fatalf("with no node process the gateway's port 2049 answers: %q (%s)", out, status)
+	// NOTHING LISTENS at the gateway now: the connection is refused, not timed out.
+	if got := portAnswer(t, sh, gateway); got != "refused" {
+		t.Fatalf("with no node process the gateway's port 2049 is %s, want refused", got)
 	}
 
-	stalledAt := progress(sh)
+	stalled := progress(sh)
 
 	time.Sleep(30 * time.Second)
 
-	if got := progress(sh); got > stalledAt+1 {
-		t.Fatalf("the writer went on while no process carried the home's tunnel (%d to %d)", stalledAt, got)
+	if got := progress(sh); got > stalled+1 {
+		t.Fatalf("the writer went on while no process carried the home's tunnel (%d to %d)", stalled, got)
 	}
 
-	// THE REPLACEMENT: a provider and homes of its own over the same host and records.
+	// THE REPLACEMENT: a provider and homes of its own over the same host and records, its
+	// EFS attacher observed.
+	observed := &observedEFSNode{attacher: efsNode(t)[config.HomesEFS], want: fixed.homes.renewal.EFS.AccessKeyID}
+
 	np := s.firstNode
-	np.provider, np.homes = env.build(t, deployment), efsNode(t)
+	np.provider, np.homes = env.build(t, deployment), map[string]node.HomeAttacher{config.HomesEFS: observed}
+	setCurrent(np.provider)
+
+	startedAt := uptime(t, sh)
 
 	replacement := startNodeLoop(t, testLogger(t), s.wireAddr, np)
-	t.Cleanup(replacement.stop)
+	t.Cleanup(func() { stopWithin(t, "the replacement node process", 2*time.Minute, replacement.stop) })
 
 	waitUntilWithin(t, time.Minute, "the replacement to be the process the plane talks to", func() bool {
 		return s.wire.CurrentIncarnationForTest(s.node) == replacement.incarnation
 	})
 
-	registeredAt := time.Now()
+	registeredBy := uptime(t, sh)
 
-	// THE GUEST'S CLOCK AT THE REGISTRATION, so the writer's resumption is measured on the
-	// clock its own times are written in.
-	guestAt, status := sh.run(t, "date +%s.%N")
-	registeredOnGuest, err := strconv.ParseFloat(guestAt, 64)
-
-	if status != "0" || err != nil {
-		t.Fatalf("read the guest's clock (%s): %q", status, guestAt)
-	}
-
-	waitUntilWithin(t, 3*time.Minute, "the control plane to renew the home on the replacement", func() bool {
-		return fixed.renewals.Load() > 0
+	waitUntilWithin(t, 3*time.Minute, "the renewal to reach the replacement's attacher", func() bool {
+		return observed.renewed(a.CurrentCompute)
 	})
 
-	// THE GUEST'S SHELL, through the replacement's provider: the ended process's holds nothing.
+	// THE GUEST'S SHELL, through the replacement's provider.
 	sh = openHomeShell(t, np.provider, provider.InstanceName(a.CurrentCompute))
 
 	waitUntilWithin(t, 5*time.Minute, "the writer to resume and finish", func() bool {
@@ -591,36 +840,49 @@ func restartNodeUnderAWriter(t *testing.T, s *stack, env realWorkspaceHost, sh *
 		t.Fatalf("the writer saw errors while its home's tunnel was made again: %q", strings.TrimSuffix(out, "end"))
 	}
 
-	// THE STALL, from the writer's own times: its longest gap, and the write that ended it.
-	out, status := sh.run(t, "awk 'NR > 1 && $1 - p > g {g = $1 - p; r = $1} {p = $1} "+
-		"END {printf \"%.1f %.3f %d\", g, r, NR}' /tmp/w.progress")
+	if got := portAnswer(t, sh, gateway); got != "open" {
+		t.Fatalf("after the renewal the gateway's port 2049 is %s, want open", got)
+	}
+
+	// THE STALL, on the guest's clock: the last write before the stop, and the first after it,
+	// which may come only once the replacement was started.
+	out, status := sh.run(t, "awk -v t="+strconv.FormatFloat(stoppedAt, 'f', 3, 64)+" '$1 <= t {l = $1} "+
+		"$1 > t && !n {n = $1} END {printf \"%.3f %.3f %d\", l, n, NR}' /tmp/w.progress")
 	fields := strings.Fields(out)
 
 	if status != "0" || len(fields) != 3 || fields[2] != "400" {
-		t.Fatalf("the writer's progress: %q (%s), want its longest gap, the write that ended it and 400 lines", out,
-			status)
+		t.Fatalf("the writer's progress: %q (%s), want its last write before the stop, its first after, and 400",
+			out, status)
 	}
 
-	resumedOnGuest, err := strconv.ParseFloat(fields[1], 64)
-	if err != nil {
-		t.Fatalf("the writer's resumption: %q", fields[1])
+	last, errL := strconv.ParseFloat(fields[0], 64)
+	next, errN := strconv.ParseFloat(fields[1], 64)
+
+	switch {
+	case errL != nil || errN != nil:
+		t.Fatalf("the writer's progress: %q", out)
+	case next < startedAt:
+		t.Fatalf("the writer's first write after the stop came at %.1f s, before the replacement was started at "+
+			"%.1f s: nothing stalled", next, startedAt)
 	}
 
-	t.Logf("MEASURED: the writer stalled %s s on the hard mount while no node process ran (stopped %s before the "+
-		"replacement registered); the plane renewed the home %d time(s) on the replacement's registration, the "+
-		"writer's first write after its stall came %.1f s after that registration, and it finished all 400 writes "+
-		"with no error", fields[0], registeredAt.Sub(stoppedAt).Round(time.Second), fixed.renewals.Load(),
-		resumedOnGuest-registeredOnGuest)
+	t.Logf("MEASURED: the writer stalled %.1f s on the hard mount, from its last write before the node process "+
+		"ended to its first after; the replacement was started %.1f s after the stop and was registered within "+
+		"%.1f s of its start; the renewal reached its attacher with the renewal's credential, and the writer's "+
+		"first write after the stall came %.1f s after the replacement started; all 400 writes, with no error",
+		next-last, startedAt-stoppedAt, registeredBy-startedAt, next-startedAt)
 
 	return np.provider
 }
 
-// mountBlocksWhileUnreachable is item 5: every mount target dropped inside the sandbox; a
-// mount(2) of the home timed in a's guest (shA), through its node's tunnel, which reaches
-// nothing; a second workspace's start, which waits on its home's mount and offers no terminal
-// until it runs; then the drop removed, and the start's recovery timed.
+// mountBlocksWhileUnreachable times, with every mount target either delivery names
+// dropped inside the sandbox (a counter proving the drop was met), a mount(2) on a client
+// of its own in a's guest (shA, its home unmounted first, so no client of the export is
+// left there), through its node's tunnel; then a start whose home cannot be mounted, which
+// must not run while the drop holds and must run once it is removed.
 func mountBlocksWhileUnreachable(t *testing.T, s *stack, env realWorkspaceHost, current provider.Provider,
-	shA *homeShell, gatewayA string, create func(string) (workspace.Workspace, time.Time), homes realEFSHomes,
+	shA *homeShell, gateway netip.Addr, create func(string) workspace.Workspace, fixed *fixedEFSHomes,
+	homes realEFSHomes, startTook time.Duration,
 ) {
 	t.Helper()
 
@@ -628,14 +890,24 @@ func mountBlocksWhileUnreachable(t *testing.T, s *stack, env realWorkspaceHost, 
 
 	var rules strings.Builder
 
-	fmt.Fprintf(&rules, "table inet %s {\n\tchain output {\n\t\ttype filter hook output priority filter; "+
-		"policy accept;\n", table)
+	fmt.Fprintf(&rules, "table inet %s {\n\tcounter dropped {\n\t}\n\tchain output {\n\t\ttype filter hook output "+
+		"priority filter; policy accept;\n", table)
 
-	for _, target := range homes.start.EFS.MountTargets {
-		fmt.Fprintf(&rules, "\t\tip daddr %s tcp dport 2049 drop\n", target)
+	for _, target := range homes.targets() {
+		fmt.Fprintf(&rules, "\t\tip daddr %s tcp dport 2049 counter name dropped drop\n", target)
 	}
 
 	rules.WriteString("\t}\n}\n")
+
+	// A CLIENT OF ITS OWN: a's home unmounted first, so the probe's mount opens a new one.
+	if out, status := shA.run(t, "sudo /usr/libexec/billet/billet guest home unmount && echo unmounted"); status != "0" ||
+		!strings.HasSuffix(out, "unmounted") {
+		t.Fatalf("unmount a's home before the probe (%s): %s", status, out)
+	}
+
+	if left := nfs4Mounts(t, shA); left != 0 {
+		t.Fatalf("%d nfs4 mounts are left in a's guest before the probe", left)
+	}
 
 	nft := exec.CommandContext(t.Context(), "nft", "-f", "-")
 	nft.Stdin = strings.NewReader(rules.String())
@@ -664,37 +936,97 @@ func mountBlocksWhileUnreachable(t *testing.T, s *stack, env realWorkspaceHost, 
 
 	t.Cleanup(undrop)
 
-	// A's GUEST's OWN mount(2), with the receiver's options, bounded at two minutes.
-	out, status := shA.run(t, "sudo mkdir -p /mnt/efs-probe && s=$(date +%s.%N); sudo timeout 120 mount -t nfs4 -o "+
-		receiverOptions(gatewayA)+" "+gatewayA+":/ /mnt/efs-probe; r=$?; e=$(date +%s.%N); "+
-		"sudo umount /mnt/efs-probe 2>/dev/null; awk -v s=$s -v e=$e -v r=$r 'BEGIN {printf \"%d %.1f\", r, e - s}'")
-	fields := strings.Fields(out)
+	counted := func() int64 {
+		t.Helper()
 
-	if status != "0" || len(fields) != 2 {
+		out, err := exec.CommandContext(t.Context(), "nft", "list", "counter", "inet", table, "dropped").Output()
+		if err != nil {
+			t.Fatalf("read the drop's counter: %v", err)
+		}
+
+		m := regexp.MustCompile(`packets (\d+) bytes`).FindSubmatch(out)
+		if m == nil {
+			t.Fatalf("the drop's counter reads %q", out)
+		}
+
+		n, err := strconv.ParseInt(string(m[1]), 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return n
+	}
+
+	before := counted()
+
+	// THE GUEST'S OWN mount(2), on its monotonic clock, bounded at two minutes by timeout,
+	// whose 124 is that bound and nothing the mount said.
+	out, status := shA.run(t, "sudo mkdir -p /mnt/efs-probe && s=$(cut -d' ' -f1 /proc/uptime); sudo timeout 120 "+
+		"mount -t nfs4 -o "+receiverOptions(gateway)+" "+gateway.String()+":/ /mnt/efs-probe 2>/dev/null; r=$?; "+
+		"e=$(cut -d' ' -f1 /proc/uptime); sudo umount /mnt/efs-probe 2>/dev/null; "+
+		"echo RESULT $r $(awk -v s=$s -v e=$e 'BEGIN {printf \"%.1f\", e - s}')")
+
+	m := regexp.MustCompile(`(?m)^RESULT (\d+) ([0-9.]+)$`).FindStringSubmatch(out)
+	if status != "0" || m == nil {
 		t.Fatalf("time a mount while the mount targets are dropped (%s): %q", status, out)
 	}
 
-	t.Logf("MEASURED: with every mount target dropped, a guest's mount(2) through its node's tunnel answered %s "+
-		"after %s s (124 is the two-minute bound)", fields[0], fields[1])
+	drops := counted() - before
 
-	// A START WHILE NOTHING IS REACHABLE: its home's mount waits, and it does not run.
-	b, asked := create("efs-b")
-
-	time.Sleep(90 * time.Second)
-
-	if state := workspaceIn(t, s, b.ID).State; state == workspace.StateRunning {
-		t.Fatal("efs-b ran with its home unreachable")
-	} else {
-		t.Logf("MEASURED: efs-b was %s %s after its create, its home unreachable", state,
-			time.Since(asked).Round(time.Second))
+	switch {
+	case m[1] == "0":
+		t.Fatalf("with every mount target dropped, a guest's mount(2) succeeded after %s s", m[2])
+	case drops == 0:
+		t.Fatalf("the mount answered %s after %s s and the drop met nothing of it", m[1], m[2])
 	}
+
+	how := "answered " + m[1]
+	if m[1] == "124" {
+		how = "was still blocked at the two-minute bound"
+	}
+
+	t.Logf("MEASURED: with every mount target dropped (%d packets of the tunnel dropped meanwhile), a guest's "+
+		"mount(2) on a client of its own %s after %s s", drops, how, m[2])
+
+	// A START WHILE NOTHING IS REACHABLE: the plane asks its home, its mount waits, and it
+	// does not run while the drop holds.
+	// WELL PAST A START'S OWN TIME, which efs-a's measured.
+	hold := max(90*time.Second, 3*startTook)
+
+	startsBefore := fixed.starts.Load() + fixed.renewals.Load()
+	b := create("efs-b")
+	asked := time.Now()
+
+	for time.Since(asked) < hold {
+		if state := workspaceIn(t, s, b.ID).State; state == workspace.StateRunning {
+			t.Fatalf("efs-b ran %s after its create with its home unreachable", time.Since(asked).Round(time.Second))
+		}
+
+		time.Sleep(5 * time.Second)
+	}
+
+	if fixed.starts.Load()+fixed.renewals.Load() == startsBefore {
+		t.Fatal("the plane never asked efs-b's home while its mount targets were dropped, so nothing above waited " +
+			"on one")
+	}
+
+	t.Logf("MEASURED: efs-b's start was handed its home and did not run in the %s its mount targets were dropped "+
+		"(efs-a's start took %s)", time.Since(asked).Round(time.Second), startTook.Round(time.Second))
 
 	undrop()
 
 	undroppedAt := time.Now()
 
+	var ranIn time.Duration
+
 	waitUntilWithin(t, 5*time.Minute, "efs-b to run once the mount targets are reachable", func() bool {
-		return workspaceIn(t, s, b.ID).State == workspace.StateRunning
+		if workspaceIn(t, s, b.ID).State != workspace.StateRunning {
+			return false
+		}
+
+		ranIn = time.Since(undroppedAt)
+
+		return true
 	})
 
 	shB := openHomeShell(t, current, provider.InstanceName(workspaceIn(t, s, b.ID).CurrentCompute))
@@ -704,6 +1036,6 @@ func mountBlocksWhileUnreachable(t *testing.T, s *stack, env realWorkspaceHost, 
 		t.Fatalf("efs-b runs and its home is %q (%s), want nfs4", out, status)
 	}
 
-	t.Logf("MEASURED: efs-b ran %s after the mount targets were reachable again, its home mounted",
-		time.Since(undroppedAt).Round(time.Second))
+	t.Logf("MEASURED: efs-b was running %s after the mount targets were reachable again, its home mounted",
+		ranIn.Round(time.Second))
 }
