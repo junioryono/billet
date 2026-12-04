@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 83
+	Version = 84
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1048,8 +1048,8 @@ const (
 	// token to its guest's root receiver and never to its metadata (#1191, ADR-043), so the
 	// plane sends a command carrying a token only to a process at it: an older one would
 	// merge it into the guest's metadata, which every process in the guest reads. A
-	// workspace is placed only on a host registered at it (alloc.WorkspaceWireVersion,
-	// which a test holds equal).
+	// workspace is placed only on a host registered at or above it (alloc.WorkspaceWireVersion,
+	// which a test holds no lower).
 	//
 	// REFUSED, NEVER REPORTED: a running workspace on a node a version behind goes without
 	// its renewal until that node is upgraded, and every workspace start waits for one at
@@ -1111,6 +1111,23 @@ const (
 	// REFUSED, NEVER REPORTED: a suspend or a resume is placed only on a host registered at
 	// it (alloc.SuspendsWireVersion, which a test holds equal). MinVersion does not move.
 	VersionSealedSuspends = 83
+
+	// VersionWorkspacePublic is the version from which a node refuses every workspace,
+	// whatever its level, the networks its host's interfaces and link routes are on and the
+	// operator's deny list (WorkspaceNetwork.Deny), and applies a full one's egress
+	// (WorkspaceNetwork.Public, #1320): every public destination, as a listed policy whose
+	// list is every public IPv4 range but the internal ones, IANA's special-purpose ones and
+	// the host's own networks.
+	//
+	// EVERY WORKSPACE IS HELD TO IT: an older node would start one reaching its host's LAN
+	// where the LAN's addresses are public, drop a deny list, and start a full one reaching
+	// only GitHub. So a workspace is placed, forked, suspended and resumed only on a host
+	// registered at it (alloc.WorkspaceWireVersion, which a test holds equal). A start that
+	// carries a full level or a deny list waits on a process gone below it since, and is
+	// dispatched at it; any other goes to that process as an older start does, which a
+	// rollback of the node chose. A node at it refuses a public network naming a list.
+	// MinVersion does not move.
+	VersionWorkspacePublic = 84
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

@@ -386,7 +386,7 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		// ITS BUILD'S NETWORK, AS ITS DECLARATION LISTS IT (#518): an application's build runs
 		// only listed, on GitHub's runner endpoints and its build.egress, which the control
 		// plane held to its ceiling, never open; an empty list is GitHub's endpoints alone.
-		policy, err := buildPolicy(app)
+		policy, timeout, err := buildOf(app)
 		if err != nil {
 			out.NothingStarted = r.nothingStarted(ctx, name)
 
@@ -394,6 +394,7 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		}
 
 		spec.Egress = policy
+		spec.Application.BuildTimeout = timeout
 	}
 
 	if started, err := r.alreadyStarted(ctx, name); err != nil || started {
@@ -426,20 +427,20 @@ func applicationOf(a nodeapi.GoldenApplication) (provider.GoldenApplication, err
 		Repository: a.Repository, RepositoryID: a.RepositoryID}, nil
 }
 
-// buildPolicy is the network an application's build runs on: its declaration's build.egress
-// and GitHub's runner endpoints, listed.
-func buildPolicy(app provider.GoldenApplication) (*egress.Policy, error) {
+// buildOf is what an application's build runs on and within, as its declaration says: the
+// network, its build.egress and GitHub's runner endpoints, listed; and its build.timeout.
+func buildOf(app provider.GoldenApplication) (*egress.Policy, time.Duration, error) {
 	spec, err := goldenspec.Decode([]byte(app.Declaration))
 	if err != nil {
-		return nil, fmt.Errorf("the application's declaration: %w", err)
+		return nil, 0, fmt.Errorf("the application's declaration: %w", err)
 	}
 
 	policy, err := egress.Compile(spec.Build.Egress)
 	if err != nil {
-		return nil, fmt.Errorf("the application's build.egress: %w", err)
+		return nil, 0, fmt.Errorf("the application's build.egress: %w", err)
 	}
 
-	return policy, nil
+	return policy, spec.Build.Timeout, nil
 }
 
 // holdReasons maps the hold's closed refusals to the wire's: a build's own by name, and
@@ -786,6 +787,35 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 	policy, err := egress.Compile(cmd.Network.Allow)
 	if err != nil {
 		return provider.Spec{}, fmt.Errorf("the workspace's egress list: %w", err)
+	}
+
+	// FULL IS EVERY PUBLIC DESTINATION AND NOTHING ELSE (#1320): a list beside it says
+	// something the plane did not mean, and starts nothing.
+	if cmd.Network.Public {
+		if len(cmd.Network.Allow) > 0 {
+			return provider.Spec{}, errors.New("the workspace's egress is every public destination and names a list " +
+				"as well")
+		}
+
+		policy = egress.Public()
+	}
+
+	// THE OPERATOR'S DENY LIST, at every level: one that does not read starts nothing.
+	if len(cmd.Network.Deny) > 0 {
+		deny := make([]netip.Prefix, 0, len(cmd.Network.Deny))
+
+		for _, raw := range cmd.Network.Deny {
+			p, err := netip.ParsePrefix(raw)
+			if err != nil {
+				return provider.Spec{}, fmt.Errorf("the workspace's deny list's %q is not a network", raw)
+			}
+
+			deny = append(deny, p)
+		}
+
+		if policy, err = policy.WithDeny(deny); err != nil {
+			return provider.Spec{}, fmt.Errorf("the workspace's deny list: %w", err)
+		}
 	}
 
 	if home.Guest.Kind != "" {

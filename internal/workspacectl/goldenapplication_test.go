@@ -276,3 +276,22 @@ func TestABuildsListTakesANodesWholeBound(t *testing.T) {
 		t.Errorf("the build admitted lists %d hosts (%v), want all %d asked", len(spec.Build.Egress), err, len(names))
 	}
 }
+
+// A DECLARED BUILD UNDER A FULL CEILING IS REFUSED A NETWORK EVERY WORKSPACE IS REFUSED (#1320),
+// at admission, before anything is recorded: its tap is a bridge guest's, which neither the deny
+// list nor a workspace's refusal of the host's networks reaches.
+func TestADeclaredBuildUnderAFullCeilingIsRefusedTheDenyList(t *testing.T) {
+	t.Parallel()
+
+	h := newNetworkHarness(t, ceiling)
+	h.cfg.Network.Egress = &config.TierEgress{Allow: []string{}}
+	h.cfg.Network.Level = config.EgressFull
+	h.cfg.Network.Deny = []string{"203.0.113.7/32"}
+	h.declares(strings.Replace(appDeclaration, "egress: [registry.npmjs.org]", "egress: [203.0.113.0/24]", 1))
+
+	_, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), DeclarationRead{})
+	if !errors.Is(err, alloc.ErrWorkspaceRefused) || errors.Is(err, ErrApplicationUnbuilt) ||
+		!strings.Contains(fmt.Sprint(err), "build.egress: 203.0.113.0/24 overlaps 203.0.113.7/32") {
+		t.Errorf("a declared build reaching a denied network under a full ceiling = %v, want refused", err)
+	}
+}

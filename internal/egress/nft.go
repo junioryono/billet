@@ -84,6 +84,10 @@ func (k Kind) table() string {
 	return bridgeTable
 }
 
+// closeLostBound bounds the drop of a live workspace whose rules cannot be written, which runs
+// past its caller's cancellation.
+const closeLostBound = 15 * time.Second
+
 // keyRe and ifaceRe keep what is rendered into a script to what is safe there:
 // the key is an instance's name and the interface a device billet allocated, but
 // the rule is the shape, never that the caller is careful.
@@ -247,14 +251,24 @@ type binding struct {
 	port     uint16
 	listed   bool
 	prefixes []netip.Prefix
+	// public says prefixes are every public destination (#1320), derived from the host's own
+	// networks, so its set is written whole at every install, never added to.
+	public bool
+	// refuse is what a workspace (Routed) is refused whatever its list or level (#1320): the
+	// internal ranges, the host's own networks and the operator's deny list
+	// (workspacenet.RefusedRanges).
+	refuse []netip.Prefix
 	// storage is the storage network the guest reaches on Ceph's ports, marked for
 	// the role's guard; nil for none.
 	storage []netip.Prefix
 	// storageClosed refuses the storage network on Ceph's ports instead of marking
 	// it, for a guest whose guard no longer proves it.
 	storageClosed bool
-	// local is every address this host answers on.
-	local []netip.Addr
+	// local is every address this host answers on, with its network.
+	local []netip.Prefix
+	// err says a workspace's refusal or a public guest's list could not be made from the host's
+	// networks: rules written from what is left would refuse less, so none are.
+	err error
 	// fresh says the rules are a new guest's, not a running one's put back: its list starts
 	// from nothing, whatever sets an earlier guest of its key left behind.
 	fresh bool
@@ -336,9 +350,14 @@ func attachScript(b binding) string {
 		line("add set %s cidr_%s { type ipv4_addr; flags interval; auto-merge; }", table, b.key)
 
 		// A NEW GUEST'S LIST ADMITS ONLY WHAT IT NAMES: a set an earlier guest of its key left,
-		// by a removal that stopped partway, keeps what that guest's names admitted.
+		// by a removal that stopped partway, keeps what that guest's names admitted. A PUBLIC
+		// GUEST'S IS WRITTEN WHOLE EVERY TIME, from the host's networks as they are now: a
+		// network the host joined since must not stay inside a public range it was not in.
 		if b.fresh {
 			line("flush set %s allow_%s", table, b.key)
+		}
+
+		if b.fresh || b.public {
 			line("flush set %s cidr_%s", table, b.key)
 		}
 
@@ -431,11 +450,27 @@ func attachScript(b binding) string {
 
 		rule("job", "ip daddr %s goto deny_%s", b.gateway.Masked(), b.key)
 
-		// A WORKSPACE REACHES NO INTERNAL RANGE, whatever its list names: the host's own
-		// rules drop it as the guard does a bridge guest's, and refusing it here as well
-		// resets the connect at once and records it as this workspace's refusal.
+		// A WORKSPACE REACHES NO INTERNAL RANGE, NO NETWORK THE HOST IS ON AND NOTHING THE
+		// OPERATOR DENIES, whatever its list names or its level (#1320): the host's own rules drop
+		// the internal ranges as the guard does a bridge guest's, and refusing all of them here
+		// resets the connect at once and records it as this workspace's refusal. A name the guest
+		// resolves to one of them is refused here too, after its list admitted the address.
 		if b.kind == Routed {
-			rule("job", "ip daddr { %s } goto deny_%s", strings.Join(workspacenet.InternalRanges(), ", "), b.key)
+			// A BINDING WITH NO REFUSAL IS A PROBE'S: install refuses a workspace's that came to
+			// none (binding.err), so the internal ranges stand in only for rules nothing runs.
+			refuse := b.refuse
+			if len(refuse) == 0 {
+				for _, raw := range workspacenet.InternalRanges() {
+					refuse = append(refuse, netip.MustParsePrefix(raw))
+				}
+			}
+
+			nets := make([]string, 0, len(refuse))
+			for _, p := range refuse {
+				nets = append(nets, p.String())
+			}
+
+			rule("job", "ip daddr { %s } goto deny_%s", strings.Join(nets, ", "), b.key)
 		}
 
 		rule("job", "ip daddr @allow_%s accept", b.key)
@@ -481,9 +516,9 @@ func attachScript(b binding) string {
 func otherAddresses(b binding) []string {
 	out := make([]string, 0, len(b.local))
 
-	for _, addr := range b.local {
-		if addr != b.gateway.Addr() {
-			out = append(out, addr.String())
+	for _, p := range b.local {
+		if p.Addr() != b.gateway.Addr() {
+			out = append(out, p.Addr().String())
 		}
 	}
 

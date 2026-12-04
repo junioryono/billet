@@ -27,7 +27,10 @@ import (
 // this branch's billet and agent (the copy, its status service and the checkout's hold),
 // and every image, volume, jail and snapshot it makes is named for it and removed.
 func TestRealFirecrackerForkHoldsItsSourcesCheckout(t *testing.T) {
-	env := requireRealWorkspaceHost(t)
+	env, ok := requireRealWorkspaceHost(t)
+	if !ok {
+		return
+	}
 
 	var (
 		current  provider.Provider

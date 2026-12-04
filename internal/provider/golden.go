@@ -270,6 +270,10 @@ type GoldenApplication struct {
 	Digest       string
 	Repository   string
 	RepositoryID int64
+	// BuildTimeout is the declaration's build.timeout, which the guest bounds its build and
+	// its wait for its token by before it has read the declaration: the node's reading of
+	// it, so no provider decodes a declaration.
+	BuildTimeout time.Duration
 }
 
 // The states a golden build's hold is in (GoldenHold.State).

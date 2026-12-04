@@ -311,18 +311,48 @@ func (p *Provider) ensureHostRules(ctx context.Context) error {
 	// own mark, in the transaction that writes the network, so it is never narrower than
 	// what a running workspace could reach. A guard that does not prove it, or cannot be
 	// read, refuses the host's rules, and those already in force stay as they are.
+	//
+	// AND THE HOST'S NETWORKS, read at every launch, restore and sweep (#1320): refused here
+	// beside the internal ranges, so a workspace whose own chain is gone still reaches none of
+	// its host's neighbours. Ones that cannot be read refuse the host's rules, as the guard does.
+	var (
+		onLink    []netip.Prefix
+		onLinkErr error
+	)
+
 	if p.egress != nil {
 		if err := p.egress.CheckWorkspaceStorage(ctx); err != nil {
 			return fmt.Errorf("firecracker: could not tell that the host's guard keeps workspaces off its "+
 				"storage network: %w", err)
 		}
+
+		if onLink, onLinkErr = p.egress.OnLink(); onLinkErr != nil {
+			onLinkErr = fmt.Errorf("firecracker: could not tell which networks this host is on, to keep "+
+				"workspaces off them: %w", onLinkErr)
+		}
 	}
 
 	script, err := workspacenet.HostScript(workspacenet.HostRules{
-		Pool: p.pool, StorageMark: egress.StorageMark, GuestNets: guests,
+		Pool: p.pool, StorageMark: egress.StorageMark, GuestNets: guests, OnLink: onLink,
 	})
 	if err != nil {
 		return err
+	}
+
+	// NETWORKS THAT CANNOT BE READ REFUSE THE HOST'S RULES, never write them from a guess: rules
+	// proved in force stay as they are, and rules that are gone come back without the host's
+	// networks, which refuse every other guest, the internal ranges and the host itself, and
+	// are written whole again once the networks read. Either way the caller is refused.
+	if onLinkErr != nil {
+		if p.hostRulesHold(ctx, script) == nil {
+			return onLinkErr
+		}
+
+		if err := p.applyRules(ctx, filepath.Join(p.cfg.ChrootBase, ".billet-workspace-"), script, nil); err != nil {
+			return errors.Join(onLinkErr, err)
+		}
+
+		return onLinkErr
 	}
 
 	if err := p.applyRules(ctx, filepath.Join(p.cfg.ChrootBase, ".billet-workspace-"), script, nil); err != nil {

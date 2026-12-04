@@ -342,7 +342,18 @@ server:
   #   max_memory: 16GiB
   #   network:
   #     egress:
+  #       # HOW FAR A WORKSPACE REACHES (#1320): none (GitHub's endpoints and its
+  #       # agents' hosts), limited (that, this list and, unless package_managers is
+  #       # false, the package managers' hosts) or full (every public destination; an
+  #       # internal range, the host's own networks, its other guests and IPv6 stay
+  #       # refused). No level with a list is limited with no package managers' hosts.
+  #       level: limited
   #       allow: [registry.npmjs.org, "*.pypi.org"]
+  #       # package_managers: false
+  #       # NETWORKS EVERY WORKSPACE IS REFUSED, at every level, beside the internal
+  #       # ranges and the host's own networks: a node behind a home router lists its
+  #       # public address, which NAT hairpinning would otherwise hand a guest.
+  #       # deny: [203.0.113.7/32]
   #     preview_ports: [3000]
   #     # THE CODING AGENTS' VENDOR HOSTS (#1230): billet adds the hosts of every coding
   #     # agent a workspace's golden carries (claude-code, codex) to its egress, outside

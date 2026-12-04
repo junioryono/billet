@@ -144,7 +144,7 @@ func TestConfirmingAComputeRunningIsFencedByTheClaim(t *testing.T) {
 
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = SuspendsWireVersion, SuspendsWireVersion
+	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 
 	epoch, err := a.RegisterNode(t.Context(), reg)

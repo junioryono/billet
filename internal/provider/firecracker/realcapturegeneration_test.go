@@ -23,7 +23,10 @@ import (
 //
 // It skips wherever requireRealHost does.
 func TestRealFirecrackerTeardownRemovesTheGenerationACaptureLostTheAnswerOf(t *testing.T) {
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 	env.disk.loseSnapshotAnswer = true
 
 	p, err := New(selftestDeployment, env.cfg, env.disk, WithBootWait(20*time.Second))

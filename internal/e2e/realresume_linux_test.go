@@ -38,7 +38,10 @@ import (
 // It skips without BILLET_TEST_LOGIN_HOLD as well as wherever the homes test does: a
 // conversation needs a person's sign-in, which no test can make for them.
 func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
-	env := requireRealWorkspaceHost(t)
+	env, ok := requireRealWorkspaceHost(t)
+	if !ok {
+		return
+	}
 	homes := requireRealHomes(t)
 
 	hold, err := time.ParseDuration(os.Getenv("BILLET_TEST_LOGIN_HOLD"))

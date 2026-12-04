@@ -15,20 +15,23 @@ import (
 // because nodeapi imports this package. A test holds the two equal.
 const WorkspacesWireVersion = 52
 
-// WorkspaceWireVersion is the oldest wire a workspace's VMM is placed on: the first
-// whose node hands its repository token to the guest's root receiver, never its
-// metadata (nodeapi.VersionTokenReceiver, #1191, mirrored for the same reason and held
-// equal by the same test), above the first that takes the workspace's secrets (67,
-// #1008), the first that takes its repository token, at its start and renewed (65), the
-// first that never answers a start refused for its store as one that started nothing
-// (64), claims its checkout only in the store it names (62), holds a fork's network
-// (61), proves it (59) and carries its network (58). An older node would start a
-// workspace whose token would reach its guest's metadata, or that could never be given
-// its secrets or a token, fail a create whose checkout an earlier attempt attached, claim
-// a checkout in a store the ledger does not name, let a fork reach the network before its
-// proof, or release it unproved. A golden build boots, and is placed from
-// WorkspacesWireVersion.
-const WorkspaceWireVersion = 79
+// WorkspaceWireVersion is the oldest wire a workspace's VMM is placed on, forked, suspended
+// and resumed: the first whose node refuses every workspace, whatever its level, the
+// networks its host is on and the operator's deny list, and applies a full one's every
+// public destination (nodeapi.VersionWorkspacePublic, #1320, mirrored for the same reason
+// and held equal by the same test), above the first that hands its repository token to the
+// guest's root receiver, never its metadata (79, #1191), the first that takes the
+// workspace's secrets (67, #1008), the first that takes its repository token, at its start
+// and renewed (65), the first that never answers a start refused for its store as one that
+// started nothing (64), claims its checkout only in the store it names (62), holds a fork's
+// network (61), proves it (59) and carries its network (58). An older node would start a
+// workspace that reaches its host's LAN where the LAN's addresses are public, drop its deny
+// list, or start a full one reaching nothing; one whose token would reach its guest's
+// metadata, or that could never be given its secrets or a token, fail a create whose
+// checkout an earlier attempt attached, claim a checkout in a store the ledger does not
+// name, let a fork reach the network before its proof, or release it unproved. A golden
+// build boots, and is placed from WorkspacesWireVersion.
+const WorkspaceWireVersion = 84
 
 // WorkspaceRecoveryWireVersion is the oldest wire a node may register at on a host
 // holding a workspace's VMM: the first that recovers one as the ledger says, its

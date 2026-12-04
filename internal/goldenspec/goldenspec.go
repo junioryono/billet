@@ -71,7 +71,8 @@ type Class string
 const (
 	// ClassWarm is a service started in the golden, healthy before its capture, and kept
 	// running in every workspace forked from it: checkout-independent (a database, a
-	// cache, a queue), its state on named volumes, never bind-mounting the checkout.
+	// cache, a queue), its state on docker's own local volumes, named or anonymous and made
+	// with no option, never bind-mounting the checkout or any other path.
 	ClassWarm Class = "warm"
 	// ClassCheckout is a service started from each workspace's own checkout after its
 	// restore. In the golden it is built and may run for the warm-up, and is removed
@@ -146,10 +147,13 @@ type Start struct {
 }
 
 // Network is the default network of every workspace created from the golden (#1013): what
-// its guest may reach and the preview ports it serves.
+// its guest may reach and the preview ports it serves. Level and PackageManagers (#1320) are
+// encoded only where they are named, so a declaration from before them encodes as it did.
 type Network struct {
-	Egress       []string `json:"egress"`
-	PreviewPorts []uint16 `json:"preview_ports"`
+	Egress          []string           `json:"egress"`
+	PreviewPorts    []uint16           `json:"preview_ports"`
+	Level           config.EgressLevel `json:"level,omitempty"`
+	PackageManagers bool               `json:"package_managers,omitempty"`
 }
 
 // Spec is a repository's golden as declared.
@@ -201,8 +205,10 @@ type fileService struct {
 }
 
 type fileNetwork struct {
-	Egress       []string `yaml:"egress"`
-	PreviewPorts []uint16 `yaml:"preview_ports"`
+	Egress          []string `yaml:"egress"`
+	PreviewPorts    []uint16 `yaml:"preview_ports"`
+	Level           string   `yaml:"level"`
+	PackageManagers *bool    `yaml:"package_managers"`
 }
 
 // fileHealth is a health check as written: `compose` or `none`, or one of {http: url},
@@ -382,7 +388,17 @@ func Parse(raw []byte) (Spec, error) {
 	}
 
 	if f.Network != nil {
-		s.Network = &Network{Egress: nonNil(f.Network.Egress), PreviewPorts: nonNilPorts(f.Network.PreviewPorts)}
+		// A LEVEL OF LIMITED GIVEN ALONE ADDS THE PACKAGE MANAGERS' HOSTS, as the configuration's
+		// does; a list given with no level reads as it always has.
+		level := config.EgressLevel(f.Network.Level)
+
+		packages := level == config.EgressLimited
+		if f.Network.PackageManagers != nil {
+			packages = *f.Network.PackageManagers
+		}
+
+		s.Network = &Network{Egress: nonNil(f.Network.Egress), PreviewPorts: nonNilPorts(f.Network.PreviewPorts),
+			Level: level, PackageManagers: packages}
 	}
 
 	if err := s.Check(); err != nil {
@@ -392,7 +408,8 @@ func Parse(raw []byte) (Spec, error) {
 	// A DECLARED DEFAULT NETWORK IS ADMITTED AS A WORKSPACE'S LIST, room kept in it for its
 	// coding agents' hosts (#1230).
 	if s.Network != nil {
-		if errs := config.CheckWorkspaceNetwork("network", s.Network.Egress, s.Network.PreviewPorts); len(errs) > 0 {
+		if errs := config.CheckWorkspaceEgress("network", s.Network.Level, s.Network.PackageManagers,
+			s.Network.Egress, s.Network.PreviewPorts); len(errs) > 0 {
 			return Spec{}, fmt.Errorf("%w: %w", ErrRefused, errors.Join(errs...))
 		}
 	}
@@ -599,8 +616,8 @@ func (s Spec) Check() error {
 	errs = append(errs, config.CheckWorkspaceNetworkWithin("build", s.Build.Egress, nil, config.MaxEgressEntries)...)
 
 	if s.Network != nil {
-		errs = append(errs, config.CheckWorkspaceNetworkWithin("network", s.Network.Egress, s.Network.PreviewPorts,
-			config.MaxEgressEntries)...)
+		errs = append(errs, config.CheckRecordedWorkspaceEgress("network", s.Network.Level,
+			s.Network.PackageManagers, s.Network.Egress, s.Network.PreviewPorts)...)
 	}
 
 	switch n := len(s.Services); {
@@ -832,7 +849,8 @@ func (s Spec) Encode() ([]byte, error) {
 	// ONE ENCODING FOR ONE SPEC: a network's empty list is written as one, never as null.
 	written := s
 	if s.Network != nil {
-		written.Network = &Network{Egress: nonNil(s.Network.Egress), PreviewPorts: nonNilPorts(s.Network.PreviewPorts)}
+		written.Network = &Network{Egress: nonNil(s.Network.Egress), PreviewPorts: nonNilPorts(s.Network.PreviewPorts),
+			Level: s.Network.Level, PackageManagers: s.Network.PackageManagers}
 	}
 
 	var buf bytes.Buffer

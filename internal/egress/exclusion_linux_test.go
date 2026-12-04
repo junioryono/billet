@@ -153,6 +153,8 @@ func TestAMutatingNftHoldsTheExclusionUntilItEnds(t *testing.T) {
 		t.Fatalf("the stand-in nft: %v", err)
 	}
 
+	waitReleased(t, lock)
+
 	if err := successor.take(filepath.Join(dir, "other"), func(Holder) error { return nil }); err != nil {
 		t.Fatalf("the successor could not take the exclusion once the child had ended: %v", err)
 	}
