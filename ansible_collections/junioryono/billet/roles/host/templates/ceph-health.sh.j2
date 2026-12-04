@@ -24,10 +24,12 @@ first_word() {
 }
 
 # BOUNDED: a client that cannot reach a monitor waits rather than refusing, and a
-# check that never returns reports nothing. ceph's own connect timeout bounds it;
+# check that never returns reports nothing. ceph's own connect timeout bounds it, and
+# timeout bounds what follows the connection, killing what ignores its TERM, since
+# the unit has no start timeout and its timer waits for it (as it bounds every mail);
 # a failure or the bound is an answer that is not a health report.
 status=""
-if ! detail=$(ceph --connect-timeout 60 health detail 2>&1); then
+if ! detail=$(timeout -k 10 120 ceph --connect-timeout 60 health detail 2>&1); then
     status=ERROR
 fi
 status=${status:-$(first_word "${detail}")}
@@ -129,7 +131,7 @@ else
 fi
 
 if [ -n "${new}" ]; then
-    printf '%s\n' "${detail}" | mail -r {{ billet_alert_from | quote }} -s "billet Ceph health on $(hostname): ${status}:${new}" {{ billet_alert_email | quote }}
+    printf '%s\n' "${detail}" | timeout -k 10 120 mail -r {{ billet_alert_from | quote }} -s "billet Ceph health on $(hostname): ${status}:${new}" {{ billet_alert_email | quote }}
 fi
 
 mv -fT -- "${state_tmp}" "${state_file}"
@@ -235,6 +237,12 @@ def note(devid, wear, where, warning=0):
     drive["warning"] |= warning
 
 
+# AN INTEGER IS READ ONLY AS LONG AS A FIELD CAN BE, so one too long for Python to
+# convert is one field unread, never a list or an answer refused whole.
+def bounded_int(text):
+    return int(text) if len(text.lstrip("-")) <= 20 else float("nan")
+
+
 def wear_of(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -273,7 +281,7 @@ for entry in sorted(os.listdir(where_dir)):
         status = int(read_bounded(os.path.join(where_dir, entry + ".status"), 64))
         if status & 3:
             raise ValueError("smartctl could not read it")
-        answer = json.loads(read_bounded(os.path.join(where_dir, entry), 1 << 20))
+        answer = json.loads(read_bounded(os.path.join(where_dir, entry), 1 << 20), parse_int=bounded_int)
         written = answer["smartctl"]["exit_status"]
         if isinstance(written, bool) or written != status:
             raise ValueError("not the whole answer of smartctl")
@@ -290,12 +298,12 @@ for entry in sorted(os.listdir(where_dir)):
         continue
     devid = safe_id(re.sub(r"\s+", "_", model.strip()) + "_" + serial.strip())
     read.add(devid)
-    note(devid, used / 100, "local /dev/" + safe_id(controller), warning & ~TEMPERATURE)
+    note(devid, used / 100, "local /dev/" + safe_id(controller), warning)
 
 # Ceph names each OSD drive of the cluster; a list that is absent or not one is a
 # reading with something unread, and a device that cannot be read is skipped alone.
 try:
-    devices = json.loads(read_bounded(os.path.join(where_dir, "ceph"), 32 << 20))
+    devices = json.loads(read_bounded(os.path.join(where_dir, "ceph"), 32 << 20), parse_int=bounded_int)
     if not isinstance(devices, list):
         raise ValueError("not a list")
 except UNREAD:
@@ -322,10 +330,10 @@ for devid in sorted(drives):
     if drive["wear"] is not None and drive["wear"] >= limit:
         now.append(devid)
         body.append("%s on %s is %.0f%% worn" % (devid, where, drive["wear"] * 100))
-    if drive["warning"]:
+    if drive["warning"] & ~TEMPERATURE:
         now.append(devid + ":critical")
         body.append("%s on %s reports it is failing (critical warning 0x%02x)" % (devid, where, drive["warning"]))
-healthy = sorted(d for d in read if not drives[d]["warning"])
+healthy = sorted(d for d in read if not drives[d]["warning"] & ~TEMPERATURE)
 for name, lines in (("now", now), ("healthy", healthy), ("body", body)):
     with open(os.path.join(where_dir, name), "w", encoding="ascii", errors="replace") as f:
         f.write("".join(line + "\n" for line in lines))
@@ -385,8 +393,14 @@ sys.exit(0 if complete else 4)
 
         # THE WHOLE MAIL IS THE JUDGE'S FILE, read by mail itself: a body that could not
         # be read fails the redirection, and the run, before anything is sent.
+        # A SUBJECT AN ARGUMENT CAN HOLD: the identifiers while they are few, a count when
+        # they are many, since a subject too long to pass would fail every run's mail.
         if [ -n "${wear_new}" ]; then
-            mail -r {{ billet_alert_from | quote }} -s "billet drive wear on $(hostname):${wear_new}" {{ billet_alert_email | quote }} <"${wear_dir}/body"
+            wear_subject=${wear_new}
+            if [ "$(printf '%s' "${wear_new}" | wc -c)" -gt 400 ]; then
+                wear_subject=" $(printf '%s\n' ${wear_new} | wc -l | tr -d ' ') drives"
+            fi
+            timeout -k 10 120 mail -r {{ billet_alert_from | quote }} -s "billet drive wear on $(hostname):${wear_subject}" {{ billet_alert_email | quote }} <"${wear_dir}/body"
         fi
 
         mv -fT -- "${wear_tmp}" "${wear_file}"

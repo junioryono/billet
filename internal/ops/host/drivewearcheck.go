@@ -21,8 +21,10 @@ type driveWearOps struct {
 	// controllers lists the NVMe controllers the kernel names, which needs no root.
 	controllers func() ([]string, error)
 	read        func(context.Context) ([]drivewear.Drive, error)
-	// poolDrive is the controller that carries the root pool's data partition.
+	// poolDrive is the controller that carries the root pool's data partition, and
+	// identity the drive a controller carries now.
 	poolDrive func(data string) (string, error)
+	identity  func(controller string) (string, error)
 }
 
 // hostDriveWearOps asks the host itself.
@@ -37,6 +39,7 @@ var hostDriveWearOps = driveWearOps{
 
 		return drivewear.DriveOf(name)
 	},
+	identity: drivewear.IdentityOf,
 }
 
 // checkDriveWear says how worn each NVMe drive of the host is, by its own health
@@ -128,8 +131,10 @@ func checkDriveWear(ctx context.Context, env cli.Env, cfg *config.Config, root b
 }
 
 // poolDriveID is the drive, by its ID, that holds the root pool's data: the controller
-// the data partition is on, named by the identity read through it. It answers
-// unknown, said, when either cannot be told, since another path to the same drive
+// the data partition is on, named by the identity read through it, and by the same
+// identity read again once the partition is placed, since the kernel gives a
+// controller's name to whatever drive it attaches next. It answers unknown, said, when
+// either cannot be told or the two disagree, since another path to the same drive
 // could then be the pool's.
 func poolDriveID(env cli.Env, data string, drives []drivewear.Drive, ops driveWearOps) (string, bool) {
 	controller, err := ops.poolDrive(data)
@@ -139,10 +144,26 @@ func poolDriveID(env cli.Env, data string, drives []drivewear.Drive, ops driveWe
 		return "", true
 	}
 
+	now, err := ops.identity(controller)
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "drive    which drive holds the root pool cannot be told: %v\n", err)
+
+		return "", true
+	}
+
 	for i := range drives {
-		if drives[i].Controller == controller && drives[i].ID != "" {
-			return drives[i].ID, false
+		if drives[i].Controller != controller || drives[i].ID == "" {
+			continue
 		}
+
+		if drives[i].ID != now {
+			fmt.Fprintf(env.Stdout, "drive    which drive holds the root pool cannot be told: %s carried %s when "+
+				"read, and carries %s now\n", controller, drives[i].ID, now)
+
+			return "", true
+		}
+
+		return now, false
 	}
 
 	fmt.Fprintf(env.Stdout, "drive    which drive holds the root pool cannot be told: %s's identity could not be "+

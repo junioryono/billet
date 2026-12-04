@@ -97,6 +97,11 @@ func Read(ctx context.Context, run Runner) ([]Drive, error) { return host.read(c
 // no NVMe class at all.
 func Controllers() ([]string, error) { return host.controllers() }
 
+// IdentityOf names the drive the controller carries now, as Read names it, from its
+// identity in sysfs: what a caller that placed a device on a controller compares with
+// a reading taken before, since a controller's name is the kernel's to give again.
+func IdentityOf(controller string) (string, error) { return host.identityOf(controller) }
+
 // DriveOf answers the NVMe controller that carries the block device name (a whole
 // disk or one of its partitions), from where the kernel places it: a disk of a
 // controller is the controller's child (measured on kernel 7.0, 2026-12-04:
@@ -283,6 +288,24 @@ func (d *Drive) readLog(ctx context.Context, run Runner) error {
 
 func isByte(v int) bool { return v >= 0 && v <= 255 }
 
+func (r reader) identityOf(controller string) (string, error) {
+	if !controllerName.MatchString(controller) {
+		return "", fmt.Errorf("drivewear: %q is no NVMe controller's name", controller)
+	}
+
+	model, err := r.sysfsField(controller, "model")
+	if err != nil {
+		return "", err
+	}
+
+	serial, err := r.sysfsField(controller, "serial")
+	if err != nil {
+		return "", err
+	}
+
+	return ID(model, serial), nil
+}
+
 func (r reader) driveOf(name string) (string, error) {
 	entry, err := filepath.EvalSymlinks(filepath.Join(r.root, "class", "block", name))
 	if err != nil {
@@ -344,7 +367,27 @@ func Exec(ctx context.Context, bin string, args ...string) ([]byte, int, error) 
 		read <- err
 	}()
 
-	waitErr := cmd.Wait()
+	waited := make(chan error, 1)
+
+	go func() { waited <- cmd.Wait() }()
+
+	var waitErr error
+
+	select {
+	case waitErr = <-waited:
+	case <-ctx.Done():
+		// THE CONTEXT HAS KILLED IT, and a process the kernel holds in an uninterruptible
+		// wait (an admin command to a drive that stopped answering waits out the
+		// driver's own timeout) outlives its KILL: it is given drainBound to go, and is
+		// otherwise left to be reaped whenever it does, its reading could-not-tell.
+		select {
+		case waitErr = <-waited:
+		case <-time.After(drainBound):
+			r.Close()
+
+			return nil, 0, fmt.Errorf("%s did not end at its deadline: %w", bin, ctx.Err())
+		}
+	}
 
 	drain := time.NewTimer(drainBound)
 	defer drain.Stop()
@@ -354,10 +397,15 @@ func Exec(ctx context.Context, bin string, args ...string) ([]byte, int, error) 
 	select {
 	case readErr = <-read:
 	case <-drain.C:
-		r.Close()
-		<-read
+		// A READ THAT ENDED AS THE BOUND DID is taken, never raced against it.
+		select {
+		case readErr = <-read:
+		default:
+			r.Close()
+			<-read
 
-		readErr = fmt.Errorf("%s left its output open past its exit", bin)
+			readErr = fmt.Errorf("%s left its output open past its exit", bin)
+		}
 	}
 
 	switch {

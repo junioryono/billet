@@ -474,3 +474,41 @@ func readFixture(t *testing.T, name string) string {
 
 	return string(b)
 }
+
+// IDENTITYOF NAMES THE DRIVE A CONTROLLER CARRIES NOW, as a reading names it, and
+// refuses a name that is no controller's or an identity it cannot read.
+func TestIdentityOfNamesTheDriveAControllerCarriesNow(t *testing.T) {
+	t.Parallel()
+
+	r, root := fakeSysfs(t, map[string][3]string{
+		"nvme0": {"Samsung SSD 990 PRO 4TB", samsungSerial, "nvme0n1"},
+		"nvme1": {"Samsung SSD 990 PRO 4TB", "OTHER", "nvme1n1"},
+	})
+
+	if id, err := r.identityOf("nvme0"); err != nil || id != "Samsung_SSD_990_PRO_4TB_"+samsungSerial {
+		t.Errorf("identityOf(nvme0) = %q, %v", id, err)
+	}
+
+	if err := os.Remove(filepath.Join(root, "class", "nvme", "nvme1", "serial")); err != nil {
+		t.Fatal(err)
+	}
+
+	// A DIRECTORY OF THE CLASS THAT IS NO CONTROLLER is refused by its name, whatever it
+	// holds.
+	fabrics := filepath.Join(root, "class", "nvme", "nvme-fabrics")
+	if err := os.MkdirAll(fabrics, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, field := range []string{"model", "serial"} {
+		if err := os.WriteFile(filepath.Join(fabrics, field), []byte("X\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, name := range []string{"nvme1", "nvme-fabrics", "../nvme0", "nvme9"} {
+		if id, err := r.identityOf(name); err == nil {
+			t.Errorf("identityOf(%s) = %q, want an error", name, id)
+		}
+	}
+}

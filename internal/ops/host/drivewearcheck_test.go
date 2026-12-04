@@ -26,6 +26,9 @@ type driveHost struct {
 	drives      []drivewear.Drive
 	readErr     error
 	poolDrive   string
+	// identities is what each controller carries now; a controller it does not name
+	// carries what its reading says.
+	identities map[string]string
 }
 
 // checkDrives runs the drive check over host, answering what it printed and returned.
@@ -53,6 +56,23 @@ func checkDrives(t *testing.T, cfg *config.Config, root bool, host driveHost) (s
 			}
 
 			return host.poolDrive, nil
+		},
+		identity: func(controller string) (string, error) {
+			if id, ok := host.identities[controller]; ok {
+				if id == "" {
+					return "", errors.New("no identity")
+				}
+
+				return id, nil
+			}
+
+			for _, d := range host.drives {
+				if d.Controller == controller {
+					return d.ID, nil
+				}
+			}
+
+			return "", errors.New("no such controller")
 		},
 	})
 
@@ -155,6 +175,23 @@ func TestOnlyAFailingDriveThatMayBeTheRootPoolsFailsTheCheck(t *testing.T) {
 	if _, err := checkDrives(t, pooledConfig, true, nameless); err == nil ||
 		!strings.Contains(err.Error(), "whether it holds the root pool cannot be told") {
 		t.Fatalf("a failing drive beside a pool controller with no identity answered %v", err)
+	}
+
+	// AND A CONTROLLER THAT CARRIES ANOTHER DRIVE NOW, or whose identity cannot be read
+	// now, places no drive: its name went to whatever the kernel attached since.
+	for _, tc := range []struct{ name, now, said string }{
+		{"another drive", "Samsung_SSD_990_PRO_4TB_NEW", "nvme4 carried Samsung_SSD_990_PRO_4TB_P when read, and " +
+			"carries Samsung_SSD_990_PRO_4TB_NEW now"},
+		{"no identity", "", "which drive holds the root pool cannot be told: no identity"},
+	} {
+		moved := other
+		moved.identities = map[string]string{"nvme4": tc.now}
+
+		out, err := checkDrives(t, pooledConfig, true, moved)
+		if err == nil || !strings.Contains(err.Error(), "whether it holds the root pool cannot be told") ||
+			strings.Contains(out, "root pool's)") || !strings.Contains(out, tc.said) {
+			t.Fatalf("a pool controller carrying %s now answered %v and printed\n%s", tc.name, err, out)
+		}
 	}
 }
 
@@ -264,9 +301,10 @@ func TestTheNodeCheckSaysTheDrivesOnEveryPath(t *testing.T) {
 		t.Errorf("check.go runs %q %d times, want once, in printNodeReport", want, found)
 	}
 
-	// AND THE REPORT IS PRINTED ON BOTH PATHS OUT OF THE NODE'S IDENTITY, each call a
-	// statement of its own, never under a condition of its own.
-	calls := 0
+	// AND THE REPORT IS PRINTED ON BOTH PATHS OUT OF THE NODE'S IDENTITY, each call the
+	// statement that leads into its path: just before the return a node with no
+	// identity takes, and just after the header every other path prints.
+	paths := map[string]bool{}
 
 	ast.Inspect(file, func(n ast.Node) bool {
 		block, ok := n.(*ast.BlockStmt)
@@ -274,17 +312,26 @@ func TestTheNodeCheckSaysTheDrivesOnEveryPath(t *testing.T) {
 			return true
 		}
 
-		for _, stmt := range block.List {
-			if expr, ok := stmt.(*ast.ExprStmt); ok && printed(t, fset, expr) == "printNodeReport()" {
-				calls++
+		for i, stmt := range block.List {
+			text := printed(t, fset, stmt)
+
+			switch {
+			case strings.HasPrefix(text, `return report, errors.Join(cacheFailure, fmt.Errorf("node identity: `) &&
+				i > 0 && printed(t, fset, block.List[i-1]) == "printNodeReport()":
+				paths["identity"] = true
+			case strings.HasPrefix(text, `fmt.Fprintf(env.Stdout, "node     %s at %s via %s -> %s\n"`) &&
+				i+1 < len(block.List) && printed(t, fset, block.List[i+1]) == "printNodeReport()":
+				paths["header"] = true
 			}
 		}
 
 		return true
 	})
 
-	if calls != 2 {
-		t.Errorf("check.go calls printNodeReport() as a statement %d times, want 2", calls)
+	for _, path := range []string{"identity", "header"} {
+		if !paths[path] {
+			t.Errorf("the %s path of the node's check does not print its report, and with it the drives", path)
+		}
 	}
 }
 
