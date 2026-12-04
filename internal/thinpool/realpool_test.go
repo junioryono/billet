@@ -231,6 +231,54 @@ func TestTheRealPool(t *testing.T) {
 		t.Error("a write to a volume changed the origin")
 	}
 
+	// THE PURGE'S TRIM ON A REAL THIN VOLUME (#707): DiscardFrom through BLKDISCARD on
+	// the volume's descriptor gives its blocks back to the pool and passes the discard
+	// down to the data device, which a thin id's delete does not; then the judged
+	// removal judges once its device is gone and before its id goes.
+	usedBefore, err := pool.Status(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	discardsBefore := discardSectors(t, data)
+
+	for offset, done := int64(0), false; !done; {
+		next, finished, err := pool.DiscardFrom(t.Context(), 1, vols[0], offset, nil)
+		if err != nil {
+			t.Fatalf("DiscardFrom %s at %d: %v", vols[0], offset, err)
+		}
+
+		offset, done = next, finished
+	}
+
+	usedAfter, err := pool.Status(t.Context())
+	if err != nil || usedAfter.DataUsed >= usedBefore.DataUsed {
+		t.Errorf("a trim of a volume holding written blocks left the pool's data at %d of %d (%v)",
+			usedAfter.DataUsed, usedBefore.DataUsed, err)
+	}
+
+	if passed := discardSectors(t, data) - discardsBefore; passed < (1<<20)/512 {
+		t.Errorf("the trim passed %d sectors of discard down to the data device, want at least the MiB written", passed)
+	}
+
+	if got := readAt(t, "/dev/mapper/"+vols[0], 0, 1<<20); !bytes.Equal(got, want) {
+		t.Error("a trimmed volume does not read its origin again where its writes were")
+	}
+
+	judged := false
+
+	if err := pool.RemoveVolumeJudged(t.Context(), 1, vols[0], func() error {
+		if _, err := os.Stat("/dev/mapper/" + vols[0]); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the judgement ran while the device was still there: %v", err)
+		}
+
+		judged = true
+
+		return nil
+	}); err != nil || !judged {
+		t.Fatalf("RemoveVolumeJudged %s: %v (judged %v)", vols[0], err, judged)
+	}
+
 	for i, v := range vols {
 		for range 2 {
 			if err := pool.RemoveVolume(t.Context(), uint32(i+1), v); err != nil {
@@ -415,5 +463,95 @@ func TestARealDriveWithAReadErrorIsNotBlank(t *testing.T) {
 
 	if fields, _, err := blkid(t.Context(), execRunner, intact); err != nil || fields["TYPE"] != "ext4" {
 		t.Errorf("the intact drive beneath it read as %v, %v", fields, err)
+	}
+}
+
+// A DISCARD REACHES ONLY THE DEVICE PROVED, through the descriptor it opens: 4 MiB of a
+// real device-mapper device's blocks come back to the file under it, and a discard
+// asked of another device number, or of a path that is no block device, frees nothing.
+//
+// OPT IN, AS ROOT: BILLET_REAL_THINPOOL=1.
+func TestARealDiscardReachesOnlyTheDeviceProved(t *testing.T) {
+	if os.Getenv("BILLET_REAL_THINPOOL") != "1" {
+		t.Skip("BILLET_REAL_THINPOOL=1 runs this against the host's device mapper")
+	}
+
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+
+	dir := t.TempDir()
+	backing := filepath.Join(dir, "linear")
+	dev := loop(t, dir, "linear", 64<<20, true)
+
+	sectors, err := execRunner(t.Context(), "blockdev", "--getsz", dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	name := fmt.Sprintf("billet-test-discard-%d", os.Getpid())
+	if _, err := execRunner(t.Context(), "dmsetup", "create", name, "--table",
+		"0 "+strings.TrimSpace(string(sectors))+" linear "+dev+" 0"); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { cleanup(t, "dmsetup", "remove", "--retry", name) })
+
+	number, err := execRunner(t.Context(), "dmsetup", "info", "-c", "--noheadings", "-o", "major,minor", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := strings.TrimSpace(string(number))
+	path := "/dev/mapper/" + name
+
+	used := func() int64 {
+		t.Helper()
+
+		var st syscallStat
+		if err := statBlocks(backing, &st); err != nil {
+			t.Fatal(err)
+		}
+
+		return st.bytes
+	}
+
+	before := used()
+
+	if err := discardBlocks(t.Context(), path, "7:4095", 8<<20, 4<<20); err == nil ||
+		!strings.Contains(err.Error(), "not 7:4095") {
+		t.Errorf("a discard asked of another device number answered %v", err)
+	}
+
+	// A REGULAR FILE'S st_rdev READS 0:0, so asked with 0:0 only the type check
+	// refuses it.
+	if err := discardBlocks(t.Context(), backing, "0:0", 8<<20, 4<<20); err == nil ||
+		!strings.Contains(err.Error(), "opened no block device") {
+		t.Errorf("a discard of a regular file answered %v", err)
+	}
+
+	if got := used(); got != before {
+		t.Fatalf("refused discards freed %d bytes", before-got)
+	}
+
+	if err := discardBlocks(t.Context(), path, want, 8<<20, 4<<20); err != nil {
+		t.Fatal(err)
+	}
+
+	// THE RANGE READS ZEROES AND ITS NEIGHBOURS KEEP THEIR BYTES: the file under the
+	// device gave back about 4 MiB, its filesystem's accounting rounding the edges
+	// (4,190,208 bytes on ext4, kernel 7.0, 2026-12-04).
+	if freed := before - used(); freed <= 4<<20-64<<10 || freed > 4<<20 {
+		t.Errorf("a 4 MiB discard freed %d bytes of the file under the device", freed)
+	}
+
+	if got := readAt(t, path, 8<<20, 4<<20); !bytes.Equal(got, make([]byte, 4<<20)) {
+		t.Error("the discarded range does not read zeroes")
+	}
+
+	for _, off := range []int64{8<<20 - 64<<10, 12 << 20} {
+		if got := readAt(t, path, off, 64<<10); bytes.Equal(got, make([]byte, 64<<10)) {
+			t.Errorf("the 64 KiB at %d beside the discarded range read zeroes", off)
+		}
 	}
 }

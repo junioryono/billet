@@ -175,8 +175,11 @@ func TestAnApplicationsHoldIsItsBuildsRecordFirst(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "golden-build.json")
 
+	kept := 0
+	keep := func() error { kept++; return nil }
+
 	fork := &guesthold.Fork{Unfit: func() string { return guesthold.RefusedUnsettled }}
-	asApplicationBuild(fork, no, yes, path, false)
+	asApplicationBuild(fork, no, yes, path, false, keep)
 
 	if got := fork.Unfit(); got != guesthold.RefusedBuild {
 		t.Errorf("no record: Unfit = %q, want unfit for its build before the barrier's word", got)
@@ -191,12 +194,21 @@ func TestAnApplicationsHoldIsItsBuildsRecordFirst(t *testing.T) {
 		t.Errorf("built: Unfit = %q, want the barrier's own answer", got)
 	}
 
-	if commit, digest := fork.Claim(); commit != builtCommit || digest != builtDigest {
-		t.Errorf("built: Claim = %q %q, want the record's", commit, digest)
+	if commit, digest := fork.Claim(); commit != builtCommit || digest != builtDigest || kept != 1 {
+		t.Errorf("built: Claim = %q %q after %d records of what it keeps, want the record's after one", commit,
+			digest, kept)
+	}
+
+	// WHAT IT KEEPS NOT RECORDED, nothing is claimed, so nothing is captured.
+	unkept := &guesthold.Fork{}
+	asApplicationBuild(unkept, no, yes, path, false, func() error { return errors.New("not read") })
+
+	if commit, digest := unkept.Claim(); commit != "" || digest != "" {
+		t.Errorf("built, what it keeps not recorded: Claim = %q %q, want nothing", commit, digest)
 	}
 
 	settled := &guesthold.Fork{}
-	asApplicationBuild(settled, no, yes, path, false)
+	asApplicationBuild(settled, no, yes, path, false, keep)
 
 	if got := settled.Unfit(); got != "" {
 		t.Errorf("built, no barrier asked: Unfit = %q, want fit", got)
@@ -205,7 +217,7 @@ func TestAnApplicationsHoldIsItsBuildsRecordFirst(t *testing.T) {
 	// A BUILD THAT RECORDED NOTHING, beside a built record left from before: unfit, claiming
 	// nothing.
 	unrecorded := &guesthold.Fork{}
-	asApplicationBuild(unrecorded, no, yes, path, true)
+	asApplicationBuild(unrecorded, no, yes, path, true, keep)
 
 	if got := unrecorded.Unfit(); got != guesthold.RefusedBuild {
 		t.Errorf("unrecorded beside a built record: Unfit = %q, want unfit for its build", got)

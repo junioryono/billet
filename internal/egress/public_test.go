@@ -81,6 +81,8 @@ func workspaceListing(b binding) func(call string) string {
 			table = "bridge billet_egress "
 		}
 
+		entries = append(entries, baseChains(call)...)
+
 		for chain, n := range rules {
 			if name, ours := strings.CutPrefix(chain, table); ours {
 				for range n {

@@ -686,7 +686,7 @@ func checkService(name string, svc Service) error {
 			return fmt.Errorf("service %s: an exit code is 0 to 255, not %d", name, h.Code)
 		}
 	case HealthHTTP:
-		if err := checkLoopbackURL(h.URL); err != nil {
+		if err := CheckLoopbackURL(h.URL); err != nil {
 			return fmt.Errorf("service %s: %w", name, err)
 		}
 	case HealthTCP:
@@ -700,9 +700,10 @@ func checkService(name string, svc Service) error {
 	return nil
 }
 
-// checkLoopbackURL holds an HTTP health check to the guest's own loopback: http, a loopback
-// host, an optional port, a path, nothing else.
-func checkLoopbackURL(raw string) error {
+// CheckLoopbackURL holds an HTTP health check to the guest's own loopback: http, a loopback
+// host, an optional port, a path, nothing else. The declaration, the warm stack's record
+// and the one probe that asks it all hold a URL to it.
+func CheckLoopbackURL(raw string) error {
 	// A USER AND A PASSWORD ARE REFUSED BEFORE ANYTHING QUOTES THE URL, whose words they are.
 	if strings.Contains(raw, "@") {
 		return errors.New("an http health check's URL names a user, which a check on the guest's loopback has none of")

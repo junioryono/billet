@@ -70,6 +70,25 @@ func TestTheAgentStateServiceShipsAsAUnitOnlyTheWorkspaceStarts(t *testing.T) {
 	}
 }
 
+// builtUnit is the unit the guest image's build writes as name, as it writes it.
+func builtUnit(t *testing.T, name string) string {
+	t.Helper()
+
+	raw, err := os.ReadFile("build-guest-image.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, rest, found := strings.Cut(string(raw), `"$rootfs/etc/systemd/system/`+name+`" <<'UNIT'`)
+	if !found {
+		t.Fatalf("the image ships no %s", name)
+	}
+
+	unit, _, _ := strings.Cut(rest, "\nUNIT\n")
+
+	return unit + "\n"
+}
+
 // runAgentStateGate executes check-guest-image.sh's state-service block against an image
 // root holding unit ("" for none) and, for each of links, an enabling link, and answers
 // what it said. A link named "no-lib" removes usr/lib/systemd, so the search fails.
@@ -107,8 +126,19 @@ func runUnitGate(t *testing.T, marker, name, unit string, links []string, others
 		}
 	}
 
+	// EACH OF OTHERS BY ITS PATH beneath the image's root where it names a directory (a drop-in's),
+	// and in etc/systemd/system otherwise.
 	for other, text := range others {
-		if err := os.WriteFile(filepath.Join(system, other), []byte(text), 0o644); err != nil {
+		path := filepath.Join(system, other)
+		if strings.HasPrefix(other, "/") {
+			path = filepath.Join(mnt, other)
+		}
+
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -120,6 +150,15 @@ func runUnitGate(t *testing.T, marker, name, unit string, links []string, others
 	}
 
 	for _, link := range links {
+		// AN ALIAS: a link of another name to the unit, whose own drop-ins systemd applies to it.
+		if alias, ok := strings.CutPrefix(link, "alias:"); ok {
+			if err := os.Symlink(name, filepath.Join(system, alias)); err != nil {
+				t.Fatal(err)
+			}
+
+			continue
+		}
+
 		if link == "no-lib" {
 			if err := os.RemoveAll(filepath.Join(mnt, "usr", "lib", "systemd")); err != nil {
 				t.Fatal(err)
@@ -138,7 +177,15 @@ func runUnitGate(t *testing.T, marker, name, unit string, links []string, others
 		}
 	}
 
-	script := "set -uo pipefail\npass() { echo PASS; }\nfail() { echo FAIL; }\nMNT=\"$1\"\n" + block
+	// THE READER EVERY AGENT UNIT'S GATE READS ITS UNITS WITH, defined before it as in the script.
+	_, readerRest, readerFound := strings.Cut(string(raw), "# BILLET_GUEST_AGENT_UNIT_READER_BEGIN\n")
+	reader, _, readerEnded := strings.Cut(readerRest, "# BILLET_GUEST_AGENT_UNIT_READER_END")
+
+	if !readerFound || !readerEnded {
+		t.Fatal("check-guest-image.sh no longer marks the agent units' reader")
+	}
+
+	script := "set -uo pipefail\npass() { echo PASS; }\nfail() { echo FAIL; }\nMNT=\"$1\"\n" + reader + block
 
 	out, err := exec.CommandContext(t.Context(), "bash", "-c", script, "gate", mnt).Output()
 	if err != nil {
@@ -153,12 +200,12 @@ func runUnitGate(t *testing.T, marker, name, unit string, links []string, others
 func TestTheImageGateRefusesAnAgentStateServiceItCannotVouchFor(t *testing.T) {
 	t.Parallel()
 
-	good := "[Unit]\nDescription=x\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\n" +
-		"ExecStart=/usr/libexec/billet/billet guest agent serve\nRestart=always\nRestartSec=1\n"
+	good := builtUnit(t, "billet-guest-agent-state.service")
 
 	for name, tc := range map[string]struct {
-		unit  string
-		links []string
+		unit   string
+		links  []string
+		others map[string]string
 	}{
 		"no unit":               {unit: ""},
 		"another command":       {unit: strings.Replace(good, "agent serve", "agent start", 1)},
@@ -168,11 +215,35 @@ func TestTheImageGateRefusesAnAgentStateServiceItCannotVouchFor(t *testing.T) {
 		"wanted by a target":    {unit: good, links: []string{"multi-user.target.wants"}},
 		"required by a target":  {unit: good, links: []string{"workspace.target.requires"}},
 		"a search that failed":  {unit: good, links: []string{"no-lib"}},
+		// #1463: READ AS SYSTEMD READS IT, and nothing beside it changes it.
+		"a command before it": {unit: strings.Replace(good, "[Service]\n", "[Service]\nExecStartPre=/bin/true\n", 1)},
+		"its command moved out of [Service]": {unit: strings.Replace(strings.Replace(good,
+			"ExecStart=/usr/libexec/billet/billet guest agent serve\n", "", 1), "[Unit]\n",
+			"[Unit]\nExecStart=/usr/libexec/billet/billet guest agent serve\n", 1)},
+		// A LINE SYSTEMD JOINS TO THE NEXT: its description swallows the setting after it.
+		"a continued line": {unit: strings.Replace(good, "\nStartLimitIntervalSec=0\n",
+			" \\\nStartLimitIntervalSec=0\n", 1)},
+		"a drop-in of its own": {unit: good, others: map[string]string{
+			"billet-guest-agent-state.service.d/user.conf": "[Service]\nUser=runner\n"}},
+		"a drop-in by its prefix": {unit: good, others: map[string]string{
+			"/usr/lib/systemd/system/billet-guest-.service.d/user.conf": "[Service]\nUser=runner\n"}},
+		"every service's drop-in": {unit: good, others: map[string]string{
+			"service.d/user.conf": "[Service]\nUser=runner\n"}},
+		// A CR ENDS A LINE FOR SYSTEMD, which then reads what follows it in a comment as a setting.
+		"a CR in a comment": {unit: strings.Replace(good, "[Service]\n",
+			"[Service]\n# a note\rExecStartPre=/bin/true\n", 1)},
+		"a section left open": {unit: good + "[Install\n"},
+		"a control drop-in": {unit: good, others: map[string]string{
+			"/etc/systemd/system.control/billet-guest-agent-state.service.d/user.conf": "[Service]\nUser=runner\n"}},
+		"an alias": {unit: good, links: []string{"alias:billet-guest-agent-shadow.service"}},
+		"a unit that shadows it": {unit: good, others: map[string]string{
+			"/run/systemd/transient/billet-guest-agent-state.service": "[Service]\nExecStart=/bin/true\n"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := runAgentStateGate(t, tc.unit, tc.links); got != "FAIL" {
+			if got := runUnitGate(t, "BILLET_GUEST_AGENT_STATE_GATE", "billet-guest-agent-state.service", tc.unit,
+				tc.links, tc.others); got != "FAIL" {
 				t.Errorf("the image gate answers %q, want FAIL", got)
 			}
 		})

@@ -127,7 +127,9 @@ func TestOnlyAJobOfACauseThatRanAndWentRedIsACandidate(t *testing.T) {
 		byLease[c.LeaseID] = c
 	}
 
-	want := []string{"cause-reclaimed", "cause-guest-absent", "cause-root-pool-full", "assigned-run"}
+	want := []string{
+		"cause-reclaimed", "cause-guest-absent", "cause-root-pool-full", "cause-egress-unrestored", "assigned-run",
+	}
 	for _, lease := range want {
 		if _, ok := byLease[lease]; !ok {
 			t.Errorf("%s is not a candidate", lease)
@@ -167,7 +169,7 @@ func TestTheCausesAreTheClosedList(t *testing.T) {
 			t.Errorf("%q is not proof billet's infrastructure ended a job", cause)
 		}
 	}
-	if len(RerunCauses) != 3 {
+	if len(RerunCauses) != 4 {
 		t.Errorf("there are %d causes; a new one is a decision for ADR-029", len(RerunCauses))
 	}
 }
@@ -695,5 +697,32 @@ func TestAnOpenRerunNamesATierItCovers(t *testing.T) {
 	}
 	if open, err := a.OpenReruns(t.Context(), OpenRerunCursor{}, 10); err != nil || len(open) != 1 || open[0].Tier != "" {
 		t.Errorf("with its job decided, open = %+v, %v", open, err)
+	}
+}
+
+// EVERY CAUSE IS A CANDIDATE OF ITS RUN, as it is of the list: a run is decided from what
+// RunRerunCandidates reads, so a cause its query left out would never be re-run.
+func TestEveryCauseIsACandidateOfItsRun(t *testing.T) {
+	t.Parallel()
+
+	a := newRerunAllocator(t)
+	for _, cause := range RerunCauses {
+		seedRerunRow(t, a, rerunRow{lease: "cause-" + string(cause), disruption: string(cause)})
+	}
+
+	got, err := a.RunRerunCandidates(t.Context(), "acme/api", 31, RerunCursor{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seen := map[string]bool{}
+	for _, c := range got {
+		seen[c.LeaseID] = true
+	}
+
+	for _, cause := range RerunCauses {
+		if !seen["cause-"+string(cause)] {
+			t.Errorf("a job disrupted by %q is not a candidate of its run", cause)
+		}
 	}
 }

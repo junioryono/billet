@@ -584,6 +584,52 @@ func TestAnApplicationsBuildIsCapturedOnlyClearingItsTokens(t *testing.T) {
 	h.hold.claim = appCommit + " " + appDigest
 	h.hold.mu.Unlock()
 
+	// ASKED AGAIN IMMEDIATELY BEFORE THE PAUSE, once the store is held and the generation
+	// recorded: a guest that claims the build at the first recheck and another by the last is
+	// never paused, so what its hold recorded as it answered is what a snapshot would hold.
+	var recorded []int
+
+	h.hold.mu.Lock()
+	h.hold.nextClaims = []string{appCommit + " " + appDigest, strings.Repeat("f", 40) + " " + appDigest}
+	h.hold.onClaim = func(string) {
+		// WHAT THE JAIL RECORDS OF THE CAPTURE'S GENERATION AS EACH ASK IS ANSWERED.
+		r, err := resourcesOf(h.p.jailFor(theInstance))
+		if err != nil {
+			t.Error(err)
+		}
+
+		recorded = append(recorded, len(r.Captures))
+	}
+	h.hold.mu.Unlock()
+
+	before = asks()
+	beforeCaptures := len(buildRecord(t, h).Captures)
+
+	if _, err := h.p.CaptureApplication(t.Context(), theInstance, "gold-1", theScope, theApplication(),
+		revoked); !errors.Is(err, errClaimMismatch) || paused(vmm) {
+		t.Fatalf("a guest claiming another build by the last ask: %v, paused %t", err, paused(vmm))
+	}
+
+	h.hold.mu.Lock()
+	h.hold.onClaim = nil
+	h.hold.mu.Unlock()
+
+	if n := asks() - before; n != 2 {
+		t.Errorf("a capture asked the claim %d times, want twice, the last before its pause", n)
+	}
+
+	// THE LAST ASK AFTER THE GENERATION WAS RECORDED, and that generation forgotten once the
+	// guest no longer claimed the build.
+	if !slices.Equal(recorded, []int{beforeCaptures, beforeCaptures + 1}) {
+		t.Errorf("the jail recorded %v generations as each claim was asked, want %v", recorded,
+			[]int{beforeCaptures, beforeCaptures + 1})
+	}
+
+	if after := len(buildRecord(t, h).Captures); after != beforeCaptures {
+		t.Errorf("the jail records %d generations after the refused capture, want the %d before it", after,
+			beforeCaptures)
+	}
+
 	// PAST ITS EXPIRY BUT WITHIN THE SKEW HERE, a token cleared as expired is still live.
 	now = buildTokenExpiry.Add(time.Minute)
 

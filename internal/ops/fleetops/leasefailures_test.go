@@ -246,6 +246,17 @@ func TestAnUnknownDisruptionIsStillRendered(t *testing.T) {
 	}
 }
 
+// A JOB ITS NODE ENDED FOR RULES IT COULD NOT PUT BACK SAYS SO (#1450), never a reclaim's words or a
+// quoted token.
+func TestAJobEndedForItsNetworkRulesSaysSo(t *testing.T) {
+	t.Parallel()
+
+	if got := explainDisruption(alloc.DisruptionEgressUnrestored, ""); got !=
+		"its node stopped it because its network rules could not be restored" {
+		t.Errorf("explainDisruption(egress-unrestored) = %q", got)
+	}
+}
+
 func TestAgoRendersARecordedTimestamp(t *testing.T) {
 	t.Parallel()
 

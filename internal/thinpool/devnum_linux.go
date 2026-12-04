@@ -21,11 +21,15 @@ var deviceNumber = func(path string) (string, error) {
 		return "", fmt.Errorf("%s is not a block device", path)
 	}
 
-	// The kernel's encoding of a dev_t (major in bits 8 to 19 and 32 to 43, minor in
-	// bits 0 to 7 and 12 to 31), as glibc's major() and minor() read it.
-	rdev := st.Rdev
+	return numberOf(st.Rdev), nil
+}
+
+// numberOf is a dev_t as major:minor, by the kernel's encoding (major in bits 8 to 19
+// and 32 to 43, minor in bits 0 to 7 and 12 to 31), as glibc's major() and minor()
+// read it.
+func numberOf(rdev uint64) string {
 	major := (rdev>>8)&0xfff | (rdev>>32)&^uint64(0xfff)
 	minor := rdev&0xff | (rdev>>12)&^uint64(0xff)
 
-	return fmt.Sprintf("%d:%d", major, minor), nil
+	return fmt.Sprintf("%d:%d", major, minor)
 }

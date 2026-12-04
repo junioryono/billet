@@ -133,7 +133,8 @@ func (s StackSteps) poll() time.Duration {
 }
 
 // StackRecord is the warm stack a golden carries, as its build left it: the compose project,
-// and each warm service by its containers and whether its process is kept across a fork.
+// and each warm service by its containers, the check it is judged healthy by, and whether
+// its process is kept across a fork.
 type StackRecord struct {
 	Project  string                  `json:"project"`
 	Services map[string]StackService `json:"services"`
@@ -141,8 +142,12 @@ type StackRecord struct {
 
 // StackService is one warm service of a StackRecord.
 type StackService struct {
-	Containers  []string `json:"containers"`
-	KeepProcess bool     `json:"keep_process,omitempty"`
+	Containers []string `json:"containers"`
+	// Health is the service's declared check, which a fork's barrier asks again before
+	// the fork is released: compose's own, or an http or tcp check of the guest's
+	// loopback.
+	Health      goldenspec.Health `json:"health"`
+	KeepProcess bool              `json:"keep_process,omitempty"`
 }
 
 // bringUp brings the declared stack up in the guest and leaves the golden its warm part: the
@@ -410,6 +415,7 @@ func judge(spec goldenspec.Spec, containers []Container, since time.Time) (Stack
 
 		entry := record.Services[c.Service]
 		entry.Containers = append(entry.Containers, c.ID)
+		entry.Health = svc.Health
 		entry.KeepProcess = svc.KeepProcess
 		record.Services[c.Service] = entry
 	}
@@ -430,7 +436,8 @@ func judge(spec goldenspec.Spec, containers []Container, since time.Time) (Stack
 }
 
 // Check refuses a record no build leaves: a project, and every warm service by at least one
-// container named whole. A stack of checkout services alone leaves no warm one.
+// container named whole and by a check a fork can ask again. A stack of checkout services
+// alone leaves no warm one.
 func (r StackRecord) Check() error {
 	if r.Project == "" {
 		return errors.New("guestgolden: a stack record names no project")
@@ -441,6 +448,10 @@ func (r StackRecord) Check() error {
 			return errors.New("guestgolden: a stack record names a service with no container")
 		}
 
+		if !warmCheck(s.Health) {
+			return errors.New("guestgolden: a stack record names a service with no check a fork can ask")
+		}
+
 		for _, id := range s.Containers {
 			if len(id) != 64 || strings.Trim(id, "0123456789abcdef") != "" {
 				return fmt.Errorf("guestgolden: a stack record names a container by no whole id")
@@ -449,6 +460,25 @@ func (r StackRecord) Check() error {
 	}
 
 	return nil
+}
+
+// warmCheck reports whether h is a check a warm service is judged by in a fork: compose's
+// own, an http check by its URL or a tcp check by its port.
+func warmCheck(h goldenspec.Health) bool {
+	if h.Code != 0 {
+		return false
+	}
+
+	switch h.Kind {
+	case goldenspec.HealthCompose:
+		return h.URL == "" && h.Port == 0
+	case goldenspec.HealthHTTP:
+		return goldenspec.CheckLoopbackURL(h.URL) == nil && h.Port == 0
+	case goldenspec.HealthTCP:
+		return h.URL == "" && h.Port != 0
+	}
+
+	return false
 }
 
 // WriteStack records r at path, root's alone, whole or not at all.

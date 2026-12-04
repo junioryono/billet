@@ -1110,8 +1110,12 @@ type fakeHold struct {
 	claim string
 	unfit string
 	// dropClaims is how many asks of the claim, from now, it hangs up on before a byte, as a
-	// connection cut there is.
+	// connection cut there is; nextClaims answers the asks from now in turn, in place of
+	// claim, while any is left.
 	dropClaims int
+	nextClaims []string
+	// onClaim runs as a claim is asked, before it is answered.
+	onClaim func(instance string)
 }
 
 // restored is a snapshot loaded into instance's VMM: a guest at its hold again, held
@@ -1233,7 +1237,17 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 			if drop {
 				f.dropClaims--
 			}
+
+			if len(f.nextClaims) > 0 {
+				claim, f.nextClaims = f.nextClaims[0], f.nextClaims[1:]
+			}
+
+			onClaim := f.onClaim
 			f.mu.Unlock()
+
+			if onClaim != nil {
+				onClaim(instance)
+			}
 
 			f.record("claim " + instance)
 

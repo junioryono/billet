@@ -133,14 +133,22 @@ func TestARealThinRoot(t *testing.T) {
 	}
 
 	names := []string{"billet-test-thinroot-a", "billet-test-thinroot-b"}
-	for _, name := range names {
-		t.Cleanup(func() {
+
+	// ONE CLEANUP, IN ORDER, before the pool's device goes: each volume discarded, the
+	// purges those discards started joined, then the disk's purge, which removes the
+	// discarded volumes and releases their origin, then the store's trash.
+	t.Cleanup(func() {
+		for _, name := range names {
 			if err := disk.DiscardRoot(context.WithoutCancel(ctx), name); err != nil {
 				t.Logf("cleanup: %v", err)
 			}
-		})
-	}
-	t.Cleanup(func() {
+		}
+
+		disk.passes.Wait()
+
+		if _, err := disk.PurgeTrash(context.WithoutCancel(ctx)); err != nil {
+			t.Logf("cleanup: %v", err)
+		}
 		if _, err := disk.Reclaim(context.WithoutCancel(ctx)); err != nil {
 			t.Logf("cleanup: %v", err)
 		}
@@ -202,6 +210,20 @@ func TestARealThinRoot(t *testing.T) {
 		if err := disk.DiscardRoot(ctx, name); err != nil {
 			t.Fatalf("DiscardRoot %s: %v", name, err)
 		}
+	}
+
+	// A DISCARD MARKS; THE PURGE REMOVES (#707): the purges the discards started joined,
+	// then the disk's own, which removes what they left: the volumes, their blocks
+	// discarded, then the origin no volume reads.
+	disk.passes.Wait()
+
+	// THE DISCARDS' OWN PURGES REMOVED THE VOLUMES, before any sweep.
+	if reg, err := thinpool.OpenRegistry(disk.dir); err != nil || len(reg.Volumes()) != 0 {
+		t.Errorf("after the discards' purges the registry holds %v (%v)", reg, err)
+	}
+
+	if _, err := disk.PurgeTrash(ctx); err != nil {
+		t.Fatalf("the disk's PurgeTrash: %v", err)
 	}
 
 	if left, err := store.Origins(ctx, prefix); err != nil || len(left) != 0 {
