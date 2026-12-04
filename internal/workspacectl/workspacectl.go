@@ -69,6 +69,9 @@ type WriteAccess interface {
 	Mint(ctx context.Context, ws workspace.Workspace) (github.RepositoryToken, error)
 	// Revoke ends a repository token at GitHub.
 	Revoke(ctx context.Context, tok github.RepositoryToken) error
+	// MintBuildToken mints a golden build's token (#518): read access to one repository's
+	// contents, for the hour a token lasts, which proves nobody's access.
+	MintBuildToken(ctx context.Context, repository string) (github.RepositoryToken, error)
 	// ReadGoldenFile reads the repository's golden declaration (#518) at ref, a branch or a
 	// tag by name or empty for the default branch, with a token minted for the read and
 	// revoked after it: found, proved absent, or a refusal; anything else could-not-tell.
@@ -144,6 +147,9 @@ type Controller struct {
 	deployment string
 	log        *slog.Logger
 	now        func() time.Time
+	// elapsed is how long has passed since a time this process read from now, by its
+	// monotonic clock where it carries one; nil is now's own difference (WithElapsed).
+	elapsed    func(since time.Time) time.Duration
 	notify     Notifier
 	every      time.Duration
 	sweepEvery time.Duration
@@ -167,6 +173,9 @@ type Controller struct {
 	// pass reads or writes them, and passes are serial.
 	tokens   map[string]*computeTokens
 	revoking []pendingRevocation
+	// builds is every application build's tokens this process minted, by builder compute
+	// (buildtoken.go). Only the pass reads or writes them.
+	builds map[string]*buildTokens
 	// renewNext is where the next pass's renewals begin, so a pass that ran out of time
 	// leaves none to wait behind the same ones again.
 	renewNext int
@@ -242,6 +251,12 @@ func WithPreviewOrigins(origin func(port uint16, workspace string) string) Optio
 // WithClock replaces the clock.
 func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now = now } }
 
+// WithElapsed sets how a controller measures time passed since a moment it read, apart from
+// the wall clock WithClock sets: a test's clock stepped one way while time passes another.
+func WithElapsed(elapsed func(since time.Time) time.Duration) Option {
+	return func(c *Controller) { c.elapsed = elapsed }
+}
+
 // WithAbsence sets how often a running compute's host is asked whether its instance
 // exists, and the grace two absences must span to prove it gone.
 func WithAbsence(every, grace time.Duration) Option {
@@ -278,6 +293,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
 		tokens:          map[string]*computeTokens{},
+		builds:          map[string]*buildTokens{},
 		homesState:      map[string]*computeHome{},
 		homeProbes:      map[string]homeProbed{},
 		startHomes:      map[string]startHomeMade{},
@@ -1104,7 +1120,7 @@ func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest
 // read and which records no network but the request's (a ref is refused with it). It answers
 // the request with that id for alloc.RequestGoldenBuild to record;
 // a declaration that reads is refused once it is checked (ErrApplicationUnbuilt), since no
-// node of this release builds an application's stack, so nothing of one is recorded. An
+// guest of this release brings an application's stack up, so nothing of one is recorded. An
 // operator's command admits before it opens the ledger, so a refused build opens nothing
 // and a GitHub that is slow to answer holds no ledger.
 //
@@ -1213,10 +1229,10 @@ type DeclarationRead struct {
 }
 
 // ErrApplicationUnbuilt is a golden build whose repository declares an application, which
-// no node of this release builds yet (#518): the declaration is read and checked, and the
-// build refused rather than made of the image alone.
-var ErrApplicationUnbuilt = errors.New("the repository declares an application, and no node of this release builds " +
-	"one yet")
+// no guest of this release brings up yet (#518): the declaration is read and checked, and
+// the build refused rather than made of the image alone.
+var ErrApplicationUnbuilt = errors.New("the repository declares an application, and no guest of this release " +
+	"brings one up yet")
 
 // admitDeclaration reads the repository's declaration at ref and holds it to the
 // configuration: what the build may reach, and the default network it gives.

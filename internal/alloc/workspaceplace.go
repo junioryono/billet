@@ -53,6 +53,12 @@ const BrowserWireVersion = 66
 // asks, so its session would start fresh and its context would never be kept (#1023).
 const ContextWireVersion = 68
 
+// ApplicationGoldenWireVersion is the oldest wire a golden build that declares an
+// application is placed on (nodeapi.VersionApplicationGolden, #518, mirrored and held equal
+// by the same test): an older node would build the image alone and never be asked the
+// claim its hold makes, and a golden recording an application must never be that.
+const ApplicationGoldenWireVersion = 82
+
 // SuspendsWireVersion is the oldest wire a registration says it suspends at
 // (nodeapi.VersionWorkspaceSuspends, mirrored for the same reason and held equal by the
 // same test): a claim from a pairing below it, or from a node that runs no workspace,

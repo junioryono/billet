@@ -425,12 +425,15 @@ func TestADeliveryIsRefusedBeforeAnyStartAnswers(t *testing.T) {
 	another.Repository = "acme/other"
 	unprintable := aDelivered()
 	unprintable.Token = nodeapi.NewCredential("ghs delivered")
+	buildToken := aDelivered()
+	buildToken.Kind = nodeapi.DeliveryGoldenBuildToken
 
 	for why, deliveries := range map[string][]nodeapi.WorkspaceDelivery{
 		"a kind nothing defines":         {unknown},
 		"another repository's token":     {another},
 		"a token git could not be given": {unprintable},
 		"two tokens":                     {aDelivered(), aDelivered()},
+		"a golden build's token":         {buildToken},
 	} {
 		cmd := aLaunch()
 		cmd.Repository = "acme/web"

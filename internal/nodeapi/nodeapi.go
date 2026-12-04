@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 81
+	Version = 82
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1082,6 +1082,24 @@ const (
 	// as one that records no components, which adds no agent's hosts. MinVersion does not
 	// move.
 	VersionGoldenComponents = 81
+
+	// VersionApplicationGolden is the version from which a golden's build may bring an
+	// application's stack up in its guest (#518): golden_build carries the application its
+	// repository declares (WorkspaceCommand.Application); golden_held asks whether the
+	// build's guest is at its hold and, for an application, claims the commit and the
+	// declaration it built, with every token the node recorded before it pushed one
+	// (WorkspaceResult.Hold), and carries the build's token (DeliveryGoldenBuildToken) to
+	// the guest's root receiver; and golden_capture of an application's build names it and
+	// clears every token recorded (ClearedTokens), without which the node captures nothing.
+	// A node at it runs an application's build only on a listed network, its declaration's
+	// build.egress and GitHub's runner endpoints, never open.
+	//
+	// REFUSED, NEVER REPORTED: an older node would ignore the application and build the
+	// image alone, which a golden recording one must never be, so an application build is
+	// placed only on a host registered at this version
+	// (alloc.ApplicationGoldenWireVersion) and sent only to a process at it; a node at it
+	// builds the application or refuses it, never drops it. MinVersion does not move.
+	VersionApplicationGolden = 82
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

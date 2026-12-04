@@ -92,7 +92,7 @@ func TestADeclarationGivesItsGoldenWhatItDeclares(t *testing.T) {
 	}
 }
 
-// A DECLARATION THAT READS IS NOT YET RECORDED: no node of this release builds an
+// A DECLARATION THAT READS IS NOT YET RECORDED: no guest of this release brings up an
 // application's stack, so the build is refused once the declaration is checked, and nothing
 // is recorded for a controller that does not know to refuse it to build of its image alone.
 func TestADeclaredApplicationIsRefusedOnceChecked(t *testing.T) {

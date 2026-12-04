@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
+
+	"github.com/junioryono/billet/internal/agentauth"
 )
 
 // Workload is what a Spec asks a backend to run.
@@ -256,3 +259,93 @@ type HostFingerprinter interface {
 type GoldenStore interface {
 	StoreID(ctx context.Context) (string, error)
 }
+
+// GoldenApplication is the application a golden's build brings up in its guest (#518): the
+// declaration's canonical encoding, the commit it was read at and the file's digest, and the
+// repository by its name and GitHub's id. The guest clones that commit, compares the file's
+// digest, and claims both at its hold.
+type GoldenApplication struct {
+	Declaration  string
+	Commit       string
+	Digest       string
+	Repository   string
+	RepositoryID int64
+}
+
+// The states a golden build's hold is in (GoldenHold.State).
+const (
+	// HoldHeld is a guest at its hold, its build ended well.
+	HoldHeld = "held"
+	// HoldNotYet is a guest not at its hold yet: booting, or still building.
+	HoldNotYet = "not_yet"
+	// HoldUnfit is a guest at its hold that can never be a golden, for its reason.
+	HoldUnfit = "unfit"
+)
+
+// GoldenHold is where a golden build's guest is, asked once and briefly (#518): at its hold
+// and claiming what it built, not yet there, or unfit for a reason of the hold's closed set.
+type GoldenHold struct {
+	State  string
+	Reason string
+	// Commit and Digest are what a held guest claims it built: empty for none, which an
+	// application's build reads as unfit.
+	Commit string
+	Digest string
+	// TokenHeld says the guest's receiver holds the build's token, pushed by this host.
+	TokenHeld bool
+	// Tokens is every token the backend recorded before it pushed one to the guest, taken or
+	// not: what a capture of the build must clear.
+	Tokens []PushedToken
+}
+
+// ClearedToken is one token a capture clears (#518): by fingerprint, and whether the control
+// plane proved it revoked, or clears it as past its expiry, which the backend holds to its
+// own clock as well (BuildTokenSkew).
+type ClearedToken struct {
+	Fingerprint string
+	Revoked     bool
+}
+
+// BuildTokenSkew is how far past its recorded expiry, on the backend's clock, a build token
+// cleared as expired must be before a capture is taken: GitHub's clock may be this far
+// behind, as the control plane allows for every token it renews.
+const BuildTokenSkew = 5 * time.Minute
+
+// PushedToken is a token a golden build's backend recorded, durably, before it pushed it to
+// the guest (#518): its fingerprint (agentauth.TokenFingerprint) and its expiry as GitHub
+// gave it, never the bearer.
+type PushedToken struct {
+	Fingerprint string
+	ExpiresAt   time.Time
+}
+
+// GoldenBuildHolder hands an application's golden build its token and asks where its guest
+// is (#518). Only a backend that brings an application up in a build's guest implements it,
+// and a node whose backend does not refuses an application's build rather than build its
+// image alone.
+type GoldenBuildHolder interface {
+	// PushBuildToken hands instance's guest the build's token, over its root receiver and
+	// never its metadata, refusing an instance the backend has not recorded as a build of
+	// the token's repository, by name and by repositoryID, with an application. A receiver
+	// not yet listening is ErrBuildTokenNotYet, which the caller asks again.
+	PushBuildToken(ctx context.Context, instance string, repositoryID int64, tok agentauth.RepositoryToken) error
+	// GoldenHold asks instance's guest once, within a short bound, where it is, and says
+	// every token the backend recorded before it pushed one.
+	GoldenHold(ctx context.Context, instance string) (GoldenHold, error)
+	// CaptureApplication is Capture for a build recorded with an application: refused unless
+	// app is the one the build was recorded with and every token the backend recorded
+	// pushed to its guest is among cleared, judged under the same lock that records a push,
+	// so no token reaches the guest between the judgement and the capture. A build's plain
+	// Capture refuses a build recorded with an application.
+	CaptureApplication(ctx context.Context, instance, snapshot, scope string, app GoldenApplication,
+		cleared []ClearedToken) (SnapshotEvidence, error)
+}
+
+// MaxBuildTokens bounds the tokens a golden build's backend records pushed to its guest
+// (nodeapi.MaxBuildTokens, held equal by the node's tests): a build is handed one, and
+// another only when one expired untaken.
+const MaxBuildTokens = 8
+
+// ErrBuildTokenNotYet is a build's token its guest's receiver cannot take yet: the guest is
+// still booting, or its build has not started the receiver.
+var ErrBuildTokenNotYet = errors.New("the golden build's guest does not take its token yet")

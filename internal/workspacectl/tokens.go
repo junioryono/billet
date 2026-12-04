@@ -909,6 +909,10 @@ func (c *Controller) revokeUndelivered(ctx context.Context) {
 		st.live = kept
 	}
 
+	// A GOLDEN BUILD'S TOKENS ARE LEFT TO THEIR HOUR (#518): a poll that carried one may have
+	// handed it to a guest still cloning with it, whatever its node last said, and a
+	// successor waits out every token the build's node recorded whether or not it is revoked.
+
 	c.drainRevocations(ctx)
 }
 

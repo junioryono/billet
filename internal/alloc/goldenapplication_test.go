@@ -33,6 +33,22 @@ func anApplication(t *testing.T) string {
 	return string(raw)
 }
 
+// registerApplicationBuilder registers the workspace host again at the wire an
+// application's build needs.
+func registerApplicationBuilder(t *testing.T, a *Allocator) {
+	t.Helper()
+
+	reg := testRegistration(wsHost, config.ProviderFirecracker)
+	reg.VCPU, reg.Memory = 8, 16*config.GiB
+	reg.WireMax, reg.WireVersion = ApplicationGoldenWireVersion, ApplicationGoldenWireVersion
+	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+	reg.SuspendsWorkspaces = true
+
+	if _, err := a.RegisterNode(t.Context(), reg); err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+}
+
 // A GOLDEN RECORDS THE APPLICATION IT IS BUILT FROM (#518), with the commit it was read at and
 // its file's digest, and reads them back; nothing is recorded or charged for one the rules
 // refuse, one read at no whole commit, one without its digest, or a browser golden naming one.
@@ -48,6 +64,14 @@ func TestAGoldenRecordsTheApplicationItIsBuiltFrom(t *testing.T) {
 			RequestedBy: "test", Application: app, ApplicationCommit: appCommit, ApplicationDigest: appDigest,
 		}
 	}
+
+	// ONLY ON A HOST THAT BUILDS AN APPLICATION: one below its wire would build the image
+	// alone, so the build waits for a host rather than being placed there.
+	if _, _, err := a.RequestGoldenBuild(ctx, repo()); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("an application's build on a host below its wire: %v, want ErrNoCapacity", err)
+	}
+
+	registerApplicationBuilder(t, a)
 
 	g, _, err := a.RequestGoldenBuild(ctx, repo())
 	if err != nil {

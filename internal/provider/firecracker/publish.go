@@ -78,6 +78,14 @@ const copyChunk = 64 << 20
 // yet durable answers its evidence with errPublishedNotDurable, because a restore can
 // already find it.
 func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (provider.SnapshotEvidence, error) {
+	return p.capture(ctx, id, snapshot, scope, nil, nil)
+}
+
+// capture is Capture held to what the build's jail records of an application: app and
+// cleared are an application build's (CaptureApplication), nil for a build of an image alone.
+func (p *Provider) capture(ctx context.Context, id, snapshot, scope string, app *provider.GoldenApplication,
+	cleared []provider.ClearedToken,
+) (provider.SnapshotEvidence, error) {
 	if err := checkSnapshotName(snapshot); err != nil {
 		return provider.SnapshotEvidence{}, err
 	}
@@ -143,6 +151,13 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 		return provider.SnapshotEvidence{}, err
 	}
 
+	// AN APPLICATION'S BUILD ONLY BY A CAPTURE THAT NAMES IT AND CLEARS EVERY TOKEN ITS GUEST
+	// WAS PUSHED (#518), judged under the lock a push takes: a control plane that never
+	// proved them ended, a stale one or an older one, captures nothing that may hold one live.
+	if err := admitCapture(id, res, app, cleared, p.buildNow()); err != nil {
+		return provider.SnapshotEvidence{}, err
+	}
+
 	shape, err := shapeOf(j)
 	if err != nil {
 		return provider.SnapshotEvidence{}, err
@@ -170,8 +185,15 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 	}
 
 	// STILL AT ITS HOLD, now that the lease is locked: asked once more, briefly, so a
-	// guest that left it since (it never does but on a release) is never paused.
-	if err := p.askHold(ctx, id, holdRecheck, holdExchange, guesthold.AwaitHeld); err != nil {
+	// guest that left it since (it never does but on a release) is never paused. AN
+	// APPLICATION'S BUILD CLAIMING THE APPLICATION THE CAPTURE NAMES (#518), asked by this
+	// host itself, never taken on the control plane's word.
+	recheck := guesthold.AwaitHeld
+	if app != nil {
+		recheck = claimsApplication(*app)
+	}
+
+	if err := p.askHold(ctx, id, holdRecheck, holdExchange, recheck); err != nil {
 		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: %w: %s no longer answers at its hold: %w",
 			errNeverHeld, id, err)
 	}
