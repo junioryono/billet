@@ -98,6 +98,10 @@ func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now
 // WithInterval sets how often a pass runs.
 func WithInterval(d time.Duration) Option { return func(c *Controller) { c.every = d } }
 
+// WithPullRequests sets what asks GitHub about a run's branch, for a harness whose GitHub is
+// reached otherwise than through the deployment's workspaces App.
+func WithPullRequests(p PullRequests) Option { return func(c *Controller) { c.prs = p } }
+
 // Deps are what a controller acts through.
 type Deps struct {
 	Alloc        *alloc.Allocator

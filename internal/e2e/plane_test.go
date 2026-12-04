@@ -622,6 +622,8 @@ type stackConfig struct {
 	// writeAccess, when set, replaces grantedWriteAccess as what proves a workspace's
 	// owner and mints its repository token.
 	writeAccess workspacectl.WriteAccess
+	// schedules, when set, steer the schedule controller beyond the stack's pace (#1321).
+	schedules []schedulectl.Option
 }
 
 // nodeHomesOf is the node's home backends the stack's configuration builds, none
@@ -638,6 +640,11 @@ func nodeHomesOf(t *testing.T, sc stackConfig, deployment string) map[string]nod
 
 // withLeaseTTL gives the stack's allocator a lease TTL a test can outlive.
 func withLeaseTTL(d time.Duration) stackOpt { return func(c *stackConfig) { c.leaseTTL = d } }
+
+// withScheduleSteering steers the stack's schedule controller with opts.
+func withScheduleSteering(opts ...schedulectl.Option) stackOpt {
+	return func(c *stackConfig) { c.schedules = append(c.schedules, opts...) }
+}
 
 // withWriteAccess proves the stack's workspace owners, and mints their tokens, with access.
 func withWriteAccess(access workspacectl.WriteAccess) stackOpt {
@@ -974,6 +981,7 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 	}
 	// AND FOR THE SCHEDULE CONTROLLER (#1321), at a pace a test can wait out.
 	steering.Schedules = append(steering.Schedules, schedulectl.WithInterval(100*time.Millisecond))
+	steering.Schedules = append(steering.Schedules, sc.schedules...)
 	if sc.now != nil {
 		steering.Schedules = append(steering.Schedules, schedulectl.WithClock(sc.now))
 	}

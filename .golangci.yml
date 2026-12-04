@@ -1658,6 +1658,8 @@ linters:
           msg: "Build the browser session controller through internal/app (ADR-015)."
         - pattern: '^schedulectl\.New$'
           msg: "Build the schedule controller through internal/app (ADR-015)."
+        - pattern: '^schedulectl\.WithPullRequests$'
+          msg: "schedulectl.WithPullRequests is a harness's steering (app.Steering); a deployment reads pull requests through its workspaces App (#1321)."
         - pattern: '^sshattach\.New$'
           msg: "Build the SSH gateway through internal/app, which gives it the authority that decides who may attach (ADR-015, ADR-038)."
         - pattern: '^alloc\.New$'
