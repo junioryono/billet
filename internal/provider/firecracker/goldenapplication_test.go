@@ -663,8 +663,7 @@ func TestABuildsTimeoutIsRoundedUpForItsGuest(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		billet, _ := doc["latest"].(map[string]any)["meta-data"].(map[string]any)["billet"].(map[string]any)
-		if got := billet["golden-build-timeout"]; got != want {
+		if got := billetMetadata(t, doc)["golden-build-timeout"]; got != want {
 			t.Errorf("a build.timeout of %s reaches the guest as %v, want %s", timeout, got, want)
 		}
 	}

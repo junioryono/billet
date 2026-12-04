@@ -61,8 +61,8 @@ func TestLiveRestoreIsMergedIntoDockerdsConfiguration(t *testing.T) {
 		t.Error("a configuration that cannot be read was replaced")
 	}
 
-	if raw, _ := os.ReadFile(broken); string(raw) != `{"storage-driver":` {
-		t.Errorf("a configuration that cannot be read now reads %q, want it untouched", raw)
+	if raw, err := os.ReadFile(broken); err != nil || string(raw) != `{"storage-driver":` {
+		t.Errorf("a configuration that cannot be read now reads %q, %v, want it untouched", raw, err)
 	}
 }
 
@@ -176,7 +176,7 @@ func TestACommandTheStackRunsEndsAtItsBound(t *testing.T) {
 			break
 		}
 
-		time.Sleep(100 * time.Millisecond) //nolint:forbidigo // the kernel reaps the group on its own clock
+		time.Sleep(100 * time.Millisecond)
 	}
 
 	if !gone {

@@ -64,7 +64,7 @@ func stackSteps(repository, commit string) guestgolden.StackSteps {
 func runBounded(ctx context.Context, dir string, cred *syscall.Credential, env []string, name string,
 	args ...string,
 ) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // G204: a path this package names, with arguments it composes
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	cmd.Env = append([]string{"PATH=" + stackPath, "LC_ALL=C"}, env...)
 	cmd.Stdin = nil
@@ -313,7 +313,8 @@ func (d *dockerCLI) Containers(ctx context.Context) ([]guestgolden.Container, er
 
 	containers := make([]guestgolden.Container, 0, len(all))
 
-	for _, c := range all {
+	for i := range all {
+		c := &all[i]
 		out := guestgolden.Container{
 			ID: c.ID, Project: c.Config.Labels["com.docker.compose.project"],
 			Service: c.Config.Labels["com.docker.compose.service"], State: c.State.Status,
@@ -390,7 +391,7 @@ func probeLoopback(ctx context.Context, h goldenspec.Health) bool {
 			return false
 		}
 
-		_ = conn.Close() //nolint:errcheck // the connection was accepted, which is the check
+		_ = conn.Close()
 
 		return true
 	case goldenspec.HealthHTTP:
@@ -402,7 +403,7 @@ func probeLoopback(ctx context.Context, h goldenspec.Health) bool {
 		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 
-		req, err := http.NewRequestWithContext(probe, http.MethodGet, "http://127.0.0.1:"+port+path, nil)
+		req, err := http.NewRequestWithContext(probe, http.MethodGet, "http://127.0.0.1:"+port+path, http.NoBody)
 		if err != nil {
 			return false
 		}
@@ -417,7 +418,7 @@ func probeLoopback(ctx context.Context, h goldenspec.Health) bool {
 			return false
 		}
 
-		_ = resp.Body.Close() //nolint:errcheck // only the status is read
+		_ = resp.Body.Close()
 
 		return resp.StatusCode >= 200 && resp.StatusCode < 400
 	}

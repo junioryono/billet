@@ -126,7 +126,7 @@ func TestTheDockerAdapterReadsARealDockerd(t *testing.T) {
 			t.Fatalf("the project never came up healthy: %+v", seen)
 		}
 
-		time.Sleep(500 * time.Millisecond) //nolint:forbidigo // a real dockerd's healthcheck runs on its own clock
+		time.Sleep(500 * time.Millisecond)
 	}
 
 	db, once := seen["db"], seen["once"]

@@ -121,7 +121,7 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 	}
 
 	if err := s.Checkout(ctx, checkout, commit); err != nil {
-		return failure(ctx, guesthold.RefusedBuild)
+		return failed(ctx)
 	}
 
 	d := s.Docker(spec.Compose, checkout)
@@ -130,14 +130,14 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 	}
 
 	if err := d.Start(ctx); err != nil {
-		return failure(ctx, guesthold.RefusedBuild)
+		return failed(ctx)
 	}
 
 	// EVERY SERVICE COMPOSE NAMES IS CLASSED, AND EVERY ONE CLASSED IS COMPOSE'S: a service
 	// billet cannot class refuses the golden.
 	named, err := d.Services(ctx)
 	if err != nil {
-		return failure(ctx, guesthold.RefusedBuild)
+		return failed(ctx)
 	}
 
 	slices.Sort(named)
@@ -147,7 +147,7 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 	}
 
 	if err := d.Up(ctx); err != nil {
-		return failure(ctx, guesthold.RefusedBuild)
+		return failed(ctx)
 	}
 
 	if why := awaitHealthy(ctx, spec, spec.ServiceNames(), d, s); why != "" {
@@ -156,7 +156,7 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 
 	if len(spec.Build.WarmUp) > 0 {
 		if err := s.WarmUp(ctx, spec.Build.WarmUp, checkout); err != nil {
-			return failure(ctx, guesthold.RefusedBuild)
+			return failed(ctx)
 		}
 
 		// STILL HEALTHY AFTER IT: a warm-up that broke a warm service leaves no golden.
@@ -173,7 +173,7 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 	// anything.
 	containers, err := d.Containers(ctx)
 	if err != nil {
-		return failure(ctx, guesthold.RefusedBuild)
+		return failed(ctx)
 	}
 
 	record, why := judge(spec, containers)
@@ -182,23 +182,24 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 	}
 
 	if err := s.Empty(checkout); err != nil {
-		return failure(ctx, guesthold.RefusedBuild)
+		return failed(ctx)
 	}
 
 	if err := s.Record(record); err != nil {
-		return failure(ctx, guesthold.RefusedBuild)
+		return failed(ctx)
 	}
 
 	return ""
 }
 
-// failure is why a step that failed failed: its bound, when the build's ended, else why.
-func failure(ctx context.Context, why string) string {
+// failed is why a step that failed failed: its bound, when the build's ended, else the
+// build.
+func failed(ctx context.Context) string {
 	if ctx.Err() != nil {
 		return guesthold.RefusedTimedOut
 	}
 
-	return why
+	return guesthold.RefusedBuild
 }
 
 // awaitHealthy waits for every service named to be healthy as the declaration judges it,
@@ -241,9 +242,9 @@ func judgeHealth(ctx context.Context, spec goldenspec.Spec, names []string, cont
 
 		var own []Container
 
-		for _, c := range containers {
-			if c.Project == spec.Compose.Project && c.Service == name {
-				own = append(own, c)
+		for i := range containers {
+			if containers[i].Project == spec.Compose.Project && containers[i].Service == name {
+				own = append(own, containers[i])
 			}
 		}
 
@@ -253,7 +254,9 @@ func judgeHealth(ctx context.Context, spec goldenspec.Spec, names []string, cont
 		case len(own) == 0:
 			all = false
 		case kind == goldenspec.HealthExited:
-			for _, c := range own {
+			for i := range own {
+				c := &own[i]
+
 				switch {
 				case c.State == "exited" && c.ExitCode == svc.Health.Code:
 				case c.State == "exited" || c.State == "dead":
@@ -263,7 +266,9 @@ func judgeHealth(ctx context.Context, spec goldenspec.Spec, names []string, cont
 				}
 			}
 		case kind == goldenspec.HealthCompose:
-			for _, c := range own {
+			for i := range own {
+				c := &own[i]
+
 				switch {
 				case c.State != "running" && c.State != "created" && c.State != "restarting":
 					return false, guesthold.RefusedUnhealthy
@@ -272,8 +277,8 @@ func judgeHealth(ctx context.Context, spec goldenspec.Spec, names []string, cont
 				}
 			}
 		default:
-			for _, c := range own {
-				if c.State == "exited" || c.State == "dead" {
+			for i := range own {
+				if own[i].State == "exited" || own[i].State == "dead" {
 					return false, guesthold.RefusedUnhealthy
 				}
 			}
@@ -296,7 +301,7 @@ func removeCheckoutServices(ctx context.Context, spec goldenspec.Spec, d Docker,
 	}
 
 	if err := d.Remove(ctx, services); err != nil {
-		return failure(ctx, guesthold.RefusedBuild)
+		return failed(ctx)
 	}
 
 	for {
@@ -327,7 +332,8 @@ func removeCheckoutServices(ctx context.Context, spec goldenspec.Spec, d Docker,
 func judge(spec goldenspec.Spec, containers []Container) (StackRecord, string) {
 	record := StackRecord{Project: spec.Compose.Project, Services: map[string]StackService{}}
 
-	for _, c := range containers {
+	for i := range containers {
+		c := &containers[i]
 		svc, declared := spec.Services[c.Service]
 		if c.Project != spec.Compose.Project || !declared || svc.Class != goldenspec.ClassWarm {
 			return StackRecord{}, guesthold.RefusedUnclassified
