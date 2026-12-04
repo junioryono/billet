@@ -489,6 +489,11 @@ func systemctlRun(ctx context.Context, name string, args ...string) ([]byte, err
 // killed when its first ends (KillMode=control-group), and stops that service whatever
 // became of it: nothing the warm-up started, in the background or in a session of its own,
 // outlives it into the golden. A service that cannot be proved stopped is an error.
+//
+// MEASURED on the shared host's systemd 255 (the guest's), 2026-12-04: --uid gives the
+// account its supplementary groups (docker's) and its home; --wait answers the command's
+// own exit status; and a child it started under setsid is gone with the unit, which ends
+// inactive.
 func warmUp(ctx context.Context, run commandRun, argv []string, checkout, account string, env []string) error {
 	suffix := make([]byte, 6)
 	if _, err := rand.Read(suffix); err != nil {
