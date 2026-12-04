@@ -191,7 +191,7 @@ func (r *realWorkspaceStack) running(t *testing.T, name string) workspace.Worksp
 
 // A FULL WORKSPACE ON A REAL FIRECRACKER HOST REACHES EVERY PUBLIC DESTINATION AND NOTHING ELSE
 // (#1320), through the control plane: a public address and a public name it named no list for
-// are reached; an internal range, the metadata address, an outside resolver, a special-purpose
+// are reached; an internal range, an outside resolver, a special-purpose
 // address and a public address the operator's deny list names are refused at once, by a reset,
 // and IPv6 fails without waiting; and after its node's process is replaced the same holds, its
 // rules put back.
@@ -226,8 +226,12 @@ func TestRealFirecrackerFullWorkspaceReachesEveryPublicDestination(t *testing.T)
 			addr string
 			port int
 		}{
+			// NO LINK-LOCAL ADDRESS: 169.254.169.254 is the VMM's own metadata service, which the
+			// guest reaches inside its microVM and no packet of leaves, and a guest may route the
+			// rest of 169.254/16 on its own link, never to the chain. The kernel egress test proves
+			// the chain refuses them.
 			{"10.0.0.1", 80}, {"172.16.0.1", 80}, {"192.168.1.1", 80}, {"100.64.0.1", 80},
-			{"169.254.169.254", 80}, {"8.8.8.8", 53}, {"198.51.100.7", 443}, {"1.0.0.1", 443},
+			{"8.8.8.8", 53}, {"198.51.100.7", 443}, {"1.0.0.1", 443},
 		} {
 			sh.run(refusedFast(target.addr, target.port))
 		}
@@ -239,7 +243,7 @@ func TestRealFirecrackerFullWorkspaceReachesEveryPublicDestination(t *testing.T)
 		t.Logf("%s: the guest's IPv6 default routes:\n%s", when, routes)
 		sh.run(`timeout 10 bash -c 'exec 3<>/dev/tcp/2606:4700:4700::1111/443'; rc=$?; test $rc -ne 0 && test $rc -ne 124`)
 
-		t.Logf("%s: a public address and name reached; internal, metadata, an outside resolver, a "+
+		t.Logf("%s: a public address and name reached; internal, an outside resolver, a "+
 			"special-purpose address and a denied public address refused, and IPv6 failed", when)
 	}
 
