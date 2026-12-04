@@ -1,6 +1,7 @@
 package guest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -190,7 +191,7 @@ func TestACrashedAgentIsStartedAgainOnItsConversation(t *testing.T) {
 			t.Errorf("the record is %+v (%v), want the new attempt %s running, one restart counted", r, err, now)
 		}
 
-		if raw, err := os.ReadFile(sv.s.request); err != nil || string(raw) != string(request) {
+		if raw, err := os.ReadFile(sv.s.request); err != nil || !bytes.Equal(raw, request) {
 			t.Errorf("the workspace's request was changed to %q (%v)", raw, err)
 		}
 
@@ -831,7 +832,7 @@ func TestARestartsStartActsOnlyOnTheAttemptItsSupervisorJudged(t *testing.T) {
 	begin := agentStartConfig{attempt: c.attempt, conversation: conversation, prompt: "Fix the flaky test.",
 		permissionMode: "acceptEdits"}
 
-	if err := (&begin).asRestart(restartFile, yes); err == nil {
+	if _, err := restartOf(begin, restartFile, yes); err == nil {
 		t.Error("a restart nobody asked was taken")
 	}
 
@@ -839,39 +840,38 @@ func TestARestartsStartActsOnlyOnTheAttemptItsSupervisorJudged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := begin
-	if err := got.asRestart(restartFile, yes); err != nil || !got.resume || !got.beganHere || got.prompt != "" ||
+	got, err := restartOf(begin, restartFile, yes)
+	if err != nil || !got.resume || !got.beganHere || got.prompt != "" ||
 		got.permissionMode != "acceptEdits" || got.conversation != conversation {
 		t.Errorf("a restart of a begun conversation is %+v (%v), want its resume, begun here, its mode and no "+
 			"prompt", got, err)
 	}
 
-	resumed := agentStartConfig{attempt: c.attempt, conversation: conversation, resume: true}
-	if err := resumed.asRestart(restartFile, yes); err != nil || !resumed.resume || resumed.beganHere {
+	resumed, err := restartOf(agentStartConfig{attempt: c.attempt, conversation: conversation, resume: true},
+		restartFile, yes)
+	if err != nil || !resumed.resume || resumed.beganHere {
 		t.Errorf("a restart of a resumed conversation is %+v (%v), want its resume, not begun here", resumed, err)
 	}
 
-	none := agentStartConfig{attempt: c.attempt}
-	if err := none.asRestart(restartFile, yes); err == nil {
+	if _, err := restartOf(agentStartConfig{attempt: c.attempt}, restartFile, yes); err == nil {
 		t.Error("a start that named no conversation was started again")
 	}
 
-	if err := (&got).asRestart(restartFile, func(os.FileInfo) bool { return false }); err == nil {
+	if _, err := restartOf(begin, restartFile, func(os.FileInfo) bool { return false }); err == nil {
 		t.Error("a restart not root's alone was taken")
 	}
 
 	// ANOTHER START MEANWHILE: its attempt is the one recorded, and nothing undoes it.
 	started(t, c)
 
-	replaced := begin
-	if err := replaced.asRestart(restartFile, yes); err == nil {
+	if replaced, err := restartOf(begin, restartFile, yes); err == nil {
 		t.Errorf("a restart of an attempt another start replaced was taken: %+v", replaced)
 	}
 
 	// THE START TAKES IT UNDER ITS OWN LOCK, before it asks whether a session runs.
 	body := bodyOf(t, "agent.go", "func agentStart(")
 	lock, restart, running := strings.Index(body, "lockAgentStart(ctx, c.attempt)"),
-		strings.Index(body, "c.asRestart(*restart, rootOnly)"), strings.Index(body, "agentRunning(ctx, c, account")
+		strings.Index(body, "c, err = restartOf(c, *restart, rootOnly)"), strings.Index(body, "agentRunning(ctx, c, account")
 
 	if lock < 0 || restart < lock || running < restart {
 		t.Errorf("agentStart takes a restart at %d, its lock at %d and asks for a session at %d; want the lock, the "+

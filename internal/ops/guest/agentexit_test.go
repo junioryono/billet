@@ -121,7 +121,7 @@ func runningChild(t *testing.T, stop <-chan os.Signal, grace time.Duration) (int
 
 	go func() {
 		// THE CHILD IGNORES NOTHING: a terminate passed on ends it at once.
-		e, err := runAgentChild([]string{"/bin/sh", "-c", `echo $$ >"$0"; exec sleep 30`, pidfile}, nil, nil, nil, nil,
+		e, err := runAgentChild(t.Context(), []string{"/bin/sh", "-c", `echo $$ >"$0"; exec sleep 30`, pidfile}, nil, nil, nil, nil,
 			stop, grace)
 		done <- childEnd{e, err}
 	}()
@@ -197,7 +197,7 @@ func TestAStopBeforeTheAgentRunsStartsNone(t *testing.T) {
 	stop := make(chan os.Signal, 1)
 	stop <- syscall.SIGTERM
 
-	got, err := runAgentChild([]string{"/bin/sh", "-c", `: >"$0"`, ran}, nil, nil, nil, nil, stop, 0)
+	got, err := runAgentChild(t.Context(), []string{"/bin/sh", "-c", `: >"$0"`, ran}, nil, nil, nil, nil, stop, 0)
 	if err != nil || got != (agentExit{Stopped: true}) {
 		t.Errorf("a stopped command answered %+v (%v), want stopped", got, err)
 	}
@@ -222,7 +222,7 @@ func TestAStopBeforeTheAgentRunsStartsNone(t *testing.T) {
 	cancel()
 
 	err = agentExec(ctx, env, []string{"--state", dir, "--", "/usr/local/bin/claude"},
-		func([]string, []string, <-chan os.Signal) (agentExit, error) {
+		func(context.Context, []string, []string, <-chan os.Signal) (agentExit, error) {
 			t.Error("the agent was run after the command line ended")
 
 			return agentExit{}, nil
@@ -251,7 +251,7 @@ func TestTheExecTakesItsStopSignals(t *testing.T) {
 	}
 
 	err := agentExec(t.Context(), env, []string{"--state", dir, "--", "/usr/local/bin/claude"},
-		func(_, _ []string, stop <-chan os.Signal) (agentExit, error) {
+		func(_ context.Context, _, _ []string, stop <-chan os.Signal) (agentExit, error) {
 			if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
 				return agentExit{}, err
 			}
@@ -295,14 +295,14 @@ func TestTheExecToldHowItsChildEnded(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := runAgentChild(c.argv, nil, nil, nil, nil, make(chan os.Signal, 1), 0)
+			got, err := runAgentChild(t.Context(), c.argv, nil, nil, nil, nil, make(chan os.Signal, 1), 0)
 			if err != nil || got != c.want {
 				t.Errorf("the child ended %+v (%v), want %+v", got, err, c.want)
 			}
 		})
 	}
 
-	if _, err := runAgentChild([]string{filepath.Join(t.TempDir(), "absent")}, nil, nil, nil, nil, nil, 0); err == nil {
+	if _, err := runAgentChild(t.Context(), []string{filepath.Join(t.TempDir(), "absent")}, nil, nil, nil, nil, nil, 0); err == nil {
 		t.Error("an agent that could not be started answered no error")
 	}
 }
@@ -340,7 +340,7 @@ func TestTheExecRecordsTheEndUnderItsAttemptAlone(t *testing.T) {
 			}
 
 			err := agentExec(t.Context(), env, []string{"--state", dir, "--", "/usr/local/bin/claude"},
-				func([]string, []string, <-chan os.Signal) (agentExit, error) { return c.end, nil }, rootOnly)
+				func(context.Context, []string, []string, <-chan os.Signal) (agentExit, error) { return c.end, nil }, rootOnly)
 
 			if got := cli.ExitStatus(err); (err == nil) != (c.code == 0) || (c.code != 0 && got != c.code) {
 				t.Errorf("the exec answered %v (status %d), want status %d", err, got, c.code)

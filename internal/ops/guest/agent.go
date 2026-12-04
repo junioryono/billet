@@ -578,7 +578,7 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// still the one recorded under this lock, so a start that replaced it meanwhile is never
 	// undone; and a resume of its conversation, never asked its prompt again.
 	if *restart != "" {
-		if err := c.asRestart(*restart, rootOnly); err != nil {
+		if c, err = restartOf(c, *restart, rootOnly); err != nil {
 			return err
 		}
 	}
@@ -866,29 +866,29 @@ func within(path, dir string) (bool, error) {
 // agentLockPoll is how often a start held back by another asks for the lock again.
 const agentLockPoll = 100 * time.Millisecond
 
-// asRestart makes c the restart the supervisor asked at path (#1391): refused unless the
+// restartOf is c as the restart the supervisor asked at path (#1391): refused unless the
 // attempt it names is the one recorded now, which the caller's start lock holds; a resume of
 // c's conversation, its prompt dropped and its permission mode kept, said to be begun here
 // where c began it.
-func (c *agentStartConfig) asRestart(path string, roots func(iofs.FileInfo) bool) error {
+func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) (agentStartConfig, error) {
 	r, err := readRestart(path, roots)
 	if err != nil {
-		return fmt.Errorf("read the supervisor's restart: %w", err)
+		return c, fmt.Errorf("read the supervisor's restart: %w", err)
 	}
 
 	now, err := readAttempt(c.attempt, roots)
 	if err != nil || now != r.Attempt {
-		return errors.New("the attempt the supervisor would start again is no longer the one recorded, so nothing " +
-			"is started")
+		return c, errors.New("the attempt the supervisor would start again is no longer the one recorded, so " +
+			"nothing is started")
 	}
 
 	if c.conversation == "" {
-		return errors.New("the agent's start names no conversation to resume, so it is not started again")
+		return c, errors.New("the agent's start names no conversation to resume, so it is not started again")
 	}
 
 	c.beganHere, c.resume, c.prompt = !c.resume, true, ""
 
-	return nil
+	return c, nil
 }
 
 // startAndWatch starts the agent and holds the start to its staying up.

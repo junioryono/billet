@@ -19,7 +19,7 @@ import (
 
 // agentRun runs the agent's command and answers how it ended (runAgentChild), passing on
 // each signal on stop.
-type agentRun func(argv, envv []string, stop <-chan os.Signal) (agentExit, error)
+type agentRun func(ctx context.Context, argv, envv []string, stop <-chan os.Signal) (agentExit, error)
 
 // agentExec is `billet guest agent exec [--prompt FILE] [--state DIR] -- COMMAND...`: the
 // command every attempt of the agent runs in its tmux pane (#1391), as the workspace's
@@ -83,7 +83,7 @@ func agentExec(ctx context.Context, env cli.Env, args []string, run agentRun, ro
 
 	if ctx.Err() != nil {
 		ended.Stopped = true
-	} else if ended, err = run(argv, os.Environ(), stop); err != nil {
+	} else if ended, err = run(ctx, argv, os.Environ(), stop); err != nil {
 		return err
 	}
 
@@ -109,8 +109,8 @@ func agentExec(ctx context.Context, env cli.Env, args []string, run agentRun, ro
 
 // runAgent is agentRun on this process's own standard streams.
 func runAgent(env cli.Env) agentRun {
-	return func(argv, envv []string, stop <-chan os.Signal) (agentExit, error) {
-		return runAgentChild(argv, envv, env.Stdin, env.Stdout, env.Stderr, stop, stopGrace)
+	return func(ctx context.Context, argv, envv []string, stop <-chan os.Signal) (agentExit, error) {
+		return runAgentChild(ctx, argv, envv, env.Stdin, env.Stdout, env.Stderr, stop, stopGrace)
 	}
 }
 

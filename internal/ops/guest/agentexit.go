@@ -179,12 +179,14 @@ const stopGrace = 10 * time.Second
 // waits for it: a signal on stop says it was told to stop, and is passed on to it once grace
 // has passed with it still running. It answers how the child ended, or an error when it could
 // not be started or waited for.
-func runAgentChild(argv, envv []string, stdin io.Reader, stdout, stderr io.Writer,
+func runAgentChild(ctx context.Context, argv, envv []string, stdin io.Reader, stdout, stderr io.Writer,
 	stop <-chan os.Signal, grace time.Duration,
 ) (agentExit, error) {
-	// NO CONTEXT ENDS IT: the agent ends by its own choice or a signal, and this command waits.
+	// NO CONTEXT ENDS IT: the command line's ends on a terminate, which this command passes on
+	// after its grace rather than killing the agent at once; the agent ends by its own choice or
+	// a signal, and this command waits.
 	//nolint:gosec // G204: the agent's own command, which its start built from fixed parts.
-	cmd := exec.CommandContext(context.Background(), argv[0], argv[1:]...)
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), argv[0], argv[1:]...)
 	cmd.Env = envv
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 
@@ -208,7 +210,14 @@ func runAgentChild(argv, envv []string, stdin io.Reader, stdout, stderr io.Write
 		e       agentExit
 		pending os.Signal
 		forward <-chan time.Time
+		timer   *time.Timer
 	)
+
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 
 	for {
 		select {
@@ -218,16 +227,18 @@ func runAgentChild(argv, envv []string, stdin io.Reader, stdout, stderr io.Write
 			// PASSED ON ONCE ITS GRACE HAS PASSED, so a stop sent to this command alone still ends the
 			// agent, and one sent to the whole group reaches the agent once.
 			if pending == nil {
-				timer := time.NewTimer(grace)
-				defer timer.Stop()
-
+				timer = time.NewTimer(grace)
 				forward = timer.C
 			}
 
 			pending = sig
 		case <-forward:
 			forward = nil
-			_ = cmd.Process.Signal(pending)
+
+			// AN AGENT THAT ENDED MEANWHILE is waited for below; nothing else could refuse it.
+			if err := cmd.Process.Signal(pending); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				_, _ = fmt.Fprintf(stderr, "a stop could not be passed on to the agent: %v\n", err)
+			}
 		case err := <-done:
 			// A STATE ONLY FOR A CHILD THAT WAS WAITED FOR: an exit status of its own is no failure
 			// of the wait.

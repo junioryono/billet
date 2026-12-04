@@ -1,6 +1,7 @@
 package guest
 
 import (
+	"context"
 	"errors"
 	iofs "io/fs"
 	"os"
@@ -74,7 +75,7 @@ func TestThePromptIsTheAgentsLastArgument(t *testing.T) {
 
 	err := agentExec(t.Context(), env, []string{"--prompt", path, "--state", t.TempDir(), "--", "/usr/local/bin/claude",
 		"--remote-control", "w"},
-		func(argv, _ []string, _ <-chan os.Signal) (agentExit, error) {
+		func(_ context.Context, argv, _ []string, _ <-chan os.Signal) (agentExit, error) {
 			got = argv
 
 			return agentExit{}, nil
@@ -128,7 +129,7 @@ func TestAPromptItsStartDidNotLeaveStartsNothing(t *testing.T) {
 		env, _, _ := testEnv()
 
 		err := agentExec(t.Context(), env, []string{"--prompt", c.path, "--", "/usr/local/bin/claude"},
-			func([]string, []string, <-chan os.Signal) (agentExit, error) {
+			func(context.Context, []string, []string, <-chan os.Signal) (agentExit, error) {
 				started = true
 
 				return agentExit{}, errors.New("must not start")
