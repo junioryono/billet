@@ -960,10 +960,11 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (string, err
 		e, recorded, untold = got, rerr == nil, rerr != nil && !errors.Is(rerr, iofs.ErrNotExist)
 	}
 
-	chose := untold || recorded && e.how() != guestagentstate.ExitCrashed
+	// ONLY AFTER A RECORDED CRASH: an end not recorded yet may be a stop its command still waits on.
+	crashed := recorded && e.how() == guestagentstate.ExitCrashed
 
 	switch {
-	case err != nil || alive || c.conversation == "" || chose:
+	case err != nil || alive || c.conversation == "" || untold || !crashed:
 	case !c.resume:
 		c.resume = true
 		_, _ = fmt.Fprintf(stderr, "the agent ended as it began conversation %s; resuming it instead\n", c.conversation)
@@ -1343,8 +1344,14 @@ func (c agentServeConfig) answerOnce() (guestagentstate.Answer, bool) {
 		answer = guestagentstate.Answer{Session: guestagentstate.SessionRestarting, State: guestagentstate.StateNone,
 			Exit: sup.Exit, Restarts: sup.Restarts}
 
-		if rec.State == guestagentstate.StateFinished {
+		switch rec.State {
+		case guestagentstate.StateFinished:
 			answer.State, answer.Event, answer.At = rec.State, rec.Event, rec.At
+		case guestagentstate.StateUnknown:
+			// A RECORD IT COULD NOT READ MAY SAY THE ENDED AGENT FINISHED: nothing is told of the
+			// session or the record, its count kept.
+			answer = guestagentstate.Answer{Session: guestagentstate.SessionUnknown,
+				State: guestagentstate.StateUnknown, Restarts: sup.Restarts}
 		}
 	case sup.Phase == phaseRestarting:
 		answer = untold

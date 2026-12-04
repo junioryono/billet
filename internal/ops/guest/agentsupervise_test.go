@@ -1337,6 +1337,11 @@ func TestTheServiceAnswersWhatTheSupervisorDecided(t *testing.T) {
 			exit: guestagentstate.ExitCrashed, hookState: "working",
 			want: guestagentstate.Answer{Session: guestagentstate.SessionRestarting, State: guestagentstate.StateNone,
 				Exit: guestagentstate.ExitCrashed, Restarts: 2}},
+		// A RECORD IT COULD NOT READ MAY SAY THE ENDED AGENT FINISHED: nothing told, the count kept.
+		"restarting, its record unread": {events: "populated 0\n", phase: phaseRestarting,
+			exit: guestagentstate.ExitCrashed, hookState: "unreadable",
+			want: guestagentstate.Answer{Session: guestagentstate.SessionUnknown, State: guestagentstate.StateUnknown,
+				Restarts: 2}},
 		"restarting, its cgroup untold": {events: "populated 2\n", phase: phaseRestarting,
 			exit: guestagentstate.ExitUnknown, want: untold},
 		"exited": {events: "populated 0\n", phase: phaseExited, exit: guestagentstate.ExitDeliberate,
@@ -1361,7 +1366,11 @@ func TestTheServiceAnswersWhatTheSupervisorDecided(t *testing.T) {
 				state, event = c.hookState, "UserPromptSubmit"
 			}
 
-			if err := writeAgentState(s.state, state, a, hook(event, conversation),
+			if c.hookState == "unreadable" {
+				if err := os.WriteFile(filepath.Join(s.state, recordName(a.id)), []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := writeAgentState(s.state, state, a, hook(event, conversation),
 				time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)); err != nil {
 				t.Fatal(err)
 			}

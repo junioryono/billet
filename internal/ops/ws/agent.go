@@ -16,9 +16,13 @@ func describeAgent(a apiwire.AgentState) string {
 
 	state := agentStateWords(a.State)
 
-	// A RESTARTING AGENT'S FINISHED IS THE ONE THAT ENDED, never the one started again (#1391).
-	if a.Session == "restarting" && a.State == "finished" {
+	// A RESTARTING AGENT'S FINISHED IS THE ONE THAT ENDED, never the one started again (#1391); and
+	// none is no finish it reported, whatever else it last did.
+	switch {
+	case a.Session == "restarting" && a.State == "finished":
 		state = "the agent that ended had finished responding before it ended"
+	case a.Session == "restarting" && a.State == "none":
+		state = "the agent that ended had not reported finishing"
 	}
 
 	words := agentSessionWords(a) + "; " + state

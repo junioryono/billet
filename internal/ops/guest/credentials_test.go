@@ -693,8 +693,9 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 			asked: []bool{false}, wantErr: true},
 		"a begin that was stopped": {conversation: id, up: []bool{false}, ends: []*agentExit{{Code: 143, Stopped: true}},
 			asked: []bool{false}, wantErr: true},
-		"a begin that ended recording nothing, resumed": {conversation: id, up: []bool{false, true},
-			ends: []*agentExit{nil}, asked: []bool{false, true}},
+		// AN END NOT RECORDED YET may be a stop its command still waits on: no fallback over it.
+		"a begin that ended recording nothing": {conversation: id, up: []bool{false},
+			ends: []*agentExit{nil}, asked: []bool{false}, wantErr: true},
 		"a begin that stays up":      {conversation: id, up: []bool{true}, asked: []bool{false}},
 		"a begin that ends, resumed": {conversation: id, up: []bool{false, true}, asked: []bool{false, true}},
 		"a begin that ends twice":    {conversation: id, up: []bool{false, false}, asked: []bool{false, true}, wantErr: true},
