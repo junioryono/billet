@@ -53,12 +53,7 @@ add rule inet billet_guard forward iifname @guest_ifaces meta mark %#[2]x ip dad
 add rule inet billet_guard forward iifname %[1]q ip daddr %[6]s counter drop
 `, n.network, StorageMark, nets, StoragePorts, StorageRuleComment, realOutside, guestNet)
 
-	cmd := exec.CommandContext(t.Context(), "nft", "-f", "-")
-	cmd.Stdin = strings.NewReader(script)
-
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("add the guard's storage rules: %v: %s", err, out)
-	}
+	addGuardRules(t, script)
 
 	n.listen(local, 3300)
 	n.listen(local, 7569)

@@ -72,9 +72,11 @@ func TestHoldASandbox(t *testing.T) {
 
 	s := Build(t)
 
-	// A COMMAND RUN BY HAND HAS NO OUTER RUN TO CARRY ITS OUTCOME, so it records it nowhere.
+	// A COMMAND RUN BY HAND HAS NO OUTER RUN TO CARRY ITS OUTCOME, so it records it nowhere, and
+	// starts through the sandbox's setup, which gives it a /run/netns of its own.
 	fmt.Printf("%s=%s\n%s=%s\n%s=%s\n%s=%s\n%s=%d\n%s=/dev/null\n", EnvName, s.Name, EnvBridge, s.Bridge, EnvRBD,
 		s.RBD, EnvChrootBase, s.ChrootBase, EnvJailUIDMin, s.JailUIDMin, EnvResult)
+	fmt.Printf("run a command as: ip netns exec %s sh -c '%s' sh %s <command>\n", s.Name, innerSetup, s.Name)
 
 	ctx, stop := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -342,6 +344,34 @@ func (harness) enter(t *testing.T) {
 }
 
 var enterLater = func(t *testing.T) { _, _ = realsandbox.Enter(t) }
+
+func (harness) enterThroughAHelper(t *testing.T) {
+	_, _ = requireHost(t)
+}
+
+var enterLaterThroughAHelper = func(t *testing.T) { _, _ = requireHost(t) }
+
+func TestRealGotoOverTheEntry(t *testing.T) {
+	if os.Getenv("X") != "" {
+		goto body
+	}
+	if _, ok := requireHost(t); !ok {
+		return
+	}
+body:
+	t.Log("beside the node")
+}
+
+var slots = map[string]Sandbox{}
+
+func nextSlot(t *testing.T) string { return "" }
+func TestRealIndexedEntry(t *testing.T) {
+	var ok bool
+	slots[nextSlot(t)], ok = requireHost(t)
+	if !ok {
+		return
+	}
+}
 type fakeHost struct{}
 
 func TestRealMethodOnlyBefore(t *testing.T) {
@@ -406,6 +436,9 @@ func TestRealMethodBefore(t *testing.T) {
 		"requireCached":                  "returns at line",
 		"requireLast":                    "does not return false at once",
 		"enter":                          "is a method that enters",
+		"enterThroughAHelper":            "is a method that enters",
+		"TestRealGotoOverTheEntry":       "uses a goto or a label",
+		"TestRealIndexedEntry":           "other than as `x, ok := enter(t)`",
 	} {
 		if why, ok := named[name]; !ok || !strings.Contains(why, want) {
 			t.Errorf("Unsandboxed says of %s %q, want it named with %q", name, why, want)
@@ -414,19 +447,20 @@ func TestRealMethodBefore(t *testing.T) {
 		delete(named, name)
 	}
 
-	// A PACKAGE-LEVEL FUNCTION VALUE THAT ENTERS is named by where it is declared.
-	declared := false
+	// EACH PACKAGE-LEVEL FUNCTION VALUE THAT ENTERS, directly or through a helper, is named by where
+	// it is declared.
+	declared := 0
 
 	for name, why := range named {
-		if strings.HasSuffix(name, "x_test.go") || strings.Contains(why, "package-level declaration enters") {
-			declared = true
+		if strings.Contains(why, "package-level declaration enters") {
+			declared++
 
 			delete(named, name)
 		}
 	}
 
-	if !declared {
-		t.Error("Unsandboxed did not name the package-level function value that enters")
+	if declared != 2 {
+		t.Errorf("Unsandboxed named %d package-level function values that enter, want both", declared)
 	}
 
 	// AND NOTHING ELSE: the well-formed chain, its helpers, a test that is not real and one that

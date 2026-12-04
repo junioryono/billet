@@ -91,11 +91,31 @@ func requireRealHost(t *testing.T) string {
 	return InRealSandbox(t)
 }
 
-// addGuardRules loads script, which adds rules to the guard's input chain, and takes away
-// those rules alone when the test ends, by the handles the kernel echoed: the table and its
-// chain may be the sandbox's own, a held one's guard among them, and stay.
+// addGuardRules loads script, which adds rules, and sets and chains, to the guard's table, and
+// takes away what it added alone when the test ends: each rule by the handle the kernel echoed,
+// one for every rule the script names, then each chain and set the script made that was not
+// there before, in that order, since a rule holds what it names. The table, and whatever it held,
+// may be the sandbox's own, a held one's guard among them, and stays.
 func addGuardRules(t *testing.T, script string) {
 	t.Helper()
+
+	var made [][]string
+
+	rules := 0
+
+	for _, line := range strings.Split(script, "\n") {
+		f := strings.Fields(line)
+
+		switch {
+		case len(f) > 4 && (f[0] == "add" || f[0] == "insert") && f[1] == "rule":
+			rules++
+		case len(f) > 4 && f[0] == "add" && (f[1] == "set" || f[1] == "chain") && f[2] == "inet" && f[3] == "billet_guard":
+			// ONLY WHAT WAS NOT THERE BEFORE is this test's to take away.
+			if exec.CommandContext(t.Context(), "nft", "list", f[1], "inet", "billet_guard", f[4]).Run() != nil {
+				made = append(made, []string{f[1], f[4]})
+			}
+		}
+	}
 
 	cmd := exec.CommandContext(t.Context(), "nft", "-e", "-a", "-f", "-")
 	cmd.Stdin = strings.NewReader(script)
@@ -106,32 +126,53 @@ func addGuardRules(t *testing.T, script string) {
 	}
 
 	handles := guardRuleHandles(string(out))
-	if len(handles) == 0 {
-		t.Fatalf("nft echoed no handle for the guard's rules, so they could not be taken away: %s", out)
+	if len(handles) != rules {
+		t.Fatalf("nft echoed %d handles for the %d rules added to the guard, so they could not all be taken away: %s",
+			len(handles), rules, out)
 	}
 
 	t.Cleanup(func() {
 		for _, h := range handles {
-			takeAway("nft", "delete", "rule", "inet", "billet_guard", "input", "handle", h)
+			gone(t, "nft", "delete", "rule", "inet", "billet_guard", h.chain, "handle", h.handle)
+		}
+
+		// CHAINS BEFORE SETS: a chain this test made holds rules naming its sets.
+		slices.SortStableFunc(made, func(a, b []string) int { return strings.Compare(a[0], b[0]) })
+
+		for _, m := range made {
+			gone(t, "nft", "delete", m[0], "inet", "billet_guard", m[1])
 		}
 	})
 }
 
-// guardRuleHandles is each handle nft -e -a echoed for a rule added to the guard's input chain.
-func guardRuleHandles(echo string) []string {
-	var handles []string
+// gone runs a command that takes away what this test made, and fails the test if it could not.
+func gone(t *testing.T, args ...string) {
+	t.Helper()
+
+	if out, err := exec.CommandContext(context.WithoutCancel(t.Context()), args[0], args[1:]...).CombinedOutput(); err != nil {
+		t.Errorf("take away what this test added, %s: %v: %s", strings.Join(args, " "), err, out)
+	}
+}
+
+// echoedRule is one rule nft -e -a echoed, by its chain and handle.
+type echoedRule struct{ chain, handle string }
+
+// guardRuleHandles is each rule nft -e -a echoed as added to the guard's table, by its chain
+// and handle: never a table's, a chain's or a set's.
+func guardRuleHandles(echo string) []echoedRule {
+	var rules []echoedRule
 
 	for _, line := range strings.Split(echo, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 || !strings.HasPrefix(line, "add rule inet billet_guard input ") ||
-			fields[len(fields)-2] != "handle" {
+		f := strings.Fields(line)
+		if len(f) < 7 || (f[0] != "add" && f[0] != "insert") || f[1] != "rule" || f[2] != "inet" ||
+			f[3] != "billet_guard" || f[len(f)-2] != "handle" || f[len(f)-3] != "#" {
 			continue
 		}
 
-		handles = append(handles, fields[len(fields)-1])
+		rules = append(rules, echoedRule{chain: f[4], handle: f[len(f)-1]})
 	}
 
-	return handles
+	return rules
 }
 
 func sh(t *testing.T, args ...string) {
@@ -314,8 +355,8 @@ func newRealNetwork(t *testing.T, kind Kind) *realNetwork {
 func newRealNetworkWith(t *testing.T, kind Kind, gatewayResolver bool) *realNetwork {
 	t.Helper()
 
-	// EVERY NAME CARRIES THE SANDBOX'S TAG, so two runs in sandboxes of their own never share
-	// one in the host's /run/netns, and each fits a link's fifteen characters.
+	// EVERY NAME CARRIES THE SANDBOX'S TAG, so it is this run's alone wherever it is seen, and
+	// each fits a link's fifteen characters.
 	tag := requireRealHost(t) + "b"
 	subnet := "172.31.91"
 	six := "fd00:54b"
@@ -2069,7 +2110,7 @@ add rule inet billet_guard input iifname "x" ct status dnat ct original proto-ds
 # new generation 2 by process 3630917 (nft)
 `
 
-	if got := guardRuleHandles(echo); !slices.Equal(got, []string{"3", "4"}) {
-		t.Fatalf("guardRuleHandles = %v, want the two rules' handles 3 and 4", got)
+	if got := guardRuleHandles(echo); !slices.Equal(got, []echoedRule{{"input", "3"}, {"input", "4"}}) {
+		t.Fatalf("guardRuleHandles = %v, want the two input rules' handles 3 and 4", got)
 	}
 }

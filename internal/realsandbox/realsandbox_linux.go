@@ -158,6 +158,20 @@ func verified(t *testing.T, name string) Sandbox {
 			EnvName, name, err)
 	}
 
+	// WITH A /run/netns OF ITS OWN (innerSetup), never the host's: a namespace it names there
+	// would outlive a run its timeout ended.
+	var here, host syscall.Stat_t
+
+	if err := syscall.Stat(netnsRun, &here); err != nil {
+		t.Fatalf("realsandbox: read this run's %s: %v", netnsRun, err)
+	}
+
+	if err := syscall.Stat("/proc/1/root"+netnsRun, &host); err != nil || here.Dev == host.Dev {
+		t.Fatalf("realsandbox: this run's %s is the host's, or that could not be told (%v): run it through the "+
+			"sandbox's setup, `ip netns exec %s sh -c '<realsandbox.innerSetup>' sh %s <command>`", netnsRun, err, name,
+			name)
+	}
+
 	// THE BRIDGE AND THE CHROOT BASE ARE THE VERIFIED NAME'S, never what an environment
 	// says: one that disagrees is a stale one, refused.
 	tag := strings.TrimPrefix(name, "billet-selftest-")
@@ -340,13 +354,6 @@ func carriedOutcome(t *testing.T, s Sandbox, result string) string {
 	return outcome
 }
 
-// innerSetup is the shell the inner run starts in, its sandbox's name first: cgroup2 mounted
-// again, which the jailer needs and `ip netns exec`'s fresh sysfs hides, and a /run/netns of
-// its own, a tmpfs holding only a bind of the sandbox's pin, then the test binary.
-const innerSetup = `mount -t cgroup2 cgroup2 /sys/fs/cgroup && n=$1 && shift && [ -d /mnt ] &&
-mount -t tmpfs -o mode=0755 realsandbox-netns /mnt && : > "/mnt/$n" &&
-mount --bind "/run/netns/$n" "/mnt/$n" && mount --bind /mnt /run/netns && exec "$@"`
-
 // streams are the outer run's own standard streams.
 type streams struct {
 	in, out, err *os.File
@@ -418,6 +425,10 @@ type made struct {
 	// nsFile holds it open, so its inode is never another namespace's while teardown runs.
 	ns     syscall.Stat_t
 	nsFile *os.File
+	// stage says this build made its staging directory; uplinkIndex is the uplink's ifindex,
+	// read once it was made, by which its teardown knows that link from a later one of its name.
+	stage       bool
+	uplinkIndex string
 }
 
 // Build makes a sandbox for t, removed by name when t ends, whatever made it end. Each
@@ -540,10 +551,32 @@ func build(setup context.Context, t *testing.T) Sandbox {
 
 	m.chroot = true
 
+	// ITS STAGING DIRECTORY, made exclusively, which its runs mount their own /run/netns on.
+	if err := os.MkdirAll(stagePrefix, 0o700); err != nil {
+		t.Fatalf("realsandbox: make %s: %v", stagePrefix, err)
+	}
+
+	if err := os.Mkdir(stagePrefix+s.Name, 0o700); err != nil { //nolint:gosec // G703: the prefix and a sandbox's name
+		t.Fatalf("realsandbox: %s%s is another sandbox's or could not be made: %v", stagePrefix, s.Name, err)
+	}
+
+	m.stage = true
+
 	// THE UPLINK'S RANGE RESERVED BY ITS NAME'S EXCLUSIVE ADD, before the range is checked: from
 	// here no other sandbox can take it, and a range the host already uses or routes is refused.
-	run(setup, t, "ip", "link", "add", n.uplink, "type", "veth", "peer", "name", "eth0", "netns", s.Name)
+	if out, err := command(setup, "ip", "link", "add", n.uplink, "type", "veth", "peer", "name", "eth0", "netns",
+		s.Name).CombinedOutput(); err != nil {
+		t.Fatalf("realsandbox: make the uplink %s, which reserves the range %s/30: another sandbox, or one a crash left "+
+			"(ip link show %s), holds it, or it could not be made: %v: %s", n.uplink, n.hostEnd, n.uplink, err, out)
+	}
+
 	m.uplink = true
+
+	if raw, err := os.ReadFile("/sys/class/net/" + n.uplink + "/ifindex"); err == nil { //nolint:gosec // G703: a link name this package derived from its tag
+		m.uplinkIndex = strings.TrimSpace(string(raw))
+	}
+
+	t.Logf("realsandbox: building %s, its uplink %s and its host table %s", s.Name, n.uplink, n.table)
 
 	if out, err := command(setup, "ip", "-4", "-o", "addr", "show", "to", n.hostEnd+"/30").Output(); err != nil ||
 		strings.TrimSpace(string(out)) != "" {
@@ -968,6 +1001,14 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 		}
 	}
 
+	// ITS STAGING DIRECTORY, empty as the host sees it: only its runs' own mount namespaces
+	// mounted anything on it.
+	if m.stage {
+		if err := os.Remove(stagePrefix + s.Name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("realsandbox: remove %s%s: %v", stagePrefix, s.Name, err)
+		}
+	}
+
 	for dir, ok := range map[string]bool{
 		filepath.Join(netnsEtc, s.Name): m.etc, filepath.Join(config.DHCPLeaseDir, s.Bridge): m.leases,
 	} {
@@ -992,9 +1033,10 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 		defer waitCancel()
 
 		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+			// THIS LINK, by its index where it was read: a later sandbox of the same range may make
+			// one of its name as soon as this one is gone.
 			out, err := command(waitCtx, "ip", "-o", "link", "show").Output()
-			if err == nil && !strings.Contains(string(out), " "+n.uplink+"@") &&
-				!strings.Contains(string(out), " "+n.uplink+":") {
+			if err == nil && !uplinkListed(string(out), n.uplink, m.uplinkIndex) {
 				break
 			}
 
@@ -1016,6 +1058,23 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 			t.Errorf("realsandbox: the table %s is still there, or could not be told (%v)", n.table, err)
 		}
 	}
+}
+
+// uplinkListed says listing, `ip -o link show`, has the uplink: by its index and name where its
+// index is known, by its name alone otherwise.
+func uplinkListed(listing, uplink, index string) bool {
+	for _, line := range strings.Split(listing, "\n") {
+		idx, rest, ok := strings.Cut(line, ": ")
+		if !ok || (!strings.HasPrefix(rest, uplink+"@") && !strings.HasPrefix(rest, uplink+":")) {
+			continue
+		}
+
+		if index == "" || idx == index {
+			return true
+		}
+	}
+
+	return false
 }
 
 // endEveryProcessOf kills every process in the sandbox's namespace or jailed under its

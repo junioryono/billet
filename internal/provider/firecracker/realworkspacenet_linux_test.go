@@ -275,7 +275,7 @@ type realWorkspaceNet struct {
 	p            *Provider
 	hostPeerAddr netip.Addr
 	peerNS       string
-	// tag is the sandbox's, which every namespace this makes under the host's /run/netns carries.
+	// tag is the sandbox's, which every namespace this makes carries.
 	tag string
 }
 
@@ -501,7 +501,7 @@ func newRealWorkspaceNet(t *testing.T) (*realWorkspaceNet, bool) {
 	outside := "ws-outside-" + tag
 	n := &realWorkspaceNet{hostPeerAddr: netip.MustParseAddr("198.18.0.1"), peerNS: "ws-peer-" + tag, tag: tag}
 
-	// EACH NAME TAKEN AWAY ONLY ONCE THIS RUN HAS MADE IT, the namespaces' in the host's
+	// EACH NAME TAKEN AWAY ONLY ONCE THIS RUN HAS MADE IT, the namespaces' in the run's
 	// /run/netns among them: an add refused because the name is held fails, and leaves it.
 	made := func(gone []string, args ...string) {
 		t.Helper()
@@ -565,14 +565,26 @@ func newRealWorkspaceNet(t *testing.T) (*realWorkspaceNet, bool) {
 		t.Fatalf("install the guard: %v: %s", err, out)
 	}
 
+	var handles []string
+
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.Fields(line)
-		if strings.HasPrefix(line, "add rule inet billet_guard input ") && len(fields) > 2 &&
-			fields[len(fields)-2] == "handle" {
-			handle := fields[len(fields)-1]
-			t.Cleanup(func() { _ = run("nft", "delete", "rule", "inet", "billet_guard", "input", "handle", handle) }) //nolint:errcheck // this run's rule, if it is still there
+		if strings.HasPrefix(line, "add rule inet billet_guard input ") && len(fields) > 3 &&
+			fields[len(fields)-3] == "#" && fields[len(fields)-2] == "handle" {
+			handles = append(handles, fields[len(fields)-1])
 		}
 	}
+
+	// ITS ONE RULE, or it could not be taken away.
+	if len(handles) != 1 {
+		t.Fatalf("nft echoed %d handles for the guard's one rule: %s", len(handles), out)
+	}
+
+	t.Cleanup(func() {
+		if err := run("nft", "delete", "rule", "inet", "billet_guard", "input", "handle", handles[0]); err != nil {
+			t.Errorf("take away the guard's rule this test added: %v", err)
+		}
+	})
 
 	host := egress.NewHost(t.TempDir(), slog.Default())
 	t.Cleanup(host.Close)

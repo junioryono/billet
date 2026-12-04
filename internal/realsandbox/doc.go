@@ -38,7 +38,8 @@
 // The host must forward the uplink's traffic (its forward hook accepts it), as a node's host
 // role makes it; Docker's default FORWARD policy of DROP leaves a sandbox with no internet, and
 // its build refuses. A package's TestMain and init run in the outer run before any test,
-// outside what Unsandboxed reads, so they only call m.Run.
+// outside what Unsandboxed reads, so they do only what may run beside a node (e2e's pulls an
+// image), never what changes its network.
 //
 // Everything is named with its tag and removed by that name when the outer test ends,
 // whether the inner run passed, failed or was killed. Nothing here imports billet's

@@ -229,7 +229,13 @@ func TestRealSandboxCarriesItsOutcome(t *testing.T) {
 	case "skip":
 		t.Skipf("skipping inside %s, as asked", s.Name)
 	case "hang":
-		t.Logf("hanging inside %s, as asked", s.Name)
+		// A NAMESPACE NAMED INSIDE, which its run's own /run/netns holds, so the host never sees it.
+		named := "rs-hang-" + s.Tag()
+		if out, err := exec.CommandContext(t.Context(), "ip", "netns", "add", named).CombinedOutput(); err != nil {
+			t.Fatalf("name a namespace inside: %v: %s", err, out)
+		}
+
+		t.Logf("named %s, hanging inside %s, as asked", named, s.Name)
 		time.Sleep(time.Hour)
 	case "norecord":
 		// A CLEAN EXIT THAT RUNS NO CLEANUP, so nothing is recorded.
@@ -277,7 +283,7 @@ func TestRealSandboxCarriesEachOutcomeOut(t *testing.T) {
 		{"norecord", "^" + test + "$", "", "10m", false, []string{`(?m)^--- FAIL: ` + test + ` `, "recorded no outcome"}, nil},
 		// THE HANG REACHED, AND ENDED BY THE INNER RUN'S OWN TIMEOUT, not a start that failed.
 		{"hang", "^" + test + "$", "", "6m", false,
-			[]string{`(?m)^--- FAIL: ` + test + ` `, "hanging inside", "panic: test timed out"}, nil},
+			[]string{`(?m)^--- FAIL: ` + test + ` `, "named rs-hang-", "hanging inside", "panic: test timed out"}, nil},
 	} {
 		args := []string{"-test.run", tc.run, "-test.v", "-test.timeout", tc.timeout}
 		if tc.skip != "" {
@@ -312,7 +318,9 @@ func TestRealSandboxCarriesEachOutcomeOut(t *testing.T) {
 		}
 
 		// EACH PIECE GONE, by its own name: the namespace's pin, its /etc/netns, its chroot base,
-		// its leases, its host table and its uplink, named for its /30 from the tag's bytes.
+		// its staging directory, its leases, its host table and its uplink, named for its /30 from
+		// the tag's bytes and seen in what the outer run said it built, and what its run named
+		// inside never on the host's /run/netns.
 		name := string(match[1])
 		tag := strings.TrimPrefix(name, "billet-selftest-")
 
@@ -321,14 +329,17 @@ func TestRealSandboxCarriesEachOutcomeOut(t *testing.T) {
 			t.Fatalf("%s: the sandbox %s has no tag of three bytes", tc.what, name)
 		}
 
+		uplink := fmt.Sprintf("bsu%02x%02x", raw[0], raw[1]&0xfc)
+		if !strings.Contains(string(out), "building "+name+", its uplink "+uplink+" and its host table billet_selftest_"+tag) {
+			t.Errorf("%s: the outer run did not say it built %s with the uplink %s:\n%s", tc.what, name, uplink, out)
+		}
+
 		for _, path := range []string{filepath.Join(netnsRun, name), filepath.Join(netnsEtc, name), chrootBase(tag),
-			filepath.Join(config.DHCPLeaseDir, "bst"+tag)} {
+			stagePrefix + name, filepath.Join(config.DHCPLeaseDir, "bst"+tag), filepath.Join(netnsRun, "rs-hang-"+tag)} {
 			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("%s: %s is still there after its run, or that could not be told: %v", tc.what, path, err)
 			}
 		}
-
-		uplink := fmt.Sprintf("bsu%02x%02x", raw[0], raw[1]&0xfc)
 
 		links, err := exec.CommandContext(t.Context(), "ip", "-o", "link", "show").Output()
 		if err != nil || strings.Contains(string(links), " "+uplink+"@") || strings.Contains(string(links), " "+uplink+":") {
@@ -340,5 +351,27 @@ func TestRealSandboxCarriesEachOutcomeOut(t *testing.T) {
 			t.Errorf("%s: the table billet_selftest_%s is still there after its run, or that could not be told: %v",
 				tc.what, tag, err)
 		}
+	}
+}
+
+// AN UPLINK IS WAITED OUT BY ITS OWN INDEX: a later sandbox of the same range may make a link of
+// its name as soon as this one is gone, and that one is not this one still there.
+func TestAnUplinkIsWaitedOutByItsOwnIndex(t *testing.T) {
+	t.Parallel()
+
+	listing := "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536\n" +
+		"412: bsu1200@if3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n"
+
+	for _, tc := range []struct {
+		index string
+		want  bool
+	}{{"412", true}, {"398", false}, {"", true}} {
+		if got := uplinkListed(listing, "bsu1200", tc.index); got != tc.want {
+			t.Errorf("uplinkListed with index %q = %v, want %v", tc.index, got, tc.want)
+		}
+	}
+
+	if uplinkListed("413: bsu12000@if3: <UP>\n", "bsu1200", "") {
+		t.Error("a link whose name only begins with the uplink's was taken for it")
 	}
 }

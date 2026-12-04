@@ -45,7 +45,13 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 	imports := map[string]map[string]bool{}
 	fset := token.NewFileSet()
 
-	var found []string
+	var (
+		found []string
+		// unfollowed are the methods and package-level declarations, by what a finding calls
+		// them: the walk follows neither, so one that enters at all, directly or through a
+		// function that does, is a finding.
+		unfollowed = map[string]ast.Node{}
+	)
 
 	for _, path := range paths {
 		src, err := os.ReadFile(path)
@@ -69,9 +75,7 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 				switch {
 				case d.Body == nil:
 				case d.Recv != nil:
-					if mentionsEnter(d.Body, also) {
-						found = append(found, d.Name.Name+": is a method that enters, which the walk does not follow")
-					}
+					unfollowed[d.Name.Name+": is a method that enters, which the walk does not follow"] = d.Body
 				case funcs[d.Name.Name] != nil:
 					found = append(found, d.Name.Name+": is declared twice, and the walk reads one")
 				default:
@@ -79,10 +83,8 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 					imports[d.Name.Name] = pkgs
 				}
 			case *ast.GenDecl:
-				if mentionsEnter(d, also) {
-					found = append(found, fset.Position(d.Pos()).String()+": a package-level declaration enters, "+
-						"which the walk does not follow")
-				}
+				unfollowed[fset.Position(d.Pos()).String()+": a package-level declaration enters, which the walk does "+
+					"not follow"] = d
 			}
 		}
 	}
@@ -99,6 +101,12 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 
 	quiet := quietFuncs(calls, enters, imports)
 
+	for finding, node := range unfollowed {
+		if slices.ContainsFunc(calledIn(node), func(c string) bool { return c == "realsandbox.Enter" || enters[c] }) {
+			found = append(found, finding)
+		}
+	}
+
 	for name, fn := range funcs {
 		switch {
 		case enters[name]:
@@ -113,13 +121,6 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 	slices.Sort(found)
 
 	return found, nil
-}
-
-// mentionsEnter says node calls realsandbox.Enter, or a name in also, anywhere in it.
-func mentionsEnter(node ast.Node, also []string) bool {
-	return slices.ContainsFunc(calledIn(node), func(c string) bool {
-		return c == "realsandbox.Enter" || slices.Contains(also, c)
-	})
 }
 
 // importName is the name a file calls an import by.
@@ -209,6 +210,26 @@ func badEntry(fset *token.FileSet, fn *ast.FuncDecl, enters, quiet, pkgs map[str
 		})
 
 		return found
+	}
+
+	// NO JUMP: a goto could pass over the entry, and the body after it would run in the outer run.
+	jumps := false
+
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.LabeledStmt:
+			jumps = true
+		case *ast.BranchStmt:
+			jumps = jumps || n.Tok == token.GOTO
+		}
+
+		return !jumps
+	})
+
+	if jumps {
+		return "uses a goto or a label, which could pass over its entry"
 	}
 
 	stmts := fn.Body.List
@@ -323,6 +344,11 @@ func enteredOK(s ast.Stmt, enters map[string]bool) string {
 	}
 
 	if _, isIdent := call.Args[0].(*ast.Ident); !isIdent {
+		return ""
+	}
+
+	// EVERY OPERAND A NAME: an index or a field is evaluated before the entry, in the outer run.
+	if slices.ContainsFunc(assign.Lhs, func(e ast.Expr) bool { _, isIdent := e.(*ast.Ident); return !isIdent }) {
 		return ""
 	}
 
