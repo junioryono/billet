@@ -368,7 +368,7 @@ func TestATokenSeenPastItsDeadlineIsNotTaken(t *testing.T) {
 	t.Parallel()
 
 	g := aGuest()
-	g.tokenAt, g.step = time.Nanosecond, 0
+	g.tokenAt, g.step, g.clock = time.Nanosecond, 0, time.Nanosecond
 
 	steps := g.steps()
 	held := steps.TokenHeld
