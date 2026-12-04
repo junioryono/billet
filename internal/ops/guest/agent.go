@@ -587,6 +587,27 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return nil
 	}
 
+	// A START A SETTLE ENDS AS IT RUNS (#1463), wherever it ends once admitted, answers done, its
+	// unit active: the settle took it for an agent starting and owes its start, which a refused
+	// removal's reload gives, and a failed unit never could be given.
+	if err := startAdmitted(ctx, env, c, ticket, *restart != ""); err != nil {
+		if endedBySettle(ctx, settledMarker) {
+			_, _ = fmt.Fprintf(env.Stdout, "this start was ended by a settle for its VM's stop (%v); a refused "+
+				"removal starts the agent\n", err)
+
+			return nil
+		}
+
+		return err
+	}
+
+	return nil
+}
+
+// startAdmitted is the start the settle's marker let go on, under the start's lock: the account
+// and its directory, the running check, and every attempt.
+func startAdmitted(ctx context.Context, env cli.Env, c agentStartConfig, ticket agentRestart, restarting bool) error {
+
 	account, err := agentAccount(c.user)
 	if err != nil {
 		return err
@@ -624,7 +645,7 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 
 		// AN EXIT ITS OWNER CHOSE AS IT WAITED stands: its session gone, its end is recorded.
 		if err == nil && !running && ticket.Attempt != "" {
-			if err := ownerChose(c.state, ticket.Attempt); err != nil {
+			if err := ownerChose(ctx, c.state, ticket.Attempt); err != nil {
 				return err
 			}
 		}
@@ -635,7 +656,7 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 			_, _ = fmt.Fprintln(env.Stdout, "the agent's session is already running")
 
 			// A RESTART THAT FOUND A SESSION started nothing: its supervisor is told so.
-			if *restart != "" {
+			if restarting {
 				return errors.New("the agent's session is still there, so its restart started nothing")
 			}
 		}
@@ -687,16 +708,6 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	}, func(attempt string) (agentExit, error) {
 		return awaitAgentExit(ctx, c.state, attempt, agentEndWait)
 	}, env.Stderr); err != nil {
-		// A START A SETTLE ENDED AS IT RAN (#1463) answers done, its unit active: the settle took it
-		// for an agent starting and owes its start, which a refused removal's reload gives, and a
-		// failed unit never could be given.
-		if endedBySettle(ctx, settledMarker) {
-			_, _ = fmt.Fprintf(env.Stdout, "this start was ended by a settle for its VM's stop (%v); a refused "+
-				"removal starts the agent\n", err)
-
-			return nil
-		}
-
 		return err
 	}
 
@@ -989,6 +1000,16 @@ func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) 
 		}
 	}
 
+	// A SETTLE'S RESTART OF A BEGIN WHOSE AGENT NEVER RAN (#1463), the settle having ended its start
+	// before any hook of the agent's recorded anything, begins as its request says, a scheduled
+	// run's prompt and all: the agent was never asked it. A record that cannot be looked up may be
+	// one, and a prompt is never asked twice.
+	if r.Settle && r.Attempt != "" && c.conversation != "" && c.prompt != "" && !c.resume {
+		if _, err := os.Lstat(filepath.Join(c.state, recordName(r.Attempt))); errors.Is(err, os.ErrNotExist) {
+			return c, r, nil
+		}
+	}
+
 	switch {
 	case c.conversation == "" && r.Settle:
 		c.prompt = ""
@@ -1103,9 +1124,10 @@ func endedBySettle(ctx context.Context, marker string) bool {
 }
 
 // ownerChose refuses a settle's restart of attempt whose agent its owner exited, as its command
-// recorded in state, or whose end cannot be read, which may say so.
-func ownerChose(state, attempt string) error {
-	end, err := readAgentExit(state, attempt)
+// recorded in state, or whose end cannot be read, which may say so: waited for, bounded, since a
+// pane goes before its command has recorded how its agent ended.
+func ownerChose(ctx context.Context, state, attempt string) error {
+	end, err := awaitAgentExit(ctx, state, attempt, agentEndWait)
 
 	switch {
 	case errors.Is(err, os.ErrNotExist):

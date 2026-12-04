@@ -536,7 +536,7 @@ func TestARestartASettleHeldBackIsAskedAgainUncharged(t *testing.T) {
 		// answers is the start answering its request held, garbles it answering what cannot be read;
 		// settles a settle's marker left holding, signals a settle's note that it signalled the unit;
 		// stale an answer left from an earlier request.
-		answers, garbles, settles, signals, stale bool
+		answers, garbles, settles, signals, stale, signalsAfter bool
 		// reloads is how many reloads the supervisor asks over the case, charged how many restarts.
 		reloads, charged int
 	}{
@@ -548,6 +548,8 @@ func TestARestartASettleHeldBackIsAskedAgainUncharged(t *testing.T) {
 		"an answer that cannot be read": {garbles: true, reloads: 2, charged: 1},
 		// A SETTLE THAT SIGNALLED THE UNIT AS THE START RAN may have ended it before it could answer.
 		"a settle that signalled as it ran": {signals: true, reloads: 2, charged: 1},
+		// A SETTLE THAT SIGNALLED ONCE THE RELOAD HAD ANSWERED cut nothing of it short.
+		"a settle that signalled after it answered": {signalsAfter: true, reloads: 2, charged: 2},
 		// AN ANSWER LEFT FROM AN EARLIER REQUEST never stands for this one, whatever it says.
 		"an answer left from before": {stale: true, reloads: 2, charged: 2},
 	} {
@@ -602,10 +604,25 @@ func TestARestartASettleHeldBackIsAskedAgainUncharged(t *testing.T) {
 				}
 
 				sv.ended(t, &agentExit{Code: 1})
-				sv.ticks(t.Context(), 4)
 
-				if got := sv.reloaded(); len(got) != 1 {
-					t.Fatalf("the restart was asked %d times before the settle, want once", len(got))
+				// THE FIRST RESTART, ASKED ONCE ITS BACK-OFF HAS PASSED: its reload answers at once.
+				for len(sv.reloaded()) == 0 {
+					sv.s.step(t.Context())
+					time.Sleep(superviseEvery)
+				}
+
+				if c.signalsAfter {
+					time.Sleep(time.Millisecond)
+
+					if err := writeRootRecord(sv.s.settleNote, agentSettleEnded{At: time.Now().UTC()}); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				sv.ticks(t.Context(), 1)
+
+				if got := sv.reloaded(); len(got) != 1 && !(len(got) == 2 && !c.settles) {
+					t.Fatalf("the restart was asked %d times before the settle", len(got))
 				}
 
 				// UNDER THE SETTLE nothing more is asked, and the restart stays pending.
@@ -645,15 +662,24 @@ func TestARestartASettleHeldBackIsAskedAgainUncharged(t *testing.T) {
 func TestAStopASettleNamedIsTheSettlesHoweverLateItIsSeen(t *testing.T) {
 	t.Parallel()
 
-	for name, named := range map[string]bool{"named by the settle": true, "named by nothing": false} {
+	for name, c := range map[string]struct{ named, stopped bool }{
+		"named by the settle": {named: true}, "named by nothing": {},
+		// A PERSON'S STOP OF THE UNIT within the settle's window is never the settle's.
+		"named, the unit stopped": {named: true, stopped: true},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
+			named := c.named && !c.stopped
+
 			synctest.Test(t, func(t *testing.T) {
 				sv := newSupervised(t)
+				if c.stopped {
+					sv.state = unitInactive
+				}
 				a := sv.ended(t, nil)
 
-				if named {
+				if c.named {
 					if err := writeRootRecord(sv.s.settleNote, agentSettleEnded{At: time.Now().UTC()}); err != nil {
 						t.Fatal(err)
 					}
@@ -1432,8 +1458,8 @@ func TestARestartsStartActsOnlyOnTheAttemptItsSupervisorJudged(t *testing.T) {
 	restartFile := filepath.Join(filepath.Dir(c.state), "agent-restart")
 	yes := func(os.FileInfo) bool { return true }
 
-	begin := agentStartConfig{attempt: c.attempt, conversation: conversation, prompt: "Fix the flaky test.",
-		permissionMode: "acceptEdits"}
+	begin := agentStartConfig{attempt: c.attempt, state: c.state, conversation: conversation,
+		prompt: "Fix the flaky test.", permissionMode: "acceptEdits"}
 
 	if _, _, err := restartOf(begin, restartFile, yes); err == nil {
 		t.Error("a restart nobody asked was taken")
@@ -1465,7 +1491,12 @@ func TestARestartsStartActsOnlyOnTheAttemptItsSupervisorJudged(t *testing.T) {
 	}
 
 	// A SETTLE'S RESTART (#1463) of a start that named no conversation starts as its request says,
-	// its own conversation as before, never asked a prompt; one that named one is resumed.
+	// its own conversation as before, never asked a prompt; one that named one, whose agent ran, is
+	// resumed.
+	if err := writeAgentState(c.state, "working", a, hook("UserPromptSubmit", conversation), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := writeRootRecord(restartFile, agentRestart{Attempt: a.id, Request: strings.Repeat("ab", 16),
 		Settle: true}); err != nil {
 		t.Fatal(err)
@@ -1490,7 +1521,7 @@ func TestARestartsStartActsOnlyOnTheAttemptItsSupervisorJudged(t *testing.T) {
 	}
 
 	// THE START TAKES IT UNDER ITS OWN LOCK, before it asks whether a session runs.
-	body := bodyOf(t, "agent.go", "func agentStart(")
+	body := agentStartBody(t)
 	lock, restart, running := strings.Index(body, "lockAgentStart(ctx, c.attempt)"),
 		strings.Index(body, "c, ticket, err = restartOf(c, *restart, startRoots)"), strings.Index(body,
 			"agentRunning(ctx, c, account")

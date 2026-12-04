@@ -550,9 +550,9 @@ func TestTheAgentsStartScattersItsPIDFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, body, found := strings.Cut(string(raw), "\nfunc agentStart(")
+	_, body, found := strings.Cut(string(raw), "\nfunc startAdmitted(")
 	if !found {
-		t.Fatal("agent.go has no agentStart")
+		t.Fatal("agent.go has no startAdmitted")
 	}
 
 	body, _, _ = strings.Cut(body, "\n}\n")

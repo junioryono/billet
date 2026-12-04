@@ -14,8 +14,8 @@ import (
 	"github.com/junioryono/billet/internal/guestcheckout"
 )
 
-// silent is a reload's start that records nothing.
-var silent = &agentExit{Code: -1}
+// silent is a reload's start that records nothing, and garbled one whose end cannot be read.
+var silent, garbled = &agentExit{Code: -1}, &agentExit{Code: -2}
 
 // settled is an agentSettle over a served agent, its unit in the states states answers in turn
 // (the last repeated), its reloads counted, each answering reloadErr after doing what onReload
@@ -109,6 +109,9 @@ func TestASettlesStartAgainIsByItsUnitsState(t *testing.T) {
 		// AN EXIT ITS OWNER CHOSE AS SOON AS IT STARTED AGAIN is the owner's, never a handover.
 		"exited once it started again": {states: []string{unitActive}, begun: true, onReload: exited,
 			notEnded: true, reloads: 1},
+		// A RELOAD WHOSE NEW ATTEMPT'S END CANNOT BE READ is could-not-tell, and stays owed.
+		"a reload whose end is unread": {states: []string{unitActive}, begun: true, onReload: garbled,
+			reloads: 1},
 		// A RELOAD THAT ANSWERED WITH NO NEW ATTEMPT is no start anybody saw.
 		"a reload that recorded no attempt": {states: []string{unitActive}, begun: true, onReload: silent,
 			reloads: 1},
@@ -158,6 +161,14 @@ func settleCase(t *testing.T, states []string, begun bool, end0, onReload *agent
 
 			switch c.onReload {
 			case silent:
+			case garbled:
+				st.onReload = func() {
+					a := started(t, st.c)
+					if err := os.WriteFile(filepath.Join(st.c.state, "exit."+a.id+".json"), []byte("{"),
+						0o600); err != nil {
+						t.Error(err)
+					}
+				}
 			case nil:
 				// THE RELOAD'S START RECORDS ITS ATTEMPT, as the real one does, where it is not refused.
 				if c.reloadErr == nil {
@@ -300,7 +311,7 @@ func TestTheCheckoutsServiceSettlesByTheAttempt(t *testing.T) {
 func TestARestartHeldBackBySettleSaysSo(t *testing.T) {
 	t.Parallel()
 
-	body := bodyOf(t, "agent.go", "func agentStart(")
+	body := agentStartBody(t)
 
 	lock, hold, held, answered := strings.Index(body, "lockAgentStart(ctx, c.attempt)"),
 		strings.Index(body, `guestcheckout.HoldStart(settledMarker, time.Now, *restart == "")`),
@@ -389,6 +400,26 @@ func TestASettlesRestartNeverUndoesAnExit(t *testing.T) {
 		t.Error("a settle's restart naming no attempt acted while one is recorded")
 	}
 
+	// A BEGIN WHOSE AGENT NEVER RAN, no hook of its recording anything, is begun again with its
+	// prompt; one whose hooks recorded anything is resumed, never asked it twice.
+	if err := writeRootRecord(ticket, agentRestart{Attempt: a.id, Request: request, Settle: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, _, err := restartOf(begin, ticket, c.rootOnly); err != nil || got.resume || got.prompt != begin.prompt {
+		t.Errorf("a settle's restart of a begin whose agent never ran is %+v (%v), want it begun with its prompt",
+			got, err)
+	}
+
+	if err := writeAgentState(c.state, "working", a, hook("UserPromptSubmit", conversation), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, _, err := restartOf(begin, ticket, c.rootOnly); err != nil || !got.resume || got.prompt != "" {
+		t.Errorf("a settle's restart of a begin whose agent ran is %+v (%v), want its resume, never its prompt",
+			got, err)
+	}
+
 	for name, c2 := range map[string]struct {
 		end  []byte
 		acts bool
@@ -457,7 +488,7 @@ func TestASettlesRestartWaitsOutAnEndingSession(t *testing.T) {
 		}
 	})
 
-	body := bodyOf(t, "agent.go", "func agentStart(")
+	body := agentStartBody(t)
 	if !strings.Contains(body, "if ticket.Settle {\n\t\trunning, err = settleWaits(") {
 		t.Error("a settle's restart does not wait out the session its settle ended")
 	}
@@ -489,7 +520,7 @@ func TestAStartASettleEndedIsTheSettles(t *testing.T) {
 		t.Error("a start a settle ended was not taken as the settle's")
 	}
 
-	body := bodyOf(t, "agent.go", "func agentStart(")
+	body := agentStartBody(t)
 	if !strings.Contains(body, "if endedBySettle(ctx, settledMarker) {") {
 		t.Error("the start never asks whether a settle ended it")
 	}
@@ -500,11 +531,28 @@ func TestAStartASettleEndedIsTheSettles(t *testing.T) {
 func TestAnExitChosenAsTheRestartWaitedStands(t *testing.T) {
 	t.Parallel()
 
+	synctest.Test(t, func(t *testing.T) { testAnExitChosenAsTheRestartWaitedStands(t) })
+}
+
+func testAnExitChosenAsTheRestartWaitedStands(t *testing.T) {
 	c := served(t)
 	a := started(t, c)
 
-	if err := ownerChose(c.state, a.id); err != nil {
+	if err := ownerChose(t.Context(), c.state, a.id); err != nil {
 		t.Errorf("no end recorded: %v, want the restart to go on", err)
+	}
+
+	// AN EXIT RECORDED A MOMENT AFTER ITS PANE WENT is still its owner's.
+	go func() {
+		time.Sleep(time.Second)
+
+		if err := writeAgentExit(c.state, agentExit{Attempt: a.id}); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	if err := ownerChose(t.Context(), c.state, a.id); err == nil {
+		t.Error("an exit its owner chose, recorded after its pane went, was undone")
 	}
 
 	for name, c2 := range map[string]struct {
@@ -519,14 +567,14 @@ func TestAnExitChosenAsTheRestartWaitedStands(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := ownerChose(c.state, a.id); (err != nil) != c2.stand {
+		if err := ownerChose(t.Context(), c.state, a.id); (err != nil) != c2.stand {
 			t.Errorf("%s: %v, want it to stand %t", name, err, c2.stand)
 		}
 	}
 
-	body := bodyOf(t, "agent.go", "func agentStart(")
+	body := agentStartBody(t)
 	if wait, chose := strings.Index(body, "running, err = settleWaits("),
-		strings.Index(body, "ownerChose(c.state, ticket.Attempt)"); wait < 0 || chose < wait {
+		strings.Index(body, "ownerChose(ctx, c.state, ticket.Attempt)"); wait < 0 || chose < wait {
 		t.Errorf("the restart reads its owner's exit at %d, before its wait at %d", chose, wait)
 	}
 }
@@ -565,4 +613,11 @@ func TestAWaitsBoundHoldsItsQuestions(t *testing.T) {
 				time.Since(began), unitSettleBound)
 		}
 	})
+}
+
+// agentStartBody is the agent's start as it runs: agentStart, then the start it admitted.
+func agentStartBody(t *testing.T) string {
+	t.Helper()
+
+	return bodyOf(t, "agent.go", "func agentStart(") + bodyOf(t, "agent.go", "func startAdmitted(")
 }
