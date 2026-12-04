@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/metrics"
 	"github.com/junioryono/billet/internal/thinpool"
 	"github.com/junioryono/billet/internal/thinroot"
@@ -80,21 +81,25 @@ func (n *Node) RootPoolMetrics() MetricsSource {
 	return MetricsSource{
 		name:     "rootpool",
 		families: rootPoolFamilies,
-		read: rootPoolSnapshot(func() (poolStatus, bool, error) {
-			if cfg.Node.Firecracker == nil || cfg.Node.Firecracker.RootPool == nil {
-				return nil, false, nil
-			}
-
-			rp := cfg.Node.Firecracker.RootPool
-
-			pool, err := thinpool.New(thinpool.PoolName, rp.Metadata, rp.Data, thinpool.Exec)
-			if err != nil {
-				return nil, true, err
-			}
-
-			return recordedPool{Pool: pool, dir: cfg.Node.StateDir}, true, nil
-		}),
+		read:     rootPoolSnapshot(func() (poolStatus, bool, error) { return configuredRootPool(cfg, thinpool.Exec) }),
 	}
+}
+
+// configuredRootPool is the pool cfg configures, run through run, with the node's
+// registry under its state directory to prove it by; none when it configures none.
+func configuredRootPool(cfg *config.Config, run thinpool.Runner) (poolStatus, bool, error) {
+	if cfg.Node.Firecracker == nil || cfg.Node.Firecracker.RootPool == nil {
+		return nil, false, nil
+	}
+
+	rp := cfg.Node.Firecracker.RootPool
+
+	pool, err := thinpool.New(thinpool.PoolName, rp.Metadata, rp.Data, run)
+	if err != nil {
+		return nil, true, err
+	}
+
+	return recordedPool{Pool: pool, dir: cfg.Node.StateDir}, true, nil
 }
 
 // rootPoolSnapshot reads the pool open answers, if there is one.

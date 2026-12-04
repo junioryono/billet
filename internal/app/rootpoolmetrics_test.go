@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/thinpool"
 )
 
@@ -281,5 +282,67 @@ func TestARecordedVolumeProvesTheRootPool(t *testing.T) {
 	unreadable := recordedPool{Pool: pool(volume.ID).Pool, dir: filepath.Join(dir, "missing")}
 	if held, err := unreadable.HoldsARecordedVolume(t.Context()); held || err == nil {
 		t.Errorf("a registry that cannot be read answered %v, %v", held, err)
+	}
+}
+
+// THE NODE'S SOURCE READS THE POOL IT CONFIGURES with the registry under its own state
+// directory, where a live recorded volume proves the pool and a discarded one alone
+// does not.
+func TestTheRootPoolSourceProvesThePoolByTheNodesRegistry(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	reg, err := thinpool.OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reg.RecordOrigin("billet-origin", "ubuntu-2404-x64@g1"); err != nil {
+		t.Fatal(err)
+	}
+
+	volume, err := reg.Reserve("billet-0123456789abcdef0123456789abcdef", "billet-origin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(_ context.Context, bin string, args ...string) ([]byte, error) {
+		switch {
+		case bin == "dmsetup" && args[0] == "table" && args[1] == volume.Name:
+			return fmt.Appendf(nil, "0 2048 thin 252:0 %d\n", volume.ID), nil
+		case bin == "dmsetup" && args[0] == "info":
+			return []byte("252:0\n"), nil
+		}
+
+		return nil, fmt.Errorf("the fake runner does not answer %s %v", bin, args)
+	}
+
+	cfg := &config.Config{Node: &config.NodeConfig{StateDir: dir, Firecracker: &config.FirecrackerConfig{
+		RootPool: &config.RootPoolConfig{Metadata: "/dev/disk/by-partlabel/billet-thin-meta",
+			Data: "/dev/disk/by-partlabel/billet-thin-data", FillLimitPercent: 85},
+	}}}
+
+	pool, ok, err := configuredRootPool(cfg, run)
+	if err != nil || !ok {
+		t.Fatalf("the configured pool answered %v, %v", ok, err)
+	}
+
+	if held, err := pool.HoldsARecordedVolume(t.Context()); err != nil || !held {
+		t.Errorf("the configured pool, under the node's own recorded volume, answered %v, %v", held, err)
+	}
+
+	// DISCARDED, IT PROVES NOTHING.
+	if err := reg.MarkDiscarded(volume.Name); err != nil {
+		t.Fatal(err)
+	}
+
+	if held, err := pool.HoldsARecordedVolume(t.Context()); held || err != nil {
+		t.Errorf("a pool whose only recorded volume is discarded answered %v, %v", held, err)
+	}
+
+	if _, ok, err := configuredRootPool(&config.Config{Node: &config.NodeConfig{StateDir: dir,
+		Firecracker: &config.FirecrackerConfig{}}}, run); ok || err != nil {
+		t.Errorf("a node configuring no pool answered %v, %v", ok, err)
 	}
 }

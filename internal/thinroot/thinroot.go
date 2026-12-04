@@ -523,6 +523,10 @@ func (d *Disk) PurgeTrash(ctx context.Context) (int, error) {
 	return purged + removed, errors.Join(reopenErr, removeErr, err)
 }
 
+// WaitPurges waits for every purge a discard started to return: what a caller that
+// must see the pool settled, such as a test about to take its pool down, waits on.
+func (d *Disk) WaitPurges() { d.passes.Wait() }
+
 // kickPurge starts a purge of the pool's volumes off the caller's path, so a guest's
 // blocks come back to the pool once it is torn down rather than at the node's next
 // sweep. It returns at once when a pass already runs, which goes round again for it;

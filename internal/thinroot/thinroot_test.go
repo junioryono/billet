@@ -2301,14 +2301,21 @@ func TestADiscardStartsAPurgeOffItsCallersPath(t *testing.T) {
 
 	discarded := make(chan error, 1)
 
-	caller.Go(func() { discarded <- h.disk.DiscardRoot(t.Context(), nameA) })
+	// THE DISCARD'S OWN CONTEXT, cancelled once it returns: the purge it started is
+	// detached from it, and still removes the volume.
+	discardCtx, cancelDiscard := context.WithCancel(t.Context())
+
+	caller.Go(func() { discarded <- h.disk.DiscardRoot(discardCtx, nameA) })
 
 	select {
 	case err := <-discarded:
+		cancelDiscard()
+
 		if err != nil {
 			t.Fatal(err)
 		}
 	case <-time.After(10 * time.Second):
+		cancelDiscard()
 		t.Fatal("the discard waited for the purge it started")
 	}
 
@@ -2448,6 +2455,7 @@ func TestAPurgeWaitsForAnotherProcesssPurge(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan result, 1)
+	starts := h.disk.passStarts.Load()
 
 	var worker sync.WaitGroup
 
@@ -2487,6 +2495,12 @@ func TestAPurgeWaitsForAnotherProcesssPurge(t *testing.T) {
 	case r := <-done:
 		if r.removed != 2 || r.err != nil {
 			t.Fatalf("the pass that waited removed %d (%v), want both volumes", r.removed, r.err)
+		}
+
+		// ONE PASS, which waited, never one that went round again and again on a lock it
+		// could not take.
+		if passes := h.disk.passStarts.Load() - starts; passes != 1 {
+			t.Errorf("the purge that waited for the lock ran %d passes, want 1", passes)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("a purge never took the purge lock once it was free")
@@ -2742,9 +2756,28 @@ func TestThePurgeLockIsARegularFile(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if release, err := h.disk.purgeLock(t.Context(), true); err == nil {
+			release, err := h.disk.purgeLock(t.Context(), true)
+			if err == nil {
 				release()
 				t.Fatalf("the purge was locked through %s", name)
+			}
+
+			if !strings.Contains(err.Error(), "open the purge lock") {
+				t.Errorf("the purge lock over %s was refused by something other than its open: %v", name, err)
+			}
+
+			// NOTHING LOCKED THROUGH IT: the link's target is free to lock.
+			if target := filepath.Join(h.dir, "elsewhere"); name == "a link" {
+				f, err := os.Open(target)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				defer func() { _ = f.Close() }()
+
+				if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+					t.Errorf("the link's target is locked: %v", err)
+				}
 			}
 		})
 	}
@@ -2837,8 +2870,9 @@ func TestATrimYieldsToAHostStarvedForIO(t *testing.T) {
 
 				// OUT OF SPACE AT THE PACING READ ALONE, room again by the chunk's own
 				// judgement: only the pacing read can have marked the guest.
+				// UNDER THE FILL LIMIT, so only its being out of space can skip the wait.
 				h.host.statuses = []string{
-					"0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown " +
+					"0 2097152 thin-pool 1 10/4096 13000000/16384000 - out_of_data_space discard_passdown " +
 						"error_if_no_space - 1024",
 					"0 2097152 thin-pool 1 10/4096 13000000/16384000 - rw discard_passdown error_if_no_space - 1024",
 				}
@@ -3019,5 +3053,29 @@ func TestAnOwedMarkThatFailsStillAnswersTheMarksMadeBefore(t *testing.T) {
 	lost, err := h.disk.LostWrites(t.Context())
 	if !errors.Is(err, errUnmarked) || !slices.Contains(lost, nameA) {
 		t.Errorf("a poll whose owed mark failed answered %v, %v; want %s with the failure", lost, err, nameA)
+	}
+}
+
+// A DISK FROM New PURGES ON A DISCARD, PACED BY THE HOST'S IO: the production defaults
+// the harness turns off for its own tests.
+func TestADiskFromNewPurgesOnADiscardPacedByTheHostsIO(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	pool, err := thinpool.New("billet-roots", "/dev/disk/by-partlabel/billet-thin-meta",
+		"/dev/disk/by-partlabel/billet-thin-data", h.host.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	disk, err := New(slog.New(slog.DiscardHandler), h.store, pool, t.TempDir(), testPrefix, 85)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !disk.autoPurge || disk.ioPressure == nil || disk.pause == nil {
+		t.Errorf("a disk from New purges on a discard %v, reads IO pressure %v, pauses %v; want all",
+			disk.autoPurge, disk.ioPressure != nil, disk.pause != nil)
 	}
 }

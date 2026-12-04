@@ -217,6 +217,11 @@ func TestARealThinRoot(t *testing.T) {
 	// discarded, then the origin no volume reads.
 	disk.passes.Wait()
 
+	// THE DISCARDS' OWN PURGES REMOVED THE VOLUMES, before any sweep.
+	if reg, err := thinpool.OpenRegistry(disk.dir); err != nil || len(reg.Volumes()) != 0 {
+		t.Errorf("after the discards' purges the registry holds %v (%v)", reg, err)
+	}
+
 	if _, err := disk.PurgeTrash(ctx); err != nil {
 		t.Fatalf("the disk's PurgeTrash: %v", err)
 	}
