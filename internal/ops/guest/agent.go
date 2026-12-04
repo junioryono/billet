@@ -618,7 +618,7 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// grace.
 	running, err := agentRunning(ctx, c, account, environment)
 	if ticket.Settle {
-		running, err = settleWaits(ctx, running, err, agentEndWait, func() (bool, error) {
+		running, err = settleWaits(ctx, running, err, func() (bool, error) {
 			return agentRunning(ctx, c, account, environment)
 		})
 	}
@@ -1071,12 +1071,10 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (string, err
 }
 
 // settleWaits asks running again, every agentWatchEvery, while it answers a session that runs,
-// for at most wait and within ctx, from what was first answered: a settle's restart waits out the
-// session its settle ended.
-func settleWaits(ctx context.Context, running bool, err error, wait time.Duration,
-	ask func() (bool, error),
-) (bool, error) {
-	deadline := time.Now().Add(wait)
+// for at most agentEndWait and within ctx, from what was first answered: a settle's restart waits
+// out the session its settle ended, past the agent's command's own grace.
+func settleWaits(ctx context.Context, running bool, err error, ask func() (bool, error)) (bool, error) {
+	deadline := time.Now().Add(agentEndWait)
 
 	tick := time.NewTicker(agentWatchEvery)
 	defer tick.Stop()

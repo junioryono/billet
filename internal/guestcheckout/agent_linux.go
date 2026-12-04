@@ -118,7 +118,7 @@ func (a SystemdAgent) End(ctx context.Context) error {
 	// take a stop it saw late for its owner's: a name that could not be written changes nothing
 	// of the settle, whose end and sync come first.
 	if !none && a.Ending != nil {
-		_ = a.Ending()
+		_ = a.Ending() //nolint:errcheck // best effort: the settle's end and sync never wait on its supervisor's word
 	}
 
 	// THE WHOLE CGROUP, the tmux server and every agent it holds: each is told to end, and

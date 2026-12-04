@@ -409,20 +409,20 @@ func TestASettlesRestartWaitsOutAnEndingSession(t *testing.T) {
 		asks := 0
 		ending := func() (bool, error) { asks++; return asks < 4, nil }
 
-		if running, err := settleWaits(t.Context(), true, nil, agentEndWait, ending); err != nil || running {
+		if running, err := settleWaits(t.Context(), true, nil, ending); err != nil || running {
 			t.Errorf("a session that ends within the bound answered running %t (%v), want ended", running, err)
 		}
 
 		began := time.Now()
 		stays := func() (bool, error) { return true, nil }
 
-		if running, err := settleWaits(t.Context(), true, nil, agentEndWait, stays); err != nil || !running ||
+		if running, err := settleWaits(t.Context(), true, nil, stays); err != nil || !running ||
 			time.Since(began) < agentEndWait {
 			t.Errorf("a session that stays answered running %t (%v) after %v, want running once %v passed",
 				running, err, time.Since(began), agentEndWait)
 		}
 
-		if running, err := settleWaits(t.Context(), false, nil, agentEndWait, stays); err != nil || running {
+		if running, err := settleWaits(t.Context(), false, nil, stays); err != nil || running {
 			t.Errorf("no session answered running %t (%v), want none, never asked again", running, err)
 		}
 	})
