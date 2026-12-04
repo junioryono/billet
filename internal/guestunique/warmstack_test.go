@@ -1,0 +1,382 @@
+package guestunique
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/guesthold"
+)
+
+const (
+	dbID    = "1111111111111111111111111111111111111111111111111111111111111111"
+	cacheID = "2222222222222222222222222222222222222222222222222222222222222222"
+	stackAt = "/var/lib/billet/golden-stack.json"
+)
+
+// warmContainerAt is a container a fake dockerd holds: its labels, whether it runs, its
+// init's pid and its health.
+type warmContainerAt struct {
+	project, service string
+	running          bool
+	pid              int
+	health           string
+}
+
+// aWarmGuest is aGuest running an application's warm stack: dockerd and containerd, a db
+// container whose process is restarted at a fork and a cache whose process is kept, and a
+// fake dockerd that restarts a container as the real one was measured to, with a new
+// init and a new shim.
+type aWarmGuest struct {
+	*aGuest
+
+	wmu        sync.Mutex
+	containers map[string]*warmContainerAt
+	nextPid    int
+	restarts   []string
+	// healthAfter is what a restarted container's health reads; golden leaves a process
+	// of the golden's in a restarted container's scope.
+	healthAfter string
+	golden      bool
+	events      []string
+}
+
+// procWith is a process's /proc stat with its parent and its start.
+func procWith(pid, ppid int, start uint64) string {
+	fields := strings.Fields(stat(pid, start))
+	// THE PID, THE NAME'S THREE WORDS ("(a) (b c)"), THE STATE, THEN THE PARENT.
+	fields[5] = strconv.Itoa(ppid)
+
+	return strings.Join(fields, " ") + "\n"
+}
+
+// put places a process with a parent in a cgroup, replacing what the cgroup held when
+// replace says so.
+func (g *aWarmGuest) put(t *testing.T, group string, pid, ppid int, start uint64, replace bool) {
+	t.Helper()
+
+	dir := g.b.path(cgroupRoot + "/" + group)
+	g.cgroup(t, group)
+
+	procs := []byte(nil)
+
+	if !replace {
+		var err error
+
+		procs, err = os.ReadFile(filepath.Join(dir, "cgroup.procs"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := errors.Join(
+		os.WriteFile(filepath.Join(dir, "cgroup.procs"), append(procs, []byte(strconv.Itoa(pid)+"\n")...), 0o644),
+		os.MkdirAll(g.b.path("/proc/"+strconv.Itoa(pid)), 0o755),
+		os.WriteFile(g.b.path("/proc/"+strconv.Itoa(pid)+"/stat"), []byte(procWith(pid, ppid, start)), 0o644),
+	); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// drop removes a process from a cgroup.
+func (g *aWarmGuest) drop(t *testing.T, group string, pid int) {
+	t.Helper()
+
+	path := g.b.path(cgroupRoot + "/" + group + "/cgroup.procs")
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lines := slices.DeleteFunc(strings.Fields(string(raw)), func(l string) bool { return l == strconv.Itoa(pid) })
+
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (g *aWarmGuest) now(t *testing.T) uint64 {
+	t.Helper()
+
+	ticks, err := g.b.uptimeTicks()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return ticks
+}
+
+func newWarmGuest(t *testing.T) *aWarmGuest {
+	t.Helper()
+
+	g := &aWarmGuest{aGuest: newGuest(t), nextPid: 600, healthAfter: "healthy"}
+
+	// THE GOLDEN'S: containerd's two shims, one a container each, and each container's init
+	// in its scope, all started long before any mark.
+	g.cgroup(t, dockerService)
+	g.put(t, containerdService, 510, 1, 60, true)
+	g.put(t, containerdService, 511, 1, 60, false)
+	g.put(t, scopeOf(dbID), 520, 510, 70, true)
+	g.put(t, scopeOf(cacheID), 521, 511, 70, true)
+
+	g.containers = map[string]*warmContainerAt{
+		dbID:    {project: "app", service: "db", running: true, pid: 520, health: "healthy"},
+		cacheID: {project: "app", service: "cache", running: true, pid: 521, health: "none"},
+	}
+
+	record := `{"project":"app","services":{"db":{"containers":["` + dbID + `"]},` +
+		`"cache":{"containers":["` + cacheID + `"],"keep_process":true}}}`
+	if err := errors.Join(os.MkdirAll(filepath.Dir(g.b.path(stackAt)), 0o700),
+		os.WriteFile(g.b.path(stackAt), []byte(record), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+
+	running := g.b.running
+	g.b.running = func(ctx context.Context) ([]string, error) {
+		names, err := running(ctx)
+
+		return append(names, dockerService, containerdService, scopeOf(dbID), scopeOf(cacheID)), err
+	}
+
+	output := g.b.output
+	g.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
+		line := strings.Join(append([]string{name}, args...), " ")
+
+		switch {
+		case name == "docker" && args[0] == "inspect":
+			return g.inspect(args[5:]), nil
+		case name == "docker" && args[0] == "restart":
+			g.restart(t, args[3:])
+
+			return "", nil
+		case line == "systemctl restart containerd.service":
+			g.wmu.Lock()
+			g.events = append(g.events, "restart containerd")
+			g.wmu.Unlock()
+
+			// ITS MAIN PROCESS ALONE, as KillMode=process restarts it: its shims stay.
+			return "", nil
+		case line == "systemctl restart docker.service":
+			g.wmu.Lock()
+			g.events = append(g.events, "restart docker")
+			g.wmu.Unlock()
+		}
+
+		return output(ctx, bound, name, args...)
+	}
+
+	return g
+}
+
+func (g *aWarmGuest) inspect(ids []string) string {
+	g.wmu.Lock()
+	defer g.wmu.Unlock()
+
+	var lines []string
+
+	for _, id := range ids {
+		c := g.containers[id]
+		lines = append(lines, fmt.Sprintf("%s\t%s\t%s\t%t\t%d\t%s", id, c.project, c.service, c.running, c.pid, c.health))
+	}
+
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// restart is dockerd's: each container's init and shim replaced by new ones, started now.
+func (g *aWarmGuest) restart(t *testing.T, ids []string) {
+	g.wmu.Lock()
+	defer g.wmu.Unlock()
+
+	g.events = append(g.events, "docker restart "+strings.Join(ids, ","))
+	g.restarts = append(g.restarts, ids...)
+	now := g.now(t) + 1
+
+	for _, id := range ids {
+		c := g.containers[id]
+
+		old, _, err := g.b.statOf(c.pid)
+		if err != nil {
+			t.Error(err)
+
+			return
+		}
+
+		shim, init := g.nextPid, g.nextPid+1
+		g.nextPid += 2
+
+		g.drop(t, containerdService, old.ppid)
+		g.put(t, containerdService, shim, 1, now, false)
+		g.put(t, scopeOf(id), init, shim, now, !g.golden)
+
+		c.pid, c.health = init, g.healthAfter
+	}
+}
+
+// A BARRIER NOT TOLD OF A WARM STACK REFUSES A GUEST RUNNING DOCKER, as every barrier before
+// it did (ADR-017, nnjhfi-b0's ruling 2026-12-04): this is the gate that keeps an
+// application's golden from being captured or released under an older barrier. A record
+// on disk alone widens nothing; one naming other containers admits none of these.
+func TestABarrierNotToldOfAStackRefusesDocker(t *testing.T) {
+	t.Parallel()
+
+	if known["docker.service"] || knownPath(dockerService) || knownPath(scopeOf(dbID)) {
+		t.Fatal("the barrier's own table knows Docker's units, which only a stack it was told of may")
+	}
+
+	for name, setup := range map[string]func(*aWarmGuest){
+		"never told, its record on disk": func(*aWarmGuest) {},
+		"told of a record naming other containers": func(g *aWarmGuest) {
+			g.b.CarryStack(stackAt)
+
+			record := `{"project":"app","services":{"db":{"containers":["` + strings.Repeat("3", 64) + `"]}}}`
+			if err := os.WriteFile(g.b.path(stackAt), []byte(record), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"told of a record that cannot be read": func(g *aWarmGuest) {
+			g.b.CarryStack(stackAt)
+
+			if err := os.WriteFile(g.b.path(stackAt), []byte(`{"project":"app"`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		g := newWarmGuest(t)
+		setup(g)
+
+		if why := g.b.Unfit(t.Context()); why != guesthold.RefusedServices {
+			t.Errorf("%s: Unfit = %q, want refused for its services", name, why)
+		}
+
+		if why := g.prove(t); why != guesthold.RefusedServices {
+			t.Errorf("%s: Prove = %q, want refused for its services", name, why)
+		}
+
+		g.assertUntouched(t, name)
+	}
+}
+
+// A WARM STACK IS CARRIED ACROSS A FORK (#518): told of its build's record, the barrier
+// restarts containerd by its main process (never its cgroup, which would end every shim),
+// then dockerd, then the db's container through dockerd, whose process is the golden's to
+// replace; it keeps the cache's, whose service keeps its process, and the sweep leaves
+// that process and its shim; and the fork passes with every warm container running on it.
+func TestAWarmStackIsCarriedAcrossAFork(t *testing.T) {
+	t.Parallel()
+
+	g := newWarmGuest(t)
+	g.b.CarryStack(stackAt)
+
+	if why := g.b.Unfit(t.Context()); why != "" {
+		t.Fatalf("Unfit = %q, want an application's golden fit", why)
+	}
+
+	if why := g.prove(t); why != "" {
+		t.Fatalf("Prove = %q, want the fork passed", why)
+	}
+
+	if want := []string{"restart containerd", "restart docker", "docker restart " + dbID}; !slices.Equal(g.events, want) {
+		t.Errorf("the engine came back as %q, want %q", g.events, want)
+	}
+
+	if kill, err := os.ReadFile(g.b.path(cgroupRoot + "/" + containerdService + "/cgroup.kill")); err != nil ||
+		string(kill) == "1" {
+		t.Errorf("containerd's cgroup was killed (%q, %v), which ends every container's shim", kill, err)
+	}
+
+	if kill, err := os.ReadFile(g.b.path(cgroupRoot + "/" + dockerService + "/cgroup.kill")); err != nil ||
+		string(kill) != "1" {
+		t.Errorf("dockerd's cgroup was not killed before its restart (%q, %v)", kill, err)
+	}
+
+	for _, pid := range []int{511, 521} {
+		if slices.Contains(g.killed, pid) {
+			t.Errorf("the sweep killed %d, the kept cache's process or its shim", pid)
+		}
+	}
+
+	if !slices.Contains(g.restarts, dbID) || slices.Contains(g.restarts, cacheID) {
+		t.Errorf("dockerd restarted %q, want the db's container alone", g.restarts)
+	}
+}
+
+// A WARM SERVICE THAT DOES NOT COME BACK HOLDS THE RELEASE, NAMING ITSELF (nnjhfi-b0's
+// ruling 2026-12-04): one whose own check never passes in the barrier's bound, and one
+// whose scope still holds a process of the golden's, are named with their last state.
+func TestAWarmServiceThatDoesNotComeBackIsNamed(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		mutate func(*aWarmGuest)
+		says   string
+	}{
+		"never healthy":            {func(g *aWarmGuest) { g.healthAfter = "starting" }, "db (starting)"},
+		"its golden process lives": {func(g *aWarmGuest) { g.golden = true }, "db (a process of the golden's still runs in it)"},
+	} {
+		g := newWarmGuest(t)
+		g.b.CarryStack(stackAt)
+		c.mutate(g)
+
+		stack, err := g.b.readStack()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+
+		_, err = g.b.warmUp(ctx, stack, g.now(t))
+		cancel()
+
+		if err == nil || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: warmUp = %v, want it naming %q", name, err, c.says)
+		}
+	}
+}
+
+// A WARM STACK THAT IS NOT THE ONE RECORDED IS REFUSED before anything of the fork's is
+// made: a container dockerd labels another project's or another service's, or one not
+// running.
+func TestAWarmStackNotTheOneRecordedIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, mutate := range map[string]func(*warmContainerAt){
+		"another project's": func(c *warmContainerAt) { c.project = "other" },
+		"another service's": func(c *warmContainerAt) { c.service = "cache" },
+		"not running":       func(c *warmContainerAt) { c.running = false },
+	} {
+		g := newWarmGuest(t)
+		g.b.CarryStack(stackAt)
+		mutate(g.containers[dbID])
+
+		if why := g.prove(t); why != guesthold.RefusedServices {
+			t.Errorf("%s: Prove = %q, want refused for its services", name, why)
+		}
+
+		g.assertUntouched(t, name)
+	}
+
+	// AND A RECORDED CONTAINER WHOSE SCOPE RUNS NOTHING is a warm service the fork would not
+	// have.
+	g := newWarmGuest(t)
+	g.b.CarryStack(stackAt)
+
+	running := g.b.running
+	g.b.running = func(ctx context.Context) ([]string, error) {
+		names, err := running(ctx)
+
+		return slices.DeleteFunc(names, func(p string) bool { return p == scopeOf(cacheID) }), err
+	}
+
+	if why := g.b.Unfit(t.Context()); why != guesthold.RefusedServices {
+		t.Errorf("a warm container not running: Unfit = %q, want refused for its services", why)
+	}
+}

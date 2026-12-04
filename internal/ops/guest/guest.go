@@ -151,6 +151,13 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 	if err != nil {
 		log.Warn("this guest cannot make a fork of it unique, so no fork of it will be released", "error", err)
 	} else {
+		// AN APPLICATION'S GOLDEN CARRIES ITS WARM STACK across a fork (#518): its barrier,
+		// in the golden's memory and so in every fork's, reads what its build recorded, and
+		// admits that and nothing else of Docker's.
+		if *application {
+			barrier.CarryStack(guestgolden.StackPath)
+		}
+
 		// JUDGED ONCE BOOTED: nothing is answered until the boot has finished, so a
 		// golden is captured with what it runs, not with what had started by chance; one
 		// whose boot cannot be proved finished is unfit (guesthold.RefusedUnsettled).
