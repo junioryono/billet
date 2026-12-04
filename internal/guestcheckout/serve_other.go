@@ -45,6 +45,9 @@ type SystemdAgent struct {
 	Home, Checkout  string
 	CgroupRoot      string
 	Marker          string
+	AttemptEnded    func(ctx context.Context) (bool, error)
+	Restart         func(ctx context.Context) error
+	Ending          func() error
 }
 
 var _ Agent = SystemdAgent{}
