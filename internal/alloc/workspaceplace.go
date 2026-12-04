@@ -84,6 +84,12 @@ func forksWorkspaces(reg NodeRegistration) bool {
 		reg.WireVersion >= SaidSuspendsWireVersion) || (reg.ForksWorkspaces && reg.WireVersion >= ForksWireVersion))
 }
 
+// OwnAddressWireVersion is the oldest wire a registration says at whether its node refuses its
+// own public address to every workspace (nodeapi.VersionOwnAddress, #1437, mirrored and held
+// equal by the wire's tests): below it the answer is recorded unknown, and a deployment that
+// requires one places such a node no workspace.
+const OwnAddressWireVersion = 85
+
 // ForksWireVersion is the oldest wire a registration says it forks at apart from
 // suspending (nodeapi.VersionWorkspaceForks, mirrored and held equal by the wire's tests).
 const ForksWireVersion = 72
@@ -96,7 +102,51 @@ type workspaceCaps struct {
 	suspends bool
 	forks    bool
 	browsers bool
-	wire     int64
+	// ownAddress is what its registration said about refusing its own public address
+	// (#1437), "" unknown.
+	ownAddress string
+	wire       int64
+}
+
+// ownAddressAdmits says whether c's host may be placed a workspace under the deployment's
+// requirement: any host when nothing is required, and otherwise only one that said yes.
+func (a *Allocator) ownAddressAdmits(c workspaceCaps) bool {
+	return !a.requireOwnAddress || c.ownAddress == OwnAddressYes
+}
+
+// WorkspaceHostOwnAddresses is what each host in contact that runs workspaces said, at its
+// newest registration, about refusing its own public address to every workspace (#1437):
+// OwnAddressYes, OwnAddressNo, OwnAddressCouldNotTell, or "" for one too old to say. What
+// `billet status` reports.
+func (a *Allocator) WorkspaceHostOwnAddresses(ctx context.Context) (map[string]string, error) {
+	out := map[string]string{}
+
+	err := a.db.View(ctx, func(q querier) error {
+		caps, err := readWorkspaceCaps(ctx, q)
+		if err != nil {
+			return err
+		}
+
+		for name, c := range caps {
+			if c.runs {
+				out[name] = c.ownAddress
+			}
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// ownAddressWords is what a refused placement says of the requirement: nothing when there is
+// none.
+func (a *Allocator) ownAddressWords() string {
+	if !a.requireOwnAddress {
+		return ""
+	}
+
+	return " that said it refuses its own public address (server.workspaces.network.egress.require_own_address)"
 }
 
 // readWorkspaceCaps reads every placeable host's workspace capability.
@@ -112,7 +162,7 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 		out[row.Name] = workspaceCaps{
 			runs: row.RunsWorkspaces == 1, builds: row.BuildsGoldens == 1, store: row.GoldenStore,
 			suspends: row.SuspendsWorkspaces == 1, forks: row.ForksWorkspaces == 1, browsers: row.RunsBrowsers == 1,
-			wire: row.WireVersion,
+			ownAddress: row.OwnAddress, wire: row.WireVersion,
 		}
 	}
 

@@ -48,7 +48,8 @@ func (w *workspaceCapability) awaiting() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	return w.published == nil || !w.published.Runs || !w.published.Browsers
+	return w.published == nil || !w.published.Runs || !w.published.Browsers ||
+		w.published.OwnAddress == nodeapi.OwnAddressUnlearned
 }
 
 // gain takes into what is published whatever now adds to it, answering whether it added
@@ -78,6 +79,13 @@ func (w *workspaceCapability) gain(now *nodeapi.WorkspaceCapability) bool {
 	merged.Forks = merged.Forks || now.Forks
 	merged.Browsers = merged.Browsers || now.Browsers
 
+	// THE OWN ADDRESS ONLY GROWS (#1437), none said < unlearned < refused: one learned is
+	// kept and refused, so a later reading that has learned none says less than is true; and a
+	// node that said nothing because it ran no workspace yet says what it can now.
+	if ownAddressRank(now.OwnAddress) > ownAddressRank(merged.OwnAddress) {
+		merged.OwnAddress = now.OwnAddress
+	}
+
 	for _, home := range now.Homes {
 		if !merged.ServesHome(home.Kind) {
 			merged.Homes = append(merged.Homes, home)
@@ -92,11 +100,24 @@ func (w *workspaceCapability) gain(now *nodeapi.WorkspaceCapability) bool {
 
 	gained := merged.Runs != w.published.Runs || merged.Builds != w.published.Builds ||
 		merged.Suspends != w.published.Suspends || merged.Forks != w.published.Forks ||
-		merged.Browsers != w.published.Browsers || len(merged.Homes) != len(w.published.Homes)
+		merged.Browsers != w.published.Browsers || len(merged.Homes) != len(w.published.Homes) ||
+		merged.OwnAddress != w.published.OwnAddress
 
 	w.published = &merged
 
 	return gained
+}
+
+// ownAddressRank orders what a capability says of its own address: nothing, unlearned, refused.
+func ownAddressRank(said string) int {
+	switch said {
+	case nodeapi.OwnAddressRefused:
+		return 2
+	case nodeapi.OwnAddressUnlearned:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func cloneCapability(c *nodeapi.WorkspaceCapability) *nodeapi.WorkspaceCapability {

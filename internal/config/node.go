@@ -272,6 +272,10 @@ type NodeConfig struct {
 	// Power lowers the CPU's ceiling while this node is idle. Absent means off;
 	// see NodePowerConfig.
 	Power *NodePowerConfig `yaml:"power,omitempty"`
+	// Egress is what this node does for its guests' network beside a tier's list and a
+	// workspace's network: the own address it learns and refuses (#1437). Absent, nothing;
+	// see NodeEgress.
+	Egress *NodeEgress `yaml:"egress,omitempty"`
 	// RegistryMirrors are three site-local Distribution pull-through caches. One
 	// instance per upstream is required because proxy mode has one remote URL.
 	RegistryMirrors *RegistryMirrors `yaml:"registry_mirrors,omitempty"`
@@ -922,6 +926,7 @@ func (c *Config) validateNode() []error {
 	errs = append(errs, c.validateCacheNode()...)
 	errs = append(errs, c.validateMonitoringNode()...)
 	errs = append(errs, c.validatePowerNode()...)
+	errs = append(errs, c.validateEgressNode()...)
 	if c.Node.Cache == nil {
 		for i := range c.Tiers {
 			if len(c.Tiers[i].explicitGuestCaches()) > 0 &&

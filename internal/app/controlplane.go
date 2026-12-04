@@ -231,6 +231,7 @@ func OpenControlPlane(
 	allocator, err := alloc.New(db, allocatorLimits(cfg), cfg.Tiers,
 		append([]alloc.Option{
 			alloc.WithPlacement(cfg.Server.Placement), alloc.WithMemoryReadings(memory),
+			alloc.WithOwnAddressRequired(ownAddressRequired(cfg)),
 		}, steering.Allocator...)...)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("capacity allocator: %w", err), db.UnclaimedMove(), db.Close())
@@ -560,6 +561,7 @@ func (c *Controller) ServeWire(ctx context.Context, fleet FleetForgotten, adopte
 		// The deployment's credential homes backend: a node that does not attach it is
 		// placed no workspace (#513).
 		nodeplane.WithHomes(cp.cfg.HomesBackend()),
+		nodeplane.WithOwnAddressRequired(ownAddressRequired(cp.cfg)),
 		// The durable half of a compute barrier. `billet drain` and
 		// `billet local down` write a request into the ledger; this is what
 		// observes it, because a sealed idle deployment dispatches nothing at all

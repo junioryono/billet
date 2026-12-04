@@ -43,3 +43,34 @@ func TestStatusSaysWhatWorkspacesHold(t *testing.T) {
 		t.Errorf("b-host's line %q does not say what it is charged", got[2])
 	}
 }
+
+// STATUS SAYS WHICH WORKSPACE HOSTS REFUSE THEIR OWN ADDRESS (#1437): nothing while none does and
+// none is required, and otherwise a count, and each host that does not with why, which under
+// require_own_address is a host placed no workspace.
+func TestStatusSaysWhichWorkspaceHostsRefuseTheirOwnAddress(t *testing.T) {
+	t.Parallel()
+
+	if got := ownAddressLines(map[string]string{"a-host": "no", "b-host": ""}, false); got != nil {
+		t.Fatalf("with none refusing and nothing required status said %q", got)
+	}
+
+	hosts := map[string]string{"a-host": "yes", "b-host": "no", "c-host": "could-not-tell", "d-host": ""}
+
+	got := ownAddressLines(hosts, true)
+	want := []string{
+		"own addr  1 of 4 workspace host(s) refuse their own public address to every workspace; " +
+			"require_own_address places a workspace on no other",
+		"          b-host                   learns none (no node.egress.own_address)",
+		"          c-host                   learns one and has learned none yet",
+		"          d-host                   too old to say",
+	}
+
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("status said\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	if got := ownAddressLines(map[string]string{"a-host": "yes"}, false); len(got) != 1 ||
+		strings.Contains(got[0], "require_own_address") {
+		t.Fatalf("with one refusing and nothing required status said %q", got)
+	}
+}

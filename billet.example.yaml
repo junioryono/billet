@@ -354,6 +354,9 @@ server:
   #       # ranges and the host's own networks: a node behind a home router lists its
   #       # public address, which NAT hairpinning would otherwise hand a guest.
   #       # deny: [203.0.113.7/32]
+  #       # A NODE ON A DYNAMIC ADDRESS learns it instead (node.egress.own_address,
+  #       # #1437); this places a workspace only on a node that said it refuses its own.
+  #       # require_own_address: true
   #     preview_ports: [3000]
   #     # THE CODING AGENTS' VENDOR HOSTS (#1230): billet adds the hosts of every coding
   #     # agent a workspace's golden carries (claude-code, codex) to its egress, outside
@@ -899,6 +902,18 @@ node:
   #   idle_after: 60s
   #   disable_boost: true
   #   idle_max_freq_khz: 1500000
+
+  # THIS NODE'S OWN PUBLIC ADDRESS, REFUSED TO EVERY WORKSPACE (#1437). A node behind a
+  # router that hairpins NAT asks this https URL for the address its connections leave
+  # from, when it starts and at each sweep, and refuses every address it answered within
+  # a week to every workspace beside the host's own networks; while it has learned none
+  # it starts no full workspace. The answer can only add an address to refuse, so a
+  # public service serves. Firecracker only; the address is never logged above debug,
+  # and `billet check --show-address` prints it.
+  #
+  # egress:
+  #   own_address:
+  #     probe: https://api.ipify.org
 
   firecracker:
     # The guest kernel must include everything Docker needs, or service
