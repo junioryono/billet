@@ -59,6 +59,37 @@ type aWarmGuest struct {
 	tcpDown     bool
 	tcpDownFrom int
 	probes      []Probe
+	// replaceKept has dockerd start the kept cache's container again in a new init as its
+	// engine restarts, as a restart policy would after its process ended: the same id, the
+	// same check passing, none of what its process held.
+	replaceKept bool
+	// reusePid gives the replacing init the pid the kept one had, started since.
+	reusePid bool
+}
+
+// replace starts the kept cache's container again under a new init, its id and its shim
+// the same.
+func (g *aWarmGuest) replace(t *testing.T) {
+	t.Helper()
+
+	g.wmu.Lock()
+	defer g.wmu.Unlock()
+
+	c := g.containers[cacheID]
+
+	old, _, err := g.b.statOf(c.pid)
+	if err != nil {
+		t.Error(err)
+
+		return
+	}
+
+	if !g.reusePid {
+		c.pid = g.nextPid
+		g.nextPid++
+	}
+
+	g.put(t, scopeOf(cacheID), c.pid, old.ppid, g.now(t)+1, true)
 }
 
 // probe is the guest's loopback as the barrier asks a declared check of it.
@@ -204,7 +235,12 @@ func newWarmGuest(t *testing.T) *aWarmGuest {
 		case line == "systemctl restart docker.service":
 			g.wmu.Lock()
 			g.events = append(g.events, "restart docker")
+			replace := g.replaceKept
 			g.wmu.Unlock()
+
+			if replace {
+				g.replace(t)
+			}
 		}
 
 		return output(ctx, bound, name, args...)
@@ -397,6 +433,10 @@ func TestAWarmServiceThatDoesNotComeBackIsNamed(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		if err := g.b.stackLabels(t.Context(), stack); err != nil {
+			t.Fatal(err)
+		}
+
 		// THE RESERVE THE WAIT LEAVES THE BARRIER, and 300 ms of its own.
 		ctx, cancel := context.WithTimeout(t.Context(), warmReserve+300*time.Millisecond)
 
@@ -490,6 +530,16 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 			`"health":{"kind":"compose","port":1}}}}`,
 		"a check with a field unknown": `{"project":"app","services":{"db":{"containers":["` + dbID + `"],` +
 			`"health":{"kind":"compose","every":1}}}}`,
+		"compose's check with a port written zero": `{"project":"app","services":{"db":{"containers":["` + dbID +
+			`"],"health":{"kind":"compose","port":0}}}}`,
+		"a tcp check with an exit code written zero": `{"project":"app","services":{"db":{"containers":["` + dbID +
+			`"],"health":{"kind":"tcp","port":6379,"code":0}}}}`,
+		"an http check with a url written empty": `{"project":"app","services":{"db":{"containers":["` + dbID +
+			`"],"health":{"kind":"http","url":""}}}}`,
+		"an http check not http": `{"project":"app","services":{"db":{"containers":["` + dbID +
+			`"],"health":{"kind":"http","url":"https://127.0.0.1/healthz"}}}}`,
+		"an http check past its bound": `{"project":"app","services":{"db":{"containers":["` + dbID +
+			`"],"health":{"kind":"http","url":"http://127.0.0.1/` + strings.Repeat("a", 512) + `"}}}}`,
 	} {
 		if err := os.WriteFile(g.b.path(stackAt), []byte(record), 0o600); err != nil {
 			t.Fatal(err)
@@ -521,6 +571,22 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 
 	if s, err := unasked.b.readStack(); err != nil || len(s.containers()) != 1 {
 		t.Errorf("compose's check alone and no prober: readStack = %+v, %v, want it read", s, err)
+	}
+
+	// AND AN HTTP CHECK AS A BUILD WRITES IT is read, and asked as it was written.
+	httpChecked := `{"project":"app","services":{"db":{"containers":["` + dbID + `"],` +
+		`"health":{"kind":"http","url":"http://127.0.0.1:3000/healthz"}}}}`
+	if err := os.WriteFile(g.b.path(stackAt), []byte(httpChecked), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if s, err := g.b.readStack(); err != nil || len(s.containers()) != 1 ||
+		s.containers()[0].health.probe() != (Probe{Kind: "http", URL: "http://127.0.0.1:3000/healthz"}) {
+		t.Errorf("an http check as a build writes it: readStack = %+v, %v, want it read whole", s, err)
+	}
+
+	if err := os.Remove(g.b.path(stackAt)); err != nil {
+		t.Fatal(err)
 	}
 
 	// TOLD TO CARRY ONE AND NONE THERE is no stack that may be judged as none.
@@ -745,6 +811,36 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 
 	if transientMains < 2 {
 		t.Errorf("containerd's unit was looked at %d times, want it looked at again", transientMains)
+	}
+
+	// A KEPT CONTAINER'S PROCESS REPLACED AS ITS ENGINE CAME BACK, its id and its check the
+	// same: the fork would not have what keep_process keeps.
+	replaced := newWarmGuest(t)
+	replaced.b.CarryStack(stackAt, replaced.probe)
+	replaced.replaceKept = true
+
+	begun := time.Now()
+
+	if why := replaced.prove(t); why != guesthold.RefusedServices {
+		t.Errorf("a kept process replaced: Prove = %q, want refused for its services", why)
+	}
+
+	// AT ONCE, never at the bound: nothing brings the process kept back.
+	if waited := time.Since(begun); waited > warmReserve {
+		t.Errorf("a kept process replaced was refused after %v, want it refused at once", waited)
+	}
+
+	if slices.Contains(replaced.restarts, cacheID) {
+		t.Errorf("dockerd restarted %q, and the kept cache was never its to restart", replaced.restarts)
+	}
+
+	// AND UNDER THE PID IT HAD, which a pid alone would take for the process kept.
+	reused := newWarmGuest(t)
+	reused.b.CarryStack(stackAt, reused.probe)
+	reused.replaceKept, reused.reusePid = true, true
+
+	if why := reused.prove(t); why != guesthold.RefusedServices {
+		t.Errorf("a kept process replaced under its pid: Prove = %q, want refused for its services", why)
 	}
 
 	// A KEPT CONTAINER dockerd PAUSED, which it reports running: frozen is not running.

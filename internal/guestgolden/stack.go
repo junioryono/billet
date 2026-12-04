@@ -465,11 +465,15 @@ func (r StackRecord) Check() error {
 // warmCheck reports whether h is a check a warm service is judged by in a fork: compose's
 // own, an http check by its URL or a tcp check by its port.
 func warmCheck(h goldenspec.Health) bool {
+	if h.Code != 0 {
+		return false
+	}
+
 	switch h.Kind {
 	case goldenspec.HealthCompose:
 		return h.URL == "" && h.Port == 0
 	case goldenspec.HealthHTTP:
-		return h.URL != "" && h.Port == 0
+		return goldenspec.CheckLoopbackURL(h.URL) == nil && h.Port == 0
 	case goldenspec.HealthTCP:
 		return h.URL == "" && h.Port != 0
 	}

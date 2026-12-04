@@ -362,6 +362,11 @@ func TestAStackRecordIsWrittenWhole(t *testing.T) {
 			Health: goldenspec.Health{Kind: goldenspec.HealthHTTP}}}},
 		"a tcp check with no port": {Project: "app", Services: map[string]StackService{"db": {Containers: []string{id(1)},
 			Health: goldenspec.Health{Kind: goldenspec.HealthTCP}}}},
+		"compose's check with an exit code": {Project: "app", Services: map[string]StackService{"db": {
+			Containers: []string{id(1)}, Health: goldenspec.Health{Kind: goldenspec.HealthCompose, Code: 1}}}},
+		"an http check off the loopback": {Project: "app", Services: map[string]StackService{"db": {
+			Containers: []string{id(1)}, Health: goldenspec.Health{Kind: goldenspec.HealthHTTP,
+				URL: "http://example.com/healthz"}}}},
 	} {
 		if err := WriteStack(path, r); err == nil {
 			t.Errorf("%s: WriteStack wrote it", name)
