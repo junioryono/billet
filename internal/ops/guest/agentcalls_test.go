@@ -33,7 +33,7 @@ func TestTheAgentsCommandsUseTheirCheckedPieces(t *testing.T) {
 
 	// THE START REFUSES AN ATTEMPT INSIDE THE ACCOUNT'S DIRECTORY AND TAKES THE ONE LOCK,
 	// both before any attempt begins.
-	start := bodyOf(t, "agent.go", "func agentStart(")
+	start := agentStartBody(t)
 
 	inside, lock := strings.Index(start, "within(c.attempt, c.state)"), strings.Index(start,
 		"lockAgentStart(ctx, c.attempt)")

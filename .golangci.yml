@@ -734,6 +734,16 @@ linters:
           allow:
             - $gostd
 
+        # How worn a host's NVMe drives are, from each drive's health log through
+        # smartctl (#707): read by the node's metrics and `billet check`, and a leaf,
+        # the standard library only.
+        drivewear:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/drivewear/**"
+          allow:
+            - $gostd
+
         thinpool:
           list-mode: strict
           files:
@@ -741,6 +751,7 @@ linters:
           allow:
             - $gostd
             - github.com/junioryono/billet/internal/durablefile$
+            - github.com/junioryono/billet/internal/regularfile$
 
         # A Firecracker node's root disks as thin volumes over Ceph origins (ADR-033):
         # the thin pool and the Ceph store's origin calls, composed below the
@@ -752,6 +763,9 @@ linters:
           allow:
             - $gostd
             - github.com/junioryono/billet/internal/config$
+            - github.com/junioryono/billet/internal/durablefile$
+            - github.com/junioryono/billet/internal/psi$
+            - github.com/junioryono/billet/internal/regularfile$
             - github.com/junioryono/billet/internal/store/ceph$
             - github.com/junioryono/billet/internal/thinpool$
 

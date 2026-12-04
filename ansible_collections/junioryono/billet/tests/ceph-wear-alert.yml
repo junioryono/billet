@@ -1,12 +1,15 @@
 ---
-# THE CEPH HEALTH ALERT MAILS A WORN OSD DRIVE ONCE, APART FROM CEPH'S HEALTH
-# (junioryono/billet#949). Ceph reports an NVMe drive's wear in `ceph device ls`
-# and raises nothing for it, so the role's health script keeps the drives past the
-# threshold in a state of its own and mails each when it first passes. This runs
-# the rendered script, with only `ceph`, `mail` and `hostname` stubbed and its
-# state directory moved, through a driver that checks the mails and both states
+# THE CEPH HEALTH ALERT MAILS A WORN DRIVE ONCE, APART FROM CEPH'S HEALTH
+# (junioryono/billet#949, #707). Ceph reports an OSD drive's wear in `ceph device
+# ls` and raises nothing for it, and a drive that is no OSD (a node's root pool) is
+# in no Ceph list at all, so the role's health script also reads every NVMe
+# controller of the host through smartctl, whether or not Ceph answers, keeps the
+# drives past the threshold in a state of its own and mails each when it first
+# passes. This runs the rendered script, with only `ceph`, `smartctl`, `timeout`,
+# `ls`, `python3`, `mail` and `hostname` stubbed and its state directory and the
+# kernel's NVMe class moved, through a driver that checks the mails and both states
 # after every step.
-- name: The Ceph health alert mails a worn OSD drive once
+- name: The Ceph health alert mails a worn drive once
   hosts: localhost
   connection: local
   gather_facts: false
@@ -18,21 +21,86 @@
     billet_ceph_cache_pool: billet-cache
     billet_ceph_cache_pool_size: 1
     # HEALTH and DEVICES name files holding what `ceph health detail` and `ceph
-    # device ls` print; a missing DEVICES file is a list that cannot be read. Each
+    # device ls` print; a missing DEVICES file is a list that cannot be read, and a
+    # HEALTH.fail file beside them is a health that does not answer, while the device
+    # list still would, so a run that asks it anyway is seen. A crash file in LOCAL
+    # makes python3 fail, a healthmailfail file the health's mail, and every smartctl
+    # call is recorded in LOCAL/calls. LOCAL holds what smartctl prints for each
+    # controller (<name>.json) and the status it exits with (<name>.status). Each
     # mail's subject is one line in MAILLOG and its body is appended beside it.
     billet_wear_stubs: |
       ceph() {
           case " $* " in
-          *" health "*) cat "${HEALTH}" ;;
+          # THE HEALTH'S ANSWER GOES TO A FILE, never a pipe a killed client could hold.
+          *" health "*) [ -f /proc/self/fd/1 ] || return 1; cat "${HEALTH}"; [ ! -e "${HEALTH}.fail" ] ;;
           *" device "*) cat "${DEVICES}" 2>/dev/null ;;
           *) return 1 ;;
           esac
       }
+      # A LISTING OF THE CLASS FAILS while an unlistable file is in LOCAL, so a class
+      # that is there and cannot be listed is seen run as anyone, root included; any
+      # other listing is ls's.
+      ls() {
+          if [ -e "${LOCAL}/unlistable" ] && [ "$#" = 3 ] && [ "$3" = "${NVME_CLASS}" ]; then return 2; fi
+          command ls "$@"
+      }
+      # A CONTROLLER'S LOCK IS HELD, as by a smartctl the kernel still holds, while a
+      # locked file is in LOCAL; every lock taken is recorded.
+      flock() {
+          printf '%s\n' "$*" >>"${LOCAL}/flocks"
+          if [ -e "${LOCAL}/locked" ]; then return 1; fi
+          shift 3
+          "$@"
+      }
+      # EVERY BOUND IS RECORDED, so the driver can hold each to its kill.
+      timeout() {
+          printf '%s\n' "$*" >>"${LOCAL}/timeouts"
+          if [ "$1" = -k ]; then shift 2; fi
+          shift
+          "$@"
+      }
+      smartctl() {
+          eval "device=\${$#}"
+          name=${device##*/}
+          printf '%s\n' "${name}" >>"${LOCAL}/calls"
+          cat "${LOCAL}/${name}.json" 2>/dev/null
+          return "$(cat "${LOCAL}/${name}.status" 2>/dev/null || echo 2)"
+      }
+      # A term file in LOCAL makes mail the moment a TERM arrives.
       mail() {
-          while [ $# -gt 0 ]; do if [ "$1" = -s ]; then printf '%s\n' "$2" >>"${MAILLOG}"; fi; shift; done
+          # FROM ANOTHER PROCESS, as a real mail's would arrive, while the script waits.
+          # THE SENDER MARKS ITS KILL, since the script's trap runs as soon as it returns.
+          if [ -e "${LOCAL}/term" ]; then sh -c 'kill -TERM "$PPID" && : >"$1"' sh "${LOCAL}/term-sent"; fi
+          subject=""
+          while [ $# -gt 0 ]; do if [ "$1" = -s ]; then subject=$2; fi; shift; done
+          case "${subject}" in
+          "billet Ceph health"*)
+              if [ -e "${LOCAL}/healthmailfail" ]; then cat >/dev/null; return 1; fi
+              # A TERM TO THE SCRIPT ITSELF while its health mail runs in a pipeline.
+              if [ -e "${LOCAL}/healthterm" ]; then
+                  sh -c 'kill -TERM "$1" && : >"$2"' sh "${script_pid}" "${LOCAL}/healthterm-sent"
+                  cat >/dev/null
+                  return 1
+              fi
+              ;;
+          "billet drive wear"*) if [ -e "${LOCAL}/wearmailfail" ]; then cat >/dev/null; return 75; fi ;;
+          esac
+          printf '%s\n' "${subject}" >>"${MAILLOG}"
           cat >>"${MAILLOG}.body"
       }
       hostname() { printf 'node-1\n'; }
+      script_pid=$$
+      # A JUDGE THAT CRASHES AFTER WRITING what a judge writes, so only the run's own
+      # refusal keeps it from being mailed and published.
+      python3() {
+          if [ -e "${LOCAL}/crash" ]; then
+              # WHAT THE HEALTH HAD PUBLISHED when the judge began.
+              cat "${4%/*}/ceph.last" >"${LOCAL}/crashed"
+              printf 'CRASHED\n' >"$4/now"; : >"$4/healthy"; printf 'CRASHED\n' >"$4/body"
+              return 1
+          fi
+          command python3 "$@"
+      }
     billet_wear_driver: |
       #!/bin/sh
       # Runs the rendered scripts through the hours a host meets, checking the
@@ -41,12 +109,19 @@
       set -eu
       root=$1
       cd "${root}"
-      HEALTH=${root}/health; DEVICES=${root}/devices; MAILLOG=${root}/mail
-      export HEALTH DEVICES MAILLOG
+      HEALTH=${root}/health; DEVICES=${root}/devices; MAILLOG=${root}/mail; LOCAL=${root}/local
+      NVME_CLASS=${root}/class
+      export HEALTH DEVICES MAILLOG LOCAL NVME_CLASS
+      mkdir -p "${LOCAL}" "${root}/class"
       ok='HEALTH_OK'
       down='HEALTH_WARN 1 osds down
       [WRN] OSD_DOWN: 1 osds down
           osd.1 is down'
+      downfull='HEALTH_WARN 1 osds down; 1 nearfull osd(s)
+      [WRN] OSD_DOWN: 1 osds down
+          osd.1 is down
+      [WRN] OSD_NEARFULL: 1 nearfull osd(s)
+          osd.0 is near full'
       worn='[{"devid":"Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E","location":[{"host":"ubuntu-01","dev":"nvme0n1","path":""}],"daemons":["osd.0"],"wear_level":0.85},{"devid":"Samsung_SSD_990_PRO_4TB_S7KGNU0XB00762T","location":[{"host":"ubuntu-01","dev":"nvme3n1","path":""}],"daemons":["osd.1"],"wear_level":0.45}]'
       both='[{"devid":"FIRST","location":1,"wear_level":0.9},{"devid":"SECOND","location":[{"host":"h","dev":"nvme9n1"}],"wear_level":0.81}]'
       fresh='[{"devid":"Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E","location":[{"host":"ubuntu-01","dev":"nvme0n1","path":""}],"wear_level":0.42}]'
@@ -55,8 +130,8 @@
       half='[{"devid":"PAIR_B","location":[{"host":"h","dev":"b"}],"wear_level":0.9}]'
       forged='[{"devid":"REAL","location":[{"host":"h\nFORGED\t","dev":"d"}],"wear_level":0.9}]'
       later='[{"devid":"REAL","location":[{"host":"h","dev":"d"}],"wear_level":0.9},{"devid":"FORGED","location":[{"host":"h","dev":"e"}],"wear_level":0.9}]'
-      huge='[{"devid":"HUGE","location":[{"host":"h","dev":"d"}],"wear_level":1'"$(printf '0%.0s' $(seq 1 400))"'},{"devid":"SANE","location":[{"host":"h","dev":"e"}],"wear_level":0.95}]'
-      wears() { grep -c 'Ceph drive wear' "${MAILLOG}" 2>/dev/null || true; }
+      huge='[{"devid":"HUGE","location":[{"host":"h","dev":"d"}],"wear_level":1'"$(printf '0%.0s' $(seq 1 5000))"'},{"devid":"SANE","location":[{"host":"h","dev":"e"}],"wear_level":0.95}]'
+      wears() { grep -c 'billet drive wear' "${MAILLOG}" 2>/dev/null || true; }
       healths() { grep -c 'Ceph health' "${MAILLOG}" 2>/dev/null || true; }
       worn_state() { sed 1d "${root}/at80/wear.last" 2>/dev/null | tr '\n' ' '; }
       health_state() { sed 1d "${root}/at80/ceph.last" 2>/dev/null | tr '\n' ' '; }
@@ -69,6 +144,11 @@
           want="wears=${want_wears} healths=${want_healths} state=[${want_state}]"
           if [ "${got}" != "${want}" ]; then
               printf 'step "%s": got %s, want %s\n' "${name}" "${got}" "${want}" >&2
+              exit 1
+          fi
+          # AND THE RUN'S PRIVATE DIRECTORY IS GONE after every run.
+          if ls -a "${root}/${script}" | grep -Eq '^\.(wear|health|ceph\.last)\.'; then
+              printf 'step "%s" left a file of its run behind\n' "${name}" >&2
               exit 1
           fi
           printf 'step "%s": %s\n' "${name}" "${got}"
@@ -100,10 +180,205 @@
       grep -q 'SECOND on h:nvme9n1 is 81% worn' "${MAILLOG}.body"
       grep -q 'S7KGNU0X940607E on ubuntu-01:nvme0n1 is 85% worn' "${MAILLOG}.body"
       if grep -q 'S7KGNU0XB00762T' "${MAILLOG}.body"; then echo 'a drive below the threshold was named' >&2; exit 1; fi
-      : >"${MAILLOG}"
+      # THIS HOST'S OWN DRIVES, read through smartctl: smart CONTROLLER SERIAL USED
+      # WARNING [STATUS [RECORDED]] writes what smartctl prints for it, RECORDED being
+      # the status its answer records (STATUS unless given).
+      smart() {
+          printf '{"json_format_version":[1,0],"smartctl":{"version":[7,5],"exit_status":%s},"device":{"name":"/dev/%s","type":"nvme","protocol":"NVMe"},"model_name":"Samsung SSD 990 PRO 4TB","serial_number":"%s","nvme_smart_health_information_log":{"critical_warning":%s,"available_spare":100,"percentage_used":%s,"data_units_written":1}}\n' \
+              "${6:-${5:-0}}" "$1" "$2" "$4" "$3" >"${LOCAL}/$1.json"
+          printf '%s\n' "${5:-0}" >"${LOCAL}/$1.status"
+      }
+      local_id=Samsung_SSD_990_PRO_4TB_LOCALONLY1
+      osd_id=Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E
+      mkdir -p "${root}/class/nvme0" "${root}/class/nvme1" "${root}/class/nvme-fabrics"
+      smart nvme0 S7KGNU0X940607E 42 0; smart nvme1 LOCALONLY1 10 0
+      step "a complete reading naming none clears the state" at80 "${ok}" "${fresh}" 7 2 ''
+      smart nvme1 LOCALONLY1 91 0
+      touch "${HEALTH}.fail"
+      step "with Ceph down, a worn local drive is mailed and Ceph's list is not asked" at80 "monclient: hunting" "${worn}" 8 3 "${local_id} "
+      rm -f "${HEALTH}.fail"
+      smart nvme0 S7KGNU0X940607E 85 0
+      step "an OSD drive both readings name is mailed once" at80 "${ok}" "${worn}" 9 3 "${local_id} ${osd_id} "
+      grep -q "S7KGNU0X940607E on local /dev/nvme0 and ubuntu-01:nvme0n1 is 85% worn" "${MAILLOG}.body"
+      grep -q "LOCALONLY1 on local /dev/nvme1 is 91% worn" "${MAILLOG}.body"
+      smart nvme0 S7KGNU0X940607E 42 0; smart nvme1 LOCALONLY1 10 0 2
+      step "a local drive smartctl could not open holds the state" at80 "${ok}" "${fresh}" 9 3 "${local_id} ${osd_id} "
+      smart nvme1 LOCALONLY1 10 0 124 0
+      step "so does an answer that is not smartctl's whole" at80 "${ok}" "${fresh}" 9 3 "${local_id} ${osd_id} "
+      rm -f "${LOCAL}/nvme1.json"; printf '0\n' >"${LOCAL}/nvme1.status"
+      step "and an answer that is no JSON" at80 "${ok}" "${fresh}" 9 3 "${local_id} ${osd_id} "
+      smart nvme1 LOCALONLY1 300 0
+      step "and a wear no health log can hold" at80 "${ok}" "${fresh}" 9 3 "${local_id} ${osd_id} "
+      smart nvme1 LOCALONLY1 -1 0
+      step "and a negative one" at80 "${ok}" "${fresh}" 9 3 "${local_id} ${osd_id} "
+      smart nvme1 LOCALONLY1 10 0 0 0
+      sed -i 's/"available_spare":100/"available_spare":256/' "${LOCAL}/nvme1.json"
+      step "and a spare no health log can hold" at80 "${ok}" "${fresh}" 9 3 "${local_id} ${osd_id} "
+      # A CLASS THAT IS THERE AND CANNOT BE LISTED is a reading with something unread,
+      # though every drive it would name reads healthy.
+      smart nvme1 LOCALONLY1 10 0
+      touch "${LOCAL}/unlistable"
+      step "and a class that cannot be listed" at80 "${ok}" "${fresh}" 9 3 "${local_id} ${osd_id} "
+      rm -f "${LOCAL}/unlistable"
+      touch "${LOCAL}/locked"
+      step "and a drive whose last smartctl the kernel still holds" at80 "${ok}" "${fresh}" 9 3 "${local_id} ${osd_id} "
+      rm -f "${LOCAL}/locked"
+      two_id=Samsung_SSD_990_PRO_4TB_LOCALTWO
+      mkdir -p "${root}/class/nvme2"
+      smart nvme1 LOCALONLY1 "1$(printf '0%.0s' $(seq 1 400))" 0
+      smart nvme2 LOCALTWO 92 0
+      step "and one past any float, which still judges the other drives" at80 "${ok}" "${fresh}" 10 3 "${local_id} ${two_id} ${osd_id} "
+      rm -rf "${root}/class/nvme2"
+      smart nvme0 S7KGNU0X940607E 42 0; smart nvme1 LOCALONLY1 10 0
+      sed -i "s/\"data_units_written\":1}/\"data_units_written\":1$(printf '0%.0s' $(seq 1 5000))}/" "${LOCAL}/nvme1.json"
+      step "every drive read and none worn clears it, a counter too long for Python included" at80 "${ok}" "${fresh}" 10 3 ''
+      smart nvme1 LOCALONLY1 10 4
+      step "a critical warning is mailed as its own reason" at80 "${ok}" "${fresh}" 11 3 "${local_id}:critical "
+      if [ "$(tail -n 1 "${MAILLOG}")" != "billet drive wear on node-1: ${local_id}:critical" ]; then
+          echo "a short mail's subject is [$(tail -n 1 "${MAILLOG}")]" >&2; exit 1
+      fi
+      step "and only once" at80 "${ok}" "${fresh}" 11 3 "${local_id}:critical "
+      grep -q "LOCALONLY1 on local /dev/nvme1 reports it is failing (critical warning 0x04)" "${MAILLOG}.body"
+      smart nvme1 LOCALONLY1 10 2
+      step "a temperature warning alone is no failure" at80 "${ok}" "${fresh}" 11 3 ''
+      step "and is not mailed as one from a clean state" at80 "${ok}" "${fresh}" 11 3 ''
+      # AND A DRIVE TWO CONTROLLERS REACH IS ONE DRIVE, said with every bit either saw.
+      mkdir -p "${root}/class/nvme3"
+      smart nvme0 S7KGNU0X940607E 85 0; smart nvme1 LOCALONLY1 10 6; smart nvme3 LOCALONLY1 10 8
+      step "a worn drive and another's warning are mailed together" at80 "${ok}" "${worn}" 12 3 "${local_id}:critical ${osd_id} "
+      grep -q "LOCALONLY1 on local /dev/nvme1 and local /dev/nvme3 reports it is failing (critical warning 0x0e)" "${MAILLOG}.body"
+      rm -rf "${root}/class/nvme3"
+      smart nvme1 LOCALONLY1 10 0
+      step "the warning goes once its drive reads without it, while the other stays worn" at80 "${ok}" "${worn}" 12 3 "${osd_id} "
+      smart nvme1 LOCALONLY1 10 8
+      step "so the drive's next warning is mailed again" at80 "${ok}" "${worn}" 13 3 "${local_id}:critical ${osd_id} "
+      # A JUDGE THAT FAILS, in an hour with a new health problem: the health is mailed
+      # and published before the judge runs, and nothing of the judge's is.
+      touch "${LOCAL}/crash"; rm -f "${LOCAL}/crashed"
+      printf '%s\n' "${down}" >"${HEALTH}"
+      if sh "${root}/at80.sh" 2>/dev/null; then echo 'a run whose judge failed passed' >&2; exit 1; fi
+      rm -f "${LOCAL}/crash"
+      if ! grep -qx OSD_DOWN "${LOCAL}/crashed"; then
+          echo 'the judge ran before the health was published, or did not run' >&2; exit 1
+      fi
+      if [ "$(health_state)" != "OSD_DOWN " ]; then echo 'a run whose judge failed did not publish its health' >&2; exit 1; fi
+      if [ "$(wears) $(healths) $(worn_state)" != "13 4 ${local_id}:critical ${osd_id} " ]; then
+          echo "a run whose judge failed got $(wears) $(healths) [$(worn_state)]" >&2; exit 1
+      fi
+      if ls -a "${root}/at80" | grep -q '^\.wear\.'; then echo 'a run whose judge failed left its directory' >&2; exit 1; fi
+      smart nvme1 LOCALONLY1 10 2 8
+      step "a drive only hot, and smartctl's failing status for it, is a drive read well" at80 "${ok}" "${worn}" 13 4 "${osd_id} "
+      # A TERM WHILE IT MAILS ENDS THE RUN: nothing is published, and the next run mails.
+      smart nvme0 S7KGNU0X940607E 42 0; smart nvme1 'X Y\nZ*' 95 0
+      touch "${LOCAL}/term"; rm -f "${LOCAL}/term-sent"
+      term_status=0
+      sh "${root}/at80.sh" 2>/dev/null || term_status=$?
+      rm -f "${LOCAL}/term"
+      if [ "${term_status}" != 1 ] || [ ! -e "${LOCAL}/term-sent" ]; then
+          echo "a run told to end while it mailed exited ${term_status}, told: $(ls "${LOCAL}/term-sent" 2>&1)" >&2; exit 1
+      fi
+      if [ "$(wears) $(worn_state)" != "13 ${osd_id} " ]; then
+          echo "a run told to end while it mailed got $(wears) [$(worn_state)]" >&2; exit 1
+      fi
+      if ls -a "${root}/at80" | grep -q '^\.wear\.'; then echo 'a run told to end left its directory' >&2; exit 1; fi
+      step "a serial can neither forge nor glob an identifier" at80 "${ok}" "${fresh}" 14 4 "${osd_id} Samsung_SSD_990_PRO_4TB_X_Y_Z_ "
+      smart nvme1 LOCALONLY1 10 0
+      step "a complete healthy reading clears the rest" at80 "${ok}" "${fresh}" 14 4 ''
+      printf '# billet OSD drives mailed as worn since none was\n%s\n' "${osd_id}" >"${root}/at80/wear.last"
+      smart nvme0 S7KGNU0X940607E 85 0
+      step "a state an earlier version wrote is read as mailed" at80 "${ok}" "${worn}" 14 4 "${osd_id} "
+      # EVERY BOUND KILLS what ignores its TERM, and each probe is under its own.
+      if [ ! -s "${LOCAL}/timeouts" ] || grep -v '^-k 10 ' "${LOCAL}/timeouts"; then
+          echo 'a bound above has no kill, or nothing was bounded' >&2; exit 1
+      fi
+      for bounded in "-k 10 60 flock -n -F ${root}/at80/.smartctl.nvme0.lock smartctl --json=c -a /dev/nvme0" \
+          '-k 10 120 ceph --connect-timeout 60 device ls --format json' \
+          '-k 10 120 ceph --connect-timeout 60 health detail'; do
+          if ! grep -qxF -- "${bounded}" "${LOCAL}/timeouts"; then echo "nothing ran as timeout ${bounded}" >&2; exit 1; fi
+      done
+      for mailed in 'billet Ceph health on node-1' 'billet drive wear on node-1'; do
+          if ! grep -q "^-k 10 120 mail -r from@example.com -s ${mailed}" "${LOCAL}/timeouts"; then
+              echo "no mail of ${mailed} ran bounded" >&2; exit 1
+          fi
+      done
+      # A HEALTH MAIL THAT FAILS keeps the published state as it was and stops no wear
+      # mail, and the run fails once both are done; the next run sends it.
+      smart nvme1 LOCALONLY1 10 0
+      printf '%s\n' "${down}" >"${HEALTH}"; printf '%s\n' "${worn}" >"${DEVICES}"
+      sh "${root}/at80.sh"
+      cp "${root}/at80/ceph.last" "${root}/ceph.last.before"
+      touch "${LOCAL}/healthmailfail"
+      printf '%s\n' "${downfull}" >"${HEALTH}"
+      smart nvme1 LOCALONLY1 91 0
+      run_status=0
+      sh "${root}/at80.sh" 2>/dev/null || run_status=$?
+      rm -f "${LOCAL}/healthmailfail"
+      if [ "${run_status}" != 1 ] || [ "$(wears) $(healths)" != "15 5" ] ||
+          ! cmp -s "${root}/ceph.last.before" "${root}/at80/ceph.last" || [ "$(worn_state)" != "${local_id} ${osd_id} " ]; then
+          echo "a failed health mail exited ${run_status} with $(wears) $(healths) [$(health_state)] [$(worn_state)]" >&2
+          exit 1
+      fi
+      if ls -a "${root}/at80" | grep -Eq '^\.(wear|health|ceph\.last)\.'; then echo 'a failed health mail left a file' >&2; exit 1; fi
+      sh "${root}/at80.sh"
+      if [ "$(healths) $(health_state)" != "6 OSD_DOWN OSD_NEARFULL " ]; then
+          echo "the health mail that failed was not sent by the next run: $(healths) [$(health_state)]" >&2; exit 1
+      fi
+      # A TERM WHILE THE HEALTH MAILS ends the run there: nothing published, no drive read.
+      printf '%s\n' "${ok}" >"${HEALTH}"
+      sh "${root}/at80.sh"
+      cp "${root}/at80/ceph.last" "${root}/ceph.last.before"
+      printf '%s\n' "${down}" >"${HEALTH}"
+      touch "${LOCAL}/healthterm"; rm -f "${LOCAL}/healthterm-sent"
+      calls_before=$(wc -l <"${LOCAL}/calls")
+      run_status=0
+      sh "${root}/at80.sh" 2>/dev/null || run_status=$?
+      rm -f "${LOCAL}/healthterm"
+      if [ "${run_status}" != 1 ] || [ ! -e "${LOCAL}/healthterm-sent" ] || [ "$(healths)" != 6 ] ||
+          ! cmp -s "${root}/ceph.last.before" "${root}/at80/ceph.last" || [ "$(wc -l <"${LOCAL}/calls")" != "${calls_before}" ]; then
+          echo "a TERM while the health mailed exited ${run_status} with $(healths) [$(health_state)], drives read $(wc -l <"${LOCAL}/calls") from ${calls_before}" >&2
+          exit 1
+      fi
+      if ls -a "${root}/at80" | grep -Eq '^\.(wear|health|ceph\.last)\.'; then echo 'a TERM while the health mailed left a file' >&2; exit 1; fi
+      printf '%s\n' "${ok}" >"${HEALTH}"
+      # A WEAR MAIL THAT FAILS keeps the wear state as it was, and the next run sends it.
+      cp "${root}/at80/wear.last" "${root}/wear.last.before"
+      smart nvme1 LOCALFIVE 93 0
+      touch "${LOCAL}/wearmailfail"
+      run_status=0
+      sh "${root}/at80.sh" 2>"${root}/wearmail.err" || run_status=$?
+      rm -f "${LOCAL}/wearmailfail"
+      # THE RUN FAILS AS ITSELF, once done, never with the mail's own status mid-run.
+      if [ "${run_status}" != 1 ] || [ "$(wears)" != 15 ] || ! cmp -s "${root}/wear.last.before" "${root}/at80/wear.last" ||
+          ! grep -q 'the drive wear mail could not be sent' "${root}/wearmail.err"; then
+          echo "a failed wear mail exited ${run_status} with $(wears) [$(worn_state)]: $(cat "${root}/wearmail.err")" >&2; exit 1
+      fi
+      step "so the next run sends the wear mail that failed" at80 "${ok}" "${worn}" 16 6 "Samsung_SSD_990_PRO_4TB_LOCALFIVE ${local_id} ${osd_id} "
+      # MANY DRIVES AT ONCE, one of them worn and failing, are counted once each.
+      many='['
+      for n in $(seq 10 21); do
+          many="${many}{\"devid\":\"A_DRIVE_WITH_A_LONG_ENOUGH_NAME_${n}\",\"location\":[{\"host\":\"h\",\"dev\":\"d\"}],\"wear_level\":0.9},"
+      done
+      many="${many%,}]"
+      printf '%s\n' "${ok}" >"${HEALTH}"; printf '%s\n' "${many}" >"${DEVICES}"
+      smart nvme1 LOCALFOUR 95 4
+      sh "${root}/at80.sh"
+      if [ "$(wears)" != 17 ] || [ "$(tail -n 1 "${MAILLOG}")" != "billet drive wear on node-1: 13 drives" ]; then
+          echo "many drives worn at once were mailed as [$(tail -n 1 "${MAILLOG}")]" >&2; exit 1
+      fi
+      grep -q 'A_DRIVE_WITH_A_LONG_ENOUGH_NAME_21 on h:d is 90% worn' "${MAILLOG}.body"
+      # AND THE DRIVE WORN AND FAILING AT ONCE IS BOTH, in the state and in the mail.
+      grep -qx 'Samsung_SSD_990_PRO_4TB_LOCALFOUR' "${root}/at80/wear.last"
+      grep -qx 'Samsung_SSD_990_PRO_4TB_LOCALFOUR:critical' "${root}/at80/wear.last"
+      grep -q 'LOCALFOUR on local /dev/nvme1 is 95% worn' "${MAILLOG}.body"
+      grep -q 'LOCALFOUR on local /dev/nvme1 reports it is failing (critical warning 0x04)' "${MAILLOG}.body"
+      if [ "$(stat -c %a "${root}/at80/wear.last")" != 600 ]; then echo 'the wear state is not private' >&2; exit 1; fi
+      rm -rf "${root}/class/nvme1"
+      : >"${MAILLOG}"; : >"${LOCAL}/calls"
       printf '%s\n' "${ok}" >"${HEALTH}"; printf '%s\n' "${worn}" >"${DEVICES}"
       sh "${root}/disabled.sh"
-      if [ -s "${MAILLOG}" ] || [ -e "${root}/disabled/wear.last" ]; then echo 'the switched-off alert mailed or kept a state' >&2; exit 1; fi
+      if [ -s "${MAILLOG}" ] || [ -e "${root}/disabled/wear.last" ] || [ -s "${LOCAL}/calls" ]; then
+          echo 'the switched-off alert mailed, kept a state or asked smartctl' >&2; exit 1
+      fi
       echo 'all steps passed'
   tasks:
     - name: Allocate the wear alert's witness directory
@@ -117,7 +392,8 @@
         - name: Render the health script at the default threshold and switched off
           ansible.builtin.copy:
             content: "{{ billet_wear_stubs ~ (lookup('ansible.builtin.template', playbook_dir + '/../roles/host/templates/ceph-health.sh.j2')
-              | replace('state_dir=/var/lib/billet/health', 'state_dir=' ~ ((billet_wear_root.path ~ '/' ~ item.name) | quote))) }}"
+              | replace('state_dir=/var/lib/billet/health', 'state_dir=' ~ ((billet_wear_root.path ~ '/' ~ item.name) | quote))
+              | replace('nvme_class=/sys/class/nvme', 'nvme_class=' ~ ((billet_wear_root.path ~ '/class') | quote))) }}"
             dest: "{{ billet_wear_root.path }}/{{ item.name }}.sh"
             mode: '0700'
           vars:

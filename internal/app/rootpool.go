@@ -82,11 +82,58 @@ func nodeProvider(ctx context.Context, cfg *config.Config, deployment string) (p
 // making one: that is `billet node thin-pool init`'s), and answers the root disk
 // over it, its unread origins reclaimed. A reclaim that fails is said and does not
 // stop the node, since an origin left behind costs pool space, not correctness.
+//
+// A POOL THAT CANNOT BE PROVED OR ACTIVATED STOPS NOTHING (#707): the drive is a
+// consumable, and the node keeps its capacity on the site's store meanwhile, its
+// disk asking for the pool again as it purges. That is said, at error, here, and in
+// the record `billet check` and the node's metrics read.
 func openRootPool(
 	ctx context.Context, cfg *config.Config, deployment string, store thinroot.Store, run thinpool.Runner,
 ) (*thinroot.Disk, error) {
 	rp := cfg.Node.Firecracker.RootPool
+	prefix := ceph.OriginPrefixFor(deployment, cfg.Node.Name)
 
+	var disk *thinroot.Disk
+
+	pool, err := provePool(ctx, rp, run)
+	if err != nil {
+		slog.Default().Error("the root pool cannot be proved and activated, so this node's root disks are made in the "+
+			"site's store until it can", "error", err)
+
+		var named *thinpool.Pool
+
+		named, err = thinpool.New(thinpool.PoolName, rp.Metadata, rp.Data, run)
+		if err != nil {
+			return nil, err
+		}
+
+		disk, err = thinroot.NewDegraded(slog.Default(), store, named, cfg.Node.StateDir, prefix,
+			rp.FillLimitPercent, func(ctx context.Context) (*thinpool.Pool, error) { return provePool(ctx, rp, run) })
+	} else {
+		disk, err = thinroot.New(slog.Default(), store, pool, cfg.Node.StateDir, prefix, rp.FillLimitPercent)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	reclaimed, err := disk.Reclaim(ctx)
+	if err != nil {
+		slog.Default().Warn("could not reclaim every root pool origin no volume reads; the next start will try "+
+			"again", "error", err)
+	}
+
+	if n := len(reclaimed.Unread) + len(reclaimed.Unrecorded); n > 0 {
+		slog.Default().Info("reclaimed root pool origins no volume reads", "unread", reclaimed.Unread,
+			"unrecorded", reclaimed.Unrecorded)
+	}
+
+	return disk, nil
+}
+
+// provePool proves the configured pool's drive is its alone and activates the pool on
+// the devices proved, never making one.
+func provePool(ctx context.Context, rp *config.RootPoolConfig, run thinpool.Runner) (*thinpool.Pool, error) {
 	configured, err := thinpool.New(thinpool.PoolName, rp.Metadata, rp.Data, run)
 	if err != nil {
 		return nil, err
@@ -114,22 +161,5 @@ func openRootPool(
 			proved, again, err)
 	}
 
-	disk, err := thinroot.New(slog.Default(), store, pool, cfg.Node.StateDir,
-		ceph.OriginPrefixFor(deployment, cfg.Node.Name), rp.FillLimitPercent)
-	if err != nil {
-		return nil, err
-	}
-
-	reclaimed, err := disk.Reclaim(ctx)
-	if err != nil {
-		slog.Default().Warn("could not reclaim every root pool origin no volume reads; the next start will try "+
-			"again", "error", err)
-	}
-
-	if n := len(reclaimed.Unread) + len(reclaimed.Unrecorded); n > 0 {
-		slog.Default().Info("reclaimed root pool origins no volume reads", "unread", reclaimed.Unread,
-			"unrecorded", reclaimed.Unrecorded)
-	}
-
-	return disk, nil
+	return pool, nil
 }

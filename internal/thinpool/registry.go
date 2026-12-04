@@ -6,16 +6,20 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"sort"
 	"sync"
 
 	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/regularfile"
 )
 
-// registryFile is the registry's name under its directory.
-const registryFile = "thin-volumes.json"
+// registryFile is the registry's name under its directory, and discardedFile the
+// record of its volumes' discards beside it.
+const (
+	registryFile  = "thin-volumes.json"
+	discardedFile = "thin-discarded.json"
+)
 
 // Volume is one thin volume the node made: its device name, its thin id, and the
 // name of the recorded origin it reads unchanged blocks from.
@@ -27,6 +31,27 @@ type Volume struct {
 	// its guest's writes may have failed where the guest never saw them. It stays
 	// until the volume is forgotten, whatever the pool does next (ADR-033).
 	LostWrites bool `json:"lost_writes,omitempty"`
+	// Discarded marks a volume no guest uses any more, moved out of use by its
+	// discard and kept until the purge removes it from the pool, as a store's trash
+	// keeps a clone: a discard runs no storage work on the node's command path (#223,
+	// #707), and a volume whose pool cannot be used waits for it.
+	//
+	// KEPT IN A FILE OF ITS OWN, BY THIN ID (discardedFile), never in this one: a
+	// node binary from before it, running beside this one in a handover or after a
+	// rollback, rewrites this file whole from what it decoded and would drop a field
+	// it does not know, leaving a volume no jail names and no purge removes.
+	Discarded bool `json:"-"`
+}
+
+// recordLimit bounds what the registry reads of each of its files: a file larger is
+// refused, never cut.
+const recordLimit = 1 << 26
+
+// discardedState is the record of discards: the thin ids discarded and not yet
+// forgotten. An id whose volume is forgotten is dropped at the next write; ids are
+// never reused, so one left by a crash marks nothing else.
+type discardedState struct {
+	IDs *[]uint32 `json:"ids"`
 }
 
 // Origin is one external origin the node made: its name, never a device (a device
@@ -66,19 +91,32 @@ type registryState struct {
 type Registry struct {
 	dir string
 
-	mu    sync.Mutex
-	state registryState
+	mu        sync.Mutex
+	state     registryState
+	discarded map[uint32]bool
 }
 
 // OpenRegistry reads the registry under dir, or starts an empty one if it has
 // never been written. A file that cannot be read or parsed is an error: an empty
 // registry over a pool with volumes in it would reclaim nothing and reuse ids.
 func OpenRegistry(dir string) (*Registry, error) {
-	r := &Registry{dir: dir, state: registryState{NextID: 1}}
+	r := &Registry{dir: dir, state: registryState{NextID: 1}, discarded: map[uint32]bool{}}
 
-	data, err := os.ReadFile(filepath.Join(dir, registryFile))
+	if err := r.readDiscarded(); err != nil {
+		return nil, err
+	}
+
+	// BOUNDED, AND NO LINK FOLLOWED, as its records beside it are.
+	data, err := regularfile.ReadFile(filepath.Join(dir, registryFile), recordLimit, regularfile.Options{NoFollow: true})
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
+		// MARKS WITH NO REGISTRY are of ids it handed out, and a registry started
+		// again would hand them out again, marked.
+		if len(r.discarded) > 0 {
+			return nil, fmt.Errorf("thinpool: %s marks discarded volumes and there is no volume registry beside it",
+				filepath.Join(dir, discardedFile))
+		}
+
 		return r, nil
 	case err != nil:
 		return nil, fmt.Errorf("thinpool: read the volume registry: %w", err)
@@ -103,7 +141,49 @@ func OpenRegistry(dir string) (*Registry, error) {
 		return nil, fmt.Errorf("thinpool: the volume registry %s: %w", filepath.Join(dir, registryFile), err)
 	}
 
+	// A MARK OF AN ID THE REGISTRY HAS NOT HANDED OUT is one from a registry restored
+	// from before it, which would mark the next volume given that id.
+	for id := range r.discarded {
+		if id >= r.state.NextID {
+			return nil, fmt.Errorf("thinpool: %s marks thin id %d, which the volume registry has not handed out "+
+				"(next %d)", filepath.Join(dir, discardedFile), id, r.state.NextID)
+		}
+	}
+
 	return r, nil
+}
+
+// readDiscarded reads the record of discards: none written is none, and one that
+// cannot be read is an error, never none, since a volume it marks would otherwise be
+// kept as a guest's.
+func (r *Registry) readDiscarded() error {
+	// BOUNDED, AND NO LINK FOLLOWED: a link to nothing is never an absent record, and
+	// a FIFO never holds the volumes' lock.
+	data, err := regularfile.ReadFile(filepath.Join(r.dir, discardedFile), recordLimit,
+		regularfile.Options{NoFollow: true})
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("thinpool: read the record of discarded volumes: %w", err)
+	}
+
+	var file discardedState
+	if err := json.Unmarshal(data, &file); err != nil || file.IDs == nil {
+		return fmt.Errorf("thinpool: the record of discarded volumes %s is not readable", filepath.Join(r.dir,
+			discardedFile))
+	}
+
+	for _, id := range *file.IDs {
+		if id == 0 || id > maxThinID {
+			return fmt.Errorf("thinpool: the record of discarded volumes names thin id %d, which is no id", id)
+		}
+
+		r.discarded[id] = true
+	}
+
+	return nil
 }
 
 // check refuses a state billet would not have written: an id at or past the next,
@@ -261,6 +341,68 @@ func (r *Registry) MarkLostWrites() (int, error) {
 	return marked, nil
 }
 
+// MarkDiscarded marks name's volume discarded, durably. A volume not recorded is
+// done; one already marked has its mark flushed again, since a process that died
+// between the record's rename and its directory's flush left a mark a power loss
+// could take after the jail it let go of was gone.
+func (r *Registry) MarkDiscarded(name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var (
+		id    uint32
+		found bool
+	)
+
+	for _, v := range r.state.Volumes {
+		if v.Name == name {
+			id, found = v.ID, true
+		}
+	}
+
+	if !found {
+		return nil
+	}
+
+	if r.discarded[id] {
+		if err := (durablefile.Installer{}).SyncDirectory(r.dir); err != nil {
+			return fmt.Errorf("thinpool: flush the record of discarded volumes: %w", err)
+		}
+
+		return nil
+	}
+
+	// ONLY THE IDS OF VOLUMES STILL RECORDED ARE KEPT, this one among them.
+	next := map[uint32]bool{id: true}
+	ids := []uint32{}
+
+	for _, v := range r.state.Volumes {
+		if v.ID == id || r.discarded[v.ID] {
+			next[v.ID] = true
+			ids = append(ids, v.ID)
+		}
+	}
+
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	data, err := json.MarshalIndent(discardedState{IDs: &ids}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("thinpool: encode the record of discarded volumes: %w", err)
+	}
+
+	if _, err := (durablefile.Installer{}).Install(r.dir, discardedFile, 0o600, func(w io.Writer) error {
+		_, err := w.Write(append(data, '\n'))
+
+		return err
+	}); err != nil {
+		return fmt.Errorf("thinpool: write the record of discarded volumes: %w", err)
+	}
+
+	r.discarded = next
+
+	return nil
+}
+
 // Sync flushes the registry's directory, so an absence a reader saw is durable before
 // anything is done on it: a process that died between the registry's rename and its
 // directory's flush left a removal a power loss could still undo.
@@ -374,6 +516,8 @@ func (r *Registry) Lookup(name string) (Volume, bool) {
 
 	for _, v := range r.state.Volumes {
 		if v.Name == name {
+			v.Discarded = r.discarded[v.ID]
+
 			return v, true
 		}
 	}
@@ -387,6 +531,10 @@ func (r *Registry) Volumes() []Volume {
 	defer r.mu.Unlock()
 
 	out := append([]Volume(nil), r.state.Volumes...)
+	for i := range out {
+		out[i].Discarded = r.discarded[out[i].ID]
+	}
+
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 
 	return out

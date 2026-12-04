@@ -452,9 +452,12 @@ func parseAgentRequest(raw []byte) (agentRequest, error) {
 // unit's own cgroup, which a oneshot unit that remains keeps, never the guest's agent's,
 // which systemd ends with the agent. A session already there is the agent already
 // started, and is left as it is.
-// settledMarker is the settle's marker the start refuses by; a variable so a test names its
-// own.
-var settledMarker = guestcheckout.SettledMarker
+// settledMarker is the settle's marker the start refuses by, and startRoots who may have written
+// what a start reads as root's; variables so a test names its own.
+var (
+	settledMarker = guestcheckout.SettledMarker
+	startRoots    = rootOnly
+)
 
 func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest agent start", env.Stdout)
@@ -504,38 +507,14 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	// A RESTART ITS SUPERVISOR NO LONGER OWNS (#1391) starts nothing and owes a settle nothing:
-	// judged before the settle's marker is read, and again under the start's lock.
+	// A RESTART ITS ASKER NO LONGER OWNS (#1391) starts nothing: judged before anything else, and
+	// again under the start's lock.
+	var early agentRestart
+
 	if *restart != "" {
-		if _, err := restartOf(c, *restart, rootOnly); err != nil {
+		if _, early, err = restartOf(c, *restart, startRoots); err != nil {
 			return err
 		}
-	}
-
-	// NOT WHILE ITS HOME IS SETTLED FOR A STOP (#1316): a start queued at boot that runs after
-	// the settle answered would start the writer again before the VMM is stopped.
-	// Past its deadline, no stop is under way for that settle, and the agent starts: a
-	// refused removal whose start again never reached the guest leaves the marker behind.
-	// HELD, THE START IT REFUSES IS OWED, so a refused removal starts the agent; LAPSED, IT IS
-	// THIS START'S TO CLEAR. One reading under the marker's lock.
-	until, held, err := guestcheckout.HoldStart(settledMarker, time.Now)
-	if err != nil {
-		return fmt.Errorf("billet guest agent start: whether the home was settled for a stop: %w", err)
-	}
-
-	if held {
-		return fmt.Errorf("billet guest agent start: this workspace's home was settled for its VM's stop, so its "+
-			"agent is not started before %s; a refused removal starts it again", until.UTC().Format(time.RFC3339))
-	}
-
-	account, err := agentAccount(c.user)
-	if err != nil {
-		return err
-	}
-
-	environment, err := agentEnvironment(c, account)
-	if err != nil {
-		return err
 	}
 
 	// THE PARENTS ROOT'S AND PASSABLE, made so where a guest has none yet: a parent made 0700
@@ -555,7 +534,14 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	// ONE BOUND FOR THE WHOLE START, the wait for another's lock and every attempt alike.
-	ctx, cancel := context.WithTimeout(ctx, agentStartBound)
+	// A SETTLE'S RESTART HAS ITS WAIT FOR AN EXIT STILL BEING RECORDED BESIDE IT (#1463), so that
+	// wait never spends what its start would have had.
+	bound := agentStartBound
+	if early.Settle {
+		bound += agentEndWait
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 
 	// ONE START AT A TIME, from the running check through every attempt: two would each
@@ -566,6 +552,79 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 	defer unlock()
+
+	// A SUPERVISOR'S RESTART (#1391), its unit's reload: only of the attempt it judged ended,
+	// still the one recorded under this lock, so a start that replaced it meanwhile is never
+	// undone; and a resume of its conversation, never asked its prompt again.
+	var ticket agentRestart
+
+	if *restart != "" {
+		if c, ticket, err = restartOf(c, *restart, startRoots); err != nil {
+			return err
+		}
+	}
+
+	// NOT WHILE ITS HOME IS SETTLED FOR A STOP (#1316): a start queued at boot that runs after
+	// the settle answered would start the writer again before the VMM is stopped. Past its
+	// deadline, no stop is under way for that settle, and the agent starts: a refused removal
+	// whose start again never reached the guest leaves the marker behind. One reading under the
+	// marker's lock, AND UNDER THE START'S OWN (#1463): a settle that reads the agent's attempt
+	// while this start holds its lock takes the agent as starting, so no attempt this start
+	// records is ever one a settle took for ended.
+	until, held, err := guestcheckout.HoldStart(settledMarker, time.Now, *restart == "")
+	if err != nil {
+		return fmt.Errorf("billet guest agent start: whether the home was settled for a stop: %w", err)
+	}
+
+	switch {
+	case held && *restart != "":
+		// A RESTART IS HELD BACK WITHOUT A WORD TO THE MARKER, and answers its asker's request
+		// beside it, so its asker asks again once the settle lets go.
+		ticket.Held = true
+		if err := writeRootRecord(heldPath(*restart), ticket); err != nil {
+			return fmt.Errorf("billet guest agent start: answer that a settle held the restart back: %w", err)
+		}
+
+		return fmt.Errorf("billet guest agent start: this workspace's home was settled for its VM's stop, so its "+
+			"agent is not started again before %s; its asker asks again", until.UTC().Format(time.RFC3339))
+	case held:
+		// HELD, THE START IT REFUSES IS OWED, and the start answers done: its unit stays active,
+		// so a refused removal's reload starts the agent, which a failed unit could never be.
+		_, _ = fmt.Fprintf(env.Stdout, "this workspace's home was settled for its VM's stop, so its agent is not "+
+			"started before %s; a refused removal starts it\n", until.UTC().Format(time.RFC3339))
+
+		return nil
+	}
+
+	// A START A SETTLE ENDS AS IT RUNS (#1463), wherever it ends once admitted, answers done, its
+	// unit active: the settle took it for an agent starting and owes its start, which a refused
+	// removal's reload gives, and a failed unit never could be given.
+	if err := startAdmitted(ctx, env, c, ticket, *restart != ""); err != nil {
+		if endedBySettle(ctx, settledMarker) {
+			_, _ = fmt.Fprintf(env.Stdout, "this start was ended by a settle for its VM's stop (%v); a refused "+
+				"removal starts the agent\n", err)
+
+			return nil
+		}
+
+		return err
+	}
+
+	return nil
+}
+
+// startAdmitted is the start the settle's marker let go on, under the start's lock: the account
+// and its directory, the running check, and every attempt.
+func startAdmitted(ctx context.Context, env cli.Env, c agentStartConfig, ticket agentRestart, restarting bool) error {
+	account, err := agentAccount(c.user)
+	if err != nil {
+		return err
+	}
+
+	environment, err := agentEnvironment(c, account)
+	if err != nil {
+		return err
+	}
 
 	// THE HOOKS' DIRECTORY IS THE ACCOUNT'S ALONE, so what they write (a notification's
 	// text among it) is the guest's word in a place nothing of billet's decides from, and
@@ -582,21 +641,30 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("hold %s to 0700: %w", c.state, err)
 	}
 
-	// A SUPERVISOR'S RESTART (#1391), its unit's reload: only of the attempt it judged ended,
-	// still the one recorded under this lock, so a start that replaced it meanwhile is never
-	// undone; and a resume of its conversation, never asked its prompt again.
-	if *restart != "" {
-		if c, err = restartOf(c, *restart, rootOnly); err != nil {
-			return err
+	// A SETTLE'S RESTART WAITS OUT THE AGENT ITS SETTLE ENDED (#1463), whose end its own bound may
+	// not have seen: a session still ending is no agent that runs, and a restart that gave up on it
+	// would leave it ended with nothing to start it again. Bounded, past the agent's command's own
+	// grace.
+	running, err := agentRunning(ctx, c, account, environment)
+	if ticket.Settle {
+		running, err = settleWaits(ctx, running, err, func(ctx context.Context) (bool, error) {
+			return agentRunning(ctx, c, account, environment)
+		})
+
+		// AN EXIT ITS OWNER CHOSE AS IT WAITED stands: its session gone, its end is recorded.
+		if err == nil && !running && ticket.Attempt != "" {
+			if err := ownerChose(ctx, c.state, ticket.Attempt); err != nil {
+				return err
+			}
 		}
 	}
 
-	if running, err := agentRunning(ctx, c, account, environment); err != nil || running {
+	if err != nil || running {
 		if running {
 			_, _ = fmt.Fprintln(env.Stdout, "the agent's session is already running")
 
 			// A RESTART THAT FOUND A SESSION started nothing: its supervisor is told so.
-			if *restart != "" {
+			if restarting {
 				return errors.New("the agent's session is still there, so its restart started nothing")
 			}
 		}
@@ -903,29 +971,65 @@ func awaitAgentExit(ctx context.Context, dir, attempt string, wait time.Duration
 	}
 }
 
-// restartOf is c as the restart the supervisor asked at path (#1391): refused unless the
-// attempt it names is the one recorded now, which the caller's start lock holds; a resume of
-// c's conversation, its prompt dropped and its permission mode kept, said to be begun here
-// where c began it.
-func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) (agentStartConfig, error) {
+// restartOf is c as the restart asked at path (#1391): refused unless the attempt it names is
+// the one recorded now, which the caller's start lock holds; a resume of c's conversation, its
+// prompt dropped and its permission mode kept, said to be begun here where c began it. A
+// settle's restart of a start that names no conversation (#1463) starts as its request says, a
+// conversation of its own as before; the supervisor's starts nothing then.
+func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) (agentStartConfig, agentRestart,
+	error,
+) {
 	r, err := readRestart(path, roots)
 	if err != nil {
-		return c, fmt.Errorf("read the supervisor's restart: %w", err)
+		return c, r, fmt.Errorf("read the agent's restart: %w", err)
 	}
 
+	// THE ATTEMPT IT NAMES, or none where it names none and none is recorded: a settle's restart of
+	// a start the settle held back before it recorded one.
 	now, err := readAttempt(c.attempt, roots)
-	if err != nil || now != r.Attempt {
-		return c, errors.New("the attempt the supervisor would start again is no longer the one recorded, so " +
+
+	switch {
+	case r.Attempt == "" && errors.Is(err, os.ErrNotExist):
+		// A START A SETTLE HELD BACK BEFORE IT RECORDED ANY: started as its request says, a
+		// scheduled run's prompt and all, which it was never asked.
+		return c, r, nil
+	case err != nil || now != r.Attempt:
+		return c, r, errors.New("the attempt the restart would start again is no longer the one recorded, so " +
 			"nothing is started")
 	}
 
-	if c.conversation == "" {
-		return c, errors.New("the agent's start names no conversation to resume, so it is not started again")
+	// AN EXIT ITS OWNER CHOSE STANDS (#1463): a settle's restart of an agent its owner exited as the
+	// settle came starts nothing, and an end that cannot be read may be one.
+	if r.Settle && r.Attempt != "" {
+		if end, err := readAgentExit(c.state, r.Attempt); err == nil && end.how() == guestagentstate.ExitDeliberate ||
+			err != nil && !errors.Is(err, os.ErrNotExist) {
+			return c, r, errors.New("the agent's owner exited it, or how it ended could not be read, so it is not " +
+				"started again")
+		}
+	}
+
+	// A SETTLE'S RESTART OF A BEGIN WHOSE AGENT NEVER RAN (#1463), the settle having ended its start
+	// before any hook of the agent's recorded anything, begins as its request says, a scheduled
+	// run's prompt and all: the agent was never asked it. A record that cannot be looked up may be
+	// one, and a prompt is never asked twice.
+	if r.Settle && r.Attempt != "" && c.conversation != "" && c.prompt != "" && !c.resume {
+		if _, err := os.Lstat(filepath.Join(c.state, recordName(r.Attempt))); errors.Is(err, os.ErrNotExist) {
+			return c, r, nil
+		}
+	}
+
+	switch {
+	case c.conversation == "" && r.Settle:
+		c.prompt = ""
+
+		return c, r, nil
+	case c.conversation == "":
+		return c, r, errors.New("the agent's start names no conversation to resume, so it is not started again")
 	}
 
 	c.beganHere, c.resume, c.prompt = !c.resume, true, ""
 
-	return c, nil
+	return c, r, nil
 }
 
 // startAndWatch starts the agent and holds the start to its staying up.
@@ -963,15 +1067,31 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (string, err
 	// ONLY AFTER A RECORDED CRASH: an end not recorded yet may be a stop its command still waits on.
 	crashed := recorded && e.how() == guestagentstate.ExitCrashed
 
+	// A CRASH BY A SIGNAL ALONE IS HANDED TO THE SUPERVISOR (#1463): an exit status of the agent's
+	// own as it starts (Claude Code's refusal of a conversation it does not keep, one that cannot
+	// sign in) ends it every time, and is said, never answered started.
+	signalled := func() bool { return crashed && e.Signal != 0 }
+
+	again := func() {
+		if attempt, err = start(c); err == nil {
+			alive, err = staysUp(c)
+		}
+
+		e, recorded, crashed = agentExit{}, false, false
+		if err == nil && !alive {
+			got, rerr := endOf(attempt)
+			e, recorded = got, rerr == nil
+			crashed = recorded && e.how() == guestagentstate.ExitCrashed
+		}
+	}
+
 	switch {
 	case err != nil || alive || c.conversation == "" || untold || !crashed:
-	case !c.resume:
+	case !c.resume && e.Code == 1 && e.Signal == 0:
 		c.resume = true
 		_, _ = fmt.Fprintf(stderr, "the agent ended as it began conversation %s; resuming it instead\n", c.conversation)
 
-		if _, err = start(c); err == nil {
-			alive, err = staysUp(c)
-		}
+		again()
 	case c.beganHere && recorded && e.Code == 1 && e.Signal == 0:
 		// NEVER WITH ITS PROMPT: a scheduled run's prompt is asked once, where its conversation
 		// began, and a supervisor's restart carries none.
@@ -979,19 +1099,82 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (string, err
 		_, _ = fmt.Fprintf(stderr, "the agent ended as it resumed conversation %s, which this guest began and "+
 			"Claude Code did not keep; beginning it under its id instead\n", c.conversation)
 
-		if _, err = start(c); err == nil {
-			alive, err = staysUp(c)
-		}
+		again()
 	}
 
 	switch {
 	case err != nil:
 		return err
+	case !alive && signalled() && c.conversation != "":
+		// A CRASH ITS COMMAND RECORDED IS THE SUPERVISOR'S (#1463): the start answers done, so its
+		// unit stays active for the reload the supervisor restarts it by, backed off and counted.
+		_, _ = fmt.Fprintf(stderr, "the agent crashed as it started on conversation %s; its supervisor starts it "+
+			"again\n", c.conversation)
+
+		return nil
 	case !alive:
 		return errors.New("the agent's session ended as it started")
 	}
 
 	return nil
+}
+
+// endedBySettle says a start whose ctx ended was ended by a settle that holds its marker at marker:
+// the settle took it for an agent starting, and owes its start.
+func endedBySettle(ctx context.Context, marker string) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+
+	held, _, err := guestcheckout.SettleOf(marker, time.Now())
+
+	return err == nil && held
+}
+
+// ownerChose refuses a settle's restart of attempt whose agent its owner exited, as its command
+// recorded in state, or whose end cannot be read, which may say so: waited for, bounded, since a
+// pane goes before its command has recorded how its agent ended.
+func ownerChose(ctx context.Context, state, attempt string) error {
+	end, err := awaitAgentExit(ctx, state, attempt, agentEndWait)
+
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil || end.how() == guestagentstate.ExitDeliberate:
+		return errors.New("the agent's owner exited it as its settle's restart waited, or how it ended could " +
+			"not be read, so it is not started again")
+	}
+
+	return nil
+}
+
+// settleWaits asks running again, every agentWatchEvery, while it answers a session that runs,
+// for at most agentEndWait and within ctx, from what was first answered: a settle's restart waits
+// out the session its settle ended, past the agent's command's own grace.
+func settleWaits(ctx context.Context, running bool, err error, ask func(context.Context) (bool, error)) (bool,
+	error,
+) {
+	// ITS BOUND HOLDS EVERY QUESTION ASKED IN IT, never one begun just before it ends.
+	ctx, cancel := context.WithTimeout(ctx, agentEndWait)
+	defer cancel()
+
+	tick := time.NewTicker(agentWatchEvery)
+	defer tick.Stop()
+
+	for err == nil && running {
+		select {
+		case <-ctx.Done():
+			return running, nil
+		case <-tick.C:
+		}
+
+		running, err = ask(ctx)
+		if err != nil && ctx.Err() != nil {
+			return true, nil
+		}
+	}
+
+	return running, err
 }
 
 // agentWatch is how long a started agent must stay up to be reported started, and how

@@ -981,13 +981,15 @@ node:
     # ROOT DISKS ON A DRIVE OF THEIR OWN (ADR-033). Absent, each guest's root disk
     # is an RBD clone in the cache pool, as before. Present, it is a thin volume on
     # this node's dm-thin pool over a read-only clone of its generation, so a
-    # job's writes to its root stay on local NVMe and never reach Ceph. The drive
+    # job's writes to its root stay on local NVMe rather than Ceph. The drive
     # must be DEDICATED: never an OSD and never the disks the host boots from,
     # which the node proves at its start and `billet check` reports, never this
     # file. Make the pool once with `billet node thin-pool init`, which erases
     # the drive and refuses one that holds anything; a start only activates it.
-    # New launches are refused while the pool's data or metadata is past
-    # fill_limit_percent (default 85), so running guests keep room to write.
+    # A launch the pool cannot take (past fill_limit_percent, default 85, out of
+    # space, failed, unreadable, or a pool the start could not prove) is made as
+    # an RBD clone in the cache pool instead, and counted; running guests keep
+    # room to write (docs/operating/root-pool.md).
     #
     # root_pool:
     #   metadata: /dev/disk/by-partlabel/billet-thin-metadata

@@ -181,13 +181,24 @@ func writeRootRecord(path string, v any) error {
 	return err
 }
 
-// agentRestart is the restart the supervisor asks of the agent's unit's reload: of the
-// attempt it judged, which the reload's start acts on only while it is still the one recorded.
+// agentRestart is the restart asked of the agent's unit's reload: of the attempt its asker
+// judged, which the reload's start acts on only while it is still the one recorded, under the
+// asker's own Request. Settle is a refused removal's start again (#1463), which starts as its
+// request says where it names no conversation, as the unit's restart did, and which may name no
+// attempt where a start a settle held back recorded none; the supervisor's starts only a resume
+// of the attempt it names. Held is the start's answer, beside the restart (heldPath), that a
+// settle held that request back, so its asker asks again once the settle lets go.
 type agentRestart struct {
 	Attempt string `json:"attempt"`
+	Request string `json:"request"`
+	Settle  bool   `json:"settle"`
+	Held    bool   `json:"held"`
 }
 
-var restartMembers = map[string]bool{"attempt": true}
+var restartMembers = map[string]bool{"attempt": true, "request": true, "settle": true, "held": true}
+
+// heldPath is where the start acting on the restart at path answers that a settle held it back.
+func heldPath(path string) string { return path + ".held" }
 
 // readRestart is the restart at path, as readSupervision reads its record.
 func readRestart(path string, rootOnly func(iofs.FileInfo) bool) (agentRestart, error) {
@@ -197,8 +208,8 @@ func readRestart(path string, rootOnly func(iofs.FileInfo) bool) (agentRestart, 
 		return agentRestart{}, err
 	}
 
-	if !attemptRe.MatchString(r.Attempt) {
-		return agentRestart{}, errors.New("the supervisor's restart names no attempt")
+	if !attemptRe.MatchString(r.Request) || !attemptRe.MatchString(r.Attempt) && (r.Attempt != "" || !r.Settle) {
+		return agentRestart{}, errors.New("the agent's restart names no attempt it may act on")
 	}
 
 	return r, nil
@@ -210,8 +221,8 @@ type agentSupervisor struct {
 	// state service's own readers.
 	c agentServeConfig
 	// request is the root's request the agent's unit starts from, restartFile the restart the
-	// supervisor asks of its reload, and marker a settle's.
-	request, restartFile, marker string
+	// supervisor asks of its reload, marker a settle's, and settleNote the attempt a settle ended.
+	request, restartFile, marker, settleNote string
 	// unitState asks systemd what state the agent's unit is in, and reload reloads it: the
 	// one start every restart goes through.
 	unitState func(ctx context.Context) (string, error)
@@ -234,12 +245,12 @@ type agentSupervisor struct {
 }
 
 // pendingRestart is a restart the supervisor decided: of attempt, whose agent ended how, due
-// at due, and whether its reload was asked, after which it is never asked again but only read
-// back.
+// at due, and whether its reload was asked, under request, after which it is never asked again
+// but only read back.
 type pendingRestart struct {
-	attempt, how string
-	due          time.Time
-	asked        bool
+	attempt, how, request  string
+	due, askedAt, answered time.Time
+	asked                  bool
 }
 
 // run supervises until ctx ends.
@@ -391,8 +402,12 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 		return
 	}
 
-	if s.settling() {
-		s.settled = attempt
+	// THE SETTLE'S END ONLY WHERE IT ENDED AN AGENT (#1463): one that found the agent already
+	// ended (idle) made no stop of it.
+	if held, endedAgent, err := guestcheckout.SettleOf(s.marker, time.Now()); err != nil || held {
+		if err == nil && endedAgent {
+			s.settled = attempt
+		}
 
 		return
 	}
@@ -406,8 +421,10 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 
 	if how != guestagentstate.ExitCrashed && how != guestagentstate.ExitUnknown {
 		// A STOP A SETTLE MADE is the session's alone once the settle lets go: a refused removal's
-		// start that took the marker starts it again a moment later.
-		if s.settled == attempt && how == guestagentstate.ExitStopped {
+		// start that took the marker starts it again a moment later. Seen while the settle held,
+		// or named by the settle, so a supervisor that looked late, or a successor, knows it too.
+		if how == guestagentstate.ExitStopped && state == unitActive &&
+			(s.settled == attempt || s.stoppedBySettle(attempt)) {
 			s.leave(attempt, "the agent's session was stopped by a settle for its VM's stop")
 
 			return
@@ -482,9 +499,18 @@ func (s *agentSupervisor) carry(ctx context.Context, attempt string) {
 		s.seen, s.up, s.upSince = attempt, true, time.Time{}
 
 		return
+	case p.asked && (s.heldBack(p) || s.settling() || s.settledDuring(p.askedAt, p.answered)):
+		// HELD BACK BY A SETTLE that came after its check (#1463), as its start answered, or a
+		// settle that holds now, or signalled the unit since it was asked, and may have ended its
+		// start before it could answer: the same restart, asked again once the settle lets go, and
+		// charged nothing more.
+		p.asked = false
+		s.say("the agent's restart was held back by a settle for its VM's stop; asked again once it lets go")
+
+		return
 	case p.asked:
-		// ITS RELOAD BEGAN NO ATTEMPT (held back by a settle, refused, or refused by systemd): one
-		// more end of the same agent, judged again at the next step.
+		// ITS RELOAD BEGAN NO ATTEMPT (refused, or refused by systemd): one more end of the same
+		// agent, judged again at the next step.
 		s.pending = nil
 		s.seen, s.up, s.upSince, s.judged = attempt, true, time.Time{}, ""
 
@@ -519,18 +545,32 @@ func (s *agentSupervisor) carry(ctx context.Context, attempt string) {
 		return
 	}
 
-	if err := writeRootRecord(s.restartFile, agentRestart{Attempt: attempt}); err != nil {
+	// AN EARLIER ANSWER NEVER STANDS FOR THIS REQUEST, whatever it says: removed first.
+	request, err := newRequest()
+	if err == nil {
+		if err = os.Remove(heldPath(s.restartFile)); errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+	}
+
+	if err == nil {
+		err = writeRootRecord(s.restartFile, agentRestart{Attempt: attempt, Request: request})
+	}
+
+	if err != nil {
 		s.say(fmt.Sprintf("the agent's restart could not be asked: %v", err))
 
 		return
 	}
 
 	// ASKED ONCE: what it became is read at the next step, from the attempt then recorded.
-	p.asked = true
+	p.asked, p.request, p.askedAt = true, request, time.Now()
 
 	if err := s.reload(ctx); err != nil {
 		s.say(fmt.Sprintf("the agent's unit's reload answered: %v", err))
 	}
+
+	p.answered = time.Now()
 }
 
 // leave lets attempt go to whatever else decides it, saying why: recorded running, its count
@@ -554,9 +594,36 @@ func backOff(n int) time.Duration { return restartBackOff << (n - 1) }
 // among them, which starts nothing) and that start is the settle's to give, and a marker past its
 // deadline is no settle's. An end is judged once it is gone.
 func (s *agentSupervisor) settling() bool {
-	_, held, err := guestcheckout.SettledUntil(s.marker, time.Now())
+	held, _, err := guestcheckout.SettleOf(s.marker, time.Now())
 
 	return err != nil || held
+}
+
+// stoppedBySettle says attempt's stop came of a settle that signalled the agent's unit, as its note
+// records: a supervisor that looked late, or one started again since, knows it too.
+func (s *agentSupervisor) stoppedBySettle(attempt string) bool {
+	end, err := readAgentExit(s.c.state, attempt)
+
+	return err == nil && bySettle(s.settleNote, end.At, s.c.rootOnly)
+}
+
+// settledDuring says a settle signalled the agent's unit while a reload ran, from asked to
+// answered: one that may have ended its start before it could answer.
+func (s *agentSupervisor) settledDuring(asked, answered time.Time) bool {
+	at, ok := settledAt(s.settleNote, s.c.rootOnly)
+
+	return ok && !at.Before(asked) && !at.After(answered)
+}
+
+// heldBack says the start the supervisor's restart p asked answered that a settle held it back.
+// An answer that cannot be read may say so, and is taken as held: could-not-tell charges nothing.
+func (s *agentSupervisor) heldBack(p *pendingRestart) bool {
+	r, err := readRestart(heldPath(s.restartFile), s.c.rootOnly)
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+
+	return r.Request == p.request && r.Attempt == p.attempt && r.Held && !r.Settle
 }
 
 // conversation is the conversation the agent's start names.
@@ -671,6 +738,7 @@ func agentSupervise(ctx context.Context, env cli.Env, args []string) error {
 	fs.StringVar(&s.request, "request", defaultAgentRequest, "the agent's start's request, root's")
 	fs.StringVar(&s.restartFile, "restart", defaultAgentRestart, "the restart this asks of the unit's reload, root's")
 	fs.StringVar(&s.marker, "marker", guestcheckout.SettledMarker, "a settle's marker")
+	fs.StringVar(&s.settleNote, "settle-ended", defaultAgentSettleEnded, "where a settle names the attempt it ended")
 	fs.StringVar(&unit.unit, "unit", defaultAgentUnit, "the agent's unit")
 	fs.StringVar(&unit.systemctl, "systemctl", "/usr/bin/systemctl", "systemctl, by an absolute path")
 
@@ -679,7 +747,7 @@ func agentSupervise(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	for _, path := range []string{s.c.state, s.c.cgroup, s.c.attempt, s.c.supervision, s.request, s.restartFile,
-		s.marker, unit.systemctl} {
+		s.marker, s.settleNote, unit.systemctl} {
 		if !filepath.IsAbs(path) {
 			return fmt.Errorf("billet guest agent supervise: %q is not an absolute path", path)
 		}

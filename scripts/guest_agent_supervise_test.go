@@ -81,28 +81,51 @@ func TestTheAgentsSupervisorShipsAsAUnitOfItsOwn(t *testing.T) {
 func TestTheImageGateRefusesASupervisorItCannotVouchFor(t *testing.T) {
 	t.Parallel()
 
-	good := "[Unit]\nDescription=x\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\n" +
-		"ExecStart=/usr/libexec/billet/billet guest agent supervise\nRestart=always\nRestartSec=1\n"
-
-	codingAgent := "[Service]\nType=oneshot\nRemainAfterExit=yes\n" +
-		"ExecStart=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json\n" +
-		"ExecReload=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json " +
+	good := builtUnit(t, "billet-guest-agent-supervise.service")
+	codingAgent := builtUnit(t, "billet-guest-coding-agent.service")
+	reload := "ExecReload=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json " +
 		"--restart /run/billet/agent-restart\n"
 
-	gate := func(unit string, links []string, agent string) string {
+	gateWith := func(unit string, links []string, agent string, others map[string]string) string {
+		all := map[string]string{"billet-guest-coding-agent.service": agent}
+		for name, text := range others {
+			all[name] = text
+		}
+
 		return runUnitGate(t, "BILLET_GUEST_AGENT_SUPERVISE_GATE", "billet-guest-agent-supervise.service", unit,
-			links, map[string]string{"billet-guest-coding-agent.service": agent})
+			links, all)
 	}
 
-	// A CODING AGENT'S UNIT WHOSE RELOAD IS NO RESTART its supervisor could ask, or whose reload a
-	// later empty line clears.
-	for name, agent := range map[string]string{
-		"no restart": strings.Replace(codingAgent, " --restart /run/billet/agent-restart", "", 1),
-		"cleared":    codingAgent + "ExecReload=\n",
+	gate := func(unit string, links []string, agent string) string { return gateWith(unit, links, agent, nil) }
+
+	// A CODING AGENT'S UNIT WHOSE RELOAD IS NO RESTART its supervisor could ask, whose reload a later
+	// empty line clears, which is moved out of [Service] where systemd reads it (#1463), or which a
+	// drop-in clears or runs as another account.
+	for name, c := range map[string]struct {
+		agent  string
+		others map[string]string
+	}{
+		"no restart": {agent: strings.Replace(codingAgent, " --restart /run/billet/agent-restart", "", 1)},
+		"cleared":    {agent: codingAgent + "ExecReload=\n"},
+		// A SECOND RELOAD COMMAND, which systemd runs after the first.
+		"twice": {agent: codingAgent + reload},
+		"moved into [Unit]": {agent: strings.Replace(strings.Replace(codingAgent, reload, "", 1), "[Unit]\n",
+			"[Unit]\n"+reload, 1)},
+		"cleared by its drop-in": {agent: codingAgent, others: map[string]string{
+			"billet-guest-coding-agent.service.d/reload.conf": "[Service]\nExecReload=\n"}},
+		"cleared by a prefix's drop-in": {agent: codingAgent, others: map[string]string{
+			"/usr/lib/systemd/system/billet-guest-coding-.service.d/reload.conf": "[Service]\nExecReload=\n"}},
+		"another account by its drop-in": {agent: codingAgent, others: map[string]string{
+			"billet-.service.d/user.conf": "[Service]\nUser=runner\n"}},
 	} {
-		if got := gate(good, nil, agent); got != "FAIL" {
+		if got := gateWith(good, nil, c.agent, c.others); got != "FAIL" {
 			t.Errorf("the image gate answers %q for a coding agent's unit whose reload is %s, want FAIL", got, name)
 		}
+	}
+
+	if got := gateWith(good, nil, codingAgent, map[string]string{
+		"billet-guest-agent-supervise.service.d/user.conf": "[Service]\nUser=runner\n"}); got != "FAIL" {
+		t.Errorf("the image gate answers %q for a supervisor a drop-in gives an account, want FAIL", got)
 	}
 
 	for name, tc := range map[string]struct {
