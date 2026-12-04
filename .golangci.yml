@@ -734,6 +734,16 @@ linters:
           allow:
             - $gostd
 
+        # How worn a host's NVMe drives are, from each drive's health log through
+        # smartctl (#707): read by the node's metrics and `billet check`, and a leaf,
+        # the standard library only.
+        drivewear:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/drivewear/**"
+          allow:
+            - $gostd
+
         thinpool:
           list-mode: strict
           files:

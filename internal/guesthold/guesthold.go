@@ -120,8 +120,21 @@ const ClockTolerance = time.Second
 // receiver mounting its owner's home (ReceivesHome); 5, its checkout service's hold, and
 // its agent's copy of a fork's view (ForksCheckout); 6, that receiver holding the
 // workspace's repository token, and git's helper reading it there (ReceivesToken); 7, its
-// start asking its coding agent a scheduled run's prompt (TakesAgentTask).
-const BarrierRevision = 7
+// start asking its coding agent a scheduled run's prompt (TakesAgentTask); 8, its barrier
+// carrying an application's warm stack across a fork (CarriesWarmStack).
+const BarrierRevision = 8
+
+// WarmStackRevision is the first revision whose barrier carries an application's golden's
+// warm stack across a fork (#518): its containers kept, each restarted through dockerd
+// unless its service keeps its process, the fork released only once each runs on it. No
+// node requires it: the barrier travels with the golden's guest, and every earlier one
+// refuses a guest running docker.service or a container's scope, so no application's
+// golden is captured or released under one (ADR-017).
+const WarmStackRevision = 8
+
+// CarriesWarmStack reports whether a fork whose barrier ran revision carried its golden's
+// warm stack.
+func CarriesWarmStack(revision int) bool { return revision >= WarmStackRevision }
 
 // TaskRevision is the first revision whose guest reads a scheduled run's prompt and
 // permission mode from its metadata and starts its coding agent asked it, through

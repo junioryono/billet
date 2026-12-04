@@ -341,35 +341,43 @@ func TestASpotWarningFailsTheRightLeaseWithItsReason(t *testing.T) {
 }
 
 // A PROVIDER'S OWN REASON IS THE ONE RECORDED: a full root pool stops its guests
-// under billet's root-pool-full reason, which the ledger maps to a disruption of its
-// own (ADR-033), and the guest is torn down.
+// under billet's root-pool-full reason, and rules that could not be put back stop a
+// listed job under billet's egress-unrestored reason (#1450), and the guest is torn
+// down. What disruption each reason is, alloc's reason_test.go holds.
 func TestAProvidersOwnReasonIsTheOneRecorded(t *testing.T) {
-	p := &fakeProvider{kind: config.ProviderDocker}
-	a, host := newAllocatorWithHost(t)
-	r := New(a, host, &fakeJIT{setID: 7}, p, nil)
-	lease := assignedLease(t, a)
+	for _, c := range []struct{ action, reason string }{
+		{"root-pool-full", alloc.RootPoolFullReason},
+		{"egress-unrestored", alloc.EgressUnrestoredReason},
+	} {
+		t.Run(c.action, func(t *testing.T) {
+			p := &fakeProvider{kind: config.ProviderDocker}
+			a, host := newAllocatorWithHost(t)
+			r := New(a, host, &fakeJIT{setID: 7}, p, nil)
+			lease := assignedLease(t, a)
 
-	if err := r.Launch(t.Context(), lease, dockerSpec(), Job{RequestID: 11, Event: "push"}); err != nil {
-		t.Fatalf("Launch: %v", err)
-	}
+			if err := r.Launch(t.Context(), lease, dockerSpec(), Job{RequestID: 11, Event: "push"}); err != nil {
+				t.Fatalf("Launch: %v", err)
+			}
 
-	notice := &provider.InterruptionNotice{
-		InstanceID: "instance-" + provider.InstanceName(lease.ID),
-		Action:     "root-pool-full",
-		Reason:     alloc.RootPoolFullReason,
-	}
-	if err := r.handleInterruption(t.Context(), notice); err != nil {
-		t.Fatalf("handleInterruption: %v", err)
-	}
+			notice := &provider.InterruptionNotice{
+				InstanceID: "instance-" + provider.InstanceName(lease.ID),
+				Action:     c.action,
+				Reason:     c.reason,
+			}
+			if err := r.handleInterruption(t.Context(), notice); err != nil {
+				t.Fatalf("handleInterruption: %v", err)
+			}
 
-	if got, err := a.HistoryFailureReason(t.Context(), lease.ID); err != nil {
-		t.Fatalf("HistoryFailureReason: %v", err)
-	} else if got != alloc.RootPoolFullReason {
-		t.Errorf("failure reason = %q, want the provider's own", got)
-	}
+			if got, err := a.HistoryFailureReason(t.Context(), lease.ID); err != nil {
+				t.Fatalf("HistoryFailureReason: %v", err)
+			} else if got != c.reason {
+				t.Errorf("failure reason = %q, want the provider's own", got)
+			}
 
-	if len(p.destroyed) != 1 {
-		t.Errorf("destroyed %d instances, want the stopped one", len(p.destroyed))
+			if len(p.destroyed) != 1 {
+				t.Errorf("destroyed %d instances, want the stopped one", len(p.destroyed))
+			}
+		})
 	}
 }
 

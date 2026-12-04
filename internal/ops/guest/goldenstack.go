@@ -574,6 +574,12 @@ func probeLoopback(ctx context.Context, h goldenspec.Health) bool {
 
 		return true
 	case goldenspec.HealthHTTP:
+		// HELD TO THE DECLARATION'S GRAMMAR whoever asks, a fork's barrier reading its
+		// record among them: nothing else is asked of the loopback.
+		if goldenspec.CheckLoopbackURL(h.URL) != nil {
+			return false
+		}
+
 		port, path := loopbackTarget(h.URL)
 		if port == "" {
 			return false

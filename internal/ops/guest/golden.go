@@ -301,7 +301,7 @@ func secretsReceiverListens() (bool, error) {
 // build whose agent saw it record nothing (unrecorded) is unfit for its build and claims
 // nothing, whatever a record left from before says.
 func asApplicationBuild(fork *guesthold.Fork, listens, dropped func() (bool, error), outcome string,
-	unrecorded bool,
+	unrecorded bool, keep func() error,
 ) {
 	barrier := fork.Unfit
 
@@ -325,7 +325,18 @@ func asApplicationBuild(fork *guesthold.Fork, listens, dropped func() (bool, err
 			return "", ""
 		}
 
-		return applicationClaim(outcome)
+		commit, digest := applicationClaim(outcome)
+		if commit == "" {
+			return "", ""
+		}
+
+		// THE LAST EXCHANGE BEFORE ITS CAPTURE: what the golden keeps of its warm stack is
+		// recorded here, in the hold's memory and so in every fork's, or nothing is claimed.
+		if keep == nil || keep() != nil {
+			return "", ""
+		}
+
+		return commit, digest
 	}
 }
 
