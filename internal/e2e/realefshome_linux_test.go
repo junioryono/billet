@@ -483,7 +483,8 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 	current = restartNodeUnderAWriter(t, s, env, sh, a, gateway, fixed, firstHomes, efsNode, deployment)
 
 	// 5. HOW LONG A GUEST'S MOUNT BLOCKS when the tunnel reaches no mount target.
-	mountBlocksWhileUnreachable(t, s, env, current, create, homes)
+	mountBlocksWhileUnreachable(t, s, env, current, openHomeShell(t, current, provider.InstanceName(a.CurrentCompute)),
+		gateway, create, homes)
 }
 
 // restartNodeUnderAWriter is item 4: a runner writer on a's home, the node process ended
@@ -564,6 +565,15 @@ func restartNodeUnderAWriter(t *testing.T, s *stack, env realWorkspaceHost, sh *
 
 	registeredAt := time.Now()
 
+	// THE GUEST'S CLOCK AT THE REGISTRATION, so the writer's resumption is measured on the
+	// clock its own times are written in.
+	guestAt, status := sh.run(t, "date +%s.%N")
+	registeredOnGuest, err := strconv.ParseFloat(guestAt, 64)
+
+	if status != "0" || err != nil {
+		t.Fatalf("read the guest's clock (%s): %q", status, guestAt)
+	}
+
 	waitUntilWithin(t, 3*time.Minute, "the control plane to renew the home on the replacement", func() bool {
 		return fixed.renewals.Load() > 0
 	})
@@ -577,34 +587,40 @@ func restartNodeUnderAWriter(t *testing.T, s *stack, env realWorkspaceHost, sh *
 		return status == "0"
 	})
 
-	recoveredIn := time.Since(registeredAt)
-
 	if out, _ := sh.run(t, "cat /tmp/w.err 2>/dev/null; echo end"); out != "end" {
 		t.Fatalf("the writer saw errors while its home's tunnel was made again: %q", strings.TrimSuffix(out, "end"))
 	}
 
-	// THE STALL, from the writer's own times.
-	out, status := sh.run(t, "awk 'NR > 1 && $1 - p > g {g = $1 - p} {p = $1} END {printf \"%.1f %d\", g, NR}' "+
-		"/tmp/w.progress")
+	// THE STALL, from the writer's own times: its longest gap, and the write that ended it.
+	out, status := sh.run(t, "awk 'NR > 1 && $1 - p > g {g = $1 - p; r = $1} {p = $1} "+
+		"END {printf \"%.1f %.3f %d\", g, r, NR}' /tmp/w.progress")
 	fields := strings.Fields(out)
 
-	if status != "0" || len(fields) != 2 || fields[1] != "400" {
-		t.Fatalf("the writer's progress: %q (%s), want its longest gap and 400 lines", out, status)
+	if status != "0" || len(fields) != 3 || fields[2] != "400" {
+		t.Fatalf("the writer's progress: %q (%s), want its longest gap, the write that ended it and 400 lines", out,
+			status)
+	}
+
+	resumedOnGuest, err := strconv.ParseFloat(fields[1], 64)
+	if err != nil {
+		t.Fatalf("the writer's resumption: %q", fields[1])
 	}
 
 	t.Logf("MEASURED: the writer stalled %s s on the hard mount while no node process ran (stopped %s before the "+
-		"replacement registered); the plane renewed the home %d time(s) on the replacement's registration, and the "+
-		"writer resumed and finished %s after it, with no error", fields[0],
-		registeredAt.Sub(stoppedAt).Round(time.Second), fixed.renewals.Load(), recoveredIn.Round(time.Second))
+		"replacement registered); the plane renewed the home %d time(s) on the replacement's registration, the "+
+		"writer's first write after its stall came %.1f s after that registration, and it finished all 400 writes "+
+		"with no error", fields[0], registeredAt.Sub(stoppedAt).Round(time.Second), fixed.renewals.Load(),
+		resumedOnGuest-registeredOnGuest)
 
 	return np.provider
 }
 
-// mountBlocksWhileUnreachable is item 5: every mount target dropped inside the sandbox, a
-// second workspace's start, and a mount(2) of the home in its guest timed while its node's
-// tunnel reaches nothing; then the drop removed, and the start's recovery timed.
+// mountBlocksWhileUnreachable is item 5: every mount target dropped inside the sandbox; a
+// mount(2) of the home timed in a's guest (shA), through its node's tunnel, which reaches
+// nothing; a second workspace's start, which waits on its home's mount and offers no terminal
+// until it runs; then the drop removed, and the start's recovery timed.
 func mountBlocksWhileUnreachable(t *testing.T, s *stack, env realWorkspaceHost, current provider.Provider,
-	create func(string) (workspace.Workspace, time.Time), homes realEFSHomes,
+	shA *homeShell, gatewayA string, create func(string) (workspace.Workspace, time.Time), homes realEFSHomes,
 ) {
 	t.Helper()
 
@@ -648,33 +664,29 @@ func mountBlocksWhileUnreachable(t *testing.T, s *stack, env realWorkspaceHost, 
 
 	t.Cleanup(undrop)
 
-	b, asked := create("efs-b")
-
-	sh := openHomeShell(t, current, provider.InstanceName(b.CurrentCompute))
-
-	gateway, status := sh.run(t, "ip -4 route show default | awk '{print $3; exit}'")
-	if status != "0" || gateway == "" {
-		t.Fatalf("efs-b's gateway (%s): %q", status, gateway)
-	}
-
-	// THE GUEST'S OWN mount(2), with the receiver's options, bounded at two minutes.
-	out, status := sh.run(t, "sudo mkdir -p /mnt/efs-probe && s=$(date +%s.%N); sudo timeout 120 mount -t nfs4 -o "+
-		receiverOptions(gateway)+" "+gateway+":/ /mnt/efs-probe; r=$?; e=$(date +%s.%N); sudo umount /mnt/efs-probe 2>/dev/null; "+
-		"awk -v s=$s -v e=$e -v r=$r 'BEGIN {printf \"%d %.1f\", r, e - s}'")
+	// A's GUEST's OWN mount(2), with the receiver's options, bounded at two minutes.
+	out, status := shA.run(t, "sudo mkdir -p /mnt/efs-probe && s=$(date +%s.%N); sudo timeout 120 mount -t nfs4 -o "+
+		receiverOptions(gatewayA)+" "+gatewayA+":/ /mnt/efs-probe; r=$?; e=$(date +%s.%N); "+
+		"sudo umount /mnt/efs-probe 2>/dev/null; awk -v s=$s -v e=$e -v r=$r 'BEGIN {printf \"%d %.1f\", r, e - s}'")
 	fields := strings.Fields(out)
 
 	if status != "0" || len(fields) != 2 {
 		t.Fatalf("time a mount while the mount targets are dropped (%s): %q", status, out)
 	}
 
-	state := workspaceIn(t, s, b.ID).State
+	t.Logf("MEASURED: with every mount target dropped, a guest's mount(2) through its node's tunnel answered %s "+
+		"after %s s (124 is the two-minute bound)", fields[0], fields[1])
 
-	t.Logf("MEASURED: with every mount target dropped, the guest's mount(2) answered %s after %s s (124 is the "+
-		"two-minute bound); efs-b was %s %s after its create", fields[0], fields[1], state,
-		time.Since(asked).Round(time.Second))
+	// A START WHILE NOTHING IS REACHABLE: its home's mount waits, and it does not run.
+	b, asked := create("efs-b")
 
-	if state == workspace.StateRunning {
+	time.Sleep(90 * time.Second)
+
+	if state := workspaceIn(t, s, b.ID).State; state == workspace.StateRunning {
 		t.Fatal("efs-b ran with its home unreachable")
+	} else {
+		t.Logf("MEASURED: efs-b was %s %s after its create, its home unreachable", state,
+			time.Since(asked).Round(time.Second))
 	}
 
 	undrop()
@@ -685,7 +697,9 @@ func mountBlocksWhileUnreachable(t *testing.T, s *stack, env realWorkspaceHost, 
 		return workspaceIn(t, s, b.ID).State == workspace.StateRunning
 	})
 
-	if out, status := sh.run(t, "awk -v m="+agentauth.HomeMount+" '$2==m {print $3}' /proc/mounts"); status != "0" ||
+	shB := openHomeShell(t, current, provider.InstanceName(workspaceIn(t, s, b.ID).CurrentCompute))
+
+	if out, status := shB.run(t, "awk -v m="+agentauth.HomeMount+" '$2==m {print $3}' /proc/mounts"); status != "0" ||
 		out != "nfs4" {
 		t.Fatalf("efs-b runs and its home is %q (%s), want nfs4", out, status)
 	}
