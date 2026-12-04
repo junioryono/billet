@@ -33,8 +33,23 @@ const realCompose = `services:
     image: nginx:alpine
     pull_policy: never
     entrypoint: ["true"]
+  given:
+    image: nginx:alpine
+    pull_policy: never
+    privileged: true
+    pid: host
+    ipc: host
+    uts: host
+    cap_add: [SYS_PTRACE]
+    device_cgroup_rules: ["c 1:3 r"]
+    security_opt: [seccomp=unconfined]
+    volumes: [bound:/data]
+    tmpfs: [/scratch]
 volumes:
   data: {}
+  bound:
+    driver: local
+    driver_opts: {type: none, o: bind, device: /tmp}
 `
 
 // THE DOCKER ADAPTER READS A REAL DOCKERD AS THE BUILD NEEDS IT (#518), measured against the
@@ -87,8 +102,8 @@ func TestTheDockerAdapterReadsARealDockerd(t *testing.T) {
 
 	slices.Sort(services)
 
-	if !slices.Equal(services, []string{"db", "once"}) {
-		t.Fatalf("compose names %q, want db and once", services)
+	if !slices.Equal(services, []string{"db", "given", "once"}) {
+		t.Fatalf("compose names %q, want db, given and once", services)
 	}
 
 	if err := d.Up(ctx); err != nil {
@@ -118,7 +133,7 @@ func TestTheDockerAdapterReadsARealDockerd(t *testing.T) {
 
 	for {
 		seen = own()
-		if seen["db"].Health == "healthy" && seen["once"].State == "exited" {
+		if seen["db"].Health == "healthy" && seen["once"].State == "exited" && seen["given"].State == "running" {
 			break
 		}
 
@@ -132,8 +147,23 @@ func TestTheDockerAdapterReadsARealDockerd(t *testing.T) {
 	db, once := seen["db"], seen["once"]
 
 	if len(db.ID) != 64 || db.State != "running" || db.Privileged || db.HostNetwork || db.HostPID ||
-		len(db.CapAdd) != 0 || db.Devices != 0 || !slices.Equal(db.Mounts, []string{"volume"}) {
-		t.Errorf("the warm service reads %+v, want running, healthy, given nothing, on one named volume", db)
+		len(db.CapAdd) != 0 || db.Devices != 0 || db.Unconfined ||
+		!slices.Equal(db.Mounts, []guestgolden.Mount{{Type: "volume", Driver: "local"}}) {
+		t.Errorf("the warm service reads %+v, want running, healthy, given nothing, on one plain volume", db)
+	}
+
+	// WHAT A REAL DOCKERD SAYS OF ONE GIVEN THE GUEST, read field by field: each must reach
+	// the judgement, never a zero value.
+	given := seen["given"]
+	if !given.Privileged || !given.HostPID || !given.HostIPC || !given.HostUTS ||
+		!slices.Contains(given.CapAdd, "SYS_PTRACE") && !slices.Contains(given.CapAdd, "CAP_SYS_PTRACE") ||
+		given.Devices == 0 || !given.Unconfined {
+		t.Errorf("the container given the guest reads %+v, want every grant read", given)
+	}
+
+	bound := slices.IndexFunc(given.Mounts, func(m guestgolden.Mount) bool { return m.Type == "volume" })
+	if bound < 0 || given.Mounts[bound].Driver != "local" || given.Mounts[bound].Options == 0 {
+		t.Errorf("the volume binding a path reads %+v, want the local driver with its options", given.Mounts)
 	}
 
 	if once.ExitCode != 0 {
@@ -144,7 +174,7 @@ func TestTheDockerAdapterReadsARealDockerd(t *testing.T) {
 		t.Fatalf("Remove: %v", err)
 	}
 
-	if after := own(); len(after) != 1 || after["db"].ID != db.ID {
-		t.Errorf("after the one-shot's removal the project holds %+v, want db alone", after)
+	if after := own(); len(after) != 2 || after["db"].ID != db.ID || after["once"].ID != "" {
+		t.Errorf("after the one-shot's removal the project holds %+v, want db and given", after)
 	}
 }

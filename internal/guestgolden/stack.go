@@ -36,16 +36,43 @@ type Container struct {
 	State    string
 	ExitCode int
 	Health   string
-	// Privileged, the host namespaces it shares, the capabilities added and the devices it
-	// is given: what a warm container may have none of.
-	Privileged  bool
-	HostPID     bool
-	HostIPC     bool
-	HostNetwork bool
-	CapAdd      []string
-	Devices     int
-	// Mounts is every mount's type: a warm container's are named volumes alone.
-	Mounts []string
+	// OneOff is a container `docker compose run` made, never a service's own.
+	OneOff bool
+	// Privileged, the host namespaces it shares, the capabilities added, the devices it is
+	// given (by path, by request or by a cgroup rule), its confinement turned off, and a
+	// cgroup parent of its own: what a warm container may have none of.
+	Privileged   bool
+	HostPID      bool
+	HostIPC      bool
+	HostNetwork  bool
+	HostUTS      bool
+	HostUserns   bool
+	HostCgroupns bool
+	CapAdd       []string
+	Devices      int
+	Unconfined   bool
+	CgroupParent string
+	// Mounts is every mount: a warm container's are plain local volumes alone.
+	Mounts []Mount
+}
+
+// Mount is one mount of a container: its type and, for a volume, its driver and how many
+// options the volume was made with.
+type Mount struct {
+	Type    string
+	Driver  string
+	Options int
+}
+
+// plainVolume reports whether m is a volume of the local driver made with no option: never
+// a local volume binding a path (driver_opts o=bind), a remote mount, or another driver's.
+func plainVolume(m Mount) bool { return m.Type == "volume" && m.Driver == "local" && m.Options == 0 }
+
+// givesNothing reports whether c is given nothing of the guest's.
+func givesNothing(c *Container) bool {
+	return !c.Privileged && !c.HostPID && !c.HostIPC && !c.HostNetwork && !c.HostUTS && !c.HostUserns &&
+		!c.HostCgroupns && len(c.CapAdd) == 0 && c.Devices == 0 && !c.Unconfined && c.CgroupParent == "" &&
+		!slices.ContainsFunc(c.Mounts, func(m Mount) bool { return !plainVolume(m) })
 }
 
 // Docker is the build's dockerd and the application's compose project, each a call a
@@ -169,6 +196,12 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 		return why
 	}
 
+	// AND THE WARM SERVICES HEALTHY STILL, without the checkout's: what the golden carries is
+	// judged as it will be carried.
+	if why := awaitHealthy(ctx, spec, spec.WarmServices(), d, s); why != "" {
+		return why
+	}
+
 	// EVERY CONTAINER DOCKERD HOLDS, judged last, whoever made it: the warm-up may have run
 	// anything.
 	containers, err := d.Containers(ctx)
@@ -187,6 +220,11 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 
 	if err := s.Record(record); err != nil {
 		return failed(ctx)
+	}
+
+	// WITHIN ITS BOUND OR NOT AT ALL: a build that ran past its timeout is never built.
+	if ctx.Err() != nil {
+		return guesthold.RefusedTimedOut
 	}
 
 	return ""
@@ -335,13 +373,16 @@ func judge(spec goldenspec.Spec, containers []Container) (StackRecord, string) {
 	for i := range containers {
 		c := &containers[i]
 		svc, declared := spec.Services[c.Service]
-		if c.Project != spec.Compose.Project || !declared || svc.Class != goldenspec.ClassWarm {
+		if c.Project != spec.Compose.Project || !declared || svc.Class != goldenspec.ClassWarm || c.OneOff {
 			return StackRecord{}, guesthold.RefusedUnclassified
 		}
 
-		if c.State != "running" || c.Privileged || c.HostPID || c.HostIPC || c.HostNetwork || len(c.CapAdd) > 0 ||
-			c.Devices > 0 || slices.ContainsFunc(c.Mounts, func(m string) bool { return m != "volume" }) {
+		if c.State != "running" || !givesNothing(c) {
 			return StackRecord{}, guesthold.RefusedWarm
+		}
+
+		if svc.Health.Kind == goldenspec.HealthCompose && c.Health != "healthy" {
+			return StackRecord{}, guesthold.RefusedUnhealthy
 		}
 
 		entry := record.Services[c.Service]
@@ -366,10 +407,10 @@ func judge(spec goldenspec.Spec, containers []Container) (StackRecord, string) {
 }
 
 // Check refuses a record no build leaves: a project, and every warm service by at least one
-// container named whole.
+// container named whole. A stack of checkout services alone leaves no warm one.
 func (r StackRecord) Check() error {
-	if r.Project == "" || len(r.Services) == 0 {
-		return errors.New("guestgolden: a stack record names no project or no warm service")
+	if r.Project == "" {
+		return errors.New("guestgolden: a stack record names no project")
 	}
 
 	for name, s := range r.Services {

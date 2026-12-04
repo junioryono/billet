@@ -3,6 +3,8 @@ package guest
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,6 +25,7 @@ import (
 	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guestgolden"
+	"github.com/junioryono/billet/internal/regularfile"
 )
 
 // stackPath is the PATH every command the stack runs is given, from nothing.
@@ -47,7 +51,7 @@ func stackSteps(repository, commit string) guestgolden.StackSteps {
 		},
 		Probe: probeLoopback,
 		WarmUp: func(ctx context.Context, argv []string, checkout string) error {
-			return warmUp(ctx, argv, checkout, defaultSecretsUser, []string{
+			return warmUp(ctx, systemctlRun, argv, checkout, defaultSecretsUser, []string{
 				"BILLET_GOLDEN_BUILD=1", "BILLET_CHECKOUT=" + checkout, "BILLET_REPOSITORY=" + repository,
 				"BILLET_GOLDEN_COMMIT=" + commit,
 			})
@@ -85,25 +89,17 @@ func runBounded(ctx context.Context, dir string, cred *syscall.Credential, env [
 	// A GRANDCHILD HOLDING A PIPE never keeps Wait past this.
 	cmd.WaitDelay = 5 * time.Second
 
+	// THE PROGRAM BY NAME ALONE: its arguments may be the repository's words (a warm-up's
+	// command, a compose project), and nothing of them is quoted.
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("%s %s: %w", filepath.Base(name), firstWord(args), err)
+		return nil, fmt.Errorf("%s: %w", filepath.Base(name), err)
 	}
 
 	if stdout.over {
-		return nil, fmt.Errorf("%s %s answered past its bound", filepath.Base(name), firstWord(args))
+		return nil, fmt.Errorf("%s answered past its bound", filepath.Base(name))
 	}
 
 	return stdout.b.Bytes(), nil
-}
-
-func firstWord(args []string) string {
-	for _, a := range args {
-		if !strings.HasPrefix(a, "-") {
-			return a
-		}
-	}
-
-	return ""
 }
 
 // limitedBuffer keeps at most maxStackOutput bytes and says whether more came.
@@ -132,18 +128,32 @@ type dockerCLI struct {
 	compose    goldenspec.Compose
 	checkout   string
 	daemonJSON string
-	// startUnit starts docker.service; a test's dockerd is already running and is never
-	// configured.
+	// startUnit configures and starts docker.service and requires live-restore of it; a
+	// test's dockerd is already running, and is neither configured nor required to keep its
+	// containers.
 	startUnit bool
+	// systemctl is systemctl's path; empty is the guest's.
+	systemctl string
+}
+
+func (d *dockerCLI) systemctlBin() string {
+	if d.systemctl == "" {
+		return "/usr/bin/systemctl"
+	}
+
+	return d.systemctl
 }
 
 func (d *dockerCLI) run(ctx context.Context, args ...string) ([]byte, error) {
-	// THIS PROCESS'S OWN HOME: the docker CLI loads no plugin, compose among them, from a
-	// configuration it cannot read (measured on the shared host, docker 29.9, 2026-12-04).
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, fmt.Errorf("find this process's home for docker: %w", err)
+	// THIS PROCESS'S OWN HOME, from the account database: the docker CLI loads no plugin,
+	// compose among them, from a configuration it cannot read (measured on the shared host,
+	// docker 29.9, 2026-12-04), and the agent's unit sets no $HOME.
+	self, err := user.Current()
+	if err != nil || self.HomeDir == "" {
+		return nil, errors.New("find this process's home for docker")
 	}
+
+	home := self.HomeDir
 
 	return runBounded(ctx, d.checkout, nil, []string{"HOME=" + home}, d.bin, args...)
 }
@@ -169,21 +179,45 @@ func (d *dockerCLI) composeArgs(args ...string) []string {
 }
 
 // Start configures dockerd to keep its containers across its own restart (live-restore),
-// merged into what the image configures, and starts it; it answers once dockerd answers.
+// merged into what the image configures, starts it, and answers once dockerd answers with
+// live-restore on: a dockerd that was already running is restarted once to take it.
 func (d *dockerCLI) Start(ctx context.Context) error {
 	if d.startUnit {
 		if err := liveRestore(d.daemonJSON); err != nil {
 			return err
 		}
 
-		if _, err := runBounded(ctx, "/", nil, nil, "/usr/bin/systemctl", "start", "docker.service"); err != nil {
+		if _, err := runBounded(ctx, "/", nil, nil, d.systemctlBin(), "start", "docker.service"); err != nil {
 			return err
 		}
 	}
 
-	for {
-		if _, err := d.run(ctx, "info", "--format", "{{.ServerVersion}}"); err == nil {
+	for restarted := false; ; restarted = true {
+		on, err := d.awaitDockerd(ctx)
+		if err != nil {
+			return err
+		}
+
+		if on || !d.startUnit {
 			return nil
+		}
+
+		if restarted {
+			return errors.New("dockerd runs without live-restore, so a fork's restart of it would end every warm container")
+		}
+
+		if _, err := runBounded(ctx, "/", nil, nil, d.systemctlBin(), "restart", "docker.service"); err != nil {
+			return err
+		}
+	}
+}
+
+// awaitDockerd waits for dockerd to answer, and reports whether it keeps its containers
+// across its restart.
+func (d *dockerCLI) awaitDockerd(ctx context.Context) (bool, error) {
+	for {
+		if out, err := d.run(ctx, "info", "--format", "{{.LiveRestoreEnabled}}"); err == nil {
+			return strings.TrimSpace(string(out)) == "true", nil
 		}
 
 		pause := time.NewTimer(time.Second)
@@ -192,26 +226,45 @@ func (d *dockerCLI) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			pause.Stop()
 
-			return ctx.Err()
+			return false, ctx.Err()
 		case <-pause.C:
 		}
 	}
 }
 
+// maxDaemonJSON bounds dockerd's configuration as the build reads it.
+const maxDaemonJSON = 1 << 20
+
 // liveRestore sets live-restore in the daemon configuration at path, keeping every other key
-// the image set; a configuration that is there and cannot be read is refused, never replaced.
+// the image set, numbers as written; a configuration that is there and is not one JSON
+// object, or is no regular file, is refused, never replaced.
 func liveRestore(path string) error {
 	config := map[string]any{}
 
-	raw, err := os.ReadFile(path)
+	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
 		return fmt.Errorf("read dockerd's configuration: %w", err)
-	case len(bytes.TrimSpace(raw)) > 0:
-		if err := json.Unmarshal(raw, &config); err != nil {
-			return errors.New("dockerd's configuration is not one JSON object, so it is not changed")
+	default:
+		raw, rerr := io.ReadAll(io.LimitReader(f, maxDaemonJSON+1))
+		_ = f.Close()
+
+		if rerr != nil || len(raw) > maxDaemonJSON {
+			return errors.New("dockerd's configuration could not be read whole, so it is not changed")
+		}
+
+		if len(bytes.TrimSpace(raw)) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+
+			var read map[string]any
+			if err := dec.Decode(&read); err != nil || read == nil || dec.More() {
+				return errors.New("dockerd's configuration is not one JSON object, so it is not changed")
+			}
+
+			config = read
 		}
 	}
 
@@ -277,16 +330,45 @@ type inspected struct {
 		Labels map[string]string `json:"Labels"`
 	} `json:"Config"`
 	HostConfig struct {
-		Privileged  bool              `json:"Privileged"`
-		PidMode     string            `json:"PidMode"`
-		IpcMode     string            `json:"IpcMode"`
-		NetworkMode string            `json:"NetworkMode"`
-		CapAdd      []string          `json:"CapAdd"`
-		Devices     []json.RawMessage `json:"Devices"`
+		Privileged        bool              `json:"Privileged"`
+		PidMode           string            `json:"PidMode"`
+		IpcMode           string            `json:"IpcMode"`
+		NetworkMode       string            `json:"NetworkMode"`
+		UTSMode           string            `json:"UTSMode"`
+		UsernsMode        string            `json:"UsernsMode"`
+		CgroupnsMode      string            `json:"CgroupnsMode"`
+		CgroupParent      string            `json:"CgroupParent"`
+		CapAdd            []string          `json:"CapAdd"`
+		Devices           []json.RawMessage `json:"Devices"`
+		DeviceRequests    []json.RawMessage `json:"DeviceRequests"`
+		DeviceCgroupRules []string          `json:"DeviceCgroupRules"`
+		SecurityOpt       []string          `json:"SecurityOpt"`
 	} `json:"HostConfig"`
 	Mounts []struct {
-		Type string `json:"Type"`
+		Type   string `json:"Type"`
+		Name   string `json:"Name"`
+		Driver string `json:"Driver"`
 	} `json:"Mounts"`
+}
+
+// volumeInspected is what Containers reads of `docker volume inspect`.
+type volumeInspected struct {
+	Name    string            `json:"Name"`
+	Driver  string            `json:"Driver"`
+	Options map[string]string `json:"Options"`
+}
+
+// unconfined reports whether a container's security options turn off any of its
+// confinement: seccomp, AppArmor, SELinux labelling, or the masking of /proc and /sys.
+func unconfined(opts []string) bool {
+	for _, o := range opts {
+		if strings.Contains(o, "unconfined") || strings.HasPrefix(o, "systempaths") ||
+			strings.HasPrefix(o, "label=disable") || strings.HasPrefix(o, "label:disable") {
+			return true
+		}
+	}
+
+	return false
 }
 
 // Containers is every container dockerd holds, whoever made it.
@@ -311,17 +393,27 @@ func (d *dockerCLI) Containers(ctx context.Context) ([]guestgolden.Container, er
 		return nil, errors.New("docker inspect answered no container for every one dockerd listed")
 	}
 
+	volumes, err := d.volumes(ctx, all)
+	if err != nil {
+		return nil, err
+	}
+
 	containers := make([]guestgolden.Container, 0, len(all))
 
 	for i := range all {
 		c := &all[i]
+		hc := &c.HostConfig
 		out := guestgolden.Container{
 			ID: c.ID, Project: c.Config.Labels["com.docker.compose.project"],
-			Service: c.Config.Labels["com.docker.compose.service"], State: c.State.Status,
-			ExitCode: c.State.ExitCode, Privileged: c.HostConfig.Privileged,
-			HostPID: c.HostConfig.PidMode == "host", HostIPC: c.HostConfig.IpcMode == "host",
-			HostNetwork: c.HostConfig.NetworkMode == "host", CapAdd: c.HostConfig.CapAdd,
-			Devices: len(c.HostConfig.Devices),
+			Service: c.Config.Labels["com.docker.compose.service"],
+			OneOff:  strings.EqualFold(c.Config.Labels["com.docker.compose.oneoff"], "true"),
+			State:   c.State.Status, ExitCode: c.State.ExitCode, Privileged: hc.Privileged,
+			HostPID: hc.PidMode == "host", HostIPC: hc.IpcMode == "host", HostNetwork: hc.NetworkMode == "host",
+			HostUTS: hc.UTSMode == "host", HostUserns: hc.UsernsMode == "host", HostCgroupns: hc.CgroupnsMode == "host",
+			CapAdd:       hc.CapAdd,
+			Devices:      len(hc.Devices) + len(hc.DeviceRequests) + len(hc.DeviceCgroupRules),
+			Unconfined:   unconfined(hc.SecurityOpt),
+			CgroupParent: hc.CgroupParent,
 		}
 
 		if c.State.Health != nil {
@@ -329,7 +421,18 @@ func (d *dockerCLI) Containers(ctx context.Context) ([]guestgolden.Container, er
 		}
 
 		for _, m := range c.Mounts {
-			out.Mounts = append(out.Mounts, m.Type)
+			mount := guestgolden.Mount{Type: m.Type}
+
+			if m.Type == "volume" {
+				v, ok := volumes[m.Name]
+				if !ok {
+					return nil, errors.New("docker inspect named a volume docker volume inspect did not")
+				}
+
+				mount.Driver, mount.Options = v.Driver, len(v.Options)
+			}
+
+			out.Mounts = append(out.Mounts, mount)
 		}
 
 		containers = append(containers, out)
@@ -338,44 +441,91 @@ func (d *dockerCLI) Containers(ctx context.Context) ([]guestgolden.Container, er
 	return containers, nil
 }
 
-// warmUp runs argv in checkout as account, with its own groups (docker's among them), its
-// home, and env, within ctx.
-func warmUp(ctx context.Context, argv []string, checkout, account string, env []string) error {
-	u, err := user.Lookup(account)
-	if err != nil {
-		return fmt.Errorf("find the workspace's account: %w", err)
-	}
+// volumes is every volume the containers mount, by name, as `docker volume inspect` reads
+// it: a volume the containers name that it does not answer for is an error.
+func (d *dockerCLI) volumes(ctx context.Context, all []inspected) (map[string]volumeInspected, error) {
+	var names []string
 
-	uid, uerr := strconv.ParseUint(u.Uid, 10, 32)
-	gid, gerr := strconv.ParseUint(u.Gid, 10, 32)
-
-	if uerr != nil || gerr != nil || uid == 0 {
-		return errors.New("the workspace's account is not one a warm-up may run as")
-	}
-
-	cred := &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}
-
-	if os.Geteuid() != 0 {
-		// A PROCESS THAT IS NOT ROOT may not set its groups: a test runs the warm-up as itself.
-		cred.NoSetGroups = true
-	} else {
-		groups, err := u.GroupIds()
-		if err != nil {
-			return fmt.Errorf("read the workspace account's groups: %w", err)
-		}
-
-		for _, g := range groups {
-			if n, err := strconv.ParseUint(g, 10, 32); err == nil {
-				cred.Groups = append(cred.Groups, uint32(n))
+	for i := range all {
+		for _, m := range all[i].Mounts {
+			if m.Type == "volume" && m.Name != "" && !slices.Contains(names, m.Name) {
+				names = append(names, m.Name)
 			}
 		}
 	}
 
-	// THE ACCOUNT'S PATH RESOLVES THE WARM-UP'S FIRST WORD, never billet's.
-	_, err = runBounded(ctx, checkout, cred, append([]string{"HOME=" + u.HomeDir, "USER=" + u.Username,
-		"LOGNAME=" + u.Username}, env...), "/usr/bin/env", append([]string{"--"}, argv...)...)
+	if len(names) == 0 {
+		return nil, nil
+	}
 
-	return err
+	raw, err := d.run(ctx, append([]string{"volume", "inspect"}, names...)...)
+	if err != nil {
+		return nil, err
+	}
+
+	var read []volumeInspected
+	if err := json.Unmarshal(raw, &read); err != nil || len(read) != len(names) {
+		return nil, errors.New("docker volume inspect answered no volume for every one the containers mount")
+	}
+
+	out := make(map[string]volumeInspected, len(read))
+	for _, v := range read {
+		out[v.Name] = v
+	}
+
+	return out, nil
+}
+
+// commandRun runs a command for warmUp: runBounded as root, its seam in a test.
+type commandRun func(ctx context.Context, name string, args ...string) ([]byte, error)
+
+// systemctlRun is commandRun in the guest.
+func systemctlRun(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return runBounded(ctx, "/", nil, nil, name, args...)
+}
+
+// warmUp runs argv in checkout as account (its groups, docker's among them, its home and its
+// own PATH), with env, as a transient systemd service of its own whose every process is
+// killed when its first ends (KillMode=control-group), and stops that service whatever
+// became of it: nothing the warm-up started, in the background or in a session of its own,
+// outlives it into the golden. A service that cannot be proved stopped is an error.
+func warmUp(ctx context.Context, run commandRun, argv []string, checkout, account string, env []string) error {
+	suffix := make([]byte, 6)
+	if _, err := rand.Read(suffix); err != nil {
+		return err
+	}
+
+	unit := "billet-golden-warm-up-" + hex.EncodeToString(suffix) + ".service"
+
+	args := []string{"--unit=" + unit, "--wait", "--collect", "--quiet", "--service-type=exec",
+		"--uid=" + account, "--working-directory=" + checkout, "--property=KillMode=control-group",
+		"--property=TimeoutStopSec=10s", "--setenv=PATH=" + stackPath}
+
+	for _, e := range env {
+		args = append(args, "--setenv="+e)
+	}
+
+	args = append(append(args, "--", "/usr/bin/env", "--"), argv...)
+
+	_, runErr := run(ctx, "/usr/bin/systemd-run", args...)
+
+	// STOPPED ON ITS OWN BOUND, whatever ended the build's: a unit the warm-up left is what
+	// must not reach the golden.
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	_, _ = run(stopCtx, "/usr/bin/systemctl", "stop", unit) //nolint:errcheck // an unloaded unit answers an error; its state is read next
+
+	out, err := run(stopCtx, "/usr/bin/systemctl", "show", "--property=ActiveState", "--value", unit)
+	if err != nil {
+		return fmt.Errorf("could not tell whether the warm-up's service stopped: %w", err)
+	}
+
+	if state := strings.TrimSpace(string(out)); state != "inactive" && state != "failed" {
+		return fmt.Errorf("the warm-up's service is %s, not stopped", state)
+	}
+
+	return runErr
 }
 
 // probeLoopback judges one http or tcp health check once, on 127.0.0.1 whatever host the

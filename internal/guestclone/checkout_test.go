@@ -55,7 +55,14 @@ func TestABuildsCommitIsCheckedOutAndItsCheckoutEmptied(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := EmptyCheckout(dir); err != nil {
+	// THE PATH AS IT IS, no link on it: a temporary directory's may run through one (macOS's
+	// /var), which EmptyCheckout refuses to follow.
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := EmptyCheckout(resolved); err != nil {
 		t.Fatalf("EmptyCheckout: %v", err)
 	}
 
@@ -69,5 +76,43 @@ func TestABuildsCommitIsCheckedOutAndItsCheckoutEmptied(t *testing.T) {
 
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
 		t.Errorf("the checkout itself: %v, %v, want it left a directory", info, err)
+	}
+}
+
+// A CHECKOUT REACHED THROUGH A LINK IS NEVER EMPTIED (#518): what the repository's code may
+// have left at /work or under it is never followed to another directory.
+func TestACheckoutReachedThroughALinkIsNeverEmptied(t *testing.T) {
+	t.Parallel()
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	elsewhere := filepath.Join(base, "elsewhere", "checkout")
+	if err := os.MkdirAll(elsewhere, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(elsewhere, "keep"), []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(filepath.Join(base, "elsewhere"), filepath.Join(base, "work")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := EmptyCheckout(filepath.Join(base, "work", "checkout")); err == nil {
+		t.Error("a checkout reached through a link was emptied")
+	}
+
+	if _, err := os.Stat(filepath.Join(elsewhere, "keep")); err != nil {
+		t.Errorf("what the link named lost its file: %v", err)
+	}
+
+	for _, dir := range []string{"relative/checkout", "/", filepath.Join(base, "x", "..", "y")} {
+		if err := EmptyCheckout(dir); err == nil {
+			t.Errorf("EmptyCheckout(%q) emptied it", dir)
+		}
 	}
 }

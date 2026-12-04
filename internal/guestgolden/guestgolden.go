@@ -247,6 +247,10 @@ func Build(ctx context.Context, req Request, checkout string, steps Steps) Outco
 		return Outcome{State: Failed, Reason: why, Commit: commit, Digest: digest}
 	}
 
+	if ctx.Err() != nil {
+		return Outcome{State: Failed, Reason: guesthold.RefusedTimedOut, Commit: commit, Digest: digest}
+	}
+
 	// BUILT, what this guest read and brought up: the hold claims it. A fork's barrier does
 	// not yet know the warm stack's units (docker.service, each container's scope), so it
 	// answers such a guest unfit until it carries a warm stack across a fork (#518's next

@@ -3,6 +3,7 @@ package guestclone
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -55,9 +56,12 @@ func CheckoutCommit(ctx context.Context, checkout, commit string, opts Options) 
 // descriptor, following no link and never leaving checkout's filesystem (#518): a golden's
 // build, once nothing runs from it, so the golden carries none of the repository's files
 // and every fork mounts its own checkout over an empty directory. What a container left
-// there, root's or a link, is removed as itself.
+// there, root's or a link, is removed as itself. checkout is reopened from the root one
+// component at a time, following no link at any of them, and a checkout that is a mount of
+// its own (another filesystem than its parent's) is refused: what the repository's code may
+// have left at /work or over the checkout is never what is emptied.
 func EmptyCheckout(checkout string) error {
-	root, err := openDir(unix.AT_FDCWD, checkout)
+	root, parentDev, err := openPathNoFollow(checkout)
 	if err != nil {
 		return err
 	}
@@ -66,6 +70,10 @@ func EmptyCheckout(checkout string) error {
 	var self unix.Stat_t
 	if err := unix.Fstat(root, &self); err != nil {
 		return err
+	}
+
+	if devOf(&self) != parentDev {
+		return errors.New("guestclone: the checkout is a mount of its own, so it is not emptied")
 	}
 
 	names, err := dirNames(root)
@@ -107,4 +115,39 @@ func EmptyCheckout(checkout string) error {
 	}
 
 	return nil
+}
+
+// openPathNoFollow opens the absolute, clean path dir as a directory, one component at a time
+// from the root, following no link at any of them, and answers the device of its parent.
+func openPathNoFollow(dir string) (int, uint64, error) {
+	rel, ok := strings.CutPrefix(dir, "/")
+	if !ok || rel == "" || filepath.Clean(dir) != dir {
+		return -1, 0, errors.New("guestclone: a checkout is an absolute, clean path")
+	}
+
+	fd, err := openDir(unix.AT_FDCWD, "/")
+	if err != nil {
+		return -1, 0, err
+	}
+
+	var parent unix.Stat_t
+
+	for _, name := range strings.Split(rel, "/") {
+		if err := unix.Fstat(fd, &parent); err != nil {
+			_ = unix.Close(fd)
+
+			return -1, 0, err
+		}
+
+		next, err := openDir(fd, name)
+		_ = unix.Close(fd)
+
+		if err != nil {
+			return -1, 0, err
+		}
+
+		fd = next
+	}
+
+	return fd, devOf(&parent), nil
 }

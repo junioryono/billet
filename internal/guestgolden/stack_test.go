@@ -27,6 +27,9 @@ services:
 
 func id(n byte) string { return strings.Repeat(string(rune('0'+n)), 64) }
 
+// plain is a plain local volume, the one mount a warm container may hold.
+var plain = Mount{Type: "volume", Driver: "local"}
+
 // fakeDocker is dockerd as the build sees it: what compose names, the containers Up makes,
 // and every call in order.
 type fakeDocker struct {
@@ -41,9 +44,11 @@ type fakeDocker struct {
 	listErr     error
 	listErrFrom int
 	lists       int
-	// stuck leaves Remove's containers where they are; alsoRemoves is what else Remove takes.
+	// stuck leaves Remove's containers where they are; alsoRemoves is what else Remove takes,
+	// and afterRemove changes what is left.
 	stuck       bool
 	alsoRemoves []string
+	afterRemove func([]Container)
 }
 
 func (d *fakeDocker) record(e string) {
@@ -93,6 +98,10 @@ func (d *fakeDocker) Remove(_ context.Context, services []string) error {
 		d.held = slices.DeleteFunc(d.held, func(c Container) bool { return slices.Contains(gone, c.Service) })
 	}
 
+	if d.afterRemove != nil {
+		d.afterRemove(d.held)
+	}
+
 	return nil
 }
 
@@ -109,8 +118,8 @@ func aStackGuest() *stackGuest {
 	g := &stackGuest{probe: true}
 	g.docker = &fakeDocker{events: &g.events, services: []string{"api", "db", "migrate"},
 		made: []Container{
-			{ID: id(1), Project: "app", Service: "db", State: "running", Health: "healthy", Mounts: []string{"volume"}},
-			{ID: id(2), Project: "app", Service: "api", State: "running", Mounts: []string{"bind"}},
+			{ID: id(1), Project: "app", Service: "db", State: "running", Health: "healthy", Mounts: []Mount{plain}},
+			{ID: id(2), Project: "app", Service: "api", State: "running", Mounts: []Mount{{Type: "bind"}}},
 			{ID: id(3), Project: "app", Service: "migrate", State: "exited"},
 		}}
 
@@ -212,8 +221,28 @@ func TestWhatAGoldenMayNotCarryRefusesIt(t *testing.T) {
 		"a warm container with a capability":     {warm(func(c *Container) { c.CapAdd = []string{"SYS_ADMIN"} }), guesthold.RefusedWarm},
 		"a warm container with a device":         {warm(func(c *Container) { c.Devices = 1 }), guesthold.RefusedWarm},
 		"a warm container binding a path": {warm(func(c *Container) {
-			c.Mounts = []string{"volume", "bind"}
+			c.Mounts = []Mount{plain, {Type: "bind"}}
 		}), guesthold.RefusedWarm},
+		"a warm container on a volume binding a path": {warm(func(c *Container) {
+			c.Mounts = []Mount{{Type: "volume", Driver: "local", Options: 3}}
+		}), guesthold.RefusedWarm},
+		"a warm container on another driver's volume": {warm(func(c *Container) {
+			c.Mounts = []Mount{{Type: "volume", Driver: "nfs"}}
+		}), guesthold.RefusedWarm},
+		"a warm container on tmpfs": {warm(func(c *Container) {
+			c.Mounts = []Mount{{Type: "tmpfs"}}
+		}), guesthold.RefusedWarm},
+		"a warm container in the host's uts":     {warm(func(c *Container) { c.HostUTS = true }), guesthold.RefusedWarm},
+		"a warm container in the host's userns":  {warm(func(c *Container) { c.HostUserns = true }), guesthold.RefusedWarm},
+		"a warm container in the host's cgroups": {warm(func(c *Container) { c.HostCgroupns = true }), guesthold.RefusedWarm},
+		"a warm container unconfined":            {warm(func(c *Container) { c.Unconfined = true }), guesthold.RefusedWarm},
+		"a warm container under a cgroup of its own": {warm(func(c *Container) {
+			c.CgroupParent = "/elsewhere"
+		}), guesthold.RefusedWarm},
+		"a compose run left beside a warm service": {func(g *stackGuest) {
+			g.docker.extra = []Container{{ID: id(4), Project: "app", Service: "db", State: "running", Health: "healthy",
+				Mounts: []Mount{plain}, OneOff: true}}
+		}, guesthold.RefusedUnclassified},
 		"a one-shot that failed": {func(g *stackGuest) {
 			g.docker.made[2].ExitCode = 1
 		}, guesthold.RefusedUnhealthy},
@@ -230,12 +259,21 @@ func TestWhatAGoldenMayNotCarryRefusesIt(t *testing.T) {
 		"a warm service whose own healthcheck never passes": {warm(func(c *Container) {
 			c.Health = "starting"
 		}), guesthold.RefusedTimedOut},
-		"a warm service gone by the last look": {func(g *stackGuest) {
+		"a warm service gone with the checkout's": {func(g *stackGuest) {
 			g.docker.alsoRemoves = []string{"db"}
-		}, guesthold.RefusedUnhealthy},
+		}, guesthold.RefusedTimedOut},
 		"dockerd unread at the last look": {func(g *stackGuest) {
-			g.docker.listErr, g.docker.listErrFrom = errors.New("dockerd"), 4
+			g.docker.listErr, g.docker.listErrFrom = errors.New("dockerd"), 5
 		}, guesthold.RefusedBuild},
+		"a warm service unhealthy once the checkout's are gone": {func(g *stackGuest) {
+			g.docker.afterRemove = func(held []Container) {
+				for i := range held {
+					if held[i].Service == "db" {
+						held[i].Health = "unhealthy"
+					}
+				}
+			}
+		}, guesthold.RefusedTimedOut},
 	} {
 		g := aStackGuest()
 		c.mutate(g)
@@ -282,7 +320,6 @@ func TestAStackRecordIsWrittenWhole(t *testing.T) {
 
 	for name, r := range map[string]StackRecord{
 		"no project":        {Services: good.Services},
-		"no service":        {Project: "app"},
 		"a service unnamed": {Project: "app", Services: map[string]StackService{"db": {}}},
 		"a short id":        {Project: "app", Services: map[string]StackService{"db": {Containers: []string{"abc"}}}},
 	} {
@@ -320,5 +357,72 @@ func TestABuildWhoseStackCameUpIsBuilt(t *testing.T) {
 	got = Build(t.Context(), req, theCheckout, steps)
 	if got != (Outcome{State: Failed, Reason: guesthold.RefusedWarm, Commit: aCommit, Digest: req.Digest}) {
 		t.Errorf("a build whose warm container is privileged: Build = %+v, want unfit as warm", got)
+	}
+}
+
+// A STACK OF CHECKOUT SERVICES ALONE LEAVES NO WARM ONE, AND IS BUILT ALL THE SAME (#518).
+func TestAStackOfCheckoutServicesAloneIsBuilt(t *testing.T) {
+	t.Parallel()
+
+	spec, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: app}\n" +
+		"services:\n  api: {class: checkout, health: {http: \"http://127.0.0.1:3000/\"}}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	g := aStackGuest()
+	g.docker.services = []string{"api"}
+	g.docker.made = g.docker.made[1:2]
+
+	if why := bringUp(t.Context(), spec, theCheckout, aCommit, g.steps()); why != "" {
+		t.Fatalf("bringUp = %q after %q, want the stack up", why, g.events)
+	}
+
+	if g.record == nil || g.record.Project != "app" || len(g.record.Services) != 0 {
+		t.Errorf("the warm stack recorded is %+v, want the project and no warm service", g.record)
+	}
+
+	if err := WriteStack(filepath.Join(t.TempDir(), "golden-stack.json"), *g.record); err != nil {
+		t.Errorf("a stack of no warm service is not written: %v", err)
+	}
+}
+
+// A BUILD THAT RUNS PAST ITS BOUND WHILE IT RECORDS ITS STACK IS NEVER BUILT (#518).
+func TestABuildPastItsBoundAtItsRecordIsNeverBuilt(t *testing.T) {
+	t.Parallel()
+
+	g := aStackGuest()
+	steps := g.steps()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	steps.Record = func(StackRecord) error {
+		cancel()
+
+		return nil
+	}
+
+	if why := bringUp(ctx, aStackSpec(t), theCheckout, aCommit, steps); why != guesthold.RefusedTimedOut {
+		t.Errorf("a bound ended at the record: bringUp = %q, want unfit for its timeout", why)
+	}
+}
+
+// A WARM CONTAINER NOT RUNNING AT THE LAST LOOK IS NEVER CARRIED (#518): paused, created or
+// restarting, it is not what a fork would resume.
+func TestAWarmContainerNotRunningIsNeverCarried(t *testing.T) {
+	t.Parallel()
+
+	// AND A WARM SERVICE WITH NO CONTAINER LEFT IS NOT CARRIED.
+	if _, why := judge(aStackSpec(t), nil); why != guesthold.RefusedUnhealthy {
+		t.Errorf("no warm container at all: judge = %q, want unfit as unhealthy", why)
+	}
+
+	for _, state := range []string{"paused", "created", "restarting"} {
+		c := Container{ID: id(1), Project: "app", Service: "db", State: state, Health: "healthy", Mounts: []Mount{plain}}
+
+		if _, why := judge(aStackSpec(t), []Container{c}); why != guesthold.RefusedWarm {
+			t.Errorf("a %s warm container: judge = %q, want unfit as warm", state, why)
+		}
 	}
 }
