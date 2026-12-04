@@ -33,9 +33,9 @@ type SystemdAgent struct {
 	// by default.
 	Marker string
 	// AttemptEnded says whether the attempt of the agent's start that runs now recorded its
-	// agent's end (#1463): a settle that finds it so found no agent, whatever the agent left
-	// running in its unit's cgroup. Nil reads the cgroup alone.
-	AttemptEnded func() (bool, error)
+	// agent's end, and no start of it is under way (#1463): a settle that finds it so found no
+	// agent, whatever the agent left running in its unit's cgroup. Nil reads the cgroup alone.
+	AttemptEnded func(ctx context.Context) (bool, error)
 	// Restart starts the agent again for a settle that ended it (#1463): its unit's reload
 	// where it is active, nothing where a stop of it stands (ErrNotEnded), not started where it
 	// ended as it started (ErrHandedOver), and could-not-tell anywhere else. Required by Start.
@@ -89,7 +89,7 @@ func (a SystemdAgent) End(ctx context.Context) error {
 	none := emptyErr == nil && empty
 
 	if !none && a.AttemptEnded != nil {
-		if recorded, err := a.AttemptEnded(); err == nil && recorded {
+		if recorded, err := a.AttemptEnded(ctx); err == nil && recorded {
 			none = true
 		}
 	}

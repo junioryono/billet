@@ -8,6 +8,7 @@ import (
 	iofs "io/fs"
 	"os"
 	"syscall"
+	"time"
 
 	"github.com/junioryono/billet/internal/guestagentstate"
 	"github.com/junioryono/billet/internal/guestcheckout"
@@ -46,10 +47,22 @@ func newAgentSettle(systemctl, unit string) agentSettle {
 }
 
 // attemptEnded says whether the attempt that runs now recorded its agent's end, for a settle
-// deciding whether it found an agent: false while a start of the agent holds its lock (its
-// session may be starting, under a new attempt or the one recorded), where no attempt is
-// recorded, or none was recorded for it; an error where any of them cannot be read.
-func (s agentSettle) attemptEnded() (bool, error) {
+// deciding whether it found an agent: false while a start of the agent is under way (its unit
+// anything but settled in systemd's word, a start or a reload running before it takes its lock
+// among them, or its lock held by one), where no attempt is recorded, or none was recorded for
+// it; an error where any of them cannot be read. Bounded by unitAskBound, since a settle holds
+// the marker's lock as it asks.
+func (s agentSettle) attemptEnded(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, unitAskBound)
+	defer cancel()
+
+	switch state, err := s.unitState(ctx); {
+	case err != nil:
+		return false, err
+	case state != unitActive && state != unitInactive && state != "failed":
+		return false, nil
+	}
+
 	if starting, err := agentStarting(s.attempt); err != nil || starting {
 		return false, err
 	}
@@ -138,7 +151,9 @@ func endedBySettle(note, attempt string, roots func(iofs.FileInfo) bool) bool {
 //     so a stop stands; could-not-tell where there is no such attempt or end;
 //   - anything else, or a state that could not be told: could-not-tell, never a start.
 func (s agentSettle) startAgain(ctx context.Context) error {
-	state, err := s.unitState(ctx)
+	// A UNIT SYSTEMD IS MOVING (a start a settle held back, still returning) is waited out, bounded,
+	// never answered for in passing.
+	state, err := s.settledState(ctx)
 	if err != nil {
 		return err
 	}
@@ -193,6 +208,37 @@ func (s agentSettle) startAgain(ctx context.Context) error {
 
 	return nil
 }
+
+// settledState is the unit's state once systemd has stopped moving it, asked every
+// agentWatchEvery for at most unitSettleBound and within ctx: a state it is still moving through
+// past that is answered as it is.
+func (s agentSettle) settledState(ctx context.Context) (string, error) {
+	deadline := time.Now().Add(unitSettleBound)
+
+	tick := time.NewTicker(agentWatchEvery)
+	defer tick.Stop()
+
+	for {
+		state, err := s.unitState(ctx)
+		if err != nil || !transitional[state] || !time.Now().Before(deadline) {
+			return state, err
+		}
+
+		select {
+		case <-ctx.Done():
+			return state, fmt.Errorf("wait for the agent's unit to settle: %w", ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+
+const (
+	// unitAskBound bounds a settle's question of systemd while it holds the marker's lock, within
+	// the lock's own bound for whoever waits on it.
+	unitAskBound = time.Second
+	// unitSettleBound bounds a start again's wait for systemd to stop moving the unit.
+	unitSettleBound = 30 * time.Second
+)
 
 // chose says an end its agent's command recorded was its owner's choice.
 func chose(end *agentExit) bool {

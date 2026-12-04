@@ -91,7 +91,10 @@ func TestASettlesStartAgainIsByItsUnitsState(t *testing.T) {
 		"inactive, never started":    {states: []string{unitInactive}},
 		"failed":                     {states: []string{"failed"}},
 		"moving":                     {states: []string{"activating"}, begun: true},
-		"untold":                     {states: []string{""}, begun: true},
+		// A UNIT SYSTEMD IS MOVING is waited out: a start a settle held back, still returning.
+		"moving, then active": {states: []string{"activating", "activating", unitActive}, begun: true, ok: true,
+			reloads: 1},
+		"untold": {states: []string{""}, begun: true},
 		// A STOP THAT CAME AS IT WAS ASKED stands as any other, which systemd refused the reload for.
 		"stopped as it was reloaded": {states: []string{unitActive, unitInactive}, begun: true, end: stopped,
 			reloadErr: errors.New("refused"), notEnded: true, reloads: 1},
@@ -103,8 +106,31 @@ func TestASettlesStartAgainIsByItsUnitsState(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				settleCase(t, c.states, c.begun, c.end, c.onReload, c.reloadErr,
+					c.notEnded, c.handed, c.ok, c.reloads)
+			})
+		})
+	}
+}
 
-			st := newSettled(t, c.states...)
+// settleCase is one case of TestASettlesStartAgainIsByItsUnitsState.
+func settleCase(t *testing.T, states []string, begun bool, end0, onReload *agentExit, reloadErr error,
+	notEnded, handed, ok bool, reloads int,
+) {
+	t.Helper()
+
+	c := struct {
+		begun                bool
+		end, onReload        *agentExit
+		reloadErr            error
+		notEnded, handed, ok bool
+		reloads              int
+	}{begun, end0, onReload, reloadErr, notEnded, handed, ok, reloads}
+
+	{
+		{
+			st := newSettled(t, states...)
 			st.reloadErr = c.reloadErr
 
 			var attempt agentAttempt
@@ -159,7 +185,7 @@ func TestASettlesStartAgainIsByItsUnitsState(t *testing.T) {
 					t.Errorf("the restart asked is %+v (%v), want the settle's of %q", r, err, attempt.id)
 				}
 			}
-		})
+		}
 	}
 }
 
@@ -170,7 +196,7 @@ func TestASettleReadsTheEndOfTheAttemptThatRuns(t *testing.T) {
 
 	st := newSettled(t, unitActive)
 
-	if ended, err := st.s.attemptEnded(); err != nil || ended {
+	if ended, err := st.s.attemptEnded(t.Context()); err != nil || ended {
 		t.Errorf("with no attempt: %t (%v), want none", ended, err)
 	}
 
@@ -179,9 +205,21 @@ func TestASettleReadsTheEndOfTheAttemptThatRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if ended, err := st.s.attemptEnded(); err != nil || !ended {
+	if ended, err := st.s.attemptEnded(t.Context()); err != nil || !ended {
 		t.Errorf("its end recorded: %t (%v), want ended", ended, err)
 	}
+
+	// A UNIT SYSTEMD IS STARTING OR RELOADING is an agent starting, before its start takes its lock;
+	// and one whose state cannot be told is an error.
+	for _, moving := range []string{"activating", "reloading", ""} {
+		st.states = []string{moving, unitActive}
+
+		if ended, err := st.s.attemptEnded(t.Context()); ended || (moving == "") != (err != nil) {
+			t.Errorf("its end recorded, its unit %q: %t (%v), want an agent starting", moving, ended, err)
+		}
+	}
+
+	st.states = []string{unitActive}
 
 	// A START UNDER WAY is an agent starting, whatever the attempt recorded says.
 	unlock, err := lockAgentStart(t.Context(), st.c.attempt)
@@ -189,7 +227,7 @@ func TestASettleReadsTheEndOfTheAttemptThatRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if ended, err := st.s.attemptEnded(); err != nil || ended {
+	if ended, err := st.s.attemptEnded(t.Context()); err != nil || ended {
 		t.Errorf("its end recorded, a start under way: %t (%v), want an agent starting", ended, err)
 	}
 
@@ -202,7 +240,7 @@ func TestASettleReadsTheEndOfTheAttemptThatRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if ended, err := st.s.attemptEnded(); err != nil || ended {
+	if ended, err := st.s.attemptEnded(t.Context()); err != nil || ended {
 		t.Errorf("another attempt's end: %t (%v), want none of this one's", ended, err)
 	}
 
@@ -210,7 +248,7 @@ func TestASettleReadsTheEndOfTheAttemptThatRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if ended, err := st.s.attemptEnded(); err == nil {
+	if ended, err := st.s.attemptEnded(t.Context()); err == nil {
 		t.Errorf("a record that cannot be read answered %t, want an error", ended)
 	}
 
@@ -218,7 +256,7 @@ func TestASettleReadsTheEndOfTheAttemptThatRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if ended, err := st.s.attemptEnded(); err == nil {
+	if ended, err := st.s.attemptEnded(t.Context()); err == nil {
 		t.Errorf("an attempt that cannot be read answered %t, want an error", ended)
 	}
 }

@@ -590,10 +590,14 @@ func (s *agentSupervisor) settling() bool {
 }
 
 // heldBack says the start the supervisor's restart p asked answered that a settle held it back.
+// An answer that cannot be read may say so, and is taken as held: could-not-tell charges nothing.
 func (s *agentSupervisor) heldBack(p *pendingRestart) bool {
 	r, err := readRestart(heldPath(s.restartFile), s.c.rootOnly)
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
 
-	return err == nil && r.Request == p.request && r.Attempt == p.attempt && r.Held && !r.Settle
+	return r.Request == p.request && r.Attempt == p.attempt && r.Held && !r.Settle
 }
 
 // conversation is the conversation the agent's start names.

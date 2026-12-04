@@ -1653,6 +1653,16 @@ guest_unit_dropins() {
 		run/systemd/generator.early etc/systemd/system etc/systemd/system.attached run/systemd/system \
 		run/systemd/system.attached run/systemd/generator usr/local/lib/systemd/system usr/lib/systemd/system \
 		lib/systemd/system run/systemd/generator.late; do
+		# THE IMAGE'S OWN LIB, never a link it holds to where the host would resolve it: usr/lib,
+		# where such a link leads in the image, is searched itself.
+		if [ "${dir%%/*}" = lib ] && [ -L "$MNT/lib" ]; then
+			continue
+		fi
+		# A DIRECTORY THAT CANNOT BE SEARCHED is no proof that nothing is in it.
+		if [ -e "$MNT/$dir" ] && { [ ! -d "$MNT/$dir" ] || [ ! -r "$MNT/$dir" ] || [ ! -x "$MNT/$dir" ]; }; then
+			echo "/$dir (not searched)"
+			continue
+		fi
 		for d in "${names[@]}"; do
 			if [ -e "$MNT/$dir/$d" ] || [ -L "$MNT/$dir/$d" ]; then
 				echo "/$dir/$d"

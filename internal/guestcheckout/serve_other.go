@@ -45,7 +45,7 @@ type SystemdAgent struct {
 	Home, Checkout  string
 	CgroupRoot      string
 	Marker          string
-	AttemptEnded    func() (bool, error)
+	AttemptEnded    func(ctx context.Context) (bool, error)
 	Restart         func(ctx context.Context) error
 	Ending          func() error
 }

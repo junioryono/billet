@@ -404,7 +404,7 @@ func TestAnEndRecordedIsNoAgentWhateverItLeftRunning(t *testing.T) {
 		// THE ATTEMPT IT ENDS IS NAMED, only where it ends an agent, before it signals the unit.
 		named := ""
 		a := SystemdAgent{Systemctl: systemctl, Unit: agentUnit, CgroupRoot: root, Marker: marker,
-			AttemptEnded: func() (bool, error) { return c.ended, c.err },
+			AttemptEnded: func(context.Context) (bool, error) { return c.ended, c.err },
 			Ending: func() error {
 				if _, err := os.Stat(calls); os.IsNotExist(err) {
 					named = "before"

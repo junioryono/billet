@@ -452,9 +452,12 @@ func parseAgentRequest(raw []byte) (agentRequest, error) {
 // unit's own cgroup, which a oneshot unit that remains keeps, never the guest's agent's,
 // which systemd ends with the agent. A session already there is the agent already
 // started, and is left as it is.
-// settledMarker is the settle's marker the start refuses by; a variable so a test names its
-// own.
-var settledMarker = guestcheckout.SettledMarker
+// settledMarker is the settle's marker the start refuses by, and startRoots who may have written
+// what a start reads as root's; variables so a test names its own.
+var (
+	settledMarker = guestcheckout.SettledMarker
+	startRoots    = rootOnly
+)
 
 func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest agent start", env.Stdout)
@@ -507,7 +510,7 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// A RESTART ITS ASKER NO LONGER OWNS (#1391) starts nothing: judged before anything else, and
 	// again under the start's lock.
 	if *restart != "" {
-		if _, _, err := restartOf(c, *restart, rootOnly); err != nil {
+		if _, _, err := restartOf(c, *restart, startRoots); err != nil {
 			return err
 		}
 	}
@@ -547,7 +550,7 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	var ticket agentRestart
 
 	if *restart != "" {
-		if c, ticket, err = restartOf(c, *restart, rootOnly); err != nil {
+		if c, ticket, err = restartOf(c, *restart, startRoots); err != nil {
 			return err
 		}
 	}

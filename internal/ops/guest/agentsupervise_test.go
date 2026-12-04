@@ -1466,11 +1466,11 @@ func TestARestartsStartActsOnlyOnTheAttemptItsSupervisorJudged(t *testing.T) {
 	// THE START TAKES IT UNDER ITS OWN LOCK, before it asks whether a session runs.
 	body := bodyOf(t, "agent.go", "func agentStart(")
 	lock, restart, running := strings.Index(body, "lockAgentStart(ctx, c.attempt)"),
-		strings.Index(body, "c, ticket, err = restartOf(c, *restart, rootOnly)"), strings.Index(body,
+		strings.Index(body, "c, ticket, err = restartOf(c, *restart, startRoots)"), strings.Index(body,
 			"agentRunning(ctx, c, account")
 
 	// AND BEFORE THE SETTLE'S MARKER IS READ, so a restart it no longer owns owes a settle nothing.
-	if early, hold := strings.Index(body, "restartOf(c, *restart, rootOnly)"), strings.Index(body,
+	if early, hold := strings.Index(body, "restartOf(c, *restart, startRoots)"), strings.Index(body,
 		"guestcheckout.HoldStart("); early < 0 || hold < 0 || early > hold {
 		t.Errorf("agentStart judges its restart at %d, after the settle's marker at %d", early, hold)
 	}
