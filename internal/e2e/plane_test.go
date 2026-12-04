@@ -427,6 +427,10 @@ type stack struct {
 	// guestCache is the node's guest cache service, present only on a wire stack
 	// built withGuestReports, so a test can be the guest's agent.
 	guestCache *node.CacheService
+	// firstNode is what the first node process of a wire stack was started with, so a
+	// test can start its replacement under the same name, over the same home records,
+	// with a backend and homes of its own (startNodeLoop).
+	firstNode nodeProcess
 
 	// hurry is the operator's second signal, and the only thing that ends a drain
 	// holding work that never completes — which is what most of these scenarios
@@ -622,6 +626,9 @@ type stackConfig struct {
 	// writeAccess, when set, replaces grantedWriteAccess as what proves a workspace's
 	// owner and mints its repository token.
 	writeAccess workspacectl.WriteAccess
+	// workspaceOpts are the workspace controller's options after every other, so one of
+	// them replaces what the configuration built (a backend's homes among them).
+	workspaceOpts []workspacectl.Option
 }
 
 // nodeHomesOf is the node's home backends the stack's configuration builds, none
@@ -638,6 +645,12 @@ func nodeHomesOf(t *testing.T, sc stackConfig, deployment string) map[string]nod
 
 // withLeaseTTL gives the stack's allocator a lease TTL a test can outlive.
 func withLeaseTTL(d time.Duration) stackOpt { return func(c *stackConfig) { c.leaseTTL = d } }
+
+// withWorkspaceOptions gives the workspace controller opts after every other, so each
+// replaces what the configuration built.
+func withWorkspaceOptions(opts ...workspacectl.Option) stackOpt {
+	return func(c *stackConfig) { c.workspaceOpts = append(c.workspaceOpts, opts...) }
+}
 
 // withWriteAccess proves the stack's workspace owners, and mints their tokens, with access.
 func withWriteAccess(access workspacectl.WriteAccess) stackOpt {
@@ -965,6 +978,7 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 	if sc.writeAccess != nil {
 		steering.Workspaces = append(steering.Workspaces, workspacectl.WithWriteAccess(sc.writeAccess))
 	}
+	steering.Workspaces = append(steering.Workspaces, sc.workspaceOpts...)
 	// AND FOR THE BROWSER SESSION CONTROLLER, on the stack's clock when it has one, so a
 	// session's timeouts are steered with the ledger's.
 	steering.Browsers = append(steering.Browsers, browserctl.WithInterval(100*time.Millisecond),
@@ -1049,18 +1063,20 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 		wireAddr   string
 		nodeRunner dispatch.Runner
 		guestCache *node.CacheService
+		firstNode  nodeProcess
 	)
 
 	switch {
 	case sc.wire && sc.noFirstNode:
 		wire, wireAddr = c.wire.Plane(), c.wire.Addr
 	case sc.wire:
-		first := startFirstNode(t, log, c, nodeProcess{
+		firstNode = nodeProcess{
 			host: host, deployment: deployment, provider: prov, kind: kind,
 			hurry: hurry, drainTimeout: sc.nodeDrainTimeout, guestReports: sc.guestReports,
 			homes:       nodeHomesOf(t, sc, deployment),
 			homeRecords: filepath.Join(t.TempDir(), "homes"),
-		})
+		}
+		first := startFirstNode(t, log, c, firstNode)
 		runner, stopNode, guestCache = first.runner, first.stop, first.guestCache
 		wire, wireAddr = c.wire.Plane(), c.wire.Addr
 	default:
@@ -1099,7 +1115,7 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 		dir:     dir, closeDB: c.close, plane: p, second: secondPlane, alloc: a, db: c.ctl.Ledger(),
 		runner: runner, scheduler: scheduler, provider: prov, kind: kind, backend: sc.backend,
 		node: host, tiers: tiers,
-		wire: wire, stopNode: stopNode, wireAddr: wireAddr, guestCache: guestCache,
+		wire: wire, stopNode: stopNode, wireAddr: wireAddr, guestCache: guestCache, firstNode: firstNode,
 		assembled: c,
 	}
 }
