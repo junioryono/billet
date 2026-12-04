@@ -299,6 +299,10 @@ Command.workspace.agent_conversation tag omitempty
 Command.workspace.agent_conversation string
 Command.workspace.agent_resume tag omitempty
 Command.workspace.agent_resume bool
+Command.workspace.agent_prompt tag omitempty
+Command.workspace.agent_prompt string
+Command.workspace.agent_permission_mode tag omitempty
+Command.workspace.agent_permission_mode string
 Command.workspace.home tag omitempty
 Command.workspace.home pointer
 Command.workspace.home.backend string
@@ -329,18 +333,6 @@ Command.workspace.home.ceph.path string
 Command.workspace.home.ceph.entity string
 Command.workspace.home.ceph.key pointer
 Command.workspace.home.ceph.key string
-Command.workspace.application tag omitempty
-Command.workspace.application pointer
-Command.workspace.application.declaration string
-Command.workspace.application.commit string
-Command.workspace.application.digest string
-Command.workspace.application.repository string
-Command.workspace.application.repository_id int64
-Command.workspace.cleared_tokens tag omitempty
-Command.workspace.cleared_tokens slice
-Command.workspace.cleared_tokens[].fingerprint string
-Command.workspace.cleared_tokens[].revoked tag omitempty
-Command.workspace.cleared_tokens[].revoked bool
 Command.workspace.clone tag omitempty
 Command.workspace.clone pointer
 Command.workspace.clone.ref string

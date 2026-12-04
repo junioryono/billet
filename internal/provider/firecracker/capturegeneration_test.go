@@ -281,3 +281,69 @@ func TestACaptureRefusesPastItsRecordsBound(t *testing.T) {
 		t.Error("a capture refused past its bound paused the guest")
 	}
 }
+
+// A CAPTURE NAMES WHAT ITS GENERATION CARRIES, READ BEFORE THE PAUSE (#1230): the components
+// billet installed into the generation the builder booted travel with its evidence, read for
+// that exact generation; one it cannot read refuses the capture, and the guest is never paused.
+func TestACaptureNamesWhatItsGenerationCarries(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launchGolden(t)
+
+	h.disk.mu.Lock()
+	h.disk.components = []string{"claude-code", "codex"}
+	h.disk.mu.Unlock()
+
+	ev, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+
+	if ev.Components == nil || !slices.Equal(*ev.Components, []string{"claude-code", "codex"}) {
+		t.Errorf("the capture's evidence names components %v, want claude-code and codex", ev.Components)
+	}
+
+	shape, err := shapeOf(h.p.jailFor(theInstance))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.disk.mu.Lock()
+	asked := slices.Clone(h.disk.componentsAsked)
+	h.disk.mu.Unlock()
+
+	if len(asked) != 1 || asked[0] != shape.Image || shape.Image == "" {
+		t.Errorf("the components asked were %v, want the generation the builder booted (%q)", asked, shape.Image)
+	}
+
+	// UNREADABLE: refused, nothing paused.
+	h2 := newHarness(t)
+	_, vmm := h2.launchGolden(t)
+
+	h2.disk.mu.Lock()
+	h2.disk.componentsErr = errors.New("ceph: rbd timed out")
+	h2.disk.mu.Unlock()
+
+	if _, err := h2.p.Capture(t.Context(), theInstance, "gold-1", theScope); err == nil ||
+		!strings.Contains(err.Error(), "read what its generation carries") {
+		t.Fatalf("a capture whose generation's components could not be read answered %v", err)
+	}
+
+	if state := vmm.currentState(); state == statePaused {
+		t.Error("a capture that could not read what its generation carries paused the guest")
+	}
+
+	// A REF NAMING NO GENERATION BILLET PUBLISHED: captured, and none recorded, never refused.
+	h3 := newHarness(t)
+	h3.launchGolden(t)
+
+	h3.disk.mu.Lock()
+	h3.disk.componentsUnrecorded = true
+	h3.disk.mu.Unlock()
+
+	if ev, err := h3.p.Capture(t.Context(), theInstance, "gold-1", theScope); err != nil || ev.Components != nil {
+		t.Errorf("a capture of a generation billet did not publish answered components %v (%v), want none "+
+			"recorded", ev.Components, err)
+	}
+}

@@ -20,18 +20,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -119,18 +107,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -218,18 +194,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -316,18 +280,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -414,18 +366,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -512,18 +452,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "aborted": true,
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
@@ -611,18 +539,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "absent": true,
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
@@ -710,18 +626,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -809,18 +713,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -908,18 +800,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -1007,18 +887,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -1106,18 +974,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -1205,18 +1061,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -1304,18 +1148,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -1403,118 +1235,7 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "found": true,
-      "evidence": {
-        "deployment": "CommandResult.workspace.evidence.deployment",
-        "builder": "CommandResult.workspace.evidence.builder",
-        "scope": "CommandResult.workspace.evidence.scope",
-        "disk": "CommandResult.workspace.evidence.disk",
-        "fingerprint": "CommandResult.workspace.evidence.fingerprint",
-        "record": "CommandResult.workspace.evidence.record",
-        "state": "CommandResult.workspace.evidence.state",
-        "memory": "CommandResult.workspace.evidence.memory"
-      },
-      "generation": {
-        "workspace": "CommandResult.workspace.generation.workspace",
-        "generation": "CommandResult.workspace.generation.generation",
-        "source": "CommandResult.workspace.generation.source",
-        "fingerprint": "CommandResult.workspace.generation.fingerprint",
-        "record": "CommandResult.workspace.generation.record",
-        "state": "CommandResult.workspace.generation.state",
-        "memory": "CommandResult.workspace.generation.memory",
-        "system_snap": "CommandResult.workspace.generation.system_snap",
-        "volume_snap": "CommandResult.workspace.generation.volume_snap"
-      },
-      "view_snap": "CommandResult.workspace.view_snap",
-      "fingerprint": "CommandResult.workspace.fingerprint",
-      "disks": [
-        {
-          "builder": "CommandResult.workspace.disks[0].builder",
-          "deployment": "CommandResult.workspace.disks[0].deployment",
-          "snapshot": "CommandResult.workspace.disks[0].snapshot",
-          "scope": "CommandResult.workspace.disks[0].scope"
-        }
-      ],
-      "reclaimed": [
-        "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      },
-      "saved": {
-        "profile": {
-          "size": 555827399,
-          "digest": "CommandResult.workspace.saved.profile.digest"
-        }
-      },
-      "secrets_held": {
-        "epoch": 2134452322,
-        "sequence": 1934863907
-      },
-      "clone": {
-        "state": "CommandResult.workspace.clone.state",
-        "reason": "CommandResult.workspace.clone.reason",
-        "commit": "CommandResult.workspace.clone.commit"
-      },
-      "probes": [
-        {
-          "target": "CommandResult.workspace.probes[0].target",
-          "outcome": "CommandResult.workspace.probes[0].outcome"
-        }
-      ],
-      "fork_refused": "CommandResult.workspace.fork_refused",
-      "home_unsettled": "CommandResult.workspace.home_unsettled"
-    }
-  },
-  "CommandResult.workspace.hold.token_held": {
-    "id": "CommandResult.id",
-    "ok": false,
-    "error": "CommandResult.error",
-    "barrier_id": "CommandResult.barrier_id",
-    "instances": [
-      "CommandResult.instances[0]"
-    ],
-    "log": {
-      "held": false,
-      "unreadable": 1997236290,
-      "lines": [
-        {
-          "line": 1407528106,
-          "at_ms": 999473901,
-          "text": "CommandResult.log.lines[0].text"
-        }
-      ]
-    },
-    "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "token_held": true,
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -1601,18 +1322,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -1700,18 +1409,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "not_attempted": true,
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
@@ -1799,18 +1496,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "nothing_started": true,
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
@@ -1898,18 +1583,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -1997,18 +1670,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "running": true,
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
@@ -2096,18 +1757,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -2195,18 +1844,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",
@@ -2294,18 +1931,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "stopped": true,
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
@@ -2393,18 +2018,6 @@
       ]
     },
     "workspace": {
-      "hold": {
-        "state": "CommandResult.workspace.hold.state",
-        "reason": "CommandResult.workspace.hold.reason",
-        "commit": "CommandResult.workspace.hold.commit",
-        "digest": "CommandResult.workspace.hold.digest",
-        "tokens": [
-          {
-            "fingerprint": "CommandResult.workspace.hold.tokens[0].fingerprint",
-            "expires_at": "2059-07-17T20:08:05Z"
-          }
-        ]
-      },
       "evidence": {
         "deployment": "CommandResult.workspace.evidence.deployment",
         "builder": "CommandResult.workspace.evidence.builder",

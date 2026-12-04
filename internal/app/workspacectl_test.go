@@ -95,6 +95,10 @@ type scriptedWire struct {
 	// heldLeft is what each hanging poll's deadline left when it was asked, none for a poll
 	// asked with no deadline.
 	heldLeft []time.Duration
+	// captures answers every golden's capture with its builder's evidence, naming captured
+	// of the golden's components (#1230); unset, a capture answers no evidence.
+	captures bool
+	captured *[]string
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -287,6 +291,14 @@ func (w *scriptedWire) WorkspaceCommand(ctx context.Context, node string, kind n
 			Workspace: body.Workspace, Generation: body.Generation, Source: body.Compute,
 			Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
 			SystemSnap: "system@" + body.Generation, VolumeSnap: "volume@" + body.Generation,
+		}
+	case nodeapi.CommandGoldenCapture:
+		if w.captures {
+			res.Workspace.Evidence = &nodeapi.SnapshotEvidence{
+				Deployment: ctlDeployment, Builder: body.Compute, Scope: body.Scope, Disk: "golden-" + body.Compute + "@g1",
+				Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+			}
+			res.Workspace.GoldenComponents = w.captured
 		}
 	case nodeapi.CommandGoldenDisks:
 		res.Workspace.Disks = w.disks

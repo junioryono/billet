@@ -64,6 +64,19 @@ func WorkspaceVolumeLock(cfg *config.Config) []ceph.Option {
 	return []ceph.Option{ceph.WithWorkspaceVolumeLock(firecracker.CheckoutLock(cfg.Node.Firecracker.ChrootBase))}
 }
 
+// RootDiskStoreOptions are the options of the ceph client a Firecracker provider's root disks
+// are kept in: the workspace volume lock, and the name its purge claims a builder's clone that
+// reached the trash carrying its capture generations under (#1282). Its own, not the cache
+// client's, since a client finishes only the claims its name tags.
+func RootDiskStoreOptions(cfg *config.Config, deployment string) []ceph.Option {
+	options := WorkspaceVolumeLock(cfg)
+	if cfg.Node != nil && cfg.Node.Name != "" {
+		options = append(options, ceph.WithClaimOwner(deployment+"/"+cfg.Node.Name+"/root-disks"))
+	}
+
+	return options
+}
+
 // GenerationMapLockPath is the file GenerationMapLock holds a client's maps under,
 // empty when the node names no lock_dir.
 func GenerationMapLockPath(cfg *config.Config) string {

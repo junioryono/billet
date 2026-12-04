@@ -235,6 +235,13 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionHomes)
 	}
 
+	// A PROMPT ONLY TO A PROCESS THAT CARRIES IT TO ITS GUEST (VersionAgentPrompt, #1321): an
+	// older one decodes the command leniently and would drop it, starting an agent that waits
+	// for a person nobody scheduled.
+	if body.AgentPrompt != "" {
+		pend.minWire = max(pend.minWire, nodeapi.VersionAgentPrompt)
+	}
+
 	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
 	// (VersionWorkspaceSuspends, #1070): one placed there and taken by an older
 	// replacement would be asked of a backend that never said it can.
@@ -409,6 +416,16 @@ func refusedHomeFields(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 
 	if body.AgentResume && body.AgentConversation == "" {
 		return "resumes its agent's conversation and names none"
+	}
+
+	// WHAT A SCHEDULED RUN'S AGENT IS ASKED, ONLY ON A CREATE'S LAUNCH (#1321).
+	if (body.AgentPrompt != "" || body.AgentPermissionMode != "") && kind != nodeapi.CommandWorkspaceLaunch {
+		return "names its agent's prompt, and only a workspace's launch does"
+	}
+
+	if err := nodeapi.CheckAgentTask(body.AgentConversation, body.AgentResume, body.AgentPrompt,
+		body.AgentPermissionMode); err != nil {
+		return err.Error()
 	}
 
 	switch {

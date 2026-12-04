@@ -293,6 +293,18 @@ type Provider struct {
 	// that would not go keeps the claims it names (#1284).
 	removeJailFn   func(jail) error
 	procMountsPath string
+	// cgroupStateFn and cgroupKillFn read and kill a microVM's cgroup, the stop's proof
+	// (#1392); seams, so a test stands in for the kernel's cgroup v2.
+	cgroupStateFn func(jail) (cgroupState, error)
+	cgroupKillFn  func(jail) error
+	// procMountInfoPath is this process's mountinfo, cgroupNS reads a cgroup namespace's link
+	// and mountIDFn a path's mount: together they prove the cgroup2 mount the host's whole
+	// hierarchy. bootIDPath is this boot's id.
+	procMountInfoPath string
+	cgroupNS          func(path string) (string, error)
+	mountIDFn         func(path string) (uint64, error)
+	bootIDPath        string
+	kernelRelease     func() (string, error)
 
 	// bootWait bounds how long Launch waits for a VMM to answer its own API.
 	bootWait time.Duration
@@ -555,6 +567,8 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	}
 	p.removeCgroupFn = p.removeCgroup
 	p.removeJailFn = jail.remove
+	p.cgroupStateFn = p.cgroupStateOf
+	p.cgroupKillFn = p.killCgroup
 	p.runningVMM = func(ctx context.Context, j jail, res resources) (*os.File, error) {
 		return apiPeerExecutable(ctx, j.socket(), res.UID)
 	}
@@ -568,6 +582,11 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	p.openHandle = openVMMHandle
 	p.removeCgroupAtFn = p.removeCgroupAt
 	p.procMountsPath = defaultProcMountsPath
+	p.procMountInfoPath = "/proc/self/mountinfo"
+	p.cgroupNS = os.Readlink
+	p.mountIDFn = mountIDOf
+	p.bootIDPath = "/proc/sys/kernel/random/boot_id"
+	p.kernelRelease = kernelRelease
 	p.cpuSysfs = cpuSysfs
 	p.createNS = func() (netNamespace, error) {
 		ns, err := workspacenet.Create()
@@ -823,6 +842,14 @@ func (p *Provider) start(
 		return nil, fmt.Errorf("%w (job %s)", err, spec.Name)
 	}
 
+	// NOTHING IS STARTED THAT COULD NOT BE STOPPED (#1392): a microVM is stopped only through
+	// its cgroup, on the hierarchy proved the host's, so a host where that cannot be proved
+	// runs none, rather than a microVM no teardown could ever release.
+	if err := p.stoppable(); err != nil {
+		return nil, fmt.Errorf("firecracker: %s is not started, since its microVM could not be stopped: %w",
+			spec.Name, err)
+	}
+
 	// AND SO IS AN ALLOWLIST, for the same reason. Without this a provider built
 	// with no host would launch a listed tier's guest open.
 	if spec.Egress.Listed() {
@@ -896,6 +923,21 @@ func (p *Provider) start(
 	// to touch a previous microVM's state, so tearing it down would destroy exactly
 	// what the error says was left alone. claim cleans up only a directory whose
 	// successful Mkdir proved this call created it.
+	//
+	// NOR IS ONE CLAIMED BESIDE A CGROUP ALREADY AT ITS PATH (#1392): its stop would read
+	// that cgroup as its own VMM's, and it is another jail's of the same id (another chroot
+	// base, or a probe a verifier left). A relaunch of the id had its own removed by the
+	// lifecycle's reservation. A cgroup that cannot be read is could-not-tell.
+	if state, err := p.cgroupStateFn(j); err != nil {
+		return nil, errors.Join(fmt.Errorf("firecracker: %s is not started: whether a cgroup is at its path "+
+			"already could not be told: %w", spec.Name, err), p.releaseLifecycle(spec.Name))
+	} else if state != cgroupAbsent {
+		return nil, errors.Join(fmt.Errorf("firecracker: %s is not started: a cgroup is at its path already "+
+			"(another jail's of the same id, under another chroot base or left by a verifier), so its stop could "+
+			"not tell its microVM from that one; once nothing runs in it, remove the cgroup, or the jail that "+
+			"made it", spec.Name), p.releaseLifecycle(spec.Name))
+	}
+
 	if err := p.claim(j); err != nil {
 		if _, statErr := os.Stat(j.dir()); errors.Is(statErr, os.ErrNotExist) {
 			return nil, errors.Join(err, p.releaseLifecycle(spec.Name))
@@ -1779,6 +1821,18 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 			}
 		}
 
+		// WHAT A SCHEDULED RUN'S AGENT IS ASKED (#1321), only where it begins its
+		// conversation. Optional keys: a golden older than this reads neither and would start
+		// its agent asked nothing, which refuseUntakenTask refuses before the fork is
+		// released, by the revision its proof says.
+		if spec.Workspace.AgentPrompt != "" && spec.Workspace.AgentConversation != "" && !spec.Workspace.AgentResume {
+			billet["agent-prompt"] = spec.Workspace.AgentPrompt
+
+			if spec.Workspace.AgentPermissionMode != "" {
+				billet["agent-permission-mode"] = spec.Workspace.AgentPermissionMode
+			}
+		}
+
 		// A HOME COMES, BY ITS KIND ALONE (#513): its key reaches the guest only by its
 		// receiver, once the fork is proved unique, and this tells the guest's agent to
 		// start the coding agent only once that home is mounted. An optional key: an image
@@ -2400,10 +2454,6 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 		p.detachEgress(ctx, id)
 	}
 
-	if err := p.removeCgroupFn(j); err != nil {
-		failures = append(failures, err)
-	}
-
 	// WHAT IT HELD OF ITS STORE, unless a Destroy before this one let go of it all and could not
 	// then remove the jail: that is done, and asked again of a store configured since, would be
 	// done there by name.
@@ -2423,6 +2473,17 @@ func (p *Provider) destroyGuardedBy(ctx context.Context, id string, guard func(j
 	// BUT NOT PAST A JAIL THAT WOULD NOT GO (#1284): it still names its uid and its tap, so
 	// its claims are kept for the Destroy that removes it.
 	if err := p.removeJailFn(j); err != nil {
+		failures = append(failures, err)
+
+		return errors.Join(failures...)
+	}
+
+	// THE CGROUP LAST OF WHAT THE VMM HAD, ONCE ITS JAIL IS GONE (#1392): emptied, it is the
+	// stop's proof, so a teardown retried before the jail went finds it and reads the VMM
+	// gone from it, never from the chroot's pid file, which the VMM could leave malformed.
+	// One that will not go stops this teardown before it releases the claims itself; with the
+	// jail gone, the reaper may still free them (#1403).
+	if err := p.removeCgroupFn(j); err != nil {
 		failures = append(failures, err)
 
 		return errors.Join(failures...)
@@ -2535,6 +2596,39 @@ func (p *Provider) discardWith(ctx context.Context, id string, failures []error)
 // observe is a destroy's: a VMM proved gone without billet's signal is counted as a
 // guest that ended first (noteEndedFirst).
 func (p *Provider) stopVMM(ctx context.Context, j jail, observe bool) error {
+	// THE CGROUP IS THE PROOF (#1392), never the pid file or the socket, which are in the
+	// chroot the VMM had and say only what it left there: an escaped VMM that removed both, or
+	// wrote a dead pid, read as gone, and its uid was released while it ran.
+	state, err := p.cgroupStateFn(j)
+	if err != nil {
+		return fmt.Errorf("firecracker: whether the microVM %s still runs could not be told from its cgroup: %w",
+			j.id, err)
+	}
+
+	if state != cgroupAbsent {
+		return p.stopVMMByCgroup(ctx, j, observe, state)
+	}
+
+	// A CGROUP BILLET FOUND AND DID NOT REMOVE, gone: in this boot something else removed it,
+	// which says nothing of what it held, so the chroot is not asked; since a boot, it went with
+	// every process the host ran, the VMM's among them.
+	switch marked, sameBoot, err := p.cgroupMark(j); {
+	case err != nil:
+		return fmt.Errorf("firecracker: whether the microVM %s had a cgroup could not be told: %w", j.id, err)
+	case marked && sameBoot:
+		return fmt.Errorf("firecracker: the cgroup billet found the microVM %s in is gone, removed by "+
+			"something else, so whether it was emptied could not be told", j.id)
+	case marked:
+		return nil
+	}
+
+	// NO CGROUP: a VMM a release from before every launch asked for one started, which the
+	// pid file alone tells of, as it always did.
+	return p.stopVMMByPID(ctx, j, observe)
+}
+
+// stopVMMByPID stops a VMM that has no cgroup by the pid its jail's pid file names.
+func (p *Provider) stopVMMByPID(ctx context.Context, j jail, observe bool) error {
 	pid, err := p.vmmPID(j)
 	if err != nil {
 		return err
@@ -2871,10 +2965,6 @@ func (p *Provider) unwind(
 	// AND A WORKSPACE'S NAMESPACE IS LET GO, the VMM that may hold it proved gone.
 	p.workspaces.drop(spec.Name)
 
-	if err := p.removeCgroupFn(j); err != nil {
-		failures = append(failures, err)
-	}
-
 	// THE JAIL STAYS UNTIL THE DISK IS GONE. A correlated Ceph failure can make
 	// both the launch and this cleanup fail; preserving the owner marker and claims
 	// is what turns that from an unattributable RBD orphan into retryable custody.
@@ -2908,6 +2998,17 @@ func (p *Provider) unwind(
 
 	// A JAIL THAT WOULD NOT GO KEEPS ITS CLAIMS (#1284), for the Destroy that removes it.
 	if err := p.removeJailFn(j); err != nil {
+		failures = append(failures, err)
+
+		return errors.Join(failures...)
+	}
+
+	// THE CGROUP LAST OF WHAT THE VMM HAD, ONCE ITS JAIL IS GONE (#1392): emptied, it is the
+	// stop's proof, so a teardown retried before the jail went finds it and reads the VMM
+	// gone from it, never from the chroot's pid file, which the VMM could leave malformed.
+	// One that will not go stops this teardown before it releases the claims itself; with the
+	// jail gone, the reaper may still free them (#1403).
+	if err := p.removeCgroupFn(j); err != nil {
 		failures = append(failures, err)
 
 		return errors.Join(failures...)
@@ -3077,12 +3178,22 @@ func (p *Provider) running(ctx context.Context, j jail) (bool, error) {
 // not running and not ended.
 //
 // A GONE SOCKET IS NOT AN EXITED PROCESS. Unlinking a Unix socket leaves its
-// listener and the guest running, so `ended` needs the pid file to name a
-// process that /proc proves is no longer this jail's VMM (vmmExited).
+// listener and the guest running, so `ended` needs the VMM's cgroup emptied, or
+// gone since a boot (cgroupKnown, #1392); only a VMM there never was a cgroup for
+// is ended by its pid file naming a process that /proc proves is no longer this
+// jail's VMM (vmmExited).
 func (p *Provider) runState(ctx context.Context, j jail) (bool, bool, error) {
 	res, err := resourcesOf(j)
 	if err != nil {
 		return false, false, err
+	}
+
+	// AN EMPTIED CGROUP IS AN ENDED VMM (#1392), whatever its socket and pid file, which are
+	// the chroot's, say: asked first, so a socket the VMM left as a loop or a link does not
+	// hold a drain for ever.
+	cgroup := p.cgroupKnown(j)
+	if cgroup == cgroupEmpty {
+		return false, true, nil
 	}
 
 	// WHOSE VMM ANSWERS IS CHECKED (newVMMAPIAs). The socket is in the jail root, so
@@ -3096,6 +3207,13 @@ func (p *Provider) runState(ctx context.Context, j jail) (bool, bool, error) {
 
 	if err != nil {
 		vmmGone := gone(err)
+
+		// A VMM WHOSE SOCKET NOTHING ANSWERS IS GONE ONLY IF ITS CGROUP SAYS SO (#1392): the
+		// socket and the pid file are in the chroot it had, and a VMM that took them away
+		// still runs. A cgroup that cannot be read is could-not-tell, which is running.
+		if vmmGone && cgroup == cgroupPopulated {
+			return true, false, nil
+		}
 
 		return !vmmGone, vmmGone && p.vmmExited(j), nil
 	}

@@ -1,0 +1,13 @@
+EFSHomeDelivery.file_system string
+EFSHomeDelivery.region string
+EFSHomeDelivery.access_point string
+EFSHomeDelivery.access_point_arn string
+EFSHomeDelivery.mount_targets slice
+EFSHomeDelivery.mount_targets[] string
+EFSHomeDelivery.uid int64
+EFSHomeDelivery.access_key_id string
+EFSHomeDelivery.secret_access_key pointer
+EFSHomeDelivery.secret_access_key string
+EFSHomeDelivery.session_token pointer
+EFSHomeDelivery.session_token string
+EFSHomeDelivery.expires_at time

@@ -235,13 +235,14 @@ func TestAnEntryPastItsBoundIsRefusedUnquoted(t *testing.T) {
 func TestAWorkspaceListPastItsBoundIsOneRefusal(t *testing.T) {
 	t.Parallel()
 
-	allow := make([]string, MaxEgressEntries+1)
+	allow := make([]string, MaxWorkspaceEgressEntries+1)
 	for i := range allow {
 		allow[i] = "not a name!"
 	}
 
 	errs := CheckWorkspaceNetwork("workspaces.network", allow, nil)
-	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "257 entries") {
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), fmt.Sprintf("%d entries, over the %d",
+		MaxWorkspaceEgressEntries+1, MaxWorkspaceEgressEntries)) {
 		t.Fatalf("errors = %v, want the bound named once", errs)
 	}
 

@@ -250,6 +250,18 @@ func (a *WorkspaceAccess) ProveAdmin(ctx context.Context, ref github.RepositoryR
 	return err
 }
 
+// BranchState reads what GitHub says of a branch of a repository by its id, through the
+// workspaces App serving it (#1321).
+func (a *WorkspaceAccess) BranchState(ctx context.Context, repository string, repositoryID int64, branch string,
+) (github.BranchState, error) {
+	tokens, err := a.tokensFor(repository)
+	if err != nil {
+		return github.BranchState{}, err
+	}
+
+	return tokens.BranchState(ctx, repository, repositoryID, branch)
+}
+
 // ProveWriter proves the user by GitHub's id may write to the repository ref names.
 func (a *WorkspaceAccess) ProveWriter(ctx context.Context, ref github.RepositoryRef, userID int64) error {
 	tokens, err := a.tokensFor(ref.FullName)

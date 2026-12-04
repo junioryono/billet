@@ -75,6 +75,10 @@ type SnapshotEvidence struct {
 	// State and Memory are the digests of the VM state and the guest's memory.
 	State  string
 	Memory string
+	// Components are the image components billet installed into the generation the golden's
+	// builder booted, as a capture read them from the store (#1230): nil when it could not
+	// tell. A capture's alone, and outside what a restore compares.
+	Components *[]string
 }
 
 // Missing names the first field the evidence leaves empty, or "" when none is.

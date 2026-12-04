@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/junioryono/billet/internal/config"
@@ -623,6 +624,9 @@ type Golden struct {
 	// when the build is asked for, and never changed. Empty declares none, and such a
 	// golden's workspaces take server.workspaces.network.
 	Network string
+	// Components are the image components billet installed into the generation the golden
+	// was captured from (#1230), as its node read them from the store at the capture.
+	Components GoldenComponents
 	// Application is the application the golden was built from (#518): the canonical
 	// encoding of its repository's .billet/golden.yaml (goldenspec), read at
 	// ApplicationCommit, whose file's digest as read is ApplicationDigest. Written once,
@@ -962,4 +966,41 @@ func (r CloneRefusal) Describe(repository, ref, golden string) string {
 	}
 
 	return ""
+}
+
+// GoldenComponents is what a golden records of the image components billet installed into
+// the generation it was captured from (#1230): none recorded, the zero value (a golden
+// captured before they were recorded, by a node too old to say them, from a generation
+// billet did not publish, or naming one this billet does not know), which adds no coding
+// agent's hosts; a list; or a record that does not read, which is could-not-tell. Read is
+// its one accessor, so no reader can take a record that does not read for one naming none.
+type GoldenComponents struct {
+	list     []config.ImageComponent
+	recorded bool
+	err      error
+}
+
+// RecordedComponents is a golden that records list, empty for a generation billet
+// installed nothing into.
+func RecordedComponents(list []config.ImageComponent) GoldenComponents {
+	return GoldenComponents{list: append([]config.ImageComponent{}, list...), recorded: true}
+}
+
+// UnreadableComponents is a golden whose record of its components does not read, for err.
+func UnreadableComponents(err error) GoldenComponents {
+	if err == nil {
+		err = errors.New("the golden's record of its components does not read")
+	}
+
+	return GoldenComponents{err: err}
+}
+
+// Read is the list a golden records and whether it records one, or the error of a record
+// that does not read.
+func (c GoldenComponents) Read() ([]config.ImageComponent, bool, error) {
+	if c.err != nil {
+		return nil, false, c.err
+	}
+
+	return slices.Clone(c.list), c.recorded, nil
 }

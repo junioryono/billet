@@ -57,7 +57,7 @@ const ContextWireVersion = 68
 // application is placed on (nodeapi.VersionApplicationGolden, #518, mirrored and held equal
 // by the same test): an older node would build the image alone and never be asked the
 // claim its hold makes, and a golden recording an application must never be that.
-const ApplicationGoldenWireVersion = 80
+const ApplicationGoldenWireVersion = 82
 
 // SuspendsWireVersion is the oldest wire a registration says it suspends at
 // (nodeapi.VersionWorkspaceSuspends, mirrored for the same reason and held equal by the
@@ -134,14 +134,20 @@ func hostDoes(ctx context.Context, tx querier, node, what string, floor int64, c
 		return err
 	}
 
-	if c, ok := caps[node]; !ok || !can(c) {
-		return fmt.Errorf("%w: host %s does not %s, or is not in contact to say it does", ErrWorkspaceRefused, node,
-			what)
-	} else if c.wire < floor {
+	// A HOST NOT IN CONTACT, OR DRAINED, CANNOT SAY NOW: refused, never ErrHostCannot, which
+	// only a host in contact that said it does not earns.
+	c, ok := caps[node]
+
+	switch {
+	case !ok:
+		return fmt.Errorf("%w: host %s is not in contact to say whether it can %s", ErrWorkspaceRefused, node, what)
+	case !can(c):
+		return fmt.Errorf("%w: %w: host %s said it does not %s", ErrWorkspaceRefused, ErrHostCannot, node, what)
+	case c.wire < floor:
 		// AND ONLY AT THE WIRE WHAT IS ASKED NEEDS: one below would hold a suspension
 		// nothing can resume.
-		return fmt.Errorf("%w: host %s speaks wire %d, below the %d it needs, so it is not asked to %s",
-			ErrWorkspaceRefused, node, c.wire, floor, what)
+		return fmt.Errorf("%w: %w: host %s speaks wire %d, below the %d it needs, so it is not asked to %s",
+			ErrWorkspaceRefused, ErrHostCannot, node, c.wire, floor, what)
 	}
 
 	return nil

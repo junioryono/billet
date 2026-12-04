@@ -108,7 +108,13 @@ func show(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	// ONE READ OF THE CONFIGURATION, which opens the ledger and says what a start omits.
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+
+	a, _, closeDB, err := app.OpenOperatorWith(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -140,6 +146,7 @@ func show(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	printWorkspace(env.Stdout, ws, computes, gens)
+	printAgentHosts(env.Stdout, agentHostsOf(ctx, a, ws, workspacesNetworkOf(cfg)))
 	printShares(env.Stdout, shares, events)
 
 	return nil
@@ -409,12 +416,12 @@ func listGoldens(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	w := tabwriter.NewWriter(env.Stdout, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(w, "GOLDEN\tSCOPE\tIMAGE\tVCPU\tMEMORY\tNODE\tSTATE\tPREVIEWS\tPUBLISHED")
+	fmt.Fprintln(w, "GOLDEN\tSCOPE\tIMAGE\tVCPU\tMEMORY\tNODE\tSTATE\tPREVIEWS\tCOMPONENTS\tPUBLISHED")
 
 	for idx := range list {
 		g := &list[idx]
-		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n", g.ID, g.Scope, g.Image, g.VCPU, g.Memory, g.Node,
-			g.State, goldenPreviews(g.Network), dash(g.PublishedAt))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", g.ID, g.Scope, g.Image, g.VCPU, g.Memory, g.Node,
+			g.State, goldenPreviews(g.Network), goldenComponents(g.Components), dash(g.PublishedAt))
 	}
 
 	return w.Flush()
@@ -433,6 +440,9 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	ref := fs.String("ref", "", "the branch or tag whose .billet/golden.yaml is read and held to every rule (#518); "+
 		"empty is the default branch, where a repository without one builds a golden of its image alone. No node of "+
 		"this release builds an application's stack, so a declaration that reads is refused once it is checked")
+	plain := fs.Bool("plain", false, "build the golden of its image alone: the repository's .billet/golden.yaml is "+
+		"not read, and the golden records no application and no default network but --egress's, "+
+		"--preview-port's or --empty-network's; not with --ref")
 
 	var egress egressFlag
 
@@ -464,6 +474,21 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	if *empty && (egress.set || ports.set) {
 		return errors.New("--empty-network names a network of nothing, and --egress or --preview-port names " +
 			"something in it")
+	}
+
+	// GIVEN AT ALL, an empty one included: --ref= names the default branch as where a
+	// declaration is read.
+	refGiven := false
+
+	fs.Visit(func(f *flag.Flag) { refGiven = refGiven || f.Name == "ref" })
+
+	if *plain && refGiven {
+		return errors.New("--plain reads no declaration, and --ref names where one is read")
+	}
+
+	if *browser && *plain {
+		return errors.New("--plain builds a repository's golden of its image alone, and a browser golden is no " +
+			"repository's")
 	}
 
 	if *browser && *ref != "" {
@@ -498,7 +523,7 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	admitted, err := workspacectl.AdmitGoldenBuild(ctx, block, app.NewWorkspaceAccess(cfg), alloc.GoldenBuildRequest{
 		Scope: *scope, Image: *image, VCPU: *vcpu, Memory: mem, RequestedBy: operatorName(*by),
 		Network: buildNetwork(egress, ports, *empty),
-	}, *ref)
+	}, workspacectl.DeclarationRead{Ref: *ref, Plain: *plain})
 	if err != nil {
 		return err
 	}
@@ -597,7 +622,7 @@ func describeNetwork(raw string) string {
 		return "unreadable: " + err.Error()
 	}
 
-	egress := "only GitHub's runner endpoints"
+	egress := "only GitHub's runner endpoints, and its golden's coding agents' hosts"
 	if len(n.Allow) > 0 {
 		egress = strings.Join(n.Allow, ", ")
 	}
@@ -820,4 +845,135 @@ func dash(s string) string {
 	}
 
 	return s
+}
+
+// goldenComponents is a golden's components as the goldens list shows them: "-" for none
+// recorded, "none" for a generation billet installed nothing into, and "?" for a record that
+// does not read.
+func goldenComponents(c workspace.GoldenComponents) string {
+	components, recorded, err := c.Read()
+
+	switch {
+	case err != nil:
+		return "?"
+	case !recorded:
+		return "-"
+	case len(components) == 0:
+		return "none"
+	}
+
+	names := make([]string, 0, len(components))
+	for _, c := range components {
+		names = append(names, string(c))
+	}
+
+	return strings.Join(names, ",")
+}
+
+// workspacesNetworkOf is cfg's server.workspaces.network, nil where it configures none.
+func workspacesNetworkOf(cfg *config.Config) *config.WorkspaceNetwork {
+	if cfg.Server == nil || cfg.Server.Workspaces == nil {
+		return nil
+	}
+
+	return cfg.Server.Workspaces.Network
+}
+
+// agentHostsOf is the lines `show` says of the coding agents' hosts a workspace's next start
+// adds to its egress (#1230), from its golden, its recorded network and the configuration
+// file read now (configured), judged as that start judges them: a controller judges by the
+// configuration it was started with, and a VMM running now was given what its own start
+// judged.
+func agentHostsOf(ctx context.Context, a *alloc.Allocator, ws workspace.Workspace,
+	configured *config.WorkspaceNetwork,
+) []string {
+	if ws.GoldenID == "" {
+		return nil
+	}
+
+	// THE LIST BEFORE THE GOLDEN, in the start's order: a list that does not read, or none,
+	// is its start's refusal, whatever its golden says.
+	network, err := workspace.ParseNetwork(ws.Network)
+	if err != nil {
+		return []string{fmt.Sprintf("refused: its next start would be refused: %v", err)}
+	}
+
+	// ITS LIST ONLY WHILE THE CONFIGURATION STILL COVERS IT, as its start judges it.
+	if configured == nil || configured.Egress == nil {
+		return []string{"refused: its next start would be refused: server.workspaces.network names no egress list"}
+	}
+
+	ceiling := workspace.Network{Allow: configured.Egress.Allow, PreviewPorts: configured.PreviewPorts}
+	if err := network.Within(ceiling); err != nil {
+		return []string{fmt.Sprintf("refused: its next start would be refused: its recorded network is wider than "+
+			"server.workspaces.network now: %v", err)}
+	}
+
+	g, err := a.Golden(ctx, ws.GoldenID)
+	if err != nil {
+		return []string{fmt.Sprintf("could not tell: golden %s could not be read: %v", ws.GoldenID, err)}
+	}
+
+	return agentHostLines(g, network, configured.OmitAgentHosts)
+}
+
+// agentHostLines is what the next start of a workspace with network, from g, adds for its
+// golden's coding agents, as `show` says it.
+func agentHostLines(g workspace.Golden, network workspace.Network, omit []config.ImageComponent) []string {
+	components, recorded, err := g.Components.Read()
+	if err != nil {
+		return []string{fmt.Sprintf("could not tell: %v", err)}
+	}
+
+	if !recorded {
+		return []string{fmt.Sprintf("none: golden %s records no components, so its starts add no coding agent's "+
+			"hosts; build it again for them", g.ID)}
+	}
+
+	_, allowances, err := network.Effective(components, omit)
+	if err != nil {
+		return []string{fmt.Sprintf("refused: its next start would be refused: %v", err)}
+	}
+
+	if len(allowances) == 0 {
+		return []string{"none: its golden carries no coding agent"}
+	}
+
+	lines := make([]string, 0, len(allowances))
+
+	for _, al := range allowances {
+		if al.Omitted {
+			lines = append(lines, fmt.Sprintf("%s: omitted by server.workspaces.network.omit_agent_hosts", al.Component))
+
+			continue
+		}
+
+		var added []string
+
+		for _, h := range al.Hosts {
+			if !slices.Contains(al.Covered, h) {
+				added = append(added, h)
+			}
+		}
+
+		line := fmt.Sprintf("%s: %s (added at its next start, outside server.workspaces.network.egress)",
+			al.Component, strings.Join(added, ", "))
+		switch {
+		case len(added) == 0:
+			line = fmt.Sprintf("%s: %s, every one already in its list", al.Component, strings.Join(al.Covered, ", "))
+		case len(al.Covered) > 0:
+			line += "; " + strings.Join(al.Covered, ", ") + " already in its list"
+		}
+
+		lines = append(lines, line)
+	}
+
+	return lines
+}
+
+// printAgentHosts writes agentHostsOf's lines, said to be by the configuration file read.
+func printAgentHosts(out io.Writer, lines []string) {
+	for _, line := range lines {
+		fmt.Fprintf(out, "  agent hosts (by this configuration file): %s\n", line)
+	}
 }

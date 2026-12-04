@@ -190,6 +190,9 @@ type record struct {
 	// resume whether it was resumed rather than begun.
 	conversation string
 	resume       bool
+	// prompt and permissionMode are what its agent was asked when its conversation began
+	// (#1321).
+	prompt, permissionMode string
 }
 
 // How a simulated guest was handed its token.
