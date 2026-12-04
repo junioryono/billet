@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -148,10 +149,24 @@ func TestARootPoolThatCannotBeReadReportsNothing(t *testing.T) {
 	}
 
 	if snap, err := rootPoolSnapshot(func() (poolStatus, bool, error) {
-		return fixedStatus{status: status, activeErr: errors.New("thinpool: billet-roots is over 259:3, not 259:1")},
-			true, nil
+		return fixedStatus{status: status, activeErr: fmt.Errorf("thinpool: billet-roots is over 259:3, not 259:1: %w",
+			thinpool.ErrOtherDevices)}, true, nil
 	})(t.Context()); err == nil || snap != nil {
 		t.Errorf("a pool over other devices reported %v, %v", snap, err)
+	}
+
+	// ONE WHOSE DEVICES CANNOT BE READ IS STILL READ, its failure the state to see.
+	failed, err := thinpool.ParseStatus("0 1 thin-pool Fail")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := rootPoolSnapshot(func() (poolStatus, bool, error) {
+		return fixedStatus{status: failed, activeErr: errors.New("thinpool: read the device number: no such file")},
+			true, nil
+	})(t.Context())
+	if err != nil || len(snap[familyRootPoolState]) != 4 {
+		t.Errorf("a failed pool whose links are gone reported %v, %v", snap, err)
 	}
 
 	if snap, err := rootPoolSnapshot(func() (poolStatus, bool, error) {

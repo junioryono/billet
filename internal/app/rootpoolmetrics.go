@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 
 	"github.com/junioryono/billet/internal/metrics"
 	"github.com/junioryono/billet/internal/thinpool"
@@ -63,13 +64,15 @@ func rootPoolSnapshot(open func() (poolStatus, bool, error)) func(context.Contex
 		}
 
 		// A POOL OF ITS NAME OVER OTHER DEVICES IS NOT THIS NODE'S, and its counters
-		// are not reported as this node's; none active reports none.
+		// are not reported as this node's; none active reports none. One whose
+		// devices cannot be read (a dead drive's links are gone) is still read: its
+		// failure is the state worth seeing.
 		active, err := pool.Active(ctx)
-		if err != nil {
+		if errors.Is(err, thinpool.ErrOtherDevices) {
 			return nil, err
 		}
 
-		if !active {
+		if err == nil && !active {
 			return metrics.Snapshot{}, nil
 		}
 

@@ -141,6 +141,11 @@ func TestARealThinRoot(t *testing.T) {
 		})
 	}
 	t.Cleanup(func() {
+		// THE DISK'S PURGE, which removes the discarded volumes and releases their
+		// origin, then the store's trash.
+		if _, err := disk.PurgeTrash(context.WithoutCancel(ctx)); err != nil {
+			t.Logf("cleanup: %v", err)
+		}
 		if _, err := disk.Reclaim(context.WithoutCancel(ctx)); err != nil {
 			t.Logf("cleanup: %v", err)
 		}
@@ -202,6 +207,12 @@ func TestARealThinRoot(t *testing.T) {
 		if err := disk.DiscardRoot(ctx, name); err != nil {
 			t.Fatalf("DiscardRoot %s: %v", name, err)
 		}
+	}
+
+	// A DISCARD MARKS; THE PURGE REMOVES (#707): the volumes, their blocks discarded,
+	// then the origin no volume reads.
+	if _, err := disk.PurgeTrash(ctx); err != nil {
+		t.Fatalf("the disk's PurgeTrash: %v", err)
 	}
 
 	if left, err := store.Origins(ctx, prefix); err != nil || len(left) != 0 {

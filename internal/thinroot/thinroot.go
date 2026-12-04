@@ -82,6 +82,11 @@ type Disk struct {
 	reopenMu    sync.Mutex
 	reopened    time.Time
 
+	// kicks wakes the disk's purge worker, started at the first kick; nil makes none,
+	// as a test that drives the purge itself wants.
+	kicks      chan struct{}
+	workerOnce sync.Once
+
 	// mu serialises this process's calls; the lock file serialises processes, of
 	// which a node can have two during a handover.
 	mu sync.Mutex
@@ -166,7 +171,8 @@ func newDisk(log *slog.Logger, store Store, dir, prefix string, fillLimitPercent
 		return nil, fmt.Errorf("thinroot: a fill limit of %d%% leaves no room or no pool", fillLimitPercent)
 	}
 
-	return &Disk{log: log, store: store, dir: dir, prefix: prefix, fillLimit: float64(fillLimitPercent) / 100}, nil
+	return &Disk{log: log, store: store, dir: dir, prefix: prefix, fillLimit: float64(fillLimitPercent) / 100,
+		kicks: make(chan struct{}, 1)}, nil
 }
 
 // ErrPoolFull is a launch the pool cannot take because it is past its fill limit, out
@@ -419,14 +425,50 @@ func (d *Disk) RemoveRootGeneration(ctx context.Context, name, generation string
 // every discarded volume from the pool, its blocks discarded first; and, on a disk
 // without its pool, asks for the pool again at most once a reopenEvery. It runs off
 // the node's command path, as the store's purge does (#223).
+//
+// THE POOL'S VOLUMES BEFORE THE STORE'S TRASH: the store deletes an image at a time,
+// for minutes each, and a pool waiting behind it for the blocks of a guest that has
+// gone could run its running guests out of space.
 func (d *Disk) PurgeTrash(ctx context.Context) (int, error) {
 	reopenErr := d.reopenIfDue(ctx)
 
-	purged, err := d.store.PurgeTrash(ctx)
-
 	removed, removeErr := d.purgeVolumes(ctx)
 
-	return purged + removed, errors.Join(reopenErr, err, removeErr)
+	purged, err := d.store.PurgeTrash(ctx)
+
+	return purged + removed, errors.Join(reopenErr, removeErr, err)
+}
+
+// kickPurge asks the disk's own purge worker to remove the discarded volumes now, off
+// the caller's path, so a guest's blocks come back to the pool once it is torn down
+// rather than at the node's next sweep; a kick while a purge runs asks for one more.
+// The sweep's PurgeTrash still runs, and the two never act on one volume at once
+// without the re-check under the lock that makes the second do nothing.
+//
+// THE WORKER OUTLIVES ITS FIRST CALLER, so it runs under that caller's context with
+// its cancellation taken off, its values kept.
+func (d *Disk) kickPurge(ctx context.Context) {
+	if d.kicks == nil {
+		return
+	}
+
+	d.workerOnce.Do(func() {
+		worker := context.WithoutCancel(ctx)
+
+		go func() {
+			for range d.kicks {
+				if _, err := d.purgeVolumes(worker); err != nil {
+					d.log.Warn("could not remove the discarded root disks from the pool; the next purge retries",
+						"error", err)
+				}
+			}
+		}()
+	})
+
+	select {
+	case d.kicks <- struct{}{}:
+	default:
+	}
 }
 
 // reopenIfDue proves and activates the pool of a disk without one, at most once a
@@ -1019,6 +1061,8 @@ func (d *Disk) discardRoot(ctx context.Context, name, recorded string) error {
 		if err := reg.MarkDiscarded(volume.Name); err != nil {
 			return err
 		}
+
+		d.kickPurge(ctx)
 	}
 
 	switch {
@@ -1181,7 +1225,15 @@ func Waiting(ctx context.Context, dir string) (int, int, error) {
 	// proved none; a registry with no lock beside it is read without one.
 	f, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, fs.ErrNotExist) {
-		return countVolumes(dir)
+		discarded, live, countErr := countVolumes(dir)
+
+		// A WRITER THAT STARTED DURING THE READ made the lock first: the read may mix
+		// its files, so it is taken again under the lock.
+		if _, statErr := os.Lstat(filepath.Join(dir, lockFile)); errors.Is(statErr, fs.ErrNotExist) {
+			return discarded, live, countErr
+		}
+
+		f, err = os.OpenFile(filepath.Join(dir, lockFile), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	}
 
 	if err != nil {

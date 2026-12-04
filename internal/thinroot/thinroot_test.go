@@ -48,9 +48,9 @@ type fakeStore struct {
 	// storeIDErr fails StoreID, and storeIDs counts it.
 	storeIDErr error
 	storeIDs   int
-	// storeIDOverride, when set, is the store StoreID names, as a node configured since.
-	storeIDOverride string
-	size            int64
+	size       int64
+	// onPurge runs as the store's trash is purged.
+	onPurge func()
 	// cloned is the root disks made as RBD clones, by name; cloneErr fails them.
 	// recorded is the store each launch recorded before its clone, and unrecorded the
 	// clones asked before any was.
@@ -168,7 +168,13 @@ func (s *fakeStore) DiscardRoot(_ context.Context, name string) error {
 	return nil
 }
 
-func (s *fakeStore) PurgeTrash(context.Context) (int, error) { return 0, nil }
+func (s *fakeStore) PurgeTrash(context.Context) (int, error) {
+	if s.onPurge != nil {
+		s.onPurge()
+	}
+
+	return 0, nil
+}
 
 func (s *fakeStore) StoreID(context.Context) (string, error) {
 	s.mu.Lock()
@@ -178,10 +184,6 @@ func (s *fakeStore) StoreID(context.Context) (string, error) {
 
 	if s.storeIDErr != nil {
 		return "", s.storeIDErr
-	}
-
-	if s.storeIDOverride != "" {
-		return s.storeIDOverride, nil
 	}
 
 	return "ceph:fake/billet-cache", nil
@@ -398,6 +400,9 @@ func (h *harness) newDisk() *Disk {
 		h.t.Fatal(err)
 	}
 
+	// THE TESTS DRIVE THE PURGE THEMSELVES, so a kick starts no worker.
+	disk.kicks = nil
+
 	return disk
 }
 
@@ -416,6 +421,8 @@ func (h *harness) degraded(t *testing.T, reopen func(context.Context) (*thinpool
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	disk.kicks = nil
 
 	return disk
 }
@@ -2227,5 +2234,72 @@ func TestWaitingMakesNothing(t *testing.T) {
 	// A STATE DIRECTORY THAT CANNOT BE READ IS COULD NOT TELL, never none.
 	if _, _, err := Waiting(t.Context(), filepath.Join(dir, "missing")); err == nil {
 		t.Error("a state directory that does not exist was read as holding nothing")
+	}
+}
+
+// A DISCARD WAKES THE DISK'S OWN PURGE OF THE POOL'S VOLUMES, so the blocks of a guest
+// that has gone come back without waiting for the node's next sweep.
+func TestADiscardWakesThePurgeOfThePoolsVolumes(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.disk.kicks = make(chan struct{}, 1)
+
+	if _, err := h.disk.CloneRootRecording(t.Context(), generation, nameA, 0, h.recorder(nameA)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.disk.DiscardRoot(t.Context(), nameA); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		h.host.mu.Lock()
+		left := len(h.host.ids)
+		h.host.mu.Unlock()
+
+		// THE WORKER'S LAST STEP is the origin's release, after which it writes nothing.
+		if _, recorded := h.registry().Lookup(nameA); left == 0 && !recorded && len(h.registry().Origins()) == 0 {
+			return
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("the discarded volume was not removed without a sweep: %d ids left", left)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// THE POOL'S VOLUMES ARE PURGED BEFORE THE STORE'S TRASH: the store deletes an image at
+// a time, for minutes each, and the pool's room must not wait behind it.
+func TestThePoolsVolumesArePurgedBeforeTheStoresTrash(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	if _, err := h.disk.CloneRootRecording(t.Context(), generation, nameA, 0, h.recorder(nameA)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.disk.DiscardRoot(t.Context(), nameA); err != nil {
+		t.Fatal(err)
+	}
+
+	var waited bool
+
+	h.store.onPurge = func() {
+		if _, recorded := h.registry().Lookup(nameA); recorded {
+			waited = true
+		}
+	}
+
+	if _, err := h.disk.PurgeTrash(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if waited {
+		t.Error("the store's trash was purged while the pool's discarded volume waited behind it")
 	}
 }

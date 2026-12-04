@@ -263,6 +263,19 @@ func TestTheRootPoolCheckCountsTheVolumesWaitingOnThePool(t *testing.T) {
 		t.Errorf("a node without its pool, with one live record, answered %v and printed %q", err, out)
 	}
 
+	// ONE WHOSE STATE DIRECTORY IS NOT MADE YET PRINTS NOTHING; with its pool it is
+	// could not tell.
+	unmade := filepath.Join(t.TempDir(), "not-yet")
+	for _, rp := range []*config.RootPoolConfig{nil, pooledConfig.Node.Firecracker.RootPool} {
+		cfg := &config.Config{Node: &config.NodeConfig{StateDir: unmade,
+			Firecracker: &config.FirecrackerConfig{RootPool: rp}}}
+
+		out, err := checkPool(t, cfg, true, &fakeRootPool{active: true, status: healthyPool})
+		if said := strings.Contains(out, "cannot be told"); err != nil || said != (rp != nil) {
+			t.Errorf("a node with pool %v and no state directory answered %v and printed %q", rp != nil, err, out)
+		}
+	}
+
 	if err := os.WriteFile(filepath.Join(dir, "thin-volumes.json"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
