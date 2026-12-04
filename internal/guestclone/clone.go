@@ -45,6 +45,12 @@ type Options struct {
 	// Helper is git's credential helper for the repository's host, as a credential.helper
 	// value; empty is the guest's billet (DefaultHelper). ONLY A TEST SETS IT.
 	Helper string
+	// NoCheckout clones a whole commit and points HEAD at it, detached, writing nothing to
+	// the work tree, so git applies none of the commit's attributes while the token may be
+	// held (#518): a golden's build, which reads its declaration from the commit's objects
+	// and checks the commit out only once its token is gone. A ref that is no whole commit
+	// is refused.
+	NoCheckout bool
 }
 
 // DefaultHelper is the guest's credential helper: billet, reading the repository's token
@@ -100,7 +106,7 @@ func (o Options) bound() time.Duration {
 // an environment built from nothing, with no global configuration, no hook and no
 // protocol but https, in a process group of its own that is killed whole at the bound.
 func Clone(ctx context.Context, req Request, checkout string, opts Options) Outcome {
-	if err := req.Check(); err != nil {
+	if err := req.Check(); err != nil || (opts.NoCheckout && !IsCommit(req.Ref)) {
 		return Outcome{State: Refused, Reason: Failed}
 	}
 
@@ -1265,6 +1271,16 @@ func (r runner) clone(ctx context.Context, req Request, staging string) (Reason,
 			"origin", ref); err != nil {
 			return reasonOf(ctx, stderr), false
 		}
+	}
+
+	// NOTHING WRITTEN TO THE WORK TREE for a clone that asks none: HEAD names the commit,
+	// detached, and git reads none of its attributes.
+	if r.opts.NoCheckout {
+		if stderr, err := r.run(ctx, staging, "update-ref", "--no-deref", "HEAD", ref); err != nil {
+			return reasonOf(ctx, stderr), false
+		}
+
+		return "", true
 	}
 
 	if stderr, err := r.run(ctx, staging, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach",

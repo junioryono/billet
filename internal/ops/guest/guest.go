@@ -152,16 +152,6 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 
 	fork := &guesthold.Fork{
 		Unfit: func() string {
-			// AN APPLICATION'S BUILD IS UNFIT UNTIL ITS OWN RECORD SAYS BUILT, its token's
-			// receiver gone and its store dropped (#518), whatever the barrier would say.
-			if *application {
-				if why := applicationUnfit(secretsReceiverListens, func() (bool, error) {
-					return guestsecrets.Dropped(guestsecrets.DefaultRoot)
-				}, guestgolden.OutcomePath); why != "" {
-					return why
-				}
-			}
-
 			if barrier == nil {
 				return guesthold.RefusedUnsupported
 			}
@@ -203,9 +193,13 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 		Stopping: func() bool { return ctx.Err() != nil },
 	}
 
-	// THE CLAIM IS THE BUILD'S OWN RECORD, never the metadata's: a plain build claims nothing.
+	// AN APPLICATION'S BUILD IS UNFIT UNTIL ITS OWN RECORD SAYS BUILT, its token's receiver
+	// gone and its store dropped, whatever the barrier would say, and claims only that record
+	// (#518); a plain build claims nothing.
 	if *application {
-		fork.Claim = func() (string, string) { return applicationClaim(guestgolden.OutcomePath) }
+		asApplicationBuild(fork, secretsReceiverListens, func() (bool, error) {
+			return guestsecrets.Dropped(guestsecrets.DefaultRoot)
+		}, guestgolden.OutcomePath)
 	}
 
 	listener, err := guesthold.Serve(ctx, fork, log)

@@ -96,3 +96,45 @@ func TestAFileIsReadAsItsCommitStoresIt(t *testing.T) {
 		t.Error("a file read by a branch's name, not a whole commit, was answered")
 	}
 }
+
+// A CLONE ASKED NO CHECKOUT WRITES NOTHING TO THE WORK TREE (#518): a golden's build fetches
+// its commit and points HEAD at it, so git applies none of the commit's attributes while
+// the build's token may be held, and the commit's files are read from its objects. A ref
+// that is no whole commit is refused.
+func TestACloneAskedNoCheckoutWritesNoWorkTree(t *testing.T) {
+	t.Parallel()
+
+	s, repo := newGitServer(t)
+	dir := checkout(t)
+	opts := s.options(t, tokenHelper)
+	opts.NoCheckout = true
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api", Ref: repo.feature}, dir, opts); got !=
+		(Outcome{State: Cloned, Commit: repo.feature}) {
+		t.Fatalf("Clone = %+v, want cloned at %s", got, repo.feature)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(entries) != 1 || entries[0].Name() != ".git" {
+		t.Errorf("the checkout holds %v, want .git alone", entries)
+	}
+
+	if head := readGit(t, dir, "rev-parse", "HEAD"); head != repo.feature {
+		t.Errorf("HEAD is %s, want the commit %s", head, repo.feature)
+	}
+
+	if _, err := ReadFile(t.Context(), dir, repo.feature, "FEATURE", Options{Git: opts.Git}); err != nil {
+		t.Errorf("the commit's file, read from its objects: %v", err)
+	}
+
+	noTokenLeft(t, dir, s)
+
+	if got := Clone(t.Context(), Request{Repository: "acme/api", Ref: "feature"}, checkout(t), opts); got !=
+		(Outcome{State: Refused, Reason: Failed}) {
+		t.Errorf("a branch asked no checkout: Clone = %+v, want refused", got)
+	}
+}

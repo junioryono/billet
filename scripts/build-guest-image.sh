@@ -1695,32 +1695,37 @@ if [ "$hold_read" -ne 0 ] && [ "$hold_read" -ne 3 ]; then
 fi
 if [ "$hold_read" -eq 0 ] && [ "$hold" = 1 ]; then
 	# AN APPLICATION'S BUILD BUILDS BEFORE IT HOLDS (#518), and holds whatever became of it:
-	# `billet guest golden build` records its outcome, which the hold answers from, so a
-	# build that failed, or recorded nothing, is answered unfit and never captured. A key
-	# that could not be read is no plain build: the guest holds as an application's,
-	# building nothing, so its hold answers unfit rather than claiming the image alone.
+	# `billet guest golden build` removes any earlier record and records this attempt's
+	# outcome, which the hold answers from, so a build that failed, or recorded nothing, is
+	# answered unfit and never captured. A key that could not be read is no plain build: the
+	# build is run with nothing to build, which records it unfit, and the guest holds as an
+	# application's rather than claiming the image alone.
 	hold_args=()
 	app_read=0
 	app=$(fetch golden-application) || app_read=$?
-	if [ "$app_read" -ne 0 ] && [ "$app_read" -ne 3 ]; then
-		log "could not read whether this golden build brings an application up, so it builds nothing and holds as one"
-		hold_args=(--application)
-	elif [ "$app_read" -eq 0 ] && [ "$app" = 1 ]; then
+	if [ "$app_read" -ne 3 ] && { [ "$app_read" -ne 0 ] || [ "$app" = 1 ]; }; then
 		hold_args=(--application)
 		golden_read=0
-		golden_repository=$(fetch golden-repository) || golden_read=$?
-		golden_commit=$(fetch golden-commit) || golden_read=$?
-		golden_digest=$(fetch golden-digest) || golden_read=$?
-		golden_timeout=$(fetch golden-build-timeout) || golden_read=$?
+		golden_repository='' golden_commit='' golden_digest='' golden_timeout=''
+		if [ "$app_read" -ne 0 ]; then
+			golden_read=$app_read
+			log "could not read whether this golden build brings an application up, so it records itself unfit"
+		else
+			golden_repository=$(fetch golden-repository) || golden_read=$?
+			golden_commit=$(fetch golden-commit) || golden_read=$?
+			golden_digest=$(fetch golden-digest) || golden_read=$?
+			golden_timeout=$(fetch golden-build-timeout) || golden_read=$?
+		fi
 		if [ "$golden_read" -ne 0 ]; then
+			golden_repository='' golden_commit='' golden_digest='' golden_timeout=''
 			log "could not read what this application's build is of, so it builds nothing"
 		else
 			log "building this application's golden before its hold"
-			if ! "${GUEST_BILLET:-/usr/libexec/billet/billet}" guest golden build \
-				--repository "$golden_repository" --commit "$golden_commit" \
-				--digest "$golden_digest" --timeout "$golden_timeout"; then
-				log "the application's build recorded nothing, so its hold answers it unfit"
-			fi
+		fi
+		if ! "${GUEST_BILLET:-/usr/libexec/billet/billet}" guest golden build \
+			--repository "$golden_repository" --commit "$golden_commit" \
+			--digest "$golden_digest" --timeout "$golden_timeout"; then
+			log "the application's build recorded nothing, so its hold answers it unfit"
 		fi
 	fi
 	log "holding for a capture; nothing of a lease is read until this guest is released"

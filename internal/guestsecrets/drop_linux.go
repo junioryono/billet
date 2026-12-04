@@ -12,10 +12,12 @@ import (
 )
 
 // Drop overwrites and removes everything the store holds, then unmounts its ramfs (#518):
-// a golden build's, once its clone has read its token and its receiver has stopped, so a
-// capture of the build holds none of it and every fork's receiver mounts a ramfs of its
-// own. Nothing serves the store while it is dropped: its receiver is stopped first. An
-// error is something that may remain.
+// a golden build's, once its clone has read its token and its receiver has stopped, so no
+// file of the token's is left for a capture and every fork's receiver mounts a ramfs of its
+// own. The token's bytes may outlive it in memory the guest freed (the receiver's, git's,
+// the kernel's buffers), which is why a build's capture waits for every token to be proved
+// revoked or expired, never for this. Nothing serves the store while it is dropped: its
+// receiver is stopped first. An error is something that may remain.
 func (s *Store) Drop() error {
 	info, err := os.Lstat(s.Root)
 	if errors.Is(err, os.ErrNotExist) {
@@ -122,4 +124,27 @@ func Dropped(root string) (bool, error) {
 	}
 
 	return len(entries) == 0, nil
+}
+
+// PortFree reports whether nothing holds the receiver's port: a bind that succeeds proves
+// so, and is let go at once, never listening, so no push is ever accepted into it. Any
+// error but EADDRINUSE is could-not-tell.
+func PortFree() (bool, error) {
+	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return false, fmt.Errorf("guestsecrets: open a vsock socket: %w", err)
+	}
+
+	defer unix.Close(fd)
+
+	err = unix.Bind(fd, &unix.SockaddrVM{CID: unix.VMADDR_CID_ANY, Port: Port})
+	if errors.Is(err, unix.EADDRINUSE) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("guestsecrets: bind vsock port %d: %w", Port, err)
+	}
+
+	return true, nil
 }

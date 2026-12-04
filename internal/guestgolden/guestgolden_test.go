@@ -221,12 +221,11 @@ func TestABuildsTokenIsWaitedForWithinItsBound(t *testing.T) {
 	}
 
 	for name, g := range map[string]*guest{
-		"a receiver that did not start": {receiveErr: errors.New("bind")},
-		"a receiver that did not stop":  {stopErr: errors.New("stop")},
-		"a store that was not dropped":  {dropErr: errors.New("drop")},
+		"a receiver that did not stop": {stopErr: errors.New("stop")},
+		"a store that was not dropped": {dropErr: errors.New("drop")},
 	} {
 		base := aGuest()
-		base.receiveErr, base.stopErr, base.dropErr = g.receiveErr, g.stopErr, g.dropErr
+		base.stopErr, base.dropErr = g.stopErr, g.dropErr
 
 		if got := Build(t.Context(), aRequest(), theCheckout, base.steps()); got !=
 			(Outcome{State: Failed, Reason: guesthold.RefusedToken}) {
@@ -238,6 +237,46 @@ func TestABuildsTokenIsWaitedForWithinItsBound(t *testing.T) {
 			slices.ContainsFunc(events, func(e string) bool { return strings.HasPrefix(e, "read ") }) {
 			t.Errorf("%s: the build's steps were %q, want its store dropped and nothing read", name, events)
 		}
+	}
+
+	// A RECEIVER THAT DID NOT START DROPS NOTHING: its port may be another's, whose store is not
+	// this build's to empty.
+	unstarted := aGuest()
+	unstarted.receiveErr = errors.New("bind")
+
+	if got := Build(t.Context(), aRequest(), theCheckout, unstarted.steps()); got !=
+		(Outcome{State: Failed, Reason: guesthold.RefusedToken}) || !slices.Equal(unstarted.seen(), []string{"receive"}) {
+		t.Errorf("a receiver that did not start: Build = %+v after %q, want unfit for its token, nothing else done",
+			got, unstarted.seen())
+	}
+}
+
+// A TOKEN FOUND PAST THE DEADLINE IS NOT TAKEN: a guest paused across its bound that finds a
+// token on waking took it past its bound.
+func TestATokenFoundPastItsDeadlineIsNotTaken(t *testing.T) {
+	t.Parallel()
+
+	g := aGuest()
+	g.tokenAt, g.step = time.Nanosecond, 11*time.Minute
+
+	steps := g.steps()
+	looks := 0
+	held := steps.TokenHeld
+	steps.TokenHeld = func() (bool, error) {
+		looks++
+		if looks == 1 {
+			// THE FIRST LOOK FINDS NOTHING, AND THE GUEST SLEEPS PAST ITS BOUND.
+			_, _ = held()
+
+			return false, nil
+		}
+
+		return held()
+	}
+
+	if got := Build(t.Context(), aRequest(), theCheckout, steps); got !=
+		(Outcome{State: Failed, Reason: guesthold.RefusedToken}) {
+		t.Errorf("a token found past the deadline: Build = %+v after %q, want unfit for its token", got, g.seen())
 	}
 }
 
@@ -307,10 +346,11 @@ func TestAnOutcomeIsRecordedWholeAndReadStrictly(t *testing.T) {
 	}
 
 	for name, raw := range map[string]string{
-		"two records":     `{"state":"failed","reason":"token"}{"state":"failed","reason":"token"}`,
-		"a field unknown": `{"state":"failed","reason":"token","more":1}`,
-		"not json":        `failed`,
-		"past its bound":  `{"state":"failed","reason":"token"}` + strings.Repeat(" ", maxOutcome),
+		"two records":              `{"state":"failed","reason":"token"}{"state":"failed","reason":"token"}`,
+		"a field unknown":          `{"state":"failed","reason":"token","more":1}`,
+		"a stray bracket after it": `{"state":"built","commit":"` + aCommit + `","digest":"` + aDigest + `"}}`,
+		"not json":                 `failed`,
+		"past its bound":           `{"state":"failed","reason":"token"}` + strings.Repeat(" ", maxOutcome),
 	} {
 		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)

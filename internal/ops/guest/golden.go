@@ -8,9 +8,13 @@ import (
 	"os"
 	"os/signal"
 	"os/user"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/guestclone"
@@ -53,6 +57,12 @@ func goldenBuild(ctx context.Context, env cli.Env, args []string) error {
 
 	log := slog.New(slog.NewTextHandler(env.Stderr, nil))
 
+	// AN EARLIER RECORD IS NEVER THIS ATTEMPT'S: removed before anything else, so a build that
+	// cannot record leaves its hold no record at all, which it answers unfit.
+	if err := os.Remove(*outcome); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("billet guest golden build: remove an earlier outcome: %w", err)
+	}
+
 	seconds, err := strconv.Atoi(*timeout)
 	if err != nil {
 		seconds = 0
@@ -66,7 +76,7 @@ func goldenBuild(ctx context.Context, env cli.Env, args []string) error {
 	if checkout, store, err := goldenCheckout(req.Repository, log); err != nil {
 		log.Warn("the build's checkout could not be made, so the build is unfit", "error", err)
 	} else {
-		result = guestgolden.Build(ctx, req, checkout, goldenSteps(store, checkout, log))
+		result = guestgolden.Build(ctx, req, checkout, goldenSteps(store, log))
 	}
 
 	if err := guestgolden.WriteOutcome(*outcome, result); err != nil {
@@ -99,12 +109,8 @@ func goldenCheckout(repository string, log *slog.Logger) (string, *guestsecrets.
 		return "", nil, errors.New("the workspace's account is not one a checkout may be given to")
 	}
 
-	if err := os.MkdirAll(checkout, 0o755); err != nil {
-		return "", nil, fmt.Errorf("make the checkout: %w", err)
-	}
-
-	if err := os.Lchown(checkout, uid, gid); err != nil {
-		return "", nil, fmt.Errorf("give the checkout to the workspace's account: %w", err)
+	if err := makeCheckout("/", checkout, uid, gid); err != nil {
+		return "", nil, err
 	}
 
 	store, err := secretsStore(guestsecrets.DefaultRoot, defaultSecretsUser, log)
@@ -115,9 +121,53 @@ func goldenCheckout(repository string, log *slog.Logger) (string, *guestsecrets.
 	return checkout, store, nil
 }
 
+// makeCheckout makes dir, an absolute path, one component at a time by descriptor from base
+// (the root, but for a test), following no link at any of them, and gives the last to
+// uid:gid by its descriptor: a link the image left at /work or under it never hands another
+// directory to the account. The components above the last are root's.
+func makeCheckout(base, dir string, uid, gid int) error {
+	rel, ok := strings.CutPrefix(dir, "/")
+	if !ok || rel == "" || filepath.Clean(dir) != dir {
+		return errors.New("a checkout is an absolute, clean path")
+	}
+
+	fd, err := unix.Open(base, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open the root to make the checkout: %w", err)
+	}
+
+	for _, name := range strings.Split(rel, "/") {
+		if err := unix.Mkdirat(fd, name, 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
+			_ = unix.Close(fd)
+
+			return fmt.Errorf("make the checkout: %w", err)
+		}
+
+		next, err := unix.Openat(fd, name, unix.O_DIRECTORY|unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		_ = unix.Close(fd)
+
+		if err != nil {
+			return fmt.Errorf("open the checkout, following no link: %w", err)
+		}
+
+		fd = next
+	}
+	defer unix.Close(fd)
+
+	if err := unix.Fchown(fd, uid, gid); err != nil {
+		return fmt.Errorf("give the checkout to the workspace's account: %w", err)
+	}
+
+	if err := unix.Fchmod(fd, 0o755); err != nil {
+		return fmt.Errorf("set the checkout's mode: %w", err)
+	}
+
+	return nil
+}
+
 // goldenSteps are the build's steps in its guest: a receiver of its own taking a token and
 // nothing else, the guest's credential helper's clone, and git's own read of the commit.
-func goldenSteps(store *guestsecrets.Store, checkout string, log *slog.Logger) guestgolden.Steps {
+func goldenSteps(store *guestsecrets.Store, log *slog.Logger) guestgolden.Steps {
 	return guestgolden.Steps{
 		Receive: func(ctx context.Context) (func() error, error) {
 			listener, err := guestsecrets.Listen()
@@ -159,7 +209,7 @@ func goldenSteps(store *guestsecrets.Store, checkout string, log *slog.Logger) g
 			}
 		},
 		Clone: func(ctx context.Context, req guestclone.Request, dir string) guestclone.Outcome {
-			return guestclone.Clone(ctx, req, dir, guestclone.Options{})
+			return guestclone.Clone(ctx, req, dir, guestclone.Options{NoCheckout: true})
 		},
 		ReadFile: func(ctx context.Context, dir, commit, name string) ([]byte, error) {
 			return guestclone.ReadFile(ctx, dir, commit, name, guestclone.Options{})
@@ -204,16 +254,32 @@ func applicationClaim(outcome string) (string, string) {
 }
 
 // secretsReceiverListens reports whether anything holds the receiver's port: a bind that
-// succeeds proves nothing does, and is let go at once.
+// succeeds proves nothing does, and is let go at once. It never listens, so no push lands
+// in it.
 func secretsReceiverListens() (bool, error) {
-	listener, err := guestsecrets.Listen()
-	if errors.Is(err, syscall.EADDRINUSE) {
-		return true, nil
-	}
-
+	free, err := guestsecrets.PortFree()
 	if err != nil {
 		return false, err
 	}
 
-	return false, listener.Close()
+	return !free, nil
+}
+
+// asApplicationBuild makes fork an application's build's hold (#518): unfit for the build's
+// own reason before anything the barrier says, and claiming only what the build recorded.
+func asApplicationBuild(fork *guesthold.Fork, listens, dropped func() (bool, error), outcome string) {
+	barrier := fork.Unfit
+
+	fork.Unfit = func() string {
+		if why := applicationUnfit(listens, dropped, outcome); why != "" {
+			return why
+		}
+
+		if barrier == nil {
+			return ""
+		}
+
+		return barrier()
+	}
+	fork.Claim = func() (string, string) { return applicationClaim(outcome) }
 }

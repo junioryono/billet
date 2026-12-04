@@ -1,11 +1,14 @@
 package guest
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/guestgolden"
 	"github.com/junioryono/billet/internal/guesthold"
@@ -88,5 +91,112 @@ func TestAnApplicationsHoldAnswersFromItsBuildsRecord(t *testing.T) {
 
 	if commit, _ := applicationClaim(garbled); commit != "" {
 		t.Errorf("a garbled record claims %q", commit)
+	}
+}
+
+// A BUILD'S CHECKOUT IS MADE FOLLOWING NO LINK (#518): a link the image left anywhere on the
+// path hands nothing to the workspace's account, and the checkout made is the account's.
+func TestABuildsCheckoutIsMadeFollowingNoLink(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+
+	if err := makeCheckout(base, "/work/acme/web", os.Getuid(), os.Getgid()); err != nil {
+		t.Fatalf("makeCheckout: %v", err)
+	}
+
+	info, err := os.Lstat(filepath.Join(base, "work", "acme", "web"))
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o755 {
+		t.Errorf("the checkout made is %v, %v, want a directory of mode 0755", info, err)
+	}
+
+	if err := makeCheckout(base, "/work/acme/web", os.Getuid(), os.Getgid()); err != nil {
+		t.Errorf("a checkout made again: %v", err)
+	}
+
+	elsewhere := t.TempDir()
+	linked := t.TempDir()
+
+	if err := os.Symlink(elsewhere, filepath.Join(linked, "work")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := makeCheckout(linked, "/work/acme/web", os.Getuid(), os.Getgid()); err == nil {
+		t.Error("a checkout under a link was made")
+	}
+
+	if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
+		t.Errorf("what the link names holds %v, %v, want nothing made through the link", entries, err)
+	}
+
+	for _, dir := range []string{"work/acme/web", "/work/../etc", "/"} {
+		if err := makeCheckout(base, dir, os.Getuid(), os.Getgid()); err == nil {
+			t.Errorf("makeCheckout(%q) made it", dir)
+		}
+	}
+}
+
+// A BUILD NEVER LEAVES AN EARLIER RECORD FOR ITS HOLD (#518): run with nothing to build, as
+// the agent runs it when a key could not be read, it replaces any record already there with
+// its own, unfit for its build.
+func TestABuildReplacesAnEarlierRecord(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "golden-build.json")
+
+	if err := guestgolden.WriteOutcome(path, guestgolden.Outcome{State: guestgolden.Built, Commit: builtCommit,
+		Digest: builtDigest}); err != nil {
+		t.Fatal(err)
+	}
+
+	env := cli.Env{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, Stdin: strings.NewReader("")}
+
+	if err := goldenBuild(t.Context(), env, []string{"--repository", "", "--commit", "", "--digest", "",
+		"--timeout", "", "--outcome", path}); err != nil {
+		t.Fatalf("billet guest golden build: %v", err)
+	}
+
+	got, err := guestgolden.ReadOutcome(path)
+	if err != nil || got != (guestgolden.Outcome{State: guestgolden.Failed, Reason: guesthold.RefusedBuild}) {
+		t.Errorf("the record after a build with nothing to build is %+v, %v, want unfit for its build", got, err)
+	}
+}
+
+// AN APPLICATION'S HOLD IS ITS BUILD'S RECORD FIRST AND ITS BARRIER'S AFTER (#518): unfit for
+// the build's reason whatever the barrier says, the barrier's answer once the build is fit,
+// and a claim only of the record's.
+func TestAnApplicationsHoldIsItsBuildsRecordFirst(t *testing.T) {
+	t.Parallel()
+
+	no := func() (bool, error) { return false, nil }
+	yes := func() (bool, error) { return true, nil }
+
+	path := filepath.Join(t.TempDir(), "golden-build.json")
+
+	fork := &guesthold.Fork{Unfit: func() string { return guesthold.RefusedUnsettled }}
+	asApplicationBuild(fork, no, yes, path)
+
+	if got := fork.Unfit(); got != guesthold.RefusedBuild {
+		t.Errorf("no record: Unfit = %q, want unfit for its build before the barrier's word", got)
+	}
+
+	if err := guestgolden.WriteOutcome(path, guestgolden.Outcome{State: guestgolden.Built, Commit: builtCommit,
+		Digest: builtDigest}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := fork.Unfit(); got != guesthold.RefusedUnsettled {
+		t.Errorf("built: Unfit = %q, want the barrier's own answer", got)
+	}
+
+	if commit, digest := fork.Claim(); commit != builtCommit || digest != builtDigest {
+		t.Errorf("built: Claim = %q %q, want the record's", commit, digest)
+	}
+
+	settled := &guesthold.Fork{}
+	asApplicationBuild(settled, no, yes, path)
+
+	if got := settled.Unfit(); got != "" {
+		t.Errorf("built, no barrier asked: Unfit = %q, want fit", got)
 	}
 }

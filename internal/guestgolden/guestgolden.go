@@ -146,7 +146,8 @@ type Steps struct {
 	Receive func(ctx context.Context) (stop func() error, err error)
 	// TokenHeld reports whether the receiver holds the token: an error is could-not-tell.
 	TokenHeld func() (bool, error)
-	// Clone clones req into checkout through the guest's credential helper.
+	// Clone clones req into checkout through the guest's credential helper, fetching the
+	// commit and writing nothing to the work tree (guestclone.Options.NoCheckout).
 	Clone func(ctx context.Context, req guestclone.Request, checkout string) guestclone.Outcome
 	// ReadFile answers a file as the checkout's commit stores it (guestclone.ReadFile).
 	ReadFile func(ctx context.Context, checkout, commit, name string) ([]byte, error)
@@ -170,10 +171,12 @@ func (s Steps) now() time.Time {
 // returns without having stopped the receiver it started and dropped what that held, or
 // answered failed for its token where either could not be done.
 //
-// NOTHING OF THE REPOSITORY'S IS READ WHILE ITS TOKEN MAY BE HELD: the clone reads the
-// token through git's credential helper, and only once the receiver is stopped and the
-// token dropped is the declaration read from the commit, so nothing the repository holds
-// runs, or is so much as parsed, while the guest holds a credential to it.
+// NOTHING OF THE REPOSITORY'S IS READ WHILE ITS TOKEN MAY BE HELD: the clone fetches the
+// commit through git's credential helper and points HEAD at it without writing the work
+// tree (Steps.Clone is asked for no checkout), so git applies none of its attributes; only
+// once the receiver is stopped and the token dropped is the declaration read, from the
+// commit's objects. The token reads that one repository, and is proved dead before any
+// capture.
 func Build(ctx context.Context, req Request, checkout string, steps Steps) Outcome {
 	if err := req.Check(); err != nil {
 		return Outcome{State: Failed, Reason: guesthold.RefusedBuild}
@@ -182,11 +185,10 @@ func Build(ctx context.Context, req Request, checkout string, steps Steps) Outco
 	ctx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
 
+	// A RECEIVER THAT DID NOT START touched nothing, and drops nothing: its port may be
+	// another's, whose store is not this build's to empty.
 	stop, err := steps.Receive(ctx)
 	if err != nil {
-		// A RECEIVER THAT DID NOT START may have mounted its store: dropped all the same.
-		_ = steps.Drop() //nolint:errcheck // the build fails for its token either way
-
 		return Outcome{State: Failed, Reason: guesthold.RefusedToken}
 	}
 
@@ -246,18 +248,24 @@ func awaitToken(ctx context.Context, req Request, steps Steps) bool {
 	deadline := steps.now().Add(min(TokenWait, req.Timeout))
 
 	for {
-		if held, err := steps.TokenHeld(); err == nil && held {
-			return true
-		}
-
+		// THE DEADLINE FIRST: a guest paused across it that finds a token on waking took it
+		// past its bound.
 		if !steps.now().Before(deadline) {
 			return false
 		}
 
+		if held, err := steps.TokenHeld(); err == nil && held {
+			return true
+		}
+
+		pause := time.NewTimer(cmp.Or(steps.Poll, tokenPoll))
+
 		select {
 		case <-ctx.Done():
+			pause.Stop()
+
 			return false
-		case <-time.After(cmp.Or(steps.Poll, tokenPoll)):
+		case <-pause.C:
 		}
 	}
 }
@@ -325,7 +333,8 @@ func ReadOutcome(path string) (Outcome, error) {
 		return Outcome{}, errors.New("guestgolden: the outcome is not one record")
 	}
 
-	if dec.More() {
+	// ONE JSON VALUE AND NOTHING AFTER IT: More answers false on a stray closing bracket.
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return Outcome{}, errors.New("guestgolden: the outcome is not one record")
 	}
 

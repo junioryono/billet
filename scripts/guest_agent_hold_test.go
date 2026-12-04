@@ -55,11 +55,11 @@ func TestTheAgentReadsNothingPerLeaseUntilItsHoldIsReleased(t *testing.T) {
 				" --digest "+holdDigest+" --timeout 1200", "billet guest hold --application",
 				"mint until-answered", "contract until-read", "after")},
 		{name: "an application's build whose keys could not be read", hold: "1", app: "1", keysUnread: true,
-			want: append(appReads(), "billet guest hold --application", "mint until-answered",
+			want: append(appReads(), nothingToBuild, "billet guest hold --application", "mint until-answered",
 				"contract until-read", "after")},
 		{name: "a build whose application could not be read", hold: "1", app: "?",
-			want: []string{"fetch hold-for-capture", "fetch golden-application", "billet guest hold --application",
-				"mint until-answered", "contract until-read", "after"}},
+			want: []string{"fetch hold-for-capture", "fetch golden-application", nothingToBuild,
+				"billet guest hold --application", "mint until-answered", "contract until-read", "after"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -145,6 +145,9 @@ const (
 	holdCommit = "0123456789abcdef0123456789abcdef01234567"
 	holdDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 )
+
+// nothingToBuild is the build run with nothing to build, which records it unfit.
+const nothingToBuild = "billet guest golden build --repository  --commit  --digest  --timeout "
 
 // appReads is what an application's build reads before it builds.
 func appReads() []string {

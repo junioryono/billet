@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -76,6 +77,16 @@ func ReadFile(ctx context.Context, checkout, commit, name string, opts Options) 
 
 	if !canonicalCommit.MatchString(fields[2]) {
 		return nil, errors.New("guestclone: git's listing names no whole object")
+	}
+
+	// ITS SIZE FIRST: git would read a blob of any size whole into its memory to pipe it.
+	size, err := r.quietOutput(ctx, checkout, "--no-replace-objects", "cat-file", "-s", fields[2])
+	if err != nil {
+		return nil, err
+	}
+
+	if n, err := strconv.ParseInt(size, 10, 64); err != nil || n < 0 || n > MaxRead {
+		return nil, errors.New("guestclone: the file is past its bound")
 	}
 
 	return r.rawOutput(ctx, checkout, "--no-replace-objects", "cat-file", "blob", fields[2])
