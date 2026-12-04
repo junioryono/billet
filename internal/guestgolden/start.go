@@ -122,20 +122,20 @@ func (s StartSteps) start(ctx context.Context, spec goldenspec.Spec, checkout st
 			return last
 		}
 
+		var seen StackStatus
+
 		if containers, err := d.Containers(ctx); err == nil {
-			last = s.statusOf(ctx, spec, containers)
+			seen = s.statusOf(ctx, spec, containers)
 		}
 
-		// A LOOK THAT RAN PAST THE START'S BOUND says the bound, as one that began past it does.
+		// A LOOK THAT RAN PAST THE START'S BOUND says the bound, and names nothing it saw.
 		if ctx.Err() != nil {
-			last.State = StackTimedOut
-
-			return last
+			return StackStatus{State: StackTimedOut}
 		}
 
-		last.State = StackFailed
+		seen.State = StackFailed
 
-		return last
+		return seen
 	}
 
 	for {

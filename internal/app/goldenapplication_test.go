@@ -338,8 +338,8 @@ func TestAnApplicationsBuildIsCapturedOnlyClearingItsTokens(t *testing.T) {
 		t.Fatalf("the build was launched as %+v", launch)
 	}
 
-	if floor := h.wire.floors[nodeapi.CommandGoldenBuild]; floor != nodeapi.VersionApplicationGolden {
-		t.Errorf("the launch was held to wire %d, want %d", floor, nodeapi.VersionApplicationGolden)
+	if floor := h.wire.floors[nodeapi.CommandGoldenBuild]; floor != nodeapi.VersionApplicationStarts {
+		t.Errorf("the launch was held to wire %d, want %d", floor, nodeapi.VersionApplicationStarts)
 	}
 
 	// HEARD HOLDING NONE: each poll carries the build's one token.
@@ -353,8 +353,8 @@ func TestAnApplicationsBuildIsCapturedOnlyClearingItsTokens(t *testing.T) {
 		t.Fatalf("the poll asked %+v", poll)
 	}
 
-	if floor := h.wire.floors[nodeapi.CommandGoldenHeld]; floor != nodeapi.VersionApplicationGolden {
-		t.Errorf("the poll was held to wire %d, want %d", floor, nodeapi.VersionApplicationGolden)
+	if floor := h.wire.floors[nodeapi.CommandGoldenHeld]; floor != nodeapi.VersionApplicationStarts {
+		t.Errorf("the poll was held to wire %d, want %d", floor, nodeapi.VersionApplicationStarts)
 	}
 
 	recorded := h.access.pushed(t, "ghs_build-1")
@@ -403,8 +403,8 @@ func TestAnApplicationsBuildIsCapturedOnlyClearingItsTokens(t *testing.T) {
 			capture)
 	}
 
-	if floor := h.wire.floors[nodeapi.CommandGoldenCapture]; floor != nodeapi.VersionApplicationGolden {
-		t.Errorf("the capture was held to wire %d, want %d", floor, nodeapi.VersionApplicationGolden)
+	if floor := h.wire.floors[nodeapi.CommandGoldenCapture]; floor != nodeapi.VersionApplicationStarts {
+		t.Errorf("the capture was held to wire %d, want %d", floor, nodeapi.VersionApplicationStarts)
 	}
 }
 
@@ -797,7 +797,7 @@ func TestAStoppingControllerLeavesItsBuildsTokens(t *testing.T) {
 func TestAnApplicationsBuildIsRefusedWhereItCannotBeBuilt(t *testing.T) {
 	t.Parallel()
 
-	below := newAppBuild(t, nodeapi.VersionApplicationGolden-1)
+	below := newAppBuild(t, nodeapi.VersionApplicationStarts-1)
 	g, _ := below.request(t)
 
 	below.pass(t)
