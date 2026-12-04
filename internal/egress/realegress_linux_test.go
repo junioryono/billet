@@ -99,6 +99,10 @@ func requireRealHost(t *testing.T) string {
 func addGuardRules(t *testing.T, script string) {
 	t.Helper()
 
+	// WHAT THE GUARD HOLDS BEFORE, from one listing that must be read: a set or chain this test
+	// takes away is one it made, never one it could not tell was there.
+	held := guardObjects(t)
+
 	var made [][]string
 
 	rules := 0
@@ -110,8 +114,7 @@ func addGuardRules(t *testing.T, script string) {
 		case len(f) > 4 && (f[0] == "add" || f[0] == "insert") && f[1] == "rule":
 			rules++
 		case len(f) > 4 && f[0] == "add" && (f[1] == "set" || f[1] == "chain") && f[2] == "inet" && f[3] == "billet_guard":
-			// ONLY WHAT WAS NOT THERE BEFORE is this test's to take away.
-			if exec.CommandContext(t.Context(), "nft", "list", f[1], "inet", "billet_guard", f[4]).Run() != nil {
+			if !held[f[1]+" "+f[4]] {
 				made = append(made, []string{f[1], f[4]})
 			}
 		}
@@ -125,11 +128,8 @@ func addGuardRules(t *testing.T, script string) {
 		t.Fatalf("install the guard's rules: %v: %s", err, out)
 	}
 
+	// TAKEN AWAY WHATEVER IS FOUND, registered before the count is judged: the batch is in.
 	handles := guardRuleHandles(string(out))
-	if len(handles) != rules {
-		t.Fatalf("nft echoed %d handles for the %d rules added to the guard, so they could not all be taken away: %s",
-			len(handles), rules, out)
-	}
 
 	t.Cleanup(func() {
 		for _, h := range handles {
@@ -143,6 +143,36 @@ func addGuardRules(t *testing.T, script string) {
 			gone(t, "nft", "delete", m[0], "inet", "billet_guard", m[1])
 		}
 	})
+
+	if len(handles) != rules {
+		t.Fatalf("nft echoed %d handles for the %d rules added to the guard, so they could not all be taken away: %s",
+			len(handles), rules, out)
+	}
+}
+
+// guardObjects is every set and chain the guard's table holds, as "set NAME" and "chain NAME",
+// from a listing that must be read: none where the table is not there.
+func guardObjects(t *testing.T) map[string]bool {
+	t.Helper()
+
+	out, err := exec.CommandContext(t.Context(), "nft", "list", "table", "inet", "billet_guard").CombinedOutput()
+
+	held := map[string]bool{}
+
+	switch {
+	case err != nil && strings.Contains(string(out), "No such file or directory"):
+		return held
+	case err != nil:
+		t.Fatalf("read the guard's table, so what this test adds could not be told from what it held: %v: %s", err, out)
+	}
+
+	for _, line := range strings.Split(string(out), "\n") {
+		if f := strings.Fields(line); len(f) >= 3 && (f[0] == "set" || f[0] == "chain") && f[2] == "{" {
+			held[f[0]+" "+f[1]] = true
+		}
+	}
+
+	return held
 }
 
 // gone runs a command that takes away what this test made, and fails the test if it could not.
@@ -2110,7 +2140,14 @@ add rule inet billet_guard input iifname "x" ct status dnat ct original proto-ds
 # new generation 2 by process 3630917 (nft)
 `
 
-	if got := guardRuleHandles(echo); !slices.Equal(got, []echoedRule{{"input", "3"}, {"input", "4"}}) {
-		t.Fatalf("guardRuleHandles = %v, want the two input rules' handles 3 and 4", got)
+	echo += `insert rule inet billet_guard input iifname @guest_ifaces accept comment "x" # handle 7
+add rule inet billet_guard forward ct state established,related accept # handle 9
+add rule inet billet_guard forward iifname "y" counter drop
+`
+
+	want := []echoedRule{{"input", "3"}, {"input", "4"}, {"input", "7"}, {"forward", "9"}}
+	if got := guardRuleHandles(echo); !slices.Equal(got, want) {
+		t.Fatalf("guardRuleHandles = %v, want %v: each rule's own chain and handle, and none for a line without one",
+			got, want)
 	}
 }

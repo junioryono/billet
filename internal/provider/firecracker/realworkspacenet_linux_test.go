@@ -575,16 +575,18 @@ func newRealWorkspaceNet(t *testing.T) (*realWorkspaceNet, bool) {
 		}
 	}
 
-	// ITS ONE RULE, or it could not be taken away.
+	// TAKEN AWAY WHATEVER IS FOUND, registered before the count is judged: the batch is in.
+	t.Cleanup(func() {
+		for _, h := range handles {
+			if err := run("nft", "delete", "rule", "inet", "billet_guard", "input", "handle", h); err != nil {
+				t.Errorf("take away the guard's rule this test added: %v", err)
+			}
+		}
+	})
+
 	if len(handles) != 1 {
 		t.Fatalf("nft echoed %d handles for the guard's one rule: %s", len(handles), out)
 	}
-
-	t.Cleanup(func() {
-		if err := run("nft", "delete", "rule", "inet", "billet_guard", "input", "handle", handles[0]); err != nil {
-			t.Errorf("take away the guard's rule this test added: %v", err)
-		}
-	})
 
 	host := egress.NewHost(t.TempDir(), slog.Default())
 	t.Cleanup(host.Close)

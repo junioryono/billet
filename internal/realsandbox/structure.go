@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -46,6 +47,7 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 	fset := token.NewFileSet()
 
 	var (
+		files []*ast.File
 		found []string
 		// unfollowed are the methods and package-level declarations, by what a finding calls
 		// them: the walk follows neither, so one that enters at all, directly or through a
@@ -64,6 +66,8 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 			return nil, err
 		}
 
+		files = append(files, file)
+
 		pkgs := map[string]bool{}
 		for _, imp := range file.Imports {
 			pkgs[importName(imp)] = true
@@ -75,7 +79,8 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 				switch {
 				case d.Body == nil:
 				case d.Recv != nil:
-					unfollowed[d.Name.Name+": is a method that enters, which the walk does not follow"] = d.Body
+					unfollowed[fset.Position(d.Pos()).String()+": the method "+d.Name.Name+" enters, which the walk "+
+						"does not follow"] = d.Body
 				case funcs[d.Name.Name] != nil:
 					found = append(found, d.Name.Name+": is declared twice, and the walk reads one")
 				default:
@@ -107,6 +112,11 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 		}
 	}
 
+	// A WAY IN TAKEN AS A VALUE, not called: whatever calls it later is not seen to enter.
+	for _, file := range files {
+		found = append(found, enterValues(fset, file, enters, also)...)
+	}
+
 	for name, fn := range funcs {
 		switch {
 		case enters[name]:
@@ -121,6 +131,97 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 	slices.Sort(found)
 
 	return found, nil
+}
+
+// enterValues names each place file takes realsandbox.Enter, or a function that enters, as a
+// value rather than calling it. A way in also names (a hook variable) is the designed value: its
+// own uses, and a function assigned to it, are not findings, and that function is held to the
+// entry's shape like any other.
+func enterValues(fset *token.FileSet, file *ast.File, enters map[string]bool, also []string) []string {
+	called := map[ast.Node]bool{}
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			called[n.Fun] = true
+		case *ast.AssignStmt:
+			// A FUNCTION ASSIGNED TO A HOOK is the hook's, as its declaration is.
+			for i, lhs := range n.Lhs {
+				target := ""
+
+				switch l := lhs.(type) {
+				case *ast.Ident:
+					target = l.Name
+				case *ast.SelectorExpr:
+					target = l.Sel.Name
+				}
+
+				if slices.Contains(also, target) && i < len(n.Rhs) {
+					called[n.Rhs[i]] = true
+				}
+			}
+		}
+
+		return true
+	})
+
+	for _, name := range also {
+		enters = maps.Clone(enters)
+		delete(enters, name)
+	}
+
+	var found []string
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		var name string
+
+		switch n := n.(type) {
+		case *ast.SelectorExpr:
+			if pkg, ok := n.X.(*ast.Ident); ok && pkg.Name+"."+n.Sel.Name == "realsandbox.Enter" && !called[n] {
+				found = append(found, fmt.Sprintf("%s: takes realsandbox.Enter as a value, which the walk does not "+
+					"follow", fset.Position(n.Pos())))
+			}
+
+			return false
+		case *ast.FuncDecl:
+			// ITS OWN NAME is no use of it.
+			if n.Body != nil {
+				ast.Inspect(n.Body, func(m ast.Node) bool {
+					if id, ok := m.(*ast.Ident); ok && enters[id.Name] && !called[id] {
+						found = append(found, fmt.Sprintf("%s: takes %s as a value, which the walk does not follow",
+							fset.Position(id.Pos()), id.Name))
+					}
+
+					if sel, ok := m.(*ast.SelectorExpr); ok {
+						if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name+"."+sel.Sel.Name == "realsandbox.Enter" &&
+							!called[sel] {
+							found = append(found, fmt.Sprintf("%s: takes realsandbox.Enter as a value, which the walk "+
+								"does not follow", fset.Position(sel.Pos())))
+						}
+
+						return false
+					}
+
+					return true
+				})
+			}
+
+			return false
+		case *ast.Ident:
+			if enters[n.Name] && !called[n] {
+				name = n.Name
+			}
+		}
+
+		if name != "" {
+			found = append(found, fmt.Sprintf("%s: takes %s as a value, which the walk does not follow",
+				fset.Position(n.Pos()), name))
+		}
+
+		return true
+	})
+
+	return found
 }
 
 // importName is the name a file calls an import by.

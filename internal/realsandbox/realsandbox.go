@@ -34,7 +34,9 @@ const (
 	// one refuses to build without EnvGuard.
 	EnvCephFSNetwork = "BILLET_TEST_CEPHFS_NETWORK"
 	// EnvResult names the file the inner run records its test's outcome in, which the
-	// outer run reads once it has ended (resultPass, resultFail, resultSkip).
+	// outer run reads once it has ended (resultPass, resultFail, resultSkip). Only Enter's
+	// outer run sets it, so a test that enters runs only in a sandbox its own outer run built,
+	// never in a held one, whose guard it would drop and replace.
 	EnvResult = "BILLET_TEST_SANDBOX_RESULT"
 )
 
@@ -71,19 +73,6 @@ type Sandbox struct {
 func (s Sandbox) Tag() string {
 	return strings.TrimPrefix(s.Name, "billet-selftest-")
 }
-
-// innerSetup is the shell a sandbox's runs start in, its name first: cgroup2 mounted again,
-// which the jailer needs and `ip netns exec`'s fresh sysfs hides, and a /run/netns of its own:
-// a tmpfs on the sandbox's staging directory (stageDir) holding a bind of the sandbox's pin,
-// bound recursively over /run/netns, so the pin is there and no other run's name is, then the
-// command. verified refuses a run whose /run/netns is still the host's.
-const innerSetup = `mount -t cgroup2 cgroup2 /sys/fs/cgroup && n=$1 && shift && s=` + stagePrefix + `$n &&
-mount -t tmpfs -o mode=0755 realsandbox-netns "$s" && : > "$s/$n" &&
-mount --bind "/run/netns/$n" "$s/$n" && mount --rbind "$s" /run/netns && exec "$@"`
-
-// stagePrefix is where each sandbox's staging directory is, named for it: made by its build,
-// mounted over only in its runs' own mount namespaces, removed by its teardown.
-const stagePrefix = "/run/billet/realsandbox/"
 
 // outerRun is what Enter answers in the outer run, whose caller must return at once. A
 // caller that went on anyway is held up at its first use: every value is one no host or

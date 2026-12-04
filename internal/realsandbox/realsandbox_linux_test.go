@@ -3,6 +3,8 @@
 package realsandbox
 
 import (
+	"bufio"
+	"bytes"
 	"debug/elf"
 	"encoding/hex"
 	"errors"
@@ -293,7 +295,12 @@ func TestRealSandboxCarriesEachOutcomeOut(t *testing.T) {
 		cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
 		cmd.Env = append(os.Environ(), matrixEnv+"="+tc.what, "BILLET_TEST_SANDBOX_DRIVE=")
 
-		out, err := cmd.CombinedOutput()
+		out, seenOnHost, err := runWatchingForNames(cmd)
+		if len(seenOnHost) > 0 {
+			t.Errorf("%s: a namespace its run named inside was on the host's %s while it ran: %v", tc.what, netnsRun,
+				seenOnHost)
+		}
+
 		if (err == nil) != tc.clean {
 			t.Errorf("%s: the outer run ended %v, want a clean exit %v:\n%s", tc.what, err, tc.clean, out)
 		}
@@ -330,8 +337,13 @@ func TestRealSandboxCarriesEachOutcomeOut(t *testing.T) {
 		}
 
 		uplink := fmt.Sprintf("bsu%02x%02x", raw[0], raw[1]&0xfc)
-		if !strings.Contains(string(out), "building "+name+", its uplink "+uplink+" and its host table billet_selftest_"+tag) {
+
+		built := regexp.MustCompile(`building ` + name + `, its uplink ` + uplink + ` \(index (\d+)\) and its host ` +
+			`table billet_selftest_` + tag).FindSubmatch(out)
+		if built == nil {
 			t.Errorf("%s: the outer run did not say it built %s with the uplink %s:\n%s", tc.what, name, uplink, out)
+
+			continue
 		}
 
 		for _, path := range []string{filepath.Join(netnsRun, name), filepath.Join(netnsEtc, name), chrootBase(tag),
@@ -341,9 +353,11 @@ func TestRealSandboxCarriesEachOutcomeOut(t *testing.T) {
 			}
 		}
 
+		// THAT UPLINK, by its index: a later sandbox of the range may have one of its name.
 		links, err := exec.CommandContext(t.Context(), "ip", "-o", "link", "show").Output()
-		if err != nil || strings.Contains(string(links), " "+uplink+"@") || strings.Contains(string(links), " "+uplink+":") {
-			t.Errorf("%s: the uplink %s is still there after its run, or that could not be told: %v", tc.what, uplink, err)
+		if err != nil || uplinkListed(string(links), uplink, string(built[1])) {
+			t.Errorf("%s: the uplink %s (index %s) is still there after its run, or that could not be told: %v", tc.what,
+				uplink, built[1], err)
 		}
 
 		tables, err := exec.CommandContext(t.Context(), "nft", "list", "tables").Output()
@@ -374,4 +388,41 @@ func TestAnUplinkIsWaitedOutByItsOwnIndex(t *testing.T) {
 	if uplinkListed("413: bsu12000@if3: <UP>\n", "bsu1200", "") {
 		t.Error("a link whose name only begins with the uplink's was taken for it")
 	}
+}
+
+// runWatchingForNames runs cmd to its end, its output and standard error as one, and answers
+// that output, each namespace a "named <ns>," line said its run made inside that was on the
+// host's /run/netns at the moment it was said, while the run was still alive, and how it ended.
+func runWatchingForNames(cmd *exec.Cmd) ([]byte, []string, error) {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	cmd.Stderr = cmd.Stdout
+
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+
+	var (
+		out  bytes.Buffer
+		seen []string
+	)
+
+	named := regexp.MustCompile(`named (rs-hang-[0-9a-f]{6}),`)
+	scanner := bufio.NewScanner(stdout)
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		out.WriteString(line + "\n")
+
+		if m := named.FindStringSubmatch(line); m != nil {
+			if _, err := os.Lstat(filepath.Join(netnsRun, m[1])); !errors.Is(err, os.ErrNotExist) {
+				seen = append(seen, m[1])
+			}
+		}
+	}
+
+	return out.Bytes(), seen, cmd.Wait()
 }

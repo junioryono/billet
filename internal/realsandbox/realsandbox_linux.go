@@ -158,18 +158,16 @@ func verified(t *testing.T, name string) Sandbox {
 			EnvName, name, err)
 	}
 
-	// WITH A /run/netns OF ITS OWN (innerSetup), never the host's: a namespace it names there
-	// would outlive a run its timeout ended.
-	var here, host syscall.Stat_t
+	// WITH A /run/netns OF ITS OWN (innerSetup), never another's: the sandbox's staging mount
+	// itself, a filesystem apart from the directory it is made in. A namespace it names there
+	// goes with its run even when its timeout ended it.
+	var here, stage, parent syscall.Stat_t
 
-	if err := syscall.Stat(netnsRun, &here); err != nil {
-		t.Fatalf("realsandbox: read this run's %s: %v", netnsRun, err)
-	}
-
-	if err := syscall.Stat("/proc/1/root"+netnsRun, &host); err != nil || here.Dev == host.Dev {
-		t.Fatalf("realsandbox: this run's %s is the host's, or that could not be told (%v): run it through the "+
-			"sandbox's setup, `ip netns exec %s sh -c '<realsandbox.innerSetup>' sh %s <command>`", netnsRun, err, name,
-			name)
+	statErr := errors.Join(syscall.Stat(netnsRun, &here), syscall.Stat(stagePrefix+name, &stage),
+		syscall.Stat(stagePrefix, &parent))
+	if statErr != nil || here.Dev != stage.Dev || here.Ino != stage.Ino || stage.Dev == parent.Dev {
+		t.Fatalf("realsandbox: this run's %s is not %s's own staging mount, or that could not be told (%v): only "+
+			"Enter's outer run starts a run that enters", netnsRun, name, statErr)
 	}
 
 	// THE BRIDGE AND THE CHROOT BASE ARE THE VERIFIED NAME'S, never what an environment
@@ -199,7 +197,8 @@ func recordOutcome(t *testing.T) {
 
 	path := os.Getenv(EnvResult)
 	if path == "" {
-		t.Fatalf("realsandbox: %s is not set, so this run's outcome could not be carried out", EnvResult)
+		t.Fatalf("realsandbox: %s is not set, so this run's outcome could not be carried out: a test that enters "+
+			"runs only in a sandbox its own outer run built, never in a held one", EnvResult)
 	}
 
 	t.Cleanup(func() {
@@ -353,6 +352,20 @@ func carriedOutcome(t *testing.T, s Sandbox, result string) string {
 
 	return outcome
 }
+
+// innerSetup is the shell a sandbox's runs start in, its name first: cgroup2 mounted again,
+// which the jailer needs and `ip netns exec`'s fresh sysfs hides, and a /run/netns of its own:
+// a tmpfs on the sandbox's staging directory (stageDir) holding a bind of the sandbox's pin,
+// bound recursively over /run/netns, so the pin is there and no other run's name is, then the
+// command. verified refuses a run whose /run/netns is still the host's.
+const innerSetup = `mount -t cgroup2 cgroup2 /sys/fs/cgroup && n=$1 && shift && s=` + stagePrefix + `$n &&
+mount -t tmpfs -o mode=0755 realsandbox-netns "$s" && : > "$s/$n" &&
+mount --bind "/run/netns/$n" "$s/$n" && mount --rbind "$s" /run/netns && exec "$@"`
+
+// stagePrefix is where each sandbox's staging directory is, named for it: made by its build,
+// mounted over only in its runs' own mount namespaces, removed by its teardown; apart from the
+// package's own /run/billet.
+const stagePrefix = "/run/billet-selftest/"
 
 // streams are the outer run's own standard streams.
 type streams struct {
@@ -572,11 +585,16 @@ func build(setup context.Context, t *testing.T) Sandbox {
 
 	m.uplink = true
 
-	if raw, err := os.ReadFile("/sys/class/net/" + n.uplink + "/ifindex"); err == nil { //nolint:gosec // G703: a link name this package derived from its tag
-		m.uplinkIndex = strings.TrimSpace(string(raw))
+	// ITS INDEX, by which its teardown knows it from a later uplink of the same range.
+	index, err := os.ReadFile("/sys/class/net/" + n.uplink + "/ifindex") //nolint:gosec // G703: a link name this package derived from its tag
+	if err != nil || strings.TrimSpace(string(index)) == "" {
+		t.Fatalf("realsandbox: read the index of the uplink %s just made: %v", n.uplink, err)
 	}
 
-	t.Logf("realsandbox: building %s, its uplink %s and its host table %s", s.Name, n.uplink, n.table)
+	m.uplinkIndex = strings.TrimSpace(string(index))
+
+	t.Logf("realsandbox: building %s, its uplink %s (index %s) and its host table %s", s.Name, n.uplink,
+		m.uplinkIndex, n.table)
 
 	if out, err := command(setup, "ip", "-4", "-o", "addr", "show", "to", n.hostEnd+"/30").Output(); err != nil ||
 		strings.TrimSpace(string(out)) != "" {
