@@ -41,11 +41,6 @@ func TestRealEgressRefusesAFullWorkspaceItsNodesRealAddress(t *testing.T) { //no
 
 	dropTables(t)
 
-	n := newRealNetworkWith(t, Routed, false)
-
-	upstream := netip.MustParseAddrPort("127.0.0.1:5353")
-	n.upstream.serveOn(t, upstream)
-
 	// A LOGGER THAT DROPS EVERYTHING, so not even a debug line carries the address.
 	quiet := slog.New(slog.DiscardHandler)
 
@@ -91,6 +86,13 @@ func TestRealEgressRefusesAFullWorkspaceItsNodesRealAddress(t *testing.T) { //no
 	if !addr.Is4() || !h.own.public(addr) {
 		t.Fatal("the address the probe answered is not a public IPv4 address")
 	}
+
+	// THE TEST'S OWN INTERNET ONLY NOW: it takes over addresses a resolver's upstream may be among
+	// (8.8.8.8), so the probe is asked before it exists, as a node asks before its guests start.
+	n := newRealNetworkWith(t, Routed, false)
+
+	upstream := netip.MustParseAddrPort("127.0.0.1:5353")
+	n.upstream.serveOn(t, upstream)
 
 	a := realAttachment(n, Routed)
 	a.Upstream = upstream
