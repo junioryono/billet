@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/provider/firecracker"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
 )
@@ -136,10 +138,18 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 		}
 	})
 
+	// A FAILED BUILDER KEPT FOR ITS LOG, when BILLET_TEST_KEEP_FAILED_BUILDER asks: its
+	// destroy waits ten minutes, so its root disk can be read where it is mapped.
+	var keepBuilder atomic.Value
+
 	build := func(t *testing.T, deployment string) provider.Provider {
 		t.Helper()
 
 		current = env.build(t, deployment)
+
+		if fc, ok := current.(*firecracker.Provider); ok && os.Getenv("BILLET_TEST_KEEP_FAILED_BUILDER") != "" {
+			current = keptBuilder{Provider: fc, t: t, keep: &keepBuilder}
+		}
 
 		return current
 	}
@@ -199,6 +209,7 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 	}
 
 	golden = g
+	keepBuilder.Store(provider.InstanceName(g.BuilderCompute))
 
 	if g.Application == "" || g.ApplicationCommit != head {
 		t.Fatalf("the golden records the application %q at %q, want the declaration at %s", g.Application,
@@ -214,6 +225,11 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 		golden = got
 
 		if got.State == workspace.GoldenFailed {
+			if os.Getenv("BILLET_TEST_KEEP_FAILED_BUILDER") != "" {
+				t.Logf("KEEPING the failed builder %s for ten minutes", got.BuilderCompute)
+				time.Sleep(10 * time.Minute)
+			}
+
 			t.Fatalf("the golden failed: %s", got.Detail)
 		}
 
@@ -299,6 +315,28 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 			t.Errorf("workspace %s's application says it is signed in as %q, want demo", name, signedIn)
 		}
 	}
+}
+
+// keptBuilder is the firecracker provider whose destroy of the golden's builder waits ten
+// minutes, for its root disk to be read while it is still mapped.
+type keptBuilder struct {
+	*firecracker.Provider
+
+	t    *testing.T
+	keep *atomic.Value
+}
+
+func (k keptBuilder) Destroy(ctx context.Context, id string) (provider.Teardown, error) {
+	if name, _ := k.keep.Load().(string); name != "" && name == id {
+		k.t.Logf("KEEPING builder %s ten minutes before its destroy", id)
+
+		select {
+		case <-time.After(10 * time.Minute):
+		case <-ctx.Done():
+		}
+	}
+
+	return k.Provider.Destroy(ctx, id)
 }
 
 // rawFile is path at commit in a public repository, read anonymously through git, which
