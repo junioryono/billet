@@ -448,7 +448,7 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 
 	started := time.Now()
 
-	if out, status := sh.run(t, "sudo billet guest home unmount && echo unmounted"); status != "0" ||
+	if out, status := sh.run(t, "sudo /usr/libexec/billet/billet guest home unmount && echo unmounted"); status != "0" ||
 		!strings.HasSuffix(out, "unmounted") {
 		t.Fatalf("billet guest home unmount (%s): %s", status, out)
 	}
