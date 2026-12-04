@@ -4,6 +4,9 @@ package realsandbox
 
 import (
 	"bytes"
+	"context"
+	"flag"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -11,7 +14,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
@@ -199,6 +205,213 @@ func TestATerminalsSettingsArePutBack(t *testing.T) {
 
 	if keepTerminal(t, create(t, filepath.Join(t.TempDir(), "file"))) != nil {
 		t.Fatal("a file's settings were kept, as a terminal's")
+	}
+}
+
+// leaderRole and keeperRole are the last argument of a run of this test binary as a terminal's
+// leader or its keeper, followed by the case; nothing else runs either, so neither a variable
+// left in an environment nor an ordinary -test.run turns a run of this package's tests into one.
+const (
+	leaderRole = "realsandbox-terminal-leader="
+	keeperRole = "realsandbox-terminal-keeper="
+)
+
+func init() {
+	if len(os.Args) == 4 && os.Args[1] == "-test.run" && os.Args[2] == "^$" &&
+		strings.HasPrefix(os.Args[3], leaderRole) {
+		os.Exit(leadTerminal(strings.TrimPrefix(os.Args[3], leaderRole)))
+	}
+}
+
+// leadTerminal is the leader of a session whose controlling terminal is its standard input. It
+// runs TestTheTerminalKeeper on it, in a group of its own for the background, or in a group of
+// its own in the foreground for a keeper the terminal is taken from, and says whether it
+// returned within a bound, or what state it was in.
+func leadTerminal(where string) int {
+	cmd := exec.CommandContext(context.Background(), os.Args[0], "-test.run", "^TestTheTerminalKeeper$",
+		keeperRole+where)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stdout
+	// ENDED WITH ITS LEADER, which is its only watchdog.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+
+	switch where {
+	case "background":
+		cmd.SysProcAttr.Setpgid = true
+	case "moved":
+		cmd.SysProcAttr.Setpgid, cmd.SysProcAttr.Foreground, cmd.SysProcAttr.Ctty = true, true, 0
+	}
+
+	if err := cmd.Start(); err != nil {
+		fmt.Printf("LEADER: start the keeper: %v\n", err)
+
+		return 2
+	}
+
+	done := make(chan error, 1)
+
+	go func() { done <- cmd.Wait() }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			fmt.Printf("LEADER: the keeper failed: %v\n", err)
+
+			return 1
+		}
+
+		fmt.Println("LEADER: the keeper returned")
+
+		return 0
+	case <-time.After(10 * time.Second):
+		state := "unread"
+
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid))
+		if i := bytes.LastIndexByte(stat, ')'); err == nil && i >= 0 && i+2 < len(stat) {
+			state = string(stat[i+2])
+		}
+
+		fmt.Printf("LEADER: the keeper did not return within 10s; its state is %s\n", state)
+
+		if err := cmd.Process.Kill(); err != nil {
+			fmt.Printf("LEADER: end the keeper: %v\n", err)
+		}
+
+		<-done
+
+		return 3
+	}
+}
+
+// TestTheTerminalKeeper keeps its standard input's settings and puts them back, as runInside
+// does around its inner run, for TestATerminalIsKeptOnlyFromItsForeground. Between the two it
+// turns echo off, so a restore that writes nothing is told from one that puts it back; then a
+// moved keeper hands the terminal's foreground to its leader, as a shell's `bg` does, and a
+// detached one gives up its controlling terminal.
+func TestTheTerminalKeeper(t *testing.T) {
+	t.Parallel()
+
+	args := flag.Args()
+	if len(args) != 1 || !strings.HasPrefix(args[0], keeperRole) {
+		t.Skip("run by TestATerminalIsKeptOnlyFromItsForeground, on a terminal of its own")
+	}
+
+	where := strings.TrimPrefix(args[0], keeperRole)
+	fd := int(os.Stdin.Fd())
+
+	restore := keepTerminal(t, os.Stdin)
+	fmt.Printf("KEEPER: kept=%t\n", restore != nil)
+
+	if restore != nil {
+		tio, err := unix.IoctlGetTermios(fd, unix.TCGETS)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tio.Lflag &^= unix.ECHO
+
+		if err := unix.IoctlSetTermios(fd, unix.TCSETS, tio); err != nil {
+			t.Fatal(err)
+		}
+
+		switch where {
+		case "moved":
+			leader, err := unix.Getpgid(os.Getppid())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := unix.IoctlSetPointerInt(fd, unix.TIOCSPGRP, leader); err != nil {
+				t.Fatalf("give the terminal's foreground to the leader: %v", err)
+			}
+		case "detached":
+			if err := unix.IoctlSetInt(fd, unix.TIOCNOTTY, 0); err != nil {
+				t.Fatalf("give up the controlling terminal: %v", err)
+			}
+		}
+
+		restore()
+	}
+
+	tio, err := unix.IoctlGetTermios(fd, unix.TCGETS)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fmt.Printf("KEEPER: echo=%t\n", tio.Lflag&unix.ECHO != 0)
+	fmt.Println("KEEPER: put back")
+}
+
+// A TERMINAL'S SETTINGS ARE KEPT AND PUT BACK ONLY FROM ITS FOREGROUND: a run in the background
+// of its controlling terminal, as `timeout` without --foreground starts one, is stopped by
+// SIGTTOU when it writes them back, past its own timeout and with its sandbox never taken
+// down, so it keeps nothing; one that was in the foreground when it kept them and is not when
+// it would put them back (a person's `bg`) leaves them, and so does one that is no longer
+// the terminal's session's; one in the foreground throughout puts them back. Each on a new
+// pseudo-terminal, the controlling terminal of a session the leader makes, whose echo is on.
+func TestATerminalIsKeptOnlyFromItsForeground(t *testing.T) {
+	t.Parallel()
+
+	for _, c := range []struct{ where, kept, echo string }{
+		{"foreground", "true", "true"},
+		{"background", "false", "true"},
+		{"moved", "true", "false"},
+		{"detached", "true", "false"},
+	} {
+		t.Run(c.where, func(t *testing.T) {
+			t.Parallel()
+
+			tty := pseudoTerminal(t)
+
+			// ITS OWN DEADLINE, past the leader's ten seconds: a leader that never returns is
+			// killed, and its keeper with it.
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			var out bytes.Buffer
+
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run", "^$", leaderRole+c.where)
+			cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, &out, &out
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+			cmd.WaitDelay = 5 * time.Second
+
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("the keeper in the %s: %v\n%s", c.where, err, out.String())
+			}
+
+			for _, want := range []string{
+				"KEEPER: kept=" + c.kept + "\n", "KEEPER: echo=" + c.echo + "\n", "KEEPER: put back\n",
+				"LEADER: the keeper returned\n",
+			} {
+				if !strings.Contains(out.String(), want) {
+					t.Fatalf("the keeper in the %s said %q, want %q in it", c.where, out.String(), want)
+				}
+			}
+		})
+	}
+}
+
+// WHAT TIOCGPGRP SAYS IS JUDGED, could-not-tell as the background: an answer other than ENOTTY
+// is the controlling terminal's, and a foreground group of 0, which the kernel answers for one
+// outside this PID namespace, is never this run's, even where this run's own group reads 0.
+func TestATerminalsJobIsJudgedFromWhatTheKernelSaid(t *testing.T) {
+	t.Parallel()
+
+	for _, c := range []struct {
+		name            string
+		foreground, own int
+		err             error
+		want            terminalJob
+	}{
+		{"this run's foreground", 5, 5, nil, terminalJob{controlling: true}},
+		{"another group's foreground", 6, 5, nil, terminalJob{controlling: true, background: true}},
+		{"a group outside this namespace", 0, 0, nil, terminalJob{controlling: true, background: true}},
+		{"no group", -1, 5, nil, terminalJob{controlling: true, background: true}},
+		{"not the controlling terminal", 0, 5, unix.ENOTTY, terminalJob{}},
+		{"could not tell", 5, 5, unix.EIO, terminalJob{controlling: true, background: true}},
+	} {
+		if got := judgeJob(c.foreground, c.err, c.own); got != c.want {
+			t.Errorf("%s: judged %+v, want %+v", c.name, got, c.want)
+		}
 	}
 }
 
