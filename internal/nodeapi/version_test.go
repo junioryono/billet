@@ -221,10 +221,10 @@ func TestBarrierVersionsAgree(t *testing.T) {
 			"third one it could never give its secrets", VersionWorkspacePublic, VersionTokenReceiver,
 			VersionWorkspaceSecrets, alloc.WorkspaceWireVersion)
 	}
-	if VersionApplicationGolden != alloc.ApplicationGoldenWireVersion {
-		t.Errorf("nodeapi.VersionApplicationGolden = %d, alloc.ApplicationGoldenWireVersion = %d: a host between "+
-			"the two would be placed an application's build it would build of its image alone",
-			VersionApplicationGolden, alloc.ApplicationGoldenWireVersion)
+	if VersionApplicationStarts != alloc.ApplicationGoldenWireVersion {
+		t.Errorf("nodeapi.VersionApplicationStarts = %d, alloc.ApplicationGoldenWireVersion = %d: a host between "+
+			"the two would be placed an application's build whose guest's claim it takes without the stack's start",
+			VersionApplicationStarts, alloc.ApplicationGoldenWireVersion)
 	}
 	if VersionBrowserSessions != alloc.BrowserWireVersion {
 		t.Errorf("nodeapi.VersionBrowserSessions = %d, alloc.BrowserWireVersion = %d: a host between the two "+

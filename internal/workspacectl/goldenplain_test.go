@@ -54,10 +54,9 @@ func TestAPlainBuildIsItsImageAloneOnlyWhenAsked(t *testing.T) {
 			admitted.ApplicationCommit, admitted.ApplicationDigest, err)
 	}
 
-	// THE ZERO VALUE READS IT, and is refused.
-	if _, err := h.req.BuildGolden(t.Context(), appRequest(), DeclarationRead{}); !errors.Is(err,
-		ErrApplicationUnbuilt) || !strings.Contains(err.Error(), "a plain build") {
-		t.Errorf("a build that did not ask to be plain: %v, want ErrApplicationUnbuilt naming a plain build", err)
+	// THE ZERO VALUE READS IT, and records the application.
+	if g, err := h.req.BuildGolden(t.Context(), appRequest(), DeclarationRead{}); err != nil || g.Application == "" {
+		t.Errorf("a build that did not ask to be plain: %+v, %v, want its application recorded", g, err)
 	}
 
 	if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, appRequest(), DeclarationRead{Ref: "v1",

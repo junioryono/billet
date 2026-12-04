@@ -421,16 +421,17 @@ func Parse(raw []byte) (Spec, error) {
 		return Spec{}, err
 	}
 
-	if len(enc) > maxEncoded {
+	if len(enc) > MaxEncoded {
 		return Spec{}, fmt.Errorf("%w: %s encodes to %d bytes, past the %d a declaration is carried in", ErrRefused,
-			Path, len(enc), maxEncoded)
+			Path, len(enc), MaxEncoded)
 	}
 
 	return s, nil
 }
 
-// maxEncoded bounds a declaration's canonical encoding, which Parse holds what it accepts to.
-const maxEncoded = 2 * MaxFile
+// MaxEncoded bounds a declaration's canonical encoding, which Parse holds what it accepts to,
+// and to which every reader of a recorded declaration reads.
+const MaxEncoded = 2 * MaxFile
 
 // loneCR reports a carriage return not followed by a line feed.
 func loneCR(raw []byte) bool {
@@ -869,8 +870,8 @@ func (s Spec) Encode() ([]byte, error) {
 // Decode reads a canonical encoding back and holds it to every rule again: what the ledger
 // recorded, or what a node or a guest was handed, is never trusted to have been checked.
 func Decode(raw []byte) (Spec, error) {
-	if len(raw) == 0 || len(raw) > maxEncoded {
-		return Spec{}, fmt.Errorf("%w: an encoded declaration is 1 to %d bytes", ErrRefused, maxEncoded)
+	if len(raw) == 0 || len(raw) > MaxEncoded {
+		return Spec{}, fmt.Errorf("%w: an encoded declaration is 1 to %d bytes", ErrRefused, MaxEncoded)
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(raw))

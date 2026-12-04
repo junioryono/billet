@@ -135,6 +135,8 @@ type stackGuest struct {
 	probe   bool
 	warmErr error
 	record  *StackRecord
+	// declared is the declaration the build recorded.
+	declared *goldenspec.Spec
 }
 
 func aStackGuest() *stackGuest {
@@ -167,7 +169,13 @@ func (g *stackGuest) steps() StackSteps {
 
 			return g.warmErr
 		},
-		Empty:  func(checkout string) error { g.events = append(g.events, "empty "+checkout); return nil },
+		Empty: func(checkout string) error { g.events = append(g.events, "empty "+checkout); return nil },
+		Declaration: func(spec goldenspec.Spec) error {
+			g.events = append(g.events, "declaration")
+			g.declared = &spec
+
+			return nil
+		},
 		Record: func(r StackRecord) error { g.events = append(g.events, "record"); g.record = &r; return nil },
 		Poll:   time.Millisecond,
 	}
@@ -199,7 +207,7 @@ func TestABuildLeavesTheGoldenItsWarmStack(t *testing.T) {
 
 	want := []string{"checkout " + aCommit + " in " + theCheckout, "docker app in " + theCheckout, "start",
 		"services", "up",
-		"warm-up make seed in " + theCheckout, "remove api,migrate", "empty " + theCheckout, "record"}
+		"warm-up make seed in " + theCheckout, "remove api,migrate", "empty " + theCheckout, "declaration", "record"}
 	if !slices.Equal(g.events, want) {
 		t.Errorf("the build's steps were %q, want %q", g.events, want)
 	}

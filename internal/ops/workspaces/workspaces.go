@@ -439,8 +439,8 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 	memory := fs.String("memory", "", "the golden's memory, such as 8GiB (required)")
 	by := fs.String("by", "", "who is asking, recorded with the build")
 	ref := fs.String("ref", "", "the branch or tag whose .billet/golden.yaml is read and held to every rule (#518); "+
-		"empty is the default branch, where a repository without one builds a golden of its image alone. No node of "+
-		"this release builds an application's stack, so a declaration that reads is refused once it is checked")
+		"empty is the default branch, where a repository without one builds a golden of its image alone; a "+
+		"declaration that reads is built with its application's stack, on a node at wire 86 or newer")
 	plain := fs.Bool("plain", false, "build the golden of its image alone: the repository's .billet/golden.yaml is "+
 		"not read, and the golden records no application and no default network but --egress's, "+
 		"--preview-port's or --empty-network's; not with --ref")

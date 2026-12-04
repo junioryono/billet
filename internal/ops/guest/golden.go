@@ -31,8 +31,13 @@ func golden(ctx context.Context, env cli.Env, args []string) error {
 		return goldenBuild(ctx, env, args[1:])
 	}
 
+	if len(args) > 0 && args[0] == "start" {
+		return goldenStart(ctx, env, args[1:])
+	}
+
 	return errors.New("usage: billet guest golden build --repository OWNER/NAME --commit SHA --digest " +
-		"sha256:HEX --timeout SECONDS (run inside an application's golden build)")
+		"sha256:HEX --timeout SECONDS (run inside an application's golden build), or billet guest golden " +
+		"start (run inside a workspace restored from one)")
 }
 
 // goldenBuild is `billet guest golden build`, which an application's golden build's agent

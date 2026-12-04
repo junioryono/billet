@@ -393,6 +393,8 @@ func TestABuildsHoldIsAnsweredAsItsGuestSays(t *testing.T) {
 		"held, its claim cut once": {func(f *fakeHold) { f.claim, f.dropClaims = appCommit+" "+appDigest, 1 },
 			provider.GoldenHold{State: provider.HoldHeld, Commit: appCommit, Digest: appDigest}, 2},
 		"held, claiming none": {func(*fakeHold) {}, provider.GoldenHold{State: provider.HoldHeld}, 2},
+		"held, a guest that starts no stack": {func(f *fakeHold) { f.claim, f.noStarts = appCommit+" "+appDigest, true },
+			provider.GoldenHold{State: provider.HoldHeld}, 1},
 		"unfit for its build": {func(f *fakeHold) { f.unfit = guesthold.RefusedBuild },
 			provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedBuild}, 0},
 		"unfit for its token": {func(f *fakeHold) { f.unfit = guesthold.RefusedToken },

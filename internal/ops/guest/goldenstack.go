@@ -56,8 +56,9 @@ func stackSteps(repository, commit string) guestgolden.StackSteps {
 				"BILLET_GOLDEN_COMMIT=" + commit,
 			})
 		},
-		Empty:  guestclone.EmptyCheckout,
-		Record: func(r guestgolden.StackRecord) error { return guestgolden.WriteStack(guestgolden.StackPath, r) },
+		Empty:       guestclone.EmptyCheckout,
+		Declaration: func(spec goldenspec.Spec) error { return guestgolden.WriteSpec(guestgolden.SpecPath, spec) },
+		Record:      func(r guestgolden.StackRecord) error { return guestgolden.WriteStack(guestgolden.StackPath, r) },
 	}
 }
 

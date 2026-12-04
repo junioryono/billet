@@ -120,6 +120,7 @@ func TestAClaimIsReadWholeOrRefused(t *testing.T) {
 		"another word":          "built " + claimCommit + " " + claimDigest,
 		"a commit that is none": Claimed + " main " + claimDigest,
 		"no digest":             Claimed + " " + claimCommit,
+		"another last word":     Claimed + " " + claimCommit + " " + claimDigest + " runs",
 	} {
 		node, guest := net.Pipe()
 
@@ -155,5 +156,31 @@ func TestAClaimIsReadWholeOrRefused(t *testing.T) {
 	var refusal *RefusalError
 	if !errors.Is(err, ErrUnfit) || !Final(err) || claimed || !errors.As(err, &refusal) || refusal.Reason != RefusedBuild {
 		t.Errorf("a failed build: AskClaim = %t, %v, want a final ErrUnfit for its build", claimed, err)
+	}
+}
+
+// A GUEST THAT CLAIMS ITS BUILD WITHOUT "STARTS" CLAIMS NONE (#518): it is older than a
+// workspace's start, so every workspace restored from it would run its warm services alone.
+func TestAClaimWithoutStartsIsNone(t *testing.T) {
+	t.Parallel()
+
+	node, guest := net.Pipe()
+
+	go func() {
+		defer guest.Close()
+
+		if _, err := io.WriteString(guest, Held+"\n"); err != nil {
+			return
+		}
+
+		if _, err := bufio.NewReader(guest).ReadString('\n'); err != nil {
+			return
+		}
+
+		_, _ = io.WriteString(guest, Claimed+" "+claimCommit+" "+claimDigest+"\n") //nolint:errcheck // the node's read decides
+	}()
+
+	if commit, digest, claimed, err := AskClaim(node); err != nil || claimed || commit != "" || digest != "" {
+		t.Errorf("a claim without starts: AskClaim = %q %q %t, %v, want no claim", commit, digest, claimed, err)
 	}
 }

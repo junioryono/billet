@@ -240,3 +240,38 @@ What a warm container carries on its disk crosses no VM, since each fork is a VM
 
 **What this does not establish.** A golden captured with its warm containers running, and a fork of it restored through the barrier, with the time from a workspace's request to a healthy stack. That is the run #518 is done when.
 
+## An application's golden restored to a signed-in preview (#518), measured 2026-12-04
+
+The run #518 is done when: an application's golden built from its repository's own declaration, its warm stack carried across each fork's barrier and its checkout services started in each workspace, the workspace's preview reached through the owner's edge session and the application's own fixture user signed in to it.
+
+**Where.** `ubuntu-01`, in two runs, 23:02 to 23:05 and 23:09 to 23:12 UTC, with the fleet's queue at 6 or fewer jobs waiting. The test is `TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview` (`internal/e2e`), run inside `internal/realsandbox` on the e2e stack over the wire: a real control plane, node and Firecracker provider, the edge serving in process, and GitHub's side a stand-in, the repository being public. The guest is a session image never published: `ubuntu-2404-x64@g20261203023255` with this branch's billet, agent and units laid over it, and its kernel `vmlinux-6.1.155-f2b72fbbea96`, 4 vCPU and 4 GiB for every VM.
+
+**The application.** [`billet-testbed/ws-reference-app`](https://github.com/billet-testbed/ws-reference-app) at `0625cbe` (the first run) and `05e0c9d` (the second, which adds a read-only `/ids` page): a login-and-session demo whose warm services are PostgreSQL 16 (its process restarted at each fork), Valkey 8 (`keep_process: true`) and an S3 emulator, and whose checkout services are a migration that seeds a fixture user (a one-shot), a Python api with a sign-in form on port 3000, and a worker. Every warm healthcheck runs every 2 s.
+
+| Step | First run | Second run |
+|---|---|---|
+| The golden built and published, from the build's request | 1 min 54 s | 1 min 41 s |
+| The first workspace running, from its create | 13 s (its launch 11.3 s, of which 9.3 s the restore and the barrier) | 11 s (9.2 s, of which 8.5 s) |
+| Its stack healthy through its preview, from its create | 16 s | 13 s |
+| The second workspace running, from its create | 10 s (8.8 s, of which 8.0 s) | 10 s (8.6 s, of which 7.9 s) |
+| Its stack healthy through its preview, from its create | 13 s | 12 s |
+| The fixture user signed in through each preview | yes, in both | yes, in both |
+
+The build's time includes its images pulled cold from Docker Hub on a link shared with the fleet's own jobs, which read about 1.5 MB/s from Docker Hub that evening; a build on a link of its own, or with a registry mirror holding the images, would take less. The sign-in is the application's own: its session cookie, set through the preview and read back on its home page.
+
+**What the two forks share.** Read from each workspace's `/ids` page through its preview, in the second run:
+
+| What | Across the two forks | Why |
+|---|---|---|
+| Postgres's `system_identifier` | the same (`7715590104995688482`) | it is written once, in the data directory's `pg_control`, which every fork restores from the golden's disk; restarting Postgres's process at the fork does not change it |
+| Postgres's and Valkey's addresses on the stack's bridge | the same (`172.18.0.2`, `172.18.0.4`) | the bridge and its leases are the golden's; each fork is a VM of its own, so nothing collides |
+| Valkey's `run_id` | the same | Valkey is `keep_process: true`, so every fork runs the golden's very process, which is what `keep_process` says |
+| The api's hostname | different | a checkout service is created in each workspace, not carried from the golden |
+
+**Whether forks are independent.** Yes, as running systems: each fork is its own VM with its own copy-on-write disk, so a row written in one is never seen in another, and no address, port or process is shared between them. What they share are the golden's identities. Two forks' databases report the same Postgres `system_identifier`, so tooling that tells clusters apart by it takes them for one cluster: two forks should not stream WAL to, or back up into, the same repository or stanza, and a standby of one cannot be told from a standby of the other by that identifier. A process kept across forks (`keep_process: true`) carries everything it held in memory into every fork, its random state and any secret it made among it; the processes billet restarts at a fork (Postgres's here) carry none.
+
+**What it means.** A fork's restore and barrier, its warm stack restarted and waited for, took 8 to 10 s against the barrier's 90 s bound, so the bound stays (ADR-017). A warm service whose healthcheck runs at Docker's default 30 s interval reads healthy about 30 s after its restart (measured on the shared host's docker 29.9, 2026-12-04), which would still leave about 50 s. Every build token the build minted was revoked before its capture.
+
+**Found on the way.** Docker Hub sent the build's blob downloads to `production.cloudfront.docker.com`, which the reference app's first declaration did not list (only `production.cloudflare.docker.com`), so its pulls were refused at the build's resolver and the build recorded `failed: build`. A user should not find CDN hosts by failing: named registry presets are [#1513](https://github.com/billet-dev/billet/issues/1513).
+
+**What this does not establish.** A cold build's cost on a link that is not shared, and a stack with Docker's default healthcheck interval.

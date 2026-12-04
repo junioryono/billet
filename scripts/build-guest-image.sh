@@ -2695,6 +2695,24 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		fi
 	fi
 	# BILLET_GUEST_WORKSPACE_PREVIEWS_END
+	# BILLET_GUEST_WORKSPACE_STACK_START_BEGIN
+	# THE APPLICATION'S STACK (#518): a workspace restored from an application's golden, whose
+	# build recorded the declaration it was built from, starts its checkout services once its
+	# checkout, its secrets and its previews' URLs are in place, as a unit of its own and
+	# --no-block, so nothing here, the terminal and the agent included, waits on it. What
+	# became of the stack is the guest's word in /run/billet/stack.json, which decides
+	# nothing; one that does not start leaves the workspace as it is. The unit names the
+	# fixed checkout link, so nothing the metadata says is written into it.
+	if [ -x "${GUEST_BILLET:-/usr/libexec/billet/billet}" ] && [ -n "$workspace_checkout" ] &&
+		[ -f "${BILLET_GOLDEN_SPEC:-/var/lib/billet/golden-application.json}" ]; then
+		if systemd-run --unit=billet-golden-start.service --collect --quiet --no-block \
+			"${GUEST_BILLET:-/usr/libexec/billet/billet}" guest golden start 2>/dev/null; then
+			log "started the application's stack"
+		else
+			log "the application's stack was not started"
+		fi
+	fi
+	# BILLET_GUEST_WORKSPACE_STACK_START_END
 	# BILLET_GUEST_WORKSPACE_AGENT_STATE_START_BEGIN
 	# WHAT THE CODING AGENT IS DOING (#1324): the service that answers the host whether the
 	# agent's session is up and what its hooks last recorded, the guest's word. Root, read

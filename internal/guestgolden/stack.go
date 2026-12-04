@@ -108,6 +108,9 @@ type StackSteps struct {
 	WarmUp func(ctx context.Context, argv []string, checkout string) error
 	// Empty removes everything under the checkout (guestclone.EmptyCheckout).
 	Empty func(checkout string) error
+	// Declaration records the declaration the golden was built from (WriteSpec), which a
+	// workspace restored from it starts its stack from.
+	Declaration func(goldenspec.Spec) error
 	// Record records the warm stack the golden carries.
 	Record func(StackRecord) error
 	// Poll is how often the build looks at its stack while it waits; zero is stackPoll.
@@ -161,7 +164,7 @@ type StackService struct {
 // before any capture, and a fork's barrier.
 func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string, s StackSteps) string {
 	if s.Docker == nil || s.Checkout == nil || s.Probe == nil || s.WarmUp == nil || s.Empty == nil ||
-		s.Record == nil {
+		s.Declaration == nil || s.Record == nil {
 		return guesthold.RefusedBuild
 	}
 
@@ -238,6 +241,10 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 	}
 
 	if err := s.Empty(checkout); err != nil {
+		return failed(ctx)
+	}
+
+	if err := s.Declaration(spec); err != nil {
 		return failed(ctx)
 	}
 

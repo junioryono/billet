@@ -1105,7 +1105,9 @@ type fakeHold struct {
 	// older guest's is 1, which runs no receiver of secrets.
 	revision int
 	// claim is what a golden build's guest claims it built, "<commit> <digest>", answered to
-	// "claim"; empty, it hangs up, as a guest whose billet predates the claim does. unfit is
+	// "claim" with "starts" after it; empty, it hangs up, as a guest whose billet predates
+	// the claim does. noStarts answers it without "starts", as a guest older than the
+	// workspace's start does. unfit is
 	// the reason a build's guest refuses at its hold, answered in place of "held".
 	claim string
 	unfit string
@@ -1114,6 +1116,7 @@ type fakeHold struct {
 	// claim, while any is left.
 	dropClaims int
 	nextClaims []string
+	noStarts   bool
 	// onClaim runs as a claim is asked, before it is answered.
 	onClaim func(instance string)
 }
@@ -1257,7 +1260,14 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 
 			f.record("claimed " + instance)
 
-			if _, err := io.WriteString(guest, guesthold.Claimed+" "+claim+"\n"); err != nil {
+			f.mu.Lock()
+			line := guesthold.Claimed + " " + claim
+			if !f.noStarts {
+				line += " " + guesthold.Starts
+			}
+			f.mu.Unlock()
+
+			if _, err := io.WriteString(guest, line+"\n"); err != nil {
 				f.record("unanswered " + instance)
 			}
 
