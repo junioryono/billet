@@ -207,17 +207,22 @@ func recordOutcome(t *testing.T) {
 	// refused; this keeps out mistakes, not root.) The directory is held open from here, and the
 	// file made in it, exclusively and following no link, so nothing renamed meanwhile takes the
 	// write.
+	if !filepath.IsAbs(path) {
+		t.Fatalf("realsandbox: %s=%q is not an absolute path, as only Enter's outer run names", EnvResult, path)
+	}
+
 	dirFD, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("realsandbox: open the directory of %s=%q: %v", EnvResult, path, err)
+	}
 
 	var dir unix.Stat_t
 
-	if err != nil || !filepath.IsAbs(path) || unix.Fstat(dirFD, &dir) != nil || dir.Uid != 0 || dir.Mode&0o077 != 0 {
-		if err == nil {
-			_ = unix.Close(dirFD)
-		}
+	if err := unix.Fstat(dirFD, &dir); err != nil || dir.Uid != 0 || dir.Mode&0o077 != 0 {
+		_ = unix.Close(dirFD)
 
-		t.Fatalf("realsandbox: %s=%q is not a file in a directory of root's alone, as only Enter's outer run names "+
-			"(%v)", EnvResult, path, err)
+		t.Fatalf("realsandbox: the directory of %s=%q is not root's alone, as only Enter's outer run names (owner %d, "+
+			"mode %o, %v)", EnvResult, path, dir.Uid, dir.Mode&0o7777, err)
 	}
 
 	leaf := filepath.Base(path)
@@ -313,10 +318,19 @@ func runInside(signalled context.Context, t *testing.T, s Sandbox) string {
 	// THE OUTCOME'S FILE, in a directory made before the inner run starts, so its removal is a
 	// cleanup that runs after this run has read it, and root's alone, as the inner run requires:
 	// a test's temporary directory is made 0755 inside a parent of 0700.
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatalf("realsandbox: make the outcome's directory %s root's alone: %v", dir, err)
+	dir, err := os.MkdirTemp(t.TempDir(), "outcome-")
+	if err != nil {
+		t.Fatalf("realsandbox: make the outcome's directory: %v", err)
 	}
+
+	// HELD FROM HERE, and the outcome read through it: what the inner run wrote, wherever the
+	// directory's name points by then.
+	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("realsandbox: hold the outcome's directory %s: %v", dir, err)
+	}
+
+	defer unix.Close(dirFD)
 
 	result := filepath.Join(dir, "outcome")
 
@@ -379,16 +393,30 @@ func runInside(signalled context.Context, t *testing.T, s Sandbox) string {
 		t.Fatalf("realsandbox: %s failed inside %s: %v", t.Name(), s.Name, err)
 	}
 
-	return carriedOutcome(t, s, result)
+	return carriedOutcome(t, s, dirFD, result)
+}
+
+// readAt reads the regular file leaf in the directory dirFD holds, following no link, at most a
+// kilobyte: an outcome is a word.
+func readAt(dirFD int, leaf string) ([]byte, error) {
+	fd, err := unix.Openat(dirFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	f := os.NewFile(uintptr(fd), leaf)
+	defer f.Close()
+
+	return io.ReadAll(io.LimitReader(f, 1024))
 }
 
 // carriedOutcome is the outcome the inner run recorded at result, once it exited cleanly:
 // resultPass or resultSkip, and a failure of t for a failure recorded, an outcome unknown,
 // or none recorded (a clean exit that never ran the test).
-func carriedOutcome(t *testing.T, s Sandbox, result string) string {
+func carriedOutcome(t *testing.T, s Sandbox, dirFD int, result string) string {
 	t.Helper()
 
-	raw, err := os.ReadFile(result)
+	raw, err := readAt(dirFD, filepath.Base(result))
 
 	outcome, err := readOutcome(raw, err)
 	if err != nil {

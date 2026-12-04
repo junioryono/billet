@@ -81,6 +81,12 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 				case d.Recv != nil:
 					unfollowed[fset.Position(d.Pos()).String()+": the method "+d.Name.Name+" enters, which the walk "+
 						"does not follow"] = d.Body
+
+					// A METHOD OF A HOOK'S NAME is taken for no hook, and said, since a call of it reads as one.
+					if slices.Contains(also, d.Name.Name) {
+						found = append(found, fmt.Sprintf("%s: the method %s has a hook's name", fset.Position(d.Pos()),
+							d.Name.Name))
+					}
 				case funcs[d.Name.Name] != nil:
 					found = append(found, d.Name.Name+": is declared twice, and the walk reads one")
 				default:
@@ -100,10 +106,20 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 	}
 
 	// A HOOK CALLED THROUGH ITS PACKAGE (egress.RealSandbox(t), from an external test file) is the
-	// hook: each such spelling is a way in too.
+	// hook: each such spelling is a way in too, where what it selects from is one of that file's
+	// imports. Through anything else (a value's method of the hook's name) it is not, and its
+	// caller reaches no way in by it.
+	hooks := slices.Clone(also)
+
 	for _, file := range files {
+		imported := map[string]bool{}
+		for _, imp := range file.Imports {
+			imported[importName(imp)] = true
+		}
+
 		for _, c := range calledIn(file) {
-			if _, name, dotted := strings.Cut(c, "."); dotted && slices.Contains(also, name) && !slices.Contains(also, c) {
+			if pkg, name, dotted := strings.Cut(c, "."); dotted && imported[pkg] && slices.Contains(hooks, name) &&
+				!slices.Contains(also, c) {
 				also = append(also, c)
 			}
 		}

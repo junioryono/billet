@@ -102,6 +102,7 @@ import (
 	"testing"
 
 	"github.com/junioryono/billet/internal/realsandbox"
+	"example.test/hooks"
 )
 
 func requireHost(t *testing.T) (Sandbox, bool) {
@@ -410,6 +411,17 @@ func callsTheHookThroughItsPackage(t *testing.T) {
 	hooks.RealSandbox(t)
 }
 
+type fakeHooks struct{}
+
+func (fakeHooks) RealSandbox(t *testing.T) (Sandbox, bool) { return Sandbox{}, true }
+func TestRealThroughAFakeHook(t *testing.T) {
+	var h fakeHooks
+	_, ok := h.RealSandbox(t)
+	if !ok {
+		return
+	}
+}
+
 type wrapper struct{}
 
 func wrap(f any) wrapper          { return wrapper{} }
@@ -467,6 +479,13 @@ func TestRealMethodBefore(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A HOOK DECLARED WITH A VALUE, in the external test package: one that does not enter, and a
+	// tuple's share.
+	declared := "package x_test\n\nvar RealSandbox = notEntering\n\nvar a, RealSandbox = twoHooks()\n"
+	if err := os.WriteFile(dir+"/z_test.go", []byte(declared), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	got, err := Unsandboxed(dir, "TestReal", "RealSandbox")
 	if err != nil {
 		t.Fatal(err)
@@ -499,6 +518,7 @@ func TestRealMethodBefore(t *testing.T) {
 		"TestRealMethodOnlyBefore":       "calls h.Prepare at line",
 		"TestRealHelperWithNoBool":       "other than as `x, ok := enter(t)`",
 		"callsTheHookThroughItsPackage":  "other than as `x, ok := enter(t)`",
+		"TestRealThroughAFakeHook":       "reaches no realsandbox.Enter",
 		"TestRealCleanupBefore":          "calls t.Cleanup at line",
 		"TestRealDeferBefore":            "calls makeSomething at line",
 		"TestRealGoBefore":               "calls makeSomething at line",
@@ -525,7 +545,7 @@ func TestRealMethodBefore(t *testing.T) {
 		for _, kind := range []string{"package-level declaration enters", "the method enter enters",
 			"the method enterThroughAHelper enters", "the method setup enters", "takes realsandbox.Enter as a value",
 			"takes requireHost as a value", "takes RealSandbox as a value", "assigns to a hook something not known",
-			"imports realsandbox as rs", "shadowing a way in"} {
+			"imports realsandbox as rs", "shadowing a way in", "the method RealSandbox has a hook's name"} {
 			if strings.Contains(why, kind) {
 				counts[kind]++
 
@@ -537,7 +557,7 @@ func TestRealMethodBefore(t *testing.T) {
 	for kind, want := range map[string]int{
 		"package-level declaration enters": 2, "the method enter enters": 1, "the method enterThroughAHelper enters": 1,
 		"the method setup enters": 1, "takes realsandbox.Enter as a value": 1, "takes requireHost as a value": 3,
-		"takes RealSandbox as a value": 2, "assigns to a hook something not known": 2, "imports realsandbox as rs": 1,
+		"takes RealSandbox as a value": 2, "assigns to a hook something not known": 4, "the method RealSandbox has a hook's name": 1, "imports realsandbox as rs": 1,
 		"shadowing a way in": 2,
 	} {
 		if counts[kind] != want {

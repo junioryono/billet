@@ -223,7 +223,7 @@ func TestRealSandboxCarriesItsOutcome(t *testing.T) {
 		return
 	}
 
-	t.Logf("entered %s", s.Name)
+	t.Log("entered the body")
 
 	if in := Inside(t); in != s {
 		t.Fatalf("Inside answers %+v inside %+v", in, s)
@@ -292,7 +292,8 @@ func TestRealSandboxCarriesEachOutcomeOut(t *testing.T) {
 		clean                    bool
 		want, refuse             []string
 	}{
-		{"pass", "^" + test + "$", "", "10m", true, []string{`(?m)^--- PASS: ` + test + ` `, "passing inside"}, nil},
+		{"pass", "^" + test + "$", "", "10m", true,
+			[]string{`(?m)^--- PASS: ` + test + ` `, "entered the body", "passing inside"}, nil},
 		{"fail", "^" + test + "$", "", "10m", false, []string{`(?m)^--- FAIL: ` + test + ` `, "failing inside"}, nil},
 		{"skip", "^" + test + "$", "", "10m", true, []string{`(?m)^--- SKIP: ` + test + ` `, "skipping inside"},
 			[]string{`(?m)^--- PASS: ` + test + ` `}},
@@ -493,8 +494,8 @@ func TestRealSandboxRefusesARunWithoutItsSetup(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), "ip", "netns", "exec", s.Name, os.Args[0], "-test.run",
 		"^TestRealSandboxCarriesItsOutcome$", "-test.v", "-test.count", "1")
 	// EVERYTHING BUT THE SETUP AS ENTER'S OUTER RUN GIVES IT, its outcome's directory root's alone.
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o700); err != nil {
+	dir, err := os.MkdirTemp(t.TempDir(), "outcome-") //nolint:usetesting // a directory of 0700, which t.TempDir's own is not
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -505,7 +506,7 @@ func TestRealSandboxRefusesARunWithoutItsSetup(t *testing.T) {
 	// REFUSED BY ENTER ITSELF, before its caller's body: nothing logged after the entry.
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "is not "+s.Name+"'s own staging mount") ||
-		strings.Contains(string(out), "entered "+s.Name) || strings.Contains(string(out), "passing inside") {
+		strings.Contains(string(out), "entered the body") || strings.Contains(string(out), "passing inside") {
 		t.Fatalf("a run without the sandbox's setup ended %v, want it refused before its body:\n%s", err, out)
 	}
 }
