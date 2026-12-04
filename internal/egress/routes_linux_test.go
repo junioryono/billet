@@ -92,9 +92,11 @@ func TestTheHostsLinkRoutesAreItsRoutesWithNoGatewayInEveryTable(t *testing.T) {
 		route("198.100.0.0", 16, 254, gatewayAttr("1.2.3.4")),
 		route("203.0.0.0", 16, 254, routeAttr(syscall.RTA_MULTIPATH,
 			append(hop(gatewayAttr("1.2.3.4")), hop(gatewayAttr("1.2.3.5"))...))),
-		// A MULTIPATH ROUTE WITH ONE HOP ON A LINK.
+		// A MULTIPATH ROUTE WITH ONE HOP ON A LINK, last and first.
 		route("100.200.0.0", 16, 254, routeAttr(syscall.RTA_MULTIPATH,
 			append(hop(gatewayAttr("1.2.3.4")), hop()...))),
+		route("100.201.0.0", 16, 254, routeAttr(syscall.RTA_MULTIPATH,
+			append(hop(), hop(gatewayAttr("1.2.3.4"))...))),
 		// LOCAL AND BROADCAST, and an IPv6 route.
 		routeMessage(syscall.RTM_NEWROUTE, 0, syscall.AF_INET, 32, 255, syscall.RTN_LOCAL,
 			routeAttr(syscall.RTA_DST, []byte{192, 168, 1, 7})),
@@ -113,7 +115,7 @@ func TestTheHostsLinkRoutesAreItsRoutesWithNoGatewayInEveryTable(t *testing.T) {
 
 	want := []netip.Prefix{
 		netip.MustParsePrefix("192.168.1.0/24"), netip.MustParsePrefix("45.12.7.128/26"),
-		netip.MustParsePrefix("100.200.0.0/16"),
+		netip.MustParsePrefix("100.200.0.0/16"), netip.MustParsePrefix("100.201.0.0/16"),
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("the link routes read as %v, want %v", got, want)

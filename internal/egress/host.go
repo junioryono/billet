@@ -35,9 +35,11 @@ const (
 	// no file: the guest stays closed, and is said to. Schema 2 added a gateway and
 	// an upstream of the attachment's own, and schema 1 still reads (readFile).
 	recordSchema = 2
-	// publicSchema is recordSchema with public (#1320), written only for a public guest, so
-	// a node rolled back to a billet that cannot read it keeps that guest closed rather than
-	// putting back a list of nothing, and every other guest's file still reads there.
+	// publicSchema is recordSchema with public and deny (#1320), written only for a guest that
+	// has either, so every other guest's file still reads on an older billet. One rolled back
+	// below it cannot read this file and leaves that guest's rules as they stand, a full one's
+	// still reaching every public address, which is why such a workspace is removed before a
+	// rollback (docs/operating/workspaces.md).
 	publicSchema = 3
 	// maxRecordBytes bounds reading a file this package writes.
 	maxRecordBytes = 1 << 20
@@ -117,6 +119,9 @@ type attached struct {
 	// (binding.derived), which a sweep compares with the host's networks as they are now
 	// (#1320). Read and written under the lifecycle lock.
 	applied string
+	// closedByUs says its rules are a drop this process wrote (closeLive), which a reinstall
+	// replaces without reporting them as removed by something else. Under the lifecycle lock.
+	closedByUs bool
 	// installed is the binding its rules were last written from, which only says what the rules
 	// in force should count while the host's networks cannot be read; nothing is written from
 	// it. Under the lifecycle lock.
@@ -1280,7 +1285,7 @@ func (h *Host) install(ctx context.Context, a *attached, b binding) error {
 		return err
 	}
 
-	a.applied, a.installed = b.derived(), b
+	a.applied, a.installed, a.closedByUs = b.derived(), b, false
 
 	return nil
 }
@@ -1290,7 +1295,7 @@ func (h *Host) install(ctx context.Context, a *attached, b binding) error {
 // past a caller's cancellation, bounded. The live entry owns it, so its detach takes it off, and
 // the next sweep that can write the guest's rules puts them back over it.
 func (h *Host) closeLive(ctx context.Context, a *attached, why error) {
-	a.applied = ""
+	a.applied, a.closedByUs = "", true
 
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeLostBound)
 	defer cancel()
@@ -1501,11 +1506,15 @@ func (h *Host) readRules(ctx context.Context) (heldRules, error) {
 // for again, which closes rather than opens. THE JOB'S REPORT SAYS SO FIRST: this has found
 // it ran open, whether or not the repair works.
 func (h *Host) reinstall(ctx context.Context, a *attached, local hostNets) {
-	h.log.Error("a running guest has lost its network rules, so a listed one has been running open and an open "+
-		"routed one resolving nothing; they are being put back. Something other than billet removed them: `nft "+
-		"flush ruleset`, or a firewall service that does", "guest", a.Key, "listed", a.listed)
+	// RULES THIS PROCESS CLOSED ARE PUT BACK AS THEY WERE MEANT, never as rules something else
+	// removed: the guest was closed, not open, meanwhile.
+	if !a.closedByUs {
+		h.log.Error("a running guest has lost its network rules, so a listed one has been running open and an "+
+			"open routed one resolving nothing; they are being put back. Something other than billet removed "+
+			"them: `nft flush ruleset`, or a firewall service that does", "guest", a.Key, "listed", a.listed)
 
-	a.rec.incomplete()
+		a.rec.incomplete()
+	}
 
 	if !a.storageOff {
 		a.storageOff = !h.storageHolds(ctx, a.Key, a.Kind, a.policy.Storage(), a.gateway.Masked())

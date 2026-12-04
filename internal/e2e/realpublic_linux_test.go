@@ -138,7 +138,7 @@ func newRealWorkspaceStack(t *testing.T, env realWorkspaceHost, network *config.
 
 	request.Image, request.VCPU, request.Memory, request.RequestedBy = env.image, 2, config.GiB, "e2e"
 
-	g, err := r.s.scheduler.Workspaces().BuildGolden(t.Context(), request, "")
+	g, err := r.s.scheduler.Workspaces().BuildGolden(t.Context(), request, workspacectl.DeclarationRead{})
 	if err != nil {
 		t.Fatalf("BuildGolden: %v", err)
 	}

@@ -107,14 +107,6 @@ func (n *WorkspaceNetwork) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
-// CheckWorkspaceNetwork refuses an allowlist or preview ports admitted now as a
-// workspace's (the configuration's, a request's, a golden's declared default) that its
-// node could not apply with its coding agents' hosts: CheckWorkspaceNetworkWithin at
-// MaxWorkspaceEgressEntries, the rest of a node's MaxEgressEntries kept for those hosts.
-func CheckWorkspaceNetwork(where string, allow []string, ports []uint16) []error {
-	return CheckWorkspaceNetworkWithin(where, allow, ports, MaxWorkspaceEgressEntries)
-}
-
 // CheckWorkspaceNetworkWithin refuses an allowlist or preview ports a workspace's node
 // could not apply: an entry ParseEgressEntry refuses, more than bound entries, an entry
 // twice, or a preview port that is zero, repeated or past MaxPreviewPorts. where names the

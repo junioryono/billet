@@ -1395,7 +1395,8 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return matches && c.runs && c.suspends && n.wire >= SuspendsWireVersion && n.name == gen.Node &&
+				return matches && c.runs && c.suspends && n.wire >= max(SuspendsWireVersion, WorkspaceWireVersion) &&
+					n.name == gen.Node &&
 					n.provider == golden.Provider && c.store == gen.StoreID
 			})
 		if err != nil {

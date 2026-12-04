@@ -98,7 +98,12 @@ func egressHarness(t *testing.T, k *egressKernel, opts ...egress.Option) (*harne
 
 	// THE EXCLUSION A FILE OF ITS OWN, never the host's namespace's under /run/billet/locks,
 	// and no device holding any interface.
+	// THE HOST'S NETWORKS FIXED, never the machine's own, which a test's options replace.
 	host := egress.NewHost(t.TempDir(), slog.Default(), append([]egress.Option{egress.WithRunner(k.run),
+		egress.WithLocalAddresses(func() ([]netip.Prefix, error) {
+			return []netip.Prefix{netip.MustParsePrefix("10.200.0.5/24")}, nil
+		}),
+		egress.WithLinkRoutes(func() ([]netip.Prefix, error) { return nil, nil }),
 		egress.WithExclusionFile(filepath.Join(t.TempDir(), "egress.lock")),
 		egress.WithLinkProbe(func(string) (bool, error) { return false, nil }),
 		egress.WithConnectionForget(func(uint32) error { return nil }),

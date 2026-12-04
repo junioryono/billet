@@ -32,6 +32,7 @@ func heldToTheWorkspacesWire(t *testing.T, network workspace.Network) {
 	ctx := t.Context()
 
 	a, epoch := newWorkspaceAllocator(t)
+	keyed(t, a) // a deployment that suspends has a sealing key (#514)
 	g := publishedGolden(t, a, epoch)
 
 	at := func(version int) {

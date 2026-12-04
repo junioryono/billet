@@ -527,7 +527,7 @@ func TestAGoldensLevelIsAdmittedAndRecorded(t *testing.T) {
 
 	limited := newNetworkHarness(t, ceiling)
 
-	if _, err := AdmitGoldenBuild(t.Context(), limited.cfg, limited.access, build, ""); !errors.Is(err,
+	if _, err := AdmitGoldenBuild(t.Context(), limited.cfg, limited.access, build, DeclarationRead{}); !errors.Is(err,
 		alloc.ErrWorkspaceRefused) || !strings.Contains(err.Error(), "reaches further than") {
 		t.Errorf("a full golden under a limited configuration answered %v, want refused", err)
 	}
@@ -539,7 +539,7 @@ func TestAGoldensLevelIsAdmittedAndRecorded(t *testing.T) {
 	h := newNetworkHarness(t, ceiling)
 	h.cfg.Network.Level = config.EgressFull
 
-	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, build, "")
+	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, build, DeclarationRead{})
 	if err != nil {
 		t.Fatalf("a full golden under a full configuration: %v", err)
 	}
@@ -552,5 +552,35 @@ func TestAGoldensLevelIsAdmittedAndRecorded(t *testing.T) {
 	if got, err := workspace.ParseNetwork(g.Network); err != nil || got.Level != config.EgressFull ||
 		len(got.Allow) != 0 {
 		t.Errorf("the golden recorded %+v (%v), want its level full", got, err)
+	}
+}
+
+// A BUILD UNDER A FULL CEILING NAMES NO NETWORK EVERY WORKSPACE IS REFUSED (#1320): its tap is a
+// bridge guest's, which no deny list or host-network refusal reaches, so a prefix the deny list
+// or an internal range overlaps is refused at admission, and one apart from both is not.
+func TestABuildUnderAFullCeilingNamesNoRefusedNetwork(t *testing.T) {
+	t.Parallel()
+
+	full := workspace.Network{Level: config.EgressFull}
+	deny := []string{"203.0.113.7/32"}
+
+	for egress, want := range map[string]string{
+		"203.0.113.0/24": "overlaps 203.0.113.7/32",
+		"10.9.0.0/16":    "overlaps 10.0.0.0/8",
+		"0.0.0.0/1":      "overlaps 10.0.0.0/8",
+	} {
+		if err := buildWithinRefusals([]string{egress}, full, deny); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("a build naming %s under a full ceiling answered %v, want refused saying %q", egress, err, want)
+		}
+	}
+
+	if err := buildWithinRefusals([]string{"198.18.0.0/24", "registry.npmjs.org"}, full, deny); err != nil {
+		t.Errorf("a build naming nothing refused answered %v", err)
+	}
+
+	// UNDER A LIMITED CEILING its list is held entry by entry to the operator's, as before.
+	if err := buildWithinRefusals([]string{"203.0.113.0/24"}, workspace.Network{Level: config.EgressLimited},
+		deny); err != nil {
+		t.Errorf("a build under a limited ceiling answered %v, want it left to its ceiling's list", err)
 	}
 }

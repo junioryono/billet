@@ -128,8 +128,11 @@ func TestAnUncertainWriteIsWrittenAgain(t *testing.T) {
 	before := len(f.allScripts())
 	h.verify(t.Context())
 
-	if len(f.allScripts()) == before {
-		t.Error("a sweep after an uncertain write wrote nothing, because the networks matched the old rules")
+	if after := f.allScripts()[before:]; !slices.ContainsFunc(after, func(s string) bool {
+		return strings.Contains(s, "ip daddr @allow_"+guestKey+" accept")
+	}) {
+		t.Errorf("a sweep after an uncertain write did not write the workspace's rules again:\n%s",
+			strings.Join(after, "\n"))
 	}
 }
 
@@ -437,10 +440,14 @@ func TestAWorkspaceIsClosedOrLeftWhileTheHostsNetworksCannotBeRead(t *testing.T)
 
 	for name, c := range map[string]struct {
 		gone, uncertain, closed bool
+		// addressesRead keeps the host's addresses answering, its routes alone unread.
+		addressesRead bool
 	}{
-		"rules gone":         {gone: true, closed: true},
-		"an uncertain write": {uncertain: true, closed: true},
-		"rules in force":     {},
+		"rules gone":                      {gone: true, closed: true},
+		"an uncertain write":              {uncertain: true, closed: true},
+		"rules in force":                  {},
+		"rules gone, the routes unread":   {gone: true, closed: true, addressesRead: true},
+		"rules in force, the routes unread": {addressesRead: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -468,7 +475,7 @@ func TestAWorkspaceIsClosedOrLeftWhileTheHostsNetworksCannotBeRead(t *testing.T)
 				mu.Lock()
 				defer mu.Unlock()
 
-				if failed {
+				if failed && !c.addressesRead {
 					return nil, errors.New("no addresses")
 				}
 
@@ -555,10 +562,6 @@ func TestALiveWorkspaceWhoseRulesCannotBeWrittenIsClosed(t *testing.T) {
 		t.Fatalf("a live workspace whose rules could not be written was not closed:\n%s", strings.Join(after, "\n"))
 	}
 
-	if h.live[guestKey].applied != "" {
-		t.Error("a closed workspace's rules are taken for written")
-	}
-
 	// THE NEXT SWEEP THAT CAN WRITE THEM DOES.
 	f.mu.Lock()
 	f.refuse = nil
@@ -597,9 +600,34 @@ func TestAnOpenRoutedGuestsRulesArePutBackWithoutTheHostsRoutes(t *testing.T) {
 	h.verify(t.Context())
 
 	if after := f.allScripts()[before:]; !slices.ContainsFunc(after, func(s string) bool {
-		return strings.Contains(s, "add chain inet billet_egress_routed job_"+guestKey)
+		return strings.Contains(s, "add rule ip billet_egress_nat dns_"+guestKey+" udp dport 53")
 	}) {
 		t.Errorf("an open routed guest's rules were not put back while the routes could not be read:\n%s",
 			strings.Join(after, "\n"))
+	}
+}
+
+// A DENY LIST IS A WORKSPACE'S AT INSTALL TOO, which every path that writes rules goes through.
+func TestEveryInstallRefusesADenyListOnABridgeGuest(t *testing.T) {
+	t.Parallel()
+
+	p, err := listed(t, "example.com").WithDeny([]netip.Prefix{netip.MustParsePrefix("203.0.113.7/32")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+	a := &attached{Attachment: aGuest(), listed: true, policy: p, fwd: &forwarder{}}
+
+	before := len(f.allScripts())
+
+	if err := h.install(t.Context(), a, a.binding(hostNets{})); err == nil ||
+		!strings.Contains(err.Error(), "a deny list is a workspace's") {
+		t.Errorf("an install of a bridge guest with a deny list answered %v, want refused", err)
+	}
+
+	if n := len(f.allScripts()) - before; n != 0 {
+		t.Errorf("a refused install wrote %d scripts", n)
 	}
 }

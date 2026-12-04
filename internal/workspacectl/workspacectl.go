@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"io"
 	"log/slog"
 	"slices"
@@ -27,6 +28,7 @@ import (
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/workspace"
+	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 // Wire is the node wire as the controller uses it.
@@ -445,6 +447,59 @@ func configuredHome(h *config.HomesConfig) string {
 // conversation was on from VersionWorkspaceClone, without which it would resume beside
 // nothing of its repository.
 const ResumeWire = max(nodeapi.VersionHomes, nodeapi.VersionWorkspaceClone)
+
+// buildWithinRefusals refuses a build's egress, under a full ceiling, that names a network
+// every workspace is refused (#1320): a build's tap is a bridge guest's, which neither the
+// deny list nor a workspace's refusal of the host's networks reaches, and a full ceiling holds
+// no list to hold it entry by entry to. A prefix an internal range or the deny list overlaps
+// is refused; a name resolves on the node, beyond what this sees, and a build's own level and
+// refusals are #1454's.
+func buildWithinRefusals(egress []string, configured workspace.Network, deny []string) error {
+	if configured.Level.Effective() != config.EgressFull {
+		return nil
+	}
+
+	denied := make([]netip.Prefix, 0, len(deny))
+
+	for _, raw := range deny {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return fmt.Errorf("server.workspaces.network.egress.deny's %q is not a network", raw)
+		}
+
+		denied = append(denied, p)
+	}
+
+	refused, err := workspacenet.RefusedRanges(nil, denied)
+	if err != nil {
+		return err
+	}
+
+	for _, raw := range egress {
+		e, err := config.ParseEgressEntry(raw)
+		if err != nil || !e.Prefix.IsValid() {
+			continue
+		}
+
+		for _, r := range refused {
+			if r.Overlaps(e.Prefix) {
+				return fmt.Errorf("%s overlaps %s, which every workspace is refused", e.Prefix, r)
+			}
+		}
+	}
+
+	return nil
+}
+
+// deniedOf is cfg's server.workspaces.network.egress.deny, none for a configuration with no
+// network.
+func deniedOf(cfg *config.WorkspacesConfig) []string {
+	if cfg == nil || cfg.Network == nil {
+		return nil
+	}
+
+	return cfg.Network.Deny
+}
 
 // denied is server.workspaces.network.egress.deny, none for a controller with no network.
 func (c *Requests) denied() []string {
@@ -1294,6 +1349,11 @@ func admitDeclaration(ctx context.Context, cfg *config.WorkspacesConfig, access 
 	}
 
 	if err := (workspace.Network{Allow: slices.Clone(spec.Build.Egress)}).Within(configured); err != nil {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's build.egress: %w", alloc.ErrWorkspaceRefused,
+			req.Scope, err)
+	}
+
+	if err := buildWithinRefusals(spec.Build.Egress, configured, deniedOf(cfg)); err != nil {
 		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's build.egress: %w", alloc.ErrWorkspaceRefused,
 			req.Scope, err)
 	}

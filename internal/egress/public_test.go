@@ -324,18 +324,18 @@ func TestAPublicGuestsRecordIsReadStrictly(t *testing.T) {
 	}
 
 	// TWICE, OR SPELLED IN ANOTHER CASE: encoding/json takes the last of two, and any case.
-	for name, edit := range map[string]string{
-		"twice":        `"public":true,"listed":true`,
-		"a null":       `"public":true,"deny":null`,
-		"another case": `"Public":true`,
+	for name, c := range map[string]struct{ edit, want string }{
+		"twice":        {`"public":true,"listed":true`, `names "listed" twice`},
+		"a null":       {`"public":true,"deny":null`, `names "deny" as null`},
+		"another case": {`"Public":true`, `a field "Public" it does not have`},
 	} {
-		bad := strings.Replace(string(encode(good)), `"public":true`, edit, 1)
+		bad := strings.Replace(string(encode(good)), `"public":true`, c.edit, 1)
 		if bad == string(encode(good)) {
 			t.Fatalf("%s: the record has changed, so this edit tests nothing", name)
 		}
 
-		if _, err := parseRecord([]byte(bad), guestKey); err == nil {
-			t.Errorf("%s: a schema 3 record was read", name)
+		if _, err := parseRecord([]byte(bad), guestKey); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: a schema 3 record answered %v, want refused saying %q", name, err, c.want)
 		}
 	}
 
