@@ -2000,6 +2000,8 @@ func disruptionFor(reason string, started bool) (Disruption, bool) {
 		return DisruptionHeldPastLimit, true
 	case RootPoolFullReason:
 		return DisruptionRootPoolFull, true
+	case EgressUnrestoredReason:
+		return DisruptionEgressUnrestored, true
 	default:
 		return DisruptionReclaimed, true
 	}

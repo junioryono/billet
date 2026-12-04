@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -549,8 +550,9 @@ func quarantineScript(key string, mark uint32) string {
 	return s.String()
 }
 
-// closedScript gives a guest nothing but ARP, for one whose rules have gone and whose policy
-// nothing can read: it cannot be given its list back, and must not run open.
+// closedScript gives a guest nothing but ARP, for one whose rules this process cannot serve
+// (#1450): it needs no mark, no policy and none of the host's networks, so nothing a restore
+// lacked stops it, and heldRules.closes proves it by its verdicts.
 func closedScript(key, iface string, kind Kind) string {
 	var s strings.Builder
 
@@ -784,6 +786,10 @@ func parseDeniedSet(out []byte) ([]Denied, error) {
 type ruleTable struct {
 	// rules counts the rules in each chain.
 	rules map[string]int
+	// exprs is each chain's rules' statements, in the chain's order, as nft listed them.
+	exprs map[string][]json.RawMessage
+	// hooks is the hook each base chain is on.
+	hooks map[string]string
 	// maps is each verdict map, element by the raw JSON of its key to the chain it jumps to.
 	maps map[string]map[string]string
 	// sets is each set's elements, by their raw JSON.
@@ -792,7 +798,10 @@ type ruleTable struct {
 
 // parseRuleTable reads a listing of one table. A table that is not there holds nothing.
 func parseRuleTable(out []byte) (ruleTable, error) {
-	t := ruleTable{rules: map[string]int{}, maps: map[string]map[string]string{}, sets: map[string][]string{}}
+	t := ruleTable{
+		rules: map[string]int{}, exprs: map[string][]json.RawMessage{}, hooks: map[string]string{},
+		maps: map[string]map[string]string{}, sets: map[string][]string{},
+	}
 
 	var doc nftDocument
 	if err := json.Unmarshal(out, &doc); err != nil {
@@ -802,13 +811,29 @@ func parseRuleTable(out []byte) (ruleTable, error) {
 	for _, entry := range doc.Nftables {
 		if raw, ok := entry["rule"]; ok {
 			var r struct {
-				Chain string `json:"chain"`
+				Chain string          `json:"chain"`
+				Expr  json.RawMessage `json:"expr"`
 			}
 			if err := json.Unmarshal(raw, &r); err != nil {
 				return t, fmt.Errorf("egress: a rule in nft's listing: %w", err)
 			}
 
 			t.rules[r.Chain]++
+			t.exprs[r.Chain] = append(t.exprs[r.Chain], r.Expr)
+		}
+
+		if raw, ok := entry["chain"]; ok {
+			var c struct {
+				Name string `json:"name"`
+				Hook string `json:"hook"`
+			}
+			if err := json.Unmarshal(raw, &c); err != nil {
+				return t, fmt.Errorf("egress: a chain in nft's listing: %w", err)
+			}
+
+			if c.Hook != "" {
+				t.hooks[c.Name] = c.Hook
+			}
 		}
 
 		if raw, ok := entry["map"]; ok {
@@ -890,28 +915,67 @@ func (h heldRules) enforces(b binding) bool {
 	return own && guests.maps["ports"][name] == "fwd_"+b.key && slices.Contains(h.routed.sets["bridge_ports"], name)
 }
 
-// keepsOff answers whether a guest no resolver here serves is still kept from everything
-// a resolver would have judged: its chain is reached, its DNS goes nowhere, a connection it
-// holds goes no further, and its port is refused at the IP layer.
-func (h heldRules) keepsOff(key, iface string, kind Kind, mark uint32) bool {
+// The statements closedScript and baseScript write that a closed guest rests on, as nft 1.0.9
+// lists them on kernel 7.0 (testdata/closed-tables.json, measured 2026-12-04).
+var (
+	exprDispatch = mustExpr(`[{"vmap": {"key": {"meta": {"key": "iifname"}}, "data": "@guests"}}]`)
+	exprARP      = mustExpr(`[{"match": {"op": "==", "left": {"payload": {"protocol": "ether", "field": "type"}}, ` +
+		`"right": "arp"}}, {"accept": null}]`)
+	exprDrop   = mustExpr(`[{"drop": null}]`)
+	exprPortL3 = mustExpr(`[{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "@bridge_ports"}}, ` +
+		`{"drop": null}]`)
+)
+
+func mustExpr(raw string) any {
+	var v any
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		panic(err)
+	}
+
+	return v
+}
+
+// chainIs answers whether a chain's rules are exactly want, in order, statement by statement.
+func (t ruleTable) chainIs(chain string, want ...any) bool {
+	rules := t.exprs[chain]
+	if len(rules) != len(want) {
+		return false
+	}
+
+	for i, raw := range rules {
+		var got any
+		if err := json.Unmarshal(raw, &got); err != nil || !reflect.DeepEqual(got, want[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// closes answers whether these tables prove a guest of key on iface reaches nothing but what
+// closedScript leaves it (#1450): its table's prerouting hook dispatches by interface as
+// baseScript writes it, iface's element jumps to key's job chain, and that chain is exactly
+// closedScript's, ending in a drop with nothing beside it; a bridge port is also refused at the
+// IP layer. ANY OTHER SHAPE IS NOT PROVED, a rule rewritten by hand among them, and an open
+// routed guest's chain, which is one rule too.
+func (h heldRules) closes(key, iface string, kind Kind) bool {
 	guests := h.of(kind.table())
-	name, number := fmt.Sprintf("%q", iface), strconv.FormatUint(uint64(mark), 10)
+	name := fmt.Sprintf("%q", iface)
 
-	held := guests.rules["prerouting"] > 0 && guests.maps["guests"][name] == "job_"+key && guests.rules["job_"+key] > 0 &&
-		h.nat.rules["prerouting"] > 0 && h.nat.maps["jobs"][number] == "dns_"+key && h.nat.rules["dns_"+key] > 0 &&
-		h.nat.rules["own"] > 0 && h.nat.maps["owners"][number] == "own_"+key && h.nat.rules["own_"+key] > 0
+	chain := []any{exprDrop}
+	if kind == BridgePort {
+		chain = []any{exprARP, exprDrop}
+	}
 
-	// EITHER IT WAS CLOSED, OR ITS LIST'S CHAIN STILL ENDS IN A REFUSAL: emptied, what that chain
-	// sends to it falls through to accept.
-	closedRules := workspacenet.ScriptRules(closedScript(key, iface, kind))
-	closed := guests.rules["job_"+key] == closedRules[kind.table()+" job_"+key]
-	held = held && (closed || guests.rules["deny_"+key] > 0)
+	held := guests.hooks["prerouting"] == "prerouting" && guests.chainIs("prerouting", exprDispatch) &&
+		guests.maps["guests"][name] == "job_"+key && guests.chainIs("job_"+key, chain...)
 
 	if kind != BridgePort {
 		return held
 	}
 
-	return held && h.routed.rules["port_l3"] > 0 && slices.Contains(h.routed.sets["bridge_ports"], name)
+	return held && h.routed.hooks["port_l3"] == "prerouting" && h.routed.chainIs("port_l3", exprPortL3) &&
+		slices.Contains(h.routed.sets["bridge_ports"], name)
 }
 
 // mapElement is one element of a verdict map: a key and the chain it jumps to.

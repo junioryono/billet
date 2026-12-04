@@ -1675,8 +1675,12 @@ func TestAGuestWhoseAdoptionFailedIsStillReported(t *testing.T) {
 
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	// ITS REDIRECT NAMES A PORT NOTHING HOLDS, WHICH THE KERNEL CAN GIVE THE NEXT GUEST'S RESOLVER.
-	scriptWith(t, f, "add rule ip billet_egress_nat dns_"+guestKey+" drop")
+	// LOST, CLOSED WHOLE: nothing here can serve it (#1450).
+	if a := h.live[guestKey]; a == nil || !a.lost {
+		t.Fatalf("a list whose adoption failed is not lost: %+v", a)
+	}
+
+	scriptWith(t, f, "add rule bridge billet_egress job_"+guestKey+" drop")
 
 	h.Detach(t.Context(), guestKey)
 
@@ -1718,9 +1722,10 @@ func TestARemovalThatStoppedHalfwayKnowsWhatItWasRemoving(t *testing.T) {
 	}
 }
 
-// A RUNNING GUEST WHOSE FILE CANNOT BE READ AND WHOSE RULES HOLD A LIST SENDS ITS DNS NOWHERE: nothing
-// here can serve it, and the port it names can come to be another guest's resolver.
-func TestAListNobodyCanReadSendsItsDNSNowhere(t *testing.T) {
+// A RUNNING GUEST WHOSE FILE CANNOT BE READ AND WHOSE RULES HOLD A LIST IS CLOSED WHOLE (#1450):
+// nothing here can serve it, and its rules' DNS redirect names a port that can come to be another
+// guest's resolver, which its chain's drop keeps it from before any redirect.
+func TestAListNobodyCanReadIsClosedWhole(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeNft()
@@ -1731,13 +1736,10 @@ func TestAListNobodyCanReadSendsItsDNSNowhere(t *testing.T) {
 	h.Prepare(t.Context())
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	scriptWith(t, f, "flush chain ip billet_egress_nat dns_"+guestKey+"\nadd rule ip billet_egress_nat dns_"+guestKey+" drop")
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if !slices.Contains(f.forgotten, uint32(0xb1e70009)) {
-		t.Fatalf("its connections, which keep the old translation, were not deleted: %v", f.forgotten)
+	script := scriptWith(t, f, "flush chain bridge billet_egress job_"+guestKey+"\nadd rule bridge billet_egress job_"+
+		guestKey+" ether type arp accept\nadd rule bridge billet_egress job_"+guestKey+" drop")
+	if strings.Contains(script, "redirect") {
+		t.Fatalf("a guest nothing can serve was given a resolver:\n%s", script)
 	}
 }
 
@@ -1770,8 +1772,9 @@ func TestARestoreThatFailsIsTriedAgainAtTheNextRecovery(t *testing.T) {
 		t.Fatalf("a failed restore removed the only record of a running guest's list: %v", err)
 	}
 
-	if h.live[guestKey] != nil {
-		t.Fatal("rules that did not go in are on the books")
+	// LOST, AND OWNED THAT WAY, never served from rules that did not go in (#1450).
+	if a := h.live[guestKey]; a == nil || !a.lost || a.fwd != nil {
+		t.Fatalf("rules that did not go in are served, or the guest is not owned: %+v", a)
 	}
 
 	f.mu.Lock()
@@ -1790,7 +1793,7 @@ func TestARestoreThatFailsIsTriedAgainAtTheNextRecovery(t *testing.T) {
 
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	if h.live[guestKey] == nil {
+	if a := h.live[guestKey]; a == nil || a.lost || a.fwd == nil {
 		t.Fatal("the next recovery did not try again")
 	}
 
@@ -2244,13 +2247,9 @@ func TestAQuarantineWithNoMarkClosesTheGuestsChain(t *testing.T) {
 	h.Prepare(t.Context())
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	script := scriptWith(t, f, "add rule ip billet_egress_nat dns_"+guestKey+" drop")
-	if !strings.Contains(script, "add rule bridge billet_egress job_"+guestKey+" drop") {
-		t.Fatalf("its chain goes on marking DNS with a mark nothing redirects:\n%s", script)
-	}
-
-	if strings.Contains(script, "{ 0x0 ") {
-		t.Fatalf("rules keyed on no mark:\n%s", script)
+	script := scriptWith(t, f, "add rule bridge billet_egress job_"+guestKey+" drop")
+	if strings.Contains(script, "{ 0x0 ") || strings.Contains(script, "add element ip billet_egress_nat") {
+		t.Fatalf("its drop needed a mark, or keys rules on none:\n%s", script)
 	}
 }
 
@@ -2287,19 +2286,20 @@ func TestARestoreDoesNotForgetAnotherGuestsConnections(t *testing.T) {
 	}
 }
 
-// A QUARANTINE COVERS WHAT THE REDIRECT CANNOT: a connection the guest already holds skips the nat
-// chain, so the owner's chain, which sees every packet, is what stops it.
+// A QUARANTINE COVERS WHAT THE REDIRECT CANNOT: a connection an open routed guest already holds skips
+// the nat chain, so the owner's chain, which sees every packet, is what stops it.
 func TestAQuarantineHoldsWithoutTheTrackerDeleting(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeNft()
-	f.denyHeld = true
-	aFoundGuest(f, 0xb1e70009)
 
 	h := aHost(t, f)
 	h.forget = func(uint32) error { return errors.New("the tracker refused") }
 	h.Prepare(t.Context())
-	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	// AN OPEN ROUTED GUEST, A BROWSER SESSION, IS THE ONE QUARANTINED: a list nothing serves is lost.
+	h.quarantine(t.Context(), &attached{Attachment: Attachment{Key: guestKey, Interface: "bw-3", Kind: Routed},
+		mark: 0xb1e70009})
 
 	script := scriptWith(t, f, "add rule ip billet_egress_nat own_"+guestKey+" drop")
 	for _, want := range []string{
@@ -2333,52 +2333,11 @@ func TestAGuestWithAnUnreadableListIsClosedOffWhenItsRulesGo(t *testing.T) {
 
 	script := scriptWith(t, f, "add rule bridge billet_egress job_"+guestKey+" drop")
 	for _, want := range []string{
-		"add rule ip billet_egress_nat dns_" + guestKey + " drop", "add rule ip billet_egress_nat own_" + guestKey + " drop",
+		`add element bridge billet_egress guests { "` + guestTap + `" : jump job_` + guestKey + ` }`,
 		`add element inet billet_egress_routed bridge_ports { "` + guestTap + `" }`, "add table bridge billet_egress",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("closed off without %q:\n%s", want, script)
-		}
-	}
-}
-
-// A CHAIN THAT IS REACHED IS NOT A GUEST KEPT OFF: with the nat table gone its DNS reaches dnsmasq through
-// a job chain that is whole. RULES THAT HOLD ARE LEFT ALONE.
-func TestAGuestKeptOffIsCheckedInEveryPart(t *testing.T) {
-	t.Parallel()
-
-	const mark = uint32(0xb1e70009)
-
-	read := func(call, without string) ruleTable {
-		entries := slices.DeleteFunc(enforcingEntries(call, mark), func(e string) bool {
-			return without != "" && strings.Contains(e, without)
-		})
-
-		table, err := parseRuleTable([]byte(`{"nftables":[` + strings.Join(entries, ",") + `]}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		return table
-	}
-
-	holds := func(without string) bool {
-		held := heldRules{bridge: read("bridge billet_egress", without), routed: read("inet billet_egress_routed", without),
-			nat: read("ip billet_egress_nat", without)}
-
-		return held.keepsOff(guestKey, guestTap, BridgePort, mark)
-	}
-
-	if !holds("") {
-		t.Fatal("whole rules read as not keeping it off")
-	}
-
-	for _, part := range []string{
-		`"name":"jobs"`, `"name":"owners"`, `"chain":"dns_` + guestKey, `"chain":"own_` + guestKey, `"name":"bridge_ports"`,
-		`"chain":"port_l3"`, `"name":"guests"`, `"chain":"job_` + guestKey, `"chain":"deny_` + guestKey,
-	} {
-		if holds(part) {
-			t.Errorf("rules without %s read as keeping it off", part)
 		}
 	}
 }
@@ -2412,8 +2371,12 @@ func TestAnUnreadableFileBehindNoDenyChainIsKept(t *testing.T) {
 		}
 	}
 
-	// ITS REDIRECT NAMES A PORT NOBODY HOLDS, WHICHEVER IT TURNS OUT TO BE.
-	scriptWith(t, f, "add rule ip billet_egress_nat dns_"+guestKey+" drop")
+	// CLOSED WHOLE, WHICHEVER IT TURNS OUT TO BE (#1450).
+	if a := h.live[guestKey]; a == nil || !a.lost || !a.unknown {
+		t.Fatalf("not lost as unknown: %+v", a)
+	}
+
+	scriptWith(t, f, "add rule bridge billet_egress job_"+guestKey+" drop")
 
 	// STILL ON THE BOOKS, SO ITS RULES COME OFF WHEN IT GOES: left, they refuse the next guest on its tap.
 	h.Detach(t.Context(), guestKey)
@@ -2579,14 +2542,14 @@ func TestADetachAskedAgainChangesNothing(t *testing.T) {
 	h.Prepare(t.Context())
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	if _, held := h.unrestored[guestKey]; !held {
-		t.Fatal("no mark was held for it, so this proves nothing")
+	if a := h.live[guestKey]; a == nil || !a.lost {
+		t.Fatal("it is not lost, so this proves nothing")
 	}
 
 	gone.Store(true)
 	h.Detach(t.Context(), guestKey)
 
-	if _, held := h.unrestored[guestKey]; held {
+	if a := h.live[guestKey]; a != nil {
 		t.Fatal("what was held for it stayed")
 	}
 
@@ -2598,7 +2561,7 @@ func TestADetachAskedAgainChangesNothing(t *testing.T) {
 }
 
 // A REPLACEMENT MARK IS NOT THE GUEST'S UNTIL ITS RULES COMMIT: what is left of them marks DNS with
-// another, and a quarantine under the new one would stop nothing, while the log said it had.
+// another, so a guest whose adoption failed is closed by a drop that needs none (#1450).
 func TestAFailedAdoptionUnderANewMarkClosesTheGuest(t *testing.T) {
 	t.Parallel()
 
@@ -2612,9 +2575,9 @@ func TestAFailedAdoptionUnderANewMarkClosesTheGuest(t *testing.T) {
 	h.locals = func() ([]netip.Prefix, error) { return nil, errors.New("no addresses") }
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	script := scriptWith(t, f, "add rule ip billet_egress_nat dns_"+guestKey+" drop")
-	if !strings.Contains(script, "add rule bridge billet_egress job_"+guestKey+" drop") {
-		t.Fatalf("its chain goes on marking DNS with a mark nothing redirects:\n%s", script)
+	script := scriptWith(t, f, "add rule bridge billet_egress job_"+guestKey+" drop")
+	if strings.Contains(script, "add element ip billet_egress_nat") {
+		t.Fatalf("its drop was written under a mark its rules do not carry:\n%s", script)
 	}
 }
 

@@ -1631,8 +1631,23 @@ func TestRealEgressMovesAHeldSocketAcrossAFlushAndARestart(t *testing.T) { //nol
 	n.mustBeRefused(realHardcode, 443)
 }
 
-// A GUEST NOTHING HERE CAN SERVE ASKS NOBODY: its redirect named a port this process does not hold.
-func TestRealEgressSendsAnUnservableGuestsDNSNowhere(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+// mustBeClosed holds a guest to reaching nothing: a connect to an address it reached before fails,
+// and its resolver answers nothing. Its chain's drop is silent, so the connect waits out its timeout.
+func (n *realNetwork) mustBeClosed(reached netip.Addr) {
+	n.t.Helper()
+
+	if err := n.connect(reached, 443); err == nil {
+		n.t.Fatalf("a closed guest connected to %s", reached)
+	}
+
+	if _, err := n.resolve("udp4", n.gateway, "allowed.test."); err == nil {
+		n.t.Fatal("a closed guest was answered")
+	}
+}
+
+// A GUEST NOTHING CAN SERVE IS CLOSED WHOLE (#1450): its record unreadable and its rules a list's,
+// it reaches nothing, not even what it reached before, and its rules come off at its detach.
+func TestRealEgressClosesAGuestWithAnUnreadableRecord(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
 	dropTables(t)
 
 	n := newRealNetwork(t, BridgePort)
@@ -1649,6 +1664,10 @@ func TestRealEgressSendsAnUnservableGuestsDNSNowhere(t *testing.T) { //nolint:pa
 		t.Fatal(err)
 	}
 
+	// REACHED BEFORE, so a failure below is the drop's.
+	n.mustResolve("udp4", "allowed.test.", dnsmessage.RCodeSuccess)
+	n.mustConnect(realAllowed, 443)
+
 	h.Close()
 
 	if err := os.WriteFile(filepath.Join(dir, a.Key+recordSuffix), []byte("not json"), 0o600); err != nil {
@@ -1658,31 +1677,119 @@ func TestRealEgressSendsAnUnservableGuestsDNSNowhere(t *testing.T) { //nolint:pa
 	next := realHost(t, dir)
 	next.Reconcile(t.Context(), map[string]bool{a.Key: true})
 
-	out, err := exec.CommandContext(t.Context(), "nft", "list", "chain", "ip", "billet_egress_nat", "dns_"+a.Key).CombinedOutput()
+	held, err := next.readRules(t.Context())
 	if err != nil {
-		t.Fatalf("%v: %s", err, out)
+		t.Fatal(err)
 	}
 
-	if strings.Contains(string(out), "redirect") || !strings.Contains(string(out), "drop") {
-		t.Fatalf("its redirect is still there:\n%s", out)
+	if !held.closes(a.Key, a.Interface, a.Kind) {
+		t.Fatal("the kernel's rules do not prove it closed")
 	}
 
-	out, err = exec.CommandContext(t.Context(), "nft", "list", "chain", "ip", "billet_egress_nat", "own_"+a.Key).CombinedOutput()
-	if err != nil {
-		t.Fatalf("%v: %s", err, out)
-	}
-
-	if !strings.Contains(string(out), "drop") || strings.Contains(string(out), "mark !=") {
-		t.Fatalf("a connection it holds would go on past the redirect:\n%s", out)
-	}
-
-	if _, err := n.resolve("udp4", n.gateway, "other.test."); err == nil {
-		t.Fatal("a guest nothing can serve was answered")
-	}
-
-	n.mustBeRefused(realHardcode, 443)
+	n.mustBeClosed(realAllowed)
 
 	next.Detach(t.Context(), a.Key)
+
+	out, err := exec.CommandContext(t.Context(), "nft", "list", "ruleset").CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+
+	if strings.Contains(string(out), a.Key) {
+		t.Fatalf("what is left of it after its detach:\n%s", out)
+	}
+}
+
+// A LISTED GUEST WHOSE RULES A FLUSH TOOK AND THAT CANNOT HAVE THEM BACK IS CLOSED (#1450), on either
+// kind of interface: open after the flush, it reaches nothing once the next process has tried, a CI
+// job's end is owed, and the kernel's verdicts prove the drop. ONCE IT HAS GONE its rules come off,
+// and its interface takes the next guest, which reaches what its own list says.
+func TestRealEgressClosesAGuestWhoseRulesCannotGoBack(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	for _, kind := range []Kind{BridgePort, Routed} {
+		t.Run(string(kind), func(t *testing.T) {
+			dropTables(t)
+
+			n := newRealNetwork(t, kind)
+			dir := t.TempDir()
+			h := realHost(t, dir)
+			a := realAttachment(n, kind)
+
+			p, err := Compile([]string{"allowed.test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := h.Attach(t.Context(), a, p); err != nil {
+				t.Fatal(err)
+			}
+
+			n.mustResolve("udp4", "allowed.test.", dnsmessage.RCodeSuccess)
+			n.mustConnect(realAllowed, 443)
+			n.mustBeRefused(realHardcode, 443)
+
+			h.Close()
+
+			for _, table := range []string{"bridge billet_egress", "inet billet_egress_routed", "ip billet_egress_nat"} {
+				sh(t, append([]string{"nft", "delete", "table"}, strings.Fields(table)...)...)
+			}
+
+			// OPEN NOW, OR NOTHING BELOW CLOSED ANYTHING.
+			n.mustConnect(realHardcode, 443)
+
+			// ITS GATEWAY CANNOT BE READ, SO ITS RULES CANNOT GO BACK.
+			next := realHost(t, dir)
+			next.addrOf = func(string) (netip.Prefix, error) { return netip.Prefix{}, errors.New("no such device") }
+
+			next.Reconcile(t.Context(), map[string]bool{a.Key: true})
+
+			held, err := next.readRules(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !held.closes(a.Key, a.Interface, a.Kind) {
+				t.Fatal("the kernel's rules do not prove it closed")
+			}
+
+			wantEnding := []string(nil)
+			if kind == BridgePort {
+				wantEnding = []string{a.Key}
+			}
+
+			if got := next.Ending(); !slices.Equal(got, wantEnding) {
+				t.Fatalf("Ending() = %v, want %v", got, wantEnding)
+			}
+
+			n.mustBeClosed(realHardcode)
+			n.mustBeClosed(realAllowed)
+
+			// GONE: its rules come off, and its interface is the next guest's.
+			next.Reconcile(t.Context(), map[string]bool{})
+
+			out, err := exec.CommandContext(t.Context(), "nft", "list", "ruleset").CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+
+			if strings.Contains(string(out), a.Key) {
+				t.Fatalf("what is left of it once it has gone:\n%s", out)
+			}
+
+			next.addrOf = InterfaceAddress
+
+			other := a
+			other.Key = "billet-real-next"
+
+			if err := next.Attach(t.Context(), other, p); err != nil {
+				t.Fatalf("the next guest on its interface: %v", err)
+			}
+
+			n.mustResolve("udp4", "allowed.test.", dnsmessage.RCodeSuccess)
+			n.mustConnect(realAllowed, 443)
+			n.mustBeRefused(realHardcode, 443)
+			next.Detach(t.Context(), other.Key)
+		})
+	}
 }
 
 // A CONNECTION IS ITS OWNER'S. A guest forging a neighbour's source address and port joins that

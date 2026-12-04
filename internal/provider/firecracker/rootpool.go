@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,25 +27,34 @@ var (
 	poolStopRepeat = 30 * time.Second
 )
 
-// poolStops is when each guest was last named for a full pool.
+// poolStops is when each guest was last named for a stop: a full pool's, or rules that could
+// not be put back.
 type poolStops struct {
 	mu   sync.Mutex
 	last map[string]time.Time
 }
 
-// NextInterruption names each guest whose root disk the disk marks as having lost
-// writes to a full pool, with lease.RootPoolFullReason, so the node stops it and
-// records the job disrupted (ADR-033); one still running poolStopRepeat after it was
-// named is named again, until it is gone.
+// NextInterruption names each guest the node must stop for a cause of this host's: one whose
+// root disk the disk marks as having lost writes to a full pool, with lease.RootPoolFullReason
+// (ADR-033), and one whose network allowlist's rules had gone and could not be put back, with
+// lease.EgressUnrestoredReason (#1450). The node stops it and records the job disrupted; one
+// still running poolStopRepeat after it was named is named again, until it is gone.
 //
 // A GUEST WHOSE WRITES FAIL MAY STILL REPORT SUCCESS: a guest's writes land in the
 // host's page cache first and the failure surfaces in the host's writeback, where
 // the guest never sees it, so billet ends every guest that was on the pool rather
-// than let a job pass on lost writes. A disk with no pool never answers: the call
-// waits for ctx.
+// than let a job pass on lost writes. SO MAY A JOB WHOSE LIST WAS NOT IN FORCE, which
+// may have reached anything meanwhile. A provider with neither a pool nor an egress
+// host never answers: the call waits for ctx.
 func (p *Provider) NextInterruption(ctx context.Context) (*provider.InterruptionNotice, error) {
-	watcher, ok := p.disk.(spaceWatcher)
-	if !ok {
+	watcher, watches := p.disk.(spaceWatcher)
+
+	endings := p.endingForStops
+	if endings == nil && p.egress != nil {
+		endings = p.egress.Ending
+	}
+
+	if !watches && endings == nil {
 		<-ctx.Done()
 
 		return nil, ctx.Err()
@@ -56,18 +66,26 @@ func (p *Provider) NextInterruption(ctx context.Context) (*provider.Interruption
 	}
 
 	for {
-		lost, err := watcher.LostWrites(ctx)
-		if err != nil {
-			return nil, err
+		var lost, ending []string
+
+		if watches {
+			var err error
+			if lost, err = watcher.LostWrites(ctx); err != nil {
+				return nil, err
+			}
 		}
 
-		if len(lost) > 0 {
+		if endings != nil {
+			ending = endings()
+		}
+
+		if len(lost)+len(ending) > 0 {
 			instances, err := list(ctx)
 			if err != nil {
 				return nil, err
 			}
 
-			if notice := p.poolStops.next(instances, lost, time.Now()); notice != nil {
+			if notice := p.poolStops.next(instances, lost, ending, time.Now()); notice != nil {
 				return notice, nil
 			}
 		}
@@ -83,9 +101,10 @@ func (p *Provider) NextInterruption(ctx context.Context) (*provider.Interruption
 	}
 }
 
-// next is a notice for the first listed guest whose root disk is lost and that was
-// not named within poolStopRepeat, forgetting the guests no longer listed, or nil.
-func (s *poolStops) next(instances []*Instance, lost []string, now time.Time) *provider.InterruptionNotice {
+// next is a notice for the first listed guest owed a stop, by its root disk's name (lost) or
+// its egress key (ending), that was not named within poolStopRepeat, forgetting the guests no
+// longer listed, or nil. A full pool is named first.
+func (s *poolStops) next(instances []*Instance, lost, ending []string, now time.Time) *provider.InterruptionNotice {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -104,24 +123,26 @@ func (s *poolStops) next(instances []*Instance, lost []string, now time.Time) *p
 		}
 	}
 
-	marked := map[string]bool{}
-	for _, name := range lost {
-		marked[name] = true
-	}
+	for _, cause := range []struct {
+		names          []string
+		action, reason string
+	}{
+		{lost, "root-pool-full", lease.RootPoolFullReason},
+		{ending, "egress-unrestored", lease.EgressUnrestoredReason},
+	} {
+		for _, inst := range instances {
+			if !slices.Contains(cause.names, inst.Name) {
+				continue
+			}
 
-	for _, inst := range instances {
-		if !marked[inst.Name] {
-			continue
+			if at, ok := s.last[inst.ID]; ok && now.Sub(at) < poolStopRepeat {
+				continue
+			}
+
+			s.last[inst.ID] = now
+
+			return &provider.InterruptionNotice{InstanceID: inst.ID, Action: cause.action, Reason: cause.reason}
 		}
-
-		if at, ok := s.last[inst.ID]; ok && now.Sub(at) < poolStopRepeat {
-			continue
-		}
-
-		s.last[inst.ID] = now
-
-		return &provider.InterruptionNotice{InstanceID: inst.ID, Action: "root-pool-full",
-			Reason: lease.RootPoolFullReason}
 	}
 
 	return nil

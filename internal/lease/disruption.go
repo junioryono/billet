@@ -44,6 +44,12 @@ const (
 	// disk can fill the pool alone, since a launch whose disk is larger than the
 	// pool's free data is refused, so the cause is the node's, not the job's.
 	DisruptionRootPoolFull Disruption = "root-pool-full"
+	// DisruptionEgressUnrestored means the node stopped the job because its network
+	// allowlist's rules had gone, removed by something other than billet, and could not be
+	// put back (#1450): a job whose list was not in force may have reached anything, so its
+	// result cannot be taken for a run under its list, and billet ends it rather than let it
+	// pass. Its rules were the node's to keep, so the cause is the node's, not the job's.
+	DisruptionEgressUnrestored Disruption = "egress-unrestored"
 )
 
 // RootPoolFullReason is the failure reason a node records for a job it stopped
@@ -51,6 +57,11 @@ const (
 // DisruptionRootPoolFull. A provider names it on an interruption notice, which is
 // why it lives here rather than in alloc.
 const RootPoolFullReason = "billet:root-pool-full"
+
+// EgressUnrestoredReason is the failure reason a node records for a job it stopped because
+// its network allowlist's rules had gone and could not be put back; alloc maps it to
+// DisruptionEgressUnrestored. A provider names it on an interruption notice.
+const EgressUnrestoredReason = "billet:egress-unrestored"
 
 // Valid reports whether this is a token billet may write.
 //
@@ -68,7 +79,7 @@ const RootPoolFullReason = "billet:root-pool-full"
 func (d Disruption) Valid() bool {
 	switch d {
 	case DisruptionNodeForgotten, DisruptionGuestAbsent, DisruptionReclaimed,
-		DisruptionHeldPastLimit, DisruptionRootPoolFull:
+		DisruptionHeldPastLimit, DisruptionRootPoolFull, DisruptionEgressUnrestored:
 		return true
 	}
 

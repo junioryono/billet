@@ -1240,8 +1240,8 @@ func TestUnknownRulesTakeAListsObjectsWithThemWhateverIsReported(t *testing.T) {
 	h.Prepare(t.Context())
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	if a := h.foundOnStart[guestKey]; a == nil || !a.unknown {
-		t.Fatalf("the guest whose file could not be read = %+v, want it found and unknown", a)
+	if a := h.live[guestKey]; a == nil || !a.lost || !a.unknown {
+		t.Fatalf("the guest whose file could not be read = %+v, want it lost and unknown", a)
 	}
 
 	h.Detach(t.Context(), guestKey)

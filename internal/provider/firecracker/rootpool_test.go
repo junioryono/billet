@@ -23,7 +23,7 @@ func TestAMarkedGuestIsNamedUntilItIsGone(t *testing.T) {
 
 	var named []string
 	for range 4 {
-		if n := s.next([]*Instance{a, b, c}, lost, now); n != nil {
+		if n := s.next([]*Instance{a, b, c}, lost, nil, now); n != nil {
 			if n.Reason != lease.RootPoolFullReason || n.Action != "root-pool-full" {
 				t.Errorf("a notice for %s carried %+v", n.InstanceID, n)
 			}
@@ -36,16 +36,80 @@ func TestAMarkedGuestIsNamedUntilItIsGone(t *testing.T) {
 		t.Fatalf("the marked guests were named %v, want each once within the repeat", named)
 	}
 
-	if n := s.next([]*Instance{a, b, c}, lost, now.Add(poolStopRepeat)); n == nil || n.InstanceID != "ia" {
+	if n := s.next([]*Instance{a, b, c}, lost, nil, now.Add(poolStopRepeat)); n == nil || n.InstanceID != "ia" {
 		t.Errorf("a marked guest still running after the repeat was not named again: %+v", n)
 	}
 
-	if n := s.next([]*Instance{c}, lost, now.Add(2*poolStopRepeat)); n != nil {
+	if n := s.next([]*Instance{c}, lost, nil, now.Add(2*poolStopRepeat)); n != nil {
 		t.Errorf("an unmarked guest was named: %+v", n)
 	}
 
-	if n := s.next([]*Instance{a}, lost, now.Add(2*poolStopRepeat)); n == nil || n.InstanceID != "ia" {
+	if n := s.next([]*Instance{a}, lost, nil, now.Add(2*poolStopRepeat)); n == nil || n.InstanceID != "ia" {
 		t.Errorf("a guest listed again after it went was not named at once: %+v", n)
+	}
+}
+
+// A CI JOB WHOSE RULES COULD NOT BE PUT BACK IS NAMED WITH ITS OWN REASON (#1450), AFTER A FULL POOL'S,
+// AND AGAIN WHILE IT RUNS; ONE THE EGRESS HOST DOES NOT NAME IS NEVER NAMED.
+func TestAGuestOwedAnEndForItsRulesIsNamed(t *testing.T) {
+	t.Parallel()
+
+	var s poolStops
+	a, b, c := &Instance{ID: "ia", Name: "billet-a"}, &Instance{ID: "ib", Name: "billet-b"}, &Instance{ID: "ic", Name: "billet-c"}
+	now := time.Unix(1_800_000_000, 0)
+
+	n := s.next([]*Instance{a, b, c}, []string{"billet-a"}, []string{"billet-b"}, now)
+	if n == nil || n.InstanceID != "ia" || n.Reason != lease.RootPoolFullReason {
+		t.Fatalf("first = %+v, want the full pool's guest", n)
+	}
+
+	n = s.next([]*Instance{a, b, c}, []string{"billet-a"}, []string{"billet-b"}, now)
+	if n == nil || n.InstanceID != "ib" || n.Reason != lease.EgressUnrestoredReason || n.Action != "egress-unrestored" {
+		t.Fatalf("second = %+v, want the guest whose rules could not be put back, under its own reason", n)
+	}
+
+	if n := s.next([]*Instance{a, b, c}, nil, []string{"billet-b"}, now); n != nil {
+		t.Fatalf("named again within the repeat: %+v", n)
+	}
+
+	if n := s.next([]*Instance{a, b, c}, nil, []string{"billet-b"}, now.Add(poolStopRepeat)); n == nil ||
+		n.InstanceID != "ib" {
+		t.Fatalf("a guest still running after the repeat was not named again: %+v", n)
+	}
+
+	if n := s.next([]*Instance{c}, nil, []string{"billet-b"}, now.Add(3*poolStopRepeat)); n != nil {
+		t.Fatalf("a guest nothing owes an end was named: %+v", n)
+	}
+}
+
+// A PROVIDER WITH NO POOL STILL NAMES THE GUESTS ITS EGRESS HOST OWES AN END (#1450): a node whose root
+// disks are Ceph's has no space watcher, and once waited for ever.
+func TestNextInterruptionNamesAGuestOwedAnEndWithNoPool(t *testing.T) {
+	poll := poolFullPoll
+	poolFullPoll = 10 * time.Millisecond
+	t.Cleanup(func() { poolFullPoll = poll })
+
+	listed := []*Instance{{ID: "ia", Name: "billet-a"}, {ID: "ib", Name: "billet-b"}}
+	list := func(context.Context) ([]*Instance, error) { return listed, nil }
+
+	var asks int
+
+	p := &Provider{disk: noWatcherDisk{}, listForStops: list, endingForStops: func() []string {
+		asks++
+		if asks < 3 {
+			return nil
+		}
+
+		return []string{"billet-b"}
+	}}
+
+	n, err := p.NextInterruption(t.Context())
+	if err != nil || n == nil || n.InstanceID != "ib" || n.Reason != lease.EgressUnrestoredReason {
+		t.Fatalf("a guest owed an end was answered %+v, %v", n, err)
+	}
+
+	if asks < 3 {
+		t.Fatalf("asked %d times, want it asked again while nothing was owed", asks)
 	}
 }
 

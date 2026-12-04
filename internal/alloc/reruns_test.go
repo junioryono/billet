@@ -127,7 +127,9 @@ func TestOnlyAJobOfACauseThatRanAndWentRedIsACandidate(t *testing.T) {
 		byLease[c.LeaseID] = c
 	}
 
-	want := []string{"cause-reclaimed", "cause-guest-absent", "cause-root-pool-full", "assigned-run"}
+	want := []string{
+		"cause-reclaimed", "cause-guest-absent", "cause-root-pool-full", "cause-egress-unrestored", "assigned-run",
+	}
 	for _, lease := range want {
 		if _, ok := byLease[lease]; !ok {
 			t.Errorf("%s is not a candidate", lease)

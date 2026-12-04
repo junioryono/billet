@@ -77,6 +77,8 @@ func TestAFailureReasonBilletWritesCarriesTheDisruptionItMeans(t *testing.T) {
 		{"a runner found idle and retired", RunnerRetiredReason, false, ""},
 		{"a job destroyed under the custody bound", HeldPastLimitReason, true, DisruptionHeldPastLimit},
 		{"a job stopped because its root pool ran out of space", RootPoolFullReason, true, DisruptionRootPoolFull},
+		{"a job stopped because its network rules could not be put back", EgressUnrestoredReason, true,
+			DisruptionEgressUnrestored},
 		{"a spot interruption", "ec2 spot interruption: terminate", true, DisruptionReclaimed},
 		{"a reason that only looks like billet's", "billet:forged", true, DisruptionReclaimed},
 		{"'never ran' claimed for a job the ledger saw start", LaunchFailedReason, true, DisruptionReclaimed},
