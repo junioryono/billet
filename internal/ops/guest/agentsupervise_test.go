@@ -884,7 +884,6 @@ func TestWhatComesWhileARestartWaitsDecides(t *testing.T) {
 				if r, err := sv.record(t); err == nil && c.record != "" && r.Attempt != sv.attempt(t) {
 					t.Errorf("the record is %+v, want the new attempt's", r)
 				}
-
 			})
 		})
 	}
