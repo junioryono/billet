@@ -266,7 +266,9 @@ func TestATokenFoundPastItsDeadlineIsNotTaken(t *testing.T) {
 		looks++
 		if looks == 1 {
 			// THE FIRST LOOK FINDS NOTHING, AND THE GUEST SLEEPS PAST ITS BOUND.
-			_, _ = held()
+			if _, err := held(); err != nil {
+				t.Errorf("the fake's look: %v", err)
+			}
 
 			return false, nil
 		}
