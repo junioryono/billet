@@ -316,14 +316,31 @@ func TestRealRootPoolKeepsRootDisksLocalAndFallsBackToCeph(t *testing.T) {
 	t.Cleanup(func() {
 		ctx := context.WithoutCancel(t.Context())
 
-		// THE PURGES THE TEARDOWNS STARTED JOINED FIRST, before the pool's devices go.
-		disk.WaitPurges()
+		// THE PURGES THE TEARDOWNS STARTED JOINED FIRST, then the purge again until the
+		// pool holds nothing, before its devices go: a purge that found a volume briefly
+		// held open (udev's probe) leaves it for the next.
+		for deadline := time.Now().Add(3 * time.Minute); ; {
+			disk.WaitPurges()
 
-		if _, err := disk.PurgeTrash(ctx); err != nil {
-			t.Logf("cleanup: purge: %v", err)
+			if _, err := disk.PurgeTrash(ctx); err != nil {
+				t.Logf("cleanup: purge: %v", err)
+			}
+
+			disk.WaitPurges()
+
+			reg, err := thinpool.OpenRegistry(env.stateDir)
+			if err != nil || len(reg.Volumes()) == 0 {
+				break
+			}
+
+			if time.Now().After(deadline) {
+				t.Logf("cleanup: the registry still holds %v; the pool's devices may be left", reg.Volumes())
+
+				break
+			}
+
+			time.Sleep(2 * time.Second)
 		}
-
-		disk.WaitPurges()
 
 		if _, err := disk.Reclaim(ctx); err != nil {
 			t.Logf("cleanup: reclaim: %v", err)
