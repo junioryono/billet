@@ -32,6 +32,9 @@ func TestCheckAcceptsOnlyWhatTheServiceWrites(t *testing.T) {
 		{Session: SessionUp, State: StateWorking, Event: EventUserPromptSubmit, Restarts: 2},
 		{Session: SessionRestarting, State: StateNone, Exit: ExitCrashed, Restarts: 1},
 		{Session: SessionRestarting, State: StateNone, Exit: ExitUnknown, Restarts: MaxRestarts},
+		// THE ENDED AGENT'S FINISHED, its own: a run it finished before it ended is done.
+		{Session: SessionRestarting, State: StateFinished, Event: EventStop, At: "2026-12-04T09:00:00Z",
+			Exit: ExitCrashed, Restarts: 1},
 		{Session: SessionExited, State: StateFinished, Event: EventStop, Exit: ExitDeliberate},
 		{Session: SessionExited, State: StateNone, Exit: ExitStopped},
 		{Session: SessionExited, State: StateWorking, Exit: ExitCrashed, Restarts: MaxRestarts},
@@ -62,7 +65,7 @@ func TestCheckAcceptsOnlyWhatTheServiceWrites(t *testing.T) {
 		{Session: SessionExited, State: StateNone, Exit: ExitCrashed, Restarts: -1},
 		// A RESTART IS ONE: counted, and never with the ended agent's record.
 		{Session: SessionRestarting, State: StateNone, Exit: ExitCrashed},
-		{Session: SessionRestarting, State: StateFinished, Event: EventStop, Exit: ExitCrashed, Restarts: 1},
+		{Session: SessionRestarting, State: StateWorking, Event: EventUserPromptSubmit, Exit: ExitCrashed, Restarts: 1},
 	}
 	for _, a := range bad {
 		if err := a.Check(); !errors.Is(err, ErrMalformed) {

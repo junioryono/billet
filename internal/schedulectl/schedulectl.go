@@ -227,16 +227,18 @@ func (c *Controller) Pass(ctx context.Context) error {
 		}
 	}
 
-	for id := range c.reads {
-		if err == nil && !open[id] {
-			delete(c.reads, id)
-		}
-	}
-
 	// ONLY OVER RUNS PROVED OPEN: a read that failed proves none closed.
-	for id := range c.restarted {
-		if err == nil && !open[id] {
-			delete(c.restarted, id)
+	if err == nil {
+		for id := range c.reads {
+			if !open[id] {
+				delete(c.reads, id)
+			}
+		}
+
+		for id := range c.restarted {
+			if !open[id] {
+				delete(c.restarted, id)
+			}
 		}
 	}
 
@@ -562,14 +564,15 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 	// word buys no kinder outcome than a run that did not finish.
 	exited := agent.Read && agent.Session == agentSessionExited
 
-	// AN AGENT ITS SUPERVISOR IS STARTING AGAIN holds the run: its new attempt has recorded
-	// nothing yet, which is never an agent that did not start.
 	// AN AGENT STARTED AGAIN, as its guest says whenever it is asked, never only while it waits.
 	if agent.Read && (agent.Session == agentSessionRestarting || agent.Restarts > 0) {
 		c.restarted[run.ID] = true
 	}
 
-	if agent.Read && agent.Session == agentSessionRestarting {
+	// AN AGENT ITS SUPERVISOR IS STARTING AGAIN holds the run, unless the agent that ended had
+	// finished it, which ends the run as any finished does, once: its new attempt has recorded
+	// nothing yet, which is never an agent that did not start.
+	if agent.Read && agent.Session == agentSessionRestarting && agent.State != agentFinished {
 		return nil
 	}
 

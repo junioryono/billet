@@ -65,7 +65,8 @@ const (
 	// SessionUnknown is a guest that could not tell.
 	SessionUnknown Session = "unknown"
 	// SessionRestarting is an agent that ended unexpectedly and that the guest's supervisor
-	// (#1391) is starting again on its conversation, after a back-off and under a limit.
+	// (#1391) is starting again on its conversation, after a back-off and under a limit. Its
+	// state is none, or the ended agent's finished: a run it finished before it ended is done.
 	SessionRestarting Session = "restarting"
 	// SessionExited is an agent that ended and that nothing starts again: by its own choice or
 	// its stop, or after the supervisor's limit of restarts.
@@ -152,8 +153,8 @@ var ErrMalformed = errors.New("guestagentstate: the guest's answer is not an age
 // set, an event outside its set, a time that is not RFC 3339 in UTC to the second, or an
 // event or a time without a record, an exit beside a session that did not end, an ended
 // session whose exit is outside its set, a count outside 0 to MaxRestarts, or a restart that is
-// not one: of an agent that did not end unexpectedly, with a record of its hooks (never the
-// ended agent's), or counted as none. Its words quote nothing of the answer.
+// not one: of an agent that did not end unexpectedly, with a record of its hooks other than the
+// ended agent's finished, or counted as none. Its words quote nothing of the answer.
 func (a Answer) Check() error {
 	switch {
 	case !sessions[a.Session]:
@@ -171,8 +172,8 @@ func (a Answer) Check() error {
 		return fmt.Errorf("%w: an ended session without an exit in the set", ErrMalformed)
 	case a.Restarts < 0 || a.Restarts > MaxRestarts:
 		return fmt.Errorf("%w: restarts outside 0 to %d", ErrMalformed, MaxRestarts)
-	case a.Session == SessionRestarting && (a.Exit != ExitCrashed && a.Exit != ExitUnknown || a.State != StateNone ||
-		a.Restarts == 0):
+	case a.Session == SessionRestarting && (a.Exit != ExitCrashed && a.Exit != ExitUnknown ||
+		a.State != StateNone && a.State != StateFinished || a.Restarts == 0):
 		return fmt.Errorf("%w: a restart that is not one", ErrMalformed)
 	}
 

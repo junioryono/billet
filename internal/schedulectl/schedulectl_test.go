@@ -467,6 +467,9 @@ func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 		// unless it recorded finished, its own /exit too.
 		"restarting past its window": {Agent{Read: true, Session: "restarting", State: "none"}, 15 * time.Minute,
 			"", ""},
+		// THE ENDED AGENT HAD FINISHED THE RUN before it ended: done, as any finished.
+		"restarting, finished": {Agent{Read: true, Session: "restarting", State: "finished",
+			At: slot.Add(30 * time.Second)}, 2 * time.Minute, schedule.OutcomeFinished, ""},
 		"exited, never seen": {Agent{Read: true, Session: "exited", State: "none"}, 2 * time.Minute,
 			schedule.OutcomeFailed, schedule.ReasonAgentExited},
 		"exited working": {Agent{Read: true, Session: "exited", State: "working", At: slot.Add(30 * time.Second)},

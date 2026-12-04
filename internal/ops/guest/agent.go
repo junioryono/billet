@@ -1334,10 +1334,16 @@ func (c agentServeConfig) answerOnce() (guestagentstate.Answer, bool) {
 		// saw it restarting is never failed as one whose agent did not start.
 		answer.Restarts = sup.Restarts
 	case sup.Phase == phaseRestarting && session != guestagentstate.SessionUnknown:
-		// NEVER THE ENDED AGENT'S RECORD: what it last did is not what a restarted one does, and
-		// a run is never ended on its finished.
+		// THE ENDED AGENT'S FINISHED ALONE, as the ended agent's, while it is the attempt recorded:
+		// a run it finished before it ended is done. Never what else it last did, which a restarted
+		// one does not; and the attempt its restart begins clears every record, so the new attempt
+		// is never credited with the old finished.
 		answer = guestagentstate.Answer{Session: guestagentstate.SessionRestarting, State: guestagentstate.StateNone,
 			Exit: sup.Exit, Restarts: sup.Restarts}
+
+		if rec.State == guestagentstate.StateFinished {
+			answer.State, answer.Event, answer.At = rec.State, rec.Event, rec.At
+		}
 	case sup.Phase == phaseRestarting:
 		answer = untold
 	case sup.Phase == phaseExited:

@@ -1065,6 +1065,42 @@ func TestTheSupervisorsRecordIsReadStrictly(t *testing.T) {
 	}
 }
 
+// THE NEW ATTEMPT A RESTART BEGINS IS NEVER CREDITED WITH THE ENDED AGENT'S FINISHED: answered while
+// the ended attempt is recorded, as its own, and gone the moment the restart's attempt is, its
+// count of restarts kept.
+func TestANewAttemptIsNeverCreditedWithTheOldFinished(t *testing.T) {
+	t.Parallel()
+
+	s := served(t)
+	withEvents(t, s, "populated 0\n")
+
+	ended := started(t, s)
+	if err := writeAgentState(s.state, "finished", ended, hook("Stop", conversation),
+		time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writeRootRecord(s.supervision, agentSupervision{Attempt: ended.id, Phase: phaseRestarting,
+		Exit: guestagentstate.ExitCrashed, Restarts: 1, Due: time.Now().Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := agentAnswer(s)(t.Context()); got.Session != guestagentstate.SessionRestarting ||
+		got.State != guestagentstate.StateFinished {
+		t.Fatalf("while the ended attempt is recorded the service answered %+v, want its finished, restarting", got)
+	}
+
+	// THE RESTART'S ATTEMPT, its start under way, the supervisor's record still the ended one's.
+	started(t, s)
+	withEvents(t, s, "populated 1\n")
+
+	got := agentAnswer(s)(t.Context())
+	if got != (guestagentstate.Answer{Session: guestagentstate.SessionUp, State: guestagentstate.StateNone,
+		Restarts: 1}) {
+		t.Errorf("the new attempt answered %+v, want up with nothing recorded, one restart counted", got)
+	}
+}
+
 // SYSTEMD IS ASKED FOR THE AGENT'S UNIT BY NAME, AND ITS WORD READ THREE WAYS: active with
 // status 0, another state it names with any status, and anything else could not tell, never an
 // inactive unit; and a restart is the unit's reload, whose refusal is said.
@@ -1236,9 +1272,15 @@ func TestTheServiceAnswersWhatTheSupervisorDecided(t *testing.T) {
 		other       bool
 		broken      bool
 		again       int
+		hookState   string
 		want        guestagentstate.Answer
 	}{
+		// THE ENDED AGENT'S FINISHED, AS ITS OWN, while it is the attempt recorded.
 		"restarting": {events: "populated 0\n", phase: phaseRestarting, exit: guestagentstate.ExitCrashed,
+			want: with(guestagentstate.SessionRestarting, guestagentstate.ExitCrashed, 2)},
+		// NEVER WHAT ELSE IT LAST DID, which a restarted agent does not.
+		"restarting, its record working": {events: "populated 0\n", phase: phaseRestarting,
+			exit: guestagentstate.ExitCrashed, hookState: "working",
 			want: guestagentstate.Answer{Session: guestagentstate.SessionRestarting, State: guestagentstate.StateNone,
 				Exit: guestagentstate.ExitCrashed, Restarts: 2}},
 		"restarting, its cgroup untold": {events: "populated 2\n", phase: phaseRestarting,
@@ -1259,7 +1301,13 @@ func TestTheServiceAnswersWhatTheSupervisorDecided(t *testing.T) {
 			withEvents(t, s, c.events)
 
 			a := started(t, s)
-			if err := writeAgentState(s.state, "finished", a, hook("Stop", conversation),
+
+			state, event := "finished", "Stop"
+			if c.hookState != "" {
+				state, event = c.hookState, "UserPromptSubmit"
+			}
+
+			if err := writeAgentState(s.state, state, a, hook(event, conversation),
 				time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)); err != nil {
 				t.Fatal(err)
 			}
