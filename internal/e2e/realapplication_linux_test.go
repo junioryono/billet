@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -300,25 +301,30 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 	}
 }
 
-// rawFile is path at commit in a public repository, read anonymously.
+// rawFile is path at commit in a public repository, read anonymously through git, which
+// reaches github.com from the sandbox as the guest's clone does.
 func rawFile(t *testing.T, repository, commit, path string) []byte {
 	t.Helper()
 
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
-		"https://raw.githubusercontent.com/"+repository+"/"+commit+"/"+path, http.NoBody)
-	if err != nil {
-		t.Fatal(err)
+	dir := t.TempDir()
+
+	for _, args := range [][]string{
+		{"init", "--quiet", dir},
+		{"-C", dir, "fetch", "--quiet", "--depth", "1", "https://github.com/" + repository + ".git", commit},
+	} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("read %s at %s: git %s: %v: %s", repository, commit, args[0], err, out)
+		}
 	}
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("read %s's %s: %v", repository, path, err)
-	}
-	defer resp.Body.Close()
+	cmd := exec.CommandContext(t.Context(), "git", "-C", dir, "show", commit+":"+path)
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, goldenspec.MaxFile+1))
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("read %s's %s: %d, %v", repository, path, resp.StatusCode, err)
+	body, err := cmd.Output()
+	if err != nil || len(body) > goldenspec.MaxFile {
+		t.Fatalf("read %s's %s at %s: %v", repository, path, commit, err)
 	}
 
 	return body
