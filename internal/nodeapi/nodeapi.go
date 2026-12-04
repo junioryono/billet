@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 80
+	Version = 81
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1071,6 +1071,17 @@ const (
 	// placed only there, and a node holds a launch carrying one it did not negotiate.
 	// MinVersion does not move.
 	VersionAgentPrompt = 80
+
+	// VersionGoldenComponents is the version from which a capture's answer names the image
+	// components billet installed into the generation the golden's builder booted
+	// (WorkspaceResult.GoldenComponents, #1230), which the plane records with the golden's
+	// evidence and adds the coding agents' hosts of to its workspaces' egress.
+	//
+	// REPORTED, NEVER REFUSED: a node leaves the field out below this version, an older
+	// plane's strict decoder refusing it, and a plane records a golden whose node said none
+	// as one that records no components, which adds no agent's hosts. MinVersion does not
+	// move.
+	VersionGoldenComponents = 81
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

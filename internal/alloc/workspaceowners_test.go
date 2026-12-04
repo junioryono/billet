@@ -2,7 +2,9 @@ package alloc
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -208,6 +210,39 @@ func TestAForkIsRecordedOnlyForTheSourcesProvedOwner(t *testing.T) {
 	if _, _, _, err := a.ForkWorkspace(t.Context(), source.ID, "unlisted", "", "test", 0,
 		octocatOnTest); !errors.Is(err, workspace.ErrNoNetwork) {
 		t.Errorf("a fork of a source with no network: %v, want ErrNoNetwork", err)
+	}
+
+	// A SOURCE AN EARLIER BILLET RECORDED PAST A WORKSPACE'S BOUND (#1230): read, and never
+	// forked, nothing charged, since a fork's list keeps room for its agents' hosts.
+	legacy := workspace.Network{PreviewPorts: []uint16{}}
+	for i := range config.MaxEgressEntries {
+		legacy.Allow = append(legacy.Allow, fmt.Sprintf("h%d.example.com", i))
+	}
+
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE workspaces SET network = $1 WHERE id = $2`, string(raw),
+			source.ID)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	charged := usedOf(t, a)
+
+	if _, _, _, err := a.ForkWorkspace(t.Context(), source.ID, "longer", "", "test", 0,
+		octocatOnTest); !errors.Is(err, ErrWorkspaceRefused) ||
+		!strings.Contains(err.Error(), "whose network an earlier billet recorded") {
+		t.Errorf("a fork of a source recorded past a workspace's bound: %v, want ErrWorkspaceRefused", err)
+	}
+
+	if got := usedOf(t, a); got != charged {
+		t.Errorf("a refused fork of a long list charged the fleet: %+v, was %+v", got, charged)
 	}
 
 	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {

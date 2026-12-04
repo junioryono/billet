@@ -691,3 +691,22 @@ func TestARestoreRefusesALoadedGuestLargerThanItWasAdmittedFor(t *testing.T) {
 		}
 	}
 }
+
+// restoreEvidence is e as a restore compares it, without the components a capture answers
+// beside it (#1230), which a test compares by value.
+func restoreEvidence(e provider.SnapshotEvidence) provider.SnapshotEvidence {
+	e.Components = nil
+
+	return e
+}
+
+// carriesNothing reports whether e names, as a capture whose generation billet installed
+// nothing into does, an empty list of components: recorded, and none.
+func carriesNothing(e provider.SnapshotEvidence) bool {
+	return e.Components != nil && len(*e.Components) == 0
+}
+
+// carries reports whether e names exactly names of components.
+func carries(e provider.SnapshotEvidence, names ...string) bool {
+	return e.Components != nil && slices.Equal(*e.Components, names)
+}

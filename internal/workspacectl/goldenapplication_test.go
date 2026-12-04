@@ -248,3 +248,31 @@ func TestADeclarationThatIsNotThereIsAnswered(t *testing.T) {
 		t.Errorf("a declaration read from another repository = %v, want it refused", err)
 	}
 }
+
+// A BUILD'S LIST IS GIVEN NO CODING AGENT'S HOSTS, so it is admitted to a node's whole bound
+// within the ceiling (#1230), never held to a workspace's.
+func TestABuildsListTakesANodesWholeBound(t *testing.T) {
+	t.Parallel()
+
+	names := make([]string, config.MaxEgressEntries)
+	for i := range names {
+		names[i] = fmt.Sprintf("b%03d.example.com", i)
+	}
+
+	h := newNetworkHarness(t, ceiling)
+	h.declares(strings.Replace(appDeclaration, "  egress: [registry.npmjs.org]\n",
+		"  egress: ["+strings.Join(names, ", ")+"]\n", 1))
+
+	req := appRequest()
+	req.RepositoryID = netRepoID
+
+	admitted, err := admitDeclaration(t.Context(), h.cfg, h.access, req, "v1")
+	if err != nil {
+		t.Fatalf("a build listing %d hosts within the ceiling was refused: %v", len(names), err)
+	}
+
+	spec, err := goldenspec.Decode([]byte(admitted.Application))
+	if err != nil || !slices.Equal(spec.Build.Egress, names) {
+		t.Errorf("the build admitted lists %d hosts (%v), want all %d asked", len(spec.Build.Egress), err, len(names))
+	}
+}

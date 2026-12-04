@@ -375,6 +375,12 @@ func (r *Runner) goldenCapture(ctx context.Context, cmd nodeapi.WorkspaceCommand
 	if err == nil || errors.Is(err, provider.ErrGoldenNotDurable) {
 		wire := wireSnapshotEvidence(ev)
 		out.Evidence = &wire
+
+		// WHAT THE GENERATION CARRIES, beside its evidence (#1230).
+		if ev.Components != nil {
+			components := append([]string{}, *ev.Components...)
+			out.GoldenComponents = &components
+		}
 	}
 
 	if err != nil {

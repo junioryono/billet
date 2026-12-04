@@ -1124,8 +1124,12 @@ type WorkspaceResult struct {
 	Found   bool `json:"found,omitempty"`
 	Running bool `json:"running,omitempty"`
 	// Evidence is a capture's, and Generation a suspend's.
-	Evidence   *SnapshotEvidence   `json:"evidence,omitempty"`
-	Generation *GenerationEvidence `json:"generation,omitempty"`
+	Evidence *SnapshotEvidence `json:"evidence,omitempty"`
+	// GoldenComponents, from VersionGoldenComponents, is a capture's: the image components
+	// billet installed into the generation the golden's builder booted, as the node read them
+	// from the store (#1230). nil says nothing (a node that could not tell, or an older one).
+	GoldenComponents *[]string           `json:"golden_components,omitempty"`
+	Generation       *GenerationEvidence `json:"generation,omitempty"`
 	// ViewSnap is a view's snapshot.
 	ViewSnap string `json:"view_snap,omitempty"`
 	// Fingerprint is a host's for the image asked.

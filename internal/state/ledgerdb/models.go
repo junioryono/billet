@@ -206,6 +206,7 @@ type Golden struct {
 	Application       string
 	ApplicationCommit string
 	ApplicationDigest string
+	Components        sql.NullString
 }
 
 type GoldenCopy struct {

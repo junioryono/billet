@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/provider/firecracker"
@@ -68,6 +70,64 @@ func (d cephRootDisk) PublishRoot(ctx context.Context, name, golden, generation 
 // answered as the provider's ErrGoldenRetired.
 func (d cephRootDisk) GoldenNameFree(ctx context.Context, golden string) error {
 	return reclaimRefusal(d.Client.GoldenNameFree(ctx, golden))
+}
+
+// GenerationComponents are the components billet installed into ref (image@generation),
+// sorted (#1230): none for a generation that records none, which is an image that left
+// nothing out; and recorded false for a ref naming no generation billet published, an image
+// pinned to a snapshot of its own, which has no record to read and is never a capture refused.
+func (d cephRootDisk) GenerationComponents(ctx context.Context, ref string) ([]string, bool, error) {
+	image, generation, ok := billetGeneration(ref)
+	if !ok {
+		return nil, false, nil
+	}
+
+	record, found, err := d.Components(ctx, image, generation)
+	if err != nil {
+		return nil, false, err
+	}
+
+	names, err := installedComponents(record, found)
+	if err != nil {
+		return nil, false, fmt.Errorf("the %s record of %s: %w", ceph.ComponentsKey, ref, err)
+	}
+
+	return names, true, nil
+}
+
+// billetGeneration splits ref into its image and a generation billet published, or answers
+// false for a ref naming none.
+func billetGeneration(ref string) (string, string, bool) {
+	image, generation, ok := strings.Cut(ref, "@")
+	if !ok {
+		return "", "", false
+	}
+
+	if _, published := ceph.ParseGeneration(generation); !published {
+		return "", "", false
+	}
+
+	return image, generation, true
+}
+
+// installedComponents are the components a generation's record says this deployment
+// installed, sorted; none where it records none, an image that left nothing out. INSTALLED,
+// NEVER LEFT OUT: a component the image left out and this deployment did not accept is one
+// its guest does not carry. A record with no installed set at all is not one billet wrote,
+// which always writes one, empty or not: could-not-tell, never a generation carrying nothing.
+func installedComponents(record ceph.GenerationComponents, found bool) ([]string, error) {
+	if found && record.Installed == nil {
+		return nil, errors.New("names no installed set")
+	}
+
+	names := make([]string, 0, len(record.Installed))
+	for name := range record.Installed {
+		names = append(names, name)
+	}
+
+	slices.Sort(names)
+
+	return names, nil
 }
 
 // GoldenDisks lists the cache pool's goldens.

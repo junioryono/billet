@@ -130,10 +130,17 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 
 	ev := *res.Workspace.Evidence
 
-	err = c.alloc.RecordGoldenEvidence(ctx, b.ID, b.Epoch, incarnation, c.deployment, workspace.GoldenEvidence{
+	// ITS COMPONENTS ONLY FROM A PROCESS WHOSE PAIRING CARRIES THEM (#1230): one below
+	// VersionGoldenComponents never says them, so whatever its answer holds is not its word.
+	var components *[]string
+	if target.Wire >= nodeapi.VersionGoldenComponents {
+		components = res.Workspace.GoldenComponents
+	}
+
+	err = c.alloc.RecordGoldenEvidenceWith(ctx, b.ID, b.Epoch, incarnation, c.deployment, workspace.GoldenEvidence{
 		Deployment: ev.Deployment, Builder: ev.Builder, Scope: ev.Scope, Disk: ev.Disk,
 		Fingerprint: ev.Fingerprint, Record: ev.Record, State: ev.State, Memory: ev.Memory,
-	})
+	}, knownComponents(components))
 	if errors.Is(err, alloc.ErrEvidenceRefused) {
 		c.log.Error("refused a golden's evidence; the build fails and its builder is stopped",
 			"golden", g.ID, "builder", b.ID, "node", b.Node, "error", err)
@@ -409,10 +416,18 @@ func (c *Controller) workspaces(ctx context.Context) error {
 		case ws.State == workspace.StateSuspended && ws.Request == workspace.RequestResume:
 			// BEFORE THE GENERATION IS CLAIMED, which spends it: a resume the configuration
 			// would refuse waits, its suspension still eligible, until the configuration
-			// covers it again or the request is withdrawn.
-			if _, cerr := c.withinConfigured(ws.Network); cerr != nil {
-				c.log.Warn("a workspace's resume waits: its network is not one the configuration allows now",
-					"workspace", ws.ID, "error", cerr)
+			// covers it again or the request is withdrawn. Its golden's coding agents' hosts
+			// are judged with it, as its start will judge them.
+			_, refused, rerr := c.startNetwork(ctx, *ws)
+			if rerr != nil {
+				err = rerr
+
+				break
+			}
+
+			if refused != nil {
+				c.log.Warn("a workspace's resume waits: its start would be refused now", "workspace", ws.ID,
+					"error", refused)
 
 				break
 			}
@@ -776,12 +791,13 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return err
 	}
 
-	// THE WORKSPACE'S OWN NETWORK, on every VMM it runs in, and only while the
-	// configuration still allows it. One recorded with none (a row from before migration
-	// 89) is never started: its egress would be no list.
-	network, err := c.withinConfigured(ws.Network)
+	network, refused, err := c.startNetwork(ctx, ws)
 	if err != nil {
-		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, err))
+		return err
+	}
+
+	if refused != nil {
+		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, refused))
 	}
 
 	body := nodeapi.WorkspaceCommand{

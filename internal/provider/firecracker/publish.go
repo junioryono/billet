@@ -231,6 +231,22 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: capture %s: %w", id, err)
 	}
 
+	// WHAT BILLET INSTALLED INTO THE GENERATION THE BUILDER BOOTED (#1230), BEFORE THE PAUSE:
+	// the plane adds its coding agents' hosts to its workspaces' egress. A read that fails
+	// fails the capture, asked again, rather than a golden recorded as carrying nothing; a
+	// ref naming no generation billet published records none.
+	components, recorded, err := goldens.GenerationComponents(ctx, shape.Image)
+	if err != nil {
+		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: capture %s: read what its generation "+
+			"carries: %w", id, err)
+	}
+
+	if !recorded {
+		p.log.Warn("a golden's capture source is an image billet did not publish, which has no record of its "+
+			"components: the golden records none, and its workspaces are given no coding agent's hosts",
+			"builder", id, "snapshot", snapshot, "image", shape.Image)
+	}
+
 	// THE STORE IS TAKEN BEFORE THE GUEST IS PAUSED, and the wait for it can be
 	// abandoned: a capture queued behind another's multi-GiB copy holds this lease's
 	// lock while it waits, and a guest paused for that long has stopped for nothing.
@@ -298,7 +314,12 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 		// A SNAPSHOT ALREADY VISIBLE KEEPS ITS DISK: a restore of it clones that disk,
 		// so only a publication that never reached its name is withdrawn.
 		if errors.Is(err, errPublishedNotDurable) {
-			return published.evidence(digest), err
+			ev := published.evidence(digest)
+			if recorded {
+				ev.Components = &components
+			}
+
+			return ev, err
 		}
 
 		// ON A CONTEXT OF ITS OWN: the usual reason the publication failed is that
@@ -311,7 +332,12 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 		return provider.SnapshotEvidence{}, err
 	}
 
-	return published.evidence(digest), nil
+	ev := published.evidence(digest)
+	if recorded {
+		ev.Components = &components
+	}
+
+	return ev, nil
 }
 
 // maxCaptureAttempts bounds the generations one golden build's captures may name, each of

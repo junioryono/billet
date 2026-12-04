@@ -453,10 +453,17 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 		}
 
 		// A FORK REACHES WHAT ITS SOURCE DOES, AND NO MORE: its network is the source's,
-		// and a source recorded with none has nothing a fork could be given.
+		// and a source recorded with none has nothing a fork could be given. ITS LIST IS
+		// ADMITTED NOW, so it keeps room for its coding agents' hosts (#1230): a source an
+		// earlier billet recorded past a workspace's bound is read, and never forked.
 		network, err := workspace.ParseNetwork(source.Network)
 		if err != nil {
 			return fmt.Errorf("%w: workspace %s: %w", ErrWorkspaceRefused, source.ID, err)
+		}
+
+		if err := network.Check(); err != nil {
+			return fmt.Errorf("%w: a fork of workspace %s, whose network an earlier billet recorded: %w",
+				ErrWorkspaceRefused, source.ID, err)
 		}
 
 		srcCompute, err := readComputeTx(ctx, q, source.CurrentCompute)
