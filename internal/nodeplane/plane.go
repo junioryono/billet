@@ -1597,6 +1597,7 @@ func (p *Plane) register(
 		reg.SaidSuspends = capability.Runs && req.Workspaces != nil && req.Workspaces.Suspends &&
 			negotiated >= nodeapi.VersionWorkspaceSuspends
 		reg.RunsBrowsers = capability.Browsers
+		reg.OwnAddress = capability.OwnAddress
 
 		// A WORKSPACE NEVER RUNS WITHOUT ITS OWNER'S HOME (#513): on a deployment whose
 		// workspaces have homes, a node that does not list its backend runs none, so

@@ -1,0 +1,417 @@
+package egress
+
+import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// probeServer is an HTTPS probe that answers what answer says, counting what it was asked.
+type probeServer struct {
+	srv   *httptest.Server
+	mu    sync.Mutex
+	asked int
+	reply func(w http.ResponseWriter, r *http.Request)
+}
+
+func newProbeServer(t *testing.T, reply func(w http.ResponseWriter, r *http.Request)) *probeServer {
+	t.Helper()
+
+	p := &probeServer{reply: reply}
+	p.srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.mu.Lock()
+		p.asked++
+		reply := p.reply
+		p.mu.Unlock()
+
+		reply(w, r)
+	}))
+	t.Cleanup(p.srv.Close)
+
+	return p
+}
+
+func (p *probeServer) answer(reply func(w http.ResponseWriter, r *http.Request)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.reply = reply
+}
+
+func (p *probeServer) count() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return p.asked
+}
+
+// says is a probe answering body.
+func says(body string) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) }
+}
+
+// ownAt is the node's own addresses kept at path, asked of p through billet's own client
+// trusting p's certificate alone, with the documentation networks taken as public so a test
+// answers 203.0.113.7.
+func ownAt(t *testing.T, path string, p *probeServer, log *slog.Logger) *OwnAddresses {
+	t.Helper()
+
+	o := NewOwnAddresses(path, p.srv.URL+"/ip?token=SECRETVALUE", log)
+
+	roots := x509.NewCertPool()
+	roots.AddCert(p.srv.Certificate())
+	o.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	o.public = func(a netip.Addr) bool {
+		return a.Is4() && (netip.MustParsePrefix("203.0.113.0/24").Contains(a) ||
+			netip.MustParsePrefix("198.51.100.0/24").Contains(a))
+	}
+	o.timeout = 2 * time.Second
+
+	// A CLOCK THAT MOVES A MINUTE AT EACH READING, from noon on 2026-12-04, so each probe's
+	// answer is newer than the last.
+	var ticks atomic.Int64
+
+	o.now = func() time.Time {
+		return time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC).Add(time.Duration(ticks.Add(1)) * time.Minute)
+	}
+
+	return o
+}
+
+// logBuffer is a logger whose every line, debug's too, a test reads back.
+func logBuffer() (*slog.Logger, *bytes.Buffer, *sync.Mutex) {
+	var (
+		buf bytes.Buffer
+		mu  sync.Mutex
+	)
+
+	return slog.New(slog.NewTextHandler(lockedWriter{&buf, &mu}, &slog.HandlerOptions{Level: slog.LevelDebug})), &buf, &mu
+}
+
+type lockedWriter struct {
+	w  io.Writer
+	mu *sync.Mutex
+}
+
+func (l lockedWriter) Write(b []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.w.Write(b)
+}
+
+// aboveDebug is what log lines above debug said.
+func aboveDebug(buf *bytes.Buffer, mu *sync.Mutex) string {
+	mu.Lock()
+	defer mu.Unlock()
+
+	var out []string
+
+	for line := range strings.SplitSeq(buf.String(), "\n") {
+		if !strings.Contains(line, "level=DEBUG") {
+			out = append(out, line)
+		}
+	}
+
+	return strings.Join(out, "\n")
+}
+
+// A PROBE IS ANSWERED ONLY BY ONE PUBLIC IPv4 ADDRESS (#1437): a redirect, a status that is not
+// 200, an answer over its bound, a private, special or IPv6 address, more than one, or a probe
+// that does not answer in time is could-not-tell, and none of what it said, nor its URL, is
+// quoted.
+func TestAProbeIsAnsweredOnlyByOnePublicAddress(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		reply func(w http.ResponseWriter, r *http.Request)
+		want  string
+	}{
+		{"an address", says("203.0.113.7\n"), ""},
+		{"an address with spaces", says("  203.0.113.7 \r\n"), ""},
+		{"a redirect", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://elsewhere.example/198.51.100.9", http.StatusFound)
+		}, "answered HTTP 302"},
+		{"a failure", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, "203.0.113.7")
+		}, "answered HTTP 503"},
+		{"an answer over its bound", says("203.0.113.7" + strings.Repeat(" ", maxOwnAddressBody)), "over 256 bytes"},
+		{"a private address", says("10.1.2.3"), "is not one"},
+		{"a documentation address the production check refuses", says("192.0.2.1"), "is not one"},
+		{"an IPv6 address", says("2001:db8::1"), "is not one"},
+		{"an IPv4-mapped address", says("::ffff:203.0.113.7"), "is not one"},
+		{"two addresses", says("203.0.113.7\n203.0.113.8"), "is not one"},
+		{"a zone", says("203.0.113.7%eth0"), "is not one"},
+		{"a page", says("<html>203.0.113.7</html>"), "is not one"},
+		{"nothing", says(""), "is not one"},
+		{"no answer in time", func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+			}
+		}, "did not answer within"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			o := ownAt(t, filepath.Join(t.TempDir(), "own.json"), newProbeServer(t, tc.reply), slog.New(slog.DiscardHandler))
+			if tc.name == "no answer in time" {
+				o.timeout = 300 * time.Millisecond
+			}
+
+			addr, err := o.ask(t.Context())
+
+			switch {
+			case tc.want == "" && (err != nil || addr != netip.MustParseAddr("203.0.113.7")):
+				t.Fatalf("answered %v, %v; want 203.0.113.7", addr, err)
+			case tc.want != "" && (!errors.Is(err, ErrOwnAddressUnknown) || !strings.Contains(err.Error(), tc.want)):
+				t.Fatalf("answered %v, %v; want ErrOwnAddressUnknown saying %q", addr, err, tc.want)
+			case tc.want != "" && (strings.Contains(err.Error(), "203.0.113") || strings.Contains(err.Error(), "198.51.100") ||
+				strings.Contains(err.Error(), "SECRETVALUE") || strings.Contains(err.Error(), "127.0.0.1")):
+				t.Fatalf("the refusal quotes the probe: %v", err)
+			}
+		})
+	}
+}
+
+// A PROBE GOES TO ITS OWN URL, never through a proxy the environment names, and never over plain
+// HTTP.
+func TestAProbeTakesNoProxyAndNoPlainHTTP(t *testing.T) {
+	// NOT PARALLEL: it names a proxy in the environment, which every request would read.
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("https_proxy", "http://127.0.0.1:1")
+
+	p := newProbeServer(t, says("203.0.113.7"))
+	o := ownAt(t, filepath.Join(t.TempDir(), "own.json"), p, slog.New(slog.DiscardHandler))
+
+	if addr, err := o.ask(t.Context()); err != nil || addr != netip.MustParseAddr("203.0.113.7") {
+		t.Fatalf("with a proxy in the environment the probe answered %v, %v", addr, err)
+	}
+
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "203.0.113.7")
+	}))
+	t.Cleanup(plain.Close)
+
+	o.probe = plain.URL
+
+	if _, err := o.ask(t.Context()); !errors.Is(err, ErrOwnAddressUnknown) || !strings.Contains(err.Error(), "not one billet asks") {
+		t.Fatalf("a plain HTTP probe answered %v, want refused before it is asked", err)
+	}
+}
+
+// WHAT IS LEARNED IS KEPT (#1437): a changed address is added, the old one held beside it; a
+// probe that answers nothing changes nothing; a new process reads what the last one learned
+// before it asks; and nothing it learned is logged above debug.
+func TestAnOwnAddressLearnedIsKeptAcrossAFailedProbeAndARestart(t *testing.T) {
+	t.Parallel()
+
+	log, buf, mu := logBuffer()
+	path := filepath.Join(t.TempDir(), "state", "own-addresses.json")
+	p := newProbeServer(t, says("203.0.113.7"))
+	o := ownAt(t, path, p, log)
+
+	if learns, held := o.Configured(), o.Held(); !learns || len(held) != 0 {
+		t.Fatalf("before any probe: configured %v, held %v", learns, held)
+	}
+
+	o.Learn(t.Context())
+
+	if held := o.Held(); !slices.Equal(held, []netip.Addr{netip.MustParseAddr("203.0.113.7")}) {
+		t.Fatalf("after one probe it holds %v", held)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("the record is %v, %v; want it written 0600", info, err)
+	}
+
+	// A PROBE THAT ANSWERS NOTHING CERTAIN CHANGES NOTHING.
+	p.answer(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+	o.Learn(t.Context())
+
+	if held := o.Held(); !slices.Equal(held, []netip.Addr{netip.MustParseAddr("203.0.113.7")}) {
+		t.Fatalf("after a failed probe it holds %v", held)
+	}
+
+	// A CHANGED ADDRESS IS ADDED, the newest first, the old one kept.
+	p.answer(says("198.51.100.20"))
+	o.Learn(t.Context())
+
+	want := []netip.Addr{netip.MustParseAddr("198.51.100.20"), netip.MustParseAddr("203.0.113.7")}
+	if held := o.Held(); !slices.Equal(held, want) {
+		t.Fatalf("after the address changed it holds %v, want %v", held, want)
+	}
+
+	// THE NEXT PROCESS HOLDS THEM BEFORE IT ASKS, and a probe that fails keeps them.
+	p.answer(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+
+	next := ownAt(t, path, p, log)
+	if held := next.Held(); !slices.Equal(held, want) {
+		t.Fatalf("the next process holds %v before it asks, want %v", held, want)
+	}
+
+	next.Learn(t.Context())
+
+	if held := next.Held(); !slices.Equal(held, want) {
+		t.Fatalf("the next process holds %v after a failed probe, want %v", held, want)
+	}
+
+	if said := aboveDebug(buf, mu); strings.Contains(said, "203.0.113") || strings.Contains(said, "198.51.100") ||
+		strings.Contains(said, "SECRETVALUE") {
+		t.Fatalf("an address or the probe's URL was logged above debug:\n%s", said)
+	}
+
+	if p.count() != 4 {
+		t.Errorf("the probe was asked %d times, want 4", p.count())
+	}
+}
+
+// EACH ADDRESS SEEN WITHIN A WEEK OF THE NEWEST IS KEPT, AT MOST EIGHT (#1437): one seen longer
+// before goes, the newest eight stay, and a probe that has failed for longer than a week keeps
+// every one, since what is kept is judged by the newest, never by the clock.
+func TestOwnAddressesAreKeptByTheNewest(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	at := func(raw string, ago time.Duration) seenAddress {
+		return seenAddress{addr: netip.MustParseAddr(raw), last: base.Add(-ago)}
+	}
+
+	got := mergeSeen([]seenAddress{at("203.0.113.1", 8*24*time.Hour), at("203.0.113.2", 6*24*time.Hour)},
+		[]seenAddress{at("203.0.113.3", 0)})
+	if want := []netip.Addr{netip.MustParseAddr("203.0.113.3"), netip.MustParseAddr("203.0.113.2")}; !slices.Equal(addrsOf(got), want) {
+		t.Errorf("kept %v, want %v", addrsOf(got), want)
+	}
+
+	// SEEN AGAIN IS SEEN LATER, once.
+	got = mergeSeen([]seenAddress{at("203.0.113.1", 6*24*time.Hour), at("203.0.113.2", time.Hour)},
+		[]seenAddress{at("203.0.113.1", 0)})
+	if want := []netip.Addr{netip.MustParseAddr("203.0.113.1"), netip.MustParseAddr("203.0.113.2")}; !slices.Equal(addrsOf(got), want) {
+		t.Errorf("an address seen again: kept %v, want %v", addrsOf(got), want)
+	}
+
+	var many []seenAddress
+	for i := range 12 {
+		many = append(many, at(netip.AddrFrom4([4]byte{203, 0, 113, byte(10 + i)}).String(), time.Duration(i)*time.Hour))
+	}
+
+	got = mergeSeen(nil, many)
+	if len(got) != MaxOwnAddresses || got[0].addr != netip.MustParseAddr("203.0.113.10") ||
+		got[MaxOwnAddresses-1].addr != netip.MustParseAddr("203.0.113.17") {
+		t.Errorf("twelve seen: kept %v, want the newest %d", addrsOf(got), MaxOwnAddresses)
+	}
+
+	// A RECORD A MONTH OLD, its probe failing since, is kept whole.
+	old := []seenAddress{at("203.0.113.1", 30*24*time.Hour), at("203.0.113.2", 31*24*time.Hour)}
+	if got := mergeSeen(old, nil); len(got) != 2 {
+		t.Errorf("a month-old record kept %v, want both", addrsOf(got))
+	}
+}
+
+func addrsOf(seen []seenAddress) []netip.Addr {
+	out := make([]netip.Addr, 0, len(seen))
+	for _, s := range seen {
+		out = append(out, s.addr)
+	}
+
+	return out
+}
+
+// A RECORD THAT CANNOT BE READ IS NEVER WRITTEN OVER (#1437): what it held is not known, so the
+// node refuses what it learns now and leaves the record for an operator; one that can be read
+// again later is merged with what was learned meanwhile.
+func TestAnUnreadableOwnAddressRecordIsNotWrittenOver(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "own-addresses.json")
+	if err := os.WriteFile(path, []byte(`{"schema":1,"addresses":[{"address":"203.0.113.9","last_seen":"x"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p := newProbeServer(t, says("203.0.113.7"))
+	o := ownAt(t, path, p, slog.New(slog.DiscardHandler))
+	o.Learn(t.Context())
+
+	if held := o.Held(); !slices.Equal(held, []netip.Addr{netip.MustParseAddr("203.0.113.7")}) {
+		t.Fatalf("with an unreadable record it holds %v, want what it learned", held)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(raw), "203.0.113.9") || strings.Contains(string(raw), "203.0.113.7") {
+		t.Fatalf("the unreadable record was written over: %s, %v", raw, err)
+	}
+
+	// PUT RIGHT, it is read and merged at the next look.
+	good := `{"schema":1,"addresses":[{"address":"203.0.113.9","last_seen":"2026-12-04T11:30:00Z"}]}`
+	if err := os.WriteFile(path, []byte(good), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if held := o.Held(); !slices.Contains(held, netip.MustParseAddr("203.0.113.9")) ||
+		!slices.Contains(held, netip.MustParseAddr("203.0.113.7")) {
+		t.Fatalf("after the record was put right it holds %v", held)
+	}
+
+	for name, body := range map[string]string{
+		"another schema": `{"schema":2,"addresses":[]}`,
+		"an unknown key": `{"schema":1,"addresses":[],"extra":1}`,
+		"IPv6":           `{"schema":1,"addresses":[{"address":"2001:db8::1","last_seen":"2026-12-04T00:00:00Z"}]}`,
+		"no time":        `{"schema":1,"addresses":[{"address":"203.0.113.9"}]}`,
+		"two documents":  `{"schema":1,"addresses":[]}{}`,
+		"too many": `{"schema":1,"addresses":[` + strings.TrimSuffix(strings.Repeat(
+			`{"address":"203.0.113.9","last_seen":"2026-12-04T00:00:00Z"},`, MaxOwnAddresses+1), ",") + `]}`,
+	} {
+		bad := filepath.Join(t.TempDir(), "own.json")
+		if err := os.WriteFile(bad, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := readOwnAddresses(bad); err == nil {
+			t.Errorf("%s: the record was read", name)
+		}
+	}
+
+	if seen, err := readOwnAddresses(filepath.Join(t.TempDir(), "absent.json")); err != nil || seen != nil {
+		t.Errorf("an absent record read as %v, %v; want none", seen, err)
+	}
+}
+
+// A NODE THAT LEARNS NO ADDRESS ASKS NOTHING AND HOLDS NOTHING, and so does a nil one.
+func TestANodeThatLearnsNoAddressAsksNothing(t *testing.T) {
+	t.Parallel()
+
+	p := newProbeServer(t, says("203.0.113.7"))
+	o := ownAt(t, filepath.Join(t.TempDir(), "own.json"), p, slog.New(slog.DiscardHandler))
+	o.probe = ""
+
+	o.Learn(t.Context())
+
+	if o.Configured() || len(o.Held()) != 0 || p.count() != 0 {
+		t.Fatalf("a node with no probe: configured %v, held %v, asked %d", o.Configured(), o.Held(), p.count())
+	}
+
+	var none *OwnAddresses
+
+	none.Learn(t.Context())
+
+	if none.Configured() || none.Held() != nil || none.prefixes() == nil && len(none.prefixes()) != 0 {
+		t.Fatal("a nil node's own addresses are not none")
+	}
+}

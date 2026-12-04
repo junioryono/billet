@@ -717,3 +717,14 @@ func UnsettledWhy(err error) string {
 type WorkspaceKeeper interface {
 	KeepWorkspaces(ctx context.Context, running []*Instance)
 }
+
+// OwnAddressRefuser is a WorkspaceHost that can learn its node's own public address and
+// refuse it to every workspace (node.egress.own_address, #1437). Learns says it was asked
+// to; Refuses says it holds at least one such address, which every workspace is refused.
+//
+// AN OPTIONAL CAPABILITY THAT CARRIES NO SAFETY INVARIANT BY ITS ABSENCE: a backend without
+// it says it refuses no own address, and a control plane that requires one places it no
+// workspace.
+type OwnAddressRefuser interface {
+	OwnAddress() (learns, refuses bool)
+}

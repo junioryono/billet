@@ -48,7 +48,8 @@ func (w *workspaceCapability) awaiting() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	return w.published == nil || !w.published.Runs || !w.published.Browsers
+	return w.published == nil || !w.published.Runs || !w.published.Browsers ||
+		w.published.OwnAddress == nodeapi.OwnAddressUnlearned
 }
 
 // gain takes into what is published whatever now adds to it, answering whether it added
@@ -78,6 +79,12 @@ func (w *workspaceCapability) gain(now *nodeapi.WorkspaceCapability) bool {
 	merged.Forks = merged.Forks || now.Forks
 	merged.Browsers = merged.Browsers || now.Browsers
 
+	// AN OWN ADDRESS ONCE LEARNED IS HELD (#1437): the node keeps it, and refuses it, so a
+	// later reading that learns none yet says less than is true.
+	if now.OwnAddress == nodeapi.OwnAddressRefused {
+		merged.OwnAddress = nodeapi.OwnAddressRefused
+	}
+
 	for _, home := range now.Homes {
 		if !merged.ServesHome(home.Kind) {
 			merged.Homes = append(merged.Homes, home)
@@ -92,7 +99,8 @@ func (w *workspaceCapability) gain(now *nodeapi.WorkspaceCapability) bool {
 
 	gained := merged.Runs != w.published.Runs || merged.Builds != w.published.Builds ||
 		merged.Suspends != w.published.Suspends || merged.Forks != w.published.Forks ||
-		merged.Browsers != w.published.Browsers || len(merged.Homes) != len(w.published.Homes)
+		merged.Browsers != w.published.Browsers || len(merged.Homes) != len(w.published.Homes) ||
+		merged.OwnAddress != w.published.OwnAddress
 
 	w.published = &merged
 

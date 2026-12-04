@@ -38,6 +38,11 @@ type WorkspaceNetwork struct {
 	// list, at most MaxEgressDeny, never a request's or a golden's to change. A node behind
 	// NAT lists its own public address and its router's here.
 	Deny []string `yaml:"-"`
+	// RequireOwnAddress is egress.require_own_address (#1437): a workspace is placed only on
+	// a node whose registration says it learned its own public address and refuses it
+	// (node.egress.own_address). A node that says no or could not tell, or is too old to say,
+	// is placed none.
+	RequireOwnAddress bool `yaml:"-"`
 }
 
 // EgressShape is the egress's level and whether the package managers' hosts are added: as
@@ -202,8 +207,8 @@ func agentComponentNames() string {
 	return strings.Join(names, ", ")
 }
 
-// decodeEgress reads server.workspaces.network.egress: allow, level and package_managers, each
-// once, and no other key. Egress is always made, so a block naming a level alone is a list of
+// decodeEgress reads server.workspaces.network.egress: allow, level, package_managers, deny and
+// require_own_address, each once, and no other key. Egress is always made, so a block naming a level alone is a list of
 // nothing under it.
 func (n *WorkspaceNetwork) decodeEgress(value *yaml.Node) error {
 	egress := &TierEgress{}
@@ -237,6 +242,11 @@ func (n *WorkspaceNetwork) decodeEgress(value *yaml.Node) error {
 				return fmt.Errorf("line %d: server.workspaces.network.egress.deny must be a list of IPv4 networks: "+
 					"%w", key.Line, err)
 			}
+		case "require_own_address":
+			if err := val.Decode(&n.RequireOwnAddress); err != nil {
+				return fmt.Errorf("line %d: server.workspaces.network.egress.require_own_address must be true or "+
+					"false: %w", key.Line, err)
+			}
 		case "package_managers":
 			var on bool
 			if err := val.Decode(&on); err != nil {
@@ -247,7 +257,7 @@ func (n *WorkspaceNetwork) decodeEgress(value *yaml.Node) error {
 			n.PackageManagers = &on
 		default:
 			return fmt.Errorf("line %d: server.workspaces.network.egress has no key %q (allow, level, "+
-				"package_managers, deny)", key.Line, key.Value)
+				"package_managers, deny, require_own_address)", key.Line, key.Value)
 		}
 	}
 

@@ -608,6 +608,18 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 	// below it, a node is taken to suspend nothing, so no generation is written in the clear.
 	out.Suspends = suspends && negotiated >= nodeapi.VersionSealedSuspends
 
+	// THE OWN ADDRESS ONLY AT THE WIRE THAT SAYS IT (VersionOwnAddress, #1437): below it, the
+	// answer is unknown. At it, absent is a node that learns none, and anything but the two
+	// words it sends is one that could not tell.
+	switch {
+	case negotiated < nodeapi.VersionOwnAddress:
+		out.OwnAddress = ""
+	case out.OwnAddress == "":
+		out.OwnAddress = alloc.OwnAddressNo
+	case out.OwnAddress != nodeapi.OwnAddressRefused:
+		out.OwnAddress = nodeapi.OwnAddressUnlearned
+	}
+
 	// HOMES ONLY AT THE WIRE THAT CARRIES THEM (VersionHomes): below it, a node is taken to
 	// attach none, and is never sent one.
 	if negotiated < nodeapi.VersionHomes {

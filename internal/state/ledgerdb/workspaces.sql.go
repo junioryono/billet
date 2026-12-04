@@ -922,7 +922,7 @@ func (q *Queries) ListWorkspaceGenerations(ctx context.Context, workspaceID stri
 const listWorkspaceNodes = `-- name: ListWorkspaceNodes :many
 SELECT name, provider, site, total_vcpu, total_memory, wire_version, architectures,
        runs_workspaces, builds_goldens, golden_store, suspends_workspaces, runs_browsers,
-       forks_workspaces
+       forks_workspaces, own_address
   FROM nodes
  WHERE live = 1 AND drained = 0
  ORDER BY name
@@ -942,6 +942,7 @@ type ListWorkspaceNodesRow struct {
 	SuspendsWorkspaces int64
 	RunsBrowsers       int64
 	ForksWorkspaces    int64
+	OwnAddress         string
 }
 
 // The hosts a workspace or a golden build may be placed on: in contact, taking
@@ -969,6 +970,7 @@ func (q *Queries) ListWorkspaceNodes(ctx context.Context) ([]ListWorkspaceNodesR
 			&i.SuspendsWorkspaces,
 			&i.RunsBrowsers,
 			&i.ForksWorkspaces,
+			&i.OwnAddress,
 		); err != nil {
 			return nil, err
 		}
@@ -1493,8 +1495,8 @@ const recordNodeWorkspaceCapability = `-- name: RecordNodeWorkspaceCapability :e
 UPDATE nodes
    SET runs_workspaces = $1, builds_goldens = $2,
        golden_store = $3, suspends_workspaces = $4,
-       forks_workspaces = $5
- WHERE name = $6
+       forks_workspaces = $5, own_address = $6
+ WHERE name = $7
 `
 
 type RecordNodeWorkspaceCapabilityParams struct {
@@ -1503,6 +1505,7 @@ type RecordNodeWorkspaceCapabilityParams struct {
 	GoldenStore        string
 	SuspendsWorkspaces int64
 	ForksWorkspaces    int64
+	OwnAddress         string
 	Name               string
 }
 
@@ -1515,6 +1518,7 @@ func (q *Queries) RecordNodeWorkspaceCapability(ctx context.Context, arg RecordN
 		arg.GoldenStore,
 		arg.SuspendsWorkspaces,
 		arg.ForksWorkspaces,
+		arg.OwnAddress,
 		arg.Name,
 	)
 	return err

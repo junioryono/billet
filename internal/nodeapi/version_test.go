@@ -193,6 +193,15 @@ func TestBarrierVersionsAgree(t *testing.T) {
 		t.Errorf("nodeapi.VersionWorkspaceForks = %d, alloc.ForksWireVersion = %d: a host between the two "+
 			"would be recorded forking at a wire that never says it", VersionWorkspaceForks, alloc.ForksWireVersion)
 	}
+	if VersionOwnAddress != alloc.OwnAddressWireVersion {
+		t.Errorf("nodeapi.VersionOwnAddress = %d, alloc.OwnAddressWireVersion = %d: a host between the two "+
+			"would be recorded saying whether it refuses its own address at a wire that does not say it",
+			VersionOwnAddress, alloc.OwnAddressWireVersion)
+	}
+	if OwnAddressRefused != alloc.OwnAddressYes || OwnAddressUnlearned != alloc.OwnAddressCouldNotTell {
+		t.Errorf("the wire's own-address words %q and %q are not the ledger's %q and %q", OwnAddressRefused,
+			OwnAddressUnlearned, alloc.OwnAddressYes, alloc.OwnAddressCouldNotTell)
+	}
 
 	if VersionWorkspaceSuspends != alloc.SaidSuspendsWireVersion {
 		t.Errorf("nodeapi.VersionWorkspaceSuspends = %d, alloc.SaidSuspendsWireVersion = %d: a host saying it "+
