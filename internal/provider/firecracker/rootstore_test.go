@@ -105,7 +105,8 @@ func (d madeElsewhereDisk) RootStoreOf(context.Context, string) (string, error) 
 
 // A ROOT DISK MADE ELSEWHERE THAN ITS DISK FIRST NAMED IS RECORDED WHERE IT WAS MADE
 // (#707), once it is made, so a teardown by a node configured since discards it there;
-// a disk that cannot say, or names nothing, leaves what was recorded before the clone.
+// a disk that cannot say, or names nothing, fails the launch, whose unwind discards
+// the clone and leaves no jail.
 func TestALaunchRecordsWhereItsRootDiskWasMadeOnceMade(t *testing.T) {
 	t.Parallel()
 
@@ -116,8 +117,6 @@ func TestALaunchRecordsWhereItsRootDiskWasMadeOnceMade(t *testing.T) {
 	}{
 		"made in the store":  {of: "ceph:bbbb/billet-cache", want: "ceph:bbbb/billet-cache"},
 		"made where it said": {of: "thin", want: "thin"},
-		"cannot say":         {ofErr: errors.New("ceph: timed out"), want: "thin"},
-		"names nothing":      {want: "thin"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -131,6 +130,38 @@ func TestALaunchRecordsWhereItsRootDiskWasMadeOnceMade(t *testing.T) {
 			res, err := resourcesOf(h.p.jailFor(theInstance))
 			if err != nil || res.RootStore != tc.want {
 				t.Fatalf("the jail records its root disk made in %q (%v), want %q", res.RootStore, err, tc.want)
+			}
+		})
+	}
+
+	for name, tc := range map[string]struct {
+		of    string
+		ofErr error
+	}{
+		"cannot say":    {ofErr: errors.New("ceph: timed out")},
+		"names nothing": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.disk.rootStore = "thin"
+			h.p.disk = madeElsewhereDisk{fakeDisk: h.disk, of: tc.of, ofErr: tc.ofErr}
+
+			if _, err := h.p.Launch(t.Context(), aSpec()); err == nil || !strings.Contains(err.Error(), "root disk") {
+				t.Fatalf("a launch whose disk %s answered %v", name, err)
+			}
+
+			h.disk.mu.Lock()
+			discarded := slices.Clone(h.disk.discarded)
+			h.disk.mu.Unlock()
+
+			if !slices.Contains(discarded, theInstance) {
+				t.Errorf("the launch's clone was not discarded: %v", discarded)
+			}
+
+			if _, err := os.Stat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the failed launch's jail was left: %v", err)
 			}
 		})
 	}

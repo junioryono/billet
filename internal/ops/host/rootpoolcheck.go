@@ -37,7 +37,8 @@ var hostRootPoolOps = rootPoolOps{
 //
 // THE PROOF NEEDS ROOT, to open the drive, so a check run as another user says it
 // could not tell rather than calling the drive fine; run as root, a drive the proof
-// refuses fails the check, as it refuses the node's start.
+// refuses fails the check, since the node then starts without its pool and makes
+// every root disk in the site's store (#707).
 func checkRootPool(ctx context.Context, env cli.Env, cfg *config.Config, run thinpool.Runner, root bool,
 	ops rootPoolOps,
 ) error {
@@ -52,15 +53,16 @@ func checkRootPool(ctx context.Context, env cli.Env, cfg *config.Config, run thi
 		return err
 	}
 
+	// THE ROOT DISKS THE POOL DID NOT TAKE, AND THE VOLUMES WAITING ON IT, said whatever
+	// the pool's state below and whoever runs the check (#707).
+	reportRootDiskFallback(env, cfg.Node.StateDir)
+
 	if !root {
 		fmt.Fprintf(env.Stdout, "rootpool whether %s and %s are a drive of their own cannot be told without root; "+
 			"run billet check as root\n", rp.Metadata, rp.Data)
 
 		return nil
 	}
-
-	// THE ROOT DISKS THE POOL DID NOT TAKE, said whatever the pool's state below (#707).
-	reportRootDiskFallback(env, cfg.Node.StateDir)
 
 	proved, err := ops.prove(ctx, run, configured)
 	if err != nil {
@@ -121,9 +123,27 @@ func checkRootPool(ctx context.Context, env cli.Env, cfg *config.Config, run thi
 
 // reportRootDiskFallback says how many root disks were made in the site's store because
 // the pool could not take them, since it last took one, and why: a warning, since the
-// node keeps its capacity meanwhile and its OSDs take those writes again. A record that
-// cannot be read is said so, never as none.
+// node keeps its capacity meanwhile and its OSDs take those writes again; and how many
+// discarded volumes wait for the pool to remove them, each keeping its origin, and its
+// generation, in the store. A record that cannot be read is said so, never as none.
 func reportRootDiskFallback(env cli.Env, stateDir string) {
+	switch reg, err := thinpool.OpenRegistry(stateDir); {
+	case err != nil:
+		fmt.Fprintf(env.Stdout, "rootpool how many discarded root disks wait on the pool cannot be told: %v\n", err)
+	default:
+		waiting := 0
+		for _, v := range reg.Volumes() {
+			if v.Discarded {
+				waiting++
+			}
+		}
+
+		if waiting > 0 {
+			fmt.Fprintf(env.Stdout, "rootpool %d discarded root disk(s) wait for the node's purge to remove them "+
+				"from the pool\n", waiting)
+		}
+	}
+
 	f, ok, err := thinroot.ReadFallback(stateDir)
 
 	switch {

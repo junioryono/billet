@@ -15,8 +15,9 @@ import (
 // each by its methods, so the provider imports neither and this package, which wires
 // them, is where it is proved.
 var (
-	_ firecracker.RootDisk = (*thinroot.Disk)(nil)
-	_ thinroot.Store       = (*ceph.Client)(nil)
+	_ firecracker.RootDisk     = (*thinroot.Disk)(nil)
+	_ firecracker.RootStoreOfs = (*thinroot.Disk)(nil)
+	_ thinroot.Store           = (*ceph.Client)(nil)
 )
 
 // clonesOnly is a store whose clones and origin listing are all a degraded disk asks
@@ -33,6 +34,8 @@ func (s *clonesOnly) CloneRoot(_ context.Context, image, name string, _ config.B
 }
 
 func (*clonesOnly) Origins(context.Context, string) ([]string, error) { return nil, nil }
+
+func (*clonesOnly) StoreID(context.Context) (string, error) { return "ceph:fsid/billet-cache", nil }
 
 // A NODE'S START NEVER ACTIVATES A POOL ON A DRIVE IT CANNOT PROVE ITS OWN, AND KEEPS
 // ITS CAPACITY WITHOUT IT (#707): the proof comes first, a device the kernel does not

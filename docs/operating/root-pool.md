@@ -39,17 +39,21 @@ A launch is made as an RBD clone in the cache pool instead, as on a node without
 - the root disk is larger than the pool's free data;
 - the pool could not be proved and activated at the node's start (the node tries both again at the first sweep at least five minutes after its last try, so within about ten minutes, and never makes a pool).
 
-The node keeps its capacity, and that job's writes go to the OSDs. Each such launch is recorded in `<node.state_dir>/root-pool-fallback.json`, which the next launch on the pool clears. `billet check` warns on the record, and the node's metrics report it as `billet_node_root_disk_fallbacks{reason}` and `billet_node_root_disk_fallback_since_seconds`. Any other failure on the pool still fails the launch.
+The node keeps its capacity, and that job's writes go to the OSDs. Before each such clone the node records it, with the cluster and pool it is made in, in `<node.state_dir>/root-store-clones.json`, so its teardown discards it where it is. Each launch made there is counted in `<node.state_dir>/root-pool-fallback.json` once its clone is made, and the next launch on the pool clears the count. `billet check` warns on the record, and the node's metrics report it as `billet_node_root_disk_fallbacks{reason}` and `billet_node_root_disk_fallback_since_seconds`. Any other failure on the pool still fails the launch.
 
 Guests already running on a pool that ran out of space or failed have lost writes. They are stopped and their jobs recorded as disrupted, as ADR-033 describes.
 
-A discarded root disk is removed by the node's purge after its sweep. The purge discards the volume's blocks first, so the drive is told which blocks are free; a thin volume's delete does not tell it.
+A discarded root disk is removed by the node's purge after its sweep. The purge discards the volume's blocks first, so the drive is told which blocks are free; a thin volume's delete does not tell it. It discards 4 GiB at a time, each only while nothing holds the volume open, so a launch waits at most for one of those (179 ms on the reference drive). Before it frees anything it reads the pool, and marks the guests on it first if the pool is out of space or failed. `billet check` says how many discarded volumes are waiting for the purge, which happens while the node runs without its pool.
 
 ## Replacing the drive
 
-A worn or dead drive needs no drain. While its pool cannot be proved, the node runs on Ceph:
+A worn drive that still works holds the root disks of the jobs running on it, and a falling-back launch moves only new jobs. Replace it as you would any change that stops a node's jobs:
 
-1. Replace the drive, stopping the host if its slot needs it, and run `billet node thin-pool init` on the new one. It writes the same partition labels, so the configuration does not change.
-2. The node proves and activates the new pool at its next start, or, if it is running without a pool, within about ten minutes.
+1. Drain the node (`billet drain`), so no job is left on the drive.
+2. Stop the node and the host, replace the drive, and boot. The old pool's device-mapper devices are gone after the reboot; without one, remove them (`dmsetup remove`) before the next step, since a start finds a pool of its name still loaded and proves it again rather than the new one.
+3. Run `billet node thin-pool init` on the new drive. It writes the same partition labels, so the configuration does not change.
+4. Start the node and resume it. It proves and activates the new pool.
 
-Volumes recorded on the old pool are removed from the new one as done, since the registry never reuses a thin id.
+A drive that has already died has taken its guests' disks with it: those guests are stopped and their jobs recorded as disrupted, and new launches go to Ceph. A node that was started without its pool asks for it again at the first sweep at least five minutes after its last try, so it takes the new drive within about ten minutes of `thin-pool init`; a node whose pool failed after it started keeps the failed pool until it is restarted.
+
+Volumes the registry recorded on the old pool are removed from the new one as done, since the registry never reuses a thin id. A replacement drive must be blank, and `thin-pool init` refuses one that is not; never move a drive with a pool on it from another node, whose thin ids this node's registry did not give.

@@ -137,9 +137,9 @@ type RootPoolConfig struct {
 	FillLimitPercent int `yaml:"fill_limit_percent,omitempty"`
 }
 
-// DefaultRootPoolFillLimit is the fill past which a node makes new root disks in the
-// site's store rather than on its root pool: room for the guests already running to keep writing, since a full pool
-// fails their writes (ADR-033).
+// DefaultRootPoolFillLimit is the fill past which a node makes new root disks in
+// the site's store rather than on its root pool: room for the guests already running
+// to keep writing, since a full pool fails their writes (ADR-033).
 const DefaultRootPoolFillLimit = 85
 
 // The cpu placements a Firecracker node may ask for. COMPACT gives a guest whole

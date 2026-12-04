@@ -100,8 +100,15 @@ func openRootPool(
 		slog.Default().Error("the root pool cannot be proved and activated, so this node's root disks are made in the "+
 			"site's store until it can", "error", err)
 
-		disk, err = thinroot.NewDegraded(slog.Default(), store, cfg.Node.StateDir, prefix, rp.FillLimitPercent,
-			func(ctx context.Context) (*thinpool.Pool, error) { return provePool(ctx, rp, run) })
+		var named *thinpool.Pool
+
+		named, err = thinpool.New(thinpool.PoolName, rp.Metadata, rp.Data, run)
+		if err != nil {
+			return nil, err
+		}
+
+		disk, err = thinroot.NewDegraded(slog.Default(), store, named, cfg.Node.StateDir, prefix,
+			rp.FillLimitPercent, func(ctx context.Context) (*thinpool.Pool, error) { return provePool(ctx, rp, run) })
 	} else {
 		disk, err = thinroot.New(slog.Default(), store, pool, cfg.Node.StateDir, prefix, rp.FillLimitPercent)
 	}

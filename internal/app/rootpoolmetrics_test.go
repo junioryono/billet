@@ -68,7 +68,12 @@ func TestTheRootDiskFallbackGaugesAreItsRecord(t *testing.T) {
 type fixedStatus struct {
 	status thinpool.Status
 	err    error
+	// inactive is a pool of the name not active; activeErr one over other devices.
+	inactive  bool
+	activeErr error
 }
+
+func (f fixedStatus) Active(context.Context) (bool, error) { return !f.inactive, f.activeErr }
 
 func (f fixedStatus) Observe(context.Context) (thinpool.Status, error) { return f.status, f.err }
 
@@ -131,6 +136,28 @@ func TestARootPoolThatCannotBeReadReportsNothing(t *testing.T) {
 		return fixedStatus{err: errors.New("dmsetup: timed out")}, true, nil
 	})(t.Context()); err == nil || snap != nil {
 		t.Errorf("an unreadable pool reported %v, %v", snap, err)
+	}
+
+	// A POOL OF ITS NAME OVER OTHER DEVICES IS NOT THIS NODE'S (#707): a node that
+	// started without its pool reports none of another's counters, and one not active
+	// reports nothing.
+	status, err := thinpool.ParseStatus("0 2097152 thin-pool 1 10/4096 10/16384 - rw discard_passdown " +
+		"error_if_no_space - 1024")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if snap, err := rootPoolSnapshot(func() (poolStatus, bool, error) {
+		return fixedStatus{status: status, activeErr: errors.New("thinpool: billet-roots is over 259:3, not 259:1")},
+			true, nil
+	})(t.Context()); err == nil || snap != nil {
+		t.Errorf("a pool over other devices reported %v, %v", snap, err)
+	}
+
+	if snap, err := rootPoolSnapshot(func() (poolStatus, bool, error) {
+		return fixedStatus{status: status, inactive: true}, true, nil
+	})(t.Context()); err != nil || len(snap) != 0 {
+		t.Errorf("a pool not active reported %v, %v", snap, err)
 	}
 }
 

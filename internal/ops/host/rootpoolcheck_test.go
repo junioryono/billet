@@ -182,14 +182,65 @@ func TestTheRootPoolCheckSaysTheRootDisksMadeInTheStore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if out, _ := checkPool(t, cfg, true, &fakeRootPool{active: true, status: healthyPool}); !strings.Contains(out,
-		"whether root disks are being made in the site's store cannot be told") {
-		t.Errorf("a record that is not one printed %q", out)
+	if out, err := checkPool(t, cfg, true, &fakeRootPool{active: true, status: healthyPool}); err != nil ||
+		!strings.Contains(out, "whether root disks are being made in the site's store cannot be told") {
+		t.Errorf("a record that is not one answered %v and printed %q", err, out)
 	}
 
-	if out, _ := checkPool(t, pooledConfig, true, &fakeRootPool{active: true, status: healthyPool}); strings.Contains(out,
-		"site's store") {
-		t.Errorf("a node with no record printed %q", out)
+	// WITHOUT ROOT THE RECORD IS SAID TOO, before the drive's proof that needs root.
+	if out, err := checkPool(t, cfg, false, &fakeRootPool{}); err != nil ||
+		!strings.Contains(out, "whether root disks are being made in the site's store cannot be told") {
+		t.Errorf("a check without root answered %v and printed %q", err, out)
+	}
+
+	empty := &config.Config{Node: &config.NodeConfig{StateDir: t.TempDir(), Firecracker: pooledConfig.Node.Firecracker}}
+	if out, err := checkPool(t, empty, true, &fakeRootPool{active: true, status: healthyPool}); err != nil ||
+		strings.Contains(out, "site's store") || strings.Contains(out, "wait") {
+		t.Errorf("a node with no record answered %v and printed %q", err, out)
+	}
+}
+
+// THE DISCARDED VOLUMES WAITING ON THE POOL ARE COUNTED, and a registry that cannot be
+// read is said so, never as none.
+func TestTheRootPoolCheckCountsTheVolumesWaitingOnThePool(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfg := &config.Config{Node: &config.NodeConfig{StateDir: dir, Firecracker: pooledConfig.Node.Firecracker}}
+
+	reg, err := thinpool.OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reg.RecordOrigin("o", "g"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"billet-root-a", "billet-root-b", "billet-root-c"} {
+		if _, err := reg.Reserve(name, "o"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, name := range []string{"billet-root-a", "billet-root-c"} {
+		if err := reg.MarkDiscarded(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if out, err := checkPool(t, cfg, true, &fakeRootPool{active: true, status: healthyPool}); err != nil ||
+		!strings.Contains(out, "rootpool 2 discarded root disk(s) wait") {
+		t.Errorf("two volumes waiting answered %v and printed %q", err, out)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "thin-volumes.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if out, err := checkPool(t, cfg, true, &fakeRootPool{active: true, status: healthyPool}); err != nil ||
+		!strings.Contains(out, "how many discarded root disks wait on the pool cannot be told") {
+		t.Errorf("a registry that cannot be read answered %v and printed %q", err, out)
 	}
 }
 

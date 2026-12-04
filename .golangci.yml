@@ -753,6 +753,7 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/config$
             - github.com/junioryono/billet/internal/durablefile$
+            - github.com/junioryono/billet/internal/regularfile$
             - github.com/junioryono/billet/internal/store/ceph$
             - github.com/junioryono/billet/internal/thinpool$
 

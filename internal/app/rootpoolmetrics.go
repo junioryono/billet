@@ -25,8 +25,10 @@ var rootPoolFamilies = []metrics.Family{
 			"fill is unknown), each 1 when it is."},
 }
 
-// poolStatus reads a pool's status without committing it.
+// poolStatus reads a pool's status without committing it, once its table proves it
+// over the configured devices.
 type poolStatus interface {
+	Active(ctx context.Context) (bool, error)
 	Observe(ctx context.Context) (thinpool.Status, error)
 }
 
@@ -58,6 +60,17 @@ func rootPoolSnapshot(open func() (poolStatus, bool, error)) func(context.Contex
 		pool, ok, err := open()
 		if err != nil || !ok {
 			return metrics.Snapshot{}, err
+		}
+
+		// A POOL OF ITS NAME OVER OTHER DEVICES IS NOT THIS NODE'S, and its counters
+		// are not reported as this node's; none active reports none.
+		active, err := pool.Active(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		if !active {
+			return metrics.Snapshot{}, nil
 		}
 
 		status, err := pool.Observe(ctx)
@@ -105,8 +118,9 @@ var rootDiskFallbackFamilies = []metrics.Family{
 	{Name: familyRootDiskFallbacks, Labels: []string{"reason"},
 		Help: "How many root disks this node has made in the site's store because its root pool could not take " +
 			"them, since the last one the pool took, by the last reason given: unavailable (the pool could not be " +
-			"proved and activated), full (past its fill limit, out of space, read-only, asking for a check or " +
-			"failed) or unreadable (its fill could not be read). Absent while the pool takes every launch."},
+			"proved and activated), full (past its fill limit, out of space, read-only, asking for a check, " +
+			"failed, or with less free data than the root disk) or unreadable (its fill could not be read). " +
+			"Absent while the pool takes every launch."},
 	{Name: familyRootDiskFallbackSince,
 		Help: "When the first of those root disks was made, in Unix seconds. Absent while the pool takes every launch."},
 }

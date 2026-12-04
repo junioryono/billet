@@ -256,33 +256,45 @@ func (p *Pool) requireHealthy(ctx context.Context, after string) error {
 // that id (measured on kernel 7.0: `0 131072 thin 252:0 7 7:7`, the pool, the id and
 // the origin).
 func (p *Pool) ownsDevice(ctx context.Context, id uint32, name string) (bool, error) {
+	present, _, err := p.ownedLength(ctx, id, name)
+
+	return present, err
+}
+
+// ownedLength is ownsDevice with the device's length, in sectors, from its table.
+func (p *Pool) ownedLength(ctx context.Context, id uint32, name string) (bool, int64, error) {
 	out, err := p.run(ctx, "dmsetup", "table", name)
 	if err != nil {
 		if noSuchDevice(err) {
-			return false, nil
+			return false, 0, nil
 		}
 
-		return false, fmt.Errorf("thinpool: read the table of %s: %w", name, err)
+		return false, 0, fmt.Errorf("thinpool: read the table of %s: %w", name, err)
 	}
 
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	fields := strings.Fields(lines[0])
 
 	if len(lines) != 1 || len(fields) < 5 || fields[2] != "thin" || fields[4] != strconv.FormatUint(uint64(id), 10) {
-		return false, fmt.Errorf("thinpool: the device %s is not thin id %d, so it is not removed", name, id)
+		return false, 0, fmt.Errorf("thinpool: the device %s is not thin id %d, so it is not removed", name, id)
+	}
+
+	sectors, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || sectors <= 0 || fields[0] != "0" {
+		return false, 0, fmt.Errorf("thinpool: the device %s has a table of no length billet makes", name)
 	}
 
 	number, err := p.run(ctx, "dmsetup", "info", "-c", "--noheadings", "-o", "major,minor", p.Name)
 	if err != nil {
-		return false, fmt.Errorf("thinpool: read the device number of %s: %w", p.Name, err)
+		return false, 0, fmt.Errorf("thinpool: read the device number of %s: %w", p.Name, err)
 	}
 
 	if fields[3] != strings.TrimSpace(string(number)) {
-		return false, fmt.Errorf("thinpool: the device %s is thin id %d of pool %s, not of %s (%s), so it is not removed",
-			name, id, fields[3], p.Name, strings.TrimSpace(string(number)))
+		return false, 0, fmt.Errorf("thinpool: the device %s is thin id %d of pool %s, not of %s (%s), so it is not "+
+			"removed", name, id, fields[3], p.Name, strings.TrimSpace(string(number)))
 	}
 
-	return true, nil
+	return true, sectors, nil
 }
 
 // RemoveVolume removes the device name, once its table proves it thin id of this
@@ -315,28 +327,62 @@ func (p *Pool) RemoveVolume(ctx context.Context, id uint32, name string) error {
 	return p.requireHealthy(ctx, fmt.Sprintf("deleting thin id %d", id))
 }
 
-// Discard discards every block of the device name, once its table proves it thin id
-// of this pool, so the pool passes the blocks it frees down to its drive. A delete
-// passes none (measured on kernel 7.0, 2026-12-04: a thin id's delete returned its 4
-// GiB to the pool and sent the data device no discard, where blkdiscard of the volume
-// took 179 ms and sent 4 GiB of them), and a consumer drive full of blocks nothing
-// trimmed writes more for each it is given (#707). A device already gone has nothing
-// to discard.
-func (p *Pool) Discard(ctx context.Context, id uint32, name string) error {
+// DiscardChunk is the most of a volume one DiscardFrom discards: 4 GiB, which took
+// 179 ms on the reference drive (kernel 7.0, 2026-12-04), so a caller that holds a
+// lock across one call holds it about that long.
+const DiscardChunk int64 = 4 << 30
+
+// DiscardFrom discards up to DiscardChunk bytes of the device name's blocks from
+// offset, so the pool passes the blocks it frees down to its drive, and answers where
+// the next call goes on from and whether the volume is done: discarded to its end, or
+// gone. A delete passes none (measured on kernel 7.0, 2026-12-04: a thin id's delete
+// returned its 4 GiB to the pool and sent the data device no discard, where blkdiscard
+// of the volume took 179 ms and sent 4 GiB of them), and a consumer drive full of
+// blocks nothing trimmed writes more for each it is given (#707).
+//
+// ONLY ON PROOF, FOR EACH CALL: the device's table proves it thin id of this pool,
+// and its open count is 0, so a guest a teardown wrongly believed gone, whose VMM
+// still holds its disk, keeps every block (blkdiscard's O_EXCL does not conflict
+// with a VMM's plain open). A count that cannot be read discards nothing. Measured on
+// kernel 7.0 with dmsetup 1.02.185 and util-linux 2.39.3 on 2026-12-04: the count
+// reads 0 closed and 1 held by one reader, and a 4 MiB range discard freed exactly
+// 4 MiB of a loop device's backing file.
+func (p *Pool) DiscardFrom(ctx context.Context, id uint32, name string, offset int64) (int64, bool, error) {
 	if !validName(name) || name == p.Name {
-		return fmt.Errorf("thinpool: %q is not a volume name billet makes", name)
+		return offset, false, fmt.Errorf("thinpool: %q is not a volume name billet makes", name)
 	}
 
-	present, err := p.ownsDevice(ctx, id, name)
-	if err != nil || !present {
-		return err
+	if offset < 0 || offset%512 != 0 {
+		return offset, false, fmt.Errorf("thinpool: %d is no sector offset", offset)
 	}
 
-	if _, err := p.run(ctx, "blkdiscard", "/dev/mapper/"+name); err != nil {
-		return fmt.Errorf("thinpool: discard the blocks of %s: %w", name, err)
+	present, sectors, err := p.ownedLength(ctx, id, name)
+	if err != nil {
+		return offset, false, err
 	}
 
-	return nil
+	size := sectors * 512
+	if !present || offset >= size {
+		return size, true, nil
+	}
+
+	out, err := p.run(ctx, "dmsetup", "info", "-c", "--noheadings", "-o", "open", name)
+	if err != nil {
+		return offset, false, fmt.Errorf("thinpool: read whether %s is open: %w", name, err)
+	}
+
+	if open := strings.TrimSpace(string(out)); open != "0" {
+		return offset, false, fmt.Errorf("thinpool: %s is held open (%q), so none of its blocks is discarded", name,
+			open)
+	}
+
+	length := min(DiscardChunk, size-offset)
+	if _, err := p.run(ctx, "blkdiscard", "--offset", strconv.FormatInt(offset, 10), "--length",
+		strconv.FormatInt(length, 10), "/dev/mapper/"+name); err != nil {
+		return offset, false, fmt.Errorf("thinpool: discard the blocks of %s: %w", name, err)
+	}
+
+	return offset + length, offset+length >= size, nil
 }
 
 // deleteID deletes thin id from the pool; an id the pool does not have is done.
