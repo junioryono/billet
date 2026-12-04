@@ -45,7 +45,14 @@ type machine struct {
 func newMachine(t *testing.T) *machine {
 	t.Helper()
 
-	root := t.TempDir()
+	// THE ROOT BY ITS RESOLVED PATH: the proofs resolve every link, and macOS's
+	// temporary directory is under /var, a link to /private/var, so a machine rooted at
+	// the unresolved path would refuse its own devices as outside its /dev (#1499).
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	m := &machine{t: t, sys: filepath.Join(root, "sys"), proc: filepath.Join(root, "proc"),
 		dev: filepath.Join(root, "dev"), blkid: map[string]string{}, fail: map[string]error{},
 		numbers: map[string]string{}, unreadable: map[string]bool{}, nolog: map[string]bool{},
@@ -401,16 +408,24 @@ func TestAPoolOnWholeDrivesIsRefused(t *testing.T) {
 // A PATH THAT IS NO BLOCK DEVICE IS REFUSED, WHATEVER ITS NAME: the kernel's name is
 // read from the device's number, never from a basename.
 func TestAPathThatIsNoBlockDeviceIsRefused(t *testing.T) {
-	m := dedicatedDrive(t)
+	// A BLANK DRIVE OF THE NAME, holding nothing, which a proof by basename would prove
+	// blank: the refusal can only be the impostor's own.
+	m := newMachine(t)
+	m.disk("nvme2n1")
 	m.install()
 
-	impostor := filepath.Join(t.TempDir(), "nvme1n1")
+	if _, err := ProveBlank(t.Context(), m.run, filepath.Join(m.dev, "nvme2n1")); err != nil {
+		t.Fatalf("the blank drive of the impostor's name was refused: %v", err)
+	}
+
+	impostor := filepath.Join(t.TempDir(), "nvme2n1")
 	if err := os.WriteFile(impostor, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := ProveBlank(t.Context(), m.run, impostor); err == nil {
-		t.Error("a regular file named like a drive was proved blank")
+	if _, err := ProveBlank(t.Context(), m.run, impostor); err == nil ||
+		!strings.Contains(err.Error(), "is not a block device") {
+		t.Errorf("a regular file named like a blank drive answered %v", err)
 	}
 }
 
