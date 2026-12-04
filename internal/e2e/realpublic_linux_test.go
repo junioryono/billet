@@ -206,7 +206,10 @@ func (r *realWorkspaceStack) running(t *testing.T, name string) workspace.Worksp
 // It skips wherever requireRealWorkspaceHost does, and every image, volume and jail it makes is
 // named for it and removed.
 func TestRealFirecrackerFullWorkspaceReachesEveryPublicDestination(t *testing.T) {
-	env := requireRealWorkspaceHost(t)
+	env, ok := requireRealWorkspaceHost(t)
+	if !ok {
+		return
+	}
 
 	// A PUBLIC ADDRESS DENIED BESIDE ONE REACHED: the deny list, not the address, refuses it.
 	r := newRealWorkspaceStack(t, env, &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}},
@@ -284,7 +287,10 @@ func TestRealFirecrackerFullWorkspaceReachesEveryPublicDestination(t *testing.T)
 // registry with nothing on its own list, and what each wrote is logged; one that cannot reach a
 // host it needs fails, naming it.
 func TestRealFirecrackerLimitedWorkspaceRunsEachPackageManager(t *testing.T) {
-	env := requireRealWorkspaceHost(t)
+	env, ok := requireRealWorkspaceHost(t)
+	if !ok {
+		return
+	}
 
 	r := newRealWorkspaceStack(t, env, &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}},
 		Level: config.EgressFull}, alloc.GoldenBuildRequest{Scope: "acme/test", Network: &workspace.Network{

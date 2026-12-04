@@ -30,6 +30,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/realsandbox"
 	"github.com/junioryono/billet/internal/relay/mux"
 	"github.com/junioryono/billet/internal/workspacenet"
 )
@@ -52,14 +53,17 @@ import (
 // resolver, its DHCP renewal granted the golden's address, and a teardown leaves no veth
 // and no namespace behind.
 //
-// IT CHANGES ROUTES, FIREWALL TABLES AND SYSCTLS, so it runs only in a network namespace
-// thrown away for it (billet-testing), with a sysfs of its own, because sysfs shows the
-// devices of the namespace that mounted it and a teardown reads a veth's alias there:
-// `go test -c`, then `sudo BILLET_TEST_WORKSPACENET_NETNS=1 unshare -nm sh -c 'mount -t
-// sysfs sysfs /sys && exec ./firecracker.test -test.run ^TestRealWorkspaceNetworks$'`.
-// It needs root, ip, nsenter, sysctl and nft.
+// IT CHANGES ROUTES, FIREWALL TABLES AND SYSCTLS, so it runs itself in a sandbox of its own
+// (internal/realsandbox, #1299), whose `ip netns exec` gives it a sysfs of its own too, which
+// a teardown reads a veth's alias in, and whose namespaces' names carry the sandbox's tag:
+// `sudo BILLET_TEST_WORKSPACENET_NETNS=1 go test -run ^TestRealWorkspaceNetworks$
+// ./internal/provider/firecracker`, in the machine's own namespace. It needs root, ip,
+// nsenter, sysctl, nft and what a sandbox needs.
 func TestRealWorkspaceNetworks(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
-	n := newRealWorkspaceNet(t)
+	n, ok := newRealWorkspaceNet(t)
+	if !ok {
+		return
+	}
 
 	a := n.workspace(t, "a", provider.InstanceName("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"))
 	b := n.workspace(t, "b", provider.InstanceName("b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5"))
@@ -271,6 +275,8 @@ type realWorkspaceNet struct {
 	p            *Provider
 	hostPeerAddr netip.Addr
 	peerNS       string
+	// tag is the sandbox's, which every namespace this makes carries.
+	tag string
 }
 
 // layers proves each layer refuses on its own, the host's rules and the namespace's,
@@ -467,28 +473,16 @@ type realWorkspace struct {
 	net                *workspaceNet
 }
 
-func newRealWorkspaceNet(t *testing.T) *realWorkspaceNet {
+func newRealWorkspaceNet(t *testing.T) (*realWorkspaceNet, bool) {
 	t.Helper()
 
 	if os.Getenv("BILLET_TEST_WORKSPACENET_NETNS") != "1" {
-		t.Skip("set BILLET_TEST_WORKSPACENET_NETNS=1, as root, under unshare -n, to make real workspace networks")
+		t.Skip("set BILLET_TEST_WORKSPACENET_NETNS=1, as root in the machine's own namespace, to make real " +
+			"workspace networks in a sandbox of their own")
 	}
 
 	if os.Geteuid() != 0 {
 		t.Skip("not root")
-	}
-
-	// NEVER THE MACHINE'S OWN NAMESPACE: what follows deletes the role's guard and makes
-	// links and namespaces a production node would refuse to start beside.
-	own, err := os.Stat("/proc/thread-self/ns/net")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	first, err := os.Stat("/proc/1/ns/net")
-	if err != nil || os.SameFile(own, first) {
-		t.Fatalf("BILLET_TEST_WORKSPACENET_NETNS is set, and this runs in the machine's own network namespace or "+
-			"could not tell (%v): run it under unshare -n", err)
 	}
 
 	for _, bin := range []string{"ip", "nsenter", "sysctl", "nft"} {
@@ -497,52 +491,56 @@ func newRealWorkspaceNet(t *testing.T) *realWorkspaceNet {
 		}
 	}
 
-	n := &realWorkspaceNet{hostPeerAddr: netip.MustParseAddr("198.18.0.1"), peerNS: "ws-peer"}
-
-	clearOut := func() {
-		for _, args := range [][]string{
-			{"ip", "netns", "del", "ws-guest-a"}, {"ip", "netns", "del", "ws-guest-b"},
-			{"ip", "netns", "del", n.peerNS}, {"ip", "netns", "del", "ws-outside"},
-			{"ip", "link", "del", "wsbr0"}, {"ip", "link", "del", "wsup"}, {"ip", "link", "del", "wspeer"},
-			{"nft", "delete", "table", "inet", "billet_guard"},
-		} {
-			_ = run(args...) //nolint:errcheck // what a killed run left, if anything
-		}
+	// EVERYTHING ABOVE SKIPS BEFORE ANY SANDBOX IS MADE.
+	sandbox, ok := realsandbox.Enter(t)
+	if !ok {
+		return nil, false
 	}
 
-	clearOut()
-	t.Cleanup(clearOut)
+	tag := sandbox.Tag()
+	outside := "ws-outside-" + tag
+	n := &realWorkspaceNet{hostPeerAddr: netip.MustParseAddr("198.18.0.1"), peerNS: "ws-peer-" + tag, tag: tag}
+
+	// EACH NAME TAKEN AWAY ONLY ONCE THIS RUN HAS MADE IT, the namespaces' in the run's
+	// /run/netns among them: an add refused because the name is held fails, and leaves it.
+	made := func(gone []string, args ...string) {
+		t.Helper()
+		sh(t, args...)
+		t.Cleanup(func() { _ = run(gone...) }) //nolint:errcheck // what this run made, if it is still there
+	}
 
 	sh(t, "ip", "link", "set", "lo", "up")
 	sh(t, "sysctl", "-qw", "net.ipv4.ip_forward=1")
 
 	// THE TRUSTED BRIDGE, holding the address every guest's resolver asks: here a dummy,
 	// with a resolver of the test's own on it.
-	sh(t, "ip", "link", "add", "wsbr0", "type", "dummy")
+	made([]string{"ip", "link", "del", "wsbr0"}, "ip", "link", "add", "wsbr0", "type", "dummy")
 	sh(t, "ip", "addr", "add", realWorkspaceGateway.String(), "dev", "wsbr0")
 	sh(t, "ip", "link", "set", "wsbr0", "up")
 	serveDNS(t, netip.AddrPortFrom(realWorkspaceGateway.Addr(), 53))
 
 	// THE OUTSIDE WORLD, routed to through the host.
-	sh(t, "ip", "netns", "add", "ws-outside")
-	sh(t, "ip", "link", "add", "wsup", "type", "veth", "peer", "name", "wan", "netns", "ws-outside")
+	made([]string{"ip", "netns", "del", outside}, "ip", "netns", "add", outside)
+	made([]string{"ip", "link", "del", "wsup"}, "ip", "link", "add", "wsup", "type", "veth", "peer", "name", "wan",
+		"netns", outside)
 	sh(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wsup")
 	sh(t, "ip", "link", "set", "wsup", "up")
-	sh(t, "ip", "-n", "ws-outside", "addr", "add", "192.0.2.2/24", "dev", "wan")
-	sh(t, "ip", "-n", "ws-outside", "link", "set", "wan", "up")
-	sh(t, "ip", "-n", "ws-outside", "link", "set", "lo", "up")
-	sh(t, "ip", "-n", "ws-outside", "route", "add", "default", "via", "192.0.2.1")
+	sh(t, "ip", "-n", outside, "addr", "add", "192.0.2.2/24", "dev", "wan")
+	sh(t, "ip", "-n", outside, "link", "set", "wan", "up")
+	sh(t, "ip", "-n", outside, "link", "set", "lo", "up")
+	sh(t, "ip", "-n", outside, "route", "add", "default", "via", "192.0.2.1")
 
 	for _, a := range []netip.Addr{realWorkspaceAllowed, realWorkspaceHardcoded, realWorkspacePrivate} {
-		sh(t, "ip", "-n", "ws-outside", "addr", "add", a.String()+"/32", "dev", "lo")
+		sh(t, "ip", "-n", outside, "addr", "add", a.String()+"/32", "dev", "lo")
 		sh(t, "ip", "route", "add", a.String()+"/32", "via", "192.0.2.2")
-		listenIn(t, "ws-outside", netip.AddrPortFrom(a, 443), "outside")
-		echoIn(t, "ws-outside", netip.AddrPortFrom(a, realWorkspaceEchoPort))
+		listenIn(t, outside, netip.AddrPortFrom(a, 443), "outside")
+		echoIn(t, outside, netip.AddrPortFrom(a, realWorkspaceEchoPort))
 	}
 
 	// A PEER ON THE PHYSICAL NETWORK, which routes to the workspace range through the host.
-	sh(t, "ip", "netns", "add", n.peerNS)
-	sh(t, "ip", "link", "add", "wspeer", "type", "veth", "peer", "name", "eth0", "netns", n.peerNS)
+	made([]string{"ip", "netns", "del", n.peerNS}, "ip", "netns", "add", n.peerNS)
+	made([]string{"ip", "link", "del", "wspeer"}, "ip", "link", "add", "wspeer", "type", "veth", "peer", "name", "eth0",
+		"netns", n.peerNS)
 	sh(t, "ip", "addr", "add", n.hostPeerAddr.String()+"/24", "dev", "wspeer")
 	sh(t, "ip", "link", "set", "wspeer", "up")
 	sh(t, "ip", "-n", n.peerNS, "addr", "add", "198.18.0.2/24", "dev", "eth0")
@@ -557,11 +555,37 @@ func newRealWorkspaceNet(t *testing.T) *realWorkspaceNet {
 		"add rule inet billet_guard input iifname \"wsbr0\" ct status dnat ct original proto-dst 53 accept comment %q\n",
 		egress.GuardRuleComment)
 
-	cmd := exec.CommandContext(t.Context(), "nft", "-f", "-")
+	// ITS RULE ALONE TAKEN AWAY, by the handle the kernel echoed: the table and chain are the
+	// sandbox's own, and stay.
+	cmd := exec.CommandContext(t.Context(), "nft", "-e", "-a", "-f", "-")
 	cmd.Stdin = strings.NewReader(guard)
 
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("install the guard: %v: %s", err, out)
+	}
+
+	var handles []string
+
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if strings.HasPrefix(line, "add rule inet billet_guard input ") && len(fields) > 3 &&
+			fields[len(fields)-3] == "#" && fields[len(fields)-2] == "handle" {
+			handles = append(handles, fields[len(fields)-1])
+		}
+	}
+
+	// TAKEN AWAY WHATEVER IS FOUND, registered before the count is judged: the batch is in.
+	t.Cleanup(func() {
+		for _, h := range handles {
+			if err := run("nft", "delete", "rule", "inet", "billet_guard", "input", "handle", h); err != nil {
+				t.Errorf("take away the guard's rule this test added: %v", err)
+			}
+		}
+	})
+
+	if len(handles) != 1 {
+		t.Fatalf("nft echoed %d handles for the guard's one rule: %s", len(handles), out)
 	}
 
 	host := egress.NewHost(t.TempDir(), slog.Default())
@@ -574,7 +598,7 @@ func newRealWorkspaceNet(t *testing.T) *realWorkspaceNet {
 
 	n.p = realWorkspaceProvider(t, host)
 
-	return n
+	return n, true
 }
 
 // realWorkspaceProvider is a provider on this host with a stub VMM binary, which nothing
@@ -615,8 +639,9 @@ func realWorkspaceProvider(t *testing.T, host *egress.Host) *Provider {
 func (n *realWorkspaceNet) workspace(t *testing.T, tag, name string) *realWorkspace {
 	t.Helper()
 
-	guestNS := "ws-guest-" + tag
+	guestNS := "ws-guest-" + n.tag + "-" + tag
 	sh(t, "ip", "netns", "add", guestNS)
+	t.Cleanup(func() { _ = run("ip", "netns", "del", guestNS) }) //nolint:errcheck // this run's, if it is still there
 
 	p := n.p
 	p.guestLink = func(inside func(bin string, args ...string) error, tap string, _ int) error {

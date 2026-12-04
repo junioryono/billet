@@ -24,7 +24,10 @@ import (
 // It skips unless the machine can run a real microVM (requireRealHost) and the
 // node could count on this platform.
 func TestRealVCPUThreadsCountTheGuestsInstructions(t *testing.T) {
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 	counters, err := usage.HardwareCounters()
 	if err == nil {
 		err = usage.ProveCounting(counters)

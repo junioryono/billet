@@ -1,6 +1,7 @@
 package guest
 
 import (
+	"context"
 	"errors"
 	iofs "io/fs"
 	"os"
@@ -12,28 +13,30 @@ import (
 
 // A SCHEDULED RUN'S AGENT IS ASKED ITS PROMPT ONCE, WHERE ITS CONVERSATION BEGINS (#1321): the
 // begin's command is this binary's exec of Claude Code with the prompt read from its file, a
-// resume's is Claude Code's alone, and the mode is on both.
+// resume's carries none, and the mode is on both. EVERY ATTEMPT'S COMMAND IS THE EXEC (#1391),
+// which records how the agent ended in the agent's state directory.
 func TestAScheduledRunsAgentIsAskedItsPromptOnce(t *testing.T) {
 	t.Parallel()
 
 	c := agentStartConfig{claude: "/usr/local/bin/claude", name: "nightly-20261207-0900", conversation: conversation,
 		prompt: "Fix the flaky test.", permissionMode: "acceptEdits", promptFile: "/run/billet/agent-prompt",
-		billet: "/usr/libexec/billet/billet"}
+		billet: "/usr/libexec/billet/billet", state: "/run/billet/agent"}
 
 	claude := []string{"/usr/local/bin/claude", "--remote-control", "nightly-20261207-0900", "--session-id",
 		conversation, "--permission-mode", "acceptEdits"}
+	exec := []string{"/usr/libexec/billet/billet", "guest", "agent", "exec", "--state", "/run/billet/agent"}
 
-	if got, want := c.command(), append([]string{"/usr/libexec/billet/billet", "guest", "agent", "exec", "--prompt",
-		"/run/billet/agent-prompt", "--"}, claude...); !slices.Equal(got, want) {
+	if got, want := c.command(), append(append(exec, "--prompt", "/run/billet/agent-prompt", "--"), claude...); !slices.Equal(got, want) {
 		t.Errorf("the begin's command is %q, want %q", got, want)
 	}
 
 	resumed := c
 	resumed.resume = true
 
-	if got := resumed.command(); slices.Contains(got, "exec") || !slices.Contains(got, "--resume") ||
+	if got := resumed.command(); !slices.Equal(got[:len(exec)+1], append(exec, "--")) ||
+		slices.Contains(got, "--prompt") || !slices.Contains(got, "--resume") ||
 		!slices.Contains(got, "--permission-mode") {
-		t.Errorf("the resume's command is %q, want Claude Code's resume alone, in the run's mode", got)
+		t.Errorf("the resume's command is %q, want the exec of Claude Code's resume, no prompt, in the run's mode", got)
 	}
 
 	// THE SESSION'S COMMAND, AS THE START RUNS IT, IS THE EXEC, ending in Claude Code's, and
@@ -45,10 +48,12 @@ func TestAScheduledRunsAgentIsAskedItsPromptOnce(t *testing.T) {
 		t.Errorf("the session's arguments are %q, want the exec of Claude Code's command and no prompt", args)
 	}
 
-	// A PERSON'S WORKSPACE, asked nothing: Claude Code alone, no mode.
-	plain := agentStartConfig{claude: "/usr/local/bin/claude", name: "w", conversation: conversation}
-	if got := plain.command(); slices.Contains(got, "exec") || slices.Contains(got, "--permission-mode") {
-		t.Errorf("an unscheduled agent's command is %q, want Claude Code's alone", got)
+	// A PERSON'S WORKSPACE, asked nothing: the exec of Claude Code, no prompt, no mode.
+	plain := agentStartConfig{claude: "/usr/local/bin/claude", name: "w", conversation: conversation,
+		billet: "/usr/libexec/billet/billet", state: "/run/billet/agent"}
+	if got := plain.command(); !slices.Equal(got[:len(exec)+1], append(exec, "--")) ||
+		slices.Contains(got, "--prompt") || slices.Contains(got, "--permission-mode") {
+		t.Errorf("an unscheduled agent's command is %q, want the exec of Claude Code's alone", got)
 	}
 }
 
@@ -68,18 +73,18 @@ func TestThePromptIsTheAgentsLastArgument(t *testing.T) {
 
 	env, _, _ := testEnv()
 
-	err := agentExec(env, []string{"--prompt", path, "--", "/usr/local/bin/claude", "--remote-control", "w"},
-		func(argv0 string, argv, _ []string) error {
-			got = append([]string{argv0}, argv...)
+	err := agentExec(t.Context(), env, []string{"--prompt", path, "--state", t.TempDir(), "--", "/usr/local/bin/claude",
+		"--remote-control", "w"},
+		func(_ context.Context, argv, _ []string, _ <-chan os.Signal) (agentExit, error) {
+			got = argv
 
-			return nil
+			return agentExit{}, nil
 		}, func(iofs.FileInfo) bool { return true })
 	if err != nil {
 		t.Fatalf("agentExec: %v", err)
 	}
 
-	if want := []string{"/usr/local/bin/claude", "/usr/local/bin/claude", "--remote-control", "w", "--",
-		prompt}; !slices.Equal(got, want) {
+	if want := []string{"/usr/local/bin/claude", "--remote-control", "w", "--", prompt}; !slices.Equal(got, want) {
 		t.Errorf("the agent became %q, want %q", got, want)
 	}
 }
@@ -123,11 +128,11 @@ func TestAPromptItsStartDidNotLeaveStartsNothing(t *testing.T) {
 		started := false
 		env, _, _ := testEnv()
 
-		err := agentExec(env, []string{"--prompt", c.path, "--", "/usr/local/bin/claude"},
-			func(string, []string, []string) error {
+		err := agentExec(t.Context(), env, []string{"--prompt", c.path, "--", "/usr/local/bin/claude"},
+			func(context.Context, []string, []string, <-chan os.Signal) (agentExit, error) {
 				started = true
 
-				return errors.New("must not start")
+				return agentExit{}, errors.New("must not start")
 			}, func(iofs.FileInfo) bool { return c.roots })
 		if err == nil || started || strings.Contains(err.Error(), "secret words") {
 			t.Errorf("%s: started %t, answered %v; want refused before starting, quoting nothing", name, started, err)
@@ -146,12 +151,13 @@ func TestAStartsTaskIsOneAScheduledRunMayGive(t *testing.T) {
 	}
 
 	for name, change := range map[string]func(c *agentStartConfig){
-		"a resumed conversation": func(c *agentStartConfig) { c.resume = true },
-		"no conversation":        func(c *agentStartConfig) { c.conversation = "" },
-		"a mode with no prompt":  func(c *agentStartConfig) { c.prompt = "" },
-		"a mode outside the set": func(c *agentStartConfig) { c.permissionMode = "plan" },
-		"a NUL":                  func(c *agentStartConfig) { c.prompt = "a\x00b" },
-		"past its bound":         func(c *agentStartConfig) { c.prompt = strings.Repeat("a", maxAgentPrompt+1) },
+		"a resumed conversation":  func(c *agentStartConfig) { c.resume = true },
+		"no conversation":         func(c *agentStartConfig) { c.conversation = "" },
+		"a mode with no prompt":   func(c *agentStartConfig) { c.prompt = "" },
+		"begun here, not resumed": func(c *agentStartConfig) { c.beganHere = true },
+		"a mode outside the set":  func(c *agentStartConfig) { c.permissionMode = "plan" },
+		"a NUL":                   func(c *agentStartConfig) { c.prompt = "a\x00b" },
+		"past its bound":          func(c *agentStartConfig) { c.prompt = strings.Repeat("a", maxAgentPrompt+1) },
 	} {
 		c := base()
 		change(&c)
@@ -161,8 +167,15 @@ func TestAStartsTaskIsOneAScheduledRunMayGive(t *testing.T) {
 		}
 	}
 
-	// THE TASK ITSELF IS NOT WHAT REFUSES A GOOD ONE: only the missing agent does.
-	if c := base(); c.check() == nil || !strings.Contains(c.check().Error(), "not installed") {
-		t.Errorf("a good task's check answered %v, want only the agent's absence", c.check())
+	// THE TASK ITSELF IS NOT WHAT REFUSES A GOOD ONE: only the missing agent does. A
+	// supervisor's restart of a scheduled run is a resume in its mode, never its prompt again
+	// (#1391).
+	restart := base()
+	restart.prompt, restart.resume, restart.beganHere = "", true, true
+
+	for name, c := range map[string]agentStartConfig{"a begin": base(), "a restart's resume": restart} {
+		if err := c.check(); err == nil || !strings.Contains(err.Error(), "not installed") {
+			t.Errorf("%s: a good task's check answered %v, want only the agent's absence", name, err)
+		}
 	}
 }

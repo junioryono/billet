@@ -26,6 +26,18 @@ func TestCheckAcceptsOnlyWhatTheServiceWrites(t *testing.T) {
 		{Session: SessionUp, State: StateWaiting, Event: EventNotification},
 		{Session: SessionDown, State: StateFinished, Event: EventStop, At: "2026-12-02T09:30:00Z"},
 		{Session: SessionUp, State: StateFinished, Event: EventOther},
+		// #1391: an agent its supervisor saw end, how it ended beside it; and one it started again,
+		// so counted whatever its session.
+		{Session: SessionDown, State: StateNone, Restarts: 1},
+		{Session: SessionUp, State: StateWorking, Event: EventUserPromptSubmit, Restarts: 2},
+		{Session: SessionRestarting, State: StateNone, Exit: ExitCrashed, Restarts: 1},
+		{Session: SessionRestarting, State: StateNone, Exit: ExitUnknown, Restarts: MaxRestarts},
+		// THE ENDED AGENT'S FINISHED, its own: a run it finished before it ended is done.
+		{Session: SessionRestarting, State: StateFinished, Event: EventStop, At: "2026-12-04T09:00:00Z",
+			Exit: ExitCrashed, Restarts: 1},
+		{Session: SessionExited, State: StateFinished, Event: EventStop, Exit: ExitDeliberate},
+		{Session: SessionExited, State: StateNone, Exit: ExitStopped},
+		{Session: SessionExited, State: StateWorking, Exit: ExitCrashed, Restarts: MaxRestarts},
 	}
 	for _, a := range good {
 		if err := a.Check(); err != nil {
@@ -44,6 +56,16 @@ func TestCheckAcceptsOnlyWhatTheServiceWrites(t *testing.T) {
 		{Session: SessionUp, State: StateWorking, At: "2026-12-02T09:00:00.5Z"},
 		{Session: SessionUp, State: StateWorking, At: "2026-12-02T09:00:00+01:00"},
 		{Session: SessionUp, State: StateWorking, At: "yesterday"},
+		{Session: SessionUp, State: StateNone, Exit: ExitCrashed},
+		{Session: SessionExited, State: StateNone},
+		{Session: SessionExited, State: StateNone, Exit: "eaten"},
+		{Session: SessionRestarting, State: StateNone, Exit: ExitDeliberate, Restarts: 1},
+		{Session: SessionRestarting, State: StateNone, Exit: ExitStopped, Restarts: 1},
+		{Session: SessionRestarting, State: StateNone, Exit: ExitCrashed, Restarts: MaxRestarts + 1},
+		{Session: SessionExited, State: StateNone, Exit: ExitCrashed, Restarts: -1},
+		// A RESTART IS ONE: counted, and never with the ended agent's record other than its finished.
+		{Session: SessionRestarting, State: StateNone, Exit: ExitCrashed},
+		{Session: SessionRestarting, State: StateWorking, Event: EventUserPromptSubmit, Exit: ExitCrashed, Restarts: 1},
 	}
 	for _, a := range bad {
 		if err := a.Check(); !errors.Is(err, ErrMalformed) {
@@ -73,6 +95,30 @@ func TestReadAnswerIsStrict(t *testing.T) {
 		t.Errorf("Time() = %v", got.Time())
 	}
 
+	// AN AGENT STARTED AGAIN, ITS COUNT BESIDE AN ORDINARY SESSION (#1391), reads back whole.
+	again := Answer{Session: SessionUp, State: StateNone, Restarts: 1}
+	if line, err := again.encode(); err != nil {
+		t.Errorf("an agent started again is not written: %v", err)
+	} else if got, err := ReadAnswer(strings.NewReader(string(line))); err != nil || got != again {
+		t.Errorf("an agent started again read back as %+v (%v)", got, err)
+	}
+
+	// THE LONGEST ANSWER THE SERVICE WRITES (#1391) IS READ WHOLE, within the line's bound.
+	longest := Answer{Session: SessionRestarting, State: StateNone, Exit: ExitUnknown, Restarts: MaxRestarts}
+	if line, err := longest.encode(); err != nil {
+		t.Errorf("the longest answer is not written: %v", err)
+	} else if got, err := ReadAnswer(strings.NewReader(string(line))); err != nil || got != longest {
+		t.Errorf("the longest answer read back as %+v (%v)", got, err)
+	}
+
+	exited := Answer{Session: SessionExited, State: StateFinished, Event: EventStop, At: "2026-12-02T09:30:00Z",
+		Exit: ExitDeliberate, Restarts: 1}
+	if line, err := exited.encode(); err != nil {
+		t.Errorf("an exited answer is not written: %v", err)
+	} else if got, err := ReadAnswer(strings.NewReader(string(line))); err != nil || got != exited {
+		t.Errorf("an exited answer read back as %+v (%v)", got, err)
+	}
+
 	for name, line := range map[string]string{
 		"unknown member": `{"session":"up","state":"none","message":"hi"}`,
 		"twice":          `{"session":"up","session":"down","state":"none"}`,
@@ -83,6 +129,13 @@ func TestReadAnswerIsStrict(t *testing.T) {
 		"refused":        `{"session":"up","state":"none","event":"Stop"}`,
 		"a second line":  `{"session":"up","state":"none"}` + "\n" + `{"session":"down","state":"none"}`,
 		"missing state":  `{"session":"up"}`,
+		// #1391: an exit and its count only beside an ended session, a count only a number.
+		"an exit beside up":       `{"session":"up","state":"none","exit":"crashed"}`,
+		"restarts a string":       `{"session":"restarting","state":"none","exit":"crashed","restarts":"1"}`,
+		"restarts a fraction":     `{"session":"restarting","state":"none","exit":"crashed","restarts":1.5}`,
+		"restarts twice":          `{"session":"exited","state":"none","exit":"crashed","restarts":1,"restarts":2}`,
+		"an empty exit beside up": `{"session":"up","state":"none","exit":""}`,
+		"no restarts beside down": `{"session":"down","state":"none","restarts":0}`,
 		// A VALID ANSWER PADDED PAST THE BOUND: only the bound refuses it.
 		"past its bound": `{"session":"up","state":"none"}` + strings.Repeat(" ", maxLine),
 	} {

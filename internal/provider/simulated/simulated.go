@@ -295,6 +295,8 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 	appBuild := spec.Workload == provider.WorkloadGoldenBuild && spec.Application != nil
 
 	switch {
+	case appBuild && spec.Application.BuildTimeout < time.Second:
+		return nil, fmt.Errorf("simulated: %s is an application's golden build naming no build.timeout", spec.Name)
 	case appBuild && !spec.Egress.Listed():
 		return nil, fmt.Errorf("simulated: %s is an application's golden build, and runs only on a "+
 			"listed network", spec.Name)

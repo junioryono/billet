@@ -39,11 +39,14 @@ type Removals interface {
 }
 
 // Agent is what a workspace's agent is doing, as its guest reports it: Read false is a read
-// nothing answered, which decides nothing.
+// nothing answered, which decides nothing. Session is whether its session is up (#1324),
+// restarting or exited (#1391).
 type Agent struct {
-	Read         bool
-	State, Event string
-	At           time.Time
+	Read                  bool
+	Session, State, Event string
+	At                    time.Time
+	// Restarts is how many times in a row its guest's supervisor has started it again (#1391).
+	Restarts int
 }
 
 // AgentStates read a running workspace's agent, bounded, never an error.
@@ -87,6 +90,11 @@ type Controller struct {
 	// reads is when each running run's agent was last read, and asked when each refused
 	// suspend was last asked again.
 	reads, asked map[string]time.Time
+	// restarted is each running run whose agent this controller saw its guest's supervisor start
+	// again (#1391): the empty record of an attempt after a restart says nothing of whether the
+	// agent began the run, so it is never failed as one that did not start. In memory, as reads
+	// is: a successor that missed the restart judges as before.
+	restarted map[string]bool
 }
 
 // Option steers a controller, for internal/app and the harnesses.
@@ -152,7 +160,7 @@ func New(d Deps, opts ...Option) (*Controller, error) {
 
 	c := &Controller{alloc: d.Alloc, proofs: d.Proofs, removals: d.Removals, agents: d.Agents, branches: d.Branches,
 		prs: d.PullRequests, settings: d.Settings, homes: d.Homes, log: log, now: time.Now, every: defaultInterval,
-		reads: map[string]time.Time{}, asked: map[string]time.Time{}}
+		reads: map[string]time.Time{}, asked: map[string]time.Time{}, restarted: map[string]bool{}}
 
 	for _, opt := range opts {
 		opt(c)
@@ -219,9 +227,18 @@ func (c *Controller) Pass(ctx context.Context) error {
 		}
 	}
 
-	for id := range c.reads {
-		if !open[id] {
-			delete(c.reads, id)
+	// ONLY OVER RUNS PROVED OPEN: a read that failed proves none closed.
+	if err == nil {
+		for id := range c.reads {
+			if !open[id] {
+				delete(c.reads, id)
+			}
+		}
+
+		for id := range c.restarted {
+			if !open[id] {
+				delete(c.restarted, id)
+			}
 		}
 	}
 
@@ -541,15 +558,36 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 	c.reads[run.ID] = now
 	agent := c.agents.AgentState(ctx, ws)
 
+	// AN AGENT THAT EXITED FOR GOOD (#1391), as its guest's supervisor says: by its own
+	// choice, its stop, or a crash past its restarts. Nothing will finish this run, which ends
+	// failed unless its agent recorded it finished; a deliberate exit too, since the guest's
+	// word buys no kinder outcome than a run that did not finish.
+	exited := agent.Read && agent.Session == agentSessionExited
+
+	// AN AGENT STARTED AGAIN, as its guest says whenever it is asked, never only while it waits.
+	if agent.Read && (agent.Session == agentSessionRestarting || agent.Restarts > 0) {
+		c.restarted[run.ID] = true
+	}
+
+	// AN AGENT ITS SUPERVISOR IS STARTING AGAIN holds the run, unless the agent that ended had
+	// finished it, which ends the run as any finished does, once: its new attempt has recorded
+	// nothing yet, which is never an agent that did not start.
+	if agent.Read && agent.Session == agentSessionRestarting && agent.State != agentFinished {
+		return nil
+	}
+
 	if agent.Read && recorded(agent.State) {
 		// ONLY WHAT ITS AGENT RECORDED DOING IS KEPT: a later read that recorded nothing never
 		// clears what was seen. The guest's finished ends this run, in the same write that
-		// records it.
+		// records it, and so does its exit.
 		_, err := c.alloc.MoveRun(ctx, run.ID, run.Epoch, func(r *schedule.Run) error {
 			r.AgentState, r.AgentEvent, r.AgentAt, r.AgentSeenAt = agent.State, agent.Event, agent.At, now
 
-			if agent.State == agentFinished {
+			switch {
+			case agent.State == agentFinished:
 				r.State, r.Outcome = schedule.RunEnding, schedule.OutcomeFinished
+			case exited:
+				r.State, r.Outcome, r.Reason = schedule.RunEnding, schedule.OutcomeFailed, schedule.ReasonAgentExited
 			}
 
 			return nil
@@ -561,16 +599,29 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 		return err
 	}
 
+	// ONE WHOSE LAST RECORD ITS GUEST COULD NOT READ may have finished: held, its time limit
+	// still counting.
+	if exited && agent.State != agentUnknown {
+		return c.end(ctx, run, schedule.OutcomeFailed, schedule.ReasonAgentExited)
+	}
+
 	// AN AGENT ITS GUEST ANSWERED HAD RECORDED NOTHING (none) by the end of its window has not
 	// started; one nothing answered for, or whose record its guest could not read (unknown),
 	// is held, its time limit still counting. Both times are the plane's, never the guest's
 	// clock against the plane's.
-	if late && agent.Read && agent.State == agentNone {
+	if late && agent.Read && agent.State == agentNone && !exited && !c.restarted[run.ID] {
 		return c.end(ctx, run, schedule.OutcomeFailed, schedule.ReasonAgentNotStarted)
 	}
 
 	return nil
 }
+
+// What a guest's agent's session is, as #1324's read names it, beside up, down and unknown:
+// started again after an unexpected end, or exited for good (#1391).
+const (
+	agentSessionRestarting = "restarting"
+	agentSessionExited     = "exited"
+)
 
 // What a guest's agent recorded doing, as #1324's read names it.
 const (
@@ -578,6 +629,7 @@ const (
 	agentWorking  = "working"
 	agentWaiting  = "waiting"
 	agentFinished = "finished"
+	agentUnknown  = "unknown"
 )
 
 // recorded says state is something the agent's hooks recorded it doing.
@@ -852,9 +904,11 @@ func (c *Controller) carrySuspensions(ctx context.Context) error {
 			switch {
 			case err == nil:
 				suspension = schedule.SuspensionRequested
-			case errors.Is(err, alloc.ErrHostCannot):
-				c.log.Warn("an ended run's workspace's host says it cannot suspend it now; asked again later",
-					"run", run.ID, "error", err)
+			case errors.Is(err, alloc.ErrHostCannot), errors.Is(err, alloc.ErrNoSealingKey):
+				// SAID FOR GOOD NOW, by its host or by a deployment with no key to seal a
+				// suspension under: asked again each askAgainEvery, never every pass.
+				c.log.Warn("an ended run's workspace cannot be suspended now; asked again later", "run", run.ID,
+					"error", err)
 
 				suspension = schedule.SuspensionRefused
 			default:

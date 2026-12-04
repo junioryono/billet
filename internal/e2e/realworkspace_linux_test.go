@@ -50,8 +50,9 @@ type realWorkspaceHost struct {
 // holding golden generation, a Ceph cluster and a range for workspaces' veths; and there
 // runs the test in a sandbox of its own (internal/realsandbox): its bridge and dnsmasq,
 // chroot base, jail uids, workspace veths and namespaces, never beside a production node
-// in the host's network namespace (#1254, #1257).
-func requireRealWorkspaceHost(t *testing.T) realWorkspaceHost {
+// in the host's network namespace (#1254, #1257). It answers false in the outer run, whose
+// caller returns at once: its test has run inside, and passed, failed or skipped there.
+func requireRealWorkspaceHost(t *testing.T) (realWorkspaceHost, bool) {
 	t.Helper()
 
 	if os.Geteuid() != 0 {
@@ -83,14 +84,19 @@ func requireRealWorkspaceHost(t *testing.T) realWorkspaceHost {
 	}
 
 	// EVERYTHING ABOVE SKIPS BEFORE ANY SANDBOX IS MADE.
-	env.sandbox = realsandbox.Enter(t)
+	sandbox, ok := realsandbox.Enter(t)
+	if !ok {
+		return realWorkspaceHost{}, false
+	}
+
+	env.sandbox = sandbox
 	env.egressDir = t.TempDir()
 
 	if env.sandbox.RBD == "" {
 		t.Fatal("the sandbox has no rbd, and this host's ceph pools were named")
 	}
 
-	return env
+	return env, true
 }
 
 // build is the stack's Firecracker backend over the real Ceph client, assembled as a
@@ -319,7 +325,10 @@ func checkoutMounted(t *testing.T, device string) (bool, string) {
 // carry the workspace branch (scripts/build-guest-image.sh); every image, volume, jail
 // and snapshot it makes is named for it and removed.
 func TestRealFirecrackerWorkspaceLivesUntilItsOwnerDestroysIt(t *testing.T) {
-	env := requireRealWorkspaceHost(t)
+	env, ok := requireRealWorkspaceHost(t)
+	if !ok {
+		return
+	}
 
 	const ttl = 2 * time.Second
 
