@@ -247,9 +247,11 @@ func Build(ctx context.Context, req Request, checkout string, steps Steps) Outco
 		return Outcome{State: Failed, Reason: why, Commit: commit, Digest: digest}
 	}
 
-	// NOT YET BUILT: the barrier does not yet carry a warm stack across a fork (#518's next
-	// part), so a build whose stack came up is still unfit, and no golden of it is captured.
-	return Outcome{State: Failed, Reason: guesthold.RefusedBuild, Commit: commit, Digest: digest}
+	// BUILT, what this guest read and brought up: the hold claims it. A fork's barrier does
+	// not yet know the warm stack's units (docker.service, each container's scope), so it
+	// answers such a guest unfit until it carries a warm stack across a fork (#518's next
+	// part), and no golden of it is captured before then.
+	return Outcome{State: Built, Commit: commit, Digest: digest}
 }
 
 // awaitToken waits for the receiver to hold the build's token, within TokenWait and the

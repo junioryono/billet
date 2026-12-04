@@ -283,3 +283,34 @@ func TestAStackRecordIsWrittenWhole(t *testing.T) {
 		}
 	}
 }
+
+// A BUILD WHOSE STACK CAME UP IS BUILT, CLAIMING WHAT ITS GUEST READ (#518): the commit its
+// clone holds and the digest of the declaration's bytes, the stack brought up from them.
+func TestABuildWhoseStackCameUpIsBuilt(t *testing.T) {
+	t.Parallel()
+
+	g := aGuest()
+	g.file = []byte(stackDeclaration)
+
+	req := aRequest()
+	req.Digest = goldenspec.FileDigest(g.file)
+
+	sg := aStackGuest()
+	steps := g.steps()
+	steps.Stack = sg.steps()
+
+	got := Build(t.Context(), req, theCheckout, steps)
+	if got != (Outcome{State: Built, Commit: aCommit, Digest: req.Digest}) {
+		t.Errorf("a build whose stack came up: Build = %+v after %q, want built claiming what it read", got, sg.events)
+	}
+
+	// AND A STACK THAT DID NOT COME UP IS UNFIT FOR ITS OWN REASON, naming what it read.
+	broken := aStackGuest()
+	broken.docker.made[0].Privileged = true
+	steps.Stack = broken.steps()
+
+	got = Build(t.Context(), req, theCheckout, steps)
+	if got != (Outcome{State: Failed, Reason: guesthold.RefusedWarm, Commit: aCommit, Digest: req.Digest}) {
+		t.Errorf("a build whose warm container is privileged: Build = %+v, want unfit as warm", got)
+	}
+}
