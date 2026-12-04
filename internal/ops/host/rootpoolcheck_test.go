@@ -288,7 +288,31 @@ func TestTheRootPoolCheckCountsTheVolumesWaitingOnThePool(t *testing.T) {
 
 	// SPELLED THROUGH THE LINK AND BACK, as a configuration may be: filepath.Join would
 	// clean the case away.
-	for _, stateDir := range []string{dangling, filepath.Join(dangling, "state"), dangling + "/../state"} {
+	// AND ONE THROUGH A LINK THAT RESOLVES, back by .., whose cleaned spelling holds a
+	// registry while the resolved one does not exist.
+	linkParent := t.TempDir()
+	resolving := filepath.Join(linkParent, "link")
+
+	if err := os.Mkdir(filepath.Join(linkParent, "elsewhere"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(filepath.Join(linkParent, "elsewhere", "sub"), resolving); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(linkParent, "elsewhere", "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Mkdir(filepath.Join(linkParent, "state"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	newRegistryVolumes(t, filepath.Join(linkParent, "state"), "billet-root-e")
+
+	for _, stateDir := range []string{dangling, filepath.Join(dangling, "state"), dangling + "/../state",
+		resolving + "/../state"} {
 		danglingCfg := &config.Config{Node: &config.NodeConfig{StateDir: stateDir,
 			Firecracker: &config.FirecrackerConfig{}}}
 		if out, err := checkPool(t, danglingCfg, true, &fakeRootPool{}); err != nil ||

@@ -90,9 +90,11 @@ type Disk struct {
 	// while it runs makes it go round again (passAgain). passes counts the purges a
 	// discard started that have not returned. purgeBusy, when set, is told each time
 	// the purge lock is found held by another process. markOwed is a lost-write mark that
-	// failed and has not been made since (markIfLosing).
+	// failed and has not been made since (markIfLosing). passStarts counts the purge's
+	// passes, for a test.
 	autoPurge   bool
 	purgeBusy   func()
+	passStarts  atomic.Int64
 	markOwed    atomic.Bool
 	passMu      sync.Mutex
 	passRunning bool
@@ -294,6 +296,14 @@ func (d *Disk) LostWrites(ctx context.Context) ([]string, error) {
 	reg, err := thinpool.OpenRegistry(d.dir)
 	if err != nil {
 		return nil, err
+	}
+
+	// AN OWED MARK IS MADE FIRST, whatever the pool says or whether it can be read: the
+	// loss it records was seen.
+	if d.markOwed.Load() {
+		if err := d.markIfLosing(reg, thinpool.Status{}); err != nil {
+			return nil, err
+		}
 	}
 
 	// A STATUS THAT CANNOT BE READ MARKS NOTHING NEW, and hides nothing already
@@ -642,6 +652,8 @@ func (d *Disk) purgeVolumes(ctx context.Context, handOff bool) (int, error) {
 // A POOL WHOSE GUESTS COULD NOT BE MARKED ENDS THE PASS, before anything more of it
 // is freed.
 func (d *Disk) purgePass(ctx context.Context, wait bool) (int, error) {
+	d.passStarts.Add(1)
+
 	release, err := d.purgeLock(ctx, wait)
 	if err != nil {
 		return 0, err

@@ -26,6 +26,7 @@ const (
 	nameA      = "billet-0123456789abcdef0123456789abcdef"
 	nameB      = "billet-fedcba9876543210fedcba9876543210"
 	nameC      = "billet-5555aaaa5555aaaa5555aaaa5555aaaa"
+	nameD      = "billet-7777bbbb7777bbbb7777bbbb7777bbbb"
 )
 
 // fakeStore is the site's Ceph store as a Disk sees it.
@@ -2613,9 +2614,17 @@ func TestAPoolWhoseGuestsCouldNotBeMarkedEndsThePurge(t *testing.T) {
 				}
 			}
 
+			first, _ := h.registry().Lookup(nameA)
 			second, _ := h.registry().Lookup(nameB)
 
 			losing(h)
+
+			// A ROUND ASKED FOR WHILE THE FAILING ONE RUNS, which must not follow it.
+			h.disk.passMu.Lock()
+			h.disk.passAgain = true
+			h.disk.passMu.Unlock()
+
+			starts := h.disk.passStarts.Load()
 
 			if err := os.Chmod(h.dir, 0o500); err != nil {
 				t.Fatal(err)
@@ -2637,11 +2646,24 @@ func TestAPoolWhoseGuestsCouldNotBeMarkedEndsThePurge(t *testing.T) {
 					err)
 			}
 
+			if passes := h.disk.passStarts.Load() - starts; passes != 1 {
+				t.Errorf("a purge that ended on a failed mark ran %d passes, want 1", passes)
+			}
+
 			h.host.mu.Lock()
 			trims := slices.Clone(h.host.trims)
+			_, firstMapped := h.host.devices[nameA]
+			firstID := h.host.ids[first.ID]
 			_, secondMapped := h.host.devices[nameB]
 			secondID := h.host.ids[second.ID]
 			h.host.mu.Unlock()
+
+			// THE FIRST VOLUME KEEPS ITS ID WHEREVER ITS JUDGEMENT FAILED, and its device
+			// and blocks unless it was its removal's: nothing of it is freed.
+			if !firstID || (name != "at a removal" && (!firstMapped || len(trims) != 0)) {
+				t.Errorf("the volume whose judgement failed was freed: device %v, id %v, trims %v", firstMapped,
+					firstID, trims)
+			}
 
 			for _, trim := range trims {
 				if strings.HasPrefix(trim, nameB+" ") {
@@ -2674,6 +2696,15 @@ func TestAPoolWhoseGuestsCouldNotBeMarkedEndsThePurge(t *testing.T) {
 
 			if v, ok := h.registry().Lookup(nameC); !ok || !v.LostWrites {
 				t.Errorf("the live guest was not marked by the purge that owed it: %+v", v)
+			}
+
+			// REPAID: a launch since, on a healthy pool, is not marked.
+			if _, err := h.disk.CloneRootRecording(t.Context(), generation, nameD, 0, h.recorder(nameD)); err != nil {
+				t.Fatal(err)
+			}
+
+			if v, ok := h.registry().Lookup(nameD); !ok || v.LostWrites {
+				t.Errorf("a launch after the owed mark was made is %+v", v)
 			}
 		})
 	}
@@ -2879,5 +2910,47 @@ func TestATrimYieldsToAHostStarvedForIO(t *testing.T) {
 				t.Errorf("the purge waited %s over %d chunks, want %s", waited, chunks, want)
 			}
 		})
+	}
+}
+
+// AN OWED MARK IS MADE BY THE POLL THOUGH THE POOL CANNOT BE READ: seen losing writes
+// when the registry could not be written, then unreadable once it can, the guests are
+// marked and answered.
+func TestTheLostWritePollMakesAnOwedMarkOfAPoolItCannotRead(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 {
+		t.Skip("root writes a directory its mode refuses")
+	}
+
+	h := newHarness(t)
+
+	if _, err := h.disk.CloneRootRecording(t.Context(), generation, nameA, 0, h.recorder(nameA)); err != nil {
+		t.Fatal(err)
+	}
+
+	h.host.status = "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown " +
+		"error_if_no_space - 1024"
+
+	if err := os.Chmod(h.dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.disk.LostWrites(t.Context()); !errors.Is(err, errUnmarked) {
+		t.Fatalf("a poll of a pool out of space whose registry cannot be written answered %v", err)
+	}
+
+	if err := os.Chmod(h.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// UNREADABLE NOW: the fake answers an empty status, which does not parse.
+	h.host.mu.Lock()
+	h.host.status = "0 2097152 thin-pool"
+	h.host.mu.Unlock()
+
+	lost, err := h.disk.LostWrites(t.Context())
+	if err != nil || !slices.Contains(lost, nameA) {
+		t.Errorf("the poll after the registry came back answered %v, %v; want %s", lost, err, nameA)
 	}
 }

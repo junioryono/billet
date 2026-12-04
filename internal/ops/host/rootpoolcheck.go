@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -172,7 +173,11 @@ func reportWaitingDiscards(ctx context.Context, env cli.Env, stateDir string, co
 		_, lstatErr := os.Lstat(stateDir)
 		parent, parentErr := os.Stat(parentPath)
 
-		if cut >= 0 && base != "" && base != "." && base != ".." && errors.Is(lstatErr, fs.ErrNotExist) &&
+		// A PATH THROUGH .. IS NEVER ONE: the kernel resolves it after a link, and the
+		// registry's reader joins it lexically, so the two can be two directories.
+		through := slices.Contains(strings.Split(stateDir, "/"), "..")
+
+		if cut >= 0 && base != "" && base != "." && !through && errors.Is(lstatErr, fs.ErrNotExist) &&
 			parentErr == nil && parent.IsDir() {
 			return
 		}
