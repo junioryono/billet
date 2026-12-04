@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/lease"
+	"github.com/junioryono/billet/internal/provider"
 )
 
 // A GUEST WHOSE ROOT DISK IS MARKED IS NAMED, WITH THE ROOT-POOL-FULL REASON; ONE
@@ -185,13 +186,17 @@ func TestNextInterruptionNamesTheMarkedGuests(t *testing.T) {
 	}
 }
 
-// waitingDisk is a root disk whose pool's read waits for its caller, as a read waiting on its lock.
-type waitingDisk struct{ RootDisk }
+// waitingDisk is a root disk whose pool's read waits, as a read waiting on its lock does, until the
+// test lets it go.
+type waitingDisk struct {
+	RootDisk
+	release chan struct{}
+}
 
-func (waitingDisk) LostWrites(ctx context.Context) ([]string, error) {
-	<-ctx.Done()
+func (d waitingDisk) LostWrites(context.Context) ([]string, error) {
+	<-d.release
 
-	return nil, ctx.Err()
+	return nil, errors.New("the pool's lock was let go")
 }
 
 // AN OWED END IS NAMED BEFORE A POOL'S READ IS WAITED ON (#1450): one waiting minutes on its lock would
@@ -201,14 +206,31 @@ func TestAnOwedEndIsNotHeldBehindAPoolsRead(t *testing.T) {
 
 	list := func(context.Context) ([]*Instance, error) { return []*Instance{{ID: "ia", Name: "billet-a"}}, nil }
 
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
+	disk := waitingDisk{release: make(chan struct{})}
+	t.Cleanup(func() { close(disk.release) })
 
-	n, err := (&Provider{disk: waitingDisk{}, listForStops: list, endingForStops: func() []string {
-		return []string{"billet-a"}
-	}}).NextInterruption(ctx)
-	if err != nil || n == nil || n.InstanceID != "ia" {
-		t.Fatalf("an owed end behind a waiting pool was answered %+v, %v", n, err)
+	type answer struct {
+		n   *provider.InterruptionNotice
+		err error
+	}
+
+	got := make(chan answer, 1)
+
+	go func() {
+		n, err := (&Provider{disk: disk, listForStops: list, endingForStops: func() []string {
+			return []string{"billet-a"}
+		}}).NextInterruption(t.Context())
+		got <- answer{n, err}
+	}()
+
+	// A FAILURE GUARD, never the condition: the read never returns until the test ends.
+	select {
+	case a := <-got:
+		if a.err != nil || a.n == nil || a.n.InstanceID != "ia" {
+			t.Fatalf("an owed end behind a waiting pool was answered %+v, %v", a.n, a.err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("an owed end waited behind a pool's read")
 	}
 }
 

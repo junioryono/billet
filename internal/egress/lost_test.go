@@ -1489,3 +1489,75 @@ func TestAClosedRoutedGuestWithNoRecordStaysClosed(t *testing.T) {
 		}
 	}
 }
+
+// A RESTORE NEVER PUTS A GUEST'S RULES ON AN INTERFACE ANOTHER GUEST HOLDS, whose dispatch they would
+// take: the guest is lost instead, and the other's booking stands (#1450).
+func TestARestoreNeverTakesAnotherGuestsInterface(t *testing.T) {
+	t.Parallel()
+
+	const taken = "bt-5"
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+	f.mu.Lock()
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+	f.mu.Unlock()
+
+	other := Attachment{Key: "billet-other", Interface: taken, Network: "billet0", Kind: BridgePort}
+	if err := h.Attach(t.Context(), other, listed(t, "example.org")); err != nil {
+		t.Fatal(err)
+	}
+
+	mine := aGuest()
+	mine.Interface = taken
+	keepFile(t, h, mine, listed(t, "example.com"))
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true, other.Key: true})
+
+	if a := h.live[guestKey]; a == nil || !a.lost {
+		t.Fatalf("a guest whose record names another's interface was restored: %+v", a)
+	}
+
+	if h.byIface[taken] != other.Key {
+		t.Fatalf("the other guest's interface is booked to %q", h.byIface[taken])
+	}
+}
+
+// A TABLE WITH FLAGS ENFORCES NOTHING: a dormant one lists its chains while no hook runs them, so a
+// served guest's rules are written again over it (#1450).
+func TestAFlaggedTableIsNoListInForce(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	mark := h.live[guestKey].mark
+
+	f.mu.Lock()
+	f.tableListing = func(call string) string {
+		listing := anEnforcingListing(call, mark)
+		if strings.Contains(call, "bridge billet_egress") {
+			listing = strings.Replace(listing, `{"nftables":[`, `{"nftables":[{"table":{"flags":"ifname"}},`, 1)
+		}
+
+		return listing
+	}
+	f.mu.Unlock()
+
+	before := len(f.allScripts())
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	written := false
+	for _, s := range f.allScripts()[before:] {
+		written = written || strings.Contains(s, "add rule bridge billet_egress deny_"+guestKey)
+	}
+
+	if !written {
+		t.Fatal("a guest whose table carries flags was taken for one whose list is in force")
+	}
+}
