@@ -98,6 +98,11 @@ func (s *warmServices) UnmarshalJSON(raw []byte) error {
 		return err
 	}
 
+	// EACH KEY ONCE, before a map keeps the last of two.
+	if err := keysOnce(read.Health); err != nil {
+		return err
+	}
+
 	for _, value := range fields {
 		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			return errors.New("a warm service's check has a field written null")
@@ -110,6 +115,38 @@ func (s *warmServices) UnmarshalJSON(raw []byte) error {
 	}
 
 	*s = warmServices{Containers: read.Containers, Health: health, KeepProcess: read.KeepProcess}
+
+	return nil
+}
+
+// keysOnce refuses a JSON object that names a key twice, which a decoder reads as its last.
+func keysOnce(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+
+	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
+		return errors.New("a warm service's check is not an object")
+	}
+
+	seen := map[string]bool{}
+
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return err
+		}
+
+		name, ok := key.(string)
+		if !ok || seen[name] {
+			return errors.New("a warm service's check names a field twice")
+		}
+
+		seen[name] = true
+
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
@@ -438,8 +475,10 @@ func (b *Barrier) KeepWarm(ctx context.Context) error {
 type inspected struct {
 	id, project, service string
 	running              bool
-	pid                  int
-	health               string
+	// status is dockerd's word for the container's state: running, paused, exited, and so on.
+	status string
+	pid    int
+	health string
 }
 
 // inspect asks dockerd for each container, in order, read from its JSON: a template
@@ -490,7 +529,8 @@ func (b *Barrier) inspect(ctx context.Context, cs []warmContainer) ([]inspected,
 		}
 
 		answers[i] = inspected{id: r.ID, project: r.Config.Labels["com.docker.compose.project"],
-			service: r.Config.Labels["com.docker.compose.service"], running: r.State.Status == "running", pid: r.State.Pid,
+			service: r.Config.Labels["com.docker.compose.service"], running: r.State.Status == "running",
+			status: r.State.Status, pid: r.State.Pid,
 			health: health}
 	}
 
@@ -639,6 +679,12 @@ func (b *Barrier) warmState(ctx context.Context, c warmContainer, a inspected, m
 	probed map[string]bool,
 ) (string, bool) {
 	if !a.running {
+		// A KEPT CONTAINER WHOSE PROCESS ENDED, which no later look brings back: one paused
+		// may resume the very process, and is waited for.
+		if c.keep && slices.Contains([]string{"exited", "dead", "restarting", "removing", "created"}, a.status) {
+			return keptGone, false
+		}
+
 		return "not running", false
 	}
 

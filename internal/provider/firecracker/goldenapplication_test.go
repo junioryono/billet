@@ -584,6 +584,24 @@ func TestAnApplicationsBuildIsCapturedOnlyClearingItsTokens(t *testing.T) {
 	h.hold.claim = appCommit + " " + appDigest
 	h.hold.mu.Unlock()
 
+	// ASKED AGAIN IMMEDIATELY BEFORE THE PAUSE, once the store is held and the generation
+	// recorded: a guest that claims the build at the first recheck and another by the last is
+	// never paused, so what its hold recorded as it answered is what a snapshot would hold.
+	h.hold.mu.Lock()
+	h.hold.nextClaims = []string{appCommit + " " + appDigest, strings.Repeat("f", 40) + " " + appDigest}
+	h.hold.mu.Unlock()
+
+	before = asks()
+
+	if _, err := h.p.CaptureApplication(t.Context(), theInstance, "gold-1", theScope, theApplication(),
+		revoked); !errors.Is(err, errClaimMismatch) || paused(vmm) {
+		t.Fatalf("a guest claiming another build by the last ask: %v, paused %t", err, paused(vmm))
+	}
+
+	if n := asks() - before; n != 2 {
+		t.Errorf("a capture asked the claim %d times, want twice, the last before its pause", n)
+	}
+
 	// PAST ITS EXPIRY BUT WITHIN THE SKEW HERE, a token cleared as expired is still live.
 	now = buildTokenExpiry.Add(time.Minute)
 

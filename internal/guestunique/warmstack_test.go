@@ -563,6 +563,8 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 			`"],"health":{"kind":"http","url":""}}}}`,
 		"a service's field unknown": `{"project":"app","services":{"db":{"containers":["` + dbID + `"]` + compose +
 			`,"extra":1}}}`,
+		"a check's field named twice, the first null": `{"project":"app","services":{"db":{"containers":["` +
+			dbID + `"],"health":{"kind":null,"kind":"compose"}}}}`,
 		"a check's field written null": `{"project":"app","services":{"db":{"containers":["` + dbID +
 			`"],"health":{"kind":"compose","code":null}}}}`,
 		"an http check off the loopback": `{"project":"app","services":{"db":{"containers":["` + dbID +
@@ -628,10 +630,11 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 	}
 }
 
-// A WARM STACK IS LOOKED AT AGAIN AS THE FORK IS RELEASED (#518): a container that turned
+// A WARM STACK IS LOOKED AT AGAIN AS THE FORK IS PROVED, its mark the last thing written
+// after (#518): a container that turned
 // unhealthy after the barrier's wait, and a process in containerd's unit that is neither its
 // main process nor a warm container's shim, each hold the release.
-func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
+func TestAWarmStackIsLookedAtAgainAsTheForkIsProved(t *testing.T) {
 	t.Parallel()
 
 	// THE LAST LOOK DECIDES, AND NOTHING LOOKS AFTER IT: a fork that passes is looked at four
@@ -884,6 +887,32 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 
 	if why := uncaptured.prove(t); why != guesthold.RefusedServices {
 		t.Errorf("a golden that recorded nothing it keeps: Prove = %q, want refused", why)
+	}
+
+	// EXITED, which dockerd says of a kept container whose process ended: refused at once,
+	// where one paused (which may resume the very process) is waited for to its bound.
+	exited := newWarmGuest(t)
+	exited.b.CarryStack(stackAt, exited.probe)
+	exitedOutput := exited.b.output
+	exited.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
+		out, err := exitedOutput(ctx, bound, name, args...)
+		if strings.Join(append([]string{name}, args...), " ") == "systemctl restart docker.service" {
+			exited.wmu.Lock()
+			exited.containers[cacheID].running = false
+			exited.wmu.Unlock()
+		}
+
+		return out, err
+	}
+
+	exitedAt := time.Now()
+
+	if why := exited.prove(t); why != guesthold.RefusedServices {
+		t.Errorf("a kept container exited: Prove = %q, want refused for its services", why)
+	}
+
+	if waited := time.Since(exitedAt); waited > warmReserve {
+		t.Errorf("a kept container exited was refused after %v, want it refused at once", waited)
 	}
 
 	// AND UNDER THE PID IT HAD, which a pid alone would take for the process kept.
