@@ -561,6 +561,8 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 			`"],"health":{"kind":"tcp","port":6379,"code":0}}}}`,
 		"an http check with a url written empty": `{"project":"app","services":{"db":{"containers":["` + dbID +
 			`"],"health":{"kind":"http","url":""}}}}`,
+		"a service's field unknown": `{"project":"app","services":{"db":{"containers":["` + dbID + `"]` + compose +
+			`,"extra":1}}}`,
 		"a check's field written null": `{"project":"app","services":{"db":{"containers":["` + dbID +
 			`"],"health":{"kind":"compose","code":null}}}}`,
 		"an http check off the loopback": `{"project":"app","services":{"db":{"containers":["` + dbID +

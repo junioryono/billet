@@ -79,11 +79,22 @@ type warmHealth struct {
 // maxCheckURL bounds an http check's URL as its declaration does.
 const maxCheckURL = 512
 
-// UnmarshalJSON reads a check strictly: no field it lacks, and none written null, which a
-// build never writes and which would read as a field absent.
-func (h *warmHealth) UnmarshalJSON(raw []byte) error {
+// UnmarshalJSON reads a warm service strictly, as the record's own decoder cannot reach
+// into it: no field it lacks, its check's neither, and none of its check's written null,
+// which a build never writes and which would read as a field absent.
+func (s *warmServices) UnmarshalJSON(raw []byte) error {
+	var read struct {
+		Containers  []string        `json:"containers"`
+		Health      json.RawMessage `json:"health"`
+		KeepProcess bool            `json:"keep_process,omitempty"`
+	}
+
+	if err := strictJSON(raw, &read); err != nil {
+		return err
+	}
+
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	if err := json.Unmarshal(read.Health, &fields); err != nil {
 		return err
 	}
 
@@ -93,17 +104,28 @@ func (h *warmHealth) UnmarshalJSON(raw []byte) error {
 		}
 	}
 
-	type plain warmHealth
-
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-
-	var p plain
-	if err := dec.Decode(&p); err != nil {
+	var health warmHealth
+	if err := strictJSON(read.Health, &health); err != nil {
 		return err
 	}
 
-	*h = warmHealth(p)
+	*s = warmServices{Containers: read.Containers, Health: health, KeepProcess: read.KeepProcess}
+
+	return nil
+}
+
+// strictJSON decodes raw into v whole: one value, no field v lacks.
+func strictJSON(raw []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+
+	if !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
+		return errors.New("more than one value")
+	}
 
 	return nil
 }
