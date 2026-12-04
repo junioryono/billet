@@ -391,3 +391,26 @@ func TestATokenSeenPastItsDeadlineIsNotTaken(t *testing.T) {
 			g.seen())
 	}
 }
+
+// A BUILD WHOSE BOUND ENDS WHILE ITS DECLARATION IS READ IS UNFIT FOR ITS TIMEOUT, never for
+// its build: what the operator is told is why it ended.
+func TestABuildThatRunsOutWhileReadingIsTimedOut(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	g := aGuest()
+	steps := g.steps()
+	read := steps.ReadFile
+	steps.ReadFile = func(ctx context.Context, checkout, commit, name string) ([]byte, error) {
+		cancel()
+
+		return read(ctx, checkout, commit, name)
+	}
+
+	if got := Build(ctx, aRequest(), theCheckout, steps); got !=
+		(Outcome{State: Failed, Reason: guesthold.RefusedTimedOut}) {
+		t.Errorf("a bound ended during the read: Build = %+v, want unfit for its timeout", got)
+	}
+}

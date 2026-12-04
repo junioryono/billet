@@ -243,3 +243,16 @@ func TestABuildsTokenIsHeldOnceItsReceiverTookOne(t *testing.T) {
 		t.Error("a token the receiver held left the build's token not held")
 	}
 }
+
+// --unrecorded IS AN APPLICATION'S BUILD'S ALONE: given without --application, the hold
+// refuses to start rather than answer as a plain build.
+func TestTheHoldRefusesUnrecordedWithoutAnApplication(t *testing.T) {
+	t.Parallel()
+
+	env := cli.Env{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, Stdin: strings.NewReader("")}
+
+	err := hold(t.Context(), env, []string{"--unrecorded"})
+	if err == nil || !strings.Contains(err.Error(), "--unrecorded") {
+		t.Errorf("billet guest hold --unrecorded = %v, want it refused naming the flag", err)
+	}
+}

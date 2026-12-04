@@ -644,3 +644,28 @@ func paused(v *fakeVMM) bool {
 
 	return false
 }
+
+// A BUILD'S TIMEOUT REACHES ITS GUEST IN WHOLE SECONDS, ROUNDED UP (#518): a guest told less
+// than its declaration says would give up early.
+func TestABuildsTimeoutIsRoundedUpForItsGuest(t *testing.T) {
+	t.Parallel()
+
+	for timeout, want := range map[time.Duration]string{
+		20 * time.Minute:                   "1200",
+		time.Minute + 500*time.Millisecond: "61",
+		time.Minute + time.Nanosecond:      "61",
+	} {
+		spec := anApplicationBuild()
+		spec.Application.BuildTimeout = timeout
+
+		doc, err := metadata(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		billet, _ := doc["latest"].(map[string]any)["meta-data"].(map[string]any)["billet"].(map[string]any)
+		if got := billet["golden-build-timeout"]; got != want {
+			t.Errorf("a build.timeout of %s reaches the guest as %v, want %s", timeout, got, want)
+		}
+	}
+}
