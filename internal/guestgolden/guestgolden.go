@@ -254,8 +254,9 @@ func awaitToken(ctx context.Context, req Request, steps Steps) bool {
 			return false
 		}
 
+		// AND AGAIN ONCE ONE IS SEEN: a guest paused during the look took it past its bound.
 		if held, err := steps.TokenHeld(); err == nil && held {
-			return true
+			return steps.now().Before(deadline) && ctx.Err() == nil
 		}
 
 		pause := time.NewTimer(cmp.Or(steps.Poll, tokenPoll))

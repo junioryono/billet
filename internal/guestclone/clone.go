@@ -1266,9 +1266,11 @@ func (r runner) clone(ctx context.Context, req Request, staging string) (Reason,
 
 	// A WHOLE COMMIT is checked out detached, fetched first when the clone did not bring
 	// it (a commit no branch or tag reaches).
+	// NO SUBMODULE: a fetch that recursed would read the default branch's .gitmodules, the
+	// repository's own words, while the token may be held.
 	if _, err := r.run(ctx, staging, "cat-file", "-e", ref+"^{commit}"); err != nil {
 		if stderr, err := net.run(ctx, staging, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--quiet",
-			"origin", ref); err != nil {
+			"--no-recurse-submodules", "origin", ref); err != nil {
 			return reasonOf(ctx, stderr), false
 		}
 	}

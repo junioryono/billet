@@ -127,6 +127,8 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest hold", env.Stdout)
 	application := fs.Bool("application", false,
 		"this guest is an application's golden build, unfit until its build recorded it built (#518)")
+	unrecorded := fs.Bool("unrecorded", false,
+		"with --application: the build recorded nothing, so the guest is unfit whatever a record says")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
@@ -199,7 +201,7 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 	if *application {
 		asApplicationBuild(fork, secretsReceiverListens, func() (bool, error) {
 			return guestsecrets.Dropped(guestsecrets.DefaultRoot)
-		}, guestgolden.OutcomePath)
+		}, guestgolden.OutcomePath, *unrecorded)
 	}
 
 	listener, err := guesthold.Serve(ctx, fork, log)

@@ -132,7 +132,6 @@ func TestALaunchWithoutWhatItNeedsIsRefused(t *testing.T) {
 		}, "network policy"},
 		"an application's build with no policy": {func(s *provider.Spec) {
 			s.Workload = provider.WorkloadGoldenBuild
-<<<<<<< HEAD
 			s.Application = &provider.GoldenApplication{BuildTimeout: time.Minute}
 		}, "listed network"},
 		"an application's build naming no timeout": {func(s *provider.Spec) {
@@ -143,13 +142,6 @@ func TestALaunchWithoutWhatItNeedsIsRefused(t *testing.T) {
 		"an application's build watched, not listed": {func(s *provider.Spec) {
 			s.Workload = provider.WorkloadGoldenBuild
 			s.Application = &provider.GoldenApplication{BuildTimeout: time.Minute}
-=======
-			s.Application = &provider.GoldenApplication{}
-		}, "listed network"},
-		"an application's build watched, not listed": {func(s *provider.Spec) {
-			s.Workload = provider.WorkloadGoldenBuild
-			s.Application = &provider.GoldenApplication{}
->>>>>>> origin/main
 			s.Egress = egress.Observe()
 		}, "listed network"},
 		"a workspace":     {func(s *provider.Spec) { s.Workspace = &provider.WorkspaceSpec{} }, "through LaunchWorkspace"},

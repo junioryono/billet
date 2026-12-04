@@ -52,7 +52,7 @@ func TestTheAgentReadsNothingPerLeaseUntilItsHoldIsReleased(t *testing.T) {
 				"mint until-answered", "contract until-read", "after")},
 		{name: "an application's build that recorded nothing", hold: "1", app: "1", goldenExit: 1,
 			want: append(appReads(), "billet guest golden build --repository acme/web --commit "+holdCommit+
-				" --digest "+holdDigest+" --timeout 1200", "billet guest hold --application",
+				" --digest "+holdDigest+" --timeout 1200", "billet guest hold --application --unrecorded",
 				"mint until-answered", "contract until-read", "after")},
 		{name: "an application's build whose keys could not be read", hold: "1", app: "1", keysUnread: true,
 			want: append(appReads(), nothingToBuild, "billet guest hold --application", "mint until-answered",

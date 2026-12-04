@@ -174,7 +174,7 @@ func TestAnApplicationsHoldIsItsBuildsRecordFirst(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "golden-build.json")
 
 	fork := &guesthold.Fork{Unfit: func() string { return guesthold.RefusedUnsettled }}
-	asApplicationBuild(fork, no, yes, path)
+	asApplicationBuild(fork, no, yes, path, false)
 
 	if got := fork.Unfit(); got != guesthold.RefusedBuild {
 		t.Errorf("no record: Unfit = %q, want unfit for its build before the barrier's word", got)
@@ -194,9 +194,22 @@ func TestAnApplicationsHoldIsItsBuildsRecordFirst(t *testing.T) {
 	}
 
 	settled := &guesthold.Fork{}
-	asApplicationBuild(settled, no, yes, path)
+	asApplicationBuild(settled, no, yes, path, false)
 
 	if got := settled.Unfit(); got != "" {
 		t.Errorf("built, no barrier asked: Unfit = %q, want fit", got)
+	}
+
+	// A BUILD THAT RECORDED NOTHING, beside a built record left from before: unfit, claiming
+	// nothing.
+	unrecorded := &guesthold.Fork{}
+	asApplicationBuild(unrecorded, no, yes, path, true)
+
+	if got := unrecorded.Unfit(); got != guesthold.RefusedBuild {
+		t.Errorf("unrecorded beside a built record: Unfit = %q, want unfit for its build", got)
+	}
+
+	if commit, digest := unrecorded.Claim(); commit != "" || digest != "" {
+		t.Errorf("unrecorded beside a built record: Claim = %q %q, want nothing", commit, digest)
 	}
 }

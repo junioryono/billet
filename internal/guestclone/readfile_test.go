@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -127,6 +128,14 @@ func TestACloneAskedNoCheckoutWritesNoWorkTree(t *testing.T) {
 		t.Errorf("HEAD is %s, want the commit %s", head, repo.feature)
 	}
 
+	// DETACHED: no branch moved to the commit.
+	symbolic := exec.CommandContext(t.Context(), "git", "-c", "safe.directory=*", "symbolic-ref", "-q", "HEAD")
+	symbolic.Dir = dir
+
+	if err := symbolic.Run(); err == nil {
+		t.Error("HEAD names a branch, want it detached at the commit")
+	}
+
 	if _, err := ReadFile(t.Context(), dir, repo.feature, "FEATURE", Options{Git: opts.Git}); err != nil {
 		t.Errorf("the commit's file, read from its objects: %v", err)
 	}
@@ -137,4 +146,90 @@ func TestACloneAskedNoCheckoutWritesNoWorkTree(t *testing.T) {
 		(Outcome{State: Refused, Reason: Failed}) {
 		t.Errorf("a branch asked no checkout: Clone = %+v, want refused", got)
 	}
+}
+
+// A COMMIT NO REF REACHES IS FETCHED READING NOTHING OF THE REPOSITORY'S (#518): the second
+// fetch, which the clone asks for a commit its first did not bring, recurses into no
+// submodule, so git never reads the default branch's .gitmodules while the build's token may
+// be held. A .gitmodules git cannot parse there fails any fetch that reads it.
+func TestACommitNoRefReachesIsFetchedReadingNoSubmodules(t *testing.T) {
+	t.Parallel()
+
+	s, _ := newGitServer(t)
+	bare := filepath.Join(s.root, "acme", "api.git")
+	work := filepath.Join(t.TempDir(), "work")
+
+	gitIn(t, filepath.Dir(work), "clone", "-q", bare, work)
+	gitIn(t, work, "checkout", "-q", "-b", "hidden")
+
+	if err := os.WriteFile(filepath.Join(work, "HIDDEN"), []byte("hidden\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gitIn(t, work, "add", "HIDDEN")
+	gitIn(t, work, "commit", "-q", "-m", "hidden")
+	hidden := gitIn(t, work, "rev-parse", "HEAD")
+	gitIn(t, work, "push", "-q", "origin", "hidden")
+	gitIn(t, bare, "update-ref", "-d", "refs/heads/hidden")
+
+	gitIn(t, work, "checkout", "-q", "main")
+
+	if err := os.WriteFile(filepath.Join(work, ".gitmodules"), []byte("[submodule \"x\"\n\tpath = \"x\n"),
+		0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gitIn(t, work, "add", ".gitmodules")
+	gitIn(t, work, "commit", "-q", "-m", "a .gitmodules git cannot parse")
+	gitIn(t, work, "push", "-q", "origin", "main")
+
+	opts := s.options(t, tokenHelper)
+	opts.NoCheckout = true
+
+	// GIT AS THE CLONE RUNS IT, each invocation's arguments recorded.
+	calls := filepath.Join(t.TempDir(), "calls")
+	wrapper := filepath.Join(t.TempDir(), "git")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'" + calls + "'\nexec '" + opts.Git + "' \"$@\"\n"
+
+	if err := forkSafeWriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	gitPath := opts.Git
+	opts.Git = wrapper
+
+	dir := checkout(t)
+	if got := Clone(t.Context(), Request{Repository: "acme/api", Ref: hidden}, dir, opts); got !=
+		(Outcome{State: Cloned, Commit: hidden}) {
+		t.Fatalf("Clone of a commit no ref reaches = %+v, want cloned at %s", got, hidden)
+	}
+
+	raw, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fetched := false
+
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, " fetch ") {
+			fetched = true
+
+			if !strings.Contains(line, " --no-recurse-submodules ") {
+				t.Errorf("the second fetch recursed into submodules: git %s", line)
+			}
+		}
+	}
+
+	if !fetched {
+		t.Errorf("the clone never fetched the commit by itself: %q", raw)
+	}
+
+	opts.Git = gitPath
+
+	if _, err := ReadFile(t.Context(), dir, hidden, "HIDDEN", Options{Git: opts.Git}); err != nil {
+		t.Errorf("the commit's file, read from its objects: %v", err)
+	}
+
+	noTokenLeft(t, dir, s)
 }

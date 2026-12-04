@@ -1727,6 +1727,7 @@ if [ "$hold_read" -eq 0 ] && [ "$hold" = 1 ]; then
 			--repository "$golden_repository" --commit "$golden_commit" \
 			--digest "$golden_digest" --timeout "$golden_timeout"; then
 			log "the application's build recorded nothing, so its hold answers it unfit"
+			hold_args+=(--unrecorded)
 		fi
 	fi
 	log "holding for a capture; nothing of a lease is read until this guest is released"

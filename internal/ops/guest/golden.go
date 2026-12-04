@@ -266,11 +266,19 @@ func secretsReceiverListens() (bool, error) {
 }
 
 // asApplicationBuild makes fork an application's build's hold (#518): unfit for the build's
-// own reason before anything the barrier says, and claiming only what the build recorded.
-func asApplicationBuild(fork *guesthold.Fork, listens, dropped func() (bool, error), outcome string) {
+// own reason before anything the barrier says, and claiming only what the build recorded. A
+// build whose agent saw it record nothing (unrecorded) is unfit for its build and claims
+// nothing, whatever a record left from before says.
+func asApplicationBuild(fork *guesthold.Fork, listens, dropped func() (bool, error), outcome string,
+	unrecorded bool,
+) {
 	barrier := fork.Unfit
 
 	fork.Unfit = func() string {
+		if unrecorded {
+			return guesthold.RefusedBuild
+		}
+
 		if why := applicationUnfit(listens, dropped, outcome); why != "" {
 			return why
 		}
@@ -281,5 +289,11 @@ func asApplicationBuild(fork *guesthold.Fork, listens, dropped func() (bool, err
 
 		return barrier()
 	}
-	fork.Claim = func() (string, string) { return applicationClaim(outcome) }
+	fork.Claim = func() (string, string) {
+		if unrecorded {
+			return "", ""
+		}
+
+		return applicationClaim(outcome)
+	}
 }

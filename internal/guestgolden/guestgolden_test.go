@@ -195,7 +195,7 @@ func TestABuildsTokenIsWaitedForWithinItsBound(t *testing.T) {
 	}{
 		"within ten minutes":       {20 * time.Minute, 9 * time.Minute, true},
 		"past ten minutes":         {20 * time.Minute, 11 * time.Minute, false},
-		"within a shorter timeout": {2 * time.Minute, 90 * time.Second, true},
+		"within a shorter timeout": {2 * time.Minute, 60 * time.Second, true},
 		"past a shorter timeout":   {2 * time.Minute, 3 * time.Minute, false},
 		"never":                    {20 * time.Minute, 0, false},
 	} {
@@ -359,5 +359,33 @@ func TestAnOutcomeIsRecordedWholeAndReadStrictly(t *testing.T) {
 		if got, err := ReadOutcome(path); err == nil || errors.Is(err, ErrNoOutcome) {
 			t.Errorf("%s: ReadOutcome = %+v, %v, want it unread", name, got, err)
 		}
+	}
+}
+
+// A TOKEN SEEN BY A LOOK THE GUEST WAS PAUSED DURING IS NOT TAKEN: the deadline is read again
+// once one is seen.
+func TestATokenSeenPastItsDeadlineIsNotTaken(t *testing.T) {
+	t.Parallel()
+
+	g := aGuest()
+	g.tokenAt, g.step = time.Nanosecond, 0
+
+	steps := g.steps()
+	held := steps.TokenHeld
+	steps.TokenHeld = func() (bool, error) {
+		ok, err := held()
+
+		// THE LOOK ITSELF SPANS THE BOUND.
+		g.mu.Lock()
+		g.clock += 11 * time.Minute
+		g.mu.Unlock()
+
+		return ok, err
+	}
+
+	if got := Build(t.Context(), aRequest(), theCheckout, steps); got !=
+		(Outcome{State: Failed, Reason: guesthold.RefusedToken}) {
+		t.Errorf("a token seen by a look past the deadline: Build = %+v after %q, want unfit for its token", got,
+			g.seen())
 	}
 }
