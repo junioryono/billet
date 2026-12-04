@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,11 +30,15 @@ import (
 
 // Bounds: the controllers one reading reads, what one smartctl answer may be, how
 // long it may take, and how long its output is drained once it has exited.
+//
+// WITHIN A SCRAPE'S: the node's metrics read every source under five seconds, and a
+// drive that cannot answer in smartctlBound is its own could-not-tell, never the end
+// of every drive's reading. smartctl reads an NVMe health log in milliseconds.
 const (
 	maxControllers = 64
 	maxAnswer      = 1 << 20
-	smartctlBound  = 10 * time.Second
-	drainBound     = time.Second
+	smartctlBound  = 3 * time.Second
+	drainBound     = 500 * time.Millisecond
 )
 
 // Runner runs a command and answers what it wrote to its standard output and its
@@ -300,31 +305,75 @@ func (r reader) driveOf(name string) (string, error) {
 
 // Exec is the Runner a node and its commands use: the command's standard output, at
 // most maxAnswer of it, and its exit status. A command that could not start, ended on
-// a signal, or ran past its context is an error, whatever it wrote.
+// a signal, or ran past its context is an error, whatever it wrote, and so is one
+// whose output was not read to its end.
 //
-// ITS OUTPUT IS DRAINED FOR drainBound AT MOST after it exits: a child it left holding
-// the pipe would otherwise hold the read past every deadline.
+// ITS OUTPUT IS READ FROM A PIPE OF ITS OWN, TO ITS END, within drainBound of its
+// exit: a child it left holding the pipe would otherwise hold the read past every
+// deadline, and a read cut short is not its whole answer, whatever status it exited
+// with (os/exec's WaitDelay reports a cut pipe only for an exit of 0).
 func Exec(ctx context.Context, bin string, args ...string) ([]byte, int, error) {
-	out := &boundedBuffer{max: maxAnswer}
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer r.Close()
 
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Stdout = out
-	cmd.WaitDelay = drainBound
+	cmd.Stdout = w
 
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		w.Close()
+
+		return nil, 0, err
+	}
+
+	// THE COMMAND HOLDS THE ONLY WRITE END NOW, so the read ends once it, and whatever
+	// it left, has let go.
+	w.Close()
+
+	out := &boundedBuffer{max: maxAnswer}
+	read := make(chan error, 1)
+
+	go func() {
+		_, err := io.Copy(out, r)
+		if err != nil {
+			// A WRITER PAST THE BOUND IS LET GO, by its pipe closing, not left blocked.
+			r.Close()
+		}
+		read <- err
+	}()
+
+	waitErr := cmd.Wait()
+
+	drain := time.NewTimer(drainBound)
+	defer drain.Stop()
+
+	var readErr error
+
+	select {
+	case readErr = <-read:
+	case <-drain.C:
+		r.Close()
+		<-read
+
+		readErr = fmt.Errorf("%s left its output open past its exit", bin)
+	}
 
 	switch {
 	case out.over:
 		return nil, 0, fmt.Errorf("%s wrote more than %d bytes", bin, maxAnswer)
 	case ctx.Err() != nil:
 		return nil, 0, fmt.Errorf("%s ran past its deadline: %w", bin, ctx.Err())
-	case err == nil:
+	case readErr != nil:
+		return nil, 0, fmt.Errorf("read %s's output to its end: %w", bin, readErr)
+	case waitErr == nil:
 		return out.buf.Bytes(), 0, nil
 	}
 
-	exit, ok := errors.AsType[*exec.ExitError](err)
+	exit, ok := errors.AsType[*exec.ExitError](waitErr)
 	if !ok {
-		return nil, 0, err
+		return nil, 0, waitErr
 	}
 
 	if ws, ok := exit.Sys().(syscall.WaitStatus); ok && ws.Signaled() {

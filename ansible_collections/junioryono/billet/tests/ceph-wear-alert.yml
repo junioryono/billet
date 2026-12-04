@@ -35,7 +35,13 @@
           *) return 1 ;;
           esac
       }
-      timeout() { shift; "$@"; }
+      # EVERY BOUND IS RECORDED, so the driver can hold each to its kill.
+      timeout() {
+          printf '%s\n' "$*" >>"${LOCAL}/timeouts"
+          if [ "$1" = -k ]; then shift 2; fi
+          shift
+          "$@"
+      }
       smartctl() {
           eval "device=\${$#}"
           name=${device##*/}
@@ -43,7 +49,9 @@
           cat "${LOCAL}/${name}.json" 2>/dev/null
           return "$(cat "${LOCAL}/${name}.status" 2>/dev/null || echo 2)"
       }
+      # A term file in LOCAL makes mail the moment a TERM arrives.
       mail() {
+          if [ -e "${LOCAL}/term" ]; then kill -TERM $$; fi
           while [ $# -gt 0 ]; do if [ "$1" = -s ]; then printf '%s\n' "$2" >>"${MAILLOG}"; fi; shift; done
           cat >>"${MAILLOG}.body"
       }
@@ -52,6 +60,7 @@
       # refusal keeps it from being mailed and published.
       python3() {
           if [ -e "${LOCAL}/crash" ]; then
+              : >"${LOCAL}/crashed"
               printf 'CRASHED\n' >"$4/now"; : >"$4/healthy"; printf 'CRASHED\n' >"$4/body"
               return 1
           fi
@@ -161,39 +170,71 @@
       step "and a wear no health log can hold" at80 "${ok}" "${fresh}" 9 3 "${local_id} ${osd_id} "
       smart nvme1 LOCALONLY1 -1 0
       step "and a negative one" at80 "${ok}" "${fresh}" 9 3 "${local_id} ${osd_id} "
+      smart nvme1 LOCALONLY1 10 0 0 0
+      sed -i 's/"available_spare":100/"available_spare":256/' "${LOCAL}/nvme1.json"
+      step "and a spare no health log can hold" at80 "${ok}" "${fresh}" 9 3 "${local_id} ${osd_id} "
+      # A CLASS THAT IS THERE AND CANNOT BE LISTED is a reading with something unread;
+      # root lists it anyway, so the step means nothing run as root.
+      if [ "$(id -u)" != 0 ]; then
+          chmod 000 "${root}/class"
+          step "and a class that cannot be listed" at80 "${ok}" "${fresh}" 9 3 "${local_id} ${osd_id} "
+          chmod 755 "${root}/class"
+      fi
+      two_id=Samsung_SSD_990_PRO_4TB_LOCALTWO
+      mkdir -p "${root}/class/nvme2"
       smart nvme1 LOCALONLY1 "1$(printf '0%.0s' $(seq 1 400))" 0
-      smart nvme0 S7KGNU0X940607E 92 0
-      step "and one past any float, which still judges the other drive" at80 "${ok}" "${fresh}" 9 3 "${local_id} ${osd_id} "
+      smart nvme2 LOCALTWO 92 0
+      step "and one past any float, which still judges the other drives" at80 "${ok}" "${fresh}" 10 3 "${local_id} ${two_id} ${osd_id} "
+      rm -rf "${root}/class/nvme2"
       smart nvme0 S7KGNU0X940607E 42 0; smart nvme1 LOCALONLY1 10 0
-      step "every drive read and none worn clears it" at80 "${ok}" "${fresh}" 9 3 ''
+      step "every drive read and none worn clears it" at80 "${ok}" "${fresh}" 10 3 ''
       smart nvme1 LOCALONLY1 10 4
-      step "a critical warning is mailed as its own reason" at80 "${ok}" "${fresh}" 10 3 "${local_id}:critical "
-      step "and only once" at80 "${ok}" "${fresh}" 10 3 "${local_id}:critical "
+      step "a critical warning is mailed as its own reason" at80 "${ok}" "${fresh}" 11 3 "${local_id}:critical "
+      step "and only once" at80 "${ok}" "${fresh}" 11 3 "${local_id}:critical "
       grep -q "LOCALONLY1 on local /dev/nvme1 reports it is failing (critical warning 0x04)" "${MAILLOG}.body"
       smart nvme1 LOCALONLY1 10 2
-      step "a temperature warning alone is no failure" at80 "${ok}" "${fresh}" 10 3 ''
-      smart nvme0 S7KGNU0X940607E 85 0; smart nvme1 LOCALONLY1 10 6
-      step "a worn drive and another's warning are mailed together" at80 "${ok}" "${worn}" 11 3 "${local_id}:critical ${osd_id} "
+      step "a temperature warning alone is no failure" at80 "${ok}" "${fresh}" 11 3 ''
+      # AND A DRIVE TWO CONTROLLERS REACH IS ONE DRIVE, said with every bit either saw.
+      mkdir -p "${root}/class/nvme3"
+      smart nvme0 S7KGNU0X940607E 85 0; smart nvme1 LOCALONLY1 10 6; smart nvme3 LOCALONLY1 10 8
+      step "a worn drive and another's warning are mailed together" at80 "${ok}" "${worn}" 12 3 "${local_id}:critical ${osd_id} "
+      grep -q "LOCALONLY1 on local /dev/nvme1 and local /dev/nvme3 reports it is failing (critical warning 0x0c)" "${MAILLOG}.body"
+      rm -rf "${root}/class/nvme3"
       smart nvme1 LOCALONLY1 10 0
-      step "the warning goes once its drive reads without it, while the other stays worn" at80 "${ok}" "${worn}" 11 3 "${osd_id} "
+      step "the warning goes once its drive reads without it, while the other stays worn" at80 "${ok}" "${worn}" 12 3 "${osd_id} "
       smart nvme1 LOCALONLY1 10 8
-      step "so the drive's next warning is mailed again" at80 "${ok}" "${worn}" 12 3 "${local_id}:critical ${osd_id} "
-      touch "${LOCAL}/crash"
+      step "so the drive's next warning is mailed again" at80 "${ok}" "${worn}" 13 3 "${local_id}:critical ${osd_id} "
+      # A JUDGE THAT FAILS, in an hour with a new health problem: the health is mailed
+      # and published before the judge runs, and nothing of the judge's is.
+      touch "${LOCAL}/crash"; rm -f "${LOCAL}/crashed"
+      printf '%s\n' "${down}" >"${HEALTH}"
       if sh "${root}/at80.sh" 2>/dev/null; then echo 'a run whose judge failed passed' >&2; exit 1; fi
       rm -f "${LOCAL}/crash"
-      if [ "$(wears) $(worn_state)" != "12 ${local_id}:critical ${osd_id} " ]; then
-          echo "a run whose judge failed mailed or changed the state: $(wears) [$(worn_state)]" >&2; exit 1
+      if [ ! -e "${LOCAL}/crashed" ]; then echo 'the run failed before its judge ran' >&2; exit 1; fi
+      if [ "$(wears) $(healths) $(worn_state)" != "13 4 ${local_id}:critical ${osd_id} " ]; then
+          echo "a run whose judge failed got $(wears) $(healths) [$(worn_state)]" >&2; exit 1
       fi
       if ls -a "${root}/at80" | grep -q '^\.wear\.'; then echo 'a run whose judge failed left its directory' >&2; exit 1; fi
       smart nvme1 LOCALONLY1 10 0 8
-      step "smartctl's failing status with no warning is no failure" at80 "${ok}" "${worn}" 12 3 "${osd_id} "
+      step "smartctl's failing status with no warning is no failure" at80 "${ok}" "${worn}" 13 4 "${osd_id} "
+      # A TERM WHILE IT MAILS ENDS THE RUN: nothing is published, and the next run mails.
       smart nvme0 S7KGNU0X940607E 42 0; smart nvme1 'X Y\nZ*' 95 0
-      step "a serial can neither forge nor glob an identifier" at80 "${ok}" "${fresh}" 13 3 "${osd_id} Samsung_SSD_990_PRO_4TB_X_Y_Z_ "
+      touch "${LOCAL}/term"
+      if sh "${root}/at80.sh" 2>/dev/null; then echo 'a run told to end while it mailed passed' >&2; exit 1; fi
+      rm -f "${LOCAL}/term"
+      if [ "$(wears) $(worn_state)" != "13 ${osd_id} " ]; then
+          echo "a run told to end while it mailed got $(wears) [$(worn_state)]" >&2; exit 1
+      fi
+      if ls -a "${root}/at80" | grep -q '^\.wear\.'; then echo 'a run told to end left its directory' >&2; exit 1; fi
+      step "a serial can neither forge nor glob an identifier" at80 "${ok}" "${fresh}" 14 4 "${osd_id} Samsung_SSD_990_PRO_4TB_X_Y_Z_ "
       smart nvme1 LOCALONLY1 10 0
-      step "a complete healthy reading clears the rest" at80 "${ok}" "${fresh}" 13 3 ''
+      step "a complete healthy reading clears the rest" at80 "${ok}" "${fresh}" 14 4 ''
       printf '# billet OSD drives mailed as worn since none was\n%s\n' "${osd_id}" >"${root}/at80/wear.last"
       smart nvme0 S7KGNU0X940607E 85 0
-      step "a state an earlier version wrote is read as mailed" at80 "${ok}" "${worn}" 13 3 "${osd_id} "
+      step "a state an earlier version wrote is read as mailed" at80 "${ok}" "${worn}" 14 4 "${osd_id} "
+      # EVERY BOUND KILLS what ignores its TERM.
+      if grep -v '^-k ' "${LOCAL}/timeouts"; then echo 'a bound above has no kill' >&2; exit 1; fi
+      if [ "$(stat -c %a "${root}/at80/wear.last")" != 600 ]; then echo 'the wear state is not private' >&2; exit 1; fi
       rm -rf "${root}/class/nvme1"
       : >"${MAILLOG}"; : >"${LOCAL}/calls"
       printf '%s\n' "${ok}" >"${HEALTH}"; printf '%s\n' "${worn}" >"${DEVICES}"

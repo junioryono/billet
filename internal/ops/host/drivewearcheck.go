@@ -79,12 +79,7 @@ func checkDriveWear(ctx context.Context, env cli.Env, cfg *config.Config, root b
 	pool, poolUnknown := "", false
 
 	if pooled {
-		pool, err = ops.poolDrive(cfg.Node.Firecracker.RootPool.Data)
-		if err != nil {
-			poolUnknown = true
-
-			fmt.Fprintf(env.Stdout, "drive    which drive holds the root pool cannot be told: %v\n", err)
-		}
+		pool, poolUnknown = poolDriveID(env, cfg.Node.Firecracker.RootPool.Data, drives, ops)
 	}
 
 	var failing error
@@ -93,7 +88,7 @@ func checkDriveWear(ctx context.Context, env cli.Env, cfg *config.Config, root b
 		d := &drives[i]
 
 		role := ""
-		if pooled && d.Controller == pool {
+		if pool != "" && d.ID == pool {
 			role = " (the root pool's)"
 		}
 
@@ -116,10 +111,11 @@ func checkDriveWear(ctx context.Context, env cli.Env, cfg *config.Config, root b
 			d.Controller, d.ID, role, d.PercentageUsed, d.AvailableSpare, d.WrittenBytes/1e12, note)
 
 		// WHETHER A FAILING DRIVE IS THE POOL'S IS ANSWERED, never assumed no: a pool
-		// whose drive cannot be placed fails on any drive saying it is failing.
+		// whose drive cannot be placed fails on any drive saying it is failing, and the
+		// pool's drive fails on any path to it that says so.
 		switch {
 		case !d.Failing:
-		case pooled && d.Controller == pool:
+		case pool != "" && d.ID == pool:
 			failing = errors.Join(failing, fmt.Errorf("the root pool's drive %s (%s) says it is failing, and the "+
 				"node's guests write to it; replace it", d.Controller, d.ID))
 		case poolUnknown:
@@ -129,4 +125,28 @@ func checkDriveWear(ctx context.Context, env cli.Env, cfg *config.Config, root b
 	}
 
 	return failing
+}
+
+// poolDriveID is the drive, by its ID, that holds the root pool's data: the controller
+// the data partition is on, named by the identity read through it. It answers
+// unknown, said, when either cannot be told, since another path to the same drive
+// could then be the pool's.
+func poolDriveID(env cli.Env, data string, drives []drivewear.Drive, ops driveWearOps) (string, bool) {
+	controller, err := ops.poolDrive(data)
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "drive    which drive holds the root pool cannot be told: %v\n", err)
+
+		return "", true
+	}
+
+	for i := range drives {
+		if drives[i].Controller == controller && drives[i].ID != "" {
+			return drives[i].ID, false
+		}
+	}
+
+	fmt.Fprintf(env.Stdout, "drive    which drive holds the root pool cannot be told: %s's identity could not be "+
+		"read\n", controller)
+
+	return "", true
 }

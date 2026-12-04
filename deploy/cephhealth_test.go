@@ -40,8 +40,9 @@ func cephHealthScript(t *testing.T, stateDir string) string {
 
 	// A DEVICE LIST IS UNREADABLE HERE, and the host has no NVMe controller, which
 	// adds nothing to a health episode; tests/ceph-wear-alert.yml runs the wear check
-	// itself.
+	// itself. timeout runs the stubs, so the host's own ceph is never asked.
 	stubs := `ceph() { case " $* " in *" device "*) return 1 ;; esac; cat "$HEALTH"; [ ! -e "$HEALTH.fail" ]; }
+timeout() { if [ "$1" = -k ]; then shift 2; fi; shift; "$@"; }
 mail() { while [ $# -gt 0 ]; do if [ "$1" = -s ]; then printf '%s\n' "$2" >>"$MAILED"; fi; shift; done; cat >/dev/null; }
 hostname() { printf 'node-1\n'; }
 `

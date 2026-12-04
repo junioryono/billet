@@ -134,6 +134,28 @@ func TestOnlyAFailingDriveThatMayBeTheRootPoolsFailsTheCheck(t *testing.T) {
 	if _, err := checkDrives(t, &config.Config{Node: &config.NodeConfig{}}, true, pool); err != nil {
 		t.Fatalf("a node without a root pool failed on its drives: %v", err)
 	}
+
+	// THE POOL'S DRIVE IS A DRIVE, NOT A PATH: another controller reaching it and
+	// saying it is failing fails the check.
+	paths := checkedHost
+	paths.controllers = append(slices.Clone(checkedHost.controllers), "nvme6")
+	paths.drives = append(slices.Clone(checkedDrives), drivewear.Drive{Controller: "nvme6",
+		ID: "Samsung_SSD_990_PRO_4TB_P", PercentageUsed: 81, Failing: true, CriticalWarning: 8})
+
+	if _, err := checkDrives(t, pooledConfig, true, paths); err == nil ||
+		!strings.Contains(err.Error(), "the root pool's drive nvme6") {
+		t.Fatalf("the pool's drive failing through another controller answered %v", err)
+	}
+
+	// AND A POOL CONTROLLER WHOSE IDENTITY COULD NOT BE READ places no drive.
+	nameless := other
+	nameless.drives = slices.Clone(other.drives)
+	nameless.drives[1] = drivewear.Drive{Controller: "nvme4", Err: errors.New("no identity")}
+
+	if _, err := checkDrives(t, pooledConfig, true, nameless); err == nil ||
+		!strings.Contains(err.Error(), "whether it holds the root pool cannot be told") {
+		t.Fatalf("a failing drive beside a pool controller with no identity answered %v", err)
+	}
 }
 
 // COULD NOT TELL IS SAID AND FAILS NOTHING: no root on a host with NVMe drives, a
@@ -216,15 +238,20 @@ func TestTheNodeCheckSaysTheDrivesOnEveryPath(t *testing.T) {
 			t.Fatal("printNodeReport is no closure")
 		}
 
+		// A STATEMENT OF THE CLOSURE ITSELF, under the one condition that it runs on the
+		// host, never nested deeper.
 		inClosure := false
 
-		ast.Inspect(lit, func(n ast.Node) bool {
-			if s, ok := n.(*ast.AssignStmt); ok && printed(t, fset, s) == want {
-				inClosure = true
+		for _, stmt := range lit.Body.List {
+			cond, ok := stmt.(*ast.IfStmt)
+			if !ok || printed(t, fset, cond.Cond) != "cfg.Node.Provider.RunsOnHost()" || len(cond.Body.List) != 1 {
+				continue
 			}
 
-			return true
-		})
+			if s, ok := cond.Body.List[0].(*ast.AssignStmt); ok && printed(t, fset, s) == want {
+				inClosure = true
+			}
+		}
 
 		if !inClosure {
 			t.Errorf("printNodeReport does not run %s", want)
@@ -235,6 +262,29 @@ func TestTheNodeCheckSaysTheDrivesOnEveryPath(t *testing.T) {
 
 	if found != 1 {
 		t.Errorf("check.go runs %q %d times, want once, in printNodeReport", want, found)
+	}
+
+	// AND THE REPORT IS PRINTED ON BOTH PATHS OUT OF THE NODE'S IDENTITY, each call a
+	// statement of its own, never under a condition of its own.
+	calls := 0
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		block, ok := n.(*ast.BlockStmt)
+		if !ok {
+			return true
+		}
+
+		for _, stmt := range block.List {
+			if expr, ok := stmt.(*ast.ExprStmt); ok && printed(t, fset, expr) == "printNodeReport()" {
+				calls++
+			}
+		}
+
+		return true
+	})
+
+	if calls != 2 {
+		t.Errorf("check.go calls printNodeReport() as a statement %d times, want 2", calls)
 	}
 }
 

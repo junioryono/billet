@@ -448,9 +448,13 @@ func TestExecDrainsAChildsOutputForABoundOnly(t *testing.T) {
 
 	start := time.Now()
 
-	_, _, err := Exec(t.Context(), "sh", "-c", "sleep 10 & exit 0")
-	if err == nil {
-		t.Error("a read cut short by a child holding the pipe answered a status")
+	// WHATEVER IT EXITED WITH: a status smartctl gives a drive it read (8, failing)
+	// is no more an answer than 0 when its output was cut.
+	for _, status := range []string{"0", "8"} {
+		_, got, err := Exec(t.Context(), "sh", "-c", "printf partial; sleep 10 & exit "+status)
+		if err == nil || !strings.Contains(err.Error(), "left its output open") {
+			t.Errorf("a read cut short by a child holding the pipe, exit %s, answered %d, %v", status, got, err)
+		}
 	}
 
 	// A FAILURE GUARD, NOT THE CONDITION: the read must end near drainBound, well
