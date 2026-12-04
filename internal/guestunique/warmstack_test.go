@@ -93,11 +93,11 @@ func (g *aWarmGuest) put(t *testing.T, group string, pid, ppid int, start uint64
 	}
 }
 
-// drop removes a process from a cgroup.
-func (g *aWarmGuest) drop(t *testing.T, group string, pid int) {
+// drop removes a process from containerd's cgroup.
+func (g *aWarmGuest) drop(t *testing.T, pid int) {
 	t.Helper()
 
-	path := g.b.path(cgroupRoot + "/" + group + "/cgroup.procs")
+	path := g.b.path(cgroupRoot + "/" + containerdService + "/cgroup.procs")
 
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -182,7 +182,7 @@ func newWarmGuest(t *testing.T) *aWarmGuest {
 			g.wmu.Unlock()
 
 			// ITS MAIN PROCESS ALONE, as KillMode=process restarts it: its shims stay.
-			g.drop(t, containerdService, old)
+			g.drop(t, old)
 			g.put(t, containerdService, g.mainPid, 1, now, false)
 
 			return "", nil
@@ -258,7 +258,7 @@ func (g *aWarmGuest) restart(t *testing.T, ids []string) {
 		if g.keepShim {
 			shim = old.ppid
 		} else {
-			g.drop(t, containerdService, old.ppid)
+			g.drop(t, old.ppid)
 			g.put(t, containerdService, shim, 1, now, false)
 		}
 
@@ -557,7 +557,7 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 			mains++
 
 			if mains == 2 {
-				probing.drop(t, containerdService, 998)
+				probing.drop(t, 998)
 			}
 		}
 
@@ -613,7 +613,7 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 				t.Error(rerr)
 			}
 		case 2:
-			forked.drop(t, containerdService, 995)
+			forked.drop(t, 995)
 			forked.put(t, containerdService, 994, 1, forked.now(t)+1, false)
 		}
 
