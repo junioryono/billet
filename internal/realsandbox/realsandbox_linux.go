@@ -440,12 +440,25 @@ func outerStreams() streams {
 	return streams{in: os.Stdin, out: os.Stdout, err: os.Stderr}
 }
 
-// keepTerminal reads in's settings when it is a terminal, and answers what sets them
-// back; nil for anything else.
+// keepTerminal reads in's settings when it is a terminal this run may write, and answers
+// what sets them back; nil for anything else.
+//
+// NOT FROM THE BACKGROUND: a process that writes its controlling terminal's settings from a
+// group that is not the terminal's foreground one is stopped by SIGTTOU, and a run started
+// by `timeout` without --foreground is in such a group. The write-back after the inner run
+// stopped the outer run there, past its own timeout, with its sandbox never taken down
+// (measured 2026-12-04). There, the terminal is the foreground job's to restore.
 func keepTerminal(t *testing.T, in *os.File) func() {
 	t.Helper()
 
 	if !isTerminal(in) {
+		return nil
+	}
+
+	if inTheBackground(int(in.Fd())) {
+		t.Logf("realsandbox: this run is not in its terminal's foreground, so the terminal's " +
+			"settings are left to the foreground job")
+
 		return nil
 	}
 
@@ -479,6 +492,23 @@ func wireStreams(cmd *exec.Cmd, std streams, output io.Writer) {
 	}
 
 	cmd.Stdout, cmd.Stderr = output, output
+}
+
+// inTheBackground says whether fd, a terminal, is this process's controlling terminal with
+// another group in its foreground: what a write of its settings would be stopped for. A
+// terminal that is not the controlling one (ENOTTY) holds no job control over this process.
+// Could-not-tell answers yes, so nothing is written.
+func inTheBackground(fd int) bool {
+	foreground, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP)
+
+	switch {
+	case errors.Is(err, unix.ENOTTY):
+		return false
+	case err != nil:
+		return true
+	}
+
+	return foreground != unix.Getpgrp()
 }
 
 // isTerminal says whether f is a terminal.

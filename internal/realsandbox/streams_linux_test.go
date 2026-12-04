@@ -4,6 +4,8 @@ package realsandbox
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -11,7 +13,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
@@ -199,6 +204,126 @@ func TestATerminalsSettingsArePutBack(t *testing.T) {
 
 	if keepTerminal(t, create(t, filepath.Join(t.TempDir(), "file"))) != nil {
 		t.Fatal("a file's settings were kept, as a terminal's")
+	}
+}
+
+// terminalLeaderEnv makes this test binary the leader of a session whose controlling terminal
+// is its standard input, starting the keeper in the terminal's foreground or in the background,
+// as it says; terminalKeeperEnv runs the keeper.
+const (
+	terminalLeaderEnv = "REALSANDBOX_TEST_TERMINAL_LEADER"
+	terminalKeeperEnv = "REALSANDBOX_TEST_TERMINAL_KEEPER"
+)
+
+func init() {
+	if where := os.Getenv(terminalLeaderEnv); where != "" {
+		os.Exit(leadTerminal(where))
+	}
+}
+
+// leadTerminal runs TestTheTerminalKeeper on this session's terminal, in a group of its own
+// for the background, and says whether it returned within a bound, or what state it was in.
+func leadTerminal(where string) int {
+	cmd := exec.CommandContext(context.Background(), os.Args[0], "-test.run", "^TestTheTerminalKeeper$")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stdout
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: where == "background"}
+
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, terminalLeaderEnv+"=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+
+	cmd.Env = append(cmd.Env, terminalKeeperEnv+"=1")
+
+	if err := cmd.Start(); err != nil {
+		fmt.Printf("LEADER: start the keeper: %v\n", err)
+
+		return 2
+	}
+
+	done := make(chan error, 1)
+
+	go func() { done <- cmd.Wait() }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			fmt.Printf("LEADER: the keeper failed: %v\n", err)
+
+			return 1
+		}
+
+		fmt.Println("LEADER: the keeper returned")
+
+		return 0
+	case <-time.After(10 * time.Second):
+		stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid))
+		state := "unread"
+
+		if i := bytes.LastIndexByte(stat, ')'); i >= 0 && i+2 < len(stat) {
+			state = string(stat[i+2])
+		}
+
+		fmt.Printf("LEADER: the keeper did not return within 10s; its state is %s\n", state)
+
+		_ = cmd.Process.Kill()
+		<-done
+
+		return 3
+	}
+}
+
+// TestTheTerminalKeeper keeps its standard input's settings and puts them back, as runInside
+// does around its inner run, for TestATerminalIsKeptOnlyFromItsForeground.
+func TestTheTerminalKeeper(t *testing.T) {
+	t.Parallel()
+
+	if os.Getenv(terminalKeeperEnv) != "1" {
+		t.Skip("run by TestATerminalIsKeptOnlyFromItsForeground, on a terminal of its own")
+	}
+
+	restore := keepTerminal(t, os.Stdin)
+	fmt.Printf("KEEPER: kept=%t\n", restore != nil)
+
+	if restore != nil {
+		restore()
+	}
+
+	fmt.Println("KEEPER: put back")
+}
+
+// A TERMINAL'S SETTINGS ARE KEPT ONLY FROM ITS FOREGROUND: a run in the background of its
+// controlling terminal, as `timeout` without --foreground starts one, is stopped by SIGTTOU
+// when it writes them back, past its own timeout and with its sandbox never taken down, so it
+// keeps nothing; one in the foreground keeps them and puts them back. Each on a new
+// pseudo-terminal, the controlling terminal of a session the leader makes.
+func TestATerminalIsKeptOnlyFromItsForeground(t *testing.T) {
+	t.Parallel()
+
+	for _, c := range []struct{ where, kept string }{{"foreground", "true"}, {"background", "false"}} {
+		t.Run(c.where, func(t *testing.T) {
+			t.Parallel()
+
+			tty := pseudoTerminal(t)
+
+			var out bytes.Buffer
+
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run", "^$")
+			cmd.Env = append(os.Environ(), terminalLeaderEnv+"="+c.where)
+			cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, &out, &out
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("the keeper in the %s: %v\n%s", c.where, err, out.String())
+			}
+
+			for _, want := range []string{"KEEPER: kept=" + c.kept + "\n", "KEEPER: put back\n", "LEADER: the keeper returned\n"} {
+				if !strings.Contains(out.String(), want) {
+					t.Fatalf("the keeper in the %s said %q, want %q in it", c.where, out.String(), want)
+				}
+			}
+		})
 	}
 }
 
