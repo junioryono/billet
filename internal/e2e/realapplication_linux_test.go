@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -285,7 +286,10 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 		t.Fatalf("the owner's sign-in: %d, session %v", status, session)
 	}
 
-	// TWO WORKSPACES OF THE ONE GOLDEN, each to a healthy, signed-in preview.
+	// TWO WORKSPACES OF THE ONE GOLDEN, each to a healthy, signed-in preview, and what
+	// identifies each one's stack, compared.
+	var seen []map[string]string
+
 	for _, name := range []string{"a0-first", "a0-second"} {
 		requested := time.Now()
 
@@ -325,7 +329,34 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 		if signedIn != "demo" {
 			t.Errorf("workspace %s's application says it is signed in as %q, want demo", name, signedIn)
 		}
+
+		ids := stackIDs(t, client, previewOrigin, preview)
+		t.Logf("MEASURED: workspace %s's stack says %v", name, ids)
+
+		seen = append(seen, ids)
 	}
+
+	// WHAT THE TWO FORKS SHARE: each name the application says is the same in both, or not.
+	for _, key := range []string{"postgres_system_identifier", "postgres_address", "valkey_run_id", "valkey_address",
+		"api_hostname"} {
+		t.Logf("MEASURED: %s is %s across the two forks (%q, %q)", key,
+			map[bool]string{true: "the same", false: "different"}[seen[0][key] == seen[1][key]], seen[0][key],
+			seen[1][key])
+	}
+}
+
+// stackIDs is what the application says identifies its stack, read through its preview.
+func stackIDs(t *testing.T, client *http.Client, previewOrigin string, preview *http.Cookie) map[string]string {
+	t.Helper()
+
+	got := fetch(t, client, previewOrigin+"/ids", preview)
+
+	var ids map[string]string
+	if got.StatusCode != http.StatusOK || json.Unmarshal(got.Body, &ids) != nil {
+		t.Fatalf("the application's ids answered %d: %q", got.StatusCode, got.Body)
+	}
+
+	return ids
 }
 
 // keptBuilder is the firecracker provider whose destroy of the golden's builder waits ten
