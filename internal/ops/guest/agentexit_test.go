@@ -232,9 +232,16 @@ func TestEachStopIsPassedOn(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// NEVER LEFT RUNNING, and never a pid signalled after its child was reaped, which another
+	// process could have taken.
+	var reaped bool
+
 	if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
-		// NEVER LEFT RUNNING: a child already ended is gone, and nothing else is.
 		t.Cleanup(func() {
+			if reaped {
+				return
+			}
+
 			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 				t.Errorf("the child could not be ended: %v", err)
 			}
@@ -250,6 +257,8 @@ func TestEachStopIsPassedOn(t *testing.T) {
 
 	select {
 	case got := <-done:
+		reaped = true
+
 		if got.err != nil || got.exit != (agentExit{Code: 7, Stopped: true}) {
 			t.Errorf("the child ended %+v (%v), want its end at the second stop", got.exit, got.err)
 		}
@@ -294,6 +303,34 @@ func TestACancelledCommandLineStopsItsAgentAtOnce(t *testing.T) {
 		}
 	case <-timer.C:
 		t.Fatal("a cancelled command line's agent was left running past its stop")
+	}
+}
+
+// A START WAITS A MOMENT FOR THE END OF AN ATTEMPT WHOSE SESSION IT SAW GO: a pane closed under the
+// agent ends the session before its command records how the agent ended, and a fallback is never
+// chosen on an end not yet recorded; past the wait, there is none.
+func TestAStartWaitsForAnEndBeingRecorded(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	attempt := strings.Repeat("ab", 16)
+
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+
+		if err := writeAgentExit(dir, agentExit{Attempt: attempt, Code: 143, Stopped: true}); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	if e, err := awaitAgentExit(t.Context(), dir, attempt, 10*time.Second); err != nil || !e.Stopped {
+		t.Errorf("the end recorded a moment later read as %+v (%v), want its stop", e, err)
+	}
+
+	from := time.Now()
+	if _, err := awaitAgentExit(t.Context(), dir, strings.Repeat("cd", 16), 500*time.Millisecond); !errors.Is(err,
+		os.ErrNotExist) || time.Since(from) < 500*time.Millisecond {
+		t.Errorf("an end never recorded answered %v after %v, want none once the wait passed", err, time.Since(from))
 	}
 }
 

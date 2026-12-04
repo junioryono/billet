@@ -45,6 +45,12 @@ func TestTheAgentsCommandsUseTheirCheckedPieces(t *testing.T) {
 			"returns, before its attempts (within %d, lock %d, attempts %d)", inside, lock, attempts)
 	}
 
+	// THE END A FALLBACK IS CHOSEN ON IS ONE ITS COMMAND HAD TIME TO RECORD (#1391): the start waits
+	// for it rather than reading once as its pane closes.
+	if !strings.Contains(start, "return awaitAgentExit(ctx, c.state, attempt, agentEndWait)") {
+		t.Errorf("agentStart reads an attempt's end without waiting for it to be recorded:\n%s", start)
+	}
+
 	// TMUX IS RUN IN THE START'S ENVIRONMENT ALONE: the attempt rides the agent's command.
 	session := bodyOf(t, "agent.go", "func startAgentSession(")
 	if !strings.Contains(session, "cmd.Env = environment\n") || strings.Contains(session, "envAgentAttempt") {

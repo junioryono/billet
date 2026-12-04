@@ -298,7 +298,9 @@ func (s *agentSupervisor) step(ctx context.Context) {
 	attempt, err := readAttempt(s.c.attempt, s.c.rootOnly)
 	if err != nil {
 		// NO ATTEMPT YET, or one that cannot be read: nothing to judge, and nothing pending is
-		// let go of.
+		// let go of; a stretch it could not see is no stretch up.
+		s.upSince = time.Time{}
+
 		return
 	}
 
@@ -431,12 +433,24 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 	}
 
 	// A CRASH THIS WOULD START AGAIN, AS A SETTLE CAME: the settle's to start, so a refused
-	// removal does; marked under the marker's own lock, and only while it still holds.
+	// removal does; marked under the marker's own lock, and only while it still holds. CHARGED AS A
+	// RESTART, recorded before it is handed on, so a crash loop under settles still ends.
 	if held {
-		switch owed, err := s.owe(); {
-		case err != nil:
+		s.restarts++
+		if err := s.record(attempt, phaseRunning, "", time.Time{}); err != nil {
+			s.restarts--
+
 			return
-		case owed:
+		}
+
+		switch owed, err := s.owe(); {
+		case err != nil || !owed:
+			s.restarts--
+
+			if err != nil {
+				return
+			}
+		default:
 			s.leave(attempt, "the agent ended as a settle came; a refused removal starts it again")
 
 			return

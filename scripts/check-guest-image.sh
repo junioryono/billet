@@ -1634,12 +1634,13 @@ else
 	guest_agent_supervise_text= guest_coding_agent_text=
 fi
 if [ "$guest_agent_supervise_read" = 1 ] &&
+	[ "$(grep -c '^[[:space:]]*ExecStart[[:space:]]*=' <<<"$guest_agent_supervise_text")" = 1 ] &&
 	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest agent supervise' <<<"$guest_agent_supervise_text" &&
 	[ "$(grep -c '^[[:space:]]*Restart[[:space:]]*=' <<<"$guest_agent_supervise_text")" = 1 ] &&
 	grep -Fxq 'Restart=always' <<<"$guest_agent_supervise_text" &&
 	[ "$(grep -c '^[[:space:]]*ExecReload[[:space:]]*=' <<<"$guest_coding_agent_text")" = 1 ] &&
 	grep -Fxq 'ExecReload=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json --restart /run/billet/agent-restart' <<<"$guest_coding_agent_text" &&
-	! grep -Eq '^(\[Install\]|User=|Group=|DynamicUser=)' <<<"$guest_agent_supervise_text" &&
+	! grep -Eq '^[[:space:]]*(\[Install\]|(User|Group|DynamicUser)[[:space:]]*=)' <<<"$guest_agent_supervise_text" &&
 	[ "$guest_agent_supervise_searched" = 1 ] && [ -z "$guest_agent_supervise_enabled" ]; then
 	pass "a workspace's coding agent has a supervisor of its own, root's, which only its agent starts"
 else

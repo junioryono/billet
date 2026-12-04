@@ -92,6 +92,14 @@ func TestReadAnswerIsStrict(t *testing.T) {
 		t.Errorf("Time() = %v", got.Time())
 	}
 
+	// AN AGENT STARTED AGAIN, ITS COUNT BESIDE AN ORDINARY SESSION (#1391), reads back whole.
+	again := Answer{Session: SessionUp, State: StateNone, Restarts: 1}
+	if line, err := again.encode(); err != nil {
+		t.Errorf("an agent started again is not written: %v", err)
+	} else if got, err := ReadAnswer(strings.NewReader(string(line))); err != nil || got != again {
+		t.Errorf("an agent started again read back as %+v (%v)", got, err)
+	}
+
 	// THE LONGEST ANSWER THE SERVICE WRITES (#1391) IS READ WHOLE, within the line's bound.
 	longest := Answer{Session: SessionRestarting, State: StateNone, Exit: ExitUnknown, Restarts: MaxRestarts}
 	if line, err := longest.encode(); err != nil {

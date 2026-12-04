@@ -117,6 +117,8 @@ func TestTheImageGateRefusesASupervisorItCannotVouchFor(t *testing.T) {
 		"an account of its own": {unit: good + "User=runner\n"},
 		"a group of its own":    {unit: good + "Group=runner\n"},
 		"a dynamic account":     {unit: good + "DynamicUser=yes\n"},
+		"an indented account":   {unit: good + "  User=runner\n"},
+		"a cleared command":     {unit: good + "ExecStart=\n"},
 		"installed":             {unit: good + "\n[Install]\nWantedBy=multi-user.target\n"},
 		"wanted by a target":    {unit: good, links: []string{"multi-user.target.wants"}},
 		"required by a target":  {unit: good, links: []string{"workspace.target.requires"}},

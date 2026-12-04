@@ -435,9 +435,11 @@ func TestAnEndUnderASettleIsTheSettles(t *testing.T) {
 	for name, c := range map[string]struct {
 		marker, end string
 		exit        agentExit
+		charged     int
 	}{
+		// A CRASH HANDED ON IS CHARGED AS A RESTART, so a crash loop under settles still ends.
 		"a crash the settle found ended": {marker: "4102444800 idle\n", end: "4102444800 owed\n",
-			exit: agentExit{Code: 1}},
+			exit: agentExit{Code: 1}, charged: 1},
 		"the settle's own terminate": {marker: "4102444800\n", end: "4102444800\n",
 			exit: agentExit{Code: 143, Stopped: true}},
 	} {
@@ -458,7 +460,7 @@ func TestAnEndUnderASettleIsTheSettles(t *testing.T) {
 					t.Errorf("the agent was started again %d times under a settle", len(got))
 				}
 
-				sv.leftAlone(t, 0)
+				sv.leftAlone(t, c.charged)
 
 				if raw, err := os.ReadFile(sv.s.marker); err != nil || string(raw) != c.end {
 					t.Errorf("the settle's marker is %q (%v), want %q", raw, err, c.end)
@@ -857,32 +859,53 @@ func TestRestartsStopCountingOnlyOnceAnAttemptStaysUp(t *testing.T) {
 		}
 	})
 
-	// A STRETCH IT COULD NOT SEE BREAKS THE TEN MINUTES: an end record it could not read for a moment
-	// starts the stretch again.
-	synctest.Test(t, func(t *testing.T) {
-		sv := newSupervised(t)
-		sv.ended(t, &agentExit{Code: 1})
-		sv.ticks(t.Context(), 4)
+	// A STRETCH IT COULD NOT SEE BREAKS THE TEN MINUTES: an end record, or the attempt, it could not
+	// read for a moment starts the stretch again.
+	for _, broken := range []string{"its end record", "its attempt"} {
+		synctest.Test(t, func(t *testing.T) {
+			sv := newSupervised(t)
+			sv.ended(t, &agentExit{Code: 1})
+			sv.ticks(t.Context(), 4)
 
-		sv.ticks(t.Context(), int((agentStable-time.Minute)/superviseEvery))
+			sv.ticks(t.Context(), int((agentStable-time.Minute)/superviseEvery))
 
-		unreadable := filepath.Join(sv.c.state, exitName(sv.attempt(t)))
-		if err := os.Mkdir(unreadable, 0o755); err != nil {
-			t.Fatal(err)
-		}
+			path := filepath.Join(sv.c.state, exitName(sv.attempt(t)))
+			if broken == "its attempt" {
+				path = sv.c.attempt
+			}
 
-		sv.ticks(t.Context(), 2)
+			raw, err := os.ReadFile(path)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
 
-		if err := os.Remove(unreadable); err != nil {
-			t.Fatal(err)
-		}
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
 
-		sv.ticks(t.Context(), int(2*time.Minute/superviseEvery))
+			if err := os.Mkdir(path, 0o755); err != nil {
+				t.Fatal(err)
+			}
 
-		if r, err := sv.record(t); err != nil || r.Restarts != 1 {
-			t.Errorf("ten minutes broken by a read it could not make cleared the count: %+v (%v)", r, err)
-		}
-	})
+			sv.ticks(t.Context(), 2)
+
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+
+			if raw != nil {
+				if err := os.WriteFile(path, raw, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			sv.ticks(t.Context(), int(2*time.Minute/superviseEvery))
+
+			if r, err := sv.record(t); err != nil || r.Restarts != 1 {
+				t.Errorf("ten minutes broken by %s unread cleared the count: %+v (%v)", broken, r, err)
+			}
+		})
+	}
 
 	// A RESET THAT CANNOT BE RECORDED KEEPS THE COUNT, whatever it is, so a successor never counts
 	// from nothing.
@@ -1226,7 +1249,7 @@ func TestTheServiceAnswersWhatTheSupervisorDecided(t *testing.T) {
 		"running again": {events: "populated 1\n", phase: phaseRunning, again: 2,
 			want: with(guestagentstate.SessionUp, "", 2)},
 		"another attempt's": {events: "populated 0\n", phase: phaseExited, exit: guestagentstate.ExitCrashed,
-			other: true, want: with(guestagentstate.SessionDown, "", 0)},
+			other: true, want: with(guestagentstate.SessionDown, "", 2)},
 		"unreadable": {events: "populated 0\n", broken: true, want: untold},
 	} {
 		t.Run(name, func(t *testing.T) {

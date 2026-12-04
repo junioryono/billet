@@ -228,7 +228,7 @@ func (c *Controller) Pass(ctx context.Context) error {
 	}
 
 	for id := range c.reads {
-		if !open[id] {
+		if err == nil && !open[id] {
 			delete(c.reads, id)
 		}
 	}

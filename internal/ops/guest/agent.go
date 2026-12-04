@@ -646,7 +646,7 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	}, func(c agentStartConfig) (bool, error) {
 		return agentStaysUp(ctx, c, account, environment)
 	}, func(attempt string) (agentExit, error) {
-		return readAgentExit(c.state, attempt)
+		return awaitAgentExit(ctx, c.state, attempt, agentEndWait)
 	}, env.Stderr); err != nil {
 		return err
 	}
@@ -873,6 +873,33 @@ func within(path, dir string) (bool, error) {
 
 // agentLockPoll is how often a start held back by another asks for the lock again.
 const agentLockPoll = 100 * time.Millisecond
+
+// agentEndWait bounds how long a start waits for the end of an attempt whose session it saw go:
+// a pane closed under the agent ends the session before its command has recorded how the agent
+// ended, and a fallback is never chosen on an end not yet recorded.
+const agentEndWait = 3 * time.Second
+
+// awaitAgentExit is the record of how attempt's agent ended, read again while it is not there
+// yet, for at most wait and within ctx: os.ErrNotExist only once wait has passed.
+func awaitAgentExit(ctx context.Context, dir, attempt string, wait time.Duration) (agentExit, error) {
+	deadline := time.Now().Add(wait)
+
+	tick := time.NewTicker(agentWatchEvery / 5)
+	defer tick.Stop()
+
+	for {
+		e, err := readAgentExit(dir, attempt)
+		if !errors.Is(err, iofs.ErrNotExist) || !time.Now().Before(deadline) {
+			return e, err
+		}
+
+		select {
+		case <-ctx.Done():
+			return agentExit{}, err
+		case <-tick.C:
+		}
+	}
+}
 
 // restartOf is c as the restart the supervisor asked at path (#1391): refused unless the
 // attempt it names is the one recorded now, which the caller's start lock holds; a resume of
@@ -1295,7 +1322,13 @@ func (c agentServeConfig) answerOnce() (guestagentstate.Answer, bool) {
 	switch {
 	case supErr != nil && !errors.Is(supErr, iofs.ErrNotExist):
 		answer = untold
-	case supErr != nil || sup.Attempt != attempt:
+	case supErr != nil:
+	case sup.Attempt != attempt:
+		// ANOTHER ATTEMPT'S RECORD, the one a restart under way replaced, or the one before a start
+		// by hand: what the supervisor decided of it says nothing of this one, but its count of
+		// restarts in a row still runs, so an attempt its restart began is said to be one from the
+		// moment it is recorded.
+		answer.Restarts = sup.Restarts
 	case sup.Phase == phaseRunning:
 		// AN AGENT STARTED AGAIN IS SAID TO BE SO, whenever it is asked: a scheduled run that never
 		// saw it restarting is never failed as one whose agent did not start.

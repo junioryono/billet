@@ -82,15 +82,18 @@ func TestAMarkerIsJudgedAtATimeReadUnderItsLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	reads := 0
 	locked := func() time.Time {
+		reads++
+
 		f, err := os.OpenFile(marker+".lock", os.O_RDWR, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer f.Close()
 
-		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
-			t.Error("the time was read with the marker's lock not held")
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+			t.Errorf("the time was read with the marker's lock not held (%v)", err)
 		}
 
 		return time.Now()
@@ -102,6 +105,10 @@ func TestAMarkerIsJudgedAtATimeReadUnderItsLock(t *testing.T) {
 
 	if _, _, err := HoldStart(marker, locked); err != nil {
 		t.Fatal(err)
+	}
+
+	if reads != 2 {
+		t.Errorf("the clock was read %d times, want once by each", reads)
 	}
 }
 
