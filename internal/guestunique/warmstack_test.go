@@ -370,7 +370,8 @@ func TestAWarmServiceThatDoesNotComeBackIsNamed(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		// THE RESERVE THE WAIT LEAVES THE BARRIER, and 300 ms of its own.
+		ctx, cancel := context.WithTimeout(t.Context(), warmReserve+300*time.Millisecond)
 
 		_, err = g.b.warmUp(ctx, stack, g.now(t))
 		cancel()
@@ -440,6 +441,7 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 		"a short id":          `{"project":"app","services":{"db":{"containers":["abc"]}}}`,
 		"two records":         `{"project":"app","services":{}}{"project":"app","services":{}}`,
 		"a service with none": `{"project":"app","services":{"db":{"containers":[]}}}`,
+		"a container twice":   `{"project":"app","services":{"db":{"containers":["` + dbID + `","` + dbID + `"]}}}`,
 		"an id not lowered":   `{"project":"app","services":{"db":{"containers":["` + strings.Repeat("A", 64) + `"]}}}`,
 	} {
 		if err := os.WriteFile(g.b.path(stackAt), []byte(record), 0o600); err != nil {
@@ -490,8 +492,9 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 		t.Errorf("a warm container unhealthy by the last look: Prove = %q, want refused for its services", why)
 	}
 
-	// A PROCESS IN containerd's UNIT THAT IS NEITHER: left there, dated after the mark, so the
-	// sweep does not end it.
+	// A PROCESS IN containerd's UNIT THAT IS NONE OF THESE: dated after the mark, so the sweep
+	// does not end it, a child of a process that is neither containerd's main nor a shim (one
+	// the golden left, forking after the mark).
 	stray := newWarmGuest(t)
 	stray.b.CarryStack(stackAt)
 
@@ -499,7 +502,7 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 	stray.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
 		out, err := strayOutput(ctx, bound, name, args...)
 		if strings.Join(append([]string{name}, args...), " ") == "systemctl restart containerd.service" {
-			stray.put(t, containerdService, 999, stray.mainPid, stray.now(t)+1, false)
+			stray.put(t, containerdService, 999, 4242, stray.now(t)+1, false)
 		}
 
 		return out, err
@@ -511,5 +514,58 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 
 	if slices.Contains(stray.killed, 999) {
 		t.Error("the stray was killed, not refused")
+	}
+
+	// AND A HEALTHCHECK'S EXEC, which a shim runs in containerd's unit for a moment: a child of
+	// a warm container's shim, started since, is the fork's.
+	probing := newWarmGuest(t)
+	probing.b.CarryStack(stackAt)
+
+	probingOutput := probing.b.output
+	probing.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
+		out, err := probingOutput(ctx, bound, name, args...)
+		if strings.Join(append([]string{name}, args...), " ") == "docker restart --timeout 10 "+dbID {
+			probing.wmu.Lock()
+			init := probing.containers[dbID].pid
+			probing.wmu.Unlock()
+
+			st, _, serr := probing.b.statOf(init)
+			if serr != nil {
+				t.Error(serr)
+			}
+
+			probing.put(t, containerdService, 998, st.ppid, probing.now(t)+1, false)
+		}
+
+		return out, err
+	}
+
+	if why := probing.prove(t); why != "" {
+		t.Errorf("a healthcheck's exec under a warm shim: Prove = %q, want the fork passed", why)
+	}
+}
+
+// A PLAIN GOLDEN'S CONTAINERD IS KILLED WHOLE BEFORE IT STARTS AGAIN, as it always was: only
+// a warm stack's containerd is restarted by its main process.
+func TestAPlainGoldensContainerdIsKilledWhole(t *testing.T) {
+	t.Parallel()
+
+	g := newGuest(t)
+	g.cgroup(t, containerdService)
+
+	running := g.b.running
+	g.b.running = func(ctx context.Context) ([]string, error) {
+		names, err := running(ctx)
+
+		return append(names, containerdService), err
+	}
+
+	if why := g.prove(t); why != "" {
+		t.Fatalf("Prove = %q, want the fork passed", why)
+	}
+
+	if kill, err := os.ReadFile(g.b.path(cgroupRoot + "/" + containerdService + "/cgroup.kill")); err != nil ||
+		string(kill) != "1" {
+		t.Errorf("a plain golden's containerd was not killed whole (%q, %v)", kill, err)
 	}
 }

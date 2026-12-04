@@ -42,6 +42,9 @@ const (
 const (
 	warmPoll       = 500 * time.Millisecond
 	maxStackRecord = 64 << 10
+	// warmReserve is what the warm wait leaves of the barrier's bound for the steps after
+	// it: the units that came ended, the clock, the sweep and the last looks, seconds each.
+	warmReserve = 20 * time.Second
 )
 
 // warmStack is the record an application's build left of its warm stack: the compose
@@ -141,7 +144,15 @@ func (b *Barrier) readStack() (*warmStack, error) {
 		}
 	}
 
+	seen := map[string]bool{}
+
 	for _, c := range s.containers() {
+		if seen[c.id] {
+			return nil, errors.New("the warm stack's record names a container twice")
+		}
+
+		seen[c.id] = true
+
 		if len(c.id) != 64 || strings.Trim(c.id, "0123456789abcdef") != "" || c.service == "" {
 			return nil, errors.New("the warm stack's record names a container by no whole id")
 		}
@@ -257,6 +268,15 @@ func (b *Barrier) warmUp(ctx context.Context, s *warmStack, mark uint64) (warm, 
 		return kept, nil
 	}
 
+	// A BOUND OF ITS OWN, leaving the barrier the time its later steps take: a stack slower
+	// than that is named as slow, never refused for a step it left no time for.
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-warmReserve))
+		defer cancel()
+	}
+
 	var restarted []string
 
 	for _, c := range cs {
@@ -273,7 +293,7 @@ func (b *Barrier) warmUp(ctx context.Context, s *warmStack, mark uint64) (warm, 
 			bound = time.Until(deadline)
 		}
 
-		if _, err := b.output(ctx, bound, "docker", append([]string{"restart", "--time", "10"}, restarted...)...); err != nil {
+		if _, err := b.output(ctx, bound, "docker", append([]string{"restart", "--timeout", "10"}, restarted...)...); err != nil {
 			return kept, fmt.Errorf("restart the warm containers: %w", err)
 		}
 	}
@@ -439,10 +459,12 @@ func (b *Barrier) warmStill(ctx context.Context, s *warmStack, mark uint64) erro
 	return nil
 }
 
-// containerdAccounted refuses unless every process in containerd's unit is its main process
-// or the shim of a warm container's init: its restart by its main process left its children
-// running, and one that is neither is the golden's, whatever it has forked since.
-func (b *Barrier) containerdAccounted(ctx context.Context, s *warmStack) error {
+// containerdAccounted refuses unless every process in containerd's unit is its main process,
+// the shim of a warm container's init, or a child one of those started after mark (a
+// healthcheck's exec, which a shim runs in its own cgroup): its restart by its main process
+// left its children running, and one that is none of these is the golden's, whatever it
+// has forked since.
+func (b *Barrier) containerdAccounted(ctx context.Context, s *warmStack, mark uint64) error {
 	shown, err := b.output(ctx, commandBound, "systemctl", "show", "--property=MainPID", "--value", "containerd.service")
 	if err != nil {
 		return fmt.Errorf("ask containerd's main process: %w", err)
@@ -477,6 +499,15 @@ func (b *Barrier) containerdAccounted(ctx context.Context, s *warmStack) error {
 	}
 
 	for _, p := range procs {
+		if allowed[p.pid] {
+			continue
+		}
+
+		// A CHILD OF ONE STARTED SINCE: what a shim or containerd runs for a moment.
+		if st, ok, err := b.statOf(p.pid); err == nil && ok && p.start > mark && allowed[st.ppid] {
+			continue
+		}
+
 		if !allowed[p.pid] {
 			return fmt.Errorf("containerd's unit runs process %d, which is neither its main process nor a warm "+
 				"container's shim", p.pid)

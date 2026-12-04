@@ -423,7 +423,7 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 	// every warm container running and healthy still, and containerd running nothing but its
 	// main process and their shims.
 	if stack != nil {
-		if err := errors.Join(b.warmStill(ctx, stack, mark), b.containerdAccounted(ctx, stack)); err != nil {
+		if err := errors.Join(b.warmStill(ctx, stack, mark), b.containerdAccounted(ctx, stack, mark)); err != nil {
 			b.logger.Warn("the warm stack is not the fork's as it would be released", "error", err)
 
 			return guesthold.Identity{}, guesthold.RefusedServices
@@ -1731,7 +1731,7 @@ func digest(s string) string {
 // sweep is to leave.
 func (b *Barrier) restart(ctx context.Context, paths []string, stack *warmStack, mark uint64) (warm, error) {
 	order := slices.Clone(paths)
-	slices.SortStableFunc(order, func(x, y string) int { return rank(x) - rank(y) })
+	slices.SortStableFunc(order, func(x, y string) int { return rank(x, stack) - rank(y, stack) })
 
 	for _, p := range order {
 		name := filepath.Base(p)
@@ -2585,17 +2585,18 @@ func (b *Barrier) stillActive(ctx context.Context, paths []string) error {
 	return nil
 }
 
-// rank orders the restarts by a unit's path: the bus, then systemd, then the rest, then
-// containerd and dockerd, which start again on everything else of the fork's.
-func rank(p string) int {
-	switch p {
-	case "system.slice/" + busService:
+// rank orders the restarts by a unit's path: the bus, then systemd, then the rest, then,
+// under a warm stack, containerd and dockerd, which start again on everything else of the
+// fork's and keep its containers.
+func rank(p string, stack *warmStack) int {
+	switch {
+	case p == "system.slice/"+busService:
 		return 0
-	case systemdScope:
+	case p == systemdScope:
 		return 1
-	case containerdService:
+	case stack != nil && p == containerdService:
 		return 3
-	case dockerService:
+	case stack != nil && p == dockerService:
 		return 4
 	default:
 		return 2
