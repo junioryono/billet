@@ -463,7 +463,11 @@ func uptime(t *testing.T, sh *homeShell) float64 {
 // billet's agent and receiver; every image, volume and jail it makes is named for it and
 // removed, and one it could not prove removed fails it.
 func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
-	env := requireRealWorkspaceHost(t)
+	env, ok := requireRealWorkspaceHost(t)
+	if !ok {
+		return
+	}
+
 	homes := requireRealEFSHomes(t)
 
 	var (
