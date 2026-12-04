@@ -28,7 +28,10 @@ import (
 // branch's (the clone and its status service); every image, volume, jail and snapshot it
 // makes is named for it and removed.
 func TestRealFirecrackerWorkspaceClonesItsRepository(t *testing.T) {
-	env := requireRealWorkspaceHost(t)
+	env, ok := requireRealWorkspaceHost(t)
+	if !ok {
+		return
+	}
 
 	repository, ref := os.Getenv("BILLET_TEST_CLONE_REPOSITORY"), os.Getenv("BILLET_TEST_CLONE_REF")
 	if repository == "" || ref == "" {

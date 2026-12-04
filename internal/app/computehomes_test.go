@@ -513,9 +513,11 @@ func TestAKeyIsRevokedOnItsComputesProofWhateverItsNode(t *testing.T) {
 			passes(t, ctl, 1)
 		}},
 		{"a suspend", func(t *testing.T, ctl *workspacectl.Controller, _ *scriptedWire, _ *tokenClock,
-			_ *alloc.Allocator, ws workspace.Workspace,
+			a *alloc.Allocator, ws workspace.Workspace,
 		) {
 			t.Helper()
+
+			sealable(t, a)
 
 			requestAndPass(t, ctl, ws, workspace.RequestSuspend)
 		}},

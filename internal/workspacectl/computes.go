@@ -142,9 +142,9 @@ func (c *Computes) StartAt(ctx context.Context, cmp workspace.Compute, kind node
 		return nil, false, err
 	}
 
-	// WHAT THE NODE SAID IS LOGGED AND RECORDED BELOW, and never with a token the start
-	// carried in it.
-	res.Error = scrubbed(res.Error, body.Deliveries)
+	// WHAT THE NODE SAID IS LOGGED AND RECORDED BELOW, and never with a token or a key the
+	// start carried in it.
+	res.Error = scrubbedCommand(res.Error, body)
 
 	switch {
 	case res.OK:

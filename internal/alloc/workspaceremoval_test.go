@@ -13,6 +13,7 @@ func TestAGuardedRemovalIsRecordedOnlyOnARunningWorkspaceWithNothingElseAsked(t 
 	ctx := t.Context()
 
 	a, epoch := newWorkspaceAllocator(t)
+	keyed(t, a) // a deployment that suspends has a sealing key (#514)
 	g := publishedGolden(t, a, epoch)
 
 	starting, _ := createWorkspace(t, a, g, "starting")
@@ -271,6 +272,7 @@ func TestAGuardedRemovalOfAWorkspaceNotRunningCannotBeRead(t *testing.T) {
 	ctx := t.Context()
 
 	a, epoch := newWorkspaceAllocator(t)
+	keyed(t, a) // a deployment that suspends has a sealing key (#514)
 	g := publishedGolden(t, a, epoch)
 	starting, _ := createWorkspace(t, a, g, "starting")
 

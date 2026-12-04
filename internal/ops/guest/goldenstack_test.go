@@ -344,11 +344,11 @@ func TestTheBuildsDockerdKeepsItsContainers(t *testing.T) {
 			"line=$(sed -n \"${n}p\" '" + answers + "'); [ -n \"$line\" ] || line=$(tail -n1 '" + answers + "')\n" +
 			"printf '%s\\n' \"$line\"\n"
 
-		if err := forkSafeWriteFile(docker, []byte(script)); err != nil {
+		if err := forkSafeWriteFile(docker, []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
 
-		if err := forkSafeWriteFile(systemctl, []byte("#!/bin/sh\necho \"$1\" >>'"+log+"'\n")); err != nil {
+		if err := forkSafeWriteFile(systemctl, []byte("#!/bin/sh\necho \"$1\" >>'"+log+"'\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 
@@ -374,7 +374,7 @@ func TestTheBuildsDockerdKeepsItsContainers(t *testing.T) {
 	dir := t.TempDir()
 	docker := filepath.Join(dir, "docker")
 
-	if err := forkSafeWriteFile(docker, []byte("#!/bin/sh\necho false\n")); err != nil {
+	if err := forkSafeWriteFile(docker, []byte("#!/bin/sh\necho false\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 

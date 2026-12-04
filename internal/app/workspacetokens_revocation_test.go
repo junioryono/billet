@@ -144,6 +144,8 @@ func TestAWorkspaceBeingSuspendedTakesItsTokensBack(t *testing.T) {
 	wire.offline = map[string]bool{ctlNode: true}
 	wire.mu.Unlock()
 
+	sealable(t, a)
+
 	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
 		t.Fatalf("Request suspend: %v", err)
 	}
@@ -593,6 +595,7 @@ func TestAPendingSuspendOrDestroyIsMintedNothingNew(t *testing.T) {
 
 			ctl, a, wire, access, clock := tokenController(t)
 			ws := runningWorkspace(t, ctl, a)
+			sealable(t, a)
 
 			if err := ctl.Request(t.Context(), ws.ID, req, "octocat"); err != nil {
 				t.Fatalf("Request %s: %v", req, err)

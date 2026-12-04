@@ -60,6 +60,10 @@ func TestNodeRunWiresTheIdlePowerPolicy(t *testing.T) {
 		"closePower := func() {}",
 		"if powerCtl != nil { closePower = sync.OnceFunc(func() { closeNodePower(ctx, powerCtl) }); defer closePower() }",
 		"cacheService, serveCache, stopCache, err := startNodeCache(",
+		// A GENERATION SEALED UNDER ITS WORKSPACE'S KEY (#514): without it, a real node
+		// suspends and resumes nothing, and no test that builds its own runner would say so.
+		"runnerOpts = append(runnerOpts, node.WithHomes(homes, NodeHomeRecords(cfg)), " +
+			"node.WithGenerationSealers(NodeGenerationSealers(n.deployment)))",
 		"if powerCtl != nil { runnerOpts = append(runnerOpts, node.WithPower(powerCtl)) }",
 		"runner := NewNodeRunner(n.client, cfg.Node.Name, p, slog.Default(), runnerOpts...)",
 		"if powerCtl != nil { stopPower := runNodePower(ctx, powerCtl, runner.Idle, closePower); defer stopPower() }",

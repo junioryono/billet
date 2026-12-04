@@ -2297,10 +2297,14 @@ type NodeRegistration struct {
 	RunsWorkspaces bool
 	BuildsGoldens  bool
 	GoldenStore    string
-	// SuspendsWorkspaces is what the node said about suspending a workspace, taking a
-	// view of one and forking one (nodeapi.VersionWorkspaceSuspends): a suspend, a fork or
-	// a resume is placed only on a host that said it.
+	// SuspendsWorkspaces is what the node said about suspending a workspace, counted only
+	// at the wire that seals a suspension (SuspendsWireVersion, nodeapi.VersionSealedSuspends,
+	// #514): a suspend or a resume is placed only on a host that said it there.
 	SuspendsWorkspaces bool
+	// SaidSuspends is the node saying it suspends at any wire it meant forking at too
+	// (SaidSuspendsWireVersion): kept apart, since below the sealed wire it suspends
+	// nothing and still forks. It is not recorded for itself.
+	SaidSuspends bool
 	// ForksWorkspaces is what the node said about taking a view of a workspace and forking
 	// one (nodeapi.VersionWorkspaceForks): a view or a fork is placed only on a host that
 	// said it, or that said it suspends, since a backend that suspends forks too.

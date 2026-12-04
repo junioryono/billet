@@ -92,7 +92,10 @@ func TestRealSnapshotStartExperiment(t *testing.T) {
 		t.Skip("set BILLET_SNAPSHOT_START_OUT to a results file to run the snapshot start experiment")
 	}
 
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 
 	jits := os.Getenv("BILLET_SNAPSHOT_START_JITS")
 	if jits == "" {

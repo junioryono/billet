@@ -50,7 +50,10 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 		t.Skip("set BILLET_TEST_WORKSPACE_NETWORK to a range for the forks' veths to run this")
 	}
 
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 
 	cfg := env.cfg
 	cfg.WorkspaceNetwork = pool
@@ -592,16 +595,13 @@ func newWorkspacePeer(t *testing.T, tag string, pool netip.Prefix) string {
 
 	ns, hostEnd := "wspeer-"+tag, "wsp"+tag
 
-	remove := func() {
-		_ = run("ip", "netns", "del", ns)     //nolint:errcheck // absent is the aim
-		_ = run("ip", "link", "del", hostEnd) //nolint:errcheck // absent is the aim
-	}
-
-	remove()
-	t.Cleanup(remove)
-
+	// EACH NAME TAKEN AWAY ONLY ONCE THIS RUN HAS MADE IT: an add refused because the name is
+	// held fails, and leaves what holds it alone.
 	sh(t, "ip", "netns", "add", ns)
+	t.Cleanup(func() { _ = run("ip", "netns", "del", ns) }) //nolint:errcheck // this run's, if it is still there
+
 	sh(t, "ip", "link", "add", hostEnd, "type", "veth", "peer", "name", "eth0", "netns", ns)
+	t.Cleanup(func() { _ = run("ip", "link", "del", hostEnd) }) //nolint:errcheck // this run's, if it is still there
 	sh(t, "ip", "addr", "add", "198.18.231.1/30", "dev", hostEnd)
 	sh(t, "ip", "link", "set", hostEnd, "up")
 	sh(t, "ip", "-n", ns, "addr", "add", "198.18.231.2/30", "dev", "eth0")

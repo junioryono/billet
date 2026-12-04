@@ -125,6 +125,14 @@ type harness struct {
 func newHarness(t *testing.T, end schedule.EndPolicy, keepHours int) *harness {
 	t.Helper()
 
+	return newHarnessSealed(t, end, keepHours, true)
+}
+
+// newHarnessSealed is newHarness, its ledger holding a sealing key only when sealed: a
+// deployment with none refuses every suspend (#514).
+func newHarnessSealed(t *testing.T, end schedule.EndPolicy, keepHours int, sealed bool) *harness {
+	t.Helper()
+
 	ctx := t.Context()
 
 	db, err := state.Open(ctx, ledgertest.Dir(t))
@@ -140,6 +148,14 @@ func newHarness(t *testing.T, end schedule.EndPolicy, keepHours int) *harness {
 	a, err := alloc.New(db, alloc.Limits{MaxVCPU: 16, MaxMemory: 32 * config.GiB}, nil, alloc.WithClock(clk.now))
 	if err != nil {
 		t.Fatalf("alloc.New: %v", err)
+	}
+
+	// A DEPLOYMENT THAT SUSPENDS HAS A SEALING KEY (#514): the ledger's record of one is all a
+	// suspend's request asks, and this harness seals nothing.
+	if sealed {
+		if err := a.RegisterSealingKey(ctx, strings.Repeat("1", 32), strings.Repeat("a", 64), "test"); err != nil {
+			t.Fatalf("RegisterSealingKey: %v", err)
+		}
 	}
 
 	epoch, err := a.RegisterNode(ctx, alloc.NodeRegistration{
@@ -446,6 +462,23 @@ func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 			State: "working", At: slot.Add(30 * time.Second)}, 15 * time.Minute, "", ""},
 		"working past its limit": {Agent{Read: true, State: "working", At: slot.Add(3 * time.Minute)},
 			61 * time.Minute, schedule.OutcomeTimedOut, ""},
+		// #1391: AN AGENT ITS GUEST'S SUPERVISOR IS STARTING AGAIN is held, its new attempt's none
+		// never read as an agent that did not start; ONE THAT EXITED FOR GOOD ends the run, failed
+		// unless it recorded finished, its own /exit too.
+		"restarting past its window": {Agent{Read: true, Session: "restarting", State: "none"}, 15 * time.Minute,
+			"", ""},
+		// THE ENDED AGENT HAD FINISHED THE RUN before it ended: done, as any finished.
+		"restarting, finished": {Agent{Read: true, Session: "restarting", State: "finished",
+			At: slot.Add(30 * time.Second)}, 2 * time.Minute, schedule.OutcomeFinished, ""},
+		"exited, never seen": {Agent{Read: true, Session: "exited", State: "none"}, 2 * time.Minute,
+			schedule.OutcomeFailed, schedule.ReasonAgentExited},
+		"exited working": {Agent{Read: true, Session: "exited", State: "working", At: slot.Add(30 * time.Second)},
+			2 * time.Minute, schedule.OutcomeFailed, schedule.ReasonAgentExited},
+		"exited finished": {Agent{Read: true, Session: "exited", State: "finished", At: slot.Add(30 * time.Second)},
+			2 * time.Minute, schedule.OutcomeFinished, ""},
+		"an unread exit": {Agent{Session: "exited", State: "none"}, 2 * time.Minute, "", ""},
+		"exited, its record unread": {Agent{Read: true, Session: "exited", State: "unknown"}, 15 * time.Minute,
+			"", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -489,6 +522,57 @@ func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 					after.RequestedBy, run.Suspension)
 			}
 		})
+	}
+}
+
+// AN AGENT SEEN RESTARTING IS NEVER FAILED AS ONE THAT DID NOT START (#1391): the empty record of
+// the attempt its supervisor started again says nothing of whether it began the run, past the
+// start window too.
+func TestARestartedAgentIsNeverFailedAsNotStarted(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndKeep, 0)
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	h.clock.set(slot)
+	h.pass(t)
+	h.running(t, h.only(t))
+
+	h.clock.set(slot.Add(time.Minute))
+	h.pass(t)
+
+	h.agents.set(Agent{Read: true, Session: "restarting", State: "none"})
+	h.clock.set(slot.Add(2 * time.Minute))
+	h.pass(t)
+
+	h.agents.set(Agent{Read: true, Session: "up", State: "none"})
+	h.clock.set(slot.Add(13 * time.Minute))
+	h.pass(t)
+	h.pass(t)
+
+	if run := h.only(t); run.State != schedule.RunRunning || run.Outcome != "" {
+		t.Errorf("a run whose agent was seen restarting is %s/%s once its new attempt read none past the window, "+
+			"want running", run.State, run.Outcome)
+	}
+
+	// A RESTART THE CONTROLLER NEVER SAW WAITING, said by the count beside the new attempt.
+	g := newHarness(t, schedule.EndKeep, 0)
+
+	g.clock.set(slot)
+	g.pass(t)
+	g.running(t, g.only(t))
+
+	g.clock.set(slot.Add(time.Minute))
+	g.pass(t)
+
+	g.agents.set(Agent{Read: true, Session: "up", State: "none", Restarts: 1})
+	g.clock.set(slot.Add(13 * time.Minute))
+	g.pass(t)
+	g.pass(t)
+
+	if run := g.only(t); run.State != schedule.RunRunning || run.Outcome != "" {
+		t.Errorf("a run whose agent was started again between reads is %s/%s past the window, want running",
+			run.State, run.Outcome)
 	}
 }
 
@@ -1410,5 +1494,42 @@ func TestASuspendOnARecoveringWorkspaceIsDoneOnceItsComputeIsGone(t *testing.T) 
 
 	if run := h.only(t); run.Suspension != schedule.SuspensionDone {
 		t.Errorf("once its compute is proved gone the run's suspend is %q, want done", run.Suspension)
+	}
+}
+
+// A DEPLOYMENT WITH NO SEALING KEY REFUSES A TIMED-OUT RUN'S SUSPEND, AND THE RUN SAYS SO
+// RATHER THAN ASK EVERY PASS: recorded refused, asked again only once askAgainEvery has passed,
+// in case an operator makes a key (#514).
+func TestASuspendWithNoSealingKeyIsRefusedNotAskedEveryPass(t *testing.T) {
+	t.Parallel()
+
+	h := newHarnessSealed(t, schedule.EndKeep, 0, false)
+	ctx := t.Context()
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	ws := h.timedOut(t, slot)
+	h.pass(t)
+
+	after, err := h.a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if run := h.only(t); run.Outcome != schedule.OutcomeTimedOut || run.Suspension != schedule.SuspensionRefused ||
+		after.Request != workspace.RequestNone {
+		t.Fatalf("with no sealing key the timed-out run is %+v and its workspace asks %q; want its suspend "+
+			"recorded refused and nothing asked", run, after.Request)
+	}
+
+	// AN OPERATOR MAKES A KEY, AND THE NEXT ASK, PAST ITS TIME, IS TAKEN.
+	if err := h.a.RegisterSealingKey(ctx, strings.Repeat("2", 32), strings.Repeat("b", 64), "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	h.clock.set(slot.Add(62*time.Minute + askAgainEvery + time.Minute))
+	h.pass(t)
+
+	if run := h.only(t); run.Suspension != schedule.SuspensionRequested {
+		t.Errorf("once a key is made the run's suspend is %q, want asked", run.Suspension)
 	}
 }

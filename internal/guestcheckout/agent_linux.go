@@ -36,6 +36,10 @@ type SystemdAgent struct {
 	syncDir func(dir string) error
 }
 
+// settledIdle follows the deadline in a marker whose settle found no agent running: the
+// settle's own word, which only it writes and reads.
+const settledIdle = "idle"
+
 // marker is a's settle marker.
 func (a SystemdAgent) marker() string {
 	if a.Marker == "" {

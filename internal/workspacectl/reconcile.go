@@ -465,13 +465,16 @@ func (c *Controller) workspaces(ctx context.Context) error {
 func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error {
 	var gen workspace.Generation
 
+	// begun is a generation this pass began, which no node was ever asked to write.
+	begun := false
+
 	if ws.State == workspace.StateRunning {
 		g, err := c.alloc.BeginSuspend(ctx, ws.ID, ws.Epoch)
 		if err != nil {
 			return err
 		}
 
-		gen = g
+		gen, begun = g, true
 	} else {
 		gens, err := c.alloc.Generations(ctx, ws.ID)
 		if err != nil {
@@ -507,6 +510,51 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 		return nil
 	}
 
+	// ONLY TO A PROCESS THAT SEALS WHAT IT CAPTURES (#514): placement asked for one at the
+	// wire, and a node registered lower since waits, since an earlier ask may have reached
+	// it and only "never asked" would let the suspend be undone here.
+	if target.Wire < nodeapi.VersionSealedSuspends {
+		// ONE THIS PASS BEGAN WAS NEVER ASKED, and is undone, the workspace running on.
+		if begun {
+			current, err := c.alloc.Workspace(ctx, ws.ID)
+			if err != nil {
+				return err
+			}
+
+			return c.alloc.AbortSuspend(ctx, ws.ID, current.Epoch, gen.ID, true,
+				fmt.Sprintf("its node speaks wire %d, below the %d a sealed suspend is sent at", target.Wire,
+					nodeapi.VersionSealedSuspends))
+		}
+
+		c.log.Warn("a suspend waits: its node no longer speaks the wire a sealed suspend is sent at",
+			"workspace", ws.ID, "compute", cmp.ID, "node", cmp.Node, "wire", target.Wire)
+
+		return nil
+	}
+
+	// ITS KEY ON THE COMMAND ALONE (#514), made outside any transaction, before anything is
+	// recorded of the suspend's home: a key that cannot be had now is a suspend asked again
+	// next pass, with the same generation.
+	var keyed nodeapi.WorkspaceCommand
+
+	err = c.withGenerationKey(ctx, ws.ID, true, &keyed)
+
+	switch {
+	case errors.Is(err, ErrNoSealingKey) && begun:
+		// NEVER ASKED, SO NOTHING STOPPED: a generation this pass began was never sent to a
+		// node, so the suspend is undone and the workspace runs on. ONE BEGUN BEFORE may have
+		// been sent by an earlier billet, which sent none with a key, and waits below for a
+		// sealing key and its node's answer.
+		current, cerr := c.alloc.Workspace(ctx, ws.ID)
+		if cerr != nil {
+			return cerr
+		}
+
+		return c.alloc.AbortSuspend(ctx, ws.ID, current.Epoch, gen.ID, true, err.Error())
+	case err != nil:
+		return fmt.Errorf("suspend of workspace %s waits for its generation key: %w", ws.ID, err)
+	}
+
 	// ITS OWNER'S HOME NAMED, so its node writes it back before the capture, keeping its
 	// agent (#1316): sent only to a process that settles one, since an older one refuses a
 	// suspend naming a home, and recorded as a destroy's is either way. A hint: one that
@@ -528,12 +576,20 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 
 	c.homeUnanswered(ctx, ws.ID, cmp, sent)
 
-	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, nodeapi.WorkspaceCommand{
+	body := nodeapi.WorkspaceCommand{
 		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Generation: gen.ID, Home: sent,
-	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
+	}
+
+	body.GenerationKeyID, body.GenerationKey = keyed.GenerationKeyID, keyed.GenerationKey
+
+	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, body,
+		nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
 	if err != nil {
 		return err
 	}
+
+	// WHAT THE NODE SAID IS RECORDED AND LOGGED BELOW, and never with the key it was sent.
+	res.Error = scrubbedCommand(res.Error, body)
 
 	if res.Workspace.Aborted {
 		// AN ABORTED SUSPEND STOPPED NOTHING: what its home held before is what it holds.
@@ -556,10 +612,21 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 	ev := *res.Workspace.Generation
 
 	if gen.State == workspace.GenerationWriting {
-		if err := c.alloc.CompleteGeneration(ctx, gen.ID, workspace.GenerationEvidence{
+		evidence := workspace.GenerationEvidence{
 			Workspace: ev.Workspace, Generation: ev.Generation, Source: ev.Source, Fingerprint: ev.Fingerprint,
 			Record: ev.Record, State: ev.State, Memory: ev.Memory, SystemSnap: ev.SystemSnap, VolumeSnap: ev.VolumeSnap,
-		}); err != nil {
+		}
+
+		// EVIDENCE CARRYING THE KEY IT WAS SENT IS NEVER RECORDED (#514): refused as any
+		// evidence the ledger refuses, and quoted nowhere.
+		var err error
+		if echoesKey(evidence, body.GenerationKey) {
+			err = fmt.Errorf("%w: the node's evidence carries the generation key it was sent", alloc.ErrEvidenceRefused)
+		} else {
+			err = c.alloc.CompleteGeneration(ctx, gen.ID, evidence)
+		}
+
+		if err != nil {
 			// EVIDENCE THE LEDGER REFUSES IS NO GENERATION, and a VMM the node proved
 			// stopped is still gone: it is released on that proof, which leaves the
 			// generation unwritten and the workspace needing recovery, rather than held
@@ -884,6 +951,27 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// anything is minted for it.
 	if ws.ConversationResumed && ws.State == workspace.StateCreating && target.Wire < ResumeWire {
 		return nil
+	}
+
+	// A RESUME ONLY TO A PROCESS THAT OPENS A SEALED GENERATION (#514): one registered lower
+	// since placement waits, its generation held, and nothing is unwrapped or minted for it.
+	if kind == nodeapi.CommandWorkspaceResume {
+		if target.Wire < nodeapi.VersionSealedSuspends {
+			return nil
+		}
+
+		// A RESUME WAITS FOR ITS KEY, holding its generation, as it waits for its home: it
+		// runs at most once, and a key that cannot be had now may be had next pass. ONE
+		// THAT HAS NONE NEVER OPENS, and its start is ended.
+		switch err := c.withGenerationKey(ctx, ws.ID, false, &body); {
+		case errors.Is(err, ErrNoGenerationKey):
+			return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be resumed: %w", ws.ID, err))
+		case err != nil:
+			c.log.Warn("a resume waits: its workspace's generation key cannot be had", "workspace", ws.ID,
+				"compute", cmp.ID, "error", err)
+
+			return nil
+		}
 	}
 
 	// A CREATE ASKED A TASK STARTS ONLY WHERE ITS AGENT IS TOLD IT (#1321): read on every

@@ -2,6 +2,7 @@ package simulated
 
 import (
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -68,16 +69,22 @@ func TestAFreshStartTakesOnlyItsOwnRepositorysToken(t *testing.T) {
 
 	// AND A RESUME CARRYING ANOTHER REPOSITORY'S TOKEN IS REFUSED BEFORE ITS GENERATION IS
 	// SPENT: the corrected resume still runs it.
-	gen, _, err := p.SuspendWorkspace(ctx, spec("acme/web").Name, "gen-1")
+	gen, _, err := p.SuspendWorkspace(ctx, provider.SuspendRequest{Instance: spec("acme/web").Name,
+		Generation: "gen-1", Sealer: keySealer("k1")})
 	if err != nil {
 		t.Fatalf("SuspendWorkspace: %v", err)
 	}
 
-	if _, err := p.ResumeWorkspace(ctx, spec("acme/other"), gen); err == nil {
+	if _, err := p.ResumeWorkspace(ctx, spec("acme/other"), gen, keySealer("k1")); err == nil {
 		t.Fatal("a resume carrying another repository's token was resumed")
 	}
 
-	if _, err := p.ResumeWorkspace(ctx, spec("acme/web"), gen); err != nil {
+	// NOR UNDER ANOTHER KEY THAN ITS SUSPEND'S (#514), which leaves it unspent too.
+	if _, err := p.ResumeWorkspace(ctx, spec("acme/web"), gen, keySealer("k2")); err == nil {
+		t.Fatal("a resume under another key than its suspend's was resumed")
+	}
+
+	if _, err := p.ResumeWorkspace(ctx, spec("acme/web"), gen, keySealer("k1")); err != nil {
 		t.Errorf("the corrected resume after a refused one = %v, want its generation still there to run", err)
 	}
 }
@@ -320,7 +327,8 @@ func TestACreatesCloneIsWhatItsCheckoutHolds(t *testing.T) {
 
 	// A RESUME CARRIES ITS VOLUME'S CLONE: the checkout it restores is the one cloned, so
 	// its VMM says so, never that it was never asked.
-	gen, _, err := p.SuspendWorkspace(ctx, provider.InstanceName(cloned), "gen-1")
+	gen, _, err := p.SuspendWorkspace(ctx, provider.SuspendRequest{Instance: provider.InstanceName(cloned),
+		Generation: "gen-1", Sealer: keySealer("k1")})
 	if err != nil {
 		t.Fatalf("SuspendWorkspace: %v", err)
 	}
@@ -331,7 +339,7 @@ func TestACreatesCloneIsWhatItsCheckoutHolds(t *testing.T) {
 		Workload: provider.WorkloadWorkspace,
 		Workspace: &provider.WorkspaceSpec{WorkspaceID: cloned, Volume: "workspace-" + cloned,
 			Repository: "acme/web"},
-	}, gen); err != nil {
+	}, gen, keySealer("k1")); err != nil {
 		t.Fatalf("ResumeWorkspace: %v", err)
 	}
 
@@ -339,3 +347,35 @@ func TestACreatesCloneIsWhatItsCheckoutHolds(t *testing.T) {
 		t.Errorf("a resumed workspace's clone = %+v, %v; want the clone its checkout holds", got, err)
 	}
 }
+
+// keySealer is a sealer that binds what it seals to its key, its generation and its field,
+// and opens only what was sealed under all three: what this package needs of a sealer to
+// tell one key from another; internal/app's is the real one.
+type keySealer string
+
+func (k keySealer) prefix(generation, field string) string {
+	return string(k) + "|" + generation + "|" + field + "|"
+}
+
+func (k keySealer) Seal(generation, field string, dst io.Writer) (io.WriteCloser, error) {
+	if _, err := io.WriteString(dst, k.prefix(generation, field)); err != nil {
+		return nil, err
+	}
+
+	return nopCloser{dst}, nil
+}
+
+func (k keySealer) Open(generation, field string, src io.Reader) (io.Reader, error) {
+	want := k.prefix(generation, field)
+	got := make([]byte, len(want))
+
+	if _, err := io.ReadFull(src, got); err != nil || string(got) != want {
+		return nil, errors.New("not sealed under this key")
+	}
+
+	return src, nil
+}
+
+type nopCloser struct{ io.Writer }
+
+func (nopCloser) Close() error { return nil }

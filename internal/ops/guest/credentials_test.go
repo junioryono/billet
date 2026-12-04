@@ -154,7 +154,7 @@ func installedAgent(t *testing.T) string {
 	t.Helper()
 
 	claude := filepath.Join(t.TempDir(), "claude")
-	if err := forkSafeWriteFile(claude, []byte("#!/bin/sh\n")); err != nil {
+	if err := forkSafeWriteFile(claude, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -662,14 +662,40 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 
 	const id = "0f6c2b8e-3a4d-4c1e-9b7a-2d5e8f1a6c3b"
 
+	refused := &agentExit{Code: 1}
+
 	for name, c := range map[string]struct {
-		conversation string
-		resume       bool
-		// up answers each watch in turn.
+		conversation      string
+		resume, beganHere bool
+		// up answers each watch in turn, and ends is how each attempt that ended recorded its end,
+		// Claude Code's refusal (status 1) where none is given; nil is no record.
 		up      []bool
+		ends    []*agentExit
 		asked   []bool
 		wantErr bool
 	}{
+		// #1391: A SUPERVISOR'S RESUME OF A CONVERSATION THIS GUEST BEGAN that ends at once with
+		// Claude Code's refusal is one it never kept, begun once under its id; never one its owner
+		// asked to resume, never one that ended otherwise, and never after an end its owner chose.
+		"a restart's resume that ends, begun here": {conversation: id, resume: true, beganHere: true,
+			up: []bool{false, true}, asked: []bool{true, false}},
+		"a restart's resume that ends twice": {conversation: id, resume: true, beganHere: true,
+			up: []bool{false, false}, asked: []bool{true, false}, wantErr: true},
+		"a restart's resume that stays up": {conversation: id, resume: true, beganHere: true, up: []bool{true},
+			asked: []bool{true}},
+		"a restart's resume its owner exited": {conversation: id, resume: true, beganHere: true, up: []bool{false},
+			ends: []*agentExit{{}}, asked: []bool{true}, wantErr: true},
+		"a restart's resume that crashed otherwise": {conversation: id, resume: true, beganHere: true,
+			up: []bool{false}, ends: []*agentExit{{Signal: 11}}, asked: []bool{true}, wantErr: true},
+		"a restart's resume that recorded nothing": {conversation: id, resume: true, beganHere: true,
+			up: []bool{false}, ends: []*agentExit{nil}, asked: []bool{true}, wantErr: true},
+		"a begin its owner exited at once": {conversation: id, up: []bool{false}, ends: []*agentExit{{}},
+			asked: []bool{false}, wantErr: true},
+		"a begin that was stopped": {conversation: id, up: []bool{false}, ends: []*agentExit{{Code: 143, Stopped: true}},
+			asked: []bool{false}, wantErr: true},
+		// AN END NOT RECORDED YET may be a stop its command still waits on: no fallback over it.
+		"a begin that ended recording nothing": {conversation: id, up: []bool{false},
+			ends: []*agentExit{nil}, asked: []bool{false}, wantErr: true},
 		"a begin that stays up":      {conversation: id, up: []bool{true}, asked: []bool{false}},
 		"a begin that ends, resumed": {conversation: id, up: []bool{false, true}, asked: []bool{false, true}},
 		"a begin that ends twice":    {conversation: id, up: []bool{false, false}, asked: []bool{false, true}, wantErr: true},
@@ -685,24 +711,44 @@ func TestAnAgentThatEndsIsResumedOnlyFromABegin(t *testing.T) {
 			watches := 0
 
 			want := agentStartConfig{checkout: "/work/acme/web", name: "feature-x", conversation: c.conversation,
-				resume: c.resume}
+				resume: c.resume, beganHere: c.beganHere, permissionMode: "acceptEdits"}
 
 			err := startAndWatch(want,
-				func(cfg agentStartConfig) error {
+				func(cfg agentStartConfig) (string, error) {
 					asked = append(asked, cfg.resume)
 
-					// THE SAME START, ITS MODE ALONE CHANGED: never another conversation.
+					// THE SAME START, ITS MODE ALONE CHANGED: never another conversation, and its
+					// permission mode on every attempt.
 					if got := cfg; got.checkout != want.checkout || got.name != want.name ||
-						got.conversation != want.conversation {
+						got.conversation != want.conversation || got.permissionMode != want.permissionMode {
 						t.Errorf("the agent was asked %+v, want %+v but for its mode", got, want)
 					}
 
-					return nil
+					// A BEGIN FROM A RESTART'S RESUME IS NEVER ASKED ITS PROMPT, nor a resume again.
+					if !cfg.resume && cfg.beganHere {
+						t.Errorf("a begin still says it is a resume of a conversation begun here: %+v", cfg)
+					}
+
+					return strconv.Itoa(len(asked) - 1), nil
 				}, func(agentStartConfig) (bool, error) {
 					up := c.up[watches]
 					watches++
 
 					return up, nil
+				}, func(attempt string) (agentExit, error) {
+					i, err := strconv.Atoi(attempt)
+					if err != nil || i >= len(c.up) {
+						t.Fatalf("the end of attempt %q was asked, which was never started", attempt)
+					}
+
+					switch {
+					case i >= len(c.ends):
+						return *refused, nil
+					case c.ends[i] == nil:
+						return agentExit{}, os.ErrNotExist
+					}
+
+					return *c.ends[i], nil
 				}, io.Discard)
 
 			if (err != nil) != c.wantErr {
@@ -736,12 +782,14 @@ func TestAnAgentStartsFailureIsItsAnswer(t *testing.T) {
 
 			starts := 0
 
-			err := startAndWatch(agentStartConfig{conversation: id}, func(agentStartConfig) error {
+			err := startAndWatch(agentStartConfig{conversation: id}, func(agentStartConfig) (string, error) {
 				starts++
 
-				return c.startErr
+				return "", c.startErr
 			}, func(agentStartConfig) (bool, error) {
 				return false, c.watchErr
+			}, func(string) (agentExit, error) {
+				return agentExit{Code: 1}, nil
 			}, io.Discard)
 
 			if !errors.Is(err, failed) || starts != c.starts {

@@ -258,6 +258,8 @@ func TestAResumeTooLongForItsAgentsHostsWaitsUntilOneIsOmitted(t *testing.T) {
 	g := capturedGolden(t, ctl, a, wire, &claude, nodeapi.Version)
 	ws, _ := startedFrom(t, ctl, a, wire, g)
 
+	sealable(t, a)
+
 	if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
 		t.Fatalf("request a suspend: %v", err)
 	}
@@ -331,6 +333,8 @@ func TestAResumeIsGivenItsGoldensAgentsHostsAndWaitsWhileThoseCannotBeTold(t *te
 	if ws.State != workspace.StateRunning {
 		t.Fatalf("the workspace is %s, want running", ws.State)
 	}
+
+	sealable(t, a)
 
 	if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
 		t.Fatalf("request a suspend: %v", err)

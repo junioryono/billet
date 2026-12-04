@@ -133,9 +133,16 @@ const (
 )
 
 // AgentState is what a workspace's coding agent is doing, as its guest reports it: whether
-// its session is up (up, down, unknown), what its hooks last recorded (none, working,
-// waiting, finished, unknown) with the hook's event (UserPromptSubmit, Notification, Stop,
-// other) and when, by the guest's clock. Only a read the guest answered says any of them.
+// its session is up (up, down, unknown, or, as its guest's supervisor says (#1391),
+// restarting after an unexpected end or exited for good), what its hooks last recorded
+// (none, working, waiting, finished, unknown) with the hook's event (UserPromptSubmit,
+// Notification, Stop, other) and when, by the guest's clock. Beside restarting and exited
+// alone, Exit says how the agent ended (deliberate: it exited by its own choice, its owner's
+// /exit among them; stopped: it was told to stop; crashed; unknown); Restarts is how many
+// times in a row its supervisor has started it again, at most 5, after which it is left
+// exited, beside any session once it is one or more. Beside restarting, the state is none, or
+// the finished of the agent that ended, never of the one started again. Only a read the guest
+// answered says any of them.
 type AgentState struct {
 	Read       string `json:"read"`
 	Why        string `json:"why,omitempty"`
@@ -144,6 +151,8 @@ type AgentState struct {
 	State      string `json:"state,omitempty"`
 	Event      string `json:"event,omitempty"`
 	At         string `json:"at,omitempty"`
+	Exit       string `json:"exit,omitempty"`
+	Restarts   int    `json:"restarts,omitempty"`
 }
 
 // WorkspaceList is one person's workspaces: their own, or those shared with them.
