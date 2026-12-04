@@ -413,6 +413,13 @@ func TestABuildPastItsBoundAtItsRecordIsNeverBuilt(t *testing.T) {
 func TestAWarmContainerNotRunningIsNeverCarried(t *testing.T) {
 	t.Parallel()
 
+	// A WARM CONTAINER ITS OWN HEALTHCHECK CALLS UNHEALTHY AT THE LAST LOOK IS NOT CARRIED.
+	sick := Container{ID: id(1), Project: "app", Service: "db", State: "running", Health: "unhealthy",
+		Mounts: []Mount{plain}}
+	if _, why := judge(aStackSpec(t), []Container{sick}); why != guesthold.RefusedUnhealthy {
+		t.Errorf("a warm container unhealthy at the last look: judge = %q, want unfit as unhealthy", why)
+	}
+
 	// AND A WARM SERVICE WITH NO CONTAINER LEFT IS NOT CARRIED.
 	if _, why := judge(aStackSpec(t), nil); why != guesthold.RefusedUnhealthy {
 		t.Errorf("no warm container at all: judge = %q, want unfit as unhealthy", why)
