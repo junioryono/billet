@@ -197,10 +197,11 @@ func nonce(t *testing.T) string {
 //  2. the receiver makes claude/ and codex/ 0700 under the uid the access point forces,
 //     and the runner account, whose uid is another, makes, reads and stats files there;
 //
-//  3. `billet guest home unmount`, the step a suspension's barrier takes, drains the home
-//     and leaves no nfs4 mount in any of the guest's mount namespaces, and what was written
-//     before it is there when the home is mounted again. Firecracker suspends no workspace
-//     yet (#514), so the step is run as the barrier would run it, by root in the guest;
+//  3. `billet guest home unmount`, the step a suspension's barrier takes once the coding
+//     agent is ended, drains the home and leaves no nfs4 mount in any of the guest's mount
+//     namespaces, and what was written before it is there when the home is mounted again.
+//     Firecracker suspends no workspace yet (#514), so the steps are run as the barrier
+//     would run them, by root in the guest;
 //
 //  4. a node restarted under a running guest: a writer on the home stalls while no
 //     process carries its tunnel, the control plane's renewal on the replacement's
@@ -444,6 +445,13 @@ func TestRealFirecrackerAGuestMountsItsEFSHomeThroughItsNode(t *testing.T) {
 
 	if _, status := sh.run(t, "echo "+before+" > "+home+"/claude/before-unmount"); status != "0" {
 		t.Fatalf("write before the unmount (%s)", status)
+	}
+
+	// THE AGENT ENDED FIRST, as the settle ends it (guestcheckout's SystemdAgent): the unmount
+	// is no lazy one, and refuses while anything holds the home open.
+	if out, status := sh.run(t, "sudo systemctl stop billet-guest-coding-agent.service && "+
+		"systemctl is-active billet-guest-coding-agent.service || true"); status != "0" || out == "active" {
+		t.Fatalf("end the coding agent before the unmount (%s): %q", status, out)
 	}
 
 	started := time.Now()
