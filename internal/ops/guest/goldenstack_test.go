@@ -67,6 +67,8 @@ func TestLiveRestoreIsMergedIntoDockerdsConfiguration(t *testing.T) {
 		"two objects":     `{} {}`,
 		"a stray brace":   `{"storage-driver":"overlay2"}}`,
 		"a stray bracket": `{}]`,
+		"empty":           ``,
+		"blank":           " \n",
 	} {
 		broken := filepath.Join(t.TempDir(), "daemon.json")
 		if err := os.WriteFile(broken, []byte(body), 0o644); err != nil {
@@ -378,5 +380,20 @@ func TestTheBuildsDockerdKeepsItsContainers(t *testing.T) {
 
 	if err := (&dockerCLI{bin: docker, checkout: dir}).Start(t.Context()); err != nil {
 		t.Errorf("a dockerd the build did not start: Start = %v, want it only waited for", err)
+	}
+}
+
+// A WARM-UP NAMES A PROGRAM: an assignment as its first word would be taken by env for one
+// and answered at once, so it is refused before anything runs.
+func TestAWarmUpNamesAProgram(t *testing.T) {
+	t.Parallel()
+
+	for _, argv := range [][]string{nil, {""}, {"STAGE=seed"}, {"STAGE=seed", "make"}} {
+		ran := false
+		run := func(context.Context, string, ...string) ([]byte, error) { ran = true; return nil, nil }
+
+		if err := warmUp(t.Context(), run, argv, "/work/acme/web", currentAccount(t), nil); err == nil || ran {
+			t.Errorf("a warm-up of %q: warmUp = %v, ran %t, want it refused before anything ran", argv, err, ran)
+		}
 	}
 }

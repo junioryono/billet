@@ -84,9 +84,25 @@ func goldenBuild(ctx context.Context, env cli.Env, args []string) error {
 
 		// BUILT ONLY WITHIN ITS BOUND, as it is recorded.
 		if result.State == guestgolden.Built && time.Since(started) > req.Timeout {
-			result = guestgolden.Outcome{State: guestgolden.Failed, Reason: guesthold.RefusedTimedOut,
-				Commit: result.Commit, Digest: result.Digest}
+			result = timedOut(result)
 		}
+
+		if err := guestgolden.WriteOutcome(*outcome, result); err != nil {
+			return fmt.Errorf("billet guest golden build: %w", err)
+		}
+
+		// AND STILL WITHIN IT ONCE RECORDED: a record that crossed the bound is replaced.
+		if result.State == guestgolden.Built && time.Since(started) > req.Timeout {
+			result = timedOut(result)
+
+			if err := guestgolden.WriteOutcome(*outcome, result); err != nil {
+				return fmt.Errorf("billet guest golden build: %w", err)
+			}
+		}
+
+		log.Info("the build's outcome is recorded", "state", result.State, "reason", result.Reason)
+
+		return nil
 	}
 
 	if err := guestgolden.WriteOutcome(*outcome, result); err != nil {
@@ -311,4 +327,10 @@ func asApplicationBuild(fork *guesthold.Fork, listens, dropped func() (bool, err
 
 		return applicationClaim(outcome)
 	}
+}
+
+// timedOut is o, built past its bound: unfit for its timeout, naming what it read.
+func timedOut(o guestgolden.Outcome) guestgolden.Outcome {
+	return guestgolden.Outcome{State: guestgolden.Failed, Reason: guesthold.RefusedTimedOut, Commit: o.Commit,
+		Digest: o.Digest}
 }

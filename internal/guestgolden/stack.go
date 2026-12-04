@@ -205,11 +205,13 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 		}
 	}
 
-	removed := s.now()
-
 	if why := removeCheckoutServices(ctx, spec, d, s); why != "" {
 		return why
 	}
+
+	// ONCE THEY ARE GONE, never as their removal begins: a probe that passed while one still
+	// shut down proves nothing of the stack without it.
+	removed := s.now()
 
 	// AND THE WARM SERVICES HEALTHY STILL, without the checkout's, by a probe begun since they
 	// went: docker's own status says what its last probe found, which may predate them. What
@@ -225,7 +227,7 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 		return failed(ctx)
 	}
 
-	record, why := judge(spec, containers)
+	record, why := judge(spec, containers, removed)
 	if why != "" {
 		return why
 	}
@@ -383,9 +385,10 @@ func removeCheckoutServices(ctx context.Context, spec goldenspec.Spec, d Docker,
 // judge holds every container dockerd holds to what a golden may carry: each one of the
 // declared project's warm services, running, given nothing of the guest's (no privilege, no
 // host namespace, no capability added, no device) and holding named volumes alone; and every
-// warm service has one. It answers the warm stack, or why the golden is unfit: a container
+// warm service has one, each judged by compose's health healthy by a probe that passed and
+// began after since. It answers the warm stack, or why the golden is unfit: a container
 // billet cannot class (unclassified), or a warm one holding what it may not (warm).
-func judge(spec goldenspec.Spec, containers []Container) (StackRecord, string) {
+func judge(spec goldenspec.Spec, containers []Container, since time.Time) (StackRecord, string) {
 	record := StackRecord{Project: spec.Compose.Project, Services: map[string]StackService{}}
 
 	for i := range containers {
@@ -399,7 +402,9 @@ func judge(spec goldenspec.Spec, containers []Container) (StackRecord, string) {
 			return StackRecord{}, guesthold.RefusedWarm
 		}
 
-		if svc.Health.Kind == goldenspec.HealthCompose && c.Health != "healthy" {
+		// HEALTHY BY ITS LAST PROBE, passed and begun since the checkout's went: docker's own
+		// status stays healthy through failed probes until its retries run out.
+		if svc.Health.Kind == goldenspec.HealthCompose && (c.Health != "healthy" || !c.HealthAt.After(since)) {
 			return StackRecord{}, guesthold.RefusedUnhealthy
 		}
 

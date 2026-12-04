@@ -50,8 +50,11 @@ type fakeDocker struct {
 	alsoRemoves []string
 	afterRemove func([]Container)
 	// staleHealth leaves every healthy container's last probe where it was before the first
-	// look, as a healthcheck that has not run since would.
-	staleHealth bool
+	// look, as a healthcheck that has not run since would; probeDuringRemove leaves it where
+	// Remove left it, a probe that passed while the checkout's services were going.
+	staleHealth       bool
+	probeDuringRemove bool
+	probedAt          time.Time
 }
 
 func (d *fakeDocker) record(e string) {
@@ -91,7 +94,11 @@ func (d *fakeDocker) Containers(context.Context) ([]Container, error) {
 	// EACH LOOK FINDS A HEALTHY CONTAINER PROBED JUST NOW, unless its probes stopped.
 	out := slices.Clone(d.held)
 	for i := range out {
-		if out[i].Health == "healthy" && !d.staleHealth {
+		switch {
+		case out[i].Health != "healthy":
+		case !d.probedAt.IsZero():
+			out[i].HealthAt = d.probedAt
+		case !d.staleHealth:
 			out[i].HealthAt = time.Now()
 		}
 	}
@@ -111,6 +118,11 @@ func (d *fakeDocker) Remove(_ context.Context, services []string) error {
 
 	if d.afterRemove != nil {
 		d.afterRemove(d.held)
+	}
+
+	if d.probeDuringRemove {
+		d.probedAt = time.Now()
+		d.staleHealth = true
 	}
 
 	return nil
@@ -279,6 +291,9 @@ func TestWhatAGoldenMayNotCarryRefusesIt(t *testing.T) {
 		"a warm service healthy only by a probe from before the checkout's went": {func(g *stackGuest) {
 			g.docker.staleHealth = true
 		}, guesthold.RefusedTimedOut},
+		"a warm service probed only while the checkout's were going": {func(g *stackGuest) {
+			g.docker.probeDuringRemove = true
+		}, guesthold.RefusedTimedOut},
 		"a warm service unhealthy once the checkout's are gone": {func(g *stackGuest) {
 			g.docker.afterRemove = func(held []Container) {
 				for i := range held {
@@ -427,22 +442,44 @@ func TestABuildPastItsBoundAtItsRecordIsNeverBuilt(t *testing.T) {
 func TestAWarmContainerNotRunningIsNeverCarried(t *testing.T) {
 	t.Parallel()
 
+	// A WARM CONTAINER HEALTHY BY DOCKER'S STATUS ALONE, its last probe failed or begun before the
+	// checkout's went, is not carried: docker keeps healthy through failed probes until its
+	// retries run out.
+	removed := time.Now()
+	for name, at := range map[string]time.Time{
+		"its last probe failed":             {},
+		"its last probe begun before then":  removed.Add(-time.Second),
+		"its last probe begun as they went": removed,
+	} {
+		c := Container{ID: id(1), Project: "app", Service: "db", State: "running", Health: "healthy", HealthAt: at,
+			Mounts: []Mount{plain}}
+		if _, why := judge(aStackSpec(t), []Container{c}, removed); why != guesthold.RefusedUnhealthy {
+			t.Errorf("a warm container, %s: judge = %q, want unfit as unhealthy", name, why)
+		}
+	}
+
+	fresh := Container{ID: id(1), Project: "app", Service: "db", State: "running", Health: "healthy",
+		HealthAt: removed.Add(time.Second), Mounts: []Mount{plain}}
+	if _, why := judge(aStackSpec(t), []Container{fresh}, removed); why != "" {
+		t.Errorf("a warm container probed since: judge = %q, want it carried", why)
+	}
+
 	// A WARM CONTAINER ITS OWN HEALTHCHECK CALLS UNHEALTHY AT THE LAST LOOK IS NOT CARRIED.
 	sick := Container{ID: id(1), Project: "app", Service: "db", State: "running", Health: "unhealthy",
 		Mounts: []Mount{plain}}
-	if _, why := judge(aStackSpec(t), []Container{sick}); why != guesthold.RefusedUnhealthy {
+	if _, why := judge(aStackSpec(t), []Container{sick}, time.Time{}); why != guesthold.RefusedUnhealthy {
 		t.Errorf("a warm container unhealthy at the last look: judge = %q, want unfit as unhealthy", why)
 	}
 
 	// AND A WARM SERVICE WITH NO CONTAINER LEFT IS NOT CARRIED.
-	if _, why := judge(aStackSpec(t), nil); why != guesthold.RefusedUnhealthy {
+	if _, why := judge(aStackSpec(t), nil, time.Time{}); why != guesthold.RefusedUnhealthy {
 		t.Errorf("no warm container at all: judge = %q, want unfit as unhealthy", why)
 	}
 
 	for _, state := range []string{"paused", "created", "restarting"} {
 		c := Container{ID: id(1), Project: "app", Service: "db", State: state, Health: "healthy", Mounts: []Mount{plain}}
 
-		if _, why := judge(aStackSpec(t), []Container{c}); why != guesthold.RefusedWarm {
+		if _, why := judge(aStackSpec(t), []Container{c}, time.Time{}); why != guesthold.RefusedWarm {
 			t.Errorf("a %s warm container: judge = %q, want unfit as warm", state, why)
 		}
 	}

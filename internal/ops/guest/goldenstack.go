@@ -253,18 +253,17 @@ func liveRestore(path string) error {
 			return errors.New("dockerd's configuration could not be read whole, so it is not changed")
 		}
 
-		if len(bytes.TrimSpace(raw)) > 0 {
-			dec := json.NewDecoder(bytes.NewReader(raw))
-			dec.UseNumber()
+		// A FILE THAT IS THERE IS ONE OBJECT, an empty one included: only an absent file takes
+		// the default.
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
 
-			var read map[string]any
-			if err := dec.Decode(&read); err != nil || read == nil ||
-				!errors.Is(dec.Decode(&struct{}{}), io.EOF) {
-				return errors.New("dockerd's configuration is not one JSON object, so it is not changed")
-			}
-
-			config = read
+		var read map[string]any
+		if err := dec.Decode(&read); err != nil || read == nil || !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
+			return errors.New("dockerd's configuration is not one JSON object, so it is not changed")
 		}
+
+		config = read
 	}
 
 	config["live-restore"] = true
@@ -514,6 +513,11 @@ func systemctlRun(ctx context.Context, name string, args ...string) ([]byte, err
 // --expand-environment=no systemd substitutes $NAME and ${NAME} in the command's arguments
 // before it runs, which the declaration's words must never be.
 func warmUp(ctx context.Context, run commandRun, argv []string, checkout, account string, env []string) error {
+	// A PROGRAM, never an assignment env would take its first word for and answer at once.
+	if len(argv) == 0 || argv[0] == "" || strings.Contains(argv[0], "=") {
+		return errors.New("the warm-up names no program to run")
+	}
+
 	suffix := make([]byte, 6)
 	if _, err := rand.Read(suffix); err != nil {
 		return err
