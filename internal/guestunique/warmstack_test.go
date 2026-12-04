@@ -554,7 +554,9 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 			probing.put(t, containerdService, 998, 1, probing.now(t)+1, false)
 		case "systemctl show --property=MainPID --value containerd.service":
 			// GONE BY THE SECOND LOOK: an exec that ends in a moment, after the first saw it.
-			if mains++; mains == 2 {
+			mains++
+
+			if mains == 2 {
 				probing.drop(t, containerdService, 998)
 			}
 		}
