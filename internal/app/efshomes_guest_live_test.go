@@ -1,11 +1,15 @@
 package app
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -24,6 +28,8 @@ import (
 // twice as a workspace's start and its renewal mint it, each a delivery as the wire carries
 // it, credential included.
 type GuestEFSHomes struct {
+	// Owner is the owner this mint chose, which the test holds each delivery to.
+	Owner      nodeapi.HomeOwner      `json:"owner"`
 	Deliveries []nodeapi.HomeDelivery `json:"deliveries"`
 }
 
@@ -91,12 +97,18 @@ func TestLiveEFSHomesForAGuest(t *testing.T) {
 
 	h.efs, h.sts = efs, awssts.New(region, "", creds, nil)
 
-	// AN OWNER OF THIS RUN'S OWN, so the home it reaches holds nothing of an earlier run.
-	owner := agentauth.Owner{Org: guestEFSOrg, User: 2000000 + time.Now().Unix()%1000000}
+	// AN OWNER OF THIS RUN'S OWN, by a random id, so the home it reaches holds nothing of an
+	// earlier run.
+	n, err := rand.Int(rand.Reader, big.NewInt(1<<40))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	owner := agentauth.Owner{Org: guestEFSOrg, User: 1<<41 + n.Int64()}
 
 	ws := workspace.Workspace{ID: strings.Repeat("cd", 16), OrganisationID: owner.Org, OwnerID: owner.User}
 
-	var out GuestEFSHomes
+	out := GuestEFSHomes{Owner: nodeapi.HomeOwner{Org: owner.Org, User: owner.User}}
 
 	for i := range 2 {
 		home, err := h.Home(t.Context(), ws, workspace.Compute{})
@@ -112,6 +124,11 @@ func TestLiveEFSHomesForAGuest(t *testing.T) {
 		t.Logf("delivery %d: access point %s, uid %d, mount targets %v, expires %s", i+1, e.AccessPoint, e.UID,
 			e.MountTargets, e.ExpiresAt.UTC().Format(time.RFC3339))
 
+		// EACH DELIVERY THE CHOSEN OWNER'S, which the test checks again on its own side.
+		if home.Owner != out.Owner {
+			t.Fatalf("delivery %d names owner %d/%d, not the owner chosen", i+1, home.Owner.Org, home.Owner.User)
+		}
+
 		out.Deliveries = append(out.Deliveries, home)
 	}
 
@@ -125,6 +142,19 @@ func TestLiveEFSHomesForAGuest(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer clear(body)
+
+	// IN A DIRECTORY ITS CALLER'S ALONE, so what an inherited permission of the directory's
+	// would grant reaches no one else.
+	dir, err := os.Lstat(filepath.Dir(exportPath))
+	if err != nil {
+		t.Fatalf("read the export's directory: %v", err)
+	}
+
+	if st, ok := dir.Sys().(*syscall.Stat_t); !ok || !dir.IsDir() || dir.Mode().Perm()&0o077 != 0 ||
+		int(st.Uid) != os.Getuid() {
+		t.Fatalf("the export's directory %s is not a directory its caller's alone (mode %v)",
+			filepath.Dir(exportPath), dir.Mode())
+	}
 
 	// A NEW FILE, ITS CALLER'S ALONE: one already there may be anyone's.
 	f, err := os.OpenFile(exportPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
