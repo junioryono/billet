@@ -342,8 +342,8 @@ func TestASpotWarningFailsTheRightLeaseWithItsReason(t *testing.T) {
 
 // A PROVIDER'S OWN REASON IS THE ONE RECORDED: a full root pool stops its guests
 // under billet's root-pool-full reason, and rules that could not be put back stop a
-// listed job under billet's egress-unrestored reason (#1450), each of which the ledger
-// maps to a disruption of its own (ADR-033, ADR-029), and the guest is torn down.
+// listed job under billet's egress-unrestored reason (#1450), and the guest is torn
+// down. What disruption each reason is, alloc's reason_test.go holds.
 func TestAProvidersOwnReasonIsTheOneRecorded(t *testing.T) {
 	for _, c := range []struct{ action, reason string }{
 		{"root-pool-full", alloc.RootPoolFullReason},

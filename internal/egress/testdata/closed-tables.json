@@ -1,5 +1,5 @@
 {
- "measured": "2026-12-04, nftables v1.0.9 on kernel 7.0.0-1018-aws: baseScript, then closedScript for k1 on tap1 (bridge) and k2 on veth1 (routed), listed with nft -j list table",
+ "measured": "2026-12-04, nftables v1.0.9 on kernel 7.0.0-1018-aws: baseScript, then closedScript for k1 on tap1 (bridge, its forwarding cut off) and k2 on veth1 (routed), listed with nft -j list table",
  "bridge billet_egress": {
   "nftables": [
    {
@@ -13,7 +13,7 @@
     "table": {
      "family": "bridge",
      "name": "billet_egress",
-     "handle": 4
+     "handle": 1
     }
    },
    {
@@ -43,7 +43,17 @@
      "table": "billet_egress",
      "type": "ifname",
      "handle": 4,
-     "map": "verdict"
+     "map": "verdict",
+     "elem": [
+      [
+       "tap1",
+       {
+        "jump": {
+         "target": "fwd_k1"
+        }
+       }
+      ]
+     ]
     }
    },
    {
@@ -98,6 +108,14 @@
      "table": "billet_egress",
      "name": "job_k1",
      "handle": 11
+    }
+   },
+   {
+    "chain": {
+     "family": "bridge",
+     "table": "billet_egress",
+     "name": "fwd_k1",
+     "handle": 14
     }
    },
    {
@@ -217,6 +235,19 @@
       }
      ]
     }
+   },
+   {
+    "rule": {
+     "family": "bridge",
+     "table": "billet_egress",
+     "chain": "fwd_k1",
+     "handle": 15,
+     "expr": [
+      {
+       "drop": null
+      }
+     ]
+    }
    }
   ]
  },
@@ -233,7 +264,7 @@
     "table": {
      "family": "inet",
      "name": "billet_egress_routed",
-     "handle": 5
+     "handle": 2
     }
    },
    {

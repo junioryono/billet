@@ -134,6 +134,9 @@ type attached struct {
 	// closeOn is every interface a lost guest's drop is written on, each with the table it
 	// dispatches in: its rules' and its record's, which a state billet never writes can put apart.
 	closeOn []closeTarget
+	// dispatches is every element a scan found dispatching to this guest's chains, each with the
+	// table it is in, the first of which names Kind: what is in the other table comes off with it.
+	dispatches []closeTarget
 	// ending says its job is owed an end (#1450): a listed bridge guest whose rules had gone and
 	// could not be put back, whose run cannot pass for one under its list. Kept until it is
 	// detached, whatever is put back meanwhile. Under mu.
@@ -858,11 +861,16 @@ func (h *Host) findExisting(ctx context.Context) error {
 	for _, n := range dispatched {
 		a, seen := found[n.key]
 		if !seen {
-			found[n.key] = &attached{
+			a = &attached{
 				Attachment: Attachment{Key: n.key, Interface: n.iface, Kind: n.kind}, mark: marks[n.key],
 			}
+			found[n.key] = a
+		}
 
-			continue
+		// EVERY ELEMENT IT HAS, WITH ITS TABLE: what dispatches to it in the other table is its too,
+		// closed and taken off with it (#1450).
+		if t := (closeTarget{n.iface, n.kind}); !slices.Contains(a.dispatches, t) {
+			a.dispatches = append(a.dispatches, t)
 		}
 
 		// EVERY NAME IT DISPATCHES, so proof is asked of each before any comes off.
@@ -1190,11 +1198,14 @@ func (h *Host) verify(ctx context.Context) {
 		h.log.Warn("could not read this node's firewall rules, so whether its guests' lists are in force "+
 			"is not known; this is asked again at the next sweep", "error", err)
 
-		// A LOST GUEST'S DROP IS WRITTEN AGAIN, needing nothing read: what it has cannot be
-		// proved, and the drop is all it may have.
+		// A CLOSED GUEST'S DROP IS WRITTEN AGAIN, needing nothing read: what it has cannot be
+		// proved, and the drop is all it may have. One this process closed while serving it too.
 		for _, a := range guests {
-			if a.lost {
+			switch {
+			case a.lost:
 				h.closeLost(ctx, a)
+			case a.closedByUs && a.listed:
+				h.closeLive(ctx, a, err, false)
 			}
 		}
 
@@ -1226,9 +1237,17 @@ func (h *Host) verify(ctx context.Context) {
 		case a.lost:
 			// HELD UNTIL ITS VERDICTS PROVE IT, on every interface it is closed on, and written
 			// again when they do not.
-			if !slices.ContainsFunc(a.closeOn, func(t closeTarget) bool {
+			if len(a.closeOn) > 0 && !slices.ContainsFunc(a.closeOn, func(t closeTarget) bool {
 				return !held.closes(a.Key, t.iface, t.kind)
 			}) {
+				continue
+			}
+
+			// NOTHING TO CLOSE IT ON IS NOTHING PROVED: every interface it named is another's, or none.
+			if len(a.closeOn) == 0 {
+				h.log.Error("a running guest this process cannot serve has no interface of its own to close, so it "+
+					"is as its rules leave it", "guest", a.Key)
+
 				continue
 			}
 
@@ -1238,12 +1257,13 @@ func (h *Host) verify(ctx context.Context) {
 		case netsErr != nil:
 			// NO RULES ARE WRITTEN FROM A GUESS: a listed guest whose rules are not proved in force,
 			// gone or not known written, is closed until the networks can be read, and a CI job whose
-			// rules had gone is owed its end (#1450); rules proved in force stay.
+			// own rules had gone is owed its end (#1450); rules proved in force stay, and so does a job
+			// whose own path is whole, whatever else of the tables is not.
 			if a.listed && (a.applied == "" || !held.enforces(a.installed)) {
-				h.closeLive(ctx, a, netsErr)
+				h.closeLive(ctx, a, netsErr, a.applied != "" && !held.ownPath(a.installed))
 			}
 		case !held.enforces(a.binding(local)):
-			h.reinstall(ctx, a, local)
+			h.reinstall(ctx, a, local, !held.ownPath(a.installed))
 		case a.listed && a.Kind == Routed && a.binding(local).derived() != a.applied:
 			// THE HOST'S NETWORKS CHANGED since a workspace's rules were written, or nft could not
 			// say they were: written again, so a network it joined is refused, and never inside a
@@ -1343,15 +1363,18 @@ func (h *Host) install(ctx context.Context, a *attached, b binding) error {
 // closeLive closes a live listed guest whose rules are not proved in force and cannot be
 // written now: its drop needs no mark, no policy and no reading of the host's networks, and runs
 // past a caller's cancellation, bounded. The live entry owns it, so its detach takes it off, and
-// the next sweep that can write the guest's rules puts them back over it. A CI JOB'S IS OWED ITS
-// END (#1450): its rules had gone, and could not be put back.
-func (h *Host) closeLive(ctx context.Context, a *attached, why error) {
+// the next sweep that can write the guest's rules puts them back over it. A CI JOB WHOSE OWN RULES
+// HAD GONE (gone) IS OWED ITS END (#1450): they could not be put back, and its report is not the
+// whole job's.
+func (h *Host) closeLive(ctx context.Context, a *attached, why error, gone bool) {
 	a.applied, a.closedByUs = "", true
 
-	if a.Kind == BridgePort {
-		h.mu.Lock()
-		a.ending = true
-		h.mu.Unlock()
+	if gone {
+		a.rec.incomplete()
+
+		if a.Kind == BridgePort {
+			h.oweEnd(a)
+		}
 	}
 
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeLostBound)
@@ -1396,8 +1419,20 @@ func (h *Host) lose(ctx context.Context, a *attached, l loss) {
 
 	h.mu.Lock()
 
-	for _, iface := range a.interfaces() {
-		add(iface, a.Kind)
+	// EACH ELEMENT IN THE TABLE A SCAN FOUND IT IN, or every name in its kind's for a guest no scan
+	// found.
+	if len(a.dispatches) > 0 {
+		for _, t := range a.dispatches {
+			add(t.iface, t.kind)
+		}
+	} else {
+		for _, iface := range a.interfaces() {
+			add(iface, a.Kind)
+		}
+	}
+
+	for _, t := range a.closeOn {
+		add(t.iface, t.kind)
 	}
 
 	// THE INTERFACE ITS RECORD NAMES, where it was launched, in the table its record says: a
@@ -1409,6 +1444,10 @@ func (h *Host) lose(ctx context.Context, a *attached, l loss) {
 	// WHAT WAS FOUND OF ITS KEY GOES INTO IT, its interfaces among its targets, so nothing of it
 	// is booked twice.
 	if f := h.foundOnStart[a.Key]; f != nil && f != a {
+		for _, t := range f.dispatches {
+			add(t.iface, t.kind)
+		}
+
 		for _, iface := range f.interfaces() {
 			add(iface, f.Kind)
 		}
@@ -1438,17 +1477,22 @@ func (h *Host) lose(ctx context.Context, a *attached, l loss) {
 	})
 
 	for _, t := range targets {
-		if t.iface != a.Interface && !slices.Contains(a.also, t.iface) {
-			a.also = append(a.also, t.iface)
-		}
-
 		h.byIface[t.iface] = a.Key
 	}
 
+	// A NEW SLICE, never one a reader outside the lifecycle lock may hold (heldBeside).
+	also := slices.Clone(a.also)
+	for _, t := range targets {
+		if t.iface != a.Interface && !slices.Contains(also, t.iface) {
+			also = append(also, t.iface)
+		}
+	}
+
+	a.also = also
 	a.lost, a.closeOn, a.fwd, a.policy = true, targets, nil, nil
 	a.listed, a.judged, a.removalOnly = true, true, false
 	a.unproved, a.unknown = a.unproved || l.unproved, a.unknown || l.unknown
-	a.ending = a.ending || l.ending
+	a.ending = a.ending || l.ending || h.endOwed(a.Key)
 
 	if a.rec == nil {
 		a.rec = newRecorder(true, true)
@@ -1456,6 +1500,10 @@ func (h *Host) lose(ctx context.Context, a *attached, l loss) {
 
 	h.live[a.Key] = a
 	h.mu.Unlock()
+
+	if l.ending {
+		h.oweEnd(a)
+	}
 
 	h.log.Error("a running guest's network rules could not be put back or served, so it is closed and reaches "+
 		"nothing until they can be; this is tried again at every sweep", "guest", a.Key, "error", l.why,
@@ -1472,18 +1520,43 @@ func (h *Host) closeLost(ctx context.Context, a *attached) {
 	targets := slices.Clone(a.closeOn)
 	h.mu.Unlock()
 
-	script := baseScript()
-	for _, t := range targets {
-		script += closedScript(a.Key, t.iface, t.kind)
-	}
-
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeLostBound)
 	defer cancel()
 
-	if _, err := h.nft(closeCtx, script, "-f", "-"); err != nil {
-		h.log.Error("could not close a running guest this process cannot serve; this is tried again at the next "+
-			"sweep", "guest", a.Key, "error", err)
+	// EACH INTERFACE IN A TRANSACTION OF ITS OWN: one the kernel refuses (an element another chain
+	// holds) never keeps the rest open.
+	for _, t := range targets {
+		if _, err := h.nft(closeCtx, baseScript()+closedScript(a.Key, t.iface, t.kind), "-f", "-"); err != nil {
+			h.log.Error("could not close a running guest this process cannot serve; this is tried again at the "+
+				"next sweep", "guest", a.Key, "interface", t.iface, "error", err)
+		}
 	}
+}
+
+// endSuffix names the file that says a guest's job is owed its end (#1450), beside its record:
+// kept from the moment the end is owed until the guest's rules come off, so a node restarted
+// before it stopped the job still stops it.
+const endSuffix = ".ending"
+
+// oweEnd says a's job is owed its end, in memory and, durably, in the file beside its record; a
+// file that cannot be written is said, and the end is owed by this process all the same.
+func (h *Host) oweEnd(a *attached) {
+	h.mu.Lock()
+	a.ending = true
+	h.mu.Unlock()
+
+	if _, err := h.files.Install(h.stateDir, a.Key+endSuffix, 0o600, func(io.Writer) error { return nil }); err != nil {
+		h.log.Error("could not keep that a guest's job is owed its end, so a restart before its node stops it "+
+			"forgets it", "guest", a.Key, "error", err)
+	}
+}
+
+// endOwed says whether the file beside a guest's record says its job is owed its end: a file that
+// cannot be told of is owed, since a job let pass on a guess is the harm this prevents.
+func (h *Host) endOwed(key string) bool {
+	_, err := os.Lstat(filepath.Join(h.stateDir, key+endSuffix))
+
+	return !errors.Is(err, fs.ErrNotExist)
 }
 
 // Ending is the guests whose jobs are owed an end, by key (#1450): listed bridge guests whose
@@ -1681,7 +1754,7 @@ func (h *Host) readRules(ctx context.Context) (heldRules, error) {
 // them. A set that went with them is empty again, so what its names admitted must be asked
 // for again, which closes rather than opens. THE JOB'S REPORT SAYS SO FIRST: this has found
 // it ran open, whether or not the repair works.
-func (h *Host) reinstall(ctx context.Context, a *attached, local hostNets) {
+func (h *Host) reinstall(ctx context.Context, a *attached, local hostNets, gone bool) {
 	// RULES THIS PROCESS CLOSED ARE PUT BACK AS THEY WERE MEANT, never as rules something else
 	// removed: the guest was closed, not open, meanwhile.
 	if !a.closedByUs {
@@ -1701,7 +1774,7 @@ func (h *Host) reinstall(ctx context.Context, a *attached, local hostNets) {
 	// whose rules cannot be written is closed until they can be (#1450).
 	if err := h.install(ctx, a, a.binding(local)); err != nil {
 		if a.listed {
-			h.closeLive(ctx, a, err)
+			h.closeLive(ctx, a, err, gone)
 
 			return
 		}
@@ -1939,9 +2012,15 @@ func (h *Host) heldBeside(key, iface string) *attached {
 
 	var unserved []*attached
 
+	// THEIR NAMES READ HERE, under mu: a recovery can replace what a lost guest names while this
+	// runs, outside the lifecycle lock.
+	names := map[*attached][]string{}
+
 	candidates := slices.Concat(slices.Collect(maps.Values(h.live)), slices.Collect(maps.Values(h.foundOnStart)))
 	for _, x := range candidates {
-		if x.removalOnly || x.Key == key || !slices.Contains(x.interfaces(), iface) {
+		names[x] = x.interfaces()
+
+		if x.removalOnly || x.Key == key || !slices.Contains(names[x], iface) {
 			continue
 		}
 
@@ -1963,7 +2042,7 @@ func (h *Host) heldBeside(key, iface string) *attached {
 	for _, x := range unserved {
 		// THE NAME ITS FILE RECORDS, WHETHER OR NOT ITS RULES STILL DISPATCH IT: a flush can take
 		// the guest's own and leave a stale one, and its file is all that restores it.
-		others := slices.DeleteFunc(x.interfaces(), func(name string) bool { return name == iface })
+		others := slices.DeleteFunc(slices.Clone(names[x]), func(name string) bool { return name == iface })
 
 		// A READ THAT FAILED IS COULD-NOT-TELL, AND HOLDS: the file may name another name the guest
 		// runs on. One read whole that is not a record never will, and is no file to restore from.
@@ -2317,6 +2396,7 @@ func (h *Host) attach(ctx context.Context, a Attachment, p *Policy, reserved uin
 	guest := &attached{
 		Attachment: a, mark: mark, listed: p.Listed(), policy: p, gateway: gateway,
 		rec: newRecorder(p.Listed(), false), admitted: map[netip.Addr]struct{}{},
+		ending: restoring && h.endOwed(a.Key),
 	}
 
 	// ATTACH PROVED THE GUARD AND REFUSES WITHOUT IT; a restore has no launch to refuse.
@@ -2626,7 +2706,15 @@ func (h *Host) remove(ctx context.Context, a *attached) error {
 // otherTables is what of a's drop is in a table its rules do not dispatch in (#1450); the caller
 // holds mu or owns a.
 func otherTables(a *attached) []closeTarget {
-	return slices.DeleteFunc(slices.Clone(a.closeOn), func(t closeTarget) bool { return t.kind == a.Kind })
+	var out []closeTarget
+
+	for _, t := range slices.Concat(a.closeOn, a.dispatches) {
+		if t.kind != a.Kind && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+
+	return out
 }
 
 // removeRules deletes a guest's rules and frees its mark, keeping its file, AND WHAT IT WAS CLOSED
@@ -2637,20 +2725,17 @@ func (h *Host) removeRules(ctx context.Context, a *attached) error {
 	elsewhere := otherTables(a)
 	h.mu.Unlock()
 
-	if err := h.removeRulesOf(ctx, a); err != nil {
-		return err
-	}
-
+	// THE OTHER TABLE FIRST: its own table's removal frees the guest's mark, which a failure after
+	// it would free again on the next try, when another guest can hold it.
 	for _, t := range elsewhere {
-		// ONLY ITS DROP IS THERE: a chain and the elements that jump to it, which no list made.
 		other := &attached{Attachment: Attachment{Key: a.Key, Interface: t.iface, Kind: t.kind}, judged: true,
-			rec: a.rec}
+			listed: true, rec: a.rec}
 		if err := h.removeRulesOf(ctx, other); err != nil {
 			return err
 		}
 	}
 
-	return nil
+	return h.removeRulesOf(ctx, a)
 }
 
 // removeRulesOf deletes a guest's rules in the table of its kind, and frees its mark.
@@ -3121,21 +3206,31 @@ func (h *Host) reconcileOne(ctx context.Context, a *attached, running bool) {
 		// A LISTED GUEST, AND AN OPEN ROUTED ONE, whose only resolver is the one billet gives
 		// it (#1307). WHETHER A LIST'S RULES HAD GONE is read before they are put back: a CI
 		// job's are owed its end when they had and cannot come back (#1450).
-		gone := file.Listed && a.Kind == BridgePort && file.Kind == BridgePort && !h.hasDenyChain(ctx, a)
+		// ITS OWN PATH: a deny chain, and its recorded interface still dispatching to it.
+		gone := file.Listed && a.Kind == BridgePort && file.Kind == BridgePort &&
+			(!h.hasDenyChain(ctx, a) || !slices.Contains(a.interfaces(), file.Interface))
 
 		if adoptErr := h.adopt(ctx, a, file); adoptErr != nil {
 			h.unserved(ctx, a, file, gone, adoptErr)
 		}
-	case err == nil:
+	case err == nil && openBridge(file):
 		// AN OPEN BRIDGE GUEST STILL RUNNING has its rules handed back and keeps its file, its
 		// claim on its interface until it has ended, as a handover leaves it (#1197).
 		if h.takeFound(a) {
 			h.handBack(ctx, a)
 		}
-	case h.hasDenyChain(ctx, a):
+	case err == nil:
+		// A RECORD THAT SAYS NEITHER A LIST NOR A WHOLE OPEN BRIDGE GUEST is no permission to open
+		// anything: lost, closed whole (#1450).
+		if h.takeFound(a) {
+			h.lose(ctx, a, loss{file: &file, unknown: true,
+				why: errors.New("egress: its record names no list and no bridge guest's interface")})
+		}
+	case h.hasDenyChain(ctx, a) || h.hasPorts(ctx, a):
 		// RULES WITH NO RECORD OF THEIR POLICY, which nothing can serve: lost, closed whole, a
 		// workspace's because it may be a public one, and a list's because nothing can say what
-		// it may resolve. Its rules were a list's all along, so its job is not ended for them.
+		// it may resolve (a deny chain, or a port cut off, is only ever a list's). Its rules were a
+		// list's all along, so its job is not ended for them.
 		// BOOKED ON THE INVENTORY'S WORD ALONE when no file of this node's is there: a detach
 		// takes these rules off only on the proof found rules need (#1296).
 		own, ownErr := h.recordOf(a.Key)
@@ -3167,10 +3262,32 @@ func (h *Host) reconcileOne(ctx context.Context, a *attached, running bool) {
 		// lost its rules, and nothing can say it is not a public workspace: lost, closed whole, and
 		// its record read again at every sweep. Nothing says its rules had gone, so its job is not
 		// ended for them.
+		// AND ON PROOF ALONE ITS OWN: a record there that could not be read is this node's, and
+		// one whose presence could not be told is not, so its detach asks for the proof found
+		// rules need (#1296).
+		own, ownErr := h.recordOf(a.Key)
+
 		if h.takeFound(a) {
-			h.lose(ctx, a, loss{unknown: true, why: err})
+			h.lose(ctx, a, loss{unknown: true, unproved: ownErr != nil || !own, why: err})
 		}
 	}
+}
+
+// openBridge says a record is a whole open bridge guest's: open, of a bridge's kind, on an
+// interface a rule can name. Only that hands a closed guest's rules back.
+func openBridge(file attachmentFile) bool {
+	return !file.Listed && file.Kind == BridgePort && ifaceRe.MatchString(file.Interface)
+}
+
+// hasPorts says whether a's key holds a bridge port's cut-off, which only a listed guest has. A
+// listing that failed reads as one, which keeps a guest closed.
+func (h *Host) hasPorts(ctx context.Context, a *attached) bool {
+	elements, err := h.listMap(ctx, "bridge", "billet_egress", "ports")
+	if err != nil {
+		return true
+	}
+
+	return slices.ContainsFunc(elements, func(e mapElement) bool { return e.target == "fwd_"+a.Key })
 }
 
 // unserved settles a guest found with a record whose adoption failed: a list's is lost, closed
@@ -3239,11 +3356,23 @@ func (h *Host) tendLost(ctx context.Context, lost []*attached, running map[strin
 
 		switch {
 		case err == nil && (file.Listed || file.Kind == Routed):
+			// ITS RECORD READ NOW, IT IS CLOSED ON THE INTERFACE IT NAMES TOO: one a first loss could not
+			// read may name another than its rules did. One it is closed on already is left to verify.
 			if adoptErr := h.adopt(ctx, a, file); adoptErr != nil {
+				h.mu.Lock()
+				named := slices.Contains(a.closeOn, closeTarget{file.Interface, file.Kind})
+				h.mu.Unlock()
+
+				if !named {
+					h.lose(ctx, a, loss{file: &file, why: adoptErr})
+
+					continue
+				}
+
 				h.log.Warn("a running guest this process cannot serve is still lost, and stays closed", "guest", a.Key,
 					"error", adoptErr)
 			}
-		case err == nil:
+		case err == nil && openBridge(file):
 			// AN OPEN BRIDGE GUEST, AS ITS RECORD NOW SAYS, is handed back to dnsmasq, its claim kept.
 			h.mu.Lock()
 			h.takeLocked(a.Key)
@@ -3270,15 +3399,25 @@ func (h *Host) removeOrKeep(ctx context.Context, a *attached) {
 func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) error {
 	// A NEW MARK IS NOT THE GUEST'S UNTIL ITS RULES COMMIT: what is left of them marks DNS with
 	// another, which a quarantine under this one would not stop, so until then a stays without.
-	mark := a.mark
+	mark, reserved := a.mark, false
 	if !validMark(mark) {
 		var err error
 		if mark, err = h.reserveMark(a.Key, file.Mark); err != nil {
 			return fmt.Errorf("egress: take a mark for %s: %w", a.Key, err)
 		}
+
+		reserved = true
 	}
 
+	// A MARK TAKEN HERE IS GIVEN BACK WHEN NOTHING CAME OF IT, or each failed try would hold another.
 	fail := func(what string, err error) error {
+		if reserved {
+			h.mu.Lock()
+			delete(h.unrestored, a.Key)
+			h.mu.Unlock()
+			h.freeMark(mark)
+		}
+
 		return fmt.Errorf("egress: %s %s: %w", what, a.Key, err)
 	}
 
@@ -3298,13 +3437,13 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) erro
 	also := slices.DeleteFunc(a.interfaces(), func(iface string) bool { return iface == attachment.Interface })
 	attachment.Kind = a.Kind
 
-	// A WORKSPACE'S RECORD FOUND ON ANOTHER DISPATCH IS NEVER SERVED THERE: a bridge guest's rules
-	// carry none of a workspace's refusal, its deny list or its level. Only a state billet never
-	// writes puts one there, so it is refused before anything is written, its record kept as it
-	// was, and the guest closed on both.
-	if file.Kind == Routed && attachment.Kind != Routed {
-		return fail("serve", fmt.Errorf("egress: %s is recorded as a workspace and dispatched as a %s guest", a.Key,
-			attachment.Kind))
+	// A RECORD FOUND ON ANOTHER KIND'S DISPATCH IS NEVER SERVED THERE: a bridge guest's rules carry
+	// none of a workspace's refusal, its deny list or its level, and a bridge port's frames never
+	// reach the routed table. Only a state billet never writes puts one there, so it is refused
+	// before anything is written, its record kept as it was, and the guest closed on both.
+	if file.Kind != attachment.Kind {
+		return fail("serve", fmt.Errorf("egress: %s is recorded as a %s guest and dispatched as a %s guest", a.Key,
+			file.Kind, attachment.Kind))
 	}
 
 	gateway, err := h.gatewayOf(attachment)
@@ -3326,6 +3465,8 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) erro
 	h.mu.Lock()
 	ending, elsewhere := a.ending, otherTables(a)
 	h.mu.Unlock()
+
+	ending = ending || h.endOwed(a.Key)
 
 	guest := &attached{
 		Attachment: attachment, also: also,
@@ -3668,9 +3809,11 @@ func exactKeys(data []byte, v any) error {
 }
 
 func (h *Host) removeFile(key string) {
-	err := os.Remove(filepath.Join(h.stateDir, key+recordSuffix))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		h.log.Warn("could not remove a guest's policy file", "guest", key, "error", err)
+	for _, suffix := range []string{recordSuffix, endSuffix} {
+		err := os.Remove(filepath.Join(h.stateDir, key+suffix))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			h.log.Warn("could not remove a guest's policy file", "guest", key, "file", key+suffix, "error", err)
+		}
 	}
 }
 

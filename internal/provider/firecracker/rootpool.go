@@ -66,13 +66,15 @@ func (p *Provider) NextInterruption(ctx context.Context) (*provider.Interruption
 	}
 
 	for {
-		var lost, ending []string
+		var (
+			lost, ending []string
+			poolErr      error
+		)
 
+		// A POOL THAT CANNOT BE READ KEEPS NO OTHER STOP BACK: its error is answered only once nothing
+		// else is owed.
 		if watches {
-			var err error
-			if lost, err = watcher.LostWrites(ctx); err != nil {
-				return nil, err
-			}
+			lost, poolErr = watcher.LostWrites(ctx)
 		}
 
 		if endings != nil {
@@ -88,6 +90,10 @@ func (p *Provider) NextInterruption(ctx context.Context) (*provider.Interruption
 			if notice := p.poolStops.next(instances, lost, ending, time.Now()); notice != nil {
 				return notice, nil
 			}
+		}
+
+		if poolErr != nil {
+			return nil, poolErr
 		}
 
 		timer := time.NewTimer(poolFullPoll)

@@ -1832,6 +1832,9 @@ func TestRealEgressClosesAGuestWithAnUnreadableRecord(t *testing.T) { //nolint:p
 		t.Fatal(err)
 	}
 
+	// STILL REACHED, its rules as the last process left them, so what fails below is the drop's.
+	n.mustConnect(realAllowed, 443)
+
 	next := realHost(t, dir)
 	next.Reconcile(t.Context(), map[string]bool{a.Key: true})
 
@@ -1897,6 +1900,7 @@ func TestRealEgressClosesAGuestWhoseRulesCannotGoBack(t *testing.T) { //nolint:p
 
 			// OPEN NOW, OR NOTHING BELOW CLOSED ANYTHING.
 			n.mustConnect(realHardcode, 443)
+			n.mustResolve("udp4", "allowed.test.", dnsmessage.RCodeSuccess)
 
 			// ITS GATEWAY CANNOT BE READ, SO ITS RULES CANNOT GO BACK.
 			next := realHost(t, dir)

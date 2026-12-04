@@ -2234,22 +2234,39 @@ func TestAnAdoptionOnAHostThatIsNotReadyPutsBackTheBaseChains(t *testing.T) {
 	}
 }
 
-// A GUEST NOTHING CAN SERVE AND NO MARK CAN NAME IS CLOSED: its chain marks DNS with a mark no redirect
-// now names, and that would reach the host's resolver.
+// AN OPEN ROUTED GUEST NOTHING CAN SERVE AND NO MARK CAN NAME IS CLOSED: its chain marks DNS with a mark
+// no redirect now names, and that would reach the host's resolver.
 func TestAQuarantineWithNoMarkClosesTheGuestsChain(t *testing.T) {
 	t.Parallel()
 
+	const veth = "bw-3"
+
 	f := newFakeNft()
-	f.denyHeld = true
-	f.guests = `{"nftables":[{"map":{"elem":[["` + guestTap + `",{"jump":{"target":"job_` + guestKey + `"}}]]}}]}`
+	f.routedGuests = `{"nftables":[{"map":{"elem":[["` + veth + `",{"jump":{"target":"job_` + guestKey + `"}}]]}}]}`
 
 	h := aHost(t, f)
+
+	if err := os.MkdirAll(h.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// ITS UPSTREAM NAMES NO ADDRESS, so its adoption fails.
+	data := `{"schema":2,"key":"` + guestKey + `","interface":"` + veth + `","kind":"routed","network":"` + veth +
+		`","listed":false,"gateway":"10.236.0.1/30","upstream":"nonsense"}`
+	if err := os.WriteFile(filepath.Join(h.stateDir, guestKey+recordSuffix), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	h.Prepare(t.Context())
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	script := scriptWith(t, f, "add rule bridge billet_egress job_"+guestKey+" drop")
-	if strings.Contains(script, "{ 0x0 ") || strings.Contains(script, "add element ip billet_egress_nat") {
-		t.Fatalf("its drop needed a mark, or keys rules on none:\n%s", script)
+	if a := h.foundOnStart[guestKey]; a == nil || a.lost {
+		t.Fatalf("an open routed guest whose adoption failed is not quarantined as found: %+v", a)
+	}
+
+	script := scriptWith(t, f, "add rule inet billet_egress_routed job_"+guestKey+" drop")
+	if !strings.Contains(script, "add rule ip billet_egress_nat dns_"+guestKey+" drop") || strings.Contains(script, "{ 0x0 ") {
+		t.Fatalf("its quarantine has no drop beside it, or keys rules on no mark:\n%s", script)
 	}
 }
 
@@ -2329,11 +2346,20 @@ func TestAGuestWithAnUnreadableListIsClosedOffWhenItsRulesGo(t *testing.T) {
 	f.tableListing = func(string) string { return `{"nftables":[]}` }
 	f.mu.Unlock()
 
+	// THE SECOND SWEEP'S, after its rules went: the first wrote one when it was lost.
+	before := closesWritten(f, bridgeTable, guestKey, guestTap)
+
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if closesWritten(f, bridgeTable, guestKey, guestTap) <= before {
+		t.Fatal("a lost guest whose drop went was not closed again")
+	}
 
 	script := scriptWith(t, f, "add rule bridge billet_egress job_"+guestKey+" drop")
 	for _, want := range []string{
 		`add element bridge billet_egress guests { "` + guestTap + `" : jump job_` + guestKey + ` }`,
+		"add rule bridge billet_egress fwd_" + guestKey + " drop",
+		`add element bridge billet_egress ports { "` + guestTap + `" : jump fwd_` + guestKey + ` }`,
 		`add element inet billet_egress_routed bridge_ports { "` + guestTap + `" }`, "add table bridge billet_egress",
 	} {
 		if !strings.Contains(script, want) {

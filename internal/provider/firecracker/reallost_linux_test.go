@@ -62,6 +62,9 @@ func TestRealFirecrackerALostListedJobIsClosedAndNamedForItsEnd(t *testing.T) { 
 		t.Fatalf("Launch a listed guest: %v", err)
 	}
 
+	// DESTROYED WHATEVER FAILS FROM HERE, by this provider until the next process's takes it.
+	t.Cleanup(func() { destroyWithin(t, p, name, "cleanup the guest") })
+
 	session := awaitTerminal(t, p, name)
 
 	reach := func(op, url string) int {

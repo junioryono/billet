@@ -40,7 +40,8 @@ func closedListing(t *testing.T, table, key, iface string) string {
 	}
 
 	for _, r := range []struct{ from, to string }{
-		{"job_k1", "job_" + key}, {"job_k2", "job_" + key}, {`"tap1"`, `"` + iface + `"`}, {`"veth1"`, `"` + iface + `"`},
+		{"job_k1", "job_" + key}, {"fwd_k1", "fwd_" + key}, {"job_k2", "job_" + key}, {`"tap1"`, `"` + iface + `"`},
+		{`"veth1"`, `"` + iface + `"`},
 	} {
 		listing = strings.ReplaceAll(listing, r.from, r.to)
 	}
@@ -93,7 +94,10 @@ func ruleChain(e map[string]any) string {
 		return ""
 	}
 
-	chain, _ := r["chain"].(string)
+	chain, ok := r["chain"].(string)
+	if !ok {
+		return ""
+	}
 
 	return chain
 }
@@ -128,8 +132,13 @@ func TestAClosedGuestIsProvedByItsVerdicts(t *testing.T) {
 					continue
 				}
 
+				rule, ok := e["rule"].(map[string]any)
+				if !ok {
+					t.Fatalf("a rule entry that is not an object: %v", e)
+				}
+
 				r := map[string]any{}
-				for k, v := range e["rule"].(map[string]any) {
+				for k, v := range rule {
 					r[k] = v
 				}
 
@@ -157,36 +166,96 @@ func TestAClosedGuestIsProvedByItsVerdicts(t *testing.T) {
 		}
 	}
 
-	for _, c := range []struct {
-		name string
-		edit func(string, []map[string]any) []map[string]any
-	}{
-		{"its dispatch", drop(func(_ string, e map[string]any) bool { return e["map"] != nil })},
-		{"the base chain's dispatch rule", drop(func(_ string, e map[string]any) bool { return ruleChain(e) == "prerouting" })},
-		{"the base chain's hook", drop(func(_ string, e map[string]any) bool {
+	chainNamed := func(name string) func(string, map[string]any) bool {
+		return func(_ string, e map[string]any) bool {
 			c, ok := e["chain"].(map[string]any)
 
-			return ok && c["name"] == "prerouting"
-		})},
+			return ok && c["name"] == name
+		}
+	}
+
+	mapNamed := func(name string) func(string, map[string]any) bool {
+		return func(_ string, e map[string]any) bool {
+			m, ok := e["map"].(map[string]any)
+
+			return ok && m["name"] == name
+		}
+	}
+
+	// EACH FAMILY IS JUDGED ON ITS OWN: bridge and routed say which of k1 and k2 the edit must leave
+	// unproved, and the other is held to still being proved.
+	for _, c := range []struct {
+		name           string
+		edit           func(string, []map[string]any) []map[string]any
+		bridge, routed bool
+	}{
+		{"its dispatch", drop(mapNamed("guests")), true, true},
+		{"the base chain's dispatch rule", drop(func(_ string, e map[string]any) bool { return ruleChain(e) == "prerouting" }),
+			true, true},
+		{"the base chain's hook", drop(chainNamed("prerouting")), true, true},
 		{"the drop", drop(func(_ string, e map[string]any) bool {
 			r, ok := e["rule"].(map[string]any)
 
 			return ok && strings.HasPrefix(ruleChain(e), "job_") && strings.Contains(mustJSON(t, r["expr"]), `"drop"`)
-		})},
-		{"the IP layer's refusal of a port", drop(func(_ string, e map[string]any) bool { return ruleChain(e) == "port_l3" })},
+		}), true, true},
+		{"the table's flags", func(table string, entries []map[string]any) []map[string]any {
+			out := slices.Clone(entries)
+			for i, e := range out {
+				if tbl, ok := e["table"].(map[string]any); ok {
+					flagged := map[string]any{"flags": "ifname"}
+					for k, v := range tbl {
+						flagged[k] = v
+					}
+
+					out[i] = map[string]any{"table": flagged}
+				}
+			}
+
+			return out
+		}, true, true},
+		{"the IP layer's refusal of a port", drop(func(_ string, e map[string]any) bool { return ruleChain(e) == "port_l3" }),
+			true, false},
+		{"the IP layer's hook", drop(chainNamed("port_l3")), true, false},
 		{"the port in the refused set", drop(func(_ string, e map[string]any) bool {
 			s, ok := e["set"].(map[string]any)
 
 			return ok && s["name"] == "bridge_ports"
-		})},
-		{"an accept after the drop", appendRule("job_k1", `[{"accept": null}]`)},
-		{"a counter beside the drop", replaceRule("job_k2", `[{"counter": null}, {"drop": null}]`)},
+		}), true, false},
+		{"its port's cut-off", drop(mapNamed("ports")), true, false},
+		{"the forward hook's dispatch", drop(func(_ string, e map[string]any) bool { return ruleChain(e) == "forward" }),
+			true, false},
+		{"the forward hook", drop(chainNamed("forward")), true, false},
+		{"an accept beside its cut-off", appendRule("fwd_k1", `[{"accept": null}]`), true, false},
+		{"its element on another chain", func(_ string, entries []map[string]any) []map[string]any {
+			out := slices.Clone(entries)
+			for i, e := range out {
+				if m, ok := e["map"].(map[string]any); ok && m["name"] == "guests" {
+					retargeted := map[string]any{}
+					for k, v := range m {
+						retargeted[k] = v
+					}
+
+					retargeted["elem"] = []any{[]any{m["elem"].([]any)[0].([]any)[0],
+						map[string]any{"jump": map[string]any{"target": "job_other"}}}}
+					out[i] = map[string]any{"map": retargeted}
+				}
+			}
+
+			return out
+		}, true, true},
+		{"an accept after the drop", appendRule("job_k1", `[{"accept": null}]`), true, false},
+		{"a counter beside the drop", replaceRule("job_k2", `[{"counter": null}, {"drop": null}]`), false, true},
 		{"an open routed guest's DNS mark in place of the drop", replaceRule("job_k2",
-			`[{"mangle": {"key": {"meta": {"key": "mark"}}, "value": 2984706049}}]`)},
+			`[{"mangle": {"key": {"meta": {"key": "mark"}}, "value": 2984706049}}]`), false, true},
 	} {
 		held := fixtureRules(t, c.edit)
-		if held.closes("k1", "tap1", BridgePort) && held.closes("k2", "veth1", Routed) {
-			t.Errorf("tables without %s read as closed", c.name)
+
+		if got := held.closes("k1", "tap1", BridgePort); got == c.bridge {
+			t.Errorf("tables with %s changed: the bridge guest read as closed: %t", c.name, got)
+		}
+
+		if got := held.closes("k2", "veth1", Routed); got == c.routed {
+			t.Errorf("tables with %s changed: the routed guest read as closed: %t", c.name, got)
 		}
 	}
 }
@@ -355,13 +424,24 @@ func TestALostGuestWhoseDropFailedIsStillOwned(t *testing.T) {
 	h := preparedHost(t, f)
 	keepFile(t, h, aGuest(), listed(t, "example.com"))
 
+	// BOOKED BEFORE ITS DROP: what the books held when the drop reached nft.
+	var bookedFirst []bool
+
 	f.mu.Lock()
 	f.refuse = func(script string, _ []string) error {
-		if strings.Contains(script, "job_"+guestKey) && !strings.Contains(script, "delete ") {
-			return errors.New("signal: killed")
+		if !strings.Contains(script, "job_"+guestKey) || strings.Contains(script, "delete ") {
+			return nil
 		}
 
-		return nil
+		if !strings.Contains(script, "redirect to :") {
+			h.mu.Lock()
+			a := h.live[guestKey]
+			bookedFirst = append(bookedFirst, a != nil && a.lost && slices.Contains(a.closeOn,
+				closeTarget{guestTap, BridgePort}))
+			h.mu.Unlock()
+		}
+
+		return errors.New("signal: killed")
 	}
 	f.tableListing = func(string) string { return `{"nftables":[]}` }
 	f.mu.Unlock()
@@ -370,6 +450,14 @@ func TestALostGuestWhoseDropFailedIsStillOwned(t *testing.T) {
 
 	if a := h.live[guestKey]; a == nil || !a.lost {
 		t.Fatalf("a guest whose drop failed is not owned: %+v", a)
+	}
+
+	f.mu.Lock()
+	seen := slices.Clone(bookedFirst)
+	f.mu.Unlock()
+
+	if len(seen) == 0 || slices.Contains(seen, false) {
+		t.Fatalf("the drop reached nft before its guest was booked lost: %v", seen)
 	}
 
 	f.mu.Lock()
@@ -388,8 +476,19 @@ func TestALostGuestWhoseDropFailedIsStillOwned(t *testing.T) {
 		t.Fatal("the next sweep did not close it")
 	}
 
+	// THE DETACH'S OWN REMOVAL: the failed restore before it took off what it wrote.
+	before := len(f.allScripts())
+
 	h.Detach(t.Context(), guestKey)
-	scriptWith(t, f, "delete chain bridge billet_egress job_"+guestKey)
+
+	removed := false
+	for _, s := range f.allScripts()[before:] {
+		removed = removed || strings.Contains(s, "delete chain bridge billet_egress job_"+guestKey)
+	}
+
+	if !removed {
+		t.Fatal("its detach did not take its rules off")
+	}
 }
 
 // RULES WITH NO RECORD OF THEIR POLICY ARE LOST, closed whole and not served; THEIR JOB IS NOT ENDED
@@ -466,14 +565,22 @@ func TestAFailedAdoptionEndsAJobOnlyWhenItsRulesHadGone(t *testing.T) {
 	for _, c := range []struct {
 		name     string
 		denyHeld bool
-		ending   bool
-	}{{"rules gone", false, true}, {"rules in force", true, false}} {
+		// dispatched is the interface its rules dispatch, its record's or another.
+		dispatched string
+		ending     bool
+	}{
+		{"rules gone", false, guestTap, true},
+		{"rules in force", true, guestTap, false},
+		{"its interface no longer dispatched", true, "bt-9", true},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 
 			f := newFakeNft()
 			f.denyHeld = c.denyHeld
 			aFoundGuest(f, 0xb1e70009)
+			f.guests = `{"nftables":[{"map":{"elem":[["` + c.dispatched + `",{"jump":{"target":"job_` + guestKey +
+				`"}}]]}}]}`
 			closedTables(t, f, guestKey, guestTap)
 
 			h := aHost(t, f)
@@ -737,5 +844,352 @@ func TestALostWorkspaceIsNeverEnded(t *testing.T) {
 
 	if got := h.Ending(); len(got) != 0 {
 		t.Fatalf("Ending() = %v for a workspace", got)
+	}
+}
+
+// A LOST GUEST THAT HAS GONE WITH NO RECORD TO NAME IT GOES BACK TO WHAT WAS FOUND, its rules and its
+// interface still booked, for the proof found rules need (#1296): nothing is left with no owner.
+func TestALostGuestThatHasGoneWithNoRecordIsFoundAgain(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	f.denyHeld = true
+	aFoundGuest(f, 0xb1e70009)
+	closedTables(t, f, guestKey, guestTap)
+
+	h := aHost(t, f)
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if a := h.live[guestKey]; a == nil || !a.lost {
+		t.Fatalf("not lost: %+v", a)
+	}
+
+	h.Reconcile(t.Context(), map[string]bool{})
+
+	if f := h.foundOnStart[guestKey]; f == nil || f.lost {
+		t.Fatalf("a lost guest that has gone with no record is not found again: %+v", f)
+	}
+
+	if h.byIface[guestTap] != guestKey {
+		t.Fatalf("its interface is booked to %q", h.byIface[guestTap])
+	}
+}
+
+// A JOB OWED ITS END STAYS OWED ACROSS A RESTART (#1450): the next process serves it again, its rules
+// put back, and still names it, from the file beside its record; its removal takes the file.
+func TestAnOwedEndOutlivesTheProcess(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	if err := h.writeFile(aGuest(), listed(t, "example.com"), 0xb1e70005); err != nil {
+		t.Fatal(err)
+	}
+
+	failInstalls(f)
+	closedTables(t, f, guestKey, guestTap)
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if got := h.Ending(); !slices.Equal(got, []string{guestKey}) {
+		t.Fatalf("Ending() = %v", got)
+	}
+
+	h.Close()
+
+	f.mu.Lock()
+	f.refuse = nil
+	f.mu.Unlock()
+	aFoundGuest(f, 0xb1e70005)
+
+	next := NewHost(h.stateDir, h.log, WithRunner(f.run), WithExclusionFile(h.owner.path),
+		WithLinkProbe(func(string) (bool, error) { return true, nil }),
+		WithGateway(func(string) (netip.Prefix, error) { return netip.MustParsePrefix("127.0.0.1/8"), nil }),
+		WithLocalAddresses(func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix("10.9.0.5/24")}, nil }),
+		WithLinkRoutes(func() ([]netip.Prefix, error) { return nil, nil }),
+		WithConnectionForget(func(uint32) error { return nil }))
+	t.Cleanup(next.Close)
+	next.Prepare(t.Context())
+	next.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if a := next.live[guestKey]; a == nil || a.lost || a.fwd == nil {
+		t.Fatalf("the next process did not serve it: %+v", a)
+	}
+
+	if got := next.Ending(); !slices.Equal(got, []string{guestKey}) {
+		t.Fatalf("Ending() = %v in the next process, want its end still owed", got)
+	}
+
+	next.Detach(t.Context(), guestKey)
+
+	if next.endOwed(guestKey) {
+		t.Fatal("the owed end outlived its guest's removal")
+	}
+}
+
+// A SERVED JOB WHOSE OWN RULES ARE WHOLE IS NEVER ENDED FOR ANOTHER'S DAMAGE: closed while the host's
+// addresses cannot be read, since its tables are not whole, but its own path stands, so nothing says its
+// list was not in force.
+func TestAJobWhoseOwnPathIsWholeIsNotEnded(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := aHost(t, f)
+
+	var unreadable bool
+
+	h.locals = func() ([]netip.Prefix, error) {
+		if unreadable {
+			return nil, errors.New("netlink: dump interrupted")
+		}
+
+		return []netip.Prefix{netip.MustParsePrefix("10.9.0.5/24")}, nil
+	}
+	h.Prepare(t.Context())
+
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	mark := h.live[guestKey].mark
+
+	// ITS OWN PATH WHOLE, THE NAT TABLE GONE.
+	f.mu.Lock()
+	f.tableListing = func(call string) string {
+		if strings.Contains(call, "bridge billet_egress") {
+			return anEnforcingListing(call, mark)
+		}
+
+		if strings.Contains(call, "inet billet_egress_routed") {
+			return anEnforcingListing(call, mark)
+		}
+
+		return `{"nftables":[]}`
+	}
+	f.mu.Unlock()
+
+	unreadable = true
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if got := h.Ending(); len(got) != 0 {
+		t.Fatalf("Ending() = %v for a job whose own rules stood", got)
+	}
+}
+
+// A RECORD THAT NAMES NO LIST AND NO WHOLE BRIDGE GUEST NEVER OPENS ONE (#1450): a record whose fields are
+// missing reads as open and of no kind, and handing such a guest back would take off what kept it closed.
+func TestAnIncompleteRecordOpensNothing(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+	closedTables(t, f, guestKey, guestTap)
+
+	h := aHost(t, f)
+
+	if err := os.MkdirAll(h.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	data := `{"schema":1,"key":"` + guestKey + `"}`
+	if err := os.WriteFile(filepath.Join(h.stateDir, guestKey+recordSuffix), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if a := h.live[guestKey]; a == nil || !a.lost {
+		t.Fatalf("a guest with an incomplete record is not lost: %+v", a)
+	}
+
+	for _, s := range f.allScripts() {
+		if strings.Contains(s, "delete chain bridge billet_egress job_"+guestKey) {
+			t.Fatalf("its rules were handed back:\n%s", s)
+		}
+	}
+}
+
+// A BRIDGE RECORD FOUND ON A ROUTED DISPATCH IS NEVER SERVED THERE (#1450): a bridge port's frames never
+// reach the routed table, so its list there would refuse nothing.
+func TestABridgeRecordOnARoutedDispatchIsLost(t *testing.T) {
+	t.Parallel()
+
+	const veth = "bw-3"
+
+	f := newFakeNft()
+	f.routedGuests = `{"nftables":[{"map":{"elem":[["` + veth + `",{"jump":{"target":"job_` + guestKey + `"}}]]}}]}`
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+
+	h := aHost(t, f)
+	keepFile(t, h, aGuest(), listed(t, "example.com"))
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if a := h.live[guestKey]; a == nil || !a.lost {
+		t.Fatalf("a bridge record on a routed dispatch was served: %+v", a)
+	}
+
+	if closesWritten(f, bridgeTable, guestKey, guestTap) == 0 || closesWritten(f, routedTable, guestKey, veth) == 0 {
+		t.Fatal("not closed on its record's interface and its dispatch")
+	}
+}
+
+// A BRIDGE PORT'S CUT-OFF IS ONLY EVER A LIST'S: a guest found with one and no record, its deny chain
+// gone, is lost, never handed back open (#1450).
+func TestAPortsCutOffIsAListsEvidence(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+	f.ports = `{"nftables":[{"map":{"elem":[["` + guestTap + `",{"jump":{"target":"fwd_` + guestKey + `"}}]]}}]}`
+	closedTables(t, f, guestKey, guestTap)
+
+	h := aHost(t, f)
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if a := h.live[guestKey]; a == nil || !a.lost {
+		t.Fatalf("a listed bridge guest's rules with no record were not closed: %+v", a)
+	}
+}
+
+// A FAILED ADOPTION GIVES BACK THE MARK IT TOOK, so a guest retried at every sweep holds no more marks
+// than it did (#1450).
+func TestAFailedAdoptionGivesItsMarkBack(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	f.denyHeld = true
+	f.guests = `{"nftables":[{"map":{"elem":[["` + guestTap + `",{"jump":{"target":"job_` + guestKey + `"}}]]}}]}`
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+
+	h := aHost(t, f)
+	keepFile(t, h, aGuest(), listed(t, "example.com"))
+	h.Prepare(t.Context())
+	h.locals = func() ([]netip.Prefix, error) { return nil, errors.New("no addresses") }
+
+	held := func() int {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+
+		return len(h.slots)
+	}
+
+	before := held()
+
+	for range 3 {
+		h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+	}
+
+	if got := held(); got != before {
+		t.Fatalf("marks held: %d, want %d: each failed adoption kept the one it took", got, before)
+	}
+}
+
+// ONE INTERFACE THE KERNEL REFUSES NEVER KEEPS ANOTHER OPEN: each is closed in a transaction of its own.
+func TestALostGuestIsClosedOnEachInterfaceApart(t *testing.T) {
+	t.Parallel()
+
+	const veth = "bw-3"
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+	f.refuse = func(script string, _ []string) error {
+		if strings.Contains(script, `guests { "`+veth+`" : jump job_`) {
+			return errors.New("Error: Could not process rule: File exists")
+		}
+
+		return nil
+	}
+
+	h := aHost(t, f)
+	keepFile(t, h, Attachment{Key: guestKey, Interface: veth, Network: veth, Kind: Routed,
+		Gateway: netip.MustParsePrefix("10.236.0.1/30"), Upstream: netip.MustParseAddrPort("10.9.0.1:53")},
+		listed(t, "example.com"))
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if closesWritten(f, bridgeTable, guestKey, guestTap) == 0 {
+		t.Fatal("a refused interface kept the other open")
+	}
+}
+
+// A LOST GUEST WHOSE RECORD READS ONLY LATER IS CLOSED ON THE INTERFACE IT NAMES TOO, whether or not it can
+// then be served: a record a first loss could not read may name another interface than its rules did.
+func TestALostGuestIsClosedOnTheInterfaceItsRecordNamesOnceItReads(t *testing.T) {
+	t.Parallel()
+
+	const tap = "bt-2"
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+
+	h := aHost(t, f)
+	path := filepath.Join(h.stateDir, guestKey+recordSuffix)
+
+	if err := os.MkdirAll(h.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(path, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h.Prepare(t.Context())
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if a := h.live[guestKey]; a == nil || !a.lost {
+		t.Fatalf("not lost: %+v", a)
+	}
+
+	other := aGuest()
+	other.Interface = tap
+	keepFile(t, h, other, listed(t, "example.com"))
+	failInstalls(f)
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if closesWritten(f, bridgeTable, guestKey, tap) == 0 {
+		t.Fatal("not closed on the interface its record names")
+	}
+}
+
+// A GUEST THIS PROCESS CLOSED WHILE SERVING IT IS CLOSED AGAIN WHEN THE TABLES CANNOT BE LISTED: its drop is
+// all it may have, and nothing proves it is still there.
+func TestAGuestClosedWhileServedIsClosedAgainWhenNothingCanBeRead(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	f.mu.Lock()
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+	f.mu.Unlock()
+	failInstalls(f)
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	before := closesWritten(f, bridgeTable, guestKey, guestTap)
+	if before == 0 {
+		t.Fatal("not closed when its rules could not be written")
+	}
+
+	f.mu.Lock()
+	f.tableListing = nil
+	f.mu.Unlock()
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if closesWritten(f, bridgeTable, guestKey, guestTap) <= before {
+		t.Fatal("a guest closed while served was not closed again when nothing could be read")
 	}
 }

@@ -111,6 +111,21 @@ func TestNextInterruptionNamesAGuestOwedAnEndWithNoPool(t *testing.T) {
 	if asks < 3 {
 		t.Fatalf("asked %d times, want it asked again while nothing was owed", asks)
 	}
+
+	// A POOL BESIDE IT ASKS IT TOO, AND ONE THAT CANNOT BE READ KEEPS NOTHING FROM IT.
+	for _, disk := range []*markedDisk{{}, {err: errors.New("dmsetup: timed out")}} {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+
+		n, err := (&Provider{disk: disk, listForStops: list, endingForStops: func() []string {
+			return []string{"billet-a"}
+		}}).NextInterruption(ctx)
+
+		cancel()
+
+		if err != nil || n == nil || n.InstanceID != "ia" || n.Reason != lease.EgressUnrestoredReason {
+			t.Errorf("a pool answering %v with an end owed answered %+v, %v", disk.err, n, err)
+		}
+	}
 }
 
 // markedDisk is a root disk whose pool has marked some disks.
