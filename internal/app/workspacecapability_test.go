@@ -127,7 +127,7 @@ type refusingHost struct {
 	learns, held bool
 }
 
-func (r refusingHost) OwnAddress() (learns, refuses bool) { return r.learns, r.held }
+func (r refusingHost) OwnAddress() (bool, bool) { return r.learns, r.held }
 
 // A NODE SAYS IT REFUSES ITS OWN ADDRESS ONLY WHEN ITS PROVIDER HOLDS ONE (#1437), that it has
 // learned none while it learns one and holds none, and nothing at all when it learns none, so

@@ -305,7 +305,7 @@ func WithOwnAddresses(own *OwnAddresses) Option {
 
 // OwnAddress says whether this host learns its node's own public address (#1437), and whether
 // it holds one every workspace is refused.
-func (h *Host) OwnAddress() (learns, refuses bool) {
+func (h *Host) OwnAddress() (bool, bool) {
 	return h.own.Configured(), h.own.Refuses()
 }
 

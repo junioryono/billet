@@ -61,7 +61,11 @@ func (p *probeServer) count() int {
 
 // says is a probe answering body.
 func says(body string) func(w http.ResponseWriter, r *http.Request) {
-	return func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) }
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := io.WriteString(w, body); err != nil {
+			panic(err)
+		}
+	}
 }
 
 // ownAt is the node's own addresses kept at path, asked of p through billet's own client
@@ -74,7 +78,12 @@ func ownAt(t *testing.T, path string, p *probeServer, log *slog.Logger) *OwnAddr
 
 	roots := x509.NewCertPool()
 	roots.AddCert(p.srv.Certificate())
-	o.client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	tr, ok := o.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("the probe's client has no transport of its own")
+	}
+
+	tr.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	o.public = func(a netip.Addr) bool {
 		return a.Is4() && (netip.MustParsePrefix("203.0.113.0/24").Contains(a) ||
 			netip.MustParsePrefix("198.51.100.0/24").Contains(a))
@@ -149,7 +158,9 @@ func TestAProbeIsAnsweredOnlyByOnePublicAddress(t *testing.T) {
 		}, "answered HTTP 302"},
 		{"a failure", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = io.WriteString(w, "203.0.113.7")
+			if _, err := io.WriteString(w, "203.0.113.7"); err != nil {
+				panic(err)
+			}
 		}, "answered HTTP 503"},
 		{"an answer over its bound", says("203.0.113.7" + strings.Repeat(" ", maxOwnAddressBody)), "over 256 bytes"},
 		{"a private address", says("10.1.2.3"), "is not one"},
@@ -215,7 +226,9 @@ func TestAProbeTakesNoProxyAndNoPlainHTTP(t *testing.T) {
 	}
 
 	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, "203.0.113.7")
+		if _, err := io.WriteString(w, "203.0.113.7"); err != nil {
+			panic(err)
+		}
 	}))
 	t.Cleanup(plain.Close)
 

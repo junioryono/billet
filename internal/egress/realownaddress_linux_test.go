@@ -89,7 +89,9 @@ func TestRealEgressRefusesAWorkspaceItsNodesOwnAddress(t *testing.T) { //nolint:
 	// A PROBE THAT FAILS KEEPS THEM.
 	p.answer(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
-		_, _ = io.WriteString(w, "203.0.113.9")
+		if _, err := io.WriteString(w, "203.0.113.9"); err != nil {
+			panic(err)
+		}
 	})
 	h.Reconcile(t.Context(), running)
 	n.mustBeRefused(own, 443)

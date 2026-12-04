@@ -500,7 +500,7 @@ func (o *OwnAddresses) ask(ctx context.Context) (netip.Addr, error) {
 	ctx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.probe, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.probe, http.NoBody)
 	if err != nil || req.URL.Scheme != "https" {
 		return netip.Addr{}, fmt.Errorf("%w: its URL is not one billet asks", ErrOwnAddressUnknown)
 	}

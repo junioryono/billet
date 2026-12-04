@@ -229,7 +229,7 @@ func (p *Provider) EgressHost() *egress.Host { return p.egress }
 
 // OwnAddress says whether this node learns its own public address and whether it holds one
 // it refuses to every workspace (#1437): its egress host's, and neither without one.
-func (p *Provider) OwnAddress() (learns, refuses bool) {
+func (p *Provider) OwnAddress() (bool, bool) {
 	if p.egress == nil {
 		return false, false
 	}
