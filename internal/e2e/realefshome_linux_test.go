@@ -538,7 +538,7 @@ func restartNodeUnderAWriter(t *testing.T, s *stack, env realWorkspaceHost, sh *
 	stoppedAt := time.Now()
 
 	// NOTHING LISTENS at the gateway now, and the writer stalls.
-	if out, status := sh.run(t, "timeout 5 bash -c '</dev/tcp/"+gateway+"/2049' && echo open || echo closed"); out !=
+	if out, status := sh.run(t, "timeout 5 bash -c '</dev/tcp/"+gateway+"/2049' 2>/dev/null && echo open || echo closed"); out !=
 		"closed" {
 		t.Fatalf("with no node process the gateway's port 2049 answers: %q (%s)", out, status)
 	}
