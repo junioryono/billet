@@ -1055,8 +1055,9 @@ func TestAGuestsConnectionsGoWhenItsResolverDoes(t *testing.T) {
 	h.Prepare(t.Context())
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
-	if !slices.Equal(f.forgotten, []uint32{0xb1e70009}) {
-		t.Fatalf("forgot %v after a new resolver, want the adopted guest's", f.forgotten)
+	// BEFORE ITS RULES OPEN IT AND AGAIN ONCE THEY ARE IN (#1450), and no other guest's.
+	if !slices.Equal(f.forgotten, []uint32{0xb1e70009, 0xb1e70009}) {
+		t.Fatalf("forgot %v after a new resolver, want the adopted guest's, before and after", f.forgotten)
 	}
 }
 

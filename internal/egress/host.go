@@ -3805,6 +3805,10 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) erro
 		return fail("install the rules of", err)
 	}
 
+	// AND AGAIN ONCE THEY ARE IN: a query between the two can have made a translation to the old port
+	// under a redirect an earlier process left.
+	h.forgetFlows(guest)
+
 	guest.fwd.serve(ctx)
 
 	// A WORKSPACE SERVED ON A NAME IT WAS CLOSED ON AS A BRIDGE PORT is no bridge port: that refusal at

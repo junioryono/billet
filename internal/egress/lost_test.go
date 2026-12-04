@@ -1979,12 +1979,12 @@ func TestAnAdoptionForgetsConnectionsBeforeItOpens(t *testing.T) {
 	keepFile(t, h, aGuest(), listed(t, "example.com"))
 	h.Prepare(t.Context())
 
-	var forgotBeforeInstall bool
+	forgottenAt := -1
 
 	f.mu.Lock()
 	f.onScript = func(script string) {
-		if strings.Contains(script, "redirect to :") {
-			forgotBeforeInstall = slices.Contains(f.forgotten, uint32(0xb1e70009))
+		if strings.Contains(script, "redirect to :") && forgottenAt < 0 {
+			forgottenAt = len(f.forgotten)
 		}
 	}
 	f.mu.Unlock()
@@ -1994,7 +1994,12 @@ func TestAnAdoptionForgetsConnectionsBeforeItOpens(t *testing.T) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if !forgotBeforeInstall {
+	if forgottenAt < 0 || !slices.Contains(f.forgotten[:forgottenAt], uint32(0xb1e70009)) {
 		t.Fatal("its rules went in before its old connections were deleted")
+	}
+
+	// AND AGAIN AFTER: a query between the two can have made a translation under an old redirect.
+	if !slices.Contains(f.forgotten[forgottenAt:], uint32(0xb1e70009)) {
+		t.Fatal("connections made while its rules went in were not deleted")
 	}
 }
