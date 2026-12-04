@@ -1536,6 +1536,8 @@ func checkGoldenBuild(spec provider.Spec) error {
 		return refuse("a terminal")
 	case spec.Egress != nil && spec.Application == nil:
 		return refuse("a network policy")
+	case spec.Application != nil && spec.Application.BuildTimeout < time.Second:
+		return fmt.Errorf("firecracker: %s is an application's golden build naming no build.timeout", spec.Name)
 	case spec.Application != nil && !spec.Egress.Listed():
 		// AN APPLICATION'S BUILD RUNS ITS REPOSITORY'S CODE, so only on a listed network
 		// (#518): its tap's rules leave nothing in the guest, whose resolver is the host's on
@@ -1756,6 +1758,9 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 			billet["golden-repository"] = a.Repository
 			billet["golden-commit"] = a.Commit
 			billet["golden-digest"] = a.Digest
+			// ITS BUILD.TIMEOUT, in whole seconds rounded up, which bounds the build and its wait
+			// for its token before the guest has read the declaration that says it.
+			billet["golden-build-timeout"] = strconv.FormatInt(int64((a.BuildTimeout+time.Second-1)/time.Second), 10)
 		}
 
 		return map[string]any{

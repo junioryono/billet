@@ -31,7 +31,8 @@ var buildTokenExpiry = time.Date(2026, 12, 3, 18, 0, 0, 0, time.UTC)
 func anApplicationBuild() provider.Spec {
 	spec := aGoldenBuild()
 	spec.Application = &provider.GoldenApplication{Declaration: `{"version":1,"marker":"DECLARATION-MARKER"}`,
-		Commit: appCommit, Digest: appDigest, Repository: "acme/widgets", RepositoryID: appRepoID}
+		Commit: appCommit, Digest: appDigest, Repository: "acme/widgets", RepositoryID: appRepoID,
+		BuildTimeout: 20 * time.Minute}
 
 	// ITS BUILD'S NETWORK, listed: GitHub's runner endpoints and what its declaration names.
 	policy, err := egress.Compile([]string{"registry.npmjs.org"})
@@ -68,6 +69,9 @@ func TestAnApplicationsBuildRunsOnlyListed(t *testing.T) {
 	plain := aGoldenBuild()
 	plain.Egress = anApplicationBuild().Egress
 
+	untimed := anApplicationBuild()
+	untimed.Application.BuildTimeout = 0
+
 	for name, c := range map[string]struct {
 		spec provider.Spec
 		says string
@@ -75,6 +79,7 @@ func TestAnApplicationsBuildRunsOnlyListed(t *testing.T) {
 		"an application's build with no network": {unlisted, "runs only on a listed network"},
 		"an application's build on an open one":  {open, "runs only on a listed network"},
 		"a golden of its image alone, listed":    {plain, "a network policy"},
+		"an application's build with no timeout": {untimed, "no build.timeout"},
 	} {
 		if err := checkGoldenBuild(c.spec); err == nil || !strings.Contains(err.Error(), c.says) {
 			t.Errorf("%s: checkGoldenBuild = %v, want it refused saying %q", name, err, c.says)
@@ -165,7 +170,7 @@ func TestAnApplicationsBuildIsToldWhatNamesIt(t *testing.T) {
 
 	wantKeys := map[string]any{"contract": GuestContract, "runner-name": anApplicationBuild().Name,
 		"hold-for-capture": "1", "golden-application": "1", "golden-repository": "acme/widgets",
-		"golden-commit": appCommit, "golden-digest": appDigest}
+		"golden-commit": appCommit, "golden-digest": appDigest, "golden-build-timeout": "1200"}
 
 	if len(named) != 1 || !maps.Equal(named[0], wantKeys) {
 		t.Errorf("the build's metadata is %v, want exactly %v", named, wantKeys)
@@ -638,4 +643,28 @@ func paused(v *fakeVMM) bool {
 	}
 
 	return false
+}
+
+// A BUILD'S TIMEOUT REACHES ITS GUEST IN WHOLE SECONDS, ROUNDED UP (#518): a guest told less
+// than its declaration says would give up early.
+func TestABuildsTimeoutIsRoundedUpForItsGuest(t *testing.T) {
+	t.Parallel()
+
+	for timeout, want := range map[time.Duration]string{
+		20 * time.Minute:                   "1200",
+		time.Minute + 500*time.Millisecond: "61",
+		time.Minute + time.Nanosecond:      "61",
+	} {
+		spec := anApplicationBuild()
+		spec.Application.BuildTimeout = timeout
+
+		doc, err := metadata(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got := billetMetadata(t, doc)["golden-build-timeout"]; got != want {
+			t.Errorf("a build.timeout of %s reaches the guest as %v, want %s", timeout, got, want)
+		}
+	}
 }

@@ -15,8 +15,10 @@ import (
 // A GOLDEN BUILD'S AGENT READS NOTHING PER-LEASE UNTIL ITS HOLD IS RELEASED (#508), and
 // then reads it from a fresh token and a contract read again, since a released guest is
 // a fork whose metadata service is a new VMM's. A hold that ends any other way runs
-// nothing; a guest told nothing about a hold never holds. The block is executed against
-// a fetch, a token, a contract check and a billet that record what they were asked.
+// nothing; a guest told nothing about a hold never holds. An application's build (#518)
+// builds before it holds and holds as one whatever became of the build; a key about it
+// that could not be read holds as one, building nothing. The block is executed against a
+// fetch, a token, a contract check and a billet that record what they were asked.
 func TestTheAgentReadsNothingPerLeaseUntilItsHoldIsReleased(t *testing.T) {
 	t.Parallel()
 
@@ -28,17 +30,39 @@ func TestTheAgentReadsNothingPerLeaseUntilItsHoldIsReleased(t *testing.T) {
 		// "?" for a read that got no answer.
 		hold     string
 		holdExit int
-		want     []string
-		wantExit int
+		// app is what the metadata says for golden-application, as hold is; keysUnread
+		// leaves the build's own keys unanswered; goldenExit is the build's exit status.
+		app        string
+		keysUnread bool
+		goldenExit int
+		want       []string
+		wantExit   int
 	}{
-		{"a released golden build", "1", 0,
-			[]string{"fetch hold-for-capture", "billet guest hold", "mint until-answered", "contract until-read",
-				"after"}, 0},
-		{"a hold that ends without a release", "1", 1,
-			[]string{"fetch hold-for-capture", "billet guest hold"}, 1},
-		{"a job's guest", "", 0, []string{"fetch hold-for-capture", "after"}, 0},
-		{"a value that is not 1", "yes", 0, []string{"fetch hold-for-capture", "after"}, 0},
-		{"a key that could not be read", "?", 0, []string{"fetch hold-for-capture"}, 1},
+		{name: "a released golden build", hold: "1",
+			want: []string{"fetch hold-for-capture", "fetch golden-application", "billet guest hold",
+				"mint until-answered", "contract until-read", "after"}},
+		{name: "a hold that ends without a release", hold: "1", holdExit: 1,
+			want: []string{"fetch hold-for-capture", "fetch golden-application", "billet guest hold"}, wantExit: 1},
+		{name: "a job's guest", want: []string{"fetch hold-for-capture", "after"}},
+		{name: "a value that is not 1", hold: "yes", want: []string{"fetch hold-for-capture", "after"}},
+		{name: "a key that could not be read", hold: "?", want: []string{"fetch hold-for-capture"}, wantExit: 1},
+		{name: "an application's build", hold: "1", app: "1",
+			want: append(appReads(), "billet guest golden build --repository acme/web --commit "+holdCommit+
+				" --digest "+holdDigest+" --timeout 1200", "billet guest hold --application",
+				"mint until-answered", "contract until-read", "after")},
+		{name: "an application's build that recorded nothing", hold: "1", app: "1", goldenExit: 1,
+			want: append(appReads(), "billet guest golden build --repository acme/web --commit "+holdCommit+
+				" --digest "+holdDigest+" --timeout 1200", "billet guest hold --application --unrecorded",
+				"mint until-answered", "contract until-read", "after")},
+		{name: "an application's build whose keys could not be read", hold: "1", app: "1", keysUnread: true,
+			want: append(appReads(), nothingToBuild, "billet guest hold --application", "mint until-answered",
+				"contract until-read", "after")},
+		{name: "a build whose application reads anything but 1", hold: "1", app: "yes",
+			want: []string{"fetch hold-for-capture", "fetch golden-application", nothingToBuild,
+				"billet guest hold --application", "mint until-answered", "contract until-read", "after"}},
+		{name: "a build whose application could not be read", hold: "1", app: "?",
+			want: []string{"fetch hold-for-capture", "fetch golden-application", nothingToBuild,
+				"billet guest hold --application", "mint until-answered", "contract until-read", "after"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -48,7 +72,8 @@ func TestTheAgentReadsNothingPerLeaseUntilItsHoldIsReleased(t *testing.T) {
 			billet := filepath.Join(dir, "billet")
 
 			if err := forkSafeWriteFile(billet, []byte("#!/bin/bash\necho \"billet $*\" >>\""+calls+
-				"\"\nexit \"$HOLD_EXIT\"\n"), 0o755); err != nil {
+				"\"\nif [ \"$2\" = golden ]; then exit \"$GOLDEN_EXIT\"; fi\nexit \"$HOLD_EXIT\"\n"),
+				0o755); err != nil {
 				t.Fatal(err)
 			}
 
@@ -64,7 +89,23 @@ fetch() {
 		printf '%s' "$HOLD"
 		return 0
 	fi
-	return 3
+	if [ "$1" = golden-application ] && [ "$APP" = "?" ]; then
+		return 1
+	fi
+	if [ "$1" = golden-application ] && [ -n "$APP" ]; then
+		printf '%s' "$APP"
+		return 0
+	fi
+	case "$1" in golden-repository|golden-commit|golden-digest|golden-build-timeout)
+		if [ "$KEYS_UNREAD" = 1 ]; then return 1; fi
+	esac
+	case "$1" in
+	golden-repository) printf 'acme/web' ;;
+	golden-commit) printf '%s' "$COMMIT" ;;
+	golden-digest) printf '%s' "$DIGEST" ;;
+	golden-build-timeout) printf '1200' ;;
+	*) return 3 ;;
+	esac
 }
 mint_token() { echo "mint $*" >>"$CALLS"; }
 check_contract() { echo "contract $*" >>"$CALLS"; }
@@ -74,7 +115,9 @@ echo after >>"$CALLS"
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "HOLD="+tc.hold,
-				"HOLD_EXIT="+map[int]string{0: "0", 1: "1"}[tc.holdExit], "GUEST_BILLET="+billet)
+				"HOLD_EXIT="+strconv.Itoa(tc.holdExit), "GUEST_BILLET="+billet, "APP="+tc.app,
+				"KEYS_UNREAD="+map[bool]string{false: "0", true: "1"}[tc.keysUnread],
+				"GOLDEN_EXIT="+strconv.Itoa(tc.goldenExit), "COMMIT="+holdCommit, "DIGEST="+holdDigest)
 
 			out, err := cmd.CombinedOutput()
 
@@ -99,6 +142,20 @@ echo after >>"$CALLS"
 			}
 		})
 	}
+}
+
+const (
+	holdCommit = "0123456789abcdef0123456789abcdef01234567"
+	holdDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+)
+
+// nothingToBuild is the build run with nothing to build, which records it unfit.
+const nothingToBuild = "billet guest golden build --repository  --commit  --digest  --timeout "
+
+// appReads is what an application's build reads before it builds.
+func appReads() []string {
+	return []string{"fetch hold-for-capture", "fetch golden-application", "fetch golden-repository",
+		"fetch golden-commit", "fetch golden-digest", "fetch golden-build-timeout"}
 }
 
 // EVERYTHING PER-LEASE COMES AFTER THE HOLD, AND DOCKER AFTER THE MIRRORS: a golden is
