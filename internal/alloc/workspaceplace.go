@@ -125,8 +125,8 @@ func suspensionSealable(ctx context.Context, tx querier) error {
 
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return fmt.Errorf("%w: this deployment has no sealing key to seal a suspension under; make one with "+
-			"billet sealing key init", ErrWorkspaceRefused)
+		return fmt.Errorf("%w: %w: this deployment has no sealing key to seal a suspension under; make one with "+
+			"billet sealing key init", ErrWorkspaceRefused, ErrNoSealingKey)
 	case err != nil:
 		return fmt.Errorf("alloc: read the current sealing key: %w", err)
 	}
