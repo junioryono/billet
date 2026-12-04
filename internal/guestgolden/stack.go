@@ -1,0 +1,403 @@
+package guestgolden
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/goldenspec"
+	"github.com/junioryono/billet/internal/guesthold"
+)
+
+// StackPath is where a build's guest records the warm stack its golden carries: root's
+// alone, read by the barrier of every fork of it.
+const StackPath = "/var/lib/billet/golden-stack.json"
+
+// stackPoll is how often the build looks at its stack while it waits for it.
+const stackPoll = time.Second
+
+// Container is one container dockerd holds, as the build judges it: what compose labelled
+// it, its state, and what its host configuration gives it of the guest.
+type Container struct {
+	ID string
+	// Project and Service are its compose labels, empty for a container compose did not
+	// make.
+	Project, Service string
+	// State is docker's (running, exited, ...), ExitCode an exited one's, and Health its
+	// own healthcheck's status, empty for one with none.
+	State    string
+	ExitCode int
+	Health   string
+	// Privileged, the host namespaces it shares, the capabilities added and the devices it
+	// is given: what a warm container may have none of.
+	Privileged  bool
+	HostPID     bool
+	HostIPC     bool
+	HostNetwork bool
+	CapAdd      []string
+	Devices     int
+	// Mounts is every mount's type: a warm container's are named volumes alone.
+	Mounts []string
+}
+
+// Docker is the build's dockerd and the application's compose project, each a call a
+// test answers without one.
+type Docker interface {
+	// Start starts dockerd, its containers kept across a restart (live-restore).
+	Start(ctx context.Context) error
+	// Services is every service the compose project names, as compose reads it.
+	Services(ctx context.Context) ([]string, error)
+	// Up builds, pulls and starts every service.
+	Up(ctx context.Context) error
+	// Containers is every container dockerd holds, whoever made it: an error is
+	// could-not-tell, never none.
+	Containers(ctx context.Context) ([]Container, error)
+	// Remove stops and removes the named services' containers.
+	Remove(ctx context.Context, services []string) error
+}
+
+// StackSteps is what bringing the stack up does in the guest, each a function so a test runs
+// it without one.
+type StackSteps struct {
+	// Checkout writes the commit into the checkout, offline (guestclone.CheckoutCommit).
+	Checkout func(ctx context.Context, checkout, commit string) error
+	Docker   Docker
+	// Probe judges one http or tcp health check once, on the guest's loopback.
+	Probe func(ctx context.Context, h goldenspec.Health) bool
+	// WarmUp runs the declaration's warm-up in the checkout as the workspace account.
+	WarmUp func(ctx context.Context, argv []string, checkout string) error
+	// Empty removes everything under the checkout (guestclone.EmptyCheckout).
+	Empty func(checkout string) error
+	// Record records the warm stack the golden carries.
+	Record func(StackRecord) error
+	// Poll is how often the build looks at its stack while it waits; zero is stackPoll.
+	Poll time.Duration
+}
+
+func (s StackSteps) poll() time.Duration {
+	if s.Poll > 0 {
+		return s.Poll
+	}
+
+	return stackPoll
+}
+
+// StackRecord is the warm stack a golden carries, as its build left it: the compose project,
+// and each warm service by its containers and whether its process is kept across a fork.
+type StackRecord struct {
+	Project  string                  `json:"project"`
+	Services map[string]StackService `json:"services"`
+}
+
+// StackService is one warm service of a StackRecord.
+type StackService struct {
+	Containers  []string `json:"containers"`
+	KeepProcess bool     `json:"keep_process,omitempty"`
+}
+
+// bringUp brings the declared stack up in the guest and leaves the golden its warm part: the
+// commit checked out, every compose service classified and healthy, the warm-up run, the
+// checkout services removed, every container left judged, and the checkout emptied. It
+// answers the build's reason, or nothing once the stack is the golden's.
+//
+// ONCE COMPOSE RUNS, THE GUEST'S ROOT IS THE REPOSITORY'S: what is judged here (the classes,
+// the containers' privileges and mounts) catches a declaration's mistakes, not malice. What
+// holds against malice is the node's side: the build's listed network, its token proved dead
+// before any capture, and a fork's barrier.
+func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string, s StackSteps) string {
+	if s.Docker == nil || s.Checkout == nil || s.Probe == nil || s.WarmUp == nil || s.Empty == nil ||
+		s.Record == nil {
+		return guesthold.RefusedBuild
+	}
+
+	if err := s.Checkout(ctx, checkout, commit); err != nil {
+		return failure(ctx, guesthold.RefusedBuild)
+	}
+
+	if err := s.Docker.Start(ctx); err != nil {
+		return failure(ctx, guesthold.RefusedBuild)
+	}
+
+	// EVERY SERVICE COMPOSE NAMES IS CLASSED, AND EVERY ONE CLASSED IS COMPOSE'S: a service
+	// billet cannot class refuses the golden.
+	named, err := s.Docker.Services(ctx)
+	if err != nil {
+		return failure(ctx, guesthold.RefusedBuild)
+	}
+
+	slices.Sort(named)
+
+	if !slices.Equal(slices.Compact(named), spec.ServiceNames()) {
+		return guesthold.RefusedUnclassified
+	}
+
+	if err := s.Docker.Up(ctx); err != nil {
+		return failure(ctx, guesthold.RefusedBuild)
+	}
+
+	if why := awaitHealthy(ctx, spec, spec.ServiceNames(), s); why != "" {
+		return why
+	}
+
+	if len(spec.Build.WarmUp) > 0 {
+		if err := s.WarmUp(ctx, spec.Build.WarmUp, checkout); err != nil {
+			return failure(ctx, guesthold.RefusedBuild)
+		}
+
+		// STILL HEALTHY AFTER IT: a warm-up that broke a warm service leaves no golden.
+		if why := awaitHealthy(ctx, spec, spec.WarmServices(), s); why != "" {
+			return why
+		}
+	}
+
+	if why := removeCheckoutServices(ctx, spec, s); why != "" {
+		return why
+	}
+
+	// EVERY CONTAINER DOCKERD HOLDS, judged last, whoever made it: the warm-up may have run
+	// anything.
+	containers, err := s.Docker.Containers(ctx)
+	if err != nil {
+		return failure(ctx, guesthold.RefusedBuild)
+	}
+
+	record, why := judge(spec, containers)
+	if why != "" {
+		return why
+	}
+
+	if err := s.Empty(checkout); err != nil {
+		return failure(ctx, guesthold.RefusedBuild)
+	}
+
+	if err := s.Record(record); err != nil {
+		return failure(ctx, guesthold.RefusedBuild)
+	}
+
+	return ""
+}
+
+// failure is why a step that failed failed: its bound, when the build's ended, else why.
+func failure(ctx context.Context, why string) string {
+	if ctx.Err() != nil {
+		return guesthold.RefusedTimedOut
+	}
+
+	return why
+}
+
+// awaitHealthy waits for every service named to be healthy as the declaration judges it,
+// within the build's bound: unfit as unhealthy for a one-shot that exited otherwise, or a
+// service gone, and as timed out for one never healthy before the bound.
+func awaitHealthy(ctx context.Context, spec goldenspec.Spec, names []string, s StackSteps) string {
+	for {
+		containers, err := s.Docker.Containers(ctx)
+		if err == nil {
+			healthy, why := judgeHealth(ctx, spec, names, containers, s)
+			if why != "" {
+				return why
+			}
+
+			if healthy {
+				return ""
+			}
+		}
+
+		pause := time.NewTimer(s.poll())
+
+		select {
+		case <-ctx.Done():
+			pause.Stop()
+
+			return guesthold.RefusedTimedOut
+		case <-pause.C:
+		}
+	}
+}
+
+// judgeHealth reports whether every service named is healthy now, or why one never will be.
+func judgeHealth(ctx context.Context, spec goldenspec.Spec, names []string, containers []Container,
+	s StackSteps,
+) (bool, string) {
+	all := true
+
+	for _, name := range names {
+		svc := spec.Services[name]
+
+		var own []Container
+
+		for _, c := range containers {
+			if c.Project == spec.Compose.Project && c.Service == name {
+				own = append(own, c)
+			}
+		}
+
+		switch kind := svc.Health.Kind; {
+		case kind == goldenspec.HealthNone:
+			continue
+		case len(own) == 0:
+			all = false
+		case kind == goldenspec.HealthExited:
+			for _, c := range own {
+				switch {
+				case c.State == "exited" && c.ExitCode == svc.Health.Code:
+				case c.State == "exited" || c.State == "dead":
+					return false, guesthold.RefusedUnhealthy
+				default:
+					all = false
+				}
+			}
+		case kind == goldenspec.HealthCompose:
+			for _, c := range own {
+				switch {
+				case c.State != "running" && c.State != "created" && c.State != "restarting":
+					return false, guesthold.RefusedUnhealthy
+				case c.Health != "healthy":
+					all = false
+				}
+			}
+		default:
+			for _, c := range own {
+				if c.State == "exited" || c.State == "dead" {
+					return false, guesthold.RefusedUnhealthy
+				}
+			}
+
+			if !s.Probe(ctx, svc.Health) {
+				all = false
+			}
+		}
+	}
+
+	return all, ""
+}
+
+// removeCheckoutServices stops and removes every checkout service's containers, and waits for
+// dockerd to hold none of them.
+func removeCheckoutServices(ctx context.Context, spec goldenspec.Spec, s StackSteps) string {
+	services := spec.CheckoutServices()
+	if len(services) == 0 {
+		return ""
+	}
+
+	if err := s.Docker.Remove(ctx, services); err != nil {
+		return failure(ctx, guesthold.RefusedBuild)
+	}
+
+	for {
+		containers, err := s.Docker.Containers(ctx)
+		if err == nil && !slices.ContainsFunc(containers, func(c Container) bool {
+			return c.Project == spec.Compose.Project && slices.Contains(services, c.Service)
+		}) {
+			return ""
+		}
+
+		pause := time.NewTimer(s.poll())
+
+		select {
+		case <-ctx.Done():
+			pause.Stop()
+
+			return guesthold.RefusedTimedOut
+		case <-pause.C:
+		}
+	}
+}
+
+// judge holds every container dockerd holds to what a golden may carry: each one of the
+// declared project's warm services, running, given nothing of the guest's (no privilege, no
+// host namespace, no capability added, no device) and holding named volumes alone; and every
+// warm service has one. It answers the warm stack, or why the golden is unfit: a container
+// billet cannot class (unclassified), or a warm one holding what it may not (warm).
+func judge(spec goldenspec.Spec, containers []Container) (StackRecord, string) {
+	record := StackRecord{Project: spec.Compose.Project, Services: map[string]StackService{}}
+
+	for _, c := range containers {
+		svc, declared := spec.Services[c.Service]
+		if c.Project != spec.Compose.Project || !declared || svc.Class != goldenspec.ClassWarm {
+			return StackRecord{}, guesthold.RefusedUnclassified
+		}
+
+		if c.State != "running" || c.Privileged || c.HostPID || c.HostIPC || c.HostNetwork || len(c.CapAdd) > 0 ||
+			c.Devices > 0 || slices.ContainsFunc(c.Mounts, func(m string) bool { return m != "volume" }) {
+			return StackRecord{}, guesthold.RefusedWarm
+		}
+
+		entry := record.Services[c.Service]
+		entry.Containers = append(entry.Containers, c.ID)
+		entry.KeepProcess = svc.KeepProcess
+		record.Services[c.Service] = entry
+	}
+
+	for _, name := range spec.WarmServices() {
+		if _, ok := record.Services[name]; !ok {
+			return StackRecord{}, guesthold.RefusedUnhealthy
+		}
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(record.Services)) {
+		entry := record.Services[name]
+		slices.Sort(entry.Containers)
+		record.Services[name] = entry
+	}
+
+	return record, ""
+}
+
+// Check refuses a record no build leaves: a project, and every warm service by at least one
+// container named whole.
+func (r StackRecord) Check() error {
+	if r.Project == "" || len(r.Services) == 0 {
+		return errors.New("guestgolden: a stack record names no project or no warm service")
+	}
+
+	for name, s := range r.Services {
+		if name == "" || len(s.Containers) == 0 {
+			return errors.New("guestgolden: a stack record names a service with no container")
+		}
+
+		for _, id := range s.Containers {
+			if len(id) != 64 || strings.Trim(id, "0123456789abcdef") != "" {
+				return fmt.Errorf("guestgolden: a stack record names a container by no whole id")
+			}
+		}
+	}
+
+	return nil
+}
+
+// WriteStack records r at path, root's alone, whole or not at all.
+func WriteStack(path string, r StackRecord) error {
+	if err := r.Check(); err != nil {
+		return err
+	}
+
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(path)
+	if err := (durablefile.Installer{}).MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("guestgolden: make the stack record's directory: %w", err)
+	}
+
+	_, err = durablefile.Installer{}.Install(dir, filepath.Base(path), 0o600, func(w io.Writer) error {
+		_, err := w.Write(raw)
+
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("guestgolden: record the stack: %w", err)
+	}
+
+	return nil
+}

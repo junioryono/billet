@@ -157,6 +157,8 @@ type Steps struct {
 	Now func() time.Time
 	// Poll is how often the wait looks for the token; zero is tokenPoll.
 	Poll time.Duration
+	// Stack brings the declared stack up once the token is gone; a build given none is unfit.
+	Stack StackSteps
 }
 
 func (s Steps) now() time.Time {
@@ -236,12 +238,17 @@ func Build(ctx context.Context, req Request, checkout string, steps Steps) Outco
 		return Outcome{State: Failed, Reason: guesthold.RefusedBuild, Commit: commit, Digest: digest}
 	}
 
-	if _, err := goldenspec.Parse(raw); err != nil {
+	spec, err := goldenspec.Parse(raw)
+	if err != nil {
 		return Outcome{State: Failed, Reason: guesthold.RefusedBuild, Commit: commit, Digest: digest}
 	}
 
-	// NO STACK IS BROUGHT UP BY THIS RELEASE (#518's next part): a build that reached here is
-	// still unfit, so no golden of it is captured.
+	if why := bringUp(ctx, spec, checkout, commit, steps.Stack); why != "" {
+		return Outcome{State: Failed, Reason: why, Commit: commit, Digest: digest}
+	}
+
+	// NOT YET BUILT: the barrier does not yet carry a warm stack across a fork (#518's next
+	// part), so a build whose stack came up is still unfit, and no golden of it is captured.
 	return Outcome{State: Failed, Reason: guesthold.RefusedBuild, Commit: commit, Digest: digest}
 }
 
