@@ -227,7 +227,9 @@ func TestABuildsTokenIsHeldOnceItsReceiverTookOne(t *testing.T) {
 		return guestsecrets.TokenAnswer{Outcome: guestsecrets.TokenRefused, Reason: guestsecrets.TokenReasonRules}
 	}, &taken)
 
-	if refuse(nil); taken.Load() {
+	refuse(nil)
+
+	if taken.Load() {
 		t.Error("a token the receiver refused marked the build's token held")
 	}
 
@@ -235,7 +237,9 @@ func TestABuildsTokenIsHeldOnceItsReceiverTookOne(t *testing.T) {
 		return guestsecrets.TokenAnswer{Outcome: guestsecrets.Held}
 	}, &taken)
 
-	if hold(nil); !taken.Load() {
+	hold(nil)
+
+	if !taken.Load() {
 		t.Error("a token the receiver held left the build's token not held")
 	}
 }
