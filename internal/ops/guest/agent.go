@@ -96,7 +96,7 @@ func agent(ctx context.Context, env cli.Env, args []string) error {
 		case "serve":
 			return agentServe(ctx, env, args[1:])
 		case "exec":
-			return agentExec(env, args[1:], runAgent(env), rootOnly)
+			return agentExec(ctx, env, args[1:], runAgent(env), rootOnly)
 		case "supervise":
 			return agentSupervise(ctx, env, args[1:])
 		}
@@ -381,9 +381,6 @@ type agentRequest struct {
 	// Prompt and PermissionMode are a scheduled run's task (#1321), the owner's words.
 	Prompt         string `json:"prompt,omitempty"`
 	PermissionMode string `json:"permission_mode,omitempty"`
-	// BeganHere is the supervisor's resume of a conversation this guest's own start began
-	// (#1391), which a resume that ends at once begins under its id instead.
-	BeganHere bool `json:"began_here,omitempty"`
 }
 
 // maxAgentRequest bounds a request's file: a prompt as JSON writes it, and the rest.
@@ -401,7 +398,7 @@ func readAgentRequest(path string, c *agentStartConfig) error {
 	}
 
 	c.checkout, c.name, c.conversation, c.resume, c.home = req.Checkout, req.Name, req.Conversation, req.Resume, req.Home
-	c.prompt, c.permissionMode, c.beganHere = req.Prompt, req.PermissionMode, req.BeganHere
+	c.prompt, c.permissionMode = req.Prompt, req.PermissionMode
 
 	return nil
 }
@@ -478,6 +475,8 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	fs.StringVar(&c.attempt, "attempt", defaultAgentAttempt, "where the attempt that runs now is recorded, root's")
 	fs.StringVar(&c.promptFile, "prompt-file", defaultAgentPrompt,
 		"where a scheduled run's prompt is left for the agent's command, root's")
+	restart := fs.String("restart", "", "the restart the agent's supervisor asks, root's: a resume of its "+
+		"conversation, only while the attempt it names is the one recorded")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
@@ -575,9 +574,23 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("hold %s to 0700: %w", c.state, err)
 	}
 
+	// A SUPERVISOR'S RESTART (#1391), its unit's reload: only of the attempt it judged ended,
+	// still the one recorded under this lock, so a start that replaced it meanwhile is never
+	// undone; and a resume of its conversation, never asked its prompt again.
+	if *restart != "" {
+		if err := c.asRestart(*restart, rootOnly); err != nil {
+			return err
+		}
+	}
+
 	if running, err := agentRunning(ctx, c, account, environment); err != nil || running {
 		if running {
 			_, _ = fmt.Fprintln(env.Stdout, "the agent's session is already running")
+
+			// A RESTART THAT FOUND A SESSION started nothing: its supervisor is told so.
+			if *restart != "" {
+				return errors.New("the agent's session is still there, so its restart started nothing")
+			}
 		}
 
 		return err
@@ -615,15 +628,17 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// EVERY ATTEMPT AN IDENTITY OF ITS OWN, the resume startAndWatch makes of a begin that
 	// ended as well as the first: its hooks record only under it, and the state service
 	// answers only a record of the attempt that runs now.
-	if err := startAndWatch(c, func(c agentStartConfig) error {
+	if err := startAndWatch(c, func(c agentStartConfig) (string, error) {
 		attempt, err := beginAttempt(ctx, c, env.Stderr)
 		if err != nil {
-			return err
+			return "", err
 		}
 
-		return startAgentSession(ctx, c, account, environment, attempt)
+		return attempt.id, startAgentSession(ctx, c, account, environment, attempt)
 	}, func(c agentStartConfig) (bool, error) {
 		return agentStaysUp(ctx, c, account, environment)
+	}, func(attempt string) (agentExit, error) {
+		return readAgentExit(c.state, attempt)
 	}, env.Stderr); err != nil {
 		return err
 	}
@@ -851,44 +866,81 @@ func within(path, dir string) (bool, error) {
 // agentLockPoll is how often a start held back by another asks for the lock again.
 const agentLockPoll = 100 * time.Millisecond
 
+// asRestart makes c the restart the supervisor asked at path (#1391): refused unless the
+// attempt it names is the one recorded now, which the caller's start lock holds; a resume of
+// c's conversation, its prompt dropped and its permission mode kept, said to be begun here
+// where c began it.
+func (c *agentStartConfig) asRestart(path string, roots func(iofs.FileInfo) bool) error {
+	r, err := readRestart(path, roots)
+	if err != nil {
+		return fmt.Errorf("read the supervisor's restart: %w", err)
+	}
+
+	now, err := readAttempt(c.attempt, roots)
+	if err != nil || now != r.Attempt {
+		return errors.New("the attempt the supervisor would start again is no longer the one recorded, so nothing " +
+			"is started")
+	}
+
+	if c.conversation == "" {
+		return errors.New("the agent's start names no conversation to resume, so it is not started again")
+	}
+
+	c.beganHere, c.resume, c.prompt = !c.resume, true, ""
+
+	return nil
+}
+
 // startAndWatch starts the agent and holds the start to its staying up.
 //
 // STILL RUNNING A MOMENT LATER, OR A BEGIN ASKED AS A RESUME ONCE: a conversation begun
 // under an id an earlier start of this workspace already began ends the agent at once, and
 // the same id is resumed instead. NEVER THE OTHER WAY, but for a resume the guest's
 // supervisor asked of a conversation this guest's own start began (beganHere, #1391): a
-// resume of it that ends at once is one Claude Code never kept (it keeps a conversation only
-// once a prompt is sent), which is begun under its id once. A begin under an id Claude Code
-// already keeps ends at once and leaves it as it was (2.1.331, measured 2026-12-04), so
-// neither way ever replaces a conversation. A resume its owner asked for that ends is said,
-// never turned into a new, empty conversation under the id they asked to go on with; and a
-// session that ends again is said, not reported started.
-func startAndWatch(c agentStartConfig, start func(agentStartConfig) error,
-	staysUp func(agentStartConfig) (bool, error), stderr io.Writer,
+// resume of it that ends at once with Claude Code's refusal of a conversation it does not keep
+// (status 1; it keeps one only once a prompt is sent) is begun under its id once. A begin
+// under an id Claude Code already keeps ends at once with status 1 and leaves it as it was
+// (2.1.331, measured 2026-12-04), so neither way ever replaces a conversation. NEVER AFTER AN
+// END ITS AGENT'S COMMAND RECORDED AS ITS OWN CHOICE OR A STOP: an owner who exited at once is
+// not started again. A resume its owner asked for that ends is said, never turned into a new,
+// empty conversation under the id they asked to go on with; and a session that ends again is
+// said, not reported started.
+func startAndWatch(c agentStartConfig, start func(agentStartConfig) (string, error),
+	staysUp func(agentStartConfig) (bool, error), endOf func(attempt string) (agentExit, error), stderr io.Writer,
 ) error {
-	if err := start(c); err != nil {
+	attempt, err := start(c)
+	if err != nil {
 		return err
 	}
 
 	alive, err := staysUp(c)
 
+	// HOW THE ATTEMPT THAT ENDED ENDED, as its command recorded it.
+	e, recorded := agentExit{}, false
+	if err == nil && !alive {
+		got, rerr := endOf(attempt)
+		e, recorded = got, rerr == nil
+	}
+
+	chose := recorded && e.how() != guestagentstate.ExitCrashed
+
 	switch {
-	case err != nil || alive || c.conversation == "":
+	case err != nil || alive || c.conversation == "" || chose:
 	case !c.resume:
 		c.resume = true
 		_, _ = fmt.Fprintf(stderr, "the agent ended as it began conversation %s; resuming it instead\n", c.conversation)
 
-		if err = start(c); err == nil {
+		if _, err = start(c); err == nil {
 			alive, err = staysUp(c)
 		}
-	case c.beganHere:
+	case c.beganHere && recorded && e.Code == 1 && e.Signal == 0:
 		// NEVER WITH ITS PROMPT: a scheduled run's prompt is asked once, where its conversation
 		// began, and a supervisor's restart carries none.
 		c.resume, c.beganHere, c.prompt = false, false, ""
 		_, _ = fmt.Fprintf(stderr, "the agent ended as it resumed conversation %s, which this guest began and "+
 			"Claude Code did not keep; beginning it under its id instead\n", c.conversation)
 
-		if err = start(c); err == nil {
+		if _, err = start(c); err == nil {
 			alive, err = staysUp(c)
 		}
 	}
@@ -1227,10 +1279,13 @@ func (c agentServeConfig) answerOnce() (guestagentstate.Answer, bool) {
 
 	answer := guestagentstate.Answer{Session: session, State: rec.State, Event: rec.Event, At: rec.At}
 
+	// NOTHING OF THE ATTEMPT'S RECORD WHERE THE SUPERVISOR'S CANNOT BE TOLD: it may say the
+	// record is an ended agent's.
+	untold := guestagentstate.Answer{Session: guestagentstate.SessionUnknown, State: guestagentstate.StateUnknown}
+
 	switch {
 	case supErr != nil && !errors.Is(supErr, iofs.ErrNotExist):
-		// A RECORD THAT CANNOT BE READ MAY SAY THE AGENT EXITED: the session cannot be told.
-		answer.Session = guestagentstate.SessionUnknown
+		answer = untold
 	case supErr != nil || sup.Attempt != attempt:
 	case sup.Phase == phaseRestarting && session != guestagentstate.SessionUnknown:
 		// NEVER THE ENDED AGENT'S RECORD: what it last did is not what a restarted one does, and
@@ -1238,7 +1293,7 @@ func (c agentServeConfig) answerOnce() (guestagentstate.Answer, bool) {
 		answer = guestagentstate.Answer{Session: guestagentstate.SessionRestarting, State: guestagentstate.StateNone,
 			Exit: sup.Exit, Restarts: sup.Restarts}
 	case sup.Phase == phaseRestarting:
-		answer = guestagentstate.Answer{Session: guestagentstate.SessionUnknown, State: guestagentstate.StateNone}
+		answer = untold
 	case sup.Phase == phaseExited:
 		// ITS LAST WORD KEPT, the record of the attempt that exited.
 		answer.Session, answer.Exit, answer.Restarts = guestagentstate.SessionExited, sup.Exit, sup.Restarts

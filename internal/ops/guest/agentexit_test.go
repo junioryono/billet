@@ -1,9 +1,11 @@
 package guest
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -103,36 +105,204 @@ func TestAnExitRecordIsReadStrictly(t *testing.T) {
 	}
 }
 
-// THE EXEC RUNS ITS AGENT AS A CHILD AND TELLS HOW IT ENDED: its status, the signal that ended
-// it, and a stop it was told and passed on.
+// childEnd is how a child runAgentChild ran ended, as it answered.
+type childEnd struct {
+	exit agentExit
+	err  error
+}
+
+// runningChild runs a child that says its pid and sleeps, under stop and grace, and answers
+// its pid once it runs and the end runAgentChild answers.
+func runningChild(t *testing.T, stop <-chan os.Signal, grace time.Duration) (int, <-chan childEnd) {
+	t.Helper()
+
+	pidfile := filepath.Join(t.TempDir(), "pid")
+	done := make(chan childEnd, 1)
+
+	go func() {
+		// THE CHILD IGNORES NOTHING: a terminate passed on ends it at once.
+		e, err := runAgentChild([]string{"/bin/sh", "-c", `echo $$ >"$0"; exec sleep 30`, pidfile}, nil, nil, nil, nil,
+			stop, grace)
+		done <- childEnd{e, err}
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(pidfile); err == nil && strings.HasSuffix(string(raw), "\n") {
+			pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			return pid, done
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	t.Fatal("the child never said its pid")
+
+	return 0, nil
+}
+
+// A STOP THE AGENT WAS SENT TOO IS NEVER SENT IT AGAIN WITHIN ITS GRACE: a settle's terminate
+// reaches the agent and its command alike, and a second would cut short the last state the
+// agent writes as it ends (#1316); past its grace, a stop sent to its command alone is passed
+// on.
+func TestAStopIsPassedOnOnlyAfterItsGrace(t *testing.T) {
+	t.Parallel()
+
+	t.Run("within its grace", func(t *testing.T) {
+		t.Parallel()
+
+		stop := make(chan os.Signal, 1)
+		pid, done := runningChild(t, stop, time.Hour)
+		stop <- syscall.SIGTERM
+
+		// STILL RUNNING WELL AFTER THE STOP REACHED ITS COMMAND: nothing was passed on.
+		time.Sleep(300 * time.Millisecond)
+
+		if err := syscall.Kill(pid, 0); err != nil {
+			t.Fatalf("the child was ended within its grace: %v", err)
+		}
+
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := <-done; got.err != nil || got.exit != (agentExit{Signal: int(syscall.SIGKILL), Stopped: true}) {
+			t.Errorf("the child ended %+v (%v), want killed, its command told to stop", got.exit, got.err)
+		}
+	})
+
+	t.Run("past its grace", func(t *testing.T) {
+		t.Parallel()
+
+		stop := make(chan os.Signal, 1)
+		_, done := runningChild(t, stop, 0)
+		stop <- syscall.SIGTERM
+
+		if got := <-done; got.err != nil || got.exit != (agentExit{Signal: int(syscall.SIGTERM), Stopped: true}) {
+			t.Errorf("the child ended %+v (%v), want ended by the stop passed on", got.exit, got.err)
+		}
+	})
+}
+
+// A STOP THAT CAME BEFORE THE AGENT RAN STARTS NO AGENT: a settle's terminate to the whole
+// unit never reached it, and would leave it running past the settle.
+func TestAStopBeforeTheAgentRunsStartsNone(t *testing.T) {
+	t.Parallel()
+
+	ran := filepath.Join(t.TempDir(), "ran")
+	stop := make(chan os.Signal, 1)
+	stop <- syscall.SIGTERM
+
+	got, err := runAgentChild([]string{"/bin/sh", "-c", `: >"$0"`, ran}, nil, nil, nil, nil, stop, 0)
+	if err != nil || got != (agentExit{Stopped: true}) {
+		t.Errorf("a stopped command answered %+v (%v), want stopped", got, err)
+	}
+
+	if _, err := os.Stat(ran); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the agent ran after its stop: %v", err)
+	}
+
+	// AND A COMMAND LINE ALREADY ENDED BY ONE, before the exec took its signals, records a stop
+	// and runs nothing.
+	dir := t.TempDir()
+	env, _, _ := testEnv()
+	env.Getenv = func(k string) string {
+		if k == envAgentAttempt {
+			return strings.Repeat("ab", 16)
+		}
+
+		return ""
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err = agentExec(ctx, env, []string{"--state", dir, "--", "/usr/local/bin/claude"},
+		func([]string, []string, <-chan os.Signal) (agentExit, error) {
+			t.Error("the agent was run after the command line ended")
+
+			return agentExit{}, nil
+		}, rootOnly)
+	if err != nil {
+		t.Errorf("a stopped exec answered %v", err)
+	}
+
+	if e, err := readAgentExit(dir, strings.Repeat("ab", 16)); err != nil || e.how() != guestagentstate.ExitStopped {
+		t.Errorf("the stopped exec recorded %+v (%v), want a stop", e, err)
+	}
+}
+
+// THE EXEC TAKES ITS STOP SIGNALS BEFORE IT RUNS ITS AGENT: a hang-up its tmux pane sends it
+// reaches its agent's run as a stop, rather than ending the exec with no record, which its
+// supervisor would read as an end it could not tell. NOT PARALLEL: it signals the test process.
+func TestTheExecTakesItsStopSignals(t *testing.T) {
+	dir := t.TempDir()
+	env, _, _ := testEnv()
+	env.Getenv = func(k string) string {
+		if k == envAgentAttempt {
+			return strings.Repeat("cd", 16)
+		}
+
+		return ""
+	}
+
+	err := agentExec(t.Context(), env, []string{"--state", dir, "--", "/usr/local/bin/claude"},
+		func(_, _ []string, stop <-chan os.Signal) (agentExit, error) {
+			if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+				return agentExit{}, err
+			}
+
+			timer := time.NewTimer(10 * time.Second)
+			defer timer.Stop()
+
+			select {
+			case sig := <-stop:
+				if sig != syscall.SIGHUP {
+					t.Errorf("the exec was told %v, want the hang-up", sig)
+				}
+
+				return agentExit{Code: 129, Stopped: true}, nil
+			case <-timer.C:
+				return agentExit{}, errors.New("the hang-up never reached the agent's run")
+			}
+		}, rootOnly)
+
+	if cli.ExitStatus(err) != 129 {
+		t.Errorf("the exec answered %v, want the agent's own status", err)
+	}
+
+	if e, err := readAgentExit(dir, strings.Repeat("cd", 16)); err != nil || e.how() != guestagentstate.ExitStopped {
+		t.Errorf("the exec recorded %+v (%v), want a stop", e, err)
+	}
+}
+
+// THE EXEC RUNS ITS AGENT AS A CHILD AND TELLS HOW IT ENDED: its status and the signal that
+// ended it.
 func TestTheExecToldHowItsChildEnded(t *testing.T) {
 	t.Parallel()
 
 	for name, c := range map[string]struct {
 		argv []string
-		stop bool
 		want agentExit
 	}{
-		"its status":       {argv: []string{"/bin/sh", "-c", "exit 3"}, want: agentExit{Code: 3}},
-		"a signal":         {argv: []string{"/bin/sh", "-c", "kill -SEGV $$"}, want: agentExit{Signal: int(syscall.SIGSEGV)}},
-		"a stop passed on": {argv: []string{"/bin/sleep", "30"}, stop: true, want: agentExit{Signal: int(syscall.SIGTERM), Stopped: true}},
+		"its status": {argv: []string{"/bin/sh", "-c", "exit 3"}, want: agentExit{Code: 3}},
+		"a signal":   {argv: []string{"/bin/sh", "-c", "kill -SEGV $$"}, want: agentExit{Signal: int(syscall.SIGSEGV)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			stop := make(chan os.Signal, 1)
-			if c.stop {
-				stop <- syscall.SIGTERM
-			}
-
-			got, err := runAgentChild(c.argv, nil, nil, nil, nil, stop)
+			got, err := runAgentChild(c.argv, nil, nil, nil, nil, make(chan os.Signal, 1), 0)
 			if err != nil || got != c.want {
 				t.Errorf("the child ended %+v (%v), want %+v", got, err, c.want)
 			}
 		})
 	}
 
-	if _, err := runAgentChild([]string{filepath.Join(t.TempDir(), "absent")}, nil, nil, nil, nil, nil); err == nil {
+	if _, err := runAgentChild([]string{filepath.Join(t.TempDir(), "absent")}, nil, nil, nil, nil, nil, 0); err == nil {
 		t.Error("an agent that could not be started answered no error")
 	}
 }
@@ -169,7 +339,7 @@ func TestTheExecRecordsTheEndUnderItsAttemptAlone(t *testing.T) {
 				return ""
 			}
 
-			err := agentExec(env, []string{"--state", dir, "--", "/usr/local/bin/claude"},
+			err := agentExec(t.Context(), env, []string{"--state", dir, "--", "/usr/local/bin/claude"},
 				func([]string, []string, <-chan os.Signal) (agentExit, error) { return c.end, nil }, rootOnly)
 
 			if got := cli.ExitStatus(err); (err == nil) != (c.code == 0) || (c.code != 0 && got != c.code) {

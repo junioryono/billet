@@ -227,19 +227,21 @@ func TestTheWorkspaceStartsItsAgentStateServiceAndGoesOn(t *testing.T) {
 			record := filepath.Join(agentDir, "state.json")
 			attempt := filepath.Join(dir, "agent-attempt")
 			supervision := filepath.Join(dir, "agent-supervision")
+			restart := filepath.Join(dir, "agent-restart")
 			scoped := filepath.Join(agentDir, "state."+strings.Repeat("ab", 16)+".json")
 			exited := filepath.Join(agentDir, "exit."+strings.Repeat("ab", 16)+".json")
 			kept := filepath.Join(dir, "kept.json")
 
-			// A FILE OF THE ACCOUNT'S THAT IS NO RECORD, which survives every case.
+			// FILES OF THE ACCOUNT'S THAT ARE NO RECORD, which survive every case.
 			stray := filepath.Join(agentDir, "state.backup.json")
+			strayExit := filepath.Join(agentDir, "exit.backup.json")
 
 			if err := os.MkdirAll(agentDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
 
 			if !tc.empty {
-				for _, f := range []string{kept, attempt, supervision, scoped, exited, stray} {
+				for _, f := range []string{kept, attempt, supervision, restart, scoped, exited, stray, strayExit} {
 					if err := os.WriteFile(f, []byte(`{"state":"finished"}`), 0o600); err != nil {
 						t.Fatal(err)
 					}
@@ -307,6 +309,7 @@ echo after >>"$CALLS"
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "GUEST_BILLET="+billet, "BILLET_AGENT_DIR="+agentDir,
 				"BILLET_AGENT_ATTEMPT_FILE="+attempt, "BILLET_AGENT_SUPERVISION_FILE="+supervision,
+				"BILLET_AGENT_RESTART_FILE="+restart,
 				"START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
 
 			if out, err := cmd.CombinedOutput(); err != nil {
@@ -323,14 +326,16 @@ echo after >>"$CALLS"
 					t.Errorf("what a link in the record's place named was touched: %v", err)
 				}
 
-				if _, err := os.Stat(stray); err != nil {
-					t.Errorf("a file of the account's that is no record was removed: %v", err)
+				for _, f := range []string{stray, strayExit} {
+					if _, err := os.Stat(f); err != nil {
+						t.Errorf("a file of the account's that is no record was removed: %v", err)
+					}
 				}
 			}
 
 			cleared := !tc.noBillet && !tc.stuck && !tc.attemptStuck && !tc.supervisionStuck && !tc.empty &&
 				!tc.unlisted
-			for _, f := range []string{record, attempt, supervision, scoped, exited} {
+			for _, f := range []string{record, attempt, supervision, restart, scoped, exited} {
 				if _, err := os.Lstat(f); cleared && !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("the snapshot's %s is still there: %v", filepath.Base(f), err)
 				}

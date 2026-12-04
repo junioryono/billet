@@ -1611,17 +1611,27 @@ fi
 # THE CODING AGENT'S SUPERVISOR (#1391): a unit of its own, root's, which only a workspace's
 # agent starts, so no target wants or requires it; a guest without it leaves an agent that
 # crashes ended, as before it. A search for what enables it that fails is no proof that
-# nothing does.
+# nothing does. The unit is read once, so a read that fails is no unit, and every test after it
+# is of what was read: a grep that could not read the file never says a directive is absent.
+# Root's alone, so no account of its own: one could neither keep the supervisor's record nor
+# restart the agent's unit.
 GUEST_AGENT_SUPERVISE_UNIT="$MNT/etc/systemd/system/billet-guest-agent-supervise.service"
 guest_agent_supervise_searched=0
 if guest_agent_supervise_enabled=$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" \( -path '*.wants/*' -o \
 	-path '*.requires/*' \) -name 'billet-guest-agent-supervise.service'); then
 	guest_agent_supervise_searched=1
 fi
+guest_agent_supervise_read=0
 if [ -f "$GUEST_AGENT_SUPERVISE_UNIT" ] && [ ! -L "$GUEST_AGENT_SUPERVISE_UNIT" ] &&
-	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest agent supervise' "$GUEST_AGENT_SUPERVISE_UNIT" &&
-	grep -Fxq 'Restart=always' "$GUEST_AGENT_SUPERVISE_UNIT" &&
-	! grep -q '^\[Install\]' "$GUEST_AGENT_SUPERVISE_UNIT" && ! grep -q '^User=' "$GUEST_AGENT_SUPERVISE_UNIT" &&
+	guest_agent_supervise_text=$(cat -- "$GUEST_AGENT_SUPERVISE_UNIT"); then
+	guest_agent_supervise_read=1
+else
+	guest_agent_supervise_text=
+fi
+if [ "$guest_agent_supervise_read" = 1 ] &&
+	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest agent supervise' <<<"$guest_agent_supervise_text" &&
+	grep -Fxq 'Restart=always' <<<"$guest_agent_supervise_text" &&
+	! grep -Eq '^(\[Install\]|User=|Group=|DynamicUser=)' <<<"$guest_agent_supervise_text" &&
 	[ "$guest_agent_supervise_searched" = 1 ] && [ -z "$guest_agent_supervise_enabled" ]; then
 	pass "a workspace's coding agent has a supervisor of its own, root's, which only its agent starts"
 else

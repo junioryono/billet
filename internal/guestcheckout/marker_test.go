@@ -1,6 +1,8 @@
 package guestcheckout
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -65,5 +67,47 @@ func TestAMarkerLockHeldPastItsBoundIsAnError(t *testing.T) {
 
 	if waited := time.Since(began); waited < markerLockBound || waited > markerLockBound+5*time.Second {
 		t.Fatalf("the agent's start waited %s for the lock, want its bound, %s", waited, markerLockBound)
+	}
+}
+
+// A HELD MARKER IS MADE OWED, AND ONE A REFUSED REMOVAL HAS ALREADY TAKEN IS NEVER MADE AGAIN
+// (#1391): it would hold that very start back.
+func TestAMarkerIsMadeOwedOnlyWhileItHolds(t *testing.T) {
+	t.Parallel()
+
+	marker := filepath.Join(t.TempDir(), "agent-settled")
+	now := time.Unix(1_800_000_000, 0)
+
+	if held, err := MarkHeldStartOwed(marker, now); err != nil || held {
+		t.Errorf("an absent marker answered held %t (%v)", held, err)
+	}
+
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("an absent marker was made: %v", err)
+	}
+
+	if err := os.WriteFile(marker, []byte("1800000060 idle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if held, err := MarkHeldStartOwed(marker, now); err != nil || !held {
+		t.Errorf("a held marker answered held %t (%v)", held, err)
+	}
+
+	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "1800000060 owed\n" {
+		t.Errorf("a held marker is %q (%v), want its start owed under its deadline", raw, err)
+	}
+
+	// LAPSED, it is no settle's any more, and is left as it is.
+	if err := os.WriteFile(marker, []byte("1799999990 idle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if held, err := MarkHeldStartOwed(marker, now); err != nil || held {
+		t.Errorf("a lapsed marker answered held %t (%v)", held, err)
+	}
+
+	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "1799999990 idle\n" {
+		t.Errorf("a lapsed marker became %q (%v)", raw, err)
 	}
 }

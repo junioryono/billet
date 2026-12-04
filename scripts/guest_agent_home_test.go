@@ -329,8 +329,11 @@ func TestTheCodingAgentRunsInAUnitOfItsOwnThatRemains(t *testing.T) {
 
 	unit, _, _ = strings.Cut(unit, "\nUNIT\n")
 
+	// ITS RELOAD IS ITS SUPERVISOR'S RESTART (#1391), of the attempt the supervisor names.
 	for _, line := range []string{"Type=oneshot", "RemainAfterExit=yes",
-		"ExecStart=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json"} {
+		"ExecStart=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json",
+		"ExecReload=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json " +
+			"--restart /run/billet/agent-restart"} {
 		if !strings.Contains(unit, "\n"+line+"\n") {
 			t.Errorf("the coding agent's unit does not say %q:\n%s", line, unit)
 		}

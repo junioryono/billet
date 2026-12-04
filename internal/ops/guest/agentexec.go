@@ -1,6 +1,7 @@
 package guest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -31,7 +32,7 @@ type agentRun func(argv, envv []string, stop <-chan os.Signal) (agentExit, error
 // Where a scheduled run's conversation begins (#1321), --prompt names the prompt its start
 // left, root's, and COMMAND is run with the prompt as its last argument after "--", so no
 // shell quotes it and a prompt that begins with "-" is never read as a flag.
-func agentExec(env cli.Env, args []string, run agentRun, roots func(iofs.FileInfo) bool) error {
+func agentExec(ctx context.Context, env cli.Env, args []string, run agentRun, roots func(iofs.FileInfo) bool) error {
 	fs := cli.NewFlagSet("billet guest agent exec", env.Stdout)
 
 	path := fs.String("prompt", "", "the prompt its start left, root's; none without it")
@@ -73,8 +74,16 @@ func agentExec(env cli.Env, args []string, run agentRun, roots func(iofs.FileInf
 	signal.Notify(stop, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT)
 	defer signal.Stop(stop)
 
-	ended, err := run(argv, os.Environ(), stop)
-	if err != nil {
+	// A STOP THAT CAME BEFORE THIS COMMAND TOOK ITS SIGNALS, which ended the command line's
+	// context, starts no agent either.
+	var (
+		ended agentExit
+		err   error
+	)
+
+	if ctx.Err() != nil {
+		ended.Stopped = true
+	} else if ended, err = run(argv, os.Environ(), stop); err != nil {
 		return err
 	}
 
@@ -101,7 +110,7 @@ func agentExec(env cli.Env, args []string, run agentRun, roots func(iofs.FileInf
 // runAgent is agentRun on this process's own standard streams.
 func runAgent(env cli.Env) agentRun {
 	return func(argv, envv []string, stop <-chan os.Signal) (agentExit, error) {
-		return runAgentChild(argv, envv, env.Stdin, env.Stdout, env.Stderr, stop)
+		return runAgentChild(argv, envv, env.Stdin, env.Stdout, env.Stderr, stop, stopGrace)
 	}
 }
 

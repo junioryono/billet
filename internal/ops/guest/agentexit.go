@@ -2,6 +2,7 @@ package guest
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,7 +46,8 @@ func exitName(attempt string) string { return "exit." + attempt + ".json" }
 // an interrupt. MEASURED on Claude Code 2.1.331, 2026-12-04: it catches a terminate and a
 // hang-up and exits 143 and 129, 128 and the signal's number, rather than dying of them, and
 // exits 0 on an interrupt, /exit, and a double Ctrl-C or Ctrl-D.
-var stopSignals = map[syscall.Signal]bool{syscall.SIGTERM: true, syscall.SIGHUP: true, syscall.SIGINT: true}
+var stopSignals = map[syscall.Signal]bool{syscall.SIGTERM: true, syscall.SIGHUP: true, syscall.SIGINT: true,
+	syscall.SIGQUIT: true}
 
 // how is the record's end in the agent-state answer's words: told to stop, or an end by a
 // stop signal or by the status a stop signal's handler exits with, is stopped; status 0 is
@@ -167,16 +169,32 @@ func decodeExact(raw []byte, members map[string]bool, v any) bool {
 	return strict.Decode(v) == nil
 }
 
+// stopGrace is how long a stop sent to the agent's command waits before it is passed on to
+// the agent: one sent to the whole of its unit or its tmux pane (a settle's, systemd's, tmux's)
+// reaches the agent itself, and a second would cut short the last state it writes as it ends,
+// which a settle waits on for a few seconds before its VM is stopped (#1316).
+const stopGrace = 10 * time.Second
+
 // runAgentChild runs argv as a child with envv and this process's standard streams, and
-// waits for it: each signal on stop is passed on to it, and says it was told to stop. It
-// answers how the child ended, or an error when it could not be started or waited for.
+// waits for it: a signal on stop says it was told to stop, and is passed on to it once grace
+// has passed with it still running. It answers how the child ended, or an error when it could
+// not be started or waited for.
 func runAgentChild(argv, envv []string, stdin io.Reader, stdout, stderr io.Writer,
-	stop <-chan os.Signal,
+	stop <-chan os.Signal, grace time.Duration,
 ) (agentExit, error) {
+	// NO CONTEXT ENDS IT: the agent ends by its own choice or a signal, and this command waits.
 	//nolint:gosec // G204: the agent's own command, which its start built from fixed parts.
-	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd := exec.CommandContext(context.Background(), argv[0], argv[1:]...)
 	cmd.Env = envv
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+
+	// A STOP THAT CAME BEFORE THE AGENT RAN STARTS NO AGENT: a settle's terminate to the whole
+	// unit never reached it, and would leave it running past the settle.
+	select {
+	case <-stop:
+		return agentExit{Stopped: true}, nil
+	default:
+	}
 
 	if err := cmd.Start(); err != nil {
 		return agentExit{}, fmt.Errorf("start the agent: %w", err)
@@ -186,19 +204,43 @@ func runAgentChild(argv, envv []string, stdin io.Reader, stdout, stderr io.Write
 
 	go func() { done <- cmd.Wait() }()
 
-	var e agentExit
+	var (
+		e       agentExit
+		pending os.Signal
+		forward <-chan time.Time
+	)
 
 	for {
 		select {
 		case sig := <-stop:
 			e.Stopped = true
 
-			// PASSED ON, so a stop sent to this command alone still reaches the agent; one sent to
-			// the whole group reaches it twice, which ends it all the same.
-			_ = cmd.Process.Signal(sig)
+			// PASSED ON ONCE ITS GRACE HAS PASSED, so a stop sent to this command alone still ends the
+			// agent, and one sent to the whole group reaches the agent once.
+			if pending == nil {
+				timer := time.NewTimer(grace)
+				defer timer.Stop()
+
+				forward = timer.C
+			}
+
+			pending = sig
+		case <-forward:
+			forward = nil
+			_ = cmd.Process.Signal(pending)
 		case err := <-done:
-			if _, isExit := errors.AsType[*exec.ExitError](err); err != nil && !isExit {
+			// A STATE ONLY FOR A CHILD THAT WAS WAITED FOR: an exit status of its own is no failure
+			// of the wait.
+			if cmd.ProcessState == nil {
 				return agentExit{}, fmt.Errorf("wait for the agent: %w", err)
+			}
+
+			// A STOP THAT RACED THE AGENT'S END is still its stop: one sent to the whole group can
+			// end the agent before this command is told.
+			select {
+			case <-stop:
+				e.Stopped = true
+			default:
 			}
 
 			ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus)

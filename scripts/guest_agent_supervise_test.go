@@ -38,7 +38,7 @@ func TestTheAgentsSupervisorShipsAsAUnitOfItsOwn(t *testing.T) {
 		}
 	}
 
-	for _, refused := range []string{"User=", "[Install]", "DynamicUser", "Slice="} {
+	for _, refused := range []string{"User=", "Group=", "[Install]", "DynamicUser", "Slice="} {
 		if strings.Contains(unit, refused) {
 			t.Errorf("the supervisor's unit says %s:\n%s", refused, unit)
 		}
@@ -97,6 +97,8 @@ func TestTheImageGateRefusesASupervisorItCannotVouchFor(t *testing.T) {
 		"another command":       {unit: strings.Replace(good, "agent supervise", "agent serve", 1)},
 		"not always started":    {unit: strings.Replace(good, "Restart=always", "Restart=no", 1)},
 		"an account of its own": {unit: good + "User=runner\n"},
+		"a group of its own":    {unit: good + "Group=runner\n"},
+		"a dynamic account":     {unit: good + "DynamicUser=yes\n"},
 		"installed":             {unit: good + "\n[Install]\nWantedBy=multi-user.target\n"},
 		"wanted by a target":    {unit: good, links: []string{"multi-user.target.wants"}},
 		"required by a target":  {unit: good, links: []string{"workspace.target.requires"}},

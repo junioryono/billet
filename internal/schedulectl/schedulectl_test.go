@@ -474,6 +474,8 @@ func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 		"exited finished": {Agent{Read: true, Session: "exited", State: "finished", At: slot.Add(30 * time.Second)},
 			2 * time.Minute, schedule.OutcomeFinished, ""},
 		"an unread exit": {Agent{Session: "exited", State: "none"}, 2 * time.Minute, "", ""},
+		"exited, its record unread": {Agent{Read: true, Session: "exited", State: "unknown"}, 15 * time.Minute,
+			"", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

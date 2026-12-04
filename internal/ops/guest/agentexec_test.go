@@ -72,7 +72,7 @@ func TestThePromptIsTheAgentsLastArgument(t *testing.T) {
 
 	env, _, _ := testEnv()
 
-	err := agentExec(env, []string{"--prompt", path, "--state", t.TempDir(), "--", "/usr/local/bin/claude",
+	err := agentExec(t.Context(), env, []string{"--prompt", path, "--state", t.TempDir(), "--", "/usr/local/bin/claude",
 		"--remote-control", "w"},
 		func(argv, _ []string, _ <-chan os.Signal) (agentExit, error) {
 			got = argv
@@ -127,7 +127,7 @@ func TestAPromptItsStartDidNotLeaveStartsNothing(t *testing.T) {
 		started := false
 		env, _, _ := testEnv()
 
-		err := agentExec(env, []string{"--prompt", c.path, "--", "/usr/local/bin/claude"},
+		err := agentExec(t.Context(), env, []string{"--prompt", c.path, "--", "/usr/local/bin/claude"},
 			func([]string, []string, <-chan os.Signal) (agentExit, error) {
 				started = true
 

@@ -548,6 +548,12 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 	// word buys no kinder outcome than a run that did not finish.
 	exited := agent.Read && agent.Session == agentSessionExited
 
+	// AN AGENT ITS SUPERVISOR IS STARTING AGAIN holds the run: its new attempt has recorded
+	// nothing yet, which is never an agent that did not start.
+	if agent.Read && agent.Session == agentSessionRestarting {
+		return nil
+	}
+
 	if agent.Read && recorded(agent.State) {
 		// ONLY WHAT ITS AGENT RECORDED DOING IS KEPT: a later read that recorded nothing never
 		// clears what was seen. The guest's finished ends this run, in the same write that
@@ -571,16 +577,17 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 		return err
 	}
 
-	if exited {
+	// ONE WHOSE LAST RECORD ITS GUEST COULD NOT READ may have finished: held, its time limit
+	// still counting.
+	if exited && agent.State != agentUnknown {
 		return c.end(ctx, run, schedule.OutcomeFailed, schedule.ReasonAgentExited)
 	}
 
 	// AN AGENT ITS GUEST ANSWERED HAD RECORDED NOTHING (none) by the end of its window has not
 	// started; one nothing answered for, or whose record its guest could not read (unknown),
-	// is held, its time limit still counting, and so is one its supervisor is starting again,
-	// whose new attempt has recorded nothing yet (#1391). Both times are the plane's, never the
-	// guest's clock against the plane's.
-	if late && agent.Read && agent.State == agentNone && agent.Session != agentSessionRestarting {
+	// is held, its time limit still counting. Both times are the plane's, never the guest's
+	// clock against the plane's.
+	if late && agent.Read && agent.State == agentNone && !exited {
 		return c.end(ctx, run, schedule.OutcomeFailed, schedule.ReasonAgentNotStarted)
 	}
 
@@ -600,6 +607,7 @@ const (
 	agentWorking  = "working"
 	agentWaiting  = "waiting"
 	agentFinished = "finished"
+	agentUnknown  = "unknown"
 )
 
 // recorded says state is something the agent's hooks recorded it doing.

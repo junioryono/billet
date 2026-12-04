@@ -2668,14 +2668,15 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	# does not start leaves the host's read unknown, never the workspace's start.
 	# AND ITS SUPERVISOR (#1391), which starts the agent again after a crash and says what it
 	# decided: started after the service, under the same conditions, outside the agent's unit.
-	# NO ATTEMPT, NO SUPERVISION AND NO RECORD BUT THIS WORKSPACE'S: a fork's /run is its
-	# snapshot's, whose source's attempt, what its supervisor decided and its records would be
-	# answered as this workspace's agent, started or not. The attempt goes first, so a record
+	# NO ATTEMPT, NO SUPERVISION, NO RESTART AND NO RECORD BUT THIS WORKSPACE'S: a fork's /run is
+	# its snapshot's, whose source's attempt, what its supervisor decided or was waiting on and
+	# its records would be answered as this workspace's agent, started or not. The attempt goes first, so a record
 	# left behind is no attempt's. rm names each link, never its target; anything that cannot
 	# be removed starts no service to answer it, and no supervisor.
 	agent_dir=${BILLET_AGENT_DIR:-/run/billet/agent}
 	agent_attempt=${BILLET_AGENT_ATTEMPT_FILE:-/run/billet/agent-attempt}
 	agent_supervision=${BILLET_AGENT_SUPERVISION_FILE:-/run/billet/agent-supervision}
+	agent_restart=${BILLET_AGENT_RESTART_FILE:-/run/billet/agent-restart}
 	# EACH RECORD BY ITS OWN rm, AND ONLY A RECORD'S NAME (state.json, state.<32 hex>.json or
 	# exit.<32 hex>.json, as the agent's start judges one): no argument list a full directory
 	# could overflow, and no file of the account's that is not a record. Each rm's own status
@@ -2694,7 +2695,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 		done
 	}
 	if [ -x "${GUEST_BILLET:-/usr/libexec/billet/billet}" ]; then
-		if ! rm -f -- "$agent_attempt" || ! rm -f -- "$agent_supervision" || ! clear_agent_records; then
+		if ! rm -f -- "$agent_attempt" || ! rm -f -- "$agent_supervision" "$agent_restart" || ! clear_agent_records; then
 			log "an earlier attempt or record of the coding agent's state could not be removed, so its state service and its supervisor do not start"
 		else
 			if systemctl start --no-block billet-guest-agent-state.service 2>/dev/null; then
@@ -3943,7 +3944,10 @@ UNIT
 	# the start leaves running stays in this unit's cgroup when the start returns, rather than
 	# the agent's, which systemd ends when the agent exits. NOTHING ELSE RUNS IN ITS CGROUP: its
 	# session's state, a settle's end and the settle's idle marker each take that cgroup holding
-	# a process to mean the agent is there, so the agent's supervisor is a unit of its own.
+	# a process to mean the agent is there, so the agent's supervisor is a unit of its own. ITS
+	# RELOAD IS THE SUPERVISOR'S RESTART (#1391): systemd refuses to reload a unit that is not
+	# active, so a stop stays a stop, and runs the reload in this cgroup; the start it runs acts
+	# only on the attempt the supervisor's restart names, under the start's own lock.
 	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-guest-coding-agent.service" <<'UNIT'
 [Unit]
 Description=billet: start this workspace's coding agent in tmux
@@ -3953,6 +3957,7 @@ Type=oneshot
 RemainAfterExit=yes
 TimeoutStopSec=5
 ExecStart=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json
+ExecReload=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json --restart /run/billet/agent-restart
 StandardOutput=journal
 StandardError=journal
 UNIT

@@ -58,6 +58,9 @@ func TestCheckAcceptsOnlyWhatTheServiceWrites(t *testing.T) {
 		{Session: SessionRestarting, State: StateNone, Exit: ExitStopped},
 		{Session: SessionRestarting, State: StateNone, Exit: ExitCrashed, Restarts: MaxRestarts + 1},
 		{Session: SessionExited, State: StateNone, Exit: ExitCrashed, Restarts: -1},
+		// A RESTART IS ONE: counted, and never with the ended agent's record.
+		{Session: SessionRestarting, State: StateNone, Exit: ExitCrashed},
+		{Session: SessionRestarting, State: StateFinished, Event: EventStop, Exit: ExitCrashed, Restarts: 1},
 	}
 	for _, a := range bad {
 		if err := a.Check(); !errors.Is(err, ErrMalformed) {
@@ -114,10 +117,12 @@ func TestReadAnswerIsStrict(t *testing.T) {
 		"a second line":  `{"session":"up","state":"none"}` + "\n" + `{"session":"down","state":"none"}`,
 		"missing state":  `{"session":"up"}`,
 		// #1391: an exit and its count only beside an ended session, a count only a number.
-		"an exit beside up":   `{"session":"up","state":"none","exit":"crashed"}`,
-		"restarts a string":   `{"session":"restarting","state":"none","exit":"crashed","restarts":"1"}`,
-		"restarts a fraction": `{"session":"restarting","state":"none","exit":"crashed","restarts":1.5}`,
-		"restarts twice":      `{"session":"exited","state":"none","exit":"crashed","restarts":1,"restarts":2}`,
+		"an exit beside up":       `{"session":"up","state":"none","exit":"crashed"}`,
+		"restarts a string":       `{"session":"restarting","state":"none","exit":"crashed","restarts":"1"}`,
+		"restarts a fraction":     `{"session":"restarting","state":"none","exit":"crashed","restarts":1.5}`,
+		"restarts twice":          `{"session":"exited","state":"none","exit":"crashed","restarts":1,"restarts":2}`,
+		"an empty exit beside up": `{"session":"up","state":"none","exit":""}`,
+		"no restarts beside down": `{"session":"down","state":"none","restarts":0}`,
 		// A VALID ANSWER PADDED PAST THE BOUND: only the bound refuses it.
 		"past its bound": `{"session":"up","state":"none"}` + strings.Repeat(" ", maxLine),
 	} {

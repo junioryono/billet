@@ -149,9 +149,10 @@ var ErrMalformed = errors.New("guestagentstate: the guest's answer is not an age
 // Check refuses an answer this package would not write: a session or a state outside its
 // set, an event outside its set, a time that is not RFC 3339 in UTC to the second, or an
 // event or a time without a record, or an exit or a count of restarts beside a session that
-// did not end, an ended session whose exit is outside its set, a restart of an agent that
-// did not end unexpectedly, or a count outside 0 to MaxRestarts. Its words quote nothing of
-// the answer.
+// did not end, an ended session whose exit is outside its set, a count outside 0 to
+// MaxRestarts, or a restart that is not one: of an agent that did not end unexpectedly, with a
+// record of its hooks (never the ended agent's), or counted as none. Its words quote nothing
+// of the answer.
 func (a Answer) Check() error {
 	switch {
 	case !sessions[a.Session]:
@@ -167,10 +168,11 @@ func (a Answer) Check() error {
 		return fmt.Errorf("%w: an exit or restarts beside a session that did not end", ErrMalformed)
 	case ended && !exits[a.Exit]:
 		return fmt.Errorf("%w: an ended session without an exit in the set", ErrMalformed)
-	case a.Session == SessionRestarting && a.Exit != ExitCrashed && a.Exit != ExitUnknown:
-		return fmt.Errorf("%w: a restart of an agent that did not end unexpectedly", ErrMalformed)
 	case a.Restarts < 0 || a.Restarts > MaxRestarts:
 		return fmt.Errorf("%w: restarts outside 0 to %d", ErrMalformed, MaxRestarts)
+	case a.Session == SessionRestarting && (a.Exit != ExitCrashed && a.Exit != ExitUnknown || a.State != StateNone ||
+		a.Restarts == 0):
+		return fmt.Errorf("%w: a restart that is not one", ErrMalformed)
 	}
 
 	recorded := a.State == StateWorking || a.State == StateWaiting || a.State == StateFinished
@@ -221,9 +223,11 @@ var answerMembers = map[string]bool{"session": true, "state": true, "event": tru
 	"restarts": true}
 
 // decode reads one answer's line strictly: one JSON object naming only an answer's
-// members, each once, exactly as spelled and none null, that Check accepts.
+// members, each once, exactly as spelled and none null, that Check accepts, and an exit or a
+// count of restarts named only beside a session that ended, even empty.
 func decode(line []byte) (Answer, error) {
-	if !exactMembers(line) {
+	named, ok := exactMembers(line)
+	if !ok {
 		return Answer{}, fmt.Errorf("%w: it names a member it does not have, or one twice", ErrMalformed)
 	}
 
@@ -243,16 +247,21 @@ func decode(line []byte) (Answer, error) {
 		return Answer{}, err
 	}
 
+	if ended := a.Session == SessionRestarting || a.Session == SessionExited; !ended && (named["exit"] ||
+		named["restarts"]) {
+		return Answer{}, fmt.Errorf("%w: an exit or restarts beside a session that did not end", ErrMalformed)
+	}
+
 	return a, nil
 }
 
 // exactMembers reports whether line is a JSON object whose members are each one of an
-// answer's, spelled exactly, once, and none of them null.
-func exactMembers(line []byte) bool {
+// answer's, spelled exactly, once, and none of them null, and which it names.
+func exactMembers(line []byte) (map[string]bool, bool) {
 	dec := json.NewDecoder(bytes.NewReader(line))
 
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return false
+		return nil, false
 	}
 
 	seen := map[string]bool{}
@@ -262,18 +271,18 @@ func exactMembers(line []byte) bool {
 
 		key, ok := tok.(string)
 		if err != nil || !ok || seen[key] || !answerMembers[key] {
-			return false
+			return nil, false
 		}
 
 		seen[key] = true
 
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			return false
+			return nil, false
 		}
 	}
 
-	return true
+	return seen, true
 }
 
 // ReadAnswer reads one answer from r: one line of at most maxLine bytes that decode
