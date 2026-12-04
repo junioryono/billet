@@ -101,7 +101,7 @@ func checkoutServe(ctx context.Context, env cli.Env, args []string) error {
 	// agent's end, and starts it again only by its unit's reload, never over a stop.
 	settle := newAgentSettle(*systemctl, *agentUnit)
 	agent := guestcheckout.SystemdAgent{Systemctl: *systemctl, Unit: *agentUnit, Home: *home, Checkout: *dir,
-		AttemptEnded: settle.attemptEnded, Restart: settle.startAgain}
+		AttemptEnded: settle.attemptEnded, Restart: settle.startAgain, Ending: settle.ending}
 
 	if err := guestcheckout.Serve(ctx, listener, &guestcheckout.Server{Checkout: m, Agent: agent, Log: log},
 		log); err != nil {

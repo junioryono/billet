@@ -27,8 +27,11 @@ func TestAnAgentStartRefusesWhileItsHomeIsSettledForAStop(t *testing.T) {
 	start := func() error {
 		env := cli.Env{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, Stdin: strings.NewReader("")}
 
+		run := t.TempDir()
+
 		return agentStart(t.Context(), env, []string{"--checkout", t.TempDir(), "--name", "feature-x",
-			"--claude", installedAgent(t), "--user", "nobody-billet-test"})
+			"--claude", installedAgent(t), "--user", "nobody-billet-test", "--attempt",
+			filepath.Join(run, "agent-attempt"), "--state", filepath.Join(run, "agent")})
 	}
 
 	// A SETTLE THAT FOUND NO AGENT, before this start queued at boot ran: the start it refuses
@@ -38,8 +41,10 @@ func TestAnAgentStartRefusesWhileItsHomeIsSettledForAStop(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := start(); err == nil || !strings.Contains(err.Error(), "settled for its VM's stop") {
-		t.Fatalf("a start while its home is settled for a stop answered %v, want it refused", err)
+	// ANSWERED DONE, never reaching its account (#1463): its unit stays active, for a refused
+	// removal's reload, which a failed unit never could be.
+	if err := start(); err != nil {
+		t.Fatalf("a start while its home is settled for a stop answered %v, want it held back and done", err)
 	}
 
 	if raw, err := os.ReadFile(marker); err != nil || string(raw) != deadline+" owed\n" {

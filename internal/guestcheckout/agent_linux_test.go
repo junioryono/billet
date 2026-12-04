@@ -362,18 +362,22 @@ func TestARestartThatFailedLeavesItsStartOwed(t *testing.T) {
 		t.Fatalf("the owed start started %d (%v), want once", started, err)
 	}
 
-	// A STOP THAT STANDS OWES NOTHING (#1463): a later settle and refused removal never undo it.
-	if err := os.WriteFile(marker, []byte("4102444800\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	// A STOP THAT STANDS OWES NOTHING (#1463): a later settle and refused removal never undo it;
+	// NOR AN AGENT ITS SUPERVISOR STARTS, whose restart is its own.
 
-	a.Restart = func(context.Context) error { return fmt.Errorf("stopped: %w", ErrNotEnded) }
-	if err := a.Start(t.Context()); !errors.Is(err, ErrNotEnded) {
-		t.Fatalf("a start whose unit's stop stands answered %v, want ErrNotEnded", err)
-	}
+	for _, stands := range []error{ErrNotEnded, ErrHandedOver} {
+		if err := os.WriteFile(marker, []byte("4102444800\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatalf("a start whose unit's stop stands left its start owed (%v)", err)
+		a.Restart = func(context.Context) error { return fmt.Errorf("stood: %w", stands) }
+		if err := a.Start(t.Context()); !errors.Is(err, stands) {
+			t.Fatalf("a start answered %v, want %v", err, stands)
+		}
+
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("a start answered %v left its start owed (%v)", stands, err)
+		}
 	}
 }
 
@@ -397,11 +401,26 @@ func TestAnEndRecordedIsNoAgentWhateverItLeftRunning(t *testing.T) {
 		marker := filepath.Join(t.TempDir(), "agent-settled")
 		t.Setenv("BILLET_TEST_MARKER", marker)
 
+		// THE ATTEMPT IT ENDS IS NAMED, only where it ends an agent, before it signals the unit.
+		named := ""
 		a := SystemdAgent{Systemctl: systemctl, Unit: agentUnit, CgroupRoot: root, Marker: marker,
-			AttemptEnded: func() (bool, error) { return c.ended, c.err }}
+			AttemptEnded: func() (bool, error) { return c.ended, c.err },
+			Ending: func() error {
+				if _, err := os.Stat(calls); os.IsNotExist(err) {
+					named = "before"
+				} else {
+					named = "after"
+				}
+
+				return nil
+			}}
 
 		if err := a.End(t.Context()); err != nil {
 			t.Fatalf("%s: End: %v", name, err)
+		}
+
+		if want := map[bool]string{true: "", false: "before"}[c.idle]; named != want {
+			t.Errorf("%s: the settle named its attempt %q its signal, want %q", name, named, want)
 		}
 
 		if got := calledWith(t, calls); !strings.HasPrefix(got, "kill --signal=SIGTERM -- "+agentUnit) {

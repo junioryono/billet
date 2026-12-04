@@ -37,9 +37,12 @@ type SystemdAgent struct {
 	// running in its unit's cgroup. Nil reads the cgroup alone.
 	AttemptEnded func() (bool, error)
 	// Restart starts the agent again for a settle that ended it (#1463): its unit's reload
-	// where it is active, nothing where a stop of it stands (ErrNotEnded), and could-not-tell
-	// anywhere else. Required by Start.
+	// where it is active, nothing where a stop of it stands (ErrNotEnded), not started where it
+	// ended as it started (ErrHandedOver), and could-not-tell anywhere else. Required by Start.
 	Restart func(ctx context.Context) error
+	// Ending names the attempt that runs as one this settle ends, before it is signalled, so its
+	// supervisor takes its stop as the settle's however late it looks (#1463). Nil names none.
+	Ending func() error
 	// syncDir writes back a directory's filesystem, syncfs unless a test says otherwise.
 	syncDir func(dir string) error
 }
@@ -109,6 +112,13 @@ func (a SystemdAgent) End(ctx context.Context) error {
 	// so nothing writes to the home or the checkout past their sync.
 	if emptyErr == nil && empty {
 		return nil
+	}
+
+	// AN AGENT THIS SETTLE ENDS IS NAMED FIRST, for its supervisor alone, which would otherwise
+	// take a stop it saw late for its owner's: a name that could not be written changes nothing
+	// of the settle, whose end and sync come first.
+	if !none && a.Ending != nil {
+		_ = a.Ending()
 	}
 
 	// THE WHOLE CGROUP, the tmux server and every agent it holds: each is told to end, and
@@ -286,8 +296,8 @@ func (a SystemdAgent) Start(ctx context.Context) error {
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, ErrNotEnded):
-		// A STOP OF ITS UNIT STANDS: nothing started, and nothing owed to undo it later.
+	case errors.Is(err, ErrNotEnded), errors.Is(err, ErrHandedOver):
+		// A STOP OF ITS UNIT STANDS, or its supervisor starts it: nothing owed either way.
 		return err
 	}
 

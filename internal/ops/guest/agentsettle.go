@@ -2,32 +2,39 @@ package guest
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	iofs "io/fs"
 	"os"
-	"os/exec"
+	"syscall"
 
+	"github.com/junioryono/billet/internal/guestagentstate"
 	"github.com/junioryono/billet/internal/guestcheckout"
 )
 
 // THE SETTLE'S SIDE OF THE AGENT (#1316, #1463). A settle before the VM's stop ends the agent's
 // unit's processes, and a refused removal asks for it to be started again. Both read the agent
 // by its attempt, as the supervisor does: a settle found no agent where the attempt that runs
-// recorded its agent's end, and the start again is the unit's reload of that attempt, which
-// systemd refuses for a unit somebody stopped.
+// recorded its agent's end and no start of it is under way, and the start again is the unit's
+// reload of that attempt, which systemd refuses for a unit somebody stopped.
+
+// defaultAgentSettleEnded is where a settle that ends a running agent names its attempt, root's,
+// so the supervisor takes that attempt's stop as the settle's however late it looks.
+const defaultAgentSettleEnded = "/run/billet/agent-settle-ended"
 
 // agentSettle is what a settle reads and does of the agent: the attempt that runs and where its
-// end is recorded, the restart the unit's reload acts on, and systemd's word on the unit.
+// end is recorded, the restart the unit's reload acts on, the note of the attempt a settle ended,
+// and systemd's word on the unit.
 type agentSettle struct {
-	// attempt is the attempt's record, root's; state the account's directory its end is recorded
-	// in; ticket the restart the unit's reload acts on, root's.
-	attempt, state, ticket string
-	rootOnly               func(iofs.FileInfo) bool
-	// unitState, reload and restart are systemd's: the unit's state, its reload, and its restart.
+	// attempt is the attempt's record, root's, beside its start's lock; state the account's
+	// directory its end is recorded in; ticket the restart the unit's reload acts on, and note the
+	// attempt a settle ended, each root's.
+	attempt, state, ticket, note string
+	rootOnly                     func(iofs.FileInfo) bool
+	// unitState and reload are systemd's: the unit's state, and its reload.
 	unitState func(ctx context.Context) (string, error)
 	reload    func(ctx context.Context) error
-	restart   func(ctx context.Context) error
 }
 
 // newAgentSettle is the guest's agentSettle, of unit by systemctl.
@@ -35,42 +42,101 @@ func newAgentSettle(systemctl, unit string) agentSettle {
 	u := systemdUnit{systemctl: systemctl, unit: unit}
 
 	return agentSettle{attempt: defaultAgentAttempt, state: defaultAgentState, ticket: defaultAgentRestart,
-		rootOnly: rootOnly, unitState: u.state, reload: u.reload, restart: u.restart}
+		note: defaultAgentSettleEnded, rootOnly: rootOnly, unitState: u.state, reload: u.reload}
 }
 
-// attemptEnded says whether the attempt that runs now recorded its agent's end: false where no
-// attempt is recorded, or none was recorded for it; an error where either cannot be read.
+// attemptEnded says whether the attempt that runs now recorded its agent's end, for a settle
+// deciding whether it found an agent: false while a start of the agent holds its lock (its
+// session may be starting, under a new attempt or the one recorded), where no attempt is
+// recorded, or none was recorded for it; an error where any of them cannot be read.
 func (s agentSettle) attemptEnded() (bool, error) {
+	if starting, err := agentStarting(s.attempt); err != nil || starting {
+		return false, err
+	}
+
+	_, end, err := s.recordedEnd()
+	if err != nil || end == nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+// recordedEnd is the attempt recorded now and how its agent ended, as its command recorded it:
+// "" where no attempt is recorded, and a nil end where none was recorded for it.
+func (s agentSettle) recordedEnd() (string, *agentExit, error) {
 	attempt, err := readAttempt(s.attempt, s.rootOnly)
 
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return false, nil
+		return "", nil, nil
 	case err != nil:
-		return false, err
+		return "", nil, err
 	}
 
-	_, err = readAgentExit(s.state, attempt)
+	end, err := readAgentExit(s.state, attempt)
 
 	switch {
 	case err == nil:
-		return true, nil
+		return attempt, &end, nil
 	case errors.Is(err, os.ErrNotExist):
-		return false, nil
+		return attempt, nil, nil
 	default:
-		return false, err
+		return attempt, nil, err
 	}
+}
+
+// agentStarting says whether a start of the agent holds its lock, beside the attempt's record at
+// attempt: asked without waiting, and let go of at once.
+func agentStarting(attempt string) (bool, error) {
+	f, err := os.OpenFile(attempt+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return false, fmt.Errorf("open the agent's start lock: %w", err)
+	}
+	defer f.Close()
+
+	switch err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); {
+	case err == nil:
+		return false, nil
+	case errors.Is(err, syscall.EWOULDBLOCK):
+		return true, nil
+	default:
+		return false, fmt.Errorf("ask the agent's start lock: %w", err)
+	}
+}
+
+// ending names the attempt recorded now as the one a settle ends, before the settle signals it.
+func (s agentSettle) ending() error {
+	attempt, err := readAttempt(s.attempt, s.rootOnly)
+	if err != nil {
+		return err
+	}
+
+	return writeRootRecord(s.note, agentSettleEnded{Attempt: attempt})
+}
+
+// agentSettleEnded is the attempt a settle ended.
+type agentSettleEnded struct {
+	Attempt string `json:"attempt"`
+}
+
+// endedBySettle says a settle named attempt as one it ended.
+func endedBySettle(note, attempt string, roots func(iofs.FileInfo) bool) bool {
+	var r agentSettleEnded
+
+	return readRootRecord(note, roots, map[string]bool{"attempt": true}, &r) == nil && r.Attempt == attempt
 }
 
 // startAgain starts the agent a settle ended again, by its unit's state (#1463):
 //
-//   - active: the unit's reload, on a restart of the attempt recorded now, which systemd refuses
-//     if the unit is stopped meanwhile and the start acts on only while that attempt runs;
-//   - inactive: nothing, guestcheckout.ErrNotEnded, where the attempt recorded now recorded its
-//     agent's end, so a stop stands; could-not-tell where there is no such attempt or end;
-//   - failed, a start the settle held back at the guest's boot: the unit's restart, from its
-//     request;
-//   - anything else, or a state that could not be told: could-not-tell.
+//   - active: the unit's reload, on a restart of the attempt recorded now (none, where a start a
+//     settle held back recorded none), which systemd refuses if the unit is stopped meanwhile and
+//     the start acts on only while that attempt runs; nothing, guestcheckout.ErrNotEnded, where
+//     its owner exited it; and guestcheckout.ErrHandedOver where the start answered for an agent
+//     that crashed as it started, which its supervisor starts again;
+//   - inactive: guestcheckout.ErrNotEnded where the attempt recorded now recorded its agent's end,
+//     so a stop stands; could-not-tell where there is no such attempt or end;
+//   - anything else, or a state that could not be told: could-not-tell, never a start.
 func (s agentSettle) startAgain(ctx context.Context) error {
 	state, err := s.unitState(ctx)
 	if err != nil {
@@ -79,45 +145,71 @@ func (s agentSettle) startAgain(ctx context.Context) error {
 
 	switch state {
 	case unitActive:
-		attempt, err := readAttempt(s.attempt, s.rootOnly)
-		if err != nil {
-			return fmt.Errorf("read the attempt the agent's unit runs: %w", err)
-		}
-
-		if err := writeRootRecord(s.ticket, agentRestart{Attempt: attempt, Settle: true}); err != nil {
-			return fmt.Errorf("ask the agent's restart: %w", err)
-		}
-
-		if err := s.reload(ctx); err != nil {
-			// A STOP THAT CAME MEANWHILE, which systemd refused the reload for, stands as any other.
-			if after, stateErr := s.unitState(ctx); stateErr == nil && after == unitInactive {
-				return errors.Join(err, s.stopped())
-			}
-
-			return err
-		}
-
-		return nil
 	case unitInactive:
 		return s.stopped()
-	case unitFailed:
-		return s.restart(ctx)
 	default:
 		return fmt.Errorf("the agent's unit is %s, so it is not started again", state)
 	}
+
+	attempt, end, err := s.recordedEnd()
+	if err != nil {
+		return fmt.Errorf("read the attempt the agent's unit runs: %w", err)
+	}
+
+	if chose(end) {
+		return fmt.Errorf("the agent's owner exited it: %w", guestcheckout.ErrNotEnded)
+	}
+
+	request, err := newRequest()
+	if err != nil {
+		return err
+	}
+
+	if err := writeRootRecord(s.ticket, agentRestart{Attempt: attempt, Request: request, Settle: true}); err != nil {
+		return fmt.Errorf("ask the agent's restart: %w", err)
+	}
+
+	if err := s.reload(ctx); err != nil {
+		// A STOP THAT CAME MEANWHILE, which systemd refused the reload for, and an exit its owner
+		// chose as the start watched it, each stand as any other.
+		if after, stateErr := s.unitState(ctx); stateErr == nil && after == unitInactive {
+			return errors.Join(err, s.stopped())
+		}
+
+		if _, end, endErr := s.recordedEnd(); endErr == nil && chose(end) {
+			return fmt.Errorf("the agent's owner exited it as it started: %w", errors.Join(err,
+				guestcheckout.ErrNotEnded))
+		}
+
+		return err
+	}
+
+	// AN AGENT THAT ENDED AS IT STARTED is not started: its start answered for a crash it handed
+	// to the supervisor.
+	if _, end, err := s.recordedEnd(); err != nil || end != nil {
+		return fmt.Errorf("the agent ended as it started again, and its supervisor starts it: %w",
+			errors.Join(err, guestcheckout.ErrHandedOver))
+	}
+
+	return nil
+}
+
+// chose says an end its agent's command recorded was its owner's choice.
+func chose(end *agentExit) bool {
+	return end != nil && end.how() == guestagentstate.ExitDeliberate
 }
 
 // stopped is an inactive unit's answer: guestcheckout.ErrNotEnded only on proof its stop was of
 // an agent that ended, the attempt recorded now having recorded its end; could-not-tell
 // otherwise, never an agent that is not there.
 func (s agentSettle) stopped() error {
-	ended, err := s.attemptEnded()
+	_, end, err := s.recordedEnd()
 
 	switch {
 	case err != nil:
 		return fmt.Errorf("the agent's unit is stopped, and whether its agent's end was recorded could not be read: %w",
 			err)
-	case !ended:
+	case end == nil:
 		return errors.New("the agent's unit is stopped with no end of its agent recorded, so whether it was " +
 			"stopped could not be told")
 	}
@@ -126,23 +218,15 @@ func (s agentSettle) stopped() error {
 		guestcheckout.ErrNotEnded)
 }
 
-// The states of the agent's unit a settle's start acts on, beside unitActive.
-const (
-	unitInactive = "inactive"
-	unitFailed   = "failed"
-)
-
-// restart restarts the unit, within restartBound, from its request: NEVER OVER ANOTHER JOB, as
-// reload.
-func (u systemdUnit) restart(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, restartBound)
-	defer cancel()
-
-	//nolint:gosec // G204: systemctl by the absolute path the service was started with, and the unit it names.
-	out, err := exec.CommandContext(ctx, u.systemctl, "restart", "--job-mode=fail", "--", u.unit).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("restart %s: %w (%d bytes said)", u.unit, err, len(out))
+// newRequest is a restart's own identity, which the start that acts on it answers by.
+func newRequest() (string, error) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("draw the agent's restart: %w", err)
 	}
 
-	return nil
+	return fmt.Sprintf("%x", raw), nil
 }
+
+// The state of the agent's unit a settle's start acts on, beside unitActive.
+const unitInactive = "inactive"

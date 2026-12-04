@@ -504,49 +504,12 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	// A RESTART ITS ASKER NO LONGER OWNS (#1391) starts nothing and owes a settle nothing:
-	// judged before the settle's marker is read, and again under the start's lock.
-	var ticket agentRestart
-
+	// A RESTART ITS ASKER NO LONGER OWNS (#1391) starts nothing: judged before anything else, and
+	// again under the start's lock.
 	if *restart != "" {
-		if _, ticket, err = restartOf(c, *restart, rootOnly); err != nil {
+		if _, _, err := restartOf(c, *restart, rootOnly); err != nil {
 			return err
 		}
-	}
-
-	// NOT WHILE ITS HOME IS SETTLED FOR A STOP (#1316): a start queued at boot that runs after
-	// the settle answered would start the writer again before the VMM is stopped.
-	// Past its deadline, no stop is under way for that settle, and the agent starts: a
-	// refused removal whose start again never reached the guest leaves the marker behind.
-	// HELD, THE START IT REFUSES IS OWED, so a refused removal starts the agent; LAPSED, IT IS
-	// THIS START'S TO CLEAR. One reading under the marker's lock.
-	// A RESTART IS HELD BACK WITHOUT A WORD TO THE MARKER (#1463), and says so to its asker, who
-	// asks again once the settle lets go: only a start queued at boot owes the settle its start.
-	until, held, err := guestcheckout.HoldStart(settledMarker, time.Now, *restart == "")
-	if err != nil {
-		return fmt.Errorf("billet guest agent start: whether the home was settled for a stop: %w", err)
-	}
-
-	if held && *restart != "" {
-		ticket.Held = true
-		if err := writeRootRecord(*restart, ticket); err != nil {
-			return fmt.Errorf("billet guest agent start: say the restart was held back by a settle: %w", err)
-		}
-	}
-
-	if held {
-		return fmt.Errorf("billet guest agent start: this workspace's home was settled for its VM's stop, so its "+
-			"agent is not started before %s; a refused removal starts it again", until.UTC().Format(time.RFC3339))
-	}
-
-	account, err := agentAccount(c.user)
-	if err != nil {
-		return err
-	}
-
-	environment, err := agentEnvironment(c, account)
-	if err != nil {
-		return err
 	}
 
 	// THE PARENTS ROOT'S AND PASSABLE, made so where a guest has none yet: a parent made 0700
@@ -578,6 +541,59 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer unlock()
 
+	// A SUPERVISOR'S RESTART (#1391), its unit's reload: only of the attempt it judged ended,
+	// still the one recorded under this lock, so a start that replaced it meanwhile is never
+	// undone; and a resume of its conversation, never asked its prompt again.
+	var ticket agentRestart
+
+	if *restart != "" {
+		if c, ticket, err = restartOf(c, *restart, rootOnly); err != nil {
+			return err
+		}
+	}
+
+	// NOT WHILE ITS HOME IS SETTLED FOR A STOP (#1316): a start queued at boot that runs after
+	// the settle answered would start the writer again before the VMM is stopped. Past its
+	// deadline, no stop is under way for that settle, and the agent starts: a refused removal
+	// whose start again never reached the guest leaves the marker behind. One reading under the
+	// marker's lock, AND UNDER THE START'S OWN (#1463): a settle that reads the agent's attempt
+	// while this start holds its lock takes the agent as starting, so no attempt this start
+	// records is ever one a settle took for ended.
+	until, held, err := guestcheckout.HoldStart(settledMarker, time.Now, *restart == "")
+	if err != nil {
+		return fmt.Errorf("billet guest agent start: whether the home was settled for a stop: %w", err)
+	}
+
+	switch {
+	case held && *restart != "":
+		// A RESTART IS HELD BACK WITHOUT A WORD TO THE MARKER, and answers its asker's request
+		// beside it, so its asker asks again once the settle lets go.
+		ticket.Held = true
+		if err := writeRootRecord(heldPath(*restart), ticket); err != nil {
+			return fmt.Errorf("billet guest agent start: answer that a settle held the restart back: %w", err)
+		}
+
+		return fmt.Errorf("billet guest agent start: this workspace's home was settled for its VM's stop, so its "+
+			"agent is not started again before %s; its asker asks again", until.UTC().Format(time.RFC3339))
+	case held:
+		// HELD, THE START IT REFUSES IS OWED, and the start answers done: its unit stays active,
+		// so a refused removal's reload starts the agent, which a failed unit could never be.
+		_, _ = fmt.Fprintf(env.Stdout, "this workspace's home was settled for its VM's stop, so its agent is not "+
+			"started before %s; a refused removal starts it\n", until.UTC().Format(time.RFC3339))
+
+		return nil
+	}
+
+	account, err := agentAccount(c.user)
+	if err != nil {
+		return err
+	}
+
+	environment, err := agentEnvironment(c, account)
+	if err != nil {
+		return err
+	}
+
 	// THE HOOKS' DIRECTORY IS THE ACCOUNT'S ALONE, so what they write (a notification's
 	// text among it) is the guest's word in a place nothing of billet's decides from, and
 	// its tmux socket is reached by that account and root.
@@ -591,15 +607,6 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 
 	if err := os.Chmod(c.state, 0o700); err != nil {
 		return fmt.Errorf("hold %s to 0700: %w", c.state, err)
-	}
-
-	// A SUPERVISOR'S RESTART (#1391), its unit's reload: only of the attempt it judged ended,
-	// still the one recorded under this lock, so a start that replaced it meanwhile is never
-	// undone; and a resume of its conversation, never asked its prompt again.
-	if *restart != "" {
-		if c, _, err = restartOf(c, *restart, rootOnly); err != nil {
-			return err
-		}
 	}
 
 	if running, err := agentRunning(ctx, c, account, environment); err != nil || running {
@@ -927,10 +934,25 @@ func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) 
 		return c, r, fmt.Errorf("read the agent's restart: %w", err)
 	}
 
+	// THE ATTEMPT IT NAMES, or none where it names none and none is recorded: a settle's restart of
+	// a start the settle held back before it recorded one.
 	now, err := readAttempt(c.attempt, roots)
-	if err != nil || now != r.Attempt {
+
+	switch {
+	case r.Attempt == "" && errors.Is(err, os.ErrNotExist):
+	case err != nil || now != r.Attempt:
 		return c, r, errors.New("the attempt the restart would start again is no longer the one recorded, so " +
 			"nothing is started")
+	}
+
+	// AN EXIT ITS OWNER CHOSE STANDS (#1463): a settle's restart of an agent its owner exited as the
+	// settle came starts nothing, and an end that cannot be read may be one.
+	if r.Settle && r.Attempt != "" {
+		if end, err := readAgentExit(c.state, r.Attempt); err == nil && end.how() == guestagentstate.ExitDeliberate ||
+			err != nil && !errors.Is(err, os.ErrNotExist) {
+			return c, r, errors.New("the agent's owner exited it, or how it ended could not be read, so it is not " +
+				"started again")
+		}
 	}
 
 	switch {

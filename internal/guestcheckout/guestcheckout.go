@@ -571,6 +571,10 @@ func SettledUntil(path string, now time.Time) (time.Time, bool, error) {
 // ErrNotEnded is an agent's Start that started nothing, since no settle ended it.
 var ErrNotEnded = errors.New("guestcheckout: no settle ended the coding agent")
 
+// ErrHandedOver is an agent's Start whose agent ended as it started, which its supervisor starts
+// again (#1463): not started, and owing nothing, since the supervisor's restart is its own.
+var ErrHandedOver = errors.New("guestcheckout: the coding agent ended as it started, and its supervisor starts it")
+
 // The bounds of settling the home (#1316), from the request's reading to the answer: the
 // asker's own bound is SettleBound and a little more.
 const (
