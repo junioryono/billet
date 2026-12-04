@@ -88,6 +88,11 @@ type Controller struct {
 	// reads is when each running run's agent was last read, and asked when each refused
 	// suspend was last asked again.
 	reads, asked map[string]time.Time
+	// restarted is each running run whose agent this controller saw its guest's supervisor start
+	// again (#1391): the empty record of an attempt after a restart says nothing of whether the
+	// agent began the run, so it is never failed as one that did not start. In memory, as reads
+	// is: a successor that missed the restart judges as before.
+	restarted map[string]bool
 }
 
 // Option steers a controller, for internal/app and the harnesses.
@@ -153,7 +158,7 @@ func New(d Deps, opts ...Option) (*Controller, error) {
 
 	c := &Controller{alloc: d.Alloc, proofs: d.Proofs, removals: d.Removals, agents: d.Agents, branches: d.Branches,
 		prs: d.PullRequests, settings: d.Settings, homes: d.Homes, log: log, now: time.Now, every: defaultInterval,
-		reads: map[string]time.Time{}, asked: map[string]time.Time{}}
+		reads: map[string]time.Time{}, asked: map[string]time.Time{}, restarted: map[string]bool{}}
 
 	for _, opt := range opts {
 		opt(c)
@@ -223,6 +228,12 @@ func (c *Controller) Pass(ctx context.Context) error {
 	for id := range c.reads {
 		if !open[id] {
 			delete(c.reads, id)
+		}
+	}
+
+	for id := range c.restarted {
+		if !open[id] {
+			delete(c.restarted, id)
 		}
 	}
 
@@ -551,6 +562,8 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 	// AN AGENT ITS SUPERVISOR IS STARTING AGAIN holds the run: its new attempt has recorded
 	// nothing yet, which is never an agent that did not start.
 	if agent.Read && agent.Session == agentSessionRestarting {
+		c.restarted[run.ID] = true
+
 		return nil
 	}
 
@@ -587,7 +600,7 @@ func (c *Controller) running(ctx context.Context, run schedule.Run) error {
 	// started; one nothing answered for, or whose record its guest could not read (unknown),
 	// is held, its time limit still counting. Both times are the plane's, never the guest's
 	// clock against the plane's.
-	if late && agent.Read && agent.State == agentNone && !exited {
+	if late && agent.Read && agent.State == agentNone && !exited && !c.restarted[run.ID] {
 		return c.end(ctx, run, schedule.OutcomeFailed, schedule.ReasonAgentNotStarted)
 	}
 

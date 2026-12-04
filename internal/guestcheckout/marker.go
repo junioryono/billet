@@ -79,15 +79,16 @@ func MarkStartOwed(path string, until time.Time) error {
 // one holds at now, deciding and writing under its lock (#1391): the coding agent's supervisor
 // hands a settle the start of an agent that ended unexpectedly, so a refused removal starts it;
 // a marker a refused removal's start has already taken is never made again, which would hold
-// that very start back. It answers whether one held.
-func MarkHeldStartOwed(path string, now time.Time) (bool, error) {
+// that very start back. Whether it holds is judged at the time now gives once the lock is held,
+// never one read before a wait for it. It answers whether one held.
+func MarkHeldStartOwed(path string, now func() time.Time) (bool, error) {
 	unlock, err := lockMarker(path)
 	if err != nil {
 		return false, err
 	}
 	defer unlock()
 
-	until, held, err := SettledUntil(path, now)
+	until, held, err := SettledUntil(path, now())
 	if err != nil || !held {
 		return false, err
 	}

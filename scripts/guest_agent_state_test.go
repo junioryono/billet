@@ -76,13 +76,14 @@ func TestTheAgentStateServiceShipsAsAUnitOnlyTheWorkspaceStarts(t *testing.T) {
 func runAgentStateGate(t *testing.T, unit string, links []string) string {
 	t.Helper()
 
-	return runUnitGate(t, "BILLET_GUEST_AGENT_STATE_GATE", "billet-guest-agent-state.service", unit, links)
+	return runUnitGate(t, "BILLET_GUEST_AGENT_STATE_GATE", "billet-guest-agent-state.service", unit, links, nil)
 }
 
 // runUnitGate executes check-guest-image.sh's block between marker's BEGIN and END against an
-// image root holding unit ("" for none) as name and, for each of links, an enabling link, and
-// answers what it said. A link named "no-lib" removes usr/lib/systemd, so the search fails.
-func runUnitGate(t *testing.T, marker, name, unit string, links []string) string {
+// image root holding unit ("" for none) as name, each of others by its name, and, for each of
+// links, an enabling link, and answers what it said. A link named "no-lib" removes
+// usr/lib/systemd, so the search fails.
+func runUnitGate(t *testing.T, marker, name, unit string, links []string, others map[string]string) string {
 	t.Helper()
 
 	raw, err := os.ReadFile("check-guest-image.sh")
@@ -102,6 +103,12 @@ func runUnitGate(t *testing.T, marker, name, unit string, links []string) string
 
 	for _, d := range []string{system, filepath.Join(mnt, "usr", "lib", "systemd", "system")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for other, text := range others {
+		if err := os.WriteFile(filepath.Join(system, other), []byte(text), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}

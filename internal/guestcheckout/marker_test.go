@@ -76,7 +76,7 @@ func TestAMarkerIsMadeOwedOnlyWhileItHolds(t *testing.T) {
 	t.Parallel()
 
 	marker := filepath.Join(t.TempDir(), "agent-settled")
-	now := time.Unix(1_800_000_000, 0)
+	now := func() time.Time { return time.Unix(1_800_000_000, 0) }
 
 	if held, err := MarkHeldStartOwed(marker, now); err != nil || held {
 		t.Errorf("an absent marker answered held %t (%v)", held, err)

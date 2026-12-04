@@ -218,28 +218,32 @@ type agentSupervisor struct {
 	reload    func(ctx context.Context) error
 	log       io.Writer
 
-	// seen is the attempt last read, up whether its session was seen up since, upSince when,
-	// and judged the attempt whose end was decided.
+	// loaded says the record an earlier supervisor left was read, or proved absent: nothing is
+	// judged before, so a record that could not be read never resets the count.
+	loaded bool
+	// seen is the attempt last read, up whether its session was seen up (or a start of the
+	// supervisor's own said it was), upSince since when without a break, and judged the attempt
+	// whose end was decided.
 	seen, judged string
 	up           bool
 	upSince      time.Time
 	// restarts is how many times in a row the supervisor has started the agent again, and
-	// pending the restart it is waiting to ask.
+	// pending the restart it is waiting to ask, or asked.
 	restarts int
 	pending  *pendingRestart
 }
 
 // pendingRestart is a restart the supervisor decided: of attempt, whose agent ended how, due
-// at due.
+// at due, and whether its reload was asked, after which it is never asked again but only read
+// back.
 type pendingRestart struct {
 	attempt, how string
 	due          time.Time
+	asked        bool
 }
 
 // run supervises until ctx ends.
 func (s *agentSupervisor) run(ctx context.Context) {
-	s.load()
-
 	tick := time.NewTicker(superviseEvery)
 	defer tick.Stop()
 
@@ -256,26 +260,41 @@ func (s *agentSupervisor) run(ctx context.Context) {
 
 // load takes up what an earlier supervisor's record says: its count of restarts, which root's
 // record alone keeps, a restart it was waiting to ask, which is asked when it was due and
-// charged nothing more, and an attempt it judged exited.
-func (s *agentSupervisor) load() {
+// charged nothing more, an attempt it judged exited, and one it saw running. It answers whether
+// the record was read or proved absent; one that could not be read is asked again.
+func (s *agentSupervisor) load() bool {
 	r, err := readSupervision(s.c.supervision, s.c.rootOnly)
-	if err != nil {
-		return
+
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		s.loaded = true
+
+		return true
+	case err != nil:
+		return false
 	}
 
-	s.restarts = r.Restarts
+	s.restarts, s.loaded = r.Restarts, true
 
 	switch r.Phase {
 	case phaseRestarting:
 		s.pending = &pendingRestart{attempt: r.Attempt, how: r.Exit, due: r.Due}
 	case phaseExited:
 		s.judged = r.Attempt
+	case phaseRunning:
+		s.seen, s.up, s.upSince = r.Attempt, true, time.Now()
 	}
+
+	return true
 }
 
 // step reads the attempt and its session once, carries a pending restart on, and judges an
 // attempt whose agent ended: its command recorded its end, or its session, seen up, is down.
 func (s *agentSupervisor) step(ctx context.Context) {
+	if !s.loaded && !s.load() {
+		return
+	}
+
 	attempt, err := readAttempt(s.c.attempt, s.c.rootOnly)
 	if err != nil {
 		// NO ATTEMPT YET, or one that cannot be read: nothing to judge, and nothing pending is
@@ -299,20 +318,30 @@ func (s *agentSupervisor) step(ctx context.Context) {
 
 	// ITS COMMAND RECORDED ITS END, whatever its unit's cgroup still holds: a process the agent
 	// started and left running (a server it ran in the background) keeps the cgroup populated
-	// after the agent itself has ended.
+	// after the agent itself has ended. A record that cannot be read is no record that is not
+	// there: it may say the agent exited by its own choice.
+	end, err := readAgentExit(s.c.state, attempt)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+
+	recorded := err == nil
+
 	switch session := agentSessionOf(s.c); {
-	case s.endRecorded(attempt):
+	case recorded:
 	case session == guestagentstate.SessionUp:
 		if !s.up {
 			s.up, s.upSince = true, time.Now()
 		}
 
-		// UP LONG ENOUGH, its restarts no longer count against it.
+		// UP LONG ENOUGH, its restarts no longer count against it: the count kept until that is
+		// recorded.
 		if s.restarts > 0 && time.Since(s.upSince) >= agentStable {
-			s.restarts = 0
+			kept := s.restarts
 
+			s.restarts = 0
 			if err := s.record(attempt, phaseRunning, "", time.Time{}); err != nil {
-				s.restarts = 1
+				s.restarts = kept
 			}
 		}
 
@@ -322,51 +351,47 @@ func (s *agentSupervisor) step(ctx context.Context) {
 		return
 	}
 
-	s.judge(ctx, attempt)
+	how := guestagentstate.ExitUnknown
+	if recorded {
+		how = end.how()
+	}
+
+	s.judge(ctx, attempt, how)
 }
 
-// endRecorded says attempt's command left a record of how its agent ended; one that cannot be
-// looked up says nothing, and the session decides.
-func (s *agentSupervisor) endRecorded(attempt string) bool {
-	_, err := os.Lstat(filepath.Join(s.c.state, exitName(attempt)))
-
-	return err == nil
-}
-
-// judge decides what becomes of attempt, whose agent ended: nothing, under a settle or a stop
-// of its unit; exited, by its own choice, its stop, a start that named no conversation, or a
-// crash past the limit; or a restart, recorded before anything waits on it. Whatever it cannot
-// tell is judged again at the next step, and charges nothing.
-func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
-	how := s.how(attempt)
-	crash := how == guestagentstate.ExitCrashed || how == guestagentstate.ExitUnknown
-
-	// UNDER A SETTLE for its VM's stop, which ended it, or found it already ended: never a
-	// crash to restart here. One that ended unexpectedly is the settle's to start again, so a
-	// refused removal does; marked under the marker's own lock, and only while it holds.
-	switch held, err := s.settled(crash); {
-	case err != nil:
-		return
-	case held:
-		s.judged = attempt
-		s.say("the agent's session ended under a settle for its VM's stop; it is not started again here")
-
+// judge decides what becomes of attempt, whose agent ended how: nothing, under a settle or with
+// its unit stopped; exited, by its own choice, its stop, a start that named no conversation, or
+// a crash past the limit; handed to a settle that holds; or a restart, recorded before anything
+// waits on it. Whatever it cannot tell is judged again at the next step, and charges nothing.
+func (s *agentSupervisor) judge(ctx context.Context, attempt, how string) {
+	// ITS UNIT AS SYSTEMD HAS IT, before anything is handed on: a unit stopped by a person is
+	// never started again, by this or by a settle, and one systemd is moving is asked again.
+	state, err := s.unitState(ctx)
+	if err != nil || transitional[state] {
 		return
 	}
 
-	// ITS UNIT STOPPED OR RESTARTING, by systemd for a person or a refused removal: the start
-	// that follows is someone else's.
-	switch state, err := s.unitState(ctx); {
-	case err != nil:
-		return
-	case state != unitActive:
-		s.judged = attempt
-
+	// UNDER A SETTLE for its VM's stop, which ended it or found it ended: never a crash to start
+	// again here.
+	_, held, err := guestcheckout.SettledUntil(s.marker, time.Now())
+	if err != nil {
 		return
 	}
 
-	if !crash {
+	if how != guestagentstate.ExitCrashed && how != guestagentstate.ExitUnknown {
+		if held {
+			s.leave(attempt, "the agent's session ended under a settle for its VM's stop")
+
+			return
+		}
+
 		s.exited(attempt, how, "it ended by its own choice or its stop")
+
+		return
+	}
+
+	if state != unitActive {
+		s.leave(attempt, "the agent's unit is "+state+", so it is not started again here")
 
 		return
 	}
@@ -386,6 +411,19 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 		return
 	}
 
+	// A CRASH THIS WOULD START AGAIN, AS A SETTLE CAME: the settle's to start, so a refused
+	// removal does; marked under the marker's own lock, and only while it still holds.
+	if held {
+		switch owed, err := s.owe(); {
+		case err != nil:
+			return
+		case owed:
+			s.leave(attempt, "the agent ended as a settle came; a refused removal starts it again")
+
+			return
+		}
+	}
+
 	// RECORDED BEFORE ANYTHING WAITS ON IT, or not decided at all: the state service answers
 	// restarting, never the ended agent's record, from the moment a restart is pending.
 	p := &pendingRestart{attempt: attempt, how: how, due: time.Now().Add(backOff(s.restarts + 1))}
@@ -402,45 +440,68 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 		"of %d", how, p.due.UTC().Format(time.RFC3339), s.restarts, guestagentstate.MaxRestarts))
 }
 
-// carry carries the pending restart on at a step that read attempt: let go of once another
-// attempt runs (its start's or someone else's), or once a settle or a stop decides; asked of
-// the unit's reload once it is due and nothing decided otherwise. Whatever it cannot tell is
-// asked again at the next step, and charges nothing.
+// transitional are the states systemd moves a unit through: asked again, never judged.
+var transitional = map[string]bool{"activating": true, "deactivating": true, "reloading": true, "refreshing": true}
+
+// carry carries the pending restart on at a step that read attempt: taken up as the start that
+// runs once another attempt runs (its own or someone else's), let go of once a stop or a settle
+// decides or its agent's end turns out to be its own choice, and asked of the unit's reload,
+// once, when it is due. Whatever it cannot tell is asked again at the next step, and charges
+// nothing.
 func (s *agentSupervisor) carry(ctx context.Context, attempt string) {
 	p := s.pending
 
-	if attempt != p.attempt {
-		// ANOTHER ATTEMPT RUNS: what is judged now is it, under the count so far.
-		s.pending = nil
-		s.seen, s.up, s.upSince = attempt, false, time.Time{}
-
+	switch {
+	case attempt != p.attempt:
+		// ANOTHER ATTEMPT RUNS, under the count so far. One the reload began is up as far as its
+		// start said, so an end with nothing recorded (a start whose session never ran) is still
+		// judged.
 		if err := s.record(attempt, phaseRunning, "", time.Time{}); err != nil {
-			s.say(fmt.Sprintf("the supervisor's record of a new attempt could not be written: %v", err))
+			return
 		}
+
+		s.pending = nil
+		s.seen, s.up, s.upSince = attempt, p.asked, time.Now()
+
+		return
+	case p.asked:
+		// ITS RELOAD BEGAN NO ATTEMPT (held back by a settle, refused, or refused by systemd): one
+		// more end of the same agent, judged again at the next step.
+		s.pending = nil
+		s.seen, s.up, s.upSince, s.judged = attempt, true, time.Now(), ""
+
+		return
+	case time.Now().Before(p.due):
+		return
+	}
+
+	state, err := s.unitState(ctx)
+	switch {
+	case err != nil || transitional[state]:
+		return
+	case state != unitActive:
+		s.leave(attempt, "the agent's unit is "+state+" as the agent was to start again")
 
 		return
 	}
 
-	if time.Now().Before(p.due) {
+	// ITS END READ AGAIN: one its command recorded as its own choice meanwhile is no crash.
+	switch end, err := readAgentExit(s.c.state, attempt); {
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return
+	case err == nil && end.how() != guestagentstate.ExitCrashed:
+		s.exited(attempt, end.how(), "it ended by its own choice or its stop")
+
 		return
 	}
 
 	// A SETTLE THAT CAME WHILE IT WAITED found no agent: it is handed the start, so a refused
 	// removal gives it.
-	switch held, err := s.settled(true); {
+	switch owed, err := s.owe(); {
 	case err != nil:
 		return
-	case held:
-		s.letGo(attempt, "a settle came as the agent was to start again; a refused removal starts it")
-
-		return
-	}
-
-	switch state, err := s.unitState(ctx); {
-	case err != nil:
-		return
-	case state != unitActive:
-		s.letGo(attempt, "the agent's unit was stopped as the agent was to start again")
+	case owed:
+		s.leave(attempt, "a settle came as the agent was to start again; a refused removal starts it")
 
 		return
 	}
@@ -451,60 +512,33 @@ func (s *agentSupervisor) carry(ctx context.Context, attempt string) {
 		return
 	}
 
-	rerr := s.reload(ctx)
+	// ASKED ONCE: what it became is read at the next step, from the attempt then recorded.
+	p.asked = true
 
-	// THE ATTEMPT AFTER IT DECIDES: a new one is the restart's, or a start's that came first,
-	// taken up at the next step; the same one is a start that never began an attempt (held
-	// back by a settle, refused, or a reload systemd refused), judged again as one more end.
-	switch now, err := readAttempt(s.c.attempt, s.c.rootOnly); {
-	case err != nil || now != attempt:
-		return
-	case rerr != nil:
-		s.say(fmt.Sprintf("the agent did not start again: %v", rerr))
-	default:
-		s.say("the agent's start began no attempt")
+	if err := s.reload(ctx); err != nil {
+		s.say(fmt.Sprintf("the agent's unit's reload answered: %v", err))
 	}
-
-	s.pending = nil
-	s.seen, s.up, s.judged = attempt, true, ""
 }
 
-// letGo lets the pending restart of attempt go, saying why: its record is taken away, so the
-// state service answers the session alone.
-func (s *agentSupervisor) letGo(attempt, why string) {
-	s.pending = nil
-	s.judged = attempt
-	s.say(why)
-
-	if err := os.Remove(s.c.supervision); err != nil && !errors.Is(err, os.ErrNotExist) {
-		s.say(fmt.Sprintf("the supervisor's record could not be removed: %v", err))
+// leave lets attempt go to whatever else decides it, saying why: recorded running, its count
+// kept, so the state service answers the session alone and a successor counts on; and judged,
+// only once that is recorded.
+func (s *agentSupervisor) leave(attempt, why string) {
+	if err := s.record(attempt, phaseRunning, "", time.Time{}); err != nil {
+		return
 	}
+
+	s.pending, s.judged = nil, attempt
+	s.say(why)
 }
 
 // backOff is the wait before the nth restart in a row: 2, 4, 8, 16 and 32 seconds.
 func backOff(n int) time.Duration { return restartBackOff << (n - 1) }
 
-// settled says whether a settle's marker holds now; where owe, the agent's start is handed to
-// it, under its lock and only while it holds.
-func (s *agentSupervisor) settled(owe bool) (bool, error) {
-	if owe {
-		return guestcheckout.MarkHeldStartOwed(s.marker, time.Now())
-	}
-
-	_, held, err := guestcheckout.SettledUntil(s.marker, time.Now())
-
-	return held, err
-}
-
-// how is how attempt's agent ended, as its command recorded it: unknown where it recorded
-// nothing this reads.
-func (s *agentSupervisor) how(attempt string) string {
-	e, err := readAgentExit(s.c.state, attempt)
-	if err != nil {
-		return guestagentstate.ExitUnknown
-	}
-
-	return e.how()
+// owe hands the agent's start to a settle whose marker holds, under its lock and judged at the
+// time read under it, answering whether one held.
+func (s *agentSupervisor) owe() (bool, error) {
+	return guestcheckout.MarkHeldStartOwed(s.marker, time.Now)
 }
 
 // conversation is the conversation the agent's start names.
@@ -517,13 +551,13 @@ func (s *agentSupervisor) conversation() (string, error) {
 	return req.Conversation, nil
 }
 
-// exited records attempt as exited, how, and says why.
+// exited records attempt as exited, how, and says why: decided only once it is recorded.
 func (s *agentSupervisor) exited(attempt, how, why string) {
 	if err := s.record(attempt, phaseExited, how, time.Time{}); err != nil {
 		return
 	}
 
-	s.judged = attempt
+	s.pending, s.judged = nil, attempt
 	s.say(fmt.Sprintf("the agent's session ended (%s) and is not started again: %s", how, why))
 }
 
@@ -586,13 +620,16 @@ var inactiveStates = map[string]bool{"inactive": true, "failed": true, "activati
 	"reloading": true, "maintenance": true, "refreshing": true}
 
 // reload reloads the unit, within restartBound: its start, asked of a restart, run in the unit's
-// own cgroup, and refused by systemd when the unit is not active.
+// own cgroup, and refused by systemd when the unit is not active. NEVER OVER ANOTHER JOB: the
+// default job mode replaces a conflicting job systemd has queued, a person's stop among them,
+// and --job-mode=fail refuses the reload instead.
 func (u systemdUnit) reload(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, restartBound)
 	defer cancel()
 
 	//nolint:gosec // G204: systemctl by the absolute path the service was started with, and the unit it names.
-	if out, err := exec.CommandContext(ctx, u.systemctl, "reload", "--", u.unit).CombinedOutput(); err != nil {
+	out, err := exec.CommandContext(ctx, u.systemctl, "reload", "--job-mode=fail", "--", u.unit).CombinedOutput()
+	if err != nil {
 		return fmt.Errorf("reload %s: %w (%d bytes said)", u.unit, err, len(out))
 	}
 

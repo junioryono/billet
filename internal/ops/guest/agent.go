@@ -504,6 +504,14 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	// A RESTART ITS SUPERVISOR NO LONGER OWNS (#1391) starts nothing and owes a settle nothing:
+	// judged before the settle's marker is read, and again under the start's lock.
+	if *restart != "" {
+		if _, err := restartOf(c, *restart, rootOnly); err != nil {
+			return err
+		}
+	}
+
 	// NOT WHILE ITS HOME IS SETTLED FOR A STOP (#1316): a start queued at boot that runs after
 	// the settle answered would start the writer again before the VMM is stopped.
 	// Past its deadline, no stop is under way for that settle, and the agent starts: a
@@ -916,13 +924,14 @@ func startAndWatch(c agentStartConfig, start func(agentStartConfig) (string, err
 	alive, err := staysUp(c)
 
 	// HOW THE ATTEMPT THAT ENDED ENDED, as its command recorded it.
-	e, recorded := agentExit{}, false
+	// A RECORD THAT CANNOT BE READ may say its owner chose the end: no fallback follows it.
+	e, recorded, untold := agentExit{}, false, false
 	if err == nil && !alive {
 		got, rerr := endOf(attempt)
-		e, recorded = got, rerr == nil
+		e, recorded, untold = got, rerr == nil, rerr != nil && !errors.Is(rerr, iofs.ErrNotExist)
 	}
 
-	chose := recorded && e.how() != guestagentstate.ExitCrashed
+	chose := untold || recorded && e.how() != guestagentstate.ExitCrashed
 
 	switch {
 	case err != nil || alive || c.conversation == "" || chose:

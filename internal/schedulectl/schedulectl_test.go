@@ -522,6 +522,37 @@ func TestARunEndsOnlyOnWhatItsOwnAgentDid(t *testing.T) {
 	}
 }
 
+// AN AGENT SEEN RESTARTING IS NEVER FAILED AS ONE THAT DID NOT START (#1391): the empty record of
+// the attempt its supervisor started again says nothing of whether it began the run, past the
+// start window too.
+func TestARestartedAgentIsNeverFailedAsNotStarted(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, schedule.EndKeep, 0)
+	slot := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	h.clock.set(slot)
+	h.pass(t)
+	h.running(t, h.only(t))
+
+	h.clock.set(slot.Add(time.Minute))
+	h.pass(t)
+
+	h.agents.set(Agent{Read: true, Session: "restarting", State: "none"})
+	h.clock.set(slot.Add(2 * time.Minute))
+	h.pass(t)
+
+	h.agents.set(Agent{Read: true, Session: "up", State: "none"})
+	h.clock.set(slot.Add(13 * time.Minute))
+	h.pass(t)
+	h.pass(t)
+
+	if run := h.only(t); run.State != schedule.RunRunning || run.Outcome != "" {
+		t.Errorf("a run whose agent was seen restarting is %s/%s once its new attempt read none past the window, "+
+			"want running", run.State, run.Outcome)
+	}
+}
+
 // A LATER READ THAT RECORDED NOTHING NEVER CLEARS WHAT WAS SEEN: an agent seen working is not
 // failed as never started because its guest later answered none.
 func TestALaterEmptyReadNeverClearsAnAgentSeenWorking(t *testing.T) {

@@ -71,7 +71,7 @@ func TestTheAgentsSupervisorShipsAsAUnitOfItsOwn(t *testing.T) {
 	}
 
 	if got := runUnitGate(t, "BILLET_GUEST_AGENT_SUPERVISE_GATE", "billet-guest-agent-supervise.service",
-		"\n"+unit+"\n", nil); got != "PASS" {
+		"\n"+unit+"\n", nil, map[string]string{"billet-guest-coding-agent.service": "\n" + agentUnit + "\n"}); got != "PASS" {
 		t.Errorf("the image gate answers %q for the unit the build writes, want PASS", got)
 	}
 }
@@ -84,9 +84,19 @@ func TestTheImageGateRefusesASupervisorItCannotVouchFor(t *testing.T) {
 	good := "[Unit]\nDescription=x\nStartLimitIntervalSec=0\n\n[Service]\nType=exec\n" +
 		"ExecStart=/usr/libexec/billet/billet guest agent supervise\nRestart=always\nRestartSec=1\n"
 
-	gate := func(unit string, links []string) string {
+	codingAgent := "[Service]\nType=oneshot\nRemainAfterExit=yes\n" +
+		"ExecStart=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json\n" +
+		"ExecReload=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json " +
+		"--restart /run/billet/agent-restart\n"
+
+	gate := func(unit string, links []string, agent string) string {
 		return runUnitGate(t, "BILLET_GUEST_AGENT_SUPERVISE_GATE", "billet-guest-agent-supervise.service", unit,
-			links)
+			links, map[string]string{"billet-guest-coding-agent.service": agent})
+	}
+
+	// A CODING AGENT'S UNIT WHOSE RELOAD IS NO RESTART its supervisor could ask.
+	if got := gate(good, nil, strings.Replace(codingAgent, " --restart /run/billet/agent-restart", "", 1)); got != "FAIL" {
+		t.Errorf("the image gate answers %q for a coding agent's unit with no restart, want FAIL", got)
 	}
 
 	for name, tc := range map[string]struct {
@@ -96,6 +106,7 @@ func TestTheImageGateRefusesASupervisorItCannotVouchFor(t *testing.T) {
 		"no unit":               {unit: ""},
 		"another command":       {unit: strings.Replace(good, "agent supervise", "agent serve", 1)},
 		"not always started":    {unit: strings.Replace(good, "Restart=always", "Restart=no", 1)},
+		"always, then not":      {unit: good + "Restart=no\n"},
 		"an account of its own": {unit: good + "User=runner\n"},
 		"a group of its own":    {unit: good + "Group=runner\n"},
 		"a dynamic account":     {unit: good + "DynamicUser=yes\n"},
@@ -107,13 +118,13 @@ func TestTheImageGateRefusesASupervisorItCannotVouchFor(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := gate(tc.unit, tc.links); got != "FAIL" {
+			if got := gate(tc.unit, tc.links, codingAgent); got != "FAIL" {
 				t.Errorf("the image gate answers %q, want FAIL", got)
 			}
 		})
 	}
 
-	if got := gate(good, nil); got != "PASS" {
+	if got := gate(good, nil, codingAgent); got != "PASS" {
 		t.Errorf("the image gate answers %q for a good unit, want PASS", got)
 	}
 }

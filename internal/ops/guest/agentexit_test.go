@@ -1,9 +1,12 @@
 package guest
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -188,6 +191,49 @@ func TestAStopIsPassedOnOnlyAfterItsGrace(t *testing.T) {
 	})
 }
 
+// A STOP AFTER ONE ALREADY PASSED ON HAS A GRACE OF ITS OWN, and is passed on too: an agent that
+// survived the first is not left running past the second.
+func TestEachStopIsPassedOn(t *testing.T) {
+	t.Parallel()
+
+	ready := filepath.Join(t.TempDir(), "ready")
+	stop := make(chan os.Signal, 1)
+	done := make(chan childEnd, 1)
+
+	go func() {
+		// ENDS AT ITS SECOND TERMINATE, having taken the first.
+		e, err := runAgentChild(t.Context(), []string{"/bin/sh", "-c",
+			`n=0; trap 'n=$((n+1)); [ "$n" -ge 2 ] && exit 7' TERM; : >"$0"; while :; do sleep 0.05; done`, ready},
+			nil, nil, nil, nil, stop, 0)
+		done <- childEnd{e, err}
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	stop <- syscall.SIGTERM
+	time.Sleep(300 * time.Millisecond)
+	stop <- syscall.SIGTERM
+
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case got := <-done:
+		if got.err != nil || got.exit != (agentExit{Code: 7, Stopped: true}) {
+			t.Errorf("the child ended %+v (%v), want its end at the second stop", got.exit, got.err)
+		}
+	case <-timer.C:
+		t.Fatal("a second stop was never passed on")
+	}
+}
+
 // A STOP THAT CAME BEFORE THE AGENT RAN STARTS NO AGENT: a settle's terminate to the whole
 // unit never reached it, and would leave it running past the settle.
 func TestAStopBeforeTheAgentRunsStartsNone(t *testing.T) {
@@ -236,46 +282,61 @@ func TestAStopBeforeTheAgentRunsStartsNone(t *testing.T) {
 	}
 }
 
-// THE EXEC TAKES ITS STOP SIGNALS BEFORE IT RUNS ITS AGENT: a hang-up its tmux pane sends it
-// reaches its agent's run as a stop, rather than ending the exec with no record, which its
-// supervisor would read as an end it could not tell. NOT PARALLEL: it signals the test process.
+// THE EXEC TAKES ITS STOP SIGNALS FOR ITSELF, AS THE COMMAND LINE RUNS IT: a terminate reaches
+// its agent's run as a stop, and three of them never set off the command line's escalation,
+// which would write a role's drain into the agent's pane and exit with no record. Run in a
+// process of its own, since it is sent signals.
 func TestTheExecTakesItsStopSignals(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
-	env, _, _ := testEnv()
-	env.Getenv = func(k string) string {
-		if k == envAgentAttempt {
-			return strings.Repeat("cd", 16)
+	ready := filepath.Join(dir, "ready")
+	attempt := strings.Repeat("cd", 16)
+
+	args, err := json.Marshal([]string{"guest", "agent", "exec", "--state", dir, "--", "/bin/sh", "-c",
+		`: >"$0"; sleep 2`, ready})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestMonitorChild$")
+	cmd.Env = append(os.Environ(), childEnv+"="+string(args), envAgentAttempt+"="+attempt)
+
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	// ONCE ITS AGENT RUNS, which the exec starts only after it took its signals.
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(ready); err == nil {
+			break
 		}
 
-		return ""
+		time.Sleep(10 * time.Millisecond)
 	}
 
-	err := agentExec(t.Context(), env, []string{"--state", dir, "--", "/usr/local/bin/claude"},
-		func(_ context.Context, _, _ []string, stop <-chan os.Signal) (agentExit, error) {
-			if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
-				return agentExit{}, err
-			}
+	for range 3 {
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
 
-			timer := time.NewTimer(10 * time.Second)
-			defer timer.Stop()
-
-			select {
-			case sig := <-stop:
-				if sig != syscall.SIGHUP {
-					t.Errorf("the exec was told %v, want the hang-up", sig)
-				}
-
-				return agentExit{Code: 129, Stopped: true}, nil
-			case <-timer.C:
-				return agentExit{}, errors.New("the hang-up never reached the agent's run")
-			}
-		}, rootOnly)
-
-	if cli.ExitStatus(err) != 129 {
-		t.Errorf("the exec answered %v, want the agent's own status", err)
+		time.Sleep(50 * time.Millisecond)
 	}
 
-	if e, err := readAgentExit(dir, strings.Repeat("cd", 16)); err != nil || e.how() != guestagentstate.ExitStopped {
+	// ITS AGENT ENDED BY ITSELF WITHIN THE GRACE: the exec waited for it, and exits with its status.
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("the exec ended %v, want its agent's own status 0; it said:\n%s", err, stderr.String())
+	}
+
+	if strings.Contains(stderr.String(), "signal;") {
+		t.Errorf("the command line's escalation spoke in the agent's pane:\n%s", stderr.String())
+	}
+
+	if e, err := readAgentExit(dir, attempt); err != nil || e.how() != guestagentstate.ExitStopped {
 		t.Errorf("the exec recorded %+v (%v), want a stop", e, err)
 	}
 }

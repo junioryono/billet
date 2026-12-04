@@ -1614,8 +1614,10 @@ fi
 # nothing does. The unit is read once, so a read that fails is no unit, and every test after it
 # is of what was read: a grep that could not read the file never says a directive is absent.
 # Root's alone, so no account of its own: one could neither keep the supervisor's record nor
-# restart the agent's unit.
+# restart the agent's unit; started again whenever it ends, by its one Restart= line; and the
+# coding agent's unit's reload is the restart it asks, of the attempt it names.
 GUEST_AGENT_SUPERVISE_UNIT="$MNT/etc/systemd/system/billet-guest-agent-supervise.service"
+GUEST_CODING_AGENT_UNIT="$MNT/etc/systemd/system/billet-guest-coding-agent.service"
 guest_agent_supervise_searched=0
 if guest_agent_supervise_enabled=$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd" \( -path '*.wants/*' -o \
 	-path '*.requires/*' \) -name 'billet-guest-agent-supervise.service'); then
@@ -1623,14 +1625,18 @@ if guest_agent_supervise_enabled=$(find "$MNT/etc/systemd" "$MNT/usr/lib/systemd
 fi
 guest_agent_supervise_read=0
 if [ -f "$GUEST_AGENT_SUPERVISE_UNIT" ] && [ ! -L "$GUEST_AGENT_SUPERVISE_UNIT" ] &&
-	guest_agent_supervise_text=$(cat -- "$GUEST_AGENT_SUPERVISE_UNIT"); then
+	guest_agent_supervise_text=$(cat -- "$GUEST_AGENT_SUPERVISE_UNIT") &&
+	[ -f "$GUEST_CODING_AGENT_UNIT" ] && [ ! -L "$GUEST_CODING_AGENT_UNIT" ] &&
+	guest_coding_agent_text=$(cat -- "$GUEST_CODING_AGENT_UNIT"); then
 	guest_agent_supervise_read=1
 else
-	guest_agent_supervise_text=
+	guest_agent_supervise_text= guest_coding_agent_text=
 fi
 if [ "$guest_agent_supervise_read" = 1 ] &&
 	grep -Fxq 'ExecStart=/usr/libexec/billet/billet guest agent supervise' <<<"$guest_agent_supervise_text" &&
+	[ "$(grep -c '^Restart=' <<<"$guest_agent_supervise_text")" = 1 ] &&
 	grep -Fxq 'Restart=always' <<<"$guest_agent_supervise_text" &&
+	grep -Fxq 'ExecReload=/usr/libexec/billet/billet guest agent start --request /run/billet/agent-start.json --restart /run/billet/agent-restart' <<<"$guest_coding_agent_text" &&
 	! grep -Eq '^(\[Install\]|User=|Group=|DynamicUser=)' <<<"$guest_agent_supervise_text" &&
 	[ "$guest_agent_supervise_searched" = 1 ] && [ -z "$guest_agent_supervise_enabled" ]; then
 	pass "a workspace's coding agent has a supervisor of its own, root's, which only its agent starts"

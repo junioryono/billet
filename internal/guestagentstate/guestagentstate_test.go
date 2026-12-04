@@ -54,8 +54,8 @@ func TestCheckAcceptsOnlyWhatTheServiceWrites(t *testing.T) {
 		{Session: SessionDown, State: StateNone, Restarts: 1},
 		{Session: SessionExited, State: StateNone},
 		{Session: SessionExited, State: StateNone, Exit: "eaten"},
-		{Session: SessionRestarting, State: StateNone, Exit: ExitDeliberate},
-		{Session: SessionRestarting, State: StateNone, Exit: ExitStopped},
+		{Session: SessionRestarting, State: StateNone, Exit: ExitDeliberate, Restarts: 1},
+		{Session: SessionRestarting, State: StateNone, Exit: ExitStopped, Restarts: 1},
 		{Session: SessionRestarting, State: StateNone, Exit: ExitCrashed, Restarts: MaxRestarts + 1},
 		{Session: SessionExited, State: StateNone, Exit: ExitCrashed, Restarts: -1},
 		// A RESTART IS ONE: counted, and never with the ended agent's record.

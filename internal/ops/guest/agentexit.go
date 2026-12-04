@@ -191,11 +191,15 @@ func runAgentChild(ctx context.Context, argv, envv []string, stdin io.Reader, st
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 
 	// A STOP THAT CAME BEFORE THE AGENT RAN STARTS NO AGENT: a settle's terminate to the whole
-	// unit never reached it, and would leave it running past the settle.
+	// unit never reached it, and would leave it running past the settle. The command line's own
+	// context ends on a terminate this command did not yet take as well.
 	select {
 	case <-stop:
 		return agentExit{Stopped: true}, nil
 	default:
+		if ctx.Err() != nil {
+			return agentExit{Stopped: true}, nil
+		}
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -219,6 +223,24 @@ func runAgentChild(ctx context.Context, argv, envv []string, stdin io.Reader, st
 		}
 	}()
 
+	// A STOP THAT CAME AS THE AGENT WAS STARTED may have reached this command alone, the agent
+	// never: passed on at once, as is a terminate the command line took first.
+	if ctx.Err() != nil {
+		pending = syscall.SIGTERM
+	}
+
+	select {
+	case sig := <-stop:
+		pending = sig
+	default:
+	}
+
+	if pending != nil {
+		e.Stopped = true
+		timer = time.NewTimer(0)
+		forward = timer.C
+	}
+
 	for {
 		select {
 		case sig := <-stop:
@@ -233,12 +255,13 @@ func runAgentChild(ctx context.Context, argv, envv []string, stdin io.Reader, st
 
 			pending = sig
 		case <-forward:
-			forward = nil
-
-			// AN AGENT THAT ENDED MEANWHILE is waited for below; nothing else could refuse it.
+			// AN AGENT THAT ENDED MEANWHILE is waited for below; nothing else could refuse it. A stop
+			// after this one has a grace of its own.
 			if err := cmd.Process.Signal(pending); err != nil && !errors.Is(err, os.ErrProcessDone) {
 				_, _ = fmt.Fprintf(stderr, "a stop could not be passed on to the agent: %v\n", err)
 			}
+
+			forward, pending = nil, nil
 		case err := <-done:
 			// A STATE ONLY FOR A CHILD THAT WAS WAITED FOR: an exit status of its own is no failure
 			// of the wait.

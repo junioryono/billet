@@ -69,8 +69,12 @@ func agentExec(ctx context.Context, env cli.Env, args []string, run agentRun, ro
 	}
 
 	// CAUGHT, NEVER IGNORED: a signal this command ignores, the agent it starts would inherit
-	// ignored; one it catches is the agent's default again once it runs.
+	// ignored; one it catches is the agent's default again once it runs. THIS COMMAND'S ALONE,
+	// never the command line's too: its escalation would write a role's drain into the agent's
+	// pane at a second terminate and exit, leaving no record, at a third. A terminate the command
+	// line took first has ended its context, which is read below.
 	stop := make(chan os.Signal, 4)
+	signal.Reset(syscall.SIGTERM, syscall.SIGINT)
 	signal.Notify(stop, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT)
 	defer signal.Stop(stop)
 
