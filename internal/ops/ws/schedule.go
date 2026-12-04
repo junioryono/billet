@@ -401,7 +401,7 @@ func printRuns(w io.Writer, runs []apiwire.RunResponse) error {
 		case "done":
 			name += " (no longer running the run's agent; if suspended, counts against your cap)"
 		case "refused":
-			name += " (not suspended yet: its host cannot now)"
+			name += " (not suspended yet: it cannot be suspended now)"
 		}
 
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Slot, r.State, outcome, name, pr, session)

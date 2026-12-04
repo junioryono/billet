@@ -874,9 +874,11 @@ func (c *Controller) carrySuspensions(ctx context.Context) error {
 			switch {
 			case err == nil:
 				suspension = schedule.SuspensionRequested
-			case errors.Is(err, alloc.ErrHostCannot):
-				c.log.Warn("an ended run's workspace's host says it cannot suspend it now; asked again later",
-					"run", run.ID, "error", err)
+			case errors.Is(err, alloc.ErrHostCannot), errors.Is(err, alloc.ErrNoSealingKey):
+				// SAID FOR GOOD NOW, by its host or by a deployment with no key to seal a
+				// suspension under: asked again each askAgainEvery, never every pass.
+				c.log.Warn("an ended run's workspace cannot be suspended now; asked again later", "run", run.ID,
+					"error", err)
 
 				suspension = schedule.SuspensionRefused
 			default:
