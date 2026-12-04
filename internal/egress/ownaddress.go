@@ -318,7 +318,9 @@ type scrubbedError struct {
 
 func (e *scrubbedError) Error() string        { return e.msg }
 func (e *scrubbedError) Is(target error) bool { return errors.Is(e.orig, target) }
-func (e *scrubbedError) As(target any) bool   { return errors.As(e.orig, target) }
+
+//nolint:forbidigo // As's own contract takes any target, so it can only hand the target on as errors.As does.
+func (e *scrubbedError) As(target any) bool { return errors.As(e.orig, target) }
 
 // scrub is err with every address this node holds as its own written as ownAddressWords: nft
 // quotes a script's line it refuses, and a workspace's rules name the address (#1437), which

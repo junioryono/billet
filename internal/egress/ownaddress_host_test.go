@@ -252,7 +252,7 @@ func TestAFullWorkspacesListLeavesOutItsNodesOwnAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cidr := cidrElements(t, scriptWith(t, f, "add chain inet billet_egress_routed job_"+guestKey), guestKey)
+	cidr := cidrElements(t, scriptWith(t, f, "add chain inet billet_egress_routed job_"+guestKey))
 	if covered(cidr, "45.12.9.7") || !covered(cidr, "45.12.9.6") || !covered(cidr, "45.12.9.8") {
 		t.Errorf("a full workspace's list is %v, want every public address but its node's own", cidr)
 	}

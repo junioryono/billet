@@ -72,7 +72,9 @@ func TestRealEgressRefusesAFullWorkspaceItsNodesRealAddress(t *testing.T) { //no
 	// A SWEEP OR THREE, as a node's first ones are: the sandbox's resolver may answer the first late.
 	running := map[string]bool{}
 	for range 3 {
-		if h.Reconcile(t.Context(), running); len(h.own.Held()) > 0 {
+		h.Reconcile(t.Context(), running)
+
+		if len(h.own.Held()) > 0 {
 			break
 		}
 	}

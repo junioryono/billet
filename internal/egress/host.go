@@ -2573,7 +2573,6 @@ func (h *Host) attach(ctx context.Context, a Attachment, p *Policy, reserved uin
 			if _, err := workspacenet.PublicRanges(local.onLink()); err != nil {
 				return err
 			}
-
 		}
 	}
 
