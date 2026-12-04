@@ -62,6 +62,13 @@ func (g *guestShell) output(line string) (string, int) {
 // no tool the measurement runs answers with.
 const absentStatus = 97
 
+// dockerPull is a guest's line that pulls image through a Docker daemon it starts first,
+// exiting absentStatus when its golden carries no docker.
+func dockerPull(image string) string {
+	return fmt.Sprintf("sudo -n sh -c 'command -v docker >/dev/null || exit %d; systemctl start docker && docker pull %s'",
+		absentStatus, image)
+}
+
 // refusedFast is a shell line that succeeds only when a TCP connect to addr:port is refused
 // at once, by the workspace's own chain's reset, rather than timing out or connecting.
 func refusedFast(addr string, port int) string {
@@ -306,9 +313,11 @@ func TestRealFirecrackerLimitedWorkspaceRunsEachPackageManager(t *testing.T) {
 		{"pip", `python3 -m pip download --no-deps --no-binary :all: --dest $(mktemp -d) six`},
 		{"cargo", `cd $(mktemp -d) && cargo new --quiet m && cd m && echo 'itoa = "1"' >> Cargo.toml && cargo fetch`},
 		{"go", `cd $(mktemp -d) && go mod init m && GOFLAGS=-mod=mod go get golang.org/x/text@v0.20.0`},
-		{"docker hub", `sudo -n docker pull hello-world`},
-		{"ghcr", `sudo -n docker pull ghcr.io/linuxcontainers/alpine:latest`},
-		{"quay", `sudo -n docker pull quay.io/prometheus/busybox:latest`},
+		// DOCKER'S DAEMON IS STARTED FIRST: a workspace's guest runs none until asked, and a pull
+		// with no daemon reaches no registry. A golden with no docker says so by its status.
+		{"docker hub", dockerPull("hello-world")},
+		{"ghcr", dockerPull("ghcr.io/linuxcontainers/alpine:latest")},
+		{"quay", dockerPull("quay.io/prometheus/busybox:latest")},
 		{"maven", `curl -fsS -o /dev/null https://repo.maven.apache.org/maven2/junit/junit/maven-metadata.xml`},
 		{"rubygems", `cd $(mktemp -d) && gem fetch rake`},
 		{"node", `curl -fsS -o /dev/null https://nodejs.org/dist/index.json`},

@@ -6,8 +6,11 @@ package config
 // agents' hosts are (AgentHosts). The one list; each entry from its vendor's documentation,
 // read 2026-12-03, or where that names none, from the list of the package managers' hosts
 // Claude Code's cloud environments allow at their Limited level
-// (https://code.claude.com/docs/en/cloud-environments, read 2026-12-03), cited as prior art;
-// every entry is to be measured by a limited workspace running each tool before #1320 merges.
+// (https://code.claude.com/docs/en/cloud-environments, read 2026-12-03), cited as prior art.
+// Measured on 2026-12-04 by a limited workspace on a real Firecracker host running each tool
+// with nothing else on its list (internal/e2e's realpublic test): npm, Yarn, pip, Go, Maven,
+// RubyGems and the runtimes' downloads fetched; apt needed packages.microsoft.com besides
+// Ubuntu's archive.
 //
 //   - npm: registry.npmjs.org, "npm is configured to use the npm public registry at
 //     https://registry.npmjs.org by default" (https://docs.npmjs.com/cli/v11/using-npm/registry).
@@ -36,6 +39,10 @@ package config
 //   - Ubuntu's archive: archive.ubuntu.com, security.ubuntu.com and ports.ubuntu.com, and
 //     mirrors.edge.kernel.org, the mirror billet's guest image installs from
 //     (scripts/build-guest-image.sh).
+//   - Microsoft's Linux repository: packages.microsoft.com, which the guest image's apt
+//     sources name for .NET, PowerShell and the Azure CLI
+//     (scripts/runner-images/upstream/images/ubuntu/scripts/build/install-ms-repos.sh), so an
+//     apt-get update there fails without it (measured 2026-12-04).
 //
 // GitHub's release downloads are not here: every list reaches them already
 // (GitHubRunnerEndpoints). Every entry is a name, never a wildcard, and every one fits
@@ -54,6 +61,7 @@ func PackageHosts() []string {
 		"rubygems.org", "index.rubygems.org",
 		"nodejs.org", "www.python.org", "go.dev", "dl.google.com", "static.rust-lang.org",
 		"archive.ubuntu.com", "security.ubuntu.com", "ports.ubuntu.com", "mirrors.edge.kernel.org",
+		"packages.microsoft.com",
 	}
 }
 
