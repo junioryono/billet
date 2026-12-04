@@ -61,10 +61,12 @@ func TestLiveRestoreIsMergedIntoDockerdsConfiguration(t *testing.T) {
 	}
 
 	for name, body := range map[string]string{
-		"cut short":   `{"storage-driver":`,
-		"null":        `null`,
-		"an array":    `[]`,
-		"two objects": `{} {}`,
+		"cut short":       `{"storage-driver":`,
+		"null":            `null`,
+		"an array":        `[]`,
+		"two objects":     `{} {}`,
+		"a stray brace":   `{"storage-driver":"overlay2"}}`,
+		"a stray bracket": `{}]`,
 	} {
 		broken := filepath.Join(t.TempDir(), "daemon.json")
 		if err := os.WriteFile(broken, []byte(body), 0o644); err != nil {
@@ -276,7 +278,8 @@ func TestAWarmUpRunsAsAServiceOfItsOwn(t *testing.T) {
 			}
 		}
 
-		for _, want := range []string{"--wait", "--uid=" + currentAccount(t), "--working-directory=/work/acme/web",
+		for _, want := range []string{"--wait", "--expand-environment=no", "--uid=" + currentAccount(t),
+			"--working-directory=/work/acme/web",
 			"--property=KillMode=control-group", "--setenv=BILLET_GOLDEN_BUILD=1", "--"} {
 			if !slices.Contains(calls[0], want) {
 				t.Errorf("%s: systemd-run was not given %q: %q", name, want, calls[0])

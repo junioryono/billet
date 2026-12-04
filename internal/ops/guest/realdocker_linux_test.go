@@ -45,6 +45,10 @@ const realCompose = `services:
     device_cgroup_rules: ["c 1:3 r"]
     volumes: [bound:/data]
     tmpfs: [/scratch]
+  unmasked:
+    image: nginx:alpine
+    pull_policy: never
+    security_opt: [systempaths=unconfined]
 volumes:
   data: {}
   bound:
@@ -102,8 +106,8 @@ func TestTheDockerAdapterReadsARealDockerd(t *testing.T) {
 
 	slices.Sort(services)
 
-	if !slices.Equal(services, []string{"db", "given", "once"}) {
-		t.Fatalf("compose names %q, want db, given and once", services)
+	if !slices.Equal(services, []string{"db", "given", "once", "unmasked"}) {
+		t.Fatalf("compose names %q, want db, given, once and unmasked", services)
 	}
 
 	if err := d.Up(ctx); err != nil {
@@ -133,7 +137,8 @@ func TestTheDockerAdapterReadsARealDockerd(t *testing.T) {
 
 	for {
 		seen = own()
-		if seen["db"].Health == "healthy" && seen["once"].State == "exited" && seen["given"].State == "running" {
+		if seen["db"].Health == "healthy" && seen["once"].State == "exited" && seen["given"].State == "running" &&
+			seen["unmasked"].State == "running" {
 			break
 		}
 
@@ -166,6 +171,12 @@ func TestTheDockerAdapterReadsARealDockerd(t *testing.T) {
 		t.Errorf("the volume binding a path reads %+v, want the local driver with its options", given.Mounts)
 	}
 
+	// /proc's AND /sys's MASKS TURNED OFF, and nothing else: compose writes systempaths=unconfined
+	// as empty masked and read-only paths, not as a security option.
+	if !seen["unmasked"].Unconfined || seen["unmasked"].Privileged {
+		t.Errorf("a container whose system paths are unmasked reads %+v, want it unconfined", seen["unmasked"])
+	}
+
 	// A SERVICE'S tmpfs, which compose writes into HostConfig and not always its mounts.
 	if !slices.ContainsFunc(given.Mounts, func(m guestgolden.Mount) bool { return m.Type == "tmpfs" }) {
 		t.Errorf("the container's tmpfs was not read: %+v", given.Mounts)
@@ -184,7 +195,7 @@ func TestTheDockerAdapterReadsARealDockerd(t *testing.T) {
 		t.Fatalf("Remove: %v", err)
 	}
 
-	if after := own(); len(after) != 2 || after["db"].ID != db.ID || after["once"].ID != "" {
-		t.Errorf("after the one-shot's removal the project holds %+v, want db and given", after)
+	if after := own(); len(after) != 3 || after["db"].ID != db.ID || after["once"].ID != "" {
+		t.Errorf("after the one-shot's removal the project holds %+v, want db, given and unmasked", after)
 	}
 }
