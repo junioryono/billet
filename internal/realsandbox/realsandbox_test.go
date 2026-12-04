@@ -279,6 +279,16 @@ func requireNoBool(t *testing.T) Sandbox {
 func TestRealHelperWithNoBool(t *testing.T) {
 	_ = requireNoBool(t)
 }
+type fakeHost struct{}
+
+func TestRealMethodOnlyBefore(t *testing.T) {
+	var h fakeHost
+	h.Prepare(t.Context())
+	_, ok := requireHost(t)
+	if !ok {
+		return
+	}
+}
 func TestRealMethodBefore(t *testing.T) {
 	h := NewHost()
 	h.Prepare(t.Context())
@@ -323,6 +333,7 @@ func TestRealMethodBefore(t *testing.T) {
 		"requireCallInReturn":            "does not return false at once",
 		"requireNoBool":                  "does not return false at once",
 		"TestRealMethodBefore":           "calls NewHost at line",
+		"TestRealMethodOnlyBefore":       "calls h.Prepare at line",
 		"TestRealHelperWithNoBool":       "other than as `x, ok := enter(t)`",
 	} {
 		if why, ok := named[name]; !ok || !strings.Contains(why, want) {
