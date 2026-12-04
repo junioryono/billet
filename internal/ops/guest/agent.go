@@ -876,8 +876,9 @@ const agentLockPoll = 100 * time.Millisecond
 
 // agentEndWait bounds how long a start waits for the end of an attempt whose session it saw go:
 // a pane closed under the agent ends the session before its command has recorded how the agent
-// ended, and a fallback is never chosen on an end not yet recorded.
-const agentEndWait = 3 * time.Second
+// ended, and a fallback is never chosen on an end not yet recorded. Past the command's own grace
+// before it passes a stop on, so a stop it holds is recorded first.
+const agentEndWait = stopGrace + 2*time.Second
 
 // awaitAgentExit is the record of how attempt's agent ended, read again while it is not there
 // yet, for at most wait and within ctx: os.ErrNotExist only once wait has passed.
@@ -895,7 +896,8 @@ func awaitAgentExit(ctx context.Context, dir, attempt string, wait time.Duration
 
 		select {
 		case <-ctx.Done():
-			return agentExit{}, err
+			// COULD NOT TELL, never an end that is not there.
+			return agentExit{}, fmt.Errorf("wait for the agent's end: %w", ctx.Err())
 		case <-tick.C:
 		}
 	}
