@@ -525,55 +525,62 @@ func TestAnswersWhileTheClockIsBehindKeepTheirOrder(t *testing.T) {
 	}
 }
 
-// WHAT WAS LEARNED WHILE THE RECORD COULD NOT BE READ IS NEWER THAN THE RECORD (#1437): a record
-// written while the clock ran a month ahead, read only once it can be, ages out nothing this
-// process was answered meanwhile.
+// WHAT WAS LEARNED WHILE THE RECORD COULD NOT BE READ IS NEWER THAN THE RECORD (#1437): read
+// only once it can be, a record written while the clock ran a month ahead ages out nothing this
+// process was answered meanwhile, and one whose time falls among those answers leaves them in the
+// order they were answered (at F-1s, F and F+1ns, F the record's time: lifting each by its place
+// alone would put the second after the third).
 func TestARecordReadLateAgesOutNothingLearnedMeanwhile(t *testing.T) {
 	t.Parallel()
 
-	dir := filepath.Join(t.TempDir(), "state")
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	path := filepath.Join(dir, "own-addresses.json")
-	ahead := `{"schema":1,"addresses":[{"address":"203.0.113.1","last_seen":"2027-01-04T12:00:00Z"}]}`
-
-	// UNREADABLE FIRST: a directory where the record goes.
-	if err := os.Mkdir(path, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	// THREE ANSWERS meanwhile, a minute apart from 12:01, straddling a record written at 12:02.
-	ahead = `{"schema":1,"addresses":[{"address":"203.0.113.1","last_seen":"2026-12-04T12:02:00Z"}]}`
-
-	p := newProbeServer(t, says("203.0.113.21"))
-	o := ownAt(t, path, p, slog.New(slog.DiscardHandler))
-
-	// AT F-1s, F AND F+1ns, F the record's time: lifting each by its place alone would put the
-	// second after the third.
 	f := time.Date(2026, 12, 4, 12, 2, 0, 0, time.UTC)
-	for i, answer := range []string{"203.0.113.21", "203.0.113.22", "203.0.113.23"} {
-		at := []time.Time{f.Add(-time.Second), f, f.Add(time.Nanosecond)}[i]
-		o.now = func() time.Time { return at }
 
-		p.answer(says(answer))
-		o.Learn(t.Context())
-	}
+	for _, tc := range []struct {
+		name     string
+		recorded string
+		at       []time.Time
+	}{
+		{"a record a month ahead", "2027-01-04T12:00:00Z", []time.Time{f, f.Add(time.Minute), f.Add(2 * time.Minute)}},
+		{"a record among the answers", "2026-12-04T12:02:00Z",
+			[]time.Time{f.Add(-time.Second), f, f.Add(time.Nanosecond)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
+			path := filepath.Join(t.TempDir(), "own-addresses.json")
 
-	if err := os.WriteFile(path, []byte(ahead), 0o600); err != nil {
-		t.Fatal(err)
-	}
+			// UNREADABLE FIRST: a directory where the record goes.
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
 
-	want := []netip.Addr{netip.MustParseAddr("203.0.113.23"), netip.MustParseAddr("203.0.113.22"),
-		netip.MustParseAddr("203.0.113.21"), netip.MustParseAddr("203.0.113.1")}
-	if held := o.Held(); !slices.Equal(held, want) {
-		t.Fatalf("once the record read it holds %v, want what was answered meanwhile first, in its order: %v", held,
-			want)
+			p := newProbeServer(t, says("203.0.113.21"))
+			o := ownAt(t, path, p, slog.New(slog.DiscardHandler))
+
+			for i, answer := range []string{"203.0.113.21", "203.0.113.22", "203.0.113.23"} {
+				at := tc.at[i]
+				o.now = func() time.Time { return at }
+
+				p.answer(says(answer))
+				o.Learn(t.Context())
+			}
+
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+
+			record := `{"schema":1,"addresses":[{"address":"203.0.113.1","last_seen":"` + tc.recorded + `"}]}`
+			if err := os.WriteFile(path, []byte(record), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			want := []netip.Addr{netip.MustParseAddr("203.0.113.23"), netip.MustParseAddr("203.0.113.22"),
+				netip.MustParseAddr("203.0.113.21"), netip.MustParseAddr("203.0.113.1")}
+			if held := o.Held(); !slices.Equal(held, want) {
+				t.Fatalf("once the record read it holds %v, want what was answered meanwhile first, in its order, "+
+					"and what it recorded: %v", held, want)
+			}
+		})
 	}
 }
 
