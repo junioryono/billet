@@ -142,6 +142,7 @@ type Provider struct {
 	// meaning List, and endingForStops names those egress owes an end, nil meaning the
 	// egress host's Ending; only a test sets either.
 	poolStops      poolStops
+	egressStops    poolStops
 	listForStops   func(ctx context.Context) ([]*Instance, error)
 	endingForStops func() []string
 	// findForStops finds an owed key's instance, nil meaning Find; only a test sets it. poolReading

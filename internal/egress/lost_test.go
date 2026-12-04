@@ -1095,6 +1095,14 @@ func TestAPortsCutOffIsAListsEvidence(t *testing.T) {
 	if a := h.live[guestKey]; a == nil || !a.lost {
 		t.Fatalf("a listed bridge guest's rules with no record were not closed: %+v", a)
 	}
+
+	// AND NO PROOF ITS JOB HAD A LIST TO BREAK: a cut-off is what this node's own close writes, so its
+	// ingress open again owes nothing.
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if got := h.Ending(); len(got) != 0 {
+		t.Fatalf("Ending() = %v on a cut-off's evidence alone", got)
+	}
 }
 
 // A FAILED ADOPTION GIVES BACK THE MARK IT TOOK, so a guest retried at every sweep holds no more marks
@@ -1475,7 +1483,7 @@ func TestAnAdoptionsMarkGivenToNftIsKept(t *testing.T) {
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
 	a := h.live[guestKey]
-	if a == nil || !a.lost || !validMark(a.mark) {
+	if a == nil || !a.lost || !validMark(a.pendingMark) {
 		t.Fatalf("a guest whose install failed does not keep the mark it was given: %+v", a)
 	}
 
@@ -1926,5 +1934,67 @@ func TestADenyChainInTheOtherTableIsAListsEvidence(t *testing.T) {
 
 	if a := h.live[guestKey]; a == nil || !a.lost {
 		t.Fatalf("a guest whose deny chain is in the other table was not kept closed: %+v", a)
+	}
+}
+
+// A MARK AN ADOPTION GAVE nft IS NOT THE GUEST'S: an open routed guest whose rules may not carry it is
+// quarantined with its whole drop, as one with no mark is (#1450).
+func TestASubmittedAdoptionsMarkIsNotTheGuests(t *testing.T) {
+	t.Parallel()
+
+	const veth = "bw-3"
+
+	f := newFakeNft()
+	f.guests = anEmptyMap
+	f.routedGuests = `{"nftables":[{"map":{"elem":[["` + veth + `",{"jump":{"target":"job_` + guestKey + `"}}]]}}]}`
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+
+	h := aHost(t, f)
+	keepFile(t, h, Attachment{Key: guestKey, Interface: veth, Network: veth, Kind: Routed,
+		Gateway: netip.MustParsePrefix("127.0.0.1/30"), Upstream: netip.MustParseAddrPort("10.9.0.1:53")}, Observe())
+	h.Prepare(t.Context())
+	failInstalls(f)
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	a := h.foundOnStart[guestKey]
+	if a == nil || !validMark(a.pendingMark) {
+		t.Fatalf("a submitted adoption's mark was not kept for its guest: %+v", a)
+	}
+
+	// ITS QUARANTINE CLOSES IT WHOLE, nothing proving its rules carry any mark.
+	scriptWith(t, f, "add rule inet billet_egress_routed job_"+guestKey+" drop")
+}
+
+// A GUEST'S OLD DNS CONNECTIONS GO BEFORE ITS RULES OPEN IT AGAIN (#1450): their translation names a
+// resolver port another guest's resolver can hold by then.
+func TestAnAdoptionForgetsConnectionsBeforeItOpens(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	aFoundGuest(f, 0xb1e70009)
+	f.denyHeld = true
+
+	h := aHost(t, f)
+	keepFile(t, h, aGuest(), listed(t, "example.com"))
+	h.Prepare(t.Context())
+
+	var forgotBeforeInstall bool
+
+	f.mu.Lock()
+	f.onScript = func(script string) {
+		if strings.Contains(script, "redirect to :") {
+			forgotBeforeInstall = slices.Contains(f.forgotten, uint32(0xb1e70009))
+		}
+	}
+	f.mu.Unlock()
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if !forgotBeforeInstall {
+		t.Fatal("its rules went in before its old connections were deleted")
 	}
 }

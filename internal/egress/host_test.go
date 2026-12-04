@@ -1741,6 +1741,14 @@ func TestAListNobodyCanReadIsClosedWhole(t *testing.T) {
 	if strings.Contains(script, "redirect") {
 		t.Fatalf("a guest nothing can serve was given a resolver:\n%s", script)
 	}
+
+	// ITS DNS CONNECTIONS GO WITH ITS RULES: their translation names a port another resolver can hold.
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if !slices.Contains(f.forgotten, uint32(0xb1e70009)) {
+		t.Fatalf("its connections, which keep the old translation, were not deleted: %v", f.forgotten)
+	}
 }
 
 // A RESTORE THAT FAILS IS TRIED AGAIN, AND ITS FILE STAYS: a failed launch's cleanup would have deleted

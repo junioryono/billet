@@ -195,7 +195,8 @@ func (p *Provider) owedEnd(ctx context.Context, endings func() []string) *provid
 		return nil
 	}
 
-	return p.poolStops.next(instances, nil, owed, time.Now())
+	// ITS OWN REPEATS: these instances are not the whole inventory a full pool's are pruned by.
+	return p.egressStops.next(instances, nil, owed, time.Now())
 }
 
 // next is a notice for the first listed guest owed a stop, by its root disk's name (lost) or

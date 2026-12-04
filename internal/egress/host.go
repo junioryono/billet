@@ -123,6 +123,10 @@ type attached struct {
 	// replaces without reporting them as removed by something else; closing says this process owes
 	// it that drop, written or not, until its rules are written again. Under the lifecycle lock.
 	closedByUs, closing bool
+	// pendingMark is a mark an adoption gave nft that may or may not have committed: held for this
+	// guest and freed at its removal, but never its mark, which a quarantine would take for the one
+	// its rules carry. Under the lifecycle lock.
+	pendingMark uint32
 	// recorded is the interface and table its record names, for a lost guest whose record was read:
 	// whether its job ran open is judged there alone, never on an alias's evidence.
 	recorded *closeTarget
@@ -1535,6 +1539,10 @@ func (h *Host) lose(ctx context.Context, a *attached, l loss) {
 		"job_ended", l.ending)
 
 	h.closeLost(ctx, a)
+
+	// ITS DNS CONNECTIONS GO TOO, as a quarantine's did: their translation names a resolver port the
+	// kernel can give another guest's resolver, which a connection held past its reopening would reach.
+	h.forgetFlows(a)
 }
 
 // closeLost writes a lost guest's drop on every interface it is closed on, in one transaction
@@ -2931,7 +2939,7 @@ func (h *Host) removeRulesIn(ctx context.Context, a *attached, shared bool) erro
 	// ITS MARKS, the booked one and any the kernel dispatched to it under another number (one
 	// found with none, or a restore's), their connections and their slots with them, but for a
 	// mark another guest's element still keys, which is still that guest's (#1296).
-	for _, mark := range append([]uint32{a.mark}, d.marks()...) {
+	for _, mark := range append([]uint32{a.mark, a.pendingMark}, d.marks()...) {
 		if !validMark(mark) || slices.Contains(d.othersMarks, mark) {
 			continue
 		}
@@ -3383,6 +3391,9 @@ func (h *Host) reconcileOne(ctx context.Context, a *attached, running bool) {
 				why: errors.New("egress: its record names no list and no bridge guest's interface")})
 		}
 	case h.anyDenyChain(ctx, a) || h.hasPorts(ctx, a):
+		// A CUT-OFF ALONE IS NO PROOF OF A LIST, a close of this node's writes one, so nothing is owed
+		// its end for it.
+		deny := h.anyDenyChain(ctx, a)
 		// RULES WITH NO RECORD OF THEIR POLICY, which nothing can serve: lost, closed whole, a
 		// workspace's because it may be a public one, and a list's because nothing can say what
 		// it may resolve (a deny chain, or a port cut off, is only ever a list's). Its rules were a
@@ -3392,7 +3403,7 @@ func (h *Host) reconcileOne(ctx context.Context, a *attached, running bool) {
 		own, ownErr := h.recordOf(a.Key)
 
 		if h.takeFound(a) {
-			h.lose(ctx, a, loss{unproved: ownErr != nil || !own, why: err})
+			h.lose(ctx, a, loss{unproved: ownErr != nil || !own, unknown: !deny, why: err})
 		}
 	case errors.Is(err, fs.ErrNotExist) && h.closedHere(ctx, a):
 		// A DROP THIS NODE WRITES, with no record behind it: what was closed stays closed, and is
@@ -3667,6 +3678,12 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) erro
 	// A NEW MARK IS NOT THE GUEST'S UNTIL ITS RULES COMMIT: what is left of them marks DNS with
 	// another, which a quarantine under this one would not stop, so until then a stays without.
 	mark, reserved, submitted := a.mark, false, false
+
+	// A MARK AN EARLIER TRY GAVE nft IS TRIED AGAIN, never another beside it.
+	if !validMark(mark) && validMark(a.pendingMark) {
+		mark = a.pendingMark
+	}
+
 	if !validMark(mark) {
 		var err error
 		if mark, err = h.reserveMark(a.Key, file.Mark); err != nil {
@@ -3682,7 +3699,7 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) erro
 		switch {
 		case reserved && submitted:
 			h.mu.Lock()
-			a.mark = mark
+			a.pendingMark = mark
 			h.mu.Unlock()
 		case reserved:
 			h.mu.Lock()
@@ -3778,6 +3795,10 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) erro
 
 	submitted = true
 
+	// ITS CONNECTIONS FROM BEFORE GO WHILE IT IS STILL CLOSED, before its rules open it: their
+	// translation names a resolver port the kernel may have given another guest since.
+	h.forgetFlows(guest)
+
 	if err := h.install(ctx, guest, guest.binding(local)); err != nil {
 		guest.fwd.stop()
 
@@ -3785,7 +3806,6 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) erro
 	}
 
 	guest.fwd.serve(ctx)
-	h.forgetFlows(guest)
 
 	// A WORKSPACE SERVED ON A NAME IT WAS CLOSED ON AS A BRIDGE PORT is no bridge port: that refusal at
 	// the IP layer would drop everything it sends.
