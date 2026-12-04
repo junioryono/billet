@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -130,7 +132,7 @@ func (b *Barrier) readStack() (*warmStack, error) {
 	dec.DisallowUnknownFields()
 
 	var s warmStack
-	if err := dec.Decode(&s); err != nil || dec.More() {
+	if err := dec.Decode(&s); err != nil || !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
 		return nil, errors.New("the warm stack's record is not one record")
 	}
 
@@ -222,9 +224,9 @@ func (b *Barrier) inspect(ctx context.Context, cs []warmContainer) ([]inspected,
 			Labels map[string]string `json:"Labels"`
 		} `json:"Config"`
 		State struct {
-			Running bool `json:"Running"`
-			Pid     int  `json:"Pid"`
-			Health  *struct {
+			Status string `json:"Status"`
+			Pid    int    `json:"Pid"`
+			Health *struct {
 				Status string `json:"Status"`
 			} `json:"Health"`
 		} `json:"State"`
@@ -248,7 +250,7 @@ func (b *Barrier) inspect(ctx context.Context, cs []warmContainer) ([]inspected,
 		}
 
 		answers[i] = inspected{id: r.ID, project: r.Config.Labels["com.docker.compose.project"],
-			service: r.Config.Labels["com.docker.compose.service"], running: r.State.Running, pid: r.State.Pid,
+			service: r.Config.Labels["com.docker.compose.service"], running: r.State.Status == "running", pid: r.State.Pid,
 			health: health}
 	}
 
@@ -436,83 +438,118 @@ func warmTimeout(cs []warmContainer, last map[string]string) error {
 		strings.Join(slices.Compact(named), ", "))
 }
 
-// warmStill refuses unless every warm container runs on the fork still, as the last thing
-// before the marker: running, healthy where it has a check of its own, a restarted one's
-// every process and shim dated after mark. One look, never a wait: it was waited for.
-func (b *Barrier) warmStill(ctx context.Context, s *warmStack, mark uint64) error {
+// accountBound bounds waiting, at the fork's release, for what a shim or containerd runs for
+// a moment (a healthcheck's exec) to leave containerd's unit, and accountPoll is how often
+// the unit is read again meanwhile.
+const (
+	accountBound = 5 * time.Second
+	accountPoll  = 100 * time.Millisecond
+)
+
+// warmFinal refuses unless the warm stack is the fork's as it is released, from one look at
+// dockerd: every warm container running, healthy where it has a check of its own, a
+// restarted one's every process and shim dated after mark; and containerd's unit, every
+// cgroup below it included, holding nothing but its main process and those containers'
+// shims. A process there that is neither is waited for to leave, within accountBound, since
+// a shim runs a healthcheck's exec in its own cgroup; one still there is refused, never
+// judged by its parent, which a shim adopts as a subreaper whatever it was.
+func (b *Barrier) warmFinal(ctx context.Context, s *warmStack, mark uint64) error {
 	cs := s.containers()
-	if len(cs) == 0 {
-		return nil
-	}
+	begun := time.Now()
 
-	last := map[string]string{}
-
-	ready, _, err := b.warmReady(ctx, cs, mark, last)
-	if err != nil {
-		return err
-	}
-
-	if !ready {
-		return warmTimeout(cs, last)
-	}
-
-	return nil
-}
-
-// containerdAccounted refuses unless every process in containerd's unit is its main process,
-// the shim of a warm container's init, or a child one of those started after mark (a
-// healthcheck's exec, which a shim runs in its own cgroup): its restart by its main process
-// left its children running, and one that is none of these is the golden's, whatever it
-// has forked since.
-func (b *Barrier) containerdAccounted(ctx context.Context, s *warmStack, mark uint64) error {
-	shown, err := b.output(ctx, commandBound, "systemctl", "show", "--property=MainPID", "--value", "containerd.service")
-	if err != nil {
-		return fmt.Errorf("ask containerd's main process: %w", err)
-	}
-
-	main, err := strconv.Atoi(strings.TrimSpace(shown))
-	if err != nil || main <= 0 {
-		return errors.New("containerd's main process cannot be told")
-	}
-
-	allowed := map[int]bool{main: true}
-
-	if cs := s.containers(); len(cs) > 0 {
-		answers, err := b.inspect(ctx, cs)
+	// BOUNDED BY WHAT PASSED, and by what was slept.
+	for waited := time.Duration(0); ; waited += accountPoll {
+		stray, err := b.warmLook(ctx, cs, mark)
 		if err != nil {
 			return err
 		}
 
+		if stray == 0 {
+			return nil
+		}
+
+		if waited >= accountBound || b.since(begun) >= accountBound || ctx.Err() != nil {
+			return fmt.Errorf("containerd's unit runs process %d, which is neither its main process nor a warm "+
+				"container's shim", stray)
+		}
+
+		b.sleep(accountPoll)
+	}
+}
+
+// warmLook is one look at the warm stack: refused unless every warm container is ready, and
+// the first process in containerd's unit that is neither its main process nor one of their
+// shims, zero for none. A process read once and gone by its stat is not counted: it left.
+func (b *Barrier) warmLook(ctx context.Context, cs []warmContainer, mark uint64) (int, error) {
+	allowed := map[int]bool{}
+
+	if len(cs) > 0 {
+		last := map[string]string{}
+
+		ready, answers, err := b.warmReady(ctx, cs, mark, last)
+		if err != nil {
+			return 0, err
+		}
+
+		if !ready {
+			return 0, warmTimeout(cs, last)
+		}
+
+		// THE SHIMS OF THIS LOOK'S INITS, read from the same answer that found them ready.
 		for _, a := range answers {
 			init, ok, err := b.statOf(a.pid)
 			if err != nil || !ok {
-				return errors.New("a warm container's process cannot be read")
+				return 0, errors.New("a warm container's process cannot be read")
 			}
 
 			allowed[init.ppid] = true
 		}
 	}
 
-	procs, err := b.userProcesses(ctx, b.path(filepath.Join(cgroupRoot, containerdService)))
+	shown, err := b.output(ctx, commandBound, "systemctl", "show", "--property=MainPID", "--value", "containerd.service")
 	if err != nil {
-		return fmt.Errorf("read containerd's processes: %w", err)
+		return 0, fmt.Errorf("ask containerd's main process: %w", err)
 	}
 
-	for _, p := range procs {
-		if allowed[p.pid] {
-			continue
-		}
-
-		// A CHILD OF ONE STARTED SINCE: what a shim or containerd runs for a moment.
-		if st, ok, err := b.statOf(p.pid); err == nil && ok && p.start > mark && allowed[st.ppid] {
-			continue
-		}
-
-		if !allowed[p.pid] {
-			return fmt.Errorf("containerd's unit runs process %d, which is neither its main process nor a warm "+
-				"container's shim", p.pid)
-		}
+	main, err := strconv.Atoi(strings.TrimSpace(shown))
+	if err != nil || main <= 0 {
+		return 0, errors.New("containerd's main process cannot be told")
 	}
 
-	return nil
+	allowed[main] = true
+
+	// EVERY CGROUP OF THE UNIT, its own and every one below it.
+	unit := b.path(filepath.Join(cgroupRoot, containerdService))
+
+	var stray int
+
+	err = filepath.WalkDir(unit, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if !d.IsDir() || stray != 0 {
+			return nil
+		}
+
+		procs, err := b.userProcesses(ctx, path)
+		if err != nil {
+			return err
+		}
+
+		for _, p := range procs {
+			if !allowed[p.pid] {
+				stray = p.pid
+
+				return nil
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("read containerd's processes: %w", err)
+	}
+
+	return stray, nil
 }

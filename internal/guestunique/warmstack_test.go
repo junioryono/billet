@@ -29,6 +29,8 @@ type warmContainerAt struct {
 	running          bool
 	pid              int
 	health           string
+	// paused is a container dockerd paused, which it reports Running.
+	paused bool
 }
 
 // aWarmGuest is aGuest running an application's warm stack: dockerd and containerd, a db
@@ -212,9 +214,18 @@ func (g *aWarmGuest) inspect(ids []string) string {
 			health = fmt.Sprintf(`,"Health":{"Status":%q}`, c.health)
 		}
 
+		status := "exited"
+
+		switch {
+		case c.paused:
+			status = "paused"
+		case c.running:
+			status = "running"
+		}
+
 		objects = append(objects, fmt.Sprintf(`{"Id":%q,"Config":{"Labels":{"com.docker.compose.project":%q,`+
-			`"com.docker.compose.service":%q}},"State":{"Running":%t,"Pid":%d%s}}`, id, c.project, c.service,
-			c.running, c.pid, health))
+			`"com.docker.compose.service":%q}},"State":{"Status":%q,"Running":%t,"Pid":%d%s}}`, id, c.project,
+			c.service, status, c.running || c.paused, c.pid, health))
 	}
 
 	return "[" + strings.Join(objects, ",") + "]\n"
@@ -440,6 +451,7 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 		"two records":         `{"project":"app","services":{}}{"project":"app","services":{}}`,
 		"a service with none": `{"project":"app","services":{"db":{"containers":[]}}}`,
 		"a container twice":   `{"project":"app","services":{"db":{"containers":["` + dbID + `","` + dbID + `"]}}}`,
+		"a stray brace":       `{"project":"app","services":{}}}`,
 		"an id not lowered":   `{"project":"app","services":{"db":{"containers":["` + strings.Repeat("A", 64) + `"]}}}`,
 	} {
 		if err := os.WriteFile(g.b.path(stackAt), []byte(record), 0o600); err != nil {
@@ -467,26 +479,38 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 	t.Parallel()
 
-	g := newWarmGuest(t)
-	g.b.CarryStack(stackAt)
+	// THE LAST LOOK DECIDES, AND NOTHING LOOKS AFTER IT: a fork that passes is looked at three
+	// times (the labels, the wait, the release), and a db that reads healthy until the third
+	// and unhealthy from it holds the release.
+	looked := func(turn int) (int, string) {
+		g := newWarmGuest(t)
+		g.b.CarryStack(stackAt)
 
-	// UNHEALTHY BY THE LOOK AFTER THE WAIT: the db reads healthy once, then not.
-	looks := 0
-	output := g.b.output
-	g.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
-		if name == "docker" && args[0] == "inspect" {
-			g.wmu.Lock()
-			looks++
-			if looks > 2 {
-				g.containers[dbID].health = "unhealthy"
+		looks := 0
+		output := g.b.output
+		g.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
+			if name == "docker" && args[0] == "inspect" {
+				g.wmu.Lock()
+				looks++
+				if turn > 0 && looks >= turn {
+					g.containers[dbID].health = "unhealthy"
+				}
+				g.wmu.Unlock()
 			}
-			g.wmu.Unlock()
+
+			return output(ctx, bound, name, args...)
 		}
 
-		return output(ctx, bound, name, args...)
+		why := g.prove(t)
+
+		return looks, why
 	}
 
-	if why := g.prove(t); why != guesthold.RefusedServices {
+	if looks, why := looked(0); why != "" || looks != 3 {
+		t.Fatalf("a fork that passes: Prove = %q after %d looks, want it passed after 3", why, looks)
+	}
+
+	if _, why := looked(3); why != guesthold.RefusedServices {
 		t.Errorf("a warm container unhealthy by the last look: Prove = %q, want refused for its services", why)
 	}
 
@@ -519,27 +543,55 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 	probing := newWarmGuest(t)
 	probing.b.CarryStack(stackAt)
 
+	mains := 0
 	probingOutput := probing.b.output
 	probing.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
+		line := strings.Join(append([]string{name}, args...), " ")
 		out, err := probingOutput(ctx, bound, name, args...)
-		if strings.Join(append([]string{name}, args...), " ") == "docker restart --timeout 10 "+dbID {
-			probing.wmu.Lock()
-			init := probing.containers[dbID].pid
-			probing.wmu.Unlock()
 
-			st, _, serr := probing.b.statOf(init)
-			if serr != nil {
-				t.Error(serr)
+		switch line {
+		case "docker restart --timeout 10 " + dbID:
+			probing.put(t, containerdService, 998, 1, probing.now(t)+1, false)
+		case "systemctl show --property=MainPID --value containerd.service":
+			// GONE ONCE LOOKED AT: an exec that ends in a moment.
+			if mains++; mains == 1 {
+				probing.drop(t, containerdService, 998)
 			}
-
-			probing.put(t, containerdService, 998, st.ppid, probing.now(t)+1, false)
 		}
 
 		return out, err
 	}
 
 	if why := probing.prove(t); why != "" {
-		t.Errorf("a healthcheck's exec under a warm shim: Prove = %q, want the fork passed", why)
+		t.Errorf("a healthcheck's exec that leaves: Prove = %q, want the fork passed", why)
+	}
+
+	// IN A CGROUP BELOW containerd's, which a look at its own alone would miss.
+	nested := newWarmGuest(t)
+	nested.b.CarryStack(stackAt)
+
+	nestedOutput := nested.b.output
+	nested.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
+		out, err := nestedOutput(ctx, bound, name, args...)
+		if strings.Join(append([]string{name}, args...), " ") == "systemctl restart containerd.service" {
+			nested.put(t, containerdService+"/below", 997, 1, nested.now(t)+1, true)
+		}
+
+		return out, err
+	}
+
+	if why := nested.prove(t); why != guesthold.RefusedServices {
+		t.Errorf("a stray in a cgroup below containerd's: Prove = %q, want refused for its services", why)
+	}
+
+	// A KEPT CONTAINER dockerd PAUSED, which it reports running: frozen is not running.
+	paused := newWarmGuest(t)
+	paused.b.CarryStack(stackAt)
+	paused.containers[cacheID].paused = true
+	paused.containers[cacheID].running = false
+
+	if why := paused.prove(t); why != guesthold.RefusedServices {
+		t.Errorf("a paused kept container: Prove = %q, want refused for its services", why)
 	}
 }
 
