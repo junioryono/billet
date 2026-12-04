@@ -45,7 +45,14 @@ type machine struct {
 func newMachine(t *testing.T) *machine {
 	t.Helper()
 
-	root := t.TempDir()
+	// THE ROOT BY ITS RESOLVED PATH: the proofs resolve every link, and macOS's
+	// temporary directory is under /var, a link to /private/var, so a machine rooted at
+	// the unresolved path would refuse its own devices as outside its /dev (#1499).
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	m := &machine{t: t, sys: filepath.Join(root, "sys"), proc: filepath.Join(root, "proc"),
 		dev: filepath.Join(root, "dev"), blkid: map[string]string{}, fail: map[string]error{},
 		numbers: map[string]string{}, unreadable: map[string]bool{}, nolog: map[string]bool{},
