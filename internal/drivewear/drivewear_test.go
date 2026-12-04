@@ -430,8 +430,12 @@ func TestExecAnswersTheStatusAndTheOutput(t *testing.T) {
 		t.Error("a command killed by a signal answered a status")
 	}
 
-	if _, _, err := Exec(t.Context(), "/nonexistent/smartctl"); err == nil {
-		t.Error("a command that could not start answered a status")
+	// AND ONE THAT COULD NOT START HOLDS NOTHING: asked again, it fails to start again.
+	for range 2 {
+		if _, _, err := Exec(t.Context(), "/nonexistent/smartctl"); err == nil ||
+			strings.Contains(err.Error(), "earlier run") {
+			t.Errorf("a command that could not start answered %v", err)
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
@@ -473,28 +477,37 @@ func TestARunTheKernelWillNotLetGoHoldsItsCommand(t *testing.T) {
 	t.Parallel()
 
 	outlives := func(*exec.Cmd) error { return nil }
-	marker := filepath.Join(t.TempDir(), "ended")
-	script := "sleep 1; : >" + marker
+	dir := t.TempDir()
+	release, marker := filepath.Join(dir, "release"), filepath.Join(dir, "ended")
+
+	// THE PROCESS RUNS UNTIL THE TEST RELEASES IT, so every assertion while it is held
+	// is made while it is held, however slowly anything runs.
+	script := `while [ ! -e "$1" ]; do sleep 0.05; done; : >"$2"`
+	args := []string{"-c", script, "sh", release, marker}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 
 	start := time.Now()
 
-	if _, _, err := execWith(ctx, outlives, "sh", "-c", script); err == nil ||
+	if _, _, err := execWith(ctx, outlives, "sh", args...); err == nil ||
 		!strings.Contains(err.Error(), "did not end at its deadline") {
 		t.Fatalf("a run past its deadline that outlived its kill answered %v", err)
 	}
 
 	// A FAILURE GUARD, NOT THE CONDITION: the answer comes at the deadline and its
 	// grace, well before the process ends.
-	if took := time.Since(start); took > 900*time.Millisecond {
+	if took := time.Since(start); took > 3*time.Second {
 		t.Errorf("the run was given up on after %s", took)
 	}
 
-	if _, _, err := execWith(t.Context(), nil, "sh", "-c", script); err == nil ||
+	if _, _, err := execWith(t.Context(), nil, "sh", args...); err == nil ||
 		!strings.Contains(err.Error(), "earlier run has not ended") {
 		t.Fatalf("a run asked for while the first is held answered %v", err)
+	}
+
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	// ONCE IT HAS ENDED, the command runs again: waited for by the marker it writes as it
@@ -506,7 +519,7 @@ func TestARunTheKernelWillNotLetGoHoldsItsCommand(t *testing.T) {
 		}
 
 		if _, statErr := os.Stat(marker); statErr == nil {
-			if _, _, err := execWith(t.Context(), nil, "sh", "-c", script); err == nil {
+			if _, _, err := execWith(t.Context(), nil, "sh", args...); err == nil {
 				return
 			}
 		}

@@ -355,17 +355,9 @@ func execWith(ctx context.Context, cancel func(*exec.Cmd) error, bin string, arg
 		return nil, 0, fmt.Errorf("%s's earlier run has not ended", bin)
 	}
 
-	reaped := false
-
-	defer func() {
-		if reaped {
-			running.Delete(key)
-		}
-	}()
-
 	r, w, err := os.Pipe()
 	if err != nil {
-		reaped = true
+		running.Delete(key)
 
 		return nil, 0, err
 	}
@@ -380,8 +372,7 @@ func execWith(ctx context.Context, cancel func(*exec.Cmd) error, bin string, arg
 
 	if err := cmd.Start(); err != nil {
 		w.Close()
-
-		reaped = true
+		running.Delete(key)
 
 		return nil, 0, err
 	}
@@ -402,9 +393,15 @@ func execWith(ctx context.Context, cancel func(*exec.Cmd) error, bin string, arg
 		read <- err
 	}()
 
+	// THE COMMAND IS LET GO WHEN ITS PROCESS IS REAPED, by the one goroutine that reaps
+	// it, whether or not this call is still waiting.
 	waited := make(chan error, 1)
 
-	go func() { waited <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		running.Delete(key)
+		waited <- err
+	}()
 
 	var waitErr error
 
@@ -424,16 +421,9 @@ func execWith(ctx context.Context, cancel func(*exec.Cmd) error, bin string, arg
 		case <-grace.C:
 			r.Close()
 
-			go func() {
-				<-waited
-				running.Delete(key)
-			}()
-
 			return nil, 0, fmt.Errorf("%s did not end at its deadline: %w", bin, ctx.Err())
 		}
 	}
-
-	reaped = true
 
 	drain := time.NewTimer(drainBound)
 	defer drain.Stop()

@@ -29,14 +29,23 @@ first_word() {
 # the unit has no start timeout and its timer waits for it (as it bounds every mail);
 # a failure or the bound is an answer that is not a health report. Its answer goes to a
 # file of its own, never a command substitution, which would wait for whatever the
-# killed client left holding its output.
+# killed client left holding its output, and is read only up to a size a health
+# report has, a larger one being no health report. A SIGNAL ENDS THE RUN, here as
+# below: a trap that only cleaned up would return to the script, which would go on to
+# mail.
 status=""
 health_out=$(mktemp "${state_dir}/.health.XXXXXXXX")
-trap 'rm -f "${health_out}"' EXIT HUP INT TERM
+trap 'rm -f "${health_out}"' EXIT
+trap 'rm -f "${health_out}"; exit 1' HUP INT TERM
 if ! timeout -k 10 120 ceph --connect-timeout 60 health detail >"${health_out}" 2>&1; then
     status=ERROR
 fi
-detail=$(cat "${health_out}")
+if [ "$(wc -c <"${health_out}")" -gt 1048576 ]; then
+    status=ERROR
+    detail="ceph health detail answered more than 1 MiB"
+else
+    detail=$(cat "${health_out}")
+fi
 rm -f "${health_out}"
 trap - EXIT HUP INT TERM
 status=${status:-$(first_word "${detail}")}
@@ -130,7 +139,8 @@ fi
 # Rename replaces a planted ceph.last symlink instead of opening its target;
 # -T keeps a symlink to a directory from receiving the file inside it.
 state_tmp=$(mktemp "${state_dir}/.ceph.last.XXXXXXXX")
-trap 'rm -f "${state_tmp}"' EXIT HUP INT TERM
+trap 'rm -f "${state_tmp}"' EXIT
+trap 'rm -f "${state_tmp}"; exit 1' HUP INT TERM
 if [ -n "${record}" ]; then
     printf '%s\n%s\n' "${marker}" "${record}" >"${state_tmp}"
 else
@@ -170,6 +180,7 @@ wear_file=${state_dir}/wear.last
 wear_marker='# billet drives mailed as worn since none was'
 nvme_class=/sys/class/nvme
 wear_failed=""
+wear_mail_failed=""
 if [ "${wear_alert}" -gt 0 ]; then
     # EVERYTHING BELOW IS PRIVATE: the readings and the staged state name drives by
     # their serials, and the state is published with the mode it was made with.
@@ -183,8 +194,10 @@ if [ "${wear_alert}" -gt 0 ]; then
     # unread. Every controller the kernel lists, by its own name (nvme<number>), each
     # answer and smartctl's exit status kept apart; a class that is there and cannot
     # be listed is a reading with something unread. A smartctl the kernel holds in an
-    # uninterruptible wait outlives even timeout's kill, and is bounded then by the
-    # driver's own admin timeout, which delays the run and wedges nothing. MEASURED with smartmontools 7.5 on
+    # uninterruptible wait outlives even timeout's kill, whose last signal goes to its
+    # own process group, timeout included; so each runs holding its controller's lock,
+    # which it keeps while the kernel keeps it, and a later run that finds the lock
+    # held reads that drive as unread (flock -n exits 1) rather than starting another. MEASURED with smartmontools 7.5 on
     # Ubuntu 26.04 (2026-12-04): a drive it reads exits 0 with
     # nvme_smart_health_information_log in its JSON, a virtual one (EBS) included,
     # whose log reads all zeros; a device it cannot open exits 2 with no log.
@@ -197,7 +210,7 @@ if [ "${wear_alert}" -gt 0 ]; then
         '' | *[!0-9]*) continue ;;
         esac
         smart_status=0
-        timeout -k 10 60 smartctl --json=c -a "/dev/${name}" >"${wear_dir}/local.${name}" 2>/dev/null || smart_status=$?
+        timeout -k 10 60 flock -n "${state_dir}/.smartctl.${name}.lock" smartctl --json=c -a "/dev/${name}" >"${wear_dir}/local.${name}" 2>/dev/null || smart_status=$?
         printf '%s\n' "${smart_status}" >"${wear_dir}/local.${name}.status"
     done
     # CEPH'S LIST ONLY FROM A CLUSTER THAT ANSWERED, and bounded whole: `device ls`
@@ -414,24 +427,33 @@ sys.exit(0 if complete else 4)
             if [ "$(printf '%s' "${wear_new}" | wc -c)" -gt 400 ]; then
                 wear_subject=" $(printf '%s\n' ${wear_new} | sed 's/:critical$//' | sort -u | wc -l | tr -d ' ') drives"
             fi
-            timeout -k 10 120 mail -r {{ billet_alert_from | quote }} -s "billet drive wear on $(hostname):${wear_subject}" {{ billet_alert_email | quote }} <"${wear_dir}/body"
+            if ! timeout -k 10 120 mail -r {{ billet_alert_from | quote }} -s "billet drive wear on $(hostname):${wear_subject}" {{ billet_alert_email | quote }} <"${wear_dir}/body"; then
+                # A WEAR MAIL THAT FAILED leaves its state unpublished, so the next run
+                # mails it again, and fails the run with the rest.
+                wear_mail_failed=yes
+            fi
         fi
 
-        mv -fT -- "${wear_tmp}" "${wear_file}"
+        if [ -z "${wear_mail_failed}" ]; then
+            mv -fT -- "${wear_tmp}" "${wear_file}"
+        fi
         set +f
     fi
     rm -rf "${wear_dir}"
     trap - EXIT HUP INT TERM
 fi
 
-# A JUDGE THAT COULD NOT JUDGE, OR A HEALTH MAIL THAT FAILED, FAILS THE RUN, once
-# everything else was done, so the unit says so rather than reading as a healthy hour.
+# A JUDGE THAT COULD NOT JUDGE, OR A MAIL THAT FAILED, FAILS THE RUN, once everything
+# else was done, so the unit says so rather than reading as a healthy hour.
 if [ -n "${wear_failed}" ]; then
     echo "billet-ceph-health: the drive wear could not be judged" >&2
 fi
 if [ -n "${health_failed}" ]; then
     echo "billet-ceph-health: the health mail could not be sent; the next run sends it again" >&2
 fi
-if [ -n "${wear_failed}${health_failed}" ]; then
+if [ -n "${wear_mail_failed}" ]; then
+    echo "billet-ceph-health: the drive wear mail could not be sent; the next run sends it again" >&2
+fi
+if [ -n "${wear_failed}${health_failed}${wear_mail_failed}" ]; then
     exit 1
 fi
