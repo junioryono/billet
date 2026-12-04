@@ -46,7 +46,10 @@ type aWarmGuest struct {
 	// of the golden's in a restarted container's scope.
 	healthAfter string
 	golden      bool
-	events      []string
+	// keepShim restarts a container under the shim it had, as an engine that did not
+	// replace it would.
+	keepShim bool
+	events   []string
 }
 
 // procWith is a process's /proc stat with its parent and its start.
@@ -213,8 +216,13 @@ func (g *aWarmGuest) restart(t *testing.T, ids []string) {
 		shim, init := g.nextPid, g.nextPid+1
 		g.nextPid += 2
 
-		g.drop(t, containerdService, old.ppid)
-		g.put(t, containerdService, shim, 1, now, false)
+		if g.keepShim {
+			shim = old.ppid
+		} else {
+			g.drop(t, containerdService, old.ppid)
+			g.put(t, containerdService, shim, 1, now, false)
+		}
+
 		g.put(t, scopeOf(id), init, shim, now, !g.golden)
 
 		c.pid, c.health = init, g.healthAfter
@@ -321,6 +329,7 @@ func TestAWarmServiceThatDoesNotComeBackIsNamed(t *testing.T) {
 	}{
 		"never healthy":            {func(g *aWarmGuest) { g.healthAfter = "starting" }, "db (starting)"},
 		"its golden process lives": {func(g *aWarmGuest) { g.golden = true }, "db (a process of the golden's still runs in it)"},
+		"its shim the golden's":    {func(g *aWarmGuest) { g.keepShim = true }, "db (its shim is the golden's)"},
 	} {
 		g := newWarmGuest(t)
 		g.b.CarryStack(stackAt)
@@ -378,5 +387,44 @@ func TestAWarmStackNotTheOneRecordedIsRefused(t *testing.T) {
 
 	if why := g.b.Unfit(t.Context()); why != guesthold.RefusedServices {
 		t.Errorf("a warm container not running: Unfit = %q, want refused for its services", why)
+	}
+}
+
+// A WARM STACK'S RECORD IS READ STRICTLY: one that is there and cannot be read whole is an
+// error, never no stack; only one that is not there, or a barrier never told of one, is.
+func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
+	t.Parallel()
+
+	g := newWarmGuest(t)
+
+	if s, err := g.b.readStack(); s != nil || err != nil {
+		t.Errorf("a barrier never told of a stack read %+v, %v, want none", s, err)
+	}
+
+	g.b.CarryStack(stackAt)
+
+	for name, record := range map[string]string{
+		"cut short":         `{"project":"app"`,
+		"a field unknown":   `{"project":"app","services":{},"more":1}`,
+		"no project":        `{"services":{"db":{"containers":["` + dbID + `"]}}}`,
+		"a short id":        `{"project":"app","services":{"db":{"containers":["abc"]}}}`,
+		"two records":       `{"project":"app","services":{}}{"project":"app","services":{}}`,
+		"an id not lowered": `{"project":"app","services":{"db":{"containers":["` + strings.Repeat("A", 64) + `"]}}}`,
+	} {
+		if err := os.WriteFile(g.b.path(stackAt), []byte(record), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if s, err := g.b.readStack(); err == nil {
+			t.Errorf("%s: readStack = %+v, want an error", name, s)
+		}
+	}
+
+	if err := os.Remove(g.b.path(stackAt)); err != nil {
+		t.Fatal(err)
+	}
+
+	if s, err := g.b.readStack(); s != nil || err != nil {
+		t.Errorf("no record: readStack = %+v, %v, want none", s, err)
 	}
 }
