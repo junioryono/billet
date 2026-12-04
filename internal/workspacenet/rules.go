@@ -40,6 +40,10 @@ type HostRules struct {
 	StorageMark uint32
 	// GuestNets are the node's bridges' subnets, which no workspace enters.
 	GuestNets []netip.Prefix
+	// OnLink is every network the host is on, its interfaces' and its link routes', refused
+	// beside the internal ranges (#1320): a workspace's own chain refuses them too, but these
+	// hold while that chain does not, a recovery that left it open among them.
+	OnLink []netip.Prefix
 }
 
 // ifaceRe keeps what is rendered into a script to what is safe there: a device name
@@ -224,6 +228,18 @@ func HostScript(r HostRules) (string, error) {
 		guests = append(guests, n.Masked().String())
 	}
 
+	// THE INTERNAL RANGES AND EVERY NETWORK THE HOST IS ON, each once: a public LAN is the host's
+	// neighbours, not the internet, and this holds whatever a workspace's own chain does.
+	refused, err := RefusedRanges(r.OnLink, nil)
+	if err != nil {
+		return "", fmt.Errorf("workspacenet: the host's networks: %w", err)
+	}
+
+	refusedSet := make([]string, 0, len(refused))
+	for _, p := range refused {
+		refusedSet = append(refusedSet, p.String())
+	}
+
 	guestSet := strings.Join(guests, ", ")
 	links := strconv.Quote(LinkPrefix + "*")
 
@@ -241,7 +257,7 @@ func HostScript(r HostRules) (string, error) {
 	line("add rule %s forward oifname %s ct state new counter drop", hostTable, links)
 	line("add rule %s forward iifname %s ip daddr { %s } counter drop", hostTable, links, guestSet)
 	line("add rule %s forward iifname %s meta mark != %#x ip daddr { %s } counter drop", hostTable, links,
-		storageMark, strings.Join(internalRanges, ", "))
+		storageMark, strings.Join(refusedSet, ", "))
 	chain(hostTable, "input", "type filter hook input priority filter; policy accept;")
 	line("add rule %s input iifname %s ct status dnat ct original proto-dst 53 accept", hostTable, links)
 	line("add rule %s input iifname %s meta mark %#x ip daddr != { %s } accept", hostTable, links, storageMark,

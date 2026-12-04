@@ -311,15 +311,26 @@ func (p *Provider) ensureHostRules(ctx context.Context) error {
 	// own mark, in the transaction that writes the network, so it is never narrower than
 	// what a running workspace could reach. A guard that does not prove it, or cannot be
 	// read, refuses the host's rules, and those already in force stay as they are.
+	//
+	// AND THE HOST'S NETWORKS, read at every launch, restore and sweep (#1320): refused here
+	// beside the internal ranges, so a workspace whose own chain is gone still reaches none of
+	// its host's neighbours. Ones that cannot be read refuse the host's rules, as the guard does.
+	var onLink []netip.Prefix
+
 	if p.egress != nil {
 		if err := p.egress.CheckWorkspaceStorage(ctx); err != nil {
 			return fmt.Errorf("firecracker: could not tell that the host's guard keeps workspaces off its "+
 				"storage network: %w", err)
 		}
+
+		if onLink, err = p.egress.OnLink(); err != nil {
+			return fmt.Errorf("firecracker: could not tell which networks this host is on, to keep workspaces "+
+				"off them: %w", err)
+		}
 	}
 
 	script, err := workspacenet.HostScript(workspacenet.HostRules{
-		Pool: p.pool, StorageMark: egress.StorageMark, GuestNets: guests,
+		Pool: p.pool, StorageMark: egress.StorageMark, GuestNets: guests, OnLink: onLink,
 	})
 	if err != nil {
 		return err

@@ -133,58 +133,6 @@ func TestAnUncertainWriteIsWrittenAgain(t *testing.T) {
 	}
 }
 
-// RULES A FLUSH TOOK ARE PUT BACK THOUGH THE HOST'S NETWORKS CANNOT BE READ (#1320), refusing
-// the networks they were written for: a failed read stops a rewrite for networks that changed,
-// never the repair of rules that are gone.
-func TestRulesAFlushTookArePutBackThoughTheHostsNetworksCannotBeRead(t *testing.T) {
-	t.Parallel()
-
-	var (
-		mu     sync.Mutex
-		failed bool
-	)
-
-	f := newFakeNft()
-	h := aHost(t, f)
-	h.routes = func() ([]netip.Prefix, error) {
-		mu.Lock()
-		defer mu.Unlock()
-
-		if failed {
-			return nil, errors.New("netlink is busy")
-		}
-
-		return []netip.Prefix{netip.MustParsePrefix("203.0.114.0/24")}, nil
-	}
-	h.Prepare(t.Context())
-
-	if err := h.Attach(t.Context(), aWorkspace(), listed(t, "example.com")); err != nil {
-		t.Fatal(err)
-	}
-
-	// A FLUSH: the tables read, and hold none of its rules.
-	f.mu.Lock()
-	f.tableListing = func(string) string { return `{"nftables":[]}` }
-	f.mu.Unlock()
-
-	mu.Lock()
-	failed = true
-	mu.Unlock()
-
-	before := len(f.allScripts())
-	h.verify(t.Context())
-
-	scripts := f.allScripts()
-	if len(scripts) == before {
-		t.Fatal("rules a flush took were not put back while the host's networks could not be read")
-	}
-
-	if last := scripts[len(scripts)-1]; !slices.Contains(refusedRanges(t, last),
-		netip.MustParsePrefix("203.0.114.0/24")) {
-		t.Errorf("the rules put back do not refuse the network they were written for:\n%s", last)
-	}
-}
-
 // A WORKSPACE'S RECORD FOUND ON A BRIDGE'S DISPATCH IS NOT INSTALLED THERE, AND STAYS AS IT WAS
 // (#1320): a deny list is a workspace's, and a bridge guest's rules carry no refusal, so the
 // adoption refuses before it writes anything, the record still a workspace's.
@@ -215,9 +163,8 @@ func TestAWorkspacesRecordFoundOnABridgeIsNotInstalledThere(t *testing.T) {
 		}
 	}
 
-	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add element inet billet_egress_routed guests "+
-		"{ \"bw-7\" : jump job_"+guestKey+" }") {
-		t.Errorf("the interface the workspace's record names was not closed:\n%s", strings.Join(f.allScripts(), "\n"))
+	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add rule ip billet_egress_nat dns_"+guestKey+" drop") {
+		t.Errorf("the dispatch found for a workspace's record was not quarantined:\n%s", strings.Join(f.allScripts(), "\n"))
 	}
 }
 
@@ -239,85 +186,13 @@ func TestALimitedWorkspacesRecordFoundOnABridgeIsNotServedThere(t *testing.T) {
 	}
 
 	for _, s := range f.allScripts() {
-		if strings.Contains(s, "ip daddr @allow_"+guestKey+" accept") && strings.Contains(s, "bridge billet_egress") {
+		if strings.Contains(s, "add rule bridge billet_egress job_"+guestKey+" ip daddr @allow_"+guestKey) {
 			t.Errorf("a limited workspace was served as a bridge guest:\n%s", s)
 		}
 	}
-}
 
-// AN UNCERTAIN WRITE KEEPS EVERY NETWORK EITHER SET OF RULES REFUSED (#1320): nft may have taken a
-// rewrite for a network the host joined, so a repair made while the networks cannot be read
-// refuses that network too.
-func TestAnUncertainWriteKeepsEveryNetworkEitherRefused(t *testing.T) {
-	t.Parallel()
-
-	var (
-		mu     sync.Mutex
-		routes []netip.Prefix
-		failed bool
-	)
-
-	f := newFakeNft()
-	h := aHost(t, f)
-	h.routes = func() ([]netip.Prefix, error) {
-		mu.Lock()
-		defer mu.Unlock()
-
-		if failed {
-			return nil, errors.New("netlink is busy")
-		}
-
-		return slices.Clone(routes), nil
-	}
-	h.Prepare(t.Context())
-
-	if err := h.Attach(t.Context(), aWorkspace(), listed(t, "example.com")); err != nil {
-		t.Fatal(err)
-	}
-
-	local, err := h.networks()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	f.mu.Lock()
-	f.tableListing = workspaceListing(h.live[guestKey].binding(local))
-	f.refuse = func(script string, _ []string) error {
-		if strings.Contains(script, "203.0.114.0/24") {
-			return errors.New("nft: exit status 1")
-		}
-
-		return nil
-	}
-	f.mu.Unlock()
-
-	mu.Lock()
-	routes = []netip.Prefix{netip.MustParsePrefix("203.0.114.0/24")}
-	mu.Unlock()
-
-	h.verify(t.Context())
-
-	// A FLUSH, WITH THE NETWORKS UNREAD.
-	f.mu.Lock()
-	f.refuse = nil
-	f.tableListing = func(string) string { return `{"nftables":[]}` }
-	f.mu.Unlock()
-
-	mu.Lock()
-	failed = true
-	mu.Unlock()
-
-	before := len(f.allScripts())
-	h.verify(t.Context())
-
-	scripts := f.allScripts()
-	if len(scripts) == before {
-		t.Fatal("rules a flush took were not put back")
-	}
-
-	if last := scripts[len(scripts)-1]; !slices.Contains(refusedRanges(t, last),
-		netip.MustParsePrefix("203.0.114.0/24")) {
-		t.Errorf("a repair after an uncertain write does not refuse the network it may have written:\n%s", last)
+	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add rule ip billet_egress_nat dns_"+guestKey+" drop") {
+		t.Errorf("the dispatch found for a workspace's record was not quarantined:\n%s", strings.Join(f.allScripts(), "\n"))
 	}
 }
 
@@ -377,48 +252,6 @@ func TestARepairIsWrittenFromTheSweepsOwnRead(t *testing.T) {
 	}
 }
 
-// A LISTED GUEST WHOSE RECORD'S POLICY NO LONGER READS IS CLOSED BY WHAT ITS RECORD NAMES OF IT,
-// AND BOOKED (#1320): its drop needs only its key, interface and kind, and comes off once it has
-// gone.
-func TestAListedGuestWhosePolicyNoLongerReadsIsClosedAndBooked(t *testing.T) {
-	t.Parallel()
-
-	f := newFakeNft()
-	h := aHost(t, f)
-
-	// A DENY LIST COVERING ITS STORAGE NETWORK, which this billet refuses to make.
-	raw := `{"schema":3,"key":"` + guestKey + `","interface":"bw-7","kind":"routed","network":"bw-7",` +
-		`"listed":true,"allow":["example.com"],"storage":["10.70.1.0/24"],"mark":0,"gateway":"127.0.0.1/30",` +
-		`"upstream":"127.0.0.1:5353","deny":["10.70.0.0/16"]}`
-	if err := os.MkdirAll(h.stateDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.WriteFile(filepath.Join(h.stateDir, guestKey+recordSuffix), []byte(raw), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := h.readFile(guestKey); err != nil {
-		t.Fatalf("the record does not read, so this tests the wrong refusal: %v", err)
-	}
-
-	h.Prepare(t.Context())
-	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
-
-	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add rule inet billet_egress_routed job_"+guestKey+
-		" drop") {
-		t.Errorf("a listed workspace whose policy no longer reads was not closed:\n%s", strings.Join(f.allScripts(), "\n"))
-	}
-
-	h.mu.Lock()
-	_, booked := h.orphanMarks[guestKey]
-	h.mu.Unlock()
-
-	if !booked {
-		t.Error("the drop is on nobody's books, so nothing takes it off once the guest has gone")
-	}
-}
-
 // A LISTED WORKSPACE A PROCESS CANNOT SERVE IS CLOSED WHOLE, AND SO IS ONE WHOSE RECORD IS GONE
 // (#1320): its rules refuse the host's networks as they were, which no process would follow, and
 // one with no record may be a public one.
@@ -461,25 +294,6 @@ func TestAWorkspaceAProcessCannotServeIsClosedWhole(t *testing.T) {
 			t.Errorf("a workspace whose record is gone was not closed whole:\n%s", strings.Join(f.allScripts(), "\n"))
 		}
 	})
-}
-
-// A LISTED GUEST WHOSE RULES ARE GONE AND CANNOT BE PUT BACK IS CLOSED, NEVER LEFT OPEN (#1320):
-// its drop needs nothing that failed.
-func TestAListedGuestWhoseRulesCannotBePutBackIsClosed(t *testing.T) {
-	t.Parallel()
-
-	f := newFakeNft()
-	h := aHost(t, f)
-	keepFile(t, h, aWorkspace(), listed(t, "example.com"))
-	h.routes = func() ([]netip.Prefix, error) { return nil, errors.New("netlink is busy") }
-	h.Prepare(t.Context())
-	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
-
-	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add rule inet billet_egress_routed job_"+guestKey+
-		" drop") {
-		t.Errorf("a listed workspace whose rules could not be put back was not closed:\n%s",
-			strings.Join(f.allScripts(), "\n"))
-	}
 }
 
 // A DENY LIST NAMES EACH NETWORK ONCE AND NEVER COVERS A WORKSPACE'S STORAGE NETWORK (#1320),
@@ -610,5 +424,140 @@ func TestAWorkspaceWhoseRecordCannotBeReadIsClosedWhole(t *testing.T) {
 	if !strings.Contains(strings.Join(f.allScripts(), "\n"), "add rule inet billet_egress_routed job_"+guestKey+
 		" drop") {
 		t.Errorf("a workspace whose record cannot be read was not closed whole:\n%s", strings.Join(f.allScripts(), "\n"))
+	}
+}
+
+// NO RULES ARE WRITTEN FROM A GUESS (#1320): while the host's networks cannot be read, a
+// workspace whose rules are gone, or whose last write nft could not confirm, is closed until they
+// can be, and one whose rules are proved in force is left as it is.
+func TestAWorkspaceIsClosedOrLeftWhileTheHostsNetworksCannotBeRead(t *testing.T) {
+	t.Parallel()
+
+	drop := "add rule inet billet_egress_routed job_" + guestKey + " drop"
+
+	for name, c := range map[string]struct {
+		gone, uncertain, closed bool
+	}{
+		"rules gone":         {gone: true, closed: true},
+		"an uncertain write": {uncertain: true, closed: true},
+		"rules in force":     {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				mu     sync.Mutex
+				failed bool
+			)
+
+			f := newFakeNft()
+			h := aHost(t, f)
+			h.routes = func() ([]netip.Prefix, error) {
+				mu.Lock()
+				defer mu.Unlock()
+
+				if failed {
+					return nil, errors.New("netlink is busy")
+				}
+
+				return nil, nil
+			}
+			h.Prepare(t.Context())
+
+			if err := h.Attach(t.Context(), aWorkspace(), listed(t, "example.com")); err != nil {
+				t.Fatal(err)
+			}
+
+			local, err := h.networks()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			f.mu.Lock()
+			if c.gone {
+				f.tableListing = func(string) string { return `{"nftables":[]}` }
+			} else {
+				f.tableListing = workspaceListing(h.live[guestKey].binding(local))
+			}
+			f.mu.Unlock()
+
+			if c.uncertain {
+				h.live[guestKey].applied = ""
+			}
+
+			mu.Lock()
+			failed = true
+			mu.Unlock()
+
+			before := len(f.allScripts())
+			h.verify(t.Context())
+
+			after := f.allScripts()[before:]
+			closed := slices.ContainsFunc(after, func(s string) bool { return strings.Contains(s, drop) })
+
+			if closed != c.closed {
+				t.Errorf("closed %t, want %t; scripts:\n%s", closed, c.closed, strings.Join(after, "\n"))
+			}
+
+			for _, s := range after {
+				if strings.Contains(s, "@allow_"+guestKey+" accept") {
+					t.Errorf("rules were written from networks this sweep could not read:\n%s", s)
+				}
+			}
+		})
+	}
+}
+
+// A LIVE WORKSPACE WHOSE RULES ARE GONE AND CANNOT BE WRITTEN AGAIN IS CLOSED (#1320), by a drop
+// its live entry owns, and opened again by the next sweep that can write them.
+func TestALiveWorkspaceWhoseRulesCannotBeWrittenIsClosed(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := aHost(t, f)
+	h.Prepare(t.Context())
+
+	if err := h.Attach(t.Context(), aWorkspace(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	drop := "add rule inet billet_egress_routed job_" + guestKey + " drop"
+
+	f.mu.Lock()
+	f.tableListing = func(string) string { return `{"nftables":[]}` }
+	f.refuse = func(script string, _ []string) error {
+		if strings.Contains(script, "@allow_"+guestKey) {
+			return errors.New("nft: exit status 1")
+		}
+
+		return nil
+	}
+	f.mu.Unlock()
+
+	before := len(f.allScripts())
+	h.verify(t.Context())
+
+	if after := f.allScripts()[before:]; !slices.ContainsFunc(after, func(s string) bool {
+		return strings.Contains(s, drop)
+	}) {
+		t.Fatalf("a live workspace whose rules could not be written was not closed:\n%s", strings.Join(after, "\n"))
+	}
+
+	if h.live[guestKey].applied != "" {
+		t.Error("a closed workspace's rules are taken for written")
+	}
+
+	// THE NEXT SWEEP THAT CAN WRITE THEM DOES.
+	f.mu.Lock()
+	f.refuse = nil
+	f.mu.Unlock()
+
+	before = len(f.allScripts())
+	h.verify(t.Context())
+
+	if after := f.allScripts()[before:]; !slices.ContainsFunc(after, func(s string) bool {
+		return strings.Contains(s, "ip daddr @allow_"+guestKey+" accept")
+	}) {
+		t.Errorf("a closed workspace's rules were not written again once they could be:\n%s", strings.Join(after, "\n"))
 	}
 }

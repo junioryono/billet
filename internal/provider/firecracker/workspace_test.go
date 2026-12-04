@@ -482,11 +482,11 @@ func theGoldenNetwork() *goldenNetwork {
 // workspaceHarness is a harness ready to restore a workspace: a prepared egress host on
 // a fake kernel, a workspace range whose first /30 is on loopback (so the list's resolver
 // really binds), a fake host for the veth and the rules, and one namespace to make.
-func workspaceHarness(t *testing.T) (*harness, *workspaceHost, *fakeNS) {
+func workspaceHarness(t *testing.T, opts ...egress.Option) (*harness, *workspaceHost, *fakeNS) {
 	t.Helper()
 
 	k := &egressKernel{}
-	h, _ := egressHarness(t, k)
+	h, _ := egressHarness(t, k, opts...)
 
 	w := &workspaceHost{aliases: map[string]string{}, kernel: k}
 	ns := &fakeNS{path: "/proc/4242/fd/9"}
@@ -2947,5 +2947,34 @@ func TestAForkUnderAnEarlierBinarysDirectoryIsReadThere(t *testing.T) {
 		_ = conn.Close()
 
 		t.Error("another deployment's jail was dialled")
+	}
+}
+
+// THE HOST'S RULES AROUND EVERY WORKSPACE REFUSE THE NETWORKS IT IS ON (#1320), its interfaces'
+// and its link routes', beside the internal ranges, whatever a workspace's own chain holds: a
+// public LAN is the host's neighbours, never the internet.
+func TestTheHostRulesRefuseTheHostsNetworks(t *testing.T) {
+	t.Parallel()
+
+	h, w, _ := workspaceHarness(t,
+		egress.WithLocalAddresses(func() ([]netip.Prefix, error) {
+			return []netip.Prefix{netip.MustParsePrefix("45.12.7.130/26")}, nil
+		}),
+		egress.WithLinkRoutes(func() ([]netip.Prefix, error) {
+			return []netip.Prefix{netip.MustParsePrefix("203.0.114.0/24")}, nil
+		}))
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	w.mu.Lock()
+	script := w.hostScript
+	w.mu.Unlock()
+
+	if !strings.Contains(script, "meta mark != 0xb1e80000 ip daddr { 10.0.0.0/8, 45.12.7.128/26, 100.64.0.0/10, "+
+		"169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 203.0.114.0/24 } counter drop") {
+		t.Errorf("the host's rules do not refuse its networks beside the internal ranges:\n%s", script)
 	}
 }

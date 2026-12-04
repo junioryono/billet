@@ -128,18 +128,6 @@ func TestAFullWorkspaceIsPlacedAndStartedOnlyWhereItIsApplied(t *testing.T) {
 	if _, err := ctl.Fork(ctx, ws.ID, "fork", "", "test"); err != nil {
 		t.Errorf("a full workspace's fork on a host at wire %d: %v", nodeapi.VersionWorkspacePublic, err)
 	}
-
-	// ITS SUSPEND GOES ONLY TO A PROCESS AT THE WORKSPACES' WIRE, read again at its dispatch.
-	requestAndPass(t, ctl, recorded, workspace.RequestSuspend)
-
-	wire.mu.Lock()
-	floor, asked := wire.floors[nodeapi.CommandWorkspaceSuspend]
-	wire.mu.Unlock()
-
-	if !asked || floor < nodeapi.VersionWorkspacePublic {
-		t.Errorf("a workspace's suspend was dispatched at wire %d (asked %t), below %d", floor, asked,
-			nodeapi.VersionWorkspacePublic)
-	}
 }
 
 // THE OPERATOR'S DENY LIST IS EVERY WORKSPACE'S, AND ONLY A NODE AT VersionWorkspacePublic

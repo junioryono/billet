@@ -84,8 +84,8 @@ func (k Kind) table() string {
 	return bridgeTable
 }
 
-// closeLostBound bounds the drop of a guest that lost its rules, which runs past its caller's
-// cancellation.
+// closeLostBound bounds the drop of a live workspace whose rules cannot be written, which runs
+// past its caller's cancellation.
 const closeLostBound = 15 * time.Second
 
 // keyRe and ifaceRe keep what is rendered into a script to what is safe there:
@@ -269,8 +269,6 @@ type binding struct {
 	// err says a workspace's refusal or a public guest's list could not be made from the host's
 	// networks: rules written from what is left would refuse less, so none are.
 	err error
-	// from is the host's networks the binding was made from.
-	from hostNets
 	// fresh says the rules are a new guest's, not a running one's put back: its list starts
 	// from nothing, whatever sets an earlier guest of its key left behind.
 	fresh bool
