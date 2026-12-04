@@ -57,10 +57,6 @@
         "port": 31503,
         "url": "WorkspaceCommand.network.previews[0].url"
       }
-    ],
-    "public": true,
-    "deny": [
-      "WorkspaceCommand.network.deny[0]"
     ]
   },
   "deliveries": [
@@ -118,6 +114,8 @@
   "name": "WorkspaceCommand.name",
   "agent_conversation": "WorkspaceCommand.agent_conversation",
   "agent_resume": true,
+  "agent_prompt": "WorkspaceCommand.agent_prompt",
+  "agent_permission_mode": "WorkspaceCommand.agent_permission_mode",
   "home": {
     "backend": "WorkspaceCommand.home.backend",
     "owner": {

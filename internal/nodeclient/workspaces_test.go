@@ -354,3 +354,34 @@ func TestABrowserContextIsCarriedOnlyOnTheWireThatCarriesIt(t *testing.T) {
 		t.Errorf("on wire %d a launch with no profile answered %+v", nodeapi.VersionBrowserContexts-1, res)
 	}
 }
+
+// AN AGENT'S PROMPT IS TAKEN ONLY ON THE WIRE THAT CARRIES IT (#1321): below
+// VersionAgentPrompt it is refused by name and never reaches the runtime; at it, it does.
+func TestAnAgentsPromptIsTakenOnlyOnItsWire(t *testing.T) {
+	t.Parallel()
+
+	for label, ws := range map[string]nodeapi.WorkspaceCommand{
+		"a prompt": {Compute: strings.Repeat("a", 32), Name: "w",
+			AgentConversation: "550e8400-e29b-41d4-a716-446655440000", AgentPrompt: "do it"},
+		"a mode": {Compute: strings.Repeat("a", 32), Name: "w",
+			AgentConversation: "550e8400-e29b-41d4-a716-446655440000", AgentPermissionMode: nodeapi.AgentBypass},
+	} {
+		cmd := nodeapi.Command{ID: "p1", Kind: nodeapi.CommandWorkspaceLaunch, Workspace: &ws}
+
+		older := &workspaceCompute{}
+
+		res := execute(t.Context(), older, cmd, false, nodeapi.VersionAgentPrompt-1)
+		if len(older.asked) != 0 || res.OK ||
+			!strings.Contains(res.Error, fmt.Sprintf("needs protocol %d", nodeapi.VersionAgentPrompt)) {
+			t.Errorf("%s on wire %d reached the runtime or answered %+v, want refused by its protocol", label,
+				nodeapi.VersionAgentPrompt-1, res)
+		}
+
+		current := &workspaceCompute{}
+		execute(t.Context(), current, cmd, false, nodeapi.VersionAgentPrompt)
+
+		if len(current.asked) != 1 {
+			t.Errorf("%s on wire %d did not reach the runtime", label, nodeapi.VersionAgentPrompt)
+		}
+	}
+}

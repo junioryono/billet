@@ -22,10 +22,6 @@ WorkspaceResult.evidence.fingerprint string
 WorkspaceResult.evidence.record string
 WorkspaceResult.evidence.state string
 WorkspaceResult.evidence.memory string
-WorkspaceResult.golden_components tag omitempty
-WorkspaceResult.golden_components pointer
-WorkspaceResult.golden_components slice
-WorkspaceResult.golden_components[] string
 WorkspaceResult.generation tag omitempty
 WorkspaceResult.generation pointer
 WorkspaceResult.generation.workspace string

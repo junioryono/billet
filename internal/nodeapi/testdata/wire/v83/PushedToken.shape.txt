@@ -1,0 +1,2 @@
+PushedToken.fingerprint string
+PushedToken.expires_at time

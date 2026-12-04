@@ -194,9 +194,15 @@ func TestBarrierVersionsAgree(t *testing.T) {
 			"would be recorded forking at a wire that never says it", VersionWorkspaceForks, alloc.ForksWireVersion)
 	}
 
-	if VersionWorkspaceSuspends != alloc.SuspendsWireVersion {
-		t.Errorf("nodeapi.VersionWorkspaceSuspends = %d, alloc.SuspendsWireVersion = %d: a host between the two "+
-			"would be placed a suspend it is never sent", VersionWorkspaceSuspends, alloc.SuspendsWireVersion)
+	if VersionWorkspaceSuspends != alloc.SaidSuspendsWireVersion {
+		t.Errorf("nodeapi.VersionWorkspaceSuspends = %d, alloc.SaidSuspendsWireVersion = %d: a host saying it "+
+			"suspends between the two would be recorded forking as the plane does not say", VersionWorkspaceSuspends,
+			alloc.SaidSuspendsWireVersion)
+	}
+
+	if VersionSealedSuspends != alloc.SuspendsWireVersion {
+		t.Errorf("nodeapi.VersionSealedSuspends = %d, alloc.SuspendsWireVersion = %d: a host between the two "+
+			"would be placed a suspend it is never sent sealed", VersionSealedSuspends, alloc.SuspendsWireVersion)
 	}
 	if VersionWorkspacePublic != alloc.WorkspaceWireVersion || VersionTokenReceiver > alloc.WorkspaceWireVersion ||
 		VersionWorkspaceSecrets > alloc.WorkspaceWireVersion {
@@ -205,6 +211,11 @@ func TestBarrierVersionsAgree(t *testing.T) {
 			"host's networks, one below the second a workspace it could never give its token, and one below the "+
 			"third one it could never give its secrets", VersionWorkspacePublic, VersionTokenReceiver,
 			VersionWorkspaceSecrets, alloc.WorkspaceWireVersion)
+	}
+	if VersionApplicationGolden != alloc.ApplicationGoldenWireVersion {
+		t.Errorf("nodeapi.VersionApplicationGolden = %d, alloc.ApplicationGoldenWireVersion = %d: a host between "+
+			"the two would be placed an application's build it would build of its image alone",
+			VersionApplicationGolden, alloc.ApplicationGoldenWireVersion)
 	}
 	if VersionBrowserSessions != alloc.BrowserWireVersion {
 		t.Errorf("nodeapi.VersionBrowserSessions = %d, alloc.BrowserWireVersion = %d: a host between the two "+

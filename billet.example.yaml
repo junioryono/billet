@@ -388,6 +388,15 @@ server:
   #         client_role_arn: arn:aws:iam::123456789012:role/billet-homes-client
   #         # owners' uids, and billet's check's, each never shared or freed
   #         uid_range: {first: 1000000000, last: 1999999999}
+  #     # SCHEDULED RUNS (#1321): the timezone every schedule's rule is read in (UTC
+  #     # unless set), what one owner's schedules may hold, and how late a slot may
+  #     # still fire (a minute to an hour) before it is recorded missed.
+  #     schedules:
+  #       timezone: Europe/London
+  #       max_per_owner: 10
+  #       concurrent_runs: 2
+  #       runs_per_day: 24
+  #       grace: 15m
 
   # APPLICATION BROWSER SESSIONS (#1022): an application's run of a browser, a fork
   # of a browser golden in a network namespace of its own, started from a fresh

@@ -28,9 +28,17 @@ func TestEveryNodeCephClientPurgesUnderTheCheckoutsLock(t *testing.T) {
 		t.Errorf("a node with no Firecracker carries %d checkout locks, want none", len(got))
 	}
 
+	// THE ROOT DISKS' CLIENT CARRIES THE LOCK, AND A CLAIM OWNER (#1282), so the purge the
+	// provider runs settles a builder's clone carrying its generations.
+	withFirecracker.Node.Name = "node-1"
+	if got := RootDiskStoreOptions(withFirecracker, "deployment-a"); len(got) != 2 {
+		t.Errorf("a Firecracker node's root-disk ceph options are %d, want its checkout lock and its claim owner",
+			len(got))
+	}
+
 	for file, want := range map[string]string{
-		"node.go":      "ceph.New(*cfg.Node.Ceph, WorkspaceVolumeLock(cfg)...)",
-		"rootpool.go":  "ceph.New(*cfg.Node.Ceph, WorkspaceVolumeLock(cfg)...)",
+		"node.go":      "ceph.New(*cfg.Node.Ceph, RootDiskStoreOptions(cfg, deployment)...)",
+		"rootpool.go":  "ceph.New(*cfg.Node.Ceph, RootDiskStoreOptions(cfg, deployment)...)",
 		"nodecache.go": "options = append(options, WorkspaceVolumeLock(cfg)...)",
 	} {
 		raw, err := os.ReadFile(file)

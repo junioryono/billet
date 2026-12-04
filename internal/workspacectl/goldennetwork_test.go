@@ -141,7 +141,7 @@ func (h *networkHarness) publish(t *testing.T, network *workspace.Network) works
 	g, err := h.req.BuildGolden(ctx, alloc.GoldenBuildRequest{
 		Scope: netRepository, Image: netImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
 		Network: network,
-	}, "")
+	}, DeclarationRead{})
 	if err != nil {
 		t.Fatalf("BuildGolden: %v", err)
 	}
@@ -364,7 +364,7 @@ func TestAGoldensNetworkOutsideTheConfigurationIsRefusedBeforeGitHub(t *testing.
 			_, err := h.req.BuildGolden(t.Context(), alloc.GoldenBuildRequest{
 				Scope: netRepository, Image: netImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
 				Network: &network,
-			}, "")
+			}, DeclarationRead{})
 			if !errors.Is(err, alloc.ErrWorkspaceRefused) {
 				t.Fatalf("BuildGolden answered %v, want ErrWorkspaceRefused", err)
 			}
@@ -398,7 +398,7 @@ func TestABuildTheLedgerWouldRefuseIsRefusedBeforeGitHub(t *testing.T) {
 		h := newNetworkHarness(t, ceiling)
 		req.Image, req.VCPU, req.Memory = netImage, 2, 4*config.GiB
 
-		if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, ""); !errors.Is(err, alloc.ErrWorkspaceRefused) {
+		if _, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, req, DeclarationRead{}); !errors.Is(err, alloc.ErrWorkspaceRefused) {
 			t.Errorf("%s: AdmitGoldenBuild = %v, want ErrWorkspaceRefused", name, err)
 		}
 
@@ -416,7 +416,7 @@ func TestABuildWithNoWorkspacesAppIsRefused(t *testing.T) {
 
 	_, err := AdmitGoldenBuild(t.Context(), h.cfg, nil, alloc.GoldenBuildRequest{
 		Scope: netRepository, Image: netImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
-	}, "")
+	}, DeclarationRead{})
 	if !errors.Is(err, alloc.ErrWorkspaceRefused) || !errors.Is(err, ErrNoWriteProof) {
 		t.Fatalf("AdmitGoldenBuild with no workspaces App = %v, want ErrWorkspaceRefused and ErrNoWriteProof", err)
 	}
@@ -432,7 +432,7 @@ func TestTheAdmittedNetworkIsTheOneRecorded(t *testing.T) {
 
 	admitted, err := AdmitGoldenBuild(t.Context(), h.cfg, h.access, alloc.GoldenBuildRequest{
 		Scope: netRepository, Image: netImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test", Network: asked,
-	}, "")
+	}, DeclarationRead{})
 	if err != nil {
 		t.Fatalf("AdmitGoldenBuild: %v", err)
 	}

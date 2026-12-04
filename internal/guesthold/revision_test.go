@@ -57,6 +57,25 @@ func TestAProofAnswersItsBarriersRevision(t *testing.T) {
 	}
 }
 
+// A SCHEDULED RUN'S PROMPT IS REVISION 7'S (#1321): a golden captured by a billet before then
+// starts its agent asked nothing, so its node refuses the start before the fork is released.
+func TestOnlyAGuestOfTheTaskRevisionTakesAnAgentTask(t *testing.T) {
+	t.Parallel()
+
+	if BarrierRevision < TaskRevision {
+		t.Fatalf("this billet's barrier is revision %d, below the task's %d, which its start asks",
+			BarrierRevision, TaskRevision)
+	}
+
+	for revision, takes := range map[int]bool{MinBarrierRevision: false, HomesRevision: false,
+		ForkRevision: false, TokenRevision: false, 7: true, 8: true} {
+		if TakesAgentTask(revision) != takes {
+			t.Errorf("a guest of revision %d takes an agent task: %t, want %t", revision, TakesAgentTask(revision),
+				takes)
+		}
+	}
+}
+
 // A HOME IS MOUNTED ONLY BY A GUEST WHOSE BARRIER SAYS ITS RECEIVER DOES (#513): a golden
 // captured by a billet before then has a receiver that refuses a home it does not know,
 // and its node refuses the start rather than wait on it.

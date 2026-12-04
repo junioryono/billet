@@ -30,9 +30,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -120,9 +117,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -210,9 +204,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -299,9 +290,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -388,9 +376,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -478,9 +463,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -568,9 +550,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -657,9 +636,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -747,9 +723,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -837,9 +810,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -927,9 +897,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -1017,9 +984,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -1107,9 +1071,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -1197,9 +1158,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -1288,9 +1246,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -1377,9 +1332,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -1468,9 +1420,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -1558,9 +1507,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -1647,9 +1593,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -1738,9 +1681,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -1827,9 +1767,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -1917,9 +1854,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -2008,9 +1942,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",
@@ -2097,9 +2028,6 @@
         "state": "CommandResult.workspace.evidence.state",
         "memory": "CommandResult.workspace.evidence.memory"
       },
-      "golden_components": [
-        "CommandResult.workspace.golden_components[0]"
-      ],
       "generation": {
         "workspace": "CommandResult.workspace.generation.workspace",
         "generation": "CommandResult.workspace.generation.generation",

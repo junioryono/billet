@@ -69,6 +69,9 @@ type WriteAccess interface {
 	Mint(ctx context.Context, ws workspace.Workspace) (github.RepositoryToken, error)
 	// Revoke ends a repository token at GitHub.
 	Revoke(ctx context.Context, tok github.RepositoryToken) error
+	// MintBuildToken mints a golden build's token (#518): read access to one repository's
+	// contents, for the hour a token lasts, which proves nobody's access.
+	MintBuildToken(ctx context.Context, repository string) (github.RepositoryToken, error)
 	// ReadGoldenFile reads the repository's golden declaration (#518) at ref, a branch or a
 	// tag by name or empty for the default branch, with a token minted for the read and
 	// revoked after it: found, proved absent, or a refusal; anything else could-not-tell.
@@ -144,6 +147,9 @@ type Controller struct {
 	deployment string
 	log        *slog.Logger
 	now        func() time.Time
+	// elapsed is how long has passed since a time this process read from now, by its
+	// monotonic clock where it carries one; nil is now's own difference (WithElapsed).
+	elapsed    func(since time.Time) time.Duration
 	notify     Notifier
 	every      time.Duration
 	sweepEvery time.Duration
@@ -162,11 +168,18 @@ type Controller struct {
 	// secrets opens each workspace's secrets, nil for a controller that delivers none.
 	secrets SecretSets
 
+	// generationKeys answers each workspace's generation key (#514), nil for a controller
+	// that asks no suspend and no resume.
+	generationKeys GenerationKeys
+
 	// tokens is every workspace compute's repository tokens, by compute id, and
 	// revoking the tokens whose revocation GitHub did not confirm (tokens.go). Only the
 	// pass reads or writes them, and passes are serial.
 	tokens   map[string]*computeTokens
 	revoking []pendingRevocation
+	// builds is every application build's tokens this process minted, by builder compute
+	// (buildtoken.go). Only the pass reads or writes them.
+	builds map[string]*buildTokens
 	// renewNext is where the next pass's renewals begin, so a pass that ran out of time
 	// leaves none to wait behind the same ones again.
 	renewNext int
@@ -195,7 +208,11 @@ type Controller struct {
 	// heldResumes are the starts resuming a conversation a host took and that are held,
 	// for a process that cannot be told or a home the deployment no longer gives, each
 	// said once (#1037).
-	heldResumes    map[string]bool
+	heldResumes map[string]bool
+	// heldDispatched is when each held dispatched start's host was last asked what it
+	// became (dispatchedStartAnswerLost), whatever it answered, so it is asked at most once
+	// each findEvery, and whether its hold was said, once a hold (#1380).
+	heldDispatched map[string]heldStart
 	startHomeRetry map[string]startRetry
 	// homeRevokeSpent is the wall-clock time this pass has spent revoking keys owed their
 	// revocation, and homeRevokeRetry when each that failed is asked again (homes.go).
@@ -238,6 +255,12 @@ func WithPreviewOrigins(origin func(port uint16, workspace string) string) Optio
 // WithClock replaces the clock.
 func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now = now } }
 
+// WithElapsed sets how a controller measures time passed since a moment it read, apart from
+// the wall clock WithClock sets: a test's clock stepped one way while time passes another.
+func WithElapsed(elapsed func(since time.Time) time.Duration) Option {
+	return func(c *Controller) { c.elapsed = elapsed }
+}
+
 // WithAbsence sets how often a running compute's host is asked whether its instance
 // exists, and the grace two absences must span to prove it gone.
 func WithAbsence(every, grace time.Duration) Option {
@@ -274,10 +297,12 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
 		tokens:          map[string]*computeTokens{},
+		builds:          map[string]*buildTokens{},
 		homesState:      map[string]*computeHome{},
 		homeProbes:      map[string]homeProbed{},
 		startHomes:      map[string]startHomeMade{},
 		heldResumes:     map[string]bool{},
+		heldDispatched:  map[string]heldStart{},
 		startHomeRetry:  map[string]startRetry{},
 		homeRevokeRetry: map[string]startRetry{},
 		cloneAsked:      map[string]time.Time{}, cloneUnanswered: map[string]int{},
@@ -1087,10 +1112,10 @@ func (c *Requests) Configured() bool { return c.cfg != nil }
 // shape, its builder placed and charged; the reconciler builds it. It is AdmitGoldenBuild
 // and then the ledger's record of what it admitted, exactly what the operator's command
 // does with the ledger opened between the two, so the harnesses build a golden as it does.
-func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest, ref string) (workspace.Golden,
-	error,
+func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest, read DeclarationRead) (
+	workspace.Golden, error,
 ) {
-	admitted, err := AdmitGoldenBuild(ctx, c.cfg, c.access, req, ref)
+	admitted, err := AdmitGoldenBuild(ctx, c.cfg, c.access, req, read)
 	if err != nil {
 		return workspace.Golden{}, err
 	}
@@ -1105,9 +1130,11 @@ func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest
 // network it covers (#1013), each refused before GitHub is asked; then the repository
 // named by GitHub's id through access, which every workspace restored from it is compared
 // with; then the repository's own declaration of its golden (#518), read at ref and held to
-// every rule. It answers the request with that id for alloc.RequestGoldenBuild to record;
+// every rule, unless read.Plain says the golden is its image alone, whose declaration is not
+// read and which records no network but the request's (a ref is refused with it). It answers
+// the request with that id for alloc.RequestGoldenBuild to record;
 // a declaration that reads is refused once it is checked (ErrApplicationUnbuilt), since no
-// node of this release builds an application's stack, so nothing of one is recorded. An
+// guest of this release brings an application's stack up, so nothing of one is recorded. An
 // operator's command admits before it opens the ledger, so a refused build opens nothing
 // and a GitHub that is slow to answer holds no ledger.
 //
@@ -1116,10 +1143,16 @@ func (c *Requests) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest
 // egress. A repository without a declaration builds a golden of its image alone, as one
 // always did; a ref names where a declaration is read, so a ref with none there is refused.
 func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access WriteAccess,
-	req alloc.GoldenBuildRequest, ref string,
+	req alloc.GoldenBuildRequest, read DeclarationRead,
 ) (alloc.GoldenBuildRequest, error) {
 	if cfg == nil {
 		return alloc.GoldenBuildRequest{}, ErrNotConfigured
+	}
+
+	// A PLAIN BUILD READS NO DECLARATION, so nothing names where one is read.
+	if read.Plain && read.Ref != "" {
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: a plain build reads no declaration, and a ref names "+
+			"where one is read", alloc.ErrWorkspaceRefused)
 	}
 
 	// WHAT THE LEDGER WOULD REFUSE ANYWAY, refused here before GitHub is asked about it: a
@@ -1174,7 +1207,15 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 
 	req.RepositoryID = id
 
-	admitted, err := admitDeclaration(ctx, cfg, access, req, ref)
+	// A PLAIN BUILD IS ITS IMAGE ALONE, on the operator's explicit word: its declaration is
+	// not read, and it records no application and no default network but the request's.
+	if read.Plain {
+		req.Application, req.ApplicationCommit, req.ApplicationDigest = "", "", ""
+
+		return req, nil
+	}
+
+	admitted, err := admitDeclaration(ctx, cfg, access, req, read.Ref)
 	if err != nil {
 		return alloc.GoldenBuildRequest{}, err
 	}
@@ -1184,18 +1225,29 @@ func AdmitGoldenBuild(ctx context.Context, cfg *config.WorkspacesConfig, access 
 	// built of its image alone by a controller that does not know to refuse it, then publish
 	// as though it held the stack it records. Nothing is recorded, so nothing can be.
 	if admitted.Application != "" {
-		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w: %s's %s at %s reads and is within the configuration",
-			alloc.ErrWorkspaceRefused, ErrApplicationUnbuilt, req.Scope, goldenspec.Path, admitted.ApplicationCommit)
+		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %w: %s's %s at %s reads and is within the configuration; "+
+			"a plain build, which reads no declaration, builds the image alone", alloc.ErrWorkspaceRefused,
+			ErrApplicationUnbuilt, req.Scope, goldenspec.Path, admitted.ApplicationCommit)
 	}
 
 	return admitted, nil
 }
 
+// DeclarationRead is how a golden build reads its repository's declaration (#518). The zero
+// value reads it at the default branch.
+type DeclarationRead struct {
+	// Ref is the branch or the tag it is read at, the default branch when empty.
+	Ref string
+	// Plain builds the golden of its image alone, its declaration not read: an operator's
+	// explicit choice, which a ref is refused with.
+	Plain bool
+}
+
 // ErrApplicationUnbuilt is a golden build whose repository declares an application, which
-// no node of this release builds yet (#518): the declaration is read and checked, and the
-// build refused rather than made of the image alone.
-var ErrApplicationUnbuilt = errors.New("the repository declares an application, and no node of this release builds " +
-	"one yet")
+// no guest of this release brings up yet (#518): the declaration is read and checked, and
+// the build refused rather than made of the image alone.
+var ErrApplicationUnbuilt = errors.New("the repository declares an application, and no guest of this release " +
+	"brings one up yet")
 
 // admitDeclaration reads the repository's declaration at ref and holds it to the
 // configuration: what the build may reach, and the default network it gives.
@@ -1508,4 +1560,11 @@ func generationEvidence(e workspace.GenerationEvidence) *nodeapi.GenerationEvide
 		Workspace: e.Workspace, Generation: e.Generation, Source: e.Source, Fingerprint: e.Fingerprint,
 		Record: e.Record, State: e.State, Memory: e.Memory, SystemSnap: e.SystemSnap, VolumeSnap: e.VolumeSnap,
 	}
+}
+
+// heldStart is when a held dispatched start's host was last asked what it became, and
+// whether its hold has been said.
+type heldStart struct {
+	asked time.Time
+	said  bool
 }

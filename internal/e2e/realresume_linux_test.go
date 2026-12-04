@@ -244,7 +244,7 @@ func TestRealFirecrackerAConversationIsResumedInANewWorkspace(t *testing.T) {
 
 	g, err := ctl.BuildGolden(t.Context(), alloc.GoldenBuildRequest{
 		Scope: "acme/test", Image: env.image, VCPU: 2, Memory: config.GiB, RequestedBy: "e2e",
-	}, "")
+	}, workspacectl.DeclarationRead{})
 	if err != nil {
 		t.Fatalf("BuildGolden: %v", err)
 	}

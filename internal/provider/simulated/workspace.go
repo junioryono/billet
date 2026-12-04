@@ -1,11 +1,13 @@
 package simulated
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strconv"
@@ -50,6 +52,53 @@ type generationRecord struct {
 	ran      bool
 	// clone is what became of the clone of the volume it copied, which its resume carries.
 	clone *guestclone.Outcome
+	// sealed is the generation's state as its suspend sealed it, which its resume opens
+	// (#514): a resume given another key than its suspend's is refused, as a real one is.
+	sealed []byte
+}
+
+// generationState is what the simulated suspend seals as a generation's state.
+func generationState(generation string) []byte {
+	return []byte("simulated state of generation " + generation)
+}
+
+// sealGeneration seals generation's state through sealer, whole.
+func sealGeneration(sealer provider.GenerationSealer, generation string) ([]byte, error) {
+	var sealed bytes.Buffer
+
+	w, err := sealer.Seal(generation, provider.GenerationState, &sealed)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := w.Write(generationState(generation)); err != nil {
+		return nil, errors.Join(err, w.Close())
+	}
+
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+
+	return sealed.Bytes(), nil
+}
+
+// openGeneration proves sealed opens through sealer as generation's state.
+func openGeneration(sealer provider.GenerationSealer, generation string, sealed []byte) error {
+	r, err := sealer.Open(generation, provider.GenerationState, bytes.NewReader(sealed))
+	if err != nil {
+		return err
+	}
+
+	got, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+
+	if !bytes.Equal(got, generationState(generation)) {
+		return errors.New("the generation's state opened as something else")
+	}
+
+	return nil
 }
 
 func digest(parts ...string) string {
@@ -105,6 +154,19 @@ func (p *Provider) Capture(ctx context.Context, instance, snapshot, scope string
 	if r.workload != provider.WorkloadGoldenBuild {
 		return provider.SnapshotEvidence{}, fmt.Errorf("simulated: %s was not launched as a golden build", instance)
 	}
+
+	// AN APPLICATION'S BUILD ONLY BY ITS OWN CAPTURE (#518), as a firecracker host takes it.
+	if r.application != nil {
+		return provider.SnapshotEvidence{}, fmt.Errorf("simulated: %s is an application's build, and is captured "+
+			"only naming its application and the tokens it clears", instance)
+	}
+
+	return p.captureLocked(r, builder, snapshot, scope)
+}
+
+// captureLocked publishes r's golden; the caller holds the host's lock.
+func (p *Provider) captureLocked(r *record, builder, snapshot, scope string) (provider.SnapshotEvidence, error) {
+	r.captured = true
 
 	if existing, ok := p.host.goldens[snapshot]; ok {
 		if existing.owner == p.owner && existing.evidence.Builder == builder {
@@ -346,6 +408,7 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 		r.previewURLs = slices.Clone(spec.Workspace.PreviewURLs)
 		r.repository = spec.Workspace.Repository
 		r.conversation, r.resume = spec.Workspace.AgentConversation, spec.Workspace.AgentResume
+		r.prompt, r.permissionMode = spec.Workspace.AgentPrompt, spec.Workspace.AgentPermissionMode
 
 		if tok := deliveredToken(spec); tok != nil {
 			p.host.installLocked(r, tok, tokenByStart)
@@ -511,10 +574,19 @@ func (p *Provider) CloneOutcome(ctx context.Context, instance, workspace string)
 // and then stops the VMM. Asked again for a generation it already completed, it
 // answers that generation's evidence.
 func (p *Provider) SuspendWorkspace(
-	ctx context.Context, instance, generation string,
+	ctx context.Context, req provider.SuspendRequest,
 ) (provider.GenerationEvidence, provider.Teardown, error) {
 	if err := ctx.Err(); err != nil {
 		return provider.GenerationEvidence{}, provider.TeardownRequested, err
+	}
+
+	instance, generation := req.Instance, req.Generation
+
+	// A SUSPEND WITH NOTHING TO SEAL ITS GENERATION UNDER writes none (#514), as a real
+	// backend's does.
+	if req.Sealer == nil {
+		return provider.GenerationEvidence{}, provider.TeardownRequested,
+			errors.New("simulated: a suspend is given no sealer, and writes no generation in the clear")
 	}
 
 	source, ours := provider.LeaseOf(instance)
@@ -547,6 +619,12 @@ func (p *Provider) SuspendWorkspace(
 
 	v := p.host.volumes[r.volume]
 
+	sealed, err := sealGeneration(req.Sealer, generation)
+	if err != nil {
+		return provider.GenerationEvidence{}, provider.TeardownRequested,
+			fmt.Errorf("simulated: seal generation %s: %w", generation, err)
+	}
+
 	ev := provider.GenerationEvidence{
 		Workspace: r.workspace, Generation: generation, Source: source,
 		Fingerprint: digest("simulated-host", r.image), Record: digest("generation-record", generation),
@@ -554,7 +632,7 @@ func (p *Provider) SuspendWorkspace(
 		SystemSnap: "billet-" + source + "@" + generation, VolumeSnap: r.volume + "@" + generation,
 	}
 
-	g := &generationRecord{owner: p.owner, evidence: ev}
+	g := &generationRecord{owner: p.owner, evidence: ev, sealed: sealed}
 	if v != nil {
 		g.files, g.branch, g.clone = maps.Clone(v.files), v.branch, v.clone
 	}
@@ -569,10 +647,14 @@ func (p *Provider) SuspendWorkspace(
 // ResumeWorkspace runs a generation in a new VMM, at most once: a generation a
 // resume already ran is refused, whatever the ledger says.
 func (p *Provider) ResumeWorkspace(
-	ctx context.Context, spec provider.Spec, want provider.GenerationEvidence,
+	ctx context.Context, spec provider.Spec, want provider.GenerationEvidence, sealer provider.GenerationSealer,
 ) (*provider.Instance, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+
+	if sealer == nil {
+		return nil, errors.New("simulated: a resume is given no sealer to open its generation with")
 	}
 
 	if err := p.checkWorkspace(spec); err != nil {
@@ -609,6 +691,13 @@ func (p *Provider) ResumeWorkspace(
 
 	if g.ran {
 		return nil, fmt.Errorf("simulated: generation %s already ran once and never runs again", want.Generation)
+	}
+
+	// OPENED UNDER THE RESUME'S KEY BEFORE IT IS SPENT, as a real backend proves its state
+	// opens before it claims the generation: another key leaves it unspent and refused.
+	if err := openGeneration(sealer, want.Generation, g.sealed); err != nil {
+		return nil, fmt.Errorf("simulated: generation %s does not open under the resume's key: %w", want.Generation,
+			err)
 	}
 
 	// A TOKEN FOR ANOTHER REPOSITORY IS REFUSED BEFORE THE GENERATION IS SPENT OR THE CHECKOUT
@@ -946,6 +1035,21 @@ func (h *Host) AgentStart(workspace string) (string, bool, bool) {
 	}
 
 	return "", false, false
+}
+
+// AgentTask is what the running VMM of workspace asked its agent when its conversation
+// began, and how it asks for permissions (#1321); found is whether one runs.
+func (h *Host) AgentTask(workspace string) (string, string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	for _, r := range h.instances {
+		if r.workload == provider.WorkloadWorkspace && r.workspace == workspace {
+			return r.prompt, r.permissionMode, true
+		}
+	}
+
+	return "", "", false
 }
 
 // PreviewURLs is what the guest of the running VMM of workspace was told its preview

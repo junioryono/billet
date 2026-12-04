@@ -147,6 +147,9 @@ type Runner struct {
 	// profiles is where browser contexts' profiles are spooled (#1023, WithBrowserProfiles),
 	// empty for a node that keeps none.
 	profiles string
+	// generationSealers makes a suspend's and a resume's sealer from their command's key
+	// (#514, WithGenerationSealers); nil suspends and resumes nothing.
+	generationSealers GenerationSealers
 	// born is when this process's runner was made: a staged profile written before it is an
 	// earlier process's, which no write of this one finishes.
 	born time.Time

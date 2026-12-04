@@ -361,6 +361,12 @@ func (p *Provider) restoreInto(
 		return nil, err
 	}
 
+	// NOT RELEASED TO ASK A PROMPT ITS GUEST WOULD NOT ASK (#1321): a fork whose proof says
+	// it predates scheduled runs is refused while still held, so its agent never starts.
+	if err := refuseUntakenTask(spec, recorded.Unique); err != nil {
+		return nil, fmt.Errorf("firecracker: %s: %w", spec.Name, err)
+	}
+
 	// NOT RELEASED FOR A CALLER THAT GAVE UP while it was proved: once a release begins
 	// it is carried through on a context of its own (releaseHold), so this is the last
 	// point at which the restore's own ending decides.

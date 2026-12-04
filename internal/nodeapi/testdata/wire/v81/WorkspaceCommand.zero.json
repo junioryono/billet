@@ -38,9 +38,6 @@
         "port": 0,
         "url": ""
       }
-    ],
-    "deny": [
-      ""
     ]
   },
   "deliveries": [

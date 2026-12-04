@@ -10,6 +10,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/schedule"
 	"github.com/junioryono/billet/internal/workspace"
 )
 
@@ -22,9 +23,15 @@ func (c *Controller) goldens(ctx context.Context) error {
 
 	var errs []error
 
+	building := map[string]bool{}
+
 	for idx := range goldens {
 		g := &goldens[idx]
 		var err error
+
+		if g.State == workspace.GoldenBuilding {
+			building[g.BuilderCompute] = true
+		}
 
 		switch g.State {
 		case workspace.GoldenBuilding:
@@ -44,26 +51,15 @@ func (c *Controller) goldens(ctx context.Context) error {
 		}
 	}
 
+	// A BUILD THAT ENDED, failed or captured, has its tokens revoked and is forgotten.
+	c.settleBuildTokens(building)
+
 	return errors.Join(errs...)
 }
-
-// unbuiltApplication is why a golden that declares an application fails: a release whose
-// admission records none may still have recorded one, and it is never built or published
-// of its image alone.
-const unbuiltApplication = "it declares an application (.billet/golden.yaml), and no node of this release builds " +
-	"one yet (#518)"
 
 // build starts a golden's builder, captures it once it runs, and records the
 // evidence only from the node process that took the builder's launch.
 func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
-	// A GOLDEN THAT DECLARES AN APPLICATION IS NEVER BUILT AS ONE THAT DOES NOT: no node
-	// of this release brings an application's stack up in a build's guest yet (#518), and a
-	// golden published of its image alone would read as built from the declaration it
-	// records. It fails, saying so, and its builder is stopped on proof.
-	if g.Application != "" {
-		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding, unbuiltApplication)
-	}
-
 	b, err := c.alloc.WorkspaceCompute(ctx, g.BuilderCompute)
 	if err != nil {
 		return err
@@ -81,16 +77,10 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 				"the node process its launch was handed to was replaced before the launch was answered")
 		}
 
-		_, err := c.Launch(ctx, b, nodeapi.CommandGoldenBuild,
-			nodeapi.WorkspaceCommand{Image: g.Image, VCPU: g.VCPU, Memory: g.Memory})
-
-		return err
+		return c.launchBuild(ctx, g, b)
 
 	case workspace.PhasePlaced:
-		_, err := c.Launch(ctx, b, nodeapi.CommandGoldenBuild,
-			nodeapi.WorkspaceCommand{Image: g.Image, VCPU: g.VCPU, Memory: g.Memory})
-
-		return err
+		return c.launchBuild(ctx, g, b)
 
 	case workspace.PhaseRunning:
 	default:
@@ -114,9 +104,23 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 			"the node process that started its builder was replaced before it was captured")
 	}
 
-	res, incarnation, err := c.Ask(ctx, b.Node, nodeapi.CommandGoldenCapture, nodeapi.WorkspaceCommand{
-		Compute: b.ID, Provider: b.Provider, Snapshot: g.Snapshot, Scope: g.Scope,
-	}, nodeplane.WorkspaceDispatch{Incarnation: b.HolderIncarnation, Provider: b.Provider})
+	capture := nodeapi.WorkspaceCommand{Compute: b.ID, Provider: b.Provider, Snapshot: g.Snapshot, Scope: g.Scope}
+	dispatch := nodeplane.WorkspaceDispatch{Incarnation: b.HolderIncarnation, Provider: b.Provider}
+
+	// AN APPLICATION'S BUILD IS CAPTURED ONLY AT ITS HOLD, claiming the application it was
+	// admitted for, and only clearing every token its node recorded pushed to the guest, each
+	// proved revoked or past its expiry (#518); its node takes no capture that does not.
+	if g.Application != "" {
+		ready, cleared, err := c.heldAndCleared(ctx, g, b)
+		if err != nil || !ready {
+			return err
+		}
+
+		capture.Application, capture.ClearedTokens = applicationOf(g), cleared
+		dispatch.MinWire = nodeapi.VersionApplicationGolden
+	}
+
+	res, incarnation, err := c.Ask(ctx, b.Node, nodeapi.CommandGoldenCapture, capture, dispatch)
 	if err != nil {
 		return err
 	}
@@ -150,14 +154,22 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 	return err
 }
 
+// launchBuild asks a golden build's host to start it: an application's through its own
+// launch, which brings its stack up in the guest.
+func (c *Controller) launchBuild(ctx context.Context, g workspace.Golden, b workspace.Compute) error {
+	if g.Application != "" {
+		return c.launchApplicationBuild(ctx, g, b)
+	}
+
+	_, err := c.Launch(ctx, b, nodeapi.CommandGoldenBuild,
+		nodeapi.WorkspaceCommand{Image: g.Image, VCPU: g.VCPU, Memory: g.Memory})
+
+	return err
+}
+
 // publish shares a golden through its store, stops its builder, and publishes it
 // once the builder is proved gone: the VMM a golden came from never runs again.
 func (c *Controller) publish(ctx context.Context, g workspace.Golden) error {
-	// NOR PUBLISHED, captured of its image alone by a release that did not know to refuse it.
-	if g.Application != "" {
-		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenPublishing, unbuiltApplication)
-	}
-
 	b, err := c.alloc.WorkspaceCompute(ctx, g.BuilderCompute)
 	if err != nil {
 		return err
@@ -453,13 +465,16 @@ func (c *Controller) workspaces(ctx context.Context) error {
 func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error {
 	var gen workspace.Generation
 
+	// begun is a generation this pass began, which no node was ever asked to write.
+	begun := false
+
 	if ws.State == workspace.StateRunning {
 		g, err := c.alloc.BeginSuspend(ctx, ws.ID, ws.Epoch)
 		if err != nil {
 			return err
 		}
 
-		gen = g
+		gen, begun = g, true
 	} else {
 		gens, err := c.alloc.Generations(ctx, ws.ID)
 		if err != nil {
@@ -495,6 +510,51 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 		return nil
 	}
 
+	// ONLY TO A PROCESS THAT SEALS WHAT IT CAPTURES (#514): placement asked for one at the
+	// wire, and a node registered lower since waits, since an earlier ask may have reached
+	// it and only "never asked" would let the suspend be undone here.
+	if target.Wire < nodeapi.VersionSealedSuspends {
+		// ONE THIS PASS BEGAN WAS NEVER ASKED, and is undone, the workspace running on.
+		if begun {
+			current, err := c.alloc.Workspace(ctx, ws.ID)
+			if err != nil {
+				return err
+			}
+
+			return c.alloc.AbortSuspend(ctx, ws.ID, current.Epoch, gen.ID, true,
+				fmt.Sprintf("its node speaks wire %d, below the %d a sealed suspend is sent at", target.Wire,
+					nodeapi.VersionSealedSuspends))
+		}
+
+		c.log.Warn("a suspend waits: its node no longer speaks the wire a sealed suspend is sent at",
+			"workspace", ws.ID, "compute", cmp.ID, "node", cmp.Node, "wire", target.Wire)
+
+		return nil
+	}
+
+	// ITS KEY ON THE COMMAND ALONE (#514), made outside any transaction, before anything is
+	// recorded of the suspend's home: a key that cannot be had now is a suspend asked again
+	// next pass, with the same generation.
+	var keyed nodeapi.WorkspaceCommand
+
+	err = c.withGenerationKey(ctx, ws.ID, true, &keyed)
+
+	switch {
+	case errors.Is(err, ErrNoSealingKey) && begun:
+		// NEVER ASKED, SO NOTHING STOPPED: a generation this pass began was never sent to a
+		// node, so the suspend is undone and the workspace runs on. ONE BEGUN BEFORE may have
+		// been sent by an earlier billet, which sent none with a key, and waits below for a
+		// sealing key and its node's answer.
+		current, cerr := c.alloc.Workspace(ctx, ws.ID)
+		if cerr != nil {
+			return cerr
+		}
+
+		return c.alloc.AbortSuspend(ctx, ws.ID, current.Epoch, gen.ID, true, err.Error())
+	case err != nil:
+		return fmt.Errorf("suspend of workspace %s waits for its generation key: %w", ws.ID, err)
+	}
+
 	// ITS OWNER'S HOME NAMED, so its node writes it back before the capture, keeping its
 	// agent (#1316): sent only to a process that settles one, since an older one refuses a
 	// suspend naming a home, and recorded as a destroy's is either way. A hint: one that
@@ -516,12 +576,20 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 
 	c.homeUnanswered(ctx, ws.ID, cmp, sent)
 
-	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, nodeapi.WorkspaceCommand{
+	body := nodeapi.WorkspaceCommand{
 		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Generation: gen.ID, Home: sent,
-	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
+	}
+
+	body.GenerationKeyID, body.GenerationKey = keyed.GenerationKeyID, keyed.GenerationKey
+
+	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, body,
+		nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
 	if err != nil {
 		return err
 	}
+
+	// WHAT THE NODE SAID IS RECORDED AND LOGGED BELOW, and never with the key it was sent.
+	res.Error = scrubbedCommand(res.Error, body)
 
 	if res.Workspace.Aborted {
 		// AN ABORTED SUSPEND STOPPED NOTHING: what its home held before is what it holds.
@@ -544,10 +612,21 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 	ev := *res.Workspace.Generation
 
 	if gen.State == workspace.GenerationWriting {
-		if err := c.alloc.CompleteGeneration(ctx, gen.ID, workspace.GenerationEvidence{
+		evidence := workspace.GenerationEvidence{
 			Workspace: ev.Workspace, Generation: ev.Generation, Source: ev.Source, Fingerprint: ev.Fingerprint,
 			Record: ev.Record, State: ev.State, Memory: ev.Memory, SystemSnap: ev.SystemSnap, VolumeSnap: ev.VolumeSnap,
-		}); err != nil {
+		}
+
+		// EVIDENCE CARRYING THE KEY IT WAS SENT IS NEVER RECORDED (#514): refused as any
+		// evidence the ledger refuses, and quoted nowhere.
+		var err error
+		if echoesKey(evidence, body.GenerationKey) {
+			err = fmt.Errorf("%w: the node's evidence carries the generation key it was sent", alloc.ErrEvidenceRefused)
+		} else {
+			err = c.alloc.CompleteGeneration(ctx, gen.ID, evidence)
+		}
+
+		if err != nil {
 			// EVIDENCE THE LEDGER REFUSES IS NO GENERATION, and a VMM the node proved
 			// stopped is still gone: it is released on that proof, which leaves the
 			// generation unwritten and the workspace needing recovery, rather than held
@@ -891,6 +970,48 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
+	// A RESUME ONLY TO A PROCESS THAT OPENS A SEALED GENERATION (#514): one registered lower
+	// since placement waits, its generation held, and nothing is unwrapped or minted for it.
+	if kind == nodeapi.CommandWorkspaceResume {
+		if target.Wire < nodeapi.VersionSealedSuspends {
+			return nil
+		}
+
+		// A RESUME WAITS FOR ITS KEY, holding its generation, as it waits for its home: it
+		// runs at most once, and a key that cannot be had now may be had next pass. ONE
+		// THAT HAS NONE NEVER OPENS, and its start is ended.
+		switch err := c.withGenerationKey(ctx, ws.ID, false, &body); {
+		case errors.Is(err, ErrNoGenerationKey):
+			return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be resumed: %w", ws.ID, err))
+		case err != nil:
+			c.log.Warn("a resume waits: its workspace's generation key cannot be had", "workspace", ws.ID,
+				"compute", cmp.ID, "error", err)
+
+			return nil
+		}
+	}
+
+	// A CREATE ASKED A TASK STARTS ONLY WHERE ITS AGENT IS TOLD IT (#1321): read on every
+	// send of its launch, so a send again carries what the first did, and a ledger that
+	// cannot say holds the start rather than starting an agent asked nothing.
+	task, err := c.taskOf(ctx, ws, kind)
+	if err != nil {
+		return err
+	}
+
+	if task.Prompt != "" && target.Wire < nodeapi.VersionAgentPrompt {
+		return nil
+	}
+
+	// A DISPATCHED START NO LONGER REFUSED LEAVES ITS HOLD, which is said again if it is held
+	// again (#1380). Below the receiver's wire a refused one is never asked what it became: a
+	// different machine registered under its node's name could answer it absent, so it is
+	// held, its secrets' removal carried by the renewal, until its node is upgraded or it is
+	// removed.
+	if !c.tokensOf(cmp.ID).refused {
+		delete(c.heldDispatched, cmp.ID)
+	}
+
 	deliveries, ready := c.startToken(ctx, ws, cmp, target)
 	if !ready {
 		return nil
@@ -906,6 +1027,18 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// ended, saying why.
 	if ws.ConversationResumed && ws.State == workspace.StateCreating && !proved {
 		return c.resumeWithoutClone(ctx, ws, cmp)
+	}
+
+	// NOR IS A SCHEDULED RUN'S AGENT ASKED ITS PROMPT BESIDE NOTHING OF ITS REPOSITORY
+	// (#1321): one whose owner GitHub refused a token now would work, unattended, on a
+	// checkout that holds nothing. A launch never sent is ended, saying why; one sent before,
+	// whose answer is not known, may run with what it was sent, so it is never stopped here:
+	// it is sent again asking nothing, and a guest that never had it starts asked nothing,
+	// which its run fails.
+	task, end := taskBesideToken(task, proved, cmp.Phase)
+	if end {
+		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s is a scheduled run's, and GitHub gave its owner "+
+			"no token for its repository, so its agent would be asked its prompt beside no checkout", ws.ID))
 	}
 
 	secrets, ready := c.secretsDelivery(ctx, ws, target, c.tokensOf(cmp.ID), proved)
@@ -983,6 +1116,19 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	minWire := 0
 	if ws.ConversationResumed && ws.State == workspace.StateCreating {
 		minWire = ResumeWire
+	}
+
+	// ITS TASK BESIDE THE CONVERSATION ITS LAUNCH BEGINS (#1321), and only to a process at the
+	// wire that carries it, read again at its dispatch.
+	switch {
+	case task.Prompt != "" && body.AgentConversation != "" && !body.AgentResume:
+		body.AgentPrompt, body.AgentPermissionMode = task.Prompt, task.Mode
+		minWire = max(minWire, nodeapi.VersionAgentPrompt)
+	case task.Prompt != "" && cmp.Phase == workspace.PhasePlaced:
+		// A TASK NO CONVERSATION BEGINS BESIDE is never dropped silently: a launch never sent
+		// is ended, and one sent before goes again as it is, asking nothing.
+		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s's task has no conversation its launch begins to "+
+			"ask it in", ws.ID))
 	}
 
 	if needsPublicWire {
@@ -1142,12 +1288,89 @@ func (c *Controller) resumeOnlyWhereTold(ctx context.Context, ws workspace.Works
 }
 
 // resumeWithoutClone ends a resumed create's start that would carry no clone, since GitHub
-// gave its owner no repository token (#1037): refused while no host was handed it, and
-// stopped once one was, through a process resumeOnlyWhereTold has just read at
-// ResumeWire, which can let go of what it was given.
+// gave its owner no repository token (#1037): refused while no host was handed it; once one
+// was, settled by what its host says (dispatchedStartAnswerLost, #1380), never stopped on
+// the refusal alone.
 func (c *Controller) resumeWithoutClone(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute) error {
-	return c.endStart(ctx, cmp, fmt.Errorf("workspace %s resumes a conversation, and GitHub gave its owner no "+
-		"token for its repository, so its checkout could not be cloned for the conversation to go on in", ws.ID))
+	why := fmt.Errorf("workspace %s resumes a conversation, and GitHub gave its owner no token for its "+
+		"repository, so its checkout could not be cloned for the conversation to go on in", ws.ID)
+
+	// A START ALREADY SENT IS NEVER ENDED ON A REFUSAL (#1380): its guest may have cloned its
+	// checkout and started its agent before the answer was lost, and the refusal says
+	// nothing of that. Its owner's access is taken by the removal of its secrets and the
+	// revocation of its token (renewTokens); what the start became is its host's to say.
+	if cmp.Phase == workspace.PhaseLaunching {
+		return c.dispatchedStartAnswerLost(ctx, ws, cmp, why)
+	}
+
+	return c.endStart(ctx, cmp, why)
+}
+
+// dispatchedStartAnswerLost settles a create whose start was sent, its answer lost, that
+// must not be sent again now (a resumed conversation its owner GitHub refused), by what its
+// host says: a VMM executing is held, launching, and one found stopped, or none, is ended as
+// endStart ends it. A VMM executing is NOT a start that finished: a create's fork runs, and
+// is found running, once it is released, before its secrets, its home, its checkout and its
+// clone are given it, so it is never recorded running here; its secrets are removed and its
+// tokens revoked by the renewal (renewTokens), and its start is sent again, finishing it,
+// once GitHub proves its owner, or a destroy ends it.
+func (c *Controller) dispatchedStartAnswerLost(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
+	why error,
+) error {
+	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
+		return nil
+	}
+
+	// AN OWNER NOTHING CAN EVER PROVE (one never recorded by GitHub's ids) is never sent its
+	// start again, so its start is ended as before #1380, whatever its host says.
+	if st := c.tokensOf(cmp.ID); !hasIDs(ws) || (st.refused && st.refusal == workspace.TokenIDsUnrecorded) {
+		return c.endStart(ctx, cmp, why)
+	}
+
+	// ASKED AT MOST ONCE EACH findEvery while it is held: a VMM that dies while held is
+	// noticed at that pace, and a held one costs its node no question at every pass.
+	now := c.now()
+
+	held := c.heldDispatched[cmp.ID]
+	if !held.asked.IsZero() && now.Sub(held.asked) < c.findEvery {
+		return nil
+	}
+
+	held.asked = now
+	c.heldDispatched[cmp.ID] = held
+
+	// ONLY A PROCESS AT THE RECEIVER'S WIRE IS ASKED, read again when it takes the question:
+	// one older is never asked what a refused start became, since another machine under its
+	// node's name could answer it absent; it is held (compute), and so is one that went older
+	// between the pass's read and this question.
+	res, _, err := c.Ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
+		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider},
+		nodeplane.WorkspaceDispatch{MinWire: max(ResumeWire, nodeapi.VersionTokenReceiver)})
+	if err != nil || !res.OK {
+		return resultErr(res, err)
+	}
+
+	// AN ANSWER THAT SAYS A VMM NOT FOUND IS RUNNING SAYS NOTHING: could-not-tell, held.
+	if !res.Workspace.Found && res.Workspace.Running {
+		return fmt.Errorf("the host of %s answered a VMM not found as running; it is asked again", cmp.ID)
+	}
+
+	if !res.Workspace.Found || !res.Workspace.Running {
+		return c.endStart(ctx, cmp, why)
+	}
+
+	// HELD, SAID ONCE: nothing ends it on a timer; GitHub proving its owner sends its start
+	// again, and a removal its owner or an operator asks ends it.
+	if !held.said {
+		held.said = true
+		c.heldDispatched[cmp.ID] = held
+
+		c.log.Warn("a resumed conversation's start is running though its owner was refused since; it is held, its "+
+			"secrets' removal owed and no token given, and sent again once GitHub proves its owner; remove the "+
+			"workspace to end it", "workspace", ws.ID, "compute", cmp.ID)
+	}
+
+	return nil
 }
 
 // endStart ends a start that must not go ahead (a workspace whose recorded network the
@@ -1445,4 +1668,51 @@ func (c *Controller) previewURLs(id string, ports []uint16) []nodeapi.PreviewURL
 	}
 
 	return out
+}
+
+// agentTask is what a create's launch asks its agent (#1321): its prompt, and its permission
+// mode as the wire names it, empty for the agent's default.
+type agentTask struct {
+	Prompt, Mode string
+}
+
+// taskBesideToken is the task a start sends, and whether the start is ended instead: a task
+// goes only beside a repository token GitHub proved; without one, a launch never sent is
+// ended, and one sent before goes again asking nothing, never stopped, since it may already
+// run with what it was sent.
+func taskBesideToken(task agentTask, proved bool, phase workspace.Phase) (agentTask, bool) {
+	switch {
+	case task.Prompt == "" || proved:
+		return task, false
+	case phase == workspace.PhasePlaced:
+		return agentTask{}, true
+	}
+
+	return agentTask{}, false
+}
+
+// taskOf is the task a launch of ws carries: a creating workspace's launch alone, never a
+// fork's or a resume's, and never one that resumes a conversation, which was asked before.
+func (c *Controller) taskOf(ctx context.Context, ws workspace.Workspace, kind nodeapi.CommandKind) (agentTask,
+	error,
+) {
+	if kind != nodeapi.CommandWorkspaceLaunch || ws.State != workspace.StateCreating || ws.ConversationResumed {
+		return agentTask{}, nil
+	}
+
+	prompt, mode, found, err := c.alloc.WorkspaceTask(ctx, ws.ID)
+	if err != nil {
+		return agentTask{}, fmt.Errorf("workspacectl: read workspace %s's task: %w", ws.ID, err)
+	}
+
+	if !found {
+		return agentTask{}, nil
+	}
+
+	task := agentTask{Prompt: prompt}
+	if mode != schedule.PermissionDefault {
+		task.Mode = string(mode)
+	}
+
+	return task, nil
 }

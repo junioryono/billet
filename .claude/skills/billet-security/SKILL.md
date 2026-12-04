@@ -52,11 +52,13 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A home's key reaches its node over the wire and one guest's root receiver, which alone render it; a model credential is a secret.**
 - **A repository token reaches one guest's receiver, one repository and an hour, and its helper answers git for https://github.com alone, a clone's too (#512, #1150, #1191).**
 - **A workspace's secrets reach one guest's receiver over vsock, never its metadata, a disk or a log, and only on GitHub's proof of its owner (#1008, #1191).**
+- **A golden build's token reads one repository, reaches only that repository's build's receiver, and is proved revoked before its guest is captured (#518).**
 - **An EFS home's credential is minted by the control plane for one owner's access point and an hour, reaches one node's memory and never its guest, and a file system without billet's deny-only policy is refused (#1176, #1177).**
 - **A 1Password service-account token is sealed under its scope's data key, opened only by a sync, and reaches only `op`'s environment (#1008).**
 - **A credential the node wire carries renders redacted everywhere but on the wire, and nothing logs a command whole (#1001).**
 - **What billet keeps at rest is sealed for its owner and row under a key the ledger never holds, and a key the ledger names is never answered by minting another (#1024).**
 - **A browser context's profile is sealed on the plane as it arrives, a node and a store each hold none of its keys, and a deleted context never has a data key again (#1023).**
+- **A workspace's suspension is sealed on its node under its own data key, which reaches the node on a suspend or a resume alone and is shredded with the workspace (#514).**
 
 ### Cache credentials: [references/cache-credentials.md](references/cache-credentials.md)
 

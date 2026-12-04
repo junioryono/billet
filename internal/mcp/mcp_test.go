@@ -299,7 +299,7 @@ func structured(t *testing.T, res *sdk.CallToolResult, into any) {
 func TestTheToolsSayWhatTheyDo(t *testing.T) {
 	t.Parallel()
 
-	srv := edge(t, Handler(api.NewWorkspaceOps(newBackend()), "test"), grants{"me": token(t, "1001")})
+	srv := edge(t, Handler(api.NewWorkspaceOps(newBackend()), api.NewScheduleOps(nil, time.Now), "test"), grants{"me": token(t, "1001")})
 	cs := session(t, srv, "me", "", nil)
 
 	list, err := cs.ListTools(t.Context(), nil)
@@ -311,20 +311,26 @@ func TestTheToolsSayWhatTheyDo(t *testing.T) {
 	for _, tool := range list.Tools {
 		got[tool.Name] = tool
 	}
+	readOnly := map[string]bool{"list_workspaces": true, "get_workspace": true, "list_schedules": true,
+		"get_schedule": true, "list_schedule_runs": true, "get_schedule_run": true}
+	destructives := map[string]bool{"remove_workspace": true, "share_workspace": true, "unshare_workspace": true,
+		"delete_schedule": true, "create_schedule": true,
+		"update_schedule": true}
+
 	for _, name := range []string{"list_workspaces", "get_workspace", "create_workspace", "fork_workspace",
-		"suspend_workspace", "resume_workspace", "remove_workspace", "share_workspace", "unshare_workspace"} {
+		"suspend_workspace", "resume_workspace", "remove_workspace", "share_workspace", "unshare_workspace",
+		"list_schedules", "get_schedule", "create_schedule", "update_schedule", "run_schedule_now",
+		"delete_schedule", "list_schedule_runs", "get_schedule_run"} {
 		tool, ok := got[name]
 		if !ok || tool.Annotations == nil || tool.InputSchema == nil {
 			t.Fatalf("tool %s is %+v", name, tool)
 		}
-		readOnly := name == "list_workspaces" || name == "get_workspace"
 		destructive := tool.Annotations.DestructiveHint != nil && *tool.Annotations.DestructiveHint
-		if tool.Annotations.ReadOnlyHint != readOnly ||
-			destructive != (name == "remove_workspace" || name == "share_workspace" || name == "unshare_workspace") {
+		if tool.Annotations.ReadOnlyHint != readOnly[name] || destructive != destructives[name] {
 			t.Errorf("%s says read-only %v, destructive %v", name, tool.Annotations.ReadOnlyHint, destructive)
 		}
 	}
-	if len(got) != 9 {
+	if len(got) != 17 {
 		t.Errorf("%d tools are listed", len(got))
 	}
 }
@@ -335,7 +341,7 @@ func TestEachCallActsForItsOwnPerson(t *testing.T) {
 	t.Parallel()
 
 	b := newBackend()
-	srv := edge(t, Handler(api.NewWorkspaceOps(b), "test"), grants{"me": token(t, "1001"), "them": token(t, "2002")})
+	srv := edge(t, Handler(api.NewWorkspaceOps(b), api.NewScheduleOps(nil, time.Now), "test"), grants{"me": token(t, "1001"), "them": token(t, "2002")})
 
 	var seen sync.Map
 	me, them := session(t, srv, "me", "", &seen), session(t, srv, "them", "", &seen)
@@ -390,7 +396,7 @@ func TestAWorkspaceSharedThroughTheToolsIsSeenUntilItIsRevoked(t *testing.T) {
 	t.Parallel()
 
 	b := newBackend()
-	srv := edge(t, Handler(api.NewWorkspaceOps(b), "test"), grants{"me": token(t, "1001"), "them": token(t, "2002")})
+	srv := edge(t, Handler(api.NewWorkspaceOps(b), api.NewScheduleOps(nil, time.Now), "test"), grants{"me": token(t, "1001"), "them": token(t, "2002")})
 	me, them := session(t, srv, "me", "", nil), session(t, srv, "them", "", nil)
 
 	if res := call(t, them, "get_workspace", map[string]any{"id": mine}); !res.IsError {
@@ -450,7 +456,7 @@ func TestAWorkspaceSharedThroughTheToolsIsSeenUntilItIsRevoked(t *testing.T) {
 func TestARefusalIsTheToolsError(t *testing.T) {
 	t.Parallel()
 
-	srv := edge(t, Handler(api.NewWorkspaceOps(newBackend()), "test"), grants{"me": token(t, "1001")})
+	srv := edge(t, Handler(api.NewWorkspaceOps(newBackend()), api.NewScheduleOps(nil, time.Now), "test"), grants{"me": token(t, "1001")})
 	res := call(t, session(t, srv, "me", "", nil), "fork_workspace", map[string]any{"id": mine, "name": "copy"})
 	if !res.IsError || !strings.Contains(textOf(res), "conflict: workspace is suspended") {
 		t.Errorf("a refused fork: %+v", res)
@@ -466,7 +472,7 @@ func TestAnEndedGrantEndsItsCall(t *testing.T) {
 	b := newBackend()
 	b.block, b.blocked = make(chan struct{}), make(chan struct{}, 1)
 	g := token(t, "1001")
-	srv := stand(t, Handler(api.NewWorkspaceOps(b), "test"), grants{"me": g}, false)
+	srv := stand(t, Handler(api.NewWorkspaceOps(b), api.NewScheduleOps(nil, time.Now), "test"), grants{"me": g}, false)
 	cs := session(t, srv, "me", "", nil)
 
 	done := make(chan *sdk.CallToolResult, 1)
@@ -502,7 +508,7 @@ func TestAnEndedGrantEndsItsCall(t *testing.T) {
 func TestAPublicHostOnALoopbackListenerIsServed(t *testing.T) {
 	t.Parallel()
 
-	srv := edge(t, Handler(api.NewWorkspaceOps(newBackend()), "test"), grants{"me": token(t, "1001")})
+	srv := edge(t, Handler(api.NewWorkspaceOps(newBackend()), api.NewScheduleOps(nil, time.Now), "test"), grants{"me": token(t, "1001")})
 	cs := session(t, srv, "me", "billet.example.com", nil)
 	if res := call(t, cs, "list_workspaces", nil); res.IsError {
 		t.Errorf("a request with a public Host: %+v", res)
@@ -527,7 +533,7 @@ func TestRemovePassesDiscardOn(t *testing.T) {
 
 	b := newBackend()
 	b.unread = true
-	srv := edge(t, Handler(api.NewWorkspaceOps(b), "test"), grants{"me": token(t, "1001")})
+	srv := edge(t, Handler(api.NewWorkspaceOps(b), api.NewScheduleOps(nil, time.Now), "test"), grants{"me": token(t, "1001")})
 	me := session(t, srv, "me", "", nil)
 
 	if res := call(t, me, "remove_workspace", map[string]any{"id": mine}); !res.IsError || len(b.removed) != 0 {
@@ -536,5 +542,36 @@ func TestRemovePassesDiscardOn(t *testing.T) {
 	if res := call(t, me, "remove_workspace", map[string]any{"id": mine, "discard": true}); res.IsError ||
 		len(b.removed) != 1 {
 		t.Errorf("a discarding removal: %+v, removed %v", res, b.removed)
+	}
+}
+
+// A SCHEDULE'S EVERY-PERMISSION MODE IS NEVER SET THROUGH MCP (#1321): a tool call may be an
+// agent's own, so create_schedule and update_schedule refuse bypassPermissions before they act,
+// and pass any other mode on to the schedule's own rules.
+func TestMCPNeverSetsAScheduleToBypassPermissions(t *testing.T) {
+	t.Parallel()
+
+	srv := edge(t, Handler(api.NewWorkspaceOps(newBackend()), api.NewScheduleOps(nil, time.Now), "test"),
+		grants{"me": token(t, "1001")})
+	cs := session(t, srv, "me", "", nil)
+
+	for name, c := range map[string]struct {
+		tool    string
+		args    map[string]any
+		refused bool
+	}{
+		"a new schedule": {"create_schedule", map[string]any{"name": "nightly", "repository": "acme/web",
+			"rule": map[string]any{"interval": 1, "unit": "day", "at": "9:00AM"}, "prompt": "Fix it.", "permission_mode": "bypassPermissions"}, true},
+		"a changed schedule": {"update_schedule", map[string]any{"id": strings.Repeat("a", 32),
+			"edit": map[string]any{"permission_mode": "bypassPermissions"}}, true},
+		"another mode": {"create_schedule", map[string]any{"name": "nightly", "repository": "acme/web",
+			"rule": map[string]any{"interval": 1, "unit": "day", "at": "9:00AM"}, "prompt": "Fix it.", "permission_mode": "acceptEdits"}, false},
+	} {
+		res := call(t, cs, c.tool, c.args)
+
+		if got := strings.Contains(textOf(res), "never through MCP"); !res.IsError || got != c.refused {
+			t.Errorf("%s: %s answered %q (error %t), want refused for its mode %t", name, c.tool, textOf(res),
+				res.IsError, c.refused)
+		}
 	}
 }

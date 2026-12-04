@@ -1,0 +1,2 @@
+BrowserProfile.size int64
+BrowserProfile.digest string

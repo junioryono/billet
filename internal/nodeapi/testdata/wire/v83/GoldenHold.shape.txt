@@ -1,0 +1,13 @@
+GoldenHold.state string
+GoldenHold.reason tag omitempty
+GoldenHold.reason string
+GoldenHold.commit tag omitempty
+GoldenHold.commit string
+GoldenHold.digest tag omitempty
+GoldenHold.digest string
+GoldenHold.token_held tag omitempty
+GoldenHold.token_held bool
+GoldenHold.tokens tag omitempty
+GoldenHold.tokens slice
+GoldenHold.tokens[].fingerprint string
+GoldenHold.tokens[].expires_at time

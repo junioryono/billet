@@ -14,7 +14,9 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
+	"github.com/junioryono/billet/internal/goldenspec"
 	"github.com/junioryono/billet/internal/guestclone"
+	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/guestsecrets"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
@@ -92,6 +94,20 @@ func (r *Runner) WorkspaceCommand(
 		}
 	}
 
+	// A GOLDEN BUILD'S HOLD (#518) carries the build's token, which no workspace's command
+	// may, so it is answered before a workspace's deliveries are read.
+	if kind == nodeapi.CommandGoldenHeld {
+		if err := r.goldenHeld(ctx, cmd, res.Workspace); err != nil {
+			res.Error = err.Error()
+
+			return res
+		}
+
+		res.OK = true
+
+		return res
+	}
+
 	// A DELIVERY THIS NODE DOES NOT DEFINE, OR NOT WHOLE, is refused: each kind's issue
 	// defines its own, delivered only once the fork is recorded proved unique and
 	// released (#938), since every fork of a golden resumes the same memory and what one
@@ -132,6 +148,16 @@ func (r *Runner) WorkspaceCommand(
 		// provider cannot say about, may be what the first attempt started.
 		absent := r.provablyAbsent(ctx, cmd.Compute)
 		res.Workspace.NothingStarted, res.Workspace.NotAttempted = absent, absent
+
+		return res
+	}
+
+	// A GENERATION'S KEY RIDES A SUSPEND OR A RESUME ALONE (#514), as the plane sends it:
+	// any other command carrying one is not what it says, and nothing of it is kept.
+	if (cmd.GenerationKey != nil || cmd.GenerationKeyID != "") && kind != nodeapi.CommandWorkspaceSuspend &&
+		kind != nodeapi.CommandWorkspaceResume {
+		res.Error = fmt.Sprintf("the %s carries a workspace's generation key, which only a suspend or a resume does",
+			kind)
 
 		return res
 	}
@@ -338,6 +364,38 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		Trust: provider.TrustTrusted, Workload: provider.WorkloadGoldenBuild,
 	}
 
+	// AN APPLICATION IS BUILT OR REFUSED, NEVER DROPPED (#518): a backend that brings none up
+	// would build the image alone under a golden recording one, so the build is refused
+	// before anything is asked of it, and answered as one that started nothing.
+	if cmd.Application != nil {
+		app, err := applicationOf(*cmd.Application)
+		if err == nil {
+			_, err = capability[provider.GoldenBuildHolder](r.provider, "build an application's golden")
+		}
+
+		// A REFUSAL HERE ASKS THE PROVIDER, never asserts: a command replayed to a node whose
+		// rules have moved since its build was launched may find that build running.
+		if err != nil {
+			out.NothingStarted = r.nothingStarted(ctx, name)
+
+			return err
+		}
+
+		spec.Application = &app
+
+		// ITS BUILD'S NETWORK, AS ITS DECLARATION LISTS IT (#518): an application's build runs
+		// only listed, on GitHub's runner endpoints and its build.egress, which the control
+		// plane held to its ceiling, never open; an empty list is GitHub's endpoints alone.
+		policy, err := buildPolicy(app)
+		if err != nil {
+			out.NothingStarted = r.nothingStarted(ctx, name)
+
+			return err
+		}
+
+		spec.Egress = policy
+	}
+
 	if started, err := r.alreadyStarted(ctx, name); err != nil || started {
 		return err
 	}
@@ -357,6 +415,203 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 	return nil
 }
 
+// applicationOf is an application as the wire carries it, in the words the backend builds
+// it by, refused unless it is one a guest could build (nodeapi.GoldenApplication.Check).
+func applicationOf(a nodeapi.GoldenApplication) (provider.GoldenApplication, error) {
+	if err := a.Check(); err != nil {
+		return provider.GoldenApplication{}, err
+	}
+
+	return provider.GoldenApplication{Declaration: a.Declaration, Commit: a.Commit, Digest: a.Digest,
+		Repository: a.Repository, RepositoryID: a.RepositoryID}, nil
+}
+
+// buildPolicy is the network an application's build runs on: its declaration's build.egress
+// and GitHub's runner endpoints, listed.
+func buildPolicy(app provider.GoldenApplication) (*egress.Policy, error) {
+	spec, err := goldenspec.Decode([]byte(app.Declaration))
+	if err != nil {
+		return nil, fmt.Errorf("the application's declaration: %w", err)
+	}
+
+	policy, err := egress.Compile(spec.Build.Egress)
+	if err != nil {
+		return nil, fmt.Errorf("the application's build.egress: %w", err)
+	}
+
+	return policy, nil
+}
+
+// holdReasons maps the hold's closed refusals to the wire's: a build's own by name, and
+// any other the hold refuses a guest for as the guest's.
+var holdReasons = map[string]string{
+	guesthold.RefusedBuild: nodeapi.UnfitBuild, guesthold.RefusedUnclassified: nodeapi.UnfitUnclassified,
+	guesthold.RefusedUnhealthy: nodeapi.UnfitUnhealthy, guesthold.RefusedTimedOut: nodeapi.UnfitTimedOut,
+	guesthold.RefusedToken: nodeapi.UnfitToken, guesthold.RefusedWarm: nodeapi.UnfitWarm,
+}
+
+// goldenHeld answers where a golden build's guest is (#518), asked once and briefly, and
+// hands an application build's guest its token first when the command carries one.
+//
+// A HELD APPLICATION CLAIMS WHAT IT BUILT: the commit and the declaration's digest the
+// command names, or it is unfit (nodeapi.UnfitClaim). A guest that claims none, an image
+// older than the application's build among them, built the image alone, and is never
+// captured as the application's.
+func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		return err
+	}
+
+	holder, err := capability[provider.GoldenBuildHolder](r.provider, "ask a golden build where its guest is")
+	if err != nil {
+		return err
+	}
+
+	var app *provider.GoldenApplication
+
+	if cmd.Application != nil {
+		a, err := applicationOf(*cmd.Application)
+		if err != nil {
+			return err
+		}
+
+		app = &a
+	}
+
+	tok, err := buildTokenOf(cmd, app)
+	if err != nil {
+		return err
+	}
+
+	// AN EXPIRY A TOKEN COULD HAVE, what it is cleared by at the capture: one outside it is
+	// never pushed, and the guest's place is read all the same.
+	if now := r.now(); tok != nil &&
+		(!tok.Expiration.After(now) || tok.Expiration.After(now.Add(maxBuildTokenLife))) {
+		r.log.Warn("a golden build's token expires already, or later than any token GitHub mints, so it is not "+
+			"pushed; its hold is read all the same", "instance", name)
+
+		tok = nil
+	}
+
+	// THE TOKEN FIRST, while the guest waits for it, and the guest's place read whatever
+	// became of it: a receiver not yet listening is asked again by the next poll, and a push
+	// refused or unanswered is logged and the hold read all the same, so a guest that gave up
+	// waiting is answered unfit rather than never read. Its answer says the token is not held.
+	if tok != nil {
+		if err := holder.PushBuildToken(ctx, name, app.RepositoryID, *tok); err != nil &&
+			!errors.Is(err, provider.ErrBuildTokenNotYet) {
+			r.log.Warn("a golden build's guest was not handed its token; its hold is read all the same",
+				"instance", name, "error", err)
+		}
+	}
+
+	hold, err := holder.GoldenHold(ctx, name)
+	if err != nil {
+		return fmt.Errorf("ask %s where its guest is: %w", name, err)
+	}
+
+	answer := nodeapi.GoldenHold{State: hold.State, TokenHeld: hold.TokenHeld}
+
+	// EVERY TOKEN ITS JAIL RECORDED PUSHED, which a capture of the build must clear.
+	for _, t := range hold.Tokens {
+		answer.Tokens = append(answer.Tokens, nodeapi.PushedToken{Fingerprint: t.Fingerprint, ExpiresAt: t.ExpiresAt})
+	}
+
+	switch hold.State {
+	case provider.HoldHeld:
+		answer.Commit, answer.Digest = hold.Commit, hold.Digest
+
+		// A HELD APPLICATION CLAIMS THE ONE THE COMMAND NAMES, or none was built.
+		if app != nil && (hold.Commit != app.Commit || hold.Digest != app.Digest) {
+			answer = nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitClaim, TokenHeld: hold.TokenHeld,
+				Tokens: answer.Tokens}
+		}
+	case provider.HoldUnfit:
+		answer.Reason = holdReasons[hold.Reason]
+		if answer.Reason == "" {
+			answer.Reason = nodeapi.UnfitGuest
+		}
+	}
+
+	if err := answer.Check(); err != nil {
+		return fmt.Errorf("%s's hold: %w", name, err)
+	}
+
+	out.Hold = &answer
+
+	return nil
+}
+
+// captureApplication captures an application's build, its application and the tokens its
+// capture clears checked before its backend is asked.
+func (r *Runner) captureApplication(ctx context.Context, name string, cmd nodeapi.WorkspaceCommand) (
+	provider.SnapshotEvidence, error,
+) {
+	holder, err := capability[provider.GoldenBuildHolder](r.provider, "capture an application's golden build")
+	if err != nil {
+		return provider.SnapshotEvidence{}, err
+	}
+
+	app, err := applicationOf(*cmd.Application)
+	if err != nil {
+		return provider.SnapshotEvidence{}, err
+	}
+
+	if err := nodeapi.CheckCleared(cmd.ClearedTokens); err != nil {
+		return provider.SnapshotEvidence{}, err
+	}
+
+	cleared := make([]provider.ClearedToken, 0, len(cmd.ClearedTokens))
+	for _, c := range cmd.ClearedTokens {
+		cleared = append(cleared, provider.ClearedToken{Fingerprint: c.Fingerprint, Revoked: c.Revoked})
+	}
+
+	return holder.CaptureApplication(ctx, name, cmd.Snapshot, cmd.Scope, app, cleared)
+}
+
+// buildTokenOf is the build's token a golden_held carries, refused unless it is one token,
+// for the application's repository, and whole.
+// maxBuildTokenLife is the furthest a build token's expiry may lie ahead: what GitHub mints
+// an installation token for, and the skew either clock may be off by. The expiry a token
+// arrives with is the one every capture clears it by, so one outside it is refused.
+const maxBuildTokenLife = time.Hour + 10*time.Minute
+
+func buildTokenOf(cmd nodeapi.WorkspaceCommand, app *provider.GoldenApplication) (
+	*agentauth.RepositoryToken, error,
+) {
+	var tok *agentauth.RepositoryToken
+
+	for _, d := range cmd.Deliveries {
+		if err := d.Check(); err != nil {
+			return nil, fmt.Errorf("a delivery to the golden build is refused: %w", err)
+		}
+
+		switch {
+		case d.Kind != nodeapi.DeliveryGoldenBuildToken:
+			return nil, fmt.Errorf("a golden build's hold takes its token alone, never a delivery of kind %q", d.Kind)
+		case app == nil:
+			return nil, errors.New("a golden build's token names no application, and only an application's " +
+				"build is given one")
+		case tok != nil:
+			return nil, errors.New("the hold delivers two build tokens")
+		case !strings.EqualFold(d.Repository, app.Repository):
+			return nil, fmt.Errorf("a build token for %s was delivered to a build of %s", d.Repository,
+				app.Repository)
+		}
+
+		t := agentauth.RepositoryToken{Repository: d.Repository, Token: agentauth.Secret(d.Token.Reveal()),
+			Expiration: d.ExpiresAt}
+		if err := t.Validate(); err != nil {
+			return nil, fmt.Errorf("a delivery to the golden build is refused: %w", err)
+		}
+
+		tok = &t
+	}
+
+	return tok, nil
+}
+
 func (r *Runner) goldenCapture(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
 	capturer, err := capability[provider.GoldenCapturer](r.provider, "capture a golden")
 	if err != nil {
@@ -368,7 +623,20 @@ func (r *Runner) goldenCapture(ctx context.Context, cmd nodeapi.WorkspaceCommand
 		return err
 	}
 
-	ev, err := capturer.Capture(ctx, name, cmd.Snapshot, cmd.Scope)
+	var ev provider.SnapshotEvidence
+
+	// AN APPLICATION'S BUILD BY ITS BACKEND'S OWN CAPTURE OF ONE (#518), which holds the
+	// application and the tokens cleared to what the build's jail recorded; a build of its
+	// image alone clears none.
+	switch {
+	case cmd.Application != nil:
+		ev, err = r.captureApplication(ctx, name, cmd)
+	case len(cmd.ClearedTokens) > 0:
+		return errors.New("a capture clears tokens and names no application, and only an application's build " +
+			"is pushed any")
+	default:
+		ev, err = capturer.Capture(ctx, name, cmd.Snapshot, cmd.Scope)
+	}
 
 	// PUBLISHED AND NOT YET DURABLE IS STILL PUBLISHED: a restore can already find
 	// it, so its evidence travels with the error and the plane records it.
@@ -569,6 +837,7 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 		PreviewPorts: slices.Clone(cmd.Network.PreviewPorts),
 		Deliveries:   deliveries,
 		Name:         cmd.Name, AgentConversation: cmd.AgentConversation, AgentResume: cmd.AgentResume,
+		AgentPrompt: cmd.AgentPrompt, AgentPermissionMode: cmd.AgentPermissionMode,
 		Fork: fork,
 	}
 
@@ -784,6 +1053,19 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		return err
 	}
 
+	// ITS GENERATION OPENED ONLY UNDER ITS KEY (#514), checked before anything is attached,
+	// claimed or handed over for it, a resume asked again included. NOT ATTEMPTED, never
+	// nothing-started: a plane that sends a resume without its key is one a version behind,
+	// which ends a nothing-started resume for good, and settles a plain error as an answer
+	// lost, sending the workspace to recovery; one not attempted it places again and asks
+	// again, until it is upgraded. A VMM an earlier resume started stays as it is.
+	sealer, err := r.generationSealer(cmd)
+	if err != nil {
+		out.NotAttempted = true
+
+		return err
+	}
+
 	// A RESUME ASKED AGAIN IS STARTED ONLY ONCE ITS FORK WAS RELEASED, never because its
 	// VMM runs: a restored fork runs before it is proved unique, and one that is never
 	// proved is never released (#938).
@@ -836,11 +1118,18 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		return err
 	}
 
-	if _, err := host.ResumeWorkspace(ctx, spec,
-		providerGenerationEvidence(*cmd.GenerationEvidence)); err != nil {
+	resumed, err := host.ResumeWorkspace(ctx, spec, providerGenerationEvidence(*cmd.GenerationEvidence), sealer)
+	if err != nil {
 		out.NothingStarted = r.nothingStarted(ctx, name)
 
 		return fmt.Errorf("resume workspace %s: %w", cmd.Workspace, err)
+	}
+
+	// WHAT BECAME OF ITS TOKEN AND ITS SET, as a launch answers it (#1380): a guest that
+	// holds no token is said, never taken as one that took it.
+	if resumed != nil {
+		secretsResult(resumed.Secrets, out)
+		out.TokenUnsupported = resumed.TokenUnsupported
 	}
 
 	return nil
@@ -861,12 +1150,20 @@ func (r *Runner) workspaceSuspend(ctx context.Context, cmd nodeapi.WorkspaceComm
 		return fmt.Errorf("the command's generation: %w", err)
 	}
 
-	// ITS OWNER'S HOME WRITTEN BACK FIRST, its agent kept (#1316): the suspend captures the
-	// agent as it runs, and what the home holds while it is suspended is what another
-	// workspace of the owner reads.
-	r.settleHome(ctx, cmd, name, true, out)
+	// NOTHING WRITTEN IN THE CLEAR (#514): a command without its key, or a node that
+	// seals nothing, captures nothing.
+	sealer, err := r.generationSealer(cmd)
+	if err != nil {
+		return err
+	}
 
-	ev, teardown, err := host.SuspendWorkspace(ctx, name, cmd.Generation)
+	// ITS OWNER'S HOME IS SETTLED BY THE GUEST'S OWN BARRIER (#514, #1316): the agent ended,
+	// the applications frozen, the home and the checkout synced and the home unmounted,
+	// all before the VM is paused, which the backend's suspend asks and answers only once
+	// the guest said it.
+	ev, teardown, err := host.SuspendWorkspace(ctx, provider.SuspendRequest{
+		Instance: name, Generation: cmd.Generation, Sealer: sealer,
+	})
 	if errors.Is(err, provider.ErrSuspendAborted) {
 		out.Aborted = true
 
@@ -881,7 +1178,25 @@ func (r *Runner) workspaceSuspend(ctx context.Context, cmd nodeapi.WorkspaceComm
 	out.Generation = &wire
 	out.Stopped = teardown == provider.TeardownStopped
 
+	// A SUSPEND THAT ANSWERED IS A HOME SETTLED, whose barrier synced and unmounted it, when
+	// the compute had one: the command named it, or this node recorded giving it.
+	if r.hadHome(cmd) {
+		out.HomeSettled = true
+	}
+
 	return nil
+}
+
+// hadHome is whether cmd's compute was given a home: the command names one, or this node
+// recorded giving one, or cannot tell, which is answered as one given.
+func (r *Runner) hadHome(cmd nodeapi.WorkspaceCommand) bool {
+	if homeHint(cmd) != nil {
+		return true
+	}
+
+	_, found, err := r.readHomeRecord(cmd.Compute)
+
+	return err != nil || found
 }
 
 func (r *Runner) workspaceView(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
@@ -1320,9 +1635,16 @@ func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provi
 			home = &req
 
 			continue
+		case nodeapi.DeliveryGoldenBuildToken:
+			// A GOLDEN BUILD'S TOKEN IS NEVER A WORKSPACE'S (#518): it reaches only the build's
+			// guest, through golden_held, and is revoked before that guest is captured.
+			return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("the %s delivers a golden build's token, which "+
+				"only a golden build's hold is given", kind)
+		case nodeapi.DeliveryRepositoryToken:
+		default:
+			return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("a delivery of kind %q, which no workspace takes",
+				d.Kind)
 		}
-
-		// Check admits only the kinds defined, so this is the repository token.
 		if out.RepositoryToken != nil {
 			return provider.WorkspaceDeliveries{}, nil, errors.New("the command delivers two repository tokens")
 		}
@@ -1464,6 +1786,17 @@ func (r *Runner) checkStart(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceComma
 
 	if cmd.AgentResume && cmd.AgentConversation == "" {
 		return errors.New("the command resumes a conversation it does not name")
+	}
+
+	// WHAT A SCHEDULED RUN'S AGENT IS ASKED, ONLY ON A CREATE'S LAUNCH THAT BEGINS ITS
+	// CONVERSATION (#1321): a fork's or a resume's agent was asked nothing.
+	if (cmd.AgentPrompt != "" || cmd.AgentPermissionMode != "") && kind != nodeapi.CommandWorkspaceLaunch {
+		return fmt.Errorf("the %s names an agent's prompt, which only a workspace's launch does", kind)
+	}
+
+	if err := nodeapi.CheckAgentTask(cmd.AgentConversation, cmd.AgentResume, cmd.AgentPrompt,
+		cmd.AgentPermissionMode); err != nil {
+		return err
 	}
 
 	if home != nil {

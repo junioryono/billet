@@ -117,7 +117,7 @@ func TestARealCapturesGenerationIsRemovedByItsExactName(t *testing.T) {
 	id := realTrashID(t, must("--format", "json", "trash", "ls", cfg.CachePool), name)
 
 	if err := c.RemoveRootGeneration(t.Context(), name, generation); err == nil ||
-		!strings.Contains(err.Error(), "is in the trash") {
+		!strings.Contains(err.Error(), "is in the trash (listing 1) and may still hold") {
 		t.Errorf("RemoveRootGeneration with its clone in the trash carrying it = %v, want could-not-tell", err)
 	}
 

@@ -16,9 +16,6 @@
     "state": "WorkspaceResult.evidence.state",
     "memory": "WorkspaceResult.evidence.memory"
   },
-  "golden_components": [
-    "WorkspaceResult.golden_components[0]"
-  ],
   "generation": {
     "workspace": "WorkspaceResult.generation.workspace",
     "generation": "WorkspaceResult.generation.generation",
