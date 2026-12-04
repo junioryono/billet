@@ -436,7 +436,7 @@ func controllerOnLedger(
 
 	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
 		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
-		WireMin: nodeapi.MinVersion, WireMax: alloc.SuspendsWireVersion, WireVersion: alloc.SuspendsWireVersion,
+		WireMin: nodeapi.MinVersion, WireMax: alloc.WorkspaceWireVersion, WireVersion: alloc.WorkspaceWireVersion,
 		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore, SuspendsWorkspaces: true,
 	})
 	if err != nil {

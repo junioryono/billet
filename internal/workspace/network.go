@@ -10,12 +10,18 @@ import (
 )
 
 // Network is what a workspace's guest may reach and what may reach it (ADR-017,
-// #976): its egress allowlist, in a tier's grammar, and the preview ports the relay
-// may open a connection to. Recorded on the workspace when it is created, carried to
+// #976): its egress level and allowlist, in a tier's grammar, and the preview ports the
+// relay may open a connection to. Recorded on the workspace when it is created, carried to
 // its node on every launch, and enforced there (#510).
 type Network struct {
 	Allow        []string `json:"allow"`
 	PreviewPorts []uint16 `json:"preview_ports"`
+	// Level is how far it reaches (#1320); empty is limited, a network recorded before
+	// levels were, and is written only where it was named.
+	Level config.EgressLevel `json:"level,omitempty"`
+	// PackageManagers adds the package managers' hosts (config.PackageHosts) to a limited
+	// network's list at each start.
+	PackageManagers bool `json:"package_managers,omitempty"`
 }
 
 // ErrNoNetwork is a workspace recorded with no network: one from before it was
@@ -24,23 +30,46 @@ type Network struct {
 var ErrNoNetwork = errors.New("the workspace records no network")
 
 // Check refuses a network admitted now as a workspace's that its node could not apply
-// with its coding agents' hosts (config.CheckWorkspaceNetwork).
+// with the hosts billet adds, or whose level says what it cannot mean
+// (config.CheckWorkspaceEgress).
 func (n Network) Check() error {
-	return errors.Join(config.CheckWorkspaceNetwork("the workspace's network", n.Allow, n.PreviewPorts)...)
+	return errors.Join(config.CheckWorkspaceEgress("the workspace's network", n.Level, n.PackageManagers, n.Allow,
+		n.PreviewPorts)...)
 }
 
 // checkRecorded is Check for a network the ledger recorded, held to the
 // config.MaxEgressEntries an earlier billet admitted it within, so a workspace recorded
-// before room was kept for its coding agents' hosts still reads; whether its start fits
+// before room was kept for the hosts billet adds still reads; whether its start fits
 // them is Effective's to say.
 func (n Network) checkRecorded() error {
-	return errors.Join(config.CheckWorkspaceNetworkWithin("the workspace's network", n.Allow, n.PreviewPorts,
-		config.MaxEgressEntries)...)
+	return errors.Join(config.CheckRecordedWorkspaceEgress("the workspace's network", n.Level, n.PackageManagers,
+		n.Allow, n.PreviewPorts)...)
 }
 
-// Within refuses a network that reaches anything ceiling does not: an entry no entry
-// of ceiling covers, or a preview port ceiling does not name.
+// Within refuses a network that reaches anything ceiling does not: a level past ceiling's,
+// the package managers' hosts where ceiling adds none, an entry no entry of ceiling covers
+// (under a full ceiling every one is), or a preview port ceiling does not name.
 func (n Network) Within(ceiling Network) error {
+	// A NETWORK WRITTEN BEFORE LEVELS WITH AN EMPTY LIST REACHES WHAT NONE DOES, and stays within
+	// a none ceiling; one that names its level is held to it as named.
+	legacyNothing := n.Level == "" && len(n.Allow) == 0 && !n.PackageManagers
+
+	if !n.Level.Within(ceiling.Level) && (!legacyNothing || !ceiling.Level.Valid()) {
+		return fmt.Errorf("level %s reaches further than server.workspaces.network.egress's level %s",
+			n.Level.Effective(), ceiling.Level.Effective())
+	}
+
+	full := ceiling.Level.Effective() == config.EgressFull
+
+	if n.PackageManagers && !ceiling.PackageManagers && !full {
+		return errors.New("package_managers adds the package managers' hosts, and server.workspaces.network.egress " +
+			"adds none")
+	}
+
+	if full {
+		return n.portsWithin(ceiling)
+	}
+
 	parsed := make([]config.EgressEntry, 0, len(ceiling.Allow))
 
 	for _, raw := range ceiling.Allow {
@@ -63,6 +92,11 @@ func (n Network) Within(ceiling Network) error {
 		}
 	}
 
+	return n.portsWithin(ceiling)
+}
+
+// portsWithin refuses a preview port ceiling does not name.
+func (n Network) portsWithin(ceiling Network) error {
 	for _, port := range n.PreviewPorts {
 		if !slices.Contains(ceiling.PreviewPorts, port) {
 			return fmt.Errorf("preview port %d is not one server.workspaces.network.preview_ports names", port)
@@ -72,9 +106,10 @@ func (n Network) Within(ceiling Network) error {
 	return nil
 }
 
-// Encode is the network as the ledger records it.
+// Encode is the network as the ledger records it: a level and package_managers only where
+// they were named, so a network written before levels were encodes as it did.
 func (n Network) Encode() (string, error) {
-	out := Network{Allow: n.Allow, PreviewPorts: n.PreviewPorts}
+	out := Network{Allow: n.Allow, PreviewPorts: n.PreviewPorts, Level: n.Level, PackageManagers: n.PackageManagers}
 	if out.Allow == nil {
 		out.Allow = []string{}
 	}
@@ -99,15 +134,18 @@ func ParseNetwork(raw string) (Network, error) {
 	}
 
 	var n struct {
-		Allow        *[]string `json:"allow"`
-		PreviewPorts *[]uint16 `json:"preview_ports"`
+		Allow           *[]string          `json:"allow"`
+		PreviewPorts    *[]uint16          `json:"preview_ports"`
+		Level           config.EgressLevel `json:"level"`
+		PackageManagers bool               `json:"package_managers"`
 	}
 
 	if err := json.Unmarshal([]byte(raw), &n); err != nil || n.Allow == nil || n.PreviewPorts == nil {
 		return Network{}, errors.New("the workspace's recorded network does not read")
 	}
 
-	network := Network{Allow: *n.Allow, PreviewPorts: *n.PreviewPorts}
+	network := Network{Allow: *n.Allow, PreviewPorts: *n.PreviewPorts, Level: n.Level,
+		PackageManagers: n.PackageManagers}
 	if err := network.checkRecorded(); err != nil {
 		return Network{}, err
 	}
@@ -138,7 +176,30 @@ type AgentAllowance struct {
 func (n Network) Effective(components []config.ImageComponent, omit []config.ImageComponent) (Network,
 	[]AgentAllowance, error,
 ) {
-	out := Network{Allow: slices.Clone(n.Allow), PreviewPorts: n.PreviewPorts}
+	out := Network{Allow: slices.Clone(n.Allow), PreviewPorts: n.PreviewPorts, Level: n.Level,
+		PackageManagers: n.PackageManagers}
+
+	// FULL ADDS NOTHING: every public destination is its list, the agents' hosts among them,
+	// so each agent carried is said to be reached through it, or omitted, which adds nothing
+	// a full network does not reach anyway.
+	if n.Level.Effective() == config.EgressFull {
+		out.Allow = []string{}
+
+		var allowances []AgentAllowance
+
+		for _, c := range config.AgentComponents() {
+			switch {
+			case !slices.Contains(components, c):
+			case slices.Contains(omit, c):
+				allowances = append(allowances, AgentAllowance{Component: c, Omitted: true})
+			default:
+				hosts := config.AgentHosts(c)
+				allowances = append(allowances, AgentAllowance{Component: c, Hosts: hosts, Covered: hosts})
+			}
+		}
+
+		return out, allowances, nil
+	}
 
 	// OWN is what the workspace's list reaches, which says what was covered; LISTED is that
 	// and what this adds, which says what is not listed twice.
@@ -191,11 +252,40 @@ func (n Network) Effective(components []config.ImageComponent, omit []config.Ima
 		allowances = append(allowances, allowance)
 	}
 
+	// THE PACKAGE MANAGERS' HOSTS, a limited network's that asks for them, after the agents'.
+	if n.PackageManagers && n.Level.Effective() == config.EgressLimited {
+		for _, h := range config.PackageHosts() {
+			e, err := config.ParseEgressEntry(h)
+			if err != nil {
+				return Network{}, nil, fmt.Errorf("package host %q is no egress entry: %w", h, err)
+			}
+
+			if !slices.ContainsFunc(listed, func(l config.EgressEntry) bool { return l.Covers(e) }) {
+				out.Allow = append(out.Allow, h)
+				listed = append(listed, e)
+			}
+		}
+	}
+
 	if len(out.Allow) > config.MaxEgressEntries {
-		return Network{}, nil, fmt.Errorf("the workspace's egress and its golden's coding agents' hosts come to %d "+
-			"entries, over the %d a workspace may have; narrow the egress or omit an agent's hosts "+
+		return Network{}, nil, fmt.Errorf("the workspace's egress and the hosts billet adds to it come to %d "+
+			"entries, over the %d a workspace may have; narrow the egress, or omit an agent's hosts "+
 			"(server.workspaces.network.omit_agent_hosts)", len(out.Allow), config.MaxEgressEntries)
 	}
 
 	return out, allowances, nil
+}
+
+// Configured is server.workspaces.network as a workspace's network is held to it: its list,
+// its preview ports, its level and whether it adds the package managers' hosts (#1320). The
+// one reading of it, the controller's and billet workspaces show's.
+func Configured(c *config.WorkspaceNetwork) Network {
+	level, packages := c.EgressShape()
+
+	var allow []string
+	if c.Egress != nil {
+		allow = c.Egress.Allow
+	}
+
+	return Network{Allow: allow, PreviewPorts: c.PreviewPorts, Level: level, PackageManagers: packages}
 }

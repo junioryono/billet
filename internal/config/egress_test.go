@@ -240,7 +240,7 @@ func TestAWorkspaceListPastItsBoundIsOneRefusal(t *testing.T) {
 		allow[i] = "not a name!"
 	}
 
-	errs := CheckWorkspaceNetwork("workspaces.network", allow, nil)
+	errs := CheckWorkspaceNetworkWithin("workspaces.network", allow, nil, MaxWorkspaceEgressEntries)
 	if len(errs) != 1 || !strings.Contains(errs[0].Error(), fmt.Sprintf("%d entries, over the %d",
 		MaxWorkspaceEgressEntries+1, MaxWorkspaceEgressEntries)) {
 		t.Fatalf("errors = %v, want the bound named once", errs)
@@ -248,7 +248,7 @@ func TestAWorkspaceListPastItsBoundIsOneRefusal(t *testing.T) {
 
 	ports := make([]uint16, MaxPreviewPorts+1)
 
-	errs = CheckWorkspaceNetwork("workspaces.network", nil, ports)
+	errs = CheckWorkspaceNetworkWithin("workspaces.network", nil, ports, MaxWorkspaceEgressEntries)
 	if len(errs) != 1 || !strings.Contains(errs[0].Error(), fmt.Sprintf("%d ports", MaxPreviewPorts+1)) {
 		t.Fatalf("errors = %v, want the ports' bound named once", errs)
 	}

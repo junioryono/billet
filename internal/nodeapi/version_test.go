@@ -204,11 +204,13 @@ func TestBarrierVersionsAgree(t *testing.T) {
 		t.Errorf("nodeapi.VersionSealedSuspends = %d, alloc.SuspendsWireVersion = %d: a host between the two "+
 			"would be placed a suspend it is never sent sealed", VersionSealedSuspends, alloc.SuspendsWireVersion)
 	}
-	if VersionTokenReceiver != alloc.WorkspaceWireVersion || VersionWorkspaceSecrets > alloc.WorkspaceWireVersion {
-		t.Errorf("nodeapi.VersionTokenReceiver = %d, VersionWorkspaceSecrets = %d, alloc.WorkspaceWireVersion = %d: "+
-			"a host below the first would be placed a workspace it could never give its token, and one below the "+
-			"second one it could never give its secrets", VersionTokenReceiver, VersionWorkspaceSecrets,
-			alloc.WorkspaceWireVersion)
+	if VersionWorkspacePublic != alloc.WorkspaceWireVersion || VersionTokenReceiver > alloc.WorkspaceWireVersion ||
+		VersionWorkspaceSecrets > alloc.WorkspaceWireVersion {
+		t.Errorf("nodeapi.VersionWorkspacePublic = %d, VersionTokenReceiver = %d, VersionWorkspaceSecrets = %d, "+
+			"alloc.WorkspaceWireVersion = %d: a host below the first would be placed a workspace that reaches its "+
+			"host's networks, one below the second a workspace it could never give its token, and one below the "+
+			"third one it could never give its secrets", VersionWorkspacePublic, VersionTokenReceiver,
+			VersionWorkspaceSecrets, alloc.WorkspaceWireVersion)
 	}
 	if VersionApplicationGolden != alloc.ApplicationGoldenWireVersion {
 		t.Errorf("nodeapi.VersionApplicationGolden = %d, alloc.ApplicationGoldenWireVersion = %d: a host between "+
@@ -219,6 +221,7 @@ func TestBarrierVersionsAgree(t *testing.T) {
 		t.Errorf("nodeapi.VersionBrowserSessions = %d, alloc.BrowserWireVersion = %d: a host between the two "+
 			"would be placed a browser session it is never sent", VersionBrowserSessions, alloc.BrowserWireVersion)
 	}
+
 	if VersionBrowserContexts != alloc.ContextWireVersion {
 		t.Errorf("nodeapi.VersionBrowserContexts = %d, alloc.ContextWireVersion = %d: a host between the two "+
 			"would be placed a context's session whose profile it is never sent", VersionBrowserContexts,

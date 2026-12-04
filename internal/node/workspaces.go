@@ -789,6 +789,35 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 		return provider.Spec{}, fmt.Errorf("the workspace's egress list: %w", err)
 	}
 
+	// FULL IS EVERY PUBLIC DESTINATION AND NOTHING ELSE (#1320): a list beside it says
+	// something the plane did not mean, and starts nothing.
+	if cmd.Network.Public {
+		if len(cmd.Network.Allow) > 0 {
+			return provider.Spec{}, errors.New("the workspace's egress is every public destination and names a list " +
+				"as well")
+		}
+
+		policy = egress.Public()
+	}
+
+	// THE OPERATOR'S DENY LIST, at every level: one that does not read starts nothing.
+	if len(cmd.Network.Deny) > 0 {
+		deny := make([]netip.Prefix, 0, len(cmd.Network.Deny))
+
+		for _, raw := range cmd.Network.Deny {
+			p, err := netip.ParsePrefix(raw)
+			if err != nil {
+				return provider.Spec{}, fmt.Errorf("the workspace's deny list's %q is not a network", raw)
+			}
+
+			deny = append(deny, p)
+		}
+
+		if policy, err = policy.WithDeny(deny); err != nil {
+			return provider.Spec{}, fmt.Errorf("the workspace's deny list: %w", err)
+		}
+	}
+
 	if home.Guest.Kind != "" {
 		guest := home.Guest
 		deliveries.Home = &guest

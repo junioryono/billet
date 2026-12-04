@@ -10,9 +10,13 @@ import (
 	"github.com/junioryono/billet/internal/config"
 )
 
-// Policy is what one guest may do: open, only watched, or listed.
+// Policy is what one guest may do: open, only watched, or listed; and a listed one may be
+// public, every public destination.
 type Policy struct {
 	listed bool
+	// public is a workspace's full egress (#1320): listed, and admitting every public
+	// destination (workspacenet.PublicRanges) rather than a list.
+	public bool
 	// allow is the operator's entries as written, without the built-in ones, so a
 	// restart compiles what the launch compiled under this binary's built-ins.
 	allow    []string
@@ -22,6 +26,70 @@ type Policy struct {
 	// storage is the site storage network a guest carrying a credential home may
 	// reach on Ceph's ports (#513), nil for none.
 	storage []netip.Prefix
+	// deny is the operator's own list of IPv4 networks no workspace reaches, whatever its
+	// level or its list (#1320, server.workspaces.network.egress.deny), nil for none.
+	deny []netip.Prefix
+}
+
+// MaxDeny bounds a workspace's deny list (config.MaxEgressDeny holds the same bound).
+const MaxDeny = 64
+
+// WithDeny is this listed policy refusing prefixes as well, whatever its list says: the
+// operator's deny list (#1320). Listed only: an open guest is judged by nothing.
+func (p *Policy) WithDeny(prefixes []netip.Prefix) (*Policy, error) {
+	if !p.Listed() {
+		return nil, errors.New("egress: a deny list is a listed guest's")
+	}
+
+	if len(prefixes) > MaxDeny {
+		return nil, fmt.Errorf("egress: a deny list of %d networks, over the %d one may have", len(prefixes), MaxDeny)
+	}
+
+	for i, pr := range prefixes {
+		if !pr.IsValid() || !pr.Addr().Is4() || pr != pr.Masked() {
+			return nil, fmt.Errorf("egress: %s is not an IPv4 network", pr)
+		}
+
+		if slices.Contains(prefixes[:i], pr) {
+			return nil, fmt.Errorf("egress: a deny list names %s twice", pr)
+		}
+	}
+
+	if err := denyCoversStorage(prefixes, p.storage); err != nil {
+		return nil, err
+	}
+
+	q := *p
+	q.deny = slices.Clone(prefixes)
+	slices.SortFunc(q.deny, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+
+	return &q, nil
+}
+
+// denyCoversStorage refuses a deny list that shares an address with a storage network: the
+// storage network is reached on Ceph's ports before any refusal, so a deny list covering it
+// would say a network is refused that a workspace with a home still reaches. Such a start is
+// refused, naming both, rather than run reaching what its operator denied.
+func denyCoversStorage(deny, storage []netip.Prefix) error {
+	for _, d := range deny {
+		for _, s := range storage {
+			if d.Overlaps(s) {
+				return fmt.Errorf("egress: the deny list's %s covers %s, the storage network a workspace's home is "+
+					"reached on; take it off the deny list or keep the home's storage elsewhere", d, s)
+			}
+		}
+	}
+
+	return nil
+}
+
+// Deny is the operator's deny list this policy refuses, nil for none.
+func (p *Policy) Deny() []netip.Prefix {
+	if p == nil {
+		return nil
+	}
+
+	return slices.Clone(p.deny)
 }
 
 // Observe is the policy of a guest that may go anywhere and whose names are
@@ -53,13 +121,25 @@ func Compile(allow []string) (*Policy, error) {
 	return p, nil
 }
 
+// Public is the policy of a workspace whose egress is full (#1320): LISTED, so its rules are
+// put back after a restart or a flush, it reaches its credential home's storage as a list
+// does, and every internal range, the host and its other guests stay refused by the rules
+// every workspace has; and admitting every public destination (workspacenet.PublicRanges,
+// read from the host's own networks at every install) rather than a list. Its resolver
+// answers every name and records it, and outside resolvers stay refused.
+func Public() *Policy { return &Policy{listed: true, public: true, exact: map[string]struct{}{}} }
+
 // Listed reports whether the guest is restricted.
 func (p *Policy) Listed() bool { return p != nil && p.listed }
 
+// IsPublic reports whether the guest's list is every public destination.
+func (p *Policy) IsPublic() bool { return p != nil && p.public }
+
 // AllowsName reports whether a listed guest may resolve name, which is lower
-// case with no terminal dot (see readQuestion). An open guest may resolve any.
+// case with no terminal dot (see readQuestion). An open guest may resolve any, and so
+// may a public one.
 func (p *Policy) AllowsName(name string) bool {
-	if !p.Listed() {
+	if !p.Listed() || p.public {
 		return true
 	}
 
@@ -112,6 +192,10 @@ func (p *Policy) WithStorage(prefixes []netip.Prefix) (*Policy, error) {
 	}
 
 	slices.SortFunc(keep, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+
+	if err := denyCoversStorage(p.deny, keep); err != nil {
+		return nil, err
+	}
 
 	q := *p
 	q.storage = keep

@@ -107,8 +107,10 @@ func (c *Config) validateWorkspaces() []error {
 			"always an allowlist, and this one is every workspace's unless its request names a narrower one; "+
 			"write `allow: []` for only GitHub's runner endpoints"))
 	default:
-		errs = append(errs, CheckWorkspaceNetwork("server.workspaces.network", w.Network.Egress.Allow,
-			w.Network.PreviewPorts)...)
+		level, packages := w.Network.EgressShape()
+		errs = append(errs, CheckWorkspaceEgress("server.workspaces.network", level, packages,
+			w.Network.Egress.Allow, w.Network.PreviewPorts)...)
+		errs = append(errs, CheckEgressDeny("server.workspaces.network", w.Network.Deny)...)
 		errs = append(errs, CheckOmitAgentHosts("server.workspaces.network", w.Network.OmitAgentHosts)...)
 	}
 

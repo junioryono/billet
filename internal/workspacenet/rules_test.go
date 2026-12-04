@@ -419,3 +419,27 @@ func TestOnlyAReleasedGuestWithAHomeReachesItsTunnel(t *testing.T) {
 		t.Errorf("a listing without the home's rule held its script: %v", err)
 	}
 }
+
+// THE HOST'S RULES REFUSE EVERY NETWORK THE HOST IS ON BESIDE THE INTERNAL RANGES (#1320), each
+// once, by the same storage mark; a network that is not IPv4 refuses the rules.
+func TestTheHostRulesRefuseTheHostsNetworks(t *testing.T) {
+	t.Parallel()
+
+	r := testHostRules(netip.MustParsePrefix("10.77.0.0/18"))
+	r.OnLink = []netip.Prefix{netip.MustParsePrefix("45.12.7.130/26"), netip.MustParsePrefix("10.9.0.5/24")}
+
+	s, err := HostScript(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := `forward iifname "bw-*" meta mark != 0xb1e80000 ip daddr { 10.0.0.0/8, 45.12.7.128/26, ` +
+		`100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } counter drop`; !strings.Contains(s, want) {
+		t.Errorf("the host's rules do not refuse its networks as %q:\n%s", want, s)
+	}
+
+	r.OnLink = []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}
+	if _, err := HostScript(r); err == nil || !strings.Contains(err.Error(), "the host's networks") {
+		t.Errorf("a host network that is not IPv4 answered %v, want refused", err)
+	}
+}

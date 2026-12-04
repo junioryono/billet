@@ -192,9 +192,10 @@ func (p *Plane) WorkspaceCommand(
 
 	// A TOKEN ONLY TO A PROCESS THAT HANDS IT TO THE GUEST'S ROOT RECEIVER
 	// (VersionTokenReceiver, #1191): an older one would merge it into the guest's metadata,
-	// which every process in the guest reads. AND A WORKSPACE'S START WITH OR WITHOUT ONE,
-	// as placement asks (alloc.WorkspaceWireVersion): one started there without a token
-	// could never be given one, and the start is read against the process that takes it.
+	// which every process in the guest reads. AND A WORKSPACE'S START WITH OR WITHOUT ONE, at
+	// this wire, below the one placement asks (alloc.WorkspaceWireVersion) on purpose: one
+	// started below it without a token could never be given one, and a start to a process gone
+	// older since placement, but not below it, goes as an older start does.
 	if body.Deliveries.Has(nodeapi.DeliveryRepositoryToken) || nodeapi.LaunchesWorkspace(kind) {
 		pend.minWire = max(pend.minWire, nodeapi.VersionTokenReceiver)
 	}
@@ -288,6 +289,13 @@ func (p *Plane) WorkspaceCommand(
 	if body.Application != nil || kind == nodeapi.CommandGoldenHeld ||
 		body.Deliveries.Has(nodeapi.DeliveryGoldenBuildToken) {
 		pend.minWire = max(pend.minWire, nodeapi.VersionApplicationGolden)
+	}
+
+	// A FULL EGRESS OR A DENY LIST ONLY TO A PROCESS THAT APPLIES THEM (VersionWorkspacePublic,
+	// #1320): an older one would start a full workspace as a list of nothing, and drop a deny
+	// list leniently.
+	if body.Network != nil && (body.Network.Public || len(body.Network.Deny) > 0) {
+		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspacePublic)
 	}
 
 	if fence.MinWire > pend.minWire {

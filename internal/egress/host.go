@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -14,12 +15,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/regularfile"
+	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 const (
@@ -32,6 +35,12 @@ const (
 	// no file: the guest stays closed, and is said to. Schema 2 added a gateway and
 	// an upstream of the attachment's own, and schema 1 still reads (readFile).
 	recordSchema = 2
+	// publicSchema is recordSchema with public and deny (#1320), written only for a guest that
+	// has either, so every other guest's file still reads on an older billet. One rolled back
+	// below it cannot read this file and leaves that guest's rules as they stand, a full one's
+	// still reaching every public address, which is why such a workspace is removed before a
+	// rollback (docs/operating/workspaces.md).
+	publicSchema = 3
 	// maxRecordBytes bounds reading a file this package writes.
 	maxRecordBytes = 1 << 20
 	recordSuffix   = ".json"
@@ -106,6 +115,20 @@ type attached struct {
 	// host's guard no longer proved when they were; read and written under the
 	// lifecycle lock.
 	storageOff bool
+	// applied is what of its rules the host's networks decided when they were last written
+	// (binding.derived), which a sweep compares with the host's networks as they are now
+	// (#1320). Read and written under the lifecycle lock.
+	applied string
+	// closedByUs says its rules are a drop this process wrote (closeLive), which a reinstall
+	// replaces without reporting them as removed by something else. Under the lifecycle lock.
+	closedByUs bool
+	// installed is the binding its rules were last written from, which only says what the rules
+	// in force should count while the host's networks cannot be read; nothing is written from
+	// it. Under the lifecycle lock.
+	installed binding
+	// closeWhole says a quarantine closes it whole, not only its DNS: a workspace a process
+	// cannot serve, whose refusal of the host's networks no process would follow (#1320).
+	closeWhole bool
 
 	// fwd and rec are nil for rules found with no way to serve them.
 	fwd *forwarder
@@ -126,7 +149,8 @@ type Host struct {
 	addrOf   func(iface string) (netip.Prefix, error)
 	// guestBridges are the node's guest bridges (WithGuestBridges).
 	guestBridges []string
-	locals       func() ([]netip.Addr, error)
+	locals       func() ([]netip.Prefix, error)
+	routes       func() ([]netip.Prefix, error)
 	forget       func(mark uint32) error
 	files        durablefile.Installer
 	// upstreamPort is where the host's resolver answers, upstreamDNSPort but in a test.
@@ -201,10 +225,16 @@ func WithConnectionForget(forget func(mark uint32) error) Option {
 	return func(h *Host) { h.forget = forget }
 }
 
-// WithLocalAddresses replaces reading this host's addresses, for a test that wants to
-// know what they are.
-func WithLocalAddresses(local func() ([]netip.Addr, error)) Option {
+// WithLocalAddresses replaces reading this host's addresses, each with its network, for a
+// test that wants to know what they are.
+func WithLocalAddresses(local func() ([]netip.Prefix, error)) Option {
 	return func(h *Host) { h.locals = local }
+}
+
+// WithLinkRoutes replaces reading the networks this host reaches directly by its routes, for a
+// test that wants to know what they are.
+func WithLinkRoutes(routes func() ([]netip.Prefix, error)) Option {
+	return func(h *Host) { h.routes = routes }
 }
 
 // WithGuestBridges names the bridges this node's guests attach to, whose networks the
@@ -246,7 +276,7 @@ func WithGateway(addrOf func(iface string) (netip.Prefix, error)) Option {
 // It is not ready until Prepare has said so.
 func NewHost(stateDir string, log *slog.Logger, opts ...Option) *Host {
 	h := &Host{
-		log: log, stateDir: stateDir, addrOf: InterfaceAddress, locals: localAddresses, forget: forgetConnections, upstreamPort: upstreamDNSPort,
+		log: log, stateDir: stateDir, addrOf: InterfaceAddress, locals: localAddresses, routes: linkRoutes, forget: forgetConnections, upstreamPort: upstreamDNSPort,
 		linkPresent: kernelLinkPresent,
 		notReady:    fmt.Errorf("%w: it has not been prepared", ErrNotReady),
 		live:        map[string]*attached{}, foundOnStart: map[string]*attached{}, byIface: map[string]string{},
@@ -334,15 +364,76 @@ func InterfaceAddress(iface string) (netip.Prefix, error) {
 	return netip.Prefix{}, fmt.Errorf("egress: %s has no IPv4 address", iface)
 }
 
+// hostNets is what a guest's rules are made from of the host itself: its addresses, each with
+// its network, and the networks its routes reach directly.
+type hostNets struct {
+	addrs, routes []netip.Prefix
+}
+
+// onLink is every network the host is on: its interfaces' and its routes' with no gateway.
+func (n hostNets) onLink() []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(n.addrs)+len(n.routes))
+	for _, p := range n.addrs {
+		out = append(out, p.Masked())
+	}
+
+	return append(out, n.routes...)
+}
+
+// networks reads the host's addresses and the networks its routes reach directly; either that
+// cannot be read is could-not-tell, never a host on no network.
+func (h *Host) networks() (hostNets, error) {
+	addrs, err := h.locals()
+	if err != nil {
+		return hostNets{}, err
+	}
+
+	routes, err := h.routes()
+	if err != nil {
+		return hostNets{}, fmt.Errorf("egress: read the networks this host reaches directly: %w", err)
+	}
+
+	return hostNets{addrs: addrs, routes: routes}, nil
+}
+
+// networksFor reads what a guest of kind needs of the host's networks: a workspace's refusal needs
+// its routes too, and a bridge guest only its addresses, so a route this node cannot read stops
+// no bridge guest.
+func (h *Host) networksFor(kind Kind) (hostNets, error) {
+	if kind == Routed {
+		return h.networks()
+	}
+
+	addrs, err := h.locals()
+	if err != nil {
+		return hostNets{}, err
+	}
+
+	return hostNets{addrs: addrs}, nil
+}
+
+// OnLink is every network this host is on, its interfaces' and its link routes', read now: what
+// the host's rules around every workspace refuse beside the internal ranges, whatever a
+// workspace's own chain holds (#1320). One that cannot be read is could-not-tell.
+func (h *Host) OnLink() ([]netip.Prefix, error) {
+	local, err := h.networks()
+	if err != nil {
+		return nil, err
+	}
+
+	return local.onLink(), nil
+}
+
 // localAddresses is every IPv4 address this host answers on but loopback's, which a
-// guest has one of its own of and cannot route to.
-func localAddresses() ([]netip.Addr, error) {
+// guest has one of its own of and cannot route to, each with its network: a public guest is
+// kept off the host's own networks by them (#1320).
+func localAddresses() ([]netip.Prefix, error) {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
 		return nil, fmt.Errorf("egress: read this host's addresses: %w", err)
 	}
 
-	var out []netip.Addr
+	var out []netip.Prefix
 
 	for _, a := range addrs {
 		n, ok := a.(*net.IPNet)
@@ -350,9 +441,18 @@ func localAddresses() ([]netip.Addr, error) {
 			continue
 		}
 
-		if addr, ok := netip.AddrFromSlice(n.IP.To4()); ok && !addr.IsLoopback() {
-			out = append(out, addr)
+		addr, ok := netip.AddrFromSlice(n.IP.To4())
+		if !ok || addr.IsLoopback() {
+			continue
 		}
+
+		// AN IPv4-MAPPED IPv6 ADDRESS takes no IPv4, and says nothing of the host's networks.
+		ones, bits := n.Mask.Size()
+		if bits != 32 {
+			continue
+		}
+
+		out = append(out, netip.PrefixFrom(addr, ones))
 	}
 
 	return out, nil
@@ -675,7 +775,7 @@ func checkHost(ctx context.Context, run runFunc) error {
 			key: fmt.Sprintf("readiness%d", i), iface: fmt.Sprintf("readiness%d", i), kind: kind,
 			gateway: netip.MustParsePrefix(fmt.Sprintf("192.0.%d.1/24", 2+i)), mark: markBase,
 			port: 1, listed: true, prefixes: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")},
-			local:   []netip.Addr{netip.MustParseAddr("203.0.113.1")},
+			local:   []netip.Prefix{netip.MustParsePrefix("203.0.113.1/24")},
 			storage: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")},
 		})
 
@@ -1052,42 +1152,71 @@ func (h *Host) verify(ctx context.Context) {
 	}
 
 	held, err := h.readRules(ctx)
-	if err == nil {
-		var local []netip.Addr
-		if local, err = h.locals(); err == nil {
-			for _, a := range guests {
-				switch {
-				case a.fwd == nil:
-					if !held.keepsOff(a.Key, a.Interface, a.Kind, a.mark) {
-						h.closeOff(ctx, a)
-					}
-				case !held.enforces(a.binding(local)):
-					h.reinstall(ctx, a)
-				case a.storageOff:
-					h.reopenStorage(ctx, a, local)
-				}
-			}
+	if err != nil {
+		h.log.Warn("could not read this node's firewall rules, so whether its guests' lists are in force "+
+			"is not known; this is asked again at the next sweep", "error", err)
 
-			return
-		}
+		return
 	}
 
-	h.log.Warn("could not read this node's firewall rules, so whether its guests' lists are in force "+
-		"is not known; this is asked again at the next sweep", "error", err)
+	// THE HOST'S NETWORKS, which only a rewrite and a storage network given back need now: one
+	// that cannot be read stops those, never the repair of rules a flush took, which is written
+	// from the networks they were last written from, or closes the guest when there are none.
+	addrs, addrsErr := h.locals()
+	routes, routesErr := h.routes()
+	local := hostNets{addrs: addrs, routes: routes}
+
+	if err := errors.Join(addrsErr, routesErr); err != nil {
+		h.log.Warn("could not read this host's networks, so whether a workspace's refusal still covers them is "+
+			"not known; rules that are gone are put back as they were, and this is asked again at the next sweep",
+			"error", err)
+	}
+
+	for _, a := range guests {
+		// ONLY A WORKSPACE'S LIST NEEDS THE ROUTES: an open routed guest's rules, a browser
+		// session's, are its DNS alone.
+		netsErr := addrsErr
+		if a.listed && a.Kind == Routed && netsErr == nil {
+			netsErr = routesErr
+		}
+
+		switch {
+		case a.fwd == nil:
+			if !held.keepsOff(a.Key, a.Interface, a.Kind, a.mark) {
+				h.closeOff(ctx, a)
+			}
+		case netsErr != nil:
+			// NO RULES ARE WRITTEN FROM A GUESS: a listed workspace whose rules are not proved in
+			// force, gone or not known written, is closed until the networks can be read; rules
+			// proved in force stay, and a bridge guest waits for the next sweep, as it always has.
+			if a.listed && a.Kind == Routed && (a.applied == "" || !held.enforces(a.installed)) {
+				h.closeLive(ctx, a, netsErr)
+			}
+		case !held.enforces(a.binding(local)):
+			h.reinstall(ctx, a, local)
+		case a.listed && a.Kind == Routed && a.binding(local).derived() != a.applied:
+			// THE HOST'S NETWORKS CHANGED since a workspace's rules were written, or nft could not
+			// say they were: written again, so a network it joined is refused, and never inside a
+			// public range.
+			h.rewrite(ctx, a, local)
+		case a.storageOff:
+			h.reopenStorage(ctx, a, local)
+		}
+	}
 }
 
 // reopenStorage gives a running guest whose rules refuse its storage network the
 // network back, once the host's guard proves it again: a converge after a flush, say.
 // Its rules are replaced in one transaction, so a failure leaves them refusing it.
 // The caller holds the lifecycle lock.
-func (h *Host) reopenStorage(ctx context.Context, a *attached, local []netip.Addr) {
+func (h *Host) reopenStorage(ctx context.Context, a *attached, local hostNets) {
 	if err := h.checkGuard(ctx, a.Kind, a.policy.Storage(), a.gateway.Masked()); err != nil {
 		return
 	}
 
 	a.storageOff = false
 
-	if _, err := h.nft(ctx, baseScript()+attachScript(a.binding(local)), "-f", "-"); err != nil {
+	if err := h.install(ctx, a, a.binding(local)); err != nil {
 		a.storageOff = true
 
 		h.log.Error("the host's guard proves a running guest's storage network again, and its rules could not be "+
@@ -1099,13 +1228,102 @@ func (h *Host) reopenStorage(ctx context.Context, a *attached, local []netip.Add
 	h.log.Info("a running guest's storage network is reached again, the host's guard proving it", "guest", a.Key)
 }
 
-// binding is what a served guest's rules are made from.
-func (a *attached) binding(local []netip.Addr) binding {
-	return binding{
+// binding is what a served guest's rules are made from, local as read now. A workspace's
+// refusal is the internal ranges, the host's own networks and its deny list; a public guest's
+// prefixes are every public destination but the host's own networks. Ranges that cannot be made
+// are the binding's err, which install refuses, since rules written without them would refuse
+// less than they must.
+func (a *attached) binding(local hostNets) binding {
+	b := binding{
 		key: a.Key, iface: a.Interface, kind: a.Kind, gateway: a.gateway, mark: a.mark, port: a.fwd.port,
 		listed: a.listed, prefixes: a.policy.prefixes, storage: a.policy.Storage(), storageClosed: a.storageOff,
-		local: local,
+		local: local.addrs, public: a.policy.IsPublic(),
 	}
+
+	if a.Kind == Routed && b.listed {
+		b.refuse, b.err = workspacenet.RefusedRanges(local.onLink(), a.policy.Deny())
+		if b.err == nil && len(b.refuse) == 0 {
+			b.err = errors.New("egress: a workspace's refusal came to nothing")
+		}
+	}
+
+	if b.public && b.err == nil {
+		b.prefixes, b.err = workspacenet.PublicRanges(local.onLink())
+	}
+
+	return b
+}
+
+// derived is what a workspace's rules hold that the host's networks decide: its refusal and, for
+// a public guest, its list. A sweep writes them again when this changes.
+func (b binding) derived() string {
+	return fmt.Sprint(b.refuse, b.public, b.prefixes)
+}
+
+// install writes a guest's rules from b, and remembers what of them the host's networks decided
+// and the networks it read. A PUBLIC GUEST AND A DENY LIST ARE A WORKSPACE'S ALONE, on every path
+// that writes one, an adoption's among them.
+func (h *Host) install(ctx context.Context, a *attached, b binding) error {
+	if b.public && b.kind != Routed {
+		return fmt.Errorf("egress: %s is a %s guest, and only a workspace's egress is every public destination",
+			b.key, b.kind)
+	}
+
+	if len(a.policy.Deny()) > 0 && b.kind != Routed {
+		return fmt.Errorf("egress: %s is a %s guest, and a deny list is a workspace's", b.key, b.kind)
+	}
+
+	if b.err != nil {
+		return b.err
+	}
+
+	// WHAT IS IN FORCE IS UNKNOWN UNTIL NFT SAYS IT COMMITTED: nft can fail after the kernel took
+	// the script, so a failure leaves nothing a sweep may take for written.
+	a.applied = ""
+
+	if _, err := h.nft(ctx, baseScript()+attachScript(b), "-f", "-"); err != nil {
+		return err
+	}
+
+	a.applied, a.installed, a.closedByUs = b.derived(), b, false
+
+	return nil
+}
+
+// closeLive closes a live listed guest whose rules are not proved in force and cannot be
+// written now: its drop needs no mark, no policy and no reading of the host's networks, and runs
+// past a caller's cancellation, bounded. The live entry owns it, so its detach takes it off, and
+// the next sweep that can write the guest's rules puts them back over it.
+func (h *Host) closeLive(ctx context.Context, a *attached, why error) {
+	a.applied, a.closedByUs = "", true
+
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeLostBound)
+	defer cancel()
+
+	if _, err := h.nft(closeCtx, baseScript()+closedScript(a.Key, a.Interface, a.Kind), "-f", "-"); err != nil {
+		h.log.Error("a running workspace's rules are not proved in force and could not be written, nor could it be "+
+			"closed; this is tried again at the next sweep", "guest", a.Key, "error", errors.Join(why, err))
+
+		return
+	}
+
+	h.log.Error("a running workspace's rules are not proved in force and could not be written, so it is closed "+
+		"until they can be; this is tried again at the next sweep", "guest", a.Key, "error", why)
+}
+
+// rewrite writes a running public guest's rules again from the host's networks as they are
+// now. A failure leaves the rules it had, which keep out the networks they were written for,
+// and is tried again at the next sweep.
+func (h *Host) rewrite(ctx context.Context, a *attached, local hostNets) {
+	if err := h.install(ctx, a, a.binding(local)); err != nil {
+		h.log.Error("this host's networks changed, and a public guest's rules could not be written again for "+
+			"them; this is tried again at the next sweep", "guest", a.Key, "error", err)
+
+		return
+	}
+
+	h.log.Info("this host's networks changed, and a public guest's rules were written again for them",
+		"guest", a.Key)
 }
 
 // checkGuard is checkStorageGuard with the node's guest networks read from its
@@ -1165,6 +1383,25 @@ func policyOf(file attachmentFile) (*Policy, error) {
 	}
 
 	p, err := Compile(file.Allow)
+	if file.Public {
+		p, err = Public(), nil
+	}
+
+	if err == nil && len(file.Deny) > 0 {
+		deny := make([]netip.Prefix, 0, len(file.Deny))
+
+		for _, raw := range file.Deny {
+			pr, perr := netip.ParsePrefix(raw)
+			if perr != nil {
+				return nil, fmt.Errorf("egress: the recorded deny list's %q is not a prefix", raw)
+			}
+
+			deny = append(deny, pr)
+		}
+
+		p, err = p.WithDeny(deny)
+	}
+
 	if err != nil || len(file.Storage) == 0 {
 		return p, err
 	}
@@ -1268,25 +1505,31 @@ func (h *Host) readRules(ctx context.Context) (heldRules, error) {
 // them. A set that went with them is empty again, so what its names admitted must be asked
 // for again, which closes rather than opens. THE JOB'S REPORT SAYS SO FIRST: this has found
 // it ran open, whether or not the repair works.
-func (h *Host) reinstall(ctx context.Context, a *attached) {
-	h.log.Error("a running guest has lost its network rules, so a listed one has been running open and an open "+
-		"routed one resolving nothing; they are being put back. Something other than billet removed them: `nft "+
-		"flush ruleset`, or a firewall service that does", "guest", a.Key, "listed", a.listed)
+func (h *Host) reinstall(ctx context.Context, a *attached, local hostNets) {
+	// RULES THIS PROCESS CLOSED ARE PUT BACK AS THEY WERE MEANT, never as rules something else
+	// removed: the guest was closed, not open, meanwhile.
+	if !a.closedByUs {
+		h.log.Error("a running guest has lost its network rules, so a listed one has been running open and an "+
+			"open routed one resolving nothing; they are being put back. Something other than billet removed "+
+			"them: `nft flush ruleset`, or a firewall service that does", "guest", a.Key, "listed", a.listed)
 
-	a.rec.incomplete()
+		a.rec.incomplete()
+	}
 
 	if !a.storageOff {
 		a.storageOff = !h.storageHolds(ctx, a.Key, a.Kind, a.policy.Storage(), a.gateway.Masked())
 	}
 
-	// READ NOW: a guest on the other bridge reaches the node's cache across the host, on an
-	// address that may have changed since it was launched.
-	local, err := h.locals()
-	if err == nil {
-		_, err = h.nft(ctx, baseScript()+attachScript(a.binding(local)), "-f", "-")
-	}
+	// THE SWEEP'S OWN READ, never read again: a guest on the other bridge reaches the node's cache
+	// across the host, on an address that may have changed since it was launched. A listed
+	// workspace whose rules cannot be written is closed until they can be.
+	if err := h.install(ctx, a, a.binding(local)); err != nil {
+		if a.listed && a.Kind == Routed {
+			h.closeLive(ctx, a, err)
 
-	if err != nil {
+			return
+		}
+
 		h.log.Error("could not put a running guest's network rules back, so it is still running open",
 			"guest", a.Key, "error", err)
 
@@ -1844,12 +2087,37 @@ func (h *Host) attach(ctx context.Context, a Attachment, p *Policy, reserved uin
 	}
 
 	// A LIST NEEDS THEM, or a guest on the other bridge loses the node's caches; an
-	// open guest's chain judges nothing and never reads them.
-	var local []netip.Addr
+	// open guest's chain judges nothing and never reads them. A PUBLIC GUEST IS A
+	// WORKSPACE'S ALONE: a tier's bridge guest has no rules keeping it from the internal
+	// ranges but the role's guard, which every public range would be read past.
+	var local hostNets
 
+	if p.IsPublic() && a.Kind != Routed {
+		return fmt.Errorf("egress: %s is a %s guest, and only a workspace's egress is every public destination",
+			a.Key, a.Kind)
+	}
+
+	if len(p.Deny()) > 0 && a.Kind != Routed {
+		return fmt.Errorf("egress: %s is a %s guest, and a deny list is a workspace's", a.Key, a.Kind)
+	}
+
+	// A WORKSPACE'S RANGES ARE MADE BEFORE ANYTHING IS INSTALLED: ones that cannot be are
+	// could-not-tell, and refuse the attach rather than leave its LAN or deny list unrefused.
 	if p.Listed() {
-		if local, err = h.locals(); err != nil {
+		if local, err = h.networksFor(a.Kind); err != nil {
 			return err
+		}
+
+		if a.Kind == Routed {
+			if _, err := workspacenet.RefusedRanges(local.onLink(), p.Deny()); err != nil {
+				return err
+			}
+		}
+
+		if p.IsPublic() {
+			if _, err := workspacenet.PublicRanges(local.onLink()); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1905,7 +2173,7 @@ func (h *Host) attach(ctx context.Context, a Attachment, p *Policy, reserved uin
 	b := guest.binding(local)
 	b.fresh = !restoring
 
-	if _, err := h.nft(ctx, baseScript()+attachScript(b), "-f", "-"); err != nil {
+	if err := h.install(ctx, guest, b); err != nil {
 		err = fmt.Errorf("egress: install the rules of %s: %w", a.Key, err)
 
 		if settleErr := h.settleFailedInstall(ctx, guest, restoring); settleErr != nil {
@@ -2421,12 +2689,19 @@ func (h *Host) forgetFlows(a *attached) {
 func (h *Host) quarantine(ctx context.Context, a *attached) {
 	script := baseScript()
 
-	if !validMark(a.mark) {
-		script += closedScript(a.Key, a.Interface, a.Kind)
-
+	if !validMark(a.mark) || a.closeWhole {
+		// A MARK THAT CANNOT BE TAKEN STILL CLOSES THE GUEST: its drop needs none, and goes in on
+		// its own rather than leave the rules it had in force.
 		if !h.ensureMark(a) {
+			if _, err := h.nft(ctx, script+closedScript(a.Key, a.Interface, a.Kind), "-f", "-"); err != nil {
+				h.log.Error("could not close a guest this process cannot serve, so the rules it had stay in force",
+					"guest", a.Key, "error", err)
+			}
+
 			return
 		}
+
+		script += closedScript(a.Key, a.Interface, a.Kind)
 	}
 
 	if _, err := h.nft(ctx, script+quarantineScript(a.Key, a.mark), "-f", "-"); err != nil {
@@ -2649,8 +2924,11 @@ func (h *Host) reconcileOne(ctx context.Context, a *attached, running bool) {
 		own, ownErr := h.recordOf(a.Key)
 
 		if h.takeFound(a) {
+			// A WORKSPACE WHOSE RECORD IS GONE MAY BE A PUBLIC ONE, whose rules reach every public
+			// address: closed whole.
 			h.mu.Lock()
 			a.listed, a.rec, a.unproved = true, newRecorder(true, true), ownErr != nil || !own
+			a.closeWhole = a.Kind == Routed
 			h.live[a.Key] = a
 
 			for _, iface := range a.interfaces() {
@@ -2689,6 +2967,9 @@ func (h *Host) reconcileOne(ctx context.Context, a *attached, running bool) {
 
 		a.unknown = true
 
+		// A WORKSPACE OR BROWSER SESSION IS CLOSED WHOLE: nothing says it is not a public one.
+		a.closeWhole = a.Kind == Routed
+
 		h.quarantine(ctx, a)
 	}
 }
@@ -2723,8 +3004,12 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 			"guest", a.Key, "error", err)
 
 		// ITS REPORT SAYS WHAT ITS FILE DOES, open or listed, and that it is not the whole story.
+		// A LISTED WORKSPACE, AND A PUBLIC GUEST, IS CLOSED WHOLE: its rules refuse the host's
+		// networks as they were and a public one reaches every public address by its literal
+		// one, and a process that cannot serve it cannot write them again when they change.
 		h.mu.Lock()
 		a.listed, a.judged = file.Listed, true
+		a.closeWhole = file.Public || (file.Listed && (a.Kind == Routed || file.Kind == Routed))
 		if a.rec == nil {
 			a.rec = newRecorder(file.Listed, true)
 		}
@@ -2753,6 +3038,17 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 	also := slices.DeleteFunc(a.interfaces(), func(iface string) bool { return iface == attachment.Interface })
 	attachment.Kind = a.Kind
 
+	// A WORKSPACE'S RECORD FOUND ON ANOTHER DISPATCH IS NEVER SERVED THERE: a bridge guest's rules
+	// carry none of a workspace's refusal, its deny list or its level. Only a state billet never
+	// writes puts one there, so it is refused before anything is written, its record kept as it
+	// was, and the dispatch found quarantined.
+	if file.Kind == Routed && attachment.Kind != Routed {
+		fail("serve", fmt.Errorf("egress: %s is recorded as a workspace and dispatched as a %s guest", a.Key,
+			attachment.Kind))
+
+		return
+	}
+
 	gateway, err := h.gatewayOf(attachment)
 	if err != nil {
 		fail("find the gateway of", err)
@@ -2761,10 +3057,10 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 	}
 
 	// A LIST NEEDS THEM, as an attach's does; an open guest's chain never reads them.
-	var local []netip.Addr
+	var local hostNets
 
 	if file.Listed {
-		if local, err = h.locals(); err != nil {
+		if local, err = h.networksFor(attachment.Kind); err != nil {
 			fail("read the host's addresses for", err)
 
 			return
@@ -2797,7 +3093,7 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 		return
 	}
 
-	if _, err := h.nft(ctx, baseScript()+attachScript(guest.binding(local)), "-f", "-"); err != nil {
+	if err := h.install(ctx, guest, guest.binding(local)); err != nil {
 		guest.fwd.stop()
 		fail("install the rules of", err)
 
@@ -2898,6 +3194,11 @@ type attachmentFile struct {
 	// on it. Schema 2; a schema 1 file names neither.
 	Gateway  string `json:"gateway,omitempty"`
 	Upstream string `json:"upstream,omitempty"`
+	// Public is a workspace whose egress is every public destination (#1320): listed,
+	// with no list of its own. Deny is the operator's deny list a workspace refuses. Schema
+	// 3 alone, written for a guest with either.
+	Public bool     `json:"public,omitempty"`
+	Deny   []string `json:"deny,omitempty"`
 }
 
 // attachment is what the file says the guest was attached as. A gateway or an
@@ -2932,7 +3233,12 @@ func (f attachmentFile) attachment() (Attachment, error) {
 func (h *Host) writeFile(a Attachment, p *Policy, mark uint32) error {
 	file := attachmentFile{
 		Schema: recordSchema, Key: a.Key, Interface: a.Interface, Kind: a.Kind, Network: a.Network,
-		Listed: p.Listed(), Allow: p.allow, Storage: prefixStrings(p.Storage()), Mark: mark,
+		Listed: p.Listed(), Allow: p.allow, Storage: prefixStrings(p.Storage()), Mark: mark, Public: p.IsPublic(),
+		Deny: prefixStrings(p.Deny()),
+	}
+
+	if len(file.Deny) == 0 {
+		file.Deny = nil
 	}
 
 	if a.Gateway.IsValid() {
@@ -2945,8 +3251,11 @@ func (h *Host) writeFile(a Attachment, p *Policy, mark uint32) error {
 
 	// A GUEST THAT NEEDS NEITHER IS WRITTEN AS SCHEMA 1, which is all it is: a node rolled
 	// back to a billet that reads only schema 1 then still serves every bridge guest this
-	// one attached, rather than sending their DNS nowhere.
-	if file.Gateway == "" && file.Upstream == "" {
+	// one attached, rather than sending their DNS nowhere. A PUBLIC GUEST IS SCHEMA 3.
+	switch {
+	case file.Public || len(file.Deny) > 0:
+		file.Schema = publicSchema
+	case file.Gateway == "" && file.Upstream == "":
 		file.Schema = 1
 	}
 
@@ -3007,8 +3316,10 @@ func parseRecord(data []byte, key string) (attachmentFile, error) {
 	}
 
 	// SCHEMA 1 STILL READS: it is schema 2 without a gateway or an upstream of its own,
-	// which is every guest an earlier billet attached.
-	if (file.Schema != recordSchema && file.Schema != 1) || file.Key != key {
+	// which is every guest an earlier billet attached. SCHEMA 3 IS A PUBLIC GUEST'S, and
+	// only its: public on another schema, or schema 3 without it, is a file this cannot read
+	// as it says.
+	if (file.Schema != recordSchema && file.Schema != 1 && file.Schema != publicSchema) || file.Key != key {
 		return attachmentFile{}, fmt.Errorf("egress: the policy file of %s is schema %d for %q", key, file.Schema,
 			file.Key)
 	}
@@ -3020,7 +3331,82 @@ func parseRecord(data []byte, key string) (attachmentFile, error) {
 			"upstream", key)
 	}
 
+	// SCHEMA 3 IS READ STRICTLY: it is this billet's alone, so a field it does not have, one named
+	// twice or one spelled otherwise than it is written is a file this cannot read as it says.
+	if file.Schema == publicSchema {
+		if err := exactKeys(data, attachmentFile{}); err != nil {
+			return attachmentFile{}, fmt.Errorf("egress: read the policy of %s: %w", key, err)
+		}
+	}
+
+	if (file.Schema == publicSchema) != (file.Public || len(file.Deny) > 0) {
+		return attachmentFile{}, fmt.Errorf("egress: the policy file of %s is schema %d, public %t, with %d "+
+			"denied networks", key, file.Schema, file.Public, len(file.Deny))
+	}
+
+	if len(file.Deny) > 0 && (!file.Listed || file.Kind != Routed || len(file.Deny) > MaxDeny) {
+		return attachmentFile{}, fmt.Errorf("egress: the policy file of %s names a deny list and is not a listed "+
+			"workspace's, or names more than %d", key, MaxDeny)
+	}
+
+	if file.Public && (!file.Listed || len(file.Allow) > 0 || file.Kind != Routed) {
+		return attachmentFile{}, fmt.Errorf("egress: the policy file of %s is public and names a list, is not "+
+			"listed, or is not a workspace's", key)
+	}
+
 	return file, nil
+}
+
+// exactKeys refuses a JSON object whose keys are not each one of v's fields' names, exactly as
+// its json tags spell them, once: encoding/json takes a key in any case, and the last of two.
+func exactKeys(data []byte, v any) error {
+	allowed := map[string]bool{}
+
+	t := reflect.TypeOf(v)
+	for i := range t.NumField() {
+		if name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ","); name != "" && name != "-" {
+			allowed[name] = true
+		}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(data))
+
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return errors.New("egress: a record that is not an object")
+	}
+
+	seen := map[string]bool{}
+
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+
+		name, ok := tok.(string)
+		if !ok || !allowed[name] {
+			return fmt.Errorf("egress: a record names a field %q it does not have", fmt.Sprint(tok))
+		}
+
+		if seen[name] {
+			return fmt.Errorf("egress: a record names %q twice", name)
+		}
+
+		seen[name] = true
+
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return err
+		}
+
+		// NULL IS NEVER WRITTEN, every field being left out when empty: one that says null says
+		// nothing billet wrote, a deny list's erasure among what it could mean.
+		if string(value) == "null" {
+			return fmt.Errorf("egress: a record names %q as null", name)
+		}
+	}
+
+	return nil
 }
 
 func (h *Host) removeFile(key string) {

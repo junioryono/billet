@@ -170,4 +170,21 @@ func TestShowReadsTheAgentsHostsAsTheStartDoes(t *testing.T) {
 		lines[0] != "refused: its next start would be refused: server.workspaces.network names no egress list" {
 		t.Errorf("a configuration with no workspaces' network is shown as %q", lines)
 	}
+
+	// A FULL WORKSPACE IS JUDGED BY THE CONFIGURATION'S LEVEL (#1320): covered by a full one,
+	// its agents reached through its egress, and refused by a limited one it reaches further than.
+	full := ws
+	full.Network = `{"allow":[],"preview_ports":[],"level":"full"}`
+	fullCeiling := &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}, Level: config.EgressFull}
+
+	if want := []string{"claude-code: reached through its full egress", "codex: reached through its full egress"}; !slices.Equal(agentHostsOf(ctx, a, full, fullCeiling), want) {
+		t.Errorf("a full workspace under a full configuration is shown as %q, want %q",
+			agentHostsOf(ctx, a, full, fullCeiling), want)
+	}
+
+	if lines := agentHostsOf(ctx, a, full, configured); len(lines) != 1 ||
+		!strings.Contains(lines[0], "its recorded network is wider than server.workspaces.network now") ||
+		!strings.Contains(lines[0], "level full reaches further than") {
+		t.Errorf("a full workspace under a limited configuration is shown as %q", lines)
+	}
 }

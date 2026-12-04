@@ -265,7 +265,8 @@ func aHost(t *testing.T, f *fakeNft, opts ...Option) *Host {
 
 	h := NewHost(stateDir, slog.Default(), append(opts, WithRunner(f.run),
 		WithGateway(func(string) (netip.Prefix, error) { return netip.MustParsePrefix("127.0.0.1/8"), nil }),
-		WithLocalAddresses(func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("10.9.0.5")}, nil }),
+		WithLocalAddresses(func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix("10.9.0.5/24")}, nil }),
+		WithLinkRoutes(func() ([]netip.Prefix, error) { return nil, nil }),
 		WithConnectionForget(func(mark uint32) error {
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -490,8 +491,8 @@ func TestAListedGuestsRulesAreInTheOrderThePolicyNeeds(t *testing.T) {
 	s := attachScript(binding{
 		key: guestKey, iface: guestTap, kind: BridgePort, gateway: netip.MustParsePrefix("172.20.0.1/24"),
 		mark: 0xb1e70007, port: 42751, listed: true, prefixes: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")},
-		local: []netip.Addr{
-			netip.MustParseAddr("172.20.0.1"), netip.MustParseAddr("172.20.1.1"), netip.MustParseAddr("10.0.0.5"),
+		local: []netip.Prefix{
+			netip.MustParsePrefix("172.20.0.1/24"), netip.MustParsePrefix("172.20.1.1/24"), netip.MustParsePrefix("10.0.0.5/24"),
 		},
 	})
 
@@ -579,7 +580,7 @@ func TestARoutedGuestIsTheSamePolicyOnAnotherHook(t *testing.T) {
 	s := attachScript(binding{
 		key: guestKey, iface: "veth7", kind: Routed, gateway: netip.MustParsePrefix("172.21.0.1/30"),
 		mark: 0xb1e70007, port: 42751, listed: true,
-		local: []netip.Addr{netip.MustParseAddr("172.21.0.1"), netip.MustParseAddr("10.0.0.5")},
+		local: []netip.Prefix{netip.MustParsePrefix("172.21.0.1/24"), netip.MustParsePrefix("10.0.0.5/24")},
 	})
 
 	for _, want := range []string{
@@ -1976,7 +1977,7 @@ func TestRulesThatCouldNotBeReadAreLeftAlone(t *testing.T) {
 func guestRules(mark uint32) binding {
 	return binding{
 		key: guestKey, iface: guestTap, kind: BridgePort, gateway: netip.MustParsePrefix("127.0.0.1/8"), mark: mark,
-		port: 1, listed: true, local: []netip.Addr{netip.MustParseAddr("10.9.0.5")},
+		port: 1, listed: true, local: []netip.Prefix{netip.MustParsePrefix("10.9.0.5/24")},
 	}
 }
 
@@ -2608,7 +2609,7 @@ func TestAFailedAdoptionUnderANewMarkClosesTheGuest(t *testing.T) {
 	h := aHost(t, f)
 	keepFile(t, h, aGuest(), listed(t, "example.com"))
 	h.Prepare(t.Context())
-	h.locals = func() ([]netip.Addr, error) { return nil, errors.New("no addresses") }
+	h.locals = func() ([]netip.Prefix, error) { return nil, errors.New("no addresses") }
 	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
 
 	script := scriptWith(t, f, "add rule ip billet_egress_nat dns_"+guestKey+" drop")
@@ -3014,7 +3015,7 @@ func TestARoutedGuestsStorageComesAheadOfItsRefusals(t *testing.T) {
 		key: guestKey, iface: "bw-7", kind: Routed, gateway: netip.MustParsePrefix("10.77.0.29/30"),
 		mark: 0xb1e70007, port: 42751, listed: true,
 		storage: []netip.Prefix{netip.MustParsePrefix("192.168.40.0/24")},
-		local:   []netip.Addr{netip.MustParseAddr("10.77.0.29"), netip.MustParseAddr("192.0.2.5")},
+		local:   []netip.Prefix{netip.MustParsePrefix("10.77.0.29/24"), netip.MustParsePrefix("192.0.2.5/24")},
 	}
 
 	s := attachScript(b)
