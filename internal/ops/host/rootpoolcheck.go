@@ -159,9 +159,12 @@ func reportRootDiskFallback(ctx context.Context, env cli.Env, stateDir string) {
 func reportWaitingDiscards(ctx context.Context, env cli.Env, stateDir string, configured bool) {
 	waiting, live, err := thinroot.Waiting(ctx, stateDir)
 
-	// A NODE WITHOUT A POOL WHOSE STATE DIRECTORY IS NOT MADE YET recorded nothing there.
+	// A NODE WITHOUT A POOL WHOSE STATE DIRECTORY IS NOT MADE YET recorded nothing there:
+	// only the directory's own entry positively absent, never a link to nothing.
 	if !configured && errors.Is(err, fs.ErrNotExist) {
-		return
+		if _, lstatErr := os.Lstat(stateDir); errors.Is(lstatErr, fs.ErrNotExist) {
+			return
+		}
 	}
 
 	if err != nil {

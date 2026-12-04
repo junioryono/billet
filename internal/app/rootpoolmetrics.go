@@ -27,10 +27,48 @@ var rootPoolFamilies = []metrics.Family{
 }
 
 // poolStatus reads a pool's status without committing it, once its table proves it
-// over the configured devices.
+// over the configured devices, or a volume the node records proves it the pool under
+// that volume.
 type poolStatus interface {
 	Active(ctx context.Context) (bool, error)
 	Observe(ctx context.Context) (thinpool.Status, error)
+	HoldsARecordedVolume(ctx context.Context) (bool, error)
+}
+
+// recordedPool is the configured pool, with the registry under the node's state
+// directory to prove it by.
+type recordedPool struct {
+	*thinpool.Pool
+	dir string
+}
+
+// HoldsARecordedVolume says whether the pool holds a volume the registry records and
+// has not discarded, by the volume's own table; a registry that cannot be read, or a
+// table that cannot, is an error unless another volume proves it.
+func (p recordedPool) HoldsARecordedVolume(ctx context.Context) (bool, error) {
+	volumes, err := thinroot.Recorded(ctx, p.dir)
+	if err != nil {
+		return false, err
+	}
+
+	var failures []error
+
+	for _, v := range volumes {
+		if v.Discarded {
+			continue
+		}
+
+		held, err := p.Holds(ctx, v.ID, v.Name)
+		if held {
+			return true, nil
+		}
+
+		if err != nil {
+			failures = append(failures, err)
+		}
+	}
+
+	return false, errors.Join(failures...)
 }
 
 // RootPoolMetrics is the node's root pool as gauges, read at every scrape. A node
@@ -48,9 +86,13 @@ func (n *Node) RootPoolMetrics() MetricsSource {
 			}
 
 			rp := cfg.Node.Firecracker.RootPool
-			pool, err := thinpool.New(thinpool.PoolName, rp.Metadata, rp.Data, thinpool.Exec)
 
-			return pool, true, err
+			pool, err := thinpool.New(thinpool.PoolName, rp.Metadata, rp.Data, thinpool.Exec)
+			if err != nil {
+				return nil, true, err
+			}
+
+			return recordedPool{Pool: pool, dir: cfg.Node.StateDir}, true, nil
 		}),
 	}
 }
@@ -65,8 +107,9 @@ func rootPoolSnapshot(open func() (poolStatus, bool, error)) func(context.Contex
 
 		// A POOL OF ITS NAME OVER OTHER DEVICES IS NOT THIS NODE'S, and its counters
 		// are not reported as this node's; none active reports none. One whose
-		// devices cannot be read (a dead drive's links are gone) is still read: its
-		// failure is the state worth seeing.
+		// devices cannot be read (a dead drive's links are gone) is read only once a
+		// volume the node records proves it the pool under that volume: its failure is
+		// the state worth seeing, and a pool nothing proves is could not tell.
 		active, err := pool.Active(ctx)
 		if errors.Is(err, thinpool.ErrOtherDevices) {
 			return nil, err
@@ -74,6 +117,13 @@ func rootPoolSnapshot(open func() (poolStatus, bool, error)) func(context.Contex
 
 		if err == nil && !active {
 			return metrics.Snapshot{}, nil
+		}
+
+		if err != nil {
+			held, holdsErr := pool.HoldsARecordedVolume(ctx)
+			if holdsErr != nil || !held {
+				return nil, errors.Join(err, holdsErr)
+			}
 		}
 
 		status, err := pool.Observe(ctx)

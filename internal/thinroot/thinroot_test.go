@@ -400,9 +400,9 @@ func (h *harness) newDisk() *Disk {
 		h.t.Fatal(err)
 	}
 
-	// THE TESTS DRIVE THE PURGE THEMSELVES, so a kick starts no worker; and the host's
-	// IO pressure paces none of them.
-	disk.kicks = nil
+	// THE TESTS DRIVE THE PURGE THEMSELVES, so a discard starts none; and the host's IO
+	// pressure paces none of them.
+	disk.autoPurge = false
 	disk.ioPressure = nil
 
 	return disk
@@ -424,7 +424,7 @@ func (h *harness) degraded(t *testing.T, reopen func(context.Context) (*thinpool
 		t.Fatal(err)
 	}
 
-	disk.kicks = nil
+	disk.autoPurge = false
 	disk.ioPressure = nil
 
 	return disk
@@ -2240,13 +2240,99 @@ func TestWaitingMakesNothing(t *testing.T) {
 	}
 }
 
-// A DISCARD WAKES THE DISK'S OWN PURGE OF THE POOL'S VOLUMES, so the blocks of a guest
-// that has gone come back without waiting for the node's next sweep.
-func TestADiscardWakesThePurgeOfThePoolsVolumes(t *testing.T) {
+// A DISCARD STARTS A PURGE OF THE POOL'S VOLUMES OFF ITS CALLER'S PATH, so the blocks
+// of a guest that has gone come back without waiting for the node's next sweep: the
+// discard returns while the purge it started is still trimming, a purge asked for
+// meanwhile returns at once and makes that pass go round again, and nothing of it is
+// left running once it is done.
+func TestADiscardStartsAPurgeOffItsCallersPath(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	h.disk.kicks = make(chan struct{}, 1)
+	h.disk.autoPurge = true
+
+	for _, name := range []string{nameA, nameB} {
+		if _, err := h.disk.CloneRootRecording(t.Context(), generation, name, 0, h.recorder(name)); err != nil {
+			t.Fatal(err)
+		}
+
+		if v, ok := h.registry().Lookup(name); !ok || v.ID == 0 {
+			t.Fatalf("%s was not made on the pool: %+v", name, v)
+		}
+	}
+
+	trimming := make(chan struct{})
+	release := make(chan struct{})
+
+	var once sync.Once
+
+	// HELD IN ITS WAIT FOR QUIET IO, which holds no lock, before its first chunk.
+	h.disk.ioPressure = func() (float64, bool) { return 50, true }
+	h.disk.pause = func(context.Context, time.Duration) bool {
+		once.Do(func() {
+			close(trimming)
+			<-release
+		})
+
+		return true
+	}
+
+	discarded := make(chan error, 1)
+
+	go func() { discarded <- h.disk.DiscardRoot(t.Context(), nameA) }()
+
+	select {
+	case err := <-discarded:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("the discard waited for the purge it started")
+	}
+
+	select {
+	case <-trimming:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("the discard started no purge")
+	}
+
+	// WHILE THE PASS IS HELD BEFORE ITS TRIM, which knew only nameA: a second discard's
+	// purge and the sweep's return at once, and the pass goes round again for nameB.
+	if err := h.disk.DiscardRoot(t.Context(), nameB); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+
+	if removed, err := h.disk.purgeVolumes(t.Context()); removed != 0 || err != nil {
+		close(release)
+		t.Fatalf("a purge asked while one ran removed %d (%v) itself", removed, err)
+	}
+
+	close(release)
+	h.disk.passes.Wait()
+
+	for _, name := range []string{nameA, nameB} {
+		if _, recorded := h.registry().Lookup(name); recorded {
+			t.Errorf("%s is still recorded once the purge it was discarded into is done", name)
+		}
+	}
+
+	h.host.mu.Lock()
+	defer h.host.mu.Unlock()
+
+	if len(h.host.ids) != 0 {
+		t.Errorf("the pool still holds ids %v", h.host.ids)
+	}
+}
+
+// ANOTHER PROCESS'S PURGE IS LEFT TO IT: while the purge lock is held elsewhere, a
+// purge removes nothing of the pool's, and takes it once it is free.
+func TestAPurgeAnotherProcessHoldsIsLeftToIt(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
 
 	if _, err := h.disk.CloneRootRecording(t.Context(), generation, nameA, 0, h.recorder(nameA)); err != nil {
 		t.Fatal(err)
@@ -2256,22 +2342,29 @@ func TestADiscardWakesThePurgeOfThePoolsVolumes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		h.host.mu.Lock()
-		left := len(h.host.ids)
-		h.host.mu.Unlock()
+	other, err := os.OpenFile(filepath.Join(h.dir, purgeLockFile), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-		// THE WORKER'S LAST STEP is the origin's release, after which it writes nothing.
-		if _, recorded := h.registry().Lookup(nameA); left == 0 && !recorded && len(h.registry().Origins()) == 0 {
-			return
-		}
+	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
 
-		if time.Now().After(deadline) {
-			t.Fatalf("the discarded volume was not removed without a sweep: %d ids left", left)
-		}
+	if removed, err := h.disk.purgeVolumes(t.Context()); removed != 0 || err != nil {
+		t.Fatalf("a purge removed %d (%v) while another process held the purge", removed, err)
+	}
 
-		time.Sleep(10 * time.Millisecond)
+	if _, recorded := h.registry().Lookup(nameA); !recorded {
+		t.Fatal("the volume was removed while another process held the purge")
+	}
+
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if removed, err := h.disk.purgeVolumes(t.Context()); removed != 1 || err != nil {
+		t.Fatalf("a purge removed %d (%v) once the purge lock was free, want 1", removed, err)
 	}
 }
 
@@ -2290,11 +2383,13 @@ func TestThePoolsVolumesArePurgedBeforeTheStoresTrash(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var waited bool
+	var purges, waited int
 
 	h.store.onPurge = func() {
+		purges++
+
 		if _, recorded := h.registry().Lookup(nameA); recorded {
-			waited = true
+			waited++
 		}
 	}
 
@@ -2302,8 +2397,9 @@ func TestThePoolsVolumesArePurgedBeforeTheStoresTrash(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if waited {
-		t.Error("the store's trash was purged while the pool's discarded volume waited behind it")
+	if purges != 1 || waited != 0 {
+		t.Errorf("the store's trash was purged %d times, %d of them while the pool's discarded volume waited "+
+			"behind it; want once, after it", purges, waited)
 	}
 }
 
@@ -2319,11 +2415,16 @@ func TestATrimYieldsToAHostStarvedForIO(t *testing.T) {
 		known    bool
 		capacity config.ByteSize
 		capped   bool
+		// short is a pool read past its fill limit; gone is a volume whose device went
+		// before the purge (another process's purge, or a reboot).
+		short, gone bool
 	}{
 		"busy, a volume":            {pressure: 40, known: true},
 		"busy, a pass past its cap": {pressure: 40, known: true, capacity: config.ByteSize(40 * thinpool.DiscardChunk), capped: true},
 		"quiet":                     {pressure: 2, known: true},
 		"pressure unreadable":       {pressure: 99},
+		"busy, the pool short":      {pressure: 40, known: true, short: true},
+		"busy, the volume gone":     {pressure: 40, known: true, gone: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -2336,6 +2437,17 @@ func TestATrimYieldsToAHostStarvedForIO(t *testing.T) {
 
 			if err := h.disk.DiscardRoot(t.Context(), nameA); err != nil {
 				t.Fatal(err)
+			}
+
+			if tc.short {
+				h.host.status = "0 2097152 thin-pool 1 10/4096 15000000/16384000 - rw discard_passdown " +
+					"error_if_no_space - 1024"
+			}
+
+			if tc.gone {
+				h.host.mu.Lock()
+				delete(h.host.devices, nameA)
+				h.host.mu.Unlock()
 			}
 
 			var waited time.Duration
@@ -2352,12 +2464,20 @@ func TestATrimYieldsToAHostStarvedForIO(t *testing.T) {
 			}
 
 			chunks := time.Duration(len(h.host.trims))
+			if tc.gone {
+				if chunks != 0 || waited != 0 {
+					t.Errorf("a volume with no device waited %s and was trimmed %d times", waited, chunks)
+				}
+
+				return
+			}
+
 			if chunks == 0 {
 				t.Fatal("the purge trimmed nothing")
 			}
 
 			want := time.Duration(0)
-			if tc.known && tc.pressure >= trimPressureLimit {
+			if tc.known && tc.pressure >= trimPressureLimit && !tc.short {
 				want = min(chunks*trimQuietMax, trimYieldMax)
 			}
 

@@ -83,10 +83,16 @@ type Disk struct {
 	reopenMu    sync.Mutex
 	reopened    time.Time
 
-	// kicks wakes the disk's purge worker, started at the first kick; nil makes none,
-	// as a test that drives the purge itself wants.
-	kicks      chan struct{}
-	workerOnce sync.Once
+	// autoPurge makes a discard start a purge of the pool's volumes off its caller's
+	// path; false starts none, as a test that drives the purge itself wants. One pass
+	// runs at a time in this process (passRunning, under passMu), and one asked for
+	// while it runs makes it go round again (passAgain). passes counts the purges a
+	// discard started that have not returned.
+	autoPurge   bool
+	passMu      sync.Mutex
+	passRunning bool
+	passAgain   bool
+	passes      sync.WaitGroup
 
 	// ioPressure reads the host's IO `full avg10`, false when it cannot be read; nil
 	// paces nothing. pause waits d or until ctx ends, answering whether it waited.
@@ -113,6 +119,15 @@ const (
 	trimBound = 2 * time.Minute
 	trimYield = 50 * time.Millisecond
 )
+
+// removeBound bounds one discarded volume's removal: its device's and its id's.
+const removeBound = 2 * time.Minute
+
+// purgeLockFile is held by the one process purging the pool's volumes, apart from the
+// volumes' lock so a launch still takes that between two chunks; a node has two
+// processes during a handover, and two purges would trim one volume twice and leave
+// a launch fewer moments to take the volumes' lock.
+const purgeLockFile = "thin-purge.lock"
 
 // New makes a Disk of pool's volumes over store's origins, recording them under
 // dir (node.state_dir), its origins named under prefix (ceph.OriginPrefixFor of the
@@ -178,7 +193,7 @@ func newDisk(log *slog.Logger, store Store, dir, prefix string, fillLimitPercent
 	}
 
 	return &Disk{log: log, store: store, dir: dir, prefix: prefix, fillLimit: float64(fillLimitPercent) / 100,
-		kicks: make(chan struct{}, 1), ioPressure: func() (float64, bool) { return psi.ReadFull(psi.IOPath) },
+		autoPurge: true, ioPressure: func() (float64, bool) { return psi.ReadFull(psi.IOPath) },
 		pause: pauseFor}, nil
 }
 
@@ -446,36 +461,29 @@ func (d *Disk) PurgeTrash(ctx context.Context) (int, error) {
 	return purged + removed, errors.Join(reopenErr, removeErr, err)
 }
 
-// kickPurge asks the disk's own purge worker to remove the discarded volumes now, off
-// the caller's path, so a guest's blocks come back to the pool once it is torn down
-// rather than at the node's next sweep; a kick while a purge runs asks for one more.
-// The sweep's PurgeTrash still runs, and the two never act on one volume at once
-// without the re-check under the lock that makes the second do nothing.
+// kickPurge starts a purge of the pool's volumes off the caller's path, so a guest's
+// blocks come back to the pool once it is torn down rather than at the node's next
+// sweep. It returns at once when a pass already runs, which goes round again for it;
+// nothing waits for more discards once the pass is done.
 //
-// THE WORKER OUTLIVES ITS FIRST CALLER, so it runs under that caller's context with
-// its cancellation taken off, its values kept.
+// DETACHED FROM ITS CALLER'S CANCELLATION, as the node's own purge is: the discard is
+// answered long before the purge ends. A pass that outlives its process's node is
+// held to the same locks as the next process's (the purge's and the volumes').
 func (d *Disk) kickPurge(ctx context.Context) {
-	if d.kicks == nil {
+	if !d.autoPurge {
 		return
 	}
 
-	d.workerOnce.Do(func() {
-		worker := context.WithoutCancel(ctx)
+	d.passes.Add(1)
 
-		go func() {
-			for range d.kicks {
-				if _, err := d.purgeVolumes(worker); err != nil {
-					d.log.Warn("could not remove the discarded root disks from the pool; the next purge retries",
-						"error", err)
-				}
-			}
-		}()
-	})
+	go func() {
+		defer d.passes.Done()
 
-	select {
-	case d.kicks <- struct{}{}:
-	default:
-	}
+		if _, err := d.purgeVolumes(context.WithoutCancel(ctx)); err != nil {
+			d.log.Warn("could not remove the discarded root disks from the pool; the next purge retries",
+				"error", err)
+		}
+	}()
 }
 
 // reopenIfDue proves and activates the pool of a disk without one, at most once a
@@ -537,7 +545,55 @@ func (d *Disk) reopenIfDue(ctx context.Context) error {
 // Nothing while the disk has no pool, whose volumes wait for it. A volume whose
 // removal fails stays recorded, for the next purge. Every chunk and every removal
 // judges the pool's guests first (beforeFreeing).
+//
+// ONE PASS AT A TIME: a purge asked for while this process's pass runs returns at once
+// and makes that pass go round again, and a pass another process holds the purge lock
+// for leaves the volumes to it.
 func (d *Disk) purgeVolumes(ctx context.Context) (int, error) {
+	d.passMu.Lock()
+	if d.passRunning {
+		d.passAgain = true
+		d.passMu.Unlock()
+
+		return 0, nil
+	}
+
+	d.passRunning = true
+	d.passMu.Unlock()
+
+	var (
+		removed  int
+		failures []error
+	)
+
+	for {
+		n, err := d.purgePass(ctx)
+		removed += n
+
+		if err != nil {
+			failures = append(failures, err)
+		}
+
+		d.passMu.Lock()
+		again := d.passAgain && ctx.Err() == nil
+		d.passAgain = false
+		d.passRunning = again
+		d.passMu.Unlock()
+
+		if !again {
+			return removed, errors.Join(failures...)
+		}
+	}
+}
+
+// purgePass is one pass of purgeVolumes, under the purge lock.
+func (d *Disk) purgePass(ctx context.Context) (int, error) {
+	release, held, err := d.tryPurgeLock()
+	if err != nil || !held {
+		return 0, err
+	}
+	defer release()
+
 	pool, discarded, err := d.discardedOnPool(ctx)
 	if err != nil || pool == nil || len(discarded) == 0 {
 		return 0, err
@@ -611,7 +667,19 @@ func (d *Disk) discardedOnPool(ctx context.Context) (*thinpool.Pool, []thinpool.
 // and stops no removal: it costs the drive's wear, never a guest's data.
 func (d *Disk) trim(ctx context.Context, pool *thinpool.Pool, v thinpool.Volume, budget *time.Duration) {
 	for offset := int64(0); ; {
-		d.waitForQuietIO(ctx, budget)
+		// STILL A VOLUME TO TRIM BEFORE ANY OF THE PASS'S YIELD IS SPENT ON IT: one another
+		// process purged, a launch replaced or a reboot unmapped costs no wait.
+		eligible, err := d.stillDiscarded(ctx, pool, v)
+		if err != nil || !eligible {
+			if err != nil {
+				d.log.Warn("could not tell whether a removed root disk's blocks are still to discard",
+					"volume", v.Name, "error", err)
+			}
+
+			return
+		}
+
+		d.waitForQuietIO(ctx, pool, budget)
 
 		next, done, err := d.trimChunk(ctx, pool, v, offset)
 		if err != nil {
@@ -648,7 +716,12 @@ const (
 
 // waitForQuietIO holds a chunk while the host is starved for IO, up to trimQuietMax
 // and while budget lasts, spending it.
-func (d *Disk) waitForQuietIO(ctx context.Context, budget *time.Duration) {
+//
+// NEVER WHILE THE POOL IS SHORT OF ROOM: a pool read past its fill limit or out of
+// space has guests that may run out of blocks to write, and the chunk is what gives
+// them some back. A pool that cannot be read paces as ever; the chunk judges it again
+// before its blocks go.
+func (d *Disk) waitForQuietIO(ctx context.Context, pool *thinpool.Pool, budget *time.Duration) {
 	if d.ioPressure == nil || d.pause == nil {
 		return
 	}
@@ -656,6 +729,11 @@ func (d *Disk) waitForQuietIO(ctx context.Context, budget *time.Duration) {
 	for waited := time.Duration(0); waited < trimQuietMax && *budget >= trimQuietPoll; waited += trimQuietPoll {
 		full, known := d.ioPressure()
 		if !known || full < trimPressureLimit {
+			return
+		}
+
+		if status, err := pool.Observe(ctx); err == nil &&
+			(status.OutOfSpace || status.DataFill() >= d.fillLimit || status.MetadataFill() >= d.fillLimit) {
 			return
 		}
 
@@ -697,6 +775,59 @@ func yield(ctx context.Context) bool {
 }
 
 // trimChunk is one chunk of trim, under the lock.
+// stillDiscarded answers, under the lock, whether the registry still names v discarded
+// on pool and its device is still the pool's volume of v's id.
+func (d *Disk) stillDiscarded(ctx context.Context, pool *thinpool.Pool, v thinpool.Volume) (bool, error) {
+	unlock, err := d.lock(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+
+	reg, err := thinpool.OpenRegistry(d.dir)
+	if err != nil {
+		return false, err
+	}
+
+	if now, ok := reg.Lookup(v.Name); !ok || !now.Discarded || now.ID != v.ID || d.pool != pool {
+		return false, nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, trimBound)
+	defer cancel()
+
+	return pool.Holds(ctx, v.ID, v.Name)
+}
+
+// tryPurgeLock takes the purge lock if no other process holds it, answering its
+// release and whether it was taken.
+func (d *Disk) tryPurgeLock() (func(), bool, error) {
+	f, err := os.OpenFile(filepath.Join(d.dir, purgeLockFile), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, false, fmt.Errorf("thinroot: open the purge lock: %w", err)
+	}
+
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+
+	switch {
+	case err == nil:
+		return func() {
+			if err := f.Close(); err != nil {
+				d.log.Warn("could not close the purge lock", "error", err)
+			}
+		}, true, nil
+	case errors.Is(err, syscall.EWOULDBLOCK):
+		return nil, false, f.Close()
+	default:
+		return nil, false, errors.Join(fmt.Errorf("thinroot: lock the purge: %w", err), f.Close())
+	}
+}
+
 func (d *Disk) trimChunk(
 	ctx context.Context, pool *thinpool.Pool, v thinpool.Volume, offset int64,
 ) (int64, bool, error) {
@@ -743,6 +874,9 @@ func (d *Disk) removeDiscarded(ctx context.Context, pool *thinpool.Pool, v thinp
 	if now, ok := reg.Lookup(v.Name); !ok || !now.Discarded || now.ID != v.ID || d.pool != pool {
 		return false, nil
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, removeBound)
+	defer cancel()
 
 	// THE POOL JUDGED RIGHT BEFORE THE ID, which holds the volume's blocks, goes.
 	judge := func() error { return d.beforeFreeing(ctx, pool, reg) }
@@ -1263,38 +1397,58 @@ const fallbackFile = "root-pool-fallback.json"
 // how many it holds not discarded; a lock it cannot take within lockWait or a
 // registry it cannot read is an error, never none.
 func Waiting(ctx context.Context, dir string) (int, int, error) {
+	volumes, err := Recorded(ctx, dir)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	var discarded, live int
+
+	for _, v := range volumes {
+		if v.Discarded {
+			discarded++
+		} else {
+			live++
+		}
+	}
+
+	return discarded, live, nil
+}
+
+// Recorded reads, as Waiting does, every volume the registry under dir holds.
+func Recorded(ctx context.Context, dir string) ([]thinpool.Volume, error) {
 	if !filepath.IsAbs(dir) {
-		return 0, 0, fmt.Errorf("thinroot: the state directory %q is not absolute", dir)
+		return nil, fmt.Errorf("thinroot: the state directory %q is not absolute", dir)
 	}
 
 	// A STATE DIRECTORY THAT CANNOT BE READ IS COULD NOT TELL, never a node holding
 	// nothing: every record under it would read as absent too.
 	info, err := os.Stat(dir)
 	if err != nil {
-		return 0, 0, fmt.Errorf("thinroot: the state directory %s cannot be read: %w", dir, err)
+		return nil, fmt.Errorf("thinroot: the state directory %s cannot be read: %w", dir, err)
 	}
 
 	if !info.IsDir() {
-		return 0, 0, fmt.Errorf("thinroot: the state directory %s is not a directory", dir)
+		return nil, fmt.Errorf("thinroot: the state directory %s is not a directory", dir)
 	}
 
 	// NO FILE MADE: a node that never ran with a pool has no lock and no registry, a
 	// proved none; a registry with no lock beside it is read without one.
 	f, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, fs.ErrNotExist) {
-		discarded, live, countErr := countVolumes(dir)
+		volumes, readErr := recordedVolumes(dir)
 
 		// A WRITER THAT STARTED DURING THE READ made the lock first: the read may mix
 		// its files, so it is taken again under the lock.
 		if _, statErr := os.Lstat(filepath.Join(dir, lockFile)); errors.Is(statErr, fs.ErrNotExist) {
-			return discarded, live, countErr
+			return volumes, readErr
 		}
 
 		f, err = os.OpenFile(filepath.Join(dir, lockFile), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	}
 
 	if err != nil {
-		return 0, 0, fmt.Errorf("thinroot: open the volume lock: %w", err)
+		return nil, fmt.Errorf("thinroot: open the volume lock: %w", err)
 	}
 	defer func() { _ = f.Close() }()
 
@@ -1307,37 +1461,27 @@ func Waiting(ctx context.Context, dir string) (int, int, error) {
 		}
 
 		if !errors.Is(err, syscall.EINTR) && !errors.Is(err, syscall.EWOULDBLOCK) {
-			return 0, 0, fmt.Errorf("thinroot: lock the volumes: %w", err)
+			return nil, fmt.Errorf("thinroot: lock the volumes: %w", err)
 		}
 
 		if ctx.Err() != nil || time.Now().After(deadline) {
-			return 0, 0, errors.New("thinroot: the volumes stayed locked by another process")
+			return nil, errors.New("thinroot: the volumes stayed locked by another process")
 		}
 
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	return countVolumes(dir)
+	return recordedVolumes(dir)
 }
 
-// countVolumes counts the volumes the registry under dir holds, discarded and not.
-func countVolumes(dir string) (int, int, error) {
+// recordedVolumes reads the volumes the registry under dir holds.
+func recordedVolumes(dir string) ([]thinpool.Volume, error) {
 	reg, err := thinpool.OpenRegistry(dir)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 
-	var discarded, live int
-
-	for _, v := range reg.Volumes() {
-		if v.Discarded {
-			discarded++
-		} else {
-			live++
-		}
-	}
-
-	return discarded, live, nil
+	return reg.Volumes(), nil
 }
 
 // fallbackPath is the record of launches made in the store under the state directory dir.

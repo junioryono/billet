@@ -133,16 +133,19 @@ func TestARealThinRoot(t *testing.T) {
 	}
 
 	names := []string{"billet-test-thinroot-a", "billet-test-thinroot-b"}
-	for _, name := range names {
-		t.Cleanup(func() {
+
+	// ONE CLEANUP, IN ORDER, before the pool's device goes: each volume discarded, the
+	// purges those discards started joined, then the disk's purge, which removes the
+	// discarded volumes and releases their origin, then the store's trash.
+	t.Cleanup(func() {
+		for _, name := range names {
 			if err := disk.DiscardRoot(context.WithoutCancel(ctx), name); err != nil {
 				t.Logf("cleanup: %v", err)
 			}
-		})
-	}
-	t.Cleanup(func() {
-		// THE DISK'S PURGE, which removes the discarded volumes and releases their
-		// origin, then the store's trash.
+		}
+
+		disk.passes.Wait()
+
 		if _, err := disk.PurgeTrash(context.WithoutCancel(ctx)); err != nil {
 			t.Logf("cleanup: %v", err)
 		}

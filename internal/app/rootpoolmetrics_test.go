@@ -69,10 +69,15 @@ func TestTheRootDiskFallbackGaugesAreItsRecord(t *testing.T) {
 type fixedStatus struct {
 	status thinpool.Status
 	err    error
-	// inactive is a pool of the name not active; activeErr one over other devices.
+	// inactive is a pool of the name not active; activeErr one over other devices; held
+	// a pool a recorded volume proves, holdsErr one whose proof cannot be read.
 	inactive  bool
 	activeErr error
+	held      bool
+	holdsErr  error
 }
+
+func (f fixedStatus) HoldsARecordedVolume(context.Context) (bool, error) { return f.held, f.holdsErr }
 
 func (f fixedStatus) Active(context.Context) (bool, error) { return !f.inactive, f.activeErr }
 
@@ -155,18 +160,33 @@ func TestARootPoolThatCannotBeReadReportsNothing(t *testing.T) {
 		t.Errorf("a pool over other devices reported %v, %v", snap, err)
 	}
 
-	// ONE WHOSE DEVICES CANNOT BE READ IS STILL READ, its failure the state to see.
+	// ONE WHOSE DEVICES CANNOT BE READ IS STILL READ once a recorded volume proves it,
+	// its failure the state to see; one nothing proves, healthy or not, reports nothing.
 	failed, err := thinpool.ParseStatus("0 1 thin-pool Fail")
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	unreadable := errors.New("thinpool: read the device number: no such file")
+
 	snap, err := rootPoolSnapshot(func() (poolStatus, bool, error) {
-		return fixedStatus{status: failed, activeErr: errors.New("thinpool: read the device number: no such file")},
-			true, nil
+		return fixedStatus{status: failed, activeErr: unreadable, held: true}, true, nil
 	})(t.Context())
 	if err != nil || len(snap[familyRootPoolState]) != 4 {
 		t.Errorf("a failed pool whose links are gone reported %v, %v", snap, err)
+	}
+
+	for name, unproved := range map[string]fixedStatus{
+		"healthy, no recorded volume proves it": {status: status, activeErr: unreadable},
+		"failed, no recorded volume proves it":  {status: failed, activeErr: unreadable},
+		"healthy, its proof unreadable": {status: status, activeErr: unreadable,
+			holdsErr: errors.New("thinroot: the volumes stayed locked by another process")},
+	} {
+		if snap, err := rootPoolSnapshot(func() (poolStatus, bool, error) {
+			return unproved, true, nil
+		})(t.Context()); err == nil || snap != nil {
+			t.Errorf("a pool %s reported %v, %v", name, snap, err)
+		}
 	}
 
 	if snap, err := rootPoolSnapshot(func() (poolStatus, bool, error) {
