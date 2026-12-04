@@ -117,7 +117,7 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 		}
 
 		capture.Application, capture.ClearedTokens = applicationOf(g), cleared
-		dispatch.MinWire = nodeapi.VersionApplicationGolden
+		dispatch.MinWire = nodeapi.VersionApplicationStarts
 	}
 
 	res, incarnation, err := c.Ask(ctx, b.Node, nodeapi.CommandGoldenCapture, capture, dispatch)

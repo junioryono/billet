@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 85
+	Version = 86
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1142,6 +1142,17 @@ const (
 	// strict decoder refuses, so such a node is upgraded after its plane; one that learns
 	// none omits it. MinVersion does not move.
 	VersionOwnAddress = 85
+
+	// VersionApplicationStarts is the version from which an application's golden is built,
+	// held and captured only on a node that reads its guest's claim as one only when it
+	// ends in "starts" (guesthold.Starts, #518): its guest recorded the declaration every
+	// workspace restored from it starts its checkout services from. A guest older than
+	// that start claims its build without it, and an older node would take that claim, so
+	// a golden every workspace of which runs its warm services alone could be published.
+	//
+	// REFUSED: the plane places, launches, polls and captures an application's build only on
+	// a node at it, as it did at VersionApplicationGolden. MinVersion does not move.
+	VersionApplicationStarts = 86
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

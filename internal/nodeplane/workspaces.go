@@ -292,7 +292,7 @@ func (p *Plane) WorkspaceCommand(
 	// golden recording an application must never be.
 	if body.Application != nil || kind == nodeapi.CommandGoldenHeld ||
 		body.Deliveries.Has(nodeapi.DeliveryGoldenBuildToken) {
-		pend.minWire = max(pend.minWire, nodeapi.VersionApplicationGolden)
+		pend.minWire = max(pend.minWire, nodeapi.VersionApplicationStarts)
 	}
 
 	// A FULL EGRESS OR A DENY LIST ONLY TO A PROCESS THAT APPLIES THEM (VersionWorkspacePublic,
