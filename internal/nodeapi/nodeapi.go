@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 79
+	Version = 83
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -797,9 +797,10 @@ const (
 	//
 	// REFUSED BY ITS ABSENCE, NEVER GUESSED: a capability from a pairing below it says
 	// nothing of suspending, so the plane drops the field and the node is taken to
-	// suspend nothing, and a suspend, a fork or a resume is placed on no such host
-	// (alloc). An older plane refuses a registration naming the field (strict decoding),
-	// so a fleet upgrades its server first. MinVersion does not move.
+	// suspend nothing, and a fork is placed on no such host (alloc); a suspend or a resume
+	// needs VersionSealedSuspends besides (#514). An older plane refuses a registration
+	// naming the field (strict decoding), so a fleet upgrades its server first. MinVersion
+	// does not move.
 	VersionWorkspaceSuspends = 60
 
 	// VersionHeldNetwork is the version from which a node holds a workspace's fork inside
@@ -1059,6 +1060,57 @@ const (
 	// plane's strict decoder refusing it, and answers as the error it is. MinVersion does
 	// not move.
 	VersionTokenReceiver = 79
+
+	// VersionAgentPrompt is the version from which a workspace's launch may carry what its
+	// agent is asked to do when its conversation begins (WorkspaceCommand.AgentPrompt and
+	// AgentPermissionMode, #1321): a scheduled workspace's run, whose node writes them into
+	// its guest's metadata for the agent's start.
+	//
+	// REFUSED, NEVER DROPPED: an older node decodes a command leniently, so it would drop the
+	// prompt and start an agent waiting for a person nobody scheduled. The plane sends a
+	// launch carrying one only to a process at this version, a create carrying one is
+	// placed only there, and a node holds a launch carrying one it did not negotiate.
+	// MinVersion does not move.
+	VersionAgentPrompt = 80
+
+	// VersionGoldenComponents is the version from which a capture's answer names the image
+	// components billet installed into the generation the golden's builder booted
+	// (WorkspaceResult.GoldenComponents, #1230), which the plane records with the golden's
+	// evidence and adds the coding agents' hosts of to its workspaces' egress.
+	//
+	// REPORTED, NEVER REFUSED: a node leaves the field out below this version, an older
+	// plane's strict decoder refusing it, and a plane records a golden whose node said none
+	// as one that records no components, which adds no agent's hosts. MinVersion does not
+	// move.
+	VersionGoldenComponents = 81
+
+	// VersionApplicationGolden is the version from which a golden's build may bring an
+	// application's stack up in its guest (#518): golden_build carries the application its
+	// repository declares (WorkspaceCommand.Application); golden_held asks whether the
+	// build's guest is at its hold and, for an application, claims the commit and the
+	// declaration it built, with every token the node recorded before it pushed one
+	// (WorkspaceResult.Hold), and carries the build's token (DeliveryGoldenBuildToken) to
+	// the guest's root receiver; and golden_capture of an application's build names it and
+	// clears every token recorded (ClearedTokens), without which the node captures nothing.
+	// A node at it runs an application's build only on a listed network, its declaration's
+	// build.egress and GitHub's runner endpoints, never open.
+	//
+	// REFUSED, NEVER REPORTED: an older node would ignore the application and build the
+	// image alone, which a golden recording one must never be, so an application build is
+	// placed only on a host registered at this version
+	// (alloc.ApplicationGoldenWireVersion) and sent only to a process at it; a node at it
+	// builds the application or refuses it, never drops it. MinVersion does not move.
+	VersionApplicationGolden = 82
+
+	// VersionSealedSuspends is the version from which a node suspends and resumes a
+	// workspace with its generation's memory and state sealed at rest under the
+	// workspace's data key (#514, ADR-017), which a suspend and a resume command carry
+	// (WorkspaceCommand.GenerationKey): a node below it is never sent one, so a generation
+	// is never written in the clear.
+	//
+	// REFUSED, NEVER REPORTED: a suspend or a resume is placed only on a host registered at
+	// it (alloc.SuspendsWireVersion, which a test holds equal). MinVersion does not move.
+	VersionSealedSuspends = 83
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

@@ -381,6 +381,14 @@ func (v *fakeVMM) bodyPut(path string) (map[string]any, bool) {
 type fakeDisk struct {
 	mu sync.Mutex
 
+	// components is what each generation carries (#1230), none when unset; componentsErr
+	// fails reading it, componentsUnrecorded answers a ref naming no generation billet
+	// published, and componentsAsked is each ref asked.
+	components           []string
+	componentsErr        error
+	componentsUnrecorded bool
+	componentsAsked      []string
+
 	// rootStore is the store a new clone is made in, and rootStoreNow the one a clone is kept in
 	// now, each "ceph:fake/billet-cache" when empty; rootStoreErr fails reading either.
 	rootStore, rootStoreNow string
@@ -712,6 +720,22 @@ func (d *fakeDisk) GoldenSourceLive(context.Context, string) error {
 	defer d.mu.Unlock()
 
 	return d.sourceErr
+}
+
+func (d *fakeDisk) GenerationComponents(_ context.Context, ref string) ([]string, bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.componentsAsked = append(d.componentsAsked, ref)
+
+	switch {
+	case d.componentsErr != nil:
+		return nil, false, d.componentsErr
+	case d.componentsUnrecorded:
+		return nil, false, nil
+	}
+
+	return append([]string{}, d.components...), true, nil
 }
 
 func (d *fakeDisk) GoldenNameFree(context.Context, string) error {
@@ -1080,6 +1104,14 @@ type fakeHold struct {
 	// revision is the barrier's revision a guest's proof names, this billet's when 0: an
 	// older guest's is 1, which runs no receiver of secrets.
 	revision int
+	// claim is what a golden build's guest claims it built, "<commit> <digest>", answered to
+	// "claim"; empty, it hangs up, as a guest whose billet predates the claim does. unfit is
+	// the reason a build's guest refuses at its hold, answered in place of "held".
+	claim string
+	unfit string
+	// dropClaims is how many asks of the claim, from now, it hangs up on before a byte, as a
+	// connection cut there is.
+	dropClaims int
 }
 
 // restored is a snapshot loaded into instance's VMM: a guest at its hold again, held
@@ -1162,6 +1194,20 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 			held(instance)
 		}
 
+		f.mu.Lock()
+		unfit, claim := f.unfit, f.claim
+		f.mu.Unlock()
+
+		if unfit != "" {
+			f.record("unfit " + instance)
+
+			if _, err := io.WriteString(guest, guesthold.Unfit+" "+unfit+"\n"); err != nil {
+				f.record("unanswered " + instance)
+			}
+
+			return
+		}
+
 		// RECORDED BEFORE IT IS ANSWERED, as every other answer of this guest's is: an asker
 		// that reads the answer may return, and its test read the record, before a write
 		// made after the answer is.
@@ -1179,6 +1225,30 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 
 		r := bufio.NewReader(guest)
 		line, err := guesthold.ReadLine(r)
+
+		// A BUILD'S CLAIM, answered when it has one and this ask is not one it drops.
+		if err == nil && line == guesthold.Claim {
+			f.mu.Lock()
+			drop := f.dropClaims > 0
+			if drop {
+				f.dropClaims--
+			}
+			f.mu.Unlock()
+
+			f.record("claim " + instance)
+
+			if drop || claim == "" {
+				return
+			}
+
+			f.record("claimed " + instance)
+
+			if _, err := io.WriteString(guest, guesthold.Claimed+" "+claim+"\n"); err != nil {
+				f.record("unanswered " + instance)
+			}
+
+			return
+		}
 
 		// THE PROOF, which leaves the guest held, as the real one does.
 		if word, rest, _ := strings.Cut(line, " "); err == nil && word == guesthold.Unique {

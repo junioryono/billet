@@ -440,7 +440,10 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 		return err
 	}
 
-	runnerOpts = append(runnerOpts, node.WithHomes(homes, NodeHomeRecords(cfg)))
+	// AND A GENERATION SEALED UNDER ITS WORKSPACE'S KEY, which its command carries (#514),
+	// bound to this deployment as the plane's ring binds what it seals.
+	runnerOpts = append(runnerOpts, node.WithHomes(homes, NodeHomeRecords(cfg)),
+		node.WithGenerationSealers(NodeGenerationSealers(n.deployment)))
 	if powerCtl != nil {
 		runnerOpts = append(runnerOpts, node.WithPower(powerCtl))
 	}
@@ -930,7 +933,7 @@ func NewProvider(cfg *config.Config, deployment string) (provider.Provider, erro
 		// THE STORAGE IS BUILT HERE AND HANDED IN, because a provider and a store
 		// are siblings that may not import each other. This is the one place that
 		// knows about both.
-		store, err := ceph.New(*cfg.Node.Ceph, WorkspaceVolumeLock(cfg)...)
+		store, err := ceph.New(*cfg.Node.Ceph, RootDiskStoreOptions(cfg, deployment)...)
 		if err != nil {
 			return nil, err
 		}

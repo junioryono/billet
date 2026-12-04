@@ -78,15 +78,15 @@ func (h *launchingHost) specs() []provider.Spec {
 	return slices.Clone(h.launched)
 }
 
-func (h *launchingHost) SuspendWorkspace(context.Context, string, string) (provider.GenerationEvidence,
+func (h *launchingHost) SuspendWorkspace(context.Context, provider.SuspendRequest) (provider.GenerationEvidence,
 	provider.Teardown, error,
 ) {
 	return provider.GenerationEvidence{}, provider.TeardownRequested, errUnused
 }
 
-func (h *launchingHost) ResumeWorkspace(context.Context, provider.Spec, provider.GenerationEvidence) (
-	*provider.Instance, error,
-) {
+func (h *launchingHost) ResumeWorkspace(context.Context, provider.Spec, provider.GenerationEvidence,
+	provider.GenerationSealer,
+) (*provider.Instance, error) {
 	return nil, errUnused
 }
 
@@ -170,9 +170,9 @@ func (h *suspendingHost) RestoredReleased(context.Context, string) (bool, error)
 	return h.released, nil
 }
 
-func (h *suspendingHost) ResumeWorkspace(_ context.Context, spec provider.Spec, _ provider.GenerationEvidence) (
-	*provider.Instance, error,
-) {
+func (h *suspendingHost) ResumeWorkspace(_ context.Context, spec provider.Spec, _ provider.GenerationEvidence,
+	_ provider.GenerationSealer,
+) (*provider.Instance, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -425,12 +425,15 @@ func TestADeliveryIsRefusedBeforeAnyStartAnswers(t *testing.T) {
 	another.Repository = "acme/other"
 	unprintable := aDelivered()
 	unprintable.Token = nodeapi.NewCredential("ghs delivered")
+	buildToken := aDelivered()
+	buildToken.Kind = nodeapi.DeliveryGoldenBuildToken
 
 	for why, deliveries := range map[string][]nodeapi.WorkspaceDelivery{
 		"a kind nothing defines":         {unknown},
 		"another repository's token":     {another},
 		"a token git could not be given": {unprintable},
 		"two tokens":                     {aDelivered(), aDelivered()},
+		"a golden build's token":         {buildToken},
 	} {
 		cmd := aLaunch()
 		cmd.Repository = "acme/web"
@@ -638,7 +641,7 @@ func TestABackendThatDoesNotSuspendIsAskedNothingOfIt(t *testing.T) {
 func TestAResumeAskedAgainIsStartedOnlyOnceReleased(t *testing.T) {
 	t.Parallel()
 
-	cmd := aLaunch()
+	cmd := withGenerationKey(aLaunch())
 	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
 	name := provider.InstanceName(cmd.Compute)
 
@@ -647,7 +650,7 @@ func TestAResumeAskedAgainIsStartedOnlyOnceReleased(t *testing.T) {
 		host := &suspendingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{
 			kind: config.ProviderFirecracker, live: live}}, released: released}
 		a, node := newAllocatorWithHost(t)
-		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil, WithGenerationSealers(fakeGenerationSealers))
 
 		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false)
 		if res.OK != released {
@@ -688,7 +691,7 @@ func (h *renewingSuspender) UpdateRepositoryToken(_ context.Context, instance, w
 func TestAResumeAskedAgainHandsOverItsToken(t *testing.T) {
 	t.Parallel()
 
-	cmd := aLaunch()
+	cmd := withGenerationKey(aLaunch())
 	cmd.Repository = "acme/web"
 	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
 	cmd.Deliveries = []nodeapi.WorkspaceDelivery{aDelivered()}
@@ -703,7 +706,7 @@ func TestAResumeAskedAgainHandsOverItsToken(t *testing.T) {
 
 	plain := running()
 	a, node := newAllocatorWithHost(t)
-	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, plain, nil)
+	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, plain, nil, WithGenerationSealers(fakeGenerationSealers))
 
 	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false); res.OK ||
 		!strings.Contains(res.Error, "cannot renew") {
@@ -713,7 +716,7 @@ func TestAResumeAskedAgainHandsOverItsToken(t *testing.T) {
 
 	renewing := &renewingSuspender{suspendingHost: running()}
 	a, node = newAllocatorWithHost(t)
-	r = New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, renewing, nil)
+	r = New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, renewing, nil, WithGenerationSealers(fakeGenerationSealers))
 
 	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false); !res.OK {
 		t.Fatalf("a resume found running = %+v (%s)", res.Workspace, res.Error)
@@ -1091,7 +1094,7 @@ func TestOnlyAForksStartAnswersAForkRefusal(t *testing.T) {
 func TestAFirstResumeSaysWhatBecameOfItsTokenAndSet(t *testing.T) {
 	t.Parallel()
 
-	cmd := aLaunch()
+	cmd := withGenerationKey(aLaunch())
 	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
 
 	for _, c := range []struct{ unheld, notReceived bool }{{true, false}, {false, true}, {false, false}} {
@@ -1099,7 +1102,7 @@ func TestAFirstResumeSaysWhatBecameOfItsTokenAndSet(t *testing.T) {
 			kind: config.ProviderFirecracker, live: map[string]*provider.Instance{}}},
 			resumedTokenUnsupported: c.unheld, resumedSecrets: provider.SecretsOutcome{NotReceived: c.notReceived}}
 		a, node := newAllocatorWithHost(t)
-		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil, WithGenerationSealers(fakeGenerationSealers))
 
 		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false)
 		if !res.OK || host.resumed != 1 || res.Workspace == nil || res.Workspace.TokenUnsupported != c.unheld ||

@@ -1,0 +1,14 @@
+{
+  "CloneOutcome.golden_predates": {
+    "state": "CloneOutcome.state",
+    "reason": "CloneOutcome.reason",
+    "commit": "CloneOutcome.commit",
+    "golden_predates": true
+  },
+  "CloneOutcome.not_asked": {
+    "state": "CloneOutcome.state",
+    "reason": "CloneOutcome.reason",
+    "commit": "CloneOutcome.commit",
+    "not_asked": true
+  }
+}

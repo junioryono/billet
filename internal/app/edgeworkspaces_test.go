@@ -38,6 +38,10 @@ func (r refusingAccess) Mint(context.Context, workspace.Workspace) (github.Repos
 
 func (r refusingAccess) Revoke(context.Context, github.RepositoryToken) error { return nil }
 
+func (r refusingAccess) MintBuildToken(context.Context, string) (github.RepositoryToken, error) {
+	return github.RepositoryToken{}, r.err
+}
+
 // edgeOver is the edge's workspaces over the same ledger a controller runs, proving
 // owners with access.
 func edgeOver(t *testing.T, a *alloc.Allocator, access workspacectl.WriteAccess) *edgeWorkspaces {
@@ -236,6 +240,8 @@ func TestTheEdgeProvesAResumeAndNotAStop(t *testing.T) {
 	ws := runningWorkspace(t, ctl, a)
 
 	refused := edgeOver(t, a, refusingAccess{err: fmt.Errorf("wrapped: %w", github.ErrNoWriteAccess)})
+	sealable(t, a)
+
 	if err := refused.Request(t.Context(), ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
 		t.Fatalf("a suspend by an owner who lost access: %v", err)
 	}
@@ -247,6 +253,7 @@ func TestTheEdgeProvesAResumeAndNotAStop(t *testing.T) {
 	// controller, which runs the request just recorded.
 	ctl2, a2, _ := controllerOver(t)
 	ws2 := runningWorkspace(t, ctl2, a2)
+	sealable(t, a2)
 	if err := ctl2.Request(t.Context(), ws2.ID, workspace.RequestSuspend, "octocat"); err != nil {
 		t.Fatal(err)
 	}

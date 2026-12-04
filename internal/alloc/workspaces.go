@@ -33,6 +33,10 @@ var (
 	// ErrWorkspaceRefused means a request the workspace's state does not allow, or
 	// one that names what it may not.
 	ErrWorkspaceRefused = errors.New("alloc: the workspace refuses that request")
+	// ErrHostCannot is a request refused because the workspace's host, in contact, said it
+	// cannot carry it out, or speaks a wire below the one it needs: asking again changes
+	// nothing until the host does. It is always wrapped beside ErrWorkspaceRefused.
+	ErrHostCannot = errors.New("alloc: the workspace's host cannot carry that out")
 	// ErrRemovalUnread is a removal without discard of a workspace whose checkout cannot be
 	// read now, because it is not running (#1039): could-not-tell, wrapped in
 	// ErrWorkspaceRefused.
@@ -262,8 +266,8 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			}
 
 			if int(open) >= req.MaxPerOwner {
-				return fmt.Errorf("%w: %s already has %d open workspaces in %s, the most server.workspaces "+
-					"allows one owner", ErrWorkspaceRefused, req.Owner, open, req.Organisation)
+				return fmt.Errorf("%w: %w: %s already has %d open workspaces in %s, the most server.workspaces "+
+					"allows one owner", ErrWorkspaceRefused, ErrOwnerCap, req.Owner, open, req.Organisation)
 			}
 		}
 
@@ -449,10 +453,17 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 		}
 
 		// A FORK REACHES WHAT ITS SOURCE DOES, AND NO MORE: its network is the source's,
-		// and a source recorded with none has nothing a fork could be given.
+		// and a source recorded with none has nothing a fork could be given. ITS LIST IS
+		// ADMITTED NOW, so it keeps room for its coding agents' hosts (#1230): a source an
+		// earlier billet recorded past a workspace's bound is read, and never forked.
 		network, err := workspace.ParseNetwork(source.Network)
 		if err != nil {
 			return fmt.Errorf("%w: workspace %s: %w", ErrWorkspaceRefused, source.ID, err)
+		}
+
+		if err := network.Check(); err != nil {
+			return fmt.Errorf("%w: a fork of workspace %s, whose network an earlier billet recorded: %w",
+				ErrWorkspaceRefused, source.ID, err)
 		}
 
 		srcCompute, err := readComputeTx(ctx, q, source.CurrentCompute)
@@ -583,7 +594,11 @@ func (a *Allocator) requestWorkspace(ctx context.Context, id string, req workspa
 					return err
 				}
 
-				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", WorkspaceWireVersion); err != nil {
+				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", SuspendsWireVersion); err != nil {
+					return err
+				}
+
+				if err := suspensionSealable(ctx, tx); err != nil {
 					return err
 				}
 			}
@@ -669,6 +684,14 @@ type WorkspaceChange struct {
 // MoveWorkspace moves a workspace, fenced on the epoch it was read at, along the
 // written state machine.
 func (a *Allocator) MoveWorkspace(ctx context.Context, ch WorkspaceChange) error {
+	// DESTROYED ONLY BY FinishDestroy, which records how its storage was settled and shreds
+	// its generations' key in the same transaction (#514): a move there that did neither
+	// would leave a key opening every suspension it made.
+	if ch.To == workspace.StateDestroyed {
+		return fmt.Errorf("%w: workspace %s is destroyed only once its storage is settled (FinishDestroy)",
+			ErrBadTransition, ch.ID)
+	}
+
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
 		return a.moveWorkspaceTx(ctx, state.WriteQueries(tx), ch)
 	})
@@ -1138,7 +1161,10 @@ func setComputeTx(ctx context.Context, q state.WriteOps, c workspace.Compute) (i
 // generation of its running compute is opened for writing. At most one generation
 // is written at a time (the ledger's unique index).
 func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (workspace.Generation, error) {
-	var gen workspace.Generation
+	var (
+		gen        workspace.Generation
+		unsealable error
+	)
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
@@ -1164,7 +1190,20 @@ func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (w
 
 		// AND AGAIN WHERE THE GENERATION WOULD BE MADE, in its transaction: a host that
 		// registered since the request saying it no longer suspends is asked nothing.
-		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", WorkspaceWireVersion); err != nil {
+		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", SuspendsWireVersion); err != nil {
+			return err
+		}
+
+		// A SUSPEND NOTHING CAN SEAL IS ANSWERED, NOT HELD (#514): one an earlier billet
+		// recorded on a ledger with no sealing key would otherwise stand for ever, and its
+		// running workspace go without its renewals. Answered in this transaction, the
+		// workspace running on, and refused after it commits.
+		if err := suspensionSealable(ctx, tx); errors.Is(err, ErrWorkspaceRefused) {
+			unsealable = err
+
+			return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: id, Epoch: epoch, To: workspace.StateRunning,
+				Answers: workspace.RequestSuspend})
+		} else if err != nil {
 			return err
 		}
 
@@ -1188,6 +1227,10 @@ func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (w
 		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch,
 			To: workspace.StateSuspending})
 	})
+
+	if err == nil && unsealable != nil {
+		return workspace.Generation{}, unsealable
+	}
 
 	return gen, err
 }
@@ -1348,7 +1391,7 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return matches && c.runs && c.suspends && n.wire >= WorkspaceWireVersion && n.name == gen.Node &&
+				return matches && c.runs && c.suspends && n.wire >= SuspendsWireVersion && n.name == gen.Node &&
 					n.provider == golden.Provider && c.store == gen.StoreID
 			})
 		if err != nil {
@@ -1634,9 +1677,33 @@ func (a *Allocator) FinishDestroy(ctx context.Context, id string, epoch int64, p
 			return fmt.Errorf("alloc: record how workspace %s's storage was settled: %w", id, err)
 		}
 
-		return nil
+		// ITS GENERATIONS' KEY DESTROYED WITH IT (#514), in the same transaction: whatever
+		// copy of a suspension's sealed files a node kept never opens from this ledger again.
+		// A workspace never suspended has none, and its destruction records no shred.
+		shredded, err := q.ShredSealingDataKey(ctx, ledgerdb.ShredSealingDataKeyParams{
+			Domain: workspaceGenerationsDomain, Owner: id,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: shred workspace %s's generation key: %w", id, err)
+		}
+
+		if shredded == 0 {
+			return nil
+		}
+
+		return a.recordSealingEventTx(ctx, q, SealingEvent{Kind: SealingEventShred, Domain: workspaceGenerationsDomain,
+			Owner: id, Actor: generationShredActor, Detail: "the workspace is destroyed and its generations' key destroyed"})
 	})
 }
+
+// workspaceGenerationsDomain is sealing's domain for a workspace's generations, spelled as
+// the ledger keeps it (sealing.DomainWorkspaceGenerations, which a ledger writer does not
+// import).
+const workspaceGenerationsDomain = "workspace-generations"
+
+// generationShredActor is who a destroyed workspace's generation key is shredded by: its
+// destruction, which no person asks of the ledger directly.
+const generationShredActor = "billet: workspace destroyed"
 
 // settledTx refuses unless the ledger proves proof of workspace id, and answers the
 // acknowledgement a lost store's proof names.

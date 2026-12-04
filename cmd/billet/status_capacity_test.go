@@ -9,13 +9,14 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/server"
 	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 )
 
 // STATUS MUST EXPOSE A DISCOVERY HOLD EVEN WITH ZERO ADDITIONAL HEADROOM. The
 // command reads a live ledger through its own admin handle, so deleting its call
 // to the capacity reporter cannot leave this test green.
 func TestStatusShowsDiscoverySeparatelyFromHeadroom(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := ledgertest.Dir(t)
 	path := writeCAConfig(t, stateDir)
 	cfg, err := config.Load(path)
 	if err != nil {

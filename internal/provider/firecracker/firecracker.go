@@ -227,6 +227,9 @@ type Provider struct {
 	// secretsDialer reaches a guest's secrets' receiver for a test; nil is the guest's
 	// own vsock (dialReceiver).
 	secretsDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
+	// buildClock is the clock a capture holds a build token cleared as expired to, for a
+	// test; nil is time.Now.
+	buildClock func() time.Time
 	// checkoutDialer reaches a guest's checkout service for a test; nil is the guest's own
 	// vsock (dialCheckout).
 	checkoutDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
@@ -959,6 +962,18 @@ func (p *Provider) start(
 		return nil, errors.Join(err, p.unwindBeforeClone(ctx, j, res))
 	}
 
+	// AN APPLICATION'S BUILD, RECORDED BEFORE ITS GUEST STARTS (#518): only a build recorded
+	// with one is handed its token, and only for that repository.
+	if spec.Workload == provider.WorkloadGoldenBuild && spec.Application != nil {
+		res.Application = &applicationRecord{Repository: spec.Application.Repository,
+			RepositoryID: spec.Application.RepositoryID, Commit: spec.Application.Commit,
+			Digest: spec.Application.Digest}
+
+		if err := p.writeResources(j, res); err != nil {
+			return nil, errors.Join(err, p.unwindBeforeClone(ctx, j, res))
+		}
+	}
+
 	// AND A WORKSPACE'S NETWORK, RECORDED BEFORE ANY OF IT IS MADE, so a teardown after a
 	// crash knows the veth there may be to find.
 	if spec.Workspace != nil {
@@ -1519,8 +1534,14 @@ func checkGoldenBuild(spec provider.Spec) error {
 		return refuse("guest caches or a monitor")
 	case spec.GuestAttach || spec.GuestHold != "":
 		return refuse("a terminal")
-	case spec.Egress != nil:
+	case spec.Egress != nil && spec.Application == nil:
 		return refuse("a network policy")
+	case spec.Application != nil && !spec.Egress.Listed():
+		// AN APPLICATION'S BUILD RUNS ITS REPOSITORY'S CODE, so only on a listed network
+		// (#518): its tap's rules leave nothing in the guest, whose resolver is the host's on
+		// every tap, and a fork runs on a network of its own.
+		return fmt.Errorf("firecracker: %s is an application's golden build, and runs only on a listed network: "+
+			"its build.egress and GitHub's runner endpoints", spec.Name)
 	case spec.CompletionRoot:
 		return refuse("a completion root")
 	}
@@ -1720,14 +1741,27 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 	// predates it finds no registration and stops, and the capture that waits for its
 	// hold says so.
 	if spec.Workload == provider.WorkloadGoldenBuild {
+		billet := map[string]any{
+			"contract":         GuestContract,
+			"runner-name":      spec.Name,
+			"hold-for-capture": "1",
+		}
+
+		// AN APPLICATION'S BUILD IS TOLD WHAT NAMES IT (#518), and nothing it holds: the
+		// guest clones the commit, reads the declaration from it and holds its bytes to the
+		// digest, so the declaration itself never rides the metadata (whose service holds
+		// 51,200 bytes), and its token reaches the guest's root receiver, never this.
+		if a := spec.Application; a != nil {
+			billet["golden-application"] = "1"
+			billet["golden-repository"] = a.Repository
+			billet["golden-commit"] = a.Commit
+			billet["golden-digest"] = a.Digest
+		}
+
 		return map[string]any{
 			"latest": map[string]any{
 				"meta-data": map[string]any{
-					"billet": map[string]any{
-						"contract":         GuestContract,
-						"runner-name":      spec.Name,
-						"hold-for-capture": "1",
-					},
+					"billet": billet,
 				},
 			},
 		}, nil
@@ -1784,6 +1818,18 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 
 			if spec.Workspace.AgentResume {
 				billet["agent-resume"] = "1"
+			}
+		}
+
+		// WHAT A SCHEDULED RUN'S AGENT IS ASKED (#1321), only where it begins its
+		// conversation. Optional keys: a golden older than this reads neither and would start
+		// its agent asked nothing, which refuseUntakenTask refuses before the fork is
+		// released, by the revision its proof says.
+		if spec.Workspace.AgentPrompt != "" && spec.Workspace.AgentConversation != "" && !spec.Workspace.AgentResume {
+			billet["agent-prompt"] = spec.Workspace.AgentPrompt
+
+			if spec.Workspace.AgentPermissionMode != "" {
+				billet["agent-permission-mode"] = spec.Workspace.AgentPermissionMode
 			}
 		}
 

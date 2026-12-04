@@ -663,7 +663,7 @@ func TestAFailedStartLetsGoOfAnEarlierAttemptsHome(t *testing.T) {
 func TestAResumeWhoseHomeCannotBeAttachedIsAskedAgain(t *testing.T) {
 	t.Parallel()
 
-	cmd := aLaunch()
+	cmd := withGenerationKey(aLaunch())
 	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
 	cmd.Deliveries = nodeapi.WorkspaceDeliveries{aHomeDelivery()}
 
@@ -675,7 +675,8 @@ func TestAResumeWhoseHomeCannotBeAttachedIsAskedAgain(t *testing.T) {
 		live: map[string]*provider.Instance{}}}}
 	a, node := newAllocatorWithHost(t)
 	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil,
-		WithHomes(map[string]HomeAttacher{config.HomesCephFS: homes}, records))
+		WithHomes(map[string]HomeAttacher{config.HomesCephFS: homes}, records),
+		WithGenerationSealers(fakeGenerationSealers))
 
 	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false)
 	if res.OK || !res.Workspace.NotAttempted || !strings.Contains(res.Error, "attach the owner's home") {

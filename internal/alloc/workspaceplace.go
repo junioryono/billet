@@ -2,6 +2,8 @@ package alloc
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/junioryono/billet/internal/config"
@@ -53,18 +55,30 @@ const BrowserWireVersion = 66
 // asks, so its session would start fresh and its context would never be kept (#1023).
 const ContextWireVersion = 68
 
+// ApplicationGoldenWireVersion is the oldest wire a golden build that declares an
+// application is placed on (nodeapi.VersionApplicationGolden, #518, mirrored and held equal
+// by the same test): an older node would build the image alone and never be asked the
+// claim its hold makes, and a golden recording an application must never be that.
+const ApplicationGoldenWireVersion = 82
+
 // SuspendsWireVersion is the oldest wire a registration says it suspends at
-// (nodeapi.VersionWorkspaceSuspends, mirrored for the same reason and held equal by the
-// same test): a claim from a pairing below it, or from a node that runs no workspace,
-// is recorded as suspending nothing.
-const SuspendsWireVersion = 60
+// (nodeapi.VersionSealedSuspends, mirrored for the same reason and held equal by the same
+// test): a claim from a pairing below it, or from a node that runs no workspace, is
+// recorded as suspending nothing, so no suspend is placed where its generation would be
+// written in the clear (#514).
+const SuspendsWireVersion = 83
+
+// SaidSuspendsWireVersion is the oldest wire at which a node's saying it suspends meant it
+// forks too (nodeapi.VersionWorkspaceSuspends, mirrored and held equal by the wire's
+// tests): below the sealed wire such a node suspends nothing, and still forks.
+const SaidSuspendsWireVersion = 60
 
 // forksWorkspaces is whether reg's node forks a workspace: it runs workspaces and says it
-// suspends one at the suspending wire, or forks one at the forking wire (a backend that
-// suspends forks too).
+// suspends one at the wire that meant forking too, or forks one at the forking wire (a
+// backend that suspends forks too).
 func forksWorkspaces(reg NodeRegistration) bool {
-	return reg.RunsWorkspaces && ((reg.SuspendsWorkspaces && reg.WireVersion >= SuspendsWireVersion) ||
-		(reg.ForksWorkspaces && reg.WireVersion >= ForksWireVersion))
+	return reg.RunsWorkspaces && (((reg.SuspendsWorkspaces || reg.SaidSuspends) &&
+		reg.WireVersion >= SaidSuspendsWireVersion) || (reg.ForksWorkspaces && reg.WireVersion >= ForksWireVersion))
 }
 
 // ForksWireVersion is the oldest wire a registration says it forks at apart from
@@ -102,6 +116,24 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 	return out, nil
 }
 
+// suspensionSealable refuses a suspend on a deployment with no sealing key (#514): its
+// generation is sealed under a key wrapped under one, and nothing is written in the clear,
+// so a suspend recorded without one could never be carried out. Read in the caller's
+// transaction; a sealing key once made is never without a current one.
+func suspensionSealable(ctx context.Context, tx querier) error {
+	_, err := state.ReadQueries(tx).CurrentSealingKey(ctx)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("%w: %w: this deployment has no sealing key to seal a suspension under; make one with "+
+			"billet sealing key init", ErrWorkspaceRefused, ErrNoSealingKey)
+	case err != nil:
+		return fmt.Errorf("alloc: read the current sealing key: %w", err)
+	}
+
+	return nil
+}
+
 // hostSuspends refuses unless node is a host in contact that said it suspends a
 // workspace (#1070), read in the caller's transaction: a host that did not, or that
 // cannot be read, is never given a suspend, which would leave a generation nothing can
@@ -128,14 +160,20 @@ func hostDoes(ctx context.Context, tx querier, node, what string, floor int64, c
 		return err
 	}
 
-	if c, ok := caps[node]; !ok || !can(c) {
-		return fmt.Errorf("%w: host %s does not %s, or is not in contact to say it does", ErrWorkspaceRefused, node,
-			what)
-	} else if c.wire < floor {
+	// A HOST NOT IN CONTACT, OR DRAINED, CANNOT SAY NOW: refused, never ErrHostCannot, which
+	// only a host in contact that said it does not earns.
+	c, ok := caps[node]
+
+	switch {
+	case !ok:
+		return fmt.Errorf("%w: host %s is not in contact to say whether it can %s", ErrWorkspaceRefused, node, what)
+	case !can(c):
+		return fmt.Errorf("%w: %w: host %s said it does not %s", ErrWorkspaceRefused, ErrHostCannot, node, what)
+	case c.wire < floor:
 		// AND ONLY AT THE WIRE WHAT IS ASKED NEEDS: one below would hold a suspension
 		// nothing can resume.
-		return fmt.Errorf("%w: host %s speaks wire %d, below the %d it needs, so it is not asked to %s",
-			ErrWorkspaceRefused, node, c.wire, floor, what)
+		return fmt.Errorf("%w: %w: host %s speaks wire %d, below the %d it needs, so it is not asked to %s",
+			ErrWorkspaceRefused, ErrHostCannot, node, c.wire, floor, what)
 	}
 
 	return nil

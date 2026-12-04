@@ -32,15 +32,18 @@ func TestABrowserCapabilityCountsOnlyAtTheWireThatCarriesIt(t *testing.T) {
 
 	said := &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool", Suspends: true,
 		Forks: true, Browsers: true}
-	without := *said
+	// SUSPENDING ONLY FROM THE SEALED WIRE (#514), which is above both of these.
+	with := *said
+	with.Suspends = false
+	without := with
 	without.Browsers = false
 
 	if got := negotiatedWorkspaces(said, nodeapi.VersionBrowserSessions-1); !reflect.DeepEqual(got, without) {
 		t.Errorf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionBrowserSessions-1, got, without)
 	}
 
-	if got := negotiatedWorkspaces(said, nodeapi.VersionBrowserSessions); !reflect.DeepEqual(got, *said) {
-		t.Errorf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionBrowserSessions, got, *said)
+	if got := negotiatedWorkspaces(said, nodeapi.VersionBrowserSessions); !reflect.DeepEqual(got, with) {
+		t.Errorf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionBrowserSessions, got, with)
 	}
 }
 

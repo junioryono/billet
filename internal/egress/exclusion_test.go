@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // deletesIn is every script f ran that removes something.
@@ -112,6 +113,7 @@ func TestASecondNodeOnTheTablesIsRefusedNamingTheFirst(t *testing.T) {
 	// ONCE THE FIRST HAS GONE AND ITS GUEST HAS ENDED, THE SECOND OWNS THEM, and takes the
 	// rules off an interface no device holds, of which it holds no record.
 	first.Close()
+	waitReleased(t, lock)
 	ended.Store(true)
 
 	second.Reconcile(t.Context(), map[string]bool{})
@@ -150,6 +152,7 @@ func TestTablesAnotherNodeLeftAreTakenOnlyOnceItsGuestsHaveEnded(t *testing.T) {
 
 	aFoundGuest(f, first.live[guestKey].mark)
 	first.Close()
+	waitReleased(t, lock)
 
 	var running atomic.Bool
 
@@ -177,19 +180,9 @@ func TestTablesAnotherNodeLeftAreTakenOnlyOnceItsGuestsHaveEnded(t *testing.T) {
 		t.Errorf("a node refused the tables booked %d guests", len(other.foundOnStart))
 	}
 
-	// LET GO: another open of the lock takes it.
-	probeLock, err := os.OpenFile(lock, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := syscall.Flock(int(probeLock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		t.Fatalf("the refused node kept the exclusion: %v", err)
-	}
-
-	if err := probeLock.Close(); err != nil {
-		t.Fatal(err)
-	}
+	// LET GO: another open of the lock takes it, once nothing still holds a copy of the
+	// refused node's descriptor (waitReleased); one that kept it fails the wait.
+	waitReleased(t, lock)
 
 	if holder, err := holderOf(lock); err != nil || holder.StateDir != first.stateDir {
 		t.Fatalf("the record after a refused takeover = %+v, %v, want the first's %s as it stood", holder, err,
@@ -210,6 +203,7 @@ func TestTablesAnotherNodeLeftAreTakenOnlyOnceItsGuestsHaveEnded(t *testing.T) {
 	}
 
 	successor.Close()
+	waitReleased(t, lock)
 
 	// AND THE OTHER ONCE THE GUEST HAS ENDED.
 	other.Reconcile(t.Context(), map[string]bool{})
@@ -248,6 +242,7 @@ func TestAFlushedTableIsNotTakenWhileTheLastOwnersGuestRuns(t *testing.T) {
 	}
 
 	first.Close()
+	waitReleased(t, lock)
 
 	// THE FLUSH: nothing of the guest is left in the tables.
 	f.mu.Lock()
@@ -931,3 +926,51 @@ func TestAStateDirectoryIsOneByAnyOfItsNames(t *testing.T) {
 
 // aLook is a look from a process in the initial pid namespace, wherever the test runs.
 var aLook = look{inInitialPIDNamespace: func() (bool, error) { return true, nil }}
+
+// waitReleased waits until the lock at path can be taken, failing t if it cannot within a bound
+// that only guards against a hang. A lock let go by closing its owner's descriptor can still be
+// held a moment after: a child another test's goroutine forked just before copies every
+// descriptor, close-on-exec, and holds the open file, and with it the flock, until its exec
+// (measured 2026-12-04 on kernel 7.0, Go 1.26.10: with four goroutines forking, 1644 of 20000
+// immediate takes refused; with none, 0). A taker in the same process right after a Close is
+// a test's alone: a node's successor is another process, started after the last has exited.
+func waitReleased(t *testing.T, path string) {
+	t.Helper()
+
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		if lockIsFree(t, path) {
+			return
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("%s is still held 10s after its owner let it go", path)
+		}
+	}
+}
+
+// lockIsFree says whether the lock at path can be taken now, taking it and letting it go again
+// under the fork lock, so no child forked meanwhile copies this probe's own descriptor.
+func lockIsFree(t *testing.T, path string) bool {
+	t.Helper()
+
+	syscall.ForkLock.Lock()
+	defer syscall.ForkLock.Unlock()
+
+	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open %s to see whether it is free: %v", path, err)
+	}
+
+	defer f.Close()
+
+	switch err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); {
+	case err == nil:
+		return true
+	case errors.Is(err, syscall.EWOULDBLOCK):
+		return false
+	default:
+		t.Fatalf("see whether %s is free: %v", path, err)
+	}
+
+	return false
+}

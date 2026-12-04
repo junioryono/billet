@@ -523,6 +523,34 @@ func TestAStartAskedAgainForAGuestHoldingNoTokenIsStillMinted(t *testing.T) {
 	}
 }
 
+// A CAPTURE'S COMPONENTS ARE RECORDED AS THIS BILLET KNOWS THEM (#1230): a node that named none
+// records none, and so does one naming any name this build does not know, never the list read
+// past it and never refusing the golden's record.
+func TestACapturesComponentsAreThoseThisBilletKnows(t *testing.T) {
+	t.Parallel()
+
+	if got := knownComponents(nil); got != nil {
+		t.Errorf("a capture that named none recorded %v", got)
+	}
+
+	named := []string{"codex", "claude-code"}
+	if got := knownComponents(&named); got == nil ||
+		!slices.Equal(*got, []config.ImageComponent{config.ComponentCodex, config.ComponentClaudeCode}) {
+		t.Errorf("a capture naming %v recorded %v", named, got)
+	}
+
+	// ONE NAME THIS BILLET DOES NOT KNOW: none recorded, never the list read past it.
+	unknown := []string{"codex", "gemini", "claude-code"}
+	if got := knownComponents(&unknown); got != nil {
+		t.Errorf("a capture naming %v recorded %v, want none", unknown, *got)
+	}
+
+	empty := []string{}
+	if got := knownComponents(&empty); got == nil || len(*got) != 0 {
+		t.Errorf("a capture naming nothing recorded %v, want an empty list, not none", got)
+	}
+}
+
 // refusingMints answers every mint with GitHub's refusal of the owner.
 type refusingMints struct{ revokingAccess }
 

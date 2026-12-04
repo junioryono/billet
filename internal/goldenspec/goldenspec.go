@@ -389,6 +389,14 @@ func Parse(raw []byte) (Spec, error) {
 		return Spec{}, err
 	}
 
+	// A DECLARED DEFAULT NETWORK IS ADMITTED AS A WORKSPACE'S LIST, room kept in it for its
+	// coding agents' hosts (#1230).
+	if s.Network != nil {
+		if errs := config.CheckWorkspaceNetwork("network", s.Network.Egress, s.Network.PreviewPorts); len(errs) > 0 {
+			return Spec{}, fmt.Errorf("%w: %w", ErrRefused, errors.Join(errs...))
+		}
+	}
+
 	// WHAT PARSES READS BACK, by construction: JSON may spend more on a value than the file
 	// did (a quote, a line break), and the encoding is what Decode bounds.
 	enc, err := s.Encode()
@@ -585,10 +593,14 @@ func (s Spec) Check() error {
 		refuse("start.timeout is %s, and is %s to %s", s.Start.Timeout, minTimeout, MaxStartTimeout)
 	}
 
-	errs = append(errs, config.CheckWorkspaceNetwork("build", s.Build.Egress, nil)...)
+	// A BUILD IS GIVEN NO CODING AGENT'S HOSTS, so its list is held to a node's bound; a
+	// declared default network is held to it here too, as an encoding read back must still
+	// pass, and to a workspace's own bound by Parse, which admits it.
+	errs = append(errs, config.CheckWorkspaceNetworkWithin("build", s.Build.Egress, nil, config.MaxEgressEntries)...)
 
 	if s.Network != nil {
-		errs = append(errs, config.CheckWorkspaceNetwork("network", s.Network.Egress, s.Network.PreviewPorts)...)
+		errs = append(errs, config.CheckWorkspaceNetworkWithin("network", s.Network.Egress, s.Network.PreviewPorts,
+			config.MaxEgressEntries)...)
 	}
 
 	switch n := len(s.Services); {
