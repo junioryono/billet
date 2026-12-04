@@ -123,9 +123,11 @@ func runningChild(t *testing.T, stop <-chan os.Signal, grace time.Duration) (int
 	done := make(chan childEnd, 1)
 
 	go func() {
-		// THE CHILD IGNORES NOTHING: a terminate passed on ends it at once.
-		e, err := runAgentChild(t.Context(), []string{"/bin/sh", "-c", `echo $$ >"$0"; exec sleep 30`, pidfile}, nil, nil, nil, nil,
-			stop, grace)
+		// THE CHILD IGNORES NOTHING: a terminate passed on ends it at once. It says its pid only a
+		// second after it starts, so a stop sent once it has is past the moment its command passes
+		// on at once a stop that came as it started.
+		e, err := runAgentChild(t.Context(), []string{"/bin/sh", "-c", `sleep 1; echo $$ >"$0"; exec sleep 30`, pidfile},
+			nil, nil, nil, nil, stop, grace)
 		done <- childEnd{e, err}
 	}()
 
@@ -407,8 +409,11 @@ func TestTheExecTakesItsStopSignals(t *testing.T) {
 	ready := filepath.Join(dir, "ready")
 	attempt := strings.Repeat("cd", 16)
 
+	// ITS AGENT IGNORES A TERMINATE: one the exec took as its agent started is passed on at once,
+	// and the test cannot tell when the exec is past that moment, so either way the agent ends by
+	// itself.
 	args, err := json.Marshal([]string{"guest", "agent", "exec", "--state", dir, "--", "/bin/sh", "-c",
-		`: >"$0"; sleep 2`, ready})
+		`trap '' TERM; : >"$0"; sleep 2`, ready})
 	if err != nil {
 		t.Fatal(err)
 	}
