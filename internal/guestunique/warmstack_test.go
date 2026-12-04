@@ -586,6 +586,85 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 		t.Errorf("a stray in a cgroup below containerd's: Prove = %q, want refused for its services", why)
 	}
 
+	// A HELPER LISTED AND GONE BY ITS READ, which forked first: its child, which that listing
+	// never named, is in the unit's next listing and holds the release.
+	forked := newWarmGuest(t)
+	forked.b.CarryStack(stackAt)
+
+	forkedMains := 0
+	forkedOutput := forked.b.output
+	forked.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
+		out, err := forkedOutput(ctx, bound, name, args...)
+		if strings.Join(append([]string{name}, args...), " ") != "systemctl show --property=MainPID --value containerd.service" {
+			return out, err
+		}
+
+		forkedMains++
+		listing := forked.b.path(cgroupRoot + "/" + containerdService + "/cgroup.procs")
+
+		switch forkedMains {
+		case 1:
+			raw, rerr := os.ReadFile(listing)
+			if rerr == nil {
+				rerr = os.WriteFile(listing, append(raw, "995\n"...), 0o644)
+			}
+
+			if rerr != nil {
+				t.Error(rerr)
+			}
+		case 2:
+			forked.drop(t, containerdService, 995)
+			forked.put(t, containerdService, 994, 1, forked.now(t)+1, false)
+		}
+
+		return out, err
+	}
+
+	if why := forked.prove(t); why != guesthold.RefusedServices {
+		t.Errorf("a helper gone by its read, its child left: Prove = %q, want refused for its services", why)
+	}
+
+	// A CGROUP BELOW containerd's GONE WHILE IT IS WALKED: the look is not clean, and the next
+	// one, which finds it gone, is.
+	transient := newWarmGuest(t)
+	transient.b.CarryStack(stackAt)
+
+	transientMains := 0
+	below := transient.b.path(cgroupRoot + "/" + containerdService + "/transient")
+	transientOutput := transient.b.output
+	transient.b.output = func(ctx context.Context, bound time.Duration, name string, args ...string) (string, error) {
+		out, err := transientOutput(ctx, bound, name, args...)
+		if strings.Join(append([]string{name}, args...), " ") != "systemctl show --property=MainPID --value containerd.service" {
+			return out, err
+		}
+
+		transientMains++
+
+		var werr error
+
+		switch transientMains {
+		case 1:
+			// LISTED BY ITS PARENT, ITS cgroup.procs GONE BEFORE IT IS READ.
+			werr = os.MkdirAll(below, 0o755)
+		case 2:
+			werr = os.Remove(below)
+		}
+
+		if werr != nil {
+			t.Error(werr)
+		}
+
+		return out, err
+	}
+
+	if why := transient.prove(t); why != "" {
+		t.Errorf("a cgroup below gone while it was walked: Prove = %q, want the fork passed", why)
+	}
+
+	if transientMains < 2 {
+		t.Errorf("containerd's unit was looked at %d times, want it looked at again", transientMains)
+	}
+
 	// A KEPT CONTAINER dockerd PAUSED, which it reports running: frozen is not running.
 	paused := newWarmGuest(t)
 	paused.b.CarryStack(stackAt)

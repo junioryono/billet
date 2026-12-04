@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -438,8 +439,9 @@ func warmTimeout(cs []warmContainer, last map[string]string) error {
 		strings.Join(slices.Compact(named), ", "))
 }
 
-// accountBound bounds waiting, at the fork's release, for what a shim or containerd runs for
-// a moment (a healthcheck's exec) to leave containerd's unit, and accountPoll is how often
+// accountBound bounds how long the release goes on looking, after a look that was not clean,
+// for what a shim or containerd runs for a moment (a healthcheck's exec) to leave
+// containerd's unit; a clean look is taken whenever it comes, and accountPoll is how often
 // the unit is read again meanwhile.
 const (
 	accountBound = 5 * time.Second
@@ -469,6 +471,10 @@ func (b *Barrier) warmFinal(ctx context.Context, s *warmStack, mark uint64) erro
 		}
 
 		if waited >= accountBound || b.since(begun) >= accountBound || ctx.Err() != nil {
+			if stray < 0 {
+				return errors.New("containerd's unit changed under every look at it")
+			}
+
 			return fmt.Errorf("containerd's unit runs process %d, which is neither its main process nor a warm "+
 				"container's shim", stray)
 		}
@@ -479,7 +485,7 @@ func (b *Barrier) warmFinal(ctx context.Context, s *warmStack, mark uint64) erro
 
 // warmLook is one look at the warm stack: refused unless every warm container is ready, and
 // the first process in containerd's unit that is neither its main process nor one of their
-// shims, zero for none. A process read once and gone by its stat is not counted: it left.
+// shims, zero for none, or -1 for a unit that changed while it was walked.
 func (b *Barrier) warmLook(ctx context.Context, cs []warmContainer, mark uint64) (int, error) {
 	allowed := map[int]bool{}
 
@@ -518,12 +524,22 @@ func (b *Barrier) warmLook(ctx context.Context, cs []warmContainer, mark uint64)
 
 	allowed[main] = true
 
-	// EVERY CGROUP OF THE UNIT, its own and every one below it.
+	// EVERY CGROUP OF THE UNIT, its own and every one below it, BY WHAT EACH LISTS: a pid
+	// listed and not allowed makes the look unclean whether or not it is still there, since
+	// one that forked and ended between the listing and a read of it leaves a child the
+	// listing never named; and a cgroup below gone while it was walked does too. Only a look
+	// that lists nothing else is clean.
 	unit := b.path(filepath.Join(cgroupRoot, containerdService))
 
 	var stray int
 
 	err = filepath.WalkDir(unit, func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) && path != unit {
+			stray = -1
+
+			return fs.SkipAll
+		}
+
 		if err != nil {
 			return err
 		}
@@ -532,16 +548,27 @@ func (b *Barrier) warmLook(ctx context.Context, cs []warmContainer, mark uint64)
 			return nil
 		}
 
-		procs, err := b.userProcesses(ctx, path)
+		listed, err := os.ReadFile(filepath.Join(path, "cgroup.procs"))
+		if errors.Is(err, fs.ErrNotExist) && path != unit {
+			stray = -1
+
+			return fs.SkipAll
+		}
+
 		if err != nil {
 			return err
 		}
 
-		for _, p := range procs {
-			if !allowed[p.pid] {
-				stray = p.pid
+		for _, field := range strings.Fields(string(listed)) {
+			pid, err := strconv.Atoi(field)
+			if err != nil {
+				return errors.New("a cgroup lists a process that is not a number")
+			}
 
-				return nil
+			if !allowed[pid] {
+				stray = pid
+
+				return fs.SkipAll
 			}
 		}
 
