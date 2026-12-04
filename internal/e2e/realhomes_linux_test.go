@@ -269,7 +269,10 @@ func (g *homeShell) runErr(command string) (string, string, error) {
 // RADOS half, the ceph client; BILLET_TEST_CEPHFS_ADMIN_KEYRING lets it read the keys
 // back. Every image, volume, jail and key it makes is named for it and removed.
 func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.T) {
-	env := requireRealWorkspaceHost(t)
+	env, ok := requireRealWorkspaceHost(t)
+	if !ok {
+		return
+	}
 	homes := requireRealHomes(t)
 
 	var (

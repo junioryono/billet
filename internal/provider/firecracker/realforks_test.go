@@ -36,7 +36,10 @@ import (
 //
 // It skips wherever requireRealHost does: everywhere but a prepared host.
 func TestRealFirecrackerRestoresAGoldenAsManyForks(t *testing.T) {
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 
 	p, err := New(selftestDeployment, env.cfg, env.disk, WithBootWait(20*time.Second))
 	if err != nil {

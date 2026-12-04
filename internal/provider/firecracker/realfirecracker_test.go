@@ -82,7 +82,10 @@ func TestTheRealHostIdentityIsOneNewWillAccept(t *testing.T) {
 // nowhere else. Everything it needs beyond firecracker itself is stated in the skip
 // messages, so a host that is nearly ready says which part is missing.
 func TestRealFirecrackerLaunchAndDestroy(t *testing.T) {
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 
 	p, err := New(selftestDeployment, env.cfg, env.disk,
 		WithBootWait(20*time.Second))
@@ -178,7 +181,10 @@ func TestRealFirecrackerLaunchAndDestroy(t *testing.T) {
 // that survives blocks every relaunch of that lease, and a mapped device holds pool
 // space no sweep will find.
 func TestRealFirecrackerDestroyLeavesNothing(t *testing.T) {
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 
 	p, err := New(selftestDeployment, env.cfg, env.disk, WithBootWait(20*time.Second))
 	if err != nil {
@@ -276,8 +282,9 @@ type realHost struct {
 // and a jail-uid range apart from a production node's. Called in the machine's own
 // namespace, it builds one and runs this test again inside it, ending this run; a
 // workspace's veth, the workspace and egress tables a restore makes are then the
-// sandbox's, and go with it.
-func requireRealHost(t *testing.T) realHost {
+// sandbox's, and go with it. It answers false in that outer run, whose caller returns at
+// once: its test has run inside, and passed, failed or skipped there.
+func requireRealHost(t *testing.T) (realHost, bool) {
 	t.Helper()
 
 	// NOT PARALLEL, and deliberately: these share the host's jailer, its cgroup
@@ -287,8 +294,9 @@ func requireRealHost(t *testing.T) realHost {
 		t.Skip("not root: the jailer chroots, mknods a device node and attaches a tap")
 	}
 
-	if err := checkKVM(); err != nil {
-		t.Skipf("no usable /dev/kvm: %v", err)
+	// ITS STATUS BEFORE THE SANDBOX, which a read alone tells; whether it opens, inside it.
+	if _, err := os.Stat("/dev/kvm"); err != nil {
+		t.Skipf("no /dev/kvm: %v", err)
 	}
 
 	image := os.Getenv("BILLET_TEST_GOLDEN_IMAGE")
@@ -313,7 +321,14 @@ func requireRealHost(t *testing.T) realHost {
 	disk := realDisk(t)
 
 	// EVERYTHING ABOVE SKIPS BEFORE ANY SANDBOX IS MADE.
-	sandbox := realsandbox.Enter(t)
+	sandbox, ok := realsandbox.Enter(t)
+	if !ok {
+		return realHost{}, false
+	}
+
+	if err := checkKVM(); err != nil {
+		t.Skipf("no usable /dev/kvm: %v", err)
+	}
 
 	cfg.Bridge, cfg.ChrootBase = sandbox.Bridge, sandbox.ChrootBase
 	cfg.JailUIDMin, cfg.JailUIDCount = sandbox.JailUIDMin, sandbox.JailUIDCount
@@ -332,7 +347,7 @@ func requireRealHost(t *testing.T) realHost {
 		disk:  disk,
 		image: image,
 		lease: freshLease(t),
-	}
+	}, true
 }
 
 // realDisk drives the actual rbd command, through the same shape the wiring uses.
@@ -775,7 +790,10 @@ func freshLease(t *testing.T) string {
 // so the next launch gets bt-1, named by its deployment's and jail's alias, and its destroy
 // takes bt-1 and leaves bt-0.
 func TestRealFirecrackerLaunchesBesideATapNameAnotherDeviceHolds(t *testing.T) {
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 
 	p, err := New(selftestDeployment, env.cfg, env.disk, WithBootWait(20*time.Second))
 	if err != nil {
@@ -857,7 +875,10 @@ func TestRealFirecrackerLaunchesBesideATapNameAnotherDeviceHolds(t *testing.T) {
 // it as gone. Against the real jailer and kernel, Destroy kills it as a group, and its cgroup,
 // read where billet's record says, holds nothing after.
 func TestRealFirecrackerStopsAVMMThroughItsCgroup(t *testing.T) {
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 
 	p, err := New(selftestDeployment, env.cfg, env.disk, WithBootWait(20*time.Second))
 	if err != nil {

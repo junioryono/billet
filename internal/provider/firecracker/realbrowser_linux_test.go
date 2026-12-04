@@ -46,7 +46,10 @@ import (
 // another from the one golden (default 3), each timed. It runs in the sandbox requireRealHost
 // gives it, never beside a production node in the host's network namespace (#1257).
 func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
-	env, pool := requireRealBrowserHost(t)
+	env, pool, ok := requireRealBrowserHost(t)
+	if !ok {
+		return
+	}
 
 	runs := 3
 	if raw := os.Getenv("BILLET_TEST_BROWSER_RUNS"); raw != "" {
@@ -68,8 +71,9 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 }
 
 // requireRealBrowserHost is requireRealHost's host, and the range a session's veth is
-// drawn from, once the environment says its golden image carries the browser engine.
-func requireRealBrowserHost(t *testing.T) (realHost, string) {
+// drawn from, once the environment says its golden image carries the browser engine; false,
+// as requireRealHost's, in the outer run.
+func requireRealBrowserHost(t *testing.T) (realHost, string, bool) {
 	t.Helper()
 
 	pool := os.Getenv("BILLET_TEST_WORKSPACE_NETWORK")
@@ -82,9 +86,12 @@ func requireRealBrowserHost(t *testing.T) (realHost, string) {
 	}
 
 	// LAST, since it builds the sandbox once nothing above has skipped.
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return realHost{}, "", false
+	}
 
-	return env, pool
+	return env, pool, true
 }
 
 // newRealBrowserGolden is a provider whose sessions draw their veths from pool, their

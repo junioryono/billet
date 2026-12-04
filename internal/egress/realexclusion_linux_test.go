@@ -33,7 +33,9 @@ func TestRealEgressExclusionRefusesASecondHost(t *testing.T) {
 	}
 
 	// THE SANDBOX'S OWN EXCLUSION, named for its namespace, is removed with it.
-	realsandbox.Enter(t)
+	if _, ok := realsandbox.Enter(t); !ok {
+		return
+	}
 
 	firstDir, secondDir := t.TempDir(), t.TempDir()
 

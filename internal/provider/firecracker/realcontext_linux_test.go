@@ -39,7 +39,10 @@ import (
 // that runs workspaces: a session's restore makes the host's workspace rules again, for
 // its own address range alone, which would cut a running workspace's outbound traffic.
 func TestRealFirecrackerKeepsASignInAcrossSessions(t *testing.T) {
-	env, pool := requireRealBrowserHost(t)
+	env, pool, ok := requireRealBrowserHost(t)
+	if !ok {
+		return
+	}
 
 	p, snapshot, evidence := newRealBrowserGolden(t.Context(), t, env, pool, "selftest-context-")
 

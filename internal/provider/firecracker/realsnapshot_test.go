@@ -24,7 +24,10 @@ import (
 //
 // It skips wherever requireRealHost does: everywhere but a prepared host.
 func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 
 	golden, err := New(selftestDeployment, env.cfg, env.disk, WithBootWait(20*time.Second))
 	if err != nil {

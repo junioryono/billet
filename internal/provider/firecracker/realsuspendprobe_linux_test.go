@@ -38,7 +38,10 @@ func TestRealProbeSuspendScratch(t *testing.T) {
 		t.Skip("set BILLET_TEST_SUSPEND_PROBE=1 to probe #514's scratch on a prepared host")
 	}
 
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 
 	tag := os.Getenv("BILLET_TEST_SANDBOX_TAG")
 	if len(tag) != 6 {
