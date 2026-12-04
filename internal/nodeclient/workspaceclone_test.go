@@ -113,3 +113,36 @@ func TestACloneIsTakenOnlyOnTheWireThatCarriesIt(t *testing.T) {
 		}
 	}
 }
+
+// componentsCompute answers every workspace command done, naming a generation's components.
+type componentsCompute struct{ workspaceCompute }
+
+func (componentsCompute) WorkspaceCommand(context.Context, nodeapi.CommandKind, nodeapi.WorkspaceCommand,
+	bool,
+) nodeapi.CommandResult {
+	components := []string{"claude-code"}
+
+	return nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{GoldenComponents: &components}}
+}
+
+// WHAT A GOLDEN'S GENERATION CARRIES IS SAID ONLY ON THE WIRE THAT CARRIES IT (#1230): a plane
+// below it would refuse the whole answer, so the field is left out there, the capture still
+// answered done.
+func TestAGoldensComponentsAreSaidOnlyOnTheWireThatCarriesThem(t *testing.T) {
+	t.Parallel()
+
+	cmd := nodeapi.Command{ID: "c1", Kind: nodeapi.CommandGoldenCapture,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
+
+	below := execute(t.Context(), &componentsCompute{}, cmd, false, nodeapi.VersionGoldenComponents-1)
+	if !below.OK || below.Workspace == nil || below.Workspace.GoldenComponents != nil {
+		t.Errorf("below the components' wire answered %+v (%s), want done and none named", below.Workspace,
+			below.Error)
+	}
+
+	at := execute(t.Context(), &componentsCompute{}, cmd, false, nodeapi.VersionGoldenComponents)
+	if !at.OK || at.Workspace == nil || at.Workspace.GoldenComponents == nil ||
+		len(*at.Workspace.GoldenComponents) != 1 {
+		t.Errorf("at the components' wire answered %+v (%s), want them named", at.Workspace, at.Error)
+	}
+}

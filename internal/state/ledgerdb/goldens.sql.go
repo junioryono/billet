@@ -7,6 +7,7 @@ package ledgerdb
 
 import (
 	"context"
+	"database/sql"
 )
 
 const countGoldenHolders = `-- name: CountGoldenHolders :one
@@ -172,7 +173,7 @@ const listGoldens = `-- name: ListGoldens :many
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
        requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind,
-       network, application, application_commit, application_digest
+       network, application, application_commit, application_digest, components
   FROM goldens
  WHERE (CAST($1 AS BIGINT) = 1 OR state NOT IN ('removed', 'failed'))
  ORDER BY created_at DESC, id
@@ -224,6 +225,7 @@ func (q *Queries) ListGoldens(ctx context.Context, arg ListGoldensParams) ([]Gol
 			&i.Application,
 			&i.ApplicationCommit,
 			&i.ApplicationDigest,
+			&i.Components,
 		); err != nil {
 			return nil, err
 		}
@@ -242,7 +244,7 @@ const listPublishedGoldens = `-- name: ListPublishedGoldens :many
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
        requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind,
-       network, application, application_commit, application_digest
+       network, application, application_commit, application_digest, components
   FROM goldens
  WHERE state = 'published'
  ORDER BY created_at, id
@@ -290,6 +292,7 @@ func (q *Queries) ListPublishedGoldens(ctx context.Context) ([]Golden, error) {
 			&i.Application,
 			&i.ApplicationCommit,
 			&i.ApplicationDigest,
+			&i.Components,
 		); err != nil {
 			return nil, err
 		}
@@ -308,7 +311,7 @@ const listUnsettledGoldens = `-- name: ListUnsettledGoldens :many
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
        requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind,
-       network, application, application_commit, application_digest
+       network, application, application_commit, application_digest, components
   FROM goldens
  WHERE state IN ('building', 'publishing', 'retired', 'removing')
  ORDER BY created_at, id
@@ -355,6 +358,7 @@ func (q *Queries) ListUnsettledGoldens(ctx context.Context) ([]Golden, error) {
 			&i.Application,
 			&i.ApplicationCommit,
 			&i.ApplicationDigest,
+			&i.Components,
 		); err != nil {
 			return nil, err
 		}
@@ -384,7 +388,7 @@ const readGolden = `-- name: ReadGolden :one
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
        requested_by, created_at, published_at, retired_at, removed_at, detail, repository_id, kind,
-       network, application, application_commit, application_digest
+       network, application, application_commit, application_digest, components
   FROM goldens WHERE id = $1
 `
 
@@ -422,6 +426,7 @@ func (q *Queries) ReadGolden(ctx context.Context, id string) (Golden, error) {
 		&i.Application,
 		&i.ApplicationCommit,
 		&i.ApplicationDigest,
+		&i.Components,
 	)
 	return i, err
 }
@@ -430,8 +435,8 @@ const recordGoldenEvidence = `-- name: RecordGoldenEvidence :execrows
 UPDATE goldens
    SET deployment = $1, disk = $2, fingerprint = $3,
        record_digest = $4, state_digest = $5,
-       memory_digest = $6, state = 'publishing'
- WHERE id = $7 AND state = 'building'
+       memory_digest = $6, components = $7, state = 'publishing'
+ WHERE id = $8 AND state = 'building'
 `
 
 type RecordGoldenEvidenceParams struct {
@@ -441,12 +446,15 @@ type RecordGoldenEvidenceParams struct {
 	RecordDigest string
 	StateDigest  string
 	MemoryDigest string
+	Components   sql.NullString
 	ID           string
 }
 
 // What the golden-build compute's node reported its capture published. Only while
 // the golden is building: evidence is written once, and never over a record a
 // restore may already have carried.
+// components is the generation's installed components as its node read them (#1230),
+// NULL for a node that could not tell, written with the evidence and never after.
 func (q *Queries) RecordGoldenEvidence(ctx context.Context, arg RecordGoldenEvidenceParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, recordGoldenEvidence,
 		arg.Deployment,
@@ -455,6 +463,7 @@ func (q *Queries) RecordGoldenEvidence(ctx context.Context, arg RecordGoldenEvid
 		arg.RecordDigest,
 		arg.StateDigest,
 		arg.MemoryDigest,
+		arg.Components,
 		arg.ID,
 	)
 	if err != nil {

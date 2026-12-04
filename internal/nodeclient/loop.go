@@ -2200,6 +2200,12 @@ func execute(
 			// record names, and the field is only a hint.
 			res.Error = fmt.Sprintf("command %q carries a home or an agent's start, which needs protocol %d, and "+
 				"this registration negotiated %d", cmd.Kind, nodeapi.VersionHomes, negotiated)
+		case (cmd.Workspace.AgentPrompt != "" || cmd.Workspace.AgentPermissionMode != "") &&
+			negotiated < nodeapi.VersionAgentPrompt:
+			// AN AGENT'S PROMPT ONLY ON THE WIRE THAT CARRIES IT (#1321): a plane below it never
+			// sends one, so one that does is not to be trusted with what it meant.
+			res.Error = fmt.Sprintf("command %q carries an agent's prompt, which needs protocol %d, and this "+
+				"registration negotiated %d", cmd.Kind, nodeapi.VersionAgentPrompt, negotiated)
 		case cephHomeOf(cmd.Workspace) && negotiated < nodeapi.VersionPlaneHomes:
 			// A CEPHFS HOME ONLY ON THE WIRE AT WHICH THE CONTROL PLANE PROVISIONS IT (#1157): a
 			// plane below it sends the owner alone, for a node that provisions its own, which
@@ -2225,6 +2231,18 @@ func execute(
 			// never sends one, and its answer would carry what that plane cannot read.
 			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
 				cmd.Kind, nodeapi.VersionHomesProbe, negotiated)
+		case (cmd.Kind == nodeapi.CommandGoldenHeld || cmd.Workspace.Application != nil ||
+			len(cmd.Workspace.ClearedTokens) > 0 || cmd.Workspace.Deliveries.Has(nodeapi.DeliveryGoldenBuildToken)) &&
+			negotiated < nodeapi.VersionApplicationGolden:
+			// AN APPLICATION'S BUILD ONLY ON THE WIRE THAT CARRIES IT (#518): a plane below it
+			// never sends one, and one that did would have its application built as an image
+			// alone, which a golden recording one must never be.
+			res.Error = fmt.Sprintf("command %q carries an application golden's build, which needs protocol %d, "+
+				"and this registration negotiated %d", cmd.Kind, nodeapi.VersionApplicationGolden, negotiated)
+
+			if cmd.Kind == nodeapi.CommandGoldenBuild {
+				res.Workspace = &nodeapi.WorkspaceResult{NotAttempted: true}
+			}
 		case cmd.Kind == nodeapi.CommandBrowserLaunch && negotiated < nodeapi.VersionBrowserSessions:
 			// A BROWSER SESSION ONLY ON THE WIRE THAT CARRIES IT (#1022): a plane below it
 			// never sends one, and its answer would carry what that plane cannot read.
@@ -2267,6 +2285,13 @@ func execute(
 				}
 
 				out.OK, out.Error = false, unheld
+			}
+
+			// WHAT A GOLDEN'S GENERATION CARRIES, ONLY ON THE WIRE THAT CARRIES IT (#1230): a plane
+			// below it would refuse the whole answer, and records the golden as carrying nothing
+			// it was told.
+			if out.Workspace != nil && negotiated < nodeapi.VersionGoldenComponents {
+				out.Workspace.GoldenComponents = nil
 			}
 
 			return out

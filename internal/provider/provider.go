@@ -229,6 +229,10 @@ type Spec struct {
 	// Workload is what this spec runs: a job, the zero value, a golden's build, or a
 	// workspace's VMM.
 	Workload Workload
+	// Application is what a WorkloadGoldenBuild spec's guest brings up (#518): the
+	// application its repository declares, which the guest clones at its commit and builds
+	// before its hold. Nil is a golden of its image alone, and any other workload's.
+	Application *GoldenApplication
 	// Workspace is what a WorkloadWorkspace spec's VMM runs, and the namespace a
 	// WorkloadBrowser spec's runs in (with no volume and no preview port); nil for any
 	// other.

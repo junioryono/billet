@@ -155,6 +155,19 @@ func (p *Provider) Capture(ctx context.Context, instance, snapshot, scope string
 		return provider.SnapshotEvidence{}, fmt.Errorf("simulated: %s was not launched as a golden build", instance)
 	}
 
+	// AN APPLICATION'S BUILD ONLY BY ITS OWN CAPTURE (#518), as a firecracker host takes it.
+	if r.application != nil {
+		return provider.SnapshotEvidence{}, fmt.Errorf("simulated: %s is an application's build, and is captured "+
+			"only naming its application and the tokens it clears", instance)
+	}
+
+	return p.captureLocked(r, builder, snapshot, scope)
+}
+
+// captureLocked publishes r's golden; the caller holds the host's lock.
+func (p *Provider) captureLocked(r *record, builder, snapshot, scope string) (provider.SnapshotEvidence, error) {
+	r.captured = true
+
 	if existing, ok := p.host.goldens[snapshot]; ok {
 		if existing.owner == p.owner && existing.evidence.Builder == builder {
 			return existing.evidence, nil
@@ -395,6 +408,7 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 		r.previewURLs = slices.Clone(spec.Workspace.PreviewURLs)
 		r.repository = spec.Workspace.Repository
 		r.conversation, r.resume = spec.Workspace.AgentConversation, spec.Workspace.AgentResume
+		r.prompt, r.permissionMode = spec.Workspace.AgentPrompt, spec.Workspace.AgentPermissionMode
 
 		if tok := deliveredToken(spec); tok != nil {
 			p.host.installLocked(r, tok, tokenByStart)
@@ -1021,6 +1035,21 @@ func (h *Host) AgentStart(workspace string) (string, bool, bool) {
 	}
 
 	return "", false, false
+}
+
+// AgentTask is what the running VMM of workspace asked its agent when its conversation
+// began, and how it asks for permissions (#1321); found is whether one runs.
+func (h *Host) AgentTask(workspace string) (string, string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	for _, r := range h.instances {
+		if r.workload == provider.WorkloadWorkspace && r.workspace == workspace {
+			return r.prompt, r.permissionMode, true
+		}
+	}
+
+	return "", "", false
 }
 
 // PreviewURLs is what the guest of the running VMM of workspace was told its preview

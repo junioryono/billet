@@ -1414,6 +1414,9 @@ type trashHold struct {
 	// disks, and rootPurges how many this client had purged before it was asked.
 	golden     bool
 	rootPurges uint64
+	// settleRefused says a settlement of the entry was refused or failed (#1282): asked again
+	// only once trashHeldRecheck has passed.
+	settleRefused bool
 }
 
 // holdTrash remembers that a child holds a trash entry.
@@ -1446,6 +1449,10 @@ func (c *Client) trashHeldDue(hold trashHold, now time.Time) bool {
 		return true
 	}
 
+	if hold.settleRefused {
+		return false
+	}
+
 	if hold.golden {
 		changed := c.cacheRemovals.Load() != hold.removals || c.rootPurges.Load() != hold.rootPurges
 
@@ -1471,7 +1478,8 @@ const goldenHeldRecheck = time.Minute
 // a copy-on-write child still reads (ENOTEMPTY), which is every retired writer
 // whose generation is live and every reclaimed golden a fork still runs from
 // (measured, 2026-11-30: exit 39 until the fork is gone), is left for a later
-// purge, one already gone counts
+// purge; a builder's clone refused the same way because it carries its capture
+// generations is settled by a claim instead (trashclaim.go, #1282); one already gone counts
 // as done, and one that fails for any other reason does not stop the rest: each
 // failure is reported together at the end.
 func (c *Client) PurgeTrash(ctx context.Context) (int, error) {
@@ -1487,7 +1495,12 @@ func (c *Client) PurgeTrash(ctx context.Context) (int, error) {
 	// ONE YIELDING BUDGET FOR THE WHOLE PASS, both of its deletion phases.
 	budget := newYieldBudget(purgePassYieldMax)
 
+	// A CLAIM A CRASH LEFT IN THE POOL IS FINISHED FIRST, back into the trash this pass lists
+	// (#1282).
+	claimed := c.finishOwnTrashClaims(ctx)
+
 	purged, failures := c.purgeTrashEntries(ctx, budget)
+	failures = append(claimed, failures...)
 
 	finished, unfinished := c.finishHalfRemoved(ctx, budget)
 
@@ -1525,6 +1538,14 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 		if kind, _, ok := cacheImageName(image.Name); !strings.HasPrefix(image.Name, "billet-") &&
 			!goldenTrashName(image.Name) && !workspaceTrashName(image.Name) && (!ok || kind != "v") {
 			continue
+		}
+
+		// A CLAIM'S NAME ONLY FOR THE ENTRY IT ENCODES (#1282): any other entry under one, even
+		// one carrying nothing, is not billet's to delete.
+		if strings.HasPrefix(image.Name, trashClaimPrefix) {
+			if _, claimed, _, ok := parseTrashClaim(image.Name); !ok || claimed != image.ID {
+				continue
+			}
 		}
 
 		if image.ID == "" || strings.ContainsAny(image.ID, "/@") ||
@@ -1604,9 +1625,34 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 					err = c.rbdCmdWithin(ctx, PurgeTimeout, noBlocklist("trash", "rm", d.handle)...)
 				}
 
+				// A BUILDER'S CLONE CARRYING ITS CAPTURE GENERATIONS is settled and deleted, not
+				// held as one a child reads (#1282, trashclaim.go). One that cannot be settled is
+				// reported and held, as one a child holds is.
+				if _, settleable := settleableName(d.name); isImageNotEmpty(err) && settleable {
+					id := strings.TrimPrefix(d.handle, c.cfg.CachePool+"/")
+
+					settled, settleErr := c.settleCarriedGenerations(ctx, d.name, id)
+					if settleErr != nil {
+						mu.Lock()
+						failures = append(failures, fmt.Errorf("ceph: delete %s (%s) from the trash: %w",
+							d.name, d.handle, settleErr))
+						// ASKED AGAIN BY THE HOUR, NOT AT EVERY REMOVAL: a settlement refused
+						// costs a claim each time it is asked.
+						hold.at, hold.settleRefused = c.now(), true
+						c.holdTrash(d.handle, hold)
+						mu.Unlock()
+
+						continue
+					}
+
+					if settled {
+						err = c.rbdCmdWithin(ctx, PurgeTimeout, noBlocklist("trash", "rm", d.handle)...)
+					}
+				}
+
 				mu.Lock()
 				switch {
-				case err == nil || isNoSuchFile(err):
+				case err == nil:
 					purged++
 
 					if strings.HasPrefix(d.name, "billet-") {
@@ -1615,7 +1661,9 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 				case isImageNotEmpty(err):
 					hold.at = c.now()
 					c.holdTrash(d.handle, hold)
-				case exitedWith(err, enoent):
+				// AN ENOENT BY ITS EXIT STATUS OR ITS WORDS, proved by the trash's listing either
+				// way: rbd prints `(2) No such file or directory` for a keyring it cannot find too.
+				case exitedWith(err, enoent) || isNoSuchFile(err):
 					vanished = append(vanished, d)
 					absent = append(absent, fmt.Errorf("ceph: delete %s (%s) from the trash: %w",
 						d.name, d.handle, err))

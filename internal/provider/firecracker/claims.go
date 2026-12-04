@@ -615,6 +615,33 @@ type resources struct {
 	// Unique is what a restored fork proved before it was released (#938), nil for a
 	// guest that booted, and for a fork that never proved it, which is never released.
 	Unique *uniqueRecord `json:"unique,omitempty"`
+	// Application is the application a golden build's guest brings up (#518), recorded
+	// before the guest is started: only a build recorded with one is handed its token, and
+	// only for that repository.
+	Application *applicationRecord `json:"application,omitempty"`
+	// BuildTokenHeld is a golden build's token held by its guest's receiver, recorded once
+	// the receiver answered held, so a poll asked again pushes none twice.
+	BuildTokenHeld bool `json:"build_token_held,omitempty"`
+	// BuildTokens is every token recorded, by fingerprint and expiry, before a byte of it was
+	// written to the build's guest: what a capture must be told is cleared. This file is
+	// root's alone and outside the jail's root, and neither value is ever logged.
+	BuildTokens []pushedToken `json:"build_tokens,omitempty"`
+}
+
+// pushedToken is a build token as its jail records it before it is pushed (#518).
+type pushedToken struct {
+	Fingerprint string    `json:"fingerprint"`
+	ExpiresAt   time.Time `json:"expires_at"`
+}
+
+// applicationRecord is the application a golden build's guest was started to bring up, by
+// what names it: the repository by name and GitHub's id, and the commit and the
+// declaration's digest its hold claims.
+type applicationRecord struct {
+	Repository   string `json:"repository"`
+	RepositoryID int64  `json:"repository_id"`
+	Commit       string `json:"commit"`
+	Digest       string `json:"digest"`
 }
 
 // zero reports whether r records nothing: what a struct comparison said before r held a
@@ -851,7 +878,9 @@ func keepEither(a, b resources) resources {
 const defaultProcMountsPath = "/proc/mounts"
 
 func (p *Provider) cgroupExecDirs() (string, []string, error) {
-	root, err := cgroup2Mount(p.procMountsPath)
+	// THE STOP'S PROVED ROOT (#1392): a view of a subtree would list none of them, and the
+	// lifecycle-only cleanup would read that as nothing left to remove.
+	root, mount, err := p.cgroupRoot()
 	if err != nil {
 		return "", nil, err
 	}
@@ -868,6 +897,11 @@ func (p *Provider) cgroupExecDirs() (string, []string, error) {
 			return "", nil, fmt.Errorf("firecracker: inspect cgroup entry %s: %w", entry.Name(), err)
 		}
 		if info.IsDir() && strings.Contains(entry.Name(), "firecracker") {
+			// ON THE HIERARCHY, not mounted over: what is beneath it is what the jailer made.
+			if err := p.onTheHierarchy(filepath.Join(root, entry.Name()), mount); err != nil {
+				return "", nil, err
+			}
+
 			dirs = append(dirs, entry.Name())
 		}
 	}
@@ -910,9 +944,23 @@ func decodeMountPath(path string) string {
 // that cannot be deleted, and a non-empty one means processes are still in it, which
 // is a refusal worth hearing rather than a state to force past.
 func (p *Provider) removeCgroup(j jail) error {
-	root, err := cgroup2Mount(p.procMountsPath)
+	// THE SAME PROVED ROOT AS THE STOP'S (#1392): a view that answered absent would read a
+	// cgroup removed that is not.
+	root, mount, err := p.cgroupRoot()
 	if err != nil {
 		return err
+	}
+
+	// AND THE EXECUTABLE'S DIRECTORY AND THE CGROUP'S ON IT, where they are there: an
+	// absence read beneath a mount over either is no cgroup removed.
+	for _, dir := range []string{filepath.Join(root, j.execName), filepath.Join(root, j.execName, j.id)} {
+		if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+
+		if err := p.onTheHierarchy(dir, mount); err != nil {
+			return err
+		}
 	}
 
 	return p.removeCgroupAtFn(root, j)

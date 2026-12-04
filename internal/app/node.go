@@ -933,7 +933,7 @@ func NewProvider(cfg *config.Config, deployment string) (provider.Provider, erro
 		// THE STORAGE IS BUILT HERE AND HANDED IN, because a provider and a store
 		// are siblings that may not import each other. This is the one place that
 		// knows about both.
-		store, err := ceph.New(*cfg.Node.Ceph, WorkspaceVolumeLock(cfg)...)
+		store, err := ceph.New(*cfg.Node.Ceph, RootDiskStoreOptions(cfg, deployment)...)
 		if err != nil {
 			return nil, err
 		}

@@ -3,9 +3,11 @@ package alloc
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/junioryono/billet/internal/config"
@@ -148,7 +150,10 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, req.VCPU, req.Memory,
 			func(_ nodeRow, c workspaceCaps) bool {
-				return c.builds && c.store != ""
+				// AN APPLICATION ONLY WHERE ONE IS BUILT (#518): a host below the wire would
+				// build the image alone.
+				return c.builds && c.store != "" &&
+					(req.Application == "" || c.wire >= ApplicationGoldenWireVersion)
 			})
 		if err != nil {
 			return err
@@ -263,6 +268,23 @@ func checkApplication(req GoldenBuildRequest) error {
 func (a *Allocator) RecordGoldenEvidence(
 	ctx context.Context, computeID string, epoch int64, holder, deployment string, ev workspace.GoldenEvidence,
 ) error {
+	return a.RecordGoldenEvidenceWith(ctx, computeID, epoch, holder, deployment, ev, nil)
+}
+
+// RecordGoldenEvidenceWith is RecordGoldenEvidence with the image components the capture's
+// node read for the golden's generation (#1230), written in the same update and never
+// after: nil records none (a node that could not tell, or one before the wire carried
+// them), and an unknown name refuses the record. A repeat with the same evidence changes
+// nothing, components included.
+func (a *Allocator) RecordGoldenEvidenceWith(
+	ctx context.Context, computeID string, epoch int64, holder, deployment string, ev workspace.GoldenEvidence,
+	components *[]config.ImageComponent,
+) error {
+	encoded, err := encodeComponents(components)
+	if err != nil {
+		return err
+	}
+
 	if missing := ev.Complete(); missing != "" {
 		return fmt.Errorf("%w: the golden's evidence has no %s", ErrEvidenceRefused, missing)
 	}
@@ -312,7 +334,7 @@ func (a *Allocator) RecordGoldenEvidence(
 
 		rows, err := q.RecordGoldenEvidence(ctx, ledgerdb.RecordGoldenEvidenceParams{
 			ID: golden.ID, Deployment: ev.Deployment, Disk: ev.Disk, Fingerprint: ev.Fingerprint,
-			RecordDigest: ev.Record, StateDigest: ev.State, MemoryDigest: ev.Memory,
+			RecordDigest: ev.Record, StateDigest: ev.State, MemoryDigest: ev.Memory, Components: encoded,
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: record golden %s's evidence: %w", golden.ID, err)
@@ -517,8 +539,7 @@ func (a *Allocator) Goldens(ctx context.Context, includeRemoved bool, limit int)
 		}
 
 		for idx := range rows {
-			r := &rows[idx]
-			out = append(out, goldenFrom(*r))
+			out = append(out, goldenFrom(rows[idx]))
 		}
 
 		return nil
@@ -558,8 +579,7 @@ func (a *Allocator) UnsettledGoldens(ctx context.Context) ([]workspace.Golden, e
 		}
 
 		for idx := range rows {
-			r := &rows[idx]
-			out = append(out, goldenFrom(*r))
+			out = append(out, goldenFrom(rows[idx]))
 		}
 
 		return nil
@@ -695,7 +715,23 @@ func readGoldenTx(ctx context.Context, q state.ReadOps, id string) (workspace.Go
 	return goldenFrom(row), nil
 }
 
+// goldenFrom is a golden's row as billet reads it. A record of its components that does not
+// read is that golden's could-not-tell, carried on it for the one start and display that
+// read it, never an error of every read of the golden: its lifecycle, the lists every other
+// golden is judged in and its builder's release read nothing of it.
 func goldenFrom(r ledgerdb.Golden) workspace.Golden {
+	// NULL IS A GOLDEN THAT RECORDS NONE, which adds no agent's hosts.
+	var components workspace.GoldenComponents
+
+	if r.Components.Valid {
+		list, err := decodeComponents(r.Components.String)
+		if err != nil {
+			components = workspace.UnreadableComponents(fmt.Errorf("golden %s: %w", r.ID, err))
+		} else {
+			components = workspace.RecordedComponents(list)
+		}
+	}
+
 	return workspace.Golden{
 		ID: r.ID, Kind: workspace.GoldenKind(r.Kind), Scope: r.Scope, RepositoryID: r.RepositoryID, Image: r.Image, VCPU: int(r.Vcpu),
 		Memory:   config.ByteSize(r.Memory),
@@ -704,9 +740,68 @@ func goldenFrom(r ledgerdb.Golden) workspace.Golden {
 		RequestedBy: r.RequestedBy, CreatedAt: r.CreatedAt, PublishedAt: r.PublishedAt,
 		RetiredAt: r.RetiredAt, RemovedAt: r.RemovedAt, Detail: r.Detail, Network: r.Network,
 		Application: r.Application, ApplicationCommit: r.ApplicationCommit, ApplicationDigest: r.ApplicationDigest,
+		Components: components,
 		Evidence: workspace.GoldenEvidence{
 			Deployment: r.Deployment, Builder: r.BuilderCompute, Scope: r.Scope, Disk: r.Disk,
 			Fingerprint: r.Fingerprint, Record: r.RecordDigest, State: r.StateDigest, Memory: r.MemoryDigest,
 		},
 	}
 }
+
+// encodeComponents is a golden's components as the ledger records them: NULL for nil, and
+// otherwise their names sorted and once each, an unknown name refused.
+func encodeComponents(components *[]config.ImageComponent) (sql.NullString, error) {
+	if components == nil {
+		return sql.NullString{}, nil
+	}
+
+	names := make([]string, 0, len(*components))
+
+	for _, c := range *components {
+		if !config.IsImageComponent(string(c)) {
+			return sql.NullString{}, fmt.Errorf("%w: the golden's components name %q, which this billet does not "+
+				"know", ErrEvidenceRefused, c)
+		}
+
+		if !slices.Contains(names, string(c)) {
+			names = append(names, string(c))
+		}
+	}
+
+	slices.Sort(names)
+
+	raw, err := json.Marshal(names)
+	if err != nil {
+		return sql.NullString{}, fmt.Errorf("alloc: encode a golden's components: %w", err)
+	}
+
+	return sql.NullString{String: string(raw), Valid: true}, nil
+}
+
+// decodeComponents reads a value encodeComponents wrote, or refuses one that is not a JSON
+// list of names: JSON's null, as the list or as an element, and anything outside a name's
+// grammar among them, never read as none, as an empty list or as a list read past what it
+// could not.
+func decodeComponents(raw string) ([]config.ImageComponent, error) {
+	unread := errors.New("its record of the components it carries does not read")
+
+	var names []*string
+	if err := json.Unmarshal([]byte(raw), &names); err != nil || names == nil {
+		return nil, unread
+	}
+
+	out := make([]config.ImageComponent, 0, len(names))
+	for _, n := range names {
+		if n == nil || !componentName.MatchString(*n) {
+			return nil, unread
+		}
+
+		out = append(out, config.ImageComponent(*n))
+	}
+
+	return out, nil
+}
+
+// componentName is the grammar of a component's name, as a generation's record holds it: a
+// name a newer billet knows and this one does not still reads, and adds nothing.
+var componentName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)

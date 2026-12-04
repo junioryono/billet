@@ -217,11 +217,6 @@ Command.workspace.generation_evidence.state string
 Command.workspace.generation_evidence.memory string
 Command.workspace.generation_evidence.system_snap string
 Command.workspace.generation_evidence.volume_snap string
-Command.workspace.generation_key tag omitempty
-Command.workspace.generation_key pointer
-Command.workspace.generation_key string
-Command.workspace.generation_key_id tag omitempty
-Command.workspace.generation_key_id string
 Command.workspace.view tag omitempty
 Command.workspace.view string
 Command.workspace.view_workspace tag omitempty
@@ -304,6 +299,10 @@ Command.workspace.agent_conversation tag omitempty
 Command.workspace.agent_conversation string
 Command.workspace.agent_resume tag omitempty
 Command.workspace.agent_resume bool
+Command.workspace.agent_prompt tag omitempty
+Command.workspace.agent_prompt string
+Command.workspace.agent_permission_mode tag omitempty
+Command.workspace.agent_permission_mode string
 Command.workspace.home tag omitempty
 Command.workspace.home pointer
 Command.workspace.home.backend string

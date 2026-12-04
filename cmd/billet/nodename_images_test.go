@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/junioryono/billet/internal/ops/fleetops"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 
 	"github.com/junioryono/billet/internal/ops/images"
 
@@ -15,7 +16,7 @@ import (
 func TestCompatibilitySelectionUsesTheCertificateDerivedNodeName(t *testing.T) {
 	t.Parallel()
 
-	serverCfg := writeCAConfig(t, t.TempDir())
+	serverCfg := writeCAConfig(t, ledgertest.Dir(t))
 	bundleDir := filepath.Join(t.TempDir(), "bundle")
 	if err := fleetops.CAIssue(t.Context(), processEnv(), []string{"epyc-1", "--config", serverCfg, "--out", bundleDir}); err != nil {
 		t.Fatalf("ca issue: %v", err)

@@ -90,6 +90,17 @@ type scriptedWire struct {
 	homeSilent    bool
 	// suspendAborts answers every suspend aborted, its VMM running on.
 	suspendAborts bool
+	// hold is what every golden_held answers (#518), nil for an answer that carries none,
+	// and heldHangs answers none until its asker gives up.
+	hold      *nodeapi.GoldenHold
+	heldHangs bool
+	// heldLeft is what each hanging poll's deadline left when it was asked, none for a poll
+	// asked with no deadline.
+	heldLeft []time.Duration
+	// captures answers every golden's capture with its builder's evidence, naming captured
+	// of the golden's components (#1230); unset, a capture answers no evidence.
+	captures bool
+	captured *[]string
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -136,7 +147,7 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 		Wire: wire, Provider: config.ProviderFirecracker, Homes: slices.Clone(w.homes)}, true
 }
 
-func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nodeapi.CommandKind,
+func (w *scriptedWire) WorkspaceCommand(ctx context.Context, node string, kind nodeapi.CommandKind,
 	body nodeapi.WorkspaceCommand, dispatch nodeplane.WorkspaceDispatch,
 ) (nodeapi.CommandResult, string, error) {
 	w.mu.Lock()
@@ -161,6 +172,25 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 
 	if onAsk != nil {
 		onAsk(kind)
+	}
+
+	w.mu.Lock()
+	hangs := w.heldHangs && kind == nodeapi.CommandGoldenHeld
+	w.mu.Unlock()
+
+	if hangs {
+		left := time.Duration(0)
+		if deadline, ok := ctx.Deadline(); ok {
+			left = time.Until(deadline)
+		}
+
+		w.mu.Lock()
+		w.heldLeft = append(w.heldLeft, left)
+		w.mu.Unlock()
+
+		<-ctx.Done()
+
+		return nodeapi.CommandResult{}, "", ctx.Err()
 	}
 
 	if dispatch.MinWire > speaks {
@@ -268,6 +298,14 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 		if w.echoKey && body.GenerationKey != nil {
 			res.Workspace.Generation.Record = "sha256:" + body.GenerationKey.Reveal()
 		}
+	case nodeapi.CommandGoldenCapture:
+		if w.captures {
+			res.Workspace.Evidence = &nodeapi.SnapshotEvidence{
+				Deployment: ctlDeployment, Builder: body.Compute, Scope: body.Scope, Disk: "golden-" + body.Compute + "@g1",
+				Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+			}
+			res.Workspace.GoldenComponents = w.captured
+		}
 	case nodeapi.CommandGoldenDisks:
 		res.Workspace.Disks = w.disks
 	case nodeapi.CommandGoldenReclaim:
@@ -291,6 +329,13 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 		}
 	case nodeapi.CommandWorkspaceClone:
 		res.Workspace.Clone = w.clone
+	case nodeapi.CommandGoldenHeld:
+		w.mu.Lock()
+		if w.hold != nil {
+			hold := *w.hold
+			res.Workspace.Hold = &hold
+		}
+		w.mu.Unlock()
 	case nodeapi.CommandHomesProbe:
 		res.Workspace.Probes = w.probes
 

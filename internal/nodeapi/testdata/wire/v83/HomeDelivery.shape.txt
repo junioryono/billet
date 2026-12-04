@@ -1,0 +1,28 @@
+HomeDelivery.backend string
+HomeDelivery.owner.org int64
+HomeDelivery.owner.user int64
+HomeDelivery.efs tag omitempty
+HomeDelivery.efs pointer
+HomeDelivery.efs.file_system string
+HomeDelivery.efs.region string
+HomeDelivery.efs.access_point string
+HomeDelivery.efs.access_point_arn string
+HomeDelivery.efs.mount_targets slice
+HomeDelivery.efs.mount_targets[] string
+HomeDelivery.efs.uid int64
+HomeDelivery.efs.access_key_id string
+HomeDelivery.efs.secret_access_key pointer
+HomeDelivery.efs.secret_access_key string
+HomeDelivery.efs.session_token pointer
+HomeDelivery.efs.session_token string
+HomeDelivery.efs.expires_at time
+HomeDelivery.ceph tag omitempty
+HomeDelivery.ceph pointer
+HomeDelivery.ceph.fsid string
+HomeDelivery.ceph.monitors slice
+HomeDelivery.ceph.monitors[] string
+HomeDelivery.ceph.fs string
+HomeDelivery.ceph.path string
+HomeDelivery.ceph.entity string
+HomeDelivery.ceph.key pointer
+HomeDelivery.ceph.key string
