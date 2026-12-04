@@ -233,7 +233,12 @@ func TestEachStopIsPassedOn(t *testing.T) {
 	}
 
 	if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
-		t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+		// NEVER LEFT RUNNING: a child already ended is gone, and nothing else is.
+		t.Cleanup(func() {
+			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				t.Errorf("the child could not be ended: %v", err)
+			}
+		})
 	}
 
 	stop <- syscall.SIGTERM
