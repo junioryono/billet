@@ -178,7 +178,11 @@ func (p *Provider) CaptureApplication(ctx context.Context, instance, snapshot, s
 		return provider.SnapshotEvidence{}, err
 	}
 
-	if *r.application != app {
+	// WHAT NAMES THE APPLICATION, never its build's bound, which a launch alone carries.
+	launched := *r.application
+	launched.BuildTimeout = app.BuildTimeout
+
+	if launched != app {
 		return provider.SnapshotEvidence{}, fmt.Errorf("simulated: %s was launched to build another application "+
 			"than the capture names", instance)
 	}

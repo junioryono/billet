@@ -196,7 +196,8 @@ func TestAnApplicationIsBuiltOrRefusedNeverDropped(t *testing.T) {
 
 	if len(specs) != 1 || specs[0].Application == nil ||
 		*specs[0].Application != (provider.GoldenApplication{Declaration: cmd.Application.Declaration,
-			Commit: buildCommit, Digest: buildDigest, Repository: "acme/web", RepositoryID: 7777}) {
+			Commit: buildCommit, Digest: buildDigest, Repository: "acme/web", RepositoryID: 7777,
+			BuildTimeout: goldenspec.DefaultBuildTimeout}) {
 		t.Errorf("the backend was given %+v", specs)
 	}
 
