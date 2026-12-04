@@ -142,7 +142,8 @@ func TestAWorkspaceStartGoesOnlyToAProcessThatRefusesItsOwnAddress(t *testing.T)
 func TestAStartIsDeliveredOnTheTakingProcesssOwnAnswer(t *testing.T) {
 	t.Parallel()
 
-	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+	reg := &recordingRegistrar{}
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(reg),
 		WithCommandTimeout(5*time.Second), WithOwnAddressRequired(true))
 	p.SetPollWindowForTest(50 * time.Millisecond)
 
@@ -194,6 +195,16 @@ func TestAStartIsDeliveredOnTheTakingProcesssOwnAnswer(t *testing.T) {
 	// A NAMELESS YES LENDS NOTHING to the named process that could not tell.
 	register("n1-1", nodeapi.OwnAddressUnlearned)
 	register("", nodeapi.OwnAddressRefused)
+
+	// AND THE LEDGER IS NOT TOLD YES EITHER, which placement reads.
+	reg.mu.Lock()
+	recorded := reg.last.OwnAddress
+	reg.mu.Unlock()
+
+	if recorded != alloc.OwnAddressCouldNotTell {
+		t.Fatalf("a nameless yes was recorded as %q, want could-not-tell", recorded)
+	}
+
 	held(send(), "n1-1", "a nameless registration said yes")
 
 	// A YES WHEN QUEUED, A NEW PROCESS SAYING LESS WHEN TAKEN: held.

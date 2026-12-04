@@ -582,6 +582,17 @@ func (h *handler) openWorkspaceComputes(w http.ResponseWriter, r *http.Request) 
 // negotiatedWorkspaces is the workspace capability a registration may carry at the
 // version it negotiated: none below VersionWorkspaces, so a pairing that negotiated
 // lower is placed no workspace, whatever it sent.
+// ownAddressSaid is what req says of its node's own address, as negotiated: A REGISTRATION NAMING
+// NO PROCESS NEVER SAYS YES (#1437). It keeps the name's process, and can vouch for nothing that
+// process enforces, so its yes is recorded as could-not-tell, for placement and delivery alike.
+func ownAddressSaid(req nodeapi.RegisterRequest, negotiated nodeapi.WorkspaceCapability) string {
+	if req.Incarnation == "" && negotiated.OwnAddress == nodeapi.OwnAddressRefused {
+		return nodeapi.OwnAddressUnlearned
+	}
+
+	return negotiated.OwnAddress
+}
+
 func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated int) nodeapi.WorkspaceCapability {
 	if capability == nil || negotiated < nodeapi.VersionWorkspaces {
 		return nodeapi.WorkspaceCapability{}

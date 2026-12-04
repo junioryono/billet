@@ -400,6 +400,14 @@ func TestAnNftErrorNamesNoOwnAddress(t *testing.T) {
 		t.Fatalf("the error is %v, want the address written as %q and what it wrapped kept", err, ownAddressWords)
 	}
 
+	// A SINGLE WRAP UNWRAPS TO NOTHING, and its cause is still found by type.
+	single := h.ScrubOwnAddress(fmt.Errorf("nft 203.0.113.7: %w", &os.PathError{Op: "open", Path: "x", Err: os.ErrPermission}))
+
+	var pathErr *os.PathError
+	if errors.Unwrap(single) != nil || !errors.As(single, &pathErr) || !errors.Is(single, os.ErrPermission) {
+		t.Fatalf("a singly wrapped error scrubbed is %v, want nothing unwrapped and its cause found", single)
+	}
+
 	// TWO CAUSES JOINED ARE EACH STILL MATCHED, and nothing unwraps to the words scrubbed.
 	joined := h.ScrubOwnAddress(errors.Join(fmt.Errorf("one 203.0.113.7: %w", context.Canceled),
 		fmt.Errorf("two: %w", os.ErrNotExist)))
@@ -420,6 +428,7 @@ func TestNftsErrorIsItsErrorLinesAlone(t *testing.T) {
 
 	stderr := "/dev/stdin:12:1-80: Error: Could not process rule: No such file or directory\n" +
 		"add element inet billet_egress_routed cidr_x { 45.12.9.0/30, 45.12.9.4/32, 45.12.9.6/31 }\n" +
+		"add rule inet billet_egress_routed mirror0 ip daddr 45.12.9.9 drop\n" +
 		"^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
 
 	got := errorLines(stderr)
@@ -431,6 +440,10 @@ func TestNftsErrorIsItsErrorLinesAlone(t *testing.T) {
 	if got := errorLines("nft: error while loading shared libraries: libnftables.so.1"); !strings.Contains(got,
 		"error while loading shared libraries") {
 		t.Errorf("a loader's error was dropped: %q", got)
+	}
+
+	if got := errorLines("nft: cannot open shared object file\n"); !strings.Contains(got, "cannot open shared object") {
+		t.Errorf("nft's own line naming no error word was dropped: %q", got)
 	}
 
 	if got := errorLines("add rule x 45.12.9.7\n"); got != "(nft named no error)" {

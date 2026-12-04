@@ -3,10 +3,12 @@
 package egress
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -50,13 +52,39 @@ func TestRealEgressRefusesAFullWorkspaceItsNodesRealAddress(t *testing.T) { //no
 	h := realHost(t, t.TempDir())
 	h.own = NewOwnAddresses(filepath.Join(t.TempDir(), "own-addresses.json"), probe, quiet)
 
+	// WHAT THE SANDBOX REACHES OF THE PROBE, said by kind alone: an error here would name an address.
+	if u, err := url.Parse(probe); err == nil {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		addrs, lookErr := net.DefaultResolver.LookupHost(ctx, u.Hostname())
+		cancel()
+
+		t.Logf("the probe's name resolves in the sandbox: %t (%d answers, timed out %t)", lookErr == nil, len(addrs),
+			errors.Is(lookErr, context.DeadlineExceeded) || isTimeout(lookErr))
+
+		if lookErr == nil {
+			conn, dialErr := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(t.Context(), "tcp4",
+				net.JoinHostPort(u.Hostname(), "443"))
+			if conn != nil {
+				_ = conn.Close()
+			}
+
+			t.Logf("a TCP connection to the probe from the sandbox: %t (timed out %t, refused %t)", dialErr == nil,
+				isTimeout(dialErr), errors.Is(dialErr, unix.ECONNREFUSED))
+		}
+	}
+
+	// A SWEEP OR THREE, as a node's first ones are: the sandbox's resolver may answer the first late.
 	running := map[string]bool{}
-	h.Reconcile(t.Context(), running)
+	for range 3 {
+		if h.Reconcile(t.Context(), running); len(h.own.Held()) > 0 {
+			break
+		}
+	}
 
 	held := h.own.Held()
 	if len(held) != 1 {
-		t.Fatalf("the node holds %d own addresses after one probe, want 1: the probe answered nothing certain, or "+
-			"something else was held", len(held))
+		t.Fatalf("the node holds %d own addresses after three sweeps, want 1: the probe answered nothing certain, "+
+			"or something else was held", len(held))
 	}
 
 	addr := held[0]
@@ -107,4 +135,11 @@ func TestRealEgressRefusesAFullWorkspaceItsNodesRealAddress(t *testing.T) { //no
 	}
 
 	h.Detach(t.Context(), a.Key)
+}
+
+// isTimeout says whether err is a network timeout, never what it names.
+func isTimeout(err error) bool {
+	var ne net.Error
+
+	return errors.As(err, &ne) && ne.Timeout()
 }

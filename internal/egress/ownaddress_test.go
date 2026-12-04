@@ -398,6 +398,8 @@ func TestAnUnreadableOwnAddressRecordIsNotWrittenOver(t *testing.T) {
 		"IPv6":                    `{"schema":1,"addresses":[{"address":"2001:db8::1","last_seen":"2026-12-04T00:00:00Z"}]}`,
 		"no time":                 `{"schema":1,"addresses":[{"address":"203.0.113.9"}]}`,
 		"two documents":           `{"schema":1,"addresses":[]}{}`,
+		"no addresses":            `{"schema":1}`,
+		"null addresses":          `{"schema":1,"addresses":null}`,
 		"a stray close":           `{"schema":1,"addresses":[]}]`,
 		"a private address":       `{"schema":1,"addresses":[{"address":"10.1.2.3","last_seen":"2026-12-04T00:00:00Z"}]}`,
 		"the unspecified address": `{"schema":1,"addresses":[{"address":"0.0.0.0","last_seen":"2026-12-04T00:00:00Z"}]}`,
@@ -484,6 +486,75 @@ func TestAClockThatSteppedBackKeepsWhatItLearned(t *testing.T) {
 	next := ownAt(t, path, p, slog.New(slog.DiscardHandler))
 	if held := next.Held(); len(held) != 2 {
 		t.Fatalf("the next process holds %v, want both", held)
+	}
+}
+
+// WHILE THE CLOCK IS BEHIND, EACH ANSWER IS THE NEWEST (#1437): nine answers, every one dated
+// before a record written a month ahead, keep the newest eight in the order they were answered,
+// the last among them whatever its bytes, through a restart.
+func TestAnswersWhileTheClockIsBehindKeepTheirOrder(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "own-addresses.json")
+	ahead := `{"schema":1,"addresses":[{"address":"203.0.113.1","last_seen":"2027-01-04T12:00:00Z"}]}`
+
+	if err := os.WriteFile(path, []byte(ahead), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p := newProbeServer(t, says("203.0.113.1"))
+	o := ownAt(t, path, p, slog.New(slog.DiscardHandler))
+
+	// DESCENDING BYTES, so an order by bytes would keep the first eight and drop the last.
+	for i := range MaxOwnAddresses + 1 {
+		p.answer(says(netip.AddrFrom4([4]byte{203, 0, 113, byte(250 - i)}).String()))
+		o.Learn(t.Context())
+	}
+
+	last := netip.AddrFrom4([4]byte{203, 0, 113, byte(250 - MaxOwnAddresses)})
+
+	for name, holder := range map[string]*OwnAddresses{"this process": o,
+		"the next": ownAt(t, path, p, slog.New(slog.DiscardHandler))} {
+		held := holder.Held()
+		if len(held) != MaxOwnAddresses || held[0] != last {
+			t.Fatalf("%s holds %v, want the last answer first of %d", name, held, MaxOwnAddresses)
+		}
+	}
+}
+
+// WHAT WAS LEARNED WHILE THE RECORD COULD NOT BE READ IS NEWER THAN THE RECORD (#1437): a record
+// written while the clock ran a month ahead, read only once it can be, ages out nothing this
+// process was answered meanwhile.
+func TestARecordReadLateAgesOutNothingLearnedMeanwhile(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(dir, "own-addresses.json")
+	ahead := `{"schema":1,"addresses":[{"address":"203.0.113.1","last_seen":"2027-01-04T12:00:00Z"}]}`
+
+	// UNREADABLE FIRST: a directory where the record goes.
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	p := newProbeServer(t, says("203.0.113.7"))
+	o := ownAt(t, path, p, slog.New(slog.DiscardHandler))
+	o.Learn(t.Context())
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(path, []byte(ahead), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if held := o.Held(); len(held) != 2 || held[0] != netip.MustParseAddr("203.0.113.7") {
+		t.Fatalf("once the record read it holds %v, want what was answered meanwhile first, beside it", held)
 	}
 }
 

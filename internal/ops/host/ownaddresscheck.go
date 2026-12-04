@@ -42,14 +42,15 @@ func reportOwnAddressFrom(ctx context.Context, env cli.Env, own ownAddressSource
 
 	switch {
 	case err != nil:
-		printFinding(env, label, []string{fmt.Sprintf("COULD NOT TELL what this node learned of its own address: "+
-			"%v; it refuses what it learns from now, and starts no full workspace until it has learned one", err)})
+		printFinding(env, label, []string{fmt.Sprintf("COULD NOT TELL what this node's record holds of its own "+
+			"address: %v; the running node refuses what it learns, and the record is not written over", err)})
 	case len(recorded) == 0:
-		printFinding(env, label, []string{"NONE LEARNED: this node starts no workspace whose egress is full until " +
-			"its probe answers one public IPv4 address"})
+		printFinding(env, label, []string{"NONE RECORDED: a node that has learned none starts no workspace whose " +
+			"egress is full until its probe answers one public IPv4 address (the running node may hold one not " +
+			"yet written)"})
 	default:
-		line := fmt.Sprintf("%d refused to every workspace, the newest learned %s", len(recorded),
-			recorded[0].LastSeen.UTC().Format(time.RFC3339))
+		line := fmt.Sprintf("%d in the node's record, refused to every workspace, the newest learned %s",
+			len(recorded), recorded[0].LastSeen.UTC().Format(time.RFC3339))
 		if len(recorded) > 1 {
 			line += "; more than one is held (several uplinks, or an address that changed within a week)"
 		}
@@ -76,10 +77,10 @@ func reportOwnAddressFrom(ctx context.Context, env cli.Env, own ownAddressSource
 	case err != nil:
 		printFinding(env, label, []string{fmt.Sprintf("its probe did not answer: %v", err)})
 	case readErr != nil:
-		printFinding(env, label, []string{"its probe answers one public address; whether the node holds it could " +
+		printFinding(env, label, []string{"its probe answers one public address; whether the record holds it could " +
 			"not be told"})
 	case slices.ContainsFunc(recorded, func(r egress.OwnAddressSeen) bool { return r.Address == answer }):
-		printFinding(env, label, []string{"its probe answers one public address, which is held"})
+		printFinding(env, label, []string{"its probe answers one public address, which the record holds"})
 	default:
 		printFinding(env, label, []string{"its probe answers a public address its record does not hold; the node " +
 			"adds it when its own probe answers it at a sweep"})

@@ -189,8 +189,36 @@ func (o *OwnAddresses) loadLocked() {
 		return
 	}
 
+	// WHAT THIS PROCESS LEARNED IS NEWER THAN ANYTHING RECORDED BEFORE IT: a record read only now,
+	// written while the clock ran ahead, must not age out what was answered meanwhile.
 	o.loaded, o.unread = true, ""
-	o.seen = mergeSeen(o.seen, recorded)
+	o.seen = mergeSeen(after(o.seen, newestOf(recorded)), recorded)
+}
+
+// newestOf is the newest time seen holds, zero for none.
+func newestOf(seen []seenAddress) time.Time {
+	var newest time.Time
+
+	for _, s := range seen {
+		if s.last.After(newest) {
+			newest = s.last
+		}
+	}
+
+	return newest
+}
+
+// after is seen with every time no earlier than just after floor, in the order seen holds them.
+func after(seen []seenAddress, floor time.Time) []seenAddress {
+	out := slices.Clone(seen)
+
+	for i := range out {
+		if !out[i].last.After(floor) {
+			out[i].last = floor.Add(time.Duration(len(out)-i) * time.Nanosecond)
+		}
+	}
+
+	return out
 }
 
 // read reads o's record: none when it is not there. HELD TO WHAT THE WRITER WRITES AND THE PROBE
@@ -414,15 +442,14 @@ func (o *OwnAddresses) Learn(ctx context.Context) {
 	o.mu.Unlock()
 }
 
-// answeredAt is when an answer is seen: now, or the newest time held when the clock is behind it.
-// NO ADDRESS IS NEWER THAN THE ONE JUST ANSWERED, and a clock that stepped back would otherwise
-// judge the address in use a week older than one it recorded; times recorded are never rewritten,
-// so the clock's return ages nothing out early.
+// answeredAt is when an answer is seen: now, or just after the newest time held when the clock is
+// not ahead of it. NO ADDRESS IS NEWER THAN THE ONE JUST ANSWERED, and a clock that stepped back
+// would otherwise judge the address in use a week older than one it recorded, or tie it with the
+// others and order it by its bytes; times recorded are never rewritten, so the clock's return ages
+// nothing out early.
 func answeredAt(seen []seenAddress, now time.Time) time.Time {
-	for _, s := range seen {
-		if s.last.After(now) {
-			now = s.last
-		}
+	if newest := newestOf(seen); !now.After(newest) {
+		return newest.Add(time.Nanosecond)
 	}
 
 	return now

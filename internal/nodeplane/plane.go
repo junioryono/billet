@@ -1616,7 +1616,7 @@ func (p *Plane) register(
 		reg.SaidSuspends = capability.Runs && req.Workspaces != nil && req.Workspaces.Suspends &&
 			negotiated >= nodeapi.VersionWorkspaceSuspends
 		reg.RunsBrowsers = capability.Browsers
-		reg.OwnAddress = capability.OwnAddress
+		reg.OwnAddress = ownAddressSaid(req, capability)
 
 		// A WORKSPACE NEVER RUNS WITHOUT ITS OWNER'S HOME (#513): on a deployment whose
 		// workspaces have homes, a node that does not list its backend runs none, so
@@ -1776,10 +1776,7 @@ func (p *Plane) register(
 	n.forks = negotiatedWorkspaces(req.Workspaces, negotiated).Forks
 	// WHETHER IT REFUSES ITS OWN ADDRESS, said by a named process for itself: one that names none
 	// keeps the name's process, so it may say less of it and never more (#1437).
-	if said := negotiatedWorkspaces(req.Workspaces, negotiated).OwnAddress; req.Incarnation != "" ||
-		said != nodeapi.OwnAddressRefused {
-		n.ownAddress = said
-	}
+	n.ownAddress = ownAddressSaid(req, negotiatedWorkspaces(req.Workspaces, negotiated))
 
 	if req.Incarnation != "" || negotiated < nodeapi.VersionHomes {
 		n.homes = nil
