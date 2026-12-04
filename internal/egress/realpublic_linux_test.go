@@ -20,6 +20,10 @@ import (
 // The host's uplink network here, 192.0.3.0/24, is public and on-link, which is what the host's
 // LAN is under a full workspace's definition of public; 192.0.3.2 is a neighbour on it.
 func TestRealEgressGivesAPublicWorkspaceEveryPublicDestination(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	if _, ok := enterRealHost(t); !ok {
+		return
+	}
+
 	dropTables(t)
 
 	// THE UPSTREAM OFF THE GATEWAY, so only the node's resolver answers there, which the control
