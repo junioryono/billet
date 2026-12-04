@@ -77,7 +77,9 @@ func goldenBuild(ctx context.Context, env cli.Env, args []string) error {
 	if checkout, store, err := goldenCheckout(req.Repository, log); err != nil {
 		log.Warn("the build's checkout could not be made, so the build is unfit", "error", err)
 	} else {
-		result = guestgolden.Build(ctx, req, checkout, goldenSteps(store, log))
+		steps := goldenSteps(store, log)
+		steps.Stack = stackSteps(req.Repository, req.Commit)
+		result = guestgolden.Build(ctx, req, checkout, steps)
 	}
 
 	if err := guestgolden.WriteOutcome(*outcome, result); err != nil {

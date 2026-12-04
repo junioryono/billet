@@ -122,8 +122,12 @@ func (g *stackGuest) steps() StackSteps {
 
 			return nil
 		},
-		Docker: g.docker,
-		Probe:  func(context.Context, goldenspec.Health) bool { return g.probe },
+		Docker: func(compose goldenspec.Compose, checkout string) Docker {
+			g.events = append(g.events, "docker "+compose.Project+" in "+checkout)
+
+			return g.docker
+		},
+		Probe: func(context.Context, goldenspec.Health) bool { return g.probe },
 		WarmUp: func(_ context.Context, argv []string, checkout string) error {
 			g.events = append(g.events, "warm-up "+strings.Join(argv, " ")+" in "+checkout)
 
@@ -159,7 +163,8 @@ func TestABuildLeavesTheGoldenItsWarmStack(t *testing.T) {
 		t.Fatalf("bringUp = %q, want the stack up", why)
 	}
 
-	want := []string{"checkout " + aCommit + " in " + theCheckout, "start", "services", "up",
+	want := []string{"checkout " + aCommit + " in " + theCheckout, "docker app in " + theCheckout, "start",
+		"services", "up",
 		"warm-up make seed in " + theCheckout, "remove api,migrate", "empty " + theCheckout, "record"}
 	if !slices.Equal(g.events, want) {
 		t.Errorf("the build's steps were %q, want %q", g.events, want)

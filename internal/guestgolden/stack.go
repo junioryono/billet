@@ -69,7 +69,9 @@ type Docker interface {
 type StackSteps struct {
 	// Checkout writes the commit into the checkout, offline (guestclone.CheckoutCommit).
 	Checkout func(ctx context.Context, checkout, commit string) error
-	Docker   Docker
+	// Docker is the guest's dockerd and the declared compose project, its files and env file
+	// beneath the checkout.
+	Docker func(compose goldenspec.Compose, checkout string) Docker
 	// Probe judges one http or tcp health check once, on the guest's loopback.
 	Probe func(ctx context.Context, h goldenspec.Health) bool
 	// WarmUp runs the declaration's warm-up in the checkout as the workspace account.
@@ -122,13 +124,18 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 		return failure(ctx, guesthold.RefusedBuild)
 	}
 
-	if err := s.Docker.Start(ctx); err != nil {
+	d := s.Docker(spec.Compose, checkout)
+	if d == nil {
+		return guesthold.RefusedBuild
+	}
+
+	if err := d.Start(ctx); err != nil {
 		return failure(ctx, guesthold.RefusedBuild)
 	}
 
 	// EVERY SERVICE COMPOSE NAMES IS CLASSED, AND EVERY ONE CLASSED IS COMPOSE'S: a service
 	// billet cannot class refuses the golden.
-	named, err := s.Docker.Services(ctx)
+	named, err := d.Services(ctx)
 	if err != nil {
 		return failure(ctx, guesthold.RefusedBuild)
 	}
@@ -139,11 +146,11 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 		return guesthold.RefusedUnclassified
 	}
 
-	if err := s.Docker.Up(ctx); err != nil {
+	if err := d.Up(ctx); err != nil {
 		return failure(ctx, guesthold.RefusedBuild)
 	}
 
-	if why := awaitHealthy(ctx, spec, spec.ServiceNames(), s); why != "" {
+	if why := awaitHealthy(ctx, spec, spec.ServiceNames(), d, s); why != "" {
 		return why
 	}
 
@@ -153,18 +160,18 @@ func bringUp(ctx context.Context, spec goldenspec.Spec, checkout, commit string,
 		}
 
 		// STILL HEALTHY AFTER IT: a warm-up that broke a warm service leaves no golden.
-		if why := awaitHealthy(ctx, spec, spec.WarmServices(), s); why != "" {
+		if why := awaitHealthy(ctx, spec, spec.WarmServices(), d, s); why != "" {
 			return why
 		}
 	}
 
-	if why := removeCheckoutServices(ctx, spec, s); why != "" {
+	if why := removeCheckoutServices(ctx, spec, d, s); why != "" {
 		return why
 	}
 
 	// EVERY CONTAINER DOCKERD HOLDS, judged last, whoever made it: the warm-up may have run
 	// anything.
-	containers, err := s.Docker.Containers(ctx)
+	containers, err := d.Containers(ctx)
 	if err != nil {
 		return failure(ctx, guesthold.RefusedBuild)
 	}
@@ -197,9 +204,9 @@ func failure(ctx context.Context, why string) string {
 // awaitHealthy waits for every service named to be healthy as the declaration judges it,
 // within the build's bound: unfit as unhealthy for a one-shot that exited otherwise, or a
 // service gone, and as timed out for one never healthy before the bound.
-func awaitHealthy(ctx context.Context, spec goldenspec.Spec, names []string, s StackSteps) string {
+func awaitHealthy(ctx context.Context, spec goldenspec.Spec, names []string, d Docker, s StackSteps) string {
 	for {
-		containers, err := s.Docker.Containers(ctx)
+		containers, err := d.Containers(ctx)
 		if err == nil {
 			healthy, why := judgeHealth(ctx, spec, names, containers, s)
 			if why != "" {
@@ -282,18 +289,18 @@ func judgeHealth(ctx context.Context, spec goldenspec.Spec, names []string, cont
 
 // removeCheckoutServices stops and removes every checkout service's containers, and waits for
 // dockerd to hold none of them.
-func removeCheckoutServices(ctx context.Context, spec goldenspec.Spec, s StackSteps) string {
+func removeCheckoutServices(ctx context.Context, spec goldenspec.Spec, d Docker, s StackSteps) string {
 	services := spec.CheckoutServices()
 	if len(services) == 0 {
 		return ""
 	}
 
-	if err := s.Docker.Remove(ctx, services); err != nil {
+	if err := d.Remove(ctx, services); err != nil {
 		return failure(ctx, guesthold.RefusedBuild)
 	}
 
 	for {
-		containers, err := s.Docker.Containers(ctx)
+		containers, err := d.Containers(ctx)
 		if err == nil && !slices.ContainsFunc(containers, func(c Container) bool {
 			return c.Project == spec.Compose.Project && slices.Contains(services, c.Service)
 		}) {
