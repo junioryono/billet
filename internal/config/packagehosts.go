@@ -28,7 +28,9 @@ package config
 //   - GitHub's container registry: ghcr.io
 //     (https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry),
 //     and pkg-containers.githubusercontent.com, where its layers are served.
-//   - Quay: quay.io and cdn.quay.io, where its layers are served.
+//   - Quay: quay.io, cdn.quay.io, and cdn01.quay.io, where a layer's download was redirected
+//     to (measured 2026-12-04, three times, from quay.io/v2's blob endpoint); another CDN
+//     name Quay sends a download to is not added until it is measured.
 //   - Maven Central: repo.maven.apache.org, "By default, Maven will download from the
 //     central repository"
 //     (https://maven.apache.org/guides/introduction/introduction-to-repositories.html), and
@@ -56,7 +58,7 @@ func PackageHosts() []string {
 		"registry-1.docker.io", "auth.docker.io", "production.cloudfront.docker.com",
 		"production.cloudflare.docker.com",
 		"ghcr.io", "pkg-containers.githubusercontent.com",
-		"quay.io", "cdn.quay.io",
+		"quay.io", "cdn.quay.io", "cdn01.quay.io",
 		"repo.maven.apache.org", "repo1.maven.org",
 		"rubygems.org", "index.rubygems.org",
 		"nodejs.org", "www.python.org", "go.dev", "dl.google.com", "static.rust-lang.org",
