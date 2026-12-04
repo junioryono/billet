@@ -264,8 +264,12 @@ func runInside(signalled context.Context, t *testing.T, s Sandbox) string {
 		outer = f.Value.String()
 	}
 
-	args := []string{"netns", "exec", s.Name, "sh", "-c", `mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec "$@"`,
-		"sh", os.Args[0], "-test.run", innerPattern(t.Name(), outer), "-test.v", "-test.count", "1"}
+	// THE INNER RUN'S OWN /run/netns, holding only its sandbox's pin: a namespace it names there
+	// goes with its mount namespace, even when its binary's timeout runs none of its cleanups,
+	// and it sees no other run's names. Its mounts stay its own: `ip netns exec` made its mount
+	// namespace a slave of the host's.
+	args := []string{"netns", "exec", s.Name, "sh", "-c", innerSetup, "sh", s.Name, os.Args[0],
+		"-test.run", innerPattern(t.Name(), outer), "-test.v", "-test.count", "1"}
 
 	// WHAT THE OUTER RUN SKIPS, THE INNER RUN SKIPS: its pattern is matched against the same names.
 	if f := flag.Lookup("test.skip"); f != nil && f.Value.String() != "" {
@@ -336,33 +340,12 @@ func carriedOutcome(t *testing.T, s Sandbox, result string) string {
 	return outcome
 }
 
-// reserveUplink holds hostEnd's /30 for this sandbox, host-wide, by an exclusive lock on a file
-// named for it under /run, failing t if another sandbox holds it. The file is never removed:
-// one removed while another opened it could be locked twice.
-func reserveUplink(t *testing.T, hostEnd string) *os.File {
-	t.Helper()
-
-	dir := "/run/billet/realsandbox"
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatalf("realsandbox: make %s for the uplinks' reservations: %v", dir, err)
-	}
-
-	path := filepath.Join(dir, "uplink-"+hostEnd+".lock")
-
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600) //nolint:gosec // G304: a name of an address this package derived
-	if err != nil {
-		t.Fatalf("realsandbox: open the uplink's reservation %s: %v", path, err)
-	}
-
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = f.Close()
-
-		t.Fatalf("realsandbox: another sandbox holds the uplink's range %s/30, or its reservation could not be "+
-			"taken: %v", hostEnd, err)
-	}
-
-	return f
-}
+// innerSetup is the shell the inner run starts in, its sandbox's name first: cgroup2 mounted
+// again, which the jailer needs and `ip netns exec`'s fresh sysfs hides, and a /run/netns of
+// its own, a tmpfs holding only a bind of the sandbox's pin, then the test binary.
+const innerSetup = `mount -t cgroup2 cgroup2 /sys/fs/cgroup && n=$1 && shift && [ -d /mnt ] &&
+mount -t tmpfs -o mode=0755 realsandbox-netns /mnt && : > "/mnt/$n" &&
+mount --bind "/run/netns/$n" "/mnt/$n" && mount --bind /mnt /run/netns && exec "$@"`
 
 // streams are the outer run's own standard streams.
 type streams struct {
@@ -435,9 +418,6 @@ type made struct {
 	// nsFile holds it open, so its inode is never another namespace's while teardown runs.
 	ns     syscall.Stat_t
 	nsFile *os.File
-	// uplinkLock holds the uplink's /30 host-wide, from before its range is checked until the
-	// teardown has ended, closed last.
-	uplinkLock *os.File
 }
 
 // Build makes a sandbox for t, removed by name when t ends, whatever made it end. Each
@@ -522,7 +502,9 @@ func build(setup context.Context, t *testing.T) Sandbox {
 		JailUIDCount: DefaultJailUIDCount,
 	}
 
-	n := sandboxNet{uplink: "bsu" + tag, table: "billet_selftest_" + tag,
+	// THE UPLINK IS NAMED FOR ITS /30, not the tag, so its exclusive add in the host's namespace
+	// reserves the range: two sandboxes whose tags give one range cannot both make it.
+	n := sandboxNet{uplink: fmt.Sprintf("bsu%02x%02x", raw[0], raw[1]&0xfc), table: "billet_selftest_" + tag,
 		hostEnd: fmt.Sprintf("198.19.%d.%d", raw[0], raw[1]&0xfc|1),
 		inside:  fmt.Sprintf("198.19.%d.%d", raw[0], raw[1]&0xfc|2),
 		subnet:  fmt.Sprintf("10.250.%d", raw[2])}
@@ -531,28 +513,6 @@ func build(setup context.Context, t *testing.T) Sandbox {
 
 	// THE TEARDOWN IS NOT THE SETUP'S: it runs whatever ended the setup, on bounds of its own.
 	t.Cleanup(func() { teardown(t, s, n, &m) }) //nolint:contextcheck // its own bounded contexts, after the setup's
-
-	// THE /30 RESERVED HOST-WIDE FIRST, held until the teardown ends: two sandboxes whose tags
-	// give one uplink range would each find it free before either took it.
-	m.uplinkLock = reserveUplink(t, n.hostEnd)
-
-	if out, err := command(setup, "ip", "-4", "-o", "addr", "show", "to", n.hostEnd+"/30").Output(); err != nil ||
-		strings.TrimSpace(string(out)) != "" {
-		t.Fatalf("realsandbox: the uplink's range %s/30 is in use on this host or could not be read (%v): %s",
-			n.hostEnd, err, out)
-	}
-
-	// NOR ROUTED: a route in any table over the uplink's range, a tunnel's or a policy's, would
-	// send what the host means for it into the sandbox.
-	routes, err := command(setup, "ip", "-4", "-o", "route", "show", "table", "all").Output()
-	if err != nil {
-		t.Fatalf("realsandbox: read this host's routes: %v", err)
-	}
-
-	if route := overlappingRoute(string(routes), n.hostEnd); route != "" {
-		t.Fatalf("realsandbox: the uplink's range %s/30 is routed on this host, or a route could not be read: %s",
-			n.hostEnd, route)
-	}
 
 	inNS := func(args ...string) []string { return append([]string{"netns", "exec", s.Name}, args...) }
 
@@ -580,8 +540,28 @@ func build(setup context.Context, t *testing.T) Sandbox {
 
 	m.chroot = true
 
+	// THE UPLINK'S RANGE RESERVED BY ITS NAME'S EXCLUSIVE ADD, before the range is checked: from
+	// here no other sandbox can take it, and a range the host already uses or routes is refused.
 	run(setup, t, "ip", "link", "add", n.uplink, "type", "veth", "peer", "name", "eth0", "netns", s.Name)
 	m.uplink = true
+
+	if out, err := command(setup, "ip", "-4", "-o", "addr", "show", "to", n.hostEnd+"/30").Output(); err != nil ||
+		strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("realsandbox: the uplink's range %s/30 is in use on this host or could not be read (%v): %s",
+			n.hostEnd, err, out)
+	}
+
+	// NOR ROUTED: a route in any table over the uplink's range, a tunnel's or a policy's, would
+	// send what the host means for it into the sandbox.
+	routes, err := command(setup, "ip", "-4", "-o", "route", "show", "table", "all").Output()
+	if err != nil {
+		t.Fatalf("realsandbox: read this host's routes: %v", err)
+	}
+
+	if route := overlappingRoute(string(routes), n.hostEnd); route != "" {
+		t.Fatalf("realsandbox: the uplink's range %s/30 is routed on this host, or a route could not be read: %s",
+			n.hostEnd, route)
+	}
 
 	for _, step := range [][]string{
 		{"ip", "addr", "add", n.hostEnd + "/30", "dev", n.uplink},
@@ -677,8 +657,7 @@ func build(setup context.Context, t *testing.T) Sandbox {
 //
 // A MAP AN INNER RUN LEAVES (its binary's timeout runs no cleanup) IS NOT UNDONE HERE: a
 // device number the kernel reuses, or a snapshot another party maps under the same spec,
-// cannot be told from this run's by a listing, so the teardown acts on no mapping (#1299's
-// follow-up).
+// cannot be told from this run's by a listing, so the teardown acts on no mapping (#1451).
 func rbdThroughTheHost(t *testing.T) string {
 	t.Helper()
 
@@ -731,7 +710,9 @@ func waitForResolver(setup context.Context, t *testing.T, s Sandbox, n sandboxNe
 		}
 
 		if ctx.Err() != nil {
-			t.Fatalf("realsandbox: the sandbox's resolver on %s answered no address within 30s: %v", server, err)
+			t.Fatalf("realsandbox: the sandbox's resolver on %s answered no address within 30s, so a guest's name "+
+				"would not resolve either; a host that forwards no routed traffic (an iptables FORWARD policy of DROP, "+
+				"Docker's default) gives the sandbox no uplink: %v", server, err)
 		}
 
 		time.Sleep(time.Second)
@@ -1035,24 +1016,6 @@ func teardown(t *testing.T, s Sandbox, n sandboxNet, m *made) {
 			t.Errorf("realsandbox: the table %s is still there, or could not be told (%v)", n.table, err)
 		}
 	}
-
-	// THE UPLINK'S RANGE LAST, once what used it is gone, or proved left: a sandbox left with
-	// its uplink still holds the range until this process ends.
-	if m.uplinkLock != nil && (!m.uplink || !uplinkPresent(t, n.uplink)) {
-		_ = m.uplinkLock.Close()
-	}
-}
-
-// uplinkPresent says the host still lists the uplink, or that could not be told.
-func uplinkPresent(t *testing.T, uplink string) bool {
-	t.Helper()
-
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
-	defer cancel()
-
-	out, err := command(ctx, "ip", "-o", "link", "show").Output()
-
-	return err != nil || strings.Contains(string(out), " "+uplink+"@") || strings.Contains(string(out), " "+uplink+":")
 }
 
 // endEveryProcessOf kills every process in the sandbox's namespace or jailed under its

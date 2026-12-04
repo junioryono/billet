@@ -258,27 +258,90 @@ func TestRealHelperDrops(t *testing.T) {
 func requireCallInReturn(t *testing.T) (Sandbox, bool) {
 	s, ok := realsandbox.Enter(t)
 	if !ok {
-		return s, dropped(t)
+		return makeSandbox(t), false
 	}
 	return s, true
 }
-func dropped(t *testing.T) bool { return false }
+func makeSandbox(t *testing.T) Sandbox { return Sandbox{} }
 func TestRealHelperCallsInItsReturn(t *testing.T) {
 	_, ok := requireCallInReturn(t)
 	if !ok {
 		return
 	}
 }
-func requireNoBool(t *testing.T) Sandbox {
-	s, ok := realsandbox.Enter(t)
+func requireNoBool(t *testing.T) any {
+	_, ok := realsandbox.Enter(t)
 	if !ok {
-		return s
+		return false
 	}
-	return s
+	return nil
 }
 func TestRealHelperWithNoBool(t *testing.T) {
 	_ = requireNoBool(t)
 }
+func TestRealCleanupBefore(t *testing.T) {
+	t.Cleanup(func() {})
+	_, ok := requireHost(t)
+	if !ok {
+		return
+	}
+}
+func TestRealDeferBefore(t *testing.T) {
+	defer makeSomething()
+	_, ok := requireHost(t)
+	if !ok {
+		return
+	}
+}
+func TestRealGoBefore(t *testing.T) {
+	go makeSomething()
+	_, ok := requireHost(t)
+	if !ok {
+		return
+	}
+}
+func TestRealParallelBefore(t *testing.T) {
+	t.Parallel()
+	_, ok := requireHost(t)
+	if !ok {
+		return
+	}
+}
+func requireWith(t *testing.T, bridge string) (Sandbox, bool) {
+	s, ok := realsandbox.Enter(t)
+	if !ok {
+		return s, false
+	}
+	return s, true
+}
+func TestRealArgumentToTheEntry(t *testing.T) {
+	_, ok := requireWith(t, newBridge(t))
+	if !ok {
+		return
+	}
+}
+func newBridge(t *testing.T) string { return "" }
+func requireCached(t *testing.T, cached bool) (Sandbox, bool) {
+	if cached {
+		return Sandbox{}, true
+	}
+	s, ok := realsandbox.Enter(t)
+	if !ok {
+		return s, false
+	}
+	return s, true
+}
+func requireLast(t *testing.T) {
+	var ok bool
+	_, ok = realsandbox.Enter(t)
+}
+type harness struct{}
+
+func (harness) enter(t *testing.T) {
+	_, _ = realsandbox.Enter(t)
+}
+
+var enterLater = func(t *testing.T) { _, _ = realsandbox.Enter(t) }
 type fakeHost struct{}
 
 func TestRealMethodOnlyBefore(t *testing.T) {
@@ -335,12 +398,35 @@ func TestRealMethodBefore(t *testing.T) {
 		"TestRealMethodBefore":           "calls NewHost at line",
 		"TestRealMethodOnlyBefore":       "calls h.Prepare at line",
 		"TestRealHelperWithNoBool":       "other than as `x, ok := enter(t)`",
+		"TestRealCleanupBefore":          "calls t.Cleanup at line",
+		"TestRealDeferBefore":            "calls makeSomething at line",
+		"TestRealGoBefore":               "calls makeSomething at line",
+		"TestRealParallelBefore":         "calls t.Parallel at line",
+		"TestRealArgumentToTheEntry":     "other than as `x, ok := enter(t)`",
+		"requireCached":                  "returns at line",
+		"requireLast":                    "does not return false at once",
+		"enter":                          "is a method that enters",
 	} {
 		if why, ok := named[name]; !ok || !strings.Contains(why, want) {
 			t.Errorf("Unsandboxed says of %s %q, want it named with %q", name, why, want)
 		}
 
 		delete(named, name)
+	}
+
+	// A PACKAGE-LEVEL FUNCTION VALUE THAT ENTERS is named by where it is declared.
+	declared := false
+
+	for name, why := range named {
+		if strings.HasSuffix(name, "x_test.go") || strings.Contains(why, "package-level declaration enters") {
+			declared = true
+
+			delete(named, name)
+		}
+	}
+
+	if !declared {
+		t.Error("Unsandboxed did not name the package-level function value that enters")
 	}
 
 	// AND NOTHING ELSE: the well-formed chain, its helpers, a test that is not real and one that
@@ -371,6 +457,8 @@ func TestTheInnerRunCarriesTheOuterRunsSubtests(t *testing.T) {
 		{"TestRealA", "TestRealA|TestRealA/x", "^TestRealA$"},
 		{"TestRealA", "TestRealB/x|TestRealA", "^TestRealA$"},
 		{"TestRealA", "Test(RealA|X)/y", "^TestRealA$/y"},
+		// A SPACE IS '_' TO THE TESTING PACKAGE, so this class excludes the R and only a runs.
+		{"TestRealA", "^TestRealA$/a|^Test[ -~]ealA$/b", "^TestRealA$/a"},
 		{"TestRealA/sub", "TestRealA/sub/leaf", "^TestRealA$/^sub$/leaf"},
 	} {
 		if got := innerPattern(tc.name, tc.outer); got != tc.want {

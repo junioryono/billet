@@ -24,9 +24,13 @@ import (
 //     returns rather than going on beside the node; and with no other call that enters
 //     anywhere in it;
 //   - a function that, before that statement, calls anything not known to leave the host
-//     alone: only the test's own skips, logs and temporary directory, reads of the
-//     environment, a file's status and an executable's path, pure packages' functions, a
-//     configuration's normalisation, and the package's own functions that call no more.
+//     alone (quietCall: the test's own skips, logs and temporary directory, reads of the
+//     environment, a file's status and an executable's path, a few named pure functions, a
+//     configuration's normalisation, and the package's own functions that call no more), or
+//     returns anything but false where it answers a bool, or whose entering call is given
+//     anything but the test itself;
+//   - a method, or a function value a package-level variable holds, that enters, since the
+//     walk follows only named functions; and a name declared twice, of which it reads one.
 //
 // also names what enters besides Enter and the package's own functions that call it: a
 // variable an external test file sets to one (a package realsandbox imports cannot import it
@@ -38,8 +42,10 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 	}
 
 	funcs := map[string]*ast.FuncDecl{}
-	pkgs := map[string]bool{}
+	imports := map[string]map[string]bool{}
 	fset := token.NewFileSet()
+
+	var found []string
 
 	for _, path := range paths {
 		src, err := os.ReadFile(path)
@@ -52,13 +58,31 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 			return nil, err
 		}
 
+		pkgs := map[string]bool{}
 		for _, imp := range file.Imports {
 			pkgs[importName(imp)] = true
 		}
 
 		for _, decl := range file.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil && fn.Recv == nil {
-				funcs[fn.Name.Name] = fn
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				switch {
+				case d.Body == nil:
+				case d.Recv != nil:
+					if mentionsEnter(d.Body, also) {
+						found = append(found, d.Name.Name+": is a method that enters, which the walk does not follow")
+					}
+				case funcs[d.Name.Name] != nil:
+					found = append(found, d.Name.Name+": is declared twice, and the walk reads one")
+				default:
+					funcs[d.Name.Name] = d
+					imports[d.Name.Name] = pkgs
+				}
+			case *ast.GenDecl:
+				if mentionsEnter(d, also) {
+					found = append(found, fset.Position(d.Pos()).String()+": a package-level declaration enters, "+
+						"which the walk does not follow")
+				}
 			}
 		}
 	}
@@ -73,14 +97,12 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 		enters[name] = true
 	}
 
-	quiet := quietFuncs(calls, enters, pkgs)
-
-	var found []string
+	quiet := quietFuncs(calls, enters, imports)
 
 	for name, fn := range funcs {
 		switch {
 		case enters[name]:
-			if why := badEntry(fset, fn, enters, quiet, pkgs); why != "" {
+			if why := badEntry(fset, fn, enters, quiet, imports[name]); why != "" {
 				found = append(found, name+": "+why)
 			}
 		case strings.HasPrefix(name, prefix):
@@ -91,6 +113,13 @@ func Unsandboxed(dir, prefix string, also ...string) ([]string, error) {
 	slices.Sort(found)
 
 	return found, nil
+}
+
+// mentionsEnter says node calls realsandbox.Enter, or a name in also, anywhere in it.
+func mentionsEnter(node ast.Node, also []string) bool {
+	return slices.ContainsFunc(calledIn(node), func(c string) bool {
+		return c == "realsandbox.Enter" || slices.Contains(also, c)
+	})
 }
 
 // importName is the name a file calls an import by.
@@ -138,9 +167,9 @@ func closure(calls map[string][]string, base func(string) bool) map[string]bool 
 }
 
 // quietFuncs is every function of calls that enters nothing and calls only what leaves the
-// host alone (quietCall) or another of these: every function, less each found to call
-// anything else, to a fixed point.
-func quietFuncs(calls map[string][]string, enters, pkgs map[string]bool) map[string]bool {
+// host alone (quietCall, read against its own file's imports) or another of these: every
+// function, less each found to call anything else, to a fixed point.
+func quietFuncs(calls map[string][]string, enters map[string]bool, imports map[string]map[string]bool) map[string]bool {
 	quiet := map[string]bool{}
 
 	for name := range calls {
@@ -151,7 +180,9 @@ func quietFuncs(calls map[string][]string, enters, pkgs map[string]bool) map[str
 		changed = false
 
 		for name, called := range calls {
-			if quiet[name] && slices.ContainsFunc(called, func(c string) bool { return !quietCall(c, pkgs) && !quiet[c] }) {
+			if quiet[name] && slices.ContainsFunc(called, func(c string) bool {
+				return !quietCall(c, imports[name]) && !quiet[c]
+			}) {
 				quiet[name], changed = false, true
 			}
 		}
@@ -210,9 +241,12 @@ func badEntry(fset *token.FileSet, fn *ast.FuncDecl, enters, quiet, pkgs map[str
 			return fmt.Sprintf("enters at line %d other than as `x, ok := enter(t)`", line(stmts[at]))
 		}
 
+		if at+1 >= len(stmts) {
+			return fmt.Sprintf("does not return false at once when %s is false after it enters", ok)
+		}
+
 		branch, isIf := stmts[at+1].(*ast.IfStmt)
-		if at+1 >= len(stmts) || !isIf || branch.Init != nil || branch.Else != nil ||
-			!returnsUnless(fn, branch.Cond, branch.Body, ok) {
+		if !isIf || branch.Init != nil || branch.Else != nil || !returnsUnless(fn, branch.Cond, branch.Body, ok) {
 			return fmt.Sprintf("does not return false at once when %s is false after it enters", ok)
 		}
 
@@ -231,6 +265,25 @@ func badEntry(fset *token.FileSet, fn *ast.FuncDecl, enters, quiet, pkgs map[str
 				return fmt.Sprintf("calls %s at line %d before it enters, which is not known to leave the host alone",
 					displayed(c), line(s))
 			}
+		}
+
+		// A RETURN BEFORE THE ENTRY IS AN OUTER RUN'S TOO, so it says false where fn says one.
+		var early *ast.ReturnStmt
+
+		ast.Inspect(s, func(n ast.Node) bool {
+			if _, isLit := n.(*ast.FuncLit); isLit {
+				return false
+			}
+
+			if ret, isReturn := n.(*ast.ReturnStmt); isReturn && early == nil && !returnsFalse(fn, ret) {
+				early = ret
+			}
+
+			return early == nil
+		})
+
+		if early != nil {
+			return fmt.Sprintf("returns at line %d before it enters other than false", line(early))
 		}
 	}
 
@@ -260,6 +313,16 @@ func enteredOK(s ast.Stmt, enters map[string]bool) string {
 	}
 
 	if c := callee(call.Fun); c != "realsandbox.Enter" && !enters[c] {
+		return ""
+	}
+
+	// GIVEN THE TEST ITSELF AND NOTHING ELSE: an argument is evaluated before the entry, in the
+	// outer run, beside the node.
+	if len(call.Args) != 1 {
+		return ""
+	}
+
+	if _, isIdent := call.Args[0].(*ast.Ident); !isIdent {
 		return ""
 	}
 
@@ -310,7 +373,15 @@ func returnsUnless(fn *ast.FuncDecl, cond ast.Expr, body *ast.BlockStmt, ok stri
 	}
 
 	ret, isReturn := body.List[0].(*ast.ReturnStmt)
-	if !isReturn || slices.ContainsFunc(ret.Results, func(e ast.Expr) bool { return len(calledIn(e)) > 0 }) {
+
+	return isReturn && returnsFalse(fn, ret)
+}
+
+// returnsFalse says ret calls nothing and, where fn answers values, answers false last, fn
+// answering a bool last; a function answering values but no bool last never does, since its
+// caller has nothing to return on. A function answering nothing returns nothing.
+func returnsFalse(fn *ast.FuncDecl, ret *ast.ReturnStmt) bool {
+	if slices.ContainsFunc(ret.Results, func(e ast.Expr) bool { return len(calledIn(e)) > 0 }) {
 		return false
 	}
 
@@ -342,10 +413,14 @@ func quietCall(c string, pkgs map[string]bool) bool {
 		return slices.Contains([]string{"len", "cap", "append", "make", "new", "copy", "min", "max", "string", "int",
 			"int64", "uint64", "byte", "rune", "bool", "float64"}, c)
 	case pkgs[pkg]:
-		return slices.Contains([]string{"strings", "fmt", "strconv", "filepath", "path", "errors", "slices", "maps",
-			"netip", "regexp", "bytes", "sort", "unicode", "math", "config"}, pkg) ||
-			slices.Contains([]string{"os.Getenv", "os.LookupEnv", "os.Stat", "os.Lstat", "os.Geteuid", "os.Getuid",
-				"os.Getpid", "exec.LookPath", "user.Lookup"}, c)
+		// NAMED FUNCTIONS, never a package whole: a package of pure functions still has one that
+		// takes a callback or reads the terminal.
+		return slices.Contains([]string{"os.Getenv", "os.LookupEnv", "os.Stat", "os.Lstat", "os.Geteuid",
+			"os.Getuid", "os.Getpid", "exec.LookPath", "user.Lookup", "strings.Fields", "strings.TrimSpace",
+			"strings.HasPrefix", "strings.HasSuffix", "strings.Contains", "strings.Split", "strings.TrimPrefix",
+			"fmt.Sprintf", "fmt.Sprint", "fmt.Errorf", "errors.Is", "errors.New", "filepath.Join", "strconv.Atoi",
+			"strconv.Itoa", "netip.MustParseAddr", "netip.MustParsePrefix", "netip.ParseAddr", "netip.ParsePrefix",
+			"slices.Contains", "time.Now", "time.Since", "config.DefaultHomesUser"}, c)
 	case pkg == "t" || pkg == "tb":
 		return slices.Contains([]string{"Helper", "Skip", "Skipf", "SkipNow", "Log", "Logf", "Fatal", "Fatalf",
 			"Error", "Errorf", "Name", "TempDir", "Context", "Setenv", "Deadline", "Failed", "Skipped"}, name)

@@ -4,16 +4,21 @@ package realsandbox
 
 import (
 	"debug/elf"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/junioryono/billet/internal/config"
 )
 
 // sleepEnv makes this test binary a stand-in that sleeps, for a process rooted in a jail.
@@ -224,6 +229,7 @@ func TestRealSandboxCarriesItsOutcome(t *testing.T) {
 	case "skip":
 		t.Skipf("skipping inside %s, as asked", s.Name)
 	case "hang":
+		t.Logf("hanging inside %s, as asked", s.Name)
 		time.Sleep(time.Hour)
 	case "norecord":
 		// A CLEAN EXIT THAT RUNS NO CLEANUP, so nothing is recorded.
@@ -255,21 +261,30 @@ func TestRealSandboxCarriesEachOutcomeOut(t *testing.T) {
 	named := regexp.MustCompile(`running ` + test + ` inside (billet-selftest-[0-9a-f]{6})`)
 
 	for _, tc := range []struct {
-		what, run, timeout string
-		clean              bool
-		want, refuse       []string
+		what, run, skip, timeout string
+		clean                    bool
+		want, refuse             []string
 	}{
-		{"pass", "^" + test + "$", "10m", true, []string{`(?m)^--- PASS: ` + test + ` `, "passing inside"}, nil},
-		{"fail", "^" + test + "$", "10m", false, []string{`(?m)^--- FAIL: ` + test + ` `, "failing inside"}, nil},
-		{"skip", "^" + test + "$", "10m", true, []string{`(?m)^--- SKIP: ` + test + ` `, "skipping inside"},
+		{"pass", "^" + test + "$", "", "10m", true, []string{`(?m)^--- PASS: ` + test + ` `, "passing inside"}, nil},
+		{"fail", "^" + test + "$", "", "10m", false, []string{`(?m)^--- FAIL: ` + test + ` `, "failing inside"}, nil},
+		{"skip", "^" + test + "$", "", "10m", true, []string{`(?m)^--- SKIP: ` + test + ` `, "skipping inside"},
 			[]string{`(?m)^--- PASS: ` + test + ` `}},
-		{"subtests", test + "/b", "10m", true, []string{`(?m)^--- PASS: ` + test + ` `, "subtest b ran inside"},
+		{"subtests", test + "/b", "", "10m", true, []string{`(?m)^--- PASS: ` + test + ` `, "subtest b ran inside"},
 			[]string{"subtest a ran inside"}},
-		{"norecord", "^" + test + "$", "10m", false, []string{`(?m)^--- FAIL: ` + test + ` `, "recorded no outcome"}, nil},
-		{"hang", "^" + test + "$", "6m", false, []string{`(?m)^--- FAIL: ` + test + ` `}, nil},
+		// WHAT THE OUTER RUN SKIPS BY FLAG, THE INNER RUN SKIPS.
+		{"subtests", "^" + test + "$", test + "/a", "10m", true,
+			[]string{`(?m)^--- PASS: ` + test + ` `, "subtest b ran inside"}, []string{"subtest a ran inside"}},
+		{"norecord", "^" + test + "$", "", "10m", false, []string{`(?m)^--- FAIL: ` + test + ` `, "recorded no outcome"}, nil},
+		// THE HANG REACHED, AND ENDED BY THE INNER RUN'S OWN TIMEOUT, not a start that failed.
+		{"hang", "^" + test + "$", "", "6m", false,
+			[]string{`(?m)^--- FAIL: ` + test + ` `, "hanging inside", "panic: test timed out"}, nil},
 	} {
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run", tc.run, "-test.v", "-test.timeout",
-			tc.timeout)
+		args := []string{"-test.run", tc.run, "-test.v", "-test.timeout", tc.timeout}
+		if tc.skip != "" {
+			args = append(args, "-test.skip", tc.skip)
+		}
+
+		cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
 		cmd.Env = append(os.Environ(), matrixEnv+"="+tc.what, "BILLET_TEST_SANDBOX_DRIVE=")
 
 		out, err := cmd.CombinedOutput()
@@ -296,9 +311,34 @@ func TestRealSandboxCarriesEachOutcomeOut(t *testing.T) {
 			continue
 		}
 
-		if _, err := os.Lstat(filepath.Join(netnsRun, string(match[1]))); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("%s: the sandbox %s is still named after its run, or that could not be told: %v", tc.what,
-				match[1], err)
+		// EACH PIECE GONE, by its own name: the namespace's pin, its /etc/netns, its chroot base,
+		// its leases, its host table and its uplink, named for its /30 from the tag's bytes.
+		name := string(match[1])
+		tag := strings.TrimPrefix(name, "billet-selftest-")
+
+		raw, err := hex.DecodeString(tag)
+		if err != nil || len(raw) != 3 {
+			t.Fatalf("%s: the sandbox %s has no tag of three bytes", tc.what, name)
+		}
+
+		for _, path := range []string{filepath.Join(netnsRun, name), filepath.Join(netnsEtc, name), chrootBase(tag),
+			filepath.Join(config.DHCPLeaseDir, "bst"+tag)} {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s: %s is still there after its run, or that could not be told: %v", tc.what, path, err)
+			}
+		}
+
+		uplink := fmt.Sprintf("bsu%02x%02x", raw[0], raw[1]&0xfc)
+
+		links, err := exec.CommandContext(t.Context(), "ip", "-o", "link", "show").Output()
+		if err != nil || strings.Contains(string(links), " "+uplink+"@") || strings.Contains(string(links), " "+uplink+":") {
+			t.Errorf("%s: the uplink %s is still there after its run, or that could not be told: %v", tc.what, uplink, err)
+		}
+
+		tables, err := exec.CommandContext(t.Context(), "nft", "list", "tables").Output()
+		if err != nil || strings.Contains(string(tables), "billet_selftest_"+tag) {
+			t.Errorf("%s: the table billet_selftest_%s is still there after its run, or that could not be told: %v",
+				tc.what, tag, err)
 		}
 	}
 }

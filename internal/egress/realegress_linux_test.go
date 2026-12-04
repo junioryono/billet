@@ -91,6 +91,49 @@ func requireRealHost(t *testing.T) string {
 	return InRealSandbox(t)
 }
 
+// addGuardRules loads script, which adds rules to the guard's input chain, and takes away
+// those rules alone when the test ends, by the handles the kernel echoed: the table and its
+// chain may be the sandbox's own, a held one's guard among them, and stay.
+func addGuardRules(t *testing.T, script string) {
+	t.Helper()
+
+	cmd := exec.CommandContext(t.Context(), "nft", "-e", "-a", "-f", "-")
+	cmd.Stdin = strings.NewReader(script)
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("install the guard's rules: %v: %s", err, out)
+	}
+
+	handles := guardRuleHandles(string(out))
+	if len(handles) == 0 {
+		t.Fatalf("nft echoed no handle for the guard's rules, so they could not be taken away: %s", out)
+	}
+
+	t.Cleanup(func() {
+		for _, h := range handles {
+			takeAway("nft", "delete", "rule", "inet", "billet_guard", "input", "handle", h)
+		}
+	})
+}
+
+// guardRuleHandles is each handle nft -e -a echoed for a rule added to the guard's input chain.
+func guardRuleHandles(echo string) []string {
+	var handles []string
+
+	for _, line := range strings.Split(echo, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !strings.HasPrefix(line, "add rule inet billet_guard input ") ||
+			fields[len(fields)-2] != "handle" {
+			continue
+		}
+
+		handles = append(handles, fields[len(fields)-1])
+	}
+
+	return handles
+}
+
 func sh(t *testing.T, args ...string) {
 	t.Helper()
 
@@ -377,16 +420,7 @@ add rule inet billet_guard input iifname %q ct status dnat ct original proto-dst
 add rule inet billet_guard input iifname %q meta nfproto ipv4 counter drop
 `, n.network, n.network, n.network, GuardRuleComment, n.network)
 
-	cmd := exec.CommandContext(t.Context(), "nft", "-f", "-")
-	cmd.Stdin = strings.NewReader(script)
-
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("install the guard: %v: %s", err, out)
-	}
-
-	t.Cleanup(func() {
-		takeAway("nft", "delete", "table", "inet", "billet_guard")
-	})
+	addGuardRules(t, script)
 
 	n.other = netip.MustParseAddr(wide + ".1")
 	n.listen(n.other, guestCachePort)
@@ -2020,5 +2054,22 @@ func TestRealEgressGivesAHandedOverRoutedGuestItsResolverBack(t *testing.T) { //
 
 	if got := n.upstream.names(); !slices.Contains(got, "after.test") {
 		t.Fatalf("the upstream heard %q, want the restored resolver's question", got)
+	}
+}
+
+// THE GUARD'S RULES ARE TAKEN AWAY BY THE HANDLES NFT ECHOED, read from what nft -e -a echoes
+// (nftables 1.0.9, 2026-12-04): each added rule's own handle, never the table's or the chain's.
+func TestTheGuardsRulesAreKnownByTheHandlesNftEchoes(t *testing.T) {
+	t.Parallel()
+
+	echo := `add table inet billet_guard # handle 1
+add chain inet billet_guard input { type filter hook input priority filter; policy accept; } # handle 1
+add rule inet billet_guard input iifname "x" tcp dport { 53, 7718 } accept # handle 3
+add rule inet billet_guard input iifname "x" ct status dnat ct original proto-dst 53 accept comment "a comment" # handle 4
+# new generation 2 by process 3630917 (nft)
+`
+
+	if got := guardRuleHandles(echo); !slices.Equal(got, []string{"3", "4"}) {
+		t.Fatalf("guardRuleHandles = %v, want the two rules' handles 3 and 4", got)
 	}
 }

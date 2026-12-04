@@ -555,14 +555,24 @@ func newRealWorkspaceNet(t *testing.T) (*realWorkspaceNet, bool) {
 		"add rule inet billet_guard input iifname \"wsbr0\" ct status dnat ct original proto-dst 53 accept comment %q\n",
 		egress.GuardRuleComment)
 
-	cmd := exec.CommandContext(t.Context(), "nft", "-f", "-")
+	// ITS RULE ALONE TAKEN AWAY, by the handle the kernel echoed: the table and chain are the
+	// sandbox's own, a held one's guard among them, and stay.
+	cmd := exec.CommandContext(t.Context(), "nft", "-e", "-a", "-f", "-")
 	cmd.Stdin = strings.NewReader(guard)
 
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := cmd.CombinedOutput()
+	if err != nil {
 		t.Fatalf("install the guard: %v: %s", err, out)
 	}
 
-	t.Cleanup(func() { _ = run("nft", "delete", "table", "inet", "billet_guard") }) //nolint:errcheck // the sandbox's own
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if strings.HasPrefix(line, "add rule inet billet_guard input ") && len(fields) > 2 &&
+			fields[len(fields)-2] == "handle" {
+			handle := fields[len(fields)-1]
+			t.Cleanup(func() { _ = run("nft", "delete", "rule", "inet", "billet_guard", "input", "handle", handle) }) //nolint:errcheck // this run's rule, if it is still there
+		}
+	}
 
 	host := egress.NewHost(t.TempDir(), slog.Default())
 	t.Cleanup(host.Close)

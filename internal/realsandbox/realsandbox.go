@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -160,7 +161,7 @@ func innerPattern(name, outer string) string {
 		matches := true
 
 		for i := 0; matches && i < len(levels) && i < len(names); i++ {
-			re, err := regexp.Compile(levels[i])
+			re, err := regexp.Compile(rewriteLevel(levels[i]))
 			matches = err == nil && re.MatchString(names[i])
 		}
 
@@ -179,6 +180,39 @@ func innerPattern(name, outer string) string {
 	}
 
 	return strings.Join(suffixes, "|")
+}
+
+// rewriteLevel is a pattern's level as the testing package rewrites it before matching
+// (testing/match.go's rewrite): each space a '_', each unprintable rune quoted.
+func rewriteLevel(s string) string {
+	var b []byte
+
+	for _, r := range s {
+		switch {
+		case isTestingSpace(r):
+			b = append(b, '_')
+		case !strconv.IsPrint(r):
+			q := strconv.QuoteRune(r)
+			b = append(b, q[1:len(q)-1]...)
+		default:
+			b = append(b, string(r)...)
+		}
+	}
+
+	return string(b)
+}
+
+// isTestingSpace is the testing package's own set of spaces, not Unicode's Z class.
+func isTestingSpace(r rune) bool {
+	switch {
+	case r < 0x2000:
+		return r == '\t' || r == '\n' || r == '\v' || r == '\f' || r == '\r' || r == ' ' || r == 0x85 || r == 0xA0 ||
+			r == 0x1680
+	case r <= 0x200a:
+		return true
+	}
+
+	return r == 0x2028 || r == 0x2029 || r == 0x202f || r == 0x205f || r == 0x3000
 }
 
 // readOutcome is the outcome an inner run recorded, from its record and the error its read
