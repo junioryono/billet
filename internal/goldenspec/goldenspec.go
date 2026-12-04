@@ -71,7 +71,8 @@ type Class string
 const (
 	// ClassWarm is a service started in the golden, healthy before its capture, and kept
 	// running in every workspace forked from it: checkout-independent (a database, a
-	// cache, a queue), its state on named volumes, never bind-mounting the checkout.
+	// cache, a queue), its state on docker's own local volumes, named or anonymous and made
+	// with no option, never bind-mounting the checkout or any other path.
 	ClassWarm Class = "warm"
 	// ClassCheckout is a service started from each workspace's own checkout after its
 	// restore. In the golden it is built and may run for the warm-up, and is removed
