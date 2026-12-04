@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/realsandbox"
@@ -18,6 +19,6 @@ func TestEveryRealFirecrackerTestRunsInASandbox(t *testing.T) {
 	}
 
 	if len(missing) > 0 {
-		t.Fatalf("these real tests reach no realsandbox.Enter, so would run beside a production node: %v", missing)
+		t.Fatalf("these real tests could run beside a production node:\n%s", strings.Join(missing, "\n"))
 	}
 }

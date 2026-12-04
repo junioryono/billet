@@ -104,7 +104,10 @@ func TestRealFirecrackerAGuestsTunnelIsJudgedByItsEgress(t *testing.T) { //nolin
 		t.Skip("set BILLET_TEST_WIREGUARD_GO to WireGuard-go built from " + wireGuardGo + " to run this")
 	}
 
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 
 	// EVERY NAME THIS TEST MAKES IS THE SANDBOX'S TAG'S, which realsandbox made unique to
 	// this run.

@@ -47,7 +47,10 @@ func TestRealPlacementExperiment(t *testing.T) {
 	if out == "" {
 		t.Skip("set BILLET_PLACEMENT_EXPERIMENT_OUT to a results file to run the placement experiment")
 	}
-	env := requireRealHost(t)
+	env, ok := requireRealHost(t)
+	if !ok {
+		return
+	}
 
 	placement := os.Getenv("BILLET_PLACEMENT_EXPERIMENT_PLACEMENT")
 	if placement == "none" {

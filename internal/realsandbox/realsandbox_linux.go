@@ -7,19 +7,23 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
@@ -53,16 +57,24 @@ func command(ctx context.Context, name string, args ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, name, args...) //nolint:gosec // G204: the sandbox's own commands
 }
 
-// Enter answers the sandbox this test runs in. In the machine's first network namespace
-// it builds one, runs this test again inside it, fails this run if that one failed, and
-// ends this run either way; a namespace that is neither the machine's first nor the
-// sandbox the environment names is refused, since nothing says what else it holds. The
-// caller is root and has decided the test can run here.
-func Enter(t *testing.T) Sandbox {
+// Enter answers the sandbox this test runs in, and true, inside one. In the machine's first
+// network namespace it builds one, runs this test again inside it, and answers false: this
+// run's outcome is then the inner run's (it passes, fails or skips as that one did), and the
+// caller returns at once, since its test has already run. A namespace that is neither the
+// machine's first nor the sandbox the environment names is refused, since nothing says what
+// else it holds. The caller is root and has decided the test can run here.
+//
+//	sandbox, ok := realsandbox.Enter(t)
+//	if !ok {
+//		return
+//	}
+//
+// Unsandboxed holds every caller to that shape.
+func Enter(t *testing.T) (Sandbox, bool) {
 	t.Helper()
 
 	if name := os.Getenv(EnvName); name != "" {
-		return inside(t, name)
+		return inside(t, name), true
 	}
 
 	first, err := inFirstNamespace()
@@ -89,12 +101,13 @@ func Enter(t *testing.T) Sandbox {
 
 	s := build(signalled, t)
 
-	runInside(signalled, t, s)
+	// THE OUTER RUN HAS NO BODY OF ITS OWN: the inner run's outcome is the test's. A pass
+	// returns, so this run passes as the caller returns; a skip is a skip here too.
+	if runInside(signalled, t, s) == resultSkip {
+		t.SkipNow()
+	}
 
-	// THE OUTER RUN HAS NO BODY OF ITS OWN: the inner run's result is the test's, above.
-	t.SkipNow()
-
-	return Sandbox{}
+	return outerRun, false
 }
 
 // inside is the sandbox named name, read from the environment the outer run gave, once
@@ -133,7 +146,37 @@ func inside(t *testing.T, name string) Sandbox {
 		}
 	}
 
+	recordOutcome(t)
+
 	return s
+}
+
+// recordOutcome writes, when t ends, its outcome to the file the outer run named, for the
+// outer run to carry out: registered here, so it runs after every cleanup the test
+// registers from now on, which may still fail it. A test that ends without running its
+// cleanups (its binary's timeout) records nothing, which the outer run reads as a failure.
+func recordOutcome(t *testing.T) {
+	t.Helper()
+
+	path := os.Getenv(EnvResult)
+	if path == "" {
+		t.Fatalf("realsandbox: %s is not set, so this run's outcome could not be carried out", EnvResult)
+	}
+
+	t.Cleanup(func() {
+		outcome := resultPass
+
+		switch {
+		case t.Failed():
+			outcome = resultFail
+		case t.Skipped():
+			outcome = resultSkip
+		}
+
+		if err := os.WriteFile(path, []byte(outcome), 0o600); err != nil {
+			t.Errorf("realsandbox: record this run's outcome in %s: %v", path, err)
+		}
+	})
 }
 
 // sameNamespace says whether two namespace files name one namespace.
@@ -179,14 +222,25 @@ func inFirstNamespace() (bool, error) {
 	return sameNamespace("/proc/thread-self/ns/net", "/proc/1/ns/net")
 }
 
-// runInside runs t's test again inside s, its output this run's, and fails t if it did.
-// It is ended at the outer run's deadline less half the teardown's margin, whatever the
-// inner run's own timeout made of it.
-func runInside(signalled context.Context, t *testing.T, s Sandbox) {
+// runInside runs t's test again inside s, its output this run's, and answers its outcome,
+// resultPass or resultSkip, failing t for anything else: an exit that was not clean, an
+// outcome recorded as a failure, or none recorded at all. It is ended at the outer run's
+// deadline less three minutes of the teardown's margin, whatever the inner run's own timeout
+// made of it.
+func runInside(signalled context.Context, t *testing.T, s Sandbox) string {
 	t.Helper()
 
+	// THE OUTCOME'S FILE, in a directory made before the inner run starts, so its removal is a
+	// cleanup that runs after this run has read it.
+	result := filepath.Join(t.TempDir(), "outcome")
+
+	outer := ""
+	if f := flag.Lookup("test.run"); f != nil {
+		outer = f.Value.String()
+	}
+
 	args := []string{"netns", "exec", s.Name, "sh", "-c", `mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec "$@"`,
-		"sh", os.Args[0], "-test.run", runPattern(t.Name()), "-test.v", "-test.count", "1"}
+		"sh", os.Args[0], "-test.run", innerPattern(t.Name(), outer), "-test.v", "-test.count", "1"}
 
 	// NOT THE TEST'S CONTEXT: the inner run's cleanups must run before the sandbox they
 	// need is taken down, so it ends at its own deadline, and this one only after, or on a
@@ -210,7 +264,7 @@ func runInside(signalled context.Context, t *testing.T, s Sandbox) {
 
 	cmd := command(ctx, "ip", args...)
 	cmd.Env = append(os.Environ(), EnvName+"="+s.Name, EnvBridge+"="+s.Bridge, EnvRBD+"="+s.RBD,
-		EnvChrootBase+"="+s.ChrootBase, fmt.Sprintf("%s=%d", EnvJailUIDMin, s.JailUIDMin))
+		EnvChrootBase+"="+s.ChrootBase, fmt.Sprintf("%s=%d", EnvJailUIDMin, s.JailUIDMin), EnvResult+"="+result)
 	std := outerStreams()
 	wireStreams(cmd, std, t.Output())
 
@@ -230,7 +284,37 @@ func runInside(signalled context.Context, t *testing.T, s Sandbox) {
 		t.Fatalf("realsandbox: %s failed inside %s: %v", t.Name(), s.Name, err)
 	}
 
-	t.Logf("realsandbox: %s ended inside %s, as its own output above says", t.Name(), s.Name)
+	return carriedOutcome(t, s, result)
+}
+
+// carriedOutcome is the outcome the inner run recorded at result, once it exited cleanly:
+// resultPass or resultSkip, and a failure of t for a failure recorded, an outcome unknown,
+// or none recorded (a clean exit that never ran the test).
+func carriedOutcome(t *testing.T, s Sandbox, result string) string {
+	t.Helper()
+
+	raw, err := os.ReadFile(result) //nolint:gosec // G304: a file in this run's own temporary directory
+	if err != nil {
+		t.Fatalf("realsandbox: %s exited cleanly inside %s and recorded no outcome (%v), so it is not known to have "+
+			"run", t.Name(), s.Name, err)
+	}
+
+	switch outcome := string(raw); outcome {
+	case resultPass:
+		t.Logf("realsandbox: %s passed inside %s", t.Name(), s.Name)
+
+		return outcome
+	case resultSkip:
+		t.Logf("realsandbox: %s skipped inside %s, as its own output above says", t.Name(), s.Name)
+
+		return outcome
+	case resultFail:
+		t.Fatalf("realsandbox: %s recorded a failure inside %s though its run exited cleanly", t.Name(), s.Name)
+	default:
+		t.Fatalf("realsandbox: %s recorded %q inside %s, no outcome this package writes", t.Name(), outcome, s.Name)
+	}
+
+	return ""
 }
 
 // streams are the outer run's own standard streams.
@@ -315,9 +399,18 @@ func Build(t *testing.T) Sandbox {
 	return build(t.Context(), t)
 }
 
-// build is Build whose setup commands end with setup, as a signal to the outer run ends it.
+// build is Build whose setup commands end with setup, as a signal to the outer run ends it,
+// and at the test's deadline less the teardown's margin: a setup command that hangs ends
+// there, before the binary's own timeout panics past every cleanup.
 func build(setup context.Context, t *testing.T) Sandbox {
 	t.Helper()
+
+	if deadline, ok := t.Deadline(); ok {
+		var cancel context.CancelFunc
+
+		setup, cancel = context.WithDeadline(setup, deadline.Add(-teardownMargin))
+		defer cancel()
+	}
 
 	raw := make([]byte, 3)
 	if _, err := rand.Read(raw); err != nil {
@@ -372,6 +465,18 @@ func build(setup context.Context, t *testing.T) Sandbox {
 			n.hostEnd, err, out)
 	}
 
+	// NOR ROUTED: a route in any table over the uplink's range, a tunnel's or a policy's, would
+	// send what the host means for it into the sandbox.
+	routes, err := command(setup, "ip", "-4", "-o", "route", "show", "table", "all").Output()
+	if err != nil {
+		t.Fatalf("realsandbox: read this host's routes: %v", err)
+	}
+
+	if route := overlappingRoute(string(routes), n.hostEnd); route != "" {
+		t.Fatalf("realsandbox: the uplink's range %s/30 is routed on this host, or a route could not be read: %s",
+			n.hostEnd, route)
+	}
+
 	inNS := func(args ...string) []string { return append([]string{"netns", "exec", s.Name}, args...) }
 
 	// EACH REFUSED WHERE ITS NAME IS TAKEN: `ip netns add`, a link's add and `nft create`
@@ -419,8 +524,11 @@ func build(setup context.Context, t *testing.T) Sandbox {
 	nft(setup, t, nil, fmt.Sprintf("create table ip %s\n", n.table))
 	m.table = true
 
+	// ONLY WHAT CAME IN BY THE UPLINK, so nothing the host routes elsewhere from that source is
+	// rewritten.
 	nft(setup, t, nil, fmt.Sprintf("table ip %s {\n\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; "+
-		"policy accept;\n\t\tip saddr %s/30 oifname != %q masquerade\n\t}\n}\n", n.table, n.inside, n.uplink))
+		"policy accept;\n\t\tiifname %q ip saddr %s/30 oifname != %q masquerade\n\t}\n}\n", n.table, n.uplink,
+		n.inside, n.uplink))
 
 	// INSIDE: the bridge's guests masqueraded out of the uplink, and the host role's guard:
 	// rendered (EnvGuard), or as far as a node's egress host asks it (egress.GuardRuleComment).
@@ -521,27 +629,157 @@ func rbdThroughTheHost(t *testing.T) string {
 	return path
 }
 
-// waitForResolver waits, within a bound, for the sandbox's dnsmasq to answer a name from
-// the internet through the uplink, which a guest's resolver will ask.
+// waitForResolver waits, within a bound, for the sandbox's dnsmasq on its bridge's address
+// to answer a name from the internet, asked over a socket made inside the sandbox: what a
+// guest's resolver will ask, through the uplink. Never through the name service, whose
+// /etc/hosts or cache can answer without the sandbox's dnsmasq.
 func waitForResolver(setup context.Context, t *testing.T, s Sandbox, n sandboxNet) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(setup, 30*time.Second)
 	defer cancel()
 
+	server := n.subnet + ".1:53"
+
 	for {
-		out, err := command(ctx, "ip", "netns", "exec", s.Name, "getent", "ahostsv4", "example.com").CombinedOutput()
+		err := resolvesThrough(ctx, filepath.Join(netnsRun, s.Name), server, "example.com.")
 		if err == nil {
 			return
 		}
 
 		if ctx.Err() != nil {
-			t.Fatalf("realsandbox: the sandbox's resolver on %s.1 answered nothing within 30s (%v): %s", n.subnet,
-				err, out)
+			t.Fatalf("realsandbox: the sandbox's resolver on %s answered no address within 30s: %v", server, err)
 		}
 
 		time.Sleep(time.Second)
 	}
+}
+
+// resolvesThrough asks server, from a UDP socket made in the network namespace pinned at
+// nsPath, for name's IPv4 addresses, and answers nil only for a reply to this query that
+// succeeded and carries one.
+func resolvesThrough(ctx context.Context, nsPath, server, name string) error {
+	conn, err := dialIn(nsPath, server)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return err
+		}
+	}
+
+	raw := make([]byte, 2)
+	if _, err := rand.Read(raw); err != nil {
+		return err
+	}
+
+	id := uint16(raw[0])<<8 | uint16(raw[1])
+
+	q, err := dnsmessage.NewName(name)
+	if err != nil {
+		return err
+	}
+
+	query, err := (&dnsmessage.Message{
+		Header:    dnsmessage.Header{ID: id, RecursionDesired: true},
+		Questions: []dnsmessage.Question{{Name: q, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
+	}).Pack()
+	if err != nil {
+		return err
+	}
+
+	if _, err := conn.Write(query); err != nil {
+		return fmt.Errorf("ask %s: %w", server, err)
+	}
+
+	buf := make([]byte, 1500)
+
+	for {
+		got, err := conn.Read(buf)
+		if err != nil {
+			return fmt.Errorf("read %s's answer: %w", server, err)
+		}
+
+		var reply dnsmessage.Message
+		if err := reply.Unpack(buf[:got]); err != nil || reply.ID != id || !reply.Response {
+			// ANOTHER DATAGRAM, or one that is not this query's answer: read on, within the deadline.
+			continue
+		}
+
+		if reply.RCode != dnsmessage.RCodeSuccess {
+			return fmt.Errorf("%s answered %s for %s", server, reply.RCode, name)
+		}
+
+		for _, answer := range reply.Answers {
+			if answer.Header.Type == dnsmessage.TypeA {
+				return nil
+			}
+		}
+
+		return fmt.Errorf("%s answered %s with no address", server, name)
+	}
+}
+
+// dialIn makes a UDP socket to addr in the network namespace pinned at nsPath, on a thread
+// of its own that enters that namespace and is put back after: a socket keeps the namespace
+// it was made in. A thread that could not be put back is never given to anything else.
+func dialIn(nsPath, addr string) (net.Conn, error) {
+	type dialed struct {
+		conn net.Conn
+		err  error
+	}
+
+	done := make(chan dialed, 1)
+
+	go func() {
+		runtime.LockOSThread()
+
+		conn, restored, err := dialOnThisThread(nsPath, addr)
+		if restored {
+			runtime.UnlockOSThread()
+		}
+
+		done <- dialed{conn, err}
+	}()
+
+	d := <-done
+
+	return d.conn, d.err
+}
+
+// dialOnThisThread is dialIn's work on its locked thread: restored says the thread is back in
+// the namespace it started in.
+func dialOnThisThread(nsPath, addr string) (net.Conn, bool, error) {
+	home, err := os.Open("/proc/thread-self/ns/net")
+	if err != nil {
+		return nil, true, err
+	}
+	defer home.Close()
+
+	target, err := os.Open(nsPath) //nolint:gosec // G304: the namespace this package pinned
+	if err != nil {
+		return nil, true, err
+	}
+	defer target.Close()
+
+	if err := unix.Setns(int(target.Fd()), unix.CLONE_NEWNET); err != nil {
+		return nil, true, fmt.Errorf("enter %s: %w", nsPath, err)
+	}
+
+	conn, dialErr := (&net.Dialer{}).Dial("udp4", addr) //nolint:noctx // a UDP socket, made at once
+
+	if err := unix.Setns(int(home.Fd()), unix.CLONE_NEWNET); err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+
+		return nil, false, fmt.Errorf("leave %s: %w", nsPath, err)
+	}
+
+	return conn, true, dialErr
 }
 
 // teardown removes what Build made, by name, and says what it could not.

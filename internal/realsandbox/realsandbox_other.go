@@ -5,11 +5,11 @@ package realsandbox
 import "testing"
 
 // Enter skips: a real Firecracker test runs on Linux alone.
-func Enter(t *testing.T) Sandbox {
+func Enter(t *testing.T) (Sandbox, bool) {
 	t.Helper()
 	t.Skip("realsandbox: a real Firecracker test runs on Linux alone")
 
-	return Sandbox{}
+	return outerRun, false
 }
 
 // Build skips, as Enter does.
