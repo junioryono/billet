@@ -1,8 +1,8 @@
 // Package thinpool drives a node's dm-thin pool for guests' root disks (ADR-033):
 // the pool's activation over its metadata and data devices, its thin volumes over
 // a read-only external origin, and its status. It runs dmsetup and blockdev through
-// a runner it is given, and imports nothing of billet's but durablefile, so the
-// Firecracker provider and the node can both use it.
+// a runner it is given, and imports nothing of billet's but durablefile and
+// regularfile, so the Firecracker provider and the node can both use it.
 package thinpool
 
 import (
@@ -353,7 +353,14 @@ const DiscardChunk int64 = 4 << 30
 // kernel 7.0 with dmsetup 1.02.185 and util-linux 2.39.3 on 2026-12-04: the count
 // reads 0 closed and 1 held by one reader, and a 4 MiB range discard freed exactly
 // 4 MiB of a loop device's backing file.
-func (p *Pool) DiscardFrom(ctx context.Context, id uint32, name string, offset int64) (int64, bool, error) {
+//
+// THE DEVICE DISCARDED IS THE ONE PROVED: blkdiscard opens /dev/mapper/<name> by path,
+// so the node it resolves is required to be the device the table and the count were
+// read of, by number. before, when given, runs last, right before the discard, for a
+// caller that must judge the pool as it is then; its error discards nothing.
+func (p *Pool) DiscardFrom(
+	ctx context.Context, id uint32, name string, offset int64, before func() error,
+) (int64, bool, error) {
 	if !validName(name) || name == p.Name {
 		return offset, false, fmt.Errorf("thinpool: %q is not a volume name billet makes", name)
 	}
@@ -376,6 +383,16 @@ func (p *Pool) DiscardFrom(ctx context.Context, id uint32, name string, offset i
 		return offset, false, err
 	}
 
+	if err := p.nodeIs(ctx, name); err != nil {
+		return offset, false, err
+	}
+
+	if before != nil {
+		if err := before(); err != nil {
+			return offset, false, err
+		}
+	}
+
 	length := min(DiscardChunk, size-offset)
 	if _, err := p.run(ctx, "blkdiscard", "--offset", strconv.FormatInt(offset, 10), "--length",
 		strconv.FormatInt(length, 10), "/dev/mapper/"+name); err != nil {
@@ -383,6 +400,44 @@ func (p *Pool) DiscardFrom(ctx context.Context, id uint32, name string, offset i
 	}
 
 	return offset + length, offset+length >= size, nil
+}
+
+// nodeIs answers nil when /dev/mapper/<name> resolves to the device-mapper device of
+// that name, by its number: `stat -L -c %t:%T` prints it in hex (fc:1 for 252:1,
+// coreutils 9.4, 2026-12-04).
+func (p *Pool) nodeIs(ctx context.Context, name string) error {
+	want, err := p.run(ctx, "dmsetup", "info", "-c", "--noheadings", "-o", "major,minor", name)
+	if err != nil {
+		return fmt.Errorf("thinpool: read the device number of %s: %w", name, err)
+	}
+
+	out, err := p.run(ctx, "stat", "-L", "-c", "%t:%T", "/dev/mapper/"+name)
+	if err != nil {
+		return fmt.Errorf("thinpool: read the device /dev/mapper/%s names: %w", name, err)
+	}
+
+	major, minor, ok := strings.Cut(strings.TrimSpace(string(out)), ":")
+	maj, majErr := strconv.ParseUint(major, 16, 32)
+	minr, minErr := strconv.ParseUint(minor, 16, 32)
+
+	if !ok || majErr != nil || minErr != nil {
+		return fmt.Errorf("thinpool: /dev/mapper/%s names a device billet cannot read the number of", name)
+	}
+
+	if got := fmt.Sprintf("%d:%d", maj, minr); got != strings.TrimSpace(string(want)) {
+		return fmt.Errorf("thinpool: /dev/mapper/%s names device %s, not %s, so it is not discarded", name, got,
+			strings.TrimSpace(string(want)))
+	}
+
+	return nil
+}
+
+// Holds answers whether the device name is thin id of this pool, by its table and the
+// pool's device number, both read by name: positive proof that a volume billet
+// recorded is in this pool, whatever its configured devices resolve to now; false
+// for a device that does not exist.
+func (p *Pool) Holds(ctx context.Context, id uint32, name string) (bool, error) {
+	return p.ownsDevice(ctx, id, name)
 }
 
 // openSettle is how long closed waits for a device's open count to read 0, and

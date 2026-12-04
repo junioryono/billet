@@ -23,6 +23,9 @@ type fakeHost struct {
 	// each read of a count answers first, in turn.
 	open    map[string]string
 	openSeq []string
+	// statAnswer, when set, is what `stat` says a /dev/mapper node names; fc:0 (252:0)
+	// otherwise, which the fake's `dmsetup info` answers for every name.
+	statAnswer string
 }
 
 // healthyStatus is a pool in read-write mode.
@@ -113,6 +116,12 @@ func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, e
 		return nil, nil
 	case bin == "blkdiscard":
 		return nil, nil
+	case bin == "stat":
+		if h.statAnswer != "" {
+			return []byte(h.statAnswer + "\n"), nil
+		}
+
+		return []byte("fc:0\n"), nil
 	}
 
 	return nil, errors.New("unexpected command")
@@ -416,7 +425,7 @@ func TestTheRegistryRecordsAndNeverReusesAnID(t *testing.T) {
 		t.Error("a volume was reserved over an origin not recorded")
 	}
 
-	for _, o := range []Origin{{"origin-1", "ubuntu@g1"}, {"origin-2", "ubuntu@g2"}} {
+	for _, o := range []Origin{{Name: "origin-1", Generation: "ubuntu@g1"}, {Name: "origin-2", Generation: "ubuntu@g2"}} {
 		if err := r.RecordOrigin(o.Name, o.Generation); err != nil {
 			t.Fatal(err)
 		}
@@ -536,7 +545,7 @@ func TestTheRegistryRecordsOriginsAndKeepsTheOnesVolumesRead(t *testing.T) {
 		t.Errorf("recording an origin again: %v", err)
 	}
 
-	for _, o := range []Origin{{"origin-2", "ubuntu@g1"}, {"origin-1", "ubuntu@g2"}} {
+	for _, o := range []Origin{{Name: "origin-2", Generation: "ubuntu@g1"}, {Name: "origin-1", Generation: "ubuntu@g2"}} {
 		if err := r.RecordOrigin(o.Name, o.Generation); err == nil {
 			t.Errorf("origin %+v was recorded beside origin-1 of ubuntu@g1", o)
 		}
@@ -563,7 +572,7 @@ func TestTheRegistryRecordsOriginsAndKeepsTheOnesVolumesRead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := reopened.Origins(); len(got) != 1 || got[0] != (Origin{"origin-1", "ubuntu@g1"}) {
+	if got := reopened.Origins(); len(got) != 1 || got[0] != (Origin{Name: "origin-1", Generation: "ubuntu@g1"}) {
 		t.Errorf("after a restart the origins are %+v", got)
 	}
 
@@ -743,7 +752,7 @@ func TestDiscardingAVolumesBlocksNeedsItsTable(t *testing.T) {
 	var trims []string
 
 	for offset, done := int64(0), false; !done; {
-		next, finished, err := p.DiscardFrom(t.Context(), 7, "billet-root-a", offset)
+		next, finished, err := p.DiscardFrom(t.Context(), 7, "billet-root-a", offset, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -772,7 +781,7 @@ func TestDiscardingAVolumesBlocksNeedsItsTable(t *testing.T) {
 		h := newFakeHost()
 		h.devices["billet-root-a"] = table
 
-		if _, _, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0); err == nil ||
+		if _, _, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0, nil); err == nil ||
 			strings.Contains(h.commands(), "blkdiscard") {
 			t.Errorf("a device that is %s was discarded (%v):\n%s", name, err, h.commands())
 		}
@@ -783,7 +792,7 @@ func TestDiscardingAVolumesBlocksNeedsItsTable(t *testing.T) {
 		h.devices["billet-root-a"] = volume
 		h.open = map[string]string{"billet-root-a": open}
 
-		if _, done, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0); err == nil || done ||
+		if _, done, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0, nil); err == nil || done ||
 			strings.Contains(h.commands(), "blkdiscard") {
 			t.Errorf("a device %s was discarded (%v, %v):\n%s", name, done, err, h.commands())
 		}
@@ -793,13 +802,13 @@ func TestDiscardingAVolumesBlocksNeedsItsTable(t *testing.T) {
 	h.devices["billet-root-a"] = volume
 	h.fail["dmsetup info open"] = errors.New("device-mapper: info ioctl failed: Permission denied")
 
-	if _, _, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0); err == nil ||
+	if _, _, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0, nil); err == nil ||
 		strings.Contains(h.commands(), "blkdiscard") {
 		t.Errorf("a device whose open count could not be read answered %v:\n%s", err, h.commands())
 	}
 
 	h = newFakeHost()
-	if _, done, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0); err != nil || !done ||
+	if _, done, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0, nil); err != nil || !done ||
 		strings.Contains(h.commands(), "blkdiscard") {
 		t.Errorf("an absent device answered %v, %v:\n%s", done, err, h.commands())
 	}
@@ -808,18 +817,18 @@ func TestDiscardingAVolumesBlocksNeedsItsTable(t *testing.T) {
 	h.devices["billet-root-a"] = volume
 	h.fail["dmsetup table"] = errors.New("device-mapper: table ioctl failed: Permission denied")
 
-	if _, _, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0); err == nil ||
+	if _, _, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0, nil); err == nil ||
 		strings.Contains(h.commands(), "blkdiscard") {
 		t.Errorf("a table that could not be read answered %v:\n%s", err, h.commands())
 	}
 
 	for _, offset := range []int64{-512, 7} {
-		if _, _, err := testPool(t, newFakeHost()).DiscardFrom(t.Context(), 7, "billet-root-a", offset); err == nil {
+		if _, _, err := testPool(t, newFakeHost()).DiscardFrom(t.Context(), 7, "billet-root-a", offset, nil); err == nil {
 			t.Errorf("an offset of %d was accepted", offset)
 		}
 	}
 
-	if _, _, err := testPool(t, newFakeHost()).DiscardFrom(t.Context(), 7, "billet-roots", 0); err == nil {
+	if _, _, err := testPool(t, newFakeHost()).DiscardFrom(t.Context(), 7, "billet-roots", 0, nil); err == nil {
 		t.Error("discarding the pool's own device as a volume was accepted")
 	}
 }
@@ -969,8 +978,39 @@ func TestADiscardWaitsOutAMomentaryOpen(t *testing.T) {
 	h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd3"
 	h.openSeq = []string{"1", "1", "0"}
 
-	if _, done, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0); err != nil || !done ||
+	if _, done, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0, nil); err != nil || !done ||
 		!strings.Contains(h.commands(), "blkdiscard") {
 		t.Errorf("a momentary open answered %v, %v:\n%s", done, err, h.commands())
+	}
+}
+
+// A /DEV/MAPPER NODE THAT NAMES ANOTHER DEVICE IS NEVER DISCARDED, nor one whose number
+// cannot be read: blkdiscard opens the path, not the device the checks read.
+func TestADiscardNeedsItsNodeToNameTheDeviceChecked(t *testing.T) {
+	t.Parallel()
+
+	for name, answer := range map[string]string{"another device": "fc:7", "an unreadable number": "zz"} {
+		h := newFakeHost()
+		h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd3"
+		h.statAnswer = answer
+
+		if _, _, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0, nil); err == nil ||
+			strings.Contains(h.commands(), "blkdiscard") {
+			t.Errorf("a node naming %s was discarded (%v):\n%s", name, err, h.commands())
+		}
+	}
+
+	// THE CALLER'S LAST JUDGEMENT RUNS AFTER EVERY CHECK, and refusing discards nothing.
+	h := newFakeHost()
+	h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd3"
+
+	var before string
+
+	if _, _, err := testPool(t, h).DiscardFrom(t.Context(), 7, "billet-root-a", 0, func() error {
+		before = h.commands()
+
+		return errors.New("the pool cannot be read")
+	}); err == nil || strings.Contains(h.commands(), "blkdiscard") || !strings.Contains(before, "stat -L") {
+		t.Errorf("a refusing judgement answered %v after\n%s", err, before)
 	}
 }

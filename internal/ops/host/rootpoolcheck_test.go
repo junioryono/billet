@@ -65,6 +65,14 @@ const healthyPool = "0 2097152 thin-pool 1 1024/4096 8192/16384 - rw discard_pas
 func checkPool(t *testing.T, cfg *config.Config, root bool, f *fakeRootPool) (string, error) {
 	t.Helper()
 
+	// A NODE'S STATE DIRECTORY OF ITS OWN, as a validated config always names one: the
+	// check reads its records there.
+	if cfg.Node.StateDir == "" {
+		node := *cfg.Node
+		node.StateDir = t.TempDir()
+		cfg = &config.Config{Node: &node}
+	}
+
 	var out bytes.Buffer
 	run := func(context.Context, string, ...string) ([]byte, error) {
 		t.Error("the check ran a command of its own")
@@ -239,9 +247,20 @@ func TestTheRootPoolCheckCountsTheVolumesWaitingOnThePool(t *testing.T) {
 	f := &fakeRootPool{}
 
 	if out, err := checkPool(t, unpooled, true, f); err != nil || len(f.asked) != 0 ||
-		!strings.Contains(out, "WARNING: 2 discarded root disk(s) wait on a root pool this node no longer configures") {
+		!strings.Contains(out, "WARNING: 3 root disk(s), 2 of them discarded, are recorded on a root pool this node "+
+			"no longer configures") {
 		t.Errorf("a node without its pool, with two volumes waiting, answered %v, asked %v and printed %q", err,
 			f.asked, out)
+	}
+
+	// LIVE RECORDS ALONE are warned on too, where nothing will ever remove them.
+	liveDir := t.TempDir()
+	newRegistryVolumes(t, liveDir, "billet-root-d")
+
+	liveOnly := &config.Config{Node: &config.NodeConfig{StateDir: liveDir, Firecracker: &config.FirecrackerConfig{}}}
+	if out, err := checkPool(t, liveOnly, true, &fakeRootPool{}); err != nil ||
+		!strings.Contains(out, "WARNING: 1 root disk(s), 0 of them discarded") {
+		t.Errorf("a node without its pool, with one live record, answered %v and printed %q", err, out)
 	}
 
 	if err := os.WriteFile(filepath.Join(dir, "thin-volumes.json"), []byte("{"), 0o600); err != nil {
@@ -290,4 +309,24 @@ func TestTheFirecrackerCheckRunsTheRootPoolCheck(t *testing.T) {
 	}
 
 	t.Fatal("preflight.go declares no checkFirecrackerHost")
+}
+
+// newRegistryVolumes records one volume per name under dir, over one origin.
+func newRegistryVolumes(t *testing.T, dir string, names ...string) {
+	t.Helper()
+
+	reg, err := thinpool.OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reg.RecordOrigin("o", "g"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range names {
+		if _, err := reg.Reserve(name, "o"); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

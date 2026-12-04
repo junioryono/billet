@@ -49,7 +49,7 @@ func checkRootPool(ctx context.Context, env cli.Env, cfg *config.Config, run thi
 	// DISCARDED VOLUMES WAITING ON A POOL THE NODE NO LONGER CONFIGURES are said too:
 	// nothing purges them, and each keeps its origin, and its generation, in the store.
 	if cfg.Node.Firecracker.RootPool == nil {
-		reportWaitingDiscards(env, cfg.Node.StateDir, false)
+		reportWaitingDiscards(ctx, env, cfg.Node.StateDir, false)
 
 		return nil
 	}
@@ -63,7 +63,7 @@ func checkRootPool(ctx context.Context, env cli.Env, cfg *config.Config, run thi
 
 	// THE ROOT DISKS THE POOL DID NOT TAKE, AND THE VOLUMES WAITING ON IT, said whatever
 	// the pool's state below and whoever runs the check (#707).
-	reportRootDiskFallback(env, cfg.Node.StateDir)
+	reportRootDiskFallback(ctx, env, cfg.Node.StateDir)
 
 	if !root {
 		fmt.Fprintf(env.Stdout, "rootpool whether %s and %s are a drive of their own cannot be told without root; "+
@@ -134,8 +134,8 @@ func checkRootPool(ctx context.Context, env cli.Env, cfg *config.Config, run thi
 // node keeps its capacity meanwhile and its OSDs take those writes again; and how many
 // discarded volumes wait for the pool to remove them, each keeping its origin, and its
 // generation, in the store. A record that cannot be read is said so, never as none.
-func reportRootDiskFallback(env cli.Env, stateDir string) {
-	reportWaitingDiscards(env, stateDir, true)
+func reportRootDiskFallback(ctx context.Context, env cli.Env, stateDir string) {
+	reportWaitingDiscards(ctx, env, stateDir, true)
 
 	f, ok, err := thinroot.ReadFallback(stateDir)
 
@@ -149,34 +149,27 @@ func reportRootDiskFallback(env cli.Env, stateDir string) {
 	}
 }
 
-// reportWaitingDiscards says how many discarded volumes the registry under stateDir
-// holds for the purge: on a node with its pool, the purge's backlog; on one without,
-// a warning, since nothing purges them until the pool is configured again. A
-// registry that cannot be read is said so, never as none.
-func reportWaitingDiscards(env cli.Env, stateDir string, configured bool) {
-	reg, err := thinpool.OpenRegistry(stateDir)
+// reportWaitingDiscards says how many volumes the registry under stateDir holds, read
+// under the volumes' lock: on a node with its pool, the purge's backlog of discarded
+// ones; on one without, a warning for every volume, discarded or not, since nothing
+// removes any until the pool is configured again. A registry that cannot be read is
+// said so, never as none.
+func reportWaitingDiscards(ctx context.Context, env cli.Env, stateDir string, configured bool) {
+	waiting, live, err := thinroot.Waiting(ctx, stateDir)
 	if err != nil {
 		fmt.Fprintf(env.Stdout, "rootpool how many discarded root disks wait on the pool cannot be told: %v\n", err)
 
 		return
 	}
 
-	waiting := 0
-	for _, v := range reg.Volumes() {
-		if v.Discarded {
-			waiting++
-		}
-	}
-
 	switch {
-	case waiting == 0:
-	case configured:
+	case configured && waiting > 0:
 		fmt.Fprintf(env.Stdout, "rootpool %d discarded root disk(s) wait for the node's purge to remove them "+
 			"from the pool\n", waiting)
-	default:
-		fmt.Fprintf(env.Stdout, "rootpool WARNING: %d discarded root disk(s) wait on a root pool this node no "+
-			"longer configures; nothing removes them, and their origins stay in the site's store, until "+
-			"node.firecracker.root_pool names the pool again\n", waiting)
+	case !configured && waiting+live > 0:
+		fmt.Fprintf(env.Stdout, "rootpool WARNING: %d root disk(s), %d of them discarded, are recorded on a "+
+			"root pool this node no longer configures; nothing removes them, and their origins stay in the "+
+			"site's store, until node.firecracker.root_pool names the pool again\n", waiting+live, waiting)
 	}
 }
 

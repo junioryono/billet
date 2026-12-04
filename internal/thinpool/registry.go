@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/regularfile"
 )
 
 // registryFile is the registry's name under its directory, and discardedFile the
@@ -43,6 +44,9 @@ type Volume struct {
 	Discarded bool `json:"-"`
 }
 
+// discardedLimit bounds the record of discards: 24-bit ids, a few bytes each.
+const discardedLimit = 1 << 24
+
 // discardedState is the record of discards: the thin ids discarded and not yet
 // forgotten. An id whose volume is forgotten is dropped at the next write; ids are
 // never reused, so one left by a crash marks nothing else.
@@ -55,6 +59,9 @@ type discardedState struct {
 type Origin struct {
 	Name       string `json:"name"`
 	Generation string `json:"generation"`
+	// Store is the store the origin was made in, by its id: a node configured since
+	// with another releases it there only. Empty for one recorded before stores were.
+	Store string `json:"store,omitempty"`
 }
 
 // maxThinID is the largest thin id dm-thin accepts: a device id is 24 bits.
@@ -152,7 +159,10 @@ func OpenRegistry(dir string) (*Registry, error) {
 // cannot be read is an error, never none, since a volume it marks would otherwise be
 // kept as a guest's.
 func (r *Registry) readDiscarded() error {
-	data, err := os.ReadFile(filepath.Join(r.dir, discardedFile))
+	// BOUNDED, AND NO LINK FOLLOWED: a link to nothing is never an absent record, and
+	// a FIFO never holds the volumes' lock.
+	data, err := regularfile.ReadFile(filepath.Join(r.dir, discardedFile), discardedLimit,
+		regularfile.Options{NoFollow: true})
 
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -213,10 +223,15 @@ func (s registryState) check() error {
 	return nil
 }
 
-// RecordOrigin records an origin of generation, after it is made. Recording one
-// already recorded is done; a generation recorded under another name, or a name
-// under another generation, is refused.
+// RecordOrigin records an origin of generation, after it is made, in no store named.
 func (r *Registry) RecordOrigin(name, generation string) error {
+	return r.RecordOriginIn(name, generation, "")
+}
+
+// RecordOriginIn records an origin of generation made in store, after it is made.
+// Recording one already recorded is done; a generation recorded under another name,
+// or a name under another generation, is refused.
+func (r *Registry) RecordOriginIn(name, generation, store string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -231,7 +246,8 @@ func (r *Registry) RecordOrigin(name, generation string) error {
 	}
 
 	next := r.state
-	next.Origins = append(append([]Origin(nil), r.state.Origins...), Origin{Name: name, Generation: generation})
+	next.Origins = append(append([]Origin(nil), r.state.Origins...),
+		Origin{Name: name, Generation: generation, Store: store})
 
 	if err := r.write(next); err != nil {
 		return err

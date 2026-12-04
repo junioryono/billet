@@ -1065,7 +1065,11 @@ func (p *Provider) start(
 	if snapshot != "" {
 		device, err = goldens.CloneGolden(ctx, golden.Disk, spec.Name)
 	} else {
-		device, err = p.cloneResolved(ctx, requested, &spec, func(store string) error {
+		// WHERE THE CLONE IS MADE, written before it is (#707), and undone before a
+		// retry only once what the earlier try may have left there is discarded, so
+		// the jail never names one place while the disk is in another.
+		first := res.RootStore
+		record := func(store string) error {
 			was := res.RootStore
 			res.RootStore = store
 
@@ -1076,7 +1080,21 @@ func (p *Provider) start(
 			}
 
 			return nil
-		})
+		}
+		unrecord := func() error {
+			if res.RootStore == first {
+				return nil
+			}
+
+			if err := p.discardRootOf(ctx, spec.Name, res.RootStore); err != nil {
+				return fmt.Errorf("firecracker: discard what an earlier try left of %s's root disk in %s: %w",
+					spec.Name, res.RootStore, err)
+			}
+
+			return record(first)
+		}
+
+		device, err = p.cloneResolved(ctx, requested, &spec, record, unrecord)
 	}
 
 	if err != nil {
@@ -3449,12 +3467,15 @@ const aliasResolveAttempts = 3
 // exists to prevent.
 //
 // RECORD IS GIVEN TO A DISK THAT CAN MAKE THE CLONE ELSEWHERE (RecordingRootDisk), which
-// calls it with the store before a clone there; nil makes none elsewhere.
+// calls it with the store before a clone there; nil makes none elsewhere. UNRECORD runs
+// before each retry, to discard what a try that recorded a store may have left there
+// and set the record back, so a retry made on the pool is not recorded in the store.
 func (p *Provider) cloneResolved(
 	ctx context.Context,
 	requested string,
 	spec *provider.Spec,
 	record func(store string) error,
+	unrecord func() error,
 ) (string, error) {
 	clone := p.disk.CloneRoot
 	if recording, ok := p.disk.(RecordingRootDisk); ok && record != nil {
@@ -3484,6 +3505,12 @@ func (p *Provider) cloneResolved(
 			// THE SAME ANSWER, SO RETRYING WOULD LOOP. The generation is gone and the
 			// alias still names it, which is a state a retry cannot improve.
 			return "", err
+		}
+
+		if unrecord != nil {
+			if err := unrecord(); err != nil {
+				return "", err
+			}
 		}
 
 		p.log.Warn("the generation this alias resolved to was removed before it could be "+

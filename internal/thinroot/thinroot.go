@@ -94,8 +94,12 @@ const (
 	reopenBound = 2 * time.Minute
 )
 
-// trimBound bounds the discard of one volume's blocks before it is removed.
-const trimBound = 2 * time.Minute
+// trimBound bounds the discard of one chunk of a volume's blocks, and trimYield is
+// how long the purge leaves the lock free between two chunks.
+const (
+	trimBound = 2 * time.Minute
+	trimYield = 50 * time.Millisecond
+)
 
 // New makes a Disk of pool's volumes over store's origins, recording them under
 // dir (node.state_dir), its origins named under prefix (ceph.OriginPrefixFor of the
@@ -117,9 +121,11 @@ func New(log *slog.Logger, store Store, pool *thinpool.Pool, dir, prefix string,
 }
 
 // namedPool is the pool of the configured name read without proof of its drive: its
-// table over the configured devices (Active), and its status.
+// table over the configured devices (Active), whether a recorded volume's device is
+// its thin id (Holds), and its status.
 type namedPool interface {
 	Active(ctx context.Context) (bool, error)
+	Holds(ctx context.Context, id uint32, name string) (bool, error)
 	Observe(ctx context.Context) (thinpool.Status, error)
 }
 
@@ -228,7 +234,7 @@ func (d *Disk) LostWrites(ctx context.Context) ([]string, error) {
 
 	// A STATUS THAT CANNOT BE READ MARKS NOTHING NEW, and hides nothing already
 	// marked: a mark is an obligation whatever the pool says now.
-	status, observed, err := d.observe(ctx)
+	status, observed, err := d.observe(ctx, reg)
 	if err == nil && !observed {
 		// NO POOL DEVICE, SO NO VOLUME DEVICE, which needs one: no guest can be
 		// writing to a volume of this pool, and only the marks made are answered.
@@ -254,9 +260,12 @@ func (d *Disk) LostWrites(ctx context.Context) ([]string, error) {
 }
 
 // observe reads the status of the disk's pool, or, on a disk without one, of the pool
-// as configured once its table proves it over the configured devices; observed is
-// false when no such pool device is active, which no thin volume can be without.
-func (d *Disk) observe(ctx context.Context) (thinpool.Status, bool, error) {
+// of the configured name once it is proved the pool its guests are on: its table over
+// the configured devices, or a volume reg records, not discarded, whose device is its
+// thin id. observed is false when no such pool device is active, which no thin volume
+// can be without. A pool of the name proved by neither is never this node's word,
+// whatever it says: could not tell.
+func (d *Disk) observe(ctx context.Context, reg *thinpool.Registry) (thinpool.Status, bool, error) {
 	if d.pool != nil {
 		status, err := d.pool.Observe(ctx)
 
@@ -264,26 +273,39 @@ func (d *Disk) observe(ctx context.Context) (thinpool.Status, bool, error) {
 	}
 
 	active, err := d.named.Active(ctx)
-	if err != nil {
-		// A POOL OF ITS NAME WHOSE DEVICES CANNOT BE READ (a dead drive's links are
-		// gone) is believed only where it says its guests lost writes, the direction
-		// that stops them; one proved over other devices is another's, never this
-		// node's word; anything else is could not tell.
-		if status, observeErr := d.named.Observe(ctx); !errors.Is(err, thinpool.ErrOtherDevices) && observeErr == nil &&
-			(status.OutOfSpace || status.ReadOnly || status.Failed) {
-			return status, true, nil
-		}
 
-		return thinpool.Status{}, false, err
-	}
-
-	if !active {
+	switch {
+	case err == nil && !active:
 		return thinpool.Status{}, false, nil
+	case err != nil:
+		// A DEAD DRIVE'S LINKS ARE GONE, so its pool's devices cannot be read; the pool
+		// is still the one under the guests' volumes if a volume's table says so.
+		held, holdsErr := d.holdsAVolume(ctx, reg)
+		if holdsErr != nil || !held {
+			return thinpool.Status{}, false, errors.Join(err, holdsErr)
+		}
 	}
 
 	status, err := d.named.Observe(ctx)
 
 	return status, err == nil, err
+}
+
+// holdsAVolume says whether the pool of the configured name holds a volume reg
+// records and has not discarded, by the volume's own table.
+func (d *Disk) holdsAVolume(ctx context.Context, reg *thinpool.Registry) (bool, error) {
+	for _, v := range reg.Volumes() {
+		if v.Discarded {
+			continue
+		}
+
+		held, err := d.named.Holds(ctx, v.ID, v.Name)
+		if err != nil || held {
+			return held, err
+		}
+	}
+
+	return false, nil
 }
 
 // beforeFreeing reads pool's status and marks every volume as having lost writes if it
@@ -523,6 +545,18 @@ func (d *Disk) trim(ctx context.Context, pool *thinpool.Pool, v thinpool.Volume)
 		}
 
 		offset = next
+
+		// ROOM FOR ANOTHER PROCESS between two chunks: the other polls the lock file
+		// every 20 ms, and a lock taken again at once would keep it waiting for the
+		// whole volume.
+		timer := time.NewTimer(trimYield)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return
+		case <-timer.C:
+		}
 	}
 }
 
@@ -545,14 +579,13 @@ func (d *Disk) trimChunk(
 		return offset, true, nil
 	}
 
-	if err := d.beforeFreeing(ctx, pool, reg); err != nil {
-		return offset, false, err
-	}
-
 	ctx, cancel := context.WithTimeout(ctx, trimBound)
 	defer cancel()
 
-	return pool.DiscardFrom(ctx, v.ID, v.Name, offset)
+	// THE POOL JUDGED LAST, once the device is proved closed, right before its blocks
+	// go: an observation before the wait for the count could miss a pool that filled
+	// during it.
+	return pool.DiscardFrom(ctx, v.ID, v.Name, offset, func() error { return d.beforeFreeing(ctx, pool, reg) })
 }
 
 // removeDiscarded removes one discarded volume and its record, and its origin if no
@@ -733,8 +766,9 @@ func (d *Disk) cloneOnPool(
 	// guest uses: the provider claims a lease's jail before it asks for the disk and
 	// refuses a jail that exists. Its volume, if any, is removed and made again, on
 	// any pool that can still remove one (one out of data space can); and while the
-	// pool cannot remove it, the launch is refused rather than made in the store,
-	// whose clone a later discard, finding the record, would mark rather than reach.
+	// pool cannot remove it, the launch is refused rather than made in the store: the
+	// record would stay live beside it, and the pool's marks of lost writes would name
+	// the launch's guest though its disk is in the store.
 	if stale, ok := reg.Lookup(name); ok {
 		if d.pool == nil {
 			return "", "", fmt.Errorf("thinroot: %s's record from an earlier launch waits on the pool, which cannot "+
@@ -787,7 +821,13 @@ func (d *Disk) cloneOnPool(
 	// root disk, since the guest's first writes would fail.
 	var room error
 	if err == nil {
-		room = d.roomForAnother(ctx)
+		room = d.roomFor(ctx, sectors)
+	}
+
+	// THE EPISODE OF LAUNCHES IN THE STORE ENDS WITH THIS ONE, or the launch fails: a
+	// record left would say the pool takes nothing.
+	if err == nil && room == nil {
+		err = d.endFallback()
 	}
 
 	if err != nil || room != nil {
@@ -807,10 +847,6 @@ func (d *Disk) cloneOnPool(
 		return "", fallbackReason(room), room
 	}
 
-	if err := d.endFallback(); err != nil {
-		d.log.Warn("could not clear the record of root disks made in the store", "error", err)
-	}
-
 	return "/dev/mapper/" + name, "", nil
 }
 
@@ -820,12 +856,17 @@ func (d *Disk) originFor(ctx context.Context, reg *thinpool.Registry, generation
 		return origin, nil
 	}
 
+	store, err := d.store.StoreID(ctx)
+	if err != nil {
+		return "", fmt.Errorf("thinroot: the store an origin would be made in cannot be named: %w", err)
+	}
+
 	origin, err := d.store.CreateOrigin(ctx, d.prefix, generation)
 	if err != nil {
 		return "", err
 	}
 
-	if err := reg.RecordOrigin(origin, generation); err != nil {
+	if err := reg.RecordOriginIn(origin, generation, store); err != nil {
 		// AN ORIGIN NOTHING RECORDS is released now if it can be, and by Reclaim if
 		// not, which lists the prefix.
 		if releaseErr := d.store.ReleaseOrigin(context.WithoutCancel(ctx), origin); releaseErr != nil {
@@ -971,6 +1012,24 @@ func (d *Disk) releaseIfUnread(ctx context.Context, reg *thinpool.Registry, orig
 		}
 	}
 
+	// ONLY IN THE STORE IT WAS MADE IN: a node configured since with another would find
+	// it absent there and forget the one it pins.
+	for _, o := range reg.Origins() {
+		if o.Name != origin || o.Store == "" {
+			continue
+		}
+
+		now, err := d.store.StoreID(ctx)
+		if err != nil {
+			return err
+		}
+
+		if now != o.Store {
+			return fmt.Errorf("thinroot: origin %s was made in %s, and this node's store is %s, so it is kept", origin,
+				o.Store, now)
+		}
+	}
+
 	if err := d.store.ReleaseOrigin(ctx, origin); err != nil {
 		return err
 	}
@@ -1063,6 +1122,58 @@ const recordLimit = 4 << 20
 // store because the pool could not take them, since the last one it did.
 const fallbackFile = "root-pool-fallback.json"
 
+// Waiting reads, under the volumes' lock (shared, so it waits for a writer and stops
+// none), how many volumes the registry under dir holds for the purge, discarded, and
+// how many it holds not discarded; a lock it cannot take within lockWait or a
+// registry it cannot read is an error, never none.
+func Waiting(ctx context.Context, dir string) (int, int, error) {
+	if !filepath.IsAbs(dir) {
+		return 0, 0, fmt.Errorf("thinroot: the state directory %q is not absolute", dir)
+	}
+
+	f, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return 0, 0, fmt.Errorf("thinroot: open the volume lock: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	deadline := time.Now().Add(lockWait)
+
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+
+		if !errors.Is(err, syscall.EINTR) && !errors.Is(err, syscall.EWOULDBLOCK) {
+			return 0, 0, fmt.Errorf("thinroot: lock the volumes: %w", err)
+		}
+
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			return 0, 0, errors.New("thinroot: the volumes stayed locked by another process")
+		}
+
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	reg, err := thinpool.OpenRegistry(dir)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	var discarded, live int
+
+	for _, v := range reg.Volumes() {
+		if v.Discarded {
+			discarded++
+		} else {
+			live++
+		}
+	}
+
+	return discarded, live, nil
+}
+
 // fallbackPath is the record of launches made in the store under the state directory dir.
 func fallbackPath(dir string) string { return filepath.Join(dir, fallbackFile) }
 
@@ -1113,7 +1224,11 @@ func (d *Disk) recordFallback(reason string) error {
 		f = Fallback{Since: now}
 	}
 
+	// A CLOCK STEPPED BACK never makes the record one ReadFallback refuses.
 	f.Reason, f.Last = reason, now
+	if f.Last.Before(f.Since) {
+		f.Last = f.Since
+	}
 	f.Count++
 
 	data, err := json.MarshalIndent(f, "", "  ")
