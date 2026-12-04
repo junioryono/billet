@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -65,6 +66,26 @@ type aWarmGuest struct {
 	replaceKept bool
 	// reusePid gives the replacing init the pid the kept one had, started since.
 	reusePid bool
+	// uncaptured is a golden whose claim never recorded what it keeps (KeepWarm), and
+	// replaceRestored replaces the kept init between the capture and the fork's first look.
+	uncaptured, replaceRestored bool
+}
+
+// prove captures the golden as its claim does, then proves its fork.
+func (g *aWarmGuest) prove(t *testing.T) string {
+	t.Helper()
+
+	if !g.uncaptured {
+		if err := g.b.KeepWarm(t.Context()); err != nil {
+			t.Logf("KeepWarm: %v", err)
+		}
+	}
+
+	if g.replaceRestored {
+		g.replace(t)
+	}
+
+	return g.aGuest.prove(t)
 }
 
 // replace starts the kept cache's container again under a new init, its id and its shim
@@ -433,6 +454,10 @@ func TestAWarmServiceThatDoesNotComeBackIsNamed(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		if err := g.b.KeepWarm(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
 		if err := g.b.stackLabels(t.Context(), stack); err != nil {
 			t.Fatal(err)
 		}
@@ -536,6 +561,12 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 			`"],"health":{"kind":"tcp","port":6379,"code":0}}}}`,
 		"an http check with a url written empty": `{"project":"app","services":{"db":{"containers":["` + dbID +
 			`"],"health":{"kind":"http","url":""}}}}`,
+		"a check's field written null": `{"project":"app","services":{"db":{"containers":["` + dbID +
+			`"],"health":{"kind":"compose","code":null}}}}`,
+		"an http check off the loopback": `{"project":"app","services":{"db":{"containers":["` + dbID +
+			`"],"health":{"kind":"http","url":"http://example.com/healthz"}}}}`,
+		"an http check on a host past the loopback's name": `{"project":"app","services":{"db":{"containers":["` +
+			dbID + `"],"health":{"kind":"http","url":"http://localhost.example.com/healthz"}}}}`,
 		"an http check not http": `{"project":"app","services":{"db":{"containers":["` + dbID +
 			`"],"health":{"kind":"http","url":"https://127.0.0.1/healthz"}}}}`,
 		"an http check past its bound": `{"project":"app","services":{"db":{"containers":["` + dbID +
@@ -601,9 +632,9 @@ func TestAWarmStacksRecordIsReadStrictly(t *testing.T) {
 func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 	t.Parallel()
 
-	// THE LAST LOOK DECIDES, AND NOTHING LOOKS AFTER IT: a fork that passes is looked at three
-	// times (the labels, the wait, the release), and a db that reads healthy until the third
-	// and unhealthy from it holds the release.
+	// THE LAST LOOK DECIDES, AND NOTHING LOOKS AFTER IT: a fork that passes is looked at four
+	// times (its golden's claim, the labels, the wait, the release), and a db that reads
+	// healthy until the fourth and unhealthy from it holds the release.
 	looked := func(turn int) (int, string) {
 		g := newWarmGuest(t)
 		g.b.CarryStack(stackAt, g.probe)
@@ -628,11 +659,11 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 		return looks, why
 	}
 
-	if looks, why := looked(0); why != "" || looks != 3 {
-		t.Fatalf("a fork that passes: Prove = %q after %d looks, want it passed after 3", why, looks)
+	if looks, why := looked(0); why != "" || looks != 4 {
+		t.Fatalf("a fork that passes: Prove = %q after %d looks, want it passed after 4", why, looks)
 	}
 
-	if _, why := looked(3); why != guesthold.RefusedServices {
+	if _, why := looked(4); why != guesthold.RefusedServices {
 		t.Errorf("a warm container unhealthy by the last look: Prove = %q, want refused for its services", why)
 	}
 
@@ -834,6 +865,25 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 		t.Errorf("dockerd restarted %q, and the kept cache was never its to restart", replaced.restarts)
 	}
 
+	// REPLACED BEFORE THE FORK FIRST LOOKED, between its capture and its barrier: the process
+	// its golden captured is the one held to, never the first the fork found.
+	restored := newWarmGuest(t)
+	restored.b.CarryStack(stackAt, restored.probe)
+	restored.replaceRestored = true
+
+	if why := restored.prove(t); why != guesthold.RefusedServices {
+		t.Errorf("a kept process replaced before the fork's first look: Prove = %q, want refused", why)
+	}
+
+	// A GOLDEN WHOSE CLAIM NEVER RECORDED WHAT IT KEEPS has no process a fork could hold to.
+	uncaptured := newWarmGuest(t)
+	uncaptured.b.CarryStack(stackAt, uncaptured.probe)
+	uncaptured.uncaptured = true
+
+	if why := uncaptured.prove(t); why != guesthold.RefusedServices {
+		t.Errorf("a golden that recorded nothing it keeps: Prove = %q, want refused", why)
+	}
+
 	// AND UNDER THE PID IT HAD, which a pid alone would take for the process kept.
 	reused := newWarmGuest(t)
 	reused.b.CarryStack(stackAt, reused.probe)
@@ -851,6 +901,55 @@ func TestAWarmStackIsLookedAtAgainAsTheForkIsReleased(t *testing.T) {
 
 	if why := paused.prove(t); why != guesthold.RefusedServices {
 		t.Errorf("a paused kept container: Prove = %q, want refused for its services", why)
+	}
+}
+
+// WHAT A GOLDEN KEEPS IS RECORDED AS ITS CLAIM IS ANSWERED (#518): each kept container's
+// init by its pid and its start, none for a barrier carrying no stack, and an error, with
+// nothing recorded, for a kept container whose process cannot be read.
+func TestWhatAGoldenKeepsIsRecordedAsItIsClaimed(t *testing.T) {
+	t.Parallel()
+
+	g := newWarmGuest(t)
+	g.b.CarryStack(stackAt, g.probe)
+
+	if err := g.b.KeepWarm(t.Context()); err != nil {
+		t.Fatalf("KeepWarm = %v, want the kept cache recorded", err)
+	}
+
+	init, ok, err := g.b.statOf(521)
+	if err != nil || !ok {
+		t.Fatal("the cache's init cannot be read")
+	}
+
+	if want := map[string]heldInit{cacheID: {pid: 521, start: init.start}}; !maps.Equal(g.b.captured, want) {
+		t.Errorf("KeepWarm recorded %+v, want %+v, the kept cache alone", g.b.captured, want)
+	}
+
+	plain := newWarmGuest(t)
+	if err := plain.b.KeepWarm(t.Context()); err != nil || plain.b.captured == nil || len(plain.b.captured) != 0 {
+		t.Errorf("no stack: KeepWarm = %v recording %+v, want none kept, recorded", err, plain.b.captured)
+	}
+
+	// RECORDED ONCE, then asked again of a kept container that has no process to keep, or
+	// one that is not running: what was recorded before is not left behind.
+	for name, mutate := range map[string]func(*warmContainerAt){
+		"its process gone": func(c *warmContainerAt) { c.pid = 9999 },
+		"not running":      func(c *warmContainerAt) { c.running = false },
+	} {
+		gone := newWarmGuest(t)
+		gone.b.CarryStack(stackAt, gone.probe)
+
+		if err := gone.b.KeepWarm(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		mutate(gone.containers[cacheID])
+
+		if err := gone.b.KeepWarm(t.Context()); err == nil || gone.b.captured != nil {
+			t.Errorf("a kept container %s: KeepWarm = %v recording %+v, want an error and nothing", name, err,
+				gone.b.captured)
+		}
 	}
 }
 

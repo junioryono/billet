@@ -79,6 +79,52 @@ type warmHealth struct {
 // maxCheckURL bounds an http check's URL as its declaration does.
 const maxCheckURL = 512
 
+// UnmarshalJSON reads a check strictly: no field it lacks, and none written null, which a
+// build never writes and which would read as a field absent.
+func (h *warmHealth) UnmarshalJSON(raw []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+
+	for _, value := range fields {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return errors.New("a warm service's check has a field written null")
+		}
+	}
+
+	type plain warmHealth
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+
+	var p plain
+	if err := dec.Decode(&p); err != nil {
+		return err
+	}
+
+	*h = warmHealth(p)
+
+	return nil
+}
+
+// onLoopback reports whether an http check's URL names the guest's loopback as its host,
+// as its declaration must; the probe holds it to the declaration's whole grammar.
+func onLoopback(raw string) bool {
+	rest, ok := strings.CutPrefix(raw, "http://")
+	if !ok {
+		return false
+	}
+
+	for _, host := range []string{"127.0.0.1", "localhost"} {
+		if after, ok := strings.CutPrefix(rest, host); ok && (after == "" || after[0] == ':' || after[0] == '/') {
+			return true
+		}
+	}
+
+	return false
+}
+
 // The kinds of check a warm service is judged by in a fork: compose's, which dockerd runs
 // as the container's own, and an http or a tcp check of the guest's loopback, which the
 // barrier asks.
@@ -94,14 +140,14 @@ func (h warmHealth) compose() bool {
 }
 
 // asked reports whether h is a check the barrier asks itself, and whole: an http check by
-// its URL, an http:// one in its bound (which the probe holds to the declaration's whole
-// grammar), or a tcp check by its port.
+// its URL, an http:// one on the loopback in its bound (which the probe holds to the
+// declaration's whole grammar), or a tcp check by its port.
 func (h warmHealth) asked() bool {
 	switch {
 	case h.Code != nil:
 		return false
 	case h.Kind == healthHTTP:
-		return h.Port == nil && h.URL != nil && strings.HasPrefix(*h.URL, "http://") && len(*h.URL) <= maxCheckURL
+		return h.Port == nil && h.URL != nil && onLoopback(*h.URL) && len(*h.URL) <= maxCheckURL
 	case h.Kind == healthTCP:
 		return h.URL == nil && h.Port != nil && *h.Port != 0
 	}
@@ -265,8 +311,9 @@ type warm struct {
 }
 
 // stackLabels refuses a stack whose containers dockerd does not hold as the record says:
-// each recorded container running, labelled the recorded project and its service. It
-// records each kept container's init, which every later look requires.
+// each recorded container running, labelled the recorded project and its service, and each
+// kept one's init the one its golden recorded as it was captured (KeepWarm). It records
+// those inits, which every later look requires.
 func (b *Barrier) stackLabels(ctx context.Context, s *warmStack) error {
 	cs := s.containers()
 	if len(cs) == 0 {
@@ -297,7 +344,70 @@ func (b *Barrier) stackLabels(ctx context.Context, s *warmStack) error {
 		}
 
 		s.held[c.id] = heldInit{pid: a.pid, start: init.start}
+
+		// THE ONE ITS GOLDEN CAPTURED, never the one this fork found first: a process its
+		// engine started in its place between the restore and this look would otherwise be
+		// what every later look holds it to.
+		if captured, ok := b.captured[c.id]; !ok || captured != s.held[c.id] {
+			return fmt.Errorf("%w: %s", errKeptGone, c.service)
+		}
 	}
+
+	return nil
+}
+
+// KeepBound bounds what an application's build's claim waits for its kept warm containers
+// to be read (KeepWarm), well within the exchange's bound on its node.
+const KeepBound = 3 * time.Second
+
+// KeepWarm records each kept warm container's init, by its pid and its start, as an
+// application's golden is about to be captured (#518): asked as its build's guest answers
+// its claim, the last exchange before its capture, so every fork holds in its memory the
+// process its golden captured, and refuses one its engine started in its place before the
+// fork first looked or since. A barrier carrying no stack records that it keeps none. An
+// error is a record not made, and its claim is then none, so nothing is captured that no
+// fork could check.
+func (b *Barrier) KeepWarm(ctx context.Context) error {
+	b.captured = nil
+
+	stack, err := b.readStack()
+	if errors.Is(err, errNoStack) {
+		b.captured = map[string]heldInit{}
+
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	var kept []warmContainer
+
+	for _, c := range stack.containers() {
+		if c.keep {
+			kept = append(kept, c)
+		}
+	}
+
+	captured := map[string]heldInit{}
+
+	if len(kept) > 0 {
+		answers, err := b.inspect(ctx, kept)
+		if err != nil {
+			return err
+		}
+
+		for i, c := range kept {
+			init, ok, err := b.statOf(answers[i].pid)
+			if !answers[i].running || err != nil || !ok {
+				return fmt.Errorf("the kept warm container of %s has no process to keep", c.service)
+			}
+
+			captured[c.id] = heldInit{pid: answers[i].pid, start: init.start}
+		}
+	}
+
+	b.captured = captured
 
 	return nil
 }
@@ -506,9 +616,21 @@ var errKeptGone = errors.New("a warm container's kept process is gone")
 func (b *Barrier) warmState(ctx context.Context, c warmContainer, a inspected, mark uint64,
 	probed map[string]bool,
 ) (string, bool) {
-	switch {
-	case !a.running:
+	if !a.running {
 		return "not running", false
+	}
+
+	// THE PROCESS KEPT, by its pid and its start, before anything else is asked of it: one
+	// its engine started in its place has none of what keep_process keeps, and nothing
+	// brings that back, however its health reads.
+	if c.keep {
+		init, ok, err := b.statOf(a.pid)
+		if err != nil || !ok || c.held.pid == 0 || a.pid != c.held.pid || init.start != c.held.start {
+			return keptGone, false
+		}
+	}
+
+	switch {
 	case a.health != "none" && a.health != "healthy":
 		return a.health, false
 	case c.health.Kind == healthCompose && a.health != "healthy":
@@ -517,15 +639,7 @@ func (b *Barrier) warmState(ctx context.Context, c warmContainer, a inspected, m
 
 	state := "running"
 
-	switch {
-	case c.keep:
-		// THE PROCESS KEPT, by its pid and its start: one its engine started in its place has
-		// none of what keep_process keeps.
-		init, ok, err := b.statOf(a.pid)
-		if err != nil || !ok || c.held.pid == 0 || a.pid != c.held.pid || init.start != c.held.start {
-			return keptGone, false
-		}
-	default:
+	if !c.keep {
 		if fresh, why := b.startedSince(ctx, c, a.pid, mark); !fresh {
 			return why, false
 		}

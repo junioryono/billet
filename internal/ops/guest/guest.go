@@ -217,7 +217,22 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 	if *application {
 		asApplicationBuild(fork, secretsReceiverListens, func() (bool, error) {
 			return guestsecrets.Dropped(guestsecrets.DefaultRoot)
-		}, guestgolden.OutcomePath, *unrecorded)
+		}, guestgolden.OutcomePath, *unrecorded, func() error {
+			if barrier == nil {
+				return errors.New("this guest has no barrier to record its warm stack")
+			}
+
+			keep, cancel := context.WithTimeout(ctx, guestunique.KeepBound)
+			defer cancel()
+
+			if err := barrier.KeepWarm(keep); err != nil {
+				log.Warn("the warm stack's kept processes were not recorded, so nothing is claimed", "error", err)
+
+				return err
+			}
+
+			return nil
+		})
 	}
 
 	listener, err := guesthold.Serve(ctx, fork, log)

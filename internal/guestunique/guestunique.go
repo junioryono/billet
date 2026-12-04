@@ -126,6 +126,9 @@ type Barrier struct {
 	stackPath string
 	// probe asks a warm service's declared check (CarryStack).
 	probe Prober
+	// captured is each kept warm container's init as its golden was captured (KeepWarm),
+	// nil while none was recorded.
+	captured map[string]heldInit
 
 	log      func() ([]Record, error)
 	now      func() time.Time
