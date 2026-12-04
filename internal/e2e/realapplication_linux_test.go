@@ -341,7 +341,7 @@ type keptBuilder struct {
 func (k keptBuilder) Destroy(ctx context.Context, id string) (provider.Teardown, error) {
 	failed := k.failed.Load()
 
-	if name, _ := k.keep.Load().(string); name != "" && name == id && failed != nil && (*failed)() {
+	if name, ok := k.keep.Load().(string); ok && name == id && failed != nil && (*failed)() {
 		k.t.Logf("KEEPING builder %s ten minutes before its destroy", id)
 
 		select {
