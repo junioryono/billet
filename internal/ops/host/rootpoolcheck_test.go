@@ -7,6 +7,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -151,6 +153,43 @@ func TestTheRootPoolCheckRefusesWhatTheStartRefuses(t *testing.T) {
 	if out, err := checkPool(t, &config.Config{Node: &config.NodeConfig{Firecracker: &config.FirecrackerConfig{}}}, true,
 		f); err != nil || out != "" || len(f.asked) != 0 {
 		t.Errorf("a node without a root pool answered %v, printed %q, asked %v", err, out, f.asked)
+	}
+}
+
+// THE ROOT DISKS THE POOL DID NOT TAKE ARE SAID, AS A WARNING, WHATEVER THE POOL'S PROOF
+// FINDS (#707); a record that cannot be read is said so, never as none.
+func TestTheRootPoolCheckSaysTheRootDisksMadeInTheStore(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfg := &config.Config{Node: &config.NodeConfig{StateDir: dir, Firecracker: pooledConfig.Node.Firecracker}}
+
+	record := `{"reason":"full","since":"2026-12-04T06:00:00Z","last":"2026-12-04T06:05:00Z","count":3}`
+	if err := os.WriteFile(filepath.Join(dir, "root-pool-fallback.json"), []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f := &fakeRootPool{proveErr: errors.New("thinpool: the drive is gone")}
+
+	out, err := checkPool(t, cfg, true, f)
+	if err == nil || !strings.Contains(err.Error(), "makes its root disks in the site's store until it is") ||
+		!strings.Contains(out, "WARNING: 3 root disk(s) made in the site's store since 2026-12-04T06:00:00Z, because "+
+			"the pool was full (the last at 2026-12-04T06:05:00Z)") {
+		t.Fatalf("a pool that cannot be proved, with root disks made in the store, answered %v and printed %q", err, out)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "root-pool-fallback.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if out, _ := checkPool(t, cfg, true, &fakeRootPool{active: true, status: healthyPool}); !strings.Contains(out,
+		"whether root disks are being made in the site's store cannot be told") {
+		t.Errorf("a record that is not one printed %q", out)
+	}
+
+	if out, _ := checkPool(t, pooledConfig, true, &fakeRootPool{active: true, status: healthyPool}); strings.Contains(out,
+		"site's store") {
+		t.Errorf("a node with no record printed %q", out)
 	}
 }
 

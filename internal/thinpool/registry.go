@@ -27,6 +27,11 @@ type Volume struct {
 	// its guest's writes may have failed where the guest never saw them. It stays
 	// until the volume is forgotten, whatever the pool does next (ADR-033).
 	LostWrites bool `json:"lost_writes,omitempty"`
+	// Discarded marks a volume no guest uses any more, moved out of use by its
+	// discard and kept until the purge removes it from the pool, as a store's trash
+	// keeps a clone: a discard runs no storage work on the node's command path (#223,
+	// #707), and a volume whose pool cannot be used waits for it.
+	Discarded bool `json:"discarded,omitempty"`
 }
 
 // Origin is one external origin the node made: its name, never a device (a device
@@ -259,6 +264,38 @@ func (r *Registry) MarkLostWrites() (int, error) {
 	r.state = next
 
 	return marked, nil
+}
+
+// MarkDiscarded marks name's volume discarded, durably. A volume not recorded, or
+// already marked, is done.
+func (r *Registry) MarkDiscarded(name string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	next := r.state
+	next.Volumes = append([]Volume(nil), r.state.Volumes...)
+
+	for i := range next.Volumes {
+		if next.Volumes[i].Name != name {
+			continue
+		}
+
+		if next.Volumes[i].Discarded {
+			return nil
+		}
+
+		next.Volumes[i].Discarded = true
+
+		if err := r.write(next); err != nil {
+			return err
+		}
+
+		r.state = next
+
+		return nil
+	}
+
+	return nil
 }
 
 // Sync flushes the registry's directory, so an absence a reader saw is durable before

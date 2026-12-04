@@ -56,6 +56,7 @@
    operating/workspaces
    operating/measurement-validation
    operating/nodes
+   operating/root-pool
    operating/bare-metal-pool
    operating/guest-images
    operating/build-caches

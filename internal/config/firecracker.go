@@ -132,12 +132,13 @@ type RootPoolConfig struct {
 	Metadata string `yaml:"metadata"`
 	Data     string `yaml:"data"`
 	// FillLimitPercent is how full the pool's data or metadata may be before the
-	// node refuses new launches, 1-99; 0 is DefaultRootPoolFillLimit.
+	// node makes new root disks in the site's store instead, 1-99; 0 is
+	// DefaultRootPoolFillLimit.
 	FillLimitPercent int `yaml:"fill_limit_percent,omitempty"`
 }
 
-// DefaultRootPoolFillLimit is the fill past which a node refuses new launches on its
-// root pool: room for the guests already running to keep writing, since a full pool
+// DefaultRootPoolFillLimit is the fill past which a node makes new root disks in the
+// site's store rather than on its root pool: room for the guests already running to keep writing, since a full pool
 // fails their writes (ADR-033).
 const DefaultRootPoolFillLimit = 85
 

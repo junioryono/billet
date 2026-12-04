@@ -93,6 +93,49 @@ type emptyStoreDisk struct{ *fakeDisk }
 
 func (emptyStoreDisk) RootStoreID(context.Context) (string, error) { return "", nil }
 
+// madeElsewhereDisk is a root disk that, once a clone is made, names another store
+// for it, as a node's pool that could not take a launch does (#707).
+type madeElsewhereDisk struct {
+	*fakeDisk
+	of    string
+	ofErr error
+}
+
+func (d madeElsewhereDisk) RootStoreOf(context.Context, string) (string, error) { return d.of, d.ofErr }
+
+// A ROOT DISK MADE ELSEWHERE THAN ITS DISK FIRST NAMED IS RECORDED WHERE IT WAS MADE
+// (#707), once it is made, so a teardown by a node configured since discards it there;
+// a disk that cannot say, or names nothing, leaves what was recorded before the clone.
+func TestALaunchRecordsWhereItsRootDiskWasMadeOnceMade(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		of    string
+		ofErr error
+		want  string
+	}{
+		"made in the store":  {of: "ceph:bbbb/billet-cache", want: "ceph:bbbb/billet-cache"},
+		"made where it said": {of: "thin", want: "thin"},
+		"cannot say":         {ofErr: errors.New("ceph: timed out"), want: "thin"},
+		"names nothing":      {want: "thin"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.disk.rootStore = "thin"
+			h.p.disk = madeElsewhereDisk{fakeDisk: h.disk, of: tc.of, ofErr: tc.ofErr}
+
+			h.launch(t)
+
+			res, err := resourcesOf(h.p.jailFor(theInstance))
+			if err != nil || res.RootStore != tc.want {
+				t.Fatalf("the jail records its root disk made in %q (%v), want %q", res.RootStore, err, tc.want)
+			}
+		})
+	}
+}
+
 // A ROOT DISK MADE IN ANOTHER STORE IS NOT LET GO OF IN THIS ONE (#1285): a node configured
 // since with another cluster or pool keeps the jail, which names the clone, its capture's
 // generations and its fork's view, for a person to decide, touching none of them, as it does

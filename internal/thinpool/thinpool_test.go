@@ -89,6 +89,8 @@ func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, e
 		return nil, nil
 	case bin == "dmsetup" && args[0] == "message":
 		return nil, nil
+	case bin == "blkdiscard":
+		return nil, nil
 	}
 
 	return nil, errors.New("unexpected command")
@@ -692,5 +694,102 @@ func TestTheRegistryMarksLostWritesDurably(t *testing.T) {
 	vols := reopened.Volumes()
 	if len(vols) != 1 || vols[0].Name != "billet-root-b" || !vols[0].LostWrites {
 		t.Errorf("after a forget and a restart the volumes are %+v", vols)
+	}
+}
+
+// A VOLUME'S BLOCKS ARE DISCARDED ONLY ON PROOF THE DEVICE IS IT, this pool's thin id
+// by its table, as its removal is; an absent device is nothing to discard, and a table
+// that cannot be read discards nothing.
+func TestDiscardingAVolumesBlocksNeedsItsTable(t *testing.T) {
+	t.Parallel()
+
+	h := newFakeHost()
+	h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd3"
+
+	if err := testPool(t, h).Discard(t.Context(), 7, "billet-root-a"); err != nil ||
+		!strings.Contains(h.commands(), "blkdiscard /dev/mapper/billet-root-a") {
+		t.Fatalf("the volume's blocks were not discarded (%v):\n%s", err, h.commands())
+	}
+
+	if _, ok := h.devices["billet-root-a"]; !ok {
+		t.Error("a discard of the volume's blocks removed it")
+	}
+
+	for name, table := range map[string]string{
+		"another thin id":   "0 2048 thin 252:0 8 7:7",
+		"another pool's":    "0 2048 thin 252:9 7 7:7",
+		"not a thin device": "0 2048 linear 7:7 0",
+	} {
+		h := newFakeHost()
+		h.devices["billet-root-a"] = table
+
+		if err := testPool(t, h).Discard(t.Context(), 7, "billet-root-a"); err == nil ||
+			strings.Contains(h.commands(), "blkdiscard") {
+			t.Errorf("a device that is %s was discarded (%v):\n%s", name, err, h.commands())
+		}
+	}
+
+	h = newFakeHost()
+	if err := testPool(t, h).Discard(t.Context(), 7, "billet-root-a"); err != nil ||
+		strings.Contains(h.commands(), "blkdiscard") {
+		t.Errorf("an absent device answered %v:\n%s", err, h.commands())
+	}
+
+	h = newFakeHost()
+	h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd3"
+	h.fail["dmsetup table"] = errors.New("device-mapper: table ioctl failed: Permission denied")
+
+	if err := testPool(t, h).Discard(t.Context(), 7, "billet-root-a"); err == nil ||
+		strings.Contains(h.commands(), "blkdiscard") {
+		t.Errorf("a table that could not be read answered %v:\n%s", err, h.commands())
+	}
+
+	if err := testPool(t, newFakeHost()).Discard(t.Context(), 7, "billet-roots"); err == nil {
+		t.Error("discarding the pool's own device as a volume was accepted")
+	}
+}
+
+// A DISCARD'S MARK IS DURABLE AND CHANGES ONLY ITS VOLUME; marking again, or a name not
+// recorded, is done.
+func TestTheRegistryMarksADiscardDurably(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	r, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.RecordOrigin("o", "g"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"billet-root-a", "billet-root-b"} {
+		if _, err := r.Reserve(name, "o"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for range 2 {
+		if err := r.MarkDiscarded("billet-root-a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := r.MarkDiscarded("billet-root-c"); err != nil {
+		t.Errorf("a name not recorded answered %v", err)
+	}
+
+	reopened, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a, okA := reopened.Lookup("billet-root-a")
+	b, okB := reopened.Lookup("billet-root-b")
+
+	if !okA || !a.Discarded || !okB || b.Discarded || len(reopened.Volumes()) != 2 {
+		t.Errorf("after a restart the volumes are %+v", reopened.Volumes())
 	}
 }

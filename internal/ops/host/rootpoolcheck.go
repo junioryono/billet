@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/thinpool"
+	"github.com/junioryono/billet/internal/thinroot"
 )
 
 // rootPoolOps is what the root pool's check asks of the host; a test stands answers
@@ -57,9 +59,13 @@ func checkRootPool(ctx context.Context, env cli.Env, cfg *config.Config, run thi
 		return nil
 	}
 
+	// THE ROOT DISKS THE POOL DID NOT TAKE, said whatever the pool's state below (#707).
+	reportRootDiskFallback(env, cfg.Node.StateDir)
+
 	proved, err := ops.prove(ctx, run, configured)
 	if err != nil {
-		return fmt.Errorf("node.firecracker.root_pool is not on a drive of its own, so the node will not start: %w", err)
+		return fmt.Errorf("node.firecracker.root_pool is not on a drive of its own, so the node makes its root disks "+
+			"in the site's store until it is: %w", err)
 	}
 
 	// THE PROVED DEVICES, by kernel path, as the node's start uses them.
@@ -111,6 +117,23 @@ func checkRootPool(ctx context.Context, env cli.Env, cfg *config.Config, run thi
 	}
 
 	return nil
+}
+
+// reportRootDiskFallback says how many root disks were made in the site's store because
+// the pool could not take them, since it last took one, and why: a warning, since the
+// node keeps its capacity meanwhile and its OSDs take those writes again. A record that
+// cannot be read is said so, never as none.
+func reportRootDiskFallback(env cli.Env, stateDir string) {
+	f, ok, err := thinroot.ReadFallback(stateDir)
+
+	switch {
+	case err != nil:
+		fmt.Fprintf(env.Stdout, "rootpool whether root disks are being made in the site's store cannot be told: %v\n", err)
+	case ok:
+		fmt.Fprintf(env.Stdout, "rootpool WARNING: %d root disk(s) made in the site's store since %s, because the pool "+
+			"was %s (the last at %s); the pool takes the next it can\n", f.Count, f.Since.Format(time.RFC3339),
+			f.Reason, f.Last.Format(time.RFC3339))
+	}
 }
 
 // isRoot reports whether billet check runs as root.

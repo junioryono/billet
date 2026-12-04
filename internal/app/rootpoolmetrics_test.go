@@ -3,10 +3,67 @@ package app
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/thinpool"
 )
+
+// THE FALLBACK GAUGES ARE THE RECORD: how many root disks were made in the store since
+// the pool last took one, by the last reason, and since when; none while the pool takes
+// every launch, and no snapshot for a record that cannot be read.
+func TestTheRootDiskFallbackGaugesAreItsRecord(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	if snap, err := rootDiskFallbackSnapshot(dir); err != nil || len(snap) != 0 {
+		t.Fatalf("no record answered %v, %v", snap, err)
+	}
+
+	since := time.Date(2026, 12, 4, 6, 0, 0, 0, time.UTC)
+	record := `{"reason":"full","since":"2026-12-04T06:00:00Z","last":"2026-12-04T06:05:00Z","count":3}`
+
+	if err := os.WriteFile(filepath.Join(dir, "root-pool-fallback.json"), []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := rootDiskFallbackSnapshot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	labels := map[string]int{}
+	for _, f := range rootDiskFallbackFamilies {
+		labels[f.Name] = len(f.Labels)
+	}
+
+	for family, samples := range snap {
+		for _, s := range samples {
+			if len(s.Labels) != labels[family] {
+				t.Errorf("%s %v has %d labels, its family %d", family, s.Labels, len(s.Labels), labels[family])
+			}
+		}
+	}
+
+	if got := snap[familyRootDiskFallbacks]; len(got) != 1 || got[0].Labels[0] != "full" || got[0].Value != 3 {
+		t.Errorf("the fallbacks are %v", got)
+	}
+
+	if got := snap[familyRootDiskFallbackSince]; len(got) != 1 || got[0].Value != float64(since.Unix()) {
+		t.Errorf("the fallbacks' start is %v", got)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "root-pool-fallback.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if snap, err := rootDiskFallbackSnapshot(dir); err == nil || snap != nil {
+		t.Errorf("a record that is not one answered %v, %v", snap, err)
+	}
+}
 
 type fixedStatus struct {
 	status thinpool.Status

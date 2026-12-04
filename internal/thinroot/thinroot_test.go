@@ -47,6 +47,22 @@ type fakeStore struct {
 	storeIDErr error
 	storeIDs   int
 	size       int64
+	// cloned is the root disks made as RBD clones, by name; cloneErr fails them.
+	cloned   []string
+	cloneErr error
+}
+
+func (s *fakeStore) CloneRoot(_ context.Context, image, name string, _ config.ByteSize) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.cloneErr != nil {
+		return "", s.cloneErr
+	}
+
+	s.cloned = append(s.cloned, name+"@"+image)
+
+	return "/dev/rbd-clone-" + name, nil
 }
 
 func newFakeStore() *fakeStore {
@@ -171,9 +187,11 @@ type fakeHost struct {
 	ids     map[uint32]bool
 	devices map[string]string
 	calls   []string
-	// createErr fails every `dmsetup create`, deleteErr every id deletion.
+	// createErr fails every `dmsetup create`, deleteErr every id deletion, trimErr
+	// every blkdiscard.
 	createErr error
 	deleteErr error
+	trimErr   error
 	// status, when set, is what `dmsetup status` of the pool answers; statuses, when
 	// set, is what each read answers in turn, the last repeated.
 	status   string
@@ -255,6 +273,16 @@ func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, e
 		}
 
 		return []byte("0 2097152 thin-pool 1 10/4096 0/16384000 - rw discard_passdown error_if_no_space - 1024\n"), nil
+	case bin == "blkdiscard":
+		if h.trimErr != nil {
+			return nil, h.trimErr
+		}
+
+		if _, ok := h.devices[strings.TrimPrefix(args[0], "/dev/mapper/")]; !ok {
+			return nil, errors.New("blkdiscard: cannot open " + args[0] + ": No such file or directory")
+		}
+
+		return nil, nil
 	case bin == "dmsetup" && args[0] == "remove":
 		name := args[len(args)-1]
 		if _, ok := h.devices[name]; !ok {
@@ -406,7 +434,8 @@ func TestAVolumeIsTheLargerOfItsCapacityAndItsOrigin(t *testing.T) {
 	}
 }
 
-// A DISCARD REMOVES THE VOLUME AND ITS RECORD, AND RELEASES ITS ORIGIN ONLY ONCE NO
+// A DISCARD MOVES THE VOLUME OUT OF USE AND TOUCHES NO STORAGE (#223); THE PURGE
+// DISCARDS ITS BLOCKS, REMOVES IT AND ITS RECORD, AND RELEASES ITS ORIGIN ONLY ONCE NO
 // VOLUME READS IT.
 func TestADiscardReleasesTheOriginWithItsLastVolume(t *testing.T) {
 	t.Parallel()
@@ -420,16 +449,36 @@ func TestADiscardReleasesTheOriginWithItsLastVolume(t *testing.T) {
 	}
 
 	origin := h.registry().Origins()[0].Name
+	calls := len(h.host.calls)
 
 	if err := h.disk.DiscardRoot(t.Context(), nameA); err != nil {
 		t.Fatal(err)
 	}
 
+	if v, ok := h.registry().Lookup(nameA); !ok || !v.Discarded || len(h.host.calls) != calls {
+		t.Fatalf("the discard left %+v (%v) and ran %v", v, ok, h.host.calls[calls:])
+	}
+
+	if _, err := h.disk.PurgeTrash(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
 	if _, ok := h.host.devices[nameA]; ok || len(h.store.released) != 0 {
-		t.Fatalf("after the first discard the device stays (%v) or origins were released (%v)", ok, h.store.released)
+		t.Fatalf("after the first purge the device stays (%v) or origins were released (%v)", ok, h.store.released)
+	}
+
+	// ITS BLOCKS DISCARDED BEFORE IT WAS REMOVED, so the pool told its drive.
+	trim, remove := slices.Index(h.host.calls, "blkdiscard /dev/mapper/"+nameA),
+		slices.Index(h.host.calls, "dmsetup remove --retry "+nameA)
+	if trim < 0 || remove < 0 || trim > remove {
+		t.Errorf("the purge ran %v, want the volume's blocks discarded before it was removed", h.host.calls[calls:])
 	}
 
 	if err := h.disk.DiscardRoot(t.Context(), nameB); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.disk.PurgeTrash(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -505,6 +554,10 @@ func TestAnOriginThatCannotBeReleasedIsLeftForTheReclaim(t *testing.T) {
 
 	if err := h.disk.DiscardRoot(t.Context(), nameA); err != nil {
 		t.Fatalf("a discard whose origin stayed failed: %v", err)
+	}
+
+	if _, err := h.disk.PurgeTrash(t.Context()); err != nil {
+		t.Fatalf("a purge whose origin stayed failed: %v", err)
 	}
 
 	if reg := h.registry(); len(reg.Volumes()) != 0 || len(reg.Origins()) != 1 {
@@ -763,44 +816,67 @@ func TestADiscardOfAnAbsentNameNeedsADurableAbsence(t *testing.T) {
 	}
 }
 
-// A LAUNCH IS REFUSED WHILE THE POOL IS PAST ITS FILL LIMIT, OUT OF SPACE, READ-ONLY
-// OR ASKING FOR A CHECK, before anything is made or mapped; it is ErrPoolFull.
-func TestALaunchIsRefusedOnAPoolTooFullForIt(t *testing.T) {
+// A LAUNCH THE POOL CANNOT TAKE IS MADE IN THE STORE (#707): past its fill limit, out
+// of space, read-only, asking for a check, failed, or its fill unreadable, before
+// anything is made or mapped on the pool, and recorded with its reason.
+func TestALaunchThePoolCannotTakeIsMadeInTheStore(t *testing.T) {
 	t.Parallel()
 
-	for name, status := range map[string]string{
-		"data past the limit":     "0 2097152 thin-pool 1 10/4096 14000000/16384000 - rw discard_passdown error_if_no_space - 1024",
-		"metadata past the limit": "0 2097152 thin-pool 1 3600/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024",
-		"out of data space":       "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024",
-		"read-only":               "0 2097152 thin-pool 1 10/4096 10000/16384000 - ro discard_passdown error_if_no_space - 1024",
-		"asking for a check":      "0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space needs_check 1024",
-		"failed":                  "0 1 thin-pool Fail",
+	for name, tc := range map[string]struct{ status, reason string }{
+		"data past the limit": {"0 2097152 thin-pool 1 10/4096 14000000/16384000 - rw discard_passdown error_if_no_space - 1024",
+			FallbackFull},
+		"metadata past the limit": {"0 2097152 thin-pool 1 3600/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024",
+			FallbackFull},
+		"out of data space": {"0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024",
+			FallbackFull},
+		"read-only": {"0 2097152 thin-pool 1 10/4096 10000/16384000 - ro discard_passdown error_if_no_space - 1024",
+			FallbackFull},
+		"asking for a check": {"0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space needs_check 1024",
+			FallbackFull},
+		"failed":              {"0 1 thin-pool Fail", FallbackFull},
+		"a status unreadable": {"not a status", FallbackUnreadable},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			h := newHarness(t)
-			h.host.status = status
+			h.host.status = tc.status
 
-			if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); !errors.Is(err, ErrPoolFull) {
-				t.Fatalf("a launch on a pool with %s answered %v", name, err)
+			device, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0)
+			if err != nil || device != "/dev/rbd-clone-"+nameA || !slices.Equal(h.store.cloned, []string{nameA + "@" + generation}) {
+				t.Fatalf("a launch on a pool with %s answered %q, %v; the store made %v", name, device, err, h.store.cloned)
 			}
 
 			if h.store.created != 0 || len(h.store.mapped) != 0 || len(h.host.ids) != 0 {
-				t.Errorf("a refused launch made or mapped something: %d %v %v", h.store.created, h.store.mapped, h.host.ids)
+				t.Errorf("a launch made in the store made or mapped something on the pool: %d %v %v", h.store.created,
+					h.store.mapped, h.host.ids)
+			}
+
+			f, ok, err := ReadFallback(h.dir)
+			if err != nil || !ok || f.Reason != tc.reason || f.Count != 1 {
+				t.Errorf("the record reads %+v, %v, %v; want one launch for %s", f, ok, err, tc.reason)
+			}
+
+			if id, err := h.disk.RootStoreOf(t.Context(), nameA); err != nil || id != "ceph:fake/billet-cache" {
+				t.Errorf("a root disk made in the store is named as made in %q, %v", id, err)
 			}
 		})
 	}
 
 	h := newHarness(t)
 	h.host.status = "0 2097152 thin-pool 1 10/4096 13000000/16384000 - rw discard_passdown error_if_no_space - 1024"
-	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil {
-		t.Errorf("a launch on a pool under its limit was refused: %v", err)
+	if device, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil || device != "/dev/mapper/"+nameA {
+		t.Errorf("a launch on a pool under its limit answered %q, %v", device, err)
+	}
+
+	if _, ok, err := ReadFallback(h.dir); ok || err != nil || len(h.store.cloned) != 0 {
+		t.Errorf("a launch the pool took recorded a fallback (%v, %v) or a clone (%v)", ok, err, h.store.cloned)
 	}
 }
 
-// A POOL THAT FILLS WHILE A ROOT DISK IS MADE GIVES NO ROOT DISK, whether it filled
-// while the origin was made or while the volume was, and leaves no volume behind.
+// A POOL THAT FILLS WHILE A ROOT DISK IS MADE GIVES NO VOLUME, whether it filled while
+// the origin was made or while the volume was: the launch is made in the store, and
+// leaves nothing on the pool.
 func TestAPoolThatFillsDuringALaunchGivesNoRootDisk(t *testing.T) {
 	t.Parallel()
 
@@ -821,31 +897,100 @@ func TestAPoolThatFillsDuringALaunchGivesNoRootDisk(t *testing.T) {
 			h := newHarness(t)
 			h.host.statuses = statuses
 
-			if device, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); !errors.Is(err, ErrPoolFull) {
+			if device, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil ||
+				device != "/dev/rbd-clone-"+nameA {
 				t.Fatalf("a launch on a pool that filled %s answered %q, %v", name, device, err)
 			}
 
 			if _, ok := h.host.devices[nameA]; ok || len(h.host.ids) != 0 {
-				t.Errorf("the refused launch left its volume: %v %v", h.host.devices, h.host.ids)
+				t.Errorf("the launch left its volume: %v %v", h.host.devices, h.host.ids)
 			}
 
 			if _, ok := h.registry().Lookup(nameA); ok {
-				t.Error("the refused launch left its record")
+				t.Error("the launch left its record")
 			}
 		})
 	}
 }
 
-// A FAILED POOL'S REFUSAL SAYS SO, and never reports a fill it does not know.
-func TestAFailedPoolsRefusalSaysItFailed(t *testing.T) {
+// A LAUNCH THAT FAILS ON THE POOL FOR ANY OTHER REASON FAILS: the store is the pool's
+// stand-in for room, not for a volume or an origin that could not be made.
+func TestALaunchThatFailsOnThePoolIsNotMadeInTheStore(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	h.host.status = "0 1 thin-pool Fail"
+	h.host.createErr = errors.New("device-mapper: reload ioctl failed: Invalid argument")
 
-	_, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0)
-	if !errors.Is(err, ErrPoolFull) || !strings.Contains(err.Error(), "failed") || strings.Contains(err.Error(), "100%") {
-		t.Errorf("a launch on a failed pool answered %v", err)
+	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err == nil || len(h.store.cloned) != 0 {
+		t.Errorf("a volume that could not be made answered %v, and the store made %v", err, h.store.cloned)
+	}
+
+	if _, ok, err := ReadFallback(h.dir); ok || err != nil {
+		t.Errorf("a failed launch recorded a fallback: %v, %v", ok, err)
+	}
+}
+
+// THE RECORD COUNTS THE LAUNCHES MADE IN THE STORE SINCE THE POOL LAST TOOK ONE, keeps
+// when the first was, and ends with the next launch the pool takes.
+func TestTheFallbackRecordEndsWithTheNextLaunchOnThePool(t *testing.T) {
+	t.Parallel()
+
+	const (
+		roomy = "0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024"
+		full  = "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024"
+	)
+
+	h := newHarness(t)
+	h.host.status = full
+
+	for _, name := range []string{nameA, nameB} {
+		if _, err := h.disk.CloneRoot(t.Context(), generation, name, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f, ok, err := ReadFallback(h.dir)
+	if err != nil || !ok || f.Count != 2 || f.Reason != FallbackFull || f.Last.Before(f.Since) {
+		t.Fatalf("after two launches in the store the record reads %+v, %v, %v", f, ok, err)
+	}
+
+	h.host.status = roomy
+
+	if _, err := h.disk.CloneRoot(t.Context(), generation, "billet-33333333333333333333333333333333", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok, err := ReadFallback(h.dir); ok || err != nil {
+		t.Errorf("a launch on the pool left the record: %v, %v", ok, err)
+	}
+
+	// A RECORD THAT CANNOT BE READ IS COULD NOT TELL, never none.
+	if err := os.WriteFile(h.dir+"/"+fallbackFile, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok, err := ReadFallback(h.dir); ok || err == nil {
+		t.Errorf("a record that is not one read %v, %v", ok, err)
+	}
+}
+
+// A ROOT DISK THAT COULD FILL THE POOL ALONE IS MADE IN THE STORE: written in full, it
+// would fill the pool, and a re-run would fill it again.
+func TestARootDiskThatCouldFillThePoolAloneIsRefused(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	// An empty 10 GiB pool (163,840 blocks of 64 KiB), under its fill limit, and a
+	// 20 GiB root disk.
+	h.host.status = "0 2097152 thin-pool 1 10/4096 0/163840 - rw discard_passdown error_if_no_space - 1024"
+
+	if device, err := h.disk.CloneRoot(t.Context(), generation, nameA, 20*config.GiB); err != nil ||
+		device != "/dev/rbd-clone-"+nameA {
+		t.Fatalf("a root disk larger than the pool's free data answered %q, %v", device, err)
+	}
+
+	if len(h.host.ids) != 0 {
+		t.Errorf("the root disk made in the store left ids %v", h.host.ids)
 	}
 }
 
@@ -920,26 +1065,6 @@ func TestAFullPoolMarksEveryVolumeOnIt(t *testing.T) {
 	}
 }
 
-// A ROOT DISK LARGER THAN THE POOL'S FREE DATA IS REFUSED: written in full, it would
-// fill the pool alone, and a re-run would fill it again.
-func TestARootDiskThatCouldFillThePoolAloneIsRefused(t *testing.T) {
-	t.Parallel()
-
-	h := newHarness(t)
-	// An empty 10 GiB pool (163,840 blocks of 64 KiB), under its fill limit, and a
-	// 20 GiB root disk.
-	h.host.status = "0 2097152 thin-pool 1 10/4096 0/163840 - rw discard_passdown error_if_no_space - 1024"
-
-	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 20*config.GiB); !errors.Is(err, ErrPoolFull) ||
-		!strings.Contains(err.Error(), "alone") {
-		t.Fatalf("a root disk larger than the pool's free data answered %v", err)
-	}
-
-	if len(h.host.ids) != 0 {
-		t.Errorf("the refused root disk left ids %v", h.host.ids)
-	}
-}
-
 // A STATUS THAT CANNOT BE READ HIDES NO MARK: the guests already marked are still
 // answered, since a mark is an obligation whatever the pool says now.
 func TestAnUnreadableStatusHidesNoMark(t *testing.T) {
@@ -1010,5 +1135,178 @@ func TestARootDiskHoldsWhereItWasMade(t *testing.T) {
 
 	if err := h.disk.RootStoreHolds(t.Context(), nameB, "ceph:other/pool"); err == nil {
 		t.Error("a root disk made in another store held")
+	}
+}
+
+// A DISK WHOSE POOL COULD NOT BE PROVED MAKES EVERY LAUNCH IN THE STORE, MARKS NOTHING
+// IT CANNOT TELL, KEEPS ITS VOLUMES FOR THE POOL, AND ASKS FOR THE POOL AGAIN ONLY
+// WHEN DUE; once the pool is back, launches and the purge go to it.
+func TestADegradedDiskKeepsItsCapacityAndWaitsForItsPool(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	// A VOLUME FROM BEFORE, marked, beside one not marked.
+	for _, name := range []string{nameA, nameB} {
+		if _, err := h.disk.CloneRoot(t.Context(), generation, name, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h.host.status = "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024"
+	if _, err := h.disk.LostWrites(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.registry().Forget(nameB); err != nil {
+		t.Fatal(err)
+	}
+
+	pool, err := thinpool.New("billet-roots", "/dev/disk/by-partlabel/billet-thin-meta",
+		"/dev/disk/by-partlabel/billet-thin-data", h.host.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	asked := 0
+	reopen := func(context.Context) (*thinpool.Pool, error) {
+		asked++
+		if asked == 1 {
+			return nil, errors.New("thinpool: the drive is gone")
+		}
+
+		return pool, nil
+	}
+
+	disk, err := NewDegraded(slog.New(slog.DiscardHandler), h.store, h.dir, testPrefix, 85, reopen)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	third := "billet-33333333333333333333333333333333"
+	if device, err := disk.CloneRoot(t.Context(), generation, third, 0); err != nil || device != "/dev/rbd-clone-"+third {
+		t.Fatalf("a launch on a disk without its pool answered %q, %v", device, err)
+	}
+
+	if f, ok, err := ReadFallback(h.dir); err != nil || !ok || f.Reason != FallbackUnavailable {
+		t.Errorf("the record reads %+v, %v, %v", f, ok, err)
+	}
+
+	// THE MARK MADE BEFORE IS ANSWERED, and nothing new is marked or failed.
+	if lost, err := disk.LostWrites(t.Context()); err != nil || !slices.Equal(lost, []string{nameA}) {
+		t.Errorf("a disk without its pool answered marks %v, %v", lost, err)
+	}
+
+	// A VOLUME OF THE POOL IS DISCARDED BY ITS MARK, and the purge leaves it for the pool.
+	if err := disk.DiscardRoot(t.Context(), nameA); err != nil {
+		t.Fatal(err)
+	}
+
+	// A DISCARDED VOLUME HAS NO GUEST LEFT TO STOP, so its mark is no longer answered.
+	if lost, err := disk.LostWrites(t.Context()); err != nil || len(lost) != 0 {
+		t.Errorf("after its discard the marks are %v, %v", lost, err)
+	}
+
+	if removed, err := disk.PurgeTrash(t.Context()); err != nil || removed != 0 || asked != 0 {
+		t.Fatalf("a purge before the pool was due removed %d (%v) and asked for the pool %d times", removed, err, asked)
+	}
+
+	// DUE: the first try fails and the volume waits; the next, due again, brings the
+	// pool back, and the purge removes the volume on it.
+	disk.reopenEvery = 0
+
+	if removed, err := disk.PurgeTrash(t.Context()); err != nil || removed != 0 || asked != 1 {
+		t.Fatalf("a purge whose pool could not be had removed %d (%v), asked %d", removed, err, asked)
+	}
+
+	h.host.status = "0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024"
+
+	if removed, err := disk.PurgeTrash(t.Context()); err != nil || removed != 1 || asked != 2 {
+		t.Fatalf("a purge with the pool back removed %d (%v), asked %d", removed, err, asked)
+	}
+
+	if _, ok := h.registry().Lookup(nameA); ok {
+		t.Error("the discarded volume is still recorded once its pool came back")
+	}
+
+	if device, err := disk.CloneRoot(t.Context(), generation, "billet-44444444444444444444444444444444", 0); err != nil ||
+		!strings.HasPrefix(device, "/dev/mapper/") {
+		t.Errorf("a launch once the pool came back answered %q, %v", device, err)
+	}
+}
+
+// A RECORD OF THE NAME THE POOL CANNOT REMOVE REFUSES THE LAUNCH rather than make it in
+// the store, whose clone a later discard, finding the record, would never reach.
+func TestALaunchCutShortWaitsForThePoolThatHasItsRecord(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	h.host.status = "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024"
+
+	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err == nil ||
+		!strings.Contains(err.Error(), "waits on the pool") || len(h.store.cloned) != 0 {
+		t.Errorf("a launch whose record the full pool holds answered %v, and the store made %v", err, h.store.cloned)
+	}
+}
+
+// A ROOT DISK IS NAMED WHERE IT WAS MADE: the pool for a volume it holds, the store for
+// one made there, a discarded volume, or nothing.
+func TestARootDiskIsNamedWhereItWasMade(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if id, err := h.disk.RootStoreOf(t.Context(), nameA); err != nil || id != RootStore {
+		t.Errorf("a volume on the pool is named as made in %q, %v", id, err)
+	}
+
+	if err := h.disk.DiscardRoot(t.Context(), nameA); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{nameA, nameB} {
+		if id, err := h.disk.RootStoreOf(t.Context(), name); err != nil || id != "ceph:fake/billet-cache" {
+			t.Errorf("%s is named as made in %q, %v", name, id, err)
+		}
+	}
+
+	h.store.storeIDErr = errors.New("ceph: timed out")
+
+	if id, err := h.disk.RootStoreOf(t.Context(), nameB); err == nil {
+		t.Errorf("a store that cannot be asked named %q", id)
+	}
+}
+
+// A TRIM THAT FAILS STOPS NO REMOVAL: it costs the drive's wear, never a guest's data.
+func TestATrimThatFailsStopsNoRemoval(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.disk.DiscardRoot(t.Context(), nameA); err != nil {
+		t.Fatal(err)
+	}
+
+	h.host.trimErr = errors.New("blkdiscard: Operation not supported")
+
+	if removed, err := h.disk.PurgeTrash(t.Context()); err != nil || removed != 1 {
+		t.Errorf("a purge whose trim failed removed %d, %v", removed, err)
+	}
+
+	if _, ok := h.registry().Lookup(nameA); ok || len(h.host.ids) != 0 {
+		t.Errorf("the volume whose trim failed stayed: %v %v", ok, h.host.ids)
 	}
 }

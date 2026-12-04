@@ -130,6 +130,14 @@ type RootStores interface {
 	RootStoreHolds(ctx context.Context, name, recorded string) error
 }
 
+// RootStoreOfs is a root disk that can make a clone somewhere other than its
+// RootStoreID said, a node's pool that could not take a launch making it in the site's
+// store (#707), and names where it made one.
+type RootStoreOfs interface {
+	// RootStoreOf names where the clone name was made: never empty.
+	RootStoreOf(ctx context.Context, name string) (string, error)
+}
+
 // Provider launches one Firecracker microVM per job.
 type Provider struct {
 	log   *slog.Logger
@@ -1064,6 +1072,8 @@ func (p *Provider) start(
 			fmt.Errorf("firecracker: root disk for %s: %w", spec.Name, err),
 			p.unwind(ctx, j, spec, res, err))
 	}
+
+	p.recordWhereMade(ctx, j, &res, spec.Name)
 
 	// THE FILESYSTEM, NOT ONLY ITS DEVICE. RBD resize makes blocks addressable by
 	// the kernel; ext4 keeps the size recorded in its superblock until resize2fs
@@ -3394,6 +3404,40 @@ const VerifiedAlias = "verified"
 // removing every generation is not a race this should paper over, and the second
 // failure should be reported rather than retried into a loop nobody bounded.
 const aliasResolveAttempts = 3
+
+// recordWhereMade records in the jail the store its root disk was made in, once the
+// disk says it made it elsewhere than it first named (#707): a teardown by a node
+// configured since without its pool then discards it there. The record written before
+// the clone still routes a teardown through the disk, which finds the clone in the
+// store, so one that cannot be asked or rewritten is said and the launch goes on.
+func (p *Provider) recordWhereMade(ctx context.Context, j jail, res *resources, name string) {
+	of, ok := p.disk.(RootStoreOfs)
+	if !ok || res.RootStore == "" {
+		return
+	}
+
+	id, err := of.RootStoreOf(ctx, name)
+	if err != nil || id == "" {
+		p.log.Warn("could not name where a root disk was made; its jail keeps what it recorded before the clone",
+			"name", name, "error", err)
+
+		return
+	}
+
+	if id == res.RootStore {
+		return
+	}
+
+	was := res.RootStore
+	res.RootStore = id
+
+	if err := p.writeResources(j, *res); err != nil {
+		res.RootStore = was
+
+		p.log.Warn("could not record where a root disk was made; its jail keeps what it recorded before the clone",
+			"name", name, "error", err)
+	}
+}
 
 // cloneResolved clones the resolved generation, re-resolving if it vanishes.
 //

@@ -5,6 +5,7 @@ import (
 
 	"github.com/junioryono/billet/internal/metrics"
 	"github.com/junioryono/billet/internal/thinpool"
+	"github.com/junioryono/billet/internal/thinroot"
 )
 
 // The root pool's families (ADR-033).
@@ -16,7 +17,8 @@ const (
 var rootPoolFamilies = []metrics.Family{
 	{Name: familyRootPoolFill, Labels: []string{"part"},
 		Help: "How full this node's root pool is, as a fraction, of its data (part=data) and its metadata " +
-			"(part=metadata). The node refuses new launches past node.firecracker.root_pool.fill_limit_percent."},
+			"(part=metadata). Past node.firecracker.root_pool.fill_limit_percent the node makes new root disks in the " +
+			"site's store instead."},
 	{Name: familyRootPoolState, Labels: []string{"state"},
 		Help: "Whether this node's root pool is out_of_space (its guests' writes fail), read_only (its metadata " +
 			"may not hold a change), needs_check (thin_check asked for) or failed (the kernel failed it, and its " +
@@ -91,4 +93,56 @@ func rootPoolSnapshot(open func() (poolStatus, bool, error)) func(context.Contex
 
 		return snap, nil
 	}
+}
+
+// The root disks made in the site's store because the pool could not take them (#707).
+const (
+	familyRootDiskFallbacks     = "billet_node_root_disk_fallbacks"
+	familyRootDiskFallbackSince = "billet_node_root_disk_fallback_since_seconds"
+)
+
+var rootDiskFallbackFamilies = []metrics.Family{
+	{Name: familyRootDiskFallbacks, Labels: []string{"reason"},
+		Help: "How many root disks this node has made in the site's store because its root pool could not take " +
+			"them, since the last one the pool took, by the last reason given: unavailable (the pool could not be " +
+			"proved and activated), full (past its fill limit, out of space, read-only, asking for a check or " +
+			"failed) or unreadable (its fill could not be read). Absent while the pool takes every launch."},
+	{Name: familyRootDiskFallbackSince,
+		Help: "When the first of those root disks was made, in Unix seconds. Absent while the pool takes every launch."},
+}
+
+// RootDiskFallbackMetrics is the record of root disks made in the store as gauges,
+// read at every scrape. A node with no root pool reports none, a record that cannot be
+// read reports no family, and none is a pool that took every launch since it last did.
+func (n *Node) RootDiskFallbackMetrics() MetricsSource {
+	cfg := n.cfg
+
+	return MetricsSource{
+		name:     "rootdisk",
+		families: rootDiskFallbackFamilies,
+		read: func(context.Context) (metrics.Snapshot, error) {
+			if cfg.Node.Firecracker == nil || cfg.Node.Firecracker.RootPool == nil {
+				return metrics.Snapshot{}, nil
+			}
+
+			return rootDiskFallbackSnapshot(cfg.Node.StateDir)
+		},
+	}
+}
+
+// rootDiskFallbackSnapshot reads the record under dir.
+func rootDiskFallbackSnapshot(dir string) (metrics.Snapshot, error) {
+	f, ok, err := thinroot.ReadFallback(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	if !ok {
+		return metrics.Snapshot{}, nil
+	}
+
+	return metrics.Snapshot{
+		familyRootDiskFallbacks:     {{Labels: []string{f.Reason}, Value: float64(f.Count)}},
+		familyRootDiskFallbackSince: {{Value: float64(f.Since.Unix())}},
+	}, nil
 }
