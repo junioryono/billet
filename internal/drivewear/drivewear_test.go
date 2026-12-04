@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -461,6 +462,60 @@ func TestExecDrainsAChildsOutputForABoundOnly(t *testing.T) {
 	// before the child does.
 	if took := time.Since(start); took > 8*time.Second {
 		t.Errorf("the read took %s, held by the child", took)
+	}
+}
+
+// A RUN THE KERNEL WILL NOT LET GO IS GIVEN UP ON AT ITS DEADLINE, AND HOLDS ITS
+// COMMAND UNTIL IT ENDS: a run asked for meanwhile is refused, never started beside it,
+// and one asked for once it has ended runs. The process stands in for one in an
+// uninterruptible wait by ignoring the context's kill.
+func TestARunTheKernelWillNotLetGoHoldsItsCommand(t *testing.T) {
+	t.Parallel()
+
+	outlives := func(*exec.Cmd) error { return nil }
+	marker := filepath.Join(t.TempDir(), "ended")
+	script := "sleep 1; : >" + marker
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+
+	if _, _, err := execWith(ctx, outlives, "sh", "-c", script); err == nil ||
+		!strings.Contains(err.Error(), "did not end at its deadline") {
+		t.Fatalf("a run past its deadline that outlived its kill answered %v", err)
+	}
+
+	// A FAILURE GUARD, NOT THE CONDITION: the answer comes at the deadline and its
+	// grace, well before the process ends.
+	if took := time.Since(start); took > 900*time.Millisecond {
+		t.Errorf("the run was given up on after %s", took)
+	}
+
+	if _, _, err := execWith(t.Context(), nil, "sh", "-c", script); err == nil ||
+		!strings.Contains(err.Error(), "earlier run has not ended") {
+		t.Fatalf("a run asked for while the first is held answered %v", err)
+	}
+
+	// ONCE IT HAS ENDED, the command runs again: waited for by the marker it writes as it
+	// ends, then by its command being let go.
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		_, _, err := execWith(t.Context(), nil, "sh", "-c", "exit 0")
+		if err != nil {
+			t.Fatalf("another command was refused: %v", err)
+		}
+
+		if _, statErr := os.Stat(marker); statErr == nil {
+			if _, _, err := execWith(t.Context(), nil, "sh", "-c", script); err == nil {
+				return
+			}
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("the command was never let go once its run ended")
+		}
+
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

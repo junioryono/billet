@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -331,6 +332,34 @@ func TestTheNodeCheckSaysTheDrivesOnEveryPath(t *testing.T) {
 	for _, path := range []string{"identity", "header"} {
 		if !paths[path] {
 			t.Errorf("the %s path of the node's check does not print its report, and with it the drives", path)
+		}
+	}
+
+	// AND ONLY THERE, so no path reads the drives twice.
+	calls := 0
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && printed(t, fset, call) == "printNodeReport()" {
+			calls++
+		}
+
+		return true
+	})
+
+	if calls != 2 {
+		t.Errorf("check.go calls printNodeReport() %d times, want the two paths' once each", calls)
+	}
+}
+
+// EVERY QUESTION THE HOST'S DRIVE CHECK ASKS HAS AN ANSWER: a field left nil compiles
+// and panics the first `billet check` that reaches it.
+func TestTheHostsDriveCheckAnswersEveryQuestion(t *testing.T) {
+	t.Parallel()
+
+	ops := reflect.ValueOf(hostDriveWearOps)
+	for i := range ops.NumField() {
+		if ops.Field(i).IsNil() {
+			t.Errorf("hostDriveWearOps.%s is nil", ops.Type().Field(i).Name)
 		}
 	}
 }

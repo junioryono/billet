@@ -335,9 +335,38 @@ func (r reader) driveOf(name string) (string, error) {
 // exit: a child it left holding the pipe would otherwise hold the read past every
 // deadline, and a read cut short is not its whole answer, whatever status it exited
 // with (os/exec's WaitDelay reports a cut pipe only for an exit of 0).
+//
+// ONE RUN OF A COMMAND AT A TIME: a run given up on at its deadline (a smartctl the
+// kernel holds) keeps its command until it is reaped, and a run asked for meanwhile is
+// refused rather than started beside it, so a drive that has stopped answering holds
+// one process, never one more at every reading.
 func Exec(ctx context.Context, bin string, args ...string) ([]byte, int, error) {
+	return execWith(ctx, nil, bin, args...)
+}
+
+// running is the commands Exec has started and not yet reaped, by their command line.
+var running sync.Map
+
+// execWith is Exec with how a run past its context is ended: nil is os/exec's kill; a
+// test stands in a process that outlives it.
+func execWith(ctx context.Context, cancel func(*exec.Cmd) error, bin string, args ...string) ([]byte, int, error) {
+	key := strings.Join(append([]string{bin}, args...), "\x00")
+	if _, busy := running.LoadOrStore(key, true); busy {
+		return nil, 0, fmt.Errorf("%s's earlier run has not ended", bin)
+	}
+
+	reaped := false
+
+	defer func() {
+		if reaped {
+			running.Delete(key)
+		}
+	}()
+
 	r, w, err := os.Pipe()
 	if err != nil {
+		reaped = true
+
 		return nil, 0, err
 	}
 	defer r.Close()
@@ -345,8 +374,14 @@ func Exec(ctx context.Context, bin string, args ...string) ([]byte, int, error) 
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Stdout = w
 
+	if cancel != nil {
+		cmd.Cancel = func() error { return cancel(cmd) }
+	}
+
 	if err := cmd.Start(); err != nil {
 		w.Close()
+
+		reaped = true
 
 		return nil, 0, err
 	}
@@ -379,15 +414,26 @@ func Exec(ctx context.Context, bin string, args ...string) ([]byte, int, error) 
 		// THE CONTEXT HAS KILLED IT, and a process the kernel holds in an uninterruptible
 		// wait (an admin command to a drive that stopped answering waits out the
 		// driver's own timeout) outlives its KILL: it is given drainBound to go, and is
-		// otherwise left to be reaped whenever it does, its reading could-not-tell.
+		// otherwise left to be reaped whenever it does, holding its command until then,
+		// its reading could-not-tell.
+		grace := time.NewTimer(drainBound)
+		defer grace.Stop()
+
 		select {
 		case waitErr = <-waited:
-		case <-time.After(drainBound):
+		case <-grace.C:
 			r.Close()
+
+			go func() {
+				<-waited
+				running.Delete(key)
+			}()
 
 			return nil, 0, fmt.Errorf("%s did not end at its deadline: %w", bin, ctx.Err())
 		}
 	}
+
+	reaped = true
 
 	drain := time.NewTimer(drainBound)
 	defer drain.Stop()
