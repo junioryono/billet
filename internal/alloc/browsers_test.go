@@ -725,6 +725,8 @@ func TestASessionIsPlacedOnlyAtTheSitesItRunsAt(t *testing.T) {
 		"a site it names":         {[]string{"aws"}, "aws", true},
 		"a site it does not name": {[]string{"aws"}, "home", false},
 		"a host naming no site":   {[]string{"aws"}, "", false},
+		// A LIST NAMING NO SITE, which validation refuses, still offers no unsited host.
+		"no site, a list naming none": {[]string{"aws", ""}, "", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

@@ -269,6 +269,11 @@ func TestBrowserSitesAreDeclaredSites(t *testing.T) {
 		t.Fatalf("a browsers block naming a declared site was refused: %v", err)
 	}
 
+	// A LIST NAMING NO SITE, which validation refuses, still offers no unsited host.
+	if (&BrowsersConfig{Sites: []string{"aws", ""}}).OffersSite("") {
+		t.Error("a list naming no site offers a host that names none")
+	}
+
 	b := cfg.Server.Browsers
 	if !b.OffersSite("aws") || b.OffersSite("home") || b.OffersSite("") {
 		t.Errorf("sessions at aws alone offer aws %t, home %t, no site %t", b.OffersSite("aws"), b.OffersSite("home"),

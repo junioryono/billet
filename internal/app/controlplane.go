@@ -231,9 +231,7 @@ func OpenControlPlane(
 	allocator, err := alloc.New(db, allocatorLimits(cfg), cfg.Tiers,
 		append([]alloc.Option{
 			alloc.WithPlacement(cfg.Server.Placement), alloc.WithMemoryReadings(memory),
-			alloc.WithOwnAddressRequired(ownAddressRequired(cfg)),
-			alloc.WithBrowserSites(browserSites(cfg)),
-		}, steering.Allocator...)...)
+		}, append(placementPolicies(cfg), steering.Allocator...)...)...)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("capacity allocator: %w", err), db.UnclaimedMove(), db.Close())
 	}

@@ -159,7 +159,15 @@ func reportRunsAsOwner(cfg *config.Config) error {
 // the plane it runs beside never disagree about what the deployment may hold.
 // cfg must have a server section.
 func NewAllocator(cfg *config.Config, db *state.DB) (*alloc.Allocator, error) {
-	return alloc.New(db, allocatorLimits(cfg), cfg.Tiers)
+	return alloc.New(db, allocatorLimits(cfg), cfg.Tiers, placementPolicies(cfg)...)
+}
+
+// placementPolicies are what a deployment's configuration says of where work may be placed,
+// beyond its limits, which every allocator built from it holds, the control plane's and an
+// operator command's alike: an operator's `billet workspaces goldens build --browser` places a
+// browser golden by them as the plane would (server.browsers.sites).
+func placementPolicies(cfg *config.Config) []alloc.Option {
+	return []alloc.Option{alloc.WithOwnAddressRequired(ownAddressRequired(cfg)), alloc.WithBrowserSites(browserSites(cfg))}
 }
 
 // ownAddressRequired says whether cfg places a workspace only on a node that refuses its own
