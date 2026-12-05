@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 89
+	Version = 90
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1196,6 +1196,26 @@ const (
 	// zeroes the answer below it, which an older plane's strict decoder would refuse.
 	// MinVersion does not move.
 	VersionHomePersist = 89
+
+	// VersionBrowserPublic is the version from which a browser session's egress is a full
+	// workspace's (#1469): its start names its network (WorkspaceCommand.Network, Public,
+	// with the operator's deny list, server.workspaces.network.egress.deny) where it said
+	// Open, and the node runs it as a listed policy admitting every public destination, so
+	// its own chain refuses the internal ranges, the networks its host's interfaces and
+	// link routes are on, the node's own public addresses and the deny list, resetting and
+	// recording each, rewritten at every sweep and closed when they cannot be read, as a
+	// workspace's is. A node at it starts every session so, an older plane's Open start
+	// among them (with no deny list, which that plane never sent), and restores afresh a
+	// fork it finds running otherwise; one an older node process started and the plane
+	// recorded running stays as it was until it is released.
+	//
+	// REFUSED, NEVER REPORTED: an older node refuses a session's start that names a
+	// network, and would run one said Open refused only what the host's rules around
+	// every workspace refuse, never the deny list; so every new session is placed only on
+	// a host registered at it (alloc.BrowserPublicWireVersion, held equal) and started
+	// only by a process at it. A session already running stays where it runs.
+	// MinVersion does not move.
+	VersionBrowserPublic = 90
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

@@ -21,9 +21,10 @@ func newBrowserController(cfg *config.Config, a *alloc.Allocator, plane *nodepla
 		block = cfg.Server.Browsers
 	}
 
-	// A CONTEXT'S PROFILES ARE CARRIED WHERE server.browsers.contexts NAMES A STORE
-	// (#1023), before the harness's own steering, which may replace them.
-	opts := steering
+	// EVERY SESSION IS REFUSED THE OPERATOR'S DENY LIST, as every workspace is (#1469), and a
+	// context's profiles are carried where server.browsers.contexts names a store (#1023), both
+	// before the harness's own steering, which may replace them.
+	opts := []browserctl.Option{browserctl.WithDeny(workspaceDeny(cfg))}
 
 	if contextsKept(cfg) {
 		profiles, err := newBrowserProfiles(cfg, a, plane, deployment, nil)
@@ -31,8 +32,19 @@ func newBrowserController(cfg *config.Config, a *alloc.Allocator, plane *nodepla
 			return nil, err
 		}
 
-		opts = append([]browserctl.Option{browserctl.WithProfiles(profiles)}, steering...)
+		opts = append(opts, browserctl.WithProfiles(profiles))
 	}
 
+	opts = append(opts, steering...)
+
 	return browserctl.New(a, plane, block, slog.Default(), opts...)
+}
+
+// workspaceDeny is server.workspaces.network.egress.deny, none where it is not configured.
+func workspaceDeny(cfg *config.Config) []string {
+	if cfg.Server == nil || cfg.Server.Workspaces == nil || cfg.Server.Workspaces.Network == nil {
+		return nil
+	}
+
+	return cfg.Server.Workspaces.Network.Deny
 }

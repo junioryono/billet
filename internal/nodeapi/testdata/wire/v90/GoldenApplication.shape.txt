@@ -1,0 +1,8 @@
+GoldenApplication.declaration string
+GoldenApplication.commit string
+GoldenApplication.digest string
+GoldenApplication.repository string
+GoldenApplication.repository_id int64
+GoldenApplication.build_hosts tag omitempty
+GoldenApplication.build_hosts slice
+GoldenApplication.build_hosts[] string

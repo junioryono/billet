@@ -25,7 +25,8 @@ const (
 	testStore      = "directory:/contexts"
 )
 
-// newContextAllocator is newBrowserAllocator's host registered at the contexts' wire.
+// newContextAllocator is newBrowserAllocator's host registered at the contexts' wire, which
+// every session's is above (BrowserPublicWireVersion).
 func newContextAllocator(t *testing.T, now func() time.Time) (*Allocator, int64) {
 	t.Helper()
 
@@ -33,7 +34,8 @@ func newContextAllocator(t *testing.T, now func() time.Time) (*Allocator, int64)
 
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = ContextWireVersion, ContextWireVersion
+	reg.WireMax, reg.WireVersion = max(ContextWireVersion, BrowserPublicWireVersion), max(ContextWireVersion,
+		BrowserPublicWireVersion)
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 	reg.SuspendsWorkspaces, reg.RunsBrowsers = true, true
 
@@ -45,21 +47,39 @@ func newContextAllocator(t *testing.T, now func() time.Time) (*Allocator, int64)
 	return a, epoch
 }
 
-// A CONTEXT'S SESSION IS PLACED ONLY WHERE ITS PROFILE CAN BE CARRIED: a host at the
-// browser sessions' wire runs a session of no context, and one at the contexts' runs it.
+// A CONTEXT'S SESSION IS PLACED ONLY WHERE ITS PROFILE CAN BE CARRIED, AND REFUSED WHAT A
+// WORKSPACE IS (#1469): a host at the contexts' wire and below every session's runs no session
+// of a context, nor any other; one at every session's wire runs both.
 func TestAContextsSessionIsPlacedOnlyAtTheContextsWire(t *testing.T) {
 	a, epoch := newBrowserAllocator(t, nil)
 	g := publishedBrowserGolden(t, a, epoch)
 	app := newApp(t, a)
 	c := newContext(t, a, app, "user-1")
 
-	if _, _, err := a.CreateBrowserSession(t.Context(), contextSessionRequest(t, a, app, g, c.ID, false)); !errors.Is(
-		err, ErrNoCapacity) {
-		t.Fatalf("a context's session on a host below the contexts' wire = %v, want ErrNoCapacity", err)
+	// ABOVE THE CONTEXTS' WIRE AND BELOW EVERY SESSION'S, its fingerprint recorded, so only the
+	// wire refuses it.
+	below := testRegistration(wsHost, config.ProviderFirecracker)
+	below.VCPU, below.Memory = 8, 16*config.GiB
+	below.WireMax, below.WireVersion = BrowserPublicWireVersion-1, BrowserPublicWireVersion-1
+	below.RunsWorkspaces, below.BuildsGoldens, below.GoldenStore = true, true, wsStore
+	below.SuspendsWorkspaces, below.RunsBrowsers = true, true
+
+	next, err := a.RegisterNode(t.Context(), below)
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
 	}
 
-	if _, _, err := a.CreateBrowserSession(t.Context(), aSessionRequest(app, g)); err != nil {
-		t.Fatalf("a session of no context there = %v, want it placed", err)
+	if err := a.RecordNodeFingerprint(t.Context(), wsHost, next, browserImage, wsFingerprint); err != nil {
+		t.Fatalf("RecordNodeFingerprint: %v", err)
+	}
+
+	if _, _, err := a.CreateBrowserSession(t.Context(), contextSessionRequest(t, a, app, g, c.ID, false)); !errors.Is(
+		err, ErrNoCapacity) {
+		t.Fatalf("a context's session on a host below every session's wire = %v, want ErrNoCapacity", err)
+	}
+
+	if _, _, err := a.CreateBrowserSession(t.Context(), aSessionRequest(app, g)); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("a session of no context there = %v, want ErrNoCapacity", err)
 	}
 
 	a2, epoch2 := newContextAllocator(t, nil)

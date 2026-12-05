@@ -20,7 +20,8 @@ func aProfile() *nodeapi.BrowserProfile {
 // A CONTEXT'S SAVE, AND A START THAT RESTORES A PROFILE, GO ONLY TO A PROCESS AT
 // VersionBrowserContexts (#1023): one below it would stop the browser without saving, or
 // start it fresh with the profile ignored, so it is never handed either, and each says it
-// was not delivered; one at it takes each whole.
+// was not delivered; one at it takes each whole. A start goes only to a process at
+// VersionBrowserPublic too (#1469), which is above it.
 func TestAContextsCommandsGoOnlyToANodeThatKnowsContexts(t *testing.T) {
 	t.Parallel()
 
@@ -30,11 +31,13 @@ func TestAContextsCommandsGoOnlyToANodeThatKnowsContexts(t *testing.T) {
 	restore.Browser.Profile = aProfile()
 
 	for name, c := range map[string]struct {
-		kind nodeapi.CommandKind
-		body nodeapi.WorkspaceCommand
+		kind  nodeapi.CommandKind
+		body  nodeapi.WorkspaceCommand
+		floor int
 	}{
-		"a save":                 {nodeapi.CommandBrowserSave, save},
-		"a start with a profile": {nodeapi.CommandBrowserLaunch, restore},
+		"a save": {nodeapi.CommandBrowserSave, save, nodeapi.VersionBrowserContexts},
+		"a start with a profile": {nodeapi.CommandBrowserLaunch, restore,
+			max(nodeapi.VersionBrowserContexts, nodeapi.VersionBrowserPublic)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -72,7 +75,7 @@ func TestAContextsCommandsGoOnlyToANodeThatKnowsContexts(t *testing.T) {
 				return answered
 			}
 
-			register(nodeapi.VersionBrowserContexts-1, "older")
+			register(c.floor-1, "older")
 			answered := send()
 
 			if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
@@ -84,7 +87,7 @@ func TestAContextsCommandsGoOnlyToANodeThatKnowsContexts(t *testing.T) {
 				t.Fatalf("the command an older process was not handed answered %+v, want not delivered", res)
 			}
 
-			register(nodeapi.VersionBrowserContexts, "current")
+			register(c.floor, "current")
 			answered = send()
 
 			cmd, took, err := p.Poll(t.Context(), "n1", "current")
@@ -136,6 +139,9 @@ func TestASaveOrALaunchThatSaysTheOthersWordsIsRefused(t *testing.T) {
 			Browser: &nodeapi.BrowserStart{}}, "by their ids"},
 		"a save with no time left": {nodeapi.CommandBrowserSave, nodeapi.WorkspaceCommand{Compute: aCompute,
 			Browser: &nodeapi.BrowserStart{Session: aSession, SaveWithin: -1}}, "no time left"},
+		"a save with a network": {nodeapi.CommandBrowserSave, nodeapi.WorkspaceCommand{Compute: aCompute,
+			Browser: &nodeapi.BrowserStart{Session: aSession, Launch: "launch-1"},
+			Network: &nodeapi.WorkspaceNetwork{Public: true}}, "its launch alone"},
 		"a launch naming a launch": {nodeapi.CommandBrowserLaunch,
 			launchWith(func(b *nodeapi.BrowserStart) { b.Launch = "launch-1" }), "only a save carries"},
 		"a launch with a save's bound": {nodeapi.CommandBrowserLaunch,

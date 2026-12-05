@@ -408,10 +408,12 @@ type BrowserStart struct {
 	// INFERRED from fields left empty, so a pinned start (#1023's contexts) never becomes
 	// one that learns.
 	Learn bool `json:"learn,omitempty"`
-	// Open is a session whose egress is watched rather than listed, said on purpose and
-	// required: a list is not offered for a session yet, since the one a workspace takes
-	// adds GitHub's runner endpoints, and a launch naming a Network is refused. Its
-	// namespace refuses every internal range either way.
+	// Open is a session whose egress was said open before VersionBrowserPublic, which a
+	// plane at it never sends: from it a session's start names its network instead
+	// (WorkspaceCommand.Network, Public, with the operator's deny list), and an older node
+	// refuses a start that does. A node at it runs a start said Open as a full workspace's
+	// egress with no deny list, never open, and refuses one that says both or neither. A
+	// list is not offered: the one a workspace takes adds GitHub's runner endpoints.
 	Open bool `json:"open,omitempty"`
 	// Profile is a saved profile the start restores (#1023, VersionBrowserContexts),
 	// which the plane pushed to the node first over a StreamBrowserProfile stream and the
@@ -1143,6 +1145,8 @@ type WorkspaceNetwork struct {
 	// Public, from VersionWorkspacePublic, is a workspace whose egress is full (#1320):
 	// every public destination, with Allow empty. Deny is the operator's deny list, IPv4
 	// networks no workspace reaches whatever its level or list. Neither is sent below it.
+	// A browser session's start carries both from VersionBrowserPublic (#1469), always
+	// Public, with no list and no preview port.
 	Public bool     `json:"public,omitempty"`
 	Deny   []string `json:"deny,omitempty"`
 }
