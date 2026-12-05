@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -1209,8 +1210,12 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 	for i := range report.Keys {
 		if k := &report.Keys[i]; !k.Remote && k.Held == nil {
 			use := "values wait on it"
-			if !app.WaitedOn(k.Key) {
+
+			switch {
+			case !app.WaitedOn(k.Key):
 				use = "it wraps nothing"
+			case k.Key.State == alloc.SealingKeyPrevious && k.Key.UseKnown && k.Key.Wraps == 0:
+				use = "it wraps nothing now, and a ledger restored from before its rotation needs it"
 			}
 
 			if slices.Contains(foreign, k.Key.ID) {
@@ -1260,11 +1265,26 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 
 		why := "unreadable: " + k.Held.Error()
 
+		// THE WAY BACK IS NAMED BY WHAT WAS FOUND: an import puts an absent file back, never
+		// replaces one, so a file holding another key is moved aside first; a provider this
+		// billet does not know is no file at all.
+		remedy := "`billet sealing key import --from <archive>` puts it back"
+
 		switch {
 		case errors.Is(k.Held, sealing.ErrKeyAbsent):
 			why = "absent"
-		case errors.Is(k.Held, sealing.ErrKeyMismatch):
+		case errors.Is(k.Held, sealing.ErrKeyMismatch), errors.Is(k.Held, sealing.ErrNotThisDeployment):
 			why = "not the key the ledger recorded (its file holds another)"
+			if errors.Is(k.Held, sealing.ErrNotThisDeployment) {
+				why = "another deployment's (its file holds another's key)"
+			}
+
+			remedy = fmt.Sprintf("move %s aside, since an import never replaces a file, and then "+
+				"`billet sealing key import --from <archive>` puts it back",
+				filepath.Join(sealing.Dir(cfg.Server.IdentityDir), k.Key.ID+".key"))
+		case errors.Is(k.Held, app.ErrUnknownProvider):
+			why = "held by a provider this billet does not know"
+			remedy = "a billet that knows its provider opens it, and no import does"
 		}
 
 		if !app.WaitedOn(k.Key) {
@@ -1278,14 +1298,13 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 		// still a key a ledger restored from before its rotation needs.
 		if k.Key.State == alloc.SealingKeyPrevious && k.Key.UseKnown && k.Key.Wraps == 0 {
 			fmt.Fprintf(env.Stdout, "secrets  WARN key %s (previous) is %s here: it wraps nothing now, and a ledger "+
-				"restored from before its rotation needs it until it is retired; `billet sealing key import --from "+
-				"<archive>` puts it back\n", k.Key.ID, why)
+				"restored from before its rotation needs it until it is retired; %s\n", k.Key.ID, why, remedy)
 
 			continue
 		}
 
 		fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s) is %s here: no value sealed under it opens on this "+
-			"host until `billet sealing key import --from <archive>`\n", k.Key.ID, k.Key.State, why)
+			"host; %s\n", k.Key.ID, k.Key.State, why, remedy)
 	}
 }
 

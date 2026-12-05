@@ -53,7 +53,8 @@ func exportedKeys(t *testing.T, cfgPath string) string {
 
 // controllerHandle is how a controller opens what is sealed: its allocator over its ledger
 // handle and the ring the assembly builds over its host's own key files, built once and
-// kept, as a running control plane keeps them.
+// kept for the whole test. A control plane builds a ring for each operation, so a ring
+// held across an import and still opening is the harder case of the two.
 type controllerHandle struct {
 	a    *alloc.Allocator
 	ring sealing.Ring
@@ -128,8 +129,8 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 	standby, closeStandby := openHeld(t, standbyDir, dsn, state.OpenPostgresStandby)
 
 	// ONE HANDLE FOR HOST B, kept from its standby's start through its promotion and the
-	// import, as its running control plane keeps one: what it opens after the import, it
-	// opens with no restart.
+	// import: a ring that read the key file before the import still opens after it, with no
+	// restart, and a control plane's ring for each operation reads the file afresh anyway.
 	b := controllerOf(t, standbyCfg, f.deployment, standby)
 
 	if _, err := b.open(t, v); !errors.Is(err, sealing.ErrKeyAbsent) {

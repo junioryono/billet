@@ -18,7 +18,7 @@ Every value is encrypted with **AES-256-GCM**, in two levels: each value under i
 
 ### Where a key is in the clear
 
-- **A key file** is the key-encryption key itself, in hexadecimal, guarded by the file's mode (0600, the service account's, in a 0700 directory), as the node-wire CA's key and the GitHub App's are. The same key is the key of its own fingerprint's HMAC. A control plane reads the file again from disk whenever it seals, and keeps a key it read to open in memory while it runs.
+- **A key file** is the key-encryption key itself, in hexadecimal, guarded by the file's mode (0600, the service account's, in a 0700 directory), as the node-wire CA's key and the GitHub App's are. The same key is the key of its own fingerprint's HMAC. A control plane reads the file from disk for each operation that seals or opens, and keeps the key in memory only for that operation.
 - **A data key** is in the memory of the billet process on a controller's host that seals or opens with it, and in no file: the control plane, or an operator's command that seals or re-wraps (`billet workspaces secrets set`, a secret source's sync, `billet sealing key rotate`). billet does not overwrite a key's bytes in memory once it is done with it; the process's memory is the boundary. A suspended workspace's data key is unwrapped by the control plane and sent to the workspace's node over the node wire (mutual TLS, except a single host's loopback wire, which carries none) for the suspend or the resume it is for, which holds it in memory for that command alone (#514).
 - **A key in KMS** never leaves KMS; the data keys it wraps are as above.
 

@@ -1167,9 +1167,11 @@ func TestCheckTellsAWrongKeyAndALostRetiredOne(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
+	// AN IMPORT NEVER REPLACES A FILE, so the way back moves the wrong one aside first.
 	if out := check(); !strings.Contains(out, "WARN key "+keyID) ||
-		!strings.Contains(out, "not the key the ledger recorded") {
-		t.Errorf("check does not name a key file holding another key:\n%s", out)
+		!strings.Contains(out, "not the key the ledger recorded") ||
+		!strings.Contains(out, "move "+keyPath+" aside, since an import never replaces a file") {
+		t.Errorf("check does not name a key file holding another key, and how to put it back:\n%s", out)
 	}
 
 	if err := os.WriteFile(keyPath, original, 0o600); err != nil {
@@ -1189,12 +1191,44 @@ func TestCheckTellsAWrongKeyAndALostRetiredOne(t *testing.T) {
 
 	_, _, _, rerr := app.RotateSealingKey(t.Context(), a, app.SealingRing(t.Context(), cfg, f.deployment, a),
 		f.stateDir, "operator test")
+
+	closeDB()
+
+	if rerr != nil {
+		t.Fatalf("rotate: %v", rerr)
+	}
+
+	// ROTATED AWAY FROM, IT WRAPS NOTHING NOW and is still what a ledger restored from before
+	// the rotation needs: said so held, and said so lost, with the import that puts it back.
+	if out := check(); !strings.Contains(out, "holds key "+keyID+" (previous)") ||
+		!strings.Contains(out, "it wraps nothing now, and a ledger restored from before its rotation needs it") {
+		t.Errorf("check does not say a held previous key wraps nothing now:\n%s", out)
+	}
+
+	if err := os.Remove(keyPath); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	if out := check(); !strings.Contains(out, "WARN key "+keyID+" (previous) is absent here: it wraps nothing now") ||
+		!strings.Contains(out, "`billet sealing key import --from <archive>` puts it back") {
+		t.Errorf("check does not say a lost previous key wraps nothing now and how to put it back:\n%s", out)
+	}
+
+	if err := os.WriteFile(keyPath, original, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	a, _, closeDB, err = app.OpenOperatorWith(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("OpenOperatorWith: %v", err)
+	}
+
 	_, terr := app.RetireSealingKey(t.Context(), a, f.stateDir, f.deployment, keyID, "operator test")
 
 	closeDB()
 
-	if rerr != nil || terr != nil {
-		t.Fatalf("rotate %v, retire %v", rerr, terr)
+	if terr != nil {
+		t.Fatalf("retire: %v", terr)
 	}
 
 	if err := os.Remove(filepath.Join(sealing.Dir(f.stateDir), sealing.RetiredName,
