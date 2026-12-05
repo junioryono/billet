@@ -122,6 +122,11 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 			"end:\n%s", session)
 	}
 
+	// AN OWNER'S HELD START WRITES NO ANSWER BESIDE THE TICKET, which is another asker's to read.
+	if !strings.Contains(start, "if !ticket.Owner {\n\t\t\tif err := writeRootRecord(heldPath(*restart), ticket)") {
+		t.Error("agentStart answers an owner's held start beside the ticket, in another asker's place")
+	}
+
 	// AN OWNER'S TICKET IS GIVEN THE RESTART'S WAIT IN ITS BOUND.
 	if !strings.Contains(start, "if early.Owner {\n\t\tbound += agentStopWait") {
 		t.Error("agentStart does not give an owner's ticket the restart's wait in its bound")

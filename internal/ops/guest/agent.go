@@ -1091,10 +1091,6 @@ func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) 
 		c.prompt = ""
 
 		return c, r, nil
-	case c.conversation == "" && r.Owner:
-		// AN OWNER'S START IS OF ITS CONVERSATION, never a new one (#1526).
-		return c, r, errors.New("the agent's start names no conversation to start it again on, so it is not " +
-			"started")
 	case c.conversation == "":
 		return c, r, errors.New("the agent's start names no conversation to resume, so it is not started again")
 	}

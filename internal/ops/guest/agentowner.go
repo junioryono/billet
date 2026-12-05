@@ -94,13 +94,11 @@ var errOwnerTicketUnread = errors.New("the agent's restart could not be read, so
 func ownersStart(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) (agentStartConfig,
 	agentRestart, bool, error,
 ) {
-	switch r, err := readRestart(path, roots); {
+	switch _, err := readRestart(path, roots); {
 	case errors.Is(err, os.ErrNotExist):
 		return c, agentRestart{}, false, nil
 	case err != nil:
 		return c, agentRestart{}, false, errOwnerTicketUnread
-	case !r.Owner:
-		return c, agentRestart{}, false, nil
 	}
 
 	owned, r, err := restartOf(c, path, roots)

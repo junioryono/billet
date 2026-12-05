@@ -608,6 +608,40 @@ func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 	}
 }
 
+// AN OWNER'S TICKET REPLACED BETWEEN ITS TWO READS IS NOT TAKEN UP: the one the unit's start acts on
+// is the one it read last, and another asker's is a reload's.
+func TestAnOwnersTicketReplacedBetweenItsReadsIsNotTakenUp(t *testing.T) {
+	t.Parallel()
+
+	sc := served(t)
+	path := filepath.Join(filepath.Dir(sc.state), "agent-restart")
+	a := started(t, sc)
+
+	if err := writeRootRecord(path, agentRestart{Attempt: a.id, Request: "0123456789abcdef0123456789abcdef",
+		Owner: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// THE FIRST READ HOLDS THE OWNER'S, ITS FILE OPEN, AS THE SUPERVISOR'S TAKES ITS PLACE.
+	reads := 0
+	roots := func(os.FileInfo) bool {
+		if reads++; reads == 1 {
+			if err := writeRootRecord(path, agentRestart{Attempt: a.id,
+				Request: "fedcba9876543210fedcba9876543210"}); err != nil {
+				t.Error(err)
+			}
+		}
+
+		return true
+	}
+
+	cfg := agentStartConfig{conversation: conversation, state: sc.state, attempt: sc.attempt}
+
+	if got, r, ok, err := ownersStart(cfg, path, roots); ok || err != nil || got != cfg {
+		t.Fatalf("a ticket replaced between its reads was taken up: %+v, %+v, %t, %v", got, r, ok, err)
+	}
+}
+
 // WHAT BEGAN AN ATTEMPT IS NAMED BEFORE THE ATTEMPT IS RECORDED: an owner's start, by its request,
 // and whether it was its conversation's begin with a prompt; an attempt begun after it is named
 // anew, never the owner's; and a name that cannot be written is said, the attempt still begun.

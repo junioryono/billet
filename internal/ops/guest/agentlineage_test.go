@@ -123,16 +123,30 @@ func TestAnOwnersStartCountsRestartsFromNone(t *testing.T) {
 				}
 
 				// A SUCCESSOR TAKING UP THAT RESTART NEVER RESETS ITS COUNT AGAIN, its restart having
-				// begun no attempt.
+				// begun no attempt: the same crash judged again is the next restart of the count it took up.
 				next := newSupervised(t)
 				next.c, next.s.c, next.s.lineage = sv.c, sv.c, sv.s.lineage
 				next.start = func() error { return nil }
 
-				next.ticks(t.Context(), 40)
-
-				if r, err := next.record(t); err != nil || r.Restarts < want+1 {
-					t.Fatalf("a successor took the restart up as %+v (%v), want at least %d counted", r, err, want+1)
+				taken, err := next.record(t)
+				if err != nil {
+					t.Fatal(err)
 				}
+
+				// ITS FIRST RECORD OF ITS OWN IS THE CRASH JUDGED AGAIN, never a count set back.
+				for range 20 {
+					next.ticks(t.Context(), 1)
+
+					if r, err := next.record(t); err == nil && !r.At.Equal(taken.At) {
+						if r.Phase != phaseRestarting || r.Restarts != want+2 {
+							t.Fatalf("a successor's first record is %+v, want restart %d", r, want+2)
+						}
+
+						return
+					}
+				}
+
+				t.Fatal("a successor never judged the crash again")
 			})
 		})
 	}

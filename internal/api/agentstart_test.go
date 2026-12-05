@@ -117,8 +117,14 @@ func TestAnOwnersStartIsAuthorisedAsATerminalIs(t *testing.T) {
 			asked := ws.askedOf()
 
 			if tc.asked == "" {
-				if len(asked) != 0 {
-					t.Fatalf("a start refused before its backend asked it of %v", asked)
+				ws.mu.Lock()
+				proved := append([]string(nil), ws.proved...)
+				ws.mu.Unlock()
+
+				// REFUSED BEFORE ANY OWNER IS PROVED: nobody who may not start it costs a question of
+				// GitHub.
+				if len(asked) != 0 || len(proved) != 0 {
+					t.Fatalf("a refused start proved %v and asked %v", proved, asked)
 				}
 
 				return

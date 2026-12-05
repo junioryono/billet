@@ -95,9 +95,14 @@ func (s *Server) startAgent(ctx context.Context, restart bool) (Report, func(ans
 	}
 
 	// HELD FROM THE ADMISSION TO THE START'S END, its answer's write among it, so no other start
-	// comes between.
+	// comes between; AND TRACKED FROM ITS ADMISSION, before its answer is written, so whoever has
+	// heard it accepted and waits for the server's starts waits for it.
+	s.started.Add(1)
+
 	return Report{State: Accepted, Request: a.Request}, func(answered bool) {
 		if !answered {
+			defer s.started.Done()
+
 			if a.Abandon != nil {
 				a.Abandon()
 			}
@@ -106,10 +111,6 @@ func (s *Server) startAgent(ctx context.Context, restart bool) (Report, func(ans
 
 			return
 		}
-
-		// TRACKED BEFORE IT RUNS, so the service never ends with a start it admitted still running
-		// unseen.
-		s.started.Add(1)
 
 		go func() {
 			defer s.started.Done()

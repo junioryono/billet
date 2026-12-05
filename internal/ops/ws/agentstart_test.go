@@ -43,7 +43,7 @@ func TestAgentStartSaysWhatBecameOfTheStart(t *testing.T) {
 				StartOutcome: apiwire.AgentStartStarting}, says: "was not said in time"},
 		"could not tell": {args: []string{"agent", "start", id}, answer: apiwire.StartAgentResponse{Workspace: id,
 			Request: request}, agent: &apiwire.AgentState{Read: apiwire.AgentRead, Session: "up", State: "none",
-			StartRequest: request, StartOutcome: apiwire.AgentStartUnknown}, says: "could not be told"},
+			StartRequest: request, StartOutcome: apiwire.AgentStartUnknown}, says: "agent started could not be told"},
 		"another ask's answer": {args: []string{"agent", "start", id, "--restart"}, answer: apiwire.StartAgentResponse{
 			Workspace: id, Request: request}, restart: true, says: "whether it was asked is not known"},
 		"another workspace's": {args: []string{"agent", "start", id}, answer: apiwire.StartAgentResponse{
