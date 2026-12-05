@@ -1631,7 +1631,11 @@ func TestARunsRecordSaysItsAgentWasStartedAgain(t *testing.T) {
 		{restarts: 1, wantRestarts: 2},
 		{restarts: 2, request: strings.Repeat("9c", 16), wantRestarts: 2, wantOwnerStarts: 1},
 		{restarts: 2, request: strings.Repeat("9c", 16), wantRestarts: 2, wantOwnerStarts: 1},
+		// MORE RESTARTS, THE SAME START: the start counted once.
+		{restarts: 3, request: strings.Repeat("9c", 16), wantRestarts: 3, wantOwnerStarts: 1},
 		{restarts: 3, request: strings.Repeat("7d", 16), wantRestarts: 3, wantOwnerStarts: 2},
+		// A NEW START BESIDE FEWER RESTARTS: the most kept.
+		{restarts: 1, request: strings.Repeat("5e", 16), wantRestarts: 3, wantOwnerStarts: 3},
 	}
 
 	for i, s := range steps {

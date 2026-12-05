@@ -202,6 +202,8 @@ func TestAScheduledRunsRestartGoesOnWithItsTask(t *testing.T) {
 			billet: c.billet, state: c.state, resume: true},
 		"a begin": {claude: c.claude, name: c.name, conversation: conversation, task: c.task, prompt: c.task,
 			promptFile: c.promptFile, billet: c.billet, state: c.state, continued: true},
+		"a begin with nothing to ask": {claude: c.claude, name: c.name, conversation: conversation, task: c.task,
+			billet: c.billet, state: c.state, continued: true},
 	} {
 		if slices.Contains(other.command(), "--continuation") {
 			t.Errorf("%s's command is %q, want no continuation", name, other.command())

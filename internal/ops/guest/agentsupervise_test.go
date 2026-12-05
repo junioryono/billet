@@ -1673,8 +1673,11 @@ func TestARestartOfAScheduledRunGoesOnUnlessItFinished(t *testing.T) {
 		ticket   agentRestart
 		task     string
 		finished bool
-		want     bool
+		// forged has the finished record under the attempt's name say another attempt.
+		forged bool
+		want   bool
 	}{
+		"the supervisor's, a record of another attempt": {task: task, finished: true, forged: true, want: true},
 		"the supervisor's":           {task: task, want: true},
 		"a settle's":                 {ticket: agentRestart{Settle: true}, task: task, want: true},
 		"an owner's":                 {ticket: agentRestart{Owner: true}, task: task},
@@ -1689,8 +1692,21 @@ func TestARestartOfAScheduledRunGoesOnUnlessItFinished(t *testing.T) {
 			path := filepath.Join(filepath.Dir(sc.state), "agent-restart")
 
 			if c.finished {
-				if err := writeAgentState(sc.state, "finished", a, hook("Stop", conversation), time.Now()); err != nil {
+				written := a
+				if c.forged {
+					written.id = strings.Repeat("cd", 16)
+				}
+
+				if err := writeAgentState(sc.state, "finished", written, hook("Stop", conversation),
+					time.Now()); err != nil {
 					t.Fatal(err)
+				}
+
+				if c.forged {
+					if err := os.Rename(filepath.Join(sc.state, recordName(written.id)),
+						filepath.Join(sc.state, recordName(a.id))); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 
