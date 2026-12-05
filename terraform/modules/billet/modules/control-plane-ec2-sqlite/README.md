@@ -46,6 +46,7 @@ Every resource this child can own, mechanically complete — a resource absent h
 | `data.aws_ami.ubuntu` | `ami` empty | Canonical Ubuntu 24.04 for `architecture` |
 | `aws_s3_bucket.backups` + versioning, encryption, public-access block, lifecycle | `create_backup_bucket` | `prevent_destroy`; versioned, so billet's never-delete credential means something |
 | `aws_iam_role_policy.backups` | a bucket is created **or** adopted | Attached to the own role, or to `instance_profile_role_name` when the profile was supplied. Get, Put and a prefix-scoped List. **No delete, and no compute** — it is billet's own generator's output, from `policy/backup-policy*.json` |
+| `aws_iam_role_policy.sealing` | `sealing_kms_key_arns` names a key | Attached to the own role, or to `instance_profile_role_name` when the profile was supplied. `kms:GenerateDataKey`, `kms:Encrypt` and `kms:Decrypt` on exactly the sealing keys held in KMS, which `billet init iam --control-plane-sealing` lists from the ledger — billet's own generator's output, from `policy/sealing-policy.json` |
 
 Adopted (never created): the VPC and subnet (`vpc_id`, `subnet_id`, `availability_zone`, `vpc_cidr` are required inputs), the instance profile when `create_instance_profile` is false, and the backup bucket when `backup_bucket` names one — this child grants access to an adopted bucket and configures nothing on it.
 

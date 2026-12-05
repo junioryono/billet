@@ -353,6 +353,18 @@ variable "backup_kms_key_arn" {
   }
 }
 
+variable "sealing_kms_key_arns" {
+  description = "The ARNs of the AWS KMS keys the control plane's sealing keys are held in (`billet sealing key init --kms`), granted kms:GenerateDataKey, kms:Encrypt and kms:Decrypt on the role the controller runs with, and nothing else. Empty grants nothing. List the keys `billet init iam --control-plane-sealing` names."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([for arn in var.sealing_kms_key_arns :
+    can(regex("^arn:(aws|aws-cn|aws-us-gov):kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$", arn))])
+    error_message = "each of sealing_kms_key_arns must be one KMS key's literal ARN (arn:PARTITION:kms:REGION:ACCOUNT:key/ID), never an alias."
+  }
+}
+
 variable "backup_retention_days" {
   description = "How long a NONCURRENT archive version is kept; the current object of every archive is kept forever, because billet has no delete. Zero creates no lifecycle rule."
   type        = number

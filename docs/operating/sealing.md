@@ -49,7 +49,7 @@ billet sealing key rotate --kms arn:aws:kms:<region>:<account>:key/<id> --by ali
 billet sealing key rotate --by alice                                                # rotate back to a key file
 ```
 
-- **Give the control plane's AWS credentials exactly three actions on exactly that key**, and nothing else: billet never describes, disables or deletes a key, so its credentials never need to. This is the statement billet's own IAM generator renders for it (`awspolicy.Sealing`), and the one the live run's role carried:
+- **Give the control plane's AWS credentials exactly three actions on exactly that key**, and nothing else: billet never describes, disables or deletes a key, so its credentials never need to. `billet init iam --control-plane-sealing --config /etc/billet/billet.yaml` prints the grant for every key in KMS the ledger names that values still wait on, read from the ledger itself (a key retired once it wraps nothing is left out); the Terraform module's `sealing_kms_key_arns` renders the same statement on the controller's role. It is the statement billet's own IAM generator renders (`awspolicy.Sealing`), and the one the live run's role carried:
 
   ```json
   {"Sid": "BilletSealingKeys", "Effect": "Allow",

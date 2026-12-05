@@ -267,6 +267,26 @@ variable "backup_retention_days" {
   }
 }
 
+# THE SEALING KEYS HELD IN AWS KMS (#1024, #1060): the keys the ledger's registry names
+# that values still wait on, which `billet init iam --control-plane-sealing` reads from
+# the ledger. Each is one key's literal ARN, never an alias, as billet names a key.
+variable "sealing_kms_key_arns" {
+  description = "The ARNs of the AWS KMS keys the control plane's sealing keys are held in (`billet sealing key init --kms`), granted kms:GenerateDataKey, kms:Encrypt and kms:Decrypt and nothing else. Empty grants nothing. List the keys `billet init iam --control-plane-sealing` names."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([for arn in var.sealing_kms_key_arns :
+    can(regex("^arn:(aws|aws-cn|aws-us-gov):kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$", arn))])
+    error_message = "each of sealing_kms_key_arns must be one KMS key's literal ARN (arn:PARTITION:kms:REGION:ACCOUNT:key/ID), never an alias."
+  }
+
+  validation {
+    condition     = length(var.sealing_kms_key_arns) == 0 || var.create_instance_profile || var.instance_profile_role_name != ""
+    error_message = "sealing keys are named and the controller carries a supplied instance profile, so name the role behind it in instance_profile_role_name: the sealing grant attaches to the role the controller actually runs with."
+  }
+}
+
 variable "tags" {
   description = "Tags merged onto every resource."
   type        = map(string)

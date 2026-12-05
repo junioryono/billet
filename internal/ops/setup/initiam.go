@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/awspolicy"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
@@ -35,7 +37,7 @@ import (
 // be named differently), and node.ebs_s3.kms_key_id may be a bare key id or an
 // alias. So --role-arn and --kms-key-arn supply those exact ARNs; without them a
 // policy would be scoped to the wrong thing or to everything.
-func cmdInitIAM(_ context.Context, env cli.Env, args []string) error {
+func cmdInitIAM(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet init iam", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 	builder := fs.Bool("builder", false,
@@ -99,6 +101,11 @@ func cmdInitIAM(_ context.Context, env cli.Env, args []string) error {
 			"tag access points and read the file system, its policy and its mount targets on the one "+
 			"file system, and assume the client role (#1176, #1177)")
 
+	controlPlaneSealing := fs.Bool("control-plane-sealing", false,
+		"print the CONTROL PLANE's grant for its sealing keys held in AWS KMS alone (#1024, #1060): "+
+			"kms:Decrypt, kms:Encrypt and kms:GenerateDataKey on exactly the keys the ledger's registry "+
+			"names that values still wait on, read from the ledger this config names")
+
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
@@ -106,6 +113,17 @@ func cmdInitIAM(_ context.Context, env cli.Env, args []string) error {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return fmt.Errorf("load %s: %w", *cfgPath, err)
+	}
+
+	if *controlPlaneSealing {
+		if *controlPlaneHomes || *homesClient || *withoutHomes || *pool || *builder || *payloadBucket != "" ||
+			*builderSubnet != "" || *builderGroup != "" || *roleARN != "" || len(kmsKeys) > 0 || *deployment != "" ||
+			*accountWide || *account != "" || *buildRole || *controllerSweep {
+			return errors.New("--control-plane-sealing prints the control plane's sealing grant alone, read from " +
+				"its ledger, and takes no other flag")
+		}
+
+		return printControlPlaneSealingIAM(ctx, env, cfg)
 	}
 
 	if *controlPlaneHomes {
@@ -590,6 +608,81 @@ func printControlPlaneHomesIAM(env cli.Env, cfg *config.Config) error {
 
 	policy, err := awspolicy.Inputs{Partition: awspolicy.PartitionForRegion(e.Region), NoCompute: true,
 		Homes: &awspolicy.Homes{FileSystemARN: arn, ClientRoleARN: e.ClientRoleARN}}.Build()
+	if err != nil {
+		return err
+	}
+
+	body, err := policy.JSON()
+	if err != nil {
+		return fmt.Errorf("render the policy: %w", err)
+	}
+
+	fmt.Fprintln(env.Stdout, string(body))
+
+	return nil
+}
+
+// printControlPlaneSealingIAM prints a control plane's grant for its sealing keys held in
+// AWS KMS, read from the ledger's own registry rather than typed again (#1060).
+//
+// THE KEYS VALUES WAIT ON, as a backup judges them: every key in KMS the registry has not
+// retired, and a retired one the ledger still wraps a data key under or whose use was not
+// read, since a ledger writer can put a data key back under a retired key. A retired key
+// that wraps nothing is left out, because its retirement told the operator it may be
+// destroyed. A data key naming a key the registry does not hold is refused, as `billet
+// sealing key status` refuses it: a grant written without that key could not open it.
+func printControlPlaneSealingIAM(ctx context.Context, env cli.Env, cfg *config.Config) error {
+	if cfg.Server == nil {
+		return errors.New("--control-plane-sealing describes a control plane's grant, and this config has no " +
+			"server: block")
+	}
+
+	a, closeDB, err := app.OpenReportWith(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	keys, dangling, err := a.SealingKeysInUse(ctx)
+	if err != nil {
+		return err
+	}
+
+	if len(dangling) > 0 {
+		return fmt.Errorf("the ledger holds data keys wrapped under %s, which its registry does not name; "+
+			"`billet sealing key status` says more, and no grant is printed until that is resolved",
+			strings.Join(dangling, ", "))
+	}
+
+	var arns []string
+
+	for i := range keys {
+		k := &keys[i]
+		if k.Provider != alloc.SealingAWSKMS {
+			continue
+		}
+
+		if k.State == alloc.SealingKeyRetired && k.UseKnown && k.Wraps == 0 {
+			continue
+		}
+
+		arns = append(arns, k.Ref)
+	}
+
+	if len(arns) == 0 {
+		return errors.New("the ledger names no sealing key held in AWS KMS that values wait on, so its control " +
+			"plane needs no KMS grant for sealing; a key file under the identity directory needs none")
+	}
+
+	slices.Sort(arns)
+	arns = slices.Compact(arns)
+
+	// THE PARTITION IS THE KEYS' OWN, which every resource of the grant shares; a key in
+	// another partition is refused by the build.
+	partition, _, _ := strings.Cut(strings.TrimPrefix(arns[0], "arn:"), ":")
+
+	policy, err := awspolicy.Inputs{Partition: partition, NoCompute: true,
+		Sealing: &awspolicy.Sealing{KMSKeyARNs: arns}}.Build()
 	if err != nil {
 		return err
 	}

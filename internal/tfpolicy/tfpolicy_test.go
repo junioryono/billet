@@ -109,8 +109,21 @@ func controlPlanePolicyCases() map[string]awspolicy.Inputs {
 			Partition: "TFPARTITION", DNSSuffix: "TFDNSSUFFIX", Region: "TFREGION",
 			NoCompute: true, Backup: backupKMS,
 		},
+		// THE SEALING KEYS' GRANT (#1024, #1060), what `billet init iam
+		// --control-plane-sealing` prints. Its resource is one key's literal ARN, which the
+		// generator refuses as anything but a real one, so the rendering carries a
+		// well-formed placeholder ARN (sealingPlaceholder) and the module replaces it,
+		// quotes and all, with the list of keys it is given.
+		"sealing-policy.json": {
+			Partition: "aws", NoCompute: true, Sealing: &awspolicy.Sealing{KMSKeyARNs: []string{sealingPlaceholder}},
+		},
 	}
 }
+
+// sealingPlaceholder is the one key the committed sealing rendering names, which the
+// control-plane children replace with their sealing_kms_key_arns. Uppercase, so no key
+// id a caller passes can contain it.
+const sealingPlaceholder = "arn:aws:kms:us-east-1:000000000000:key/TFSEALINGKEYS"
 
 // TestTerraformControlPlanePolicyMatchesGenerator is the node test's sibling.
 //
