@@ -255,10 +255,12 @@ func WithPlacement(p config.PlacementPolicy) Option {
 	return func(a *Allocator) { a.placement = p.Or() }
 }
 
-// WithOwnAddressRequired places a workspace, created or resumed, only on a host whose newest
-// registration said it learned its own public address and refuses it to every workspace
-// (#1437): a host that said it learns none, that has learned none yet, or that is too old to
-// say is placed none. A golden build and a browser session are placed as before.
+// WithOwnAddressRequired places everything a person or a repository drives on a node (a
+// workspace, created or resumed, a browser session and a golden build, #1511) only on a host
+// whose newest registration said it learned its own public address and refuses it to every
+// workspace (#1437): a host that said it learns none, that has learned none yet, or that is
+// too old to say is placed none. A build's guest is not refused the address even so (#1454):
+// the requirement is about which hosts may run it.
 func WithOwnAddressRequired(require bool) Option {
 	return func(a *Allocator) { a.requireOwnAddress = require }
 }
@@ -2340,7 +2342,8 @@ type NodeRegistration struct {
 	// OwnAddress is what the node said about refusing its own public address to every
 	// workspace (nodeapi.VersionOwnAddress, #1437): OwnAddressYes, OwnAddressNo or
 	// OwnAddressCouldNotTell, recorded only at OwnAddressWireVersion and from a node that runs
-	// workspaces. Anything else, or a node below that wire, is recorded unknown.
+	// workspaces or browser sessions or builds goldens. Anything else, or a node below that
+	// wire, is recorded unknown.
 	OwnAddress string
 }
 
@@ -2353,9 +2356,14 @@ const (
 )
 
 // recordedOwnAddress is what of reg's own-address answer is recorded: one of the three only
-// from a node at OwnAddressWireVersion that runs workspaces, and unknown otherwise.
+// from a node at OwnAddressWireVersion that runs workspaces or browser sessions or builds
+// goldens, and unknown otherwise.
+//
+// NOT ONLY ONE THAT RUNS WORKSPACES: the plane registers a node that attaches no home of the
+// deployment's backend as running none, and it still runs sessions, which the requirement
+// places only on a host that said yes (#1511).
 func recordedOwnAddress(reg NodeRegistration) string {
-	if !reg.RunsWorkspaces || reg.WireVersion < OwnAddressWireVersion {
+	if !(reg.RunsWorkspaces || reg.RunsBrowsers || reg.BuildsGoldens) || reg.WireVersion < OwnAddressWireVersion {
 		return ""
 	}
 

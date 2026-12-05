@@ -224,3 +224,87 @@ func TestAStartIsDeliveredOnTheTakingProcesssOwnAnswer(t *testing.T) {
 	register("", nodeapi.OwnAddressUnlearned)
 	held(send(), "n1-4", "a nameless registration said less")
 }
+
+// UNDER THE REQUIREMENT A BROWSER SESSION'S START AND A GOLDEN BUILD GO ONLY TO A PROCESS THAT SAID
+// IT REFUSES ITS OWN ADDRESS (#1511), as a workspace's start does: one that has learned none is
+// answered not attempted, and a deployment that requires nothing delivers both as before.
+func TestASessionsStartAndABuildGoOnlyToAProcessThatRefusesItsOwnAddress(t *testing.T) {
+	t.Parallel()
+
+	starts := map[nodeapi.CommandKind]nodeapi.WorkspaceCommand{
+		nodeapi.CommandBrowserLaunch: aBrowserStart(),
+		nodeapi.CommandGoldenBuild:   {Compute: "c1", Image: "img", VCPU: 2, Memory: 4 * config.GiB},
+	}
+
+	for _, tc := range []struct {
+		name      string
+		required  bool
+		said      string
+		delivered bool
+	}{
+		{"refused", true, nodeapi.OwnAddressRefused, true},
+		{"unlearned", true, nodeapi.OwnAddressUnlearned, false},
+		{"learns none", true, "", false},
+		{"nothing required", false, nodeapi.OwnAddressUnlearned, true},
+	} {
+		for kind, body := range starts {
+			t.Run(tc.name+" "+string(kind), func(t *testing.T) {
+				t.Parallel()
+
+				p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+					WithCommandTimeout(5*time.Second), WithOwnAddressRequired(tc.required))
+				p.SetPollWindowForTest(50 * time.Millisecond)
+
+				node := releasedNode()
+				node.Provider = config.ProviderFirecracker
+				node.Version, node.MinVersion, node.Incarnation = nodeapi.Version, nodeapi.MinVersion, "n1-1"
+				node.Workspaces = &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool",
+					Browsers: true, OwnAddress: tc.said}
+
+				if _, err := p.Register(t.Context(), node); err != nil {
+					t.Fatalf("register: %v", err)
+				}
+
+				answered := make(chan nodeapi.CommandResult, 1)
+
+				go func() {
+					res, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, body, WorkspaceDispatch{})
+					if err != nil {
+						res.Error = err.Error()
+					}
+
+					answered <- res
+				}()
+
+				waitForQueued(t, p, "n1")
+
+				cmd, took, err := p.Poll(t.Context(), "n1", "n1-1")
+				if err != nil || took != tc.delivered {
+					t.Fatalf("the process polled %s, %t, %v; want delivered %t", cmd.Kind, took, err, tc.delivered)
+				}
+
+				if tc.delivered {
+					if cmd.Kind != kind {
+						t.Fatalf("the process was handed %s, want %s", cmd.Kind, kind)
+					}
+
+					if err := p.Result("n1", "n1-1", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+						t.Fatalf("result: %v", err)
+					}
+
+					if res := <-answered; !res.OK {
+						t.Fatalf("the delivered %s answered %+v", kind, res)
+					}
+
+					return
+				}
+
+				res := <-answered
+				if res.OK || res.Workspace == nil || !res.Workspace.NotAttempted ||
+					!strings.Contains(res.Error, "has not said it refuses its own public address") {
+					t.Fatalf("a %s held from the process answered %+v, want it not attempted and why", kind, res)
+				}
+			})
+		}
+	}
+}

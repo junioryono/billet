@@ -115,16 +115,17 @@ type workspaceCaps struct {
 	wire       int64
 }
 
-// ownAddressAdmits says whether c's host may be placed a workspace under the deployment's
-// requirement: any host when nothing is required, and otherwise only one that said yes.
+// ownAddressAdmits says whether c's host may be placed a workspace, a browser session or a
+// golden build under the deployment's requirement: any host when nothing is required, and
+// otherwise only one that said yes.
 func (a *Allocator) ownAddressAdmits(c workspaceCaps) bool {
 	return !a.requireOwnAddress || c.ownAddress == OwnAddressYes
 }
 
-// WorkspaceHostOwnAddresses is what each host in contact that runs workspaces said, at its
-// newest registration, about refusing its own public address to every workspace (#1437):
-// OwnAddressYes, OwnAddressNo, OwnAddressCouldNotTell, or "" for one too old to say. What
-// `billet status` reports.
+// WorkspaceHostOwnAddresses is what each host in contact that runs workspaces or browser
+// sessions or builds goldens said, at its newest registration, about refusing its own public
+// address to every workspace (#1437, #1511): OwnAddressYes, OwnAddressNo,
+// OwnAddressCouldNotTell, or "" for one too old to say. What `billet status` reports.
 func (a *Allocator) WorkspaceHostOwnAddresses(ctx context.Context) (map[string]string, error) {
 	out := map[string]string{}
 
@@ -135,7 +136,7 @@ func (a *Allocator) WorkspaceHostOwnAddresses(ctx context.Context) (map[string]s
 		}
 
 		for name, c := range caps {
-			if c.runs {
+			if c.runs || c.browsers || c.builds {
 				out[name] = c.ownAddress
 			}
 		}

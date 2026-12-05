@@ -2547,12 +2547,12 @@ func (h *Host) attach(ctx context.Context, a Attachment, p *Policy, reserved uin
 		return fmt.Errorf("egress: %s is a %s guest, and a deny list is a workspace's", a.Key, a.Kind)
 	}
 
-	// A NODE THAT LEARNS ITS OWN ADDRESS AND HAS LEARNED NONE starts no routed guest that reaches
-	// every public address (#1437), a full workspace or a browser session's open egress: the
-	// router's own address would be among them. A guest already running is restored, and
-	// refused the address once one is learned; a listed guest that is not public starts.
-	if reserved == 0 && a.Kind == Routed && (p.IsPublic() || !p.Listed()) && h.own.Configured() &&
-		!h.own.Refuses() {
+	// A NODE THAT LEARNS ITS OWN ADDRESS AND HAS LEARNED NONE starts no routed guest (#1437,
+	// #1511): a full workspace's or a browser session's egress reaches every public address,
+	// the router's among them, and a limited list may name a server that sees the node's
+	// address and then that address. A guest already running is restored, and refused the
+	// address once one is learned.
+	if reserved == 0 && a.Kind == Routed && h.own.Configured() && !h.own.Refuses() {
 		return ErrOwnAddressUnlearned
 	}
 

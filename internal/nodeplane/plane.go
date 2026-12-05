@@ -462,9 +462,10 @@ type pending struct {
 	// checked again at delivery: an older replacement of a host that forks and does not
 	// suspend would be asked of a backend that never said it can.
 	needsForks bool
-	// needsOwnAddress holds a workspace's start, a fork's or a resume's, to a process that said
-	// it refuses its own public address (#1437, WithOwnAddressRequired), checked at delivery:
-	// placement read the process that was registered then, and a replacement may say less.
+	// needsOwnAddress holds a workspace's start, a fork's or a resume's, a browser session's
+	// and a golden build's, to a process that said it refuses its own public address (#1437,
+	// #1511, WithOwnAddressRequired), checked at delivery: placement read the process that was
+	// registered then, and a replacement may say less.
 	needsOwnAddress bool
 	// needsBrowserSite holds a browser session's start to a process registered at a site
 	// server.browsers.sites names (WithBrowserSites), checked at delivery.
@@ -3019,7 +3020,8 @@ func (p *Plane) takeLocked(n *node, incarnation string, holding []string) (nodea
 			p.answerLocked(pend, nodeapi.CommandResult{
 				ID: pend.cmd.ID,
 				Error: fmt.Sprintf("node %q's process has not said it refuses its own public address, which this "+
-					"deployment requires of a workspace's host; it was not delivered", n.name),
+					"deployment requires of a host of workspaces, browser sessions and golden builds; it was not "+
+					"delivered", n.name),
 				Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
 			})
 
