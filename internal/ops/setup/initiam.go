@@ -703,8 +703,22 @@ func printControlPlaneSealingIAM(ctx context.Context, env cli.Env, cfg *config.C
 		return fmt.Errorf("write the policy: %w", err)
 	}
 
+	// THE TERRAFORM MODULE TAKES AT MOST maxModuleSealingKeys, which bounds its policy; the
+	// statement printed is whole either way, and retiring previous keys brings it back
+	// within the module.
+	if len(arns) > maxModuleSealingKeys {
+		fmt.Fprintf(env.Stderr, "billet: %d sealing keys in KMS are granted, and the Terraform module's "+
+			"sealing_kms_key_arns takes at most %d: retire the previous keys that wrap nothing (`billet sealing key "+
+			"retire`), or attach this statement to the control plane's role yourself\n", len(arns),
+			maxModuleSealingKeys)
+	}
+
 	return nil
 }
+
+// maxModuleSealingKeys is the most sealing keys the Terraform modules' sealing_kms_key_arns
+// takes (their variables' validation).
+const maxModuleSealingKeys = 16
 
 // printHomesClientIAM prints the homes client role's own policy, for the file system the
 // config names.

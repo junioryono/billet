@@ -2022,7 +2022,8 @@ func TestCheckSaysWhatItDidNotAskAndWhatItCouldNotRead(t *testing.T) {
 	waitedOn := "this host holds every one of the 1 sealing keys values wait on, of the ledger's 2"
 
 	said := checkSays(t, cfg, true)
-	if !strings.Contains(said, idle+", not asked: network probes are skipped") || !strings.Contains(said, waitedOn) ||
+	if !strings.Contains(said, idle+", wraps nothing and is not asked: no value waits on it") ||
+		strings.Contains(said, "network probes are skipped") || !strings.Contains(said, waitedOn) ||
 		strings.Contains(said, "could not be asked") {
 		t.Errorf("check with network probes skipped said:\n%s", said)
 	}

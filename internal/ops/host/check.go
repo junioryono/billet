@@ -1145,9 +1145,14 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 	if skipProbes {
 		for i := range report.Keys {
 			if k := &report.Keys[i]; k.Remote {
-				if app.WaitedOn(k.Key) {
-					unasked++
+				if !app.WaitedOn(k.Key) {
+					fmt.Fprintf(env.Stdout, "secrets  key %s (%s), held in AWS KMS as %s, wraps nothing and is not "+
+						"asked: no value waits on it\n", k.Key.ID, k.Key.State, k.Key.Ref)
+
+					continue
 				}
+
+				unasked++
 
 				fmt.Fprintf(env.Stdout, "secrets  key %s (%s), held in AWS KMS as %s, not asked: network probes are "+
 					"skipped\n", k.Key.ID, k.Key.State, k.Key.Ref)

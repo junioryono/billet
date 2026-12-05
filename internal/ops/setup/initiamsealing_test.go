@@ -2,8 +2,11 @@ package setup
 
 import (
 	"database/sql"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -118,6 +121,21 @@ func TestInitIAMPrintsTheControlPlanesSealingGrantFromItsLedger(t *testing.T) {
 	out, err := sealingGrant(t, path)
 	if err != nil || out != wantGrant(t, sealingKeyA) {
 		t.Fatalf("the grant for one key in KMS is %v:\n%s\nwant:\n%s", err, out, wantGrant(t, sealingKeyA))
+	}
+
+	// ONE STATEMENT, ITS THREE ACTIONS, ON THE KEY ALONE, said here and not only through the
+	// generator the command also calls.
+	var doc struct {
+		Statement []struct {
+			Action   []string `json:"Action"`
+			Resource []string `json:"Resource"`
+		} `json:"Statement"`
+	}
+
+	if err := json.Unmarshal([]byte(out), &doc); err != nil || len(doc.Statement) != 1 ||
+		!slices.Equal(doc.Statement[0].Action, []string{"kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"}) ||
+		!slices.Equal(doc.Statement[0].Resource, []string{sealingKeyA}) {
+		t.Fatalf("the grant is not one statement of the three actions on the key: %v\n%s", err, out)
 	}
 
 	// ROTATED TO A SECOND KEY IN KMS: both are granted until the first is retired, since
@@ -358,5 +376,61 @@ func TestInitIAMSealingGrantTakesNoOtherFlag(t *testing.T) {
 			"takes no other flag") {
 			t.Errorf("--control-plane-sealing beside %s = %v, want a refusal", extra[0], err)
 		}
+	}
+}
+
+// MORE KEYS THAN THE TERRAFORM MODULE TAKES are still granted whole, and the command says
+// the module will refuse them and how to come back within it; at the module's bound it
+// says nothing.
+func TestInitIAMSaysWhenTheSealingGrantOutgrowsTheModule(t *testing.T) {
+	path := controllerConfig(t)
+
+	arn := func(i int) string {
+		return fmt.Sprintf("arn:aws:kms:us-west-2:123456789012:key/%08d-11aa-11aa-11aa-111111111111", i)
+	}
+
+	id := func(i int) string { return fmt.Sprintf("%032x", i+1) }
+
+	grant := func() (string, string, error) {
+		var stdout, stderr strings.Builder
+
+		env := processEnv()
+		env.Stdout, env.Stderr = &stdout, &stderr
+
+		err := Init(t.Context(), env, []string{"iam", "--config", path, "--control-plane-sealing"})
+
+		return stdout.String(), stderr.String(), err
+	}
+
+	withLedger(t, path, func(a *alloc.Allocator, _ *state.DB) {
+		if err := a.RegisterKMSSealingKey(t.Context(), id(0), arn(0), "test"); err != nil {
+			t.Fatalf("RegisterKMSSealingKey: %v", err)
+		}
+
+		// ROTATED FIFTEEN TIMES and never retired: sixteen keys values wait on.
+		for i := 1; i < maxModuleSealingKeys; i++ {
+			if _, err := a.RotateToKMSSealingKey(t.Context(), id(i-1), id(i), arn(i), "test", nil, nil); err != nil {
+				t.Fatalf("RotateToKMSSealingKey: %v", err)
+			}
+		}
+	})
+
+	if out, said, err := grant(); err != nil || said != "" || strings.Count(out, ":key/") != maxModuleSealingKeys {
+		t.Fatalf("a grant of the module's %d keys said %q (%v):\n%s", maxModuleSealingKeys, said, err, out)
+	}
+
+	withLedger(t, path, func(a *alloc.Allocator, _ *state.DB) {
+		last := maxModuleSealingKeys - 1
+		if _, err := a.RotateToKMSSealingKey(t.Context(), id(last), id(last+1), arn(last+1), "test", nil,
+			nil); err != nil {
+			t.Fatalf("RotateToKMSSealingKey: %v", err)
+		}
+	})
+
+	out, said, err := grant()
+	if err != nil || strings.Count(out, ":key/") != maxModuleSealingKeys+1 ||
+		!strings.Contains(said, "17 sealing keys in KMS are granted, and the Terraform module's sealing_kms_key_arns "+
+			"takes at most 16") {
+		t.Fatalf("a grant of 17 keys said %q (%v):\n%s", said, err, out)
 	}
 }
