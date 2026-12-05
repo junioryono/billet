@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+
+	"github.com/junioryono/billet/internal/config"
 )
 
 const (
@@ -54,9 +56,9 @@ type Record struct {
 	DeniedPackets, OutsideResolverPackets, IPv6Packets int64
 	Denied                                             []Denied
 	// Incomplete says these are a lower bound: the resolver did not watch the
-	// guest from its start (it was adopted from an earlier process), an answer
-	// could not be read, more was asked than is kept, or the counters could not
-	// be read as the guest went.
+	// guest from its start (it was adopted from an earlier process), a query or an
+	// answer could not be read, more was asked than is kept, or the counters could
+	// not be read as the guest went.
 	Incomplete bool
 }
 
@@ -82,13 +84,21 @@ func (r *recorder) query() {
 }
 
 // refuse counts a refused query; an empty name is one that could not be read.
+//
+// A REGISTRY'S HOST IS KEPT PAST THE BOUND (#1513), in place of the least asked name that is
+// none: it is the one a build's declaration missed, and a guest that asked for sixty-four other
+// names first would otherwise hide it. Every guest's record keeps it so, a job's and a
+// workspace's too, whose report is a lower bound past the bound either way.
 func (r *recorder) refuse(name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	r.rec.RefusedQueries++
 
+	// A REFUSAL THAT NAMES NOTHING LEAVES THE NAMES A LOWER BOUND.
 	if name == "" {
+		r.rec.Incomplete = true
+
 		return
 	}
 
@@ -99,6 +109,30 @@ func (r *recorder) refuse(name string) {
 	}
 
 	r.rec.Incomplete = true
+
+	if _, registry := config.RegistryOf(name); !registry {
+		return
+	}
+
+	// THE LEAST ASKED NAME THAT IS NO REGISTRY'S, the last in the record's own order.
+	var evict string
+
+	var fewest int64
+
+	for kept, n := range r.refused {
+		if _, registry := config.RegistryOf(kept); registry {
+			continue
+		}
+
+		if evict == "" || n < fewest || (n == fewest && kept > evict) {
+			evict, fewest = kept, n
+		}
+	}
+
+	if evict != "" {
+		delete(r.refused, evict)
+		r.refused[name] = 1
+	}
 }
 
 func (r *recorder) incomplete() {
@@ -148,23 +182,39 @@ func (r *recorder) freeze(c counts) Record {
 		out.Names[addr] = slices.Clone(names)
 	}
 
-	out.Refused = make([]Refused, 0, len(r.refused))
+	out.Refused = r.refusedLocked()
+
+	out.DeniedPackets, out.OutsideResolverPackets = c.denied, c.outside
+	out.IPv6Packets, out.Denied = c.ipv6, c.destinations
+	out.Incomplete = out.Incomplete || c.unread
+
+	return out
+}
+
+// refusedNow is the names refused so far, most asked first, and whether the record is a
+// lower bound, read while its guest runs.
+func (r *recorder) refusedNow() ([]Refused, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.refusedLocked(), r.rec.Incomplete
+}
+
+// refusedLocked is the names refused, most asked first; r.mu is held.
+func (r *recorder) refusedLocked() []Refused {
+	out := make([]Refused, 0, len(r.refused))
 	for name, n := range r.refused {
-		out.Refused = append(out.Refused, Refused{Name: name, Count: n})
+		out = append(out, Refused{Name: name, Count: n})
 	}
 
 	// THE ORDER IS TOTAL, so one set of counts always reads the same.
-	slices.SortFunc(out.Refused, func(x, y Refused) int {
+	slices.SortFunc(out, func(x, y Refused) int {
 		if c := cmp.Compare(y.Count, x.Count); c != 0 {
 			return c
 		}
 
 		return cmp.Compare(x.Name, y.Name)
 	})
-
-	out.DeniedPackets, out.OutsideResolverPackets = c.denied, c.outside
-	out.IPv6Packets, out.Denied = c.ipv6, c.destinations
-	out.Incomplete = out.Incomplete || c.unread
 
 	return out
 }

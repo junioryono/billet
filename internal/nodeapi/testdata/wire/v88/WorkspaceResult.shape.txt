@@ -1,0 +1,133 @@
+WorkspaceResult.hold tag omitempty
+WorkspaceResult.hold pointer
+WorkspaceResult.hold.state string
+WorkspaceResult.hold.reason tag omitempty
+WorkspaceResult.hold.reason string
+WorkspaceResult.hold.commit tag omitempty
+WorkspaceResult.hold.commit string
+WorkspaceResult.hold.digest tag omitempty
+WorkspaceResult.hold.digest string
+WorkspaceResult.hold.token_held tag omitempty
+WorkspaceResult.hold.token_held bool
+WorkspaceResult.hold.tokens tag omitempty
+WorkspaceResult.hold.tokens slice
+WorkspaceResult.hold.tokens[].fingerprint string
+WorkspaceResult.hold.tokens[].expires_at time
+WorkspaceResult.hold.refused tag omitempty
+WorkspaceResult.hold.refused slice
+WorkspaceResult.hold.refused[] string
+WorkspaceResult.hold.refused_incomplete tag omitempty
+WorkspaceResult.hold.refused_incomplete bool
+WorkspaceResult.stopped tag omitempty
+WorkspaceResult.stopped bool
+WorkspaceResult.nothing_started tag omitempty
+WorkspaceResult.nothing_started bool
+WorkspaceResult.not_attempted tag omitempty
+WorkspaceResult.not_attempted bool
+WorkspaceResult.aborted tag omitempty
+WorkspaceResult.aborted bool
+WorkspaceResult.absent tag omitempty
+WorkspaceResult.absent bool
+WorkspaceResult.found tag omitempty
+WorkspaceResult.found bool
+WorkspaceResult.running tag omitempty
+WorkspaceResult.running bool
+WorkspaceResult.evidence tag omitempty
+WorkspaceResult.evidence pointer
+WorkspaceResult.evidence.deployment string
+WorkspaceResult.evidence.builder string
+WorkspaceResult.evidence.scope string
+WorkspaceResult.evidence.disk string
+WorkspaceResult.evidence.fingerprint string
+WorkspaceResult.evidence.record string
+WorkspaceResult.evidence.state string
+WorkspaceResult.evidence.memory string
+WorkspaceResult.golden_components tag omitempty
+WorkspaceResult.golden_components pointer
+WorkspaceResult.golden_components slice
+WorkspaceResult.golden_components[] string
+WorkspaceResult.generation tag omitempty
+WorkspaceResult.generation pointer
+WorkspaceResult.generation.workspace string
+WorkspaceResult.generation.generation string
+WorkspaceResult.generation.source string
+WorkspaceResult.generation.fingerprint string
+WorkspaceResult.generation.record string
+WorkspaceResult.generation.state string
+WorkspaceResult.generation.memory string
+WorkspaceResult.generation.system_snap string
+WorkspaceResult.generation.volume_snap string
+WorkspaceResult.view_snap tag omitempty
+WorkspaceResult.view_snap string
+WorkspaceResult.fingerprint tag omitempty
+WorkspaceResult.fingerprint string
+WorkspaceResult.disks tag omitempty
+WorkspaceResult.disks slice
+WorkspaceResult.disks[].builder string
+WorkspaceResult.disks[].deployment tag omitempty
+WorkspaceResult.disks[].deployment string
+WorkspaceResult.disks[].snapshot tag omitempty
+WorkspaceResult.disks[].snapshot string
+WorkspaceResult.disks[].scope tag omitempty
+WorkspaceResult.disks[].scope string
+WorkspaceResult.disks[].shared tag omitempty
+WorkspaceResult.disks[].shared bool
+WorkspaceResult.reclaimed tag omitempty
+WorkspaceResult.reclaimed slice
+WorkspaceResult.reclaimed[] string
+WorkspaceResult.browser tag omitempty
+WorkspaceResult.browser pointer
+WorkspaceResult.browser.launch string
+WorkspaceResult.browser.product string
+WorkspaceResult.browser.identity string
+WorkspaceResult.browser.restore_ms tag omitempty
+WorkspaceResult.browser.restore_ms int64
+WorkspaceResult.browser.start_ms tag omitempty
+WorkspaceResult.browser.start_ms int64
+WorkspaceResult.saved tag omitempty
+WorkspaceResult.saved pointer
+WorkspaceResult.saved.profile tag omitempty
+WorkspaceResult.saved.profile pointer
+WorkspaceResult.saved.profile.size int64
+WorkspaceResult.saved.profile.digest string
+WorkspaceResult.saved.nothing_kept tag omitempty
+WorkspaceResult.saved.nothing_kept bool
+WorkspaceResult.profile_absent tag omitempty
+WorkspaceResult.profile_absent bool
+WorkspaceResult.secrets_not_received tag omitempty
+WorkspaceResult.secrets_not_received bool
+WorkspaceResult.secrets_held tag omitempty
+WorkspaceResult.secrets_held pointer
+WorkspaceResult.secrets_held.epoch int64
+WorkspaceResult.secrets_held.sequence int64
+WorkspaceResult.token_unsupported tag omitempty
+WorkspaceResult.token_unsupported bool
+WorkspaceResult.checkout_unsaved tag omitempty
+WorkspaceResult.checkout_unsaved bool
+WorkspaceResult.checkout_unread tag omitempty
+WorkspaceResult.checkout_unread bool
+WorkspaceResult.clone tag omitempty
+WorkspaceResult.clone pointer
+WorkspaceResult.clone.state string
+WorkspaceResult.clone.reason tag omitempty
+WorkspaceResult.clone.reason string
+WorkspaceResult.clone.commit tag omitempty
+WorkspaceResult.clone.commit string
+WorkspaceResult.clone.golden_predates tag omitempty
+WorkspaceResult.clone.golden_predates bool
+WorkspaceResult.clone.not_asked tag omitempty
+WorkspaceResult.clone.not_asked bool
+WorkspaceResult.probes tag omitempty
+WorkspaceResult.probes slice
+WorkspaceResult.probes[].target string
+WorkspaceResult.probes[].outcome string
+WorkspaceResult.fork_refused tag omitempty
+WorkspaceResult.fork_refused string
+WorkspaceResult.home_unsettled tag omitempty
+WorkspaceResult.home_unsettled string
+WorkspaceResult.home_settled tag omitempty
+WorkspaceResult.home_settled bool
+WorkspaceResult.agent_restarted tag omitempty
+WorkspaceResult.agent_restarted bool
+WorkspaceResult.agent_not_restarted tag omitempty
+WorkspaceResult.agent_not_restarted bool

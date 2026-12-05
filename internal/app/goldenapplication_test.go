@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -42,6 +43,8 @@ type buildAccess struct {
 	revokeFails bool
 	mintErr     error
 	tokens      map[string]github.RepositoryToken
+	// body is what a bearer holds after its prefix, "build" for none.
+	body string
 }
 
 func (b *buildAccess) MintBuildToken(_ context.Context, repository string) (github.RepositoryToken, error) {
@@ -58,7 +61,12 @@ func (b *buildAccess) MintBuildToken(_ context.Context, repository string) (gith
 		id = 7777
 	}
 
-	bearer := fmt.Sprintf("ghs_build-%d", b.minted)
+	body := b.body
+	if body == "" {
+		body = "build"
+	}
+
+	bearer := fmt.Sprintf("ghs_%s-%d", body, b.minted)
 	*b.events = append(*b.events, "mint "+bearer)
 
 	tok := github.NewRepositoryToken(bearer, b.now().Add(time.Hour), id, repository)
@@ -331,7 +339,7 @@ func TestAnApplicationsBuildIsCapturedOnlyClearingItsTokens(t *testing.T) {
 	h.launchAndHear(t)
 
 	launch := h.lastAsked(nodeapi.CommandGoldenBuild)
-	if launch == nil || launch.Application == nil || *launch.Application != (nodeapi.GoldenApplication{
+	if launch == nil || launch.Application == nil || !reflect.DeepEqual(*launch.Application, nodeapi.GoldenApplication{
 		Declaration: g.Application, Commit: appBuildCommit, Digest: appBuildDigest, Repository: "acme/web",
 		RepositoryID: 7777,
 	}) || len(launch.Deliveries) != 0 {
