@@ -650,7 +650,7 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	// records is ever one a settle took for ended.
 	// ONLY A START QUEUED AT THE GUEST'S BOOT OWES WHAT IT IS HELD BACK FROM: an owner's start held
 	// back is answered not started, and an idle settle's marker is never made to owe it.
-	until, held, err := guestcheckout.HoldStart(settledMarker, time.Now, *restart == "" && !ticket.Owner)
+	until, held, err := holdStart(settledMarker, time.Now, *restart == "" && !ticket.Owner)
 	if err != nil {
 		return fmt.Errorf("billet guest agent start: whether the home was settled for a stop: %w", err)
 	}
@@ -1360,7 +1360,7 @@ func endedBySettle(ctx context.Context, marker string) bool {
 		return false
 	}
 
-	held, _, err := guestcheckout.SettleOf(marker, time.Now())
+	held, _, err := settleOf(marker, time.Now())
 
 	return err == nil && held
 }

@@ -1,131 +1,98 @@
 package guest
 
 import (
-	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
-	"runtime"
-	"sync/atomic"
+	"strings"
 	"syscall"
 	"testing"
-	"testing/synctest"
 	"time"
 )
 
-// noForks holds, from the start of the synctest bubble t is to its end, every child process
-// from being started: the first call of every bubble of this package's.
+// THIS PACKAGE'S TESTS READ AND HOLD THE SETTLE'S MARKER WITH NO CHILD PROCESS STARTED
+// MEANWHILE: settleOf and holdStart are wrapped for the test binary in syscall.ForkLock's read
+// lock, which every os/exec start holds for writing across its fork.
 //
-// UNDER syscall.ForkLock's read lock, which os/exec's start holds for writing across its
-// fork: a child copies every descriptor open when it is forked, and keeps it until it execs,
-// so a fork by another parallel test while the bubble holds a settle marker's lock open would
-// keep that flock held. The marker's lock waits for it within a bound of the bubble's clock,
-// which passes in no real time at all while the bubble sleeps between its polls, so the
-// bubble's step finds a settle it cannot read and judges nothing: with the lock held by
-// another descriptor, TestAnAgentThatLeftAProcessRunningIsSeenToEnd's timeline reloaded
-// nothing, its bubble ran 13.7 ms of real time (main's CI failed it, 2026-12-05). No fork
-// happens while this is held, so nothing the bubble opens reaches a child. Nothing a bubble
-// runs may start a process, which would wait on this lock for ever: the package hangs until
-// its -timeout rather than failing.
-func noForks(t *testing.T) {
-	t.Helper()
+// A child copies every descriptor open when it is forked and keeps it until it execs, so a
+// fork by a parallel test while the marker's lock is open would keep that flock held. The
+// marker's lock waits for it within a bound of the clock it is given, and in a synctest bubble
+// that bound passes in no real time at all while the bubble sleeps between polls: the
+// supervisor's step then finds a settle it cannot read and judges nothing. With the lock held
+// by another descriptor, TestAnAgentThatLeftAProcessRunningIsSeenToEnd's timeline reloaded
+// nothing, its bubble having run 13.7 ms of real time (main's CI failed it, 2026-12-05).
+//
+// HELD FOR THE CALL ALONE, while the lock's descriptor is open, never a bubble's life: held for
+// each bubble's life, as long as its records' fsyncs took, it held back the start of
+// TestACommandTheStackRunsEndsAtItsBound past its 300 ms in race runs of the package on the
+// shared Linux host, where main's did not.
+func init() {
+	settle, hold := settleOf, holdStart
 
-	syscall.ForkLock.RLock()
-	t.Cleanup(syscall.ForkLock.RUnlock)
+	settleOf = func(path string, now time.Time) (bool, bool, error) {
+		syscall.ForkLock.RLock()
+		defer syscall.ForkLock.RUnlock()
+
+		return settle(path, now)
+	}
+
+	holdStart = func(path string, now func() time.Time, owe bool) (time.Time, bool, error) {
+		syscall.ForkLock.RLock()
+		defer syscall.ForkLock.RUnlock()
+
+		return hold(path, now, owe)
+	}
 }
 
-// A BUBBLE THAT HOLDS FORKS BACK KEEPS A PROCESS'S START OUT UNTIL IT ENDS: a start begun while
-// the bubble holds them returns only once the bubble has let go, where without the hold it
-// returns while the bubble still runs.
+// THE TEST BINARY'S READ OF THE MARKER WAITS FOR A FORK UNDER WAY: with the fork lock held for
+// writing, as a start holds it until its child execs, a read begun meanwhile returns only once
+// it is let go.
 //
-// NOT PARALLEL: the hold lasts as long as the bubble spins, which would hold back every start
-// of a parallel test meanwhile, and a start under a bound of real time
-// (TestACommandTheStackRunsEndsAtItsBound's 300 ms) can run out before its child execs. A test
-// that is not parallel runs before any parallel one is let go.
-func TestABubbleHoldsAStartBackUntilItEnds(t *testing.T) {
-	var attempted, returned, released atomic.Bool
+// NOT PARALLEL: the fork lock it holds for writing holds back every start of the binary.
+func TestTheMarkerIsReadWithNoForkUnderWay(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "agent-settled")
 
-	held := make(chan struct{})
-	outcome := make(chan error, 1)
+	syscall.ForkLock.Lock()
+
+	read := make(chan error, 1)
 
 	go func() {
-		<-held
-		attempted.Store(true)
-
-		cmd := exec.CommandContext(t.Context(), "true")
-		err := cmd.Start()
-
-		// WHETHER THE BUBBLE HAD LET GO, read the moment the start returned.
-		early := !released.Load()
-
-		returned.Store(true)
-
-		if err == nil {
-			err = cmd.Wait()
-		}
-
-		if err == nil && early {
-			err = errors.New("the process was started while the bubble held forks back")
-		}
-
-		outcome <- err
+		_, _, err := settleOf(marker, time.Now())
+		read <- err
 	}()
 
-	synctest.Test(t, func(t *testing.T) {
-		noForks(t)
+	select {
+	case err := <-read:
+		syscall.ForkLock.Unlock()
+		t.Fatalf("the marker was read while a fork was under way (%v)", err)
+	case <-time.After(200 * time.Millisecond):
+	}
 
-		// SAID BEFORE THE HOLD ENDS: cleanups run last registered first.
-		t.Cleanup(func() { released.Store(true) })
-
-		close(held)
-
-		// THE START BEGUN, THEN LONG ENOUGH FOR AN UNHELD ONE TO RETURN: a bound of real work, since
-		// the bubble's clock does not pass while it runs.
-		for i := 0; i < 1_000_000 && !returned.Load(); i++ {
-			if !attempted.Load() {
-				i = 0
-			}
-
-			runtime.Gosched()
-		}
-	})
+	syscall.ForkLock.Unlock()
 
 	select {
-	case err := <-outcome:
+	case err := <-read:
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("the marker could not be read once no fork was under way: %v", err)
 		}
 	case <-time.After(time.Minute):
-		t.Fatal("the process's start never returned once the bubble let go")
+		t.Fatal("the marker's read never returned once no fork was under way")
 	}
 }
 
-// bubbleBegins is a bubble's start whose first call is noForks.
-var bubbleBegins = regexp.MustCompile(`synctest\.Test\(t, func\(t \*testing\.T\) \{\n\s*noForks\(t\)\n`)
-
-// bubbleCalls is every way a bubble is begun, and aliasedSynctest an import of synctest under
-// another name, whose bubbles the scan would not see.
-var (
-	bubbleCalls     = regexp.MustCompile(`synctest\.(Test|Run)\(`)
-	aliasedSynctest = regexp.MustCompile(`(?m)^\s*(\w+|\.)\s+"testing/synctest"`)
-)
-
-// EVERY BUBBLE OF THIS PACKAGE'S HOLDS EVERY CHILD BACK: a bubble that did not would run one a
-// parallel test's fork could hold a lock against.
-func TestEveryBubbleHoldsForksBack(t *testing.T) {
+// EVERY HOLD OF THE MARKER OF THIS PACKAGE'S IS THE SEAM'S: a call of guestcheckout's that
+// takes the marker's lock anywhere else would be read with forks under way in its tests.
+func TestEveryHoldOfTheMarkerIsTheSeams(t *testing.T) {
 	t.Parallel()
 
-	files, err := filepath.Glob("*_test.go")
+	files, err := filepath.Glob("*.go")
 	if err != nil || len(files) == 0 {
-		t.Fatalf("this package's tests were not found (%v)", err)
+		t.Fatalf("this package's files were not found (%v)", err)
 	}
 
-	bubbles := 0
+	seen := 0
 
 	for _, name := range files {
-		// THIS FILE NAMES THE CALLS IT LOOKS FOR, and its one bubble is the hold's own proof.
-		if name == "forksafe_test.go" {
+		if strings.HasSuffix(name, "_test.go") {
 			continue
 		}
 
@@ -134,23 +101,25 @@ func TestEveryBubbleHoldsForksBack(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		for _, m := range aliasedSynctest.FindAllSubmatch(raw, -1) {
-			if string(m[1]) != "import" {
-				t.Errorf("%s imports testing/synctest as %s, whose bubbles this scan cannot see", name, m[1])
+		for _, call := range []string{"guestcheckout.SettleOf", "guestcheckout.HoldStart",
+			"guestcheckout.MarkStartOwed"} {
+			n := strings.Count(string(raw), call)
+			seen += n
+
+			// THE SEAM'S OWN DEFINITION names each once, in agentsupervise.go.
+			if name == "agentsupervise.go" && call != "guestcheckout.MarkStartOwed" {
+				n--
+			}
+
+			if n != 0 {
+				t.Errorf("%s takes the settle's marker through %s, not this package's seam", name, call)
 			}
 		}
-
-		all, held := len(bubbleCalls.FindAllIndex(raw, -1)), len(bubbleBegins.FindAllIndex(raw, -1))
-		if held != all {
-			t.Errorf("%s runs %d bubble(s), %d of which begin with noForks(t)", name, all, held)
-		}
-
-		bubbles += held
 	}
 
-	// THE SCAN SEES THE BUBBLES IT GUARDS, so a renamed call is not a guard that passes empty.
-	if bubbles == 0 {
-		t.Error("no bubble was found beginning with noForks(t)")
+	// THE SCAN SEES THE SEAM IT GUARDS, so a renamed one is not a guard that passes empty.
+	if seen < 2 {
+		t.Errorf("the seam's own definitions were not found (%d of 2)", seen)
 	}
 }
 
