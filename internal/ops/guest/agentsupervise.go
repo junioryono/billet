@@ -541,10 +541,10 @@ func (s *agentSupervisor) judge(ctx context.Context, attempt string) {
 // transitional are the states systemd moves a unit through: asked again, never judged.
 var transitional = map[string]bool{"activating": true, "deactivating": true, "reloading": true, "refreshing": true}
 
-// settleOf and holdStart are guestcheckout.SettleOf and guestcheckout.HoldStart, the only calls
-// of this package's that take the settle's marker's lock: every one of its reads and holds of
-// the marker goes through them, which its tests take with no child process started meanwhile
-// (forksafe_test.go).
+// settleOf and holdStart are guestcheckout.SettleOf and guestcheckout.HoldStart, this package's
+// only calls that take the settle's marker's lock (checkout serve's guestcheckout.SystemdAgent
+// takes it within guestcheckout): every read and hold of the marker here goes through them,
+// which its tests take with no child process started meanwhile (forksafe_test.go).
 var (
 	settleOf  = guestcheckout.SettleOf
 	holdStart = guestcheckout.HoldStart

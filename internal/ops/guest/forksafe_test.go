@@ -1,9 +1,12 @@
 package guest
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -25,10 +28,17 @@ import (
 // each bubble's life, as long as its records' fsyncs took, it held back the start of
 // TestACommandTheStackRunsEndsAtItsBound past its 300 ms in race runs of the package on the
 // shared Linux host, where main's did not.
+//
+// ONE WRAPPED CALL AT A TIME (markerCalls, taken before the read lock): two at once on one
+// marker would leave one polling the other's flock with the read lock held, and in a bubble
+// whose clock waits on a goroutine blocked behind a fork's pending write lock, never waking.
 func init() {
 	settle, hold := settleOf, holdStart
 
 	settleOf = func(path string, now time.Time) (bool, bool, error) {
+		markerCalls.Lock()
+		defer markerCalls.Unlock()
+
 		syscall.ForkLock.RLock()
 		defer syscall.ForkLock.RUnlock()
 
@@ -36,6 +46,9 @@ func init() {
 	}
 
 	holdStart = func(path string, now func() time.Time, owe bool) (time.Time, bool, error) {
+		markerCalls.Lock()
+		defer markerCalls.Unlock()
+
 		syscall.ForkLock.RLock()
 		defer syscall.ForkLock.RUnlock()
 
@@ -43,44 +56,74 @@ func init() {
 	}
 }
 
-// THE TEST BINARY'S READ OF THE MARKER WAITS FOR A FORK UNDER WAY: with the fork lock held for
-// writing, as a start holds it until its child execs, a read begun meanwhile returns only once
-// it is let go.
+// markerCalls is held by one wrapped call of the marker's at a time.
+var markerCalls sync.Mutex
+
+// THE TEST BINARY'S READS AND HOLDS OF THE MARKER WAIT FOR A FORK UNDER WAY: with the fork lock
+// held for writing, as a start holds it across its fork, a call begun meanwhile opens nothing of
+// the marker's (its lock file is not even made) and returns only once it is let go.
 //
 // NOT PARALLEL: the fork lock it holds for writing holds back every start of the binary.
 func TestTheMarkerIsReadWithNoForkUnderWay(t *testing.T) {
-	marker := filepath.Join(t.TempDir(), "agent-settled")
+	for name, call := range map[string]func(marker string) error{
+		"settleOf": func(marker string) error {
+			_, _, err := settleOf(marker, time.Now())
 
-	syscall.ForkLock.Lock()
+			return err
+		},
+		"holdStart": func(marker string) error {
+			_, _, err := holdStart(marker, time.Now, false)
 
-	read := make(chan error, 1)
+			return err
+		},
+	} {
+		marker := filepath.Join(t.TempDir(), "agent-settled")
 
-	go func() {
-		_, _, err := settleOf(marker, time.Now())
-		read <- err
-	}()
+		syscall.ForkLock.Lock()
 
-	select {
-	case err := <-read:
-		syscall.ForkLock.Unlock()
-		t.Fatalf("the marker was read while a fork was under way (%v)", err)
-	case <-time.After(200 * time.Millisecond):
-	}
+		done := make(chan error, 1)
 
-	syscall.ForkLock.Unlock()
+		go func() { done <- call(marker) }()
 
-	select {
-	case err := <-read:
-		if err != nil {
-			t.Fatalf("the marker could not be read once no fork was under way: %v", err)
+		select {
+		case err := <-done:
+			syscall.ForkLock.Unlock()
+			t.Fatalf("%s returned while a fork was under way (%v)", name, err)
+		case <-time.After(200 * time.Millisecond):
 		}
-	case <-time.After(time.Minute):
-		t.Fatal("the marker's read never returned once no fork was under way")
+
+		// NOTHING OPENED MEANWHILE: the marker's lock is made by its first open.
+		_, statErr := os.Stat(marker + ".lock")
+
+		syscall.ForkLock.Unlock()
+
+		if !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("%s opened the marker's lock while a fork was under way (%v)", name, statErr)
+		}
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s failed once no fork was under way: %v", name, err)
+			}
+		case <-time.After(time.Minute):
+			t.Fatalf("%s never returned once no fork was under way", name)
+		}
 	}
 }
 
-// EVERY HOLD OF THE MARKER OF THIS PACKAGE'S IS THE SEAM'S: a call of guestcheckout's that
-// takes the marker's lock anywhere else would be read with forks under way in its tests.
+var (
+	// markerCallsRe is any reference to a guestcheckout function that takes the marker's lock,
+	// by whatever name guestcheckout is imported as, called or taken as a value.
+	markerCallsRe = regexp.MustCompile(`\.(SettleOf|HoldStart|MarkStartOwed)\b`)
+	// seamDefinitions are the seam's own two lines, the only references allowed.
+	seamDefinitions = regexp.MustCompile(`(?m)^\t(settleOf\s+= guestcheckout\.SettleOf|holdStart\s+= guestcheckout\.HoldStart)$`)
+)
+
+// EVERY HOLD OF THE MARKER OF THIS PACKAGE'S IS THE SEAM'S: a reference to a guestcheckout
+// function that takes the marker's lock anywhere else would be called with forks under way in
+// its tests. checkout serve's guestcheckout.SystemdAgent takes it within guestcheckout, which no
+// test of this package runs.
 func TestEveryHoldOfTheMarkerIsTheSeams(t *testing.T) {
 	t.Parallel()
 
@@ -88,6 +131,8 @@ func TestEveryHoldOfTheMarkerIsTheSeams(t *testing.T) {
 	if err != nil || len(files) == 0 {
 		t.Fatalf("this package's files were not found (%v)", err)
 	}
+
+	defined := 0
 
 	for _, name := range files {
 		if strings.HasSuffix(name, "_test.go") {
@@ -99,26 +144,24 @@ func TestEveryHoldOfTheMarkerIsTheSeams(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// A CALL, the name followed by its arguments: the seam's definition and its comment name
-		// each without calling it.
-		for _, call := range []string{"guestcheckout.SettleOf(", "guestcheckout.HoldStart(",
-			"guestcheckout.MarkStartOwed("} {
-			if strings.Contains(string(raw), call) {
-				t.Errorf("%s takes the settle's marker through %s), not this package's seam", name, call)
+		defined += len(seamDefinitions.FindAll(raw, -1))
+
+		for line := range strings.Lines(seamDefinitions.ReplaceAllString(string(raw), "")) {
+			// A COMMENT NAMES THEM, and calls nothing.
+			if strings.HasPrefix(strings.TrimSpace(line), "//") {
+				continue
+			}
+
+			if m := markerCallsRe.FindString(line); m != "" {
+				t.Errorf("%s takes the settle's marker through %s, not this package's seam: %s", name,
+					strings.TrimPrefix(m, "."), strings.TrimSpace(line))
 			}
 		}
 	}
 
 	// THE SEAM IS THERE, so a renamed one is not a guard that passes empty.
-	raw, err := os.ReadFile("agentsupervise.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, def := range []string{"settleOf  = guestcheckout.SettleOf\n", "holdStart = guestcheckout.HoldStart\n"} {
-		if !strings.Contains(string(raw), def) {
-			t.Errorf("agentsupervise.go does not define the seam %q", strings.TrimSpace(def))
-		}
+	if defined != 2 {
+		t.Errorf("the package defines %d of the seam's 2 lines (settleOf, holdStart)", defined)
 	}
 }
 
