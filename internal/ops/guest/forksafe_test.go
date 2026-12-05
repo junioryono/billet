@@ -38,9 +38,12 @@ func noForks(t *testing.T) {
 // A BUBBLE THAT HOLDS FORKS BACK KEEPS A PROCESS'S START OUT UNTIL IT ENDS: a start begun while
 // the bubble holds them returns only once the bubble has let go, where without the hold it
 // returns while the bubble still runs.
+//
+// NOT PARALLEL: the hold lasts as long as the bubble spins, which would hold back every start
+// of a parallel test meanwhile, and a start under a bound of real time
+// (TestACommandTheStackRunsEndsAtItsBound's 300 ms) can run out before its child execs. A test
+// that is not parallel runs before any parallel one is let go.
 func TestABubbleHoldsAStartBackUntilItEnds(t *testing.T) {
-	t.Parallel()
-
 	var attempted, returned, released atomic.Bool
 
 	held := make(chan struct{})
@@ -50,7 +53,7 @@ func TestABubbleHoldsAStartBackUntilItEnds(t *testing.T) {
 		<-held
 		attempted.Store(true)
 
-		cmd := exec.Command("true")
+		cmd := exec.CommandContext(t.Context(), "true")
 		err := cmd.Start()
 
 		// WHETHER THE BUBBLE HAD LET GO, read the moment the start returned.
