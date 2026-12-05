@@ -2,6 +2,7 @@ package egress
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -84,11 +85,12 @@ func TestARefusalPastTheBoundIsALowerBoundThatKeepsARegistrysHost(t *testing.T) 
 		}
 	}
 
-	// EVERY KEPT NAME ASKED TWICE BUT THE LAST, which is the least asked.
+	// EVERY KEPT NAME ASKED TWICE BUT THE LAST TWO, the least asked, of which the later in the
+	// record's order is the one evicted.
 	for i := range MaxRefusedNames {
 		ask(fmt.Sprintf("n%02d.example.", i))
 
-		if i < MaxRefusedNames-1 {
+		if i < MaxRefusedNames-2 {
 			ask(fmt.Sprintf("n%02d.example.", i))
 		}
 	}
@@ -112,6 +114,8 @@ func TestARefusalPastTheBoundIsALowerBoundThatKeepsARegistrysHost(t *testing.T) 
 	switch {
 	case !kept["production.cloudfront.docker.com"]:
 		t.Error("a registry's host asked past the bound was not kept")
+	case !kept[fmt.Sprintf("n%02d.example", MaxRefusedNames-2)]:
+		t.Error("of two names asked as little, the earlier in the record's order was evicted")
 	case kept[last]:
 		t.Errorf("%s, the least asked, was kept in place of the registry's host", last)
 	case kept["past-the-bound.example"]:
@@ -122,7 +126,11 @@ func TestARefusalPastTheBoundIsALowerBoundThatKeepsARegistrysHost(t *testing.T) 
 
 	h.Detach(t.Context(), guestKey)
 
-	if _, incomplete, ok := h.Refused(guestKey); !ok || !incomplete {
-		t.Errorf("after its detach, Refused says incomplete %v, %v; want the kept record's lower bound", incomplete, ok)
+	after, incomplete, ok := h.Refused(guestKey)
+	if !ok || !incomplete || !slices.ContainsFunc(after, func(r Refused) bool {
+		return r.Name == "production.cloudfront.docker.com"
+	}) {
+		t.Errorf("after its detach, Refused says %d names, incomplete %v, %v; want the kept record's lower bound "+
+			"with the registry's host", len(after), incomplete, ok)
 	}
 }

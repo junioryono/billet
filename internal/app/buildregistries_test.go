@@ -7,7 +7,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/goldenspec"
@@ -67,7 +69,8 @@ func TestABuildNamingRegistriesIsLaunchedOnlyWhereTheyAreReached(t *testing.T) {
 
 	unplaced := newAppBuildOver(t, nodeapi.VersionBuildRegistries-1, dockerHubCeiling())
 
-	if _, _, err := unplaced.a.RequestGoldenBuild(t.Context(), declaringDockerHub(t)); !errors.Is(err, alloc.ErrNoCapacity) {
+	if _, _, err := unplaced.a.RequestGoldenBuild(t.Context(), declaringDockerHub(t)); !errors.Is(err, alloc.ErrNoCapacity) ||
+		!strings.Contains(err.Error(), "no host that builds goldens at wire 87 or newer has") {
 		t.Errorf("a build naming registries with only a host below their wire: RequestGoldenBuild = %v, want "+
 			"no capacity", err)
 	}
@@ -182,7 +185,7 @@ func TestABuildNamingRegistriesIsSentOnlyAtTheirWire(t *testing.T) {
 	docker, _ := config.RegistryHosts(config.RegistryDockerHub)
 
 	launch := h.lastAsked(nodeapi.CommandGoldenBuild)
-	if launch == nil || launch.Application == nil || !slices.Equal(launch.Application.RegistryHosts, docker) {
+	if launch == nil || launch.Application == nil || !slices.Equal(launch.Application.BuildHosts, docker) {
 		t.Fatalf("the build was launched as %+v, want it carrying Docker Hub's hosts", launch)
 	}
 
@@ -214,7 +217,7 @@ func TestABuildNamingRegistriesIsSentOnlyAtTheirWire(t *testing.T) {
 	}
 
 	if poll := h.lastAsked(nodeapi.CommandGoldenHeld); poll == nil || poll.Application == nil ||
-		len(poll.Application.RegistryHosts) != 0 {
+		len(poll.Application.BuildHosts) != 0 {
 		t.Errorf("a poll carried %+v, and only a launch carries the registries' hosts", poll)
 	}
 }
@@ -295,7 +298,7 @@ func TestAnUnfitBuildsFailureNamesNoTokenAndFitsTheLedger(t *testing.T) {
 
 	got := h.golden(t, g.ID)
 	if got.State != workspace.GoldenFailed || strings.Contains(strings.ToLower(got.Detail), strings.ToLower(bearer)) ||
-		got.Detail != "its guest refused at its hold: build; its build's resolver refused a.example, and perhaps more" {
+		got.Detail != "its guest refused at its hold: build; its build's resolver refused a.example; and 1 more" {
 		t.Errorf("the golden is %s (%q), want it failed naming no token", got.State, got.Detail)
 	}
 
@@ -316,5 +319,101 @@ func TestAnUnfitBuildsFailureNamesNoTokenAndFitsTheLedger(t *testing.T) {
 	if want := "its guest refused at its hold: build; its build's resolver refused " + long[0] +
 		"; and 7 more, at least"; got.Detail != want {
 		t.Errorf("eight long names: the golden says %q, want %q", got.Detail, want)
+	}
+}
+
+// AFTER A FAILOVER, A TOKEN THIS CONTROLLER DID NOT MINT WAS HANDED TO THE BUILD, and nothing
+// here can match its bearer: the failure names a registry's host and counts every other name.
+func TestAnUnfitBuildHandedAnotherControllersTokenNamesOnlyRegistries(t *testing.T) {
+	t.Parallel()
+
+	h := newAppBuild(t, nodeapi.Version)
+	g, _ := h.request(t)
+
+	h.launchAndHear(t)
+
+	other := nodeapi.PushedToken{Fingerprint: agentauth.TokenFingerprint("ghs_ANOTHERCONTROLLERS"),
+		ExpiresAt: time.Now().Add(time.Hour).Truncate(time.Second).UTC()}
+
+	h.holdAnswers(&nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitBuild, TokenHeld: true,
+		Tokens:  []nodeapi.PushedToken{other},
+		Refused: []string{"anothercontrollers.attacker.example", "production.cloudfront.docker.com"}})
+	h.pass(t)
+
+	const want = "its guest refused at its hold: build; its build's resolver refused production.cloudfront.docker.com " +
+		"(build.registries' docker-hub reaches it); and 1 more"
+
+	if got := h.golden(t, g.ID); got.State != workspace.GoldenFailed || got.Detail != want {
+		t.Errorf("the golden is %s (%q), want failed saying %q", got.State, got.Detail, want)
+	}
+}
+
+// WHERE THE OPERATOR DENIES A NETWORK, A CEILING ADDING THE PACKAGE MANAGERS' HOSTS COVERS NO
+// BUILD'S REGISTRY AT ITS LAUNCH (#1513): a deny list added since its admission fails it,
+// since a build's guest is on its node's bridge, where the deny list does not reach.
+func TestADenyListTakesThePackageManagersCoverAwayAtLaunch(t *testing.T) {
+	t.Parallel()
+
+	on := true
+	cfg := &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}, Level: config.EgressLimited,
+			PackageManagers: &on}}
+	h := newAppBuildOver(t, nodeapi.Version, cfg)
+	g := h.requestDeclaringDockerHub(t)
+
+	cfg.Network.Deny = []string{"203.0.113.7/32"}
+
+	h.pass(t)
+
+	if got := h.golden(t, g.ID); got.State != workspace.GoldenFailed ||
+		!strings.HasSuffix(got.Detail, "build.registries' docker-hub reaches registry-1.docker.io, which "+
+			"server.workspaces.network.egress does not: allow it") || h.wire.count(nodeapi.CommandGoldenBuild) != 0 {
+		t.Errorf("a deny list since its admission: the golden is %s (%q), %d launches", got.State, got.Detail,
+			h.wire.count(nodeapi.CommandGoldenBuild))
+	}
+}
+
+// A RECORDED BUILD WHOSE REACH IS PAST A NODE'S BOUND IS FAILED AT ITS LAUNCH, never sent: a
+// reader holds a recorded declaration's names to their rules and its reach to nothing, since a
+// later billet may name more of a registry's hosts, so the launch holds it by this billet's.
+func TestARecordedBuildPastANodesBoundFailsAtItsLaunch(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}, Level: config.EgressFull}}
+	h := newAppBuildOver(t, nodeapi.Version, cfg)
+
+	spec, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: app}\n" +
+		"services:\n  db: {class: warm, health: compose}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spec.Build.Egress = make([]string, config.MaxEgressEntries)
+	for i := range spec.Build.Egress {
+		spec.Build.Egress[i] = fmt.Sprintf("h%d.example", i)
+	}
+
+	spec.Build.Registries = []config.Registry{config.RegistryECRPublic}
+
+	encoded, err := spec.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := anApplicationRequest(t)
+	req.Application = string(encoded)
+
+	g, _, err := h.a.RequestGoldenBuild(t.Context(), req)
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	h.pass(t)
+
+	if got := h.golden(t, g.ID); got.State != workspace.GoldenFailed ||
+		!strings.Contains(got.Detail, "come to 258 entries, past the 256") || h.wire.count(nodeapi.CommandGoldenBuild) != 0 {
+		t.Errorf("a reach past the bound: the golden is %s (%q), %d launches", got.State, got.Detail,
+			h.wire.count(nodeapi.CommandGoldenBuild))
 	}
 }

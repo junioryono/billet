@@ -28,8 +28,9 @@ func buildRunnerWithEgress(t *testing.T, eh *fakeEgressHost) (*Runner, *buildHos
 // A BUILD UNFIT AT ITS HOLD SAYS WHAT ITS RESOLVER REFUSED IT (#1513), read from this node's
 // own record of the build's guest by its instance's name: a registry's host first, then the
 // rest most asked first, a name no resolver keeps as itself left out, and at most
-// MaxHoldRefused, the answer then saying it is a lower bound. A held build names none, and a
-// record that could not be read names none.
+// MaxHoldRefused, the answer then saying it is a lower bound. A held build names none; a
+// record that could not be read names none and says it is a lower bound where a refused name
+// could explain the failure (its build's, or past its timeout), and nothing otherwise.
 func TestABuildUnfitAtItsHoldNamesWhatItsResolverRefused(t *testing.T) {
 	t.Parallel()
 
@@ -68,6 +69,18 @@ func TestABuildUnfitAtItsHoldNamesWhatItsResolverRefused(t *testing.T) {
 		"unfit, its record unread": {
 			provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedBuild},
 			[]egress.Refused{{Name: "a.example", Count: 1}}, false, false, nil, true,
+		},
+		"unfit past its timeout, its record unread": {
+			provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedTimedOut},
+			nil, false, false, nil, true,
+		},
+		"unfit for its warm stack, its record unread": {
+			provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedWarm},
+			nil, false, false, nil, false,
+		},
+		"unfit for its warm stack, its record read": {
+			provider.GoldenHold{State: provider.HoldUnfit, Reason: guesthold.RefusedWarm},
+			[]egress.Refused{{Name: "a.example", Count: 1}}, false, true, []string{"a.example"}, false,
 		},
 		"held": {
 			provider.GoldenHold{State: provider.HoldHeld, Commit: buildCommit, Digest: buildDigest},
@@ -138,8 +151,9 @@ func TestABuildsPolicyReachesTheRegistriesHostsItsPlaneChecked(t *testing.T) {
 
 	named := declaration(t, "\n  registries: [docker-hub]")
 
-	// THE PLANE'S HOSTS, which leave out one this billet's table names and add one it does not.
-	checked := []string{"registry-1.docker.io", "auth.docker.io", "mirror.example"}
+	// THE PLANE'S WHOLE LIST, its declaration's own first, which leaves out a host this billet's
+	// table names and adds one it does not.
+	checked := []string{"registry.npmjs.org", "registry-1.docker.io", "auth.docker.io", "mirror.example"}
 
 	policy, timeout, err := buildOf(provider.GoldenApplication{Declaration: named}, checked)
 	if err != nil || timeout != goldenspec.DefaultBuildTimeout || !policy.Listed() {

@@ -440,6 +440,10 @@ func Parse(raw []byte) (Spec, error) {
 		return Spec{}, err
 	}
 
+	if err := checkReach(s.Build); err != nil {
+		return Spec{}, err
+	}
+
 	// A DECLARED DEFAULT NETWORK IS ADMITTED AS A WORKSPACE'S LIST, room kept in it for its
 	// coding agents' hosts (#1230).
 	if s.Network != nil {
@@ -704,16 +708,19 @@ func checkRegistries(b Build) []error {
 		}
 	}
 
-	if len(errs) > 0 {
-		return errs
-	}
-
-	if n := len(b.Hosts()); n > config.MaxEgressEntries {
-		errs = append(errs, fmt.Errorf("build.egress and the hosts of build.registries come to %d entries, past the "+
-			"%d a build may have", n, config.MaxEgressEntries))
-	}
-
 	return errs
+}
+
+// checkReach holds a build's whole reach, its own list and its registries' hosts, to a node's
+// bound, at its admission: a reader holds its closed names to their rules, never its
+// registries' hosts to this billet's list of them, which a later billet may lengthen.
+func checkReach(b Build) error {
+	if n := len(b.Hosts()); n > config.MaxEgressEntries {
+		return fmt.Errorf("%w: build.egress and the hosts of build.registries come to %d entries, past the %d a "+
+			"build may have", ErrRefused, n, config.MaxEgressEntries)
+	}
+
+	return nil
 }
 
 // registryNames is every registry billet names, in words.

@@ -26,6 +26,14 @@ var registryPulls = map[config.Registry]string{
 	config.RegistryECRPublic: "public.ecr.aws/docker/library/hello-world:latest",
 }
 
+// freshPull is a guest's line that starts its Docker daemon, removes image and every layer no
+// other image holds, and pulls it again, exiting absentStatus when its golden carries no docker.
+func freshPull(image string) string {
+	return fmt.Sprintf("sudo -n sh -c 'command -v docker >/dev/null || exit %d; systemctl start docker && "+
+		"{ docker image rm -f %s >/dev/null 2>&1; docker image prune -af >/dev/null 2>&1; true; } && docker pull %s'",
+		absentStatus, image, image)
+}
+
 // EACH REGISTRY'S HOSTS ARE WHAT A PULL FROM IT REACHES (#1513), the measurement
 // config.RegistryHosts is pinned to: on a real Firecracker host, a limited workspace whose list
 // is one registry's hosts and nothing else pulls a small image from it through the Docker
@@ -76,18 +84,20 @@ func TestRealFirecrackerEachRegistryPresetPulls(t *testing.T) {
 
 		sh := openGuestShell(t, stack.s, workspaceIn(t, stack.s, ws.ID).CurrentCompute)
 
-		// THE IMAGE GONE FIRST, so the pull downloads its layers from where the registry sends
-		// them; and IN A SUBSHELL OF ITS OWN, whose exit ends it and never the terminal's shell.
-		sh.output(fmt.Sprintf("sudo -n docker image rm -f %s >/dev/null 2>&1; true", registryPulls[r]))
-
+		// THE IMAGE GONE FIRST, its daemon started, so the pull downloads its layers from where
+		// the registry sends them; and IN A SUBSHELL OF ITS OWN, whose exit ends it and never the
+		// terminal's shell.
 		began := time.Now()
-		out, status := sh.output("((" + dockerPull(registryPulls[r]) + ") 2>&1 | tail -20; exit ${PIPESTATUS[0]})")
+		out, status := sh.output("((" + freshPull(registryPulls[r]) + ") 2>&1 | tail -20; exit ${PIPESTATUS[0]})")
 
 		switch {
 		case status == absentStatus:
 			t.Fatalf("%s: its golden carries no docker, which a registry's measurement needs", r)
 		case status != 0:
 			t.Errorf("%s: a pull with only its hosts listed failed (%v):\n%s", r, hosts, out)
+		case !strings.Contains(out, "Pull complete") || !strings.Contains(out, "Downloaded newer image"):
+			// A PULL THAT DOWNLOADED NO LAYER REACHED NO CDN, and measures nothing.
+			t.Errorf("%s: the pull downloaded no layer, so it measured nothing:\n%s", r, out)
 		default:
 			t.Logf("MEASURED: %s's hosts %v pulled %s in %s (%s)", r, hosts, registryPulls[r],
 				time.Since(began).Round(time.Second), time.Now().UTC().Format(time.DateOnly))

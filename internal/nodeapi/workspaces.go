@@ -1336,12 +1336,27 @@ type GoldenApplication struct {
 	Digest       string `json:"digest"`
 	Repository   string `json:"repository"`
 	RepositoryID int64  `json:"repository_id"`
-	// RegistryHosts, from VersionBuildRegistries and on a golden_build alone, is every host of
-	// the declaration's build.registries the control plane held to its configured network when
-	// it launched the build (#1513), beside its build.egress: what its node compiles in their
-	// place, so a node whose billet names a registry's hosts otherwise reaches none the plane
-	// did not check. Each an exact name.
-	RegistryHosts []string `json:"registry_hosts,omitempty"`
+	// BuildHosts, from VersionBuildRegistries and on a golden_build of a declaration naming
+	// build.registries alone, is everything the build reaches by its declaration as the control
+	// plane held it to its configured network when it launched it (#1513): its build.egress, then
+	// each registry's host no entry of it covers, each an exact name. Its node compiles this list
+	// rather than expand the registries by its own billet's, so a node from another release
+	// reaches nothing the plane did not check. Never empty where it is carried: a registry's
+	// hosts are listed or covered by an entry of build.egress.
+	BuildHosts []string `json:"build_hosts,omitempty"`
+}
+
+// Wire is the oldest wire a command carrying a is sent at: an application's build's, and for a
+// declaration naming build.registries the wire that reads them (#1513), which an older node
+// refuses unread. A declaration that does not read is held to the newer, since no reader of
+// either wire builds it.
+func (a GoldenApplication) Wire() int {
+	spec, err := goldenspec.Decode([]byte(a.Declaration))
+	if err != nil || len(spec.Build.Registries) > 0 || len(a.BuildHosts) > 0 {
+		return VersionBuildRegistries
+	}
+
+	return VersionApplicationStarts
 }
 
 var (
@@ -1366,20 +1381,31 @@ func (a GoldenApplication) Check() error {
 		return fmt.Errorf("a golden's application: %w", err)
 	}
 
-	if len(a.RegistryHosts) > 0 && len(spec.Build.Registries) == 0 {
-		return errors.New("a golden's application carries registries' hosts, and its declaration names none")
+	if len(a.BuildHosts) == 0 {
+		return nil
 	}
 
-	if len(spec.Build.Egress)+len(a.RegistryHosts) > config.MaxEgressEntries {
-		return fmt.Errorf("a golden's application reaches %d hosts, past the %d a build may",
-			len(spec.Build.Egress)+len(a.RegistryHosts), config.MaxEgressEntries)
+	if len(spec.Build.Registries) == 0 {
+		return errors.New("a golden's application carries what its build reaches, and its declaration names no " +
+			"registry")
 	}
 
-	// NOTHING OF A HOST IS QUOTED: a command's words are the plane's, but a refusal is logged.
-	for i, h := range a.RegistryHosts {
+	if len(a.BuildHosts) > config.MaxEgressEntries {
+		return fmt.Errorf("a golden's application reaches %d hosts, past the %d a build may", len(a.BuildHosts),
+			config.MaxEgressEntries)
+	}
+
+	// ITS DECLARATION'S OWN LIST FIRST, AS WRITTEN; then registries' hosts, each one exact name
+	// and none twice. Nothing of a host is quoted: a refusal is logged.
+	n := len(spec.Build.Egress)
+	if len(a.BuildHosts) < n || !slices.Equal(a.BuildHosts[:n], spec.Build.Egress) {
+		return errors.New("a golden's application reaches what its declaration's build.egress does not begin")
+	}
+
+	for i, h := range a.BuildHosts[n:] {
 		e, err := config.ParseEgressEntry(h)
-		if err != nil || e.Wildcard || e.Prefix.IsValid() || e.Name != h || slices.Contains(a.RegistryHosts[:i], h) {
-			return errors.New("a golden's application carries a registry's host that is no one exact name, or one twice")
+		if err != nil || e.Wildcard || e.Prefix.IsValid() || e.Name != h || slices.Contains(a.BuildHosts[n:n+i], h) {
+			return errors.New("a golden's application reaches a registry's host that is no one exact name, or one twice")
 		}
 	}
 

@@ -106,37 +106,19 @@ func (c *Controller) launchApplicationBuild(ctx context.Context, g workspace.Gol
 	// that reads them, whichever process the command reaches.
 	app := applicationOf(g)
 	if len(spec.Build.Registries) > 0 {
-		app.RegistryHosts = spec.Build.Hosts()[len(spec.Build.Egress):]
+		app.BuildHosts = spec.Build.Hosts()
 	}
 
 	_, _, err = c.StartAt(ctx, b, nodeapi.CommandGoldenBuild, nodeapi.WorkspaceCommand{
 		Image: g.Image, VCPU: g.VCPU, Memory: g.Memory, Application: app,
-	}, applicationWire(spec))
+	}, app.Wire())
 
 	return err
 }
 
-// applicationWire is the oldest wire a command carrying an application's declaration is sent
-// at: an application's build's, and for one naming build.registries the wire that reads them
-// (#1513), since an older node refuses the declaration unread.
-func applicationWire(spec goldenspec.Spec) int {
-	if len(spec.Build.Registries) > 0 {
-		return nodeapi.VersionBuildRegistries
-	}
-
-	return nodeapi.VersionApplicationStarts
-}
-
-// applicationWireOf is applicationWire of g's recorded declaration; one that does not read is
-// an application's build's, whose node refuses it as every reader does.
-func applicationWireOf(g workspace.Golden) int {
-	spec, err := goldenspec.Decode([]byte(g.Application))
-	if err != nil {
-		return nodeapi.VersionApplicationStarts
-	}
-
-	return applicationWire(spec)
-}
+// applicationWireOf is the oldest wire a command carrying g's application is sent at
+// (nodeapi.GoldenApplication.Wire).
+func applicationWireOf(g workspace.Golden) int { return applicationOf(g).Wire() }
 
 // buildEgressWithin is a golden's recorded declaration, refused when what its build reaches,
 // its build.egress and its build.registries' hosts, the configured workspaces' network does
@@ -152,8 +134,14 @@ func buildEgressWithin(cfg *config.WorkspacesConfig, g workspace.Golden) (golden
 		return goldenspec.Spec{}, err
 	}
 
-	if err := workspace.BuildWithin(spec.Build.Egress, spec.Build.Registries, configured); err != nil {
+	if err := workspace.BuildWithin(spec.Build.Egress, spec.Build.Registries, configured,
+		len(deniedOf(cfg)) > 0); err != nil {
 		return goldenspec.Spec{}, fmt.Errorf("its build.egress is no longer within server.workspaces.network: %w", err)
+	}
+
+	if n := len(spec.Build.Hosts()); n > config.MaxEgressEntries {
+		return goldenspec.Spec{}, fmt.Errorf("its build.egress and its build.registries' hosts come to %d entries, "+
+			"past the %d a build may have", n, config.MaxEgressEntries)
 	}
 
 	// AND THE NETWORKS EVERY WORKSPACE IS REFUSED, as its admission held it to them: a deny list
@@ -311,7 +299,7 @@ func (c *Controller) askHeld(ctx context.Context, g workspace.Golden, b workspac
 		// WHAT ITS RESOLVER REFUSED IT NAMES NO TOKEN of the build's, whatever poll carried it:
 		// the guest chose every name, and its resolver lower-cased each.
 		return nodeapi.GoldenHold{}, c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
-			scrubbed(unfitDetail(hold, mintedBearers(st)), deliveries))
+			scrubbed(unfitDetail(hold, mintedBearers(st), unaccounted(hold, st)), deliveries))
 	}
 
 	return hold, nil
@@ -324,19 +312,23 @@ const maxGoldenDetail = 512
 // unfitDetail is a golden's failure for a build unfit at its hold: its reason, and what its
 // build's resolver refused its guest (#1513), as its node's record names them, each a
 // registry's host saying which registry build.registries would reach it by. A name that
-// could carry a token is withheld: one holding any of bearers (the build's own, in any case,
-// since its resolver lower-cased what its guest asked) or shaped as GitHub's tokens are. Names
-// that would take it past maxGoldenDetail are counted rather than named; a record that is a
-// lower bound says so, and one that could not be read says that rather than nothing.
-func unfitDetail(hold nodeapi.GoldenHold, bearers []string) string {
+// could carry a token is withheld and counted: one holding any of bearers or a bearer's body
+// (the build's own, in any case, since its resolver lower-cased what its guest asked), one
+// shaped as GitHub's tokens are, and, when the build was handed a token none of bearers is
+// (unaccounted: another controller's), every name but a registry's host. Names that would take
+// it past maxGoldenDetail are counted rather than named; a record that is a lower bound says
+// so, and one that could not be read says that rather than nothing.
+func unfitDetail(hold nodeapi.GoldenHold, bearers []string, unaccounted bool) string {
 	detail := "its guest refused at its hold: " + hold.Reason
 
 	names := make([]string, 0, len(hold.Refused))
 	incomplete := hold.RefusedIncomplete
+	withheld := 0
 
 	for _, name := range hold.Refused {
-		if credentialLike(name, bearers) {
-			incomplete = true
+		_, registry := config.RegistryOf(name)
+		if credentialLike(name, bearers) || (unaccounted && !registry) {
+			withheld++
 
 			continue
 		}
@@ -344,11 +336,13 @@ func unfitDetail(hold nodeapi.GoldenHold, bearers []string) string {
 		names = append(names, name)
 	}
 
-	if len(names) == 0 {
-		if incomplete {
-			detail += "; what its build's resolver refused it could not be read whole"
-		}
-
+	switch {
+	case len(names) == 0 && withheld > 0:
+		return detail + fmt.Sprintf("; its build's resolver refused %d %s it does not quote, since %s could "+
+			"carry a token", withheld, plural(withheld, "name", "names"), plural(withheld, "it", "any"))
+	case len(names) == 0 && incomplete:
+		return detail + "; what its build's resolver refused it could not be read"
+	case len(names) == 0:
 		return detail
 	}
 
@@ -366,14 +360,40 @@ func unfitDetail(hold nodeapi.GoldenHold, bearers []string) string {
 
 		// WHAT FOLLOWS THIS NAME IF IT IS THE LAST NAMED: each step keeps room for its own, so
 		// the count that stops it always fits.
-		if len(detail)+len(named)+len(unnamed(len(names)-i-1, incomplete)) > maxGoldenDetail {
-			return detail + unnamed(len(names)-i, incomplete)
+		if len(detail)+len(named)+len(unnamed(len(names)-i-1+withheld, incomplete)) > maxGoldenDetail {
+			return detail + unnamed(len(names)-i+withheld, incomplete)
 		}
 
 		detail += named
 	}
 
-	return detail + unnamed(0, incomplete)
+	return detail + unnamed(withheld, incomplete)
+}
+
+// plural is one or many, by n.
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+
+	return many
+}
+
+// unaccounted reports whether a build's node recorded pushing a token this process did not
+// mint (another controller's, before a failover), whose bearer nothing here can match.
+func unaccounted(hold nodeapi.GoldenHold, st *buildTokens) bool {
+	minted := make(map[string]bool, len(st.minted))
+	for _, tok := range st.minted {
+		minted[agentauth.TokenFingerprint(tok.Bearer())] = true
+	}
+
+	for _, t := range hold.Tokens {
+		if !minted[t.Fingerprint] {
+			return true
+		}
+	}
+
+	return false
 }
 
 // unnamed is what a detail says after its last name: how many it left out, and whether more

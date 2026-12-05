@@ -387,7 +387,7 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		// ITS BUILD'S NETWORK, AS ITS DECLARATION LISTS IT (#518): an application's build runs
 		// only listed, on GitHub's runner endpoints and its build.egress, which the control
 		// plane held to its ceiling, never open; an empty list is GitHub's endpoints alone.
-		policy, timeout, err := buildOf(app, cmd.Application.RegistryHosts)
+		policy, timeout, err := buildOf(app, cmd.Application.BuildHosts)
 		if err != nil {
 			out.NothingStarted = r.nothingStarted(ctx, name)
 
@@ -429,25 +429,31 @@ func applicationOf(a nodeapi.GoldenApplication) (provider.GoldenApplication, err
 }
 
 // buildOf is what an application's build runs on and within, as its declaration says: the
-// network, its build.egress, the hosts of its build.registries its control plane checked
-// (registryHosts) and GitHub's runner endpoints, listed; and its build.timeout.
+// network, its build.egress (with its build.registries' hosts, as its control plane checked
+// them: buildHosts) and GitHub's runner endpoints, listed; and its build.timeout.
 //
 // A REGISTRY'S HOSTS ARE THE PLANE'S, never this billet's own (#1513): the plane held the ones
 // it names to the operator's ceiling, and a node whose billet names others would reach what
 // nobody checked. A declaration naming registries without them is refused, never built on its
 // list alone.
-func buildOf(app provider.GoldenApplication, registryHosts []string) (*egress.Policy, time.Duration, error) {
+func buildOf(app provider.GoldenApplication, buildHosts []string) (*egress.Policy, time.Duration, error) {
 	spec, err := goldenspec.Decode([]byte(app.Declaration))
 	if err != nil {
 		return nil, 0, fmt.Errorf("the application's declaration: %w", err)
 	}
 
-	if len(spec.Build.Registries) > 0 && len(registryHosts) == 0 {
-		return nil, 0, errors.New("the application's declaration names build.registries, and its control plane " +
-			"sent none of their hosts it checked")
+	hosts := spec.Build.Egress
+
+	if len(spec.Build.Registries) > 0 {
+		if len(buildHosts) == 0 {
+			return nil, 0, errors.New("the application's declaration names build.registries, and its control " +
+				"plane sent none of their hosts it checked")
+		}
+
+		hosts = buildHosts
 	}
 
-	policy, err := egress.Compile(slices.Concat(spec.Build.Egress, registryHosts))
+	policy, err := egress.Compile(hosts)
 	if err != nil {
 		return nil, 0, fmt.Errorf("the application's build.egress: %w", err)
 	}
@@ -547,14 +553,20 @@ func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 		}
 
 		// WHAT ITS RESOLVER REFUSED IT (#1513), from this node's own record of the build's
-		// guest, so a host its build.egress missed is named rather than discovered; a record
-		// this node could not read is a lower bound of nothing, never nothing refused.
-		answer.RefusedIncomplete = true
+		// guest, so a host its build.egress missed is named rather than discovered. A record this
+		// node could not read is a lower bound of nothing, never nothing refused, said only where
+		// a refused name could explain the failure: a build's own, or one past its timeout.
+		read := false
 
 		if r.egress != nil {
 			if refused, incomplete, ok := r.egress.Refused(name); ok {
 				answer.Refused, answer.RefusedIncomplete = heldRefusals(refused, incomplete)
+				read = true
 			}
+		}
+
+		if !read && (answer.Reason == nodeapi.UnfitBuild || answer.Reason == nodeapi.UnfitTimedOut) {
+			answer.RefusedIncomplete = true
 		}
 	}
 

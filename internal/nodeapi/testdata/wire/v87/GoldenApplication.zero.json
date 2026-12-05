@@ -4,7 +4,7 @@
   "digest": "",
   "repository": "",
   "repository_id": 0,
-  "registry_hosts": [
+  "build_hosts": [
     ""
   ]
 }

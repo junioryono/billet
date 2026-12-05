@@ -94,7 +94,10 @@ func (r *recorder) refuse(name string) {
 
 	r.rec.RefusedQueries++
 
+	// A REFUSAL THAT NAMES NOTHING LEAVES THE NAMES A LOWER BOUND.
 	if name == "" {
+		r.rec.Incomplete = true
+
 		return
 	}
 

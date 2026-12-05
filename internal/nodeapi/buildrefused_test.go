@@ -52,10 +52,11 @@ func TestAnUnfitHoldsRefusedNamesAreHeldToTheirRules(t *testing.T) {
 	}
 }
 
-// AN APPLICATION'S REGISTRIES' HOSTS ARE ITS DECLARATION'S AND EXACT NAMES (#1513): carried
-// only for a declaration naming registries, each one name written as itself and once, and
-// with its list within a build's bound; none is a poll's or a capture's, and is whole.
-func TestAnApplicationsRegistryHostsAreHeldToTheirRules(t *testing.T) {
+// WHAT AN APPLICATION'S BUILD REACHES IS ITS DECLARATION'S (#1513): carried only for a
+// declaration naming registries, beginning with its build.egress as written, each registry's
+// host one name written as itself and once, and within a build's bound; none is a poll's or a
+// capture's, and is whole.
+func TestAnApplicationsBuildHostsAreHeldToTheirRules(t *testing.T) {
 	t.Parallel()
 
 	spec, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: app}\n" +
@@ -69,9 +70,20 @@ func TestAnApplicationsRegistryHostsAreHeldToTheirRules(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	withList, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: app}\n" +
+		"build:\n  egress: [a.example]\n  registries: [docker-hub]\nservices:\n  db: {class: warm, health: compose}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listed, err := withList.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	named := func(hosts ...string) GoldenApplication {
 		a := agApplication(t)
-		a.Declaration, a.RegistryHosts = string(raw), hosts
+		a.Declaration, a.BuildHosts = string(raw), hosts
 
 		return a
 	}
@@ -92,9 +104,21 @@ func TestAnApplicationsRegistryHostsAreHeldToTheirRules(t *testing.T) {
 		"named, a name in upper case": {named("Registry-1.docker.io"), false},
 		"named, one twice":            {named("auth.docker.io", "auth.docker.io"), false},
 		"named, past a build's bound": {named(many...), false},
+		"named, its list not first": {func() GoldenApplication {
+			a := named("auth.docker.io")
+			a.Declaration = string(listed)
+
+			return a
+		}(), false},
+		"named, its list first": {func() GoldenApplication {
+			a := named("a.example", "auth.docker.io")
+			a.Declaration = string(listed)
+
+			return a
+		}(), true},
 		"none named, a host carried": {func() GoldenApplication {
 			a := agApplication(t)
-			a.RegistryHosts = []string{"auth.docker.io"}
+			a.BuildHosts = []string{"auth.docker.io"}
 
 			return a
 		}(), false},
@@ -106,6 +130,49 @@ func TestAnApplicationsRegistryHostsAreHeldToTheirRules(t *testing.T) {
 
 		if err != nil && strings.Contains(err.Error(), "docker") {
 			t.Errorf("%s: the refusal quotes a host: %v", name, err)
+		}
+	}
+}
+
+// THE WIRE A COMMAND CARRYING AN APPLICATION IS SENT AT (#1513): an application's build's, the
+// wire that reads registries for a declaration naming them or a command carrying what they
+// reach, and the newer for a declaration that does not read.
+func TestAnApplicationsWireIsTheOneThatReadsIt(t *testing.T) {
+	t.Parallel()
+
+	plain := agApplication(t)
+
+	spec, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: app}\n" +
+		"build:\n  registries: [quay]\nservices:\n  db: {class: warm, health: compose}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := spec.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	named := agApplication(t)
+	named.Declaration = string(raw)
+
+	carrying := agApplication(t)
+	carrying.BuildHosts = []string{"quay.io"}
+
+	unread := agApplication(t)
+	unread.Declaration = "{"
+
+	for name, c := range map[string]struct {
+		app  GoldenApplication
+		want int
+	}{
+		"none named":         {plain, VersionApplicationStarts},
+		"registries named":   {named, VersionBuildRegistries},
+		"carrying a reach":   {carrying, VersionBuildRegistries},
+		"one that is unread": {unread, VersionBuildRegistries},
+	} {
+		if got := c.app.Wire(); got != c.want {
+			t.Errorf("%s: Wire = %d, want %d", name, got, c.want)
 		}
 	}
 }

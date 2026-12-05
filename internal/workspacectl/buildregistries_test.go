@@ -39,6 +39,11 @@ func TestADeclarationsRegistriesAreAdmittedWithinTheCeiling(t *testing.T) {
 			on := true
 			n.Level, n.PackageManagers = config.EgressLimited, &on
 		}, ""},
+		"docker hub under the package managers and a deny list": {"[docker-hub]", func(n *config.WorkspaceNetwork) {
+			on := true
+			n.Level, n.PackageManagers, n.Deny = config.EgressLimited, &on, []string{"203.0.113.7/32"}
+		}, "build.registries' docker-hub reaches registry-1.docker.io, which server.workspaces.network.egress " +
+			"does not: allow it"},
 		"ecr public under the package managers": {"[ecr-public]", func(n *config.WorkspaceNetwork) {
 			on := true
 			n.Level, n.PackageManagers = config.EgressLimited, &on
@@ -84,7 +89,7 @@ func TestADeclarationsRegistriesAreAdmittedWithinTheCeiling(t *testing.T) {
 // are added whole while they and what would follow them fit, and the rest counted, so nothing
 // is cut through a name or a rune and a last name that fits exactly is named; a lower bound
 // says so; a record that could not be read says that, never nothing; and a name that could
-// carry a token is withheld, counted as left out.
+// carry a token is withheld and counted. Every hold here is one its wire carries.
 func TestAnUnfitBuildsDetailFitsWhatAGoldenKeeps(t *testing.T) {
 	t.Parallel()
 
@@ -95,53 +100,62 @@ func TestAnUnfitBuildsDetailFitsWhatAGoldenKeeps(t *testing.T) {
 
 	const prefix = "its guest refused at its hold: build; its build's resolver refused "
 
-	// EXACT FIT: a first name that leaves room for a second whose length takes the detail to
-	// 512 bytes with nothing after it, and one byte more than that.
-	first := "a.example"
-	room := maxGoldenDetail - len(prefix) - len(first) - len(", ")
-	exact := strings.Repeat("b", room-len(".example")) + ".example"
-	over := "c" + exact
+	// name is a legal name of n bytes beginning with c.
+	name := func(c string, n int) string { return c + strings.Repeat("x", n-len(c)-len(".example")) + ".example" }
 
-	for name, c := range map[string]struct {
-		hold    nodeapi.GoldenHold
-		bearers []string
-		want    string
+	// EXACT FIT: three names whose detail is 512 bytes with nothing after the last; and the same
+	// with a fourth after it, which then leaves no room for the third's tail.
+	a := name("a", 200)
+	b := name("b", 200)
+	c := name("c", maxGoldenDetail-len(prefix)-len(a)-len(b)-2*len(", "))
+
+	unfit := func(names []string, incomplete bool) nodeapi.GoldenHold {
+		return nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitBuild, Refused: names,
+			RefusedIncomplete: incomplete}
+	}
+
+	for name, tc := range map[string]struct {
+		hold        nodeapi.GoldenHold
+		bearers     []string
+		unaccounted bool
+		want        string
 	}{
-		"nothing refused": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitWarm},
-			nil, "its guest refused at its hold: warm"},
-		"a record that could not be read": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitBuild,
-			RefusedIncomplete: true}, nil,
-			"its guest refused at its hold: build; what its build's resolver refused it could not be read whole"},
+		"nothing refused": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitWarm}, nil, false,
+			"its guest refused at its hold: warm"},
+		"a record that could not be read": {unfit(nil, true), nil, false,
+			"its guest refused at its hold: build; what its build's resolver refused it could not be read"},
 		"a registry's host": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitTimedOut,
-			Refused: []string{"cdn01.quay.io"}}, nil,
+			Refused: []string{"cdn01.quay.io"}}, nil, false,
 			"its guest refused at its hold: timed_out; its build's resolver refused cdn01.quay.io " +
 				"(build.registries' quay reaches it)"},
-		"a lower bound": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitBuild,
-			Refused: []string{"a.example"}, RefusedIncomplete: true}, nil, prefix + "a.example, and perhaps more"},
-		"eight long names, a lower bound": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitBuild,
-			Refused: long, RefusedIncomplete: true}, nil, prefix + long[0] + "; and 7 more, at least"},
-		"eight long names, all of them": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitBuild,
-			Refused: long}, nil, prefix + long[0] + "; and 7 more"},
-		"a last name that fits exactly": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitBuild,
-			Refused: []string{first, exact}}, nil, prefix + first + ", " + exact},
-		"a last name a byte too long": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitBuild,
-			Refused: []string{first, over}}, nil, prefix + first + "; and 1 more"},
-		"a name holding the build's token's body, lower-cased": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit,
-			Reason: nodeapi.UnfitBuild, Refused: []string{"xabcdef12.attacker.example", "a.example"}},
-			[]string{"ghs_ABCDEF12"}, prefix + "a.example, and perhaps more"},
-		"a name holding another's token's body": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit,
-			Reason: nodeapi.UnfitBuild, Refused: []string{"xabcdef12.attacker.example"}},
-			[]string{"ghs_QQQQQQQQ"}, prefix + "xabcdef12.attacker.example"},
-		"a list that fits only without what follows its last name": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit,
-			Reason: nodeapi.UnfitBuild, Refused: []string{first, exact[1:], "c.example"}}, nil,
-			prefix + first + "; and 2 more"},
-		"a name shaped as a token": {nodeapi.GoldenHold{State: nodeapi.HoldUnfit, Reason: nodeapi.UnfitBuild,
-			Refused: []string{"github_pat_x.example"}}, nil,
-			"its guest refused at its hold: build; what its build's resolver refused it could not be read whole"},
+		"a lower bound": {unfit([]string{"a.example"}, true), nil, false, prefix + "a.example, and perhaps more"},
+		"eight long names, a lower bound": {unfit(long, true), nil, false,
+			prefix + long[0] + "; and 7 more, at least"},
+		"eight long names, all of them": {unfit(long, false), nil, false, prefix + long[0] + "; and 7 more"},
+		"a last name that fits exactly": {unfit([]string{a, b, c}, false), nil, false,
+			prefix + a + ", " + b + ", " + c},
+		"a last name a byte too long": {unfit([]string{a, b, "z" + c}, false), nil, false,
+			prefix + a + ", " + b + "; and 1 more"},
+		"a list that fits only without what follows its last name": {unfit([]string{a, b, c, "d.example"}, false),
+			nil, false, prefix + a + ", " + b + "; and 2 more"},
+		"a name holding the build's token's body, lower-cased": {unfit([]string{"xabcdef12.attacker.example",
+			"a.example"}, false), []string{"ghs_ABCDEF12"}, false, prefix + "a.example; and 1 more"},
+		"a name holding another's token's body": {unfit([]string{"xabcdef12.attacker.example"}, false),
+			[]string{"ghs_QQQQQQQQ"}, false, prefix + "xabcdef12.attacker.example"},
+		"a name shaped as a token": {unfit([]string{"github_pat_x.example"}, false), nil, false,
+			"its guest refused at its hold: build; its build's resolver refused 1 name it does not quote, since it " +
+				"could carry a token"},
+		"another controller's token handed to the build": {unfit([]string{"production.cloudfront.docker.com",
+			"a.example", "b.example"}, false), nil, true,
+			prefix + "production.cloudfront.docker.com (build.registries' docker-hub reaches it); and 2 more"},
 	} {
-		got := unfitDetail(c.hold, c.bearers)
-		if got != c.want {
-			t.Errorf("%s: detail = %q, want %q", name, got, c.want)
+		if err := tc.hold.Check(); err != nil {
+			t.Fatalf("%s: the hold is none its wire carries: %v", name, err)
+		}
+
+		got := unfitDetail(tc.hold, tc.bearers, tc.unaccounted)
+		if got != tc.want {
+			t.Errorf("%s: detail = %q, want %q", name, got, tc.want)
 		}
 
 		if len(got) > maxGoldenDetail || !utf8.ValidString(got) {
@@ -149,7 +163,8 @@ func TestAnUnfitBuildsDetailFitsWhatAGoldenKeeps(t *testing.T) {
 		}
 	}
 
-	if len(prefix+first+", "+exact) != maxGoldenDetail {
-		t.Fatalf("the exact case is %d bytes, not %d", len(prefix+first+", "+exact), maxGoldenDetail)
+	if len(prefix+a+", "+b+", "+c) != maxGoldenDetail || len(c) > 253 {
+		t.Fatalf("the exact case is %d bytes, not %d, or its last name %d bytes", len(prefix+a+", "+b+", "+c),
+			maxGoldenDetail, len(c))
 	}
 }

@@ -159,8 +159,8 @@
       "digest": "WorkspaceCommand.application.digest",
       "repository": "WorkspaceCommand.application.repository",
       "repository_id": 151875787,
-      "registry_hosts": [
-        "WorkspaceCommand.application.registry_hosts[0]"
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
       ]
     },
     "cleared_tokens": [
@@ -357,8 +357,8 @@
       "digest": "WorkspaceCommand.application.digest",
       "repository": "WorkspaceCommand.application.repository",
       "repository_id": 151875787,
-      "registry_hosts": [
-        "WorkspaceCommand.application.registry_hosts[0]"
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
       ]
     },
     "cleared_tokens": [
@@ -556,8 +556,8 @@
       "digest": "WorkspaceCommand.application.digest",
       "repository": "WorkspaceCommand.application.repository",
       "repository_id": 151875787,
-      "registry_hosts": [
-        "WorkspaceCommand.application.registry_hosts[0]"
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
       ]
     },
     "cleared_tokens": [
@@ -755,8 +755,8 @@
       "digest": "WorkspaceCommand.application.digest",
       "repository": "WorkspaceCommand.application.repository",
       "repository_id": 151875787,
-      "registry_hosts": [
-        "WorkspaceCommand.application.registry_hosts[0]"
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
       ]
     },
     "cleared_tokens": [
@@ -955,8 +955,8 @@
       "digest": "WorkspaceCommand.application.digest",
       "repository": "WorkspaceCommand.application.repository",
       "repository_id": 151875787,
-      "registry_hosts": [
-        "WorkspaceCommand.application.registry_hosts[0]"
+      "build_hosts": [
+        "WorkspaceCommand.application.build_hosts[0]"
       ]
     },
     "cleared_tokens": [

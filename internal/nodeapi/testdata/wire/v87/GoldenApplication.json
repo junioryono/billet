@@ -4,7 +4,7 @@
   "digest": "GoldenApplication.digest",
   "repository": "GoldenApplication.repository",
   "repository_id": 668905129,
-  "registry_hosts": [
-    "GoldenApplication.registry_hosts[0]"
+  "build_hosts": [
+    "GoldenApplication.build_hosts[0]"
   ]
 }

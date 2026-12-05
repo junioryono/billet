@@ -164,8 +164,11 @@ func TestABuildsRegistriesAreHeldToTheirRules(t *testing.T) {
 }
 
 // A BUILD'S LIST AND ITS REGISTRIES' HOSTS TOGETHER FIT A NODE'S BOUND: a list a node takes
-// whole is refused once the registries' hosts would take it past.
-func TestABuildsRegistriesCountAgainstItsBound(t *testing.T) {
+// A BUILD'S LIST AND ITS REGISTRIES' HOSTS TOGETHER FIT A NODE'S BOUND AT ITS ADMISSION: a list
+// a node takes whole is refused once the registries' hosts would take it past. A reader holds
+// no such bound, since a later billet may name more of a registry's hosts: a recorded
+// declaration past it still reads.
+func TestABuildsRegistriesCountAgainstItsBoundAtAdmission(t *testing.T) {
 	t.Parallel()
 
 	names := make([]string, config.MaxEgressEntries)
@@ -173,15 +176,22 @@ func TestABuildsRegistriesCountAgainstItsBound(t *testing.T) {
 		names[i] = fmt.Sprintf("h%d.example", i)
 	}
 
-	full := Build{Egress: names, Timeout: DefaultBuildTimeout}
-	if errs := checkRegistries(full); len(errs) != 0 {
-		t.Fatalf("a full list with no registries: %v", errs)
+	raw := strings.Replace(withRegistries(t, "[ecr-public]"), "  egress: [registry.npmjs.org, proxy.golang.org]\n",
+		"  egress: ["+strings.Join(names, ", ")+"]\n", 1)
+
+	_, err := Parse([]byte(raw))
+	if !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "come to 258 entries, past the 256") {
+		t.Fatalf("a full list with a registry: Parse = %v, want its count refused", err)
 	}
 
-	full.Registries = []config.Registry{config.RegistryECRPublic}
+	if err := checkReach(Build{Egress: names}); err != nil {
+		t.Fatalf("a full list with no registries: %v", err)
+	}
 
-	errs := checkRegistries(full)
-	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "come to 258 entries, past the 256") {
-		t.Fatalf("a full list with a registry: %v, want its count refused", errs)
+	// THE SAME BUILD, RECORDED: a reader's Check holds its names, never its reach.
+	recorded := Build{Egress: names, Registries: []config.Registry{config.RegistryECRPublic},
+		Timeout: DefaultBuildTimeout}
+	if errs := checkRegistries(recorded); len(errs) != 0 {
+		t.Fatalf("a recorded build past the bound: %v, want it read", errs)
 	}
 }

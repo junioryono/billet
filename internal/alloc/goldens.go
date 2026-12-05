@@ -171,8 +171,13 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 		}
 
 		if !ok {
-			return fmt.Errorf("%w for a golden build: no host that builds goldens has %d vCPU and %s free",
-				ErrNoCapacity, req.VCPU, req.Memory)
+			at := ""
+			if minWire > 0 {
+				at = fmt.Sprintf(" at wire %d or newer", minWire)
+			}
+
+			return fmt.Errorf("%w for a golden build: no host that builds goldens%s has %d vCPU and %s free",
+				ErrNoCapacity, at, req.VCPU, req.Memory)
 		}
 
 		caps, err := readWorkspaceCaps(ctx, tx)

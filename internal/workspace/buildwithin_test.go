@@ -42,7 +42,7 @@ func TestABuildsRegistriesAreHeldToTheCeiling(t *testing.T) {
 		"a registry that is none":                    {nil, []config.Registry{"mcr"}, wildcard, `"mcr", which is no registry`},
 		"no registries under a list":                 {[]string{"registry-1.docker.io"}, nil, wildcard, ""},
 	} {
-		err := BuildWithin(c.egress, c.registries, c.ceiling)
+		err := BuildWithin(c.egress, c.registries, c.ceiling, false)
 
 		switch {
 		case c.want == "" && err != nil:
@@ -60,13 +60,13 @@ func TestARefusalOffersThePackageManagersOnlyWhereTheyCover(t *testing.T) {
 
 	other := Network{Allow: []string{"other.example"}}
 
-	err := BuildWithin(nil, []config.Registry{config.RegistryECRPublic}, other)
+	err := BuildWithin(nil, []config.Registry{config.RegistryECRPublic}, other, false)
 	if err == nil || err.Error() != "build.registries' ecr-public reaches public.ecr.aws, which "+
 		"server.workspaces.network.egress does not: allow it" {
 		t.Errorf("ECR Public refused: %v", err)
 	}
 
-	err = BuildWithin(nil, []config.Registry{config.RegistryGHCR}, other)
+	err = BuildWithin(nil, []config.Registry{config.RegistryGHCR}, other, false)
 	if err == nil || err.Error() != "build.registries' ghcr reaches ghcr.io, which server.workspaces.network.egress "+
 		"does not: allow it, or turn on its package_managers" {
 		t.Errorf("GHCR refused: %v", err)
@@ -79,8 +79,27 @@ func TestThePackageManagersCoverIsALimitedCeilings(t *testing.T) {
 	t.Parallel()
 
 	err := BuildWithin(nil, []config.Registry{config.RegistryDockerHub},
-		Network{Level: config.EgressNone, PackageManagers: true})
+		Network{Level: config.EgressNone, PackageManagers: true}, false)
 	if err == nil || !strings.Contains(err.Error(), "docker-hub reaches") {
 		t.Fatalf("BuildWithin = %v, want docker hub refused under none", err)
+	}
+}
+
+// WHERE THE OPERATOR DENIES ANY NETWORK, THE PACKAGE MANAGERS' HOSTS COVER NO BUILD'S REGISTRY,
+// and its refusal offers no package_managers: a build's guest is on its node's bridge, where
+// the deny list a workspace is refused in its namespace does not reach.
+func TestADenyListTakesThePackageManagersCoverAway(t *testing.T) {
+	t.Parallel()
+
+	packages := Network{Level: config.EgressLimited, PackageManagers: true, Allow: []string{}}
+
+	if err := BuildWithin(nil, []config.Registry{config.RegistryDockerHub}, packages, false); err != nil {
+		t.Fatalf("no deny list: BuildWithin = %v", err)
+	}
+
+	err := BuildWithin(nil, []config.Registry{config.RegistryDockerHub}, packages, true)
+	if err == nil || err.Error() != "build.registries' docker-hub reaches registry-1.docker.io, which "+
+		"server.workspaces.network.egress does not: allow it" {
+		t.Errorf("a deny list: BuildWithin = %v, want docker hub held to the list, offered no package_managers", err)
 	}
 }
