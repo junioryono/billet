@@ -67,6 +67,8 @@ var (
 		Message: "whether this workspace's guest accepted its agent's start could not be told: its answer was " +
 			"lost on the way, and the start may be under way. The workspace's agent state shows the last start " +
 			"(start_request, start_outcome); ask again only once it shows none since"}
+	refuseAgentNotYetRunning = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
+		Message: "the workspace's node could not prove it running yet, and asked its guest nothing; try again"}
 	refuseAgentNoService = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
 		Message: "the workspace's guest serves no checkout service just now: it is still starting, or its golden " +
 			"predates the service and is rebuilt"}
@@ -110,7 +112,12 @@ func (s *agentStarter) start(ctx context.Context, ws workspace.Workspace, restar
 
 	stream, err := s.plane.OpenNodeStream(ask, cmp.Node, nodeapi.StreamOpen{Kind: kind, Compute: cmp.ID})
 	if err != nil {
-		return "", agentStartStreamRefusal(err)
+		refused := agentStartStreamRefusal(err)
+		if refused == refuseAgentUnreached {
+			s.forgetAgent(ws.CurrentCompute)
+		}
+
+		return "", refused
 	}
 	defer stream.Close()
 
@@ -120,15 +127,16 @@ func (s *agentStarter) start(ctx context.Context, ws workspace.Workspace, restar
 
 	rep, err := guestcheckout.ReadReport(stream)
 	if err != nil {
-		// THE GUEST MAY HAVE ACCEPTED IT: could-not-tell, and said so.
+		// THE GUEST MAY HAVE ACCEPTED IT: could-not-tell, and said so, and nothing kept from before the
+		// ask is shown as what the agent's state says since.
+		s.forgetAgent(ws.CurrentCompute)
+
 		return "", refuseAgentUnreached
 	}
 
 	switch {
 	case rep.State == guestcheckout.Accepted:
-		if s.forget != nil {
-			s.forget(ws.CurrentCompute)
-		}
+		s.forgetAgent(ws.CurrentCompute)
 
 		return rep.Request, nil
 	case rep.State == guestcheckout.Unread && rep.Why == guestcheckout.WhyRequest:
@@ -153,7 +161,15 @@ func (s *agentStarter) start(ctx context.Context, ws workspace.Workspace, restar
 	}
 }
 
-// agentStartStreamRefusal is the node's answer to an agent's start's open, in billet's words.
+// forgetAgent drops what the agent's state reader keeps of compute, where it keeps anything.
+func (s *agentStarter) forgetAgent(compute string) {
+	if s.forget != nil {
+		s.forget(compute)
+	}
+}
+
+// agentStartStreamRefusal is the node's answer to an agent's start's open, in billet's words: only
+// one that may have reached the guest is could-not-tell whether it was accepted.
 func agentStartStreamRefusal(err error) *api.Refusal {
 	switch {
 	case errors.Is(err, nodeplane.ErrStreamUnknownKind), errors.Is(err, nodeplane.ErrChannelTooOld):
@@ -162,6 +178,8 @@ func agentStartStreamRefusal(err error) *api.Refusal {
 		return refuseAgentNotRunning
 	case errors.Is(err, nodeplane.ErrStreamNoListener):
 		return refuseAgentNoService
+	case errors.Is(err, nodeplane.ErrStreamNotRunning):
+		return refuseAgentNotYetRunning
 	default:
 		return refuseAgentUnreached
 	}

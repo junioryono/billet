@@ -580,7 +580,7 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 		// owner's ticket says, a resume of its conversation, only while the attempt it names is the
 		// one recorded. Any other ticket is a reload's alone, a spent one names an attempt no longer
 		// recorded, and one that cannot be read starts nothing.
-		owned, taken, ok, err := ownersStart(c, ownerTicket, startRoots)
+		owned, taken, ok, err := ownersStart(c, ownerTicket, ownerStartRecord, startRoots)
 		if err != nil {
 			return fmt.Errorf("billet guest agent start: %w", err)
 		}
@@ -1081,7 +1081,7 @@ func restartOf(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) 
 	// up may be one, and a prompt is never asked twice.
 	// ONLY OF THE ATTEMPT THAT BEGAN IT WITH ITS PROMPT, as its lineage says: a resume that sat idle
 	// records no hook either, and was never the one asked.
-	if (r.Settle || r.Owner) && r.Attempt != "" && c.conversation != "" && c.prompt != "" && !c.resume {
+	if r.Settle && r.Attempt != "" && c.conversation != "" && c.prompt != "" && !c.resume {
 		_, err := os.Lstat(filepath.Join(c.state, recordName(r.Attempt)))
 		if l, ok := lineageOf(c.lineage, r.Attempt, roots); ok && l.Prompt && errors.Is(err, os.ErrNotExist) {
 			return c, r, nil

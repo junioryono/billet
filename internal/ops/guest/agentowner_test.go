@@ -139,6 +139,11 @@ func TestAnOwnersStartIsJudgedAtOnce(t *testing.T) {
 			ow.states = []string{unitInactive}
 		}},
 		"up": {setup: func(t *testing.T, ow *owned) { up(t, ow) }, why: guestcheckout.WhyRunning},
+		// AN AGENT UP WITH NO ATTEMPT RECORDED IS ONE NOTHING ACCOUNTS FOR, a restart's above all.
+		"up with no attempt recorded, a restart": {setup: func(t *testing.T, ow *owned) {
+			ow.states = []string{unitActive}
+			withEvents(t, ow.c, "populated 1\n")
+		}, restart: true, why: guestcheckout.WhyAgent},
 		"its workspace's start yet to ask": {setup: func(t *testing.T, ow *owned) {
 			ow.states = []string{unitInactive}
 		}, restart: true, why: guestcheckout.WhyStarting},
@@ -301,18 +306,36 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 		end    *agentExit
 		jobErr error
 		// after is the unit's state once the job has answered; cancel ends the start's context first;
-		// down leaves an owner's attempt's session down.
-		after   string
-		cancel  bool
-		down    bool
-		reloads int
-		starts  int
-		stop    bool
-		outcome string
+		// down leaves an owner's attempt's session down; up has its session up when it is admitted;
+		// replaced records another attempt once it is admitted, before its job runs.
+		after    string
+		cancel   bool
+		down     bool
+		up       bool
+		replaced bool
+		// replacedAsRead records another attempt as the session is read once its job ran; goneAsAsked
+		// ends the start's context as systemd is asked what its unit does once its job ran.
+		replacedAsRead bool
+		goneAsAsked    bool
+		reloads        int
+		starts         int
+		stop           bool
+		outcome        string
 	}{
 		"active, started": {state: unitActive, begins: "owner", reloads: 1, outcome: guestagentstate.StartStarted},
-		"active, a restart": {state: unitActive, restart: true, begins: "owner", reloads: 1, stop: true,
+		"active, a restart": {state: unitActive, restart: true, up: true, begins: "owner", reloads: 1, stop: true,
 			outcome: guestagentstate.StartStarted},
+		// A RESTART OF A SESSION ALREADY DOWN ENDS NONE: there is no end to wait for.
+		"active, a restart of a session down": {state: unitActive, restart: true, begins: "owner", reloads: 1,
+			outcome: guestagentstate.StartStarted},
+		"its attempt replaced after its admission": {state: unitActive, replaced: true, reloads: 1, after: unitActive,
+			outcome: guestagentstate.StartUnknown},
+		// A SESSION READ AS ANOTHER ATTEMPT REPLACED ITS OWN IS THAT ATTEMPT'S.
+		"its attempt replaced as its session is read": {state: unitActive, begins: "owner", reloads: 1,
+			after: unitActive, replacedAsRead: true, outcome: guestagentstate.StartUnknown},
+		// A CALLER GONE AS SYSTEMD SAID ITS UNIT STILL IS NO FINAL WORD.
+		"its caller gone as its unit is asked": {state: unitActive, begins: "owner", reloads: 1, after: unitActive,
+			goneAsAsked: true, outcome: guestagentstate.StartUnknown},
 		"inactive, started": {state: unitInactive, begins: "owner", starts: 1, outcome: guestagentstate.StartStarted},
 		"inactive, a restart is a start": {state: unitInactive, restart: true, begins: "owner", starts: 1,
 			outcome: guestagentstate.StartStarted},
@@ -332,8 +355,9 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 			outcome: guestagentstate.StartUnknown},
 		"an attempt whose lineage was never written": {state: unitActive, begins: "unlineaged", reloads: 1,
 			after: unitActive, outcome: guestagentstate.StartUnknown},
+		// ANOTHER START'S ATTEMPT MAY HAVE COME AFTER THIS ONE'S: could-not-tell.
 		"another start's attempt": {state: unitActive, begins: "other", reloads: 1, after: unitActive,
-			outcome: guestagentstate.StartNotStarted},
+			outcome: guestagentstate.StartUnknown},
 		"no new attempt": {state: unitActive, reloads: 1, jobErr: errors.New("refused"), after: unitActive,
 			outcome: guestagentstate.StartNotStarted},
 		"no new attempt, its start answering done": {state: unitInactive, starts: 1, after: unitActive,
@@ -348,10 +372,29 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 
 			ow := newOwned(t)
 			before := ended(t, ow, c.state)
+			if c.up {
+				before = up(t, ow)
+			}
 
 			// ANOTHER ASKER'S ANSWER BESIDE THE TICKET is its own to read, and stays.
 			if err := os.WriteFile(heldPath(ow.o.settle.ticket), []byte("{}"), 0o644); err != nil {
 				t.Fatal(err)
+			}
+
+			armed := false
+
+			if c.replacedAsRead {
+				read := ow.o.serve.readEvents
+				ow.o.serve.readEvents = func(unit string, limit int) ([]byte, error) {
+					events, err := read(unit, limit)
+					if armed {
+						armed = false
+
+						ow.begin(t, "")
+					}
+
+					return events, err
+				}
 			}
 
 			a := ow.o.Admit(t.Context(), c.restart)
@@ -360,7 +403,9 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 			}
 
 			// THE ATTEMPT IT ACTS ON IS THE ONE ADMITTED, whatever is recorded once it runs.
-			ow.begin(t, "")
+			if c.replaced {
+				ow.begin(t, "")
+			}
 
 			admitted := before
 
@@ -411,6 +456,12 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 				if c.cancel {
 					cancel()
 				}
+
+				armed = c.replacedAsRead
+
+				if c.goneAsAsked {
+					ow.onState = cancel
+				}
 			}
 
 			err := a.Start(ctx)
@@ -441,8 +492,8 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 // AN OWNER'S TICKET IS A RESUME OF ITS CONVERSATION (#1462), never its prompt again, of the attempt
 // recorded when it was asked: a begin's resume said to be begun here; a start that never recorded
 // an attempt as its request says; a begin whose agent never recorded a hook, its lineage saying it
-// was the begin given the prompt, with its prompt, never asked; a resume that sat idle, recording no
-// hook either, resumed without it; an attempt replaced meanwhile spent; no conversation refused; and
+// was the begin given the prompt, resumed all the same, never its prompt again; a resume that sat
+// idle resumed without it; an attempt replaced meanwhile spent; no conversation refused; and
 // an exit its owner chose no bar, the owner asking. Its attempts are the owner's, under its request.
 func TestAnOwnersTicketResumesItsConversation(t *testing.T) {
 	t.Parallel()
@@ -469,9 +520,11 @@ func TestAnOwnersTicketResumesItsConversation(t *testing.T) {
 			permissionMode: "acceptEdits"}, attempt: 1, begunWith: "prompt", hook: true,
 			want: agentStartConfig{conversation: conversation, resume: true, beganHere: true,
 				permissionMode: "acceptEdits"}},
-		"a scheduled run's begin that never ran": {cfg: agentStartConfig{conversation: conversation,
+		// AN OWNER'S START NEVER ASKS A SCHEDULED RUN'S PROMPT AGAIN, even of a begin no hook says ran:
+		// its exec may have handed the agent its prompt before any hook wrote.
+		"a scheduled run's begin no hook says ran": {cfg: agentStartConfig{conversation: conversation,
 			prompt: prompt}, attempt: 1, begunWith: "prompt",
-			want: agentStartConfig{conversation: conversation, prompt: prompt}},
+			want: agentStartConfig{conversation: conversation, resume: true, beganHere: true}},
 		"a scheduled run's resume that sat idle": {cfg: agentStartConfig{conversation: conversation,
 			prompt: prompt}, attempt: 1, begunWith: "resume",
 			want: agentStartConfig{conversation: conversation, resume: true, beganHere: true}},
@@ -569,8 +622,11 @@ func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 		spent  bool
 		// exited records the ticket attempt's end as its owner's choice; untold leaves the start no
 		// conversation.
-		exited  bool
-		untold  bool
+		exited bool
+		untold bool
+		// record is the owner's start's record: "" its start under way, "ended", "none" or
+		// "unreadable".
+		record  string
 		taken   bool
 		failed  bool
 		refused bool
@@ -582,10 +638,18 @@ func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 		"a settle's of an exit its owner chose": {ticket: &agentRestart{Settle: true}, exited: true},
 		"a supervisor's with no conversation":   {ticket: &agentRestart{}, untold: true},
 		"an owner's with no conversation":       {ticket: &agentRestart{Owner: true}, untold: true, refused: true},
-		"a spent owner's":                       {ticket: &agentRestart{Owner: true}, spent: true},
-		"none":                                  {},
-		"one unreadable":                        {raw: "{", failed: true},
-		"settle and owner":                      {ticket: &agentRestart{Owner: true, Settle: true}, failed: true},
+		// AN OWNER'S TICKET WHOSE START HAS ENDED, or none is recorded under way, is no later start's.
+		"an owner's whose start ended":          {ticket: &agentRestart{Owner: true}, record: "ended"},
+		"an owner's, another's start under way": {ticket: &agentRestart{Owner: true}, record: "another's"},
+		"an owner's with no start recorded":     {ticket: &agentRestart{Owner: true}, record: "none"},
+		"an owner's, its start's record unreadable": {ticket: &agentRestart{Owner: true}, record: "unreadable",
+			failed: true},
+		"an owner's with no conversation, its start ended": {ticket: &agentRestart{Owner: true}, untold: true,
+			record: "ended"},
+		"a spent owner's":  {ticket: &agentRestart{Owner: true}, spent: true},
+		"none":             {},
+		"one unreadable":   {raw: "{", failed: true},
+		"settle and owner": {ticket: &agentRestart{Owner: true, Settle: true}, failed: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -623,7 +687,25 @@ func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 				cfg.conversation = ""
 			}
 
-			got, r, ok, err := ownersStart(cfg, path, sc.rootOnly)
+			record := filepath.Join(filepath.Dir(sc.state), "agent-owner-start")
+
+			switch c.record {
+			case "":
+				ownerStartAs(t, record, guestagentstate.StartStarting)
+			case "ended":
+				ownerStartAs(t, record, guestagentstate.StartNotStarted)
+			case "another's":
+				if err := writeRootRecord(record, agentOwnerStart{Request: "fedcba9876543210fedcba9876543210",
+					At: time.Now().UTC(), Outcome: guestagentstate.StartStarting}); err != nil {
+					t.Fatal(err)
+				}
+			case "unreadable":
+				if err := os.WriteFile(record, []byte("{"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			got, r, ok, err := ownersStart(cfg, path, record, sc.rootOnly)
 			if (err != nil) != (c.failed || c.refused) || c.failed != errors.Is(err, errOwnerTicketUnread) {
 				t.Fatalf("answered %v, want unread %t, refused %t", err, c.failed, c.refused)
 			}
@@ -675,9 +757,21 @@ func TestAnOwnersTicketReplacedBetweenItsReadsIsNotTakenUp(t *testing.T) {
 	}
 
 	cfg := agentStartConfig{conversation: conversation, state: sc.state, attempt: sc.attempt}
+	record := filepath.Join(filepath.Dir(sc.state), "agent-owner-start")
+	ownerStartAs(t, record, guestagentstate.StartStarting)
 
-	if got, r, ok, err := ownersStart(cfg, path, roots); ok || err != nil || got != cfg {
+	if got, r, ok, err := ownersStart(cfg, path, record, roots); ok || err != nil || got != cfg {
 		t.Fatalf("a ticket replaced between its reads was taken up: %+v, %+v, %t, %v", got, r, ok, err)
+	}
+}
+
+// ownerStartAs records the owner's start of the tests' ticket at path with outcome, now.
+func ownerStartAs(t *testing.T, path, outcome string) {
+	t.Helper()
+
+	if err := writeRootRecord(path, agentOwnerStart{Request: "0123456789abcdef0123456789abcdef", At: time.Now().UTC(),
+		Outcome: outcome}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -697,15 +791,22 @@ func TestAnOwnersTicketUnreadTheSecondTimeStartsNothing(t *testing.T) {
 
 	// ITS FIRST READ ITS ONLY GOOD ONE.
 	reads := 0
-	roots := func(os.FileInfo) bool {
+	roots := func(fi os.FileInfo) bool {
+		if fi.Name() != "agent-restart" {
+			return true
+		}
+
 		reads++
 
 		return reads == 1
 	}
 
 	cfg := agentStartConfig{conversation: conversation, state: sc.state, attempt: sc.attempt}
+	record := filepath.Join(filepath.Dir(sc.state), "agent-owner-start")
+	ownerStartAs(t, record, guestagentstate.StartStarting)
 
-	if got, r, ok, err := ownersStart(cfg, path, roots); ok || !errors.Is(err, errOwnerTicketUnread) || got != cfg {
+	if got, r, ok, err := ownersStart(cfg, path, record, roots); ok || !errors.Is(err, errOwnerTicketUnread) ||
+		got != cfg || reads != 2 {
 		t.Fatalf("a ticket unread the second time answered %+v, %+v, %t, %v; want nothing started", got, r, ok, err)
 	}
 }

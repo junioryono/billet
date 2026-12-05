@@ -131,6 +131,8 @@ type fakeEdge struct {
 	// read is refused with once a start was asked.
 	startRaw    string
 	readRefused int
+	// readByAccess has Cloudflare Access refuse a read in the edge's place, once a start was asked.
+	readByAccess bool
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -277,8 +279,14 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		}
 		e.mu.Lock()
 		agent, refused := e.readAgent, e.readRefused != 0 && e.startedFor != ""
-		status := e.readRefused
+		status, byAccess := e.readRefused, e.readByAccess && e.startedFor != ""
 		e.mu.Unlock()
+		if byAccess {
+			w.Header().Set("Cf-Access-Error", "access.denied")
+			w.WriteHeader(http.StatusForbidden)
+
+			return
+		}
 		if refused {
 			writeJSON(w, status, map[string]any{"error": map[string]string{"code": "not_found",
 				"message": "no such workspace"}})

@@ -183,6 +183,37 @@ func theOwner(t *testing.T) *webauth.Grant {
 	return person(t, "")
 }
 
+// A GRANT THAT ENDS WHILE THE OWNER IS PROVED IS TOLD NOTHING OF GITHUB'S ANSWER, its share
+// unchanged: the grant is read again before the proof's answer is.
+func TestAGrantEndedWhileTheOwnerIsProvedIsToldNothing(t *testing.T) {
+	t.Parallel()
+
+	g := hubot(t)
+	ws := &startingWorkspaces{fakeWorkspaces: sharedBackend(workspace.RoleCollaborator), answer: startRequest,
+		duringProof: func(s *startingWorkspaces) {
+			g.End()
+
+			s.mu.Lock()
+			defer s.mu.Unlock()
+
+			s.proofErr = &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden,
+				Message: "GitHub no longer lets"}
+		}}
+
+	code, body := send(t, workspacesAPI(t, ws), g, http.MethodPost, "/api/v1/workspaces/{id}/agent/start",
+		"/api/v1/workspaces/"+wsID(1)+"/agent/start", "")
+	if code == http.StatusAccepted || code == http.StatusForbidden || strings.Contains(string(body), "GitHub no longer lets") {
+		t.Fatalf("a start whose grant ended while its owner was proved answered %d: %s", code, body)
+	}
+
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+
+	if len(ws.asked) != 0 {
+		t.Fatalf("the guest was asked %v", ws.asked)
+	}
+}
+
 // WHAT LET A PERSON IN IS READ AGAIN ONCE THE OWNER IS PROVED, and the guest is asked nothing where
 // it changed meanwhile: a collaborator's share revoked, or the workspace moved to another compute,
 // while GitHub was asked about the owner starts nothing.

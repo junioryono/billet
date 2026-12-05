@@ -99,7 +99,7 @@ func agentSessionWords(a apiwire.AgentState) string {
 			words += " (it was started again " + strconv.Itoa(a.Restarts) + " times in a row)"
 		}
 
-		return words + "; `billet ws agent start` starts it again on its conversation"
+		return words + "; `billet ws agent start <workspace>` starts it again on its conversation"
 	default:
 		return "its session is " + strconv.Quote(a.Session)
 	}

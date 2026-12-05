@@ -3,7 +3,6 @@ package apiwire
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -51,8 +50,8 @@ func TestAStartIsFollowedWithinItsBound(t *testing.T) {
 		stopped bool
 	}{
 		"settled at once": {shows: []shown{read(request, AgentStartEnded)}, outcome: AgentStartEnded, shown: true},
-		"settled later": {shows: []shown{read(request, AgentStartStarting), read(strings.Repeat("ab", 16),
-			AgentStartStarted), read(request, AgentStartNotStarted)}, outcome: AgentStartNotStarted,
+		"settled later": {shows: []shown{read(request, AgentStartStarting), read(request,
+			AgentStartStarting), read(request, AgentStartNotStarted)}, outcome: AgentStartNotStarted,
 			took: 2 * time.Second, shown: true},
 		"never settled": {shows: []shown{read(request, AgentStartStarting)}, outcome: AgentStartStarting,
 			took: 10 * time.Second},
@@ -96,35 +95,70 @@ func TestAStartIsFollowedWithinItsBound(t *testing.T) {
 // fmtStop is a show refused as one that may no longer be shown, wrapped as a follower wraps it.
 func fmtStop() error { return errors.Join(errors.New("404"), ErrStopFollowing) }
 
-// A FOLLOW WHOSE CALLER STOPS ASKING ENDS WITH ITS CALLER'S ERROR, never as its own bound passing:
-// a follower whose grant ended is told nothing settled, and no start as followed to its end.
+// A FOLLOW WHOSE CALLER STOPS ASKING ENDS WITH ITS CALLER'S ERROR, never as its own bound passing,
+// whatever the show it was in the middle of said: a follower whose grant ended is told nothing
+// settled, and no start as followed to its end.
 func TestAFollowWhoseCallerStopsAskingSaysSo(t *testing.T) {
 	t.Parallel()
 
+	const request = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+
+	for name, outcome := range map[string]string{"while it starts": AgentStartStarting,
+		"as it is shown started": AgentStartStarted} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+
+				shows := 0
+
+				got, agent, err := FollowStart(ctx, request, func(context.Context) (*AgentState, error) {
+					said := AgentStartStarting
+					if shows++; shows == 2 {
+						cancel()
+
+						said = outcome
+					}
+
+					return &AgentState{Read: AgentRead, StartRequest: request, StartOutcome: said}, nil
+				}, time.Minute, time.Second)
+				if !errors.Is(err, context.Canceled) || got != AgentStartStarting || agent != nil {
+					t.Fatalf("a follow whose caller stopped answered %q, %+v, %v; want starting and its error", got,
+						agent, err)
+				}
+			})
+		})
+	}
+
+	// ITS OWN BOUND PASSING IS NO ERROR.
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-
-		shows := 0
-
-		outcome, agent, err := FollowStart(ctx, "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e", func(context.Context) (*AgentState, error) {
-			if shows++; shows == 2 {
-				cancel()
-			}
-
-			return &AgentState{Read: AgentRead, StartRequest: "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e", StartOutcome: AgentStartStarting}, nil
+		got, _, err := FollowStart(t.Context(), request, func(context.Context) (*AgentState, error) {
+			return &AgentState{Read: AgentRead, StartRequest: request, StartOutcome: AgentStartStarting}, nil
 		}, time.Minute, time.Second)
-		if !errors.Is(err, context.Canceled) || outcome != AgentStartStarting || agent != nil {
-			t.Fatalf("a follow whose caller stopped answered %q, %+v, %v; want starting and its error", outcome,
-				agent, err)
+		if err != nil || got != AgentStartStarting {
+			t.Fatalf("a follow past its own bound answered %q, %v", got, err)
 		}
+	})
+}
 
-		// ITS OWN BOUND PASSING IS NO ERROR.
-		outcome, _, err = FollowStart(t.Context(), "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e", func(context.Context) (*AgentState, error) {
-			return &AgentState{Read: AgentRead, StartRequest: "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e", StartOutcome: AgentStartStarting}, nil
-		}, time.Minute, time.Second)
-		if err != nil || outcome != AgentStartStarting {
-			t.Fatalf("a follow past its own bound answered %q, %v", outcome, err)
+// A START ANOTHER HAS REPLACED IN ITS GUEST'S RECORD CAN NO LONGER BE READ: the follow ends at once,
+// could-not-tell, never waiting out its bound for a start that is over.
+func TestAStartAnotherReplacedIsUnknown(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		began := time.Now()
+
+		got, agent, err := FollowStart(t.Context(), "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+			func(context.Context) (*AgentState, error) {
+				return &AgentState{Read: AgentRead, StartRequest: "6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f",
+					StartOutcome: AgentStartStarting}, nil
+			}, time.Minute, time.Second)
+		if err != nil || got != AgentStartUnknown || agent != nil || time.Since(began) != 0 {
+			t.Fatalf("a replaced start answered %q, %+v, %v after %v; want unknown at once", got, agent, err,
+				time.Since(began))
 		}
 	})
 }

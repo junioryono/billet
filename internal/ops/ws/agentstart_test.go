@@ -20,14 +20,15 @@ func TestAgentStartSaysWhatBecameOfTheStart(t *testing.T) {
 	request := strings.Repeat("5e", 16)
 
 	for name, tc := range map[string]struct {
-		args    []string
-		answer  apiwire.StartAgentResponse
-		raw     string
-		refused int
-		agent   *apiwire.AgentState
-		restart bool
-		ok      bool
-		says    string
+		args     []string
+		answer   apiwire.StartAgentResponse
+		raw      string
+		refused  int
+		byAccess bool
+		agent    *apiwire.AgentState
+		restart  bool
+		ok       bool
+		says     string
 	}{
 		// AN ANSWER THAT SAYS NOTHING OF A RESTART IS NOT TAKEN FOR A PLAIN START'S.
 		"no restart said": {args: []string{"agent", "start", id}, raw: `{"workspace":"` + id + `","request":"` +
@@ -38,6 +39,9 @@ func TestAgentStartSaysWhatBecameOfTheStart(t *testing.T) {
 		"its workspace no longer theirs": {args: []string{"agent", "start", id},
 			answer: apiwire.StartAgentResponse{Workspace: id, Request: request}, refused: 404,
 			says: "can no longer be followed: no such workspace"},
+		"a proxy refusing its follow": {args: []string{"agent", "start", id},
+			answer: apiwire.StartAgentResponse{Workspace: id, Request: request}, byAccess: true,
+			says: "can no longer be followed: this control plane is behind Cloudflare Access"},
 		"started": {args: []string{"agent", "start", id}, answer: apiwire.StartAgentResponse{Workspace: id,
 			Request: request}, agent: &apiwire.AgentState{Read: apiwire.AgentRead, Session: "up", State: "none",
 			StartRequest: request, StartOutcome: apiwire.AgentStartStarted}, ok: true, says: "stayed up"},
@@ -68,6 +72,7 @@ func TestAgentStartSaysWhatBecameOfTheStart(t *testing.T) {
 
 			e := newFakeEdge(t)
 			e.startAnswer, e.readAgent, e.startRaw, e.readRefused = tc.answer, tc.agent, tc.raw, tc.refused
+			e.readByAccess = tc.byAccess
 
 			out := &syncBuffer{}
 			env := testEnv(t, out, nil)

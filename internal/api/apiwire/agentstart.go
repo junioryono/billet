@@ -46,12 +46,23 @@ func FollowStart(ctx context.Context, request string, show func(context.Context)
 	for {
 		agent, err := show(ctx)
 
+		// A CALLER GONE WHILE IT WAS SHOWN IS ANSWERED NOTHING IT WAS SHOWN.
+		if perr := parent.Err(); perr != nil && !errors.Is(err, ErrStopFollowing) {
+			return AgentStartStarting, nil, perr
+		}
+
 		switch {
 		case errors.Is(err, ErrStopFollowing):
 			return AgentStartStarting, nil, err
 		case err == nil:
 			if outcome, settled := StartOutcomeOf(agent, request); settled {
 				return outcome, agent, nil
+			}
+
+			// ANOTHER START RECORDED SINCE: its guest keeps the last alone, and what became of this
+			// one can no longer be read.
+			if agent != nil && agent.Read == AgentRead && agent.StartRequest != "" && agent.StartRequest != request {
+				return AgentStartUnknown, nil, nil
 			}
 		}
 

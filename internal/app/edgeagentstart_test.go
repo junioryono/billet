@@ -66,6 +66,12 @@ func TestAnOwnersStartIsAskedOfItsGuestThroughItsNode(t *testing.T) {
 		"a node that does not know the kind": {ws: running,
 			plane: &agentPlane{err: fmt.Errorf("x: %w", nodeplane.ErrStreamUnknownKind)}, want: refuseAgentNodeTooOld,
 			opens: 1},
+		"a workspace not proved running yet": {ws: running,
+			plane: &agentPlane{err: fmt.Errorf("x: %w", nodeplane.ErrStreamNotRunning)},
+			want:  refuseAgentNotYetRunning, opens: 1},
+		"an open the node could not carry": {ws: running,
+			plane: &agentPlane{err: fmt.Errorf("x: %w", nodeplane.ErrStreamUnavailable)}, want: refuseAgentUnreached,
+			opens: 1},
 		"a node that runs no such workspace": {ws: running,
 			plane: &agentPlane{err: fmt.Errorf("x: %w", nodeplane.ErrStreamNotFound)}, want: refuseAgentNotRunning,
 			opens: 1},
@@ -96,8 +102,11 @@ func TestAnOwnersStartIsAskedOfItsGuestThroughItsNode(t *testing.T) {
 						t.Fatalf("answered %q, %v; want %v", got, err, tc.want)
 					}
 
-					if len(forgot) != 0 {
-						t.Errorf("a start not accepted dropped the agent's state kept for %v", forgot)
+					// A START WHOSE ANSWER WAS LOST DROPS WHAT WAS KEPT FROM BEFORE IT, as an accepted one
+					// does; a start refused keeps it.
+					if lost := tc.want == refuseAgentUnreached; lost != (len(forgot) == 1 && forgot[0] == "c1") ||
+						!lost && len(forgot) != 0 {
+						t.Errorf("a start refused as %q dropped the agent's state kept for %v", tc.want.Message, forgot)
 					}
 				} else {
 					if err != nil || got != request {

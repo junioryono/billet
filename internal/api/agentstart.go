@@ -77,12 +77,12 @@ func (o *WorkspaceOps) StartAgent(ctx context.Context, g *webauth.Grant, id stri
 		return StartAgentResponse{}, refuseAccessMoved
 	}
 
-	if proved != nil {
-		return StartAgentResponse{}, asRefusal(proved)
-	}
-
 	if !stillAuthorised(ctx, g, time.Now()) {
 		return StartAgentResponse{}, afterRead(ctx, g, time.Now())
+	}
+
+	if proved != nil {
+		return StartAgentResponse{}, asRefusal(proved)
 	}
 
 	request, err := starter.StartAgent(ctx, again.Workspace, restart)

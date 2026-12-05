@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,58 +103,52 @@ func TestTheToolStartsAnAgentAndSaysWhatBecameOfIt(t *testing.T) {
 	}
 }
 
-// A CALL WHOSE PROOFS AND ASK SPENT ITS BOUND FOLLOWS NOTHING: it answers the start accepted and
-// starting at once, so its answer is written within the edge's write timeout. Not parallel: it
-// shortens the bound every call reads.
-func TestACallWhoseAskSpentItsBoundFollowsNothing(t *testing.T) {
+// A CALL FOLLOWS ITS START ONLY FOR WHAT IS LEFT OF ITS OWN BOUND once its proofs and its ask are
+// done: none where they spent it, answering the start accepted and starting at once, and the rest
+// where some is left, at least one show among it. Not parallel: it shortens the bound every call
+// reads.
+func TestACallFollowsOnlyWhatIsLeftOfItsBound(t *testing.T) {
 	kept := startCallFor
-	startCallFor = 50 * time.Millisecond
 
 	t.Cleanup(func() { startCallFor = kept })
 
-	b := startingOf(apiwire.AgentStartStarted)
+	for name, c := range map[string]struct {
+		bound, ask time.Duration
+		shown      bool
+	}{
+		"its ask spent it":   {bound: 50 * time.Millisecond, ask: 100 * time.Millisecond},
+		"some of it is left": {bound: 600 * time.Millisecond, ask: 100 * time.Millisecond, shown: true},
+	} {
+		startCallFor = c.bound
 
-	var shows int
+		b := startingOf(apiwire.AgentStartStarting)
+		b.slow = c.ask
 
-	b.shown = func(*startingBackend) { shows++ }
-	b.slow = 100 * time.Millisecond
+		var shows atomic.Int32
 
-	srv := edge(t, Handler(api.NewWorkspaceOps(b), api.NewScheduleOps(nil, time.Now), "test"),
-		grants{"me": token(t, "1001")})
-	me := session(t, srv, "me", "", nil)
+		b.shown = func(*startingBackend) { shows.Add(1) }
 
-	res := call(t, me, "start_workspace_agent", map[string]any{"id": mine})
-	if res.IsError {
-		t.Fatalf("the start was refused: %+v", res)
-	}
+		srv := edge(t, Handler(api.NewWorkspaceOps(b), api.NewScheduleOps(nil, time.Now), "test"),
+			grants{"me": token(t, "1001")})
+		me := session(t, srv, "me", "", nil)
 
-	var got StartAgentResult
+		asked := time.Now()
+		res := call(t, me, "start_workspace_agent", map[string]any{"id": mine})
+		took := time.Since(asked)
 
-	structured(t, res, &got)
+		if res.IsError {
+			t.Fatalf("%s: the start was refused: %+v", name, res)
+		}
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
+		var got StartAgentResult
 
-	if got.Request != aStart || got.Outcome != apiwire.AgentStartStarting || got.Agent != nil || shows != 0 {
-		t.Fatalf("a call past its bound answered %+v after %d shows, want starting and none", got, shows)
-	}
+		structured(t, res, &got)
 
-	// ONE WITH SOME OF ITS BOUND LEFT FOLLOWS FOR THAT, AND NO LONGER: a start still under way is
-	// answered starting once it passes.
-	startCallFor = 300 * time.Millisecond
-	b.slow, b.outcome = 0, apiwire.AgentStartStarting
-
-	b.mu.Unlock()
-
-	asked := time.Now()
-	res = call(t, me, "start_workspace_agent", map[string]any{"id": mine})
-
-	b.mu.Lock()
-
-	structured(t, res, &got)
-
-	if res.IsError || got.Outcome != apiwire.AgentStartStarting || time.Since(asked) > 10*time.Second {
-		t.Fatalf("a call with its bound nearly spent answered %+v after %v", got, time.Since(asked))
+		// NEVER PAST ITS OWN BOUND BY MORE THAN A SHOW'S PACE, whatever a start does.
+		if got.Request != aStart || got.Outcome != apiwire.AgentStartStarting || got.Agent != nil ||
+			(shows.Load() > 0) != c.shown || took > c.bound+startFollowEvery+5*time.Second {
+			t.Fatalf("%s: answered %+v after %d shows and %v", name, got, shows.Load(), took)
+		}
 	}
 }
 

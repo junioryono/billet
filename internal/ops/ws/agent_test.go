@@ -43,7 +43,7 @@ func TestAShowSaysWhatItsAgentIsDoingAsItsGuestsWord(t *testing.T) {
 			says: []string{"its session is up (started again 2 times in a row after it ended unexpectedly)"}},
 		"exited by its owner": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "exited",
 			State: "finished", Exit: "deliberate"},
-			says: []string{"exited by its own choice", "is not started again", "`billet ws agent start` starts it " +
+			says: []string{"exited by its own choice", "is not started again", "`billet ws agent start <workspace>` starts it " +
 				"again on its conversation", "finished responding"}, not: []string{"times in a row", "systemctl"}},
 		// #1462: THE LAST START ITS OWNER ASKED, and what became of it, its words outside the set quoted.
 		"an owner's start under way": {agent: apiwire.AgentState{Read: apiwire.AgentRead, Session: "up", State: "none",

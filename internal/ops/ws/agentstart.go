@@ -93,9 +93,11 @@ func agentCmd(ctx context.Context, env cli.Env, args []string) error {
 	) {
 		ws, err := cl.get(ctx, id)
 
+		// A PROXY IN FRONT OF THE EDGE REFUSING IT IS ONE TOO, in its own words.
 		if refused, ok := errors.AsType[*apiError](err); ok && (refused.status == http.StatusUnauthorized ||
-			refused.status == http.StatusForbidden || refused.status == http.StatusNotFound) {
-			stopped = refused
+			refused.status == http.StatusForbidden || refused.status == http.StatusNotFound) ||
+			errors.Is(err, errBehindAccess) {
+			stopped = err
 
 			return nil, apiwire.ErrStopFollowing
 		}

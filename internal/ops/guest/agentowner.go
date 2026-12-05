@@ -38,8 +38,7 @@ const (
 	defaultAgentOwnerStart = "/run/billet/agent-owner-start"
 )
 
-// ownerTicket is where the unit's start looks for an owner's ticket; a variable so a test names its
-// own.
+// ownerTicket is where the unit's start looks for an owner's ticket.
 var ownerTicket = defaultAgentRestart
 
 // agentStopWait bounds an owner's restart's wait for the session it ends: the agent's command
@@ -84,6 +83,26 @@ func ownersAttempt(path, attempt string, roots func(iofs.FileInfo) bool) bool {
 	return ok && l.Owner
 }
 
+// ownerStartUnderWay says the owner's start request is the one recorded at path as still under
+// way, at now; none recorded is false, and a record that cannot be read is an error.
+func ownerStartUnderWay(path, request string, roots func(iofs.FileInfo) bool, now time.Time) (bool, error) {
+	var r agentOwnerStart
+
+	switch err := readRootRecord(path, roots, ownerStartMembers, &r); {
+	case errors.Is(err, os.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+
+	return r.Request == request && r.Outcome == guestagentstate.StartStarting && now.Sub(r.At) <= ownerStartLapse,
+		nil
+}
+
+// ownerStartRecord is where the unit's start reads whether an owner's start is under way: the
+// state service's record.
+var ownerStartRecord = defaultAgentOwnerStart
+
 // errOwnerTicketUnread is an owner's ticket the unit's start could not read: what it asks cannot
 // be told, so nothing is started on it, nor as the request says.
 var errOwnerTicketUnread = errors.New("the agent's restart could not be read, so nothing is started")
@@ -93,14 +112,27 @@ var errOwnerTicketUnread = errors.New("the agent's restart could not be read, so
 // rules make of it), or an owner's spent (its attempt no longer the one recorded) is false, and the
 // start goes as its request says; one that is there and cannot be read, or an owner's its rules
 // refuse, is an error, and nothing is started.
-func ownersStart(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) (agentStartConfig,
+func ownersStart(c agentStartConfig, path, record string, roots func(iofs.FileInfo) bool) (agentStartConfig,
 	agentRestart, bool, error,
 ) {
-	switch _, err := readRestart(path, roots); {
+	first, err := readRestart(path, roots)
+
+	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return c, agentRestart{}, false, nil
 	case err != nil:
 		return c, agentRestart{}, false, errOwnerTicketUnread
+	case !first.Owner:
+		return c, agentRestart{}, false, nil
+	}
+
+	// AN OWNER'S TICKET IS TAKEN UP ONLY WHILE ITS START IS UNDER WAY, as the owner's start's record
+	// says: one its start has ended on, refused or carried out, is no later start's to act on.
+	switch outstanding, err := ownerStartUnderWay(record, first.Request, roots, time.Now()); {
+	case err != nil:
+		return c, agentRestart{}, false, errOwnerTicketUnread
+	case !outstanding:
+		return c, agentRestart{}, false, nil
 	}
 
 	owned, r, err := restartOf(c, path, roots)
@@ -285,13 +317,20 @@ func (o agentOwner) Admit(ctx context.Context, restart bool) guestcheckout.Admis
 		return refuse(guestcheckout.WhyStarting)
 	}
 
-	switch answer := agentAnswer(o.serve)(ctx); answer.Session {
+	answer := agentAnswer(o.serve)(ctx)
+
+	switch answer.Session {
 	case guestagentstate.SessionRestarting:
 		return refuse(guestcheckout.WhyRestarting)
 	case guestagentstate.SessionUnknown:
 		return refuse(guestcheckout.WhyAgent)
 	case guestagentstate.SessionUp:
-		if state == unitActive && !restart {
+		switch {
+		case attempt == "":
+			// AN AGENT UP WITH NO ATTEMPT RECORDED is one nothing accounts for, whose end nothing
+			// would prove: nothing is started over it, nor its session ended.
+			return refuse(guestcheckout.WhyAgent)
+		case state == unitActive && !restart:
 			return refuse(guestcheckout.WhyRunning)
 		}
 	}
@@ -319,7 +358,8 @@ func (o agentOwner) Admit(ctx context.Context, restart bool) guestcheckout.Admis
 	}
 
 	return guestcheckout.Admission{Request: request, Start: func(ctx context.Context) error {
-		return o.carry(ctx, request, attempt, state, restart)
+		// A SESSION ENDED ONLY WHERE ONE WAS UP: one already down has no end to wait for.
+		return o.carry(ctx, request, attempt, state, restart && answer.Session == guestagentstate.SessionUp)
 	}, Abandon: func() {
 		// NEVER CARRIED OUT, its asker never having heard it accepted.
 		if err := o.recordOutcome(request, guestagentstate.StartNotStarted); err != nil {
@@ -334,7 +374,7 @@ func (o agentOwner) Admit(ctx context.Context, restart bool) guestcheckout.Admis
 // started where its agent recorded its end, and started where its start answered done; none of
 // this start's, with nothing still under way, is not started; and a start cut short (its context
 // ended, systemd's job perhaps still carried out) or still moving is could-not-tell.
-func (o agentOwner) carry(ctx context.Context, request, attempt, state string, restart bool) error {
+func (o agentOwner) carry(ctx context.Context, request, attempt, state string, stop bool) error {
 	outcome := guestagentstate.StartUnknown
 
 	defer func() {
@@ -344,7 +384,7 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, r
 	}()
 
 	active := state == unitActive
-	ticket := agentRestart{Attempt: attempt, Request: request, Owner: true, Stop: restart && active}
+	ticket := agentRestart{Attempt: attempt, Request: request, Owner: true, Stop: stop && active}
 
 	// ITS TICKET ALONE: the answer a held restart leaves beside it is its own asker's to read.
 	if err := writeRootRecord(o.settle.ticket, ticket); err != nil {
@@ -368,31 +408,47 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, r
 	case ctx.Err() != nil || o.moving(ctx):
 		// CUT SHORT, OR STILL MOVING, FIRST: systemd's job may yet begin, or begin again, this
 		// start's attempt, and what is recorded now is no final word on it.
-	case now != attempt && !began:
-		// AN ATTEMPT BEGUN WHOSE ORIGIN CANNOT BE TOLD: its lineage unwritten or unread.
 	case ours && end != nil:
 		outcome = guestagentstate.StartEnded
 	case ours && started == nil:
-		// ANSWERED DONE IS STARTED ONLY ON ITS SESSION UP: a start a settle ended before its agent
-		// ran answers done too.
-		if o.sessionUp(ctx) {
+		// ANSWERED DONE IS STARTED ONLY ON ITS SESSION UP, AND OF ITS OWN ATTEMPT STILL: a start a
+		// settle ended before its agent ran answers done too, and a session read after another
+		// attempt replaced it is that attempt's.
+		if o.sessionUp(ctx) && o.stillAttempt(now) {
 			outcome = guestagentstate.StartStarted
 		}
-	case ours:
-		// ITS ATTEMPT BEGUN, ITS START NOT ANSWERED DONE: could-not-tell.
+	case now != attempt:
+		// ANOTHER ATTEMPT, OR ONE WHOSE ORIGIN CANNOT BE TOLD: this start's may have run between
+		// the two, and what became of it is could-not-tell.
 	default:
-		// NOTHING OF THIS START'S, AND NOTHING UNDER WAY: whatever held it back (a settle, a stop
-		// meanwhile, a session that would not end, its attempt replaced first, another's start).
+		// NOTHING NEW RECORDED, AND NOTHING UNDER WAY: whatever held it back (a settle, a stop
+		// meanwhile, a session that would not end, a ticket another asker's took the place of).
 		outcome = guestagentstate.StartNotStarted
+	}
+
+	// A CALLER GONE WHILE IT WAS JUDGED SAYS NOTHING FINAL: systemd's job may yet move.
+	if ctx.Err() != nil {
+		outcome = guestagentstate.StartUnknown
 	}
 
 	if started != nil {
 		return fmt.Errorf("the owner's start of the agent: %w", started)
 	}
 
-	o.say("started the agent again at its owner's asking")
+	if outcome == guestagentstate.StartStarted {
+		o.say("started the agent again at its owner's asking")
+	} else {
+		o.say("the owner's start of the agent was carried out, and what became of it is " + outcome)
+	}
 
 	return nil
+}
+
+// stillAttempt says attempt is still the one recorded.
+func (o agentOwner) stillAttempt(attempt string) bool {
+	now, err := readAttempt(o.settle.attempt, o.settle.rootOnly)
+
+	return err == nil && now == attempt
 }
 
 // sessionUp says the agent's session is up, as the state service would answer it now.
