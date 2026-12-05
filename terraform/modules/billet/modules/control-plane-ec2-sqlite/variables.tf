@@ -195,7 +195,7 @@ variable "instance_profile_name" {
 # lookup of the profile, because a profile created in the same apply is unknown
 # at plan and the grant's count must not depend on it.
 variable "instance_profile_role_name" {
-  description = "The IAM role name behind instance_profile_name, when create_instance_profile is false. Required as soon as a backup bucket is created or adopted, or sealing_kms_key_arns names a key, because the controller's backup and sealing grants attach to whichever role it runs with — without it the bucket exists and no principal may write to it. Plan-known by construction (the opinionated root passes fleet-ec2's node_role_name); refused beside create_instance_profile = true, where it would be silently ignored."
+  description = "The IAM role name behind instance_profile_name, when create_instance_profile is false. Required as soon as a backup bucket is created or adopted, or sealing_kms_key_arns names a key, because the controller's backup and sealing grants attach to whichever role it runs with — without it the bucket exists and no principal may write to it, or the sealing keys are granted to nobody the controller runs as. Plan-known by construction (the opinionated root passes fleet-ec2's node_role_name); refused beside create_instance_profile = true, where it would be silently ignored."
   type        = string
   default     = ""
 

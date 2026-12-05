@@ -76,12 +76,19 @@ func TestTheSealingAEADIsTheOneTheOperatingPageStates(t *testing.T) {
 	const deployment = "0123456789abcdef0123456789abcdef"
 
 	dataKeyID := strings.Repeat("a", 32)
-	place := ValuePlace{Domain: DomainBrowserContexts, Owner: "owner", DataKeyID: dataKeyID,
+	// AN OWNER LONGER THAN 127 BYTES, so its length is a varint of two bytes, as LEB128 writes
+	// 200: 0xC8 (200's low seven bits with the high bit set), then 0x01.
+	owner := strings.Repeat("o", 200)
+	if got := encoded(owner)[:2]; !bytes.Equal(got, []byte{0xC8, 0x01}) {
+		t.Fatalf("the test's own encoding writes 200 as %x, not LEB128's c801", got)
+	}
+
+	place := ValuePlace{Domain: DomainBrowserContexts, Owner: owner, DataKeyID: dataKeyID,
 		Fields: []Field{{Name: "version", Value: "v1"}, {Name: "name", Value: "profile"}}}
 
 	// THE VALUE'S ASSOCIATED DATA, whole: its format, then each binding as its name and its
 	// value, the caller's fields named field:<name>.
-	valueAD := encoded("billet-sealed-value/1", "deployment", deployment, "domain", "browser-contexts", "owner", "owner",
+	valueAD := encoded("billet-sealed-value/1", "deployment", deployment, "domain", "browser-contexts", "owner", owner,
 		"data_key", dataKeyID, "field:version", "v1", "field:name", "profile")
 
 	plain := make([]byte, 100)
@@ -163,7 +170,12 @@ func TestTheSealingAEADIsTheOneTheOperatingPageStates(t *testing.T) {
 	}
 
 	// A STREAM, opened segment by segment by the page's construction alone.
-	checkStream(t, dek, deployment, place, valueAD)
+	if StreamSegment != 65536 {
+		t.Fatalf("a stream's segment carries %d bytes, not the page's 65,536", StreamSegment)
+	}
+
+	checkStream(t, dek, deployment, place, valueAD, 65536, 10)
+	checkStream(t, dek, deployment, place, valueAD, 65536, 65536)
 
 	page, err := os.ReadFile(operatingPage)
 	if err != nil {
@@ -193,7 +205,7 @@ func TestTheSealingAEADIsTheOneTheOperatingPageStates(t *testing.T) {
 		"HKDF-SHA256 with the data key as its input key material, the salt as its salt, and as its info the string " +
 			"`billet-sealed-stream/1 subkey` followed by the value's associated data",
 		"segments of at most 64 KiB, each AES-256-GCM under the subkey with a 128-bit tag, its 96-bit nonce the " +
-			"prefix, the segment's index (4 bytes, big-endian) and a byte that is 1 for the last segment and 0 " +
+			"prefix, the segment's index (4 bytes, big-endian, from 0) and a byte that is 1 for the last segment and 0 " +
 			"otherwise, and its associated data the header",
 		"HMAC-SHA256 under the key itself of `billet-sealing-key-fingerprint/1`, the deployment and the key's id",
 	} {
@@ -206,10 +218,15 @@ func TestTheSealingAEADIsTheOneTheOperatingPageStates(t *testing.T) {
 // checkStream seals a stream of two segments and opens it with the standard library from
 // the page's construction: the header's salt and nonce prefix, the subkey from HKDF, and
 // each segment's nonce and associated data.
-func checkStream(t *testing.T, dek Key, deployment string, place ValuePlace, valueAD []byte) {
+func checkStream(t *testing.T, dek Key, deployment string, place ValuePlace, valueAD []byte, sizes ...int) {
 	t.Helper()
 
-	plain := make([]byte, StreamSegment+10)
+	total := 0
+	for _, n := range sizes {
+		total += n
+	}
+
+	plain := make([]byte, total)
 	if _, err := rand.Read(plain); err != nil {
 		t.Fatalf("draw a stream: %v", err)
 	}
@@ -249,9 +266,9 @@ func checkStream(t *testing.T, dek Key, deployment string, place ValuePlace, val
 
 	var got []byte
 
-	for index, size := range []int{StreamSegment, 10} {
+	for index, size := range sizes {
 		last := byte(0)
-		if index == 1 {
+		if index == len(sizes)-1 {
 			last = 1
 		}
 

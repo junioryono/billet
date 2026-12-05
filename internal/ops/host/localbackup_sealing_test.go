@@ -2015,6 +2015,19 @@ func TestCheckSaysWhatItDidNotAskAndWhatItCouldNotRead(t *testing.T) {
 
 	stageKeys(t, cfg, `DELETE FROM sealing_data_keys WHERE id = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'`)
 
+	// A DATA KEY UNDER A KEY THE LEDGER DOES NOT REGISTER withholds the summary: whatever
+	// this host holds, something sealed opens nowhere.
+	stageKeys(t, cfg, `INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped, created_at) VALUES
+		('abababababababababababababababab', 'workspace-secrets', 'repository:7', 'ffffffffffffffffffffffffffffffff',
+		'x', '2026-12-01T00:00:00Z')`)
+
+	if said := checkSays(t, cfg, true); strings.Contains(said, "holds every one") ||
+		!strings.Contains(said, "it does not register") {
+		t.Errorf("check with a dangling data key claimed every key:\n%s", said)
+	}
+
+	stageKeys(t, cfg, `DELETE FROM sealing_data_keys WHERE id = 'abababababababababababababababab'`)
+
 	if err := os.Chmod(filepath.Join(sealing.Dir(f.stateDir), sealing.FileName(keyID)), 0o640); err != nil {
 		t.Fatalf("chmod: %v", err)
 	}

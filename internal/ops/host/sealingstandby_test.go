@@ -51,10 +51,17 @@ func exportedKeys(t *testing.T, cfgPath string) string {
 	return filepath.Join(parent, entries[0].Name())
 }
 
-// controllerOpen opens a sealed value as the control plane of the host at cfgPath does:
-// through its own allocator over db, a handle that is a standby or holds the claim, and
-// the ring the assembly builds over that host's own key files.
-func controllerOpen(t *testing.T, cfgPath, deployment string, db *state.DB, v sealedValue) (string, error) {
+// controllerHandle is how a controller opens what is sealed: its allocator over its ledger
+// handle and the ring the assembly builds over its host's own key files, built once and
+// kept, as a running control plane keeps them.
+type controllerHandle struct {
+	a    *alloc.Allocator
+	ring sealing.Ring
+}
+
+// controllerOf is the handle of the host at cfgPath over db, a handle that is a standby or
+// holds the claim.
+func controllerOf(t *testing.T, cfgPath, deployment string, db *state.DB) controllerHandle {
 	t.Helper()
 
 	cfg, err := config.Load(cfgPath)
@@ -67,13 +74,19 @@ func controllerOpen(t *testing.T, cfgPath, deployment string, db *state.DB, v se
 		t.Fatalf("alloc.New: %v", err)
 	}
 
-	dk, err := a.ExistingDataKey(t.Context(), string(sealing.DomainWorkspaceSecrets), v.Owner)
+	return controllerHandle{a: a, ring: app.SealingRing(t.Context(), cfg, deployment, a)}
+}
+
+// open opens v through the handle's own ring, reading its owner's data key from the ledger.
+func (h controllerHandle) open(t *testing.T, v sealedValue) (string, error) {
+	t.Helper()
+
+	dk, err := h.a.ExistingDataKey(t.Context(), string(sealing.DomainWorkspaceSecrets), v.Owner)
 	if err != nil {
 		t.Fatalf("ExistingDataKey: %v", err)
 	}
 
-	opened, err := app.SealingRing(t.Context(), cfg, deployment, a).OpenValue(t.Context(), dataKeyPlaceOf(dk),
-		dk.Wrapped, sealedPlace(v.Owner, dk.ID), v.Sealed)
+	opened, err := h.ring.OpenValue(t.Context(), dataKeyPlaceOf(dk), dk.Wrapped, sealedPlace(v.Owner, dk.ID), v.Sealed)
 
 	return string(opened.Reveal()), err
 }
@@ -99,7 +112,7 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 		t.Fatalf("host A's claim: %v", err)
 	}
 
-	if got, err := controllerOpen(t, f.configPath, f.deployment, active, v); err != nil || got != "promoted-value" {
+	if got, err := controllerOf(t, f.configPath, f.deployment, active).open(t, v); err != nil || got != "promoted-value" {
 		t.Fatalf("the active controller opened %q, %v", got, err)
 	}
 
@@ -114,7 +127,12 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 
 	standby, closeStandby := openHeld(t, standbyDir, dsn, state.OpenPostgresStandby)
 
-	if _, err := controllerOpen(t, standbyCfg, f.deployment, standby, v); !errors.Is(err, sealing.ErrKeyAbsent) {
+	// ONE HANDLE FOR HOST B, kept from its standby's start through its promotion and the
+	// import, as its running control plane keeps one: what it opens after the import, it
+	// opens with no restart.
+	b := controllerOf(t, standbyCfg, f.deployment, standby)
+
+	if _, err := b.open(t, v); !errors.Is(err, sealing.ErrKeyAbsent) {
 		t.Fatalf("a standby without the keys opened the value: %v", err)
 	}
 
@@ -143,7 +161,7 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 	}
 
 	// PROMOTED, AND STILL WITHOUT THE KEYS: a promotion carries the ledger and never a key.
-	if _, err := controllerOpen(t, standbyCfg, f.deployment, standby, v); !errors.Is(err, sealing.ErrKeyAbsent) {
+	if _, err := b.open(t, v); !errors.Is(err, sealing.ErrKeyAbsent) {
 		t.Fatalf("a promoted standby without the keys opened the value: %v", err)
 	}
 
@@ -155,7 +173,7 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 		t.Fatalf("key import on host B: %v\n%s", err, out)
 	}
 
-	if got, err := controllerOpen(t, standbyCfg, f.deployment, standby, v); err != nil || got != "promoted-value" {
+	if got, err := b.open(t, v); err != nil || got != "promoted-value" {
 		t.Fatalf("the promoted standby, holding the keys, opened %q, %v", got, err)
 	}
 
@@ -174,8 +192,9 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 	}
 
 	formerActive, closeFormer := openHeld(t, f.stateDir, dsn, state.OpenPostgresStandby)
+	former := controllerOf(t, f.configPath, f.deployment, formerActive)
 
-	if _, err := controllerOpen(t, f.configPath, f.deployment, formerActive, v); !errors.Is(err, sealing.ErrKeyAbsent) {
+	if _, err := former.open(t, v); !errors.Is(err, sealing.ErrKeyAbsent) {
 		t.Fatalf("host A opened a value re-wrapped under a key it never imported: %v", err)
 	}
 
@@ -185,7 +204,7 @@ func TestAPromotedStandbyOpensWhatItsPredecessorSealedOnceItHoldsTheKeys(t *test
 		t.Fatalf("key import on host A: %v\n%s", err, out)
 	}
 
-	if got, err := controllerOpen(t, f.configPath, f.deployment, formerActive, v); err != nil || got != "promoted-value" {
+	if got, err := former.open(t, v); err != nil || got != "promoted-value" {
 		t.Errorf("host A, holding the rotated key, opened %q, %v", got, err)
 	}
 

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1154,10 +1155,15 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 	} else {
 		app.ProbeRemoteSealingKeys(ctx, deployment, &report)
 
-		// A KEY IN KMS RETIRED AND WRAPPING NOTHING IS NOT ASKED: no value waits on it, and
-		// its retirement told you it may be destroyed.
+		// EACH KEY IN KMS IS SAID: one that answered, by its answer, and one retired that wraps
+		// nothing as not asked, since no value waits on it and its retirement told you it may
+		// be destroyed. One refused or unasked is said with the keys missing, below.
 		for i := range report.Keys {
-			if k := &report.Keys[i]; k.Remote && !k.Probed && !app.WaitedOn(k.Key) {
+			switch k := &report.Keys[i]; {
+			case k.Remote && k.Probed && k.Held == nil:
+				fmt.Fprintf(env.Stdout, "secrets  key %s (%s), held in AWS KMS as %s, answers from this host\n",
+					k.Key.ID, k.Key.State, k.Key.Ref)
+			case k.Remote && !k.Probed && !app.WaitedOn(k.Key):
 				fmt.Fprintf(env.Stdout, "secrets  key %s (%s), held in AWS KMS as %s, wraps nothing and is not asked: "+
 					"no value waits on it\n", k.Key.ID, k.Key.State, k.Key.Ref)
 			}
@@ -1167,7 +1173,7 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 	missing := report.Missing()
 	foreign := app.ForeignOwnedKeys(cfg.Server.IdentityDir, report.Keys)
 
-	blocking := 0
+	blocking, foreignWaited := 0, 0
 
 	for i := range missing {
 		if app.WaitedOn(missing[i].Key) {
@@ -1175,9 +1181,16 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 		}
 	}
 
-	// EVERY ONE, never counting a key that was not asked.
+	for i := range report.Keys {
+		if k := &report.Keys[i]; slices.Contains(foreign, k.Key.ID) && app.WaitedOn(k.Key) {
+			foreignWaited++
+		}
+	}
+
+	// EVERY ONE, never counting a key that was not asked, nor while a data key names a key the
+	// ledger does not register.
 	switch {
-	case blocking != 0 || len(foreign) != 0 || unasked != 0:
+	case blocking != 0 || foreignWaited != 0 || unasked != 0 || len(dangling) != 0:
 	case waited == len(report.Keys):
 		fmt.Fprintf(env.Stdout, "secrets  this host holds every one of the ledger's %d sealing keys\n",
 			len(report.Keys))
@@ -1191,12 +1204,17 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 	// EACH KEY FILE THIS HOST HOLDS, BY ITS FINGERPRINT (never the key), and whether values
 	// wait on it: what an operator compares between two controllers before retiring one,
 	// since a retirement does not yet check that the survivor holds them (#1531). A file is
-	// listed only once it was read and proved the key the ledger fingerprinted.
+	// listed only once it was read and proved the key the ledger fingerprinted, and one owned
+	// by another account says the control plane may not read it.
 	for i := range report.Keys {
 		if k := &report.Keys[i]; !k.Remote && k.Held == nil {
 			use := "values wait on it"
 			if !app.WaitedOn(k.Key) {
 				use = "it wraps nothing"
+			}
+
+			if slices.Contains(foreign, k.Key.ID) {
+				use += "; owned by another account, so the control plane may not read it"
 			}
 
 			fmt.Fprintf(env.Stdout, "secrets  holds key %s (%s), fingerprint %s; %s\n", k.Key.ID, k.Key.State,
@@ -1252,6 +1270,16 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 		if !app.WaitedOn(k.Key) {
 			fmt.Fprintf(env.Stdout, "secrets  retired key %s is %s here; it wraps nothing, so nothing waits on it\n",
 				k.Key.ID, why)
+
+			continue
+		}
+
+		// A KEY ROTATED AWAY FROM THAT WRAPS NOTHING NOW opens nothing this ledger holds, and is
+		// still a key a ledger restored from before its rotation needs.
+		if k.Key.State == alloc.SealingKeyPrevious && k.Key.UseKnown && k.Key.Wraps == 0 {
+			fmt.Fprintf(env.Stdout, "secrets  WARN key %s (previous) is %s here: it wraps nothing now, and a ledger "+
+				"restored from before its rotation needs it until it is retired; `billet sealing key import --from "+
+				"<archive>` puts it back\n", k.Key.ID, why)
 
 			continue
 		}

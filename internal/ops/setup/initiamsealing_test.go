@@ -2,7 +2,6 @@ package setup
 
 import (
 	"database/sql"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -162,21 +161,6 @@ func TestInitIAMPrintsTheControlPlanesSealingGrantFromItsLedger(t *testing.T) {
 
 	if out, err := sealingGrant(t, path); err != nil || out != wantGrant(t, sealingKeyA, sealingKeyB) {
 		t.Errorf("the grant with a data key under the retired key is %v:\n%s", err, out)
-	}
-
-	var doc struct {
-		Statement []struct {
-			Action []string `json:"Action"`
-		} `json:"Statement"`
-	}
-
-	out, err = sealingGrant(t, path)
-	if err != nil {
-		t.Fatalf("the grant: %v", err)
-	}
-
-	if err := json.Unmarshal([]byte(out), &doc); err != nil || len(doc.Statement) != 1 {
-		t.Fatalf("the grant is not one statement: %v\n%s", err, out)
 	}
 
 	// AND IT TAKES NO OTHER FLAG.
