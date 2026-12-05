@@ -188,7 +188,6 @@ func ownersDuringARestart(t *testing.T, sv *supervised, want int) {
 	t.Helper()
 
 	{
-
 		crashed := beginAs(t, sv, false)
 		if err := writeRootRecord(sv.c.supervision, agentSupervision{Attempt: crashed.id, Phase: phaseRestarting,
 			Exit: guestagentstate.ExitCrashed, Restarts: 4, Due: time.Now().Add(time.Hour), At: time.Now()}); err != nil {
@@ -779,8 +778,9 @@ func TestTheFirstFinishLatchedStands(t *testing.T) {
 		}
 	}
 
-	if attempt, when, _ := latchedFinishAt(path, yes); attempt != first || when != "2026-12-05T09:00:00Z" {
-		t.Errorf("the latch reads %q at %q, want the first finish at 09:00", attempt, when)
+	if attempt, when, err := latchedFinishAt(path, yes); err != nil || attempt != first ||
+		when != "2026-12-05T09:00:00Z" {
+		t.Errorf("the latch reads %q at %q (%v), want the first finish at 09:00", attempt, when, err)
 	}
 }
 
