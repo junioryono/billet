@@ -99,10 +99,12 @@ func agent(ctx context.Context, env cli.Env, args []string) error {
 			return agentExec(ctx, env, args[1:], runAgent(env), rootOnly)
 		case "supervise":
 			return agentSupervise(ctx, env, args[1:])
+		case "trust":
+			return agentTrust(env, args[1:])
 		}
 	}
 
-	return errors.New("usage: billet guest agent <start|report|serve|exec|supervise> [flags] (run inside a " +
+	return errors.New("usage: billet guest agent <start|report|serve|exec|supervise|trust> [flags] (run inside a " +
 		"workspace's VM)")
 }
 
@@ -670,6 +672,20 @@ func startAdmitted(ctx context.Context, env cli.Env, c agentStartConfig, ticket 
 		}
 
 		return err
+	}
+
+	// THE CHECKOUT'S FOLDER TRUST (#1520), recorded in the owner's home as the account before
+	// every start with a home, so the agent never asks its owner to trust the checkout billet
+	// chose. A scheduled run's start that could not record it starts no agent, which would wait
+	// at the dialog for nobody; any other start says why and goes on, its owner there to answer.
+	if c.home {
+		if err := trustAsAccount(ctx, c, account); err != nil {
+			if c.unattended() {
+				return err
+			}
+
+			_, _ = fmt.Fprintf(env.Stderr, "%v; the agent may ask its owner to trust the checkout\n", err)
+		}
 	}
 
 	// A PID OF ITS OWN: Claude Code names a live session's files in the shared home by its
