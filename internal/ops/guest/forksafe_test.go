@@ -89,8 +89,6 @@ func TestEveryHoldOfTheMarkerIsTheSeams(t *testing.T) {
 		t.Fatalf("this package's files were not found (%v)", err)
 	}
 
-	seen := 0
-
 	for _, name := range files {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
@@ -101,25 +99,26 @@ func TestEveryHoldOfTheMarkerIsTheSeams(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		for _, call := range []string{"guestcheckout.SettleOf", "guestcheckout.HoldStart",
-			"guestcheckout.MarkStartOwed"} {
-			n := strings.Count(string(raw), call)
-			seen += n
-
-			// THE SEAM'S OWN DEFINITION names each once, in agentsupervise.go.
-			if name == "agentsupervise.go" && call != "guestcheckout.MarkStartOwed" {
-				n--
-			}
-
-			if n != 0 {
-				t.Errorf("%s takes the settle's marker through %s, not this package's seam", name, call)
+		// A CALL, the name followed by its arguments: the seam's definition and its comment name
+		// each without calling it.
+		for _, call := range []string{"guestcheckout.SettleOf(", "guestcheckout.HoldStart(",
+			"guestcheckout.MarkStartOwed("} {
+			if strings.Contains(string(raw), call) {
+				t.Errorf("%s takes the settle's marker through %s), not this package's seam", name, call)
 			}
 		}
 	}
 
-	// THE SCAN SEES THE SEAM IT GUARDS, so a renamed one is not a guard that passes empty.
-	if seen < 2 {
-		t.Errorf("the seam's own definitions were not found (%d of 2)", seen)
+	// THE SEAM IS THERE, so a renamed one is not a guard that passes empty.
+	raw, err := os.ReadFile("agentsupervise.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, def := range []string{"settleOf  = guestcheckout.SettleOf\n", "holdStart = guestcheckout.HoldStart\n"} {
+		if !strings.Contains(string(raw), def) {
+			t.Errorf("agentsupervise.go does not define the seam %q", strings.TrimSpace(def))
+		}
 	}
 }
 
