@@ -30,10 +30,13 @@ var ErrStopFollowing = errors.New("apiwire: the workspace may no longer be shown
 // shown then. Until a show says so it is starting, and the agent is nil, so nothing a follower
 // was shown before is answered beside an outcome it did not settle: a show that fails is asked
 // again within the bound; one that fails with ErrStopFollowing ends the follow with that error.
-// The one follow every reader of a start (MCP, billet ws) makes.
+// ITS OWN BOUND PASSING IS STARTING, NO ERROR; ctx ending is ctx's error, its caller no longer
+// asking (a grant ended among it). The one follow every reader of a start (MCP, billet ws) makes.
 func FollowStart(ctx context.Context, request string, show func(context.Context) (*AgentState, error),
 	forAtMost, every time.Duration,
 ) (string, *AgentState, error) {
+	parent := ctx
+
 	ctx, cancel := context.WithTimeout(ctx, forAtMost)
 	defer cancel()
 
@@ -54,6 +57,10 @@ func FollowStart(ctx context.Context, request string, show func(context.Context)
 
 		select {
 		case <-ctx.Done():
+			if err := parent.Err(); err != nil {
+				return AgentStartStarting, nil, err
+			}
+
 			return AgentStartStarting, nil, nil
 		case <-tick.C:
 		}

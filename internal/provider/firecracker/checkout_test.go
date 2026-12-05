@@ -936,4 +936,34 @@ func TestARequestWriteEndsWithItsAsker(t *testing.T) {
 	if err != nil || stream != near || <-read != guestcheckout.RequestRestartAgent+"\n" {
 		t.Fatalf("a write read in time answered %v, %v", stream, err)
 	}
+
+	// AN ASKER GONE BEFORE THE WRITE SENDS NOTHING, to a stream that would take it whole.
+	gone, end := context.WithCancel(t.Context())
+	end()
+
+	took := &takingStream{}
+	if stream, err := writeRequest(gone, took, theInstance, guestcheckout.RequestRestartAgent); err == nil ||
+		stream != nil || took.written != 0 || !took.closed {
+		t.Fatalf("an asker gone already sent %d bytes (%v, %v, closed %t)", took.written, stream, err, took.closed)
+	}
+}
+
+// takingStream takes every write whole, counting it, and says whether it was closed.
+type takingStream struct {
+	written int
+	closed  bool
+}
+
+func (s *takingStream) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (s *takingStream) Write(p []byte) (int, error) {
+	s.written += len(p)
+
+	return len(p), nil
+}
+
+func (s *takingStream) Close() error {
+	s.closed = true
+
+	return nil
 }

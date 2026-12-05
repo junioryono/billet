@@ -31,14 +31,18 @@ type startingWorkspaces struct {
 func (s *startingWorkspaces) ProveAgentStart(_ context.Context, ws workspace.Workspace, shared bool) error {
 	s.mu.Lock()
 	s.proved = append(s.proved, ws.ID+map[bool]string{true: " shared", false: ""}[shared])
-	during, err := s.duringProof, s.proofErr
+	during := s.duringProof
 	s.mu.Unlock()
 
+	// WHAT CHANGES WHILE GITHUB IS ASKED, ITS ANSWER AMONG IT, before the proof answers.
 	if during != nil {
 		during(s)
 	}
 
-	return err
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.proofErr
 }
 
 func (s *startingWorkspaces) StartAgent(_ context.Context, ws workspace.Workspace, restart bool) (string, error) {
@@ -185,12 +189,24 @@ func theOwner(t *testing.T) *webauth.Grant {
 func TestAShareRevokedWhileTheOwnerIsProvedStartsNothing(t *testing.T) {
 	t.Parallel()
 
-	for name, change := range map[string]func(s *startingWorkspaces){
-		"the share revoked": func(s *startingWorkspaces) {
-			s.fakeWorkspaces.mu.Lock()
-			defer s.fakeWorkspaces.mu.Unlock()
+	revoke := func(s *startingWorkspaces) {
+		s.fakeWorkspaces.mu.Lock()
+		defer s.fakeWorkspaces.mu.Unlock()
 
-			s.sharing.shares[wsID(1)] = nil
+		s.sharing.shares[wsID(1)] = nil
+	}
+
+	for name, change := range map[string]func(s *startingWorkspaces){
+		"the share revoked": revoke,
+		// GITHUB'S WORD OF THE OWNER IS NOT TOLD A PERSON WHOSE SHARE WAS REVOKED MEANWHILE.
+		"the share revoked, the owner refused": func(s *startingWorkspaces) {
+			revoke(s)
+
+			s.mu.Lock()
+			defer s.mu.Unlock()
+
+			s.proofErr = &api.Refusal{Status: http.StatusForbidden, Code: api.CodeForbidden,
+				Message: "GitHub no longer lets"}
 		},
 		"the workspace moved": func(s *startingWorkspaces) {
 			s.fakeWorkspaces.mu.Lock()
@@ -209,8 +225,8 @@ func TestAShareRevokedWhileTheOwnerIsProvedStartsNothing(t *testing.T) {
 
 			code, body := send(t, workspacesAPI(t, ws), hubot(t), http.MethodPost, "/api/v1/workspaces/{id}/agent/start",
 				"/api/v1/workspaces/"+wsID(1)+"/agent/start", "")
-			if code == http.StatusAccepted {
-				t.Fatalf("a start whose access changed while its owner was proved was accepted: %s", body)
+			if code == http.StatusAccepted || strings.Contains(string(body), "GitHub no longer lets") {
+				t.Fatalf("a start whose access changed while its owner was proved answered %d: %s", code, body)
 			}
 
 			ws.mu.Lock()

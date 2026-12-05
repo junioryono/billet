@@ -23,6 +23,8 @@ type startingBackend struct {
 	asked   []string
 	outcome string
 	shown   func(b *startingBackend)
+	// slow is how long the guest takes to answer.
+	slow time.Duration
 }
 
 func (s *startingBackend) ProveAgentStart(context.Context, workspace.Workspace, bool) error {
@@ -30,6 +32,8 @@ func (s *startingBackend) ProveAgentStart(context.Context, workspace.Workspace, 
 }
 
 func (s *startingBackend) StartAgent(_ context.Context, ws workspace.Workspace, restart bool) (string, error) {
+	time.Sleep(s.slow)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -95,6 +99,61 @@ func TestTheToolStartsAnAgentAndSaysWhatBecameOfIt(t *testing.T) {
 
 	if len(b.asked) != 1 || b.asked[0] != mine+" restart" {
 		t.Fatalf("the backend was asked %v, want a restart of the caller's own", b.asked)
+	}
+}
+
+// A CALL WHOSE PROOFS AND ASK SPENT ITS BOUND FOLLOWS NOTHING: it answers the start accepted and
+// starting at once, so its answer is written within the edge's write timeout. Not parallel: it
+// shortens the bound every call reads.
+func TestACallWhoseAskSpentItsBoundFollowsNothing(t *testing.T) {
+	kept := startCallFor
+	startCallFor = 50 * time.Millisecond
+
+	t.Cleanup(func() { startCallFor = kept })
+
+	b := startingOf(apiwire.AgentStartStarted)
+
+	var shows int
+
+	b.shown = func(*startingBackend) { shows++ }
+	b.slow = 100 * time.Millisecond
+
+	srv := edge(t, Handler(api.NewWorkspaceOps(b), api.NewScheduleOps(nil, time.Now), "test"),
+		grants{"me": token(t, "1001")})
+	me := session(t, srv, "me", "", nil)
+
+	res := call(t, me, "start_workspace_agent", map[string]any{"id": mine})
+	if res.IsError {
+		t.Fatalf("the start was refused: %+v", res)
+	}
+
+	var got StartAgentResult
+
+	structured(t, res, &got)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if got.Request != aStart || got.Outcome != apiwire.AgentStartStarting || got.Agent != nil || shows != 0 {
+		t.Fatalf("a call past its bound answered %+v after %d shows, want starting and none", got, shows)
+	}
+
+	// ONE WITH SOME OF ITS BOUND LEFT FOLLOWS FOR THAT, AND NO LONGER: a start still under way is
+	// answered starting once it passes.
+	startCallFor = 300 * time.Millisecond
+	b.slow, b.outcome = 0, apiwire.AgentStartStarting
+
+	b.mu.Unlock()
+
+	asked := time.Now()
+	res = call(t, me, "start_workspace_agent", map[string]any{"id": mine})
+
+	b.mu.Lock()
+
+	structured(t, res, &got)
+
+	if res.IsError || got.Outcome != apiwire.AgentStartStarting || time.Since(asked) > 10*time.Second {
+		t.Fatalf("a call with its bound nearly spent answered %+v after %v", got, time.Since(asked))
 	}
 }
 

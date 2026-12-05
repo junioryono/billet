@@ -109,22 +109,28 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 	}
 
 	// A RESTART'S SESSION IS ENDED AS THE ACCOUNT, AND NOTHING STARTS UNTIL ITS AGENT'S END IS
-	// RECORDED: two agents are never on one conversation. A behavioural test needs root, to run tmux
-	// as another account.
+	// RECORDED: two agents are never on one conversation; and a session with no attempt recorded is
+	// judged before anything is ended. A behavioural test needs root, to run tmux as another account.
 	session := bodyOf(t, "agentowner.go", "func endSession(")
 
 	kill, await := strings.Index(session, `"kill-session", "-t", "="+agentSession`), strings.Index(session,
 		"awaitAgentExit(ctx, c.state, attempt, agentStopWait); err != nil {")
 	if kill < 0 || await < 0 || kill > await || !strings.Contains(session, "account.credential()") ||
 		!strings.Contains(session, "return fmt.Errorf(\"the agent its owner restarts was not proved ended") ||
-		strings.Contains(session, "kill-server") || strings.Index(session, "agentRunning(") < kill {
+		strings.Contains(session, "kill-server") || strings.Index(session, "agentRunning(") < 0 ||
+		strings.Index(session, "agentRunning(") > kill {
 		t.Errorf("endSession does not end the agent's own session as the account and then wait for its agent's "+
 			"end:\n%s", session)
 	}
 
-	// AN OWNER'S HELD START WRITES NO ANSWER BESIDE THE TICKET, which is another asker's to read.
+	// AN OWNER'S HELD START WRITES NO ANSWER BESIDE THE TICKET, which is another asker's to read, AND
+	// FAILS, never leaving its unit active on an agent that ended.
 	if !strings.Contains(start, "if !ticket.Owner {\n\t\t\tif err := writeRootRecord(heldPath(*restart), ticket)") {
 		t.Error("agentStart answers an owner's held start beside the ticket, in another asker's place")
+	}
+
+	if !strings.Contains(start, `case held && (*restart != "" || ticket.Owner):`) {
+		t.Error("agentStart answers an owner's held start done")
 	}
 
 	// AN OWNER'S TICKET IS GIVEN THE RESTART'S WAIT IN ITS BOUND.
@@ -163,7 +169,8 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 	owner := bodyOf(t, "agentowner.go", "func newAgentOwner(")
 	for _, piece := range []string{"settle: newAgentSettle(systemctl, unit)", "isCgroup2: isCgroup2",
 		"readEvents: readCgroupEvents", "rootOnly: rootOnly}", "startUnit: u.start", "now: time.Now",
-		"cgroup: filepath.Join(filepath.Dir(defaultAgentCgroup), unit)", "request: defaultAgentRequest",
+		"cgroup: filepath.Join(filepath.Dir(defaultAgentCgroup), service)", `service += ".service"`,
+		"request: defaultAgentRequest",
 		"marker: guestcheckout.SettledMarker", "record: defaultAgentOwnerStart", "lineage: defaultAgentLineage"} {
 		if !strings.Contains(owner, piece) {
 			t.Errorf("newAgentOwner does not judge with %q:\n%s", piece, owner)

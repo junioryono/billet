@@ -95,3 +95,36 @@ func TestAStartIsFollowedWithinItsBound(t *testing.T) {
 
 // fmtStop is a show refused as one that may no longer be shown, wrapped as a follower wraps it.
 func fmtStop() error { return errors.Join(errors.New("404"), ErrStopFollowing) }
+
+// A FOLLOW WHOSE CALLER STOPS ASKING ENDS WITH ITS CALLER'S ERROR, never as its own bound passing:
+// a follower whose grant ended is told nothing settled, and no start as followed to its end.
+func TestAFollowWhoseCallerStopsAskingSaysSo(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		shows := 0
+
+		outcome, agent, err := FollowStart(ctx, "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e", func(context.Context) (*AgentState, error) {
+			if shows++; shows == 2 {
+				cancel()
+			}
+
+			return &AgentState{Read: AgentRead, StartRequest: "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e", StartOutcome: AgentStartStarting}, nil
+		}, time.Minute, time.Second)
+		if !errors.Is(err, context.Canceled) || outcome != AgentStartStarting || agent != nil {
+			t.Fatalf("a follow whose caller stopped answered %q, %+v, %v; want starting and its error", outcome,
+				agent, err)
+		}
+
+		// ITS OWN BOUND PASSING IS NO ERROR.
+		outcome, _, err = FollowStart(t.Context(), "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e", func(context.Context) (*AgentState, error) {
+			return &AgentState{Read: AgentRead, StartRequest: "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e", StartOutcome: AgentStartStarting}, nil
+		}, time.Minute, time.Second)
+		if err != nil || outcome != AgentStartStarting {
+			t.Fatalf("a follow past its own bound answered %q, %v", outcome, err)
+		}
+	})
+}

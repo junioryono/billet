@@ -63,9 +63,9 @@ func (o *WorkspaceOps) StartAgent(ctx context.Context, g *webauth.Grant, id stri
 		return StartAgentResponse{}, refuseNoAgentStart
 	}
 
-	if err := starter.ProveAgentStart(ctx, a.Workspace, !a.Owner()); err != nil {
-		return StartAgentResponse{}, asRefusal(err)
-	}
+	// THE PROOF'S ANSWER IS KEPT UNTIL THE PERSON'S ACCESS IS READ AGAIN: a collaborator whose share
+	// was revoked while GitHub was asked is told nothing of what GitHub said of the owner.
+	proved := starter.ProveAgentStart(ctx, a.Workspace, !a.Owner())
 
 	again, refused := o.attachable(ctx, g, id, proveCached)
 	if refused != nil {
@@ -75,6 +75,10 @@ func (o *WorkspaceOps) StartAgent(ctx context.Context, g *webauth.Grant, id stri
 	if again.Basis != a.Basis || again.Via != a.Via || again.Version != a.Version ||
 		again.Workspace.CurrentCompute != a.Workspace.CurrentCompute {
 		return StartAgentResponse{}, refuseAccessMoved
+	}
+
+	if proved != nil {
+		return StartAgentResponse{}, asRefusal(proved)
 	}
 
 	if !stillAuthorised(ctx, g, time.Now()) {

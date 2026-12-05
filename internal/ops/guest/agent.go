@@ -605,10 +605,12 @@ func agentStart(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	switch {
-	case held && *restart != "":
+	case held && (*restart != "" || ticket.Owner):
 		// A RESTART IS HELD BACK WITHOUT A WORD TO THE MARKER, and answers its asker's request
 		// beside it, so its asker asks again once the settle lets go. An owner's asks nothing again,
-		// and its answer would only take the place of another asker's.
+		// and its answer would only take the place of another asker's; AN OWNER'S START OF A UNIT
+		// THAT WAS NOT RUNNING FAILS, so the unit is never left active on an agent that ended, for a
+		// refused removal's reload to start once its owner was told it was not started.
 		ticket.Held = true
 		if !ticket.Owner {
 			if err := writeRootRecord(heldPath(*restart), ticket); err != nil {

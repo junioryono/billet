@@ -300,9 +300,11 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 		begins string
 		end    *agentExit
 		jobErr error
-		// after is the unit's state once the job has answered; cancel ends the start's context first.
+		// after is the unit's state once the job has answered; cancel ends the start's context first;
+		// down leaves an owner's attempt's session down.
 		after   string
 		cancel  bool
+		down    bool
 		reloads int
 		starts  int
 		stop    bool
@@ -321,6 +323,15 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 			end: &agentExit{Signal: 11}, reloads: 1, outcome: guestagentstate.StartEnded},
 		"its attempt begun, its start failing": {state: unitActive, begins: "owner", reloads: 1,
 			jobErr: errors.New("could not tell"), outcome: guestagentstate.StartUnknown},
+		"its start answering done, its session never up": {state: unitActive, begins: "owner", reloads: 1,
+			down: true, after: unitActive, outcome: guestagentstate.StartUnknown},
+		"ended as it started, its unit still moving": {state: unitActive, begins: "owner",
+			end: &agentExit{Signal: 11}, reloads: 1, after: "reloading", outcome: guestagentstate.StartUnknown},
+		"ended as it started, its start cut short": {state: unitActive, begins: "owner",
+			end: &agentExit{Signal: 11}, reloads: 1, after: unitActive, cancel: true, jobErr: context.Canceled,
+			outcome: guestagentstate.StartUnknown},
+		"an attempt whose lineage was never written": {state: unitActive, begins: "unlineaged", reloads: 1,
+			after: unitActive, outcome: guestagentstate.StartUnknown},
 		"another start's attempt": {state: unitActive, begins: "other", reloads: 1, after: unitActive,
 			outcome: guestagentstate.StartNotStarted},
 		"no new attempt": {state: unitActive, reloads: 1, jobErr: errors.New("refused"), after: unitActive,
@@ -371,6 +382,10 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 				case "owner":
 					a := ow.begin(t, r.Request)
 
+					if c.end == nil && !c.down {
+						withEvents(t, ow.c, "populated 1\n")
+					}
+
 					if c.end != nil {
 						end := *c.end
 						end.Attempt = a.id
@@ -381,6 +396,12 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 					}
 				case "other":
 					ow.begin(t, "")
+				case "unlineaged":
+					ow.begin(t, "")
+
+					if err := os.Remove(ow.o.lineage); err != nil {
+						t.Error(err)
+					}
 				}
 
 				if c.after != "" {
@@ -546,16 +567,25 @@ func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 		ticket *agentRestart
 		raw    string
 		spent  bool
-		taken  bool
-		failed bool
+		// exited records the ticket attempt's end as its owner's choice; untold leaves the start no
+		// conversation.
+		exited  bool
+		untold  bool
+		taken   bool
+		failed  bool
+		refused bool
 	}{
-		"an owner's":       {ticket: &agentRestart{Owner: true, Stop: true}, taken: true},
-		"a supervisor's":   {ticket: &agentRestart{}},
-		"a settle's":       {ticket: &agentRestart{Settle: true}},
-		"a spent owner's":  {ticket: &agentRestart{Owner: true}, spent: true},
-		"none":             {},
-		"one unreadable":   {raw: "{", failed: true},
-		"settle and owner": {ticket: &agentRestart{Owner: true, Settle: true}, failed: true},
+		"an owner's":     {ticket: &agentRestart{Owner: true, Stop: true}, taken: true},
+		"a supervisor's": {ticket: &agentRestart{}},
+		"a settle's":     {ticket: &agentRestart{Settle: true}},
+		// ANOTHER ASKER'S ITS OWN RULES REFUSE is a reload's refusal, never the unit's start's.
+		"a settle's of an exit its owner chose": {ticket: &agentRestart{Settle: true}, exited: true},
+		"a supervisor's with no conversation":   {ticket: &agentRestart{}, untold: true},
+		"an owner's with no conversation":       {ticket: &agentRestart{Owner: true}, untold: true, refused: true},
+		"a spent owner's":                       {ticket: &agentRestart{Owner: true}, spent: true},
+		"none":                                  {},
+		"one unreadable":                        {raw: "{", failed: true},
+		"settle and owner":                      {ticket: &agentRestart{Owner: true, Settle: true}, failed: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -582,11 +612,20 @@ func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 				started(t, sc)
 			}
 
+			if c.exited {
+				if err := writeAgentExit(sc.state, agentExit{Attempt: a.id}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			cfg := agentStartConfig{conversation: conversation, state: sc.state, attempt: sc.attempt}
+			if c.untold {
+				cfg.conversation = ""
+			}
 
 			got, r, ok, err := ownersStart(cfg, path, sc.rootOnly)
-			if (err != nil) != c.failed || c.failed && !errors.Is(err, errOwnerTicketUnread) {
-				t.Fatalf("answered %v, want failed %t", err, c.failed)
+			if (err != nil) != (c.failed || c.refused) || c.failed != errors.Is(err, errOwnerTicketUnread) {
+				t.Fatalf("answered %v, want unread %t, refused %t", err, c.failed, c.refused)
 			}
 
 			if ok != c.taken {
@@ -639,6 +678,35 @@ func TestAnOwnersTicketReplacedBetweenItsReadsIsNotTakenUp(t *testing.T) {
 
 	if got, r, ok, err := ownersStart(cfg, path, roots); ok || err != nil || got != cfg {
 		t.Fatalf("a ticket replaced between its reads was taken up: %+v, %+v, %t, %v", got, r, ok, err)
+	}
+}
+
+// AN OWNER'S TICKET THAT CANNOT BE READ THE SECOND TIME STARTS NOTHING: what it asks then cannot be
+// told, and the start never goes on as its request says.
+func TestAnOwnersTicketUnreadTheSecondTimeStartsNothing(t *testing.T) {
+	t.Parallel()
+
+	sc := served(t)
+	path := filepath.Join(filepath.Dir(sc.state), "agent-restart")
+	a := started(t, sc)
+
+	if err := writeRootRecord(path, agentRestart{Attempt: a.id, Request: "0123456789abcdef0123456789abcdef",
+		Owner: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// ITS FIRST READ ITS ONLY GOOD ONE.
+	reads := 0
+	roots := func(os.FileInfo) bool {
+		reads++
+
+		return reads == 1
+	}
+
+	cfg := agentStartConfig{conversation: conversation, state: sc.state, attempt: sc.attempt}
+
+	if got, r, ok, err := ownersStart(cfg, path, roots); ok || !errors.Is(err, errOwnerTicketUnread) || got != cfg {
+		t.Fatalf("a ticket unread the second time answered %+v, %+v, %t, %v; want nothing started", got, r, ok, err)
 	}
 }
 

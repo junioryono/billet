@@ -72,6 +72,12 @@ func (p *Provider) askCheckoutService(ctx context.Context, instance, request str
 func writeRequest(ctx context.Context, stream io.ReadWriteCloser, instance, request string) (io.ReadWriteCloser,
 	error,
 ) {
+	// AN ASKER GONE ALREADY SENDS NOTHING: the request changes the guest.
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(fmt.Errorf("firecracker: ask %s's checkout service: %w", instance, context.Cause(ctx)),
+			stream.Close())
+	}
+
 	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
 
 	_, err := io.WriteString(stream, request+"\n")

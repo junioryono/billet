@@ -127,6 +127,10 @@ type fakeEdge struct {
 	startedFor  string
 	startAnswer apiwire.StartAgentResponse
 	readAgent   *apiwire.AgentState
+	// startRaw, when set, is the start's answer as written; readRefused, when set, is the status a
+	// read is refused with once a start was asked.
+	startRaw    string
+	readRefused int
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -272,8 +276,15 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			state = readState
 		}
 		e.mu.Lock()
-		agent := e.readAgent
+		agent, refused := e.readAgent, e.readRefused != 0 && e.startedFor != ""
+		status := e.readRefused
 		e.mu.Unlock()
+		if refused {
+			writeJSON(w, status, map[string]any{"error": map[string]string{"code": "not_found",
+				"message": "no such workspace"}})
+
+			return
+		}
 		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: state,
 			Storage: readStorage, Request: readRequest, RemovalRefusal: removalRefusal, Recovery: recovery,
 			Agent: agent})
@@ -290,8 +301,15 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		}
 		e.mu.Lock()
 		e.started, e.startedFor = body, r.PathValue("id")
-		answer := e.startAnswer
+		answer, raw := e.startAnswer, e.startRaw
 		e.mu.Unlock()
+		if raw != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, raw)
+
+			return
+		}
 		writeJSON(w, http.StatusAccepted, answer)
 	})
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {

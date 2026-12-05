@@ -17,8 +17,9 @@ import (
 // start of its coding agent (#1462): the node writes the one request the stream's kind names,
 // once, and what comes back is the guest's answer, read here strictly and bounded, from a closed
 // set. THE STREAM CHANGES ITS GUEST, so it is opened once for each ask and never again: an ask
-// whose answer was lost is the person's to ask again, which the guest answers starting while
-// the first is carried out. What becomes of an accepted start is the agent's state's to show.
+// whose answer was lost may have been accepted, and is said so, the agent's state showing what
+// became of it before the person asks again. What becomes of an accepted start is the agent's
+// state's to show.
 type agentStarter struct {
 	computes checkoutComputes
 	plane    previewStreams
@@ -59,8 +60,13 @@ var (
 		Message: "this control plane serves no node wire, so it reaches no workspace's agent"}
 	refuseAgentNotRunning = &api.Refusal{Status: http.StatusConflict, Code: api.CodeConflict,
 		Message: "the workspace is not running"}
+	// refuseAgentUnreached is an ask whose answer was lost, by the node or the guest: the start may
+	// have been accepted and carried out, and a second ask, a restart above all, is the person's
+	// once the agent's state shows none since.
 	refuseAgentUnreached = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
-		Message: "the workspace's node or guest could not be reached just now; try again"}
+		Message: "whether this workspace's guest accepted its agent's start could not be told: its answer was " +
+			"lost on the way, and the start may be under way. The workspace's agent state shows the last start " +
+			"(start_request, start_outcome); ask again only once it shows none since"}
 	refuseAgentNoService = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
 		Message: "the workspace's guest serves no checkout service just now: it is still starting, or its golden " +
 			"predates the service and is rebuilt"}
@@ -114,7 +120,7 @@ func (s *agentStarter) start(ctx context.Context, ws workspace.Workspace, restar
 
 	rep, err := guestcheckout.ReadReport(stream)
 	if err != nil {
-		// THE GUEST MAY HAVE ACCEPTED IT: could-not-tell, and a second ask is answered starting.
+		// THE GUEST MAY HAVE ACCEPTED IT: could-not-tell, and said so.
 		return "", refuseAgentUnreached
 	}
 

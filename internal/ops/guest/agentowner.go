@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -88,9 +89,10 @@ func ownersAttempt(path, attempt string, roots func(iofs.FileInfo) bool) bool {
 var errOwnerTicketUnread = errors.New("the agent's restart could not be read, so nothing is started")
 
 // ownersStart is c as the owner's ticket at path asks it of the unit's start, true only for an
-// owner's ticket its start may act on, read once: none, one that is not an owner's, or one spent
-// (its attempt no longer the one recorded) is false, and the start goes as its request says; one
-// that is there and cannot be read is an error, and nothing is started.
+// owner's ticket its start may act on: none, ANOTHER ASKER'S (a reload's alone, whatever its own
+// rules make of it), or an owner's spent (its attempt no longer the one recorded) is false, and the
+// start goes as its request says; one that is there and cannot be read, or an owner's its rules
+// refuse, is an error, and nothing is started.
 func ownersStart(c agentStartConfig, path string, roots func(iofs.FileInfo) bool) (agentStartConfig,
 	agentRestart, bool, error,
 ) {
@@ -104,12 +106,14 @@ func ownersStart(c agentStartConfig, path string, roots func(iofs.FileInfo) bool
 	owned, r, err := restartOf(c, path, roots)
 
 	switch {
-	case err != nil && !errors.Is(err, errRestartSpent):
-		// READ AGAIN, AND NO LONGER ONE: what it asks now cannot be told.
+	case err != nil && r.Request == "":
+		// READ AGAIN, AND NO LONGER READ: what it asks now cannot be told.
 		return c, agentRestart{}, false, errOwnerTicketUnread
-	case err != nil || !r.Owner:
-		// SPENT, OR ANOTHER ASKER'S SINCE: a reload's to act on, never the unit's start.
+	case !r.Owner || errors.Is(err, errRestartSpent):
+		// ANOTHER ASKER'S SINCE, OR SPENT: a reload's to act on, never the unit's start.
 		return c, agentRestart{}, false, nil
+	case err != nil:
+		return c, agentRestart{}, false, fmt.Errorf("the owner's start of the agent: %w", err)
 	}
 
 	// A STOP IS A RELOAD'S: a unit that is not running has no session to end.
@@ -127,6 +131,18 @@ func ownersStart(c agentStartConfig, path string, roots func(iofs.FileInfo) bool
 func endSession(ctx context.Context, c agentStartConfig, account agentUser, environment []string,
 	attempt string,
 ) error {
+	// NO ATTEMPT RECORDED, NO AGENT EVER STARTED: an attempt is recorded before its session is. Its
+	// session up all the same is an agent nothing accounts for, left as it is, and nothing is started
+	// over it; JUDGED BEFORE ANYTHING IS ENDED, since a session ended is no longer one tmux shows
+	// while its agent may still be ending.
+	if attempt == "" {
+		if running, err := agentRunning(ctx, c, account, environment); err != nil || running {
+			return errors.New("an agent's session runs with no attempt recorded, so nothing is started over it")
+		}
+
+		return nil
+	}
+
 	//nolint:gosec // G204: the image's own tmux, its socket and a fixed session name.
 	cmd := exec.CommandContext(ctx, c.tmux, "-S", c.socket(), "kill-session", "-t", "="+agentSession)
 	cmd.Env = environment
@@ -138,16 +154,6 @@ func endSession(ctx context.Context, c agentStartConfig, account agentUser, envi
 		if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 {
 			return fmt.Errorf("end the agent's session for its owner's restart: %w", err)
 		}
-	}
-
-	// NO ATTEMPT RECORDED, NO AGENT EVER STARTED: an attempt is recorded before its session is. Its
-	// session up all the same is an agent nothing accounts for, and nothing is started over it.
-	if attempt == "" {
-		if running, err := agentRunning(ctx, c, account, environment); err != nil || running {
-			return errors.New("an agent's session runs with no attempt recorded, so nothing is started over it")
-		}
-
-		return nil
 	}
 
 	if _, err := awaitAgentExit(ctx, c.state, attempt, agentStopWait); err != nil {
@@ -210,12 +216,17 @@ type agentOwner struct {
 var _ guestcheckout.Starter = agentOwner{}
 
 // newAgentOwner is the guest's agentOwner, of unit by systemctl: its session read from that unit's
-// own cgroup, as systemd places it.
+// own cgroup, as systemd places a service with no slice of its own, by its full name.
 func newAgentOwner(systemctl, unit string, log io.Writer) agentOwner {
 	u := systemdUnit{systemctl: systemctl, unit: unit}
 
+	service := unit
+	if !strings.Contains(service, ".") {
+		service += ".service"
+	}
+
 	return agentOwner{settle: newAgentSettle(systemctl, unit),
-		serve: agentServeConfig{state: defaultAgentState, cgroup: filepath.Join(filepath.Dir(defaultAgentCgroup), unit),
+		serve: agentServeConfig{state: defaultAgentState, cgroup: filepath.Join(filepath.Dir(defaultAgentCgroup), service),
 			attempt: defaultAgentAttempt, supervision: defaultAgentSupervision, isCgroup2: isCgroup2,
 			readEvents: readCgroupEvents, rootOnly: rootOnly},
 		request: defaultAgentRequest, marker: guestcheckout.SettledMarker, record: defaultAgentOwnerStart,
@@ -354,14 +365,21 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, r
 	switch {
 	case err != nil:
 		return errors.Join(started, fmt.Errorf("read the attempt the owner's start began: %w", err))
+	case ctx.Err() != nil || o.moving(ctx):
+		// CUT SHORT, OR STILL MOVING, FIRST: systemd's job may yet begin, or begin again, this
+		// start's attempt, and what is recorded now is no final word on it.
+	case now != attempt && !began:
+		// AN ATTEMPT BEGUN WHOSE ORIGIN CANNOT BE TOLD: its lineage unwritten or unread.
 	case ours && end != nil:
 		outcome = guestagentstate.StartEnded
 	case ours && started == nil:
-		outcome = guestagentstate.StartStarted
+		// ANSWERED DONE IS STARTED ONLY ON ITS SESSION UP: a start a settle ended before its agent
+		// ran answers done too.
+		if o.sessionUp(ctx) {
+			outcome = guestagentstate.StartStarted
+		}
 	case ours:
 		// ITS ATTEMPT BEGUN, ITS START NOT ANSWERED DONE: could-not-tell.
-	case ctx.Err() != nil || o.moving(ctx):
-		// CUT SHORT, OR STILL MOVING: systemd's job may yet begin this start's attempt.
 	default:
 		// NOTHING OF THIS START'S, AND NOTHING UNDER WAY: whatever held it back (a settle, a stop
 		// meanwhile, a session that would not end, its attempt replaced first, another's start).
@@ -375,6 +393,11 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, r
 	o.say("started the agent again at its owner's asking")
 
 	return nil
+}
+
+// sessionUp says the agent's session is up, as the state service would answer it now.
+func (o agentOwner) sessionUp(ctx context.Context) bool {
+	return agentAnswer(o.serve)(ctx).Session == guestagentstate.SessionUp
 }
 
 // moving says systemd is still moving the agent's unit, or could not say, asked within its own

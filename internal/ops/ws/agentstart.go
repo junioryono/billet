@@ -20,10 +20,11 @@ import (
 // its guest says what became of that start, bounded.
 
 // How often the command reads the workspace while it follows a start, and how long by default:
-// a start takes up to two minutes in its guest.
+// a start takes up to two minutes in its guest, and a start its guest still records as under way a
+// minute past that is answered could-not-tell, which the default follows long enough to read.
 const (
 	agentFollowEvery = 2 * time.Second
-	agentFollowFor   = 3 * time.Minute
+	agentFollowFor   = 3*time.Minute + 30*time.Second
 )
 
 // startRequestRe is a start's identity as the control plane answers it.
@@ -54,17 +55,28 @@ func agentCmd(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	var started apiwire.StartAgentResponse
+	// THE ANSWER'S RESTART IS READ AS SAID OR NOT, so one that says nothing is never taken for false.
+	var answer struct {
+		apiwire.StartAgentResponse
+
+		Said *bool `json:"restart"`
+	}
+
 	if err := cl.do(ctx, http.MethodPost, "/api/v1/workspaces/"+id+"/agent/start",
-		apiwire.StartAgentRequest{Restart: *restart}, &started); err != nil {
+		apiwire.StartAgentRequest{Restart: *restart}, &answer); err != nil {
 		return err
 	}
 
+	started := answer.StartAgentResponse
+
 	// AN ANSWER FOR ANOTHER WORKSPACE, ANOTHER ASK, OR WITHOUT ITS START'S IDENTITY, is not this one's.
-	if started.Workspace != id || started.Restart != *restart || !startRequestRe.MatchString(started.Request) {
-		return fmt.Errorf("the control plane's answer to the start names %q (restart %t); whether it was asked "+
-			"is not known", started.Workspace, started.Restart)
+	if started.Workspace != id || answer.Said == nil || *answer.Said != *restart ||
+		!startRequestRe.MatchString(started.Request) {
+		return fmt.Errorf("the control plane's answer to the start names %q, not this ask; whether it was asked "+
+			"is not known", started.Workspace)
 	}
+
+	started.Restart = *answer.Said
 
 	if !*c.asJSON {
 		_, _ = fmt.Fprintf(env.Stdout, "%s's guest accepted the %s of its agent; following it.\n", id,
@@ -72,14 +84,32 @@ func agentCmd(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	// A READ THAT FAILS IS ASKED AGAIN WITHIN THE BOUND, and nothing it saw before is said beside an
-	// outcome it did not settle.
-	outcome, agent, _ := apiwire.FollowStart(ctx, started.Request, func(ctx context.Context) (*apiwire.AgentState,
+	// outcome it did not settle; ONE REFUSED AS NOT SIGNED IN, OR AS NO LONGER THE PERSON'S, ends the
+	// follow and is answered as the edge said it.
+	var stopped error
+
+	outcome, agent, err := apiwire.FollowStart(ctx, started.Request, func(ctx context.Context) (*apiwire.AgentState,
 		error,
 	) {
 		ws, err := cl.get(ctx, id)
 
+		if refused, ok := errors.AsType[*apiError](err); ok && (refused.status == http.StatusUnauthorized ||
+			refused.status == http.StatusForbidden || refused.status == http.StatusNotFound) {
+			stopped = refused
+
+			return nil, apiwire.ErrStopFollowing
+		}
+
 		return ws.Agent, err
 	}, *timeout, agentFollowEvery)
+
+	switch {
+	case stopped != nil:
+		return fmt.Errorf("%s's guest accepted the start of its agent, and it can no longer be followed: %w", id,
+			stopped)
+	case err != nil:
+		return err
+	}
 
 	return startEnded(env.Stdout, id, started, outcome, agent, *c.asJSON)
 }
@@ -129,7 +159,7 @@ func startWords(outcome string) string {
 	case apiwire.AgentStartEnded:
 		return "Its agent ended as it started, as its guest reports it (it may not be signed in)."
 	case apiwire.AgentStartNotStarted:
-		return "Nothing was started, as its guest reports it: a settle for its VM's stop held it back, the " +
+		return "This start began no agent, as its guest reports it: a settle for its VM's stop held it back, the " +
 			"agent was started another way meanwhile, or the session its restart ended would not end."
 	case apiwire.AgentStartUnknown:
 		return "Its guest could not tell whether its agent started."

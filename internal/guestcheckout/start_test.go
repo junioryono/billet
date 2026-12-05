@@ -181,6 +181,95 @@ func TestAnOwnersStartIsAnsweredAsItsStarterJudges(t *testing.T) {
 	}
 }
 
+// gatedWriter is a connection whose writes wait until its gate opens, then succeed or fail.
+type gatedWriter struct {
+	io.Reader
+
+	gate chan struct{}
+	fail bool
+}
+
+func (g gatedWriter) Write(p []byte) (int, error) {
+	<-g.gate
+
+	if g.fail {
+		return 0, errors.New("the asker is gone")
+	}
+
+	return len(p), nil
+}
+
+// A START IS THE SERVER'S FROM ITS ADMISSION, before its acceptance is written: whoever waits for
+// the server's starts while the answer is still being written waits for it too, carried out or
+// abandoned, and nothing of it is launched before its answer is written.
+func TestAStartIsTrackedFromItsAdmission(t *testing.T) {
+	t.Parallel()
+
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "carried out", true: "abandoned"}[fail], func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				starter := &fakeStarter{release: make(chan struct{})}
+				srv := &Server{Starter: starter}
+				gate := make(chan struct{})
+
+				answered := make(chan error, 1)
+
+				go func() {
+					answered <- srv.Answer(t.Context(), gatedWriter{strings.NewReader(RequestStartAgent + "\n"), gate,
+						fail})
+				}()
+
+				// ITS ANSWER HELD AT ITS WRITE, ITS ADMISSION MADE.
+				synctest.Wait()
+
+				waited := make(chan struct{})
+
+				go func() {
+					srv.WaitStarts()
+					close(waited)
+				}()
+
+				synctest.Wait()
+
+				select {
+				case <-waited:
+					t.Fatal("a wait for the server's starts ended while an admitted start's answer was being written")
+				default:
+				}
+
+				if starts, abandoned := starter.counts(); starts != 0 || abandoned != 0 {
+					t.Fatalf("%d starts and %d abandoned before its answer was written", starts, abandoned)
+				}
+
+				close(gate)
+				<-answered
+				synctest.Wait()
+
+				if !fail {
+					// CARRIED OUT, IT IS WAITED FOR TO ITS END.
+					select {
+					case <-waited:
+						t.Fatal("a wait for the server's starts ended while its start ran")
+					default:
+					}
+
+					close(starter.release)
+				}
+
+				<-waited
+
+				starts, abandoned := starter.counts()
+				if fail && (starts != 0 || abandoned != 1) || !fail && (starts != 1 || abandoned != 0) {
+					t.Fatalf("%d starts and %d abandoned, want the %s one", starts, abandoned,
+						map[bool]string{false: "carried out", true: "abandoned"}[fail])
+				}
+			})
+		})
+	}
+}
+
 // failingWriter is a connection whose every write fails, as one whose asker has gone does.
 type failingWriter struct{ io.Reader }
 

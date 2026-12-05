@@ -300,11 +300,11 @@ func (s *agentSupervisor) load() bool {
 
 	s.restarts, s.loaded = r.Restarts, true
 
-	// A RECORD OF AN OWNER'S ATTEMPT IS ONE WRITTEN AFTER ITS COUNT WAS RESET (#1462), whichever
-	// supervisor wrote it: a successor never resets it again.
-	if ownersAttempt(s.lineage, r.Attempt, s.c.rootOnly) {
-		s.fresh = r.Attempt
-	}
+	// THE ATTEMPT A RECORD NAMES IS ACCOUNTED FOR BY WHOEVER WROTE IT (#1462): an owner's attempt's
+	// record is written after its count was reset, so a successor never resets it again, even where
+	// its lineage cannot be read now and can be later. A count kept that its writer could not reset
+	// errs toward fewer restarts.
+	s.fresh = r.Attempt
 
 	switch r.Phase {
 	case phaseRestarting:

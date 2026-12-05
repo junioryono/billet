@@ -219,10 +219,11 @@ func TestTheEdgesAgentStartIsWired(t *testing.T) {
 		t.Errorf("serveEdge does not give the start the reader whose kept answers it drops:\n%s", body)
 	}
 
-	// AN ASK AND ITS FOLLOW FIT WITHIN WHAT THE EDGE WAITS TO WRITE AN ANSWER.
-	if agentStartWait+mcp.StartFollowFor >= edgeWriteTimeout {
-		t.Errorf("an ask's %v and MCP's follow's %v pass the edge's write timeout of %v", agentStartWait,
-			mcp.StartFollowFor, edgeWriteTimeout)
+	// MCP'S CALL, ITS ASK AMONG IT, FITS WITHIN WHAT THE EDGE WAITS TO WRITE AN ANSWER, with room for
+	// the answer's own writing.
+	if agentStartWait >= mcp.StartCallFor || mcp.StartCallFor+10*time.Second > edgeWriteTimeout {
+		t.Errorf("an ask's %v and MCP's call's %v do not fit the edge's write timeout of %v", agentStartWait,
+			mcp.StartCallFor, edgeWriteTimeout)
 	}
 }
 

@@ -69,6 +69,12 @@ func (p *Provider) OpenAgentStart(ctx context.Context, instance string, restart 
 		return nil, err
 	}
 
+	// AN ASKER GONE ALREADY SENDS NOTHING: the request changes the guest.
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(fmt.Errorf("simulated: ask %s for its agent's start: %w", instance, context.Cause(ctx)),
+			stream.Close())
+	}
+
 	// A WRITE THAT BLOCKS ENDS WITH ITS ASKER'S CONTEXT, the stream closed under it.
 	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
 

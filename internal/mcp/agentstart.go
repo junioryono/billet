@@ -30,12 +30,21 @@ type StartAgentResult struct {
 	Agent   *apiwire.AgentState `json:"agent,omitempty"`
 }
 
-// StartFollowFor is how long the tool follows a start: a start takes up to two minutes in its
+// StartCallFor bounds the tool's call, from its start: a start takes up to two minutes in its
 // guest, longer than a tool call's answer may take to be written (the edge's write timeout, a
-// minute, counted from the call's start, its proof and its ask among it), so the bound is half a
-// minute and past it the caller reads the rest from get_workspace. internal/app holds it, with
-// the ask's own bound, within the edge's write timeout.
-const StartFollowFor = 30 * time.Second
+// minute, counted from the request's start), so the call follows a start for what is left of
+// this bound once its proofs and its ask are done, none where nothing is, and past it the caller
+// reads the rest from get_workspace. internal/app holds it within the edge's write timeout.
+const StartCallFor = 45 * time.Second
+
+// startCallFor is StartCallFor, a test's to shorten.
+var startCallFor = StartCallFor
+
+// startNotFollowed answers a call whose caller stopped asking while its start was followed: the
+// start was accepted, and its workspace's agent shows what became of it.
+var startNotFollowed = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
+	Message: "the workspace's agent's start was accepted, and this call ended before it said what became of it; " +
+		"get_workspace's agent shows it"}
 
 // startFollowEvery is how often the tool reads the workspace while it follows a start.
 const startFollowEvery = 2 * time.Second
@@ -48,15 +57,23 @@ func startAgentTool(ops *api.WorkspaceOps) tool {
 		"running one's session is ended first (a hung agent's among them), though what it left running in the " +
 		"background goes on. Refused while a start is under way, while its guest is starting it again after a " +
 		"crash, or while it is settled for its VM's stop. Its guest carries the start out after it accepts it; " +
-		"this follows it for up to half a minute and says what became of it, and get_workspace's agent shows the " +
+		"this follows it for what is left of its call's 45 seconds and says what became of it, and get_workspace's agent shows the " +
 		"rest.",
 		// A RESTART ENDS A RUNNING SESSION: one tool, said to be destructive for it.
 		Annotations: &sdk.ToolAnnotations{Title: "Start a workspace's agent", DestructiveHint: boolPtr(true),
 			OpenWorldHint: boolPtr(false)}},
 		func(ctx context.Context, g *webauth.Grant, in startAgentArgs) (StartAgentResult, *api.Refusal) {
+			deadline := time.Now().Add(startCallFor)
+
 			started, refused := ops.StartAgent(ctx, g, in.ID, in.Restart)
 			if refused != nil {
 				return StartAgentResult{}, refused
+			}
+
+			// WHAT IS LEFT OF THE CALL'S BOUND, its proofs and its ask spent: none is a start not followed.
+			left := time.Until(deadline)
+			if left <= 0 {
+				return StartAgentResult{StartAgentResponse: started, Outcome: apiwire.AgentStartStarting}, nil
 			}
 
 			// A SHOW REFUSED AS THE PERSON'S NO LONGER, OR NOT AUTHENTICATED, ends the follow and answers
@@ -78,9 +95,14 @@ func startAgentTool(ops *api.WorkspaceOps) tool {
 					default:
 						return nil, refused
 					}
-				}, StartFollowFor, startFollowEvery)
-			if err != nil && stopped != nil {
+				}, left, startFollowEvery)
+
+			switch {
+			case err != nil && stopped != nil:
 				return StartAgentResult{}, stopped
+			case err != nil:
+				// ITS CALLER NO LONGER ASKS (its grant ended among it): nothing it saw is answered.
+				return StartAgentResult{}, startNotFollowed
 			}
 
 			return StartAgentResult{StartAgentResponse: started, Outcome: outcome, Agent: agent}, nil
