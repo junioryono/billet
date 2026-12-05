@@ -262,8 +262,10 @@ type agentOwner struct {
 	// request is the agent's start's request, marker a settle's, record the last owner's start, and
 	// lineage what began the attempt recorded now.
 	request, marker, record, lineage string
-	// startUnit starts the agent's unit, which is not running.
+	// startUnit starts the agent's unit, which is not running; unitJob is the job systemd holds for
+	// it, "" where none.
 	startUnit func(ctx context.Context) error
+	unitJob   func(ctx context.Context) (string, error)
 	now       func() time.Time
 	log       io.Writer
 }
@@ -285,7 +287,7 @@ func newAgentOwner(systemctl, unit string, log io.Writer) agentOwner {
 			attempt: defaultAgentAttempt, supervision: defaultAgentSupervision, isCgroup2: isCgroup2,
 			readEvents: readCgroupEvents, rootOnly: rootOnly},
 		request: defaultAgentRequest, marker: guestcheckout.SettledMarker, record: defaultAgentOwnerStart,
-		lineage: defaultAgentLineage, startUnit: u.start, now: time.Now, log: log}
+		lineage: defaultAgentLineage, startUnit: u.start, unitJob: u.job, now: time.Now, log: log}
 }
 
 // Admit judges an owner's start, in this order: a settle that holds the agent (or whose marker
@@ -396,9 +398,10 @@ func (o agentOwner) Admit(ctx context.Context, restart bool) guestcheckout.Admis
 // AND WHAT BEGAN IT: only an attempt its lineage says this start began is this start's, ended as it
 // started where its agent recorded its end, and started where its start answered done with its
 // session up and its attempt still recorded; no attempt recorded since, with nothing still under
-// way, is not started; any other attempt is could-not-tell; and a start cut short (its context
-// ended, systemd's job perhaps still carried out) or still moving leaves its record starting, which
-// lapses to could-not-tell.
+// way, is not started; any other attempt is could-not-tell; and a start whose systemctl failed (cut
+// short among it) while its unit still moves or holds a job leaves its record starting, which
+// lapses to could-not-tell: its job may still run. A systemctl that answered done is proof its job
+// is over.
 func (o agentOwner) carry(ctx context.Context, request, attempt, state string, stop bool) error {
 	outcome := guestagentstate.StartUnknown
 
@@ -408,7 +411,7 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, s
 
 	defer func() {
 		if leave {
-			o.say("the owner's start of the agent was cut short or is still moving; its record is left starting")
+			o.say("the owner's start of the agent failed while its job may still run; its record is left starting")
 
 			return
 		}
@@ -433,20 +436,16 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, s
 		started = o.startUnit(ctx)
 	}
 
-	// THIS START'S JOB MAY STILL RUN where systemctl was cut short, or failed while the unit still
-	// moves: its record is then left starting, decided before anything else is read, so no failed
-	// read closes it. A unit moving after systemctl answered done moves for another's job, and is
-	// could-not-tell. Whether anything moves is asked before the attempt is read: a job that ends
-	// between the two is read as it ended.
+	// THIS START'S JOB MAY STILL RUN only where systemctl failed (cut short among it) while the unit
+	// still moves or holds a job: its record is then left starting, decided once, before anything
+	// else is read, so no failed read closes it. A systemctl that answered done is proof its job is
+	// over, and a unit moving after it moves for another's job: could-not-tell. Whether anything
+	// moves is asked before the attempt is read: a job that ends between the two is read as it ended.
 	moving := o.moving(ctx)
-	if ctx.Err() != nil || started != nil && moving {
+	if started != nil && (ctx.Err() != nil || moving) {
 		leave = true
 
-		if started != nil {
-			return fmt.Errorf("the owner's start of the agent: %w", started)
-		}
-
-		return nil
+		return fmt.Errorf("the owner's start of the agent: %w", started)
 	}
 
 	now, end, err := o.settle.recordedEnd()
@@ -455,8 +454,6 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, s
 
 	switch {
 	case err != nil:
-		leave = ctx.Err() != nil
-
 		return errors.Join(started, fmt.Errorf("read the attempt the owner's start began: %w", err))
 	case moving:
 		// MOVING FOR ANOTHER'S JOB, this start's done: what it did cannot be told.
@@ -478,9 +475,9 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, s
 		outcome = guestagentstate.StartNotStarted
 	}
 
-	// A CALLER GONE WHILE IT WAS JUDGED SAYS NOTHING FINAL: systemd's job may yet move.
+	// A CALLER GONE WHILE IT WAS JUDGED IS NO FINAL WORD: what it read may be cut short.
 	if ctx.Err() != nil {
-		leave = true
+		outcome = guestagentstate.StartUnknown
 	}
 
 	if started != nil {
@@ -517,8 +514,19 @@ func (o agentOwner) moving(ctx context.Context) bool {
 	defer cancel()
 
 	state, err := o.settle.unitState(ctx)
+	if err != nil || transitional[state] {
+		return true
+	}
 
-	return err != nil || transitional[state]
+	// A JOB QUEUED AND NOT YET RUN leaves the unit's state as it was (measured 2026-12-05, systemd
+	// 255: Job names the unit's job while it runs, and is empty once it is done).
+	if o.unitJob == nil {
+		return false
+	}
+
+	job, err := o.unitJob(ctx)
+
+	return err != nil || job != ""
 }
 
 // recordOutcome records request's outcome, root's, whole.
@@ -536,6 +544,25 @@ func (o agentOwner) say(msg string) {
 const unitFailed = "failed"
 
 // start starts the unit, within restartBound, never over another job.
+// job is the job systemd holds for the unit, its id, or "" where it holds none.
+func (u systemdUnit) job(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, activeBound)
+	defer cancel()
+
+	//nolint:gosec // G204: systemctl by the absolute path the service was started with, and the unit it names.
+	out, err := exec.CommandContext(ctx, u.systemctl, "show", "--property=Job", "--value", "--", u.unit).Output()
+	if err != nil {
+		return "", fmt.Errorf("ask %s's job: %w", u.unit, err)
+	}
+
+	job := strings.TrimSpace(string(out))
+	if len(job) > 20 || strings.Trim(job, "0123456789") != "" {
+		return "", errors.New("systemctl's answer of the agent's unit's job is not one")
+	}
+
+	return job, nil
+}
+
 func (u systemdUnit) start(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, restartBound)
 	defer cancel()

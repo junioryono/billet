@@ -205,7 +205,7 @@ func TestAnOwnersStartUsesItsCheckedPieces(t *testing.T) {
 
 	owner := bodyOf(t, "agentowner.go", "func newAgentOwner(")
 	for _, piece := range []string{"settle: newAgentSettle(systemctl, unit)", "isCgroup2: isCgroup2",
-		"readEvents: readCgroupEvents", "rootOnly: rootOnly}", "startUnit: u.start", "now: time.Now",
+		"readEvents: readCgroupEvents", "rootOnly: rootOnly}", "startUnit: u.start", "unitJob: u.job", "now: time.Now",
 		"cgroup: filepath.Join(filepath.Dir(defaultAgentCgroup), service)", `service += ".service"`,
 		"request: defaultAgentRequest",
 		"marker: guestcheckout.SettledMarker", "record: defaultAgentOwnerStart", "lineage: defaultAgentLineage"} {

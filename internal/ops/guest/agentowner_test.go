@@ -33,6 +33,9 @@ type owned struct {
 	starts  int
 	onJob   func()
 	jobErr  error
+	// job is the job systemd holds for the unit, "" where none, and jobAskErr its asking's failure.
+	job       string
+	jobAskErr error
 }
 
 func newOwned(t *testing.T) *owned {
@@ -70,7 +73,8 @@ func newOwned(t *testing.T) *owned {
 		reload: job(&ow.reloads)},
 		serve: c, request: filepath.Join(dir, "agent-start.json"), marker: filepath.Join(dir, "agent-settled"),
 		record: filepath.Join(dir, "agent-owner-start"), lineage: filepath.Join(dir, "agent-lineage"),
-		startUnit: job(&ow.starts), now: time.Now}
+		startUnit: job(&ow.starts), unitJob: func(context.Context) (string, error) { return ow.job, ow.jobAskErr },
+		now: time.Now}
 
 	raw, err := json.Marshal(agentRequest{Checkout: "/work/acme/web", Name: "nightly", Conversation: conversation})
 	if err != nil {
@@ -322,10 +326,13 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 		unreadEnd  bool
 		readErr    bool
 		goneAsRead bool
-		reloads    int
-		starts     int
-		stop       bool
-		outcome    string
+		// held has systemd hold a job for the unit once its job ran; jobUntold has it not say.
+		held      bool
+		jobUntold bool
+		reloads   int
+		starts    int
+		stop      bool
+		outcome   string
 	}{
 		"active, started": {state: unitActive, begins: "owner", reloads: 1, outcome: guestagentstate.StartStarted},
 		"active, a restart": {state: unitActive, restart: true, up: true, begins: "owner", reloads: 1, stop: true,
@@ -341,9 +348,16 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 		// A SESSION READ AS ANOTHER ATTEMPT REPLACED ITS OWN IS THAT ATTEMPT'S.
 		"its attempt replaced as its session is read": {state: unitActive, begins: "owner", reloads: 1,
 			after: unitActive, replacedAsRead: true, outcome: guestagentstate.StartUnknown},
-		// A CALLER GONE AS SYSTEMD SAID ITS UNIT STILL IS NO FINAL WORD.
+		// A CALLER GONE ONCE ITS JOB ANSWERED DONE IS NO FINAL WORD, and its job is over: closed.
 		"its caller gone as its unit is asked": {state: unitActive, begins: "owner", reloads: 1, after: unitActive,
-			goneAsAsked: true, outcome: guestagentstate.StartStarting},
+			goneAsAsked: true, outcome: guestagentstate.StartUnknown},
+		// A JOB THAT FAILED WHILE SYSTEMD STILL HOLDS ONE FOR ITS UNIT MAY STILL RUN: left starting.
+		"its job failing, a job still held": {state: unitActive, reloads: 1, after: unitActive, held: true,
+			jobErr: errors.New("the bus went away"), outcome: guestagentstate.StartStarting},
+		"its job failing, its unit's job untold": {state: unitActive, reloads: 1, after: unitActive, jobUntold: true,
+			jobErr: errors.New("the bus went away"), outcome: guestagentstate.StartStarting},
+		"its job failing, none held": {state: unitActive, reloads: 1, after: unitActive,
+			jobErr: errors.New("the bus went away"), outcome: guestagentstate.StartNotStarted},
 		"inactive, started": {state: unitInactive, begins: "owner", starts: 1, outcome: guestagentstate.StartStarted},
 		"inactive, a restart is a start": {state: unitInactive, restart: true, begins: "owner", starts: 1,
 			outcome: guestagentstate.StartStarted},
@@ -369,9 +383,9 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 			outcome: guestagentstate.StartStarting},
 		"its attempt unread": {state: unitActive, begins: "owner", unreadEnd: true, reloads: 1, after: unitActive,
 			outcome: guestagentstate.StartUnknown, readErr: true},
-		// A CALLER GONE AS THE ATTEMPT IS READ, THE READ FAILING, IS NO FINAL WORD EITHER.
+		// A CALLER GONE AS THE ATTEMPT IS READ, THE READ FAILING, ITS JOB DONE: closed, could-not-tell.
 		"its attempt unread as its caller went": {state: unitActive, begins: "owner", unreadEnd: true,
-			goneAsRead: true, reloads: 1, after: unitActive, readErr: true, outcome: guestagentstate.StartStarting},
+			goneAsRead: true, reloads: 1, after: unitActive, readErr: true, outcome: guestagentstate.StartUnknown},
 		"ended as it started, its start cut short": {state: unitActive, begins: "owner",
 			end: &agentExit{Signal: 11}, reloads: 1, after: unitActive, cancel: true, jobErr: context.Canceled,
 			outcome: guestagentstate.StartStarting},
@@ -504,6 +518,14 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 				}
 
 				armed = c.replacedAsRead
+
+				if c.held {
+					ow.job = "19939"
+				}
+
+				if c.jobUntold {
+					ow.jobAskErr = errors.New("no answer")
+				}
 
 				if c.goneAsRead {
 					goneAsRead = cancel
@@ -1119,6 +1141,40 @@ func TestAnOwnersTicketIsReadAsOneAskers(t *testing.T) {
 				t.Errorf("read %+v (%v), want read %t", got, err, c.ok)
 			}
 		})
+	}
+}
+
+// THE JOB SYSTEMD HOLDS FOR THE UNIT IS ITS ID, OR NONE, as systemd says it: anything else, or a
+// systemctl that failed, could not tell.
+func TestTheUnitsJobIsAskedOfSystemd(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		said, status, want string
+		ok                 bool
+	}{
+		"one held":  {said: "19939\n", status: "0", want: "19939", ok: true},
+		"none held": {said: "\n", status: "0", ok: true},
+		"not one":   {said: "start\n", status: "0"},
+		"failed":    {said: "19939\n", status: "1"},
+	} {
+		dir := t.TempDir()
+		systemctl := filepath.Join(dir, "systemctl")
+
+		if err := forkSafeWriteFile(systemctl, []byte("#!/bin/sh\necho \"$@\" >\""+dir+"/args\"\nprintf '"+c.said+
+			"'\nexit "+c.status+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		job, err := systemdUnit{systemctl: systemctl, unit: "x.service"}.job(t.Context())
+		if (err == nil) != c.ok || job != c.want {
+			t.Errorf("%s: answered %q, %v; want %q, ok %t", name, job, err, c.want, c.ok)
+		}
+
+		if args, err := os.ReadFile(filepath.Join(dir, "args")); err != nil ||
+			string(args) != "show --property=Job --value -- x.service\n" {
+			t.Errorf("%s: systemctl was asked %q (%v)", name, args, err)
+		}
 	}
 }
 
