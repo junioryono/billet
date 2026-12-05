@@ -144,7 +144,7 @@ func (p *Provider) launchBrowserOnce(
 	// A FORK WHOSE EGRESS IS NOT THE FULL WORKSPACE'S ITS START ASKS IS ENDED AND RESTORED AFRESH
 	// (#1469): one an older node process started open is refused nothing of its own, and one
 	// started with another deny list refuses another; a start asked again by a plane that holds
-	// sessions to wire 89 is answered by neither. This process serves its rules so or it does not;
+	// sessions to wire 90 is answered by neither. This process serves its rules so or it does not;
 	// could-not-tell ends it too, and its session, never recorded running, loses nothing by a fresh
 	// fork.
 	if spec.Egress.IsPublic() && !p.servesPublic(spec) {

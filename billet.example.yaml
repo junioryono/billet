@@ -391,6 +391,11 @@ server:
   #         client_role_arn: arn:aws:iam::123456789012:role/billet-homes-client
   #         # owners' uids, and billet's check's, each never shared or freed
   #         uid_range: {first: 1000000000, last: 1999999999}
+  #       # TOOLS' SIGN-INS KEPT IN THE HOME (#1339): each a directory under the
+  #       # workspace account's ~, kept in the home and linked from ~ at each launch or fork, so
+  #       # a sign-in in one workspace is there in the owner's next. Each reaches every
+  #       # workspace of its owner, scheduled runs and shared terminals among them.
+  #       persist: [.aws/sso]
   #     # SCHEDULED RUNS (#1321): the timezone every schedule's rule is read in (UTC
   #     # unless set), what one owner's schedules may hold, and how late a slot may
   #     # still fire (a minute to an hour) before it is recorded missed.
@@ -425,6 +430,11 @@ server:
   #   max_lifetime: 24h
   #   start_timeout: 3m
   #   view_bandwidth: 4MiB
+  #   # The sites a session runs at, each one of `sites:`: placed and started, and its
+  #   # browser golden built, only on a node registered at one of them, and one not yet
+  #   # recorded running elsewhere when the list changes released (site_not_offered).
+  #   # Absent, every site.
+  #   sites: [aws]
   #
   #   # An application's saved browser state (#1023): a context is kept between its
   #   # sessions, each save sealed on this control plane under the context's own data

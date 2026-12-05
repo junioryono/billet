@@ -1224,3 +1224,85 @@ func TestAnInteractiveSessionsIdleTimeoutIsItsOwn(t *testing.T) {
 		t.Errorf("an interactive session of %s idle = %v, want refused", past, err)
 	}
 }
+
+// A SESSION NOT YET RECORDED RUNNING AT A SITE server.browsers.sites NO LONGER NAMES IS RELEASED
+// (site_not_offered) and sent no start: one only placed ends failed with nothing asked of its
+// node, and one whose start its node took (its compute recorded running, the session not) is
+// stopped on its node's proof. One recorded running runs on until something else releases it.
+func TestASessionAtASiteNoLongerOfferedIsReleasedBeforeItsStart(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	running, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	h.pass(t)
+
+	if got := h.session(t, running.ID); got.State != browser.StateRunning {
+		t.Fatalf("the first session reads %s, want running", got.State)
+	}
+
+	placed, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	taken, err := h.c.Start(t.Context(), StartRequest{ApplicationID: h.app.ID})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// ITS START TAKEN: the compute recorded running, the session not, as a controller that
+	// stopped between the two leaves it.
+	cmp, err := h.a.WorkspaceCompute(t.Context(), taken.ComputeID)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	next, err := h.a.MarkComputeLaunching(t.Context(), cmp.ID, cmp.Epoch, holder)
+	if err == nil {
+		_, err = h.a.MarkComputeRunning(t.Context(), cmp.ID, next)
+	}
+
+	if err != nil {
+		t.Fatalf("mark the compute running: %v", err)
+	}
+
+	launches := h.wire.count(nodeapi.CommandBrowserLaunch)
+	stops := h.wire.count(nodeapi.CommandWorkspaceDestroy)
+
+	// THE HOST'S SITE ("", it names none) LEAVES THE LIST: the configuration now offers aws alone.
+	h.c.cfg.Sites = []string{"aws"}
+
+	h.pass(t)
+	h.pass(t)
+
+	for what, id := range map[string]string{"placed": placed.ID, "taken": taken.ID} {
+		if got := h.session(t, id); got.Request != browser.RequestRelease ||
+			got.Reason != browser.ReleaseSiteNotOffered {
+			t.Errorf("the session %s at a site no longer offered reads %s, %q, want released as %s", what,
+				got.Request, got.Reason, browser.ReleaseSiteNotOffered)
+		}
+	}
+
+	if got := h.session(t, placed.ID); got.State != browser.StateFailed {
+		t.Errorf("the session only placed reads %s once released, want failed", got.State)
+	}
+
+	if n := h.wire.count(nodeapi.CommandBrowserLaunch); n != launches {
+		t.Errorf("sessions at a site no longer offered were sent %d starts", n-launches)
+	}
+
+	// ONE STOP, the taken start's, on its node; the placed one needed none.
+	if n := h.wire.count(nodeapi.CommandWorkspaceDestroy); n != stops+1 {
+		t.Errorf("%d stops were asked, want the taken start's alone", n-stops)
+	}
+
+	if got := h.session(t, running.ID); got.Request == browser.RequestRelease || got.State != browser.StateRunning {
+		t.Errorf("the session running at a site no longer offered reads %s, %s, want it running on", got.State,
+			got.Request)
+	}
+}

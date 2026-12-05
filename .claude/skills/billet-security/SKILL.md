@@ -50,7 +50,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The converge action's credentials land in files or the environment, never argv, and its cleanup removes only what the run created.**
 - **The metrics endpoint is loopback unless asked for, and the profiler is loopback only.**
 - **A flight-recorder snapshot is the service account's alone, and the recorder removes only names it writes.**
-- **An alert destination's address is a credential: the config names where to read it, and nothing billet writes quotes it or the destination's answer (#537).**
+- **An alert destination's or an application webhook's address is a credential: nothing billet writes quotes it or the destination's answer (#537, #1028).**
 - **A home's key reaches its node over the wire and one guest's root receiver, which alone render it; a model credential is a secret.**
 - **A repository token reaches one guest's receiver, one repository and an hour, and its helper answers git for https://github.com alone, a clone's too (#512, #1150, #1191).**
 - **A workspace's secrets reach one guest's receiver over vsock, never its metadata, a disk or a log, and only on GitHub's proof of its owner (#1008, #1191).**

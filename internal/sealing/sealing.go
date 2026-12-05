@@ -199,6 +199,9 @@ var (
 	// disabled, pending deletion, not found or not a key for encryption. Nothing sealed
 	// under it opens while that is so.
 	ErrKeyUnusable = errors.New("sealing: the key-management service will not use the key")
+	// ErrMalformed is a sealed value or a wrapped data key that is not one billet wrote:
+	// not base64, or a data key of the wrong length. It never opens.
+	ErrMalformed = errors.New("sealing: not a value billet sealed")
 )
 
 // Fingerprint commits to a key without revealing it: an HMAC of the deployment and
@@ -628,7 +631,7 @@ func open(k Key, ad []byte, sealed string) ([]byte, error) {
 
 	raw, err := base64.StdEncoding.Strict().DecodeString(sealed)
 	if err != nil {
-		return nil, errors.New("sealing: the ciphertext is not base64")
+		return nil, fmt.Errorf("%w: the ciphertext is not base64", ErrMalformed)
 	}
 
 	plain, err := a.Open(nil, nil, raw, ad)
@@ -666,7 +669,7 @@ func UnwrapDataKey(kek Key, deployment string, place DataKeyPlace, wrapped strin
 	}
 
 	if len(raw) != KeyLen {
-		return Key{}, errors.New("sealing: a wrapped data key is not 32 bytes")
+		return Key{}, fmt.Errorf("%w: a wrapped data key is not 32 bytes", ErrMalformed)
 	}
 
 	return keyFrom(raw), nil

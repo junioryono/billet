@@ -26,11 +26,16 @@ const (
 	// sealed on its node under the workspace's data key, the workspace its owner: one key
 	// a workspace, shredded with it, so a destroyed workspace's generations never open.
 	DomainWorkspaceGenerations Domain = "workspace-generations"
+	// DomainApplicationWebhooks is an application's webhook (#1028): its address and its
+	// signing secrets, owned by the application, shredded with the webhook or the
+	// application.
+	DomainApplicationWebhooks Domain = "application-webhooks"
 )
 
 // Valid reports whether d is a domain billet seals for.
 func (d Domain) Valid() bool {
-	return d == DomainWorkspaceSecrets || d == DomainBrowserContexts || d == DomainWorkspaceGenerations
+	return d == DomainWorkspaceSecrets || d == DomainBrowserContexts || d == DomainWorkspaceGenerations ||
+		d == DomainApplicationWebhooks
 }
 
 // maxOwner bounds an owner's name within its domain.

@@ -1,0 +1,401 @@
+Command.id string
+Command.kind string
+Command.lease tag omitempty
+Command.lease pointer
+Command.lease.ID string
+Command.lease.Tier string
+Command.lease.Node string
+Command.lease.TargetNode string
+Command.lease.MacOSSlot bool
+Command.lease.GuestOS string
+Command.lease.Provider string
+Command.lease.Providers slice
+Command.lease.Providers[] string
+Command.lease.Phase string
+Command.lease.VCPU int
+Command.lease.Memory int64
+Command.lease.RequestedVCPU int
+Command.lease.RequestedMemory int64
+Command.lease.InstanceType string
+Command.lease.Site string
+Command.lease.PriceUSDPerHour int64
+Command.lease.ImageCache string
+Command.lease.CacheGeneration string
+Command.lease.ActionsCache string
+Command.lease.sticky_cache tag omitempty
+Command.lease.sticky_cache string
+Command.lease.git_cache tag omitempty
+Command.lease.git_cache string
+Command.lease.bazel_cache tag omitempty
+Command.lease.bazel_cache string
+Command.lease.go_cache tag omitempty
+Command.lease.go_cache string
+Command.lease.npm_cache tag omitempty
+Command.lease.npm_cache string
+Command.lease.PreferenceRank int
+Command.lease.HeldSince string
+Command.lease.HolderIncarnation string
+Command.lease.ForceRelease bool
+Command.lease.FailureReason string
+Command.lease.Disruption string
+Command.lease.DisruptedAt string
+Command.lease.Epoch int64
+Command.lease.RunID int64
+Command.lease.RequestID int64
+Command.job tag omitempty
+Command.job pointer
+Command.job.request_id int64
+Command.job.run_id int64
+Command.job.event string
+Command.job.owner string
+Command.job.repository string
+Command.job.workflow_ref string
+Command.job.job_id tag omitempty
+Command.job.job_id string
+Command.tier tag omitempty
+Command.tier pointer
+Command.tier.label string
+Command.tier.image string
+Command.tier.trust string
+Command.tier.command tag omitempty
+Command.tier.command slice
+Command.tier.command[] string
+Command.tier.disk tag omitempty
+Command.tier.disk int64
+Command.tier.shm tag omitempty
+Command.tier.shm int64
+Command.tier.runner_group tag omitempty
+Command.tier.runner_group string
+Command.tier.workflows tag omitempty
+Command.tier.workflows slice
+Command.tier.workflows[] string
+Command.tier.buildkit_cache_mount_limit int64
+Command.tier.intercept tag omitempty
+Command.tier.intercept bool
+Command.tier.cache_scope tag omitempty
+Command.tier.cache_scope pointer
+Command.tier.cache_scope.Owner string
+Command.tier.cache_scope.Repository string
+Command.tier.cache_scope.WorkflowRef string
+Command.tier.cache tag omitempty
+Command.tier.cache pointer
+Command.tier.cache.publish string
+Command.tier.cache.keep_logs tag omitempty
+Command.tier.cache.keep_logs bool
+Command.tier.cache.owner tag omitempty
+Command.tier.cache.owner string
+Command.tier.cache.repository tag omitempty
+Command.tier.cache.repository string
+Command.tier.cache.docker.enabled bool
+Command.tier.cache.docker.max_size tag omitempty
+Command.tier.cache.docker.max_size int64
+Command.tier.cache.sticky_disks.enabled bool
+Command.tier.cache.sticky_disks.max_size tag omitempty
+Command.tier.cache.sticky_disks.max_size int64
+Command.tier.cache.actions.enabled bool
+Command.tier.cache.actions.max_size tag omitempty
+Command.tier.cache.actions.max_size int64
+Command.tier.cache.git.enabled bool
+Command.tier.cache.git.max_size tag omitempty
+Command.tier.cache.git.max_size int64
+Command.tier.cache.bazel.enabled bool
+Command.tier.cache.bazel.max_size tag omitempty
+Command.tier.cache.bazel.max_size int64
+Command.tier.cache.go.enabled bool
+Command.tier.cache.go.max_size tag omitempty
+Command.tier.cache.go.max_size int64
+Command.tier.cache.go_test_results tag omitempty
+Command.tier.cache.go_test_results bool
+Command.tier.cache.npm tag omitempty
+Command.tier.cache.npm bool
+Command.tier.arch tag omitempty
+Command.tier.arch string
+Command.tier.attach tag omitempty
+Command.tier.attach bool
+Command.tier.hold_on_failure tag omitempty
+Command.tier.hold_on_failure string
+Command.tier.egress tag omitempty
+Command.tier.egress pointer
+Command.tier.egress.allow slice
+Command.tier.egress.allow[] string
+Command.tier.ssh tag omitempty
+Command.tier.ssh pointer
+Command.tier.ssh.host string
+Command.tier.ssh.port int
+Command.tier.ssh.host_key string
+Command.barrier_id tag omitempty
+Command.barrier_id string
+Command.request_id tag omitempty
+Command.request_id int64
+Command.job_result tag omitempty
+Command.job_result string
+Command.cache_authority tag omitempty
+Command.cache_authority pointer
+Command.cache_authority.lease_id string
+Command.cache_authority.job_id string
+Command.cache_authority.run_id int64
+Command.cache_authority.owner string
+Command.cache_authority.repository string
+Command.cache_authority.event string
+Command.cache_authority.ref tag omitempty
+Command.cache_authority.ref string
+Command.cache_authority.base_ref tag omitempty
+Command.cache_authority.base_ref string
+Command.cache_authority.default_ref tag omitempty
+Command.cache_authority.default_ref string
+Command.cache_authority.proven bool
+Command.cache_authority.write_own_ref bool
+Command.cache_authority.publish_default bool
+Command.cache_authority.provisional tag omitempty
+Command.cache_authority.provisional bool
+Command.upgrade tag omitempty
+Command.upgrade pointer
+Command.upgrade.version string
+Command.upgrade.manifest_sha256 string
+Command.upgrade.rollout_id string
+Command.upgrade.generation int64
+Command.log_read tag omitempty
+Command.log_read pointer
+Command.log_read.lease string
+Command.log_read.ranges slice
+Command.log_read.ranges[].first int64
+Command.log_read.ranges[].last int64
+Command.log_read.max_bytes int
+Command.attach tag omitempty
+Command.attach pointer
+Command.attach.lease string
+Command.attach.stream string
+Command.attach.token string
+Command.workspace tag omitempty
+Command.workspace pointer
+Command.workspace.compute tag omitempty
+Command.workspace.compute string
+Command.workspace.provider tag omitempty
+Command.workspace.provider string
+Command.workspace.workspace tag omitempty
+Command.workspace.workspace string
+Command.workspace.volume tag omitempty
+Command.workspace.volume string
+Command.workspace.owner tag omitempty
+Command.workspace.owner string
+Command.workspace.organisation tag omitempty
+Command.workspace.organisation string
+Command.workspace.repository tag omitempty
+Command.workspace.repository string
+Command.workspace.owner_id tag omitempty
+Command.workspace.owner_id int64
+Command.workspace.image tag omitempty
+Command.workspace.image string
+Command.workspace.vcpu tag omitempty
+Command.workspace.vcpu int
+Command.workspace.memory tag omitempty
+Command.workspace.memory int64
+Command.workspace.snapshot tag omitempty
+Command.workspace.snapshot string
+Command.workspace.golden tag omitempty
+Command.workspace.golden pointer
+Command.workspace.golden.deployment string
+Command.workspace.golden.builder string
+Command.workspace.golden.scope string
+Command.workspace.golden.disk string
+Command.workspace.golden.fingerprint string
+Command.workspace.golden.record string
+Command.workspace.golden.state string
+Command.workspace.golden.memory string
+Command.workspace.scope tag omitempty
+Command.workspace.scope string
+Command.workspace.generation tag omitempty
+Command.workspace.generation string
+Command.workspace.generation_evidence tag omitempty
+Command.workspace.generation_evidence pointer
+Command.workspace.generation_evidence.workspace string
+Command.workspace.generation_evidence.generation string
+Command.workspace.generation_evidence.source string
+Command.workspace.generation_evidence.fingerprint string
+Command.workspace.generation_evidence.record string
+Command.workspace.generation_evidence.state string
+Command.workspace.generation_evidence.memory string
+Command.workspace.generation_evidence.system_snap string
+Command.workspace.generation_evidence.volume_snap string
+Command.workspace.generation_key tag omitempty
+Command.workspace.generation_key pointer
+Command.workspace.generation_key string
+Command.workspace.generation_key_id tag omitempty
+Command.workspace.generation_key_id string
+Command.workspace.view tag omitempty
+Command.workspace.view string
+Command.workspace.view_workspace tag omitempty
+Command.workspace.view_workspace string
+Command.workspace.view_snap tag omitempty
+Command.workspace.view_snap string
+Command.workspace.branch tag omitempty
+Command.workspace.branch string
+Command.workspace.generations tag omitempty
+Command.workspace.generations slice
+Command.workspace.generations[] string
+Command.workspace.store tag omitempty
+Command.workspace.store string
+Command.workspace.builders tag omitempty
+Command.workspace.builders slice
+Command.workspace.builders[] string
+Command.workspace.network tag omitempty
+Command.workspace.network pointer
+Command.workspace.network.allow slice
+Command.workspace.network.allow[] string
+Command.workspace.network.preview_ports slice
+Command.workspace.network.preview_ports[] uint16
+Command.workspace.network.previews tag omitempty
+Command.workspace.network.previews slice
+Command.workspace.network.previews[].port uint16
+Command.workspace.network.previews[].url string
+Command.workspace.network.public tag omitempty
+Command.workspace.network.public bool
+Command.workspace.network.deny tag omitempty
+Command.workspace.network.deny slice
+Command.workspace.network.deny[] string
+Command.workspace.deliveries tag omitempty
+Command.workspace.deliveries slice
+Command.workspace.deliveries[].kind string
+Command.workspace.deliveries[].repository tag omitempty
+Command.workspace.deliveries[].repository string
+Command.workspace.deliveries[].token tag omitempty
+Command.workspace.deliveries[].token pointer
+Command.workspace.deliveries[].token string
+Command.workspace.deliveries[].expires_at tag omitzero
+Command.workspace.deliveries[].expires_at time
+Command.workspace.deliveries[].secrets tag omitempty
+Command.workspace.deliveries[].secrets pointer
+Command.workspace.deliveries[].secrets.epoch int64
+Command.workspace.deliveries[].secrets.sequence int64
+Command.workspace.deliveries[].secrets.entries slice
+Command.workspace.deliveries[].secrets.entries[].target string
+Command.workspace.deliveries[].secrets.entries[].name string
+Command.workspace.deliveries[].secrets.entries[].value pointer
+Command.workspace.deliveries[].secrets.entries[].value.b pointer
+Command.workspace.deliveries[].secrets.entries[].value.b bytes
+Command.workspace.deliveries[].home tag omitempty
+Command.workspace.deliveries[].home pointer
+Command.workspace.deliveries[].home.backend string
+Command.workspace.deliveries[].home.owner.org int64
+Command.workspace.deliveries[].home.owner.user int64
+Command.workspace.deliveries[].home.efs tag omitempty
+Command.workspace.deliveries[].home.efs pointer
+Command.workspace.deliveries[].home.efs.file_system string
+Command.workspace.deliveries[].home.efs.region string
+Command.workspace.deliveries[].home.efs.access_point string
+Command.workspace.deliveries[].home.efs.access_point_arn string
+Command.workspace.deliveries[].home.efs.mount_targets slice
+Command.workspace.deliveries[].home.efs.mount_targets[] string
+Command.workspace.deliveries[].home.efs.uid int64
+Command.workspace.deliveries[].home.efs.access_key_id string
+Command.workspace.deliveries[].home.efs.secret_access_key pointer
+Command.workspace.deliveries[].home.efs.secret_access_key string
+Command.workspace.deliveries[].home.efs.session_token pointer
+Command.workspace.deliveries[].home.efs.session_token string
+Command.workspace.deliveries[].home.efs.expires_at time
+Command.workspace.deliveries[].home.ceph tag omitempty
+Command.workspace.deliveries[].home.ceph pointer
+Command.workspace.deliveries[].home.ceph.fsid string
+Command.workspace.deliveries[].home.ceph.monitors slice
+Command.workspace.deliveries[].home.ceph.monitors[] string
+Command.workspace.deliveries[].home.ceph.fs string
+Command.workspace.deliveries[].home.ceph.path string
+Command.workspace.deliveries[].home.ceph.entity string
+Command.workspace.deliveries[].home.ceph.key pointer
+Command.workspace.deliveries[].home.ceph.key string
+Command.workspace.deliveries[].home.persist tag omitempty
+Command.workspace.deliveries[].home.persist slice
+Command.workspace.deliveries[].home.persist[] string
+Command.workspace.name tag omitempty
+Command.workspace.name string
+Command.workspace.agent_conversation tag omitempty
+Command.workspace.agent_conversation string
+Command.workspace.agent_resume tag omitempty
+Command.workspace.agent_resume bool
+Command.workspace.agent_prompt tag omitempty
+Command.workspace.agent_prompt string
+Command.workspace.agent_permission_mode tag omitempty
+Command.workspace.agent_permission_mode string
+Command.workspace.home tag omitempty
+Command.workspace.home pointer
+Command.workspace.home.backend string
+Command.workspace.home.owner.org int64
+Command.workspace.home.owner.user int64
+Command.workspace.home.efs tag omitempty
+Command.workspace.home.efs pointer
+Command.workspace.home.efs.file_system string
+Command.workspace.home.efs.region string
+Command.workspace.home.efs.access_point string
+Command.workspace.home.efs.access_point_arn string
+Command.workspace.home.efs.mount_targets slice
+Command.workspace.home.efs.mount_targets[] string
+Command.workspace.home.efs.uid int64
+Command.workspace.home.efs.access_key_id string
+Command.workspace.home.efs.secret_access_key pointer
+Command.workspace.home.efs.secret_access_key string
+Command.workspace.home.efs.session_token pointer
+Command.workspace.home.efs.session_token string
+Command.workspace.home.efs.expires_at time
+Command.workspace.home.ceph tag omitempty
+Command.workspace.home.ceph pointer
+Command.workspace.home.ceph.fsid string
+Command.workspace.home.ceph.monitors slice
+Command.workspace.home.ceph.monitors[] string
+Command.workspace.home.ceph.fs string
+Command.workspace.home.ceph.path string
+Command.workspace.home.ceph.entity string
+Command.workspace.home.ceph.key pointer
+Command.workspace.home.ceph.key string
+Command.workspace.home.persist tag omitempty
+Command.workspace.home.persist slice
+Command.workspace.home.persist[] string
+Command.workspace.application tag omitempty
+Command.workspace.application pointer
+Command.workspace.application.declaration string
+Command.workspace.application.commit string
+Command.workspace.application.digest string
+Command.workspace.application.repository string
+Command.workspace.application.repository_id int64
+Command.workspace.application.build_hosts tag omitempty
+Command.workspace.application.build_hosts slice
+Command.workspace.application.build_hosts[] string
+Command.workspace.cleared_tokens tag omitempty
+Command.workspace.cleared_tokens slice
+Command.workspace.cleared_tokens[].fingerprint string
+Command.workspace.cleared_tokens[].revoked tag omitempty
+Command.workspace.cleared_tokens[].revoked bool
+Command.workspace.clone tag omitempty
+Command.workspace.clone pointer
+Command.workspace.clone.ref string
+Command.workspace.browser tag omitempty
+Command.workspace.browser pointer
+Command.workspace.browser.session string
+Command.workspace.browser.identity string
+Command.workspace.browser.learn tag omitempty
+Command.workspace.browser.learn bool
+Command.workspace.browser.open tag omitempty
+Command.workspace.browser.open bool
+Command.workspace.browser.profile tag omitempty
+Command.workspace.browser.profile pointer
+Command.workspace.browser.profile.size int64
+Command.workspace.browser.profile.digest string
+Command.workspace.browser.launch tag omitempty
+Command.workspace.browser.launch string
+Command.workspace.browser.save_within_ms tag omitempty
+Command.workspace.browser.save_within_ms int64
+Command.workspace.home_probe tag omitempty
+Command.workspace.home_probe pointer
+Command.workspace.home_probe.efs pointer
+Command.workspace.home_probe.efs.file_system string
+Command.workspace.home_probe.efs.region string
+Command.workspace.home_probe.efs.access_point string
+Command.workspace.home_probe.efs.access_point_arn string
+Command.workspace.home_probe.efs.mount_targets slice
+Command.workspace.home_probe.efs.mount_targets[] string
+Command.workspace.home_probe.efs.uid int64
+Command.workspace.home_probe.efs.access_key_id string
+Command.workspace.home_probe.efs.secret_access_key pointer
+Command.workspace.home_probe.efs.secret_access_key string
+Command.workspace.home_probe.efs.session_token pointer
+Command.workspace.home_probe.efs.session_token string
+Command.workspace.home_probe.efs.expires_at time

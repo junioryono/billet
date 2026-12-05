@@ -554,3 +554,30 @@ func TestAnIdleSessionIsReleasedOnlyOnItsVMMsProof(t *testing.T) {
 		t.Errorf("after its VMM's proof the deployment charges %d vCPU, want %d", got, before-workspaceVCPU)
 	}
 }
+
+// A BROWSER GOLDEN, AND SO A SESSION, IS PLACED ONLY AT A SITE ITS CONTROL PLANE OFFERS
+// (server.browsers.sites), assembled as the CLI assembles it: a deployment offering sessions at
+// aws alone builds no browser golden on a node that names no site, and says which key refused
+// it.
+func TestASessionIsPlacedOnlyAtASiteItsControlPlaneOffers(t *testing.T) {
+	host := simulated.NewHost()
+	engines := newSessionEngines(t)
+	host.ServeBrowsers(engines.serve)
+
+	// ONE CONFIGURE A STACK TAKES, so the browsers block browserStackOpts sets is set again here.
+	s := newStack(t, browserStackOpts(host, &gatedProvider{}, withConfigure(func(c *config.Config) {
+		c.Server.Browsers = &config.BrowsersConfig{
+			GoldenImages: []string{workspaceImage}, MaxVCPU: workspaceVCPU, MaxMemory: workspaceMemory,
+			Sites: []string{"aws"},
+		}
+		c.Sites = []config.SiteConfig{{Name: "aws", Store: config.SiteStoreCeph}}
+	}))...)
+	stop := s.run(t)
+	defer stop()
+
+	_, err := s.scheduler.Browsers().BuildGolden(t.Context(), workspaceImage, workspaceVCPU, workspaceMemory, "e2e")
+	if !errors.Is(err, alloc.ErrNoCapacity) || !strings.Contains(err.Error(), "server.browsers.sites") {
+		t.Fatalf("a browser golden on a deployment offering sessions at aws alone, its one node at no site, = %v, "+
+			"want no capacity naming server.browsers.sites", err)
+	}
+}

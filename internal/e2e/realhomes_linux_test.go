@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -196,6 +197,12 @@ func (g *homeShell) runErr(command string) (string, string, error) {
 	begin, end := "BEGIN-"+hex.EncodeToString(nonce), "END-"+hex.EncodeToString(nonce)
 	line := "echo " + begin + "; ( " + command + " ) 2>&1; echo " + end + " $?\n"
 
+	// THE END MARKER AS THE COMMAND PRINTS IT: the marker, a space, its status in digits and the
+	// line's end. The terminal's echo of the typed line carries `$?` there instead, and a line
+	// the editor wraps at that place is echoed `$\r$?`, which a check for `$?` alone read as
+	// the end (measured, #1339's real run, 2026-12-05).
+	ended := regexp.MustCompile(regexp.QuoteMeta(end) + ` ([0-9]+)\r?\n`)
+
 	if err := relay.WriteFrame(g.stream, relay.KindData, []byte(line)); err != nil {
 		return "", "", fmt.Errorf("type into the terminal: %w", err)
 	}
@@ -219,11 +226,9 @@ func (g *homeShell) runErr(command string) (string, string, error) {
 
 			seen.Write(f.Payload)
 
-			// THE COMMAND'S OWN OUTPUT ENDS WITH THE END MARKER AND ITS STATUS on a line
-			// the typed command's echo does not carry (the echo carries `$?`).
-			out := seen.String()
-			if at := strings.LastIndex(out, end+" "); at >= 0 && !strings.HasPrefix(out[at+len(end)+1:], "$?") &&
-				strings.Contains(out[at:], "\n") {
+			// THE COMMAND'S OWN OUTPUT ENDS WITH THE END MARKER AND ITS STATUS in digits, which
+			// the typed command's echo never carries.
+			if ended.Match(seen.Bytes()) {
 				return
 			}
 		}
@@ -247,15 +252,13 @@ func (g *homeShell) runErr(command string) (string, string, error) {
 	out := strings.ReplaceAll(seen.String(), "\r", "")
 
 	from := strings.LastIndex(out, begin+"\n")
-	to := strings.LastIndex(out, end+" ")
+	loc := ended.FindStringSubmatchIndex(out)
 
-	if from < 0 || to < from {
+	if from < 0 || loc == nil || loc[0] < from {
 		return "", "", fmt.Errorf("could not read %q's output from:\n%s", g.shown(command), g.shown(out))
 	}
 
-	status, _, _ := strings.Cut(out[to+len(end)+1:], "\n")
-
-	return g.shown(strings.TrimSpace(out[from+len(begin)+1 : to])), strings.TrimSpace(status), nil
+	return g.shown(strings.TrimSpace(out[from+len(begin)+1 : loc[0]])), out[loc[2]:loc[3]], nil
 }
 
 // A WORKSPACE OWNER'S HOME, THROUGH THE CONTROL PLANE, ON A REAL FIRECRACKER HOST (#513's
@@ -393,9 +396,11 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 				GoldenImages: []string{env.image}, MaxVCPU: 2, MaxMemory: config.GiB,
 				// THE AGENT'S VENDOR, as code.claude.com/docs/en/network-config lists it (read
 				// 2026-12-02): without it the agent exits as it starts.
-				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com",
-					"api.anthropic.com", "claude.ai", "claude.com", "platform.claude.com"}}},
-				Homes: &config.HomesConfig{Backend: config.HomesCephFS, CephFS: &homes.cfg},
+				// AND THE AWS CLI'S SIGN-IN SERVICE, whose cache the home persists (#1339).
+				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: append([]string{"example.com",
+					"api.anthropic.com", "claude.ai", "claude.com", "platform.claude.com"}, awsSSOHosts...)}},
+				Homes: &config.HomesConfig{Backend: config.HomesCephFS, CephFS: &homes.cfg,
+					Persist: []string{persistedEntry}},
 			}
 		}))
 	stop := s.run(t)
@@ -497,8 +502,35 @@ func TestRealFirecrackerWorkspacesMountTheirOwnersHomesAndNoOneElses(t *testing.
 		t.Errorf("the owner's second workspace reads %q from the shared home, want from-a", out)
 	}
 
-	if out, status := shells["home-b"].run(t, "cat /var/lib/billet/home/claude/probe"); status == "0" {
-		t.Errorf("another owner's workspace reads the first owner's home: %q", out)
+	// BY THE FILESYSTEM'S OWN ANSWER, so a home B could not read at all is not taken for one
+	// holding nothing of A's.
+	if out, status := shells["home-b"].run(t, "cat /var/lib/billet/home/claude/probe"); status == "0" ||
+		!strings.Contains(out, "No such file or directory") {
+		t.Errorf("another owner's workspace reads the first owner's home, or cannot tell (%s): %q", status, out)
+	}
+
+	// A TOOL'S SIGN-IN IN ONE WORKSPACE IS IN ITS OWNER'S OTHER, THROUGH THE HOME, AND NOT IN
+	// ANOTHER OWNER'S (#1339): each start linked ~/.aws/sso into its own home. The marker is
+	// this run's own, so nothing an earlier run left answers for it.
+	signed := signInThroughTheHome(t, "home-a", shells["home-a"], "persisted-"+nonce(t))
+	seesTheSignIn(t, "home-a2", shells["home-a2"], signed)
+	seesNoSignIn(t, "home-b", shells["home-b"], signed)
+
+	// AND IN THE OWNER'S NEXT WORKSPACE, STARTED ONLY NOW: its start links ~/.aws/sso again,
+	// and what the first signed in is still there, so no start empties the home's directory.
+	a3 := create("octocat", "home-a3")
+
+	waitUntilWithin(t, 5*time.Minute, "workspace home-a3 to run", func() bool {
+		return workspaceIn(t, s, a3.ID).State == workspace.StateRunning
+	})
+
+	seesTheSignIn(t, "home-a3", openHomeShell(t, s.provider,
+		provider.InstanceName(workspaceIn(t, s, a3.ID).CurrentCompute)), signed)
+
+	for name, ws := range map[string]workspace.Workspace{"home-a": a, "home-a2": a2, "home-b": b, "home-a3": a3} {
+		if got := workspaceIn(t, s, ws.ID).HomePersistRefusal; got != "" {
+			t.Errorf("%s records its home persisting nothing (%s)", name, got)
+		}
 	}
 
 	// GUEST ROOT IN A, HOLDING A'S OWN KEY, IS REFUSED B'S HOME through the filesystem and

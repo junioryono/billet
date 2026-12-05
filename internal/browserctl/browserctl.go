@@ -666,7 +666,7 @@ func (c *Controller) session(ctx context.Context, s browser.Session, cmp workspa
 		return nil
 	}
 
-	s, err := c.askForRelease(ctx, s)
+	s, err := c.askForRelease(ctx, s, cmp)
 	if err != nil {
 		return err
 	}
@@ -702,14 +702,24 @@ func (c *Controller) session(ctx context.Context, s browser.Session, cmp workspa
 	return nil
 }
 
-// askForRelease records the release a due timeout or its application's removal asks
-// for, and answers the session as it now is.
-func (c *Controller) askForRelease(ctx context.Context, s browser.Session) (browser.Session, error) {
+// askForRelease records the release a due timeout, its application's removal or its site's
+// leaving server.browsers.sites asks for, and answers the session as it now is.
+func (c *Controller) askForRelease(ctx context.Context, s browser.Session, cmp workspace.Compute,
+) (browser.Session, error) {
 	if s.Request == browser.RequestRelease {
 		return s, nil
 	}
 
 	reason, due := s.Due(c.now())
+
+	// A SESSION NOT YET RECORDED RUNNING, AT A SITE THE CONFIGURATION NO LONGER OFFERS, is released
+	// at once, whatever its compute's phase: its start is never delivered there, nor asked again,
+	// so no profile is pushed to that host, and a start already taken ends on its VMM's proof
+	// rather than at its start_timeout. One recorded running runs on until something else
+	// releases it.
+	if !due && s.State == browser.StateStarting && !c.cfg.OffersSite(cmp.Site) {
+		reason, due = browser.ReleaseSiteNotOffered, true
+	}
 
 	if !due {
 		app, err := c.alloc.Application(ctx, s.ApplicationID)

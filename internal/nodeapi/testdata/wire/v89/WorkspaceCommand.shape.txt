@@ -133,6 +133,9 @@ WorkspaceCommand.deliveries[].home.ceph.path string
 WorkspaceCommand.deliveries[].home.ceph.entity string
 WorkspaceCommand.deliveries[].home.ceph.key pointer
 WorkspaceCommand.deliveries[].home.ceph.key string
+WorkspaceCommand.deliveries[].home.persist tag omitempty
+WorkspaceCommand.deliveries[].home.persist slice
+WorkspaceCommand.deliveries[].home.persist[] string
 WorkspaceCommand.name tag omitempty
 WorkspaceCommand.name string
 WorkspaceCommand.agent_conversation tag omitempty
@@ -173,6 +176,9 @@ WorkspaceCommand.home.ceph.path string
 WorkspaceCommand.home.ceph.entity string
 WorkspaceCommand.home.ceph.key pointer
 WorkspaceCommand.home.ceph.key string
+WorkspaceCommand.home.persist tag omitempty
+WorkspaceCommand.home.persist slice
+WorkspaceCommand.home.persist[] string
 WorkspaceCommand.application tag omitempty
 WorkspaceCommand.application pointer
 WorkspaceCommand.application.declaration string

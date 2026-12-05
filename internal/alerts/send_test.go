@@ -77,6 +77,54 @@ func TestA2xxIsDelivered(t *testing.T) {
 	}
 }
 
+// A CALLER'S FIELDS ARE SENT BESIDE THE SENDER'S OWN, never in place of them: an
+// application's webhook carries its signature so (#1028), and a field the sender writes
+// itself is refused before anything is sent, quoting nothing of it.
+func TestACallersFieldsAreSentAndNeverReplaceTheSendersOwn(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu    sync.Mutex
+		seen  http.Header
+		calls int
+	)
+
+	s, _ := destination(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen, calls = r.Header.Clone(), calls+1
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+
+	if err := s.SendWith(t.Context(), []byte(`{}`), http.Header{"webhook-signature": {"v1,abc v1,def"},
+		"Webhook-Id": {"evt"}}); err != nil {
+		t.Fatalf("SendWith: %v", err)
+	}
+
+	mu.Lock()
+	got := seen.Clone()
+	mu.Unlock()
+
+	if got.Get("Webhook-Signature") != "v1,abc v1,def" || got.Get("Webhook-Id") != "evt" ||
+		got.Get("Content-Type") != "application/json" || got.Get("User-Agent") != "billet" {
+		t.Fatalf("the destination saw %v", got)
+	}
+
+	for _, own := range []string{"content-type", "User-Agent", "HOST", "Content-Length", "transfer-encoding"} {
+		err := s.SendWith(t.Context(), []byte(`{}`), http.Header{own: {"leaked-value"}})
+		if !errors.Is(err, ErrPermanent) || strings.Contains(err.Error(), "leaked-value") {
+			t.Errorf("a caller's %s answered %v", own, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if calls != 1 {
+		t.Fatalf("the destination was asked %d times; a refused field sends nothing", calls)
+	}
+}
+
 // WHAT A DESTINATION ANSWERS DECIDES WHETHER TO TRY AGAIN, and nothing it writes
 // reaches an error: Slack's error bodies are short codes, a webhook's are anything.
 func TestAnAnswerDecidesARetryAndNeverReachesAnError(t *testing.T) {

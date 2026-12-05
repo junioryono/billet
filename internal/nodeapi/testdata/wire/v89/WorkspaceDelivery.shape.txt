@@ -46,3 +46,6 @@ WorkspaceDelivery.home.ceph.path string
 WorkspaceDelivery.home.ceph.entity string
 WorkspaceDelivery.home.ceph.key pointer
 WorkspaceDelivery.home.ceph.key string
+WorkspaceDelivery.home.persist tag omitempty
+WorkspaceDelivery.home.persist slice
+WorkspaceDelivery.home.persist[] string
