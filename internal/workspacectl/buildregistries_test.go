@@ -43,7 +43,8 @@ func TestADeclarationsRegistriesAreAdmittedWithinTheCeiling(t *testing.T) {
 			on := true
 			n.Level, n.PackageManagers, n.Deny = config.EgressLimited, &on, []string{"203.0.113.7/32"}
 		}, "build.registries' docker-hub reaches registry-1.docker.io, which server.workspaces.network.egress " +
-			"does not: allow it"},
+			"does not: allow it (its package_managers covers no build's registry while its deny list names a " +
+			"network, which a build's guest is not refused, #1454)"},
 		"ecr public under the package managers": {"[ecr-public]", func(n *config.WorkspaceNetwork) {
 			on := true
 			n.Level, n.PackageManagers = config.EgressLimited, &on
@@ -158,6 +159,10 @@ func TestAnUnfitBuildsDetailFitsWhatAGoldenKeeps(t *testing.T) {
 			"production.cloudfront.docker.com"}, false), []string{"ghs_ABCDEF12"}, false,
 			prefix + q("production.cloudfront.docker.com") + " (build.registries' docker-hub reaches it); and 2 names " +
 				"it does not quote, since any could carry a token"},
+		"pieces of the build's token out of their order": {unfit([]string{"ef12", "abcd", "cdn01.quay.io"}, false),
+			[]string{"ghs_ABCDEF12"}, false,
+			prefix + q("cdn01.quay.io") + " (build.registries' quay reaches it); and 2 names it does not quote, since " +
+				"any could carry a token"},
 		"a name holding another's token's body": {unfit([]string{"xabcdef12.attacker.example"}, false),
 			[]string{"ghs_QQQQQQQQ"}, false, prefix + q("xabcdef12.attacker.example")},
 		"a name shaped as a token": {unfit([]string{"github_pat_x.example"}, false), nil, false,

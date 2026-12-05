@@ -448,17 +448,14 @@ func configuredHome(h *config.HomesConfig) string {
 // nothing of its repository.
 const ResumeWire = max(nodeapi.VersionHomes, nodeapi.VersionWorkspaceClone)
 
-// buildWithinRefusals refuses a build's egress, under a full ceiling, that names a network
-// every workspace is refused (#1320): a build's tap is a bridge guest's, which neither the
-// deny list nor a workspace's refusal of the host's networks reaches, and a full ceiling holds
-// no list to hold it entry by entry to. A prefix an internal range or the deny list overlaps
-// is refused; a name resolves on the node, beyond what this sees, and a build's own level and
-// refusals are #1454's.
+// buildWithinRefusals refuses a build's egress that names a network every workspace is refused
+// (#1320): a build's tap is a bridge guest's, which neither the deny list nor a workspace's
+// refusal of the host's networks reaches. At every level a prefix the deny list overlaps is
+// refused, since a limited ceiling's list may allow a network the deny list carves out of;
+// under a full ceiling, which holds no list to hold it entry by entry to, so
+// is one an internal range overlaps. A name resolves on the node, beyond what this sees, and a
+// build's own level and refusals are #1454's.
 func buildWithinRefusals(egress []string, configured workspace.Network, deny []string) error {
-	if configured.Level.Effective() != config.EgressFull {
-		return nil
-	}
-
 	denied := make([]netip.Prefix, 0, len(deny))
 
 	for _, raw := range deny {
@@ -470,9 +467,13 @@ func buildWithinRefusals(egress []string, configured workspace.Network, deny []s
 		denied = append(denied, p)
 	}
 
-	refused, err := workspacenet.RefusedRanges(nil, denied)
-	if err != nil {
-		return err
+	refused := denied
+
+	if configured.Level.Effective() == config.EgressFull {
+		var err error
+		if refused, err = workspacenet.RefusedRanges(nil, denied); err != nil {
+			return err
+		}
 	}
 
 	for _, raw := range egress {

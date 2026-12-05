@@ -1165,6 +1165,10 @@ const (
 	// launch it there. REPORTED, THE REFUSED NAMES: a node stops sending them to an older
 	// plane, whose strict decoder would refuse the whole answer, and its golden fails without
 	// them. MinVersion does not move.
+	//
+	// THE REGISTRIES' NAMES ARE THIS WIRE'S (config.Registries): a node holds a declaration to
+	// them strictly, so a billet that names another registry takes a wire step of its own for
+	// it, as this one did, and Wire answers it for a declaration naming it.
 	VersionBuildRegistries = 87
 )
 

@@ -87,7 +87,8 @@ func (r *recorder) query() {
 //
 // A REGISTRY'S HOST IS KEPT PAST THE BOUND (#1513), in place of the least asked name that is
 // none: it is the one a build's declaration missed, and a guest that asked for sixty-four other
-// names first would otherwise hide it.
+// names first would otherwise hide it. Every guest's record keeps it so, a job's and a
+// workspace's too, whose report is a lower bound past the bound either way.
 func (r *recorder) refuse(name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

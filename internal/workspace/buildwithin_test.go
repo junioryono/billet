@@ -99,7 +99,16 @@ func TestADenyListTakesThePackageManagersCoverAway(t *testing.T) {
 
 	err := BuildWithin(nil, []config.Registry{config.RegistryDockerHub}, packages, true)
 	if err == nil || err.Error() != "build.registries' docker-hub reaches registry-1.docker.io, which "+
+		"server.workspaces.network.egress does not: allow it (its package_managers covers no build's registry "+
+		"while its deny list names a network, which a build's guest is not refused, #1454)" {
+		t.Errorf("a deny list: BuildWithin = %v, want docker hub held to the list, saying why package_managers "+
+			"does not cover it", err)
+	}
+
+	// A DENY LIST WITH NO PACKAGE MANAGERS' COVER TO TAKE AWAY OFFERS NOTHING OF IT.
+	err = BuildWithin(nil, []config.Registry{config.RegistryDockerHub}, Network{Allow: []string{"other.example"}}, true)
+	if err == nil || err.Error() != "build.registries' docker-hub reaches registry-1.docker.io, which "+
 		"server.workspaces.network.egress does not: allow it" {
-		t.Errorf("a deny list: BuildWithin = %v, want docker hub held to the list, offered no package_managers", err)
+		t.Errorf("a deny list and no package managers: BuildWithin = %v", err)
 	}
 }

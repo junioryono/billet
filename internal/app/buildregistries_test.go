@@ -114,9 +114,9 @@ func TestABuildNamingRegistriesIsLaunchedOnlyWhereTheyAreReached(t *testing.T) {
 	}
 }
 
-// A CEILING NARROWED SINCE A BUILD'S ADMISSION FAILS IT AT ITS LAUNCH, its registries held to
-// it as they were at admission, and one adding the package managers' hosts still covers Docker
-// Hub's.
+// A BUILD'S REGISTRIES ARE HELD TO THE CEILING AT ITS LAUNCH as at its admission, whatever was
+// recorded: one recorded under a ceiling that does not cover them now fails, and one adding
+// the package managers' hosts still covers Docker Hub's.
 func TestABuildsRegistriesAreHeldToTheCeilingAtItsLaunch(t *testing.T) {
 	t.Parallel()
 
@@ -368,7 +368,9 @@ func TestADenyListTakesThePackageManagersCoverAwayAtLaunch(t *testing.T) {
 
 	if got := h.golden(t, g.ID); got.State != workspace.GoldenFailed ||
 		!strings.HasSuffix(got.Detail, "build.registries' docker-hub reaches registry-1.docker.io, which "+
-			"server.workspaces.network.egress does not: allow it") || h.wire.count(nodeapi.CommandGoldenBuild) != 0 {
+			"server.workspaces.network.egress does not: allow it (its package_managers covers no build's registry "+
+			"while its deny list names a network, which a build's guest is not refused, #1454)") ||
+		h.wire.count(nodeapi.CommandGoldenBuild) != 0 {
 		t.Errorf("a deny list since its admission: the golden is %s (%q), %d launches", got.State, got.Detail,
 			h.wire.count(nodeapi.CommandGoldenBuild))
 	}
@@ -456,5 +458,46 @@ func TestABuildWhoseListCoversItsRegistryCarriesItsList(t *testing.T) {
 
 	if err := launch.Application.Check(); err != nil {
 		t.Errorf("the launch's application does not pass its own check: %v", err)
+	}
+}
+
+// UNDER A LIMITED CEILING TOO, a build's listed network that its operator's deny list carves
+// out of fails at its launch, its deny list grown since admission: a build's guest is on its
+// node's bridge, where the deny list a workspace is refused does not reach.
+func TestADenyListInsideALimitedCeilingsNetworkFailsTheBuildAtItsLaunch(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"203.0.113.0/24"}}}}
+	h := newAppBuildOver(t, nodeapi.Version, cfg)
+
+	spec, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: app}\n" +
+		"build:\n  egress: [203.0.113.0/24]\nservices:\n  db: {class: warm, health: compose}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	encoded, err := spec.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := anApplicationRequest(t)
+	req.Application = string(encoded)
+
+	g, _, err := h.a.RequestGoldenBuild(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Network.Deny = []string{"203.0.113.7/32"}
+
+	h.pass(t)
+
+	if got := h.golden(t, g.ID); got.State != workspace.GoldenFailed ||
+		!strings.Contains(got.Detail, "203.0.113.0/24 overlaps 203.0.113.7/32") ||
+		h.wire.count(nodeapi.CommandGoldenBuild) != 0 {
+		t.Errorf("a denied host inside a limited ceiling's network: the golden is %s (%q), %d launches", got.State,
+			got.Detail, h.wire.count(nodeapi.CommandGoldenBuild))
 	}
 }

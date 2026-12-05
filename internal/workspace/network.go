@@ -155,8 +155,13 @@ func BuildWithin(egress []string, registries []config.Registry, ceiling Network,
 			}
 
 			hint := "allow it"
-			if config.RegistryCoveredByPackageHosts(r) && !denied {
+
+			switch {
+			case config.RegistryCoveredByPackageHosts(r) && !denied:
 				hint += ", or turn on its package_managers"
+			case config.RegistryCoveredByPackageHosts(r) && ceiling.PackageManagers:
+				hint += " (its package_managers covers no build's registry while its deny list names a network, " +
+					"which a build's guest is not refused, #1454)"
 			}
 
 			return fmt.Errorf("build.registries' %s reaches %s, which server.workspaces.network.egress does not: %s",

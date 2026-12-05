@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -91,9 +92,21 @@ func TestRealFirecrackerEachRegistryPresetPulls(t *testing.T) {
 			other = "registry-1.docker.io"
 		}
 
+		// REFUSED BY ITS OWN RESOLVER, as its node's record of it says: a lookup that failed for any
+		// other reason, or a tool missing from the guest, is no proof of its list.
 		if out, status := sh.output("timeout 15 getent hosts " + other); status == 0 || status == 124 {
 			t.Fatalf("%s: a guest listing only its hosts resolved %s, or waited for it (status %d):\n%s", r, other,
 				status, out)
+		}
+
+		fc, ok := (*stack.provider).(interface{ EgressHost() *egress.Host })
+		if !ok || fc.EgressHost() == nil {
+			t.Fatalf("%s: the stack's provider keeps no record of its guests' networks", r)
+		}
+
+		refused, _, read := fc.EgressHost().Refused(provider.InstanceName(workspaceIn(t, stack.s, ws.ID).CurrentCompute))
+		if !read || !slices.ContainsFunc(refused, func(f egress.Refused) bool { return f.Name == other }) {
+			t.Fatalf("%s: its node's record of its guest (%v, read %v) names no refusal of %s", r, refused, read, other)
 		}
 
 		// THE IMAGE GONE FIRST, its daemon started, so the pull downloads its layers from where

@@ -313,26 +313,28 @@ const maxGoldenDetail = 512
 // no name its guest chose reads as billet's own words, and a registry's host saying which
 // registry build.registries would reach it by.
 //
-// A NAME THAT COULD CARRY A TOKEN IS NOT QUOTED, only counted: one holding eight bytes of a
-// bearer's body in any case and across its labels (its resolver lower-cased what its guest
-// asked, and a label ends at a dot), or shaped as GitHub's tokens are; and, when the names
-// together hold such bytes, or the build was handed a token none of bearers is (unaccounted:
-// one this process did not mint, before its restart or another controller's), every name but
-// a registry's host. Names that would take it past maxGoldenDetail are counted rather than
+// A NAME HOLDING A TOKEN'S BYTES AS THEY STAND IS NOT QUOTED, only counted: one holding
+// bearerRun bytes running of a bearer's body in any case and across its labels (its resolver
+// lower-cased what its guest asked, and a label ends at a dot), whatever order its names come
+// in, or shaped as GitHub's tokens are; and, when the names together hold eight such bytes, or
+// the build was handed a token none of bearers is (unaccounted: one this process did not mint,
+// before its restart or another controller's), every name but a registry's host. A guest that encoded a token on purpose would pass this;
+// what keeps a token from a build's guest is its removal before anything of the repository
+// runs, and its revocation, never this. Names that would take it past maxGoldenDetail are counted rather than
 // named. A record that is a lower bound says so; one that names nothing and is a lower bound
 // says that only where a refused name could explain the failure.
 func unfitDetail(hold nodeapi.GoldenHold, bearers []string, unaccounted bool) string {
 	detail := "its guest refused at its hold: " + hold.Reason
 
 	// THE NAMES TOGETHER, as a guest could split a token across them.
-	guarded := unaccounted || credentialLike(strings.Join(hold.Refused, ""), bearers)
+	guarded := unaccounted || credentialLike(strings.Join(hold.Refused, ""), bearers, minScrubbed)
 
 	names := make([]string, 0, len(hold.Refused))
 	withheld := 0
 
 	for _, name := range hold.Refused {
 		_, registry := config.RegistryOf(name)
-		if credentialLike(name, bearers) || (guarded && !registry) {
+		if credentialLike(name, bearers, bearerRun) || (guarded && !registry) {
 			withheld++
 
 			continue
@@ -440,10 +442,16 @@ func unaccounted(hold nodeapi.GoldenHold, st *buildTokens) bool {
 // tokenShapes are the prefixes GitHub's tokens begin with, as a resolver lower-cases them.
 var tokenShapes = []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}
 
+// bearerRun is how many bytes of a bearer's body running make one name a token's: few enough
+// that a name holding a piece of one is caught whatever order a guest's names are reported in,
+// many enough that a host's own name seldom holds them by chance (a body is 36 random bytes, so
+// about one name in a thousand would).
+const bearerRun = 4
+
 // credentialLike reports whether text could carry a token: it holds a token's prefix, or any
-// minScrubbed bytes running of a bearer's body, compared lower-cased and with every byte a
-// guest could put between a token's pieces (a dot, a hyphen, an underscore) taken out of both.
-func credentialLike(text string, bearers []string) bool {
+// run bytes running of a bearer's body, compared lower-cased and with every byte a guest could
+// put between a token's pieces (a dot, a hyphen, an underscore) taken out of both.
+func credentialLike(text string, bearers []string, run int) bool {
 	lower := strings.ToLower(text)
 
 	for _, shape := range tokenShapes {
@@ -462,8 +470,13 @@ func credentialLike(text string, bearers []string) bool {
 
 		body = withoutSeparators(strings.ToLower(body))
 
-		for i := 0; i+minScrubbed <= len(body); i++ {
-			if strings.Contains(joined, body[i:i+minScrubbed]) {
+		// A BODY TOO SHORT TO BE A TOKEN'S (a test's) IS NONE TO MATCH.
+		if len(body) < minScrubbed {
+			continue
+		}
+
+		for i := 0; i+run <= len(body); i++ {
+			if strings.Contains(joined, body[i:i+run]) {
 				return true
 			}
 		}

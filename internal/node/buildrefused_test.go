@@ -179,3 +179,62 @@ func TestABuildsPolicyReachesTheRegistriesHostsItsPlaneChecked(t *testing.T) {
 		t.Errorf("no registries: buildOf = %v, reaching Docker Hub %v", err, plain != nil && plain.AllowsName("registry-1.docker.io"))
 	}
 }
+
+// A GOLDEN_BUILD NAMING REGISTRIES IS LAUNCHED ON THE REACH ITS COMMAND CARRIES (#1513), through
+// the runner as its loop calls it: the policy its backend is handed reaches the plane's hosts,
+// a host this node's own table names and the command does not is not reached, and a build
+// carrying none is refused with nothing started.
+func TestAGoldenBuildIsLaunchedOnTheReachItsCommandCarries(t *testing.T) {
+	t.Parallel()
+
+	spec, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: web}\n" +
+		"build:\n  egress: [registry.npmjs.org]\n  registries: [docker-hub]\n" +
+		"services:\n  db: {class: warm, health: compose}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	enc, err := spec.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := aBuild()
+	cmd.Application = anApplication(t)
+	cmd.Application.Declaration = string(enc)
+	cmd.Application.BuildHosts = []string{"registry.npmjs.org", "registry-1.docker.io", "mirror.example"}
+
+	r, host := buildRunner(t)
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandGoldenBuild, cmd, false)
+	if !res.OK {
+		t.Fatalf("a build carrying its reach = %+v (%s)", res.Workspace, res.Error)
+	}
+
+	specs := host.fakeProvider.launched
+	if len(specs) != 1 || !specs[0].Egress.Listed() {
+		t.Fatalf("the backend was given %+v", specs)
+	}
+
+	for name, want := range map[string]bool{
+		"registry.npmjs.org": true, "registry-1.docker.io": true, "mirror.example": true,
+		"production.cloudfront.docker.com": false, "auth.docker.io": false,
+	} {
+		if got := specs[0].Egress.AllowsName(name); got != want {
+			t.Errorf("the build's policy: AllowsName(%s) = %v, want %v", name, got, want)
+		}
+	}
+
+	none := aBuild()
+	none.Application = anApplication(t)
+	none.Application.Declaration = string(enc)
+
+	r, host = buildRunner(t)
+
+	res = r.WorkspaceCommand(t.Context(), nodeapi.CommandGoldenBuild, none, false)
+	if res.OK || res.Workspace == nil || !res.Workspace.NothingStarted || len(host.fakeProvider.launched) != 0 ||
+		!strings.Contains(res.Error, "sent none of their hosts it checked") {
+		t.Errorf("a build carrying no reach = %+v (%s), %d starts", res.Workspace, res.Error,
+			len(host.fakeProvider.launched))
+	}
+}
