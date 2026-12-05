@@ -859,6 +859,17 @@ func (s *CacheService) releaseCASVolume(
 		journal = &publishJournal{}
 		hv.Journal = journal
 	}
+	// ITS CANDIDATE GOES WITH IT, unless a publication of it is unsettled: after the
+	// abandonment is recorded, and again by a pass that finds it recorded and the name
+	// still there.
+	giveBack := func() {
+		if err := s.discardCandidate(ctx, hv.Volume.Key, &journal.CandidateName, journal.Unsettled,
+			func() error { return s.persistSession(session) }); err != nil {
+			s.log.Warn("could not give back the candidate of an abandoned cache publication; the store's "+
+				"eviction takes it once this session has ended", "instance", session.instance, "kind", hv.Kind,
+				"error", err)
+		}
+	}
 	abandon := func(reason string) (bool, error) {
 		journal.Phase, journal.Reason = phaseAbandoned, reason
 		s.log.Info("a cache publication was abandoned; the writes are discarded",
@@ -867,13 +878,7 @@ func (s *CacheService) releaseCASVolume(
 			return false, err
 		}
 
-		// ITS CANDIDATE GOES WITH IT, unless a publication of it is unsettled.
-		if err := s.discardCandidate(ctx, hv.Volume.Key, &journal.CandidateName, journal.Unsettled,
-			func() error { return s.persistSession(session) }); err != nil {
-			s.log.Warn("could not give back the candidate of an abandoned cache publication; the store's "+
-				"eviction takes it once this session has ended", "instance", session.instance, "kind", hv.Kind,
-				"error", err)
-		}
+		giveBack()
 
 		return s.discardCASVolumes(ctx, session, hv, true)
 	}
@@ -886,6 +891,8 @@ func (s *CacheService) releaseCASVolume(
 
 		return s.discardCASVolumes(ctx, session, hv, true)
 	case phaseAbandoned:
+		giveBack()
+
 		return s.discardCASVolumes(ctx, session, hv, true)
 	case "":
 	default:
@@ -1016,12 +1023,12 @@ func (s *CacheService) mergeCASVolume(
 		}
 		// UNSETTLED BEFORE THE CALL, so a crash in it leaves a candidate no abandonment
 		// gives back, and settled by an answer that says it did not land.
-		hv.Journal.Unsettled = true
-		if err := s.persistSession(session); err != nil {
+		was, err := unsettle(&hv.Journal.Unsettled, func() error { return s.persistSession(session) })
+		if err != nil {
 			return release(err)
 		}
-		err := s.store.PublishCAS(ctx, key, current, candidate, lease, fence)
-		hv.Journal.Unsettled = !publicationSettled(err)
+		err = s.store.PublishCAS(ctx, key, current, candidate, lease, fence)
+		settle(&hv.Journal.Unsettled, was, err)
 		s.countedPublish(session.instance, err)
 		if err != nil {
 			return release(fmt.Errorf("publish: %w", err))

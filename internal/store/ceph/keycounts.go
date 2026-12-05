@@ -85,7 +85,6 @@ func (c *Client) keyGenerationsAt(ctx context.Context, now time.Time) (Generatio
 	byKey := map[string]*KeyGenerations{}
 	handles := map[string]map[string]bool{}
 	all := map[string]bool{}
-	named := map[string]bool{}
 	held := map[string]bool{}
 	used := map[string]time.Time{}
 
@@ -122,7 +121,6 @@ func (c *Client) keyGenerationsAt(ctx context.Context, now time.Time) (Generatio
 			continue
 		}
 
-		named[record.Handle] = true
 		if record.UsedAt.After(used[record.Handle]) {
 			used[record.Handle] = record.UsedAt
 		}
@@ -144,8 +142,17 @@ func (c *Client) keyGenerationsAt(ctx context.Context, now time.Time) (Generatio
 		}
 	}
 
+	// UNRECORDED AS EVICTION READS IT: no text of the index names it, an active record or
+	// a record that does not decode included.
+	var text strings.Builder
+	for key, value := range metadata {
+		text.WriteString(key + " " + value + "\n")
+	}
+
+	index := text.String()
+
 	for _, name := range images {
-		if kind, _, ok := cacheImageName(name); ok && kind == "g" && !named[c.cfg.CachePool+"/"+name] {
+		if kind, _, ok := cacheImageName(name); ok && kind == "g" && !strings.Contains(index, name) {
 			report.Unrecorded++
 		}
 	}
@@ -199,12 +206,13 @@ type SupersededReason string
 // The reasons, from the index first and then from rbd. A reason that cannot be read is
 // ReasonUnread, never one that says the generation could go.
 const (
-	ReasonHeld   SupersededReason = "held by a job's active record"
-	ReasonFresh  SupersededReason = "used within the superseded grace"
-	ReasonMapped SupersededReason = "mapped on this host"
-	ReasonClone  SupersededReason = "read by a clone"
-	ReasonSweep  SupersededReason = "nothing holds it; the next sweep takes it"
-	ReasonUnread SupersededReason = "could not tell"
+	ReasonHeld     SupersededReason = "held by a job's active record"
+	ReasonOtherKey SupersededReason = "kept by another key"
+	ReasonFresh    SupersededReason = "used within the superseded grace"
+	ReasonMapped   SupersededReason = "mapped on this host"
+	ReasonClone    SupersededReason = "read by a clone"
+	ReasonSweep    SupersededReason = "nothing holds it; the next sweep takes it"
+	ReasonUnread   SupersededReason = "could not tell"
 	// ReasonGone is a generation whose image is no longer in the pool, which a report
 	// leaves out: eviction removes the image before its record.
 	ReasonGone SupersededReason = "gone"
@@ -236,9 +244,12 @@ func (c *Client) SupersededReasons(ctx context.Context, key string) ([]Generatio
 		return nil, err
 	}
 
-	current := ""
 	held := map[string]bool{}
 	used := map[string]time.Time{}
+	// pointers is each key's current generation; recordedBy the keys whose records name
+	// each generation, which eviction asks every one of.
+	pointers := map[string]string{}
+	recordedBy := map[string][]string{}
 
 	var handles []string
 
@@ -253,13 +264,18 @@ func (c *Client) SupersededReasons(ctx context.Context, key string) ([]Generatio
 			}
 		case pointer, strings.HasPrefix(name, cacheMetaPrefix+"generation."):
 			var record cachePointer
-			if json.Unmarshal([]byte(value), &record) != nil || record.Key != key || record.Handle == "" {
+			if json.Unmarshal([]byte(value), &record) != nil || record.Key == "" || record.Handle == "" {
 				continue
 			}
 
 			if pointer {
-				current = record.Handle
+				pointers[record.Key] = record.Handle
 
+				continue
+			}
+
+			recordedBy[record.Handle] = append(recordedBy[record.Handle], record.Key)
+			if record.Key != key {
 				continue
 			}
 
@@ -270,8 +286,27 @@ func (c *Client) SupersededReasons(ctx context.Context, key string) ([]Generatio
 		}
 	}
 
+	current := pointers[key]
 	if current == "" {
 		return nil, nil
+	}
+
+	// ANOTHER KEY KEEPS IT, as eviction reads it, when that key's pointer names it or that
+	// key has no pointer at all.
+	keptByAnother := func(handle string) string {
+		for other, at := range pointers {
+			if other != key && at == handle {
+				return "the current generation of " + other
+			}
+		}
+
+		for _, other := range recordedBy[handle] {
+			if _, ok := pointers[other]; !ok {
+				return "recorded by " + other + ", which has no pointer"
+			}
+		}
+
+		return ""
 	}
 
 	slices.Sort(handles)
@@ -286,9 +321,13 @@ func (c *Client) SupersededReasons(ctx context.Context, key string) ([]Generatio
 
 		reason := GenerationReason{Handle: handle}
 
+		other := keptByAnother(handle)
+
 		switch {
 		case held[handle]:
 			reason.Reason = ReasonHeld
+		case other != "":
+			reason.Reason, reason.Detail = ReasonOtherKey, other
 		case now.Sub(used[handle]) < supersededGrace:
 			reason.Reason = ReasonFresh
 		default:

@@ -1259,13 +1259,13 @@ func (s *CacheService) publishActionsReceipt(
 		if err := s.actionsPublicationErr(ctx, session); err != nil {
 			return nil, err
 		}
-		receipt.Unsettled = true
-		if err := s.persistSession(session); err != nil {
+		var was bool
+		if was, err = unsettle(&receipt.Unsettled, func() error { return s.persistSession(session) }); err != nil {
 			return nil, err
 		}
 		err = s.store.PublishCAS(ctx, receipt.StoreKey, "", receipt.Candidate,
 			receipt.Lease, receipt.Fence)
-		receipt.Unsettled = !publicationSettled(err)
+		settle(&receipt.Unsettled, was, err)
 		s.countedPublish(session.instance, err)
 		if !errors.Is(err, storecontract.ErrConflict) {
 			if err != nil {

@@ -188,6 +188,9 @@ type Client struct {
 	evictMu     sync.Mutex
 	evictResume string
 	sweepResume string
+	// foreignCandidates are the unrecorded generation images this process read another
+	// node's name on as their maker, under evictMu: never this node's to judge (#1523).
+	foreignCandidates map[string]bool
 	// pressureDeferred is when each generation pressure could not remove may be
 	// tried again, so failures at the front of its order cannot spend every
 	// sweep's budget; pressureTried is what the sweep in hand tried and has not

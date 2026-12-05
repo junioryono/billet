@@ -925,13 +925,15 @@ func (c *Client) removePartialCompaction(ctx context.Context, image string) erro
 // DiscardCandidate removes the candidate name, which SnapshotAs made for key, unless
 // the cache index names it (#1523).
 //
-// UNDER THE CACHE LOCK, which PublishCAS holds while it writes a generation's record
-// and its pointer: a record naming the candidate is a publication that landed,
-// whatever its caller was told, and it is kept. Nothing else can name a candidate no
-// publication recorded, since a clone is made only of a pointer's or a record's
-// generation, so removing it now that it is read alone is what its abandonment owes.
-// A candidate that names another key, or that this host maps, is kept and said; one
-// that is gone, or was never made, is nothing to remove.
+// WHETHER A RECORD NAMES IT IS READ UNDER THE CACHE LOCK, which PublishCAS holds while
+// it writes a generation's record and its pointer: a record naming the candidate is a
+// publication that landed, whatever its caller was told, and it is kept. Nothing else
+// can name a candidate no publication recorded (a clone is made only of a pointer's or
+// a record's generation, and its own publication is the caller's, given up), so once
+// that is read the removal needs no lock, and a flattened candidate's, which deletes
+// every object it holds, holds no publisher up. A candidate that names another key, or
+// that this host maps, is kept and said; one that is gone, or was never made, is
+// nothing to remove.
 //
 // `rbd rm`, AS EVICTION REMOVES A GENERATION, never the trash: rbd refuses an image
 // another client has open, which the trash would not.
@@ -946,62 +948,68 @@ func (c *Client) DiscardCandidate(ctx context.Context, key, name string) error {
 
 	handle := c.cfg.CachePool + "/" + name
 
-	return c.withCacheLock(ctx, time.Now(), func(time.Time) error {
+	recorded := false
+	if err := c.withCacheLock(ctx, time.Now(), func(time.Time) error {
 		index, err := c.cacheIndexText(ctx)
 		if err != nil {
 			return err
 		}
 
-		if strings.Contains(index, name) {
-			return nil
-		}
-
-		out, err := c.rbdCmd(ctx, true, "image-meta", "list", handle)
-		if err != nil && isNoSuchFile(err) {
-			return nil
-		}
-
-		if err != nil {
-			return fmt.Errorf("ceph: read the metadata of candidate %s: %w", handle, err)
-		}
-
-		metadata := map[string]string{}
-		if len(trimSpace(out)) > 0 {
-			if err := json.Unmarshal(out, &metadata); err != nil || metadata == nil {
-				return fmt.Errorf("ceph: %s did not answer with the metadata of %s as a json object", c.bin,
-					handle)
-			}
-		}
-
-		// THE KEY IT WAS MADE FOR, as its own record or the one its writer's clone gave
-		// it: another key's image is not this caller's to remove.
-		if recorded, ok := metadata[cacheMetaPrefix+"key"]; ok && recorded != cacheDigest(key) {
-			return fmt.Errorf("ceph: %s is not a candidate of the key it was given, so it is kept", handle)
-		}
-
-		mapped, err := c.mappedDevices(ctx, name)
-		if err != nil {
-			return err
-		}
-
-		if len(mapped) > 0 {
-			return fmt.Errorf("ceph: candidate %s is mapped on this host, so it is kept", handle)
-		}
-
-		if _, err := c.rbdCmd(ctx, false, noBlocklist("snap", "purge", handle)...); err != nil && !isNoSuchFile(err) {
-			return fmt.Errorf("ceph: purge the snapshots of candidate %s: %w", handle, err)
-		}
-
-		if err := c.removeCacheImage(ctx, handle); err != nil {
-			if isImageNotEmpty(err) {
-				return fmt.Errorf("ceph: a clone still reads candidate %s, so it is kept: %w", handle, err)
-			}
-
-			return err
-		}
+		recorded = strings.Contains(index, name)
 
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+
+	if recorded {
+		return nil
+	}
+
+	out, err := c.rbdCmd(ctx, true, "image-meta", "list", handle)
+	if err != nil && isNoSuchFile(err) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("ceph: read the metadata of candidate %s: %w", handle, err)
+	}
+
+	metadata := map[string]string{}
+	if len(trimSpace(out)) > 0 {
+		if err := json.Unmarshal(out, &metadata); err != nil || metadata == nil {
+			return fmt.Errorf("ceph: %s did not answer with the metadata of %s as a json object", c.bin, handle)
+		}
+	}
+
+	// THE KEY IT WAS MADE FOR, as its own record or the one its writer's clone gave it:
+	// another key's image is not this caller's to remove.
+	if made, ok := metadata[cacheMetaPrefix+"key"]; ok && made != cacheDigest(key) {
+		return fmt.Errorf("ceph: %s is not a candidate of the key it was given, so it is kept", handle)
+	}
+
+	mapped, err := c.mappedDevices(ctx, name)
+	if err != nil {
+		return err
+	}
+
+	if len(mapped) > 0 {
+		return fmt.Errorf("ceph: candidate %s is mapped on this host, so it is kept", handle)
+	}
+
+	if _, err := c.rbdCmd(ctx, false, noBlocklist("snap", "purge", handle)...); err != nil && !isNoSuchFile(err) {
+		return fmt.Errorf("ceph: purge the snapshots of candidate %s: %w", handle, err)
+	}
+
+	if err := c.removeCacheImage(ctx, handle); err != nil {
+		if isImageNotEmpty(err) {
+			return fmt.Errorf("ceph: a clone still reads candidate %s, so it is kept: %w", handle, err)
+		}
+
+		return err
+	}
+
+	return nil
 }
 
 // madeUnless is the candidate a failed snapshot's cleanup removes: handle, unless the
@@ -2749,8 +2757,26 @@ func (c *Client) evictGenerations(
 
 	// UNRECORDED is a generation image no record of the index names: a candidate whose
 	// publication has not recorded it yet, or never will (abandonedCandidate).
+	//
+	// AND NO TEXT OF THE INDEX NAMES IT, as DiscardCandidate reads it: a record that does
+	// not decode still names what it names.
+	var indexText *string
 	unrecorded := func(handle string) bool {
-		return len(generationKeys[handle]) == 0 && len(pointerKeys[handle]) == 0 && !protected[handle]
+		if len(generationKeys[handle]) > 0 || len(pointerKeys[handle]) > 0 || protected[handle] {
+			return false
+		}
+
+		if indexText == nil {
+			var text strings.Builder
+			for key, value := range metadata {
+				text.WriteString(key + " " + value + "\n")
+			}
+
+			joined := text.String()
+			indexText = &joined
+		}
+
+		return !strings.Contains(*indexText, strings.TrimPrefix(handle, c.cfg.CachePool+"/"))
 	}
 
 	generations := make([]string, 0, len(images))
@@ -2853,16 +2879,30 @@ func (c *Client) evictGenerations(
 		case superseded(handle):
 			age = supersededGrace
 		case unrecorded(handle):
+			// A CANDIDATE THAT CANNOT BE JUDGED ABANDONED IS JUDGED AS BEFORE: the sweep
+			// leaves it, and the full pass by the retention every unrecorded image had.
 			abandoned, err := candidates.abandoned(ctx, name, now)
-			switch {
-			case err != nil:
+			if err != nil {
 				failures = append(failures, fmt.Errorf("ceph: judge unrecorded candidate %s: %w", handle, err))
+			}
 
-				continue
+			switch {
 			case abandoned:
 				age = abandonedCandidateAge
 			case mode == evictSuperseded:
 				continue
+			}
+
+			// ITS JUDGEMENT ASKED RBD UNDER THE LOCK, so the budget is asked again before
+			// a removal adds to it.
+			if err := overBudget(fmt.Sprintf("%d generation(s) from %s on", len(order)-i, name)); err != nil {
+				if i > 0 && cursor != nil {
+					c.evictMu.Lock()
+					*cursor = order[i-1]
+					c.evictMu.Unlock()
+				}
+
+				return done(err)
 			}
 		}
 

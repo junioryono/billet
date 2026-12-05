@@ -69,9 +69,11 @@ type publishJournal struct {
 	// its Snapshot (storecontract.NamedCandidates): a crash at any point leaves the name
 	// of what may exist, and the candidate is discarded once the publication is given
 	// up (#1523). Unsettled says a PublishCAS of it may have landed and not been
-	// answered, written before the call and cleared by an answer that says it did not
-	// land: such a candidate is never discarded here, and the store's eviction takes it
-	// once no session names it, by which time any late write has landed.
+	// answered: set before every call and put back as it was only by an answer that
+	// says that call wrote nothing, so it is sticky. Such a candidate is never discarded
+	// here; the store's eviction takes it once no session names it, and one whose late
+	// record landed after that leaves a pointer to a removed generation, which the next
+	// eviction round removes, a miss for its key and nothing more.
 	CandidateName string `json:"candidate_name,omitempty"`
 	Unsettled     bool   `json:"unsettled,omitempty"`
 }
@@ -93,39 +95,54 @@ func (s *CacheService) publishDeferred(
 	}
 
 	persist := func() error { return s.persistSession(session) }
-	abandon := func(reason string) (bool, error) {
-		journal.Phase, journal.Reason = phaseAbandoned, reason
-		s.log.Info("a cache publication was abandoned; the writes are discarded",
-			"instance", session.instance, "slot", slot, "key", attachment.Volume.Key,
-			"reason", reason)
-
-		// ITS CANDIDATE GOES WITH IT, unless a publication of it is unsettled.
+	// ITS CANDIDATE GOES WITH IT, unless a publication of it is unsettled: after the
+	// abandonment is recorded, so no restart retries a candidate given back, and again by
+	// a pass that finds the abandonment recorded and the name still there.
+	giveBack := func() {
 		if err := s.discardCandidate(ctx, attachment.Volume.Key, &journal.CandidateName, journal.Unsettled,
 			persist); err != nil {
 			s.log.Warn("could not give back the candidate of an abandoned cache publication; the store's "+
 				"eviction takes it once this session has ended", "instance", session.instance, "slot", slot,
 				"key", attachment.Volume.Key, "error", err)
 		}
+	}
+	// abandon gives the publication up, which leaves it nothing more to do whatever its
+	// record's write answers.
+	abandon := func(reason string) error {
+		journal.Phase, journal.Reason = phaseAbandoned, reason
+		s.log.Info("a cache publication was abandoned; the writes are discarded",
+			"instance", session.instance, "slot", slot, "key", attachment.Volume.Key,
+			"reason", reason)
 
-		return true, s.persistSession(session)
+		if err := s.persistSession(session); err != nil {
+			return err
+		}
+
+		giveBack()
+
+		return nil
 	}
 
 	switch journal.Phase {
-	case phasePublished, phaseAbandoned:
+	case phasePublished:
+		return true, nil
+	case phaseAbandoned:
+		giveBack()
+
 		return true, nil
 	case phaseSnapshotting:
-		return abandon("a crash interrupted the snapshot, so which candidate exists cannot be told")
+		return true, abandon("a crash interrupted the snapshot, so which candidate exists cannot be told")
 	}
 
 	if !attachment.Ready || attachment.Intent == nil {
-		return abandon("the attachment was never proved ready to publish")
+		return true, abandon("the attachment was never proved ready to publish")
 	}
 	if attachment.refused() {
-		return abandon(refusalOf(attachment).Error())
+		return true, abandon(refusalOf(attachment).Error())
 	}
 	deadline := attachment.Intent.At.Add(publishWindow)
 	if !s.now().Before(deadline) {
-		return abandon("the publication did not complete within its window")
+		return true, abandon("the publication did not complete within its window")
 	}
 	// EVERY STORAGE STEP BELOW IS BOUNDED BY THE WINDOW, a writer's wait
 	// included, so one contended key cannot hold the cache loop, and with it
@@ -137,7 +154,7 @@ func (s *CacheService) publishDeferred(
 	// before the compute was destroyed; a default branch renamed, a permission
 	// withdrawn or a kill switch set since then stops the publication here.
 	if allowed, reason := s.stillAuthorised(ctx, session, attachment); !allowed {
-		return abandon(reason)
+		return true, abandon(reason)
 	}
 
 	// A STORE THAT HAS STOPPED ANSWERING IS ASKED AGAIN NEXT PASS, inside the window,
@@ -159,13 +176,13 @@ func (s *CacheService) publishDeferred(
 			// NOTHING IS LEFT TO RETRY: an earlier attempt's failure took the clone,
 			// and that failure is what was logged. Asking again until the window
 			// ended held the session open for it, and for nothing else.
-			return abandon("the volume is gone after an earlier failed snapshot")
+			return true, abandon("the volume is gone after an earlier failed snapshot")
 		}
 		// NOT RETRIED: the next snapshot would be told the volume is fine.
 		if writesLost(err) {
 			attachment.WritesLost = true
 
-			return abandon(fmt.Sprintf("%s: %v", errWritesLost, err))
+			return true, abandon(fmt.Sprintf("%s: %v", errWritesLost, err))
 		}
 		if err != nil {
 			// RETRIED ON THE NEXT PASS. A failed Snapshot leaves the pointer
@@ -184,7 +201,7 @@ func (s *CacheService) publishDeferred(
 	}
 
 	if journal.Candidate == nil {
-		return abandon("the journal names no candidate to publish")
+		return true, abandon("the journal names no candidate to publish")
 	}
 
 	key := attachment.Volume.Key
@@ -201,10 +218,11 @@ func (s *CacheService) publishDeferred(
 			s.log.Warn("could not release a cache writer", "key", key, "error", err)
 		}
 
-		return abandon(reason)
+		return true, abandon(reason)
 	}
-	journal.Phase, journal.Unsettled = phasePublishing, true
-	if err := s.persistSession(session); err != nil {
+	journal.Phase = phasePublishing
+	was, err := unsettle(&journal.Unsettled, persist)
+	if err != nil {
 		return false, errors.Join(err, s.releaseWriter(ctx, lease, fence))
 	}
 
@@ -227,13 +245,13 @@ func (s *CacheService) publishDeferred(
 
 		return allowed
 	})
-	journal.Unsettled = !publicationSettled(err)
+	settle(&journal.Unsettled, was, err)
 	if errors.Is(err, errPublicationRefused) {
 		if err := s.releaseWriter(ctx, lease, fence); err != nil {
 			s.log.Warn("could not release a cache writer", "key", key, "error", err)
 		}
 
-		return abandon(refusal)
+		return true, abandon(refusal)
 	}
 	s.countedPublish(session.instance, err)
 	if err != nil {

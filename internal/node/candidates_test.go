@@ -241,6 +241,9 @@ func TestACrashInASnapshotGivesBackTheCandidateItsJournalNames(t *testing.T) {
 		"named and unsettled": {journal: publishJournal{Phase: phaseSnapshotting, CandidateName: name,
 			Unsettled: true}},
 		"from before names were written ahead": {journal: publishJournal{Phase: phaseSnapshotting}},
+		// A CRASH BETWEEN THE ABANDONMENT'S RECORD AND ITS GIVING BACK.
+		"abandoned and named": {journal: publishJournal{Phase: phaseAbandoned, CandidateName: name},
+			want: []string{name}},
 	} {
 		t.Run(label, func(t *testing.T) {
 			t.Parallel()

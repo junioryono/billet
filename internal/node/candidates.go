@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	storecontract "github.com/junioryono/billet/internal/store"
@@ -15,10 +16,25 @@ import (
 // snapshot, held about 118 GiB. A store whose candidates are named ahead
 // (storecontract.NamedCandidates) is asked for the name, the session's record keeps
 // it, and only then is the candidate made; a store without names snapshots as before.
+//
+// UNSETTLED IS STICKY: it is set before every PublishCAS and put back as it was by an
+// answer that says that call wrote nothing, so a later refusal never clears what an
+// earlier unanswered call may have left. A candidate whose publication is unsettled is
+// never given back by the node; the store's eviction takes it once no session names it.
+
+// heldCandidate is a candidate an inline commit named, once its slot no longer holds
+// the volume it was made from: what the session's record keeps until the candidate is
+// published or given back.
+type heldCandidate struct {
+	Key       string `json:"key"`
+	Name      string `json:"name,omitempty"`
+	Unsettled bool   `json:"unsettled,omitempty"`
+}
 
 // snapshotNamed snapshots volume as a candidate whose name is in *name, persisted by
-// persist, before it is made. A name an earlier attempt left is discarded first, unless
-// a publication of it is unsettled, which the store's eviction settles.
+// persist, before it is made. A name an earlier attempt left is given back first,
+// unless a publication of it is unsettled; one that cannot be given back now is said
+// and left to the store's eviction, never a reason to lose this publication.
 func (s *CacheService) snapshotNamed(
 	ctx context.Context, volume storecontract.Volume, name *string, unsettled *bool, persist func() error,
 ) (storecontract.Candidate, error) {
@@ -29,7 +45,8 @@ func (s *CacheService) snapshotNamed(
 
 	if *name != "" && !*unsettled {
 		if err := named.DiscardCandidate(ctx, volume.Key, *name); err != nil {
-			return storecontract.Candidate{}, err
+			s.log.Warn("could not give back an earlier attempt's cache candidate; the store's eviction takes it "+
+				"once no session names it", "key", volume.Key, "candidate", *name, "error", err)
 		}
 	}
 
@@ -70,6 +87,64 @@ func (s *CacheService) discardCandidate(
 	*name = ""
 
 	return persist()
+}
+
+// unsettle marks *unsettled before a PublishCAS, persisted, and answers what it was,
+// for settle to put back.
+func unsettle(unsettled *bool, persist func() error) (bool, error) {
+	was := *unsettled
+	*unsettled = true
+
+	if err := persist(); err != nil {
+		*unsettled = was
+
+		return was, err
+	}
+
+	return was, nil
+}
+
+// settle puts *unsettled back as it was before a PublishCAS that answered err, when
+// err says that call wrote nothing; any other answer leaves it marked.
+func settle(unsettled *bool, was bool, err error) {
+	if publicationSettled(err) {
+		*unsettled = was
+	}
+}
+
+// holdCandidate starts holding a candidate of key on session, its name to come.
+func holdCandidate(session *cacheSession, key string) *heldCandidate {
+	held := &heldCandidate{Key: key}
+	session.candidates = append(session.candidates, held)
+
+	return held
+}
+
+// giveBack gives back a held candidate, unless its publication is unsettled, and stops
+// holding it once it is gone or was never named; a discard that fails is said and keeps
+// it for the session's cleanup.
+func (s *CacheService) giveBack(ctx context.Context, session *cacheSession, held *heldCandidate) {
+	persist := func() error { return s.persistSession(session) }
+	if err := s.discardCandidate(ctx, held.Key, &held.Name, held.Unsettled, persist); err != nil {
+		s.log.Warn("could not give back a cache candidate whose publication was given up; the session's cleanup "+
+			"asks again", "instance", session.instance, "key", held.Key, "error", err)
+
+		return
+	}
+
+	if held.Name == "" {
+		s.forgetCandidate(session, held)
+	}
+}
+
+// forgetCandidate stops holding held, persisted; a record that cannot be written keeps
+// naming it, which only keeps it from eviction until the session ends.
+func (s *CacheService) forgetCandidate(session *cacheSession, held *heldCandidate) {
+	session.candidates = slices.DeleteFunc(session.candidates, func(c *heldCandidate) bool { return c == held })
+
+	if err := s.persistSession(session); err != nil {
+		s.log.Warn("could not record a settled cache candidate", "instance", session.instance, "error", err)
+	}
 }
 
 // candidateNameOf is the name a candidate's handle (`pool/name`) gives it.

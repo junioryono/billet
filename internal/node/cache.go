@@ -252,6 +252,10 @@ type cacheSession struct {
 	// under mu, and a session with either cannot finish.
 	late      []storecontract.Volume
 	acquiring int
+	// candidates are the candidates an inline commit made or is making, named before
+	// each is made and held here once its slot is cleared, until its publication
+	// lands or it is given back (#1523); under mu.
+	candidates []*heldCandidate
 }
 
 // CacheCredentials identifies one managed guest's cache session.
@@ -1278,13 +1282,13 @@ func (s *CacheService) cleanupSession(
 			}
 		}
 		// A CANDIDATE ITS FINALIZATION NAMED AND NEVER MADE A RECEIPT'S, a crash between
-		// the two having left it (#1523).
+		// the two having left it (#1523). One that cannot be given back is the store's
+		// eviction's once this session has ended, never a reason to keep it open.
 		if err := s.discardCandidate(ctx, archive.StoreKey, &archive.CandidateName, false,
 			func() error { return s.persistSession(session) }); err != nil {
-			failures = append(failures, fmt.Errorf("actions cache %s give back its candidate: %w", id, err))
-			archive.mu.Unlock()
-
-			continue
+			s.log.Warn("could not give back an unfinalized Actions cache entry's candidate; the store's eviction "+
+				"takes it once this session has ended", "instance", session.instance, "key", archive.StoreKey,
+				"error", err)
 		}
 		if err := s.store.Discard(ctx, archive.Volume); err != nil {
 			failures = append(failures, fmt.Errorf("actions cache %s discard: %w", id, err))
@@ -1319,20 +1323,36 @@ func (s *CacheService) cleanupSession(
 					"instance", session.instance, "key", receipt.StoreKey, "error", err)
 			}
 		}
-		// AND ITS CANDIDATE, which no publication answered as current (#1523): one that
-		// landed is kept by the store's record of it, and one whose publication is
-		// unsettled is the store's eviction's once this session has ended.
-		if receipt.Upload == "" && !receipt.OK && !receipt.CandidateGone && releaseCtx.Err() == nil {
-			name := candidateNameOf(receipt.Candidate.Handle)
-			if err := s.discardCandidate(releaseCtx, receipt.StoreKey, &name, receipt.Unsettled, func() error {
-				receipt.CandidateGone = true
+	}
+	endReleases()
 
-				return s.persistSession(session)
-			}); err != nil {
-				s.log.Warn("could not give back an unpublished Actions cache entry's candidate; the store's "+
-					"eviction takes it once this session has ended", "instance", session.instance,
-					"key", receipt.StoreKey, "error", err)
-			}
+	// AND THE CANDIDATES NO PUBLICATION MADE CURRENT (#1523), after every writer is given
+	// back and under a bound of their own, so a wait for the store's cache lock delays no
+	// key's next writer: a receipt's, and those inline commits named and never settled.
+	// One that landed is kept by the store's record of it, one whose publication is
+	// unsettled is the store's eviction's once this session has ended, and one that cannot
+	// be given back now is said.
+	discardCtx, endDiscards := context.WithTimeout(ctx, cacheCleanupMargin)
+	defer endDiscards()
+	for _, receipt := range session.receipts {
+		if receipt.Upload != "" || receipt.OK || receipt.CandidateGone || discardCtx.Err() != nil {
+			continue
+		}
+
+		name := candidateNameOf(receipt.Candidate.Handle)
+		if err := s.discardCandidate(discardCtx, receipt.StoreKey, &name, receipt.Unsettled, func() error {
+			receipt.CandidateGone = true
+
+			return s.persistSession(session)
+		}); err != nil {
+			s.log.Warn("could not give back an unpublished Actions cache entry's candidate; the store's "+
+				"eviction takes it once this session has ended", "instance", session.instance,
+				"key", receipt.StoreKey, "error", err)
+		}
+	}
+	for _, held := range slices.Clone(session.candidates) {
+		if discardCtx.Err() == nil {
+			s.giveBack(discardCtx, session, held)
 		}
 	}
 
@@ -2316,12 +2336,18 @@ func (s *CacheService) publishAcquired(
 	if attachment.refused() {
 		return storecontract.Candidate{}, stepSnapshot, errors.Join(refusalOf(attachment), s.releaseWriter(ctx, lease, fence))
 	}
-	candidate, err := s.store.Snapshot(ctx, attachment.Volume)
+	// NAMED ON THE SESSION BEFORE IT IS MADE, and held there once the slot is cleared,
+	// until it is published or given back (#1523).
+	persist := func() error { return s.persistSession(session) }
+	held := holdCandidate(session, attachment.Volume.Key)
+	candidate, err := s.snapshotNamed(ctx, attachment.Volume, &held.Name, &held.Unsettled, persist)
 	s.countedPublication(session.instance, "a cache snapshot", err)
 	if writesLost(err) {
 		err = s.noteWritesLost(session, &attachment.WritesLost, attachment.Volume.Handle, err)
 	}
 	if err != nil {
+		s.giveBack(ctx, session, held)
+
 		return storecontract.Candidate{}, stepSnapshot, errors.Join(err, s.releaseWriter(ctx, lease, fence))
 	}
 	session.slots[slot] = nil
@@ -2329,18 +2355,28 @@ func (s *CacheService) publishAcquired(
 		return storecontract.Candidate{}, stepRecordConsumed,
 			errors.Join(err, s.releaseWriter(ctx, lease, fence))
 	}
+	was, err := unsettle(&held.Unsettled, persist)
+	if err != nil {
+		return storecontract.Candidate{}, stepRecordConsumed, errors.Join(err, s.releaseWriter(ctx, lease, fence))
+	}
 	// ASKED AGAIN IMMEDIATELY BEFORE THE POINTER MOVES, after the writer's wait,
 	// which a last-write-wins publication can spend minutes in, and the snapshot:
 	// a block set meanwhile stops it.
 	err = s.publish(ctx, attachment, candidate, lease, fence, func() bool {
 		return s.sessionKindAllowed(ctx, session, attachmentKind(attachment))
 	})
+	settle(&held.Unsettled, was, err)
 	if !errors.Is(err, errPublicationRefused) {
 		s.countedPublish(session.instance, err)
 	}
 	if err != nil {
+		// A REFUSAL OR A SUPERSEDED CAS WROTE NOTHING, so the candidate goes now; one
+		// whose answer was lost stays held, for the store's eviction once the session ends.
+		s.giveBack(ctx, session, held)
+
 		return storecontract.Candidate{}, stepPublish, errors.Join(err, s.releaseWriter(ctx, lease, fence))
 	}
+	s.forgetCandidate(session, held)
 
 	return candidate, "", nil
 }

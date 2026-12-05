@@ -201,10 +201,15 @@ func TestDiscardCandidateRemovesOnlyWhatNoRecordNames(t *testing.T) {
 		t.Error("an unrecorded candidate was not removed with rbd rm")
 	}
 
-	if taken, removed, released := f.callIndex("lock", "add"), f.callIndex("rm", unrecorded),
-		f.callIndex("lock", "rm"); taken < 0 || removed < taken || released < removed {
-		t.Errorf("the candidate was removed (call %d) outside the cache lock (taken %d, released %d)",
-			removed, taken, released)
+	// THE INDEX IS READ UNDER THE LOCK EVERY PUBLICATION TAKES, AND THE REMOVAL WAITS
+	// FOR NONE: once no record names it, nothing can record it.
+	taken, released := f.callIndex("lock", "add"), f.callIndex("lock", "rm")
+	read := slices.IndexFunc(f.calls, func(call []string) bool {
+		return slices.Contains(call, "image-meta") && slices.Contains(call, c.cacheIndex())
+	})
+	if removed := f.callIndex("rm", unrecorded); taken < 0 || read < taken || released < read || removed < released {
+		t.Errorf("the index was read at call %d and the candidate removed at %d, want the read inside the lock "+
+			"(taken %d, released %d) and the removal after it", read, removed, taken, released)
 	}
 
 	if err := c.DiscardCandidate(t.Context(), key, name(recorded)); err != nil {
@@ -307,34 +312,50 @@ func TestSnapshotAsMakesTheNamedCandidateAndRefusesATakenName(t *testing.T) {
 func TestAFailedSnapshotNeverRemovesAnImageItsCloneFoundTaken(t *testing.T) {
 	t.Parallel()
 
-	f := newCacheFake()
-	const key = "acme/api/npm"
-	taken := expiredGeneration(time.Now(), 'e')
-	f.addVolume(taken)
+	// A CLONE, AND A COMPACTION'S, which at the lineage limit clones and flattens.
+	for name, lineage := range map[string]string{"a clone": "", "a compaction": "7"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	c := cacheClient(t, f, withRunner(func(ctx context.Context, bin string, args []string) ([]byte, error) {
-		if slices.Contains(args, "clone") && slices.Contains(args, taken) {
-			f.calls = append(f.calls, slices.Clone(args))
+			f := newCacheFake()
+			const key = "acme/api/npm"
+			taken := expiredGeneration(time.Now(), 'e')
+			f.addVolume(taken)
 
-			return nil, fmt.Errorf("exit status 17: %w", cacheExitError{code: 17,
-				message: "rbd: create error: (17) File exists"})
-		}
+			c := cacheClient(t, f, withRunner(func(ctx context.Context, bin string, args []string) ([]byte, error) {
+				if slices.Contains(args, "clone") && slices.Contains(args, taken) {
+					f.calls = append(f.calls, slices.Clone(args))
 
-		return f.run(ctx, bin, args)
-	}))
+					return nil, fmt.Errorf("exit status 17: %w", cacheExitError{code: 17,
+						message: "rbd: create error: (17) File exists"})
+				}
 
-	volume, err := c.Create(t.Context(), key, 1<<30)
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
+				return f.run(ctx, bin, args)
+			}))
 
-	_, name, _ := strings.Cut(taken, "/")
-	if _, err := c.snapshotNamedAt(t.Context(), volume, time.Now(), name); err == nil {
-		t.Fatal("a snapshot whose clone found its name taken succeeded")
-	}
+			volume, err := c.Create(t.Context(), key, 1<<30)
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
 
-	if !f.images[taken] || f.ranWith("rm", taken) {
-		t.Error("the failed snapshot's cleanup removed the image its clone found taken")
+			if lineage != "" {
+				volume.Generation = "earlier"
+				f.metadata[volume.Handle] = map[string]string{cacheMetaPrefix + "lineage": lineage}
+			}
+
+			_, taken2, _ := strings.Cut(taken, "/")
+			if _, err := c.snapshotNamedAt(t.Context(), volume, time.Now(), taken2); err == nil {
+				t.Fatal("a snapshot whose clone found its name taken succeeded")
+			}
+
+			if !f.ranWith("clone", taken) || (lineage != "" && !f.ranWith("--image-feature", taken)) {
+				t.Fatalf("the snapshot never asked for the taken name: %v", f.calls)
+			}
+
+			if !f.images[taken] || f.ranWith("rm", taken) || f.ranWith("purge", taken) {
+				t.Error("the failed snapshot's cleanup removed the image its clone found taken")
+			}
+		})
 	}
 }
 
@@ -457,6 +478,18 @@ func TestSupersededReasonsNameWhatKeepsEachGeneration(t *testing.T) {
 	setIndexRecord(t, f, c, generationKey("acme/api/other", "gen-x"), record("acme/api/other", "billet-cache/x",
 		twoHours))
 
+	// TWO GENERATIONS ANOTHER KEY KEEPS, AS EVICTION ASKS EVERY KEY: one that key's current
+	// generation, the other recorded by a key with no pointer.
+	shared := expiredGeneration(twoHours, '2')
+	unpointed := expiredGeneration(twoHours, '3')
+	for _, handle := range []string{shared, unpointed} {
+		f.addVolume(handle)
+		setIndexRecord(t, f, c, generationKey(key, "gen-"+handle), record(key, handle, twoHours))
+	}
+	setIndexRecord(t, f, c, pointerKey("acme/api/web"), record("acme/api/web", shared, now))
+	setIndexRecord(t, f, c, generationKey("acme/api/gone", "gen-"+unpointed), record("acme/api/gone", unpointed,
+		twoHours))
+
 	active, err := json.Marshal(cacheActive{Key: key, Handle: held, Expires: now.Add(time.Hour)})
 	if err != nil {
 		t.Fatalf("encode active record: %v", err)
@@ -475,7 +508,7 @@ func TestSupersededReasonsNameWhatKeepsEachGeneration(t *testing.T) {
 
 	want := map[string]SupersededReason{
 		fresh: ReasonFresh, held: ReasonHeld, mapped: ReasonMapped, cloned: ReasonClone, free: ReasonSweep,
-		unread: ReasonUnread,
+		unread: ReasonUnread, shared: ReasonOtherKey, unpointed: ReasonOtherKey,
 	}
 	if len(got) != len(want) {
 		t.Errorf("SupersededReasons = %+v, want one reason for each superseded generation alone", reasons)

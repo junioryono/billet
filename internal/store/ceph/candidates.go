@@ -48,7 +48,42 @@ func (c *Client) candidateJudge(names []string) *candidateJudge {
 	// clusterNow asks the newest-named images, so they are last.
 	slices.SortStableFunc(images, func(a, b OrphanImage) int { return a.Named.Compare(b.Named) })
 
+	// ANOTHER NODE'S CANDIDATE IS FORGOTTEN ONCE IT IS GONE, so the memory is bounded by
+	// what the pool lists.
+	listed := make(map[string]bool, len(names))
+	for _, name := range names {
+		listed[name] = true
+	}
+
+	c.evictMu.Lock()
+	for name := range c.foreignCandidates {
+		if !listed[name] {
+			delete(c.foreignCandidates, name)
+		}
+	}
+	c.evictMu.Unlock()
+
 	return &candidateJudge{c: c, images: images}
+}
+
+// foreignCandidate says this process read that name records another node as its maker.
+func (c *Client) foreignCandidate(name string) bool {
+	c.evictMu.Lock()
+	defer c.evictMu.Unlock()
+
+	return c.foreignCandidates[name]
+}
+
+// noteForeignCandidate remembers that name records another node as its maker.
+func (c *Client) noteForeignCandidate(name string) {
+	c.evictMu.Lock()
+	defer c.evictMu.Unlock()
+
+	if c.foreignCandidates == nil {
+		c.foreignCandidates = map[string]bool{}
+	}
+
+	c.foreignCandidates[name] = true
 }
 
 // abandoned reports whether the generation image name, which no record of the cache
@@ -71,7 +106,37 @@ func (j *candidateJudge) abandoned(ctx context.Context, name string, now time.Ti
 	}
 
 	_, named, ok := cacheImageName(name)
-	if !ok || now.Sub(named) < abandonedCandidateAge {
+	if !ok || now.Sub(named) < abandonedCandidateAge || c.foreignCandidate(name) {
+		return false, nil
+	}
+
+	handle := c.cfg.CachePool + "/" + name
+
+	// WHO MADE IT FIRST, which never changes, so a candidate of another node's is asked
+	// about once a process, and this node's sessions are read only for one of its own.
+	out, err := c.rbdCmd(ctx, true, "image-meta", "list", handle)
+	if err != nil && isNoSuchFile(err) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("read the metadata of %s: %w", handle, err)
+	}
+
+	metadata := map[string]string{}
+	if len(trimSpace(out)) > 0 {
+		if err := json.Unmarshal(out, &metadata); err != nil || metadata == nil {
+			return false, fmt.Errorf("%s did not answer with the metadata of %s as a json object", c.bin, handle)
+		}
+	}
+
+	// A MAKER NOT RECORDED is not remembered: the clone copies it from its writer, and a
+	// read that comes before that copy is not the image's last word.
+	if maker, recorded := metadata[mapperKey]; !recorded {
+		return false, nil
+	} else if maker != c.owner {
+		c.noteForeignCandidate(name)
+
 		return false, nil
 	}
 
@@ -94,28 +159,6 @@ func (j *candidateJudge) abandoned(ctx context.Context, name string, now time.Ti
 	}
 
 	if j.inSession(name) {
-		return false, nil
-	}
-
-	handle := c.cfg.CachePool + "/" + name
-
-	out, err := c.rbdCmd(ctx, true, "image-meta", "list", handle)
-	if err != nil && isNoSuchFile(err) {
-		return false, nil
-	}
-
-	if err != nil {
-		return false, fmt.Errorf("read the metadata of %s: %w", handle, err)
-	}
-
-	metadata := map[string]string{}
-	if len(trimSpace(out)) > 0 {
-		if err := json.Unmarshal(out, &metadata); err != nil || metadata == nil {
-			return false, fmt.Errorf("%s did not answer with the metadata of %s as a json object", c.bin, handle)
-		}
-	}
-
-	if metadata[mapperKey] != c.owner {
 		return false, nil
 	}
 

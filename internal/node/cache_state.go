@@ -77,6 +77,8 @@ type durableCacheSession struct {
 	Receipts    map[string]*actionsReceipt            `json:"actions_receipts,omitempty"`
 	// Late is every volume the store came back with after its job stopped waiting.
 	Late []storecontract.Volume `json:"late,omitempty"`
+	// Candidates are the candidates inline commits named and have not settled.
+	Candidates []*heldCandidate `json:"candidates,omitempty"`
 }
 
 // CacheSessionRecords is the raw text of every cache custody record a node
@@ -198,14 +200,15 @@ func (s *CacheService) loadSessions() error {
 			observed:  record.Observed,
 			recovered: true,
 			closed:    record.Closed, slots: record.Slots, admit: make(chan struct{}, 1),
-			actions:  record.Actions,
-			receipts: record.Receipts,
-			hosts:    record.Hosts,
-			late:     record.Late,
-			casAdmit: make(chan struct{}, casConcurrency),
-			gitAdmit: make(chan struct{}, gitSessionWork),
-			gitFetch: make(chan struct{}, 1),
-			pathID:   record.PathID,
+			actions:    record.Actions,
+			receipts:   record.Receipts,
+			hosts:      record.Hosts,
+			late:       record.Late,
+			candidates: record.Candidates,
+			casAdmit:   make(chan struct{}, casConcurrency),
+			gitAdmit:   make(chan struct{}, gitSessionWork),
+			gitFetch:   make(chan struct{}, 1),
+			pathID:     record.PathID,
 		}
 		if session.pathID == "" {
 			session.pathID = record.Token
@@ -291,7 +294,7 @@ func (s *CacheService) persistSession(session *cacheSession) error {
 		LeaseID: session.leaseID, Epoch: session.epoch,
 		Observed: session.observed,
 		Closed:   session.closed, Slots: session.slots, Actions: session.actions,
-		Receipts: session.receipts, Hosts: session.hosts, Late: session.late,
+		Receipts: session.receipts, Hosts: session.hosts, Late: session.late, Candidates: session.candidates,
 	}
 	encoded, err := json.Marshal(record)
 	if err != nil {
