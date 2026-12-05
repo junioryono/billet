@@ -285,6 +285,13 @@ ADR-030 puts a metal pool's caches on the site's ebs-s3 store: the Actions, Go a
 
 **The pool surged on nested hosts.** A control plane with `server.pool` naming `m8id.xlarge` (floor 0, maximum 3, `idle_after` 5m) and exactly `billet init iam --pool`'s policy as its instance profile was given four 2 vCPU, 8 GiB jobs at once on a tier no host served. Its first report said no live host could place the shape (16:32:47), and it ordered three hosts, its maximum, at 16:32:54, :55 and :56, each placed within a second of its order and launched with nested virtualisation enabled. ⟨join, jobs, release, gone⟩
 
+**The surge the sizing is for.** The reference deployment, 2026-12-05: 60–85 jobs waiting for room overnight.
+
+**The sized pool on replay** (`TestASizedPoolOrdersABurstAtOnce`, `internal/replay`, as 2026-11-08's replays above ran):
+- **The setup:** the burst of 24 four-vcpu jobs in ten seconds, on a pool of up to six 16-vcpu, 64 GiB hosts with a three-minute lead time and a floor of none.
+- **Growing one host at a time,** as the pool did before #1030 and still does for a size it has not measured, it ordered four hosts and the jobs waited p50 9 min 24 s, p90 12 min 21 s, p99 12 min 21 s.
+- **Told each host's size,** it ordered all six before the first joined (one at the step that read the first jobs, five a step later as the rest arrived), and the jobs waited p50 4 min 24 s, p90 4 min 28 s, p99 4 min 28 s: one lead time and the step between.
+
 **A test-only arrangement, and what it cost.** That control plane held no App key: its installation tokens came from a token broker on the shared test host (ADR-025), through two SSH tunnels carried by a Mac. When the Mac slept and its public address changed (09:30 to 16:24), both tunnels died, the control plane could mint no token, and every tier's message session failed until they were reopened. A deployment's broker belongs on a network its control plane reaches directly. The day's AWS spend was about $60, most of it two metal hours and hosts left running through those seven hours.
 
 ## Nested-virtualisation types a probe proved

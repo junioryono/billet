@@ -24,7 +24,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A real build on RBD costs 2%, and the fio number that said otherwise measured a machine doing nothing but IO.**
 - **The ebs-s3 store's first real publication was refused twice by things every fake accepted.**
 - **A candidate is verified as it is published, not only as it was written.**
-- **A Firecracker node on AWS metal attaches its site's volumes to its own instance, and detaches one only on proof nothing holds it (ADR-030, #827).**
+- **A Firecracker node on EC2 attaches its site's volumes to its own instance, and detaches one only on proof nothing holds it (ADR-030, #827).**
 - **EC2 carries one instance's attachments out in order, so a self-attaching store detaches one at a time, after its waiting attaches (#861).**
 - **Every device billet maps fails an OSD request after five minutes, rather than waiting for ever.**
 - **A volume whose writes never reached its storage is discarded, never published, and the kernel says so once.**
