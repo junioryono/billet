@@ -1,6 +1,6 @@
 # When Codex cannot review: Gemini 4 Neon through `agy`
 
-Codex refuses every review once its plan's usage limit is reached, until the date it names (it did on 2026-12-05, until 2026-12-09). The commit review does not stop for that: Gemini 4 Neon, run through Google's Antigravity CLI (`agy`), takes Codex's place for every round Codex would have run. Everything else about the review stays: the fresh Opus reader beside it, the specialized reviewers in `.claude/agents/` where they apply, validating every finding yourself, and the bar of no open P0 or P1. A Fable agent (the Agent tool with model `fable`) is the fallback if `agy` fails.
+Codex refuses every review once its plan's usage limit is reached, until the date it names (it did on 2026-12-05, until 2026-12-09). The commit review does not stop for that: Gemini 4 Neon, run through Google's Antigravity CLI (`agy`), takes Codex's place for every round Codex would have run. Everything else about the review stays: the fresh Opus reader beside it, the specialized reviewers in `.claude/agents/` where they apply, validating every finding yourself, and the bar of no open P0 or P1. When `agy` refuses for its own quota, the Opus reviews go ahead alone; no other model stands in.
 
 ## Measured on 2026-12-05 (agy 1.5.25)
 
