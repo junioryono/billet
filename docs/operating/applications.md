@@ -48,7 +48,7 @@ A key that also reaches sessions of [browser contexts](#browser-contexts) (start
 | `browser:embed` | set the sites that may frame its sessions' live view, its [embed origins](#embedding-the-live-view) (#1026) |
 | `browser:sessions` | start, read and release its browser sessions (#1022) |
 | `browser:live-view` | mint the short-lived live view a session's end user is shown (#1026) |
-| `events:read` | read its events (#1028) |
+| `events:read` | read its events from the stream, `GET /api/v1/events` ([Events and webhooks](#events-and-webhooks), #1028) |
 
 The application presents it as `Authorization: Bearer bak_…` on `/api/v1` and nowhere else; never in a URL, and never to MCP, which refuses it. A key may expire (`--expires-in 2160h`) and by default does not. An application holds at most twenty standing keys, so rotating a key means making the new one, moving the application to it, and revoking the old one.
 
@@ -187,6 +187,82 @@ A context has one writer at a time: its open persisting session. While that sess
 A context is pinned to the identity its first ready version was saved with: every later session runs with it, on the golden it was saved on while that golden is published. Once it is not, the next persisting session runs on the newest browser golden, and its save moves the pin forward, never to an older Chrome. While the pinned golden is published but `server.browsers` no longer offers it (its image dropped from `golden_images`, or its shape past `max_vcpu` or `max_memory`), no session of the context starts, answered `503`: retire that golden, or offer it again, and its sessions start.
 
 Each version is sealed on the control plane under its context's own data key before it is kept, so the store holds ciphertext alone and a node holds no key. A deletion destroys that key in the transaction that deletes the context, so a copy of its objects taken before cannot be opened afterwards; the objects themselves are removed from the store later, by the controller.
+
+## Events and webhooks
+
+An application learns what happened to its sessions and contexts from its events (#1028), without polling each session: pushed to a webhook its operator sets, or read in order from a stream. [ADR-053](../reference/decisions/adr-053-application-events.md) records why they work as they do.
+
+| Event | Told when |
+|---|---|
+| `session.started` | a session's start is proved: with `state` `running` it runs and its CDP endpoint may be reached; with `state` `releasing` its release was asked while it started, and it never runs for its application |
+| `session.ended` | a session that ran ends, on its compute's proof; `release_reason` says why its release was asked |
+| `session.failed` | a session that never ran ends: its start was not proved, or nothing started |
+| `session.idle_timeout` | a session's release is asked because its idle timeout passed |
+| `context.saved` | a persisting session's save is made `ready`: its context restores it from now on |
+| `context.save_failed` | a persisting session that ran is released without its save; its context keeps the version it had |
+| `context.deleted` | a context is deleted |
+| `live_view.opened` | a live view's token opens its first view of its session; a viewer reopening with the same token tells nothing more |
+| `context.needs_sign_in` | a context's sign-in has ended ([#1032](https://github.com/billet-dev/billet/issues/1032), which tells it) |
+| `webhook.test` | an operator tests the webhook; nothing happened |
+
+Each event is told once, in the transaction that records what it tells, so it is told exactly when that committed. Its body is JSON, the same in a webhook's request and the stream:
+
+```json
+{"id":"5d0c…","type":"session.ended","timestamp":"2026-12-04T09:00:00Z","application_id":"7c1f…","seq":42,
+ "data":{"session_id":"e077…","state":"released","release_reason":"idle_timeout"}}
+```
+
+`data` holds ids (`session_id`, `context_id`, `version_id`, `view_id`), closed words (`state`, `release_reason`, `mode`), a context's own `external_id` and billet's times, each absent where the event has none; never anything a browser's page or its guest wrote, so a session's failure says it failed and the session's record, read through the API, says why. `seq` is the event's place in the application's stream, counted from 1 in the order they were recorded. Events are kept a week.
+
+### Reading the stream
+
+A key carrying `events:read` reads the application's events after a place, in order:
+
+```console
+$ curl -s -H "Authorization: Bearer $BILLET_KEY" "https://billet.example.com/api/v1/events?after=41&limit=100"
+{"events":[{"id":"5d0c…","type":"session.ended","seq":42,…}],"next":"42"}
+```
+
+`after` is the last page's `next` (absent, the start of what is kept), and `limit` 1 to 200 (absent, 100). `next` is the last event's place, or `after` again when nothing new came, so asking again with it misses nothing. An event billet cannot read back as it wrote it ends the page before it, and a page that would begin with it is answered 503: the stream is held at that event, never answered past it. A type a newer billet added is answered as it reads, and a field it added is left out.
+
+### Setting a webhook
+
+The operator sets where an application's events are pushed: an application never sets its own, since the control plane would then send requests wherever a key named, its own network included. The address is a credential, as an alert destination's is, so it is read from a file only you can read, or from standard input, and never given as an argument:
+
+```console
+$ (umask 077; printf '%s' 'https://events.example.com/billet/hooks' > hook.url)
+$ (umask 077; set -o noclobber; billet applications webhook set backend --url-file "$PWD/hook.url" > backend-webhook.secret)
+Set application "backend"'s webhook. Its receivers verify each delivery's webhook-signature with this secret (the Standard Webhooks scheme).
+WARNING: this secret is shown once and never again. Store it now where the receiver reads it; ...
+```
+
+The address must be https, or plain http to a literal loopback address. Both it and the signing secret are sealed in the ledger under the application's own data key, and nothing billet prints shows either: `billet applications webhook show backend` says whether one is set, by whom, and how its deliveries stand. `set` again replaces the address and makes a new secret; `rotate-secret` makes a new secret and keeps the old one signing beside it for 24 hours, so the receiver can move to it without missing a delivery; `remove` destroys both, gives up on what was still owed, and keeps the events for the stream. Removing the application removes its webhook too. A webhook needs a sealing key (`billet sealing key init`, [Sealing](sealing.md)).
+
+`billet applications webhook test backend` tells the webhook a `webhook.test` event and waits up to 30 seconds (`--wait`) for its delivery's outcome; a test is due at once and asked alone, so testing a receiver that still fails spends none of what its webhook is owed, and any delivered answer wakes everything that waited out an earlier failure, its tries as they are, so a receiver fixed meanwhile is delivered at the next look; the controller sends it, so a control plane must be running.
+
+### Verifying a delivery
+
+Each delivery is a POST of the event's body, signed as the [Standard Webhooks](https://www.standardwebhooks.com) specification describes, so its libraries verify it as written:
+
+- `webhook-id`: the event's id, the same on every try of it; deduplicate by it, since a delivery may arrive twice.
+- `webhook-timestamp`: when this try was sent, in seconds since the epoch; refuse one far from now.
+- `webhook-signature`: `v1,` and the base64 of an HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<body>` under the secret's bytes (the base64 after `whsec_`), one space-separated entry for each secret that signs; any one matching is enough.
+
+```python
+import base64, hashlib, hmac
+
+def verified(secret, headers, body):
+    key = base64.b64decode(secret.removeprefix("whsec_"))
+    signed = f"{headers['webhook-id']}.{headers['webhook-timestamp']}.".encode() + body
+    want = base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
+    return any(hmac.compare_digest(part.removeprefix("v1,"), want) for part in headers["webhook-signature"].split())
+```
+
+### When a delivery fails
+
+A 2xx is delivered. A 4xx other than 429, or a redirect, which is never followed, is given up on at once. Anything else (a 429, a 5xx, a timeout, a connection refused) is tried again after 30 seconds, then a minute, doubling up to an hour, ten tries in all, about three hours, and then given up on. Each try is bounded at ten seconds and sent one at a time to an application's webhook. The control plane looks for what is owed every five seconds, the application owed longest first, and starts a turn for each that has none under way, at most sixteen at once and each at most thirty seconds long, without waiting for any: a webhook that is slow or hangs holds its own turn, never another application's events, and no session or context waits on it. A failed try counts against everything the webhook is owed then, and moves all of it to the same wait: a webhook that does not answer is asked once a try, never once for each event, and what it is owed is given up on together after its tries. Before each send the control plane checks that the delivery is still owed to the webhook it opened, so a webhook removed or replaced in the middle of a turn is sent nothing more; the one send already under way may still reach it, and its answer counts for nothing the webhook that stands is owed. An event told while its webhook waits out a failed try waits with it. Setting a webhook over another sends what the other was owed to the new address, signed with the new secret, afresh: due at once, with tries of its own. Removing it gives up on what it was owed. A webhook whose sealed address or secret does not open counts a failed try; one whose host's keys are not there (a key file missing on a controller restored or promoted before its keys arrived, a key-management key disabled) counts none and waits a minute at a time for them, and anything still owed when its event's week is up is given up on, so nothing is kept for ever. A ledger restored from an archive numbers the events it tells from where the archive left off: a reader of the stream asking after a later place reads nothing new until the numbers pass it, so after a restore read from `after=0` and skip the event ids already seen. Events are delivered in the order they were recorded, but a retry can land after a later event: order them by `seq`.
+
+What was given up on is reported: `billet applications webhook show backend` lists the recent ones with billet's own words for why (never anything the destination answered), `GET /api/v1/application` carries it under `webhook` for a key carrying `events:read`, the control plane logs it, and `billet_application_webhook_deliveries{state}` counts it ([Metrics](metrics.md)). Anything missed can be read again from the stream while it is kept.
 
 ## Removing an application
 

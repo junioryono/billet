@@ -1,4 +1,4 @@
--- migration 121: workspace_home_persist_refusal
+-- migration 122: workspace_home_persist_refusal
 --
 -- WHY A WORKSPACE'S HOME PERSISTS NONE OF ITS DIRECTORIES (#1339). A deployment's
 -- server.workspaces.homes.persist names directories under the workspace account's ~, each

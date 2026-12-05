@@ -316,7 +316,7 @@ type Workspace struct {
 	// then could-not-tell, and a resume of that conversation says so.
 	HomeUnsettled string
 	// HomePersistRefusal is why its first start's guest was named none of the directories its
-	// owner's home persists (server.workspaces.homes.persist), or reads none (migration 121,
+	// owner's home persists (server.workspaces.homes.persist), or reads none (migration 122,
 	// #1339). Empty is no refusal recorded, never evidence each was linked: its guest says
 	// that in its own log.
 	HomePersistRefusal HomePersistRefusal
