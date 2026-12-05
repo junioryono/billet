@@ -1,0 +1,51 @@
+WorkspaceDelivery.kind string
+WorkspaceDelivery.repository tag omitempty
+WorkspaceDelivery.repository string
+WorkspaceDelivery.token tag omitempty
+WorkspaceDelivery.token pointer
+WorkspaceDelivery.token string
+WorkspaceDelivery.expires_at tag omitzero
+WorkspaceDelivery.expires_at time
+WorkspaceDelivery.secrets tag omitempty
+WorkspaceDelivery.secrets pointer
+WorkspaceDelivery.secrets.epoch int64
+WorkspaceDelivery.secrets.sequence int64
+WorkspaceDelivery.secrets.entries slice
+WorkspaceDelivery.secrets.entries[].target string
+WorkspaceDelivery.secrets.entries[].name string
+WorkspaceDelivery.secrets.entries[].value pointer
+WorkspaceDelivery.secrets.entries[].value.b pointer
+WorkspaceDelivery.secrets.entries[].value.b bytes
+WorkspaceDelivery.home tag omitempty
+WorkspaceDelivery.home pointer
+WorkspaceDelivery.home.backend string
+WorkspaceDelivery.home.owner.org int64
+WorkspaceDelivery.home.owner.user int64
+WorkspaceDelivery.home.efs tag omitempty
+WorkspaceDelivery.home.efs pointer
+WorkspaceDelivery.home.efs.file_system string
+WorkspaceDelivery.home.efs.region string
+WorkspaceDelivery.home.efs.access_point string
+WorkspaceDelivery.home.efs.access_point_arn string
+WorkspaceDelivery.home.efs.mount_targets slice
+WorkspaceDelivery.home.efs.mount_targets[] string
+WorkspaceDelivery.home.efs.uid int64
+WorkspaceDelivery.home.efs.access_key_id string
+WorkspaceDelivery.home.efs.secret_access_key pointer
+WorkspaceDelivery.home.efs.secret_access_key string
+WorkspaceDelivery.home.efs.session_token pointer
+WorkspaceDelivery.home.efs.session_token string
+WorkspaceDelivery.home.efs.expires_at time
+WorkspaceDelivery.home.ceph tag omitempty
+WorkspaceDelivery.home.ceph pointer
+WorkspaceDelivery.home.ceph.fsid string
+WorkspaceDelivery.home.ceph.monitors slice
+WorkspaceDelivery.home.ceph.monitors[] string
+WorkspaceDelivery.home.ceph.fs string
+WorkspaceDelivery.home.ceph.path string
+WorkspaceDelivery.home.ceph.entity string
+WorkspaceDelivery.home.ceph.key pointer
+WorkspaceDelivery.home.ceph.key string
+WorkspaceDelivery.home.persist tag omitempty
+WorkspaceDelivery.home.persist slice
+WorkspaceDelivery.home.persist[] string

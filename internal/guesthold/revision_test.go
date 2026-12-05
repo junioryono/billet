@@ -148,3 +148,24 @@ func TestAGuestHoldsItsTokenFromTheRevisionThatReceivesIt(t *testing.T) {
 		}
 	}
 }
+
+// A HOME'S PERSISTED DIRECTORIES ARE LINKED FROM REVISION 9 (#1339): a golden captured by a
+// billet before then reads no list, so its node says its home persists nothing; this
+// billet's guest links them.
+func TestAGuestLinksItsHomesPersistedDirectoriesFromTheRevisionThatDoes(t *testing.T) {
+	t.Parallel()
+
+	if BarrierRevision < PersistRevision {
+		t.Fatalf("this billet's barrier is revision %d, below the persisted directories' %d, which its start links",
+			BarrierRevision, PersistRevision)
+	}
+
+	// THE NUMBERS THEMSELVES, which goldens already captured carry in their proofs.
+	for revision, links := range map[int]bool{MinBarrierRevision: false, HomesRevision: false, TokenRevision: false,
+		WarmStackRevision: false, 9: true, 10: true} {
+		if PersistsHomeDirs(revision) != links {
+			t.Errorf("a guest of revision %d links its home's persisted directories: %t, want %t", revision,
+				PersistsHomeDirs(revision), links)
+		}
+	}
+}

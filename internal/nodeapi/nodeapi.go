@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 88
+	Version = 89
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1184,6 +1184,18 @@ const (
 	// them strictly, so a billet that names another registry takes a wire step of its own for
 	// it, as this one did, and Wire answers it for a declaration naming it.
 	VersionBuildRegistries = 88
+
+	// VersionHomePersist is the version from which a workspace's start carries the
+	// directories its owner's home persists (HomeDelivery.Persist, #1339), which the node
+	// names to its guest beside the home's kind, and from which a node answers a start
+	// whose guest's golden predates their links (WorkspaceResult.HomePersistUnsupported).
+	//
+	// REPORTED, NEVER REFUSED: the plane sends the list only to a node at it, and records a
+	// workspace started below it, or answered so, as one whose home persists nothing, which
+	// starts all the same; an older node would drop the list it decodes leniently. A node
+	// zeroes the answer below it, which an older plane's strict decoder would refuse.
+	// MinVersion does not move.
+	VersionHomePersist = 89
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

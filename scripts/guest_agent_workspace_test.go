@@ -164,7 +164,8 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"git config --system --replace-all credential.https://github.com.useHttpPath",
 				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
 				"fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden",
-				"fetch checkout-clone", "fetch checkout-fork", "fetch guest-browser", "fetch guest-attach",
+				"fetch checkout-clone", "fetch checkout-fork", "fetch home-persist", "fetch guest-browser",
+				"fetch guest-attach",
 				"fetch previews"}},
 		// WHICH WORKSPACE IT IS (#518), written once the checkout is mounted, of the directory
 		// mount_checkout mounted under its root.
@@ -203,7 +204,8 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"git config --system --replace-all credential.https://github.com.helper",
 				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
 				"fetch workspace", "fetch repository", "fetch checkout-dir", "fetch workspace-name", "fetch golden",
-				"fetch checkout-clone", "fetch checkout-fork", "fetch guest-browser", "fetch guest-attach",
+				"fetch checkout-clone", "fetch checkout-fork", "fetch home-persist", "fetch guest-browser",
+				"fetch guest-attach",
 				"fetch previews"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

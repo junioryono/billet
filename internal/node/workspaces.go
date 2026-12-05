@@ -904,6 +904,16 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand, deliveries provide
 		Fork: fork,
 	}
 
+	// THE DIRECTORIES ITS HOME PERSISTS, only beside a home attached (#1339): kept only in a
+	// home, so a start without one names none to its guest.
+	if home.Guest.Kind != "" {
+		for _, d := range cmd.Deliveries {
+			if d.Kind == nodeapi.DeliveryHome && d.Home != nil {
+				ws.HomePersist = slices.Clone(d.Home.Persist)
+			}
+		}
+	}
+
 	// THE GOLDEN A LAUNCH OR A FORK RESTORES, by its snapshot's name, which is the golden's
 	// id (alloc.RequestGoldenBuild); a resume names none, and a snapshot that is no id names
 	// none either, since its guest would refuse to say which workspace it is over it.
@@ -1063,6 +1073,7 @@ func (r *Runner) workspaceLaunch(
 	if launched != nil {
 		secretsResult(launched.Secrets, out)
 		out.TokenUnsupported = launched.TokenUnsupported
+		out.HomePersistUnsupported = launched.HomePersistUnsupported
 	}
 
 	if kind != nodeapi.CommandWorkspaceFork {
@@ -1688,6 +1699,13 @@ func deliveriesOf(kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand) (provi
 			case !nodeapi.LaunchesWorkspace(kind) && kind != nodeapi.CommandWorkspaceDeliver:
 				return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("the %s delivers a home, which only a "+
 					"workspace's start or a deliver does", kind)
+			case len(d.Home.Persist) > 0 && kind != nodeapi.CommandWorkspaceLaunch &&
+				kind != nodeapi.CommandWorkspaceFork:
+				// WHAT A HOME PERSISTS IS NAMED TO A GUEST AS IT IS RESTORED (#1339): a resume
+				// restores its own suspension, whose guest linked them at its first start, and a
+				// renewal hands a running guest a credential alone.
+				return provider.WorkspaceDeliveries{}, nil, fmt.Errorf("the %s names a home's persisted "+
+					"directories, which only a launch or a fork does", kind)
 			}
 
 			req, err := homeRequest(*d.Home)

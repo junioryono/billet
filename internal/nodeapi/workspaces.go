@@ -551,6 +551,11 @@ type HomeDelivery struct {
 	// control plane provisioned (VersionPlaneHomes, #1157): required for config.HomesCephFS
 	// at a start and refused on anything a destroy or a removal names.
 	Ceph *CephHomeDelivery `json:"ceph,omitempty"`
+	// Persist are the directories under the workspace account's ~ the home keeps, from
+	// VersionHomePersist (#1339): server.workspaces.homes.persist, held to
+	// config.CheckHomePersist, on a launch or a fork alone, and refused on anything a destroy
+	// or a removal names.
+	Persist []string `json:"persist,omitempty"`
 }
 
 // CephHomeDelivery is what a guest needs to mount its owner's CephFS home (#513, #1157):
@@ -624,6 +629,10 @@ var (
 func (h HomeDelivery) Check() error {
 	if h.Owner.Org <= 0 || h.Owner.User <= 0 {
 		return errors.New("a home's owner is not a GitHub organisation and user by positive ids")
+	}
+
+	if err := config.CheckHomePersist(h.Persist); err != nil {
+		return fmt.Errorf("a home's persisted directories: %w", err)
 	}
 
 	switch h.Backend {
@@ -759,6 +768,11 @@ func (h HomeDelivery) CheckNamed() error {
 	// control plane's to revoke, and never travels where nothing would mount it.
 	if h.Ceph != nil {
 		return errors.New("a home a destroy names carries a cephfs home's subvolume or key")
+	}
+
+	// NOR WHAT A START LINKS: a destroy lets go of a home, and links nothing.
+	if len(h.Persist) > 0 {
+		return errors.New("a home a destroy names carries persisted directories")
 	}
 
 	switch h.Backend {
@@ -1226,6 +1240,12 @@ type WorkspaceResult struct {
 	// never will be, while what else the command carried was; the workspace goes on
 	// without a token, as only one created again from a golden built again holds one.
 	TokenUnsupported bool `json:"token_unsupported,omitempty"`
+	// HomePersistUnsupported, from VersionHomePersist, is a start whose home was to persist
+	// directories (HomeDelivery.Persist) and whose guest's golden predates their links
+	// (#1339): the home was handed over all the same, and the workspace runs with every
+	// such directory on its own disk, as one created again from a golden built again would
+	// not. Only a launch or a fork answers it.
+	HomePersistUnsupported bool `json:"home_persist_unsupported,omitempty"`
 	// CheckoutUnsaved, from VersionWorkspaceCheckout, is a CommandWorkspaceDestroySaved
 	// whose guest reported its checkout holds work that is nowhere else: nothing was
 	// stopped, and the removal is refused. Only that command answers it.
