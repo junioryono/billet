@@ -238,8 +238,9 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 		}
 	} else if learning && (inst == nil || !inst.Running) {
 		// A FORK THERE AND NOT RUNNING IS ENDED AND RESTORED AFRESH BY THE BACKEND, which its egress
-		// would refuse: could-not-tell, and asked again.
-		return ownAddressLearned(r.provider)
+		// would refuse: could-not-tell, and asked again. THE ERROR OF THE READ ALREADY MADE, never a
+		// second read, which a node that learned meanwhile would answer nil, a start answered as done.
+		return egress.ErrOwnAddressUnlearned
 	}
 
 	if r.power != nil {
