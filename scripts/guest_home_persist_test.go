@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"os"
@@ -28,8 +29,13 @@ func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T)
 
 	const list = `[".aws/sso"]`
 
-	run := "timeout -k 5 1 setpriv --reuid=runner --regid=runner --init-groups --inh-caps=-all -- env -i " +
-		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin BILLET guest home persist --entries " + list
+	runAt := func(bound string) string {
+		return "timeout -k 5 " + bound + " setpriv --reuid=runner --regid=runner --init-groups --inh-caps=-all -- " +
+			"env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin BILLET guest home persist " +
+			"--entries " + list
+	}
+
+	run := runAt("1")
 
 	const (
 		ended   = "billet was ended before it finished"
@@ -45,7 +51,9 @@ func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T)
 		// persist is what the metadata says, "" for no such key and "?-" a read that got no
 		// answer first; status is what timeout ends with, "stuck" for a run that never ends.
 		persist, status string
-		calls           []string
+		// bound is BILLET_PERSIST_BOUND, "1" when empty.
+		bound string
+		calls []string
 		// said are lines the block logs, in this order; unsaid are words it must not log.
 		said, unsaid []string
 	}{
@@ -56,14 +64,22 @@ func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T)
 			calls: []string{"fetch home-persist", "remint", "fetch home-persist", run},
 			said:  []string{linked}, unsaid: []string{unknown}},
 		{name: "a billet that refuses", persist: list, status: "1", calls: []string{"fetch home-persist", run},
-			said: []string{"the home is not mounted", failed + " 1", unknown}, unsaid: []string{ended, unseen}},
+			said: []string{"billet said, of no entry: billet guest home persist: the home is not mounted",
+				failed + " 1", unknown},
+			unsaid: []string{ended, unseen, "billet-agent: billet guest home persist"}},
+		{name: "a bound that is no decimal number of seconds is the default", persist: list, status: "0", bound: "060",
+			calls: []string{"fetch home-persist", runAt("60")}, said: []string{linked}, unsaid: []string{unknown}},
+		{name: "a bound in another unit is the default", persist: list, status: "0", bound: "1m",
+			calls: []string{"fetch home-persist", runAt("60")}, said: []string{linked}, unsaid: []string{unknown}},
 		{name: "a billet timeout ended", persist: list, status: "124", calls: []string{"fetch home-persist", run},
-			said: []string{linked, cut, ended + " (status 124)", unknown}, unsaid: []string{unseen, failed}},
+			said:   []string{linked, cut, ended + " (status 124)", unknown},
+			unsaid: []string{unseen, failed, "billet-agent: not persisted .kube"}},
 		{name: "a billet timeout killed", persist: list, status: "137", calls: []string{"fetch home-persist", run},
-			said: []string{linked, cut, ended + " (status 137)", unknown}, unsaid: []string{unseen, failed}},
+			said:   []string{linked, cut, ended + " (status 137)", unknown},
+			unsaid: []string{unseen, failed, "billet-agent: not persisted .kube"}},
 		{name: "a billet that never ends", persist: list, status: "stuck",
 			calls: []string{"fetch home-persist", run}, said: []string{linked, unseen, unknown},
-			unsaid: []string{ended, failed}},
+			unsaid: []string{ended, failed, "cut short"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -73,6 +89,8 @@ func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T)
 			kills := filepath.Join(dir, "kills")
 			billet := filepath.Join(dir, "billet")
 			release := filepath.Join(dir, "release")
+			gone := filepath.Join(dir, "gone")
+			sleeps := filepath.Join(dir, "sleeps")
 
 			// AN EXECUTABLE AT GUEST_BILLET, which the block only tests for: timeout's stand-in
 			// below is what records the call.
@@ -84,12 +102,27 @@ func TestTheWorkspaceLinksItsHomesPersistedDirectoriesAsItsAccount(t *testing.T)
 				t.Fatal(err)
 			}
 
-			// A STUCK RUN ENDS ONLY WHEN THE TEST LETS IT, never by the block's hand.
-			t.Cleanup(func() {
-				if err := os.WriteFile(release, nil, 0o600); err != nil {
-					t.Errorf("release the stuck run: %v", err)
-				}
-			})
+			// A STUCK RUN ENDS ONLY WHEN THE TEST LETS IT, never by the block's hand, and is seen to
+			// have ended before its directory goes.
+			if tc.status == "stuck" {
+				t.Cleanup(func() {
+					if err := os.WriteFile(release, nil, 0o600); err != nil {
+						t.Errorf("release the stuck run: %v", err)
+
+						return
+					}
+
+					for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+						if _, err := os.Lstat(gone); err == nil {
+							return
+						}
+
+						time.Sleep(20 * time.Millisecond)
+					}
+
+					t.Error("the stuck run did not end once released")
+				})
+			}
 
 			script := `set -euo pipefail
 log() { echo "billet-agent: $*" >>"$SAID"; }
@@ -97,7 +130,10 @@ remint() {
 	echo remint >>"$CALLS"
 	: >"$REMINTED"
 }
-sleep() { command sleep 0.02; }
+sleep() {
+	echo "sleep $*" >>"$SLEEPS"
+	command sleep 0.02
+}
 kill() {
 	echo "kill $*" >>"$KILLS"
 	command kill "$@"
@@ -124,6 +160,7 @@ timeout() {
 	stuck)
 		echo "persisted .aws/sso"
 		while [ ! -e "$RELEASE" ]; do command sleep 0.05; done
+		: >"$GONE"
 		;;
 	esac
 	[ "$STATUS" = stuck ] || return "$STATUS"
@@ -144,7 +181,8 @@ echo after >>"$CALLS"
 			cmd.WaitDelay = 5 * time.Second
 			cmd.Env = append(os.Environ(), "CALLS="+calls, "SAID="+said, "PERSIST="+tc.persist, "STATUS="+tc.status,
 				"GUEST_BILLET="+billet, "REMINTED="+filepath.Join(dir, "reminted"), "BILLET_PERSIST_OUT="+out,
-				"BILLET_PERSIST_BOUND=1", "RELEASE="+release, "KILLS="+kills)
+				"BILLET_PERSIST_BOUND="+cmp.Or(tc.bound, "1"), "RELEASE="+release, "KILLS="+kills, "GONE="+gone,
+				"SLEEPS="+sleeps)
 
 			if raw, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("the block failed the workspace's branch, or waited past its bound: %v\n%s", err, raw)
@@ -162,6 +200,19 @@ echo after >>"$CALLS"
 
 			if _, err := os.Lstat(out); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("the outcome's file is left: %v", err)
+			}
+
+			// A RUN THAT NEVER ENDS IS WAITED FOR PAST timeout'S BOUND AND ITS KILL'S GRACE (1 and
+			// 5 seconds here), to the limit of 15 past the bound, a poll a second.
+			if tc.status == "stuck" {
+				raw, err := os.ReadFile(sleeps)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if n := strings.Count(string(raw), "sleep 1\n"); n != 16 {
+					t.Errorf("the start polled a run that never ends %d times, want 16", n)
+				}
 			}
 
 			// THE START SIGNALS NOTHING: every kill it ran only asks whether a pid is there.

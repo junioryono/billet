@@ -1,7 +1,9 @@
 package guest
 
 import (
+	"cmp"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -31,7 +33,8 @@ func TestAPersistListIsOneArrayTheRuleTakes(t *testing.T) {
 		"trailing junk":   {`[".aws/sso"] unparsed`, "more than one array"},
 		"a refused path":  {`["../x"]`, `".." component`},
 		"a reserved path": {`[".ssh"]`, "billet sets itself"},
-		"too long":        {`["` + strings.Repeat("unparsed", maxPersistList) + `"]`, "bytes, over"},
+		"too long": {`["` + strings.Repeat("unparsed", maxPersistList) + `"]`,
+			fmt.Sprintf("bytes, over %d", maxPersistList)},
 	} {
 		_, err := parsePersistList(tc.raw)
 
@@ -44,14 +47,16 @@ func TestAPersistListIsOneArrayTheRuleTakes(t *testing.T) {
 	}
 }
 
-// failingWriter takes its first n bytes and refuses the rest, as a /run that fills does.
+// failingWriter refuses exactly its refuse'th write (from 1) and takes every other, as a /run
+// that filled and then freed space would; writes counts every call.
 type failingWriter struct {
-	n       int
-	written strings.Builder
+	refuse, writes int
+	written        strings.Builder
 }
 
 func (w *failingWriter) Write(p []byte) (int, error) {
-	if w.written.Len()+len(p) > w.n {
+	w.writes++
+	if w.writes == w.refuse {
 		return 0, errors.New("no space left on device")
 	}
 
@@ -70,8 +75,10 @@ func TestALineThatCannotBeWrittenFailsTheRun(t *testing.T) {
 	) {
 		var out []agentguest.PersistOutcome
 
+		reasons := map[string]string{".npm": agentguest.PersistExists}
+
 		for _, e := range entries {
-			o := agentguest.PersistOutcome{Entry: e, Reason: agentguest.PersistLinked}
+			o := agentguest.PersistOutcome{Entry: e, Reason: cmp.Or(reasons[e], agentguest.PersistLinked)}
 			out = append(out, o)
 			report(o)
 		}
@@ -79,15 +86,20 @@ func TestALineThatCannotBeWrittenFailsTheRun(t *testing.T) {
 		return out, nil
 	}
 
-	w := &failingWriter{n: len("persisted .aws/sso\n")}
+	// THROUGH THE COMMAND'S OWN DISPATCH, as the start runs it.
+	w := &failingWriter{refuse: 3}
 	env := cli.Env{Stdout: w, Stderr: io.Discard}
 
-	err := homePersist(env, []string{"--entries", `[".aws/sso",".kube",".docker"]`, "--account-home", "/home/runner"})
+	err := Run(t.Context(), env, []string{"home", "persist", "--entries", `[".aws/sso",".npm",".kube",".docker"]`,
+		"--account-home", "/home/runner"})
 	if err == nil || !strings.Contains(err.Error(), "what became of .kube could not be said") {
-		t.Fatalf("homePersist = %v, want the run failed naming .kube", err)
+		t.Fatalf("billet guest home persist = %v, want the run failed naming .kube", err)
 	}
 
-	if got := w.written.String(); got != "persisted .aws/sso\n" {
-		t.Errorf("the run wrote %q, want the first line alone and nothing after the one it could not", got)
+	// EACH OUTCOME IN ITS OWN WORDS, and nothing written after the line that could not be, though
+	// the writer would have taken it.
+	if got := w.written.String(); got != "persisted .aws/sso\nnot persisted .npm: exists\n" || w.writes != 3 {
+		t.Errorf("the run wrote %q in %d writes, want two lines and nothing after the third it could not", got,
+			w.writes)
 	}
 }

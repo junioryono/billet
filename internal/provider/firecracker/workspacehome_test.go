@@ -508,9 +508,20 @@ func TestNoHomeNamesNoPersistedDirectories(t *testing.T) {
 	spec := aCheckoutSpec(t)
 	spec.Workspace.HomePersist = []string{".aws/sso"}
 
-	vmm, err := launchWorkspace(t, h, spec, want)
-	if err != nil {
+	var vmm *fakeVMM
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { vmm = h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	inst, err := h.p.LaunchWorkspace(t.Context(), spec, "gold-1", want)
+	if err != nil || inst == nil || vmm == nil {
 		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	// NOTHING TO PERSIST WITHOUT A HOME, so nothing a golden older than the links fails to do.
+	if inst.HomePersistUnsupported {
+		t.Error("a workspace with no home answered its home persisting nothing")
 	}
 
 	body, ok := vmm.bodyPut("/mmds")

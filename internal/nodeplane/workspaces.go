@@ -526,6 +526,13 @@ func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 			return fmt.Sprintf("carries a token for %s to a workspace of %s", d.Repository, body.Repository)
 		}
 
+		// WHAT A HOME PERSISTS ON A LAUNCH OR A FORK ALONE (#1339), as the node holds it: a resume
+		// restores its own suspension, and a renewal hands a running guest a credential alone.
+		if d.Home != nil && len(d.Home.Persist) > 0 && kind != nodeapi.CommandWorkspaceLaunch &&
+			kind != nodeapi.CommandWorkspaceFork {
+			return "names a home's persisted directories, and only a launch or a fork does"
+		}
+
 		// A BUILD'S TOKEN ON A BUILD'S POLL ALONE, and a poll carries nothing else: a workspace's
 		// guest is never handed a build's token, nor a build's guest a workspace's delivery.
 		switch {

@@ -165,11 +165,23 @@ func TestAHomesPersistedDirectoriesAreHandedOnlyToAProcessAtTheirWire(t *testing
 				Entity: "billet-home-homes-billet-h1-c1", Key: nodeapi.NewCredential("AQBzZWNyZXR0aRAAMDEyMzQ1Njc4OWFiY2RlZg==")},
 		}}}}
 
+	// A DELIVER NAMING A LIST IS REFUSED BEFORE ANYTHING IS QUEUED, as its node would refuse it.
+	register("behind", nodeapi.VersionHomePersist-1)
+
+	if res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceDeliver, deliver,
+		WorkspaceDispatch{}); err != nil || res.OK || !strings.Contains(res.Error, "only a launch or a fork does") {
+		t.Fatalf("a deliver naming a list answered %+v, %v; want it refused unqueued", res, err)
+	}
+
+	if _, took, err := p.Poll(t.Context(), "n1", "behind"); err != nil || took {
+		t.Fatalf("a refused deliver was queued: %t, %v", took, err)
+	}
+
 	send := func() chan nodeapi.CommandResult {
 		answered := make(chan nodeapi.CommandResult, 1)
 
 		go func() {
-			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceDeliver, deliver,
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceLaunch, deliver,
 				WorkspaceDispatch{})
 			if err != nil {
 				res.Error = err.Error()
@@ -183,7 +195,6 @@ func TestAHomesPersistedDirectoriesAreHandedOnlyToAProcessAtTheirWire(t *testing
 		return answered
 	}
 
-	register("behind", nodeapi.VersionHomePersist-1)
 	answered := send()
 
 	if cmd, took, err := p.Poll(t.Context(), "n1", "behind"); err != nil || took {

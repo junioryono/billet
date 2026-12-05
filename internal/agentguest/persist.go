@@ -23,8 +23,8 @@ const (
 	// anywhere but the home's directory, which is kept, never replaced: a sign-in made in
 	// this workspace before the start stays its own.
 	PersistExists = "exists"
-	// PersistLinkInPath is a component of the path, in ~ or in the home, that is a link or
-	// not a directory: nothing is followed or made through it.
+	// PersistLinkInPath is a component of the path, in ~ or in the home, that is a link, not
+	// a directory, or another mount: nothing is followed, made or crossed through it.
 	PersistLinkInPath = "link_in_path"
 	// PersistFailed is anything else that failed, such as a directory that could not be
 	// made, or the home's directory for the entry held to other modes than 0700 and not
