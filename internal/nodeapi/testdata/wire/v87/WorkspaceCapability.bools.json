@@ -1,0 +1,52 @@
+{
+  "WorkspaceCapability.browsers": {
+    "store": "WorkspaceCapability.store",
+    "browsers": true,
+    "homes": [
+      {
+        "kind": "WorkspaceCapability.homes[0].kind"
+      }
+    ],
+    "own_address": "WorkspaceCapability.own_address"
+  },
+  "WorkspaceCapability.builds": {
+    "builds": true,
+    "store": "WorkspaceCapability.store",
+    "homes": [
+      {
+        "kind": "WorkspaceCapability.homes[0].kind"
+      }
+    ],
+    "own_address": "WorkspaceCapability.own_address"
+  },
+  "WorkspaceCapability.forks": {
+    "store": "WorkspaceCapability.store",
+    "forks": true,
+    "homes": [
+      {
+        "kind": "WorkspaceCapability.homes[0].kind"
+      }
+    ],
+    "own_address": "WorkspaceCapability.own_address"
+  },
+  "WorkspaceCapability.runs": {
+    "runs": true,
+    "store": "WorkspaceCapability.store",
+    "homes": [
+      {
+        "kind": "WorkspaceCapability.homes[0].kind"
+      }
+    ],
+    "own_address": "WorkspaceCapability.own_address"
+  },
+  "WorkspaceCapability.suspends": {
+    "store": "WorkspaceCapability.store",
+    "suspends": true,
+    "homes": [
+      {
+        "kind": "WorkspaceCapability.homes[0].kind"
+      }
+    ],
+    "own_address": "WorkspaceCapability.own_address"
+  }
+}

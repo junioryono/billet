@@ -192,7 +192,7 @@ func TestRealFirecrackerApplicationGoldenRestoresToASignedInPreview(t *testing.T
 			c.GitHub = &config.GitHubConfig{Org: owner, AppID: 12345, InstallationID: 67890}
 			c.Server.Workspaces = &config.WorkspacesConfig{
 				GoldenImages: []string{env.image}, MaxVCPU: 4, MaxMemory: 4 * config.GiB,
-				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: spec.Build.Egress},
+				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: spec.Build.Hosts()},
 					PreviewPorts: spec.Network.PreviewPorts},
 			}
 			c.Server.Edge = &config.EdgeConfig{Listen: addr, PublicURL: origin,

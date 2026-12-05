@@ -18,6 +18,7 @@ import (
 	"github.com/junioryono/billet/internal/guestclone"
 	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/guestsecrets"
+	"github.com/junioryono/billet/internal/lease"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/workspace"
@@ -435,7 +436,9 @@ func buildOf(app provider.GoldenApplication) (*egress.Policy, time.Duration, err
 		return nil, 0, fmt.Errorf("the application's declaration: %w", err)
 	}
 
-	policy, err := egress.Compile(spec.Build.Egress)
+	// ITS REGISTRIES' HOSTS BESIDE ITS LIST (#1513): a node at VersionBuildRegistries is the
+	// one a declaration naming them is sent to.
+	policy, err := egress.Compile(spec.Build.Hosts())
 	if err != nil {
 		return nil, 0, fmt.Errorf("the application's build.egress: %w", err)
 	}
@@ -533,6 +536,14 @@ func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 		if answer.Reason == "" {
 			answer.Reason = nodeapi.UnfitGuest
 		}
+
+		// WHAT ITS RESOLVER REFUSED IT (#1513), from this node's own record of the build's
+		// guest, so a host its build.egress missed is named rather than discovered.
+		if r.egress != nil {
+			if refused, incomplete, ok := r.egress.Refused(name); ok {
+				answer.Refused, answer.RefusedIncomplete = heldRefusals(refused, incomplete)
+			}
+		}
 	}
 
 	if err := answer.Check(); err != nil {
@@ -542,6 +553,33 @@ func (r *Runner) goldenHeld(ctx context.Context, cmd nodeapi.WorkspaceCommand, o
 	out.Hold = &answer
 
 	return nil
+}
+
+// heldRefusals is what golden_held names of the names a build's resolver refused: those a
+// resolver keeps as themselves (lease.ValidEgressName), a registry's host first, since that is
+// the one a build's declaration missed, and then the rest as the record orders them, most
+// asked first; at most nodeapi.MaxHoldRefused. Incomplete says they are a lower bound: the
+// record was one, or a name was left out.
+func heldRefusals(refused []egress.Refused, incomplete bool) ([]string, bool) {
+	var registries, rest []string
+
+	for _, r := range refused {
+		switch _, ok := config.RegistryOf(r.Name); {
+		case !lease.ValidEgressName(r.Name):
+			incomplete = true
+		case ok:
+			registries = append(registries, r.Name)
+		default:
+			rest = append(rest, r.Name)
+		}
+	}
+
+	names := slices.Concat(registries, rest)
+	if len(names) > nodeapi.MaxHoldRefused {
+		names, incomplete = names[:nodeapi.MaxHoldRefused], true
+	}
+
+	return names, incomplete
 }
 
 // captureApplication captures an application's build, its application and the tokens its

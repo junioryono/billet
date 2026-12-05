@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 86
+	Version = 87
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1153,6 +1153,19 @@ const (
 	// REFUSED: the plane places, launches, polls and captures an application's build only on
 	// a node at it, as it did at VersionApplicationGolden. MinVersion does not move.
 	VersionApplicationStarts = 86
+
+	// VersionBuildRegistries is the version from which an application's build reaches the
+	// container registries its declaration names in build.registries (#1513), each by the
+	// hosts config.RegistryHosts lists, and from which golden_held's answer for a build unfit
+	// at its hold names what its build's resolver refused (GoldenHold.Refused), read from the
+	// node's own record of the build's guest.
+	//
+	// REFUSED, A DECLARATION NAMING REGISTRIES: an older node's strict decoder refuses the
+	// declaration's new field unread, so the plane fails such a build in words rather than
+	// launch it there. REPORTED, THE REFUSED NAMES: a node stops sending them to an older
+	// plane, whose strict decoder would refuse the whole answer, and its golden fails without
+	// them. MinVersion does not move.
+	VersionBuildRegistries = 87
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

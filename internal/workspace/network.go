@@ -95,6 +95,67 @@ func (n Network) Within(ceiling Network) error {
 	return n.portsWithin(ceiling)
 }
 
+// BuildWithin refuses an application's build (#518) that reaches anything ceiling does not:
+// its own list as Within holds a workspace's, and each registry it names (#1513), every one of
+// whose hosts must be covered as a listed host is, unless ceiling is full, which covers every
+// one, or adds the package managers' hosts and they hold each of the registry's
+// (config.RegistryCoveredByPackageHosts), which the operator allowed already. A refusal names
+// the registry and the host.
+func BuildWithin(egress []string, registries []config.Registry, ceiling Network) error {
+	if err := (Network{Allow: slices.Clone(egress)}).Within(ceiling); err != nil {
+		return err
+	}
+
+	if ceiling.Level.Effective() == config.EgressFull {
+		return nil
+	}
+
+	packages := ceiling.PackageManagers && ceiling.Level.Effective() == config.EgressLimited
+
+	var parsed []config.EgressEntry
+
+	for _, raw := range ceiling.Allow {
+		entry, err := config.ParseEgressEntry(raw)
+		if err != nil {
+			return fmt.Errorf("the configured network: %w", err)
+		}
+
+		parsed = append(parsed, entry)
+	}
+
+	for _, r := range registries {
+		hosts, ok := config.RegistryHosts(r)
+		if !ok {
+			return fmt.Errorf("build.registries names %q, which is no registry billet names", r)
+		}
+
+		if packages && config.RegistryCoveredByPackageHosts(r) {
+			continue
+		}
+
+		for _, h := range hosts {
+			e, err := config.ParseEgressEntry(h)
+			if err != nil {
+				return fmt.Errorf("registry %s's host %q is no egress entry: %w", r, h, err)
+			}
+
+			if slices.ContainsFunc(parsed, func(c config.EgressEntry) bool { return c.Covers(e) }) {
+				continue
+			}
+
+			hint := "allow it"
+			if config.RegistryCoveredByPackageHosts(r) {
+				hint += ", or turn on its package_managers"
+			}
+
+			return fmt.Errorf("build.registries' %s reaches %s, which server.workspaces.network.egress does not: %s",
+				r, h, hint)
+		}
+	}
+
+	return nil
+}
+
 // portsWithin refuses a preview port ceiling does not name.
 func (n Network) portsWithin(ceiling Network) error {
 	for _, port := range n.PreviewPorts {

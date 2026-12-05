@@ -16,6 +16,7 @@ import (
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/goldenspec"
+	"github.com/junioryono/billet/internal/lease"
 	"github.com/junioryono/billet/internal/workspacesecret"
 )
 
@@ -1414,7 +1415,19 @@ type GoldenHold struct {
 	// Tokens is every token the build's jail recorded before it was pushed to the guest,
 	// whether or not the guest took it: what a capture must clear.
 	Tokens []PushedToken `json:"tokens,omitempty"`
+	// Refused, from VersionBuildRegistries, is what an unfit build's resolver refused its
+	// guest (#1513), read from its node's own record of the guest, a registry's host first,
+	// at most MaxHoldRefused. THE GUEST CHOSE EVERY NAME by asking for it, so each is held to
+	// the bytes a resolver keeps (lease.ValidEgressName) and nothing is decided from it.
+	// RefusedIncomplete says the names are a lower bound: more were refused than are named,
+	// or the record itself was.
+	Refused           []string `json:"refused,omitempty"`
+	RefusedIncomplete bool     `json:"refused_incomplete,omitempty"`
 }
+
+// MaxHoldRefused bounds the names golden_held says an unfit build's resolver refused: enough
+// to name the one a build missed, few enough that a guest asking for noise fills nothing.
+const MaxHoldRefused = 8
 
 // MaxBuildTokens bounds the tokens a golden build's jail records pushed to its guest, and so
 // what golden_held reports and golden_capture clears: a build is handed one, and another
@@ -1505,6 +1518,10 @@ func (h GoldenHold) Check() error {
 		}
 	}
 
+	if h.State != HoldUnfit && (len(h.Refused) > 0 || h.RefusedIncomplete) {
+		return errors.New("a golden build names what its resolver refused, and only an unfit one does")
+	}
+
 	switch h.State {
 	case HoldHeld:
 		if h.Reason != "" {
@@ -1522,6 +1539,17 @@ func (h GoldenHold) Check() error {
 	case HoldUnfit:
 		if !unfitReasons[h.Reason] || h.Commit != "" || h.Digest != "" {
 			return errors.New("an unfit golden build names no reason of the closed set")
+		}
+
+		// NOTHING OF A NAME IS QUOTED: the guest chose it.
+		if len(h.Refused) > MaxHoldRefused {
+			return fmt.Errorf("an unfit golden build names %d refused names, past %d", len(h.Refused), MaxHoldRefused)
+		}
+
+		for i, name := range h.Refused {
+			if !lease.ValidEgressName(name) || slices.Contains(h.Refused[:i], name) {
+				return errors.New("an unfit golden build names a refused name that is not one, or one twice")
+			}
 		}
 	default:
 		// NOTHING OF IT IS QUOTED: a poll that carried the build's token is answered with

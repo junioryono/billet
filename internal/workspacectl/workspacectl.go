@@ -1319,14 +1319,15 @@ func admitDeclaration(ctx context.Context, cfg *config.WorkspacesConfig, access 
 			goldenspec.Path, file.Commit, err)
 	}
 
-	// WHAT THE BUILD MAY REACH, within what any workspace may. Parse held it to a node's
-	// bound, not a workspace's: a build is given no coding agent's hosts (#1230).
+	// WHAT THE BUILD MAY REACH, its list and its registries' hosts (#1513), within what any
+	// workspace may. Parse held it to a node's bound, not a workspace's: a build is given no
+	// coding agent's hosts (#1230).
 	configured, err := configuredNetworkOf(cfg)
 	if err != nil {
 		return alloc.GoldenBuildRequest{}, err
 	}
 
-	if err := (workspace.Network{Allow: slices.Clone(spec.Build.Egress)}).Within(configured); err != nil {
+	if err := workspace.BuildWithin(spec.Build.Egress, spec.Build.Registries, configured); err != nil {
 		return alloc.GoldenBuildRequest{}, fmt.Errorf("%w: %s's build.egress: %w", alloc.ErrWorkspaceRefused,
 			req.Scope, err)
 	}

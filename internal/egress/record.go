@@ -148,23 +148,39 @@ func (r *recorder) freeze(c counts) Record {
 		out.Names[addr] = slices.Clone(names)
 	}
 
-	out.Refused = make([]Refused, 0, len(r.refused))
+	out.Refused = r.refusedLocked()
+
+	out.DeniedPackets, out.OutsideResolverPackets = c.denied, c.outside
+	out.IPv6Packets, out.Denied = c.ipv6, c.destinations
+	out.Incomplete = out.Incomplete || c.unread
+
+	return out
+}
+
+// refusedNow is the names refused so far, most asked first, and whether the record is a
+// lower bound, read while its guest runs.
+func (r *recorder) refusedNow() ([]Refused, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.refusedLocked(), r.rec.Incomplete
+}
+
+// refusedLocked is the names refused, most asked first; r.mu is held.
+func (r *recorder) refusedLocked() []Refused {
+	out := make([]Refused, 0, len(r.refused))
 	for name, n := range r.refused {
-		out.Refused = append(out.Refused, Refused{Name: name, Count: n})
+		out = append(out, Refused{Name: name, Count: n})
 	}
 
 	// THE ORDER IS TOTAL, so one set of counts always reads the same.
-	slices.SortFunc(out.Refused, func(x, y Refused) int {
+	slices.SortFunc(out, func(x, y Refused) int {
 		if c := cmp.Compare(y.Count, x.Count); c != 0 {
 			return c
 		}
 
 		return cmp.Compare(x.Name, y.Name)
 	})
-
-	out.DeniedPackets, out.OutsideResolverPackets = c.denied, c.outside
-	out.IPv6Packets, out.Denied = c.ipv6, c.destinations
-	out.Incomplete = out.Incomplete || c.unread
 
 	return out
 }
