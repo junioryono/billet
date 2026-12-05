@@ -451,10 +451,10 @@ const ResumeWire = max(nodeapi.VersionHomes, nodeapi.VersionWorkspaceClone)
 // buildWithinRefusals refuses a build's egress that names a network every workspace is refused
 // (#1320): a build's tap is a bridge guest's, which neither the deny list nor a workspace's
 // refusal of the host's networks reaches. At every level a prefix the deny list overlaps is
-// refused, since a limited ceiling's list may allow a network the deny list carves out of;
-// under a full ceiling, which holds no list to hold it entry by entry to, so
-// is one an internal range overlaps. A name resolves on the node, beyond what this sees, and a
-// build's own level and refusals are #1454's.
+// refused, since a limited ceiling's list may allow a network the deny list carves a host out
+// of. Under a full ceiling, which has no list to hold an entry to, so is a prefix an internal
+// range overlaps; under a limited one an internal prefix is its operator's list's to allow. A
+// name resolves on the node, beyond what this sees, and a build's own refusals are #1454's.
 func buildWithinRefusals(egress []string, configured workspace.Network, deny []string) error {
 	denied := make([]netip.Prefix, 0, len(deny))
 

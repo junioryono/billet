@@ -1,9 +1,11 @@
 package nodeapi
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/guestbrowser"
 )
 
@@ -225,6 +227,14 @@ func TestBarrierVersionsAgree(t *testing.T) {
 		t.Errorf("nodeapi.VersionApplicationStarts = %d, alloc.ApplicationGoldenWireVersion = %d: a host between "+
 			"the two would be placed an application's build whose guest's claim it takes without the stack's start",
 			VersionApplicationStarts, alloc.ApplicationGoldenWireVersion)
+	}
+	// THE REGISTRIES' NAMES ARE WIRE 87'S (#1513): a node holds a declaration to them strictly, so
+	// a billet naming another takes a wire step for it, and Wire answers that step for it.
+	if got := config.Registries(); !slices.Equal(got, []config.Registry{config.RegistryDockerHub,
+		config.RegistryGHCR, config.RegistryQuay, config.RegistryECRPublic}) {
+		t.Errorf("config.Registries() = %v, wire %d's are docker-hub, ghcr, quay and ecr-public: a registry "+
+			"added or removed takes a wire step of its own, which GoldenApplication.Wire answers for it", got,
+			VersionBuildRegistries)
 	}
 	if VersionBuildRegistries != alloc.RegistriesGoldenWireVersion {
 		t.Errorf("nodeapi.VersionBuildRegistries = %d, alloc.RegistriesGoldenWireVersion = %d: a host between the "+

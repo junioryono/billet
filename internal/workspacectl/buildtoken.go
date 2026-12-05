@@ -314,15 +314,18 @@ const maxGoldenDetail = 512
 // registry build.registries would reach it by.
 //
 // A NAME HOLDING A TOKEN'S BYTES AS THEY STAND IS NOT QUOTED, only counted: one holding
-// bearerRun bytes running of a bearer's body in any case and across its labels (its resolver
+// bearerRun bytes running of a bearer's body, in any case and across its labels (its resolver
 // lower-cased what its guest asked, and a label ends at a dot), whatever order its names come
-// in, or shaped as GitHub's tokens are; and, when the names together hold eight such bytes, or
+// in, or shaped as GitHub's tokens are. And when the names together hold eight such bytes, or
 // the build was handed a token none of bearers is (unaccounted: one this process did not mint,
-// before its restart or another controller's), every name but a registry's host. A guest that encoded a token on purpose would pass this;
-// what keeps a token from a build's guest is its removal before anything of the repository
-// runs, and its revocation, never this. Names that would take it past maxGoldenDetail are counted rather than
-// named. A record that is a lower bound says so; one that names nothing and is a lower bound
-// says that only where a refused name could explain the failure.
+// before its restart or another controller's), every name but a registry's host is counted.
+// A registry's host, billet's own name, is always quoted. A guest that encoded a token on
+// purpose would pass this; what keeps a token from a build's guest is its removal before
+// anything of the repository runs, and its revocation, never this.
+//
+// Names that would take it past maxGoldenDetail are counted rather than named. A record that is
+// a lower bound says so; one that names nothing and is a lower bound says that only where a
+// refused name could explain the failure.
 func unfitDetail(hold nodeapi.GoldenHold, bearers []string, unaccounted bool) string {
 	detail := "its guest refused at its hold: " + hold.Reason
 
@@ -333,8 +336,9 @@ func unfitDetail(hold nodeapi.GoldenHold, bearers []string, unaccounted bool) st
 	withheld := 0
 
 	for _, name := range hold.Refused {
+		// A REGISTRY'S HOST IS BILLET'S OWN NAME, which carries nothing of a guest's.
 		_, registry := config.RegistryOf(name)
-		if credentialLike(name, bearers, bearerRun) || (guarded && !registry) {
+		if !registry && (guarded || credentialLike(name, bearers, bearerRun)) {
 			withheld++
 
 			continue
