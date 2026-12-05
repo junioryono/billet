@@ -1619,7 +1619,7 @@
       ]
     },
     "tasks/alerts.yml / Keep smartd off, so the health alert is the one mailer of a worn drive": {
-      "task": "{\"ansible.builtin.systemd_service\":{\"enabled\":false,\"name\":\"smartmontools.service\",\"state\":\"stopped\"},\"become\":\"{{ _billet_alert_become | default(true) }}\",\"name\":\"Keep smartd off, so the health alert is the one mailer of a worn drive\",\"when\":[\"(billet_ceph_wear_alert_percent | int) > 0\",\"not ansible_check_mode\",\"not (_billet_alert_skip_service_control | default(false))\"]}",
+      "task": "{\"ansible.builtin.systemd_service\":{\"enabled\":false,\"name\":\"smartmontools.service\",\"state\":\"stopped\"},\"become\":\"{{ _billet_alert_become | default(true) }}\",\"name\":\"Keep smartd off, so the health alert is the one mailer of a worn drive\",\"notify\":\"billet unit files changed\",\"when\":[\"(billet_ceph_wear_alert_percent | int) > 0\",\"not ansible_check_mode\",\"not (_billet_alert_skip_service_control | default(false))\"]}",
       "contexts": [
         "[{\"branch\":\"block\",\"file\":\"tasks/main.yml\",\"task\":{\"name\":\"Converge the ordinary host only after retirement admits it\",\"when\":\"not billet_retirement_bypass | bool\"}},{\"file\":\"tasks/main.yml\",\"task\":{\"ansible.builtin.import_tasks\":\"alerts.yml\",\"name\":\"Configure or remove Ceph health alerts\"}},{\"branch\":\"block\",\"file\":\"tasks/alerts.yml\",\"task\":{\"name\":\"Configure Ceph email health alerts\",\"when\":[\"billet_ceph_enabled\",\"billet_alert_email | length > 0\"]}}]"
       ],
