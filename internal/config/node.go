@@ -347,6 +347,17 @@ func (c *NodeCacheConfig) EffectivePoolFillPercent() int {
 	return c.PoolFillPercent
 }
 
+// CachePoolFillPercent is the fill of the site's Ceph cache pool past which this node
+// evicts, zero when it keeps its caches in no Ceph cache pool: one with no node.ceph, or a
+// Firecracker node on AWS metal, whose caches are in EBS and S3 beside its Ceph.
+func (n *NodeConfig) CachePoolFillPercent() int {
+	if n == nil || n.Ceph == nil || n.EBSS3 != nil {
+		return 0
+	}
+
+	return n.Cache.EffectivePoolFillPercent()
+}
+
 // DefaultRegistryMirrorsCA is where the host role installs the authority of the
 // mirrors it runs, which a node reads when node.registry_mirrors_ca names no other.
 const DefaultRegistryMirrorsCA = "/etc/billet-registry/ca.pem"

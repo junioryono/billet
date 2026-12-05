@@ -26,7 +26,7 @@ type poolStatusReader interface {
 
 // openPoolStatus opens the site's store as this node's configuration sets its fill.
 var openPoolStatus = func(cfg *config.Config) (poolStatusReader, error) {
-	client, err := ceph.New(*cfg.Node.Ceph, ceph.WithPoolFillPercent(cfg.Node.Cache.EffectivePoolFillPercent()))
+	client, err := ceph.New(*cfg.Node.Ceph, ceph.WithPoolFillPercent(cfg.Node.CachePoolFillPercent()))
 	if err != nil {
 		// NOT the typed nil: a nil *Client in the interface would pass a nil check.
 		return nil, err
@@ -102,8 +102,8 @@ type keyStatus struct {
 // generations, and their sums by repository. A read it cannot make of the fill is said in
 // the document; one of the generations fails it, since they are what it is for.
 func reportPoolJSON(ctx context.Context, w io.Writer, cfg *config.Config) error {
-	if cfg.Node == nil || cfg.Node.Ceph == nil {
-		return fmt.Errorf("--json describes the cache pool, which only a node's ceph block names")
+	if cfg.Node.CachePoolFillPercent() == 0 {
+		return fmt.Errorf("--json describes the cache pool, and this node keeps its caches in no Ceph cache pool")
 	}
 
 	client, err := openPoolStatus(cfg)

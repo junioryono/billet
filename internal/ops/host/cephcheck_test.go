@@ -288,16 +288,26 @@ func TestTheCheckSaysHowFullTheCachePoolIs(t *testing.T) {
 	var out bytes.Buffer
 
 	env := cli.Env{Stdout: &out, Stderr: &out, Getenv: func(string) string { return "" }}
-	if err := checkCephCluster(t.Context(), env, &config.CephConfig{
+	cfg := &config.CephConfig{
 		User:      config.DefaultCephUser,
 		ImagePool: "billet-images",
 		CachePool: "billet-cache",
-	}, 0); err != nil {
+	}
+	if err := checkCephCluster(t.Context(), env, cfg, config.DefaultCachePoolFillPercent); err != nil {
 		t.Fatalf("an unreadable fill failed the check: %v\n%s", err, out.String())
 	}
 
 	if !strings.Contains(out.String(), "pool     UNCHECKED: could not read how full billet-cache is") {
 		t.Fatalf("the check did not say it could not read the cache pool's fill:\n%s", out.String())
+	}
+
+	// A NODE THAT KEEPS ITS CACHES IN NO CEPH CACHE POOL is not told about one.
+	out.Reset()
+	if err := checkCephCluster(t.Context(), env, cfg, 0); err != nil {
+		t.Fatalf("the check of a node with no cache pool failed: %v\n%s", err, out.String())
+	}
+	if strings.Contains(out.String(), "pool     ") {
+		t.Errorf("the check said a cache pool's fill to a node that keeps its caches in none:\n%s", out.String())
 	}
 }
 
@@ -411,7 +421,7 @@ func TestTheCheckReadsThePoolAgainstTheConfiguredFill(t *testing.T) {
 			}
 
 			if fun, ok := call.Fun.(*ast.Ident); ok && fun.Name == "checkCephCluster" && len(call.Args) == 4 {
-				handed = handed || types.ExprString(call.Args[3]) == "cfg.Node.Cache.EffectivePoolFillPercent()"
+				handed = handed || types.ExprString(call.Args[3]) == "cfg.Node.CachePoolFillPercent()"
 			}
 
 			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && types.ExprString(sel) == "ceph.New" && len(call.Args) == 2 {

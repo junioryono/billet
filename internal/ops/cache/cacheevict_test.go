@@ -126,10 +126,12 @@ func TestTheEvictCommandEvictsOnlyWhenNotADryRun(t *testing.T) {
 	used := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 
 	for name, tc := range map[string]struct {
-		args  []string
-		err   error
-		asked []ceph.EvictGoal
-		want  []string
+		args   []string
+		err    error
+		unread bool
+		asked  []ceph.EvictGoal
+		want   []string
+		absent []string
 	}{
 		"a dry run": {args: []string{"--to", "40%", "--dry-run"},
 			want: []string{"billet-cache is 60.0% full", "billet-cache/cache-g-1-a", "would take an estimated 1 generation(s)"}},
@@ -137,6 +139,9 @@ func TestTheEvictCommandEvictsOnlyWhenNotADryRun(t *testing.T) {
 			want: []string{"billet-cache was 60.0% full", "the goal, 40.0% full, is met"}},
 		"an eviction that failed": {args: []string{"--to", "1TiB"}, err: errors.New("rbd: timeout"),
 			asked: []ceph.EvictGoal{{Stored: 1 << 40}}, want: []string{"1.0 TiB stored, is met"}},
+		// A POOL IT COULD NOT READ IS SAID BY ITS ERROR, never as 0% full.
+		"a pool it could not read": {args: []string{"--to", "40%"}, err: errors.New("ceph df refused"), unread: true,
+			asked: []ceph.EvictGoal{{Fill: 0.4}}, absent: []string{"full", "goal"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var asked []ceph.EvictGoal
@@ -147,8 +152,8 @@ func TestTheEvictCommandEvictsOnlyWhenNotADryRun(t *testing.T) {
 
 				return poolFake{reading: ceph.PoolReading{Fill: 0.6, Stored: 3 << 40, StoredRead: true},
 					plan: []ceph.PlannedGeneration{{Handle: "billet-cache/cache-g-1-a", Keys: []string{"k"}, LastUsed: used}},
-					report: ceph.EvictToReport{Before: ceph.PoolReading{Fill: 0.6}, After: ceph.PoolReading{Fill: 0.4},
-						Evicted: 2, Met: true}, err: tc.err, asked: &asked}, nil
+					report: ceph.EvictToReport{Read: !tc.unread, Before: ceph.PoolReading{Fill: 0.6},
+						After: ceph.PoolReading{Fill: 0.4}, Evicted: 2, Met: true}, err: tc.err, asked: &asked}, nil
 			}
 
 			var out bytes.Buffer
@@ -165,6 +170,12 @@ func TestTheEvictCommandEvictsOnlyWhenNotADryRun(t *testing.T) {
 			for _, w := range tc.want {
 				if !strings.Contains(out.String(), w) {
 					t.Errorf("said:\n%s\nwant it to say %q", out.String(), w)
+				}
+			}
+
+			for _, a := range tc.absent {
+				if strings.Contains(out.String(), a) {
+					t.Errorf("said:\n%s\nwant it not to say %q", out.String(), a)
 				}
 			}
 		})
@@ -284,14 +295,14 @@ func TestThePoolsDocumentIsReadAtTheConfiguredFill(t *testing.T) {
 	ast.Inspect(parsed, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if ok && types.ExprString(call.Fun) == "ceph.New" && len(call.Args) == 2 {
-			found = found || types.ExprString(call.Args[1]) == "ceph.WithPoolFillPercent(cfg.Node.Cache.EffectivePoolFillPercent())"
+			found = found || types.ExprString(call.Args[1]) == "ceph.WithPoolFillPercent(cfg.Node.CachePoolFillPercent())"
 		}
 
 		return true
 	})
 
 	if !found {
-		t.Error("openPoolStatus builds its store without ceph.WithPoolFillPercent(cfg.Node.Cache.EffectivePoolFillPercent())")
+		t.Error("openPoolStatus builds its store without ceph.WithPoolFillPercent(cfg.Node.CachePoolFillPercent())")
 	}
 }
 
@@ -422,6 +433,13 @@ func TestThePoolsDocumentSumsItsKeysByRepository(t *testing.T) {
 					t.Errorf("document %+v, want no fill and why", doc)
 				}
 			}},
+		"a ceiling not read and no reason": {fake: statusFake{report: report, reading: ceph.PoolReading{Fill: 0.5}},
+			check: func(t *testing.T, doc poolStatus) {
+				t.Helper()
+				if f := doc.Fill; f == nil || f.Ceiling != nil || f.CeilingUnread != "not read" || f.Threshold != 0.6 {
+					t.Errorf("fill %+v, want no ceiling and \"not read\"", f)
+				}
+			}},
 		"a namespace it could not read": {fake: statusFake{report: report, reading: ceph.PoolReading{Fill: 0.5}},
 			namespaceErr: errors.New("this node has no deployment identity yet"),
 			check: func(t *testing.T, doc poolStatus) {
@@ -471,5 +489,20 @@ func TestThePoolsDocumentSumsItsKeysByRepository(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// THE POOL'S DOCUMENT IS REFUSED ON A NODE THAT KEEPS ITS CACHES IN NO CEPH CACHE POOL, as on
+// AWS metal, whose Ceph holds root disks alone.
+func TestThePoolsDocumentNeedsANodeWithACachePool(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{Node: &config.NodeConfig{Ceph: &config.CephConfig{CachePool: "billet-cache"},
+		EBSS3: &config.EBSS3Config{}}}
+
+	var out bytes.Buffer
+	if err := reportPoolJSON(t.Context(), &out, cfg); err == nil ||
+		!strings.Contains(err.Error(), "keeps its caches in no Ceph cache pool") || out.Len() != 0 {
+		t.Errorf("reportPoolJSON = %v, said %q; want it refused before anything is read", err, out.String())
 	}
 }

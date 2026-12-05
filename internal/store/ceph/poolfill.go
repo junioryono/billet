@@ -31,7 +31,7 @@ func (c *Client) fillTarget() float64 {
 	return pressureFill
 }
 
-// PoolReading is what `ceph df` and `ceph osd dump` say of the cache pool at one moment.
+// PoolReading is what Ceph says of the cache pool at one moment.
 type PoolReading struct {
 	// Fill is the cache pool's percent_used, 0 to 1.
 	Fill float64
@@ -148,7 +148,7 @@ func (c *Client) PoolFill(ctx context.Context) (PoolReading, error) {
 // fillAgreement is how far the fill this arithmetic computes from `ceph df`'s bytes may
 // be from the percent_used it gives, before the ceiling is could-not-tell: a Ceph that
 // computes either differently is not the one this was measured on.
-const fillAgreement = 0.01
+const fillAgreement = 0.001
 
 // poolCeiling is the fill at which the fullest OSD the cache pool maps to would reach
 // the nearfull ratio, were the pool alone to grow.
@@ -160,7 +160,7 @@ const fillAgreement = 0.01
 // utilization was the full ratio less raw room over the cluster's total bytes: 0.532
 // predicted, 0.531 from an admin's `ceph osd df` 33 s later. The node's own identity
 // is refused `ceph osd df` (it needs mgr caps; EACCES, the same day), so the ceiling
-// reads only `ceph df` and `ceph osd dump`. Growth of the pool alone takes from its raw
+// is worked from `ceph df` and `ceph osd dump`. Growth of the pool alone takes from its raw
 // room byte for byte, so at nearfull the room left is (full - nearfull) of the total
 // and what the pool uses is the rest of what it uses and has room for now.
 //
@@ -215,6 +215,17 @@ func (c *Client) poolCeiling(ctx context.Context, df cephDF, i int) (float64, er
 	used := float64(*pool.BytesUsed)
 	room := float64(*pool.MaxAvail) * float64(*dump.Pools[j].Size)
 	total := float64(*df.Stats.TotalBytes)
+
+	// ONE RULE OVER EVERY OSD THE TOTAL COUNTS, as measured: a pool whose rule maps to
+	// fewer, or a quota that caps its room, gives it a room the others do not have.
+	for _, other := range df.Pools {
+		k := slices.IndexFunc(dump.Pools, func(p cephDumpPool) bool { return p.Name == other.Name })
+		if other.Stats.MaxAvail == nil || k < 0 || dump.Pools[k].Size == nil ||
+			math.Abs(float64(*other.Stats.MaxAvail)*float64(*dump.Pools[k].Size)-room) > room*weightAgreement {
+			return 0, fmt.Errorf("pool %s's room is not pool %s's, so they are not on one rule over every OSD",
+				other.Name, c.cfg.CachePool)
+		}
+	}
 
 	if used+room <= 0 || math.Abs(used/(used+room)-*pool.PercentUsed) > fillAgreement {
 		return 0, fmt.Errorf("`ceph df`'s bytes do not give pool %s the fill it reports", c.cfg.CachePool)
@@ -271,9 +282,14 @@ func (c *Client) osdsShareByBytes(ctx context.Context) error {
 		switch {
 		case osd.Reweight == nil || osd.CrushWeight == nil:
 			return fmt.Errorf("`ceph osd tree` gives osd.%d no weight", osd.ID)
-		case *osd.Reweight == 0:
-			// OUT: it takes no data.
+		case *osd.CrushWeight == 0:
+			// NO WEIGHT: CRUSH maps nothing to it, in or out.
 			continue
+		case *osd.Reweight == 0:
+			// OUT WITH ITS CRUSH WEIGHT: Ceph counts the weight in each pool's room and
+			// not its bytes, so the room is no longer the total's share of the fullest.
+			return fmt.Errorf("osd.%d is out and keeps its CRUSH weight, so the room Ceph gives counts what it "+
+				"cannot hold", osd.ID)
 		case *osd.Reweight != 1:
 			return fmt.Errorf("osd.%d is reweighted from 1, so its share of the data is not its share of "+
 				"the bytes", osd.ID)
@@ -288,7 +304,7 @@ func (c *Client) osdsShareByBytes(ctx context.Context) error {
 	}
 
 	if in == 0 {
-		return errors.New("`ceph osd tree` lists no OSD in")
+		return errors.New("`ceph osd tree` lists no OSD in with a CRUSH weight")
 	}
 
 	if highest > lowest*(1+weightAgreement) {
@@ -337,6 +353,8 @@ func (g EvictGoal) Met(reading PoolReading) bool {
 
 // EvictToReport is what EvictTo read and did.
 type EvictToReport struct {
+	// Read says Before and After were read; nothing else of a report that was not is.
+	Read          bool
 	Before, After PoolReading
 	// Evicted is how many generations it removed.
 	Evicted int
@@ -373,7 +391,7 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 		return report, err
 	}
 
-	report.Before, report.After = reading, reading
+	report.Read, report.Before, report.After = true, reading, reading
 
 	if goal.Stored > 0 && !reading.StoredRead {
 		report.Stopped = "`ceph df` did not say how many bytes the pool stores"
@@ -384,7 +402,17 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 	// EVERY STEP'S FAILURES ARE KEPT, once each, as a pass's are.
 	var failures evictionFailures
 	seen := map[string]bool{}
-	keep := func(err error) {
+	var keep func(err error)
+	keep = func(err error) {
+		// LEAF BY LEAF, since each step's are joined.
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, leaf := range joined.Unwrap() {
+				keep(leaf)
+			}
+
+			return
+		}
+
 		if err != nil && !seen[err.Error()] {
 			seen[err.Error()] = true
 			failures.add(err)
@@ -434,6 +462,13 @@ func (c *Client) EvictTo(ctx context.Context, goal EvictGoal) (EvictToReport, er
 		}
 
 		report.After = reading
+
+		if goal.Stored > 0 && !reading.StoredRead {
+			report.Stopped = "`ceph df` stopped saying how many bytes the pool stores"
+
+			return report, errors.Join(failures.err(),
+				errors.New("ceph: `ceph df` stopped giving the cache pool's bytes stored, so a goal of bytes cannot be told"))
+		}
 
 		// A STEP THAT TOOK NOTHING ENDS IT, on the reading its purge left.
 		if removed == 0 {

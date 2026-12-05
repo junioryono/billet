@@ -1089,7 +1089,11 @@ func checkCephCluster(ctx context.Context, env cli.Env, cfg *config.CephConfig, 
 			"this host could launch anything: %w", err)
 	}
 
-	reportCachePoolFill(ctx, env, cfg, client)
+	// THE CACHE POOL ONLY WHERE THIS NODE KEEPS ITS CACHES: a node on AWS metal keeps them
+	// in EBS and S3, and its Ceph holds its guests' root disks alone.
+	if fillPercent > 0 {
+		reportCachePoolFill(ctx, env, cfg, client)
+	}
 
 	// A NODE'S HOMES ARE ITS REACH ALONE (#1157): what provisions them is proved on the
 	// control plane's host, and the guard's admission of the storage mark by the egress

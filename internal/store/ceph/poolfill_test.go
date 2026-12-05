@@ -52,14 +52,26 @@ const syntheticDump = `{"full_ratio":0.95,"nearfull_ratio":0.85,` +
 const refused = "refused"
 
 // syntheticTree and syntheticMetadata are two OSDs, up and in at a reweight of 1, of one
-// size and one CRUSH weight, and a third out.
+// size and one CRUSH weight, and a third out and drained to a CRUSH weight of zero.
 const (
 	syntheticTree = `{"nodes":[{"id":-1,"type":"root"},` +
 		`{"id":0,"type":"osd","crush_weight":3.6386871337890625,"reweight":1,"status":"up"},` +
 		`{"id":1,"type":"osd","crush_weight":3.6386871337890625,"reweight":1,"status":"up"},` +
-		`{"id":2,"type":"osd","crush_weight":1.8,"reweight":0,"status":"down"}]}`
+		`{"id":2,"type":"osd","crush_weight":0,"reweight":0,"status":"down"}]}`
 	syntheticMetadata = `[{"id":0,"bluestore_bdev_size":"4000783007744"},` +
 		`{"id":1,"bluestore_bdev_size":"4000783007744"},{"id":2,"bluestore_bdev_size":"2000000000000"}]`
+)
+
+// unequalTree and unequalMetadata are an OSD of 2 TB and one of 4 TB, each of Ceph's
+// default CRUSH weight for its size, and an OSD whose weight is 1.5% off its size's.
+const (
+	unequalTree = `{"nodes":[` +
+		`{"id":0,"type":"osd","crush_weight":1.8189894035458565,"reweight":1,"status":"up"},` +
+		`{"id":1,"type":"osd","crush_weight":3.637978807091713,"reweight":1,"status":"up"}]}`
+	unequalMetadata = `[{"id":0,"bluestore_bdev_size":"2000000000000"},{"id":1,"bluestore_bdev_size":"4000000000000"}]`
+	offTree         = `{"nodes":[` +
+		`{"id":0,"type":"osd","crush_weight":1.8462742446,"reweight":1,"status":"up"},` +
+		`{"id":1,"type":"osd","crush_weight":3.637978807091713,"reweight":1,"status":"up"}]}`
 )
 
 // THE CEILING IS THE FILL AT WHICH THE FULLEST OSD WOULD REACH NEARFULL, from `ceph df`
@@ -130,8 +142,20 @@ func TestACeilingItCannotTellIsSaidAndTheTargetStands(t *testing.T) {
 			dump: strings.Replace(syntheticDump, `"type":1`, `"type":3`, 1),
 			want: "does not say pool billet-cache is replicated"},
 		"no OSD in": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
-			tree: `{"nodes":[{"id":2,"type":"osd","crush_weight":1.8,"reweight":0,"status":"down"}]}`,
-			want: "lists no OSD in"},
+			tree: `{"nodes":[{"id":2,"type":"osd","crush_weight":0,"reweight":0,"status":"down"}]}`,
+			want: "lists no OSD in with a CRUSH weight"},
+		// OUT AND STILL WEIGHTED, as an OSD is ten minutes after it goes down: Ceph counts its
+		// weight in every pool's room and none of its bytes.
+		"an out OSD keeping its weight": {df: syntheticDF(300, 300, 1), dump: syntheticDump,
+			tree: strings.Replace(syntheticTree, `"crush_weight":0,"reweight":0`, `"crush_weight":1.8,"reweight":0`, 1),
+			want: "osd.2 is out and keeps its CRUSH weight"},
+		"a weight 1.5% off its size's": {df: syntheticDF(300, 300, 1), dump: syntheticDump, tree: offTree,
+			metadata: unequalMetadata, want: "CRUSH weights are not in proportion to their sizes"},
+		// ANOTHER POOL ON ANOTHER RULE, OR A QUOTA: a room the cache pool's is not.
+		"another pool's room": {df: strings.Replace(syntheticDF(300, 300, 1), `"pools":[`,
+			`"pools":[{"name":"billet-images","stats":{"stored":10,"bytes_used":20,"max_avail":100,"percent_used":0.1}},`, 1),
+			dump: strings.Replace(syntheticDump, `"pools":[`, `"pools":[{"pool_name":"billet-images","type":1,"size":2},`, 1),
+			want: "pool billet-images's room is not pool billet-cache's"},
 		"a fill the bytes do not give": {df: strings.Replace(syntheticDF(300, 300, 1), `"percent_used":0.5`,
 			`"percent_used":0.45`, 1), dump: syntheticDump, want: "do not give pool billet-cache the fill it reports"},
 		"no size": {df: syntheticDF(300, 300, 1), dump: strings.Replace(syntheticDump, `"size":1`, `"size":0`, 1),
@@ -489,9 +513,10 @@ func TestAnEvictionWaitsForThePoolsReadingToCountAStep(t *testing.T) {
 	c.evictSettle = 50 * time.Millisecond
 
 	// THE MANAGER'S STATISTICS LAG: until 40 ms after the purge that follows a step's
-	// removals has answered, `ceph df` still says what it said before the step. Counted
-	// from the purge's answer, the last command before the settle, so a slow host only
-	// makes the reading later, never fresher.
+	// removals listed the trash, `ceph df` still says what it said before the step.
+	// Counted from that listing, the purge's first command, so with the settle removed a
+	// reading taken right after the purge still falls inside the lag on any host that
+	// purges an empty trash in less than 40 ms.
 	var purged time.Time
 	stale := ""
 	answer := f.dfAnswer
@@ -586,5 +611,50 @@ func TestThePressurePlanReadsEveryUseAndOnlyLiveHolds(t *testing.T) {
 
 	if len(plan) != 2 || plan[0].Handle != handles[0] || plan[0].Held || plan[1].Handle != handles[1] || !plan[1].Fresh {
 		t.Errorf("plan %+v, want the expired hold ignored and the restored generation fresh, last", plan)
+	}
+}
+
+// OSDS OF UNEQUAL SIZES WEIGHTED FOR THEM ARE IN PROPORTION, and a pool beside the cache
+// pool on the same room is no bar: the ceiling is read.
+func TestUnequalOSDsWeightedForTheirSizesGiveACeiling(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheFake()
+	f.dfOut = strings.Replace(syntheticDF(300, 300, 1), `"pools":[`,
+		`"pools":[{"name":"billet-images","stats":{"stored":10,"bytes_used":20,"max_avail":150,"percent_used":0.0625}},`, 1)
+	f.osdDump = strings.Replace(syntheticDump, `"pools":[`, `"pools":[{"pool_name":"billet-images","type":1,"size":2},`, 1)
+	f.osdTree, f.osdMetadata = unequalTree, unequalMetadata
+	c := evictingClient(t, f, f.run)
+
+	reading, err := c.PoolFill(t.Context())
+	if err != nil {
+		t.Fatalf("PoolFill: %v", err)
+	}
+
+	if !reading.CeilingRead || math.Abs(reading.Ceiling-500.0/600) > 1e-9 {
+		t.Errorf("reading %+v, want the ceiling read, 500/600", reading)
+	}
+}
+
+// A GOAL OF BYTES STOPS WHEN `ceph df` STOPS GIVING THEM, never taking steps toward a goal
+// it can no longer tell.
+func TestAGoalOfBytesStopsWhenTheBytesStopComing(t *testing.T) {
+	t.Parallel()
+
+	f, c, _ := evictToFake(t, 12)
+	answer, reads := f.dfAnswer, 0
+	f.dfAnswer = func() string {
+		reads++
+		if reads > 1 {
+			return `{"pools":[{"name":"billet-cache","stats":{"percent_used":0.2}}]}`
+		}
+
+		return answer()
+	}
+
+	report, err := c.EvictTo(t.Context(), EvictGoal{Stored: 1 << 30})
+	if err == nil || !strings.Contains(err.Error(), "stopped giving the cache pool's bytes stored") || report.Met ||
+		report.Evicted != evictToStepLimit || report.Stopped != "`ceph df` stopped saying how many bytes the pool stores" {
+		t.Errorf("EvictTo = %+v, %v; want one step, then a stop that says the bytes stopped coming", report, err)
 	}
 }

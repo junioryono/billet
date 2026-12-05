@@ -59,8 +59,8 @@ func cmdCacheEvict(ctx context.Context, env cli.Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	if cfg.Node == nil || cfg.Node.Ceph == nil {
-		return fmt.Errorf("%s has no node.ceph, which names the cache pool", *cfgPath)
+	if cfg.Node.CachePoolFillPercent() == 0 {
+		return fmt.Errorf("%s keeps this node's caches in no Ceph cache pool", *cfgPath)
 	}
 
 	client, err := openPoolEvictor(cfg.Node.Ceph)
@@ -72,8 +72,11 @@ func cmdCacheEvict(ctx context.Context, env cli.Env, args []string) error {
 		return planEviction(ctx, env.Stdout, client, goal, cfg.Node.Ceph.CachePool)
 	}
 
+	// A POOL IT COULD NOT READ AT ALL IS SAID BY THE ERROR ALONE, never as a fill of 0%.
 	report, err := client.EvictTo(ctx, goal)
-	printEviction(env.Stdout, cfg.Node.Ceph.CachePool, goal, report)
+	if report.Read {
+		printEviction(env.Stdout, cfg.Node.Ceph.CachePool, goal, report)
+	}
 
 	return err
 }

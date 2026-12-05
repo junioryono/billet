@@ -466,3 +466,26 @@ func TestTheCachePoolFillIsRefusedWithoutCeph(t *testing.T) {
 		t.Errorf("Load = %v, want the fill refused on a node whose caches are in EBS and S3", err)
 	}
 }
+
+// A NODE KEEPS ITS CACHES IN A CEPH CACHE POOL ONLY WITH node.ceph AND NO node.ebs_s3, and
+// only then has a fill for the check, the status and an eviction to read the pool against.
+func TestTheCachePoolFillIsANodesWithCaches(t *testing.T) {
+	t.Parallel()
+
+	ceph := &CephConfig{CachePool: "billet-cache"}
+	for name, tc := range map[string]struct {
+		node *NodeConfig
+		want int
+	}{
+		"no node":         {nil, 0},
+		"no ceph":         {&NodeConfig{Cache: &NodeCacheConfig{PoolFillPercent: 40}}, 0},
+		"ceph, no cache":  {&NodeConfig{Ceph: ceph}, DefaultCachePoolFillPercent},
+		"ceph and a fill": {&NodeConfig{Ceph: ceph, Cache: &NodeCacheConfig{PoolFillPercent: 40}}, 40},
+		"on AWS metal": {&NodeConfig{Ceph: ceph, EBSS3: &EBSS3Config{},
+			Cache: &NodeCacheConfig{PoolFillPercent: 40}}, 0},
+	} {
+		if got := tc.node.CachePoolFillPercent(); got != tc.want {
+			t.Errorf("%s: CachePoolFillPercent = %d, want %d", name, got, tc.want)
+		}
+	}
+}
