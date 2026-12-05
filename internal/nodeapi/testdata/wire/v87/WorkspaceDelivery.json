@@ -1,0 +1,50 @@
+{
+  "kind": "WorkspaceDelivery.kind",
+  "repository": "WorkspaceDelivery.repository",
+  "token": "WorkspaceDelivery.token",
+  "expires_at": "2031-04-07T05:42:12Z",
+  "secrets": {
+    "epoch": 792957851,
+    "sequence": 1797474653,
+    "entries": [
+      {
+        "target": "WorkspaceDelivery.secrets.entries[0].target",
+        "name": "WorkspaceDelivery.secrets.entries[0].name",
+        "value": {
+          "b": "V29ya3NwYWNlRGVsaXZlcnkuc2VjcmV0cy5lbnRyaWVzWzBdLnZhbHVlLmI="
+        }
+      }
+    ]
+  },
+  "home": {
+    "backend": "WorkspaceDelivery.home.backend",
+    "owner": {
+      "org": 2035784743,
+      "user": 1879623324
+    },
+    "efs": {
+      "file_system": "WorkspaceDelivery.home.efs.file_system",
+      "region": "WorkspaceDelivery.home.efs.region",
+      "access_point": "WorkspaceDelivery.home.efs.access_point",
+      "access_point_arn": "WorkspaceDelivery.home.efs.access_point_arn",
+      "mount_targets": [
+        "WorkspaceDelivery.home.efs.mount_targets[0]"
+      ],
+      "uid": 1723022091,
+      "access_key_id": "WorkspaceDelivery.home.efs.access_key_id",
+      "secret_access_key": "WorkspaceDelivery.home.efs.secret_access_key",
+      "session_token": "WorkspaceDelivery.home.efs.session_token",
+      "expires_at": "2029-10-03T14:09:57Z"
+    },
+    "ceph": {
+      "fsid": "WorkspaceDelivery.home.ceph.fsid",
+      "monitors": [
+        "WorkspaceDelivery.home.ceph.monitors[0]"
+      ],
+      "fs": "WorkspaceDelivery.home.ceph.fs",
+      "path": "WorkspaceDelivery.home.ceph.path",
+      "entity": "WorkspaceDelivery.home.ceph.entity",
+      "key": "WorkspaceDelivery.home.ceph.key"
+    }
+  }
+}

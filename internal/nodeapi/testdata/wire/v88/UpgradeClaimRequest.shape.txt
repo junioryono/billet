@@ -1,0 +1,17 @@
+UpgradeClaimRequest.state string
+UpgradeClaimRequest.kind tag omitempty
+UpgradeClaimRequest.kind string
+UpgradeClaimRequest.dir tag omitempty
+UpgradeClaimRequest.dir string
+UpgradeClaimRequest.step tag omitempty
+UpgradeClaimRequest.step string
+UpgradeClaimRequest.failure tag omitempty
+UpgradeClaimRequest.failure string
+UpgradeClaimRequest.rollout_id tag omitempty
+UpgradeClaimRequest.rollout_id string
+UpgradeClaimRequest.from_version tag omitempty
+UpgradeClaimRequest.from_version string
+UpgradeClaimRequest.to_version tag omitempty
+UpgradeClaimRequest.to_version string
+UpgradeClaimRequest.reason tag omitempty
+UpgradeClaimRequest.reason string

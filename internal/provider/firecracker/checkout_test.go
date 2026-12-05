@@ -595,6 +595,45 @@ func TestAReportStreamAsksForAReportAlone(t *testing.T) {
 	stillRunning(t, h)
 }
 
+// AN OWNER'S START OF THE AGENT IS THE ONE THING ITS STREAM ASKS (#1462): its request, or its
+// restart's, written once, and the guest's answer handed back unread; nothing is frozen.
+func TestAnAgentStartStreamAsksTheStartAlone(t *testing.T) {
+	t.Parallel()
+
+	for _, restart := range []bool{false, true} {
+		h, g, _ := checkoutGuestHarness(t, guestcheckout.Report{State: guestcheckout.Saved})
+
+		stream, err := h.p.OpenAgentStart(t.Context(), theInstance, restart)
+		if err != nil {
+			t.Fatalf("OpenAgentStart: %v", err)
+		}
+
+		// A GUEST GIVEN NO STARTER answers no agent, which is what this stream hands back, unread.
+		rep, err := guestcheckout.ReadReport(bufio.NewReader(stream))
+		if err != nil || rep.State != guestcheckout.Unsettled || rep.Why != guestcheckout.WhyNoAgent {
+			t.Fatalf("the start's answer read %+v, %v", rep, err)
+		}
+
+		_ = stream.Close()
+
+		want := guestcheckout.RequestStartAgent
+		if restart {
+			want = guestcheckout.RequestRestartAgent
+		}
+
+		if requests, frozen := g.asked(); len(requests) != 1 || requests[0] != want || frozen != 0 {
+			t.Fatalf("the guest was asked %q and froze %d times, want %q once", requests, frozen, want)
+		}
+
+		stillRunning(t, h)
+	}
+
+	h, _ := checkoutHarness(t)
+	if _, err := h.p.OpenAgentStart(t.Context(), theInstance, false); !errors.Is(err, provider.ErrNotWorkspace) {
+		t.Fatal("an agent's start reached a jail that is no workspace's running VMM")
+	}
+}
+
 // recorded is hasRecord, failing the test on an error.
 func recorded(t *testing.T, j jail, name string) bool {
 	t.Helper()
@@ -861,4 +900,74 @@ func TestARefusedPauseWhoseResumeDidNotTakeIsCouldNotTell(t *testing.T) {
 	if j := h.p.jailFor(theInstance); !recorded(t, j, savedPauseFile) || recorded(t, j, savedStopFile) {
 		t.Fatal("a pause left in place lost its intent, or was marked")
 	}
+}
+
+// A REQUEST WHOSE WRITE BLOCKS ENDS WITH ITS ASKER'S CONTEXT (#1462): the stream is closed under
+// it and the ask refused, never left holding its asker; one written in time is handed back open.
+func TestARequestWriteEndsWithItsAsker(t *testing.T) {
+	t.Parallel()
+
+	near, far := net.Pipe()
+	t.Cleanup(func() { _ = far.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	if stream, err := writeRequest(ctx, near, theInstance, guestcheckout.RequestStartAgent); err == nil ||
+		stream != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a write nobody read answered %v, %v; want refused at its context's end", stream, err)
+	}
+
+	if _, err := near.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("the stream of a refused write is still open: %v", err)
+	}
+
+	near, far = net.Pipe()
+	t.Cleanup(func() { _ = near.Close(); _ = far.Close() })
+
+	read := make(chan string, 1)
+
+	go func() {
+		line, err := bufio.NewReader(far).ReadString('\n')
+		if err != nil {
+			t.Errorf("read the request: %v", err)
+		}
+
+		read <- line
+	}()
+
+	stream, err := writeRequest(t.Context(), near, theInstance, guestcheckout.RequestRestartAgent)
+	if err != nil || stream != near || <-read != guestcheckout.RequestRestartAgent+"\n" {
+		t.Fatalf("a write read in time answered %v, %v", stream, err)
+	}
+
+	// AN ASKER GONE BEFORE THE WRITE SENDS NOTHING, to a stream that would take it whole.
+	gone, end := context.WithCancel(t.Context())
+	end()
+
+	took := &takingStream{}
+	if stream, err := writeRequest(gone, took, theInstance, guestcheckout.RequestRestartAgent); err == nil ||
+		stream != nil || took.written != 0 || !took.closed {
+		t.Fatalf("an asker gone already sent %d bytes (%v, %v, closed %t)", took.written, stream, err, took.closed)
+	}
+}
+
+// takingStream takes every write whole, counting it, and says whether it was closed.
+type takingStream struct {
+	written int
+	closed  bool
+}
+
+func (s *takingStream) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (s *takingStream) Write(p []byte) (int, error) {
+	s.written += len(p)
+
+	return len(p), nil
+}
+
+func (s *takingStream) Close() error {
+	s.closed = true
+
+	return nil
 }

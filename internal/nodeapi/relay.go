@@ -47,6 +47,14 @@ const (
 	// request the guest's service answers, and the stream carries the guest's answer alone,
 	// which the node never reads.
 	StreamWorkspaceAgent StreamKind = "workspace-agent"
+	// StreamWorkspaceAgentStart is its owner's start of a workspace's guest's coding agent
+	// that has ended, and StreamWorkspaceAgentRestart the same of one that may still run, its
+	// session ended first (#1462, VersionAgentStart), named by its compute lease: the node
+	// writes the one request the kind names to the guest's checkout service, and the stream
+	// carries the guest's answer alone, which the node never reads. Each changes the guest, so
+	// it is opened once for each ask.
+	StreamWorkspaceAgentStart   StreamKind = "workspace-agent-start"
+	StreamWorkspaceAgentRestart StreamKind = "workspace-agent-restart"
 	// StreamBrowserCDP is a browser session's DevTools endpoint (the guest engine's port
 	// 5154, ADR-042), named by its compute lease: an application's CDP client, byte for
 	// byte (#1022). On the interactive channel.
@@ -114,7 +122,8 @@ type StreamOpen struct {
 	// Lease names a job's lease (StreamJobTerminal).
 	Lease string `json:"lease,omitempty"`
 	// Compute names a workspace's compute lease (StreamWorkspaceTerminal,
-	// StreamWorkspacePort, StreamWorkspaceCheckout, StreamWorkspaceAgent) or a browser
+	// StreamWorkspacePort, StreamWorkspaceCheckout, StreamWorkspaceAgent,
+	// StreamWorkspaceAgentStart, StreamWorkspaceAgentRestart) or a browser
 	// session's (StreamBrowserCDP, StreamBrowserView, StreamBrowserInput).
 	Compute string `json:"compute,omitempty"`
 	// Port is the preview port (StreamWorkspacePort).

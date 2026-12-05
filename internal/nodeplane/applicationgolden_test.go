@@ -2,6 +2,7 @@ package nodeplane
 
 import (
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -182,5 +183,95 @@ func TestAnApplicationsBuildGoesOnlyToAProcessThatBuildsOne(t *testing.T) {
 		if res := <-answered; !res.OK {
 			t.Fatalf("the %s answered %+v", kind, res)
 		}
+	}
+}
+
+// AN APPLICATION'S BUILD NAMING REGISTRIES GOES ONLY TO A PROCESS THAT READS THEM
+// (VersionBuildRegistries, #1513), whatever floor its caller names: an older one refuses its
+// declaration unread. At the wire it is handed whole.
+func TestAnApplicationsBuildNamingRegistriesGoesOnlyToAProcessThatReadsThem(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	register := func(version int, incarnation string) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = version, nodeapi.MinVersion, incarnation
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register at %d: %v", version, err)
+		}
+	}
+
+	spec, err := goldenspec.Parse([]byte("version: 1\ncompose: {files: [compose.yaml], project: app}\n" +
+		"build:\n  registries: [ghcr]\nservices:\n  db: {class: warm, health: compose}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := spec.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := anApplication(t)
+	app.Declaration, app.BuildHosts = string(raw), []string{"ghcr.io", "pkg-containers.githubusercontent.com"}
+	build := nodeapi.WorkspaceCommand{Compute: "c1", Image: "img", VCPU: 2, Memory: 4 * config.GiB, Application: app}
+
+	if err := app.Check(); err != nil {
+		t.Fatalf("the build's application: %v", err)
+	}
+
+	send := func() chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandGoldenBuild, build, WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	register(nodeapi.VersionBuildRegistries-1, "older")
+
+	answered := send()
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
+		t.Fatalf("a process below the registries' wire was handed %s, %t, %v", cmd.Kind, took, err)
+	}
+
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") {
+		t.Fatalf("the build an older process was not handed answered %+v, want not delivered", res)
+	}
+
+	register(nodeapi.VersionBuildRegistries, "current")
+
+	answered = send()
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "current")
+	if err != nil || !took || cmd.Workspace == nil || cmd.Workspace.Application == nil ||
+		cmd.Workspace.Application.Declaration != app.Declaration ||
+		!slices.Equal(cmd.Workspace.Application.BuildHosts, app.BuildHosts) {
+		t.Fatalf("a process at the registries' wire polled %+v, %t, %v, want the build whole", cmd, took, err)
+	}
+
+	if err := p.Result("n1", "current", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the build answered %+v", res)
 	}
 }
