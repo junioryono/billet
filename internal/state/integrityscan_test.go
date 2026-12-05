@@ -60,7 +60,7 @@ func TestAScansBoundGrowsWithItsLedger(t *testing.T) {
 		{80 * coldScanRate, integrityScanFloor},
 		{80*coldScanRate + 1, 81 * time.Second},
 		{gib + gib/10, time.Duration((gib+gib/10+coldScanRate-1)/coldScanRate) * time.Second},
-		{math.MaxInt64, (math.MaxInt64 / time.Second) * time.Second},
+		{math.MaxInt64, (math.MaxInt64 / time.Second / 2) * time.Second},
 	} {
 		if got := integrityScanBound(c.size); got != c.want {
 			t.Errorf("a ledger of %d bytes is given %s, want %s", c.size, got, c.want)
@@ -69,6 +69,18 @@ func TestAScansBoundGrowsWithItsLedger(t *testing.T) {
 
 	if got := integrityScanBound(gib + gib/10); got <= integrityScanFloor {
 		t.Errorf("the 1.1 GiB ledger that failed on the fixed bound is given %s, not more than the floor", got)
+	}
+
+	// HELD TO THE MEASUREMENT, NOT TO ITSELF: the reference deployment's ledger, which
+	// took 174.0 s to integrity_check and 147.1 s to quick_check warm (2026-12-05), is
+	// given at least three times the slower, for a cold read on a busy host.
+	if got := integrityScanBound(1_169_920_000); got < 3*174*time.Second {
+		t.Errorf("the measured 1,169,920,000-byte ledger is given %s, less than three times its 174 s check", got)
+	}
+
+	// AND WHAT A CALLER ADDS TO THE LONGEST BOUND STILL HAS NOT PASSED.
+	if got := integrityScanBound(math.MaxInt64) + startupTimeout + 10*time.Minute; got <= 0 {
+		t.Errorf("the longest bound with a caller's additions overflowed to %s", got)
 	}
 
 	previous := time.Duration(0)
@@ -123,7 +135,6 @@ func TestAScansBoundReadsItsLedgerAndItsLog(t *testing.T) {
 	if got := (&sqliteBackend{path: db}).integrityScanBound(); got != 320*time.Second {
 		t.Errorf("the open gives its scan %s, want the 320s its size needs", got)
 	}
-
 }
 
 // NO STATE DIRECTORY NAMED IS NEVER THE WORKING DIRECTORY'S LEDGER: a host with no

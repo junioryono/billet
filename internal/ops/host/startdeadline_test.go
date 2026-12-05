@@ -73,7 +73,7 @@ func TestEveryServerStartIsWaitedForByItsLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if want := "candidateProbeDeadline+state.ScanBeyondFloorAt(h.serverStateDir())"; !strings.Contains(string(src), want) {
+	if want := "deadline += state.ScanBeyondFloorAt(h.serverStateDir())"; !strings.Contains(string(src), want) {
 		t.Errorf("hostupgrade.go does not give the candidate's probe its ledger's scan: want %s", want)
 	}
 }

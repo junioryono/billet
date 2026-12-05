@@ -2558,9 +2558,10 @@ func (h *ledgerHost) ProbeReady(ctx context.Context) error {
 }
 
 // serverStateDir is the directory the host's SQLite ledger is in, or "" on a host
-// with no control plane.
+// with no control plane or whose ledger is PostgreSQL's: a billet.db left in its
+// identity directory is no ledger anything scans.
 func (h *ledgerHost) serverStateDir() string {
-	if h.cfg == nil {
+	if h.cfg == nil || h.cfg.Server == nil || h.cfg.Server.LedgerBackend() == config.StatePostgres {
 		return ""
 	}
 
@@ -2895,7 +2896,13 @@ func (h *ledgerHost) runCandidate(ctx context.Context, args ...string) error {
 
 	// AND WHAT THE LEDGER'S SCAN IS GIVEN BEYOND ITS FLOOR, which grows with its
 	// size (#1553): the deadline was sized from the floor.
-	ctx, cancel := context.WithTimeout(ctx, candidateProbeDeadline+state.ScanBeyondFloorAt(h.serverStateDir()))
+	// A NODE'S PROBE OPENS NO LEDGER, and is given nothing for one.
+	deadline := candidateProbeDeadline
+	if what != "node" {
+		deadline += state.ScanBeyondFloorAt(h.serverStateDir())
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 
 	reader, writer, err := os.Pipe()
@@ -3012,7 +3019,7 @@ func (h *ledgerHost) runCandidate(ctx context.Context, args ...string) error {
 			"readiness line, and this one never did (exit: %v): %s", what, holdFlagName, err, out)
 	}
 
-	if err := judgeExit(ctx, what, err, out, ready); err != nil {
+	if err := judgeExit(ctx, what, deadline, err, out, ready); err != nil {
 		if stopErr != nil {
 			return fmt.Errorf("%w (and the stop signal answered: %w)", err, stopErr)
 		}
@@ -3061,14 +3068,16 @@ func awaitClosed(eof <-chan struct{}, within time.Duration) bool {
 // and the bound is a bound; then zero passes; then anything else is the candidate
 // refusing, a death by signal included. A stop this probe sent is answered by a
 // legacy candidate with a zero exit, so there is no signal it is right to forgive.
-func judgeExit(ctx context.Context, what string, err error, out *probeOutput, ready bool) error {
+func judgeExit(ctx context.Context, what string, deadline time.Duration, err error, out *probeOutput,
+	ready bool,
+) error {
 	switch {
 	case errors.Is(ctx.Err(), context.DeadlineExceeded) && ready:
 		return fmt.Errorf("%s: reported ready but neither exited nor stopped within %s: %s",
-			what, candidateProbeDeadline, out)
+			what, deadline, out)
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return fmt.Errorf("%s: neither ready nor finished within %s: %s",
-			what, candidateProbeDeadline, out)
+			what, deadline, out)
 	case ctx.Err() != nil:
 		return fmt.Errorf("%s: interrupted: %w", what, ctx.Err())
 	case err == nil:

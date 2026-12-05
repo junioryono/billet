@@ -236,14 +236,15 @@ func integrityScanBound(size int64) time.Duration {
 		return integrityScanFloor
 	}
 
-	// IN WHOLE SECONDS, rounded up, and held at the longest Duration there is, so no
-	// size overflows into a bound that has already passed.
+	// IN WHOLE SECONDS, rounded up, and held at half the longest Duration there is,
+	// so no size, nor what a caller adds to its bound, overflows into one that has
+	// already passed.
 	secs := size / coldScanRate
 	if size%coldScanRate != 0 {
 		secs++
 	}
 
-	if longest := int64(math.MaxInt64 / time.Second); secs > longest {
+	if longest := int64(math.MaxInt64/time.Second) / 2; secs > longest {
 		secs = longest
 	}
 
@@ -251,15 +252,17 @@ func integrityScanBound(size int64) time.Duration {
 }
 
 // ledgerSize is what an integrity scan of the ledger at path reads: the file and
-// its write-ahead log. A part that is not there is nothing to read; one that
-// cannot be stat'd is taken as nothing too, so its scan has the floor, since
-// the open that follows reads the same file and says why it cannot.
+// its write-ahead log, held at the largest size there is. A part that is not
+// there is nothing to read; one that cannot be stat'd is taken as nothing too,
+// so its scan has the floor, since the open that follows reads the same file and
+// says why it cannot. A caller that waits for another's open (StartupBoundAt) is
+// root or the ledger's own account, which may stat what it may open.
 func ledgerSize(path string) int64 {
 	var size int64
 
 	for _, part := range []string{path, path + "-wal"} {
 		if st, err := os.Stat(part); err == nil {
-			size += st.Size()
+			size = min(size, math.MaxInt64-st.Size()) + st.Size()
 		}
 	}
 
