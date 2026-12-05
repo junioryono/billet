@@ -85,6 +85,9 @@ type realWorkspaceStack struct {
 	golden   workspace.Golden
 	computes *[]string
 	volumes  *[]string
+	// provider is the stack's provider as its node runs it now, its host's record of each guest's
+	// network read through it.
+	provider *provider.Provider
 }
 
 func newRealWorkspaceStack(t *testing.T, env realWorkspaceHost, network *config.WorkspaceNetwork,
@@ -98,7 +101,7 @@ func newRealWorkspaceStack(t *testing.T, env realWorkspaceHost, network *config.
 		volumes  []string
 	)
 
-	r := &realWorkspaceStack{computes: &computes, volumes: &volumes}
+	r := &realWorkspaceStack{computes: &computes, volumes: &volumes, provider: &current}
 
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Minute)

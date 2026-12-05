@@ -859,6 +859,11 @@ func (s *CacheService) releaseCASVolume(
 		journal = &publishJournal{}
 		hv.Journal = journal
 	}
+	// ITS CANDIDATE GOES WITH IT, unless a publication of it is unsettled: held on the
+	// session once the abandonment is recorded, for the session's cleanup to give back
+	// after every writer is released; and held by a pass that finds the abandonment
+	// recorded and the name still there.
+	giveBack := func() { s.holdName(session, hv.Volume.Key, &journal.CandidateName, journal.Unsettled) }
 	abandon := func(reason string) (bool, error) {
 		journal.Phase, journal.Reason = phaseAbandoned, reason
 		s.log.Info("a cache publication was abandoned; the writes are discarded",
@@ -866,6 +871,8 @@ func (s *CacheService) releaseCASVolume(
 		if err := s.persistSession(session); err != nil {
 			return false, err
 		}
+
+		giveBack()
 
 		return s.discardCASVolumes(ctx, session, hv, true)
 	}
@@ -878,6 +885,8 @@ func (s *CacheService) releaseCASVolume(
 
 		return s.discardCASVolumes(ctx, session, hv, true)
 	case phaseAbandoned:
+		giveBack()
+
 		return s.discardCASVolumes(ctx, session, hv, true)
 	case "":
 	default:
@@ -1006,7 +1015,14 @@ func (s *CacheService) mergeCASVolume(
 		if !s.sessionKindAllowed(ctx, session, hv.Kind) {
 			return release(errors.New("the cache was disabled before its publication"))
 		}
-		err := s.store.PublishCAS(ctx, key, current, candidate, lease, fence)
+		// UNSETTLED BEFORE THE CALL, so a crash in it leaves a candidate no abandonment
+		// gives back, and settled by an answer that says it did not land.
+		was, err := unsettle(&hv.Journal.Unsettled, func() error { return s.persistSession(session) })
+		if err != nil {
+			return release(err)
+		}
+		err = s.store.PublishCAS(ctx, key, current, candidate, lease, fence)
+		settle(&hv.Journal.Unsettled, was, err)
 		s.countedPublish(session.instance, err)
 		if err != nil {
 			return release(fmt.Errorf("publish: %w", err))
@@ -1017,7 +1033,7 @@ func (s *CacheService) mergeCASVolume(
 
 	// snapshot is one step of the publication, counted as every other is.
 	snapshot := func(volume storecontract.Volume) (storecontract.Candidate, error) {
-		candidate, err := s.store.Snapshot(ctx, volume)
+		candidate, err := s.snapshotNamed(ctx, session, volume, &hv.Journal.CandidateName, &hv.Journal.Unsettled)
 		s.countedPublication(session.instance, "a cache snapshot", err)
 
 		return candidate, err

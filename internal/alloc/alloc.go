@@ -224,6 +224,9 @@ type Allocator struct {
 	// its own public address (server.workspaces.network.egress.require_own_address, #1437);
 	// see WithOwnAddressRequired.
 	requireOwnAddress bool
+	// browserSites are the sites a browser session is placed at (WithBrowserSites), nil for every
+	// site.
+	browserSites []string
 
 	// now is injectable so expiry can be tested without sleeping.
 	now func() time.Time
@@ -258,6 +261,12 @@ func WithPlacement(p config.PlacementPolicy) Option {
 // say is placed none. A golden build and a browser session are placed as before.
 func WithOwnAddressRequired(require bool) Option {
 	return func(a *Allocator) { a.requireOwnAddress = require }
+}
+
+// WithBrowserSites places a browser session only on a host registered at one of sites
+// (server.browsers.sites); nil places one at any site.
+func WithBrowserSites(sites []string) Option {
+	return func(a *Allocator) { a.browserSites = slices.Clone(sites) }
 }
 
 // WithClock replaces the clock. Test-only in practice.

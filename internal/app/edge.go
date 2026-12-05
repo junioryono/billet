@@ -138,8 +138,11 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 		// WHAT A WORKSPACE'S CHECKOUT HOLDS, read over the same relay (#1039), so a removal
 		// without discard is refused or recorded on its guest's word.
 		workspaces.checkout = (&checkoutReader{computes: a, plane: plane}).read
-		// AND WHAT ITS CODING AGENT IS DOING, over the same relay (#1324), the guest's word.
-		workspaces.agent = newAgentReader(a, plane).read
+		// AND WHAT ITS CODING AGENT IS DOING, over the same relay (#1324), the guest's word; AND ITS
+		// OWNER'S START OF IT (#1462), whose accepted start the next read is fresh for.
+		agents := newAgentReader(a, plane)
+		workspaces.agent = agents.read
+		workspaces.agentStart = (&agentStarter{computes: a, plane: plane, forget: agents.forget}).start
 	}
 
 	// ATTACH IS SERVED WHETHER OR NOT A NODE WIRE IS: one that is not answers not offered,

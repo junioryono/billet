@@ -555,10 +555,12 @@ func TestAGoldensLevelIsAdmittedAndRecorded(t *testing.T) {
 	}
 }
 
-// A BUILD UNDER A FULL CEILING NAMES NO NETWORK EVERY WORKSPACE IS REFUSED (#1320): its tap is a
-// bridge guest's, which no deny list or host-network refusal reaches, so a prefix the deny list
-// or an internal range overlaps is refused at admission, and one apart from both is not.
-func TestABuildUnderAFullCeilingNamesNoRefusedNetwork(t *testing.T) {
+// A BUILD NAMES NO NETWORK EVERY WORKSPACE IS REFUSED (#1320, #1513): its tap is a bridge
+// guest's, which no deny list or host-network refusal reaches, so at every level a prefix the
+// deny list overlaps is refused, under a full ceiling one an internal range overlaps too, and one
+// apart from both is not. Under a limited ceiling an internal prefix is the operator's list's to
+// allow, a build's own refusals being #1454's.
+func TestABuildNamesNoRefusedNetwork(t *testing.T) {
 	t.Parallel()
 
 	full := workspace.Network{Level: config.EgressFull}
@@ -578,9 +580,16 @@ func TestABuildUnderAFullCeilingNamesNoRefusedNetwork(t *testing.T) {
 		t.Errorf("a build naming nothing refused answered %v", err)
 	}
 
-	// UNDER A LIMITED CEILING its list is held entry by entry to the operator's, as before.
-	if err := buildWithinRefusals([]string{"203.0.113.0/24"}, workspace.Network{Level: config.EgressLimited},
-		deny); err != nil {
-		t.Errorf("a build under a limited ceiling answered %v, want it left to its ceiling's list", err)
+	limited := workspace.Network{Level: config.EgressLimited}
+
+	// UNDER A LIMITED CEILING the deny list holds as well: its list may allow a network the deny
+	// list carves a host out of.
+	if err := buildWithinRefusals([]string{"203.0.113.0/24"}, limited, deny); err == nil ||
+		!strings.Contains(err.Error(), "overlaps 203.0.113.7/32") {
+		t.Errorf("a denied host inside a limited ceiling's network answered %v, want it refused", err)
+	}
+
+	if err := buildWithinRefusals([]string{"198.51.100.0/24", "10.9.0.0/16"}, limited, deny); err != nil {
+		t.Errorf("a limited build naming nothing denied answered %v, want it left to its ceiling's list", err)
 	}
 }

@@ -131,8 +131,9 @@ func TestAListedGuestsUnreadableQueryIsRefusedAndNeverForwarded(t *testing.T) {
 	}
 
 	rec := f.rec.freeze(counts{})
-	if rec.RefusedQueries != 1 || len(rec.Refused) != 0 {
-		t.Fatalf("record = %+v: it should count, and name nothing it could not read", rec)
+	if rec.RefusedQueries != 1 || len(rec.Refused) != 0 || !rec.Incomplete {
+		t.Fatalf("record = %+v: it should count, name nothing it could not read, and say its names are a lower "+
+			"bound", rec)
 	}
 }
 

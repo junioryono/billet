@@ -34,6 +34,9 @@ type edgeWorkspaces struct {
 	// agent reads what a running workspace's coding agent is doing, as its guest reports it
 	// (#1324); nil is a control plane that serves no node wire to ask through.
 	agent func(ctx context.Context, ws workspace.Workspace) api.AgentState
+	// agentStart asks a running workspace's guest for its owner's start of its agent (#1462),
+	// its owner already proved; nil is a control plane that serves no node wire.
+	agentStart func(ctx context.Context, ws workspace.Workspace, restart bool) (string, error)
 }
 
 var (
