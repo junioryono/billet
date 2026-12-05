@@ -141,6 +141,9 @@ const (
 	PermissionDefault PermissionMode = "default"
 	// PermissionAcceptEdits accepts the agent's edits and asks for the rest.
 	PermissionAcceptEdits PermissionMode = "acceptEdits"
+	// PermissionAuto runs what Claude Code's own classifier judges safe and blocks the rest,
+	// asking nobody: the mode an unattended run works in.
+	PermissionAuto PermissionMode = "auto"
 	// PermissionBypass asks for nothing.
 	PermissionBypass PermissionMode = "bypassPermissions"
 )
@@ -171,7 +174,7 @@ var closed = struct {
 		ReasonStartTimeout, ReasonWorkspaceFailed, ReasonAgentNotStarted, ReasonScheduleDeleted,
 		ReasonSchedulePaused, ReasonGoldenNetwork},
 	policies: []EndPolicy{EndDestroy, EndKeepHours, EndKeep},
-	modes:    []PermissionMode{PermissionDefault, PermissionAcceptEdits, PermissionBypass},
+	modes:    []PermissionMode{PermissionDefault, PermissionAcceptEdits, PermissionAuto, PermissionBypass},
 	agents:   []Agent{AgentClaudeCode},
 }
 

@@ -123,7 +123,7 @@ const maxAgentPrompt = 8 << 10
 
 // The permission modes a scheduled run may name, Claude Code's own words; none is its
 // default, and is never passed.
-var agentPermissionModes = []string{"acceptEdits", "bypassPermissions"}
+var agentPermissionModes = []string{"acceptEdits", "auto", "bypassPermissions"}
 
 // defaultAgentAttempt is where the agent's start records the attempt that runs now, root's
 // alone, which the state service answers for.
@@ -147,7 +147,7 @@ func (c agentStartConfig) check() error {
 	case len(c.prompt) > maxAgentPrompt || !utf8.ValidString(c.prompt) || strings.ContainsRune(c.prompt, 0):
 		return fmt.Errorf("a prompt is UTF-8 of at most %d bytes with no NUL", maxAgentPrompt)
 	case c.permissionMode != "" && (c.prompt == "" || !slices.Contains(agentPermissionModes, c.permissionMode)):
-		return errors.New("a permission mode is acceptEdits or bypassPermissions, beside a prompt")
+		return errors.New("a permission mode is acceptEdits, auto or bypassPermissions, beside a prompt")
 	}
 
 	if st, err := os.Stat(c.checkout); err != nil || !st.IsDir() {

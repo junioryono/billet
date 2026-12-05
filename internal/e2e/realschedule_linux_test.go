@@ -14,6 +14,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -311,6 +313,69 @@ func endMinted(t *testing.T, ctx context.Context, m mintedTokens, number int, br
 	ask(http.MethodDelete, "/installation/token", nil)
 }
 
+// paneKinds are what an agent's pane may show, in Claude Code 2.1.331's own words (measured
+// 2026-12-05 on the shared host with a dummy key): each is logged as a count of lines, never
+// as text, since a pane may show a sign-in's account or a session's link.
+var paneKinds = []struct {
+	name string
+	re   *regexp.Regexp
+}{
+	{"bypass-dialog", regexp.MustCompile(`(?i)running in bypass permissions mode|yes, i accept`)},
+	{"trust-dialog", regexp.MustCompile(`(?i)trust this folder|do you trust`)},
+	{"api-key-dialog", regexp.MustCompile(`(?i)use this api key`)},
+	{"sign-in", regexp.MustCompile(`(?i)select login method|not logged in|run /login`)},
+	{"auto-mode-on", regexp.MustCompile(`(?i)auto mode on`)},
+	{"manual-mode-on", regexp.MustCompile(`(?i)manual mode on`)},
+	{"bypass-mode-on", regexp.MustCompile(`(?i)bypass permissions on`)},
+	{"switched-to-manual", regexp.MustCompile(`(?i)switched to manual`)},
+	{"blocked-or-denied", regexp.MustCompile(`(?i)\bblocked\b|\bdenied\b`)},
+	{"error", regexp.MustCompile(`(?i)\berror\b|failed`)},
+}
+
+// capturePane keeps the agent's pane whole in a file of its own under BILLET_TEST_PANE_DIR,
+// 0600 on the host and never in the log, and logs which paneKinds it shows and whether it shows
+// the run's nonce. It answers whether it shows bypassPermissions' dialog.
+func capturePane(t *testing.T, sh *homeShell, label, nonce string) bool {
+	t.Helper()
+
+	out, status, err := sh.runErr(agentTmux + "capture-pane -p -t " + agentPane + " -S -300")
+	if err != nil {
+		t.Logf("MEASURED: the agent's pane (%s) was not captured", label)
+
+		return false
+	}
+
+	if dir := os.Getenv("BILLET_TEST_PANE_DIR"); dir != "" {
+		if err := os.WriteFile(filepath.Join(dir, "pane-"+label+".txt"), []byte(out), 0o600); err != nil {
+			t.Logf("the agent's pane (%s) was not kept: %v", label, err)
+		}
+	}
+
+	var kinds []string
+
+	bypass := false
+
+	for _, k := range paneKinds {
+		n := 0
+
+		for line := range strings.SplitSeq(out, "\n") {
+			if k.re.MatchString(line) {
+				n++
+			}
+		}
+
+		if n > 0 {
+			kinds = append(kinds, k.name+"="+strconv.Itoa(n))
+			bypass = bypass || k.name == "bypass-dialog"
+		}
+	}
+
+	t.Logf("MEASURED: the agent's pane (%s, status %s): %s; the run's nonce shown: %t", label, status,
+		strings.Join(kinds, " "), strings.Contains(out, nonce))
+
+	return bypass
+}
+
 // A SCHEDULED RUN OPENS A PULL REQUEST, ON A REAL FIRECRACKER HOST, A REAL CEPHFS HOME AND A
 // REAL REPOSITORY (#1321's done-when): the owner signs their home into claude.ai once, in a
 // workspace of their own, through BILLET_TEST_LOGIN_HOLD; a schedule of theirs is fired; the
@@ -319,9 +384,9 @@ func endMinted(t *testing.T, ctx context.Context, m mintedTokens, number int, br
 // conversation begins, with nobody at its terminal. The run ends on the agent's own finish,
 // records the branch and the pull request GitHub says has it as its head, and asks its
 // workspace's guarded removal. On the way it records what the real agent does with the
-// prompt beside --remote-control and --session-id, whether its first start in a checkout
-// stops at a trust dialog, and how it opened the pull request. At its end the pull request
-// is closed, its branch deleted, and the agent signed out.
+// prompt beside --remote-control and --session-id, what its pane shows (classified in the log,
+// kept whole only in BILLET_TEST_PANE_DIR on the host), and how it opened the pull request. At
+// its end the pull request is closed, its branch deleted, and the agent signed out.
 //
 // It skips without BILLET_TEST_LOGIN_HOLD and the test organisation's workspaces App, as
 // well as wherever the homes test does.
@@ -584,7 +649,8 @@ func TestRealFirecrackerAScheduledRunOpensAPullRequest(t *testing.T) {
 		t.Fatalf("the owner's home is not signed in after the hold; a scheduled run's agent could not start")
 	}
 
-	// THE SCHEDULE, in bypassPermissions so its agent works with nobody to approve it.
+	// THE SCHEDULE, in auto so its agent works with nobody to approve it, and never stops at
+	// bypassPermissions' one-time dialog (measured 2026-12-05, Claude Code 2.1.331).
 	branch = "billet/" + nonce
 	prompt := fmt.Sprintf("In this repository: create a branch named %s, add a file named %s.md whose only "+
 		"line is %s, commit it, push the branch to origin, and open a pull request from it into the default "+
@@ -595,7 +661,7 @@ func TestRealFirecrackerAScheduledRunOpensAPullRequest(t *testing.T) {
 	sched, err := s.alloc.CreateSchedule(t.Context(), alloc.ScheduleRequest{
 		Owner: live.Writer, Organisation: live.Organisation, OwnerID: owner.User, OrganisationID: owner.Organisation,
 		Repository: live.Repository, RepositoryID: owner.Repository, Name: "nightly", Prompt: prompt,
-		Agent: schedule.AgentClaudeCode, PermissionMode: schedule.PermissionBypass, TimeLimit: 20 * time.Minute,
+		Agent: schedule.AgentClaudeCode, PermissionMode: schedule.PermissionAuto, TimeLimit: 20 * time.Minute,
 		End:      schedule.EndDestroy,
 		Rule:     schedule.Rule{Interval: 1, Unit: schedule.UnitDay, Days: schedule.AllDays, At: 9 * 60},
 		Timezone: "UTC", CreatedBy: live.Writer,
@@ -633,6 +699,7 @@ func TestRealFirecrackerAScheduledRunOpensAPullRequest(t *testing.T) {
 	given[started.ComputeID] = homeOwner
 
 	shRun := openHomeShell(t, s.provider, provider.InstanceName(started.ComputeID))
+	enteredAt := time.Now()
 
 	// WHAT THE REAL AGENT WAS STARTED WITH, judged in the guest from its one process's command
 	// line, which never leaves it: the prompt last after "--", the mode, the conversation.
@@ -646,18 +713,21 @@ func TestRealFirecrackerAScheduledRunOpensAPullRequest(t *testing.T) {
 		"\"$(grep -A1 -x -- --permission-mode /tmp/argv | tail -n 1)\"; rm -f /tmp/argv; }")
 	t.Logf("MEASURED: the scheduled agent's command line (%s): %s", status, argv)
 
-	// WHETHER ITS FIRST START STOPPED AT A TRUST DIALOG, read from its pane a moment in.
+	// WHAT ITS PANE SHOWS a moment in: a dialog its start stopped at says so at once.
 	time.Sleep(20 * time.Second)
 
-	trust, _ := shRun.run(t, agentTmux+"capture-pane -p -t "+agentPane+" -S -60 | grep -ciE "+
-		"'trust (this|the) (folder|files)|do you trust' || true")
-	t.Logf("MEASURED: lines of a trust dialog in the agent's pane 20s after its start: %s", trust)
+	if capturePane(t, shRun, "20s", nonce) {
+		t.Fatal("the scheduled agent stopped at Claude Code's bypassPermissions dialog")
+	}
 
 	gh, _ := shRun.run(t, "sudo -u runner timeout 20 gh auth status </dev/null >/dev/null 2>&1 && echo signed-in || "+
 		"echo not-signed-in")
 	t.Logf("MEASURED: the GitHub CLI in the run's guest, before the agent sets anything: %s", gh)
 
 	var ended schedule.Run
+
+	// ITS PANE KEPT EVERY TWO MINUTES WHILE IT RUNS, so a stuck agent always says why.
+	captured := time.Now()
 
 	waitUntilWithin(t, 25*time.Minute, "the scheduled run to end", func() bool {
 		got, err := s.alloc.ScheduleRun(t.Context(), run.ID)
@@ -666,6 +736,14 @@ func TestRealFirecrackerAScheduledRunOpensAPullRequest(t *testing.T) {
 		}
 
 		ended = got
+
+		if got.State == schedule.RunRunning && time.Since(captured) >= 2*time.Minute {
+			captured = time.Now()
+
+			if capturePane(t, shRun, "t"+strconv.Itoa(int(time.Since(enteredAt).Minutes()))+"m", nonce) {
+				t.Fatal("the scheduled agent stopped at Claude Code's bypassPermissions dialog")
+			}
+		}
 
 		return got.State == schedule.RunEnded
 	})

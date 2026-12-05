@@ -1524,6 +1524,7 @@ const MaxAgentPrompt = 8 << 10
 // Claude Code's default, which a launch never names.
 const (
 	AgentAcceptEdits = "acceptEdits"
+	AgentAuto        = "auto"
 	AgentBypass      = "bypassPermissions"
 )
 
@@ -1544,8 +1545,8 @@ func CheckAgentTask(conversation string, resume bool, prompt, mode string) error
 			len(prompt))
 	case !utf8.ValidString(prompt) || strings.ContainsRune(prompt, 0):
 		return errors.New("nodeapi: an agent's prompt is UTF-8 with no NUL")
-	case mode != "" && mode != AgentAcceptEdits && mode != AgentBypass:
-		return errors.New("nodeapi: an agent's permission mode is acceptEdits or bypassPermissions, or none")
+	case mode != "" && mode != AgentAcceptEdits && mode != AgentAuto && mode != AgentBypass:
+		return errors.New("nodeapi: an agent's permission mode is acceptEdits, auto or bypassPermissions, or none")
 	}
 
 	return nil

@@ -808,7 +808,7 @@ func checkSchedule(s *schedule.Schedule) error {
 	case !s.Agent.Known():
 		return fmt.Errorf("a schedule starts claude-code, not %q", boundDetail(string(s.Agent)))
 	case !s.PermissionMode.Known():
-		return fmt.Errorf("a schedule's permission mode is default, acceptEdits or bypassPermissions, not %q",
+		return fmt.Errorf("a schedule's permission mode is default, acceptEdits, auto or bypassPermissions, not %q",
 			boundDetail(string(s.PermissionMode)))
 	case strings.TrimSpace(s.CreatedBy) == "":
 		return errors.New("a schedule names who made it")
