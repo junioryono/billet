@@ -826,14 +826,7 @@ func NodeContribution(cfg *config.Config) (config.Contribution, error) {
 	// A FIRECRACKER HOST OF A MEASURED NESTED TYPE HOLDS BACK ITS OWN SHARE, as its DMI
 	// names the type (#1030). A type never probed, a host that is not EC2's, or a reading
 	// that could not tell holds back nothing, as before: `billet check` says which.
-	var host config.HostType
-	if cfg.Node.Provider == config.ProviderFirecracker {
-		if answer := readHostType(); answer.Kind == hosttype.EC2 {
-			host, _ = config.ProbedNestedType(answer.Type)
-		}
-	}
-
-	contribution := cfg.Node.ContributionOn(vcpu, memory, host)
+	contribution := cfg.Node.ContributionOn(vcpu, memory, ProbedHostType(cfg.Node.Provider, readHostType))
 	if err := contribution.Offered(); err != nil {
 		return config.Contribution{}, err
 	}

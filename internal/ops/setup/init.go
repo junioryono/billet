@@ -13,10 +13,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/deploymentid"
-	"github.com/junioryono/billet/internal/hosttype"
 	"github.com/junioryono/billet/internal/initconfig"
 	"github.com/junioryono/billet/internal/state"
 
@@ -762,11 +762,7 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 		// A FIRECRACKER HOST OF A PROBED EC2 TYPE IS GIVEN WHAT ITS HOST WAS MEASURED TO
 		// HOLD (#1030), in place of the nominal headroom, so the node's config, its own
 		// detection and the pool's sizing say the same of it.
-		if kind == config.ProviderFirecracker {
-			if answer := readHostType(); answer.Kind == hosttype.EC2 {
-				params.HostType, _ = config.ProbedNestedType(answer.Type)
-			}
-		}
+		params.HostType = app.ProbedHostType(kind, readHostType)
 		report = func() {
 			source := "you declared  "
 			if measured {

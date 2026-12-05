@@ -8,6 +8,25 @@ import (
 	"github.com/junioryono/billet/internal/hosttype"
 )
 
+// ProbedHostType is the probed nested EC2 type a Firecracker node's host is, as read
+// says, whose measured share its contribution and `billet init`'s ceiling hold back
+// (#1030), and the zero value for any other provider, a host that is not EC2's, a type
+// no probe measured, or a reading that could not tell. One rule for both readers, so
+// init's ceiling and the node's own detection never disagree; each passes its own read
+// for its tests.
+func ProbedHostType(provider config.ProviderKind, read func() hosttype.Answer) config.HostType {
+	if provider != config.ProviderFirecracker {
+		return config.HostType{}
+	}
+	answer := read()
+	if answer.Kind != hosttype.EC2 {
+		return config.HostType{}
+	}
+	h, _ := config.ProbedNestedType(answer.Type)
+
+	return h
+}
+
 // NodeHostTypeLine is what `billet check` says of a Firecracker node's EC2 type (#1030):
 // a probed nested type and what it holds back, a bare-metal type, or a warning for a
 // nested type no probe measured, or one whose reading could not tell. A node that is not
