@@ -585,6 +585,13 @@ func DataKeyFor(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, doma
 			"never here")
 	}
 
+	// AN APPLICATION'S WEBHOOK'S DATA KEY IS MADE ONLY WHILE ITS APPLICATION STANDS (#1028),
+	// by the webhook's own path (webhookDataKey), so a removed application never has one
+	// again.
+	if domain == sealing.DomainApplicationWebhooks {
+		return alloc.DataKey{}, errors.New("an application's webhook data key is made with its webhook, never here")
+	}
+
 	for range prepareAttempts {
 		dk, err := a.ExistingDataKey(ctx, string(domain), owner)
 		if err == nil || !errors.Is(err, alloc.ErrNoDataKey) {
@@ -814,13 +821,16 @@ func CompareSealingKeys(keys []alloc.SealingKey, identityDir, deployment string,
 }
 
 // ProbeRemoteSealingKeys asks KMS whether this host can use each key the report says
-// is held there, a key retired included, and records its answer: what `key status`
-// and `billet check` say of a key no file holds.
+// is held there that values wait on (WaitedOn), and records its answer: what `key
+// status` and `billet check` say of a key no file holds. A key retired that wraps
+// nothing is left unasked (Probed false): no value waits on it, its retirement told the
+// operator it may be destroyed, and `billet init iam --control-plane-sealing` grants
+// nothing on it, so asking it would only report a key nobody needs as could-not-tell.
 func ProbeRemoteSealingKeys(ctx context.Context, deployment string, r *SealingKeysReport) {
 	service := kmsKeyService()
 
 	for i := range r.Keys {
-		if k := &r.Keys[i]; k.Remote {
+		if k := &r.Keys[i]; k.Remote && WaitedOn(k.Key) {
 			k.Held, k.Probed = probeKMSKey(ctx, service, k.Key.Ref, deployment, k.Key.ID), true
 		}
 	}

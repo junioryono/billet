@@ -17,6 +17,7 @@ import (
 	_ "embed"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -62,8 +63,10 @@ type Route struct {
 	Withheld []string
 	// Status is the success's status, 200 when zero.
 	Status int
-	// Request, when set, is a value of the type the route's JSON body is.
-	Request any
+	// Request, when set, is a value of the type the route's JSON body is, and RequestOptional says
+	// the route also takes none at all.
+	Request         any
+	RequestOptional bool
 	// ApplicationKey says the route is an application's, reached only with its key:
 	// a person's session or token is refused there, so the document offers only the
 	// applicationKey scheme.
@@ -122,6 +125,14 @@ func baseRoutes() []Route {
 			Response: WorkspaceResponse{}, PathParameter: "id", Status: http.StatusAccepted,
 			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented,
 				http.StatusTooManyRequests}},
+		{Method: http.MethodPost, Pattern: "/api/v1/workspaces/{id}/agent/start", OperationID: "startWorkspaceAgent",
+			Summary: "Start the coding agent of one of the caller's running workspaces, or one shared with them as " +
+				"a collaborator, again on its conversation; with restart, end a running one's session first. Its " +
+				"guest carries it out after this answer, and the workspace's agent shows what became of it",
+			Response: StartAgentResponse{}, PathParameter: "id", Status: http.StatusAccepted,
+			Request: StartAgentRequest{}, RequestOptional: true, Refusals: []int{http.StatusBadRequest, http.StatusForbidden,
+				http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented, http.StatusTooManyRequests,
+				http.StatusServiceUnavailable}},
 		{Method: http.MethodPut, Pattern: "/api/v1/workspaces/{id}/shares", OperationID: "shareWorkspace",
 			Summary: "Share one of the caller's workspaces with a person, or with everyone who may write its " +
 				"repository, as viewer or collaborator; a collaborator drives its agent on the caller's sign-in",
@@ -215,7 +226,9 @@ func baseRoutes() []Route {
 }
 
 // Routes is every route of the API.
-func Routes() []Route { return append(append(baseRoutes(), browserRoutes()...), contextRoutes()...) }
+func Routes() []Route {
+	return slices.Concat(baseRoutes(), browserRoutes(), contextRoutes(), eventRoutes())
+}
 
 // API serves the routes.
 type API struct {
@@ -233,7 +246,10 @@ type API struct {
 	edgeOrigin string
 	// contexts is an application's browser contexts, nil where none are kept.
 	contexts Contexts
-	now      func() time.Time
+	// events is an application's events (#1028), nil where the edge takes no
+	// application's key.
+	events Events
+	now    func() time.Time
 	// cursors seals the list's cursors under a key this process drew.
 	cursors cipher.AEAD
 }
@@ -356,6 +372,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/fork", person(on(a.forkWorkspace)))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", person(on(a.requestWorkspace(ops.Suspend))))
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/resume", person(on(a.requestWorkspace(ops.Resume))))
+	mux.HandleFunc("POST /api/v1/workspaces/{id}/agent/start", person(on(a.startAgent)))
 	mux.HandleFunc("PUT /api/v1/workspaces/{id}/shares", person(on(a.shareWorkspace)))
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}/shares", person(on(a.unshareWorkspace)))
 	mux.HandleFunc("GET /api/v1/schedules", person(on(a.listSchedules)))
@@ -384,6 +401,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mux.HandleFunc("GET /api/v1/browser/contexts", on(a.contextRoute(a.findBrowserContext)))
 	mux.HandleFunc("GET /api/v1/browser/contexts/{id}", on(a.contextRoute(a.getBrowserContext)))
 	mux.HandleFunc("DELETE /api/v1/browser/contexts/{id}", on(a.contextRoute(a.deleteBrowserContext)))
+	mux.HandleFunc("GET /api/v1/events", on(a.listEvents))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		WriteError(w, http.StatusNotFound, CodeNotFound, apiwire.NoSuchRoute)
 	})

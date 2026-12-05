@@ -53,6 +53,20 @@ type ApplicationView struct {
 	// EmbedOriginsUnreadable says the ledger holds a list billet did not write.
 	EmbedOrigins           []string
 	EmbedOriginsUnreadable bool
+	// Webhook is where its events' deliveries stand (#1028), read only for a key that
+	// reads its events.
+	Webhook WebhookView
+}
+
+// WebhookView is an application's webhook as its application may see it: whether one is
+// set and how its deliveries stand, never its address or a secret.
+type WebhookView struct {
+	Configured      bool
+	Pending, Failed int64
+	// LastFailureAt and LastFailure are the most recent delivery given up on, and why in
+	// billet's own words; zero and empty for none.
+	LastFailureAt time.Time
+	LastFailure   string
 }
 
 // ApplicationResponse is the application a key belongs to, and that key: never
@@ -73,6 +87,24 @@ type ApplicationResponse struct {
 	// EmbedOriginsUnreadable says the ledger holds a list of embed origins billet did not
 	// write: the live view is framed nowhere until they are set again. Absent otherwise.
 	EmbedOriginsUnreadable bool `json:"embed_origins_unreadable,omitempty"`
+	// Webhook is where the application's events' deliveries stand (#1028), shown to a key
+	// that reads its events (events:read) and absent for any other: its operator sets the
+	// webhook, and its address and secrets are never shown here.
+	Webhook *ApplicationWebhookResponse `json:"webhook,omitempty"`
+}
+
+// ApplicationWebhookResponse is how an application's webhook's deliveries stand.
+type ApplicationWebhookResponse struct {
+	// Configured says its operator set a webhook.
+	Configured bool `json:"configured"`
+	// Pending is how many deliveries are still owed, and Failed how many of those kept
+	// (a week) were given up on after their tries or refused outright.
+	Pending int64 `json:"pending"`
+	Failed  int64 `json:"failed"`
+	// LastFailureAt and LastFailure are the most recent delivery given up on, RFC 3339, and
+	// why, in billet's own words; absent for none.
+	LastFailureAt string `json:"last_failure_at,omitempty"`
+	LastFailure   string `json:"last_failure,omitempty"`
 }
 
 // EmbedOriginsRequest replaces the application's embed origins whole.
@@ -201,6 +233,14 @@ func (a *API) application(w http.ResponseWriter, r *http.Request, g *webauth.Gra
 	out.EmbedOrigins, out.EmbedOriginsUnreadable = v.EmbedOrigins, v.EmbedOriginsUnreadable
 	if out.EmbedOrigins == nil {
 		out.EmbedOrigins = []string{}
+	}
+
+	if g.Permits(webauth.ScopeEventsRead) {
+		out.Webhook = &ApplicationWebhookResponse{Configured: v.Webhook.Configured, Pending: v.Webhook.Pending,
+			Failed: v.Webhook.Failed, LastFailure: v.Webhook.LastFailure}
+		if !v.Webhook.LastFailureAt.IsZero() {
+			out.Webhook.LastFailureAt = v.Webhook.LastFailureAt.UTC().Format(time.RFC3339)
+		}
 	}
 
 	WriteJSON(w, http.StatusOK, out)

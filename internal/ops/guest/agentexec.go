@@ -114,7 +114,7 @@ func agentExec(ctx context.Context, env cli.Env, args []string, run agentRun, ro
 // runAgent is agentRun on this process's own standard streams.
 func runAgent(env cli.Env) agentRun {
 	return func(ctx context.Context, argv, envv []string, stop <-chan os.Signal) (agentExit, error) {
-		return runAgentChild(ctx, argv, envv, env.Stdin, env.Stdout, env.Stderr, stop, stopGrace)
+		return runAgentChild(ctx, argv, envv, env.Stdin, env.Stdout, env.Stderr, stop, stopGrace, killGrace)
 	}
 }
 

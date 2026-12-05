@@ -26,6 +26,20 @@ type fakeEgressHost struct {
 	forgotten  []string
 	reconciled []map[string]bool
 	handedOver int
+	// refused is what Refused answers for every guest, refusedOK false for could-not-tell.
+	refused           []egress.Refused
+	refusedIncomplete bool
+	refusedOK         bool
+	refusedAsked      []string
+}
+
+func (f *fakeEgressHost) Refused(key string) ([]egress.Refused, bool, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.refusedAsked = append(f.refusedAsked, key)
+
+	return slices.Clone(f.refused), f.refusedIncomplete, f.refusedOK
 }
 
 func (f *fakeEgressHost) Take(key string) (egress.Record, bool) {

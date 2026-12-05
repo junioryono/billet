@@ -496,6 +496,26 @@ linters:
             - pkg: "os/exec"
               desc: "internal/browser is words a ledger writer imports, and runs no program (#1022)."
 
+        # AN APPLICATION'S EVENTS' WORDS ARE A LEAF (#1028). The ledger writer renders
+        # an event in the transaction that records it and the controller's delivery signs
+        # it (the API answers it in a mirror of its own, which the schema generator
+        # reads), so whatever this imported each would; the standard library only, and
+        # no network, since a ledger writer imports it.
+        appevent:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/appevent/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/appevent$
+          deny:
+            - pkg: "net"
+              desc: "internal/appevent is words a ledger writer imports, and reaches no network (#1028)."
+            - pkg: "net/http"
+              desc: "internal/appevent is words a ledger writer imports, and reaches no network (#1028)."
+            - pkg: "os/exec"
+              desc: "internal/appevent is words a ledger writer imports, and runs no program (#1028)."
+
         # A WORKSPACE SECRET'S WORDS AND RULES ARE A LEAF (#1008). The ledger writer
         # checks a declaration by them, and the guest checks a delivery by the same
         # ones, so whatever this imported both would; the standard library only.

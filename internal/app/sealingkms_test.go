@@ -965,3 +965,48 @@ func TestAReportCarriesDanglingIDs(t *testing.T) {
 		t.Errorf("ReadSealingKeys: dangling %v, %v", report.Dangling, err)
 	}
 }
+
+// A KEY IN KMS NO VALUE WAITS ON IS NEVER ASKED (#1060): a key retired once it wraps
+// nothing is left out of the control plane's grant, and its retirement told the operator
+// it may be destroyed, so asking it would report a key nobody needs as could-not-tell, or
+// as refused. Every key values wait on is asked: the current one though it wraps nothing
+// yet, a retired one a data key still names, and one whose use was not read.
+func TestAProbeAsksOnlyTheKeysInKMSValuesWaitOn(t *testing.T) {
+	f := withFakeKMS(t)
+
+	idle := strings.Replace(kmsKeyARN, "1234abcd", "dddddddd", 1)
+	f.unusable[idle] = true
+
+	keys := []alloc.SealingKey{
+		{ID: strings.Repeat("a", 32), Provider: alloc.SealingAWSKMS, Ref: kmsKeyARN, State: alloc.SealingKeyCurrent,
+			UseKnown: true},
+		{ID: strings.Repeat("b", 32), Provider: alloc.SealingAWSKMS, Ref: idle, State: alloc.SealingKeyRetired,
+			UseKnown: true},
+		{ID: strings.Repeat("c", 32), Provider: alloc.SealingAWSKMS, Ref: kmsKeyARN, State: alloc.SealingKeyRetired,
+			Wraps: 1, UseKnown: true},
+		{ID: strings.Repeat("e", 32), Provider: alloc.SealingAWSKMS, Ref: kmsKeyARN, State: alloc.SealingKeyRetired},
+	}
+
+	report := SealingKeysReport{}
+	for _, k := range keys {
+		report.Keys = append(report.Keys, SealingKeyFile{Key: k, Remote: true})
+	}
+
+	ProbeRemoteSealingKeys(t.Context(), kmsDeployment, &report)
+
+	for _, k := range report.Keys {
+		waited := k.Key.ID != strings.Repeat("b", 32)
+
+		switch {
+		case waited && (!k.Probed || k.Held != nil):
+			t.Errorf("key %s (%s, wraps %d, use read %v) values wait on: probed %v, %v", k.Key.ID, k.Key.State,
+				k.Key.Wraps, k.Key.UseKnown, k.Probed, k.Held)
+		case !waited && (k.Probed || k.Held != nil):
+			t.Errorf("a retired key that wraps nothing was asked: probed %v, %v", k.Probed, k.Held)
+		}
+	}
+
+	if missing := report.Missing(); len(missing) != 0 {
+		t.Errorf("a key nobody needs is reported missing: %+v", missing)
+	}
+}

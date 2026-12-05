@@ -1,0 +1,63 @@
+RegisterRequest.version int
+RegisterRequest.min_version int
+RegisterRequest.release string
+RegisterRequest.installed_digest tag omitempty
+RegisterRequest.installed_digest string
+RegisterRequest.node string
+RegisterRequest.provider string
+RegisterRequest.guest_os tag omitempty
+RegisterRequest.guest_os slice
+RegisterRequest.guest_os[] string
+RegisterRequest.architectures tag omitempty
+RegisterRequest.architectures slice
+RegisterRequest.architectures[] string
+RegisterRequest.memory_guard tag omitempty
+RegisterRequest.memory_guard pointer
+RegisterRequest.memory_guard.min_available_bytes int64
+RegisterRequest.memory_guard.max_full_pressure float64
+RegisterRequest.site tag omitempty
+RegisterRequest.site string
+RegisterRequest.site_store tag omitempty
+RegisterRequest.site_store string
+RegisterRequest.vcpu int
+RegisterRequest.memory int64
+RegisterRequest.ec2_shapes tag omitempty
+RegisterRequest.ec2_shapes slice
+RegisterRequest.ec2_shapes[].type string
+RegisterRequest.ec2_shapes[].vcpu int
+RegisterRequest.ec2_shapes[].memory int64
+RegisterRequest.ec2_shapes[].price_usd_per_hour int64
+RegisterRequest.ec2_shapes[].arch tag omitempty
+RegisterRequest.ec2_shapes[].arch string
+RegisterRequest.codebuild_fleet tag omitempty
+RegisterRequest.codebuild_fleet string
+RegisterRequest.codebuild_jit_parameter_path tag omitempty
+RegisterRequest.codebuild_jit_parameter_path string
+RegisterRequest.codebuild_region tag omitempty
+RegisterRequest.codebuild_region string
+RegisterRequest.instances tag omitempty
+RegisterRequest.instances slice
+RegisterRequest.instances[] string
+RegisterRequest.inventory_known tag omitempty
+RegisterRequest.inventory_known bool
+RegisterRequest.workspaces tag omitempty
+RegisterRequest.workspaces pointer
+RegisterRequest.workspaces.runs tag omitempty
+RegisterRequest.workspaces.runs bool
+RegisterRequest.workspaces.builds tag omitempty
+RegisterRequest.workspaces.builds bool
+RegisterRequest.workspaces.store tag omitempty
+RegisterRequest.workspaces.store string
+RegisterRequest.workspaces.suspends tag omitempty
+RegisterRequest.workspaces.suspends bool
+RegisterRequest.workspaces.forks tag omitempty
+RegisterRequest.workspaces.forks bool
+RegisterRequest.workspaces.browsers tag omitempty
+RegisterRequest.workspaces.browsers bool
+RegisterRequest.workspaces.homes tag omitempty
+RegisterRequest.workspaces.homes slice
+RegisterRequest.workspaces.homes[].kind string
+RegisterRequest.workspaces.own_address tag omitempty
+RegisterRequest.workspaces.own_address string
+RegisterRequest.deployment string
+RegisterRequest.incarnation string

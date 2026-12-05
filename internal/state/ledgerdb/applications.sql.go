@@ -372,7 +372,7 @@ func (q *Queries) ListApplicationKeysEndedSince(ctx context.Context, arg ListApp
 
 const listApplications = `-- name: ListApplications :many
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
-       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins
+       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins, event_seq
   FROM applications
  WHERE CASE WHEN removed_at = '' THEN 0 ELSE 1 END > CAST($1 AS BIGINT)
     OR (CASE WHEN removed_at = '' THEN 0 ELSE 1 END = CAST($1 AS BIGINT)
@@ -422,6 +422,7 @@ func (q *Queries) ListApplications(ctx context.Context, arg ListApplicationsPara
 			&i.RemovedAt,
 			&i.RemovedBy,
 			&i.EmbedOrigins,
+			&i.EventSeq,
 		); err != nil {
 			return nil, err
 		}
@@ -473,7 +474,7 @@ func (q *Queries) ListStandingApplicationKeysNamed(ctx context.Context, prefix s
 
 const readApplication = `-- name: ReadApplication :one
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
-       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins
+       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins, event_seq
   FROM applications
  WHERE application_id = $1
 `
@@ -496,6 +497,7 @@ func (q *Queries) ReadApplication(ctx context.Context, applicationID string) (Ap
 		&i.RemovedAt,
 		&i.RemovedBy,
 		&i.EmbedOrigins,
+		&i.EventSeq,
 	)
 	return i, err
 }
@@ -708,7 +710,7 @@ func (q *Queries) ReadBrowserSessionEmbedOrigins(ctx context.Context, sessionID 
 
 const readStandingApplicationNamed = `-- name: ReadStandingApplicationNamed :one
 SELECT application_id, name, owner_id, owner_login, owner_type, max_contexts, max_concurrent_sessions,
-       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins
+       max_sessions_per_minute, created_at, created_by, removed_at, removed_by, embed_origins, event_seq
   FROM applications
  WHERE name = $1 AND removed_at = ''
 `
@@ -732,6 +734,7 @@ func (q *Queries) ReadStandingApplicationNamed(ctx context.Context, name string)
 		&i.RemovedAt,
 		&i.RemovedBy,
 		&i.EmbedOrigins,
+		&i.EventSeq,
 	)
 	return i, err
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -314,7 +315,7 @@ func TestARestartHeldBackBySettleSaysSo(t *testing.T) {
 	body := agentStartBody(t)
 
 	lock, hold, held, answered := strings.Index(body, "lockAgentStart(ctx, c.attempt)"),
-		strings.Index(body, `guestcheckout.HoldStart(settledMarker, time.Now, *restart == "")`),
+		strings.Index(body, `guestcheckout.HoldStart(settledMarker, time.Now, *restart == "" && !ticket.Owner)`),
 		strings.Index(body, "writeRootRecord(heldPath(*restart), ticket)"), strings.Index(body, "a refused removal starts it\\n\"")
 	if lock < 0 || hold < lock || held < hold || answered < held {
 		t.Errorf("agentStart locks at %d, holds its start at %d, answers a held restart at %d and a held boot start "+
@@ -390,7 +391,16 @@ func TestASettlesRestartNeverUndoesAnExit(t *testing.T) {
 		t.Error("the supervisor's restart naming no attempt was read")
 	}
 
-	a := started(t, c)
+	// THE BEGIN GIVEN ITS PROMPT, AS ITS LINEAGE SAYS (#1462): the one attempt that may have been
+	// asked it.
+	lineage := filepath.Join(filepath.Dir(c.state), "agent-lineage")
+	begin.lineage = lineage
+
+	a, err := beginAttempt(t.Context(), agentStartConfig{state: c.state, attempt: c.attempt,
+		conversation: conversation, prompt: begin.prompt, lineage: lineage}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if err := writeRootRecord(ticket, agentRestart{Request: request, Settle: true}); err != nil {
 		t.Fatal(err)

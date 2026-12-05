@@ -1,0 +1,161 @@
+CommandResult.id string
+CommandResult.ok bool
+CommandResult.error tag omitempty
+CommandResult.error string
+CommandResult.custody tag omitempty
+CommandResult.custody bool
+CommandResult.draining tag omitempty
+CommandResult.draining bool
+CommandResult.barrier_id tag omitempty
+CommandResult.barrier_id string
+CommandResult.instances tag omitempty
+CommandResult.instances slice
+CommandResult.instances[] string
+CommandResult.log tag omitempty
+CommandResult.log pointer
+CommandResult.log.held bool
+CommandResult.log.cut tag omitempty
+CommandResult.log.cut bool
+CommandResult.log.unreadable tag omitempty
+CommandResult.log.unreadable int
+CommandResult.log.lines tag omitempty
+CommandResult.log.lines slice
+CommandResult.log.lines[].line int64
+CommandResult.log.lines[].at_ms tag omitempty
+CommandResult.log.lines[].at_ms int64
+CommandResult.log.lines[].text string
+CommandResult.workspace tag omitempty
+CommandResult.workspace pointer
+CommandResult.workspace.hold tag omitempty
+CommandResult.workspace.hold pointer
+CommandResult.workspace.hold.state string
+CommandResult.workspace.hold.reason tag omitempty
+CommandResult.workspace.hold.reason string
+CommandResult.workspace.hold.commit tag omitempty
+CommandResult.workspace.hold.commit string
+CommandResult.workspace.hold.digest tag omitempty
+CommandResult.workspace.hold.digest string
+CommandResult.workspace.hold.token_held tag omitempty
+CommandResult.workspace.hold.token_held bool
+CommandResult.workspace.hold.tokens tag omitempty
+CommandResult.workspace.hold.tokens slice
+CommandResult.workspace.hold.tokens[].fingerprint string
+CommandResult.workspace.hold.tokens[].expires_at time
+CommandResult.workspace.hold.refused tag omitempty
+CommandResult.workspace.hold.refused slice
+CommandResult.workspace.hold.refused[] string
+CommandResult.workspace.hold.refused_incomplete tag omitempty
+CommandResult.workspace.hold.refused_incomplete bool
+CommandResult.workspace.stopped tag omitempty
+CommandResult.workspace.stopped bool
+CommandResult.workspace.nothing_started tag omitempty
+CommandResult.workspace.nothing_started bool
+CommandResult.workspace.not_attempted tag omitempty
+CommandResult.workspace.not_attempted bool
+CommandResult.workspace.aborted tag omitempty
+CommandResult.workspace.aborted bool
+CommandResult.workspace.absent tag omitempty
+CommandResult.workspace.absent bool
+CommandResult.workspace.found tag omitempty
+CommandResult.workspace.found bool
+CommandResult.workspace.running tag omitempty
+CommandResult.workspace.running bool
+CommandResult.workspace.evidence tag omitempty
+CommandResult.workspace.evidence pointer
+CommandResult.workspace.evidence.deployment string
+CommandResult.workspace.evidence.builder string
+CommandResult.workspace.evidence.scope string
+CommandResult.workspace.evidence.disk string
+CommandResult.workspace.evidence.fingerprint string
+CommandResult.workspace.evidence.record string
+CommandResult.workspace.evidence.state string
+CommandResult.workspace.evidence.memory string
+CommandResult.workspace.golden_components tag omitempty
+CommandResult.workspace.golden_components pointer
+CommandResult.workspace.golden_components slice
+CommandResult.workspace.golden_components[] string
+CommandResult.workspace.generation tag omitempty
+CommandResult.workspace.generation pointer
+CommandResult.workspace.generation.workspace string
+CommandResult.workspace.generation.generation string
+CommandResult.workspace.generation.source string
+CommandResult.workspace.generation.fingerprint string
+CommandResult.workspace.generation.record string
+CommandResult.workspace.generation.state string
+CommandResult.workspace.generation.memory string
+CommandResult.workspace.generation.system_snap string
+CommandResult.workspace.generation.volume_snap string
+CommandResult.workspace.view_snap tag omitempty
+CommandResult.workspace.view_snap string
+CommandResult.workspace.fingerprint tag omitempty
+CommandResult.workspace.fingerprint string
+CommandResult.workspace.disks tag omitempty
+CommandResult.workspace.disks slice
+CommandResult.workspace.disks[].builder string
+CommandResult.workspace.disks[].deployment tag omitempty
+CommandResult.workspace.disks[].deployment string
+CommandResult.workspace.disks[].snapshot tag omitempty
+CommandResult.workspace.disks[].snapshot string
+CommandResult.workspace.disks[].scope tag omitempty
+CommandResult.workspace.disks[].scope string
+CommandResult.workspace.disks[].shared tag omitempty
+CommandResult.workspace.disks[].shared bool
+CommandResult.workspace.reclaimed tag omitempty
+CommandResult.workspace.reclaimed slice
+CommandResult.workspace.reclaimed[] string
+CommandResult.workspace.browser tag omitempty
+CommandResult.workspace.browser pointer
+CommandResult.workspace.browser.launch string
+CommandResult.workspace.browser.product string
+CommandResult.workspace.browser.identity string
+CommandResult.workspace.browser.restore_ms tag omitempty
+CommandResult.workspace.browser.restore_ms int64
+CommandResult.workspace.browser.start_ms tag omitempty
+CommandResult.workspace.browser.start_ms int64
+CommandResult.workspace.saved tag omitempty
+CommandResult.workspace.saved pointer
+CommandResult.workspace.saved.profile tag omitempty
+CommandResult.workspace.saved.profile pointer
+CommandResult.workspace.saved.profile.size int64
+CommandResult.workspace.saved.profile.digest string
+CommandResult.workspace.saved.nothing_kept tag omitempty
+CommandResult.workspace.saved.nothing_kept bool
+CommandResult.workspace.profile_absent tag omitempty
+CommandResult.workspace.profile_absent bool
+CommandResult.workspace.secrets_not_received tag omitempty
+CommandResult.workspace.secrets_not_received bool
+CommandResult.workspace.secrets_held tag omitempty
+CommandResult.workspace.secrets_held pointer
+CommandResult.workspace.secrets_held.epoch int64
+CommandResult.workspace.secrets_held.sequence int64
+CommandResult.workspace.token_unsupported tag omitempty
+CommandResult.workspace.token_unsupported bool
+CommandResult.workspace.checkout_unsaved tag omitempty
+CommandResult.workspace.checkout_unsaved bool
+CommandResult.workspace.checkout_unread tag omitempty
+CommandResult.workspace.checkout_unread bool
+CommandResult.workspace.clone tag omitempty
+CommandResult.workspace.clone pointer
+CommandResult.workspace.clone.state string
+CommandResult.workspace.clone.reason tag omitempty
+CommandResult.workspace.clone.reason string
+CommandResult.workspace.clone.commit tag omitempty
+CommandResult.workspace.clone.commit string
+CommandResult.workspace.clone.golden_predates tag omitempty
+CommandResult.workspace.clone.golden_predates bool
+CommandResult.workspace.clone.not_asked tag omitempty
+CommandResult.workspace.clone.not_asked bool
+CommandResult.workspace.probes tag omitempty
+CommandResult.workspace.probes slice
+CommandResult.workspace.probes[].target string
+CommandResult.workspace.probes[].outcome string
+CommandResult.workspace.fork_refused tag omitempty
+CommandResult.workspace.fork_refused string
+CommandResult.workspace.home_unsettled tag omitempty
+CommandResult.workspace.home_unsettled string
+CommandResult.workspace.home_settled tag omitempty
+CommandResult.workspace.home_settled bool
+CommandResult.workspace.agent_restarted tag omitempty
+CommandResult.workspace.agent_restarted bool
+CommandResult.workspace.agent_not_restarted tag omitempty
+CommandResult.workspace.agent_not_restarted bool

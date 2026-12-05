@@ -44,7 +44,9 @@ const applicationsUsage = "usage: billet applications list [--json] | create --n
 	"quota <application> [--contexts N] [--concurrent-sessions N] [--sessions-per-minute N] | " +
 	"embed <application> (--origin <https origin> ... | --none) | " +
 	"remove <application> | keys create <application> --scopes <scopes> [--label <text>] [--expires-in <duration>] " +
-	"[--json] | keys list <application> [--json] | keys revoke <key id or prefix> | keys revoke --stdin"
+	"[--json] | keys list <application> [--json] | keys revoke <key id or prefix> | keys revoke --stdin | " +
+	"webhook set <application> (--url-file PATH | --url-stdin) | webhook show <application> [--json] | " +
+	"webhook rotate-secret <application> | webhook remove <application> | webhook test <application> [--wait D]"
 
 // Applications is the operator's registry of applications (#1025, ADR-044): the
 // programs that call the control plane's API with keys of their own. Every write
@@ -86,9 +88,12 @@ func runApplications(ctx context.Context, env cli.Env, args []string, resolve ow
 		return cmdApplicationsRemove(ctx, env, args[1:])
 	case "keys":
 		return cmdApplicationKeys(ctx, env, args[1:])
+	case "webhook":
+		return cmdApplicationsWebhook(ctx, env, args[1:])
 	}
 
-	return fmt.Errorf("unknown applications command %q; try list, create, show, quota, embed, remove or keys", args[0])
+	return fmt.Errorf("unknown applications command %q; try list, create, show, quota, embed, remove, keys or webhook",
+		args[0])
 }
 
 // operatorBy is who an operator's write names.
