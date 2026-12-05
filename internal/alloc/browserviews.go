@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/junioryono/billet/internal/appevent"
 	"github.com/junioryono/billet/internal/browser"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgerdb"
@@ -385,28 +386,142 @@ func (a *Allocator) BrowserViewAdmission(ctx context.Context, id string) (Browse
 	var out BrowserViewAdmission
 
 	err := a.db.View(ctx, func(q querier) error {
-		r, err := state.ReadQueries(q).ReadBrowserViewAdmission(ctx, id)
+		var err error
+
+		out, err = viewAdmissionTx(ctx, state.ReadQueries(q), id)
+
+		return err
+	})
+
+	return out, err
+}
+
+// viewAdmissionTx reads token id, its session and its key in one statement.
+func viewAdmissionTx(ctx context.Context, q state.ReadOps, id string) (BrowserViewAdmission, error) {
+	r, err := q.ReadBrowserViewAdmission(ctx, id)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return BrowserViewAdmission{}, ErrBrowserLiveViewNotFound
+	case err != nil:
+		return BrowserViewAdmission{}, fmt.Errorf("alloc: read live view %s's admission: %w", id, err)
+	}
+
+	return BrowserViewAdmission{
+		View: liveViewFrom(r.ViewID, r.SessionID, r.ApplicationID, r.KeyID, r.Mode, r.CreatedAt, r.ExpiresAt,
+			r.RevokedAt, r.RevokedBy),
+		Session: browser.Session{ID: r.SessionID, ApplicationID: r.SessionApplicationID,
+			State: browser.State(r.SessionState), ComputeID: r.SessionComputeID,
+			Request: browser.Request(r.SessionRequest)},
+		Key: ApplicationKey{ID: r.KeyID, ApplicationID: r.KeyApplicationID, CreatedAt: parseStamp(r.KeyCreatedAt),
+			ExpiresAt: expiryStamp(r.KeyExpiresAt), RevokedAt: endedStamp(r.KeyRevokedAt),
+			ApplicationRemovedAt: endedStamp(r.ApplicationRemovedAt)},
+	}, nil
+}
+
+// ErrBrowserViewNotRunning is a live view's admission whose session is not running on the
+// compute its stream was opened to.
+var ErrBrowserViewNotRunning = errors.New("alloc: the live view's session is not running there")
+
+// AdmitBrowserView is a live view's last admission, one read: token id with its session
+// and its key, judged by the allocator's clock (application applicationID's token for
+// session sessionID, of a mode billet knows, opening now, minted by a key of its
+// application that stands, and the session that application's and running on
+// computeID). It writes nothing and answers the session as it read it. The open is told
+// by MarkBrowserViewOpened, once the edge has upgraded the viewer's connection, so no
+// event names a view the edge refused (#1028).
+//
+// ErrBrowserLiveViewNotFound is every refusal of the token or its key, alike;
+// ErrBrowserViewNotRunning a session that is not running on computeID.
+func (a *Allocator) AdmitBrowserView(ctx context.Context, applicationID, id, sessionID, computeID string,
+) (browser.Session, error) {
+	if !edgeSessionID.MatchString(id) || !edgeSessionID.MatchString(applicationID) {
+		return browser.Session{}, ErrBrowserLiveViewNotFound
+	}
+
+	var out browser.Session
+
+	err := a.db.View(ctx, func(q querier) error {
+		adm, err := viewAdmissionTx(ctx, state.ReadQueries(q), id)
+		if err != nil {
+			return err
+		}
+
+		now := a.now()
+		v, k, s := &adm.View, &adm.Key, &adm.Session
 
 		switch {
-		case errors.Is(err, sql.ErrNoRows):
+		case v.ApplicationID != applicationID || v.SessionID != sessionID || !v.Mode.Valid() || !v.OpensAt(now) ||
+			k.ApplicationID != v.ApplicationID || !k.StandsAt(now) || s.ApplicationID != v.ApplicationID:
 			return ErrBrowserLiveViewNotFound
-		case err != nil:
-			return fmt.Errorf("alloc: read live view %s's admission: %w", id, err)
+		case s.State != browser.StateRunning || s.ComputeID != computeID:
+			return fmt.Errorf("%w: session %s is %s", ErrBrowserViewNotRunning, s.ID, s.State)
 		}
 
-		out = BrowserViewAdmission{
-			View: liveViewFrom(r.ViewID, r.SessionID, r.ApplicationID, r.KeyID, r.Mode, r.CreatedAt, r.ExpiresAt,
-				r.RevokedAt, r.RevokedBy),
-			Session: browser.Session{ID: r.SessionID, ApplicationID: r.SessionApplicationID,
-				State: browser.State(r.SessionState), ComputeID: r.SessionComputeID,
-				Request: browser.Request(r.SessionRequest)},
-			Key: ApplicationKey{ID: r.KeyID, ApplicationID: r.KeyApplicationID, CreatedAt: parseStamp(r.KeyCreatedAt),
-				ExpiresAt: expiryStamp(r.KeyExpiresAt), RevokedAt: endedStamp(r.KeyRevokedAt),
-				ApplicationRemovedAt: endedStamp(r.ApplicationRemovedAt)},
-		}
+		out = adm.Session
 
 		return nil
 	})
 
 	return out, err
+}
+
+// MarkBrowserViewOpened records that application applicationID's live view token id
+// opened a view, once the edge upgraded the viewer's connection after AdmitBrowserView
+// admitted it, and on the token's first open tells live_view.opened (#1028). A viewer
+// that reconnects, which anyone holding the token may do in a loop, tells nothing past
+// the first. It judges the token, its key and its session again, as its admission did
+// but for the token's time: ErrBrowserLiveViewNotFound for a token not of applicationID,
+// revoked, or whose key or application ended, and ErrBrowserViewNotRunning for session
+// sessionID no longer running (its end taking the token with it included), each
+// recording nothing.
+func (a *Allocator) MarkBrowserViewOpened(ctx context.Context, applicationID, id, sessionID string) error {
+	if !edgeSessionID.MatchString(id) || !edgeSessionID.MatchString(applicationID) {
+		return ErrBrowserLiveViewNotFound
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		adm, err := viewAdmissionTx(ctx, q, id)
+		if errors.Is(err, ErrBrowserLiveViewNotFound) {
+			// A SESSION'S END TAKES ITS VIEWS' TOKENS WITH IT: a token gone with a session
+			// that no longer runs is that session's stop, not the token's end.
+			if s, serr := readSessionTx(ctx, q, sessionID); errors.Is(serr, ErrBrowserSessionNotFound) ||
+				(serr == nil && s.ApplicationID == applicationID && s.State != browser.StateRunning) {
+				return fmt.Errorf("%w: session %s no longer runs", ErrBrowserViewNotRunning, sessionID)
+			}
+		}
+
+		if err != nil {
+			return err
+		}
+
+		// JUDGED AGAIN, as its admission was but for its time, which an open view outlives:
+		// a token revoked, a key or an application ended, or a session no longer running
+		// since its admission records nothing, and the edge ends the view it opened.
+		now := a.now()
+		v, k, s := &adm.View, &adm.Key, &adm.Session
+
+		switch {
+		case v.ApplicationID != applicationID || !v.Mode.Valid() || !v.RevokedAt.IsZero() ||
+			k.ApplicationID != v.ApplicationID || !k.StandsAt(now) || s.ApplicationID != v.ApplicationID:
+			return ErrBrowserLiveViewNotFound
+		case s.State != browser.StateRunning:
+			return fmt.Errorf("%w: session %s is %s", ErrBrowserViewNotRunning, s.ID, s.State)
+		}
+
+		first, err := q.MarkBrowserLiveViewOpened(ctx, ledgerdb.MarkBrowserLiveViewOpenedParams{
+			OpenedAt: ts(now), ViewID: v.ID})
+		if err != nil {
+			return fmt.Errorf("alloc: record live view %s's open: %w", v.ID, err)
+		}
+
+		if first == 0 {
+			return nil
+		}
+
+		return a.appendEventTx(ctx, q, appevent.Event{ApplicationID: v.ApplicationID, Type: appevent.LiveViewOpened,
+			Data: appevent.Data{SessionID: v.SessionID, ViewID: v.ID, Mode: string(v.Mode)}})
+	})
 }

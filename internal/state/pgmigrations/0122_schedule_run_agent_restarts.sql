@@ -1,6 +1,6 @@
--- migration 121: schedule_run_agent_restarts
+-- migration 122: schedule_run_agent_restarts
 --
--- The twin of internal/state/migrations/0121_schedule_run_agent_restarts.sql; the reasoning is there.
+-- The twin of internal/state/migrations/0122_schedule_run_agent_restarts.sql; the reasoning is there.
 -- +billet:statement
 ALTER TABLE workspace_schedule_runs ADD COLUMN agent_restarts bigint NOT NULL DEFAULT 0 CHECK (agent_restarts >= 0);
 -- +billet:end
