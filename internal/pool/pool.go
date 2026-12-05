@@ -371,7 +371,7 @@ func (p *Pool) shrink(ctx context.Context, orders []alloc.PoolOrder, quiet map[c
 			// choice's host could place keeps no host of this one.
 			choice, known := Choice{}, false
 			if o := byID[h.Order]; o != nil {
-				if j := slices.IndexFunc(a.Choices, shapeOf(o).is); j >= 0 {
+				if j := choiceOf(a.Choices, shapeOf(o)); j >= 0 {
 					choice, known = a.Choices[j], true
 				}
 			}
@@ -456,20 +456,29 @@ func (p *Pool) IdleAfter() time.Duration { return p.cfg.IdleAfter }
 // until the source says they are gone.
 type counts struct {
 	active, unknown, leaving int
-	// coming is each host on its way, by the source and shape it was ordered as.
+	// coming is each host on its way, by the source, shape and location it was ordered
+	// as.
 	coming []shape
 }
 
-// shape is the source and shape an order was placed as.
+// shape is the source, shape and location an order was placed as.
 type shape struct{ source, shape, location string }
 
 // shapeOf is the source, shape and location an order was placed as.
 func shapeOf(o *alloc.PoolOrder) shape { return shape{o.Source, o.Shape, o.Location} }
 
-// is reports whether a choice is the one an order was placed as: its source, shape and
-// location, since one source's shape in two locations is two choices.
-func (sh shape) is(c Choice) bool {
-	return c.Source == sh.source && c.Shape == sh.shape && c.Location == sh.location
+// choiceOf is the index of the choice an order was placed as: its source, shape and
+// location, since one source's shape in two locations is two choices; else, for an
+// order whose location the config has since changed, the first of the same source and
+// shape, which is the same size; else -1.
+func choiceOf(choices []Choice, sh shape) int {
+	if i := slices.IndexFunc(choices, func(c Choice) bool {
+		return c.Source == sh.source && c.Shape == sh.shape && c.Location == sh.location
+	}); i >= 0 {
+		return i
+	}
+
+	return slices.IndexFunc(choices, func(c Choice) bool { return c.Source == sh.source && c.Shape == sh.shape })
 }
 
 // planned is a number of hosts of one choice a step orders.
@@ -495,9 +504,9 @@ type part struct {
 // can. Each host coming fills its own choice's part first, never taking work another
 // choice's hosts were ordered for before they could; its room left, and the room of
 // hosts whose choice has no part now, then fill any part's work it can, in part order,
-// and a part such room covers whole has something coming. A part whose need cannot be told (its choice unsized, a tier
-// uncounted, a host coming for it of a size billet does not know) grows one host at a
-// time while none is coming for it.
+// and a part such room covers whole has something coming. A part whose need cannot be
+// told (its choice unsized, a tier uncounted, a host coming for it of a size billet
+// does not know) grows one host at a time while none is coming for it.
 func (p *Pool) plan(a Policy, orders []alloc.PoolOrder, short *shortfall, coming []shape) []planned {
 	if short == nil {
 		return nil
@@ -525,7 +534,7 @@ func (p *Pool) plan(a Policy, orders []alloc.PoolOrder, short *shortfall, coming
 	}
 	var spare []room
 	for _, sh := range coming {
-		i := slices.IndexFunc(a.Choices, sh.is)
+		i := choiceOf(a.Choices, sh)
 		if i < 0 {
 			// A SHAPE NO CHOICE NAMES NOW could be serving any of it.
 			for _, pt := range parts {
@@ -730,17 +739,17 @@ func (s *shortfall) ceiling(vcpu int, memory config.ByteSize) {
 }
 
 // demand is the architectures a Firecracker tier is short of hosts on (work it could
-// not buy for, and only hosts to blame), with that work, and the architectures known to have no demand at
-// all (quiet): every Firecracker tier there counted its unstarted work and found none,
-// is short of nothing, and had its poll answered by GitHub recently enough to say so. A
-// report a listener writes with its count unknown (a session recovered, a launch ended)
-// says no shortage and is not quiet, because no shortage is not no demand; nor is one
-// republished from a poll GitHub has not answered for longer than the freshness, whose
-// own date is new and whose count is old. A tier naming no architecture may be placed on
-// any host, so every architecture's quiet answers to it too, though it is no
-// architecture's demand to grow for. Both are read from reports fresh enough to say so.
-// A Firecracker tier with an architecture whose report is missing, stale or in error makes
-// the whole reading unknown.
+// not buy for, and only hosts to blame), with that work, and the architectures known to
+// have no demand at all (quiet): every Firecracker tier there counted its unstarted
+// work and found none, is short of nothing, and had its poll answered by GitHub
+// recently enough to say so. A report a listener writes with its count unknown (a
+// session recovered, a launch ended) says no shortage and is not quiet, because no
+// shortage is not no demand; nor is one republished from a poll GitHub has not answered
+// for longer than the freshness, whose own date is new and whose count is old. A tier
+// naming no architecture may be placed on any host, so every architecture's quiet
+// answers to it too, though it is no architecture's demand to grow for. Both are read
+// from reports fresh enough to say so. A Firecracker tier with an architecture whose
+// report is missing, stale or in error makes the whole reading unknown.
 func (p *Pool) demand(ctx context.Context) (map[config.Arch]*shortfall, map[config.Arch]*blockers, error) {
 	reports, err := p.ledger.CapacityReports(ctx)
 	if err != nil {

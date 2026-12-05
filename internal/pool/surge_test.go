@@ -1165,3 +1165,20 @@ func TestABlindPartTakesNoRoom(t *testing.T) {
 		t.Fatalf("a blind narrow part and a wide one an ASH host covers: ordered %d and %d, want none", first, second)
 	}
 }
+
+// A HOST ORDERED AT A LOCATION THE CONFIG HAS SINCE CHANGED is still its source and
+// shape's, the same size: it takes its offer from that choice's part, and holds no
+// part blind.
+func TestAHostOrderedAtAnOldLocationIsStillItsShapes(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, Policy{Max: 20, Choices: []Choice{sizedChoice()}}, shapedTier("t"))
+	r.ledger.orders = append(r.ledger.orders, alloc.PoolOrder{
+		ID: "o-old", Source: "first", Scope: "first:us-west-2", Shape: "z1d.metal", Location: "us-west-2a",
+		Arch: config.ArchX64, State: alloc.PoolPlaced, HostID: "host-old", FirstAttempt: r.now, Updated: r.now,
+	})
+	r.reportShort("t", jobs(8))
+	step(t, r)
+	if got := len(r.first.requests()); got != 1 {
+		t.Fatalf("eight jobs, one host of four coming from an old location: ordered %d, want 1", got)
+	}
+}
