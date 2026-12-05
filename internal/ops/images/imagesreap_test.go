@@ -42,10 +42,14 @@ type fakeReapStore struct {
 	onCall func(method string)
 
 	// sizes are what SnapshotSizes answers; untracked is what PlanUntracked answers,
-	// and reapedUntracked the plan ReapUntracked was given.
-	sizes           map[string]uint64
-	untracked       []ceph.UntrackedSnapshot
-	reapedUntracked []ceph.UntrackedSnapshot
+	// reapedUntracked the plan ReapUntracked was given, and removedUntracked and
+	// untrackedErr what it answers; pinned the pins the last of them was given.
+	sizes            map[string]uint64
+	untracked        []ceph.UntrackedSnapshot
+	reapedUntracked  []ceph.UntrackedSnapshot
+	removedUntracked []string
+	untrackedErr     error
+	pinned           [][]string
 	// retention is what Reap was given.
 	retention ceph.Retention
 }
@@ -56,26 +60,21 @@ func (f *fakeReapStore) SnapshotSizes(context.Context, string) (map[string]uint6
 	return f.sizes, nil
 }
 
-func (f *fakeReapStore) PlanUntracked(context.Context, string, []string) ([]ceph.UntrackedSnapshot, error) {
+func (f *fakeReapStore) PlanUntracked(_ context.Context, _ string, pinned []string) ([]ceph.UntrackedSnapshot, error) {
 	f.record("PlanUntracked")
+	f.pinned = append(f.pinned, pinned)
 
 	return f.untracked, nil
 }
 
 func (f *fakeReapStore) ReapUntracked(
-	_ context.Context, _ string, plan []ceph.UntrackedSnapshot, _ []string,
+	_ context.Context, _ string, plan []ceph.UntrackedSnapshot, pinned []string,
 ) ([]string, error) {
 	f.record("ReapUntracked")
 	f.reapedUntracked = plan
+	f.pinned = append(f.pinned, pinned)
 
-	var removed []string
-	for _, item := range plan {
-		if item.Reason == "" {
-			removed = append(removed, item.Name)
-		}
-	}
-
-	return removed, nil
+	return f.removedUntracked, f.untrackedErr
 }
 
 func (f *fakeReapStore) record(method string) {

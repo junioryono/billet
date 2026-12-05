@@ -23,21 +23,12 @@ type UntrackedSnapshot struct {
 	Reason    string
 }
 
-// untrackedSnapshot is a snapshot as `rbd snap ls --format json` gives it, with the
-// fields an untracked reap reads.
-type untrackedSnapshot struct {
-	Name      string `json:"name"`
-	ID        uint64 `json:"id"`
-	Size      uint64 `json:"size"`
-	Protected string `json:"protected"`
-}
-
 // PlanUntracked decides which of image's untracked snapshots may be removed: the same
 // function answers a dry run and the reap, as PlanReap does. One is kept when it is the
-// image's newest snapshot by id, when any of the image's metadata names it (a key ending
-// `.<snapshot>`), when a tier pins it, or when anything clones it, the trash's clones
-// included (`rbd children --all`). Any of those it cannot read refuses the whole plan:
-// a snapshot it could not judge is never taken.
+// image's newest snapshot by id, when any of the image's metadata names it (a key
+// ending `.<snapshot>`), when a tier pins it, or when anything clones it, the trash's
+// clones included (`rbd children --all`). Any of those it cannot read refuses the whole
+// plan: a snapshot it could not judge is never taken.
 //
 // AND ANY METADATA VALUE THAT IS ITS NAME, as `billet.last_build_generation`'s is.
 //
@@ -51,14 +42,9 @@ func (c *Client) PlanUntracked(ctx context.Context, image string, pinned []strin
 		return nil, errors.New("ceph: no image to plan the untracked snapshots of")
 	}
 
-	out, err := c.rbdCmd(ctx, true, "-p", c.cfg.ImagePool, "snap", "ls", name)
+	snaps, err := c.snapshotList(ctx, name)
 	if err != nil {
-		return nil, fmt.Errorf("ceph: list the snapshots of %s/%s: %w", c.cfg.ImagePool, name, err)
-	}
-
-	var snaps []untrackedSnapshot
-	if err := json.Unmarshal(out, &snaps); err != nil {
-		return nil, fmt.Errorf("ceph: %s did not list the snapshots of %s/%s as json", c.bin, c.cfg.ImagePool, name)
+		return nil, err
 	}
 
 	var newest uint64
@@ -66,7 +52,7 @@ func (c *Client) PlanUntracked(ctx context.Context, image string, pinned []strin
 		newest = max(newest, s.ID)
 	}
 
-	out, err = c.rbdCmd(ctx, true, "-p", c.cfg.ImagePool, "image-meta", "list", name)
+	out, err := c.rbdCmd(ctx, true, "-p", c.cfg.ImagePool, "image-meta", "list", name)
 	if err != nil {
 		return nil, fmt.Errorf("ceph: read the metadata of %s/%s: %w", c.cfg.ImagePool, name, err)
 	}
@@ -135,14 +121,9 @@ func namedIn(metadata map[string]string, snapshot string) bool {
 func (c *Client) SnapshotSizes(ctx context.Context, image string) (map[string]uint64, error) {
 	name, _, _ := strings.Cut(strings.TrimSpace(image), "@")
 
-	out, err := c.rbdCmd(ctx, true, "-p", c.cfg.ImagePool, "snap", "ls", name)
+	snaps, err := c.snapshotList(ctx, name)
 	if err != nil {
-		return nil, fmt.Errorf("ceph: list the snapshots of %s/%s: %w", c.cfg.ImagePool, name, err)
-	}
-
-	var snaps []untrackedSnapshot
-	if err := json.Unmarshal(out, &snaps); err != nil {
-		return nil, fmt.Errorf("ceph: %s did not list the snapshots of %s/%s as json", c.bin, c.cfg.ImagePool, name)
+		return nil, err
 	}
 
 	sizes := make(map[string]uint64, len(snaps))
@@ -166,7 +147,9 @@ func (c *Client) allChildren(ctx context.Context, snapshot string) ([]string, er
 		Image string `json:"image"`
 		Trash bool   `json:"trash"`
 	}
-	if err := json.Unmarshal(out, &children); err != nil {
+	// JSON NULL IS NO ANSWER, never "none": the measured answer for a snapshot nothing
+	// clones is `[]` (2026-12-05), and this read alone lets a snapshot go.
+	if err := json.Unmarshal(trimSpace(out), &children); err != nil || children == nil {
 		return nil, fmt.Errorf("ceph: %s did not list the clones of %s as json", c.bin, snapshot)
 	}
 

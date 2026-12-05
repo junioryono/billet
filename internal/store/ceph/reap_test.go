@@ -841,3 +841,54 @@ func TestAReapGivesTheLockBackToAPublicationThatAnnouncedMeanwhile(t *testing.T)
 		t.Error("the reap kept the lock though a publication announced while it waited for it")
 	}
 }
+
+// GIVING UP THE CONTRACTS BELOW ONE TAKES THEIR VERIFIED ROLLBACKS, and one recorded no
+// contract, marked as given up, but never what a tier pins or a golden clones, a
+// contract that is not a number, or the contracts at and above it, which keep their
+// rollbacks and lose only what is past --keep, unmarked (#1525).
+func TestGivingUpOldContractsTakesTheirRollbacksAlone(t *testing.T) {
+	t.Parallel()
+
+	all := gens("g20261204000000", "g20261203000000", "g20261117000000", "g20261116000000", "g20260821000000",
+		"g20260820000000", "g20260819000000", "g20260818000000", "g20260817000000", "g20260816000000")
+	verified := map[string]bool{}
+	for _, g := range all {
+		verified[g.Name] = true
+	}
+
+	contracts := map[string]string{
+		"g20261204000000": "10", "g20261203000000": "10", "g20261117000000": "10", "g20261116000000": "10",
+		"g20260821000000": "9", "g20260820000000": "9", "g20260819000000": "8", "g20260817000000": "x",
+	}
+	retention := Retention{Keep: 3, ContractsBelow: 10, Pinned: []string{"ubuntu@g20260820000000"},
+		Goldens: []string{"g20260819000000"}}
+
+	plan := map[string]Reapable{}
+	for _, item := range PlanReap(all, verified, contracts, retention) {
+		plan[item.Generation.Name] = item
+	}
+
+	for name, want := range map[string]struct{ kept, givenUp bool }{
+		"g20261204000000": {kept: true}, "g20261203000000": {kept: true}, "g20261117000000": {kept: true},
+		"g20261116000000": {},              // contract 10, past --keep: not given up
+		"g20260821000000": {givenUp: true}, // contract 9
+		"g20260820000000": {kept: true},    // contract 9, pinned
+		"g20260819000000": {kept: true},    // contract 8, a golden's
+		"g20260818000000": {givenUp: true}, // no contract recorded
+		"g20260817000000": {kept: true},    // a contract that is not a number
+		"g20260816000000": {givenUp: true}, // no contract recorded
+	} {
+		item, ok := plan[name]
+		if !ok || (item.Reason != "") != want.kept || item.GivenUp != want.givenUp {
+			t.Errorf("%s planned as %+v (%t), want kept %t and given up %t", name, item, ok, want.kept, want.givenUp)
+		}
+	}
+
+	// AND WITHOUT IT, AN UNRECORDED CONTRACT KEEPS ITS ROLLBACKS, AND NOTHING IS GIVEN UP.
+	retention.ContractsBelow = 0
+	for _, item := range PlanReap(all, verified, contracts, retention) {
+		if item.GivenUp || item.Generation.Name == "g20260818000000" && item.Reason == "" {
+			t.Errorf("without --contracts-below, %+v was planned as given up", item)
+		}
+	}
+}

@@ -61,6 +61,9 @@ type Reapable struct {
 	Contract string
 	// Reason is why this generation is being kept, empty when it is not.
 	Reason string
+	// GivenUp says it goes because its guest contract's rollbacks were given up
+	// (Retention.ContractsBelow), not because its contract has rollbacks enough.
+	GivenUp bool
 }
 
 // PlanReap decides which generations may be removed.
@@ -118,6 +121,8 @@ func PlanReap(
 		case keep.ContractsBelow > 0 && contractBelow(contract, keep.ContractsBelow):
 			if slices.Contains(keep.Goldens, gen.Name) {
 				item.Reason = "a golden is cloned from it"
+			} else {
+				item.GivenUp = true
 			}
 
 		case verified[gen.Name] && keptByContract[contract] < keep.Keep:
@@ -129,7 +134,7 @@ func PlanReap(
 			}
 			if keptByContract[contract] > 1 {
 				reason = fmt.Sprintf("verified, and kept as rollback %d of %d for guest contract %s",
-					keptByContract[contract]-1, keep.Keep-1, printableContract(contract))
+					keptByContract[contract]-1, keep.Keep-1, PrintableContract(contract))
 			}
 
 			item.Reason = reason
@@ -146,7 +151,8 @@ func PlanReap(
 	return plan
 }
 
-func printableContract(contract string) string {
+// PrintableContract says a generation's guest contract, or that it recorded none.
+func PrintableContract(contract string) string {
 	if contract == "" {
 		return "legacy/unrecorded"
 	}
