@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1314,8 +1315,8 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 }
 
 // keyFilesOf is where key id's file is, of the two places a key file is read from (beside
-// the others, and among the retired): each that holds something, or the first when neither
-// does.
+// the others, and among the retired): each that holds something or could not be told not
+// to, or the first when both are proved empty.
 func keyFilesOf(identityDir, id string) []string {
 	places := []string{
 		filepath.Join(sealing.Dir(identityDir), sealing.FileName(id)),
@@ -1325,7 +1326,7 @@ func keyFilesOf(identityDir, id string) []string {
 	var there []string
 
 	for _, p := range places {
-		if _, err := os.Lstat(p); err == nil {
+		if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
 			there = append(there, p)
 		}
 	}

@@ -1200,6 +1200,15 @@ func TestCheckTellsAWrongKeyAndALostRetiredOne(t *testing.T) {
 		t.Errorf("check does not name another deployment's file where it is:\n%s", out)
 	}
 
+	// A WRONG FILE IN BOTH PLACES: both are named, since an import judges both.
+	if err := os.WriteFile(keyPath, body, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if out := check(); !strings.Contains(out, "move "+keyPath+" and "+retiredPath+" aside") {
+		t.Errorf("check does not name both wrong files:\n%s", out)
+	}
+
 	if err := os.Remove(retiredPath); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
