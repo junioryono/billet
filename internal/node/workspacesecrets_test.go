@@ -28,12 +28,13 @@ func aSet() nodeapi.WorkspaceDelivery {
 type secretsHost struct {
 	*launchingHost
 
-	delivered        []guestsecrets.Set
-	names            []string
-	outcome          provider.SecretsOutcome
-	launched         provider.SecretsOutcome
-	tokenUnsupported bool
-	err              error
+	delivered          []guestsecrets.Set
+	names              []string
+	outcome            provider.SecretsOutcome
+	launched           provider.SecretsOutcome
+	tokenUnsupported   bool
+	persistUnsupported bool
+	err                error
 }
 
 func (h *secretsHost) DeliverWorkspaceSecrets(_ context.Context, instance, ws string, set guestsecrets.Set) (
@@ -54,6 +55,7 @@ func (h *secretsHost) LaunchWorkspace(ctx context.Context, spec provider.Spec, s
 	inst, err := h.launchingHost.LaunchWorkspace(ctx, spec, snapshot, want)
 	if inst != nil {
 		inst.Secrets, inst.TokenUnsupported = h.launched, h.tokenUnsupported
+		inst.HomePersistUnsupported = h.persistUnsupported
 	}
 
 	return inst, err
@@ -124,6 +126,24 @@ func TestAStartWhoseGuestHoldsNoTokenSaysSo(t *testing.T) {
 		if !res.OK || res.Workspace == nil || res.Workspace.TokenUnsupported != unsupported {
 			t.Errorf("a start whose backend said token-unsupported %t answered %+v (%s)", unsupported, res.Workspace,
 				res.Error)
+		}
+	}
+}
+
+// A START WHOSE GUEST PREDATES ITS HOME'S PERSISTED DIRECTORIES SAYS SO, AND IS ANSWERED
+// DONE (#1339): the plane records its home persisting nothing, and a start whose guest
+// links them says nothing.
+func TestAStartWhoseGuestPersistsNothingSaysSo(t *testing.T) {
+	t.Parallel()
+
+	for _, unsupported := range []bool{true, false} {
+		r, host := secretsRunner(t)
+		host.persistUnsupported = unsupported
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, aLaunch(), false)
+		if !res.OK || res.Workspace == nil || res.Workspace.HomePersistUnsupported != unsupported {
+			t.Errorf("a start whose backend said home-persist-unsupported %t answered %+v (%s)", unsupported,
+				res.Workspace, res.Error)
 		}
 	}
 }

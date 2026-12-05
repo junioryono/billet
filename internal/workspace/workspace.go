@@ -315,6 +315,45 @@ type Workspace struct {
 	// the home holds of its guest's last writes, its agent's conversation among them, is
 	// then could-not-tell, and a resume of that conversation says so.
 	HomeUnsettled string
+	// HomePersistRefusal is why its first start's guest was named none of the directories its
+	// owner's home persists (server.workspaces.homes.persist), or reads none (migration 122,
+	// #1339). Empty is no refusal recorded, never evidence each was linked: its guest says
+	// that in its own log.
+	HomePersistRefusal HomePersistRefusal
+}
+
+// HomePersistRefusal is why a workspace's home persists none of its directories (#1339):
+// a closed set of reasons, never a path. The zero value is no refusal.
+type HomePersistRefusal string
+
+const (
+	// HomePersistNodePredates is a start that carried no list, its node below the wire
+	// that carries one (nodeapi.VersionHomePersist) when it was composed.
+	HomePersistNodePredates HomePersistRefusal = "node_predates"
+	// HomePersistGoldenPredates is a start whose guest's golden was built from an image
+	// that predates the links, which reads no list.
+	HomePersistGoldenPredates HomePersistRefusal = "golden_predates"
+)
+
+// Valid reports whether r is one of the reasons.
+func (r HomePersistRefusal) Valid() bool {
+	return r == HomePersistNodePredates || r == HomePersistGoldenPredates
+}
+
+// Describe is how a refusal is shown to the owner and an operator, naming the
+// workspace's golden, or "" for none.
+func (r HomePersistRefusal) Describe(golden string) string {
+	switch r {
+	case HomePersistNodePredates:
+		return "home persists nothing: its start carried no list, its node older than the persisted directories " +
+			"when the start was composed; a tool's sign-in here stays in this workspace until it is created again " +
+			"on an upgraded node"
+	case HomePersistGoldenPredates:
+		return "home persists nothing: the golden " + golden + " predates the persisted directories; rebuild it " +
+			"from a newer image and start the workspace from the new golden"
+	}
+
+	return ""
 }
 
 // DescribeHomeUnsettled is why a workspace's last stop did not settle its owner's home, in
