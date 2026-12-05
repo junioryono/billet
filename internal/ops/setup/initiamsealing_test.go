@@ -440,7 +440,7 @@ func TestInitIAMSaysWhenTheSealingGrantOutgrowsTheModule(t *testing.T) {
 // THE BOUND THE COMMAND WARNS AT IS THE MODULES' OWN: each variables.tf that takes
 // sealing_kms_key_arns refuses more than maxModuleSealingKeys, and says so.
 func TestTheSealingGrantsBoundIsTheTerraformModules(t *testing.T) {
-	bound := regexp.MustCompile(`length\(var\.sealing_kms_key_arns\) <= ([0-9]+)`)
+	bound := regexp.MustCompile(`length\(var\.sealing_kms_key_arns\) <= (\d+)`)
 
 	for _, module := range []string{"", "modules/control-plane-ec2-sqlite/", "modules/control-plane-postgres/"} {
 		path := filepath.Join("..", "..", "..", "terraform", "modules", "billet", module+"variables.tf")

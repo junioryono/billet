@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1326,7 +1325,7 @@ func keyFilesOf(identityDir, id string) []string {
 	var there []string
 
 	for _, p := range places {
-		if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
 			there = append(there, p)
 		}
 	}
