@@ -121,6 +121,7 @@ type BrowserKeepaliveRun struct {
 	ContextID     string
 	ApplicationID string
 	Slot          string
+	Generation    int64
 	SessionID     string
 	Answer        string
 	Reason        string
@@ -143,6 +144,7 @@ type BrowserKeepaliveSchedule struct {
 	SignOutVersion string
 	NeedsSignInAt  string
 	Epoch          int64
+	Generation     int64
 	CreatedAt      string
 	CreatedBy      string
 	UpdatedAt      string

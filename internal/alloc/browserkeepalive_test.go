@@ -383,8 +383,10 @@ func TestNeedsSignInIsRaisedOncePerSignOut(t *testing.T) {
 	// THE END USER SIGNS IN AGAIN through an application's session: a newer READY version.
 	f.newVersion(t, c.ID)
 
-	if record(t, runOf(t), browser.SignInSignedOut, "") {
-		t.Error("a second sign-out before any sign-in raised context.needs_sign_in again")
+	// SIGNED OUT AGAIN ON THE NEWER VERSION: its sign-in ended too, which is a sign-out of
+	// its own, told again though no probe proved a sign-in between.
+	if !record(t, runOf(t), browser.SignInSignedOut, "") {
+		t.Error("a sign-out of a newer version was not told")
 	}
 
 	// SIGNED OUT AGAIN, ON THE NEW VERSION: the next slot waits for another.
@@ -402,8 +404,8 @@ func TestNeedsSignInIsRaisedOncePerSignOut(t *testing.T) {
 		t.Error("a sign-out after a proved sign-in did not raise context.needs_sign_in")
 	}
 
-	// THE APPLICATION'S LOG SAYS IT TWICE, once a sign-out, each naming the context by both
-	// its ids and when it was probed, and nothing of the page.
+	// THE APPLICATION'S LOG SAYS IT THREE TIMES, once a sign-out of a version, each naming
+	// the context by both its ids and when it was probed, and nothing of the page.
 	var told []told
 
 	for _, e := range eventsOf(t, f.a, c.ApplicationID) {
@@ -412,8 +414,8 @@ func TestNeedsSignInIsRaisedOncePerSignOut(t *testing.T) {
 		}
 	}
 
-	if len(told) != 2 {
-		t.Fatalf("the log told context.needs_sign_in %d times, want 2", len(told))
+	if len(told) != 3 {
+		t.Fatalf("the log told context.needs_sign_in %d times, want 3", len(told))
 	}
 
 	for _, e := range told {
@@ -575,5 +577,47 @@ func TestASlotWithNothingToKeepIsSkippedAndADeletionEndsTheKeepAlive(t *testing.
 
 	if !strings.Contains((&KeepAliveSkip{Reason: browser.RunEmpty}).Error(), "empty") {
 		t.Error("a skip does not say why")
+	}
+}
+
+// A RUN OF SETTINGS SINCE REPLACED TELLS THE KEEP-ALIVE NOTHING: an application that fixed
+// its selectors is not paused by the old ones' invalid_selector, nor told a sign-out its
+// old URL found; the run keeps its own answer.
+func TestARunOfOlderSettingsChangesNothingOfTheNewer(t *testing.T) {
+	f := newKeepAliveFixture(t)
+	c := f.readyContext(t, "user-1")
+	k := f.set(t, c)
+
+	if k.Generation != 1 {
+		t.Fatalf("a keep-alive set once is of generation %d, want 1", k.Generation)
+	}
+
+	_, first, err := f.a.FireKeepAlive(t.Context(), f.fireOf(t, k, time.Hour, 10))
+	if err != nil {
+		t.Fatalf("FireKeepAlive: %v", err)
+	}
+
+	if set := f.set(t, c); set.Generation != 2 {
+		t.Fatalf("a keep-alive set again is of generation %d, want 2", set.Generation)
+	}
+
+	for _, answer := range []struct {
+		signIn browser.SignIn
+		reason browser.RunReason
+	}{{browser.SignInUnknown, browser.RunInvalidSelector}, {browser.SignInSignedOut, ""}} {
+		raised, err := f.a.RecordKeepAliveProbe(t.Context(), first.ID, answer.signIn, answer.reason)
+		if err != nil || raised {
+			t.Fatalf("RecordKeepAliveProbe(%s) = %t, %v", answer.signIn, raised, err)
+		}
+	}
+
+	if got := keepAliveOf(t, f, c.ID); got.Paused != "" || got.Attempts != 0 || got.SignIn != "" ||
+		!got.NeedsSignInAt.IsZero() {
+		t.Errorf("an older run's answer moved the keep-alive set since: %+v", got)
+	}
+
+	if run, err := f.a.KeepAliveRun(t.Context(), first.ID); err != nil || run.Reason != browser.RunInvalidSelector ||
+		run.Generation != 1 {
+		t.Errorf("the older run reads %+v, %v; want its own first answer under generation 1", run, err)
 	}
 }

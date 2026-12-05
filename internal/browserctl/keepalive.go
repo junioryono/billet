@@ -172,17 +172,8 @@ func (c *Controller) fire(ctx context.Context, k browser.KeepAlive, set config.K
 		return nil
 	}
 
-	if reason := skipReason(err); reason != "" {
-		c.log.Info("a browser context's keep-alive skipped its slot", "context", k.ContextID, "reason", reason)
-
-		err := c.alloc.SkipKeepAliveSlot(ctx, k.ContextID, k.Epoch, k.NextAt, reason, next)
-		if errors.Is(err, alloc.ErrKeepAliveMoved) {
-			return nil
-		}
-
-		return err
-	}
-
+	// A MOMENT'S ANSWER IS ASKED AGAIN NEXT PASS, before any reason to skip is read: a golden
+	// retired under the firing is joined to no capacity, and is no reason to lose a slot.
 	switch {
 	case errors.Is(err, alloc.ErrKeepAliveMoved):
 		return nil
@@ -193,7 +184,25 @@ func (c *Controller) fire(ctx context.Context, k browser.KeepAlive, set config.K
 		return nil
 	}
 
-	return err
+	reason := skipReason(err)
+	if reason == "" {
+		// ANY OTHER ANSWER is not run this slot, and tried again after the keep-alive's own
+		// back-off rather than next pass, so a context that cannot start never holds the head
+		// of the due list from every other keep-alive.
+		c.log.Warn("a browser context's keep-alive could not start its session; it tries again later",
+			"context", k.ContextID, "error", err)
+
+		reason, next = browser.RunNotRun, c.now().Add(browser.RetryAfter(k.Attempts, k.Every))
+	}
+
+	c.log.Info("a browser context's keep-alive skipped its slot", "context", k.ContextID, "reason", reason)
+
+	if err := c.alloc.SkipKeepAliveSlot(ctx, k.ContextID, k.Epoch, k.NextAt, reason, next); err != nil &&
+		!errors.Is(err, alloc.ErrKeepAliveMoved) {
+		return err
+	}
+
+	return nil
 }
 
 // skipReason is the reason a slot is skipped for an answer no asking again this slot

@@ -86,6 +86,13 @@ func TestAProbeAnswersOnlyOnPositiveEvidence(t *testing.T) {
 		"Chrome's error page":            {[]probeReading{blank, {Loaded: true, Protocol: "chrome-error:"}}, ProbeAnswer{Result: ProbeUnknown, Reason: ProbeNavigationFailed}},
 		"a selector the page refused":    {[]probeReading{{Loaded: true, Protocol: "https:", Refused: true}}, ProbeAnswer{Result: ProbeUnknown, Reason: ProbeInvalidSelector}},
 		"neither, then signed out later": {[]probeReading{neither, neither, signedOut}, ProbeAnswer{Result: ProbeSignedOut}},
+		// A MOMENT DECIDES NOTHING: a sign-in link a page shows before its script finds the
+		// account, and an account shell before a redirect to the sign-in form.
+		"a sign-in link, then the account": {[]probeReading{signedOut, signedOut, signedOut, signedIn},
+			ProbeAnswer{Result: ProbeSignedIn}},
+		"an account shell, then the form": {[]probeReading{signedIn, signedIn, neither, signedOut},
+			ProbeAnswer{Result: ProbeSignedOut}},
+		"flickering to the end": {flicker(), ProbeAnswer{Result: ProbeUnknown, Reason: ProbeNotLoaded}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -109,6 +116,16 @@ func TestAProbeAnswersOnlyOnPositiveEvidence(t *testing.T) {
 			})
 		})
 	}
+}
+
+// flicker is a page whose reading changes every time, past any probe's bound.
+func flicker() []probeReading {
+	list := make([]probeReading, 0, 400)
+	for i := range 400 {
+		list = append(list, []probeReading{signedIn, signedOut}[i%2])
+	}
+
+	return list
 }
 
 // sentMethod says c was sent method.

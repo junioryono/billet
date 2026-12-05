@@ -451,7 +451,7 @@ func (c *Config) validateBrowserContexts() []error {
 			"PostgreSQL ledger may be served by a controller on another; keep contexts in s3"))
 	}
 
-	errs = append(errs, validateKeepAlive(b.KeepAlive)...)
+	errs = append(errs, validateKeepAlive(b.KeepAlive, c.Server.Browsers.Timeouts().Start)...)
 
 	if b.SaveTimeout != "" {
 		d, err := time.ParseDuration(b.SaveTimeout)
@@ -469,8 +469,9 @@ func (c *Config) validateBrowserContexts() []error {
 	return errs
 }
 
-// validateKeepAlive checks `server.browsers.contexts.keep_alive`.
-func validateKeepAlive(k *BrowserKeepAliveConfig) []error {
+// validateKeepAlive checks `server.browsers.contexts.keep_alive`, its sessions started
+// within start.
+func validateKeepAlive(k *BrowserKeepAliveConfig, start time.Duration) []error {
 	if k == nil {
 		return nil
 	}
@@ -515,11 +516,12 @@ func validateKeepAlive(k *BrowserKeepAliveConfig) []error {
 			MaxBrowserProbeTimeout))
 	}
 
-	// A SESSION LIVES LONG ENOUGH TO BE PROBED, and no longer than an hour: its lifetime asks
-	// its release however its run went.
-	if s.Lifetime < s.ProbeTimeout+time.Minute || s.Lifetime > time.Hour {
-		errs = append(errs, fmt.Errorf("%slifetime %s is not from probe_timeout and a minute (%s) to 1h", where,
-			s.Lifetime, s.ProbeTimeout+time.Minute))
+	// A SESSION LIVES LONG ENOUGH TO START AND BE PROBED, and no longer than an hour: its
+	// lifetime counts from its recording and asks its release however its run went, so one
+	// shorter than its start's bound and its probe's would end every run unasked.
+	if least := start + 2*s.ProbeTimeout + time.Minute; s.Lifetime < least || s.Lifetime > time.Hour {
+		errs = append(errs, fmt.Errorf("%slifetime %s is not from server.browsers.start_timeout, twice probe_timeout "+
+			"and a minute (%s) to 1h", where, s.Lifetime, least))
 	}
 
 	return errs

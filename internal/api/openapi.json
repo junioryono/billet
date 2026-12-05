@@ -873,7 +873,7 @@
             "type": "string"
           },
           "sign_in": {
-            "description": "SignIn is what its newest definite probe found, signed_in or signed_out, and ProbedAt when; NeedsSignIn is a sign-out not yet answered by a newer saved version, which context.needs_sign_in told once.",
+            "description": "SignIn is what its newest definite probe found, signed_in or signed_out, and ProbedAt when; NeedsSignIn is a sign-out no probe has since proved signed in, which context.needs_sign_in told once for its version.",
             "type": "string"
           }
         },

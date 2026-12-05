@@ -11,7 +11,7 @@ const goodKeepAlive = goodContexts + `  keep_alive:
     max_every: 168h
     window: 30m
     max_per_window: 20
-    lifetime: 5m
+    lifetime: 10m
     probe_timeout: 45s
 `
 
@@ -25,7 +25,7 @@ func TestAGoodKeepAliveBlockLoads(t *testing.T) {
 	}
 
 	want := KeepAliveSettings{MinEvery: 2 * time.Hour, MaxEvery: 168 * time.Hour, Window: 30 * time.Minute,
-		Lifetime: 5 * time.Minute, ProbeTimeout: 45 * time.Second, MaxPerWindow: 20}
+		Lifetime: 10 * time.Minute, ProbeTimeout: 45 * time.Second, MaxPerWindow: 20}
 	if got := cfg.Server.Browsers.Contexts.KeepAlive.Settings(); got != want {
 		t.Errorf("the keep-alive loaded as %+v, want %+v", got, want)
 	}
@@ -64,9 +64,9 @@ func TestAKeepAliveBlockIsRefusedWhatItCannotMean(t *testing.T) {
 		"a cap past its bound":          {"max_per_window: 20", "max_per_window: 200000", "max_per_window 200000"},
 		"a probe past the engine's":     {"probe_timeout: 45s", "probe_timeout: 3m", "probe_timeout 3m0s is not 1s"},
 		"a probe under a second":        {"probe_timeout: 45s", "probe_timeout: 500ms", "probe_timeout 500ms is not 1s"},
-		"a lifetime too short to probe": {"lifetime: 5m", "lifetime: 90s", "lifetime 1m30s is not from probe_timeout"},
-		"a lifetime past an hour":       {"lifetime: 5m", "lifetime: 2h", "lifetime 2h0m0s is not from"},
-		"a stray key":                   {"lifetime: 5m", "lifetime: 5m\n    every: 6h", "field every not found"},
+		"a lifetime too short to probe": {"lifetime: 10m", "lifetime: 5m", "lifetime 5m0s is not from server.browsers.start_timeout"},
+		"a lifetime past an hour":       {"lifetime: 10m", "lifetime: 2h", "lifetime 2h0m0s is not from"},
+		"a stray key":                   {"lifetime: 10m", "lifetime: 10m\n    every: 6h", "field every not found"},
 	} {
 		block := strings.Replace(goodKeepAlive, tc.from, tc.to, 1)
 		if block == goodKeepAlive {

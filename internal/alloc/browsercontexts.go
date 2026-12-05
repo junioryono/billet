@@ -1280,12 +1280,6 @@ func (a *Allocator) ForgetGoneContexts(ctx context.Context, limit int) (int, err
 				return fmt.Errorf("alloc: forget browser context %s: %w", id, err)
 			}
 
-			if n > 0 {
-				if err := q.DeleteBrowserKeepAliveRunsOfContext(ctx, id); err != nil {
-					return fmt.Errorf("alloc: forget browser context %s's keep-alive runs: %w", id, err)
-				}
-			}
-
 			removed += int(n)
 		}
 

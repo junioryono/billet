@@ -35,15 +35,6 @@ func (q *Queries) DeleteBrowserKeepAlive(ctx context.Context, contextID string) 
 	return result.RowsAffected()
 }
 
-const deleteBrowserKeepAliveRunsOfContext = `-- name: DeleteBrowserKeepAliveRunsOfContext :exec
-DELETE FROM browser_keepalive_runs WHERE context_id = $1 AND ended_at <> ''
-`
-
-func (q *Queries) DeleteBrowserKeepAliveRunsOfContext(ctx context.Context, contextID string) error {
-	_, err := q.db.ExecContext(ctx, deleteBrowserKeepAliveRunsOfContext, contextID)
-	return err
-}
-
 const deleteBrowserKeepAlivesOfApplication = `-- name: DeleteBrowserKeepAlivesOfApplication :exec
 DELETE FROM browser_keepalive_schedules WHERE application_id = $1
 `
@@ -85,8 +76,9 @@ func (q *Queries) EndBrowserKeepAliveRun(ctx context.Context, arg EndBrowserKeep
 
 const insertBrowserKeepAliveRun = `-- name: InsertBrowserKeepAliveRun :exec
 INSERT INTO browser_keepalive_runs
-   (id, context_id, application_id, slot, session_id, answer, reason, created_at, ended_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+   (id, context_id, application_id, slot, generation, session_id, answer, reason, created_at, ended_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+        $10)
 `
 
 type InsertBrowserKeepAliveRunParams struct {
@@ -94,6 +86,7 @@ type InsertBrowserKeepAliveRunParams struct {
 	ContextID     string
 	ApplicationID string
 	Slot          string
+	Generation    int64
 	SessionID     string
 	Answer        string
 	Reason        string
@@ -107,6 +100,7 @@ func (q *Queries) InsertBrowserKeepAliveRun(ctx context.Context, arg InsertBrows
 		arg.ContextID,
 		arg.ApplicationID,
 		arg.Slot,
+		arg.Generation,
 		arg.SessionID,
 		arg.Answer,
 		arg.Reason,
@@ -117,7 +111,7 @@ func (q *Queries) InsertBrowserKeepAliveRun(ctx context.Context, arg InsertBrows
 }
 
 const latestBrowserKeepAliveRun = `-- name: LatestBrowserKeepAliveRun :one
-SELECT id, context_id, application_id, slot, session_id, answer, reason, created_at, ended_at
+SELECT id, context_id, application_id, slot, generation, session_id, answer, reason, created_at, ended_at
   FROM browser_keepalive_runs WHERE context_id = $1
  ORDER BY created_at DESC, id DESC
  LIMIT 1
@@ -132,6 +126,7 @@ func (q *Queries) LatestBrowserKeepAliveRun(ctx context.Context, contextID strin
 		&i.ContextID,
 		&i.ApplicationID,
 		&i.Slot,
+		&i.Generation,
 		&i.SessionID,
 		&i.Answer,
 		&i.Reason,
@@ -144,7 +139,7 @@ func (q *Queries) LatestBrowserKeepAliveRun(ctx context.Context, contextID strin
 const listDueBrowserKeepAlives = `-- name: ListDueBrowserKeepAlives :many
 SELECT context_id, application_id, every_s, probe_url, probe_signed_in, probe_signed_out, next_at,
        attempts, paused_reason, sign_in, probed_at, sign_out_version, needs_sign_in_at, epoch,
-       created_at, created_by, updated_at
+       generation, created_at, created_by, updated_at
   FROM browser_keepalive_schedules
  WHERE paused_reason = '' AND next_at <= $1
  ORDER BY next_at, context_id
@@ -182,6 +177,7 @@ func (q *Queries) ListDueBrowserKeepAlives(ctx context.Context, arg ListDueBrows
 			&i.SignOutVersion,
 			&i.NeedsSignInAt,
 			&i.Epoch,
+			&i.Generation,
 			&i.CreatedAt,
 			&i.CreatedBy,
 			&i.UpdatedAt,
@@ -200,25 +196,21 @@ func (q *Queries) ListDueBrowserKeepAlives(ctx context.Context, arg ListDueBrows
 }
 
 const pruneBrowserKeepAliveRuns = `-- name: PruneBrowserKeepAliveRuns :exec
-DELETE FROM browser_keepalive_runs
- WHERE context_id = $1 AND ended_at <> '' AND created_at < $2
+DELETE FROM browser_keepalive_runs WHERE ended_at <> '' AND created_at < $1
 `
 
-type PruneBrowserKeepAliveRunsParams struct {
-	ContextID string
-	Before    string
-}
-
-// A context's ended runs from before before, which nothing reads any more.
-func (q *Queries) PruneBrowserKeepAliveRuns(ctx context.Context, arg PruneBrowserKeepAliveRunsParams) error {
-	_, err := q.db.ExecContext(ctx, pruneBrowserKeepAliveRuns, arg.ContextID, arg.Before)
+// Every ended run from before before, any context's, a deleted one's included: nothing
+// reads them any more, and none is inside a window's count. A run still open is kept until
+// its session ends it.
+func (q *Queries) PruneBrowserKeepAliveRuns(ctx context.Context, before string) error {
+	_, err := q.db.ExecContext(ctx, pruneBrowserKeepAliveRuns, before)
 	return err
 }
 
 const readBrowserKeepAlive = `-- name: ReadBrowserKeepAlive :one
 SELECT context_id, application_id, every_s, probe_url, probe_signed_in, probe_signed_out, next_at,
        attempts, paused_reason, sign_in, probed_at, sign_out_version, needs_sign_in_at, epoch,
-       created_at, created_by, updated_at
+       generation, created_at, created_by, updated_at
   FROM browser_keepalive_schedules WHERE context_id = $1
 `
 
@@ -240,6 +232,7 @@ func (q *Queries) ReadBrowserKeepAlive(ctx context.Context, contextID string) (B
 		&i.SignOutVersion,
 		&i.NeedsSignInAt,
 		&i.Epoch,
+		&i.Generation,
 		&i.CreatedAt,
 		&i.CreatedBy,
 		&i.UpdatedAt,
@@ -248,7 +241,7 @@ func (q *Queries) ReadBrowserKeepAlive(ctx context.Context, contextID string) (B
 }
 
 const readBrowserKeepAliveRun = `-- name: ReadBrowserKeepAliveRun :one
-SELECT id, context_id, application_id, slot, session_id, answer, reason, created_at, ended_at
+SELECT id, context_id, application_id, slot, generation, session_id, answer, reason, created_at, ended_at
   FROM browser_keepalive_runs WHERE id = $1
 `
 
@@ -260,6 +253,7 @@ func (q *Queries) ReadBrowserKeepAliveRun(ctx context.Context, id string) (Brows
 		&i.ContextID,
 		&i.ApplicationID,
 		&i.Slot,
+		&i.Generation,
 		&i.SessionID,
 		&i.Answer,
 		&i.Reason,
@@ -341,7 +335,8 @@ ON CONFLICT (context_id) DO UPDATE
    SET every_s = excluded.every_s, probe_url = excluded.probe_url,
        probe_signed_in = excluded.probe_signed_in, probe_signed_out = excluded.probe_signed_out,
        next_at = excluded.next_at, attempts = 0, paused_reason = '', updated_at = excluded.updated_at,
-       epoch = browser_keepalive_schedules.epoch + 1
+       epoch = browser_keepalive_schedules.epoch + 1,
+       generation = browser_keepalive_schedules.generation + 1
 `
 
 type UpsertBrowserKeepAliveParams struct {

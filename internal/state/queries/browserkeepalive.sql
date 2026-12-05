@@ -13,12 +13,13 @@ ON CONFLICT (context_id) DO UPDATE
    SET every_s = excluded.every_s, probe_url = excluded.probe_url,
        probe_signed_in = excluded.probe_signed_in, probe_signed_out = excluded.probe_signed_out,
        next_at = excluded.next_at, attempts = 0, paused_reason = '', updated_at = excluded.updated_at,
-       epoch = browser_keepalive_schedules.epoch + 1;
+       epoch = browser_keepalive_schedules.epoch + 1,
+       generation = browser_keepalive_schedules.generation + 1;
 
 -- name: ReadBrowserKeepAlive :one
 SELECT context_id, application_id, every_s, probe_url, probe_signed_in, probe_signed_out, next_at,
        attempts, paused_reason, sign_in, probed_at, sign_out_version, needs_sign_in_at, epoch,
-       created_at, created_by, updated_at
+       generation, created_at, created_by, updated_at
   FROM browser_keepalive_schedules WHERE context_id = @context_id;
 
 -- name: ListDueBrowserKeepAlives :many
@@ -26,7 +27,7 @@ SELECT context_id, application_id, every_s, probe_url, probe_signed_in, probe_si
 -- fires.
 SELECT context_id, application_id, every_s, probe_url, probe_signed_in, probe_signed_out, next_at,
        attempts, paused_reason, sign_in, probed_at, sign_out_version, needs_sign_in_at, epoch,
-       created_at, created_by, updated_at
+       generation, created_at, created_by, updated_at
   FROM browser_keepalive_schedules
  WHERE paused_reason = '' AND next_at <= @now
  ORDER BY next_at, context_id
@@ -48,16 +49,17 @@ DELETE FROM browser_keepalive_schedules WHERE application_id = @application_id;
 
 -- name: InsertBrowserKeepAliveRun :exec
 INSERT INTO browser_keepalive_runs
-   (id, context_id, application_id, slot, session_id, answer, reason, created_at, ended_at)
-VALUES (@id, @context_id, @application_id, @slot, @session_id, @answer, @reason, @created_at, @ended_at);
+   (id, context_id, application_id, slot, generation, session_id, answer, reason, created_at, ended_at)
+VALUES (@id, @context_id, @application_id, @slot, @generation, @session_id, @answer, @reason, @created_at,
+        @ended_at);
 
 -- name: ReadBrowserKeepAliveRun :one
-SELECT id, context_id, application_id, slot, session_id, answer, reason, created_at, ended_at
+SELECT id, context_id, application_id, slot, generation, session_id, answer, reason, created_at, ended_at
   FROM browser_keepalive_runs WHERE id = @id;
 
 -- name: LatestBrowserKeepAliveRun :one
 -- A context's newest run, which its view shows.
-SELECT id, context_id, application_id, slot, session_id, answer, reason, created_at, ended_at
+SELECT id, context_id, application_id, slot, generation, session_id, answer, reason, created_at, ended_at
   FROM browser_keepalive_runs WHERE context_id = @context_id
  ORDER BY created_at DESC, id DESC
  LIMIT 1;
@@ -83,9 +85,7 @@ SELECT CAST(COUNT(*) AS BIGINT) FROM browser_keepalive_runs
  WHERE session_id <> '' AND created_at > @since;
 
 -- name: PruneBrowserKeepAliveRuns :exec
--- A context's ended runs from before before, which nothing reads any more.
-DELETE FROM browser_keepalive_runs
- WHERE context_id = @context_id AND ended_at <> '' AND created_at < @before;
-
--- name: DeleteBrowserKeepAliveRunsOfContext :exec
-DELETE FROM browser_keepalive_runs WHERE context_id = @context_id AND ended_at <> '';
+-- Every ended run from before before, any context's, a deleted one's included: nothing
+-- reads them any more, and none is inside a window's count. A run still open is kept until
+-- its session ends it.
+DELETE FROM browser_keepalive_runs WHERE ended_at <> '' AND created_at < @before;

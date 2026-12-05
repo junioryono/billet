@@ -99,9 +99,13 @@ type KeepAlive struct {
 	SignOutVersion string
 	NeedsSignInAt  time.Time
 	Epoch          int64
-	CreatedAt      time.Time
-	CreatedBy      string
-	UpdatedAt      time.Time
+	// Generation counts its settings: one when set, one more each time it is set again. A
+	// run records the generation it was fired under, and an answer of an older one changes
+	// nothing of a keep-alive set since.
+	Generation int64
+	CreatedAt  time.Time
+	CreatedBy  string
+	UpdatedAt  time.Time
 }
 
 // KeepAliveRun is one firing of a keep-alive's slot: the session it started, or none for a
@@ -116,6 +120,8 @@ type KeepAliveRun struct {
 	Reason        RunReason
 	CreatedAt     time.Time
 	EndedAt       time.Time
+	// Generation is its keep-alive's generation when it fired.
+	Generation int64
 }
 
 // The back-off after an unknown: the first retry this long after it, doubling, never

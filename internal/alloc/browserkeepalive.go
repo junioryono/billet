@@ -327,7 +327,7 @@ func (a *Allocator) FireKeepAlive(ctx context.Context, fire KeepAliveFire) (brow
 		}
 
 		run = browser.KeepAliveRun{ID: runID, ContextID: k.ContextID, ApplicationID: k.ApplicationID,
-			Slot: fire.Slot.UTC(), SessionID: s.ID, CreatedAt: parseStamp(ts(now))}
+			Slot: fire.Slot.UTC(), Generation: k.Generation, SessionID: s.ID, CreatedAt: parseStamp(ts(now))}
 
 		if err := insertKeepAliveRunTx(ctx, q, run); err != nil {
 			return err
@@ -369,7 +369,8 @@ func (a *Allocator) SkipKeepAliveSlot(ctx context.Context, contextID string, epo
 		at := parseStamp(ts(now))
 
 		if err := insertKeepAliveRunTx(ctx, q, browser.KeepAliveRun{ID: runID, ContextID: contextID,
-			ApplicationID: k.ApplicationID, Slot: slot.UTC(), Reason: reason, CreatedAt: at, EndedAt: at}); err != nil {
+			ApplicationID: k.ApplicationID, Slot: slot.UTC(), Generation: k.Generation, Reason: reason, CreatedAt: at,
+			EndedAt: at}); err != nil {
 			return err
 		}
 
@@ -406,10 +407,8 @@ func (a *Allocator) advanceTx(ctx context.Context, q state.WriteOps, k browser.K
 		return err
 	}
 
-	if err := q.PruneBrowserKeepAliveRuns(ctx, ledgerdb.PruneBrowserKeepAliveRunsParams{
-		ContextID: k.ContextID, Before: ts(now.Add(-keepAliveRunsKept)),
-	}); err != nil {
-		return fmt.Errorf("alloc: forget browser context %s's old keep-alive runs: %w", k.ContextID, err)
+	if err := q.PruneBrowserKeepAliveRuns(ctx, ts(now.Add(-keepAliveRunsKept))); err != nil {
+		return fmt.Errorf("alloc: forget old keep-alive runs: %w", err)
 	}
 
 	return nil
@@ -483,6 +482,13 @@ func (a *Allocator) recordProbeTx(ctx context.Context, q state.WriteOps, runID s
 	}
 
 	k := keepAliveFrom(&krow)
+
+	// A RUN OF SETTINGS SINCE REPLACED (another URL, other selectors) tells the keep-alive
+	// nothing: its answer is the run's alone.
+	if row.Generation != k.Generation {
+		return false, nil
+	}
+
 	now := a.now()
 	k.SignIn, k.ProbedAt = answer, now
 
@@ -497,13 +503,15 @@ func (a *Allocator) recordProbeTx(ctx context.Context, q state.WriteOps, runID s
 			return false, fmt.Errorf("alloc: read browser context %s: %w", k.ContextID, err)
 		}
 
-		k.Attempts, k.SignOutVersion = 0, c.ReadyVersion
-
-		// ONCE FOR EACH SIGN-OUT: raised by the write that moves the keep-alive into it, and
-		// not again until a proved sign-in clears it.
-		if k.NeedsSignInAt.IsZero() {
+		// ONCE FOR EACH SIGN-OUT OF A VERSION: raised by the write that moves the keep-alive
+		// into it, or that finds a newer version signed out than the one it was told of (its
+		// end user signed in again, and that sign-in has ended too). A slot of the version told
+		// of is skipped, so it is never told twice.
+		if k.NeedsSignInAt.IsZero() || k.SignOutVersion != c.ReadyVersion {
 			k.NeedsSignInAt, raise = now, true
 		}
+
+		k.Attempts, k.SignOutVersion = 0, c.ReadyVersion
 
 		if raise {
 			if err := a.contextNeedsSignInTx(ctx, q, k.ApplicationID, k.ContextID, c.ExternalID, now); err != nil {
@@ -593,8 +601,9 @@ func setKeepAliveTx(ctx context.Context, q state.WriteOps, k browser.KeepAlive, 
 
 func insertKeepAliveRunTx(ctx context.Context, q state.WriteOps, r browser.KeepAliveRun) error {
 	if err := q.InsertBrowserKeepAliveRun(ctx, ledgerdb.InsertBrowserKeepAliveRunParams{
-		ID: r.ID, ContextID: r.ContextID, ApplicationID: r.ApplicationID, Slot: ts(r.Slot), SessionID: r.SessionID,
-		Answer: string(r.Answer), Reason: string(r.Reason), CreatedAt: ts(r.CreatedAt), EndedAt: stampOrEmpty(r.EndedAt),
+		ID: r.ID, ContextID: r.ContextID, ApplicationID: r.ApplicationID, Slot: ts(r.Slot), Generation: r.Generation,
+		SessionID: r.SessionID,
+		Answer:    string(r.Answer), Reason: string(r.Reason), CreatedAt: ts(r.CreatedAt), EndedAt: stampOrEmpty(r.EndedAt),
 	}); err != nil {
 		// THE SLOT'S UNIQUE INDEX: a second firing of one slot is refused whatever the check
 		// before it missed.
@@ -611,7 +620,8 @@ func keepAliveFrom(r *ledgerdb.BrowserKeepaliveSchedule) browser.KeepAlive {
 		Probe:  browser.KeepAliveProbe{URL: r.ProbeUrl, SignedIn: r.ProbeSignedIn, SignedOut: r.ProbeSignedOut},
 		NextAt: parseStamp(r.NextAt), Attempts: int(r.Attempts), Paused: browser.RunReason(r.PausedReason),
 		SignIn: browser.SignIn(r.SignIn), ProbedAt: endedStamp(r.ProbedAt), SignOutVersion: r.SignOutVersion,
-		NeedsSignInAt: endedStamp(r.NeedsSignInAt), Epoch: r.Epoch, CreatedAt: parseStamp(r.CreatedAt),
+		NeedsSignInAt: endedStamp(r.NeedsSignInAt), Epoch: r.Epoch, Generation: r.Generation,
+		CreatedAt: parseStamp(r.CreatedAt),
 		CreatedBy: r.CreatedBy, UpdatedAt: parseStamp(r.UpdatedAt),
 	}
 }
@@ -620,6 +630,6 @@ func keepAliveRunFrom(r *ledgerdb.BrowserKeepaliveRun) browser.KeepAliveRun {
 	return browser.KeepAliveRun{
 		ID: r.ID, ContextID: r.ContextID, ApplicationID: r.ApplicationID, Slot: parseStamp(r.Slot),
 		SessionID: r.SessionID, Answer: browser.SignIn(r.Answer), Reason: browser.RunReason(r.Reason),
-		CreatedAt: parseStamp(r.CreatedAt), EndedAt: endedStamp(r.EndedAt),
+		CreatedAt: parseStamp(r.CreatedAt), EndedAt: endedStamp(r.EndedAt), Generation: r.Generation,
 	}
 }

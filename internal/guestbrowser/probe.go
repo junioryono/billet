@@ -92,6 +92,10 @@ const (
 	MaxProbeWithin = 2 * time.Minute
 	MinProbeWithin = time.Second
 	probePoll      = 250 * time.Millisecond
+	// probeSettle is how long one answer must hold, reading after reading, before it is
+	// given: a page that renders a sign-in link before its script finds the account, or an
+	// account shell before its redirect to the sign-in form, answers nothing on a moment.
+	probeSettle = 2 * time.Second
 	// probeCloseBound bounds closing the probe's page once it has answered.
 	probeCloseBound = 5 * time.Second
 )
@@ -231,31 +235,51 @@ func runProbe(ctx context.Context, c cdpCaller, sessionFor func(context.Context,
 	return pollProbe(ctx, c, session, script)
 }
 
-// pollProbe reads the page in session until a reading decides, or ctx ends.
+// pollProbe reads the page in session until an answer has held for probeSettle, or ctx
+// ends. A sign-in or a sign-out is given only once every reading across probeSettle said
+// it; one still settling when ctx ends is not_loaded, never the answer it was settling on.
 func pollProbe(ctx context.Context, c cdpCaller, session, script string) ProbeAnswer {
 	last := ProbeNotLoaded
+
+	var (
+		held  ProbeResult
+		since time.Time
+	)
 
 	for {
 		var r probeReading
 
 		// A READING THAT FAILED (a navigation tore the page's context down between two
-		// readings) decides nothing: the next one is taken.
+		// readings) decides nothing: the next one is taken, and an answer settling holds.
 		if err := evaluate(ctx, c, session, script, &r); err == nil {
+			reading := ProbeResult("")
+
 			switch {
 			case r.Protocol == "chrome-error:":
 				return ProbeAnswer{Result: ProbeUnknown, Reason: ProbeNavigationFailed}
 			case r.Protocol != "http:" && r.Protocol != "https:" || !r.Loaded:
 				// NOT YET THE PAGE: the blank page a new target opens on, or one still loading.
+				last = ProbeNotLoaded
 			case r.Refused:
 				return ProbeAnswer{Result: ProbeUnknown, Reason: ProbeInvalidSelector}
 			case r.In && !r.Out:
-				return ProbeAnswer{Result: ProbeSignedIn}
+				reading = ProbeSignedIn
 			case r.Out && !r.In:
-				return ProbeAnswer{Result: ProbeSignedOut}
+				reading = ProbeSignedOut
 			case r.In && r.Out:
 				last = ProbeBoth
 			default:
 				last = ProbeNeither
+			}
+
+			switch {
+			case reading == "":
+				held = ""
+			case reading != held:
+				// A NEW ANSWER STARTS ITS SETTLING, and one it replaced is forgotten.
+				held, since, last = reading, time.Now(), ProbeNotLoaded
+			case time.Since(since) >= probeSettle:
+				return ProbeAnswer{Result: held}
 			}
 		}
 

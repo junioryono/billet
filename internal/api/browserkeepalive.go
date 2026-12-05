@@ -93,8 +93,8 @@ type KeepAliveResponse struct {
 	// (the browser refused a selector).
 	Paused string `json:"paused,omitempty"`
 	// SignIn is what its newest definite probe found, signed_in or signed_out, and
-	// ProbedAt when; NeedsSignIn is a sign-out not yet answered by a newer saved version,
-	// which context.needs_sign_in told once.
+	// ProbedAt when; NeedsSignIn is a sign-out no probe has since proved signed in, which
+	// context.needs_sign_in told once for its version.
 	SignIn      string `json:"sign_in,omitempty"`
 	ProbedAt    string `json:"probed_at,omitempty"`
 	NeedsSignIn bool   `json:"needs_sign_in"`

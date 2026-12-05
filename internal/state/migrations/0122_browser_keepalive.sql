@@ -49,6 +49,7 @@ CREATE TABLE browser_keepalive_schedules (
     sign_out_version TEXT NOT NULL DEFAULT '',
     needs_sign_in_at TEXT NOT NULL DEFAULT '',
     epoch INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0),
+    generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1),
     created_at TEXT NOT NULL,
     created_by TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
@@ -70,6 +71,7 @@ CREATE TABLE browser_keepalive_runs (
     context_id TEXT NOT NULL,
     application_id TEXT NOT NULL,
     slot TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0,
     session_id TEXT NOT NULL DEFAULT '',
     answer TEXT NOT NULL DEFAULT '',
     reason TEXT NOT NULL DEFAULT '',
