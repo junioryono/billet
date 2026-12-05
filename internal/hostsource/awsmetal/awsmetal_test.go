@@ -123,6 +123,46 @@ func TestAnOrderLaunchesItsShapesImageWithTheBootPayload(t *testing.T) {
 	}
 }
 
+// A NESTED SHAPE'S LAUNCH ASKS FOR NESTED VIRTUALISATION, and a metal shape's does not:
+// a virtual host launched without it has no /dev/kvm for a guest.
+func TestANestedShapesOrderAsksForNestedVirtualization(t *testing.T) {
+	t.Parallel()
+	f := &fakeHosts{}
+	s, err := newSource(f, Config{Region: "us-west-2", Location: "us-west-2a", Shapes: []Shape{
+		{Type: "m8i.xlarge", Arch: config.ArchX64, Image: "ami-x64", Nested: true},
+		{Type: "z1d.metal", Arch: config.ArchX64, Image: "ami-x64"},
+	}, Account: func(context.Context) (string, error) { return "111122223333", nil }})
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	for _, shape := range []string{"m8i.xlarge", "z1d.metal"} {
+		if _, err := s.Order(t.Context(), hostsource.Request{Order: "o-" + strings.ReplaceAll(shape, ".", "-"),
+			Shape: shape, Boot: hostsource.NewSecret([]byte("join"))}); err != nil {
+			t.Fatalf("order %s: %v", shape, err)
+		}
+	}
+	if len(f.launched) != 2 || !f.launched[0].NestedVirtualization || f.launched[1].NestedVirtualization {
+		t.Fatalf("launched %v, want m8i.xlarge nested and z1d.metal not", f.launched)
+	}
+}
+
+// A SHAPE IS NESTED EXACTLY WHEN IT IS NOT .metal, and a source told otherwise is not
+// built: a metal launch carrying the option, or a virtual one without it, rents a host
+// that runs no guest.
+func TestAShapeWhoseNestingContradictsItsTypeIsRefused(t *testing.T) {
+	t.Parallel()
+	for _, shape := range []Shape{
+		{Type: "m8i.xlarge", Arch: config.ArchX64, Image: "ami-x64"},
+		{Type: "z1d.metal", Arch: config.ArchX64, Image: "ami-x64", Nested: true},
+	} {
+		_, err := newSource(&fakeHosts{}, Config{Region: "us-west-2", Location: "us-west-2a", Shapes: []Shape{shape},
+			Account: func(context.Context) (string, error) { return "111122223333", nil }})
+		if err == nil || !strings.Contains(err.Error(), "nested") {
+			t.Errorf("%+v: new = %v, want a refusal naming its nesting", shape, err)
+		}
+	}
+}
+
 // AN ORDER THIS SOURCE CANNOT HONOUR AS ASKED is refused before anything is launched.
 func TestAnOrderOutsideTheDeclaredShapesIsRefused(t *testing.T) {
 	t.Parallel()

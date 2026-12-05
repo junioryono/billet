@@ -225,7 +225,7 @@ func (c *Config) validatePoolSite() []error {
 			for _, choice := range c.Server.Pool.Architectures[a].Order {
 				if choice.Source != PoolSourceAWSMetal {
 					errs = append(errs, fmt.Errorf("server.pool.init_args name an ebs-s3 store, which only a host "+
-						"on AWS metal can attach, and server.pool.architectures.%s orders from %s", a, choice.Source))
+						"on AWS (aws-metal) can attach, and server.pool.architectures.%s orders from %s", a, choice.Source))
 				}
 			}
 		}
@@ -240,8 +240,9 @@ func (c *Config) validatePoolSite() []error {
 	return errs
 }
 
-// PoolConfig is server.pool: a pool of rented bare metal the control plane orders
-// Firecracker hosts from, ahead of demand (ADR-030).
+// PoolConfig is server.pool: a pool of rented hosts the control plane orders
+// Firecracker hosts from, ahead of demand (ADR-030): bare metal, or nested-virtualisation
+// types a dated probe proved.
 type PoolConfig struct {
 	// JoinServer is the node-wire address an ordered host dials to join, host:port,
 	// as that host reaches it.
@@ -273,6 +274,30 @@ type PoolConfig struct {
 	AWSMetal *PoolAWSMetal `yaml:"aws_metal,omitempty"`
 	// PhoenixNAP is the phoenixNAP Bare Metal Cloud source.
 	PhoenixNAP *PoolPhoenixNAP `yaml:"phoenixnap,omitempty"`
+}
+
+// ChoiceHost is the measured type a choice orders, and whether billet measured what its
+// host offers: an AWS type a dated probe measured with its own share. A type known only
+// by its size would be counted at all of it, more than its node offers once its Ceph and
+// its kernel have theirs, and the pool grows one host at a time for it instead.
+func (p *PoolConfig) ChoiceHost(choice PoolChoice) (HostType, bool) {
+	h, ok := p.ChoiceType(choice)
+	if !ok || h.Probed == "" {
+		return HostType{}, false
+	}
+
+	return h, true
+}
+
+// ChoiceType is the type a choice orders where billet knows it, metal or nested, by its
+// size alone where its share was never measured: no host of it could place a shape
+// larger than that. Only an AWS host's type is known to billet.
+func (p *PoolConfig) ChoiceType(choice PoolChoice) (HostType, bool) {
+	if p == nil || choice.Source != PoolSourceAWSMetal {
+		return HostType{}, false
+	}
+
+	return KnownHostType(choice.Shape)
 }
 
 // InitArgValues are server.pool.init_args by flag, each flag's value as init will read
@@ -604,12 +629,26 @@ func (m *PoolAWSMetal) validate() []error {
 		}
 	}
 
-	// A POOL HOST RUNS FIRECRACKER, WHICH NEEDS KVM, and on AWS only a bare-metal type
-	// has it. Every such type names it (`m7gd.metal`, `c7i.metal-24xl`).
+	// A POOL HOST RUNS FIRECRACKER, WHICH NEEDS KVM. A .metal type has it. A virtual
+	// type has it only under nested virtualisation, and the pool orders one only once a
+	// dated probe on that exact type proved Firecracker runs there: a type nobody booted
+	// a guest on is a host rented that may never run a job, billed until a person looks.
 	for i, s := range m.Shapes {
-		if !strings.Contains(s.Type, ".metal") {
-			errs = append(errs, fmt.Errorf("server.pool.aws_metal.shapes[%d].type %q is not a bare-metal type; a pool "+
-				"host runs Firecracker, which needs the KVM only a .metal type has", i, s.Type))
+		h, known := KnownHostType(s.Type)
+		if !MetalType(s.Type) {
+			if h, known = ProbedNestedType(s.Type); !known {
+				errs = append(errs, fmt.Errorf("server.pool.aws_metal.shapes[%d].type %q is neither a bare-metal type "+
+					"nor a nested-virtualisation type a dated probe proved Firecracker runs on (/dev/kvm, a guest "+
+					"booted, a snapshot taken and restored), which %s records", i, s.Type, HostTypesRecord))
+
+				continue
+			}
+		}
+		// A SHAPE'S ARCHITECTURE IS DECLARED, NEVER LOOKED UP, and a type billet knows is
+		// held to it: a host of the other machine would boot no guest the tier names.
+		if known && s.Arch.Valid() && s.Arch != h.Arch {
+			errs = append(errs, fmt.Errorf("server.pool.aws_metal.shapes[%d] declares %s %s, and it is %s", i,
+				s.Type, s.Arch, h.Arch))
 		}
 	}
 

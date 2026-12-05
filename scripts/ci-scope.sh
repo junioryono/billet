@@ -98,7 +98,7 @@ is_replay_input() {
 		internal/deploymentid/* | internal/dispatch/* | internal/durablefile/* | \
 		internal/endpoint/* | internal/fakeactions/* | internal/flightrecorder/* | internal/github/* | internal/guestassets/* | \
 		internal/browser/* | internal/browserctl/* | internal/schedule/* | internal/schedulectl/* | internal/guestattach/* | internal/guestbrowser/* | internal/guesthold/* | internal/guestreport/* | internal/joblog/* | internal/peercred/* | internal/relay/* | \
-		internal/awsidentity/* | internal/containerimage/* | internal/egress/* | internal/hostauthority/* | internal/hostsource/* | internal/imageaccept/* | internal/jobtrace/* | internal/lifeops/* | \
+		internal/awsidentity/* | internal/containerimage/* | internal/egress/* | internal/hostauthority/* | internal/hostsource/* | internal/hosttype/* | internal/imageaccept/* | internal/jobtrace/* | internal/lifeops/* | \
 		internal/importcheck/* | internal/lease/* | internal/macoslimit/* | internal/metrics/* | internal/notices/* | \
 		internal/node/* | internal/nodeapi/* | internal/nodeclient/* | internal/nodeending/* | internal/nodeplane/* | \
 		internal/pool/* | internal/joinconsole/* | internal/releaseproof/* | internal/power/* | internal/psi/* | internal/drivewear/* | internal/imagesource/* | internal/provenance/* | internal/regularfile/* | internal/releasesource/* | \

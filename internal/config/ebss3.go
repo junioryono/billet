@@ -87,11 +87,11 @@ func (c *Config) validateEBSS3Node() []error {
 		return nil
 	}
 	// AN EC2 NODE, whose volumes it attaches to its jobs' instances, OR A FIRECRACKER NODE
-	// ON AWS METAL, which attaches them to its own instance and hands them to its guests
+	// ON EC2 (metal or a nested-virtualisation type), which attaches them to its own instance and hands them to its guests
 	// (ADR-030). Its guests' root disks stay on node.ceph, which it still requires. Either
 	// way the volumes attach only to EC2 instances in their availability zone.
 	if c.Node.Provider != ProviderEC2 && c.Node.Provider != ProviderFirecracker {
-		return []error{fmt.Errorf("node.ebs_s3 is set but this node's provider is %s; EBS volumes attach only to EC2 instances in their availability zone, which an ec2 node launches and a firecracker node on AWS metal runs on", c.Node.Provider)}
+		return []error{fmt.Errorf("node.ebs_s3 is set but this node's provider is %s; EBS volumes attach only to EC2 instances in their availability zone, which an ec2 node launches and a firecracker node on EC2 runs on", c.Node.Provider)}
 	}
 
 	e := c.Node.EBSS3

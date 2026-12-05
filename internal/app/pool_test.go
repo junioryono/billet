@@ -397,3 +397,66 @@ func TestAPoolHostsBootDialsTheEnrollmentListener(t *testing.T) {
 		t.Fatalf("join ran as %q, want it to dial the enrollment listener", args)
 	}
 }
+
+// EVERY CHOICE THE ASSEMBLY BUILDS CARRIES WHAT A HOST OF IT OFFERS, from the measured
+// type's size less its share (#1030), so the pool orders a surge at once; a size billet
+// never measured, phoenixNAP's among them, stays zero, and the pool grows one at a time.
+func TestEveryPoolChoiceCarriesItsMeasuredOffer(t *testing.T) {
+	t.Parallel()
+	pc := &config.PoolConfig{
+		Architectures: map[config.Arch]config.PoolArch{config.ArchX64: {Floor: 1, Max: 4, Order: []config.PoolChoice{
+			{Source: config.PoolSourceAWSMetal, Shape: "m8id.xlarge"},
+			{Source: config.PoolSourceAWSMetal, Shape: "z1d.metal"},
+			{Source: config.PoolSourcePhoenixNAP, Shape: "s2.c2.small", Location: "PHX"},
+			{Source: config.PoolSourcePhoenixNAP, Shape: "m8id.xlarge", Location: "PHX"},
+		}}},
+		AWSMetal:   &config.PoolAWSMetal{},
+		PhoenixNAP: &config.PoolPhoenixNAP{},
+	}
+	got := poolPolicies(pc)[config.ArchX64]
+	if got.Floor != 1 || got.Max != 4 || len(got.Choices) != 4 {
+		t.Fatalf("policy = %+v", got)
+	}
+	// THE NESTED TYPE AT WHAT IT WAS MEASURED TO OFFER; the metal type, whose own share
+	// was never measured, unsized; and a phoenixNAP shape unsized whatever its name.
+	// AND EACH TYPE BILLET LISTS CARRIES ITS WHOLE SIZE, which bounds the metal one.
+	for i, want := range []struct {
+		vcpu, wholeVCPU     int
+		memory, wholeMemory config.ByteSize
+	}{
+		{3, 4, 10 * config.GiB, 16 * config.GiB},
+		{0, 48, 0, 384 * config.GiB},
+		{0, 0, 0, 0},
+		{0, 0, 0, 0},
+	} {
+		c := got.Choices[i]
+		if c.VCPU != want.vcpu || c.Memory != want.memory || c.WholeVCPU != want.wholeVCPU ||
+			c.WholeMemory != want.wholeMemory {
+			t.Errorf("choice %d (%s) offers %d vCPU and %s of %d and %s, want %d and %s of %d and %s", i, c.Shape,
+				c.VCPU, c.Memory, c.WholeVCPU, c.WholeMemory, want.vcpu, want.memory, want.wholeVCPU, want.wholeMemory)
+		}
+	}
+}
+
+// THE POOL IS TOLD THE SITE ITS HOSTS JOIN AT AND THE DEPLOYMENT'S CEILING, so a tier
+// confined elsewhere is no demand of its, and no surge is sized past what the allocator
+// would ever buy.
+func TestThePoolIsToldItsSiteAndTheCeiling(t *testing.T) {
+	t.Parallel()
+	cfg := &config.Config{
+		Server: &config.ServerConfig{MaxVCPU: 96, MaxMemory: 384 * config.GiB, Pool: &config.PoolConfig{
+			InitArgs: []string{"--site=aws-us-west-2a"}, RefusalBackoff: "7m",
+			Architectures: map[config.Arch]config.PoolArch{config.ArchX64: {Max: 2, Order: []config.PoolChoice{
+				{Source: config.PoolSourceAWSMetal, Shape: "m8id.xlarge"},
+			}}},
+			AWSMetal: &config.PoolAWSMetal{},
+		}},
+		Tiers: []config.Tier{{Label: "t"}},
+	}
+	terms := poolTerms(cfg)
+	if terms.Site != "aws-us-west-2a" || terms.CeilingVCPU != 96 || terms.CeilingMemory != 384*config.GiB ||
+		terms.RefusalBackoff != 7*time.Minute ||
+		len(terms.Tiers) != 1 || terms.Archs[config.ArchX64].Choices[0].VCPU != 3 {
+		t.Fatalf("the pool is told %+v", terms)
+	}
+}

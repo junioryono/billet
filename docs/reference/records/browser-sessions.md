@@ -90,3 +90,17 @@ Measured on 2026-12-03 on the shared Linux test host under its heavy lock, with 
 Each figure runs from the API's answer to a start or a release (the ledger's record of the request, which the node's long-poll carries) to the first read that found its outcome recorded; the 8-view rows are the second run, after the test timed from the answer rather than from the request, and every viewer was held to its budget and to at least 80% of it (each counted on its own).
 
 Lease commands took no longer with views streaming: they travel the long-poll, and views the relay channel, a connection of their own. Each view was held to its 4 MiB a second, its rate counted over ten seconds after its first two, which hold its one-second burst. Not measured here: a real guest's engine and a network between the plane and its node, which a real view's frames cross.
+
+## On EC2 nested-virtualisation hosts, and on metal of their CPU (#1030)
+
+Measured on 2026-12-05 in us-west-2, each host quiet (nothing else placed on it) and prepared by the pool-host prelude, with `TestRealFirecrackerRunsABrowserSession` run in its sandbox: one browser golden of 2 vCPU and 4 GiB built from the host's own guest image, then five sessions one after another, each restored, started, driven to a page from the network and destroyed. Chrome 158.0.8127.107; the CPU the Xeon 6975P-C on every host. The pool hosts record ([bare-metal-hosts.md](bare-metal-hosts.md)) has the hosts' probes and their shares.
+
+| Host | The golden built | Launch to a usable CDP endpoint | Of it, the restore | Chrome's start | A page from the network |
+|---|---|---|---|---|---|
+| `m8id.metal-48xl` | 81.4 s | 5.92 to 6.93 s | 2.35 to 3.01 s | 3.14 to 4.22 s | 275 to 357 ms |
+| `m8id.4xlarge`, nested | 22.3 s | 7.06 to 7.43 s | 3.56 to 4.04 s | 3.09 to 3.42 s | 282 to 377 ms |
+| `m8id.xlarge`, nested | 77.7 s | 6.54 to 11.96 s (four of five under 9.4 s) | 3.31 to 8.76 s | 2.93 to 5.32 s | not kept |
+
+- **Nested costs about a second, in the restore**, whose page faults cross two hypervisors nested. Chrome's start was no quicker on metal than on a nested host with room, its guest's 2 vCPU starting it either way.
+- **The smallest size is the slowest and the least even.** An `m8id.xlarge` offers its guests 3 vCPU, so the session's 2 share the host with its own Ceph and node, and its restore took up to 8.8 s.
+- **Against the reference point.** Browser Use publishes 825 ms at p50 and 1.35 s at p99 for a headless browser with no uniqueness barrier. Every session here is headful, verified from a page and started only on a fork proved unique (ADR-042), and each figure is a quiet host's: starting sessions faster on such a host is #1030's second part, measured before and after in its own section here.

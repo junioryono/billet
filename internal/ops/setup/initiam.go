@@ -174,8 +174,9 @@ func cmdInitIAM(ctx context.Context, env cli.Env, args []string) error {
 	// backend: it asks whether the node's compute runs on this machine, and an
 	// operator who reaches it needs to know which providers it is asking about rather
 	// than being told what theirs is not.
-	// A FIRECRACKER NODE ON AWS METAL CALLS ONE AWS API, its site's ebs-s3 store, which
-	// it reaches with its pool host's instance profile (ADR-030).
+	// A FIRECRACKER NODE ON EC2 CALLS ONE AWS API, its site's ebs-s3 store, which it
+	// reaches with its instance profile, a pool host's or a configured node's, on metal
+	// or a nested-virtualisation type (ADR-030, #1030).
 	if cfg.Node.Provider == config.ProviderFirecracker && cfg.Node.EBSS3 != nil {
 		if *builder || *payloadBucket != "" || *builderSubnet != "" || *builderGroup != "" ||
 			*roleARN != "" || *buildRole || *controllerSweep || *account != "" {
@@ -190,7 +191,7 @@ func cmdInitIAM(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("`billet init iam` describes a REMOTE node's role, but node.provider "+
 			"is %s, which runs work on this host — an IAM policy is only meaningful for a "+
 			"backend that calls an AWS API, which means %s or %s, or a firecracker node "+
-			"with node.ebs_s3 on AWS metal",
+			"with node.ebs_s3 on EC2",
 			cfg.Node.Provider, config.ProviderEC2, config.ProviderCodeBuild)
 	}
 
@@ -252,9 +253,11 @@ func cmdInitIAM(ctx context.Context, env cli.Env, args []string) error {
 	return nil
 }
 
-// printMetalCacheIAM prints the role a pool host's instance profile carries for a
-// Firecracker node on AWS metal: its site's ebs-s3 store, and attaching that store's
-// volumes to its own instance (ADR-030). It launches nothing, so it is NoCompute.
+// printMetalCacheIAM prints the role a Firecracker node's instance profile carries on
+// EC2, a pool host's or a configured node's: its site's ebs-s3 store, and attaching that
+// store's volumes to its own instance (ADR-030). It launches nothing, so it is NoCompute.
+// A node that is no pool host attaches to itself only once its instance carries the
+// node-owner tag, which it says on stderr, since the policy is the document on stdout.
 func printMetalCacheIAM(env cli.Env, cfg *config.Config, kmsKeyARN, deployment string, accountWide bool) error {
 	owner, err := resolveDeploymentOwner(cfg, deployment, accountWide)
 	if err != nil {
@@ -292,11 +295,14 @@ func printMetalCacheIAM(env cli.Env, cfg *config.Config, kmsKeyARN, deployment s
 	}
 
 	fmt.Fprintln(env.Stdout, string(body))
+	fmt.Fprintf(env.Stderr, "a node that is no pool host attaches its cache volumes to itself only once its own "+
+		"instance carries the tag %s=%s (a pool host carries %s instead)\n", ec2.NodeOwnerTagKey, owner,
+		ec2.PoolOwnerTagKey)
 
 	return nil
 }
 
-// printPoolIAM prints the control plane's grant over its AWS bare-metal pool
+// printPoolIAM prints the control plane's grant over its AWS pool
 // (ADR-030): a NoCompute policy carrying the pool statements and nothing else, scoped
 // to this deployment's pool-owner tag.
 //

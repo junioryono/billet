@@ -12,6 +12,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/hosttype"
 	"github.com/junioryono/billet/internal/initconfig"
 )
 
@@ -92,6 +93,10 @@ func refuseTartOffAppleSilicon(profile initconfig.Profile, namedHost bool) error
 // the rule that a probe on the development machine is not evidence about the
 // builder, arriving as a red CI run behind a green `scripts/gates/check.sh`.
 var detectHostCapacity = config.DetectHostCapacity
+
+// readHostType is hosttype.Read behind a seam, for the same reason: a generation a test
+// drives describes the EC2 type the test chose, never the runner's own.
+var readHostType = hosttype.Read
 
 // hostName is os.Hostname behind a seam.
 //

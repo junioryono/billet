@@ -34,8 +34,8 @@ func TestAPoolHostsIdlenessDecidesItsReleaseInOneTransaction(t *testing.T) {
 
 	idle, err := a.PoolIdleHosts(ctx)
 	if err != nil || len(idle) != 1 || idle[0].Order != "pa" || idle[0].Node != node ||
-		idle[0].Arch != config.ArchX64 || !idle[0].Since.Equal(start) {
-		t.Fatalf("a host just admitted: %+v, %v; want it idle since its admission", idle, err)
+		idle[0].Arch != config.ArchX64 || !idle[0].Since.Equal(start) || !idle[0].Joined.Equal(start) {
+		t.Fatalf("a host just admitted: %+v, %v; want it idle since its admission, and joined then", idle, err)
 	}
 
 	now = start.Add(10 * time.Minute)
@@ -60,8 +60,8 @@ func TestAPoolHostsIdlenessDecidesItsReleaseInOneTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	idle, err = a.PoolIdleHosts(ctx)
-	if err != nil || len(idle) != 1 || !idle[0].Since.Equal(ended) {
-		t.Fatalf("after its job: %+v, %v; want it idle since the job ended", idle, err)
+	if err != nil || len(idle) != 1 || !idle[0].Since.Equal(ended) || !idle[0].Joined.Equal(start) {
+		t.Fatalf("after its job: %+v, %v; want it idle since the job ended, still joined at its admission", idle, err)
 	}
 	if err := a.ReleaseIdlePoolHost(ctx, "pa", ended.Add(-time.Second), 0, "idle"); !errors.Is(err, ErrPoolHostNotIdle) {
 		t.Fatalf("a host idle for less than the cutoff answered %v", err)
