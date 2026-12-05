@@ -470,8 +470,10 @@ func (a *Allocator) AdmitBrowserView(ctx context.Context, applicationID, id, ses
 // opened a view, once the edge upgraded the viewer's connection after AdmitBrowserView
 // admitted it, and on the token's first open tells live_view.opened (#1028). A viewer
 // that reconnects, which anyone holding the token may do in a loop, tells nothing past
-// the first. It judges nothing again: the view is open. A token not of applicationID
-// answers ErrBrowserLiveViewNotFound and records nothing.
+// the first. It judges the token, its key and its session again, as its admission did
+// but for the token's time: ErrBrowserLiveViewNotFound for a token not of applicationID,
+// revoked, or whose key or application ended, and ErrBrowserViewNotRunning for a session
+// that no longer runs, each recording nothing.
 func (a *Allocator) MarkBrowserViewOpened(ctx context.Context, applicationID, id string) error {
 	if !edgeSessionID.MatchString(id) || !edgeSessionID.MatchString(applicationID) {
 		return ErrBrowserLiveViewNotFound
@@ -485,13 +487,22 @@ func (a *Allocator) MarkBrowserViewOpened(ctx context.Context, applicationID, id
 			return err
 		}
 
-		v := &adm.View
-		if v.ApplicationID != applicationID {
+		// JUDGED AGAIN, as its admission was but for its time, which an open view outlives:
+		// a token revoked, a key or an application ended, or a session no longer running
+		// since its admission records nothing, and the edge ends the view it opened.
+		now := a.now()
+		v, k, s := &adm.View, &adm.Key, &adm.Session
+
+		switch {
+		case v.ApplicationID != applicationID || !v.Mode.Valid() || !v.RevokedAt.IsZero() ||
+			k.ApplicationID != v.ApplicationID || !k.StandsAt(now) || s.ApplicationID != v.ApplicationID:
 			return ErrBrowserLiveViewNotFound
+		case s.State != browser.StateRunning:
+			return fmt.Errorf("%w: session %s is %s", ErrBrowserViewNotRunning, s.ID, s.State)
 		}
 
 		first, err := q.MarkBrowserLiveViewOpened(ctx, ledgerdb.MarkBrowserLiveViewOpenedParams{
-			OpenedAt: ts(a.now()), ViewID: v.ID})
+			OpenedAt: ts(now), ViewID: v.ID})
 		if err != nil {
 			return fmt.Errorf("alloc: record live view %s's open: %w", v.ID, err)
 		}

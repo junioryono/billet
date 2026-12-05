@@ -237,6 +237,11 @@ func TestADataFieldOutsideItsShapeIsLeftOut(t *testing.T) {
 			strings.Contains(string(body), "View") || !strings.Contains(string(body), `"type":"session.ended"`) {
 			t.Errorf("%s: rendered %s, %v", name, body, err)
 		}
+
+		// ONLY THAT FIELD IS LEFT OUT: the rest of its data is told.
+		if name != "session" && !strings.Contains(string(body), `"session_id":"`+strings.Repeat("c", 32)+`"`) {
+			t.Errorf("%s: a field outside its shape took the rest of the data with it: %s", name, body)
+		}
 	}
 }
 

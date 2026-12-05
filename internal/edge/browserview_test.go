@@ -1105,34 +1105,42 @@ func TestAViewsOpenIsRecordedOnceUpgradedOrItEnds(t *testing.T) {
 
 	_ = s.Close()
 
-	failed := newViewRig(t, false)
-	failed.views.markErr = errors.New("the ledger did not answer")
+	// A RECORD REFUSED ENDS THE VIEW AS WHAT REFUSED IT: its token's end and its session's
+	// stop as themselves, so the viewer does not connect again, and anything else as a
+	// relay lost, which it does.
+	for markErr, want := range map[error]int{
+		errors.New("the ledger did not answer"): websocket.CloseRelayLost,
+		ErrViewEnded:                            websocket.CloseAuthorisationEnded,
+		ErrViewMoved:                            websocket.CloseMoved,
+	} {
+		failed := newViewRig(t, false)
+		failed.views.markErr = markErr
 
-	s, err = failed.open(t, viewToken)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-
-	done := make(chan error, 1)
-
-	go func() {
-		_, err := io.ReadAll(s)
-		done <- err
-	}()
-
-	select {
-	case err := <-done:
-		if code := websocket.CloseCode(err); code != websocket.CloseRelayLost {
-			t.Errorf("a view whose open was not recorded closed with %d (%v), want %d", code, err,
-				websocket.CloseRelayLost)
+		s, err := failed.open(t, viewToken)
+		if err != nil {
+			t.Fatalf("open: %v", err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("a view whose open was not recorded was never ended")
-	}
 
-	waitFor(t, func() bool { _, _, aborted, _ := failed.views.counts(); return aborted == 1 })
+		done := make(chan error, 1)
 
-	if got := failed.views.marks(); got != 1 {
-		t.Errorf("the open was asked to be recorded %d times", got)
+		go func() {
+			_, err := io.ReadAll(s)
+			done <- err
+		}()
+
+		select {
+		case err := <-done:
+			if code := websocket.CloseCode(err); code != want {
+				t.Errorf("a view whose record answered %v closed with %d (%v), want %d", markErr, code, err, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("a view whose record answered %v was never ended", markErr)
+		}
+
+		waitFor(t, func() bool { _, _, aborted, _ := failed.views.counts(); return aborted == 1 })
+
+		if got := failed.views.marks(); got != 1 {
+			t.Errorf("the open was asked to be recorded %d times", got)
+		}
 	}
 }

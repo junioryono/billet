@@ -2,11 +2,14 @@ package fleetops
 
 import (
 	"encoding/json"
+	"errors"
+	"flag"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
@@ -79,10 +82,22 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 		{"webhook", "show", hookAddress},
 		{"webhook", "set", "backend", "hooks.example/v1/s3cr3t-path"},
 		{"webhook", "show", "hooks.example:8443/s3cr3t-path"},
+		{"webhook", "test", "backend", "--wait=localhost:8080/hooks/s3cr3t"},
+		{"webhook", "show", "10.0.0.5:8443/s3cr3t"},
+		{"webhook", "show", "10.0.0.5/s3cr3t"},
+		{"webhook", "show", "[::1]:8443/s3cr3t"},
+		{"webhook", "show", "my-host:8443"},
+		{"webhook", "show", "hooks.example?token=t0k3n"},
+		{"webhook", "show", "https:/hooks.example/s3cr3t"},
+		{"webhook", "set", "backend", "--https://hooks.example/s3cr3t"},
+		{"webhook", "set", "backend", "--url-stdin=https://hooks.example/s3cr3t?a=b"},
+		{"webhook", "show", "whsec_s3cr3tMfKQ9r8GKYqrTwjUPD8ILPZIo2La"},
+		{"webhook", "hooks.example:443/s3cr3t"},
 	} {
-		err := appsErr(t, cfg, "", args...)
-		if err == nil || !strings.Contains(err.Error(), "never given as an argument") || leaksAddress(err.Error()) {
-			t.Errorf("%v answered %v", args, err)
+		err, printed := webhookRefusal(t, cfg, args...)
+		if err == nil || !strings.Contains(err.Error(), "never given as an argument") || leaksAddress(err.Error()) ||
+			leaksAddress(printed) || strings.Contains(err.Error()+printed, "whsec_") {
+			t.Errorf("%v answered %v, printing %q", args, err, printed)
 		}
 	}
 
@@ -90,18 +105,26 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 	// WITHOUT BEING QUOTED, since what was given may be an address however it is written.
 	for args, want := range map[[5]string]string{
 		{"webhook", "set", "backend", "--url-stdin", "s3cr3t-stray"}:  "not ones it takes",
-		{"webhook", "show", "backend", "--wait=s3cr3t", ""}:           "not ones it takes",
+		{"webhook", "test", "backend", "--wait=s3cr3t", ""}:           "not ones it takes",
+		{"webhook", "test", "backend", "--s3cr3t-flag", ""}:           "not ones it takes",
 		{"webhook", "show", "hooks.example-s3cr3t", "", ""}:           "no application has that id or name",
 		{"webhook", "rotate-secret", "s3cr3t.example", "", ""}:        "no application has that id or name",
 		{"webhook", "remove", "t0k3n", "", ""}:                        "no application has that id or name",
 		{"webhook", "test", "hooks.example/no-scheme-s3cr3t", "", ""}: "never given as an argument",
+		{"webhook", "set", "backend", "--url-file", "t0k3n/hook.url"}: "names an absolute path",
+		{"webhook", "s3cr3t-command", "", "", ""}:                     "not an applications webhook command",
 	} {
 		given := slices.DeleteFunc(slices.Clone(args[:]), func(s string) bool { return s == "" })
 
-		err := appsErr(t, cfg, "", given...)
-		if err == nil || !strings.Contains(err.Error(), want) || leaksAddress(err.Error()) {
-			t.Errorf("%v answered %v; want %q, quoting nothing", given, err, want)
+		err, printed := webhookRefusal(t, cfg, given...)
+		if err == nil || !strings.Contains(err.Error(), want) || leaksAddress(err.Error()) || leaksAddress(printed) {
+			t.Errorf("%v answered %v, printing %q; want %q, quoting nothing", given, err, printed, want)
 		}
+	}
+
+	// A REQUEST FOR HELP IS ANSWERED, as every command answers it.
+	if out, _ := webhookHelp(t, cfg, "webhook", "test", "-h"); !strings.Contains(out, "-wait") {
+		t.Errorf("help printed %q", out)
 	}
 
 	// A FILE OTHERS CAN READ IS REFUSED; ONE ONLY ITS OWNER READS IS TAKEN.
@@ -122,6 +145,11 @@ func TestAnOperatorSetsAWebhookAndSeesItsSecretOnce(t *testing.T) {
 	again, _ := apps(t, cfg, "", "webhook", "set", "backend", "--url-file", file)
 	if again = strings.TrimSpace(again); !strings.HasPrefix(again, "whsec_") || again == secret {
 		t.Fatalf("a second set printed %q; want a new secret", again)
+	}
+
+	// WHAT WAS SET IS THE ADDRESS THE FILE HELD, as the deliverer opens it.
+	if got := openedAddress(t, cfg); got != hookAddress {
+		t.Fatalf("the webhook opens to an address of %d bytes, not the one given", len(got))
 	}
 
 	// A PLAIN-HTTP ADDRESS TO ANOTHER HOST CARRIES ITS CREDENTIAL IN THE CLEAR.
@@ -201,4 +229,55 @@ func TestAnOperatorRotatesTestsAndRemovesAWebhook(t *testing.T) {
 		!strings.Contains(err.Error(), "no webhook") {
 		t.Fatalf("a test with no webhook answered %v", err)
 	}
+}
+
+// webhookRefusal runs `billet applications` with args and answers its error and all it
+// printed, stdout and stderr together.
+func webhookRefusal(t *testing.T, cfg string, args ...string) (error, string) {
+	t.Helper()
+
+	env, out, errs := appsEnv("")
+	err := runApplications(t.Context(), env, append(args, "--config", cfg), acmeOwner)
+
+	return err, out.String() + errs.String()
+}
+
+// webhookHelp runs `billet applications` with args, a request for help, and answers what
+// it printed.
+func webhookHelp(t *testing.T, cfg string, args ...string) (string, string) {
+	t.Helper()
+
+	env, out, errs := appsEnv("")
+	if err := runApplications(t.Context(), env, append(args, "--config", cfg), acmeOwner); err != nil &&
+		!errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("help answered %v", err)
+	}
+
+	return out.String(), errs.String()
+}
+
+// openedAddress is the address application backend's webhook opens to, as the deliverer
+// opens it.
+func openedAddress(t *testing.T, cfgPath string) string {
+	t.Helper()
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a := ledgerOf(t, cfgPath)
+
+	ap, err := a.ApplicationNamed(t.Context(), "backend")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hook, err := app.OpenApplicationWebhook(t.Context(), a, app.SealingRing(t.Context(), cfg, webhookDeployment, a),
+		ap.ID, time.Now())
+	if err != nil {
+		t.Fatalf("OpenApplicationWebhook: %v", err)
+	}
+
+	return string(hook.URL())
 }

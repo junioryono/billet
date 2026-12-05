@@ -1122,6 +1122,11 @@ func (a *Allocator) ReleasedWithoutSave(ctx context.Context, sessionID, reason s
 			return err
 		}
 
+		// A SESSION THAT SAVED LOST NOTHING, whatever asks after.
+		if saved, err := savedTx(ctx, q, &s); err != nil || saved {
+			return err
+		}
+
 		if _, err := q.FailSavingVersionOfSession(ctx, ledgerdb.FailSavingVersionOfSessionParams{
 			Reason: boundDetail(reason), SettledAt: ts(a.now()), SessionID: sessionID,
 		}); err != nil {
@@ -1130,6 +1135,23 @@ func (a *Allocator) ReleasedWithoutSave(ctx context.Context, sessionID, reason s
 
 		return a.lostSaveTx(ctx, q, sessionID, reason)
 	})
+}
+
+// savedTx says whether session s's save is kept: its version of its context READY, or
+// superseded by a later one.
+func savedTx(ctx context.Context, q state.WriteOps, s *browser.Session) (bool, error) {
+	v, err := q.ReadBrowserContextVersionOfSession(ctx, s.ID)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("alloc: read session %s's version: %w", s.ID, err)
+	}
+
+	vs := browser.VersionState(v.State)
+
+	return v.ContextID == s.ContextID && (vs == browser.VersionReady || vs == browser.VersionSuperseded), nil
 }
 
 // failSaveOfSessionTx settles a persisting session's save in flight failed, for why, in the
@@ -1169,14 +1191,8 @@ func (a *Allocator) endPersistingTx(ctx context.Context, q state.WriteOps, s *br
 		return err
 	}
 
-	v, err := q.ReadBrowserContextVersionOfSession(ctx, s.ID)
-
-	switch {
-	case err == nil && v.ContextID == s.ContextID && (browser.VersionState(v.State) == browser.VersionReady ||
-		browser.VersionState(v.State) == browser.VersionSuperseded):
-		return nil
-	case err != nil && !errors.Is(err, sql.ErrNoRows):
-		return fmt.Errorf("alloc: read session %s's version: %w", s.ID, err)
+	if saved, err := savedTx(ctx, q, s); err != nil || saved {
+		return err
 	}
 
 	ended, err := q.EndBrowserSessionPersist(ctx, s.ID)

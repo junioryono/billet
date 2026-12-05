@@ -18,6 +18,7 @@ import (
 	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/browser"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/edge"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/relay/mux"
@@ -205,6 +206,7 @@ type cdpLedgerFake struct {
 	opens      []openAsked
 	opened     int
 	marked     [][2]string
+	markErr    error
 }
 
 // BrowserSessionEmbedOrigins answers the one session's application as embedded nowhere.
@@ -311,7 +313,7 @@ func (l *cdpLedgerFake) MarkBrowserViewOpened(_ context.Context, applicationID, 
 
 	l.marked = append(l.marked, [2]string{applicationID, id})
 
-	return nil
+	return l.markErr
 }
 
 func newCDPLedger() *cdpLedgerFake {
@@ -953,7 +955,12 @@ func TestALastAdmissionPastTheOpensBoundAdmitsNone(t *testing.T) {
 		l := viewLedger()
 		session := l.session
 		l.openAnswer = func(ctx context.Context) (browser.Session, error) {
-			<-ctx.Done()
+			// HELD UNTIL THE OPEN'S BOUND ENDS IT, or failed here if nothing bounds it.
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Minute):
+				t.Error("the last admission was not bounded by the open's wait")
+			}
 
 			if admits {
 				return session, nil
@@ -1040,5 +1047,42 @@ func TestALiveViewsMintCarriesItsKeysContextsScope(t *testing.T) {
 		if ledger.asked.Contexts != contexts {
 			t.Errorf("a mint by a key whose browser:contexts is %t asked the ledger %t", contexts, ledger.asked.Contexts)
 		}
+	}
+}
+
+// A VIEW'S OPEN RECORD REFUSED IS SAID IN THE EDGE'S WORDS: a token, a key or an
+// application ended is the view's end, a session not running is its stop, and anything
+// else is the ledger's own error.
+func TestAViewsOpenRecordRefusedIsSaidInTheEdgesWords(t *testing.T) {
+	t.Parallel()
+
+	other := errors.New("the ledger did not answer")
+
+	for refused, want := range map[error]error{
+		alloc.ErrBrowserLiveViewNotFound: edge.ErrViewEnded,
+		alloc.ErrBrowserViewNotRunning:   edge.ErrViewMoved,
+		other:                            other,
+	} {
+		l := viewLedger()
+		l.markErr = refused
+
+		e := &edgeBrowserCDP{a: l, plane: &cdpStreamsFake{}, base: t.Context(), every: time.Minute,
+			log: slog.New(slog.DiscardHandler)}
+
+		ref, rr := e.ResolveView(t.Context(), "s1", "h-view")
+		if rr != nil {
+			t.Fatalf("ResolveView: %v", rr)
+		}
+
+		st, rr := e.OpenView(t.Context(), ref)
+		if rr != nil {
+			t.Fatalf("OpenView: %v", rr)
+		}
+
+		if err := st.Opened(t.Context()); !errors.Is(err, want) {
+			t.Errorf("a record refused with %v answered %v, want %v", refused, err, want)
+		}
+
+		st.End()
 	}
 }

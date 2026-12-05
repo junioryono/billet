@@ -405,7 +405,16 @@ func (e *edgeBrowserCDP) OpenView(ctx context.Context, ref edge.ViewRef) (*edge.
 
 	return &edge.ViewStream{Stream: o.stream, Life: o.life, Abort: o.abort, End: o.end,
 		Opened: func(ctx context.Context) error {
-			return e.a.MarkBrowserViewOpened(ctx, ref.ApplicationID, ref.ViewID)
+			err := e.a.MarkBrowserViewOpened(ctx, ref.ApplicationID, ref.ViewID)
+
+			switch {
+			case errors.Is(err, alloc.ErrBrowserLiveViewNotFound):
+				return edge.ErrViewEnded
+			case errors.Is(err, alloc.ErrBrowserViewNotRunning):
+				return edge.ErrViewMoved
+			}
+
+			return err
 		}}, nil
 }
 

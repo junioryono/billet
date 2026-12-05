@@ -158,6 +158,29 @@ func (q *Queries) FailApplicationWebhookDeliveriesOf(ctx context.Context, arg Fa
 	return result.RowsAffected()
 }
 
+const giveUpApplicationWebhookDeliveriesBefore = `-- name: GiveUpApplicationWebhookDeliveriesBefore :execrows
+UPDATE application_webhook_deliveries
+   SET state = 'failed', last_error = $1, settled_at = $2
+ WHERE state = 'pending' AND created_at < CAST($3 AS TEXT)
+`
+
+type GiveUpApplicationWebhookDeliveriesBeforeParams struct {
+	LastError string
+	SettledAt string
+	Before    string
+}
+
+// Gives up on every delivery still owed whose event was told before @before: what its
+// webhook could not be sent while its event was kept, so an event is never kept for ever
+// for a webhook that never opens. It counts no try.
+func (q *Queries) GiveUpApplicationWebhookDeliveriesBefore(ctx context.Context, arg GiveUpApplicationWebhookDeliveriesBeforeParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, giveUpApplicationWebhookDeliveriesBefore, arg.LastError, arg.SettledAt, arg.Before)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const giveUpApplicationWebhookDelivery = `-- name: GiveUpApplicationWebhookDelivery :execrows
 UPDATE application_webhook_deliveries
    SET state = 'failed', last_error = $1, settled_at = $2
@@ -269,7 +292,12 @@ func (q *Queries) InsertApplicationWebhook(ctx context.Context, arg InsertApplic
 
 const insertApplicationWebhookDelivery = `-- name: InsertApplicationWebhookDelivery :exec
 INSERT INTO application_webhook_deliveries (event_id, application_id, event_type, state, next_at, created_at)
-VALUES ($1, $2, $3, 'pending', $4, $5)
+VALUES ($1, $2, $3, 'pending',
+        (SELECT COALESCE(MAX(d.next_at), CAST($4 AS TEXT))
+           FROM application_webhook_deliveries d
+          WHERE d.application_id = $2 AND d.state = 'pending'
+            AND d.next_at > CAST($4 AS TEXT)),
+        $5)
 `
 
 type InsertApplicationWebhookDeliveryParams struct {
@@ -280,6 +308,9 @@ type InsertApplicationWebhookDeliveryParams struct {
 	CreatedAt     string
 }
 
+// Owes an event's delivery, due at @next_at or, while its webhook's destination waits out a
+// failed try, when the deliveries it already owes are next due: a new event joins its
+// destination's wait rather than asking a destination that is not answering again at once.
 func (q *Queries) InsertApplicationWebhookDelivery(ctx context.Context, arg InsertApplicationWebhookDeliveryParams) error {
 	_, err := q.db.ExecContext(ctx, insertApplicationWebhookDelivery,
 		arg.EventID,
@@ -577,6 +608,28 @@ func (q *Queries) ReadApplicationWebhookDelivery(ctx context.Context, eventID st
 		&i.SettledAt,
 	)
 	return i, err
+}
+
+const restartApplicationWebhookDeliveries = `-- name: RestartApplicationWebhookDeliveries :execrows
+UPDATE application_webhook_deliveries
+   SET next_at = $1, attempts = 0, last_error = ''
+ WHERE application_id = $2 AND state = 'pending'
+`
+
+type RestartApplicationWebhookDeliveriesParams struct {
+	Now           string
+	ApplicationID string
+}
+
+// Starts what an application's webhook is owed afresh at @now, its tries and its wait: a
+// webhook set over another is a new destination, owed what the other was, with tries of
+// its own.
+func (q *Queries) RestartApplicationWebhookDeliveries(ctx context.Context, arg RestartApplicationWebhookDeliveriesParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, restartApplicationWebhookDeliveries, arg.Now, arg.ApplicationID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const retryApplicationWebhookDeliveries = `-- name: RetryApplicationWebhookDeliveries :execrows

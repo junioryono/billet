@@ -168,7 +168,17 @@ func (a *Allocator) ForgetApplicationEventsBefore(ctx context.Context, before ti
 	var forgot int64
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		n, err := state.WriteQueries(tx).DeleteApplicationEventsBefore(ctx, ts(before))
+		q := state.WriteQueries(tx)
+
+		// WHAT IS STILL OWED PAST ITS EVENT'S RETENTION IS GIVEN UP ON FIRST: a webhook that
+		// never opens, its keys absent from this host, holds no event for ever.
+		if _, err := q.GiveUpApplicationWebhookDeliveriesBefore(ctx,
+			ledgerdb.GiveUpApplicationWebhookDeliveriesBeforeParams{LastError: deliveryOutlivedItsEvent,
+				SettledAt: ts(a.now()), Before: ts(before)}); err != nil {
+			return fmt.Errorf("alloc: give up on the webhook deliveries owed since before %s: %w", ts(before), err)
+		}
+
+		n, err := q.DeleteApplicationEventsBefore(ctx, ts(before))
 		if err != nil {
 			return fmt.Errorf("alloc: forget the application events before %s: %w", ts(before), err)
 		}
@@ -180,6 +190,10 @@ func (a *Allocator) ForgetApplicationEventsBefore(ctx context.Context, before ti
 
 	return forgot, err
 }
+
+// deliveryOutlivedItsEvent is why a delivery still owed when its event's retention ended
+// was given up on.
+const deliveryOutlivedItsEvent = "it was not delivered while its event was kept"
 
 // ForgetWebhookDeliveriesBefore deletes the deliveries settled before before, and answers
 // how many. One still owed is kept.
@@ -435,6 +449,11 @@ func (a *Allocator) PutApplicationWebhook(ctx context.Context, w SealedWebhook, 
 		kind := application.EventWebhookSet
 		if change == WebhookRotate {
 			kind = application.EventWebhookSecretRotated
+		} else if _, err := q.RestartApplicationWebhookDeliveries(ctx,
+			ledgerdb.RestartApplicationWebhookDeliveriesParams{Now: at, ApplicationID: w.ApplicationID}); err != nil {
+			// A NEW DESTINATION IS OWED WHAT THE OLD ONE WAS, afresh: neither the old one's
+			// wait nor its spent tries.
+			return fmt.Errorf("alloc: start application %s's webhook deliveries afresh: %w", w.ApplicationID, err)
 		}
 
 		return a.recordApplicationEventTx(ctx, q, w.ApplicationID, kind, "", by,

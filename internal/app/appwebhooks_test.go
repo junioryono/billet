@@ -28,6 +28,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alerts"
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/appevent"
 	"github.com/junioryono/billet/internal/application"
 	"github.com/junioryono/billet/internal/config"
@@ -323,8 +324,23 @@ func TestAWebhooksValuesAreBoundToTheirFields(t *testing.T) {
 	}
 
 	if _, err := OpenApplicationWebhook(t.Context(), r.a, r.ring, r.app.ID, r.clock()); !errors.Is(err,
-		errWebhookUnopened) {
-		t.Fatalf("a webhook whose fields were swapped opened: %v", err)
+		errWebhookUnopened) || !errors.Is(err, sealing.ErrWrongKey) {
+		t.Fatalf("a webhook whose fields were swapped opened: %v; want its place refused", err)
+	}
+
+	// ONE THAT IS NOT A VALUE BILLET SEALED NEVER OPENS EITHER, and is no could-not-tell.
+	if err := r.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE application_webhooks SET sealed_url = 'not base64!'
+			WHERE application_id = $1`, r.app.ID)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := OpenApplicationWebhook(t.Context(), r.a, r.ring, r.app.ID, r.clock()); !errors.Is(err,
+		errWebhookUnopened) || !errors.Is(err, sealing.ErrMalformed) {
+		t.Fatalf("a webhook whose address is not one billet sealed answered %v", err)
 	}
 }
 
@@ -548,8 +564,9 @@ func TestAWebhookThatCannotBeOpenedIsReported(t *testing.T) {
 	r.advance(time.Hour)
 	passed(t, r.deliverer())
 
-	if d := r.delivery(t, id); d.State != alloc.DeliveryFailed || d.LastError != "its webhook was removed" {
-		t.Fatalf("a delivery whose webhook went reads %+v", d)
+	if d := r.delivery(t, id); d.State != alloc.DeliveryFailed || d.LastError != "its webhook was removed" ||
+		d.Attempts != 1 {
+		t.Fatalf("a delivery whose webhook went reads %+v; want the one try it had, and no more", d)
 	}
 }
 
@@ -638,9 +655,6 @@ func TestAHangingDestinationHoldsUpNoWrite(t *testing.T) {
 		t.Fatal("an event's write waited on a hanging delivery")
 	}
 
-	// A SECOND LOOK STARTS NO SECOND TURN: once everything is let go and joined, the
-	// destination was asked once, where a second turn would have asked it again.
-	d.pass(t.Context())
 	letGo()
 	d.turns.Wait()
 
@@ -648,7 +662,38 @@ func TestAHangingDestinationHoldsUpNoWrite(t *testing.T) {
 	defer sendsMu.Unlock()
 
 	if sends != 1 {
-		t.Fatalf("the hanging destination was asked %d times; a second look started a second turn", sends)
+		t.Fatalf("the hanging destination was asked %d times", sends)
+	}
+}
+
+// A LOOK STARTS NO SECOND TURN OF AN APPLICATION WHOSE TURN IS UNDER WAY, whatever it is
+// owed: the one under way is staged as the deliverer records it.
+func TestALookStartsNoSecondTurnOfAnApplication(t *testing.T) {
+	t.Parallel()
+
+	r := newWebhookRig(t)
+	rc := newReceiver(t, http.StatusOK)
+	r.set(t, rc.srv.URL+"/hooks")
+	id := r.tell(t)
+
+	d := r.deliverer()
+	d.running[r.app.ID] = true
+
+	passed(t, d)
+
+	if got := rc.sent(); len(got) != 0 {
+		t.Fatalf("an application whose turn was under way was sent %d", len(got))
+	}
+
+	if dl := r.delivery(t, id); dl.State != alloc.DeliveryPending || dl.Attempts != 0 {
+		t.Fatalf("its delivery reads %+v", dl)
+	}
+
+	delete(d.running, r.app.ID)
+	passed(t, d)
+
+	if got := rc.sent(); len(got) != 1 {
+		t.Fatalf("once its turn ended it was sent %d", len(got))
 	}
 }
 
@@ -761,6 +806,7 @@ func TestNoMoreThanItsPlacesOfApplicationsAreSentToAtOnce(t *testing.T) {
 		mu        sync.Mutex
 		inFlight  int
 		mostAtTop int
+		sent      int
 	)
 
 	letGo := func() { once.Do(func() { close(release) }) }
@@ -769,6 +815,7 @@ func TestNoMoreThanItsPlacesOfApplicationsAreSentToAtOnce(t *testing.T) {
 	d.send = func(ctx context.Context, _ string, _ alerts.URL, _ []byte, _ http.Header) error {
 		mu.Lock()
 		inFlight++
+		sent++
 		mostAtTop = max(mostAtTop, inFlight)
 		mu.Unlock()
 
@@ -813,14 +860,18 @@ func TestNoMoreThanItsPlacesOfApplicationsAreSentToAtOnce(t *testing.T) {
 	d.turns.Wait()
 
 	mu.Lock()
-	most := mostAtTop
+	most, all := mostAtTop, sent
 	mu.Unlock()
 
-	if most != webhookApplicationsAtOnce {
-		t.Fatalf("%d applications were sent to at once; want %d", most, webhookApplicationsAtOnce)
+	if most != webhookApplicationsAtOnce || all != webhookApplicationsAtOnce {
+		t.Fatalf("%d applications were sent to at once, %d in all; want %d", most, all, webhookApplicationsAtOnce)
 	}
 
-	// THE ONE LEFT OUT IS SENT TO AT THE NEXT LOOK.
+	// ONE WAS LEFT OUT OF THE LOOK, AND IS SENT TO AT THE NEXT.
+	if owed, err := r.a.ApplicationsOwedDeliveries(t.Context(), r.clock(), 100); err != nil || len(owed) != 1 {
+		t.Fatalf("after the look, owed: %v, %v; want the one left out", owed, err)
+	}
+
 	passed(t, d)
 
 	if owed, err := r.a.ApplicationsOwedDeliveries(t.Context(), r.clock(), 100); err != nil || len(owed) != 0 {
@@ -871,12 +922,17 @@ func TestTheDelivererRunsUntilStoppedAndJoinsItsTurns(t *testing.T) {
 	hold := make(chan struct{})
 	held := make(chan struct{})
 
-	var holding atomic.Bool
+	var (
+		holding            atomic.Bool
+		heldOnce, freeOnce sync.Once
+	)
+
+	free := func() { freeOnce.Do(func() { close(hold) }) }
 
 	send := d.send
 	d.send = func(ctx context.Context, name string, address alerts.URL, body []byte, header http.Header) error {
 		if holding.Load() {
-			close(held)
+			heldOnce.Do(func() { close(held) })
 			<-hold
 
 			return errors.New("alerts: the request failed: it was stopped")
@@ -894,6 +950,13 @@ func TestTheDelivererRunsUntilStoppedAndJoinsItsTurns(t *testing.T) {
 		d.Run(ctx)
 		close(ran)
 	}()
+
+	// NEVER OUTLIVING THE TEST, whatever it ends on: the rig's ledger closes after.
+	t.Cleanup(func() {
+		stop()
+		free()
+		<-ran
+	})
 
 	// AN EVENT TOLD AFTER IT STARTED IS DELIVERED BY A LATER TICK.
 	first := r.tell(t)
@@ -926,7 +989,7 @@ func TestTheDelivererRunsUntilStoppedAndJoinsItsTurns(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 
-	close(hold)
+	free()
 
 	select {
 	case <-ran:
@@ -1298,5 +1361,273 @@ func TestAWebhookThatCouldNotBeOpenedCountsNoTry(t *testing.T) {
 
 	if d := r.delivery(t, id); d.State != alloc.DeliveryDelivered {
 		t.Fatalf("once its key read again the delivery reads %+v", d)
+	}
+}
+
+// A TURN WHOSE ANSWERS ARE NOT RECORDED ENDS: a ledger that reads and does not write is
+// never sent the same deliveries again and again within one turn.
+func TestATurnWhoseAnswersAreNotRecordedEnds(t *testing.T) {
+	t.Parallel()
+
+	r := newWebhookRig(t)
+	rc := newReceiver(t, http.StatusOK)
+	r.set(t, rc.srv.URL+"/hooks")
+
+	for range webhookDeliveriesATurn + 1 {
+		r.tell(t)
+	}
+
+	// EVERY WRITE OF A DELIVERY REFUSED, its reads answered.
+	if err := r.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `CREATE TRIGGER deliveries_refused BEFORE UPDATE ON
+			application_webhook_deliveries BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	passed(t, r.deliverer())
+
+	if got := rc.sent(); len(got) != 1 {
+		t.Fatalf("a turn whose answer was not recorded sent %d", len(got))
+	}
+}
+
+// A WEBHOOK THAT DOES NOT OPEN IS CHARGED AS THE ROW THAT WAS READ: one removed and set
+// again while it was being opened is owed nothing of the old one's failure.
+func TestAWebhookThatDoesNotOpenIsChargedAsTheRowRead(t *testing.T) {
+	t.Parallel()
+
+	r := newWebhookRig(t)
+	rc := newReceiver(t, http.StatusOK)
+	r.set(t, rc.srv.URL+"/old")
+	first := r.tell(t)
+
+	// THE OLD ROW'S ADDRESS DOES NOT OPEN.
+	if err := r.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE application_webhooks SET sealed_url = sealed_secret
+			WHERE application_id = $1`, r.app.ID)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var told string
+
+	d := r.deliverer()
+	ring := d.ring
+	d.ring = func(ctx context.Context) sealing.Ring {
+		// THE OPERATOR REMOVES AND SETS IT AGAIN BETWEEN THE ROW'S READ AND ITS OPEN, and an
+		// event is told to the new one.
+		if told == "" {
+			if _, err := r.a.RemoveApplicationWebhook(ctx, r.app.ID, "operator test"); err != nil {
+				t.Errorf("RemoveApplicationWebhook: %v", err)
+			}
+
+			r.set(t, rc.srv.URL+"/new")
+			told = r.tell(t)
+		}
+
+		return ring(ctx)
+	}
+
+	passed(t, d)
+
+	if told == "" {
+		t.Fatal("the webhook was never opened, so the test proves nothing")
+	}
+
+	if dl := r.delivery(t, told); dl.State != alloc.DeliveryPending || dl.Attempts != 0 || dl.LastError != "" {
+		t.Fatalf("the new webhook's delivery was charged the old one's failure: %+v", dl)
+	}
+
+	if dl := r.delivery(t, first); dl.State != alloc.DeliveryFailed || dl.LastError != "its webhook was removed" {
+		t.Fatalf("the old webhook's delivery reads %+v", dl)
+	}
+}
+
+// A TRY OF A WEBHOOK REMOVED AND SET AGAIN WHILE IT WAS UNDER WAY CHARGES THE NEW ONE
+// NOTHING: the new one is at its first version again, under a new data key, and only the
+// data key tells the two apart.
+func TestAFailedTryOfAReplacedWebhookChargesTheNewOneNothing(t *testing.T) {
+	t.Parallel()
+
+	r := newWebhookRig(t)
+	rc := newReceiver(t, http.StatusInternalServerError)
+	r.set(t, rc.srv.URL+"/old")
+	r.tell(t)
+
+	var told string
+
+	d := r.deliverer()
+	d.send = func(ctx context.Context, name string, address alerts.URL, body []byte, header http.Header) error {
+		err := sendWebhook(ctx, name, address, body, header)
+
+		removeThenSet(t, r, rc.srv.URL+"/new")
+		told = r.tell(t)
+
+		return err
+	}
+
+	passed(t, d)
+
+	if w, err := r.a.ReadApplicationWebhook(t.Context(), r.app.ID); err != nil || w.Version != 1 {
+		t.Fatalf("the new webhook reads %+v, %v; the test needs it at its first version", w, err)
+	}
+
+	if dl := r.delivery(t, told); dl.State != alloc.DeliveryPending || dl.Attempts != 0 || dl.LastError != "" ||
+		!dl.NextAt.Equal(r.clock()) {
+		t.Fatalf("the new webhook's delivery was charged the old one's try: %+v", dl)
+	}
+}
+
+// AN EVENT TOLD WHILE ITS DESTINATION WAITS OUT A FAILED TRY IS NOT SENT BEFORE THE WAIT:
+// a destination that is not answering is asked once a try, not once an event.
+func TestAnEventToldDuringAWaitIsNotSentBeforeIt(t *testing.T) {
+	t.Parallel()
+
+	r := newWebhookRig(t)
+	rc := newReceiver(t, http.StatusInternalServerError)
+	r.set(t, rc.srv.URL+"/hooks")
+	r.tell(t)
+
+	d := r.deliverer()
+	passed(t, d)
+
+	r.advance(time.Second)
+	r.tell(t)
+	passed(t, d)
+
+	if got := rc.sent(); len(got) != 1 {
+		t.Fatalf("a destination waiting out a failed try was asked %d times", len(got))
+	}
+
+	r.advance(webhookRetryFirst)
+	passed(t, d)
+
+	if got := rc.sent(); len(got) != 2 {
+		t.Fatalf("after its wait the destination was asked %d times; want once more", len(got))
+	}
+}
+
+// AN EVENT THE LOG NO LONGER HOLDS IS GIVEN UP ON, never sent, counting no try.
+func TestAnEventNoLongerKeptIsGivenUpOn(t *testing.T) {
+	t.Parallel()
+
+	r := newWebhookRig(t)
+	rc := newReceiver(t, http.StatusOK)
+	r.set(t, rc.srv.URL+"/hooks")
+	id := r.tell(t)
+
+	if err := r.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `DELETE FROM application_event_log WHERE id = $1`, id)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	passed(t, r.deliverer())
+
+	if got := rc.sent(); len(got) != 0 {
+		t.Fatalf("an event no longer kept was sent %d times", len(got))
+	}
+
+	if dl := r.delivery(t, id); dl.State != alloc.DeliveryFailed || dl.Attempts != 0 ||
+		dl.LastError != "its event is no longer kept" {
+		t.Fatalf("an event no longer kept left its delivery %+v", dl)
+	}
+}
+
+// THE API'S EVENTS AND WEBHOOK VIEW ARE READ FROM THE LEDGER as the edge reads them: the
+// stream a page after a place, each event with its row's id, and where the webhook's
+// deliveries stand only for a key that reads events, its counts and its last failure.
+func TestTheEdgeReadsAnApplicationsEventsAndWebhookFromTheLedger(t *testing.T) {
+	t.Parallel()
+
+	r := newWebhookRig(t)
+	rc := newReceiver(t, http.StatusNotFound)
+	r.set(t, rc.srv.URL+"/hooks")
+
+	first, second, third := r.tell(t), r.tell(t), r.tell(t)
+
+	// THE FIRST REFUSED FOR GOOD, the rest still owed.
+	d := r.deliverer()
+	d.send = func(ctx context.Context, name string, address alerts.URL, body []byte, header http.Header) error {
+		if header.Get(appevent.HeaderID) != first {
+			return errors.New("alerts: the request failed: it was stopped")
+		}
+
+		return sendWebhook(ctx, name, address, body, header)
+	}
+
+	passed(t, d)
+
+	e := edgeApplications{a: r.a, now: r.clock}
+
+	page, err := e.After(t.Context(), r.app.ID, 1, 10)
+	if err != nil || len(page) != 2 || page[0].Seq != 2 || page[0].ID != second || page[1].ID != third ||
+		!strings.Contains(string(page[0].Payload), second) {
+		t.Fatalf("the page after 1 is %+v, %v", page, err)
+	}
+
+	key := func(name string, scopes ...string) string {
+		k, err := r.a.CreateApplicationKey(t.Context(), alloc.NewApplicationKey{ApplicationID: r.app.ID,
+			Hash: strings.Repeat(name[:1], 64), Prefix: "bak_" + strings.Repeat(name[:1], 8), Label: name,
+			Scopes: scopes, By: "operator test"})
+		if err != nil {
+			t.Fatalf("CreateApplicationKey: %v", err)
+		}
+
+		return k.ID
+	}
+
+	reads := key("a", "events:read")
+	sessions := key("b", "browser:sessions")
+
+	v, err := e.Application(t.Context(), r.app.ID, reads)
+	if w := v.Webhook; err != nil || !w.Configured || w.Pending != 2 || w.Failed != 1 ||
+		!strings.Contains(w.LastFailure, "404") || w.LastFailureAt.IsZero() {
+		t.Fatalf("a key reading events was shown %+v, %v", v.Webhook, err)
+	}
+
+	if v, err := e.Application(t.Context(), r.app.ID, sessions); err != nil || v.Webhook != (api.WebhookView{}) {
+		t.Fatalf("a key that does not read events was shown %+v, %v", v.Webhook, err)
+	}
+}
+
+// THE EDGE OFFERS AN APPLICATION'S EVENTS where it takes applications' keys: read from the
+// source, since what an edge's API is built with is otherwise unobservable here.
+func TestTheEdgeOffersTheEventStream(t *testing.T) {
+	t.Parallel()
+
+	file, err := parser.ParseFile(token.NewFileSet(), "edge.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	found := false
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+
+		if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "WithEvents" && len(call.Args) == 1 {
+			if lit, ok := call.Args[0].(*ast.CompositeLit); ok {
+				if typ, ok := lit.Type.(*ast.Ident); ok && typ.Name == "edgeApplications" {
+					found = true
+				}
+			}
+		}
+
+		return true
+	})
+
+	if !found {
+		t.Fatal("edge.go builds its API with no api.WithEvents(edgeApplications{...})")
 	}
 }

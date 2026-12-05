@@ -23,6 +23,14 @@ SELECT seq, id, event_type, at, payload
  ORDER BY seq
  LIMIT CAST(@max_rows AS BIGINT);
 
+-- name: GiveUpApplicationWebhookDeliveriesBefore :execrows
+-- Gives up on every delivery still owed whose event was told before @before: what its
+-- webhook could not be sent while its event was kept, so an event is never kept for ever
+-- for a webhook that never opens. It counts no try.
+UPDATE application_webhook_deliveries
+   SET state = 'failed', last_error = @last_error, settled_at = @settled_at
+ WHERE state = 'pending' AND created_at < CAST(@before AS TEXT);
+
 -- name: DeleteApplicationEventsBefore :execrows
 -- Forgets the events older than @before whose delivery is not still owed.
 DELETE FROM application_event_log
@@ -61,8 +69,24 @@ UPDATE application_webhooks
 DELETE FROM application_webhooks WHERE application_id = @application_id;
 
 -- name: InsertApplicationWebhookDelivery :exec
+-- Owes an event's delivery, due at @next_at or, while its webhook's destination waits out a
+-- failed try, when the deliveries it already owes are next due: a new event joins its
+-- destination's wait rather than asking a destination that is not answering again at once.
 INSERT INTO application_webhook_deliveries (event_id, application_id, event_type, state, next_at, created_at)
-VALUES (@event_id, @application_id, @event_type, 'pending', @next_at, @created_at);
+VALUES (@event_id, @application_id, @event_type, 'pending',
+        (SELECT COALESCE(MAX(d.next_at), CAST(@next_at AS TEXT))
+           FROM application_webhook_deliveries d
+          WHERE d.application_id = @application_id AND d.state = 'pending'
+            AND d.next_at > CAST(@next_at AS TEXT)),
+        @created_at);
+
+-- name: RestartApplicationWebhookDeliveries :execrows
+-- Starts what an application's webhook is owed afresh at @now, its tries and its wait: a
+-- webhook set over another is a new destination, owed what the other was, with tries of
+-- its own.
+UPDATE application_webhook_deliveries
+   SET next_at = @now, attempts = 0, last_error = ''
+ WHERE application_id = @application_id AND state = 'pending';
 
 -- name: ListApplicationsWithDueDeliveries :many
 -- The applications owed a delivery now, the one owed longest first, bounded: an
