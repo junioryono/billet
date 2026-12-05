@@ -696,6 +696,10 @@ func TestAHostBelowTheStartsWireIsAskedNothing(t *testing.T) {
 	if n := h.wire.count(nodeapi.CommandBrowserLaunch); n != 0 {
 		t.Errorf("a host below the start's wire was asked its start again %d times", n)
 	}
+
+	if n := h.wire.count(nodeapi.CommandWorkspaceFind); n == 0 {
+		t.Error("a running compute's presence was not asked of a host below the start's wire")
+	}
 }
 
 // A HOST THAT DOES NOT ANSWER HOLDS UP ONLY ITS OWN SESSIONS: nothing is asked of it,

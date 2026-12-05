@@ -188,7 +188,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 87
+	Version = 88
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -1154,6 +1154,18 @@ const (
 	// a node at it, as it did at VersionApplicationGolden. MinVersion does not move.
 	VersionApplicationStarts = 86
 
+	// VersionAgentStart is the version from which a node opens a relay stream on which a
+	// workspace's guest is asked its owner's start of its coding agent (#1462): the node writes
+	// the one request the open's kind names (start-agent or restart-agent) to the guest's checkout
+	// service, and the stream carries the guest's one answer alone, which the node never reads.
+	// It is the first stream that changes a guest, so the plane opens it once and never again
+	// for the same ask.
+	//
+	// REFUSED: the plane opens either kind only on a process at it (ErrChannelTooOld), and an
+	// older node refuses a kind it does not know (StreamUnknownKind), each answered as a node too
+	// old to start an agent. No wire body changed. MinVersion does not move.
+	VersionAgentStart = 87
+
 	// VersionBrowserPublic is the version from which a browser session's egress is a full
 	// workspace's (#1469): its start names its network (WorkspaceCommand.Network, Public,
 	// with the operator's deny list, server.workspaces.network.egress.deny) where it said
@@ -1172,7 +1184,7 @@ const (
 	// a host registered at it (alloc.BrowserPublicWireVersion, held equal) and started
 	// only by a process at it. A session already running stays where it runs.
 	// MinVersion does not move.
-	VersionBrowserPublic = 87
+	VersionBrowserPublic = 88
 )
 
 // UpgradeClaimEvery is how often a node reports its host's upgrade claim: often

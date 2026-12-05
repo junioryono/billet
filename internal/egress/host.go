@@ -1976,18 +1976,17 @@ func (h *Host) reinstall(ctx context.Context, a *attached, local hostNets, gone 
 // ServesPublic says whether this process serves the guest of key under a public policy refusing
 // exactly deny, a full workspace's egress (#1320, #1469): its rules written from it and not lost
 // since. A guest it serves open or with another deny list, one it does not serve at all (an
-// earlier process's, not yet restored), one whose rules it lost, and one owed only its removal or
-// whose detach was refused are not, so could-not-tell is never public. One this process closed,
-// its rules not proved in force, is: it is still served under that policy, and closed is
-// stricter.
+// earlier process's, not yet restored) and one whose rules it lost are not, so could-not-tell is
+// never public; one owed only its removal or whose detach was refused is no live entry at all.
+// One this process closed, its rules not proved in force, is: it is still served under that
+// policy, and closed is stricter.
 func (h *Host) ServesPublic(key string, deny []netip.Prefix) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	a := h.live[key]
 
-	return a != nil && !a.lost && !a.removalOnly && !a.detached && a.policy.IsPublic() &&
-		slices.Equal(a.policy.Deny(), deny)
+	return a != nil && !a.lost && a.policy.IsPublic() && slices.Equal(a.policy.Deny(), deny)
 }
 
 // Ready says whether a listed guest can be attached here: nil, or why not.
