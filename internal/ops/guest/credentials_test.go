@@ -852,6 +852,8 @@ func TestAScheduledRunsFallbacksGoOnWithItsTask(t *testing.T) {
 			conversation: id, task: task, resume: true, beganHere: true, continued: true}, asked: true},
 		"a scheduled run's begin refused": {start: agentStartConfig{conversation: id, task: task, prompt: task},
 			resume: true, continued: true},
+		// A PERSON'S WORKSPACE HAS NO RUN'S PROMPT TO WITHHOLD, and is never told of one.
+		"a person's resume never kept": {start: agentStartConfig{conversation: id, resume: true, beganHere: true}},
 		"an owner's begin refused": {start: agentStartConfig{conversation: id, task: task, owner: true},
 			resume: true},
 		"a person's begin refused": {start: agentStartConfig{conversation: id}, resume: true},

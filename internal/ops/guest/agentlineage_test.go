@@ -339,9 +339,9 @@ func TestAScheduledRunsFinishIsLatchedBeforeItsRestart(t *testing.T) {
 					return
 				}
 
-				attempt, at, _ := latchedFinishAt(sv.s.finished, sv.c.rootOnly)
-				if (attempt == a.id) != c.latched || c.latched && at == "" || !c.latched && attempt != "" {
-					t.Fatalf("the latch reads %q at %q, want latched %t", attempt, at, c.latched)
+				attempt, at, lerr := latchedFinishAt(sv.s.finished, sv.c.rootOnly)
+				if lerr != nil || (attempt == a.id) != c.latched || c.latched && at == "" || !c.latched && attempt != "" {
+					t.Fatalf("the latch reads %q at %q (%v), want latched %t", attempt, at, lerr, c.latched)
 				}
 
 				if r, err := sv.record(t); err != nil || r.Phase != phaseRestarting {
@@ -489,6 +489,10 @@ func TestABeginLatchesTheFinishOfTheAttemptItReplaces(t *testing.T) {
 			t.Fatalf("%s: the next attempt began %t (%v), want %t", name, begun, err, c.begun)
 		}
 
+		if c.unread && (err == nil || !strings.Contains(err.Error(), "a finish latched before cannot be read")) {
+			t.Errorf("%s: the begin was refused for %v, want the latch it could not read", name, err)
+		}
+
 		if now, rerr := readAttempt(sc.attempt, latchRoots); !c.begun && (rerr != nil || now != prev.id) {
 			t.Errorf("%s: an attempt whose finish could not be latched was replaced (%q, %v)", name, now, rerr)
 		}
@@ -503,7 +507,8 @@ func TestABeginLatchesTheFinishOfTheAttemptItReplaces(t *testing.T) {
 			t.Errorf("%s: a latch that could not be read now holds %q (%v), want it untouched", name, got, rerr)
 		}
 
-		if attempt, _ := latchedFinish(latch, latchRoots); (attempt == prev.id) != c.latched {
+		if attempt, lerr := latchedFinish(latch, latchRoots); (lerr != nil) != (c.blocked || c.unread) ||
+			(attempt == prev.id) != c.latched {
 			t.Errorf("%s: after %s began the latch reads %q, want latched %t", name, next.id, attempt, c.latched)
 		}
 	}
@@ -604,6 +609,9 @@ func TestAScheduledRunsAttemptIsJudgedAgainAsItBegins(t *testing.T) {
 		// A SCHEDULED RUN'S ATTEMPT IS RECORDED ONLY WITH ITS LINEAGE: one gone may have said asked.
 		"a begin asked its prompt, its lineage gone": {cfg: agentStartConfig{prompt: task},
 			lineage: "gone", want: agentStartConfig{promptAsked: true}},
+		// A LINEAGE THAT NAMES IT BUT CANNOT BE READ says nothing of what was asked.
+		"a begin asked its prompt, its lineage naming it unreadable": {cfg: agentStartConfig{prompt: task},
+			lineage: "typed", want: agentStartConfig{promptAsked: true}},
 		"a begin asked its prompt, its start asked it before": {cfg: agentStartConfig{prompt: task,
 			promptAsked: true}, want: agentStartConfig{promptAsked: true}},
 	} {
@@ -628,6 +636,9 @@ func TestAScheduledRunsAttemptIsJudgedAgainAsItBegins(t *testing.T) {
 			err = writeRootRecord(lineage, agentLineage{Attempt: strings.Repeat("cd", 16)})
 		case "gone":
 			err = os.Remove(lineage)
+		case "typed":
+			err = os.WriteFile(lineage, []byte(`{"attempt":"`+prev.id+`","owner":0,"request":"","prompt":false,`+
+				`"replaced":false,"prompt_asked":false}`), 0o600)
 		}
 
 		if err != nil {
@@ -699,7 +710,8 @@ func TestAScheduledRunsAttemptIsJudgedAgainAsItBegins(t *testing.T) {
 			t.Errorf("%s: the attempt began as %+v, want %+v", name, got, want)
 		}
 
-		if attempt, _ := latchedFinish(latch, latchRoots); (attempt == prev.id) != c.wantLatch {
+		if attempt, lerr := latchedFinish(latch, latchRoots); (lerr != nil) != c.latchUnread ||
+			(attempt == prev.id) != c.wantLatch {
 			t.Errorf("%s: the latch reads %q, want latched %t of %s", name, attempt, c.wantLatch, prev.id)
 		}
 	}
@@ -795,8 +807,8 @@ func TestALatchThatCannotBeReadIsCouldNotTell(t *testing.T) {
 		}
 
 		// AN ANSWER WITH ALL A LATCH UNREAD MUST NOT TELL: an exit, a count and a replaced attempt.
-		if err := writeRootRecord(sc.supervision, agentSupervision{Attempt: a.id, Phase: phaseRestarting,
-			Exit: guestagentstate.ExitCrashed, Restarts: 3, Due: time.Now().Add(time.Hour), At: time.Now()}); err != nil {
+		if err := writeRootRecord(sc.supervision, agentSupervision{Attempt: a.id, Phase: phaseExited,
+			Exit: guestagentstate.ExitCrashed, Restarts: 3, At: time.Now()}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -806,7 +818,8 @@ func TestALatchThatCannotBeReadIsCouldNotTell(t *testing.T) {
 
 		withEvents(t, sc, "populated 1\n")
 
-		if before := agentAnswer(sc)(t.Context()); before.Exit == "" || !before.Replaced || before.Restarts != 3 {
+		if before := agentAnswer(sc)(t.Context()); before.Exit == "" || !before.Replaced || before.Restarts != 3 ||
+			before.Event == "" || before.At == "" {
 			t.Fatalf("the answer before the latch was %+v, want an exit, a replaced attempt and 3 restarts", before)
 		}
 
