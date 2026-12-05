@@ -10,6 +10,7 @@ import (
 	"github.com/junioryono/billet/internal/appevent"
 	"github.com/junioryono/billet/internal/browser"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/nodeapi"
 )
 
@@ -329,5 +330,18 @@ func TestAKeepAliveIsSetOnlyAsConfigured(t *testing.T) {
 		Every: 6 * time.Hour, Probe: keepAliveProbe, By: "application test"}); !errors.Is(err,
 		ErrKeepAliveNotConfigured) {
 		t.Errorf("a keep-alive with none configured = %v", err)
+	}
+}
+
+// THE CONFIGURATION'S BOUND ON A PROBE IS THE ENGINE'S: a probe_timeout the configuration
+// takes is one every node and engine runs.
+func TestTheProbeTimeoutsBoundIsTheEngines(t *testing.T) {
+	t.Parallel()
+
+	if config.MaxBrowserProbeTimeout != guestbrowser.MaxProbeWithin ||
+		config.DefaultKeepAliveProbeTimeout < guestbrowser.MinProbeWithin {
+		t.Errorf("the configuration bounds a probe at %s (default %s), the engine at %s to %s",
+			config.MaxBrowserProbeTimeout, config.DefaultKeepAliveProbeTimeout, guestbrowser.MinProbeWithin,
+			guestbrowser.MaxProbeWithin)
 	}
 }
