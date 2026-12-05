@@ -65,6 +65,12 @@ const ContextWireVersion = 68
 // never be either.
 const ApplicationGoldenWireVersion = 86
 
+// RegistriesGoldenWireVersion is the oldest wire a golden build whose declaration names
+// build.registries is placed on (nodeapi.VersionBuildRegistries, #1513, mirrored and held
+// equal by the same test): an older node refuses the declaration unread, so its build would
+// only ever fail there.
+const RegistriesGoldenWireVersion = 88
+
 // SuspendsWireVersion is the oldest wire a registration says it suspends at
 // (nodeapi.VersionSealedSuspends, mirrored for the same reason and held equal by the same
 // test): a claim from a pairing below it, or from a node that runs no workspace, is

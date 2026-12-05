@@ -134,6 +134,40 @@ type Build struct {
 	// held here; the control plane holds it to the configured workspaces' ceiling when it
 	// admits the build.
 	Egress []string `json:"egress,omitempty"`
+	// Registries are the container registries the build pulls from (#1513), each reaching
+	// its hosts (config.RegistryHosts) beside Egress, as written and each once. Encoded only
+	// where named, so a declaration from before them encodes as it did.
+	Registries []config.Registry `json:"registries,omitempty"`
+}
+
+// Hosts is everything the build's guest may reach by its declaration: Egress, then each
+// registry's hosts that no entry before it already reaches, in the order written. What its
+// node compiles and its control plane holds to the configured network.
+func (b Build) Hosts() []string {
+	hosts := slices.Clone(b.Egress)
+
+	var listed []config.EgressEntry
+
+	for _, raw := range b.Egress {
+		if e, err := config.ParseEgressEntry(raw); err == nil {
+			listed = append(listed, e)
+		}
+	}
+
+	for _, r := range b.Registries {
+		registry, _ := config.RegistryHosts(r)
+		for _, h := range registry {
+			e, err := config.ParseEgressEntry(h)
+			if err != nil || slices.ContainsFunc(listed, func(l config.EgressEntry) bool { return l.Covers(e) }) {
+				continue
+			}
+
+			hosts = append(hosts, h)
+			listed = append(listed, e)
+		}
+	}
+
+	return hosts
 }
 
 // Start is how a workspace starts its checkout services after its restore.
@@ -187,9 +221,10 @@ type fileCompose struct {
 }
 
 type fileBuild struct {
-	WarmUp  []string `yaml:"warm_up"`
-	Timeout string   `yaml:"timeout"`
-	Egress  []string `yaml:"egress"`
+	WarmUp     []string `yaml:"warm_up"`
+	Timeout    string   `yaml:"timeout"`
+	Egress     []string `yaml:"egress"`
+	Registries []string `yaml:"registries"`
 }
 
 type fileStart struct {
@@ -348,7 +383,7 @@ func Parse(raw []byte) (Spec, error) {
 		Version: f.Version,
 		Compose: Compose{Files: f.Compose.Files, Project: f.Compose.Project, Profiles: f.Compose.Profiles,
 			EnvFile: f.Compose.EnvFile},
-		Build:    Build{WarmUp: f.Build.WarmUp, Egress: f.Build.Egress},
+		Build:    Build{WarmUp: f.Build.WarmUp, Egress: f.Build.Egress, Registries: registriesOf(f.Build.Registries)},
 		Start:    Start{Argv: f.Start.Argv},
 		Services: make(map[string]Service, len(f.Services)),
 	}
@@ -615,6 +650,7 @@ func (s Spec) Check() error {
 	// declared default network is held to it here too, as an encoding read back must still
 	// pass, and to a workspace's own bound by Parse, which admits it.
 	errs = append(errs, config.CheckWorkspaceNetworkWithin("build", s.Build.Egress, nil, config.MaxEgressEntries)...)
+	errs = append(errs, checkRegistries(s.Build)...)
 
 	if s.Network != nil {
 		errs = append(errs, config.CheckRecordedWorkspaceEgress("network", s.Network.Level,
@@ -646,6 +682,67 @@ func (s Spec) Check() error {
 	}
 
 	return nil
+}
+
+// checkRegistries holds build.registries to registries billet names, each once; its reach is
+// the control plane's to bound (Build.CheckReach).
+func checkRegistries(b Build) []error {
+	var errs []error
+
+	if len(b.Registries) > len(config.Registries()) {
+		return []error{fmt.Errorf("build.registries names %d registries, and there are %d", len(b.Registries),
+			len(config.Registries()))}
+	}
+
+	for i, r := range b.Registries {
+		switch {
+		case !r.Valid():
+			errs = append(errs, fmt.Errorf("build.registries: %q is no registry billet names; it names %s",
+				bounded(string(r)), registryNames()))
+		case slices.Contains(b.Registries[:i], r):
+			errs = append(errs, fmt.Errorf("build.registries names %s twice", r))
+		}
+	}
+
+	return errs
+}
+
+// CheckReach holds a build's whole reach, its own list and its registries' hosts, to a node's
+// bound: the control plane's, at its admission and its launch, which send the node that reach.
+// No reader holds it, neither Parse, which a build's guest runs too, nor Decode: each holds the
+// registries' closed names to their rules, never their hosts to its own billet's list of them,
+// which another billet may lengthen.
+func (b Build) CheckReach() error {
+	if n := len(b.Hosts()); n > config.MaxEgressEntries {
+		return fmt.Errorf("%w: build.egress and the hosts of build.registries come to %d entries, past the %d a "+
+			"build may have", ErrRefused, n, config.MaxEgressEntries)
+	}
+
+	return nil
+}
+
+// registryNames is every registry billet names, in words.
+func registryNames() string {
+	names := make([]string, 0, len(config.Registries()))
+	for _, r := range config.Registries() {
+		names = append(names, string(r))
+	}
+
+	return strings.Join(names, ", ")
+}
+
+// registriesOf is build.registries as written, nil for none.
+func registriesOf(raw []string) []config.Registry {
+	if len(raw) == 0 {
+		return nil
+	}
+
+	out := make([]config.Registry, 0, len(raw))
+	for _, r := range raw {
+		out = append(out, config.Registry(r))
+	}
+
+	return out
 }
 
 func checkService(name string, svc Service) error {

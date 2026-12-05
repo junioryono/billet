@@ -680,6 +680,9 @@ func (r *Runner) settleHeldUsage(ctx context.Context, c *custody, h heldUsage, c
 // one; the provider attaches and detaches through the same one.
 type EgressHost interface {
 	Take(key string) (egress.Record, bool)
+	// Refused is what a guest's resolver refused it so far, read without detaching it, and
+	// whether that is a lower bound; false is could-not-tell (#1513).
+	Refused(key string) ([]egress.Refused, bool, bool)
 	Forget(key string)
 	Reconcile(ctx context.Context, running map[string]bool)
 	HandOver(ctx context.Context)

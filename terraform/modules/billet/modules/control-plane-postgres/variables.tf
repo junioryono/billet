@@ -196,6 +196,41 @@ variable "backup_retention_days" {
   }
 }
 
+# THE SEALING KEYS HELD IN AWS KMS (#1024, #1060): the keys the ledger's registry names
+# that values still wait on, which `billet init iam --control-plane-sealing` reads from
+# the ledger. Each is one key's literal ARN, never an alias, as billet names a key.
+variable "sealing_kms_key_arns" {
+  description = "The ARNs of the AWS KMS keys the control plane's sealing keys are held in (`billet sealing key init --kms`), granted kms:GenerateDataKey, kms:Encrypt and kms:Decrypt on this child's own role and nothing else. Empty grants nothing. List the keys `billet init iam --control-plane-sealing` names; the list's length must be known at plan, since the grant's count is."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  # THE RULE BILLET NAMES A KEY BY (config.ValidKMSKeyARN): a literal ARN of at most 2048
+  # bytes, a region of AWS's shape outside the ISO partitions and the European Sovereign
+  # Cloud, and the partition that region's endpoint is in.
+  validation {
+    condition = alltrue([for arn in var.sealing_kms_key_arns :
+      try(length(arn) <= 2048, false) &&
+      can(regex("^arn:(aws|aws-cn|aws-us-gov):kms:[a-z]{2,}(-[a-z]+)+-[0-9]+:[0-9]{12}:key/[A-Za-z0-9-]+$", arn)) &&
+      !strcontains(try(split(":", arn)[3], ""), "-iso") && !startswith(try(split(":", arn)[3], ""), "eusc-") &&
+      try(split(":", arn)[1], "") == (startswith(try(split(":", arn)[3], ""), "cn-") ? "aws-cn" :
+    startswith(try(split(":", arn)[3], ""), "us-gov-") ? "aws-us-gov" : "aws")])
+    error_message = "each of sealing_kms_key_arns must be one KMS key's literal ARN (arn:PARTITION:kms:REGION:ACCOUNT:key/ID), never an alias, in the partition of its region (aws-cn for cn-, aws-us-gov for us-gov-, aws otherwise); billet names no key in the ISO partitions or the European Sovereign Cloud."
+  }
+
+  validation {
+    condition = (length(var.sealing_kms_key_arns) <= 16 &&
+      length(distinct(var.sealing_kms_key_arns)) == length(var.sealing_kms_key_arns) &&
+    length(distinct([for arn in var.sealing_kms_key_arns : try(split(":", arn)[1], "")])) <= 1)
+    error_message = "sealing_kms_key_arns names at most 16 keys (the role's inline policies share IAM's 10,240 characters), each once, and all of them in one partition, which one role is in."
+  }
+
+  validation {
+    condition     = length(var.sealing_kms_key_arns) == 0 || var.create_instance_profile
+    error_message = "sealing keys are named and this controller carries a supplied instance profile: the grant attaches only to this child's own role, so attach the output of `billet init iam --control-plane-sealing` to the supplied profile's role yourself and leave sealing_kms_key_arns empty here."
+  }
+}
+
 variable "tags" {
   description = "Tags merged onto every resource."
   type        = map(string)
