@@ -9,9 +9,12 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -680,6 +683,75 @@ func TestABrowserLaunchThatCannotStartSaysWhy(t *testing.T) {
 		}
 	})
 
+	// A NODE STILL LEARNING ITS OWN ADDRESS (#1511): its egress would refuse the session, so it is
+	// asked of nothing and answered not attempted, to be asked again once one is learned.
+	t.Run("a host still learning its own address", func(t *testing.T) {
+		t.Parallel()
+
+		host := newBrowsingHost(t, &fakeEngine{})
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, learningBrowsingHost{host}, nil)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, aBrowserLaunch(t), false)
+		if res.OK || len(host.launched) != 0 || !res.Workspace.NothingStarted || !res.Workspace.NotAttempted ||
+			!strings.Contains(res.Error, "has learned none yet") {
+			t.Errorf("a host still learning its address answered %+v (%s) after %d launches", res.Workspace,
+				res.Error, len(host.launched))
+		}
+	})
+
+	// A FAILED START OF A FORK FOUND RUNNING, ITS INSTANCE GONE (#1511): the backend may have ended
+	// a fork an earlier process left and had its restore refused, so it says nothing started only
+	// on a node that had learned its address before the backend was asked, not on one that learned
+	// it while the restore unwound.
+	for name, learns := range map[string]struct{ before, during bool }{
+		"a failed start on a host still learning":          {false, false},
+		"a failed start on a host that learns meanwhile":   {false, true},
+		"a failed start on a host that had learned before": {true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			host := newBrowsingHost(t, &fakeEngine{})
+			cmd := aBrowserLaunch(t)
+			instance := provider.InstanceName(cmd.Compute)
+			host.live[instance] = &provider.Instance{ID: instance, Name: instance, Running: true}
+			host.launchErr = errors.New("restored afresh and refused")
+			a, node := newAllocatorWithHost(t)
+
+			ending := endingBrowsingHost{browsingHost: host, learned: &atomic.Bool{}, learns: learns.during}
+			ending.learned.Store(learns.before)
+			r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, ending, nil)
+
+			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, cmd, false)
+			if res.OK || res.Workspace == nil || res.Workspace.NotAttempted || len(host.launched) != 1 ||
+				!strings.Contains(res.Error, "restored afresh and refused") || res.Workspace.NothingStarted != learns.before {
+				t.Errorf("answered %+v (%s) after %d launches, want nothing started %v", res.Workspace, res.Error,
+					len(host.launched), learns.before)
+			}
+		})
+	}
+
+	// A FORK THERE AND NOT RUNNING ON A NODE STILL LEARNING (#1511): could-not-tell, the backend
+	// asked nothing.
+	t.Run("a stopped fork on a host still learning", func(t *testing.T) {
+		t.Parallel()
+
+		host := newBrowsingHost(t, &fakeEngine{})
+		cmd := aBrowserLaunch(t)
+		instance := provider.InstanceName(cmd.Compute)
+		host.live[instance] = &provider.Instance{ID: instance, Name: instance}
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, learningBrowsingHost{host}, nil)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, cmd, false)
+		if res.OK || res.Workspace == nil || res.Workspace.NothingStarted || res.Workspace.NotAttempted ||
+			len(host.launched) != 0 || !strings.Contains(res.Error, "has learned none yet") {
+			t.Errorf("a stopped fork on a host still learning answered %+v (%s) after %d launches", res.Workspace,
+				res.Error, len(host.launched))
+		}
+	})
+
 	t.Run("a golden the host does not hold", func(t *testing.T) {
 		t.Parallel()
 
@@ -780,5 +852,94 @@ func TestAReplayIsMatchedByWhatItAsks(t *testing.T) {
 		res.Workspace.Browser == nil || *res.Workspace.Browser != *first.Workspace.Browser {
 		t.Errorf("the first start asked again answered %+v (%s), want %+v", res.Workspace.Browser, res.Error,
 			first.Workspace.Browser)
+	}
+}
+
+// learningBrowsingHost is a browsingHost on a node that learns its own address and has learned
+// none.
+type learningBrowsingHost struct{ *browsingHost }
+
+func (learningBrowsingHost) OwnAddress() (bool, bool) { return true, false }
+
+// endingBrowsingHost is a browsingHost on a node that learns its own address, whose launch ends
+// the instance it found before it fails, as the firecracker provider does with a session's fork
+// it restores afresh; learned is whether it holds one, and learns has it learn one during the
+// launch.
+type endingBrowsingHost struct {
+	*browsingHost
+
+	learned *atomic.Bool
+	learns  bool
+}
+
+func (h endingBrowsingHost) OwnAddress() (bool, bool) { return true, h.learned.Load() }
+
+func (h endingBrowsingHost) LaunchBrowser(ctx context.Context, spec provider.Spec, snapshot string,
+	golden provider.SnapshotEvidence,
+) (*provider.Instance, error) {
+	h.mu.Lock()
+	delete(h.live, spec.Name)
+	h.mu.Unlock()
+
+	if h.learns {
+		h.learned.Store(true)
+	}
+
+	return h.browsingHost.LaunchBrowser(ctx, spec, snapshot, golden)
+}
+
+// flippingBrowsingHost is a browsingHost on a node that learns its own address between its first
+// read and every later one.
+type flippingBrowsingHost struct {
+	*browsingHost
+
+	reads *atomic.Int32
+}
+
+func (h flippingBrowsingHost) OwnAddress() (bool, bool) { return true, h.reads.Add(1) > 1 }
+
+// A STOPPED SESSION FORK ON A NODE THAT LEARNS ITS ADDRESS WHILE ITS START IS JUDGED IS NEVER
+// ANSWERED DONE (#1511): the start is could-not-tell by the read already made, the backend asked
+// nothing, and the profile pushed for it is kept for the start asked again.
+func TestAStoppedSessionForkIsAnsweredByTheReadAlreadyMade(t *testing.T) {
+	t.Parallel()
+
+	pack := []byte("a signed-in profile")
+	host := newBrowsingHost(t, &fakeEngine{})
+	launch := aBrowserLaunch(t)
+	launch.Browser.Profile = &nodeapi.BrowserProfile{}
+	*launch.Browser.Profile = profileOfBytes(pack)
+
+	instance := provider.InstanceName(launch.Compute)
+	host.live[instance] = &provider.Instance{ID: instance, Name: instance}
+
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a, open: map[string]workspace.Kind{launch.Compute: workspace.KindBrowserSession}},
+		node, &fakeJIT{setID: 7}, flippingBrowsingHost{browsingHost: host, reads: &atomic.Int32{}}, nil,
+		WithBrowserProfiles(filepath.Join(t.TempDir(), "browser-profiles")))
+
+	load, err := openProfile(t, r, launch, nodeapi.ProfileLoad, profileOfBytes(pack))
+	if err != nil {
+		t.Fatalf("open a load: %v", err)
+	}
+
+	if verdict := loadOver(t, load, pack); verdict != nodeapi.ProfileLoaded {
+		t.Fatalf("the pack was answered %q", verdict)
+	}
+
+	path, err := r.profilePath(launch.Compute, launch.Browser.Session, profileLoaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, launch, false)
+	if res.OK || res.Workspace == nil || res.Workspace.NothingStarted || res.Workspace.NotAttempted ||
+		len(host.launched) != 0 || !strings.Contains(res.Error, "has learned none yet") {
+		t.Errorf("a stopped fork on a node that learned meanwhile answered OK %v, %+v (%s) after %d launches", res.OK,
+			res.Workspace, res.Error, len(host.launched))
+	}
+
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("the profile pushed for a start asked again is gone: %v", err)
 	}
 }
