@@ -53,7 +53,11 @@ func TestRealFirecrackerRefusesABrowserSessionWhatAWorkspaceIs(t *testing.T) {
 
 	// THE HOST'S PUBLIC NETWORK, before anything reads the host's networks.
 	sh(t, "ip", "link", "add", refusedLink, "type", "dummy")
-	t.Cleanup(func() { _ = run("ip", "link", "del", refusedLink) })
+	t.Cleanup(func() {
+		if err := run("ip", "link", "del", refusedLink); err != nil {
+			t.Errorf("remove %s: %v", refusedLink, err)
+		}
+	})
 	sh(t, "ip", "addr", "add", refusedLANNet, "dev", refusedLink)
 	sh(t, "ip", "link", "set", refusedLink, "up")
 
