@@ -509,6 +509,39 @@ func TestABeginLatchesTheFinishOfTheAttemptItReplaces(t *testing.T) {
 	}
 }
 
+// A SCHEDULED RUN'S ATTEMPT IS RECORDED ONLY ONCE ITS LINEAGE IS (#1464), which keeps whether its
+// prompt was asked; a person's begins whatever its lineage. Not parallel: it names who the begin
+// takes for root.
+func TestAScheduledRunsAttemptIsRecordedOnlyWithItsLineage(t *testing.T) {
+	kept := latchRoots
+	latchRoots = func(os.FileInfo) bool { return true }
+
+	t.Cleanup(func() { latchRoots = kept })
+
+	for _, task := range []string{"Fix the flaky test.", ""} {
+		sc := served(t)
+		lineage := filepath.Join(filepath.Dir(sc.state), "agent-lineage")
+
+		// NOTHING CAN BE WRITTEN THERE: a directory that is not empty holds its place.
+		if err := os.MkdirAll(filepath.Join(lineage, "x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := agentStartConfig{state: sc.state, attempt: sc.attempt, conversation: conversation, task: task,
+			prompt: task, finished: filepath.Join(filepath.Dir(sc.state), "agent-finished"), lineage: lineage}
+
+		_, _, err := beginAttemptAs(t.Context(), cfg, io.Discard)
+
+		if begun := err == nil; begun != (task == "") {
+			t.Errorf("task %q: an attempt whose lineage could not be written began %t (%v)", task, begun, err)
+		}
+
+		if _, rerr := readAttempt(sc.attempt, latchRoots); task != "" && !errors.Is(rerr, os.ErrNotExist) {
+			t.Errorf("a scheduled run's attempt was recorded without its lineage (%v)", rerr)
+		}
+	}
+}
+
 // A SCHEDULED RUN'S ATTEMPT IS JUDGED AGAIN AS IT BEGINS (#1464): a finish recorded after its start
 // decided (a settle's wait, a fallback) strips the continuation and the prompt it would have
 // carried; so does a record that cannot be read; a begin whose agent a hook already recorded is
@@ -564,6 +597,9 @@ func TestAScheduledRunsAttemptIsJudgedAgainAsItBegins(t *testing.T) {
 			lineage: "unread", want: agentStartConfig{promptAsked: true}},
 		"a begin asked its prompt, its lineage another attempt's": {cfg: agentStartConfig{prompt: task},
 			lineage: "other", want: agentStartConfig{promptAsked: true}},
+		// A SCHEDULED RUN'S ATTEMPT IS RECORDED ONLY WITH ITS LINEAGE: one gone may have said asked.
+		"a begin asked its prompt, its lineage gone": {cfg: agentStartConfig{prompt: task},
+			lineage: "gone", want: agentStartConfig{promptAsked: true}},
 		"a begin asked its prompt, its start asked it before": {cfg: agentStartConfig{prompt: task,
 			promptAsked: true}, want: agentStartConfig{promptAsked: true}},
 	} {
@@ -586,6 +622,8 @@ func TestAScheduledRunsAttemptIsJudgedAgainAsItBegins(t *testing.T) {
 			err = os.WriteFile(lineage, []byte("{"), 0o600)
 		case "other":
 			err = writeRootRecord(lineage, agentLineage{Attempt: strings.Repeat("cd", 16)})
+		case "gone":
+			err = os.Remove(lineage)
 		}
 
 		if err != nil {
@@ -631,9 +669,17 @@ func TestAScheduledRunsAttemptIsJudgedAgainAsItBegins(t *testing.T) {
 		cfg.state, cfg.attempt, cfg.conversation, cfg.task, cfg.finished, cfg.lineage = sc.state, sc.attempt,
 			conversation, task, latch, lineage
 
-		got, next, err := beginAttemptAs(t.Context(), cfg, io.Discard)
+		var said strings.Builder
+
+		got, next, err := beginAttemptAs(t.Context(), cfg, &said)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
+		}
+
+		// A PROMPT WITHHELD IS SAID, and only one withheld.
+		if withheld := cfg.prompt != "" && got.prompt == ""; strings.Contains(said.String(),
+			"prompt is not asked") != withheld {
+			t.Errorf("%s: the begin said %q, want the prompt said withheld %t", name, said.String(), withheld)
 		}
 
 		want := c.want

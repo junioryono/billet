@@ -133,8 +133,9 @@ type agentStartConfig struct {
 	// or may be, as the start read it under its lock: no run is told to go on over it.
 	finished    string
 	finishedRun bool
-	// promptAsked is a scheduled run's agent this start replaced having recorded anything, so its
-	// prompt was asked; no begin of this start asks it again (#1464).
+	// promptAsked is a scheduled run's prompt asked of an agent before, or that may have been, as
+	// the record or the lineage of the attempt this one replaces says (#1464, agentLineage's
+	// PromptAsked): no begin asks it again.
 	promptAsked bool
 }
 
@@ -989,9 +990,15 @@ func beginAttemptAs(ctx context.Context, c agentStartConfig, warn io.Writer) (ag
 	// run's prompt, the one attempt that may have been asked it. A name that cannot be written costs
 	// the agent nothing but those: its supervisor counts on, its owner's start is told nothing, and
 	// no later start takes its prompt as never asked.
+	// A SCHEDULED RUN'S ATTEMPT IS RECORDED ONLY ONCE ITS LINEAGE IS (#1464): whether its prompt was
+	// asked is kept there, and the next begin reads a lineage it cannot find as one that may say so.
 	if c.lineage != "" {
 		if err := writeRootRecord(c.lineage, agentLineage{Attempt: a.id, Owner: c.owner, Request: c.ownerRequest,
 			Prompt: c.prompt != "" && !c.resume, Replaced: c.replaced, PromptAsked: c.promptAsked}); err != nil {
+			if c.task != "" {
+				return c, agentAttempt{}, fmt.Errorf("name what began the scheduled run's agent's attempt: %w", err)
+			}
+
 			_, _ = fmt.Fprintf(warn, "what began the agent's attempt was not named: %v\n", err)
 		}
 	}

@@ -61,8 +61,10 @@ type agentLineage struct {
 	// Replaced is an attempt that replaced an earlier one of its start, which ended as it began
 	// (#1464).
 	Replaced bool `json:"replaced"`
-	// PromptAsked is a scheduled run whose prompt an agent before this attempt was asked, as a
-	// hook of it recorded (#1464): kept from attempt to attempt, so no later begin asks it again.
+	// PromptAsked is a scheduled run whose prompt an agent before this attempt was asked, or may
+	// have been (#1464): a hook of the agent it replaced recorded, or that agent's record or
+	// lineage could not be read, or its lineage said so. Kept from attempt to attempt, so no later
+	// begin asks it again.
 	PromptAsked bool `json:"prompt_asked"`
 }
 
@@ -70,19 +72,16 @@ var lineageMembers = map[string]bool{"attempt": true, "owner": true, "request": 
 	"replaced": true, "prompt_asked": true}
 
 // promptAskedBefore says the lineage at path holds that a scheduled run's prompt was asked of an
-// agent before attempt, or may: one that cannot be read, or names another attempt, may say so.
-// None where there is no lineage or no attempt before.
+// agent before attempt, or may: a scheduled run's attempt is recorded only once its lineage is
+// written, so one that is not there, cannot be read or names another attempt may say so. None
+// where no attempt is recorded before, or no lineage is kept.
 func promptAskedBefore(path, attempt string, roots func(iofs.FileInfo) bool) bool {
 	if path == "" || attempt == "" {
 		return false
 	}
 
 	var l agentLineage
-
-	switch err := readRootRecord(path, roots, lineageMembers, &l); {
-	case errors.Is(err, os.ErrNotExist):
-		return false
-	case err != nil, l.Attempt != attempt:
+	if err := readRootRecord(path, roots, lineageMembers, &l); err != nil || l.Attempt != attempt {
 		return true
 	}
 

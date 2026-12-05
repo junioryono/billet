@@ -873,6 +873,8 @@ func TestAScheduledRunsFallbacksGoOnWithItsTask(t *testing.T) {
 			up := []bool{false, true}
 			watches := 0
 
+			var said strings.Builder
+
 			err := startAndWatch(c.start, func(cfg agentStartConfig) (agentStartConfig, string, error) {
 				asked = append(asked, cfg)
 
@@ -887,7 +889,7 @@ func TestAScheduledRunsFallbacksGoOnWithItsTask(t *testing.T) {
 				return up[watches-1], nil
 			}, func(string) (agentExit, error) {
 				return agentExit{Code: 1}, nil
-			}, io.Discard)
+			}, &said)
 			if err != nil || len(asked) != 2 {
 				t.Fatalf("the start answered %v after %d attempts, want two and done", err, len(asked))
 			}
@@ -896,6 +898,12 @@ func TestAScheduledRunsFallbacksGoOnWithItsTask(t *testing.T) {
 				second.resume != c.resume || second.continued != c.continued || second.prompt != c.prompt {
 				t.Errorf("the second attempt was asked %+v, want replaced, resume %t, continued %t, prompt %q",
 					second, c.resume, c.continued, c.prompt)
+			}
+
+			// A SCHEDULED RUN'S PROMPT WITHHELD AS IT IS BEGUN AGAIN IS SAID.
+			withheld := c.start.beganHere && c.start.task != "" && !c.start.owner && c.prompt == ""
+			if got := strings.Contains(said.String(), "prompt is not asked again"); got != withheld {
+				t.Errorf("the start said %q, want the prompt said withheld %t", said.String(), withheld)
 			}
 		})
 	}
