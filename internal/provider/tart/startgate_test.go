@@ -277,14 +277,15 @@ func TestACancelledStartKeepsListingsOutUntilItsGuestAnswers(t *testing.T) {
 
 // A CANCELLED START'S `tart run` IS REAPED BEFORE ITS TEST'S DIRECTORY GOES: the run is detached,
 // the launch answers its caller's cancellation at once, and a stub's run slow to get going (as one
-// is on a loaded machine) writes into that directory after the test's body has returned. What the
-// test asserts here is the provider's helper waiting for it: the run's last act is recorded by the
-// time anything registered before the helper's own cleanup runs.
+// is on a loaded machine) writes into that directory after the test's body has returned. The run
+// is held until the test's body has ended, proved still running then, and let go; what is asserted
+// is the provider's helper waiting for it: the run's last act is recorded by the time anything
+// registered before the helper's own cleanup runs.
 func TestACancelledStartsRunIsReapedBeforeItsTestEnds(t *testing.T) {
 	s := newStub(t)
 	asASIF(t, s)
 
-	if err := os.WriteFile(s.runSlow, nil, 0o600); err != nil {
+	if err := os.WriteFile(s.runWaits, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -298,6 +299,18 @@ func TestACancelledStartsRunIsReapedBeforeItsTestEnds(t *testing.T) {
 	})
 
 	p := newProvider(t, s)
+
+	// RUN BEFORE newProvider's CLEANUP: the run is still held, so it is still running once the
+	// test's body has ended, and it is let go only now.
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(s.runsEnded); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the held run ended before its release (%q, %v), so nothing here proves the wait", raw, err)
+		}
+
+		if err := os.WriteFile(s.runRelease, nil, 0o600); err != nil {
+			t.Error(err)
+		}
+	})
 	p.startWindow = time.Minute
 	p.guestUp = func(context.Context, string) (bool, error) { return true, nil }
 

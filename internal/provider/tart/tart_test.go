@@ -54,9 +54,10 @@ type stub struct {
 	execStdinTmp string
 	noPS         string
 	runFails     string
-	// runSlow makes the stub's `tart run` wait a second before it does anything; runsEnded
-	// is where each run names its VM as its last act.
-	runSlow, runsEnded string
+	// runWaits makes the stub's `tart run` wait for runRelease to exist, for at most thirty
+	// seconds, and then a second more, before it does anything; runsEnded is where each run
+	// names its VM as its last act.
+	runWaits, runRelease, runsEnded string
 	// proveSays makes a non-delivery exec print exactly these bytes, which is how
 	// a guest chooses what the liveness proof reads on stdout.
 	proveSays string
@@ -175,7 +176,8 @@ func newStub(t *testing.T) *stub {
 		execStdinTmp:     filepath.Join(dir, "exec-stdin-tmp"),
 		noPS:             filepath.Join(dir, "no-ps"),
 		runFails:         filepath.Join(dir, "run-fails"),
-		runSlow:          filepath.Join(dir, "run-slow"),
+		runWaits:         filepath.Join(dir, "run-waits"),
+		runRelease:       filepath.Join(dir, "run-release"),
 		runsEnded:        filepath.Join(dir, "runs-ended"),
 		pullEvicts:       filepath.Join(dir, "pull-evicts"),
 		execReflects:     filepath.Join(dir, "exec-reflects"),
@@ -254,6 +256,11 @@ func newStub(t *testing.T) *stub {
 	// Those sleeps are real host processes: without this they outlive the test
 	// binary, which is the "goroutines outliving their test" rule one level out.
 	t.Cleanup(func() { s.killRunner(t) })
+
+	// AND THOSE A `tart run` LEFT HOLDING ITS DESCRIPTORS (runHolds), ended only after
+	// newProvider's cleanup has reaped every run, so a run that had not yet written its
+	// .held when the test's body ended has written it by then.
+	t.Cleanup(func() { killHeld(s) })
 
 	if err := os.WriteFile(s.pulled, []byte(testImage+"\n"), 0o600); err != nil {
 		t.Fatalf("mark test image pulled: %v", err)
@@ -367,8 +374,13 @@ set)
   ;;
 run)
   name="$1"
-  # A RUN THAT IS SLOW TO GET GOING, as one is on a loaded machine.
-  if [ -e "` + s.runSlow + `" ]; then sleep 1; fi
+  # A RUN THAT IS SLOW TO GET GOING, as one is on a loaded machine: held until its test
+  # lets it go, then slower still.
+  if [ -e "` + s.runWaits + `" ]; then
+    i=0
+    while [ ! -e "` + s.runRelease + `" ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+    sleep 1
+  fi
   if [ -s "` + s.runFails + `" ]; then
     cat "` + s.runFails + `"
     exit 1

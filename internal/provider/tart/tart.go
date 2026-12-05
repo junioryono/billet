@@ -346,10 +346,12 @@ type Provider struct {
 	// afterRunStart runs just after a start spawns `tart run`, and nothing sets it outside
 	// tests, which ask there whether the gate is already the start's.
 	afterRunStart func(name string)
-	// trackRun is told of each `tart run` spawned, and calls what it answers once that
-	// process has been reaped. Nothing sets it outside tests, whose stub's `tart run` writes
-	// into the test's own directory after any launch, a cancelled one's among them, has
-	// answered: the test waits for each before its directory is removed.
+	// trackRun is told of each `tart run` about to be spawned, and calls what it answers once
+	// that process has been reaped, or was never started. Nothing sets it outside tests, whose
+	// stub's `tart run` writes into the test's own directory as it runs, after a cancelled
+	// launch has answered among others: the test waits for each before its directory is
+	// removed. It covers the run alone: a cancelled launch's wait for its guest goes on asking
+	// it (bootVM), so a test that cancels a launch stands in for guestUp.
 	trackRun func() (reaped func())
 	// installer installs the records. Its zero value is the real one, and a test fails a
 	// step of it.
@@ -1420,13 +1422,16 @@ func (p *Provider) startRun(name string, held []*os.File, netFlags ...string) (<
 	cmd.ExtraFiles = held
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start tart run: %w", err)
-	}
-
+	// TOLD BEFORE IT IS STARTED, so no waiter can miss a run it was about to have.
 	reaped := func() {}
 	if p.trackRun != nil {
 		reaped = p.trackRun()
+	}
+
+	if err := cmd.Start(); err != nil {
+		reaped()
+
+		return nil, fmt.Errorf("start tart run: %w", err)
 	}
 
 	exited := make(chan struct{})
