@@ -317,10 +317,15 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 		// ends the start's context as systemd is asked what its unit does once its job ran.
 		replacedAsRead bool
 		goneAsAsked    bool
-		reloads        int
-		starts         int
-		stop           bool
-		outcome        string
+		// unreadEnd leaves its attempt's end record unreadable; readErr has the start answer that;
+		// goneAsRead ends the start's context as the attempt is read once its job ran.
+		unreadEnd  bool
+		readErr    bool
+		goneAsRead bool
+		reloads    int
+		starts     int
+		stop       bool
+		outcome    string
 	}{
 		"active, started": {state: unitActive, begins: "owner", reloads: 1, outcome: guestagentstate.StartStarted},
 		"active, a restart": {state: unitActive, restart: true, up: true, begins: "owner", reloads: 1, stop: true,
@@ -351,8 +356,22 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 			jobErr: errors.New("could not tell"), outcome: guestagentstate.StartUnknown},
 		"its start answering done, its session never up": {state: unitActive, begins: "owner", reloads: 1,
 			down: true, after: unitActive, outcome: guestagentstate.StartUnknown},
+		// A UNIT MOVING ONCE ITS JOB ANSWERED DONE MOVES FOR ANOTHER'S: what this start did is untold,
+		// and its record is closed, so its ticket is no later start's.
 		"ended as it started, its unit still moving": {state: unitActive, begins: "owner",
-			end: &agentExit{Signal: 11}, reloads: 1, after: "reloading", outcome: guestagentstate.StartStarting},
+			end: &agentExit{Signal: 11}, reloads: 1, after: "reloading", outcome: guestagentstate.StartUnknown},
+		// A JOB THAT FAILED WHILE ITS UNIT STILL MOVES MAY STILL RUN: its record is left starting.
+		"its job failing, its unit still moving": {state: unitActive, reloads: 1, after: "reloading",
+			jobErr: errors.New("the bus went away"), outcome: guestagentstate.StartStarting},
+		// AN ATTEMPT UNREAD AS ITS START WAS CUT SHORT LEAVES ITS RECORD STARTING TOO.
+		"its attempt unread, its start cut short": {state: unitActive, begins: "owner", unreadEnd: true,
+			reloads: 1, after: unitActive, cancel: true, jobErr: context.Canceled,
+			outcome: guestagentstate.StartStarting},
+		"its attempt unread": {state: unitActive, begins: "owner", unreadEnd: true, reloads: 1, after: unitActive,
+			outcome: guestagentstate.StartUnknown, readErr: true},
+		// A CALLER GONE AS THE ATTEMPT IS READ, THE READ FAILING, IS NO FINAL WORD EITHER.
+		"its attempt unread as its caller went": {state: unitActive, begins: "owner", unreadEnd: true,
+			goneAsRead: true, reloads: 1, after: unitActive, readErr: true, outcome: guestagentstate.StartStarting},
 		"ended as it started, its start cut short": {state: unitActive, begins: "owner",
 			end: &agentExit{Signal: 11}, reloads: 1, after: unitActive, cancel: true, jobErr: context.Canceled,
 			outcome: guestagentstate.StartStarting},
@@ -366,7 +385,7 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 		"no new attempt, its start answering done": {state: unitInactive, starts: 1, after: unitActive,
 			outcome: guestagentstate.StartNotStarted},
 		"no new attempt, its unit still moving": {state: unitActive, reloads: 1, after: "reloading",
-			outcome: guestagentstate.StartStarting},
+			outcome: guestagentstate.StartUnknown},
 		"no new attempt, its start cut short": {state: unitActive, reloads: 1, after: unitActive, cancel: true,
 			jobErr: context.Canceled, outcome: guestagentstate.StartStarting},
 	} {
@@ -385,6 +404,23 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 			}
 
 			armed := false
+
+			// GONE AS READ: the first look at a file's owner once its job ran ends the start's context.
+			var goneAsRead func()
+
+			if c.goneAsRead {
+				root := ow.o.settle.rootOnly
+				ow.o.settle.rootOnly = func(fi os.FileInfo) bool {
+					if goneAsRead != nil {
+						gone := goneAsRead
+						goneAsRead = nil
+
+						gone()
+					}
+
+					return root(fi)
+				}
+			}
 
 			if c.replacedAsRead {
 				read := ow.o.serve.readEvents
@@ -430,6 +466,13 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 				case "owner":
 					a := ow.begin(t, r.Request)
 
+					if c.unreadEnd {
+						if err := os.WriteFile(filepath.Join(ow.c.state, exitName(a.id)), []byte("{"),
+							0o600); err != nil {
+							t.Error(err)
+						}
+					}
+
 					if c.end == nil && !c.down {
 						withEvents(t, ow.c, "populated 1\n")
 					}
@@ -462,13 +505,20 @@ func TestAnOwnersStartIsCarriedOutByItsUnitsState(t *testing.T) {
 
 				armed = c.replacedAsRead
 
+				if c.goneAsRead {
+					goneAsRead = cancel
+				}
+
 				if c.goneAsAsked {
 					ow.onState = cancel
 				}
 			}
 
 			err := a.Start(ctx)
-			if !errors.Is(err, c.jobErr) || (err == nil) != (c.jobErr == nil) {
+			switch {
+			case c.readErr && err == nil:
+				t.Error("a start whose attempt could not be read answered done")
+			case !c.readErr && (!errors.Is(err, c.jobErr) || (err == nil) != (c.jobErr == nil)):
 				t.Errorf("the start answered %v, want its job's %v", err, c.jobErr)
 			}
 
@@ -648,6 +698,9 @@ func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 		"an owner's, its start lapsed": {ticket: &agentRestart{Owner: true}, record: "lapsed"},
 		// A CLOCK STEPPED BACK NAMES NO START UNDER WAY.
 		"an owner's, its start dated ahead": {ticket: &agentRestart{Owner: true}, record: "ahead"},
+		// WITHIN A MINUTE AHEAD, A CLOCK'S DRIFT, IT IS STILL UNDER WAY.
+		"an owner's, its start dated a little ahead": {ticket: &agentRestart{Owner: true, Stop: true},
+			record: "a little ahead", taken: true},
 		// A SPENT TICKET IS NONE, WHATEVER ITS RECORD: a start by hand never fails on it.
 		"a spent owner's, its start's record unreadable": {ticket: &agentRestart{Owner: true}, spent: true,
 			record: "unreadable"},
@@ -713,6 +766,11 @@ func TestTheUnitsStartTakesUpAnOwnersTicketAlone(t *testing.T) {
 			case "ahead":
 				if err := writeRootRecord(record, agentOwnerStart{Request: "0123456789abcdef0123456789abcdef",
 					At: time.Now().Add(2 * time.Minute).UTC(), Outcome: guestagentstate.StartStarting}); err != nil {
+					t.Fatal(err)
+				}
+			case "a little ahead":
+				if err := writeRootRecord(record, agentOwnerStart{Request: "0123456789abcdef0123456789abcdef",
+					At: time.Now().Add(30 * time.Second).UTC(), Outcome: guestagentstate.StartStarting}); err != nil {
 					t.Fatal(err)
 				}
 			case "another's":
@@ -981,6 +1039,11 @@ func TestTheStateServiceAnswersTheLastOwnersStart(t *testing.T) {
 			wantRequest: request, wantOutcome: "starting"},
 		"starting, lapsed": {record: &agentOwnerStart{Request: request, At: now.Add(-ownerStartLapse - time.Second),
 			Outcome: "starting"}, wantRequest: request, wantOutcome: "unknown"},
+		// A CLOCK STEPPED BACK PAST A MINUTE IS AN AGE THAT CANNOT BE TOLD; WITHIN ONE, STILL STARTING.
+		"starting, dated ahead": {record: &agentOwnerStart{Request: request, At: now.Add(2 * time.Minute),
+			Outcome: "starting"}, wantRequest: request, wantOutcome: "unknown"},
+		"starting, dated a little ahead": {record: &agentOwnerStart{Request: request, At: now.Add(30 * time.Second),
+			Outcome: "starting"}, wantRequest: request, wantOutcome: "starting"},
 		"started": {record: &agentOwnerStart{Request: request, At: now.Add(-time.Hour), Outcome: "started"},
 			wantRequest: request, wantOutcome: "started"},
 		"ended": {record: &agentOwnerStart{Request: request, At: now, Outcome: "ended"}, wantRequest: request,

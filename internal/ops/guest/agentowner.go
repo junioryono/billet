@@ -240,7 +240,8 @@ func ownerStartOf(path string, roots func(iofs.FileInfo) bool, now time.Time) (s
 
 	switch r.Outcome {
 	case guestagentstate.StartStarting:
-		if now.Sub(r.At) > ownerStartLapse {
+		// A CLOCK STEPPED BACK PAST A MINUTE IS AN AGE THAT CANNOT BE TOLD, as the unit's start reads it.
+		if age := now.Sub(r.At); age < -time.Minute || age > ownerStartLapse {
 			return r.Request, guestagentstate.StartUnknown
 		}
 	case guestagentstate.StartStarted, guestagentstate.StartEnded, guestagentstate.StartNotStarted,
@@ -432,9 +433,21 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, s
 		started = o.startUnit(ctx)
 	}
 
-	// WHETHER ANYTHING STILL MOVES IS ASKED BEFORE THE ATTEMPT IS READ: a job that ends between the
-	// two is then read as it ended.
-	moving := ctx.Err() != nil || o.moving(ctx)
+	// THIS START'S JOB MAY STILL RUN where systemctl was cut short, or failed while the unit still
+	// moves: its record is then left starting, decided before anything else is read, so no failed
+	// read closes it. A unit moving after systemctl answered done moves for another's job, and is
+	// could-not-tell. Whether anything moves is asked before the attempt is read: a job that ends
+	// between the two is read as it ended.
+	moving := o.moving(ctx)
+	if ctx.Err() != nil || started != nil && moving {
+		leave = true
+
+		if started != nil {
+			return fmt.Errorf("the owner's start of the agent: %w", started)
+		}
+
+		return nil
+	}
 
 	now, end, err := o.settle.recordedEnd()
 	lineage, began := lineageOf(o.lineage, now, o.settle.rootOnly)
@@ -442,11 +455,11 @@ func (o agentOwner) carry(ctx context.Context, request, attempt, state string, s
 
 	switch {
 	case err != nil:
+		leave = ctx.Err() != nil
+
 		return errors.Join(started, fmt.Errorf("read the attempt the owner's start began: %w", err))
 	case moving:
-		// CUT SHORT, OR STILL MOVING, FIRST: systemd's job may yet begin, or begin again, this
-		// start's attempt, and what is recorded now is no final word on it.
-		leave = true
+		// MOVING FOR ANOTHER'S JOB, this start's done: what it did cannot be told.
 	case ours && end != nil:
 		outcome = guestagentstate.StartEnded
 	case ours && started == nil:
