@@ -243,7 +243,7 @@ func TestASessionAndABuildArePlacedOnlyWhereTheOwnAddressIsRefusedWhenThatIsRequ
 			a := newBareAllocator(t, Limits{MaxVCPU: 8, MaxMemory: 16 * config.GiB},
 				[]config.Tier{tier("small", 2, 4*config.GiB)})
 
-			wire := max(BrowserWireVersion, OwnAddressWireVersion)
+			wire := max(BrowserWireVersion, BrowserPublicWireVersion, OwnAddressWireVersion)
 			reg := testRegistration(wsHost, config.ProviderFirecracker)
 			reg.VCPU, reg.Memory = 8, 16*config.GiB
 			reg.WireMax, reg.WireVersion = wire, wire
