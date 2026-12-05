@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -697,23 +698,55 @@ func TestABrowserLaunchThatCannotStartSaysWhy(t *testing.T) {
 		}
 	})
 
-	// A FAILED START ON A NODE STILL LEARNING ITS OWN ADDRESS, ITS INSTANCE GONE (#1511): the
-	// backend may have ended a fork an earlier process left and had its restore refused, so it
-	// says nothing started only once the address is learned.
-	t.Run("a failed start on a host still learning", func(t *testing.T) {
+	// A FAILED START OF A FORK FOUND RUNNING, ITS INSTANCE GONE (#1511): the backend may have ended
+	// a fork an earlier process left and had its restore refused, so it says nothing started only
+	// on a node that had learned its address before the backend was asked, not on one that learned
+	// it while the restore unwound.
+	for name, learns := range map[string]struct{ before, during bool }{
+		"a failed start on a host still learning":          {false, false},
+		"a failed start on a host that learns meanwhile":   {false, true},
+		"a failed start on a host that had learned before": {true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			host := newBrowsingHost(t, &fakeEngine{})
+			cmd := aBrowserLaunch(t)
+			instance := provider.InstanceName(cmd.Compute)
+			host.live[instance] = &provider.Instance{ID: instance, Name: instance, Running: true}
+			host.launchErr = errors.New("restored afresh and refused")
+			a, node := newAllocatorWithHost(t)
+
+			ending := endingBrowsingHost{browsingHost: host, learned: &atomic.Bool{}, learns: learns.during}
+			ending.learned.Store(learns.before)
+			r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, ending, nil)
+
+			res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, cmd, false)
+			if res.OK || res.Workspace == nil || res.Workspace.NotAttempted || len(host.launched) != 1 ||
+				!strings.Contains(res.Error, "restored afresh and refused") || res.Workspace.NothingStarted != learns.before {
+				t.Errorf("answered %+v (%s) after %d launches, want nothing started %v", res.Workspace, res.Error,
+					len(host.launched), learns.before)
+			}
+		})
+	}
+
+	// A FORK THERE AND NOT RUNNING ON A NODE STILL LEARNING (#1511): could-not-tell, the backend
+	// asked nothing.
+	t.Run("a stopped fork on a host still learning", func(t *testing.T) {
 		t.Parallel()
 
 		host := newBrowsingHost(t, &fakeEngine{})
 		cmd := aBrowserLaunch(t)
-		name := provider.InstanceName(cmd.Compute)
-		host.live[name] = &provider.Instance{ID: name, Name: name}
-		host.launchErr = errors.New("restored afresh and refused")
+		instance := provider.InstanceName(cmd.Compute)
+		host.live[instance] = &provider.Instance{ID: instance, Name: instance}
 		a, node := newAllocatorWithHost(t)
-		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, endingBrowsingHost{host}, nil)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, learningBrowsingHost{host}, nil)
 
 		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, cmd, false)
-		if res.OK || res.Workspace == nil || res.Workspace.NothingStarted || res.Workspace.NotAttempted {
-			t.Errorf("a failed start on a host still learning answered %+v (%s)", res.Workspace, res.Error)
+		if res.OK || res.Workspace == nil || res.Workspace.NothingStarted || res.Workspace.NotAttempted ||
+			len(host.launched) != 0 || !strings.Contains(res.Error, "has learned none yet") {
+			t.Errorf("a stopped fork on a host still learning answered %+v (%s) after %d launches", res.Workspace,
+				res.Error, len(host.launched))
 		}
 	})
 
@@ -826,11 +859,18 @@ type learningBrowsingHost struct{ *browsingHost }
 
 func (learningBrowsingHost) OwnAddress() (bool, bool) { return true, false }
 
-// endingBrowsingHost is a learningBrowsingHost whose launch ends the instance it found before it
-// fails, as the firecracker provider does with a session's fork it restores afresh.
-type endingBrowsingHost struct{ *browsingHost }
+// endingBrowsingHost is a browsingHost on a node that learns its own address, whose launch ends
+// the instance it found before it fails, as the firecracker provider does with a session's fork
+// it restores afresh; learned is whether it holds one, and learns has it learn one during the
+// launch.
+type endingBrowsingHost struct {
+	*browsingHost
 
-func (endingBrowsingHost) OwnAddress() (bool, bool) { return true, false }
+	learned *atomic.Bool
+	learns  bool
+}
+
+func (h endingBrowsingHost) OwnAddress() (bool, bool) { return true, h.learned.Load() }
 
 func (h endingBrowsingHost) LaunchBrowser(ctx context.Context, spec provider.Spec, snapshot string,
 	golden provider.SnapshotEvidence,
@@ -838,6 +878,10 @@ func (h endingBrowsingHost) LaunchBrowser(ctx context.Context, spec provider.Spe
 	h.mu.Lock()
 	delete(h.live, spec.Name)
 	h.mu.Unlock()
+
+	if h.learns {
+		h.learned.Store(true)
+	}
 
 	return h.browsingHost.LaunchBrowser(ctx, spec, snapshot, golden)
 }

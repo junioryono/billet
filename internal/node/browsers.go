@@ -215,10 +215,14 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 		}
 	}
 
-	_, found, err := r.provider.Find(ctx, name)
+	inst, found, err := r.provider.Find(ctx, name)
 	if err != nil {
 		return fmt.Errorf("find %s: %w", name, err)
 	}
+
+	// READ ONCE, BEFORE THE BACKEND IS ASKED (#1511): a node may learn its address while a refused
+	// restore unwinds, and only what it said before decides what a failure proves.
+	learning := ownAddressLearned(r.provider) != nil
 
 	if !found {
 		if err := host.BrowserReady(ctx); err != nil {
@@ -232,6 +236,10 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 
 			return err
 		}
+	} else if learning && (inst == nil || !inst.Running) {
+		// A FORK THERE AND NOT RUNNING IS ENDED AND RESTORED AFRESH BY THE BACKEND, which its egress
+		// would refuse: could-not-tell, and asked again.
+		return ownAddressLearned(r.provider)
 	}
 
 	if r.power != nil {
@@ -245,7 +253,7 @@ func (r *Runner) browserLaunch(ctx context.Context, cmd nodeapi.WorkspaceCommand
 		// A NODE STILL LEARNING ITS OWN ADDRESS SAYS NOTHING OF IT (#1511): the backend may have
 		// ended a session's fork an earlier process left and restored it afresh, which its egress
 		// refused, and the start is asked again, its profile kept.
-		out.NothingStarted = ownAddressLearned(r.provider) == nil && r.nothingStarted(ctx, name)
+		out.NothingStarted = !learning && r.nothingStarted(ctx, name)
 
 		// A START THAT PROVED NOTHING STARTED IS ENDED, and no destroy follows it: its
 		// profile goes now, never left on the node.

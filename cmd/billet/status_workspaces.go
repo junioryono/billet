@@ -115,7 +115,8 @@ func workspaceStatusLines(open []workspace.Workspace, computes []workspace.Compu
 // printOwnAddresses says whether each host that runs workspaces or browser sessions or builds
 // goldens refuses its own public address (#1437, #1511), as its newest registration said: never
 // the address, which no node sends. Under require_own_address it names every host that is placed
-// none of them, and why.
+// none of them, and why; with nothing required it names each host still learning one, which is
+// placed no workspace and no session.
 //
 // IT NEVER FAILS THE COMMAND, for the reason printController does not.
 func printOwnAddresses(ctx context.Context, env cli.Env, a *alloc.Allocator, cfg *config.Config) {

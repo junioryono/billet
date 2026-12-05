@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1179,10 +1180,18 @@ func TestANodeStillLearningItsOwnAddressRestoresNoStoppedInstance(t *testing.T) 
 	}
 }
 
-// refreshingHost is a learningHost whose launch ends the instance it found and fails restoring it
-// afresh, as the firecracker provider does with a fork never released when its egress refuses
-// the new restore.
-type refreshingHost struct{ learningHost }
+// refreshingHost is a launchingHost on a node that learns its own address, whose launch ends the
+// instance it found and fails restoring it afresh, as the firecracker provider does with a fork
+// never released when its egress refuses the new restore; learned is whether it holds one, and
+// learns has it learn one during the launch.
+type refreshingHost struct {
+	*launchingHost
+
+	learned *atomic.Bool
+	learns  bool
+}
+
+func (h refreshingHost) OwnAddress() (bool, bool) { return true, h.learned.Load() }
 
 func (h refreshingHost) LaunchWorkspace(ctx context.Context, spec provider.Spec, snapshot string,
 	golden provider.SnapshotEvidence,
@@ -1191,6 +1200,10 @@ func (h refreshingHost) LaunchWorkspace(ctx context.Context, spec provider.Spec,
 	delete(h.live, spec.Name)
 	h.mu.Unlock()
 
+	if h.learns {
+		h.learned.Store(true)
+	}
+
 	if _, err := h.launchingHost.LaunchWorkspace(ctx, spec, snapshot, golden); err != nil {
 		return nil, err
 	}
@@ -1198,25 +1211,39 @@ func (h refreshingHost) LaunchWorkspace(ctx context.Context, spec provider.Spec,
 	return nil, fmt.Errorf("restore %s afresh: %w", spec.Name, errors.New("egress refused"))
 }
 
-// A START A NODE STILL LEARNING ITS OWN ADDRESS FAILED, ITS INSTANCE GONE, SAYS NOTHING STARTED
-// ONLY ONCE THE NODE HAS LEARNED ONE (#1511): the backend ended a fork an earlier process left and
-// its egress refused the restore afresh, which is asked again, never taken as final.
+// A START A NODE STILL LEARNING ITS OWN ADDRESS FAILED, ITS INSTANCE GONE, SAYS NOTHING OF WHAT
+// STARTED (#1511): the backend ended a fork an earlier process left and its egress refused the
+// restore afresh, which is asked again, never taken as final, nor stopped where its checkout may
+// hold a guest's writes. What decides is what the node said BEFORE the backend was asked: one
+// that learns its address while the restore unwinds says nothing either, and one that had
+// learned it says what the failure proves.
 func TestAFailedStartOnANodeStillLearningSaysNothingStartedOfNothing(t *testing.T) {
 	t.Parallel()
 
-	for _, held := range []bool{false, true} {
+	for name, c := range map[string]struct {
+		before, during, held bool
+	}{
+		"still learning":              {false, false, false},
+		"still learning, data held":   {false, false, true},
+		"learns meanwhile":            {false, true, false},
+		"learns meanwhile, data held": {false, true, true},
+		"had learned":                 {true, true, false},
+		"had learned, data held":      {true, true, true},
+	} {
 		cmd := aLaunch()
-		name := provider.InstanceName(cmd.Compute)
+		instance := provider.InstanceName(cmd.Compute)
 		host := &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker,
-			live: map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}}}}
+			live: map[string]*provider.Instance{instance: {ID: instance, Name: instance, Running: true}}}, held: c.held}
 		a, node := newAllocatorWithHost(t)
-		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, refreshingHost{learningHost{host, held}}, nil)
+
+		refreshing := refreshingHost{launchingHost: host, learned: &atomic.Bool{}, learns: c.during}
+		refreshing.learned.Store(c.before)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, refreshing, nil)
 
 		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
-		if res.OK || res.Workspace == nil || res.Workspace.NotAttempted || res.Workspace.Stopped ||
-			res.Workspace.NothingStarted != held {
-			t.Errorf("a failed start on a node that has learned its address %v answered %+v (%s), want nothing "+
-				"started %v", held, res.Workspace, res.Error, held)
+		if res.OK || res.Workspace == nil || res.Workspace.NotAttempted ||
+			res.Workspace.NothingStarted != (c.before && !c.held) || res.Workspace.Stopped != (c.before && c.held) {
+			t.Errorf("%s: answered %+v (%s)", name, res.Workspace, res.Error)
 		}
 	}
 }

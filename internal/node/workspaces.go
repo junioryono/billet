@@ -310,11 +310,11 @@ func (r *Runner) resumeStarted(ctx context.Context, host provider.WorkspaceSuspe
 // ownAddressLearned refuses a routed guest's start on a node that learns its own public address
 // and has learned none (#1511): its egress host would refuse it, and a start that failed for that
 // and was answered nothing started would be taken as final, ending a create or sending a resume to
-// recovery. Asked before anything is asked of the backend, a start with no instance is answered
-// not attempted and one with an instance could-not-tell; asked again of a start that failed, it
-// keeps that start from saying nothing started (answerFailedStart), since the backend may have
-// restored afresh an instance an earlier process left. Within one process the node only learns,
-// so a start this lets through is not refused for it after.
+// recovery. Asked before anything is asked of the backend: a start with no instance is answered
+// not attempted, and one with an instance not running could-not-tell; one running is asked of the
+// backend, which may end it and restore it afresh, and if that fails the start says nothing of
+// what started (answerFailedStart, from what this said before the backend was asked). Within one
+// process the node only learns, so a start this lets through is not refused for it after.
 func ownAddressLearned(p provider.Provider) error {
 	refuser, ok := p.(provider.OwnAddressRefuser)
 	if !ok {
@@ -336,12 +336,17 @@ func ownAddressLearned(p provider.Provider) error {
 // nothing, and discards its checkout with it, while a compute proved gone leaves the
 // workspace for a person to recover. Anything unread answers neither, and the start is
 // asked again.
+//
+// learning is whether the node was still learning its own address before the backend was asked
+// (#1511): such a start says nothing of what started, since its egress refused whatever the
+// backend restored afresh, and it is asked again. READ BEFORE, NEVER AFTER: the node may learn
+// one while a refused restore unwinds, and a node that had learned one before cannot have had it
+// refused for that. A failure that has nothing to do with the address (a VMM that died between
+// two reads, its checkout kept) is deferred with it, never lost.
 func (r *Runner) answerFailedStart(ctx context.Context, host provider.WorkspaceHost, name, volume string,
-	out *nodeapi.WorkspaceResult,
+	learning bool, out *nodeapi.WorkspaceResult,
 ) {
-	// A NODE STILL LEARNING ITS OWN ADDRESS SAYS NOTHING OF A FAILED START (#1511): its egress
-	// refused whatever the backend restored afresh, and the start is asked again.
-	if err := ownAddressLearned(r.provider); err != nil {
+	if learning {
 		r.log.Info("a start failed on a node still learning its own address, and is asked again",
 			"instance", name)
 
@@ -986,6 +991,7 @@ func (r *Runner) workspaceLaunch(
 	}
 
 	running := started && inst != nil && inst.Running
+	learning := ownAddressLearned(r.provider) != nil
 
 	host, err := capability[provider.WorkspaceHost](r.provider, "run a workspace")
 	if err != nil {
@@ -1060,7 +1066,7 @@ func (r *Runner) workspaceLaunch(
 	}
 
 	if cmd.Golden == nil {
-		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
+		r.answerFailedStart(ctx, host, name, cmd.Volume, learning, out)
 
 		return errors.New("a workspace starts from a golden, and the command names none")
 	}
@@ -1077,7 +1083,7 @@ func (r *Runner) workspaceLaunch(
 	// fails is could-not-tell, and the start is asked again.
 	attached, err := r.attachStartHome(ctx, cmd.Compute, home)
 	if err != nil {
-		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
+		r.answerFailedStart(ctx, host, name, cmd.Volume, learning, out)
 
 		return r.homeNotAttached(ctx, cmd.Compute, err, out)
 	}
@@ -1087,7 +1093,7 @@ func (r *Runner) workspaceLaunch(
 	// attached runs, and is no workspace until it is (#976).
 	spec, err := workspaceSpec(name, cmd, deliveries, attached, fork)
 	if err != nil {
-		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
+		r.answerFailedStart(ctx, host, name, cmd.Volume, learning, out)
 
 		return err
 	}
@@ -1099,7 +1105,7 @@ func (r *Runner) workspaceLaunch(
 		if kind == nodeapi.CommandWorkspaceFork {
 			forkRefused(err, out)
 		}
-		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
+		r.answerFailedStart(ctx, host, name, cmd.Volume, learning, out)
 
 		return fmt.Errorf("start workspace %s from golden snapshot %s: %w", cmd.Workspace, cmd.Snapshot, err)
 	}
