@@ -2027,11 +2027,12 @@ check_home() {
 # nothing here touches it); and a link that cannot be made is said and the workspace goes
 # on. BOUNDED, since what runs before the checkout service and the terminal must end: a
 # hard-mounted home whose node's tunnel stalls would otherwise hold them for as long. billet
-# runs in the background writing to a file of root's on the guest's own /run, never a pipe
-# this shell waits to close, and the shell stops waiting at the bound whatever billet does,
-# killing it (its wait on the home a killable one) and going on; an entry with no line said
-# by then is one whose outcome is unknown. A read that got no answer is asked again after a
-# fresh token, as the home's is.
+# runs under timeout, which alone signals it (its own child, which nothing else reaps, so
+# never a pid reused), in the background writing to a file of root's on the guest's own
+# /run, never a pipe this shell waits to close; and this shell signals nothing, stopping its
+# wait a little past the bound whatever happens, since a billet stuck where even a kill
+# cannot end it holds timeout too. An entry with no line said by then is one whose outcome is
+# unknown. A read that got no answer is asked again after a fresh token, as the home's is.
 persist_home() {
 	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet} persist persist_read persist_line persist_status
 	local persist_out=${BILLET_PERSIST_OUT:-/run/billet/persist.out} persist_pid persist_waited=0
@@ -2055,32 +2056,35 @@ persist_home() {
 		log "the directories the owner's home persists were not linked: their outcome could not be written"
 		return 0
 	fi
-	setpriv --reuid=runner --regid=runner --init-groups --inh-caps=-all -- \
-		env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+	timeout -k 5 "${BILLET_PERSIST_BOUND:-60}" setpriv --reuid=runner --regid=runner --init-groups \
+		--inh-caps=-all -- env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
 		"$billet" guest home persist --entries "$persist" >"$persist_out" 2>&1 &
 	persist_pid=$!
 	persist_status=
-	while [ "$persist_waited" -lt "${BILLET_PERSIST_BOUND:-60}" ]; do
+	# PAST timeout'S OWN BOUND AND ITS KILL'S GRACE, so a run that ends is waited for; a pid
+	# reused meanwhile only keeps this waiting to the limit, never signalled.
+	while :; do
 		if ! kill -0 "$persist_pid" 2>/dev/null; then
 			persist_status=0
 			wait "$persist_pid" || persist_status=$?
 			break
 		fi
+		if [ "$persist_waited" -ge "$((${BILLET_PERSIST_BOUND:-60} + 10))" ]; then
+			break
+		fi
 		sleep 1
 		persist_waited=$((persist_waited + 1))
 	done
-	if [ -z "$persist_status" ]; then
-		# NOT WAITED FOR: one in a wait the kill cannot end yet holds nothing of this start.
-		kill -KILL "$persist_pid" 2>/dev/null || true
-	fi
-	while IFS= read -r persist_line; do
+	while IFS= read -r persist_line || [ -n "$persist_line" ]; do
 		[ -z "$persist_line" ] || log "$persist_line"
-	done <"$persist_out"
-	rm -f "$persist_out"
-	if [ -z "$persist_status" ]; then
-		log "the directories the owner's home persists were not all linked within the bound: its home did not answer, and an entry with no line above is unknown"
+	done <"$persist_out" || log "what billet said of the directories the owner's home persists could not be read"
+	if ! rm -f "$persist_out"; then
+		log "what billet said of the directories the owner's home persists could not be removed"
+	fi
+	if [ -z "$persist_status" ] || [ "$persist_status" -eq 124 ] || [ "$persist_status" -eq 137 ]; then
+		log "billet did not end within the bound, so an entry of the owner's home's persisted directories with no line above is unknown"
 	elif [ "$persist_status" -ne 0 ]; then
-		log "the directories the owner's home persists were not linked"
+		log "the directories the owner's home persists were not all linked, and an entry with no line above is unknown"
 	fi
 }
 # BILLET_GUEST_WORKSPACE_PERSIST_END

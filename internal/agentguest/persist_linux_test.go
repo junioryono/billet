@@ -242,13 +242,13 @@ func TestEachOutcomeIsReportedAsItIsHad(t *testing.T) {
 
 	var reported []PersistOutcome
 
-	out, err := PersistHome(f.home, f.own, []string{".aws/sso", ".kube", ".docker"}, func(o PersistOutcome) {
+	out, err := PersistHome(f.home, f.own, []string{".aws/sso", ".docker", ".kube"}, func(o PersistOutcome) {
 		if _, err := os.Lstat(filepath.Join(f.own, o.Entry)); err != nil {
 			t.Errorf("%s is reported before anything is at it: %v", o.Entry, err)
 		}
 
-		// BEFORE THE NEXT ENTRY IS BEGUN: when .aws/sso is reported, nothing of .docker's is
-		// made, in ~ or in the home.
+		// BEFORE THE NEXT ENTRY IS BEGUN: when .aws/sso is reported, nothing of .docker's, the
+		// very next, is made, in ~ or in the home.
 		if o.Entry == ".aws/sso" {
 			for _, p := range []string{filepath.Join(f.own, ".docker"), filepath.Join(f.home, "persist", ".docker")} {
 				if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
@@ -263,8 +263,29 @@ func TestEachOutcomeIsReportedAsItIsHad(t *testing.T) {
 		t.Fatalf("PersistHome: %v", err)
 	}
 
-	if got := reasons(reported); got != ".aws/sso=linked .kube=exists .docker=linked" || got != reasons(out) {
+	if got := reasons(reported); got != ".aws/sso=linked .docker=linked .kube=exists" || got != reasons(out) {
 		t.Errorf("reported %s, answered %s", got, reasons(out))
+	}
+}
+
+// A DIRECTORY THE ACCOUNT CANNOT USE IS FAILED, WHATEVER ITS MODE, AND NOTHING IS LINKED TO
+// IT: a 0700 leaf another uid made on a CephFS home passes every other check, so it is the
+// filesystem's own answer that refuses it.
+func TestADirectoryTheAccountCannotUseIsFailed(t *testing.T) {
+	f := newPersistFixture(t)
+
+	access := persistAccess
+	t.Cleanup(func() { persistAccess = access })
+
+	persistAccess = func(int) error { return errors.New("EACCES") }
+
+	out, err := PersistHome(f.home, f.own, []string{".aws/sso"}, nil)
+	if err != nil || reasons(out) != ".aws/sso=failed" {
+		t.Fatalf("PersistHome = %s, %v; want the entry failed", reasons(out), err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(f.own, ".aws", "sso")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a link was made to a directory the account cannot use: %v", err)
 	}
 }
 

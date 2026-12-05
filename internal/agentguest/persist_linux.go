@@ -42,6 +42,12 @@ var persistHomeMounted = func(root int, target string) error {
 // persistEUID is the account the links are made as; a variable so a test steers it.
 var persistEUID = os.Geteuid
 
+// persistAccess asks whether the account may read, write and search the directory open at
+// dir, as its filesystem judges it; a variable so a test steers a refusal.
+var persistAccess = func(dir int) error {
+	return unix.Faccessat2(dir, "", unix.R_OK|unix.W_OK|unix.X_OK, unix.AT_EMPTY_PATH|unix.AT_EACCESS)
+}
+
 // beneath is how every step below opens what it acts on: beneath the directory it starts
 // from, following no link and crossing no mount.
 const beneath = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_MAGICLINKS
@@ -59,9 +65,9 @@ const beneath = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_N
 // alone, so what it races (a directory renamed under it, say) is the account's own doing,
 // which could already write anywhere this does.
 //
-// EACH OUTCOME IS HANDED TO report AS IT IS HAD, before the next entry is begun, so what a
-// caller ended part way (a home that stopped answering) said is made; one ended between a
-// link and its report leaves that link unsaid, an outcome its caller reads as unknown.
+// EACH OUTCOME IS HANDED TO report AS IT IS HAD, before the next entry is begun: every entry
+// a caller ended part way (a home that stopped answering) reported is as reported, and one it
+// never reported is unknown, a link made just before the end among them.
 func PersistHome(home, accountHome string, entries []string, report func(PersistOutcome)) ([]PersistOutcome, error) {
 	if persistEUID() == 0 {
 		return nil, errors.New("agentguest: a home's persisted directories are linked as the workspace's account, " +
@@ -199,8 +205,9 @@ func makeBeneath(dir int, rel string) (int, string) {
 // changed since) is put back where the account may, and failed where it may not, as on a
 // CephFS home where another uid made it; and one the account cannot read, write and search,
 // whatever its mode, is failed, so a tool is never pointed at a directory it cannot write, or
-// one others may read. On an EFS home every inode is the access point's uid, whose rights
-// the server judges, so none of it arises there.
+// one others may read. On an EFS home the access point forces the uid of every request, and
+// the server judges each one; an inode it holds may still be another uid's, which the check
+// below finds as it does on CephFS.
 func holdPrivate(dir int) string {
 	var st unix.Stat_t
 	if err := unix.Fstat(dir, &st); err != nil {
@@ -221,7 +228,7 @@ func holdPrivate(dir int) string {
 
 	// THE ACCOUNT'S OWN USE OF IT, by the handle itself and as the filesystem judges it (the
 	// server's ACCESS on NFS): a mode of 0700 says nothing of whose it is.
-	if err := unix.Faccessat2(dir, "", unix.R_OK|unix.W_OK|unix.X_OK, unix.AT_EMPTY_PATH|unix.AT_EACCESS); err != nil {
+	if err := persistAccess(dir); err != nil {
 		return PersistFailed
 	}
 

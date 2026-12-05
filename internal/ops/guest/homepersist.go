@@ -48,19 +48,27 @@ func homePersist(env cli.Env, args []string) error {
 		*accountHome = u.HomeDir
 	}
 
-	// EACH LINE AS IT IS HAD, so every link a run its start ends at the bound said is made;
-	// an entry it said nothing of is unknown.
+	// EACH LINE AS IT IS HAD: every entry reported before a run was ended is as it says, and
+	// one never reported is unknown. A line that could not be written (a full /run) is a run
+	// that failed, never one that said nothing because nothing happened.
+	var unsaid error
+
 	if _, err := agentguest.PersistHome(*home, *accountHome, list, func(o agentguest.PersistOutcome) {
+		var werr error
 		if o.Persisted() {
-			fmt.Fprintf(env.Stdout, "persisted %s\n", o.Entry)
+			_, werr = fmt.Fprintf(env.Stdout, "persisted %s\n", o.Entry)
 		} else {
-			fmt.Fprintf(env.Stdout, "not persisted %s: %s\n", o.Entry, o.Reason)
+			_, werr = fmt.Fprintf(env.Stdout, "not persisted %s: %s\n", o.Entry, o.Reason)
+		}
+
+		if werr != nil && unsaid == nil {
+			unsaid = fmt.Errorf("billet guest home persist: what became of %s could not be said: %w", o.Entry, werr)
 		}
 	}); err != nil {
 		return fmt.Errorf("billet guest home persist: %w", err)
 	}
 
-	return nil
+	return unsaid
 }
 
 // parsePersistList is the list the host wrote: one JSON array of strings, bounded, with
