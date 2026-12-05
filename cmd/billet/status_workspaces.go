@@ -137,18 +137,23 @@ func printOwnAddresses(ctx context.Context, env cli.Env, a *alloc.Allocator, cfg
 // ownAddressLines renders what each workspace host said of its own address: nothing when no
 // host refuses one and none is required.
 func ownAddressLines(hosts map[string]string, required bool) []string {
-	refusing := 0
+	refusing, learning := 0, false
 
 	names := make([]string, 0, len(hosts))
 	for n, said := range hosts {
 		names = append(names, n)
 
-		if said == alloc.OwnAddressYes {
+		switch said {
+		case alloc.OwnAddressYes:
 			refusing++
+		case alloc.OwnAddressCouldNotTell:
+			learning = true
 		}
 	}
 
-	if refusing == 0 && !required {
+	// A HOST STILL LEARNING ONE IS ALWAYS NAMED: it is placed no workspace and no session, whatever
+	// is required (#1511).
+	if refusing == 0 && !required && !learning {
 		return nil
 	}
 
@@ -171,7 +176,7 @@ func ownAddressLines(hosts map[string]string, required bool) []string {
 		case alloc.OwnAddressNo:
 			why = "learns none (no node.egress.own_address)"
 		case alloc.OwnAddressCouldNotTell:
-			why = "learns one and has learned none yet"
+			why = "learns one and has learned none yet; placed no workspace or browser session until it does"
 		default:
 			why = "too old to say"
 		}

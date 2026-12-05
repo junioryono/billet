@@ -1149,3 +1149,24 @@ func TestANodeStillLearningItsOwnAddressAttemptsNoWorkspace(t *testing.T) {
 		}
 	}
 }
+
+// A NODE STILL LEARNING ITS OWN ADDRESS RESTORES NO STOPPED INSTANCE AND SAYS NOTHING OF IT
+// (#1511): the provider would restore it and its egress refuse it, and only could-not-tell is
+// true of an instance that is there, so it is asked again.
+func TestANodeStillLearningItsOwnAddressRestoresNoStoppedInstance(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	name := provider.InstanceName(cmd.Compute)
+	host := &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker,
+		live: map[string]*provider.Instance{name: {ID: name, Name: name}}}, tearsDown: true}
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, learningHost{host, false}, nil)
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+	if res.OK || res.Workspace == nil || res.Workspace.NotAttempted || res.Workspace.NothingStarted ||
+		res.Workspace.Stopped || !strings.Contains(res.Error, "has learned none yet") || len(host.specs()) != 0 {
+		t.Errorf("a stopped instance on a node still learning its address answered %+v (%s) after %d launches",
+			res.Workspace, res.Error, len(host.specs()))
+	}
+}

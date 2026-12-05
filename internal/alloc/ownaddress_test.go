@@ -177,8 +177,21 @@ func TestAWorkspaceIsPlacedOnlyWhereItsOwnAddressIsRefusedWhenThatIsRequired(t *
 		t.Fatalf("RequestWorkspace resume: %v", err)
 	}
 
-	// ITS RESUME, ON ITS HOST SAYING IT COULD NOT TELL: refused, its generation left eligible.
+	// ITS RESUME, ON ITS HOST STILL LEARNING WITH NOTHING REQUIRED: refused, saying why (#1511).
 	at(OwnAddressWireVersion, OwnAddressCouldNotTell)
+
+	a.requireOwnAddress = false
+
+	ws = wsOf(t, a, ws.ID)
+	if _, _, err := a.BeginResume(ctx, ws.ID, ws.Epoch); !errors.Is(err, ErrNoCapacity) ||
+		!strings.Contains(err.Error(), "still learning its own public address") {
+		t.Fatalf("a resume on a host still learning with nothing required answered %v, want no capacity saying why",
+			err)
+	}
+
+	a.requireOwnAddress = true
+
+	// ITS RESUME, ON ITS HOST SAYING IT COULD NOT TELL: refused, its generation left eligible.
 
 	ws = wsOf(t, a, ws.ID)
 	if _, _, err := a.BeginResume(ctx, ws.ID, ws.Epoch); !errors.Is(err, ErrNoCapacity) ||

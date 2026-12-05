@@ -366,9 +366,10 @@ func TestWhatStartsNoGuestGoesToAProcessStillLearningItsOwnAddress(t *testing.T)
 	}
 }
 
-// A NODE THE PLANE REGISTERS AS RUNNING NO WORKSPACE, FOR WANT OF A HOME, STILL HAS ITS OWN ADDRESS
-// RECORDED (#1511): it runs sessions, which the requirement places only on its yes.
-func TestANodeWithNoHomeHasItsOwnAddressRecorded(t *testing.T) {
+// A NODE THE PLANE REGISTERS AS RUNNING NO WORKSPACE, FOR WANT OF A HOME, IS STILL HANDED TO THE
+// LEDGER WITH ITS OWN ADDRESS'S WORD (#1511): it runs sessions, which the requirement places only on
+// its yes, and the ledger records the word from a host that runs them (alloc's recordedOwnAddress).
+func TestANodeWithNoHomeIsRegisteredWithItsOwnAddress(t *testing.T) {
 	t.Parallel()
 
 	reg := &recordingRegistrar{}

@@ -994,6 +994,13 @@ func (r *Runner) workspaceLaunch(
 
 			return err
 		}
+	} else if !running {
+		// ONE THERE AND NOT RUNNING IS RESTORED AGAIN BY THE PROVIDER, which its egress would refuse
+		// while the address is unlearned and which might then answer stopped: could-not-tell, so it
+		// is asked again (#1511).
+		if err := ownAddressLearned(r.provider); err != nil {
+			return err
+		}
 	}
 
 	// ITS CHECKOUT ONLY IN THE STORE IT NAMES (#1085): a node now on another store would
@@ -1174,6 +1181,14 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 	}
 
 	if err := host.WorkspaceReady(ctx); err != nil {
+		out.NothingStarted, out.NotAttempted = true, true
+
+		return err
+	}
+
+	// A RESUME REFUSED FOR AN ADDRESS NOT YET LEARNED WOULD SEND ITS WORKSPACE TO RECOVERY, so it
+	// is answered not attempted before anything is claimed (#1511).
+	if err := ownAddressLearned(r.provider); err != nil {
 		out.NothingStarted, out.NotAttempted = true, true
 
 		return err
