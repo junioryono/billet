@@ -697,6 +697,26 @@ func TestABrowserLaunchThatCannotStartSaysWhy(t *testing.T) {
 		}
 	})
 
+	// A FAILED START ON A NODE STILL LEARNING ITS OWN ADDRESS, ITS INSTANCE GONE (#1511): the
+	// backend may have ended a fork an earlier process left and had its restore refused, so it
+	// says nothing started only once the address is learned.
+	t.Run("a failed start on a host still learning", func(t *testing.T) {
+		t.Parallel()
+
+		host := newBrowsingHost(t, &fakeEngine{})
+		cmd := aBrowserLaunch(t)
+		name := provider.InstanceName(cmd.Compute)
+		host.live[name] = &provider.Instance{ID: name, Name: name}
+		host.launchErr = errors.New("restored afresh and refused")
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, endingBrowsingHost{host}, nil)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, cmd, false)
+		if res.OK || res.Workspace == nil || res.Workspace.NothingStarted || res.Workspace.NotAttempted {
+			t.Errorf("a failed start on a host still learning answered %+v (%s)", res.Workspace, res.Error)
+		}
+	})
+
 	t.Run("a golden the host does not hold", func(t *testing.T) {
 		t.Parallel()
 
@@ -805,3 +825,19 @@ func TestAReplayIsMatchedByWhatItAsks(t *testing.T) {
 type learningBrowsingHost struct{ *browsingHost }
 
 func (learningBrowsingHost) OwnAddress() (bool, bool) { return true, false }
+
+// endingBrowsingHost is a learningBrowsingHost whose launch ends the instance it found before it
+// fails, as the firecracker provider does with a session's fork it restores afresh.
+type endingBrowsingHost struct{ *browsingHost }
+
+func (endingBrowsingHost) OwnAddress() (bool, bool) { return true, false }
+
+func (h endingBrowsingHost) LaunchBrowser(ctx context.Context, spec provider.Spec, snapshot string,
+	golden provider.SnapshotEvidence,
+) (*provider.Instance, error) {
+	h.mu.Lock()
+	delete(h.live, spec.Name)
+	h.mu.Unlock()
+
+	return h.browsingHost.LaunchBrowser(ctx, spec, snapshot, golden)
+}

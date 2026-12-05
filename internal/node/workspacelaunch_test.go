@@ -1169,4 +1169,54 @@ func TestANodeStillLearningItsOwnAddressRestoresNoStoppedInstance(t *testing.T) 
 		t.Errorf("a stopped instance on a node still learning its address answered %+v (%s) after %d launches",
 			res.Workspace, res.Error, len(host.specs()))
 	}
+
+	// ONCE ONE IS LEARNED, the provider is asked to reconcile it.
+	learned := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, learningHost{host, true}, nil)
+	learned.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+
+	if len(host.specs()) != 1 {
+		t.Errorf("a node that has learned its address asked the provider %d times, want once", len(host.specs()))
+	}
+}
+
+// refreshingHost is a learningHost whose launch ends the instance it found and fails restoring it
+// afresh, as the firecracker provider does with a fork never released when its egress refuses
+// the new restore.
+type refreshingHost struct{ learningHost }
+
+func (h refreshingHost) LaunchWorkspace(ctx context.Context, spec provider.Spec, snapshot string,
+	golden provider.SnapshotEvidence,
+) (*provider.Instance, error) {
+	h.mu.Lock()
+	delete(h.live, spec.Name)
+	h.mu.Unlock()
+
+	if _, err := h.launchingHost.LaunchWorkspace(ctx, spec, snapshot, golden); err != nil {
+		return nil, err
+	}
+
+	return nil, fmt.Errorf("restore %s afresh: %w", spec.Name, errors.New("egress refused"))
+}
+
+// A START A NODE STILL LEARNING ITS OWN ADDRESS FAILED, ITS INSTANCE GONE, SAYS NOTHING STARTED
+// ONLY ONCE THE NODE HAS LEARNED ONE (#1511): the backend ended a fork an earlier process left and
+// its egress refused the restore afresh, which is asked again, never taken as final.
+func TestAFailedStartOnANodeStillLearningSaysNothingStartedOfNothing(t *testing.T) {
+	t.Parallel()
+
+	for _, held := range []bool{false, true} {
+		cmd := aLaunch()
+		name := provider.InstanceName(cmd.Compute)
+		host := &launchingHost{fakeProvider: &fakeProvider{kind: config.ProviderFirecracker,
+			live: map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}}}}
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, refreshingHost{learningHost{host, held}}, nil)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false)
+		if res.OK || res.Workspace == nil || res.Workspace.NotAttempted || res.Workspace.Stopped ||
+			res.Workspace.NothingStarted != held {
+			t.Errorf("a failed start on a node that has learned its address %v answered %+v (%s), want nothing "+
+				"started %v", held, res.Workspace, res.Error, held)
+		}
+	}
 }

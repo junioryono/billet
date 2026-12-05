@@ -308,10 +308,13 @@ func (r *Runner) resumeStarted(ctx context.Context, host provider.WorkspaceSuspe
 }
 
 // ownAddressLearned refuses a routed guest's start on a node that learns its own public address
-// and has learned none (#1511), BEFORE ANYTHING IS ASKED OF THE BACKEND, so it is answered not
-// attempted and asked again: its egress host would refuse it, and a start that failed for that
-// would be answered nothing started, which the plane takes as final. Within one process the node
-// only learns, so a start this lets through is not refused for it after.
+// and has learned none (#1511): its egress host would refuse it, and a start that failed for that
+// and was answered nothing started would be taken as final, ending a create or sending a resume to
+// recovery. Asked before anything is asked of the backend, a start with no instance is answered
+// not attempted and one with an instance could-not-tell; asked again of a start that failed, it
+// keeps that start from saying nothing started (answerFailedStart), since the backend may have
+// restored afresh an instance an earlier process left. Within one process the node only learns,
+// so a start this lets through is not refused for it after.
 func ownAddressLearned(p provider.Provider) error {
 	refuser, ok := p.(provider.OwnAddressRefuser)
 	if !ok {
@@ -336,6 +339,15 @@ func ownAddressLearned(p provider.Provider) error {
 func (r *Runner) answerFailedStart(ctx context.Context, host provider.WorkspaceHost, name, volume string,
 	out *nodeapi.WorkspaceResult,
 ) {
+	// A NODE STILL LEARNING ITS OWN ADDRESS SAYS NOTHING OF A FAILED START (#1511): its egress
+	// refused whatever the backend restored afresh, and the start is asked again.
+	if err := ownAddressLearned(r.provider); err != nil {
+		r.log.Info("a start failed on a node still learning its own address, and is asked again",
+			"instance", name)
+
+		return
+	}
+
 	if !r.nothingStarted(ctx, name) {
 		return
 	}
@@ -964,9 +976,10 @@ func (r *Runner) workspaceLaunch(
 
 	// WHETHER AN INSTANCE IS THERE IS ASKED FIRST: a refusal below may claim nothing
 	// started only for a compute the provider finds no instance of. One there and not
-	// running is not refused here: the provider reconciles it (a fork whose VMM ended
-	// is torn down on proof, its checkout kept), and only then can nothing started be
-	// said of it.
+	// running is not refused here, but on a node still learning its own address (#1511),
+	// where it is could-not-tell: the provider reconciles it (a fork whose VMM ended is
+	// torn down on proof, its checkout kept), and only then can nothing started be said
+	// of it.
 	inst, started, err := r.provider.Find(ctx, name)
 	if err != nil {
 		return fmt.Errorf("find %s: %w", name, err)

@@ -76,8 +76,8 @@ func TestStatusSaysWhichWorkspaceHostsRefuseTheirOwnAddress(t *testing.T) {
 	}
 
 	// A HOST STILL LEARNING ONE IS NAMED WITH NOTHING REQUIRED (#1511): it is placed nothing.
-	if got := ownAddressLines(map[string]string{"c-host": "could-not-tell", "b-host": "no"}, false); len(got) != 3 ||
-		!strings.Contains(got[2], "c-host") || !strings.Contains(got[2], "placed no workspace or browser session") {
-		t.Fatalf("with a host still learning and nothing required status said %q", got)
+	if got := ownAddressLines(map[string]string{"c-host": "could-not-tell", "b-host": "no"}, false); len(got) != 2 ||
+		!strings.Contains(got[1], "c-host") || !strings.Contains(got[1], "placed no workspace or browser session") {
+		t.Fatalf("with a host still learning and nothing required status said %q, want it alone named", got)
 	}
 }
